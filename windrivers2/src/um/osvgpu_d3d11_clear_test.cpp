@@ -12,7 +12,8 @@ static bool check(const char *name, HRESULT result)
     return SUCCEEDED(result);
 }
 
-static bool bind_draw_pipeline(ID3D11Device *device, ID3D11DeviceContext *context, bool sample_mip, bool mrt)
+static bool bind_draw_pipeline(ID3D11Device *device, ID3D11DeviceContext *context,
+    bool sample_mip, bool mrt, bool indexed)
 {
     const char shader[] = R"(
 struct Vertex { float4 position : SV_Position; float4 color : COLOR0; };
@@ -51,12 +52,20 @@ float4 sample_ps(Vertex v) : SV_Target
         sizeof(vertices), D3D11_USAGE_IMMUTABLE, D3D11_BIND_VERTEX_BUFFER, 0, 0, 0,
     };
     const D3D11_SUBRESOURCE_DATA data = {vertices, 0, 0};
+    // The bound range skips the first element. Each draw also skips one or
+    // four elements inside that range before applying its signed base vertex.
+    const UINT16 indices[] = {4, 3, 2, 3, 4, 1, 2, 3};
+    const D3D11_BUFFER_DESC index_desc = {
+        sizeof(indices), D3D11_USAGE_IMMUTABLE, D3D11_BIND_INDEX_BUFFER, 0, 0, 0,
+    };
+    const D3D11_SUBRESOURCE_DATA index_data = {indices, 0, 0};
     const UINT stride = sizeof(vertices[0]), offset = 0;
     ID3DBlob *vs_code = nullptr, *ps_code = nullptr;
     ID3D11VertexShader *vs = nullptr;
     ID3D11PixelShader *ps = nullptr;
     ID3D11InputLayout *layout = nullptr;
     ID3D11Buffer *vertices_gpu = nullptr;
+    ID3D11Buffer *indices_gpu = nullptr;
     bool success = false;
     if (!check("CompileVS", D3DCompile(shader,sizeof(shader)-1,nullptr,nullptr,nullptr,
             "vs","vs_4_0",0,0,&vs_code,nullptr))) goto cleanup;
@@ -69,13 +78,17 @@ float4 sample_ps(Vertex v) : SV_Target
     if (!check("CreateInputLayout", device->CreateInputLayout(elements,ARRAYSIZE(elements),
             vs_code->GetBufferPointer(),vs_code->GetBufferSize(),&layout))) goto cleanup;
     if (!check("CreateVertexBuffer", device->CreateBuffer(&desc,&data,&vertices_gpu))) goto cleanup;
+    if (indexed && !check("CreateIndexBuffer",
+            device->CreateBuffer(&index_desc,&index_data,&indices_gpu))) goto cleanup;
     context->IASetInputLayout(layout);
     context->IASetVertexBuffers(0,1,&vertices_gpu,&stride,&offset);
+    if (indexed) context->IASetIndexBuffer(indices_gpu,DXGI_FORMAT_R16_UINT,sizeof(indices[0]));
     context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
     context->VSSetShader(vs,nullptr,0);
     context->PSSetShader(ps,nullptr,0);
     success = true;
 cleanup:
+    if (indices_gpu) indices_gpu->Release();
     if (vertices_gpu) vertices_gpu->Release();
     if (layout) layout->Release();
     if (vs) vs->Release();
@@ -97,7 +110,8 @@ int wmain(int argc, wchar_t **argv)
     const bool packed = d24s8 || d32s8;
     const bool depth_copy = packed || (argc >= 2 && wcscmp(argv[1], L"--copy-depth") == 0);
     const bool mrt = argc >= 2 && wcscmp(argv[1], L"--draw-mrt") == 0;
-    const bool draw = mrt || depth_copy || mip_draw || (argc == 2 && wcscmp(argv[1], L"--draw") == 0);
+    const bool indexed = argc >= 2 && wcscmp(argv[1], L"--draw-indexed") == 0;
+    const bool draw = indexed || mrt || depth_copy || mip_draw || (argc == 2 && wcscmp(argv[1], L"--draw") == 0);
     if (argc > 3 || (argc == 3 && !warp) || (argc != 1 && !draw)) return 2;
     const D3D11_VIEWPORT viewport = fractional ?
         D3D11_VIEWPORT{8.75f,4.25f,23.5f,19.5f,0,1} :
@@ -133,7 +147,10 @@ int wmain(int argc, wchar_t **argv)
                 wcsstr(info.Description, L"Open Source vGPU")) break;
             adapter->Release(); adapter = nullptr;
         }
-        if (!adapter) goto cleanup;
+        if (!adapter) {
+            fputs("Open Source vGPU adapter 10de:26b1 was not enumerated\n", stderr);
+            goto cleanup;
+        }
     }
     if (!check("D3D11CreateDevice", D3D11CreateDevice(adapter,
             warp ? D3D_DRIVER_TYPE_WARP : D3D_DRIVER_TYPE_UNKNOWN, nullptr, D3D11_CREATE_DEVICE_SINGLETHREADED |
@@ -215,7 +232,7 @@ int wmain(int argc, wchar_t **argv)
         context->OMSetDepthStencilState(depth_equal,0x35);
     }
     if (draw) {
-        if (!bind_draw_pipeline(device,context,sample_mip,mrt)) goto cleanup;
+        if (!bind_draw_pipeline(device,context,sample_mip,mrt,indexed)) goto cleanup;
         context->RSSetViewports(1,&viewport);
         ID3D11RenderTargetView *views[] = {view,second_view};
         context->OMSetRenderTargets(mrt ? 2 : 1,views,nullptr);
@@ -262,7 +279,12 @@ int wmain(int argc, wchar_t **argv)
             context->OMSetRenderTargets(1,&view,depth_dst_view);
         }
         if (draw) {
-            context->Draw(3, packed ? 0 : (frame & 1) * 3);
+            if (indexed) {
+                const bool green = (frame & 1) != 0;
+                context->DrawIndexed(3,green ? 4 : 1,green ? 2 : -2);
+            } else {
+                context->Draw(3, packed ? 0 : (frame & 1) * 3);
+            }
             if (!check("DrawDeviceStatus", device->GetDeviceRemovedReason())) goto cleanup;
         } else {
             context->ClearRenderTargetView(view, color);
@@ -290,7 +312,7 @@ int wmain(int argc, wchar_t **argv)
         }
         context->Unmap(staging, 0);
         printf("Frame=%u Operation=%s Expected=%08x Mismatches=%u/2048\n",
-            frame, mip_draw ? "draw-mip" : draw ? "draw" : "clear", expected, bad);
+            frame, indexed ? "draw-indexed" : mip_draw ? "draw-mip" : draw ? "draw" : "clear", expected, bad);
         if (bad) goto cleanup;
         if (mrt) {
             context->CopyResource(staging,second_target);
@@ -310,7 +332,8 @@ int wmain(int argc, wchar_t **argv)
             if (bad) goto cleanup;
         }
     }
-    puts(draw ? "PASS: D3D11 32 shader draws, exact runtime-map readback" :
+    puts(indexed ? "PASS: D3D11 32 indexed draws, 65536 exact pixels, no device removal" :
+        draw ? "PASS: D3D11 32 shader draws, exact runtime-map readback" :
         "PASS: D3D11 32 frames, 64 vGPU clears, exact runtime-map readback");
     result = 0;
 cleanup:
