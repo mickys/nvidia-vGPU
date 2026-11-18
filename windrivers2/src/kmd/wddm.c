@@ -90,8 +90,6 @@ typedef struct osvgpu_wddm_adapter {
     PVOID send_page;
     PVOID recv_page;
     PVOID message_page;
-    BOOLEAN send_page_mapped;
-    BOOLEAN recv_page_mapped;
     uint64_t send_pfn;
     uint64_t recv_pfn;
     PVOID system_memory_page;
@@ -712,70 +710,22 @@ static void osvgpu_wddm_record_copy_trace(
 
 static void osvgpu_wddm_free_unpublished(osvgpu_wddm_adapter *adapter)
 {
-    if (adapter->send_page != NULL && adapter->send_page_mapped)
-        MmUnmapIoSpace(adapter->send_page, PAGE_SIZE);
-    else if (adapter->send_page != NULL && !adapter->rings_published)
-        MmFreeContiguousMemory(adapter->send_page);
-    if (adapter->recv_page != NULL && adapter->recv_page_mapped)
-        MmUnmapIoSpace(adapter->recv_page, PAGE_SIZE);
-    else if (adapter->recv_page != NULL && !adapter->rings_published)
-        MmFreeContiguousMemory(adapter->recv_page);
-    if (adapter->message_page != NULL && !adapter->rings_published)
-        MmFreeContiguousMemory(adapter->message_page);
+    if (!adapter->rings_published) {
+        if (adapter->send_page != NULL)
+            MmFreeContiguousMemory(adapter->send_page);
+        if (adapter->recv_page != NULL)
+            MmFreeContiguousMemory(adapter->recv_page);
+        if (adapter->message_page != NULL)
+            MmFreeContiguousMemory(adapter->message_page);
+    }
     adapter->send_page = NULL;
     adapter->recv_page = NULL;
     adapter->message_page = NULL;
-    adapter->send_page_mapped = FALSE;
-    adapter->recv_page_mapped = FALSE;
-}
-
-/* The BAR descriptor is supplied by the host-side vGPU implementation.  Do
- * not map it as RAM unless the entire page belongs to guest physical memory.
- * In particular, stale host PFNs can be above the guest's RAM limit. */
-static BOOLEAN osvgpu_wddm_pfn_in_guest_ram(uint64_t pfn)
-{
-    PPHYSICAL_MEMORY_RANGE ranges;
-    PHYSICAL_ADDRESS page_start;
-    ULONGLONG page_end;
-    ULONG index;
-    BOOLEAN found = FALSE;
-
-    if (pfn > ((ULONGLONG)-1 >> PAGE_SHIFT))
-        return FALSE;
-    page_start.QuadPart = (LONGLONG)(pfn << PAGE_SHIFT);
-    page_end = (ULONGLONG)page_start.QuadPart + PAGE_SIZE;
-    if (page_end < (ULONGLONG)page_start.QuadPart)
-        return FALSE;
-
-    ranges = MmGetPhysicalMemoryRanges();
-    if (ranges == NULL)
-        return FALSE;
-    for (index = 0; ; ++index) {
-        ULONGLONG start = (ULONGLONG)ranges[index].BaseAddress.QuadPart;
-        ULONGLONG length = (ULONGLONG)ranges[index].NumberOfBytes.QuadPart;
-        ULONGLONG end = start + length;
-
-        if (length == 0)
-            break;
-        if (end >= start &&
-            (ULONGLONG)page_start.QuadPart >= start && page_end <= end) {
-            found = TRUE;
-            break;
-        }
-    }
-    ExFreePool(ranges);
-    return found;
 }
 
 static NTSTATUS osvgpu_wddm_prepare_rings(osvgpu_wddm_adapter *adapter)
 {
     ULONG send_lo, send_hi, recv_lo, recv_hi;
-    uint64_t send_pfn, recv_pfn;
-    int send_in_page, recv_in_page;
-    int send_decode, recv_decode;
-    BOOLEAN send_in_ram = FALSE, recv_in_ram = FALSE;
-    BOOLEAN reuse_descriptors = FALSE;
-    PHYSICAL_ADDRESS physical;
     LARGE_INTEGER system_time;
     NTSTATUS status;
 
@@ -788,13 +738,7 @@ static NTSTATUS osvgpu_wddm_prepare_rings(osvgpu_wddm_adapter *adapter)
     osvgpu_wddm_record_qword(L"RingPrepareAttemptTime100ns",
                              (ULONGLONG)system_time.QuadPart);
     osvgpu_wddm_record_qword(L"RingPreparePathTrace", 0);
-    osvgpu_wddm_record_qword(L"RingDecodeSendResultTrace", 0);
-    osvgpu_wddm_record_qword(L"RingDecodeRecvResultTrace", 0);
-    osvgpu_wddm_record_qword(L"RingMapSendStatusTrace", STATUS_PENDING);
-    osvgpu_wddm_record_qword(L"RingMapRecvStatusTrace", STATUS_PENDING);
-    osvgpu_wddm_record_qword(L"RingSendPfnGuestRamTrace", 0);
-    osvgpu_wddm_record_qword(L"RingRecvPfnGuestRamTrace", 0);
-    osvgpu_wddm_record_qword(L"RingDescriptorValidationTrace", 0);
+    osvgpu_wddm_record_qword(L"RingInheritedDescriptorTrace", 0);
     osvgpu_wddm_record_qword(L"RingAllocSendStatusTrace", STATUS_PENDING);
     osvgpu_wddm_record_qword(L"RingAllocRecvStatusTrace", STATUS_PENDING);
     osvgpu_wddm_record_qword(L"RingPrepareStatusTrace", STATUS_PENDING);
@@ -814,72 +758,13 @@ static NTSTATUS osvgpu_wddm_prepare_rings(osvgpu_wddm_adapter *adapter)
                              (ULONGLONG)recv_lo |
                              ((ULONGLONG)recv_hi << 32));
 
-    send_decode = osvgpu_ring_desc_decode(send_hi, send_lo, &send_pfn,
-                                           &send_in_page);
-    recv_decode = osvgpu_ring_desc_decode(recv_hi, recv_lo, &recv_pfn,
-                                           &recv_in_page);
-    osvgpu_wddm_record_qword(L"RingDecodeSendResultTrace",
-                             (ULONGLONG)(ULONG)send_decode);
-    osvgpu_wddm_record_qword(L"RingDecodeRecvResultTrace",
-                             (ULONGLONG)(ULONG)recv_decode);
-    if (send_decode == OSVGPU_OK && recv_decode == OSVGPU_OK) {
-        if (!send_in_page || !recv_in_page)
-            return STATUS_DEVICE_CONFIGURATION_ERROR;
-        send_in_ram = osvgpu_wddm_pfn_in_guest_ram(send_pfn);
-        recv_in_ram = osvgpu_wddm_pfn_in_guest_ram(recv_pfn);
-        osvgpu_wddm_record_qword(L"RingSendPfnGuestRamTrace", send_in_ram);
-        osvgpu_wddm_record_qword(L"RingRecvPfnGuestRamTrace", recv_in_ram);
-        if (send_in_ram && recv_in_ram) {
-            osvgpu_wddm_record_qword(L"RingDescriptorValidationTrace", 1);
-            osvgpu_wddm_record_qword(L"RingPreparePathTrace", 1);
-            physical.QuadPart = (LONGLONG)(send_pfn << PAGE_SHIFT);
-            adapter->send_page = MmMapIoSpace(physical, PAGE_SIZE, MmNonCached);
-            status = adapter->send_page != NULL ? STATUS_SUCCESS :
-                                                  STATUS_INSUFFICIENT_RESOURCES;
-            osvgpu_wddm_record_qword(L"RingMapSendStatusTrace", (ULONG)status);
-            if (adapter->send_page != NULL) {
-                adapter->send_page_mapped = TRUE;
-                physical.QuadPart = (LONGLONG)(recv_pfn << PAGE_SHIFT);
-                adapter->recv_page = MmMapIoSpace(physical, PAGE_SIZE,
-                                                   MmNonCached);
-                status = adapter->recv_page != NULL ? STATUS_SUCCESS :
-                                                      STATUS_INSUFFICIENT_RESOURCES;
-                osvgpu_wddm_record_qword(L"RingMapRecvStatusTrace",
-                                         (ULONG)status);
-                if (adapter->recv_page != NULL) {
-                    adapter->recv_page_mapped = TRUE;
-                    reuse_descriptors = TRUE;
-                } else {
-                    MmUnmapIoSpace(adapter->send_page, PAGE_SIZE);
-                    adapter->send_page = NULL;
-                    adapter->send_page_mapped = FALSE;
-                }
-            }
-            if (!reuse_descriptors)
-                osvgpu_wddm_record_qword(L"RingDescriptorValidationTrace", 2);
-        } else {
-            /* Host descriptors were well-formed but point outside guest RAM. */
-            osvgpu_wddm_record_qword(L"RingDescriptorValidationTrace", 3);
-        }
-    }
-    if (reuse_descriptors) {
-        adapter->send_pfn = send_pfn;
-        adapter->recv_pfn = recv_pfn;
-        adapter->rings_published = TRUE;
-        osvgpu_wddm_record_qword(L"RingReuseModeTrace", 1);
-        osvgpu_wddm_record_qword(L"RingReuseSendPfnTrace", send_pfn);
-        osvgpu_wddm_record_qword(L"RingReuseRecvPfnTrace", recv_pfn);
-        return STATUS_SUCCESS;
-    }
-
-    if (send_decode != OSVGPU_OK || recv_decode != OSVGPU_OK) {
-        if ((send_lo & 0x8u) != 0 || (recv_lo & 0x8u) != 0)
-            return STATUS_DEVICE_CONFIGURATION_ERROR;
-    }
-
-    if (send_decode == OSVGPU_OK && recv_decode == OSVGPU_OK &&
-        (!send_in_page || !recv_in_page))
+    /* A warm reboot can retain the host's descriptors after Windows has
+     * lost ownership of the pages. A fresh adapter can neither adopt those
+     * PFNs nor replace live rings without a host worker reset. */
+    if (((send_lo | recv_lo) & OSVGPU_DESC_VALID) != 0) {
+        osvgpu_wddm_record_qword(L"RingInheritedDescriptorTrace", 1);
         return STATUS_DEVICE_CONFIGURATION_ERROR;
+    }
 
     osvgpu_wddm_record_qword(L"RingPreparePathTrace", 3);
     adapter->send_page = osvgpu_wddm_alloc_page();
