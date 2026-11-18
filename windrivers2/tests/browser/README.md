@@ -79,6 +79,30 @@ Receive-Job $counters -Wait
 
 Correlate the Edge `--type=gpu-process` PID, adapter LUID and active 3D engine with the active adapter and renderer from the GPU report. If adapter attribution or PID sampling is missing, use a GPU activity ETW trace (DxgKrnl and process events) to map engine activity to the adapter and process before claiming hardware acceleration. Compare against both software modes, since DWM can use a hardware composition engine even when WebGL uses software. Classify rendering correctness from the readbacks and presentation from the console recording. Compare repeated runs of the same mode and keep the software-control results alongside them.
 
+## Rebuild the Windows shader compiler
+
+The standalone build uses Mesa 26.3.0
+(`0a6fa60abb737d26ac8a316a4aad7c9ddf64f9e4`) and vkd3d headers at
+`cf315f982ada1f3eca5feb05246c20e9f0751bdc`. Supply Git checkouts of those
+revisions and the matching amd64 `libvkd3d-shader-1.dll`. The configuration
+copies Mesa into the build directory and links the NAK backend with this
+checkout's `src/compiler/compiler.c` and `src/shader.c`.
+
+Put Meson, Ninja, MinGW-w64 POSIX GCC, bindgen, cbindgen, and the Rust tools
+on `PATH`. Use Rust with the `x86_64-pc-windows-gnu` target installed and
+make libclang available to bindgen. Run from the repository root.
+
+```sh
+python3 windrivers2/tools/configure_windows_compiler.py --rustc "$rustc" \
+  --standalone "$build_root" "$mesa_repo" "$vkd3d_repo" "$vkd3d_dll"
+ninja -C "$build_root/mesa-nak-windows" src/nouveau/compiler/osvgpu-shader-compiler.dll
+```
+
+Keep the compiler ABI probe results for `vs_4_0`, `vs_4_1` and the
+`textured-draw.ps.dxbc` fixture with the package hashes and toolchain versions.
+Build the UMD with `OSVGPU_ENABLE_D3D10_CLEAR=1` and
+`OSVGPU_EXPERIMENTAL_D3D10_1=1` to match the G03 baseline.
+
 ## Signed baseline observations on G03
 
 The signed `0f5aacf` baseline package `.325` was built with
