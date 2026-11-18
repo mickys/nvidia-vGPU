@@ -1,0 +1,44 @@
+#include "osvgpu/shader.h"
+#include <assert.h>
+#include <stdio.h>
+#include <string.h>
+int main(void)
+{
+    uint32_t stage, count;
+    const uint32_t vs[] = {0x10040, 3, 0x0100003e}; /* vs_4_0; ret */
+    const uint32_t custom[] = {0x40, 6, 53, 3, 0xdeadbeef, 0x0100003e};
+    uint32_t bad[] = {0x40, 3, 0x0100003e};
+    assert(!osvgpu_shader_validate(vs, 3, &stage, &count));
+    assert(stage == OSVGPU_SHADER_VERTEX && count == 3);
+    assert(!osvgpu_shader_validate(custom, 6, &stage, &count));
+    assert(stage == OSVGPU_SHADER_PIXEL && count == 6);
+    assert(osvgpu_shader_validate(vs, 2, &stage, &count));
+    bad[1] = 0xffffffff;
+    assert(osvgpu_shader_validate(bad, 3, &stage, &count));
+    bad[1] = 3; bad[2] = 0; /* zero length must not loop forever */
+    assert(osvgpu_shader_validate(bad, 3, &stage, &count));
+    bad[2] = 0x0200003e; /* instruction crosses end */
+    assert(osvgpu_shader_validate(bad, 3, &stage, &count));
+    bad[2] = 53; /* truncated custom-data count */
+    assert(osvgpu_shader_validate(bad, 3, &stage, &count));
+    bad[0] = 0x30040; bad[2] = 0x0100003e;
+    assert(osvgpu_shader_validate(bad, 3, &stage, &count));
+    bad[0] = 0x50;
+    assert(osvgpu_shader_validate(bad, 3, &stage, &count));
+    uint32_t sph[32]; unsigned char code[112], image[8192];
+    size_t size, used;
+    for (unsigned i=0;i<32;i++) sph[i]=0xa5000000u+i;
+    memset(code,0x3c,sizeof(code)); memset(image,0xcc,sizeof(image));
+    assert(!osvgpu_shader_image_size(sizeof(code),sizeof(image),&size) && size==4096);
+    assert(!osvgpu_shader_image_pack(sph,code,sizeof(code),image,size,&used) && used==240);
+    assert(!memcmp(image,sph,128) && !memcmp(image+128,code,sizeof(code)));
+    for (size_t i=used;i<size;i++) assert(image[i]==0);
+    for (size_t i=size;i<sizeof(image);i++) assert(image[i]==0xcc);
+    assert(osvgpu_shader_image_size(0,4096,&size));
+    assert(osvgpu_shader_image_size(15,4096,&size));
+    assert(osvgpu_shader_image_size(112,4095,&size));
+    assert(osvgpu_shader_image_size(UINT32_MAX-15u,4096,&size));
+    assert(osvgpu_shader_image_pack(sph,code,sizeof(code),image,128,&used) && used==0);
+    puts("shader framing/image layout ok");
+    return 0;
+}

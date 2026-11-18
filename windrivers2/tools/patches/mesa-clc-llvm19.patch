@@ -1,0 +1,10 @@
+--- a/src/compiler/clc/clc_helpers.cpp
++++ b/src/compiler/clc/clc_helpers.cpp
+@@ -54,7 +54,6 @@
+ #include <clang/Frontend/TextDiagnosticPrinter.h>
+ #include <clang/Frontend/Utils.h>
+ #include <clang/Basic/TargetInfo.h>
+-#include <clang/Options/OptionUtils.h>
+ 
+ #include <spirv-tools/libspirv.h>
+ #include <spirv-tools/libspirv.hpp>

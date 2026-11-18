@@ -1,0 +1,325 @@
+CC ?= gcc
+CFLAGS ?= -std=c11 -Wall -Wextra -Werror -Iinclude
+BUILD := build
+
+.PHONY: test win wddm-check wddm wddm-package wddm-status wddm-umd-probe clean FORCE
+
+FORCE:
+
+test: $(BUILD)/test_mip_layout $(BUILD)/test_texture $(BUILD)/test_wire $(BUILD)/test_ioctl_access $(BUILD)/test_shader $(BUILD)/test_draw
+	$(BUILD)/test_mip_layout
+	$(BUILD)/test_texture
+	$(BUILD)/test_wire
+	$(BUILD)/test_ioctl_access
+	$(BUILD)/test_shader
+	$(BUILD)/test_draw
+
+$(BUILD)/test_mip_layout: tests/test_mip_layout.c include/osvgpu/mip_layout.h include/osvgpu/umd_protocol.h include/osvgpu/wire.h
+	mkdir -p $(BUILD)
+	$(CC) $(CFLAGS) -o $@ $<
+
+$(BUILD)/test_wire: src/wire.c tests/test_wire.c include/osvgpu/wire.h include/osvgpu/mip_layout.h include/osvgpu/escape.h
+	mkdir -p $(BUILD)
+	$(CC) $(CFLAGS) -o $@ src/wire.c tests/test_wire.c
+
+$(BUILD)/test_draw: include/osvgpu/texture.h include/osvgpu/mip_layout.h src/draw.c src/wire.c tests/test_draw.c include/osvgpu/draw.h include/osvgpu/umd_protocol.h include/osvgpu/wire.h
+	mkdir -p $(BUILD)
+	$(CC) $(CFLAGS) -o $@ src/draw.c src/wire.c tests/test_draw.c
+
+$(BUILD)/test_shader: src/shader.c tests/test_shader.c include/osvgpu/shader.h
+	mkdir -p $(BUILD)
+	$(CC) $(CFLAGS) -o $@ src/shader.c tests/test_shader.c
+
+$(BUILD)/test_ioctl_access: tests/test_ioctl_access.c include/osvgpu/ioctl.h
+	mkdir -p $(BUILD)
+	$(CC) $(CFLAGS) -o $@ tests/test_ioctl_access.c
+
+WINCC := x86_64-w64-mingw32-gcc
+WINCFLAGS := -std=c11 -Wall -Wextra -Werror -Iinclude -I/usr/x86_64-w64-mingw32/include/ddk -ffreestanding -fno-stack-protector -fno-builtin -mno-stack-arg-probe
+
+win: $(BUILD)/osvgpu.sys $(BUILD)/osvgpu-handshake.exe
+
+# Compile the WDDM entry against official SDK/WDK headers without requiring
+# MSVC's Windows linker. The resulting object is only an ABI/syntax check.
+CLANG ?= clang
+CLANGXX ?= clang++
+SDK_SHARED ?=
+SDK_UM ?=
+WDK_UM ?=
+OSVGPU_D3D_UMD_INTERFACE_VERSION ?= 0xB003
+OSVGPU_ENABLE_D3D10_CLEAR ?= 0
+OSVGPU_DDI_TRACE ?= 0
+OSVGPU_EXPERIMENTAL_D3D10_1 ?= 0
+WDK_SHARED ?=
+WDK_KM ?=
+WDK_KM_LIB ?=
+LLD_LINK ?= lld-link
+WDDM_CFLAGS := -target x86_64-pc-windows-msvc -fms-extensions -D_AMD64_ -DAMD64 \
+	-D_WIN32_WINNT=0x0A00 -DNTDDI_VERSION=0x0A00000C \
+	-DDXGKDDI_INTERFACE_VERSION=DXGKDDI_INTERFACE_VERSION_WDDM2_9 -DOSVGPU_WDDM_MINIPORT \
+	-Wno-ignored-pragmas -Wno-unknown-attributes -Wno-pragma-pack -Wno-visibility \
+	-Iinclude -I$(SDK_SHARED) -I$(WDK_SHARED) -I$(WDK_KM)/crt -I$(WDK_KM)
+
+wddm-check:
+	test -n "$(SDK_SHARED)" -a -n "$(WDK_SHARED)" -a -n "$(WDK_KM)"
+	mkdir -p $(BUILD)
+	$(CLANG) $(WDDM_CFLAGS) -c -o $(BUILD)/wddm.o src/kmd/wddm.c
+
+# User-mode CPU harness for the real allocation-cleanup MPO callback. It uses
+# WDK ABI types but imports no kernel services and never opens a GPU device.
+WIN_KERNEL32_IMPORT ?= /usr/x86_64-w64-mingw32/lib/libkernel32.a
+$(BUILD)/test_wddm_mpo.exe: tests/test_wddm_mpo.c src/kmd/osvgpu_wddm_mpo.inc
+	mkdir -p $(BUILD)
+	$(CLANG) $(WDDM_CFLAGS) -O2 -c -o $(BUILD)/test_wddm_mpo.obj $<
+	$(LLD_LINK) /entry:mainCRTStartup /subsystem:console /nodefaultlib /out:$@ \
+	  $(BUILD)/test_wddm_mpo.obj $(WIN_KERNEL32_IMPORT)
+
+# Link a real WDDM miniport image. The WDK display support library requires
+# BufferOverflowK.lib for its compiler security-cookie helpers.
+wddm: $(BUILD)/osvgpu-wddm.sys
+
+WINRC ?= x86_64-w64-mingw32-windres
+
+$(BUILD)/%-version.rc: src/kmd/osvgpu-wddm.inf tools/gen_windows_version.py
+	python3 tools/gen_windows_version.py --inf $< --kind $* --output $@
+
+$(BUILD)/%-version.obj: $(BUILD)/%-version.rc
+	$(WINRC) -O coff -i $< -o $@
+
+$(BUILD)/osvgpu-wddm.sys: $(BUILD)/wddm.obj $(BUILD)/wire-wddm.obj $(BUILD)/draw-wddm.obj $(BUILD)/kmd-version.obj
+	test -n "$(SDK_SHARED)" -a -n "$(WDK_SHARED)" -a -n "$(WDK_KM)" -a -n "$(WDK_KM_LIB)"
+	test -f "$(WDK_KM_LIB)/displib.lib" -a -f "$(WDK_KM_LIB)/ntoskrnl.lib" -a -f "$(WDK_KM_LIB)/hal.lib" -a -f "$(WDK_KM_LIB)/BufferOverflowK.lib"
+	$(LLD_LINK) /dll /driver /entry:DriverEntry /subsystem:native /nodefaultlib /out:$@ \
+	  /section:.retplne,R \
+	  $(BUILD)/wddm.obj $(BUILD)/wire-wddm.obj $(BUILD)/draw-wddm.obj $(BUILD)/kmd-version.obj \
+	  "$(WDK_KM_LIB)/displib.lib" "$(WDK_KM_LIB)/ntoskrnl.lib" \
+	  "$(WDK_KM_LIB)/hal.lib" "$(WDK_KM_LIB)/BufferOverflowK.lib"
+
+$(BUILD)/wddm.obj: src/kmd/wddm.c src/kmd/osvgpu_wddm_mpo.inc include/osvgpu/texture.h include/osvgpu/mip_layout.h include/osvgpu/wire.h include/osvgpu/escape.h include/osvgpu/umd_protocol.h include/osvgpu/draw.h
+	mkdir -p $(BUILD)
+	$(CLANG) $(WDDM_CFLAGS) -c -o $@ $<
+
+$(BUILD)/draw-wddm.obj: src/draw.c include/osvgpu/texture.h include/osvgpu/mip_layout.h include/osvgpu/draw.h include/osvgpu/umd_protocol.h include/osvgpu/wire.h
+	$(CLANG) $(WDDM_CFLAGS) -c -o $@ $<
+
+$(BUILD)/wire-wddm.obj: src/wire.c include/osvgpu/wire.h include/osvgpu/mip_layout.h include/osvgpu/escape.h
+	$(CLANG) $(WDDM_CFLAGS) -c -o $@ $<
+
+$(BUILD)/osvgpu.sys: src/kmd/osvgpu.c src/kmd/kmem.c src/wire.c include/osvgpu/wire.h include/osvgpu/ioctl.h
+	mkdir -p $(BUILD)
+	$(WINCC) -shared -Wl,--subsystem,native -Wl,-e,DriverEntry -nostartfiles -nostdlib \
+	  $(WINCFLAGS) -o $@ src/kmd/osvgpu.c src/kmd/kmem.c src/wire.c -lntoskrnl -lhal
+
+$(BUILD)/osvgpu-handshake.exe: src/um/handshake.c include/osvgpu/ioctl.h
+	mkdir -p $(BUILD)
+	$(WINCC) -std=c11 -Wall -Wextra -Werror -Iinclude -o $@ src/um/handshake.c
+
+clean:
+	rm -rf $(BUILD)
+
+# Build an isolated, test-signed PnP package, including its signed catalog.
+OSVGPU_CERT ?= build/osvgpu-test-leaf.pem
+OSVGPU_KEY ?= build/osvgpu-key.pem
+OSVGPU_CERT_DER ?= build/osvgpu-test-leaf.cer
+OSVGPU_CA_CERT ?= build/osvgpu-test-ca.pem
+OSVGPU_CA_KEY ?= build/osvgpu-test-ca-key.pem
+OSVGPU_CA_DER ?= build/osvgpu-test-ca.cer
+OSVGPU_SIGN ?= osslsigncode
+OSVGPU_PACKAGE_DIR ?= out/osvgpu-wddm
+OSVGPU_COMPILER_DLLS = osvgpu-shader-compiler.dll libvkd3d-shader-1.dll libgcc_s_seh-1.dll libwinpthread-1.dll
+OSVGPU_CATGEN ?= vendor/generate-cat-file/gencat.sh
+OSVGPU_HARDWARE_ID ?= PCI\VEN_10DE&DEV_26B1&SUBSYS_170E10DE
+OSVGPU_CAT_OS ?= _v100_X64_24H2
+OSVGPU_CAT_OS_ATTR ?= 2:10.0
+OPENSSL ?= openssl
+$(BUILD)/osvgpu-test-ca-key.pem:
+	$(OPENSSL) genrsa -out $@ 2048
+$(BUILD)/osvgpu-test-ca.pem: $(BUILD)/osvgpu-test-ca-key.pem
+	$(OPENSSL) req -new -x509 -key $< -out $@ -days 3650 -sha256 \
+	  -subj "/CN=osvgpu test CA" \
+	  -addext "basicConstraints=critical,CA:TRUE,pathlen:1" \
+	  -addext "keyUsage=critical,keyCertSign,cRLSign" \
+	  -addext "subjectKeyIdentifier=hash"
+$(BUILD)/osvgpu-test-leaf.csr: $(OSVGPU_KEY)
+	$(OPENSSL) req -new -key $< -out $@ -sha256 -subj "/CN=osvgpu test signing" \
+	  -addext "basicConstraints=critical,CA:FALSE" \
+	  -addext "keyUsage=critical,digitalSignature" \
+	  -addext "extendedKeyUsage=codeSigning" \
+	  -addext "subjectKeyIdentifier=hash"
+$(BUILD)/osvgpu-test-leaf.pem: $(BUILD)/osvgpu-test-leaf.csr $(BUILD)/osvgpu-test-ca.pem $(OSVGPU_CA_KEY)
+	$(OPENSSL) x509 -req -copy_extensions copy -in $< -CA $(BUILD)/osvgpu-test-ca.pem -CAkey $(OSVGPU_CA_KEY) -CAcreateserial -out $@ -days 3650 -sha256
+$(BUILD)/osvgpu-test-leaf.cer: $(BUILD)/osvgpu-test-leaf.pem
+	$(OPENSSL) x509 -in $< -outform DER -out $@
+$(BUILD)/osvgpu-test-ca.cer: $(BUILD)/osvgpu-test-ca.pem
+	$(OPENSSL) x509 -in $< -outform DER -out $@
+wddm-package: $(BUILD)/osvgpu-wddm.sys $(BUILD)/osvgpu-wddm-umd.dll $(BUILD)/osvgpu-install-wddm.exe $(BUILD)/osvgpu-wddm-status.exe $(BUILD)/osvgpu-copy-escape.exe $(BUILD)/osvgpu-graphics-clear-test.exe $(BUILD)/osvgpu-d3d10-clear-test.exe $(BUILD)/osvgpu-d3d10-present-test.exe $(BUILD)/osvgpu-test-leaf.cer $(BUILD)/osvgpu-test-ca.cer src/kmd/osvgpu-wddm.inf tools/stage_shader_compiler.py tools/check_umd_exports.py
+	python3 tools/check_umd_exports.py $(BUILD)/osvgpu-wddm-umd.dll
+	test -f "$(OSVGPU_CERT)" -a -f "$(OSVGPU_CERT_DER)" -a -f "$(OSVGPU_CA_CERT)" -a -f "$(OSVGPU_CA_DER)" -a -f "$(OSVGPU_KEY)" -a -f "$(OSVGPU_CA_KEY)"
+	test -x "$(OSVGPU_CATGEN)"
+	mkdir -p "$(OSVGPU_PACKAGE_DIR)"
+	cp src/kmd/osvgpu-wddm.inf "$(OSVGPU_PACKAGE_DIR)/osvgpu-wddm.inf"
+	cp $(BUILD)/osvgpu-install-wddm.exe "$(OSVGPU_PACKAGE_DIR)/osvgpu-install-wddm.exe"
+	cp $(BUILD)/osvgpu-wddm-status.exe "$(OSVGPU_PACKAGE_DIR)/osvgpu-wddm-status.exe"
+	cp $(BUILD)/osvgpu-copy-escape.exe "$(OSVGPU_PACKAGE_DIR)/osvgpu-copy-escape.exe"
+	cp $(BUILD)/osvgpu-graphics-clear-test.exe "$(OSVGPU_PACKAGE_DIR)/osvgpu-graphics-clear-test.exe"
+	cp $(BUILD)/osvgpu-d3d10-clear-test.exe "$(OSVGPU_PACKAGE_DIR)/osvgpu-d3d10-clear-test.exe"
+	cp $(BUILD)/osvgpu-d3d10-present-test.exe "$(OSVGPU_PACKAGE_DIR)/osvgpu-d3d10-present-test.exe"
+	cp $(BUILD)/osvgpu-wddm-umd.dll "$(OSVGPU_PACKAGE_DIR)/osvgpu-wddm-umd.dll"
+	python3 tools/stage_shader_compiler.py --destination "$(OSVGPU_PACKAGE_DIR)"
+	cp "$(OSVGPU_CERT_DER)" "$(OSVGPU_PACKAGE_DIR)/osvgpu-test-publisher.cer"
+	cp "$(OSVGPU_CA_DER)" "$(OSVGPU_PACKAGE_DIR)/osvgpu-test-root.cer"
+	cp "$(OSVGPU_CA_CERT)" "$(OSVGPU_PACKAGE_DIR)/osvgpu-test-root.pem"
+	cp "$(OSVGPU_CERT)" "$(OSVGPU_PACKAGE_DIR)/osvgpu-test-publisher.pem"
+	cp "$(OSVGPU_CA_CERT)" "$(OSVGPU_PACKAGE_DIR)/osvgpu-test-ca-chain.pem"
+	rm -f "$(OSVGPU_PACKAGE_DIR)/osvgpu-wddm.sys" "$(OSVGPU_PACKAGE_DIR)/osvgpu-wddm-umd.dll" "$(OSVGPU_PACKAGE_DIR)/osvgpu-wddm.cat.unsigned" "$(OSVGPU_PACKAGE_DIR)/osvgpu-wddm.cat"
+	$(OSVGPU_SIGN) sign -certs "$(OSVGPU_CERT)" -key "$(OSVGPU_KEY)" -ac "$(OSVGPU_CA_CERT)" -h sha256 -n "osvgpu experimental WDDM miniport" -in $(BUILD)/osvgpu-wddm.sys -out "$(OSVGPU_PACKAGE_DIR)/osvgpu-wddm.sys"
+	$(OSVGPU_SIGN) sign -certs "$(OSVGPU_CERT)" -key "$(OSVGPU_KEY)" -ac "$(OSVGPU_CA_CERT)" -h sha256 -n "osvgpu experimental D3D adapter DDI" -in "$(BUILD)/osvgpu-wddm-umd.dll" -out "$(OSVGPU_PACKAGE_DIR)/osvgpu-wddm-umd.dll"
+	for dll in $(OSVGPU_COMPILER_DLLS); do \
+	  $(OSVGPU_SIGN) sign -certs "$(OSVGPU_CERT)" -key "$(OSVGPU_KEY)" -ac "$(OSVGPU_CA_CERT)" -h sha256 -n "osvgpu shader compiler dependency" -in "$(OSVGPU_PACKAGE_DIR)/$$dll" -out "$(OSVGPU_PACKAGE_DIR)/$$dll.signed" && \
+	  mv "$(OSVGPU_PACKAGE_DIR)/$$dll.signed" "$(OSVGPU_PACKAGE_DIR)/$$dll" || exit 1; \
+	done
+	cd "$(OSVGPU_PACKAGE_DIR)" && "$(abspath $(OSVGPU_CATGEN))" -o osvgpu-wddm.cat.unsigned -h '$(OSVGPU_HARDWARE_ID)' -O '$(OSVGPU_CAT_OS)' -A '$(OSVGPU_CAT_OS_ATTR)' osvgpu-wddm.inf osvgpu-wddm.sys osvgpu-wddm-umd.dll $(OSVGPU_COMPILER_DLLS) osvgpu-compiler-notices.txt osvgpu-graphics-clear-test.exe osvgpu-d3d10-clear-test.exe osvgpu-d3d10-present-test.exe
+	$(OSVGPU_SIGN) sign -certs "$(OSVGPU_CERT)" -key "$(OSVGPU_KEY)" -ac "$(OSVGPU_CA_CERT)" -h sha256 -n "osvgpu experimental WDDM catalog" -in "$(OSVGPU_PACKAGE_DIR)/osvgpu-wddm.cat.unsigned" -out "$(OSVGPU_PACKAGE_DIR)/osvgpu-wddm.cat"
+	rm "$(OSVGPU_PACKAGE_DIR)/osvgpu-wddm.cat.unsigned"
+	$(OSVGPU_SIGN) verify -CAfile "$(OSVGPU_CA_CERT)" -in "$(OSVGPU_PACKAGE_DIR)/osvgpu-wddm.cat"
+	$(OSVGPU_SIGN) verify -CAfile "$(OSVGPU_CA_CERT)" -in "$(OSVGPU_PACKAGE_DIR)/osvgpu-wddm.sys" -catalog "$(OSVGPU_PACKAGE_DIR)/osvgpu-wddm.cat"
+	$(OSVGPU_SIGN) verify -CAfile "$(OSVGPU_CA_CERT)" -in "$(OSVGPU_PACKAGE_DIR)/osvgpu-wddm-umd.dll" -catalog "$(OSVGPU_PACKAGE_DIR)/osvgpu-wddm.cat"
+	for dll in $(OSVGPU_COMPILER_DLLS); do \
+	  $(OSVGPU_SIGN) verify -CAfile "$(OSVGPU_CA_CERT)" -in "$(OSVGPU_PACKAGE_DIR)/$$dll" -catalog "$(OSVGPU_PACKAGE_DIR)/osvgpu-wddm.cat" || exit 1; \
+	done
+
+
+$(BUILD)/umd-trace.config: FORCE
+	mkdir -p $(BUILD)
+	@if ! test -f $@ || test "$$(cat $@)" != "$(OSVGPU_DDI_TRACE) $(OSVGPU_ENABLE_D3D10_CLEAR) $(OSVGPU_D3D_UMD_INTERFACE_VERSION) $(OSVGPU_EXPERIMENTAL_D3D10_1)"; then echo "$(OSVGPU_DDI_TRACE) $(OSVGPU_ENABLE_D3D10_CLEAR) $(OSVGPU_D3D_UMD_INTERFACE_VERSION) $(OSVGPU_EXPERIMENTAL_D3D10_1)" > $@; fi
+
+$(BUILD)/osvgpu-wddm-umd.dll: src/um/osvgpu_umd_stub.c include/osvgpu/texture.h include/osvgpu/mip_layout.h src/um/osvgpu_umd_shader.inc src/um/osvgpu_umd_pipeline.inc src/um/osvgpu_umd_states.inc src/um/osvgpu_umd_draw.inc src/um/osvgpu_umd_copy.inc src/um/osvgpu_umd_mip.inc include/osvgpu/draw.h src/shader.c include/osvgpu/shader.h include/osvgpu/compiler.h $(BUILD)/umd-version.obj include/osvgpu/umd_protocol.h include/osvgpu/wire.h include/dxmini.h Makefile $(BUILD)/umd-trace.config
+	test -f "$(WDK_UM)/d3d10umddi.h" -a -f "$(SDK_UM)/dxgiddi.h"
+	mkdir -p $(BUILD)
+	$(WINCC) -std=c11 -Wall -Wextra -Werror -Iinclude \
+	  -DD3D_UMD_INTERFACE_VERSION=$(OSVGPU_D3D_UMD_INTERFACE_VERSION) \
+	  -DOSVGPU_ENABLE_D3D10_CLEAR=$(OSVGPU_ENABLE_D3D10_CLEAR) \
+	  -DOSVGPU_DDI_TRACE=$(OSVGPU_DDI_TRACE) -DOSVGPU_EXPERIMENTAL_D3D10_1=$(OSVGPU_EXPERIMENTAL_D3D10_1) \
+	  -idirafter "$(WDK_UM)" -idirafter "$(SDK_UM)" \
+	  -idirafter "$(WDK_SHARED)" -idirafter "$(SDK_SHARED)" \
+	  -shared -o $@ $< src/shader.c $(BUILD)/umd-version.obj
+
+$(BUILD)/osvgpu-install-wddm.exe: src/um/install_wddm.c
+	mkdir -p $(BUILD)
+	$(WINCC) -std=c11 -Wall -Wextra -Werror -o $@ $< -lnewdev
+
+# Guest-side verifier for the miniport's bounded COPY0 startup trace.
+wddm-status: $(BUILD)/osvgpu-wddm-status.exe
+wddm-umd-probe: $(BUILD)/osvgpu-umd-probe.exe
+
+$(BUILD)/osvgpu-graphics-clear-test.exe: src/um/osvgpu_graphics_clear_test.c include/osvgpu/escape.h include/osvgpu/umd_protocol.h
+	mkdir -p $(BUILD)
+	$(WINCC) -std=c11 -Wall -Wextra -Werror -Iinclude -idirafter $(SDK_SHARED) -municode -o $@ $<
+
+$(BUILD)/osvgpu-d3d10-clear-test.exe: src/um/osvgpu_d3d10_clear_test.cpp
+	mkdir -p $(BUILD)
+	$(CLANGXX) --target=x86_64-w64-windows-gnu -std=c++17 -Wall -Wextra -Werror \
+	  -fno-exceptions -fno-rtti -nostdlib++ -municode -o $@ $< -ld3d10 -ldxgi
+
+$(BUILD)/osvgpu-d3d10-sequence-test.exe: src/um/osvgpu_d3d10_clear_test.cpp
+	mkdir -p $(BUILD)
+	$(CLANGXX) --target=x86_64-w64-windows-gnu -std=c++17 -Wall -Wextra -Werror \
+	  -DOSVGPU_CLEAR_TEST_FRAMES=32 -fno-exceptions -fno-rtti -nostdlib++ -municode -o $@ $< -ld3d10 -ldxgi
+
+$(BUILD)/osvgpu-vsync-test.exe: src/um/osvgpu_vsync_test.c include/osvgpu/umd_protocol.h
+	mkdir -p $(BUILD)
+	$(WINCC) -std=c11 -Wall -Wextra -Werror -Iinclude -idirafter $(SDK_SHARED) -municode -o $@ $<
+
+$(BUILD)/osvgpu-display-modes-test.exe: src/um/osvgpu_display_modes_test.cpp
+	mkdir -p $(BUILD)
+	$(CLANGXX) --target=x86_64-w64-windows-gnu -std=c++17 -Wall -Wextra -Werror \
+	  -fno-exceptions -fno-rtti -nostdlib++ -municode -o $@ $<
+
+$(BUILD)/osvgpu-d3d11-clear-test.exe: src/um/osvgpu_d3d11_clear_test.cpp src/um/osvgpu_test_adapter.hpp
+	mkdir -p $(BUILD)
+	$(CLANGXX) --target=x86_64-w64-windows-gnu -std=c++17 -Wall -Wextra -Werror \
+	  -fno-exceptions -fno-rtti -nostdlib++ -municode -o $@ $< -ld3d11 -ldxgi -ld3dcompiler
+
+$(BUILD)/osvgpu-d3d11-buffers-test.exe: src/um/osvgpu_d3d11_device_test.cpp src/um/osvgpu_test_adapter.hpp src/um/osvgpu_test_buffers.hpp
+	mkdir -p $(BUILD)
+	$(CLANGXX) --target=x86_64-w64-windows-gnu -std=c++17 -Wall -Wextra -Werror \
+	  -DOSVGPU_DEVICE_TEST_BUFFERS=1 -fno-exceptions -fno-rtti -nostdlib++ -municode -o $@ $< -ld3d11 -ldxgi
+
+$(BUILD)/osvgpu-d3d11-d2d-test.exe: src/um/osvgpu_d3d11_device_test.cpp src/um/osvgpu_test_adapter.hpp
+	mkdir -p $(BUILD)
+	$(CLANGXX) --target=x86_64-w64-windows-gnu -std=c++17 -Wall -Wextra -Werror \
+	  -DOSVGPU_DEVICE_TEST_D2D=1 -fno-exceptions -fno-rtti -nostdlib++ -municode -o $@ $< -ld3d11 -ldxgi -ld2d1
+
+$(BUILD)/osvgpu-d3d11-flags-test.exe: src/um/osvgpu_d3d11_device_test.cpp src/um/osvgpu_test_adapter.hpp
+	mkdir -p $(BUILD)
+	$(CLANGXX) --target=x86_64-w64-windows-gnu -std=c++17 -Wall -Wextra -Werror \
+	  -DOSVGPU_DEVICE_TEST_EXTENDED_FLAGS=1 -fno-exceptions -fno-rtti -nostdlib++ -municode -o $@ $< -ld3d11 -ldxgi
+
+$(BUILD)/osvgpu-d3d11-device-test.exe: src/um/osvgpu_d3d11_device_test.cpp src/um/osvgpu_test_adapter.hpp
+	mkdir -p $(BUILD)
+	$(CLANGXX) --target=x86_64-w64-windows-gnu -std=c++17 -Wall -Wextra -Werror \
+	  -fno-exceptions -fno-rtti -nostdlib++ -municode -o $@ $< -ld3d11 -ldxgi
+
+$(BUILD)/osvgpu-d3d10-present-test.exe: src/um/osvgpu_d3d10_present_test.cpp
+	mkdir -p $(BUILD)
+	$(CLANGXX) --target=x86_64-w64-windows-gnu -std=c++17 -Wall -Wextra -Werror \
+	  -fno-exceptions -fno-rtti -nostdlib++ -municode -o $@ $< -ld3d10 -ldxgi -lgdi32 -ldbghelp
+
+$(BUILD)/osvgpu-wddm-status.exe: src/um/wddm_status.c
+	mkdir -p $(BUILD)
+	$(WINCC) -std=c11 -Wall -Wextra -Werror -o $@ $< -ladvapi32
+
+$(BUILD)/osvgpu-copy-escape.exe: src/um/osvgpu_copy_escape.c include/osvgpu/escape.h
+	mkdir -p $(BUILD)
+	$(WINCC) -std=c11 -Wall -Wextra -Werror -Iinclude -municode -o $@ $< -luuid
+
+$(BUILD)/osvgpu-umd-probe.exe: src/um/osvgpu_umd_probe.c include/osvgpu/umd_protocol.h
+	mkdir -p $(BUILD)
+	$(WINCC) -std=c11 -Wall -Wextra -Werror -Iinclude -municode -o $@ $<
+
+# CPU-only executable exercising actual UMD callbacks with a mocked RenderCb.
+$(BUILD)/test_umd_draw.exe: tests/test_umd_draw.c tests/test_umd_copy.inc tests/test_umd_mip.inc tests/test_umd_blend.inc tests/test_umd_hazard.inc include/osvgpu/texture.h src/draw.c src/wire.c $(BUILD)/osvgpu-wddm-umd.dll
+	$(WINCC) -std=c11 -Wall -Wextra -Werror -Iinclude \
+	  -DD3D_UMD_INTERFACE_VERSION=$(OSVGPU_D3D_UMD_INTERFACE_VERSION) \
+	  -DOSVGPU_ENABLE_D3D10_CLEAR=1 -DOSVGPU_DDI_TRACE=0 \
+	  -DOSVGPU_EXPERIMENTAL_D3D10_1=$(OSVGPU_EXPERIMENTAL_D3D10_1) \
+	  -idirafter "$(WDK_UM)" -idirafter "$(SDK_UM)" \
+	  -idirafter "$(WDK_SHARED)" -idirafter "$(SDK_SHARED)" \
+	  -o $@ $< src/shader.c src/draw.c src/wire.c
+
+$(BUILD)/osvgpu-d3d10-draw-test.exe: src/um/osvgpu_d3d10_draw_test.cpp
+	mkdir -p $(BUILD)
+	$(CLANGXX) --target=x86_64-w64-windows-gnu -std=c++17 -Wall -Wextra -Werror \
+	  -fno-exceptions -fno-rtti -nostdlib++ -municode -o $@ $< -ld3d10 -ldxgi
+
+$(BUILD)/osvgpu-d3d10-raster-test.exe: src/um/osvgpu_d3d10_draw_test.cpp
+	mkdir -p $(BUILD)
+	$(CLANGXX) --target=x86_64-w64-windows-gnu -std=c++17 -Wall -Wextra -Werror \
+	  -DOSVGPU_RASTER_MATRIX=1 -fno-exceptions -fno-rtti -nostdlib++ -municode -o $@ $< -ld3d10 -ldxgi
+
+$(BUILD)/compiler-abi-probe.exe: tools/compiler_abi_probe.c include/osvgpu/compiler.h
+	$(WINCC) -std=c11 -Wall -Wextra -Werror -Iinclude -o $@ $<
+
+$(BUILD)/osvgpu-d3d10-cbuf-test.exe: src/um/osvgpu_d3d10_draw_test.cpp
+	mkdir -p $(BUILD)
+	$(CLANGXX) --target=x86_64-w64-windows-gnu -std=c++17 -Wall -Wextra -Werror \
+	  -DOSVGPU_CBUF_MATRIX=1 -fno-exceptions -fno-rtti -nostdlib++ -municode -o $@ $< -ld3d10 -ldxgi
+
+$(BUILD)/test_texture: tests/test_texture.c include/osvgpu/texture.h include/osvgpu/draw.h include/osvgpu/mip_layout.h include/osvgpu/umd_protocol.h
+	mkdir -p $(BUILD)
+	$(CC) $(CFLAGS) -o $@ tests/test_texture.c
+
+$(BUILD)/osvgpu-d3d10-texture-test.exe: src/um/osvgpu_d3d10_texture_test.cpp src/um/osvgpu_d3d10_mip_probe.inc src/um/osvgpu_d3d10_blend_probe.inc src/um/osvgpu_d3d10_hazard_probe.inc
+	mkdir -p $(BUILD)
+	$(CLANGXX) --target=x86_64-w64-windows-gnu -std=c++17 -Wall -Wextra -Werror \
+	  -fno-exceptions -fno-rtti -nostdlib++ -municode -o $@ $< -ld3d10 -ldxgi
+
+$(BUILD)/osvgpu-vertex-id-reference.exe: src/um/osvgpu_vertex_id_reference.cpp src/um/osvgpu_test_adapter.hpp src/um/osvgpu_d3d10_sint16_probe.inc
+	mkdir -p $(BUILD)
+	$(CLANGXX) --target=x86_64-w64-windows-gnu -std=c++17 -Wall -Wextra -Werror \
+	  -fno-exceptions -fno-rtti -nostdlib++ -o $@ $< -ld3d10 -ldxgi
+
+$(BUILD)/osvgpu-d3d10-buffer-test.exe: src/um/osvgpu_d3d10_buffer_test.cpp src/um/osvgpu_test_adapter.hpp
+	mkdir -p $(BUILD)
+	$(CLANGXX) --target=x86_64-w64-windows-gnu -std=c++17 -Wall -Wextra -Werror \
+	  -fno-exceptions -fno-rtti -nostdlib++ -o $@ $< -ld3d10 -ldxgi

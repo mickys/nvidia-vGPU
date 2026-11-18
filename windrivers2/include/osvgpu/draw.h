@@ -1,0 +1,174 @@
+#ifndef OSVGPU_DRAW_H
+#define OSVGPU_DRAW_H
+#include <stddef.h>
+#include <stdint.h>
+#include "osvgpu/umd_protocol.h"
+#include "osvgpu/wire.h"
+#define OSVGPU_WDDM_COMMAND_DRAW 8u
+#define OSVGPU_DRAW_SLOTS 32u
+#define OSVGPU_DRAW_CBUF_SLOTS 14u
+#define OSVGPU_DRAW_CBUF_STAGES 2u /* VS, PS */
+#define OSVGPU_DRAW_MAX_ALLOCATIONS 63u
+#define OSVGPU_DRAW_UNBOUND UINT32_MAX
+#define OSVGPU_DRAW_SCISSOR 1u
+#define OSVGPU_DRAW_FRONT_CCW 2u
+#define OSVGPU_DRAW_CULL_FRONT 4u
+#define OSVGPU_DRAW_CULL_BACK 8u
+#define OSVGPU_DRAW_WIREFRAME 16u
+struct osvgpu_stencil_face {
+    uint8_t fail, depth_fail, pass, compare;
+};
+struct osvgpu_stencil_state {
+    struct osvgpu_stencil_face front, back;
+    uint8_t reference, read_mask, write_mask, reserved;
+};
+/* NULL disables stencil testing. Operation and compare values use D3D enums. */
+#define OSVGPU_C997_STENCIL_STATE_DWORDS 16u
+int osvgpu_encode_c997_stencil_state(const struct osvgpu_stencil_state *,
+    uint32_t *push, size_t capacity, size_t *written);
+/* Single-sample depth targets with one GOB per block. */
+#define OSVGPU_C997_DEPTH_STATE_DWORDS 26u
+int osvgpu_encode_c997_depth_state(uint64_t gpu_va, uint32_t width,
+    uint32_t height, uint32_t pitch, uint32_t bytes, uint32_t format, uint32_t compare,
+    uint32_t write_enable, uint32_t *push, size_t capacity, size_t *written);
+#define OSVGPU_C997_DEPTH_CLEAR_DWORDS 52u
+int osvgpu_encode_c997_depth_clear(uint64_t gpu_va, uint32_t width,
+    uint32_t height, uint32_t pitch, uint32_t bytes, uint32_t format,
+    uint32_t depth_bits, uint32_t stencil, uint32_t aspects,
+    uint32_t *push, size_t capacity, size_t *written);
+#define OSVGPU_DRAW_NO_DEPTH_CLIP 64u
+#define OSVGPU_DRAW_SMOOTH_LINE 128u
+#define OSVGPU_DRAW_DEPTH_ONLY 256u
+#define OSVGPU_DRAW_FLAGS_MASK (31u | OSVGPU_DRAW_NO_DEPTH_CLIP | OSVGPU_DRAW_SMOOTH_LINE | OSVGPU_DRAW_DEPTH_ONLY)
+/* Render-only flag. The last allocation is the writable linear surface. */
+#define OSVGPU_DRAW_BATCHED_BACKING 32u
+#define OSVGPU_DRAW_INVALID (-1)
+#define OSVGPU_DRAW_UNSUPPORTED (-2)
+#define OSVGPU_DRAW_NO_SPACE (-3)
+/* Target-zero blend state. Factors/ops are validated D3D enums, constants
+ * are clamped nonnegative IEEE754 values. Disabled state is canonical zero
+ * except the independently active channel write mask. */
+struct osvgpu_draw_blend {
+    uint32_t enable, write_mask, color_op, color_src, color_dst;
+    uint32_t alpha_op, alpha_src, alpha_dst, constant[4];
+};
+static inline int osvgpu_blend_factor_valid(uint32_t factor)
+{return (factor>=1 && factor<=11) || factor==14 || factor==15 || factor==20 || factor==21;}
+static inline int osvgpu_blend_valid(const struct osvgpu_draw_blend *b)
+{
+    if(!b || b->enable>1 || b->write_mask>15)return 0;
+    if(!b->enable) {
+        if(b->color_op || b->color_src || b->color_dst || b->alpha_op ||
+           b->alpha_src || b->alpha_dst)return 0;
+        for(unsigned i=0;i<4;i++)if(b->constant[i])return 0;
+        return 1;
+    }
+    if(b->color_op<1 || b->color_op>5 || b->alpha_op<1 || b->alpha_op>5 ||
+       !osvgpu_blend_factor_valid(b->color_src) || !osvgpu_blend_factor_valid(b->color_dst) ||
+       !osvgpu_blend_factor_valid(b->alpha_src) || !osvgpu_blend_factor_valid(b->alpha_dst))return 0;
+    for(unsigned i=0;i<4;i++)if(b->constant[i]>0x3f800000u)return 0;
+    return 1;
+}
+/* The equation registers are per target. Blend constants are shared. */
+#define OSVGPU_C997_BLEND_EQUATION_DWORDS 8u
+int osvgpu_encode_c997_blend_equation(unsigned target,
+    const struct osvgpu_draw_blend *, uint32_t *push, size_t capacity, size_t *written);
+struct osvgpu_draw_cbuf { uint32_t allocation, offset, bytes; };
+struct osvgpu_draw_buffer { uint32_t allocation, offset, stride, reserved; };
+struct osvgpu_draw_attribute { uint32_t reg, slot, offset, format, per_instance, step_rate; };
+/* The former reserved word is zero for depth-disabled packets. */
+#define OSVGPU_DRAW_DEPTH_INDEX_MASK 63u
+#define OSVGPU_DRAW_DEPTH_COMPARE_SHIFT 6u
+#define OSVGPU_DRAW_DEPTH_WRITE (1u << 10)
+#define OSVGPU_DRAW_STENCIL_ENABLE (1u << 11)
+#define OSVGPU_DRAW_DEPTH_CONTROL_MASK 0xfffu
+/* Non-indexed packet. Float values are IEEE754 bits; kernel validation uses
+ * integer operations only. Allocations are WDDM allocation-list indices. */
+struct osvgpu_wddm_draw {
+    uint32_t magic, version, size, operation;
+    uint32_t target, vs, ps, vs_bytes, ps_bytes, vs_gprs, ps_gprs;
+    uint32_t width, height, pitch, format;
+    uint32_t topology, first, count, instances, first_instance;
+    uint32_t buffer_count, attribute_count, flags, depth_control;
+    uint32_t viewport_scale[3], viewport_offset[3], depth_min, depth_max;
+    int32_t scissor[4];
+    struct osvgpu_draw_buffer buffers[OSVGPU_DRAW_SLOTS];
+    struct osvgpu_draw_attribute attributes[OSVGPU_DRAW_SLOTS];
+    uint32_t cb_mask[OSVGPU_DRAW_CBUF_STAGES];
+    struct osvgpu_draw_cbuf cbufs[OSVGPU_DRAW_CBUF_STAGES][OSVGPU_DRAW_CBUF_SLOTS];
+    struct osvgpu_draw_blend blend;
+    struct osvgpu_stencil_state stencil;
+    uint32_t depth_bias, slope_scaled_depth_bias, depth_bias_clamp;
+};
+#define OSVGPU_WDDM_COMMAND_MRT_DRAW 13u
+#define OSVGPU_DRAW_COLOR_TARGETS 8u
+struct osvgpu_wddm_mrt_draw {
+    struct osvgpu_wddm_draw draw;
+    uint32_t target_count;
+    uint32_t additional_targets[OSVGPU_DRAW_COLOR_TARGETS-1];
+    struct osvgpu_draw_blend additional_blend[OSVGPU_DRAW_COLOR_TARGETS-1];
+};
+/* Shared by allocation-list construction and miniport access checks. */
+static inline int osvgpu_draw_writes_depth(const struct osvgpu_wddm_draw *draw)
+{
+    return (draw->depth_control & OSVGPU_DRAW_DEPTH_WRITE) ||
+        ((draw->depth_control & OSVGPU_DRAW_STENCIL_ENABLE) && draw->stencil.write_mask);
+}
+/* Kernel-supplied allocation metadata. This is never serialized by the UMD. */
+struct osvgpu_draw_allocation {
+    uint64_t gpu_va, bytes;
+    uint32_t flags, width, height, pitch, format;
+};
+/* reason: 1 packet,2 refs,3 target,4 programs,5 buffers,6 attributes,
+ * 7 viewport,8 scissor,9 constant buffers,12 blend state. Strict in-range fetches only until robust fetch is
+ * encoded; valid API out-of-range fetches return UNSUPPORTED, not success. */
+int osvgpu_draw_validate(const struct osvgpu_wddm_draw *,
+    const struct osvgpu_draw_allocation *, size_t allocation_count, uint32_t *reason);
+/* Vertex-fetch state only; binds C997 on subchannel zero. Does not issue a
+ * draw. Instancing remains unsupported until its base/divisor state is encoded.
+ * Failure leaves push memory untouched and reports zero words. */
+#define OSVGPU_C997_VERTEX_STATE_DWORDS 324u
+int osvgpu_encode_c997_vertex_state(const struct osvgpu_wddm_draw *,
+    const struct osvgpu_draw_allocation *, size_t allocation_count,
+    uint32_t *push, size_t capacity, size_t *written);
+/* Viewport zero, D3D [0,W] depth clip, upper-left pixel coordinates,
+ * bounded target scissor and explicit reset of the other 15 scissors.
+ * State only; no draw or GPU submission. Failure does not modify push. */
+#define OSVGPU_C997_VIEWPORT_STATE_DWORDS 100u
+int osvgpu_encode_c997_viewport_state(const struct osvgpu_wddm_draw *,
+    const struct osvgpu_draw_allocation *, size_t allocation_count,
+    uint32_t *push, size_t capacity, size_t *written);
+/* Pitch-linear single-sample color target zero. Does not clear the target. */
+#define OSVGPU_C997_TARGET_STATE_DWORDS 39u
+int osvgpu_encode_c997_target_state(const struct osvgpu_wddm_draw *,
+    const struct osvgpu_draw_allocation *, size_t allocation_count,
+    uint32_t *push, size_t capacity, size_t *written);
+/* Contiguous single-sample color attachments with identity output routing.
+ * This emits attachment state only, without programming blend equations. */
+int osvgpu_encode_c997_color_attachments(const struct osvgpu_draw_allocation *targets,
+    const uint32_t *write_masks, unsigned count, uint32_t *push,size_t capacity,size_t *written);
+/* Experimental VS/PS, opaque, depth-disabled draw stream with bound CBs.
+ * Instancing is rejected until its fetch state is implemented. This encoder
+ * is not a claim of GPU execution or general D3D pipeline support. */
+#define OSVGPU_C997_DRAW_MAX_DWORDS 768u
+#define OSVGPU_C997_BACKED_DRAW_MAX_DWORDS \
+    (OSVGPU_C997_DRAW_MAX_DWORDS + 2u * OSVGPU_TWOD_RECT_DWORDS + 4u)
+int osvgpu_encode_c997_mrt_draw(const struct osvgpu_wddm_mrt_draw *, size_t packet_bytes,
+    const struct osvgpu_draw_allocation *, size_t allocation_count,
+    uint32_t *push,size_t capacity,size_t *written);
+/* Wrap an already-validated KMD draw stream. Push and draw must be distinct. */
+int osvgpu_encode_c997_backed_draw(const osvgpu_twod_surface *linear,
+    const osvgpu_twod_surface *tiled, uint32_t x, uint32_t y,
+    uint32_t width, uint32_t height, const uint32_t *draw, size_t draw_words,
+    uint32_t *push, size_t capacity, size_t *written);
+
+int osvgpu_encode_c997_draw(const struct osvgpu_wddm_draw *,
+    const struct osvgpu_draw_allocation *, size_t allocation_count,
+    uint32_t *push, size_t capacity, size_t *written);
+uint32_t osvgpu_vertex_format_bytes(uint32_t format);
+#if defined(__cplusplus)
+static_assert(sizeof(osvgpu_wddm_draw)==1840,"draw packet ABI");
+#else
+_Static_assert(sizeof(struct osvgpu_wddm_draw)==1840,"draw packet ABI");
+#endif
+#endif

@@ -1,0 +1,63 @@
+#ifndef OSVGPU_COMPILER_H
+#define OSVGPU_COMPILER_H
+#include <stdint.h>
+#ifdef _WIN32
+#ifdef OSVGPU_COMPILER_BUILD
+#define OSVGPU_COMPILER_API __declspec(dllexport)
+#else
+#define OSVGPU_COMPILER_API __declspec(dllimport)
+#endif
+#else
+#define OSVGPU_COMPILER_API __attribute__((visibility("default")))
+#endif
+#define OSVGPU_COMPILER_ABI 3u
+/* Opt-in bound-CB lowering. Caller must bind cb_mask slots before execution.
+ * UMD does not request this until runtime bindings are implemented. */
+#define OSVGPU_COMPILE_BOUND_CBUFS 1u
+/* Fixed per-stage texture/sampler pools required before execution. */
+#define OSVGPU_COMPILE_BOUND_TEXTURES 2u
+/* Caller sets VERTEX_ID_BASE=0 on C997: nonindexed IDs are draw ordinals,
+ * indexed IDs are raw indices. Indexed fetch uses GLOBAL_BASE_VERTEX_INDEX
+ * separately. StartInstanceLocation rebases stream addresses while
+ * the shader-visible instance ID stays zero-based. */
+#define OSVGPU_COMPILE_ZERO_BASED_VERTEX_ID 4u
+/* Compile-only buffer-load opt-in; runtime must validate typed view metadata. */
+#define OSVGPU_COMPILE_BUFFER_LOADS 8u
+#define OSVGPU_COMPILE_INVALID (-1)
+#define OSVGPU_COMPILE_UNSUPPORTED (-2)
+#define OSVGPU_COMPILE_FAILED (-3)
+#define OSVGPU_COMPILE_NOMEM (-4)
+/* Normalized D3D10 DDI signature; no runtime-owned pointers are retained. */
+struct osvgpu_compiler_signature { uint32_t system_value, reg, mask; };
+struct osvgpu_compile_request {
+    uint32_t size, abi, stage, sm, dwords, input_count, output_count, flags;
+    const uint32_t *code;
+    const struct osvgpu_compiler_signature *inputs, *outputs;
+};
+struct osvgpu_compiled_program {
+    uint32_t size, abi, stage, sm, code_bytes, gprs, local_bytes, cb_mask;
+    uint32_t srv_mask[4], sampler_mask;
+    /* Subset of srv_mask: typed-buffer Load slots, distinct from Texture2D. */
+    uint32_t buffer_mask[4];
+    uint32_t sph[32];
+    void *code;
+};
+typedef int (*osvgpu_compiler_compile_fn)(const struct osvgpu_compile_request *,
+    struct osvgpu_compiled_program *, char *, uint32_t);
+typedef void (*osvgpu_compiler_free_fn)(struct osvgpu_compiled_program *);
+#ifdef __cplusplus
+extern "C" {
+#endif
+/* Flags0 admits resource-free SM4 VS/PS; BOUND_CBUFS opt-in reports the
+ * required per-stage D3D CB slot mask in cb_mask. Runtime bindings must exist
+ * before requesting that flag for GPU execution. Other resources return an
+ * error; they must gain real lowering/runtime bindings before being admitted.
+ * Zero the output, then initialize output.size/abi. Caller owns inputs;
+ * DLL owns returned code until osvgpu_compiler_free(). Busy outputs are rejected. */
+OSVGPU_COMPILER_API int osvgpu_compiler_compile(const struct osvgpu_compile_request *,
+    struct osvgpu_compiled_program *, char *error, uint32_t error_bytes);
+OSVGPU_COMPILER_API void osvgpu_compiler_free(struct osvgpu_compiled_program *);
+#ifdef __cplusplus
+}
+#endif
+#endif

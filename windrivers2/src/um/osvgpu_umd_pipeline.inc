@@ -1,0 +1,360 @@
+/* Pipeline state retained for command construction. No draw is implied by a
+ * successful state update; the eventual draw path must validate all bindings. */
+#define OSVGPU_LAYOUT_MAGIC 0x4c47564fu
+struct osvgpu_umd_layout {
+    UINT magic;
+    osvgpu_umd_device *device;
+    UINT count;
+    D3D10DDIARG_INPUT_ELEMENT_DESC elements[32];
+};
+static SIZE_T APIENTRY osvgpu_calc_layout(D3D10DDI_HDEVICE handle,
+    CONST D3D10DDIARG_CREATEELEMENTLAYOUT *args)
+{
+    if (!osvgpu_device_from_handle(handle) || !args || args->NumElements > 32 ||
+        (args->NumElements && !args->pVertexElements)) return (SIZE_T)-1;
+    for (UINT i = 0; i < args->NumElements; ++i) {
+        const D3D10DDIARG_INPUT_ELEMENT_DESC *e = &args->pVertexElements[i];
+        if (e->InputSlot >= 32 || e->InputRegister >= 32 ||
+            (e->InputSlotClass != D3D10_DDI_INPUT_PER_VERTEX_DATA &&
+             e->InputSlotClass != D3D10_DDI_INPUT_PER_INSTANCE_DATA) ||
+            e->Format == DXGI_FORMAT_UNKNOWN) return (SIZE_T)-1;
+    }
+    return sizeof(osvgpu_umd_layout);
+}
+static void APIENTRY osvgpu_create_layout(D3D10DDI_HDEVICE handle,
+    CONST D3D10DDIARG_CREATEELEMENTLAYOUT *args, D3D10DDI_HELEMENTLAYOUT layout,
+    D3D10DDI_HRTELEMENTLAYOUT runtime)
+{
+    osvgpu_umd_device *device = osvgpu_device_from_handle(handle);
+    osvgpu_umd_layout *state = layout.pDrvPrivate;
+    (void)runtime;
+    if (!state || osvgpu_calc_layout(handle,args) == (SIZE_T)-1) {
+        osvgpu_shader_error(device); return;
+    }
+    memset(state,0,sizeof(*state)); state->magic = OSVGPU_LAYOUT_MAGIC;
+    state->device = device; state->count = args->NumElements;
+    if (state->count) memcpy(state->elements,args->pVertexElements,state->count*sizeof(state->elements[0]));
+}
+static void APIENTRY osvgpu_bind_layout(D3D10DDI_HDEVICE handle,D3D10DDI_HELEMENTLAYOUT layout)
+{
+    osvgpu_umd_device *device = osvgpu_device_from_handle(handle);
+    osvgpu_umd_layout *state = layout.pDrvPrivate;
+    if (!device) return;
+    if (state && (state->magic != OSVGPU_LAYOUT_MAGIC || state->device != device)) {
+        osvgpu_shader_error(device); return;
+    }
+    device->input_layout = state;
+}
+static void APIENTRY osvgpu_destroy_layout(D3D10DDI_HDEVICE handle,D3D10DDI_HELEMENTLAYOUT layout)
+{
+    osvgpu_umd_device *device = osvgpu_device_from_handle(handle);
+    osvgpu_umd_layout *state = layout.pDrvPrivate;
+    if (!device || !state || state->magic != OSVGPU_LAYOUT_MAGIC || state->device != device) return;
+    if (device->input_layout == state) device->input_layout = NULL;
+    memset(state,0,sizeof(*state));
+}
+static void APIENTRY osvgpu_vertex_buffers(D3D10DDI_HDEVICE handle,UINT first,UINT count,
+    CONST D3D10DDI_HRESOURCE *buffers,CONST UINT *strides,CONST UINT *offsets)
+{
+    osvgpu_umd_device *device = osvgpu_device_from_handle(handle);
+    osvgpu_umd_resource *resolved[32];
+    if (!device) return;
+    if (first > 32 || count > 32-first || (count && (!buffers || !strides || !offsets))) {
+        osvgpu_shader_error(device); return;
+    }
+    for (UINT i=0;i<count;++i) {
+        resolved[i] = osvgpu_resource_from_handle(buffers[i]);
+        if ((buffers[i].pDrvPrivate && !resolved[i]) || (resolved[i] &&
+            (resolved[i]->device != device || !resolved[i]->allocated ||
+             resolved[i]->desc.flags != OSVGPU_UMD_RESOURCE_BUFFER ||
+             !(resolved[i]->bind_flags & D3D10_DDI_BIND_VERTEX_BUFFER) ||
+             offsets[i] > resolved[i]->desc.width || strides[i] > 2048))) {
+            osvgpu_shader_error(device); return;
+        }
+    }
+    for (UINT i=0;i<count;++i) {
+        device->vertex_buffers[first+i] = resolved[i];
+        device->vertex_strides[first+i] = resolved[i] ? strides[i] : 0;
+        device->vertex_offsets[first+i] = resolved[i] ? offsets[i] : 0;
+    }
+}
+static void APIENTRY osvgpu_index_buffer(D3D10DDI_HDEVICE handle,
+    D3D10DDI_HRESOURCE buffer, DXGI_FORMAT format, UINT offset)
+{
+    osvgpu_umd_device *device = osvgpu_device_from_handle(handle);
+    osvgpu_umd_resource *resource = osvgpu_resource_from_handle(buffer);
+    if (!device) return;
+    UINT element_bytes = format == DXGI_FORMAT_R16_UINT ? 2u :
+        format == DXGI_FORMAT_R32_UINT ? 4u : 0u;
+    if ((buffer.pDrvPrivate && !resource) || (resource &&
+        (resource->device != device || !resource->allocated ||
+         resource->desc.flags != OSVGPU_UMD_RESOURCE_BUFFER ||
+         !(resource->bind_flags & D3D10_DDI_BIND_INDEX_BUFFER) ||
+         !element_bytes || offset % element_bytes || offset > resource->desc.width))) {
+        osvgpu_shader_error(device);
+        return;
+    }
+    device->index_buffer = resource;
+    device->index_format = resource ? format : DXGI_FORMAT_UNKNOWN;
+    device->index_offset = resource ? offset : 0;
+}
+static void APIENTRY osvgpu_topology(D3D10DDI_HDEVICE handle,D3D10_DDI_PRIMITIVE_TOPOLOGY topology)
+{
+    osvgpu_umd_device *device = osvgpu_device_from_handle(handle);
+    if (device) device->topology = topology;
+}
+static BOOL osvgpu_finite(FLOAT value)
+{
+    UINT bits; memcpy(&bits,&value,sizeof(bits));
+    return (bits & 0x7f800000u) != 0x7f800000u;
+}
+static void APIENTRY osvgpu_viewports(D3D10DDI_HDEVICE handle,UINT count,UINT clear,
+    CONST D3D10_DDI_VIEWPORT *viewports)
+{
+    osvgpu_umd_device *device = osvgpu_device_from_handle(handle);
+    if (!device) return;
+    if (count > 16 || clear > 16-count || (count && !viewports)) {
+        osvgpu_shader_error(device); return;
+    }
+    for (UINT i=0;i<count;++i) {
+        const D3D10_DDI_VIEWPORT *v=&viewports[i];
+        if (!osvgpu_finite(v->TopLeftX) || !osvgpu_finite(v->TopLeftY) ||
+            !osvgpu_finite(v->Width) || !osvgpu_finite(v->Height) ||
+            !osvgpu_finite(v->MinDepth) || !osvgpu_finite(v->MaxDepth) ||
+            v->Width < 0 || v->Height < 0 || v->MinDepth < 0 ||
+            v->MaxDepth > 1 || v->MinDepth > v->MaxDepth) {
+            osvgpu_shader_error(device); return;
+        }
+    }
+    if (count) memcpy(device->viewports,viewports,count*sizeof(*viewports));
+    if (clear) memset(device->viewports+count,0,clear*sizeof(*viewports));
+    device->viewport_count = count;
+}
+static void APIENTRY osvgpu_scissors(D3D10DDI_HDEVICE handle,UINT count,UINT clear,
+    CONST D3D10_DDI_RECT *rects)
+{
+    osvgpu_umd_device *device = osvgpu_device_from_handle(handle);
+    if (!device) return;
+    if (count > 16 || clear > 16-count || (count && !rects)) {
+        osvgpu_shader_error(device); return;
+    }
+    if (count) memcpy(device->scissors,rects,count*sizeof(*rects));
+    if (clear) memset(device->scissors+count,0,clear*sizeof(*rects));
+    device->scissor_count = count;
+}
+
+static void osvgpu_set_cbufs(D3D10DDI_HDEVICE handle,UINT stage,UINT first,UINT count,
+    CONST D3D10DDI_HRESOURCE *buffers)
+{
+    osvgpu_umd_device *device=osvgpu_device_from_handle(handle);
+    osvgpu_umd_resource *resolved[OSVGPU_DRAW_CBUF_SLOTS];
+    if(!device)return;
+    if(stage>=3 || first>OSVGPU_DRAW_CBUF_SLOTS || count>OSVGPU_DRAW_CBUF_SLOTS-first ||
+        (count && !buffers)){osvgpu_shader_error(device);return;}
+    for(UINT i=0;i<count;i++){
+        resolved[i]=osvgpu_resource_from_handle(buffers[i]);
+        osvgpu_umd_resource *r=resolved[i];
+        if((buffers[i].pDrvPrivate && !r) || (r && (r->device!=device || !r->allocated ||
+            r->desc.flags!=OSVGPU_UMD_RESOURCE_BUFFER ||
+            !(r->bind_flags&D3D10_DDI_BIND_CONSTANT_BUFFER) || !r->desc.width ||
+            r->desc.width>65536 || r->desc.width%16))){osvgpu_shader_error(device);return;}
+    }
+    for(UINT i=0;i<count;i++)device->constant_buffers[stage][first+i]=resolved[i];
+}
+static void APIENTRY osvgpu_vs_cbufs(D3D10DDI_HDEVICE h,UINT first,UINT count,CONST D3D10DDI_HRESOURCE *buffers)
+{osvgpu_set_cbufs(h,0,first,count,buffers);}
+static void APIENTRY osvgpu_ps_cbufs(D3D10DDI_HDEVICE h,UINT first,UINT count,CONST D3D10DDI_HRESOURCE *buffers)
+{osvgpu_set_cbufs(h,1,first,count,buffers);}
+static void APIENTRY osvgpu_gs_cbufs(D3D10DDI_HDEVICE h,UINT first,UINT count,CONST D3D10DDI_HRESOURCE *buffers)
+{osvgpu_set_cbufs(h,2,first,count,buffers);}
+
+/* Retain SO bindings atomically; native capture is not yet encoded. */
+static void APIENTRY osvgpu_so_targets(D3D10DDI_HDEVICE handle,UINT count,
+    UINT clear,CONST D3D10DDI_HRESOURCE *buffers,CONST UINT *offsets)
+{
+    osvgpu_umd_device *device=osvgpu_device_from_handle(handle);
+    osvgpu_umd_resource *resolved[4]={0};UINT positions[4]={0};
+    if(!device)return;
+    if(count>4 || clear>4-count || (count && (!buffers || !offsets))){
+        osvgpu_shader_error(device);return;
+    }
+    for(UINT i=0;i<count;i++){
+        osvgpu_umd_resource *r=osvgpu_resource_from_handle(buffers[i]);
+        if((buffers[i].pDrvPrivate && !r) || (r && (r->device!=device ||
+            !r->allocated || r->desc.flags!=OSVGPU_UMD_RESOURCE_BUFFER ||
+            !(r->bind_flags&D3D10_DDI_BIND_STREAM_OUTPUT) ||
+            (offsets[i]!=UINT_MAX && (offsets[i]%4 || offsets[i]>r->desc.width))))){
+            osvgpu_shader_error(device);return;
+        }
+        resolved[i]=r;positions[i]=r?offsets[i]:0;
+    }
+    memcpy(device->stream_outputs,resolved,sizeof(resolved));
+    memcpy(device->stream_output_offsets,positions,sizeof(positions));
+}
+
+/* Null predicate disables predication; query execution is not implemented. */
+static void APIENTRY osvgpu_set_predication(D3D10DDI_HDEVICE handle,
+    D3D10DDI_HQUERY query,BOOL value)
+{
+    osvgpu_umd_device *device=osvgpu_device_from_handle(handle);
+    (void)value;
+    if(!device)return;
+    if(query.pDrvPrivate){osvgpu_shader_error(device);return;}
+}
+
+/* Validate the entire update before publishing any stage binding. */
+static void osvgpu_bind_resources(D3D10DDI_HDEVICE handle,UINT stage,
+    UINT first,UINT count,CONST D3D10DDI_HSHADERRESOURCEVIEW *views)
+{
+    osvgpu_umd_device *d=osvgpu_device_from_handle(handle);
+    osvgpu_umd_srv *resolved[128];
+    if(!d)return;
+    if(stage>=3 || first>128 || count>128-first || (count && !views)){
+        osvgpu_shader_error(d);return;
+    }
+    for(UINT i=0;i<count;i++){
+        resolved[i]=NULL;
+        if(!views[i].pDrvPrivate)continue;
+        for(osvgpu_umd_srv *v=d->srv_list;v;v=v->next)
+            if(v==views[i].pDrvPrivate){resolved[i]=v;break;}
+        if(!resolved[i] || !resolved[i]->resource ||
+           !resolved[i]->resource->allocated){osvgpu_shader_error(d);return;}
+    }
+    for(UINT i=0;i<count;i++)d->shader_resources[stage][first+i]=resolved[i];
+}
+static void APIENTRY osvgpu_set_resources(D3D10DDI_HDEVICE h,UINT f,UINT n,CONST D3D10DDI_HSHADERRESOURCEVIEW *v)
+{osvgpu_bind_resources(h,1,f,n,v);}
+static void APIENTRY osvgpu_vs_resources(D3D10DDI_HDEVICE h,UINT f,UINT n,CONST D3D10DDI_HSHADERRESOURCEVIEW *v)
+{osvgpu_bind_resources(h,0,f,n,v);}
+static void APIENTRY osvgpu_gs_resources(D3D10DDI_HDEVICE h,UINT f,UINT n,CONST D3D10DDI_HSHADERRESOURCEVIEW *v)
+{osvgpu_bind_resources(h,2,f,n,v);}
+
+/* Intrusive ownership keeps unbound views safe across resource destruction. */
+static SIZE_T osvgpu_calc_srv_impl(D3D10DDI_HDEVICE h,
+    CONST D3D10DDIARG_CREATESHADERRESOURCEVIEW *a)
+{
+    osvgpu_umd_device *d=osvgpu_device_from_handle(h);
+    if(!d || !a)return (SIZE_T)-1;
+    osvgpu_umd_resource *r=osvgpu_resource_from_handle(a->hDrvResource);
+    if(!r || r->device!=d || !r->allocated ||
+       !(r->bind_flags&D3D10_DDI_BIND_SHADER_RESOURCE))return (SIZE_T)-1;
+    if(r->desc.flags==OSVGPU_UMD_RESOURCE_BUFFER){
+        UINT element_bytes=osvgpu_buffer_format_bytes(a->Format);
+        UINT64 end=((UINT64)a->Buffer.FirstElement+a->Buffer.NumElements)*element_bytes;
+        if(a->ResourceDimension!=D3D10DDIRESOURCE_BUFFER ||
+           !element_bytes || !a->Buffer.NumElements ||
+           end>r->desc.width || end>r->desc.allocation_bytes)return (SIZE_T)-1;
+        return sizeof(osvgpu_umd_srv);
+    }
+    if(a->ResourceDimension!=D3D10DDIRESOURCE_TEXTURE2D ||
+       !OSVGPU_ESCAPE_FORMAT_IS_RGBA8(r->desc.format) ||
+       (UINT)a->Format!=r->desc.format ||
+       a->Tex2D.FirstArraySlice || a->Tex2D.ArraySize!=1)
+        return (SIZE_T)-1;
+    UINT levels=1;
+    if(r->desc.flags & OSVGPU_UMD_RESOURCE_TILED_MIPS) {
+        struct osvgpu_mip_layout layout;
+        if(osvgpu_mip_layout_from_resource(r->desc.width,r->desc.height,
+            r->desc.pitch,r->desc.allocation_bytes,r->desc.flags,&layout))return (SIZE_T)-1;
+        levels=layout.count;
+    } else if(r->desc.flags) return (SIZE_T)-1;
+    if(!a->Tex2D.MipLevels || a->Tex2D.MostDetailedMip>=levels ||
+       a->Tex2D.MipLevels>levels-a->Tex2D.MostDetailedMip)return (SIZE_T)-1;
+    return sizeof(osvgpu_umd_srv);
+}
+/* Failure-only scalar diagnostics: no callback or validation changes. */
+static SIZE_T APIENTRY osvgpu_calc_srv(D3D10DDI_HDEVICE h,
+    CONST D3D10DDIARG_CREATESHADERRESOURCEVIEW *a)
+{
+    SIZE_T size=osvgpu_calc_srv_impl(h,a);
+#if OSVGPU_DDI_TRACE
+    if(size==(SIZE_T)-1 && a){
+        osvgpu_trace_status("Rejected SRV dimension",a->ResourceDimension);
+        osvgpu_trace_status("Rejected SRV format",a->Format);
+        if(a->ResourceDimension==D3D10DDIRESOURCE_TEXTURE2D){
+            osvgpu_trace_status("Rejected SRV first mip",a->Tex2D.MostDetailedMip);
+            osvgpu_trace_status("Rejected SRV mip count",a->Tex2D.MipLevels);
+            osvgpu_trace_status("Rejected SRV first slice",a->Tex2D.FirstArraySlice);
+            osvgpu_trace_status("Rejected SRV array size",a->Tex2D.ArraySize);
+        }else if(a->ResourceDimension==D3D10DDIRESOURCE_BUFFER){
+            osvgpu_trace_status("Rejected SRV first element",a->Buffer.FirstElement);
+            osvgpu_trace_status("Rejected SRV element count",a->Buffer.NumElements);
+        }
+        osvgpu_umd_resource *r=osvgpu_resource_from_handle(a->hDrvResource);
+        if(r){
+            osvgpu_trace_status("Rejected SRV resource bind",r->bind_flags);
+            osvgpu_trace_status("Rejected SRV resource flags",r->desc.flags);
+            osvgpu_trace_status("Rejected SRV resource format",r->desc.format);
+            osvgpu_trace_status("Rejected SRV resource width",r->desc.width);
+            osvgpu_trace_status("Rejected SRV resource height",r->desc.height);
+            osvgpu_trace_status("Rejected SRV resource allocated",r->allocated);
+        }
+    }
+#endif
+    return size;
+}
+static void APIENTRY osvgpu_create_srv(D3D10DDI_HDEVICE h,
+    CONST D3D10DDIARG_CREATESHADERRESOURCEVIEW *a,D3D10DDI_HSHADERRESOURCEVIEW handle,
+    D3D10DDI_HRTSHADERRESOURCEVIEW runtime)
+{
+    osvgpu_umd_device *d=osvgpu_device_from_handle(h);
+    osvgpu_umd_srv *v=handle.pDrvPrivate;(void)runtime;
+    if(!d)return;
+    if(!v || osvgpu_calc_srv(h,a)==(SIZE_T)-1){osvgpu_shader_error(d);return;}
+    memset(v,0,sizeof(*v));v->device=d;
+    v->resource=osvgpu_resource_from_handle(a->hDrvResource);v->format=a->Format;
+    if(a->ResourceDimension==D3D10DDIRESOURCE_BUFFER){
+        v->first_element=a->Buffer.FirstElement;v->element_count=a->Buffer.NumElements;
+    } else {
+        v->first_mip=a->Tex2D.MostDetailedMip;v->mip_count=a->Tex2D.MipLevels;
+    }
+    v->next=d->srv_list;d->srv_list=v;
+}
+static void APIENTRY osvgpu_destroy_srv(D3D10DDI_HDEVICE h,D3D10DDI_HSHADERRESOURCEVIEW handle)
+{
+    osvgpu_umd_device *d=osvgpu_device_from_handle(h);
+    osvgpu_umd_srv *v=handle.pDrvPrivate;
+    if(!d || !v)return;
+    osvgpu_umd_srv **link=&d->srv_list;
+    while(*link && *link!=v)link=&(*link)->next;
+    if(!*link){osvgpu_shader_error(d);return;}
+    for(UINT stage=0;stage<3;stage++)for(UINT slot=0;slot<128;slot++)
+        if(d->shader_resources[stage][slot]==v)d->shader_resources[stage][slot]=NULL;
+    *link=v->next;memset(v,0,sizeof(*v));
+}
+
+/* Runtime notification before a previous output becomes an input. Submit any
+ * deferred producer before the next binding. WDDM allocation dependencies order
+ * submitted producers/consumers; every draw invalidates shader caches, and
+ * textured draws invalidate texture/header caches before fetching. No CPU wait
+ * or resource mutation is required for the current single-context pipeline. */
+static void APIENTRY osvgpu_resource_read_after_write(D3D10DDI_HDEVICE h,
+    D3D10DDI_HRESOURCE handle)
+{
+    osvgpu_umd_device *d=osvgpu_device_from_handle(h);
+    osvgpu_umd_resource *r=osvgpu_resource_from_handle(handle);
+    if(!d)return;
+    if(!r || r->device!=d || !r->allocated){osvgpu_shader_error(d);return;}
+    HRESULT status=osvgpu_submit_pending_render(d);
+#if OSVGPU_DDI_TRACE
+    osvgpu_trace_status("Resource read-after-write hazard",status);
+#endif
+    if(FAILED(status))osvgpu_shader_error(d);
+}
+static void APIENTRY osvgpu_srv_read_after_write(D3D10DDI_HDEVICE h,
+    D3D10DDI_HSHADERRESOURCEVIEW handle,D3D10DDI_HRESOURCE resource)
+{
+    osvgpu_umd_device *d=osvgpu_device_from_handle(h);
+    osvgpu_umd_srv *v=handle.pDrvPrivate;
+    osvgpu_umd_resource *r=osvgpu_resource_from_handle(resource);
+    if(!d)return;
+    osvgpu_umd_srv *found=d->srv_list;
+    while(found && found!=v)found=found->next;
+    if(!found || found->device!=d || found->resource!=r || !r ||
+        r->device!=d || !r->allocated){osvgpu_shader_error(d);return;}
+    HRESULT status=osvgpu_submit_pending_render(d);
+#if OSVGPU_DDI_TRACE
+    osvgpu_trace_status("SRV read-after-write hazard",status);
+#endif
+    if(FAILED(status))osvgpu_shader_error(d);
+}

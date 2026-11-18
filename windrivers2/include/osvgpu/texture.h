@@ -1,0 +1,241 @@
+#ifndef OSVGPU_TEXTURE_H
+#define OSVGPU_TEXTURE_H
+#include <stdint.h>
+#include <string.h>
+#include "osvgpu/draw.h"
+#include "osvgpu/mip_layout.h"
+/* Mip views retain the original level-zero address/dimensions. Hardware view
+ * limits select the exposed levels, so a narrowed view cannot escape the
+ * validated chain. Every address derives from kernel-owned allocation data. */
+static inline int osvgpu_mip_texture_header(const struct osvgpu_draw_allocation *a,
+    uint32_t first, uint32_t count, uint32_t output[8])
+{
+    struct osvgpu_mip_layout layout;
+    uint32_t words[8] = {0};
+    if (!a || !output || !count || !a->gpu_va || (a->gpu_va & 511) ||
+        a->gpu_va >= (UINT64_C(1)<<49) || a->bytes > UINT32_MAX ||
+        a->bytes > (UINT64_C(1)<<49)-a->gpu_va ||
+        (a->format != 28 && a->format != 87) ||
+        osvgpu_mip_layout_from_resource(a->width,a->height,a->pitch,
+            (uint32_t)a->bytes,a->flags,&layout) ||
+        first >= layout.count || count > layout.count-first) return -1;
+    uint32_t red=a->format==87?4:2, blue=a->format==87?2:4;
+    words[0]=8u|(2u<<7)|(2u<<10)|(2u<<13)|(2u<<16)|
+        (red<<19)|(3u<<22)|(blue<<25)|(5u<<28);
+    words[1]=(uint32_t)a->gpu_va;
+    words[2]=(uint32_t)(a->gpu_va>>32)|(3u<<21); /* BLOCKLINEAR */
+    words[3]=(layout.count-1)<<28; /* One GOB in every block dimension. */
+    words[4]=(a->width-1)|(1u<<23)|(7u<<29); /* TWO_D, sampler border */
+    words[5]=(a->height-1)|(1u<<31);
+    words[7]=first|((first+count-1)<<4);
+    memcpy(output,words,sizeof(words)); return 0;
+}
+/* Build a pitch-linear RGBA8/BGRA8 header from kernel-owned metadata.
+ * This helper does not allocate, bind pools or submit GPU work. */
+static inline int osvgpu_texture_header(const struct osvgpu_draw_allocation *a,
+                                      uint32_t output[8])
+{
+    uint32_t words[8]={0};
+    if(a && (a->flags & OSVGPU_UMD_RESOURCE_TILED_MIPS))
+        return osvgpu_mip_texture_header(a,0,
+            (a->flags & OSVGPU_UMD_RESOURCE_MIP_MASK)>>OSVGPU_UMD_RESOURCE_MIP_SHIFT,output);
+    if(!a || !output || !a->gpu_va || (a->gpu_va&31) ||
+       a->gpu_va>=(UINT64_C(1)<<49) || !a->width || !a->height ||
+       a->width>OSVGPU_UMD_MAX_TEXTURE_DIMENSION || a->height>OSVGPU_UMD_MAX_TEXTURE_DIMENSION || a->pitch<a->width*4 ||
+       (a->pitch&31) || a->pitch>=(1u<<22) ||
+       a->bytes<(uint64_t)a->pitch*a->height ||
+       (a->format!=28 && a->format!=87) ||
+       a->flags!=0)return -1;
+    if(a->bytes>(UINT64_C(1)<<49)-a->gpu_va)return -1;
+    /* clc997tex.h pitch header: A8B8G8R8, UNORM components. */
+    uint32_t red=a->format==87?4:2,blue=a->format==87?2:4;
+    words[0]=8u|(2u<<7)|(2u<<10)|(2u<<13)|(2u<<16)|
+             (red<<19)|(3u<<22)|(blue<<25)|(5u<<28);
+    words[1]=(uint32_t)a->gpu_va;
+    words[2]=(uint32_t)(a->gpu_va>>32)|(2u<<21);
+    words[3]=(a->pitch>>5)&0xffffu;
+    /* No texel border is stored in the allocation. Select sampler-provided
+     * border color, as opposed to the zero encoding BORDER_SIZE_ONE. */
+    words[4]=(a->width-1)|(((a->pitch>>21)&1u)<<17)|(7u<<23)|(7u<<29);
+    words[5]=(a->height-1)|(1u<<31); /* normalized coordinates */
+    memcpy(output,words,sizeof(words));return 0;
+}
+static inline uint32_t osvgpu_buffer_format_bytes(uint32_t format)
+{return format==2?16u:format==62?1u:0u;}
+/* Typed buffer descriptor preparation. The view range is checked against the
+ * logical buffer width as well as its allocation, excluding page padding.
+ * Supported views: R32G32B32A32_FLOAT and R8_UINT. */
+static inline int osvgpu_buffer_texture_header(const struct osvgpu_draw_allocation *a,
+    uint32_t format,uint32_t first,uint32_t count,uint32_t output[8])
+{
+    uint32_t words[8]={0},element_bytes=osvgpu_buffer_format_bytes(format);
+    if(!a || !output || a->flags!=OSVGPU_UMD_RESOURCE_BUFFER ||
+       !element_bytes || !count || !a->gpu_va || (a->gpu_va&15) ||
+       a->gpu_va>=(UINT64_C(1)<<49) || !a->width || a->width>a->bytes)
+        return -1;
+    uint64_t offset=(uint64_t)first*element_bytes,bytes=(uint64_t)count*element_bytes;
+    if(offset>a->width || bytes>a->width-offset ||
+       a->bytes>(UINT64_C(1)<<49)-a->gpu_va)return -1;
+    uint64_t address=a->gpu_va+offset;
+    /* clc997tex.h ONE_D_BUFFER. R8_UINT expands to (R,0,0,1). */
+    words[0]=format==2 ? 1u|(7u<<7)|(7u<<10)|(7u<<13)|(7u<<16)|
+        (2u<<19)|(3u<<22)|(4u<<25)|(5u<<28) :
+        0x1du|(4u<<7)|(4u<<10)|(4u<<13)|(4u<<16)|(2u<<19)|(6u<<28);
+    words[1]=(uint32_t)address;words[2]=(uint32_t)(address>>32);
+    words[3]=(count-1)>>16;
+    words[4]=((count-1)&0xffffu)|(6u<<23);
+    memcpy(output,words,sizeof(words));return 0;
+}
+/* Portable packet representation, not raw hardware words. Address enums match
+ * D3D wrap=1, mirror=2, clamp=3. LOD uses8 fractional bits; bias is signed. */
+struct osvgpu_texture_sampler {
+    uint32_t min_linear, mag_linear, address_u, address_v, address_w;
+    uint32_t mip_filter, min_lod, max_lod; /* none0, point1, linear2 */
+    int32_t lod_bias;
+};
+static inline int osvgpu_sampler_header(const struct osvgpu_texture_sampler *s,
+                                      uint32_t output[8])
+{
+    uint32_t words[8]={0};
+    if(!s || !output || s->min_linear>1 || s->mag_linear>1 ||
+       s->address_u<1 || s->address_u>3 || s->address_v<1 || s->address_v>3 ||
+       s->address_w<1 || s->address_w>3 || s->mip_filter>2 ||
+       s->min_lod>4095 || s->max_lod>4095 || s->min_lod>s->max_lod ||
+       s->lod_bias < -4096 || s->lod_bias > 4095)return -1;
+    words[0]=(s->address_u-1)|((s->address_v-1)<<3)|((s->address_w-1)<<6);
+    words[1]=(s->mag_linear?2u:1u)|((s->min_linear?2u:1u)<<4)|
+        ((s->mip_filter+1u)<<6)|(((uint32_t)s->lod_bias&0x1fffu)<<12);
+    words[2]=s->min_lod|(s->max_lod<<12);
+    memcpy(output,words,sizeof(words));return 0;
+}
+#define OSVGPU_TEXTURE_STAGES 2u
+#define OSVGPU_TEXTURE_SLOTS 128u
+#define OSVGPU_SAMPLER_SLOTS 16u
+/* Optional draw extension. No caller-supplied GPU addresses or descriptor bits. */
+struct osvgpu_buffer_view { uint32_t format, first, count; };
+struct osvgpu_draw_textures {
+    uint32_t srv_mask[2][4], sampler_mask[2];
+    uint32_t allocations[2][128];
+    /* format0 means Texture2D; nonzero format selects a bounded typed buffer. */
+    struct osvgpu_buffer_view views[2][128];
+    struct osvgpu_texture_sampler samplers[2][16];
+};
+#define OSVGPU_WDDM_COMMAND_TEXTURED_DRAW 9u
+/* Opcodes4/5 and6/7 predate explicit blend state; use9/10 for these layouts. */
+/* Distinct opcode keeps existing draw packets unambiguous. Base header.size
+ * must cover this entire packet; kernel dispatch must validate it explicitly. */
+struct osvgpu_wddm_textured_draw {
+    struct osvgpu_wddm_draw draw;
+    struct osvgpu_draw_textures textures;
+};
+#if defined(__cplusplus)
+static_assert(sizeof(osvgpu_wddm_textured_draw)==7128,"textured draw ABI");
+#else
+_Static_assert(sizeof(struct osvgpu_wddm_textured_draw)==7128,"textured draw ABI");
+#endif
+struct osvgpu_texture_pools;
+#define OSVGPU_WDDM_COMMAND_INDEXED_DRAW 10u
+/* first/count denote indices. Addresses are resolved solely by the kernel. */
+struct osvgpu_wddm_indexed_draw {
+    struct osvgpu_wddm_draw draw;
+    struct osvgpu_draw_textures textures;
+    uint32_t index_allocation, index_offset, index_format;
+    int32_t base_vertex;
+};
+#if defined(__cplusplus)
+static_assert(sizeof(osvgpu_wddm_indexed_draw)==7144,"indexed draw ABI");
+#else
+_Static_assert(sizeof(struct osvgpu_wddm_indexed_draw)==7144,"indexed draw ABI");
+#endif
+int osvgpu_indexed_draw_validate(const struct osvgpu_wddm_indexed_draw *,
+    size_t,const struct osvgpu_draw_allocation *,size_t,uint32_t *);
+int osvgpu_indexed_draw_prepare(const struct osvgpu_wddm_indexed_draw *,
+    size_t,const struct osvgpu_draw_allocation *,size_t,uint64_t,
+    struct osvgpu_texture_pools *,uint32_t *,size_t,size_t *,uint32_t *);
+static inline int osvgpu_resource_view_header(const struct osvgpu_draw_allocation *a,
+    const struct osvgpu_buffer_view *v,uint32_t output[8])
+{
+    if(v->format)return osvgpu_buffer_texture_header(a,v->format,v->first,v->count,output);
+    if(a && (a->flags & OSVGPU_UMD_RESOURCE_TILED_MIPS) && (v->first || v->count))
+        return osvgpu_mip_texture_header(a,v->first,v->count,output);
+    if(v->first || v->count)return -1;
+    return osvgpu_texture_header(a,output);
+}
+static inline int osvgpu_textures_validate(const struct osvgpu_draw_textures *t,
+    const struct osvgpu_draw_allocation *allocations,size_t count,uint32_t target)
+{
+    uint32_t header[8];
+    if(!t || !allocations || !count || count>OSVGPU_DRAW_MAX_ALLOCATIONS || target>=count)return -1;
+    for(unsigned stage=0;stage<2;stage++){
+        if(t->sampler_mask[stage]&~0xffffu)return -1;
+        for(unsigned slot=0;slot<128;slot++){
+            const struct osvgpu_buffer_view *v=&t->views[stage][slot];
+            if(!(t->srv_mask[stage][slot/32]&(1u<<(slot%32)))){
+                if(v->format || v->first || v->count)return -1;
+                continue;
+            }
+            uint32_t index=t->allocations[stage][slot];
+            if(index>=count || index==target ||
+               osvgpu_resource_view_header(&allocations[index],v,header))return -1;
+            /* Reject writable-target aliasing even through a different index. */
+            uint64_t start=allocations[index].gpu_va,end=start+allocations[index].bytes;
+            uint64_t other=allocations[target].gpu_va,bytes=allocations[target].bytes;
+            if(bytes>UINT64_MAX-other || (start<other+bytes && other<end))return -1;
+        }
+        for(unsigned slot=0;slot<16;slot++)
+            if((t->sampler_mask[stage]&(1u<<slot)) &&
+               osvgpu_sampler_header(&t->samplers[stage][slot],header))return -1;
+    }
+    return 0;
+}
+/* Caller supplies non-overlapping output storage and stable, private inputs.
+ * Validate before touching output; no large temporary on the kernel stack. */
+struct osvgpu_texture_pools {
+    uint32_t textures[256][8];
+    uint32_t samplers[32][8];
+};
+static inline int osvgpu_texture_pools_build(const struct osvgpu_draw_textures *t,
+    const struct osvgpu_draw_allocation *allocations,size_t count,uint32_t target,
+    struct osvgpu_texture_pools *pools)
+{
+    if(!pools || osvgpu_textures_validate(t,allocations,count,target))return -1;
+    memset(pools,0,sizeof(*pools));
+    for(unsigned stage=0;stage<2;stage++){
+        for(unsigned slot=0;slot<128;slot++)
+            if(t->srv_mask[stage][slot/32]&(1u<<(slot%32)))
+                osvgpu_resource_view_header(&allocations[t->allocations[stage][slot]],
+                                      &t->views[stage][slot],pools->textures[stage*128+slot]);
+        for(unsigned slot=0;slot<16;slot++)
+            if(t->sampler_mask[stage]&(1u<<slot))
+                osvgpu_sampler_header(&t->samplers[stage][slot],pools->samplers[stage*16+slot]);
+    }
+    return 0;
+}
+/* C997 pool bindings, subchannel0 already bound. Pool addresses have only
+ * eight upper bits in these methods, unlike the wider texture data address. */
+#define OSVGPU_TEXTURE_POOL_BIND_WORDS 14u
+static inline int osvgpu_texture_pool_bind(uint64_t base,uint32_t *push,size_t capacity)
+{
+    uint32_t words[OSVGPU_TEXTURE_POOL_BIND_WORDS];
+    if(!push || capacity<OSVGPU_TEXTURE_POOL_BIND_WORDS || !base || (base&4095) ||
+       base>(UINT64_C(1)<<40)-sizeof(struct osvgpu_texture_pools))return -1;
+    uint64_t sampler=base+offsetof(struct osvgpu_texture_pools,samplers);
+    words[0]=0x20000000u|(3u<<16)|(0x155cu>>2);
+    words[1]=(uint32_t)(sampler>>32);words[2]=(uint32_t)sampler;words[3]=31;
+    words[4]=0x20000000u|(3u<<16)|(0x1574u>>2);
+    words[5]=(uint32_t)(base>>32);words[6]=(uint32_t)base;words[7]=255;
+    words[8]=0x20000000u|(1u<<16)|(0x1234u>>2);words[9]=0;
+    words[10]=0x20000000u|(1u<<16)|(0x1330u>>2);words[11]=0;
+    words[12]=0x20000000u|(1u<<16)|(0x1334u>>2);words[13]=0;
+    memcpy(push,words,sizeof(words));return 0;
+}
+int osvgpu_encode_c997_textured_draw(const struct osvgpu_wddm_draw *,
+    const struct osvgpu_draw_textures *,const struct osvgpu_draw_allocation *,
+    size_t,uint64_t,uint32_t *,size_t,size_t *);
+/* Input must already be a private stable copy of the entire packet. */
+int osvgpu_textured_draw_validate(const struct osvgpu_wddm_textured_draw *,
+    size_t,const struct osvgpu_draw_allocation *,size_t,uint32_t *);
+int osvgpu_textured_draw_prepare(const struct osvgpu_wddm_textured_draw *,
+    size_t,const struct osvgpu_draw_allocation *,size_t,uint64_t,
+    struct osvgpu_texture_pools *,uint32_t *,size_t,size_t *,uint32_t *);
+#endif

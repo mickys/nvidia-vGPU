@@ -1,0 +1,2534 @@
+/*
+ * Experimental D3D10 UMD for the OSVGPU WDDM miniport.
+ *
+ * The first hardware operation is intentionally small: a single-sample,
+ * linear RGBA8 texture can be allocated, cleared through WDDM Render/Submit,
+ * copied to a staging texture, and mapped for readback. Byte buffers also
+ * support initial uploads, default updates and dynamic/staging maps. The
+ * experimental resource-free VS/PS Draw path constructs allocation-index
+ * packets; hardware execution and general pipeline support remain unverified.
+ */
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#include <d3d10umddi.h>
+#include <string.h>
+
+#include "osvgpu/escape.h"
+#include "osvgpu/umd_protocol.h"
+#include "osvgpu/wire.h"
+#include "osvgpu/shader.h"
+#include "osvgpu/compiler.h"
+#include "osvgpu/draw.h"
+#include "osvgpu/texture.h"
+_Static_assert(D3D10_SB_OPCODE_CUSTOMDATA == 53, "SM4 custom-data opcode ABI");
+_Static_assert(D3D10_SB_TOKENIZED_PROGRAM_TYPE_MASK == 0xffff0000u, "SM4 stage ABI");
+
+#ifndef OSVGPU_ENABLE_D3D10_CLEAR
+#define OSVGPU_ENABLE_D3D10_CLEAR 0
+#endif
+#ifndef OSVGPU_DDI_TRACE
+#define OSVGPU_DDI_TRACE 0
+#endif
+
+#if OSVGPU_DDI_TRACE
+static void osvgpu_trace_ddi(const char *message, DWORD length)
+{
+    HANDLE file = CreateFileA("C:\\ProgramData\\osvgpu\\umd-ddi-trace.txt",
+        FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
+        OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (file != INVALID_HANDLE_VALUE) {
+        DWORD written;
+        (void)WriteFile(file, message, length, &written, NULL);
+        CloseHandle(file);
+    }
+}
+
+static void osvgpu_trace_format(UINT format)
+{
+    static const char digits[] = "0123456789abcdef";
+    char line[] = "CheckFormatSupport format=0x00000000\r\n";
+    UINT i;
+    for (i = 0; i < 8; ++i)
+        line[28 + i] = digits[(format >> ((7u - i) * 4u)) & 0xfu];
+    osvgpu_trace_ddi(line, sizeof(line) - 1);
+}
+
+static void osvgpu_trace_status(const char *label, HRESULT status)
+{
+    static const char digits[] = "0123456789abcdef";
+    char line[128];
+    DWORD n = 0;
+    DWORD i;
+    while (label[n] != '\0' && n < 70) {
+        line[n] = label[n];
+        ++n;
+    }
+    line[n++] = ' ';
+    line[n++] = '0';
+    line[n++] = 'x';
+    for (i = 0; i < 8; ++i)
+        line[n++] = digits[((UINT)status >> ((7u - i) * 4u)) & 0xfu];
+    const char pid_label[] = " PID=0x";
+    for (i = 0; i < sizeof(pid_label)-1; ++i) line[n++] = pid_label[i];
+    DWORD pid = GetCurrentProcessId();
+    for (i = 0; i < 8; ++i)
+        line[n++] = digits[(pid >> ((7u - i) * 4u)) & 0xfu];
+    line[n++] = '\r';
+    line[n++] = '\n';
+    osvgpu_trace_ddi(line, n);
+}
+#endif
+
+#define OSVGPU_UMD_RESOURCE_HANDLE_MAGIC 0x55475652u
+#define OSVGPU_UMD_VIEW_HANDLE_MAGIC     0x55475654u
+#define OSVGPU_UMD_DEVICE_HANDLE_MAGIC   0x55475644u
+#define OSVGPU_UMD_MAX_RESOURCE_BYTES OSVGPU_RESOURCE_MAX_BYTES
+#define OSVGPU_UMD_ROW_ALIGNMENT         256u
+
+typedef struct osvgpu_umd_adapter {
+    D3D10DDI_HRTADAPTER runtime_adapter;
+    UINT interface_version;
+    UINT runtime_version;
+    osvgpu_umd_adapter_info adapter_info;
+} osvgpu_umd_adapter;
+
+typedef struct osvgpu_umd_resource osvgpu_umd_resource;
+typedef struct osvgpu_umd_shader osvgpu_umd_shader;
+typedef struct osvgpu_umd_layout osvgpu_umd_layout;
+typedef struct osvgpu_umd_rtv osvgpu_umd_rtv;
+typedef struct osvgpu_umd_dsv osvgpu_umd_dsv;
+typedef struct osvgpu_umd_blend osvgpu_umd_blend;
+typedef struct osvgpu_umd_depth osvgpu_umd_depth;
+typedef struct osvgpu_umd_raster osvgpu_umd_raster;
+
+typedef struct osvgpu_umd_sampler osvgpu_umd_sampler;
+typedef struct osvgpu_umd_srv osvgpu_umd_srv;
+
+typedef struct osvgpu_umd_device {
+    ULONG magic;
+    osvgpu_umd_adapter *adapter;
+    D3D10DDI_HRTDEVICE runtime_device;
+    const D3DDDI_DEVICECALLBACKS *callbacks;
+    D3D10DDI_DEVICEFUNCS *device_functions;
+    D3D10DDI_HRTCORELAYER runtime_core;
+    const D3D10DDI_CORELAYER_DEVICECALLBACKS *core_callbacks;
+    PFNDDXGIDDI_PRESENTCB present_callback;
+    HANDLE context;
+    D3DKMT_HANDLE paging_queue;
+    D3DKMT_HANDLE paging_sync_object;
+    volatile UINT64 *paging_fence_cpu;
+    void *command_buffer;
+    UINT command_buffer_size;
+    D3DDDI_ALLOCATIONLIST *allocation_list;
+    UINT allocation_list_size;
+    D3DDDI_PATCHLOCATIONLIST *patch_list;
+    UINT patch_list_size;
+    BOOL context_created;
+    BOOL paging_queue_created;
+    BOOL render_pending;
+    BOOL gpu_color_copy;
+    BOOL batched_color_copy;
+    UINT pending_command_bytes, pending_allocations;
+    osvgpu_umd_blend *blend_state;
+    osvgpu_umd_depth *depth_state;
+    osvgpu_umd_raster *raster_state;
+    FLOAT blend_factor[4];
+    UINT sample_mask, stencil_ref;
+    osvgpu_umd_layout *input_layout;
+    osvgpu_umd_srv *srv_list;
+    osvgpu_umd_srv *shader_resources[3][128];
+    osvgpu_umd_sampler *samplers[3][16];
+    osvgpu_umd_resource *stream_outputs[4];
+    UINT stream_output_offsets[4];
+    osvgpu_umd_resource *vertex_buffers[32];
+    UINT vertex_strides[32], vertex_offsets[32];
+    osvgpu_umd_resource *index_buffer;
+    DXGI_FORMAT index_format;
+    UINT index_offset;
+    osvgpu_umd_resource *constant_buffers[3][OSVGPU_DRAW_CBUF_SLOTS];
+    osvgpu_umd_resource *zero_cbuf;
+    HRESULT zero_cbuf_status;
+    D3D10_DDI_PRIMITIVE_TOPOLOGY topology;
+    D3D10_DDI_VIEWPORT viewports[16];
+    D3D10_DDI_RECT scissors[16];
+    UINT viewport_count, scissor_count;
+    osvgpu_umd_rtv *render_targets[8];
+    UINT render_target_count;
+    osvgpu_umd_dsv *depth_view, *depth_views;
+    osvgpu_umd_shader *shaders[3];
+    osvgpu_umd_shader *shader_list;
+    HMODULE compiler_module;
+    BOOL compiler_attempted;
+    HRESULT compiler_status;
+    osvgpu_compiler_compile_fn compile_native;
+    osvgpu_compiler_free_fn free_native;
+    volatile HRESULT last_error;
+} osvgpu_umd_device;
+
+struct osvgpu_umd_srv {
+    osvgpu_umd_device *device;
+    osvgpu_umd_resource *resource;
+    osvgpu_umd_srv *next;
+    DXGI_FORMAT format;
+    UINT first_element, element_count;
+    UINT first_mip, mip_count;
+};
+
+struct osvgpu_umd_sampler {
+    osvgpu_umd_device *device;
+    D3D10_DDI_SAMPLER_DESC desc;
+    struct osvgpu_texture_sampler packet;
+    BOOL packet_supported;
+};
+
+struct osvgpu_umd_resource {
+    ULONG magic;
+    osvgpu_umd_device *device;
+    D3D10DDI_HRTRESOURCE runtime_resource;
+    osvgpu_umd_resource *tiled_render_backing[OSVGPU_MAX_MIP_LEVELS];
+    osvgpu_umd_resource_desc desc;
+    D3DKMT_HANDLE kernel_resource;
+    D3DKMT_HANDLE allocation;
+    void *pixels;
+    UINT usage;
+    UINT bind_flags;
+    UINT map_flags;
+    BOOL auto_mips;
+    BOOL allocated;
+    BOOL mapped;
+    BOOL resident;
+    BOOL gpu_copy_written;
+};
+
+struct osvgpu_umd_rtv {
+    ULONG magic;
+    osvgpu_umd_resource *resource;
+    UINT mip;
+};
+
+struct osvgpu_umd_dsv {
+    osvgpu_umd_resource *resource;
+    osvgpu_umd_dsv *next;
+};
+
+static void APIENTRY osvgpu_gen_mips(D3D10DDI_HDEVICE,
+    D3D10DDI_HSHADERRESOURCEVIEW);
+static void APIENTRY osvgpu_update_buffer(D3D10DDI_HDEVICE,
+    D3D10DDI_HRESOURCE, UINT, CONST D3D10_DDI_BOX *, CONST VOID *, UINT, UINT);
+
+static SIZE_T APIENTRY osvgpu_calc_private_resource_size(
+    D3D10DDI_HDEVICE, CONST D3D10DDIARG_CREATERESOURCE *);
+static void APIENTRY osvgpu_create_resource(
+    D3D10DDI_HDEVICE, CONST D3D10DDIARG_CREATERESOURCE *,
+    D3D10DDI_HRESOURCE, D3D10DDI_HRTRESOURCE);
+static SIZE_T APIENTRY osvgpu_calc_private_opened_resource_size(
+    D3D10DDI_HDEVICE, CONST D3D10DDIARG_OPENRESOURCE *);
+static void APIENTRY osvgpu_open_resource(
+    D3D10DDI_HDEVICE, CONST D3D10DDIARG_OPENRESOURCE *,
+    D3D10DDI_HRESOURCE, D3D10DDI_HRTRESOURCE);
+static void APIENTRY osvgpu_destroy_resource(
+    D3D10DDI_HDEVICE, D3D10DDI_HRESOURCE);
+static SIZE_T APIENTRY osvgpu_calc_private_rtv_size(
+    D3D10DDI_HDEVICE, CONST D3D10DDIARG_CREATERENDERTARGETVIEW *);
+static void APIENTRY osvgpu_create_rtv(
+    D3D10DDI_HDEVICE, CONST D3D10DDIARG_CREATERENDERTARGETVIEW *,
+    D3D10DDI_HRENDERTARGETVIEW, D3D10DDI_HRTRENDERTARGETVIEW);
+static void APIENTRY osvgpu_destroy_rtv(
+    D3D10DDI_HDEVICE, D3D10DDI_HRENDERTARGETVIEW);
+static void APIENTRY osvgpu_clear_rtv(
+    D3D10DDI_HDEVICE, D3D10DDI_HRENDERTARGETVIEW, FLOAT[4]);
+static void APIENTRY osvgpu_set_render_targets(
+    D3D10DDI_HDEVICE, CONST D3D10DDI_HRENDERTARGETVIEW *, UINT, UINT,
+    D3D10DDI_HDEPTHSTENCILVIEW);
+static void APIENTRY osvgpu_copy_resource(
+    D3D10DDI_HDEVICE, D3D10DDI_HRESOURCE, D3D10DDI_HRESOURCE);
+static void APIENTRY osvgpu_copy_region(D3D10DDI_HDEVICE, D3D10DDI_HRESOURCE,
+    UINT, UINT, UINT, UINT, D3D10DDI_HRESOURCE, UINT, const D3D10_DDI_BOX *);
+static void APIENTRY osvgpu_resource_map(
+    D3D10DDI_HDEVICE, D3D10DDI_HRESOURCE, UINT, D3D10_DDI_MAP, UINT,
+    D3D10DDI_MAPPED_SUBRESOURCE *);
+static void APIENTRY osvgpu_resource_unmap(
+    D3D10DDI_HDEVICE, D3D10DDI_HRESOURCE, UINT);
+static void APIENTRY osvgpu_check_format_support(
+    D3D10DDI_HDEVICE, DXGI_FORMAT, UINT *);
+static void APIENTRY osvgpu_check_multisample(
+    D3D10DDI_HDEVICE, DXGI_FORMAT, UINT, UINT *);
+static void APIENTRY osvgpu_check_counter_info(
+    D3D10DDI_HDEVICE, D3D10DDI_COUNTER_INFO *);
+static void APIENTRY osvgpu_check_counter(
+    D3D10DDI_HDEVICE, D3D10DDI_QUERY, D3D10DDI_COUNTER_TYPE *, UINT *,
+    LPSTR, UINT *, LPSTR, UINT *, LPSTR, UINT *);
+static SIZE_T APIENTRY osvgpu_calc_private_blend_state_size(
+    D3D10DDI_HDEVICE, CONST D3D10_DDI_BLEND_DESC *);
+static void APIENTRY osvgpu_create_blend_state(
+    D3D10DDI_HDEVICE, CONST D3D10_DDI_BLEND_DESC *,
+    D3D10DDI_HBLENDSTATE, D3D10DDI_HRTBLENDSTATE);
+static void APIENTRY osvgpu_destroy_blend_10_1_state(
+    D3D10DDI_HDEVICE, D3D10DDI_HBLENDSTATE);
+static SIZE_T APIENTRY osvgpu_calc_private_depth_state_size(
+    D3D10DDI_HDEVICE, CONST D3D10_DDI_DEPTH_STENCIL_DESC *);
+static void APIENTRY osvgpu_create_depth_state(
+    D3D10DDI_HDEVICE, CONST D3D10_DDI_DEPTH_STENCIL_DESC *,
+    D3D10DDI_HDEPTHSTENCILSTATE, D3D10DDI_HRTDEPTHSTENCILSTATE);
+static void APIENTRY osvgpu_destroy_depth_state(
+    D3D10DDI_HDEVICE, D3D10DDI_HDEPTHSTENCILSTATE);
+static SIZE_T APIENTRY osvgpu_calc_private_rasterizer_state_size(
+    D3D10DDI_HDEVICE, CONST D3D10_DDI_RASTERIZER_DESC *);
+static void APIENTRY osvgpu_create_rasterizer_state(
+    D3D10DDI_HDEVICE, CONST D3D10_DDI_RASTERIZER_DESC *,
+    D3D10DDI_HRASTERIZERSTATE, D3D10DDI_HRTRASTERIZERSTATE);
+static void APIENTRY osvgpu_destroy_rasterizer_state(
+    D3D10DDI_HDEVICE, D3D10DDI_HRASTERIZERSTATE);
+static void APIENTRY osvgpu_vs_samplers(D3D10DDI_HDEVICE,UINT,UINT,CONST D3D10DDI_HSAMPLER *);
+static void APIENTRY osvgpu_gs_samplers(D3D10DDI_HDEVICE,UINT,UINT,CONST D3D10DDI_HSAMPLER *);
+static SIZE_T APIENTRY osvgpu_calc_private_sampler_size(
+    D3D10DDI_HDEVICE, CONST D3D10_DDI_SAMPLER_DESC *);
+static void APIENTRY osvgpu_create_sampler(
+    D3D10DDI_HDEVICE, CONST D3D10_DDI_SAMPLER_DESC *, D3D10DDI_HSAMPLER,
+    D3D10DDI_HRTSAMPLER);
+static void APIENTRY osvgpu_destroy_sampler(
+    D3D10DDI_HDEVICE, D3D10DDI_HSAMPLER);
+static void APIENTRY osvgpu_set_samplers(
+    D3D10DDI_HDEVICE, UINT, UINT, CONST D3D10DDI_HSAMPLER *);
+static void APIENTRY osvgpu_set_blend_state(
+    D3D10DDI_HDEVICE, D3D10DDI_HBLENDSTATE, CONST FLOAT *, UINT);
+static void APIENTRY osvgpu_set_depth_state(
+    D3D10DDI_HDEVICE, D3D10DDI_HDEPTHSTENCILSTATE, UINT);
+static void APIENTRY osvgpu_set_rasterizer_state(
+    D3D10DDI_HDEVICE, D3D10DDI_HRASTERIZERSTATE);
+static void APIENTRY osvgpu_flush(D3D10DDI_HDEVICE);
+static void APIENTRY osvgpu_destroy_device(D3D10DDI_HDEVICE);
+static HRESULT osvgpu_create_context(osvgpu_umd_device *);
+static void osvgpu_destroy_context(osvgpu_umd_device *);
+static HRESULT osvgpu_submit_pending_render(osvgpu_umd_device *);
+
+static osvgpu_umd_adapter *osvgpu_adapter_from_handle(
+    D3D10DDI_HADAPTER handle)
+{
+    return (osvgpu_umd_adapter *)handle.pDrvPrivate;
+}
+
+static osvgpu_umd_device *osvgpu_device_from_handle(
+    D3D10DDI_HDEVICE handle)
+{
+    osvgpu_umd_device *device =
+        (osvgpu_umd_device *)handle.pDrvPrivate;
+    if (device == NULL || device->magic != OSVGPU_UMD_DEVICE_HANDLE_MAGIC)
+        return NULL;
+    return device;
+}
+
+static HRESULT osvgpu_create_context(osvgpu_umd_device *device)
+{
+    D3DDDICB_CREATECONTEXT create;
+    HRESULT status;
+
+    if (device == NULL || device->callbacks == NULL ||
+        device->callbacks->pfnCreateContextCb == NULL ||
+        device->callbacks->pfnDestroyContextCb == NULL)
+        return DXGI_ERROR_UNSUPPORTED;
+    memset(&create, 0, sizeof(create));
+    create.NodeOrdinal = 0;
+    create.EngineAffinity = 0;
+    status = device->callbacks->pfnCreateContextCb(
+        device->runtime_device.handle, &create);
+    if (FAILED(status))
+        return status;
+    if (create.hContext == NULL || create.pCommandBuffer == NULL ||
+        create.CommandBufferSize < sizeof(osvgpu_wddm_command) ||
+        create.pAllocationList == NULL || create.AllocationListSize == 0 ||
+        create.pPatchLocationList == NULL || create.PatchLocationListSize == 0) {
+        D3DDDICB_DESTROYCONTEXT destroy;
+        memset(&destroy, 0, sizeof(destroy));
+        destroy.hContext = create.hContext;
+        if (create.hContext != NULL) {
+            status = device->callbacks->pfnDestroyContextCb(
+                device->runtime_device.handle, &destroy);
+            if (FAILED(status))
+                device->last_error = status;
+        }
+        return E_FAIL;
+    }
+    device->context = create.hContext;
+    device->command_buffer = create.pCommandBuffer;
+    device->command_buffer_size = create.CommandBufferSize;
+    device->allocation_list = create.pAllocationList;
+    device->allocation_list_size = create.AllocationListSize;
+    device->patch_list = create.pPatchLocationList;
+    device->patch_list_size = create.PatchLocationListSize;
+    device->context_created = TRUE;
+    return S_OK;
+}
+
+static void osvgpu_destroy_context(osvgpu_umd_device *device)
+{
+    D3DDDICB_DESTROYCONTEXT destroy;
+    if (device == NULL || !device->context_created ||
+        device->callbacks == NULL ||
+        device->callbacks->pfnDestroyContextCb == NULL)
+        return;
+    memset(&destroy, 0, sizeof(destroy));
+    destroy.hContext = device->context;
+    device->last_error = device->callbacks->pfnDestroyContextCb(
+        device->runtime_device.handle, &destroy);
+    device->context_created = FALSE;
+    device->context = NULL;
+    device->command_buffer = NULL;
+    device->allocation_list = NULL;
+    device->patch_list = NULL;
+}
+
+static HRESULT osvgpu_create_paging_queue(osvgpu_umd_device *device)
+{
+    D3DDDICB_CREATEPAGINGQUEUE create;
+    HRESULT status;
+    if (device == NULL || device->callbacks == NULL ||
+        device->callbacks->pfnCreatePagingQueueCb == NULL ||
+        device->callbacks->pfnDestroyPagingQueueCb == NULL ||
+        device->callbacks->pfnMakeResidentCb == NULL ||
+        device->callbacks->pfnEvictCb == NULL ||
+        device->callbacks->pfnWaitForSynchronizationObjectFromCpuCb == NULL)
+        return DXGI_ERROR_UNSUPPORTED;
+    memset(&create, 0, sizeof(create));
+    create.Priority = D3DDDI_PAGINGQUEUE_PRIORITY_NORMAL;
+    create.PhysicalAdapterIndex = 0;
+    status = device->callbacks->pfnCreatePagingQueueCb(
+        device->runtime_device.handle, &create);
+    if (FAILED(status))
+        return status;
+    if (create.hPagingQueue == 0 || create.hSyncObject == 0 ||
+        create.FenceValueCPUVirtualAddress == NULL) {
+        if (create.hPagingQueue != 0) {
+            D3DDDI_DESTROYPAGINGQUEUE destroy;
+            HRESULT destroy_status;
+            memset(&destroy, 0, sizeof(destroy));
+            destroy.hPagingQueue = create.hPagingQueue;
+            destroy_status = device->callbacks->pfnDestroyPagingQueueCb(
+                device->runtime_device.handle, &destroy);
+            if (FAILED(destroy_status))
+                device->last_error = destroy_status;
+        }
+        return E_FAIL;
+    }
+    device->paging_queue = create.hPagingQueue;
+    device->paging_sync_object = create.hSyncObject;
+    device->paging_fence_cpu = (volatile UINT64 *)
+        create.FenceValueCPUVirtualAddress;
+    device->paging_queue_created = TRUE;
+    return S_OK;
+}
+
+static void osvgpu_destroy_paging_queue(osvgpu_umd_device *device)
+{
+    if (device == NULL || !device->paging_queue_created ||
+        device->callbacks == NULL ||
+        device->callbacks->pfnDestroyPagingQueueCb == NULL)
+        return;
+    {
+        D3DDDI_DESTROYPAGINGQUEUE destroy;
+        HRESULT status;
+        memset(&destroy, 0, sizeof(destroy));
+        destroy.hPagingQueue = device->paging_queue;
+        status = device->callbacks->pfnDestroyPagingQueueCb(
+            device->runtime_device.handle, &destroy);
+        if (FAILED(status))
+            device->last_error = status;
+    }
+    device->paging_queue_created = FALSE;
+    device->paging_queue = 0;
+    device->paging_sync_object = 0;
+    device->paging_fence_cpu = NULL;
+}
+
+static HRESULT osvgpu_make_resource_resident(osvgpu_umd_resource *resource)
+{
+    osvgpu_umd_device *device;
+    D3DDDI_MAKERESIDENT resident;
+    HRESULT status;
+    if (resource == NULL || resource->device == NULL)
+        return E_INVALIDARG;
+    if (resource->resident)
+        return S_OK;
+    device = resource->device;
+    if (!device->paging_queue_created || device->callbacks == NULL)
+        return DXGI_ERROR_UNSUPPORTED;
+    memset(&resident, 0, sizeof(resident));
+    resident.hPagingQueue = device->paging_queue;
+    resident.NumAllocations = 1;
+    resident.AllocationList = &resource->allocation;
+    status = device->callbacks->pfnMakeResidentCb(
+        device->runtime_device.handle, &resident);
+#if OSVGPU_DDI_TRACE
+    osvgpu_trace_status("MakeResidentCb", status);
+#endif
+    if (FAILED(status) && status != E_PENDING)
+        return status;
+    if (resident.PagingFenceValue != 0) {
+        D3DDDICB_WAITFORSYNCHRONIZATIONOBJECTFROMCPU wait;
+        memset(&wait, 0, sizeof(wait));
+        wait.ObjectCount = 1;
+        wait.ObjectHandleArray = &device->paging_sync_object;
+        wait.FenceValueArray = &resident.PagingFenceValue;
+        status = device->callbacks->pfnWaitForSynchronizationObjectFromCpuCb(
+            device->runtime_device.handle, &wait);
+#if OSVGPU_DDI_TRACE
+        osvgpu_trace_status("WaitPagingFenceCb", status);
+#endif
+        if (FAILED(status))
+            return status;
+    }
+    if (resident.NumAllocations != 1)
+        return E_OUTOFMEMORY;
+    resource->resident = TRUE;
+    return S_OK;
+}
+
+static HRESULT osvgpu_submit_pending_render(osvgpu_umd_device *device)
+{
+    D3DDDICB_RENDER render;
+    HRESULT status;
+    if (device == NULL || !device->render_pending)
+        return S_OK;
+    if (!device->context_created || device->context == NULL ||
+        device->command_buffer == NULL ||
+        !device->pending_command_bytes ||
+        device->command_buffer_size < device->pending_command_bytes ||
+        !device->pending_allocations ||
+        device->allocation_list_size < device->pending_allocations ||
+        device->allocation_list == NULL || device->allocation_list_size == 0 ||
+        device->callbacks == NULL || device->callbacks->pfnRenderCb == NULL)
+        return DXGI_ERROR_UNSUPPORTED;
+    memset(&render, 0, sizeof(render));
+    render.CommandLength = device->pending_command_bytes;
+    render.CommandOffset = 0;
+    render.NumAllocations = device->pending_allocations;
+    render.NumPatchLocations = 0;
+    render.hContext = device->context;
+    status = device->callbacks->pfnRenderCb(
+        device->runtime_device.handle, &render);
+#if OSVGPU_DDI_TRACE
+    osvgpu_trace_status("RenderCb", status);
+    osvgpu_trace_status("RenderQueuedBufferCount",
+        (HRESULT)render.QueuedBufferCount);
+    osvgpu_trace_status("RenderNewCommandBufferSize",
+        (HRESULT)render.NewCommandBufferSize);
+    osvgpu_trace_status("RenderNewAllocationListSize",
+        (HRESULT)render.NewAllocationListSize);
+    osvgpu_trace_status("RenderNewPatchLocationListSize",
+        (HRESULT)render.NewPatchLocationListSize);
+#endif
+    if (FAILED(status)) {
+        device->last_error = status;
+        return status;
+    }
+    if (render.pNewCommandBuffer != NULL)
+        device->command_buffer = render.pNewCommandBuffer;
+    if (render.NewCommandBufferSize != 0)
+        device->command_buffer_size = render.NewCommandBufferSize;
+    if (render.pNewAllocationList != NULL)
+        device->allocation_list = render.pNewAllocationList;
+    if (render.NewAllocationListSize != 0)
+        device->allocation_list_size = render.NewAllocationListSize;
+    if (render.pNewPatchLocationList != NULL)
+        device->patch_list = render.pNewPatchLocationList;
+    if (render.NewPatchLocationListSize != 0)
+        device->patch_list_size = render.NewPatchLocationListSize;
+    device->render_pending = FALSE;
+    device->last_error = S_OK;
+    return S_OK;
+}
+
+static osvgpu_umd_resource *osvgpu_resource_from_handle(
+    D3D10DDI_HRESOURCE handle)
+{
+    osvgpu_umd_resource *resource =
+        (osvgpu_umd_resource *)handle.pDrvPrivate;
+    if (resource == NULL || resource->magic !=
+            OSVGPU_UMD_RESOURCE_HANDLE_MAGIC)
+        return NULL;
+    return resource;
+}
+
+static SIZE_T APIENTRY osvgpu_calc_private_device_size(
+    D3D10DDI_HADAPTER handle,
+    CONST D3D10DDIARG_CALCPRIVATEDEVICESIZE *args)
+{
+    (void)handle;
+    (void)args;
+    return sizeof(osvgpu_umd_device);
+}
+
+static osvgpu_umd_device *osvgpu_dxgi_device(DXGI_DDI_HDEVICE handle)
+{
+    D3D10DDI_HDEVICE typed = {(void *)handle};
+    return osvgpu_device_from_handle(typed);
+}
+
+static osvgpu_umd_resource *osvgpu_dxgi_resource(DXGI_DDI_HRESOURCE handle,
+                                                osvgpu_umd_device *device)
+{
+    D3D10DDI_HRESOURCE typed = {(void *)handle};
+    osvgpu_umd_resource *resource = osvgpu_resource_from_handle(typed);
+    return resource != NULL && resource->device == device && resource->allocated ?
+        resource : NULL;
+}
+
+#if OSVGPU_DDI_TRACE
+/* Read-only runtime mappings validate data after the scheduler's GPU fence.
+ * The original process VA is deliberately unused, including for shared opens. */
+static void osvgpu_trace_present_pixels(osvgpu_umd_resource *resource, BOOL destination)
+{
+    osvgpu_umd_device *device;
+    D3DDDICB_LOCK lock = {0};
+    D3DDDICB_UNLOCK unlock = {0};
+    HRESULT status;
+    UINT center;
+    if (resource == NULL || resource->mapped || !resource->allocated)
+        return;
+    device = resource->device;
+    osvgpu_trace_status(destination ? "Present destination width" : "Present source width",
+                        (HRESULT)resource->desc.width);
+    osvgpu_trace_status(destination ? "Present destination height" : "Present source height",
+                        (HRESULT)resource->desc.height);
+    osvgpu_trace_status(destination ? "Present destination format" : "Present source format",
+                        (HRESULT)resource->desc.format);
+    lock.hAllocation = resource->allocation;
+    lock.Flags.LockEntire = TRUE;
+    lock.Flags.ReadOnly = TRUE;
+    status = device->callbacks->pfnLockCb(device->runtime_device.handle, &lock);
+    osvgpu_trace_status(destination ? "Present destination read LockCb" : "Present source read LockCb", status);
+    if (FAILED(status))
+        return;
+    if (lock.pData != NULL) {
+        memcpy(&center, (const BYTE *)lock.pData +
+            (SIZE_T)(resource->desc.height / 2) * resource->desc.pitch +
+            (SIZE_T)(resource->desc.width / 2) * sizeof(UINT), sizeof(center));
+        osvgpu_trace_status(destination ? "Present destination center pixel" : "Present source center pixel",
+                            (HRESULT)center);
+    }
+    unlock.NumAllocations = 1;
+    unlock.phAllocations = &lock.hAllocation;
+    status = device->callbacks->pfnUnlockCb(device->runtime_device.handle, &unlock);
+    osvgpu_trace_status(destination ? "Present destination read UnlockCb" : "Present source read UnlockCb", status);
+}
+#endif
+
+/* Order Present's read after the last scheduler-tracked copy write.
+ * The runtime lock waits for the allocation fence. No mapping is read. */
+static HRESULT osvgpu_wait_present_copy(osvgpu_umd_resource *resource)
+{
+    if (!resource->gpu_copy_written) return S_OK;
+    osvgpu_umd_device *device = resource->device;
+    D3DDDICB_LOCK lock = {0};
+    lock.hAllocation = resource->allocation;
+    lock.Flags.LockEntire = TRUE;
+    lock.Flags.ReadOnly = TRUE;
+    HRESULT status = device->callbacks->pfnLockCb(device->runtime_device.handle, &lock);
+    if (FAILED(status)) return status;
+    D3DDDICB_UNLOCK unlock = {0};
+    unlock.NumAllocations = 1;
+    unlock.phAllocations = &lock.hAllocation;
+    status = device->callbacks->pfnUnlockCb(device->runtime_device.handle, &unlock);
+    if (SUCCEEDED(status)) resource->gpu_copy_written = FALSE;
+    return status;
+}
+
+static HRESULT APIENTRY osvgpu_dxgi_present(DXGI_DDI_ARG_PRESENT *args)
+{
+    osvgpu_umd_device *device;
+    osvgpu_umd_resource *source, *destination = NULL;
+    DXGIDDICB_PRESENT present = {0};
+    HRESULT status;
+#if OSVGPU_DDI_TRACE
+    osvgpu_trace_ddi("DXGI Present entered\r\n", sizeof("DXGI Present entered\r\n") - 1);
+    if (args != NULL) {
+        osvgpu_trace_status("DXGI Present flags", (HRESULT)args->Flags.Value);
+        osvgpu_trace_status("DXGI Present source index", (HRESULT)args->SrcSubResourceIndex);
+        osvgpu_trace_status("DXGI Present destination index", (HRESULT)args->DstSubResourceIndex);
+        osvgpu_trace_status("DXGI Present has destination", args->hDstResource != 0);
+    }
+#endif
+    if (args == NULL || (device = osvgpu_dxgi_device(args->hDevice)) == NULL) {
+#if OSVGPU_DDI_TRACE
+        osvgpu_trace_ddi("DXGI Present invalid device\r\n", sizeof("DXGI Present invalid device\r\n") - 1);
+#endif
+        return E_INVALIDARG;
+    }
+    source = osvgpu_dxgi_resource(args->hSurfaceToPresent, device);
+    if (source == NULL || args->SrcSubResourceIndex != 0 ||
+        (args->hDstResource != 0 && args->DstSubResourceIndex != 0)) {
+#if OSVGPU_DDI_TRACE
+        osvgpu_trace_ddi("DXGI Present invalid source or subresource\r\n",
+            sizeof("DXGI Present invalid source or subresource\r\n") - 1);
+#endif
+        return E_INVALIDARG;
+    }
+    if (device->present_callback == NULL || !device->context_created) {
+#if OSVGPU_DDI_TRACE
+        osvgpu_trace_ddi("DXGI Present missing callback or context\r\n",
+            sizeof("DXGI Present missing callback or context\r\n") - 1);
+#endif
+        return DXGI_ERROR_UNSUPPORTED;
+    }
+    if (args->hDstResource != 0 &&
+        (destination = osvgpu_dxgi_resource(args->hDstResource, device)) == NULL) {
+#if OSVGPU_DDI_TRACE
+        osvgpu_trace_ddi("DXGI Present invalid destination\r\n",
+            sizeof("DXGI Present invalid destination\r\n") - 1);
+        {
+            osvgpu_umd_resource *raw = (osvgpu_umd_resource *)(ULONG_PTR)args->hDstResource;
+            osvgpu_trace_status("DXGI destination magic", (HRESULT)raw->magic);
+            if (raw->magic == OSVGPU_UMD_RESOURCE_HANDLE_MAGIC) {
+                osvgpu_trace_status("DXGI destination device matches", raw->device == device);
+                osvgpu_trace_status("DXGI destination allocated", raw->allocated);
+            }
+        }
+#endif
+        return E_INVALIDARG;
+    }
+    status = osvgpu_submit_pending_render(device);
+    if (SUCCEEDED(status))
+        status = osvgpu_make_resource_resident(source);
+    if (SUCCEEDED(status) && destination != NULL)
+        status = osvgpu_make_resource_resident(destination);
+    if (SUCCEEDED(status))
+        status = osvgpu_wait_present_copy(source);
+    if (FAILED(status)) {
+#if OSVGPU_DDI_TRACE
+        osvgpu_trace_status("DXGI Present prepare failed", status);
+#endif
+        return status;
+    }
+#if OSVGPU_DDI_TRACE
+    osvgpu_trace_ddi("DXGI Present invoking runtime callback\r\n",
+        sizeof("DXGI Present invoking runtime callback\r\n") - 1);
+#endif
+    present.hSrcAllocation = source->allocation;
+    present.hDstAllocation = destination != NULL ? destination->allocation : 0;
+    present.hContext = device->context;
+    present.pDXGIContext = args->pDXGIContext;
+    status = device->present_callback(device->runtime_device.handle, &present);
+#if OSVGPU_DDI_TRACE
+    osvgpu_trace_status("DXGI PresentCb", status);
+    if (SUCCEEDED(status)) {
+        osvgpu_trace_present_pixels(source, FALSE);
+        osvgpu_trace_present_pixels(destination, TRUE);
+    }
+#endif
+    device->last_error = status;
+    return status;
+}
+
+static HRESULT APIENTRY osvgpu_dxgi_gamma(DXGI_DDI_ARG_GET_GAMMA_CONTROL_CAPS *args)
+{
+    (void)args;
+    return DXGI_ERROR_UNSUPPORTED;
+}
+
+static HRESULT APIENTRY osvgpu_dxgi_set_mode(DXGI_DDI_ARG_SETDISPLAYMODE *args)
+{
+    osvgpu_umd_device *device;
+    osvgpu_umd_resource *resource;
+    D3DDDICB_SETDISPLAYMODE mode = {0};
+    HRESULT status;
+    if (args == NULL || (device = osvgpu_dxgi_device(args->hDevice)) == NULL ||
+        (resource = osvgpu_dxgi_resource(args->hResource, device)) == NULL ||
+        args->SubResourceIndex != 0)
+        return E_INVALIDARG;
+    if (device->callbacks->pfnSetDisplayModeCb == NULL)
+        return DXGI_ERROR_UNSUPPORTED;
+    status = osvgpu_submit_pending_render(device);
+    if (FAILED(status))
+        return status;
+    mode.hPrimaryAllocation = resource->allocation;
+    status = device->callbacks->pfnSetDisplayModeCb(device->runtime_device.handle, &mode);
+#if OSVGPU_DDI_TRACE
+    osvgpu_trace_status("DXGI SetDisplayModeCb", status);
+#endif
+    return status;
+}
+
+static HRESULT APIENTRY osvgpu_dxgi_priority(DXGI_DDI_ARG_SETRESOURCEPRIORITY *args)
+{
+    osvgpu_umd_device *device;
+    osvgpu_umd_resource *resource;
+    D3DDDICB_SETPRIORITY priority = {0};
+    if (args == NULL || (device = osvgpu_dxgi_device(args->hDevice)) == NULL ||
+        (resource = osvgpu_dxgi_resource(args->hResource, device)) == NULL)
+        return E_INVALIDARG;
+    if (device->callbacks->pfnSetPriorityCb == NULL)
+        return DXGI_ERROR_UNSUPPORTED;
+    priority.NumAllocations = 1;
+    priority.HandleList = &resource->allocation;
+    priority.pPriorities = &args->Priority;
+    return device->callbacks->pfnSetPriorityCb(device->runtime_device.handle, &priority);
+}
+
+static HRESULT APIENTRY osvgpu_dxgi_residency(DXGI_DDI_ARG_QUERYRESOURCERESIDENCY *args)
+{
+    osvgpu_umd_device *device;
+    SIZE_T i;
+    HRESULT result = S_OK;
+    if (args == NULL || (device = osvgpu_dxgi_device(args->hDevice)) == NULL ||
+        (args->Resources != 0 && (args->pResources == NULL || args->pStatus == NULL)))
+        return E_INVALIDARG;
+    if (device->callbacks->pfnQueryResidencyCb == NULL)
+        return DXGI_ERROR_UNSUPPORTED;
+    for (i = 0; i < args->Resources; ++i) {
+        osvgpu_umd_resource *resource = osvgpu_dxgi_resource(args->pResources[i], device);
+        D3DDDICB_QUERYRESIDENCY query = {0};
+        D3DDDI_RESIDENCYSTATUS residency = D3DDDI_RESIDENCYSTATUS_NOTRESIDENT;
+        HRESULT status;
+        if (resource == NULL)
+            return E_INVALIDARG;
+        query.NumAllocations = 1;
+        query.HandleList = &resource->allocation;
+        query.pResidencyStatus = &residency;
+        status = device->callbacks->pfnQueryResidencyCb(device->runtime_device.handle, &query);
+        if (FAILED(status))
+            return status;
+        args->pStatus[i] = (DXGI_DDI_RESIDENCY)residency;
+        if (residency == D3DDDI_RESIDENCYSTATUS_NOTRESIDENT)
+            result = MAKE_HRESULT(0, 0x876, 2165); /* S_NOT_RESIDENT */
+        else if (residency == D3DDDI_RESIDENCYSTATUS_RESIDENTINSHAREDMEMORY && result == S_OK)
+            result = MAKE_HRESULT(0, 0x876, 2166); /* S_RESIDENT_IN_SHARED_MEMORY */
+    }
+    return result;
+}
+
+static HRESULT APIENTRY osvgpu_dxgi_rotate(DXGI_DDI_ARG_ROTATE_RESOURCE_IDENTITIES *args)
+{
+    osvgpu_umd_device *device;
+    osvgpu_umd_resource saved;
+    UINT i, j;
+    HRESULT status;
+    if (args == NULL || (device = osvgpu_dxgi_device(args->hDevice)) == NULL ||
+        args->Resources == 0 || args->pResources == NULL)
+        return E_INVALIDARG;
+    for (i = 0; i < args->Resources; ++i) {
+        osvgpu_umd_resource *resource = osvgpu_dxgi_resource(args->pResources[i], device);
+        if (resource == NULL || resource->mapped)
+            return E_INVALIDARG;
+        for (j = 0; j < i; ++j)
+            if (args->pResources[j] == args->pResources[i])
+                return E_INVALIDARG;
+    }
+    status = osvgpu_submit_pending_render(device);
+    if (FAILED(status))
+        return status;
+    saved = *osvgpu_dxgi_resource(args->pResources[0], device);
+    for (i = 0; i < args->Resources; ++i) {
+        osvgpu_umd_resource *resource = osvgpu_dxgi_resource(args->pResources[i], device);
+        D3D10DDI_HRTRESOURCE runtime = resource->runtime_resource;
+        *resource = i + 1 < args->Resources ?
+            *osvgpu_dxgi_resource(args->pResources[i + 1], device) : saved;
+        resource->runtime_resource = runtime;
+    }
+    return S_OK;
+}
+
+static HRESULT APIENTRY osvgpu_dxgi_blt(DXGI_DDI_ARG_BLT *args)
+{
+    osvgpu_umd_device *device;
+    osvgpu_umd_resource *source, *destination;
+    D3DDDICB_LOCK source_lock = {0}, destination_lock = {0};
+    D3DDDICB_UNLOCK unlock = {0};
+    HRESULT status, unlock_status;
+    UINT x, y;
+#if OSVGPU_DDI_TRACE
+    osvgpu_trace_ddi("DXGI Blt entered\r\n", sizeof("DXGI Blt entered\r\n") - 1);
+#endif
+    if (args == NULL || (device = osvgpu_dxgi_device(args->hDevice)) == NULL ||
+        (source = osvgpu_dxgi_resource(args->hSrcResource, device)) == NULL ||
+        (destination = osvgpu_dxgi_resource(args->hDstResource, device)) == NULL)
+        return E_INVALIDARG;
+    if (source == destination || source->mapped || destination->mapped ||
+        args->SrcSubresource != 0 || args->DstSubresource != 0 ||
+        args->Rotate != DXGI_DDI_MODE_ROTATION_IDENTITY ||
+        (args->Flags.Value & ~0x0eu) != 0 ||
+        args->DstRight <= args->DstLeft || args->DstBottom <= args->DstTop ||
+        args->DstRight > destination->desc.width || args->DstBottom > destination->desc.height ||
+        args->DstRight - args->DstLeft != source->desc.width ||
+        args->DstBottom - args->DstTop != source->desc.height)
+        return DXGI_ERROR_UNSUPPORTED;
+    status = osvgpu_submit_pending_render(device);
+    if (FAILED(status))
+        return status;
+    source_lock.hAllocation = source->allocation;
+    source_lock.Flags.LockEntire = TRUE;
+    source_lock.Flags.ReadOnly = TRUE;
+    status = device->callbacks->pfnLockCb(device->runtime_device.handle, &source_lock);
+    if (FAILED(status))
+        return status;
+    destination_lock.hAllocation = destination->allocation;
+    destination_lock.Flags.LockEntire = TRUE;
+    destination_lock.Flags.WriteOnly = TRUE;
+    status = device->callbacks->pfnLockCb(device->runtime_device.handle, &destination_lock);
+    if (SUCCEEDED(status)) {
+        if (source_lock.pData == NULL || destination_lock.pData == NULL) {
+            status = E_FAIL;
+        } else {
+            for (y = 0; y < source->desc.height; ++y) {
+                const ULONG *src = (const ULONG *)((const BYTE *)source_lock.pData +
+                    (SIZE_T)y * source->desc.pitch);
+                ULONG *dst = (ULONG *)((BYTE *)destination_lock.pData +
+                    (SIZE_T)(args->DstTop + y) * destination->desc.pitch) + args->DstLeft;
+                if (source->desc.format == destination->desc.format)
+                    memcpy(dst, src, (SIZE_T)source->desc.width * sizeof(ULONG));
+                else
+                    for (x = 0; x < source->desc.width; ++x)
+                        dst[x] = (src[x] & 0xff00ff00u) |
+                            ((src[x] & 0xffu) << 16) | ((src[x] >> 16) & 0xffu);
+            }
+        }
+        unlock.NumAllocations = 1;
+        unlock.phAllocations = &destination_lock.hAllocation;
+        unlock_status = device->callbacks->pfnUnlockCb(device->runtime_device.handle, &unlock);
+        if (SUCCEEDED(status)) status = unlock_status;
+    }
+    unlock.NumAllocations = 1;
+    unlock.phAllocations = &source_lock.hAllocation;
+    unlock_status = device->callbacks->pfnUnlockCb(device->runtime_device.handle, &unlock);
+    if (SUCCEEDED(status)) status = unlock_status;
+#if OSVGPU_DDI_TRACE
+    osvgpu_trace_status("DXGI Blt", status);
+#endif
+    return status;
+}
+
+static HRESULT APIENTRY osvgpu_dxgi_resolve(DXGI_DDI_ARG_RESOLVESHAREDRESOURCE *args)
+{
+    osvgpu_umd_device *device;
+    if (args == NULL || (device = osvgpu_dxgi_device(args->hDevice)) == NULL ||
+        osvgpu_dxgi_resource(args->hResource, device) == NULL)
+        return E_INVALIDARG;
+    return osvgpu_submit_pending_render(device);
+}
+
+/* The runtime may move its driver dispatch table during Present. We retain
+ * its current location; no function-entry pointers are cached elsewhere. */
+static void APIENTRY osvgpu_relocate_device_funcs(D3D10DDI_HDEVICE handle,
+    D3D10DDI_DEVICEFUNCS *functions)
+{
+    osvgpu_umd_device *device = osvgpu_device_from_handle(handle);
+    if (device == NULL || functions == NULL)
+        return;
+    device->device_functions = functions;
+#if OSVGPU_DDI_TRACE
+    osvgpu_trace_ddi("RelocateDeviceFuncs updated\r\n",
+        sizeof("RelocateDeviceFuncs updated\r\n") - 1);
+#endif
+}
+
+_Static_assert(offsetof(D3D10DDI_DEVICEFUNCS, pfnRelocateDeviceFuncs) == 0x1b8,
+    "x64 D3D10 relocation callback ABI");
+
+#include "osvgpu_umd_shader.inc"
+#include "osvgpu_umd_pipeline.inc"
+#include "osvgpu_umd_states.inc"
+static HRESULT osvgpu_copy_region_now(osvgpu_umd_device *device,
+    osvgpu_umd_resource *dst, UINT dst_sub, UINT x, UINT y, UINT z,
+    osvgpu_umd_resource *src, UINT src_sub, const D3D10_DDI_BOX *box);
+
+static HRESULT osvgpu_get_tiled_render_backing(osvgpu_umd_resource *target,
+    UINT mip, osvgpu_umd_resource **out)
+{
+    if (mip >= OSVGPU_MAX_MIP_LEVELS) return E_INVALIDARG;
+    if (target->tiled_render_backing[mip]) {
+        *out = target->tiled_render_backing[mip];
+        return S_OK;
+    }
+    struct osvgpu_mip_layout layout;
+    if (osvgpu_mip_layout_make(max(1u,target->desc.width >> mip),
+            max(1u,target->desc.height >> mip),1,&layout))
+        return DXGI_ERROR_UNSUPPORTED;
+    osvgpu_umd_resource *backing = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*backing));
+    if (!backing) return E_OUTOFMEMORY;
+    backing->magic = OSVGPU_UMD_RESOURCE_HANDLE_MAGIC;
+    backing->device = target->device;
+    backing->usage = D3D10_DDI_USAGE_DEFAULT;
+    backing->bind_flags = D3D10_DDI_BIND_RENDER_TARGET;
+    backing->desc = target->desc;
+    backing->desc.flags = OSVGPU_UMD_RESOURCE_TILED_MIPS | (1u << OSVGPU_UMD_RESOURCE_MIP_SHIFT);
+    backing->desc.width = layout.levels[0].width;
+    backing->desc.height = layout.levels[0].height;
+    backing->desc.pitch = layout.levels[0].row_bytes;
+    backing->desc.allocation_bytes = (layout.bytes + 4095u) & ~4095u;
+    backing->desc.gpu_virtual_address = 0;
+    backing->pixels = VirtualAlloc(NULL, backing->desc.allocation_bytes,
+        MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    if (!backing->pixels) {
+        HeapFree(GetProcessHeap(), 0, backing);
+        return E_OUTOFMEMORY;
+    }
+    backing->desc.user_address = (UINT64)(ULONG_PTR)backing->pixels;
+    HRESULT status = osvgpu_allocate_internal_buffer(backing);
+    if (FAILED(status)) {
+        osvgpu_release_internal_buffer(backing);
+        HeapFree(GetProcessHeap(), 0, backing);
+        return status;
+    }
+    target->tiled_render_backing[mip] = backing;
+    *out = backing;
+    return S_OK;
+}
+
+#include "osvgpu_umd_draw.inc"
+
+static SIZE_T APIENTRY osvgpu_calc_dsv(D3D10DDI_HDEVICE handle,
+    const D3D10DDIARG_CREATEDEPTHSTENCILVIEW *args)
+{
+    osvgpu_umd_device *device = osvgpu_device_from_handle(handle);
+    if (!device || !args || !osvgpu_depth_sample_bytes(args->Format) ||
+        args->ResourceDimension != D3D10DDIRESOURCE_TEXTURE2D ||
+        args->Tex2D.MipSlice || args->Tex2D.FirstArraySlice || args->Tex2D.ArraySize != 1)
+        return (SIZE_T)-1;
+    osvgpu_umd_resource *resource = osvgpu_resource_from_handle(args->hDrvResource);
+    if (!resource || resource->device != device || !resource->allocated ||
+        resource->desc.flags != OSVGPU_UMD_RESOURCE_DEPTH ||
+        resource->desc.format != args->Format)
+        return (SIZE_T)-1;
+    return sizeof(osvgpu_umd_dsv);
+}
+
+static void APIENTRY osvgpu_create_dsv(D3D10DDI_HDEVICE handle,
+    const D3D10DDIARG_CREATEDEPTHSTENCILVIEW *args, D3D10DDI_HDEPTHSTENCILVIEW view_handle,
+    D3D10DDI_HRTDEPTHSTENCILVIEW runtime)
+{
+    (void)runtime;
+    osvgpu_umd_device *device = osvgpu_device_from_handle(handle);
+    osvgpu_umd_dsv *view = view_handle.pDrvPrivate;
+    if (!device) return;
+    if (!view || osvgpu_calc_dsv(handle, args) == (SIZE_T)-1) {
+        osvgpu_shader_error(device);
+        return;
+    }
+    view->resource = osvgpu_resource_from_handle(args->hDrvResource);
+    view->next = device->depth_views;
+    device->depth_views = view;
+}
+
+static void APIENTRY osvgpu_destroy_dsv(D3D10DDI_HDEVICE handle,
+    D3D10DDI_HDEPTHSTENCILVIEW view_handle)
+{
+    osvgpu_umd_device *device = osvgpu_device_from_handle(handle);
+    if (!device || !view_handle.pDrvPrivate) return;
+    osvgpu_umd_dsv **link = &device->depth_views;
+    while (*link && *link != view_handle.pDrvPrivate) link = &(*link)->next;
+    if (!*link) { osvgpu_shader_error(device); return; }
+    osvgpu_umd_dsv *view = *link;
+    *link = view->next;
+    if (device->depth_view == view) device->depth_view = NULL;
+    memset(view, 0, sizeof(*view));
+}
+
+static void APIENTRY osvgpu_clear_dsv(D3D10DDI_HDEVICE handle,
+    D3D10DDI_HDEPTHSTENCILVIEW view_handle, UINT flags, FLOAT depth, UINT8 stencil);
+
+#if OSVGPU_EXPERIMENTAL_D3D10_1
+static BOOL osvgpu_is_10_1(UINT version)
+{
+    return version == D3D10_1_DDI_INTERFACE_VERSION ||
+           version == D3D10_1_7_DDI_INTERFACE_VERSION;
+}
+
+static void APIENTRY osvgpu_relocate_10_1(D3D10DDI_HDEVICE handle,
+    D3D10_1DDI_DEVICEFUNCS *functions)
+{
+    /* This field retains the table address without dereferencing it. */
+    osvgpu_relocate_device_funcs(handle,(D3D10DDI_DEVICEFUNCS *)functions);
+}
+
+static BOOL osvgpu_translate_srv_10_1(const D3D10_1DDIARG_CREATESHADERRESOURCEVIEW *src,
+    D3D10DDIARG_CREATESHADERRESOURCEVIEW *dst)
+{
+    if (!src) return FALSE;
+    *dst = (D3D10DDIARG_CREATESHADERRESOURCEVIEW){0};
+    dst->hDrvResource = src->hDrvResource;
+    dst->Format = src->Format;
+    dst->ResourceDimension = src->ResourceDimension;
+    switch (src->ResourceDimension) {
+    case D3D10DDIRESOURCE_BUFFER: dst->Buffer = src->Buffer; return TRUE;
+    case D3D10DDIRESOURCE_TEXTURE2D: dst->Tex2D = src->Tex2D; return TRUE;
+    default: return FALSE;
+    }
+}
+
+static SIZE_T APIENTRY osvgpu_calc_srv_10_1(D3D10DDI_HDEVICE handle,
+    const D3D10_1DDIARG_CREATESHADERRESOURCEVIEW *args)
+{
+    D3D10DDIARG_CREATESHADERRESOURCEVIEW desc;
+    return osvgpu_translate_srv_10_1(args,&desc) ? osvgpu_calc_srv(handle,&desc) : (SIZE_T)-1;
+}
+
+static void APIENTRY osvgpu_create_srv_10_1(D3D10DDI_HDEVICE handle,
+    const D3D10_1DDIARG_CREATESHADERRESOURCEVIEW *args,
+    D3D10DDI_HSHADERRESOURCEVIEW view, D3D10DDI_HRTSHADERRESOURCEVIEW runtime)
+{
+    D3D10DDIARG_CREATESHADERRESOURCEVIEW desc;
+    osvgpu_create_srv(handle,osvgpu_translate_srv_10_1(args,&desc) ? &desc : NULL,
+        view,runtime);
+}
+
+_Static_assert(offsetof(D3D10_1DDI_DEVICEFUNCS,pfnResourceConvert) ==
+    sizeof(D3D10DDI_DEVICEFUNCS), "D3D10.1 conversion callbacks follow the common table");
+
+static void osvgpu_init_10_1_table(D3D10_1DDI_DEVICEFUNCS *functions,
+    const D3D10DDI_DEVICEFUNCS *common)
+{
+    memset(functions,0,sizeof(*functions));
+    memcpy(functions,common,sizeof(*common));
+    functions->pfnRelocateDeviceFuncs = osvgpu_relocate_10_1;
+    functions->pfnCalcPrivateShaderResourceViewSize = osvgpu_calc_srv_10_1;
+    functions->pfnCreateShaderResourceView = osvgpu_create_srv_10_1;
+    functions->pfnCalcPrivateBlendStateSize = osvgpu_calc_private_blend_10_1_state_size;
+    functions->pfnCreateBlendState = osvgpu_create_blend_10_1_state;
+    functions->pfnResourceConvert = osvgpu_copy_resource;
+    functions->pfnResourceConvertRegion = osvgpu_copy_region;
+}
+#endif
+
+static BOOL osvgpu_supports_device_interface(UINT interface_version)
+{
+#if OSVGPU_EXPERIMENTAL_D3D10_1
+    if (osvgpu_is_10_1(interface_version)) return TRUE;
+#endif
+    return interface_version == D3D10_0_DDI_INTERFACE_VERSION ||
+           interface_version == D3D10_0_7_DDI_INTERFACE_VERSION;
+}
+
+static HRESULT APIENTRY osvgpu_create_device(
+    D3D10DDI_HADAPTER adapter_handle, D3D10DDIARG_CREATEDEVICE *args)
+{
+    osvgpu_umd_adapter *adapter = osvgpu_adapter_from_handle(adapter_handle);
+    osvgpu_umd_device *device;
+    D3D10DDI_DEVICEFUNCS *funcs;
+    HRESULT status;
+#if OSVGPU_DDI_TRACE
+    if (args != NULL) {
+        UINT missing = 0;
+        osvgpu_trace_status("CreateDevice requested interface", (HRESULT)args->Interface);
+        osvgpu_trace_status("CreateDevice runtime version", (HRESULT)args->Version);
+        osvgpu_trace_status("CreateDevice requested flags", (HRESULT)args->Flags);
+        if (!osvgpu_supports_device_interface(args->Interface)) {
+            missing = 0xfffffffeu; /* unsupported table: do not inspect it */
+        } else if (args->pKTCallbacks == NULL) {
+            missing = 0xffffffffu;
+        } else {
+            missing |= args->pKTCallbacks->pfnAllocateCb == NULL ? 1u : 0;
+            missing |= args->pKTCallbacks->pfnDeallocateCb == NULL ? 2u : 0;
+            missing |= args->pKTCallbacks->pfnEscapeCb == NULL ? 4u : 0;
+            missing |= args->pKTCallbacks->pfnRenderCb == NULL ? 8u : 0;
+            missing |= args->pKTCallbacks->pfnCreateContextCb == NULL ? 16u : 0;
+            missing |= args->pKTCallbacks->pfnDestroyContextCb == NULL ? 32u : 0;
+            missing |= args->pKTCallbacks->pfnLockCb == NULL ? 64u : 0;
+            missing |= args->pKTCallbacks->pfnUnlockCb == NULL ? 128u : 0;
+            missing |= args->pKTCallbacks->pfnCreatePagingQueueCb == NULL ? 256u : 0;
+            missing |= args->pKTCallbacks->pfnDestroyPagingQueueCb == NULL ? 512u : 0;
+            missing |= args->pKTCallbacks->pfnMakeResidentCb == NULL ? 1024u : 0;
+            missing |= args->pKTCallbacks->pfnEvictCb == NULL ? 2048u : 0;
+            missing |= args->pKTCallbacks->pfnWaitForSynchronizationObjectFromCpuCb == NULL ? 4096u : 0;
+        }
+        osvgpu_trace_status("CreateDevice missing callback mask", (HRESULT)missing);
+    }
+#endif
+
+    if (adapter == NULL || args == NULL ||
+        !osvgpu_supports_device_interface(args->Interface) ||
+        args->pKTCallbacks == NULL || args->pKTCallbacks->pfnAllocateCb == NULL ||
+        args->pKTCallbacks->pfnDeallocateCb == NULL ||
+        args->pKTCallbacks->pfnEscapeCb == NULL ||
+        args->pKTCallbacks->pfnRenderCb == NULL ||
+        args->pKTCallbacks->pfnCreateContextCb == NULL ||
+        args->pKTCallbacks->pfnDestroyContextCb == NULL ||
+        args->pKTCallbacks->pfnLockCb == NULL ||
+        args->pKTCallbacks->pfnUnlockCb == NULL ||
+        args->pKTCallbacks->pfnCreatePagingQueueCb == NULL ||
+        args->pKTCallbacks->pfnDestroyPagingQueueCb == NULL ||
+        args->pKTCallbacks->pfnMakeResidentCb == NULL ||
+        args->pKTCallbacks->pfnEvictCb == NULL ||
+        args->pKTCallbacks->pfnWaitForSynchronizationObjectFromCpuCb == NULL ||
+        args->hDrvDevice.pDrvPrivate == NULL || args->pDeviceFuncs == NULL)
+        return DXGI_ERROR_UNSUPPORTED;
+#if OSVGPU_DDI_TRACE
+    osvgpu_trace_ddi("CreateDevice entered\r\n",
+                     sizeof("CreateDevice entered\r\n") - 1);
+#endif
+
+    device = (osvgpu_umd_device *)args->hDrvDevice.pDrvPrivate;
+    memset(device, 0, sizeof(*device));
+    device->magic = OSVGPU_UMD_DEVICE_HANDLE_MAGIC;
+    device->adapter = adapter;
+    device->runtime_device = args->hRTDevice;
+    device->sample_mask = UINT_MAX;
+    WCHAR gpu_copy[2];
+    if (GetEnvironmentVariableW(L"OSVGPU_GPU_COLOR_COPY", gpu_copy, ARRAYSIZE(gpu_copy)) == 1) {
+        device->gpu_color_copy = gpu_copy[0] == L'1' || gpu_copy[0] == L'2';
+        device->batched_color_copy = gpu_copy[0] == L'2';
+    }
+    device->callbacks = args->pKTCallbacks;
+    device->runtime_core = args->hRTCoreLayer;
+    device->core_callbacks = args->pUMCallbacks;
+    device->device_functions = args->pDeviceFuncs;
+    device->present_callback = args->DXGIBaseDDI.pDXGIBaseCallbacks != NULL ?
+        args->DXGIBaseDDI.pDXGIBaseCallbacks->pfnPresentCb : NULL;
+    device->last_error = S_OK;
+
+    status = osvgpu_create_context(device);
+    if (FAILED(status)) {
+        memset(device, 0, sizeof(*device));
+        return status;
+    }
+    status = osvgpu_create_paging_queue(device);
+    if (FAILED(status)) {
+        osvgpu_destroy_context(device);
+        memset(device, 0, sizeof(*device));
+        return status;
+    }
+
+    funcs = args->pDeviceFuncs;
+#if OSVGPU_EXPERIMENTAL_D3D10_1
+    D3D10DDI_DEVICEFUNCS common;
+    const BOOL use_10_1 = osvgpu_is_10_1(args->Interface);
+    if (use_10_1) funcs = &common;
+#endif
+    memset(funcs, 0, sizeof(*funcs));
+    funcs->pfnCalcPrivateResourceSize = osvgpu_calc_private_resource_size;
+    funcs->pfnCalcPrivateOpenedResourceSize =
+        osvgpu_calc_private_opened_resource_size;
+    funcs->pfnCalcPrivateElementLayoutSize = osvgpu_calc_layout;
+    funcs->pfnCreateElementLayout = osvgpu_create_layout;
+    funcs->pfnDestroyElementLayout = osvgpu_destroy_layout;
+    funcs->pfnIaSetInputLayout = osvgpu_bind_layout;
+    funcs->pfnIaSetVertexBuffers = osvgpu_vertex_buffers;
+    funcs->pfnIaSetIndexBuffer = osvgpu_index_buffer;
+    funcs->pfnIaSetTopology = osvgpu_topology;
+    funcs->pfnVsSetConstantBuffers = osvgpu_vs_cbufs;
+    funcs->pfnPsSetConstantBuffers = osvgpu_ps_cbufs;
+    funcs->pfnGsSetConstantBuffers = osvgpu_gs_cbufs;
+    funcs->pfnSoSetTargets = osvgpu_so_targets;
+    funcs->pfnSetPredication = osvgpu_set_predication;
+    funcs->pfnCalcPrivateShaderResourceViewSize = osvgpu_calc_srv;
+    funcs->pfnCreateShaderResourceView = osvgpu_create_srv;
+    funcs->pfnGenMips = osvgpu_gen_mips;
+    funcs->pfnDestroyShaderResourceView = osvgpu_destroy_srv;
+    funcs->pfnVsSetShaderResources = osvgpu_vs_resources;
+    funcs->pfnPsSetShaderResources = osvgpu_set_resources;
+    funcs->pfnGsSetShaderResources = osvgpu_gs_resources;
+    funcs->pfnShaderResourceViewReadAfterWriteHazard = osvgpu_srv_read_after_write;
+    funcs->pfnResourceReadAfterWriteHazard = osvgpu_resource_read_after_write;
+    funcs->pfnDraw = osvgpu_draw;
+    funcs->pfnDrawIndexed = osvgpu_draw_indexed;
+    funcs->pfnDrawIndexedInstanced = osvgpu_draw_indexed_instanced;
+    funcs->pfnDrawInstanced = osvgpu_draw_instanced;
+    funcs->pfnSetViewports = osvgpu_viewports;
+    funcs->pfnSetScissorRects = osvgpu_scissors;
+    funcs->pfnCalcPrivateShaderSize = osvgpu_calc_shader_size;
+    funcs->pfnCreateVertexShader = osvgpu_create_vs;
+    funcs->pfnCreatePixelShader = osvgpu_create_ps;
+    funcs->pfnCreateGeometryShader = osvgpu_create_gs;
+    funcs->pfnDestroyShader = osvgpu_destroy_shader;
+    funcs->pfnVsSetShader = osvgpu_bind_vs;
+    funcs->pfnPsSetShader = osvgpu_bind_ps;
+    funcs->pfnGsSetShader = osvgpu_bind_gs;
+    funcs->pfnCreateResource = osvgpu_create_resource;
+    funcs->pfnOpenResource = osvgpu_open_resource;
+    funcs->pfnDestroyResource = osvgpu_destroy_resource;
+    funcs->pfnCalcPrivateRenderTargetViewSize = osvgpu_calc_private_rtv_size;
+    funcs->pfnCreateRenderTargetView = osvgpu_create_rtv;
+    funcs->pfnDestroyRenderTargetView = osvgpu_destroy_rtv;
+    funcs->pfnCalcPrivateDepthStencilViewSize = osvgpu_calc_dsv;
+    funcs->pfnCreateDepthStencilView = osvgpu_create_dsv;
+    funcs->pfnDestroyDepthStencilView = osvgpu_destroy_dsv;
+    funcs->pfnClearDepthStencilView = osvgpu_clear_dsv;
+    funcs->pfnClearRenderTargetView = osvgpu_clear_rtv;
+    funcs->pfnSetRenderTargets = osvgpu_set_render_targets;
+    funcs->pfnCalcPrivateBlendStateSize =
+        osvgpu_calc_private_blend_state_size;
+    funcs->pfnCreateBlendState = osvgpu_create_blend_state;
+    funcs->pfnDestroyBlendState = osvgpu_destroy_blend_10_1_state;
+    funcs->pfnCalcPrivateDepthStencilStateSize =
+        osvgpu_calc_private_depth_state_size;
+    funcs->pfnCreateDepthStencilState = osvgpu_create_depth_state;
+    funcs->pfnDestroyDepthStencilState = osvgpu_destroy_depth_state;
+    funcs->pfnCalcPrivateRasterizerStateSize =
+        osvgpu_calc_private_rasterizer_state_size;
+    funcs->pfnCreateRasterizerState = osvgpu_create_rasterizer_state;
+    funcs->pfnDestroyRasterizerState = osvgpu_destroy_rasterizer_state;
+    funcs->pfnCalcPrivateSamplerSize = osvgpu_calc_private_sampler_size;
+    funcs->pfnCreateSampler = osvgpu_create_sampler;
+    funcs->pfnDestroySampler = osvgpu_destroy_sampler;
+    funcs->pfnPsSetSamplers = osvgpu_set_samplers;
+    funcs->pfnVsSetSamplers = osvgpu_vs_samplers;
+    funcs->pfnGsSetSamplers = osvgpu_gs_samplers;
+#if OSVGPU_DDI_TRACE
+    if (funcs->pfnCalcPrivateSamplerSize != NULL &&
+        funcs->pfnCreateSampler != NULL && funcs->pfnDestroySampler != NULL)
+        osvgpu_trace_ddi("Sampler table populated\r\n",
+                         sizeof("Sampler table populated\r\n") - 1);
+    else
+        osvgpu_trace_ddi("Sampler table missing\r\n",
+                         sizeof("Sampler table missing\r\n") - 1);
+#endif
+    funcs->pfnSetBlendState = osvgpu_set_blend_state;
+    funcs->pfnSetDepthStencilState = osvgpu_set_depth_state;
+    funcs->pfnSetRasterizerState = osvgpu_set_rasterizer_state;
+    funcs->pfnResourceUpdateSubresourceUP = osvgpu_update_buffer;
+    funcs->pfnDefaultConstantBufferUpdateSubresourceUP = osvgpu_update_buffer;
+    funcs->pfnResourceCopy = osvgpu_copy_resource;
+    funcs->pfnResourceCopyRegion = osvgpu_copy_region;
+    funcs->pfnResourceMap = osvgpu_resource_map;
+    funcs->pfnResourceUnmap = osvgpu_resource_unmap;
+    funcs->pfnDynamicIABufferMapNoOverwrite = osvgpu_resource_map;
+    funcs->pfnDynamicIABufferMapDiscard = osvgpu_resource_map;
+    funcs->pfnDynamicIABufferUnmap = osvgpu_resource_unmap;
+    funcs->pfnDynamicConstantBufferMapDiscard = osvgpu_resource_map;
+    funcs->pfnDynamicConstantBufferUnmap = osvgpu_resource_unmap;
+    /* D3D10 dispatches staging maps through their dedicated callbacks. */
+    funcs->pfnStagingResourceMap = osvgpu_resource_map;
+    funcs->pfnStagingResourceUnmap = osvgpu_resource_unmap;
+    funcs->pfnCheckFormatSupport = osvgpu_check_format_support;
+#if OSVGPU_DDI_TRACE
+    osvgpu_trace_ddi("Resource and format callbacks populated\r\n",
+        sizeof("Resource and format callbacks populated\r\n") - 1);
+#endif
+    funcs->pfnCheckMultisampleQualityLevels = osvgpu_check_multisample;
+    funcs->pfnCheckCounterInfo = osvgpu_check_counter_info;
+    funcs->pfnCheckCounter = osvgpu_check_counter;
+    funcs->pfnFlush = osvgpu_flush;
+    funcs->pfnRelocateDeviceFuncs = osvgpu_relocate_device_funcs;
+    funcs->pfnDestroyDevice = osvgpu_destroy_device;
+#if OSVGPU_EXPERIMENTAL_D3D10_1
+    if (use_10_1) osvgpu_init_10_1_table(args->p10_1DeviceFuncs,&common);
+#endif
+    if (args->DXGIBaseDDI.pDXGIDDIBaseFunctions != NULL) {
+        DXGI_DDI_BASE_FUNCTIONS *dxgi = args->DXGIBaseDDI.pDXGIDDIBaseFunctions;
+        dxgi->pfnPresent = osvgpu_dxgi_present;
+        dxgi->pfnGetGammaCaps = osvgpu_dxgi_gamma;
+        dxgi->pfnSetDisplayMode = osvgpu_dxgi_set_mode;
+        dxgi->pfnSetResourcePriority = osvgpu_dxgi_priority;
+        dxgi->pfnQueryResourceResidency = osvgpu_dxgi_residency;
+        dxgi->pfnRotateResourceIdentities = osvgpu_dxgi_rotate;
+        dxgi->pfnBlt = osvgpu_dxgi_blt;
+        if (IS_DXGI1_1_BASE_FUNCTIONS(args->Interface, args->Version))
+            args->DXGIBaseDDI.pDXGIDDIBaseFunctions2->pfnResolveSharedResource = osvgpu_dxgi_resolve;
+    }
+    return S_OK;
+}
+
+static HRESULT APIENTRY osvgpu_close_adapter(D3D10DDI_HADAPTER handle)
+{
+    osvgpu_umd_adapter *adapter = osvgpu_adapter_from_handle(handle);
+    if (adapter == NULL)
+        return E_INVALIDARG;
+    HeapFree(GetProcessHeap(), 0, adapter);
+    return S_OK;
+}
+
+static HRESULT APIENTRY osvgpu_get_supported_versions(
+    D3D10DDI_HADAPTER handle, UINT32 *entry_count, UINT64 *versions)
+{
+    UINT32 capacity;
+    (void)handle;
+    if (entry_count == NULL)
+        return E_INVALIDARG;
+    capacity = *entry_count;
+#if OSVGPU_DDI_TRACE
+    osvgpu_trace_status("GetSupportedVersions capacity", (HRESULT)capacity);
+    osvgpu_trace_status("GetSupportedVersions has output", versions != NULL);
+#endif
+#if !OSVGPU_ENABLE_D3D10_CLEAR
+    *entry_count = 0;
+    (void)capacity;
+    (void)versions;
+    return S_OK;
+#else
+#if OSVGPU_EXPERIMENTAL_D3D10_1
+    *entry_count = 4;
+#else
+    *entry_count = 2;
+#endif
+    if (versions == NULL)
+        return S_OK;
+    if (capacity < *entry_count)
+        return HRESULT_FROM_WIN32(ERROR_INSUFFICIENT_BUFFER);
+    /* The Win7 runtime/scheduling version uses the D3D10 device table.
+     * Keep the Vista entry for legacy D3D10 clients, with Win7 preferred. */
+    versions[0] = D3D10_0_7_DDI_SUPPORTED;
+    versions[1] = D3D10_0_DDI_SUPPORTED;
+#if OSVGPU_EXPERIMENTAL_D3D10_1
+    versions[0] = D3D10_1_7_DDI_SUPPORTED;
+    versions[1] = D3D10_1_DDI_SUPPORTED;
+    versions[2] = D3D10_0_7_DDI_SUPPORTED;
+    versions[3] = D3D10_0_DDI_SUPPORTED;
+#endif
+#if OSVGPU_DDI_TRACE
+    osvgpu_trace_status("GetSupportedVersions interface", (HRESULT)(versions[0] >> 32));
+    osvgpu_trace_status("GetSupportedVersions build", (HRESULT)(UINT)versions[0]);
+#endif
+    return S_OK;
+#endif
+}
+
+static HRESULT APIENTRY osvgpu_get_caps(
+    D3D10DDI_HADAPTER handle, CONST D3D10_2DDIARG_GETCAPS *args)
+{
+    (void)handle;
+#if OSVGPU_DDI_TRACE
+    if (args != NULL) {
+        osvgpu_trace_status("GetCaps type", (HRESULT)args->Type);
+        osvgpu_trace_status("GetCaps size", (HRESULT)args->DataSize);
+        if (args->Type == D3D11DDICAPS_THREADING)
+            osvgpu_trace_ddi("GetCaps threading\r\n",
+                sizeof("GetCaps threading\r\n") - 1);
+        else if (args->Type == D3D11DDICAPS_SHADER)
+            osvgpu_trace_ddi("GetCaps shader\r\n",
+                sizeof("GetCaps shader\r\n") - 1);
+        else if (args->Type == D3D11DDICAPS_3DPIPELINESUPPORT)
+            osvgpu_trace_ddi("GetCaps 3D pipeline\r\n",
+                sizeof("GetCaps 3D pipeline\r\n") - 1);
+        else
+            osvgpu_trace_ddi("GetCaps other\r\n",
+                sizeof("GetCaps other\r\n") - 1);
+    }
+#endif
+    if (args == NULL || args->pData == NULL)
+        return E_INVALIDARG;
+    if (args->Type == D3D11DDICAPS_THREADING &&
+        args->DataSize >= sizeof(D3D11DDI_THREADING_CAPS)) {
+        D3D11DDI_THREADING_CAPS *caps =
+            (D3D11DDI_THREADING_CAPS *)args->pData;
+        caps->Caps = 0;
+        return S_OK;
+    }
+    if (args->Type == D3D11DDICAPS_SHADER &&
+        args->DataSize >= sizeof(D3D11DDI_SHADER_CAPS)) {
+        D3D11DDI_SHADER_CAPS *caps = (D3D11DDI_SHADER_CAPS *)args->pData;
+        caps->Caps = 0;
+        return S_OK;
+    }
+    if (args->Type == D3D11DDICAPS_3DPIPELINESUPPORT &&
+        args->DataSize >= sizeof(D3D11DDI_3DPIPELINESUPPORT_CAPS)) {
+        D3D11DDI_3DPIPELINESUPPORT_CAPS *caps =
+            (D3D11DDI_3DPIPELINESUPPORT_CAPS *)args->pData;
+        caps->Caps = D3D11DDI_ENCODE_3DPIPELINESUPPORT_CAP(
+#if OSVGPU_EXPERIMENTAL_D3D10_1
+            D3D11DDI_3DPIPELINELEVEL_10_1);
+#else
+            D3D11DDI_3DPIPELINELEVEL_10_0);
+#endif
+        return S_OK;
+    }
+    return DXGI_ERROR_UNSUPPORTED;
+}
+
+static HRESULT osvgpu_open_adapter(D3D10DDIARG_OPENADAPTER *args)
+{
+    osvgpu_umd_adapter *adapter;
+    D3DDDICB_QUERYADAPTERINFO query;
+    HRESULT status;
+
+    if (args == NULL || args->pAdapterCallbacks == NULL ||
+        args->pAdapterCallbacks->pfnQueryAdapterInfoCb == NULL ||
+        args->pAdapterFuncs == NULL ||
+        (args->Interface >> 16) < 10 || (args->Interface >> 16) > 11)
+        return E_INVALIDARG;
+
+    adapter = (osvgpu_umd_adapter *)HeapAlloc(
+        GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*adapter));
+    if (adapter == NULL)
+        return E_OUTOFMEMORY;
+
+    adapter->runtime_adapter = args->hRTAdapter;
+    adapter->interface_version = args->Interface;
+    adapter->runtime_version = args->Version;
+    query.pPrivateDriverData = &adapter->adapter_info;
+    query.PrivateDriverDataSize = sizeof(adapter->adapter_info);
+    status = args->pAdapterCallbacks->pfnQueryAdapterInfoCb(
+        args->hRTAdapter.handle, &query);
+    if (FAILED(status) ||
+        adapter->adapter_info.magic != OSVGPU_UMD_ADAPTER_INFO_MAGIC ||
+        adapter->adapter_info.version != OSVGPU_UMD_ADAPTER_INFO_VERSION ||
+        adapter->adapter_info.size != sizeof(adapter->adapter_info) ||
+        adapter->adapter_info.device_id != 0x26b1u ||
+        (adapter->adapter_info.features &
+         OSVGPU_UMD_FEATURE_GRAPHICS_CLEAR) == 0) {
+        HeapFree(GetProcessHeap(), 0, adapter);
+        return FAILED(status) ? status : DXGI_ERROR_UNSUPPORTED;
+    }
+    args->hAdapter.pDrvPrivate = adapter;
+    return S_OK;
+}
+
+static SIZE_T APIENTRY osvgpu_calc_private_resource_size(
+    D3D10DDI_HDEVICE device_handle,
+    CONST D3D10DDIARG_CREATERESOURCE *args)
+{
+    if (osvgpu_device_from_handle(device_handle) == NULL || args == NULL) {
+#if OSVGPU_DDI_TRACE
+        osvgpu_trace_ddi("ResourceCalc rejected device or args\r\n",
+                         sizeof("ResourceCalc rejected device or args\r\n") - 1);
+#endif
+        return (SIZE_T)-1;
+#if OSVGPU_DDI_TRACE
+    }
+    osvgpu_trace_ddi("ResourceCalc entered\r\n",
+                     sizeof("ResourceCalc entered\r\n") - 1);
+    osvgpu_trace_status("ResourceCalc dimension", (HRESULT)args->ResourceDimension);
+    osvgpu_trace_status("ResourceCalc usage", (HRESULT)args->Usage);
+    osvgpu_trace_status("ResourceCalc bind", (HRESULT)args->BindFlags);
+    osvgpu_trace_status("ResourceCalc map", (HRESULT)args->MapFlags);
+    osvgpu_trace_status("ResourceCalc misc", (HRESULT)args->MiscFlags);
+    osvgpu_trace_status("ResourceCalc primary", args->pPrimaryDesc != NULL);
+    if (args->pPrimaryDesc != NULL)
+        osvgpu_trace_status("ResourceCalc primary flags", (HRESULT)args->pPrimaryDesc->Flags);
+    osvgpu_trace_status("ResourceCalc format", (HRESULT)args->Format);
+    osvgpu_trace_status("ResourceCalc mip levels", args->MipLevels);
+    osvgpu_trace_status("ResourceCalc array size", args->ArraySize);
+    osvgpu_trace_status("ResourceCalc sample count", args->SampleDesc.Count);
+    osvgpu_trace_status("ResourceCalc sample quality", args->SampleDesc.Quality);
+    if (args->pMipInfoList != NULL) {
+        osvgpu_trace_status("ResourceCalc width", (HRESULT)args->pMipInfoList[0].TexelWidth);
+        osvgpu_trace_status("ResourceCalc height", (HRESULT)args->pMipInfoList[0].TexelHeight);
+    }
+#else
+    }
+#endif
+    if (args->ResourceDimension == D3D10DDIRESOURCE_BUFFER) {
+        const UINT bindings = D3D10_DDI_BIND_VERTEX_BUFFER |
+            D3D10_DDI_BIND_INDEX_BUFFER | D3D10_DDI_BIND_CONSTANT_BUFFER |
+            D3D10_DDI_BIND_SHADER_RESOURCE;
+        if (args->pMipInfoList == NULL || args->MipLevels != 1 ||
+            args->ArraySize != 1 || args->Format != DXGI_FORMAT_UNKNOWN ||
+            args->MiscFlags != 0 || (args->BindFlags & ~bindings) != 0 ||
+            args->pMipInfoList[0].TexelWidth == 0 ||
+            args->pMipInfoList[0].TexelWidth > OSVGPU_UMD_MAX_RESOURCE_BYTES)
+            return (SIZE_T)-1;
+        if (args->Usage == D3D10_DDI_USAGE_DYNAMIC) {
+            if (args->MapFlags != D3D10_DDI_CPU_ACCESS_WRITE)
+                return (SIZE_T)-1;
+        } else if (args->Usage == D3D10_DDI_USAGE_STAGING) {
+            if (args->BindFlags != 0 || args->MapFlags == 0 ||
+                (args->MapFlags & ~(D3D10_DDI_CPU_ACCESS_READ |
+                    D3D10_DDI_CPU_ACCESS_WRITE)) != 0)
+                return (SIZE_T)-1;
+        } else if (args->Usage == D3D10_DDI_USAGE_DEFAULT ||
+                   args->Usage == D3D10_DDI_USAGE_IMMUTABLE) {
+            if (args->MapFlags != 0 ||
+                (args->Usage == D3D10_DDI_USAGE_IMMUTABLE &&
+                 args->pInitialDataUP == NULL))
+                return (SIZE_T)-1;
+        } else return (SIZE_T)-1;
+        return sizeof(osvgpu_umd_resource);
+    }
+    if (args->ResourceDimension != D3D10DDIRESOURCE_TEXTURE2D) {
+#if OSVGPU_DDI_TRACE
+        osvgpu_trace_ddi("ResourceCalc rejected dimension\r\n",
+                         sizeof("ResourceCalc rejected dimension\r\n") - 1);
+#endif
+        return (SIZE_T)-1;
+    }
+    if (osvgpu_depth_sample_bytes(args->Format)) {
+        struct osvgpu_mip_level level;
+        if (!args->pMipInfoList || args->MipLevels != 1 || args->ArraySize != 1 ||
+            args->SampleDesc.Count != 1 || args->SampleDesc.Quality ||
+            args->Usage != D3D10_DDI_USAGE_DEFAULT ||
+            args->BindFlags != D3D10_DDI_BIND_DEPTH_STENCIL ||
+            args->MapFlags || args->MiscFlags || args->pPrimaryDesc ||
+            args->pInitialDataUP || args->pMipInfoList[0].TexelDepth != 1 ||
+            osvgpu_depth_layout_make(args->Format, args->pMipInfoList[0].TexelWidth,
+                args->pMipInfoList[0].TexelHeight, &level))
+            return (SIZE_T)-1;
+        return sizeof(osvgpu_umd_resource);
+    }
+    if (args->Format != DXGI_FORMAT_B8G8R8A8_UNORM &&
+        args->Format != DXGI_FORMAT_R8G8B8A8_UNORM) {
+#if OSVGPU_DDI_TRACE
+        osvgpu_trace_ddi("ResourceCalc rejected format\r\n",
+                         sizeof("ResourceCalc rejected format\r\n") - 1);
+#endif
+        return (SIZE_T)-1;
+    }
+    if (args->pMipInfoList == NULL || !args->MipLevels ||
+        args->ArraySize != 1 || args->SampleDesc.Count != 1 ||
+        args->SampleDesc.Quality != 0) {
+#if OSVGPU_DDI_TRACE
+        osvgpu_trace_ddi("ResourceCalc rejected mip array or sample\r\n",
+                         sizeof("ResourceCalc rejected mip array or sample\r\n") - 1);
+#endif
+        return (SIZE_T)-1;
+    }
+    const BOOL auto_mips = args->Usage == D3D10_DDI_USAGE_DEFAULT &&
+        args->BindFlags == (D3D10_DDI_BIND_SHADER_RESOURCE | D3D10_DDI_BIND_RENDER_TARGET) &&
+        args->MiscFlags == D3D10_DDI_RESOURCE_AUTO_GEN_MIP_MAP;
+    if (args->MipLevels > 1) {
+        struct osvgpu_mip_layout layout;
+        if ((args->Usage != D3D10_DDI_USAGE_DEFAULT &&
+             args->Usage != D3D10_DDI_USAGE_IMMUTABLE) ||
+            (!auto_mips && (args->BindFlags != D3D10_DDI_BIND_SHADER_RESOURCE || args->MiscFlags)) ||
+            args->MapFlags || args->pPrimaryDesc ||
+            (args->Usage == D3D10_DDI_USAGE_IMMUTABLE && !args->pInitialDataUP) ||
+            osvgpu_mip_layout_make(args->pMipInfoList[0].TexelWidth,
+                args->pMipInfoList[0].TexelHeight,args->MipLevels,&layout))
+            return (SIZE_T)-1;
+        for (UINT i=0;i<layout.count;++i) {
+            if (args->pMipInfoList[i].TexelWidth != layout.levels[i].width ||
+                args->pMipInfoList[i].TexelHeight != layout.levels[i].height ||
+                args->pMipInfoList[i].TexelDepth != 1 ||
+                (args->pInitialDataUP && (!args->pInitialDataUP[i].pSysMem ||
+                 args->pInitialDataUP[i].SysMemPitch < layout.levels[i].width*4u)))
+                return (SIZE_T)-1;
+        }
+        return sizeof(osvgpu_umd_resource);
+    }
+    if (args->Usage != D3D10_DDI_USAGE_DEFAULT &&
+        args->Usage != D3D10_DDI_USAGE_IMMUTABLE &&
+        args->Usage != D3D10_DDI_USAGE_STAGING) {
+#if OSVGPU_DDI_TRACE
+        osvgpu_trace_ddi("ResourceCalc rejected usage\r\n",
+                         sizeof("ResourceCalc rejected usage\r\n") - 1);
+#endif
+        return (SIZE_T)-1;
+    }
+    if (args->Usage == D3D10_DDI_USAGE_IMMUTABLE &&
+        (args->BindFlags != D3D10_DDI_BIND_SHADER_RESOURCE || args->MapFlags != 0 ||
+         args->pInitialDataUP == NULL || args->pInitialDataUP[0].pSysMem == NULL))
+        return (SIZE_T)-1;
+    if (args->Usage == D3D10_DDI_USAGE_DEFAULT &&
+        ((args->BindFlags & (D3D10_DDI_BIND_RENDER_TARGET | D3D10_DDI_BIND_SHADER_RESOURCE)) == 0 ||
+         (args->BindFlags & ~(D3D10_DDI_BIND_RENDER_TARGET | D3D10_DDI_BIND_SHADER_RESOURCE |
+                              D3D10_DDI_BIND_PRESENT)) != 0)) {
+#if OSVGPU_DDI_TRACE
+        osvgpu_trace_ddi("ResourceCalc rejected default bind flags\r\n",
+                         sizeof("ResourceCalc rejected default bind flags\r\n") - 1);
+#endif
+        return (SIZE_T)-1;
+    }
+    /* Optional primaries use copy presentation; mandatory primaries use
+     * the standard-allocation path, with VidMm-owned scanout backing. */
+    if (args->pPrimaryDesc != NULL &&
+        (!(args->BindFlags & D3D10_DDI_BIND_PRESENT) ||
+         args->Usage != D3D10_DDI_USAGE_DEFAULT ||
+         args->pPrimaryDesc->VidPnSourceId != 0 ||
+         (!(args->pPrimaryDesc->Flags & DXGI_DDI_PRIMARY_OPTIONAL) &&
+          args->pInitialDataUP != NULL) ||
+         (args->pPrimaryDesc->Flags & (DXGI_DDI_PRIMARY_STEREO | DXGI_DDI_PRIMARY_INDIRECT))))
+        return (SIZE_T)-1;
+    if (args->Usage == D3D10_DDI_USAGE_STAGING &&
+        (args->BindFlags != 0 ||
+         (args->MapFlags & (D3D10_DDI_CPU_ACCESS_READ | D3D10_DDI_CPU_ACCESS_WRITE)) == 0 ||
+         (args->MapFlags & ~(D3D10_DDI_CPU_ACCESS_READ | D3D10_DDI_CPU_ACCESS_WRITE)) != 0)) {
+#if OSVGPU_DDI_TRACE
+        osvgpu_trace_ddi("ResourceCalc rejected staging bind flags\r\n",
+                         sizeof("ResourceCalc rejected staging bind flags\r\n") - 1);
+#endif
+        return (SIZE_T)-1;
+    }
+    if (args->pMipInfoList[0].TexelWidth == 0 ||
+        args->pMipInfoList[0].TexelHeight == 0 ||
+        args->pMipInfoList[0].TexelWidth > OSVGPU_UMD_MAX_TEXTURE_DIMENSION ||
+        args->pMipInfoList[0].TexelHeight > OSVGPU_UMD_MAX_TEXTURE_DIMENSION) {
+#if OSVGPU_DDI_TRACE
+        osvgpu_trace_ddi("ResourceCalc rejected dimensions\r\n",
+                         sizeof("ResourceCalc rejected dimensions\r\n") - 1);
+#endif
+        return (SIZE_T)-1;
+    }
+    if (args->pInitialDataUP != NULL &&
+        (args->pInitialDataUP[0].pSysMem == NULL ||
+         args->pInitialDataUP[0].SysMemPitch < args->pMipInfoList[0].TexelWidth * 4u))
+        return (SIZE_T)-1;
+#if OSVGPU_DDI_TRACE
+    osvgpu_trace_ddi("ResourceCalc accepted\r\n",
+                     sizeof("ResourceCalc accepted\r\n") - 1);
+#endif
+    return sizeof(osvgpu_umd_resource);
+}
+
+static void APIENTRY osvgpu_create_resource(
+    D3D10DDI_HDEVICE device_handle,
+    CONST D3D10DDIARG_CREATERESOURCE *args,
+    D3D10DDI_HRESOURCE resource_handle,
+    D3D10DDI_HRTRESOURCE runtime_resource)
+{
+    osvgpu_umd_device *device = osvgpu_device_from_handle(device_handle);
+    osvgpu_umd_resource *resource =
+        (osvgpu_umd_resource *)resource_handle.pDrvPrivate;
+    D3DDDICB_ALLOCATE allocate;
+    D3DDDI_ALLOCATIONINFO2 allocation_info;
+    osvgpu_umd_standard_desc primary_desc;
+    BOOL mandatory_primary;
+    SIZE_T row_bytes;
+    SIZE_T pitch;
+    SIZE_T allocation_bytes;
+    HRESULT status;
+
+#if OSVGPU_DDI_TRACE
+    osvgpu_trace_ddi("CreateResource called\r\n",
+                     sizeof("CreateResource called\r\n") - 1);
+#endif
+
+    if (device == NULL || args == NULL || resource == NULL ||
+        osvgpu_calc_private_resource_size(device_handle, args) == (SIZE_T)-1) {
+#if OSVGPU_DDI_TRACE
+        osvgpu_trace_ddi("CreateResource rejected input\r\n",
+                         sizeof("CreateResource rejected input\r\n") - 1);
+#endif
+        return;
+    }
+
+    memset(resource, 0, sizeof(*resource));
+    resource->magic = OSVGPU_UMD_RESOURCE_HANDLE_MAGIC;
+    resource->device = device;
+    resource->runtime_resource = runtime_resource;
+    resource->usage = args->Usage;
+    resource->bind_flags = args->BindFlags;
+    resource->map_flags = args->MapFlags;
+    resource->auto_mips = !!(args->MiscFlags & D3D10_DDI_RESOURCE_AUTO_GEN_MIP_MAP);
+    resource->desc.magic = OSVGPU_UMD_RESOURCE_MAGIC;
+    resource->desc.version = OSVGPU_UMD_RESOURCE_VERSION;
+    resource->desc.size = sizeof(resource->desc);
+    resource->desc.width = args->pMipInfoList[0].TexelWidth;
+    resource->desc.height = args->pMipInfoList[0].TexelHeight;
+    resource->desc.format = (UINT)args->Format;
+
+    if (args->ResourceDimension == D3D10DDIRESOURCE_BUFFER) {
+        resource->desc.flags = OSVGPU_UMD_RESOURCE_BUFFER;
+        resource->desc.height = 1;
+    }
+    row_bytes = (SIZE_T)resource->desc.width *
+        (resource->desc.flags == OSVGPU_UMD_RESOURCE_BUFFER ? 1u : sizeof(ULONG));
+    pitch = (row_bytes + OSVGPU_UMD_ROW_ALIGNMENT - 1u) &
+            ~(SIZE_T)(OSVGPU_UMD_ROW_ALIGNMENT - 1u);
+    allocation_bytes = (pitch * resource->desc.height + 4095u) &
+                       ~(SIZE_T)4095u;
+    struct osvgpu_mip_layout mip_layout = {0};
+    /* Offscreen render targets can pair with a tiled depth target and be sampled.
+     * Keep primary/present resources on the existing linear scanout path. */
+    BOOL tiled_color = args->ResourceDimension == D3D10DDIRESOURCE_TEXTURE2D &&
+        args->Usage == D3D10_DDI_USAGE_DEFAULT &&
+        (args->BindFlags & D3D10_DDI_BIND_RENDER_TARGET) &&
+        !(args->BindFlags & ~(D3D10_DDI_BIND_RENDER_TARGET | D3D10_DDI_BIND_SHADER_RESOURCE)) &&
+        !args->pPrimaryDesc &&
+        !(args->MiscFlags & ~D3D10_DDI_RESOURCE_AUTO_GEN_MIP_MAP);
+    if (osvgpu_depth_sample_bytes(args->Format)) {
+        struct osvgpu_mip_level level;
+        if (osvgpu_depth_layout_make(args->Format, resource->desc.width,
+                resource->desc.height, &level)) { status=E_INVALIDARG; goto failed; }
+        resource->desc.flags = OSVGPU_UMD_RESOURCE_DEPTH;
+        pitch = level.row_bytes;
+        allocation_bytes = (level.bytes + 4095u) & ~(SIZE_T)4095u;
+    } else if (args->MipLevels > 1 || tiled_color) {
+        if (osvgpu_mip_layout_make(resource->desc.width,resource->desc.height,
+                args->MipLevels,&mip_layout)) { status=E_INVALIDARG; goto failed; }
+        resource->desc.flags = OSVGPU_UMD_RESOURCE_TILED_MIPS |
+            (args->MipLevels << OSVGPU_UMD_RESOURCE_MIP_SHIFT);
+        pitch = mip_layout.levels[0].row_bytes;
+        allocation_bytes = (mip_layout.bytes + 4095u) & ~(SIZE_T)4095u;
+    }
+    if (pitch > UINT32_MAX ||
+        allocation_bytes > OSVGPU_UMD_MAX_RESOURCE_BYTES ||
+        allocation_bytes > UINT32_MAX) {
+        status = E_OUTOFMEMORY;
+        goto failed;
+    }
+    resource->desc.pitch = (UINT)pitch;
+    resource->desc.allocation_bytes = (UINT)allocation_bytes;
+    mandatory_primary = args->pPrimaryDesc != NULL &&
+        !(args->pPrimaryDesc->Flags & DXGI_DDI_PRIMARY_OPTIONAL);
+    memset(&allocate, 0, sizeof(allocate));
+    memset(&allocation_info, 0, sizeof(allocation_info));
+    if (mandatory_primary) {
+        memset(&primary_desc, 0, sizeof(primary_desc));
+        primary_desc.magic = OSVGPU_WDDM_PRIMARY_MAGIC;
+        primary_desc.version = OSVGPU_WDDM_PRIMARY_VERSION;
+        primary_desc.size = sizeof(primary_desc);
+        primary_desc.width = resource->desc.width;
+        primary_desc.height = resource->desc.height;
+        primary_desc.pitch = resource->desc.pitch;
+        primary_desc.format = resource->desc.format;
+        primary_desc.allocation_bytes = resource->desc.allocation_bytes;
+        allocation_info.pPrivateDriverData = &primary_desc;
+        allocation_info.PrivateDriverDataSize = sizeof(primary_desc);
+        allocation_info.Flags.Primary = TRUE;
+        allocation_info.VidPnSourceId = args->pPrimaryDesc->VidPnSourceId;
+        goto allocate_backing;
+    }
+    resource->pixels = VirtualAlloc(NULL, allocation_bytes,
+        MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    if (resource->pixels == NULL) {
+        status = E_OUTOFMEMORY;
+        goto failed;
+    }
+    if (mip_layout.count && args->pInitialDataUP) {
+        for (UINT mip=0;mip<mip_layout.count;++mip)
+            for (UINT y=0;y<mip_layout.levels[mip].height;++y)
+                for (UINT x=0;x<mip_layout.levels[mip].width;++x) {
+                    uint32_t offset;
+                    if (osvgpu_mip_texel_offset(&mip_layout,mip,x,y,&offset)) {
+                        VirtualFree(resource->pixels,0,MEM_RELEASE);
+                        resource->pixels=NULL; status=E_INVALIDARG; goto failed;
+                    }
+                    memcpy((BYTE *)resource->pixels+offset,
+                        (const BYTE *)args->pInitialDataUP[mip].pSysMem+
+                        (SIZE_T)y*args->pInitialDataUP[mip].SysMemPitch+(SIZE_T)x*4,4);
+                }
+    } else if (args->pInitialDataUP != NULL && args->pInitialDataUP[0].pSysMem != NULL) {
+        UINT y;
+        for (y = 0; y < resource->desc.height; ++y)
+            memcpy((BYTE *)resource->pixels + y * pitch,
+                (const BYTE *)args->pInitialDataUP[0].pSysMem +
+                    (SIZE_T)y * args->pInitialDataUP[0].SysMemPitch, row_bytes);
+    }
+    resource->desc.user_address = (UINT64)(ULONG_PTR)resource->pixels;
+
+    allocation_info.pSystemMem = resource->pixels;
+    allocation_info.pPrivateDriverData = &resource->desc;
+    allocation_info.PrivateDriverDataSize = sizeof(resource->desc);
+allocate_backing:
+    allocate.hResource = runtime_resource.handle;
+    allocate.NumAllocations = 1;
+    allocate.pAllocationInfo2 = &allocation_info;
+    status = device->callbacks->pfnAllocateCb(
+        device->runtime_device.handle, &allocate);
+#if OSVGPU_DDI_TRACE
+    osvgpu_trace_status("CreateResource PID",(HRESULT)GetCurrentProcessId());
+    osvgpu_trace_status("CreateResource AllocateCb",status);
+    osvgpu_trace_status("CreateResource allocation",(HRESULT)allocation_info.hAllocation);
+#endif
+    if (FAILED(status)) {
+        if (resource->pixels != NULL)
+            VirtualFree(resource->pixels, 0, MEM_RELEASE);
+        resource->pixels = NULL;
+        goto failed;
+    }
+    if (mandatory_primary)
+        resource->desc.gpu_virtual_address = primary_desc.gpu_virtual_address;
+    if (args->pPrimaryDesc != NULL && !mandatory_primary)
+        args->pPrimaryDesc->DriverFlags |= DXGI_DDI_PRIMARY_DRIVER_FLAG_NO_SCANOUT;
+    resource->kernel_resource = allocate.hKMResource;
+    resource->allocation = allocation_info.hAllocation;
+    resource->allocated = TRUE;
+    return;
+failed:
+    device->last_error = status;
+#if OSVGPU_DDI_TRACE
+    osvgpu_trace_status("CreateResource failed", status);
+#endif
+    if (device->core_callbacks != NULL && device->core_callbacks->pfnSetErrorCb != NULL)
+        device->core_callbacks->pfnSetErrorCb(device->runtime_core, status);
+}
+
+static SIZE_T APIENTRY osvgpu_calc_private_opened_resource_size(
+    D3D10DDI_HDEVICE device_handle,
+    CONST D3D10DDIARG_OPENRESOURCE *args)
+{
+    (void)device_handle;
+    (void)args;
+    return sizeof(osvgpu_umd_resource);
+}
+
+static void APIENTRY osvgpu_open_resource(
+    D3D10DDI_HDEVICE device_handle, CONST D3D10DDIARG_OPENRESOURCE *args,
+    D3D10DDI_HRESOURCE resource_handle, D3D10DDI_HRTRESOURCE runtime_resource)
+{
+    osvgpu_umd_device *device = osvgpu_device_from_handle(device_handle);
+    osvgpu_umd_resource *resource = resource_handle.pDrvPrivate;
+    osvgpu_umd_resource_desc desc = {0};
+    const D3DDDI_OPENALLOCATIONINFO *info;
+    if (resource != NULL)
+        memset(resource, 0, sizeof(*resource));
+    if (device == NULL)
+        return;
+    if (resource == NULL || args == NULL || args->NumAllocations != 1 ||
+        args->pOpenAllocationInfo == NULL)
+        goto invalid;
+    info = args->pOpenAllocationInfo;
+    if (info->hAllocation == 0 || info->pPrivateDriverData == NULL)
+        goto invalid;
+    if (info->PrivateDriverDataSize == sizeof(desc)) {
+        memcpy(&desc, info->pPrivateDriverData, sizeof(desc));
+        if (desc.magic != OSVGPU_UMD_RESOURCE_MAGIC ||
+            desc.version != OSVGPU_UMD_RESOURCE_VERSION || desc.size != sizeof(desc))
+            goto invalid;
+    } else if (info->PrivateDriverDataSize == sizeof(osvgpu_umd_standard_desc)) {
+        osvgpu_umd_standard_desc standard;
+        memcpy(&standard, info->pPrivateDriverData, sizeof(standard));
+        if ((standard.magic != OSVGPU_WDDM_PRIMARY_MAGIC &&
+             standard.magic != OSVGPU_WDDM_STANDARD_MAGIC) ||
+            standard.version != OSVGPU_WDDM_PRIMARY_VERSION ||
+            standard.size != sizeof(standard))
+            goto invalid;
+        desc.magic = OSVGPU_UMD_RESOURCE_MAGIC;
+        desc.version = OSVGPU_UMD_RESOURCE_VERSION;
+        desc.size = sizeof(desc);
+        desc.width = standard.width;
+        desc.height = standard.height;
+        desc.pitch = standard.pitch;
+        desc.format = standard.format;
+        desc.allocation_bytes = standard.allocation_bytes;
+        desc.gpu_virtual_address = standard.gpu_virtual_address;
+    } else {
+        goto invalid;
+    }
+    if (desc.width == 0 || desc.height == 0 ||
+        !OSVGPU_ESCAPE_FORMAT_IS_RGBA8(desc.format) ||
+        (UINT64)desc.width * 4 > desc.pitch ||
+        (UINT64)desc.pitch * desc.height > desc.allocation_bytes)
+        goto invalid;
+    /* The creator's process VA is never valid backing in the opener. */
+    desc.user_address = 0;
+    resource->magic = OSVGPU_UMD_RESOURCE_HANDLE_MAGIC;
+    resource->device = device;
+    resource->runtime_resource = runtime_resource;
+    resource->desc = desc;
+    resource->kernel_resource = args->hKMResource.handle;
+    resource->allocation = info->hAllocation;
+    resource->usage = D3D10_DDI_USAGE_DEFAULT;
+    resource->bind_flags = D3D10_DDI_BIND_RENDER_TARGET | D3D10_DDI_BIND_SHADER_RESOURCE;
+    resource->allocated = TRUE;
+#if OSVGPU_DDI_TRACE
+    osvgpu_trace_status("OpenResource allocation", (HRESULT)resource->allocation);
+#endif
+    return;
+invalid:
+    device->last_error = D3DDDIERR_DEVICEREMOVED;
+#if OSVGPU_DDI_TRACE
+    osvgpu_trace_status("OpenResource rejected metadata", device->last_error);
+#endif
+    if (device->core_callbacks != NULL && device->core_callbacks->pfnSetErrorCb != NULL)
+        device->core_callbacks->pfnSetErrorCb(device->runtime_core, device->last_error);
+}
+
+static void APIENTRY osvgpu_destroy_resource(
+    D3D10DDI_HDEVICE device_handle, D3D10DDI_HRESOURCE resource_handle)
+{
+    osvgpu_umd_device *device = osvgpu_device_from_handle(device_handle);
+    osvgpu_umd_resource *resource =
+        osvgpu_resource_from_handle(resource_handle);
+    if (device == NULL || resource == NULL || resource->device != device)
+        return;
+    for (osvgpu_umd_dsv *view = device->depth_views; view; view = view->next) {
+        if (view->resource != resource) continue;
+        if (device->depth_view == view) device->depth_view = NULL;
+        view->resource = NULL;
+    }
+    for(osvgpu_umd_srv *v=device->srv_list;v;v=v->next)
+        if(v->resource==resource){
+            for(UINT stage=0;stage<3;stage++)for(UINT slot=0;slot<128;slot++)
+                if(device->shader_resources[stage][slot]==v)device->shader_resources[stage][slot]=NULL;
+            v->resource=NULL;
+        }
+    for (UINT i=0;i<4;++i) if(device->stream_outputs[i]==resource){
+        device->stream_outputs[i]=NULL;device->stream_output_offsets[i]=0;
+    }
+    for (UINT i=0;i<32;++i) if (device->vertex_buffers[i] == resource) {
+        device->vertex_buffers[i] = NULL;
+        device->vertex_strides[i] = device->vertex_offsets[i] = 0;
+    }
+    if (device->index_buffer == resource) {
+        device->index_buffer = NULL;
+        device->index_format = DXGI_FORMAT_UNKNOWN;
+        device->index_offset = 0;
+    }
+    for (UINT stage=0;stage<3;stage++)for(UINT slot=0;slot<OSVGPU_DRAW_CBUF_SLOTS;slot++)
+        if(device->constant_buffers[stage][slot]==resource)device->constant_buffers[stage][slot]=NULL;
+    for (UINT mip = 0; mip < OSVGPU_MAX_MIP_LEVELS; mip++) {
+        osvgpu_umd_resource *backing = resource->tiled_render_backing[mip];
+        if (backing) {
+            osvgpu_release_internal_buffer(backing);
+            HeapFree(GetProcessHeap(), 0, backing);
+        }
+    }
+    if (resource->resident) {
+        D3DDDICB_EVICT evict;
+        memset(&evict, 0, sizeof(evict));
+        evict.NumAllocations = 1;
+        evict.AllocationList = &resource->allocation;
+        device->last_error = device->callbacks->pfnEvictCb(
+            device->runtime_device.handle, &evict);
+#if OSVGPU_DDI_TRACE
+        osvgpu_trace_status("EvictCb", device->last_error);
+#endif
+        resource->resident = FALSE;
+    }
+    if (resource->allocated) {
+        D3DDDICB_DEALLOCATE deallocate;
+        HRESULT status;
+        memset(&deallocate, 0, sizeof(deallocate));
+        deallocate.hResource = resource->runtime_resource.handle;
+        status = device->callbacks->pfnDeallocateCb(
+            device->runtime_device.handle, &deallocate);
+        if (FAILED(status)) {
+            device->last_error = status;
+            /* Do not unpin backing memory while the kernel may still own it. */
+            resource->pixels = NULL;
+        }
+    }
+    if (resource->pixels != NULL)
+        VirtualFree(resource->pixels, 0, MEM_RELEASE);
+    memset(resource, 0, sizeof(*resource));
+}
+
+static SIZE_T APIENTRY osvgpu_calc_private_rtv_size(
+    D3D10DDI_HDEVICE device_handle,
+    CONST D3D10DDIARG_CREATERENDERTARGETVIEW *args)
+{
+    osvgpu_umd_device *device = osvgpu_device_from_handle(device_handle);
+    osvgpu_umd_resource *resource;
+    if (device == NULL || args == NULL)
+        return (SIZE_T)-1;
+    resource = osvgpu_resource_from_handle(args->hDrvResource);
+    if (resource == NULL || resource->device != device ||
+        !resource->allocated || resource->usage != D3D10_DDI_USAGE_DEFAULT ||
+        !OSVGPU_ESCAPE_FORMAT_IS_RGBA8(resource->desc.format) ||
+        (resource->bind_flags & D3D10_DDI_BIND_RENDER_TARGET) == 0)
+        return (SIZE_T)-1;
+    const UINT levels = max(1u, resource->desc.flags >> OSVGPU_UMD_RESOURCE_MIP_SHIFT);
+    if (args->ResourceDimension != D3D10DDIRESOURCE_TEXTURE2D ||
+        args->Tex2D.MipSlice >= levels || args->Tex2D.FirstArraySlice ||
+        args->Tex2D.ArraySize != 1 || (UINT)args->Format != resource->desc.format)
+        return (SIZE_T)-1;
+    return sizeof(osvgpu_umd_rtv);
+}
+
+static void APIENTRY osvgpu_create_rtv(
+    D3D10DDI_HDEVICE device_handle,
+    CONST D3D10DDIARG_CREATERENDERTARGETVIEW *args,
+    D3D10DDI_HRENDERTARGETVIEW view_handle,
+    D3D10DDI_HRTRENDERTARGETVIEW runtime_view)
+{
+    osvgpu_umd_rtv *view = (osvgpu_umd_rtv *)view_handle.pDrvPrivate;
+    (void)runtime_view;
+    if (view == NULL || args == NULL ||
+        osvgpu_calc_private_rtv_size(device_handle, args) == (SIZE_T)-1)
+        return;
+    view->magic = OSVGPU_UMD_VIEW_HANDLE_MAGIC;
+    view->mip = args->Tex2D.MipSlice;
+    view->resource = osvgpu_resource_from_handle(args->hDrvResource);
+}
+
+static void APIENTRY osvgpu_destroy_rtv(
+    D3D10DDI_HDEVICE device_handle, D3D10DDI_HRENDERTARGETVIEW view_handle)
+{
+    osvgpu_umd_rtv *view = (osvgpu_umd_rtv *)view_handle.pDrvPrivate;
+    osvgpu_umd_device *device = osvgpu_device_from_handle(device_handle);
+    if (device && view) for (UINT i=0;i<8;++i)
+        if (device->render_targets[i] == view) device->render_targets[i] = NULL;
+    if (view != NULL) memset(view, 0, sizeof(*view));
+}
+
+/* Publish one bounded clear using the WDDM allocation list. CPU readback
+ * subsequently locks the source allocation so the runtime waits for its
+ * scheduler-tracked write fence before exposing it to the CPU. */
+static HRESULT osvgpu_submit_graphics_clear(
+    osvgpu_umd_device *device, osvgpu_umd_resource *resource,
+    const FLOAT color[4], UINT operation)
+{
+    osvgpu_wddm_command command;
+    if (device == NULL || resource == NULL || color == NULL ||
+        device->command_buffer == NULL ||
+        device->command_buffer_size < sizeof(command) ||
+        device->allocation_list == NULL || device->allocation_list_size == 0 ||
+        !resource->allocated)
+        return DXGI_ERROR_UNSUPPORTED;
+    memset(&command, 0, sizeof(command));
+    command.magic = OSVGPU_WDDM_COMMAND_MAGIC;
+    command.version = OSVGPU_WDDM_COMMAND_VERSION;
+    command.size = sizeof(command);
+    command.operation = operation;
+    command.allocation_index = 0;
+    command.width = resource->desc.width;
+    command.height = resource->desc.height;
+    command.pitch = resource->desc.pitch;
+    command.format = resource->desc.format;
+    memcpy(command.rgba, color, sizeof(command.rgba));
+    memset(&device->allocation_list[0], 0, sizeof(device->allocation_list[0]));
+    device->allocation_list[0].hAllocation = resource->allocation;
+    device->allocation_list[0].WriteOperation = TRUE;
+    memcpy(device->command_buffer, &command, sizeof(command));
+    device->pending_command_bytes = sizeof(command);
+    device->pending_allocations = 1;
+    device->render_pending = TRUE;
+    return osvgpu_submit_pending_render(device);
+}
+
+static void APIENTRY osvgpu_clear_dsv(D3D10DDI_HDEVICE handle,
+    D3D10DDI_HDEPTHSTENCILVIEW view_handle, UINT flags, FLOAT depth, UINT8 stencil)
+{
+    osvgpu_umd_device *device = osvgpu_device_from_handle(handle);
+    if (!device || !flags) return;
+    osvgpu_umd_dsv *view = device->depth_views;
+    while (view && view != view_handle.pDrvPrivate) view = view->next;
+    if (!view || !view->resource ||
+        (flags & ~(D3D10_DDI_CLEAR_DEPTH | D3D10_DDI_CLEAR_STENCIL)) ||
+        ((flags & D3D10_DDI_CLEAR_STENCIL) &&
+         !osvgpu_depth_has_stencil(view->resource->desc.format)) ||
+        ((flags & D3D10_DDI_CLEAR_DEPTH) && !(depth >= 0.0f && depth <= 1.0f))) {
+        osvgpu_shader_error(device);
+        return;
+    }
+    HRESULT status = osvgpu_submit_pending_render(device);
+    if (SUCCEEDED(status)) status = osvgpu_make_resource_resident(view->resource);
+    FLOAT value[4] = {0};
+    if ((flags & D3D10_DDI_CLEAR_DEPTH) && depth != 0.0f) value[0] = depth;
+    if (flags & D3D10_DDI_CLEAR_STENCIL) {
+        const UINT stencil_value = stencil;
+        const UINT aspects = OSVGPU_CLEAR_STENCIL_ASPECT |
+            ((flags & D3D10_DDI_CLEAR_DEPTH) ? OSVGPU_CLEAR_DEPTH_ASPECT : 0);
+        memcpy(&value[1], &stencil_value, sizeof(stencil_value));
+        memcpy(&value[2], &aspects, sizeof(aspects));
+    }
+    if (SUCCEEDED(status))
+        status = osvgpu_submit_graphics_clear(device, view->resource, value, OSVGPU_WDDM_COMMAND_CLEAR_DEPTH);
+    if (FAILED(status)) osvgpu_shader_error(device);
+}
+
+static void APIENTRY osvgpu_clear_rtv(
+    D3D10DDI_HDEVICE device_handle, D3D10DDI_HRENDERTARGETVIEW view_handle,
+    FLOAT color[4])
+{
+    osvgpu_umd_device *device = osvgpu_device_from_handle(device_handle);
+    osvgpu_umd_rtv *view = (osvgpu_umd_rtv *)view_handle.pDrvPrivate;
+    osvgpu_umd_resource *resource;
+    HRESULT status;
+
+#if OSVGPU_DDI_TRACE
+    osvgpu_trace_ddi("ClearRenderTargetView entered\r\n",
+        sizeof("ClearRenderTargetView entered\r\n") - 1);
+#endif
+    if (device == NULL || view == NULL ||
+        view->magic != OSVGPU_UMD_VIEW_HANDLE_MAGIC ||
+        view->resource == NULL || view->resource->device != device ||
+        !view->resource->allocated || color == NULL ||
+        !device->context_created || device->context == NULL ||
+        device->command_buffer == NULL ||
+        device->command_buffer_size < sizeof(osvgpu_wddm_command) ||
+        device->allocation_list == NULL || device->allocation_list_size == 0 ||
+        device->callbacks == NULL ||
+        device->callbacks->pfnRenderCb == NULL)
+        return;
+    resource = view->resource;
+    status = osvgpu_submit_pending_render(device);
+    if (FAILED(status)) {
+        device->last_error = status;
+        return;
+    }
+    osvgpu_umd_resource *clear_target = resource;
+    if ((resource->desc.flags >> OSVGPU_UMD_RESOURCE_MIP_SHIFT) > 1)
+        status = osvgpu_get_tiled_render_backing(resource, view->mip, &clear_target);
+    if (SUCCEEDED(status)) status = osvgpu_make_resource_resident(clear_target);
+    if (SUCCEEDED(status))
+        status = osvgpu_submit_graphics_clear(device, clear_target, color,
+            OSVGPU_WDDM_COMMAND_CLEAR_TARGET);
+    if (SUCCEEDED(status) && clear_target != resource)
+        status = osvgpu_copy_region_now(device,resource,view->mip,0,0,0,clear_target,0,NULL);
+    if (FAILED(status)) {
+        device->last_error = status;
+        return;
+    }
+    device->last_error = S_OK;
+}
+
+static void APIENTRY osvgpu_set_render_targets(
+    D3D10DDI_HDEVICE handle, CONST D3D10DDI_HRENDERTARGETVIEW *views,
+    UINT count, UINT clear, D3D10DDI_HDEPTHSTENCILVIEW depth)
+{
+    osvgpu_umd_device *device = osvgpu_device_from_handle(handle);
+    osvgpu_umd_rtv *resolved[8];
+    if (!device) return;
+    if (count > 8 || clear > 8-count || (count && !views)) {
+        osvgpu_shader_error(device); return;
+    }
+    for (UINT i=0;i<count;++i) {
+        resolved[i] = views[i].pDrvPrivate;
+        if (resolved[i] && (resolved[i]->magic != OSVGPU_UMD_VIEW_HANDLE_MAGIC ||
+            !resolved[i]->resource || resolved[i]->resource->device != device)) {
+            osvgpu_shader_error(device); return;
+        }
+    }
+    osvgpu_umd_dsv *depth_view = NULL;
+    if (depth.pDrvPrivate) {
+        for (depth_view = device->depth_views; depth_view; depth_view = depth_view->next)
+            if (depth_view == depth.pDrvPrivate) break;
+        if (!depth_view || !depth_view->resource) {
+            osvgpu_shader_error(device);
+            return;
+        }
+    }
+    device->depth_view = depth_view;
+    if (count) memcpy(device->render_targets,resolved,count*sizeof(*resolved));
+    if (clear) memset(device->render_targets+count,0,clear*sizeof(*resolved));
+    device->render_target_count = count;
+}
+
+#include "osvgpu_umd_mip.inc"
+#include "osvgpu_umd_copy.inc"
+
+/* CPU upload into the real runtime allocation, ordered against prior work. */
+static void APIENTRY osvgpu_update_buffer(D3D10DDI_HDEVICE device_handle,
+    D3D10DDI_HRESOURCE resource_handle, UINT subresource,
+    CONST D3D10_DDI_BOX *box, CONST VOID *data, UINT row_pitch, UINT depth_pitch)
+{
+    osvgpu_umd_device *device = osvgpu_device_from_handle(device_handle);
+    osvgpu_umd_resource *resource = osvgpu_resource_from_handle(resource_handle);
+    D3DDDICB_LOCK lock;
+    D3DDDICB_UNLOCK unlock;
+    D3DKMT_HANDLE allocation;
+    HRESULT status = E_INVALIDARG;
+    UINT left, right, top, bottom, bytes_per_pixel, copy_bytes, y;
+    SIZE_T source_pitch;
+    (void)depth_pitch;
+    if (device == NULL) return;
+    if (resource && (resource->desc.flags & OSVGPU_UMD_RESOURCE_TILED_MIPS)) {
+        status=osvgpu_update_mip_resource(device,resource,subresource,box,data,row_pitch);
+        goto failed;
+    }
+    if (resource == NULL || resource->device != device ||
+        resource->usage != D3D10_DDI_USAGE_DEFAULT || subresource != 0 ||
+        !resource->allocated || resource->mapped || data == NULL)
+        goto failed;
+    if (resource->desc.flags == OSVGPU_UMD_RESOURCE_BUFFER) {
+        bytes_per_pixel = 1;
+        if (resource->desc.height != 1) goto failed;
+    } else {
+        bytes_per_pixel = 4;
+        if (resource->desc.flags != 0 ||
+            (resource->desc.format != DXGI_FORMAT_R8G8B8A8_UNORM &&
+             resource->desc.format != DXGI_FORMAT_B8G8R8A8_UNORM)) goto failed;
+    }
+    if (box != NULL && (box->left < 0 || box->right < 0 ||
+        box->top < 0 || box->bottom < 0 || box->front != 0 || box->back != 1))
+        goto failed;
+    left = box ? (UINT)box->left : 0;
+    right = box ? (UINT)box->right : resource->desc.width;
+    top = box ? (UINT)box->top : 0;
+    bottom = box ? (UINT)box->bottom : resource->desc.height;
+    if (left > right || right > resource->desc.width || top > bottom ||
+        bottom > resource->desc.height ||
+        (UINT64)resource->desc.width * bytes_per_pixel > resource->desc.pitch ||
+        (UINT64)resource->desc.pitch * resource->desc.height > resource->desc.allocation_bytes)
+        goto failed;
+    if (left == right || top == bottom) { device->last_error = S_OK; return; }
+    copy_bytes = (right - left) * bytes_per_pixel;
+    source_pitch = bytes_per_pixel == 1 ? copy_bytes : row_pitch;
+    if (source_pitch < copy_bytes) goto failed;
+    status = osvgpu_submit_pending_render(device);
+    if (FAILED(status)) goto failed;
+    memset(&lock, 0, sizeof(lock));
+    lock.hAllocation = resource->allocation;
+    lock.Flags.LockEntire = TRUE;
+    lock.Flags.WriteOnly = TRUE;
+    status = device->callbacks->pfnLockCb(device->runtime_device.handle, &lock);
+    if (FAILED(status)) goto failed;
+    if (lock.pData != NULL)
+        for (y = top; y < bottom; ++y)
+            memcpy((BYTE *)lock.pData + (SIZE_T)y * resource->desc.pitch +
+                       (SIZE_T)left * bytes_per_pixel,
+                   (const BYTE *)data + (SIZE_T)(y - top) * source_pitch,
+                   copy_bytes);
+    allocation = lock.hAllocation;
+    memset(&unlock, 0, sizeof(unlock));
+    unlock.NumAllocations = 1;
+    unlock.phAllocations = &allocation;
+    status = device->callbacks->pfnUnlockCb(device->runtime_device.handle, &unlock);
+    if (SUCCEEDED(status) && lock.pData == NULL) status = E_FAIL;
+failed:
+    device->last_error = status;
+    if (FAILED(status) && device->core_callbacks != NULL &&
+        device->core_callbacks->pfnSetErrorCb != NULL)
+        device->core_callbacks->pfnSetErrorCb(device->runtime_core, status);
+}
+
+static void APIENTRY osvgpu_resource_map(
+    D3D10DDI_HDEVICE device_handle, D3D10DDI_HRESOURCE resource_handle,
+    UINT subresource, D3D10_DDI_MAP map_type, UINT flags,
+    D3D10DDI_MAPPED_SUBRESOURCE *mapped)
+{
+    osvgpu_umd_device *device = osvgpu_device_from_handle(device_handle);
+    osvgpu_umd_resource *resource = osvgpu_resource_from_handle(resource_handle);
+    D3DDDICB_LOCK lock = {0};
+    HRESULT status = E_INVALIDARG;
+    BOOL reads = map_type == D3D10_DDI_MAP_READ || map_type == D3D10_DDI_MAP_READWRITE;
+    BOOL writes = map_type != D3D10_DDI_MAP_READ;
+    if (!mapped || !device) return;
+    memset(mapped, 0, sizeof(*mapped));
+    if (!resource || resource->device != device || subresource ||
+        !resource->allocated || resource->mapped ||
+        (flags & ~D3D10_DDI_MAP_FLAG_DONOTWAIT)) goto failed;
+    if (resource->usage == D3D10_DDI_USAGE_STAGING) {
+        if (map_type != D3D10_DDI_MAP_READ && map_type != D3D10_DDI_MAP_WRITE &&
+            map_type != D3D10_DDI_MAP_READWRITE) goto failed;
+    } else if (resource->usage == D3D10_DDI_USAGE_DYNAMIC &&
+               resource->desc.flags == OSVGPU_UMD_RESOURCE_BUFFER) {
+        if (map_type != D3D10_DDI_MAP_WRITE && map_type != D3D10_DDI_MAP_WRITE_DISCARD &&
+            map_type != D3D10_DDI_MAP_WRITE_NOOVERWRITE) goto failed;
+    } else goto failed;
+    if ((reads && !(resource->map_flags & D3D10_DDI_CPU_ACCESS_READ)) ||
+        (writes && !(resource->map_flags & D3D10_DDI_CPU_ACCESS_WRITE))) goto failed;
+    status = osvgpu_submit_pending_render(device);
+    if (FAILED(status)) goto failed;
+    lock.hAllocation = resource->allocation;
+    lock.Flags.LockEntire = TRUE;
+    lock.Flags.ReadOnly = reads && !writes;
+    lock.Flags.WriteOnly = writes && !reads;
+    lock.Flags.DonotWait = (flags & D3D10_DDI_MAP_FLAG_DONOTWAIT) != 0;
+    /* DISCARD does not rename: the runtime lock orders reuse after GPU work. */
+    status = device->callbacks->pfnLockCb(device->runtime_device.handle, &lock);
+#if OSVGPU_DDI_TRACE
+    osvgpu_trace_status("ResourceMap flags", flags);
+    osvgpu_trace_status("ResourceMap LockCb", status);
+#endif
+    /* LockCb and the D3D10 DDI use different busy HRESULTs. Only the
+     * nonblocking Map contract permits this recoverable SetErrorCb result. */
+    if (status == D3DDDIERR_WASSTILLDRAWING &&
+        (flags & D3D10_DDI_MAP_FLAG_DONOTWAIT))
+        status = DXGI_DDI_ERR_WASSTILLDRAWING;
+    if (FAILED(status)) goto failed;
+    if (!lock.pData) {
+        D3DDDICB_UNLOCK unlock = {0};
+        unlock.NumAllocations = 1; unlock.phAllocations = &lock.hAllocation;
+        status = device->callbacks->pfnUnlockCb(device->runtime_device.handle, &unlock);
+        if (SUCCEEDED(status)) status = E_FAIL;
+        goto failed;
+    }
+    resource->mapped = TRUE;
+    mapped->pData = lock.pData;
+    mapped->RowPitch = resource->desc.pitch;
+    mapped->DepthPitch = resource->desc.allocation_bytes;
+    device->last_error = S_OK;
+    return;
+failed:
+    device->last_error = status;
+    if (device->core_callbacks && device->core_callbacks->pfnSetErrorCb)
+        device->core_callbacks->pfnSetErrorCb(device->runtime_core, status);
+}
+
+static void APIENTRY osvgpu_resource_unmap(
+    D3D10DDI_HDEVICE device_handle, D3D10DDI_HRESOURCE resource_handle,
+    UINT subresource)
+{
+    osvgpu_umd_device *device = osvgpu_device_from_handle(device_handle);
+    osvgpu_umd_resource *resource =
+        osvgpu_resource_from_handle(resource_handle);
+    D3DDDICB_UNLOCK unlock;
+    D3DKMT_HANDLE allocation;
+    HRESULT status;
+    if (device == NULL || resource == NULL || resource->device != device ||
+        !resource->mapped || subresource != 0)
+        return;
+    allocation = resource->allocation;
+    memset(&unlock, 0, sizeof(unlock));
+    unlock.NumAllocations = 1;
+    unlock.phAllocations = &allocation;
+    status = device->callbacks->pfnUnlockCb(
+        device->runtime_device.handle, &unlock);
+    if (FAILED(status))
+        device->last_error = status;
+    else
+        device->last_error = S_OK;
+    resource->mapped = FALSE;
+#if OSVGPU_DDI_TRACE
+    osvgpu_trace_status("ResourceUnmap UnlockCb", status);
+#endif
+}
+
+static void APIENTRY osvgpu_check_format_support(
+    D3D10DDI_HDEVICE device_handle, DXGI_FORMAT format, UINT *support)
+{
+#if OSVGPU_DDI_TRACE
+    osvgpu_trace_format((UINT)format);
+    if (osvgpu_device_from_handle(device_handle) == NULL)
+        osvgpu_trace_ddi("CheckFormatSupport invalid device\r\n",
+            sizeof("CheckFormatSupport invalid device\r\n") - 1);
+    else if (format == DXGI_FORMAT_B8G8R8A8_UNORM)
+        osvgpu_trace_ddi("CheckFormatSupport BGRA8\r\n",
+            sizeof("CheckFormatSupport BGRA8\r\n") - 1);
+    else
+        osvgpu_trace_ddi("CheckFormatSupport other format\r\n",
+            sizeof("CheckFormatSupport other format\r\n") - 1);
+#endif
+    if (support == NULL)
+        return;
+    *support = 0;
+    if (osvgpu_device_from_handle(device_handle) != NULL &&
+        (format == DXGI_FORMAT_B8G8R8A8_UNORM ||
+         format == DXGI_FORMAT_R8G8B8A8_UNORM))
+        *support = D3D10_DDI_FORMAT_SUPPORT_SHADER_SAMPLE |
+                   D3D10_DDI_FORMAT_SUPPORT_RENDERTARGET |
+                   D3D10_DDI_FORMAT_SUPPORT_BLENDABLE;
+}
+
+static void APIENTRY osvgpu_check_multisample(
+    D3D10DDI_HDEVICE device_handle, DXGI_FORMAT format, UINT sample_count,
+    UINT *quality_levels)
+{
+    if (quality_levels != NULL)
+        *quality_levels = osvgpu_device_from_handle(device_handle) != NULL &&
+            (format == DXGI_FORMAT_R8G8B8A8_UNORM ||
+             format == DXGI_FORMAT_B8G8R8A8_UNORM ||
+             osvgpu_depth_sample_bytes(format) != 0) && sample_count == 1 ? 1 : 0;
+}
+
+static void APIENTRY osvgpu_check_counter_info(
+    D3D10DDI_HDEVICE device_handle, D3D10DDI_COUNTER_INFO *info)
+{
+    (void)device_handle;
+    if (info != NULL)
+        memset(info, 0, sizeof(*info));
+}
+
+static void APIENTRY osvgpu_check_counter(
+    D3D10DDI_HDEVICE device_handle, D3D10DDI_QUERY query,
+    D3D10DDI_COUNTER_TYPE *type, UINT *active_counters,
+    LPSTR name, UINT *name_length, LPSTR units, UINT *units_length,
+    LPSTR description, UINT *description_length)
+{
+    (void)device_handle;
+    (void)query;
+    (void)name;
+    (void)units;
+    (void)description;
+    if (type != NULL)
+        *type = D3D10DDI_COUNTER_TYPE_UINT32;
+    if (active_counters != NULL)
+        *active_counters = 0;
+    if (name_length != NULL)
+        *name_length = 0;
+    if (units_length != NULL)
+        *units_length = 0;
+    if (description_length != NULL)
+        *description_length = 0;
+}
+
+/* Conversion is deliberately separate from state creation: unsupported state
+ * may be retained, but must never silently change meaning during a draw. */
+static BOOL osvgpu_sampler_packet(const D3D10_DDI_SAMPLER_DESC *d,
+    struct osvgpu_texture_sampler *out)
+{
+    struct osvgpu_texture_sampler candidate={0};
+    uint32_t header[8];
+    if(!d || !out || ((UINT)d->Filter & ~0x15u) ||
+       !(d->MipLODBias>=-16.0f && d->MipLODBias<=15.99609375f) ||
+       !(d->MinLOD<=d->MaxLOD))return FALSE;
+    FLOAT min_lod=d->MinLOD<0.0f?0.0f:d->MinLOD>15.99609375f?15.99609375f:d->MinLOD;
+    FLOAT max_lod=d->MaxLOD<0.0f?0.0f:d->MaxLOD>15.99609375f?15.99609375f:d->MaxLOD;
+    candidate.min_lod=(UINT)(min_lod*256.0f+0.5f);
+    candidate.max_lod=(UINT)(max_lod*256.0f+0.5f);
+    candidate.lod_bias=(INT)(d->MipLODBias*256.0f+(d->MipLODBias<0.0f?-0.5f:0.5f));
+    candidate.mip_filter=((UINT)d->Filter&1u)?2u:1u;
+    candidate.min_linear=((UINT)d->Filter>>4)&1u;
+    candidate.mag_linear=((UINT)d->Filter>>2)&1u;
+    candidate.address_u=d->AddressU;candidate.address_v=d->AddressV;
+    candidate.address_w=d->AddressW;
+    if(osvgpu_sampler_header(&candidate,header))return FALSE;
+    *out=candidate;return TRUE;
+}
+
+static SIZE_T APIENTRY osvgpu_calc_private_sampler_size(
+    D3D10DDI_HDEVICE h, CONST D3D10_DDI_SAMPLER_DESC *desc)
+{ (void)h; (void)desc; return sizeof(osvgpu_umd_sampler); }
+
+static void APIENTRY osvgpu_create_sampler(D3D10DDI_HDEVICE h,
+    CONST D3D10_DDI_SAMPLER_DESC *desc,D3D10DDI_HSAMPLER handle,
+    D3D10DDI_HRTSAMPLER runtime)
+{
+    osvgpu_umd_device *d=osvgpu_device_from_handle(h);
+    osvgpu_umd_sampler *s=handle.pDrvPrivate;(void)runtime;
+    if(!d)return;
+    if(!s || !desc){osvgpu_shader_error(d);return;}
+    memset(s,0,sizeof(*s));s->device=d;s->desc=*desc;
+    s->packet_supported=osvgpu_sampler_packet(desc,&s->packet);
+}
+static void APIENTRY osvgpu_destroy_sampler(D3D10DDI_HDEVICE h,D3D10DDI_HSAMPLER handle)
+{
+    osvgpu_umd_device *d=osvgpu_device_from_handle(h);
+    osvgpu_umd_sampler *s=handle.pDrvPrivate;
+    if(!d || !s)return;
+    if(s->device!=d){osvgpu_shader_error(d);return;}
+    for(UINT stage=0;stage<3;stage++)for(UINT i=0;i<16;i++)
+        if(d->samplers[stage][i]==s)d->samplers[stage][i]=NULL;
+    memset(s,0,sizeof(*s));
+}
+static void osvgpu_bind_samplers(D3D10DDI_HDEVICE h,UINT stage,UINT first,
+    UINT count,CONST D3D10DDI_HSAMPLER *handles)
+{
+    osvgpu_umd_device *d=osvgpu_device_from_handle(h);
+    osvgpu_umd_sampler *resolved[16];
+    if(!d)return;
+    if(stage>=3 || first>16 || count>16-first || (count && !handles)){
+        osvgpu_shader_error(d);return;
+    }
+    for(UINT i=0;i<count;i++){
+        resolved[i]=handles[i].pDrvPrivate;
+        if(resolved[i] && resolved[i]->device!=d){osvgpu_shader_error(d);return;}
+    }
+    for(UINT i=0;i<count;i++)d->samplers[stage][first+i]=resolved[i];
+}
+static void APIENTRY osvgpu_set_samplers(D3D10DDI_HDEVICE h,UINT f,UINT n,CONST D3D10DDI_HSAMPLER *s)
+{osvgpu_bind_samplers(h,1,f,n,s);}
+static void APIENTRY osvgpu_vs_samplers(D3D10DDI_HDEVICE h,UINT f,UINT n,CONST D3D10DDI_HSAMPLER *s)
+{osvgpu_bind_samplers(h,0,f,n,s);}
+static void APIENTRY osvgpu_gs_samplers(D3D10DDI_HDEVICE h,UINT f,UINT n,CONST D3D10DDI_HSAMPLER *s)
+{osvgpu_bind_samplers(h,2,f,n,s);}
+
+static void APIENTRY osvgpu_flush(D3D10DDI_HDEVICE device_handle)
+{
+    osvgpu_umd_device *device = osvgpu_device_from_handle(device_handle);
+    HRESULT status = osvgpu_submit_pending_render(device);
+    if (device != NULL && FAILED(status))
+        device->last_error = status;
+}
+
+static void APIENTRY osvgpu_destroy_device(D3D10DDI_HDEVICE device_handle)
+{
+    osvgpu_umd_device *device = osvgpu_device_from_handle(device_handle);
+    if (device != NULL) {
+        if(device->zero_cbuf){
+            osvgpu_release_internal_buffer(device->zero_cbuf);
+            HeapFree(GetProcessHeap(),0,device->zero_cbuf);device->zero_cbuf=NULL;
+        }
+        osvgpu_destroy_shader_compiler(device);
+        osvgpu_destroy_paging_queue(device);
+        osvgpu_destroy_context(device);
+        memset(device, 0, sizeof(*device));
+    }
+}
+
+__declspec(dllexport) HRESULT APIENTRY OpenAdapter10(
+    D3D10DDIARG_OPENADAPTER *args)
+{
+    D3D10DDI_ADAPTERFUNCS funcs;
+    HRESULT status;
+    if (args == NULL || args->pAdapterFuncs == NULL)
+        return E_INVALIDARG;
+    status = osvgpu_open_adapter(args);
+    if (FAILED(status))
+        return status;
+    memset(&funcs, 0, sizeof(funcs));
+    funcs.pfnCalcPrivateDeviceSize = osvgpu_calc_private_device_size;
+    funcs.pfnCreateDevice = osvgpu_create_device;
+    funcs.pfnCloseAdapter = osvgpu_close_adapter;
+    *args->pAdapterFuncs = funcs;
+    return S_OK;
+}
+
+__declspec(dllexport) HRESULT APIENTRY OpenAdapter10_2(
+    D3D10DDIARG_OPENADAPTER *args)
+{
+    D3D10_2DDI_ADAPTERFUNCS funcs;
+    HRESULT status;
+    if (args == NULL || args->pAdapterFuncs_2 == NULL)
+        return E_INVALIDARG;
+    status = osvgpu_open_adapter(args);
+    if (FAILED(status))
+        return status;
+    memset(&funcs, 0, sizeof(funcs));
+    funcs.pfnCalcPrivateDeviceSize = osvgpu_calc_private_device_size;
+    funcs.pfnCreateDevice = osvgpu_create_device;
+    funcs.pfnCloseAdapter = osvgpu_close_adapter;
+    funcs.pfnGetSupportedVersions = osvgpu_get_supported_versions;
+    funcs.pfnGetCaps = osvgpu_get_caps;
+    *args->pAdapterFuncs_2 = funcs;
+    return S_OK;
+}

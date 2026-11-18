@@ -1,0 +1,165 @@
+/* SPDX-License-Identifier: MIT */
+/* CPU uploads target the real runtime allocation. They never write a stale
+ * creation-time mapping after VidMm has moved or locked the resource. */
+static HRESULT osvgpu_update_mip_resource(osvgpu_umd_device *device,
+    osvgpu_umd_resource *resource, UINT subresource, const D3D10_DDI_BOX *box,
+    const void *data, UINT row_pitch)
+{
+    struct osvgpu_mip_layout layout;
+    if (!resource || resource->device!=device || !resource->allocated || resource->mapped ||
+        resource->usage!=D3D10_DDI_USAGE_DEFAULT || !data ||
+        osvgpu_mip_layout_from_resource(resource->desc.width,resource->desc.height,
+            resource->desc.pitch,resource->desc.allocation_bytes,resource->desc.flags,&layout) ||
+        subresource>=layout.count) return E_INVALIDARG;
+    const struct osvgpu_mip_level *level=&layout.levels[subresource];
+    if (box && (box->left>=box->right || box->top>=box->bottom || box->front>=box->back))return S_OK;
+    if (box && (box->left<0 || box->top<0 || box->front!=0 || box->back!=1 ||
+        box->right<0 || box->bottom<0))return E_INVALIDARG;
+    UINT left=box?(UINT)box->left:0, right=box?(UINT)box->right:level->width;
+    UINT top=box?(UINT)box->top:0, bottom=box?(UINT)box->bottom:level->height;
+    if (right>level->width || bottom>level->height || left>right || top>bottom ||
+        row_pitch<(right-left)*4u)return E_INVALIDARG;
+    HRESULT status=osvgpu_submit_pending_render(device);
+    if (FAILED(status))return status;
+    D3DDDICB_LOCK lock={0};lock.hAllocation=resource->allocation;
+    lock.Flags.LockEntire=TRUE;lock.Flags.WriteOnly=TRUE;
+    status=device->callbacks->pfnLockCb(device->runtime_device.handle,&lock);
+    if (FAILED(status))return status;
+    if (!lock.pData) status=E_FAIL;
+    else for (UINT y=top;y<bottom && SUCCEEDED(status);++y)
+        for (UINT x=left;x<right;++x) {
+            uint32_t offset;
+            if (osvgpu_mip_texel_offset(&layout,subresource,x,y,&offset)) {
+                status=E_INVALIDARG;break;
+            }
+            memcpy((BYTE *)lock.pData+offset,(const BYTE *)data+
+                (SIZE_T)(y-top)*row_pitch+(SIZE_T)(x-left)*4,4);
+        }
+    D3DDDICB_UNLOCK unlock={0};unlock.NumAllocations=1;unlock.phAllocations=&lock.hAllocation;
+    HRESULT released=device->callbacks->pfnUnlockCb(device->runtime_device.handle,&unlock);
+    return FAILED(status)?status:released;
+}
+
+struct osvgpu_copy_view {
+    struct osvgpu_mip_layout layout;
+    UINT width,height,pitch,bytes,bpp,mip;
+    BOOL tiled;
+};
+static BOOL osvgpu_copy_view_make(const osvgpu_umd_resource *r,UINT sub,
+    struct osvgpu_copy_view *v)
+{
+    memset(v,0,sizeof(*v));
+    v->bytes=r->desc.allocation_bytes;v->mip=sub;
+    if(r->desc.flags & OSVGPU_UMD_RESOURCE_TILED_MIPS) {
+        if(!OSVGPU_ESCAPE_FORMAT_IS_RGBA8(r->desc.format) ||
+            osvgpu_mip_layout_from_resource(r->desc.width,r->desc.height,
+                r->desc.pitch,v->bytes,r->desc.flags,&v->layout) ||
+            sub>=v->layout.count)return FALSE;
+        v->tiled=TRUE;v->bpp=4;v->width=v->layout.levels[sub].width;
+        v->height=v->layout.levels[sub].height;v->pitch=v->layout.levels[sub].row_bytes;
+        return TRUE;
+    }
+    if(sub)return FALSE;
+    if(r->desc.flags==OSVGPU_UMD_RESOURCE_BUFFER) {
+        if(r->desc.height!=1 || r->desc.format)return FALSE;
+        v->bpp=1;
+    } else {
+        if(r->desc.flags || !OSVGPU_ESCAPE_FORMAT_IS_RGBA8(r->desc.format))return FALSE;
+        v->bpp=4;
+    }
+    v->width=r->desc.width;v->height=r->desc.height;v->pitch=r->desc.pitch;
+    return v->width && v->height && (UINT64)v->width*v->bpp<=v->pitch &&
+        (UINT64)v->pitch*v->height<=v->bytes;
+}
+static BOOL osvgpu_copy_view_offset(const struct osvgpu_copy_view *v,
+    UINT x,UINT y,UINT *offset)
+{
+    if(v->tiled)return !osvgpu_mip_texel_offset(&v->layout,v->mip,x,y,offset);
+    if(x>=v->width || y>=v->height)return FALSE;
+    UINT64 address=(UINT64)y*v->pitch+(UINT64)x*v->bpp;
+    if(address+v->bpp>v->bytes)return FALSE;
+    *offset=(UINT)address;return TRUE;
+}
+
+/* Source texel centers are at half-integers. Keep the interpolation weights
+ * rational so even dimensions and one-texel axes round consistently. */
+static void osvgpu_mip_axis(UINT dst, UINT src_extent, UINT dst_extent,
+    UINT indices[2], UINT weights[2])
+{
+    const UINT denominator = 2 * dst_extent;
+    const UINT numerator = (2 * dst + 1) * src_extent - dst_extent;
+    indices[0] = numerator / denominator;
+    indices[1] = min(indices[0] + 1, src_extent - 1);
+    weights[1] = numerator % denominator;
+    weights[0] = denominator - weights[1];
+}
+
+static HRESULT osvgpu_generate_mips(osvgpu_umd_srv *view)
+{
+    osvgpu_umd_resource *resource = view->resource;
+    if (!resource || !resource->allocated || resource->mapped || !resource->auto_mips ||
+        !OSVGPU_ESCAPE_FORMAT_IS_RGBA8(resource->desc.format))
+        return E_INVALIDARG;
+    if (view->mip_count <= 1) return S_OK;
+    struct osvgpu_mip_layout layout;
+    if (osvgpu_mip_layout_from_resource(resource->desc.width,resource->desc.height,
+            resource->desc.pitch,resource->desc.allocation_bytes,resource->desc.flags,&layout) ||
+        view->first_mip >= layout.count || view->mip_count > layout.count - view->first_mip)
+        return E_INVALIDARG;
+    osvgpu_umd_device *device = resource->device;
+    HRESULT status = osvgpu_submit_pending_render(device);
+    if (FAILED(status)) return status;
+    D3DDDICB_LOCK lock = {0};
+    lock.hAllocation = resource->allocation;
+    lock.Flags.LockEntire = TRUE;
+    status = device->callbacks->pfnLockCb(device->runtime_device.handle,&lock);
+    if (FAILED(status)) return status;
+    BYTE *pixels = lock.pData;
+    if (!pixels) status = E_FAIL;
+    const UINT end = view->first_mip + view->mip_count;
+    for (UINT mip = view->first_mip + 1; SUCCEEDED(status) && mip < end; mip++) {
+        const struct osvgpu_mip_level *src = &layout.levels[mip-1], *dst = &layout.levels[mip];
+        const UINT64 total = 4ull * dst->width * dst->height;
+        for (UINT y = 0; y < dst->height && SUCCEEDED(status); y++) {
+            UINT sy[2], wy[2];
+            osvgpu_mip_axis(y,src->height,dst->height,sy,wy);
+            for (UINT x = 0; x < dst->width; x++) {
+                UINT sx[2], wx[2], offsets[2][2], output;
+                osvgpu_mip_axis(x,src->width,dst->width,sx,wx);
+                if (osvgpu_mip_texel_offset(&layout,mip,x,y,&output) ||
+                    osvgpu_mip_texel_offset(&layout,mip-1,sx[0],sy[0],&offsets[0][0]) ||
+                    osvgpu_mip_texel_offset(&layout,mip-1,sx[1],sy[0],&offsets[0][1]) ||
+                    osvgpu_mip_texel_offset(&layout,mip-1,sx[0],sy[1],&offsets[1][0]) ||
+                    osvgpu_mip_texel_offset(&layout,mip-1,sx[1],sy[1],&offsets[1][1])) {
+                    status = E_INVALIDARG;
+                    break;
+                }
+                for (UINT channel = 0; channel < 4; channel++) {
+                    UINT64 sum = 0;
+                    for (UINT row = 0; row < 2; row++)
+                        for (UINT col = 0; col < 2; col++)
+                            sum += (UINT64)wy[row] * wx[col] * pixels[offsets[row][col]+channel];
+                    pixels[output+channel] = (BYTE)((sum + total/2) / total);
+                }
+            }
+        }
+    }
+    D3DDDICB_UNLOCK unlock = {0};
+    unlock.NumAllocations = 1;
+    unlock.phAllocations = &lock.hAllocation;
+    HRESULT released = device->callbacks->pfnUnlockCb(device->runtime_device.handle,&unlock);
+    return FAILED(status) ? status : released;
+}
+
+static void APIENTRY osvgpu_gen_mips(D3D10DDI_HDEVICE handle,
+    D3D10DDI_HSHADERRESOURCEVIEW view_handle)
+{
+    osvgpu_umd_device *device = osvgpu_device_from_handle(handle);
+    if (!device) return;
+    osvgpu_umd_srv *view = view_handle.pDrvPrivate;
+    const HRESULT status = view && view->device == device ?
+        osvgpu_generate_mips(view) : E_INVALIDARG;
+    device->last_error = status;
+    if (FAILED(status) && device->core_callbacks && device->core_callbacks->pfnSetErrorCb)
+        device->core_callbacks->pfnSetErrorCb(device->runtime_core,status);
+}

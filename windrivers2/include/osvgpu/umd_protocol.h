@@ -1,0 +1,123 @@
+#ifndef OSVGPU_UMD_PROTOCOL_H
+#define OSVGPU_UMD_PROTOCOL_H
+
+#include <stdint.h>
+
+#define OSVGPU_UMD_ADAPTER_INFO_MAGIC 0x4147564fu
+#define OSVGPU_UMD_ADAPTER_INFO_VERSION 1u
+#define OSVGPU_UMD_FEATURE_COPY_PAGE 0x00000001u
+#define OSVGPU_UMD_FEATURE_DISPLAY_ONLY 0x00000002u
+#define OSVGPU_UMD_FEATURE_GRAPHICS_CLEAR 0x00000004u
+#define OSVGPU_UMD_RESOURCE_MAGIC 0x5256474fu
+#define OSVGPU_UMD_RESOURCE_VERSION 1u
+/* D3D10 texture dimension bound; the independent allocation byte cap applies. */
+#define OSVGPU_UMD_MAX_TEXTURE_DIMENSION 8192u
+/* Byte-addressed backing; width/pitch are bytes, height is one, format UNKNOWN. */
+#define OSVGPU_UMD_RESOURCE_BUFFER 1u
+/* Tiled RGBA8/BGRA8, with mip count encoded in bits8..11. Existing linear
+ * and buffer metadata and packet sizes remain unchanged. Unknown bits fail
+ * validation; the count is checked against dimensions and backing size. */
+#define OSVGPU_UMD_RESOURCE_TILED_MIPS 2u
+#define OSVGPU_UMD_RESOURCE_DEPTH 4u
+#define OSVGPU_DXGI_FORMAT_D32_FLOAT_S8X24_UINT 20u
+#define OSVGPU_DXGI_FORMAT_D32_FLOAT 40u
+#define OSVGPU_DXGI_FORMAT_D24_UNORM_S8_UINT 45u
+#define OSVGPU_DXGI_FORMAT_D16_UNORM 55u
+#define OSVGPU_UMD_RESOURCE_MIP_SHIFT 8u
+#define OSVGPU_UMD_RESOURCE_MIP_MASK 0x0f00u
+#define OSVGPU_WDDM_COMMAND_MAGIC 0x4347564fu
+#define OSVGPU_WDDM_COMMAND_VERSION 1u
+#define OSVGPU_WDDM_COMMAND_CLEAR_TARGET 1u
+#define OSVGPU_WDDM_COMMAND_CLEAR_DEPTH 11u
+#define OSVGPU_WDDM_COMMAND_COPY_COLOR 12u
+typedef struct osvgpu_wddm_color_copy {
+    uint32_t magic, version, size, operation;
+    uint32_t source_x, source_y, destination_x, destination_y, width, height;
+} osvgpu_wddm_color_copy;
+
+/* Depth clear uses rgba[0] for float bits, rgba[1] for stencil and
+ * rgba[2] for aspects. An aspect word of zero denotes the legacy depth clear. */
+#define OSVGPU_CLEAR_DEPTH_ASPECT 1u
+#define OSVGPU_CLEAR_STENCIL_ASPECT 2u
+
+/* UMD to KMD allocation metadata for the initial linear 2D resource path.
+ * size is sizeof(this descriptor); allocation_bytes is the pinned backing
+ * size. user_address must name page-aligned, user-mode backing. The KMD fills
+ * gpu_virtual_address when the allocation is opened by the runtime.
+ */
+#define OSVGPU_WDDM_PRIMARY_MAGIC 0x5047564fu
+#define OSVGPU_WDDM_PRIMARY_VERSION 1u
+#define OSVGPU_WDDM_STANDARD_MAGIC 0x5347564fu
+
+/* Allocation-private layout shared by standard surfaces and their openers. */
+typedef struct osvgpu_umd_standard_desc {
+    uint32_t magic, version, size, width, height, pitch, format;
+    uint32_t allocation_bytes;
+    uint64_t gpu_virtual_address;
+} osvgpu_umd_standard_desc;
+
+typedef struct osvgpu_umd_resource_desc {
+    uint32_t magic;
+    uint32_t version;
+    uint32_t size;
+    uint32_t width;
+    uint32_t height;
+    uint32_t pitch;
+    uint32_t format;
+    uint32_t flags;
+    uint32_t allocation_bytes;
+    uint32_t reserved;
+    uint64_t user_address;
+    uint64_t gpu_virtual_address;
+} osvgpu_umd_resource_desc;
+
+#if defined(__cplusplus)
+static_assert(sizeof(osvgpu_umd_resource_desc) == 56,
+              "UMD resource allocation ABI");
+#else
+_Static_assert(sizeof(osvgpu_umd_resource_desc) == 56,
+               "UMD resource allocation ABI");
+#endif
+
+typedef struct osvgpu_umd_adapter_info {
+    uint32_t magic;
+    uint32_t version;
+    uint32_t size;
+    uint32_t device_id;
+    uint32_t features;
+    uint32_t reserved;
+} osvgpu_umd_adapter_info;
+
+/* Bounded WDDM command stream accepted by DxgkDdiRender. Allocation identity
+ * travels in the WDDM allocation list; user mode never supplies a GPU VA. */
+typedef struct osvgpu_wddm_command {
+    uint32_t magic;
+    uint32_t version;
+    uint32_t size;
+    uint32_t operation;
+    uint32_t allocation_index;
+    uint32_t width;
+    uint32_t height;
+    uint32_t pitch;
+    uint32_t format;
+    uint32_t reserved;
+    uint32_t rgba[4];
+} osvgpu_wddm_command;
+
+#if defined(__cplusplus)
+static_assert(sizeof(osvgpu_wddm_command) == 56,
+              "WDDM user command ABI");
+#else
+_Static_assert(sizeof(osvgpu_wddm_command) == 56,
+               "WDDM user command ABI");
+#endif
+
+#if defined(__cplusplus)
+static_assert(sizeof(osvgpu_umd_adapter_info) == 24,
+              "UMD adapter info ABI");
+#else
+_Static_assert(sizeof(osvgpu_umd_adapter_info) == 24,
+               "UMD adapter info ABI");
+#endif
+
+#endif

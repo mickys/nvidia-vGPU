@@ -1,0 +1,879 @@
+#include "osvgpu/draw.h"
+#include "osvgpu/texture.h"
+#include <assert.h>
+#include <stdio.h>
+#include <string.h>
+/* Independent host-packet decoder for the new inline CB binding writes. */
+static int immediate_binding(uint32_t h)
+{
+    if((h>>29)!=4)return 0;
+    unsigned method=(h&0xfff)*4,value=(h>>16)&0x1fff;
+    assert(((h>>13)&7)==0 && (method==0x2410 || method==0x2490));
+    assert(value<=0xd1 && !(value&0xe));return 1;
+}
+static struct osvgpu_wddm_draw fixture(void)
+{
+    struct osvgpu_wddm_draw d={0};
+    d.magic=OSVGPU_WDDM_COMMAND_MAGIC;d.version=OSVGPU_WDDM_COMMAND_VERSION;
+    d.size=sizeof(d);d.operation=OSVGPU_WDDM_COMMAND_DRAW;
+    d.target=0;d.vs=1;d.ps=2;d.vs_bytes=112;d.ps_bytes=256;d.vs_gprs=d.ps_gprs=24;
+    d.blend.write_mask=15;
+    d.width=32;d.height=16;d.pitch=128;d.format=28;
+    d.topology=4;d.count=3;d.instances=1;d.buffer_count=1;d.attribute_count=2;
+    d.viewport_scale[0]=0x41800000;d.viewport_scale[1]=0xc1000000;
+    d.viewport_scale[2]=d.depth_max=0x3f800000;
+    d.viewport_offset[0]=0x41800000;d.viewport_offset[1]=0x41000000;
+    d.buffers[0]=(struct osvgpu_draw_buffer){3,0,32,0};
+    d.attributes[0]=(struct osvgpu_draw_attribute){0,0,0,2,0,0};
+    d.attributes[1]=(struct osvgpu_draw_attribute){1,0,16,2,0,0};
+    return d;
+}
+static void check(struct osvgpu_wddm_draw d,struct osvgpu_draw_allocation *a,
+    int status,uint32_t stage)
+{
+    uint32_t reason=999;
+    int got=osvgpu_draw_validate(&d,a,4,&reason);
+    if(got!=status || reason!=stage)fprintf(stderr,"got %d/%u expected %d/%u\n",got,reason,status,stage);
+    assert(got==status && reason==stage);
+}
+static void test_backed_draw(void)
+{
+    const osvgpu_twod_surface linear={0x100010000,320,67,19,1,0,8192};
+    const osvgpu_twod_surface tiled={0x100020000,320,67,19,1,1,8192};
+    uint32_t draw[OSVGPU_C997_DRAW_MAX_DWORDS];
+    uint32_t stream[OSVGPU_C997_BACKED_DRAW_MAX_DWORDS+1];
+    size_t words;
+    memset(draw,0x5a,sizeof(draw));
+    memset(stream,0xcd,sizeof(stream));
+    assert(osvgpu_encode_c997_backed_draw(&linear,&tiled,3,7,33,9,
+        draw,OSVGPU_C997_DRAW_MAX_DWORDS,stream,OSVGPU_C997_BACKED_DRAW_MAX_DWORDS,&words)==OSVGPU_OK);
+    assert(words==49+2+OSVGPU_C997_DRAW_MAX_DWORDS+2+49);
+    assert(stream[4]==0 && stream[23]==1);
+    assert(stream[49]==0x20016044 && !stream[50]);
+    assert(!memcmp(stream+51,draw,sizeof(draw)));
+    const size_t second=51+OSVGPU_C997_DRAW_MAX_DWORDS;
+    assert(stream[second]==0x20010044 && !stream[second+1]);
+    assert(stream[second+2+4]==1 && stream[second+2+23]==0);
+    assert(stream[words]==0xcdcdcdcdu);
+    const size_t needed=words;
+    memset(stream,0xcd,sizeof(stream));
+    assert(osvgpu_encode_c997_backed_draw(&linear,&tiled,3,7,33,9,
+        draw,OSVGPU_C997_DRAW_MAX_DWORDS,stream,needed-1,&words)==OSVGPU_DRAW_NO_SPACE);
+    assert(!words);
+    for(size_t i=0;i<needed+1;i++)assert(stream[i]==0xcdcdcdcdu);
+    const size_t small_needed=104;
+    assert(osvgpu_encode_c997_backed_draw(&linear,&tiled,3,7,33,9,
+        draw,2,stream,small_needed,&words)==OSVGPU_OK);
+    assert(words==small_needed && stream[words]==0xcdcdcdcdu);
+    assert(osvgpu_encode_c997_backed_draw(&linear,&tiled,3,7,65,9,
+        draw,OSVGPU_C997_DRAW_MAX_DWORDS,stream,OSVGPU_C997_BACKED_DRAW_MAX_DWORDS,&words)==OSVGPU_DRAW_INVALID);
+    assert(!words);
+}
+
+static void test_depth_state(void)
+{
+    struct osvgpu_stencil_state stencil = {{1,2,3,4},{5,6,7,8},0x87,0xb4,0x52,0};
+    uint32_t stencil_push[OSVGPU_C997_STENCIL_STATE_DWORDS];
+    const uint32_t expected[] = {
+        0x800104e0, 0x80010565, 0x800104e1, 0x800204e2,
+        0x800304e3, 0x800404e4, 0x80050566, 0x80060567,
+        0x80070568, 0x80080569, 0x808704e5, 0x80b404e6,
+        0x805204e7, 0x808703d5, 0x805203d6, 0x80b403d7,
+    };
+    size_t stencil_words;
+    assert(!osvgpu_encode_c997_stencil_state(&stencil,stencil_push,
+        OSVGPU_C997_STENCIL_STATE_DWORDS,&stencil_words));
+    assert(stencil_words==OSVGPU_C997_STENCIL_STATE_DWORDS);
+    assert(!memcmp(stencil_push,expected,sizeof(expected)));
+    stencil.back.compare=9;
+    assert(osvgpu_encode_c997_stencil_state(&stencil,stencil_push,
+        OSVGPU_C997_STENCIL_STATE_DWORDS,&stencil_words)==OSVGPU_DRAW_INVALID);
+    assert(!stencil_words && !memcmp(stencil_push,expected,sizeof(expected)));
+    assert(!osvgpu_encode_c997_stencil_state(NULL,stencil_push,1,&stencil_words));
+    assert(stencil_words==1 && stencil_push[0]==0x800004e0);
+
+    uint32_t push[OSVGPU_C997_DEPTH_STATE_DWORDS + 1] = {0};
+    size_t words;
+    /* A 17x9 surface needs two GOB columns and two GOB rows. */
+    assert(osvgpu_encode_c997_depth_state(0x123400000,17,9,128,2048,OSVGPU_DXGI_FORMAT_D32_FLOAT,2,1,
+        push,OSVGPU_C997_DEPTH_STATE_DWORDS,&words)==0);
+    assert(words==OSVGPU_C997_DEPTH_STATE_DWORDS && push[words]==0);
+    assert(push[24]==0x20010673 && push[25]==0);
+    assert(push[0]==0x200503f8 && push[1]==1 && push[2]==0x23400000);
+    assert(push[3]==0x0a && push[4]==0 && push[5]==512);
+    assert(push[6]==0x2003048a && push[7]==32 && push[8]==9 && push[9]==1);
+    assert(push[22]==0x200104c3 && push[23]==0x201);
+    assert(osvgpu_encode_c997_depth_state(0x123400000,17,9,128,2047,OSVGPU_DXGI_FORMAT_D32_FLOAT,2,1,
+        push,OSVGPU_C997_DEPTH_STATE_DWORDS,&words)==OSVGPU_DRAW_INVALID);
+    assert(words==0 && push[0]==0x200503f8);
+    uint32_t clear[OSVGPU_C997_DEPTH_CLEAR_DWORDS + 1] = {0};
+    assert(osvgpu_encode_c997_depth_clear(0x123400000,17,9,128,2048,OSVGPU_DXGI_FORMAT_D32_FLOAT,0x3f000000,0,0,
+        clear,OSVGPU_C997_DEPTH_CLEAR_DWORDS-3,&words)==OSVGPU_DRAW_INVALID);
+    assert(words==0 && clear[0]==0);
+    assert(osvgpu_encode_c997_depth_clear(0x123400000,17,9,128,2048,OSVGPU_DXGI_FORMAT_D32_FLOAT,0x3f000000,0,0,
+        clear,OSVGPU_C997_DEPTH_CLEAR_DWORDS-2,&words)==0);
+    assert(words==OSVGPU_C997_DEPTH_CLEAR_DWORDS-2 && clear[words]==0);
+    assert(clear[30]==0x2002035b && clear[31]==(17u<<16) && clear[32]==(9u<<16));
+    assert(clear[35]==0x20010364 && clear[36]==0x3f000000);
+    assert(clear[37]==0x200203fd && clear[38]==(17u<<16) && clear[39]==(9u<<16));
+    assert(clear[40]==0x20010674 && clear[41]==1);
+    assert(osvgpu_encode_c997_depth_clear(0x123400000,17,9,128,2048,OSVGPU_DXGI_FORMAT_D32_FLOAT,0x7fc00000,0,0,
+        clear,OSVGPU_C997_DEPTH_CLEAR_DWORDS,&words)==OSVGPU_DRAW_INVALID);
+    assert(words==0);
+
+    assert(osvgpu_encode_c997_depth_clear(0x123400000,17,9,64,1024,
+        OSVGPU_DXGI_FORMAT_D16_UNORM,0x3f000000,0,0,clear,
+        OSVGPU_C997_DEPTH_CLEAR_DWORDS,&words)==0);
+    assert(clear[5]==0x13 && clear[7]==256 && clear[9]==32);
+    assert(clear[36]==0x3f000000);
+    assert(osvgpu_encode_c997_depth_state(0x123400000,17,9,128,2048,
+        OSVGPU_DXGI_FORMAT_D16_UNORM,2,1,push,
+        OSVGPU_C997_DEPTH_STATE_DWORDS,&words)==OSVGPU_DRAW_INVALID);
+
+    const uint32_t packed = OSVGPU_DXGI_FORMAT_D24_UNORM_S8_UINT;
+    const uint32_t both = OSVGPU_CLEAR_DEPTH_ASPECT | OSVGPU_CLEAR_STENCIL_ASPECT;
+    assert(osvgpu_encode_c997_depth_clear(0x123400000,17,9,128,2048,
+        packed,0x3f000000,0x87,both,clear,
+        OSVGPU_C997_DEPTH_CLEAR_DWORDS,&words)==0);
+    assert(words==OSVGPU_C997_DEPTH_CLEAR_DWORDS && clear[5]==0x16);
+    assert(clear[35]==0x20010364 && clear[36]==0x3f000000);
+    assert(clear[37]==0x20010368 && clear[38]==0x87);
+    assert(clear[42]==0x20010674 && clear[43]==both);
+    assert(osvgpu_encode_c997_depth_clear(0x123400000,17,9,128,2048,
+        packed,0,0xff,OSVGPU_CLEAR_STENCIL_ASPECT,clear,
+        OSVGPU_C997_DEPTH_CLEAR_DWORDS,&words)==0);
+    assert(clear[35]==0x20010368 && clear[36]==0xff);
+    assert(clear[40]==0x20010674 && clear[41]==OSVGPU_CLEAR_STENCIL_ASPECT);
+    const uint32_t float_stencil=OSVGPU_DXGI_FORMAT_D32_FLOAT_S8X24_UINT;
+    assert(!osvgpu_encode_c997_depth_clear(0x123400000,17,9,192,3072,
+        float_stencil,0x3f000000,0x87,both,clear,
+        OSVGPU_C997_DEPTH_CLEAR_DWORDS,&words));
+    assert(words==OSVGPU_C997_DEPTH_CLEAR_DWORDS && clear[5]==0x19);
+    assert(clear[7]==768 && clear[9]==24 && clear[43]==both);
+    assert(osvgpu_encode_c997_depth_clear(0x123400000,17,9,128,3072,
+        float_stencil,0x3f000000,0x87,both,clear,
+        OSVGPU_C997_DEPTH_CLEAR_DWORDS,&words)==OSVGPU_DRAW_INVALID && !words);
+    assert(osvgpu_encode_c997_depth_clear(0x123400000,17,9,128,2048,
+        OSVGPU_DXGI_FORMAT_D32_FLOAT,0,1,OSVGPU_CLEAR_STENCIL_ASPECT,clear,
+        OSVGPU_C997_DEPTH_CLEAR_DWORDS,&words)==OSVGPU_DRAW_INVALID && !words);
+    assert(osvgpu_encode_c997_depth_clear(0x123400000,17,9,128,2048,
+        packed,0,256,both,clear,
+        OSVGPU_C997_DEPTH_CLEAR_DWORDS,&words)==OSVGPU_DRAW_INVALID && !words);
+
+    uint32_t color[OSVGPU_NV9097_CLEAR_DWORDS];
+    const uint32_t rgba[4]={0,0,0x3f800000,0x3f800000};
+    assert(osvgpu_encode_c997_tiled_color_clear(0x123400000,128,17,9,2048,28,
+        rgba,color,OSVGPU_NV9097_CLEAR_DWORDS,&words)==OSVGPU_OK);
+    unsigned found=0;
+    for(size_t i=0;i+3<words;i++){
+        if(color[i]==0x20020202 && color[i+1]==32 && color[i+2]==9)found|=1;
+        if(color[i]==0x20020204 && color[i+1]==0xd5 && color[i+2]==0)found|=2;
+        if(color[i]==0x20030206 && color[i+1]==1 && color[i+2]==512 && color[i+3]==0)found|=4;
+    }
+    assert(found==7);
+    assert(osvgpu_encode_c997_tiled_color_clear(0x123400000,128,17,9,2047,28,
+        rgba,color,OSVGPU_NV9097_CLEAR_DWORDS,&words)==OSVGPU_ERR_RANGE && !words);
+}
+
+static void test_target_blend_equation(void)
+{
+    struct osvgpu_draw_blend blend = {
+        .enable=1,.write_mask=15,.color_op=1,.color_src=20,.color_dst=21,
+        .alpha_op=3,.alpha_src=2,.alpha_dst=1,
+    };
+    uint32_t push[OSVGPU_C997_BLEND_EQUATION_DWORDS+1] = {0};
+    size_t words;
+    assert(osvgpu_encode_c997_blend_equation(7,&blend,push,8,&words)==0);
+    assert(words==8 && push[0]==0x200707b8 && push[8]==0);
+    assert(push[1]==1 && push[2]==1 && push[3]==0xc003 && push[4]==0xc004);
+    assert(push[5]==3 && push[6]==2 && push[7]==1);
+    assert(osvgpu_encode_c997_blend_equation(8,&blend,push,8,&words)==OSVGPU_DRAW_INVALID);
+    assert(!words && push[0]==0x200707b8);
+    assert(osvgpu_encode_c997_blend_equation(0,&blend,push,7,&words)==OSVGPU_DRAW_INVALID);
+    assert(!words && push[0]==0x200707b8);
+}
+
+static void test_color_attachments(void)
+{
+    struct osvgpu_draw_allocation targets[] = {
+        {0x100000,8192,0,64,32,256,28},
+        {0x200000,8192,0,64,32,256,87},
+    };
+    const uint32_t masks[] = {15,5};
+    uint32_t push[39]={0};
+    size_t words;
+    assert(!osvgpu_encode_c997_color_attachments(targets,masks,2,push,38,&words));
+    assert(words==38 && push[38]==0);
+    assert(push[6]==0x20020200 && push[8]==0x100000);
+    assert(push[21]==0x20020210 && push[23]==0x200000);
+    assert(push[20]==0x1111 && push[35]==0x0101 && push[37]==0x82);
+    assert(osvgpu_encode_c997_color_attachments(targets,masks,2,push,37,&words)==OSVGPU_DRAW_INVALID);
+    assert(!words);
+    targets[1].gpu_va=targets[0].gpu_va+4096;
+    assert(osvgpu_encode_c997_color_attachments(targets,masks,2,push,38,&words)==OSVGPU_DRAW_INVALID);
+    assert(!words && push[37]==0x82);
+}
+
+static void test_mrt_draw(void)
+{
+    struct osvgpu_wddm_mrt_draw packet={0};
+    packet.draw=fixture();
+    packet.draw.size=sizeof(packet);
+    packet.draw.operation=OSVGPU_WDDM_COMMAND_MRT_DRAW;
+    packet.target_count=2;
+    packet.additional_targets[0]=4;
+    packet.additional_blend[0]=(struct osvgpu_draw_blend){
+        .enable=1,.write_mask=5,.color_op=1,.color_src=2,.color_dst=1,
+        .alpha_op=1,.alpha_src=2,.alpha_dst=1,
+    };
+    struct osvgpu_draw_allocation alloc[]={
+        {0x100000,4096,0,32,16,128,28},
+        {0x200000,4096,OSVGPU_UMD_RESOURCE_BUFFER,512,1,512,0},
+        {0x300000,4096,OSVGPU_UMD_RESOURCE_BUFFER,512,1,512,0},
+        {0x400000,4096,OSVGPU_UMD_RESOURCE_BUFFER,512,1,512,0},
+        {0x500000,4096,0,32,16,128,87},
+    };
+    uint32_t push[OSVGPU_C997_DRAW_MAX_DWORDS];
+    size_t words;
+    assert(!osvgpu_encode_c997_mrt_draw(&packet,sizeof(packet),alloc,5,
+        push,OSVGPU_C997_DRAW_MAX_DWORDS,&words));
+    unsigned routed=0,equations=0;
+    for(size_t pos=0;pos<words;){
+        uint32_t head=push[pos++];
+        if(head>>29==4)continue;
+        const unsigned method=(head&0x1fff)*4,count=(head>>16)&0x1fff;
+        assert(pos+count<=words);
+        if(method==0x121c && push[pos]==0x82)routed++;
+        if(method==0x1e20 && count==7)equations++;
+        if(method==0x0260)assert(routed==1 && equations==1);
+        pos+=count;
+    }
+    packet.additional_targets[0]=0;
+    assert(osvgpu_encode_c997_mrt_draw(&packet,sizeof(packet),alloc,5,
+        push,OSVGPU_C997_DRAW_MAX_DWORDS,&words)==OSVGPU_DRAW_INVALID && !words);
+    packet.additional_targets[0]=4;
+    alloc[4].gpu_va=alloc[1].gpu_va;
+    assert(osvgpu_encode_c997_mrt_draw(&packet,sizeof(packet),alloc,5,
+        push,OSVGPU_C997_DRAW_MAX_DWORDS,&words)==OSVGPU_DRAW_INVALID && !words);
+}
+
+int main(void)
+{
+    test_target_blend_equation();
+    test_color_attachments();
+    test_mrt_draw();
+    test_backed_draw();
+    test_depth_state();
+    struct osvgpu_draw_allocation a[]={
+        {0x100000,4096,0,32,16,128,28},
+        {0x110000,4096,1,240,1,240,0},
+        {0x120000,4096,1,384,1,384,0},
+        {0x130000,4096,1,96,1,96,0},
+    };
+    struct osvgpu_wddm_draw d=fixture();check(d,a,0,0);
+    d.size--;check(d,a,-1,1);d=fixture();d.flags=0x8000;check(d,a,-1,1);
+    d=fixture();d.topology=10;check(d,a,-2,1);
+    d=fixture();d.count=0;check(d,a,-1,1);
+    d=fixture();d.first=UINT32_MAX;d.count=2;check(d,a,-2,1);
+    d=fixture();d.ps=4;check(d,a,-1,2);
+    d=fixture();d.ps=d.vs;check(d,a,-1,2);
+    d=fixture();d.pitch=256;check(d,a,-1,3);
+    d=fixture();a[0].bytes=4096;a[0].height=64;d.height=64;check(d,a,-1,3);a[0].height=16;
+    d=fixture();d.vs_bytes=113;check(d,a,-1,4);
+    d=fixture();d.ps_gprs=256;check(d,a,-1,4);
+    d=fixture();d.buffers[0].allocation=4;check(d,a,-1,5);
+    d=fixture();d.buffers[31].stride=1;check(d,a,-1,5);
+    d=fixture();d.attributes[1].reg=0;check(d,a,-1,6);
+    d=fixture();d.attributes[1].slot=32;check(d,a,-1,6);
+    d=fixture();d.attributes[0].format=34;check(d,a,-2,6);
+    d=fixture();d.attributes[1].offset=17;check(d,a,-2,6);
+    d=fixture();d.buffers[0].offset=UINT32_MAX;check(d,a,-1,5);
+    d=fixture();d.attributes[0].offset=UINT32_MAX;check(d,a,-2,6);
+    d=fixture();d.buffers[0].allocation=OSVGPU_DRAW_UNBOUND;d.buffers[0].stride=0;check(d,a,-1,6);
+    d=fixture();d.viewport_scale[0]=0x7fc00000;check(d,a,-1,7);
+    d=fixture();d.viewport_scale[1]=0x41000000;check(d,a,-1,7);
+    d=fixture();d.depth_min=0x3f800000;d.depth_max=0;check(d,a,-1,7);
+    d=fixture();d.flags=OSVGPU_DRAW_SCISSOR;
+    d.scissor[2]=32;d.scissor[3]=16;check(d,a,0,0);
+    d.scissor[2]=33;check(d,a,-1,8);d=fixture();d.scissor[2]=1;check(d,a,-1,8);
+    /* SV_VertexID-only shaders need no IA resource. */
+    d=fixture();memset(d.buffers,0,sizeof(d.buffers));memset(d.attributes,0,sizeof(d.attributes));
+    d.buffer_count=d.attribute_count=0;check(d,a,0,0);
+    /* Stride zero reuses one record even at a large first vertex. */
+    d=fixture();d.first=UINT32_MAX;d.count=1;d.buffers[0].stride=0;check(d,a,0,0);
+    /* Base instance is added to the stepped record index. */
+    d=fixture();d.instances=5;d.first_instance=3;
+    for(unsigned i=0;i<2;i++){d.attributes[i].per_instance=1;d.attributes[i].step_rate=2;}
+    a[3].width=a[3].pitch=192;check(d,a,0,0);
+    a[3].width=191;check(d,a,-2,6);
+    a[3].width=192;d.attributes[1].step_rate=3;check(d,a,-1,6);
+    d=fixture();a[3].width=a[3].pitch=96;
+    uint32_t push[OSVGPU_C997_VERTEX_STATE_DWORDS+1];size_t words=999;
+    for(unsigned i=0;i<sizeof(push)/sizeof(push[0]);i++)push[i]=0xdeadbeef;
+    assert(osvgpu_encode_c997_vertex_state(&d,a,4,push,323,&words)==-1);
+    assert(words==0 && push[0]==0xdeadbeef);
+    assert(osvgpu_encode_c997_vertex_state(&d,a,4,push,324,&words)==0);
+    assert(words==324 && push[324]==0xdeadbeef);
+    assert(push[0]==0x20010000 && push[1]==0xc997);
+    /* Independently decode the packet stream, checking methods and state. */
+    unsigned streams=0,sizes=0,attrs=0,instances=0;
+    for(size_t pos=2;pos<words;){
+        uint32_t h=push[pos++],method=(h&0x1fff)*4,count=(h>>16)&0x1fff;
+        assert((h&0xe0000000)==0x20000000 && pos+count<=words);
+        if(method>=0x1c00 && method<0x1e00){
+            assert(count==4);unsigned slot=(method-0x1c00)/16;streams++;
+            assert(push[pos]==(slot==0?0x1020u:0));
+            assert(push[pos+1]==0 && push[pos+2]==(slot==0?0x130000u:0));
+            assert(push[pos+3]==0);
+        }else if(method>=0x600 && method<0x700){
+            assert(count==2);sizes++;assert(push[pos]==0);
+            assert(push[pos+1]==(method==0x600?96u:0));
+        }else if(method==0x1880){
+            assert(count==32);instances++;for(unsigned i=0;i<32;i++)assert(push[pos+i]==0);
+        }else{
+            assert(method==0x1160 && count==32);attrs++;
+            assert(push[pos]==0x38200000 && push[pos+1]==0x38200800);
+            for(unsigned i=2;i<32;i++)assert(push[pos+i]==0x38200040);
+        }
+        pos+=count;
+    }
+    assert(streams==32 && sizes==32 && attrs==1 && instances==1);
+    /* A single instance reads only record zero, even with a nonunit divisor
+     * and a vertex range that would overrun this instance buffer. */
+    d=fixture();
+    d.buffers[0].offset=32;
+    for(unsigned i=0;i<2;i++){
+        d.attributes[i].per_instance=1;
+        d.attributes[i].step_rate=3;
+    }
+    d.first_instance=2;
+    a[3].width=a[3].pitch=128;
+    check(d,a,0,0);
+    assert(osvgpu_encode_c997_vertex_state(&d,a,4,push,324,&words)==0);
+    instances=0;
+    for(size_t pos=2;pos<words;){
+        uint32_t h=push[pos++],method=(h&0x1fff)*4,count=(h>>16)&0x1fff;
+        if(method==0x1c00){
+            assert(count==4 && push[pos+2]==0x130060u && push[pos+3]==3);
+        }else if(method==0x600){
+            assert(count==2 && push[pos]==0 && push[pos+1]==32);
+        }else if(method==0x1880){
+            assert(count==32 && push[pos]==1);
+            for(unsigned i=1;i<32;i++)assert(push[pos+i]==0);
+            instances++;
+        }
+        pos+=count;
+    }
+    assert(instances==1);
+    a[3].width=a[3].pitch=127;
+    check(d,a,-2,6);
+    /* Captured DWM layout: float2 position + signed-short2, stride12.
+     * Test the exact end boundary and a one-byte truncation independently. */
+    d=fixture();d.count=24;d.buffers[0].stride=12;
+    d.attributes[0]=(struct osvgpu_draw_attribute){0,0,0,16,0,0};
+    d.attributes[1]=(struct osvgpu_draw_attribute){1,0,8,38,0,0};
+    a[3].width=a[3].pitch=288;
+    assert(osvgpu_vertex_format_bytes(38)==4);check(d,a,0,0);
+    assert(osvgpu_encode_c997_vertex_state(&d,a,4,push,324,&words)==0);
+    unsigned signed_attributes=0;
+    for(size_t pos=0;pos<words;){
+        uint32_t h=push[pos++],method=(h&0x1fff)*4,count=(h>>16)&0x1fff;
+        assert(pos+count<=words);
+        if(method==0x1160){
+            assert(count==32 && push[pos]==((4u<<21)|(7u<<27)));
+            assert(push[pos+1]==((15u<<21)|(3u<<27)|(8u<<7)));
+            signed_attributes++;
+        }
+        pos+=count;
+    }
+    assert(signed_attributes==1);
+    a[3].width=287;check(d,a,-2,6);
+    a[3].width=288;d.buffers[0].offset=12;check(d,a,-2,6);
+    a[3].width=a[3].pitch=300;check(d,a,0,0);
+    d=fixture();a[3].width=a[3].pitch=96;
+
+    d.attributes[0].offset=0x4000;d.buffers[0].stride=0;
+    a[3].width=a[3].pitch=32768;a[3].bytes=32768;
+    push[0]=0xdeadbeef;
+    assert(osvgpu_encode_c997_vertex_state(&d,a,4,push,324,&words)==-2);
+    assert(words==0 && push[0]==0xdeadbeef);
+    d=fixture();d.instances=2;d.first_instance=UINT32_MAX;d.buffers[0].stride=0;
+    assert(osvgpu_encode_c997_vertex_state(&d,a,4,push,324,&words)==-2);
+    d=fixture();
+    uint32_t vp[OSVGPU_C997_VIEWPORT_STATE_DWORDS+1];
+    for(unsigned i=0;i<101;i++)vp[i]=0xdeadbeef;
+    assert(osvgpu_encode_c997_viewport_state(&d,a,4,vp,99,&words)==-1);
+    assert(words==0 && vp[0]==0xdeadbeef);
+    assert(osvgpu_encode_c997_viewport_state(&d,a,4,vp,100,&words)==0);
+    assert(words==100 && vp[100]==0xdeadbeef);
+    unsigned scissors=0,transforms=0,clips=0;
+    for(size_t pos=2;pos<words;){
+        uint32_t h=vp[pos++],method=(h&0x1fff)*4,count=(h>>16)&0x1fff;
+        assert((h&0xe0000000)==0x20000000 && pos+count<=words);
+        if(method==0xa00){
+            transforms++;assert(count==8);
+            for(unsigned i=0;i<3;i++){
+                assert(vp[pos+i]==d.viewport_scale[i]);
+                assert(vp[pos+3+i]==d.viewport_offset[i]);
+            }
+            assert(vp[pos+6]==0x6420 && vp[pos+7]==0);
+        }else if(method==0xc00){
+            clips++;assert(count==4);
+            assert(vp[pos]==(32u<<16) && vp[pos+1]==(16u<<16));
+            assert(vp[pos+2]==0 && vp[pos+3]==0x3f800000);
+        }else if(method>=0xe00 && method<0xf00){
+            scissors++;assert(count==3);
+            assert(vp[pos]==(method==0xe00));
+            assert(vp[pos+1]==(method==0xe00?32u<<16:0));
+            assert(vp[pos+2]==(method==0xe00?16u<<16:0));
+        }else if(method==0x193c){assert(count==1 && vp[pos]==0x181d);}
+        pos+=count;
+    }
+    assert(scissors==16 && transforms==1 && clips==1);
+    d.flags=OSVGPU_DRAW_SCISSOR;d.scissor[0]=2;d.scissor[1]=3;
+    d.scissor[2]=21;d.scissor[3]=12;
+    assert(osvgpu_encode_c997_viewport_state(&d,a,4,vp,100,&words)==0);
+    assert(vp[17]==1 && vp[18]==(2u|(21u<<16)) && vp[19]==(3u|(12u<<16)));
+    d.scissor[2]=33;vp[0]=0xdeadbeef;
+    assert(osvgpu_encode_c997_viewport_state(&d,a,4,vp,100,&words)==-1);
+    assert(words==0 && vp[0]==0xdeadbeef);
+    d=fixture();uint32_t rt[40];
+    for(unsigned i=0;i<40;i++)rt[i]=0xdeadbeef;
+    assert(osvgpu_encode_c997_target_state(&d,a,4,rt,38,&words)==-1);
+    assert(words==0 && rt[0]==0xdeadbeef);
+    assert(osvgpu_encode_c997_target_state(&d,a,4,rt,39,&words)==0);
+    assert(words==39 && rt[39]==0xdeadbeef);
+    assert(rt[3]==0 && rt[4]==0x100000);
+    assert(rt[6]==128 && rt[7]==16 && rt[9]==0xd5 && rt[10]==0x1000);
+    assert(rt[12]==1 && rt[13]==0 && rt[14]==0);
+    /* BGRA selection comes from validated allocation metadata. */
+    d.format=a[0].format=87;
+    assert(osvgpu_encode_c997_target_state(&d,a,4,rt,39,&words)==0);
+    assert(rt[9]==0xcf);
+    d.target=4;rt[0]=0xdeadbeef;
+    assert(osvgpu_encode_c997_target_state(&d,a,4,rt,39,&words)==-1);
+    assert(words==0 && rt[0]==0xdeadbeef);
+    d=fixture();a[0].format=28;d.first=1;d.count=2;
+    uint32_t draw[OSVGPU_C997_DRAW_MAX_DWORDS+1];
+    for(unsigned i=0;i<sizeof(draw)/sizeof(draw[0]);i++)draw[i]=0xdeadbeef;
+    assert(osvgpu_encode_c997_draw(&d,a,4,draw,767,&words)==-1);
+    assert(words==0 && draw[0]==0xdeadbeef);
+    assert(osvgpu_encode_c997_draw(&d,a,4,draw,768,&words)==0);
+    assert(words==606 && draw[words]==0xdeadbeef);
+    unsigned vs_bind=0,ps_bind=0,draw_control=0,draw_issue=0,sph=0;
+    for(size_t pos=0;pos<words;){
+        uint32_t h=draw[pos++],method=(h&0x1fff)*4,count=(h>>16)&0x1fff;
+        if(immediate_binding(h))continue;
+        assert((h&0xe0000000)==0x20000000 && pos+count<=words);
+        if(method==0x1118){assert(count==1 && draw[pos]==0);}
+        if(method==0x1360){assert(count==1 && draw[pos]==0);}
+        if(method==0x2040){assert(count==1 && draw[pos]==0x11);vs_bind++;}
+        if(method==0x2140){assert(count==1 && draw[pos]==0x51);ps_bind++;}
+        if(method==0x2054){assert(count==3 && draw[pos]==0 && draw[pos+1]==a[1].gpu_va);}
+        if(method==0x2154){assert(count==3 && draw[pos]==0 && draw[pos+1]==a[2].gpu_va);}
+        if(method==0x16a8){assert(count==1 && draw[pos]==0x30003);sph++;}
+        if(method==0x260){assert(count==2 && draw[pos]==0x204 && draw[pos+1]==1);draw_control++;}
+        if(method==0x270){
+            assert(count==2 && draw[pos]==1 && draw[pos+1]==2);
+            assert(pos+count==words);draw_issue++;
+        }
+        pos+=count;
+    }
+    assert(vs_bind==1 && ps_bind==1 && draw_control==1 && draw_issue==1 && sph==1);
+    static const uint32_t native_topology[]={0,0,1,3,4,5};
+    for(unsigned t=1;t<=5;t++){
+        d.topology=t;
+        assert(osvgpu_encode_c997_draw(&d,a,4,draw,768,&words)==0);
+        assert(draw[words-5]==(0x200u|native_topology[t]));
+        unsigned point_state=0;
+        for(size_t pos=0;pos<words;){
+            const uint32_t h=draw[pos++],method=(h&0x1fff)*4;
+            const uint32_t value=(h>>16)&0x1fff;
+            if((h>>29)==4){
+                if(method==0x1910 && value==0)point_state|=1;
+                if(method==0x1520 && value==1)point_state|=2;
+                if(method==0x1604 && value==0)point_state|=4;
+                continue;
+            }
+            assert(pos+value<=words);
+            if(method==0x1518 && value==1 && draw[pos]==0x3f800000)point_state|=8;
+            if(method==0x1418)
+                assert(value==1 && draw[pos]==(uint32_t)(t==2 || t==3));
+            pos+=value;
+        }
+        assert(point_state==(t==1?15u:0u));
+    }
+    struct osvgpu_draw_allocation depth_only_alloc[4];
+    memcpy(depth_only_alloc,a,sizeof(depth_only_alloc));
+    depth_only_alloc[0]=(struct osvgpu_draw_allocation){
+        0x100000,4096,OSVGPU_UMD_RESOURCE_DEPTH,32,16,128,OSVGPU_DXGI_FORMAT_D32_FLOAT};
+    d=fixture();
+    d.flags=OSVGPU_DRAW_DEPTH_ONLY;
+    d.ps=OSVGPU_DRAW_UNBOUND;
+    d.ps_bytes=d.ps_gprs=0;
+    d.depth_control=1|(2u<<OSVGPU_DRAW_DEPTH_COMPARE_SHIFT)|OSVGPU_DRAW_DEPTH_WRITE;
+    d.format=OSVGPU_DXGI_FORMAT_D32_FLOAT;
+    memset(&d.blend,0,sizeof(d.blend));
+    assert(!osvgpu_encode_c997_draw(&d,depth_only_alloc,4,draw,768,&words));
+    unsigned depth_only_methods=0;
+    for(size_t pos=0;pos<words;){
+        const uint32_t header=draw[pos++],method=(header&0x1fff)*4;
+        if((header>>29)==4)continue;
+        const uint32_t count=(header>>16)&0x1fff;
+        assert(pos+count<=words && method!=0x0800);
+        if(method==0x121c && count==1 && draw[pos]==0)depth_only_methods|=1;
+        if(method==0x1a00 && count==1 && draw[pos]==0)depth_only_methods|=2;
+        if(method==0x2140 && count==1 && draw[pos]==0x50)depth_only_methods|=4;
+        if(method==0x0fe0 && count==5)depth_only_methods|=8;
+        pos+=count;
+    }
+    assert(depth_only_methods==15);
+    assert(osvgpu_draw_writes_depth(&d));
+    d.depth_control&=~OSVGPU_DRAW_DEPTH_WRITE;
+    assert(!osvgpu_draw_writes_depth(&d));
+    assert(!osvgpu_draw_validate(&d,depth_only_alloc,4,NULL));
+    d.depth_control|=OSVGPU_DRAW_STENCIL_ENABLE;
+    assert(!osvgpu_draw_writes_depth(&d));
+    d.stencil.write_mask=0xff;
+    assert(osvgpu_draw_writes_depth(&d));
+    memset(&d.stencil,0,sizeof(d.stencil));
+    d.depth_control=0;
+    assert(osvgpu_draw_validate(&d,depth_only_alloc,4,NULL)==OSVGPU_DRAW_INVALID);
+    for(uint32_t flags=0;flags<=OSVGPU_DRAW_FLAGS_MASK;flags++){
+        if(flags&~OSVGPU_DRAW_FLAGS_MASK)continue;
+        d=fixture();d.flags=flags;
+        if(flags&OSVGPU_DRAW_SCISSOR){d.scissor[2]=32;d.scissor[3]=16;}
+        draw[0]=0xdeadbeef;
+        int result=osvgpu_encode_c997_draw(&d,a,4,draw,768,&words);
+        if((flags&12)==12 || (flags&(OSVGPU_DRAW_SMOOTH_LINE|OSVGPU_DRAW_DEPTH_ONLY))){assert(result==-1 && words==0 && draw[0]==0xdeadbeef);continue;}
+        assert(result==0 && words==606);
+        unsigned raster_methods=0,fill_methods=0,line_methods=0,edge_methods=0;
+        for(size_t pos=0;pos<words;){
+            uint32_t h=draw[pos++],method=(h&0x1fff)*4,count=(h>>16)&0x1fff;
+        if(immediate_binding(h))continue;
+            assert(pos+count<=words);
+            if(method==0x193c){
+                assert(count==1 && draw[pos]==((flags&OSVGPU_DRAW_NO_DEPTH_CLIP)?0x1101a:0x181d));
+            }
+            if(method==0x1918){
+                assert(count==3 && draw[pos]==((flags&12)?1u:0u));
+                assert(draw[pos+1]==((flags&2)?0x901u:0x900u));
+                assert(draw[pos+2]==((flags&4)?0x404u:0x405u));raster_methods++;
+            }
+            if(method==0x15e4){assert(count==1 && draw[pos]==1);edge_methods++;}
+            if(method==0x020c){assert(count==1 && draw[pos]==1);line_methods++;}
+            if(method==0x13b0 || method==0x13b4){
+                assert(count==1 && draw[pos]==0x3f800000);line_methods++;
+            }
+            if(method==0x1418 || method==0x1570 || method==0x166c){
+                assert(count==1 && draw[pos]==0);line_methods++;
+            }
+            if(method==0xdac){
+                uint32_t fill=(flags&16)?0x1b01u:0x1b02u;
+                assert(count==2 && draw[pos]==fill && draw[pos+1]==fill);fill_methods++;
+            }
+            pos+=count;
+        }
+        assert(raster_methods==1 && fill_methods==1 && line_methods==6 && edge_methods==1);
+    }
+    d=fixture();
+    d.instances=2;d.first_instance=UINT32_MAX;d.buffers[0].stride=0;draw[0]=0xdeadbeef;
+    assert(osvgpu_encode_c997_draw(&d,a,4,draw,768,&words)==-2);
+    assert(words==0 && draw[0]==0xdeadbeef);
+    /* The desktop issues 35 instances. Verify a single hardware iteration
+     * command, so the push buffer does not grow with the instance count. */
+    d=fixture();
+    assert(osvgpu_encode_c997_draw(&d,a,4,draw,768,&words)==0);
+    size_t single_words=words;
+    d.instances=35;
+    assert(osvgpu_encode_c997_draw(&d,a,4,draw,768,&words)==0);
+    assert(words==single_words);
+    unsigned controls=0;
+    for(size_t pos=0;pos<words;){
+        uint32_t h=draw[pos++],method=(h&0x1fff)*4;
+        if((h>>29)==4)continue;
+        uint32_t count=(h>>16)&0x1fff;
+        if(method==0x0260){
+            assert(count==2 && (draw[pos]&(1u<<9)) && draw[pos+1]==35);
+            controls++;
+        }
+        pos+=count;
+    }
+    assert(controls==1);
+    struct osvgpu_draw_allocation cb_alloc[]={
+        {0x100000,4096,0,32,16,128,28},
+        {0x110000,4096,1,240,1,240,0},
+        {0x120000,4096,1,384,1,384,0},
+        {0x130000,4096,1,96,1,96,0},
+        {0x1200140000ull,4096,1,48,1,48,0},
+    };
+    uint32_t reason=999;d=fixture();d.cb_mask[0]=8;d.cb_mask[1]=1;
+    d.cbufs[0][3]=(struct osvgpu_draw_cbuf){4,0,256};
+    d.cbufs[1][0]=(struct osvgpu_draw_cbuf){4,0,256};
+    assert(osvgpu_draw_validate(&d,cb_alloc,5,&reason)==0 && reason==0);
+    assert(osvgpu_encode_c997_draw(&d,cb_alloc,5,draw,768,&words)==0 && words==614);
+    unsigned selectors=0,vs_slots=0,ps_slots=0;
+    for(size_t pos=0;pos<words;){
+        uint32_t h=draw[pos++],method=(h&0xfff)*4,count=(h>>16)&0x1fff;
+        if(immediate_binding(h)) {
+            if(method==0x2410){
+                assert(vs_slots<14 && count==((vs_slots<<4)|(vs_slots==3)));vs_slots++;
+            }else{
+                assert(ps_slots<14 && count==((ps_slots<<4)|(ps_slots==0)));ps_slots++;
+            }
+            continue;
+        }
+        assert((h>>29)==1 && pos+count<=words);
+        if(method==0x2380){
+            assert(count==3 && draw[pos]==256 && draw[pos+1]==0x12 && draw[pos+2]==0x140000);
+            selectors++;
+        }
+        pos+=count;
+    }
+    assert(selectors==2 && vs_slots==14 && ps_slots==14);
+    cb_alloc[4].width=cb_alloc[4].pitch=50;
+    assert(osvgpu_draw_validate(&d,cb_alloc,5,&reason)==-1 && reason==9);
+    cb_alloc[4].width=cb_alloc[4].pitch=48;
+    d.cbufs[0][3].bytes=48;draw[0]=0xdeadbeef;
+    assert(osvgpu_encode_c997_draw(&d,cb_alloc,5,draw,768,&words)==-1);
+    assert(words==0 && draw[0]==0xdeadbeef);
+    d.cbufs[0][3].bytes=512;
+    assert(osvgpu_draw_validate(&d,cb_alloc,5,&reason)==-1 && reason==9);
+    d.cbufs[0][3].bytes=256;d.cbufs[0][3].allocation=5;
+    assert(osvgpu_draw_validate(&d,cb_alloc,5,&reason)==-1 && reason==9);
+    d.cbufs[0][3].allocation=4;d.cbufs[0][3].offset=16;
+    assert(osvgpu_draw_validate(&d,cb_alloc,5,&reason)==-1 && reason==9);
+    d.cbufs[0][3].offset=0;d.cb_mask[0]|=1u<<14;
+    assert(osvgpu_draw_validate(&d,cb_alloc,5,&reason)==-1 && reason==9);
+    d.cb_mask[0]=0;
+    assert(osvgpu_draw_validate(&d,cb_alloc,5,&reason)==-1 && reason==9); /* unused nonzero slot */
+    d=fixture();
+    for(unsigned stage=0;stage<2;stage++){
+        d.cb_mask[stage]=0x3fff;
+        for(unsigned slot=0;slot<14;slot++)d.cbufs[stage][slot]=(struct osvgpu_draw_cbuf){4,0,256};
+    }
+    assert(osvgpu_encode_c997_draw(&d,cb_alloc,5,draw,768,&words)==0 && words==718);
+    struct osvgpu_draw_allocation texture_alloc[6];
+    memcpy(texture_alloc,cb_alloc,sizeof(cb_alloc));
+    texture_alloc[5]=(struct osvgpu_draw_allocation){0x900000,4096,0,32,16,128,28};
+    struct osvgpu_draw_textures textures={0};
+    textures.srv_mask[1][0]=8;textures.allocations[1][3]=5;
+    textures.sampler_mask[1]=32;
+    textures.samplers[1][5]=(struct osvgpu_texture_sampler){1,1,3,3,3,0,0,0,0};
+    for(unsigned i=0;i<769;i++)draw[i]=0xdeadbeef;
+    assert(osvgpu_encode_c997_textured_draw(&d,&textures,texture_alloc,6,
+        0xa00000,draw,768,&words)==0 && words==732 && draw[732]==0xdeadbeef);
+    unsigned pools_seen=0,invalidations=0,issues=0;
+    for(size_t pos=0;pos<words;){
+        uint32_t header=draw[pos++],method=(header&0x1fff)*4,n=(header>>16)&0x1fff;
+        if(immediate_binding(header))continue;
+        assert((header&0xe0000000)==0x20000000 && pos+n<=words);
+        if(method==0x155c){assert(n==3 && draw[pos+1]==0xa02000 && draw[pos+2]==31);pools_seen++;}
+        if(method==0x1574){assert(n==3 && draw[pos+1]==0xa00000 && draw[pos+2]==255);pools_seen++;}
+        if(method==0x1330 || method==0x1334)invalidations++;
+        if(method==0x0270){assert(pools_seen==2 && invalidations==2);issues++;}
+        pos+=n;
+    }
+    assert(issues==1);
+    uint32_t saved_draw[769];memcpy(saved_draw,draw,sizeof(draw));
+    assert(osvgpu_encode_c997_textured_draw(&d,&textures,texture_alloc,6,
+        0xa00000,draw,767,&words)==-1 && words==0);
+    assert(!memcmp(saved_draw,draw,sizeof(draw)));
+    struct osvgpu_wddm_textured_draw packet={d,textures};
+    packet.draw.size=sizeof(packet);packet.draw.operation=OSVGPU_WDDM_COMMAND_TEXTURED_DRAW;
+    assert(!osvgpu_textured_draw_validate(&packet,sizeof(packet),texture_alloc,6,&reason));
+    struct osvgpu_texture_pools prepared_pools;
+    assert(!osvgpu_textured_draw_prepare(&packet,sizeof(packet),texture_alloc,6,
+        0xa00000,&prepared_pools,draw,768,&words,&reason) && words==732);
+    assert(prepared_pools.textures[131][1]==0x900000);
+    struct osvgpu_texture_pools old_pools=prepared_pools;
+    memcpy(saved_draw,draw,sizeof(draw));
+    assert(osvgpu_textured_draw_prepare(&packet,sizeof(packet)-1,texture_alloc,6,
+        0xa00000,&prepared_pools,draw,768,&words,&reason)==-1 && words==0);
+    assert(!memcmp(&old_pools,&prepared_pools,sizeof(old_pools)) && !memcmp(saved_draw,draw,sizeof(draw)));
+
+    assert(osvgpu_textured_draw_validate(&packet,sizeof(packet)-1,texture_alloc,6,&reason)==-1 && reason==1);
+    packet.draw.operation=OSVGPU_WDDM_COMMAND_DRAW;
+    assert(osvgpu_textured_draw_validate(&packet,sizeof(packet),texture_alloc,6,&reason)==-1 && reason==1);
+    packet.draw.operation=OSVGPU_WDDM_COMMAND_TEXTURED_DRAW;packet.textures.allocations[1][3]=0;
+    assert(osvgpu_textured_draw_validate(&packet,sizeof(packet),texture_alloc,6,&reason)==-1 && reason==11);
+    textures.allocations[1][3]=0;
+    assert(osvgpu_encode_c997_textured_draw(&d,&textures,texture_alloc,6,
+        0xa00000,draw,768,&words)==-1 && words==0);
+    assert(!memcmp(saved_draw,draw,sizeof(draw)));
+
+    /* Maximal CB+texture indexed stream must fit before the semaphore. */
+    textures.allocations[1][3]=5;
+    struct osvgpu_wddm_indexed_draw indexed={d,textures,3,4,57,-3};
+    indexed.draw.size=sizeof(indexed);indexed.draw.operation=OSVGPU_WDDM_COMMAND_INDEXED_DRAW;
+    indexed.draw.first=2;indexed.draw.count=3;
+    for(unsigned format=0;format<2;format++)for(unsigned strip=0;strip<2;strip++){
+        indexed.index_format=format?42:57;indexed.draw.topology=strip?5:4;
+        indexed.base_vertex=format?4:-3;
+        draw[768]=0xdeadbeef;
+        assert(!osvgpu_indexed_draw_prepare(&indexed,sizeof(indexed),texture_alloc,6,
+            0xa00000,&prepared_pools,draw,768,&words,&reason));
+        assert(words==740 && draw[768]==0xdeadbeef);
+        unsigned seen=0;
+        for(size_t pos=0;pos<words;){
+            uint32_t h=draw[pos++],method=(h&0x1fff)*4,n=(h>>16)&0x1fff;
+        if(immediate_binding(h))continue;
+            assert(pos+n<=words);
+            if(method==0x17c8){assert(n==2 && draw[pos]==0 && draw[pos+1]==0x130004);seen|=1;}
+            if(method==0x0238){assert(n==2 && draw[pos]==0 && draw[pos+1]==92);seen|=2;}
+            if(method==0x17d8){assert(n==1 && draw[pos]==(format?2u:1u));seen|=4;}
+            if(method==0x1434){assert(n==2 && draw[pos]==(uint32_t)indexed.base_vertex && draw[pos+1]==0);seen|=8;}
+            if(method==0x1118){assert(n==1 && draw[pos]==0);seen|=16;}
+            if(method==0x1644){assert(n==2 && draw[pos]==strip && draw[pos+1]==(format?UINT32_MAX:0xffff));seen|=32;}
+            if(method==0x0268){assert(n==2 && draw[pos]==2 && draw[pos+1]==3 && pos+n==words);seen|=64;}
+            assert(method!=0x0270);pos+=n;
+        }
+        assert(seen==127);
+    }
+    memcpy(saved_draw,draw,sizeof(draw));old_pools=prepared_pools;
+    assert(osvgpu_indexed_draw_prepare(&indexed,sizeof(indexed),texture_alloc,6,
+        0xa00000,&prepared_pools,draw,767,&words,&reason)==-1 && words==0);
+    assert(!memcmp(saved_draw,draw,sizeof(draw)) && !memcmp(&old_pools,&prepared_pools,sizeof(old_pools)));
+    indexed.index_offset=3;
+    assert(osvgpu_indexed_draw_validate(&indexed,sizeof(indexed),texture_alloc,6,&reason)==-1 && reason==12);
+    indexed.index_offset=4;indexed.draw.first=UINT32_MAX;
+    assert(osvgpu_indexed_draw_validate(&indexed,sizeof(indexed),texture_alloc,6,&reason)==-1 && reason==12);
+    indexed.draw.first=2;indexed.index_format=28;
+    assert(osvgpu_indexed_draw_validate(&indexed,sizeof(indexed),texture_alloc,6,&reason)==-1);
+    indexed.index_format=42;indexed.index_allocation=6;
+    assert(osvgpu_indexed_draw_validate(&indexed,sizeof(indexed),texture_alloc,6,&reason)==-1);
+    indexed.index_allocation=3;
+    assert(osvgpu_indexed_draw_prepare(&indexed,sizeof(indexed)-1,texture_alloc,6,
+        0xa00000,&prepared_pools,draw,768,&words,&reason)==-1 && words==0);
+    assert(!memcmp(saved_draw,draw,sizeof(draw)));
+    assert(!osvgpu_encode_c997_draw(&d,texture_alloc,6,draw,768,&words));
+    unsigned reset=0;
+    for(size_t pos=0;pos<words;){
+        uint32_t h=draw[pos++],method=(h&0x1fff)*4,n=(h>>16)&0x1fff;
+        if(immediate_binding(h))continue;
+        if(method==0x1644 || method==0x1434){assert(n==2 && draw[pos]==0 && draw[pos+1]==0);reset++;}
+        pos+=n;
+    }
+    assert(reset==2);
+
+    /* Full 64KiB CB and aligned subrange fit; overflow/oversize do not. */
+    cb_alloc[4].width=cb_alloc[4].pitch=65536;cb_alloc[4].bytes=65536;
+    for(unsigned stage=0;stage<2;stage++)for(unsigned slot=0;slot<14;slot++)
+        d.cbufs[stage][slot].bytes=65536;
+    assert(osvgpu_draw_validate(&d,cb_alloc,5,&reason)==0);
+    d.cbufs[0][0].offset=256;d.cbufs[0][0].bytes=65280;
+    assert(osvgpu_draw_validate(&d,cb_alloc,5,&reason)==0);
+    d.cbufs[0][0].bytes=65536;
+    assert(osvgpu_draw_validate(&d,cb_alloc,5,&reason)==-1 && reason==9);
+    assert(osvgpu_draw_validate(NULL,a,4,NULL)==OSVGPU_DRAW_INVALID);
+    /* Full28-CB indexed+texture stream, now including all blend state. */
+    indexed.draw.blend=(struct osvgpu_draw_blend){1,10,1,2,6,1,20,21,{0x3f000000,0x3f800000,0x3e800000,0}};
+    indexed.draw.topology=4;indexed.index_format=57;indexed.base_vertex=0;
+    indexed.index_allocation=3;indexed.index_offset=4;indexed.draw.first=2;indexed.draw.count=3;
+    indexed.textures.allocations[1][3]=5;
+    for(unsigned i=0;i<769;i++)draw[i]=0xdeadbeef;
+    assert(!osvgpu_indexed_draw_prepare(&indexed,sizeof(indexed),texture_alloc,6,
+        0xa00000,&prepared_pools,draw,768,&words,&reason));
+    assert(words==755 && draw[755]==0xdeadbeef && draw[768]==0xdeadbeef);
+    unsigned blend_seen=0,bindings=0;
+    for(size_t pos=0;pos<words;){
+        uint32_t h=draw[pos++],method=(h&0xfff)*4,n=(h>>16)&0x1fff;
+        if(immediate_binding(h)){++bindings;continue;}
+        assert((h>>29)==1 && pos+n<=words);
+        if(method==0x1a00){assert(n==1 && draw[pos]==0x1010);blend_seen|=1;}
+        if(method==0x1360){assert(n==1 && draw[pos]==1);blend_seen|=2;}
+        if(method==0x12e4){assert(n==1 && draw[pos]==1);blend_seen|=4;}
+        if(method==0x131c){assert(n==4 && !memcmp(draw+pos,indexed.draw.blend.constant,16));blend_seen|=8;}
+        if(method==0x1e00){const uint32_t expected[]={1,1,2,6,1,0xc003,0xc004};assert(n==7 && !memcmp(draw+pos,expected,sizeof(expected)));blend_seen|=16;}
+        pos+=n;
+    }
+    assert(blend_seen==31 && bindings==28);
+    struct osvgpu_draw_allocation depth_alloc[7];
+    memcpy(depth_alloc,texture_alloc,sizeof(texture_alloc));
+    depth_alloc[6]=(struct osvgpu_draw_allocation){
+        0xb00000,4096,OSVGPU_UMD_RESOURCE_DEPTH,32,16,128,OSVGPU_DXGI_FORMAT_D32_FLOAT};
+    indexed.draw.depth_control=7|(2u<<OSVGPU_DRAW_DEPTH_COMPARE_SHIFT)|OSVGPU_DRAW_DEPTH_WRITE;
+    draw[768]=0xdeadbeef;
+    assert(osvgpu_indexed_draw_prepare(&indexed,sizeof(indexed),depth_alloc,7,
+        0xa00000,&prepared_pools,draw,768,&words,&reason)==OSVGPU_DRAW_UNSUPPORTED);
+    assert(reason==13 && !words && draw[768]==0xdeadbeef);
+    depth_alloc[0].flags=OSVGPU_UMD_RESOURCE_TILED_MIPS|(1u<<OSVGPU_UMD_RESOURCE_MIP_SHIFT);
+    assert(!osvgpu_indexed_draw_prepare(&indexed,sizeof(indexed),depth_alloc,7,
+        0xa00000,&prepared_pools,draw,768,&words,&reason));
+    assert(words<=768 && draw[768]==0xdeadbeef);
+    unsigned tiled_methods=0;
+    for(size_t pos=0;pos<words;){
+        uint32_t header=draw[pos++],method=(header&0x1fff)*4;
+        if((header>>29)==4)continue;
+        uint32_t count=(header>>16)&0x1fff;
+        assert(pos+count<=words);
+        if(method==0x0808){assert(count==2 && draw[pos]==32);tiled_methods|=1;}
+        if(method==0x0810){assert(count==2 && draw[pos+1]==0);tiled_methods|=2;}
+        if(method==0x0818){assert(count==3 && draw[pos+1]==512);tiled_methods|=4;}
+        pos+=count;
+    }
+    assert(tiled_methods==7);
+    depth_alloc[6].format=OSVGPU_DXGI_FORMAT_D24_UNORM_S8_UINT;
+    indexed.draw.depth_control|=OSVGPU_DRAW_STENCIL_ENABLE;
+    indexed.draw.stencil=(struct osvgpu_stencil_state){{1,2,3,4},{5,6,7,8},0x87,0xb4,0x52,0};
+    assert(!osvgpu_indexed_draw_prepare(&indexed,sizeof(indexed),depth_alloc,7,
+        0xa00000,&prepared_pools,draw,768,&words,&reason));
+    assert(words<=768 && draw[768]==0xdeadbeef);
+    indexed.draw.depth_bias=0x40000000; /* 2 depth units */
+    indexed.draw.slope_scaled_depth_bias=0x3f800000;
+    indexed.draw.depth_bias_clamp=0xbd800000;
+    assert(!osvgpu_indexed_draw_prepare(&indexed,sizeof(indexed),depth_alloc,7,
+        0xa00000,&prepared_pools,draw,768,&words,&reason));
+    assert(words<=768 && draw[768]==0xdeadbeef);
+    unsigned bias_seen=0;
+    for(size_t pos=0;pos<words;){
+        const uint32_t header=draw[pos++],method=(header&0x1fff)*4;
+        if((header>>29)==4){
+            if(method==0x1110 && ((header>>16)&0x1fff)==1)bias_seen|=1;
+            if(method==0x0dc4 && ((header>>16)&0x1fff)==1)bias_seen|=2;
+            if(method==0x0dc8 && ((header>>16)&0x1fff)==1)bias_seen|=4;
+            continue;
+        }
+        const uint32_t count=(header>>16)&0x1fff;
+        assert(pos+count<=words);
+        if(method==0x156c && count==1 && draw[pos]==0x3f800000)bias_seen|=8;
+        if(method==0x15bc && count==1 && draw[pos]==0x40000000)bias_seen|=16;
+        if(method==0x187c && count==1 && draw[pos]==0xbd800000)bias_seen|=32;
+        pos+=count;
+    }
+    assert(bias_seen==63);
+    indexed.draw.depth_bias_clamp=0x7f800000;
+    assert(osvgpu_indexed_draw_prepare(&indexed,sizeof(indexed),depth_alloc,7,
+        0xa00000,&prepared_pools,draw,768,&words,&reason)==OSVGPU_DRAW_INVALID);
+    indexed.draw.depth_bias=0;
+    indexed.draw.slope_scaled_depth_bias=0;
+    indexed.draw.depth_bias_clamp=0;
+    indexed.draw.depth_control=7|OSVGPU_DRAW_STENCIL_ENABLE;
+    assert(!osvgpu_indexed_draw_prepare(&indexed,sizeof(indexed),depth_alloc,7,
+        0xa00000,&prepared_pools,draw,768,&words,&reason));
+    assert(words<=768 && draw[768]==0xdeadbeef);
+    indexed.draw.stencil.reserved=1;
+    assert(osvgpu_indexed_draw_prepare(&indexed,sizeof(indexed),depth_alloc,7,
+        0xa00000,&prepared_pools,draw,768,&words,&reason)==-1 && reason==13 && !words);
+    memset(&indexed.draw.stencil,0,sizeof(indexed.draw.stencil));
+    indexed.draw.depth_control=7|(2u<<OSVGPU_DRAW_DEPTH_COMPARE_SHIFT)|OSVGPU_DRAW_DEPTH_WRITE;
+    depth_alloc[6].bytes--;
+    assert(osvgpu_indexed_draw_prepare(&indexed,sizeof(indexed),depth_alloc,7,
+        0xa00000,&prepared_pools,draw,768,&words,&reason)==-1 && reason==13 && !words);
+    indexed.draw.depth_control=0;
+    struct osvgpu_draw_blend blend=indexed.draw.blend;
+    for(unsigned factor=0;factor<24;factor++) {
+        blend.color_src=factor;
+        assert(osvgpu_blend_valid(&blend)==((factor>=1 && factor<=11)||factor==14||factor==15||factor==20||factor==21));
+    }
+    blend=indexed.draw.blend;
+    for(unsigned op=0;op<7;op++){blend.alpha_op=op;assert(osvgpu_blend_valid(&blend)==(op>=1 && op<=5));}
+    blend=indexed.draw.blend;blend.constant[0]=0x7fc00000;assert(!osvgpu_blend_valid(&blend));
+    blend=indexed.draw.blend;blend.write_mask=16;assert(!osvgpu_blend_valid(&blend));
+    indexed.draw.blend=blend;
+    memcpy(saved_draw,draw,sizeof(draw));
+    assert(osvgpu_indexed_draw_prepare(&indexed,sizeof(indexed),texture_alloc,6,
+        0xa00000,&prepared_pools,draw,768,&words,&reason)==-1 && reason==12 && !words);
+    assert(!memcmp(saved_draw,draw,sizeof(draw)));
+    puts("draw allocation/state/range validation ok");return 0;
+}

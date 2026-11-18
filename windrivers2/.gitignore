@@ -1,0 +1,27 @@
+# Scratch, copied third-party trees, and build output stay local.
+/tmp/
+/build/
+/out/
+/vendor/
+/sdk/
+
+*.obj
+*.o
+*.a
+*.lib
+*.exe
+*.dll
+*.sys
+*.cat
+*.pdb
+*.cer
+*.pfx
+*.dmp
+*.img
+*.qcow2
+*.zip
+*.gz
+*.tar
+*.xz
+__pycache__/
+*.py[cod]

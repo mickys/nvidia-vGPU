@@ -1,0 +1,984 @@
+/* CPU-only test of the actual UMD callbacks. No D3D device or GPU opened. */
+#include "../src/um/osvgpu_umd_stub.c"
+#include <assert.h>
+#include <stdio.h>
+#include <stdlib.h>
+static unsigned submitted;
+static BOOL expect_clear,expect_cbuf,expect_zero,expect_texture;
+static UINT expected_flags;
+static BOOL expect_indexed;
+static UINT indexed_submitted,expected_index_format;
+static INT expected_base_vertex;
+static osvgpu_umd_device *test_device;
+static HRESULT APIENTRY capture_render(HANDLE handle,D3DDDICB_RENDER *render)
+{
+    (void)handle;
+    if(expect_indexed){
+        const struct osvgpu_wddm_indexed_draw *p=test_device->command_buffer;
+        assert(render->CommandLength==sizeof(*p) && render->NumAllocations==5);
+        assert(p->draw.size==sizeof(*p) && p->draw.operation==OSVGPU_WDDM_COMMAND_INDEXED_DRAW);
+        assert(p->draw.first==2 && p->draw.count==3 && p->index_allocation==4);
+        assert(p->index_offset==4 && p->index_format==expected_index_format && p->base_vertex==expected_base_vertex);
+        assert(test_device->allocation_list[4].hAllocation==111 && !test_device->allocation_list[4].WriteOperation);
+        const struct osvgpu_draw_allocation views[]={
+            {0x100000,8192,0,64,32,256,28},{0x110000,4096,1,240,1,240,0},
+            {0x120000,4096,1,384,1,384,0},{0x130000,4096,1,160,1,160,0},
+            {0x140000,4096,1,64,1,64,0}};
+        uint32_t push[OSVGPU_C997_DRAW_MAX_DWORDS],reason;size_t words;
+        struct osvgpu_texture_pools pools;
+        assert(!osvgpu_indexed_draw_prepare(p,sizeof(*p),views,5,0x200000,&pools,push,
+            OSVGPU_C997_DRAW_MAX_DWORDS,&words,&reason));
+        assert(words<=OSVGPU_C997_DRAW_MAX_DWORDS && words>0);
+        indexed_submitted++;return S_OK;
+    }
+    if(expect_texture){
+        const struct osvgpu_wddm_textured_draw *packet=test_device->command_buffer;
+        assert(render->CommandLength==sizeof(*packet) && render->NumAllocations==5);
+        assert(packet->draw.size==sizeof(*packet) && packet->draw.operation==OSVGPU_WDDM_COMMAND_TEXTURED_DRAW);
+        assert(packet->textures.srv_mask[1][0]==8 && packet->textures.allocations[1][3]==4);
+        assert(packet->textures.sampler_mask[1]==32 && packet->textures.samplers[1][5].min_linear==1);
+        assert(test_device->allocation_list[4].hAllocation==110 && !test_device->allocation_list[4].WriteOperation);
+        submitted++;return S_OK;
+    }
+    if(expect_clear){
+        const osvgpu_wddm_command *clear=test_device->command_buffer;
+        assert(render->CommandLength==sizeof(*clear) && render->NumAllocations==1);
+        assert(clear->operation==OSVGPU_WDDM_COMMAND_CLEAR_TARGET);
+        assert(test_device->allocation_list[0].hAllocation==100);
+        assert(test_device->allocation_list[0].WriteOperation);
+        submitted++;return S_OK;
+    }
+    const struct osvgpu_wddm_draw *d=test_device->command_buffer;
+    assert(render->CommandLength==sizeof(*d) && render->NumAllocations==(expect_zero?6u:expect_cbuf?5u:4u));
+    assert(d->flags==expected_flags && d->depth_control==0);
+    if(d->flags & OSVGPU_DRAW_SCISSOR){
+        assert(d->scissor[0]==0 && d->scissor[1]==0);
+        assert(d->scissor[2]==12 && d->scissor[3]==20);
+    }
+    assert(d->operation==OSVGPU_WDDM_COMMAND_DRAW && d->first==2 && d->count==3);
+    assert(d->target==0 && d->vs==1 && d->ps==2 && d->buffer_count==1);
+    assert(d->buffers[0].allocation==3 && d->buffers[0].stride==32);
+    assert(d->attribute_count==2 && d->attributes[1].offset==16);
+    assert(d->viewport_scale[0]==0x42000000 && d->viewport_scale[1]==0xc1800000);
+    assert(d->viewport_offset[0]==0x42000000 && d->viewport_offset[1]==0x41800000);
+    assert(d->vs_bytes==112 && d->ps_bytes==256 && d->vs_gprs==24);
+    for(unsigned i=0;i<4;i++){
+        assert(test_device->allocation_list[i].hAllocation==100+i);
+        assert(test_device->allocation_list[i].WriteOperation==(i==0));
+    }
+    if(expect_cbuf){
+        assert(d->cb_mask[0]==8 && d->cb_mask[1]==1);
+        assert(d->cbufs[0][3].allocation==4 && d->cbufs[1][0].allocation==(expect_zero?5u:4u));
+        assert(d->cbufs[0][3].bytes==256 && d->cbufs[1][0].bytes==(expect_zero?65536u:256u));
+        assert(test_device->allocation_list[4].hAllocation==104);
+        assert(!test_device->allocation_list[4].WriteOperation);
+        if(expect_zero){assert(test_device->allocation_list[5].hAllocation==105);
+            assert(!test_device->allocation_list[5].WriteOperation);}
+    }
+    const struct osvgpu_draw_allocation kernel_views[]={
+        {0x100000,8192,0,64,32,256,28},
+        {0x110000,4096,1,240,1,240,0},
+        {0x120000,4096,1,384,1,384,0},
+        {0x130000,4096,1,160,1,160,0},
+        {0x140000,4096,1,48,1,48,0},
+        {0x150000,65536,1,65536,1,65536,0},
+    };
+    uint32_t push[OSVGPU_C997_DRAW_MAX_DWORDS],reason=999;size_t words=0;
+    assert(osvgpu_draw_validate(d,kernel_views,expect_zero?6:expect_cbuf?5:4,&reason)==0 && reason==0);
+    assert(osvgpu_encode_c997_draw(d,kernel_views,expect_zero?6:expect_cbuf?5:4,push,768,&words)==0 && words==(expect_cbuf?614u:606u));
+    submitted++;return S_OK;
+}
+static unsigned zero_allocated,zero_resident,zero_evicted,zero_freed;
+static HRESULT APIENTRY allocate_zero(HANDLE handle,D3DDDICB_ALLOCATE *args)
+{
+    (void)handle;assert(!args->hResource && args->NumAllocations==1);
+    D3DDDI_ALLOCATIONINFO2 *info=args->pAllocationInfo2;
+    const osvgpu_umd_resource_desc *d=info->pPrivateDriverData;
+    assert(d->flags==OSVGPU_UMD_RESOURCE_BUFFER && d->width==65536 && d->height==1);
+    assert(d->pitch==65536 && d->allocation_bytes==65536 && d->user_address==(UINT64)(ULONG_PTR)info->pSystemMem);
+    for(unsigned i=0;i<65536;i++)assert(((const unsigned char *)info->pSystemMem)[i]==0);
+    info->hAllocation=105;zero_allocated++;return S_OK;
+}
+static HRESULT APIENTRY resident_zero(HANDLE handle,D3DDDI_MAKERESIDENT *args)
+{
+    (void)handle;assert(args->NumAllocations==1 && args->AllocationList[0]==105);
+    zero_resident++;return S_OK;
+}
+static HRESULT APIENTRY evict_zero(HANDLE handle,D3DDDICB_EVICT *args)
+{
+    (void)handle;assert(args->NumAllocations==1 && args->AllocationList[0]==105);
+    zero_evicted++;return S_OK;
+}
+static HRESULT APIENTRY free_zero(HANDLE handle,CONST D3DDDICB_DEALLOCATE *args)
+{
+    (void)handle;assert(!args->hResource && args->NumAllocations==1 && args->HandleList[0]==105);
+    zero_freed++;return S_OK;
+}
+static unsigned failed_zero_attempts;
+static void *failed_zero_backing;
+static HRESULT APIENTRY fail_zero_allocation(HANDLE handle,D3DDDICB_ALLOCATE *args)
+{
+    (void)handle;failed_zero_attempts++;
+    failed_zero_backing=(void *)args->pAllocationInfo2[0].pSystemMem;return E_FAIL;
+}
+static unsigned cb_program_freed;
+static int compile_requiring_cb(const struct osvgpu_compile_request *request,
+    struct osvgpu_compiled_program *out,char *error,uint32_t error_bytes)
+{
+    (void)error;(void)error_bytes;assert(request->flags==(OSVGPU_COMPILE_BOUND_CBUFS|OSVGPU_COMPILE_BOUND_TEXTURES|OSVGPU_COMPILE_ZERO_BASED_VERTEX_ID|OSVGPU_COMPILE_BUFFER_LOADS));
+    out->size=sizeof(*out);out->abi=OSVGPU_COMPILER_ABI;out->sm=89;
+    out->stage=request->stage;out->gprs=24;out->code_bytes=16;
+    out->cb_mask=1u<<14;out->code=calloc(1,16);assert(out->code);return 0;
+}
+static void release_cb_program(struct osvgpu_compiled_program *program)
+{
+    free(program->code);memset(program,0,sizeof(*program));cb_program_freed++;
+}
+static BYTE update_memory[128];
+static unsigned update_locks, update_unlocks;
+static HRESULT APIENTRY update_lock(HANDLE handle,D3DDDICB_LOCK *args)
+{
+    (void)handle;assert(args->hAllocation==777 && args->Flags.LockEntire && args->Flags.WriteOnly);
+    update_locks++;args->pData=update_memory;return S_OK;
+}
+static HRESULT APIENTRY update_unlock(HANDLE handle,CONST D3DDDICB_UNLOCK *args)
+{
+    (void)handle;assert(args->NumAllocations==1 && args->phAllocations[0]==777);
+    update_unlocks++;return S_OK;
+}
+static void test_texture_updates(void)
+{
+    update_locks = update_unlocks = 0;
+    osvgpu_umd_device device={0};D3D10DDI_HDEVICE h={&device};
+    D3DDDI_DEVICECALLBACKS callbacks={0};callbacks.pfnLockCb=update_lock;callbacks.pfnUnlockCb=update_unlock;
+    device.magic=OSVGPU_UMD_DEVICE_HANDLE_MAGIC;device.callbacks=&callbacks;
+    osvgpu_umd_resource r={0};D3D10DDI_HRESOURCE rh={&r};
+    r.magic=OSVGPU_UMD_RESOURCE_HANDLE_MAGIC;r.device=&device;r.allocated=TRUE;r.allocation=777;
+    r.usage=D3D10_DDI_USAGE_DEFAULT;r.desc.width=4;r.desc.height=3;r.desc.pitch=32;
+    r.desc.allocation_bytes=96;r.desc.format=28;
+    BYTE source[60];for(unsigned i=0;i<sizeof(source);i++)source[i]=(BYTE)i;
+    memset(update_memory,0xa5,sizeof(update_memory));
+    osvgpu_update_buffer(h,rh,0,NULL,source,20,0);
+    assert(device.last_error==S_OK && update_locks==1 && update_unlocks==1);
+    for(unsigned i=0;i<sizeof(update_memory);i++)
+        assert(update_memory[i]==(i<96 && i%32<16?source[(i/32)*20+i%32]:0xa5));
+    memset(update_memory,0xa5,sizeof(update_memory));
+    D3D10_DDI_BOX box={1,1,0,3,3,1};
+    osvgpu_update_buffer(h,rh,0,&box,source,12,0);
+    assert(device.last_error==S_OK && update_locks==2 && update_unlocks==2);
+    for(unsigned i=0;i<sizeof(update_memory);i++){
+        unsigned row=i/32,col=i%32;
+        assert(update_memory[i]==(row>=1 && row<3 && col>=4 && col<12?source[(row-1)*12+col-4]:0xa5));
+    }
+    BYTE before[128];memcpy(before,update_memory,sizeof(before));
+    osvgpu_update_buffer(h,rh,0,&box,source,7,0);assert(FAILED(device.last_error));
+    box.right=5;osvgpu_update_buffer(h,rh,0,&box,source,20,0);assert(FAILED(device.last_error));
+    box.right=3;box.top=-1;osvgpu_update_buffer(h,rh,0,&box,source,20,0);assert(FAILED(device.last_error));
+    box.top=1;r.desc.allocation_bytes=95;osvgpu_update_buffer(h,rh,0,&box,source,20,0);assert(FAILED(device.last_error));
+    assert(update_locks==2 && update_unlocks==2 && !memcmp(before,update_memory,sizeof(before)));
+    r.desc.allocation_bytes=96;box.right=box.left;
+    osvgpu_update_buffer(h,rh,0,&box,source,20,0);assert(device.last_error==S_OK && update_locks==2);
+    r.desc.flags=OSVGPU_UMD_RESOURCE_BUFFER;r.desc.width=r.desc.pitch=32;r.desc.height=1;
+    box=(D3D10_DDI_BOX){4,0,0,12,1,1};
+    osvgpu_update_buffer(h,rh,0,&box,source,0,0);
+    assert(device.last_error==S_OK && update_locks==3 && update_unlocks==3);
+    assert(!memcmp(update_memory+4,source,8));
+}
+static BOOL fail_present_allocation;
+static HRESULT present_allocation_error;
+static void APIENTRY present_error_test(D3D10DDI_HRTCORELAYER core, HRESULT error)
+{
+    (void)core;present_allocation_error=error;
+}
+static HRESULT APIENTRY allocate_present_test(HANDLE handle,D3DDDICB_ALLOCATE *args)
+{
+    (void)handle;assert(args->NumAllocations==1);
+    D3DDDI_ALLOCATIONINFO2 *info=&args->pAllocationInfo2[0];
+    if(info->Flags.Primary){
+        const osvgpu_umd_standard_desc *desc=info->pPrivateDriverData;
+        assert(!info->pSystemMem && info->VidPnSourceId==0);
+        assert(info->PrivateDriverDataSize==sizeof(*desc));
+        assert(desc->magic==OSVGPU_WDDM_PRIMARY_MAGIC && desc->width==32 && desc->height==32);
+        assert(desc->pitch>=128 && desc->allocation_bytes>=desc->pitch*32);
+        assert(desc->format==DXGI_FORMAT_B8G8R8A8_UNORM);
+    }else assert(info->pSystemMem);
+    if(fail_present_allocation)return E_OUTOFMEMORY;
+    args->pAllocationInfo2[0].hAllocation=888;return S_OK;
+}
+static void test_present_resource(void)
+{
+    osvgpu_umd_device device={0};device.magic=OSVGPU_UMD_DEVICE_HANDLE_MAGIC;
+    D3D10DDI_HDEVICE h={&device};D3DDDI_DEVICECALLBACKS callbacks={0};
+    callbacks.pfnAllocateCb=allocate_present_test;device.callbacks=&callbacks;
+    D3D10DDI_MIPINFO mip={0};mip.TexelWidth=mip.PhysicalWidth=32;
+    mip.TexelHeight=mip.PhysicalHeight=32;mip.TexelDepth=mip.PhysicalDepth=1;
+    D3D10DDIARG_CREATERESOURCE args={0};args.pMipInfoList=&mip;
+    args.ResourceDimension=D3D10DDIRESOURCE_TEXTURE2D;args.Usage=D3D10_DDI_USAGE_DEFAULT;
+    args.BindFlags=D3D10_DDI_BIND_RENDER_TARGET|D3D10_DDI_BIND_SHADER_RESOURCE|D3D10_DDI_BIND_PRESENT;
+    args.Format=DXGI_FORMAT_B8G8R8A8_UNORM;args.SampleDesc.Count=1;args.MipLevels=args.ArraySize=1;
+    assert(osvgpu_calc_private_resource_size(h,&args)==sizeof(osvgpu_umd_resource));
+    DXGI_DDI_PRIMARY_DESC primary={0};args.pPrimaryDesc=&primary;
+    assert(osvgpu_calc_private_resource_size(h,&args)==sizeof(osvgpu_umd_resource));
+    primary.VidPnSourceId=1;
+    assert(osvgpu_calc_private_resource_size(h,&args)==(SIZE_T)-1);
+    primary.VidPnSourceId=0;
+    primary.Flags=DXGI_DDI_PRIMARY_OPTIONAL;
+    assert(osvgpu_calc_private_resource_size(h,&args)==sizeof(osvgpu_umd_resource));
+    primary.Flags|=DXGI_DDI_PRIMARY_STEREO;
+    assert(osvgpu_calc_private_resource_size(h,&args)==(SIZE_T)-1);
+    primary.Flags=DXGI_DDI_PRIMARY_OPTIONAL;args.BindFlags&=~D3D10_DDI_BIND_PRESENT;
+    assert(osvgpu_calc_private_resource_size(h,&args)==(SIZE_T)-1);
+    args.BindFlags|=D3D10_DDI_BIND_PRESENT;
+    osvgpu_umd_resource resource={0};D3D10DDI_HRESOURCE rh={&resource};D3D10DDI_HRTRESOURCE runtime={0};
+    osvgpu_create_resource(h,&args,rh,runtime);
+    assert(resource.allocated && resource.allocation==888 && resource.pixels);
+    assert(primary.DriverFlags & DXGI_DDI_PRIMARY_DRIVER_FLAG_NO_SCANOUT);
+    // The mock publishes no pages, so its backing can be reclaimed here.
+    assert(VirtualFree(resource.pixels,0,MEM_RELEASE));
+    primary.Flags=0;primary.DriverFlags=0;
+    memset(&resource,0,sizeof(resource));
+    osvgpu_create_resource(h,&args,rh,runtime);
+    assert(resource.allocated && resource.allocation==888 && !resource.pixels);
+    assert(!(primary.DriverFlags & DXGI_DDI_PRIMARY_DRIVER_FLAG_NO_SCANOUT));
+    args.pPrimaryDesc=NULL;args.Usage=D3D10_DDI_USAGE_IMMUTABLE;
+    args.BindFlags=D3D10_DDI_BIND_SHADER_RESOURCE;
+    assert(osvgpu_calc_private_resource_size(h,&args)==(SIZE_T)-1);
+    BYTE pixels[32*144];for(unsigned i=0;i<sizeof(pixels);i++)pixels[i]=(BYTE)(i*13);
+    D3D10_DDIARG_SUBRESOURCE_UP initial={0};initial.pSysMem=pixels;initial.SysMemPitch=144;
+    args.pInitialDataUP=&initial;
+    assert(osvgpu_calc_private_resource_size(h,&args)==sizeof(osvgpu_umd_resource));
+    memset(&resource,0,sizeof(resource));osvgpu_create_resource(h,&args,rh,runtime);
+    assert(resource.allocated && resource.pixels);
+    for(unsigned y=0;y<32;y++){
+        assert(!memcmp((BYTE *)resource.pixels+y*resource.desc.pitch,pixels+y*144,128));
+        for(unsigned x=128;x<resource.desc.pitch;x++)assert(!((BYTE *)resource.pixels)[y*resource.desc.pitch+x]);
+    }
+    assert(VirtualFree(resource.pixels,0,MEM_RELEASE));
+    initial.SysMemPitch=127;assert(osvgpu_calc_private_resource_size(h,&args)==(SIZE_T)-1);
+    initial.SysMemPitch=144;args.MapFlags=D3D10_DDI_CPU_ACCESS_WRITE;
+    assert(osvgpu_calc_private_resource_size(h,&args)==(SIZE_T)-1);
+    args.MapFlags=0;args.BindFlags|=D3D10_DDI_BIND_RENDER_TARGET;
+    assert(osvgpu_calc_private_resource_size(h,&args)==(SIZE_T)-1);
+    args.Usage=D3D10_DDI_USAGE_STAGING;args.pInitialDataUP=NULL;
+    args.BindFlags=0;args.MapFlags=D3D10_DDI_CPU_ACCESS_WRITE;
+    assert(osvgpu_calc_private_resource_size(h,&args)==sizeof(resource));
+    memset(&resource,0,sizeof(resource));osvgpu_create_resource(h,&args,rh,runtime);
+    assert(resource.allocated && resource.map_flags==D3D10_DDI_CPU_ACCESS_WRITE);
+    assert(VirtualFree(resource.pixels,0,MEM_RELEASE));
+    args.MapFlags=0;assert(osvgpu_calc_private_resource_size(h,&args)==(SIZE_T)-1);
+    args.MapFlags=D3D10_DDI_CPU_ACCESS_READ|D3D10_DDI_CPU_ACCESS_WRITE;
+    assert(osvgpu_calc_private_resource_size(h,&args)==sizeof(resource));
+    args.MapFlags|=4;assert(osvgpu_calc_private_resource_size(h,&args)==(SIZE_T)-1);
+    args.MapFlags=0;args.BindFlags=D3D10_DDI_BIND_SHADER_RESOURCE|D3D10_DDI_BIND_RENDER_TARGET;
+    // Large metadata now succeeds; actual allocation failures reach the runtime.
+    args.Usage=D3D10_DDI_USAGE_DEFAULT;args.pInitialDataUP=NULL;
+    mip.TexelWidth=mip.PhysicalWidth=960;mip.TexelHeight=mip.PhysicalHeight=640;
+    memset(&resource,0,sizeof(resource));device.last_error=S_OK;
+    osvgpu_create_resource(h,&args,rh,runtime);
+    assert(resource.allocated && resource.desc.allocation_bytes==2457600);
+    assert(VirtualFree(resource.pixels,0,MEM_RELEASE));
+    mip.TexelWidth=mip.PhysicalWidth=2080;mip.TexelHeight=mip.PhysicalHeight=800;
+    assert(osvgpu_calc_private_resource_size(h,&args)==sizeof(resource));
+    osvgpu_create_resource(h,&args,rh,runtime);
+    assert(resource.allocated && resource.desc.width==2080 && resource.desc.height==800);
+    assert(resource.desc.allocation_bytes<=OSVGPU_UMD_MAX_RESOURCE_BYTES);
+    assert(VirtualFree(resource.pixels,0,MEM_RELEASE));
+    mip.TexelWidth=mip.PhysicalWidth=8192;mip.TexelHeight=mip.PhysicalHeight=1;
+    assert(osvgpu_calc_private_resource_size(h,&args)==sizeof(resource));
+    mip.TexelWidth=8193;assert(osvgpu_calc_private_resource_size(h,&args)==(SIZE_T)-1);
+    mip.TexelWidth=mip.PhysicalWidth=1;mip.TexelHeight=mip.PhysicalHeight=8192;
+    assert(osvgpu_calc_private_resource_size(h,&args)==sizeof(resource));
+    mip.TexelHeight=8193;assert(osvgpu_calc_private_resource_size(h,&args)==(SIZE_T)-1);
+    mip.TexelHeight=8192;
+    D3D10DDI_CORELAYER_DEVICECALLBACKS core={0};core.pfnSetErrorCb=present_error_test;
+    device.core_callbacks=&core;fail_present_allocation=TRUE;present_allocation_error=S_OK;
+    memset(&resource,0,sizeof(resource));
+    osvgpu_create_resource(h,&args,rh,runtime);
+    assert(device.last_error==E_OUTOFMEMORY && !resource.allocated && !resource.pixels);
+    assert(present_allocation_error==E_OUTOFMEMORY);fail_present_allocation=FALSE;
+
+
+}
+static void test_buffer_srv(void)
+{
+ osvgpu_umd_device d={0};d.magic=OSVGPU_UMD_DEVICE_HANDLE_MAGIC;
+ D3D10DDI_HDEVICE h={&d};osvgpu_umd_shader vs={0},ps={0};d.shaders[1]=&vs;d.shaders[0]=&ps;
+ D3D10DDI_MIPINFO mip={0};mip.TexelWidth=1024;mip.TexelHeight=1;mip.TexelDepth=1;
+ D3D10DDIARG_CREATERESOURCE create={0};create.pMipInfoList=&mip;
+ create.ResourceDimension=D3D10DDIRESOURCE_BUFFER;create.MipLevels=create.ArraySize=1;
+ create.Usage=D3D10_DDI_USAGE_DEFAULT;create.BindFlags=D3D10_DDI_BIND_SHADER_RESOURCE;
+ assert(osvgpu_calc_private_resource_size(h,&create)==sizeof(osvgpu_umd_resource));
+ osvgpu_umd_resource r={0},target={0};r.magic=OSVGPU_UMD_RESOURCE_HANDLE_MAGIC;
+ r.device=&d;r.allocated=TRUE;r.allocation=12;r.bind_flags=D3D10_DDI_BIND_SHADER_RESOURCE;
+ r.desc.flags=OSVGPU_UMD_RESOURCE_BUFFER;r.desc.width=1024;r.desc.allocation_bytes=4096;
+ target.allocation=13;
+ D3D10DDIARG_CREATESHADERRESOURCEVIEW a={0};a.hDrvResource.pDrvPrivate=&r;
+ a.ResourceDimension=D3D10DDIRESOURCE_BUFFER;a.Format=DXGI_FORMAT_R32G32B32A32_FLOAT;
+ a.Buffer.FirstElement=4;a.Buffer.NumElements=60;
+ osvgpu_umd_srv v={0};D3D10DDI_HSHADERRESOURCEVIEW vh={&v};D3D10DDI_HRTSHADERRESOURCEVIEW rt={0};
+ assert(osvgpu_calc_srv(h,&a)==sizeof(v));
+ a.Buffer.NumElements=61;assert(osvgpu_calc_srv(h,&a)==(SIZE_T)-1);
+ a.Buffer.NumElements=0;assert(osvgpu_calc_srv(h,&a)==(SIZE_T)-1);
+ a.Buffer.FirstElement=UINT_MAX;a.Buffer.NumElements=UINT_MAX;assert(osvgpu_calc_srv(h,&a)==(SIZE_T)-1);
+ a.Buffer.FirstElement=4;a.Buffer.NumElements=60;a.Format=DXGI_FORMAT_R32_FLOAT;
+ assert(osvgpu_calc_srv(h,&a)==(SIZE_T)-1);a.Format=DXGI_FORMAT_R32G32B32A32_FLOAT;
+ osvgpu_create_srv(h,&a,vh,rt);assert(v.resource==&r && v.first_element==4 && v.element_count==60);
+ osvgpu_set_resources(h,3,1,&vh);ps.program.srv_mask[0]=ps.program.buffer_mask[0]=8;
+ struct osvgpu_draw_textures t;osvgpu_umd_resource *refs[OSVGPU_DRAW_MAX_ALLOCATIONS];UINT count=0;BOOL active=FALSE;
+ assert(osvgpu_draw_textures(&d,&t,refs,&count,&target,0,&active)==S_OK && active && count==1 && refs[0]==&r);
+ assert(t.views[1][3].format==2 && t.views[1][3].first==4 && t.views[1][3].count==60 && !t.sampler_mask[1]);
+
+ osvgpu_destroy_srv(h,vh);a.Format=DXGI_FORMAT_R8_UINT;
+ a.Buffer.FirstElement=5;a.Buffer.NumElements=1019;
+ assert(osvgpu_calc_srv(h,&a)==sizeof(v));
+ a.Buffer.NumElements=1020;assert(osvgpu_calc_srv(h,&a)==(SIZE_T)-1);
+ a.Buffer.NumElements=1019;osvgpu_create_srv(h,&a,vh,rt);
+ osvgpu_set_resources(h,3,1,&vh);count=0;
+ assert(osvgpu_draw_textures(&d,&t,refs,&count,&target,0,&active)==S_OK);
+ assert(t.views[1][3].format==62 && t.views[1][3].first==5 && t.views[1][3].count==1019);
+ ps.program.buffer_mask[0]=0;count=0;
+ assert(osvgpu_draw_textures(&d,&t,refs,&count,&target,0,&active)==DXGI_ERROR_UNSUPPORTED);
+ ps.program.buffer_mask[0]=8;r.desc.flags=0;count=0;
+ assert(osvgpu_draw_textures(&d,&t,refs,&count,&target,0,&active)==DXGI_ERROR_UNSUPPORTED);
+ /* An RTV at mip 1 can read mip 0 from the original allocation.
+  * The backing already occupies the render target's allocation index. */
+ ps.program.buffer_mask[0]=0;
+ r.desc.flags=OSVGPU_UMD_RESOURCE_TILED_MIPS|(3u<<OSVGPU_UMD_RESOURCE_MIP_SHIFT);
+ v.first_mip=0;v.mip_count=1;refs[0]=&target;count=1;
+ assert(osvgpu_draw_textures(&d,&t,refs,&count,&r,1,&active)==S_OK);
+ assert(count==2 && refs[1]==&r && t.allocations[1][3]==1);
+ v.mip_count=2;count=1;
+ assert(osvgpu_draw_textures(&d,&t,refs,&count,&r,1,&active)==DXGI_ERROR_UNSUPPORTED);
+ assert(count==1);
+ r.desc.flags=OSVGPU_UMD_RESOURCE_BUFFER;r.allocated=FALSE;
+ osvgpu_destroy_resource(h,a.hDrvResource);assert(!v.resource && !d.shader_resources[1][3]);
+ osvgpu_destroy_srv(h,vh);assert(!d.srv_list);
+}
+static void test_index_binding(void)
+{
+    osvgpu_umd_device device={0},foreign={0};
+    device.magic=OSVGPU_UMD_DEVICE_HANDLE_MAGIC;
+    D3D10DDI_HDEVICE h={&device};
+    osvgpu_umd_resource r={0};r.magic=OSVGPU_UMD_RESOURCE_HANDLE_MAGIC;
+    r.device=&device;r.allocated=TRUE;r.desc.flags=OSVGPU_UMD_RESOURCE_BUFFER;
+    r.desc.width=64;r.bind_flags=D3D10_DDI_BIND_INDEX_BUFFER;
+    D3D10DDI_HRESOURCE resource={&r},none={0};
+    osvgpu_index_buffer(h,resource,DXGI_FORMAT_R16_UINT,2);
+    assert(device.index_buffer==&r && device.index_offset==2 && device.index_format==DXGI_FORMAT_R16_UINT);
+    osvgpu_index_buffer(h,resource,DXGI_FORMAT_R32_UINT,4);
+    assert(device.index_offset==4 && device.index_format==DXGI_FORMAT_R32_UINT);
+    osvgpu_index_buffer(h,resource,DXGI_FORMAT_R32_UINT,3);
+    assert(FAILED(device.last_error) && device.index_offset==4);
+    r.device=&foreign;device.last_error=S_OK;
+    osvgpu_index_buffer(h,resource,DXGI_FORMAT_R16_UINT,0);
+    assert(FAILED(device.last_error) && device.index_offset==4);r.device=&device;
+    osvgpu_index_buffer(h,none,DXGI_FORMAT_UNKNOWN,0);
+    assert(!device.index_buffer && !device.index_offset && device.index_format==DXGI_FORMAT_UNKNOWN);
+    osvgpu_index_buffer(h,resource,DXGI_FORMAT_R16_UINT,0);
+    r.allocated=FALSE;osvgpu_destroy_resource(h,resource);
+    assert(!device.index_buffer && !device.index_offset && device.index_format==DXGI_FORMAT_UNKNOWN);
+}
+
+#include "test_umd_copy.inc"
+#include "test_umd_mip.inc"
+#include "test_umd_blend.inc"
+#include "test_umd_hazard.inc"
+static HRESULT APIENTRY capture_depth_clear(HANDLE handle, D3DDDICB_RENDER *render)
+{
+    osvgpu_umd_device *device=handle;
+    const osvgpu_wddm_command *command=device->command_buffer;
+    assert(render->CommandLength==sizeof(*command) && render->NumAllocations==1);
+    assert(command->operation==OSVGPU_WDDM_COMMAND_CLEAR_DEPTH);
+    assert(command->width==17 && command->height==9 && command->pitch==128);
+    assert(command->allocation_index==0 && !command->rgba[3]);
+    assert(device->allocation_list[0].hAllocation==401 && device->allocation_list[0].WriteOperation);
+    return S_OK;
+}
+
+static HRESULT APIENTRY capture_stencil_draw(HANDLE handle, D3DDDICB_RENDER *render)
+{
+    const osvgpu_umd_device *device=handle;
+    const struct osvgpu_wddm_draw *draw=device->command_buffer;
+    assert(render->CommandLength==sizeof(*draw) && draw->operation==OSVGPU_WDDM_COMMAND_DRAW);
+    assert((draw->depth_control & ~OSVGPU_DRAW_DEPTH_INDEX_MASK)==OSVGPU_DRAW_STENCIL_ENABLE);
+    UINT index=(draw->depth_control & OSVGPU_DRAW_DEPTH_INDEX_MASK);
+    assert(index && index<=render->NumAllocations);
+    assert(device->allocation_list[index-1].hAllocation==402);
+    assert(device->allocation_list[index-1].WriteOperation);
+    assert(draw->stencil.reference==0x87 && draw->stencil.read_mask==0xb4);
+    assert(draw->stencil.write_mask==0x52 && draw->stencil.front.pass==3);
+    assert(draw->stencil.back.depth_fail==5 && draw->stencil.back.compare==8);
+    return S_OK;
+}
+
+static HRESULT APIENTRY capture_batched_backing(HANDLE handle, D3DDDICB_RENDER *render)
+{
+    const osvgpu_umd_device *device=handle;
+    const struct osvgpu_wddm_draw *draw=device->command_buffer;
+    const D3DDDI_ALLOCATIONLIST *refs=device->allocation_list;
+    assert(render->CommandLength==sizeof(*draw) && render->NumAllocations>=2);
+    assert(draw->flags & OSVGPU_DRAW_BATCHED_BACKING);
+    assert(draw->target < render->NumAllocations-1);
+    assert(refs[draw->target].hAllocation==403 && refs[draw->target].WriteOperation);
+    assert(refs[render->NumAllocations-1].hAllocation==100 &&
+        refs[render->NumAllocations-1].WriteOperation);
+    return S_OK;
+}
+
+static void test_depth_resource_admission(void)
+{
+    osvgpu_umd_device device={0};
+    device.magic=OSVGPU_UMD_DEVICE_HANDLE_MAGIC;
+    D3D10DDI_HDEVICE handle={&device};
+    D3D10DDI_MIPINFO mip={0};
+    mip.TexelWidth=17;mip.TexelHeight=9;mip.TexelDepth=1;
+    D3D10DDIARG_CREATERESOURCE args={0};
+    args.ResourceDimension=D3D10DDIRESOURCE_TEXTURE2D;
+    args.Usage=D3D10_DDI_USAGE_DEFAULT;
+    args.BindFlags=D3D10_DDI_BIND_DEPTH_STENCIL;
+    args.Format=DXGI_FORMAT_D32_FLOAT;
+    args.MipLevels=args.ArraySize=args.SampleDesc.Count=1;
+    args.pMipInfoList=&mip;
+    assert(osvgpu_calc_private_resource_size(handle,&args)==sizeof(osvgpu_umd_resource));
+    args.Format=DXGI_FORMAT_D16_UNORM;
+    assert(osvgpu_calc_private_resource_size(handle,&args)==sizeof(osvgpu_umd_resource));
+    assert(osvgpu_depth_layout_matches(OSVGPU_DXGI_FORMAT_D16_UNORM,17,9,64,1024));
+    assert(!osvgpu_depth_layout_matches(OSVGPU_DXGI_FORMAT_D16_UNORM,17,9,128,2048));
+    args.Format=DXGI_FORMAT_D32_FLOAT;
+    assert(osvgpu_depth_layout_matches(OSVGPU_DXGI_FORMAT_D32_FLOAT,17,9,128,2048));
+    assert(!osvgpu_depth_layout_matches(OSVGPU_DXGI_FORMAT_D32_FLOAT,17,9,128,2047));
+    assert(!osvgpu_depth_layout_matches(OSVGPU_DXGI_FORMAT_D32_FLOAT,17,9,68,4096));
+    args.SampleDesc.Count=2;
+    assert(osvgpu_calc_private_resource_size(handle,&args)==(SIZE_T)-1);
+    args.SampleDesc.Count=1;
+    args.BindFlags|=D3D10_DDI_BIND_SHADER_RESOURCE;
+    assert(osvgpu_calc_private_resource_size(handle,&args)==(SIZE_T)-1);
+
+    osvgpu_umd_resource resource={0};
+    resource.magic=OSVGPU_UMD_RESOURCE_HANDLE_MAGIC;
+    resource.device=&device;
+    resource.allocated=TRUE;
+    resource.desc.flags=OSVGPU_UMD_RESOURCE_DEPTH;
+    resource.desc.format=DXGI_FORMAT_D32_FLOAT;
+    D3D10DDIARG_CREATEDEPTHSTENCILVIEW view_args={0};
+    view_args.hDrvResource.pDrvPrivate=&resource;
+    view_args.Format=DXGI_FORMAT_D32_FLOAT;
+    view_args.ResourceDimension=D3D10DDIRESOURCE_TEXTURE2D;
+    view_args.Tex2D.ArraySize=1;
+    assert(osvgpu_calc_dsv(handle,&view_args)==sizeof(osvgpu_umd_dsv));
+    view_args.Format=DXGI_FORMAT_D16_UNORM;
+    assert(osvgpu_calc_dsv(handle,&view_args)==(SIZE_T)-1);
+    resource.desc.format=DXGI_FORMAT_D16_UNORM;
+    assert(osvgpu_calc_dsv(handle,&view_args)==sizeof(osvgpu_umd_dsv));
+    view_args.Format=resource.desc.format=DXGI_FORMAT_D32_FLOAT;
+    view_args.Tex2D.MipSlice=1;
+    assert(osvgpu_calc_dsv(handle,&view_args)==(SIZE_T)-1);
+    view_args.Tex2D.MipSlice=0;
+    osvgpu_umd_dsv view={0}, foreign={0};
+    D3D10DDI_HDEPTHSTENCILVIEW dsv={&view}, invalid={&foreign};
+    D3D10DDI_HRTDEPTHSTENCILVIEW runtime={0};
+    osvgpu_create_dsv(handle,&view_args,dsv,runtime);
+    osvgpu_set_render_targets(handle,NULL,0,0,dsv);
+    assert(device.depth_view==&view && view.resource==&resource);
+    osvgpu_set_render_targets(handle,NULL,0,0,invalid);
+    assert(device.last_error==D3DDDIERR_DEVICEREMOVED && device.depth_view==&view);
+    osvgpu_wddm_command command={0};
+    D3DDDI_ALLOCATIONLIST allocation={0};
+    D3DDDI_DEVICECALLBACKS callbacks={0};callbacks.pfnRenderCb=capture_depth_clear;
+    device.callbacks=&callbacks;device.context_created=TRUE;device.context=(HANDLE)1;
+    device.runtime_device.handle=&device;
+    device.command_buffer=&command;device.command_buffer_size=sizeof(command);
+    device.allocation_list=&allocation;device.allocation_list_size=1;
+    resource.resident=TRUE;resource.allocation=401;
+    resource.desc.width=17;resource.desc.height=9;resource.desc.pitch=128;
+    device.last_error=S_OK;
+    osvgpu_clear_dsv(handle,dsv,D3D10_DDI_CLEAR_DEPTH,0.5f,0);
+    assert(command.operation==OSVGPU_WDDM_COMMAND_CLEAR_DEPTH && !device.render_pending);
+    assert(command.format==OSVGPU_DXGI_FORMAT_D32_FLOAT);
+    assert(command.rgba[0]==0x3f000000 && !command.rgba[1] && !command.rgba[2]);
+    assert(device.last_error==S_OK);
+    command.operation=0;
+    osvgpu_clear_dsv(handle,dsv,D3D10_DDI_CLEAR_STENCIL,0.5f,0);
+    assert(!command.operation && device.last_error==D3DDDIERR_DEVICEREMOVED);
+    resource.desc.format=DXGI_FORMAT_D24_UNORM_S8_UINT;
+    device.last_error=S_OK;
+    osvgpu_clear_dsv(handle,dsv,D3D10_DDI_CLEAR_STENCIL,2.0f,0x87);
+    assert(device.last_error==S_OK && command.format==OSVGPU_DXGI_FORMAT_D24_UNORM_S8_UINT);
+    assert(!command.rgba[0] && command.rgba[1]==0x87 &&
+        command.rgba[2]==OSVGPU_CLEAR_STENCIL_ASPECT);
+    osvgpu_clear_dsv(handle,dsv,D3D10_DDI_CLEAR_DEPTH|D3D10_DDI_CLEAR_STENCIL,0.5f,0xff);
+    assert(device.last_error==S_OK && command.rgba[0]==0x3f000000 &&
+        command.rgba[1]==0xff && command.rgba[2]==
+        (OSVGPU_CLEAR_DEPTH_ASPECT|OSVGPU_CLEAR_STENCIL_ASPECT));
+    resource.resident=FALSE;
+    resource.allocated=FALSE;
+    osvgpu_destroy_resource(handle,view_args.hDrvResource);
+    assert(!device.depth_view && !view.resource);
+    osvgpu_destroy_dsv(handle,dsv);
+    assert(!device.depth_views);
+}
+
+#if OSVGPU_EXPERIMENTAL_D3D10_1
+static void test_10_1_table(void)
+{
+    D3D10DDI_DEVICEFUNCS common = {.pfnDraw = osvgpu_draw};
+    D3D10_1DDI_DEVICEFUNCS table;
+    osvgpu_init_10_1_table(&table,&common);
+    assert(table.pfnDraw == osvgpu_draw && table.pfnResourceConvert == osvgpu_copy_resource);
+    assert(table.pfnResourceConvertRegion == osvgpu_copy_region);
+    osvgpu_umd_device device = {.magic=OSVGPU_UMD_DEVICE_HANDLE_MAGIC};
+    const D3D10DDI_HDEVICE handle = {&device};
+    osvgpu_umd_blend blend = {0};
+    D3D10_1_DDI_BLEND_DESC desc = {.RenderTarget[0] = {
+        .BlendEnable=TRUE,.SrcBlend=D3D10_DDI_BLEND_SRC_ALPHA,
+        .RenderTargetWriteMask=7,
+    }};
+    assert(table.pfnCalcPrivateBlendStateSize(handle,&desc) == sizeof(blend));
+    table.pfnCreateBlendState(handle,&desc,(D3D10DDI_HBLENDSTATE){&blend},
+        (D3D10DDI_HRTBLENDSTATE){0});
+    assert(blend.desc.RenderTarget[0].BlendEnable && blend.desc.RenderTarget[0].SrcBlend==D3D10_DDI_BLEND_SRC_ALPHA);
+    assert(blend.desc.RenderTarget[0].RenderTargetWriteMask==7);
+    desc.RenderTarget[3].RenderTargetWriteMask=3;
+    desc.RenderTarget[0].BlendEnable=FALSE;
+    device.blend_state=&blend;
+    struct osvgpu_draw_blend packet;
+    table.pfnCreateBlendState(handle,&desc,(D3D10DDI_HBLENDSTATE){&blend},
+        (D3D10DDI_HRTBLENDSTATE){0});
+    assert(osvgpu_blend_packet(&device,3,&packet) && packet.write_mask==7);
+    desc.IndependentBlendEnable=TRUE;
+    table.pfnCreateBlendState(handle,&desc,(D3D10DDI_HBLENDSTATE){&blend},
+        (D3D10DDI_HRTBLENDSTATE){0});
+    assert(osvgpu_blend_packet(&device,3,&packet) && packet.write_mask==3);
+    assert(osvgpu_blend_packet(&device,0,&packet) && packet.write_mask==7);
+    D3D10_1DDIARG_CREATESHADERRESOURCEVIEW view = {.ResourceDimension=D3D10DDIRESOURCE_TEXTURECUBE};
+    assert(table.pfnCalcPrivateShaderResourceViewSize(handle,&view) == (SIZE_T)-1);
+    UINT32 count = 4;
+    UINT64 versions[4];
+    assert(osvgpu_get_supported_versions((D3D10DDI_HADAPTER){0},&count,versions)==S_OK);
+    assert(count==4 && versions[0]==D3D10_1_7_DDI_SUPPORTED && versions[2]==D3D10_0_7_DDI_SUPPORTED);
+}
+#endif
+
+static HRESULT APIENTRY capture_mrt_draw(HANDLE handle,D3DDDICB_RENDER *render)
+{
+    const osvgpu_umd_device *device=handle;
+    const struct osvgpu_wddm_mrt_draw *packet=device->command_buffer;
+    assert(render->CommandLength==sizeof(*packet) && render->NumAllocations==5);
+    assert(packet->draw.operation==OSVGPU_WDDM_COMMAND_MRT_DRAW && packet->target_count==2);
+    assert(packet->additional_targets[0]==4 && packet->additional_blend[0].write_mask==15);
+    assert(device->allocation_list[0].WriteOperation && device->allocation_list[4].WriteOperation);
+    for(UINT i=1;i<4;i++)assert(!device->allocation_list[i].WriteOperation);
+    submitted++;
+    return S_OK;
+}
+
+int main(void)
+{
+#if OSVGPU_EXPERIMENTAL_D3D10_1
+    test_10_1_table();
+#endif
+    assert(osvgpu_viewport_pixel_edge(-1.0,64)==0);
+    assert(osvgpu_viewport_pixel_edge(19.5,64)==19);
+    assert(osvgpu_viewport_pixel_edge(19.75,64)==20);
+    assert(osvgpu_viewport_pixel_edge(80.0,64)==64);
+    test_resource_copies();
+    test_mip_resource_creation();
+    test_tiled_color_creation();
+    test_depth_resource_admission();
+    test_mip_copies();
+    test_umd_blend();
+    test_umd_hazards();
+    test_texture_updates();
+    test_present_resource();test_buffer_srv();test_index_binding();
+    osvgpu_umd_device device={0};D3D10DDI_HDEVICE h={&device};
+    D3DDDI_DEVICECALLBACKS callbacks={0};callbacks.pfnRenderCb=capture_render;
+    osvgpu_umd_resource target={0},buffer={0};
+    osvgpu_umd_shader vs={0},ps={0};osvgpu_umd_rtv rtv={0};
+    osvgpu_umd_layout layout={0};osvgpu_umd_depth depth={0};osvgpu_umd_raster raster={0};
+    unsigned char command[sizeof(struct osvgpu_wddm_indexed_draw)];D3DDDI_ALLOCATIONLIST refs[OSVGPU_DRAW_MAX_ALLOCATIONS];
+    device.magic=OSVGPU_UMD_DEVICE_HANDLE_MAGIC;device.context_created=TRUE;device.context=(HANDLE)1;
+    const DXGI_FORMAT single_sample_formats[]={
+        DXGI_FORMAT_R8G8B8A8_UNORM,DXGI_FORMAT_B8G8R8A8_UNORM,
+        DXGI_FORMAT_D16_UNORM,DXGI_FORMAT_D24_UNORM_S8_UINT,
+        DXGI_FORMAT_D32_FLOAT,DXGI_FORMAT_D32_FLOAT_S8X24_UINT
+    };
+    UINT quality;
+    for(size_t i=0;i<sizeof(single_sample_formats)/sizeof(single_sample_formats[0]);i++){
+        osvgpu_check_multisample(h,single_sample_formats[i],1,&quality);
+        assert(quality==1);
+        osvgpu_check_multisample(h,single_sample_formats[i],2,&quality);
+        assert(quality==0);
+    }
+    osvgpu_check_multisample(h,DXGI_FORMAT_UNKNOWN,1,&quality);
+    assert(quality==0);
+    const D3D10DDI_HDEVICE invalid_device={0};
+    osvgpu_check_multisample(invalid_device,DXGI_FORMAT_D32_FLOAT,1,&quality);
+    assert(quality==0);
+    device.runtime_device.handle=&device;
+    device.callbacks=&callbacks;device.command_buffer=command;device.command_buffer_size=sizeof(command);
+    device.allocation_list=refs;device.allocation_list_size=35;device.sample_mask=UINT_MAX;
+    device.depth_state=&depth;device.raster_state=&raster;depth.device=raster.device=&device;
+    depth.magic=OSVGPU_DEPTH_MAGIC;raster.magic=OSVGPU_RASTER_MAGIC;
+    raster.desc.FillMode=D3D10_DDI_FILL_SOLID;raster.desc.CullMode=D3D10_DDI_CULL_NONE;
+    raster.desc.DepthClipEnable=TRUE;
+    target.device=buffer.device=&device;target.allocated=buffer.allocated=TRUE;
+    target.resident=buffer.resident=TRUE;target.allocation=100;buffer.allocation=103;
+    target.desc.width=64;target.desc.height=32;target.desc.pitch=256;target.desc.format=28;
+    vs.native_status=ps.native_status=S_OK;vs.program.code_bytes=112;ps.program.code_bytes=256;
+    vs.program.gprs=ps.program.gprs=24;
+    vs.program_resource.device=ps.program_resource.device=&device;
+    vs.program_resource.allocated=ps.program_resource.allocated=TRUE;
+    vs.program_resource.resident=ps.program_resource.resident=TRUE;
+    vs.program_resource.allocation=101;ps.program_resource.allocation=102;
+    device.shaders[1]=&vs;device.shaders[0]=&ps;rtv.resource=&target;
+    device.render_targets[0]=&rtv;device.render_target_count=1;device.viewport_count=1;
+    device.viewports[0]=(D3D10_DDI_VIEWPORT){0,0,64,32,0,1};
+    device.topology=D3D10_DDI_PRIMITIVE_TOPOLOGY_TRIANGLELIST;
+    layout.count=2;layout.elements[0]=(D3D10DDIARG_INPUT_ELEMENT_DESC){0,0,DXGI_FORMAT_R32G32B32A32_FLOAT,0,0,0};
+    layout.elements[1]=(D3D10DDIARG_INPUT_ELEMENT_DESC){0,16,DXGI_FORMAT_R32G32B32A32_FLOAT,0,0,1};
+    device.input_layout=&layout;device.vertex_buffers[0]=&buffer;device.vertex_strides[0]=32;
+    /* SO reset must clear every trailing slot; active capture is not silently ignored. */
+    osvgpu_umd_resource so={0};so.magic=OSVGPU_UMD_RESOURCE_HANDLE_MAGIC;
+    so.device=&device;so.allocated=TRUE;so.desc.flags=OSVGPU_UMD_RESOURCE_BUFFER;
+    so.desc.width=256;so.bind_flags=D3D10_DDI_BIND_STREAM_OUTPUT;
+    D3D10DDI_HRESOURCE sh[4]={{&so},{NULL},{&so},{&so}};
+    UINT offsets[4]={0,0,16,UINT_MAX};
+    osvgpu_so_targets(h,4,0,sh,offsets);
+    assert(device.stream_outputs[3]==&so && device.stream_output_offsets[3]==UINT_MAX);
+    assert(!osvgpu_draw_profile(&device));
+    offsets[0]=3;device.last_error=S_OK;osvgpu_so_targets(h,1,3,sh,offsets);
+    assert(FAILED(device.last_error) && device.stream_outputs[3]==&so);
+    offsets[0]=4;osvgpu_so_targets(h,1,3,sh,offsets);
+    assert(device.stream_outputs[0]==&so && device.stream_output_offsets[0]==4);
+    for(UINT i=1;i<4;i++)assert(!device.stream_outputs[i] && !device.stream_output_offsets[i]);
+    osvgpu_so_targets(h,0,1,NULL,NULL);assert(osvgpu_draw_profile(&device));
+    osvgpu_so_targets(h,1,0,sh,offsets);so.allocated=FALSE;
+    osvgpu_destroy_resource(h,sh[0]);assert(!device.stream_outputs[0]);
+    device.last_error=S_OK;
+    D3D10DDI_HQUERY empty_query={NULL},unsupported_query={&so};
+    osvgpu_set_predication(h,empty_query,TRUE);assert(device.last_error==S_OK);
+    osvgpu_set_predication(h,empty_query,FALSE);assert(device.last_error==S_OK);
+    osvgpu_set_predication(h,unsupported_query,TRUE);assert(FAILED(device.last_error));
+    device.last_error=S_OK;
+    D3D10DDI_HSHADERRESOURCEVIEW empty_views[128]={{0}};
+    osvgpu_set_resources(h,0,128,empty_views);assert(device.last_error==S_OK);
+    osvgpu_set_resources(h,128,0,NULL);assert(device.last_error==S_OK);
+    osvgpu_set_resources(h,127,2,empty_views);assert(FAILED(device.last_error));
+    device.last_error=S_OK;
+    osvgpu_set_resources(h,0,1,NULL);assert(FAILED(device.last_error));
+    device.last_error=S_OK;empty_views[0].pDrvPrivate=&so;
+    osvgpu_set_resources(h,0,1,empty_views);assert(FAILED(device.last_error));
+    device.last_error=S_OK;
+    osvgpu_umd_sampler sampler={0},foreign_sampler={0};
+    D3D10_DDI_SAMPLER_DESC sampler_desc={0};
+    sampler_desc.MinLOD=-2.0f;sampler_desc.MaxLOD=4.0f;
+    sampler_desc.AddressU=D3D10_DDI_TEXTURE_ADDRESS_WRAP;
+    sampler_desc.AddressV=D3D10_DDI_TEXTURE_ADDRESS_MIRROR;
+    sampler_desc.AddressW=D3D10_DDI_TEXTURE_ADDRESS_CLAMP;
+    struct osvgpu_texture_sampler sampler_packet={0};
+    assert(osvgpu_sampler_packet(&sampler_desc,&sampler_packet));
+    assert(!sampler_packet.min_linear && sampler_packet.address_w==3);
+    sampler_desc.Filter=D3D10_DDI_FILTER_MIN_MAG_MIP_LINEAR;
+    assert(osvgpu_sampler_packet(&sampler_desc,&sampler_packet));
+    assert(sampler_packet.min_linear && sampler_packet.mag_linear);
+    struct osvgpu_texture_sampler packet_before=sampler_packet;
+    sampler_desc.Filter=D3D10_DDI_FILTER_ANISOTROPIC;
+    assert(!osvgpu_sampler_packet(&sampler_desc,&sampler_packet));
+    assert(!memcmp(&packet_before,&sampler_packet,sizeof(packet_before)));
+    sampler_desc.Filter=D3D10_DDI_FILTER_MIN_MAG_MIP_POINT;
+    sampler_desc.MipLODBias=1.0f;assert(osvgpu_sampler_packet(&sampler_desc,&sampler_packet));
+    assert(sampler_packet.lod_bias==256 && sampler_packet.mip_filter==1);
+    sampler_desc.MipLODBias=0.0f;
+    sampler_desc.MinLOD=1.0f;assert(osvgpu_sampler_packet(&sampler_desc,&sampler_packet));
+    assert(sampler_packet.min_lod==256 && sampler_packet.max_lod==1024);
+    sampler_desc.MinLOD=5.0f;assert(!osvgpu_sampler_packet(&sampler_desc,&sampler_packet));
+    sampler_desc.MinLOD=-2.0f;sampler_desc.MaxLOD=3.402823466e38f;
+    sampler_desc.MipLODBias=-1.25f;
+    assert(osvgpu_sampler_packet(&sampler_desc,&sampler_packet));
+    assert(sampler_packet.min_lod==0 && sampler_packet.max_lod==4095 && sampler_packet.lod_bias==-320);
+    sampler_desc.MipLODBias=16.0f;assert(!osvgpu_sampler_packet(&sampler_desc,&sampler_packet));
+    sampler_desc.MipLODBias=0.0f;sampler_desc.MaxLOD=4.0f;
+    uint32_t nan_bits=0x7fc00000;memcpy(&sampler_desc.MinLOD,&nan_bits,4);
+    assert(!osvgpu_sampler_packet(&sampler_desc,&sampler_packet));
+    sampler_desc.MinLOD=-2.0f;
+    D3D10DDI_HSAMPLER sampler_handle={&sampler};
+    D3D10DDI_HRTSAMPLER runtime_sampler={0};
+    assert(osvgpu_calc_private_sampler_size(h,&sampler_desc)==sizeof(sampler));
+    osvgpu_create_sampler(h,&sampler_desc,sampler_handle,runtime_sampler);
+    assert(sampler.device==&device && sampler.desc.MinLOD==-2.0f);
+    sampler_desc.MinLOD=0;assert(sampler.desc.MinLOD==-2.0f);
+    osvgpu_vs_samplers(h,15,1,&sampler_handle);
+    osvgpu_set_samplers(h,2,1,&sampler_handle);
+    osvgpu_gs_samplers(h,3,1,&sampler_handle);
+    assert(device.samplers[0][15]==&sampler && !device.samplers[1][15]);
+    assert(device.samplers[1][2]==&sampler && device.samplers[2][3]==&sampler);
+    D3D10DDI_HSAMPLER invalid_batch[2]={{NULL},{&foreign_sampler}};
+    osvgpu_set_samplers(h,2,2,invalid_batch);
+    assert(FAILED(device.last_error) && device.samplers[1][2]==&sampler);
+    device.last_error=S_OK;osvgpu_vs_samplers(h,16,1,&sampler_handle);
+    assert(FAILED(device.last_error) && device.samplers[0][15]==&sampler);
+    device.last_error=S_OK;osvgpu_vs_samplers(h,16,0,NULL);
+    assert(device.last_error==S_OK);
+    osvgpu_destroy_sampler(h,sampler_handle);
+    assert(!sampler.device && !device.samplers[0][15] &&
+        !device.samplers[1][2] && !device.samplers[2][3]);
+    osvgpu_set_samplers(h,2,1,&sampler_handle);assert(FAILED(device.last_error));
+    device.last_error=S_OK;
+    D3D10DDI_MIPINFO texture_mip={0};
+    texture_mip.TexelWidth=64;texture_mip.TexelHeight=32;
+    texture_mip.TexelDepth=1;
+    D3D10DDIARG_CREATERESOURCE texture_args={0};
+    texture_args.ResourceDimension=D3D10DDIRESOURCE_TEXTURE2D;
+    texture_args.Format=DXGI_FORMAT_R8G8B8A8_UNORM;
+    texture_args.Usage=D3D10_DDI_USAGE_DEFAULT;
+    texture_args.BindFlags=D3D10_DDI_BIND_SHADER_RESOURCE;
+    texture_args.MipLevels=1;texture_args.ArraySize=1;
+    texture_args.SampleDesc.Count=1;texture_args.pMipInfoList=&texture_mip;
+    assert(osvgpu_calc_private_resource_size(h,&texture_args)==sizeof(osvgpu_umd_resource));
+    texture_args.BindFlags|=D3D10_DDI_BIND_RENDER_TARGET;
+    assert(osvgpu_calc_private_resource_size(h,&texture_args)==sizeof(osvgpu_umd_resource));
+    texture_args.BindFlags|=D3D10_DDI_BIND_DEPTH_STENCIL;
+    assert(osvgpu_calc_private_resource_size(h,&texture_args)==(SIZE_T)-1);
+    texture_args.BindFlags=0;
+    assert(osvgpu_calc_private_resource_size(h,&texture_args)==(SIZE_T)-1);
+    osvgpu_umd_resource sampled={0};sampled.magic=OSVGPU_UMD_RESOURCE_HANDLE_MAGIC;
+    sampled.device=&device;sampled.allocated=TRUE;sampled.desc.format=28;
+    sampled.bind_flags=D3D10_DDI_BIND_SHADER_RESOURCE;
+    D3D10DDIARG_CREATESHADERRESOURCEVIEW srv_args={0};
+    srv_args.hDrvResource.pDrvPrivate=&sampled;
+    srv_args.ResourceDimension=D3D10DDIRESOURCE_TEXTURE2D;
+    srv_args.Format=DXGI_FORMAT_R8G8B8A8_UNORM;
+    srv_args.Tex2D.MipLevels=1;srv_args.Tex2D.ArraySize=1;
+    osvgpu_umd_srv view_a={0},view_b={0};
+    D3D10DDI_HSHADERRESOURCEVIEW view_ha={&view_a},view_hb={&view_b};
+    D3D10DDI_HRTSHADERRESOURCEVIEW view_runtime={0};
+    assert(osvgpu_calc_srv(h,&srv_args)==sizeof(view_a));
+    srv_args.Tex2D.MostDetailedMip=1;assert(osvgpu_calc_srv(h,&srv_args)==(SIZE_T)-1);
+    srv_args.Tex2D.MostDetailedMip=0;
+    osvgpu_create_srv(h,&srv_args,view_ha,view_runtime);
+    osvgpu_create_srv(h,&srv_args,view_hb,view_runtime);
+    osvgpu_vs_resources(h,127,1,&view_ha);osvgpu_set_resources(h,4,1,&view_hb);
+    assert(device.shader_resources[0][127]==&view_a && !device.shader_resources[1][127]);
+    D3D10DDI_HSHADERRESOURCEVIEW invalid_views[2]={{NULL},{&so}};
+    osvgpu_set_resources(h,4,2,invalid_views);
+    assert(FAILED(device.last_error) && device.shader_resources[1][4]==&view_b);
+    device.last_error=S_OK;
+    osvgpu_destroy_srv(h,view_ha);
+    assert(!device.shader_resources[0][127] && device.srv_list==&view_b);
+    osvgpu_set_resources(h,0,1,&view_ha);assert(FAILED(device.last_error));
+    device.last_error=S_OK;
+    sampled.allocated=FALSE;osvgpu_destroy_resource(h,srv_args.hDrvResource);
+    assert(!view_b.resource && !device.shader_resources[1][4]);
+    osvgpu_set_resources(h,4,1,&view_hb);assert(FAILED(device.last_error));
+    device.last_error=S_OK;osvgpu_destroy_srv(h,view_hb);assert(!device.srv_list);
+    test_device=&device;
+    osvgpu_draw(h,3,2);assert(submitted==1 && device.last_error==S_OK && !device.render_pending);
+    osvgpu_umd_resource index_resource={0};index_resource.magic=OSVGPU_UMD_RESOURCE_HANDLE_MAGIC;
+    index_resource.device=&device;index_resource.allocated=index_resource.resident=TRUE;
+    index_resource.allocation=111;index_resource.desc.flags=OSVGPU_UMD_RESOURCE_BUFFER;
+    index_resource.desc.width=64;index_resource.bind_flags=D3D10_DDI_BIND_INDEX_BUFFER;
+    D3D10DDI_HRESOURCE index_handle={&index_resource},index_none={0};
+    expect_indexed=TRUE;
+    for(UINT i=0;i<2;i++){
+        expected_index_format=i?DXGI_FORMAT_R32_UINT:DXGI_FORMAT_R16_UINT;
+        expected_base_vertex=i?4:-3;
+        osvgpu_index_buffer(h,index_handle,(DXGI_FORMAT)expected_index_format,4);
+        osvgpu_draw_indexed(h,3,2,expected_base_vertex);
+        assert(indexed_submitted==i+1 && !device.render_pending);
+    }
+    /* Single-instance entrypoints preserve index/base semantics and bounds. */
+    for(UINT i=0;i<2;i++){
+        expected_index_format=i?DXGI_FORMAT_R32_UINT:DXGI_FORMAT_R16_UINT;
+        expected_base_vertex=i?4:-3;
+        osvgpu_index_buffer(h,index_handle,(DXGI_FORMAT)expected_index_format,4);
+        osvgpu_draw_indexed_instanced(h,3,1,2,expected_base_vertex,0);
+        assert(indexed_submitted==3+i && device.last_error==S_OK);
+    }
+    osvgpu_draw_indexed_instanced(h,3,0,2,0,0);
+    osvgpu_draw_indexed_instanced(h,0,99,2,0,99);
+    assert(indexed_submitted==4 && device.last_error==S_OK);
+    for(UINT i=0;i<2;i++){
+        layout.elements[i].InputSlotClass=D3D10_DDI_INPUT_PER_INSTANCE_DATA;
+        layout.elements[i].InstanceDataStepRate=1;
+    }
+    osvgpu_draw_indexed_instanced(h,3,1,2,expected_base_vertex,0);
+    assert(indexed_submitted==5 && device.last_error==S_OK);
+    for(UINT i=0;i<2;i++){
+        layout.elements[i].InputSlotClass=D3D10_DDI_INPUT_PER_VERTEX_DATA;
+        layout.elements[i].InstanceDataStepRate=0;
+    }
+    expect_indexed=FALSE;
+    osvgpu_draw_instanced(h,3,1,2,0);
+    assert(submitted==2 && device.last_error==S_OK);
+    osvgpu_draw_instanced(h,3,0,2,0);
+    assert(submitted==2 && device.last_error==S_OK);
+    osvgpu_draw_instanced(h,3,1,2,1);
+    assert(submitted==3 && device.last_error==S_OK);
+    device.last_error=S_OK;submitted=1;indexed_submitted=2;expect_indexed=TRUE;
+    assert(osvgpu_build_draw_internal(&device,UINT_MAX,2,TRUE,0,1,0)==DXGI_ERROR_UNSUPPORTED);
+    assert(indexed_submitted==2);
+    osvgpu_index_buffer(h,index_none,DXGI_FORMAT_UNKNOWN,0);
+    assert(osvgpu_build_draw_internal(&device,3,2,TRUE,0,1,0)==DXGI_ERROR_UNSUPPORTED);
+    expect_indexed=FALSE;
+
+    osvgpu_umd_resource sampled_gpu=target;sampled_gpu.allocation=110;
+    osvgpu_umd_srv bound_view={0};bound_view.device=&device;bound_view.resource=&sampled_gpu;
+    osvgpu_umd_sampler bound_sampler={0};bound_sampler.device=&device;
+    bound_sampler.packet_supported=TRUE;
+    bound_sampler.packet=(struct osvgpu_texture_sampler){1,1,3,3,3,0,0,0,0};
+    device.shader_resources[1][3]=&bound_view;device.samplers[1][5]=&bound_sampler;
+    ps.program.srv_mask[0]=8;ps.program.sampler_mask=32;expect_texture=TRUE;
+    assert(osvgpu_build_draw(&device,3,2)==S_OK && submitted==2);
+    device.shader_resources[1][3]=NULL;
+    assert(osvgpu_build_draw(&device,3,2)==DXGI_ERROR_UNSUPPORTED && submitted==2);
+    device.shader_resources[1][3]=&bound_view;sampled_gpu.allocation=target.allocation;
+    assert(osvgpu_build_draw(&device,3,2)==DXGI_ERROR_UNSUPPORTED && submitted==2);
+    sampled_gpu.allocation=110;bound_sampler.packet_supported=FALSE;
+    assert(osvgpu_build_draw(&device,3,2)==DXGI_ERROR_UNSUPPORTED && submitted==2);
+    device.shader_resources[1][3]=NULL;device.samplers[1][5]=NULL;
+    ps.program.srv_mask[0]=0;ps.program.sampler_mask=0;expect_texture=FALSE;
+    submitted=1;
+    device.sample_mask=0;osvgpu_draw(h,3,2);assert(submitted==1);
+    device.sample_mask=UINT_MAX;
+    depth.desc.DepthEnable=TRUE;
+    depth.desc.StencilEnable=TRUE;
+    assert(osvgpu_build_draw(&device,3,2)==S_OK && submitted==2);
+    device.depth_state=NULL;
+    assert(osvgpu_build_draw(&device,3,2)==S_OK && submitted==3);
+    submitted=1;
+    device.depth_state=&depth;
+    depth.desc.DepthEnable=FALSE;
+    depth.desc.StencilEnable=FALSE;
+    osvgpu_umd_resource stencil_resource=target;
+    stencil_resource.allocation=402;
+    stencil_resource.desc.flags=OSVGPU_UMD_RESOURCE_DEPTH;
+    stencil_resource.desc.format=OSVGPU_DXGI_FORMAT_D24_UNORM_S8_UINT;
+    osvgpu_umd_dsv stencil_view={0};
+    stencil_view.resource=&stencil_resource;
+    device.depth_view=&stencil_view;
+    depth.desc.StencilEnable=TRUE;
+    depth.desc.StencilReadMask=0xb4;
+    depth.desc.StencilWriteMask=0x52;
+    depth.desc.FrontFace=(D3D10_DDI_DEPTH_STENCILOP_DESC){1,2,3,4};
+    depth.desc.BackFace=(D3D10_DDI_DEPTH_STENCILOP_DESC){4,5,6,8};
+    device.stencil_ref=0x87;
+    HRESULT (APIENTRY *previous_render)(HANDLE,D3DDDICB_RENDER *)=callbacks.pfnRenderCb;
+    target.desc.flags=OSVGPU_UMD_RESOURCE_TILED_MIPS | (1u << OSVGPU_UMD_RESOURCE_MIP_SHIFT);
+    callbacks.pfnRenderCb=capture_stencil_draw;
+    assert(osvgpu_build_draw(&device,3,2)==S_OK);
+    osvgpu_umd_resource tiled_backing=target;
+    tiled_backing.allocation=403;
+    target.desc.flags=0;
+    target.tiled_render_backing[0]=&tiled_backing;
+    device.batched_color_copy=TRUE;
+    callbacks.pfnRenderCb=capture_batched_backing;
+    assert(osvgpu_build_draw(&device,3,2)==S_OK);
+    assert(target.gpu_copy_written && !device.render_pending);
+    target.gpu_copy_written=FALSE;
+    target.tiled_render_backing[0]=NULL;
+    device.batched_color_copy=FALSE;
+    callbacks.pfnRenderCb=previous_render;
+    depth.desc.StencilEnable=FALSE;
+    device.depth_view=NULL;
+    vs.program.local_bytes=16;
+    assert(osvgpu_build_draw(&device,3,2)==DXGI_ERROR_UNSUPPORTED && submitted==1);
+    vs.program.local_bytes=0;
+    device.allocation_list_size=3;
+    assert(osvgpu_build_draw(&device,3,2)==DXGI_ERROR_UNSUPPORTED && submitted==1);
+    device.allocation_list_size=35;
+    raster.desc.ScissorEnable=TRUE;device.scissor_count=1;
+    device.scissors[0]=(D3D10_DDI_RECT){-4,-3,-1,20};
+    assert(osvgpu_build_draw(&device,3,2)==S_OK && submitted==1);
+    const D3D10_DDI_VIEWPORT viewports[]={
+        {0,0,64,32,0,1},{16,8,8,8,0,1}
+    };
+    const D3D10_DDI_RECT scissors[]={{-4,-3,12,20},{24,8,32,16}};
+    osvgpu_viewports(h,2,0,viewports);
+    osvgpu_scissors(h,0,1,NULL);
+    assert(osvgpu_build_draw(&device,3,2)==S_OK && submitted==1);
+    osvgpu_scissors(h,2,0,scissors);
+    osvgpu_viewports(h,0,2,NULL);
+    assert(osvgpu_build_draw(&device,3,2)==S_OK && submitted==1);
+    osvgpu_viewports(h,2,0,viewports);
+    raster.desc.MultisampleEnable=TRUE;
+    raster.desc.AntialiasedLineEnable=TRUE;
+    expected_flags=OSVGPU_DRAW_SCISSOR;
+    assert(osvgpu_build_draw(&device,3,2)==S_OK && submitted==2);
+    osvgpu_viewports(h,1,1,viewports);
+    raster.desc.ScissorEnable=FALSE;raster.desc.CullMode=D3D10_DDI_CULL_FRONT;
+    raster.desc.FrontCounterClockwise=TRUE;raster.desc.FillMode=D3D10_DDI_FILL_WIREFRAME;
+    raster.desc.DepthClipEnable=FALSE;
+    assert(osvgpu_build_draw(&device,3,2)==DXGI_ERROR_UNSUPPORTED && submitted==2);
+    raster.desc.MultisampleEnable=FALSE;
+    raster.desc.AntialiasedLineEnable=FALSE;
+    expected_flags=OSVGPU_DRAW_FRONT_CCW|OSVGPU_DRAW_CULL_FRONT|
+        OSVGPU_DRAW_WIREFRAME|OSVGPU_DRAW_NO_DEPTH_CLIP;
+    assert(osvgpu_build_draw(&device,3,2)==S_OK && submitted==3);
+    device.raster_state=NULL;expected_flags=OSVGPU_DRAW_CULL_BACK;
+    assert(osvgpu_build_draw(&device,3,2)==S_OK && submitted==4);
+    expect_clear=TRUE;FLOAT color[4]={1,0,0,1};
+    assert(osvgpu_submit_graphics_clear(&device,&target,color,OSVGPU_WDDM_COMMAND_CLEAR_TARGET)==S_OK);
+    assert(submitted==5 && !device.render_pending);
+    expect_clear=FALSE;expect_cbuf=TRUE;
+    osvgpu_umd_resource cb={0};cb.magic=OSVGPU_UMD_RESOURCE_HANDLE_MAGIC;
+    cb.device=&device;cb.allocated=cb.resident=TRUE;cb.allocation=104;
+    cb.bind_flags=D3D10_DDI_BIND_CONSTANT_BUFFER;
+    cb.desc.flags=OSVGPU_UMD_RESOURCE_BUFFER;cb.desc.width=cb.desc.pitch=48;
+    cb.desc.height=1;cb.desc.allocation_bytes=4096;
+    D3D10DDI_HRESOURCE cb_handle={&cb},unbound={0};
+    osvgpu_vs_cbufs(h,3,1,&cb_handle);osvgpu_ps_cbufs(h,0,1,&cb_handle);
+    assert(device.constant_buffers[0][3]==&cb && device.constant_buffers[1][0]==&cb);
+    vs.program.cb_mask=8;ps.program.cb_mask=1;
+    assert(osvgpu_build_draw(&device,3,2)==S_OK && submitted==6);
+    osvgpu_ps_cbufs(h,0,1,&unbound);
+    assert(osvgpu_build_draw(&device,3,2)==DXGI_ERROR_UNSUPPORTED && submitted==6);
+    callbacks.pfnAllocateCb=allocate_zero;callbacks.pfnDeallocateCb=free_zero;
+    callbacks.pfnMakeResidentCb=resident_zero;callbacks.pfnEvictCb=evict_zero;
+    device.paging_queue_created=TRUE;device.paging_queue=77;expect_zero=TRUE;
+    assert(osvgpu_build_draw(&device,3,2)==S_OK && submitted==7);
+    assert(osvgpu_build_draw(&device,3,2)==S_OK && submitted==8);
+    assert(zero_allocated==1 && zero_resident==1 && device.zero_cbuf);
+    osvgpu_release_internal_buffer(device.zero_cbuf);
+    HeapFree(GetProcessHeap(),0,device.zero_cbuf);device.zero_cbuf=NULL;expect_zero=FALSE;
+    assert(zero_evicted==1 && zero_freed==1);
+    vs.program.cb_mask=ps.program.cb_mask=0;expect_cbuf=FALSE;
+    cb.allocated=cb.resident=FALSE;osvgpu_destroy_resource(h,cb_handle);
+    assert(device.constant_buffers[0][3]==NULL && cb.magic==0);
+    osvgpu_umd_resource second=target;
+    second.allocation=499;
+    osvgpu_umd_rtv second_view={.magic=OSVGPU_UMD_VIEW_HANDLE_MAGIC,.resource=&second};
+    device.render_target_count=2;device.render_targets[1]=&second_view;
+    callbacks.pfnRenderCb=capture_mrt_draw;
+    assert(osvgpu_build_draw(&device,3,2)==S_OK && submitted==9);
+    second.allocation=target.allocation;
+    assert(osvgpu_build_draw(&device,3,2)==DXGI_ERROR_UNSUPPORTED && submitted==9);
+    callbacks.pfnRenderCb=previous_render;
+    device.render_target_count=1;device.render_targets[1]=NULL;
+    /* Destroy bound state clears the retained pointer; foreign state is rejected. */
+    D3D10DDI_HDEPTHSTENCILSTATE dh={&depth};
+    osvgpu_destroy_depth_state(h,dh);assert(device.depth_state==NULL && depth.magic==0);
+    osvgpu_umd_device foreign={0};depth.magic=OSVGPU_DEPTH_MAGIC;depth.device=&foreign;
+    osvgpu_set_depth_state(h,dh,0);
+    assert(device.depth_state==NULL && FAILED(device.last_error));
+    assert(osvgpu_calc_private_blend_state_size(h,NULL)==(SIZE_T)-1);
+    /* Default UMD must reject/free a compiler result needing unbound CBs. */
+    osvgpu_umd_shader *requiring=calloc(1,sizeof(*requiring)+12);assert(requiring);
+    requiring->device=&device;requiring->stage=1;requiring->dwords=3;
+    device.compiler_attempted=TRUE;device.compiler_status=S_OK;
+    device.compile_native=compile_requiring_cb;device.free_native=release_cb_program;
+    osvgpu_compile_owned_shader(requiring);
+    assert(requiring->native_status==DXGI_ERROR_UNSUPPORTED && !requiring->program.code);
+    assert(!requiring->program_resource.allocated && cb_program_freed==1);free(requiring);
+    /* Unknown allocation ownership is cached, never retried or freed early. */
+    osvgpu_umd_device failed_device={0};D3DDDI_DEVICECALLBACKS failed_callbacks={0};
+    failed_callbacks.pfnAllocateCb=fail_zero_allocation;failed_callbacks.pfnDeallocateCb=free_zero;
+    failed_device.callbacks=&failed_callbacks;osvgpu_umd_resource *missing=NULL;
+    assert(osvgpu_get_zero_cbuf(&failed_device,&missing)==E_FAIL && missing==NULL);
+    assert(osvgpu_get_zero_cbuf(&failed_device,&missing)==E_FAIL && failed_zero_attempts==1);
+    assert(failed_device.zero_cbuf && !failed_device.zero_cbuf->pixels);
+    osvgpu_release_internal_buffer(failed_device.zero_cbuf);
+    HeapFree(GetProcessHeap(),0,failed_device.zero_cbuf);
+    /* The mock published no MDL; only the test can prove freeing is safe. */
+    assert(VirtualFree(failed_zero_backing,0,MEM_RELEASE));
+    puts("UMD draw packet/lifetime CPU tests passed");return 0;
+}

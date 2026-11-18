@@ -1,0 +1,62 @@
+#ifndef OSVGPU_ESCAPE_H
+#define OSVGPU_ESCAPE_H
+
+#include <stdint.h>
+
+#define OSVGPU_ESCAPE_MAGIC 0x4556474fu
+#define OSVGPU_ESCAPE_VERSION 1u
+#define OSVGPU_ESCAPE_COPY16 1u
+#define OSVGPU_ESCAPE_COPY_PAGE 2u
+#define OSVGPU_ESCAPE_GRAPHICS_INIT 3u
+#define OSVGPU_ESCAPE_GRAPHICS_CLEAR 4u
+#define OSVGPU_ESCAPE_PAGE_BYTES 4096u
+#define OSVGPU_ESCAPE_FORMAT_B8G8R8A8_UNORM 87u
+#define OSVGPU_ESCAPE_FORMAT_R8G8B8A8_UNORM 28u
+
+#define OSVGPU_ESCAPE_FORMAT_IS_RGBA8(format) \
+    ((format) == OSVGPU_ESCAPE_FORMAT_B8G8R8A8_UNORM || \
+     (format) == OSVGPU_ESCAPE_FORMAT_R8G8B8A8_UNORM)
+
+typedef struct osvgpu_escape_packet {
+    uint32_t magic;
+    uint32_t version;
+    uint32_t operation;
+    uint32_t status;
+    uint32_t payload[4];
+} osvgpu_escape_packet;
+
+/* Bounded private request for clearing a tracked, system-memory render
+ * allocation through the Ada graphics channel. rgba contains float bit
+ * patterns, matching the D3D10 ClearRenderTargetView argument. */
+typedef struct osvgpu_escape_graphics_clear {
+    uint32_t magic;
+    uint32_t version;
+    uint32_t operation;
+    uint32_t status;
+    uint64_t target_gpu_va;
+    uint32_t width;
+    uint32_t height;
+    uint32_t pitch;
+    uint32_t format;
+    float rgba[4];
+} osvgpu_escape_graphics_clear;
+
+typedef struct osvgpu_escape_page_packet {
+    uint32_t magic;
+    uint32_t version;
+    uint32_t operation;
+    uint32_t status;
+    uint8_t payload[OSVGPU_ESCAPE_PAGE_BYTES];
+} osvgpu_escape_page_packet;
+
+#if defined(__cplusplus)
+static_assert(sizeof(osvgpu_escape_packet) == 32, "escape packet ABI");
+static_assert(sizeof(osvgpu_escape_page_packet) == 4112, "page escape packet ABI");
+#else
+_Static_assert(sizeof(osvgpu_escape_packet) == 32, "escape packet ABI");
+_Static_assert(sizeof(osvgpu_escape_graphics_clear) == 56,
+               "graphics clear escape ABI");
+_Static_assert(sizeof(osvgpu_escape_page_packet) == 4112, "page escape packet ABI");
+#endif
+
+#endif

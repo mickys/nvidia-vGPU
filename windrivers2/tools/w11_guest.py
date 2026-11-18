@@ -1,0 +1,182 @@
+#!/usr/bin/env python3
+r"""QGA helper for the windrivers Windows pool guests on host `edi`.
+
+Subcommands:
+  push <domain> <local-dir>              copy every file in local-dir to C:\ProgramData\osvgpu
+  pull <domain> <remote-file> <local-file> copy one file from the guest via QGA
+  install <domain>                       run osvgpu-install-wddm.exe against the pushed INF
+  device-id <domain>                     print the vGPU PnP instance ID
+  restart-device <domain>                pnputil /restart-device on the vGPU
+  exec <domain> <path> [args...]         run a guest command, print exit code + output
+  traces <domain>                        reg query the osvgpu-wddm Parameters trace values
+
+Every host round trip goes through `ssh edi virsh qemu-agent-command` with a
+timeout; all JSON is built with json.dumps (never hand-escaped).
+"""
+import base64
+import json
+import shlex
+import subprocess
+import sys
+import time
+
+HOST = "edi"
+REMOTE_DIR = r"C:\ProgramData\osvgpu"
+TRACE_KEY = r"HKLM\SYSTEM\CurrentControlSet\Services\osvgpu-wddm\Parameters"
+HWID = "VEN_10DE&DEV_26B1"
+
+
+def qga(domain, name, args, timeout=45):
+    payload = json.dumps({"execute": name, "arguments": args})
+    cmd = ["ssh", "-o", "ConnectTimeout=10", HOST,
+           "timeout", str(timeout), "virsh", "qemu-agent-command",
+           domain, "--timeout", str(max(1, timeout - 5)), shlex.quote(payload)]
+    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout + 20)
+    if proc.returncode != 0:
+        raise RuntimeError(f"virsh/qga transport failed: {proc.stderr.strip()[:400]}")
+    try:
+        resp = json.loads(proc.stdout)
+    except json.JSONDecodeError:
+        raise RuntimeError(f"non-JSON QGA reply: {proc.stdout[:400]}")
+    if "error" in resp:
+        raise RuntimeError(f"QGA error: {resp['error']}")
+    return resp.get("return", {})
+
+
+def guest_exec(domain, path, arg, timeout=120):
+    ret = qga(domain, "guest-exec",
+              {"path": path, "arg": arg, "capture-output": True})
+    pid = ret["pid"]
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        st = qga(domain, "guest-exec-status", {"pid": pid})
+        if st.get("exited"):
+            out = base64.b64decode(st.get("out-data", "")).decode("utf-8", "replace")
+            err = base64.b64decode(st.get("err-data", "")).decode("utf-8", "replace")
+            return st.get("exitcode"), out, err
+        time.sleep(2)
+    raise RuntimeError(f"guest-exec pid {pid} did not exit within {timeout}s")
+
+
+def push_file(domain, local_path, remote_path):
+    data = open(local_path, "rb").read()
+    handle = qga(domain, "guest-file-open", {"path": remote_path, "mode": "wb"})
+    if isinstance(handle, dict):
+        handle = handle["handle"]
+    try:
+        for off in range(0, len(data), 32768):
+            chunk = base64.b64encode(data[off:off + 32768]).decode()
+            qga(domain, "guest-file-write", {"handle": handle, "buf-b64": chunk})
+    finally:
+        qga(domain, "guest-file-close", {"handle": handle})
+    return len(data)
+
+
+def pull_file(domain, remote_path, local_path):
+    import os
+    parent = os.path.dirname(os.path.abspath(local_path))
+    os.makedirs(parent, exist_ok=True)
+    handle = qga(domain, "guest-file-open", {"path": remote_path, "mode": "rb"})
+    if isinstance(handle, dict):
+        handle = handle["handle"]
+    total = 0
+    try:
+        with open(local_path, "wb") as output:
+            while True:
+                result = qga(domain, "guest-file-read",
+                             {"handle": handle, "count": 32768})
+                chunk = base64.b64decode(result.get("buf-b64", ""))
+                output.write(chunk)
+                total += len(chunk)
+                if result.get("eof"):
+                    break
+                if not chunk:
+                    raise RuntimeError("guest-file-read made no progress before EOF")
+    finally:
+        qga(domain, "guest-file-close", {"handle": handle})
+    return total
+
+
+def cmd_push(domain, local_dir):
+    guest_exec(domain,
+               "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe",
+               ["-NoProfile", "-NonInteractive", "-Command",
+                f"New-Item -ItemType Directory -Force -Path '{REMOTE_DIR}' | Out-Null"])
+    import os
+    for name in sorted(os.listdir(local_dir)):
+        path = os.path.join(local_dir, name)
+        if os.path.isfile(path):
+            n = push_file(domain, path, REMOTE_DIR + "\\" + name)
+            print(f"pushed {name} ({n} bytes)")
+
+
+def cmd_install(domain):
+    rc, out, err = guest_exec(domain, REMOTE_DIR + "\\osvgpu-install-wddm.exe",
+                              [REMOTE_DIR + "\\osvgpu-wddm.inf"], timeout=180)
+    print(f"exitcode={rc}\nstdout:\n{out}\nstderr:\n{err}")
+
+
+def find_device(domain):
+    rc, out, err = guest_exec(
+        domain, "C:\\Windows\\System32\\pnputil.exe",
+        ["/enum-devices", "/deviceids"], timeout=60)
+    if rc != 0:
+        raise RuntimeError(f"pnputil failed rc={rc}: {err}")
+    instance = None
+    for block in out.split("Instance ID"):
+        for line in block.splitlines():
+            line = line.strip()
+            if HWID in line.upper() and line.upper().startswith("PCI\\"):
+                instance = line
+    return instance, out
+
+
+def cmd_device_id(domain):
+    instance, out = find_device(domain)
+    print(instance if instance else "NOT FOUND")
+    if not instance:
+        print(out)
+
+
+def cmd_restart_device(domain):
+    instance, _ = find_device(domain)
+    if not instance:
+        print("device NOT FOUND; cannot restart")
+        sys.exit(1)
+    rc, out, err = guest_exec(domain, "C:\\Windows\\System32\\pnputil.exe",
+                              ["/restart-device", instance], timeout=120)
+    print(f"instance={instance}\nexitcode={rc}\nstdout:\n{out}\nstderr:\n{err}")
+
+
+def cmd_traces(domain):
+    rc, out, err = guest_exec(
+        domain, "C:\\Windows\\System32\\reg.exe",
+        ["query", TRACE_KEY], timeout=60)
+    print(f"exitcode={rc}\n{out}\n{err}")
+
+
+def cmd_exec(domain, path, *arg):
+    rc, out, err = guest_exec(domain, path, list(arg), timeout=180)
+    print(f"exitcode={rc}\nstdout:\n{out}\nstderr:\n{err}")
+
+
+def cmd_pull(domain, remote_path, local_path):
+    print(f"pulled {remote_path} ({pull_file(domain, remote_path, local_path)} bytes) to {local_path}")
+
+
+def main():
+    if len(sys.argv) < 3:
+        print(__doc__)
+        sys.exit(2)
+    cmd, domain = sys.argv[1], sys.argv[2]
+    {"push": lambda: cmd_push(domain, sys.argv[3]),
+     "install": lambda: cmd_install(domain),
+     "device-id": lambda: cmd_device_id(domain),
+     "restart-device": lambda: cmd_restart_device(domain),
+     "traces": lambda: cmd_traces(domain),
+     "pull": lambda: cmd_pull(domain, sys.argv[3], sys.argv[4]),
+     "exec": lambda: cmd_exec(domain, sys.argv[3], *sys.argv[4:])}[cmd]()
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,320 @@
+/* SPDX-License-Identifier: MIT */
+static void *mip_test_mapping;
+static unsigned mip_test_locks,mip_test_unlocks;
+static BOOL mip_test_read_write;
+static HRESULT APIENTRY mip_lock_test(HANDLE h,D3DDDICB_LOCK *lock)
+{
+    (void)h;assert(lock->hAllocation==991 && lock->Flags.LockEntire && !lock->Flags.ReadOnly &&
+        lock->Flags.WriteOnly==!mip_test_read_write);
+    mip_test_locks++;lock->pData=mip_test_mapping;return S_OK;
+}
+static HRESULT APIENTRY mip_unlock_test(HANDLE h,const D3DDDICB_UNLOCK *unlock)
+{
+    (void)h;assert(unlock->NumAllocations==1 && unlock->phAllocations[0]==991);
+    mip_test_unlocks++;return S_OK;
+}
+static HRESULT APIENTRY mip_allocate_test(HANDLE h, D3DDDICB_ALLOCATE *a)
+{
+    (void)h;
+    assert(a->NumAllocations==1 && a->pAllocationInfo2);
+    D3DDDI_ALLOCATIONINFO2 *info=a->pAllocationInfo2;
+    const osvgpu_umd_resource_desc *desc=info->pPrivateDriverData;
+    struct osvgpu_mip_layout layout;
+    assert(desc->flags==(OSVGPU_UMD_RESOURCE_TILED_MIPS|(3u<<8)));
+    assert(!osvgpu_mip_layout_from_resource(desc->width,desc->height,desc->pitch,
+        desc->allocation_bytes,desc->flags,&layout));
+    assert(desc->allocation_bytes==4096 && desc->user_address==(UINT64)(ULONG_PTR)info->pSystemMem);
+    for(UINT mip=0;mip<3;++mip) for(UINT y=0;y<layout.levels[mip].height;++y)
+        for(UINT x=0;x<layout.levels[mip].width;++x) {
+            uint32_t offset,value;
+            assert(!osvgpu_mip_texel_offset(&layout,mip,x,y,&offset));
+            memcpy(&value,(BYTE *)info->pSystemMem+offset,4);
+            assert(value==(0xff000000u|(mip<<16)|(y<<8)|x));
+        }
+    info->hAllocation=991;return S_OK;
+}
+static void test_mip_resource_creation(void)
+{
+    osvgpu_umd_device d={0};D3D10DDI_HDEVICE dh={&d};
+    D3DDDI_DEVICECALLBACKS cb={0};cb.pfnAllocateCb=mip_allocate_test;
+    d.magic=OSVGPU_UMD_DEVICE_HANDLE_MAGIC;d.callbacks=&cb;
+    D3D10DDI_MIPINFO mip[3]={{0}};
+    D3D10_DDIARG_SUBRESOURCE_UP initial[3]={{0}};
+    uint32_t pixels[3][2][8];
+    for(UINT i=0;i<3;++i) {
+        mip[i].TexelWidth=4u>>i;mip[i].TexelHeight=i?1:2;mip[i].TexelDepth=1;
+        initial[i].pSysMem=pixels[i];initial[i].SysMemPitch=32;
+        for(UINT y=0;y<2;++y)for(UINT x=0;x<8;++x)pixels[i][y][x]=0xff000000u|(i<<16)|(y<<8)|x;
+    }
+    D3D10DDIARG_CREATERESOURCE args={0};
+    args.ResourceDimension=D3D10DDIRESOURCE_TEXTURE2D;args.Usage=D3D10_DDI_USAGE_DEFAULT;
+    args.BindFlags=D3D10_DDI_BIND_SHADER_RESOURCE;args.Format=DXGI_FORMAT_B8G8R8A8_UNORM;
+    args.MipLevels=3;args.ArraySize=1;args.SampleDesc.Count=1;
+    args.pMipInfoList=mip;args.pInitialDataUP=initial;
+    assert(osvgpu_calc_private_resource_size(dh,&args)==sizeof(osvgpu_umd_resource));
+    osvgpu_umd_resource resource={0};D3D10DDI_HRESOURCE rh={&resource};D3D10DDI_HRTRESOURCE rt={0};
+    osvgpu_create_resource(dh,&args,rh,rt);
+    assert(resource.allocated && resource.allocation==991);
+    D3D10DDIARG_CREATESHADERRESOURCEVIEW view={0};view.hDrvResource=rh;
+    view.Format=args.Format;view.ResourceDimension=D3D10DDIRESOURCE_TEXTURE2D;
+    view.Tex2D.ArraySize=1;view.Tex2D.MostDetailedMip=1;view.Tex2D.MipLevels=2;
+    assert(osvgpu_calc_srv(dh,&view)==sizeof(osvgpu_umd_srv));
+    osvgpu_umd_srv srv={0};D3D10DDI_HSHADERRESOURCEVIEW sh={&srv};D3D10DDI_HRTSHADERRESOURCEVIEW sr={0};
+    osvgpu_create_srv(dh,&view,sh,sr);assert(srv.first_mip==1 && srv.mip_count==2);
+    osvgpu_destroy_srv(dh,sh);assert(!d.srv_list);
+    view.Tex2D.MipLevels=3;assert(osvgpu_calc_srv(dh,&view)==(SIZE_T)-1);
+    view.Tex2D.MostDetailedMip=UINT_MAX;assert(osvgpu_calc_srv(dh,&view)==(SIZE_T)-1);
+    cb.pfnLockCb=mip_lock_test;cb.pfnUnlockCb=mip_unlock_test;
+    mip_test_mapping=resource.pixels;
+    BYTE snapshot[4096];memcpy(snapshot,resource.pixels,sizeof(snapshot));
+    uint32_t replacement=0x12345678;
+    D3D10_DDI_BOX box={1,0,0,2,1,1};
+    osvgpu_update_buffer(dh,rh,1,&box,&replacement,4,0);
+    assert(d.last_error==S_OK && mip_test_locks==1 && mip_test_unlocks==1);
+    /* Mip1 starts at512; its second texel is at516, independent of helper. */
+    memcpy(snapshot+516,&replacement,4);
+    assert(!memcmp(snapshot,resource.pixels,sizeof(snapshot)));
+    osvgpu_update_buffer(dh,rh,3,NULL,&replacement,4,0);
+    assert(FAILED(d.last_error) && mip_test_locks==1);
+    box.right=3;osvgpu_update_buffer(dh,rh,1,&box,&replacement,4,0);
+    assert(FAILED(d.last_error) && mip_test_locks==1);
+    mip_test_mapping=NULL;box.right=2;
+    osvgpu_update_buffer(dh,rh,1,&box,&replacement,4,0);
+    assert(d.last_error==E_FAIL && mip_test_locks==2 && mip_test_unlocks==2);
+    args.BindFlags |= D3D10_DDI_BIND_RENDER_TARGET;
+    args.MiscFlags = D3D10_DDI_RESOURCE_AUTO_GEN_MIP_MAP;
+    assert(osvgpu_calc_private_resource_size(dh,&args)==sizeof(osvgpu_umd_resource));
+    args.BindFlags &= ~D3D10_DDI_BIND_RENDER_TARGET;
+    args.MiscFlags = 0;
+
+    /* Narrow the view to levels one and two. Generation must leave the
+     * leading levels and allocation padding untouched. */
+    resource.auto_mips = TRUE;
+    srv = (osvgpu_umd_srv){.device=&d,.resource=&resource,.first_mip=1,.mip_count=2};
+    mip_test_mapping = resource.pixels;
+    mip_test_read_write = TRUE;
+    memcpy(snapshot,resource.pixels,sizeof(snapshot));
+    const uint32_t endpoints[] = {0xff000000,0xffffffff}, expected = 0xff808080;
+    memcpy((BYTE *)resource.pixels+512,endpoints,sizeof(endpoints));
+    memcpy(snapshot+512,endpoints,sizeof(endpoints));
+    struct osvgpu_mip_layout layout;
+    uint32_t last;
+    assert(!osvgpu_mip_layout_from_resource(resource.desc.width,resource.desc.height,
+        resource.desc.pitch,resource.desc.allocation_bytes,resource.desc.flags,&layout));
+    assert(!osvgpu_mip_texel_offset(&layout,2,0,0,&last));
+    memcpy(snapshot+last,&expected,4);
+    osvgpu_gen_mips(dh,sh);
+    assert(d.last_error==S_OK && mip_test_locks==3 && mip_test_unlocks==3);
+    assert(!memcmp(snapshot,resource.pixels,sizeof(snapshot)));
+    mip_test_read_write = FALSE;
+    VirtualFree(resource.pixels,0,MEM_RELEASE);
+    mip[1].TexelWidth=3;assert(osvgpu_calc_private_resource_size(dh,&args)==(SIZE_T)-1);mip[1].TexelWidth=2;
+    initial[2].SysMemPitch=3;assert(osvgpu_calc_private_resource_size(dh,&args)==(SIZE_T)-1);initial[2].SysMemPitch=32;
+    args.BindFlags|=D3D10_DDI_BIND_RENDER_TARGET;assert(osvgpu_calc_private_resource_size(dh,&args)==(SIZE_T)-1);
+}
+
+static HRESULT APIENTRY tiled_color_allocate_test(HANDLE h, D3DDDICB_ALLOCATE *args)
+{
+    (void)h;
+    assert(args->NumAllocations==1);
+    D3DDDI_ALLOCATIONINFO2 *info=args->pAllocationInfo2;
+    const osvgpu_umd_resource_desc *desc=info->pPrivateDriverData;
+    assert(desc->format==DXGI_FORMAT_R8G8B8A8_UNORM);
+    assert(desc->flags==(OSVGPU_UMD_RESOURCE_TILED_MIPS|(1u<<OSVGPU_UMD_RESOURCE_MIP_SHIFT)));
+    assert(desc->width==17 && desc->height==9 && desc->pitch==128);
+    assert(desc->allocation_bytes==4096);
+    struct osvgpu_mip_layout layout;
+    assert(!osvgpu_mip_layout_from_resource(desc->width,desc->height,desc->pitch,
+        desc->allocation_bytes,desc->flags,&layout));
+    for(UINT y=0;y<9;y++)for(UINT x=0;x<17;x++){
+        uint32_t offset,value;
+        assert(!osvgpu_mip_texel_offset(&layout,0,x,y,&offset));
+        memcpy(&value,(const BYTE *)info->pSystemMem+offset,4);
+        assert(value==(0xff000000u|(y<<8)|x));
+    }
+    info->hAllocation=992;
+    return S_OK;
+}
+
+static void test_tiled_color_creation(void)
+{
+    osvgpu_umd_device device={0};
+    device.magic=OSVGPU_UMD_DEVICE_HANDLE_MAGIC;
+    D3D10DDI_HDEVICE h={&device};
+    D3DDDI_DEVICECALLBACKS callbacks={0};
+    callbacks.pfnAllocateCb=tiled_color_allocate_test;
+    device.callbacks=&callbacks;
+    uint32_t pixels[9][17];
+    for(UINT y=0;y<9;y++)for(UINT x=0;x<17;x++)pixels[y][x]=0xff000000u|(y<<8)|x;
+    D3D10DDI_MIPINFO mip={0};
+    mip.TexelWidth=17;mip.TexelHeight=9;mip.TexelDepth=1;
+    D3D10_DDIARG_SUBRESOURCE_UP initial={0};
+    initial.pSysMem=pixels;initial.SysMemPitch=sizeof(pixels[0]);
+    D3D10DDIARG_CREATERESOURCE args={0};
+    args.ResourceDimension=D3D10DDIRESOURCE_TEXTURE2D;
+    args.Usage=D3D10_DDI_USAGE_DEFAULT;
+    args.BindFlags=D3D10_DDI_BIND_RENDER_TARGET|D3D10_DDI_BIND_SHADER_RESOURCE;
+    args.Format=DXGI_FORMAT_R8G8B8A8_UNORM;
+    args.MipLevels=args.ArraySize=args.SampleDesc.Count=1;
+    args.pMipInfoList=&mip;args.pInitialDataUP=&initial;
+    osvgpu_umd_resource resource={0};
+    D3D10DDI_HRESOURCE rh={&resource};
+    D3D10DDI_HRTRESOURCE rt={0};
+    osvgpu_create_resource(h,&args,rh,rt);
+    assert(resource.allocated && resource.allocation==992);
+    VirtualFree(resource.pixels,0,MEM_RELEASE);
+}
+
+static BYTE *mip_copy_a,*mip_copy_b;
+static UINT mip_copy_locks,mip_copy_unlocks,mip_copy_fail;
+static HRESULT APIENTRY mip_copy_lock(HANDLE h,D3DDDICB_LOCK *lock)
+{
+    (void)h;assert(lock->Flags.LockEntire);++mip_copy_locks;
+    if(mip_copy_locks==mip_copy_fail)return E_OUTOFMEMORY;
+    assert(lock->hAllocation==1501 || lock->hAllocation==1502);
+    lock->pData=lock->hAllocation==1501?mip_copy_a:mip_copy_b;return S_OK;
+}
+static HRESULT APIENTRY mip_copy_unlock(HANDLE h,const D3DDDICB_UNLOCK *unlock)
+{
+    (void)h;assert(unlock->NumAllocations==1 || unlock->NumAllocations==2);
+    for(UINT i=0;i<unlock->NumAllocations;++i)
+        assert(unlock->phAllocations[i]==1501 || unlock->phAllocations[i]==1502);
+    ++mip_copy_unlocks;return S_OK;
+}
+static HRESULT APIENTRY capture_gpu_color_copy(HANDLE handle, D3DDDICB_RENDER *render)
+{
+    const osvgpu_umd_device *device=handle;
+    const osvgpu_wddm_color_copy *copy=device->command_buffer;
+    assert(render->CommandLength==sizeof(*copy) && render->NumAllocations==2);
+    assert(copy->operation==OSVGPU_WDDM_COMMAND_COPY_COLOR);
+    assert(copy->source_x==3 && copy->source_y==7);
+    assert(copy->destination_x==1 && copy->destination_y==8);
+    assert(copy->width==33 && copy->height==3);
+    assert(device->allocation_list[0].hAllocation==1501 &&
+        !device->allocation_list[0].WriteOperation);
+    assert(device->allocation_list[1].hAllocation==1502 &&
+        device->allocation_list[1].WriteOperation);
+    return S_OK;
+}
+
+static void test_mip_copies(void)
+{
+    osvgpu_umd_device d={0};D3D10DDI_HDEVICE dh={&d};
+    D3DDDI_DEVICECALLBACKS cb={0};cb.pfnLockCb=mip_copy_lock;cb.pfnUnlockCb=mip_copy_unlock;
+    d.magic=OSVGPU_UMD_DEVICE_HANDLE_MAGIC;d.callbacks=&cb;
+    struct osvgpu_mip_layout layout;assert(!osvgpu_mip_layout_make(67,19,7,&layout));
+    UINT bytes=(layout.bytes+4095u)&~4095u;
+    mip_copy_a=calloc(1,bytes);mip_copy_b=calloc(1,bytes);assert(mip_copy_a && mip_copy_b);
+    osvgpu_umd_resource a={0},b={0};a.magic=b.magic=OSVGPU_UMD_RESOURCE_HANDLE_MAGIC;
+    a.device=b.device=&d;a.allocated=b.allocated=TRUE;a.allocation=1501;b.allocation=1502;
+    a.desc.width=b.desc.width=67;a.desc.height=b.desc.height=19;
+    a.desc.format=b.desc.format=DXGI_FORMAT_B8G8R8A8_UNORM;
+    a.desc.pitch=layout.levels[0].row_bytes;b.desc.pitch=320;
+    a.desc.allocation_bytes=b.desc.allocation_bytes=bytes;
+    a.desc.flags=OSVGPU_UMD_RESOURCE_TILED_MIPS|(7u<<8);
+    a.usage=D3D10_DDI_USAGE_DEFAULT;b.usage=D3D10_DDI_USAGE_STAGING;
+    D3D10DDI_HRESOURCE ah={&a},bh={&b};
+    for(UINT m=0;m<7;++m)for(UINT y=0;y<layout.levels[m].height;++y)
+        for(UINT x=0;x<layout.levels[m].width;++x) {
+            uint32_t offset,value=0xff000000u|(m<<16)|(y<<8)|x;
+            assert(!osvgpu_mip_texel_offset(&layout,m,x,y,&offset));memcpy(mip_copy_a+offset,&value,4);
+        }
+    for(UINT m=0;m<7;++m) {
+        memset(mip_copy_b,0xa5,bytes);osvgpu_copy_region(dh,bh,0,0,0,0,ah,m,NULL);
+        assert(d.last_error==S_OK);
+        for(UINT y=0;y<19;++y)for(UINT x=0;x<80;++x) {
+            uint32_t value;memcpy(&value,mip_copy_b+y*320+x*4,4);
+            assert(value==((y<layout.levels[m].height && x<layout.levels[m].width)?
+                (0xff000000u|(m<<16)|(y<<8)|x):0xa5a5a5a5u));
+        }
+    }
+    /* Linear staging -> a selected mip, cropped source and destination. */
+    uint32_t values[2]={0x12345678,0xabcdef01};memcpy(mip_copy_b+8,values,8);
+    D3D10_DDI_BOX box={2,0,0,4,1,1};
+    osvgpu_copy_region(dh,ah,1,1,0,0,bh,0,&box);assert(d.last_error==S_OK);
+    memset(mip_copy_b,0,bytes);osvgpu_copy_region(dh,bh,0,0,0,0,ah,1,NULL);
+    assert(d.last_error==S_OK && !memcmp(mip_copy_b+4,values,8));
+    UINT before=mip_copy_locks;
+    osvgpu_copy_region(dh,bh,0,UINT_MAX,0,0,ah,1,NULL);
+    assert(FAILED(d.last_error) && mip_copy_locks==before);
+    osvgpu_copy_region(dh,bh,0,0,0,0,ah,7,NULL);
+    assert(FAILED(d.last_error) && mip_copy_locks==before);
+    mip_copy_fail=before+2;UINT unlocks=mip_copy_unlocks;
+    osvgpu_copy_region(dh,bh,0,0,0,0,ah,1,NULL);
+    assert(d.last_error==E_OUTOFMEMORY && mip_copy_unlocks==unlocks+1);mip_copy_fail=0;
+    before=mip_copy_locks;unlocks=mip_copy_unlocks;
+    const D3D10_DDI_BOX self_box={3,2,0,5,3,1};
+    osvgpu_copy_region(dh,ah,1,1,0,0,ah,0,&self_box);
+    assert(d.last_error==S_OK && mip_copy_locks==before+1 && mip_copy_unlocks==unlocks+1);
+    for(UINT x=0;x<4;x++) {
+        uint32_t offset,value;
+        assert(!osvgpu_mip_texel_offset(&layout,1,x,0,&offset));
+        memcpy(&value,mip_copy_a+offset,4);
+        assert(value==(x==1 || x==2 ? 0xff000202u+x : 0xff010000u+x));
+    }
+    osvgpu_copy_region(dh,ah,1,1,0,0,ah,1,&self_box);
+    assert(d.last_error==E_INVALIDARG && mip_copy_locks==before+1);
+    /* CopyResource must copy every mip, not just level zero. */
+    b.desc=a.desc;b.usage=D3D10_DDI_USAGE_DEFAULT;memset(mip_copy_b,0xa5,bytes);
+    osvgpu_copy_resource(dh,bh,ah);assert(d.last_error==S_OK);
+    for(UINT m=0;m<7;++m)for(UINT y=0;y<layout.levels[m].height;++y)
+        for(UINT x=0;x<layout.levels[m].width;++x) {
+            uint32_t offset;assert(!osvgpu_mip_texel_offset(&layout,m,x,y,&offset));
+            assert(!memcmp(mip_copy_a+offset,mip_copy_b+offset,4));
+        }
+    /* An offset copy can cross different source and destination sectors. */
+    memset(mip_copy_b,0xa5,bytes);
+    D3D10_DDI_BOX sector_box={3,7,0,36,10,1};
+    osvgpu_copy_region(dh,bh,0,1,8,0,ah,0,&sector_box);
+    assert(d.last_error==S_OK);
+    for(UINT y=0;y<19;++y)for(UINT x=0;x<67;++x) {
+        uint32_t offset,value;
+        assert(!osvgpu_mip_texel_offset(&layout,0,x,y,&offset));
+        memcpy(&value,mip_copy_b+offset,4);
+        uint32_t expected=0xa5a5a5a5u;
+        if (x>=1 && x<34 && y>=8 && y<11)
+            expected=0xff000000u|((y-1)<<8)|(x+2);
+        assert(value==expected);
+    }
+    osvgpu_wddm_color_copy command={0};
+    D3DDDI_ALLOCATIONLIST refs[2]={0};
+    d.gpu_color_copy=d.context_created=TRUE;
+    d.context=(HANDLE)1;
+    d.runtime_device.handle=&d;
+    d.command_buffer=&command;
+    d.command_buffer_size=sizeof(command);
+    d.allocation_list=refs;
+    d.allocation_list_size=2;
+    cb.pfnRenderCb=capture_gpu_color_copy;
+    a.resident=b.resident=TRUE;
+    a.desc.flags=OSVGPU_UMD_RESOURCE_TILED_MIPS|(1u<<OSVGPU_UMD_RESOURCE_MIP_SHIFT);
+    b.desc.flags=0;
+    b.desc.pitch=320;
+    before=mip_copy_locks;
+    osvgpu_copy_region(dh,bh,0,1,8,0,ah,0,&sector_box);
+    assert(d.last_error==S_OK && mip_copy_locks==before && !d.render_pending);
+    assert(command.operation==OSVGPU_WDDM_COMMAND_COPY_COLOR);
+    assert(b.gpu_copy_written && !a.gpu_copy_written);
+    mip_copy_fail=mip_copy_locks+1;
+    assert(osvgpu_wait_present_copy(&b)==E_OUTOFMEMORY && b.gpu_copy_written);
+    mip_copy_fail=0;
+    before=mip_copy_locks;
+    unlocks=mip_copy_unlocks;
+    assert(osvgpu_wait_present_copy(&b)==S_OK && !b.gpu_copy_written);
+    assert(mip_copy_locks==before+1 && mip_copy_unlocks==unlocks+1);
+    assert(osvgpu_wait_present_copy(&b)==S_OK && mip_copy_locks==before+1);
+
+    a.desc.flags=b.desc.flags=OSVGPU_UMD_RESOURCE_DEPTH;
+    a.desc.format=b.desc.format=DXGI_FORMAT_D32_FLOAT;
+    a.desc.width=b.desc.width=17;
+    a.desc.height=b.desc.height=9;
+    a.desc.pitch=b.desc.pitch=128;
+    memset(mip_copy_a,0x34,2048);
+    memset(mip_copy_b,0xa5,bytes);
+    osvgpu_copy_resource(dh,bh,ah);
+    assert(d.last_error==S_OK && !memcmp(mip_copy_a,mip_copy_b,2048));
+    assert(mip_copy_b[2048]==0xa5);
+    osvgpu_copy_region(dh,bh,0,0,0,0,ah,0,&self_box);
+    assert(d.last_error==E_INVALIDARG);
+    free(mip_copy_a);free(mip_copy_b);
+}

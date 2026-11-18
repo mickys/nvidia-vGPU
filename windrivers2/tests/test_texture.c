@@ -1,0 +1,181 @@
+#include <assert.h>
+#include <stdio.h>
+#include "osvgpu/texture.h"
+static void rejected(struct osvgpu_draw_allocation a)
+{
+ uint32_t h[8],before[8];memset(h,0x5a,sizeof(h));memcpy(before,h,sizeof(h));
+ assert(osvgpu_texture_header(&a,h)==-1 && !memcmp(before,h,sizeof(h)));
+}
+static void buffer_views(void)
+{
+ struct osvgpu_draw_allocation a={.gpu_va=UINT64_C(0x1234567800),
+ .width=0x200000,.bytes=0x201000,.flags=OSVGPU_UMD_RESOURCE_BUFFER};
+ uint32_t h[8],saved[8];
+ assert(!osvgpu_buffer_texture_header(&a,2,3,65537,h));
+ assert((((uint64_t)(h[2]&0x1ffff)<<32)|h[1])==a.gpu_va+48);
+ assert(h[3]==1 && (h[4]&0xffff)==0 && ((h[4]>>23)&15)==6);
+ assert((h[0]&127)==1 && ((h[0]>>7)&7)==7);
+ assert(((h[0]>>19)&7)==2 && ((h[0]>>28)&7)==5);
+ assert(h[5]==0 && h[6]==0 && h[7]==0);
+ assert(!osvgpu_buffer_texture_header(&a,2,a.width/16-1,1,h));
+ memcpy(saved,h,sizeof(h));
+ assert(osvgpu_buffer_texture_header(&a,2,a.width/16,1,h)==-1);
+ assert(osvgpu_buffer_texture_header(&a,2,0,0,h)==-1);
+ assert(osvgpu_buffer_texture_header(&a,2,UINT32_MAX,UINT32_MAX,h)==-1);
+ assert(osvgpu_buffer_texture_header(&a,41,0,1,h)==-1);
+ a.flags=0;assert(osvgpu_buffer_texture_header(&a,2,0,1,h)==-1);
+ a.flags=OSVGPU_UMD_RESOURCE_BUFFER;a.gpu_va=(UINT64_C(1)<<49)-16;
+ assert(osvgpu_buffer_texture_header(&a,2,0,1,h)==-1);
+ assert(!memcmp(saved,h,sizeof(h))); /* rejection must not publish a header */
+ a.gpu_va=UINT64_C(0x1234567800);a.width=524288;a.bytes=528384;
+ assert(!osvgpu_buffer_texture_header(&a,62,0,524288,h));
+ assert((h[0]&127)==0x1d && ((h[0]>>7)&7)==4);
+ assert(((h[0]>>19)&7)==2 && ((h[0]>>22)&7)==0 &&
+        ((h[0]>>25)&7)==0 && ((h[0]>>28)&7)==6);
+ assert(h[3]==7 && (h[4]&0xffff)==65535);
+ assert(!osvgpu_buffer_texture_header(&a,62,5,4,h));
+ assert((((uint64_t)(h[2]&0x1ffff)<<32)|h[1])==a.gpu_va+5);
+ assert(!osvgpu_buffer_texture_header(&a,62,a.width-1,1,h));
+ memcpy(saved,h,sizeof(h));
+ assert(osvgpu_buffer_texture_header(&a,62,a.width,1,h)==-1);
+ assert(osvgpu_buffer_texture_header(&a,62,0,a.width+1,h)==-1);
+ assert(osvgpu_buffer_texture_header(&a,62,UINT32_MAX,UINT32_MAX,h)==-1);
+ assert(!memcmp(saved,h,sizeof(h)));
+
+}
+static void buffer_view_transport(void)
+{
+ struct osvgpu_draw_allocation a[2]={
+  {.gpu_va=0x100000,.bytes=8192,.width=64,.height=32,.pitch=256,.format=28},
+  {.gpu_va=0x200000,.bytes=8192,.width=1024,.flags=OSVGPU_UMD_RESOURCE_BUFFER}};
+ struct osvgpu_draw_textures t={0};struct osvgpu_texture_pools p,saved;
+ t.srv_mask[1][0]=8;t.allocations[1][3]=1;
+ t.views[1][3]=(struct osvgpu_buffer_view){2,4,60};
+ assert(!osvgpu_texture_pools_build(&t,a,2,0,&p));
+ assert(p.textures[131][1]==0x200040 && (p.textures[131][4]&0xffff)==59);
+ for(unsigned n=0;n<32;n++)for(unsigned w=0;w<8;w++)assert(!p.samplers[n][w]);
+ saved=p;t.views[1][3].count=61;
+ assert(osvgpu_texture_pools_build(&t,a,2,0,&p)==-1 && !memcmp(&p,&saved,sizeof(p)));
+ t.views[1][3].count=60;t.views[0][127].format=2;
+ assert(osvgpu_textures_validate(&t,a,2,0)==-1);t.views[0][127].format=0;
+ t.views[1][3].format=0;assert(osvgpu_textures_validate(&t,a,2,0)==-1);
+ t.views[1][3]=(struct osvgpu_buffer_view){2,4,60};a[1].gpu_va=a[0].gpu_va;
+ assert(osvgpu_textures_validate(&t,a,2,0)==-1);
+}
+static void mip_views(void)
+{
+ struct osvgpu_mip_layout layout;
+ assert(!osvgpu_mip_layout_make(1024,1,11,&layout));
+ struct osvgpu_draw_allocation a={.gpu_va=UINT64_C(0x1234567800),
+  .width=1024,.height=1,.pitch=4096,.bytes=(layout.bytes+4095u)&~4095u,
+  .format=87,.flags=OSVGPU_UMD_RESOURCE_TILED_MIPS|(11u<<OSVGPU_UMD_RESOURCE_MIP_SHIFT)};
+ uint32_t words[8], saved[8];
+ assert(!osvgpu_texture_header(&a,words));
+ assert(words[1]==(uint32_t)a.gpu_va && (words[2]&0x1ffff)==(a.gpu_va>>32));
+ assert(((words[2]>>21)&7)==3 && (words[3]>>28)==10);
+ assert((words[4]&0x1ffff)==1023 && ((words[4]>>23)&15)==1);
+ assert((words[5]&0xffff)==0 && words[7]==0xa0);
+ assert(((words[0]>>19)&7)==4 && ((words[0]>>25)&7)==2);
+ struct osvgpu_buffer_view view={0,3,4};
+ assert(!osvgpu_resource_view_header(&a,&view,words) && words[7]==0x63);
+ memcpy(saved,words,sizeof(saved));
+ view.count=9;assert(osvgpu_resource_view_header(&a,&view,words));
+ assert(!memcmp(saved,words,sizeof(saved)));
+ view.first=UINT32_MAX;view.count=2;assert(osvgpu_resource_view_header(&a,&view,words));
+ a.bytes=layout.bytes-1;rejected(a);a.bytes=(layout.bytes+4095u)&~4095u;
+ a.pitch=4160;rejected(a);a.pitch=4096;
+ a.flags|=0x10000;rejected(a);a.flags&=~0x10000u;
+ a.flags=OSVGPU_UMD_RESOURCE_TILED_MIPS;rejected(a);
+ a.flags=OSVGPU_UMD_RESOURCE_TILED_MIPS|(12u<<OSVGPU_UMD_RESOURCE_MIP_SHIFT);rejected(a);
+ a.flags=OSVGPU_UMD_RESOURCE_TILED_MIPS|(11u<<OSVGPU_UMD_RESOURCE_MIP_SHIFT);
+ a.gpu_va+=32;rejected(a);a.gpu_va=(UINT64_C(1)<<49)-512;rejected(a);
+}
+int main(void)
+{
+ mip_views();
+ buffer_views();buffer_view_transport();
+ struct osvgpu_draw_allocation a={.gpu_va=UINT64_C(0x1234567800),.bytes=8192,
+ .width=64,.height=32,.pitch=256,.format=28},bad;
+ uint32_t h[8];assert(!osvgpu_texture_header(&a,h));
+ assert((((uint64_t)(h[2]&0x1ffff)<<32)|h[1])==a.gpu_va);
+ assert((h[4]&0x1ffff)==63 && (h[5]&0xffff)==31);
+ assert((h[5]>>31)==1 && ((h[4]>>23)&15)==7);
+ assert((h[4]>>29)==7); /* sampler border; allocation has no stored border */
+ assert(((h[0]>>19)&7)==2 && ((h[0]>>25)&7)==4);
+ a.format=87;assert(!osvgpu_texture_header(&a,h));
+ assert(((h[0]>>19)&7)==4 && ((h[0]>>25)&7)==2);
+ bad=a;bad.bytes--;rejected(bad);
+ bad=a;bad.gpu_va++;rejected(bad);
+ bad=a;bad.width=0;rejected(bad);
+ bad=a;bad.width=8193;bad.pitch=32800;bad.bytes=(uint64_t)bad.pitch*bad.height;rejected(bad);
+ bad=a;bad.width=2080;bad.height=800;bad.pitch=8320;bad.bytes=(uint64_t)bad.pitch*bad.height;
+ assert(!osvgpu_texture_header(&bad,h) && (h[4]&0x1ffff)==2079 && (h[5]&0xffff)==799);
+ bad.width=8192;bad.height=1;bad.pitch=32768;bad.bytes=32768;
+ assert(!osvgpu_texture_header(&bad,h) && (h[4]&0x1ffff)==8191);
+ bad.width=1;bad.height=8192;bad.pitch=128;bad.bytes=1048576;
+ assert(!osvgpu_texture_header(&bad,h) && (h[5]&0xffff)==8191);
+ bad.height=8193;bad.bytes+=128;rejected(bad);
+ bad=a;bad.pitch=224;rejected(bad);
+ bad=a;bad.format=10;rejected(bad);
+ bad=a;bad.flags=OSVGPU_UMD_RESOURCE_BUFFER;rejected(bad);
+ bad=a;bad.gpu_va=(UINT64_C(1)<<49)-32;rejected(bad);
+ a.pitch=1u<<21;a.bytes=(uint64_t)a.pitch*a.height;
+ assert(!osvgpu_texture_header(&a,h) && (h[4]&(1u<<17)));
+ struct osvgpu_texture_sampler sampler={0,0,1,2,3,0,0,0,0};
+ assert(!osvgpu_sampler_header(&sampler,h));
+ assert((h[0]&7)==0 && ((h[0]>>3)&7)==1 && ((h[0]>>6)&7)==2);
+ assert((h[1]&7)==1 && ((h[1]>>4)&3)==1 && ((h[1]>>6)&3)==1);
+ sampler.min_linear=1;sampler.mag_linear=1;
+ assert(!osvgpu_sampler_header(&sampler,h));
+ assert((h[1]&7)==2 && ((h[1]>>4)&3)==2);
+ uint32_t before[8];memcpy(before,h,sizeof(h));sampler.address_u=4;
+ assert(osvgpu_sampler_header(&sampler,h)==-1 && !memcmp(before,h,sizeof(h)));
+ sampler.address_u=1;sampler.min_linear=2;
+ assert(osvgpu_sampler_header(&sampler,h)==-1 && !memcmp(before,h,sizeof(h)));
+ sampler=(struct osvgpu_texture_sampler){1,0,3,3,3,2,384,2432,-320};
+ assert(!osvgpu_sampler_header(&sampler,h));
+ assert(((h[1]>>6)&3)==3 && ((h[1]>>12)&0x1fff)==0x1ec0);
+ assert((h[2]&0xfff)==384 && ((h[2]>>12)&0xfff)==2432);
+ memcpy(before,h,sizeof(h));
+ sampler.min_lod=2433;assert(osvgpu_sampler_header(&sampler,h));
+ assert(!memcmp(before,h,sizeof(h)));sampler.min_lod=384;
+ sampler.lod_bias=-4097;assert(osvgpu_sampler_header(&sampler,h));
+ sampler.lod_bias=4096;assert(osvgpu_sampler_header(&sampler,h));
+ sampler.lod_bias=0;sampler.max_lod=4096;assert(osvgpu_sampler_header(&sampler,h));
+ sampler.max_lod=4095;sampler.mip_filter=3;assert(osvgpu_sampler_header(&sampler,h));
+ struct osvgpu_draw_textures textures={0};
+ struct osvgpu_draw_allocation allocations[2]={a,a};
+ allocations[1].gpu_va=UINT64_C(0x2000000000);
+ textures.srv_mask[1][0]=8;textures.allocations[1][3]=1;
+ textures.sampler_mask[1]=32;
+ textures.samplers[1][5]=(struct osvgpu_texture_sampler){1,1,3,3,3,0,0,0,0};
+ assert(!osvgpu_textures_validate(&textures,allocations,2,0));
+ textures.allocations[1][3]=2;assert(osvgpu_textures_validate(&textures,allocations,2,0));
+ textures.allocations[1][3]=0;assert(osvgpu_textures_validate(&textures,allocations,2,0));
+ textures.allocations[1][3]=1;allocations[1].gpu_va=allocations[0].gpu_va;
+ assert(osvgpu_textures_validate(&textures,allocations,2,0));
+ allocations[1].gpu_va=UINT64_C(0x2000000000);textures.sampler_mask[0]=1u<<16;
+ assert(osvgpu_textures_validate(&textures,allocations,2,0));
+ textures.sampler_mask[0]=0;
+ struct osvgpu_texture_pools pools,snapshot;
+ memset(&pools,0xa5,sizeof(pools));
+ assert(!osvgpu_texture_pools_build(&textures,allocations,2,0,&pools));
+ uint32_t expected[8];assert(!osvgpu_texture_header(&allocations[1],expected));
+ assert(!memcmp(pools.textures[131],expected,sizeof(expected)));
+ assert(pools.textures[3][0]==0 && pools.samplers[5][0]==0);
+ assert(!osvgpu_sampler_header(&textures.samplers[1][5],expected));
+ assert(!memcmp(pools.samplers[21],expected,sizeof(expected)));
+ snapshot=pools;textures.allocations[1][3]=2;
+ assert(osvgpu_texture_pools_build(&textures,allocations,2,0,&pools)==-1);
+ assert(!memcmp(&snapshot,&pools,sizeof(pools)));
+ uint32_t bindings[14],saved[14];
+ assert(!osvgpu_texture_pool_bind(UINT64_C(0x12345000),bindings,14));
+ assert(bindings[2]==0x12347000 && bindings[6]==0x12345000);
+ assert(bindings[3]==31 && bindings[7]==255);
+ memcpy(saved,bindings,sizeof(saved));
+ assert(osvgpu_texture_pool_bind(UINT64_C(1)<<40,bindings,14));
+ assert(!memcmp(saved,bindings,sizeof(saved)));
+ assert(osvgpu_texture_pool_bind(0x12345000,bindings,13));
+ assert(!memcmp(saved,bindings,sizeof(saved)));
+ puts("texture descriptor bounds/swizzle/coordinate checks passed");return 0;
+}

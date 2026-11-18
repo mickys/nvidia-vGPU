@@ -1,0 +1,100 @@
+/* MIT. CPU-only DLL ABI/owned-SM4 adapter probe. */
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include "osvgpu/compiler.h"
+_Static_assert(sizeof(struct osvgpu_compile_request) == 56, "request ABI");
+_Static_assert(sizeof(struct osvgpu_compiled_program) == 208, "program ABI");
+typedef int (*compile_fn)(const struct osvgpu_compile_request *, struct osvgpu_compiled_program *, char *, uint32_t);
+typedef void (*free_fn)(struct osvgpu_compiled_program *);
+static uint32_t word(const void *p) { uint32_t v; memcpy(&v,p,4); return v; }
+static int save(const char *path,const void *data,size_t bytes)
+{
+    FILE *f=fopen(path,"wb"); if(!f)return -1;
+    int status=fwrite(data,1,bytes,f)==bytes?0:-1;
+    if(fclose(f))status=-1;
+    return status;
+}
+int main(int argc,char **argv)
+{
+    if(argc!=5 && argc!=6)return 2;
+    uint32_t expected_cb=0;int bound_cb=0,frontend_failure=0,textured=0;
+    if(argc==6 && !strncmp(argv[5],"--cb-mask=",10)){
+        char *end;unsigned long mask=strtoul(argv[5]+10,&end,0);
+        if(*end || end==argv[5]+10 || mask>0x3fff)return 2;
+        expected_cb=(uint32_t)mask;bound_cb=1;
+    }else if(argc==6 && !strcmp(argv[5],"--expect-frontend-failure")){
+        bound_cb=1;frontend_failure=1;
+    }else if(argc==6 && !strcmp(argv[5],"--texture-t3-s5")){
+        textured=1;bound_cb=1;
+    }else if(argc==6 && strcmp(argv[5],"--expect-unsupported"))return 2;
+    char dll_path[32768]; DWORD length=GetFullPathNameA(argv[1],sizeof(dll_path),dll_path,NULL);
+    if(!length || length>=sizeof(dll_path))return 2;
+    HMODULE module=LoadLibraryExA(dll_path,NULL,LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR|LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if(!module){printf("LoadLibraryError=%lu\n",GetLastError());return 1;}
+    FARPROC p=GetProcAddress(module,"osvgpu_compiler_compile");compile_fn compile;
+    memcpy(&compile,&p,sizeof(compile));
+    p=GetProcAddress(module,"osvgpu_compiler_free");free_fn release;
+    memcpy(&release,&p,sizeof(release));
+    if(!compile || !release)return 1;
+    FILE *f=fopen(argv[2],"rb");if(!f)return 1;
+    if(fseek(f,0,SEEK_END))return 1;
+    long bytes=ftell(f);
+    if(bytes<32 || bytes>1048576 || fseek(f,0,SEEK_SET))return 1;
+    unsigned char *blob=malloc((size_t)bytes);if(!blob)return 1;
+    if(fread(blob,1,(size_t)bytes,f)!=(size_t)bytes)return 1;
+    fclose(f);
+    if(memcmp(blob,"DXBC",4) || word(blob+24)!=(uint32_t)bytes)return 1;
+    uint32_t sections=word(blob+28);if(sections>((uint32_t)bytes-32)/4)return 1;
+    struct osvgpu_compiler_signature inputs[128],outputs[128];
+    struct osvgpu_compile_request req={.size=sizeof(req),.abi=OSVGPU_COMPILER_ABI,.sm=89,.inputs=inputs,.outputs=outputs};
+    for(uint32_t i=0;i<sections;i++){
+        uint32_t offset=word(blob+32+4*i);
+        if(offset%4 || offset>(uint32_t)bytes-8)return 1;
+        uint32_t tag=word(blob+offset),size=word(blob+offset+4);
+        if(size>(uint32_t)bytes-offset-8)return 1;
+        const unsigned char *data=blob+offset+8;
+        if(tag==0x52444853u){if(size<12 || size%4)return 1;req.code=(const uint32_t*)data;req.dwords=size/4;req.stage=word(data)>>16;}
+        if(tag==0x4e475349u || tag==0x4e47534fu){
+            if(size<8)return 1;
+            uint32_t count=word(data);
+            if(count>128 || count>(size-8)/24)return 1;
+            struct osvgpu_compiler_signature *sig=tag==0x4e475349u?inputs:outputs;
+            if(tag==0x4e475349u)req.input_count=count;else req.output_count=count;
+            for(uint32_t j=0;j<count;j++){
+                const unsigned char *entry=data+8+j*24;
+                sig[j]=(struct osvgpu_compiler_signature){word(entry+8),word(entry+16),word(entry+20)&15};
+            }
+        }
+    }
+    if(bound_cb)req.flags=OSVGPU_COMPILE_BOUND_CBUFS;
+    if(textured)req.flags|=OSVGPU_COMPILE_BOUND_TEXTURES;
+    struct osvgpu_compiled_program out={.size=sizeof(out),.abi=OSVGPU_COMPILER_ABI};char error[1024]={0};
+    int status=compile(&req,&out,error,sizeof(error));
+    printf("CompileStatus=%d Error=%s\n",status,error);
+    if(argc==6 && !strcmp(argv[5],"--expect-unsupported")){
+        int valid=status==OSVGPU_COMPILE_UNSUPPORTED && !out.code;free(blob);FreeLibrary(module);return valid?0:1;
+    }
+    if(frontend_failure){
+        for(unsigned attempt=0;attempt<16;attempt++){
+            if(status!=OSVGPU_COMPILE_FAILED || out.code || !error[0])return 1;
+            release(&out);
+            status=compile(&req,&out,error,sizeof(error));
+        }
+        if(status!=OSVGPU_COMPILE_FAILED || out.code)return 1;
+        release(&out);free(blob);FreeLibrary(module);
+        puts("PASS: repeated frontend failure cleanup, no native output");return 0;
+    }
+    if(status || !out.code || !out.code_bytes || out.cb_mask!=expected_cb)return 1;
+    if(textured && (out.srv_mask[0]!=8 || out.srv_mask[1] || out.srv_mask[2] || out.srv_mask[3] || out.sampler_mask!=32))return 1;
+    printf("Stage=%u SM=%u CodeBytes=%u Gprs=%u CbMask=%u\n",out.stage,out.sm,out.code_bytes,out.gprs,out.cb_mask);
+    void *owned=out.code;
+    if(compile(&req,&out,error,sizeof(error))!=OSVGPU_COMPILE_INVALID || out.code!=owned)return 1;
+    if(save(argv[3],out.code,out.code_bytes) || save(argv[4],out.sph,sizeof(out.sph)))return 1;
+    release(&out);if(out.code || out.abi!=OSVGPU_COMPILER_ABI || out.cb_mask)return 1;release(&out);
+    req.abi=1;if(compile(&req,&out,error,sizeof(error))!=OSVGPU_COMPILE_INVALID)return 1;
+    free(blob);FreeLibrary(module);puts("PASS: compile/free/ownership/ABI");return 0;
+}

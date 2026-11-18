@@ -1,0 +1,157 @@
+# windrivers2
+
+Open-source Windows guest driver for the NVIDIA vGPU mdev already running on
+the host. The host plugin stays NVIDIA's. This tree replaces the guest KMD.
+
+The assigned machine is `windrivers-w11-04`, the fourth Windows guest, on
+mdev `c8db2323-c8d4-41c7-9995-c81c73ac0b44`.
+
+Current status (2026-11-18). Signed build .324 runs on G04 at PnP Code 0
+with the experimental WDDM KMD and D3D10 UMD. Hardware tests cover
+clear/readback, native vertex and pixel shaders, constant buffers, sampled
+RGBA/BGRA textures, typed buffer loads, indexed and instanced draws,
+mipmaps, blending, depth and stencil, and render-target-to-shader-resource
+transitions. The D3D11 runtime uses feature level 10.0 for shader rendering
+and Direct2D. Build .324 passed 60 raster and 36 depth-bias cases plus
+automatic mip generation, mip render-target views, same-texture mip
+copies, and sampling a disjoint mip while drawing into the same texture.
+
+On the logged-in G04 desktop, .319 also displayed all 120 expected frames
+from an indexed, textured, depth-tested D3D10 swap chain in each of two runs,
+using the default copy path and opt-in batched backing. DWM and the shell processes stayed up during the run. Direct3D
+coverage remains limited to the implemented paths. See the
+[validation record](PLAN.md#319-interactive-presentation-regression).
+
+`.264` passed four typed-buffer GPU cases with exact pixel results, including
+view subranges, rebinding, and updates. `.266` passed exact clear/readback at
+32×32, 800×600, 960×640, 1920×1080, and 2048×2048. The largest case checks all
+4,194,304 pixels and uses 16 MiB per surface. Single-level indirect PFN tables
+remove the earlier 501-page allocation limit. See the
+[buffer report](notes/buffer-srv-20261117.md) and
+[large-allocation report](notes/indirect-pfn-265-20261117.md).
+
+`.267` replaces per-page mapping RPCs with one range mapping per resource.
+Its build and CPU tests pass; all five hardware surface sizes pass exact
+readback with no device-removal error. That full matrix took 98 seconds on G04.
+`.268` also accepts DWM's mandatory primary allocation and reaches successful
+SetDisplayMode. `.269` implements indexed draws; all six hardware cases match
+WARP for 16/32-bit indices, binding offsets, first index and signed base vertex,
+including shader-visible vertex IDs. Clear and texture regressions pass. See
+[indexed rendering evidence](notes/indexed-draw-269-20261117.md).
+
+`.270` widens texture dimensions for DWM's 2080×800 bitmap, retaining the
+16 MiB allocation cap. Its hardware attempt exposed a missing MPO3 cleanup
+callback and kernel bugcheck before standalone probes ran. `.271` adds that
+bounded cleanup callback. Hardware clears/readback pass at 2080×800, 8192×1
+and 1×8192; wide BGRA sampling and indexed regressions also pass. DWM remains
+alive across the five-minute fault-capture window, but Explorer and Start Menu
+still fail, and interactive presentation remains unverified.
+See [wide-texture and cleanup evidence](notes/wide-textures-270-20261117.md)
+and PLAN.md for the current installation and running-process state.
+
+Visible presentation first passed on `.281`. `.282` then passed 240 consecutive
+exact red/green screen-pixel checks on OSVGPU DISPLAY2. DWM, Explorer, Search
+and Start Menu remained alive with zero recorded shell crashes since boot.
+The single-instance indexed callback fix, R8_UINT support and compiler fixes
+are documented in the [milestone report](notes/driver-milestone-282-20261117.md).
+
+This remains experimental: full Direct3D compatibility, general instancing,
+depth/stencil, complete timeout recovery and resource lifetime handling are
+unfinished. A pre-login LogonUI state rejection remains documented. Performance
+was not qualified. Earlier failures below are historical evidence.
+
+The shader compiler tools now run natively on Windows G04. The colour VS/PS
+fixtures produce SM89 code and shader headers identical to the Linux compiler
+build. This validates CPU compilation only; the in-process SM4/signature ABI also passes on G04. The UMD compiler hookup
+is installed with `.246`. Source `.246` now constructs allocation-index Draw
+packets and encodes native vertex, viewport, target, VS/PS and primitive state.
+CPU tests exercise the actual UMD packet through KMD validation and encoding.
+The signed package includes the compiler DLL dependencies. On G04, a clean
+process compiled VS/PS shaders through the installed package and drew a red
+full-screen triangle over a blue clear: all 2048 staging pixels matched red,
+with no device removal. The 32-frame/64-clear regression also passes on `.246`.
+These results validate the admitted resource-free, opaque, depth-disabled path.
+`.249` also passes the 16-case GPU raster matrix for culling, winding, default
+raster state, solid and wireframe fill. `.250` passes six GPU constant-buffer
+cases: VS/PS reads, updates, rebinding, and zero-backed unbound slots, alongside
+the clear and raster regressions. See [the CB report](notes/constant-buffer-gpu-250-20261117.md).
+General pipeline/resource support and recovery remain unfinished; visible
+presentation was subsequently demonstrated on .281. See [the validation report](notes/shader-draw-246-20261117.md).
+
+The queued scheduler originally used a host semaphore that disabled
+wait-for-idle. Its semaphore/GPGET counters establish FIFO progress, rather than
+guaranteed engine completion. `.240` fixes that ordering. Its runtime readback
+confirms a red RGBA source
+and correctly converted red BGRA shared destination, and its 64-clear regression
+passes. Visible screen pixels still fail while DWM repeatedly crashes. A separate
+preemption callback replaces a confirmed crashing stub; `.240` observed one
+request and one successful report with no pending preemption.
+
+See [PLAN.md](PLAN.md) for current live state, authorized target-only validation,
+and evidence. Builds, copied vendor code, dumps and binaries stay local.
+
+Run one page transfer, or exercise ring wrap with repeated pages:
+
+```text
+osvgpu-copy-escape.exe
+osvgpu-copy-escape.exe --repeat 515
+```
+
+```sh
+make test
+```
+
+`make test` prints `ok` when the header, the known ring descriptor
+`0x00000007:0x801c200b`, and the setup/kick program match the 535 layout.
+
+To build the WDDM miniport with Clang/LLD and an extracted Microsoft SDK/WDK:
+
+```sh
+make wddm \
+  SDK_SHARED=/path/to/sdk/Include/10.0.x/shared \
+  WDK_SHARED=/path/to/wdk/Include/10.0.x/shared \
+  WDK_KM=/path/to/wdk/Include/10.0.x/km \
+  WDK_KM_LIB=/path/to/wdk/Lib/10.0.x/km/x64 \
+  LLD_LINK=/path/to/lld-link
+```
+
+The WDK library directory must include `displib.lib`, `ntoskrnl.lib`,
+`hal.lib`, and `BufferOverflowK.lib`. The separately built legacy probe KMD
+(`make win`) is experimental and is not linked into the WDDM image.
+
+`.273` validates ordered region and full-resource copies on hardware: all
+1024 sampled pixels match after GPU and staging source overwrites. Nine
+texture and six indexed regression cases also pass. Nonblocking Map now
+translates runtime lock contention into the required D3D10 DDI busy result.
+On .273 DWM failed during gradient generation after rejecting a 1024×1 BGRA
+resource at the mip/array/sample check; visible presentation is unverified.
+See [copy and Map evidence](notes/map-busy-273-20261117.md).
+
+`.275` adds hardware-validated tiled mipmaps: all eight mip cases pass,
+including the DWM1024×1/11-level texture, LOD clamps, fractional mip blending,
+narrowed views, partial updates, and staging readback. Nine texture and six
+indexed regressions pass. On .275 DWM failed later during deferred drawing with
+`MILERR_NO_HARDWARE_DEVICE`; stable presentation was unverified on that build. See
+[mip validation evidence](notes/gradient-resource-investigation-274-20261117.md).
+
+Build .276 adds single-render-target blending: separate color/alpha operations,
+blend constants, and channel write masks. Its 12-case hardware probe passed
+12288 pixel checks against a WARP-checked arithmetic reference (one-LSB
+UNORM tolerance); 8 mip, 9 texture, and 6 indexed regression cases passed. Immediate
+constant-buffer bindings keep the largest indexed textured blended command
+at 755 dwords within the existing 768-dword limit. Dual-source blending and
+alpha-to-coverage remain unsupported.
+
+The .276 interactive swap chain returned success but displayed black instead
+of red, and DWM faulted.
+The next diagnostic build .277 records rejected vertex formats and fetch
+ranges; validation has not been relaxed to bypass those failures.
+
+Build .300 starts on G04 after a fresh mdev worker. Its interactive
+D3D10 probe displayed 120 alternating frames using indexed draws, texture
+sampling, and depth testing with opt-in batched GPU backing
+(`OSVGPU_GPU_COLOR_COPY=2`). Four concurrent offscreen depth and stencil
+probes also passed 376 exact pixel checks. The async queue reached three
+entries and drained with zero completion timeouts. A live update from
+.299 timed out on adapter start and required the G04 mdev reset.
+See [the .300 checkpoint](PLAN.md#300-graphics-fence-notification-ordering).

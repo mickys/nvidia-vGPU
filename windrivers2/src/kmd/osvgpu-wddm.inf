@@ -1,0 +1,76 @@
+; Experimental open-source display-only bring-up for the assigned vGPU.
+[Version]
+Signature="$WINDOWS NT$"
+Class=Display
+ClassGuid={4d36e968-e325-11ce-bfc1-08002be10318}
+Provider=%ProviderName%
+DriverVer=11/18/2026,2026.11.18.325
+CatalogFile.NTamd64=osvgpu-wddm.cat
+PnpLockdown=1
+
+[DestinationDirs]
+OsVgpu.Files=12
+OsVgpuUmd.Files=13
+
+[SourceDisksNames]
+1=%DiskName%
+
+[SourceDisksFiles]
+osvgpu-wddm.sys=1
+osvgpu-wddm-umd.dll=1
+osvgpu-shader-compiler.dll=1
+libvkd3d-shader-1.dll=1
+libgcc_s_seh-1.dll=1
+libwinpthread-1.dll=1
+osvgpu-compiler-notices.txt=1
+
+[Manufacturer]
+%ManufacturerName%=OsVgpuModels,NTamd64
+
+[OsVgpuModels.NTamd64]
+%DeviceName%=OsVgpu_Install,PCI\VEN_10DE&DEV_26B1&SUBSYS_170E10DE
+
+[OsVgpu_Install]
+FeatureScore=F9
+CopyFiles=OsVgpu.Files,OsVgpuUmd.Files
+AddReg=OsVgpu.Software
+DelReg=OsVgpu.ObsoleteSoftware
+
+[OsVgpu_Install.Services]
+AddService=osvgpu-wddm,0x00000002,OsVgpu_Service
+
+[OsVgpu_Service]
+DisplayName=%ServiceName%
+ServiceType=1
+StartType=3
+ErrorControl=0
+LoadOrderGroup=Video
+ServiceBinary=%12%\osvgpu-wddm.sys
+
+[OsVgpu.Files]
+osvgpu-wddm.sys,,,0x00002000
+
+[OsVgpuUmd.Files]
+osvgpu-wddm-umd.dll
+osvgpu-shader-compiler.dll
+libvkd3d-shader-1.dll
+libgcc_s_seh-1.dll
+libwinpthread-1.dll
+osvgpu-compiler-notices.txt
+
+[OsVgpu.Software]
+HKR,,InstalledDisplayDrivers,%REG_MULTI_SZ%,osvgpu-wddm-umd,osvgpu-wddm-umd,osvgpu-wddm-umd,osvgpu-wddm-umd
+HKR,,UserModeDriverName,%REG_MULTI_SZ%,"%13%\osvgpu-wddm-umd.dll","%13%\osvgpu-wddm-umd.dll","%13%\osvgpu-wddm-umd.dll","%13%\osvgpu-wddm-umd.dll"
+
+; This package provides an amd64 UMD only. Do not retain the previous
+; NVIDIA package's incompatible 32-bit UMD registration on the same device.
+[OsVgpu.ObsoleteSoftware]
+HKR,,UserModeDriverNameWoW
+
+[Strings]
+REG_MULTI_SZ=0x00010000
+ProviderName="Open Source vGPU Project"
+ManufacturerName="Open Source vGPU Project"
+DiskName="Open Source vGPU WDDM Driver"
+DeviceName="Open Source vGPU WDDM Miniport (experimental)"
+ServiceName="Open Source vGPU WDDM Miniport"
