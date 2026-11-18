@@ -4,7 +4,7 @@ Signature="$WINDOWS NT$"
 Class=Display
 ClassGuid={4d36e968-e325-11ce-bfc1-08002be10318}
 Provider=%ProviderName%
-DriverVer=11/18/2026,2026.11.18.325
+DriverVer=11/18/2026,2026.11.18.326
 CatalogFile.NTamd64=osvgpu-wddm.cat
 PnpLockdown=1
 
@@ -18,6 +18,7 @@ OsVgpuUmd.Files=13
 [SourceDisksFiles]
 osvgpu-wddm.sys=1
 osvgpu-wddm-umd.dll=1
+osvgpu-gl-icd.dll=1
 osvgpu-shader-compiler.dll=1
 libvkd3d-shader-1.dll=1
 libgcc_s_seh-1.dll=1
@@ -52,6 +53,7 @@ osvgpu-wddm.sys,,,0x00002000
 
 [OsVgpuUmd.Files]
 osvgpu-wddm-umd.dll
+osvgpu-gl-icd.dll
 osvgpu-shader-compiler.dll
 libvkd3d-shader-1.dll
 libgcc_s_seh-1.dll
@@ -62,13 +64,21 @@ osvgpu-compiler-notices.txt
 HKR,,InstalledDisplayDrivers,%REG_MULTI_SZ%,osvgpu-wddm-umd,osvgpu-wddm-umd,osvgpu-wddm-umd,osvgpu-wddm-umd
 HKR,,UserModeDriverName,%REG_MULTI_SZ%,"%13%\osvgpu-wddm-umd.dll","%13%\osvgpu-wddm-umd.dll","%13%\osvgpu-wddm-umd.dll","%13%\osvgpu-wddm-umd.dll"
 
-; This package provides an amd64 UMD only. Do not retain the previous
+HKR,,OpenGLDriverName,%REG_MULTI_SZ%,"%13%\osvgpu-gl-icd.dll"
+HKR,,OpenGLVersion,%REG_DWORD%,1
+HKR,,OpenGLFlags,%REG_DWORD%,1
+
+; This package provides amd64 user-mode drivers only. Do not retain the previous
 ; NVIDIA package's incompatible 32-bit UMD registration on the same device.
 [OsVgpu.ObsoleteSoftware]
 HKR,,UserModeDriverNameWoW
+HKR,,OpenGLDriverNameWoW
+HKR,,OpenGLVersionWoW
+HKR,,OpenGLFlagsWoW
 
 [Strings]
 REG_MULTI_SZ=0x00010000
+REG_DWORD=0x00010001
 ProviderName="Open Source vGPU Project"
 ManufacturerName="Open Source vGPU Project"
 DiskName="Open Source vGPU WDDM Driver"

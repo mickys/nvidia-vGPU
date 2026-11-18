@@ -35,6 +35,7 @@ $(BUILD)/test_ioctl_access: tests/test_ioctl_access.c include/osvgpu/ioctl.h
 	$(CC) $(CFLAGS) -o $@ tests/test_ioctl_access.c
 
 WINCC := x86_64-w64-mingw32-gcc
+WINCXX := x86_64-w64-mingw32-g++
 WINCFLAGS := -std=c11 -Wall -Wextra -Werror -Iinclude -I/usr/x86_64-w64-mingw32/include/ddk -ffreestanding -fno-stack-protector -fno-builtin -mno-stack-arg-probe
 
 win: $(BUILD)/osvgpu.sys $(BUILD)/osvgpu-handshake.exe
@@ -152,7 +153,7 @@ $(BUILD)/osvgpu-test-leaf.cer: $(BUILD)/osvgpu-test-leaf.pem
 	$(OPENSSL) x509 -in $< -outform DER -out $@
 $(BUILD)/osvgpu-test-ca.cer: $(BUILD)/osvgpu-test-ca.pem
 	$(OPENSSL) x509 -in $< -outform DER -out $@
-wddm-package: $(BUILD)/osvgpu-wddm.sys $(BUILD)/osvgpu-wddm-umd.dll $(BUILD)/osvgpu-install-wddm.exe $(BUILD)/osvgpu-wddm-status.exe $(BUILD)/osvgpu-copy-escape.exe $(BUILD)/osvgpu-graphics-clear-test.exe $(BUILD)/osvgpu-d3d10-clear-test.exe $(BUILD)/osvgpu-d3d10-present-test.exe $(BUILD)/osvgpu-test-leaf.cer $(BUILD)/osvgpu-test-ca.cer src/kmd/osvgpu-wddm.inf tools/stage_shader_compiler.py tools/check_umd_exports.py
+wddm-package: $(BUILD)/osvgpu-gl-icd.dll $(BUILD)/osvgpu-wddm.sys $(BUILD)/osvgpu-wddm-umd.dll $(BUILD)/osvgpu-install-wddm.exe $(BUILD)/osvgpu-wddm-status.exe $(BUILD)/osvgpu-copy-escape.exe $(BUILD)/osvgpu-graphics-clear-test.exe $(BUILD)/osvgpu-d3d10-clear-test.exe $(BUILD)/osvgpu-d3d10-present-test.exe $(BUILD)/osvgpu-test-leaf.cer $(BUILD)/osvgpu-test-ca.cer src/kmd/osvgpu-wddm.inf tools/stage_shader_compiler.py tools/check_umd_exports.py
 	python3 tools/check_umd_exports.py $(BUILD)/osvgpu-wddm-umd.dll
 	test -f "$(OSVGPU_CERT)" -a -f "$(OSVGPU_CERT_DER)" -a -f "$(OSVGPU_CA_CERT)" -a -f "$(OSVGPU_CA_DER)" -a -f "$(OSVGPU_KEY)" -a -f "$(OSVGPU_CA_KEY)"
 	test -x "$(OSVGPU_CATGEN)"
@@ -171,20 +172,21 @@ wddm-package: $(BUILD)/osvgpu-wddm.sys $(BUILD)/osvgpu-wddm-umd.dll $(BUILD)/osv
 	cp "$(OSVGPU_CA_CERT)" "$(OSVGPU_PACKAGE_DIR)/osvgpu-test-root.pem"
 	cp "$(OSVGPU_CERT)" "$(OSVGPU_PACKAGE_DIR)/osvgpu-test-publisher.pem"
 	cp "$(OSVGPU_CA_CERT)" "$(OSVGPU_PACKAGE_DIR)/osvgpu-test-ca-chain.pem"
-	rm -f "$(OSVGPU_PACKAGE_DIR)/osvgpu-wddm.sys" "$(OSVGPU_PACKAGE_DIR)/osvgpu-wddm-umd.dll" "$(OSVGPU_PACKAGE_DIR)/osvgpu-wddm.cat.unsigned" "$(OSVGPU_PACKAGE_DIR)/osvgpu-wddm.cat"
+	rm -f "$(OSVGPU_PACKAGE_DIR)/osvgpu-gl-icd.dll" "$(OSVGPU_PACKAGE_DIR)/osvgpu-wddm.sys" "$(OSVGPU_PACKAGE_DIR)/osvgpu-wddm-umd.dll" "$(OSVGPU_PACKAGE_DIR)/osvgpu-wddm.cat.unsigned" "$(OSVGPU_PACKAGE_DIR)/osvgpu-wddm.cat"
 	$(OSVGPU_SIGN) sign -certs "$(OSVGPU_CERT)" -key "$(OSVGPU_KEY)" -ac "$(OSVGPU_CA_CERT)" -h sha256 -n "osvgpu experimental WDDM miniport" -in $(BUILD)/osvgpu-wddm.sys -out "$(OSVGPU_PACKAGE_DIR)/osvgpu-wddm.sys"
 	$(OSVGPU_SIGN) sign -certs "$(OSVGPU_CERT)" -key "$(OSVGPU_KEY)" -ac "$(OSVGPU_CA_CERT)" -h sha256 -n "osvgpu experimental D3D adapter DDI" -in "$(BUILD)/osvgpu-wddm-umd.dll" -out "$(OSVGPU_PACKAGE_DIR)/osvgpu-wddm-umd.dll"
+	$(OSVGPU_SIGN) sign -certs "$(OSVGPU_CERT)" -key "$(OSVGPU_KEY)" -ac "$(OSVGPU_CA_CERT)" -h sha256 -n "osvgpu experimental OpenGL ICD" -in "$(BUILD)/osvgpu-gl-icd.dll" -out "$(OSVGPU_PACKAGE_DIR)/osvgpu-gl-icd.dll"
 	for dll in $(OSVGPU_COMPILER_DLLS); do \
 	  $(OSVGPU_SIGN) sign -certs "$(OSVGPU_CERT)" -key "$(OSVGPU_KEY)" -ac "$(OSVGPU_CA_CERT)" -h sha256 -n "osvgpu shader compiler dependency" -in "$(OSVGPU_PACKAGE_DIR)/$$dll" -out "$(OSVGPU_PACKAGE_DIR)/$$dll.signed" && \
 	  mv "$(OSVGPU_PACKAGE_DIR)/$$dll.signed" "$(OSVGPU_PACKAGE_DIR)/$$dll" || exit 1; \
 	done
-	cd "$(OSVGPU_PACKAGE_DIR)" && "$(abspath $(OSVGPU_CATGEN))" -o osvgpu-wddm.cat.unsigned -h '$(OSVGPU_HARDWARE_ID)' -O '$(OSVGPU_CAT_OS)' -A '$(OSVGPU_CAT_OS_ATTR)' osvgpu-wddm.inf osvgpu-wddm.sys osvgpu-wddm-umd.dll $(OSVGPU_COMPILER_DLLS) osvgpu-compiler-notices.txt osvgpu-graphics-clear-test.exe osvgpu-d3d10-clear-test.exe osvgpu-d3d10-present-test.exe
+	cd "$(OSVGPU_PACKAGE_DIR)" && "$(abspath $(OSVGPU_CATGEN))" -o osvgpu-wddm.cat.unsigned -h '$(OSVGPU_HARDWARE_ID)' -O '$(OSVGPU_CAT_OS)' -A '$(OSVGPU_CAT_OS_ATTR)' osvgpu-wddm.inf osvgpu-wddm.sys osvgpu-wddm-umd.dll osvgpu-gl-icd.dll $(OSVGPU_COMPILER_DLLS) osvgpu-compiler-notices.txt osvgpu-graphics-clear-test.exe osvgpu-d3d10-clear-test.exe osvgpu-d3d10-present-test.exe
 	$(OSVGPU_SIGN) sign -certs "$(OSVGPU_CERT)" -key "$(OSVGPU_KEY)" -ac "$(OSVGPU_CA_CERT)" -h sha256 -n "osvgpu experimental WDDM catalog" -in "$(OSVGPU_PACKAGE_DIR)/osvgpu-wddm.cat.unsigned" -out "$(OSVGPU_PACKAGE_DIR)/osvgpu-wddm.cat"
 	rm "$(OSVGPU_PACKAGE_DIR)/osvgpu-wddm.cat.unsigned"
 	$(OSVGPU_SIGN) verify -CAfile "$(OSVGPU_CA_CERT)" -in "$(OSVGPU_PACKAGE_DIR)/osvgpu-wddm.cat"
 	$(OSVGPU_SIGN) verify -CAfile "$(OSVGPU_CA_CERT)" -in "$(OSVGPU_PACKAGE_DIR)/osvgpu-wddm.sys" -catalog "$(OSVGPU_PACKAGE_DIR)/osvgpu-wddm.cat"
 	$(OSVGPU_SIGN) verify -CAfile "$(OSVGPU_CA_CERT)" -in "$(OSVGPU_PACKAGE_DIR)/osvgpu-wddm-umd.dll" -catalog "$(OSVGPU_PACKAGE_DIR)/osvgpu-wddm.cat"
-	for dll in $(OSVGPU_COMPILER_DLLS); do \
+	for dll in osvgpu-gl-icd.dll $(OSVGPU_COMPILER_DLLS); do \
 	  $(OSVGPU_SIGN) verify -CAfile "$(OSVGPU_CA_CERT)" -in "$(OSVGPU_PACKAGE_DIR)/$$dll" -catalog "$(OSVGPU_PACKAGE_DIR)/osvgpu-wddm.cat" || exit 1; \
 	done
 
@@ -323,3 +325,12 @@ $(BUILD)/osvgpu-d3d10-buffer-test.exe: src/um/osvgpu_d3d10_buffer_test.cpp src/u
 	mkdir -p $(BUILD)
 	$(CLANGXX) --target=x86_64-w64-windows-gnu -std=c++17 -Wall -Wextra -Werror \
 	  -fno-exceptions -fno-rtti -nostdlib++ -o $@ $< -ld3d10 -ldxgi
+
+$(BUILD)/osvgpu-gl-icd.dll: src/um/osvgpu_gl_icd.cpp src/um/osvgpu_gl_icd_abi.h
+	mkdir -p $(BUILD)
+	$(WINCXX) -std=c++17 -Wall -Wextra -Werror -Wno-cast-function-type -static \
+	  -fno-exceptions -fno-rtti -shared -o $@ $< -ld3d11 -ldxgi
+
+$(BUILD)/osvgpu-wgl-test.exe: src/um/osvgpu_wgl_test.c src/um/osvgpu_gl_icd_abi.h
+	mkdir -p $(BUILD)
+	$(WINCC) -std=c11 -Wall -Wextra -Werror -o $@ $< -lopengl32 -lgdi32
