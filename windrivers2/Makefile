@@ -331,6 +331,6 @@ $(BUILD)/osvgpu-gl-icd.dll: src/um/osvgpu_gl_icd.cpp src/um/osvgpu_gl_icd_abi.h
 	$(WINCXX) -std=c++17 -Wall -Wextra -Werror -Wno-cast-function-type -static \
 	  -fno-exceptions -fno-rtti -shared -o $@ $< -ld3d11 -ldxgi
 
-$(BUILD)/osvgpu-wgl-test.exe: src/um/osvgpu_wgl_test.c src/um/osvgpu_gl_icd_abi.h
+$(BUILD)/osvgpu-wgl-test.exe: src/um/osvgpu_wgl_test.c
 	mkdir -p $(BUILD)
 	$(WINCC) -std=c11 -Wall -Wextra -Werror -o $@ $< -lopengl32 -lgdi32

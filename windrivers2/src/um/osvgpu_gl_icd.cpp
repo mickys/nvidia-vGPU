@@ -1,14 +1,20 @@
 #include <windows.h>
 #include <GL/gl.h>
 #include <d3d11.h>
+#include <d3dcompiler.h>
 #include <dxgi.h>
 #include <new>
 #include <string.h>
 #include "osvgpu_gl_icd_abi.h"
 
-// Experimental amd64 installable client driver for one offscreen clear fixture.
+// Experimental amd64 ICD for color clear, immediate-mode triangles and swap.
 namespace {
-constexpr UINT width = 32, height = 16;
+constexpr UINT max_vertices = 4095;
+struct Vertex {
+    GLfloat position[2];
+    GLfloat color[4];
+};
+
 struct Context {
     HDC dc;
     volatile LONG owner = 0;
@@ -16,22 +22,40 @@ struct Context {
     ID3D11DeviceContext *immediate = nullptr;
     ID3D11Texture2D *target = nullptr, *readback = nullptr;
     ID3D11RenderTargetView *view = nullptr;
+    IDXGIFactory1 *factory = nullptr;
+    IDXGISwapChain *swap = nullptr;
+    ID3D11VertexShader *vs = nullptr;
+    ID3D11PixelShader *ps = nullptr;
+    ID3D11InputLayout *layout = nullptr;
+    ID3D11RasterizerState *raster = nullptr;
+    UINT width = 0, height = 0;
+    D3D11_VIEWPORT viewport = {};
+    Vertex vertices[max_vertices] = {};
+    UINT vertex_count = 0;
+    GLfloat vertex_color[4] = {1, 1, 1, 1};
+    bool drawing = false;
+    bool tried_draw = false;
     GLfloat color[4] = {};
     GLenum error = GL_NO_ERROR;
-    bool cleared = false;
+    bool has_pixels = false;
 
     ~Context()
     {
+        if (raster) raster->Release();
+        if (layout) layout->Release();
+        if (ps) ps->Release();
+        if (vs) vs->Release();
         if (view) view->Release();
         if (readback) readback->Release();
         if (target) target->Release();
+        if (swap) swap->Release();
         if (immediate) immediate->Release();
         if (device) device->Release();
+        if (factory) factory->Release();
     }
 
     bool initialize()
     {
-        IDXGIFactory1 *factory = nullptr;
         if (FAILED(CreateDXGIFactory1(__uuidof(IDXGIFactory1),
                 reinterpret_cast<void **>(&factory))))
             return false;
@@ -43,18 +67,22 @@ struct Context {
                 desc.DeviceId == 0x26b1 && desc.SubSysId == 0x170e10de &&
                 !(desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) &&
                 wcsstr(desc.Description, L"Open Source vGPU")) {
-                const D3D_FEATURE_LEVEL level = D3D_FEATURE_LEVEL_10_0;
+                const D3D_FEATURE_LEVEL levels[] = {D3D_FEATURE_LEVEL_10_1, D3D_FEATURE_LEVEL_10_0};
                 hr = D3D11CreateDevice(adapter, D3D_DRIVER_TYPE_UNKNOWN, nullptr,
-                    D3D11_CREATE_DEVICE_BGRA_SUPPORT, &level, 1, D3D11_SDK_VERSION,
+                    D3D11_CREATE_DEVICE_BGRA_SUPPORT, levels, ARRAYSIZE(levels), D3D11_SDK_VERSION,
                     &device, nullptr, &immediate);
                 adapter->Release();
                 break;
             }
             adapter->Release();
         }
-        factory->Release();
-        if (FAILED(hr))
+        RECT client = {};
+        if (FAILED(hr) || !GetClientRect(WindowFromDC(dc), &client) ||
+            client.right <= 0 || client.bottom <= 0)
             return false;
+        width = client.right;
+        height = client.bottom;
+        viewport = {0, 0, static_cast<FLOAT>(width), static_cast<FLOAT>(height), 0, 1};
 
         D3D11_TEXTURE2D_DESC desc = {};
         desc.Width = width;
@@ -69,6 +97,72 @@ struct Context {
         desc.BindFlags = 0;
         desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
         return SUCCEEDED(device->CreateTexture2D(&desc, nullptr, &readback));
+    }
+
+    bool present()
+    {
+        if (!swap) {
+            DXGI_SWAP_CHAIN_DESC desc = {};
+            desc.BufferDesc.Width = width;
+            desc.BufferDesc.Height = height;
+            desc.BufferDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+            desc.SampleDesc.Count = 1;
+            desc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+            desc.BufferCount = 1;
+            desc.OutputWindow = WindowFromDC(dc);
+            desc.Windowed = TRUE;
+            desc.SwapEffect = DXGI_SWAP_EFFECT_DISCARD;
+            if (FAILED(factory->CreateSwapChain(device, &desc, &swap)))
+                return false;
+            factory->MakeWindowAssociation(desc.OutputWindow, DXGI_MWA_NO_ALT_ENTER);
+        }
+        ID3D11Texture2D *buffer = nullptr;
+        if (FAILED(swap->GetBuffer(0, __uuidof(ID3D11Texture2D),
+                                   reinterpret_cast<void **>(&buffer))))
+            return false;
+        immediate->CopyResource(buffer, target);
+        buffer->Release();
+        return swap->Present(1, 0) == S_OK;
+    }
+
+    bool initialize_draw()
+    {
+        HMODULE compiler = LoadLibraryExW(L"d3dcompiler_47.dll", nullptr,
+                                          LOAD_LIBRARY_SEARCH_SYSTEM32);
+        if (!compiler)
+            return false;
+        const auto compile = reinterpret_cast<decltype(&D3DCompile)>(
+            GetProcAddress(compiler, "D3DCompile"));
+        const char source[] =
+            "struct V { float4 p : SV_Position; float4 c : COLOR; };"
+            "V vs(float2 p : POSITION, float4 c : COLOR) {"
+            " V o; o.p = float4(p,0.5,1); o.c = c; return o; }"
+            "float4 ps(V i) : SV_Target { return i.c; }";
+        const D3D11_INPUT_ELEMENT_DESC elements[] = {
+            {"POSITION", 0, DXGI_FORMAT_R32G32_FLOAT, 0, 0, D3D11_INPUT_PER_VERTEX_DATA, 0},
+            {"COLOR", 0, DXGI_FORMAT_R32G32B32A32_FLOAT, 0, 8, D3D11_INPUT_PER_VERTEX_DATA, 0},
+        };
+        ID3DBlob *vertex = nullptr, *pixel = nullptr;
+        D3D11_RASTERIZER_DESC raster_desc = {};
+        raster_desc.FillMode = D3D11_FILL_SOLID;
+        raster_desc.CullMode = D3D11_CULL_NONE;
+        raster_desc.DepthClipEnable = TRUE;
+        const bool ok = compile &&
+            SUCCEEDED(compile(source, sizeof(source) - 1, nullptr, nullptr, nullptr,
+                              "vs", "vs_4_0", 0, 0, &vertex, nullptr)) &&
+            SUCCEEDED(compile(source, sizeof(source) - 1, nullptr, nullptr, nullptr,
+                              "ps", "ps_4_0", 0, 0, &pixel, nullptr)) &&
+            SUCCEEDED(device->CreateVertexShader(vertex->GetBufferPointer(),
+                      vertex->GetBufferSize(), nullptr, &vs)) &&
+            SUCCEEDED(device->CreatePixelShader(pixel->GetBufferPointer(),
+                      pixel->GetBufferSize(), nullptr, &ps)) &&
+            SUCCEEDED(device->CreateInputLayout(elements, ARRAYSIZE(elements),
+                      vertex->GetBufferPointer(), vertex->GetBufferSize(), &layout)) &&
+            SUCCEEDED(device->CreateRasterizerState(&raster_desc, &raster));
+        if (pixel) pixel->Release();
+        if (vertex) vertex->Release();
+        FreeLibrary(compiler);
+        return ok;
     }
 };
 
@@ -99,8 +193,8 @@ const GLubyte *APIENTRY get_string(GLenum name)
 {
     switch (name) {
     case GL_VENDOR: return reinterpret_cast<const GLubyte *>("Open Source vGPU Project");
-    case GL_RENDERER: return reinterpret_cast<const GLubyte *>("OSVGPU hardware ICD (D3D11 clear-only)");
-    case GL_VERSION: return reinterpret_cast<const GLubyte *>("1.1 OSVGPU clear-only prototype");
+    case GL_RENDERER: return reinterpret_cast<const GLubyte *>("OSVGPU hardware ICD (D3D11 triangle)");
+    case GL_VERSION: return reinterpret_cast<const GLubyte *>("1.1 OSVGPU triangle prototype");
     case GL_EXTENSIONS: return reinterpret_cast<const GLubyte *>("");
     default:
         set_error(GL_INVALID_ENUM);
@@ -108,13 +202,99 @@ const GLubyte *APIENTRY get_string(GLenum name)
     }
 }
 
+GLfloat clamp_color(GLfloat value)
+{
+    return !(value > 0.0f) ? 0.0f : value > 1.0f ? 1.0f : value;
+}
+
+void APIENTRY begin(GLenum mode)
+{
+    if (current->drawing) {
+        set_error(GL_INVALID_OPERATION);
+        return;
+    }
+    if (mode != GL_TRIANGLES) {
+        set_error(GL_INVALID_ENUM);
+        return;
+    }
+    current->drawing = true;
+    current->vertex_count = 0;
+}
+
+void APIENTRY color4f(GLfloat r, GLfloat g, GLfloat b, GLfloat a)
+{
+    const GLfloat color[] = {clamp_color(r), clamp_color(g), clamp_color(b), clamp_color(a)};
+    memcpy(current->vertex_color, color, sizeof(color));
+}
+
+void APIENTRY vertex2f(GLfloat x, GLfloat y)
+{
+    if (!current->drawing) {
+        set_error(GL_INVALID_OPERATION);
+        return;
+    }
+    if (current->vertex_count == max_vertices) {
+        set_error(GL_OUT_OF_MEMORY);
+        return;
+    }
+    auto &vertex = current->vertices[current->vertex_count++];
+    vertex.position[0] = x;
+    vertex.position[1] = y;
+    memcpy(vertex.color, current->vertex_color, sizeof(vertex.color));
+}
+
+void APIENTRY end()
+{
+    if (!current->drawing) {
+        set_error(GL_INVALID_OPERATION);
+        return;
+    }
+    current->drawing = false;
+    const UINT count = current->vertex_count / 3 * 3;
+    if (!count)
+        return;
+    if (!current->tried_draw) {
+        current->tried_draw = true;
+        current->initialize_draw();
+    }
+    if (!current->raster) {
+        set_error(GL_INVALID_OPERATION);
+        return;
+    }
+
+    D3D11_BUFFER_DESC desc = {};
+    desc.ByteWidth = count * sizeof(Vertex);
+    desc.Usage = D3D11_USAGE_IMMUTABLE;
+    desc.BindFlags = D3D11_BIND_VERTEX_BUFFER;
+    const D3D11_SUBRESOURCE_DATA initial = {current->vertices, 0, 0};
+    ID3D11Buffer *buffer = nullptr;
+    if (FAILED(current->device->CreateBuffer(&desc, &initial, &buffer))) {
+        set_error(GL_OUT_OF_MEMORY);
+        return;
+    }
+    const UINT stride = sizeof(Vertex), offset = 0;
+    auto *dc = current->immediate;
+    dc->IASetInputLayout(current->layout);
+    dc->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    dc->IASetVertexBuffers(0, 1, &buffer, &stride, &offset);
+    dc->VSSetShader(current->vs, nullptr, 0);
+    dc->PSSetShader(current->ps, nullptr, 0);
+    dc->RSSetState(current->raster);
+    dc->RSSetViewports(1, &current->viewport);
+    dc->OMSetRenderTargets(1, &current->view, nullptr);
+    dc->Draw(count, 0);
+    dc->OMSetRenderTargets(0, nullptr, nullptr);
+    ID3D11Buffer *empty = nullptr;
+    dc->IASetVertexBuffers(0, 1, &empty, &stride, &offset);
+    buffer->Release();
+    current->has_pixels = true;
+}
+
 void APIENTRY clear_color(GLclampf r, GLclampf g, GLclampf b, GLclampf a)
 {
     const GLfloat values[] = {r, g, b, a};
-    for (UINT i = 0; i < ARRAYSIZE(values); ++i) {
-        const GLfloat value = values[i];
-        current->color[i] = !(value > 0.0f) ? 0.0f : value > 1.0f ? 1.0f : value;
-    }
+    for (UINT i = 0; i < ARRAYSIZE(values); ++i)
+        current->color[i] = clamp_color(values[i]);
 }
 
 void APIENTRY clear(GLbitfield mask)
@@ -126,7 +306,7 @@ void APIENTRY clear(GLbitfield mask)
     }
     if (mask & GL_COLOR_BUFFER_BIT) {
         current->immediate->ClearRenderTargetView(current->view, current->color);
-        current->cleared = true;
+        current->has_pixels = true;
     }
 }
 
@@ -146,7 +326,7 @@ D3D11_MAPPED_SUBRESOURCE map_target()
 
 void APIENTRY finish()
 {
-    if (current->cleared && map_target().pData)
+    if (current->has_pixels && map_target().pData)
         current->immediate->Unmap(current->readback, 0);
 }
 
@@ -157,6 +337,7 @@ void APIENTRY read_pixels(GLint x, GLint y, GLsizei w, GLsizei h,
         set_error(GL_INVALID_ENUM);
         return;
     }
+    const UINT width = current->width, height = current->height;
     if (x < 0 || y < 0 || w < 0 || h < 0 || x > static_cast<GLint>(width) ||
         y > static_cast<GLint>(height) || w > static_cast<GLint>(width) - x ||
         h > static_cast<GLint>(height) - y) {
@@ -165,7 +346,7 @@ void APIENTRY read_pixels(GLint x, GLint y, GLsizei w, GLsizei h,
     }
     if (w == 0 || h == 0)
         return;
-    if (!pixels || !current->cleared) {
+    if (!pixels || !current->has_pixels) {
         set_error(GL_INVALID_OPERATION);
         return;
     }
@@ -188,6 +369,10 @@ const osvgpu_gl_dispatch &dispatch()
         osvgpu_gl_dispatch entries = {OSVGPU_GL_DISPATCH_COUNT, {}};
         for (PROC &slot : entries.slots)
             slot = reinterpret_cast<PROC>(unsupported);
+        entries.slots[OSVGPU_GL_BEGIN] = reinterpret_cast<PROC>(begin);
+        entries.slots[OSVGPU_GL_COLOR4F] = reinterpret_cast<PROC>(color4f);
+        entries.slots[OSVGPU_GL_END] = reinterpret_cast<PROC>(end);
+        entries.slots[OSVGPU_GL_VERTEX2F] = reinterpret_cast<PROC>(vertex2f);
         entries.slots[OSVGPU_GL_CLEAR] = reinterpret_cast<PROC>(clear);
         entries.slots[OSVGPU_GL_CLEAR_COLOR] = reinterpret_cast<PROC>(clear_color);
         entries.slots[OSVGPU_GL_FINISH] = reinterpret_cast<PROC>(finish);
@@ -213,7 +398,7 @@ ICD LONG APIENTRY DrvDescribePixelFormat(HDC, LONG index, ULONG bytes,
     PIXELFORMATDESCRIPTOR format = {};
     format.nSize = sizeof(format);
     format.nVersion = 1;
-    format.dwFlags = PFD_DRAW_TO_WINDOW | PFD_SUPPORT_OPENGL;
+    format.dwFlags = PFD_DRAW_TO_WINDOW | PFD_SUPPORT_OPENGL | PFD_DOUBLEBUFFER;
     format.iPixelType = PFD_TYPE_RGBA;
     format.cColorBits = 32;
     format.cRedBits = format.cGreenBits = format.cBlueBits = format.cAlphaBits = 8;
@@ -277,7 +462,12 @@ ICD const osvgpu_gl_dispatch *APIENTRY DrvSetContext(HDC dc, Context *context, o
 ICD BOOL APIENTRY DrvValidateVersion(ULONG version) { return version == 1; }
 ICD PROC APIENTRY DrvGetProcAddress(LPCSTR) { return nullptr; }
 ICD void APIENTRY DrvSetCallbackProcs(INT, PROC *) {}
-ICD BOOL APIENTRY DrvSwapBuffers(HDC) { return FALSE; }
+ICD BOOL APIENTRY DrvSwapBuffers(HDC dc)
+{
+    if (!current || current->dc != dc || current->drawing)
+        return FALSE;
+    return current->has_pixels && current->present();
+}
 ICD BOOL APIENTRY DrvCopyContext(Context *, Context *, UINT) { return FALSE; }
 ICD BOOL APIENTRY DrvShareLists(Context *, Context *) { return FALSE; }
 ICD BOOL APIENTRY DrvDescribeLayerPlane(HDC, INT, INT, UINT, LPLAYERPLANEDESCRIPTOR)

@@ -3,57 +3,11 @@
 #include <GL/gl.h>
 #include <stdio.h>
 #include <string.h>
-#include "osvgpu_gl_icd_abi.h"
 
 enum { width = 32, height = 16 };
 
-struct gl_calls {
-    void (APIENTRY *clear_color)(GLclampf, GLclampf, GLclampf, GLclampf);
-    void (APIENTRY *clear)(GLbitfield);
-    void (APIENTRY *read_pixels)(GLint, GLint, GLsizei, GLsizei, GLenum, GLenum, GLvoid *);
-    GLenum (APIENTRY *get_error)(void);
-    const GLubyte *(APIENTRY *get_string)(GLenum);
-};
-
-struct direct_icd {
-    HMODULE module;
-    HANDLE context;
-    BOOL (APIENTRY *release)(HANDLE);
-    BOOL (APIENTRY *destroy)(HANDLE);
-};
-
-static BOOL start_direct_icd(struct direct_icd *icd, HDC dc, struct gl_calls *gl)
+static BOOL osvgpu_display_origin(POINT *origin)
 {
-    /* Diagnostic only. Normal application mode always uses the system WGL loader. */
-    icd->module = LoadLibraryExW(L"osvgpu-gl-icd.dll", NULL,
-                                 LOAD_LIBRARY_SEARCH_APPLICATION_DIR |
-                                 LOAD_LIBRARY_SEARCH_SYSTEM32);
-    if (!icd->module)
-        return FALSE;
-    HANDLE (APIENTRY *create)(HDC) = (void *)GetProcAddress(icd->module, "DrvCreateContext");
-    const osvgpu_gl_dispatch *(APIENTRY *bind)(HDC, HANDLE, osvgpu_gl_set_dispatch) =
-        (void *)GetProcAddress(icd->module, "DrvSetContext");
-    icd->release = (void *)GetProcAddress(icd->module, "DrvReleaseContext");
-    icd->destroy = (void *)GetProcAddress(icd->module, "DrvDeleteContext");
-    if (!create || !bind || !icd->release || !icd->destroy)
-        return FALSE;
-    icd->context = create(dc);
-    if (!icd->context)
-        return FALSE;
-    const osvgpu_gl_dispatch *table = bind(dc, icd->context, NULL);
-    if (!table || table->count != ARRAYSIZE(table->slots))
-        return FALSE;
-    gl->clear_color = (void *)table->slots[OSVGPU_GL_CLEAR_COLOR];
-    gl->clear = (void *)table->slots[OSVGPU_GL_CLEAR];
-    gl->read_pixels = (void *)table->slots[OSVGPU_GL_READ_PIXELS];
-    gl->get_error = (void *)table->slots[OSVGPU_GL_GET_ERROR];
-    gl->get_string = (void *)table->slots[OSVGPU_GL_GET_STRING];
-    return TRUE;
-}
-
-static POINT display_origin(void)
-{
-    POINT origin = {0, 0};
     for (DWORD i = 0; ; ++i) {
         DISPLAY_DEVICEW display = {0};
         display.cb = sizeof(display);
@@ -66,24 +20,29 @@ static POINT display_origin(void)
             DEVMODEW mode = {0};
             mode.dmSize = sizeof(mode);
             if (EnumDisplaySettingsExW(display.DeviceName, ENUM_CURRENT_SETTINGS, &mode, 0)) {
-                origin = (POINT){mode.dmPosition.x, mode.dmPosition.y};
+                *origin = (POINT){mode.dmPosition.x, mode.dmPosition.y};
                 printf("SelectedOsVgpuDisplay=%ls Position=%ld,%ld\n",
-                       display.DeviceName, origin.x, origin.y);
+                       display.DeviceName, origin->x, origin->y);
+                return TRUE;
             }
         }
     }
-    return origin;
+    fputs("No active OSVGPU output\n", stderr);
+    return FALSE;
 }
 
 static int choose_format(HDC dc, BOOL generic, PIXELFORMATDESCRIPTOR *pfd)
 {
-    const DWORD required = PFD_DRAW_TO_WINDOW | PFD_SUPPORT_OPENGL;
+    const DWORD required = PFD_DRAW_TO_WINDOW | PFD_SUPPORT_OPENGL |
+                           (generic ? 0 : PFD_DOUBLEBUFFER);
     const int count = DescribePixelFormat(dc, 1, sizeof(*pfd), pfd);
+    printf("PixelFormatCount=%d\n", count);
     for (int i = 1; i <= count; ++i) {
         if (DescribePixelFormat(dc, i, sizeof(*pfd), pfd) &&
             (pfd->dwFlags & required) == required &&
             !!(pfd->dwFlags & PFD_GENERIC_FORMAT) == generic &&
-            !(pfd->dwFlags & (PFD_GENERIC_ACCELERATED | PFD_DOUBLEBUFFER | PFD_STEREO)) &&
+            !(pfd->dwFlags & (PFD_GENERIC_ACCELERATED | PFD_STEREO)) &&
+            !(generic && (pfd->dwFlags & PFD_DOUBLEBUFFER)) &&
             pfd->iPixelType == PFD_TYPE_RGBA && pfd->cRedBits >= 8 &&
             pfd->cGreenBits >= 8 && pfd->cBlueBits >= 8 && (generic || pfd->cAlphaBits >= 8))
             return i;
@@ -93,7 +52,7 @@ static int choose_format(HDC dc, BOOL generic, PIXELFORMATDESCRIPTOR *pfd)
     return 0;
 }
 
-static BOOL check_pixels(const struct gl_calls *gl, BOOL generic)
+static BOOL check_pixels(BOOL generic)
 {
     const GLfloat colors[][4] = {{2,-1,-1,2}, {-1,2,-1,2}, {-1,-1,2,2}, {2,2,2,-1}};
     const GLubyte expected[][4] = {{255,0,0,255}, {0,255,0,255}, {0,0,255,255}, {255,255,255,0}};
@@ -104,13 +63,13 @@ static BOOL check_pixels(const struct gl_calls *gl, BOOL generic)
         LARGE_INTEGER frequency, start, end;
         if (!QueryPerformanceFrequency(&frequency) || !QueryPerformanceCounter(&start))
             return FALSE;
-        gl->clear_color(colors[frame][0], colors[frame][1], colors[frame][2], colors[frame][3]);
-        gl->clear(GL_COLOR_BUFFER_BIT);
+        glClearColor(colors[frame][0], colors[frame][1], colors[frame][2], colors[frame][3]);
+        glClear(GL_COLOR_BUFFER_BIT);
         memset(pixels, 0x5a, sizeof(pixels));
-        gl->read_pixels(0, 0, width, height, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
+        glReadPixels(0, 0, width, height, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
         if (!QueryPerformanceCounter(&end))
             return FALSE;
-        const GLenum error = gl->get_error();
+        const GLenum error = glGetError();
         if (error != GL_NO_ERROR) {
             fprintf(stderr, "Frame %u GL error %#x\n", frame, error);
             return FALSE;
@@ -133,11 +92,60 @@ static BOOL check_pixels(const struct gl_calls *gl, BOOL generic)
     return TRUE;
 }
 
+static BOOL check_draw_and_swap(HWND wnd, HDC dc)
+{
+    const GLubyte green[4] = {0, 255, 0, 255}, black[4] = {0, 0, 0, 255};
+    GLubyte pixels[height][width][4];
+    glClearColor(0, 0, 0, 1);
+    glClear(GL_COLOR_BUFFER_BIT);
+    glBegin(GL_TRIANGLES);
+    glColor4f(0, 1, 0, 1);
+    glVertex2f(-1, -1);
+    glVertex2f(1, -1);
+    glVertex2f(-1, 1);
+    glEnd();
+    glReadPixels(0, 0, width, height, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
+    const GLenum error = glGetError();
+    if (error != GL_NO_ERROR ||
+        memcmp(pixels[height / 4][width / 4], green, sizeof(green)) ||
+        memcmp(pixels[3 * height / 4][3 * width / 4], black, sizeof(black))) {
+        fprintf(stderr, "Triangle readback failed, GL error %#x\n", error);
+        return FALSE;
+    }
+    if (!SwapBuffers(dc)) {
+        fprintf(stderr, "SwapBuffers failed, Win32 error %lu\n", GetLastError());
+        return FALSE;
+    }
+    puts("Triangle readback and SwapBuffers passed");
+
+    POINT inside = {width / 4, 3 * height / 4};
+    POINT outside = {3 * width / 4, height / 4};
+    if (!ClientToScreen(wnd, &inside) || !ClientToScreen(wnd, &outside))
+        return FALSE;
+    HDC screen = GetDC(NULL);
+    if (!screen)
+        return FALSE;
+    COLORREF front_inside = CLR_INVALID, front_outside = CLR_INVALID;
+    BOOL displayed = FALSE;
+    for (unsigned attempt = 0; attempt != 40; ++attempt) {
+        front_inside = GetPixel(screen, inside.x, inside.y);
+        front_outside = GetPixel(screen, outside.x, outside.y);
+        if (front_inside == RGB(0, 255, 0) && front_outside == RGB(0, 0, 0)) {
+            displayed = TRUE;
+            break;
+        }
+        Sleep(25);
+    }
+    ReleaseDC(NULL, screen);
+    printf("Desktop triangle pixel=%#lx background=%#lx match=%d\n",
+           front_inside, front_outside, (int)displayed);
+    return displayed;
+}
+
 int main(int argc, char **argv)
 {
     const BOOL generic = argc == 2 && strcmp(argv[1], "--generic") == 0;
-    const BOOL direct = argc == 2 && strcmp(argv[1], "--direct-icd") == 0;
-    if (argc != 1 && !generic && !direct)
+    if (argc != 1 && !generic)
         return 2;
     setvbuf(stdout, NULL, _IONBF, 0);
     const HINSTANCE instance = GetModuleHandleW(NULL);
@@ -145,8 +153,11 @@ int main(int argc, char **argv)
                           .hInstance = instance, .lpszClassName = L"OSVGPU WGL fixture"};
     if (!RegisterClassW(&wc))
         return 1;
-    const POINT origin = generic ? (POINT){0, 0} : display_origin();
-    HWND wnd = CreateWindowW(wc.lpszClassName, L"OSVGPU WGL fixture", WS_POPUP,
+    POINT origin = {0, 0};
+    if (!generic && !osvgpu_display_origin(&origin))
+        return 1;
+    HWND wnd = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW, wc.lpszClassName,
+                               L"OSVGPU WGL fixture", WS_POPUP,
                              origin.x, origin.y, width, height, NULL, NULL, instance, NULL);
     if (!wnd)
         return 1;
@@ -155,30 +166,22 @@ int main(int argc, char **argv)
     const HDC dc = GetDC(wnd);
     PIXELFORMATDESCRIPTOR pfd = {0};
     HGLRC rc = NULL;
-    struct direct_icd icd = {0};
-    struct gl_calls gl = {glClearColor, glClear, glReadPixels, glGetError, glGetString};
     int result = 1;
-    if (direct) {
-        printf("DirectICD=1 PID=%lu\n", GetCurrentProcessId());
-        if (!start_direct_icd(&icd, dc, &gl))
-            goto done;
-    } else {
-        const int format = choose_format(dc, generic, &pfd);
-        if (!format || !SetPixelFormat(dc, format, &pfd))
-            goto done;
-        printf("PixelFormat=%d Flags=%#lx AlphaBits=%u PID=%lu\n",
-               format, pfd.dwFlags, pfd.cAlphaBits, GetCurrentProcessId());
-        rc = wglCreateContext(dc);
-        if (!rc || !wglMakeCurrent(dc, rc))
-            goto done;
-    }
-    const char *vendor = (const char *)gl.get_string(GL_VENDOR);
-    const char *renderer = (const char *)gl.get_string(GL_RENDERER);
-    const char *version = (const char *)gl.get_string(GL_VERSION);
+    const int format = choose_format(dc, generic, &pfd);
+    if (!format || !SetPixelFormat(dc, format, &pfd))
+        goto done;
+    printf("PixelFormat=%d Flags=%#lx AlphaBits=%u PID=%lu\n",
+           format, pfd.dwFlags, pfd.cAlphaBits, GetCurrentProcessId());
+    rc = wglCreateContext(dc);
+    if (!rc || !wglMakeCurrent(dc, rc))
+        goto done;
+    const char *vendor = (const char *)glGetString(GL_VENDOR);
+    const char *renderer = (const char *)glGetString(GL_RENDERER);
+    const char *version = (const char *)glGetString(GL_VERSION);
     if (!vendor || !renderer || !version)
         goto done;
     printf("Vendor=%s\nRenderer=%s\nVersion=%s\n", vendor, renderer, version);
-    if (strcmp(renderer, generic ? "GDI Generic" : "OSVGPU hardware ICD (D3D11 clear-only)") != 0)
+    if (strcmp(renderer, generic ? "GDI Generic" : "OSVGPU hardware ICD (D3D11 triangle)") != 0)
         goto done;
     if (!generic) {
         WCHAR path[MAX_PATH];
@@ -187,7 +190,7 @@ int main(int argc, char **argv)
             goto done;
         printf("ICD=%ls\n", path);
     }
-    if (check_pixels(&gl, generic))
+    if (check_pixels(generic) && (generic || check_draw_and_swap(wnd, dc)))
         result = 0;
 done:
     if (result)
@@ -196,12 +199,6 @@ done:
         wglMakeCurrent(NULL, NULL);
         wglDeleteContext(rc);
     }
-    if (icd.context) {
-        icd.release(icd.context);
-        icd.destroy(icd.context);
-    }
-    if (icd.module)
-        FreeLibrary(icd.module);
     ReleaseDC(wnd, dc);
     DestroyWindow(wnd);
     return result;
