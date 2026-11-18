@@ -121,6 +121,16 @@ compiles returned `S_OK`. Creation returned `S_OK` for `vs_4_0` and
 the validator in `src/shader.c` and both must be rebuilt for the SM4.1
 framing change. Keep the token version intact through the compiler.
 
+Build the direct probe from the repository root and run it on G03 before
+and after installing the candidate. It reports the adapter LUID and the
+HRESULT of each step, and exits nonzero if either shader fails.
+
+```sh
+x86_64-w64-mingw32-g++ -std=c++17 -Wall -Wextra -Werror -static \
+  windrivers2/tests/browser/sm41.cpp -o /tmp/osvgpu-sm41.exe \
+  -ld3d11 -ldxgi -ld3dcompiler_47
+```
+
 The installed compiler DLL independently accepted the `vs_4_0` DXBC
 fixture and returned `OSVGPU_COMPILE_INVALID` for `vs_4_1`. The updated
 framing validator accepts both original Microsoft-generated token streams.
