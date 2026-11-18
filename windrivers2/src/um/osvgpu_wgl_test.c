@@ -71,7 +71,8 @@ static BOOL check_pixels(BOOL generic)
             return FALSE;
         const GLenum error = glGetError();
         if (error != GL_NO_ERROR) {
-            fprintf(stderr, "Frame %u GL error %#x\n", frame, error);
+            fprintf(stderr, "Frame %u GL error %#x, Win32 error %#lx\n",
+                    frame, error, GetLastError());
             return FALSE;
         }
         for (unsigned y = 0; y < height; ++y) {
@@ -172,9 +173,17 @@ int main(int argc, char **argv)
         goto done;
     printf("PixelFormat=%d Flags=%#lx AlphaBits=%u PID=%lu\n",
            format, pfd.dwFlags, pfd.cAlphaBits, GetCurrentProcessId());
+    SetLastError(ERROR_SUCCESS);
     rc = wglCreateContext(dc);
-    if (!rc || !wglMakeCurrent(dc, rc))
+    if (!rc) {
+        fputs("wglCreateContext failed\n", stderr);
         goto done;
+    }
+    SetLastError(ERROR_SUCCESS);
+    if (!wglMakeCurrent(dc, rc)) {
+        fputs("wglMakeCurrent failed\n", stderr);
+        goto done;
+    }
     const char *vendor = (const char *)glGetString(GL_VENDOR);
     const char *renderer = (const char *)glGetString(GL_RENDERER);
     const char *version = (const char *)glGetString(GL_VERSION);

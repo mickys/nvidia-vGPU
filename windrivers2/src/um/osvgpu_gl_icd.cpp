@@ -35,6 +35,8 @@ struct Context {
     GLfloat vertex_color[4] = {1, 1, 1, 1};
     bool drawing = false;
     bool tried_draw = false;
+    bool tried_surface = false;
+    DWORD surface_error = ERROR_SUCCESS;
     GLfloat color[4] = {};
     GLenum error = GL_NO_ERROR;
     bool has_pixels = false;
@@ -54,12 +56,13 @@ struct Context {
         if (factory) factory->Release();
     }
 
-    bool initialize()
+    DWORD initialize()
     {
-        if (FAILED(CreateDXGIFactory1(__uuidof(IDXGIFactory1),
-                reinterpret_cast<void **>(&factory))))
-            return false;
-        HRESULT hr = DXGI_ERROR_NOT_FOUND;
+        HRESULT hr = CreateDXGIFactory1(__uuidof(IDXGIFactory1),
+                                        reinterpret_cast<void **>(&factory));
+        if (FAILED(hr))
+            return static_cast<DWORD>(hr);
+        hr = DXGI_ERROR_NOT_FOUND;
         IDXGIAdapter1 *adapter = nullptr;
         for (UINT i = 0; factory->EnumAdapters1(i, &adapter) == S_OK; ++i) {
             DXGI_ADAPTER_DESC1 desc = {};
@@ -76,10 +79,12 @@ struct Context {
             }
             adapter->Release();
         }
+        if (FAILED(hr))
+            return static_cast<DWORD>(hr);
         RECT client = {};
-        if (FAILED(hr) || !GetClientRect(WindowFromDC(dc), &client) ||
+        if (!GetClientRect(WindowFromDC(dc), &client) ||
             client.right <= 0 || client.bottom <= 0)
-            return false;
+            return ERROR_INVALID_WINDOW_HANDLE;
         width = client.right;
         height = client.bottom;
         viewport = {0, 0, static_cast<FLOAT>(width), static_cast<FLOAT>(height), 0, 1};
@@ -90,13 +95,17 @@ struct Context {
         desc.MipLevels = desc.ArraySize = desc.SampleDesc.Count = 1;
         desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
         desc.BindFlags = D3D11_BIND_RENDER_TARGET;
-        if (FAILED(device->CreateTexture2D(&desc, nullptr, &target)) ||
-            FAILED(device->CreateRenderTargetView(target, nullptr, &view)))
-            return false;
+        hr = device->CreateTexture2D(&desc, nullptr, &target);
+        if (FAILED(hr))
+            return static_cast<DWORD>(hr);
+        hr = device->CreateRenderTargetView(target, nullptr, &view);
+        if (FAILED(hr))
+            return static_cast<DWORD>(hr);
         desc.Usage = D3D11_USAGE_STAGING;
         desc.BindFlags = 0;
         desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
-        return SUCCEEDED(device->CreateTexture2D(&desc, nullptr, &readback));
+        hr = device->CreateTexture2D(&desc, nullptr, &readback);
+        return FAILED(hr) ? static_cast<DWORD>(hr) : ERROR_SUCCESS;
     }
 
     bool present()
@@ -172,6 +181,19 @@ void set_error(GLenum error)
 {
     if (current && current->error == GL_NO_ERROR)
         current->error = error;
+}
+
+bool prepare_surface()
+{
+    if (!current->tried_surface) {
+        current->tried_surface = true;
+        current->surface_error = current->initialize();
+    }
+    if (current->surface_error == ERROR_SUCCESS)
+        return true;
+    SetLastError(current->surface_error);
+    set_error(GL_INVALID_OPERATION);
+    return false;
 }
 
 ULONG_PTR APIENTRY unsupported()
@@ -251,7 +273,7 @@ void APIENTRY end()
     }
     current->drawing = false;
     const UINT count = current->vertex_count / 3 * 3;
-    if (!count)
+    if (!count || !prepare_surface())
         return;
     if (!current->tried_draw) {
         current->tried_draw = true;
@@ -304,7 +326,7 @@ void APIENTRY clear(GLbitfield mask)
         set_error(GL_INVALID_VALUE);
         return;
     }
-    if (mask & GL_COLOR_BUFFER_BIT) {
+    if ((mask & GL_COLOR_BUFFER_BIT) && prepare_surface()) {
         current->immediate->ClearRenderTargetView(current->view, current->color);
         current->has_pixels = true;
     }
@@ -312,7 +334,8 @@ void APIENTRY clear(GLbitfield mask)
 
 void APIENTRY flush()
 {
-    current->immediate->Flush();
+    if (current->immediate)
+        current->immediate->Flush();
 }
 
 D3D11_MAPPED_SUBRESOURCE map_target()
@@ -416,11 +439,14 @@ ICD BOOL APIENTRY DrvSetPixelFormat(HDC dc, LONG index)
 
 ICD Context *APIENTRY DrvCreateContext(HDC dc)
 {
+    if (!dc) {
+        SetLastError(ERROR_INVALID_HANDLE);
+        return nullptr;
+    }
     Context *context = new (std::nothrow) Context{dc};
-    if (context && context->initialize())
-        return context;
-    delete context;
-    return nullptr;
+    if (!context)
+        SetLastError(ERROR_OUTOFMEMORY);
+    return context;
 }
 
 ICD Context *APIENTRY DrvCreateLayerContext(HDC dc, INT layer)
@@ -447,15 +473,23 @@ ICD BOOL APIENTRY DrvReleaseContext(Context *context)
 
 ICD const osvgpu_gl_dispatch *APIENTRY DrvSetContext(HDC dc, Context *context, osvgpu_gl_set_dispatch)
 {
-    if (!context || context->dc != dc)
+    if (!context || !dc) {
+        SetLastError(ERROR_INVALID_HANDLE);
         return nullptr;
-    if (current == context)
-        return &dispatch();
-    if (InterlockedCompareExchange(&context->owner, 1, 0) != 0)
+    }
+    const bool already_bound = current == context;
+    if (!already_bound && InterlockedCompareExchange(&context->owner, 1, 0) != 0)
         return nullptr;
-    if (current)
+    if (context->tried_surface && context->dc != dc) {
+        if (!already_bound)
+            InterlockedExchange(&context->owner, 0);
+        SetLastError(ERROR_INVALID_HANDLE);
+        return nullptr;
+    }
+    if (current && !already_bound)
         DrvReleaseContext(current);
     current = context;
+    context->dc = dc;
     return &dispatch();
 }
 
