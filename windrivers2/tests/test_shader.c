@@ -6,9 +6,12 @@ int main(void)
 {
     uint32_t stage, count;
     const uint32_t vs[] = {0x10040, 3, 0x0100003e}; /* vs_4_0; ret */
+    const uint32_t vs_4_1[] = {0x10041, 3, 0x0100003e};
     const uint32_t custom[] = {0x40, 6, 53, 3, 0xdeadbeef, 0x0100003e};
     uint32_t bad[] = {0x40, 3, 0x0100003e};
     assert(!osvgpu_shader_validate(vs, 3, &stage, &count));
+    assert(stage == OSVGPU_SHADER_VERTEX && count == 3);
+    assert(!osvgpu_shader_validate(vs_4_1, 3, &stage, &count));
     assert(stage == OSVGPU_SHADER_VERTEX && count == 3);
     assert(!osvgpu_shader_validate(custom, 6, &stage, &count));
     assert(stage == OSVGPU_SHADER_PIXEL && count == 6);
@@ -22,6 +25,8 @@ int main(void)
     bad[2] = 53; /* truncated custom-data count */
     assert(osvgpu_shader_validate(bad, 3, &stage, &count));
     bad[0] = 0x30040; bad[2] = 0x0100003e;
+    assert(osvgpu_shader_validate(bad, 3, &stage, &count));
+    bad[0] = 0x42;
     assert(osvgpu_shader_validate(bad, 3, &stage, &count));
     bad[0] = 0x50;
     assert(osvgpu_shader_validate(bad, 3, &stage, &count));

@@ -4,11 +4,15 @@
 int osvgpu_shader_validate(const uint32_t *code, size_t available_dwords,
     uint32_t *stage, uint32_t *dwords)
 {
-    uint32_t count, offset, type;
+    uint32_t count, offset, type, version;
     if (!code || !stage || !dwords || available_dwords < 2) return -1;
     *stage = *dwords = 0;
     type = code[0] >> 16;
-    if ((code[0] & 0xffffu) != 0x40u || type > OSVGPU_SHADER_GEOMETRY)
+    version = code[0] & 0xffffu;
+    /* Feature level 10.1 clients emit SM 4.1 tokens. Keep the original
+     * version for the compiler, which handles instruction semantics. */
+    if ((version != 0x40u && version != 0x41u) ||
+        type > OSVGPU_SHADER_GEOMETRY)
         return -1;
     count = code[1];
     if (count < 3 || count > OSVGPU_SHADER_MAX_DWORDS || count > available_dwords)
