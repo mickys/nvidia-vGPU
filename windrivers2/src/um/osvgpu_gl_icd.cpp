@@ -17,7 +17,9 @@ struct Vertex {
 
 struct Context {
     HDC dc;
-    volatile LONG owner = 0;
+    osvgpu_gl_context_handle handle = 0;
+    Context *next = nullptr;
+    bool bound = false;
     ID3D11Device *device = nullptr;
     ID3D11DeviceContext *immediate = nullptr;
     ID3D11Texture2D *target = nullptr, *readback = nullptr;
@@ -176,6 +178,18 @@ struct Context {
 };
 
 thread_local Context *current = nullptr;
+SRWLOCK contexts_lock = SRWLOCK_INIT;
+Context *contexts = nullptr;
+osvgpu_gl_context_handle next_handle = 1;
+
+// The caller holds contexts_lock. Returning the link also lets deletion unlink it.
+Context **find_context(osvgpu_gl_context_handle handle)
+{
+    Context **link = &contexts;
+    while (*link && (*link)->handle != handle)
+        link = &(*link)->next;
+    return link;
+}
 
 void set_error(GLenum error)
 {
@@ -421,7 +435,9 @@ ICD LONG APIENTRY DrvDescribePixelFormat(HDC, LONG index, ULONG bytes,
     PIXELFORMATDESCRIPTOR format = {};
     format.nSize = sizeof(format);
     format.nVersion = 1;
-    format.dwFlags = PFD_DRAW_TO_WINDOW | PFD_SUPPORT_OPENGL | PFD_DOUBLEBUFFER;
+    // Windowed hardware ICD contexts use the composited pixel-format path.
+    format.dwFlags = PFD_DRAW_TO_WINDOW | PFD_SUPPORT_OPENGL | PFD_DOUBLEBUFFER |
+                     PFD_SUPPORT_COMPOSITION;
     format.iPixelType = PFD_TYPE_RGBA;
     format.cColorBits = 32;
     format.cRedBits = format.cGreenBits = format.cBlueBits = format.cAlphaBits = 8;
@@ -437,59 +453,91 @@ ICD BOOL APIENTRY DrvSetPixelFormat(HDC dc, LONG index)
     return dc && index == 1;
 }
 
-ICD Context *APIENTRY DrvCreateContext(HDC dc)
+ICD osvgpu_gl_context_handle APIENTRY DrvCreateContext(HDC dc)
 {
     if (!dc) {
         SetLastError(ERROR_INVALID_HANDLE);
-        return nullptr;
+        return 0;
     }
     Context *context = new (std::nothrow) Context{dc};
-    if (!context)
+    if (!context) {
         SetLastError(ERROR_OUTOFMEMORY);
-    return context;
+        return 0;
+    }
+
+    AcquireSRWLockExclusive(&contexts_lock);
+    const osvgpu_gl_context_handle handle = next_handle;
+    if (handle) {
+        ++next_handle;
+        context->handle = handle;
+        context->next = contexts;
+        contexts = context;
+    }
+    ReleaseSRWLockExclusive(&contexts_lock);
+    if (!handle) {
+        delete context;
+        SetLastError(ERROR_OUTOFMEMORY);
+    }
+    return handle;
 }
 
-ICD Context *APIENTRY DrvCreateLayerContext(HDC dc, INT layer)
+ICD osvgpu_gl_context_handle APIENTRY DrvCreateLayerContext(HDC dc, INT layer)
 {
-    return layer == 0 ? DrvCreateContext(dc) : nullptr;
+    return layer == 0 ? DrvCreateContext(dc) : 0;
 }
 
-ICD BOOL APIENTRY DrvDeleteContext(Context *context)
+ICD BOOL APIENTRY DrvDeleteContext(osvgpu_gl_context_handle handle)
 {
-    if (!context || InterlockedCompareExchange(&context->owner, -1, 0) != 0)
+    AcquireSRWLockExclusive(&contexts_lock);
+    Context **link = find_context(handle);
+    Context *context = *link;
+    if (!context || context->bound) {
+        ReleaseSRWLockExclusive(&contexts_lock);
         return FALSE;
+    }
+    *link = context->next;
+    ReleaseSRWLockExclusive(&contexts_lock);
     delete context;
     return TRUE;
 }
 
-ICD BOOL APIENTRY DrvReleaseContext(Context *context)
+ICD BOOL APIENTRY DrvReleaseContext(osvgpu_gl_context_handle handle)
 {
-    if (!context || current != context)
+    if (!current || current->handle != handle)
         return FALSE;
+    AcquireSRWLockExclusive(&contexts_lock);
+    current->bound = false;
     current = nullptr;
-    InterlockedExchange(&context->owner, 0);
+    ReleaseSRWLockExclusive(&contexts_lock);
     return TRUE;
 }
 
-ICD const osvgpu_gl_dispatch *APIENTRY DrvSetContext(HDC dc, Context *context, osvgpu_gl_set_dispatch)
+ICD const osvgpu_gl_dispatch *APIENTRY DrvSetContext(HDC dc, osvgpu_gl_context_handle handle,
+                                                    osvgpu_gl_set_dispatch)
 {
+    AcquireSRWLockExclusive(&contexts_lock);
+    Context *context = *find_context(handle);
     if (!context || !dc) {
+        ReleaseSRWLockExclusive(&contexts_lock);
         SetLastError(ERROR_INVALID_HANDLE);
         return nullptr;
     }
-    const bool already_bound = current == context;
-    if (!already_bound && InterlockedCompareExchange(&context->owner, 1, 0) != 0)
+    if (context->bound && context != current) {
+        ReleaseSRWLockExclusive(&contexts_lock);
+        SetLastError(ERROR_BUSY);
         return nullptr;
+    }
     if (context->tried_surface && context->dc != dc) {
-        if (!already_bound)
-            InterlockedExchange(&context->owner, 0);
+        ReleaseSRWLockExclusive(&contexts_lock);
         SetLastError(ERROR_INVALID_HANDLE);
         return nullptr;
     }
-    if (current && !already_bound)
-        DrvReleaseContext(current);
+    if (current)
+        current->bound = false;
     current = context;
-    context->dc = dc;
+    current->dc = dc;
+    current->bound = true;
+    ReleaseSRWLockExclusive(&contexts_lock);
     return &dispatch();
 }
 
@@ -502,8 +550,8 @@ ICD BOOL APIENTRY DrvSwapBuffers(HDC dc)
         return FALSE;
     return current->has_pixels && current->present();
 }
-ICD BOOL APIENTRY DrvCopyContext(Context *, Context *, UINT) { return FALSE; }
-ICD BOOL APIENTRY DrvShareLists(Context *, Context *) { return FALSE; }
+ICD BOOL APIENTRY DrvCopyContext(osvgpu_gl_context_handle, osvgpu_gl_context_handle, UINT) { return FALSE; }
+ICD BOOL APIENTRY DrvShareLists(osvgpu_gl_context_handle, osvgpu_gl_context_handle) { return FALSE; }
 ICD BOOL APIENTRY DrvDescribeLayerPlane(HDC, INT, INT, UINT, LPLAYERPLANEDESCRIPTOR)
 {
     return FALSE;

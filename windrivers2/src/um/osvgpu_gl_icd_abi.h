@@ -1,6 +1,9 @@
 #ifndef OSVGPU_GL_ICD_ABI_H
 #define OSVGPU_GL_ICD_ABI_H
 
+/* The ICD's DHGLRC is a 32-bit driver handle, including on amd64. */
+typedef ULONG osvgpu_gl_context_handle;
+
 /* Windows OpenGL 1.1 ICD client dispatch ordinals, zero-based. */
 enum osvgpu_gl_slot {
     OSVGPU_GL_BEGIN = 7,
