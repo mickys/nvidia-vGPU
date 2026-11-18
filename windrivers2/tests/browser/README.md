@@ -79,22 +79,59 @@ Receive-Job $counters -Wait
 
 Correlate the Edge `--type=gpu-process` PID, adapter LUID and active 3D engine with the active adapter and renderer from the GPU report. If adapter attribution or PID sampling is missing, use a GPU activity ETW trace (DxgKrnl and process events) to map engine activity to the adapter and process before claiming hardware acceleration. Compare against both software modes, since DWM can use a hardware composition engine even when WebGL uses software. Classify rendering correctness from the readbacks and presentation from the console recording. Compare repeated runs of the same mode and keep the software-control results alongside them.
 
-## Access record from this checkout
+## Signed baseline observations on G03
 
-At baseline `0f5aacf`, `ssh -o BatchMode=yes -o ConnectTimeout=4 edi 'virsh domuuid windrivers-w11-03'` failed to resolve `edi`. The documented host address `192.168.88.3` accepted an SSH connection, but a batch-mode authentication attempt using the local default account returned `Permission denied (publickey,password)`. The local environment had no libvirt socket, and no direct address for this guest was recorded in the repository. The live guest UUID, slice assignment and disk therefore remain unverified.
+The signed `0f5aacf` baseline package `.325` was built with
+`OSVGPU_ENABLE_D3D10_CLEAR=1 OSVGPU_EXPERIMENTAL_D3D10_1=1`. The guest's
+installed package was `oem4.inf`. DXGI exposed the vGPU as adapter index 0,
+PCI `10de:26b1`, LUID `00000000:00006c98` for this boot. Confirm the LUID
+again after reboot.
 
-The checkout INF declares version `2026.11.18.325` for
-`PCI\VEN_10DE&DEV_26B1&SUBSYS_170E10DE`. The default build advertises a
-D3D feature level 10.0 pipeline. The experimental build setting
-`OSVGPU_EXPERIMENTAL_D3D10_1=1` changes the advertised pipeline to 10.1.
-Record which build was installed. Neither the source INF nor the historical
-G04 results identify the driver currently installed on G03.
+Build and run the native capability probes on the same guest as Edge:
 
-The local software control passed with Playwright 1.65.1 and Chromium
-159.0.8154.6 using `--use-gl=angle --use-angle=swiftshader
---enable-unsafe-swiftshader`. The unmasked renderer and browser GPU report
-both identified SwiftShader (Subzero). All 12 readbacks matched across
-1,800 frame intervals. This run measures local headless browser animation
-and provides no Windows GPU-engine or interactive presentation evidence.
-The six native tests passed. The WDDM compile check stopped at its SDK/WDK
-path prerequisite.
+```sh
+make -C windrivers2 BUILD=/tmp/osvgpu-angle-probes \
+  /tmp/osvgpu-angle-probes/osvgpu-d3d10-clear-test.exe \
+  /tmp/osvgpu-angle-probes/osvgpu-d3d11-device-test.exe
+```
+
+Run `osvgpu-d3d10-clear-test.exe` with no arguments and
+`osvgpu-d3d11-device-test.exe` both with no arguments and with
+`--feature-10-1`. On G03, legacy `D3D10CreateDevice` reported
+`E_FAIL (0x80004005)` for BGRA8 and the clear probe passed 2,048 pixels in
+RGBA8. With `D3D10CreateDevice1` at feature levels 10.0 and 10.1, and with
+`D3D11CreateDevice` at feature level 10.1 with and without the BGRA device
+flag, the BGRA8 query returned `S_OK` and `0x011ef3f3`.
+
+The Windows Chrome for Testing 142.0.7444.175 ANGLE library selected the
+NVIDIA D3D11 adapter and exposed ES 3.0 using `vs_4_1` and `ps_4_1`.
+In an EGL pbuffer probe, a red clear read back as `255,0,0,255` with no GL
+error. Linking the workload's textured program failed on this adapter.
+The same probe selected Microsoft WARP in the software run, linked,
+and returned all four expected quadrant colors. These are offscreen
+ANGLE results.
+
+For a direct D3D11 reproduction, create a device on the NVIDIA adapter at
+feature level 10.1 with flags zero. Use `D3DCompile` on
+`float4 main(float4 p:POSITION):SV_Position{return p;}` with entry point
+`main`, first as `vs_4_0` and then as `vs_4_1`. Call
+`ID3D11Device::CreateVertexShader` with each blob on a fresh device. Both
+compiles returned `S_OK`. Creation returned `S_OK` for `vs_4_0` and
+`0x8007000e` for `vs_4_1`. The UMD and shader compiler DLL both link
+the validator in `src/shader.c` and both must be rebuilt for the SM4.1
+framing change. Keep the token version intact through the compiler.
+
+The installed compiler DLL independently accepted the `vs_4_0` DXBC
+fixture and returned `OSVGPU_COMPILE_INVALID` for `vs_4_1`. The updated
+framing validator accepts both original Microsoft-generated token streams.
+The installed vkd3d frontend also translated both DXBC fixtures to
+480-byte SPIR-V outputs when called directly.
+
+Chrome's DevTools `SystemInfo.getInfo` identified SwiftShader (Subzero)
+in the software profile. A headless SwiftShader control invoked the first
+and last frame callbacks directly and matched all 12 RGBA readbacks.
+Those callbacks used synthetic timestamps. Explicit D3D11 logged `WebGL2 blocklisted` in an
+interactive run. Headless D3D11 failed to create the WebGL 2 context both
+with and without `--ignore-gpu-blocklist`, with a GPU-process exit in each
+run. These browser results leave GPU initialization and visible hardware
+presentation to be verified with the rebuilt signed package.
