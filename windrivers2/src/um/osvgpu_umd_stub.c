@@ -31,8 +31,43 @@ _Static_assert(D3D10_SB_TOKENIZED_PROGRAM_TYPE_MASK == 0xffff0000u, "SM4 stage A
 #endif
 
 #if OSVGPU_DDI_TRACE
+#include <evntprov.h>
+
+/* The GPU process may be unable to open the legacy file trace. ETW records
+ * the process and thread in the event header without a writable log path. */
+static const GUID osvgpu_ddi_provider =
+    {0xe8ee0453, 0x1648, 0x43f0, {0x8c, 0x79, 0x28, 0x57, 0x76, 0x02, 0xa9, 0x0c}};
+static INIT_ONCE osvgpu_ddi_trace_once = INIT_ONCE_STATIC_INIT;
+static REGHANDLE osvgpu_ddi_trace_handle;
+
+static BOOL CALLBACK osvgpu_register_ddi_trace(PINIT_ONCE once, PVOID arg, PVOID *context)
+{
+    (void)once;
+    (void)arg;
+    (void)context;
+    (void)EventRegister(&osvgpu_ddi_provider, NULL, NULL, &osvgpu_ddi_trace_handle);
+    return TRUE;
+}
+
+BOOL WINAPI DllMain(HINSTANCE module, DWORD reason, LPVOID reserved)
+{
+    (void)module;
+    if (reason == DLL_PROCESS_DETACH && reserved == NULL && osvgpu_ddi_trace_handle != 0)
+        (void)EventUnregister(osvgpu_ddi_trace_handle);
+    return TRUE;
+}
+
 static void osvgpu_trace_ddi(const char *message, DWORD length)
 {
+    InitOnceExecuteOnce(&osvgpu_ddi_trace_once, osvgpu_register_ddi_trace, NULL, NULL);
+    if (osvgpu_ddi_trace_handle != 0 && EventProviderEnabled(osvgpu_ddi_trace_handle, 4, 0)) {
+        WCHAR wide[256];
+        int count = MultiByteToWideChar(CP_UTF8, 0, message, length, wide, ARRAYSIZE(wide) - 1);
+        if (count > 0) {
+            wide[count] = L'\0';
+            (void)EventWriteString(osvgpu_ddi_trace_handle, 4, 0, wide);
+        }
+    }
     HANDLE file = CreateFileA("C:\\ProgramData\\osvgpu\\umd-ddi-trace.txt",
         FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
         OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);

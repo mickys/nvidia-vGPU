@@ -63,6 +63,9 @@ static HRESULT osvgpu_load_compiler(osvgpu_umd_device *device)
 done:
     HeapFree(GetProcessHeap(), 0, path);
     device->compiler_status = status;
+#if OSVGPU_DDI_TRACE
+    osvgpu_trace_status("Load shader compiler", status);
+#endif
     return status;
 }
 

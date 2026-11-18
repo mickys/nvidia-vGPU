@@ -203,7 +203,7 @@ $(BUILD)/osvgpu-wddm-umd.dll: src/um/osvgpu_umd_stub.c include/osvgpu/texture.h 
 	  -DOSVGPU_DDI_TRACE=$(OSVGPU_DDI_TRACE) -DOSVGPU_EXPERIMENTAL_D3D10_1=$(OSVGPU_EXPERIMENTAL_D3D10_1) \
 	  -idirafter "$(WDK_UM)" -idirafter "$(SDK_UM)" \
 	  -idirafter "$(WDK_SHARED)" -idirafter "$(SDK_SHARED)" \
-	  -shared -o $@ $< src/shader.c $(BUILD)/umd-version.obj
+	  -shared -o $@ $< src/shader.c $(BUILD)/umd-version.obj $(if $(filter 1,$(OSVGPU_DDI_TRACE)),-ladvapi32)
 
 $(BUILD)/osvgpu-install-wddm.exe: src/um/install_wddm.c
 	mkdir -p $(BUILD)
