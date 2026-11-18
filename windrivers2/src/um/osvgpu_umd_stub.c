@@ -1495,9 +1495,14 @@ static SIZE_T APIENTRY osvgpu_calc_private_resource_size(
     }
 #endif
     if (args->ResourceDimension == D3D10DDIRESOURCE_BUFFER) {
-        const UINT bindings = D3D10_DDI_BIND_VERTEX_BUFFER |
+        UINT bindings = D3D10_DDI_BIND_VERTEX_BUFFER |
             D3D10_DDI_BIND_INDEX_BUFFER | D3D10_DDI_BIND_CONSTANT_BUFFER |
             D3D10_DDI_BIND_SHADER_RESOURCE;
+        /* ANGLE also uses stream-output-capable buffers as ordinary
+         * vertex storage. Draw validation still rejects bound SO targets. */
+        if (args->Usage == D3D10_DDI_USAGE_DEFAULT &&
+            args->BindFlags == (D3D10_DDI_BIND_VERTEX_BUFFER | D3D10_DDI_BIND_STREAM_OUTPUT))
+            bindings |= D3D10_DDI_BIND_STREAM_OUTPUT;
         if (args->pMipInfoList == NULL || args->MipLevels != 1 ||
             args->ArraySize != 1 || args->Format != DXGI_FORMAT_UNKNOWN ||
             args->MiscFlags != 0 || (args->BindFlags & ~bindings) != 0 ||
