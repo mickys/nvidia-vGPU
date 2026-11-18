@@ -337,7 +337,7 @@ $(BUILD)/osvgpu-wgl-test.exe: src/um/osvgpu_wgl_test.c
 # Keep WGL files and registration in a separate extension package.
 OSVGPU_WGL_PACKAGE_DIR ?= out/osvgpu-wgl
 
-wgl-extension-package: $(BUILD)/osvgpu-gl-icd.dll $(BUILD)/osvgpu-test-leaf.cer $(BUILD)/osvgpu-test-ca.cer src/kmd/osvgpu-wgl.inf
+wgl-extension-package: $(BUILD)/osvgpu-gl-icd.dll $(OSVGPU_CERT_DER) $(OSVGPU_CA_DER) src/kmd/osvgpu-wgl.inf
 	test -f "$(OSVGPU_CERT)" -a -f "$(OSVGPU_CERT_DER)" -a -f "$(OSVGPU_CA_CERT)" -a -f "$(OSVGPU_CA_DER)" -a -f "$(OSVGPU_KEY)"
 	test -x "$(OSVGPU_CATGEN)"
 	mkdir -p "$(OSVGPU_WGL_PACKAGE_DIR)"
