@@ -11,7 +11,7 @@
 namespace {
 constexpr UINT max_vertices = 4095;
 struct Vertex {
-    GLfloat position[2];
+    GLfloat position[4];
     GLfloat color[4];
 };
 
@@ -29,6 +29,7 @@ struct Context {
     ID3D11VertexShader *vs = nullptr;
     ID3D11PixelShader *ps = nullptr;
     ID3D11InputLayout *layout = nullptr;
+    ID3D11Buffer *vertex_buffer = nullptr;
     ID3D11RasterizerState *raster = nullptr;
     UINT width = 0, height = 0;
     D3D11_VIEWPORT viewport = {};
@@ -45,6 +46,8 @@ struct Context {
 
     ~Context()
     {
+        if (immediate) immediate->ClearState();
+        if (vertex_buffer) vertex_buffer->Release();
         if (raster) raster->Release();
         if (layout) layout->Release();
         if (ps) ps->Release();
@@ -72,9 +75,9 @@ struct Context {
                 desc.DeviceId == 0x26b1 && desc.SubSysId == 0x170e10de &&
                 !(desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) &&
                 wcsstr(desc.Description, L"Open Source vGPU")) {
-                const D3D_FEATURE_LEVEL levels[] = {D3D_FEATURE_LEVEL_10_1, D3D_FEATURE_LEVEL_10_0};
+                const D3D_FEATURE_LEVEL level = D3D_FEATURE_LEVEL_10_0;
                 hr = D3D11CreateDevice(adapter, D3D_DRIVER_TYPE_UNKNOWN, nullptr,
-                    D3D11_CREATE_DEVICE_BGRA_SUPPORT, levels, ARRAYSIZE(levels), D3D11_SDK_VERSION,
+                    D3D11_CREATE_DEVICE_BGRA_SUPPORT, &level, 1, D3D11_SDK_VERSION,
                     &device, nullptr, &immediate);
                 adapter->Release();
                 break;
@@ -91,49 +94,36 @@ struct Context {
         height = client.bottom;
         viewport = {0, 0, static_cast<FLOAT>(width), static_cast<FLOAT>(height), 0, 1};
 
-        D3D11_TEXTURE2D_DESC desc = {};
-        desc.Width = width;
-        desc.Height = height;
-        desc.MipLevels = desc.ArraySize = desc.SampleDesc.Count = 1;
-        desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
-        desc.BindFlags = D3D11_BIND_RENDER_TARGET;
-        hr = device->CreateTexture2D(&desc, nullptr, &target);
+        // Draw directly into the window's DXGI back buffer.
+        DXGI_SWAP_CHAIN_DESC swap_desc = {};
+        swap_desc.BufferDesc.Width = width;
+        swap_desc.BufferDesc.Height = height;
+        swap_desc.BufferDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        swap_desc.SampleDesc.Count = 1;
+        swap_desc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+        swap_desc.BufferCount = 1;
+        swap_desc.OutputWindow = WindowFromDC(dc);
+        swap_desc.Windowed = TRUE;
+        swap_desc.SwapEffect = DXGI_SWAP_EFFECT_DISCARD;
+        hr = factory->CreateSwapChain(device, &swap_desc, &swap);
+        if (FAILED(hr))
+            return static_cast<DWORD>(hr);
+        factory->MakeWindowAssociation(swap_desc.OutputWindow, DXGI_MWA_NO_ALT_ENTER);
+        hr = swap->GetBuffer(0, __uuidof(ID3D11Texture2D),
+                             reinterpret_cast<void **>(&target));
         if (FAILED(hr))
             return static_cast<DWORD>(hr);
         hr = device->CreateRenderTargetView(target, nullptr, &view);
         if (FAILED(hr))
             return static_cast<DWORD>(hr);
+        D3D11_TEXTURE2D_DESC desc = {};
+        target->GetDesc(&desc);
         desc.Usage = D3D11_USAGE_STAGING;
         desc.BindFlags = 0;
         desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+        desc.MiscFlags = 0;
         hr = device->CreateTexture2D(&desc, nullptr, &readback);
         return FAILED(hr) ? static_cast<DWORD>(hr) : ERROR_SUCCESS;
-    }
-
-    bool present()
-    {
-        if (!swap) {
-            DXGI_SWAP_CHAIN_DESC desc = {};
-            desc.BufferDesc.Width = width;
-            desc.BufferDesc.Height = height;
-            desc.BufferDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
-            desc.SampleDesc.Count = 1;
-            desc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
-            desc.BufferCount = 1;
-            desc.OutputWindow = WindowFromDC(dc);
-            desc.Windowed = TRUE;
-            desc.SwapEffect = DXGI_SWAP_EFFECT_DISCARD;
-            if (FAILED(factory->CreateSwapChain(device, &desc, &swap)))
-                return false;
-            factory->MakeWindowAssociation(desc.OutputWindow, DXGI_MWA_NO_ALT_ENTER);
-        }
-        ID3D11Texture2D *buffer = nullptr;
-        if (FAILED(swap->GetBuffer(0, __uuidof(ID3D11Texture2D),
-                                   reinterpret_cast<void **>(&buffer))))
-            return false;
-        immediate->CopyResource(buffer, target);
-        buffer->Release();
-        return swap->Present(1, 0) == S_OK;
     }
 
     bool initialize_draw()
@@ -146,18 +136,23 @@ struct Context {
             GetProcAddress(compiler, "D3DCompile"));
         const char source[] =
             "struct V { float4 p : SV_Position; float4 c : COLOR; };"
-            "V vs(float2 p : POSITION, float4 c : COLOR) {"
-            " V o; o.p = float4(p,0.5,1); o.c = c; return o; }"
+            "V vs(float4 p : POSITION, float4 c : COLOR) {"
+            " V o; o.p = p; o.c = c; return o; }"
             "float4 ps(V i) : SV_Target { return i.c; }";
         const D3D11_INPUT_ELEMENT_DESC elements[] = {
-            {"POSITION", 0, DXGI_FORMAT_R32G32_FLOAT, 0, 0, D3D11_INPUT_PER_VERTEX_DATA, 0},
-            {"COLOR", 0, DXGI_FORMAT_R32G32B32A32_FLOAT, 0, 8, D3D11_INPUT_PER_VERTEX_DATA, 0},
+            {"POSITION", 0, DXGI_FORMAT_R32G32B32A32_FLOAT, 0, 0, D3D11_INPUT_PER_VERTEX_DATA, 0},
+            {"COLOR", 0, DXGI_FORMAT_R32G32B32A32_FLOAT, 0, 16, D3D11_INPUT_PER_VERTEX_DATA, 0},
         };
         ID3DBlob *vertex = nullptr, *pixel = nullptr;
         D3D11_RASTERIZER_DESC raster_desc = {};
         raster_desc.FillMode = D3D11_FILL_SOLID;
         raster_desc.CullMode = D3D11_CULL_NONE;
         raster_desc.DepthClipEnable = TRUE;
+        D3D11_BUFFER_DESC vertices_desc = {};
+        vertices_desc.ByteWidth = sizeof(vertices);
+        vertices_desc.Usage = D3D11_USAGE_DYNAMIC;
+        vertices_desc.BindFlags = D3D11_BIND_VERTEX_BUFFER;
+        vertices_desc.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
         const bool ok = compile &&
             SUCCEEDED(compile(source, sizeof(source) - 1, nullptr, nullptr, nullptr,
                               "vs", "vs_4_0", 0, 0, &vertex, nullptr)) &&
@@ -169,7 +164,8 @@ struct Context {
                       pixel->GetBufferSize(), nullptr, &ps)) &&
             SUCCEEDED(device->CreateInputLayout(elements, ARRAYSIZE(elements),
                       vertex->GetBufferPointer(), vertex->GetBufferSize(), &layout)) &&
-            SUCCEEDED(device->CreateRasterizerState(&raster_desc, &raster));
+            SUCCEEDED(device->CreateRasterizerState(&raster_desc, &raster)) &&
+            SUCCEEDED(device->CreateBuffer(&vertices_desc, nullptr, &vertex_buffer));
         if (pixel) pixel->Release();
         if (vertex) vertex->Release();
         FreeLibrary(compiler);
@@ -276,6 +272,8 @@ void APIENTRY vertex2f(GLfloat x, GLfloat y)
     auto &vertex = current->vertices[current->vertex_count++];
     vertex.position[0] = x;
     vertex.position[1] = y;
+    vertex.position[2] = 0.5f;
+    vertex.position[3] = 1.0f;
     memcpy(vertex.color, current->vertex_color, sizeof(vertex.color));
 }
 
@@ -293,36 +291,33 @@ void APIENTRY end()
         current->tried_draw = true;
         current->initialize_draw();
     }
-    if (!current->raster) {
+    if (!current->vertex_buffer) {
         set_error(GL_INVALID_OPERATION);
         return;
     }
 
-    D3D11_BUFFER_DESC desc = {};
-    desc.ByteWidth = count * sizeof(Vertex);
-    desc.Usage = D3D11_USAGE_IMMUTABLE;
-    desc.BindFlags = D3D11_BIND_VERTEX_BUFFER;
-    const D3D11_SUBRESOURCE_DATA initial = {current->vertices, 0, 0};
-    ID3D11Buffer *buffer = nullptr;
-    if (FAILED(current->device->CreateBuffer(&desc, &initial, &buffer))) {
-        set_error(GL_OUT_OF_MEMORY);
+    auto *dc = current->immediate;
+    D3D11_MAPPED_SUBRESOURCE mapped = {};
+    const HRESULT hr = dc->Map(current->vertex_buffer, 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped);
+    if (FAILED(hr)) {
+        SetLastError(static_cast<DWORD>(hr));
+        set_error(GL_INVALID_OPERATION);
         return;
     }
+    // Keep the shared buffer alive for queued GPU reads. Map orders reuse.
+    memcpy(mapped.pData, current->vertices, count * sizeof(Vertex));
+    dc->Unmap(current->vertex_buffer, 0);
+
     const UINT stride = sizeof(Vertex), offset = 0;
-    auto *dc = current->immediate;
     dc->IASetInputLayout(current->layout);
     dc->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-    dc->IASetVertexBuffers(0, 1, &buffer, &stride, &offset);
+    dc->IASetVertexBuffers(0, 1, &current->vertex_buffer, &stride, &offset);
     dc->VSSetShader(current->vs, nullptr, 0);
     dc->PSSetShader(current->ps, nullptr, 0);
     dc->RSSetState(current->raster);
     dc->RSSetViewports(1, &current->viewport);
     dc->OMSetRenderTargets(1, &current->view, nullptr);
     dc->Draw(count, 0);
-    dc->OMSetRenderTargets(0, nullptr, nullptr);
-    ID3D11Buffer *empty = nullptr;
-    dc->IASetVertexBuffers(0, 1, &empty, &stride, &offset);
-    buffer->Release();
     current->has_pixels = true;
 }
 
@@ -356,8 +351,16 @@ D3D11_MAPPED_SUBRESOURCE map_target()
 {
     D3D11_MAPPED_SUBRESOURCE mapped = {};
     current->immediate->CopyResource(current->readback, current->target);
-    if (FAILED(current->immediate->Map(current->readback, 0, D3D11_MAP_READ, 0, &mapped)))
+    HRESULT hr = current->immediate->Map(current->readback, 0, D3D11_MAP_READ, 0, &mapped);
+    if (SUCCEEDED(hr))
+        hr = current->device->GetDeviceRemovedReason();
+    if (FAILED(hr)) {
+        if (mapped.pData)
+            current->immediate->Unmap(current->readback, 0);
+        mapped = {};
+        SetLastError(static_cast<DWORD>(hr));
         set_error(GL_INVALID_OPERATION);
+    }
     return mapped;
 }
 
@@ -548,7 +551,12 @@ ICD BOOL APIENTRY DrvSwapBuffers(HDC dc)
 {
     if (!current || current->dc != dc || current->drawing)
         return FALSE;
-    return current->has_pixels && current->present();
+    if (!current->has_pixels)
+        return FALSE;
+    const HRESULT hr = current->swap->Present(1, 0);
+    if (hr != S_OK)
+        SetLastError(static_cast<DWORD>(hr));
+    return hr == S_OK;
 }
 ICD BOOL APIENTRY DrvCopyContext(osvgpu_gl_context_handle, osvgpu_gl_context_handle, UINT) { return FALSE; }
 ICD BOOL APIENTRY DrvShareLists(osvgpu_gl_context_handle, osvgpu_gl_context_handle) { return FALSE; }
