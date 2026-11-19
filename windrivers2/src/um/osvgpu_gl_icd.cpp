@@ -119,7 +119,7 @@ struct Context {
         if (factory) factory->Release();
     }
 
-    DWORD initialize()
+    DWORD initialize_swap_chain()
     {
         HRESULT hr = CreateDXGIFactory1(__uuidof(IDXGIFactory1),
                                         reinterpret_cast<void **>(&factory));
@@ -178,7 +178,7 @@ struct Context {
         if (FAILED(hr))
             return static_cast<DWORD>(hr);
         factory->MakeWindowAssociation(swap_desc.OutputWindow, DXGI_MWA_NO_ALT_ENTER);
-        return acquire_buffers();
+        return ERROR_SUCCESS;
     }
 
     DWORD acquire_buffers()
@@ -300,7 +300,7 @@ bool prepare_surface()
 {
     if (!current->tried_surface) {
         current->tried_surface = true;
-        current->surface_error = current->initialize();
+        current->surface_error = current->initialize_swap_chain();
     }
     const DWORD status = current->surface_error == ERROR_SUCCESS
         ? current->resize_buffers() : current->surface_error;
