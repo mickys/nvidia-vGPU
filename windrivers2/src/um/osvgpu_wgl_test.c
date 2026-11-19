@@ -237,6 +237,31 @@ static BOOL check_matrices(void)
     return modelview == 1 && projection == 1 && check_triangle(green);
 }
 
+static BOOL check_perspective(void)
+{
+    const GLubyte red[4] = {255, 0, 0, 255};
+    glClearColor(0, 0, 0, 1);
+    glClear(GL_COLOR_BUFFER_BIT);
+    glMatrixMode(GL_PROJECTION);
+    glPushMatrix();
+    glFrustum(-1, 1, -1, 1, 1, 4);
+    glMatrixMode(GL_MODELVIEW);
+    glPushMatrix();
+    glTranslatef(0, 0, -2);
+    glRotatef(180, 0, 0, 2);
+    glBegin(GL_TRIANGLES);
+    glColor3ub(255, 0, 0);
+    glVertex3f(2, 2, 0);
+    glVertex3f(-2, 2, 0);
+    glVertex3f(2, -2, 0);
+    glEnd();
+    glPopMatrix();
+    glMatrixMode(GL_PROJECTION);
+    glPopMatrix();
+    glMatrixMode(GL_MODELVIEW);
+    return check_triangle(red);
+}
+
 static BOOL check_desktop(HWND wnd, const GLubyte color[4])
 {
     const COLORREF expected = RGB(color[0], color[1], color[2]);
@@ -376,7 +401,7 @@ int main(int argc, char **argv)
     }
     if (check_pixels(generic) &&
         (generic || (check_initial_state() && check_viewport() && check_resize(wnd) &&
-                     check_matrices() &&
+                     check_matrices() && check_perspective() &&
                      check_draw_and_swap(wnd, dc, frames))))
         result = 0;
 done:

@@ -3,6 +3,7 @@
 #include <d3d11.h>
 #include <d3dcompiler.h>
 #include <dxgi.h>
+#include <cmath>
 #include <new>
 #include <string.h>
 #include "osvgpu_gl_icd_abi.h"
@@ -437,6 +438,49 @@ void APIENTRY ortho(GLdouble left, GLdouble right, GLdouble bottom, GLdouble top
     *matrix = multiply(*matrix, transform);
 }
 
+void APIENTRY frustum(GLdouble left, GLdouble right, GLdouble bottom, GLdouble top,
+                     GLdouble near_z, GLdouble far_z)
+{
+    auto *matrix = matrix_for_update();
+    if (!matrix)
+        return;
+    if (left == right || bottom == top || near_z <= 0 || far_z <= 0 || near_z == far_z) {
+        set_error(GL_INVALID_VALUE);
+        return;
+    }
+    Matrix transform = {};
+    transform.values[0] = static_cast<GLfloat>(2 * near_z / (right - left));
+    transform.values[5] = static_cast<GLfloat>(2 * near_z / (top - bottom));
+    transform.values[8] = static_cast<GLfloat>((right + left) / (right - left));
+    transform.values[9] = static_cast<GLfloat>((top + bottom) / (top - bottom));
+    transform.values[10] = static_cast<GLfloat>(-(far_z + near_z) / (far_z - near_z));
+    transform.values[11] = -1;
+    transform.values[14] = static_cast<GLfloat>(-2 * far_z * near_z / (far_z - near_z));
+    *matrix = multiply(*matrix, transform);
+}
+
+void APIENTRY rotatef(GLfloat angle, GLfloat x, GLfloat y, GLfloat z)
+{
+    auto *matrix = matrix_for_update();
+    if (!matrix)
+        return;
+    const double length = std::hypot(static_cast<double>(x), static_cast<double>(y),
+                                     static_cast<double>(z));
+    if (length == 0)
+        return;
+    const double u = x / length, v = y / length, w = z / length;
+    constexpr double radians_per_degree = 0.017453292519943295;
+    const double c = std::cos(angle * radians_per_degree);
+    const double s = std::sin(angle * radians_per_degree), t = 1 - c;
+    const Matrix transform = {{
+        static_cast<GLfloat>(t*u*u+c), static_cast<GLfloat>(t*u*v+s*w), static_cast<GLfloat>(t*u*w-s*v), 0,
+        static_cast<GLfloat>(t*u*v-s*w), static_cast<GLfloat>(t*v*v+c), static_cast<GLfloat>(t*v*w+s*u), 0,
+        static_cast<GLfloat>(t*u*w+s*v), static_cast<GLfloat>(t*v*w-s*u), static_cast<GLfloat>(t*w*w+c), 0,
+        0, 0, 0, 1
+    }};
+    *matrix = multiply(*matrix, transform);
+}
+
 void APIENTRY translatef(GLfloat x, GLfloat y, GLfloat z)
 {
     Matrix transform = identity_matrix;
@@ -748,6 +792,7 @@ const osvgpu_gl_dispatch &dispatch()
         entries.slots[OSVGPU_GL_GET_ERROR] = reinterpret_cast<PROC>(get_error);
         entries.slots[OSVGPU_GL_GET_INTEGERV] = reinterpret_cast<PROC>(get_integer);
         entries.slots[OSVGPU_GL_GET_STRING] = reinterpret_cast<PROC>(get_string);
+        entries.slots[OSVGPU_GL_FRUSTUM] = reinterpret_cast<PROC>(frustum);
         entries.slots[OSVGPU_GL_LOAD_IDENTITY] = reinterpret_cast<PROC>(load_identity);
         entries.slots[OSVGPU_GL_LOAD_MATRIXF] = reinterpret_cast<PROC>(load_matrixf);
         entries.slots[OSVGPU_GL_MATRIX_MODE] = reinterpret_cast<PROC>(matrix_mode);
@@ -755,6 +800,7 @@ const osvgpu_gl_dispatch &dispatch()
         entries.slots[OSVGPU_GL_ORTHO] = reinterpret_cast<PROC>(ortho);
         entries.slots[OSVGPU_GL_POP_MATRIX] = reinterpret_cast<PROC>(pop_matrix);
         entries.slots[OSVGPU_GL_PUSH_MATRIX] = reinterpret_cast<PROC>(push_matrix);
+        entries.slots[OSVGPU_GL_ROTATEF] = reinterpret_cast<PROC>(rotatef);
         entries.slots[OSVGPU_GL_SCALEF] = reinterpret_cast<PROC>(scalef);
         entries.slots[OSVGPU_GL_TRANSLATEF] = reinterpret_cast<PROC>(translatef);
         entries.slots[OSVGPU_GL_VIEWPORT] = reinterpret_cast<PROC>(viewport);
