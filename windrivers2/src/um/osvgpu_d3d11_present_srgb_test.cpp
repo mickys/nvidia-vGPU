@@ -29,13 +29,8 @@ static constexpr frame srgb_frames[] = {
     {{0.75f, 0.25f, 0.5f, 1.f}, {225, 137, 188}},
 };
 
+// Keep the same byte-normalized inputs across all UNORM presentation modes.
 static constexpr frame unorm_frames[] = {
-    {{0.25f, 0.5f, 0.75f, 1.f}, {64, 128, 191}},
-    {{0.75f, 0.25f, 0.5f, 1.f}, {191, 64, 128}},
-};
-
-// Byte-normalized inputs avoid a half-step conversion in the exact control.
-static constexpr frame exact_unorm_frames[] = {
     {{64.f / 255.f, 128.f / 255.f, 191.f / 255.f, 1.f}, {64, 128, 191}},
     {{191.f / 255.f, 64.f / 255.f, 128.f / 255.f, 1.f}, {191, 64, 128}},
 };
@@ -274,11 +269,10 @@ static bool run(HWND window, bool warp, bool bgra, bool srgb, const char *mode, 
     }
 
     bool passed = true;
-    const bool exact = flip_discard && !srgb && readback;
-    const auto &frames = srgb ? srgb_frames : exact ? exact_unorm_frames : unorm_frames;
+    const auto &frames = srgb ? srgb_frames : unorm_frames;
     for (unsigned i = 0; i < sizeof(frames) / sizeof(frames[0]); ++i) {
         context->ClearRenderTargetView(rtv.Get(), frames[i].linear);
-        if (readback) passed &= read_back(context.Get(), buffer.Get(), staging.Get(), frames[i], bgra, exact);
+        if (readback) passed &= read_back(context.Get(), buffer.Get(), staging.Get(), frames[i], bgra, !srgb);
         if (i == 0 && gate && !wait_for_trace(gate)) return false;
         CHECK(chain->Present(1, 0));
         CHECK(device->GetDeviceRemovedReason());
