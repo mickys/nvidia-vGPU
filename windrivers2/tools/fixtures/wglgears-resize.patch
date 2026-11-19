@@ -1,0 +1,278 @@
+--- a/wglgears.c
++++ b/wglgears.c
+@@ -85,13 +85,6 @@
+
+
+ /* return current time (in seconds) */
+-static int
+-current_time(void)
+-{
+-   return (int)time(NULL);
+-}
+-
+-
+ /*
+  *
+  *  Draw a gear wheel.  You'll probably want to call this function when
+@@ -263,19 +256,31 @@
+ }
+
+
++static void
++check_gl(const char *call)
++{
++   GLenum error = glGetError();
++   if (error != GL_NO_ERROR) {
++      printf("FirstGLError=%s 0x%04x\n", call, (unsigned) error);
++      exit(20);
++   }
++}
++
++#define CHECK(call) do { call; check_gl(#call); } while (0)
++
+ /* new window size or exposure */
+ static void
+ reshape(int width, int height)
+ {
+    GLfloat h = (GLfloat) height / (GLfloat) width;
+
+-   glViewport(0, 0, (GLint) width, (GLint) height);
+-   glMatrixMode(GL_PROJECTION);
+-   glLoadIdentity();
+-   glFrustum(-1.0, 1.0, -h, h, 5.0, 60.0);
+-   glMatrixMode(GL_MODELVIEW);
+-   glLoadIdentity();
+-   glTranslatef(0.0, 0.0, -40.0);
++   CHECK(glViewport(0, 0, (GLint) width, (GLint) height));
++   CHECK(glMatrixMode(GL_PROJECTION));
++   CHECK(glLoadIdentity());
++   CHECK(glFrustum(-1.0, 1.0, -h, h, 5.0, 60.0));
++   CHECK(glMatrixMode(GL_MODELVIEW));
++   CHECK(glLoadIdentity());
++   CHECK(glTranslatef(0.0, 0.0, -40.0));
+ }
+
+
+@@ -287,11 +292,11 @@
+    static GLfloat green[4] = { 0.0, 0.8, 0.2, 1.0 };
+    static GLfloat blue[4] = { 0.2, 0.2, 1.0, 1.0 };
+
+-   glLightfv(GL_LIGHT0, GL_POSITION, pos);
+-   glEnable(GL_CULL_FACE);
+-   glEnable(GL_LIGHTING);
+-   glEnable(GL_LIGHT0);
+-   glEnable(GL_DEPTH_TEST);
++   CHECK(glLightfv(GL_LIGHT0, GL_POSITION, pos));
++   CHECK(glEnable(GL_CULL_FACE));
++   CHECK(glEnable(GL_LIGHTING));
++   CHECK(glEnable(GL_LIGHT0));
++   CHECK(glEnable(GL_DEPTH_TEST));
+    if (use_srgb) {
+       glEnable(GL_FRAMEBUFFER_SRGB);
+    }
+@@ -327,7 +332,8 @@
+       PostQuitMessage(0);
+       return 0;
+    case WM_SIZE:
+-      reshape(LOWORD(lParam), HIWORD(lParam));
++      if (HIWORD(lParam) && LOWORD(lParam))
++         reshape(LOWORD(lParam), HIWORD(lParam));
+       return 0;
+    case WM_KEYDOWN:
+       if (wParam == VK_LEFT)
+@@ -394,7 +400,7 @@
+    wc.lpszClassName = name;
+    if (!RegisterClass(&wc)) {
+       printf("failed to register class\n");
+-      exit(0);
++      exit(10);
+    }
+
+    dwExStyle = WS_EX_APPWINDOW | WS_EX_WINDOWEDGE;
+@@ -408,17 +414,51 @@
+                                winrect.bottom - winrect.top,
+                                NULL, NULL, hInst, NULL))) {
+       printf("failed to create window\n");
+-      exit(0);
++      exit(10);
+    }
+
+-   if (!(hDC = GetDC(hWnd)) ||
+-       !(pixelFormat = ChoosePixelFormat(hDC, &pfd)) ||
+-       !(SetPixelFormat(hDC, pixelFormat, &pfd)) ||
+-       !(hRC = wglCreateContext(hDC)) ||
+-       !(wglMakeCurrent(hDC, hRC))) {
+-      printf("failed to initialise opengl\n");
+-      exit(0);
+-   }
++   if (!(hDC = GetDC(hWnd))) exit(10);
++   pixelFormat = ChoosePixelFormat(hDC, &pfd);
++   PIXELFORMATDESCRIPTOR selected = {0};
++   if (!pixelFormat ||
++       !DescribePixelFormat(hDC, pixelFormat, sizeof(selected), &selected)) {
++      printf("Choose/DescribePixelFormat failed: %lu\n", GetLastError());
++      exit(11);
++   }
++   printf("PFD=%d flags=0x%lx generic=%d double=%d rgba=%d color=%d depth=%d requestedDepth=%d\n",
++          pixelFormat, selected.dwFlags, !!(selected.dwFlags & PFD_GENERIC_FORMAT),
++          !!(selected.dwFlags & PFD_DOUBLEBUFFER), selected.iPixelType == PFD_TYPE_RGBA,
++          selected.cColorBits, selected.cDepthBits, pfd.cDepthBits);
++   int count = DescribePixelFormat(hDC, pixelFormat, sizeof(selected), &selected);
++   for (int i = 1; i <= count; ++i) {
++      PIXELFORMATDESCRIPTOR option = {0};
++      if (DescribePixelFormat(hDC, i, sizeof(option), &option) &&
++          !(option.dwFlags & PFD_GENERIC_FORMAT))
++         printf("HardwarePFD=%d flags=0x%lx color=%d depth=%d\n",
++                i, option.dwFlags, option.cColorBits, option.cDepthBits);
++   }
++   if (!SetPixelFormat(hDC, pixelFormat, &pfd)) {
++      printf("SetPixelFormat failed: %lu\n", GetLastError());
++      exit(12);
++   }
++   if (!(hRC = wglCreateContext(hDC))) {
++      printf("wglCreateContext failed: %lu\n", GetLastError());
++      exit(13);
++   }
++   if (!wglMakeCurrent(hDC, hRC)) {
++      printf("wglMakeCurrent failed: %lu\n", GetLastError());
++      exit(14);
++   }
++   const char *modules[] = {"opengl32.dll", "osvgpu-gl-icd.dll", "osvgpu-wddm-umd.dll"};
++   for (unsigned i = 0; i < sizeof(modules)/sizeof(modules[0]); ++i) {
++      HMODULE module = GetModuleHandleA(modules[i]);
++      char path[1024];
++      DWORD len = module ? GetModuleFileNameA(module, path, sizeof(path)) : 0;
++      printf("Module %s=%s\n", modules[i], len && len < sizeof(path) ? path : "(absent)");
++   }
++   printf("ContextRenderer=%s\n", glGetString(GL_RENDERER));
++   if (!(selected.dwFlags & PFD_GENERIC_FORMAT) && !GetModuleHandleA("osvgpu-gl-icd.dll"))
++      exit(15);
+
+    if (use_srgb) {
+       /* We can't query/use extension functions until after we've
+@@ -449,7 +489,7 @@
+       if (!wglChoosePixelFormatARB_func(hDC, int_attribs, float_attribs, 1,
+                                         &pixelFormat, &numFormats)) {
+          printf("wglChoosePixelFormatARB failed\n");
+-         exit(0);
++         exit(10);
+       }
+       assert(numFormats > 0);
+       printf("Chose sRGB pixel format %d (0x%x)\n", pixelFormat, pixelFormat);
+@@ -470,24 +510,24 @@
+                                   winrect.bottom - winrect.top,
+                                   NULL, NULL, hInst, NULL))) {
+          printf("failed to create window\n");
+-         exit(0);
++         exit(10);
+       }
+
+       if (!(hDC = GetDC(hWnd))) {
+          printf("GetDC() failed.\n");
+-         exit(0);
++         exit(10);
+       }
+       if (!SetPixelFormat(hDC, pixelFormat, &pfd)) {
+          printf("SetPixelFormat failed %d\n", (int) GetLastError());
+-         exit(0);
++         exit(10);
+       }
+       if (!(hRC = wglCreateContext(hDC))) {
+          printf("wglCreateContext() failed\n");
+-         exit(0);
++         exit(10);
+       }
+       if (!wglMakeCurrent(hDC, hRC)) {
+          printf("wglMakeCurrent() failed\n");
+-         exit(0);
++         exit(10);
+       }
+    }
+
+@@ -497,36 +537,7 @@
+ }
+
+
+-static void
+-event_loop(void)
+-{
+-   MSG msg;
+-   int t, t0 = current_time();
+-   int frames = 0;
+-
+-   while(1) {
+-      if (PeekMessage(&msg, NULL, 0, 0, PM_REMOVE)) {
+-         if (msg.message == WM_QUIT) break;;
+-         TranslateMessage(&msg);
+-         DispatchMessage(&msg);
+-      }
+-
+-      angle += 2.0;
+-      draw();
+-      SwapBuffers(hDC);
+-
+-      /* calc framerate */
+-      t = current_time();
+-      frames++;
+-      if (t - t0 >= 5.0) {
+-         GLfloat s = t - t0;
+-         GLfloat fps = frames / s;
+-         printf("%d frames in %3.1f seconds = %6.3f FPS\n", frames, s, fps);
+-         t0 = t;
+-         frames = 0;
+-      }
+-   }
+-}
++#include "wglgears-resize.inc"
+
+
+ int
+@@ -535,12 +546,17 @@
+    int i;
+    GLboolean printInfo = GL_FALSE;
+
++   setvbuf(stdout, NULL, _IONBF, 0);
++   started = GetTickCount64();
+    ProgramName = argv[0];
+
+    for (i = 1; i < argc; i++) {
+       if (strcmp(argv[i], "-info") == 0) {
+          printInfo = GL_TRUE;
+       }
++      else if (strcmp(argv[i], "-legacy-cost") == 0) {
++         legacy_cost = 1;
++      }
+       else if (strcmp(argv[i], "-h") == 0) {
+          usage();
+       }
+@@ -553,8 +569,10 @@
+       }
+    }
+
++   phase("context.begin", 0);
+    make_window("glxgears", 0, 0, 300, 300);
+    reshape(300, 300);
++   phase("context.end", 0);
+
+    if (printInfo) {
+       printf("GL_RENDERER   = %s\n", (char *) glGetString(GL_RENDERER));
+@@ -563,14 +581,19 @@
+       printf("GL_EXTENSIONS = %s\n", (char *) glGetString(GL_EXTENSIONS));
+    }
+
++   phase("init.begin", 0);
+    init();
++   phase("init.end", 0);
+
++   check_gl("init()");
+    event_loop();
+
+    /* cleanup */
++   phase("cleanup.begin", 0);
+    wglMakeCurrent (NULL, NULL);
+    wglDeleteContext (hRC);
+    ReleaseDC (hWnd, hDC);
+
++   phase("cleanup.end", 0);
+    return EXIT_SUCCESS;
+ }

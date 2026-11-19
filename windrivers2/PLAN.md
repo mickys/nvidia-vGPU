@@ -12,7 +12,7 @@ Use the following cases to establish completion.
 | Desktop | Correct visible pixels on native discard, HWND flip sequential, HWND flip discard, and attached DirectComposition, with a sustained session and no device loss or shell crash | G03 .330 passed 240 exact discard frames with stable shell processes. G01 .348 passed 192×192 blit discard and sequential. The 300×300 discard launch was followed by a TDR before the HWND flip cases. G03 .348 hardware DirectComposition matched zero desktop samples despite exact framebuffer readback. |
 | Direct3D applications | Native D3D10/11 controls with verified readbacks, plus a representative hardware game or benchmark with visible output through launch, rendering and resize | Combined .340 textured MRT and FP16 passed. .343 FP16 and event-query shared handoff passed. G02 .345 Tutorial07 presented successfully on NVIDIA-owned DISPLAY2 and remained occluded on VGA. Visible cube output remains unverified. The games path has an unresolved TDR. |
 | Stock browsers | Hardware WebGL 1 and 2 in a stock browser with sandbox and application control enabled, identified hardware adapter, exact readback and visible canvas | G03 .344 native ANGLE returned exact NVIDIA pixels. Sandboxed Brave hardware WebGL 2 failed before context creation. Code Integrity rejected the compiler DLL in each of the three GPU processes that logged a fatal Viz error. Brave WARP passed. Stock Firefox on G01 .336 used software for WebGL 1 and blocked WebGL 2 before adapter selection. |
-| OpenGL | Standard WGL loads the signed opt-in ICD, renders a representative OpenGL application and passes visible swaps, resize and an exact readback suite | G04 .354 passed exact display-list readbacks and 300 swaps with 20 desktop samples per hardware format. G04 .348/.354 matched both solid-clear window sizes through 300×300. Mesa wglgears displayed its first hardware frame on .348/.354. Sustained application output and hardware resize remain unverified. |
+| OpenGL | Standard WGL loads the signed opt-in ICD, renders a representative OpenGL application and passes visible swaps, resize and an exact readback suite | G04 .354 passed exact display-list readbacks and 300 swaps with 20 desktop samples per hardware format. G04 .348/.354 matched both solid-clear window sizes through 300×300. On .348/.354, Mesa wglgears displayed four distinct hardware frames at 300×300 and four at 394×311, with native exit 0. Longer application runs remain open. |
 
 Treat flip presentation and warm restart as the highest-priority driver defects.
 Keep one owner per G01–G04 guest and batch related changes into a single candidate
@@ -286,6 +286,46 @@ UMD and ICD. The hardware run establishes a visible application frame
 and leaves sustained output and resize open. Rollback restored exact
 .334/.354 at Code 0 and the original topology. Evidence is in the
 G04 console-readiness worktree under `out/g04-wgl-startup.zUr1X0/`.
+
+### G04 Mesa wglgears through resize
+
+On signed WDDM .348 (`20342c8`) and WGL .354 (`75bb075`), Mesa demos
+8.4.0 selected hardware pixel format 2 (D16) and reported the OSVGPU
+hardware ICD. Four swaps at 300×300 and four at 394×311 each produced a
+distinct, window-owned desktop sample containing all three gear colors.
+The native process and scheduled task exited 0. The running SYS and the
+loaded UMD, ICD, and OSVGPU shader compiler matched the signed package
+hashes. GDI Generic also produced four visible swaps at each size and
+exited natively with code 0.
+
+Disassembly of the archived fixture places the 12-second deadline after
+the first swap, with its check after a successful pre-resize desktop
+sample and SetWindowPos. The archived `Swaps=1 Before=1 After=0` and
+native exit 24 establish that SetWindowPos returned successfully and the
+deadline branch stopped the next draw. The archived log has no timings
+for the two calls inside that interval. In the passing eight-frame run,
+the first desktop capture took 453 ms, SetWindowPos took 141 ms, and
+the first draw at the new size took 812 ms. WGL context creation took
+48.281 seconds and was outside the archived deadline.
+
+A separate one-frame-per-size diagnostic took 62 ms for the full first
+back-buffer readback, 484 ms for the first desktop capture, and 171 ms
+for SetWindowPos. It reached the old deadline checkpoint 1.015 seconds
+after the first swap. The next draw took 844 ms and the resized desktop
+capture took 500 ms. An independent 625-point GetPixel sweep took
+149.016 seconds and matched the resized BitBlt grid hash and its counts
+of 147 red, 39 green, and 29 blue samples. The diagnostic
+native process and scheduled task exited 0.
+
+Rollback restored signed .334/.354 at Code 0 and the original live
+VGA-primary desktop. The assigned domain, mdev, active overlay and
+backing chain, EFI and TPM identities, security settings, and signed
+rollback package matched the baseline. The host reset prototype stayed
+offline.
+
+The [fixture and build instructions](tools/fixtures/README.md) and
+`/tmp/vgpu-f296-batch/G04/` preserve the phase logs, independent captures,
+native exits, signed image identities, and rollback verification.
 
 ### Native FP16 qualification
 
