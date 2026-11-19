@@ -3364,6 +3364,8 @@ static NTSTATUS APIENTRY osvgpu_wddm_query_adapter_info(
     RtlZeroMemory(caps, caps_bytes);
     caps->WDDMVersion = DXGKDDI_WDDMv2_9;
     caps->HighestAcceptableAddress.QuadPart = -1;
+    /* Present emits distinct patch slots for its source and destination. */
+    caps->MaxAllocationListSlotId = DXGK_PRESENT_MAX_INDEX;
     caps->SupportNonVGA = TRUE;
     /* Expose one scheduler node for the render-only adapter. */
     caps->SchedulingCaps.MultiEngineAware = 1;
