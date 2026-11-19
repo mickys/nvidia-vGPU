@@ -6923,6 +6923,7 @@ static VOID osvgpu_wddm_graphics_completion_timer(PEX_TIMER timer, PVOID context
         /* Preserve the active packet/backing on timeout for TDR; do not
          * reuse the mapped push page while the GPU may still reference it. */
         KeReleaseSpinLock(&adapter->graphics_submit_lock, old_irql);
+        osvgpu_wddm_queue_graphics_snapshot(adapter);
         return;
     }
     (void)ExSetTimer(timer, -10000, 0, NULL);
