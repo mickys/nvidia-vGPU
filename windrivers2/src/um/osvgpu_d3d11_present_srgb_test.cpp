@@ -327,7 +327,7 @@ int main(int argc, char **argv)
     }
     if (area.right - area.left < size || area.bottom - area.top < size) return 1;
     HWND window = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
-        L"STATIC", L"sRGB presentation test", WS_POPUP, area.left + (area.right - area.left - size) / 2,
+        L"STATIC", L"DXGI presentation test", WS_POPUP | SS_NOTIFY, area.left + (area.right - area.left - size) / 2,
         area.top + (area.bottom - area.top - size) / 2, size, size, nullptr, nullptr,
         GetModuleHandleW(nullptr), nullptr);
     if (!window) return 1;
