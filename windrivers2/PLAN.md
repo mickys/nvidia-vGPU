@@ -44,6 +44,17 @@ correction for this gray-flip case. This result precedes .348's distinct
 patch slots and standard-surface pitch alignment. Evidence is in the
 G01 .347 qualification worktree under `out/g01-347/`.
 
+The signed .348 candidate (`20342c8`) matched all 36,864 pre-Present and
+desktop pixels per frame for both 192×192 BGRA8 UNORM blit modes. Both
+probes exited 0 and all four Presents returned `S_OK`. Launching the
+300×300 discard case was followed by `VIDEO_TDR_FAILURE` (0x116) and
+reboot before any probe exit, frame, or HRESULT was captured. The test
+stopped before the remaining large-window and HWND flip cases. No pitch
+snapshot could be attributed to those Presents, so the run leaves both
+the timeout cause and the effect of .348 on HWND flip unresolved.
+G01 returned to exact .336 at Code 0. The minidump remains on the offline
+child. Evidence is in the G01 .348 worktree under `out/g01-348/`.
+
 ### G02 Direct3D 11 application evidence
 
 The instrumented Tutorial07 run on .344 reached FL10.1 device creation,
