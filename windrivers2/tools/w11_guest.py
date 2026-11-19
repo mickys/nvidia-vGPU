@@ -8,10 +8,13 @@ Subcommands:
   device-id <domain>                     print the vGPU PnP instance ID
   restart-device <domain>                pnputil /restart-device on the vGPU
   exec <domain> <path> [args...]         run a guest command, print exit code + output
+  exec-status <domain> <pid>              resume waiting for a guest command
   traces <domain>                        reg query the osvgpu-wddm Parameters trace values
 
 Commands that run a guest process propagate its exit status. Install status 3
 means the PnP update succeeded and Windows requires a restart.
+A guest process can outlive the local wait. Use exec-status with its QGA PID
+to collect the result on the same guest boot without launching it again.
 
 Every host round trip goes through `ssh edi virsh qemu-agent-command` with a
 timeout; all JSON is built with json.dumps (never hand-escaped).
@@ -49,16 +52,22 @@ def qga(domain, name, args, timeout=45):
 def guest_exec(domain, path, arg, timeout=120):
     ret = qga(domain, "guest-exec",
               {"path": path, "arg": arg, "capture-output": True})
-    pid = ret["pid"]
-    deadline = time.time() + timeout
-    while time.time() < deadline:
+    return wait_guest_exec(domain, ret["pid"], timeout)
+
+
+def wait_guest_exec(domain, pid, timeout=180):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
         st = qga(domain, "guest-exec-status", {"pid": pid})
         if st.get("exited"):
             out = base64.b64decode(st.get("out-data", "")).decode("utf-8", "replace")
             err = base64.b64decode(st.get("err-data", "")).decode("utf-8", "replace")
             return st.get("exitcode"), out, err
         time.sleep(2)
-    raise RuntimeError(f"guest-exec pid {pid} did not exit within {timeout}s")
+    raise RuntimeError(
+        f"guest-exec pid {pid} did not exit within {timeout}s. "
+        f"To resume on the same guest boot, run exec-status {domain} {pid}."
+    )
 
 
 def push_file(domain, local_path, remote_path):
@@ -121,8 +130,7 @@ def cmd_push(domain, local_dir):
 def cmd_install(domain):
     rc, out, err = guest_exec(domain, REMOTE_DIR + "\\osvgpu-install-wddm.exe",
                               [REMOTE_DIR + "\\osvgpu-wddm.inf"], timeout=180)
-    print(f"exitcode={rc}\nstdout:\n{out}\nstderr:\n{err}")
-    return rc if rc is not None else 1
+    return report_exec((rc, out, err))
 
 
 def find_device(domain):
@@ -167,7 +175,15 @@ def cmd_traces(domain):
 
 
 def cmd_exec(domain, path, *arg):
-    rc, out, err = guest_exec(domain, path, list(arg), timeout=180)
+    return report_exec(guest_exec(domain, path, list(arg), timeout=180))
+
+
+def cmd_exec_status(domain, pid):
+    return report_exec(wait_guest_exec(domain, int(pid)))
+
+
+def report_exec(result):
+    rc, out, err = result
     print(f"exitcode={rc}\nstdout:\n{out}\nstderr:\n{err}")
     return rc if rc is not None else 1
 
@@ -187,6 +203,7 @@ def main():
      "restart-device": lambda: cmd_restart_device(domain),
      "traces": lambda: cmd_traces(domain),
      "pull": lambda: cmd_pull(domain, sys.argv[3], sys.argv[4]),
+     "exec-status": lambda: cmd_exec_status(domain, sys.argv[3]),
      "exec": lambda: cmd_exec(domain, sys.argv[3], *sys.argv[4:])}[cmd]()
     return status if status is None or 0 <= status <= 255 else 1
 
