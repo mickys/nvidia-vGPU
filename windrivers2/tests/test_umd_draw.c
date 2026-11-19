@@ -614,6 +614,39 @@ static HRESULT APIENTRY capture_batched_backing(HANDLE handle, D3DDDICB_RENDER *
     return S_OK;
 }
 
+static void test_rgba8_sample_contract(void)
+{
+    osvgpu_umd_device device = {.magic = OSVGPU_UMD_DEVICE_HANDLE_MAGIC};
+    const D3D10DDI_HDEVICE handle = {&device};
+    const DXGI_FORMAT format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    UINT support = UINT_MAX;
+    osvgpu_check_format_support(handle, format, &support);
+    assert(support == (D3D10_DDI_FORMAT_SUPPORT_SHADER_SAMPLE |
+        D3D10_DDI_FORMAT_SUPPORT_RENDERTARGET |
+        D3D10_DDI_FORMAT_SUPPORT_BLENDABLE));
+
+    D3D10DDI_MIPINFO mip = {.TexelWidth = 16, .TexelHeight = 16, .TexelDepth = 1};
+    D3D10DDIARG_CREATERESOURCE args = {
+        .pMipInfoList = &mip,
+        .ResourceDimension = D3D10DDIRESOURCE_TEXTURE2D,
+        .Usage = D3D10_DDI_USAGE_DEFAULT,
+        .BindFlags = D3D10_DDI_BIND_RENDER_TARGET,
+        .Format = format,
+        .MipLevels = 1,
+        .ArraySize = 1,
+    };
+    for (UINT count = 0; count <= 32; ++count) {
+        UINT levels = UINT_MAX;
+        osvgpu_check_multisample(handle, format, count, &levels);
+        assert(levels == (count == 1 ? 1u : 0u));
+        args.SampleDesc.Count = count;
+        assert(osvgpu_calc_private_resource_size(handle, &args) ==
+            (count == 1 ? sizeof(osvgpu_umd_resource) : (SIZE_T)-1));
+    }
+    args.SampleDesc = (DXGI_SAMPLE_DESC){1, 1};
+    assert(osvgpu_calc_private_resource_size(handle, &args) == (SIZE_T)-1);
+}
+
 static void test_depth_resource_admission(void)
 {
     osvgpu_umd_device device={0};
@@ -840,6 +873,7 @@ int main(void)
     test_resource_copies();
     test_mip_resource_creation();
     test_tiled_color_creation();
+    test_rgba8_sample_contract();
     test_depth_resource_admission();
     test_mip_copies();
     test_umd_blend();
