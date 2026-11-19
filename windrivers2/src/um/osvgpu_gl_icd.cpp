@@ -10,6 +10,7 @@
 // Experimental amd64 ICD for color clear, immediate-mode triangles and swap.
 namespace {
 constexpr UINT max_vertices = 4095;
+constexpr GLsizei max_viewport = D3D10_REQ_TEXTURE2D_U_OR_V_DIMENSION;
 struct Vertex {
     GLfloat position[4];
     GLfloat color[4];
@@ -279,6 +280,45 @@ const GLubyte *APIENTRY get_string(GLenum name)
     }
 }
 
+void APIENTRY get_integer(GLenum name, GLint *values)
+{
+    if (current->drawing) {
+        set_error(GL_INVALID_OPERATION);
+        return;
+    }
+    if (!values) {
+        set_error(GL_INVALID_VALUE);
+        return;
+    }
+    switch (name) {
+    case GL_VIEWPORT:
+        values[0] = current->viewport_x;
+        values[1] = current->viewport_y;
+        values[2] = current->viewport_set ? current->viewport_width : static_cast<GLint>(current->width);
+        values[3] = current->viewport_set ? current->viewport_height : static_cast<GLint>(current->height);
+        break;
+    case GL_MAX_VIEWPORT_DIMS:
+        values[0] = values[1] = max_viewport;
+        break;
+    case GL_RED_BITS:
+    case GL_GREEN_BITS:
+    case GL_BLUE_BITS:
+    case GL_ALPHA_BITS:
+        values[0] = 8;
+        break;
+    case GL_DEPTH_BITS:
+    case GL_STENCIL_BITS:
+        values[0] = 0;
+        break;
+    case GL_DOUBLEBUFFER:
+    case GL_RGBA_MODE:
+        values[0] = GL_TRUE;
+        break;
+    default:
+        set_error(GL_INVALID_ENUM);
+    }
+}
+
 GLfloat clamp_color(GLfloat value)
 {
     return !(value > 0.0f) ? 0.0f : value > 1.0f ? 1.0f : value;
@@ -363,9 +403,8 @@ void APIENTRY viewport(GLint x, GLint y, GLsizei width, GLsizei height)
     current->viewport_set = true;
     current->viewport_x = x;
     current->viewport_y = y;
-    constexpr GLsizei limit = D3D10_REQ_TEXTURE2D_U_OR_V_DIMENSION;
-    current->viewport_width = width > limit ? limit : width;
-    current->viewport_height = height > limit ? limit : height;
+    current->viewport_width = width > max_viewport ? max_viewport : width;
+    current->viewport_height = height > max_viewport ? max_viewport : height;
 }
 
 void APIENTRY end()
@@ -545,6 +584,7 @@ const osvgpu_gl_dispatch &dispatch()
         entries.slots[OSVGPU_GL_FLUSH] = reinterpret_cast<PROC>(flush);
         entries.slots[OSVGPU_GL_READ_PIXELS] = reinterpret_cast<PROC>(read_pixels);
         entries.slots[OSVGPU_GL_GET_ERROR] = reinterpret_cast<PROC>(get_error);
+        entries.slots[OSVGPU_GL_GET_INTEGERV] = reinterpret_cast<PROC>(get_integer);
         entries.slots[OSVGPU_GL_GET_STRING] = reinterpret_cast<PROC>(get_string);
         entries.slots[OSVGPU_GL_VIEWPORT] = reinterpret_cast<PROC>(viewport);
         return entries;
@@ -667,6 +707,10 @@ ICD const osvgpu_gl_dispatch *APIENTRY DrvSetContext(HDC dc, osvgpu_gl_context_h
     current = context;
     current->dc = dc;
     current->bound = true;
+    RECT client = {};
+    if (!current->viewport_set && GetClientRect(WindowFromDC(dc), &client) &&
+        client.right > 0 && client.bottom > 0)
+        viewport(0, 0, client.right, client.bottom);
     ReleaseSRWLockExclusive(&contexts_lock);
     return &dispatch();
 }

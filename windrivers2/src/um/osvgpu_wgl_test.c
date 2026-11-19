@@ -120,6 +120,11 @@ static BOOL check_viewport(void)
     glViewport(0, 0, -1, height);
     if (glGetError() != GL_INVALID_VALUE)
         return FALSE;
+    GLint actual[4] = {0};
+    glGetIntegerv(GL_VIEWPORT, actual);
+    if (glGetError() != GL_NO_ERROR || actual[0] != 2 || actual[1] != 1 ||
+        actual[2] != width / 2 || actual[3] != height / 2)
+        return FALSE;
     draw_frame(green, GL_TRIANGLES);
     glReadPixels(0, 0, width, height, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
     glViewport(0, 0, width, height);
@@ -131,6 +136,18 @@ static BOOL check_viewport(void)
         return FALSE;
     }
     return TRUE;
+}
+
+static BOOL check_initial_state(void)
+{
+    GLint viewport[4] = {0}, alpha = 0, depth = -1, doublebuffer = 0;
+    glGetIntegerv(GL_VIEWPORT, viewport);
+    glGetIntegerv(GL_ALPHA_BITS, &alpha);
+    glGetIntegerv(GL_DEPTH_BITS, &depth);
+    glGetIntegerv(GL_DOUBLEBUFFER, &doublebuffer);
+    return glGetError() == GL_NO_ERROR && viewport[0] == 0 && viewport[1] == 0 &&
+        viewport[2] == width && viewport[3] == height && alpha == 8 && depth == 0 &&
+        doublebuffer == GL_TRUE;
 }
 
 static BOOL check_resize(HWND wnd)
@@ -304,7 +321,7 @@ int main(int argc, char **argv)
         printf("ICD=%ls\n", path);
     }
     if (check_pixels(generic) &&
-        (generic || (check_viewport() && check_resize(wnd) &&
+        (generic || (check_initial_state() && check_viewport() && check_resize(wnd) &&
                      check_draw_and_swap(wnd, dc, frames))))
         result = 0;
 done:
