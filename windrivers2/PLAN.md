@@ -13604,3 +13604,29 @@ remove .340, stage the exact .336 export and recover the exact .330 base
 with the existing installer. If a fresh mdev worker is required to regain
 Code 0, gracefully shut down G04, cycle its assigned mdev only, start the same
 overlay with its private firmware and TPM, and enable the adapter.
+
+## G04 WGL .352 depth qualification
+
+Use only `windrivers-w11-04` (UUID
+`afccf089-a738-40e1-8f22-e7538e140be9`) on edi. Before staging, confirm
+the live and inactive configurations match the .351 qualification baseline,
+including `G05/qualification-334-child/os.qcow2` (inode 11010758), its
+preserved G04 backing (inode 9831773), child EFI (inode 11010759), private
+swtpm state, and the sole `nvidia-945` mdev
+`c8db2323-c8d4-41c7-9995-c81c73ac0b44` on `0000:0e:00.0`.
+Verify Code 0, base .334, extension .351, and the existing rollback archive.
+Export and verify the active .351 extension before staging .352 with the
+existing trusted signer. Use the verified same-.334 installer to select the
+extension if staging leaves .351 active. If the known stale-worker Code 43
+occurs, recheck disk identity, gracefully shut down only G04 and cycle only
+its assigned mdev using the .351 procedure. Start the same child with the
+same EFI and TPM state. Shared services, security settings and other guests
+are outside the qualification scope.
+
+Run the native depth and depth-free probes and the original Mesa WGL
+selection in the interactive console with OSVGPU temporarily primary.
+Restore the exact prior topology and recheck Code 0, base hashes, loaded ICD,
+BCD, persistent XML, private EFI/TPM identity and rollback integrity.
+
+See the [G04 .352 depth qualification record](notes/g04-wgl-352-depth-20261119.md)
+for probe, application, and rollback evidence.

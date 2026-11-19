@@ -11,6 +11,8 @@
 
 // Experimental amd64 ICD for color clear, immediate-mode triangles and swap.
 namespace {
+constexpr LONG depth_free_format = 1, depth16_format = 2;
+constexpr UINT depth16_bits = 16;
 constexpr UINT max_vertices = 4095;
 constexpr GLsizei max_viewport = D3D10_REQ_TEXTURE2D_U_OR_V_DIMENSION;
 struct Matrix {
@@ -58,6 +60,7 @@ bool owns_monitor(IDXGIAdapter1 *adapter, HMONITOR monitor)
 
 struct Context {
     HDC dc;
+    const int pixel_format;
     osvgpu_gl_context_handle handle = 0;
     Context *next = nullptr;
     bool bound = false;
@@ -65,6 +68,12 @@ struct Context {
     ID3D11DeviceContext *immediate = nullptr;
     ID3D11Texture2D *target = nullptr, *readback = nullptr;
     ID3D11RenderTargetView *view = nullptr;
+    ID3D11DepthStencilView *depth_view = nullptr;
+    ID3D11DepthStencilState *depth_state = nullptr;
+    bool depth_test = false;
+    bool depth_write = true;
+    GLenum depth_func = GL_LESS;
+    GLclampd depth_clear_value = 1.0;
     IDXGIFactory1 *factory = nullptr;
     IDXGISwapChain *swap = nullptr;
     ID3D11VertexShader *vs = nullptr;
@@ -98,9 +107,11 @@ struct Context {
     void release_buffers()
     {
         if (immediate && view) immediate->OMSetRenderTargets(0, nullptr, nullptr);
+        if (depth_view) depth_view->Release();
         if (view) view->Release();
         if (readback) readback->Release();
         if (target) target->Release();
+        depth_view = nullptr;
         view = nullptr;
         readback = nullptr;
         target = nullptr;
@@ -110,6 +121,7 @@ struct Context {
     ~Context()
     {
         if (immediate) immediate->ClearState();
+        invalidate_depth_state();
         if (vertex_buffer) vertex_buffer->Release();
         if (raster) raster->Release();
         if (layout) layout->Release();
@@ -120,6 +132,32 @@ struct Context {
         if (immediate) immediate->Release();
         if (device) device->Release();
         if (factory) factory->Release();
+    }
+
+    bool has_depth() const { return pixel_format == depth16_format; }
+
+    void invalidate_depth_state()
+    {
+        if (depth_state) depth_state->Release();
+        depth_state = nullptr;
+    }
+
+    HRESULT acquire_depth_state()
+    {
+        if (depth_state)
+            return S_OK;
+        // GL_NEVER through GL_ALWAYS have the same order as D3D11's comparisons.
+        D3D11_DEPTH_STENCIL_DESC desc = {};
+        desc.DepthEnable = TRUE;
+        desc.DepthWriteMask = depth_write ? D3D11_DEPTH_WRITE_MASK_ALL : D3D11_DEPTH_WRITE_MASK_ZERO;
+        desc.DepthFunc = static_cast<D3D11_COMPARISON_FUNC>(
+            D3D11_COMPARISON_NEVER + depth_func - GL_NEVER);
+        desc.StencilReadMask = D3D11_DEFAULT_STENCIL_READ_MASK;
+        desc.StencilWriteMask = D3D11_DEFAULT_STENCIL_WRITE_MASK;
+        desc.FrontFace = {D3D11_STENCIL_OP_KEEP, D3D11_STENCIL_OP_KEEP,
+                          D3D11_STENCIL_OP_KEEP, D3D11_COMPARISON_ALWAYS};
+        desc.BackFace = desc.FrontFace;
+        return device->CreateDepthStencilState(&desc, &depth_state);
     }
 
     DWORD initialize_swap_chain(HWND window, UINT client_width, UINT client_height)
@@ -201,6 +239,22 @@ struct Context {
         if (FAILED(hr)) {
             release_buffers();
             return static_cast<DWORD>(hr);
+        }
+        if (has_depth()) {
+            desc.Format = DXGI_FORMAT_D16_UNORM;
+            desc.Usage = D3D11_USAGE_DEFAULT;
+            desc.BindFlags = D3D11_BIND_DEPTH_STENCIL;
+            desc.CPUAccessFlags = 0;
+            ID3D11Texture2D *depth = nullptr;
+            hr = device->CreateTexture2D(&desc, nullptr, &depth);
+            if (SUCCEEDED(hr)) {
+                hr = device->CreateDepthStencilView(depth, nullptr, &depth_view);
+                depth->Release();
+            }
+            if (FAILED(hr)) {
+                release_buffers();
+                return static_cast<DWORD>(hr);
+            }
         }
         return ERROR_SUCCESS;
     }
@@ -294,7 +348,10 @@ bool prepare_surface()
 {
     const HWND window = WindowFromDC(current->dc);
     RECT client = {};
-    if (!GetClientRect(window, &client) || client.right <= 0 || client.bottom <= 0) {
+    const BOOL valid_client = GetClientRect(window, &client);
+    if (!valid_client || client.right <= 0 || client.bottom <= 0) {
+        if (valid_client && current->has_depth())
+            current->release_buffers();
         SetLastError(ERROR_INVALID_WINDOW_HANDLE);
         set_error(GL_INVALID_OPERATION);
         return false;
@@ -434,6 +491,23 @@ void APIENTRY get_state(GLenum name, Scalar *values)
         store(0, 8);
         break;
     case GL_DEPTH_BITS:
+        store(0, current->has_depth() ? depth16_bits : 0);
+        break;
+    case GL_DEPTH_TEST:
+        store(0, current->depth_test);
+        break;
+    case GL_DEPTH_WRITEMASK:
+        store(0, current->depth_write);
+        break;
+    case GL_DEPTH_FUNC:
+        store(0, current->depth_func);
+        break;
+    case GL_DEPTH_CLEAR_VALUE:
+        if constexpr (std::is_same_v<Scalar, GLint>)
+            store(0, std::lround(current->depth_clear_value * 2147483647.0));
+        else
+            store(0, current->depth_clear_value);
+        break;
     case GL_STENCIL_BITS:
         store(0, 0);
         break;
@@ -849,7 +923,20 @@ void APIENTRY end()
     dc->PSSetShader(current->ps, nullptr, 0);
     dc->RSSetState(current->raster);
     dc->RSSetViewports(1, &draw_viewport);
-    dc->OMSetRenderTargets(1, &current->view, nullptr);
+    if (current->depth_view && current->depth_test) {
+        const HRESULT hr = current->acquire_depth_state();
+        if (FAILED(hr)) {
+            SetLastError(static_cast<DWORD>(hr));
+            set_error(GL_INVALID_OPERATION);
+            return;
+        }
+        dc->OMSetDepthStencilState(current->depth_state, 0);
+        dc->OMSetRenderTargets(1, &current->view, current->depth_view);
+    } else {
+        if (current->has_depth())
+            dc->OMSetDepthStencilState(nullptr, 0);
+        dc->OMSetRenderTargets(1, &current->view, nullptr);
+    }
     dc->Draw(count, 0);
     current->has_pixels = true;
 }
@@ -863,6 +950,58 @@ void APIENTRY clear_color(GLclampf r, GLclampf g, GLclampf b, GLclampf a)
         current->color[i] = clamp_color(values[i]);
 }
 
+template<bool enabled>
+void APIENTRY set_capability(GLenum capability)
+{
+    if (!outside_primitive())
+        return;
+    if (capability == GL_DEPTH_TEST)
+        current->depth_test = enabled;
+    else
+        set_error(GL_INVALID_OPERATION);
+}
+
+GLboolean APIENTRY is_enabled(GLenum capability)
+{
+    if (!outside_primitive())
+        return GL_FALSE;
+    if (capability == GL_DEPTH_TEST)
+        return current->depth_test ? GL_TRUE : GL_FALSE;
+    set_error(GL_INVALID_OPERATION);
+    return GL_FALSE;
+}
+
+void APIENTRY clear_depth(GLclampd value)
+{
+    if (outside_primitive())
+        current->depth_clear_value = !(value > 0.0) ? 0.0 : value > 1.0 ? 1.0 : value;
+}
+
+void APIENTRY depth_mask(GLboolean write)
+{
+    if (!outside_primitive())
+        return;
+    const bool enabled = write != GL_FALSE;
+    if (enabled != current->depth_write) {
+        current->depth_write = enabled;
+        current->invalidate_depth_state();
+    }
+}
+
+void APIENTRY depth_func(GLenum func)
+{
+    if (!outside_primitive())
+        return;
+    if (func < GL_NEVER || func > GL_ALWAYS) {
+        set_error(GL_INVALID_ENUM);
+        return;
+    }
+    if (func != current->depth_func) {
+        current->depth_func = func;
+        current->invalidate_depth_state();
+    }
+}
+
 void APIENTRY clear(GLbitfield mask)
 {
     if (!outside_primitive())
@@ -872,7 +1011,15 @@ void APIENTRY clear(GLbitfield mask)
         set_error(GL_INVALID_VALUE);
         return;
     }
-    if ((mask & GL_COLOR_BUFFER_BIT) && prepare_surface()) {
+    const bool color_clear = mask & GL_COLOR_BUFFER_BIT;
+    const bool depth_clear = (mask & GL_DEPTH_BUFFER_BIT) &&
+        current->has_depth() && current->depth_write;
+    if ((!color_clear && !depth_clear) || !prepare_surface())
+        return;
+    if (depth_clear)
+        current->immediate->ClearDepthStencilView(current->depth_view, D3D11_CLEAR_DEPTH,
+                                                   static_cast<FLOAT>(current->depth_clear_value), 0);
+    if (color_clear) {
         current->immediate->ClearRenderTargetView(current->view, current->color);
         current->has_pixels = true;
     }
@@ -1020,6 +1167,12 @@ const osvgpu_gl_dispatch &dispatch()
             reinterpret_cast<PROC>(vertex_vector<GLfloat, 4>);
         entries.slots[OSVGPU_GL_CLEAR] = reinterpret_cast<PROC>(clear);
         entries.slots[OSVGPU_GL_CLEAR_COLOR] = reinterpret_cast<PROC>(clear_color);
+        entries.slots[OSVGPU_GL_CLEAR_DEPTH] = reinterpret_cast<PROC>(clear_depth);
+        entries.slots[OSVGPU_GL_DEPTH_MASK] = reinterpret_cast<PROC>(depth_mask);
+        entries.slots[OSVGPU_GL_DEPTH_FUNC] = reinterpret_cast<PROC>(depth_func);
+        entries.slots[OSVGPU_GL_ENABLE] = reinterpret_cast<PROC>(set_capability<true>);
+        entries.slots[OSVGPU_GL_DISABLE] = reinterpret_cast<PROC>(set_capability<false>);
+        entries.slots[OSVGPU_GL_IS_ENABLED] = reinterpret_cast<PROC>(is_enabled);
         entries.slots[OSVGPU_GL_FINISH] = reinterpret_cast<PROC>(finish);
         entries.slots[OSVGPU_GL_FLUSH] = reinterpret_cast<PROC>(flush);
         entries.slots[OSVGPU_GL_PIXEL_STORE_I] = reinterpret_cast<PROC>(pixel_store_i);
@@ -1059,8 +1212,8 @@ ICD LONG APIENTRY DrvDescribePixelFormat(HDC, LONG index, ULONG bytes,
                                          PIXELFORMATDESCRIPTOR *out)
 {
     if (!out)
-        return 1;
-    if (index != 1 || bytes < sizeof(*out))
+        return depth16_format;
+    if (index < depth_free_format || index > depth16_format || bytes < sizeof(*out))
         return 0;
     PIXELFORMATDESCRIPTOR format = {};
     format.nSize = sizeof(format);
@@ -1075,13 +1228,15 @@ ICD LONG APIENTRY DrvDescribePixelFormat(HDC, LONG index, ULONG bytes,
     format.cGreenShift = 8;
     format.cBlueShift = 16;
     format.cAlphaShift = 24;
+    if (index == depth16_format)
+        format.cDepthBits = depth16_bits;
     *out = format;
-    return 1;
+    return depth16_format;
 }
 
 ICD BOOL APIENTRY DrvSetPixelFormat(HDC dc, LONG index)
 {
-    return dc && index == 1;
+    return dc && index >= depth_free_format && index <= depth16_format;
 }
 
 ICD osvgpu_gl_context_handle APIENTRY DrvCreateContext(HDC dc)
@@ -1090,7 +1245,12 @@ ICD osvgpu_gl_context_handle APIENTRY DrvCreateContext(HDC dc)
         SetLastError(ERROR_INVALID_HANDLE);
         return 0;
     }
-    Context *context = new (std::nothrow) Context{dc};
+    const int pixel_format = GetPixelFormat(dc);
+    if (pixel_format < depth_free_format || pixel_format > depth16_format) {
+        SetLastError(ERROR_INVALID_PIXEL_FORMAT);
+        return 0;
+    }
+    Context *context = new (std::nothrow) Context{dc, pixel_format};
     if (!context) {
         SetLastError(ERROR_OUTOFMEMORY);
         return 0;
@@ -1151,6 +1311,11 @@ ICD const osvgpu_gl_dispatch *APIENTRY DrvSetContext(HDC dc, osvgpu_gl_context_h
     if (!context || !dc) {
         ReleaseSRWLockExclusive(&contexts_lock);
         SetLastError(ERROR_INVALID_HANDLE);
+        return nullptr;
+    }
+    if (GetPixelFormat(dc) != context->pixel_format) {
+        ReleaseSRWLockExclusive(&contexts_lock);
+        SetLastError(ERROR_INVALID_PIXEL_FORMAT);
         return nullptr;
     }
     if (context->bound && context != current) {

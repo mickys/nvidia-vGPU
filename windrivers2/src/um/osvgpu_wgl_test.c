@@ -45,7 +45,7 @@ static int choose_format(HDC dc, BOOL generic, PIXELFORMATDESCRIPTOR *pfd)
             !(pfd->dwFlags & (PFD_GENERIC_ACCELERATED | PFD_STEREO)) &&
             !(generic && (pfd->dwFlags & PFD_DOUBLEBUFFER)) &&
             pfd->iPixelType == PFD_TYPE_RGBA && pfd->cRedBits >= 8 &&
-            pfd->cGreenBits >= 8 && pfd->cBlueBits >= 8 && (generic || pfd->cAlphaBits >= 8))
+            pfd->cGreenBits >= 8 && pfd->cBlueBits >= 8 && (generic || (pfd->cAlphaBits >= 8 && pfd->cDepthBits == 0)))
             return i;
     }
     fprintf(stderr, "No matching pixel format among %d formats, generic=%d\n",
@@ -53,15 +53,17 @@ static int choose_format(HDC dc, BOOL generic, PIXELFORMATDESCRIPTOR *pfd)
     return 0;
 }
 
-static int choose_gdi_format(HDC dc, PIXELFORMATDESCRIPTOR *pfd)
+static int choose_gdi_format(HDC dc, PIXELFORMATDESCRIPTOR *pfd, BOOL depth)
 {
-    // The fixture uses color only. A zero depth count alone still lets GDI
-    // prefer a format with a depth buffer.
+    // Use Mesa wglgears 8.4.0's request verbatim in depth mode.
+    // GDI can prefer a depth buffer even when cDepthBits is zero.
     const PIXELFORMATDESCRIPTOR request = {
         .nSize = sizeof(request), .nVersion = 1,
         .dwFlags = PFD_DRAW_TO_WINDOW | PFD_SUPPORT_OPENGL |
-                   PFD_DOUBLEBUFFER | PFD_DEPTH_DONTCARE,
-        .iPixelType = PFD_TYPE_RGBA, .cColorBits = 24, .cAlphaBits = 8,
+                   PFD_DOUBLEBUFFER | (depth ? 0 : PFD_DEPTH_DONTCARE),
+        .iPixelType = PFD_TYPE_RGBA, .cColorBits = 24,
+        .cAlphaBits = depth ? 0 : 8, .cDepthBits = depth ? 16 : 0,
+        .iLayerType = PFD_MAIN_PLANE,
     };
     const int format = ChoosePixelFormat(dc, &request);
     printf("ChoosePixelFormat=%d RequestFlags=%#lx ColorBits=%u AlphaBits=%u DepthBits=%u\n",
@@ -70,7 +72,11 @@ static int choose_gdi_format(HDC dc, PIXELFORMATDESCRIPTOR *pfd)
         return 0;
     printf("ReturnedFlags=%#lx ColorBits=%u AlphaBits=%u DepthBits=%u StencilBits=%u\n",
            pfd->dwFlags, pfd->cColorBits, pfd->cAlphaBits, pfd->cDepthBits, pfd->cStencilBits);
-    return (pfd->dwFlags & PFD_GENERIC_FORMAT) ? 0 : format;
+    const DWORD required = PFD_DRAW_TO_WINDOW | PFD_SUPPORT_OPENGL | PFD_DOUBLEBUFFER;
+    return (pfd->dwFlags & required) == required &&
+        !(pfd->dwFlags & (PFD_GENERIC_FORMAT | PFD_GENERIC_ACCELERATED)) &&
+        pfd->iPixelType == PFD_TYPE_RGBA && pfd->cDepthBits == request.cDepthBits
+        ? format : 0;
 }
 
 static BOOL check_pixels(BOOL generic)
@@ -158,7 +164,7 @@ static BOOL check_viewport(void)
     return TRUE;
 }
 
-static BOOL check_initial_state(void)
+static BOOL check_initial_state(BOOL with_depth)
 {
     GLint viewport[4] = {0}, alpha = 0, depth = -1, doublebuffer = 0;
     GLboolean boolean_viewport[4] = {2, 2, 2, 2};
@@ -171,9 +177,9 @@ static BOOL check_initial_state(void)
     glGetBooleanv(GL_DOUBLEBUFFER, &boolean_doublebuffer);
     glGetBooleanv(GL_DEPTH_BITS, &boolean_depth);
     return glGetError() == GL_NO_ERROR && viewport[0] == 0 && viewport[1] == 0 &&
-        viewport[2] == width && viewport[3] == height && alpha == 8 && depth == 0 &&
+        viewport[2] == width && viewport[3] == height && alpha == 8 && depth == (with_depth ? 16 : 0) &&
         doublebuffer == GL_TRUE && boolean_doublebuffer == GL_TRUE &&
-        boolean_depth == GL_FALSE &&
+        boolean_depth == (with_depth ? GL_TRUE : GL_FALSE) &&
         boolean_viewport[0] == GL_FALSE && boolean_viewport[1] == GL_FALSE &&
         boolean_viewport[2] == GL_TRUE && boolean_viewport[3] == GL_TRUE;
 }
@@ -553,6 +559,164 @@ static BOOL check_desktop(HWND wnd, const GLubyte color[4])
     return displayed;
 }
 
+static void draw_depth_triangle(GLfloat z, const GLubyte color[4])
+{
+    glBegin(GL_TRIANGLES);
+    glColor4ub(color[0], color[1], color[2], color[3]);
+    glVertex3f(-1, -1, z);
+    glVertex3f(1, -1, z);
+    glVertex3f(-1, 1, z);
+    glEnd();
+}
+
+static BOOL check_depth_pixel(const char *step, GLint x, GLint y, const GLubyte expected[4])
+{
+    GLubyte pixel[4] = {0};
+    glReadPixels(x, y, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, pixel);
+    const GLenum error = glGetError();
+    const BOOL matches = error == GL_NO_ERROR && memcmp(pixel, expected, sizeof(pixel)) == 0;
+    printf("Depth %s pixel=%u,%u,%u,%u error=%#x match=%d\n",
+           step, pixel[0], pixel[1], pixel[2], pixel[3], error, (int)matches);
+    return matches;
+}
+
+static BOOL check_depth(HWND wnd)
+{
+    const GLubyte green[4] = {0, 255, 0, 255}, red[4] = {255, 0, 0, 255},
+                  black[4] = {0, 0, 0, 255};
+    const GLint x = width / 4, y = height / 4;
+    const UINT flags = SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE;
+    GLint func = 0;
+    GLdouble clear_value = 0;
+    GLboolean write = GL_FALSE;
+    glGetIntegerv(GL_DEPTH_FUNC, &func);
+    glGetDoublev(GL_DEPTH_CLEAR_VALUE, &clear_value);
+    glGetBooleanv(GL_DEPTH_WRITEMASK, &write);
+    if (glIsEnabled(GL_DEPTH_TEST) || func != GL_LESS || clear_value != 1.0 || !write ||
+        glGetError() != GL_NO_ERROR) {
+        fputs("Unexpected default depth state\n", stderr);
+        return FALSE;
+    }
+
+    glEnable(GL_DEPTH_TEST);
+    if (!glIsEnabled(GL_DEPTH_TEST))
+        return FALSE;
+    glClearColor(0, 0, 0, 1);
+    glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+    draw_depth_triangle(-0.5f, green);
+    draw_depth_triangle(0.5f, red);
+    draw_depth_triangle(-0.5f, red);
+    if (!check_depth_pixel("LESS near, far and equal", x, y, green))
+        return FALSE;
+
+    glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+    draw_depth_triangle(0.5f, red);
+    draw_depth_triangle(-0.5f, green);
+    if (!check_depth_pixel("LESS far then near", x, y, green))
+        return FALSE;
+    glClear(GL_COLOR_BUFFER_BIT);
+    draw_depth_triangle(0.5f, red);
+    if (!check_depth_pixel("color-only clear keeps depth", x, y, black))
+        return FALSE;
+    glClear(GL_DEPTH_BUFFER_BIT);
+    draw_depth_triangle(0.5f, red);
+    if (!check_depth_pixel("depth-only clear admits far", x, y, red))
+        return FALSE;
+
+    glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+    glDepthMask(GL_FALSE);
+    draw_depth_triangle(-0.5f, green);
+    glDepthMask(GL_TRUE);
+    draw_depth_triangle(0.5f, red);
+    if (!check_depth_pixel("masked draw preserves depth", x, y, red))
+        return FALSE;
+    glDepthMask(GL_FALSE);
+    glClearDepth(2.0);
+    glClear(GL_DEPTH_BUFFER_BIT);
+    glDepthMask(GL_TRUE);
+    glClear(GL_COLOR_BUFFER_BIT);
+    draw_depth_triangle(0.75f, red);
+    if (!check_depth_pixel("masked clear preserves depth", x, y, black))
+        return FALSE;
+
+    glClearDepth(-1.0);
+    glClear(GL_DEPTH_BUFFER_BIT);
+    draw_depth_triangle(-0.5f, green);
+    if (!check_depth_pixel("LESS rejects against clamped zero", x, y, black))
+        return FALSE;
+    glDepthFunc(GL_GREATER);
+    draw_depth_triangle(-0.5f, green);
+    draw_depth_triangle(0.5f, red);
+    draw_depth_triangle(-0.5f, green);
+    if (!check_depth_pixel("GREATER selects far", x, y, red))
+        return FALSE;
+
+    glDepthFunc(GL_LESS);
+    glClearDepth(1.0);
+    glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+    glDisable(GL_DEPTH_TEST);
+    if (glIsEnabled(GL_DEPTH_TEST))
+        return FALSE;
+    draw_depth_triangle(-0.5f, green);
+    draw_depth_triangle(0.5f, red);
+    if (!check_depth_pixel("disabled draws far last", x, y, red))
+        return FALSE;
+    glEnable(GL_DEPTH_TEST);
+    draw_depth_triangle(0.75f, green);
+    if (!check_depth_pixel("disabled draws leave depth clear", x, y, green))
+        return FALSE;
+
+    if (!SetWindowPos(wnd, NULL, 0, 0, width * 2, height * 2, flags))
+        return FALSE;
+    glViewport(0, 0, width * 2, height * 2);
+    glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+    draw_depth_triangle(-0.5f, green);
+    draw_depth_triangle(0.5f, red);
+    if (!check_depth_pixel("resized beyond old attachment", width + 2, y, green))
+        return FALSE;
+
+    if (!SetWindowPos(wnd, NULL, 0, 0, 0, 0, flags))
+        return FALSE;
+    glClear(GL_DEPTH_BUFFER_BIT);
+    const GLenum zero_error = glGetError();
+    if (!SetWindowPos(wnd, NULL, 0, 0, width * 2, height * 2, flags) ||
+        zero_error != GL_INVALID_OPERATION)
+        return FALSE;
+    glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+    draw_depth_triangle(0.5f, red);
+    draw_depth_triangle(-0.5f, green);
+    draw_depth_triangle(0.5f, red);
+    if (!check_depth_pixel("restored same size after zero", width + 2, y, green) ||
+        !SetWindowPos(wnd, NULL, 0, 0, width, height, flags))
+        return FALSE;
+    glViewport(0, 0, width, height);
+    glDisable(GL_DEPTH_TEST);
+    return glGetError() == GL_NO_ERROR;
+}
+
+static BOOL check_depth_present(HWND wnd, HDC dc)
+{
+    const GLubyte green[4] = {0, 255, 0, 255}, red[4] = {255, 0, 0, 255};
+    glEnable(GL_DEPTH_TEST);
+    glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+    draw_depth_triangle(-0.5f, green);
+    draw_depth_triangle(0.5f, red);
+    if (glGetError() != GL_NO_ERROR || !SwapBuffers(dc))
+        return FALSE;
+    puts("Depth enabled SwapBuffers passed");
+    if (!check_desktop(wnd, green))
+        return FALSE;
+
+    glDisable(GL_DEPTH_TEST);
+    glClear(GL_COLOR_BUFFER_BIT);
+    draw_depth_triangle(-0.5f, green);
+    draw_depth_triangle(0.5f, red);
+    if (glGetError() != GL_NO_ERROR || !SwapBuffers(dc))
+        return FALSE;
+    puts("Depth disabled SwapBuffers passed");
+    return check_desktop(wnd, red);
+}
+
 static BOOL check_draw_and_swap(HWND wnd, HDC dc, unsigned frames)
 {
     const GLubyte sample_colors[][4] = {{0, 255, 0, 255}, {255, 0, 0, 255}};
@@ -599,7 +763,8 @@ static BOOL check_draw_and_swap(HWND wnd, HDC dc, unsigned frames)
 int main(int argc, char **argv)
 {
     const BOOL generic = argc == 2 && strcmp(argv[1], "--generic") == 0;
-    const BOOL gdi = argc > 1 && strcmp(argv[1], "--choose") == 0;
+    const BOOL depth = argc > 1 && strcmp(argv[1], "--choose-depth") == 0;
+    const BOOL gdi = depth || (argc > 1 && strcmp(argv[1], "--choose") == 0);
     const int first = gdi ? 2 : 1;
     unsigned frames = 1;
     if (argc == first + 2 && strcmp(argv[first], "--frames") == 0) {
@@ -609,7 +774,7 @@ int main(int argc, char **argv)
             return 2;
         frames = (unsigned)count;
     } else if (argc != first && !generic) {
-        fprintf(stderr, "Usage: %s [--generic | [--choose] [--frames count]]\n", argv[0]);
+        fprintf(stderr, "Usage: %s [--generic | [--choose | --choose-depth] [--frames count]]\n", argv[0]);
         return 2;
     }
     setvbuf(stdout, NULL, _IONBF, 0);
@@ -632,11 +797,11 @@ int main(int argc, char **argv)
     PIXELFORMATDESCRIPTOR pfd = {0};
     HGLRC rc = NULL;
     int result = 1;
-    const int format = gdi ? choose_gdi_format(dc, &pfd) : choose_format(dc, generic, &pfd);
+    const int format = gdi ? choose_gdi_format(dc, &pfd, depth) : choose_format(dc, generic, &pfd);
     if (!format || !SetPixelFormat(dc, format, &pfd))
         goto done;
-    printf("PixelFormat=%d Flags=%#lx AlphaBits=%u PID=%lu\n",
-           format, pfd.dwFlags, pfd.cAlphaBits, GetCurrentProcessId());
+    printf("PixelFormat=%d Flags=%#lx AlphaBits=%u DepthBits=%u PID=%lu\n",
+           format, pfd.dwFlags, pfd.cAlphaBits, pfd.cDepthBits, GetCurrentProcessId());
     SetLastError(ERROR_SUCCESS);
     rc = wglCreateContext(dc);
     if (!rc) {
@@ -665,7 +830,7 @@ int main(int argc, char **argv)
     }
     if ((generic || check_initial_zero_size(wnd)) &&
         check_pixels(generic) && check_pixel_pack() &&
-        (generic || (check_initial_state() && check_color_state() && check_clear_during_primitive() &&
+        (generic || (check_initial_state(depth) && check_color_state() && check_clear_during_primitive() &&
                      check_viewport() && check_resize(wnd) &&
                      check_matrices(FALSE) && check_matrices(TRUE) &&
                      check_perspective(FALSE) && check_perspective(TRUE))) &&
@@ -673,6 +838,7 @@ int main(int argc, char **argv)
         check_quad(GL_POLYGON, generic) &&
         check_point_or_line(GL_POINTS) && check_point_or_line(GL_LINES) &&
         check_point_or_line(GL_LINE_STRIP) && check_point_or_line(GL_LINE_LOOP) &&
+        (!depth || (check_depth(wnd) && check_depth_present(wnd, dc))) &&
         (generic || check_draw_and_swap(wnd, dc, frames)))
         result = 0;
 done:
