@@ -32,7 +32,9 @@ struct Context {
     ID3D11Buffer *vertex_buffer = nullptr;
     ID3D11RasterizerState *raster = nullptr;
     UINT width = 0, height = 0;
-    D3D11_VIEWPORT viewport = {};
+    bool viewport_set = false;
+    GLint viewport_x = 0, viewport_y = 0;
+    GLsizei viewport_width = 0, viewport_height = 0;
     Vertex vertices[max_vertices] = {};
     UINT vertex_count = 0;
     GLenum primitive = GL_TRIANGLES;
@@ -93,7 +95,6 @@ struct Context {
             return ERROR_INVALID_WINDOW_HANDLE;
         width = client.right;
         height = client.bottom;
-        viewport = {0, 0, static_cast<FLOAT>(width), static_cast<FLOAT>(height), 0, 1};
 
         // Draw directly into the window's DXGI back buffer.
         DXGI_SWAP_CHAIN_DESC swap_desc = {};
@@ -280,6 +281,24 @@ void APIENTRY vertex2f(GLfloat x, GLfloat y)
     memcpy(vertex.color, current->vertex_color, sizeof(vertex.color));
 }
 
+void APIENTRY viewport(GLint x, GLint y, GLsizei width, GLsizei height)
+{
+    if (current->drawing) {
+        set_error(GL_INVALID_OPERATION);
+        return;
+    }
+    if (width < 0 || height < 0) {
+        set_error(GL_INVALID_VALUE);
+        return;
+    }
+    current->viewport_set = true;
+    current->viewport_x = x;
+    current->viewport_y = y;
+    constexpr GLsizei limit = D3D10_REQ_TEXTURE2D_U_OR_V_DIMENSION;
+    current->viewport_width = width > limit ? limit : width;
+    current->viewport_height = height > limit ? limit : height;
+}
+
 void APIENTRY end()
 {
     if (!current->drawing) {
@@ -294,6 +313,17 @@ void APIENTRY end()
     const UINT count = primitive == GL_TRIANGLES ? vertices / 3 * 3 : (vertices - 2) * 3;
     if (!count || !prepare_surface())
         return;
+    const INT64 width = current->viewport_set ? current->viewport_width : current->width;
+    const INT64 height = current->viewport_set ? current->viewport_height : current->height;
+    const INT64 x = current->viewport_x;
+    const INT64 y = static_cast<INT64>(current->height) - current->viewport_y - height;
+    if (!width || !height || x + width <= 0 || y + height <= 0 ||
+        x >= current->width || y >= current->height)
+        return;
+    const D3D11_VIEWPORT draw_viewport = {
+        static_cast<FLOAT>(x), static_cast<FLOAT>(y),
+        static_cast<FLOAT>(width), static_cast<FLOAT>(height), 0, 1
+    };
     if (!current->tried_draw) {
         current->tried_draw = true;
         current->initialize_draw();
@@ -337,7 +367,7 @@ void APIENTRY end()
     dc->VSSetShader(current->vs, nullptr, 0);
     dc->PSSetShader(current->ps, nullptr, 0);
     dc->RSSetState(current->raster);
-    dc->RSSetViewports(1, &current->viewport);
+    dc->RSSetViewports(1, &draw_viewport);
     dc->OMSetRenderTargets(1, &current->view, nullptr);
     dc->Draw(count, 0);
     current->has_pixels = true;
@@ -442,6 +472,7 @@ const osvgpu_gl_dispatch &dispatch()
         entries.slots[OSVGPU_GL_READ_PIXELS] = reinterpret_cast<PROC>(read_pixels);
         entries.slots[OSVGPU_GL_GET_ERROR] = reinterpret_cast<PROC>(get_error);
         entries.slots[OSVGPU_GL_GET_STRING] = reinterpret_cast<PROC>(get_string);
+        entries.slots[OSVGPU_GL_VIEWPORT] = reinterpret_cast<PROC>(viewport);
         return entries;
     }();
     return table;

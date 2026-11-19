@@ -110,6 +110,27 @@ static void draw_frame(const GLubyte color[4], GLenum primitive)
     glEnd();
 }
 
+static BOOL check_viewport(void)
+{
+    const GLubyte green[4] = {0, 255, 0, 255}, black[4] = {0, 0, 0, 255};
+    GLubyte pixels[height][width][4];
+    glViewport(2, 1, width / 2, height / 2);
+    glViewport(0, 0, -1, height);
+    if (glGetError() != GL_INVALID_VALUE)
+        return FALSE;
+    draw_frame(green, GL_TRIANGLES);
+    glReadPixels(0, 0, width, height, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
+    glViewport(0, 0, width, height);
+    if (glGetError() != GL_NO_ERROR ||
+        memcmp(pixels[2][4], green, sizeof(green)) ||
+        memcmp(pixels[2][20], black, sizeof(black)) ||
+        memcmp(pixels[11][4], black, sizeof(black))) {
+        fputs("Offset viewport readback failed\n", stderr);
+        return FALSE;
+    }
+    return TRUE;
+}
+
 static BOOL check_triangle(const GLubyte color[4])
 {
     const GLubyte black[4] = {0, 0, 0, 255};
@@ -261,7 +282,8 @@ int main(int argc, char **argv)
             goto done;
         printf("ICD=%ls\n", path);
     }
-    if (check_pixels(generic) && (generic || check_draw_and_swap(wnd, dc, frames)))
+    if (check_pixels(generic) &&
+        (generic || (check_viewport() && check_draw_and_swap(wnd, dc, frames))))
         result = 0;
 done:
     if (result)
