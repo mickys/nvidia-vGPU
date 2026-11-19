@@ -46,7 +46,27 @@ static void pump_messages()
     }
 }
 
-static bool capture(HWND window, int size, const frame &test, const char *path)
+static bool pixel_matches(const BYTE *pixel, const frame &test, int tolerance)
+{
+    return abs(pixel[2] - test.expected[0]) <= tolerance &&
+        abs(pixel[1] - test.expected[1]) <= tolerance &&
+        abs(pixel[0] - test.expected[2]) <= tolerance;
+}
+
+static unsigned count_client_matches(const BYTE *client, int stride, int size,
+    const frame &test, int tolerance)
+{
+    unsigned count = 0;
+    for (int y = 0; y < size; ++y) {
+        const BYTE *pixel = client + static_cast<size_t>(y) * stride * 4;
+        for (int x = 0; x < size; ++x, pixel += 4)
+            count += pixel_matches(pixel, test, tolerance);
+    }
+    return count;
+}
+
+static bool capture(HWND window, int size, const frame &test, const char *path,
+    bool check_full_client)
 {
     const int left = GetSystemMetrics(SM_XVIRTUALSCREEN);
     const int top = GetSystemMetrics(SM_YVIRTUALSCREEN);
@@ -76,6 +96,9 @@ static bool capture(HWND window, int size, const frame &test, const char *path)
     bool owns_samples = false;
     if (old && old != HGDI_ERROR) {
         const auto *pixels = static_cast<const BYTE *>(bits);
+        const size_t client_offset = static_cast<size_t>(origin.y - top) * width + origin.x - left;
+        const BYTE *client = pixels + client_offset * 4;
+        const unsigned client_pixels = static_cast<unsigned>(size * size);
         const LONG low = size / 4, high = 3 * size / 4;
         const POINT samples[] = {{low, low}, {high, low}, {size / 2, size / 2},
                                  {low, high}, {high, high}};
@@ -91,9 +114,10 @@ static bool capture(HWND window, int size, const frame &test, const char *path)
                 owns_samples &= WindowFromPoint(point) == window;
                 const size_t row = static_cast<size_t>(point.y - top) * width;
                 const BYTE *p = pixels + (row + (point.x - left)) * 4;
-                for (int channel = 0; channel < 3; ++channel)
-                    matches &= abs(p[2 - channel] - test.expected[channel]) <= 1;
+                matches &= pixel_matches(p, test, 1);
             }
+            if (matches && owns_samples && check_full_client)
+                matches = count_client_matches(client, width, size, test, 1) == client_pixels;
             if (matches && owns_samples) break;
             Sleep(50);
         }
@@ -113,19 +137,10 @@ static bool capture(HWND window, int size, const frame &test, const char *path)
             saved, captured && matches && owns_samples, owns_samples, path ? path : "(none)");
         if (!captured) fprintf(stderr, "Desktop capture failed\n");
         else if (!owns_samples) fprintf(stderr, "Probe window does not own all sample points\n");
-        if (captured && owns_samples) {
-            unsigned exact_pixels = 0;
-            for (int y = 0; y < size; ++y) {
-                const size_t row = static_cast<size_t>(origin.y - top + y) * width;
-                const BYTE *pixel = pixels + (row + (origin.x - left)) * 4;
-                for (int x = 0; x < size; ++x, pixel += 4) {
-                    exact_pixels += pixel[2] == test.expected[0] &&
-                        pixel[1] == test.expected[1] && pixel[0] == test.expected[2];
-                }
-            }
-            printf("DesktopExactClientPixels=%u/%u\n", exact_pixels,
-                static_cast<unsigned>(size * size));
-        }
+        if (captured && owns_samples)
+            printf("DesktopExactClientPixels=%u/%u\n",
+                count_client_matches(client, width, size, test, 0),
+                client_pixels);
         for (const auto &sample : samples) {
             if (!captured) break;
             const long x = origin.x + sample.x;
@@ -333,7 +348,7 @@ static bool run(HWND window, int size, bool warp, bool bgra, bool srgb, const ch
             const int written = snprintf(path, sizeof(path), "%s-%u.bmp", prefix, i + 1);
             if (written < 0 || static_cast<size_t>(written) >= sizeof(path)) return false;
         }
-        passed &= capture(window, size, expected, i < 2 ? path : nullptr);
+        passed &= capture(window, size, expected, i < 2 ? path : nullptr, frame_count > 2);
         if (frame_count > 2 && !passed) {
             fprintf(stderr, "Soak failed at frame %u of %u\n", i + 1, frame_count);
             return false;
