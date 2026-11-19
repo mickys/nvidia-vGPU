@@ -988,6 +988,8 @@ static HRESULT APIENTRY osvgpu_dxgi_blt(DXGI_DDI_ARG_BLT *args)
     D3DDDICB_LOCK source_lock = {0}, destination_lock = {0};
     D3DDDICB_UNLOCK unlock = {0};
     HRESULT status, unlock_status;
+    BYTE *snapshot;
+    SIZE_T row_bytes;
     UINT x, y;
 #if OSVGPU_DDI_TRACE
     osvgpu_trace_ddi("DXGI Blt entered\r\n", sizeof("DXGI Blt entered\r\n") - 1);
@@ -1014,58 +1016,71 @@ static HRESULT APIENTRY osvgpu_dxgi_blt(DXGI_DDI_ARG_BLT *args)
         !osvgpu_dxgi_blt_layout_valid(&destination->desc))
         return E_INVALIDARG;
 
-    /* DXGI supplies the copy rectangle for a presentation Blt. Submit
-     * pending work, then use blocking runtime locks to synchronize access
-     * to each allocation and copy with its own byte pitch. */
+    /* Distinct runtime handles can refer to the same backing. Snapshot
+     * the source before locking the destination, so no two runtime locks
+     * are held together and destination writes cannot overwrite unread rows. */
+    row_bytes = (SIZE_T)source->desc.width * sizeof(ULONG);
+    /* Layout validation bounds the packed size by allocation_bytes. */
+    snapshot = HeapAlloc(GetProcessHeap(), 0, row_bytes * source->desc.height);
+    if (!snapshot)
+        return E_OUTOFMEMORY;
+
     status = osvgpu_submit_pending_render(device);
     if (FAILED(status))
-        return status;
+        goto done;
     source_lock.hAllocation = source->allocation;
     source_lock.Flags.LockEntire = TRUE;
     source_lock.Flags.ReadOnly = TRUE;
     status = device->callbacks->pfnLockCb(device->runtime_device.handle, &source_lock);
     if (FAILED(status))
-        return status;
+        goto done;
     if (!source_lock.pData) {
         status = E_FAIL;
-        goto unlock_source;
+    } else {
+        for (y = 0; y < source->desc.height; ++y)
+            memcpy(snapshot + y * row_bytes, (const BYTE *)source_lock.pData +
+                (SIZE_T)y * source->desc.pitch, row_bytes);
     }
+    unlock.NumAllocations = 1;
+    unlock.phAllocations = &source_lock.hAllocation;
+    unlock_status = device->callbacks->pfnUnlockCb(device->runtime_device.handle, &unlock);
+    if (SUCCEEDED(status))
+        status = unlock_status;
+    if (FAILED(status))
+        goto done;
+
     destination_lock.hAllocation = destination->allocation;
     destination_lock.Flags.LockEntire = TRUE;
     destination_lock.Flags.WriteOnly = TRUE;
     status = device->callbacks->pfnLockCb(device->runtime_device.handle, &destination_lock);
-    if (SUCCEEDED(status)) {
-        if (destination_lock.pData == NULL) {
-            status = E_FAIL;
-        } else {
-            for (y = 0; y < source->desc.height; ++y) {
-                const BYTE *src = (const BYTE *)source_lock.pData +
-                    (SIZE_T)y * source->desc.pitch;
-                BYTE *dst = (BYTE *)destination_lock.pData +
-                    (SIZE_T)(args->DstTop + y) * destination->desc.pitch +
-                    (SIZE_T)args->DstLeft * sizeof(ULONG);
-                if (source->desc.format == destination->desc.format)
-                    memcpy(dst, src, (SIZE_T)source->desc.width * sizeof(ULONG));
-                else {
-                    for (x = 0; x < source->desc.width; ++x, src += 4, dst += 4) {
-                        dst[0] = src[2];
-                        dst[1] = src[1];
-                        dst[2] = src[0];
-                        dst[3] = src[3];
-                    }
+    if (FAILED(status))
+        goto done;
+    if (!destination_lock.pData) {
+        status = E_FAIL;
+    } else {
+        for (y = 0; y < source->desc.height; ++y) {
+            const BYTE *src = snapshot + y * row_bytes;
+            BYTE *dst = (BYTE *)destination_lock.pData +
+                (SIZE_T)(args->DstTop + y) * destination->desc.pitch +
+                (SIZE_T)args->DstLeft * sizeof(ULONG);
+            if (source->desc.format == destination->desc.format)
+                memcpy(dst, src, row_bytes);
+            else {
+                for (x = 0; x < source->desc.width; ++x, src += 4, dst += 4) {
+                    dst[0] = src[2];
+                    dst[1] = src[1];
+                    dst[2] = src[0];
+                    dst[3] = src[3];
                 }
             }
         }
-        unlock.NumAllocations = 1;
-        unlock.phAllocations = &destination_lock.hAllocation;
-        unlock_status = device->callbacks->pfnUnlockCb(device->runtime_device.handle, &unlock);
-        if (SUCCEEDED(status)) status = unlock_status;
     }
-unlock_source:
-    unlock.NumAllocations = 1;
-    unlock.phAllocations = &source_lock.hAllocation;
+    unlock.phAllocations = &destination_lock.hAllocation;
     unlock_status = device->callbacks->pfnUnlockCb(device->runtime_device.handle, &unlock);
-    if (SUCCEEDED(status)) status = unlock_status;
+    if (SUCCEEDED(status))
+        status = unlock_status;
+done:
+    HeapFree(GetProcessHeap(), 0, snapshot);
 #if OSVGPU_DDI_TRACE
     osvgpu_trace_status("DXGI Blt", status);
 #endif

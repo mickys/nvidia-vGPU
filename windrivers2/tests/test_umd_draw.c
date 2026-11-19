@@ -330,7 +330,11 @@ struct pitch_blt_fixture {
     BYTE source[BLT_ROWS * BLT_PADDED];
     BYTE destination[BLT_ROWS * BLT_PADDED];
     UINT rendered, locks, unlocks;
-    HRESULT destination_lock_status;
+    D3DKMT_HANDLE held;
+    BYTE *shared_source, *shared_destination;
+    BOOL null_source, null_destination;
+    HRESULT render_status, source_lock_status, destination_lock_status;
+    HRESULT source_unlock_status, destination_unlock_status;
 };
 
 static HRESULT APIENTRY pitch_blt_render(HANDLE handle, D3DDDICB_RENDER *render)
@@ -338,41 +342,168 @@ static HRESULT APIENTRY pitch_blt_render(HANDLE handle, D3DDDICB_RENDER *render)
     struct pitch_blt_fixture *f = handle;
     assert(!f->locks && render->NumAllocations == 1);
     ++f->rendered;
-    return S_OK;
+    return f->render_status;
 }
 
 static HRESULT APIENTRY pitch_blt_lock(HANDLE handle, D3DDDICB_LOCK *lock)
 {
     struct pitch_blt_fixture *f = handle;
     assert(f->rendered == 1 && lock->Flags.LockEntire &&
-        !lock->Flags.DonotWait && !lock->Flags.Discard);
-    if (++f->locks == 1) {
-        assert(lock->hAllocation == 100 && lock->Flags.ReadOnly && !lock->Flags.WriteOnly);
-        lock->pData = f->source;
+        !lock->Flags.DonotWait && !lock->Flags.IgnoreSync && !lock->Flags.Discard);
+    assert(!lock->NumPages && !lock->pPages);
+    ++f->locks;
+    /* Model an exclusive lock keyed by backing, with a bounded failure
+     * instead of blocking the test if the second alias is already held. */
+    if (f->shared_source && f->held)
+        return HRESULT_FROM_WIN32(ERROR_LOCK_VIOLATION);
+    assert(!f->held);
+    if (lock->hAllocation == 100) {
+        assert(f->locks == 1 && lock->Flags.ReadOnly && !lock->Flags.WriteOnly);
+        if (FAILED(f->source_lock_status))
+            return f->source_lock_status;
+        if (!f->null_source)
+            lock->pData = f->shared_source ? f->shared_source : f->source;
     } else {
         assert(f->locks == 2 && lock->hAllocation == 101 &&
             lock->Flags.WriteOnly && !lock->Flags.ReadOnly);
         if (FAILED(f->destination_lock_status))
             return f->destination_lock_status;
-        lock->pData = f->destination;
+        if (!f->null_destination)
+            lock->pData = f->shared_destination ? f->shared_destination : f->destination;
     }
+    f->held = lock->hAllocation;
     return S_OK;
 }
 
 static HRESULT APIENTRY pitch_blt_unlock(HANDLE handle, CONST D3DDDICB_UNLOCK *unlock)
 {
     struct pitch_blt_fixture *f = handle;
-    assert(f->locks == 2 && unlock->NumAllocations == 1);
-    const D3DKMT_HANDLE expected =
-        SUCCEEDED(f->destination_lock_status) && !f->unlocks ? 101 : 100;
-    assert(*unlock->phAllocations == expected);
+    assert(unlock->NumAllocations == 1 && f->held);
+    assert(*unlock->phAllocations == f->held);
     ++f->unlocks;
-    return S_OK;
+    HRESULT status = f->held == 100 ? f->source_unlock_status : f->destination_unlock_status;
+    if (SUCCEEDED(status))
+        f->held = 0;
+    return status;
 }
 
 static BYTE pitch_blt_pixel(UINT row, UINT byte)
 {
     return (BYTE)(row * 37 + byte * 13);
+}
+
+static void test_dxgi_blt_shared(void)
+{
+    struct pitch_blt_fixture f = {0};
+    D3DDDI_DEVICECALLBACKS callbacks = {.pfnRenderCb = pitch_blt_render,
+        .pfnLockCb = pitch_blt_lock, .pfnUnlockCb = pitch_blt_unlock};
+    UINT command = 0;
+    D3DDDI_ALLOCATIONLIST allocation = {.hAllocation = 100, .WriteOperation = TRUE};
+    osvgpu_umd_device device = {.magic = OSVGPU_UMD_DEVICE_HANDLE_MAGIC,
+        .runtime_device = {&f}, .callbacks = &callbacks, .context_created = TRUE,
+        .context = (HANDLE)1, .command_buffer = &command, .command_buffer_size = sizeof(command),
+        .allocation_list = &allocation, .allocation_list_size = 1,
+        .pending_command_bytes = sizeof(command), .pending_allocations = 1};
+    osvgpu_umd_resource source, destination;
+    osvgpu_umd_standard_desc desc = {.magic = OSVGPU_WDDM_PRIMARY_MAGIC,
+        .version = OSVGPU_WDDM_PRIMARY_VERSION, .size = sizeof(desc),
+        .width = BLT_WIDTH, .height = BLT_ROWS, .pitch = BLT_PADDED,
+        .format = DXGI_FORMAT_B8G8R8A8_UNORM, .allocation_bytes = sizeof(f.source),
+        .gpu_virtual_address = 0x20000};
+    D3DDDI_OPENALLOCATIONINFO info = {.hAllocation = 100,
+        .pPrivateDriverData = &desc, .PrivateDriverDataSize = sizeof(desc)};
+    D3D10DDIARG_OPENRESOURCE open = {.NumAllocations = 1, .pOpenAllocationInfo = &info,
+        .hKMResource = {200}};
+    osvgpu_open_resource((D3D10DDI_HDEVICE){&device}, &open,
+        (D3D10DDI_HRESOURCE){&source}, (D3D10DDI_HRTRESOURCE){(HANDLE)300});
+    info.hAllocation = 101;
+    open.hKMResource.handle = 201;
+    osvgpu_open_resource((D3D10DDI_HDEVICE){&device}, &open,
+        (D3D10DDI_HRESOURCE){&destination}, (D3D10DDI_HRTRESOURCE){(HANDLE)301});
+    assert(source.allocated && destination.allocated && source.allocation != destination.allocation);
+    assert(!source.pixels && !destination.pixels);
+    DXGI_DDI_ARG_BLT args = {.hDevice = (DXGI_DDI_HDEVICE)(ULONG_PTR)&device,
+        .hSrcResource = (DXGI_DDI_HRESOURCE)(ULONG_PTR)&source,
+        .hDstResource = (DXGI_DDI_HRESOURCE)(ULONG_PTR)&destination,
+        .DstRight = BLT_WIDTH, .DstBottom = BLT_ROWS, .Rotate = DXGI_DDI_MODE_ROTATION_IDENTITY};
+    args.Flags.Present = TRUE;
+
+    const struct {
+        HRESULT render, source_lock, source_unlock, destination_lock, destination_unlock;
+        BOOL null_source, null_destination;
+        HRESULT expected;
+        UINT locks, unlocks;
+        D3DKMT_HANDLE held;
+    } cases[] = {
+        { .expected = S_OK, .locks = 2, .unlocks = 2 },
+        { .render = E_ABORT, .expected = E_ABORT },
+        { .source_lock = E_ACCESSDENIED, .expected = E_ACCESSDENIED, .locks = 1 },
+        { .source_unlock = E_HANDLE, .expected = E_HANDLE, .locks = 1, .unlocks = 1, .held = 100 },
+        { .null_source = TRUE, .expected = E_FAIL, .locks = 1, .unlocks = 1 },
+        { .null_source = TRUE, .source_unlock = E_HANDLE, .expected = E_FAIL,
+          .locks = 1, .unlocks = 1, .held = 100 },
+        { .destination_lock = E_ACCESSDENIED, .expected = E_ACCESSDENIED, .locks = 2, .unlocks = 1 },
+        { .null_destination = TRUE, .expected = E_FAIL, .locks = 2, .unlocks = 2 },
+        { .destination_unlock = E_HANDLE, .expected = E_HANDLE, .locks = 2, .unlocks = 2, .held = 101 },
+    };
+    BYTE original[sizeof(f.source)];
+    HANDLE backing = CreateFileMappingW(INVALID_HANDLE_VALUE, NULL,
+        PAGE_READWRITE, 0, sizeof(original), NULL);
+    assert(backing);
+    BYTE *read_view = MapViewOfFile(backing, FILE_MAP_READ, 0, 0, sizeof(original));
+    BYTE *write_view = MapViewOfFile(backing, FILE_MAP_WRITE, 0, 0, sizeof(original));
+    assert(read_view && write_view && read_view != write_view);
+    for (UINT i = 0; i < sizeof(original); ++i)
+        original[i] = pitch_blt_pixel(i / BLT_PADDED, i % BLT_PADDED);
+    for (UINT i = 0; i < ARRAYSIZE(cases); ++i) {
+        f = (struct pitch_blt_fixture){.shared_source = read_view, .shared_destination = write_view,
+            .render_status = cases[i].render, .source_lock_status = cases[i].source_lock,
+            .source_unlock_status = cases[i].source_unlock,
+            .destination_lock_status = cases[i].destination_lock,
+            .destination_unlock_status = cases[i].destination_unlock,
+            .null_source = cases[i].null_source, .null_destination = cases[i].null_destination};
+        memcpy(write_view, original, sizeof(original));
+        device.render_pending = TRUE;
+        HRESULT status = osvgpu_dxgi_blt(&args);
+        if (status != cases[i].expected)
+            fprintf(stderr, "Shared Blt case %u returned %#lx, expected %#lx\n",
+                i, (unsigned long)status, (unsigned long)cases[i].expected);
+        assert(status == cases[i].expected);
+        assert(f.rendered == 1 && f.locks == cases[i].locks && f.unlocks == cases[i].unlocks);
+        assert(f.held == cases[i].held && !memcmp(read_view, original, sizeof(original)));
+    }
+
+    /* Synthetic overlapping views stress the copy independently of which
+     * descriptors Windows will expose for a single shared allocation. */
+    source.desc.width -= 2;
+    source.desc.height -= 2;
+    source.desc.pitch = BLT_TIGHT;
+    args.DstLeft = 2;
+    args.DstTop = 1;
+    args.DstBottom = BLT_ROWS - 1;
+    for (UINT convert = 0; convert <= 1; ++convert) {
+        if (convert)
+            destination.desc.format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        f = (struct pitch_blt_fixture){.shared_source = read_view, .shared_destination = write_view};
+        memcpy(write_view, original, sizeof(original));
+        device.render_pending = TRUE;
+        assert(osvgpu_dxgi_blt(&args) == S_OK);
+        assert(f.rendered == 1 && f.locks == 2 && f.unlocks == 2 && !f.held);
+        for (UINT i = 0; i < sizeof(original); ++i) {
+            UINT row = i / BLT_PADDED, byte = i % BLT_PADDED;
+            BYTE expected = original[i];
+            if (row >= args.DstTop && row < args.DstBottom && byte >= 8 && byte < BLT_TIGHT) {
+                UINT src_byte = byte - 8;
+                if (convert && (src_byte % 4 == 0 || src_byte % 4 == 2))
+                    src_byte ^= 2;
+                expected = original[(row - args.DstTop) * BLT_TIGHT + src_byte];
+            }
+            assert(read_view[i] == expected);
+        }
+    }
+    assert(UnmapViewOfFile(write_view) && UnmapViewOfFile(read_view));
+    assert(CloseHandle(backing));
+    puts("DXGI Blt shared backing: sequential locks, overlapping snapshots and failures passed");
 }
 
 static void test_dxgi_present_blt_pitch(void)
@@ -1026,7 +1157,7 @@ static HRESULT APIENTRY unlock_present_pitch(HANDLE handle, const D3DDDICB_UNLOC
 {
     struct present_pitch_fixture *fixture = handle;
     assert(unlock->NumAllocations == 1);
-    assert(*unlock->phAllocations == (fixture->unlocks == 0 ? 41u : 888u));
+    assert(*unlock->phAllocations == (fixture->unlocks == 0 ? 888u : 41u));
     ++fixture->unlocks;
     return S_OK;
 }
@@ -1372,6 +1503,7 @@ int main(int argc, char **argv)
     assert(osvgpu_viewport_pixel_edge(80.0,64)==64);
     test_tutorial07_draw();
     test_open_color_resource();
+    test_dxgi_blt_shared();
     test_present_pitch();
     test_resource_copies();
     test_mip_resource_creation();
