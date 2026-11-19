@@ -37,9 +37,12 @@ HWID = "VEN_10DE&DEV_26B1"
 
 def qga(domain, name, args, timeout=45):
     payload = json.dumps({"execute": name, "arguments": args})
-    cmd = ["ssh", "-o", "ConnectTimeout=10", HOST,
-           "timeout", str(timeout), "virsh", "qemu-agent-command",
-           domain, "--timeout", str(max(1, timeout - 5)), shlex.quote(payload)]
+    remote_command = shlex.join([
+        "timeout", str(timeout), "virsh", "qemu-agent-command",
+        "--domain", domain, "--timeout", str(max(1, timeout - 5)),
+        "--cmd", payload,
+    ])
+    cmd = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", HOST, remote_command]
     proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout + 20)
     if proc.returncode != 0:
         raise RuntimeError(f"virsh/qga transport failed: {proc.stderr.strip()[:400]}")
