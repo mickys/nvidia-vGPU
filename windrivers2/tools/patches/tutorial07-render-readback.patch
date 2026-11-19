@@ -1,0 +1,269 @@
+--- a/Tutorial07.cpp
++++ b/Tutorial07.cpp
+@@ -109,2 +109,4 @@
+ //--------------------------------------------------------------------------------------
++#include "staging.h"
++
+ int WINAPI wWinMain( _In_ HINSTANCE hInstance, _In_opt_ HINSTANCE hPrevInstance, _In_ LPWSTR lpCmdLine, _In_ int nCmdShow )
+@@ -116,2 +118,5 @@
+     g_forceWarp = warp;
++    readbackMode = parseReadbackMode();
++    if (readbackMode == ReadbackMode::Invalid) return 12;
++    const bool readback = readbackMode != ReadbackMode::None;
+     extern bool g_selectNvidia;
+@@ -121,3 +126,3 @@
+     const bool onNvidia = std::wcsstr(lpCmdLine, L"--output-nvidia") != nullptr;
+-    if (!g_selectNvidia || !selectOutput(onNvidia)) return 8;
++    if (g_selectNvidia == warp || !selectOutput(onNvidia)) return 8;
+
+@@ -161,2 +166,3 @@
+             ++frames;
++            if (readbackCompleted) break;
+             if ((!resized && !checkedBefore && elapsed >= 1500) ||
+@@ -194,3 +200,4 @@
+     if (FAILED(Trace("FinalDeviceRemovedReason", g_pd3dDevice->GetDeviceRemovedReason()))) result = 4;
+-    if (!resized || !checkedBefore || !checkedAfter) result = result ? result : 11;
++    const bool completed = readback ? readbackCompleted : resized && checkedBefore && checkedAfter;
++    if (!completed && !result) result = 11;
+     CleanupDevice();
+@@ -309,3 +316,3 @@
+
+-    D3D_FEATURE_LEVEL featureLevels[] =
++    D3D_FEATURE_LEVEL allFeatureLevels[] =
+     {
+@@ -316,3 +323,5 @@
+     };
+-    UINT numFeatureLevels = ARRAYSIZE( featureLevels );
++    const UINT firstFeatureLevel = readbackMode == ReadbackMode::None ? 0 : 2;
++    const D3D_FEATURE_LEVEL* featureLevels = allFeatureLevels + firstFeatureLevel;
++    UINT numFeatureLevels = ARRAYSIZE( allFeatureLevels ) - firstFeatureLevel;
+
+@@ -343,3 +352,3 @@
+
+-        if ( hr == E_INVALIDARG )
++        if ( hr == E_INVALIDARG && firstFeatureLevel == 0 )
+         {
+@@ -777,2 +786,9 @@
+     static bool first = true;
++    if (readbackMode == ReadbackMode::Clear)
++    {
++        Step("Calibration.ClearRenderTargetView");
++        g_pImmediateContext->ClearRenderTargetView(g_pRenderTargetView, Colors::MidnightBlue);
++        return finishReadback();
++    }
++
+     // Update our time
+@@ -838,2 +854,3 @@
+     //
++    if (readbackMode == ReadbackMode::Cube) return finishReadback();
+     if (first) Step("Present");
+--- /dev/null
++++ b/staging.h
+@@ -0,0 +1,172 @@
++#pragma once
++#include <shellapi.h>
++#include <wrl/client.h>
++
++enum class ReadbackMode { None, Clear, Cube, Invalid };
++static ReadbackMode readbackMode = ReadbackMode::None;
++static bool readbackCompleted = false;
++static constexpr ULONGLONG readbackBudgetMs = 750;
++
++static ReadbackMode parseReadbackMode()
++{
++    int argc = 0;
++    auto argv = CommandLineToArgvW(GetCommandLineW(), &argc);
++    if (!argv) return ReadbackMode::Invalid;
++    auto mode = ReadbackMode::None;
++    for (int i = 1; i < argc; ++i)
++    {
++        const auto option = std::wcscmp(argv[i], L"--readback") == 0 ? ReadbackMode::Cube :
++            std::wcscmp(argv[i], L"--readback-clear") == 0 ? ReadbackMode::Clear : ReadbackMode::None;
++        if (option != ReadbackMode::None)
++            mode = mode == ReadbackMode::None ? option : ReadbackMode::Invalid;
++    }
++    LocalFree(argv);
++    return mode;
++}
++
++template<class Poll>
++static HRESULT pollReadback(const char* stage, HRESULT pending, Poll poll)
++{
++    Step(stage);
++    const auto start = GetTickCount64();
++    unsigned attempts = 0;
++    HRESULT hr;
++    for (;;)
++    {
++        hr = poll();
++        ++attempts;
++        if (hr != pending) break;
++        const HRESULT removed = g_pd3dDevice->GetDeviceRemovedReason();
++        if (FAILED(removed))
++        {
++            hr = Trace("Readback.GetDeviceRemovedReason", removed);
++            break;
++        }
++        const auto elapsed = GetTickCount64() - start;
++        if (elapsed >= readbackBudgetMs)
++        {
++            hr = HRESULT_FROM_WIN32(WAIT_TIMEOUT);
++            break;
++        }
++        const auto remaining = readbackBudgetMs - elapsed;
++        Sleep(static_cast<DWORD>(remaining < 5 ? remaining : 5));
++        if (GetTickCount64() - start >= readbackBudgetMs)
++        {
++            hr = HRESULT_FROM_WIN32(WAIT_TIMEOUT);
++            break;
++        }
++    }
++    std::printf("%s attempts=%u elapsedMs=%llu budgetMs=%llu pending=0x%08lx\n",
++        stage, attempts, GetTickCount64() - start, readbackBudgetMs, static_cast<unsigned long>(pending));
++    return Trace(stage, hr);
++}
++
++static HRESULT waitForEvent(ID3D11Query* event, const char* flush, const char* stage)
++{
++    Step(flush);
++    g_pImmediateContext->End(event);
++    g_pImmediateContext->Flush();
++    return pollReadback(stage, S_FALSE, [&] {
++        return g_pImmediateContext->GetData(event, nullptr, 0, D3D11_ASYNC_GETDATA_DONOTFLUSH);
++    });
++}
++
++static HRESULT saveReadback(const D3D11_TEXTURE2D_DESC& desc, const D3D11_MAPPED_SUBRESOURCE& mapped)
++{
++    if (!mapped.pData || mapped.RowPitch < desc.Width * 4) return E_UNEXPECTED;
++    const bool calibration = readbackMode == ReadbackMode::Clear;
++    const char* path = calibration ? "staging-clear.bmp" : "staging.bmp";
++    FILE* file = std::fopen(path, "wb");
++    if (!file) return E_FAIL;
++
++    BITMAPINFOHEADER info{};
++    info.biSize = sizeof(info);
++    info.biWidth = desc.Width;
++    info.biHeight = -static_cast<LONG>(desc.Height);
++    info.biPlanes = 1;
++    info.biBitCount = 32;
++    BITMAPFILEHEADER header{};
++    header.bfType = 0x4d42;
++    header.bfOffBits = sizeof(header) + sizeof(info);
++    header.bfSize = header.bfOffBits + desc.Width * desc.Height * 4;
++    bool ok = std::fwrite(&header, sizeof(header), 1, file) == 1 &&
++        std::fwrite(&info, sizeof(info), 1, file) == 1;
++
++    unsigned background = 0;
++    for (UINT y = 0; ok && y < desc.Height; ++y)
++    {
++        const auto* row = static_cast<const unsigned char*>(mapped.pData) + y * mapped.RowPitch;
++        for (UINT x = 0; ok && x < desc.Width; ++x)
++        {
++            const auto* rgba = row + 4 * x;
++            if (rgba[0] == 25 && rgba[1] == 25 && rgba[2] == 112 && rgba[3] == 255)
++                ++background;
++            const unsigned char bgra[] = {rgba[2], rgba[1], rgba[0], rgba[3]};
++            ok = std::fwrite(bgra, sizeof(bgra), 1, file) == 1;
++        }
++    }
++    ok = std::fclose(file) == 0 && ok;
++    if (!ok) std::remove(path);
++    const UINT pixels = desc.Width * desc.Height;
++    std::printf("Readback.Pixels background=%u total=%u pitch=%u file=%s written=%d\n",
++        background, pixels, mapped.RowPitch, path, ok);
++    const bool expected = calibration ? background == pixels : background > 0 && background < pixels;
++    return ok && expected ? S_OK : E_FAIL;
++}
++
++static HRESULT captureBackBuffer()
++{
++    using Microsoft::WRL::ComPtr;
++    const bool calibration = readbackMode == ReadbackMode::Clear;
++    std::printf("Readback.Mode=%s\n", calibration ? "clear" : "cube");
++    std::remove(calibration ? "staging-clear.bmp" : "staging.bmp");
++    ComPtr<ID3D11Query> event;
++    const D3D11_QUERY_DESC query{D3D11_QUERY_EVENT, 0};
++    HRESULT hr = Trace("Readback.CreateQuery", g_pd3dDevice->CreateQuery(&query, &event));
++    if (FAILED(hr)) return hr;
++    hr = waitForEvent(event.Get(), "Render.Flush", "Render.Event");
++    if (FAILED(hr)) return hr;
++
++    ComPtr<ID3D11Texture2D> backBuffer, staging;
++    hr = Trace("Staging.GetBuffer", g_pSwapChain->GetBuffer(0, IID_PPV_ARGS(&backBuffer)));
++    if (FAILED(hr)) return hr;
++    D3D11_TEXTURE2D_DESC desc{};
++    backBuffer->GetDesc(&desc);
++    std::printf("Staging size=%ux%u format=%u samples=%u\n", desc.Width, desc.Height,
++        desc.Format, desc.SampleDesc.Count);
++    if (desc.Format != DXGI_FORMAT_R8G8B8A8_UNORM || desc.SampleDesc.Count != 1) return E_UNEXPECTED;
++    desc.Usage = D3D11_USAGE_STAGING;
++    desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
++    desc.BindFlags = desc.MiscFlags = 0;
++    hr = Trace("Staging.CreateTexture2D", g_pd3dDevice->CreateTexture2D(&desc, nullptr, &staging));
++    if (FAILED(hr)) return hr;
++
++    Step("Staging.CopyResource");
++    g_pImmediateContext->CopyResource(staging.Get(), backBuffer.Get());
++    hr = waitForEvent(event.Get(), "Copy.Flush", "Copy.Event");
++    if (FAILED(hr)) return hr;
++
++    D3D11_MAPPED_SUBRESOURCE mapped{};
++    hr = pollReadback("Staging.Map", DXGI_ERROR_WAS_STILL_DRAWING, [&] {
++        return g_pImmediateContext->Map(staging.Get(), 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &mapped);
++    });
++    if (FAILED(hr)) return hr;
++
++    hr = Trace("Staging.WriteAndCheck", saveReadback(desc, mapped));
++    g_pImmediateContext->Unmap(staging.Get(), 0);
++    return hr;
++}
++
++static HRESULT finishReadback()
++{
++    for (const wchar_t* module : {L"osvgpu-wddm-umd.dll", L"osvgpu-shader-compiler.dll"})
++    {
++        wchar_t path[32768];
++        HMODULE loaded = GetModuleHandleW(module);
++        if (loaded && GetModuleFileNameW(loaded, path, ARRAYSIZE(path)))
++            std::printf("Loaded module %ls\n", path);
++    }
++    const HRESULT hr = captureBackBuffer();
++    readbackCompleted = SUCCEEDED(hr);
++    return hr;
++}
+--- /dev/null
++++ b/followup/desktop.cpp
+@@ -0,0 +1,32 @@
++#include "../placement.h"
++#include <cstdlib>
++
++struct Search { DWORD pid; HWND window; };
++static BOOL CALLBACK findWindow(HWND window, LPARAM parameter) {
++    auto& search = *reinterpret_cast<Search*>(parameter);
++    DWORD pid = 0;
++    GetWindowThreadProcessId(window, &pid);
++    if (pid != search.pid || !IsWindowVisible(window) || GetWindow(window, GW_OWNER)) return TRUE;
++    search.window = window;
++    return FALSE;
++}
++
++int main(int argc, char** argv) {
++    setvbuf(stdout, nullptr, _IONBF, 0);
++    if (argc != 6) return 2;
++    SetProcessDPIAware();
++    const auto start = GetTickCount64();
++    Search search{strtoul(argv[1], nullptr, 10), nullptr};
++    EnumWindows(findWindow, reinterpret_cast<LPARAM>(&search));
++    if (!search.window || !selectOutput(argv[2][0] == '2')) return 3;
++    RECT rectangle{};
++    if (!assertWindow(search.window, true, &rectangle, false)) return 4;
++    if (rectangle.right - rectangle.left != atol(argv[3]) ||
++        rectangle.bottom - rectangle.top != atol(argv[4])) return 5;
++    printf("CaptureBegin tick=%llu\n", GetTickCount64());
++    if (!captureDesktop(argv[5], rectangle)) return 6;
++    RECT after{};
++    if (!assertWindow(search.window, true, &after, false) || !EqualRect(&rectangle, &after)) return 7;
++    printf("CaptureEnd tick=%llu elapsedMs=%llu\n", GetTickCount64(), GetTickCount64() - start);
++    return 0;
++}
