@@ -123,6 +123,26 @@ Visible cube output and swap-chain resize remain unverified. Rollback
 restored .325 at Code 0 and the original VGA-only topology. See
 `/mnt/data/g02-345-output/qualification.md`.
 
+### G01 stock Firefox on .336
+
+Signed stock Firefox 160.0.1 matched 12 of 12 WebGL 1 readbacks in both
+default and software-control profiles. GPU process counters attributed
+both runs to Microsoft Basic Render Driver (LUID `00000000:000070e6`).
+Default support diagnostics reported software WebRender,
+`FEATURE_FAILURE_UNKNOWN_DEVICE_VENDOR` for D3D11 compositing and
+`FEATURE_FAILURE_HW_ANGLE_D3D11_DISABLED` for hardware ANGLE. Both
+profiles rejected WebGL 2 at `AllowWebgl2:false` before choosing an
+adapter. One default DISPLAY2 capture matched the expected canvas.
+Other captures were black, obscured, or stale.
+
+Windows logged eight DWM crashes and restarts during the test window,
+seven with `0x8898008d` and one with `0x889800d3`. The evidence does
+not identify the cause. G01 retained the verified .336 baseline and
+boot time at Code 0, with DISPLAY2 attached after the final restart.
+Browser sandbox and Windows application-control settings were preserved.
+The two authorized disposable profiles and tasks were removed. Evidence
+is in the G01 Firefox worktree under `out/g01-firefox/`.
+
 ### G03 Brave hardware WebGL 2 on .344
 
 Native ANGLE returned the expected clear and four exact draw samples on
