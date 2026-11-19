@@ -34,6 +34,12 @@ static constexpr frame unorm_frames[] = {
     {{0.75f, 0.25f, 0.5f, 1.f}, {191, 64, 128}},
 };
 
+// Byte-normalized inputs avoid a half-step conversion in the exact control.
+static constexpr frame exact_unorm_frames[] = {
+    {{64.f / 255.f, 128.f / 255.f, 191.f / 255.f, 1.f}, {64, 128, 191}},
+    {{191.f / 255.f, 64.f / 255.f, 128.f / 255.f, 1.f}, {191, 64, 128}},
+};
+
 static constexpr int size = 192;
 
 static void pump_messages()
@@ -129,15 +135,29 @@ static bool capture(HWND window, const frame &test, const char *path)
 // Optional diagnostic. Mapping waits for the copy, so keep this out of
 // the ordinary presentation path where it could mask an ordering problem.
 static bool read_back(ID3D11DeviceContext *context, ID3D11Texture2D *buffer,
-    ID3D11Texture2D *staging, const frame &test, bool bgra)
+    ID3D11Texture2D *staging, const frame &test, bool bgra, bool exact)
 {
     context->CopyResource(staging, buffer);
     D3D11_MAPPED_SUBRESOURCE map = {};
     CHECK(context->Map(staging, 0, D3D11_MAP_READ, 0, &map));
     const BYTE *p = static_cast<const BYTE *>(map.pData) + size / 2 * map.RowPitch + size / 2 * 4;
     const int rgba[] = {p[bgra ? 2 : 0], p[1], p[bgra ? 0 : 2], p[3]};
-    context->Unmap(staging, 0);
     printf("BackBufferRGBA=%d,%d,%d,%d\n", rgba[0], rgba[1], rgba[2], rgba[3]);
+    unsigned matches = 0;
+    if (exact) {
+        for (int y = 0; y < size; ++y) {
+            const auto *row = static_cast<const BYTE *>(map.pData) + y * map.RowPitch;
+            for (int x = 0; x < size; ++x) {
+                const BYTE *pixel = row + x * 4;
+                matches += pixel[bgra ? 2 : 0] == test.expected[0] &&
+                    pixel[1] == test.expected[1] &&
+                    pixel[bgra ? 0 : 2] == test.expected[2] && pixel[3] == 255;
+            }
+        }
+        printf("ExactBackBufferPixels=%u/%d\n", matches, size * size);
+    }
+    context->Unmap(staging, 0);
+    if (exact) return matches == size * size;
     return abs(rgba[0] - test.expected[0]) <= 1 && abs(rgba[1] - test.expected[1]) <= 1 &&
         abs(rgba[2] - test.expected[2]) <= 1 && rgba[3] == 255;
 }
@@ -254,10 +274,11 @@ static bool run(HWND window, bool warp, bool bgra, bool srgb, const char *mode, 
     }
 
     bool passed = true;
-    const auto &frames = srgb ? srgb_frames : unorm_frames;
+    const bool exact = flip_discard && !srgb && readback;
+    const auto &frames = srgb ? srgb_frames : exact ? exact_unorm_frames : unorm_frames;
     for (unsigned i = 0; i < sizeof(frames) / sizeof(frames[0]); ++i) {
         context->ClearRenderTargetView(rtv.Get(), frames[i].linear);
-        if (readback) passed &= read_back(context.Get(), buffer.Get(), staging.Get(), frames[i], bgra);
+        if (readback) passed &= read_back(context.Get(), buffer.Get(), staging.Get(), frames[i], bgra, exact);
         if (i == 0 && gate && !wait_for_trace(gate)) return false;
         CHECK(chain->Present(1, 0));
         CHECK(device->GetDeviceRemovedReason());
