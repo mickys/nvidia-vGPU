@@ -118,7 +118,8 @@ int wmain(int argc, wchar_t **argv)
     const bool packed = d24s8 || d32s8;
     const bool depth_copy = packed || (argc >= 2 && wcscmp(argv[1], L"--copy-depth") == 0);
     const bool indexed_mrt = argc >= 2 && wcscmp(argv[1], L"--draw-indexed-mrt") == 0;
-    const bool srgb_mrt = argc >= 2 && wcscmp(argv[1], L"--draw-textured-mrt-srgb") == 0;
+    const bool mixed_mrt = argc >= 2 && wcscmp(argv[1], L"--draw-textured-mrt-rgb10a2") == 0;
+    const bool srgb_mrt = mixed_mrt || (argc >= 2 && wcscmp(argv[1], L"--draw-textured-mrt-srgb") == 0);
     const bool textured_mrt = srgb_mrt || (argc >= 2 && wcscmp(argv[1], L"--draw-textured-mrt") == 0);
     const bool mrt = textured_mrt || indexed_mrt || (argc >= 2 && wcscmp(argv[1], L"--draw-mrt") == 0);
     const bool indexed = indexed_mrt || (argc >= 2 && wcscmp(argv[1], L"--draw-indexed") == 0);
@@ -135,7 +136,7 @@ int wmain(int argc, wchar_t **argv)
     ID3D11DeviceContext *context = nullptr;
     ID3D11Texture2D *target = nullptr, *staging = nullptr;
     ID3D11RenderTargetView *view = nullptr, *second_view = nullptr;
-    ID3D11Texture2D *second_target = nullptr;
+    ID3D11Texture2D *second_target = nullptr, *second_staging = nullptr;
     ID3D11BlendState *mrt_blend = nullptr;
     ID3D11RasterizerState *scissor_state = nullptr;
     ID3D11Texture2D *sample_texture = nullptr;
@@ -171,7 +172,8 @@ int wmain(int argc, wchar_t **argv)
     printf("FeatureLevel=0x%x\n", static_cast<UINT>(selected));
     if (!warp && !osvgpu_test_adapter_identity(device, adapter)) goto cleanup;
     desc.Width = 64; desc.Height = 32; desc.MipLevels = 1; desc.ArraySize = 1;
-    desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM; desc.SampleDesc.Count = 1;
+    desc.Format = mixed_mrt ? DXGI_FORMAT_R10G10B10A2_UNORM : DXGI_FORMAT_R8G8B8A8_UNORM;
+    desc.SampleDesc.Count = 1;
     desc.Usage = D3D11_USAGE_DEFAULT; desc.BindFlags = D3D11_BIND_RENDER_TARGET;
     if (mip_draw) {
         desc.Width *= 2; desc.Height *= 2; desc.MipLevels = 2;
@@ -192,8 +194,8 @@ int wmain(int argc, wchar_t **argv)
         D3D11_TEXTURE2D_DESC second_desc = desc;
         D3D11_RENDER_TARGET_VIEW_DESC second_rtv = rtv;
         if (srgb_mrt) {
-            second_desc.Format = DXGI_FORMAT_R8G8B8A8_TYPELESS;
-            second_rtv.Format = DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
+            second_desc.Format = mixed_mrt ? DXGI_FORMAT_B8G8R8A8_TYPELESS : DXGI_FORMAT_R8G8B8A8_TYPELESS;
+            second_rtv.Format = mixed_mrt ? DXGI_FORMAT_B8G8R8A8_UNORM_SRGB : DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
         }
         if (!check("CreateSecondTarget",device->CreateTexture2D(&second_desc,nullptr,&second_target)) ||
             !check("CreateSecondRTV",device->CreateRenderTargetView(second_target,&second_rtv,&second_view)) ||
@@ -234,6 +236,12 @@ int wmain(int argc, wchar_t **argv)
     desc.Usage = D3D11_USAGE_STAGING; desc.BindFlags = 0;
     desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
     if (!check("CreateStaging", device->CreateTexture2D(&desc, nullptr, &staging))) goto cleanup;
+    if (mixed_mrt) {
+        D3D11_TEXTURE2D_DESC second_desc = desc;
+        second_desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+        if (!check("CreateStagingTarget1", device->CreateTexture2D(&second_desc, nullptr, &second_staging)))
+            goto cleanup;
+    }
     if (depth_copy) {
         D3D11_TEXTURE2D_DESC depth = desc;
         depth.Format = d24s8 ? DXGI_FORMAT_D24_UNORM_S8_UINT :
@@ -281,12 +289,14 @@ int wmain(int argc, wchar_t **argv)
         const FLOAT overwritten[4] = {0, 0, 1, 1};
         const FLOAT untouched[4] = {0, 0, 0, 0};
         // UNORM stores 0.25 as 64. Encoding the sampled 64/255 as sRGB gives 137.
-        const UINT expected_second = srgb_mrt ?
+        const UINT expected_second = mixed_mrt ?
+            (frame & 1 ? 0xff000089u : 0xff008900u) : srgb_mrt ?
             (frame & 1 ? 0xff890000u : 0xff008900u) : textured_mrt ?
             (frame & 1 ? 0xffff0000u : 0xff00ff00u) : 0xffffff00u;
         const FLOAT intensity = srgb_mrt ? 0.25f : 1.0f;
         const FLOAT color[4] = {frame & 1 ? 0.0f : intensity, frame & 1 ? intensity : 0.0f, 0, 1};
-        const UINT expected = srgb_mrt ?
+        const UINT expected = mixed_mrt ?
+            (frame & 1 ? 0xc0040000u : 0xc0000100u) : srgb_mrt ?
             (frame & 1 ? 0xff004000u : 0xff000040u) : packed ? (frame % 4 == 0 ? 0xff0000ffu : 0xffff0000u) :
             frame & 1 ? (depth_copy ? 0xffff0000u : 0xff00ff00u) : 0xff0000ffu;
         D3D11_MAPPED_SUBRESOURCE mapped = {};
@@ -351,11 +361,12 @@ int wmain(int argc, wchar_t **argv)
             indexed ? "draw-indexed" : mip_draw ? "draw-mip" : draw ? "draw" : "clear", expected, bad);
         if (bad) goto cleanup;
         if (mrt) {
-            context->CopyResource(staging,second_target);
-            if (!check("MapTarget1",context->Map(staging,0,D3D11_MAP_READ,0,&mapped)))
+            ID3D11Texture2D *readback = second_staging ? second_staging : staging;
+            context->CopyResource(readback,second_target);
+            if (!check("MapTarget1",context->Map(readback,0,D3D11_MAP_READ,0,&mapped)))
                 goto cleanup;
             if (!mapped.pData || mapped.RowPitch < desc.Width * sizeof(UINT)) {
-                context->Unmap(staging,0);
+                context->Unmap(readback,0);
                 goto cleanup;
             }
             for (UINT y=0;y<desc.Height;y++) {
@@ -368,11 +379,12 @@ int wmain(int argc, wchar_t **argv)
                     ++bad;
                 }
             }
-            context->Unmap(staging,0);
+            context->Unmap(readback,0);
             printf("Frame=%u Target=1 Expected=%08x Mismatches=%u/2048\n",frame,expected_second,bad);
             if (bad) goto cleanup;
         }
     }
+    if (mixed_mrt) puts("RGB10A2 sampled texture and target 0, BGRA8 sRGB target 1");
     if (srgb_mrt) puts("Second MRT attachment uses an sRGB view");
     puts(textured_mrt ? "PASS: D3D11 16 Draw + 16 DrawIndexed with texture sampling and two targets, 131072 exact pixels" :
         indexed_mrt ? "PASS: D3D11 32 indexed draws to two targets, 131072 exact pixels" :
@@ -395,6 +407,7 @@ cleanup:
     if (sample_texture) sample_texture->Release();
     if (scissor_state) scissor_state->Release();
     if (view) view->Release();
+    if (second_staging) second_staging->Release();
     if (staging) staging->Release();
     if (target) target->Release();
     if (context) context->Release();
