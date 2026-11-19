@@ -22,6 +22,25 @@ required check, and rollback. Confirm identities against live state before
 mutating a guest, especially when a powered-off parent and live diagnostic child
 share a lane name. Keep Microsoft signing and stock-browser validation open.
 
+### Native FP16 qualification
+
+G03 qualified standalone test-signed WDDM .338 from `ac5d707`. NVIDIA
+and WARP each matched every binary16 channel of all 209 texels in ten
+readbacks. The cases cover upload, clear, region copy, update, draw,
+additive blend, and sampling from both layouts. The native exits were 0,
+and both device-removal checks returned `S_OK`.
+
+The separately verified `bc27b67` probe used a 90-second watchdog and
+pipe-based console capture. NVIDIA completed in 17.76 seconds and WARP
+in 0.23 seconds. The NVIDIA process loaded the signed .338 Driver Store
+UMD, SHA-256 `12365bb663582bbabd96a68912c33c08fea4c6845f95eb15fc84b460eaa13b6d`.
+G03 restored its original .330 package, disk, EFI and TPM at Code 0.
+Evidence is in `/mnt/data/g03-338-retry/`.
+
+Combined .340 still needs a complete native FP16 run. On G02 its
+NVIDIA probe matched six readbacks before the 15-second watchdog
+expired. The WARP FP16 and both mixed MRT probes completed successfully.
+
 ## Local workspace
 
 Build and validate this lane from `/mnt/workdir/tahoe-and-nvidia-4090`.
