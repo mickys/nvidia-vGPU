@@ -195,6 +195,7 @@ typedef struct osvgpu_umd_device {
     osvgpu_umd_dsv *depth_view, *depth_views;
     osvgpu_umd_shader *shaders[3];
     osvgpu_umd_shader *shader_list;
+    BOOL qualify_rgba8_4x;
     HMODULE compiler_module;
     BOOL compiler_attempted;
     HRESULT compiler_status;
@@ -1313,6 +1314,13 @@ static HRESULT APIENTRY osvgpu_create_device(
     device->adapter = adapter;
     device->runtime_device = args->hRTDevice;
     device->sample_mask = UINT_MAX;
+#if OSVGPU_INTERNAL_RGBA8_4X && OSVGPU_ENABLE_D3D10_CLEAR
+    /* Diagnostic capabilities are fixed at device creation and scoped to
+     * the probe process. Ordinary desktop and browser devices see 1x. */
+    WCHAR qualify[2];
+    device->qualify_rgba8_4x = GetEnvironmentVariableW(
+        L"OSVGPU_RGBA8_4X_QUALIFY", qualify, ARRAYSIZE(qualify)) == 1 && qualify[0] == L'1';
+#endif
     WCHAR gpu_copy[2];
     if (GetEnvironmentVariableW(L"OSVGPU_GPU_COLOR_COPY", gpu_copy, ARRAYSIZE(gpu_copy)) == 1) {
         device->gpu_color_copy = gpu_copy[0] == L'1' || gpu_copy[0] == L'2';
@@ -2583,22 +2591,32 @@ static void APIENTRY osvgpu_check_format_support(
 #endif
     if (support == NULL)
         return;
+    const osvgpu_umd_device *device = osvgpu_device_from_handle(device_handle);
     *support = 0;
-    if (osvgpu_device_from_handle(device_handle) != NULL &&
-        osvgpu_color_target_format(format))
+    if (device && osvgpu_color_target_format(format))
         *support = D3D10_DDI_FORMAT_SUPPORT_SHADER_SAMPLE |
                    D3D10_DDI_FORMAT_SUPPORT_RENDERTARGET |
                    D3D10_DDI_FORMAT_SUPPORT_BLENDABLE;
+    if (device && device->qualify_rgba8_4x && format == DXGI_FORMAT_R8G8B8A8_UNORM)
+        *support |= D3D10_DDI_FORMAT_SUPPORT_MULTISAMPLE_RENDERTARGET;
 }
 
 static void APIENTRY osvgpu_check_multisample(
     D3D10DDI_HDEVICE device_handle, DXGI_FORMAT format, UINT sample_count,
     UINT *quality_levels)
 {
-    if (quality_levels != NULL)
-        *quality_levels = osvgpu_device_from_handle(device_handle) != NULL &&
-            (osvgpu_color_texel_bytes(osvgpu_rgba8_storage_format(format)) ||
-             osvgpu_depth_sample_bytes(format) != 0) && sample_count == 1 ? 1 : 0;
+    if (!quality_levels)
+        return;
+    const osvgpu_umd_device *device = osvgpu_device_from_handle(device_handle);
+    *quality_levels = 0;
+    if (!device)
+        return;
+    if (sample_count == 1 &&
+        (osvgpu_color_texel_bytes(osvgpu_rgba8_storage_format(format)) ||
+         osvgpu_depth_sample_bytes(format)))
+        *quality_levels = 1;
+    if (sample_count == 4 && device->qualify_rgba8_4x && format == DXGI_FORMAT_R8G8B8A8_UNORM)
+        *quality_levels = 1;
 }
 
 static void APIENTRY osvgpu_check_counter_info(

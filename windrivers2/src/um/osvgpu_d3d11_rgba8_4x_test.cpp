@@ -6,10 +6,11 @@
 #include <wrl/client.h>
 #include <string.h>
 #include "osvgpu_test_adapter.hpp"
+#include "osvgpu_rgba8_4x_shader.h"
 
 using Microsoft::WRL::ComPtr;
 
-static constexpr UINT width = 19, height = 11;
+static constexpr UINT width = 9, height = 5;
 static constexpr DXGI_FORMAT format = DXGI_FORMAT_R8G8B8A8_UNORM;
 
 static bool check(const char *step, HRESULT hr)
@@ -33,10 +34,12 @@ static bool resolve_and_check(ID3D11Device *device, ID3D11DeviceContext *ctx,
         const auto *row = static_cast<const BYTE *>(map.pData) + y * map.RowPitch;
         for (UINT x = 0; x < width; ++x) {
             const BYTE *pixel = row + x * 4;
-            const bool red_blue = drawn ?
-                (pixel[0] == 127 || pixel[0] == 128) &&
-                (pixel[2] == 127 || pixel[2] == 128) :
-                pixel[0] == 0 && pixel[2] == 255;
+            const bool red_blue = drawn && x < width / 2 ?
+                pixel[0] == 255 && pixel[2] == 0 :
+                drawn && x == width / 2 ?
+                    (pixel[0] == 127 || pixel[0] == 128) &&
+                    (pixel[2] == 127 || pixel[2] == 128) :
+                    pixel[0] == 0 && pixel[2] == 255;
             if (!red_blue || pixel[1] != 0 || pixel[3] != 255) {
                 printf("Mismatch (%u,%u) RGBA=%u,%u,%u,%u\n",
                     x, y, pixel[0], pixel[1], pixel[2], pixel[3]);
@@ -47,12 +50,25 @@ static bool resolve_and_check(ID3D11Device *device, ID3D11DeviceContext *ctx,
     }
     ctx->Unmap(staging, 0);
     const bool healthy = check("GetDeviceRemovedReason", device->GetDeviceRemovedReason());
-    printf("%s checked %u pixels, match=%u\n", drawn ? "Masked draw resolve" :
+    printf("%s checked %u pixels, match=%u\n", drawn ? "Edge coverage resolve" :
         "Clear resolve", width * height, ok);
     return ok && healthy;
 }
 
-static int run(bool warp)
+static bool report_module(const wchar_t *name)
+{
+    wchar_t path[4096];
+    const HMODULE module = GetModuleHandleW(name);
+    const DWORD length = module ? GetModuleFileNameW(module, path, ARRAYSIZE(path)) : 0;
+    if (!length || length >= ARRAYSIZE(path)) {
+        fprintf(stderr, "Missing loaded module %ls\n", name);
+        return false;
+    }
+    printf("%ls=%ls\n", name, path);
+    return true;
+}
+
+static int run(bool warp, bool qualify)
 {
     ComPtr<IDXGIFactory1> factory;
     CHECK(CreateDXGIFactory1(IID_PPV_ARGS(&factory)));
@@ -82,6 +98,8 @@ static int run(bool warp)
         &requested, 1, D3D11_SDK_VERSION, &device, &actual, &ctx));
     if (!osvgpu_test_adapter_identity(device.Get(), adapter.Get()) || actual != requested)
         return 1;
+    if (qualify && !report_module(L"osvgpu-wddm-umd.dll"))
+        return 1;
     UINT support = 0, levels = 0;
     CHECK(device->CheckFormatSupport(format, &support));
     CHECK(device->CheckMultisampleQualityLevels(format, 4, &levels));
@@ -91,6 +109,11 @@ static int run(bool warp)
     if (!levels || (support & required) != required) {
         puts("4x unavailable. No clear, draw or resolve submitted.");
         return 2;
+    }
+
+    if (!warp && !qualify) {
+        fputs("Unexpected public 4x capability in the NVIDIA control.\n", stderr);
+        return 1;
     }
 
     D3D11_TEXTURE2D_DESC desc = {};
@@ -105,8 +128,9 @@ static int run(bool warp)
     CHECK(device->CreateTexture2D(&desc, nullptr, &source));
     CHECK(device->CreateRenderTargetView(source.Get(), nullptr, &rtv));
     desc.SampleDesc.Count = 1;
-    desc.BindFlags = 0;
+    desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
     CHECK(device->CreateTexture2D(&desc, nullptr, &resolved));
+    desc.BindFlags = 0;
     desc.Usage = D3D11_USAGE_STAGING;
     desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
     CHECK(device->CreateTexture2D(&desc, nullptr, &staging));
@@ -117,15 +141,10 @@ static int run(bool warp)
             staging.Get(), false))
         return 1;
 
-    const char shader[] =
-        "float4 vs(uint i : SV_VertexID) : SV_Position {"
-        "  return float4(i == 1 ? 3 : -1, i == 2 ? -3 : 1, 0, 1);"
-        "}"
-        "float4 ps() : SV_Target { return float4(1, 0, 0, 1); }";
     ComPtr<ID3DBlob> vs_code, ps_code;
-    CHECK(D3DCompile(shader, sizeof(shader) - 1, nullptr, nullptr, nullptr,
+    CHECK(D3DCompile(osvgpu_rgba8_4x_shader, sizeof(osvgpu_rgba8_4x_shader) - 1, nullptr, nullptr, nullptr,
         "vs", "vs_4_0", 0, 0, &vs_code, nullptr));
-    CHECK(D3DCompile(shader, sizeof(shader) - 1, nullptr, nullptr, nullptr,
+    CHECK(D3DCompile(osvgpu_rgba8_4x_shader, sizeof(osvgpu_rgba8_4x_shader) - 1, nullptr, nullptr, nullptr,
         "ps", "ps_4_0", 0, 0, &ps_code, nullptr));
     ComPtr<ID3D11VertexShader> vs;
     ComPtr<ID3D11PixelShader> ps;
@@ -133,6 +152,8 @@ static int run(bool warp)
         vs_code->GetBufferSize(), nullptr, &vs));
     CHECK(device->CreatePixelShader(ps_code->GetBufferPointer(),
         ps_code->GetBufferSize(), nullptr, &ps));
+    if (qualify && !report_module(L"osvgpu-shader-compiler.dll"))
+        return 1;
     D3D11_RASTERIZER_DESC raster = {};
     raster.FillMode = D3D11_FILL_SOLID;
     raster.CullMode = D3D11_CULL_NONE;
@@ -144,7 +165,7 @@ static int run(bool warp)
     ctx->RSSetViewports(1, &vp);
     ctx->RSSetState(rs.Get());
     ctx->OMSetRenderTargets(1, rtv.GetAddressOf(), nullptr);
-    ctx->OMSetBlendState(nullptr, nullptr, 0x5);
+    ctx->OMSetBlendState(nullptr, nullptr, UINT_MAX);
     ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
     ctx->VSSetShader(vs.Get(), nullptr, 0);
     ctx->PSSetShader(ps.Get(), nullptr, 0);
@@ -156,9 +177,16 @@ static int run(bool warp)
 
 int main(int argc, char **argv)
 {
-    if (argc != 2 || (strcmp(argv[1], "--warp") && strcmp(argv[1], "--nvidia"))) {
-        fprintf(stderr, "Usage: %s --warp|--nvidia\n", argv[0]);
+    if (argc != 2 || (strcmp(argv[1], "--warp") && strcmp(argv[1], "--nvidia") &&
+        strcmp(argv[1], "--qualify-nvidia"))) {
+        fprintf(stderr, "Usage: %s --warp|--nvidia|--qualify-nvidia\n", argv[0]);
         return 1;
     }
-    return run(!strcmp(argv[1], "--warp"));
+    setvbuf(stdout, nullptr, _IONBF, 0);
+    const bool qualify = !strcmp(argv[1], "--qualify-nvidia");
+    if (!check("Set process qualification opt-in", SetEnvironmentVariableW(
+            L"OSVGPU_RGBA8_4X_QUALIFY", qualify ? L"1" : L"0") ?
+                S_OK : HRESULT_FROM_WIN32(GetLastError())))
+        return 1;
+    return run(!strcmp(argv[1], "--warp"), qualify);
 }

@@ -301,7 +301,7 @@ $(BUILD)/osvgpu-angle-rgba8-probe.exe: src/um/osvgpu_angle_rgba8_probe.cpp
 	$(WINCXX) -std=c++17 -Wall -Wextra -Werror -Wno-cast-function-type \
 	  -I"$(ANGLE_INCLUDE)" -static -o $@ $<
 
-$(BUILD)/osvgpu-d3d11-rgba8-4x-test.exe: src/um/osvgpu_d3d11_rgba8_4x_test.cpp src/um/osvgpu_test_adapter.hpp
+$(BUILD)/osvgpu-d3d11-rgba8-4x-test.exe: src/um/osvgpu_d3d11_rgba8_4x_test.cpp src/um/osvgpu_test_adapter.hpp src/um/osvgpu_rgba8_4x_shader.h
 	mkdir -p $(BUILD)
 	$(WINCXX) -std=c++17 -Wall -Wextra -Werror -fno-exceptions -fno-rtti \
 	  -static -o $@ $< -ld3d11 -ldxgi -ld3dcompiler
@@ -364,14 +364,14 @@ $(BUILD)/osvgpu-umd-probe.exe: src/um/osvgpu_umd_probe.c include/osvgpu/umd_prot
 	$(WINCC) -std=c11 -Wall -Wextra -Werror -Iinclude -municode -o $@ $<
 
 # CPU-only executable exercising actual UMD callbacks with a mocked RenderCb.
-$(BUILD)/test_umd_draw.exe: tests/test_umd_draw.c tests/test_umd_msaa.inc tests/test_umd_copy.inc tests/test_umd_mip.inc tests/test_umd_blend.inc tests/test_umd_hazard.inc include/osvgpu/texture.h src/draw.c src/wire.c $(BUILD)/osvgpu-wddm-umd.dll
+$(BUILD)/test_umd_draw.exe: tests/test_umd_draw.c tests/test_umd_msaa.inc src/um/osvgpu_rgba8_4x_shader.h tests/test_umd_copy.inc tests/test_umd_mip.inc tests/test_umd_blend.inc tests/test_umd_hazard.inc include/osvgpu/texture.h src/draw.c src/wire.c $(BUILD)/osvgpu-wddm-umd.dll
 	$(WINCC) -std=c11 -Wall -Wextra -Werror -Iinclude \
 	  -DD3D_UMD_INTERFACE_VERSION=$(OSVGPU_D3D_UMD_INTERFACE_VERSION) \
 	  -DOSVGPU_ENABLE_D3D10_CLEAR=1 -DOSVGPU_INTERNAL_RGBA8_4X=1 -DOSVGPU_DDI_TRACE=0 \
 	  -DOSVGPU_EXPERIMENTAL_D3D10_1=$(OSVGPU_EXPERIMENTAL_D3D10_1) \
 	  -idirafter "$(WDK_UM)" -idirafter "$(SDK_UM)" \
 	  -idirafter "$(WDK_SHARED)" -idirafter "$(SDK_SHARED)" \
-	  -o $@ $< src/shader.c src/draw.c src/wire.c
+	  -o $@ $< src/shader.c src/draw.c src/wire.c -ld3dcompiler_47
 
 $(BUILD)/osvgpu-d3d10-draw-test.exe: src/um/osvgpu_d3d10_draw_test.cpp
 	mkdir -p $(BUILD)
