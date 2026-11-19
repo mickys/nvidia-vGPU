@@ -54,10 +54,11 @@ def stage(destination, objdump, payload, mesa, vkd3d):
     notices = [vkd3d / name for name in ('COPYING', 'LICENSE', 'AUTHORS')]
     notices += [mesa / 'docs/license.rst']
     notices += sorted((mesa / 'licenses').rglob('*'))
-    notices += [Path('/usr/share/doc/gcc-mingw-w64-x86-64-win32-runtime/copyright'),
+    notices += [Path('/usr/share/doc/gcc-mingw-w64-base/copyright'),
                 Path('/usr/share/doc/mingw-w64-x86-64-dev/copyright')]
     sections = ['OSVGPU shader compiler dependency notices\n'
-                'Mesa NAK/NIR and vkd3d are dynamically linked through the project bridge.\n'
+                'Mesa NAK/NIR is built into osvgpu-shader-compiler.dll. '
+                'The bridge dynamically links to libvkd3d-shader-1.dll.\n'
                 'Source/build instructions and local patches are in windrivers2/tools.\n']
     for path in notices:
         if path.is_file():
