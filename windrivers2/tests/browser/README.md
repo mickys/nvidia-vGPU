@@ -245,3 +245,27 @@ The private archive at
 See `software-pixel-checks.txt`, the `current/brave-luid-gl*-browser.log`
 and matching GPU JSON files, and `guest-health.txt`. Browser sandbox and
 Windows policy settings were retained.
+
+### G03 Brave retest on the sRGB-capable driver
+
+Brave 1.100.58 on G03's signed .330 driver passed all 12 WebGL readbacks
+in both WARP modes. On NVIDIA-owned DISPLAY2, the window showed the
+expected four quadrants and black background. WebGL 2 also showed the
+moving marker. The taskbar clipped part of it in this run, which used
+the fixture before the marker move in `e68f7cf`.
+
+With NVIDIA selected, Brave initially reported sandboxed ANGLE D3D11
+on PCI `10de:26b1`, LUID `00000000:00007284`. Both WebGL modes then
+failed before context creation, with no hardware readbacks. Each run
+logged three fatal Skia output-surface errors reporting
+`backend_format.isValid()=0`. Windows Code Integrity also logged event
+3033 for OSVGPU DLLs below the required signing level. The logs do not
+establish which format Skia needed or whether the signing rejection
+caused the Skia error. The admitted 8-bit sRGB and typeless textures
+are verified separately with the native probes.
+
+The guest stayed at Code 0 with its original application-control settings
+and the browser GPU sandbox enabled. The temporary task, profiles and
+browser files were removed. The evidence archive at
+`/tmp/g03-stock-t350fe/g03-stock-brave-evidence.zip` has SHA-256
+`65d6f53a90b146d61031cd0343521f93a2db5fc0f8def8fd592ec6658ec54bae`.
