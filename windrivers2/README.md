@@ -1,13 +1,32 @@
 # windrivers2
 
 Open-source Windows guest driver for the NVIDIA vGPU mdev already running on
-the host. The host plugin stays NVIDIA's. This tree replaces the guest KMD.
+the host. The host plugin stays NVIDIA's. This tree contains the WDDM
+miniport, Direct3D user-mode driver, and opt-in amd64 OpenGL ICD.
 
-The assigned machine is `windrivers-w11-04`, the fourth Windows guest, on
-mdev `c8db2323-c8d4-41c7-9995-c81c73ac0b44`.
+## Qualification status
 
-Current status (2026-11-18). Signed build .324 runs on G04 at PnP Code 0
-with the experimental WDDM KMD and D3D10 UMD. Hardware tests cover
+- G01 WDDM .336 passed 362 visible Direct3D presentation samples on the
+  NVIDIA-owned output. HWND and DirectComposition flip still presented gray
+  despite correct application back-buffer readbacks.
+  [G01 evidence](notes/native-rgb10a2-20261119.md)
+- G02 passed direct and indexed textured MRT, including mixed RGB10A2 and
+  BGRA8 sRGB targets. G03 independently qualified standalone RGBA16F
+  rendering, sampling, and copies. The integrated package still needs
+  complete FP16 qualification.
+  [Direct3D evidence](PLAN.md#native-fp16-qualification)
+- G04 WGL .349 passed standard WGL context setup, exact readbacks and
+  300 visible swaps on the .334 WDDM base. The extension is test-signed.
+  [WGL evidence](notes/g04-wgl-349-20261119.md)
+
+Ordinary warm restart can return Code 43, and timeout recovery, representative
+game workloads, and stock-browser hardware WebGL remain open. The current
+acceptance criteria and lane rules are in [PLAN.md](PLAN.md#windows-vgpu-driver-completion-criteria).
+
+## Earlier qualification
+
+Test-signed build .324 reached Code 0 on G04 with the experimental WDDM KMD
+and D3D10 UMD. Its hardware tests covered
 clear/readback, native vertex and pixel shaders, constant buffers, sampled
 RGBA/BGRA textures, typed buffer loads, indexed and instanced draws,
 mipmaps, blending, depth and stencil, and render-target-to-shader-resource
@@ -55,10 +74,8 @@ and Start Menu remained alive with zero recorded shell crashes since boot.
 The single-instance indexed callback fix, R8_UINT support and compiler fixes
 are documented in the [milestone report](notes/driver-milestone-282-20261117.md).
 
-This remains experimental: full Direct3D compatibility, general instancing,
-depth/stencil, complete timeout recovery and resource lifetime handling are
-unfinished. A pre-login LogonUI state rejection remains documented. Performance
-was not qualified. Earlier failures below are historical evidence.
+General Direct3D compatibility, timeout recovery, and performance qualification
+remain open. The failures below are historical evidence.
 
 The shader compiler tools now run natively on Windows G04. The colour VS/PS
 fixtures produce SM89 code and shader headers identical to the Linux compiler
@@ -103,6 +120,9 @@ make test
 
 `make test` prints `ok` when the header, the known ring descriptor
 `0x00000007:0x801c200b`, and the setup/kick program match the 535 layout.
+Run `make test-umd` with the same SDK/WDK paths as the UMD build to exercise
+Windows callbacks under Wine. Set `WINDOWS_TEST_RUNNER` if your Wine loader
+uses a different command.
 
 To build the WDDM miniport with Clang/LLD and an extracted Microsoft SDK/WDK:
 
