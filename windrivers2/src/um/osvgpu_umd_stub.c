@@ -597,6 +597,101 @@ static HRESULT osvgpu_submit_pending_render(osvgpu_umd_device *device)
     return S_OK;
 }
 
+typedef struct osvgpu_umd_event_query {
+    HANDLE completion;
+} osvgpu_umd_event_query;
+
+static void osvgpu_report_query_status(osvgpu_umd_device *device, HRESULT status)
+{
+    if (device == NULL)
+        return;
+    device->last_error = status;
+    if (FAILED(status) && device->core_callbacks && device->core_callbacks->pfnSetErrorCb)
+        device->core_callbacks->pfnSetErrorCb(device->runtime_core, status);
+}
+
+static SIZE_T APIENTRY osvgpu_calc_private_query_size(
+    D3D10DDI_HDEVICE handle, const D3D10DDIARG_CREATEQUERY *args)
+{
+    (void)handle;
+    (void)args;
+    return sizeof(osvgpu_umd_event_query);
+}
+
+static void APIENTRY osvgpu_create_query(D3D10DDI_HDEVICE handle,
+    const D3D10DDIARG_CREATEQUERY *args, D3D10DDI_HQUERY query, D3D10DDI_HRTQUERY runtime)
+{
+    osvgpu_umd_device *device = osvgpu_device_from_handle(handle);
+    osvgpu_umd_event_query *event = query.pDrvPrivate;
+    (void)runtime;
+    if (device == NULL)
+        return;
+    if (event == NULL || args == NULL || args->Query != D3D10DDI_QUERY_EVENT ||
+        args->MiscFlags || !device->callbacks ||
+        !device->callbacks->pfnSignalSynchronizationObject2Cb) {
+        /* CreateQuery permits only a limited set of DDI error codes. */
+        osvgpu_report_query_status(device, E_OUTOFMEMORY);
+        return;
+    }
+    event->completion = NULL;
+    osvgpu_report_query_status(device, S_OK);
+}
+
+static void APIENTRY osvgpu_destroy_query(D3D10DDI_HDEVICE handle, D3D10DDI_HQUERY query)
+{
+    osvgpu_umd_event_query *event = query.pDrvPrivate;
+    (void)handle;
+    if (event && event->completion)
+        CloseHandle(event->completion);
+}
+
+static void APIENTRY osvgpu_query_end(D3D10DDI_HDEVICE handle, D3D10DDI_HQUERY query)
+{
+    osvgpu_umd_device *device = osvgpu_device_from_handle(handle);
+    osvgpu_umd_event_query *event = query.pDrvPrivate;
+    D3DDDICB_SIGNALSYNCHRONIZATIONOBJECT2 signal = {0};
+    if (device == NULL || event == NULL)
+        return;
+    HRESULT status = osvgpu_submit_pending_render(device);
+    if (SUCCEEDED(status) && device->context_created) {
+        /* Use a new event on each End so an earlier signal cannot satisfy it. */
+        signal.CpuEventHandle = CreateEventW(NULL, TRUE, FALSE, NULL);
+        if (signal.CpuEventHandle) {
+            signal.hContext = device->context;
+            signal.Flags.EnqueueCpuEvent = TRUE;
+            status = device->callbacks->pfnSignalSynchronizationObject2Cb(
+                device->runtime_device.handle, &signal);
+            if (SUCCEEDED(status)) {
+                if (event->completion)
+                    CloseHandle(event->completion);
+                event->completion = signal.CpuEventHandle;
+                osvgpu_report_query_status(device, S_OK);
+                return;
+            }
+            CloseHandle(signal.CpuEventHandle);
+        }
+    }
+    osvgpu_report_query_status(device, D3DDDIERR_DEVICEREMOVED);
+}
+
+static void APIENTRY osvgpu_query_get_data(D3D10DDI_HDEVICE handle,
+    D3D10DDI_HQUERY query, void *data, UINT bytes, UINT flags)
+{
+    osvgpu_umd_event_query *event = query.pDrvPrivate;
+    osvgpu_umd_device *device = osvgpu_device_from_handle(handle);
+    (void)flags; /* End has already submitted the work and its completion event. */
+    DWORD wait = event && event->completion ?
+        WaitForSingleObject(event->completion, 0) : WAIT_TIMEOUT;
+    if (wait == WAIT_OBJECT_0) {
+        if (data && bytes == sizeof(BOOL))
+            *(BOOL *)data = TRUE;
+        osvgpu_report_query_status(device, S_OK);
+    } else {
+        osvgpu_report_query_status(device, wait == WAIT_TIMEOUT ?
+            DXGI_DDI_ERR_WASSTILLDRAWING : D3DDDIERR_DEVICEREMOVED);
+    }
+}
+
 static osvgpu_umd_resource *osvgpu_resource_from_handle(
     D3D10DDI_HRESOURCE handle)
 {
@@ -1367,6 +1462,11 @@ static HRESULT APIENTRY osvgpu_create_device(
     funcs->pfnCheckMultisampleQualityLevels = osvgpu_check_multisample;
     funcs->pfnCheckCounterInfo = osvgpu_check_counter_info;
     funcs->pfnCheckCounter = osvgpu_check_counter;
+    funcs->pfnCalcPrivateQuerySize = osvgpu_calc_private_query_size;
+    funcs->pfnCreateQuery = osvgpu_create_query;
+    funcs->pfnDestroyQuery = osvgpu_destroy_query;
+    funcs->pfnQueryEnd = osvgpu_query_end;
+    funcs->pfnQueryGetData = osvgpu_query_get_data;
     funcs->pfnFlush = osvgpu_flush;
     funcs->pfnRelocateDeviceFuncs = osvgpu_relocate_device_funcs;
     funcs->pfnDestroyDevice = osvgpu_destroy_device;
