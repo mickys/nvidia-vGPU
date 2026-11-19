@@ -17,6 +17,7 @@ namespace {
 constexpr LONG depth_free_format = 1, depth16_format = 2;
 constexpr UINT depth16_bits = 16;
 constexpr UINT max_vertices = 4095;
+constexpr unsigned max_list_nesting = 64;
 constexpr GLsizei max_viewport = D3D10_REQ_TEXTURE2D_U_OR_V_DIMENSION;
 struct Matrix {
     GLfloat values[16];
@@ -541,7 +542,7 @@ bool prepare_surface()
 
 bool outside_primitive()
 {
-    if (!current->drawing)
+    if (!recording_primitive())
         return true;
     set_error(GL_INVALID_OPERATION);
     return false;
@@ -597,6 +598,12 @@ void APIENTRY get_state(GLenum name, Scalar *values)
         return;
     }
     switch (name) {
+    case GL_LIST_INDEX: store(0, current->compiling ? current->compiling->name : 0); break;
+    case GL_LIST_MODE:
+        store(0, current->compiling ?
+            (current->compile_execute ? GL_COMPILE_AND_EXECUTE : GL_COMPILE) : 0);
+        break;
+    case GL_MAX_LIST_NESTING: store(0, max_list_nesting); break;
     case GL_SHADE_MODEL: store(0, current->shade); break;
     case GL_CULL_FACE_MODE: store(0, current->cull_face); break;
     case GL_FRONT_FACE: store(0, current->front_face); break;
@@ -1694,7 +1701,7 @@ void APIENTRY call_list(GLuint name)
     if (record_list_command({ListOp::call, name}))
         return;
     const auto *list = *find_list(name);
-    if (!list || !list->defined || current->list_depth >= 64)
+    if (!list || !list->defined || current->list_depth >= max_list_nesting)
         return;
     ++current->list_depth;
     for (size_t i = 0; i < list->count; ++i) {
