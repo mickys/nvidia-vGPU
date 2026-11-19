@@ -5,6 +5,15 @@
 #include "osvgpu/draw.h"
 #include "osvgpu/escape.h"
 #include "osvgpu/mip_layout.h"
+/* NVC997 TEXHEAD COMPONENTS_SIZES, shared by pitch and block-linear TICs. */
+static inline uint32_t osvgpu_texture_color_components(uint32_t format)
+{
+    const int bgra = format == OSVGPU_ESCAPE_FORMAT_B8G8R8A8_UNORM;
+    const uint32_t sizes = format == OSVGPU_DXGI_FORMAT_RGB10A2_UNORM ? 9u : 8u;
+    return sizes | (2u<<7) | (2u<<10) | (2u<<13) | (2u<<16) |
+        ((bgra ? 4u : 2u)<<19) | (3u<<22) | ((bgra ? 2u : 4u)<<25) | (5u<<28);
+}
+
 /* Mip views retain the original level-zero address/dimensions. Hardware view
  * limits select the exposed levels, so a narrowed view cannot escape the
  * validated chain. Every address derives from kernel-owned allocation data. */
@@ -16,13 +25,11 @@ static inline int osvgpu_mip_texture_header(const struct osvgpu_draw_allocation 
     if (!a || !output || !count || !a->gpu_va || (a->gpu_va & 511) ||
         a->gpu_va >= (UINT64_C(1)<<49) || a->bytes > UINT32_MAX ||
         a->bytes > (UINT64_C(1)<<49)-a->gpu_va ||
-        (a->format != 28 && a->format != 87) ||
+        !osvgpu_color32_storage(a->format) ||
         osvgpu_mip_layout_from_resource(a->width,a->height,a->pitch,
             (uint32_t)a->bytes,a->flags,&layout) ||
         first >= layout.count || count > layout.count-first) return -1;
-    uint32_t red=a->format==87?4:2, blue=a->format==87?2:4;
-    words[0]=8u|(2u<<7)|(2u<<10)|(2u<<13)|(2u<<16)|
-        (red<<19)|(3u<<22)|(blue<<25)|(5u<<28);
+    words[0]=osvgpu_texture_color_components(a->format);
     words[1]=(uint32_t)a->gpu_va;
     words[2]=(uint32_t)(a->gpu_va>>32)|(3u<<21); /* BLOCKLINEAR */
     words[3]=(layout.count-1)<<28; /* One GOB in every block dimension. */
@@ -31,7 +38,7 @@ static inline int osvgpu_mip_texture_header(const struct osvgpu_draw_allocation 
     words[7]=first|((first+count-1)<<4);
     memcpy(output,words,sizeof(words)); return 0;
 }
-/* Build a pitch-linear RGBA8/BGRA8 header from kernel-owned metadata.
+/* Build a pitch-linear 32-bit color header from kernel-owned metadata.
  * This helper does not allocate, bind pools or submit GPU work. */
 static inline int osvgpu_texture_header(const struct osvgpu_draw_allocation *a,
                                       uint32_t output[8])
@@ -45,13 +52,10 @@ static inline int osvgpu_texture_header(const struct osvgpu_draw_allocation *a,
        a->width>OSVGPU_UMD_MAX_TEXTURE_DIMENSION || a->height>OSVGPU_UMD_MAX_TEXTURE_DIMENSION || a->pitch<a->width*4 ||
        (a->pitch&31) || a->pitch>=(1u<<22) ||
        a->bytes<(uint64_t)a->pitch*a->height ||
-       (a->format!=28 && a->format!=87) ||
+       !osvgpu_color32_storage(a->format) ||
        a->flags!=0)return -1;
     if(a->bytes>(UINT64_C(1)<<49)-a->gpu_va)return -1;
-    /* clc997tex.h pitch header: A8B8G8R8, UNORM components. */
-    uint32_t red=a->format==87?4:2,blue=a->format==87?2:4;
-    words[0]=8u|(2u<<7)|(2u<<10)|(2u<<13)|(2u<<16)|
-             (red<<19)|(3u<<22)|(blue<<25)|(5u<<28);
+    words[0]=osvgpu_texture_color_components(a->format);
     words[1]=(uint32_t)a->gpu_va;
     words[2]=(uint32_t)(a->gpu_va>>32)|(2u<<21);
     words[3]=(a->pitch>>5)&0xffffu;

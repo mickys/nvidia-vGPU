@@ -82,7 +82,9 @@ static HRESULT osvgpu_copy_region_now(osvgpu_umd_device *device,
     if (FAILED(status)) return status;
     const UINT tiled = OSVGPU_UMD_RESOURCE_TILED_MIPS |
         (1u << OSVGPU_UMD_RESOURCE_MIP_SHIFT);
+    /* Keep packed RGB10A2 copies byte-exact through the CPU layout path. */
     if (!depth && device->gpu_color_copy && device->context_created && sv.tiled != dv.tiled &&
+        OSVGPU_ESCAPE_FORMAT_IS_RGBA8(src->desc.format) &&
         (src->desc.flags | dst->desc.flags) == tiled &&
         src->usage == D3D10_DDI_USAGE_DEFAULT && dst->usage == D3D10_DDI_USAGE_DEFAULT)
         return osvgpu_submit_color_copy(device, src, dst, left, top, x, y, width, height);

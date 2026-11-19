@@ -5241,9 +5241,9 @@ static NTSTATUS APIENTRY osvgpu_wddm_create_allocation(
         desc->version != OSVGPU_UMD_RESOURCE_VERSION ||
         desc->size != sizeof(*desc) || desc->width == 0 || desc->height == 0 ||
         desc->pitch == 0 ||
-        !((desc->flags == 0 && OSVGPU_ESCAPE_FORMAT_IS_RGBA8(desc->format)) ||
+        !((desc->flags == 0 && osvgpu_color32_storage(desc->format)) ||
           ((desc->flags & OSVGPU_UMD_RESOURCE_TILED_MIPS) &&
-           OSVGPU_ESCAPE_FORMAT_IS_RGBA8(desc->format)) ||
+           osvgpu_color32_storage(desc->format)) ||
           (desc->flags == OSVGPU_UMD_RESOURCE_DEPTH &&
            !owns_backing_pages &&
            osvgpu_depth_layout_matches(desc->format, desc->width, desc->height, desc->pitch,
@@ -5572,6 +5572,8 @@ static NTSTATUS APIENTRY osvgpu_wddm_describe_allocation(
     args->Height = allocation->desc.height;
     args->Format = allocation->desc.flags == OSVGPU_UMD_RESOURCE_BUFFER ?
         D3DDDIFMT_VERTEXDATA : allocation->desc.format ==
+        OSVGPU_DXGI_FORMAT_RGB10A2_UNORM ? D3DDDIFMT_A2B10G10R10 :
+        allocation->desc.format ==
         OSVGPU_ESCAPE_FORMAT_R8G8B8A8_UNORM ?
             D3DDDIFMT_A8B8G8R8 : D3DDDIFMT_A8R8G8B8;
     args->MultisampleMethod.NumSamples = 1;
@@ -5873,7 +5875,7 @@ static NTSTATUS APIENTRY osvgpu_wddm_render_clear_only(
         (ULONGLONG)command.pitch * command.height > MAXULONG ||
         (depth ? (!osvgpu_depth_sample_bytes(command.format) ||
                   command.rgba[3]) :
-                 !OSVGPU_ESCAPE_FORMAT_IS_RGBA8(command.format))) {
+                 !osvgpu_color32_storage(command.format))) {
         osvgpu_wddm_record_qword(L"WddmRenderRejectStageTrace", 4u);
         return STATUS_INVALID_PARAMETER;
     }
@@ -5908,14 +5910,9 @@ static NTSTATUS APIENTRY osvgpu_wddm_render_clear_only(
          tiled ? osvgpu_encode_c997_tiled_color_clear(allocation->gpu_virtual_address,
             command.pitch, command.width, command.height, allocation->desc.allocation_bytes,
             command.format, command.rgba, push, RTL_NUMBER_OF(push), &clear_dwords) :
-         command.format == OSVGPU_ESCAPE_FORMAT_B8G8R8A8_UNORM ?
-         osvgpu_encode_nv9097_clear_b8g8r8a8(
+         osvgpu_encode_c997_linear_color_clear(
             allocation->gpu_virtual_address, command.pitch, command.width,
-            command.height, command.rgba, push, RTL_NUMBER_OF(push),
-            &clear_dwords) :
-         osvgpu_encode_nv9097_clear_r8g8b8a8(
-            allocation->gpu_virtual_address, command.pitch, command.width,
-            command.height, command.rgba, push, RTL_NUMBER_OF(push),
+            command.height, command.format, command.rgba, push, RTL_NUMBER_OF(push),
             &clear_dwords)) != OSVGPU_OK ||
         clear_dwords == 0 || clear_dwords > RTL_NUMBER_OF(push))
     {

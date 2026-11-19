@@ -251,6 +251,14 @@ static void test_mrt_draw(void)
         if(method==0x0260)assert(routed==1 && equations==1 && srgb_formats==3);
         pos+=count;
     }
+    alloc[4].format=OSVGPU_DXGI_FORMAT_RGB10A2_UNORM;
+    assert(osvgpu_encode_c997_mrt_draw(&packet,sizeof(packet),alloc,5,
+        push,OSVGPU_C997_DRAW_MAX_DWORDS,&words)==OSVGPU_DRAW_INVALID && !words);
+    packet.additional_targets[0]=4;
+    assert(!osvgpu_encode_c997_mrt_draw(&packet,sizeof(packet),alloc,5,
+        push,OSVGPU_C997_DRAW_MAX_DWORDS,&words));
+    alloc[4].format=OSVGPU_ESCAPE_FORMAT_B8G8R8A8_UNORM;
+    packet.additional_targets[0]=4 | OSVGPU_DRAW_TARGET_SRGB;
     packet.draw.format=OSVGPU_DXGI_FORMAT_BGRA8_SRGB;
     assert(osvgpu_encode_c997_mrt_draw(&packet,sizeof(packet),alloc,5,
         push,OSVGPU_C997_DRAW_MAX_DWORDS,&words)==OSVGPU_DRAW_INVALID && !words);
@@ -585,6 +593,16 @@ int main(void)
     d.format=a[0].format=87;
     assert(osvgpu_encode_c997_target_state(&d,a,4,rt,39,&words)==0);
     assert(rt[9]==0xcf);
+    d.format=a[0].format=OSVGPU_DXGI_FORMAT_RGB10A2_UNORM;
+    assert(osvgpu_encode_c997_target_state(&d,a,4,rt,39,&words)==0);
+    assert(rt[9]==0xd1 && rt[10]==0x1000);
+    a[0].flags=OSVGPU_UMD_RESOURCE_TILED_MIPS | (1u<<OSVGPU_UMD_RESOURCE_MIP_SHIFT);
+    assert(osvgpu_encode_c997_target_state(&d,a,4,rt,39,&words)==0);
+    assert(rt[9]==0xd1 && rt[10]==0);
+    a[0].flags=0;
+    d.format=OSVGPU_DXGI_FORMAT_RGBA8_SRGB;
+    assert(osvgpu_encode_c997_target_state(&d,a,4,rt,39,&words)==OSVGPU_DRAW_INVALID);
+    d.format=OSVGPU_DXGI_FORMAT_RGB10A2_UNORM;
     d.target=4;rt[0]=0xdeadbeef;
     assert(osvgpu_encode_c997_target_state(&d,a,4,rt,39,&words)==-1);
     assert(words==0 && rt[0]==0xdeadbeef);

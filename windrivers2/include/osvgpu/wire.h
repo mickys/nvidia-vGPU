@@ -3496,6 +3496,10 @@ int osvgpu_encode_c997_program(uint64_t header_gpu_va, uint32_t stage,
     uint32_t gprs, uint32_t code_bytes, uint32_t *push, size_t capacity,
     size_t *written_dwords);
 
+int osvgpu_encode_c997_linear_color_clear(
+    uint64_t gpu_va, uint32_t pitch, uint32_t width, uint32_t height,
+    uint32_t format, const uint32_t rgba[4], uint32_t *push,
+    size_t capacity, size_t *written);
 int osvgpu_encode_c997_tiled_color_clear(
     uint64_t gpu_va, uint32_t pitch, uint32_t width, uint32_t height,
     uint32_t bytes, uint32_t format, const uint32_t rgba[4], uint32_t *push,

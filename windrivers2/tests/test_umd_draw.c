@@ -667,6 +667,7 @@ int main(void)
     device.magic=OSVGPU_UMD_DEVICE_HANDLE_MAGIC;device.context_created=TRUE;device.context=(HANDLE)1;
     const DXGI_FORMAT single_sample_formats[]={
         DXGI_FORMAT_R8G8B8A8_UNORM,DXGI_FORMAT_B8G8R8A8_UNORM,
+        DXGI_FORMAT_R10G10B10A2_UNORM,
         DXGI_FORMAT_D16_UNORM,DXGI_FORMAT_D24_UNORM_S8_UINT,
         DXGI_FORMAT_D32_FLOAT,DXGI_FORMAT_D32_FLOAT_S8X24_UINT
     };
@@ -810,6 +811,21 @@ int main(void)
     assert(osvgpu_calc_private_resource_size(h,&texture_args)==(SIZE_T)-1);
     texture_args.BindFlags=0;
     assert(osvgpu_calc_private_resource_size(h,&texture_args)==(SIZE_T)-1);
+    texture_args.Format=DXGI_FORMAT_R10G10B10A2_UNORM;
+    texture_args.BindFlags=D3D10_DDI_BIND_SHADER_RESOURCE | D3D10_DDI_BIND_RENDER_TARGET;
+    assert(osvgpu_calc_private_resource_size(h,&texture_args)==sizeof(osvgpu_umd_resource));
+    texture_args.BindFlags|=D3D10_DDI_BIND_PRESENT;
+    assert(osvgpu_calc_private_resource_size(h,&texture_args)==(SIZE_T)-1);
+    texture_args.BindFlags&=~D3D10_DDI_BIND_PRESENT;
+    texture_args.MiscFlags=D3D10_DDI_RESOURCE_AUTO_GEN_MIP_MAP;
+    assert(osvgpu_calc_private_resource_size(h,&texture_args)==(SIZE_T)-1);
+    texture_args.MiscFlags=0;
+    texture_args.Format=DXGI_FORMAT_R10G10B10A2_TYPELESS;
+    assert(osvgpu_calc_private_resource_size(h,&texture_args)==(SIZE_T)-1);
+    UINT format_support;
+    osvgpu_check_format_support(h,DXGI_FORMAT_R10G10B10A2_UNORM,&format_support);
+    assert(format_support==(D3D10_DDI_FORMAT_SUPPORT_SHADER_SAMPLE |
+        D3D10_DDI_FORMAT_SUPPORT_RENDERTARGET | D3D10_DDI_FORMAT_SUPPORT_BLENDABLE));
     osvgpu_umd_resource sampled={0};sampled.magic=OSVGPU_UMD_RESOURCE_HANDLE_MAGIC;
     sampled.device=&device;sampled.allocated=TRUE;
     sampled.format=sampled.desc.format=DXGI_FORMAT_R8G8B8A8_UNORM;
@@ -819,6 +835,11 @@ int main(void)
     srv_args.ResourceDimension=D3D10DDIRESOURCE_TEXTURE2D;
     srv_args.Format=DXGI_FORMAT_R8G8B8A8_UNORM;
     srv_args.Tex2D.MipLevels=1;srv_args.Tex2D.ArraySize=1;
+    srv_args.Format=sampled.format=sampled.desc.format=DXGI_FORMAT_R10G10B10A2_UNORM;
+    assert(osvgpu_calc_srv(h,&srv_args)==sizeof(osvgpu_umd_srv));
+    srv_args.Format=DXGI_FORMAT_R10G10B10A2_UINT;
+    assert(osvgpu_calc_srv(h,&srv_args)==(SIZE_T)-1);
+    srv_args.Format=sampled.format=sampled.desc.format=DXGI_FORMAT_R8G8B8A8_UNORM;
     osvgpu_umd_srv view_a={0},view_b={0};
     D3D10DDI_HSHADERRESOURCEVIEW view_ha={&view_a},view_hb={&view_b};
     D3D10DDI_HRTSHADERRESOURCEVIEW view_runtime={0};

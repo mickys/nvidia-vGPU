@@ -158,7 +158,7 @@ static HRESULT osvgpu_build_draw_internal(osvgpu_umd_device *device,UINT count,U
     target=depth_only?device->depth_view->resource:device->render_targets[0]->resource;
     if(!target || !target->allocated || target->device!=device ||
         (depth_only ? target->desc.flags!=OSVGPU_UMD_RESOURCE_DEPTH :
-         !OSVGPU_ESCAPE_FORMAT_IS_RGBA8(target->desc.format)))
+         !osvgpu_color32_storage(target->desc.format)))
         return OSVGPU_DRAW_REJECTION();
     const UINT target_mip = depth_only ? 0 : device->render_targets[0]->mip;
     const UINT width = max(1u,target->desc.width >> target_mip);
@@ -341,7 +341,7 @@ static HRESULT osvgpu_build_draw_internal(osvgpu_umd_device *device,UINT count,U
             const osvgpu_umd_rtv *view=device->render_targets[slot];
             osvgpu_umd_resource *color=view ? view->resource : NULL;
             if(!color || !color->allocated || color->device!=device || view->mip ||
-                !OSVGPU_ESCAPE_FORMAT_IS_RGBA8(color->desc.format) ||
+                !osvgpu_color32_storage(color->desc.format) ||
                 color->desc.width!=width || color->desc.height!=height ||
                 (color->desc.flags >> OSVGPU_UMD_RESOURCE_MIP_SHIFT)>1 ||
                 (command.depth_control && !color->desc.flags) ||
@@ -379,7 +379,9 @@ static HRESULT osvgpu_build_draw_internal(osvgpu_umd_device *device,UINT count,U
             status = osvgpu_get_tiled_render_backing(target, target_mip, &backing);
             if (FAILED(status)) return status;
         }
-        batch_backing = !mip_backing && device->batched_color_copy && target->usage == D3D10_DDI_USAGE_DEFAULT;
+        batch_backing = !mip_backing && device->batched_color_copy &&
+            OSVGPU_ESCAPE_FORMAT_IS_RGBA8(target->desc.format) &&
+            target->usage == D3D10_DDI_USAGE_DEFAULT;
         if (batch_backing) {
             if (references == OSVGPU_DRAW_MAX_ALLOCATIONS) return OSVGPU_DRAW_REJECTION();
             resources[references++] = target;

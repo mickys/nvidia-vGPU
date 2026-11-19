@@ -12,6 +12,7 @@
 #define OSVGPU_ESCAPE_PAGE_BYTES 4096u
 #define OSVGPU_ESCAPE_FORMAT_B8G8R8A8_UNORM 87u
 #define OSVGPU_ESCAPE_FORMAT_R8G8B8A8_UNORM 28u
+#define OSVGPU_DXGI_FORMAT_RGB10A2_UNORM 24u
 
 #define OSVGPU_DXGI_FORMAT_RGBA8_TYPELESS 27u
 #define OSVGPU_DXGI_FORMAT_RGBA8_SRGB 29u
@@ -41,6 +42,25 @@ static inline int osvgpu_rgba8_is_srgb(uint32_t format)
 #define OSVGPU_ESCAPE_FORMAT_IS_RGBA8(format) \
     ((format) == OSVGPU_ESCAPE_FORMAT_B8G8R8A8_UNORM || \
      (format) == OSVGPU_ESCAPE_FORMAT_R8G8B8A8_UNORM)
+
+static inline int osvgpu_color32_storage(uint32_t format)
+{
+    return OSVGPU_ESCAPE_FORMAT_IS_RGBA8(format) ||
+        format == OSVGPU_DXGI_FORMAT_RGB10A2_UNORM;
+}
+
+/* NV9097/NVC997 SET_COLOR_TARGET_FORMAT. Callers validate the view first. */
+static inline uint32_t osvgpu_color_target_format(uint32_t format)
+{
+    switch (format) {
+    case OSVGPU_DXGI_FORMAT_RGB10A2_UNORM: return 0xd1u; /* A2B10G10R10 */
+    case OSVGPU_ESCAPE_FORMAT_R8G8B8A8_UNORM: return 0xd5u;
+    case OSVGPU_DXGI_FORMAT_RGBA8_SRGB: return 0xd6u;
+    case OSVGPU_ESCAPE_FORMAT_B8G8R8A8_UNORM: return 0xcfu;
+    case OSVGPU_DXGI_FORMAT_BGRA8_SRGB: return 0xd0u;
+    default: return 0;
+    }
+}
 
 typedef struct osvgpu_escape_packet {
     uint32_t magic;

@@ -51,7 +51,7 @@ static BOOL osvgpu_copy_view_make(const osvgpu_umd_resource *r,UINT sub,
     memset(v,0,sizeof(*v));
     v->bytes=r->desc.allocation_bytes;v->mip=sub;
     if(r->desc.flags & OSVGPU_UMD_RESOURCE_TILED_MIPS) {
-        if(!OSVGPU_ESCAPE_FORMAT_IS_RGBA8(r->desc.format) ||
+        if(!osvgpu_color32_storage(r->desc.format) ||
             osvgpu_mip_layout_from_resource(r->desc.width,r->desc.height,
                 r->desc.pitch,v->bytes,r->desc.flags,&v->layout) ||
             sub>=v->layout.count)return FALSE;
@@ -64,7 +64,7 @@ static BOOL osvgpu_copy_view_make(const osvgpu_umd_resource *r,UINT sub,
         if(r->desc.height!=1 || r->desc.format)return FALSE;
         v->bpp=1;
     } else {
-        if(r->desc.flags || !OSVGPU_ESCAPE_FORMAT_IS_RGBA8(r->desc.format))return FALSE;
+        if(r->desc.flags || !osvgpu_color32_storage(r->desc.format))return FALSE;
         v->bpp=4;
     }
     v->width=r->desc.width;v->height=r->desc.height;v->pitch=r->desc.pitch;

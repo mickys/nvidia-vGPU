@@ -1695,6 +1695,8 @@ static int osvgpu_encode_nv9097_clear_format(
         (!tiled_bytes && (pitch_bytes & 127u) != 0) || width == 0 || height == 0 ||
         width > pitch_bytes / 4u || width > 0xffffu || height > 0xffffu)
         return OSVGPU_ERR_RANGE;
+    if (push_dwords < 2u)
+        return OSVGPU_ERR_RANGE;
     rect[0] = width << 16;
     rect[1] = height << 16;
     push[0] = 0x20010000u;
@@ -1714,6 +1716,8 @@ static int osvgpu_encode_nv9097_clear_format(
         0x0114u, mme_load, OSVGPU_NV9097_CLEAR_MME_DWORDS + 1u);
     if (status != OSVGPU_OK)
         return status;
+    if (push_dwords - cursor < 2u)
+        return OSVGPU_ERR_RANGE;
     push[cursor++] = mme_fifo_config;
     push[cursor++] = mme_view_mask;
     EMIT(0x0800u, target_address, 2u);
@@ -1770,6 +1774,18 @@ int osvgpu_encode_nv9097_clear_r8g8b8a8(
         width, height, 0xd5u, 0, rgba, push, push_dwords, written_dwords);
 }
 
+int osvgpu_encode_c997_linear_color_clear(
+    uint64_t gpu_va, uint32_t pitch, uint32_t width, uint32_t height,
+    uint32_t format, const uint32_t rgba[4], uint32_t *push,
+    size_t capacity, size_t *written)
+{
+    if (written) *written = 0;
+    if (!gpu_va || !osvgpu_color32_storage(format))
+        return OSVGPU_ERR_RANGE;
+    return osvgpu_encode_nv9097_clear_format(gpu_va, pitch, width, height,
+        osvgpu_color_target_format(format), 0, rgba, push, capacity, written);
+}
+
 int osvgpu_encode_c997_tiled_color_clear(
     uint64_t gpu_va, uint32_t pitch, uint32_t width, uint32_t height,
     uint32_t bytes, uint32_t format, const uint32_t rgba[4], uint32_t *push,
@@ -1777,14 +1793,14 @@ int osvgpu_encode_c997_tiled_color_clear(
 {
     struct osvgpu_mip_layout layout;
     if (written) *written = 0;
-    if (!gpu_va || (gpu_va & 511u) || !OSVGPU_ESCAPE_FORMAT_IS_RGBA8(format) ||
+    if (!gpu_va || (gpu_va & 511u) || !osvgpu_color32_storage(format) ||
         osvgpu_mip_layout_make(width, height, 1, &layout) ||
         layout.levels[0].row_bytes != pitch || bytes < layout.bytes ||
         bytes > OSVGPU_RESOURCE_MAX_BYTES || gpu_va >= OSVGPU_GPFIFO_GPU_VA_LIMIT ||
         bytes > OSVGPU_GPFIFO_GPU_VA_LIMIT - gpu_va)
         return OSVGPU_ERR_RANGE;
     return osvgpu_encode_nv9097_clear_format(gpu_va, pitch, width, height,
-        format == OSVGPU_ESCAPE_FORMAT_B8G8R8A8_UNORM ? 0xcfu : 0xd5u,
+        osvgpu_color_target_format(format),
         layout.bytes, rgba, push, capacity, written);
 }
 

@@ -63,6 +63,15 @@ static void test_resource_copies(void)
     memset(copy_src,0x42,sizeof(copy_src));
     for(unsigned row=0;row<3;row++)for(unsigned col=0;col<16;col++)
         assert(copy_dst[row*40+col]==row*32+col);
+    src.desc.format=dst.desc.format=DXGI_FORMAT_R10G10B10A2_UNORM;
+    copy_reset();
+    const uint32_t packed=0x6ff20100u;
+    memcpy(copy_src+32+4,&packed,sizeof(packed));
+    region(h,dh,0,2,0,0,sh,0,&box);
+    assert(d.last_error==S_OK && copy_locks==2 && copy_unlocks==1);
+    assert(!memcmp(copy_dst+8,&packed,sizeof(packed)));
+    assert(copy_dst[7]==0xa5 && copy_dst[16]==0xa5);
+    src.desc.format=dst.desc.format=DXGI_FORMAT_B8G8R8A8_UNORM;
     BYTE command[4];D3DDDI_ALLOCATIONLIST refs[1];
     d.context_created=TRUE;d.context=(HANDLE)1;d.command_buffer=command;d.command_buffer_size=4;
     d.allocation_list=refs;d.allocation_list_size=1;d.pending_allocations=1;d.pending_command_bytes=4;

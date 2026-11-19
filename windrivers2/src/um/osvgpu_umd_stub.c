@@ -250,10 +250,10 @@ struct osvgpu_umd_dsv {
     osvgpu_umd_dsv *next;
 };
 
-static BOOL osvgpu_rgba8_view_compatible(const osvgpu_umd_resource *resource,
+static BOOL osvgpu_color_view_compatible(const osvgpu_umd_resource *resource,
     UINT format, BOOL rtv)
 {
-    if ((!OSVGPU_ESCAPE_FORMAT_IS_RGBA8(format) && !osvgpu_rgba8_is_srgb(format)) ||
+    if (!osvgpu_color_target_format(format) ||
         osvgpu_rgba8_storage_format(format) != resource->desc.format)
         return FALSE;
     return resource->format == format ||
@@ -901,7 +901,10 @@ static HRESULT APIENTRY osvgpu_dxgi_blt(DXGI_DDI_ARG_BLT *args)
         (source = osvgpu_dxgi_resource(args->hSrcResource, device)) == NULL ||
         (destination = osvgpu_dxgi_resource(args->hDstResource, device)) == NULL)
         return E_INVALIDARG;
-    if (source == destination || source->mapped || destination->mapped ||
+    /* This path treats pixels as linear RGBA8/BGRA8 and can swap byte channels. */
+    if (source->desc.format == OSVGPU_DXGI_FORMAT_RGB10A2_UNORM ||
+        destination->desc.format == OSVGPU_DXGI_FORMAT_RGB10A2_UNORM ||
+        source == destination || source->mapped || destination->mapped ||
         args->SrcSubresource != 0 || args->DstSubresource != 0 ||
         args->Rotate != DXGI_DDI_MODE_ROTATION_IDENTITY ||
         (args->Flags.Value & ~0x0eu) != 0 ||
@@ -1605,7 +1608,7 @@ static SIZE_T APIENTRY osvgpu_calc_private_resource_size(
             return (SIZE_T)-1;
         return sizeof(osvgpu_umd_resource);
     }
-    if (!OSVGPU_ESCAPE_FORMAT_IS_RGBA8(osvgpu_rgba8_storage_format(args->Format))) {
+    if (!osvgpu_color32_storage(osvgpu_rgba8_storage_format(args->Format))) {
 #if OSVGPU_DDI_TRACE
         osvgpu_trace_ddi("ResourceCalc rejected format\r\n",
                          sizeof("ResourceCalc rejected format\r\n") - 1);
@@ -1621,6 +1624,8 @@ static SIZE_T APIENTRY osvgpu_calc_private_resource_size(
 #endif
         return (SIZE_T)-1;
     }
+    if (args->Format == DXGI_FORMAT_R10G10B10A2_UNORM && args->MiscFlags)
+        return (SIZE_T)-1;
     const BOOL auto_mips = args->Usage == D3D10_DDI_USAGE_DEFAULT &&
         args->BindFlags == (D3D10_DDI_BIND_SHADER_RESOURCE | D3D10_DDI_BIND_RENDER_TARGET) &&
         args->MiscFlags == D3D10_DDI_RESOURCE_AUTO_GEN_MIP_MAP;
@@ -2051,13 +2056,13 @@ static SIZE_T APIENTRY osvgpu_calc_private_rtv_size(
     resource = osvgpu_resource_from_handle(args->hDrvResource);
     if (resource == NULL || resource->device != device ||
         !resource->allocated || resource->usage != D3D10_DDI_USAGE_DEFAULT ||
-        !OSVGPU_ESCAPE_FORMAT_IS_RGBA8(resource->desc.format) ||
+        !osvgpu_color32_storage(resource->desc.format) ||
         (resource->bind_flags & D3D10_DDI_BIND_RENDER_TARGET) == 0)
         return (SIZE_T)-1;
     const UINT levels = max(1u, resource->desc.flags >> OSVGPU_UMD_RESOURCE_MIP_SHIFT);
     if (args->ResourceDimension != D3D10DDIRESOURCE_TEXTURE2D ||
         args->Tex2D.MipSlice >= levels || args->Tex2D.FirstArraySlice ||
-        args->Tex2D.ArraySize != 1 || !osvgpu_rgba8_view_compatible(resource, args->Format, TRUE))
+        args->Tex2D.ArraySize != 1 || !osvgpu_color_view_compatible(resource, args->Format, TRUE))
         return (SIZE_T)-1;
     return sizeof(osvgpu_umd_rtv);
 }
@@ -2273,8 +2278,7 @@ static void APIENTRY osvgpu_update_buffer(D3D10DDI_HDEVICE device_handle,
     } else {
         bytes_per_pixel = 4;
         if (resource->desc.flags != 0 ||
-            (resource->desc.format != DXGI_FORMAT_R8G8B8A8_UNORM &&
-             resource->desc.format != DXGI_FORMAT_B8G8R8A8_UNORM)) goto failed;
+            !osvgpu_color32_storage(resource->desc.format)) goto failed;
     }
     if (box != NULL && (box->left < 0 || box->right < 0 ||
         box->top < 0 || box->bottom < 0 || box->front != 0 || box->back != 1))
@@ -2431,7 +2435,7 @@ static void APIENTRY osvgpu_check_format_support(
         return;
     *support = 0;
     if (osvgpu_device_from_handle(device_handle) != NULL &&
-        (OSVGPU_ESCAPE_FORMAT_IS_RGBA8(format) || osvgpu_rgba8_is_srgb(format)))
+        osvgpu_color_target_format(format))
         *support = D3D10_DDI_FORMAT_SUPPORT_SHADER_SAMPLE |
                    D3D10_DDI_FORMAT_SUPPORT_RENDERTARGET |
                    D3D10_DDI_FORMAT_SUPPORT_BLENDABLE;
@@ -2443,7 +2447,7 @@ static void APIENTRY osvgpu_check_multisample(
 {
     if (quality_levels != NULL)
         *quality_levels = osvgpu_device_from_handle(device_handle) != NULL &&
-            (OSVGPU_ESCAPE_FORMAT_IS_RGBA8(osvgpu_rgba8_storage_format(format)) ||
+            (osvgpu_color32_storage(osvgpu_rgba8_storage_format(format)) ||
              osvgpu_depth_sample_bytes(format) != 0) && sample_count == 1 ? 1 : 0;
 }
 

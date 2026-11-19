@@ -1,3 +1,4 @@
+#include "osvgpu/escape.h"
 #include "osvgpu/wire.h"
 
 #include <stdio.h>
@@ -8116,6 +8117,33 @@ static void test_nv9097_clear_encoder(void)
     expect_u32("nv9097 RGBA surface format", push[61], 0xd5u);
 }
 
+static void test_rgb10a2_clear_encoder(void)
+{
+    uint32_t push[OSVGPU_NV9097_CLEAR_DWORDS];
+    const uint32_t rgba[4] = {0x3e800000u, 0x3e000000u, 0x3f400000u, 0x3ec00000u};
+    const uint32_t format = OSVGPU_DXGI_FORMAT_RGB10A2_UNORM;
+    const size_t capacity = OSVGPU_NV9097_CLEAR_DWORDS;
+    size_t written;
+
+    expect_int("RGB10A2 linear clear", osvgpu_encode_c997_linear_color_clear(
+        0x1000, 128, 32, 16, format, rgba, push, capacity, &written), OSVGPU_OK);
+    expect_u32("RGB10A2 linear format", push[61], 0xd1u);
+    expect_u32("RGB10A2 pitch layout", push[62], 0x1000u);
+    for (unsigned i = 0; i < 4; ++i)
+        expect_u32("RGB10A2 float clear component", push[94 + i], rgba[i]);
+
+    expect_int("RGB10A2 block-linear clear", osvgpu_encode_c997_tiled_color_clear(
+        0x1000, 128, 32, 16, 4096, format, rgba, push, capacity, &written), OSVGPU_OK);
+    expect_u32("RGB10A2 block-linear format", push[61], 0xd1u);
+    expect_u32("RGB10A2 block-linear layout", push[62], 0u);
+    expect_u32("RGB10A2 block-linear width", push[58], 32u);
+    expect_int("RGB10A2 short MME configuration", osvgpu_encode_c997_linear_color_clear(
+        0x1000, 128, 32, 16, format, rgba, push, 52, &written), OSVGPU_ERR_RANGE);
+    expect_u32("RGB10A2 rejected word count", (uint32_t)written, 0u);
+    expect_int("RGB10A2 typeless clear rejected", osvgpu_encode_c997_linear_color_clear(
+        0x1000, 128, 32, 16, 23u, rgba, push, capacity, &written), OSVGPU_ERR_RANGE);
+}
+
 static void test_nv9097_report_semaphore(void)
 {
     uint32_t push[OSVGPU_NV9097_REPORT_DWORDS];
@@ -8728,6 +8756,7 @@ int main(void)
     test_gpfifo_entry();
     test_gpfifo_ring_reserve();
     test_nv9097_clear_encoder();
+    test_rgb10a2_clear_encoder();
     test_nv9097_report_semaphore();
     test_nv9097_class_probe();
     test_nv9097_mme_load_probe();

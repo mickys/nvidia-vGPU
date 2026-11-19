@@ -113,10 +113,35 @@ static void srgb_views(void)
     assert((encoded[4] & (1u << 22)) && encoded[7] == 0x11);
 }
 
+static void rgb10a2_views(void)
+{
+    struct osvgpu_draw_allocation a = {
+        .gpu_va = 0x100000, .bytes = 4096, .width = 32, .height = 16, .pitch = 128,
+        .format = OSVGPU_DXGI_FORMAT_RGB10A2_UNORM,
+    };
+    uint32_t tic[8];
+    const uint32_t components = 9u | (2u << 7) | (2u << 10) | (2u << 13) |
+        (2u << 16) | (2u << 19) | (3u << 22) | (4u << 25) | (5u << 28);
+
+    assert(!osvgpu_texture_header(&a, tic));
+    assert(tic[0] == components && tic[2] == (2u << 21));
+    assert(tic[3] == 4 && !(tic[4] & (1u << 22)));
+    a.flags = OSVGPU_UMD_RESOURCE_TILED_MIPS | (2u << OSVGPU_UMD_RESOURCE_MIP_SHIFT);
+    struct osvgpu_buffer_view view = {0, 1, 1};
+    assert(!osvgpu_resource_view_header(&a, &view, tic));
+    assert(tic[0] == components && tic[2] == (3u << 21));
+    assert(tic[7] == 0x11 && !(tic[4] & (1u << 22)));
+    view.format = OSVGPU_DXGI_FORMAT_RGBA8_SRGB;
+    assert(osvgpu_resource_view_header(&a, &view, tic) == -1);
+    a.format = 25; /* R10G10B10A2_UINT */
+    rejected(a);
+}
+
 int main(void)
 {
  mip_views();
  srgb_views();
+ rgb10a2_views();
  buffer_views();buffer_view_transport();
  struct osvgpu_draw_allocation a={.gpu_va=UINT64_C(0x1234567800),.bytes=8192,
  .width=64,.height=32,.pitch=256,.format=28},bad;
