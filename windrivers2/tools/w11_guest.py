@@ -2,6 +2,7 @@
 r"""QGA helper for the windrivers Windows pool guests on host `edi`.
 
 Subcommands:
+  identity <domain> <domain-uuid> <mdev-uuid>  verify live attachment and print disk chain
   push <domain> <local-dir>              copy every file in local-dir to C:\ProgramData\osvgpu
   pull <domain> <remote-file> <local-file> copy one file from the guest via QGA
   install <domain>                       run osvgpu-install-wddm.exe against the pushed INF
@@ -26,6 +27,7 @@ import shlex
 import subprocess
 import sys
 import time
+import xml.etree.ElementTree as ET
 
 from check_wddm_media import check_media
 
@@ -35,21 +37,23 @@ TRACE_KEY = r"HKLM\SYSTEM\CurrentControlSet\Services\osvgpu-wddm\Parameters"
 VGPU_INSTANCE_PREFIX = "PCI\\VEN_10DE&DEV_26B1&SUBSYS_170E10DE&"
 
 
-def qga(domain, name, args, timeout=45):
-    payload = json.dumps({"execute": name, "arguments": args})
-    remote_command = shlex.join([
-        "timeout", str(timeout), "virsh", "qemu-agent-command",
-        "--domain", domain, "--timeout", str(max(1, timeout - 5)),
-        "--cmd", payload,
-    ])
+def virsh(args, timeout=45):
+    remote_command = shlex.join(["timeout", str(timeout), "virsh", *args])
     cmd = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", HOST, remote_command]
     proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout + 20)
     if proc.returncode != 0:
-        raise RuntimeError(f"virsh/qga transport failed: {proc.stderr.strip()[:400]}")
+        raise RuntimeError(f"virsh {args[0]} failed: {proc.stderr.strip()[:400]}")
+    return proc.stdout
+
+
+def qga(domain, name, args, timeout=45):
+    payload = json.dumps({"execute": name, "arguments": args})
+    reply = virsh(["qemu-agent-command", "--domain", domain,
+                   "--timeout", str(max(1, timeout - 5)), "--cmd", payload], timeout)
     try:
-        resp = json.loads(proc.stdout)
+        resp = json.loads(reply)
     except json.JSONDecodeError:
-        raise RuntimeError(f"non-JSON QGA reply: {proc.stdout[:400]}")
+        raise RuntimeError(f"non-JSON QGA reply: {reply[:400]}")
     if "error" in resp:
         raise RuntimeError(f"QGA error: {resp['error']}")
     return resp.get("return", {})
@@ -218,12 +222,36 @@ def cmd_pull(domain, remote_path, local_path):
     print(f"pulled {remote_path} ({pull_file(domain, remote_path, local_path)} bytes) to {local_path}")
 
 
+def cmd_identity(domain, expected_uuid, expected_mdev):
+    root = ET.fromstring(virsh(["dumpxml", "--domain", domain]))
+    uuid = root.findtext("uuid", default="")
+    if not root.get("id") or uuid.lower() != expected_uuid.lower():
+        raise RuntimeError(f"expected active domain {expected_uuid}, got {uuid} id={root.get('id')}")
+    addresses = root.findall("./devices/hostdev[@type='mdev']/source/address")
+    mdevs = [entry.get("uuid", "").lower() for entry in addresses]
+    if mdevs != [expected_mdev.lower()]:
+        raise RuntimeError(f"expected one mdev {expected_mdev}, got {mdevs}")
+    disks = {}
+    for disk in root.findall("./devices/disk[@device='disk']"):
+        chain = []
+        level = disk
+        while level is not None:
+            source = level.find("source")
+            if source is not None:
+                chain.append(source.attrib)
+            level = level.find("backingStore")
+        disks[disk.find("target").get("dev")] = chain
+    print(json.dumps({"domain": root.findtext("name"), "uuid": uuid, "mdev": mdevs[0],
+                      "disks": disks, "nvram": root.findtext("./os/nvram")}, indent=2))
+
+
 def main():
     if len(sys.argv) < 3:
         print(__doc__)
         sys.exit(2)
     cmd, domain = sys.argv[1], sys.argv[2]
-    status = {"push": lambda: cmd_push(domain, sys.argv[3]),
+    status = {"identity": lambda: cmd_identity(domain, sys.argv[3], sys.argv[4]),
+     "push": lambda: cmd_push(domain, sys.argv[3]),
      "install": lambda: cmd_install(domain),
      "device-id": lambda: cmd_device_id(domain),
      "restart-device": lambda: cmd_restart_device(domain),
