@@ -5901,7 +5901,7 @@ static NTSTATUS APIENTRY osvgpu_wddm_render_clear_only(
     BOOLEAN tiled = !depth && allocation->desc.flags ==
         (OSVGPU_UMD_RESOURCE_TILED_MIPS | (1u << OSVGPU_UMD_RESOURCE_MIP_SHIFT));
     if (!depth && !tiled &&
-        (allocation->desc.flags || !OSVGPU_ESCAPE_FORMAT_IS_RGBA8(command.format)))
+        (allocation->desc.flags || texel_bytes != sizeof(ULONG)))
         return STATUS_INVALID_PARAMETER;
 
     if ((depth ? osvgpu_encode_c997_depth_clear(allocation->gpu_virtual_address,
