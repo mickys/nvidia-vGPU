@@ -33,18 +33,23 @@ def required_files(inf):
     return required
 
 
+def check_media(inf):
+    files = required_files(inf)
+    missing = sorted(name for name in files if not (inf.parent / name).is_file())
+    if missing:
+        raise ValueError(f"missing package files: {', '.join(missing)}")
+    return len(files)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("inf", type=Path)
     args = parser.parse_args()
     try:
-        files = required_files(args.inf)
-        missing = sorted(name for name in files if not (args.inf.parent / name).is_file())
-        if missing:
-            raise ValueError(f"missing package files: {', '.join(missing)}")
+        count = check_media(args.inf)
     except (OSError, ValueError) as error:
         parser.exit(1, f"{args.inf}: {error}\n")
-    print(f"Verified presence of {len(files)} INF and catalog files")
+    print(f"Verified presence of {count} INF and catalog files")
 
 
 if __name__ == "__main__":

@@ -21,10 +21,13 @@ timeout; all JSON is built with json.dumps (never hand-escaped).
 """
 import base64
 import json
+from pathlib import Path
 import shlex
 import subprocess
 import sys
 import time
+
+from check_wddm_media import check_media
 
 HOST = "edi"
 REMOTE_DIR = r"C:\ProgramData\osvgpu"
@@ -113,18 +116,24 @@ def pull_file(domain, remote_path, local_path):
 
 
 def cmd_push(domain, local_dir):
+    directory = Path(local_dir)
+    files = sorted(path for path in directory.iterdir() if path.is_file())
+    inf = directory / "osvgpu-wddm.inf"
+    if inf.is_file():
+        try:
+            check_media(inf)
+        except (OSError, ValueError) as error:
+            raise RuntimeError(f"{inf}: {error}") from error
+
     rc, _, err = guest_exec(domain,
                "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe",
                ["-NoProfile", "-NonInteractive", "-Command",
                 f"New-Item -ItemType Directory -Force -Path '{REMOTE_DIR}' | Out-Null"])
     if rc != 0:
         raise RuntimeError(f"guest staging directory creation failed rc={rc}: {err}")
-    import os
-    for name in sorted(os.listdir(local_dir)):
-        path = os.path.join(local_dir, name)
-        if os.path.isfile(path):
-            n = push_file(domain, path, REMOTE_DIR + "\\" + name)
-            print(f"pushed {name} ({n} bytes)")
+    for path in files:
+        n = push_file(domain, path, REMOTE_DIR + "\\" + path.name)
+        print(f"pushed {path.name} ({n} bytes)")
 
 
 def cmd_install(domain):
