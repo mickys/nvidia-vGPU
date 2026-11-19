@@ -102,7 +102,7 @@ static bool capture(HWND window, int size, const frame &test, const char *path)
         header.bfOffBits = sizeof(header) + sizeof(info.bmiHeader);
         const size_t bytes = static_cast<size_t>(width) * height * 4;
         header.bfSize = header.bfOffBits + bytes;
-        if (FILE *file = captured ? fopen(path, "wb") : nullptr) {
+        if (FILE *file = captured && path ? fopen(path, "wb") : nullptr) {
             saved = fwrite(&header, sizeof(header), 1, file) == 1 &&
                 fwrite(&info.bmiHeader, sizeof(info.bmiHeader), 1, file) == 1 &&
                 fwrite(bits, bytes, 1, file) == 1;
@@ -110,7 +110,7 @@ static bool capture(HWND window, int size, const frame &test, const char *path)
         }
         printf("Desktop=%dx%d%+d%+d Expected=%d,%d,%d Saved=%u Match=%u OwnsSamples=%u File=%s\n",
             width, height, left, top, test.expected[0], test.expected[1], test.expected[2],
-            saved, matches && owns_samples, owns_samples, path);
+            saved, captured && matches && owns_samples, owns_samples, path ? path : "(none)");
         if (!captured) fprintf(stderr, "Desktop capture failed\n");
         else if (!owns_samples) fprintf(stderr, "Probe window does not own all sample points\n");
         if (captured && owns_samples) {
@@ -139,7 +139,7 @@ static bool capture(HWND window, int size, const frame &test, const char *path)
     if (bitmap) DeleteObject(bitmap);
     if (memory) DeleteDC(memory);
     ReleaseDC(nullptr, screen);
-    return captured && saved && matches && owns_samples;
+    return captured && (!path || saved) && matches && owns_samples;
 }
 
 // Optional diagnostic. Mapping waits for the copy, so keep this out of
@@ -193,7 +193,7 @@ static bool wait_for_trace(const char *gate)
 }
 
 static bool run(HWND window, int size, bool warp, bool bgra, bool srgb, const char *mode, const char *prefix,
-    bool readback, bool flush, UINT sync_interval, const char *gate)
+    bool readback, bool flush, UINT sync_interval, const char *gate, unsigned frame_count)
 {
     ComPtr<IDXGIFactory2> factory;
     CHECK(CreateDXGIFactory1(IID_PPV_ARGS(&factory)));
@@ -310,10 +310,11 @@ static bool run(HWND window, int size, bool warp, bool bgra, bool srgb, const ch
     if (!discard && !blit_sequential)
         check("Query IDXGISwapChain3", chain.As(&indexed_chain));
     const auto &frames = srgb ? srgb_frames : unorm_frames;
-    for (unsigned i = 0; i < sizeof(frames) / sizeof(frames[0]); ++i) {
-        context->ClearRenderTargetView(rtv.Get(), frames[i].linear);
+    for (unsigned i = 0; i < frame_count; ++i) {
+        const frame &expected = frames[i % (sizeof(frames) / sizeof(frames[0]))];
+        context->ClearRenderTargetView(rtv.Get(), expected.linear);
         if (flush) context->Flush();
-        if (readback) passed &= read_back(context.Get(), buffer.Get(), staging.Get(), size, frames[i], bgra, !srgb);
+        if (readback) passed &= read_back(context.Get(), buffer.Get(), staging.Get(), size, expected, bgra, !srgb);
         if (i == 0 && gate && !wait_for_trace(gate)) return false;
         if (indexed_chain)
             printf("Frame=%u BackBufferIndexBeforePresent=%u\n",
@@ -328,10 +329,17 @@ static bool run(HWND window, int size, bool warp, bool bgra, bool srgb, const ch
         pump_messages();
         CHECK(DwmFlush());
         char path[MAX_PATH];
-        const int written = snprintf(path, sizeof(path), "%s-%u.bmp", prefix, i + 1);
-        if (written < 0 || static_cast<size_t>(written) >= sizeof(path)) return false;
-        passed &= capture(window, size, frames[i], path);
+        if (i < 2) {
+            const int written = snprintf(path, sizeof(path), "%s-%u.bmp", prefix, i + 1);
+            if (written < 0 || static_cast<size_t>(written) >= sizeof(path)) return false;
+        }
+        passed &= capture(window, size, expected, i < 2 ? path : nullptr);
+        if (frame_count > 2 && !passed) {
+            fprintf(stderr, "Soak failed at frame %u of %u\n", i + 1, frame_count);
+            return false;
+        }
     }
+    printf("FramesChecked=%u\n", frame_count);
     return passed;
 }
 
@@ -357,6 +365,17 @@ int main(int argc, char **argv)
 {
     setvbuf(stdout, nullptr, _IONBF, 0);
     int size = default_size;
+    unsigned frame_count = 2;
+    if (argc >= 3 && !strcmp(argv[argc - 2], "--frames")) {
+        char *end = nullptr;
+        const long value = strtol(argv[argc - 1], &end, 10);
+        if (*end || value < 2 || value > 600) {
+            fprintf(stderr, "--frames requires a count from 2 to 600\n");
+            return 2;
+        }
+        frame_count = static_cast<unsigned>(value);
+        argc -= 2;
+    }
     if (argc >= 3 && !strcmp(argv[argc - 2], "--size")) {
         char *end = nullptr;
         const long value = strtol(argv[argc - 1], &end, 10);
@@ -380,7 +399,8 @@ int main(int argc, char **argv)
         (argc >= 7 && !readback && !flush && !immediate) || (argc == 8 && !readback)) {
         fprintf(stderr, "Usage: %s <hardware|warp> <bgra8|rgba8|bgra8-unorm|rgba8-unorm> "
             "<hwnd|composition|hwnd-discard|hwnd-blit-sequential|hwnd-flip-discard> <capture-prefix> "
-            "[display-device [immediate|flush|readback [trace-gate]]] [--size pixels]\n", argv[0]);
+            "[display-device [immediate|flush|readback [trace-gate]]] [--size pixels] [--frames count]\n",
+            argv[0]);
         return 2;
     }
 
@@ -418,7 +438,7 @@ int main(int argc, char **argv)
     const bool srgb = !strcmp(argv[2], "bgra8") || !strcmp(argv[2], "rgba8");
     printf("ClientSize=%dx%d\n", size, size);
     const bool ok = run(window, size, !strcmp(argv[1], "warp"), bgra, srgb,
-        argv[3], argv[4], readback, flush, sync_interval, argc == 8 ? argv[7] : nullptr);
+        argv[3], argv[4], readback, flush, sync_interval, argc == 8 ? argv[7] : nullptr, frame_count);
     DestroyWindow(window);
     return ok ? 0 : 1;
 }
