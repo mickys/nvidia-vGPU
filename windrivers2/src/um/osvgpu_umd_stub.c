@@ -735,46 +735,6 @@ static osvgpu_umd_resource *osvgpu_dxgi_resource(DXGI_DDI_HRESOURCE handle,
         resource : NULL;
 }
 
-#if OSVGPU_DDI_TRACE
-/* Read-only runtime mappings validate data after the scheduler's GPU fence.
- * The original process VA is deliberately unused, including for shared opens. */
-static void osvgpu_trace_present_pixels(osvgpu_umd_resource *resource, BOOL destination)
-{
-    osvgpu_umd_device *device;
-    D3DDDICB_LOCK lock = {0};
-    D3DDDICB_UNLOCK unlock = {0};
-    HRESULT status;
-    UINT center;
-    if (resource == NULL || resource->mapped || !resource->allocated)
-        return;
-    device = resource->device;
-    osvgpu_trace_status(destination ? "Present destination width" : "Present source width",
-                        (HRESULT)resource->desc.width);
-    osvgpu_trace_status(destination ? "Present destination height" : "Present source height",
-                        (HRESULT)resource->desc.height);
-    osvgpu_trace_status(destination ? "Present destination format" : "Present source format",
-                        (HRESULT)resource->desc.format);
-    lock.hAllocation = resource->allocation;
-    lock.Flags.LockEntire = TRUE;
-    lock.Flags.ReadOnly = TRUE;
-    status = device->callbacks->pfnLockCb(device->runtime_device.handle, &lock);
-    osvgpu_trace_status(destination ? "Present destination read LockCb" : "Present source read LockCb", status);
-    if (FAILED(status))
-        return;
-    if (lock.pData != NULL) {
-        memcpy(&center, (const BYTE *)lock.pData +
-            (SIZE_T)(resource->desc.height / 2) * resource->desc.pitch +
-            (SIZE_T)(resource->desc.width / 2) * sizeof(UINT), sizeof(center));
-        osvgpu_trace_status(destination ? "Present destination center pixel" : "Present source center pixel",
-                            (HRESULT)center);
-    }
-    unlock.NumAllocations = 1;
-    unlock.phAllocations = &lock.hAllocation;
-    status = device->callbacks->pfnUnlockCb(device->runtime_device.handle, &unlock);
-    osvgpu_trace_status(destination ? "Present destination read UnlockCb" : "Present source read UnlockCb", status);
-}
-#endif
-
 /* Order Present's read after the last scheduler-tracked copy write.
  * The runtime lock waits for the allocation fence. No mapping is read. */
 static HRESULT osvgpu_wait_present_copy(osvgpu_umd_resource *resource)
@@ -875,10 +835,6 @@ static HRESULT APIENTRY osvgpu_dxgi_present(DXGI_DDI_ARG_PRESENT *args)
     status = device->present_callback(device->runtime_device.handle, &present);
 #if OSVGPU_DDI_TRACE
     osvgpu_trace_status("DXGI PresentCb", status);
-    if (SUCCEEDED(status)) {
-        osvgpu_trace_present_pixels(source, FALSE);
-        osvgpu_trace_present_pixels(destination, TRUE);
-    }
 #endif
     device->last_error = status;
     return status;
