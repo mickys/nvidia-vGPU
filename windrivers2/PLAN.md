@@ -43,11 +43,22 @@ frames on that console. A matched Tutorial07 retest needs the window's
 output ownership and unobscured client area recorded alongside its Present
 results to isolate the occluded path.
 
+The Tutorial07 resize changed the client area to 694×481. The sample has
+no `ResizeBuffers` handler, so this run exercises window resizing only.
+The .344 NVIDIA mixed-MRT regression passed 32 frames with 131,072 exact
+texel comparisons. Sampled queue depth was zero, high-water was two,
+and successful completions rose from 1,961 to 8,146 with no recorded
+completion timeout, submit rejection, or queued-start fault.
+
 Evidence is in `/mnt/data/g02-344/evidence/`, including
 `nvidia2-pipe-fixed.log`, `warp2-pipe-fixed.log`,
 `direct-pipe-fixed.log`, and the contact sheets. `SOURCE-REVISION`
-identifies the .344 bundle as `d853766`. These runs did not exercise
-the corrected .345 submission behavior.
+identifies the .344 bundle as `d853766`. The loaded SYS, UMD, and shader
+compiler hashes matched the package. Host and guest checks verified
+rollback to the original diagnostic child and .325 at Code 0, with the
+unsuffixed domain powered off. Corrected .345 submission still needs
+native qualification. The collected archive is
+`/mnt/data/g02-344-evidence.tar.gz`.
 
 ### Native FP16 qualification
 
