@@ -2,6 +2,7 @@
 #include <windows.h>
 #include <GL/gl.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 enum { width = 32, height = 16 };
@@ -93,32 +94,36 @@ static BOOL check_pixels(BOOL generic)
     return TRUE;
 }
 
-static BOOL check_draw_and_swap(HWND wnd, HDC dc)
+static void draw_frame(const GLubyte color[4])
 {
-    const GLubyte green[4] = {0, 255, 0, 255}, black[4] = {0, 0, 0, 255};
-    GLubyte pixels[height][width][4];
     glClearColor(0, 0, 0, 1);
     glClear(GL_COLOR_BUFFER_BIT);
     glBegin(GL_TRIANGLES);
-    glColor4f(0, 1, 0, 1);
+    glColor4f(color[0] / 255.0f, color[1] / 255.0f, color[2] / 255.0f, 1);
     glVertex2f(-1, -1);
     glVertex2f(1, -1);
     glVertex2f(-1, 1);
     glEnd();
+}
+
+static BOOL check_triangle(const GLubyte color[4])
+{
+    const GLubyte black[4] = {0, 0, 0, 255};
+    GLubyte pixels[height][width][4];
     glReadPixels(0, 0, width, height, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
     const GLenum error = glGetError();
     if (error != GL_NO_ERROR ||
-        memcmp(pixels[height / 4][width / 4], green, sizeof(green)) ||
+        memcmp(pixels[height / 4][width / 4], color, 4) ||
         memcmp(pixels[3 * height / 4][3 * width / 4], black, sizeof(black))) {
         fprintf(stderr, "Triangle readback failed, GL error %#x\n", error);
         return FALSE;
     }
-    if (!SwapBuffers(dc)) {
-        fprintf(stderr, "SwapBuffers failed, Win32 error %lu\n", GetLastError());
-        return FALSE;
-    }
-    puts("Triangle readback and SwapBuffers passed");
+    return TRUE;
+}
 
+static BOOL check_desktop(HWND wnd, const GLubyte color[4])
+{
+    const COLORREF expected = RGB(color[0], color[1], color[2]);
     POINT inside = {width / 4, 3 * height / 4};
     POINT outside = {3 * width / 4, height / 4};
     if (!ClientToScreen(wnd, &inside) || !ClientToScreen(wnd, &outside))
@@ -131,7 +136,7 @@ static BOOL check_draw_and_swap(HWND wnd, HDC dc)
     for (unsigned attempt = 0; attempt != 40; ++attempt) {
         front_inside = GetPixel(screen, inside.x, inside.y);
         front_outside = GetPixel(screen, outside.x, outside.y);
-        if (front_inside == RGB(0, 255, 0) && front_outside == RGB(0, 0, 0)) {
+        if (front_inside == expected && front_outside == RGB(0, 0, 0)) {
             displayed = TRUE;
             break;
         }
@@ -143,11 +148,62 @@ static BOOL check_draw_and_swap(HWND wnd, HDC dc)
     return displayed;
 }
 
+static BOOL check_draw_and_swap(HWND wnd, HDC dc, unsigned frames)
+{
+    const GLubyte sample_colors[][4] = {{0, 255, 0, 255}, {255, 0, 0, 255}};
+    const GLubyte intermediate_color[4] = {0, 0, 255, 255};
+    const unsigned sample_interval = 16;
+    const ULONGLONG start = GetTickCount64();
+    unsigned samples = 0;
+
+    for (unsigned frame = 0; frame < frames; ++frame) {
+        MSG message;
+        while (PeekMessageW(&message, NULL, 0, 0, PM_REMOVE)) {
+            if (message.message == WM_QUIT)
+                return FALSE;
+            TranslateMessage(&message);
+            DispatchMessageW(&message);
+        }
+        const BOOL sample = frame == 0 || (frame + 1) % sample_interval == 0 ||
+                            frame + 1 == frames;
+        const GLubyte *color = sample ? sample_colors[samples % ARRAYSIZE(sample_colors)]
+                                      : intermediate_color;
+        draw_frame(color);
+        if (sample && !check_triangle(color))
+            return FALSE;
+        const GLenum error = glGetError();
+        if (error != GL_NO_ERROR || !SwapBuffers(dc)) {
+            fprintf(stderr, "Frame %u failed, GL error %#x, Win32 error %lu\n",
+                    frame, error, GetLastError());
+            return FALSE;
+        }
+        if (sample) {
+            printf("Frame=%u Triangle readback and SwapBuffers passed\n", frame);
+            if (!check_desktop(wnd, color))
+                return FALSE;
+            ++samples;
+        }
+    }
+
+    printf("PresentedFrames=%u VerifiedFrames=%u ElapsedMs=%llu\n",
+           frames, samples, GetTickCount64() - start);
+    return TRUE;
+}
+
 int main(int argc, char **argv)
 {
     const BOOL generic = argc == 2 && strcmp(argv[1], "--generic") == 0;
-    if (argc != 1 && !generic)
+    unsigned frames = 1;
+    if (argc == 3 && strcmp(argv[1], "--frames") == 0) {
+        char *end;
+        const unsigned long count = strtoul(argv[2], &end, 10);
+        if (*end || !count || count > 10000)
+            return 2;
+        frames = (unsigned)count;
+    } else if (argc != 1 && !generic) {
+        fprintf(stderr, "Usage: %s [--generic | --frames count]\n", argv[0]);
         return 2;
+    }
     setvbuf(stdout, NULL, _IONBF, 0);
     const HINSTANCE instance = GetModuleHandleW(NULL);
     const WNDCLASSW wc = {.style = CS_OWNDC, .lpfnWndProc = DefWindowProcW,
@@ -199,7 +255,7 @@ int main(int argc, char **argv)
             goto done;
         printf("ICD=%ls\n", path);
     }
-    if (check_pixels(generic) && (generic || check_draw_and_swap(wnd, dc)))
+    if (check_pixels(generic) && (generic || check_draw_and_swap(wnd, dc, frames)))
         result = 0;
 done:
     if (result)
