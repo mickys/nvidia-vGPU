@@ -573,7 +573,8 @@ void APIENTRY begin(GLenum mode)
         set_error(GL_INVALID_OPERATION);
         return;
     }
-    if (mode != GL_TRIANGLES && mode != GL_TRIANGLE_STRIP && mode != GL_TRIANGLE_FAN) {
+    if (mode != GL_TRIANGLES && mode != GL_TRIANGLE_STRIP &&
+        mode != GL_TRIANGLE_FAN && mode != GL_QUADS) {
         set_error(GL_INVALID_ENUM);
         return;
     }
@@ -610,7 +611,8 @@ void APIENTRY vertex4f(GLfloat x, GLfloat y, GLfloat z, GLfloat w)
         set_error(GL_INVALID_OPERATION);
         return;
     }
-    const UINT limit = current->primitive == GL_TRIANGLES ? max_vertices : max_vertices / 3 + 2;
+    const UINT limit = current->primitive == GL_TRIANGLES ? max_vertices :
+        current->primitive == GL_QUADS ? max_vertices / 6 * 4 : max_vertices / 3 + 2;
     if (current->vertex_count == limit) {
         set_error(GL_OUT_OF_MEMORY);
         return;
@@ -664,7 +666,8 @@ void APIENTRY end()
     const GLenum primitive = current->primitive;
     if (vertices < 3)
         return;
-    const UINT count = primitive == GL_TRIANGLES ? vertices / 3 * 3 : (vertices - 2) * 3;
+    const UINT count = primitive == GL_TRIANGLES ? vertices / 3 * 3 :
+        primitive == GL_QUADS ? vertices / 4 * 6 : (vertices - 2) * 3;
     if (!count || !prepare_surface())
         return;
     const INT64 width = current->viewport_set ? current->viewport_width : current->width;
@@ -700,6 +703,16 @@ void APIENTRY end()
     auto *target = static_cast<Vertex *>(mapped.pData);
     if (primitive == GL_TRIANGLES) {
         memcpy(target, source, count * sizeof(Vertex));
+    } else if (primitive == GL_QUADS) {
+        for (UINT quad = 0; quad < vertices / 4; ++quad) {
+            const auto *corner = source + 4 * quad;
+            *target++ = corner[0];
+            *target++ = corner[1];
+            *target++ = corner[2];
+            *target++ = corner[0];
+            *target++ = corner[2];
+            *target++ = corner[3];
+        }
     } else {
         for (UINT i = 0; i < vertices - 2; ++i) {
             if (primitive == GL_TRIANGLE_STRIP) {
