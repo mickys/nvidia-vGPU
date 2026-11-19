@@ -65,7 +65,7 @@ static volatile LONG osvgpu_wddm_dsi_caps_call_count;
 static volatile LONG osvgpu_wddm_dsi_transmission_call_count;
 static volatile LONG osvgpu_wddm_dsi_reset_call_count;
 
-static void osvgpu_wddm_record_qword(PWSTR value, ULONGLONG data);
+static void osvgpu_wddm_record_qword(PCWSTR value, ULONGLONG data);
 
 #define OSVGPU_WDDM_SUBMIT_QUEUE_SIZE 128u
 #define OSVGPU_APERTURE_PAGE_COUNT 16384u
@@ -427,7 +427,7 @@ static PVOID osvgpu_wddm_alloc_page(void)
                                                    boundary, MmNonCached);
 }
 
-static void osvgpu_wddm_record_qword(PWSTR value, ULONGLONG data)
+static void osvgpu_wddm_record_qword(PCWSTR value, ULONGLONG data)
 {
     UNICODE_STRING path = RTL_CONSTANT_STRING(
         L"\\Registry\\Machine\\System\\CurrentControlSet\\Services\\osvgpu-wddm\\Parameters");
@@ -2811,12 +2811,25 @@ static VOID osvgpu_wddm_stop_graphics_completion(osvgpu_wddm_adapter *adapter)
     if (timer) (void)ExDeleteTimer(timer, TRUE, TRUE, NULL);
 }
 
+/* Registry traces survive a boot. Timestamp teardown results so a capture
+ * can distinguish them from results left by an earlier driver instance. */
+static void osvgpu_wddm_record_teardown_status(PCWSTR status_name,
+                                              PCWSTR time_name,
+                                              NTSTATUS status)
+{
+    LARGE_INTEGER system_time;
+
+    KeQuerySystemTimePrecise(&system_time);
+    osvgpu_wddm_record_qword(status_name, (ULONG)status);
+    osvgpu_wddm_record_qword(time_name, (ULONGLONG)system_time.QuadPart);
+}
+
 static NTSTATUS NTAPI osvgpu_wddm_stop_device(PVOID miniport_context)
 {
     osvgpu_wddm_adapter *adapter = miniport_context;
     if (adapter == NULL) {
-        osvgpu_wddm_record_qword(L"StopDeviceStatusTrace",
-                                 STATUS_INVALID_PARAMETER);
+        osvgpu_wddm_record_teardown_status(L"StopDeviceStatusTrace",
+            L"StopDeviceTime100nsTrace", STATUS_INVALID_PARAMETER);
         return STATUS_INVALID_PARAMETER;
     }
     osvgpu_wddm_stop_vsync(adapter);
@@ -2827,7 +2840,8 @@ static NTSTATUS NTAPI osvgpu_wddm_stop_device(PVOID miniport_context)
     /* Host-visible pages require a separate host retirement guarantee. */
     osvgpu_wddm_free_unpublished(adapter);
     RtlZeroMemory(&adapter->dxgk, sizeof(adapter->dxgk));
-    osvgpu_wddm_record_qword(L"StopDeviceStatusTrace", STATUS_SUCCESS);
+    osvgpu_wddm_record_teardown_status(L"StopDeviceStatusTrace",
+        L"StopDeviceTime100nsTrace", STATUS_SUCCESS);
     return STATUS_SUCCESS;
 }
 
@@ -2835,8 +2849,8 @@ static NTSTATUS NTAPI osvgpu_wddm_remove_device(PVOID miniport_context)
 {
     osvgpu_wddm_adapter *adapter = miniport_context;
     if (adapter == NULL) {
-        osvgpu_wddm_record_qword(L"RemoveDeviceStatusTrace",
-                                 STATUS_INVALID_PARAMETER);
+        osvgpu_wddm_record_teardown_status(L"RemoveDeviceStatusTrace",
+            L"RemoveDeviceTime100nsTrace", STATUS_INVALID_PARAMETER);
         return STATUS_INVALID_PARAMETER;
     }
     osvgpu_wddm_stop_vsync(adapter);
@@ -2851,7 +2865,8 @@ static NTSTATUS NTAPI osvgpu_wddm_remove_device(PVOID miniport_context)
         IoFreeWorkItem(adapter->graphics_snapshot_work_item);
     IoFreeWorkItem(adapter->graphics_timeout_work_item);
     ExFreePoolWithTag(adapter, OSVGPU_WDDM_TAG);
-    osvgpu_wddm_record_qword(L"RemoveDeviceStatusTrace", STATUS_SUCCESS);
+    osvgpu_wddm_record_teardown_status(L"RemoveDeviceStatusTrace",
+        L"RemoveDeviceTime100nsTrace", STATUS_SUCCESS);
     return STATUS_SUCCESS;
 }
 
