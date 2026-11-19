@@ -5,6 +5,7 @@
 #include <d3dcompiler.h>
 #include <wrl/client.h>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include "osvgpu_test_adapter.hpp"
 
@@ -250,15 +251,24 @@ static DWORD WINAPI worker(void *argument)
 int main(int argc, char **argv)
 {
     setvbuf(stdout, nullptr, _IONBF, 0);
-    if (argc != 2 || (strcmp(argv[1], "hardware") && strcmp(argv[1], "warp"))) {
-        fprintf(stderr, "Usage: osvgpu-d3d11-fp16-test <hardware|warp>\n");
+    if (argc < 2 || argc > 3 || (strcmp(argv[1], "hardware") && strcmp(argv[1], "warp"))) {
+        fprintf(stderr, "Usage: osvgpu-d3d11-fp16-test <hardware|warp> [timeout-seconds]\n");
         return 2;
     }
+    unsigned long seconds = 15;
+    if (argc == 3) {
+        char *end = nullptr;
+        seconds = strtoul(argv[2], &end, 10);
+        if (*end != '\0' || seconds < 1 || seconds > 120) {
+            fprintf(stderr, "Timeout must be between 1 and 120 seconds\n");
+            return 2;
+        }
+    }
     bool warp = !strcmp(argv[1], "warp");
-    printf("Backend=%s\n", argv[1]);
+    printf("Backend=%s TimeoutSeconds=%lu\n", argv[1], seconds);
     HANDLE thread = CreateThread(nullptr, 0, worker, &warp, 0, nullptr);
     if (!thread) return 2;
-    if (WaitForSingleObject(thread, 15000) != WAIT_OBJECT_0) {
+    if (WaitForSingleObject(thread, seconds * 1000) != WAIT_OBJECT_0) {
         fprintf(stderr, "FP16 probe timed out or the watchdog wait failed\n");
         TerminateProcess(GetCurrentProcess(), 3);
         return 3;
