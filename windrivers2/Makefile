@@ -271,6 +271,11 @@ $(BUILD)/osvgpu-d3d11-surface-test.exe: src/um/osvgpu_d3d11_surface_test.cpp src
 	$(WINCXX) -std=c++17 -Wall -Wextra -Werror -fno-exceptions -fno-rtti \
 	  -static -municode -o $@ $< -ld3d11 -ldxgi
 
+$(BUILD)/osvgpu-d3d11-format-query.exe: src/um/osvgpu_d3d11_format_query.cpp src/um/osvgpu_test_adapter.hpp
+	mkdir -p $(BUILD)
+	$(WINCXX) -std=c++17 -Wall -Wextra -Werror -fno-exceptions -fno-rtti \
+	  -static -o $@ $< -ld3d11 -ldxgi
+
 $(BUILD)/osvgpu-d3d11-residency-test.exe: src/um/osvgpu_d3d11_residency_test.cpp
 	mkdir -p $(BUILD)
 	$(WINCXX) -std=c++17 -Wall -Wextra -Werror -fno-exceptions -fno-rtti \
