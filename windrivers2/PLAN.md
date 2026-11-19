@@ -143,6 +143,27 @@ The EGL run did not independently query the swap-chain description.
 See `/mnt/data/g03-angle-window/native-results-final.txt` and the
 [ANGLE Win32 swap-chain implementation](https://github.com/google/angle/blob/7b27cb135562/src/libANGLE/renderer/d3d/d3d11/win32/NativeWindow11Win32.cpp).
 
+### G03 matched ANGLE presentation on .348
+
+On signed .348 (`20342c8`), the same ANGLE D3D11 application requested
+and queried ordinary HWND and DirectComposition EGL surfaces on
+DISPLAY2. Across both readback orders, NVIDIA DirectComposition matched
+0 of 32 desktop samples and both runs exited 9. NVIDIA HWND matched 28
+of 32, with all four misses on the first frame of the first HWND run.
+WARP matched 32 of 32 on each surface. All 64 framebuffer samples, 32
+swaps and 32 DWM flushes passed. Both orders showed the DirectComposition
+failure, while the single HWND miss leaves its relationship to
+pre-swap readback unresolved. EGL confirmed the requested surface
+attribute. The test did not query the underlying DXGI swap-chain
+description.
+
+The signed package and loaded miniport matched the manifest, and the
+probe loaded the UMD from the verified candidate's Driver Store
+directory. Rollback restored .330 (`oem7.inf`) at Code 0 with matching
+baseline driver hashes, domain and mdev identity, backing chain, private
+EFI and TPM, and Windows policy. See
+`/mnt/data/g03-angle-dcomp-348/qualification.md` and its evidence archive.
+
 ### Native FP16 qualification
 
 G03 qualified standalone test-signed WDDM .338 from `ac5d707`. NVIDIA

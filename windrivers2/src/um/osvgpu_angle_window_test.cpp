@@ -35,11 +35,16 @@ static void pump_messages()
 int main(int argc, char **argv)
 {
     setvbuf(stdout, nullptr, _IONBF, 0);
-    if (argc != 2 || (strcmp(argv[1], "nvidia") && strcmp(argv[1], "warp"))) {
-        fprintf(stderr, "usage: %s nvidia|warp\n", argv[0]);
+    if ((argc != 2 && argc != 4) ||
+        (strcmp(argv[1], "nvidia") && strcmp(argv[1], "warp")) ||
+        (argc == 4 && ((strcmp(argv[2], "hwnd") && strcmp(argv[2], "dcomp")) ||
+                      (strcmp(argv[3], "readback-first") && strcmp(argv[3], "swap-first"))))) {
+        fprintf(stderr, "usage: %s nvidia|warp [hwnd|dcomp readback-first|swap-first]\n", argv[0]);
         return 1;
     }
     const bool warp = strcmp(argv[1], "warp") == 0;
+    const bool direct_composition = argc == 4 && strcmp(argv[2], "dcomp") == 0;
+    const bool readback_first = argc == 4 && strcmp(argv[3], "readback-first") == 0;
     DWORD session = 0;
     ProcessIdToSessionId(GetCurrentProcessId(), &session);
     printf("mode=%s pid=%lu session=%lu\n", argv[1], GetCurrentProcessId(), session);
@@ -153,10 +158,38 @@ int main(int argc, char **argv)
     REQUIRE(display != EGL_NO_DISPLAY)
     REQUIRE(peglInitialize(display, &major, &minor))
     printf("EGL %d.%d vendor=%s\n", major, minor, peglQueryString(display, EGL_VENDOR));
+    const char *extensions = peglQueryString(display, EGL_EXTENSIONS);
+    REQUIRE(extensions)
+    constexpr char extension_name[] = "EGL_ANGLE_direct_composition";
+    const char *extension = strstr(extensions, extension_name);
+    const bool composition_supported = extension &&
+        (extension == extensions || extension[-1] == ' ') &&
+        (extension[sizeof(extension_name) - 1] == ' ' ||
+         extension[sizeof(extension_name) - 1] == '\0');
+    printf("surface=%s EGL_ANGLE_direct_composition=%s readback_order=%s\n",
+           direct_composition ? "dcomp" : "hwnd", composition_supported ? "advertised" : "absent",
+           argc == 2 ? "legacy" : readback_first ? "readback-first" : "swap-first");
+    if (direct_composition && !composition_supported) {
+        peglTerminate(display);
+        DestroyWindow(window);
+        return 10;
+    }
     REQUIRE(peglBindAPI(EGL_OPENGL_ES_API))
     REQUIRE(peglChooseConfig(display, wanted, &config, 1, &count) && count)
-    EGLSurface surface = peglCreateWindowSurface(display, config, window, nullptr);
+    const EGLint surface_attrs[] = {
+        EGL_DIRECT_COMPOSITION_ANGLE, direct_composition ? EGL_TRUE : EGL_FALSE, EGL_NONE,
+    };
+    EGLSurface surface = peglCreateWindowSurface(display, config, window,
+                                                 composition_supported ? surface_attrs : nullptr);
     REQUIRE(surface != EGL_NO_SURFACE)
+    puts("eglCreateWindowSurface=EGL_SUCCESS");
+    if (composition_supported) {
+        EGLint composition = EGL_FALSE;
+        REQUIRE(peglQuerySurface(display, surface, EGL_DIRECT_COMPOSITION_ANGLE, &composition))
+        printf("eglQuerySurface EGL_DIRECT_COMPOSITION_ANGLE=%d\n", composition);
+        if (composition != surface_attrs[1])
+            return 3;
+    }
     EGLContext context = peglCreateContext(display, config, EGL_NO_CONTEXT, contextAttrs);
     REQUIRE(context != EGL_NO_CONTEXT)
     REQUIRE(peglMakeCurrent(display, surface, surface, context))
@@ -230,7 +263,9 @@ int main(int argc, char **argv)
     bool framebuffer_pass = true;
     bool desktop_pass = true;
     for (int frame = 0; frame < 4; ++frame) {
-        const bool readback = frame >= 2;
+        // Reversing the order gives each frame position and color pattern both treatments.
+        const bool readback = argc == 2 ? frame >= 2 :
+            ((frame == 0 || frame == 3) == readback_first);
         GLubyte expected[4][4];
         for (int i = 0; i < 4; ++i)
             memcpy(expected[i], texels[(i + frame) % 4], sizeof(expected[i]));
