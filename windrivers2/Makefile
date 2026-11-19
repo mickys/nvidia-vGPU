@@ -60,7 +60,8 @@ WDDM_OUTPUTS := $(BUILD)/osvgpu-wddm.sys
 ifeq ($(OSVGPU_KMD_SYMBOLS),1)
 WDDM_OUTPUTS += $(BUILD)/osvgpu-wddm.pdb
 WDDM_DEBUG_CFLAGS := -g -gcodeview
-WDDM_DEBUG_LINK := /debug:full /pdb:"$(BUILD)/osvgpu-wddm.pdb" /pdbaltpath:%_PDB%
+# Keep unreferenced WDK metadata sections out of the symbol-enabled image.
+WDDM_DEBUG_LINK := /debug:full /opt:ref /pdb:"$(BUILD)/osvgpu-wddm.pdb" /pdbaltpath:%_PDB%
 endif
 WDDM_CFLAGS := -target x86_64-pc-windows-msvc -fms-extensions -D_AMD64_ -DAMD64 \
 	-D_WIN32_WINNT=0x0A00 -DNTDDI_VERSION=0x0A00000C \
@@ -94,7 +95,7 @@ $(BUILD)/%-version.rc: src/kmd/osvgpu-wddm.inf tools/gen_windows_version.py
 $(BUILD)/%-version.obj: $(BUILD)/%-version.rc
 	$(WINRC) -O coff -i $< -o $@
 
-$(WDDM_OUTPUTS) &: $(BUILD)/wddm.obj $(BUILD)/wire-wddm.obj $(BUILD)/draw-wddm.obj $(BUILD)/kmd-version.obj
+$(WDDM_OUTPUTS) &: $(BUILD)/wddm.obj $(BUILD)/wire-wddm.obj $(BUILD)/draw-wddm.obj $(BUILD)/kmd-version.obj Makefile
 	test -n "$(SDK_SHARED)" -a -n "$(WDK_SHARED)" -a -n "$(WDK_KM)" -a -n "$(WDK_KM_LIB)"
 	test -f "$(WDK_KM_LIB)/displib.lib" -a -f "$(WDK_KM_LIB)/ntoskrnl.lib" -a -f "$(WDK_KM_LIB)/hal.lib" -a -f "$(WDK_KM_LIB)/BufferOverflowK.lib"
 	$(LLD_LINK) /dll /driver /entry:DriverEntry /subsystem:native /nodefaultlib /out:$(BUILD)/osvgpu-wddm.sys $(WDDM_DEBUG_LINK) \
