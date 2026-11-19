@@ -576,7 +576,8 @@ static HRESULT APIENTRY capture_mrt_draw(HANDLE handle,D3DDDICB_RENDER *render)
         assert(render->CommandLength==sizeof(*packet) && render->NumAllocations==5);
         assert(packet->draw.operation==OSVGPU_WDDM_COMMAND_MRT_DRAW);
     }
-    assert(packet->additional_targets[0]==4 && packet->additional_blend[0].write_mask==15);
+    assert(packet->additional_targets[0]==(4u | (indexed ? OSVGPU_DRAW_TARGET_SRGB : 0u)) &&
+        packet->additional_blend[0].write_mask==15);
     assert(device->allocation_list[0].WriteOperation && device->allocation_list[4].WriteOperation);
     for(UINT i=1;i<4;i++)assert(!device->allocation_list[i].WriteOperation);
     submitted++;
@@ -634,7 +635,8 @@ int main(void)
     raster.desc.DepthClipEnable=TRUE;
     target.device=buffer.device=&device;target.allocated=buffer.allocated=TRUE;
     target.resident=buffer.resident=TRUE;target.allocation=100;buffer.allocation=103;
-    target.desc.width=64;target.desc.height=32;target.desc.pitch=256;target.desc.format=28;
+    target.desc.width=64;target.desc.height=32;target.desc.pitch=256;
+    rtv.format=target.format=target.desc.format=DXGI_FORMAT_R8G8B8A8_UNORM;
     vs.native_status=ps.native_status=S_OK;vs.program.code_bytes=112;ps.program.code_bytes=256;
     vs.program.gprs=ps.program.gprs=24;
     vs.program_resource.device=ps.program_resource.device=&device;
@@ -753,7 +755,8 @@ int main(void)
     texture_args.BindFlags=0;
     assert(osvgpu_calc_private_resource_size(h,&texture_args)==(SIZE_T)-1);
     osvgpu_umd_resource sampled={0};sampled.magic=OSVGPU_UMD_RESOURCE_HANDLE_MAGIC;
-    sampled.device=&device;sampled.allocated=TRUE;sampled.desc.format=28;
+    sampled.device=&device;sampled.allocated=TRUE;
+    sampled.format=sampled.desc.format=DXGI_FORMAT_R8G8B8A8_UNORM;
     sampled.bind_flags=D3D10_DDI_BIND_SHADER_RESOURCE;
     D3D10DDIARG_CREATESHADERRESOURCEVIEW srv_args={0};
     srv_args.hDrvResource.pDrvPrivate=&sampled;
@@ -957,11 +960,13 @@ int main(void)
     assert(device.constant_buffers[0][3]==NULL && cb.magic==0);
     osvgpu_umd_resource second=target;
     second.allocation=499;
-    osvgpu_umd_rtv second_view={.magic=OSVGPU_UMD_VIEW_HANDLE_MAGIC,.resource=&second};
+    osvgpu_umd_rtv second_view={.magic=OSVGPU_UMD_VIEW_HANDLE_MAGIC,.resource=&second,
+        .format=DXGI_FORMAT_R8G8B8A8_UNORM};
     device.render_target_count=2;device.render_targets[1]=&second_view;
     callbacks.pfnRenderCb=capture_mrt_draw;
     assert(osvgpu_build_draw(&device,3,2)==S_OK && submitted==9);
     device.last_error=S_OK;
+    second_view.format=DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
     osvgpu_index_buffer(h,index_handle,DXGI_FORMAT_R16_UINT,4);
     osvgpu_draw_indexed(h,3,2,-3);
     assert(submitted==10 && device.last_error==S_OK);
