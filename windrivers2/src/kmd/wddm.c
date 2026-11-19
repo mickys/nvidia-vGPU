@@ -2691,8 +2691,10 @@ static NTSTATUS NTAPI osvgpu_wddm_start_device(
     if (adapter->vsync_timer == NULL) {
         adapter->vsync_timer = ExAllocateTimer(osvgpu_wddm_vsync_timer,
                                                 adapter, EX_TIMER_HIGH_RESOLUTION);
-        if (adapter->vsync_timer == NULL)
+        if (adapter->vsync_timer == NULL) {
+            osvgpu_wddm_unmap_bar(adapter);
             return STATUS_INSUFFICIENT_RESOURCES;
+        }
     }
     if (!adapter->graphics_completion_timer) {
         adapter->graphics_completion_timer = ExAllocateTimer(osvgpu_wddm_graphics_completion_timer,
