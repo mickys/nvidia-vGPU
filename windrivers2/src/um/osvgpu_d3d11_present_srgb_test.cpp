@@ -35,7 +35,7 @@ static constexpr frame unorm_frames[] = {
     {{191.f / 255.f, 64.f / 255.f, 128.f / 255.f, 1.f}, {191, 64, 128}},
 };
 
-static constexpr int size = 192;
+static constexpr int default_size = 192;
 
 static void pump_messages()
 {
@@ -46,7 +46,7 @@ static void pump_messages()
     }
 }
 
-static bool capture(HWND window, const frame &test, const char *path)
+static bool capture(HWND window, int size, const frame &test, const char *path)
 {
     const int left = GetSystemMetrics(SM_XVIRTUALSCREEN);
     const int top = GetSystemMetrics(SM_YVIRTUALSCREEN);
@@ -76,7 +76,9 @@ static bool capture(HWND window, const frame &test, const char *path)
     bool owns_samples = false;
     if (old && old != HGDI_ERROR) {
         const auto *pixels = static_cast<const BYTE *>(bits);
-        constexpr POINT samples[] = {{48,48}, {144,48}, {96,96}, {48,144}, {144,144}};
+        const LONG low = size / 4, high = 3 * size / 4;
+        const POINT samples[] = {{low, low}, {high, low}, {size / 2, size / 2},
+                                 {low, high}, {high, high}};
         for (unsigned attempt = 0; attempt < 40; ++attempt) {
             pump_messages();
             captured = BitBlt(memory, 0, 0, width, height, screen, left, top,
@@ -130,7 +132,7 @@ static bool capture(HWND window, const frame &test, const char *path)
 // Optional diagnostic. Mapping waits for the copy, so keep this out of
 // the ordinary presentation path where it could mask an ordering problem.
 static bool read_back(ID3D11DeviceContext *context, ID3D11Texture2D *buffer,
-    ID3D11Texture2D *staging, const frame &test, bool bgra, bool exact)
+    ID3D11Texture2D *staging, int size, const frame &test, bool bgra, bool exact)
 {
     context->CopyResource(staging, buffer);
     D3D11_MAPPED_SUBRESOURCE map = {};
@@ -177,7 +179,7 @@ static bool wait_for_trace(const char *gate)
     return false;
 }
 
-static bool run(HWND window, bool warp, bool bgra, bool srgb, const char *mode, const char *prefix,
+static bool run(HWND window, int size, bool warp, bool bgra, bool srgb, const char *mode, const char *prefix,
     bool readback, bool flush, UINT sync_interval, const char *gate)
 {
     ComPtr<IDXGIFactory2> factory;
@@ -295,7 +297,7 @@ static bool run(HWND window, bool warp, bool bgra, bool srgb, const char *mode, 
     for (unsigned i = 0; i < sizeof(frames) / sizeof(frames[0]); ++i) {
         context->ClearRenderTargetView(rtv.Get(), frames[i].linear);
         if (flush) context->Flush();
-        if (readback) passed &= read_back(context.Get(), buffer.Get(), staging.Get(), frames[i], bgra, !srgb);
+        if (readback) passed &= read_back(context.Get(), buffer.Get(), staging.Get(), size, frames[i], bgra, !srgb);
         if (i == 0 && gate && !wait_for_trace(gate)) return false;
         const HRESULT present_status = chain->Present(sync_interval, 0);
         const bool presented = check("Present", present_status);
@@ -306,7 +308,7 @@ static bool run(HWND window, bool warp, bool bgra, bool srgb, const char *mode, 
         char path[MAX_PATH];
         const int written = snprintf(path, sizeof(path), "%s-%u.bmp", prefix, i + 1);
         if (written < 0 || static_cast<size_t>(written) >= sizeof(path)) return false;
-        passed &= capture(window, frames[i], path);
+        passed &= capture(window, size, frames[i], path);
     }
     return passed;
 }
@@ -332,6 +334,17 @@ static BOOL CALLBACK select_monitor(HMONITOR monitor, HDC, LPRECT, LPARAM data)
 int main(int argc, char **argv)
 {
     setvbuf(stdout, nullptr, _IONBF, 0);
+    int size = default_size;
+    if (argc >= 3 && !strcmp(argv[argc - 2], "--size")) {
+        char *end = nullptr;
+        const long value = strtol(argv[argc - 1], &end, 10);
+        if (*end || value < 16 || value > 2048) {
+            fprintf(stderr, "--size requires a window edge from 16 to 2048 pixels\n");
+            return 2;
+        }
+        size = static_cast<int>(value);
+        argc -= 2;
+    }
     const bool bgra = argc >= 3 && (!strcmp(argv[2], "bgra8") || !strcmp(argv[2], "bgra8-unorm"));
     const bool rgba = argc >= 3 && (!strcmp(argv[2], "rgba8") || !strcmp(argv[2], "rgba8-unorm"));
     const bool readback = argc >= 7 && !strcmp(argv[6], "readback");
@@ -345,7 +358,7 @@ int main(int argc, char **argv)
         (argc >= 7 && !readback && !flush && !immediate) || (argc == 8 && !readback)) {
         fprintf(stderr, "Usage: %s <hardware|warp> <bgra8|rgba8|bgra8-unorm|rgba8-unorm> "
             "<hwnd|composition|hwnd-discard|hwnd-blit-sequential|hwnd-flip-discard> <capture-prefix> "
-            "[display-device [immediate|flush|readback [trace-gate]]]\n", argv[0]);
+            "[display-device [immediate|flush|readback [trace-gate]]] [--size pixels]\n", argv[0]);
         return 2;
     }
 
@@ -381,7 +394,8 @@ int main(int argc, char **argv)
     ShowWindow(window, SW_SHOWNOACTIVATE);
     pump_messages();
     const bool srgb = !strcmp(argv[2], "bgra8") || !strcmp(argv[2], "rgba8");
-    const bool ok = run(window, !strcmp(argv[1], "warp"), bgra, srgb,
+    printf("ClientSize=%dx%d\n", size, size);
+    const bool ok = run(window, size, !strcmp(argv[1], "warp"), bgra, srgb,
         argv[3], argv[4], readback, flush, sync_interval, argc == 8 ? argv[7] : nullptr);
     DestroyWindow(window);
     return ok ? 0 : 1;
