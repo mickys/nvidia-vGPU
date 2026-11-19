@@ -1,0 +1,57 @@
+# G03 native RGBA8 4× qualification
+
+Build a dedicated WDDM candidate with `OSVGPU_INTERNAL_RGBA8_4X=1`,
+`OSVGPU_ENABLE_D3D10_CLEAR=1` and `OSVGPU_EXPERIMENTAL_D3D10_1=1`.
+The UMD snapshots the process-local `OSVGPU_RGBA8_4X_QUALIFY=1` at device
+creation. Only that diagnostic device reports one quality level at 4×
+for RGBA8 UNORM and the optional DDI multisample render-target bit.
+Stock builds and ordinary processes retain the existing public capability
+answers. The qualification DDI still rejects multisample loads, other
+formats, other sample counts, and 4× resources outside the existing private
+allocation restrictions.
+
+After verifying the selected signed package and Code 0 on the isolated
+G03 child, run these with a bounded wait and capture the process exit and
+output:
+
+- `osvgpu-d3d11-rgba8-4x-test.exe --nvidia` is the public control. Expect
+  exit 2 at the capability check with no submissions.
+- `osvgpu-d3d11-rgba8-4x-test.exe --warp` is the pixel reference.
+- `osvgpu-d3d11-rgba8-4x-test.exe --qualify-nvidia` sets the opt-in for
+  that process and explicitly selects the NVIDIA PCI adapter. It allocates
+  a 9×5 4× render target, clears it to blue, and resolves it to a linear
+  1× RGBA8 texture. It then draws a red triangle with all samples enabled.
+  Its vertical edge bisects the center column, so the second resolve
+  must show four red columns, one half-red/half-blue column, and four
+  blue columns. Both staging readbacks check all 45 pixels and device
+  health. The probe prints its selected adapter and loaded UMD/compiler
+  paths. Hash those exact paths and match the running SYS to the package.
+
+Use the lane's approved cold procedure on a disposable overlay with
+private EFI/TPM. A DISM success establishes staging. Require selected INF,
+catalog/signer, loaded hashes, Code 0, device and shell health, and unchanged
+security before launching the probe. Stop at failed selection or startup
+and restore the saved baseline definition. Preserve the baseline and other
+Driver Store packages, and leave the host prototype offline. The draw and
+readback are offscreen and require no swap chain, compositor, browser or
+game workload.
+
+## Offline integration
+
+`test_umd_draw.exe --rgba8-4x-compiled <absolute-path-to-candidate-umd>`
+uses the loaded UMD's OpenAdapter10_2 and 10.1 device table. D3DCompile
+compiles the same HLSL as the probe. The candidate UMD loads its package
+compiler, compiles the SM4 shaders to SM89, and uploads the SPH and machine
+code. The fixture binds the callback allocations, invokes the production
+C997 encoders used in WDDM Render, independently decodes target, AA,
+sample positions, mask, and program bindings, then observes the resolve
+lock/unlock and cleanup. Callback memory and allocation VAs are fixture
+inputs. This mode never synthesizes clear or raster pixels, and it does
+not exercise the Windows scheduler, actual KMD submission, GPU execution
+or hardware readback.
+
+The older `--rgba8-4x-on` callback oracle remains a regression control
+for the private storage and resolve code. It runs without the process
+opt-in. `--rgba8-4x-release` sets the process opt-in against a stock DLL
+and verifies that the public capability and private allocation stay
+disabled.
