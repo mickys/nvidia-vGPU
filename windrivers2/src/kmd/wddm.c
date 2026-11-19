@@ -131,6 +131,9 @@ typedef struct osvgpu_wddm_adapter {
     volatile LONG64 graphics_last_submit_gpu_va;
     volatile LONG graphics_last_submit_dwords;
     volatile LONG graphics_last_submit_status;
+    volatile LONG graphics_queued_fault_fence;
+    volatile LONG graphics_queued_fault_status;
+    volatile LONG graphics_queued_fault_notify;
     volatile LONG graphics_submit_count;
     volatile LONG graphics_submit_expected_gpget;
     volatile LONG graphics_submit_poll_count;
@@ -529,6 +532,12 @@ static VOID osvgpu_wddm_graphics_snapshot_worker(
         osvgpu_wddm_record_qword(L"WddmAsyncSnapshotLastSubmitStatusTrace",
             (ULONG)InterlockedCompareExchange(
                 &adapter->graphics_last_submit_status, 0, 0));
+        osvgpu_wddm_record_qword(L"WddmQueuedStartFaultFenceTrace",
+            (ULONG)InterlockedCompareExchange(&adapter->graphics_queued_fault_fence, 0, 0));
+        osvgpu_wddm_record_qword(L"WddmQueuedStartFaultStatusTrace",
+            (ULONG)InterlockedCompareExchange(&adapter->graphics_queued_fault_status, 0, 0));
+        osvgpu_wddm_record_qword(L"WddmQueuedStartFaultNotifyTrace",
+            (ULONG)InterlockedCompareExchange(&adapter->graphics_queued_fault_notify, 0, 0));
         osvgpu_wddm_record_qword(L"WddmAsyncSnapshotCompletionSuccessCountTrace",
             (ULONG)InterlockedCompareExchange(
                 &adapter->graphics_completion_success_count, 0, 0));
@@ -6884,18 +6893,20 @@ static VOID osvgpu_wddm_graphics_completion_timer(PEX_TIMER timer, PVOID context
         KeReleaseSpinLock(&adapter->graphics_submit_lock, old_irql);
         if (NT_SUCCESS(fault.status)) {
             (void)osvgpu_wddm_finish_preemption(adapter);
-        } else if (adapter->dxgk.DxgkCbSynchronizeExecution &&
-                   adapter->dxgk.DxgkCbNotifyInterrupt) {
+        } else {
             BOOLEAN reported = FALSE;
+            NTSTATUS notify_status = STATUS_NOT_SUPPORTED;
             /* VidSch already accepted this packet. Keep the queue for
              * recovery and report its failure after the completed fence. */
-            const NTSTATUS notify_status = adapter->dxgk.DxgkCbSynchronizeExecution(
-                adapter->dxgk.DeviceHandle, osvgpu_wddm_report_graphics_fault,
-                &fault, 0, &reported);
-            osvgpu_wddm_record_qword(L"WddmQueuedStartFaultFenceTrace", fault.fence_id);
-            osvgpu_wddm_record_qword(L"WddmQueuedStartFaultStatusTrace", (ULONG)fault.status);
-            osvgpu_wddm_record_qword(L"WddmQueuedStartFaultNotifyTrace",
+            if (adapter->dxgk.DxgkCbSynchronizeExecution && adapter->dxgk.DxgkCbNotifyInterrupt)
+                notify_status = adapter->dxgk.DxgkCbSynchronizeExecution(
+                    adapter->dxgk.DeviceHandle, osvgpu_wddm_report_graphics_fault,
+                    &fault, 0, &reported);
+            InterlockedExchange(&adapter->graphics_queued_fault_fence, (LONG)fault.fence_id);
+            InterlockedExchange(&adapter->graphics_queued_fault_status, fault.status);
+            InterlockedExchange(&adapter->graphics_queued_fault_notify,
                 NT_SUCCESS(notify_status) && !reported ? STATUS_UNSUCCESSFUL : notify_status);
+            osvgpu_wddm_queue_graphics_snapshot(adapter);
         }
         if (adapter->dxgk.DxgkCbQueueDpc != NULL)
             queue_status = adapter->dxgk.DxgkCbQueueDpc(
