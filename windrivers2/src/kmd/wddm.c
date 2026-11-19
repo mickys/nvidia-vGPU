@@ -7382,6 +7382,9 @@ typedef struct osvgpu_wddm_debug_snapshot {
     ULONG expected_gpget, last_gpget, last_semaphore, completion_timeouts;
 } osvgpu_wddm_debug_snapshot;
 
+C_ASSERT(sizeof(osvgpu_wddm_debug_snapshot) == 72);
+C_ASSERT(FIELD_OFFSET(osvgpu_wddm_debug_snapshot, pending_fence) == 32);
+
 static NTSTATUS APIENTRY osvgpu_wddm_collect_debug_info(
     HANDLE adapter_handle, IN_CONST_PDXGKARG_COLLECTDBGINFO args)
 {
