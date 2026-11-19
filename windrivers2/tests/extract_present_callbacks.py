@@ -24,7 +24,7 @@ print(re.search(r"^typedef .* osvgpu_wddm_primary_desc;$", source, re.M)[0])
 for name in (
     "get_standard_allocation_driver_data", "create_allocation",
     "open_allocation", "copy_surface", "present_rect_valid", "present",
-    "patch_dma_buffer",
+    "patch_dma_buffer", "set_vidpn_source_address",
 ):
     print(re.search(
         rf"^static [^\n]*\bosvgpu_wddm_{name}\([^;{{]*\{{.*?^\}}",

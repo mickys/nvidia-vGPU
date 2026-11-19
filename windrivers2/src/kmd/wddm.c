@@ -2475,7 +2475,7 @@ static NTSTATUS osvgpu_wddm_run_copy(osvgpu_wddm_adapter *adapter,
 }
 
 /* This virtual output has a software raster clock. Report its vblank at
- * the adapter's synchronization level, using the currently latched primary. */
+ * the adapter's synchronization level using the mode-set address. */
 static BOOLEAN osvgpu_wddm_report_vsync(PVOID context)
 {
     osvgpu_wddm_adapter *adapter = context;
@@ -4121,6 +4121,15 @@ static NTSTATUS APIENTRY osvgpu_wddm_set_vidpn_source_address(
     }
     if (adapter == NULL || args == NULL || args->VidPnSourceId != 0) {
         status = STATUS_INVALID_PARAMETER;
+        goto done;
+    }
+    /* A mode set has no contributing contexts. Keep flip requests out of
+     * the mode-set state until a scanout backend can latch and retire them. */
+    if (args->ContextCount != 0 || args->Flags.FlipImmediate ||
+        args->Flags.FlipOnNextVSync || args->Flags.FlipStereo ||
+        args->Flags.FlipStereoTemporaryMono || args->Flags.FlipStereoPreferRight ||
+        args->Flags.IndependentFlipExclusive || args->Flags.MoveFlip) {
+        status = STATUS_NOT_SUPPORTED;
         goto done;
     }
     if (allocation != NULL &&

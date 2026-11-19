@@ -18,6 +18,8 @@ typedef struct {
     DXGKRNL_INTERFACE dxgk;
     ULONG *message_page, *send_page;
     BOOLEAN rpc_poisoned;
+    volatile ULONGLONG display_primary_address;
+    PVOID volatile display_primary_allocation;
 } osvgpu_wddm_adapter;
 
 typedef struct osvgpu_wddm_allocation osvgpu_wddm_allocation;
@@ -32,6 +34,7 @@ static volatile LONG osvgpu_wddm_create_allocation_call_count;
 static volatile LONG osvgpu_wddm_open_allocation_call_count;
 static volatile LONG osvgpu_wddm_allocation_callback_sequence;
 static volatile LONG osvgpu_wddm_present_call_count;
+static volatile LONG osvgpu_wddm_source_address_count;
 static unsigned setup_calls, owned_calls, external_calls, published;
 static ULONG setup_status;
 static ULONGLONG present_status_trace;
@@ -245,6 +248,55 @@ static void present(osvgpu_wddm_context *context, osvgpu_wddm_allocation *source
     }
 }
 
+static void check_source_address(osvgpu_wddm_adapter *adapter,
+    osvgpu_wddm_allocation *primary, osvgpu_wddm_allocation *other)
+{
+    const LONGLONG mode_address = 0x1000;
+    DXGKARG_SETVIDPNSOURCEADDRESS args = {
+        .PrimarySegment = OSVGPU_APERTURE_SEGMENT_ID,
+        .hAllocation = primary,
+        .Flags.ModeChange = 1,
+    };
+    const DXGK_SETVIDPNSOURCEADDRESS_FLAGS flip_flags[] = {
+        {.FlipImmediate = 1},
+        {.FlipOnNextVSync = 1},
+        {.FlipStereo = 1},
+        {.FlipStereoTemporaryMono = 1},
+        {.FlipStereoPreferRight = 1},
+        {.IndependentFlipExclusive = 1},
+        {.MoveFlip = 1},
+    };
+    PDXGKDDI_SETVIDPNSOURCEADDRESS callback = osvgpu_wddm_set_vidpn_source_address;
+    args.PrimaryAddress.QuadPart = mode_address;
+    CHECK(callback(adapter, &args) == STATUS_SUCCESS);
+    CHECK(adapter->display_primary_address == mode_address);
+    CHECK(adapter->display_primary_allocation == primary);
+
+    args.PrimaryAddress.QuadPart = 0x2000;
+    args.hAllocation = other;
+    args.Flags.Value = 0;
+    args.ContextCount = 1;
+    CHECK(callback(adapter, &args) == STATUS_NOT_SUPPORTED);
+    CHECK(adapter->display_primary_address == mode_address);
+    CHECK(adapter->display_primary_allocation == primary);
+
+    args.ContextCount = 0;
+    for (unsigned i = 0; i < RTL_NUMBER_OF(flip_flags); ++i) {
+        args.Flags = flip_flags[i];
+        CHECK(callback(adapter, &args) == STATUS_NOT_SUPPORTED);
+        CHECK(adapter->display_primary_address == mode_address);
+        CHECK(adapter->display_primary_allocation == primary);
+    }
+
+    args.Flags.Value = 0;
+    args.hAllocation = NULL;
+    args.PrimaryAddress.QuadPart = 0;
+    CHECK(callback(adapter, &args) == STATUS_SUCCESS);
+    CHECK(adapter->display_primary_address == 0);
+    CHECK(adapter->display_primary_allocation == NULL);
+    printf("source address: mode set and clear pass, rejected flips preserve state\n");
+}
+
 void mainCRTStartup(void)
 {
     ULONG message[8] = {0}, send[4] = {0};
@@ -301,6 +353,7 @@ void mainCRTStartup(void)
     CHECK(desc.pitch == 1264);
     osvgpu_wddm_allocation *tight = create_and_open(&device, &desc, sizeof(desc), 1264, TRUE);
     CHECK(tight->is_primary);
+    check_source_address(&adapter, tight, aligned);
     setup_status = STATUS_DEVICE_NOT_READY;
     present(&context, aligned, tight, STATUS_INVALID_PARAMETER);
     present(&context, tight, aligned, STATUS_INVALID_PARAMETER);
