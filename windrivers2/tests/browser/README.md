@@ -101,6 +101,26 @@ revisions and the matching amd64 `libvkd3d-shader-1.dll`. The configuration
 copies Mesa into the build directory and links the NAK backend with this
 checkout's `src/compiler/compiler.c` and `src/shader.c`.
 
+The vkd3d frontend can be built from the same pinned checkout. Install
+Autoconf, Automake, Libtool, pkg-config, Bison, Flex, Perl JSON, MinGW-w64
+WIDL, and Vulkan and SPIR-V headers. Point `$cross_headers` at a directory
+containing only the Vulkan and SPIR-V include trees.
+
+```sh
+(cd "$vkd3d_repo" && autoreconf -fiv)
+mkdir -p "$vkd3d_build"
+(
+  cd "$vkd3d_build"
+  CC=x86_64-w64-mingw32-gcc-posix WIDL=x86_64-w64-mingw32-widl \
+    CPPFLAGS="-I$cross_headers" SONAME_LIBVULKAN=vulkan-1.dll \
+    "$vkd3d_repo/configure" --host=x86_64-w64-mingw32 --disable-demos --disable-tests
+  printf '%s\n' 'shader-prerequisites: $(BUILT_SOURCES)' | make -f Makefile -f - shader-prerequisites
+  make -j8 libvkd3d-shader.la
+)
+vkd3d_dll="$vkd3d_build/.libs/libvkd3d-shader-1.dll"
+vkd3d_gcc_runtime=$(x86_64-w64-mingw32-gcc-posix -print-file-name=libgcc_s_seh-1.dll)
+```
+
 Put Meson, Ninja, MinGW-w64 POSIX GCC, bindgen, cbindgen, and the Rust tools
 on `PATH`. Use Rust with the `x86_64-pc-windows-gnu` target installed and
 make libclang available to bindgen. Run from the repository root.
