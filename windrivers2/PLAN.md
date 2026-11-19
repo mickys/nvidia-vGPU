@@ -1,3 +1,27 @@
+## Windows vGPU driver completion criteria
+
+Qualify one integrated source revision and identify each tested SYS, UMD, shader
+compiler, and opt-in WGL ICD by loaded path and SHA-256. Preserve the source
+revision, build flags, manifests, actual process exits, and rollback results.
+Use the following cases to establish completion.
+
+| Area | Evidence required | Current gap |
+| --- | --- | --- |
+| Install and rollback | Complete signed media, deterministic base and optional extension selection, and Code 0 after install and rollback on the assigned guests | Test-signed cold installs work. Live rebind can produce Code 43. Microsoft signing access is unavailable. |
+| Warm restart and recovery | Three consecutive ordinary Windows restarts at Code 0 without cycling the mdev, plus successful recovery from a graphics timeout and a verified post-recovery draw | Inherited ring descriptors block startup. Timeout recovery is unsupported. Preserve the ring ownership check until host quiescence is established. |
+| Desktop | Correct visible pixels on native discard, HWND flip sequential, HWND flip discard, and attached DirectComposition, with a sustained session and no device loss or shell crash | Discard has passed 362 samples on G01. Flip shows gray on G01 and G03 despite correct pre-present pixels. Application-owned shared textures passed on G01. |
+| Direct3D applications | Native D3D10/11 controls with verified readbacks, plus a representative hardware game or benchmark with visible output through launch, rendering and resize | Indexed and textured MRT passed. Standalone .338 FP16 passed on NVIDIA and WARP. Combined .340 NVIDIA FP16 reached six exact checks before its watchdog expired. The games path has an unresolved TDR. |
+| Stock browsers | Hardware WebGL 1 and 2 in a stock browser with sandbox and application control enabled, identified hardware adapter, exact readback and visible canvas | WARP passes. Brave hardware fails before context creation. Code Integrity signing rejection and Viz failure require separate evidence. |
+| OpenGL | Standard WGL loads the signed opt-in ICD, renders a representative OpenGL application and passes visible swaps, resize and an exact readback suite | G04 .350 passed 300 swaps and 20 desktop samples. Broader application compatibility and .351 point and line rendering remain to verify. |
+
+Treat flip presentation and warm restart as the highest-priority driver defects.
+Keep one owner per G01–G04 guest and batch related changes into a single candidate
+per lane. A qualification handoff identifies the active domain UUID, mdev,
+overlay/backing chain, private EFI and TPM, loaded baseline, candidate manifest,
+required check, and rollback. Confirm identities against live state before
+mutating a guest, especially when a powered-off parent and live diagnostic child
+share a lane name. Keep Microsoft signing and stock-browser validation open.
+
 ## Local workspace
 
 Build and validate this lane from `/mnt/workdir/tahoe-and-nvidia-4090`.
