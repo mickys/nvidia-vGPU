@@ -23,6 +23,28 @@ Ordinary warm restart can return Code 43, and timeout recovery, representative
 game workloads, and stock-browser hardware WebGL remain open. The current
 acceptance criteria and lane rules are in [PLAN.md](PLAN.md#windows-vgpu-driver-completion-criteria).
 
+## Read-only PnP capture
+
+In elevated Windows PowerShell, pass the complete assigned PCI instance ID.
+For example, on G03 from the checkout root:
+
+```powershell
+powershell.exe -NoProfile -NonInteractive -File .\windrivers2\tools\capture-wddm-pnp.ps1 -InstanceId 'PCI\VEN_10DE&DEV_26B1&SUBSYS_170E10DE&REV_A1\4&28aa03cd&0&0012' > g03-pnp.log
+```
+
+The default window runs from the guest boot through the capture timestamp.
+An explicit `-StartUtc '2026-11-18T19:31:02Z'` includes retained history.
+Device properties and service state always describe the current capture.
+Matching event XML preserves channel, timestamp, record ID, and payload.
+`ScannedRecords=0` means the query found no events in that window.
+A positive scan count with zero matches means the query returned events
+for other instances or events without the supplied instance. Metadata,
+query, and XML parse errors are labeled and cause exit 1. An unavailable
+`ProblemStatus` stays distinguishable from a raw status of zero.
+
+Run the regression checks on Windows with
+`powershell.exe -NoProfile -NonInteractive -File .\windrivers2\tests\test_capture_wddm_pnp.ps1`.
+
 ## Earlier qualification
 
 Test-signed build .324 reached Code 0 on G04 with the experimental WDDM KMD
