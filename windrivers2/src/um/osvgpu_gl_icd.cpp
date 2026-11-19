@@ -35,6 +35,7 @@ struct Context {
     D3D11_VIEWPORT viewport = {};
     Vertex vertices[max_vertices] = {};
     UINT vertex_count = 0;
+    GLenum primitive = GL_TRIANGLES;
     GLfloat vertex_color[4] = {1, 1, 1, 1};
     bool drawing = false;
     bool tried_draw = false;
@@ -245,11 +246,12 @@ void APIENTRY begin(GLenum mode)
         set_error(GL_INVALID_OPERATION);
         return;
     }
-    if (mode != GL_TRIANGLES) {
+    if (mode != GL_TRIANGLES && mode != GL_TRIANGLE_STRIP && mode != GL_TRIANGLE_FAN) {
         set_error(GL_INVALID_ENUM);
         return;
     }
     current->drawing = true;
+    current->primitive = mode;
     current->vertex_count = 0;
 }
 
@@ -265,7 +267,8 @@ void APIENTRY vertex2f(GLfloat x, GLfloat y)
         set_error(GL_INVALID_OPERATION);
         return;
     }
-    if (current->vertex_count == max_vertices) {
+    const UINT limit = current->primitive == GL_TRIANGLES ? max_vertices : max_vertices / 3 + 2;
+    if (current->vertex_count == limit) {
         set_error(GL_OUT_OF_MEMORY);
         return;
     }
@@ -284,7 +287,11 @@ void APIENTRY end()
         return;
     }
     current->drawing = false;
-    const UINT count = current->vertex_count / 3 * 3;
+    const UINT vertices = current->vertex_count;
+    const GLenum primitive = current->primitive;
+    if (vertices < 3)
+        return;
+    const UINT count = primitive == GL_TRIANGLES ? vertices / 3 * 3 : (vertices - 2) * 3;
     if (!count || !prepare_surface())
         return;
     if (!current->tried_draw) {
@@ -305,7 +312,22 @@ void APIENTRY end()
         return;
     }
     // Keep the shared buffer alive for queued GPU reads. Map orders reuse.
-    memcpy(mapped.pData, current->vertices, count * sizeof(Vertex));
+    const auto *source = current->vertices;
+    auto *target = static_cast<Vertex *>(mapped.pData);
+    if (primitive == GL_TRIANGLES) {
+        memcpy(target, source, count * sizeof(Vertex));
+    } else {
+        for (UINT i = 0; i < vertices - 2; ++i) {
+            if (primitive == GL_TRIANGLE_STRIP) {
+                *target++ = source[i + (i & 1)];
+                *target++ = source[i + 1 - (i & 1)];
+            } else {
+                *target++ = source[0];
+                *target++ = source[i + 1];
+            }
+            *target++ = source[i + 2];
+        }
+    }
     dc->Unmap(current->vertex_buffer, 0);
 
     const UINT stride = sizeof(Vertex), offset = 0;

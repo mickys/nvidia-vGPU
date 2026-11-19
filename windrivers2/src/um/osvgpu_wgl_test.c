@@ -94,14 +94,18 @@ static BOOL check_pixels(BOOL generic)
     return TRUE;
 }
 
-static void draw_frame(const GLubyte color[4])
+static void draw_frame(const GLubyte color[4], GLenum primitive)
 {
     glClearColor(0, 0, 0, 1);
     glClear(GL_COLOR_BUFFER_BIT);
-    glBegin(GL_TRIANGLES);
+    glBegin(primitive);
     glColor4f(color[0] / 255.0f, color[1] / 255.0f, color[2] / 255.0f, 1);
     glVertex2f(-1, -1);
     glVertex2f(1, -1);
+    if (primitive == GL_TRIANGLE_STRIP)
+        glVertex2f(-1, 0);
+    if (primitive == GL_TRIANGLE_FAN)
+        glVertex2f(0, 0);
     glVertex2f(-1, 1);
     glEnd();
 }
@@ -113,7 +117,8 @@ static BOOL check_triangle(const GLubyte color[4])
     glReadPixels(0, 0, width, height, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
     const GLenum error = glGetError();
     if (error != GL_NO_ERROR ||
-        memcmp(pixels[height / 4][width / 4], color, 4) ||
+        memcmp(pixels[height / 4][width / 3], color, 4) ||
+        memcmp(pixels[5 * height / 8][width / 8], color, 4) ||
         memcmp(pixels[3 * height / 4][3 * width / 4], black, sizeof(black))) {
         fprintf(stderr, "Triangle readback failed, GL error %#x\n", error);
         return FALSE;
@@ -152,6 +157,7 @@ static BOOL check_draw_and_swap(HWND wnd, HDC dc, unsigned frames)
 {
     const GLubyte sample_colors[][4] = {{0, 255, 0, 255}, {255, 0, 0, 255}};
     const GLubyte intermediate_color[4] = {0, 0, 255, 255};
+    const GLenum primitives[] = {GL_TRIANGLES, GL_TRIANGLE_STRIP, GL_TRIANGLE_FAN};
     const unsigned sample_interval = 16;
     const ULONGLONG start = GetTickCount64();
     unsigned samples = 0;
@@ -168,7 +174,7 @@ static BOOL check_draw_and_swap(HWND wnd, HDC dc, unsigned frames)
                             frame + 1 == frames;
         const GLubyte *color = sample ? sample_colors[samples % ARRAYSIZE(sample_colors)]
                                       : intermediate_color;
-        draw_frame(color);
+        draw_frame(color, primitives[samples % ARRAYSIZE(primitives)]);
         if (sample && !check_triangle(color))
             return FALSE;
         const GLenum error = glGetError();
