@@ -609,7 +609,8 @@ ICD LONG APIENTRY DrvDescribePixelFormat(HDC, LONG index, ULONG bytes,
     format.dwFlags = PFD_DRAW_TO_WINDOW | PFD_SUPPORT_OPENGL | PFD_DOUBLEBUFFER |
                      PFD_SUPPORT_COMPOSITION;
     format.iPixelType = PFD_TYPE_RGBA;
-    format.cColorBits = 32;
+    // PIXELFORMATDESCRIPTOR counts RGB bitplanes separately from alpha.
+    format.cColorBits = 24;
     format.cRedBits = format.cGreenBits = format.cBlueBits = format.cAlphaBits = 8;
     format.cGreenShift = 8;
     format.cBlueShift = 16;

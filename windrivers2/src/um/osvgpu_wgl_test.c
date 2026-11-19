@@ -53,6 +53,26 @@ static int choose_format(HDC dc, BOOL generic, PIXELFORMATDESCRIPTOR *pfd)
     return 0;
 }
 
+static int choose_gdi_format(HDC dc, PIXELFORMATDESCRIPTOR *pfd)
+{
+    // The fixture uses color only. A zero depth count alone still lets GDI
+    // prefer a format with a depth buffer.
+    const PIXELFORMATDESCRIPTOR request = {
+        .nSize = sizeof(request), .nVersion = 1,
+        .dwFlags = PFD_DRAW_TO_WINDOW | PFD_SUPPORT_OPENGL |
+                   PFD_DOUBLEBUFFER | PFD_DEPTH_DONTCARE,
+        .iPixelType = PFD_TYPE_RGBA, .cColorBits = 24, .cAlphaBits = 8,
+    };
+    const int format = ChoosePixelFormat(dc, &request);
+    printf("ChoosePixelFormat=%d RequestFlags=%#lx ColorBits=%u AlphaBits=%u DepthBits=%u\n",
+           format, request.dwFlags, request.cColorBits, request.cAlphaBits, request.cDepthBits);
+    if (!format || !DescribePixelFormat(dc, format, sizeof(*pfd), pfd))
+        return 0;
+    printf("ReturnedFlags=%#lx ColorBits=%u AlphaBits=%u DepthBits=%u StencilBits=%u\n",
+           pfd->dwFlags, pfd->cColorBits, pfd->cAlphaBits, pfd->cDepthBits, pfd->cStencilBits);
+    return (pfd->dwFlags & PFD_GENERIC_FORMAT) ? 0 : format;
+}
+
 static BOOL check_pixels(BOOL generic)
 {
     const GLfloat colors[][4] = {{2,-1,-1,2}, {-1,2,-1,2}, {-1,-1,2,2}, {2,2,2,-1}};
@@ -258,15 +278,17 @@ static BOOL check_draw_and_swap(HWND wnd, HDC dc, unsigned frames)
 int main(int argc, char **argv)
 {
     const BOOL generic = argc == 2 && strcmp(argv[1], "--generic") == 0;
+    const BOOL gdi = argc > 1 && strcmp(argv[1], "--choose") == 0;
+    const int first = gdi ? 2 : 1;
     unsigned frames = 1;
-    if (argc == 3 && strcmp(argv[1], "--frames") == 0) {
+    if (argc == first + 2 && strcmp(argv[first], "--frames") == 0) {
         char *end;
-        const unsigned long count = strtoul(argv[2], &end, 10);
+        const unsigned long count = strtoul(argv[first + 1], &end, 10);
         if (*end || !count || count > 10000)
             return 2;
         frames = (unsigned)count;
-    } else if (argc != 1 && !generic) {
-        fprintf(stderr, "Usage: %s [--generic | --frames count]\n", argv[0]);
+    } else if (argc != first && !generic) {
+        fprintf(stderr, "Usage: %s [--generic | [--choose] [--frames count]]\n", argv[0]);
         return 2;
     }
     setvbuf(stdout, NULL, _IONBF, 0);
@@ -289,7 +311,7 @@ int main(int argc, char **argv)
     PIXELFORMATDESCRIPTOR pfd = {0};
     HGLRC rc = NULL;
     int result = 1;
-    const int format = choose_format(dc, generic, &pfd);
+    const int format = gdi ? choose_gdi_format(dc, &pfd) : choose_format(dc, generic, &pfd);
     if (!format || !SetPixelFormat(dc, format, &pfd))
         goto done;
     printf("PixelFormat=%d Flags=%#lx AlphaBits=%u PID=%lu\n",
