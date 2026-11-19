@@ -827,6 +827,9 @@ static HRESULT APIENTRY osvgpu_dxgi_present(DXGI_DDI_ARG_PRESENT *args)
         return status;
     }
 #if OSVGPU_DDI_TRACE
+    osvgpu_trace_status("DXGI Present source pitch", (HRESULT)source->desc.pitch);
+    if (destination != NULL)
+        osvgpu_trace_status("DXGI Present destination pitch", (HRESULT)destination->desc.pitch);
     osvgpu_trace_ddi("DXGI Present invoking runtime callback\r\n",
         sizeof("DXGI Present invoking runtime callback\r\n") - 1);
 #endif
