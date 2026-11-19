@@ -294,6 +294,12 @@ $(BUILD)/osvgpu-angle-window-test.exe: src/um/osvgpu_angle_window_test.cpp
 	$(WINCXX) -std=c++17 -Wall -Wextra -Werror -Wno-cast-function-type \
 	  -I"$(ANGLE_INCLUDE)" -static -o $@ $< -ldwmapi -lgdi32
 
+$(BUILD)/osvgpu-angle-rgba8-probe.exe: src/um/osvgpu_angle_rgba8_probe.cpp
+	test -n "$(ANGLE_INCLUDE)"
+	mkdir -p $(BUILD)
+	$(WINCXX) -std=c++17 -Wall -Wextra -Werror -Wno-cast-function-type \
+	  -I"$(ANGLE_INCLUDE)" -static -o $@ $<
+
 $(BUILD)/osvgpu-d3d11-fp16-test.exe: src/um/osvgpu_d3d11_fp16_test.cpp src/um/osvgpu_test_adapter.hpp
 	mkdir -p $(BUILD)
 	$(WINCXX) -std=c++17 -Wall -Wextra -Werror -fno-exceptions -fno-rtti \
