@@ -12,13 +12,14 @@ struct format_case {
     const wchar_t *name;
     DXGI_FORMAT format;
     DXGI_FORMAT srgb;
+    DXGI_FORMAT typeless;
 };
 
 static constexpr format_case formats[] = {
-    {L"bgra8", DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_B8G8R8A8_UNORM_SRGB},
-    {L"rgba8", DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB},
-    {L"rgb10a2", DXGI_FORMAT_R10G10B10A2_UNORM, DXGI_FORMAT_UNKNOWN},
-    {L"rgba16f", DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_UNKNOWN},
+    {L"bgra8", DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_B8G8R8A8_UNORM_SRGB, DXGI_FORMAT_B8G8R8A8_TYPELESS},
+    {L"rgba8", DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, DXGI_FORMAT_R8G8B8A8_TYPELESS},
+    {L"rgb10a2", DXGI_FORMAT_R10G10B10A2_UNORM, DXGI_FORMAT_UNKNOWN, DXGI_FORMAT_UNKNOWN},
+    {L"rgba16f", DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_UNKNOWN, DXGI_FORMAT_UNKNOWN},
 };
 
 static bool report(const char *step, HRESULT hr)
@@ -37,7 +38,8 @@ static void query_format(ID3D11Device *device, DXGI_FORMAT format)
 }
 
 static bool test_texture(ID3D11Device *device, ID3D11Texture2D *back_buffer,
-    DXGI_FORMAT format, const char *label, bool present)
+    DXGI_FORMAT format, const char *label, bool present,
+    DXGI_FORMAT storage_format = DXGI_FORMAT_UNKNOWN)
 {
     ComPtr<ID3D11Texture2D> texture;
     ComPtr<ID3D11RenderTargetView> rtv;
@@ -49,8 +51,9 @@ static bool test_texture(ID3D11Device *device, ID3D11Texture2D *back_buffer,
         D3D11_TEXTURE2D_DESC desc = {};
         desc.Width = desc.Height = 64;
         desc.MipLevels = desc.ArraySize = desc.SampleDesc.Count = 1;
-        desc.Format = format;
+        desc.Format = storage_format == DXGI_FORMAT_UNKNOWN ? format : storage_format;
         desc.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+        printf("StorageFormat=%u\n", static_cast<unsigned>(desc.Format));
         if (!report("CreateTexture2D", device->CreateTexture2D(&desc, nullptr, &texture)))
             return false;
     }
@@ -68,7 +71,11 @@ static bool test_texture(ID3D11Device *device, ID3D11Texture2D *back_buffer,
     }
     if (back_buffer)
         return true;
-    return report("CreateShaderResourceView", device->CreateShaderResourceView(texture.Get(), nullptr, &srv));
+    D3D11_SHADER_RESOURCE_VIEW_DESC view = {};
+    view.Format = format;
+    view.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+    view.Texture2D.MipLevels = 1;
+    return report("CreateShaderResourceView", device->CreateShaderResourceView(texture.Get(), &view, &srv));
 }
 
 static bool test_chain(IDXGIFactory2 *factory, ID3D11Device *device, const format_case &test,
@@ -161,6 +168,13 @@ int wmain(int argc, wchar_t **argv)
         bool ok = test_texture(device.Get(), nullptr, test->format, "offscreen", false);
         if (test->srgb != DXGI_FORMAT_UNKNOWN)
             ok &= test_texture(device.Get(), nullptr, test->srgb, "offscreen-srgb", false);
+        if (test->typeless != DXGI_FORMAT_UNKNOWN) {
+            query_format(device.Get(), test->typeless);
+            ok &= test_texture(device.Get(), nullptr, test->format, "offscreen-typeless-unorm",
+                false, test->typeless);
+            ok &= test_texture(device.Get(), nullptr, test->srgb, "offscreen-typeless-srgb",
+                false, test->typeless);
+        }
         return ok ? 0 : 1;
     }
 
