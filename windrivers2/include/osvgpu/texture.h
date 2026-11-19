@@ -149,6 +149,22 @@ static_assert(sizeof(osvgpu_wddm_indexed_draw)==7144,"indexed draw ABI");
 #else
 _Static_assert(sizeof(struct osvgpu_wddm_indexed_draw)==7144,"indexed draw ABI");
 #endif
+#define OSVGPU_WDDM_COMMAND_TEXTURED_MRT_DRAW 15u
+/* A zero index format selects Draw and requires a zero index record. */
+struct osvgpu_wddm_textured_mrt_draw {
+    struct osvgpu_wddm_indexed_mrt_draw draw;
+    struct osvgpu_draw_textures textures;
+};
+#if defined(__cplusplus)
+static_assert(sizeof(osvgpu_wddm_textured_mrt_draw)==7512,"textured MRT draw ABI");
+#else
+_Static_assert(sizeof(struct osvgpu_wddm_textured_mrt_draw)==7512,"textured MRT draw ABI");
+#endif
+int osvgpu_textured_mrt_draw_validate(const struct osvgpu_wddm_textured_mrt_draw *,
+    size_t,const struct osvgpu_draw_allocation *,size_t,uint32_t *);
+int osvgpu_textured_mrt_draw_prepare(const struct osvgpu_wddm_textured_mrt_draw *,
+    size_t,const struct osvgpu_draw_allocation *,size_t,uint64_t,
+    struct osvgpu_texture_pools *,uint32_t *,size_t,size_t *,uint32_t *);
 int osvgpu_indexed_draw_validate(const struct osvgpu_wddm_indexed_draw *,
     size_t,const struct osvgpu_draw_allocation *,size_t,uint32_t *);
 int osvgpu_indexed_draw_prepare(const struct osvgpu_wddm_indexed_draw *,
@@ -174,11 +190,12 @@ static inline int osvgpu_resource_view_header(const struct osvgpu_draw_allocatio
     if (!status && v->format) output[4] |= 1u << 22;
     return status;
 }
-static inline int osvgpu_textures_validate(const struct osvgpu_draw_textures *t,
-    const struct osvgpu_draw_allocation *allocations,size_t count,uint32_t target)
+static inline int osvgpu_textures_validate_targets(const struct osvgpu_draw_textures *t,
+    const struct osvgpu_draw_allocation *allocations,size_t count,const uint32_t *targets,size_t target_count)
 {
     uint32_t header[8];
-    if(!t || !allocations || !count || count>OSVGPU_DRAW_MAX_ALLOCATIONS || target>=count)return -1;
+    if(!t || !allocations || !count || count>OSVGPU_DRAW_MAX_ALLOCATIONS)return -1;
+    for(size_t i=0;i<target_count;i++)if(targets[i]>=count)return -1;
     for(unsigned stage=0;stage<2;stage++){
         if(t->sampler_mask[stage]&~0xffffu)return -1;
         for(unsigned slot=0;slot<128;slot++){
@@ -188,18 +205,27 @@ static inline int osvgpu_textures_validate(const struct osvgpu_draw_textures *t,
                 continue;
             }
             uint32_t index=t->allocations[stage][slot];
-            if(index>=count || index==target ||
+            if(index>=count ||
                osvgpu_resource_view_header(&allocations[index],v,header))return -1;
             /* Reject writable-target aliasing even through a different index. */
             uint64_t start=allocations[index].gpu_va,end=start+allocations[index].bytes;
-            uint64_t other=allocations[target].gpu_va,bytes=allocations[target].bytes;
-            if(bytes>UINT64_MAX-other || (start<other+bytes && other<end))return -1;
+            for(size_t i=0;i<target_count;i++){
+                const uint32_t target=targets[i];
+                uint64_t other=allocations[target].gpu_va,bytes=allocations[target].bytes;
+                if(index==target || bytes>UINT64_MAX-other ||
+                   (start<other+bytes && other<end))return -1;
+            }
         }
         for(unsigned slot=0;slot<16;slot++)
             if((t->sampler_mask[stage]&(1u<<slot)) &&
                osvgpu_sampler_header(&t->samplers[stage][slot],header))return -1;
     }
     return 0;
+}
+static inline int osvgpu_textures_validate(const struct osvgpu_draw_textures *t,
+    const struct osvgpu_draw_allocation *allocations,size_t count,uint32_t target)
+{
+    return osvgpu_textures_validate_targets(t,allocations,count,&target,1);
 }
 /* Caller supplies non-overlapping output storage and stable, private inputs.
  * Validate before touching output; no large temporary on the kernel stack. */

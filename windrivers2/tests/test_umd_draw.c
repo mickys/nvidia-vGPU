@@ -565,6 +565,24 @@ static HRESULT APIENTRY capture_mrt_draw(HANDLE handle,D3DDDICB_RENDER *render)
     const struct osvgpu_wddm_mrt_draw *packet=device->command_buffer;
     const BOOL indexed=packet->draw.operation==OSVGPU_WDDM_COMMAND_INDEXED_MRT_DRAW;
     assert(packet->target_count==2);
+    if(packet->draw.operation==OSVGPU_WDDM_COMMAND_TEXTURED_MRT_DRAW){
+        const struct osvgpu_wddm_textured_mrt_draw *textured=device->command_buffer;
+        const struct osvgpu_draw_index *index=&textured->draw.index;
+        assert(render->CommandLength==sizeof(*textured) && packet->draw.size==sizeof(*textured));
+        assert(textured->textures.srv_mask[1][0]==8 && textured->textures.sampler_mask[1]==32);
+        assert(textured->textures.allocations[1][3]==4 && packet->additional_targets[0]==5);
+        assert(device->allocation_list[4].hAllocation==110 && !device->allocation_list[4].WriteOperation);
+        assert(device->allocation_list[0].WriteOperation && device->allocation_list[5].WriteOperation);
+        if(index->format){
+            assert(render->NumAllocations==7 && index->format==DXGI_FORMAT_R16_UINT);
+            assert(index->allocation==6 && index->offset==4 && index->base_vertex==-3);
+            assert(device->allocation_list[6].hAllocation==111 && !device->allocation_list[6].WriteOperation);
+        }else{
+            assert(render->NumAllocations==6 && !index->allocation && !index->offset && !index->base_vertex);
+        }
+        submitted++;
+        return S_OK;
+    }
     if(indexed){
         const struct osvgpu_wddm_indexed_mrt_draw *indexed_packet=device->command_buffer;
         assert(render->CommandLength==sizeof(*indexed_packet) && render->NumAllocations==6);
@@ -644,7 +662,8 @@ int main(void)
     osvgpu_umd_resource target={0},buffer={0};
     osvgpu_umd_shader vs={0},ps={0};osvgpu_umd_rtv rtv={0};
     osvgpu_umd_layout layout={0};osvgpu_umd_depth depth={0};osvgpu_umd_raster raster={0};
-    unsigned char command[sizeof(struct osvgpu_wddm_indexed_draw)];D3DDDI_ALLOCATIONLIST refs[OSVGPU_DRAW_MAX_ALLOCATIONS];
+    unsigned char command[sizeof(struct osvgpu_wddm_textured_mrt_draw)];
+    D3DDDI_ALLOCATIONLIST refs[OSVGPU_DRAW_MAX_ALLOCATIONS];
     device.magic=OSVGPU_UMD_DEVICE_HANDLE_MAGIC;device.context_created=TRUE;device.context=(HANDLE)1;
     const DXGI_FORMAT single_sample_formats[]={
         DXGI_FORMAT_R8G8B8A8_UNORM,DXGI_FORMAT_B8G8R8A8_UNORM,
@@ -1011,6 +1030,20 @@ int main(void)
     assert(osvgpu_build_draw(&device,3,2)==DXGI_ERROR_UNSUPPORTED && submitted==10);
     assert(osvgpu_build_draw_internal(&device,3,2,TRUE,-3,1,0)==DXGI_ERROR_UNSUPPORTED &&
         submitted==10);
+    second.allocation=499;
+    bound_sampler.packet_supported=TRUE;
+    device.shader_resources[1][3]=&bound_view;device.samplers[1][5]=&bound_sampler;
+    ps.program.srv_mask[0]=8;ps.program.sampler_mask=32;
+    assert(osvgpu_build_draw(&device,3,2)==S_OK && submitted==11);
+    osvgpu_draw_indexed(h,3,2,-3);
+    assert(submitted==12 && device.last_error==S_OK);
+    sampled_gpu.allocation=second.allocation;
+    assert(osvgpu_build_draw(&device,3,2)==DXGI_ERROR_UNSUPPORTED && submitted==12);
+    sampled_gpu.allocation=110;
+    second_view.mip=1;
+    assert(osvgpu_build_draw(&device,3,2)==DXGI_ERROR_UNSUPPORTED && submitted==12);
+    device.shader_resources[1][3]=NULL;device.samplers[1][5]=NULL;
+    ps.program.srv_mask[0]=0;ps.program.sampler_mask=0;
     callbacks.pfnRenderCb=previous_render;
     device.render_target_count=1;device.render_targets[1]=NULL;
     /* Destroy bound state clears the retained pointer; foreign state is rejected. */

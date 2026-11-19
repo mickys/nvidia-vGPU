@@ -334,7 +334,7 @@ static HRESULT osvgpu_build_draw_internal(osvgpu_umd_device *device,UINT count,U
     struct osvgpu_wddm_indexed_mrt_draw indexed_mrt_packet={0};
     struct osvgpu_wddm_mrt_draw *mrt_packet=&indexed_mrt_packet.mrt;
     if(mrt){
-        if(textured_active || (command.depth_control && !target->desc.flags))
+        if(command.depth_control && !target->desc.flags)
             return OSVGPU_DRAW_REJECTION();
         mrt_packet->target_count=device->render_target_count;
         for(UINT slot=1;slot<mrt_packet->target_count;slot++){
@@ -401,7 +401,8 @@ static HRESULT osvgpu_build_draw_internal(osvgpu_umd_device *device,UINT count,U
         command.pitch = backing->desc.pitch;
     }
     UINT packet_bytes;
-    if(mrt)packet_bytes=indexed?sizeof(indexed_mrt_packet):sizeof(*mrt_packet);
+    if(mrt)packet_bytes=textured_active?sizeof(struct osvgpu_wddm_textured_mrt_draw):
+        indexed?sizeof(indexed_mrt_packet):sizeof(*mrt_packet);
     else packet_bytes=indexed?sizeof(struct osvgpu_wddm_indexed_draw):textured_active?sizeof(textured):sizeof(command);
     if(!device->command_buffer || device->command_buffer_size<packet_bytes ||
         !device->allocation_list || device->allocation_list_size<references)return OSVGPU_DRAW_REJECTION();
@@ -423,9 +424,16 @@ static HRESULT osvgpu_build_draw_internal(osvgpu_umd_device *device,UINT count,U
         }
         mrt_packet->draw=command;
         mrt_packet->draw.size=packet_bytes;
-        mrt_packet->draw.operation=indexed?OSVGPU_WDDM_COMMAND_INDEXED_MRT_DRAW:OSVGPU_WDDM_COMMAND_MRT_DRAW;
         if(indexed)indexed_mrt_packet.index=index;
-        memcpy(device->command_buffer,&indexed_mrt_packet,packet_bytes);
+        if(textured_active){
+            struct osvgpu_wddm_textured_mrt_draw *packet=device->command_buffer;
+            mrt_packet->draw.operation=OSVGPU_WDDM_COMMAND_TEXTURED_MRT_DRAW;
+            packet->draw=indexed_mrt_packet;
+            packet->textures=textured.textures;
+        }else{
+            mrt_packet->draw.operation=indexed?OSVGPU_WDDM_COMMAND_INDEXED_MRT_DRAW:OSVGPU_WDDM_COMMAND_MRT_DRAW;
+            memcpy(device->command_buffer,&indexed_mrt_packet,packet_bytes);
+        }
     }else if(indexed){
         struct osvgpu_wddm_indexed_draw packet={command,textured.textures,
             index.allocation,index.offset,index.format,index.base_vertex};

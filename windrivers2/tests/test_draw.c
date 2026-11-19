@@ -312,11 +312,91 @@ static void test_mrt_draw(void)
         push,OSVGPU_C997_DRAW_MAX_DWORDS,&words)==OSVGPU_DRAW_INVALID && !words);
 }
 
+static void test_textured_mrt_draw(void)
+{
+    struct osvgpu_wddm_textured_mrt_draw packet={0};
+    struct osvgpu_wddm_mrt_draw *mrt=&packet.draw.mrt;
+    mrt->draw=fixture();
+    mrt->draw.size=sizeof(packet);
+    mrt->draw.operation=OSVGPU_WDDM_COMMAND_TEXTURED_MRT_DRAW;
+    mrt->target_count=2;
+    mrt->additional_targets[0]=4 | OSVGPU_DRAW_TARGET_SRGB;
+    mrt->additional_blend[0].write_mask=15;
+    packet.textures.srv_mask[1][0]=1;
+    packet.textures.allocations[1][0]=5;
+    packet.textures.sampler_mask[1]=1;
+    packet.textures.samplers[1][0]=(struct osvgpu_texture_sampler){
+        .address_u=3,.address_v=3,.address_w=3,.mip_filter=1,
+    };
+    struct osvgpu_draw_allocation alloc[]={
+        {0x100000,4096,0,32,16,128,28},
+        {0x200000,4096,OSVGPU_UMD_RESOURCE_BUFFER,512,1,512,0},
+        {0x300000,4096,OSVGPU_UMD_RESOURCE_BUFFER,512,1,512,0},
+        {0x400000,4096,OSVGPU_UMD_RESOURCE_BUFFER,512,1,512,0},
+        {0x500000,4096,0,32,16,128,87},
+        {0x600000,4096,0,4,4,32,28},
+    };
+    struct osvgpu_texture_pools pools;
+    uint32_t push[OSVGPU_C997_DRAW_MAX_DWORDS];
+    uint32_t legacy[OSVGPU_C997_DRAW_MAX_DWORDS];
+    uint32_t reason;
+    size_t words,legacy_words;
+    for(unsigned indexed=0;indexed<2;indexed++){
+        struct osvgpu_wddm_indexed_mrt_draw plain=packet.draw;
+        if(indexed){
+            packet.draw.index=(struct osvgpu_draw_index){3,4,57,-3};
+            mrt->draw.first=100;
+            plain=packet.draw;
+            plain.mrt.draw.size=sizeof(plain);
+            plain.mrt.draw.operation=OSVGPU_WDDM_COMMAND_INDEXED_MRT_DRAW;
+            assert(!osvgpu_encode_c997_indexed_mrt_draw(&plain,sizeof(plain),alloc,6,
+                legacy,OSVGPU_C997_DRAW_MAX_DWORDS,&legacy_words));
+        }else{
+            plain.mrt.draw.size=sizeof(plain.mrt);
+            plain.mrt.draw.operation=OSVGPU_WDDM_COMMAND_MRT_DRAW;
+            assert(!osvgpu_encode_c997_mrt_draw(&plain.mrt,sizeof(plain.mrt),alloc,6,
+                legacy,OSVGPU_C997_DRAW_MAX_DWORDS,&legacy_words));
+        }
+        assert(!osvgpu_textured_mrt_draw_prepare(&packet,sizeof(packet),alloc,6,0x700000,
+            &pools,push,OSVGPU_C997_DRAW_MAX_DWORDS,&words,&reason));
+        uint32_t bind[OSVGPU_TEXTURE_POOL_BIND_WORDS];
+        const size_t vertex=OSVGPU_C997_VERTEX_STATE_DWORDS;
+        assert(!osvgpu_texture_pool_bind(0x700000,bind,OSVGPU_TEXTURE_POOL_BIND_WORDS));
+        assert(words==legacy_words+OSVGPU_TEXTURE_POOL_BIND_WORDS);
+        assert(!memcmp(push,legacy,vertex*sizeof(*push)));
+        assert(!memcmp(push+vertex,bind,sizeof(bind)));
+        assert(!memcmp(push+vertex+OSVGPU_TEXTURE_POOL_BIND_WORDS,legacy+vertex,
+            (legacy_words-vertex)*sizeof(*push)));
+        assert(pools.textures[128][1]==0x600000 && !pools.textures[0][1]);
+        assert(pools.samplers[16][0]==(0x92 | (1u<<13)) && !pools.samplers[0][0]);
+    }
+
+    memset(&pools,0xa5,sizeof(pools));
+    memset(push,0xa5,sizeof(push));
+    packet.textures.allocations[1][0]=4;
+    assert(osvgpu_textured_mrt_draw_prepare(&packet,sizeof(packet),alloc,6,0x700000,
+        &pools,push,OSVGPU_C997_DRAW_MAX_DWORDS,&words,&reason)==OSVGPU_DRAW_INVALID);
+    assert(!words && reason==11 && pools.textures[128][1]==0xa5a5a5a5u &&
+        push[0]==0xa5a5a5a5u);
+    packet.textures.allocations[1][0]=5;
+    alloc[5].gpu_va=alloc[4].gpu_va+32;
+    assert(osvgpu_textured_mrt_draw_validate(&packet,sizeof(packet),alloc,6,&reason)==OSVGPU_DRAW_INVALID);
+    alloc[5].gpu_va=0x600000;
+    assert(osvgpu_textured_mrt_draw_validate(&packet,sizeof(packet)-1,alloc,6,&reason)==OSVGPU_DRAW_INVALID);
+    assert(osvgpu_textured_mrt_draw_prepare(&packet,sizeof(packet),alloc,6,0x700001,
+        &pools,push,OSVGPU_C997_DRAW_MAX_DWORDS,&words,&reason)==OSVGPU_DRAW_INVALID);
+    assert(!words && reason==11 && pools.textures[128][1]==0xa5a5a5a5u &&
+        push[0]==0xa5a5a5a5u);
+    packet.draw.index.format=0;
+    assert(osvgpu_textured_mrt_draw_validate(&packet,sizeof(packet),alloc,6,&reason)==OSVGPU_DRAW_INVALID);
+}
+
 int main(void)
 {
     test_target_blend_equation();
     test_color_attachments();
     test_mrt_draw();
+    test_textured_mrt_draw();
     test_backed_draw();
     test_depth_state();
     struct osvgpu_draw_allocation a[]={

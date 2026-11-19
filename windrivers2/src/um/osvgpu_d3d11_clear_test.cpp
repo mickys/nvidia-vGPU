@@ -13,7 +13,7 @@ static bool check(const char *name, HRESULT result)
 }
 
 static bool bind_draw_pipeline(ID3D11Device *device, ID3D11DeviceContext *context,
-    bool sample_mip, bool mrt, bool indexed)
+    bool sample_mip, bool mrt, bool textured_mrt, bool indexed)
 {
     const char shader[] = R"(
 struct Vertex { float4 position : SV_Position; float4 color : COLOR0; };
@@ -38,6 +38,14 @@ SamplerState point_sampler : register(s0);
 float4 sample_ps(Vertex v) : SV_Target
 {
     return source.SampleLevel(point_sampler, float2(0.5,0.5), 0);
+}
+Targets textured_mrt_ps(Vertex v)
+{
+    float4 color = source.SampleLevel(point_sampler, float2(0.5,0.5), 0);
+    Targets targets;
+    targets.first = color;
+    targets.second = color.brga;
+    return targets;
 }
 )";
     const FLOAT vertices[][8] = {
@@ -70,7 +78,7 @@ float4 sample_ps(Vertex v) : SV_Target
     if (!check("CompileVS", D3DCompile(shader,sizeof(shader)-1,nullptr,nullptr,nullptr,
             "vs","vs_4_0",0,0,&vs_code,nullptr))) goto cleanup;
     if (!check("CompilePS", D3DCompile(shader,sizeof(shader)-1,nullptr,nullptr,nullptr,
-            mrt ? "mrt_ps" : sample_mip ? "sample_ps" : "ps","ps_4_0",0,0,&ps_code,nullptr))) goto cleanup;
+            textured_mrt ? "textured_mrt_ps" : mrt ? "mrt_ps" : sample_mip ? "sample_ps" : "ps","ps_4_0",0,0,&ps_code,nullptr))) goto cleanup;
     if (!check("CreateVS", device->CreateVertexShader(vs_code->GetBufferPointer(),
             vs_code->GetBufferSize(),nullptr,&vs))) goto cleanup;
     if (!check("CreatePS", device->CreatePixelShader(ps_code->GetBufferPointer(),
@@ -110,7 +118,8 @@ int wmain(int argc, wchar_t **argv)
     const bool packed = d24s8 || d32s8;
     const bool depth_copy = packed || (argc >= 2 && wcscmp(argv[1], L"--copy-depth") == 0);
     const bool indexed_mrt = argc >= 2 && wcscmp(argv[1], L"--draw-indexed-mrt") == 0;
-    const bool mrt = indexed_mrt || (argc >= 2 && wcscmp(argv[1], L"--draw-mrt") == 0);
+    const bool textured_mrt = argc >= 2 && wcscmp(argv[1], L"--draw-textured-mrt") == 0;
+    const bool mrt = textured_mrt || indexed_mrt || (argc >= 2 && wcscmp(argv[1], L"--draw-mrt") == 0);
     const bool indexed = indexed_mrt || (argc >= 2 && wcscmp(argv[1], L"--draw-indexed") == 0);
     const bool draw = indexed || mrt || depth_copy || mip_draw || (argc >= 2 && wcscmp(argv[1], L"--draw") == 0);
     if (argc > 3 || (argc == 3 && !warp) || (argc != 1 && !draw)) return 2;
@@ -128,6 +137,7 @@ int wmain(int argc, wchar_t **argv)
     ID3D11Texture2D *second_target = nullptr;
     ID3D11BlendState *mrt_blend = nullptr;
     ID3D11RasterizerState *scissor_state = nullptr;
+    ID3D11Texture2D *sample_texture = nullptr;
     ID3D11RenderTargetView *source_rtv = nullptr;
     ID3D11ShaderResourceView *source_srv = nullptr;
     ID3D11SamplerState *sampler = nullptr;
@@ -176,21 +186,31 @@ int wmain(int argc, wchar_t **argv)
         D3D11_BLEND_DESC blend = {};
         blend.IndependentBlendEnable = TRUE;
         blend.RenderTarget[0].RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL;
-        blend.RenderTarget[1].RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_GREEN;
+        blend.RenderTarget[1].RenderTargetWriteMask = textured_mrt ?
+            D3D11_COLOR_WRITE_ENABLE_ALL : D3D11_COLOR_WRITE_ENABLE_GREEN;
         if (!check("CreateSecondTarget",device->CreateTexture2D(&desc,nullptr,&second_target)) ||
             !check("CreateSecondRTV",device->CreateRenderTargetView(second_target,&rtv,&second_view)) ||
             !check("CreateMrtBlend",device->CreateBlendState(&blend,&mrt_blend))) goto cleanup;
         context->OMSetBlendState(mrt_blend,nullptr,UINT_MAX);
     }
-    if (sample_mip) {
+    if (sample_mip || textured_mrt) {
+        ID3D11Texture2D *source = target;
+        if (textured_mrt) {
+            D3D11_TEXTURE2D_DESC source_desc = desc;
+            source_desc.Width = source_desc.Height = 4;
+            source_desc.BindFlags |= D3D11_BIND_SHADER_RESOURCE;
+            if (!check("CreateSampleTexture",device->CreateTexture2D(&source_desc,nullptr,&sample_texture)))
+                goto cleanup;
+            source = sample_texture;
+        }
         D3D11_SHADER_RESOURCE_VIEW_DESC srv = {};
         srv.Format = desc.Format;
         srv.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
         srv.Texture2D.MipLevels = 1;
-        if (!check("CreateSourceSRV", device->CreateShaderResourceView(target,&srv,&source_srv)))
+        if (!check("CreateSourceSRV", device->CreateShaderResourceView(source,&srv,&source_srv)))
             goto cleanup;
         rtv.Texture2D.MipSlice = 0;
-        if (!check("CreateSourceRTV", device->CreateRenderTargetView(target,&rtv,&source_rtv)))
+        if (!check("CreateSourceRTV", device->CreateRenderTargetView(source,&rtv,&source_rtv)))
             goto cleanup;
         D3D11_SAMPLER_DESC point = {};
         point.Filter = D3D11_FILTER_MIN_MAG_MIP_POINT;
@@ -233,7 +253,7 @@ int wmain(int argc, wchar_t **argv)
         context->OMSetDepthStencilState(depth_equal,0x35);
     }
     if (draw) {
-        if (!bind_draw_pipeline(device,context,sample_mip,mrt,indexed)) goto cleanup;
+        if (!bind_draw_pipeline(device,context,sample_mip,mrt,textured_mrt,indexed || textured_mrt)) goto cleanup;
         context->RSSetViewports(1,&viewport);
         ID3D11RenderTargetView *views[] = {view,second_view};
         context->OMSetRenderTargets(mrt ? 2 : 1,views,nullptr);
@@ -252,14 +272,17 @@ int wmain(int argc, wchar_t **argv)
     }
     for (UINT frame = 0; frame < 32; ++frame) {
         const FLOAT overwritten[4] = {0, 0, 1, 1};
+        const FLOAT untouched[4] = {0, 0, 0, 0};
+        const UINT expected_second = textured_mrt ?
+            (frame & 1 ? 0xffff0000u : 0xff00ff00u) : 0xffffff00u;
         const FLOAT color[4] = {frame & 1 ? 0.0f : 1.0f, frame & 1 ? 1.0f : 0.0f, 0, 1};
         const UINT expected = packed ? (frame % 4 == 0 ? 0xff0000ffu : 0xffff0000u) :
             frame & 1 ? (depth_copy ? 0xffff0000u : 0xff00ff00u) : 0xff0000ffu;
         D3D11_MAPPED_SUBRESOURCE mapped = {};
         UINT bad = 0;
-        context->ClearRenderTargetView(view, overwritten);
-        if (mrt) context->ClearRenderTargetView(second_view,overwritten);
-        if (sample_mip) {
+        context->ClearRenderTargetView(view, textured_mrt ? untouched : overwritten);
+        if (mrt) context->ClearRenderTargetView(second_view,textured_mrt ? untouched : overwritten);
+        if (sample_mip || textured_mrt) {
             ID3D11ShaderResourceView *unbound = nullptr;
             context->PSSetShaderResources(0,1,&unbound);
             context->ClearRenderTargetView(source_rtv,color);
@@ -280,7 +303,7 @@ int wmain(int argc, wchar_t **argv)
             context->OMSetRenderTargets(1,&view,depth_dst_view);
         }
         if (draw) {
-            if (indexed) {
+            if (indexed || (textured_mrt && (frame & 1))) {
                 const bool green = (frame & 1) != 0;
                 context->DrawIndexed(3,green ? 4 : 1,green ? 2 : -2);
             } else {
@@ -313,7 +336,8 @@ int wmain(int argc, wchar_t **argv)
         }
         context->Unmap(staging, 0);
         printf("Frame=%u Operation=%s Expected=%08x Mismatches=%u/2048\n",
-            frame, indexed ? "draw-indexed" : mip_draw ? "draw-mip" : draw ? "draw" : "clear", expected, bad);
+            frame, textured_mrt ? (frame & 1 ? "textured-mrt-indexed" : "textured-mrt") :
+            indexed ? "draw-indexed" : mip_draw ? "draw-mip" : draw ? "draw" : "clear", expected, bad);
         if (bad) goto cleanup;
         if (mrt) {
             context->CopyResource(staging,second_target);
@@ -326,14 +350,20 @@ int wmain(int argc, wchar_t **argv)
             for (UINT y=0;y<desc.Height;y++) {
                 const auto *row = reinterpret_cast<const UINT *>(
                     static_cast<const BYTE *>(mapped.pData)+static_cast<SIZE_T>(y)*mapped.RowPitch);
-                for (UINT x=0;x<desc.Width;x++) bad += row[x] != 0xffffff00u;
+                for (UINT x=0;x<desc.Width;x++) {
+                    if (row[x] == expected_second) continue;
+                    if (bad < 8)
+                        printf("Mismatch Target=1 x=%u y=%u got=%08x expected=%08x\n",x,y,row[x],expected_second);
+                    ++bad;
+                }
             }
             context->Unmap(staging,0);
-            printf("Frame=%u Target=1 Mismatches=%u/2048\n",frame,bad);
+            printf("Frame=%u Target=1 Expected=%08x Mismatches=%u/2048\n",frame,expected_second,bad);
             if (bad) goto cleanup;
         }
     }
-    puts(indexed_mrt ? "PASS: D3D11 32 indexed draws to two targets, 131072 exact pixels" :
+    puts(textured_mrt ? "PASS: D3D11 16 Draw + 16 DrawIndexed with texture sampling and two targets, 131072 exact pixels" :
+        indexed_mrt ? "PASS: D3D11 32 indexed draws to two targets, 131072 exact pixels" :
         indexed ? "PASS: D3D11 32 indexed draws, 65536 exact pixels, no device removal" :
         draw ? "PASS: D3D11 32 shader draws, exact runtime-map readback" :
         "PASS: D3D11 32 frames, 64 vGPU clears, exact runtime-map readback");
@@ -350,6 +380,7 @@ cleanup:
     if (sampler) sampler->Release();
     if (source_srv) source_srv->Release();
     if (source_rtv) source_rtv->Release();
+    if (sample_texture) sample_texture->Release();
     if (scissor_state) scissor_state->Release();
     if (view) view->Release();
     if (staging) staging->Release();
