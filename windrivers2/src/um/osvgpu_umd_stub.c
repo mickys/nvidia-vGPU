@@ -974,6 +974,13 @@ static HRESULT APIENTRY osvgpu_dxgi_rotate(DXGI_DDI_ARG_ROTATE_RESOURCE_IDENTITI
     return S_OK;
 }
 
+static BOOL osvgpu_dxgi_blt_layout_valid(const osvgpu_umd_resource_desc *desc)
+{
+    return desc->width && desc->height &&
+        (UINT64)desc->width * sizeof(ULONG) <= desc->pitch &&
+        (UINT64)desc->height * desc->pitch <= desc->allocation_bytes;
+}
+
 static HRESULT APIENTRY osvgpu_dxgi_blt(DXGI_DDI_ARG_BLT *args)
 {
     osvgpu_umd_device *device;
@@ -1001,6 +1008,15 @@ static HRESULT APIENTRY osvgpu_dxgi_blt(DXGI_DDI_ARG_BLT *args)
         args->DstRight - args->DstLeft != source->desc.width ||
         args->DstBottom - args->DstTop != source->desc.height)
         return DXGI_ERROR_UNSUPPORTED;
+    if (!source->allocation || !destination->allocation ||
+        source->allocation == destination->allocation ||
+        !osvgpu_dxgi_blt_layout_valid(&source->desc) ||
+        !osvgpu_dxgi_blt_layout_valid(&destination->desc))
+        return E_INVALIDARG;
+
+    /* DXGI supplies the copy rectangle for a presentation Blt. Submit
+     * pending work, then use blocking runtime locks to synchronize access
+     * to each allocation and copy with its own byte pitch. */
     status = osvgpu_submit_pending_render(device);
     if (FAILED(status))
         return status;
@@ -1010,25 +1026,34 @@ static HRESULT APIENTRY osvgpu_dxgi_blt(DXGI_DDI_ARG_BLT *args)
     status = device->callbacks->pfnLockCb(device->runtime_device.handle, &source_lock);
     if (FAILED(status))
         return status;
+    if (!source_lock.pData) {
+        status = E_FAIL;
+        goto unlock_source;
+    }
     destination_lock.hAllocation = destination->allocation;
     destination_lock.Flags.LockEntire = TRUE;
     destination_lock.Flags.WriteOnly = TRUE;
     status = device->callbacks->pfnLockCb(device->runtime_device.handle, &destination_lock);
     if (SUCCEEDED(status)) {
-        if (source_lock.pData == NULL || destination_lock.pData == NULL) {
+        if (destination_lock.pData == NULL) {
             status = E_FAIL;
         } else {
             for (y = 0; y < source->desc.height; ++y) {
-                const ULONG *src = (const ULONG *)((const BYTE *)source_lock.pData +
-                    (SIZE_T)y * source->desc.pitch);
-                ULONG *dst = (ULONG *)((BYTE *)destination_lock.pData +
-                    (SIZE_T)(args->DstTop + y) * destination->desc.pitch) + args->DstLeft;
+                const BYTE *src = (const BYTE *)source_lock.pData +
+                    (SIZE_T)y * source->desc.pitch;
+                BYTE *dst = (BYTE *)destination_lock.pData +
+                    (SIZE_T)(args->DstTop + y) * destination->desc.pitch +
+                    (SIZE_T)args->DstLeft * sizeof(ULONG);
                 if (source->desc.format == destination->desc.format)
                     memcpy(dst, src, (SIZE_T)source->desc.width * sizeof(ULONG));
-                else
-                    for (x = 0; x < source->desc.width; ++x)
-                        dst[x] = (src[x] & 0xff00ff00u) |
-                            ((src[x] & 0xffu) << 16) | ((src[x] >> 16) & 0xffu);
+                else {
+                    for (x = 0; x < source->desc.width; ++x, src += 4, dst += 4) {
+                        dst[0] = src[2];
+                        dst[1] = src[1];
+                        dst[2] = src[0];
+                        dst[3] = src[3];
+                    }
+                }
             }
         }
         unlock.NumAllocations = 1;
@@ -1036,6 +1061,7 @@ static HRESULT APIENTRY osvgpu_dxgi_blt(DXGI_DDI_ARG_BLT *args)
         unlock_status = device->callbacks->pfnUnlockCb(device->runtime_device.handle, &unlock);
         if (SUCCEEDED(status)) status = unlock_status;
     }
+unlock_source:
     unlock.NumAllocations = 1;
     unlock.phAllocations = &source_lock.hAllocation;
     unlock_status = device->callbacks->pfnUnlockCb(device->runtime_device.handle, &unlock);

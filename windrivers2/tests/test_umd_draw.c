@@ -324,6 +324,134 @@ static void test_dxgi_blt_rejects_non_linear_color(void)
     assert(osvgpu_dxgi_blt(&args) == DXGI_ERROR_UNSUPPORTED);
 }
 
+enum { BLT_WIDTH = 316, BLT_ROWS = 5, BLT_TIGHT = 1264, BLT_PADDED = 1280 };
+
+struct pitch_blt_fixture {
+    BYTE source[BLT_ROWS * BLT_PADDED];
+    BYTE destination[BLT_ROWS * BLT_PADDED];
+    UINT rendered, locks, unlocks;
+    HRESULT destination_lock_status;
+};
+
+static HRESULT APIENTRY pitch_blt_render(HANDLE handle, D3DDDICB_RENDER *render)
+{
+    struct pitch_blt_fixture *f = handle;
+    assert(!f->locks && render->NumAllocations == 1);
+    ++f->rendered;
+    return S_OK;
+}
+
+static HRESULT APIENTRY pitch_blt_lock(HANDLE handle, D3DDDICB_LOCK *lock)
+{
+    struct pitch_blt_fixture *f = handle;
+    assert(f->rendered == 1 && lock->Flags.LockEntire &&
+        !lock->Flags.DonotWait && !lock->Flags.Discard);
+    if (++f->locks == 1) {
+        assert(lock->hAllocation == 100 && lock->Flags.ReadOnly && !lock->Flags.WriteOnly);
+        lock->pData = f->source;
+    } else {
+        assert(f->locks == 2 && lock->hAllocation == 101 &&
+            lock->Flags.WriteOnly && !lock->Flags.ReadOnly);
+        if (FAILED(f->destination_lock_status))
+            return f->destination_lock_status;
+        lock->pData = f->destination;
+    }
+    return S_OK;
+}
+
+static HRESULT APIENTRY pitch_blt_unlock(HANDLE handle, CONST D3DDDICB_UNLOCK *unlock)
+{
+    struct pitch_blt_fixture *f = handle;
+    assert(f->locks == 2 && unlock->NumAllocations == 1);
+    const D3DKMT_HANDLE expected =
+        SUCCEEDED(f->destination_lock_status) && !f->unlocks ? 101 : 100;
+    assert(*unlock->phAllocations == expected);
+    ++f->unlocks;
+    return S_OK;
+}
+
+static BYTE pitch_blt_pixel(UINT row, UINT byte)
+{
+    return (BYTE)(row * 37 + byte * 13);
+}
+
+static void test_dxgi_present_blt_pitch(void)
+{
+    struct pitch_blt_fixture f = {0};
+    D3DDDI_DEVICECALLBACKS callbacks = {.pfnRenderCb = pitch_blt_render,
+        .pfnLockCb = pitch_blt_lock, .pfnUnlockCb = pitch_blt_unlock};
+    UINT command = 0;
+    D3DDDI_ALLOCATIONLIST allocation = {.hAllocation = 100, .WriteOperation = TRUE};
+    osvgpu_umd_device device = {.magic = OSVGPU_UMD_DEVICE_HANDLE_MAGIC,
+        .runtime_device = {&f}, .callbacks = &callbacks, .context_created = TRUE,
+        .context = (HANDLE)1, .command_buffer = &command, .command_buffer_size = sizeof(command),
+        .allocation_list = &allocation, .allocation_list_size = 1,
+        .pending_command_bytes = sizeof(command), .pending_allocations = 1,
+        .gpu_color_copy = TRUE};
+    osvgpu_umd_resource source, destination;
+    DXGI_DDI_ARG_BLT args = {.hDevice = (DXGI_DDI_HDEVICE)(ULONG_PTR)&device,
+        .hSrcResource = (DXGI_DDI_HRESOURCE)(ULONG_PTR)&source,
+        .hDstResource = (DXGI_DDI_HRESOURCE)(ULONG_PTR)&destination,
+        .DstLeft = 2, .DstTop = 1, .DstRight = BLT_WIDTH, .DstBottom = BLT_ROWS - 1,
+        .Rotate = DXGI_DDI_MODE_ROTATION_IDENTITY};
+    args.Flags.Present = TRUE;
+
+    for (UINT src_pitch = BLT_TIGHT; src_pitch <= BLT_PADDED; src_pitch += 16) {
+        for (UINT dst_pitch = BLT_TIGHT; dst_pitch <= BLT_PADDED; dst_pitch += 16) {
+            osvgpu_umd_standard_desc desc = {.magic = OSVGPU_WDDM_PRIMARY_MAGIC,
+                .version = OSVGPU_WDDM_PRIMARY_VERSION, .size = sizeof(desc),
+                .width = BLT_WIDTH - 2, .height = BLT_ROWS - 2, .pitch = src_pitch,
+                .format = DXGI_FORMAT_B8G8R8A8_UNORM,
+                .allocation_bytes = sizeof(f.source)};
+            D3DDDI_OPENALLOCATIONINFO info = {.hAllocation = 100,
+                .pPrivateDriverData = &desc, .PrivateDriverDataSize = sizeof(desc)};
+            D3D10DDIARG_OPENRESOURCE open = {.NumAllocations = 1, .pOpenAllocationInfo = &info};
+            osvgpu_open_resource((D3D10DDI_HDEVICE){&device}, &open,
+                (D3D10DDI_HRESOURCE){&source}, (D3D10DDI_HRTRESOURCE){0});
+            desc.width = BLT_WIDTH;
+            desc.height = BLT_ROWS;
+            desc.pitch = dst_pitch;
+            info.hAllocation = 101;
+            osvgpu_open_resource((D3D10DDI_HDEVICE){&device}, &open,
+                (D3D10DDI_HRESOURCE){&destination}, (D3D10DDI_HRTRESOURCE){0});
+            assert(source.allocated && destination.allocated);
+            assert(source.desc.pitch == src_pitch && destination.desc.pitch == dst_pitch);
+
+            memset(f.source, 0xa5, sizeof(f.source));
+            for (UINT row = 0; row < BLT_ROWS - 2; ++row)
+                for (UINT byte = 0; byte < (BLT_WIDTH - 2) * 4; ++byte)
+                    f.source[row * src_pitch + byte] = pitch_blt_pixel(row, byte);
+
+            for (UINT fail = 0; fail <= 1; ++fail) {
+                f.rendered = f.locks = f.unlocks = 0;
+                f.destination_lock_status = fail ? E_ACCESSDENIED : S_OK;
+                memset(f.destination, 0xcc, sizeof(f.destination));
+                device.render_pending = TRUE;
+                assert(osvgpu_dxgi_blt(&args) == f.destination_lock_status);
+                assert(f.rendered == 1 && f.locks == 2 && f.unlocks == (fail ? 1u : 2u));
+
+                for (UINT row = 0; row < BLT_ROWS; ++row)
+                    for (UINT byte = 0; byte < dst_pitch; ++byte) {
+                        BYTE expected = 0xcc;
+                        if (!fail && row > 0 && row < BLT_ROWS - 1 &&
+                            byte >= 8 && byte < BLT_WIDTH * 4)
+                            expected = pitch_blt_pixel(row - 1, byte - 8);
+                        assert(f.destination[row * dst_pitch + byte] == expected);
+                    }
+                for (UINT byte = BLT_ROWS * dst_pitch; byte < sizeof(f.destination); ++byte)
+                    assert(f.destination[byte] == 0xcc);
+            }
+
+            /* Invalid backing must fail before submit or any allocation lock. */
+            f.rendered = f.locks = f.unlocks = 0;
+            destination.desc.allocation_bytes = BLT_ROWS * dst_pitch - 1;
+            assert(osvgpu_dxgi_blt(&args) == E_INVALIDARG);
+            assert(!f.rendered && !f.locks && !f.unlocks);
+        }
+    }
+    puts("DXGI Present Blt: independent 1264/1280 strides, clipping, padding and lock failure passed");
+}
+
 static BOOL fail_present_allocation;
 static HRESULT present_allocation_error;
 static void APIENTRY present_error_test(D3D10DDI_HRTCORELAYER core, HRESULT error)
@@ -1258,6 +1386,7 @@ int main(int argc, char **argv)
     test_rotate_present_resources();
     test_dxgi_residency();
     test_dxgi_blt_rejects_non_linear_color();
+    test_dxgi_present_blt_pitch();
     test_event_query();
     test_present_resource();test_buffer_srv();test_index_binding();
     osvgpu_umd_device device={0};D3D10DDI_HDEVICE h={&device};
