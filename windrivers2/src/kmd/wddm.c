@@ -5775,9 +5775,11 @@ static NTSTATUS APIENTRY osvgpu_wddm_create_context(
      * uninitialized bytes advertise optional capabilities or reserved bits. */
     RtlZeroMemory(&args->ContextInfo, sizeof(args->ContextInfo));
     args->ContextInfo.DmaBufferSegmentSet = 1;
-    /* Expanded view/LOD/blend/stencil packets are 7128 bytes; GPU push data remains bounded
-     * by the existing one-page encoder and semaphore layout. */
-    args->ContextInfo.DmaBufferSize = 2 * PAGE_SIZE;
+    /* Textured MRT is the largest draw packet. GPU push data still fits
+     * the existing one-page encoder and semaphore layout. */
+    enum { dma_buffer_size = 2 * PAGE_SIZE };
+    C_ASSERT(sizeof(struct osvgpu_wddm_textured_mrt_draw) <= dma_buffer_size);
+    args->ContextInfo.DmaBufferSize = dma_buffer_size;
     args->ContextInfo.DmaBufferPrivateDataSize =
         sizeof(osvgpu_wddm_dma_private);
     if (args->Flags.GdiContext) {
