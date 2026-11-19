@@ -219,3 +219,29 @@ interactive run. Headless D3D11 failed to create the WebGL 2 context both
 with and without `--ignore-gpu-blocklist`, with a GPU-process exit in each
 run. These browser results leave GPU initialization and visible hardware
 presentation to be verified with the rebuilt signed package.
+
+### G01 stock Brave and Firefox results
+
+On November 19, 2026, Brave 1.100.58 passed all 12 readbacks in each of
+four runs (default and WARP, WebGL 1 and 2). ANGLE and GPU-process engine
+samples identified Microsoft Basic Render Driver. The browser window on
+the OSVGPU-owned DISPLAY2 showed all four expected color quadrants and a
+moving marker. The taskbar clipped part of the marker. Firefox 160.0.1
+passed WebGL 1 readbacks on Microsoft Basic Render Driver, with its
+first-run dialog obscuring the visible workload. Firefox's WebGL 2 gate
+stopped context creation before adapter selection.
+
+With explicit NVIDIA adapter selection, Brave reported PCI `10de:26b1`,
+LUID `00000000:00006d81`, and an active GPU sandbox. Both modes logged
+fatal Skia output-surface errors and three GPU-process crashes. WebGL 1
+also logged a D3D11 Texture2D failure with HRESULT `0x8007000e`. The log
+does not provide the texture descriptor. Neither run delivered hardware
+WebGL pixel readback. Windows PnP continued to report the signed .326
+miniport at Code 0. The adapter version in Brave's renderer report was .325.
+
+The private archive at
+`/tmp/g01-stock-edbee0a/g01-stock-browser-evidence.zip` has SHA-256
+`62ac8260d0087d35f2bcf6ad558bb0e5bbfc21dedd6d1afc34cc1601c5616424`.
+See `software-pixel-checks.txt`, the `current/brave-luid-gl*-browser.log`
+and matching GPU JSON files, and `guest-health.txt`. Browser sandbox and
+Windows policy settings were retained.
