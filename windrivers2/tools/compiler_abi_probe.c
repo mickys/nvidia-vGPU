@@ -21,7 +21,8 @@ static int save(const char *path,const void *data,size_t bytes)
 int main(int argc,char **argv)
 {
     if(argc!=5 && argc!=6)return 2;
-    uint32_t expected_cb=0;int bound_cb=0,frontend_failure=0,textured=0;
+    uint32_t expected_cb=0,expected_srv=0,expected_sampler=0;
+    int bound_cb=0,frontend_failure=0,tutorial07=0;
     if(argc==6 && !strncmp(argv[5],"--cb-mask=",10)){
         char *end;unsigned long mask=strtoul(argv[5]+10,&end,0);
         if(*end || end==argv[5]+10 || mask>0x3fff)return 2;
@@ -29,7 +30,11 @@ int main(int argc,char **argv)
     }else if(argc==6 && !strcmp(argv[5],"--expect-frontend-failure")){
         bound_cb=1;frontend_failure=1;
     }else if(argc==6 && !strcmp(argv[5],"--texture-t3-s5")){
-        textured=1;bound_cb=1;
+        expected_srv=1u<<3;expected_sampler=1u<<5;bound_cb=1;
+    }else if(argc==6 && !strcmp(argv[5],"--tutorial07-ps")){
+        expected_cb=1u<<2;expected_srv=1;expected_sampler=1;tutorial07=1;
+    }else if(argc==6 && !strcmp(argv[5],"--tutorial07-vs")){
+        expected_cb=7;tutorial07=1;
     }else if(argc==6 && strcmp(argv[5],"--expect-unsupported"))return 2;
     char dll_path[32768]; DWORD length=GetFullPathNameA(argv[1],sizeof(dll_path),dll_path,NULL);
     if(!length || length>=sizeof(dll_path))return 2;
@@ -71,7 +76,12 @@ int main(int argc,char **argv)
         }
     }
     if(bound_cb)req.flags=OSVGPU_COMPILE_BOUND_CBUFS;
-    if(textured)req.flags|=OSVGPU_COMPILE_BOUND_TEXTURES;
+    if(expected_srv)req.flags|=OSVGPU_COMPILE_BOUND_TEXTURES;
+    if(tutorial07){
+        if(req.stage!=(expected_srv ? 0u : 1u))return 1;
+        req.flags=OSVGPU_COMPILE_BOUND_CBUFS | OSVGPU_COMPILE_BOUND_TEXTURES |
+            OSVGPU_COMPILE_ZERO_BASED_VERTEX_ID | OSVGPU_COMPILE_BUFFER_LOADS;
+    }
     struct osvgpu_compiled_program out={.size=sizeof(out),.abi=OSVGPU_COMPILER_ABI};char error[1024]={0};
     int status=compile(&req,&out,error,sizeof(error));
     printf("CompileStatus=%d Error=%s\n",status,error);
@@ -89,8 +99,13 @@ int main(int argc,char **argv)
         puts("PASS: repeated frontend failure cleanup, no native output");return 0;
     }
     if(status || !out.code || !out.code_bytes || out.cb_mask!=expected_cb)return 1;
-    if(textured && (out.srv_mask[0]!=8 || out.srv_mask[1] || out.srv_mask[2] || out.srv_mask[3] || out.sampler_mask!=32))return 1;
-    printf("Stage=%u SM=%u CodeBytes=%u Gprs=%u CbMask=%u\n",out.stage,out.sm,out.code_bytes,out.gprs,out.cb_mask);
+    if((expected_srv || tutorial07) && (out.srv_mask[0]!=expected_srv || out.srv_mask[1] ||
+        out.srv_mask[2] || out.srv_mask[3] || out.sampler_mask!=expected_sampler))return 1;
+    if(tutorial07 && (out.stage!=req.stage || out.sm!=req.sm || out.local_bytes ||
+        out.code_bytes%16 || !out.gprs || out.gprs>255 || out.buffer_mask[0] ||
+        out.buffer_mask[1] || out.buffer_mask[2] || out.buffer_mask[3]))return 1;
+    printf("Stage=%u SM=%u CodeBytes=%u Gprs=%u CbMask=%u SrvMask0=%u SamplerMask=%u\n",
+        out.stage,out.sm,out.code_bytes,out.gprs,out.cb_mask,out.srv_mask[0],out.sampler_mask);
     void *owned=out.code;
     if(compile(&req,&out,error,sizeof(error))!=OSVGPU_COMPILE_INVALID || out.code!=owned)return 1;
     if(save(argv[3],out.code,out.code_bytes) || save(argv[4],out.sph,sizeof(out.sph)))return 1;
