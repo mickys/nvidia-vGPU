@@ -364,7 +364,7 @@ $(BUILD)/osvgpu-umd-probe.exe: src/um/osvgpu_umd_probe.c include/osvgpu/umd_prot
 	$(WINCC) -std=c11 -Wall -Wextra -Werror -Iinclude -municode -o $@ $<
 
 # CPU-only executable exercising actual UMD callbacks with a mocked RenderCb.
-$(BUILD)/test_umd_draw.exe: tests/test_umd_draw.c tests/test_umd_copy.inc tests/test_umd_mip.inc tests/test_umd_blend.inc tests/test_umd_hazard.inc include/osvgpu/texture.h src/draw.c src/wire.c $(BUILD)/osvgpu-wddm-umd.dll
+$(BUILD)/test_umd_draw.exe: tests/test_umd_draw.c tests/test_umd_msaa.inc tests/test_umd_copy.inc tests/test_umd_mip.inc tests/test_umd_blend.inc tests/test_umd_hazard.inc include/osvgpu/texture.h src/draw.c src/wire.c $(BUILD)/osvgpu-wddm-umd.dll
 	$(WINCC) -std=c11 -Wall -Wextra -Werror -Iinclude \
 	  -DD3D_UMD_INTERFACE_VERSION=$(OSVGPU_D3D_UMD_INTERFACE_VERSION) \
 	  -DOSVGPU_ENABLE_D3D10_CLEAR=1 -DOSVGPU_INTERNAL_RGBA8_4X=1 -DOSVGPU_DDI_TRACE=0 \
