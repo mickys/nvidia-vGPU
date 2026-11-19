@@ -29,6 +29,9 @@ try {
   if (!gl) throw new Error("WebGL 2 context creation failed");
 
   const debug = gl.getExtension("WEBGL_debug_renderer_info");
+  result.rendererInfoAvailable = debug !== null;
+  result.webglVersion = gl.getParameter(gl.VERSION);
+  result.maskedRenderer = gl.getParameter(gl.RENDERER);
   result.renderer = debug ? gl.getParameter(debug.UNMASKED_RENDERER_WEBGL) : null;
   result.vendor = debug ? gl.getParameter(debug.UNMASKED_VENDOR_WEBGL) : null;
 
@@ -119,6 +122,13 @@ try {
         if (pixels.some(p => p.expected.some((value, i) => value !== p.actual[i]))) {
           throw new Error("Pixel mismatch");
         }
+        const rect = canvas.getBoundingClientRect();
+        result.presentationSamples = pixels.map(({ x, y, expected }) => ({
+          viewportX: rect.left + (x + 0.5) * rect.width / canvas.width,
+          viewportY: rect.top + (canvas.height - y - 0.5) * rect.height / canvas.height,
+          expectedRgb: expected.slice(0, 3)
+        }));
+        result.devicePixelRatio = window.devicePixelRatio;
       }
       const error = gl.getError();
       if (error !== gl.NO_ERROR) throw new Error("GL error 0x" + error.toString(16));

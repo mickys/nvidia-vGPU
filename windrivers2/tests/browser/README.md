@@ -2,6 +2,19 @@
 
 The workload draws an indexed, textured quad with WebGL 2 and moves a white marker on every animation frame for 30 seconds. It checks six exact RGBA pixels on the first and last frames and reports context loss, GL errors and frame intervals. Keep the window foregrounded at the same display resolution, scale and refresh rate for each run. The frame intervals measure browser animation callbacks. Use an interactive console recording of the moving marker and four colored quadrants to verify presentation.
 
+The last `presentationSamples` values identify the expected RGB and
+viewport-relative CSS coordinates for the final frame. Keep the page at
+the same scroll position and zoom when saving a viewport screenshot.
+For a window or desktop capture, also account for the viewport's origin
+inside the capture. The pixel ratio is included for captures at device
+resolution.
+
+Firefox can report the graphics and WebGL adapters in `about:support`.
+Capture that report and the probe JSON from the same profile. A null
+renderer or the masked `WebKit WebGL` string does not identify the
+adapter. Use the browser graphics report and process engine evidence
+to establish hardware acceleration.
+
 ## Confirm the target and record the baseline
 
 Run from the Linux checkout. Confirm that the active and persistent disk paths are the expected assigned Windows image and that the active display device references the expected slice. Retain these records with the baseline evidence.
