@@ -109,9 +109,10 @@ int wmain(int argc, wchar_t **argv)
     const bool d32s8 = argc >= 2 && wcscmp(argv[1], L"--copy-d32s8") == 0;
     const bool packed = d24s8 || d32s8;
     const bool depth_copy = packed || (argc >= 2 && wcscmp(argv[1], L"--copy-depth") == 0);
-    const bool mrt = argc >= 2 && wcscmp(argv[1], L"--draw-mrt") == 0;
-    const bool indexed = argc >= 2 && wcscmp(argv[1], L"--draw-indexed") == 0;
-    const bool draw = indexed || mrt || depth_copy || mip_draw || (argc == 2 && wcscmp(argv[1], L"--draw") == 0);
+    const bool indexed_mrt = argc >= 2 && wcscmp(argv[1], L"--draw-indexed-mrt") == 0;
+    const bool mrt = indexed_mrt || (argc >= 2 && wcscmp(argv[1], L"--draw-mrt") == 0);
+    const bool indexed = indexed_mrt || (argc >= 2 && wcscmp(argv[1], L"--draw-indexed") == 0);
+    const bool draw = indexed || mrt || depth_copy || mip_draw || (argc >= 2 && wcscmp(argv[1], L"--draw") == 0);
     if (argc > 3 || (argc == 3 && !warp) || (argc != 1 && !draw)) return 2;
     const D3D11_VIEWPORT viewport = fractional ?
         D3D11_VIEWPORT{8.75f,4.25f,23.5f,19.5f,0,1} :
@@ -332,7 +333,8 @@ int wmain(int argc, wchar_t **argv)
             if (bad) goto cleanup;
         }
     }
-    puts(indexed ? "PASS: D3D11 32 indexed draws, 65536 exact pixels, no device removal" :
+    puts(indexed_mrt ? "PASS: D3D11 32 indexed draws to two targets, 131072 exact pixels" :
+        indexed ? "PASS: D3D11 32 indexed draws, 65536 exact pixels, no device removal" :
         draw ? "PASS: D3D11 32 shader draws, exact runtime-map readback" :
         "PASS: D3D11 32 frames, 64 vGPU clears, exact runtime-map readback");
     result = 0;
