@@ -66,9 +66,11 @@ static void osvgpu_trace_ddi(const char *message, DWORD length)
         int count = MultiByteToWideChar(CP_UTF8, 0, message, length, wide, ARRAYSIZE(wide) - 1);
         if (count > 0) {
             wide[count] = L'\0';
-            (void)EventWriteString(osvgpu_ddi_trace_handle, 4, 0, wide);
+            if (EventWriteString(osvgpu_ddi_trace_handle, 4, 0, wide) == ERROR_SUCCESS)
+                return;
         }
     }
+    /* Keep the legacy log available when ETW is unavailable. */
     HANDLE file = CreateFileA("C:\\ProgramData\\osvgpu\\umd-ddi-trace.txt",
         FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
         OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
