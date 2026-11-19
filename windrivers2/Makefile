@@ -237,6 +237,11 @@ $(BUILD)/osvgpu-display-modes-test.exe: src/um/osvgpu_display_modes_test.cpp
 	$(CLANGXX) --target=x86_64-w64-windows-gnu -std=c++17 -Wall -Wextra -Werror \
 	  -fno-exceptions -fno-rtti -nostdlib++ -municode -o $@ $<
 
+$(BUILD)/osvgpu-d3d11-surface-test.exe: src/um/osvgpu_d3d11_surface_test.cpp src/um/osvgpu_test_adapter.hpp
+	mkdir -p $(BUILD)
+	$(WINCXX) -std=c++17 -Wall -Wextra -Werror -fno-exceptions -fno-rtti \
+	  -static -municode -o $@ $< -ld3d11 -ldxgi
+
 $(BUILD)/osvgpu-d3d11-clear-test.exe: src/um/osvgpu_d3d11_clear_test.cpp src/um/osvgpu_test_adapter.hpp
 	mkdir -p $(BUILD)
 	$(CLANGXX) --target=x86_64-w64-windows-gnu -std=c++17 -Wall -Wextra -Werror \
