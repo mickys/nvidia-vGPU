@@ -184,6 +184,39 @@ static void test_texture_updates(void)
     assert(device.last_error==S_OK && update_locks==3 && update_unlocks==3);
     assert(!memcmp(update_memory+4,source,8));
 }
+static void test_rotate_present_resources(void)
+{
+    osvgpu_umd_device device = {0};
+    device.magic = OSVGPU_UMD_DEVICE_HANDLE_MAGIC;
+    osvgpu_umd_resource resources[3] = {0};
+    DXGI_DDI_HRESOURCE handles[3];
+    for (UINT i = 0; i < 3; ++i) {
+        resources[i].magic = OSVGPU_UMD_RESOURCE_HANDLE_MAGIC;
+        resources[i].device = &device;
+        resources[i].allocated = TRUE;
+        resources[i].allocation = 100 + i;
+        resources[i].runtime_resource.handle = (HANDLE)(ULONG_PTR)(200 + i);
+        handles[i] = (DXGI_DDI_HRESOURCE)(ULONG_PTR)&resources[i];
+    }
+    DXGI_DDI_ARG_ROTATE_RESOURCE_IDENTITIES args = {0};
+    args.hDevice = (DXGI_DDI_HDEVICE)(ULONG_PTR)&device;
+    args.Resources = 3;
+    args.pResources = handles;
+    assert(osvgpu_dxgi_rotate(&args) == S_OK);
+    for (UINT i = 0; i < 3; ++i) {
+        assert(resources[i].allocation == 100 + (i + 1) % 3);
+        assert(resources[i].runtime_resource.handle == (HANDLE)(ULONG_PTR)(200 + i));
+    }
+
+    resources[2].mapped = TRUE;
+    assert(osvgpu_dxgi_rotate(&args) == E_INVALIDARG);
+    resources[2].mapped = FALSE;
+    handles[2] = handles[0];
+    assert(osvgpu_dxgi_rotate(&args) == E_INVALIDARG);
+    for (UINT i = 0; i < 3; ++i)
+        assert(resources[i].allocation == 100 + (i + 1) % 3);
+}
+
 static BOOL fail_present_allocation;
 static HRESULT present_allocation_error;
 static void APIENTRY present_error_test(D3D10DDI_HRTCORELAYER core, HRESULT error)
@@ -656,6 +689,7 @@ int main(void)
     test_umd_blend();
     test_umd_hazards();
     test_texture_updates();
+    test_rotate_present_resources();
     test_present_resource();test_buffer_srv();test_index_binding();
     osvgpu_umd_device device={0};D3D10DDI_HDEVICE h={&device};
     D3DDDI_DEVICECALLBACKS callbacks={0};callbacks.pfnRenderCb=capture_render;
