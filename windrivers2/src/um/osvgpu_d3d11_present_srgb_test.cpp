@@ -1,0 +1,300 @@
+#include <windows.h>
+#include <d3d11.h>
+#include <dcomp.h>
+#include <dwmapi.h>
+#include <dxgi1_4.h>
+#include <wrl/client.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include "osvgpu_test_adapter.hpp"
+
+using Microsoft::WRL::ComPtr;
+
+static bool check(const char *step, HRESULT hr)
+{
+    printf("%s=0x%08lx\n", step, static_cast<unsigned long>(hr));
+    return hr == S_OK;
+}
+
+#define CHECK(call) do { if (!check(#call, (call))) return false; } while (0)
+
+struct frame {
+    FLOAT linear[4];
+    int expected[3];
+};
+
+static constexpr frame frames[] = {
+    {{0.25f, 0.5f, 0.75f, 1.f}, {137, 188, 225}},
+    {{0.75f, 0.25f, 0.5f, 1.f}, {225, 137, 188}},
+};
+
+static constexpr int size = 192;
+
+static void pump_messages()
+{
+    MSG msg;
+    while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+    }
+}
+
+static bool capture(HWND window, const frame &test, const char *path)
+{
+    const int left = GetSystemMetrics(SM_XVIRTUALSCREEN);
+    const int top = GetSystemMetrics(SM_YVIRTUALSCREEN);
+    const int width = GetSystemMetrics(SM_CXVIRTUALSCREEN);
+    const int height = GetSystemMetrics(SM_CYVIRTUALSCREEN);
+    POINT origin = {};
+    if (!ClientToScreen(window, &origin) || origin.x < left || origin.y < top ||
+        origin.x + size > left + width || origin.y + size > top + height)
+        return false;
+
+    BITMAPINFO info = {};
+    info.bmiHeader.biSize = sizeof(info.bmiHeader);
+    info.bmiHeader.biWidth = width;
+    info.bmiHeader.biHeight = -height;
+    info.bmiHeader.biPlanes = 1;
+    info.bmiHeader.biBitCount = 32;
+    info.bmiHeader.biCompression = BI_RGB;
+    HDC screen = GetDC(nullptr);
+    if (!screen) return false;
+    HDC memory = CreateCompatibleDC(screen);
+    void *bits = nullptr;
+    HBITMAP bitmap = CreateDIBSection(screen, &info, DIB_RGB_COLORS, &bits, nullptr, 0);
+    HGDIOBJ old = memory && bitmap ? SelectObject(memory, bitmap) : nullptr;
+    bool saved = false;
+    bool matches = false;
+    bool captured = false;
+    if (old && old != HGDI_ERROR) {
+        const auto *pixels = static_cast<const BYTE *>(bits);
+        constexpr POINT samples[] = {{48,48}, {144,48}, {96,96}, {48,144}, {144,144}};
+        for (unsigned attempt = 0; attempt < 40; ++attempt) {
+            pump_messages();
+            captured = BitBlt(memory, 0, 0, width, height, screen, left, top,
+                SRCCOPY | CAPTUREBLT) && GdiFlush();
+            if (!captured) break;
+            matches = true;
+            for (const auto &sample : samples) {
+                const long x = origin.x + sample.x - left;
+                const long y = origin.y + sample.y - top;
+                const BYTE *p = pixels + (y * width + x) * 4;
+                for (int channel = 0; channel < 3; ++channel)
+                    matches &= abs(p[2 - channel] - test.expected[channel]) <= 1;
+            }
+            if (matches) break;
+            Sleep(50);
+        }
+        BITMAPFILEHEADER header = {};
+        header.bfType = 0x4d42;
+        header.bfOffBits = sizeof(header) + sizeof(info.bmiHeader);
+        const size_t bytes = static_cast<size_t>(width) * height * 4;
+        header.bfSize = header.bfOffBits + bytes;
+        if (FILE *file = captured ? fopen(path, "wb") : nullptr) {
+            saved = fwrite(&header, sizeof(header), 1, file) == 1 &&
+                fwrite(&info.bmiHeader, sizeof(info.bmiHeader), 1, file) == 1 &&
+                fwrite(bits, bytes, 1, file) == 1;
+            saved = fclose(file) == 0 && saved;
+        }
+        printf("Desktop=%dx%d%+d%+d Expected=%d,%d,%d Saved=%u Match=%u File=%s\n",
+            width, height, left, top, test.expected[0], test.expected[1], test.expected[2],
+            saved, matches, path);
+        if (!captured) fprintf(stderr, "Desktop capture failed\n");
+        for (const auto &sample : samples) {
+            if (!captured) break;
+            const long x = origin.x + sample.x;
+            const long y = origin.y + sample.y;
+            const BYTE *p = pixels + ((y - top) * width + x - left) * 4;
+            printf("DesktopPixel(%ld,%ld)=%u,%u,%u\n", x, y, p[2], p[1], p[0]);
+        }
+        SelectObject(memory, old);
+    }
+    if (bitmap) DeleteObject(bitmap);
+    if (memory) DeleteDC(memory);
+    ReleaseDC(nullptr, screen);
+    return saved && matches;
+}
+
+// Optional diagnostic. Mapping waits for the copy, so keep this out of
+// the ordinary presentation path where it could mask an ordering problem.
+static bool read_back(ID3D11DeviceContext *context, ID3D11Texture2D *buffer,
+    ID3D11Texture2D *staging, const frame &test, bool bgra)
+{
+    context->CopyResource(staging, buffer);
+    D3D11_MAPPED_SUBRESOURCE map = {};
+    CHECK(context->Map(staging, 0, D3D11_MAP_READ, 0, &map));
+    const BYTE *p = static_cast<const BYTE *>(map.pData) + size / 2 * map.RowPitch + size / 2 * 4;
+    const int rgba[] = {p[bgra ? 2 : 0], p[1], p[bgra ? 0 : 2], p[3]};
+    context->Unmap(staging, 0);
+    printf("BackBufferRGBA=%d,%d,%d,%d\n", rgba[0], rgba[1], rgba[2], rgba[3]);
+    return abs(rgba[0] - test.expected[0]) <= 1 && abs(rgba[1] - test.expected[1]) <= 1 &&
+        abs(rgba[2] - test.expected[2]) <= 1 && rgba[3] == 255;
+}
+
+static bool run(HWND window, bool warp, bool bgra, const char *mode, const char *prefix, bool readback)
+{
+    ComPtr<IDXGIFactory2> factory;
+    CHECK(CreateDXGIFactory1(IID_PPV_ARGS(&factory)));
+    ComPtr<IDXGIAdapter> adapter;
+    if (warp) {
+        ComPtr<IDXGIFactory4> factory4;
+        CHECK(factory.As(&factory4));
+        CHECK(factory4->EnumWarpAdapter(IID_PPV_ARGS(&adapter)));
+    } else {
+        for (UINT index = 0; factory->EnumAdapters(index, &adapter) == S_OK; ++index) {
+            DXGI_ADAPTER_DESC desc = {};
+            if (SUCCEEDED(adapter->GetDesc(&desc)) &&
+                desc.VendorId == 0x10de && desc.DeviceId == 0x26b1)
+                break;
+            adapter.Reset();
+        }
+    }
+    if (!adapter) {
+        fprintf(stderr, "Requested adapter missing\n");
+        return false;
+    }
+
+    for (UINT index = 0;; ++index) {
+        ComPtr<IDXGIOutput> output;
+        if (adapter->EnumOutputs(index, &output) != S_OK) break;
+        DXGI_OUTPUT_DESC output_desc = {};
+        if (output->GetDesc(&output_desc) == S_OK)
+            printf("AdapterOutput=%ls Attached=%u WindowMonitor=%u\n",
+                output_desc.DeviceName, output_desc.AttachedToDesktop,
+                output_desc.Monitor == MonitorFromWindow(window, MONITOR_DEFAULTTONULL));
+    }
+
+    ComPtr<ID3D11Device> device;
+    ComPtr<ID3D11DeviceContext> context;
+    const D3D_FEATURE_LEVEL level = D3D_FEATURE_LEVEL_10_1;
+    CHECK(D3D11CreateDevice(warp ? nullptr : adapter.Get(),
+        warp ? D3D_DRIVER_TYPE_WARP : D3D_DRIVER_TYPE_UNKNOWN, nullptr,
+        D3D11_CREATE_DEVICE_BGRA_SUPPORT, &level, 1, D3D11_SDK_VERSION,
+        &device, nullptr, &context));
+    if (!osvgpu_test_adapter_identity(device.Get(), adapter.Get())) return false;
+
+    const bool composition = !strcmp(mode, "composition");
+    const bool discard = !strcmp(mode, "hwnd-discard");
+    DXGI_SWAP_CHAIN_DESC1 desc = {};
+    desc.Width = desc.Height = size;
+    desc.Format = bgra ? DXGI_FORMAT_B8G8R8A8_UNORM : DXGI_FORMAT_R8G8B8A8_UNORM;
+    desc.SampleDesc.Count = 1;
+    desc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+    desc.BufferCount = discard ? 1 : 2;
+    desc.Scaling = DXGI_SCALING_STRETCH;
+    desc.SwapEffect = discard ? DXGI_SWAP_EFFECT_DISCARD : DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL;
+    desc.AlphaMode = composition ? DXGI_ALPHA_MODE_PREMULTIPLIED : DXGI_ALPHA_MODE_IGNORE;
+    ComPtr<IDXGISwapChain1> chain;
+    ComPtr<IDCompositionDevice> compositor;
+    ComPtr<IDCompositionTarget> target;
+    ComPtr<IDCompositionVisual> visual;
+    if (composition) {
+        CHECK(factory->CreateSwapChainForComposition(device.Get(), &desc, nullptr, &chain));
+        CHECK(DCompositionCreateDevice(nullptr, IID_PPV_ARGS(&compositor)));
+        CHECK(compositor->CreateTargetForHwnd(window, TRUE, &target));
+        CHECK(compositor->CreateVisual(&visual));
+        CHECK(visual->SetContent(chain.Get()));
+        CHECK(target->SetRoot(visual.Get()));
+        CHECK(compositor->Commit());
+        CHECK(compositor->WaitForCommitCompletion());
+    } else {
+        CHECK(factory->CreateSwapChainForHwnd(device.Get(), window, &desc, nullptr, nullptr, &chain));
+    }
+
+    ComPtr<ID3D11Texture2D> buffer;
+    CHECK(chain->GetBuffer(0, IID_PPV_ARGS(&buffer)));
+    D3D11_RENDER_TARGET_VIEW_DESC view = {};
+    view.Format = bgra ? DXGI_FORMAT_B8G8R8A8_UNORM_SRGB : DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
+    view.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2D;
+    ComPtr<ID3D11RenderTargetView> rtv;
+    CHECK(device->CreateRenderTargetView(buffer.Get(), &view, &rtv));
+
+    ComPtr<ID3D11Texture2D> staging;
+    if (readback) {
+        D3D11_TEXTURE2D_DESC cpu = {};
+        buffer->GetDesc(&cpu);
+        cpu.Usage = D3D11_USAGE_STAGING;
+        cpu.BindFlags = cpu.MiscFlags = 0;
+        cpu.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+        CHECK(device->CreateTexture2D(&cpu, nullptr, &staging));
+    }
+
+    bool passed = true;
+    for (unsigned i = 0; i < sizeof(frames) / sizeof(frames[0]); ++i) {
+        context->ClearRenderTargetView(rtv.Get(), frames[i].linear);
+        if (readback) passed &= read_back(context.Get(), buffer.Get(), staging.Get(), frames[i], bgra);
+        CHECK(chain->Present(1, 0));
+        CHECK(device->GetDeviceRemovedReason());
+        pump_messages();
+        CHECK(DwmFlush());
+        char path[MAX_PATH];
+        const int written = snprintf(path, sizeof(path), "%s-%u.bmp", prefix, i + 1);
+        if (written < 0 || static_cast<size_t>(written) >= sizeof(path)) return false;
+        passed &= capture(window, frames[i], path);
+    }
+    return passed;
+}
+
+struct monitor_selection {
+    const char *name;
+    RECT work_area;
+    bool found;
+};
+
+static BOOL CALLBACK select_monitor(HMONITOR monitor, HDC, LPRECT, LPARAM data)
+{
+    auto &selection = *reinterpret_cast<monitor_selection *>(data);
+    MONITORINFOEXA info = {};
+    info.cbSize = sizeof(info);
+    if (!GetMonitorInfoA(monitor, &info) || _stricmp(info.szDevice, selection.name))
+        return TRUE;
+    selection.work_area = info.rcWork;
+    selection.found = true;
+    return FALSE;
+}
+
+int main(int argc, char **argv)
+{
+    setvbuf(stdout, nullptr, _IONBF, 0);
+    if ((argc < 5 || argc > 7) || (strcmp(argv[1], "hardware") && strcmp(argv[1], "warp")) ||
+        (strcmp(argv[2], "bgra8") && strcmp(argv[2], "rgba8")) ||
+        (strcmp(argv[3], "hwnd") && strcmp(argv[3], "composition") && strcmp(argv[3], "hwnd-discard")) ||
+        (argc == 7 && strcmp(argv[6], "readback"))) {
+        fprintf(stderr, "Usage: %s <hardware|warp> <bgra8|rgba8> <hwnd|composition|hwnd-discard> <capture-prefix> [display-device [readback]]\n", argv[0]);
+        return 2;
+    }
+
+    DWORD session = 0;
+    if (!ProcessIdToSessionId(GetCurrentProcessId(), &session) ||
+        session == 0 || session != WTSGetActiveConsoleSessionId()) {
+        fprintf(stderr, "The active console session is required\n");
+        return 2;
+    }
+    printf("Backend=%s Family=%s Mode=%s Session=%lu\n", argv[1], argv[2], argv[3], session);
+    if (!SetProcessDPIAware()) return 1;
+    RECT area = {};
+    if (argc >= 6) {
+        monitor_selection selection = {argv[5], {}, false};
+        EnumDisplayMonitors(nullptr, nullptr, select_monitor, reinterpret_cast<LPARAM>(&selection));
+        if (!selection.found) {
+            fprintf(stderr, "Display device unavailable: %s\n", argv[5]);
+            return 1;
+        }
+        area = selection.work_area;
+    } else if (!SystemParametersInfoW(SPI_GETWORKAREA, 0, &area, 0)) {
+        return 1;
+    }
+    if (area.right - area.left < size || area.bottom - area.top < size) return 1;
+    HWND window = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+        L"STATIC", L"sRGB presentation test", WS_POPUP, area.left + (area.right - area.left - size) / 2,
+        area.top + (area.bottom - area.top - size) / 2, size, size, nullptr, nullptr,
+        GetModuleHandleW(nullptr), nullptr);
+    if (!window) return 1;
+    ShowWindow(window, SW_SHOWNOACTIVATE);
+    pump_messages();
+    const bool ok = run(window, !strcmp(argv[1], "warp"), !strcmp(argv[2], "bgra8"),
+        argv[3], argv[4], argc == 7);
+    DestroyWindow(window);
+    return ok ? 0 : 1;
+}

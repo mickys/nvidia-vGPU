@@ -260,6 +260,11 @@ $(BUILD)/osvgpu-d3d11-surface-test.exe: src/um/osvgpu_d3d11_surface_test.cpp src
 	$(WINCXX) -std=c++17 -Wall -Wextra -Werror -fno-exceptions -fno-rtti \
 	  -static -municode -o $@ $< -ld3d11 -ldxgi
 
+$(BUILD)/osvgpu-d3d11-present-srgb-test.exe: src/um/osvgpu_d3d11_present_srgb_test.cpp src/um/osvgpu_test_adapter.hpp
+	mkdir -p $(BUILD)
+	$(WINCXX) -std=c++17 -Wall -Wextra -Werror -fno-exceptions -fno-rtti \
+	  -static -o $@ $< -ld3d11 -ldxgi -ldcomp -ldwmapi -lgdi32
+
 $(BUILD)/osvgpu-d3d11-srgb-test.exe: src/um/osvgpu_d3d11_srgb_test.cpp src/um/osvgpu_test_adapter.hpp
 	mkdir -p $(BUILD)
 	$(WINCXX) -std=c++17 -Wall -Wextra -Werror -fno-exceptions -fno-rtti \
