@@ -464,6 +464,26 @@ assigned mdev, and VNC `RFB 003.008` handshake. `restored-health.log`
 confirms the active console, 1280×800 VGA, and `2026.11.18.325` with
 Code 0 on both display devices.
 
+### G02 .335 textured MRT with sRGB
+
+The signed build from `fbc7c94` passed `--draw-textured-mrt` and
+`--draw-textured-mrt-srgb` on NVIDIA and WARP at feature level 10.1.
+Each of the four processes exited 0 after 16 direct and 16 indexed
+draws and 131,072 matching pixels across both targets. The sRGB
+probe verified byte 137 on the sRGB target and byte 64 on UNORM.
+
+The running SYS and probe-loaded UMD matched the package hashes
+from `osvgpu-wddm.inf_amd64_7ca2cabeb021e369` in the Driver Store.
+A live rebind reported Code 43, then the disposable child cold boot
+restored both display devices to Code 0. Final rollback restored
+the original .325 guest, disk, EFI, TPM and XML.
+
+The evidence archive is `windrivers2/tmp/g02-335-complete/g02-335-evidence.zip`
+in worktree `t3-8462e036`. Its SHA-256 is
+`cd8669f69cbe575b1b1ccf64833fec72ad895d6ea348171beea43e19bbe2e92e`.
+The Windows UMD callback harness and symbol-enabled miniport build
+also passed on main after integration.
+
 ## .318 inline shader helper calls before NAK
 
 The .317 compiler's NIR dump shows a call from the pixel entrypoint
