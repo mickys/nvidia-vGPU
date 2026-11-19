@@ -574,7 +574,8 @@ void APIENTRY begin(GLenum mode)
         return;
     }
     if (mode != GL_TRIANGLES && mode != GL_TRIANGLE_STRIP &&
-        mode != GL_TRIANGLE_FAN && mode != GL_QUADS) {
+        mode != GL_TRIANGLE_FAN && mode != GL_QUADS &&
+        mode != GL_QUAD_STRIP && mode != GL_POLYGON) {
         set_error(GL_INVALID_ENUM);
         return;
     }
@@ -612,7 +613,8 @@ void APIENTRY vertex4f(GLfloat x, GLfloat y, GLfloat z, GLfloat w)
         return;
     }
     const UINT limit = current->primitive == GL_TRIANGLES ? max_vertices :
-        current->primitive == GL_QUADS ? max_vertices / 6 * 4 : max_vertices / 3 + 2;
+        current->primitive == GL_QUADS ? max_vertices / 6 * 4 :
+        current->primitive == GL_QUAD_STRIP ? max_vertices / 6 * 2 + 2 : max_vertices / 3 + 2;
     if (current->vertex_count == limit) {
         set_error(GL_OUT_OF_MEMORY);
         return;
@@ -667,7 +669,8 @@ void APIENTRY end()
     if (vertices < 3)
         return;
     const UINT count = primitive == GL_TRIANGLES ? vertices / 3 * 3 :
-        primitive == GL_QUADS ? vertices / 4 * 6 : (vertices - 2) * 3;
+        primitive == GL_QUADS ? vertices / 4 * 6 :
+        primitive == GL_QUAD_STRIP ? (vertices / 2 - 1) * 6 : (vertices - 2) * 3;
     if (!count || !prepare_surface())
         return;
     const INT64 width = current->viewport_set ? current->viewport_width : current->width;
@@ -703,15 +706,19 @@ void APIENTRY end()
     auto *target = static_cast<Vertex *>(mapped.pData);
     if (primitive == GL_TRIANGLES) {
         memcpy(target, source, count * sizeof(Vertex));
-    } else if (primitive == GL_QUADS) {
-        for (UINT quad = 0; quad < vertices / 4; ++quad) {
-            const auto *corner = source + 4 * quad;
+    } else if (primitive == GL_QUADS || primitive == GL_QUAD_STRIP) {
+        const bool strip = primitive == GL_QUAD_STRIP;
+        const UINT step = strip ? 2 : 4;
+        const UINT third = strip ? 3 : 2;
+        const UINT fourth = strip ? 2 : 3;
+        for (UINT first = 0; first + 3 < vertices; first += step) {
+            const auto *corner = source + first;
             *target++ = corner[0];
             *target++ = corner[1];
-            *target++ = corner[2];
+            *target++ = corner[third];
             *target++ = corner[0];
-            *target++ = corner[2];
-            *target++ = corner[3];
+            *target++ = corner[third];
+            *target++ = corner[fourth];
         }
     } else {
         for (UINT i = 0; i < vertices - 2; ++i) {
