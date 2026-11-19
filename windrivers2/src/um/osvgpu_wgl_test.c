@@ -195,8 +195,16 @@ static BOOL check_color_state(void)
 
 static BOOL check_clear_during_primitive(void)
 {
-    const GLfloat expected[] = {0, 0, 0, 0};
+    const GLfloat expected[] = {1, 0, 0, 1};
+    const GLubyte expected_pixel[] = {0, 0, 255, 255};
+    GLubyte pixel[4] = {0};
     GLfloat actual[4] = {0};
+    glClearColor(0, 0, 1, 1);
+    glClear(GL_COLOR_BUFFER_BIT);
+    glClearColor(1, 0, 0, 1);
+    if (glGetError() != GL_NO_ERROR)
+        return FALSE;
+
     glBegin(GL_TRIANGLES);
     glClearColor(1, 1, 1, 1);
     glEnd();
@@ -208,9 +216,11 @@ static BOOL check_clear_during_primitive(void)
     const GLenum clear_error = glGetError();
 
     glGetFloatv(GL_COLOR_CLEAR_VALUE, actual);
+    glReadPixels(0, 0, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, pixel);
     if (color_error != GL_INVALID_OPERATION || clear_error != GL_INVALID_OPERATION ||
-        glGetError() != GL_NO_ERROR || memcmp(actual, expected, sizeof(actual))) {
-        fputs("Clear operations during glBegin changed state or did not report an error\n",
+        glGetError() != GL_NO_ERROR || memcmp(actual, expected, sizeof(actual)) ||
+        memcmp(pixel, expected_pixel, sizeof(pixel))) {
+        fputs("Clear operations during glBegin changed state or pixels, or did not report an error\n",
               stderr);
         return FALSE;
     }
