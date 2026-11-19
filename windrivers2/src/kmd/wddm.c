@@ -6442,6 +6442,12 @@ static NTSTATUS APIENTRY osvgpu_wddm_present(
     osvgpu_wddm_record_qword(L"PresentFlagsTrace", args->Flags.Value);
     osvgpu_wddm_record_qword(L"PresentSourceCountTrace", args->NumSrcAllocations);
     osvgpu_wddm_record_qword(L"PresentDestinationCountTrace", args->NumDstAllocations);
+    if (args->Flags.Flip || args->Flags.RedirectedFlip ||
+        args->Flags.FlipWithMultiPlaneOverlay) {
+        /* Preserve the rejected request even if DWM submits a blit afterward. */
+        osvgpu_wddm_record_qword(L"PresentRejectedFlipFlagsTrace", args->Flags.Value);
+        osvgpu_wddm_record_qword(L"PresentRejectedFlipSequenceTrace", sequence);
+    }
     if ((!args->Flags.Blt && !args->Flags.ColorFill) || args->Flags.Flip ||
         args->Flags.Rotate || args->Flags.SrcColorKey || args->Flags.DstColorKey ||
         args->Flags.LinearToSrgb || args->Flags.FlipStereo ||
