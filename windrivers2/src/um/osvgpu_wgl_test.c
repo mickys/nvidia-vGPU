@@ -217,7 +217,25 @@ static BOOL check_rgb_pack(void)
         }
     }
     glPixelStorei(GL_PACK_ALIGNMENT, 4);
+    glPixelStorei(GL_PACK_ROW_LENGTH, 3);
+    glPixelStorei(GL_PACK_SKIP_ROWS, 1);
+    glPixelStorei(GL_PACK_SKIP_PIXELS, 1);
+    GLubyte offset_pixels[32], expected_offset[32];
+    const GLubyte magenta[] = {255, 0, 255};
+    memset(offset_pixels, 0x5a, sizeof(offset_pixels));
+    memset(expected_offset, 0x5a, sizeof(expected_offset));
+    memcpy(expected_offset + 15, magenta, sizeof(magenta));
+    memcpy(expected_offset + 27, magenta, sizeof(magenta));
+    glReadPixels(0, 0, 1, 2, GL_RGB, GL_UNSIGNED_BYTE, offset_pixels);
+    glPixelStorei(GL_PACK_ROW_LENGTH, 0);
+    glPixelStorei(GL_PACK_SKIP_ROWS, 0);
+    glPixelStorei(GL_PACK_SKIP_PIXELS, 0);
     glClearColor(0, 0, 0, 0);
+    if (glGetError() != GL_NO_ERROR ||
+        memcmp(offset_pixels, expected_offset, sizeof(offset_pixels))) {
+        fputs("RGB pixel pack offset check failed\n", stderr);
+        return FALSE;
+    }
     return TRUE;
 }
 

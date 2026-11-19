@@ -91,6 +91,9 @@ struct Context {
     GLenum error = GL_NO_ERROR;
     bool has_pixels = false;
     GLint pack_alignment = 4;
+    GLint pack_row_length = 0;
+    GLint pack_skip_rows = 0;
+    GLint pack_skip_pixels = 0;
 
     void release_buffers()
     {
@@ -392,6 +395,15 @@ void APIENTRY get_state(GLenum name, Scalar *values)
     }
     case GL_PACK_ALIGNMENT:
         values[0] = current->pack_alignment;
+        break;
+    case GL_PACK_ROW_LENGTH:
+        values[0] = current->pack_row_length;
+        break;
+    case GL_PACK_SKIP_ROWS:
+        values[0] = current->pack_skip_rows;
+        break;
+    case GL_PACK_SKIP_PIXELS:
+        values[0] = current->pack_skip_pixels;
         break;
     case GL_MATRIX_MODE:
         values[0] = current->matrix_mode;
@@ -842,15 +854,22 @@ void APIENTRY pixel_store_i(GLenum name, GLint value)
 {
     if (!outside_primitive())
         return;
-    if (name != GL_PACK_ALIGNMENT) {
+    GLint *parameter;
+    switch (name) {
+    case GL_PACK_ALIGNMENT: parameter = &current->pack_alignment; break;
+    case GL_PACK_ROW_LENGTH: parameter = &current->pack_row_length; break;
+    case GL_PACK_SKIP_ROWS: parameter = &current->pack_skip_rows; break;
+    case GL_PACK_SKIP_PIXELS: parameter = &current->pack_skip_pixels; break;
+    default:
         set_error(GL_INVALID_ENUM);
         return;
     }
-    if (value != 1 && value != 2 && value != 4 && value != 8) {
+    if (value < 0 || (name == GL_PACK_ALIGNMENT &&
+        value != 1 && value != 2 && value != 4 && value != 8)) {
         set_error(GL_INVALID_VALUE);
         return;
     }
-    current->pack_alignment = value;
+    *parameter = value;
 }
 
 void APIENTRY read_pixels(GLint x, GLint y, GLsizei w, GLsizei h,
@@ -875,15 +894,25 @@ void APIENTRY read_pixels(GLint x, GLint y, GLsizei w, GLsizei h,
         set_error(GL_INVALID_OPERATION);
         return;
     }
+    const SIZE_T components = format == GL_RGBA ? 4 : 3;
+    const SIZE_T row_bytes = static_cast<SIZE_T>(w) * components;
+    const SIZE_T alignment = current->pack_alignment;
+    const SIZE_T row_length = current->pack_row_length ? current->pack_row_length : w;
+    const SIZE_T stride = (row_length * components + alignment - 1) & ~(alignment - 1);
+    const SIZE_T skip_bytes = static_cast<SIZE_T>(current->pack_skip_pixels) * components;
+    const SIZE_T last_row = static_cast<SIZE_T>(current->pack_skip_rows) + h - 1;
+    const SIZE_T available = static_cast<SIZE_T>(-1) - reinterpret_cast<ULONG_PTR>(pixels);
+    if (skip_bytes + row_bytes > available ||
+        last_row > (available - skip_bytes - row_bytes) / stride) {
+        set_error(GL_INVALID_OPERATION);
+        return;
+    }
+
     const D3D11_MAPPED_SUBRESOURCE mapped = map_target();
     if (!mapped.pData)
         return;
     const auto *src = static_cast<const BYTE *>(mapped.pData);
-    auto *dst = static_cast<BYTE *>(pixels);
-    const SIZE_T components = format == GL_RGBA ? 4 : 3;
-    const SIZE_T row_bytes = static_cast<SIZE_T>(w) * components;
-    const SIZE_T alignment = current->pack_alignment;
-    const SIZE_T stride = (row_bytes + alignment - 1) & ~(alignment - 1);
+    auto *dst = static_cast<BYTE *>(pixels) + current->pack_skip_rows * stride + skip_bytes;
     for (GLint row = 0; row < h; ++row) {
         const auto *source = src + (height - 1 - y - row) * mapped.RowPitch + x * 4;
         auto *destination = dst + static_cast<SIZE_T>(row) * stride;
