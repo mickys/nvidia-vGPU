@@ -223,6 +223,55 @@ static void APIENTRY present_error_test(D3D10DDI_HRTCORELAYER core, HRESULT erro
 {
     (void)core;present_allocation_error=error;
 }
+static HANDLE query_completion;
+
+static HRESULT APIENTRY enqueue_query_completion(HANDLE device,
+    const D3DDDICB_SIGNALSYNCHRONIZATIONOBJECT2 *signal)
+{
+    (void)device;
+    assert(signal->hContext == (HANDLE)1 && signal->ObjectCount == 0);
+    assert(signal->Flags.EnqueueCpuEvent && !signal->Flags.SignalAtSubmission);
+    query_completion = signal->CpuEventHandle;
+    return S_OK;
+}
+
+static void test_event_query(void)
+{
+    D3DDDI_DEVICECALLBACKS callbacks = {0};
+    callbacks.pfnSignalSynchronizationObject2Cb = enqueue_query_completion;
+    D3D10DDI_CORELAYER_DEVICECALLBACKS core = {0};
+    core.pfnSetErrorCb = present_error_test;
+    osvgpu_umd_device device = {0};
+    device.magic = OSVGPU_UMD_DEVICE_HANDLE_MAGIC;
+    device.callbacks = &callbacks;
+    device.core_callbacks = &core;
+    device.context_created = TRUE;
+    device.context = (HANDLE)1;
+    D3D10DDI_HDEVICE handle = {&device};
+    osvgpu_umd_event_query storage;
+    D3D10DDI_HQUERY query = {&storage};
+    D3D10DDI_HRTQUERY runtime = {0};
+    D3D10DDIARG_CREATEQUERY args = {D3D10DDI_QUERY_OCCLUSION, 0};
+    osvgpu_create_query(handle, &args, query, runtime);
+    assert(present_allocation_error == E_OUTOFMEMORY);
+    args.Query = D3D10DDI_QUERY_EVENT;
+    assert(osvgpu_calc_private_query_size(handle, &args) == sizeof(storage));
+    osvgpu_create_query(handle, &args, query, runtime);
+    assert(device.last_error == S_OK);
+    for (UINT i = 0; i < 2; ++i) {
+        BOOL complete = FALSE;
+        osvgpu_query_end(handle, query);
+        assert(device.last_error == S_OK && storage.completion == query_completion);
+        osvgpu_query_get_data(handle, query, &complete, sizeof(complete),
+                              D3D10_DDI_GET_DATA_DO_NOT_FLUSH);
+        assert(!complete && present_allocation_error == DXGI_DDI_ERR_WASSTILLDRAWING);
+        assert(SetEvent(query_completion));
+        osvgpu_query_get_data(handle, query, &complete, sizeof(complete), 0);
+        assert(complete && device.last_error == S_OK);
+    }
+    osvgpu_destroy_query(handle, query);
+}
+
 static HRESULT APIENTRY allocate_present_test(HANDLE handle,D3DDDICB_ALLOCATE *args)
 {
     (void)handle;assert(args->NumAllocations==1);
@@ -690,6 +739,7 @@ int main(void)
     test_umd_hazards();
     test_texture_updates();
     test_rotate_present_resources();
+    test_event_query();
     test_present_resource();test_buffer_srv();test_index_binding();
     osvgpu_umd_device device={0};D3D10DDI_HDEVICE h={&device};
     D3DDDI_DEVICECALLBACKS callbacks={0};callbacks.pfnRenderCb=capture_render;
