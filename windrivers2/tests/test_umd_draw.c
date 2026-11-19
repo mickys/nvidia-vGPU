@@ -1,5 +1,16 @@
 /* CPU-only test of the actual UMD callbacks. No D3D device or GPU opened. */
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#include <evntprov.h>
+#include <wchar.h>
+
+static BOOLEAN WINAPI test_present_provider_enabled(REGHANDLE, UCHAR, ULONGLONG);
+static ULONG WINAPI test_present_event(REGHANDLE, UCHAR, ULONGLONG, PCWSTR);
+#define EventProviderEnabled test_present_provider_enabled
+#define EventWriteString test_present_event
 #include "../src/um/osvgpu_umd_stub.c"
+#undef EventWriteString
+#undef EventProviderEnabled
 #include <assert.h>
 #include <float.h>
 #include <stdio.h>
@@ -1248,6 +1259,135 @@ static void test_present_pitch(void)
     puts("Present pitch fixture passed: upload, opened strides, row copies and HRESULT");
 }
 
+static BOOL present_provider_enabled;
+static unsigned present_event_count;
+static WCHAR present_event[512];
+
+static BOOLEAN WINAPI test_present_provider_enabled(REGHANDLE handle, UCHAR level,
+                                                   ULONGLONG keyword)
+{
+    assert(handle == 1 && level == 4 && keyword == 0);
+    return present_provider_enabled != FALSE;
+}
+
+static ULONG WINAPI test_present_event(REGHANDLE handle, UCHAR level,
+                                       ULONGLONG keyword, PCWSTR message)
+{
+    assert(handle == 1 && level == 4 && keyword == 0);
+    assert(present_provider_enabled && wcslen(message) < ARRAYSIZE(present_event));
+    wcscpy(present_event, message);
+    ++present_event_count;
+    return ERROR_SUCCESS;
+}
+
+static void check_present_event(const WCHAR *callback, const WCHAR *fields,
+                                LONGLONG app_begin, LONGLONG app_end)
+{
+    WCHAR actual_callback[8];
+    LONGLONG begin, end;
+    int fields_offset = 0;
+    assert(swscanf(present_event, L"osvgpu-present-v1 callback=%7ls qpc=%lld,%lld %n",
+        actual_callback, &begin, &end, &fields_offset) == 3);
+    assert(!wcscmp(actual_callback, callback));
+    assert(app_begin <= begin && begin <= end && end <= app_end);
+    assert(fields_offset > 0 && !wcscmp(present_event + fields_offset, fields));
+    printf("  %ls\n", present_event);
+}
+
+static void test_present_correlation(void)
+{
+    struct present_pitch_fixture fixture = {0};
+    D3DDDI_DEVICECALLBACKS callbacks = {.pfnAllocateCb = allocate_present_test,
+        .pfnLockCb = lock_present_pitch, .pfnUnlockCb = unlock_present_pitch};
+    osvgpu_umd_device device = {.magic = OSVGPU_UMD_DEVICE_HANDLE_MAGIC,
+        .callbacks = &callbacks, .runtime_device.handle = &fixture,
+        .context_created = TRUE, .context = (HANDLE)1, .present_callback = present_pitch_result};
+    D3D10DDI_HDEVICE handle = {&device};
+    DXGI_DDI_HDEVICE dxgi = (DXGI_DDI_HDEVICE)(ULONG_PTR)&device;
+    osvgpu_umd_resource source, destination;
+    DXGI_DDI_HRESOURCE src = (DXGI_DDI_HRESOURCE)(ULONG_PTR)&source;
+    DXGI_DDI_HRESOURCE dst = (DXGI_DDI_HRESOURCE)(ULONG_PTR)&destination;
+    osvgpu_umd_standard_desc desc = {.magic = OSVGPU_WDDM_STANDARD_MAGIC,
+        .version = OSVGPU_WDDM_PRIMARY_VERSION, .size = sizeof(desc),
+        .height = 192, .format = OSVGPU_ESCAPE_FORMAT_R8G8B8A8_UNORM,
+        .allocation_bytes = 147456};
+    D3DDDI_OPENALLOCATIONINFO allocation = {.hAllocation = 41,
+        .pPrivateDriverData = &desc, .PrivateDriverDataSize = sizeof(desc)};
+    const D3D10DDIARG_OPENRESOURCE open = {.NumAllocations = 1, .pOpenAllocationInfo = &allocation};
+    D3D10DDI_MIPINFO mip = {.TexelHeight = 192, .PhysicalHeight = 192,
+        .TexelDepth = 1, .PhysicalDepth = 1};
+    const D3D10DDIARG_CREATERESOURCE create = {
+        .pMipInfoList = &mip, .ResourceDimension = D3D10DDIRESOURCE_TEXTURE2D,
+        .Usage = D3D10_DDI_USAGE_DEFAULT, .BindFlags = D3D10_DDI_BIND_RENDER_TARGET |
+            D3D10_DDI_BIND_PRESENT, .Format = DXGI_FORMAT_R8G8B8A8_UNORM,
+        .SampleDesc.Count = 1, .MipLevels = 1, .ArraySize = 1,
+    };
+    const UINT widths[] = {192, 184};
+    osvgpu_present_trace_handle = 1;
+    puts("Tutorial07 DXGI callback correlation fixture:");
+    for (UINT i = 0; i < ARRAYSIZE(widths); ++i) {
+        const UINT width = widths[i];
+        mip.TexelWidth = mip.PhysicalWidth = desc.width = width;
+        desc.pitch = width * 4;
+        osvgpu_create_resource(handle, &create, (D3D10DDI_HRESOURCE){&source},
+            (D3D10DDI_HRTRESOURCE){0});
+        osvgpu_open_resource(handle, &open, (D3D10DDI_HRESOURCE){&destination},
+            (D3D10DDI_HRTRESOURCE){0});
+        assert(source.allocated && destination.allocated);
+        source.resident = destination.resident = TRUE;
+        fixture.source_backing = source.pixels;
+        DXGI_DDI_ARG_BLT blt = {.hDevice = dxgi, .hSrcResource = src,
+            .hDstResource = dst, .DstRight = width, .DstBottom = 192,
+            .Rotate = DXGI_DDI_MODE_ROTATION_IDENTITY};
+        blt.Flags.Present = TRUE;
+        DXGI_DDI_ARG_PRESENT present = {.hDevice = dxgi, .hSurfaceToPresent = src,
+            .hDstResource = dst};
+
+        /* Both conditions are required, even when a session is collecting. */
+        present_provider_enabled = TRUE;
+        device.trace_present = FALSE;
+        assert(osvgpu_dxgi_present(&present) == S_OK);
+        device.trace_present = TRUE;
+        present_provider_enabled = FALSE;
+        assert(osvgpu_dxgi_present(&present) == S_OK);
+        assert(present_event_count == 2 * i);
+
+        present_provider_enabled = TRUE;
+        LARGE_INTEGER begin, end;
+        WCHAR fields[256];
+        fixture.locks = fixture.unlocks = 0;
+        memset(source.pixels, 0xa7, source.desc.allocation_bytes);
+        memset(present_destination, 0xcc, sizeof(present_destination));
+        assert(QueryPerformanceCounter(&begin));
+        assert(osvgpu_dxgi_blt(&blt) == S_OK);
+        assert(QueryPerformanceCounter(&end));
+        assert(fixture.locks == 2 && fixture.unlocks == 2);
+        assert(present_destination[desc.pitch * 192 - 1] == 0xa7);
+        assert(present_destination[desc.pitch * 192] == 0xcc);
+        swprintf(fields, ARRAYSIZE(fields),
+            L"hr=0x00000000 flags=0x8 sub=0,0 src=%ux192,768,28,0,1 dst=%ux192,%u,28,0,3 "
+            L"runtime_called=0 dst_rect_present=1 dst_rect=0,0,%u,192",
+            width, width, desc.pitch, width);
+        check_present_event(L"Blt", fields, begin.QuadPart, end.QuadPart);
+
+        fixture.present_result = E_INVALIDARG;
+        assert(QueryPerformanceCounter(&begin));
+        assert(osvgpu_dxgi_present(&present) == E_INVALIDARG);
+        assert(QueryPerformanceCounter(&end));
+        swprintf(fields, ARRAYSIZE(fields),
+            L"hr=0x80070057 flags=0x0 sub=0,0 src=%ux192,768,28,0,1 dst=%ux192,%u,28,0,3 "
+            L"runtime_called=1 dst_rect_present=0 dst_rect=0,0,0,0",
+            width, width, desc.pitch);
+        check_present_event(L"Present", fields, begin.QuadPart, end.QuadPart);
+        fixture.present_result = S_OK;
+        assert(present_event_count == 2 * (i + 1));
+        assert(VirtualFree(source.pixels, 0, MEM_RELEASE));
+    }
+    assert(fixture.presents == 6);
+    present_provider_enabled = FALSE;
+    osvgpu_present_trace_handle = 0;
+}
+
 /* Tutorial07's first indexed draw with a linear back buffer and the
  * preallocated tiled color backing used for depth-tested rendering. */
 enum {
@@ -1505,6 +1645,7 @@ int main(int argc, char **argv)
     test_open_color_resource();
     test_dxgi_blt_shared();
     test_present_pitch();
+    test_present_correlation();
     test_resource_copies();
     test_mip_resource_creation();
     test_tiled_color_creation();

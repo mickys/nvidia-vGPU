@@ -245,7 +245,7 @@ $(BUILD)/osvgpu-wddm-umd.dll: src/um/osvgpu_umd_stub.c include/osvgpu/texture.h 
 	  -DOSVGPU_DDI_TRACE=$(OSVGPU_DDI_TRACE) -DOSVGPU_EXPERIMENTAL_D3D10_1=$(OSVGPU_EXPERIMENTAL_D3D10_1) \
 	  -idirafter "$(WDK_UM)" -idirafter "$(SDK_UM)" \
 	  -idirafter "$(WDK_SHARED)" -idirafter "$(SDK_SHARED)" \
-	  -shared -o $@ $< src/shader.c $(BUILD)/umd-version.obj $(if $(filter 1,$(OSVGPU_DDI_TRACE)),-ladvapi32)
+	  -shared -o $@ $< src/shader.c $(BUILD)/umd-version.obj -ladvapi32
 
 $(BUILD)/osvgpu-install-wddm.exe: src/um/install_wddm.c
 	mkdir -p $(BUILD)
@@ -381,7 +381,7 @@ $(BUILD)/test_umd_draw.exe: tests/test_umd_draw.c tests/test_umd_msaa.inc src/um
 	  -DOSVGPU_EXPERIMENTAL_D3D10_1=$(OSVGPU_EXPERIMENTAL_D3D10_1) \
 	  -idirafter "$(WDK_UM)" -idirafter "$(SDK_UM)" \
 	  -idirafter "$(WDK_SHARED)" -idirafter "$(SDK_SHARED)" \
-	  -o $@ $< src/shader.c src/draw.c src/wire.c -ld3dcompiler_47
+	  -o $@ $< src/shader.c src/draw.c src/wire.c -ld3dcompiler_47 -ladvapi32
 
 $(BUILD)/osvgpu-d3d10-draw-test.exe: src/um/osvgpu_d3d10_draw_test.cpp
 	mkdir -p $(BUILD)

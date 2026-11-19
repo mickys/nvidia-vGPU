@@ -8519,6 +8519,22 @@ static void test_twod_present(void)
     window.backing_bytes = window.pitch * window.height;
     expect_int("2D G04 aligned destination", osvgpu_encode_twod_rect(&src, &window,
         0, 0, 8, 31, 300, 300, 0, push, OSVGPU_TWOD_RECT_DWORDS, &n), OSVGPU_OK);
+    osvgpu_twod_surface tutorial_src = {0x100002000ull, 768, 192, 192, 1, 0, 768u * 192u};
+    osvgpu_twod_surface tutorial_dst = {0x100080000ull, 768, 192, 192, 1, 0, 768u * 192u};
+    expect_int("2D Tutorial07 192x192 aligned", osvgpu_encode_twod_rect(&tutorial_src,
+        &tutorial_dst, 0, 0, 0, 0, 192, 192, 0, push, OSVGPU_TWOD_RECT_DWORDS, &n), OSVGPU_OK);
+    expect_u32("2D Tutorial07 192x192 words", (uint32_t)n, 49);
+    tutorial_src.width = tutorial_dst.width = 184;
+    tutorial_dst.pitch = 736;
+    tutorial_dst.backing_bytes = 736u * 192u;
+    expect_int("2D Tutorial07 184x192 tight destination", osvgpu_encode_twod_rect(&tutorial_src,
+        &tutorial_dst, 0, 0, 0, 0, 184, 192, 0, push, OSVGPU_TWOD_RECT_DWORDS, &n), OSVGPU_ERR_RANGE);
+    expect_u32("2D Tutorial07 184x192 tight words", (uint32_t)n, 0);
+    tutorial_dst.pitch = 768;
+    tutorial_dst.backing_bytes = 768u * 192u;
+    expect_int("2D Tutorial07 184x192 aligned destination", osvgpu_encode_twod_rect(&tutorial_src,
+        &tutorial_dst, 0, 0, 0, 0, 184, 192, 0, push, OSVGPU_TWOD_RECT_DWORDS, &n), OSVGPU_OK);
+    expect_u32("2D Tutorial07 184x192 aligned words", (uint32_t)n, 49);
     expect_int("2D fill", osvgpu_encode_twod_rect(NULL, &dst, 0, 0,
         4, 8, 12, 16, 0xff112233, push, OSVGPU_TWOD_RECT_DWORDS, &n), OSVGPU_OK);
     expect_u32("2D fill final y", push[n - 1], 24);

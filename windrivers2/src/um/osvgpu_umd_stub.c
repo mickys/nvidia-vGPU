@@ -10,6 +10,8 @@
  */
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#include <evntprov.h>
+#include <wchar.h>
 #include <d3d10umddi.h>
 #include <string.h>
 #include <math.h>
@@ -31,8 +33,22 @@ _Static_assert(D3D10_SB_TOKENIZED_PROGRAM_TYPE_MASK == 0xffff0000u, "SM4 stage A
 #define OSVGPU_DDI_TRACE 0
 #endif
 
+/* Dedicated ETW provider for opt-in, app-process presentation records. */
+static const GUID osvgpu_present_provider =
+    {0x922f7743, 0xa85b, 0x4eb7, {0x8e, 0xed, 0x91, 0x86, 0x18, 0xc4, 0x60, 0x65}};
+static INIT_ONCE osvgpu_present_trace_once = INIT_ONCE_STATIC_INIT;
+static REGHANDLE osvgpu_present_trace_handle;
+
+static BOOL CALLBACK osvgpu_register_present_trace(PINIT_ONCE once, PVOID arg, PVOID *context)
+{
+    (void)once;
+    (void)arg;
+    (void)context;
+    (void)EventRegister(&osvgpu_present_provider, NULL, NULL, &osvgpu_present_trace_handle);
+    return TRUE;
+}
+
 #if OSVGPU_DDI_TRACE
-#include <evntprov.h>
 
 /* The GPU process may be unable to open the legacy file trace. ETW records
  * the process and thread in the event header without a writable log path. */
@@ -47,14 +63,6 @@ static BOOL CALLBACK osvgpu_register_ddi_trace(PINIT_ONCE once, PVOID arg, PVOID
     (void)arg;
     (void)context;
     (void)EventRegister(&osvgpu_ddi_provider, NULL, NULL, &osvgpu_ddi_trace_handle);
-    return TRUE;
-}
-
-BOOL WINAPI DllMain(HINSTANCE module, DWORD reason, LPVOID reserved)
-{
-    (void)module;
-    if (reason == DLL_PROCESS_DETACH && reserved == NULL && osvgpu_ddi_trace_handle != 0)
-        (void)EventUnregister(osvgpu_ddi_trace_handle);
     return TRUE;
 }
 
@@ -117,6 +125,20 @@ static void osvgpu_trace_status(const char *label, HRESULT status)
 }
 #endif
 
+BOOL WINAPI DllMain(HINSTANCE module, DWORD reason, LPVOID reserved)
+{
+    (void)module;
+    if (reason == DLL_PROCESS_DETACH && reserved == NULL) {
+        if (osvgpu_present_trace_handle != 0)
+            (void)EventUnregister(osvgpu_present_trace_handle);
+#if OSVGPU_DDI_TRACE
+        if (osvgpu_ddi_trace_handle != 0)
+            (void)EventUnregister(osvgpu_ddi_trace_handle);
+#endif
+    }
+    return TRUE;
+}
+
 #define OSVGPU_UMD_RESOURCE_HANDLE_MAGIC 0x55475652u
 #define OSVGPU_UMD_VIEW_HANDLE_MAGIC     0x55475654u
 #define OSVGPU_UMD_DEVICE_HANDLE_MAGIC   0x55475644u
@@ -164,6 +186,7 @@ typedef struct osvgpu_umd_device {
     BOOL context_created;
     BOOL paging_queue_created;
     BOOL render_pending;
+    BOOL trace_present;
     BOOL gpu_color_copy;
     BOOL batched_color_copy;
     UINT pending_command_bytes, pending_allocations;
@@ -220,12 +243,21 @@ struct osvgpu_umd_sampler {
     BOOL packet_supported;
 };
 
+enum osvgpu_pitch_origin {
+    OSVGPU_PITCH_UNKNOWN,
+    OSVGPU_PITCH_CREATE,
+    OSVGPU_PITCH_OPEN_UMD,
+    OSVGPU_PITCH_OPEN_STANDARD,
+    OSVGPU_PITCH_OPEN_PRIMARY
+};
+
 struct osvgpu_umd_resource {
     ULONG magic;
     osvgpu_umd_device *device;
     D3D10DDI_HRTRESOURCE runtime_resource;
     osvgpu_umd_resource *tiled_render_backing[OSVGPU_MAX_MIP_LEVELS];
     osvgpu_umd_resource_desc desc;
+    enum osvgpu_pitch_origin pitch_origin;
     D3DKMT_HANDLE kernel_resource;
     D3DKMT_HANDLE allocation;
     void *pixels;
@@ -764,7 +796,7 @@ static HRESULT osvgpu_wait_present_copy(osvgpu_umd_resource *resource)
     return status;
 }
 
-static HRESULT APIENTRY osvgpu_dxgi_present(DXGI_DDI_ARG_PRESENT *args)
+static HRESULT osvgpu_dxgi_present_impl(DXGI_DDI_ARG_PRESENT *args, BOOL *runtime_called)
 {
     osvgpu_umd_device *device;
     osvgpu_umd_resource *source, *destination = NULL;
@@ -844,6 +876,7 @@ static HRESULT APIENTRY osvgpu_dxgi_present(DXGI_DDI_ARG_PRESENT *args)
     present.hDstAllocation = destination != NULL ? destination->allocation : 0;
     present.hContext = device->context;
     present.pDXGIContext = args->pDXGIContext;
+    *runtime_called = TRUE;
     status = device->present_callback(device->runtime_device.handle, &present);
 #if OSVGPU_DDI_TRACE
     osvgpu_trace_status("DXGI PresentCb", status);
@@ -981,7 +1014,7 @@ static BOOL osvgpu_dxgi_blt_layout_valid(const osvgpu_umd_resource_desc *desc)
         (UINT64)desc->height * desc->pitch <= desc->allocation_bytes;
 }
 
-static HRESULT APIENTRY osvgpu_dxgi_blt(DXGI_DDI_ARG_BLT *args)
+static HRESULT osvgpu_dxgi_blt_impl(DXGI_DDI_ARG_BLT *args)
 {
     osvgpu_umd_device *device;
     osvgpu_umd_resource *source, *destination;
@@ -1084,6 +1117,82 @@ done:
 #if OSVGPU_DDI_TRACE
     osvgpu_trace_status("DXGI Blt", status);
 #endif
+    return status;
+}
+
+struct osvgpu_present_surface {
+    UINT width, height, pitch, format, layout;
+    enum osvgpu_pitch_origin origin;
+};
+
+static struct osvgpu_present_surface osvgpu_present_surface(
+    DXGI_DDI_HRESOURCE handle, osvgpu_umd_device *device)
+{
+    const osvgpu_umd_resource *resource = osvgpu_dxgi_resource(handle, device);
+    if (resource == NULL)
+        return (struct osvgpu_present_surface){0};
+    const osvgpu_umd_resource_desc *desc = &resource->desc;
+    return (struct osvgpu_present_surface){desc->width, desc->height, desc->pitch,
+        desc->format, desc->flags, resource->pitch_origin};
+}
+
+static osvgpu_umd_device *osvgpu_present_trace_device(DXGI_DDI_HDEVICE handle)
+{
+    osvgpu_umd_device *device = osvgpu_dxgi_device(handle);
+    return device && device->trace_present && osvgpu_present_trace_handle &&
+        EventProviderEnabled(osvgpu_present_trace_handle, 4, 0) ? device : NULL;
+}
+
+static void osvgpu_present_trace_write(const WCHAR *callback, LONGLONG begin, HRESULT status,
+    struct osvgpu_present_surface src, struct osvgpu_present_surface dst,
+    UINT flags, UINT src_sub, UINT dst_sub, BOOL runtime_called, const DXGI_DDI_ARG_BLT *blt)
+{
+    LARGE_INTEGER end;
+    WCHAR line[512];
+    if (!QueryPerformanceCounter(&end))
+        return;
+    int length = swprintf(line, ARRAYSIZE(line),
+        L"osvgpu-present-v1 callback=%ls qpc=%lld,%lld hr=0x%08x flags=0x%x sub=%u,%u "
+        L"src=%ux%u,%u,%u,%u,%u dst=%ux%u,%u,%u,%u,%u "
+        L"runtime_called=%u dst_rect_present=%u dst_rect=%u,%u,%u,%u",
+        callback, begin, end.QuadPart, (UINT)status, flags, src_sub, dst_sub,
+        src.width, src.height, src.pitch, src.format, src.layout, (UINT)src.origin,
+        dst.width, dst.height, dst.pitch, dst.format, dst.layout, (UINT)dst.origin,
+        (UINT)runtime_called, (UINT)(blt != NULL), blt ? blt->DstLeft : 0,
+        blt ? blt->DstTop : 0, blt ? blt->DstRight : 0, blt ? blt->DstBottom : 0);
+    if (length > 0 && (size_t)length < ARRAYSIZE(line))
+        (void)EventWriteString(osvgpu_present_trace_handle, 4, 0, line);
+}
+
+static HRESULT APIENTRY osvgpu_dxgi_present(DXGI_DDI_ARG_PRESENT *args)
+{
+    BOOL runtime_called = FALSE;
+    osvgpu_umd_device *device = args ? osvgpu_present_trace_device(args->hDevice) : NULL;
+    LARGE_INTEGER begin;
+    if (device == NULL || !QueryPerformanceCounter(&begin))
+        return osvgpu_dxgi_present_impl(args, &runtime_called);
+
+    struct osvgpu_present_surface src = osvgpu_present_surface(args->hSurfaceToPresent, device);
+    struct osvgpu_present_surface dst = osvgpu_present_surface(args->hDstResource, device);
+    HRESULT status = osvgpu_dxgi_present_impl(args, &runtime_called);
+    osvgpu_present_trace_write(L"Present", begin.QuadPart, status, src, dst,
+        args->Flags.Value, args->SrcSubResourceIndex, args->DstSubResourceIndex,
+        runtime_called, NULL);
+    return status;
+}
+
+static HRESULT APIENTRY osvgpu_dxgi_blt(DXGI_DDI_ARG_BLT *args)
+{
+    osvgpu_umd_device *device = args ? osvgpu_present_trace_device(args->hDevice) : NULL;
+    LARGE_INTEGER begin;
+    if (device == NULL || !QueryPerformanceCounter(&begin))
+        return osvgpu_dxgi_blt_impl(args);
+
+    struct osvgpu_present_surface src = osvgpu_present_surface(args->hSrcResource, device);
+    struct osvgpu_present_surface dst = osvgpu_present_surface(args->hDstResource, device);
+    HRESULT status = osvgpu_dxgi_blt_impl(args);
+    osvgpu_present_trace_write(L"Blt", begin.QuadPart, status, src, dst,
+        args->Flags.Value, args->SrcSubresource, args->DstSubresource, FALSE, args);
     return status;
 }
 
@@ -1362,6 +1471,11 @@ static HRESULT APIENTRY osvgpu_create_device(
     device->qualify_rgba8_4x = GetEnvironmentVariableW(
         L"OSVGPU_RGBA8_4X_QUALIFY", qualify, ARRAYSIZE(qualify)) == 1 && qualify[0] == L'1';
 #endif
+    WCHAR trace_present[2];
+    device->trace_present = GetEnvironmentVariableW(L"OSVGPU_PRESENT_TRACE",
+        trace_present, ARRAYSIZE(trace_present)) == 1 && trace_present[0] == L'1';
+    if (device->trace_present)
+        InitOnceExecuteOnce(&osvgpu_present_trace_once, osvgpu_register_present_trace, NULL, NULL);
     WCHAR gpu_copy[2];
     if (GetEnvironmentVariableW(L"OSVGPU_GPU_COLOR_COPY", gpu_copy, ARRAYSIZE(gpu_copy)) == 1) {
         device->gpu_color_copy = gpu_copy[0] == L'1' || gpu_copy[0] == L'2';
@@ -1985,6 +2099,7 @@ static void APIENTRY osvgpu_create_resource(
         status = E_OUTOFMEMORY;
         goto failed;
     }
+    resource->pitch_origin = OSVGPU_PITCH_CREATE;
     resource->desc.pitch = (UINT)pitch;
     resource->desc.allocation_bytes = (UINT)allocation_bytes;
     mandatory_primary = args->pPrimaryDesc != NULL &&
@@ -2088,6 +2203,7 @@ static void APIENTRY osvgpu_open_resource(
     osvgpu_umd_device *device = osvgpu_device_from_handle(device_handle);
     osvgpu_umd_resource *resource = resource_handle.pDrvPrivate;
     osvgpu_umd_resource_desc desc = {0};
+    enum osvgpu_pitch_origin pitch_origin;
     const D3DDDI_OPENALLOCATIONINFO *info;
     if (resource != NULL)
         memset(resource, 0, sizeof(*resource));
@@ -2100,6 +2216,7 @@ static void APIENTRY osvgpu_open_resource(
     if (info->hAllocation == 0 || info->pPrivateDriverData == NULL)
         goto invalid;
     if (info->PrivateDriverDataSize == sizeof(desc)) {
+        pitch_origin = OSVGPU_PITCH_OPEN_UMD;
         memcpy(&desc, info->pPrivateDriverData, sizeof(desc));
         if (desc.magic != OSVGPU_UMD_RESOURCE_MAGIC ||
             desc.version != OSVGPU_UMD_RESOURCE_VERSION || desc.size != sizeof(desc))
@@ -2117,6 +2234,8 @@ static void APIENTRY osvgpu_open_resource(
         desc.size = sizeof(desc);
         desc.width = standard.width;
         desc.height = standard.height;
+        pitch_origin = standard.magic == OSVGPU_WDDM_PRIMARY_MAGIC ?
+            OSVGPU_PITCH_OPEN_PRIMARY : OSVGPU_PITCH_OPEN_STANDARD;
         desc.pitch = standard.pitch;
         desc.format = standard.format;
         desc.allocation_bytes = standard.allocation_bytes;
@@ -2136,6 +2255,7 @@ static void APIENTRY osvgpu_open_resource(
     resource->device = device;
     resource->runtime_resource = runtime_resource;
     resource->desc = desc;
+    resource->pitch_origin = pitch_origin;
     resource->format = desc.format;
     resource->kernel_resource = args->hKMResource.handle;
     resource->allocation = info->hAllocation;
