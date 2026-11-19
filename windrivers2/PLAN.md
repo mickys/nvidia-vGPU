@@ -13422,3 +13422,21 @@ It requests extend/explicit OSVGPU path using existing CCD helper in the G04
 interactive user session, unique task/output259, and retains unfinished task.
 Capture returned CCD/monitor state and KMD mode/Present counters; inspect
 visible output before claiming display success. This changes only G04 topology.
+
+## G04 signed df30e2e WGL qualification
+
+On windrivers-w11-04 only, use the signed extension and probe from
+`edi:/var/tmp/osvgpu-qualification-df30e2e.u04uv8`. Verify its manifest and
+the preserved G04 disk `alternative-g04-20261109T190301Z-c085c15b.qcow2`
+(inode 9831773) and assigned nvidia-945 mdev. Record the active base SYS and
+UMD hashes and export the current base and extension before any install.
+Keep the verified base, recording any mismatch with the staged base.
+Replace the older same-version extension through PnP and confirm the active
+ICD hash. If PnP restart leaves the adapter unable to start, use the prior
+G04-only graceful shutdown and mdev stop/start procedure. Run the staged WGL
+probe in the interactive session with OSVGPU temporarily primary and restore
+the original display topology when it exits. Keep the rollback exports.
+
+The run completed with the staged ICD and exact prior base at Code 0.
+See [the G04 qualification record](notes/g04-wgl-df30e2e-20261119.md) for
+the active hashes, warm restart recovery, 300-frame result, and rollback.
