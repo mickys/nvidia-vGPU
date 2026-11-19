@@ -360,23 +360,30 @@ void APIENTRY get_state(GLenum name, Scalar *values)
         set_error(GL_INVALID_VALUE);
         return;
     }
+    const auto store = [values](unsigned index, auto value) {
+        if constexpr (std::is_same_v<Scalar, GLboolean>)
+            values[index] = value != 0 ? GL_TRUE : GL_FALSE;
+        else
+            values[index] = static_cast<Scalar>(value);
+    };
     switch (name) {
     case GL_VIEWPORT:
-        values[0] = current->viewport_x;
-        values[1] = current->viewport_y;
-        values[2] = current->viewport_set ? current->viewport_width : static_cast<GLint>(current->width);
-        values[3] = current->viewport_set ? current->viewport_height : static_cast<GLint>(current->height);
+        store(0, current->viewport_x);
+        store(1, current->viewport_y);
+        store(2, current->viewport_set ? current->viewport_width : static_cast<GLint>(current->width));
+        store(3, current->viewport_set ? current->viewport_height : static_cast<GLint>(current->height));
         break;
     case GL_MAX_VIEWPORT_DIMS:
-        values[0] = values[1] = max_viewport;
+        store(0, max_viewport);
+        store(1, max_viewport);
         break;
     case GL_MODELVIEW_MATRIX:
     case GL_PROJECTION_MATRIX: {
-        if constexpr (std::is_floating_point_v<Scalar>) {
+        if constexpr (!std::is_same_v<Scalar, GLint>) {
             const Matrix &matrix = name == GL_MODELVIEW_MATRIX ?
                 current->modelview.top : current->projection.top;
             for (unsigned i = 0; i < 16; ++i)
-                values[i] = matrix.values[i];
+                store(i, matrix.values[i]);
         } else {
             set_error(GL_INVALID_ENUM);
         }
@@ -384,55 +391,55 @@ void APIENTRY get_state(GLenum name, Scalar *values)
     }
     case GL_CURRENT_COLOR:
     case GL_COLOR_CLEAR_VALUE: {
-        if constexpr (std::is_floating_point_v<Scalar>) {
+        if constexpr (!std::is_same_v<Scalar, GLint>) {
             const GLfloat *color = name == GL_CURRENT_COLOR ? current->vertex_color : current->color;
             for (unsigned i = 0; i < 4; ++i)
-                values[i] = color[i];
+                store(i, color[i]);
         } else {
             set_error(GL_INVALID_ENUM);
         }
         break;
     }
     case GL_PACK_ALIGNMENT:
-        values[0] = current->pack_alignment;
+        store(0, current->pack_alignment);
         break;
     case GL_PACK_ROW_LENGTH:
-        values[0] = current->pack_row_length;
+        store(0, current->pack_row_length);
         break;
     case GL_PACK_SKIP_ROWS:
-        values[0] = current->pack_skip_rows;
+        store(0, current->pack_skip_rows);
         break;
     case GL_PACK_SKIP_PIXELS:
-        values[0] = current->pack_skip_pixels;
+        store(0, current->pack_skip_pixels);
         break;
     case GL_MATRIX_MODE:
-        values[0] = current->matrix_mode;
+        store(0, current->matrix_mode);
         break;
     case GL_MODELVIEW_STACK_DEPTH:
-        values[0] = current->modelview.depth;
+        store(0, current->modelview.depth);
         break;
     case GL_PROJECTION_STACK_DEPTH:
-        values[0] = current->projection.depth;
+        store(0, current->projection.depth);
         break;
     case GL_MAX_MODELVIEW_STACK_DEPTH:
-        values[0] = modelview_depth;
+        store(0, modelview_depth);
         break;
     case GL_MAX_PROJECTION_STACK_DEPTH:
-        values[0] = projection_depth;
+        store(0, projection_depth);
         break;
     case GL_RED_BITS:
     case GL_GREEN_BITS:
     case GL_BLUE_BITS:
     case GL_ALPHA_BITS:
-        values[0] = 8;
+        store(0, 8);
         break;
     case GL_DEPTH_BITS:
     case GL_STENCIL_BITS:
-        values[0] = 0;
+        store(0, 0);
         break;
     case GL_DOUBLEBUFFER:
     case GL_RGBA_MODE:
-        values[0] = GL_TRUE;
+        store(0, GL_TRUE);
         break;
     default:
         set_error(GL_INVALID_ENUM);
@@ -949,6 +956,7 @@ const osvgpu_gl_dispatch &dispatch()
         entries.slots[OSVGPU_GL_PIXEL_STORE_I] = reinterpret_cast<PROC>(pixel_store_i);
         entries.slots[OSVGPU_GL_READ_PIXELS] = reinterpret_cast<PROC>(read_pixels);
         entries.slots[OSVGPU_GL_GET_ERROR] = reinterpret_cast<PROC>(get_error);
+        entries.slots[OSVGPU_GL_GET_BOOLEANV] = reinterpret_cast<PROC>(get_state<GLboolean>);
         entries.slots[OSVGPU_GL_GET_DOUBLEV] = reinterpret_cast<PROC>(get_state<GLdouble>);
         entries.slots[OSVGPU_GL_GET_FLOATV] = reinterpret_cast<PROC>(get_state<GLfloat>);
         entries.slots[OSVGPU_GL_GET_INTEGERV] = reinterpret_cast<PROC>(get_state<GLint>);

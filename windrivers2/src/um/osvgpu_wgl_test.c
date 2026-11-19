@@ -161,13 +161,21 @@ static BOOL check_viewport(void)
 static BOOL check_initial_state(void)
 {
     GLint viewport[4] = {0}, alpha = 0, depth = -1, doublebuffer = 0;
+    GLboolean boolean_viewport[4] = {2, 2, 2, 2};
+    GLboolean boolean_doublebuffer = 2, boolean_depth = 2;
     glGetIntegerv(GL_VIEWPORT, viewport);
     glGetIntegerv(GL_ALPHA_BITS, &alpha);
     glGetIntegerv(GL_DEPTH_BITS, &depth);
     glGetIntegerv(GL_DOUBLEBUFFER, &doublebuffer);
+    glGetBooleanv(GL_VIEWPORT, boolean_viewport);
+    glGetBooleanv(GL_DOUBLEBUFFER, &boolean_doublebuffer);
+    glGetBooleanv(GL_DEPTH_BITS, &boolean_depth);
     return glGetError() == GL_NO_ERROR && viewport[0] == 0 && viewport[1] == 0 &&
         viewport[2] == width && viewport[3] == height && alpha == 8 && depth == 0 &&
-        doublebuffer == GL_TRUE;
+        doublebuffer == GL_TRUE && boolean_doublebuffer == GL_TRUE &&
+        boolean_depth == GL_FALSE &&
+        boolean_viewport[0] == GL_FALSE && boolean_viewport[1] == GL_FALSE &&
+        boolean_viewport[2] == GL_TRUE && boolean_viewport[3] == GL_TRUE;
 }
 
 static BOOL check_color_state(void)
