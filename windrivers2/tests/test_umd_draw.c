@@ -1,6 +1,7 @@
 /* CPU-only test of the actual UMD callbacks. No D3D device or GPU opened. */
 #include "../src/um/osvgpu_umd_stub.c"
 #include <assert.h>
+#include <float.h>
 #include <stdio.h>
 #include <stdlib.h>
 static unsigned submitted;
@@ -866,6 +867,221 @@ static void test_open_color_resource(void)
     assert(device.last_error == S_OK);
 }
 
+/* Tutorial07's first indexed draw with a linear back buffer and the
+ * preallocated tiled color backing used for depth-tested rendering. */
+enum {
+    CUBE_TILED, CUBE_VS, CUBE_PS, CUBE_DEPTH, CUBE_VERTICES,
+    CUBE_VIEW, CUBE_PROJECTION, CUBE_FRAME, CUBE_TEXTURE, CUBE_INDICES,
+    CUBE_BACK_BUFFER, CUBE_REFS
+};
+
+static HRESULT APIENTRY capture_cube_draw(HANDLE handle, D3DDDICB_RENDER *render)
+{
+    const osvgpu_umd_device *device = handle;
+    const struct osvgpu_wddm_indexed_draw *packet = device->command_buffer;
+    const struct osvgpu_wddm_draw *draw = &packet->draw;
+    assert(render->CommandLength == sizeof(*packet) && render->NumAllocations == CUBE_REFS);
+    assert(draw->size == sizeof(*packet) && draw->operation == OSVGPU_WDDM_COMMAND_INDEXED_DRAW);
+    assert(draw->flags == (OSVGPU_DRAW_CULL_BACK | OSVGPU_DRAW_BATCHED_BACKING));
+    assert(draw->target == CUBE_TILED && draw->vs == CUBE_VS && draw->ps == CUBE_PS);
+    assert(draw->format == DXGI_FORMAT_R8G8B8A8_UNORM && draw->width == 192 &&
+        draw->height == 192 && draw->pitch == 768);
+    assert(draw->depth_control == ((CUBE_DEPTH + 1) | OSVGPU_DRAW_DEPTH_WRITE |
+        (2u << OSVGPU_DRAW_DEPTH_COMPARE_SHIFT)));
+    assert(draw->topology == D3D10_DDI_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    assert(draw->first == 0 && draw->count == 36 && draw->instances == 1);
+    assert(packet->index_allocation == CUBE_INDICES && packet->index_format == DXGI_FORMAT_R16_UINT &&
+        packet->index_offset == 0 && packet->base_vertex == 0);
+    assert(draw->buffer_count == 1 && draw->buffers[0].allocation == CUBE_VERTICES &&
+        draw->buffers[0].stride == 20 && draw->buffers[0].offset == 0);
+    assert(draw->attribute_count == 2 && draw->attributes[0].offset == 0 &&
+        draw->attributes[0].format == DXGI_FORMAT_R32G32B32_FLOAT &&
+        draw->attributes[1].offset == 12 && draw->attributes[1].format == DXGI_FORMAT_R32G32_FLOAT);
+    assert(draw->cb_mask[0] == 7 && draw->cb_mask[1] == 4);
+    const struct osvgpu_draw_cbuf vs_constants[] = {
+        {CUBE_VIEW, 0, 256}, {CUBE_PROJECTION, 0, 256}, {CUBE_FRAME, 0, 256}
+    };
+    assert(!memcmp(draw->cbufs[0], vs_constants, sizeof(vs_constants)));
+    assert(!memcmp(&draw->cbufs[1][2], &vs_constants[2], sizeof(vs_constants[2])));
+    const uint32_t srv_masks[2][4] = {{0}, {1}};
+    assert(!memcmp(packet->textures.srv_mask, srv_masks, sizeof(srv_masks)));
+    assert(packet->textures.allocations[1][0] == CUBE_TEXTURE);
+    assert(packet->textures.sampler_mask[0] == 0 && packet->textures.sampler_mask[1] == 1);
+    const struct osvgpu_texture_sampler *sampler = &packet->textures.samplers[1][0];
+    assert(sampler->min_linear == 1 && sampler->mag_linear == 1 && sampler->mip_filter == 2 &&
+        sampler->address_u == 1 && sampler->address_v == 1 && sampler->address_w == 1 &&
+        sampler->lod_bias == 0 && sampler->min_lod == 0 && sampler->max_lod == 4095);
+    for (UINT i = 0; i < CUBE_REFS; ++i) {
+        assert(device->allocation_list[i].hAllocation == 600 + i);
+        assert(device->allocation_list[i].WriteOperation ==
+            (i == CUBE_TILED || i == CUBE_DEPTH || i == CUBE_BACK_BUFFER));
+    }
+    /* Match the kernel's draw-only allocation view after it separates
+     * the batched copy destination. The expected methods use fixed VAs. */
+    const struct osvgpu_draw_allocation views[] = {
+        {0x100000, 147456, OSVGPU_UMD_RESOURCE_TILED_MIPS | (1u << OSVGPU_UMD_RESOURCE_MIP_SHIFT),
+            192, 192, 768, DXGI_FORMAT_R8G8B8A8_UNORM},
+        {0x200000, 4096, OSVGPU_UMD_RESOURCE_BUFFER, 240, 1, 240, 0},
+        {0x300000, 4096, OSVGPU_UMD_RESOURCE_BUFFER, 384, 1, 384, 0},
+        {0x400000, 147456, OSVGPU_UMD_RESOURCE_DEPTH, 192, 192, 768, DXGI_FORMAT_D24_UNORM_S8_UINT},
+        {0x500000, 4096, OSVGPU_UMD_RESOURCE_BUFFER, 480, 1, 480, 0},
+        {0x600000, 4096, OSVGPU_UMD_RESOURCE_BUFFER, 64, 1, 64, 0},
+        {0x700000, 4096, OSVGPU_UMD_RESOURCE_BUFFER, 64, 1, 64, 0},
+        {0x800000, 4096, OSVGPU_UMD_RESOURCE_BUFFER, 80, 1, 80, 0},
+        {0x900000, 262144, 0, 256, 256, 1024, DXGI_FORMAT_R8G8B8A8_UNORM},
+        {0xa00000, 4096, OSVGPU_UMD_RESOURCE_BUFFER, 72, 1, 72, 0},
+    };
+    struct osvgpu_wddm_indexed_draw indexed = *packet;
+    indexed.draw.flags &= ~OSVGPU_DRAW_BATCHED_BACKING;
+    struct osvgpu_texture_pools pools;
+    uint32_t push[OSVGPU_C997_DRAW_MAX_DWORDS], reason;
+    size_t words;
+    assert(!osvgpu_indexed_draw_prepare(&indexed, sizeof(indexed), views, ARRAYSIZE(views),
+        0xb00000, &pools, push, ARRAYSIZE(push), &words, &reason));
+    unsigned seen = 0;
+    for (size_t pos = 0; pos < words;) {
+        const uint32_t header = push[pos++];
+        const uint32_t method = (header & 0x1fff) * 4;
+        const uint32_t count = (header >> 16) & 0x1fff;
+        if ((header >> 29) == 4) continue; /* Immediate method. */
+        assert(pos + count <= words);
+        if (method == 0x17c8) {
+            assert(count == 2 && push[pos] == 0 && push[pos + 1] == 0xa00000);
+            seen |= 1;
+        }
+        if (method == 0x17d8) {
+            assert(count == 1 && push[pos] == 1); /* 16-bit index format. */
+            seen |= 2;
+        }
+        if (method == 0x0268) {
+            assert(count == 2 && push[pos] == 0 && push[pos + 1] == 36 && pos + count == words);
+            seen |= 4;
+        }
+        pos += count;
+    }
+    assert(seen == 7);
+    return S_OK;
+}
+
+static void test_tutorial07_draw(void)
+{
+    struct osvgpu_wddm_indexed_draw packet = {0};
+    D3DDDI_ALLOCATIONLIST refs[CUBE_REFS];
+    D3DDDI_DEVICECALLBACKS callbacks = {.pfnRenderCb = capture_cube_draw};
+    osvgpu_umd_device device = {
+        .magic = OSVGPU_UMD_DEVICE_HANDLE_MAGIC, .context_created = TRUE, .context = (HANDLE)1,
+        .callbacks = &callbacks, .command_buffer = &packet, .command_buffer_size = sizeof(packet),
+        .allocation_list = refs, .allocation_list_size = ARRAYSIZE(refs),
+        .sample_mask = UINT_MAX, .batched_color_copy = TRUE,
+    };
+    device.runtime_device.handle = &device;
+    const D3D10DDI_HDEVICE h = {&device};
+    osvgpu_umd_resource resources[CUBE_REFS] = {0};
+    for (UINT i = 0; i < CUBE_REFS; ++i) {
+        resources[i] = (osvgpu_umd_resource){
+            .magic = OSVGPU_UMD_RESOURCE_HANDLE_MAGIC, .device = &device,
+            .allocated = TRUE, .resident = TRUE, .allocation = 600 + i,
+            .desc.flags = OSVGPU_UMD_RESOURCE_BUFFER,
+        };
+    }
+    resources[CUBE_VERTICES].desc.width = 24 * 20;
+    resources[CUBE_VERTICES].bind_flags = D3D10_DDI_BIND_VERTEX_BUFFER;
+    resources[CUBE_INDICES].desc.width = 36 * 2;
+    resources[CUBE_INDICES].bind_flags = D3D10_DDI_BIND_INDEX_BUFFER;
+    for (UINT i = CUBE_VIEW; i <= CUBE_FRAME; ++i) {
+        resources[i].desc.width = i == CUBE_FRAME ? 80 : 64;
+        resources[i].bind_flags = D3D10_DDI_BIND_CONSTANT_BUFFER;
+    }
+    osvgpu_umd_resource *color = &resources[CUBE_BACK_BUFFER];
+    color->usage = D3D10_DDI_USAGE_DEFAULT;
+    color->desc = (osvgpu_umd_resource_desc){
+        .width = 192, .height = 192, .pitch = 768, .format = DXGI_FORMAT_R8G8B8A8_UNORM,
+    };
+    color->tiled_render_backing[0] = &resources[CUBE_TILED];
+    resources[CUBE_TILED].desc = color->desc;
+    resources[CUBE_TILED].desc.flags = OSVGPU_UMD_RESOURCE_TILED_MIPS |
+        (1u << OSVGPU_UMD_RESOURCE_MIP_SHIFT);
+    resources[CUBE_DEPTH].desc = color->desc;
+    resources[CUBE_DEPTH].desc.flags = OSVGPU_UMD_RESOURCE_DEPTH;
+    resources[CUBE_DEPTH].desc.format = DXGI_FORMAT_D24_UNORM_S8_UINT;
+    resources[CUBE_TEXTURE].desc = (osvgpu_umd_resource_desc){
+        .width = 256, .height = 256, .pitch = 1024, .format = DXGI_FORMAT_R8G8B8A8_UNORM,
+    };
+
+    osvgpu_umd_rtv rtv = {
+        .magic = OSVGPU_UMD_VIEW_HANDLE_MAGIC, .resource = color, .format = DXGI_FORMAT_R8G8B8A8_UNORM,
+    };
+    osvgpu_umd_dsv dsv = {.resource = &resources[CUBE_DEPTH]};
+    device.depth_views = &dsv;
+    osvgpu_set_render_targets(h, &(D3D10DDI_HRENDERTARGETVIEW){&rtv}, 1, 0,
+        (D3D10DDI_HDEPTHSTENCILVIEW){&dsv});
+    osvgpu_viewports(h, 1, 0, &(D3D10_DDI_VIEWPORT){0, 0, 192, 192, 0, 1});
+
+    const D3D10DDIARG_INPUT_ELEMENT_DESC elements[] = {
+        {0, 0, DXGI_FORMAT_R32G32B32_FLOAT, D3D10_DDI_INPUT_PER_VERTEX_DATA, 0, 0},
+        {0, 12, DXGI_FORMAT_R32G32_FLOAT, D3D10_DDI_INPUT_PER_VERTEX_DATA, 0, 1},
+    };
+    osvgpu_umd_layout layout;
+    const D3D10DDI_HELEMENTLAYOUT layout_handle = {&layout};
+    const D3D10DDIARG_CREATEELEMENTLAYOUT layout_args = {
+        .pVertexElements = elements, .NumElements = ARRAYSIZE(elements),
+    };
+    osvgpu_create_layout(h, &layout_args, layout_handle, (D3D10DDI_HRTELEMENTLAYOUT){0});
+    osvgpu_bind_layout(h, layout_handle);
+    osvgpu_vertex_buffers(h, 0, 1, &(D3D10DDI_HRESOURCE){&resources[CUBE_VERTICES]},
+        &(UINT){20}, &(UINT){0});
+    osvgpu_index_buffer(h, (D3D10DDI_HRESOURCE){&resources[CUBE_INDICES]}, DXGI_FORMAT_R16_UINT, 0);
+    osvgpu_topology(h, D3D10_DDI_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+
+    /* Compiled shader metadata is fixture input. Test resource binding and
+     * submission independently of the shader compiler and the GPU. */
+    osvgpu_umd_shader vs = {.program = {.code_bytes = 112, .gprs = 24, .cb_mask = 7}};
+    osvgpu_umd_shader ps = {
+        .program = {.code_bytes = 256, .gprs = 24, .cb_mask = 4, .srv_mask = {1}, .sampler_mask = 1},
+    };
+    vs.program_resource = resources[CUBE_VS];
+    ps.program_resource = resources[CUBE_PS];
+    device.shaders[1] = &vs;
+    device.shaders[0] = &ps;
+    const D3D10DDI_HRESOURCE constants[] = {
+        {&resources[CUBE_VIEW]}, {&resources[CUBE_PROJECTION]}, {&resources[CUBE_FRAME]},
+    };
+    osvgpu_vs_cbufs(h, 0, ARRAYSIZE(constants), constants);
+    osvgpu_ps_cbufs(h, 2, 1, &constants[2]);
+    resources[CUBE_TEXTURE].format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    resources[CUBE_TEXTURE].bind_flags = D3D10_DDI_BIND_SHADER_RESOURCE;
+    osvgpu_umd_srv srv;
+    const D3D10DDI_HSHADERRESOURCEVIEW srv_handle = {&srv};
+    const D3D10DDIARG_CREATESHADERRESOURCEVIEW srv_args = {
+        .hDrvResource = {&resources[CUBE_TEXTURE]}, .Format = DXGI_FORMAT_R8G8B8A8_UNORM,
+        .ResourceDimension = D3D10DDIRESOURCE_TEXTURE2D, .Tex2D = {.MipLevels = 1, .ArraySize = 1},
+    };
+    osvgpu_create_srv(h, &srv_args, srv_handle, (D3D10DDI_HRTSHADERRESOURCEVIEW){0});
+    osvgpu_set_resources(h, 0, 1, &srv_handle);
+    osvgpu_umd_sampler sampler;
+    const D3D10DDI_HSAMPLER sampler_handle = {&sampler};
+    const D3D10_DDI_SAMPLER_DESC sampler_desc = {
+        .Filter = D3D10_DDI_FILTER_MIN_MAG_MIP_LINEAR,
+        .AddressU = D3D10_DDI_TEXTURE_ADDRESS_WRAP, .AddressV = D3D10_DDI_TEXTURE_ADDRESS_WRAP,
+        .AddressW = D3D10_DDI_TEXTURE_ADDRESS_WRAP, .MaxLOD = FLT_MAX,
+    };
+    osvgpu_create_sampler(h, &sampler_desc, sampler_handle, (D3D10DDI_HRTSAMPLER){0});
+    osvgpu_set_samplers(h, 0, 1, &sampler_handle);
+    assert(device.last_error == S_OK);
+    osvgpu_draw_indexed(h, 36, 0, 0);
+    assert(device.last_error == S_OK && color->gpu_copy_written && !device.render_pending);
+
+    /* Missing t0 must reject the same draw before it reaches RenderCb. */
+    memset(&packet, 0, sizeof(packet));
+    color->gpu_copy_written = FALSE;
+    osvgpu_set_resources(h, 0, 1, &(D3D10DDI_HSHADERRESOURCEVIEW){0});
+    assert(device.last_error == S_OK && !device.shader_resources[1][0]);
+    osvgpu_draw_indexed(h, 36, 0, 0);
+    assert(FAILED(device.last_error) && !color->gpu_copy_written && !device.render_pending);
+    assert(packet.draw.size == 0);
+    puts("Tutorial07 indexed draw state and missing-t0 control passed");
+}
+
 int main(int argc, char **argv)
 {
     if (argc == 3 && (!strcmp(argv[1], "--rgba8-4x-on") || !strcmp(argv[1], "--rgba8-4x-off"))) {
@@ -898,6 +1114,7 @@ int main(int argc, char **argv)
     assert(osvgpu_viewport_pixel_edge(19.5,64)==19);
     assert(osvgpu_viewport_pixel_edge(19.75,64)==20);
     assert(osvgpu_viewport_pixel_edge(80.0,64)==64);
+    test_tutorial07_draw();
     test_open_color_resource();
     test_resource_copies();
     test_mip_resource_creation();
