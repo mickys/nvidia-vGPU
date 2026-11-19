@@ -7413,6 +7413,13 @@ static NTSTATUS APIENTRY osvgpu_wddm_get_standard_allocation_driver_data(
         status = STATUS_NOT_SUPPORTED; goto done;
     }
     pitch = (ULONGLONG)width * 4u;
+    /* Shadow, staging and GDI surfaces report their pitch to Dxgkrnl.
+     * Use the 2D engine's linear pitch alignment for their backing. */
+    if (pitch_out != NULL)
+        pitch = (pitch + 63u) & ~63ull;
+    if (pitch > MAXULONG) {
+        status = STATUS_GRAPHICS_NO_VIDEO_MEMORY; goto done;
+    }
     bytes = (pitch * height + PAGE_SIZE - 1u) & ~(ULONGLONG)(PAGE_SIZE - 1u);
     if (bytes > MAXULONG || bytes / PAGE_SIZE > OSVGPU_WDDM_MAX_ALLOC_PAGES) {
         status = STATUS_GRAPHICS_NO_VIDEO_MEMORY; goto done;
