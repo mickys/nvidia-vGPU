@@ -7,7 +7,9 @@ import sys
 from pathlib import Path
 
 def check(path):
-    tool=shutil.which('llvm-readobj-19') or shutil.which('llvm-readobj')
+    candidates = ("llvm-readobj", "llvm-readobj-22", "llvm-readobj-21",
+                  "llvm-readobj-20", "llvm-readobj-19")
+    tool = next((resolved for name in candidates if (resolved := shutil.which(name))), None)
     if not tool:
         raise SystemExit('llvm-readobj is required to verify UMD exports')
     result=subprocess.run([tool,'--coff-exports',str(path)],check=True,capture_output=True,text=True)
