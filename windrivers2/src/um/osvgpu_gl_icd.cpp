@@ -74,6 +74,7 @@ struct Context {
     GLfloat color[4] = {};
     GLenum error = GL_NO_ERROR;
     bool has_pixels = false;
+    GLint pack_alignment = 4;
 
     void release_buffers()
     {
@@ -362,6 +363,9 @@ void APIENTRY get_state(GLenum name, Scalar *values)
         }
         break;
     }
+    case GL_PACK_ALIGNMENT:
+        values[0] = current->pack_alignment;
+        break;
     case GL_MATRIX_MODE:
         values[0] = current->matrix_mode;
         break;
@@ -807,12 +811,27 @@ void APIENTRY finish()
         current->immediate->Unmap(current->readback, 0);
 }
 
+void APIENTRY pixel_store_i(GLenum name, GLint value)
+{
+    if (!outside_primitive())
+        return;
+    if (name != GL_PACK_ALIGNMENT) {
+        set_error(GL_INVALID_ENUM);
+        return;
+    }
+    if (value != 1 && value != 2 && value != 4 && value != 8) {
+        set_error(GL_INVALID_VALUE);
+        return;
+    }
+    current->pack_alignment = value;
+}
+
 void APIENTRY read_pixels(GLint x, GLint y, GLsizei w, GLsizei h,
                           GLenum format, GLenum type, GLvoid *pixels)
 {
     if (!outside_primitive())
         return;
-    if (format != GL_RGBA || type != GL_UNSIGNED_BYTE) {
+    if ((format != GL_RGBA && format != GL_RGB) || type != GL_UNSIGNED_BYTE) {
         set_error(GL_INVALID_ENUM);
         return;
     }
@@ -834,9 +853,19 @@ void APIENTRY read_pixels(GLint x, GLint y, GLsizei w, GLsizei h,
         return;
     const auto *src = static_cast<const BYTE *>(mapped.pData);
     auto *dst = static_cast<BYTE *>(pixels);
+    const SIZE_T components = format == GL_RGBA ? 4 : 3;
+    const SIZE_T row_bytes = static_cast<SIZE_T>(w) * components;
+    const SIZE_T alignment = current->pack_alignment;
+    const SIZE_T stride = (row_bytes + alignment - 1) & ~(alignment - 1);
     for (GLint row = 0; row < h; ++row) {
-        memcpy(dst, src + (height - 1 - y - row) * mapped.RowPitch + x * 4, w * 4);
-        dst += w * 4;
+        const auto *source = src + (height - 1 - y - row) * mapped.RowPitch + x * 4;
+        auto *destination = dst + static_cast<SIZE_T>(row) * stride;
+        if (components == 4) {
+            memcpy(destination, source, row_bytes);
+        } else {
+            for (GLint col = 0; col < w; ++col)
+                memcpy(destination + col * 3, source + col * 4, 3);
+        }
     }
     current->immediate->Unmap(current->readback, 0);
 }
@@ -861,6 +890,7 @@ const osvgpu_gl_dispatch &dispatch()
         entries.slots[OSVGPU_GL_CLEAR_COLOR] = reinterpret_cast<PROC>(clear_color);
         entries.slots[OSVGPU_GL_FINISH] = reinterpret_cast<PROC>(finish);
         entries.slots[OSVGPU_GL_FLUSH] = reinterpret_cast<PROC>(flush);
+        entries.slots[OSVGPU_GL_PIXEL_STORE_I] = reinterpret_cast<PROC>(pixel_store_i);
         entries.slots[OSVGPU_GL_READ_PIXELS] = reinterpret_cast<PROC>(read_pixels);
         entries.slots[OSVGPU_GL_GET_ERROR] = reinterpret_cast<PROC>(get_error);
         entries.slots[OSVGPU_GL_GET_DOUBLEV] = reinterpret_cast<PROC>(get_state<GLdouble>);

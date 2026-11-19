@@ -193,6 +193,34 @@ static BOOL check_color_state(void)
     return TRUE;
 }
 
+static BOOL check_rgb_pack(void)
+{
+    const GLubyte expected[][8] = {
+        {255, 0, 255, 0x5a, 255, 0, 255, 0x5a},
+        {255, 0, 255, 255, 0, 255, 0x5a, 0x5a},
+    };
+    const GLint alignments[] = {4, 1};
+    glClearColor(1, 0, 1, 1);
+    glClear(GL_COLOR_BUFFER_BIT);
+    for (unsigned i = 0; i < ARRAYSIZE(alignments); ++i) {
+        GLubyte rgb[8];
+        GLint alignment = 0;
+        memset(rgb, 0x5a, sizeof(rgb));
+        glPixelStorei(GL_PACK_ALIGNMENT, alignments[i]);
+        glGetIntegerv(GL_PACK_ALIGNMENT, &alignment);
+        glReadPixels(0, 0, 1, 2, GL_RGB, GL_UNSIGNED_BYTE, rgb);
+        if (glGetError() != GL_NO_ERROR || alignment != alignments[i] ||
+            memcmp(rgb, expected[i], sizeof(rgb))) {
+            fputs("RGB pixel pack check failed\n", stderr);
+            glPixelStorei(GL_PACK_ALIGNMENT, 4);
+            return FALSE;
+        }
+    }
+    glPixelStorei(GL_PACK_ALIGNMENT, 4);
+    glClearColor(0, 0, 0, 0);
+    return TRUE;
+}
+
 static BOOL check_clear_during_primitive(void)
 {
     const GLfloat expected[] = {1, 0, 0, 1};
@@ -529,7 +557,7 @@ int main(int argc, char **argv)
             goto done;
         printf("ICD=%ls\n", path);
     }
-    if (check_pixels(generic) &&
+    if (check_pixels(generic) && check_rgb_pack() &&
         (generic || (check_initial_state() && check_color_state() && check_clear_during_primitive() &&
                      check_viewport() && check_resize(wnd) &&
                      check_matrices(FALSE) && check_matrices(TRUE) &&
