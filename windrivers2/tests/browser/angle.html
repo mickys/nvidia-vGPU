@@ -116,14 +116,15 @@ try {
 
       // Move a white marker outside the quad so presentation can be checked visually.
       const markerX = Math.floor(elapsed / 8) % (canvas.width - 24);
+      const markerY = canvas.height - 32;
       gl.enable(gl.SCISSOR_TEST);
-      gl.scissor(markerX, 20, 24, 12);
+      gl.scissor(markerX, markerY, 24, 12);
       gl.clearColor(1, 1, 1, 1);
       gl.clear(gl.COLOR_BUFFER_BIT);
       gl.disable(gl.SCISSOR_TEST);
 
       if (!intervals.length || elapsed >= durationMs) {
-        const checks = [...samples, [markerX + 12, 26, [255, 255, 255, 255]],
+        const checks = [...samples, [markerX + 12, markerY + 6, [255, 255, 255, 255]],
           [10, 50, [0, 0, 0, 255]]];
         const pixels = checks.map(([x, y, expected]) => {
           const actual = new Uint8Array(4);
