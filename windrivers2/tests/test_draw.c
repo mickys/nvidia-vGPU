@@ -266,6 +266,7 @@ static void test_mrt_draw(void)
     struct osvgpu_wddm_indexed_mrt_draw indexed={packet,{3,4,57,-3}};
     indexed.mrt.draw.size=sizeof(indexed);
     indexed.mrt.draw.operation=OSVGPU_WDDM_COMMAND_INDEXED_MRT_DRAW;
+    indexed.mrt.additional_targets[0] |= OSVGPU_DRAW_TARGET_SRGB;
     /* The first index is valid in the IB but would overflow a direct vertex fetch. */
     indexed.mrt.draw.first=100;
     indexed.mrt.draw.count=3;
@@ -288,13 +289,14 @@ static void test_mrt_draw(void)
             }
             if(method==0x17c8){assert(count==2 && push[pos+1]==0x400004);seen|=8;}
             if(method==0x17d8){assert(count==1 && push[pos]==format+1);seen|=16;}
+            if(method==0x0850 && push[pos]==0xd0)seen|=32; /* BGRA8 sRGB target 1 */
             if(method==0x0268){
-                assert(count==2 && push[pos]==100 && push[pos+1]==3 && seen==31);
-                seen|=32;
+                assert(count==2 && push[pos]==100 && push[pos+1]==3 && seen==63);
+                seen|=64;
             }
             pos+=count;
         }
-        assert(seen==63);
+        assert(seen==127);
     }
     assert(osvgpu_encode_c997_indexed_mrt_draw(&indexed,sizeof(indexed)-1,alloc,5,
         push,OSVGPU_C997_DRAW_MAX_DWORDS,&words)==OSVGPU_DRAW_INVALID && !words);
