@@ -115,6 +115,7 @@ typedef struct osvgpu_wddm_adapter {
     ULONG submit_reject_private_size;
     ULONG graphics_work_token;
     volatile LONG graphics_submit_active;
+    BOOLEAN graphics_restart_blocked;
     KSPIN_LOCK graphics_submit_lock;
     ULONG graphics_queue_head;
     ULONG graphics_queue_count;
@@ -719,17 +720,19 @@ static void osvgpu_wddm_record_copy_trace(
 
 static void osvgpu_wddm_free_unpublished(osvgpu_wddm_adapter *adapter)
 {
-    if (!adapter->rings_published) {
-        if (adapter->send_page != NULL)
-            MmFreeContiguousMemory(adapter->send_page);
-        if (adapter->recv_page != NULL)
-            MmFreeContiguousMemory(adapter->recv_page);
-        if (adapter->message_page != NULL)
-            MmFreeContiguousMemory(adapter->message_page);
-    }
+    if (adapter->rings_published)
+        return;
+    if (adapter->send_page != NULL)
+        MmFreeContiguousMemory(adapter->send_page);
+    if (adapter->recv_page != NULL)
+        MmFreeContiguousMemory(adapter->recv_page);
+    if (adapter->message_page != NULL)
+        MmFreeContiguousMemory(adapter->message_page);
     adapter->send_page = NULL;
     adapter->recv_page = NULL;
     adapter->message_page = NULL;
+    adapter->send_pfn = 0;
+    adapter->recv_pfn = 0;
 }
 
 static NTSTATUS osvgpu_wddm_prepare_rings(osvgpu_wddm_adapter *adapter)
@@ -785,12 +788,7 @@ static NTSTATUS osvgpu_wddm_prepare_rings(osvgpu_wddm_adapter *adapter)
                                           STATUS_INSUFFICIENT_RESOURCES;
     osvgpu_wddm_record_qword(L"RingAllocRecvStatusTrace", (ULONG)status);
     if (adapter->send_page == NULL || adapter->recv_page == NULL) {
-        if (adapter->send_page != NULL)
-            MmFreeContiguousMemory(adapter->send_page);
-        if (adapter->recv_page != NULL)
-            MmFreeContiguousMemory(adapter->recv_page);
-        adapter->send_page = NULL;
-        adapter->recv_page = NULL;
+        osvgpu_wddm_free_unpublished(adapter);
         return STATUS_INSUFFICIENT_RESOURCES;
     }
     adapter->send_pfn = (uint64_t)MmGetPhysicalAddress(
@@ -2539,6 +2537,10 @@ static NTSTATUS NTAPI osvgpu_wddm_start_device(
         osvgpu_wddm_record_start_trace(2, STATUS_INVALID_PARAMETER);
         return STATUS_INVALID_PARAMETER;
     }
+    if (adapter->graphics_restart_blocked) {
+        osvgpu_wddm_record_start_trace(2, STATUS_DEVICE_CONFIGURATION_ERROR);
+        return STATUS_DEVICE_CONFIGURATION_ERROR;
+    }
     osvgpu_wddm_unmap_bar(adapter);
     adapter->dxgk = *dxgk_interface;
 
@@ -2644,6 +2646,7 @@ static NTSTATUS NTAPI osvgpu_wddm_start_device(
     status = osvgpu_wddm_rpc_guest_info(adapter);
     osvgpu_wddm_record_start_phase(7, status);
     if (!NT_SUCCESS(status)) {
+        osvgpu_wddm_free_unpublished(adapter);
         osvgpu_wddm_unmap_bar(adapter);
         osvgpu_wddm_record_start_trace(11, status);
         return status;
@@ -2724,7 +2727,13 @@ static VOID osvgpu_wddm_stop_graphics_completion(osvgpu_wddm_adapter *adapter)
     KeAcquireSpinLock(&adapter->graphics_submit_lock, &old_irql);
     PEX_TIMER timer = adapter->graphics_completion_timer;
     adapter->graphics_completion_timer = NULL;
+    /* Timer deletion drains the guest callback, but proves nothing about
+     * GPU consumption of an in-flight push buffer. Keep this latched across
+     * repeated stops so StartDevice cannot reuse its DMA backing. */
+    if (adapter->graphics_submit_active != 0)
+        adapter->graphics_restart_blocked = TRUE;
     InterlockedExchange(&adapter->graphics_submit_active, 0);
+    adapter->preempt_pending = FALSE;
     adapter->graphics_queue_head = 0;
     adapter->graphics_queue_count = 0;
     KeReleaseSpinLock(&adapter->graphics_submit_lock, old_irql);
@@ -2744,6 +2753,8 @@ static NTSTATUS NTAPI osvgpu_wddm_stop_device(PVOID miniport_context)
     KeFlushQueuedDpcs();
     osvgpu_wddm_wait_graphics_snapshot_worker(adapter);
     osvgpu_wddm_unmap_bar(adapter);
+    /* Host-visible pages require a separate host retirement guarantee. */
+    osvgpu_wddm_free_unpublished(adapter);
     RtlZeroMemory(&adapter->dxgk, sizeof(adapter->dxgk));
     osvgpu_wddm_record_qword(L"StopDeviceStatusTrace", STATUS_SUCCESS);
     return STATUS_SUCCESS;
@@ -2762,7 +2773,7 @@ static NTSTATUS NTAPI osvgpu_wddm_remove_device(PVOID miniport_context)
     KeFlushQueuedDpcs();
     osvgpu_wddm_wait_graphics_snapshot_worker(adapter);
     osvgpu_wddm_unmap_bar(adapter);
-    /* Published guest pages stay allocated: the host may retain their GPAs. */
+    /* Host-visible pages require a separate host retirement guarantee. */
     osvgpu_wddm_free_unpublished(adapter);
     RtlZeroMemory(&adapter->dxgk, sizeof(adapter->dxgk));
     if (adapter->graphics_snapshot_work_item != NULL)

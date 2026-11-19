@@ -1,0 +1,148 @@
+#!/usr/bin/env python3
+"""Exercise the miniport's teardown functions with offline kernel API stubs."""
+
+import os
+from pathlib import Path
+import shlex
+import subprocess
+import tempfile
+
+
+ROOT = Path(__file__).resolve().parents[1]
+SOURCE = (ROOT / "src/kmd/wddm.c").read_text()
+
+
+def function(signature):
+    start = SOURCE.index(signature)
+    return SOURCE[start:SOURCE.index("\n}", start) + 2]
+
+
+def main():
+    stubs = r"""
+#include <assert.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#define TRUE 1
+#define FALSE 0
+#define VOID void
+typedef int KIRQL;
+typedef void *PEX_TIMER;
+typedef struct {
+    int rings_published;
+    void *send_page, *recv_page, *message_page;
+    uint64_t send_pfn, recv_pfn;
+    int graphics_submit_lock;
+    PEX_TIMER graphics_completion_timer;
+    int graphics_submit_active, graphics_restart_blocked, preempt_pending;
+    unsigned graphics_queue_head, graphics_queue_count;
+} osvgpu_wddm_adapter;
+
+static unsigned freed, deleted;
+static int locked;
+
+static void MmFreeContiguousMemory(void *page)
+{
+    assert(page != NULL);
+    ++freed;
+}
+static void KeAcquireSpinLock(int *lock, KIRQL *irql)
+{
+    (void)lock;
+    assert(!locked);
+    locked = 1;
+    *irql = 0;
+}
+static void KeReleaseSpinLock(int *lock, KIRQL irql)
+{
+    (void)lock;
+    assert(locked && irql == 0);
+    locked = 0;
+}
+static void InterlockedExchange(int *value, int replacement)
+{
+    assert(locked);
+    *value = replacement;
+}
+static void ExDeleteTimer(PEX_TIMER timer, int cancel, int wait, void *reserved)
+{
+    assert(!locked && timer && cancel && wait && !reserved);
+    ++deleted;
+}
+"""
+    cases = r"""
+int main(void)
+{
+    int send, recv, message, timer;
+    osvgpu_wddm_adapter adapter = {
+        .send_page = &send, .message_page = &message, .send_pfn = 1
+    };
+
+    osvgpu_wddm_free_unpublished(&adapter);
+    assert(freed == 2 && !adapter.send_page && !adapter.recv_page &&
+           !adapter.message_page && !adapter.send_pfn && !adapter.recv_pfn);
+    osvgpu_wddm_free_unpublished(&adapter);
+    assert(freed == 2);
+
+    adapter.rings_published = TRUE;
+    adapter.send_page = &send;
+    adapter.recv_page = &recv;
+    adapter.message_page = &message;
+    adapter.send_pfn = 1;
+    adapter.recv_pfn = 2;
+    osvgpu_wddm_free_unpublished(&adapter);
+    assert(freed == 2 && adapter.send_page == &send &&
+           adapter.recv_page == &recv && adapter.message_page == &message &&
+           adapter.send_pfn == 1 && adapter.recv_pfn == 2);
+
+    adapter.graphics_completion_timer = &timer;
+    osvgpu_wddm_stop_graphics_completion(&adapter);
+    assert(deleted == 1 && !adapter.graphics_restart_blocked);
+    adapter.graphics_completion_timer = &timer;
+    adapter.graphics_submit_active = 1;
+    adapter.graphics_queue_head = 3;
+    adapter.graphics_queue_count = 2;
+    adapter.preempt_pending = TRUE;
+    osvgpu_wddm_stop_graphics_completion(&adapter);
+    assert(deleted == 2 && !adapter.graphics_completion_timer &&
+           !adapter.graphics_submit_active && adapter.graphics_restart_blocked &&
+           !adapter.graphics_queue_head && !adapter.graphics_queue_count &&
+           !adapter.preempt_pending);
+    osvgpu_wddm_stop_graphics_completion(&adapter);
+    assert(deleted == 2 && adapter.graphics_restart_blocked);
+    return 0;
+}
+"""
+    start = function("static NTSTATUS NTAPI osvgpu_wddm_start_device(")
+    assert start.index("if (adapter->graphics_restart_blocked)") < start.index(
+        "osvgpu_wddm_unmap_bar(adapter)"
+    )
+    assert "osvgpu_wddm_free_unpublished(adapter);" in start.split(
+        "status = osvgpu_wddm_rpc_guest_info(adapter);", 1
+    )[1].split("status = osvgpu_wddm_setup_objects(adapter);", 1)[0]
+    ring = function("static NTSTATUS osvgpu_wddm_prepare_rings(")
+    assert ring.index("if (((send_lo | recv_lo) & OSVGPU_DESC_VALID) != 0)") < (
+        ring.index("osvgpu_wddm_alloc_page()")
+    )
+
+    with tempfile.TemporaryDirectory() as directory:
+        source = Path(directory) / "lifecycle.c"
+        binary = source.with_suffix("")
+        source.write_text("\n".join((
+            stubs,
+            function("static void osvgpu_wddm_free_unpublished("),
+            function("static VOID osvgpu_wddm_stop_graphics_completion("),
+            cases,
+        )))
+        compiler = shlex.split(os.environ.get("CC", "cc"))
+        subprocess.run(
+            [*compiler, "-std=c11", "-Wall", "-Wextra", "-Werror",
+             "-o", binary, source], check=True
+        )
+        subprocess.run([binary], check=True)
+
+    print("WDDM offline lifecycle tests passed")
+
+
+if __name__ == "__main__":
+    main()
