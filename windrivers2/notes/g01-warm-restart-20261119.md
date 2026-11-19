@@ -130,3 +130,10 @@ reported Started with problem code 0 and QGA responded.
 Raw captures are under `/tmp/g01-reset.vhAeFG` on edi. The controller
 directory of the same name contains the host extracts, Windows PnP and
 ring telemetry, and the recovery record.
+
+The packaged status tool now has a read-only `--ring-startup` mode. A live
+read on the recovered G01 guest exited 0 and reported attempt time
+`0x01DD782CD3DB5157`, path 3, both incoming descriptors zero, both allocation
+statuses zero, and prepare status zero. The inherited-descriptor flag was
+also zero. This checks the tool against the recorded cold start. It does
+not exercise another restart or establish host-side mapping retirement.
