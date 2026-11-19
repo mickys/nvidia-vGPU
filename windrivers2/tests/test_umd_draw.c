@@ -288,6 +288,41 @@ static void test_dxgi_residency(void)
     assert(fixture.calls == 2 && statuses[1] == 0);
 }
 
+static void test_dxgi_blt_rejects_non_linear_color(void)
+{
+    osvgpu_umd_device device = {0};
+    device.magic = OSVGPU_UMD_DEVICE_HANDLE_MAGIC;
+    osvgpu_umd_resource source = {0};
+    source.magic = OSVGPU_UMD_RESOURCE_HANDLE_MAGIC;
+    source.device = &device;
+    source.allocated = TRUE;
+    source.desc.width = source.desc.height = 4;
+    source.desc.pitch = 16;
+    source.desc.allocation_bytes = 64;
+    source.desc.format = OSVGPU_ESCAPE_FORMAT_R8G8B8A8_UNORM;
+    osvgpu_umd_resource destination = source;
+    source.allocation = 100;
+    destination.allocation = 101;
+
+    DXGI_DDI_ARG_BLT args = {0};
+    args.hDevice = (DXGI_DDI_HDEVICE)(ULONG_PTR)&device;
+    args.hSrcResource = (DXGI_DDI_HRESOURCE)(ULONG_PTR)&source;
+    args.hDstResource = (DXGI_DDI_HRESOURCE)(ULONG_PTR)&destination;
+    args.DstRight = args.DstBottom = 4;
+    args.Rotate = DXGI_DDI_MODE_ROTATION_IDENTITY;
+    args.Flags.Present = TRUE;
+
+    /* Rejection must happen before any runtime allocation lock. */
+    source.desc.flags = OSVGPU_UMD_RESOURCE_TILED_MIPS;
+    assert(osvgpu_dxgi_blt(&args) == DXGI_ERROR_UNSUPPORTED);
+    source.desc.flags = 0;
+    destination.desc.flags = OSVGPU_UMD_RESOURCE_TILED_MIPS;
+    assert(osvgpu_dxgi_blt(&args) == DXGI_ERROR_UNSUPPORTED);
+    destination.desc.flags = 0;
+    destination.desc.format = OSVGPU_DXGI_FORMAT_D16_UNORM;
+    assert(osvgpu_dxgi_blt(&args) == DXGI_ERROR_UNSUPPORTED);
+}
+
 static BOOL fail_present_allocation;
 static HRESULT present_allocation_error;
 static void APIENTRY present_error_test(D3D10DDI_HRTCORELAYER core, HRESULT error)
@@ -812,6 +847,7 @@ int main(void)
     test_texture_updates();
     test_rotate_present_resources();
     test_dxgi_residency();
+    test_dxgi_blt_rejects_non_linear_color();
     test_event_query();
     test_present_resource();test_buffer_srv();test_index_binding();
     osvgpu_umd_device device={0};D3D10DDI_HDEVICE h={&device};
