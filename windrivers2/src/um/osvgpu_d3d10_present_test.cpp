@@ -297,6 +297,9 @@ int wmain(int argc, wchar_t **argv)
         if (SUCCEEDED(status) && info.VendorId == 0x10de && info.DeviceId == 0x26b1) {
             adapter = candidate;
             wprintf(L"SelectedAdapter=%ls\n", info.Description);
+            printf("SelectedAdapterLuid=%08lx:%08lx\n",
+                static_cast<unsigned long>(info.AdapterLuid.HighPart),
+                static_cast<unsigned long>(info.AdapterLuid.LowPart));
             break;
         }
         candidate->Release();
