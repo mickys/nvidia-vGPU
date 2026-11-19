@@ -2,6 +2,7 @@
 #include <dxgi.h>
 #include <wrl/client.h>
 #include <cstdio>
+#include <cstring>
 #include <cwchar>
 
 using Microsoft::WRL::ComPtr;
@@ -9,31 +10,48 @@ using Microsoft::WRL::ComPtr;
     std::printf("%s = %08lx\n", #call, static_cast<unsigned long>(hr)); \
     if (FAILED(hr)) return 1; } while (false)
 
-int main()
+int main(int argc, char **argv)
 {
     setvbuf(stdout, nullptr, _IONBF, 0);
+    const bool warp = argc >= 2 && !std::strcmp(argv[1], "warp");
+    const char *query = argc >= 3 ? argv[2] : "unused";
+    const bool skip = !std::strcmp(query, "none");
+    const bool target_query = !std::strcmp(query, "target");
+    if (argc > 3 || (argc >= 2 && !warp && std::strcmp(argv[1], "hardware")) ||
+        (!skip && !target_query && std::strcmp(query, "unused"))) {
+        std::fprintf(stderr, "Usage: %s [hardware|warp [unused|target|none]]\n", argv[0]);
+        return 1;
+    }
+    std::printf("Backend=%s Query=%s\n", warp ? "warp" : "hardware", query);
     ComPtr<IDXGIFactory1> factory;
     ComPtr<IDXGIAdapter1> adapter;
-    CHECK(CreateDXGIFactory1(IID_PPV_ARGS(&factory)));
-    for (UINT i = 0; ; ++i) {
-        CHECK(factory->EnumAdapters1(i, adapter.ReleaseAndGetAddressOf()));
-        DXGI_ADAPTER_DESC1 desc{};
-        CHECK(adapter->GetDesc1(&desc));
-        if (desc.VendorId == 0x10de && desc.DeviceId == 0x26b1 &&
-            wcsstr(desc.Description, L"Open Source vGPU")) {
-            std::printf("Adapter=%ls LUID=%08lx:%08lx\n", desc.Description,
-                        static_cast<unsigned long>(desc.AdapterLuid.HighPart),
-                        static_cast<unsigned long>(desc.AdapterLuid.LowPart));
-            break;
+    if (!warp) {
+        CHECK(CreateDXGIFactory1(IID_PPV_ARGS(&factory)));
+        for (UINT i = 0; ; ++i) {
+            CHECK(factory->EnumAdapters1(i, adapter.ReleaseAndGetAddressOf()));
+            DXGI_ADAPTER_DESC1 desc{};
+            CHECK(adapter->GetDesc1(&desc));
+            if (desc.VendorId == 0x10de && desc.DeviceId == 0x26b1 &&
+                wcsstr(desc.Description, L"Open Source vGPU"))
+                break;
         }
     }
     D3D_FEATURE_LEVEL level = D3D_FEATURE_LEVEL_10_1;
     ComPtr<ID3D11Device> device;
     ComPtr<ID3D11DeviceContext> context;
-    CHECK(D3D11CreateDevice(adapter.Get(), D3D_DRIVER_TYPE_UNKNOWN, nullptr, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+    CHECK(D3D11CreateDevice(adapter.Get(), warp ? D3D_DRIVER_TYPE_WARP : D3D_DRIVER_TYPE_UNKNOWN,
+                            nullptr, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
                             &level, 1, D3D11_SDK_VERSION, &device, nullptr, &context));
     ComPtr<IDXGIDevice> dxgi;
     CHECK(device.As(&dxgi));
+    ComPtr<IDXGIAdapter> active_adapter;
+    DXGI_ADAPTER_DESC adapter_desc{};
+    CHECK(dxgi->GetAdapter(&active_adapter));
+    CHECK(active_adapter->GetDesc(&adapter_desc));
+    std::printf("Adapter=%ls PCI=%04x:%04x LUID=%08lx:%08lx\n", adapter_desc.Description,
+                adapter_desc.VendorId, adapter_desc.DeviceId,
+                static_cast<unsigned long>(adapter_desc.AdapterLuid.HighPart),
+                static_cast<unsigned long>(adapter_desc.AdapterLuid.LowPart));
     D3D11_TEXTURE2D_DESC desc{};
     desc.Width = desc.Height = 64;
     desc.MipLevels = desc.ArraySize = desc.SampleDesc.Count = 1;
@@ -50,8 +68,8 @@ int main()
     CHECK(device->CreateTexture2D(&desc, nullptr, &staging));
 
     for (unsigned frame = 0; frame < 2; ++frame) {
-        if (frame == 1) {
-            IUnknown *resource = queried.Get();
+        if (frame == 1 && !skip) {
+            IUnknown *resource = target_query ? target.Get() : queried.Get();
             DXGI_RESIDENCY residency{};
             CHECK(dxgi->QueryResourceResidency(&resource, &residency, 1));
             std::printf("Residency=%u\n", static_cast<unsigned>(residency));

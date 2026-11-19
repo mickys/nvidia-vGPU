@@ -79,6 +79,12 @@ with exit 2. A passing run requires a healthy device immediately after the
 query, followed by a successful second Map with a green pixel. The probe
 exits at the first removal and does not issue another query.
 
+The same binary accepts `[hardware|warp [unused|target|none]]`. The
+default remains `hardware unused`. Use a separate process for each case.
+The `target` case queries the render target after its first successful
+readback. The `none` case keeps both textures and skips the query.
+The probe reports the adapter obtained from the created device in each run.
+
 The CPU-only UMD harness (`make test-umd`) also checks the translation of
 fully resident, shared-memory, and evicted callback statuses, including
 aggregate precedence and propagation of a callback failure. It exercises
