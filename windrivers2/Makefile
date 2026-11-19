@@ -119,12 +119,12 @@ clean:
 	rm -rf $(BUILD)
 
 # Build an isolated, test-signed PnP package, including its signed catalog.
-OSVGPU_CERT ?= build/osvgpu-test-leaf.pem
-OSVGPU_KEY ?= build/osvgpu-key.pem
-OSVGPU_CERT_DER ?= build/osvgpu-test-leaf.cer
-OSVGPU_CA_CERT ?= build/osvgpu-test-ca.pem
-OSVGPU_CA_KEY ?= build/osvgpu-test-ca-key.pem
-OSVGPU_CA_DER ?= build/osvgpu-test-ca.cer
+OSVGPU_CERT ?= $(BUILD)/osvgpu-test-leaf.pem
+OSVGPU_KEY ?= $(BUILD)/osvgpu-key.pem
+OSVGPU_CERT_DER ?= $(BUILD)/osvgpu-test-leaf.cer
+OSVGPU_CA_CERT ?= $(BUILD)/osvgpu-test-ca.pem
+OSVGPU_CA_KEY ?= $(BUILD)/osvgpu-test-ca-key.pem
+OSVGPU_CA_DER ?= $(BUILD)/osvgpu-test-ca.cer
 OSVGPU_SIGN ?= osslsigncode
 OSVGPU_PACKAGE_DIR ?= out/osvgpu-wddm
 OSVGPU_COMPILER_DLLS = osvgpu-shader-compiler.dll libvkd3d-shader-1.dll libgcc_s_seh-1.dll libwinpthread-1.dll
@@ -135,7 +135,7 @@ OSVGPU_CAT_OS_ATTR ?= 2:10.0
 OPENSSL ?= openssl
 $(BUILD)/osvgpu-test-ca-key.pem:
 	$(OPENSSL) genrsa -out $@ 2048
-$(BUILD)/osvgpu-test-ca.pem: $(BUILD)/osvgpu-test-ca-key.pem
+$(BUILD)/osvgpu-test-ca.pem: $(OSVGPU_CA_KEY)
 	$(OPENSSL) req -new -x509 -key $< -out $@ -days 3650 -sha256 \
 	  -subj "/CN=osvgpu test CA" \
 	  -addext "basicConstraints=critical,CA:TRUE,pathlen:1" \
@@ -147,15 +147,15 @@ $(BUILD)/osvgpu-test-leaf.csr: $(OSVGPU_KEY)
 	  -addext "keyUsage=critical,digitalSignature" \
 	  -addext "extendedKeyUsage=codeSigning" \
 	  -addext "subjectKeyIdentifier=hash"
-$(BUILD)/osvgpu-test-leaf.pem: $(BUILD)/osvgpu-test-leaf.csr $(BUILD)/osvgpu-test-ca.pem $(OSVGPU_CA_KEY)
-	$(OPENSSL) x509 -req -copy_extensions copy -in $< -CA $(BUILD)/osvgpu-test-ca.pem -CAkey $(OSVGPU_CA_KEY) -CAcreateserial -out $@ -days 3650 -sha256
-$(BUILD)/osvgpu-test-leaf.cer: $(BUILD)/osvgpu-test-leaf.pem
+$(BUILD)/osvgpu-test-leaf.pem: $(BUILD)/osvgpu-test-leaf.csr $(OSVGPU_CA_CERT) $(OSVGPU_CA_KEY)
+	$(OPENSSL) x509 -req -copy_extensions copy -in "$<" -CA "$(OSVGPU_CA_CERT)" -CAkey "$(OSVGPU_CA_KEY)" -CAcreateserial -out "$@" -days 3650 -sha256
+$(BUILD)/osvgpu-test-leaf.cer: $(OSVGPU_CERT)
 	$(OPENSSL) x509 -in $< -outform DER -out $@
-$(BUILD)/osvgpu-test-ca.cer: $(BUILD)/osvgpu-test-ca.pem
+$(BUILD)/osvgpu-test-ca.cer: $(OSVGPU_CA_CERT)
 	$(OPENSSL) x509 -in $< -outform DER -out $@
-wddm-package: $(BUILD)/osvgpu-wddm.sys $(BUILD)/osvgpu-wddm-umd.dll $(BUILD)/osvgpu-install-wddm.exe $(BUILD)/osvgpu-wddm-status.exe $(BUILD)/osvgpu-copy-escape.exe $(BUILD)/osvgpu-graphics-clear-test.exe $(BUILD)/osvgpu-d3d10-clear-test.exe $(BUILD)/osvgpu-d3d10-present-test.exe $(BUILD)/osvgpu-test-leaf.cer $(BUILD)/osvgpu-test-ca.cer src/kmd/osvgpu-wddm.inf tools/stage_shader_compiler.py tools/check_umd_exports.py
+wddm-package: $(BUILD)/osvgpu-wddm.sys $(BUILD)/osvgpu-wddm-umd.dll $(BUILD)/osvgpu-install-wddm.exe $(BUILD)/osvgpu-wddm-status.exe $(BUILD)/osvgpu-copy-escape.exe $(BUILD)/osvgpu-graphics-clear-test.exe $(BUILD)/osvgpu-d3d10-clear-test.exe $(BUILD)/osvgpu-d3d10-present-test.exe $(OSVGPU_CERT_DER) $(OSVGPU_CA_DER) src/kmd/osvgpu-wddm.inf tools/stage_shader_compiler.py tools/check_umd_exports.py
 	python3 tools/check_umd_exports.py $(BUILD)/osvgpu-wddm-umd.dll
-	test -f "$(OSVGPU_CERT)" -a -f "$(OSVGPU_CERT_DER)" -a -f "$(OSVGPU_CA_CERT)" -a -f "$(OSVGPU_CA_DER)" -a -f "$(OSVGPU_KEY)" -a -f "$(OSVGPU_CA_KEY)"
+	test -f "$(OSVGPU_CERT)" -a -f "$(OSVGPU_CERT_DER)" -a -f "$(OSVGPU_CA_CERT)" -a -f "$(OSVGPU_CA_DER)" -a -f "$(OSVGPU_KEY)"
 	test -x "$(OSVGPU_CATGEN)"
 	mkdir -p "$(OSVGPU_PACKAGE_DIR)"
 	cp src/kmd/osvgpu-wddm.inf "$(OSVGPU_PACKAGE_DIR)/osvgpu-wddm.inf"
