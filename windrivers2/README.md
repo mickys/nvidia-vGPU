@@ -119,6 +119,12 @@ The WDK library directory must include `displib.lib`, `ntoskrnl.lib`,
 `hal.lib`, and `BufferOverflowK.lib`. The separately built legacy probe KMD
 (`make win`) is experimental and is not linked into the WDDM image.
 
+Set `OSVGPU_KMD_SYMBOLS=1` when building `wddm` or `wddm-package` to
+produce a matching `osvgpu-wddm.pdb` in `BUILD`. Keep it with the exact
+signed SYS used for crash analysis or Microsoft signing review. Compare
+the CodeView GUID and age from `llvm-readobj --coff-debug-directory`
+with `llvm-pdbutil dump -summary` before pairing them.
+
 `.273` validates ordered region and full-resource copies on hardware: all
 1024 sampled pixels match after GPU and staging source overwrites. Nine
 texture and six indexed regression cases also pass. Nonblocking Map now

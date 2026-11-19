@@ -55,6 +55,13 @@ WDK_SHARED ?=
 WDK_KM ?=
 WDK_KM_LIB ?=
 LLD_LINK ?= lld-link
+OSVGPU_KMD_SYMBOLS ?= 0
+WDDM_OUTPUTS := $(BUILD)/osvgpu-wddm.sys
+ifeq ($(OSVGPU_KMD_SYMBOLS),1)
+WDDM_OUTPUTS += $(BUILD)/osvgpu-wddm.pdb
+WDDM_DEBUG_CFLAGS := -g -gcodeview
+WDDM_DEBUG_LINK := /debug:full /pdb:"$(BUILD)/osvgpu-wddm.pdb" /pdbaltpath:%_PDB%
+endif
 WDDM_CFLAGS := -target x86_64-pc-windows-msvc -fms-extensions -D_AMD64_ -DAMD64 \
 	-D_WIN32_WINNT=0x0A00 -DNTDDI_VERSION=0x0A00000C \
 	-DDXGKDDI_INTERFACE_VERSION=DXGKDDI_INTERFACE_VERSION_WDDM2_9 -DOSVGPU_WDDM_MINIPORT \
@@ -77,7 +84,7 @@ $(BUILD)/test_wddm_mpo.exe: tests/test_wddm_mpo.c src/kmd/osvgpu_wddm_mpo.inc
 
 # Link a real WDDM miniport image. The WDK display support library requires
 # BufferOverflowK.lib for its compiler security-cookie helpers.
-wddm: $(BUILD)/osvgpu-wddm.sys
+wddm: $(WDDM_OUTPUTS)
 
 WINRC ?= x86_64-w64-mingw32-windres
 
@@ -87,24 +94,28 @@ $(BUILD)/%-version.rc: src/kmd/osvgpu-wddm.inf tools/gen_windows_version.py
 $(BUILD)/%-version.obj: $(BUILD)/%-version.rc
 	$(WINRC) -O coff -i $< -o $@
 
-$(BUILD)/osvgpu-wddm.sys: $(BUILD)/wddm.obj $(BUILD)/wire-wddm.obj $(BUILD)/draw-wddm.obj $(BUILD)/kmd-version.obj
+$(WDDM_OUTPUTS) &: $(BUILD)/wddm.obj $(BUILD)/wire-wddm.obj $(BUILD)/draw-wddm.obj $(BUILD)/kmd-version.obj
 	test -n "$(SDK_SHARED)" -a -n "$(WDK_SHARED)" -a -n "$(WDK_KM)" -a -n "$(WDK_KM_LIB)"
 	test -f "$(WDK_KM_LIB)/displib.lib" -a -f "$(WDK_KM_LIB)/ntoskrnl.lib" -a -f "$(WDK_KM_LIB)/hal.lib" -a -f "$(WDK_KM_LIB)/BufferOverflowK.lib"
-	$(LLD_LINK) /dll /driver /entry:DriverEntry /subsystem:native /nodefaultlib /out:$@ \
+	$(LLD_LINK) /dll /driver /entry:DriverEntry /subsystem:native /nodefaultlib /out:$(BUILD)/osvgpu-wddm.sys $(WDDM_DEBUG_LINK) \
 	  /section:.retplne,R \
 	  $(BUILD)/wddm.obj $(BUILD)/wire-wddm.obj $(BUILD)/draw-wddm.obj $(BUILD)/kmd-version.obj \
 	  "$(WDK_KM_LIB)/displib.lib" "$(WDK_KM_LIB)/ntoskrnl.lib" \
 	  "$(WDK_KM_LIB)/hal.lib" "$(WDK_KM_LIB)/BufferOverflowK.lib"
 
-$(BUILD)/wddm.obj: src/kmd/wddm.c src/kmd/osvgpu_wddm_mpo.inc include/osvgpu/texture.h include/osvgpu/mip_layout.h include/osvgpu/wire.h include/osvgpu/escape.h include/osvgpu/umd_protocol.h include/osvgpu/draw.h
+$(BUILD)/kmd-symbols.config: FORCE
 	mkdir -p $(BUILD)
-	$(CLANG) $(WDDM_CFLAGS) -c -o $@ $<
+	@if ! test -f "$@" || test "$$(cat "$@")" != "$(OSVGPU_KMD_SYMBOLS)"; then echo "$(OSVGPU_KMD_SYMBOLS)" > "$@"; fi
 
-$(BUILD)/draw-wddm.obj: src/draw.c include/osvgpu/texture.h include/osvgpu/mip_layout.h include/osvgpu/draw.h include/osvgpu/umd_protocol.h include/osvgpu/wire.h
-	$(CLANG) $(WDDM_CFLAGS) -c -o $@ $<
+$(BUILD)/wddm.obj: src/kmd/wddm.c src/kmd/osvgpu_wddm_mpo.inc include/osvgpu/texture.h include/osvgpu/mip_layout.h include/osvgpu/wire.h include/osvgpu/escape.h include/osvgpu/umd_protocol.h include/osvgpu/draw.h $(BUILD)/kmd-symbols.config
+	mkdir -p $(BUILD)
+	$(CLANG) $(WDDM_CFLAGS) $(WDDM_DEBUG_CFLAGS) -c -o $@ $<
 
-$(BUILD)/wire-wddm.obj: src/wire.c include/osvgpu/wire.h include/osvgpu/mip_layout.h include/osvgpu/escape.h
-	$(CLANG) $(WDDM_CFLAGS) -c -o $@ $<
+$(BUILD)/draw-wddm.obj: src/draw.c include/osvgpu/texture.h include/osvgpu/mip_layout.h include/osvgpu/draw.h include/osvgpu/umd_protocol.h include/osvgpu/wire.h $(BUILD)/kmd-symbols.config
+	$(CLANG) $(WDDM_CFLAGS) $(WDDM_DEBUG_CFLAGS) -c -o $@ $<
+
+$(BUILD)/wire-wddm.obj: src/wire.c include/osvgpu/wire.h include/osvgpu/mip_layout.h include/osvgpu/escape.h $(BUILD)/kmd-symbols.config
+	$(CLANG) $(WDDM_CFLAGS) $(WDDM_DEBUG_CFLAGS) -c -o $@ $<
 
 $(BUILD)/osvgpu.sys: src/kmd/osvgpu.c src/kmd/kmem.c src/wire.c include/osvgpu/wire.h include/osvgpu/ioctl.h
 	mkdir -p $(BUILD)
@@ -154,7 +165,7 @@ $(BUILD)/osvgpu-test-leaf.cer: $(OSVGPU_CERT)
 	$(OPENSSL) x509 -in $< -outform DER -out $@
 $(BUILD)/osvgpu-test-ca.cer: $(OSVGPU_CA_CERT)
 	$(OPENSSL) x509 -in $< -outform DER -out $@
-wddm-package: $(BUILD)/osvgpu-wddm.sys $(BUILD)/osvgpu-wddm-umd.dll $(BUILD)/osvgpu-install-wddm.exe $(BUILD)/osvgpu-wddm-status.exe $(BUILD)/osvgpu-copy-escape.exe $(BUILD)/osvgpu-graphics-clear-test.exe $(BUILD)/osvgpu-d3d10-clear-test.exe $(BUILD)/osvgpu-d3d10-present-test.exe $(OSVGPU_CERT_DER) $(OSVGPU_CA_DER) src/kmd/osvgpu-wddm.inf tools/stage_shader_compiler.py tools/check_umd_exports.py
+wddm-package: $(WDDM_OUTPUTS) $(BUILD)/osvgpu-wddm-umd.dll $(BUILD)/osvgpu-install-wddm.exe $(BUILD)/osvgpu-wddm-status.exe $(BUILD)/osvgpu-copy-escape.exe $(BUILD)/osvgpu-graphics-clear-test.exe $(BUILD)/osvgpu-d3d10-clear-test.exe $(BUILD)/osvgpu-d3d10-present-test.exe $(OSVGPU_CERT_DER) $(OSVGPU_CA_DER) src/kmd/osvgpu-wddm.inf tools/stage_shader_compiler.py tools/check_umd_exports.py
 	python3 tools/check_umd_exports.py $(BUILD)/osvgpu-wddm-umd.dll
 	test -f "$(OSVGPU_CERT)" -a -f "$(OSVGPU_CERT_DER)" -a -f "$(OSVGPU_CA_CERT)" -a -f "$(OSVGPU_CA_DER)" -a -f "$(OSVGPU_KEY)"
 	test -x "$(OSVGPU_CATGEN)"
