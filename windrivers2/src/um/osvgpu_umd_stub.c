@@ -12,6 +12,7 @@
 #include <windows.h>
 #include <d3d10umddi.h>
 #include <string.h>
+#include <math.h>
 
 #include "osvgpu/escape.h"
 #include "osvgpu/umd_protocol.h"
@@ -228,6 +229,8 @@ struct osvgpu_umd_resource {
     UINT usage;
     UINT bind_flags;
     UINT map_flags;
+    UINT format;
+    BOOL presentable;
     BOOL auto_mips;
     BOOL allocated;
     BOOL mapped;
@@ -239,12 +242,33 @@ struct osvgpu_umd_rtv {
     ULONG magic;
     osvgpu_umd_resource *resource;
     UINT mip;
+    UINT format;
 };
 
 struct osvgpu_umd_dsv {
     osvgpu_umd_resource *resource;
     osvgpu_umd_dsv *next;
 };
+
+static BOOL osvgpu_rgba8_view_compatible(const osvgpu_umd_resource *resource,
+    UINT format, BOOL rtv)
+{
+    if ((!OSVGPU_ESCAPE_FORMAT_IS_RGBA8(format) && !osvgpu_rgba8_is_srgb(format)) ||
+        osvgpu_rgba8_storage_format(format) != resource->desc.format)
+        return FALSE;
+    return resource->format == format ||
+        resource->format == OSVGPU_DXGI_FORMAT_RGBA8_TYPELESS ||
+        resource->format == OSVGPU_DXGI_FORMAT_BGRA8_TYPELESS ||
+        (rtv && resource->presentable && resource->format == resource->desc.format &&
+         osvgpu_rgba8_is_srgb(format));
+}
+
+static double osvgpu_linear_to_srgb(double value)
+{
+    if (!(value > 0.0)) return 0.0;
+    if (value >= 1.0) return 1.0;
+    return value <= 0.0031308 ? value * 12.92 : 1.055 * pow(value, 1.0 / 2.4) - 0.055;
+}
 
 static void APIENTRY osvgpu_gen_mips(D3D10DDI_HDEVICE,
     D3D10DDI_HSHADERRESOURCEVIEW);
@@ -1581,8 +1605,7 @@ static SIZE_T APIENTRY osvgpu_calc_private_resource_size(
             return (SIZE_T)-1;
         return sizeof(osvgpu_umd_resource);
     }
-    if (args->Format != DXGI_FORMAT_B8G8R8A8_UNORM &&
-        args->Format != DXGI_FORMAT_R8G8B8A8_UNORM) {
+    if (!OSVGPU_ESCAPE_FORMAT_IS_RGBA8(osvgpu_rgba8_storage_format(args->Format))) {
 #if OSVGPU_DDI_TRACE
         osvgpu_trace_ddi("ResourceCalc rejected format\r\n",
                          sizeof("ResourceCalc rejected format\r\n") - 1);
@@ -1646,6 +1669,9 @@ static SIZE_T APIENTRY osvgpu_calc_private_resource_size(
     }
     /* Optional primaries use copy presentation; mandatory primaries use
      * the standard-allocation path, with VidMm-owned scanout backing. */
+    if ((args->pPrimaryDesc != NULL || (args->BindFlags & D3D10_DDI_BIND_PRESENT)) &&
+        !OSVGPU_ESCAPE_FORMAT_IS_RGBA8(args->Format))
+        return (SIZE_T)-1;
     if (args->pPrimaryDesc != NULL &&
         (!(args->BindFlags & D3D10_DDI_BIND_PRESENT) ||
          args->Usage != D3D10_DDI_USAGE_DEFAULT ||
@@ -1730,7 +1756,10 @@ static void APIENTRY osvgpu_create_resource(
     resource->desc.size = sizeof(resource->desc);
     resource->desc.width = args->pMipInfoList[0].TexelWidth;
     resource->desc.height = args->pMipInfoList[0].TexelHeight;
-    resource->desc.format = (UINT)args->Format;
+    resource->format = args->Format;
+    resource->presentable = args->pPrimaryDesc != NULL ||
+        (args->BindFlags & D3D10_DDI_BIND_PRESENT) != 0;
+    resource->desc.format = osvgpu_rgba8_storage_format(args->Format);
 
     if (args->ResourceDimension == D3D10DDIRESOURCE_BUFFER) {
         resource->desc.flags = OSVGPU_UMD_RESOURCE_BUFFER;
@@ -1922,6 +1951,7 @@ static void APIENTRY osvgpu_open_resource(
     resource->device = device;
     resource->runtime_resource = runtime_resource;
     resource->desc = desc;
+    resource->format = desc.format;
     resource->kernel_resource = args->hKMResource.handle;
     resource->allocation = info->hAllocation;
     resource->usage = D3D10_DDI_USAGE_DEFAULT;
@@ -2027,7 +2057,7 @@ static SIZE_T APIENTRY osvgpu_calc_private_rtv_size(
     const UINT levels = max(1u, resource->desc.flags >> OSVGPU_UMD_RESOURCE_MIP_SHIFT);
     if (args->ResourceDimension != D3D10DDIRESOURCE_TEXTURE2D ||
         args->Tex2D.MipSlice >= levels || args->Tex2D.FirstArraySlice ||
-        args->Tex2D.ArraySize != 1 || (UINT)args->Format != resource->desc.format)
+        args->Tex2D.ArraySize != 1 || !osvgpu_rgba8_view_compatible(resource, args->Format, TRUE))
         return (SIZE_T)-1;
     return sizeof(osvgpu_umd_rtv);
 }
@@ -2045,6 +2075,7 @@ static void APIENTRY osvgpu_create_rtv(
         return;
     view->magic = OSVGPU_UMD_VIEW_HANDLE_MAGIC;
     view->mip = args->Tex2D.MipSlice;
+    view->format = args->Format;
     view->resource = osvgpu_resource_from_handle(args->hDrvResource);
 }
 
@@ -2158,8 +2189,16 @@ static void APIENTRY osvgpu_clear_rtv(
     if ((resource->desc.flags >> OSVGPU_UMD_RESOURCE_MIP_SHIFT) > 1)
         status = osvgpu_get_tiled_render_backing(resource, view->mip, &clear_target);
     if (SUCCEEDED(status)) status = osvgpu_make_resource_resident(clear_target);
+    FLOAT encoded[4];
+    const FLOAT *clear_color = color;
+    if (osvgpu_rgba8_is_srgb(view->format)) {
+        for (UINT i = 0; i < 3; ++i)
+            encoded[i] = (FLOAT)osvgpu_linear_to_srgb(color[i]);
+        encoded[3] = color[3];
+        clear_color = encoded;
+    }
     if (SUCCEEDED(status))
-        status = osvgpu_submit_graphics_clear(device, clear_target, color,
+        status = osvgpu_submit_graphics_clear(device, clear_target, clear_color,
             OSVGPU_WDDM_COMMAND_CLEAR_TARGET);
     if (SUCCEEDED(status) && clear_target != resource)
         status = osvgpu_copy_region_now(device,resource,view->mip,0,0,0,clear_target,0,NULL);
@@ -2392,8 +2431,7 @@ static void APIENTRY osvgpu_check_format_support(
         return;
     *support = 0;
     if (osvgpu_device_from_handle(device_handle) != NULL &&
-        (format == DXGI_FORMAT_B8G8R8A8_UNORM ||
-         format == DXGI_FORMAT_R8G8B8A8_UNORM))
+        (OSVGPU_ESCAPE_FORMAT_IS_RGBA8(format) || osvgpu_rgba8_is_srgb(format)))
         *support = D3D10_DDI_FORMAT_SUPPORT_SHADER_SAMPLE |
                    D3D10_DDI_FORMAT_SUPPORT_RENDERTARGET |
                    D3D10_DDI_FORMAT_SUPPORT_BLENDABLE;
@@ -2405,8 +2443,7 @@ static void APIENTRY osvgpu_check_multisample(
 {
     if (quality_levels != NULL)
         *quality_levels = osvgpu_device_from_handle(device_handle) != NULL &&
-            (format == DXGI_FORMAT_R8G8B8A8_UNORM ||
-             format == DXGI_FORMAT_B8G8R8A8_UNORM ||
+            (OSVGPU_ESCAPE_FORMAT_IS_RGBA8(osvgpu_rgba8_storage_format(format)) ||
              osvgpu_depth_sample_bytes(format) != 0) && sample_count == 1 ? 1 : 0;
 }
 

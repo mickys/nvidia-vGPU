@@ -43,9 +43,13 @@ static HRESULT osvgpu_draw_textures(osvgpu_umd_device *device,
                    end>r->desc.width || end>r->desc.allocation_bytes)return DXGI_ERROR_UNSUPPORTED;
                 textures->views[stage][slot]=(struct osvgpu_buffer_view){
                     v->format,v->first_element,v->element_count};
-            } else if(r->desc.flags & OSVGPU_UMD_RESOURCE_TILED_MIPS) {
-                textures->views[stage][slot]=(struct osvgpu_buffer_view){
-                    0,v->first_mip,v->mip_count};
+            } else {
+                struct osvgpu_buffer_view *view = &textures->views[stage][slot];
+                if (osvgpu_rgba8_is_srgb(v->format)) view->format = v->format;
+                if (r->desc.flags & OSVGPU_UMD_RESOURCE_TILED_MIPS) {
+                    view->first = v->first_mip;
+                    view->count = v->mip_count;
+                }
             }
             UINT index=osvgpu_draw_reference(resources,references,r);
             if(index==OSVGPU_DRAW_UNBOUND)return DXGI_ERROR_UNSUPPORTED;
@@ -234,7 +238,8 @@ static HRESULT osvgpu_build_draw_internal(osvgpu_umd_device *device,UINT count,U
         command.ps_gprs=ps->program.gprs;
     }
     command.width=width;command.height=height;
-    command.pitch=target->desc.pitch;command.format=target->desc.format;
+    command.pitch=target->desc.pitch;
+    command.format=depth_only ? target->desc.format : device->render_targets[0]->format;
     const osvgpu_umd_raster *raster=device->raster_state;
     UINT cull=raster?raster->desc.CullMode:D3D10_DDI_CULL_BACK;
     if(cull==D3D10_DDI_CULL_FRONT)command.flags|=OSVGPU_DRAW_CULL_FRONT;
@@ -345,7 +350,8 @@ static HRESULT osvgpu_build_draw_internal(osvgpu_umd_device *device,UINT count,U
             const UINT next=references;
             const UINT ref=osvgpu_draw_reference(resources,&references,color);
             if(ref==OSVGPU_DRAW_UNBOUND || ref!=next)return OSVGPU_DRAW_REJECTION();
-            mrt_packet->additional_targets[slot-1]=ref;
+            mrt_packet->additional_targets[slot-1]=ref |
+                (osvgpu_rgba8_is_srgb(view->format) ? OSVGPU_DRAW_TARGET_SRGB : 0);
         }
     }
     struct osvgpu_draw_index index={0};
@@ -411,8 +417,10 @@ static HRESULT osvgpu_build_draw_internal(osvgpu_umd_device *device,UINT count,U
              i+1==(command.depth_control & OSVGPU_DRAW_DEPTH_INDEX_MASK));
     }
     if(mrt){
-        for(UINT slot=1;slot<mrt_packet->target_count;slot++)
-            device->allocation_list[mrt_packet->additional_targets[slot-1]].WriteOperation=TRUE;
+        for(UINT slot=1;slot<mrt_packet->target_count;slot++){
+            const UINT allocation=mrt_packet->additional_targets[slot-1] & ~OSVGPU_DRAW_TARGET_SRGB;
+            device->allocation_list[allocation].WriteOperation=TRUE;
+        }
         mrt_packet->draw=command;
         mrt_packet->draw.size=packet_bytes;
         mrt_packet->draw.operation=indexed?OSVGPU_WDDM_COMMAND_INDEXED_MRT_DRAW:OSVGPU_WDDM_COMMAND_MRT_DRAW;

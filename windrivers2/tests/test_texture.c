@@ -90,9 +90,33 @@ static void mip_views(void)
  a.flags=OSVGPU_UMD_RESOURCE_TILED_MIPS|(11u<<OSVGPU_UMD_RESOURCE_MIP_SHIFT);
  a.gpu_va+=32;rejected(a);a.gpu_va=(UINT64_C(1)<<49)-512;rejected(a);
 }
+static void srgb_views(void)
+{
+    struct osvgpu_draw_allocation a = {
+        .gpu_va=0x100000, .bytes=4096, .width=32, .height=16, .pitch=128,
+        .format=OSVGPU_ESCAPE_FORMAT_R8G8B8A8_UNORM,
+    };
+    struct osvgpu_buffer_view view = {OSVGPU_DXGI_FORMAT_RGBA8_SRGB, 0, 0};
+    uint32_t linear[8], encoded[8];
+    assert(!osvgpu_texture_header(&a, linear));
+    assert(!osvgpu_resource_view_header(&a, &view, encoded));
+    linear[4] |= 1u << 22;
+    assert(!memcmp(linear, encoded, sizeof(linear)));
+    view.format = OSVGPU_DXGI_FORMAT_BGRA8_SRGB;
+    assert(osvgpu_resource_view_header(&a, &view, encoded) == -1);
+    a.format = OSVGPU_ESCAPE_FORMAT_B8G8R8A8_UNORM;
+    a.flags = OSVGPU_UMD_RESOURCE_TILED_MIPS | (2u << OSVGPU_UMD_RESOURCE_MIP_SHIFT);
+    a.bytes = 8192;
+    view.first = 1;
+    view.count = 1;
+    assert(!osvgpu_resource_view_header(&a, &view, encoded));
+    assert((encoded[4] & (1u << 22)) && encoded[7] == 0x11);
+}
+
 int main(void)
 {
  mip_views();
+ srgb_views();
  buffer_views();buffer_view_transport();
  struct osvgpu_draw_allocation a={.gpu_va=UINT64_C(0x1234567800),.bytes=8192,
  .width=64,.height=32,.pitch=256,.format=28},bad;

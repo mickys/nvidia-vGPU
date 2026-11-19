@@ -221,7 +221,8 @@ static void test_mrt_draw(void)
     packet.draw.size=sizeof(packet);
     packet.draw.operation=OSVGPU_WDDM_COMMAND_MRT_DRAW;
     packet.target_count=2;
-    packet.additional_targets[0]=4;
+    packet.draw.format=OSVGPU_DXGI_FORMAT_RGBA8_SRGB;
+    packet.additional_targets[0]=4 | OSVGPU_DRAW_TARGET_SRGB;
     packet.additional_blend[0]=(struct osvgpu_draw_blend){
         .enable=1,.write_mask=5,.color_op=1,.color_src=2,.color_dst=1,
         .alpha_op=1,.alpha_src=2,.alpha_dst=1,
@@ -237,7 +238,7 @@ static void test_mrt_draw(void)
     size_t words;
     assert(!osvgpu_encode_c997_mrt_draw(&packet,sizeof(packet),alloc,5,
         push,OSVGPU_C997_DRAW_MAX_DWORDS,&words));
-    unsigned routed=0,equations=0;
+    unsigned routed=0,equations=0,srgb_formats=0;
     for(size_t pos=0;pos<words;){
         uint32_t head=push[pos++];
         if(head>>29==4)continue;
@@ -245,9 +246,15 @@ static void test_mrt_draw(void)
         assert(pos+count<=words);
         if(method==0x121c && push[pos]==0x82)routed++;
         if(method==0x1e20 && count==7)equations++;
-        if(method==0x0260)assert(routed==1 && equations==1);
+        if(method==0x0810 && push[pos]==0xd6)srgb_formats++;
+        if(method==0x0850 && push[pos]==0xd0)srgb_formats++;
+        if(method==0x0260)assert(routed==1 && equations==1 && srgb_formats==3);
         pos+=count;
     }
+    packet.draw.format=OSVGPU_DXGI_FORMAT_BGRA8_SRGB;
+    assert(osvgpu_encode_c997_mrt_draw(&packet,sizeof(packet),alloc,5,
+        push,OSVGPU_C997_DRAW_MAX_DWORDS,&words)==OSVGPU_DRAW_INVALID && !words);
+    packet.draw.format=OSVGPU_DXGI_FORMAT_RGBA8_SRGB;
     packet.additional_targets[0]=0;
     assert(osvgpu_encode_c997_mrt_draw(&packet,sizeof(packet),alloc,5,
         push,OSVGPU_C997_DRAW_MAX_DWORDS,&words)==OSVGPU_DRAW_INVALID && !words);

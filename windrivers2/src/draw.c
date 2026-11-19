@@ -100,7 +100,9 @@ int osvgpu_draw_validate(const struct osvgpu_wddm_draw *d,
     const struct osvgpu_draw_allocation *rt=&alloc[d->target];
     if(!mapped(rt) || !d->width || !d->height || d->width>65535 || d->height>65535 ||
         d->width!=rt->width || d->height!=rt->height ||
-        d->pitch!=rt->pitch || d->format!=rt->format)
+        d->pitch!=rt->pitch || (depth_only ? d->format!=rt->format :
+        (osvgpu_rgba8_storage_format(d->format)!=rt->format ||
+         (!OSVGPU_ESCAPE_FORMAT_IS_RGBA8(d->format) && !osvgpu_rgba8_is_srgb(d->format)))))
         return reject(reason,3,OSVGPU_DRAW_INVALID);
     if(depth_only && ((d->depth_control & OSVGPU_DRAW_DEPTH_INDEX_MASK)!=d->target+1 ||
                      !zero(&d->blend,sizeof(d->blend))))
@@ -479,7 +481,10 @@ static void emit_color_target(uint32_t *push, size_t *words, unsigned slot,
     const int tiled = target->flags != 0;
     const uint32_t address[] = { (uint32_t)(target->gpu_va >> 32),(uint32_t)target->gpu_va };
     const uint32_t extent[] = { tiled ? target->pitch/4 : target->pitch,target->height };
-    const uint32_t layout[] = { target->format==28 ? 0xd5 : 0xcf,tiled ? 0 : 0x1000 };
+    /* C997 A8BL8GL8RL8 / A8RL8GL8BL8 select linear blending and sRGB stores. */
+    const uint32_t format = osvgpu_rgba8_storage_format(target->format) == 28 ? 0xd5 : 0xcf;
+    const uint32_t layout[] = { format + osvgpu_rgba8_is_srgb(target->format),
+        tiled ? 0 : 0x1000 };
     const uint32_t surface[] = { 1,tiled ? target->pitch*((target->height+7u)&~7u)/4 : 0,0 };
     vertex_method(push,words,method,address,2);
     vertex_method(push,words,method+8,extent,2);
@@ -503,7 +508,11 @@ int osvgpu_encode_c997_color_attachments(const struct osvgpu_draw_allocation *ta
         return OSVGPU_DRAW_INVALID;
     for (unsigned i=0;i<count;i++) {
         const struct osvgpu_draw_allocation *a=&targets[i];
-        if (!color_target(a) || write_masks[i]>15 ||
+        struct osvgpu_draw_allocation storage = *a;
+        storage.format = osvgpu_rgba8_storage_format(a->format);
+        if (!color_target(&storage) ||
+            (!OSVGPU_ESCAPE_FORMAT_IS_RGBA8(a->format) && !osvgpu_rgba8_is_srgb(a->format)) ||
+            write_masks[i]>15 ||
             a->width!=targets[0].width || a->height!=targets[0].height)
             return OSVGPU_DRAW_INVALID;
         for (unsigned j=0;j<i;j++) {
@@ -539,7 +548,11 @@ int osvgpu_encode_c997_target_state(const struct osvgpu_wddm_draw *d,
         return OSVGPU_DRAW_INVALID;
     v[0]=0xc997;vertex_method(push,&n,0,v,1);
     const int depth_only=!!(d->flags&OSVGPU_DRAW_DEPTH_ONLY);
-    if(!depth_only)emit_color_target(push,&n,0,&alloc[d->target]);
+    if(!depth_only) {
+        struct osvgpu_draw_allocation target = alloc[d->target];
+        target.format = d->format;
+        emit_color_target(push,&n,0,&target);
+    }
     /* Same target layout as the pixel-verified clear path, without loading
      * an MME program or issuing a clear. SPA version is unrelated to SPH. */
     static const uint32_t state[][2]={
@@ -816,16 +829,21 @@ static int encode_mrt_draw(const struct osvgpu_wddm_mrt_draw *packet,
     uint32_t masks[OSVGPU_DRAW_COLOR_TARGETS],enables[OSVGPU_DRAW_COLOR_TARGETS];
     const uint32_t *constants=NULL;
     for(unsigned i=0;i<OSVGPU_DRAW_COLOR_TARGETS;i++){
-        const uint32_t index=i ? packet->additional_targets[i-1] : base.target;
+        const uint32_t reference=i ? packet->additional_targets[i-1] : base.target;
+        const uint32_t index=reference & ~OSVGPU_DRAW_TARGET_SRGB;
         const struct osvgpu_draw_blend *blend=i ? &packet->additional_blend[i-1] : &base.blend;
         if(i>=packet->target_count){
-            if(index || !zero(blend,sizeof(*blend)))return OSVGPU_DRAW_INVALID;
+            if(reference || !zero(blend,sizeof(*blend)))return OSVGPU_DRAW_INVALID;
             continue;
         }
         if(index>=allocation_count || !osvgpu_blend_valid(blend))return OSVGPU_DRAW_INVALID;
         targets[i]=alloc[index];
         if(!color_target(&targets[i]) || (base.depth_control && !targets[i].flags))
             return OSVGPU_DRAW_INVALID;
+        if (!i) targets[i].format = base.format;
+        else if (reference & OSVGPU_DRAW_TARGET_SRGB)
+            targets[i].format = targets[i].format == 28 ?
+                OSVGPU_DXGI_FORMAT_RGBA8_SRGB : OSVGPU_DXGI_FORMAT_BGRA8_SRGB;
         for(size_t j=0;j<allocation_count;j++){
             const struct osvgpu_draw_allocation *other=&alloc[j];
             if(j!=index && mapped(other) && targets[i].gpu_va<other->gpu_va+other->bytes &&

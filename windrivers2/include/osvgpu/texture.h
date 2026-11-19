@@ -3,6 +3,7 @@
 #include <stdint.h>
 #include <string.h>
 #include "osvgpu/draw.h"
+#include "osvgpu/escape.h"
 #include "osvgpu/mip_layout.h"
 /* Mip views retain the original level-zero address/dimensions. Hardware view
  * limits select the exposed levels, so a narrowed view cannot escape the
@@ -102,7 +103,8 @@ static inline int osvgpu_sampler_header(const struct osvgpu_texture_sampler *s,
        s->address_w<1 || s->address_w>3 || s->mip_filter>2 ||
        s->min_lod>4095 || s->max_lod>4095 || s->min_lod>s->max_lod ||
        s->lod_bias < -4096 || s->lod_bias > 4095)return -1;
-    words[0]=(s->address_u-1)|((s->address_v-1)<<3)|((s->address_w-1)<<6);
+    /* Enable conversion when the bound image descriptor requests it. */
+    words[0]=(s->address_u-1)|((s->address_v-1)<<3)|((s->address_w-1)<<6)|(1u<<13);
     words[1]=(s->mag_linear?2u:1u)|((s->min_linear?2u:1u)<<4)|
         ((s->mip_filter+1u)<<6)|(((uint32_t)s->lod_bias&0x1fffu)<<12);
     words[2]=s->min_lod|(s->max_lod<<12);
@@ -116,7 +118,7 @@ struct osvgpu_buffer_view { uint32_t format, first, count; };
 struct osvgpu_draw_textures {
     uint32_t srv_mask[2][4], sampler_mask[2];
     uint32_t allocations[2][128];
-    /* format0 means Texture2D; nonzero format selects a bounded typed buffer. */
+    /* Texture2D uses zero for UNORM or the family sRGB format. Buffers use a typed format. */
     struct osvgpu_buffer_view views[2][128];
     struct osvgpu_texture_sampler samplers[2][16];
 };
@@ -155,11 +157,22 @@ int osvgpu_indexed_draw_prepare(const struct osvgpu_wddm_indexed_draw *,
 static inline int osvgpu_resource_view_header(const struct osvgpu_draw_allocation *a,
     const struct osvgpu_buffer_view *v,uint32_t output[8])
 {
-    if(v->format)return osvgpu_buffer_texture_header(a,v->format,v->first,v->count,output);
-    if(a && (a->flags & OSVGPU_UMD_RESOURCE_TILED_MIPS) && (v->first || v->count))
-        return osvgpu_mip_texture_header(a,v->first,v->count,output);
-    if(v->first || v->count)return -1;
-    return osvgpu_texture_header(a,output);
+    if (!a) return -1;
+    if (a->flags == OSVGPU_UMD_RESOURCE_BUFFER)
+        return osvgpu_buffer_texture_header(a,v->format,v->first,v->count,output);
+    if (v->format && (!osvgpu_rgba8_is_srgb(v->format) ||
+        osvgpu_rgba8_storage_format(v->format) != a->format))
+        return -1;
+    int status;
+    if ((a->flags & OSVGPU_UMD_RESOURCE_TILED_MIPS) && (v->first || v->count))
+        status = osvgpu_mip_texture_header(a,v->first,v->count,output);
+    else if (v->first || v->count)
+        return -1;
+    else
+        status = osvgpu_texture_header(a,output);
+    /* C997 pitch and block-linear TIC S_R_G_B_CONVERSION is bit 150. */
+    if (!status && v->format) output[4] |= 1u << 22;
+    return status;
 }
 static inline int osvgpu_textures_validate(const struct osvgpu_draw_textures *t,
     const struct osvgpu_draw_allocation *allocations,size_t count,uint32_t target)

@@ -13,6 +13,31 @@
 #define OSVGPU_ESCAPE_FORMAT_B8G8R8A8_UNORM 87u
 #define OSVGPU_ESCAPE_FORMAT_R8G8B8A8_UNORM 28u
 
+#define OSVGPU_DXGI_FORMAT_RGBA8_TYPELESS 27u
+#define OSVGPU_DXGI_FORMAT_RGBA8_SRGB 29u
+#define OSVGPU_DXGI_FORMAT_BGRA8_TYPELESS 90u
+#define OSVGPU_DXGI_FORMAT_BGRA8_SRGB 91u
+
+static inline uint32_t osvgpu_rgba8_storage_format(uint32_t format)
+{
+    switch (format) {
+    case OSVGPU_DXGI_FORMAT_RGBA8_TYPELESS:
+    case OSVGPU_DXGI_FORMAT_RGBA8_SRGB:
+        return OSVGPU_ESCAPE_FORMAT_R8G8B8A8_UNORM;
+    case OSVGPU_DXGI_FORMAT_BGRA8_TYPELESS:
+    case OSVGPU_DXGI_FORMAT_BGRA8_SRGB:
+        return OSVGPU_ESCAPE_FORMAT_B8G8R8A8_UNORM;
+    default:
+        return format;
+    }
+}
+
+static inline int osvgpu_rgba8_is_srgb(uint32_t format)
+{
+    return format == OSVGPU_DXGI_FORMAT_RGBA8_SRGB ||
+        format == OSVGPU_DXGI_FORMAT_BGRA8_SRGB;
+}
+
 #define OSVGPU_ESCAPE_FORMAT_IS_RGBA8(format) \
     ((format) == OSVGPU_ESCAPE_FORMAT_B8G8R8A8_UNORM || \
      (format) == OSVGPU_ESCAPE_FORMAT_R8G8B8A8_UNORM)

@@ -6095,7 +6095,7 @@ static NTSTATUS osvgpu_wddm_render_draw(HANDLE context_handle, INOUT_PDXGKARG_RE
     }
     if (mrt) {
         for (UINT slot = 1; slot < packet.mrt.target_count; ++slot) {
-            const UINT index = packet.mrt.additional_targets[slot - 1];
+            const UINT index = packet.mrt.additional_targets[slot - 1] & ~OSVGPU_DRAW_TARGET_SRGB;
             if (index >= draw_allocations || !args->pAllocationList[index].WriteOperation) {
                 osvgpu_wddm_record_qword(L"WddmDrawValidationStatusTrace", (ULONG)OSVGPU_DRAW_INVALID);
                 osvgpu_wddm_record_qword(L"WddmDrawValidationReasonTrace", 10u);

@@ -248,7 +248,7 @@ static SIZE_T osvgpu_calc_srv_impl(D3D10DDI_HDEVICE h,
     }
     if(a->ResourceDimension!=D3D10DDIRESOURCE_TEXTURE2D ||
        !OSVGPU_ESCAPE_FORMAT_IS_RGBA8(r->desc.format) ||
-       (UINT)a->Format!=r->desc.format ||
+       !osvgpu_rgba8_view_compatible(r,a->Format,FALSE) ||
        a->Tex2D.FirstArraySlice || a->Tex2D.ArraySize!=1)
         return (SIZE_T)-1;
     UINT levels=1;

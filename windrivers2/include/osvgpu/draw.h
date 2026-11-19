@@ -103,6 +103,8 @@ struct osvgpu_wddm_draw {
 #define OSVGPU_WDDM_COMMAND_MRT_DRAW 13u
 #define OSVGPU_WDDM_COMMAND_INDEXED_MRT_DRAW 14u
 #define OSVGPU_DRAW_COLOR_TARGETS 8u
+/* Additional MRT indices reserve the high bit for the sRGB view. */
+#define OSVGPU_DRAW_TARGET_SRGB 0x80000000u
 struct osvgpu_wddm_mrt_draw {
     struct osvgpu_wddm_draw draw;
     uint32_t target_count;

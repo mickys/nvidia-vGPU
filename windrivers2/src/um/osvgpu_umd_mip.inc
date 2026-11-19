@@ -116,6 +116,15 @@ static HRESULT osvgpu_generate_mips(osvgpu_umd_srv *view)
     if (FAILED(status)) return status;
     BYTE *pixels = lock.pData;
     if (!pixels) status = E_FAIL;
+    const BOOL srgb = osvgpu_rgba8_is_srgb(view->format);
+    double decoded[256];
+    if (srgb) {
+        for (UINT i = 0; i < 256; ++i) {
+            const double value = i / 255.0;
+            decoded[i] = value <= 0.04045 ? value / 12.92 :
+                pow((value + 0.055) / 1.055, 2.4);
+        }
+    }
     const UINT end = view->first_mip + view->mip_count;
     for (UINT mip = view->first_mip + 1; SUCCEEDED(status) && mip < end; mip++) {
         const struct osvgpu_mip_level *src = &layout.levels[mip-1], *dst = &layout.levels[mip];
@@ -135,6 +144,15 @@ static HRESULT osvgpu_generate_mips(osvgpu_umd_srv *view)
                     break;
                 }
                 for (UINT channel = 0; channel < 4; channel++) {
+                    if (srgb && channel < 3) {
+                        double sum = 0.0;
+                        for (UINT row = 0; row < 2; row++)
+                            for (UINT col = 0; col < 2; col++)
+                                sum += (UINT64)wy[row] * wx[col] *
+                                    decoded[pixels[offsets[row][col]+channel]];
+                        pixels[output+channel] = (BYTE)(255.0 * osvgpu_linear_to_srgb(sum / total) + 0.5);
+                        continue;
+                    }
                     UINT64 sum = 0;
                     for (UINT row = 0; row < 2; row++)
                         for (UINT col = 0; col < 2; col++)
