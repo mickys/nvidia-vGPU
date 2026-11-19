@@ -100,6 +100,16 @@ its original .330 package at Code 0 with baseline hashes and its original
 disk, EFI and TPM state verified. See `/mnt/data/g03-344/qualification.md`
 and `/mnt/data/g03-344/g03-344-qualification.zip`.
 
+The follow-up native EGL window probe on .344 used a 192×192 window on
+OSVGPU DISPLAY2. NVIDIA ANGLE exited 0 with all 16 desktop samples and
+all eight framebuffer samples exact, including two displayed frames
+without pre-swap readback. WARP returned the exact framebuffer samples
+but displayed the previous frame at all four sample points on frame 2,
+then matched the final two frames. Its exit was 9. This qualifies the
+observed native NVIDIA window workload and leaves the sandboxed browser
+gate open. The EGL run did not identify the underlying swap effect.
+See `/mnt/data/g03-angle-window/native-results-final.txt`.
+
 ### Native FP16 qualification
 
 G03 qualified standalone test-signed WDDM .338 from `ac5d707`. NVIDIA
