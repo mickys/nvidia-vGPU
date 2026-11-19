@@ -90,6 +90,16 @@ $(BUILD)/test_wddm_mpo.exe: tests/test_wddm_mpo.c src/kmd/osvgpu_wddm_mpo.inc
 	$(LLD_LINK) /entry:mainCRTStartup /subsystem:console /nodefaultlib /out:$@ \
 	  $(BUILD)/test_wddm_mpo.obj $(WIN_KERNEL32_IMPORT)
 
+$(BUILD)/present_callbacks.inc: tests/extract_present_callbacks.py src/kmd/wddm.c
+	mkdir -p $(BUILD)
+	python3 $^ > $@
+
+$(BUILD)/test_wddm_present_pitch.exe: tests/test_wddm_present_pitch.c $(BUILD)/present_callbacks.inc $(BUILD)/wire-wddm.obj
+	$(CLANG) $(WDDM_CFLAGS) -I$(BUILD) -O2 -mno-stack-arg-probe -c -o $(BUILD)/test_wddm_present_pitch.obj $<
+	$(LLD_LINK) /entry:mainCRTStartup /subsystem:console /nodefaultlib /out:$@ \
+	  $(BUILD)/test_wddm_present_pitch.obj $(BUILD)/wire-wddm.obj $(WIN_KERNEL32_IMPORT) \
+	  /usr/x86_64-w64-mingw32/lib/libmsvcrt.a
+
 # Link a real WDDM miniport image. The WDK display support library requires
 # BufferOverflowK.lib for its compiler security-cookie helpers.
 wddm: $(WDDM_OUTPUTS)

@@ -1,0 +1,32 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
+"""Extract real miniport callback bodies for the offline WDK fixture."""
+
+import re
+import sys
+from pathlib import Path
+
+source = Path(sys.argv[1]).read_text()
+for name in (
+    "OSVGPU_WDDM_ALLOCATION_TAG", "OSVGPU_WDDM_RESOURCE_TAG",
+    "OSVGPU_WDDM_ALLOCATION_MAGIC", "OSVGPU_WDDM_RESOURCE_MAGIC",
+    "OSVGPU_WDDM_CONTEXT_MAGIC", "OSVGPU_WDDM_DEVICE_MAGIC",
+    "OSVGPU_WDDM_DMA_PRIVATE_MAGIC", "OSVGPU_WDDM_MAX_ALLOC_PAGES",
+    "OSVGPU_APERTURE_SEGMENT_ID",
+):
+    print(re.search(rf"^#define {name} .+$", source, re.M)[0])
+for name in ("device", "context", "resource", "allocation", "dma_private"):
+    print(re.search(
+        rf"^typedef struct osvgpu_wddm_{name} \{{.*?^\}} osvgpu_wddm_{name};",
+        source, re.M | re.S,
+    )[0])
+print(re.search(r"^typedef .* osvgpu_wddm_primary_desc;$", source, re.M)[0])
+for name in (
+    "get_standard_allocation_driver_data", "create_allocation",
+    "open_allocation", "copy_surface", "present_rect_valid", "present",
+    "patch_dma_buffer",
+):
+    print(re.search(
+        rf"^static [^\n]*\bosvgpu_wddm_{name}\([^;{{]*\{{.*?^\}}",
+        source, re.M | re.S,
+    )[0])

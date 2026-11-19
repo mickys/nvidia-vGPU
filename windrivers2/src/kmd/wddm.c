@@ -6596,6 +6596,11 @@ static NTSTATUS APIENTRY osvgpu_wddm_present(
          args->SrcRect.bottom - args->SrcRect.top != args->DstRect.bottom - args->DstRect.top)) {
         status = STATUS_NOT_SUPPORTED; goto done;
     }
+    /* Opened and shared-primary allocations can have a fixed stride.
+     * Reject an incompatible layout before DMA sizing or 2D setup can
+     * mask the error. The encoded pitch must describe the actual pages. */
+    if ((src.pitch | dst.pitch) & (OSVGPU_TWOD_PITCH_ALIGNMENT - 1u))
+        goto done;
     osvgpu_wddm_record_qword(L"PresentSourceGpuVaTrace", src.gpu_va);
     osvgpu_wddm_record_qword(L"PresentDestinationGpuVaTrace", dst.gpu_va);
     count = args->SubRectCnt != 0 ? args->SubRectCnt : 1;

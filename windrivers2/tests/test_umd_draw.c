@@ -867,6 +867,128 @@ static void test_open_color_resource(void)
     assert(device.last_error == S_OK);
 }
 
+enum { PRESENT_WIDTH = 316, PRESENT_HEIGHT = 339, PRESENT_TIGHT = 1264,
+       PRESENT_ALIGNED = 1280 };
+
+static BYTE present_source[PRESENT_HEIGHT][PRESENT_TIGHT];
+static BYTE present_destination[PRESENT_HEIGHT * PRESENT_ALIGNED];
+
+struct present_pitch_fixture {
+    unsigned locks, unlocks, presents;
+    HRESULT present_result;
+    void *source_backing;
+};
+
+static HRESULT APIENTRY lock_present_pitch(HANDLE handle, D3DDDICB_LOCK *lock)
+{
+    struct present_pitch_fixture *fixture = handle;
+    ++fixture->locks;
+    assert(lock->Flags.LockEntire);
+    if (lock->hAllocation == 888) {
+        assert(lock->Flags.ReadOnly);
+        lock->pData = fixture->source_backing;
+    } else {
+        assert(lock->hAllocation == 41 && lock->Flags.WriteOnly);
+        lock->pData = present_destination;
+    }
+    return S_OK;
+}
+
+static HRESULT APIENTRY unlock_present_pitch(HANDLE handle, const D3DDDICB_UNLOCK *unlock)
+{
+    struct present_pitch_fixture *fixture = handle;
+    assert(unlock->NumAllocations == 1);
+    assert(*unlock->phAllocations == (fixture->unlocks == 0 ? 41u : 888u));
+    ++fixture->unlocks;
+    return S_OK;
+}
+
+static HRESULT APIENTRY present_pitch_result(HANDLE handle, DXGIDDICB_PRESENT *present)
+{
+    struct present_pitch_fixture *fixture = handle;
+    assert(present->hSrcAllocation == 888 && present->hDstAllocation == 41);
+    assert(present->hContext == (HANDLE)1);
+    ++fixture->presents;
+    return fixture->present_result;
+}
+
+static void test_present_pitch(void)
+{
+    struct present_pitch_fixture fixture = {0};
+    D3DDDI_DEVICECALLBACKS callbacks = {.pfnAllocateCb = allocate_present_test,
+        .pfnLockCb = lock_present_pitch, .pfnUnlockCb = unlock_present_pitch};
+    osvgpu_umd_device device = {.magic = OSVGPU_UMD_DEVICE_HANDLE_MAGIC,
+        .callbacks = &callbacks, .runtime_device.handle = &fixture,
+        .context_created = TRUE, .context = (HANDLE)1, .present_callback = present_pitch_result};
+    D3D10DDI_HDEVICE handle = {&device};
+    D3D10DDI_MIPINFO mip = {.TexelWidth = PRESENT_WIDTH, .PhysicalWidth = PRESENT_WIDTH,
+        .TexelHeight = PRESENT_HEIGHT, .PhysicalHeight = PRESENT_HEIGHT,
+        .TexelDepth = 1, .PhysicalDepth = 1};
+    const D3D10_DDIARG_SUBRESOURCE_UP initial = {
+        .pSysMem = present_source, .SysMemPitch = PRESENT_TIGHT,
+    };
+    const D3D10DDIARG_CREATERESOURCE create = {
+        .pMipInfoList = &mip, .pInitialDataUP = &initial,
+        .ResourceDimension = D3D10DDIRESOURCE_TEXTURE2D, .Usage = D3D10_DDI_USAGE_IMMUTABLE,
+        .BindFlags = D3D10_DDI_BIND_SHADER_RESOURCE, .Format = DXGI_FORMAT_B8G8R8A8_UNORM,
+        .SampleDesc.Count = 1, .MipLevels = 1, .ArraySize = 1,
+    };
+    for (UINT row = 0; row < PRESENT_HEIGHT; ++row)
+        memset(present_source[row], row % 251, PRESENT_TIGHT);
+    osvgpu_umd_resource source, destination;
+    osvgpu_create_resource(handle, &create, (D3D10DDI_HRESOURCE){&source},
+        (D3D10DDI_HRTRESOURCE){0});
+    assert(source.allocated && source.desc.pitch == PRESENT_ALIGNED);
+    fixture.source_backing = source.pixels;
+    for (UINT row = 0; row < PRESENT_HEIGHT; ++row) {
+        const BYTE *backing = (const BYTE *)source.pixels + row * PRESENT_ALIGNED;
+        assert(!memcmp(backing, present_source[row], PRESENT_TIGHT));
+        for (UINT byte = PRESENT_TIGHT; byte < PRESENT_ALIGNED; ++byte)
+            assert(backing[byte] == 0);
+    }
+
+    osvgpu_umd_standard_desc desc = {.magic = OSVGPU_WDDM_STANDARD_MAGIC,
+        .version = OSVGPU_WDDM_PRIMARY_VERSION, .size = sizeof(desc),
+        .width = PRESENT_WIDTH, .height = PRESENT_HEIGHT,
+        .format = OSVGPU_ESCAPE_FORMAT_B8G8R8A8_UNORM, .gpu_virtual_address = 0x20000};
+    D3DDDI_OPENALLOCATIONINFO allocation = {.hAllocation = 41,
+        .pPrivateDriverData = &desc, .PrivateDriverDataSize = sizeof(desc)};
+    const D3D10DDIARG_OPENRESOURCE open = {.NumAllocations = 1, .pOpenAllocationInfo = &allocation};
+    DXGI_DDI_HRESOURCE src = (DXGI_DDI_HRESOURCE)(ULONG_PTR)&source;
+    DXGI_DDI_HRESOURCE dst = (DXGI_DDI_HRESOURCE)(ULONG_PTR)&destination;
+    DXGI_DDI_HDEVICE dxgi = (DXGI_DDI_HDEVICE)(ULONG_PTR)&device;
+    for (UINT pitch = PRESENT_TIGHT; pitch <= PRESENT_ALIGNED; pitch += 16) {
+        desc.pitch = pitch;
+        desc.allocation_bytes = (pitch * PRESENT_HEIGHT + 4095u) & ~4095u;
+        osvgpu_open_resource(handle, &open, (D3D10DDI_HRESOURCE){&destination},
+            (D3D10DDI_HRTRESOURCE){0});
+        assert(destination.allocated && destination.desc.pitch == pitch);
+        DXGI_DDI_ARG_BLT blt = {.hDevice = dxgi, .hSrcResource = src,
+            .hDstResource = dst, .DstRight = PRESENT_WIDTH, .DstBottom = PRESENT_HEIGHT,
+            .Rotate = DXGI_DDI_MODE_ROTATION_IDENTITY};
+        blt.Flags.Present = TRUE;
+        fixture.locks = fixture.unlocks = 0;
+        memset(present_destination, 0xcc, sizeof(present_destination));
+        assert(osvgpu_dxgi_blt(&blt) == S_OK);
+        assert(fixture.locks == 2 && fixture.unlocks == 2);
+        for (UINT row = 0; row < PRESENT_HEIGHT; ++row) {
+            const BYTE *backing = present_destination + row * pitch;
+            assert(!memcmp(backing, present_source[row], PRESENT_TIGHT));
+            for (UINT byte = PRESENT_TIGHT; byte < pitch; ++byte)
+                assert(backing[byte] == 0xcc);
+        }
+        source.resident = destination.resident = TRUE;
+        DXGI_DDI_ARG_PRESENT present = {.hDevice = dxgi, .hSurfaceToPresent = src,
+            .hDstResource = dst};
+        fixture.present_result = pitch == PRESENT_TIGHT ? E_INVALIDARG : S_OK;
+        assert(osvgpu_dxgi_present(&present) == fixture.present_result);
+        assert(device.last_error == fixture.present_result);
+    }
+    assert(fixture.presents == 2);
+    assert(VirtualFree(source.pixels, 0, MEM_RELEASE));
+    puts("Present pitch fixture passed: upload, opened strides, row copies and HRESULT");
+}
+
 /* Tutorial07's first indexed draw with a linear back buffer and the
  * preallocated tiled color backing used for depth-tested rendering. */
 enum {
@@ -1122,6 +1244,7 @@ int main(int argc, char **argv)
     assert(osvgpu_viewport_pixel_edge(80.0,64)==64);
     test_tutorial07_draw();
     test_open_color_resource();
+    test_present_pitch();
     test_resource_copies();
     test_mip_resource_creation();
     test_tiled_color_creation();
