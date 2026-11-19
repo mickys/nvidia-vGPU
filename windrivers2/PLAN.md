@@ -22,6 +22,18 @@ required check, and rollback. Confirm identities against live state before
 mutating a guest, especially when a powered-off parent and live diagnostic child
 share a lane name. Keep Microsoft signing and stock-browser validation open.
 
+### G01 matched native DXGI presentation controls
+
+On signed .336 and OSVGPU DISPLAY2, each 192×192 BGRA8 UNORM blit-discard
+frame matched all 36,864 desktop pixels. Flip sequential and flip
+discard matched zero desktop pixels under all three controls: ordinary
+Present, explicit Flush, and staging readback before Present. All 18
+Presents returned `S_OK` with a healthy device, and all six pre-Present
+readbacks were exact. The flush and staging wait had no effect on the
+visible flip failure. G01 remained on the verified .336 baseline at
+Code 0. Evidence is in the G01 qualification worktree under
+`out/g01-336-native/`.
+
 ### G02 Direct3D 11 application evidence
 
 The instrumented Tutorial07 run on .344 reached FL10.1 device creation,
