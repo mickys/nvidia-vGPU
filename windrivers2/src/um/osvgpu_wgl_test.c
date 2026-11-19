@@ -442,6 +442,32 @@ static BOOL check_perspective(BOOL double_parameters)
     return check_triangle(red);
 }
 
+static BOOL check_point_or_line(GLenum primitive)
+{
+    GLubyte pixels[height][width][4];
+    unsigned green = 0;
+    glClearColor(0, 0, 0, 1);
+    glClear(GL_COLOR_BUFFER_BIT);
+    glBegin(primitive);
+    glColor3ub(0, 255, 0);
+    glVertex2f(-0.5f, -0.5f);
+    if (primitive != GL_POINTS)
+        glVertex2f(0.5f, -0.5f);
+    if (primitive == GL_LINE_STRIP || primitive == GL_LINE_LOOP)
+        glVertex2f(0.5f, 0.5f);
+    glEnd();
+    glReadPixels(0, 0, width, height, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
+    if (glGetError() != GL_NO_ERROR)
+        return FALSE;
+    for (unsigned y = 0; y < height; ++y)
+        for (unsigned x = 0; x < width; ++x)
+            green += pixels[y][x][0] == 0 && pixels[y][x][1] == 255 && pixels[y][x][2] == 0;
+    const BOOL passed = primitive == GL_POINTS ? green == 1 : green >= width / 4;
+    if (!passed)
+        fprintf(stderr, "Primitive %#x produced %u green pixels\n", primitive, green);
+    return passed;
+}
+
 static BOOL check_quad(GLenum primitive, BOOL generic)
 {
     const GLubyte orange[] = {255, 128, 0, 255};
@@ -635,6 +661,8 @@ int main(int argc, char **argv)
                      check_perspective(FALSE) && check_perspective(TRUE))) &&
         check_quad(GL_QUADS, generic) && check_quad(GL_QUAD_STRIP, generic) &&
         check_quad(GL_POLYGON, generic) &&
+        check_point_or_line(GL_POINTS) && check_point_or_line(GL_LINES) &&
+        check_point_or_line(GL_LINE_STRIP) && check_point_or_line(GL_LINE_LOOP) &&
         (generic || check_draw_and_swap(wnd, dc, frames)))
         result = 0;
 done:

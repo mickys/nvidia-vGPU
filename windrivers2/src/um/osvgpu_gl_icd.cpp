@@ -626,7 +626,8 @@ void APIENTRY begin(GLenum mode)
         set_error(GL_INVALID_OPERATION);
         return;
     }
-    if (mode != GL_TRIANGLES && mode != GL_TRIANGLE_STRIP &&
+    if (mode != GL_POINTS && mode != GL_LINES && mode != GL_LINE_STRIP &&
+        mode != GL_LINE_LOOP && mode != GL_TRIANGLES && mode != GL_TRIANGLE_STRIP &&
         mode != GL_TRIANGLE_FAN && mode != GL_QUADS &&
         mode != GL_QUAD_STRIP && mode != GL_POLYGON) {
         set_error(GL_INVALID_ENUM);
@@ -665,7 +666,8 @@ void APIENTRY vertex4f(GLfloat x, GLfloat y, GLfloat z, GLfloat w)
         set_error(GL_INVALID_OPERATION);
         return;
     }
-    const UINT limit = current->primitive == GL_TRIANGLES ? max_vertices :
+    const UINT limit = current->primitive == GL_LINE_LOOP ? max_vertices - 1 :
+        current->primitive <= GL_TRIANGLES ? max_vertices :
         current->primitive == GL_QUADS ? max_vertices / 6 * 4 :
         current->primitive == GL_QUAD_STRIP ? max_vertices / 6 * 2 + 2 : max_vertices / 3 + 2;
     if (current->vertex_count == limit) {
@@ -751,11 +753,27 @@ void APIENTRY end()
     current->drawing = false;
     const UINT vertices = current->vertex_count;
     const GLenum primitive = current->primitive;
-    if (vertices < 3)
-        return;
-    const UINT count = primitive == GL_TRIANGLES ? vertices / 3 * 3 :
-        primitive == GL_QUADS ? vertices / 4 * 6 :
-        primitive == GL_QUAD_STRIP ? (vertices / 2 - 1) * 6 : (vertices - 2) * 3;
+    UINT count;
+    D3D11_PRIMITIVE_TOPOLOGY topology = D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST;
+    switch (primitive) {
+    case GL_POINTS:
+        topology = D3D11_PRIMITIVE_TOPOLOGY_POINTLIST;
+        count = vertices;
+        break;
+    case GL_LINES:
+        topology = D3D11_PRIMITIVE_TOPOLOGY_LINELIST;
+        count = vertices / 2 * 2;
+        break;
+    case GL_LINE_STRIP:
+    case GL_LINE_LOOP:
+        topology = D3D11_PRIMITIVE_TOPOLOGY_LINESTRIP;
+        count = vertices >= 2 ? vertices + (primitive == GL_LINE_LOOP) : 0;
+        break;
+    case GL_TRIANGLES: count = vertices / 3 * 3; break;
+    case GL_QUADS: count = vertices / 4 * 6; break;
+    case GL_QUAD_STRIP: count = vertices >= 4 ? (vertices / 2 - 1) * 6 : 0; break;
+    default: count = vertices >= 3 ? (vertices - 2) * 3 : 0; break;
+    }
     if (!count || !prepare_surface())
         return;
     const INT64 width = current->viewport_set ? current->viewport_width : current->width;
@@ -789,7 +807,11 @@ void APIENTRY end()
     // Keep the shared buffer alive for queued GPU reads. Map orders reuse.
     const auto *source = current->vertices;
     auto *target = static_cast<Vertex *>(mapped.pData);
-    if (primitive == GL_TRIANGLES) {
+    if (primitive == GL_LINE_LOOP) {
+        memcpy(target, source, vertices * sizeof(Vertex));
+        target[vertices] = source[0];
+    } else if (topology != D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST ||
+               primitive == GL_TRIANGLES) {
         memcpy(target, source, count * sizeof(Vertex));
     } else if (primitive == GL_QUADS || primitive == GL_QUAD_STRIP) {
         const bool strip = primitive == GL_QUAD_STRIP;
@@ -821,7 +843,7 @@ void APIENTRY end()
 
     const UINT stride = sizeof(Vertex), offset = 0;
     dc->IASetInputLayout(current->layout);
-    dc->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    dc->IASetPrimitiveTopology(topology);
     dc->IASetVertexBuffers(0, 1, &current->vertex_buffer, &stride, &offset);
     dc->VSSetShader(current->vs, nullptr, 0);
     dc->PSSetShader(current->ps, nullptr, 0);
