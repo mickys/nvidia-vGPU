@@ -12,7 +12,7 @@ Use the following cases to establish completion.
 | Desktop | Correct visible pixels on native discard, HWND flip sequential, HWND flip discard, and attached DirectComposition, with a sustained session and no device loss or shell crash | G03 .330 passed 240 exact discard frames with stable shell processes. G01 .348 passed 192×192 blit discard and sequential. The 300×300 discard launch was followed by a TDR before the HWND flip cases. G03 .348 hardware DirectComposition matched zero desktop samples despite exact framebuffer readback. |
 | Direct3D applications | Native D3D10/11 controls with verified readbacks, plus a representative hardware game or benchmark with visible output through launch, rendering and resize | Combined .340 textured MRT and FP16 passed. .343 FP16 and event-query shared handoff passed. G02 .345 Tutorial07 presented successfully on NVIDIA-owned DISPLAY2 and remained occluded on VGA. Visible cube output remains unverified. The games path has an unresolved TDR. |
 | Stock browsers | Hardware WebGL 1 and 2 in a stock browser with sandbox and application control enabled, identified hardware adapter, exact readback and visible canvas | G03 .344 native ANGLE returned exact NVIDIA pixels. Sandboxed Brave hardware WebGL 2 failed before context creation. Code Integrity rejected the compiler DLL in each of the three GPU processes that logged a fatal Viz error. Brave WARP passed. Stock Firefox on G01 .336 used software for WebGL 1 and blocked WebGL 2 before adapter selection. |
-| OpenGL | Standard WGL loads the signed opt-in ICD, renders a representative OpenGL application and passes visible swaps, resize and an exact readback suite | G04 .354 passed exact display-list readbacks and 300 swaps with 20 desktop samples per hardware format. G04 .348/.354 matched both solid-clear window sizes through 300×300. The child startup issue prevented the Mesa follow-up, so visible application output and resize remain open. |
+| OpenGL | Standard WGL loads the signed opt-in ICD, renders a representative OpenGL application and passes visible swaps, resize and an exact readback suite | G04 .354 passed exact display-list readbacks and 300 swaps with 20 desktop samples per hardware format. G04 .348/.354 matched both solid-clear window sizes through 300×300. Mesa wglgears displayed its first hardware frame on .348/.354. Sustained application output and hardware resize remain unverified. |
 
 Treat flip presentation and warm restart as the highest-priority driver defects.
 Keep one owner per G01–G04 guest and batch related changes into a single candidate
@@ -272,6 +272,20 @@ the .348 install or any graphics workload. G04 again restored
 both a responsive guest agent and an active logged-in desktop before
 the Mesa and resize run. Evidence is in the G04 WGL-only worktree
 under `out/g04-wgl-only.PkZhLa/`.
+
+The console-readiness retry reached an active desktop before staging
+and after cold recovery. On signed .348/.354, hardware Mesa wglgears
+selected D16 hardware pixel format 2. Its 300×300 back buffer
+contained red, green, and blue gear pixels. The first swap displayed
+all three colors at window-owned desktop samples. The probe exited 24
+after one swap with no post-resize sample. GDI Generic exited 0 after
+four swaps, with owned desktop samples at 300×300 and 394×311. The
+small hardware solid control also exited 0 with exact back-buffer and
+desktop checks. Both hardware processes loaded the matching signed
+UMD and ICD. The hardware run establishes a visible application frame
+and leaves sustained output and resize open. Rollback restored exact
+.334/.354 at Code 0 and the original topology. Evidence is in the
+G04 console-readiness worktree under `out/g04-wgl-startup.zUr1X0/`.
 
 ### Native FP16 qualification
 
