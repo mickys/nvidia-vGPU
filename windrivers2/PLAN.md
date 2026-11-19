@@ -404,6 +404,14 @@ the shaders, views and blend state but returned device removal on
 the first draw. The local MRT submission changes still need signed
 hardware validation against this fixture.
 
+On 2026-11-19, G01's signed .326 build passed the same
+`--draw-mrt` fixture on OSVGPU adapter PCI `10de:26b1`, LUID
+`00000000:000072d9`. All 32 draws completed without device removal,
+and the two mapped attachments matched all 131,072 pixels.
+The independent green-only write mask preserved the blue clear on
+the second attachment. The WARP control passed the same checks.
+This fixture covers non-indexed, untextured MRT.
+
 ## .318 inline shader helper calls before NAK
 
 The .317 compiler's NIR dump shows a call from the pixel entrypoint
