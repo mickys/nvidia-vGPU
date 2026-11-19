@@ -2,7 +2,7 @@ CC ?= gcc
 CFLAGS ?= -std=c11 -Wall -Wextra -Werror -Iinclude
 BUILD := build
 
-.PHONY: test win wddm-check wddm wddm-package wgl-extension-package verify-package-certs wddm-status wddm-umd-probe clean FORCE
+.PHONY: test test-umd win wddm-check wddm wddm-package wgl-extension-package verify-package-certs wddm-status wddm-umd-probe clean FORCE
 
 FORCE:
 
@@ -13,6 +13,11 @@ test: $(BUILD)/test_mip_layout $(BUILD)/test_texture $(BUILD)/test_wire $(BUILD)
 	$(BUILD)/test_ioctl_access
 	$(BUILD)/test_shader
 	$(BUILD)/test_draw
+
+# Override with a different Wine loader or a native Windows runner.
+WINDOWS_TEST_RUNNER ?= wine
+test-umd: $(BUILD)/test_umd_draw.exe
+	$(WINDOWS_TEST_RUNNER) $(BUILD)/test_umd_draw.exe
 
 $(BUILD)/test_mip_layout: tests/test_mip_layout.c include/osvgpu/mip_layout.h include/osvgpu/umd_protocol.h include/osvgpu/wire.h
 	mkdir -p $(BUILD)
