@@ -55,6 +55,17 @@ the timeout cause and the effect of .348 on HWND flip unresolved.
 G01 returned to exact .336 at Code 0. The minidump remains on the offline
 child. Evidence is in the G01 .348 worktree under `out/g01-348/`.
 
+In a matched .336 retest, the public swap-chain back-buffer index
+stayed at 0 before and after every successful flip-sequential Present
+on both NVIDIA and WARP. NVIDIA flip matched zero desktop pixels in
+both frames and exited 1. WARP flip and NVIDIA discard each matched
+all 36,864 desktop pixels per frame and exited 0. All six pre-Present
+readbacks were exact and every Present, device-status query, and DWM
+flush returned `S_OK`. The index did not distinguish correct visible
+output from gray flip. Both display devices remained at Code 0, and
+DWM and Explorer retained their start times. Evidence is in the G01
+index worktree under `out/g01-336-index/`.
+
 ### G03 sustained desktop discard on .330
 
 On the verified .330 baseline, the 192×192 BGRA8 UNORM HWND blit-discard
