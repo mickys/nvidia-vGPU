@@ -24,9 +24,14 @@ struct frame {
     int expected[3];
 };
 
-static constexpr frame frames[] = {
+static constexpr frame srgb_frames[] = {
     {{0.25f, 0.5f, 0.75f, 1.f}, {137, 188, 225}},
     {{0.75f, 0.25f, 0.5f, 1.f}, {225, 137, 188}},
+};
+
+static constexpr frame unorm_frames[] = {
+    {{0.25f, 0.5f, 0.75f, 1.f}, {64, 128, 191}},
+    {{0.75f, 0.25f, 0.5f, 1.f}, {191, 64, 128}},
 };
 
 static constexpr int size = 192;
@@ -157,7 +162,7 @@ static bool wait_for_trace(const char *gate)
     return false;
 }
 
-static bool run(HWND window, bool warp, bool bgra, const char *mode, const char *prefix,
+static bool run(HWND window, bool warp, bool bgra, bool srgb, const char *mode, const char *prefix,
     bool readback, const char *gate)
 {
     ComPtr<IDXGIFactory2> factory;
@@ -231,7 +236,7 @@ static bool run(HWND window, bool warp, bool bgra, const char *mode, const char 
     ComPtr<ID3D11Texture2D> buffer;
     CHECK(chain->GetBuffer(0, IID_PPV_ARGS(&buffer)));
     D3D11_RENDER_TARGET_VIEW_DESC view = {};
-    view.Format = bgra ? DXGI_FORMAT_B8G8R8A8_UNORM_SRGB : DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
+    view.Format = !srgb ? desc.Format : bgra ? DXGI_FORMAT_B8G8R8A8_UNORM_SRGB : DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
     view.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2D;
     ComPtr<ID3D11RenderTargetView> rtv;
     CHECK(device->CreateRenderTargetView(buffer.Get(), &view, &rtv));
@@ -247,6 +252,7 @@ static bool run(HWND window, bool warp, bool bgra, const char *mode, const char 
     }
 
     bool passed = true;
+    const auto &frames = srgb ? srgb_frames : unorm_frames;
     for (unsigned i = 0; i < sizeof(frames) / sizeof(frames[0]); ++i) {
         context->ClearRenderTargetView(rtv.Get(), frames[i].linear);
         if (readback) passed &= read_back(context.Get(), buffer.Get(), staging.Get(), frames[i], bgra);
@@ -284,11 +290,13 @@ static BOOL CALLBACK select_monitor(HMONITOR monitor, HDC, LPRECT, LPARAM data)
 int main(int argc, char **argv)
 {
     setvbuf(stdout, nullptr, _IONBF, 0);
+    const bool bgra = argc >= 3 && (!strcmp(argv[2], "bgra8") || !strcmp(argv[2], "bgra8-unorm"));
+    const bool rgba = argc >= 3 && (!strcmp(argv[2], "rgba8") || !strcmp(argv[2], "rgba8-unorm"));
     if ((argc < 5 || argc > 8) || (strcmp(argv[1], "hardware") && strcmp(argv[1], "warp")) ||
-        (strcmp(argv[2], "bgra8") && strcmp(argv[2], "rgba8")) ||
+        (!bgra && !rgba) ||
         (strcmp(argv[3], "hwnd") && strcmp(argv[3], "composition") && strcmp(argv[3], "hwnd-discard")) ||
         (argc >= 7 && strcmp(argv[6], "readback"))) {
-        fprintf(stderr, "Usage: %s <hardware|warp> <bgra8|rgba8> <hwnd|composition|hwnd-discard> <capture-prefix> [display-device [readback [trace-gate]]]\n", argv[0]);
+        fprintf(stderr, "Usage: %s <hardware|warp> <bgra8|rgba8|bgra8-unorm|rgba8-unorm> <hwnd|composition|hwnd-discard> <capture-prefix> [display-device [readback [trace-gate]]]\n", argv[0]);
         return 2;
     }
 
@@ -320,7 +328,8 @@ int main(int argc, char **argv)
     if (!window) return 1;
     ShowWindow(window, SW_SHOWNOACTIVATE);
     pump_messages();
-    const bool ok = run(window, !strcmp(argv[1], "warp"), !strcmp(argv[2], "bgra8"),
+    const bool srgb = !strcmp(argv[2], "bgra8") || !strcmp(argv[2], "rgba8");
+    const bool ok = run(window, !strcmp(argv[1], "warp"), bgra, srgb,
         argv[3], argv[4], argc >= 7, argc == 8 ? argv[7] : nullptr);
     DestroyWindow(window);
     return ok ? 0 : 1;
