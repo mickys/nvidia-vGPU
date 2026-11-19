@@ -11,6 +11,21 @@
 namespace {
 constexpr UINT max_vertices = 4095;
 constexpr GLsizei max_viewport = D3D10_REQ_TEXTURE2D_U_OR_V_DIMENSION;
+struct Matrix {
+    GLfloat values[16];
+};
+constexpr Matrix identity_matrix = {{1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1}};
+
+Matrix multiply(const Matrix &left, const Matrix &right)
+{
+    Matrix result = {};
+    for (UINT col = 0; col < 4; ++col)
+        for (UINT row = 0; row < 4; ++row)
+            for (UINT k = 0; k < 4; ++k)
+                result.values[col * 4 + row] += left.values[k * 4 + row] * right.values[col * 4 + k];
+    return result;
+}
+
 struct Vertex {
     GLfloat position[4];
     GLfloat color[4];
@@ -39,6 +54,9 @@ struct Context {
     Vertex vertices[max_vertices] = {};
     UINT vertex_count = 0;
     GLenum primitive = GL_TRIANGLES;
+    GLenum matrix_mode = GL_MODELVIEW;
+    Matrix modelview = identity_matrix, projection = identity_matrix;
+    Matrix clip_transform = identity_matrix;
     GLfloat vertex_color[4] = {1, 1, 1, 1};
     bool drawing = false;
     bool tried_draw = false;
@@ -300,6 +318,9 @@ void APIENTRY get_integer(GLenum name, GLint *values)
     case GL_MAX_VIEWPORT_DIMS:
         values[0] = values[1] = max_viewport;
         break;
+    case GL_MATRIX_MODE:
+        values[0] = current->matrix_mode;
+        break;
     case GL_RED_BITS:
     case GL_GREEN_BITS:
     case GL_BLUE_BITS:
@@ -324,6 +345,82 @@ GLfloat clamp_color(GLfloat value)
     return !(value > 0.0f) ? 0.0f : value > 1.0f ? 1.0f : value;
 }
 
+Matrix *matrix_for_update()
+{
+    if (current->drawing) {
+        set_error(GL_INVALID_OPERATION);
+        return nullptr;
+    }
+    return current->matrix_mode == GL_PROJECTION ? &current->projection : &current->modelview;
+}
+
+void APIENTRY matrix_mode(GLenum mode)
+{
+    if (!matrix_for_update())
+        return;
+    if (mode != GL_MODELVIEW && mode != GL_PROJECTION) {
+        set_error(GL_INVALID_ENUM);
+        return;
+    }
+    current->matrix_mode = mode;
+}
+
+void APIENTRY load_identity()
+{
+    if (auto *matrix = matrix_for_update())
+        *matrix = identity_matrix;
+}
+
+void APIENTRY load_matrixf(const GLfloat *values)
+{
+    if (auto *matrix = matrix_for_update()) {
+        if (values) memcpy(matrix->values, values, sizeof(matrix->values));
+        else set_error(GL_INVALID_VALUE);
+    }
+}
+
+void APIENTRY mult_matrixf(const GLfloat *values)
+{
+    if (auto *matrix = matrix_for_update()) {
+        if (!values) {
+            set_error(GL_INVALID_VALUE);
+            return;
+        }
+        Matrix right;
+        memcpy(right.values, values, sizeof(right.values));
+        *matrix = multiply(*matrix, right);
+    }
+}
+
+void APIENTRY ortho(GLdouble left, GLdouble right, GLdouble bottom, GLdouble top,
+                   GLdouble near_z, GLdouble far_z)
+{
+    auto *matrix = matrix_for_update();
+    if (!matrix)
+        return;
+    if (left == right || bottom == top || near_z == far_z) {
+        set_error(GL_INVALID_VALUE);
+        return;
+    }
+    Matrix transform = identity_matrix;
+    transform.values[0] = static_cast<GLfloat>(2 / (right - left));
+    transform.values[5] = static_cast<GLfloat>(2 / (top - bottom));
+    transform.values[10] = static_cast<GLfloat>(-2 / (far_z - near_z));
+    transform.values[12] = static_cast<GLfloat>(-(right + left) / (right - left));
+    transform.values[13] = static_cast<GLfloat>(-(top + bottom) / (top - bottom));
+    transform.values[14] = static_cast<GLfloat>(-(far_z + near_z) / (far_z - near_z));
+    *matrix = multiply(*matrix, transform);
+}
+
+void APIENTRY translatef(GLfloat x, GLfloat y, GLfloat z)
+{
+    Matrix transform = identity_matrix;
+    transform.values[12] = x;
+    transform.values[13] = y;
+    transform.values[14] = z;
+    mult_matrixf(transform.values);
+}
+
 void APIENTRY begin(GLenum mode)
 {
     if (current->drawing) {
@@ -336,6 +433,7 @@ void APIENTRY begin(GLenum mode)
     }
     current->drawing = true;
     current->primitive = mode;
+    current->clip_transform = multiply(current->projection, current->modelview);
     current->vertex_count = 0;
 }
 
@@ -372,11 +470,14 @@ void APIENTRY vertex4f(GLfloat x, GLfloat y, GLfloat z, GLfloat w)
         return;
     }
     auto &vertex = current->vertices[current->vertex_count++];
-    vertex.position[0] = x;
-    vertex.position[1] = y;
+    const GLfloat input[] = {x, y, z, w};
+    for (UINT row = 0; row < 4; ++row) {
+        vertex.position[row] = 0;
+        for (UINT col = 0; col < 4; ++col)
+            vertex.position[row] += current->clip_transform.values[col * 4 + row] * input[col];
+    }
     // Map OpenGL clip depth [-w, w] to the D3D range [0, w].
-    vertex.position[2] = z * 0.5f + w * 0.5f;
-    vertex.position[3] = w;
+    vertex.position[2] = vertex.position[2] * 0.5f + vertex.position[3] * 0.5f;
     memcpy(vertex.color, current->vertex_color, sizeof(vertex.color));
 }
 
@@ -586,6 +687,12 @@ const osvgpu_gl_dispatch &dispatch()
         entries.slots[OSVGPU_GL_GET_ERROR] = reinterpret_cast<PROC>(get_error);
         entries.slots[OSVGPU_GL_GET_INTEGERV] = reinterpret_cast<PROC>(get_integer);
         entries.slots[OSVGPU_GL_GET_STRING] = reinterpret_cast<PROC>(get_string);
+        entries.slots[OSVGPU_GL_LOAD_IDENTITY] = reinterpret_cast<PROC>(load_identity);
+        entries.slots[OSVGPU_GL_LOAD_MATRIXF] = reinterpret_cast<PROC>(load_matrixf);
+        entries.slots[OSVGPU_GL_MATRIX_MODE] = reinterpret_cast<PROC>(matrix_mode);
+        entries.slots[OSVGPU_GL_MULT_MATRIXF] = reinterpret_cast<PROC>(mult_matrixf);
+        entries.slots[OSVGPU_GL_ORTHO] = reinterpret_cast<PROC>(ortho);
+        entries.slots[OSVGPU_GL_TRANSLATEF] = reinterpret_cast<PROC>(translatef);
         entries.slots[OSVGPU_GL_VIEWPORT] = reinterpret_cast<PROC>(viewport);
         return entries;
     }();

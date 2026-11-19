@@ -205,6 +205,33 @@ static BOOL check_triangle(const GLubyte color[4])
     return TRUE;
 }
 
+static BOOL check_matrices(void)
+{
+    const GLfloat scale[16] = {2, 0, 0, 0, 0, 2, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
+    const GLfloat shift[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0.25f, 0.25f, 0, 1};
+    const GLubyte green[4] = {0, 255, 0, 255};
+    glClearColor(0, 0, 0, 1);
+    glClear(GL_COLOR_BUFFER_BIT);
+    glMatrixMode(GL_PROJECTION);
+    glLoadIdentity();
+    glOrtho(0, 2, 0, 2, -1, 1);
+    glMatrixMode(GL_MODELVIEW);
+    glLoadMatrixf(scale);
+    glMultMatrixf(shift);
+    glTranslatef(0.25f, 0.25f, 0);
+    glBegin(GL_TRIANGLES);
+    glColor3ub(0, 255, 0);
+    glVertex2f(-0.5f, -0.5f);
+    glVertex2f(0.5f, -0.5f);
+    glVertex2f(-0.5f, 0.5f);
+    glEnd();
+    glLoadIdentity();
+    glMatrixMode(GL_PROJECTION);
+    glLoadIdentity();
+    glMatrixMode(GL_MODELVIEW);
+    return check_triangle(green);
+}
+
 static BOOL check_desktop(HWND wnd, const GLubyte color[4])
 {
     const COLORREF expected = RGB(color[0], color[1], color[2]);
@@ -344,6 +371,7 @@ int main(int argc, char **argv)
     }
     if (check_pixels(generic) &&
         (generic || (check_initial_state() && check_viewport() && check_resize(wnd) &&
+                     check_matrices() &&
                      check_draw_and_swap(wnd, dc, frames))))
         result = 0;
 done:
