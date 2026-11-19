@@ -8483,6 +8483,14 @@ static void test_twod_present(void)
     ++src.backing_bytes;
     expect_int("2D full padded source backing", osvgpu_encode_twod_rect(&src, &dst,
         0, 0, 0, 0, 300, 300, 0, push, OSVGPU_TWOD_RECT_DWORDS, &n), OSVGPU_OK);
+    osvgpu_twod_surface window = {0x100080000ull, 1264, 316, 339, 0, 0, 1264u * 339u};
+    expect_int("2D G04 tightly packed destination", osvgpu_encode_twod_rect(&src, &window,
+        0, 0, 8, 31, 300, 300, 0, push, OSVGPU_TWOD_RECT_DWORDS, &n), OSVGPU_ERR_RANGE);
+    expect_u32("2D unaligned destination emits no words", (uint32_t)n, 0);
+    window.pitch = 1280;
+    window.backing_bytes = window.pitch * window.height;
+    expect_int("2D G04 aligned destination", osvgpu_encode_twod_rect(&src, &window,
+        0, 0, 8, 31, 300, 300, 0, push, OSVGPU_TWOD_RECT_DWORDS, &n), OSVGPU_OK);
     expect_int("2D fill", osvgpu_encode_twod_rect(NULL, &dst, 0, 0,
         4, 8, 12, 16, 0xff112233, push, OSVGPU_TWOD_RECT_DWORDS, &n), OSVGPU_OK);
     expect_u32("2D fill final y", push[n - 1], 24);
