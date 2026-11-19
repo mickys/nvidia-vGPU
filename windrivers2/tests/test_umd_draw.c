@@ -563,8 +563,19 @@ static HRESULT APIENTRY capture_mrt_draw(HANDLE handle,D3DDDICB_RENDER *render)
 {
     const osvgpu_umd_device *device=handle;
     const struct osvgpu_wddm_mrt_draw *packet=device->command_buffer;
-    assert(render->CommandLength==sizeof(*packet) && render->NumAllocations==5);
-    assert(packet->draw.operation==OSVGPU_WDDM_COMMAND_MRT_DRAW && packet->target_count==2);
+    const BOOL indexed=packet->draw.operation==OSVGPU_WDDM_COMMAND_INDEXED_MRT_DRAW;
+    assert(packet->target_count==2);
+    if(indexed){
+        const struct osvgpu_wddm_indexed_mrt_draw *indexed_packet=device->command_buffer;
+        assert(render->CommandLength==sizeof(*indexed_packet) && render->NumAllocations==6);
+        assert(packet->draw.size==sizeof(*indexed_packet) && packet->draw.first==2 && packet->draw.count==3);
+        assert(indexed_packet->index.allocation==5 && indexed_packet->index.offset==4 &&
+            indexed_packet->index.format==DXGI_FORMAT_R16_UINT && indexed_packet->index.base_vertex==-3);
+        assert(device->allocation_list[5].hAllocation==111 && !device->allocation_list[5].WriteOperation);
+    }else{
+        assert(render->CommandLength==sizeof(*packet) && render->NumAllocations==5);
+        assert(packet->draw.operation==OSVGPU_WDDM_COMMAND_MRT_DRAW);
+    }
     assert(packet->additional_targets[0]==4 && packet->additional_blend[0].write_mask==15);
     assert(device->allocation_list[0].WriteOperation && device->allocation_list[4].WriteOperation);
     for(UINT i=1;i<4;i++)assert(!device->allocation_list[i].WriteOperation);
@@ -950,8 +961,14 @@ int main(void)
     device.render_target_count=2;device.render_targets[1]=&second_view;
     callbacks.pfnRenderCb=capture_mrt_draw;
     assert(osvgpu_build_draw(&device,3,2)==S_OK && submitted==9);
+    device.last_error=S_OK;
+    osvgpu_index_buffer(h,index_handle,DXGI_FORMAT_R16_UINT,4);
+    osvgpu_draw_indexed(h,3,2,-3);
+    assert(submitted==10 && device.last_error==S_OK);
     second.allocation=target.allocation;
-    assert(osvgpu_build_draw(&device,3,2)==DXGI_ERROR_UNSUPPORTED && submitted==9);
+    assert(osvgpu_build_draw(&device,3,2)==DXGI_ERROR_UNSUPPORTED && submitted==10);
+    assert(osvgpu_build_draw_internal(&device,3,2,TRUE,-3,1,0)==DXGI_ERROR_UNSUPPORTED &&
+        submitted==10);
     callbacks.pfnRenderCb=previous_render;
     device.render_target_count=1;device.render_targets[1]=NULL;
     /* Destroy bound state clears the retained pointer; foreign state is rejected. */

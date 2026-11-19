@@ -6021,12 +6021,14 @@ static BOOLEAN osvgpu_wddm_draw_write_access(const struct osvgpu_wddm_draw *draw
 
 /* Resolve every address through the OS-owned allocation list before encoding
  * an experimental resource-free draw into the scheduler DMA buffer. */
-static NTSTATUS osvgpu_wddm_render_draw(HANDLE context_handle, INOUT_PDXGKARG_RENDER args, BOOLEAN mrt)
+static NTSTATUS osvgpu_wddm_render_draw(HANDLE context_handle, INOUT_PDXGKARG_RENDER args, ULONG operation)
 {
     osvgpu_wddm_context *context = context_handle;
-    struct osvgpu_wddm_mrt_draw packet;
+    struct osvgpu_wddm_indexed_mrt_draw packet;
+    const BOOLEAN indexed_mrt = operation == OSVGPU_WDDM_COMMAND_INDEXED_MRT_DRAW;
+    const BOOLEAN mrt = operation != OSVGPU_WDDM_COMMAND_DRAW;
     struct osvgpu_wddm_draw command;
-    const SIZE_T packet_bytes = mrt ? sizeof(packet) : sizeof(command);
+    const SIZE_T packet_bytes = indexed_mrt ? sizeof(packet) : mrt ? sizeof(packet.mrt) : sizeof(command);
     struct osvgpu_draw_allocation views[OSVGPU_DRAW_MAX_ALLOCATIONS];
     uint32_t reason = 0;
     int result;
@@ -6050,13 +6052,18 @@ static NTSTATUS osvgpu_wddm_render_draw(HANDLE context_handle, INOUT_PDXGKARG_RE
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         return STATUS_INVALID_PARAMETER;
     }
-    command = packet.draw;
+    command = packet.mrt.draw;
+    if (command.operation != operation) return STATUS_INVALID_PARAMETER;
     if (mrt) {
-        if (packet.target_count < 2 || packet.target_count > OSVGPU_DRAW_COLOR_TARGETS ||
+        if (packet.mrt.target_count < 2 || packet.mrt.target_count > OSVGPU_DRAW_COLOR_TARGETS ||
             (command.flags & (OSVGPU_DRAW_DEPTH_ONLY | OSVGPU_DRAW_BATCHED_BACKING)))
             return STATUS_INVALID_PARAMETER;
         command.size = sizeof(command);
         command.operation = OSVGPU_WDDM_COMMAND_DRAW;
+        if (indexed_mrt) {
+            command.first = 0;
+            command.count = 1;
+        }
     }
     const BOOLEAN batched = (command.flags & OSVGPU_DRAW_BATCHED_BACKING) != 0;
     const UINT draw_allocations = args->AllocationListSize - (batched ? 1u : 0u);
@@ -6087,8 +6094,8 @@ static NTSTATUS osvgpu_wddm_render_draw(HANDLE context_handle, INOUT_PDXGKARG_RE
         return STATUS_INVALID_PARAMETER;
     }
     if (mrt) {
-        for (UINT slot = 1; slot < packet.target_count; ++slot) {
-            const UINT index = packet.additional_targets[slot - 1];
+        for (UINT slot = 1; slot < packet.mrt.target_count; ++slot) {
+            const UINT index = packet.mrt.additional_targets[slot - 1];
             if (index >= draw_allocations || !args->pAllocationList[index].WriteOperation) {
                 osvgpu_wddm_record_qword(L"WddmDrawValidationStatusTrace", (ULONG)OSVGPU_DRAW_INVALID);
                 osvgpu_wddm_record_qword(L"WddmDrawValidationReasonTrace", 10u);
@@ -6099,8 +6106,10 @@ static NTSTATUS osvgpu_wddm_render_draw(HANDLE context_handle, INOUT_PDXGKARG_RE
     push = ExAllocatePool2(POOL_FLAG_NON_PAGED,
         OSVGPU_C997_DRAW_MAX_DWORDS * sizeof(ULONG), OSVGPU_WDDM_CONTEXT_TAG);
     if (!push) return STATUS_INSUFFICIENT_RESOURCES;
-    result = mrt ?
-        osvgpu_encode_c997_mrt_draw(&packet, packet_bytes, views, draw_allocations,
+    result = indexed_mrt ?
+        osvgpu_encode_c997_indexed_mrt_draw(&packet, packet_bytes, views, draw_allocations,
+            push, OSVGPU_C997_DRAW_MAX_DWORDS, &words) : mrt ?
+        osvgpu_encode_c997_mrt_draw(&packet.mrt, packet_bytes, views, draw_allocations,
             push, OSVGPU_C997_DRAW_MAX_DWORDS, &words) :
         osvgpu_encode_c997_draw(&command, views, draw_allocations,
             push, OSVGPU_C997_DRAW_MAX_DWORDS, &words);
@@ -6377,9 +6386,9 @@ static NTSTATUS APIENTRY osvgpu_wddm_render_clear(
     if (header[3] == OSVGPU_WDDM_COMMAND_COPY_COLOR)
         return osvgpu_wddm_render_color_copy(context_handle, args);
     if (header[3] == OSVGPU_WDDM_COMMAND_DRAW ||
-        header[3] == OSVGPU_WDDM_COMMAND_MRT_DRAW)
-        return osvgpu_wddm_render_draw(context_handle, args,
-            header[3] == OSVGPU_WDDM_COMMAND_MRT_DRAW);
+        header[3] == OSVGPU_WDDM_COMMAND_MRT_DRAW ||
+        header[3] == OSVGPU_WDDM_COMMAND_INDEXED_MRT_DRAW)
+        return osvgpu_wddm_render_draw(context_handle, args, header[3]);
     return osvgpu_wddm_render_clear_only(context_handle, args);
 }
 

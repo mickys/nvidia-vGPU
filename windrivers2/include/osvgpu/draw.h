@@ -101,12 +101,22 @@ struct osvgpu_wddm_draw {
     uint32_t depth_bias, slope_scaled_depth_bias, depth_bias_clamp;
 };
 #define OSVGPU_WDDM_COMMAND_MRT_DRAW 13u
+#define OSVGPU_WDDM_COMMAND_INDEXED_MRT_DRAW 14u
 #define OSVGPU_DRAW_COLOR_TARGETS 8u
 struct osvgpu_wddm_mrt_draw {
     struct osvgpu_wddm_draw draw;
     uint32_t target_count;
     uint32_t additional_targets[OSVGPU_DRAW_COLOR_TARGETS-1];
     struct osvgpu_draw_blend additional_blend[OSVGPU_DRAW_COLOR_TARGETS-1];
+};
+struct osvgpu_draw_index {
+    uint32_t allocation, offset, format;
+    int32_t base_vertex;
+};
+/* The draw prefix describes the indexed range. The index buffer is read-only. */
+struct osvgpu_wddm_indexed_mrt_draw {
+    struct osvgpu_wddm_mrt_draw mrt;
+    struct osvgpu_draw_index index;
 };
 /* Shared by allocation-list construction and miniport access checks. */
 static inline int osvgpu_draw_writes_depth(const struct osvgpu_wddm_draw *draw)
@@ -156,6 +166,9 @@ int osvgpu_encode_c997_color_attachments(const struct osvgpu_draw_allocation *ta
 int osvgpu_encode_c997_mrt_draw(const struct osvgpu_wddm_mrt_draw *, size_t packet_bytes,
     const struct osvgpu_draw_allocation *, size_t allocation_count,
     uint32_t *push,size_t capacity,size_t *written);
+int osvgpu_encode_c997_indexed_mrt_draw(const struct osvgpu_wddm_indexed_mrt_draw *,
+    size_t packet_bytes, const struct osvgpu_draw_allocation *, size_t allocation_count,
+    uint32_t *push,size_t capacity,size_t *written);
 /* Wrap an already-validated KMD draw stream. Push and draw must be distinct. */
 int osvgpu_encode_c997_backed_draw(const osvgpu_twod_surface *linear,
     const osvgpu_twod_surface *tiled, uint32_t x, uint32_t y,
@@ -167,8 +180,12 @@ int osvgpu_encode_c997_draw(const struct osvgpu_wddm_draw *,
     uint32_t *push, size_t capacity, size_t *written);
 uint32_t osvgpu_vertex_format_bytes(uint32_t format);
 #if defined(__cplusplus)
+static_assert(sizeof(osvgpu_wddm_mrt_draw)==2208,"MRT draw packet ABI");
+static_assert(sizeof(osvgpu_wddm_indexed_mrt_draw)==2224,"indexed MRT draw packet ABI");
 static_assert(sizeof(osvgpu_wddm_draw)==1840,"draw packet ABI");
 #else
+_Static_assert(sizeof(struct osvgpu_wddm_mrt_draw)==2208,"MRT draw packet ABI");
+_Static_assert(sizeof(struct osvgpu_wddm_indexed_mrt_draw)==2224,"indexed MRT draw packet ABI");
 _Static_assert(sizeof(struct osvgpu_wddm_draw)==1840,"draw packet ABI");
 #endif
 #endif

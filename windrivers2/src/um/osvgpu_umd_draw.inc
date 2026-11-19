@@ -139,7 +139,7 @@ static HRESULT osvgpu_build_draw_internal(osvgpu_umd_device *device,UINT count,U
     if(!osvgpu_draw_profile(device)) return OSVGPU_DRAW_REJECTION();
     const BOOL depth_only=!device->render_target_count && device->depth_view;
     const BOOL mrt = device->render_target_count > 1;
-    if(mrt && (indexed || device->render_target_count > OSVGPU_DRAW_COLOR_TARGETS))
+    if(device->render_target_count > OSVGPU_DRAW_COLOR_TARGETS)
         return OSVGPU_DRAW_REJECTION();
     if(!depth_only && (!device->render_target_count || !device->render_targets[0]))
         return OSVGPU_DRAW_REJECTION();
@@ -326,12 +326,13 @@ static HRESULT osvgpu_build_draw_internal(osvgpu_umd_device *device,UINT count,U
     BOOL textured_active=FALSE;
     status=osvgpu_draw_textures(device,&textured.textures,resources,&references,target,target_mip,&textured_active);
     if(FAILED(status))return status;
-    struct osvgpu_wddm_mrt_draw mrt_packet={0};
+    struct osvgpu_wddm_indexed_mrt_draw indexed_mrt_packet={0};
+    struct osvgpu_wddm_mrt_draw *mrt_packet=&indexed_mrt_packet.mrt;
     if(mrt){
         if(textured_active || (command.depth_control && !target->desc.flags))
             return OSVGPU_DRAW_REJECTION();
-        mrt_packet.target_count=device->render_target_count;
-        for(UINT slot=1;slot<mrt_packet.target_count;slot++){
+        mrt_packet->target_count=device->render_target_count;
+        for(UINT slot=1;slot<mrt_packet->target_count;slot++){
             const osvgpu_umd_rtv *view=device->render_targets[slot];
             osvgpu_umd_resource *color=view ? view->resource : NULL;
             if(!color || !color->allocated || color->device!=device || view->mip ||
@@ -339,15 +340,15 @@ static HRESULT osvgpu_build_draw_internal(osvgpu_umd_device *device,UINT count,U
                 color->desc.width!=width || color->desc.height!=height ||
                 (color->desc.flags >> OSVGPU_UMD_RESOURCE_MIP_SHIFT)>1 ||
                 (command.depth_control && !color->desc.flags) ||
-                !osvgpu_blend_packet(device,slot,&mrt_packet.additional_blend[slot-1]))
+                !osvgpu_blend_packet(device,slot,&mrt_packet->additional_blend[slot-1]))
                 return OSVGPU_DRAW_REJECTION();
             const UINT next=references;
             const UINT ref=osvgpu_draw_reference(resources,&references,color);
             if(ref==OSVGPU_DRAW_UNBOUND || ref!=next)return OSVGPU_DRAW_REJECTION();
-            mrt_packet.additional_targets[slot-1]=ref;
+            mrt_packet->additional_targets[slot-1]=ref;
         }
     }
-    struct osvgpu_wddm_indexed_draw indexed_packet;
+    struct osvgpu_draw_index index={0};
     if(indexed){
         osvgpu_umd_resource *ib=device->index_buffer;
         UINT element=device->index_format==DXGI_FORMAT_R16_UINT?2u:
@@ -357,13 +358,11 @@ static HRESULT osvgpu_build_draw_internal(osvgpu_umd_device *device,UINT count,U
             device->index_offset%element ||
             (UINT64)device->index_offset+((UINT64)first+count)*element>ib->desc.width)
             return OSVGPU_DRAW_REJECTION();
-        indexed_packet.index_allocation=osvgpu_draw_reference(resources,&references,ib);
-        if(indexed_packet.index_allocation==OSVGPU_DRAW_UNBOUND)return OSVGPU_DRAW_REJECTION();
-        indexed_packet.index_offset=device->index_offset;indexed_packet.index_format=device->index_format;
-        indexed_packet.base_vertex=base_vertex;indexed_packet.draw=command;
-        indexed_packet.draw.size=sizeof(indexed_packet);
-        indexed_packet.draw.operation=OSVGPU_WDDM_COMMAND_INDEXED_DRAW;
-        indexed_packet.textures=textured.textures;
+        index.allocation=osvgpu_draw_reference(resources,&references,ib);
+        if(index.allocation==OSVGPU_DRAW_UNBOUND)return OSVGPU_DRAW_REJECTION();
+        index.offset=device->index_offset;
+        index.format=device->index_format;
+        index.base_vertex=base_vertex;
     }
     BOOL batch_backing = FALSE;
     D3D10_DDI_BOX backing_box;
@@ -394,12 +393,10 @@ static HRESULT osvgpu_build_draw_internal(osvgpu_umd_device *device,UINT count,U
         }
         resources[command.target] = backing;
         command.pitch = backing->desc.pitch;
-        if (indexed) {
-            indexed_packet.draw.pitch = command.pitch;
-            indexed_packet.draw.flags = command.flags;
-        }
     }
-    UINT packet_bytes=mrt?sizeof(mrt_packet):indexed?sizeof(indexed_packet):textured_active?sizeof(textured):sizeof(command);
+    UINT packet_bytes;
+    if(mrt)packet_bytes=indexed?sizeof(indexed_mrt_packet):sizeof(*mrt_packet);
+    else packet_bytes=indexed?sizeof(struct osvgpu_wddm_indexed_draw):textured_active?sizeof(textured):sizeof(command);
     if(!device->command_buffer || device->command_buffer_size<packet_bytes ||
         !device->allocation_list || device->allocation_list_size<references)return OSVGPU_DRAW_REJECTION();
     for(UINT i=0;i<references;i++){
@@ -414,14 +411,20 @@ static HRESULT osvgpu_build_draw_internal(osvgpu_umd_device *device,UINT count,U
              i+1==(command.depth_control & OSVGPU_DRAW_DEPTH_INDEX_MASK));
     }
     if(mrt){
-        for(UINT slot=1;slot<mrt_packet.target_count;slot++)
-            device->allocation_list[mrt_packet.additional_targets[slot-1]].WriteOperation=TRUE;
-        mrt_packet.draw=command;
-        mrt_packet.draw.size=sizeof(mrt_packet);
-        mrt_packet.draw.operation=OSVGPU_WDDM_COMMAND_MRT_DRAW;
-        memcpy(device->command_buffer,&mrt_packet,sizeof(mrt_packet));
-    }else if(indexed)memcpy(device->command_buffer,&indexed_packet,sizeof(indexed_packet));
-    else if(textured_active){
+        for(UINT slot=1;slot<mrt_packet->target_count;slot++)
+            device->allocation_list[mrt_packet->additional_targets[slot-1]].WriteOperation=TRUE;
+        mrt_packet->draw=command;
+        mrt_packet->draw.size=packet_bytes;
+        mrt_packet->draw.operation=indexed?OSVGPU_WDDM_COMMAND_INDEXED_MRT_DRAW:OSVGPU_WDDM_COMMAND_MRT_DRAW;
+        if(indexed)indexed_mrt_packet.index=index;
+        memcpy(device->command_buffer,&indexed_mrt_packet,packet_bytes);
+    }else if(indexed){
+        struct osvgpu_wddm_indexed_draw packet={command,textured.textures,
+            index.allocation,index.offset,index.format,index.base_vertex};
+        packet.draw.size=sizeof(packet);
+        packet.draw.operation=OSVGPU_WDDM_COMMAND_INDEXED_DRAW;
+        memcpy(device->command_buffer,&packet,sizeof(packet));
+    }else if(textured_active){
         textured.draw=command;textured.draw.size=sizeof(textured);
         textured.draw.operation=OSVGPU_WDDM_COMMAND_TEXTURED_DRAW;
         memcpy(device->command_buffer,&textured,sizeof(textured));

@@ -591,10 +591,30 @@ int osvgpu_encode_c997_blend_equation(unsigned target,
     return 0;
 }
 
+static int validate_index(const struct osvgpu_wddm_draw *draw,
+    const struct osvgpu_draw_index *index, const struct osvgpu_draw_allocation *alloc,
+    size_t count, uint32_t *reason)
+{
+    if(!alloc || !draw->count || index->allocation>=count || count>OSVGPU_DRAW_MAX_ALLOCATIONS)
+        return reject(reason,1,OSVGPU_DRAW_INVALID);
+    const struct osvgpu_draw_allocation *ib=&alloc[index->allocation];
+    const uint32_t element=index->format==57?2u:index->format==42?4u:0u;
+    if(!element || !buffer(ib) || index->offset%element ||
+       (uint64_t)index->offset+((uint64_t)draw->first+draw->count)*element>ib->width)
+        return reject(reason,12,OSVGPU_DRAW_INVALID);
+    return 0;
+}
+
+static struct osvgpu_draw_index legacy_index(const struct osvgpu_wddm_indexed_draw *packet)
+{
+    return (struct osvgpu_draw_index){packet->index_allocation,packet->index_offset,
+        packet->index_format,packet->base_vertex};
+}
+
 static int osvgpu_encode_c997_draw_internal(const struct osvgpu_wddm_draw *d,
     const struct osvgpu_draw_allocation *alloc,size_t allocation_count,
     uint32_t *push,size_t capacity,size_t *written,const uint32_t *pool_bind,
-    const struct osvgpu_wddm_indexed_draw *indexed,
+    const struct osvgpu_draw_index *indexed, uint32_t index_first, uint32_t index_count,
     const uint32_t *mrt_state,size_t mrt_words)
 {
     size_t n=0,part=0;uint32_t v[2];
@@ -709,7 +729,7 @@ static int osvgpu_encode_c997_draw_internal(const struct osvgpu_wddm_draw *d,
     v[0]=indexed?(uint32_t)indexed->base_vertex:0;v[1]=0;
     vertex_method(push,&n,0x1434,v,2); /* base vertex and instance */
     v[0]=indexed && (d->topology==3 || d->topology==5);
-    v[1]=indexed?(indexed->index_format==57?0xffffu:0xffffffffu):0;
+    v[1]=indexed?(indexed->format==57?0xffffu:0xffffffffu):0;
     vertex_method(push,&n,0x1644,v,2); /* reset restart on nonindexed/list draws */
     uint32_t raster[3]={
         (d->flags&(OSVGPU_DRAW_CULL_FRONT|OSVGPU_DRAW_CULL_BACK))?1u:0u,
@@ -751,16 +771,16 @@ static int osvgpu_encode_c997_draw_internal(const struct osvgpu_wddm_draw *d,
     v[0]=topology[d->topology]|(1u<<9);v[1]=d->instances;
     vertex_method(push,&n,0x0260,v,2); /* first primitive and instance, hardware iteration */
     if(indexed){
-        const struct osvgpu_draw_allocation *ib=&alloc[indexed->index_allocation];
-        uint64_t address=ib->gpu_va+indexed->index_offset;
-        uint64_t bytes=(uint64_t)ib->width-indexed->index_offset;
+        const struct osvgpu_draw_allocation *ib=&alloc[indexed->allocation];
+        uint64_t address=ib->gpu_va+indexed->offset;
+        uint64_t bytes=(uint64_t)ib->width-indexed->offset;
         v[0]=(uint32_t)(address>>32);v[1]=(uint32_t)address;
         vertex_method(push,&n,0x17c8,v,2);
         v[0]=(uint32_t)(bytes>>32);v[1]=(uint32_t)bytes;
         vertex_method(push,&n,0x0238,v,2);
-        v[0]=indexed->index_format==57?1u:2u;
+        v[0]=indexed->format==57?1u:2u;
         vertex_method(push,&n,0x17d8,v,1);
-        v[0]=indexed->draw.first;v[1]=indexed->draw.count;
+        v[0]=index_first;v[1]=index_count;
         vertex_method(push,&n,0x0268,v,2);
     }else{
         v[0]=d->first;v[1]=d->count;
@@ -772,20 +792,24 @@ static int osvgpu_encode_c997_draw_internal(const struct osvgpu_wddm_draw *d,
 int osvgpu_encode_c997_draw(const struct osvgpu_wddm_draw *d,
     const struct osvgpu_draw_allocation *a,size_t count,
     uint32_t *push,size_t capacity,size_t *written)
-{return osvgpu_encode_c997_draw_internal(d,a,count,push,capacity,written,NULL,NULL,NULL,0);}
+{return osvgpu_encode_c997_draw_internal(d,a,count,push,capacity,written,NULL,NULL,0,0,NULL,0);}
 
-int osvgpu_encode_c997_mrt_draw(const struct osvgpu_wddm_mrt_draw *packet,size_t bytes,
-    const struct osvgpu_draw_allocation *alloc,size_t allocation_count,
-    uint32_t *push,size_t capacity,size_t *written)
+static int encode_mrt_draw(const struct osvgpu_wddm_mrt_draw *packet,
+    const struct osvgpu_draw_index *index, const struct osvgpu_draw_allocation *alloc,
+    size_t allocation_count, uint32_t *push,size_t capacity,size_t *written)
 {
     if(written)*written=0;
-    if(!packet || bytes!=sizeof(*packet) || packet->draw.size!=sizeof(*packet) ||
-       packet->draw.operation!=OSVGPU_WDDM_COMMAND_MRT_DRAW ||
-       packet->target_count<2 || packet->target_count>OSVGPU_DRAW_COLOR_TARGETS ||
+    if(packet->target_count<2 || packet->target_count>OSVGPU_DRAW_COLOR_TARGETS ||
        (packet->draw.flags&(OSVGPU_DRAW_DEPTH_ONLY|OSVGPU_DRAW_BATCHED_BACKING)))
         return OSVGPU_DRAW_INVALID;
     struct osvgpu_wddm_draw base=packet->draw;
     base.size=sizeof(base);base.operation=OSVGPU_WDDM_COMMAND_DRAW;
+    if(index){
+        int status=validate_index(&packet->draw,index,alloc,allocation_count,NULL);
+        if(status)return status;
+        /* The hardware bounds vertex fetches using the validated stream sizes. */
+        base.first=0;base.count=1;
+    }
     int status=osvgpu_draw_validate(&base,alloc,allocation_count,NULL);
     if(status)return status;
     struct osvgpu_draw_allocation targets[OSVGPU_DRAW_COLOR_TARGETS];
@@ -837,7 +861,27 @@ int osvgpu_encode_c997_mrt_draw(const struct osvgpu_wddm_mrt_draw *packet,size_t
     /* The attachment block sets all masks and blend state just before draw. */
     base.blend=(struct osvgpu_draw_blend){0};
     return osvgpu_encode_c997_draw_internal(&base,alloc,allocation_count,
-        push,capacity,written,NULL,NULL,state,n);
+        push,capacity,written,NULL,index,packet->draw.first,packet->draw.count,state,n);
+}
+
+int osvgpu_encode_c997_mrt_draw(const struct osvgpu_wddm_mrt_draw *packet,size_t bytes,
+    const struct osvgpu_draw_allocation *alloc,size_t allocation_count,
+    uint32_t *push,size_t capacity,size_t *written)
+{
+    if(written)*written=0;
+    if(!packet || bytes!=sizeof(*packet) || packet->draw.size!=sizeof(*packet) ||
+       packet->draw.operation!=OSVGPU_WDDM_COMMAND_MRT_DRAW)return OSVGPU_DRAW_INVALID;
+    return encode_mrt_draw(packet,NULL,alloc,allocation_count,push,capacity,written);
+}
+
+int osvgpu_encode_c997_indexed_mrt_draw(const struct osvgpu_wddm_indexed_mrt_draw *packet,
+    size_t bytes,const struct osvgpu_draw_allocation *alloc,size_t allocation_count,
+    uint32_t *push,size_t capacity,size_t *written)
+{
+    if(written)*written=0;
+    if(!packet || bytes!=sizeof(*packet) || packet->mrt.draw.size!=sizeof(*packet) ||
+       packet->mrt.draw.operation!=OSVGPU_WDDM_COMMAND_INDEXED_MRT_DRAW)return OSVGPU_DRAW_INVALID;
+    return encode_mrt_draw(&packet->mrt,&packet->index,alloc,allocation_count,push,capacity,written);
 }
 
 int osvgpu_encode_c997_textured_draw(const struct osvgpu_wddm_draw *d,
@@ -848,7 +892,7 @@ int osvgpu_encode_c997_textured_draw(const struct osvgpu_wddm_draw *d,
     if(written)*written=0;
     if(!d || osvgpu_textures_validate(t,a,count,d->target) ||
        osvgpu_texture_pool_bind(pool_va,bind,14))return OSVGPU_DRAW_INVALID;
-    return osvgpu_encode_c997_draw_internal(d,a,count,push,capacity,written,bind,NULL,NULL,0);
+    return osvgpu_encode_c997_draw_internal(d,a,count,push,capacity,written,bind,NULL,0,0,NULL,0);
 }
 
 int osvgpu_textured_draw_validate(const struct osvgpu_wddm_textured_draw *packet,
@@ -883,7 +927,7 @@ int osvgpu_textured_draw_prepare(const struct osvgpu_wddm_textured_draw *packet,
     if(osvgpu_texture_pool_bind(pool_va,bind,14))return reject(reason,11,OSVGPU_DRAW_INVALID);
     struct osvgpu_wddm_draw base=packet->draw;
     base.size=sizeof(base);base.operation=OSVGPU_WDDM_COMMAND_DRAW;
-    status=osvgpu_encode_c997_draw_internal(&base,a,count,push,capacity,written,bind,NULL,NULL,0);
+    status=osvgpu_encode_c997_draw_internal(&base,a,count,push,capacity,written,bind,NULL,0,0,NULL,0);
     if(status)return status;
     /* All pool constraints were checked above; immutable inputs guarantee this succeeds. */
     return osvgpu_texture_pools_build(&packet->textures,a,count,base.target,pools);
@@ -894,21 +938,18 @@ int osvgpu_indexed_draw_validate(const struct osvgpu_wddm_indexed_draw *packet,
     size_t bytes,const struct osvgpu_draw_allocation *a,size_t count,uint32_t *reason)
 {
     if(reason)*reason=0;
-    if(!packet || !a || bytes!=sizeof(*packet) || packet->draw.size!=sizeof(*packet) ||
-       packet->draw.operation!=OSVGPU_WDDM_COMMAND_INDEXED_DRAW || !packet->draw.count ||
-       packet->index_allocation>=count || count>OSVGPU_DRAW_MAX_ALLOCATIONS)
+    if(!packet || bytes!=sizeof(*packet) || packet->draw.size!=sizeof(*packet) ||
+       packet->draw.operation!=OSVGPU_WDDM_COMMAND_INDEXED_DRAW)
         return reject(reason,1,OSVGPU_DRAW_INVALID);
-    const struct osvgpu_draw_allocation *ib=&a[packet->index_allocation];
-    uint32_t element=packet->index_format==57?2u:packet->index_format==42?4u:0u;
-    if(!element || !buffer(ib) || packet->index_offset%element ||
-       (uint64_t)packet->index_offset+((uint64_t)packet->draw.first+packet->draw.count)*element>ib->width)
-        return reject(reason,12,OSVGPU_DRAW_INVALID);
+    const struct osvgpu_draw_index index=legacy_index(packet);
+    int status=validate_index(&packet->draw,&index,a,count,reason);
+    if(status)return status;
     struct osvgpu_wddm_draw base=packet->draw;
     base.size=sizeof(base);base.operation=OSVGPU_WDDM_COMMAND_DRAW;
     /* Index values are GPU data, not a CPU-trusted maximum. Validate fetch
      * layout at index0 and retain each stream's hardware byte-size bound. */
     base.first=0;base.count=1;
-    int status=osvgpu_draw_validate(&base,a,count,reason);
+    status=osvgpu_draw_validate(&base,a,count,reason);
     if(status)return status;
     if(osvgpu_textures_validate(&packet->textures,a,count,base.target))
         return reject(reason,11,OSVGPU_DRAW_INVALID);
@@ -928,7 +969,9 @@ int osvgpu_indexed_draw_prepare(const struct osvgpu_wddm_indexed_draw *packet,
     if(osvgpu_texture_pool_bind(pool_va,bind,14))return reject(reason,11,OSVGPU_DRAW_INVALID);
     struct osvgpu_wddm_draw base=packet->draw;
     base.size=sizeof(base);base.operation=OSVGPU_WDDM_COMMAND_DRAW;base.first=0;base.count=1;
-    status=osvgpu_encode_c997_draw_internal(&base,a,count,push,capacity,written,bind,packet,NULL,0);
+    const struct osvgpu_draw_index index=legacy_index(packet);
+    status=osvgpu_encode_c997_draw_internal(&base,a,count,push,capacity,written,bind,&index,
+        packet->draw.first,packet->draw.count,NULL,0);
     if(status)return status;
     return osvgpu_texture_pools_build(&packet->textures,a,count,base.target,pools);
 }

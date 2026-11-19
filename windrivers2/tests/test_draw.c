@@ -255,6 +255,52 @@ static void test_mrt_draw(void)
     alloc[4].gpu_va=alloc[1].gpu_va;
     assert(osvgpu_encode_c997_mrt_draw(&packet,sizeof(packet),alloc,5,
         push,OSVGPU_C997_DRAW_MAX_DWORDS,&words)==OSVGPU_DRAW_INVALID && !words);
+    alloc[4].gpu_va=0x500000;
+    struct osvgpu_wddm_indexed_mrt_draw indexed={packet,{3,4,57,-3}};
+    indexed.mrt.draw.size=sizeof(indexed);
+    indexed.mrt.draw.operation=OSVGPU_WDDM_COMMAND_INDEXED_MRT_DRAW;
+    /* The first index is valid in the IB but would overflow a direct vertex fetch. */
+    indexed.mrt.draw.first=100;
+    indexed.mrt.draw.count=3;
+    for(unsigned format=0;format<2;format++){
+        indexed.index.format=format?42:57;
+        indexed.index.base_vertex=format?4:-3;
+        assert(!osvgpu_encode_c997_indexed_mrt_draw(&indexed,sizeof(indexed),alloc,5,
+            push,OSVGPU_C997_DRAW_MAX_DWORDS,&words));
+        unsigned seen=0;
+        for(size_t pos=0;pos<words;){
+            const uint32_t head=push[pos++];
+            if(head>>29==4)continue;
+            const unsigned method=(head&0x1fff)*4,count=(head>>16)&0x1fff;
+            assert(pos+count<=words && method!=0x0270);
+            if(method==0x121c && push[pos]==0x82)seen|=1;
+            if(method==0x1e20 && count==7)seen|=2;
+            if(method==0x1434){
+                assert(count==2 && push[pos]==(uint32_t)indexed.index.base_vertex);
+                seen|=4;
+            }
+            if(method==0x17c8){assert(count==2 && push[pos+1]==0x400004);seen|=8;}
+            if(method==0x17d8){assert(count==1 && push[pos]==format+1);seen|=16;}
+            if(method==0x0268){
+                assert(count==2 && push[pos]==100 && push[pos+1]==3 && seen==31);
+                seen|=32;
+            }
+            pos+=count;
+        }
+        assert(seen==63);
+    }
+    assert(osvgpu_encode_c997_indexed_mrt_draw(&indexed,sizeof(indexed)-1,alloc,5,
+        push,OSVGPU_C997_DRAW_MAX_DWORDS,&words)==OSVGPU_DRAW_INVALID && !words);
+    indexed.index.offset=2;
+    assert(osvgpu_encode_c997_indexed_mrt_draw(&indexed,sizeof(indexed),alloc,5,
+        push,OSVGPU_C997_DRAW_MAX_DWORDS,&words)==OSVGPU_DRAW_INVALID && !words);
+    indexed.index.offset=104;
+    assert(osvgpu_encode_c997_indexed_mrt_draw(&indexed,sizeof(indexed),alloc,5,
+        push,OSVGPU_C997_DRAW_MAX_DWORDS,&words)==OSVGPU_DRAW_INVALID && !words);
+    indexed.index.offset=4;
+    alloc[4].gpu_va=alloc[3].gpu_va;
+    assert(osvgpu_encode_c997_indexed_mrt_draw(&indexed,sizeof(indexed),alloc,5,
+        push,OSVGPU_C997_DRAW_MAX_DWORDS,&words)==OSVGPU_DRAW_INVALID && !words);
 }
 
 int main(void)
