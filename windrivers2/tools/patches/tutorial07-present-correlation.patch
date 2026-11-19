@@ -1,0 +1,13 @@
+--- a/visible.h
++++ b/visible.h
+@@ -51 +51,9 @@
+-    hr = Trace("Present(1,0)", g_pSwapChain->Present(1, 0));
++    const DWORD pid = GetCurrentProcessId();
++    const DWORD tid = GetCurrentThreadId();
++    LARGE_INTEGER begin{}, end{};
++    const BOOL beginOk = QueryPerformanceCounter(&begin);
++    const HRESULT presentStatus = g_pSwapChain->Present(1, 0);
++    const BOOL endOk = QueryPerformanceCounter(&end);
++    printf("Tutorial07 Present phase=%u pid=%lu tid=%lu qpc=%lld,%lld valid=%d\n",
++           phase, pid, tid, begin.QuadPart, end.QuadPart, beginOk && endOk);
++    hr = Trace("Present(1,0)", presentStatus);
