@@ -281,6 +281,13 @@ $(BUILD)/osvgpu-d3d11-present-srgb-test.exe: src/um/osvgpu_d3d11_present_srgb_te
 	$(WINCXX) -std=c++17 -Wall -Wextra -Werror -fno-exceptions -fno-rtti \
 	  -static -o $@ $< -ld3d11 -ldxgi -ldcomp -ldwmapi -lgdi32
 
+# ANGLE_INCLUDE points at an ANGLE-compatible EGL/GLES include root.
+$(BUILD)/osvgpu-angle-window-test.exe: src/um/osvgpu_angle_window_test.cpp
+	test -n "$(ANGLE_INCLUDE)"
+	mkdir -p $(BUILD)
+	$(WINCXX) -std=c++17 -Wall -Wextra -Werror -Wno-cast-function-type \
+	  -I"$(ANGLE_INCLUDE)" -static -o $@ $< -ldwmapi -lgdi32
+
 $(BUILD)/osvgpu-d3d11-fp16-test.exe: src/um/osvgpu_d3d11_fp16_test.cpp src/um/osvgpu_test_adapter.hpp
 	mkdir -p $(BUILD)
 	$(WINCXX) -std=c++17 -Wall -Wextra -Werror -fno-exceptions -fno-rtti \
