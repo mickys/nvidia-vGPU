@@ -58,7 +58,25 @@ static bool verify_pixels(const char *role, ID3D11Device *device, ID3D11DeviceCo
     return matches == total;
 }
 
-static bool run(bool warp)
+static bool finish_with_event(ID3D11DeviceContext *context, ID3D11Query *query)
+{
+    printf("Producer End(event)\n");
+    context->End(query);
+    context->Flush();
+    const ULONGLONG deadline = GetTickCount64() + 5000;
+    do {
+        BOOL complete = FALSE;
+        const HRESULT status = context->GetData(query, &complete, sizeof(complete),
+            D3D11_ASYNC_GETDATA_DONOTFLUSH);
+        if (status != S_FALSE)
+            return check("GetData(event)", status) && complete;
+        Sleep(1);
+    } while (GetTickCount64() < deadline);
+    fprintf(stderr, "Producer event query timed out\n");
+    return false;
+}
+
+static bool run(bool warp, bool use_event)
 {
     ComPtr<IDXGIFactory4> factory;
     CHECK(CreateDXGIFactory1(IID_PPV_ARGS(&factory)));
@@ -119,11 +137,22 @@ static bool run(bool warp)
     CHECK(producer->CreateRenderTargetView(source.Get(), nullptr, &target));
     constexpr FLOAT rgba[] = {expected[2] / 255.f, expected[1] / 255.f,
         expected[0] / 255.f, expected[3] / 255.f};
+    ComPtr<ID3D11Query> query;
+    if (use_event) {
+        const D3D11_QUERY_DESC query_desc = {D3D11_QUERY_EVENT, 0};
+        CHECK(producer->CreateQuery(&query_desc, &query));
+        constexpr FLOAT first_clear[] = {1, 0, 0, 1};
+        producer_context->ClearRenderTargetView(target.Get(), first_clear);
+        if (!finish_with_event(producer_context.Get(), query.Get()))
+            return false;
+    }
     printf("Producer ClearRenderTargetView\n");
     producer_context->ClearRenderTargetView(target.Get(), rgba);
-    // Copy and map on the producer before handing the resource to the consumer.
-    // Flush submits the shared texture update as required by OpenSharedResource.
-    if (!verify_pixels("Producer", producer.Get(), producer_context.Get(), source.Get(), desc))
+    // Keep the producer's blocking map out of the event-based handoff.
+    const bool producer_ready = use_event ?
+        finish_with_event(producer_context.Get(), query.Get()) :
+        verify_pixels("Producer", producer.Get(), producer_context.Get(), source.Get(), desc);
+    if (!producer_ready)
         return false;
 
     ComPtr<ID3D11Texture2D> opened;
@@ -144,10 +173,11 @@ static bool run(bool warp)
 int main(int argc, char **argv)
 {
     setvbuf(stdout, nullptr, _IONBF, 0);
-    if (argc != 2 || (strcmp(argv[1], "hardware") && strcmp(argv[1], "warp"))) {
-        fprintf(stderr, "Usage: %s <hardware|warp>\n", argv[0]);
+    if (argc < 2 || argc > 3 || (strcmp(argv[1], "hardware") && strcmp(argv[1], "warp")) ||
+        (argc == 3 && strcmp(argv[2], "event"))) {
+        fprintf(stderr, "Usage: %s <hardware|warp> [event]\n", argv[0]);
         return 2;
     }
     printf("Backend=%s\n", argv[1]);
-    return run(!strcmp(argv[1], "warp")) ? 0 : 1;
+    return run(!strcmp(argv[1], "warp"), argc == 3) ? 0 : 1;
 }
