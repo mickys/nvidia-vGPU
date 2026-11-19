@@ -412,6 +412,16 @@ The independent green-only write mask preserved the blue clear on
 the second attachment. The WARP control passed the same checks.
 This fixture covers non-indexed, untextured MRT.
 
+The textured MRT candidate at `82b441b` adds both direct and indexed
+draws and passed its WARP control. Its hardware check remains separate.
+When integrating it, keep the sRGB flag in the attachment references
+passed to the encoder. Mask the flag when extracting allocation indices
+for write-access and texture alias, range, and bounds checks. The
+candidate predates that attachment encoding and uses the packed
+references as plain indices. In addition to the UNORM hardware fixture,
+the merged CPU regression needs a sampled texture and an sRGB second
+target, plus rejection when the sampled allocation aliases that target.
+
 ## .318 inline shader helper calls before NAK
 
 The .317 compiler's NIR dump shows a call from the pixel entrypoint
