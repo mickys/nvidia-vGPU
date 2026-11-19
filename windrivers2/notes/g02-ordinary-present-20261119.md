@@ -64,3 +64,70 @@ There is no supported driver change from these observations.
   the same boot, active console, vGPU version `2026.11.18.325` at Code 0,
   the 1280×800 VGA desktop, and the same child disk and ISO. The VNC endpoint
   answered with RFB 3.8. The existing `rollback/` bundle remains available.
+
+## G02 native secondary follow-up
+
+The running G02 diagnostic instance was `windrivers-w11-02-current-diag`
+(UUID `b176ece4-ad80-4d0b-89ca-a30e72058c39`). Its live disk and ISO matched
+`twoframe/final-blocks.log`. The unsuffixed domain was powered off on a
+different disk. G01 was compared using the saved controller logs.
+
+From the interactive console, `QueryDisplayConfig(QDC_ALL_PATHS)` returned an
+inactive, available path whose source and target both used OSVGPU adapter LUID
+`00000000:000069ee`. The helper captured the exact active VGA paths and modes
+for rollback, then validated both the saved and extended configurations with
+`SetDisplayConfig(SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_VALIDATE)`. It applied
+the extension without saving to the Windows display database. Both validations
+and the apply returned 0.
+
+| Display | CCD source LUID | Desktop rectangle | Primary |
+| --- | --- | --- | --- |
+| VGA `DISPLAY1` | `00000000:0000683e` | (0,0)–(1280,800) | Yes |
+| OSVGPU `DISPLAY2` | `00000000:000069ee` | (1280,0)–(2080,600) | No |
+
+CCD named the OSVGPU monitor `OSVGPU 800x6` at 60 Hz. DXGI enumerated
+`DISPLAY2` as attached on the OSVGPU adapter with the same LUID and rectangle.
+That output geometry matches the saved G01 run, which logged 120 correct
+visible frames with zero late. Its vGPU LUID was `00000000:000072d9`.
+
+The first extension applied after the harness's 12-second wait had expired.
+After rollback, a fresh console query confirmed one VGA path. On the next
+extension, the stock `7200a52` probe ran with
+`--require-attached-output --depth-gpu-readback` for 15 seconds. It reported
+the selected OSVGPU LUID and a successful `GetDesc` on its output before
+timing out partway through the output description. It recorded no frame
+samples. The rollback returned 0 and the console again enumerated VGA alone.
+
+A staging path quoting error caused one repeat to launch the stock 15-second
+probe again. The corrected run verified the uploaded binary and script hashes,
+then ran the same strict command with a 60-second deadline. Its scratch build
+changed only stdout buffering and added flushes at diagnostic checkpoints.
+The strict probe exited 0 with the window at (1296,16) and the sample at
+(1456,136), matching the G01 probe's coordinates.
+
+| Frame | Staging back-buffer RGBA | Present HRESULT | Visible GDI COLORREF |
+| --- | --- | --- | --- |
+| 0 | `ff,00,00,ff` | `0x00000000` | `0x000000ff`, expected red |
+| 1 | `00,ff,00,ff` | `0x00000000` | `0x0000ff00`, expected green |
+
+The independent D3D11 workload selected the same vGPU and verified its window
+was on `DISPLAY2`. A windowed BGRA discard swap chain created successfully
+(feature level `0xa100`) and frame 0 returned `S_OK` from `Present(1,0)`.
+The desktop sample was `0x00a84501` rather than the requested red before the
+22-second deadline terminated the process. A buffered retry was terminated by
+its 28-second scheduled-task limit (result `0x00041306`). The final log
+recorded `S_OK` from frame 0 and a GDI sample of `CLR_INVALID`
+(`0xffffffff`) at (1478,181).
+The D3D11 visible-rendering prerequisite remains open. These observations
+support a documentation update only.
+
+Evidence is under the existing G02 `games-lane/native-secondary-428f/` on
+edi. `long-final.log` contains the verified topology, strict probe, D3D11
+attempt, and rollback. `ordinary-retry.log` records the retry's task result.
+The archived sources and hashes identify the scratch variants.
+
+The final rollback returned 0 and CCD showed one VGA path. The console and
+DWM stayed on the same boot, OSVGPU driver `2026.11.18.325` remained at Code 0,
+and the VGA health window reached the expected lime pixel `FF00FF00` after
+its first red sample caught a different pixel. The QEMU VGA screenshot,
+disk and ISO paths, and RFB 3.8 greeting are in the final host evidence.
