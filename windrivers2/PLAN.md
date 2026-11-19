@@ -13755,3 +13755,16 @@ scheduler's allocation indices, offsets and capacity on the native path.
 The current evidence has no per-request attribution connecting the
 missing entries to either the large-window discard failure or gray flip.
 [Microsoft Present callback contract](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/d3dkmddi/nc-d3dkmddi-dxgkddi_present)
+
+Candidate .347 (`598849f`) emits a source and destination patch entry
+for each blit rectangle and a destination entry for each fill rectangle.
+The portable fixture verifies the encoded address-pair offsets. The
+candidate reports progress through `MultipassOffset` when the Present
+callback needs a new DMA buffer. Its patch records request a split
+offset of zero. These are different mechanisms: the SubmitCommand path
+still requires a whole encoded buffer and rejects a nonzero submission
+start offset. Native qualification therefore needs to confirm that
+VidSch submits the emitted buffers intact. A later source change
+(`45895ad`) assigns separate allocation slots and is absent from the
+staged .347 image. Capture actual patch and submit ranges before
+considering support for partial submissions.
