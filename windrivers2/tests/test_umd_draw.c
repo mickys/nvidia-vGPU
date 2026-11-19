@@ -584,6 +584,42 @@ static HRESULT APIENTRY capture_mrt_draw(HANDLE handle,D3DDDICB_RENDER *render)
     return S_OK;
 }
 
+static void test_open_color_resource(void)
+{
+    osvgpu_umd_device device = {.magic = OSVGPU_UMD_DEVICE_HANDLE_MAGIC};
+    D3D10DDI_HDEVICE handle = {&device};
+    osvgpu_umd_resource opened = {0};
+    osvgpu_umd_resource_desc desc = {
+        .magic = OSVGPU_UMD_RESOURCE_MAGIC,
+        .version = OSVGPU_UMD_RESOURCE_VERSION,
+        .size = sizeof(desc),
+        .width = 32, .height = 16, .pitch = 128,
+        .format = DXGI_FORMAT_B8G8R8A8_UNORM,
+        .allocation_bytes = 4096,
+        .user_address = 0x10000,
+        .gpu_virtual_address = 0x20000,
+    };
+    D3DDDI_OPENALLOCATIONINFO allocation = {
+        .hAllocation = 41,
+        .pPrivateDriverData = &desc,
+        .PrivateDriverDataSize = sizeof(desc),
+    };
+    const D3D10DDIARG_OPENRESOURCE args = {
+        .NumAllocations = 1,
+        .pOpenAllocationInfo = &allocation,
+        .hKMResource = {42},
+    };
+    osvgpu_open_resource(handle, &args, (D3D10DDI_HRESOURCE){&opened},
+        (D3D10DDI_HRTRESOURCE){(HANDLE)43});
+    assert(opened.allocated && opened.device == &device);
+    assert(opened.allocation == 41 && opened.kernel_resource == 42);
+    assert(opened.desc.width == 32 && opened.desc.height == 16 && opened.desc.pitch == 128);
+    assert(opened.format == DXGI_FORMAT_B8G8R8A8_UNORM);
+    assert(opened.desc.gpu_virtual_address == desc.gpu_virtual_address);
+    assert(!opened.desc.user_address && !opened.pixels);
+    assert(device.last_error == S_OK);
+}
+
 int main(void)
 {
 #if OSVGPU_EXPERIMENTAL_D3D10_1
@@ -593,6 +629,7 @@ int main(void)
     assert(osvgpu_viewport_pixel_edge(19.5,64)==19);
     assert(osvgpu_viewport_pixel_edge(19.75,64)==20);
     assert(osvgpu_viewport_pixel_edge(80.0,64)==64);
+    test_open_color_resource();
     test_resource_copies();
     test_mip_resource_creation();
     test_tiled_color_creation();
