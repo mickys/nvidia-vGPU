@@ -446,6 +446,7 @@ static BOOL check_point_or_line(GLenum primitive)
 {
     GLubyte pixels[height][width][4];
     unsigned green = 0;
+    BOOL center_green = FALSE;
     glClearColor(0, 0, 0, 1);
     glClear(GL_COLOR_BUFFER_BIT);
     glBegin(primitive);
@@ -460,11 +461,20 @@ static BOOL check_point_or_line(GLenum primitive)
     if (glGetError() != GL_NO_ERROR)
         return FALSE;
     for (unsigned y = 0; y < height; ++y)
-        for (unsigned x = 0; x < width; ++x)
-            green += pixels[y][x][0] == 0 && pixels[y][x][1] == 255 && pixels[y][x][2] == 0;
-    const BOOL passed = primitive == GL_POINTS ? green == 1 : green >= width / 4;
+        for (unsigned x = 0; x < width; ++x) {
+            if (pixels[y][x][0] != 0 || pixels[y][x][1] != 255 || pixels[y][x][2] != 0)
+                continue;
+            ++green;
+            if (x >= width / 2 - 2 && x <= width / 2 + 1 &&
+                y >= height / 2 - 2 && y <= height / 2 + 1)
+                center_green = TRUE;
+        }
+    // Only the line loop closes across the middle of the framebuffer.
+    const BOOL passed = (primitive == GL_POINTS ? green == 1 : green >= width / 4) &&
+        center_green == (primitive == GL_LINE_LOOP);
     if (!passed)
-        fprintf(stderr, "Primitive %#x produced %u green pixels\n", primitive, green);
+        fprintf(stderr, "Primitive %#x produced %u green pixels, center covered=%u\n",
+                primitive, green, center_green);
     return passed;
 }
 
