@@ -570,7 +570,7 @@ static HRESULT APIENTRY capture_mrt_draw(HANDLE handle,D3DDDICB_RENDER *render)
         const struct osvgpu_draw_index *index=&textured->draw.index;
         assert(render->CommandLength==sizeof(*textured) && packet->draw.size==sizeof(*textured));
         assert(textured->textures.srv_mask[1][0]==8 && textured->textures.sampler_mask[1]==32);
-        assert(textured->textures.allocations[1][3]==4 && packet->additional_targets[0]==5);
+        assert(textured->textures.allocations[1][3]==4 && packet->additional_targets[0]==(5u | OSVGPU_DRAW_TARGET_SRGB));
         assert(device->allocation_list[4].hAllocation==110 && !device->allocation_list[4].WriteOperation);
         assert(device->allocation_list[0].WriteOperation && device->allocation_list[5].WriteOperation);
         if(index->format){
