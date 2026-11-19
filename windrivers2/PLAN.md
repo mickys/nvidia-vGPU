@@ -34,6 +34,16 @@ visible flip failure. G01 remained on the verified .336 baseline at
 Code 0. Evidence is in the G01 qualification worktree under
 `out/g01-336-native/`.
 
+The signed .347 Present patch-list candidate (`598849f`) reproduced
+the same visible distinction. Ordinary and readback discard matched
+36,864/36,864 desktop pixels per frame. Flip sequential and flip
+discard matched 0/36,864 in both modes. All twelve Presents returned
+`S_OK`, and the six pre-Present back buffers matched every pixel.
+The experiment rules out the .347 patch-list changes alone as a
+correction for this gray-flip case. This result precedes .348's distinct
+patch slots and standard-surface pitch alignment. Evidence is in the
+G01 .347 qualification worktree under `out/g01-347/`.
+
 ### G02 Direct3D 11 application evidence
 
 The instrumented Tutorial07 run on .344 reached FL10.1 device creation,
