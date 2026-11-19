@@ -2829,7 +2829,6 @@ static NTSTATUS APIENTRY osvgpu_wddm_query_adapter_info(
         info->size = sizeof(*info);
         info->device_id = OSVGPU_PCI_DEVICE_W11_04;
         info->features = OSVGPU_UMD_FEATURE_COPY_PAGE |
-                         OSVGPU_UMD_FEATURE_DISPLAY_ONLY |
                          OSVGPU_UMD_FEATURE_GRAPHICS_CLEAR;
         osvgpu_wddm_record_qai(qai_sequence, L"Status", STATUS_SUCCESS);
         return STATUS_SUCCESS;
@@ -3289,6 +3288,7 @@ static NTSTATUS APIENTRY osvgpu_wddm_query_adapter_info(
     caps->MemoryManagementCaps.GpuMmuSupported = FALSE;
     /* MMIO flip-on-VSync requires Present to accept a null DMA buffer. */
     caps->FlipCaps.FlipOnVSyncMmIo = FALSE;
+    caps->PresentationCaps.AlignmentShift = OSVGPU_TWOD_PITCH_SHIFT;
     caps->PresentationCaps.SupportSoftwareDeviceBitmaps = TRUE;
     /* Preemption drains bounded DMA buffers; mid-buffer preemption and
      * per-engine recovery are not supported. */

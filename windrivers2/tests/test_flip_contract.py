@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: MIT
-"""Replay the miniport Present entry guards without loading a Windows driver."""
+"""Check miniport presentation declarations and replay Present entry guards."""
 
 import argparse
 import os
@@ -13,6 +13,9 @@ import tempfile
 
 def fixture(source):
     caps = re.search(r"caps->FlipCaps\.FlipOnVSyncMmIo = (\w+);", source)[1]
+    features = re.search(r"info->features = ([^;]+);", source)[1]
+    alignment = re.search(r"caps->PresentationCaps\.AlignmentShift = (\w+);", source)
+    alignment_shift = alignment[1] if alignment else "0"
     present = source.split("static NTSTATUS APIENTRY osvgpu_wddm_present(", 1)[1]
     start = present.index("NTSTATUS status =")
     end = present.index("source = args->pAllocationList", start)
@@ -21,6 +24,8 @@ def fixture(source):
     guards = present[start:end]
     return r"""
 #include <stdio.h>
+#include "osvgpu/umd_protocol.h"
+#include "osvgpu/wire.h"
 #define TRUE 1
 #define FALSE 0
 #define STATUS_INVALID_PARAMETER 0xc000000du
@@ -94,6 +99,13 @@ int main(void)
                         dma_flip != STATUS_NOT_SUPPORTED ||
                         redirected_flip != STATUS_NOT_SUPPORTED))
         return 4;
+    const unsigned features = """ + features + r""";
+    const unsigned pitch_shift = """ + alignment_shift + r""";
+    printf("private features=%#x blit pitch shift=%u (encoder alignment=%u bytes)\n",
+           features, pitch_shift, OSVGPU_TWOD_PITCH_ALIGNMENT);
+    if (features != (OSVGPU_UMD_FEATURE_COPY_PAGE | OSVGPU_UMD_FEATURE_GRAPHICS_CLEAR) ||
+        pitch_shift >= 16 || (1u << pitch_shift) != OSVGPU_TWOD_PITCH_ALIGNMENT)
+        return 5;
     return 0;
 }
 """
@@ -110,7 +122,8 @@ def main():
         test = Path(directory) / "present"
         subprocess.run(
             [*shlex.split(os.environ.get("CC", "cc")), "-std=c11", "-Wall",
-             "-Wextra", "-Werror", "-x", "c", "-o", test, "-"],
+             "-Wextra", "-Werror", "-I", Path(__file__).resolve().parents[1] / "include",
+             "-x", "c", "-o", test, "-"],
             input=fixture(args.source.read_text()), text=True, check=True,
         )
         status = subprocess.run([test]).returncode
