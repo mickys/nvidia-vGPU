@@ -360,23 +360,30 @@ void APIENTRY get_state(GLenum name, Scalar *values)
         set_error(GL_INVALID_VALUE);
         return;
     }
+    const auto store = [values](unsigned index, auto value) {
+        if constexpr (std::is_same_v<Scalar, GLboolean>)
+            values[index] = value != 0 ? GL_TRUE : GL_FALSE;
+        else
+            values[index] = static_cast<Scalar>(value);
+    };
     switch (name) {
     case GL_VIEWPORT:
-        values[0] = current->viewport_x;
-        values[1] = current->viewport_y;
-        values[2] = current->viewport_set ? current->viewport_width : static_cast<GLint>(current->width);
-        values[3] = current->viewport_set ? current->viewport_height : static_cast<GLint>(current->height);
+        store(0, current->viewport_x);
+        store(1, current->viewport_y);
+        store(2, current->viewport_set ? current->viewport_width : static_cast<GLint>(current->width));
+        store(3, current->viewport_set ? current->viewport_height : static_cast<GLint>(current->height));
         break;
     case GL_MAX_VIEWPORT_DIMS:
-        values[0] = values[1] = max_viewport;
+        store(0, max_viewport);
+        store(1, max_viewport);
         break;
     case GL_MODELVIEW_MATRIX:
     case GL_PROJECTION_MATRIX: {
-        if constexpr (std::is_floating_point_v<Scalar>) {
+        if constexpr (!std::is_same_v<Scalar, GLint>) {
             const Matrix &matrix = name == GL_MODELVIEW_MATRIX ?
                 current->modelview.top : current->projection.top;
             for (unsigned i = 0; i < 16; ++i)
-                values[i] = matrix.values[i];
+                store(i, matrix.values[i]);
         } else {
             set_error(GL_INVALID_ENUM);
         }
@@ -384,55 +391,55 @@ void APIENTRY get_state(GLenum name, Scalar *values)
     }
     case GL_CURRENT_COLOR:
     case GL_COLOR_CLEAR_VALUE: {
-        if constexpr (std::is_floating_point_v<Scalar>) {
+        if constexpr (!std::is_same_v<Scalar, GLint>) {
             const GLfloat *color = name == GL_CURRENT_COLOR ? current->vertex_color : current->color;
             for (unsigned i = 0; i < 4; ++i)
-                values[i] = color[i];
+                store(i, color[i]);
         } else {
             set_error(GL_INVALID_ENUM);
         }
         break;
     }
     case GL_PACK_ALIGNMENT:
-        values[0] = current->pack_alignment;
+        store(0, current->pack_alignment);
         break;
     case GL_PACK_ROW_LENGTH:
-        values[0] = current->pack_row_length;
+        store(0, current->pack_row_length);
         break;
     case GL_PACK_SKIP_ROWS:
-        values[0] = current->pack_skip_rows;
+        store(0, current->pack_skip_rows);
         break;
     case GL_PACK_SKIP_PIXELS:
-        values[0] = current->pack_skip_pixels;
+        store(0, current->pack_skip_pixels);
         break;
     case GL_MATRIX_MODE:
-        values[0] = current->matrix_mode;
+        store(0, current->matrix_mode);
         break;
     case GL_MODELVIEW_STACK_DEPTH:
-        values[0] = current->modelview.depth;
+        store(0, current->modelview.depth);
         break;
     case GL_PROJECTION_STACK_DEPTH:
-        values[0] = current->projection.depth;
+        store(0, current->projection.depth);
         break;
     case GL_MAX_MODELVIEW_STACK_DEPTH:
-        values[0] = modelview_depth;
+        store(0, modelview_depth);
         break;
     case GL_MAX_PROJECTION_STACK_DEPTH:
-        values[0] = projection_depth;
+        store(0, projection_depth);
         break;
     case GL_RED_BITS:
     case GL_GREEN_BITS:
     case GL_BLUE_BITS:
     case GL_ALPHA_BITS:
-        values[0] = 8;
+        store(0, 8);
         break;
     case GL_DEPTH_BITS:
     case GL_STENCIL_BITS:
-        values[0] = 0;
+        store(0, 0);
         break;
     case GL_DOUBLEBUFFER:
     case GL_RGBA_MODE:
-        values[0] = GL_TRUE;
+        store(0, GL_TRUE);
         break;
     default:
         set_error(GL_INVALID_ENUM);
@@ -619,7 +626,8 @@ void APIENTRY begin(GLenum mode)
         set_error(GL_INVALID_OPERATION);
         return;
     }
-    if (mode != GL_TRIANGLES && mode != GL_TRIANGLE_STRIP &&
+    if (mode != GL_POINTS && mode != GL_LINES && mode != GL_LINE_STRIP &&
+        mode != GL_LINE_LOOP && mode != GL_TRIANGLES && mode != GL_TRIANGLE_STRIP &&
         mode != GL_TRIANGLE_FAN && mode != GL_QUADS &&
         mode != GL_QUAD_STRIP && mode != GL_POLYGON) {
         set_error(GL_INVALID_ENUM);
@@ -658,7 +666,8 @@ void APIENTRY vertex4f(GLfloat x, GLfloat y, GLfloat z, GLfloat w)
         set_error(GL_INVALID_OPERATION);
         return;
     }
-    const UINT limit = current->primitive == GL_TRIANGLES ? max_vertices :
+    const UINT limit = current->primitive == GL_LINE_LOOP ? max_vertices - 1 :
+        current->primitive <= GL_TRIANGLES ? max_vertices :
         current->primitive == GL_QUADS ? max_vertices / 6 * 4 :
         current->primitive == GL_QUAD_STRIP ? max_vertices / 6 * 2 + 2 : max_vertices / 3 + 2;
     if (current->vertex_count == limit) {
@@ -688,6 +697,38 @@ void APIENTRY vertex2f(GLfloat x, GLfloat y)
     vertex4f(x, y, 0.0f, 1.0f);
 }
 
+void APIENTRY vertex2d(GLdouble x, GLdouble y)
+{
+    vertex2f(static_cast<GLfloat>(x), static_cast<GLfloat>(y));
+}
+
+void APIENTRY vertex3d(GLdouble x, GLdouble y, GLdouble z)
+{
+    vertex3f(static_cast<GLfloat>(x), static_cast<GLfloat>(y), static_cast<GLfloat>(z));
+}
+
+void APIENTRY vertex4d(GLdouble x, GLdouble y, GLdouble z, GLdouble w)
+{
+    vertex4f(static_cast<GLfloat>(x), static_cast<GLfloat>(y),
+             static_cast<GLfloat>(z), static_cast<GLfloat>(w));
+}
+
+template<typename Scalar, unsigned Dimensions>
+void APIENTRY vertex_vector(const Scalar *values)
+{
+    if (!current->drawing) {
+        set_error(GL_INVALID_OPERATION);
+        return;
+    }
+    if (!values) {
+        set_error(GL_INVALID_VALUE);
+        return;
+    }
+    vertex4f(static_cast<GLfloat>(values[0]), static_cast<GLfloat>(values[1]),
+             Dimensions >= 3 ? static_cast<GLfloat>(values[2]) : 0.0f,
+             Dimensions == 4 ? static_cast<GLfloat>(values[3]) : 1.0f);
+}
+
 void APIENTRY viewport(GLint x, GLint y, GLsizei width, GLsizei height)
 {
     if (!outside_primitive())
@@ -712,11 +753,27 @@ void APIENTRY end()
     current->drawing = false;
     const UINT vertices = current->vertex_count;
     const GLenum primitive = current->primitive;
-    if (vertices < 3)
-        return;
-    const UINT count = primitive == GL_TRIANGLES ? vertices / 3 * 3 :
-        primitive == GL_QUADS ? vertices / 4 * 6 :
-        primitive == GL_QUAD_STRIP ? (vertices / 2 - 1) * 6 : (vertices - 2) * 3;
+    UINT count;
+    D3D11_PRIMITIVE_TOPOLOGY topology = D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST;
+    switch (primitive) {
+    case GL_POINTS:
+        topology = D3D11_PRIMITIVE_TOPOLOGY_POINTLIST;
+        count = vertices;
+        break;
+    case GL_LINES:
+        topology = D3D11_PRIMITIVE_TOPOLOGY_LINELIST;
+        count = vertices / 2 * 2;
+        break;
+    case GL_LINE_STRIP:
+    case GL_LINE_LOOP:
+        topology = D3D11_PRIMITIVE_TOPOLOGY_LINESTRIP;
+        count = vertices >= 2 ? vertices + (primitive == GL_LINE_LOOP) : 0;
+        break;
+    case GL_TRIANGLES: count = vertices / 3 * 3; break;
+    case GL_QUADS: count = vertices / 4 * 6; break;
+    case GL_QUAD_STRIP: count = vertices >= 4 ? (vertices / 2 - 1) * 6 : 0; break;
+    default: count = vertices >= 3 ? (vertices - 2) * 3 : 0; break;
+    }
     if (!count || !prepare_surface())
         return;
     const INT64 width = current->viewport_set ? current->viewport_width : current->width;
@@ -750,7 +807,11 @@ void APIENTRY end()
     // Keep the shared buffer alive for queued GPU reads. Map orders reuse.
     const auto *source = current->vertices;
     auto *target = static_cast<Vertex *>(mapped.pData);
-    if (primitive == GL_TRIANGLES) {
+    if (primitive == GL_LINE_LOOP) {
+        memcpy(target, source, vertices * sizeof(Vertex));
+        target[vertices] = source[0];
+    } else if (topology != D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST ||
+               primitive == GL_TRIANGLES) {
         memcpy(target, source, count * sizeof(Vertex));
     } else if (primitive == GL_QUADS || primitive == GL_QUAD_STRIP) {
         const bool strip = primitive == GL_QUAD_STRIP;
@@ -782,7 +843,7 @@ void APIENTRY end()
 
     const UINT stride = sizeof(Vertex), offset = 0;
     dc->IASetInputLayout(current->layout);
-    dc->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    dc->IASetPrimitiveTopology(topology);
     dc->IASetVertexBuffers(0, 1, &current->vertex_buffer, &stride, &offset);
     dc->VSSetShader(current->vs, nullptr, 0);
     dc->PSSetShader(current->ps, nullptr, 0);
@@ -939,9 +1000,24 @@ const osvgpu_gl_dispatch &dispatch()
         entries.slots[OSVGPU_GL_COLOR4F] = reinterpret_cast<PROC>(color4f);
         entries.slots[OSVGPU_GL_COLOR4UB] = reinterpret_cast<PROC>(color4ub);
         entries.slots[OSVGPU_GL_END] = reinterpret_cast<PROC>(end);
+        entries.slots[OSVGPU_GL_VERTEX2D] = reinterpret_cast<PROC>(vertex2d);
+        entries.slots[OSVGPU_GL_VERTEX2DV] =
+            reinterpret_cast<PROC>(vertex_vector<GLdouble, 2>);
         entries.slots[OSVGPU_GL_VERTEX2F] = reinterpret_cast<PROC>(vertex2f);
+        entries.slots[OSVGPU_GL_VERTEX2FV] =
+            reinterpret_cast<PROC>(vertex_vector<GLfloat, 2>);
+        entries.slots[OSVGPU_GL_VERTEX3D] = reinterpret_cast<PROC>(vertex3d);
+        entries.slots[OSVGPU_GL_VERTEX3DV] =
+            reinterpret_cast<PROC>(vertex_vector<GLdouble, 3>);
         entries.slots[OSVGPU_GL_VERTEX3F] = reinterpret_cast<PROC>(vertex3f);
+        entries.slots[OSVGPU_GL_VERTEX3FV] =
+            reinterpret_cast<PROC>(vertex_vector<GLfloat, 3>);
+        entries.slots[OSVGPU_GL_VERTEX4D] = reinterpret_cast<PROC>(vertex4d);
+        entries.slots[OSVGPU_GL_VERTEX4DV] =
+            reinterpret_cast<PROC>(vertex_vector<GLdouble, 4>);
         entries.slots[OSVGPU_GL_VERTEX4F] = reinterpret_cast<PROC>(vertex4f);
+        entries.slots[OSVGPU_GL_VERTEX4FV] =
+            reinterpret_cast<PROC>(vertex_vector<GLfloat, 4>);
         entries.slots[OSVGPU_GL_CLEAR] = reinterpret_cast<PROC>(clear);
         entries.slots[OSVGPU_GL_CLEAR_COLOR] = reinterpret_cast<PROC>(clear_color);
         entries.slots[OSVGPU_GL_FINISH] = reinterpret_cast<PROC>(finish);
@@ -949,6 +1025,7 @@ const osvgpu_gl_dispatch &dispatch()
         entries.slots[OSVGPU_GL_PIXEL_STORE_I] = reinterpret_cast<PROC>(pixel_store_i);
         entries.slots[OSVGPU_GL_READ_PIXELS] = reinterpret_cast<PROC>(read_pixels);
         entries.slots[OSVGPU_GL_GET_ERROR] = reinterpret_cast<PROC>(get_error);
+        entries.slots[OSVGPU_GL_GET_BOOLEANV] = reinterpret_cast<PROC>(get_state<GLboolean>);
         entries.slots[OSVGPU_GL_GET_DOUBLEV] = reinterpret_cast<PROC>(get_state<GLdouble>);
         entries.slots[OSVGPU_GL_GET_FLOATV] = reinterpret_cast<PROC>(get_state<GLfloat>);
         entries.slots[OSVGPU_GL_GET_INTEGERV] = reinterpret_cast<PROC>(get_state<GLint>);

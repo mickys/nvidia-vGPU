@@ -377,6 +377,7 @@ static void test_textured_mrt_draw(void)
     struct osvgpu_wddm_textured_mrt_draw packet={0};
     struct osvgpu_wddm_mrt_draw *mrt=&packet.draw.mrt;
     mrt->draw=fixture();
+    mrt->draw.format=OSVGPU_DXGI_FORMAT_RGB10A2_UNORM;
     mrt->draw.size=sizeof(packet);
     mrt->draw.operation=OSVGPU_WDDM_COMMAND_TEXTURED_MRT_DRAW;
     mrt->target_count=2;
@@ -389,12 +390,12 @@ static void test_textured_mrt_draw(void)
         .address_u=3,.address_v=3,.address_w=3,.mip_filter=1,
     };
     struct osvgpu_draw_allocation alloc[]={
-        {0x100000,4096,0,32,16,128,28},
+        {0x100000,4096,0,32,16,128,OSVGPU_DXGI_FORMAT_RGB10A2_UNORM},
         {0x200000,4096,OSVGPU_UMD_RESOURCE_BUFFER,512,1,512,0},
         {0x300000,4096,OSVGPU_UMD_RESOURCE_BUFFER,512,1,512,0},
         {0x400000,4096,OSVGPU_UMD_RESOURCE_BUFFER,512,1,512,0},
         {0x500000,4096,0,32,16,128,87},
-        {0x600000,4096,0,4,4,32,28},
+        {0x600000,4096,0,4,4,32,OSVGPU_DXGI_FORMAT_RGB10A2_UNORM},
     };
     struct osvgpu_texture_pools pools;
     uint32_t push[OSVGPU_C997_DRAW_MAX_DWORDS];
@@ -427,6 +428,18 @@ static void test_textured_mrt_draw(void)
         assert(!memcmp(push+vertex,bind,sizeof(bind)));
         assert(!memcmp(push+vertex+OSVGPU_TEXTURE_POOL_BIND_WORDS,legacy+vertex,
             (legacy_words-vertex)*sizeof(*push)));
+        unsigned formats=0;
+        for(size_t pos=0;pos<words;){
+            const uint32_t head=push[pos++];
+            if(head>>29==4)continue;
+            const unsigned method=(head&0x1fff)*4,count=(head>>16)&0x1fff;
+            assert(pos+count<=words);
+            if(method==0x0810 && push[pos]==0xd1)formats|=1;
+            if(method==0x0850 && push[pos]==0xd0)formats|=2;
+            pos+=count;
+        }
+        assert(formats==3);
+        assert((pools.textures[128][0]&0x7f)==9 && !(pools.textures[128][4]&(1u<<22)));
         assert(pools.textures[128][1]==0x600000 && !pools.textures[0][1]);
         assert(pools.samplers[16][0]==(0x92 | (1u<<13)) && !pools.samplers[0][0]);
     }

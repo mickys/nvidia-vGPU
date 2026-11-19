@@ -1,3 +1,27 @@
+## Windows vGPU driver completion criteria
+
+Qualify one integrated source revision and identify each tested SYS, UMD, shader
+compiler, and opt-in WGL ICD by loaded path and SHA-256. Preserve the source
+revision, build flags, manifests, actual process exits, and rollback results.
+Use the following cases to establish completion.
+
+| Area | Evidence required | Current gap |
+| --- | --- | --- |
+| Install and rollback | Complete signed media, deterministic base and optional extension selection, and Code 0 after install and rollback on the assigned guests | Test-signed cold installs work. Live rebind can produce Code 43. Microsoft signing access is unavailable. |
+| Warm restart and recovery | Three consecutive ordinary Windows restarts at Code 0 without cycling the mdev, plus successful recovery from a graphics timeout and a verified post-recovery draw | Inherited ring descriptors block startup. Timeout recovery is unsupported. Preserve the ring ownership check until host quiescence is established. |
+| Desktop | Correct visible pixels on native discard, HWND flip sequential, HWND flip discard, and attached DirectComposition, with a sustained session and no device loss or shell crash | Discard has passed 362 samples on G01. Flip shows gray on G01 and G03 despite correct pre-present pixels. Application-owned shared textures passed on G01. |
+| Direct3D applications | Native D3D10/11 controls with verified readbacks, plus a representative hardware game or benchmark with visible output through launch, rendering and resize | Indexed and textured MRT passed. Standalone .338 FP16 passed on NVIDIA and WARP. Combined .340 NVIDIA FP16 reached six exact checks before its watchdog expired. The games path has an unresolved TDR. |
+| Stock browsers | Hardware WebGL 1 and 2 in a stock browser with sandbox and application control enabled, identified hardware adapter, exact readback and visible canvas | WARP passes. Brave hardware fails before context creation. Code Integrity signing rejection and Viz failure require separate evidence. |
+| OpenGL | Standard WGL loads the signed opt-in ICD, renders a representative OpenGL application and passes visible swaps, resize and an exact readback suite | G04 .350 passed 300 swaps and 20 desktop samples. Broader application compatibility and .351 point and line rendering remain to verify. |
+
+Treat flip presentation and warm restart as the highest-priority driver defects.
+Keep one owner per G01–G04 guest and batch related changes into a single candidate
+per lane. A qualification handoff identifies the active domain UUID, mdev,
+overlay/backing chain, private EFI and TPM, loaded baseline, candidate manifest,
+required check, and rollback. Confirm identities against live state before
+mutating a guest, especially when a powered-off parent and live diagnostic child
+share a lane name. Keep Microsoft signing and stock-browser validation open.
+
 ## Local workspace
 
 Build and validate this lane from `/mnt/workdir/tahoe-and-nvidia-4090`.
@@ -483,6 +507,26 @@ in worktree `t3-8462e036`. Its SHA-256 is
 `cd8669f69cbe575b1b1ccf64833fec72ad895d6ea348171beea43e19bbe2e92e`.
 The Windows UMD callback harness and symbol-enabled miniport build
 also passed on main after integration.
+
+### G02 .337 mixed RGB10A2 and sRGB textured MRT
+
+Test-signed WDDM `.337` from `feb0ce1` passed
+`--draw-textured-mrt-rgb10a2` and `--draw-textured-mrt-srgb` on
+NVIDIA at feature level 10.1. Each probe exited 0 after 16 direct
+and 16 indexed draws, with 131,072 exact pixels across its two
+targets. The mixed probe matched all 64 WARP reference readbacks.
+The sRGB control matched all 64 readbacks from the .335 run.
+
+Windows verified the signed catalog and SYS. The running SYS and
+probe-loaded UMD came from the Driver Store and matched the signed
+media by SHA-256. The live install hit Code 43. The disposable
+child's cold boot restored Code 0, and both display adapters
+stayed healthy through the probes. Rollback restored the original
+.325 guest and verified Code 0 on NVIDIA and VGA.
+
+The mixed-format probe and portable packet regression are on
+main in `9d550fe` and `7cff38a`. The raw logs and pixel comparison
+are in `windrivers2/tmp/g02-337/` in worktree `t3-6cca69b4`.
 
 ## .318 inline shader helper calls before NAK
 

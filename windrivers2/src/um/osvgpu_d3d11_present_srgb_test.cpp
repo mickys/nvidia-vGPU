@@ -24,9 +24,20 @@ struct frame {
     int expected[3];
 };
 
-static constexpr frame frames[] = {
+static constexpr frame srgb_frames[] = {
     {{0.25f, 0.5f, 0.75f, 1.f}, {137, 188, 225}},
     {{0.75f, 0.25f, 0.5f, 1.f}, {225, 137, 188}},
+};
+
+static constexpr frame unorm_frames[] = {
+    {{0.25f, 0.5f, 0.75f, 1.f}, {64, 128, 191}},
+    {{0.75f, 0.25f, 0.5f, 1.f}, {191, 64, 128}},
+};
+
+// Byte-normalized inputs avoid a half-step conversion in the exact control.
+static constexpr frame exact_unorm_frames[] = {
+    {{64.f / 255.f, 128.f / 255.f, 191.f / 255.f, 1.f}, {64, 128, 191}},
+    {{191.f / 255.f, 64.f / 255.f, 128.f / 255.f, 1.f}, {191, 64, 128}},
 };
 
 static constexpr int size = 192;
@@ -67,6 +78,7 @@ static bool capture(HWND window, const frame &test, const char *path)
     bool saved = false;
     bool matches = false;
     bool captured = false;
+    bool owns_samples = false;
     if (old && old != HGDI_ERROR) {
         const auto *pixels = static_cast<const BYTE *>(bits);
         constexpr POINT samples[] = {{48,48}, {144,48}, {96,96}, {48,144}, {144,144}};
@@ -76,14 +88,16 @@ static bool capture(HWND window, const frame &test, const char *path)
                 SRCCOPY | CAPTUREBLT) && GdiFlush();
             if (!captured) break;
             matches = true;
+            owns_samples = true;
             for (const auto &sample : samples) {
-                const long x = origin.x + sample.x - left;
-                const long y = origin.y + sample.y - top;
-                const BYTE *p = pixels + (y * width + x) * 4;
+                const POINT point = {origin.x + sample.x, origin.y + sample.y};
+                owns_samples &= WindowFromPoint(point) == window;
+                const size_t row = static_cast<size_t>(point.y - top) * width;
+                const BYTE *p = pixels + (row + (point.x - left)) * 4;
                 for (int channel = 0; channel < 3; ++channel)
                     matches &= abs(p[2 - channel] - test.expected[channel]) <= 1;
             }
-            if (matches) break;
+            if (matches && owns_samples) break;
             Sleep(50);
         }
         BITMAPFILEHEADER header = {};
@@ -97,15 +111,17 @@ static bool capture(HWND window, const frame &test, const char *path)
                 fwrite(bits, bytes, 1, file) == 1;
             saved = fclose(file) == 0 && saved;
         }
-        printf("Desktop=%dx%d%+d%+d Expected=%d,%d,%d Saved=%u Match=%u File=%s\n",
+        printf("Desktop=%dx%d%+d%+d Expected=%d,%d,%d Saved=%u Match=%u OwnsSamples=%u File=%s\n",
             width, height, left, top, test.expected[0], test.expected[1], test.expected[2],
-            saved, matches, path);
+            saved, matches && owns_samples, owns_samples, path);
         if (!captured) fprintf(stderr, "Desktop capture failed\n");
+        else if (!owns_samples) fprintf(stderr, "Probe window does not own all sample points\n");
         for (const auto &sample : samples) {
             if (!captured) break;
             const long x = origin.x + sample.x;
             const long y = origin.y + sample.y;
-            const BYTE *p = pixels + ((y - top) * width + x - left) * 4;
+            const size_t row = static_cast<size_t>(y - top) * width;
+            const BYTE *p = pixels + (row + (x - left)) * 4;
             printf("DesktopPixel(%ld,%ld)=%u,%u,%u\n", x, y, p[2], p[1], p[0]);
         }
         SelectObject(memory, old);
@@ -113,21 +129,35 @@ static bool capture(HWND window, const frame &test, const char *path)
     if (bitmap) DeleteObject(bitmap);
     if (memory) DeleteDC(memory);
     ReleaseDC(nullptr, screen);
-    return saved && matches;
+    return captured && saved && matches && owns_samples;
 }
 
 // Optional diagnostic. Mapping waits for the copy, so keep this out of
 // the ordinary presentation path where it could mask an ordering problem.
 static bool read_back(ID3D11DeviceContext *context, ID3D11Texture2D *buffer,
-    ID3D11Texture2D *staging, const frame &test, bool bgra)
+    ID3D11Texture2D *staging, const frame &test, bool bgra, bool exact)
 {
     context->CopyResource(staging, buffer);
     D3D11_MAPPED_SUBRESOURCE map = {};
     CHECK(context->Map(staging, 0, D3D11_MAP_READ, 0, &map));
     const BYTE *p = static_cast<const BYTE *>(map.pData) + size / 2 * map.RowPitch + size / 2 * 4;
     const int rgba[] = {p[bgra ? 2 : 0], p[1], p[bgra ? 0 : 2], p[3]};
-    context->Unmap(staging, 0);
     printf("BackBufferRGBA=%d,%d,%d,%d\n", rgba[0], rgba[1], rgba[2], rgba[3]);
+    unsigned matches = 0;
+    if (exact) {
+        for (int y = 0; y < size; ++y) {
+            const auto *row = static_cast<const BYTE *>(map.pData) + y * map.RowPitch;
+            for (int x = 0; x < size; ++x) {
+                const BYTE *pixel = row + x * 4;
+                matches += pixel[bgra ? 2 : 0] == test.expected[0] &&
+                    pixel[1] == test.expected[1] &&
+                    pixel[bgra ? 0 : 2] == test.expected[2] && pixel[3] == 255;
+            }
+        }
+        printf("ExactBackBufferPixels=%u/%d\n", matches, size * size);
+    }
+    context->Unmap(staging, 0);
+    if (exact) return matches == size * size;
     return abs(rgba[0] - test.expected[0]) <= 1 && abs(rgba[1] - test.expected[1]) <= 1 &&
         abs(rgba[2] - test.expected[2]) <= 1 && rgba[3] == 255;
 }
@@ -152,7 +182,7 @@ static bool wait_for_trace(const char *gate)
     return false;
 }
 
-static bool run(HWND window, bool warp, bool bgra, const char *mode, const char *prefix,
+static bool run(HWND window, bool warp, bool bgra, bool srgb, const char *mode, const char *prefix,
     bool readback, const char *gate)
 {
     ComPtr<IDXGIFactory2> factory;
@@ -197,6 +227,7 @@ static bool run(HWND window, bool warp, bool bgra, const char *mode, const char 
 
     const bool composition = !strcmp(mode, "composition");
     const bool discard = !strcmp(mode, "hwnd-discard");
+    const bool flip_discard = !strcmp(mode, "hwnd-flip-discard");
     DXGI_SWAP_CHAIN_DESC1 desc = {};
     desc.Width = desc.Height = size;
     desc.Format = bgra ? DXGI_FORMAT_B8G8R8A8_UNORM : DXGI_FORMAT_R8G8B8A8_UNORM;
@@ -204,7 +235,8 @@ static bool run(HWND window, bool warp, bool bgra, const char *mode, const char 
     desc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
     desc.BufferCount = discard ? 1 : 2;
     desc.Scaling = DXGI_SCALING_STRETCH;
-    desc.SwapEffect = discard ? DXGI_SWAP_EFFECT_DISCARD : DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL;
+    desc.SwapEffect = discard ? DXGI_SWAP_EFFECT_DISCARD :
+        flip_discard ? DXGI_SWAP_EFFECT_FLIP_DISCARD : DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL;
     desc.AlphaMode = composition ? DXGI_ALPHA_MODE_PREMULTIPLIED : DXGI_ALPHA_MODE_IGNORE;
     ComPtr<IDXGISwapChain1> chain;
     ComPtr<IDCompositionDevice> compositor;
@@ -226,7 +258,7 @@ static bool run(HWND window, bool warp, bool bgra, const char *mode, const char 
     ComPtr<ID3D11Texture2D> buffer;
     CHECK(chain->GetBuffer(0, IID_PPV_ARGS(&buffer)));
     D3D11_RENDER_TARGET_VIEW_DESC view = {};
-    view.Format = bgra ? DXGI_FORMAT_B8G8R8A8_UNORM_SRGB : DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
+    view.Format = !srgb ? desc.Format : bgra ? DXGI_FORMAT_B8G8R8A8_UNORM_SRGB : DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
     view.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2D;
     ComPtr<ID3D11RenderTargetView> rtv;
     CHECK(device->CreateRenderTargetView(buffer.Get(), &view, &rtv));
@@ -242,9 +274,11 @@ static bool run(HWND window, bool warp, bool bgra, const char *mode, const char 
     }
 
     bool passed = true;
+    const bool exact = flip_discard && !srgb && readback;
+    const auto &frames = srgb ? srgb_frames : exact ? exact_unorm_frames : unorm_frames;
     for (unsigned i = 0; i < sizeof(frames) / sizeof(frames[0]); ++i) {
         context->ClearRenderTargetView(rtv.Get(), frames[i].linear);
-        if (readback) passed &= read_back(context.Get(), buffer.Get(), staging.Get(), frames[i], bgra);
+        if (readback) passed &= read_back(context.Get(), buffer.Get(), staging.Get(), frames[i], bgra, exact);
         if (i == 0 && gate && !wait_for_trace(gate)) return false;
         CHECK(chain->Present(1, 0));
         CHECK(device->GetDeviceRemovedReason());
@@ -279,11 +313,16 @@ static BOOL CALLBACK select_monitor(HMONITOR monitor, HDC, LPRECT, LPARAM data)
 int main(int argc, char **argv)
 {
     setvbuf(stdout, nullptr, _IONBF, 0);
+    const bool bgra = argc >= 3 && (!strcmp(argv[2], "bgra8") || !strcmp(argv[2], "bgra8-unorm"));
+    const bool rgba = argc >= 3 && (!strcmp(argv[2], "rgba8") || !strcmp(argv[2], "rgba8-unorm"));
     if ((argc < 5 || argc > 8) || (strcmp(argv[1], "hardware") && strcmp(argv[1], "warp")) ||
-        (strcmp(argv[2], "bgra8") && strcmp(argv[2], "rgba8")) ||
-        (strcmp(argv[3], "hwnd") && strcmp(argv[3], "composition") && strcmp(argv[3], "hwnd-discard")) ||
+        (!bgra && !rgba) ||
+        (strcmp(argv[3], "hwnd") && strcmp(argv[3], "composition") &&
+         strcmp(argv[3], "hwnd-discard") && strcmp(argv[3], "hwnd-flip-discard")) ||
         (argc >= 7 && strcmp(argv[6], "readback"))) {
-        fprintf(stderr, "Usage: %s <hardware|warp> <bgra8|rgba8> <hwnd|composition|hwnd-discard> <capture-prefix> [display-device [readback [trace-gate]]]\n", argv[0]);
+        fprintf(stderr, "Usage: %s <hardware|warp> <bgra8|rgba8|bgra8-unorm|rgba8-unorm> "
+            "<hwnd|composition|hwnd-discard|hwnd-flip-discard> <capture-prefix> "
+            "[display-device [readback [trace-gate]]]\n", argv[0]);
         return 2;
     }
 
@@ -309,13 +348,14 @@ int main(int argc, char **argv)
     }
     if (area.right - area.left < size || area.bottom - area.top < size) return 1;
     HWND window = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
-        L"STATIC", L"sRGB presentation test", WS_POPUP, area.left + (area.right - area.left - size) / 2,
+        L"STATIC", L"DXGI presentation test", WS_POPUP | SS_NOTIFY, area.left + (area.right - area.left - size) / 2,
         area.top + (area.bottom - area.top - size) / 2, size, size, nullptr, nullptr,
         GetModuleHandleW(nullptr), nullptr);
     if (!window) return 1;
     ShowWindow(window, SW_SHOWNOACTIVATE);
     pump_messages();
-    const bool ok = run(window, !strcmp(argv[1], "warp"), !strcmp(argv[2], "bgra8"),
+    const bool srgb = !strcmp(argv[2], "bgra8") || !strcmp(argv[2], "rgba8");
+    const bool ok = run(window, !strcmp(argv[1], "warp"), bgra, srgb,
         argv[3], argv[4], argc >= 7, argc == 8 ? argv[7] : nullptr);
     DestroyWindow(window);
     return ok ? 0 : 1;

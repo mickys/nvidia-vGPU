@@ -32,7 +32,7 @@ from check_wddm_media import check_media
 HOST = "edi"
 REMOTE_DIR = r"C:\ProgramData\osvgpu"
 TRACE_KEY = r"HKLM\SYSTEM\CurrentControlSet\Services\osvgpu-wddm\Parameters"
-HWID = "VEN_10DE&DEV_26B1"
+VGPU_INSTANCE_PREFIX = "PCI\\VEN_10DE&DEV_26B1&SUBSYS_170E10DE&"
 
 
 def qga(domain, name, args, timeout=45):
@@ -63,7 +63,8 @@ def guest_exec(domain, path, arg, timeout=120):
 
 def wait_guest_exec(domain, pid, timeout=180):
     deadline = time.monotonic() + timeout
-    resume = shlex.join(["exec-status", domain, str(pid)])
+    resume = shlex.join([sys.executable, str(Path(__file__).resolve()),
+                         "exec-status", domain, str(pid)])
     while time.monotonic() < deadline:
         try:
             st = qga(domain, "guest-exec-status", {"pid": pid})
@@ -75,6 +76,11 @@ def wait_guest_exec(domain, pid, timeout=180):
         if st.get("exited"):
             out = base64.b64decode(st.get("out-data", "")).decode("utf-8", "replace")
             err = base64.b64decode(st.get("err-data", "")).decode("utf-8", "replace")
+            for key, stream in (("out-truncated", "stdout"),
+                                ("err-truncated", "stderr")):
+                if st.get(key):
+                    print(f"QGA truncated guest-exec pid {pid} {stream}",
+                          file=sys.stderr)
             return st.get("exitcode"), out, err
         time.sleep(2)
     raise RuntimeError(
@@ -155,16 +161,17 @@ def cmd_install(domain):
 def find_device(domain):
     rc, out, err = guest_exec(
         domain, "C:\\Windows\\System32\\pnputil.exe",
-        ["/enum-devices", "/deviceids"], timeout=60)
+        ["/enum-devices", "/connected", "/deviceids"], timeout=60)
     if rc != 0:
         raise RuntimeError(f"pnputil failed rc={rc}: {err}")
-    instance = None
-    for block in out.split("Instance ID"):
-        for line in block.splitlines():
-            line = line.strip()
-            if HWID in line.upper() and line.upper().startswith("PCI\\"):
-                instance = line
-    return instance, out
+    instances = set()
+    for line in out.splitlines():
+        instance = line.partition(":")[2].strip()
+        if instance.upper().startswith(VGPU_INSTANCE_PREFIX) and instance.count("\\") == 2:
+            instances.add(instance.upper())
+    if len(instances) > 1:
+        raise RuntimeError("multiple connected OSVGPU devices: " + ", ".join(sorted(instances)))
+    return next(iter(instances), None), out
 
 
 def cmd_device_id(domain):

@@ -161,13 +161,21 @@ static BOOL check_viewport(void)
 static BOOL check_initial_state(void)
 {
     GLint viewport[4] = {0}, alpha = 0, depth = -1, doublebuffer = 0;
+    GLboolean boolean_viewport[4] = {2, 2, 2, 2};
+    GLboolean boolean_doublebuffer = 2, boolean_depth = 2;
     glGetIntegerv(GL_VIEWPORT, viewport);
     glGetIntegerv(GL_ALPHA_BITS, &alpha);
     glGetIntegerv(GL_DEPTH_BITS, &depth);
     glGetIntegerv(GL_DOUBLEBUFFER, &doublebuffer);
+    glGetBooleanv(GL_VIEWPORT, boolean_viewport);
+    glGetBooleanv(GL_DOUBLEBUFFER, &boolean_doublebuffer);
+    glGetBooleanv(GL_DEPTH_BITS, &boolean_depth);
     return glGetError() == GL_NO_ERROR && viewport[0] == 0 && viewport[1] == 0 &&
         viewport[2] == width && viewport[3] == height && alpha == 8 && depth == 0 &&
-        doublebuffer == GL_TRUE;
+        doublebuffer == GL_TRUE && boolean_doublebuffer == GL_TRUE &&
+        boolean_depth == GL_FALSE &&
+        boolean_viewport[0] == GL_FALSE && boolean_viewport[1] == GL_FALSE &&
+        boolean_viewport[2] == GL_TRUE && boolean_viewport[3] == GL_TRUE;
 }
 
 static BOOL check_color_state(void)
@@ -434,6 +442,42 @@ static BOOL check_perspective(BOOL double_parameters)
     return check_triangle(red);
 }
 
+static BOOL check_point_or_line(GLenum primitive)
+{
+    GLubyte pixels[height][width][4];
+    unsigned green = 0;
+    BOOL center_green = FALSE;
+    glClearColor(0, 0, 0, 1);
+    glClear(GL_COLOR_BUFFER_BIT);
+    glBegin(primitive);
+    glColor3ub(0, 255, 0);
+    glVertex2f(-0.5f, -0.5f);
+    if (primitive != GL_POINTS)
+        glVertex2f(0.5f, -0.5f);
+    if (primitive == GL_LINE_STRIP || primitive == GL_LINE_LOOP)
+        glVertex2f(0.5f, 0.5f);
+    glEnd();
+    glReadPixels(0, 0, width, height, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
+    if (glGetError() != GL_NO_ERROR)
+        return FALSE;
+    for (unsigned y = 0; y < height; ++y)
+        for (unsigned x = 0; x < width; ++x) {
+            if (pixels[y][x][0] != 0 || pixels[y][x][1] != 255 || pixels[y][x][2] != 0)
+                continue;
+            ++green;
+            if (x >= width / 2 - 2 && x <= width / 2 + 1 &&
+                y >= height / 2 - 2 && y <= height / 2 + 1)
+                center_green = TRUE;
+        }
+    // Only the line loop closes across the middle of the framebuffer.
+    const BOOL passed = (primitive == GL_POINTS ? green == 1 : green >= width / 4) &&
+        center_green == (primitive == GL_LINE_LOOP);
+    if (!passed)
+        fprintf(stderr, "Primitive %#x produced %u green pixels, center covered=%u\n",
+                primitive, green, center_green);
+    return passed;
+}
+
 static BOOL check_quad(GLenum primitive, BOOL generic)
 {
     const GLubyte orange[] = {255, 128, 0, 255};
@@ -445,16 +489,24 @@ static BOOL check_quad(GLenum primitive, BOOL generic)
     glClear(GL_COLOR_BUFFER_BIT);
     glBegin(primitive);
     glColor3ub(255, 128, 0);
-    glVertex2f(-0.5f, -0.5f);
-    glVertex2f( 0.5f, -0.5f);
     if (primitive == GL_QUAD_STRIP) {
-        glVertex2f(-0.5f, 0);
-        glVertex2f( 0.5f, 0);
-        glVertex2f(-0.5f, 0.5f);
-        glVertex2f( 0.5f, 0.5f);
+        const GLfloat lower_left[] = {-0.5f, -0.5f};
+        const GLdouble lower_right[] = {0.5, -0.5};
+        const GLfloat middle_left[] = {-0.5f, 0, 0};
+        const GLdouble middle_right[] = {0.5, 0, 0};
+        const GLfloat upper_left[] = {-1, 1, 0, 2};
+        const GLdouble upper_right[] = {1, 1, 0, 2};
+        glVertex2fv(lower_left);
+        glVertex2dv(lower_right);
+        glVertex3fv(middle_left);
+        glVertex3dv(middle_right);
+        glVertex4fv(upper_left);
+        glVertex4dv(upper_right);
     } else {
-        glVertex2f( 0.5f, 0.5f);
-        glVertex2f(-0.5f, 0.5f);
+        glVertex2d(-0.5, -0.5);
+        glVertex3d(0.5, -0.5, 0);
+        glVertex2f(0.5f, 0.5f);
+        glVertex4d(-1, 1, 0, 2);
     }
     glEnd();
     glReadPixels(0, 0, width, height, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
@@ -619,6 +671,8 @@ int main(int argc, char **argv)
                      check_perspective(FALSE) && check_perspective(TRUE))) &&
         check_quad(GL_QUADS, generic) && check_quad(GL_QUAD_STRIP, generic) &&
         check_quad(GL_POLYGON, generic) &&
+        check_point_or_line(GL_POINTS) && check_point_or_line(GL_LINES) &&
+        check_point_or_line(GL_LINE_STRIP) && check_point_or_line(GL_LINE_LOOP) &&
         (generic || check_draw_and_swap(wnd, dc, frames)))
         result = 0;
 done:
