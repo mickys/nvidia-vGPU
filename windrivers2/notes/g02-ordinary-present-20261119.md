@@ -131,3 +131,110 @@ DWM stayed on the same boot, OSVGPU driver `2026.11.18.325` remained at Code 0,
 and the VGA health window reached the expected lime pixel `FF00FF00` after
 its first red sample caught a different pixel. The QEMU VGA screenshot,
 disk and ISO paths, and RFB 3.8 greeting are in the final host evidence.
+
+## G02 matched D3D10.1 and D3D11 follow-up
+
+Both APIs passed ordinary windowed presentation on the attached OSVGPU
+`DISPLAY2` at 800×600 with VGA `DISPLAY1` still primary. Each format run
+used one topmost 320×240 popup at (1296,16), then created and released the
+D3D10.1 swap chain before creating the D3D11 chain on the same HWND. Both
+devices used feature level 10.1 (`0xa100`), adapter LUID
+`00000000:000069ee`, and a one-buffer discard chain created through the same
+DXGI factory. The probe staged and mapped each back buffer before
+`Present(1,0)`, then called `DwmFlush` before sampling the desktop at
+(1456,136). The window hit test matched the swap-chain HWND on every frame.
+
+| Format | Shared HWND | Staged bytes, red then green (both APIs) | Visible COLORREF, red then green (both APIs) |
+| --- | --- | --- | --- |
+| RGBA8 UNORM (28) | `0xc02f6` | `ff 00 00 ff`, `00 ff 00 ff` | `0x000000ff`, `0x0000ff00` |
+| BGRA8 UNORM (87) | `0xe024a` | `00 00 ff ff`, `00 ff 00 ff` | `0x000000ff`, `0x0000ff00` |
+
+All eight presents returned `S_OK`. The first synchronized observation on
+the RGBA D3D10.1 chain took 10,578 ms from just before `Present`, despite
+the nominal two-second sampling loop. Blocking calls within the loop could
+overrun that budget. The initial runs with 37-second process limits reached
+D3D10.1 resource creation or map before termination. The completed runs
+flushed diagnostic output by line and used 120-second (RGBA) and 75-second
+(BGRA) process limits.
+
+A separate D3D11 FL 10.1 workload submitted eight indexed draws through the
+RGBA discard chain. It used a vertex shader, pixel shader and updated color
+constant buffer to draw alternating red and green triangles over a blue
+clear. Every staging readback matched the triangle center and blue corner.
+All eight presents returned `S_OK`, and each synchronized desktop sample
+matched the triangle center. The workload exited 0. The earlier AIO workload
+was excluded.
+
+The original D3D11 window and creation path reproduced the mismatch in a
+separate control. The topmost `STATIC` overlapped window, combined
+`D3D11CreateDeviceAndSwapChain` call, and BGRA discard format yielded
+the correct staging bytes and `S_OK` on both frames. The desktop sample at
+(1478,181) was `0x00a84501` on both. The hit test returned `0x100e2`
+while the swap chain was bound to `0x11030a`.
+
+The visibility control measured `IsWindowVisible=0` for the original
+`STATIC` window under the hidden process launch. Both captures hit the
+desktop's `SysListView32` at `0x100e2`. Explicitly showing that same HWND
+changed its visibility state to 1, but its red frame sampled
+`0x00f0f0f0` and its green frame's `DwmFlush` timed out with
+`0x800705b4`. The hit test still found the desktop list view. Windows
+can skip static text controls in `WindowFromPoint`, so an explicit show
+alone did not give the probe a usable capture target.
+
+The next control registered an application window class and explicitly
+showed it before swap-chain creation. It kept the original overlapped window
+geometry, BGRA format and combined creation call. The hit test now correctly
+identified `0xc0310` at (1478,181) on both frames. Both staging pixels were
+correct and both presents returned `S_OK`, but synchronized capture still
+sampled `0x00a84501` on both frames. This establishes the original launch
+and window-class errors and also shows that correcting them alone does not
+resolve every failure of the original configuration.
+
+Crossed D3D11 controls held the adapter, FL 10.1, BGRA format, discard
+effect and capture method constant. The combined creation call passed on
+the 320×240 popup at (1456,136), showing red then green on HWND `0xb0154`.
+Separate device and factory creation on the original overlapped window
+sampled `0x00ffffff` on both frames at (1478,181), with the correct hit
+`0xc0154`. Both crossed controls staged the expected colors and returned
+`S_OK` from every present. The result followed the tested window setup
+across the two creation APIs.
+
+The final control measured the original 334×241 client and resized it to
+320×240 before creating the swap chain. On the exact-size overlapped
+window (`0xf00a4`), frame 0 staged BGRA `00 00 ff ff`, returned `S_OK`,
+and hit the correct HWND. `DwmFlush` timed out with `0x800705b4` after
+20,578 ms measured from before `Present`, so the probe recorded no valid
+desktop sample. Frame 1 reached clear/copy/map before the guest restarted.
+The same-HWND resize back to 334×241 was never reached. Matching the client
+and buffer dimensions alone did not establish visible presentation in
+this overlapped control.
+
+Windows event 1001 reported `VIDEO_TDR_FAILURE (0x116)` with arguments
+`ffffc183fa7d23e0`, `fffff8047a056bb0`, `ffffffffc00000bb`, and `3`.
+The OS saved `C:\Windows\Minidump\111926-23578-01.dmp` with SHA-256
+`8985e786028c48a59e4f032fb6fe406077ff79c94f4af75c69ffcac01b1b9e0e`.
+The first boot after the bugcheck returned to VGA at 1280×800 with driver
+`2026.11.18.325` still installed and OSVGPU at Code 43. The last topology
+helper had no rollback return in its log before the restart. Its extension
+had been applied without saving to the Windows display database.
+
+Recovery used a graceful shutdown of the diagnostic VM and the existing
+`with-mdev.xml` cold-start procedure on the same child disk and ISO.
+The console VGA-only validation and apply both returned 0. The fresh
+14:57:00 boot had an active Default desktop in session 1, one CCD path and
+two modes, and only VGA `DISPLAY1` attached at (0,0)–(1280,800). DXGI still
+enumerated OSVGPU on LUID `00000000:000069fa` and PnP reported Code 0 on
+driver `2026.11.18.325`. The original test task and the temporary recovery
+tasks were removed. VNC answered `RFB 003.008`.
+
+The registered, explicitly shown popup with a verified sample HWND is
+the corrected ordinary probe configuration. Windowed D3D11 visibility and
+the indexed workload passed in that configuration. The overlapped-window
+failure and the subsequent 0x116 remain unattributed to a specific driver
+routine. This run supports the probe correction and evidence recording.
+
+The sources, build and binary hashes, `second.log` (matched probes and
+workload), `fourth.log` (visibility control), `fifth.log` and `sixth.log`
+(window and creation controls), `recovered.log` (last probe output and
+bugcheck), and `final-check.log` and `final-host.log` (recovery) are on
+edi under the G02 `games-lane/paired-d3d11-20261119/` directory.
