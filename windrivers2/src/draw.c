@@ -41,7 +41,7 @@ static int color_target(const struct osvgpu_draw_allocation *a)
             !osvgpu_mip_layout_from_resource(a->format, a->width, a->height,
                 a->pitch, (uint32_t)a->bytes, a->flags, &layout);
     }
-    return OSVGPU_ESCAPE_FORMAT_IS_RGBA8(a->format) && !a->flags &&
+    return texel_bytes == 4 && !a->flags &&
         !(a->pitch % 128) && a->pitch >= (uint64_t)a->width * texel_bytes &&
         (uint64_t)a->pitch*a->height <= a->bytes;
 }
