@@ -178,7 +178,7 @@ static bool wait_for_trace(const char *gate)
 }
 
 static bool run(HWND window, bool warp, bool bgra, bool srgb, const char *mode, const char *prefix,
-    bool readback, bool flush, const char *gate)
+    bool readback, bool flush, UINT sync_interval, const char *gate)
 {
     ComPtr<IDXGIFactory2> factory;
     CHECK(CreateDXGIFactory1(IID_PPV_ARGS(&factory)));
@@ -275,8 +275,10 @@ static bool run(HWND window, bool warp, bool bgra, bool srgb, const char *mode, 
         if (flush) context->Flush();
         if (readback) passed &= read_back(context.Get(), buffer.Get(), staging.Get(), frames[i], bgra, !srgb);
         if (i == 0 && gate && !wait_for_trace(gate)) return false;
-        CHECK(chain->Present(1, 0));
-        CHECK(device->GetDeviceRemovedReason());
+        const HRESULT present_status = chain->Present(sync_interval, 0);
+        const bool presented = check("Present", present_status);
+        const bool healthy = check("GetDeviceRemovedReason", device->GetDeviceRemovedReason());
+        if (!presented || !healthy) return false;
         pump_messages();
         CHECK(DwmFlush());
         char path[MAX_PATH];
@@ -312,14 +314,15 @@ int main(int argc, char **argv)
     const bool rgba = argc >= 3 && (!strcmp(argv[2], "rgba8") || !strcmp(argv[2], "rgba8-unorm"));
     const bool readback = argc >= 7 && !strcmp(argv[6], "readback");
     const bool flush = argc >= 7 && !strcmp(argv[6], "flush");
+    const bool immediate = argc >= 7 && !strcmp(argv[6], "immediate");
     if ((argc < 5 || argc > 8) || (strcmp(argv[1], "hardware") && strcmp(argv[1], "warp")) ||
         (!bgra && !rgba) ||
         (strcmp(argv[3], "hwnd") && strcmp(argv[3], "composition") &&
          strcmp(argv[3], "hwnd-discard") && strcmp(argv[3], "hwnd-flip-discard")) ||
-        (argc >= 7 && !readback && !flush) || (argc == 8 && !readback)) {
+        (argc >= 7 && !readback && !flush && !immediate) || (argc == 8 && !readback)) {
         fprintf(stderr, "Usage: %s <hardware|warp> <bgra8|rgba8|bgra8-unorm|rgba8-unorm> "
             "<hwnd|composition|hwnd-discard|hwnd-flip-discard> <capture-prefix> "
-            "[display-device [flush|readback [trace-gate]]]\n", argv[0]);
+            "[display-device [immediate|flush|readback [trace-gate]]]\n", argv[0]);
         return 2;
     }
 
@@ -330,7 +333,9 @@ int main(int argc, char **argv)
         return 2;
     }
     printf("Backend=%s Family=%s Mode=%s Session=%lu\n", argv[1], argv[2], argv[3], session);
-    printf("PrePresent=%s\n", readback ? "readback" : flush ? "flush" : "none");
+    const UINT sync_interval = immediate ? 0 : 1;
+    printf("PrePresent=%s SyncInterval=%u\n", readback ? "readback" : flush ? "flush" : "none",
+        sync_interval);
     if (!SetProcessDPIAware()) return 1;
     RECT area = {};
     if (argc >= 6) {
@@ -354,7 +359,7 @@ int main(int argc, char **argv)
     pump_messages();
     const bool srgb = !strcmp(argv[2], "bgra8") || !strcmp(argv[2], "rgba8");
     const bool ok = run(window, !strcmp(argv[1], "warp"), bgra, srgb,
-        argv[3], argv[4], readback, flush, argc == 8 ? argv[7] : nullptr);
+        argv[3], argv[4], readback, flush, sync_interval, argc == 8 ? argv[7] : nullptr);
     DestroyWindow(window);
     return ok ? 0 : 1;
 }
