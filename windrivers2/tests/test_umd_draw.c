@@ -248,18 +248,19 @@ static void test_event_query(void)
     device.context_created = TRUE;
     device.context = (HANDLE)1;
     D3D10DDI_HDEVICE handle = {&device};
-    osvgpu_umd_event_query storage;
+    osvgpu_umd_event_query storage = {(HANDLE)1};
     D3D10DDI_HQUERY query = {&storage};
     D3D10DDI_HRTQUERY runtime = {0};
     D3D10DDIARG_CREATEQUERY args = {D3D10DDI_QUERY_OCCLUSION, 0};
     osvgpu_create_query(handle, &args, query, runtime);
-    assert(present_allocation_error == E_OUTOFMEMORY);
+    assert(present_allocation_error == E_OUTOFMEMORY && storage.completion == NULL);
     args.Query = D3D10DDI_QUERY_EVENT;
     assert(osvgpu_calc_private_query_size(handle, &args) == sizeof(storage));
     osvgpu_create_query(handle, &args, query, runtime);
     assert(device.last_error == S_OK);
     for (UINT i = 0; i < 2; ++i) {
         BOOL complete = FALSE;
+        osvgpu_query_begin(handle, query);
         osvgpu_query_end(handle, query);
         assert(device.last_error == S_OK && storage.completion == query_completion);
         osvgpu_query_get_data(handle, query, &complete, sizeof(complete),

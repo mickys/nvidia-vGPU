@@ -624,6 +624,8 @@ static void APIENTRY osvgpu_create_query(D3D10DDI_HDEVICE handle,
     osvgpu_umd_device *device = osvgpu_device_from_handle(handle);
     osvgpu_umd_event_query *event = query.pDrvPrivate;
     (void)runtime;
+    if (event)
+        event->completion = NULL;
     if (device == NULL)
         return;
     if (event == NULL || args == NULL || args->Query != D3D10DDI_QUERY_EVENT ||
@@ -633,8 +635,14 @@ static void APIENTRY osvgpu_create_query(D3D10DDI_HDEVICE handle,
         osvgpu_report_query_status(device, E_OUTOFMEMORY);
         return;
     }
-    event->completion = NULL;
     osvgpu_report_query_status(device, S_OK);
+}
+
+static void APIENTRY osvgpu_query_begin(D3D10DDI_HDEVICE handle, D3D10DDI_HQUERY query)
+{
+    /* Event queries are issued only by End and have no begin state. */
+    (void)handle;
+    (void)query;
 }
 
 static void APIENTRY osvgpu_destroy_query(D3D10DDI_HDEVICE handle, D3D10DDI_HQUERY query)
@@ -1465,6 +1473,7 @@ static HRESULT APIENTRY osvgpu_create_device(
     funcs->pfnCalcPrivateQuerySize = osvgpu_calc_private_query_size;
     funcs->pfnCreateQuery = osvgpu_create_query;
     funcs->pfnDestroyQuery = osvgpu_destroy_query;
+    funcs->pfnQueryBegin = osvgpu_query_begin;
     funcs->pfnQueryEnd = osvgpu_query_end;
     funcs->pfnQueryGetData = osvgpu_query_get_data;
     funcs->pfnFlush = osvgpu_flush;
