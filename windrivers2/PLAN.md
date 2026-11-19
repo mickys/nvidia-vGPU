@@ -13733,6 +13733,9 @@ for the Mesa call audit, native probe and rollback evidence.
 
 ## G04 WGL .354 wglgears presentation
 
+See the [paired window-size investigation](notes/g04-wgl-354-present-pitch-20261119.md)
+for the exact .334 source revision, host and guest recovery, and evidence.
+
 The .354 candidate (`75bb075`) passed both hardware display-list modes.
 The instrumented application kept its drawing code and sampled a 300×300
 RGBA back buffer before each swap and a grid of 625 application-owned
