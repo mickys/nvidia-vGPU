@@ -12,8 +12,8 @@ miniport, Direct3D user-mode driver, and opt-in amd64 OpenGL ICD.
   [G01 evidence](notes/native-rgb10a2-20261119.md)
 - G02 passed direct and indexed textured MRT, including mixed RGB10A2 and
   BGRA8 sRGB targets. G03 independently qualified standalone RGBA16F
-  rendering, sampling, and copies. The integrated package still needs
-  complete FP16 qualification.
+  rendering, sampling, and copies. Combined .340 and .343 also passed
+  native FP16, and .343 passed event-query shared-texture handoff.
   [Direct3D evidence](PLAN.md#native-fp16-qualification)
 - G04 WGL .349 passed standard WGL context setup, exact readbacks and
   300 visible swaps on the .334 WDDM base. The extension is test-signed.

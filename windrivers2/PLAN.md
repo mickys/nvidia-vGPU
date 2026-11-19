@@ -10,9 +10,9 @@ Use the following cases to establish completion.
 | Install and rollback | Complete signed media, deterministic base and optional extension selection, and Code 0 after install and rollback on the assigned guests | Test-signed cold installs work. Live rebind can produce Code 43. Microsoft signing access is unavailable. |
 | Warm restart and recovery | Three consecutive ordinary Windows restarts at Code 0 without cycling the mdev, plus successful recovery from a graphics timeout and a verified post-recovery draw | Inherited ring descriptors block startup. Timeout recovery is unsupported. Preserve the ring ownership check until host quiescence is established. |
 | Desktop | Correct visible pixels on native discard, HWND flip sequential, HWND flip discard, and attached DirectComposition, with a sustained session and no device loss or shell crash | Discard has passed 362 samples on G01. Flip shows gray on G01 and G03 despite correct pre-present pixels. Application-owned shared textures passed on G01. |
-| Direct3D applications | Native D3D10/11 controls with verified readbacks, plus a representative hardware game or benchmark with visible output through launch, rendering and resize | Indexed and textured MRT passed. Standalone .338 FP16 passed on NVIDIA and WARP. Combined .340 NVIDIA FP16 reached six exact checks before its watchdog expired. The games path has an unresolved TDR. |
+| Direct3D applications | Native D3D10/11 controls with verified readbacks, plus a representative hardware game or benchmark with visible output through launch, rendering and resize | Combined .340 textured MRT and FP16 passed. .343 FP16 and event-query shared handoff passed. The games path has an unresolved TDR. |
 | Stock browsers | Hardware WebGL 1 and 2 in a stock browser with sandbox and application control enabled, identified hardware adapter, exact readback and visible canvas | WARP passes. Brave hardware fails before context creation. Code Integrity signing rejection and Viz failure require separate evidence. |
-| OpenGL | Standard WGL loads the signed opt-in ICD, renders a representative OpenGL application and passes visible swaps, resize and an exact readback suite | G04 .350 passed 300 swaps and 20 desktop samples. Broader application compatibility and .351 point and line rendering remain to verify. |
+| OpenGL | Standard WGL loads the signed opt-in ICD, renders a representative OpenGL application and passes visible swaps, resize and an exact readback suite | G04 .351 passed points, lines, 300 swaps and 20 desktop samples. Mesa wglgears selects GDI Generic because it requests a depth buffer. |
 
 Treat flip presentation and warm restart as the highest-priority driver defects.
 Keep one owner per G01–G04 guest and batch related changes into a single candidate
@@ -37,9 +37,20 @@ UMD, SHA-256 `12365bb663582bbabd96a68912c33c08fea4c6845f95eb15fc84b460eaa13b6d`.
 G03 restored its original .330 package, disk, EFI and TPM at Code 0.
 Evidence is in `/mnt/data/g03-338-retry/`.
 
-Combined .340 still needs a complete native FP16 run. On G02 its
-NVIDIA probe matched six readbacks before the 15-second watchdog
-expired. The WARP FP16 and both mixed MRT probes completed successfully.
+G02 qualified combined test-signed .340 from `cbaa3e0`. Both NVIDIA and
+WARP passed mixed textured MRT with 131,072 exact pixels each. WARP
+passed all ten FP16 checks on the first run. NVIDIA matched six checks
+before its 15-second watchdog expired, then passed all ten in 12.16
+seconds with the separately verified 90-second probe. The loaded UMD
+matched the package. G02 restored the original .325 at Code 0.
+The FP16 retry evidence is in `/tmp/g02-fp16-retry-evidence.rsoZGj/`.
+
+G03 qualified .343 from `78b7ac8`. NVIDIA and WARP each completed two
+event-query cycles and matched all 2,048 consumer pixels on the shared
+texture. NVIDIA also passed all ten exact FP16 readbacks. All three probes
+exited 0. The loaded SYS and UMD hashes matched the signed candidate, and
+G03 restored its original .330 at Code 0. Evidence is in
+`/mnt/data/g03-343-qualification.txt`.
 
 ## Local workspace
 
