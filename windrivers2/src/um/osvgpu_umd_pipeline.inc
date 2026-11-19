@@ -247,14 +247,14 @@ static SIZE_T osvgpu_calc_srv_impl(D3D10DDI_HDEVICE h,
         return sizeof(osvgpu_umd_srv);
     }
     if(a->ResourceDimension!=D3D10DDIRESOURCE_TEXTURE2D ||
-       !osvgpu_color32_storage(r->desc.format) ||
+       !osvgpu_color_texel_bytes(r->desc.format) ||
        !osvgpu_color_view_compatible(r,a->Format,FALSE) ||
        a->Tex2D.FirstArraySlice || a->Tex2D.ArraySize!=1)
         return (SIZE_T)-1;
     UINT levels=1;
     if(r->desc.flags & OSVGPU_UMD_RESOURCE_TILED_MIPS) {
         struct osvgpu_mip_layout layout;
-        if(osvgpu_mip_layout_from_resource(r->desc.width,r->desc.height,
+        if(osvgpu_mip_layout_from_resource(r->desc.format,r->desc.width,r->desc.height,
             r->desc.pitch,r->desc.allocation_bytes,r->desc.flags,&layout))return (SIZE_T)-1;
         levels=layout.count;
     } else if(r->desc.flags) return (SIZE_T)-1;

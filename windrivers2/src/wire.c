@@ -1639,14 +1639,15 @@ int osvgpu_encode_c997_program(uint64_t header_gpu_va, uint32_t stage,
 
 static int osvgpu_encode_nv9097_clear_format(
     uint64_t target_gpu_va, uint32_t pitch_bytes, uint32_t width,
-    uint32_t height, uint32_t target_format, uint32_t tiled_bytes, const uint32_t rgba[4], uint32_t *push,
+    uint32_t height, uint32_t target_format, uint32_t texel_bytes, uint32_t tiled_bytes,
+    const uint32_t rgba[4], uint32_t *push,
     size_t push_dwords, size_t *written_dwords)
 {
     /* NV9097 names the upper register A and lower register B. */
     const uint32_t target_address[2] = {
         (uint32_t)(target_gpu_va >> 32), (uint32_t)target_gpu_va
     };
-    const uint32_t dimensions[2] = { tiled_bytes ? pitch_bytes / 4 : pitch_bytes, height };
+    const uint32_t dimensions[2] = { tiled_bytes ? pitch_bytes / texel_bytes : pitch_bytes, height };
     const uint32_t format_memory[2] = { target_format, tiled_bytes ? 0 : 0x1000u };
     const uint32_t layout[3] = { 1u, tiled_bytes / 4, 0u };
     const uint32_t enabled[1] = { 1u };
@@ -1693,7 +1694,7 @@ static int osvgpu_encode_nv9097_clear_format(
     if (target_gpu_va >= OSVGPU_GPFIFO_GPU_VA_LIMIT ||
         (target_gpu_va & 127u) != 0 || pitch_bytes == 0 ||
         (!tiled_bytes && (pitch_bytes & 127u) != 0) || width == 0 || height == 0 ||
-        width > pitch_bytes / 4u || width > 0xffffu || height > 0xffffu)
+        width > pitch_bytes / texel_bytes || width > 0xffffu || height > 0xffffu)
         return OSVGPU_ERR_RANGE;
     if (push_dwords < 2u)
         return OSVGPU_ERR_RANGE;
@@ -1762,7 +1763,7 @@ int osvgpu_encode_nv9097_clear_b8g8r8a8(
     size_t push_dwords, size_t *written_dwords)
 {
     return osvgpu_encode_nv9097_clear_format(target_gpu_va, pitch_bytes,
-        width, height, 0xcfu, 0, rgba, push, push_dwords, written_dwords);
+        width, height, 0xcfu, 4, 0, rgba, push, push_dwords, written_dwords);
 }
 
 int osvgpu_encode_nv9097_clear_r8g8b8a8(
@@ -1771,7 +1772,7 @@ int osvgpu_encode_nv9097_clear_r8g8b8a8(
     size_t push_dwords, size_t *written_dwords)
 {
     return osvgpu_encode_nv9097_clear_format(target_gpu_va, pitch_bytes,
-        width, height, 0xd5u, 0, rgba, push, push_dwords, written_dwords);
+        width, height, 0xd5u, 4, 0, rgba, push, push_dwords, written_dwords);
 }
 
 int osvgpu_encode_c997_linear_color_clear(
@@ -1780,10 +1781,10 @@ int osvgpu_encode_c997_linear_color_clear(
     size_t capacity, size_t *written)
 {
     if (written) *written = 0;
-    if (!gpu_va || !osvgpu_color32_storage(format))
+    if (!gpu_va || osvgpu_color_texel_bytes(format) != 4)
         return OSVGPU_ERR_RANGE;
     return osvgpu_encode_nv9097_clear_format(gpu_va, pitch, width, height,
-        osvgpu_color_target_format(format), 0, rgba, push, capacity, written);
+        osvgpu_color_target_format(format), 4, 0, rgba, push, capacity, written);
 }
 
 int osvgpu_encode_c997_tiled_color_clear(
@@ -1793,14 +1794,14 @@ int osvgpu_encode_c997_tiled_color_clear(
 {
     struct osvgpu_mip_layout layout;
     if (written) *written = 0;
-    if (!gpu_va || (gpu_va & 511u) || !osvgpu_color32_storage(format) ||
-        osvgpu_mip_layout_make(width, height, 1, &layout) ||
+    if (!gpu_va || (gpu_va & 511u) ||
+        osvgpu_color_mip_layout_make(format, width, height, 1, &layout) ||
         layout.levels[0].row_bytes != pitch || bytes < layout.bytes ||
         bytes > OSVGPU_RESOURCE_MAX_BYTES || gpu_va >= OSVGPU_GPFIFO_GPU_VA_LIMIT ||
         bytes > OSVGPU_GPFIFO_GPU_VA_LIMIT - gpu_va)
         return OSVGPU_ERR_RANGE;
     return osvgpu_encode_nv9097_clear_format(gpu_va, pitch, width, height,
-        osvgpu_color_target_format(format),
+        osvgpu_color_target_format(format), layout.texel_bytes,
         layout.bytes, rgba, push, capacity, written);
 }
 

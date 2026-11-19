@@ -5,13 +5,16 @@
 #include "osvgpu/draw.h"
 #include "osvgpu/escape.h"
 #include "osvgpu/mip_layout.h"
-/* NVC997 TEXHEAD COMPONENTS_SIZES, shared by pitch and block-linear TICs. */
-static inline uint32_t osvgpu_texture_color_components(uint32_t format)
+/* NVIDIA clc997tex.h COMPONENTS_SIZES, DATA_TYPE and SOURCE fields.
+ * This word is shared by the block-linear and pitch-linear headers. */
+static inline uint32_t osvgpu_color_texture_word(uint32_t format)
 {
+    const int fp16 = format == OSVGPU_DXGI_FORMAT_RGBA16_FLOAT;
     const int bgra = format == OSVGPU_ESCAPE_FORMAT_B8G8R8A8_UNORM;
-    const uint32_t sizes = format == OSVGPU_DXGI_FORMAT_RGB10A2_UNORM ? 9u : 8u;
-    return sizes | (2u<<7) | (2u<<10) | (2u<<13) | (2u<<16) |
-        ((bgra ? 4u : 2u)<<19) | (3u<<22) | ((bgra ? 2u : 4u)<<25) | (5u<<28);
+    const uint32_t size = fp16 ? 3u : format == OSVGPU_DXGI_FORMAT_RGB10A2_UNORM ? 9u : 8u;
+    const uint32_t type = fp16 ? 7u : 2u; /* NUM_FLOAT / NUM_UNORM */
+    return size | (type << 7) | (type << 10) | (type << 13) | (type << 16) |
+        ((bgra ? 4u : 2u) << 19) | (3u << 22) | ((bgra ? 2u : 4u) << 25) | (5u << 28);
 }
 
 /* Mip views retain the original level-zero address/dimensions. Hardware view
@@ -25,11 +28,10 @@ static inline int osvgpu_mip_texture_header(const struct osvgpu_draw_allocation 
     if (!a || !output || !count || !a->gpu_va || (a->gpu_va & 511) ||
         a->gpu_va >= (UINT64_C(1)<<49) || a->bytes > UINT32_MAX ||
         a->bytes > (UINT64_C(1)<<49)-a->gpu_va ||
-        !osvgpu_color32_storage(a->format) ||
-        osvgpu_mip_layout_from_resource(a->width,a->height,a->pitch,
+        osvgpu_mip_layout_from_resource(a->format,a->width,a->height,a->pitch,
             (uint32_t)a->bytes,a->flags,&layout) ||
         first >= layout.count || count > layout.count-first) return -1;
-    words[0]=osvgpu_texture_color_components(a->format);
+    words[0]=osvgpu_color_texture_word(a->format);
     words[1]=(uint32_t)a->gpu_va;
     words[2]=(uint32_t)(a->gpu_va>>32)|(3u<<21); /* BLOCKLINEAR */
     words[3]=(layout.count-1)<<28; /* One GOB in every block dimension. */
@@ -38,7 +40,7 @@ static inline int osvgpu_mip_texture_header(const struct osvgpu_draw_allocation 
     words[7]=first|((first+count-1)<<4);
     memcpy(output,words,sizeof(words)); return 0;
 }
-/* Build a pitch-linear 32-bit color header from kernel-owned metadata.
+/* Build a pitch-linear color header from kernel-owned metadata.
  * This helper does not allocate, bind pools or submit GPU work. */
 static inline int osvgpu_texture_header(const struct osvgpu_draw_allocation *a,
                                       uint32_t output[8])
@@ -47,15 +49,15 @@ static inline int osvgpu_texture_header(const struct osvgpu_draw_allocation *a,
     if(a && (a->flags & OSVGPU_UMD_RESOURCE_TILED_MIPS))
         return osvgpu_mip_texture_header(a,0,
             (a->flags & OSVGPU_UMD_RESOURCE_MIP_MASK)>>OSVGPU_UMD_RESOURCE_MIP_SHIFT,output);
-    if(!a || !output || !a->gpu_va || (a->gpu_va&31) ||
+    const uint32_t texel_bytes = a ? osvgpu_color_texel_bytes(a->format) : 0;
+    if(!texel_bytes || !output || !a->gpu_va || (a->gpu_va&31) ||
        a->gpu_va>=(UINT64_C(1)<<49) || !a->width || !a->height ||
-       a->width>OSVGPU_UMD_MAX_TEXTURE_DIMENSION || a->height>OSVGPU_UMD_MAX_TEXTURE_DIMENSION || a->pitch<a->width*4 ||
+       a->width>OSVGPU_UMD_MAX_TEXTURE_DIMENSION || a->height>OSVGPU_UMD_MAX_TEXTURE_DIMENSION || a->pitch<a->width*texel_bytes ||
        (a->pitch&31) || a->pitch>=(1u<<22) ||
        a->bytes<(uint64_t)a->pitch*a->height ||
-       !osvgpu_color32_storage(a->format) ||
        a->flags!=0)return -1;
     if(a->bytes>(UINT64_C(1)<<49)-a->gpu_va)return -1;
-    words[0]=osvgpu_texture_color_components(a->format);
+    words[0]=osvgpu_color_texture_word(a->format);
     words[1]=(uint32_t)a->gpu_va;
     words[2]=(uint32_t)(a->gpu_va>>32)|(2u<<21);
     words[3]=(a->pitch>>5)&0xffffu;
@@ -122,7 +124,7 @@ struct osvgpu_buffer_view { uint32_t format, first, count; };
 struct osvgpu_draw_textures {
     uint32_t srv_mask[2][4], sampler_mask[2];
     uint32_t allocations[2][128];
-    /* Texture2D uses zero for UNORM or the family sRGB format. Buffers use a typed format. */
+    /* Texture2D uses zero for native storage or the family sRGB format. Buffers use a typed format. */
     struct osvgpu_buffer_view views[2][128];
     struct osvgpu_texture_sampler samplers[2][16];
 };

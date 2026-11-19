@@ -5242,9 +5242,10 @@ static NTSTATUS APIENTRY osvgpu_wddm_create_allocation(
         desc->version != OSVGPU_UMD_RESOURCE_VERSION ||
         desc->size != sizeof(*desc) || desc->width == 0 || desc->height == 0 ||
         desc->pitch == 0 ||
-        !((desc->flags == 0 && osvgpu_color32_storage(desc->format)) ||
+        !((desc->flags == 0 && osvgpu_color_texel_bytes(desc->format) &&
+           (!owns_backing_pages || desc->format != OSVGPU_DXGI_FORMAT_RGBA16_FLOAT)) ||
           ((desc->flags & OSVGPU_UMD_RESOURCE_TILED_MIPS) &&
-           osvgpu_color32_storage(desc->format)) ||
+           osvgpu_color_texel_bytes(desc->format)) ||
           (desc->flags == OSVGPU_UMD_RESOURCE_DEPTH &&
            !owns_backing_pages &&
            osvgpu_depth_layout_matches(desc->format, desc->width, desc->height, desc->pitch,
@@ -5255,12 +5256,12 @@ static NTSTATUS APIENTRY osvgpu_wddm_create_allocation(
         desc->pitch < (ULONGLONG)desc->width *
             (desc->flags == OSVGPU_UMD_RESOURCE_BUFFER ? 1u :
              desc->flags == OSVGPU_UMD_RESOURCE_DEPTH ?
-             osvgpu_depth_sample_bytes(desc->format) : sizeof(ULONG)))
+             osvgpu_depth_sample_bytes(desc->format) : osvgpu_color_texel_bytes(desc->format)))
         return osvgpu_wddm_mode_result(1, STATUS_INVALID_PARAMETER);
     if (desc->flags & OSVGPU_UMD_RESOURCE_TILED_MIPS) {
         struct osvgpu_mip_layout mip_layout;
         if (owns_backing_pages || osvgpu_mip_layout_from_resource(
-                desc->width, desc->height, desc->pitch, desc->allocation_bytes,
+                desc->format, desc->width, desc->height, desc->pitch, desc->allocation_bytes,
                 desc->flags, &mip_layout))
             return osvgpu_wddm_mode_result(1, STATUS_INVALID_PARAMETER);
     }
@@ -5864,6 +5865,8 @@ static NTSTATUS APIENTRY osvgpu_wddm_render_clear_only(
         return STATUS_INVALID_PARAMETER;
     }
     BOOLEAN depth = command.operation == OSVGPU_WDDM_COMMAND_CLEAR_DEPTH;
+    ULONG texel_bytes = depth ? osvgpu_depth_sample_bytes(command.format) :
+        osvgpu_color_texel_bytes(command.format);
     if (command.magic != OSVGPU_WDDM_COMMAND_MAGIC ||
         command.version != OSVGPU_WDDM_COMMAND_VERSION ||
         command.size != sizeof(command) ||
@@ -5871,12 +5874,9 @@ static NTSTATUS APIENTRY osvgpu_wddm_render_clear_only(
         command.allocation_index != 0 || command.reserved != 0 ||
         command.width == 0 || command.height == 0 ||
         command.width > 0xffffu || command.height > 0xffffu ||
-        command.pitch < (ULONGLONG)command.width *
-            (depth ? osvgpu_depth_sample_bytes(command.format) : sizeof(ULONG)) ||
+        !texel_bytes || command.pitch < (ULONGLONG)command.width * texel_bytes ||
         (ULONGLONG)command.pitch * command.height > MAXULONG ||
-        (depth ? (!osvgpu_depth_sample_bytes(command.format) ||
-                  command.rgba[3]) :
-                 !osvgpu_color32_storage(command.format))) {
+        (depth && command.rgba[3])) {
         osvgpu_wddm_record_qword(L"WddmRenderRejectStageTrace", 4u);
         return STATUS_INVALID_PARAMETER;
     }
@@ -5901,7 +5901,8 @@ static NTSTATUS APIENTRY osvgpu_wddm_render_clear_only(
 
     BOOLEAN tiled = !depth && allocation->desc.flags ==
         (OSVGPU_UMD_RESOURCE_TILED_MIPS | (1u << OSVGPU_UMD_RESOURCE_MIP_SHIFT));
-    if (!depth && allocation->desc.flags && !tiled)
+    if (!depth && !tiled &&
+        (allocation->desc.flags || texel_bytes != sizeof(ULONG)))
         return STATUS_INVALID_PARAMETER;
 
     if ((depth ? osvgpu_encode_c997_depth_clear(allocation->gpu_virtual_address,

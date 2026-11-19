@@ -31,14 +31,18 @@ static int color_target(const struct osvgpu_draw_allocation *a)
 {
     const uint32_t tiled = OSVGPU_UMD_RESOURCE_TILED_MIPS |
         (1u << OSVGPU_UMD_RESOURCE_MIP_SHIFT);
+    const uint32_t texel_bytes = osvgpu_color_texel_bytes(a->format);
     if (!mapped(a) || !a->width || !a->height || a->width > 65535 ||
-        a->height > 65535 || !osvgpu_color32_storage(a->format))
+        a->height > 65535 || !texel_bytes)
         return 0;
-    if (a->flags == tiled)
+    if (a->flags == tiled) {
+        struct osvgpu_mip_layout layout;
         return a->bytes <= OSVGPU_RESOURCE_MAX_BYTES &&
-            osvgpu_depth_layout_matches(OSVGPU_DXGI_FORMAT_D32_FLOAT,a->width,
-                a->height,a->pitch,(uint32_t)a->bytes);
-    return !a->flags && !(a->pitch % 128) && a->pitch >= (uint64_t)a->width*4 &&
+            !osvgpu_mip_layout_from_resource(a->format, a->width, a->height,
+                a->pitch, (uint32_t)a->bytes, a->flags, &layout);
+    }
+    return texel_bytes == 4 && !a->flags &&
+        !(a->pitch % 128) && a->pitch >= (uint64_t)a->width * texel_bytes &&
         (uint64_t)a->pitch*a->height <= a->bytes;
 }
 
@@ -480,7 +484,8 @@ static void emit_color_target(uint32_t *push, size_t *words, unsigned slot,
     const uint32_t method = 0x0800 + slot*64;
     const int tiled = target->flags != 0;
     const uint32_t address[] = { (uint32_t)(target->gpu_va >> 32),(uint32_t)target->gpu_va };
-    const uint32_t extent[] = { tiled ? target->pitch/4 : target->pitch,target->height };
+    const uint32_t texel_bytes = osvgpu_color_texel_bytes(osvgpu_rgba8_storage_format(target->format));
+    const uint32_t extent[] = { tiled ? target->pitch / texel_bytes : target->pitch, target->height };
     /* C997 A8BL8GL8RL8 / A8RL8GL8BL8 select linear blending and sRGB stores. */
     const uint32_t layout[] = { osvgpu_color_target_format(target->format),
         tiled ? 0 : 0x1000 };
@@ -847,8 +852,7 @@ static int build_mrt_state(const struct osvgpu_wddm_mrt_draw *packet,
             return OSVGPU_DRAW_INVALID;
         if (!i) targets[i].format = base->format;
         else if (reference & OSVGPU_DRAW_TARGET_SRGB) {
-            if (!OSVGPU_ESCAPE_FORMAT_IS_RGBA8(targets[i].format))
-                return OSVGPU_DRAW_INVALID;
+            if (!OSVGPU_ESCAPE_FORMAT_IS_RGBA8(targets[i].format)) return OSVGPU_DRAW_INVALID;
             targets[i].format = targets[i].format == OSVGPU_ESCAPE_FORMAT_R8G8B8A8_UNORM ?
                 OSVGPU_DXGI_FORMAT_RGBA8_SRGB : OSVGPU_DXGI_FORMAT_BGRA8_SRGB;
         }

@@ -58,6 +58,15 @@ static void test_resource_copies(void)
         unsigned row=i/40,col=i%40;
         assert(copy_dst[i]==(row<2 && col>=8 && col<16?copy_src[(row+1)*32+col-4]:0xa5));
     }
+    src.desc.format=dst.desc.format=DXGI_FORMAT_R16G16B16A16_FLOAT;
+    copy_reset();
+    region(h,dh,0,2,0,0,sh,0,&box);
+    assert(d.last_error==S_OK && copy_locks==2 && copy_unlocks==1 && !copy_outstanding);
+    for(unsigned i=0;i<sizeof(copy_dst);i++){
+        const unsigned row=i/40,col=i%40;
+        assert(copy_dst[i]==(row<2 && col>=16 && col<32?copy_src[(row+1)*32+col-8]:0xa5));
+    }
+    src.desc.format=dst.desc.format=DXGI_FORMAT_B8G8R8A8_UNORM;
     /* Deferred-to-Map copies would wrongly observe this subsequent source write. */
     copy_reset();osvgpu_copy_resource(h,dh,sh);assert(d.last_error==S_OK);
     memset(copy_src,0x42,sizeof(copy_src));
