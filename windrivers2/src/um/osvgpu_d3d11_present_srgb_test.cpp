@@ -248,6 +248,19 @@ static bool run(HWND window, bool warp, bool bgra, bool srgb, const char *mode, 
         CHECK(compositor->WaitForCommitCompletion());
     } else {
         CHECK(factory->CreateSwapChainForHwnd(device.Get(), window, &desc, nullptr, nullptr, &chain));
+        MONITORINFOEXW monitor = {};
+        monitor.cbSize = sizeof(monitor);
+        if (GetMonitorInfoW(MonitorFromWindow(window, MONITOR_DEFAULTTONULL), &monitor))
+            printf("WindowDisplay=%ls Visible=%d Minimized=%d\n",
+                monitor.szDevice, IsWindowVisible(window), IsIconic(window));
+        ComPtr<IDXGIOutput> output;
+        const HRESULT output_status = chain->GetContainingOutput(&output);
+        if (check("GetContainingOutput", output_status)) {
+            DXGI_OUTPUT_DESC output_desc = {};
+            if (check("GetOutputDesc", output->GetDesc(&output_desc)))
+                printf("SwapChainDisplay=%ls Attached=%d\n",
+                    output_desc.DeviceName, output_desc.AttachedToDesktop);
+        }
     }
 
     ComPtr<ID3D11Texture2D> buffer;
