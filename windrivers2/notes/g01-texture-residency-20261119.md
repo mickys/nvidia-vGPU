@@ -77,8 +77,9 @@ the expected red pixel and reported a healthy device before querying.
 The public query returned `S_OK` and status 2. The immediately following
 device-status check returned `0x887A0020`, and the process exited 2.
 
-The OSVGPU ETW payloads containing PID `0x1530` show one queried
-allocation, callback HRESULT `S_OK`, callback residency 2
+Four decoded OSVGPU ETW events identify process 5424 and thread 5452
+in their headers. Between 17:32:51.3272524 and 17:32:51.3277616 UTC
+they show one queried allocation, callback HRESULT `S_OK`, callback residency 2
 (shared memory), and UMD DDI result `0x08760876`
 (`S_RESIDENT_IN_SHARED_MEMORY`). The Windows SDK defines that status
 as `MAKE_D3DSTATUS(2166)`, and the DXGI DDI contract explicitly requires
@@ -88,8 +89,9 @@ discriminator is whether the same runtime behavior occurs after querying
 the already rendered target, with a no-query control on the same build.
 Keep the separate gray-flip finding open.
 
-Raw probe output and ETW capture are in
-`/tmp/g01-residency-b3SFSE/result.txt` and `residency.etl`.
+Raw probe output, ETW capture, and the exported event headers with hex
+UTF-16LE payloads are in `/tmp/g01-residency-b3SFSE/`
+(`result.txt`, `residency.etl`, and `probe-events.xml.txt`).
 
 ## Regression
 
