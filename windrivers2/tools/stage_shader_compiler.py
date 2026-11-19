@@ -11,6 +11,13 @@ import subprocess
 ROOT = Path(__file__).resolve().parents[1]
 SYSTEM = {'kernel32.dll', 'msvcrt.dll', 'ntdll.dll', 'userenv.dll',
           'ws2_32.dll', 'bcryptprimitives.dll'}
+REQUIRED_EXPORTS = {
+    'osvgpu-shader-compiler.dll': {'osvgpu_compiler_compile', 'osvgpu_compiler_free'},
+    'libvkd3d-shader-1.dll': {
+        'vkd3d_shader_compile', 'vkd3d_shader_serialize_dxbc',
+        'vkd3d_shader_free_messages', 'vkd3d_shader_free_shader_code',
+    },
+}
 PAYLOAD = {
     'osvgpu-shader-compiler.dll': ROOT / 'build/mesa-nak-windows/src/nouveau/compiler/osvgpu-shader-compiler.dll',
     'libvkd3d-shader-1.dll': ROOT / 'build/vkd3d-windows/.libs/libvkd3d-shader-1.dll',
@@ -18,23 +25,32 @@ PAYLOAD = {
     'libwinpthread-1.dll': ROOT / 'build/mesa-nak-windows/src/nouveau/compiler/libwinpthread-1.dll',
 }
 
-def imports(path, objdump):
+def inspect_dll(path, objdump):
     output = subprocess.check_output([objdump, '-p', str(path)], text=True)
     if 'file format pei-x86-64' not in output:
         raise ValueError(f'not an amd64 PE payload: {path}')
-    return sorted(set(re.findall(r'DLL Name:\s*(\S+)', output)))
+    imports = sorted(set(re.findall(r'DLL Name:\s*(\S+)', output)))
+    _, _, export_table = output.partition('[Ordinal/Name Pointer] Table')
+    exports = set(re.findall(r'^[ \t]*\[\s*\d+\][^\n]*[ \t](\w+)[ \t]*$',
+                             export_table.split('\n\n', 1)[0], re.MULTILINE))
+    return imports, exports
 
 def stage(destination, objdump, payload, mesa, vkd3d):
     manifest = {'scope': 'Unsigned compiler source payload; signing changes package hashes', 'files': {}}
     # Validate every source before creating or mutating the destination.
     for name, source in payload.items():
-        deps = imports(source, objdump)
+        deps, exports = inspect_dll(source, objdump)
         missing = [dep for dep in deps if dep.lower() not in payload
                    and dep.lower() not in SYSTEM and not dep.lower().startswith('api-ms-win-')]
         if missing:
             raise ValueError(f'{name}: unpackaged imports: {missing}')
+        required = REQUIRED_EXPORTS.get(name, set())
+        missing_exports = required - exports
+        if missing_exports:
+            raise ValueError(f'{name}: missing shader ABI exports: {sorted(missing_exports)}')
         manifest['files'][name] = {'source': str(source.relative_to(ROOT) if source.is_relative_to(ROOT) else source),
-            'sha256': hashlib.sha256(source.read_bytes()).hexdigest(), 'imports': deps}
+            'sha256': hashlib.sha256(source.read_bytes()).hexdigest(), 'imports': deps,
+            'required_exports': sorted(required)}
     notices = [vkd3d / name for name in ('COPYING', 'LICENSE', 'AUTHORS')]
     notices += [mesa / 'docs/license.rst']
     notices += sorted((mesa / 'licenses').rglob('*'))
@@ -51,7 +67,7 @@ def stage(destination, objdump, payload, mesa, vkd3d):
         shutil.copyfile(source, destination / name)
     (destination / 'osvgpu-compiler-notices.txt').write_text('\n'.join(sections))
     (destination / 'compiler-source-manifest.json').write_text(json.dumps(manifest, indent=2) + '\n')
-    print(f'Staged {len(PAYLOAD)} amd64 compiler DLLs; import closure complete')
+    print(f'Staged {len(payload)} amd64 compiler DLLs; imports and shader ABI exports verified')
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
