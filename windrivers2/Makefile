@@ -22,7 +22,7 @@ $(BUILD)/test_wire: src/wire.c tests/test_wire.c include/osvgpu/wire.h include/o
 	mkdir -p $(BUILD)
 	$(CC) $(CFLAGS) -o $@ src/wire.c tests/test_wire.c
 
-$(BUILD)/test_draw: include/osvgpu/texture.h include/osvgpu/mip_layout.h src/draw.c src/wire.c tests/test_draw.c include/osvgpu/draw.h include/osvgpu/umd_protocol.h include/osvgpu/wire.h
+$(BUILD)/test_draw: include/osvgpu/texture.h include/osvgpu/escape.h include/osvgpu/mip_layout.h src/draw.c src/wire.c tests/test_draw.c include/osvgpu/draw.h include/osvgpu/umd_protocol.h include/osvgpu/wire.h
 	mkdir -p $(BUILD)
 	$(CC) $(CFLAGS) -o $@ src/draw.c src/wire.c tests/test_draw.c
 
@@ -111,7 +111,7 @@ $(BUILD)/wddm.obj: src/kmd/wddm.c src/kmd/osvgpu_wddm_mpo.inc include/osvgpu/tex
 	mkdir -p $(BUILD)
 	$(CLANG) $(WDDM_CFLAGS) $(WDDM_DEBUG_CFLAGS) -c -o $@ $<
 
-$(BUILD)/draw-wddm.obj: src/draw.c include/osvgpu/texture.h include/osvgpu/mip_layout.h include/osvgpu/draw.h include/osvgpu/umd_protocol.h include/osvgpu/wire.h $(BUILD)/kmd-symbols.config
+$(BUILD)/draw-wddm.obj: src/draw.c include/osvgpu/texture.h include/osvgpu/escape.h include/osvgpu/mip_layout.h include/osvgpu/draw.h include/osvgpu/umd_protocol.h include/osvgpu/wire.h $(BUILD)/kmd-symbols.config
 	$(CLANG) $(WDDM_CFLAGS) $(WDDM_DEBUG_CFLAGS) -c -o $@ $<
 
 $(BUILD)/wire-wddm.obj: src/wire.c include/osvgpu/wire.h include/osvgpu/mip_layout.h include/osvgpu/escape.h $(BUILD)/kmd-symbols.config
@@ -211,7 +211,7 @@ $(BUILD)/umd-trace.config: FORCE
 	mkdir -p $(BUILD)
 	@if ! test -f $@ || test "$$(cat $@)" != "$(OSVGPU_DDI_TRACE) $(OSVGPU_ENABLE_D3D10_CLEAR) $(OSVGPU_D3D_UMD_INTERFACE_VERSION) $(OSVGPU_EXPERIMENTAL_D3D10_1)"; then echo "$(OSVGPU_DDI_TRACE) $(OSVGPU_ENABLE_D3D10_CLEAR) $(OSVGPU_D3D_UMD_INTERFACE_VERSION) $(OSVGPU_EXPERIMENTAL_D3D10_1)" > $@; fi
 
-$(BUILD)/osvgpu-wddm-umd.dll: src/um/osvgpu_umd_stub.c include/osvgpu/texture.h include/osvgpu/mip_layout.h src/um/osvgpu_umd_shader.inc src/um/osvgpu_umd_pipeline.inc src/um/osvgpu_umd_states.inc src/um/osvgpu_umd_draw.inc src/um/osvgpu_umd_copy.inc src/um/osvgpu_umd_mip.inc include/osvgpu/draw.h src/shader.c include/osvgpu/shader.h include/osvgpu/compiler.h $(BUILD)/umd-version.obj include/osvgpu/umd_protocol.h include/osvgpu/wire.h include/dxmini.h Makefile $(BUILD)/umd-trace.config
+$(BUILD)/osvgpu-wddm-umd.dll: src/um/osvgpu_umd_stub.c include/osvgpu/texture.h include/osvgpu/escape.h include/osvgpu/mip_layout.h src/um/osvgpu_umd_shader.inc src/um/osvgpu_umd_pipeline.inc src/um/osvgpu_umd_states.inc src/um/osvgpu_umd_draw.inc src/um/osvgpu_umd_copy.inc src/um/osvgpu_umd_mip.inc include/osvgpu/draw.h src/shader.c include/osvgpu/shader.h include/osvgpu/compiler.h $(BUILD)/umd-version.obj include/osvgpu/umd_protocol.h include/osvgpu/wire.h include/dxmini.h Makefile $(BUILD)/umd-trace.config
 	test -f "$(WDK_UM)/d3d10umddi.h" -a -f "$(SDK_UM)/dxgiddi.h"
 	mkdir -p $(BUILD)
 	$(WINCC) -std=c11 -Wall -Wextra -Werror -Iinclude \
@@ -257,6 +257,11 @@ $(BUILD)/osvgpu-d3d11-surface-test.exe: src/um/osvgpu_d3d11_surface_test.cpp src
 	mkdir -p $(BUILD)
 	$(WINCXX) -std=c++17 -Wall -Wextra -Werror -fno-exceptions -fno-rtti \
 	  -static -municode -o $@ $< -ld3d11 -ldxgi
+
+$(BUILD)/osvgpu-d3d11-srgb-test.exe: src/um/osvgpu_d3d11_srgb_test.cpp src/um/osvgpu_test_adapter.hpp
+	mkdir -p $(BUILD)
+	$(WINCXX) -std=c++17 -Wall -Wextra -Werror -fno-exceptions -fno-rtti \
+	  -static -o $@ $< -ld3d11 -ldxgi -ld3dcompiler
 
 $(BUILD)/osvgpu-d3d11-clear-test.exe: src/um/osvgpu_d3d11_clear_test.cpp src/um/osvgpu_test_adapter.hpp
 	mkdir -p $(BUILD)
@@ -328,7 +333,7 @@ $(BUILD)/osvgpu-d3d10-cbuf-test.exe: src/um/osvgpu_d3d10_draw_test.cpp
 	$(CLANGXX) --target=x86_64-w64-windows-gnu -std=c++17 -Wall -Wextra -Werror \
 	  -DOSVGPU_CBUF_MATRIX=1 -fno-exceptions -fno-rtti -nostdlib++ -municode -o $@ $< -ld3d10 -ldxgi
 
-$(BUILD)/test_texture: tests/test_texture.c include/osvgpu/texture.h include/osvgpu/draw.h include/osvgpu/mip_layout.h include/osvgpu/umd_protocol.h
+$(BUILD)/test_texture: tests/test_texture.c include/osvgpu/texture.h include/osvgpu/escape.h include/osvgpu/draw.h include/osvgpu/mip_layout.h include/osvgpu/umd_protocol.h
 	mkdir -p $(BUILD)
 	$(CC) $(CFLAGS) -o $@ tests/test_texture.c
 
