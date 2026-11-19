@@ -6546,8 +6546,7 @@ done:
     return status;
 }
 
-/* The current clear command embeds GPU virtual addresses and has no patch
- * sites. Accept empty patch submissions; reject commands that need fixups. */
+/* Rewrite adjacent high/low GPU address dwords inside the submitted range. */
 static NTSTATUS APIENTRY osvgpu_wddm_patch_dma_buffer(
     HANDLE adapter_handle, IN_CONST_PDXGKARG_PATCH args)
 {
@@ -6567,7 +6566,8 @@ static NTSTATUS APIENTRY osvgpu_wddm_patch_dma_buffer(
         (args->DmaBufferSubmissionStartOffset !=
              args->DmaBufferSubmissionEndOffset && args->pDmaBuffer == NULL) ||
         (args->PatchLocationListSubmissionLength != 0 &&
-             (args->pPatchLocationList == NULL || args->pAllocationList == NULL)))
+             (args->pDmaBuffer == NULL || args->pPatchLocationList == NULL ||
+              args->pAllocationList == NULL)))
         return STATUS_INVALID_PARAMETER;
     for (i = 0; i < args->PatchLocationListSubmissionLength; ++i) {
         const D3DDDI_PATCHLOCATIONLIST *patch =
@@ -6577,9 +6577,10 @@ static NTSTATUS APIENTRY osvgpu_wddm_patch_dma_buffer(
         ULONG offset = patch->PatchOffset;
         ULONGLONG gpu_va;
         if (patch->AllocationIndex >= args->AllocationListSize ||
-            args->DmaBufferSize < 2u * sizeof(ULONG) ||
             offset % sizeof(ULONG) != 0 ||
-            offset > args->DmaBufferSize - 2u * sizeof(ULONG) ||
+            offset < args->DmaBufferSubmissionStartOffset ||
+            offset > args->DmaBufferSubmissionEndOffset ||
+            args->DmaBufferSubmissionEndOffset - offset < 2u * sizeof(ULONG) ||
             patch->AllocationOffset != 0 ||
             patch->SplitOffset != 0 || patch->DriverId != 0)
             return STATUS_INVALID_PARAMETER;
