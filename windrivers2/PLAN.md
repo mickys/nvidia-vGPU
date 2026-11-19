@@ -13744,3 +13744,14 @@ counts. A direct `GetPixel` at the owned center independently returned
 black instead of red. This reproduces the mismatch with synchronized
 bitmap access and a direct screen read. See
 `out/wgl-354.Rx6v2g/qualification-gdiflush.log`.
+
+The kernel Present callback emits 2D commands with the source and
+destination addresses already encoded, leaving its output patch list
+unchanged. The documented WDDM Present contract calls for allocation
+patch entries even with pre-patched addresses. OSVGPU uses its own GPU
+addresses for pinned backing and already has a Patch callback that can
+write those addresses. Any change to emit patch entries must verify the
+scheduler's allocation indices, offsets and capacity on the native path.
+The current evidence has no per-request attribution connecting the
+missing entries to either the large-window discard failure or gray flip.
+[Microsoft Present callback contract](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/d3dkmddi/nc-d3dkmddi-dxgkddi_present)
