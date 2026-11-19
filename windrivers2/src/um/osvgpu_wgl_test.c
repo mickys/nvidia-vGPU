@@ -2,6 +2,7 @@
 #include <windows.h>
 #include <GL/gl.h>
 #include <stdio.h>
+#include <math.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -569,15 +570,164 @@ static void draw_depth_triangle(GLfloat z, const GLubyte color[4])
     glEnd();
 }
 
-static BOOL check_depth_pixel(const char *step, GLint x, GLint y, const GLubyte expected[4])
+static BOOL check_pixel(const char *step, GLint x, GLint y, const GLubyte expected[4])
 {
     GLubyte pixel[4] = {0};
     glReadPixels(x, y, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, pixel);
     const GLenum error = glGetError();
     const BOOL matches = error == GL_NO_ERROR && memcmp(pixel, expected, sizeof(pixel)) == 0;
-    printf("Depth %s pixel=%u,%u,%u,%u error=%#x match=%d\n",
+    printf("%s pixel=%u,%u,%u,%u error=%#x match=%d\n",
            step, pixel[0], pixel[1], pixel[2], pixel[3], error, (int)matches);
     return matches;
+}
+
+static void draw_lit_quad(GLenum mode, BOOL reverse)
+{
+    glBegin(mode);
+    if (mode == GL_QUAD_STRIP) {
+        // Put the strip on pixel centers so y = 7 samples exactly 7/15.
+        glNormal3f(0, 0, -1);
+        glVertex2f(-31.0f/32, -15.0f/16);
+        glVertex2f(1.0f/32, -15.0f/16);
+        glNormal3f(0, 0, 1);
+        glVertex2f(-31.0f/32, 15.0f/16);
+        glVertex2f(1.0f/32, 15.0f/16);
+    } else {
+        glNormal3f(0, 0, 1);
+        glVertex2f(-1, -1);
+        glVertex2f(reverse ? -1 : 1, reverse ? 1 : -1);
+        glVertex2f(1, 1);
+        glVertex2f(reverse ? 1 : -1, reverse ? -1 : 1);
+    }
+    glEnd();
+}
+
+static BOOL check_lighting(void)
+{
+    const GLfloat direction[4] = {1, 0, 0, 0};
+    const GLfloat red_material[4] = {1, 0, 0, 1}, no_ambient[4] = {0, 0, 0, 1};
+    const GLubyte red[4] = {255, 0, 0, 255}, scaled_red[4] = {51, 0, 0, 255},
+                  black[4] = {0, 0, 0, 255}, green[4] = {0, 255, 0, 255};
+    GLint shade = 0, lights = 0, cull = 0, winding = 0;
+    GLfloat normal[3];
+    glGetIntegerv(GL_SHADE_MODEL, &shade);
+    glGetIntegerv(GL_MAX_LIGHTS, &lights);
+    glGetIntegerv(GL_CULL_FACE_MODE, &cull);
+    glGetIntegerv(GL_FRONT_FACE, &winding);
+    glGetFloatv(GL_CURRENT_NORMAL, normal);
+    if (shade != GL_SMOOTH || lights != 8 || cull != GL_BACK || winding != GL_CCW ||
+        normal[0] != 0 || normal[1] != 0 || normal[2] != 1 ||
+        glIsEnabled(GL_LIGHTING) || glIsEnabled(GL_LIGHT0) ||
+        glIsEnabled(GL_NORMALIZE) || glIsEnabled(GL_CULL_FACE) || glGetError())
+        return FALSE;
+
+    glMatrixMode(GL_PROJECTION);
+    glLoadIdentity();
+    glMatrixMode(GL_MODELVIEW);
+    glLoadIdentity();
+    glTranslatef(3, 2, -5);
+    glRotatef(-90, 0, 1, 0);
+    // Light position uses modelview at the call, even with projection selected.
+    glMatrixMode(GL_PROJECTION);
+    glLightfv(GL_LIGHT0, GL_POSITION, direction);
+    GLfloat eye_position[4];
+    glGetLightfv(GL_LIGHT0, GL_POSITION, eye_position);
+    if (fabsf(eye_position[0]) > 1.e-6f || eye_position[1] != 0 ||
+        eye_position[2] != 1 || eye_position[3] != 0)
+        return FALSE;
+    glMatrixMode(GL_MODELVIEW);
+    glLoadIdentity();
+    glScalef(1, 1, 5);
+    glEnable(GL_LIGHTING);
+    glEnable(GL_LIGHT0);
+    glMaterialfv(GL_FRONT, GL_AMBIENT_AND_DIFFUSE, red_material);
+    glMaterialfv(GL_FRONT, GL_AMBIENT, no_ambient);
+    glClearColor(0, 0, 0, 1);
+    glClear(GL_COLOR_BUFFER_BIT);
+    glShadeModel(GL_FLAT);
+    draw_lit_quad(GL_QUAD_STRIP, FALSE);
+    if (!check_pixel("Lighting flat strip first triangle", 12, 2, scaled_red) ||
+        !check_pixel("Lighting flat strip second triangle", 3, 13, scaled_red))
+        return FALSE;
+
+    glEnable(GL_NORMALIZE);
+    glGetIntegerv(GL_SHADE_MODEL, &shade);
+    GLboolean normalize = GL_FALSE;
+    glGetBooleanv(GL_NORMALIZE, &normalize);
+    if (shade != GL_FLAT || !normalize || !glIsEnabled(GL_LIGHTING) || !glIsEnabled(GL_LIGHT0))
+        return FALSE;
+    draw_lit_quad(GL_QUAD_STRIP, FALSE);
+    if (!check_pixel("Lighting normalized strip", 12, 2, red))
+        return FALSE;
+    glShadeModel(GL_SMOOTH);
+    draw_lit_quad(GL_QUAD_STRIP, FALSE);
+    if (!check_pixel("Lighting smooth strip 7/15", 8, 7, (GLubyte[4]){119, 0, 0, 255}))
+        return FALSE;
+
+    // The four corners see a cosine of 4/5 before the 1/2 attenuation.
+    const GLfloat point[4] = {0, 0, 1.88561808f, 1};
+    const GLfloat back_material[4] = {0, 1, 0, .5f};
+    GLfloat stored[4];
+    glMaterialfv(GL_BACK, GL_DIFFUSE, back_material);
+    glGetMaterialfv(GL_BACK, GL_DIFFUSE, stored);
+    if (memcmp(stored, back_material, sizeof(stored)))
+        return FALSE;
+    glLoadIdentity();
+    glLightfv(GL_LIGHT0, GL_POSITION, point);
+    glLightf(GL_LIGHT0, GL_CONSTANT_ATTENUATION, 2);
+    draw_lit_quad(GL_QUADS, TRUE);
+    if (!check_pixel("Lighting positional attenuation and one-sided back",
+                     8, 8, (GLubyte[4]){102, 0, 0, 255}))
+        return FALSE;
+
+    glDisable(GL_LIGHT0);
+    draw_lit_quad(GL_QUADS, FALSE);
+    if (!check_pixel("Lighting disabled light", 8, 8, black))
+        return FALSE;
+    glDisable(GL_LIGHTING);
+    glEnable(GL_CULL_FACE);
+    glClear(GL_COLOR_BUFFER_BIT);
+    glColor3ub(0, 255, 0);
+    draw_lit_quad(GL_QUADS, TRUE);
+    if (!check_pixel("Cull clockwise back", 8, 8, black))
+        return FALSE;
+    draw_lit_quad(GL_QUADS, FALSE);
+    if (!check_pixel("Cull preserves counterclockwise front", 8, 8, green))
+        return FALSE;
+    glFrontFace(GL_CW);
+    glClear(GL_COLOR_BUFFER_BIT);
+    draw_lit_quad(GL_QUADS, FALSE);
+    if (!check_pixel("FrontFace CW reverses culling", 8, 8, black))
+        return FALSE;
+    glCullFace(GL_FRONT);
+    draw_lit_quad(GL_QUADS, FALSE);
+    if (!check_pixel("Cull front preserves back", 8, 8, green))
+        return FALSE;
+
+    glBegin(GL_TRIANGLES);
+    glMaterialfv(GL_FRONT, GL_DIFFUSE, red_material);
+    glNormal3f(0, 0, 1);
+    glEnd();
+    if (glGetError() != GL_NO_ERROR)
+        return FALSE;
+    glBegin(GL_TRIANGLES);
+    glLightfv(GL_LIGHT0, GL_POSITION, direction);
+    glEnd();
+    if (glGetError() != GL_INVALID_OPERATION)
+        return FALSE;
+    glShadeModel(GL_LIGHTING);
+    if (glGetError() != GL_INVALID_ENUM)
+        return FALSE;
+    glEnable(GL_POSITION);
+    if (glGetError() != GL_INVALID_ENUM)
+        return FALSE;
+    glCullFace(GL_BACK);
+    glFrontFace(GL_CCW);
+    glDisable(GL_CULL_FACE);
+    glDisable(GL_NORMALIZE);
+    glLoadIdentity();
+    printf("Lighting state and exact pixels passed\n");
+    return glGetError() == GL_NO_ERROR;
 }
 
 static BOOL check_depth(HWND wnd)
@@ -606,21 +756,21 @@ static BOOL check_depth(HWND wnd)
     draw_depth_triangle(-0.5f, green);
     draw_depth_triangle(0.5f, red);
     draw_depth_triangle(-0.5f, red);
-    if (!check_depth_pixel("LESS near, far and equal", x, y, green))
+    if (!check_pixel("Depth LESS near, far and equal", x, y, green))
         return FALSE;
 
     glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
     draw_depth_triangle(0.5f, red);
     draw_depth_triangle(-0.5f, green);
-    if (!check_depth_pixel("LESS far then near", x, y, green))
+    if (!check_pixel("Depth LESS far then near", x, y, green))
         return FALSE;
     glClear(GL_COLOR_BUFFER_BIT);
     draw_depth_triangle(0.5f, red);
-    if (!check_depth_pixel("color-only clear keeps depth", x, y, black))
+    if (!check_pixel("Depth color-only clear keeps depth", x, y, black))
         return FALSE;
     glClear(GL_DEPTH_BUFFER_BIT);
     draw_depth_triangle(0.5f, red);
-    if (!check_depth_pixel("depth-only clear admits far", x, y, red))
+    if (!check_pixel("Depth depth-only clear admits far", x, y, red))
         return FALSE;
 
     glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
@@ -628,7 +778,7 @@ static BOOL check_depth(HWND wnd)
     draw_depth_triangle(-0.5f, green);
     glDepthMask(GL_TRUE);
     draw_depth_triangle(0.5f, red);
-    if (!check_depth_pixel("masked draw preserves depth", x, y, red))
+    if (!check_pixel("Depth masked draw preserves depth", x, y, red))
         return FALSE;
     glDepthMask(GL_FALSE);
     glClearDepth(2.0);
@@ -636,19 +786,19 @@ static BOOL check_depth(HWND wnd)
     glDepthMask(GL_TRUE);
     glClear(GL_COLOR_BUFFER_BIT);
     draw_depth_triangle(0.75f, red);
-    if (!check_depth_pixel("masked clear preserves depth", x, y, black))
+    if (!check_pixel("Depth masked clear preserves depth", x, y, black))
         return FALSE;
 
     glClearDepth(-1.0);
     glClear(GL_DEPTH_BUFFER_BIT);
     draw_depth_triangle(-0.5f, green);
-    if (!check_depth_pixel("LESS rejects against clamped zero", x, y, black))
+    if (!check_pixel("Depth LESS rejects against clamped zero", x, y, black))
         return FALSE;
     glDepthFunc(GL_GREATER);
     draw_depth_triangle(-0.5f, green);
     draw_depth_triangle(0.5f, red);
     draw_depth_triangle(-0.5f, green);
-    if (!check_depth_pixel("GREATER selects far", x, y, red))
+    if (!check_pixel("Depth GREATER selects far", x, y, red))
         return FALSE;
 
     glDepthFunc(GL_LESS);
@@ -659,11 +809,11 @@ static BOOL check_depth(HWND wnd)
         return FALSE;
     draw_depth_triangle(-0.5f, green);
     draw_depth_triangle(0.5f, red);
-    if (!check_depth_pixel("disabled draws far last", x, y, red))
+    if (!check_pixel("Depth disabled draws far last", x, y, red))
         return FALSE;
     glEnable(GL_DEPTH_TEST);
     draw_depth_triangle(0.75f, green);
-    if (!check_depth_pixel("disabled draws leave depth clear", x, y, green))
+    if (!check_pixel("Depth disabled draws leave depth clear", x, y, green))
         return FALSE;
 
     if (!SetWindowPos(wnd, NULL, 0, 0, width * 2, height * 2, flags))
@@ -672,7 +822,7 @@ static BOOL check_depth(HWND wnd)
     glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
     draw_depth_triangle(-0.5f, green);
     draw_depth_triangle(0.5f, red);
-    if (!check_depth_pixel("resized beyond old attachment", width + 2, y, green))
+    if (!check_pixel("Depth resized beyond old attachment", width + 2, y, green))
         return FALSE;
 
     if (!SetWindowPos(wnd, NULL, 0, 0, 0, 0, flags))
@@ -686,7 +836,7 @@ static BOOL check_depth(HWND wnd)
     draw_depth_triangle(0.5f, red);
     draw_depth_triangle(-0.5f, green);
     draw_depth_triangle(0.5f, red);
-    if (!check_depth_pixel("restored same size after zero", width + 2, y, green) ||
+    if (!check_pixel("Depth restored same size after zero", width + 2, y, green) ||
         !SetWindowPos(wnd, NULL, 0, 0, width, height, flags))
         return FALSE;
     glViewport(0, 0, width, height);
@@ -838,6 +988,7 @@ int main(int argc, char **argv)
         check_quad(GL_POLYGON, generic) &&
         check_point_or_line(GL_POINTS) && check_point_or_line(GL_LINES) &&
         check_point_or_line(GL_LINE_STRIP) && check_point_or_line(GL_LINE_LOOP) &&
+        (generic || check_lighting()) &&
         (!depth || (check_depth(wnd) && check_depth_present(wnd, dc))) &&
         (generic || check_draw_and_swap(wnd, dc, frames)))
         result = 0;

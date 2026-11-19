@@ -12,7 +12,7 @@ Use the following cases to establish completion.
 | Desktop | Correct visible pixels on native discard, HWND flip sequential, HWND flip discard, and attached DirectComposition, with a sustained session and no device loss or shell crash | Discard has passed 362 samples on G01. Flip shows gray on G01 and G03 despite correct pre-present pixels. Application-owned shared textures passed on G01. |
 | Direct3D applications | Native D3D10/11 controls with verified readbacks, plus a representative hardware game or benchmark with visible output through launch, rendering and resize | Combined .340 textured MRT and FP16 passed. .343 FP16 and event-query shared handoff passed. G02 .344 initialized D3D11 Tutorial07, but all 958 NVIDIA Presents reported `DXGI_STATUS_OCCLUDED`. The games path has an unresolved TDR. |
 | Stock browsers | Hardware WebGL 1 and 2 in a stock browser with sandbox and application control enabled, identified hardware adapter, exact readback and visible canvas | WARP passes. Brave hardware fails before context creation. Code Integrity signing rejection and Viz failure require separate evidence. |
-| OpenGL | Standard WGL loads the signed opt-in ICD, renders a representative OpenGL application and passes visible swaps, resize and an exact readback suite | G04 .352 passed depth-free and D16 modes, with 300 visible swaps per mode and 42 matching desktop samples. Mesa wglgears now selects hardware format 2 and stops at `glLightfv(GL_LIGHT0, GL_POSITION, pos)` with `GL_INVALID_OPERATION`. |
+| OpenGL | Standard WGL loads the signed opt-in ICD, renders a representative OpenGL application and passes visible swaps, resize and an exact readback suite | G04 .353 passed exact lighting, culling and D16 readbacks, plus 300 swaps and 20 desktop samples on each hardware format. Mesa wglgears selects hardware D16 and reaches the unsupported display-list setup. |
 
 Treat flip presentation and warm restart as the highest-priority driver defects.
 Keep one owner per G01–G04 guest and batch related changes into a single candidate
@@ -13668,3 +13668,8 @@ BCD, persistent XML, private EFI/TPM identity and rollback integrity.
 
 See the [G04 .352 depth qualification record](notes/g04-wgl-352-depth-20261119.md)
 for probe, application, and rollback evidence.
+
+## G04 WGL .353 fixed-function qualification
+
+See the [G04 .353 lighting qualification record](notes/g04-wgl-353-lighting-20261119.md)
+for the Mesa call audit, native probe and rollback evidence.

@@ -9,7 +9,7 @@
 #include <type_traits>
 #include "osvgpu_gl_icd_abi.h"
 
-// Experimental amd64 ICD for color clear, immediate-mode triangles and swap.
+// Experimental amd64 ICD for immediate-mode fixed-function rendering and swap.
 namespace {
 constexpr LONG depth_free_format = 1, depth16_format = 2;
 constexpr UINT depth16_bits = 16;
@@ -36,6 +36,68 @@ Matrix multiply(const Matrix &left, const Matrix &right)
                 result.values[col * 4 + row] += left.values[k * 4 + row] * right.values[col * 4 + k];
     return result;
 }
+
+struct Vec3 {
+    GLfloat x, y, z;
+};
+
+GLfloat dot(Vec3 a, Vec3 b)
+{
+    return a.x*b.x + a.y*b.y + a.z*b.z;
+}
+
+Vec3 cross(Vec3 a, Vec3 b)
+{
+    return {a.y*b.z - a.z*b.y, a.z*b.x - a.x*b.z, a.x*b.y - a.y*b.x};
+}
+
+Vec3 normalized(Vec3 v)
+{
+    const auto length = std::hypot(v.x, v.y, v.z);
+    return length > 0 ? Vec3{v.x/length, v.y/length, v.z/length} : Vec3{};
+}
+
+Vec3 transform_normal(const Matrix &matrix, Vec3 n)
+{
+    const auto *m = matrix.values;
+    const Vec3 x = {m[0], m[1], m[2]}, y = {m[4], m[5], m[6]}, z = {m[8], m[9], m[10]};
+    // Columns of the inverse transpose of the modelview linear part.
+    const Vec3 a = cross(y, z), b = cross(z, x), c = cross(x, y);
+    const GLfloat det = dot(x, a);
+    if (det == 0)
+        return {}; // Singular modelview has undefined transformed normals.
+    return {(a.x*n.x + b.x*n.y + c.x*n.z)/det,
+            (a.y*n.x + b.y*n.y + c.y*n.z)/det,
+            (a.z*n.x + b.z*n.y + c.z*n.z)/det};
+}
+
+void transform(const Matrix &matrix, const GLfloat *input, GLfloat *output)
+{
+    for (UINT row = 0; row < 4; ++row) {
+        output[row] = 0;
+        for (UINT col = 0; col < 4; ++col)
+            output[row] += matrix.values[col * 4 + row] * input[col];
+    }
+}
+
+constexpr unsigned light_count = 8;
+
+struct Light {
+    bool enabled = false;
+    GLfloat ambient[4] = {0, 0, 0, 1};
+    GLfloat diffuse[4] = {0, 0, 0, 1};
+    GLfloat specular[4] = {0, 0, 0, 1};
+    GLfloat position[4] = {0, 0, 1, 0};
+    GLfloat attenuation[3] = {1, 0, 0};
+};
+
+struct Material {
+    GLfloat ambient[4] = {.2f, .2f, .2f, 1};
+    GLfloat diffuse[4] = {.8f, .8f, .8f, 1};
+    GLfloat specular[4] = {0, 0, 0, 1};
+    GLfloat emission[4] = {0, 0, 0, 1};
+    GLfloat shininess = 0;
+};
 
 struct Vertex {
     GLfloat position[4];
@@ -80,7 +142,51 @@ struct Context {
     ID3D11PixelShader *ps = nullptr;
     ID3D11InputLayout *layout = nullptr;
     ID3D11Buffer *vertex_buffer = nullptr;
-    ID3D11RasterizerState *raster = nullptr;
+    ID3D11RasterizerState *raster[2][3] = {};
+    bool lighting = false, normalize = false, cull = false;
+    GLenum shade = GL_SMOOTH, cull_face = GL_BACK, front_face = GL_CCW;
+    Light lights[light_count] = {};
+    Material front_material{}, back_material{};
+    Vec3 normal = {0, 0, 1};
+
+    Context(HDC dc, int format) : dc(dc), pixel_format(format)
+    {
+        for (unsigned i = 0; i < 3; ++i)
+            lights[0].diffuse[i] = lights[0].specular[i] = 1;
+    }
+
+    bool *capability(GLenum cap)
+    {
+        switch (cap) {
+        case GL_DEPTH_TEST: return &depth_test;
+        case GL_LIGHTING: return &lighting;
+        case GL_NORMALIZE: return &normalize;
+        case GL_CULL_FACE: return &cull;
+        default:
+            return cap >= GL_LIGHT0 && cap < GL_LIGHT0 + light_count ?
+                &lights[cap - GL_LIGHT0].enabled : nullptr;
+        }
+    }
+
+    HRESULT acquire_raster(ID3D11RasterizerState **out)
+    {
+        const unsigned winding = front_face == GL_CCW;
+        const auto mode = !cull || cull_face == GL_FRONT_AND_BACK ? D3D11_CULL_NONE :
+            cull_face == GL_FRONT ? D3D11_CULL_FRONT : D3D11_CULL_BACK;
+        auto &state = raster[winding][mode - D3D11_CULL_NONE];
+        if (!state) {
+            D3D11_RASTERIZER_DESC desc = {};
+            desc.FillMode = D3D11_FILL_SOLID;
+            desc.CullMode = mode;
+            desc.FrontCounterClockwise = winding;
+            desc.DepthClipEnable = TRUE;
+            const HRESULT hr = device->CreateRasterizerState(&desc, &state);
+            if (FAILED(hr))
+                return hr;
+        }
+        *out = state;
+        return S_OK;
+    }
     UINT width = 0, height = 0;
     bool viewport_set = false;
     GLint viewport_x = 0, viewport_y = 0;
@@ -123,7 +229,9 @@ struct Context {
         if (immediate) immediate->ClearState();
         invalidate_depth_state();
         if (vertex_buffer) vertex_buffer->Release();
-        if (raster) raster->Release();
+        for (auto &winding : raster)
+            for (auto *state : winding)
+                if (state) state->Release();
         if (layout) layout->Release();
         if (ps) ps->Release();
         if (vs) vs->Release();
@@ -295,12 +403,9 @@ struct Context {
             {"COLOR", 0, DXGI_FORMAT_R32G32B32A32_FLOAT, 0, 16, D3D11_INPUT_PER_VERTEX_DATA, 0},
         };
         ID3DBlob *vertex = nullptr, *pixel = nullptr;
-        D3D11_RASTERIZER_DESC raster_desc = {};
-        raster_desc.FillMode = D3D11_FILL_SOLID;
-        raster_desc.CullMode = D3D11_CULL_NONE;
-        raster_desc.DepthClipEnable = TRUE;
         D3D11_BUFFER_DESC vertices_desc = {};
-        vertices_desc.ByteWidth = sizeof(vertices);
+        // Flat strips and loops expand into individual line segments.
+        vertices_desc.ByteWidth = 2 * sizeof(vertices);
         vertices_desc.Usage = D3D11_USAGE_DYNAMIC;
         vertices_desc.BindFlags = D3D11_BIND_VERTEX_BUFFER;
         vertices_desc.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
@@ -315,7 +420,6 @@ struct Context {
                       pixel->GetBufferSize(), nullptr, &ps)) &&
             SUCCEEDED(device->CreateInputLayout(elements, ARRAYSIZE(elements),
                       vertex->GetBufferPointer(), vertex->GetBufferSize(), &layout)) &&
-            SUCCEEDED(device->CreateRasterizerState(&raster_desc, &raster)) &&
             SUCCEEDED(device->CreateBuffer(&vertices_desc, nullptr, &vertex_buffer));
         if (pixel) pixel->Release();
         if (vertex) vertex->Release();
@@ -423,7 +527,31 @@ void APIENTRY get_state(GLenum name, Scalar *values)
         else
             values[index] = static_cast<Scalar>(value);
     };
+    if (const bool *enabled = current->capability(name)) {
+        store(0, *enabled);
+        return;
+    }
     switch (name) {
+    case GL_SHADE_MODEL: store(0, current->shade); break;
+    case GL_CULL_FACE_MODE: store(0, current->cull_face); break;
+    case GL_FRONT_FACE: store(0, current->front_face); break;
+    case GL_MAX_LIGHTS: store(0, light_count); break;
+    case GL_CURRENT_NORMAL: {
+        const auto n = current->normal;
+        if constexpr (std::is_same_v<Scalar, GLint>) {
+            // Signed normalized conversion with asymmetric integer endpoints.
+            const auto integer = [](GLfloat v) {
+                if (std::isnan(v))
+                    return 0LL;
+                return std::llround((2.0 * (v < -1 ? -1 : v > 1 ? 1 : v) *
+                                     2147483647.5 - 1) / 2);
+            };
+            store(0, integer(n.x)); store(1, integer(n.y)); store(2, integer(n.z));
+        } else {
+            store(0, n.x); store(1, n.y); store(2, n.z);
+        }
+        break;
+    }
     case GL_VIEWPORT:
         store(0, current->viewport_x);
         store(1, current->viewport_y);
@@ -493,9 +621,6 @@ void APIENTRY get_state(GLenum name, Scalar *values)
     case GL_DEPTH_BITS:
         store(0, current->has_depth() ? depth16_bits : 0);
         break;
-    case GL_DEPTH_TEST:
-        store(0, current->depth_test);
-        break;
     case GL_DEPTH_WRITEMASK:
         store(0, current->depth_write);
         break;
@@ -523,6 +648,229 @@ void APIENTRY get_state(GLenum name, Scalar *values)
 GLfloat clamp_color(GLfloat value)
 {
     return !(value > 0.0f) ? 0.0f : value > 1.0f ? 1.0f : value;
+}
+
+GLfloat *light_parameter(Light &light, GLenum pname)
+{
+    switch (pname) {
+    case GL_AMBIENT: return light.ambient;
+    case GL_DIFFUSE: return light.diffuse;
+    case GL_SPECULAR: return light.specular;
+    case GL_POSITION: return light.position;
+    case GL_CONSTANT_ATTENUATION:
+    case GL_LINEAR_ATTENUATION:
+    case GL_QUADRATIC_ATTENUATION:
+        return &light.attenuation[pname - GL_CONSTANT_ATTENUATION];
+    default: return nullptr;
+    }
+}
+
+bool is_attenuation(GLenum pname)
+{
+    return pname >= GL_CONSTANT_ATTENUATION && pname <= GL_QUADRATIC_ATTENUATION;
+}
+
+GLfloat *light_parameter_for_access(GLenum name, GLenum pname, const GLfloat *value)
+{
+    if (!outside_primitive())
+        return nullptr;
+    GLfloat *stored = name >= GL_LIGHT0 && name < GL_LIGHT0 + light_count ?
+        light_parameter(current->lights[name - GL_LIGHT0], pname) : nullptr;
+    if (!stored)
+        set_error(GL_INVALID_ENUM);
+    else if (!value)
+        set_error(GL_INVALID_VALUE);
+    return value ? stored : nullptr;
+}
+
+void APIENTRY lightfv(GLenum name, GLenum pname, const GLfloat *value)
+{
+    auto *dst = light_parameter_for_access(name, pname, value);
+    if (!dst)
+        return;
+    if (pname == GL_POSITION) {
+        transform(current->modelview.top, value, dst);
+    } else if (is_attenuation(pname)) {
+        if (*value < 0)
+            set_error(GL_INVALID_VALUE);
+        else
+            *dst = *value;
+    } else {
+        memcpy(dst, value, 4 * sizeof(*dst));
+    }
+}
+
+void APIENTRY get_lightfv(GLenum name, GLenum pname, GLfloat *value)
+{
+    if (const auto *stored = light_parameter_for_access(name, pname, value))
+        memcpy(value, stored, (is_attenuation(pname) ? 1 : 4) * sizeof(*value));
+}
+
+void APIENTRY lightf(GLenum light, GLenum pname, GLfloat value)
+{
+    if (is_attenuation(pname))
+        lightfv(light, pname, &value);
+    else if (outside_primitive())
+        set_error(GL_INVALID_ENUM);
+}
+
+void apply_material(Material &material, GLenum pname, const GLfloat *value)
+{
+    if (pname == GL_SHININESS) {
+        material.shininess = *value;
+        return;
+    }
+    if (pname == GL_AMBIENT || pname == GL_AMBIENT_AND_DIFFUSE)
+        memcpy(material.ambient, value, sizeof(material.ambient));
+    if (pname == GL_DIFFUSE || pname == GL_AMBIENT_AND_DIFFUSE)
+        memcpy(material.diffuse, value, sizeof(material.diffuse));
+    if (pname == GL_SPECULAR)
+        memcpy(material.specular, value, sizeof(material.specular));
+    if (pname == GL_EMISSION)
+        memcpy(material.emission, value, sizeof(material.emission));
+}
+
+void APIENTRY materialfv(GLenum face, GLenum pname, const GLfloat *value)
+{
+    // Material updates are also legal between glBegin and glEnd.
+    if ((face != GL_FRONT && face != GL_BACK && face != GL_FRONT_AND_BACK) ||
+        (pname != GL_AMBIENT && pname != GL_DIFFUSE && pname != GL_AMBIENT_AND_DIFFUSE &&
+         pname != GL_SPECULAR && pname != GL_EMISSION && pname != GL_SHININESS)) {
+        set_error(GL_INVALID_ENUM);
+        return;
+    }
+    if (!value || (pname == GL_SHININESS && !(*value >= 0 && *value <= 128))) {
+        set_error(GL_INVALID_VALUE);
+        return;
+    }
+    if (face != GL_BACK)
+        apply_material(current->front_material, pname, value);
+    if (face != GL_FRONT)
+        apply_material(current->back_material, pname, value);
+}
+
+void APIENTRY materialf(GLenum face, GLenum pname, GLfloat value)
+{
+    if (pname == GL_SHININESS)
+        materialfv(face, pname, &value);
+    else
+        set_error(GL_INVALID_ENUM);
+}
+
+void APIENTRY get_materialfv(GLenum face, GLenum pname, GLfloat *value)
+{
+    if (!outside_primitive())
+        return;
+    if (face != GL_FRONT && face != GL_BACK) {
+        set_error(GL_INVALID_ENUM);
+        return;
+    }
+    const auto &material = face == GL_FRONT ? current->front_material : current->back_material;
+    const GLfloat *stored;
+    switch (pname) {
+    case GL_AMBIENT: stored = material.ambient; break;
+    case GL_DIFFUSE: stored = material.diffuse; break;
+    case GL_SPECULAR: stored = material.specular; break;
+    case GL_EMISSION: stored = material.emission; break;
+    case GL_SHININESS: stored = &material.shininess; break;
+    default: set_error(GL_INVALID_ENUM); return;
+    }
+    if (value)
+        memcpy(value, stored, (pname == GL_SHININESS ? 1 : 4) * sizeof(*value));
+    else
+        set_error(GL_INVALID_VALUE);
+}
+
+template<typename Scalar>
+void APIENTRY normal3(Scalar x, Scalar y, Scalar z)
+{
+    current->normal = {static_cast<GLfloat>(x), static_cast<GLfloat>(y), static_cast<GLfloat>(z)};
+}
+
+template<typename Scalar>
+void APIENTRY normal3v(const Scalar *value)
+{
+    if (value)
+        normal3(value[0], value[1], value[2]);
+    else
+        set_error(GL_INVALID_VALUE);
+}
+
+void APIENTRY shade_model(GLenum mode)
+{
+    if (!outside_primitive())
+        return;
+    if (mode == GL_FLAT || mode == GL_SMOOTH)
+        current->shade = mode;
+    else
+        set_error(GL_INVALID_ENUM);
+}
+
+void APIENTRY cull_face(GLenum mode)
+{
+    if (!outside_primitive())
+        return;
+    if (mode == GL_FRONT || mode == GL_BACK || mode == GL_FRONT_AND_BACK)
+        current->cull_face = mode;
+    else
+        set_error(GL_INVALID_ENUM);
+}
+
+void APIENTRY front_face(GLenum mode)
+{
+    if (!outside_primitive())
+        return;
+    if (mode == GL_CW || mode == GL_CCW)
+        current->front_face = mode;
+    else
+        set_error(GL_INVALID_ENUM);
+}
+
+void shade_vertex(const GLfloat *input, GLfloat *color)
+{
+    const auto &material = current->front_material;
+    const auto &modelview = current->modelview.top;
+    Vec3 n = transform_normal(modelview, current->normal);
+    if (current->normalize)
+        n = normalized(n);
+    GLfloat eye[4];
+    transform(modelview, input, eye);
+    for (unsigned i = 0; i < 3; ++i)
+        color[i] = material.emission[i] + .2f * material.ambient[i];
+
+    // Default light model: one-sided, scene ambient .2, viewer at infinity.
+    for (const auto &light : current->lights) {
+        if (!light.enabled)
+            continue;
+        const auto *p = light.position;
+        Vec3 direction = {p[0], p[1], p[2]};
+        GLfloat attenuation = 1;
+        if (p[3] != 0) {
+            const GLfloat w = eye[3] != 0 ? eye[3] : 1;
+            direction = {p[0]/p[3] - eye[0]/w, p[1]/p[3] - eye[1]/w, p[2]/p[3] - eye[2]/w};
+            const auto distance = std::hypot(direction.x, direction.y, direction.z);
+            const auto *k = light.attenuation;
+            attenuation = 1 / (k[0] + distance * (k[1] + distance * k[2]));
+        }
+        direction = normalized(direction);
+        const auto diffuse = dot(n, direction);
+        GLfloat specular = 0;
+        if (diffuse > 0) {
+            const auto half = normalized({direction.x, direction.y, direction.z + 1});
+            const auto cosine = dot(n, half);
+            specular = std::pow(cosine > 0 ? cosine : 0, material.shininess);
+        }
+        for (unsigned i = 0; i < 3; ++i) {
+            const GLfloat contribution = light.ambient[i] * material.ambient[i] +
+                (diffuse > 0 ? diffuse : 0) * light.diffuse[i] * material.diffuse[i] +
+                specular * light.specular[i] * material.specular[i];
+            if (contribution != 0)
+                color[i] += attenuation * contribution;
+        }
+    }
+    for (unsigned i = 0; i < 3; ++i)
+        color[i] = clamp_color(color[i]);
+    color[3] = clamp_color(material.diffuse[3]);
 }
 
 MatrixStack *matrix_stack_for_update()
@@ -750,15 +1098,14 @@ void APIENTRY vertex4f(GLfloat x, GLfloat y, GLfloat z, GLfloat w)
     }
     auto &vertex = current->vertices[current->vertex_count++];
     const GLfloat input[] = {x, y, z, w};
-    for (UINT row = 0; row < 4; ++row) {
-        vertex.position[row] = 0;
-        for (UINT col = 0; col < 4; ++col)
-            vertex.position[row] += current->clip_transform.values[col * 4 + row] * input[col];
-    }
+    transform(current->clip_transform, input, vertex.position);
     // Map OpenGL clip depth [-w, w] to the D3D range [0, w].
     vertex.position[2] = vertex.position[2] * 0.5f + vertex.position[3] * 0.5f;
-    for (unsigned i = 0; i < 4; ++i)
-        vertex.color[i] = clamp_color(current->vertex_color[i]);
+    if (current->lighting)
+        shade_vertex(input, vertex.color);
+    else
+        for (unsigned i = 0; i < 4; ++i)
+            vertex.color[i] = clamp_color(current->vertex_color[i]);
 }
 
 void APIENTRY vertex3f(GLfloat x, GLfloat y, GLfloat z)
@@ -827,6 +1174,10 @@ void APIENTRY end()
     current->drawing = false;
     const UINT vertices = current->vertex_count;
     const GLenum primitive = current->primitive;
+    const bool flat = current->shade == GL_FLAT;
+    const bool polygons = primitive >= GL_TRIANGLES;
+    if (polygons && current->cull && current->cull_face == GL_FRONT_AND_BACK)
+        return;
     UINT count;
     D3D11_PRIMITIVE_TOPOLOGY topology = D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST;
     switch (primitive) {
@@ -839,10 +1190,13 @@ void APIENTRY end()
         count = vertices / 2 * 2;
         break;
     case GL_LINE_STRIP:
-    case GL_LINE_LOOP:
-        topology = D3D11_PRIMITIVE_TOPOLOGY_LINESTRIP;
-        count = vertices >= 2 ? vertices + (primitive == GL_LINE_LOOP) : 0;
+    case GL_LINE_LOOP: {
+        topology = flat ? D3D11_PRIMITIVE_TOPOLOGY_LINELIST :
+                          D3D11_PRIMITIVE_TOPOLOGY_LINESTRIP;
+        const UINT closed = primitive == GL_LINE_LOOP;
+        count = vertices < 2 ? 0 : flat ? 2 * (vertices - 1 + closed) : vertices + closed;
         break;
+    }
     case GL_TRIANGLES: count = vertices / 3 * 3; break;
     case GL_QUADS: count = vertices / 4 * 6; break;
     case GL_QUAD_STRIP: count = vertices >= 4 ? (vertices / 2 - 1) * 6 : 0; break;
@@ -870,6 +1224,14 @@ void APIENTRY end()
         return;
     }
 
+    ID3D11RasterizerState *raster = nullptr;
+    const HRESULT raster_hr = current->acquire_raster(&raster);
+    if (FAILED(raster_hr)) {
+        SetLastError(static_cast<DWORD>(raster_hr));
+        set_error(GL_INVALID_OPERATION);
+        return;
+    }
+
     auto *dc = current->immediate;
     D3D11_MAPPED_SUBRESOURCE mapped = {};
     const HRESULT hr = dc->Map(current->vertex_buffer, 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped);
@@ -881,9 +1243,25 @@ void APIENTRY end()
     // Keep the shared buffer alive for queued GPU reads. Map orders reuse.
     const auto *source = current->vertices;
     auto *target = static_cast<Vertex *>(mapped.pData);
-    if (primitive == GL_LINE_LOOP) {
+    const auto emit = [&](UINT index, UINT provoking) {
+        *target = source[index];
+        if (flat)
+            memcpy(target->color, source[provoking].color, sizeof(target->color));
+        ++target;
+    };
+    if (flat && topology == D3D11_PRIMITIVE_TOPOLOGY_LINELIST) {
+        const UINT step = primitive == GL_LINES ? 2 : 1;
+        for (UINT i = 0; i < count / 2; ++i) {
+            const UINT first = i * step, last = (first + 1) % vertices;
+            emit(first, last);
+            emit(last, last);
+        }
+    } else if (primitive == GL_LINE_LOOP) {
         memcpy(target, source, vertices * sizeof(Vertex));
         target[vertices] = source[0];
+    } else if (flat && primitive == GL_TRIANGLES) {
+        for (UINT i = 0; i < count; ++i)
+            emit(i, i / 3 * 3 + 2);
     } else if (topology != D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST ||
                primitive == GL_TRIANGLES) {
         memcpy(target, source, count * sizeof(Vertex));
@@ -893,24 +1271,26 @@ void APIENTRY end()
         const UINT third = strip ? 3 : 2;
         const UINT fourth = strip ? 2 : 3;
         for (UINT first = 0; first + 3 < vertices; first += step) {
-            const auto *corner = source + first;
-            *target++ = corner[0];
-            *target++ = corner[1];
-            *target++ = corner[third];
-            *target++ = corner[0];
-            *target++ = corner[third];
-            *target++ = corner[fourth];
+            // Both triangles of the GL quad use the fourth submitted vertex.
+            const UINT last = first + 3;
+            emit(first, last);
+            emit(first + 1, last);
+            emit(first + third, last);
+            emit(first, last);
+            emit(first + third, last);
+            emit(first + fourth, last);
         }
     } else {
         for (UINT i = 0; i < vertices - 2; ++i) {
+            const UINT provoking = primitive == GL_POLYGON ? 0 : i + 2;
             if (primitive == GL_TRIANGLE_STRIP) {
-                *target++ = source[i + (i & 1)];
-                *target++ = source[i + 1 - (i & 1)];
+                emit(i + (i & 1), provoking);
+                emit(i + 1 - (i & 1), provoking);
             } else {
-                *target++ = source[0];
-                *target++ = source[i + 1];
+                emit(0, provoking);
+                emit(i + 1, provoking);
             }
-            *target++ = source[i + 2];
+            emit(i + 2, provoking);
         }
     }
     dc->Unmap(current->vertex_buffer, 0);
@@ -921,7 +1301,7 @@ void APIENTRY end()
     dc->IASetVertexBuffers(0, 1, &current->vertex_buffer, &stride, &offset);
     dc->VSSetShader(current->vs, nullptr, 0);
     dc->PSSetShader(current->ps, nullptr, 0);
-    dc->RSSetState(current->raster);
+    dc->RSSetState(raster);
     dc->RSSetViewports(1, &draw_viewport);
     if (current->depth_view && current->depth_test) {
         const HRESULT hr = current->acquire_depth_state();
@@ -955,19 +1335,19 @@ void APIENTRY set_capability(GLenum capability)
 {
     if (!outside_primitive())
         return;
-    if (capability == GL_DEPTH_TEST)
-        current->depth_test = enabled;
+    if (auto *state = current->capability(capability))
+        *state = enabled;
     else
-        set_error(GL_INVALID_OPERATION);
+        set_error(GL_INVALID_ENUM);
 }
 
 GLboolean APIENTRY is_enabled(GLenum capability)
 {
     if (!outside_primitive())
         return GL_FALSE;
-    if (capability == GL_DEPTH_TEST)
-        return current->depth_test ? GL_TRUE : GL_FALSE;
-    set_error(GL_INVALID_OPERATION);
+    if (const auto *state = current->capability(capability))
+        return *state ? GL_TRUE : GL_FALSE;
+    set_error(GL_INVALID_ENUM);
     return GL_FALSE;
 }
 
@@ -1146,6 +1526,17 @@ const osvgpu_gl_dispatch &dispatch()
         entries.slots[OSVGPU_GL_COLOR3UB] = reinterpret_cast<PROC>(color3ub);
         entries.slots[OSVGPU_GL_COLOR4F] = reinterpret_cast<PROC>(color4f);
         entries.slots[OSVGPU_GL_COLOR4UB] = reinterpret_cast<PROC>(color4ub);
+        entries.slots[OSVGPU_GL_NORMAL3D] = reinterpret_cast<PROC>(normal3<GLdouble>);
+        entries.slots[OSVGPU_GL_NORMAL3DV] = reinterpret_cast<PROC>(normal3v<GLdouble>);
+        entries.slots[OSVGPU_GL_NORMAL3F] = reinterpret_cast<PROC>(normal3<GLfloat>);
+        entries.slots[OSVGPU_GL_NORMAL3FV] = reinterpret_cast<PROC>(normal3v<GLfloat>);
+        entries.slots[OSVGPU_GL_LIGHTF] = reinterpret_cast<PROC>(lightf);
+        entries.slots[OSVGPU_GL_LIGHTFV] = reinterpret_cast<PROC>(lightfv);
+        entries.slots[OSVGPU_GL_MATERIALF] = reinterpret_cast<PROC>(materialf);
+        entries.slots[OSVGPU_GL_MATERIALFV] = reinterpret_cast<PROC>(materialfv);
+        entries.slots[OSVGPU_GL_SHADE_MODEL] = reinterpret_cast<PROC>(shade_model);
+        entries.slots[OSVGPU_GL_CULL_FACE] = reinterpret_cast<PROC>(cull_face);
+        entries.slots[OSVGPU_GL_FRONT_FACE] = reinterpret_cast<PROC>(front_face);
         entries.slots[OSVGPU_GL_END] = reinterpret_cast<PROC>(end);
         entries.slots[OSVGPU_GL_VERTEX2D] = reinterpret_cast<PROC>(vertex2d);
         entries.slots[OSVGPU_GL_VERTEX2DV] =
@@ -1182,6 +1573,8 @@ const osvgpu_gl_dispatch &dispatch()
         entries.slots[OSVGPU_GL_GET_DOUBLEV] = reinterpret_cast<PROC>(get_state<GLdouble>);
         entries.slots[OSVGPU_GL_GET_FLOATV] = reinterpret_cast<PROC>(get_state<GLfloat>);
         entries.slots[OSVGPU_GL_GET_INTEGERV] = reinterpret_cast<PROC>(get_state<GLint>);
+        entries.slots[OSVGPU_GL_GET_LIGHTFV] = reinterpret_cast<PROC>(get_lightfv);
+        entries.slots[OSVGPU_GL_GET_MATERIALFV] = reinterpret_cast<PROC>(get_materialfv);
         entries.slots[OSVGPU_GL_GET_STRING] = reinterpret_cast<PROC>(get_string);
         entries.slots[OSVGPU_GL_FRUSTUM] = reinterpret_cast<PROC>(frustum);
         entries.slots[OSVGPU_GL_LOAD_IDENTITY] = reinterpret_cast<PROC>(load_identity);
