@@ -3276,9 +3276,8 @@ static NTSTATUS APIENTRY osvgpu_wddm_query_adapter_info(
     caps->MemoryManagementCaps.SectionBackedPrimary = TRUE;
     caps->MemoryManagementCaps.VirtualAddressingSupported = FALSE;
     caps->MemoryManagementCaps.GpuMmuSupported = FALSE;
-    /* Keep presentation feature caps conservative while the driver implements
-     * rendering, but does not yet support flip or engine recovery. */
-    caps->FlipCaps.FlipOnVSyncMmIo = TRUE;
+    /* MMIO flip-on-VSync requires Present to accept a null DMA buffer. */
+    caps->FlipCaps.FlipOnVSyncMmIo = FALSE;
     caps->PresentationCaps.SupportSoftwareDeviceBitmaps = TRUE;
     /* Preemption drains bounded DMA buffers; mid-buffer preemption and
      * per-engine recovery are not supported. */
