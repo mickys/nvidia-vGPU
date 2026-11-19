@@ -49,16 +49,12 @@ in some multi-monitor setups. This desktop retained both displays.
 [DXGI flip model](https://learn.microsoft.com/en-us/windows/win32/direct3ddxgi/dxgi-flip-model)
 · [GetFrameStatistics](https://learn.microsoft.com/en-us/windows/win32/api/dxgi/nf-dxgi-idxgiswapchain-getframestatistics)
 
-```console
-osvgpu-d3d11-present-srgb-test.exe hardware bgra8-unorm hwnd unused \\.\DISPLAY2 statistics
-osvgpu-d3d11-present-srgb-test.exe warp bgra8-unorm hwnd unused \\.\DISPLAY2 statistics
-```
-
-Use `statistics-readback` in place of `statistics` for the staging
-control. Append `query-residency` to insert a back-buffer residency
-query after each poll. The probe exits 1 if either submitted ID lacks a matching frame
-statistic or an API call fails. Inspect the individual HRESULTs and
-counts to tell these cases apart.
+This archived run used the probe from
+`b8259526467037909e086771624682b3e6d2a8f2`. Its SHA-256 was
+`c11ade7385d7ff58add460326af88b2c3b0185f99e86882b88b20110d886f559`.
+The current probe does not implement the archived statistics modes.
+On NVIDIA .336, the archived back-buffer query repeatedly preceded device
+removal. Treat the archived launchers as evidence and keep them offline.
 
 ## Results
 
@@ -91,7 +87,9 @@ from a device-wide query side effect. A query on a fresh chain before
 the first Present would also test whether the failure depends on
 post-Present rotation or ownership.
 
-Raw runs are in the ignored `build/g01-flip-statistics/` directory.
+Raw runs are in the original worktree's ignored
+`/root/.t3/worktrees/vgpu-drivers/t3-6537765d/windrivers2/build/g01-flip-statistics/`
+directory.
 `run-ab.txt` holds the same-binary comparison, `run-readback.txt` the
 earlier readback repeat, and `run-no-residency.txt` the scratch
 control. The first attempted launch stopped at the upload hash guard
