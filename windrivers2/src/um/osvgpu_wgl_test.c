@@ -255,6 +255,31 @@ static BOOL check_clear_during_primitive(void)
     return TRUE;
 }
 
+static BOOL check_initial_zero_size(HWND wnd)
+{
+    const UINT flags = SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE;
+    if (!SetWindowPos(wnd, NULL, 0, 0, 0, 0, flags))
+        return FALSE;
+
+    RECT client = {0};
+    const BOOL empty = GetClientRect(wnd, &client) &&
+                       (client.right == 0 || client.bottom == 0);
+    GLenum error = GL_NO_ERROR;
+    if (empty) {
+        glClear(GL_COLOR_BUFFER_BIT);
+        error = glGetError();
+    }
+    if (!SetWindowPos(wnd, NULL, 0, 0, width, height, flags))
+        return FALSE;
+
+    if (!empty || error != GL_INVALID_OPERATION) {
+        fprintf(stderr, "Zero-size first clear did not report the expected error (%#x)\n", error);
+        return FALSE;
+    }
+    // The regular clear-and-readback test verifies recovery on this context.
+    return TRUE;
+}
+
 static BOOL check_resize(HWND wnd)
 {
     const GLubyte red[4] = {255, 0, 0, 255};
@@ -557,7 +582,8 @@ int main(int argc, char **argv)
             goto done;
         printf("ICD=%ls\n", path);
     }
-    if (check_pixels(generic) && check_rgb_pack() &&
+    if ((generic || check_initial_zero_size(wnd)) &&
+        check_pixels(generic) && check_rgb_pack() &&
         (generic || (check_initial_state() && check_color_state() && check_clear_during_primitive() &&
                      check_viewport() && check_resize(wnd) &&
                      check_matrices(FALSE) && check_matrices(TRUE) &&
