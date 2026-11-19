@@ -201,6 +201,7 @@ wddm-package: $(WDDM_OUTPUTS) $(BUILD)/osvgpu-wddm-umd.dll $(BUILD)/osvgpu-insta
 	cd "$(OSVGPU_PACKAGE_DIR)" && "$(abspath $(OSVGPU_CATGEN))" -o osvgpu-wddm.cat.unsigned -h '$(OSVGPU_HARDWARE_ID)' -O '$(OSVGPU_CAT_OS)' -A '$(OSVGPU_CAT_OS_ATTR)' osvgpu-wddm.inf osvgpu-wddm.sys osvgpu-wddm-umd.dll $(OSVGPU_COMPILER_DLLS) osvgpu-compiler-notices.txt osvgpu-graphics-clear-test.exe osvgpu-d3d10-clear-test.exe osvgpu-d3d10-present-test.exe
 	$(OSVGPU_SIGN) sign -certs "$(OSVGPU_CERT)" -key "$(OSVGPU_KEY)" -ac "$(OSVGPU_CA_CERT)" -h sha256 -n "osvgpu experimental WDDM catalog" -in "$(OSVGPU_PACKAGE_DIR)/osvgpu-wddm.cat.unsigned" -out "$(OSVGPU_PACKAGE_DIR)/osvgpu-wddm.cat"
 	rm "$(OSVGPU_PACKAGE_DIR)/osvgpu-wddm.cat.unsigned"
+	python3 tools/check_wddm_media.py "$(OSVGPU_PACKAGE_DIR)/osvgpu-wddm.inf"
 	$(OSVGPU_SIGN) verify -CAfile "$(OSVGPU_CA_CERT)" -in "$(OSVGPU_PACKAGE_DIR)/osvgpu-wddm.cat"
 	$(OSVGPU_SIGN) verify -CAfile "$(OSVGPU_CA_CERT)" -in "$(OSVGPU_PACKAGE_DIR)/osvgpu-wddm.sys" -catalog "$(OSVGPU_PACKAGE_DIR)/osvgpu-wddm.cat"
 	$(OSVGPU_SIGN) verify -CAfile "$(OSVGPU_CA_CERT)" -in "$(OSVGPU_PACKAGE_DIR)/osvgpu-wddm-umd.dll" -catalog "$(OSVGPU_PACKAGE_DIR)/osvgpu-wddm.cat"
