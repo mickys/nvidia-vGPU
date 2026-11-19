@@ -647,208 +647,7 @@ static void test_rgba8_sample_contract(void)
     assert(osvgpu_calc_private_resource_size(handle, &args) == (SIZE_T)-1);
 }
 
-static osvgpu_umd_resource msaa_source, msaa_destination;
-static unsigned msaa_allocations, msaa_deallocations, msaa_clears, msaa_draws;
-static unsigned msaa_locks, msaa_unlocks;
-static BOOL msaa_fail_write;
-
-static HRESULT APIENTRY allocate_msaa(HANDLE handle, D3DDDICB_ALLOCATE *args)
-{
-    (void)handle;
-    assert(args->NumAllocations == 1 && args->hResource);
-    D3DDDI_ALLOCATIONINFO2 *info = args->pAllocationInfo2;
-    const osvgpu_umd_resource_desc *desc = info->pPrivateDriverData;
-    assert(info->PrivateDriverDataSize == sizeof(*desc) && !info->Flags.Primary);
-    assert(desc->width == 9 && desc->height == 5 &&
-        desc->pitch == (msaa_allocations ? OSVGPU_UMD_ROW_ALIGNMENT : 128));
-    assert(desc->flags == (msaa_allocations ? 0 : OSVGPU_UMD_RESOURCE_RGBA8_4X));
-    assert(desc->allocation_bytes == 4096);
-    assert(desc->user_address == (ULONG_PTR)info->pSystemMem &&
-           !(desc->user_address & 4095));
-    info->hAllocation = 501 + msaa_allocations++;
-    return S_OK;
-}
-
-static HRESULT APIENTRY deallocate_msaa(HANDLE handle, const D3DDDICB_DEALLOCATE *args)
-{
-    (void)handle;
-    assert(args->hResource != NULL);
-    ++msaa_deallocations;
-    return S_OK;
-}
-
-static HRESULT APIENTRY clear_msaa(HANDLE handle, D3DDDICB_RENDER *args)
-{
-    const osvgpu_umd_device *device = handle;
-    const osvgpu_wddm_command *command = device->command_buffer;
-    assert(args->CommandLength == sizeof(*command) && args->NumAllocations == 1);
-    assert(command->operation == OSVGPU_WDDM_COMMAND_CLEAR_TARGET &&
-        command->allocation_index == 0 && command->width == 9 &&
-        command->height == 5 && command->pitch == 128 && command->format == 28);
-    assert(device->allocation_list[0].hAllocation == 501 &&
-        device->allocation_list[0].WriteOperation);
-    ++msaa_clears;
-    return S_OK;
-}
-
-static HRESULT APIENTRY draw_msaa(HANDLE handle, D3DDDICB_RENDER *args)
-{
-    const osvgpu_umd_device *device = handle;
-    const struct osvgpu_wddm_draw *draw = device->command_buffer;
-    assert(args->CommandLength == sizeof(*draw) && args->NumAllocations == 3);
-    assert(draw->operation == OSVGPU_WDDM_COMMAND_DRAW && draw->target == 0 &&
-        draw->width == 9 && draw->height == 5 && draw->pitch == 128);
-    assert(device->allocation_list[0].hAllocation == 501 &&
-        device->allocation_list[0].WriteOperation);
-    const struct osvgpu_draw_allocation allocations[] = {
-        {0x100000,4096,OSVGPU_UMD_RESOURCE_RGBA8_4X,9,5,128,28},
-        {0x110000,4096,OSVGPU_UMD_RESOURCE_BUFFER,240,1,240,0},
-        {0x120000,4096,OSVGPU_UMD_RESOURCE_BUFFER,384,1,384,0},
-    };
-    uint32_t push[OSVGPU_C997_DRAW_MAX_DWORDS];
-    size_t words;
-    assert(!osvgpu_encode_c997_draw(draw, allocations, 3, push,
-        OSVGPU_C997_DRAW_MAX_DWORDS, &words));
-    ++msaa_draws;
-    return S_OK;
-}
-
-static HRESULT APIENTRY lock_msaa(HANDLE handle, D3DDDICB_LOCK *args)
-{
-    (void)handle;
-    ++msaa_locks;
-    assert(msaa_clears == 1 && msaa_draws == 1 &&
-        args->Flags.LockEntire && !args->Flags.DonotWait);
-    if (args->hAllocation == 501) {
-        assert(args->Flags.ReadOnly && !args->Flags.WriteOnly);
-        args->pData = msaa_source.pixels;
-    } else {
-        assert(args->hAllocation == 502 && args->Flags.WriteOnly && !args->Flags.ReadOnly);
-        if (msaa_fail_write) return E_FAIL;
-        args->pData = msaa_destination.pixels;
-    }
-    return S_OK;
-}
-
-static HRESULT APIENTRY unlock_msaa(HANDLE handle, const D3DDDICB_UNLOCK *args)
-{
-    (void)handle;
-    assert(args->NumAllocations == (msaa_fail_write ? 1u : 2u));
-    assert(args->phAllocations[0] == 501);
-    if (!msaa_fail_write) assert(args->phAllocations[1] == 502);
-    ++msaa_unlocks;
-    return S_OK;
-}
-
-static void test_internal_rgba8_4x(void)
-{
-    D3DDDI_DEVICECALLBACKS callbacks = {
-        .pfnAllocateCb = allocate_msaa, .pfnDeallocateCb = deallocate_msaa,
-        .pfnRenderCb = clear_msaa, .pfnLockCb = lock_msaa, .pfnUnlockCb = unlock_msaa,
-    };
-    struct osvgpu_wddm_draw command;
-    D3DDDI_ALLOCATIONLIST refs[3];
-    osvgpu_umd_device device = {
-        .magic = OSVGPU_UMD_DEVICE_HANDLE_MAGIC, .callbacks = &callbacks,
-        .command_buffer = &command, .command_buffer_size = sizeof(command),
-        .allocation_list = refs, .allocation_list_size = 3,
-        .context_created = TRUE, .context = (HANDLE)1,
-    };
-    device.runtime_device.handle = &device;
-    const D3D10DDI_HDEVICE handle = {&device};
-    const D3D10DDI_HRESOURCE src = {&msaa_source}, dst = {&msaa_destination};
-    D3D10DDI_MIPINFO mip = {.TexelWidth = 9, .TexelHeight = 5, .TexelDepth = 1};
-    D3D10DDIARG_CREATERESOURCE args = {
-        .pMipInfoList = &mip, .ResourceDimension = D3D10DDIRESOURCE_TEXTURE2D,
-        .Usage = D3D10_DDI_USAGE_DEFAULT, .BindFlags = D3D10_DDI_BIND_RENDER_TARGET,
-        .Format = DXGI_FORMAT_R8G8B8A8_UNORM, .MipLevels = 1, .ArraySize = 1,
-        .SampleDesc = {4, 0},
-    };
-    args.SampleDesc.Quality = 1;
-    assert(osvgpu_calc_private_resource_size(handle, &args) == (SIZE_T)-1);
-    args.SampleDesc.Quality = 0;
-    args.BindFlags |= D3D10_DDI_BIND_SHADER_RESOURCE;
-    assert(osvgpu_calc_private_resource_size(handle, &args) == (SIZE_T)-1);
-    args.BindFlags = D3D10_DDI_BIND_RENDER_TARGET;
-    mip.TexelWidth = 4096;
-    mip.TexelHeight = 257;
-    assert(osvgpu_calc_private_resource_size(handle, &args) == (SIZE_T)-1);
-    mip.TexelHeight = 256;
-    assert(osvgpu_calc_private_resource_size(handle, &args) == sizeof(msaa_source));
-    mip.TexelWidth = 9;
-    mip.TexelHeight = 5;
-    osvgpu_create_resource(handle, &args, src, (D3D10DDI_HRTRESOURCE){(HANDLE)1});
-    args.SampleDesc.Count = 1;
-    args.BindFlags = D3D10_DDI_BIND_SHADER_RESOURCE;
-    osvgpu_create_resource(handle, &args, dst, (D3D10DDI_HRTRESOURCE){(HANDLE)2});
-    assert(msaa_allocations == 2);
-
-    osvgpu_umd_rtv view, unbound;
-    D3D10DDI_HRENDERTARGETVIEW views[] = {{&view}, {&unbound}};
-    const D3D10DDIARG_CREATERENDERTARGETVIEW rtv = {
-        .hDrvResource = src, .Format = args.Format,
-        .ResourceDimension = D3D10DDIRESOURCE_TEXTURE2D,
-        .Tex2D.ArraySize = 1,
-    };
-    const D3D10DDI_HDEPTHSTENCILVIEW no_depth = {0};
-    osvgpu_create_rtv(handle, &rtv, views[0], (D3D10DDI_HRTRENDERTARGETVIEW){0});
-    osvgpu_create_rtv(handle, &rtv, views[1], (D3D10DDI_HRTRENDERTARGETVIEW){0});
-    osvgpu_set_render_targets(handle, views, 1, 0, no_depth);
-    assert(device.render_targets[0] == &view && device.render_target_count == 1);
-    osvgpu_set_render_targets(handle, views, 2, 0, no_depth);
-    assert(FAILED(device.last_error) && device.render_target_count == 1);
-    device.sample_mask = 4;
-    assert(osvgpu_build_draw(&device, 3, 0) == DXGI_ERROR_UNSUPPORTED);
-    device.sample_mask = 0;
-    assert(osvgpu_build_draw(&device, 3, 0) == S_OK);
-    assert(osvgpu_copy_region_now(&device, &msaa_destination, 0, 0, 0, 0,
-        &msaa_source, 0, NULL) == E_INVALIDARG);
-
-    /* Mock residency and populate known block-linear samples for CPU resolve. */
-    msaa_source.resident = TRUE;
-    osvgpu_clear_rtv(handle, views[0], (FLOAT[]){1, 0, 0, 1});
-    assert(msaa_clears == 1 && device.last_error == S_OK);
-    callbacks.pfnRenderCb = draw_msaa;
-    osvgpu_umd_shader vs = {0}, ps = {0};
-    vs.program_resource = ps.program_resource = (osvgpu_umd_resource){
-        .allocated = TRUE, .resident = TRUE, .device = &device,
-    };
-    vs.program_resource.allocation = 503;
-    ps.program_resource.allocation = 504;
-    vs.program.code_bytes = 112;
-    ps.program.code_bytes = 256;
-    vs.program.gprs = ps.program.gprs = 24;
-    device.shaders[1] = &vs;
-    device.shaders[0] = &ps;
-    device.topology = D3D10_DDI_PRIMITIVE_TOPOLOGY_TRIANGLELIST;
-    device.viewport_count = 1;
-    device.viewports[0] = (D3D10_DDI_VIEWPORT){.Width = 9, .Height = 5, .MaxDepth = 1};
-    device.sample_mask = UINT_MAX;
-    osvgpu_draw(handle, 3, 0);
-    assert(msaa_draws == 1 && device.last_error == S_OK);
-    msaa_source.resident = FALSE;
-    uint8_t *bytes = msaa_source.pixels;
-    bytes[0] = 20; bytes[4] = 40; bytes[16] = 80; bytes[20] = 100;
-    memset(msaa_destination.pixels, 0xcd, msaa_destination.desc.allocation_bytes);
-    msaa_fail_write = TRUE;
-    osvgpu_resolve_subresource(handle, dst, 0, src, 0, args.Format);
-    assert(device.last_error == E_FAIL && msaa_locks == 2 && msaa_unlocks == 1);
-    assert(((uint8_t *)msaa_destination.pixels)[0] == 0xcd);
-    msaa_fail_write = FALSE;
-    osvgpu_resolve_subresource(handle, dst, 0, src, 0, args.Format);
-    assert(device.last_error == S_OK && msaa_locks == 4 && msaa_unlocks == 2);
-    const uint8_t *resolved = msaa_destination.pixels;
-    assert(resolved[0] == 60 && resolved[1] == 0 && resolved[36] == 0xcd);
-
-    osvgpu_destroy_resource(handle, src);
-    assert(!view.resource && !unbound.resource && !device.render_targets[0]);
-    osvgpu_clear_rtv(handle, views[0], (FLOAT[]){0, 0, 0, 0});
-    assert(msaa_clears == 1);
-    osvgpu_destroy_rtv(handle, views[0]);
-    osvgpu_destroy_rtv(handle, views[1]);
-    osvgpu_destroy_resource(handle, dst);
-    assert(!device.rtv_list && msaa_deallocations == 2);
-}
+#include "test_umd_msaa.inc"
 
 static void test_depth_resource_admission(void)
 {
@@ -1067,8 +866,31 @@ static void test_open_color_resource(void)
     assert(device.last_error == S_OK);
 }
 
-int main(void)
+int main(int argc, char **argv)
 {
+    if (argc == 3 && (!strcmp(argv[1], "--rgba8-4x-on") || !strcmp(argv[1], "--rgba8-4x-off"))) {
+        HMODULE umd = LoadLibraryExA(argv[2], NULL,
+            LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32);
+        if (!umd) {
+            fprintf(stderr, "LoadLibraryEx failed for %s: %lu\n", argv[2], GetLastError());
+            return 2;
+        }
+        char loaded[4096];
+        DWORD length = GetModuleFileNameA(umd, loaded, sizeof(loaded));
+        assert(length && length < sizeof(loaded));
+        printf("LoadedUmdPath=%s\n", loaded);
+        FARPROC address = GetProcAddress(umd, "OpenAdapter10");
+        PFND3D10DDI_OPENADAPTER open_adapter;
+        assert(address && sizeof(address) == sizeof(open_adapter));
+        memcpy(&open_adapter, &address, sizeof(open_adapter));
+        test_internal_rgba8_4x(open_adapter, !strcmp(argv[1], "--rgba8-4x-on"));
+        assert(FreeLibrary(umd));
+        return 0;
+    }
+    if (argc != 1) {
+        fprintf(stderr, "Usage: %s [--rgba8-4x-on|--rgba8-4x-off <absolute-umd-path>]\n", argv[0]);
+        return 2;
+    }
 #if OSVGPU_EXPERIMENTAL_D3D10_1
     test_10_1_table();
 #endif
@@ -1081,7 +903,7 @@ int main(void)
     test_mip_resource_creation();
     test_tiled_color_creation();
     test_rgba8_sample_contract();
-    if (OSVGPU_INTERNAL_RGBA8_4X) test_internal_rgba8_4x();
+    test_internal_rgba8_4x(OpenAdapter10, OSVGPU_INTERNAL_RGBA8_4X);
     test_depth_resource_admission();
     test_mip_copies();
     test_umd_blend();
