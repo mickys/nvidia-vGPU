@@ -21,7 +21,7 @@ static HRESULT APIENTRY mip_allocate_test(HANDLE h, D3DDDICB_ALLOCATE *a)
     const osvgpu_umd_resource_desc *desc=info->pPrivateDriverData;
     struct osvgpu_mip_layout layout;
     assert(desc->flags==(OSVGPU_UMD_RESOURCE_TILED_MIPS|(3u<<8)));
-    assert(!osvgpu_mip_layout_from_resource(desc->width,desc->height,desc->pitch,
+    assert(!osvgpu_mip_layout_from_resource(desc->format,desc->width,desc->height,desc->pitch,
         desc->allocation_bytes,desc->flags,&layout));
     assert(desc->allocation_bytes==4096 && desc->user_address==(UINT64)(ULONG_PTR)info->pSystemMem);
     for(UINT mip=0;mip<3;++mip) for(UINT y=0;y<layout.levels[mip].height;++y)
@@ -99,7 +99,7 @@ static void test_mip_resource_creation(void)
     memcpy(snapshot+512,endpoints,sizeof(endpoints));
     struct osvgpu_mip_layout layout;
     uint32_t last;
-    assert(!osvgpu_mip_layout_from_resource(resource.desc.width,resource.desc.height,
+    assert(!osvgpu_mip_layout_from_resource(resource.desc.format,resource.desc.width,resource.desc.height,
         resource.desc.pitch,resource.desc.allocation_bytes,resource.desc.flags,&layout));
     assert(!osvgpu_mip_texel_offset(&layout,2,0,0,&last));
     memcpy(snapshot+last,&expected,4);
@@ -124,7 +124,7 @@ static HRESULT APIENTRY tiled_color_allocate_test(HANDLE h, D3DDDICB_ALLOCATE *a
     assert(desc->width==17 && desc->height==9 && desc->pitch==128);
     assert(desc->allocation_bytes==4096);
     struct osvgpu_mip_layout layout;
-    assert(!osvgpu_mip_layout_from_resource(desc->width,desc->height,desc->pitch,
+    assert(!osvgpu_mip_layout_from_resource(desc->format,desc->width,desc->height,desc->pitch,
         desc->allocation_bytes,desc->flags,&layout));
     for(UINT y=0;y<9;y++)for(UINT x=0;x<17;x++){
         uint32_t offset,value;

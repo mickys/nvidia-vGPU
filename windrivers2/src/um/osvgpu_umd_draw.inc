@@ -158,7 +158,7 @@ static HRESULT osvgpu_build_draw_internal(osvgpu_umd_device *device,UINT count,U
     target=depth_only?device->depth_view->resource:device->render_targets[0]->resource;
     if(!target || !target->allocated || target->device!=device ||
         (depth_only ? target->desc.flags!=OSVGPU_UMD_RESOURCE_DEPTH :
-         !osvgpu_color32_storage(target->desc.format)))
+         !osvgpu_color_texel_bytes(target->desc.format)))
         return OSVGPU_DRAW_REJECTION();
     const UINT target_mip = depth_only ? 0 : device->render_targets[0]->mip;
     const UINT width = max(1u,target->desc.width >> target_mip);
@@ -341,7 +341,7 @@ static HRESULT osvgpu_build_draw_internal(osvgpu_umd_device *device,UINT count,U
             const osvgpu_umd_rtv *view=device->render_targets[slot];
             osvgpu_umd_resource *color=view ? view->resource : NULL;
             if(!color || !color->allocated || color->device!=device || view->mip ||
-                !osvgpu_color32_storage(color->desc.format) ||
+                !osvgpu_color_texel_bytes(color->desc.format) ||
                 color->desc.width!=width || color->desc.height!=height ||
                 (color->desc.flags >> OSVGPU_UMD_RESOURCE_MIP_SHIFT)>1 ||
                 (command.depth_control && !color->desc.flags) ||

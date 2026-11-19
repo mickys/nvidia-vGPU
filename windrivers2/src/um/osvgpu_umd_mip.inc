@@ -8,7 +8,7 @@ static HRESULT osvgpu_update_mip_resource(osvgpu_umd_device *device,
     struct osvgpu_mip_layout layout;
     if (!resource || resource->device!=device || !resource->allocated || resource->mapped ||
         resource->usage!=D3D10_DDI_USAGE_DEFAULT || !data ||
-        osvgpu_mip_layout_from_resource(resource->desc.width,resource->desc.height,
+        osvgpu_mip_layout_from_resource(resource->desc.format,resource->desc.width,resource->desc.height,
             resource->desc.pitch,resource->desc.allocation_bytes,resource->desc.flags,&layout) ||
         subresource>=layout.count) return E_INVALIDARG;
     const struct osvgpu_mip_level *level=&layout.levels[subresource];
@@ -18,7 +18,7 @@ static HRESULT osvgpu_update_mip_resource(osvgpu_umd_device *device,
     UINT left=box?(UINT)box->left:0, right=box?(UINT)box->right:level->width;
     UINT top=box?(UINT)box->top:0, bottom=box?(UINT)box->bottom:level->height;
     if (right>level->width || bottom>level->height || left>right || top>bottom ||
-        row_pitch<(right-left)*4u)return E_INVALIDARG;
+        row_pitch<(right-left)*layout.texel_bytes)return E_INVALIDARG;
     HRESULT status=osvgpu_submit_pending_render(device);
     if (FAILED(status))return status;
     D3DDDICB_LOCK lock={0};lock.hAllocation=resource->allocation;
@@ -33,7 +33,7 @@ static HRESULT osvgpu_update_mip_resource(osvgpu_umd_device *device,
                 status=E_INVALIDARG;break;
             }
             memcpy((BYTE *)lock.pData+offset,(const BYTE *)data+
-                (SIZE_T)(y-top)*row_pitch+(SIZE_T)(x-left)*4,4);
+                (SIZE_T)(y-top)*row_pitch+(SIZE_T)(x-left)*layout.texel_bytes, layout.texel_bytes);
         }
     D3DDDICB_UNLOCK unlock={0};unlock.NumAllocations=1;unlock.phAllocations=&lock.hAllocation;
     HRESULT released=device->callbacks->pfnUnlockCb(device->runtime_device.handle,&unlock);
@@ -51,11 +51,10 @@ static BOOL osvgpu_copy_view_make(const osvgpu_umd_resource *r,UINT sub,
     memset(v,0,sizeof(*v));
     v->bytes=r->desc.allocation_bytes;v->mip=sub;
     if(r->desc.flags & OSVGPU_UMD_RESOURCE_TILED_MIPS) {
-        if(!osvgpu_color32_storage(r->desc.format) ||
-            osvgpu_mip_layout_from_resource(r->desc.width,r->desc.height,
+        if(osvgpu_mip_layout_from_resource(r->desc.format,r->desc.width,r->desc.height,
                 r->desc.pitch,v->bytes,r->desc.flags,&v->layout) ||
             sub>=v->layout.count)return FALSE;
-        v->tiled=TRUE;v->bpp=4;v->width=v->layout.levels[sub].width;
+        v->tiled=TRUE;v->bpp=v->layout.texel_bytes;v->width=v->layout.levels[sub].width;
         v->height=v->layout.levels[sub].height;v->pitch=v->layout.levels[sub].row_bytes;
         return TRUE;
     }
@@ -64,8 +63,8 @@ static BOOL osvgpu_copy_view_make(const osvgpu_umd_resource *r,UINT sub,
         if(r->desc.height!=1 || r->desc.format)return FALSE;
         v->bpp=1;
     } else {
-        if(r->desc.flags || !osvgpu_color32_storage(r->desc.format))return FALSE;
-        v->bpp=4;
+        v->bpp=osvgpu_color_texel_bytes(r->desc.format);
+        if(r->desc.flags || !v->bpp)return FALSE;
     }
     v->width=r->desc.width;v->height=r->desc.height;v->pitch=r->desc.pitch;
     return v->width && v->height && (UINT64)v->width*v->bpp<=v->pitch &&
@@ -102,7 +101,7 @@ static HRESULT osvgpu_generate_mips(osvgpu_umd_srv *view)
         return E_INVALIDARG;
     if (view->mip_count <= 1) return S_OK;
     struct osvgpu_mip_layout layout;
-    if (osvgpu_mip_layout_from_resource(resource->desc.width,resource->desc.height,
+    if (osvgpu_mip_layout_from_resource(resource->desc.format,resource->desc.width,resource->desc.height,
             resource->desc.pitch,resource->desc.allocation_bytes,resource->desc.flags,&layout) ||
         view->first_mip >= layout.count || view->mip_count > layout.count - view->first_mip)
         return E_INVALIDARG;

@@ -82,9 +82,8 @@ static HRESULT osvgpu_copy_region_now(osvgpu_umd_device *device,
     if (FAILED(status)) return status;
     const UINT tiled = OSVGPU_UMD_RESOURCE_TILED_MIPS |
         (1u << OSVGPU_UMD_RESOURCE_MIP_SHIFT);
-    /* Keep packed RGB10A2 copies byte-exact through the CPU layout path. */
-    if (!depth && device->gpu_color_copy && device->context_created && sv.tiled != dv.tiled &&
-        OSVGPU_ESCAPE_FORMAT_IS_RGBA8(src->desc.format) &&
+    /* The 2D copy packet supports only the RGBA8/BGRA8 formats. */
+    if (!depth && OSVGPU_ESCAPE_FORMAT_IS_RGBA8(src->desc.format) && device->gpu_color_copy && device->context_created && sv.tiled != dv.tiled &&
         (src->desc.flags | dst->desc.flags) == tiled &&
         src->usage == D3D10_DDI_USAGE_DEFAULT && dst->usage == D3D10_DDI_USAGE_DEFAULT)
         return osvgpu_submit_color_copy(device, src, dst, left, top, x, y, width, height);
@@ -113,14 +112,14 @@ static HRESULT osvgpu_copy_region_now(osvgpu_umd_device *device,
                 (const BYTE *)src_lock.pData+(SIZE_T)(top+row)*sv.pitch+(SIZE_T)left*sv.bpp,
                 (SIZE_T)width*sv.bpp);
     } else {
+        const UINT sector_texels = 16u / sv.bpp;
         for (UINT row = 0; row < height; ++row) {
             for (UINT col = 0; col < width;) {
                 UINT src_x = left + col, dst_x = x + col;
                 UINT run = width - col;
-                /* A block-linear RGBA8 row is contiguous within each
-                 * 16-byte sector. Stop at either view's sector boundary. */
-                UINT src_run = 4u - (src_x & 3u);
-                UINT dst_run = 4u - (dst_x & 3u);
+                /* Stop at either block-linear view's 16-byte sector boundary. */
+                UINT src_run = sector_texels - (src_x % sector_texels);
+                UINT dst_run = sector_texels - (dst_x % sector_texels);
                 if (sv.tiled && run > src_run) run = src_run;
                 if (dv.tiled && run > dst_run) run = dst_run;
 
@@ -132,10 +131,7 @@ static HRESULT osvgpu_copy_region_now(osvgpu_umd_device *device,
                 }
                 BYTE *destination = (BYTE *)dst_lock.pData + doff;
                 const BYTE *source = (const BYTE *)src_lock.pData + so;
-                if (run == 4u)
-                    memcpy(destination, source, 16);
-                else
-                    memcpy(destination, source, (SIZE_T)run * 4u);
+                memcpy(destination, source, (SIZE_T)run * sv.bpp);
                 col += run;
             }
         }

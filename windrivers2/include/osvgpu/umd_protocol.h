@@ -14,7 +14,7 @@
 #define OSVGPU_UMD_MAX_TEXTURE_DIMENSION 8192u
 /* Byte-addressed backing; width/pitch are bytes, height is one, format UNKNOWN. */
 #define OSVGPU_UMD_RESOURCE_BUFFER 1u
-/* Tiled RGBA8/BGRA8, with mip count encoded in bits8..11. Existing linear
+/* Tiled color, with mip count encoded in bits8..11. Existing linear
  * and buffer metadata and packet sizes remain unchanged. Unknown bits fail
  * validation; the count is checked against dimensions and backing size. */
 #define OSVGPU_UMD_RESOURCE_TILED_MIPS 2u
