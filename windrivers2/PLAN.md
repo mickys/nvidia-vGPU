@@ -422,6 +422,48 @@ references as plain indices. In addition to the UNORM hardware fixture,
 the merged CPU regression needs a sampled texture and an sRGB second
 target, plus rejection when the sampled allocation aliases that target.
 
+### G02 textured MRT qualification resumed
+
+The signed `2026.11.19.331` candidate from `82b441b` passed on G02.
+Windows verified the SYS and catalog signatures and all candidate media
+hashes. A bounded Windows task ran the install independently of QGA.
+The task accepted PnP exit 0 or 3010 and this run returned 0. The vGPU
+reported Code 43 immediately after the live driver swap. After a clean
+shutdown and cold boot with a listening private TPM socket, the vGPU
+and recovery VGA both reported Code 0.
+
+The interactive D3D11 probe matched the requested NVIDIA `10de:26b1`
+adapter. At FL10.1, 16 direct draws and 16 indexed draws produced
+65,536 exact pixels per target, 131,072 total. Both targets mapped
+successfully on every frame, and the draw validation status and reason
+were 0. The probe returned 0, the boot timestamp stayed fixed, and both
+display devices still reported Code 0. The WARP probe independently
+returned 0 with the same exact pixels. Its wrapper reached its time
+limit after collecting the pixel results.
+
+The running miniport image and the UMD path reported by the D3D11
+process matched the signed candidate media by SHA-256.
+
+| Component | SHA-256 |
+| --- | --- |
+| `osvgpu-wddm.sys` | `3f0f82a9d6a08ca8c7a97a6e253d0466a23f7b6d01a384ed52e0d5c71e2b3440` |
+| `osvgpu-wddm-umd.dll` | `b2f40c3062b691ac86d659844f5f548d85d3ca01746e88d8c0457f155fa19473` |
+
+Local evidence is under `windrivers2/tmp/g02-mrt-resume/` in the
+T3 worktree `t3-d9a765a7`. The
+`install.log`, `cold-boot.log`, `hardware.log`, and `warp.log` files
+record the signed install, private TPM boot, adapter identity, image
+hashes, and per-target staging readbacks. Only G02 was exercised. The
+workload was limited to the textured MRT fixture and its WARP control.
+
+The original G02 overlay was restored at inode 11010089, with the
+original private TPM and EFI state paths and inodes. The original XML
+and boot script matched their preflight checksums. `rollback-audit.log`
+records the original TPM socket, diagnostics ISO, VGA-primary layout,
+assigned mdev, and VNC `RFB 003.008` handshake. `restored-health.log`
+confirms the active console, 1280×800 VGA, and `2026.11.18.325` with
+Code 0 on both display devices.
+
 ## .318 inline shader helper calls before NAK
 
 The .317 compiler's NIR dump shows a call from the pixel entrypoint
