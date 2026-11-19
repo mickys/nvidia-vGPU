@@ -7394,9 +7394,12 @@ typedef struct osvgpu_wddm_debug_snapshot {
     ULONG submit_status, submit_dwords, submit_active;
     ULONGLONG pending_fence, completed_fence, reported_fence;
     ULONG expected_gpget, last_gpget, last_semaphore, completion_timeouts;
+    ULONG queue_depth, preempt_pending, preempt_fence, preempt_inflight;
 } osvgpu_wddm_debug_snapshot;
 
-C_ASSERT(sizeof(osvgpu_wddm_debug_snapshot) == 72);
+#define OSVGPU_WDDM_DEBUG_V1_SIZE FIELD_OFFSET(osvgpu_wddm_debug_snapshot, queue_depth)
+C_ASSERT(OSVGPU_WDDM_DEBUG_V1_SIZE == 72);
+C_ASSERT(sizeof(osvgpu_wddm_debug_snapshot) == 88);
 C_ASSERT(FIELD_OFFSET(osvgpu_wddm_debug_snapshot, pending_fence) == 32);
 
 static NTSTATUS APIENTRY osvgpu_wddm_collect_debug_info(
@@ -7411,15 +7414,16 @@ static NTSTATUS APIENTRY osvgpu_wddm_collect_debug_info(
     if (args->pBuffer == NULL || args->BufferSize == 0)
         return STATUS_SUCCESS;
     RtlZeroMemory(args->pBuffer, args->BufferSize);
-    if (adapter == NULL || args->BufferSize < sizeof(osvgpu_wddm_debug_snapshot))
+    if (adapter == NULL || args->BufferSize < OSVGPU_WDDM_DEBUG_V1_SIZE)
         return STATUS_SUCCESS;
 
     /* Best-effort counters only. A timeout may leave the submission lock
      * held, so collection does not acquire it or access the device. */
+    const BOOLEAN full = args->BufferSize >= sizeof(osvgpu_wddm_debug_snapshot);
     osvgpu_wddm_debug_snapshot snapshot = {
         .signature = {'O', 'S', 'V', 'G', 'P', 'U', 'D', 'B'},
-        .version = 1,
-        .size = sizeof(snapshot),
+        .version = full ? 2 : 1,
+        .size = full ? sizeof(snapshot) : OSVGPU_WDDM_DEBUG_V1_SIZE,
         .reason = args->Reason,
         .submit_status = (ULONG)InterlockedCompareExchange(
             &adapter->graphics_last_submit_status, 0, 0),
@@ -7441,8 +7445,13 @@ static NTSTATUS APIENTRY osvgpu_wddm_collect_debug_info(
             &adapter->graphics_completion_last_semaphore, 0, 0),
         .completion_timeouts = (ULONG)InterlockedCompareExchange(
             &adapter->graphics_completion_timeout_count, 0, 0),
+        .queue_depth = ReadULongNoFence(&adapter->graphics_queue_count),
+        .preempt_pending = ReadUCharNoFence(&adapter->preempt_pending),
+        .preempt_fence = ReadULongNoFence(&adapter->preempt_fence_id),
+        .preempt_inflight = (ULONG)InterlockedCompareExchange(
+            &adapter->preempt_report_inflight, 0, 0),
     };
-    RtlCopyMemory(args->pBuffer, &snapshot, sizeof(snapshot));
+    RtlCopyMemory(args->pBuffer, &snapshot, snapshot.size);
     return STATUS_SUCCESS;
 }
 

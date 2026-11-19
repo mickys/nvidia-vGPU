@@ -8,22 +8,25 @@ from pathlib import Path
 
 
 SIGNATURE = b"OSVGPUDB"
-VERSION = 1
-LAYOUT = struct.Struct("<8s6I3Q4I")
+HEADER = struct.Struct("<8s2I")
+LAYOUTS = {1: struct.Struct("<8s6I3Q4I"), 2: struct.Struct("<8s6I3Q8I")}
 FIELDS = (
     "reason", "submit_status", "submit_dwords", "submit_active",
     "pending_fence", "completed_fence", "reported_fence",
     "expected_gpget", "last_gpget", "last_semaphore", "completion_timeouts",
+    "queue_depth", "preempt_pending", "preempt_fence", "preempt_inflight",
 )
 
 
 def snapshots(data):
     offset = data.find(SIGNATURE)
     while offset >= 0:
-        if offset + LAYOUT.size <= len(data):
-            _, version, size, *values = LAYOUT.unpack_from(data, offset)
-            if version == VERSION and size == LAYOUT.size:
-                yield offset, dict(zip(FIELDS, values))
+        if offset + HEADER.size <= len(data):
+            _, version, size = HEADER.unpack_from(data, offset)
+            layout = LAYOUTS.get(version)
+            if layout and size == layout.size and offset + size <= len(data):
+                _, _, _, *values = layout.unpack_from(data, offset)
+                yield offset, version, dict(zip(FIELDS, values))
         offset = data.find(SIGNATURE, offset + len(SIGNATURE))
 
 
@@ -37,9 +40,9 @@ def main():
         with args.dump.open("rb") as stream:
             if args.dump.stat().st_size:
                 with mmap.mmap(stream.fileno(), 0, access=mmap.ACCESS_READ) as data:
-                    for offset, fields in snapshots(data):
+                    for offset, version, fields in snapshots(data):
                         found = True
-                        print(f"Snapshot at file offset {offset:#x}, version {VERSION}")
+                        print(f"Snapshot at file offset {offset:#x}, version {version}")
                         for name, value in fields.items():
                             print(f"{name}={value:#x}")
     except OSError as error:
