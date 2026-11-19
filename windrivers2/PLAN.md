@@ -13719,3 +13719,11 @@ work, so this comparison localizes the mismatch under that condition.
 The paired log and scratch probe source are in
 `out/wgl-354.Rx6v2g/qualification-paired.log` and
 `out/wgl-354.Rx6v2g/wglgears-paired.c`.
+
+The solid-clear control used the same 300×300 application window, D16
+format, staging readback, and swap path. All 90,000 back-buffer pixels
+were red-dominant after the clear, but only four of 625 owned desktop
+points were red-dominant after the successful swap. The control exited
+24 before resize. The presentation mismatch reproduces without drawing
+gear geometry or replaying a display list. The log is
+`out/wgl-354.Rx6v2g/qualification-solid.log`.
