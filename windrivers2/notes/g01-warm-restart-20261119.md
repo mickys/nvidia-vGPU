@@ -137,3 +137,27 @@ read on the recovered G01 guest exited 0 and reported attempt time
 statuses zero, and prepare status zero. The inherited-descriptor flag was
 also zero. This checks the tool against the recorded cold start. It does
 not exercise another restart or establish host-side mapping retirement.
+
+## Isolated host prototype
+
+The 535.309.01 VFIO reset prototype preserves failed worker results for
+one opt-in mdev UUID. It leaves the mappings in place on failed
+acknowledgement and rejects another reset on that mdev instance. The
+worker's notification contains only a status, which cannot distinguish a
+late reboot reply from a shutdown reply. The prototype therefore keeps
+the existing shutdown behavior and requires evidence of worker retirement
+before it can support safe page reuse.
+
+The scratch build targeted edi's `6.1.0-0.deb11.52-amd64` kernel and
+matched all 135 baseline import CRCs. Its only new import,
+`param_ops_charp`, matched the kernel's Module.symvers. The prototype
+module SHA-256 is
+`44793275034de9187017a81b4d7f4607522d6f7664f81c7a9df9a784b2fcb4c4`.
+The live module retained srcversion `D97120D30FE0A7EE71E96EC`.
+
+Patch, mock tests, and logs are in
+`windrivers2/out/host-reset-prototype.Dco6B5/`. The built module is
+`edi:/var/tmp/osvgpu-reset-prototype.PW0n1M/kernel/nvidia-vgpu-vfio.ko`.
+The prototype has only been built and tested offline. A hardware run
+requires separate deployment authorization because the VFIO module is
+shared across guests on edi.
