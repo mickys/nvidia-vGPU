@@ -453,15 +453,23 @@ static BOOL check_quad(GLenum primitive, BOOL generic)
     glClear(GL_COLOR_BUFFER_BIT);
     glBegin(primitive);
     glColor3ub(255, 128, 0);
-    glVertex2d(-0.5, -0.5);
-    glVertex3d(0.5, -0.5, 0);
     if (primitive == GL_QUAD_STRIP) {
-        glVertex2f(-0.5f, 0);
-        glVertex2f( 0.5f, 0);
-        glVertex4d(-1, 1, 0, 2);
-        glVertex2f( 0.5f, 0.5f);
+        const GLfloat lower_left[] = {-0.5f, -0.5f};
+        const GLdouble lower_right[] = {0.5, -0.5};
+        const GLfloat middle_left[] = {-0.5f, 0, 0};
+        const GLdouble middle_right[] = {0.5, 0, 0};
+        const GLfloat upper_left[] = {-1, 1, 0, 2};
+        const GLdouble upper_right[] = {1, 1, 0, 2};
+        glVertex2fv(lower_left);
+        glVertex2dv(lower_right);
+        glVertex3fv(middle_left);
+        glVertex3dv(middle_right);
+        glVertex4fv(upper_left);
+        glVertex4dv(upper_right);
     } else {
-        glVertex2f( 0.5f, 0.5f);
+        glVertex2d(-0.5, -0.5);
+        glVertex3d(0.5, -0.5, 0);
+        glVertex2f(0.5f, 0.5f);
         glVertex4d(-1, 1, 0, 2);
     }
     glEnd();

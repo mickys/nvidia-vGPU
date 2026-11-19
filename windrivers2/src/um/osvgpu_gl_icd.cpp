@@ -711,6 +711,22 @@ void APIENTRY vertex4d(GLdouble x, GLdouble y, GLdouble z, GLdouble w)
              static_cast<GLfloat>(z), static_cast<GLfloat>(w));
 }
 
+template<typename Scalar, unsigned Dimensions>
+void APIENTRY vertex_vector(const Scalar *values)
+{
+    if (!current->drawing) {
+        set_error(GL_INVALID_OPERATION);
+        return;
+    }
+    if (!values) {
+        set_error(GL_INVALID_VALUE);
+        return;
+    }
+    vertex4f(static_cast<GLfloat>(values[0]), static_cast<GLfloat>(values[1]),
+             Dimensions >= 3 ? static_cast<GLfloat>(values[2]) : 0.0f,
+             Dimensions == 4 ? static_cast<GLfloat>(values[3]) : 1.0f);
+}
+
 void APIENTRY viewport(GLint x, GLint y, GLsizei width, GLsizei height)
 {
     if (!outside_primitive())
@@ -963,11 +979,23 @@ const osvgpu_gl_dispatch &dispatch()
         entries.slots[OSVGPU_GL_COLOR4UB] = reinterpret_cast<PROC>(color4ub);
         entries.slots[OSVGPU_GL_END] = reinterpret_cast<PROC>(end);
         entries.slots[OSVGPU_GL_VERTEX2D] = reinterpret_cast<PROC>(vertex2d);
+        entries.slots[OSVGPU_GL_VERTEX2DV] =
+            reinterpret_cast<PROC>(vertex_vector<GLdouble, 2>);
         entries.slots[OSVGPU_GL_VERTEX2F] = reinterpret_cast<PROC>(vertex2f);
+        entries.slots[OSVGPU_GL_VERTEX2FV] =
+            reinterpret_cast<PROC>(vertex_vector<GLfloat, 2>);
         entries.slots[OSVGPU_GL_VERTEX3D] = reinterpret_cast<PROC>(vertex3d);
+        entries.slots[OSVGPU_GL_VERTEX3DV] =
+            reinterpret_cast<PROC>(vertex_vector<GLdouble, 3>);
         entries.slots[OSVGPU_GL_VERTEX3F] = reinterpret_cast<PROC>(vertex3f);
+        entries.slots[OSVGPU_GL_VERTEX3FV] =
+            reinterpret_cast<PROC>(vertex_vector<GLfloat, 3>);
         entries.slots[OSVGPU_GL_VERTEX4D] = reinterpret_cast<PROC>(vertex4d);
+        entries.slots[OSVGPU_GL_VERTEX4DV] =
+            reinterpret_cast<PROC>(vertex_vector<GLdouble, 4>);
         entries.slots[OSVGPU_GL_VERTEX4F] = reinterpret_cast<PROC>(vertex4f);
+        entries.slots[OSVGPU_GL_VERTEX4FV] =
+            reinterpret_cast<PROC>(vertex_vector<GLfloat, 4>);
         entries.slots[OSVGPU_GL_CLEAR] = reinterpret_cast<PROC>(clear);
         entries.slots[OSVGPU_GL_CLEAR_COLOR] = reinterpret_cast<PROC>(clear_color);
         entries.slots[OSVGPU_GL_FINISH] = reinterpret_cast<PROC>(finish);
