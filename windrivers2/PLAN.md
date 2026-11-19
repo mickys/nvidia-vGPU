@@ -13440,3 +13440,21 @@ the original display topology when it exits. Keep the rollback exports.
 The run completed with the staged ICD and exact prior base at Code 0.
 See [the G04 qualification record](notes/g04-wgl-df30e2e-20261119.md) for
 the active hashes, warm restart recovery, 300-frame result, and rollback.
+
+## G04 WGL .340 qualification
+
+On the live `windrivers-w11-04` domain only, verify the assigned mdev and
+private firmware and TPM against the preserved G05
+`alternative-g04-20261109T190301Z-c085c15b.qcow2` overlay (inode 9831773).
+Export and hash the active .330 base and .336 extension. Install only the
+verified .340 WGL extension, retain .330, and avoid a forced base rebind.
+Use the interactive OSVGPU primary display for the hardware WGL probe and
+restore its original topology. If verification fails, remove .340 and restore
+the exported .336 extension.
+
+The extension install caused Windows to select NVIDIA `oem2.inf` during
+its automatic device restart. Abort the qualification. Disable the target,
+remove .340, stage the exact .336 export and recover the exact .330 base
+with the existing installer. If a fresh mdev worker is required to regain
+Code 0, gracefully shut down G04, cycle its assigned mdev only, start the same
+overlay with its private firmware and TPM, and enable the adapter.
