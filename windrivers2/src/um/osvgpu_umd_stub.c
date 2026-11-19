@@ -940,6 +940,9 @@ static HRESULT APIENTRY osvgpu_dxgi_residency(DXGI_DDI_ARG_QUERYRESOURCERESIDENC
         return E_INVALIDARG;
     if (device->callbacks->pfnQueryResidencyCb == NULL)
         return DXGI_ERROR_UNSUPPORTED;
+#if OSVGPU_DDI_TRACE
+    osvgpu_trace_status("DXGI QueryResourceResidency count", (HRESULT)args->Resources);
+#endif
     for (i = 0; i < args->Resources; ++i) {
         osvgpu_umd_resource *resource = osvgpu_dxgi_resource(args->pResources[i], device);
         D3DDDICB_QUERYRESIDENCY query = {0};
@@ -951,6 +954,11 @@ static HRESULT APIENTRY osvgpu_dxgi_residency(DXGI_DDI_ARG_QUERYRESOURCERESIDENC
         query.HandleList = &resource->allocation;
         query.pResidencyStatus = &residency;
         status = device->callbacks->pfnQueryResidencyCb(device->runtime_device.handle, &query);
+#if OSVGPU_DDI_TRACE
+        osvgpu_trace_status("DXGI QueryResidencyCb HRESULT", status);
+        if (SUCCEEDED(status))
+            osvgpu_trace_status("DXGI QueryResidencyCb residency", (HRESULT)residency);
+#endif
         if (FAILED(status))
             return status;
         args->pStatus[i] = (DXGI_DDI_RESIDENCY)residency;
@@ -959,6 +967,9 @@ static HRESULT APIENTRY osvgpu_dxgi_residency(DXGI_DDI_ARG_QUERYRESOURCERESIDENC
         else if (residency == D3DDDI_RESIDENCYSTATUS_RESIDENTINSHAREDMEMORY && result == S_OK)
             result = MAKE_HRESULT(0, 0x876, 2166); /* S_RESIDENT_IN_SHARED_MEMORY */
     }
+#if OSVGPU_DDI_TRACE
+    osvgpu_trace_status("DXGI QueryResourceResidency return", result);
+#endif
     return result;
 }
 

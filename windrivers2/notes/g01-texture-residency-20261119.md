@@ -1,0 +1,77 @@
+# G01 device-only residency query on .336
+
+G01 was running Windows build 26300 with WDDM 2026.11.19.336
+(`oem4.inf`) and Code 0. The loaded SYS SHA-256 was
+`a585405664f55eee3440aec00422b1031d5e454daf48f365f98c67a235616f59`.
+The adjacent UMD SHA-256 was
+`065d809b11759669161c2393610c50570bbb9f83966970989b128d0c53231911`.
+
+The earlier same-binary presentation A/B returned public `S_OK` and status 2
+for the app texture query, then failed the next Map and Present with
+`DXGI_ERROR_DEVICE_REMOVED` and reason `DXGI_ERROR_DRIVER_INTERNAL_ERROR`.
+The no-query and back-buffer-query hardware cases did not remove the device,
+and WARP did not remove it.
+
+The device-only probe uses the same explicit hardware adapter and requests
+feature level 10.1 through D3D11. A clear, copy, and staging Map returned the
+expected red pixel and a healthy removal reason. The probe queried a second
+app-owned 64×64 default texture that had never been submitted, then sampled the
+device removal reason before issuing any more rendering commands.
+
+| Operation | Result |
+| --- | --- |
+| First Map and pixel check | `S_OK`, RGBA 255,0,0,255 |
+| Removal reason after the first Map | `S_OK` |
+| QueryResourceResidency | `S_OK`, status 2 |
+| Immediately following GetDeviceRemovedReason | `0x887A0020` |
+| Second clear, copy, and Map | Skipped after removal |
+
+The initial service-session launch timed out and did not establish a query
+result. The first console launch requested unsupported feature level 11.0
+and stopped at device creation. The corrected console launch reached the
+query once. The probe used no swap chain or Present. Its temporary guest
+files and scheduled task were removed.
+
+## Attribution
+
+The device enters the removed state by the time the public residency query
+returns. The next frame's Map and Present expose that state. They are
+unnecessary to trigger it. DXGI documents status 2 as the fallback during
+device removal, so the public query result cannot reveal the callback's
+actual enum or the UMD's returned HRESULT. [IDXGIDevice::QueryResourceResidency](https://learn.microsoft.com/en-us/windows/win32/api/dxgi/nf-dxgi-idxgidevice-queryresourceresidency)
+
+In the UMD, `osvgpu_dxgi_residency` queries the kernel allocation through
+`pfnQueryResidencyCb`. It performs no MakeResident, fence wait, or render
+submission. The cached `resident` bit is used for MakeResident/Evict
+bookkeeping and is outside this path. Clearing that bit on query could
+lead to an unbalanced residency reference. The callback's allocation-list
+form and the UMD's enum and aggregate HRESULT mapping match the published
+contract. [Query callback](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/d3dumddi/ns-d3dumddi-_d3dddicb_queryresidency)
+[DXGI DDI contract](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/dxgiddi/ns-dxgiddi-dxgi_ddi_arg_queryresourceresidency)
+[MakeResident callback](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/d3dumddi/nc-d3dumddi-pfnd3dddi_makeresidentcb)
+
+The miniport has two relevant failure paths. BuildPagingBuffer handles
+aperture map/unmap and returns `STATUS_NOT_SUPPORTED` for other operations.
+SubmitCommand rejects paging packets. During the probe bracket, the
+adapter-wide aperture map count increased from 540 to 559 and unmap count
+from 305 to 309. Mode failure count and first submit reject stage stayed
+zero, and the completed fence advanced from 2335 to 2388 with the last
+submit status zero. These snapshots cover setup and teardown as well as
+the query, and do not identify the associated context. The status counters
+also have gaps, including the passive-only mode failure recorder. They do
+not attribute the query failure to either miniport path.
+
+The unresolved boundary is the return from `pfnQueryResidencyCb` versus
+runtime handling of the DXGI DDI result. A correlated observation of the
+callback HRESULT, callback enum and final DDI HRESULT would distinguish
+those paths. This run does not justify changing driver residency or
+paging behavior, so .345 received no driver code changes from this work.
+
+## Regression
+
+Build from `windrivers2` with
+`make build/osvgpu-d3d11-residency-test.exe`. Run once from the interactive
+console on the explicit OSVGPU adapter. The failure was reproduced on .336
+with exit 2. A passing run requires a healthy device immediately after the
+query, followed by a successful second Map with a green pixel. The probe
+exits at the first removal and does not issue another query.
