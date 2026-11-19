@@ -208,6 +208,15 @@ remains open. Rollback restored signed .334/.354 at Code 0 with the
 original live VGA-primary topology. Evidence is in the G04 .348
 worktree under `out/g04-348.F9F6hT/`.
 
+A WGL-only follow-up reached Winlogon and DWM on a fresh child, but
+Windows reported no logged-in user or Explorer process. The guest
+agent then became unavailable during staging. The run stopped before
+the .348 install or any graphics workload. G04 again restored
+.334/.354 at Code 0 with the original topology. A fresh child needs
+both a responsive guest agent and an active logged-in desktop before
+the Mesa and resize run. Evidence is in the G04 WGL-only worktree
+under `out/g04-wgl-only.PkZhLa/`.
+
 ### Native FP16 qualification
 
 G03 qualified standalone test-signed WDDM .338 from `ac5d707`. NVIDIA
