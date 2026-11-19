@@ -247,6 +247,12 @@ static void report_timing(const char *label, LONGLONG *samples, UINT count,
 
 int wmain(int argc, wchar_t **argv)
 {
+    const bool require_attached_output = argc > 1 &&
+        wcscmp(argv[1], L"--require-attached-output") == 0;
+    if (require_attached_output) {
+        --argc;
+        ++argv;
+    }
     const bool creation_only = argc == 2 && wcscmp(argv[1], L"--dwm-create-only") == 0;
     const bool soak = argc == 2 && wcscmp(argv[1], L"--soak") == 0;
     const bool depth_scissor = argc == 2 && wcscmp(argv[1], L"--depth-scissor") == 0;
@@ -263,7 +269,7 @@ int wmain(int argc, wchar_t **argv)
     const bool direct_depth = depth_scissor || depth_benchmark || gpu_copy || observe || (argc == 2 && wcscmp(argv[1], L"--depth-direct") == 0);
     const bool depth_render = direct_depth || (argc == 2 && wcscmp(argv[1], L"--depth") == 0);
     if (argc > 1 && !creation_only && !soak && !depth_render) {
-        fprintf(stderr, "Usage: present-test [--dwm-create-only | --soak | --depth | --depth-direct | --depth-scissor | --depth-benchmark | --depth-gpu-copy | --depth-gpu-readback | --depth-batched-readback | --depth-batched-observe | --depth-batched-indexed | --depth-batched-textured | --depth-batched-combined | --depth-default-combined]\n");
+        fprintf(stderr, "Usage: present-test [--require-attached-output] [--dwm-create-only | --soak | --depth | --depth-direct | --depth-scissor | --depth-benchmark | --depth-gpu-copy | --depth-gpu-readback | --depth-batched-readback | --depth-batched-observe | --depth-batched-indexed | --depth-batched-textured | --depth-batched-combined | --depth-default-combined]\n");
         return 2;
     }
     if ((gpu_copy || batch_observe) &&
@@ -280,6 +286,7 @@ int wmain(int argc, wchar_t **argv)
     HWND window = nullptr;
     int window_x = 64, window_y = 64;
     bool attached_output = false;
+    HMONITOR selected_monitor = nullptr;
     int result = 1;
     setvbuf(stdout, nullptr, _IONBF, 0);
     setvbuf(stderr, nullptr, _IONBF, 0);
@@ -327,10 +334,15 @@ int wmain(int argc, wchar_t **argv)
             window_x = info.DesktopCoordinates.left + 16;
             window_y = info.DesktopCoordinates.top + 16;
             attached_output = true;
+            selected_monitor = info.Monitor;
         }
     }
     printf("SelectedAttachedOutput=%u WindowPosition=%d,%d\n",
         attached_output, window_x, window_y);
+    if (require_attached_output && !selected_monitor) {
+        fprintf(stderr, "Selected adapter has no usable attached desktop output for the presentation window\n");
+        goto cleanup;
+    }
     if (!check("D3D10CreateDevice", D3D10CreateDevice(adapter,
             D3D10_DRIVER_TYPE_HARDWARE, nullptr,
             D3D10_CREATE_DEVICE_SINGLETHREADED | D3D10_CREATE_DEVICE_BGRA_SUPPORT,
@@ -344,6 +356,11 @@ int wmain(int argc, wchar_t **argv)
         L"OSVGPU presentation validation", WS_POPUP, window_x, window_y, 320, 240,
         nullptr, nullptr, window_class.hInstance, nullptr);
     if (window == nullptr) goto cleanup;
+    if (require_attached_output &&
+        MonitorFromWindow(window, MONITOR_DEFAULTTONULL) != selected_monitor) {
+        fprintf(stderr, "Presentation window is outside the selected adapter's desktop output\n");
+        goto cleanup;
+    }
     ShowWindow(window, SW_SHOW);
     UpdateWindow(window);
     desc.BufferDesc.Width = 320;
