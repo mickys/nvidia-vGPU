@@ -293,16 +293,25 @@ static bool run(HWND window, int size, bool warp, bool bgra, bool srgb, const ch
     }
 
     bool passed = true;
+    ComPtr<IDXGISwapChain3> indexed_chain;
+    if (!discard && !blit_sequential)
+        check("Query IDXGISwapChain3", chain.As(&indexed_chain));
     const auto &frames = srgb ? srgb_frames : unorm_frames;
     for (unsigned i = 0; i < sizeof(frames) / sizeof(frames[0]); ++i) {
         context->ClearRenderTargetView(rtv.Get(), frames[i].linear);
         if (flush) context->Flush();
         if (readback) passed &= read_back(context.Get(), buffer.Get(), staging.Get(), size, frames[i], bgra, !srgb);
         if (i == 0 && gate && !wait_for_trace(gate)) return false;
+        if (indexed_chain)
+            printf("Frame=%u BackBufferIndexBeforePresent=%u\n",
+                i + 1, indexed_chain->GetCurrentBackBufferIndex());
         const HRESULT present_status = chain->Present(sync_interval, 0);
         const bool presented = check("Present", present_status);
         const bool healthy = check("GetDeviceRemovedReason", device->GetDeviceRemovedReason());
         if (!presented || !healthy) return false;
+        if (indexed_chain)
+            printf("Frame=%u BackBufferIndexAfterPresent=%u\n",
+                i + 1, indexed_chain->GetCurrentBackBufferIndex());
         pump_messages();
         CHECK(DwmFlush());
         char path[MAX_PATH];
