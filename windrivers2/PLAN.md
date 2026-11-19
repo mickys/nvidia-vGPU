@@ -13727,3 +13727,8 @@ points were red-dominant after the successful swap. The control exited
 24 before resize. The presentation mismatch reproduces without drawing
 gear geometry or replaying a display list. The log is
 `out/wgl-354.Rx6v2g/qualification-solid.log`.
+Repeating with `GdiFlush` after the desktop bitmap copy yielded the same
+counts. A direct `GetPixel` at the owned center independently returned
+black instead of red. This reproduces the mismatch with synchronized
+bitmap access and a direct screen read. See
+`out/wgl-354.Rx6v2g/qualification-gdiflush.log`.
