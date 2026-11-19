@@ -6437,7 +6437,7 @@ static NTSTATUS APIENTRY osvgpu_wddm_present(
     osvgpu_wddm_allocation *source, *destination;
     osvgpu_twod_surface src = {0}, dst = {0};
     osvgpu_wddm_dma_private *private_data;
-    ULONG capacity, count, index, first;
+    ULONG capacity, count, index, first, patch_count = 0;
     size_t used = 0, written = 0;
     NTSTATUS status = STATUS_INVALID_PARAMETER;
     ULONG sequence = InterlockedIncrement(&osvgpu_wddm_present_call_count);
@@ -6486,16 +6486,22 @@ static NTSTATUS APIENTRY osvgpu_wddm_present(
     first = args->MultipassOffset;
     if (first >= count || (args->SubRectCnt != 0 && args->pDstSubRects == NULL)) goto done;
     capacity = min(args->DmaSize, OSVGPU_GRAPHICS_SEMA_CPU_OFF) / sizeof(ULONG);
-    if (capacity < OSVGPU_TWOD_RECT_DWORDS) {
+    const BOOLEAN fill = args->Flags.ColorFill;
+    const ULONG patches_per_rect = fill ? 1u : 2u;
+    D3DDDI_PATCHLOCATIONLIST *patches = args->pPatchLocationListOut;
+    if (capacity < OSVGPU_TWOD_RECT_DWORDS ||
+        args->PatchLocationListOutSize < patches_per_rect) {
         status = STATUS_GRAPHICS_INSUFFICIENT_DMA_BUFFER; goto done;
     }
+    if (patches == NULL) goto done;
     status = osvgpu_wddm_setup_twod(adapter);
     osvgpu_wddm_record_qword(L"PresentTwodSetupStatusTrace", (ULONG)status);
     if (!NT_SUCCESS(status)) goto done;
     for (index = first; index < count; ++index) {
         const RECT *r = args->SubRectCnt != 0 ? &args->pDstSubRects[index] : &args->DstRect;
         ULONG sx = 0, sy = 0;
-        if (capacity - used < OSVGPU_TWOD_RECT_DWORDS) break;
+        if (capacity - used < OSVGPU_TWOD_RECT_DWORDS ||
+            args->PatchLocationListOutSize - patch_count < patches_per_rect) break;
         if (!osvgpu_wddm_present_rect_valid(r, destination) ||
             r->left < args->DstRect.left || r->top < args->DstRect.top ||
             r->right > args->DstRect.right || r->bottom > args->DstRect.bottom) {
@@ -6510,6 +6516,16 @@ static NTSTATUS APIENTRY osvgpu_wddm_present(
             args->Color, (uint32_t *)args->pDmaBuffer + used, capacity - used, &written) != OSVGPU_OK) {
             status = STATUS_INVALID_PARAMETER; goto done;
         }
+        patches[patch_count++] = (D3DDDI_PATCHLOCATIONLIST){
+            .AllocationIndex = DXGK_PRESENT_DESTINATION_INDEX,
+            .PatchOffset = (ULONG)((used + OSVGPU_TWOD_RECT_DST_ADDRESS_DWORD) * sizeof(ULONG))
+        };
+        if (!fill) {
+            patches[patch_count++] = (D3DDDI_PATCHLOCATIONLIST){
+                .AllocationIndex = DXGK_PRESENT_SOURCE_INDEX,
+                .PatchOffset = (ULONG)((used + OSVGPU_TWOD_RECT_SRC_ADDRESS_DWORD) * sizeof(ULONG))
+            };
+        }
         used += written;
     }
     private_data = args->pDmaBufferPrivateData;
@@ -6520,6 +6536,7 @@ static NTSTATUS APIENTRY osvgpu_wddm_present(
     private_data->has_textures = 0;
     private_data->reserved = 1; /* trusted KMD-generated GPU Present stream */
     args->pDmaBuffer = (PUCHAR)args->pDmaBuffer + private_data->dma_bytes;
+    args->pPatchLocationListOut = patches + patch_count;
     args->MultipassOffset = index;
     osvgpu_wddm_record_qword(L"PresentDmaBytesTrace", private_data->dma_bytes);
     osvgpu_wddm_record_qword(L"PresentNextRectTrace", index);

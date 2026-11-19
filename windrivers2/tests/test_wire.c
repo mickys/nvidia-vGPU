@@ -8465,6 +8465,10 @@ static void test_twod_present(void)
     expect_u32("2D source logical height", registers[0x24c / 4], 300);
     expect_u32("2D destination high", registers[0x220 / 4], 1);
     expect_u32("2D source low", registers[0x254 / 4], 0x2000);
+    expect_u32("2D destination patch high", push[OSVGPU_TWOD_RECT_DST_ADDRESS_DWORD], 1);
+    expect_u32("2D destination patch low", push[OSVGPU_TWOD_RECT_DST_ADDRESS_DWORD + 1], 0x80000);
+    expect_u32("2D source patch high", push[OSVGPU_TWOD_RECT_SRC_ADDRESS_DWORD], 1);
+    expect_u32("2D source patch low", push[OSVGPU_TWOD_RECT_SRC_ADDRESS_DWORD + 1], 0x2000);
     expect_u32("2D dest x", registers[0x8b0 / 4], 100);
     expect_u32("2D dest width", registers[0x8b8 / 4], 64);
     expect_u32("2D source x", registers[0x8d4 / 4], 4);
@@ -8482,6 +8486,7 @@ static void test_twod_present(void)
     expect_int("2D fill", osvgpu_encode_twod_rect(NULL, &dst, 0, 0,
         4, 8, 12, 16, 0xff112233, push, OSVGPU_TWOD_RECT_DWORDS, &n), OSVGPU_OK);
     expect_u32("2D fill final y", push[n - 1], 24);
+    expect_u32("2D fill patch low", push[OSVGPU_TWOD_RECT_DST_ADDRESS_DWORD + 1], 0x80000);
     expect_int("2D source extent", osvgpu_encode_twod_rect(&src, &dst,
         299, 0, 0, 0, 2, 1, 0, push, OSVGPU_TWOD_RECT_DWORDS, &n), OSVGPU_ERR_RANGE);
     expect_int("2D destination extent", osvgpu_encode_twod_rect(&src, &dst,

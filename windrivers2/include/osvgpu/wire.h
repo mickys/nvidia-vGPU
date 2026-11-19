@@ -3860,6 +3860,9 @@ int osvgpu_encode_ce_push2_tail(uint32_t push[OSVGPU_CE_DMA_DWORDS], uint32_t gp
 #define OSVGPU_TWOD_CLASS 0x902du
 #define OSVGPU_TWOD_H_OBJECT 0xc1dd0001u
 #define OSVGPU_TWOD_RECT_DWORDS 64u
+/* High dword of each adjacent high/low address pair in one rectangle. */
+#define OSVGPU_TWOD_RECT_DST_ADDRESS_DWORD 11u
+#define OSVGPU_TWOD_RECT_SRC_ADDRESS_DWORD 30u
 typedef struct osvgpu_twod_surface {
     uint64_t gpu_va;
     uint32_t pitch, width, height;
