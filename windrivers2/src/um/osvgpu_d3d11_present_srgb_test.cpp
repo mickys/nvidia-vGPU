@@ -113,6 +113,19 @@ static bool capture(HWND window, int size, const frame &test, const char *path)
             saved, matches && owns_samples, owns_samples, path);
         if (!captured) fprintf(stderr, "Desktop capture failed\n");
         else if (!owns_samples) fprintf(stderr, "Probe window does not own all sample points\n");
+        if (captured && owns_samples) {
+            unsigned exact_pixels = 0;
+            for (int y = 0; y < size; ++y) {
+                const size_t row = static_cast<size_t>(origin.y - top + y) * width;
+                const BYTE *pixel = pixels + (row + (origin.x - left)) * 4;
+                for (int x = 0; x < size; ++x, pixel += 4) {
+                    exact_pixels += pixel[2] == test.expected[0] &&
+                        pixel[1] == test.expected[1] && pixel[0] == test.expected[2];
+                }
+            }
+            printf("DesktopExactClientPixels=%u/%u\n", exact_pixels,
+                static_cast<unsigned>(size * size));
+        }
         for (const auto &sample : samples) {
             if (!captured) break;
             const long x = origin.x + sample.x;
