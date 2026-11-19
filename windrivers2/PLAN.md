@@ -107,8 +107,15 @@ without pre-swap readback. WARP returned the exact framebuffer samples
 but displayed the previous frame at all four sample points on frame 2,
 then matched the final two frames. Its exit was 9. This qualifies the
 observed native NVIDIA window workload and leaves the sandboxed browser
-gate open. The EGL run did not identify the underlying swap effect.
-See `/mnt/data/g03-angle-window/native-results-final.txt`.
+gate open. The probe passed no `EGL_DIRECT_COMPOSITION_ANGLE`
+attribute. ANGLE revision `7b27cb135562` defaults that attribute to
+false and uses blit sequential with IDXGIFactory2, falling back to
+legacy blit discard without it. The flip sequential path requires
+DirectComposition. This source audit explains why the native control
+can show correct output while the explicit DXGI flip probes fail.
+The EGL run did not independently query the swap-chain description.
+See `/mnt/data/g03-angle-window/native-results-final.txt` and the
+[ANGLE Win32 swap-chain implementation](https://github.com/google/angle/blob/7b27cb135562/src/libANGLE/renderer/d3d/d3d11/win32/NativeWindow11Win32.cpp).
 
 ### Native FP16 qualification
 
