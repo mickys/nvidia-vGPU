@@ -6466,14 +6466,10 @@ static NTSTATUS APIENTRY osvgpu_wddm_present(
         args->Flags.RedirectedFlip) { status = STATUS_NOT_SUPPORTED; goto done; }
     source = args->pAllocationList[DXGK_PRESENT_SOURCE_INDEX].hDeviceSpecificAllocation;
     destination = args->pAllocationList[DXGK_PRESENT_DESTINATION_INDEX].hDeviceSpecificAllocation;
-    if (destination == NULL || destination->magic != OSVGPU_WDDM_ALLOCATION_MAGIC ||
-        destination->gpu_virtual_address == 0 || destination->backing_mdl == NULL ||
-        !OSVGPU_ESCAPE_FORMAT_IS_RGBA8(destination->desc.format)) {
+    if (!osvgpu_wddm_copy_surface(destination, &dst) || dst.tiled) {
         status = STATUS_INVALID_HANDLE; goto done;
     }
-    if (!args->Flags.ColorFill && (source == NULL ||
-        source->magic != OSVGPU_WDDM_ALLOCATION_MAGIC || source->gpu_virtual_address == 0 ||
-        source->backing_mdl == NULL || !OSVGPU_ESCAPE_FORMAT_IS_RGBA8(source->desc.format))) {
+    if (!args->Flags.ColorFill && (!osvgpu_wddm_copy_surface(source, &src) || src.tiled)) {
         status = STATUS_INVALID_HANDLE; goto done;
     }
     if ((args->Flags.ColorFill && source != NULL) ||
@@ -6483,15 +6479,6 @@ static NTSTATUS APIENTRY osvgpu_wddm_present(
          args->SrcRect.right - args->SrcRect.left != args->DstRect.right - args->DstRect.left ||
          args->SrcRect.bottom - args->SrcRect.top != args->DstRect.bottom - args->DstRect.top)) {
         status = STATUS_NOT_SUPPORTED; goto done;
-    }
-    dst.gpu_va = destination->gpu_virtual_address;
-    dst.pitch = destination->desc.pitch; dst.width = destination->desc.width;
-    dst.height = destination->desc.height;
-    dst.rgba_order = destination->desc.format == OSVGPU_ESCAPE_FORMAT_R8G8B8A8_UNORM;
-    if (!args->Flags.ColorFill) {
-        src.gpu_va = source->gpu_virtual_address; src.pitch = source->desc.pitch;
-        src.width = source->desc.width; src.height = source->desc.height;
-        src.rgba_order = source->desc.format == OSVGPU_ESCAPE_FORMAT_R8G8B8A8_UNORM;
     }
     osvgpu_wddm_record_qword(L"PresentSourceGpuVaTrace", src.gpu_va);
     osvgpu_wddm_record_qword(L"PresentDestinationGpuVaTrace", dst.gpu_va);
