@@ -207,6 +207,11 @@ wddm-package: $(WDDM_OUTPUTS) $(BUILD)/osvgpu-wddm-umd.dll $(BUILD)/osvgpu-insta
 	for dll in $(OSVGPU_COMPILER_DLLS); do \
 	  $(OSVGPU_SIGN) verify -CAfile "$(OSVGPU_CA_CERT)" -in "$(OSVGPU_PACKAGE_DIR)/$$dll" -catalog "$(OSVGPU_PACKAGE_DIR)/osvgpu-wddm.cat" || exit 1; \
 	done
+ifeq ($(OSVGPU_KMD_SYMBOLS),1)
+	cp "$(BUILD)/osvgpu-wddm.pdb" "$(OSVGPU_PACKAGE_DIR)/osvgpu-wddm.pdb"
+else
+	rm -f "$(OSVGPU_PACKAGE_DIR)/osvgpu-wddm.pdb"
+endif
 
 
 $(BUILD)/umd-trace.config: FORCE
