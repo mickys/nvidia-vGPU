@@ -47,6 +47,18 @@ struct Context {
     GLenum error = GL_NO_ERROR;
     bool has_pixels = false;
 
+    void release_buffers()
+    {
+        if (immediate && view) immediate->OMSetRenderTargets(0, nullptr, nullptr);
+        if (view) view->Release();
+        if (readback) readback->Release();
+        if (target) target->Release();
+        view = nullptr;
+        readback = nullptr;
+        target = nullptr;
+        has_pixels = false;
+    }
+
     ~Context()
     {
         if (immediate) immediate->ClearState();
@@ -55,9 +67,7 @@ struct Context {
         if (layout) layout->Release();
         if (ps) ps->Release();
         if (vs) vs->Release();
-        if (view) view->Release();
-        if (readback) readback->Release();
-        if (target) target->Release();
+        release_buffers();
         if (swap) swap->Release();
         if (immediate) immediate->Release();
         if (device) device->Release();
@@ -111,7 +121,12 @@ struct Context {
         if (FAILED(hr))
             return static_cast<DWORD>(hr);
         factory->MakeWindowAssociation(swap_desc.OutputWindow, DXGI_MWA_NO_ALT_ENTER);
-        hr = swap->GetBuffer(0, __uuidof(ID3D11Texture2D),
+        return acquire_buffers();
+    }
+
+    DWORD acquire_buffers()
+    {
+        HRESULT hr = swap->GetBuffer(0, __uuidof(ID3D11Texture2D),
                              reinterpret_cast<void **>(&target));
         if (FAILED(hr))
             return static_cast<DWORD>(hr);
@@ -126,6 +141,32 @@ struct Context {
         desc.MiscFlags = 0;
         hr = device->CreateTexture2D(&desc, nullptr, &readback);
         return FAILED(hr) ? static_cast<DWORD>(hr) : ERROR_SUCCESS;
+    }
+
+    DWORD resize_buffers()
+    {
+        RECT client = {};
+        if (!GetClientRect(WindowFromDC(dc), &client) ||
+            client.right <= 0 || client.bottom <= 0)
+            return ERROR_INVALID_WINDOW_HANDLE;
+        const UINT new_width = client.right, new_height = client.bottom;
+        if (new_width == width && new_height == height && readback)
+            return ERROR_SUCCESS;
+        if (!viewport_set) {
+            viewport_set = true;
+            viewport_width = width;
+            viewport_height = height;
+        }
+        release_buffers();
+        const HRESULT hr = swap->ResizeBuffers(0, new_width, new_height, DXGI_FORMAT_UNKNOWN, 0);
+        if (FAILED(hr))
+            return static_cast<DWORD>(hr);
+        width = new_width;
+        height = new_height;
+        const DWORD status = acquire_buffers();
+        if (status != ERROR_SUCCESS)
+            release_buffers();
+        return status;
     }
 
     bool initialize_draw()
@@ -201,9 +242,11 @@ bool prepare_surface()
         current->tried_surface = true;
         current->surface_error = current->initialize();
     }
-    if (current->surface_error == ERROR_SUCCESS)
+    const DWORD status = current->surface_error == ERROR_SUCCESS
+        ? current->resize_buffers() : current->surface_error;
+    if (status == ERROR_SUCCESS)
         return true;
-    SetLastError(current->surface_error);
+    SetLastError(status);
     set_error(GL_INVALID_OPERATION);
     return false;
 }

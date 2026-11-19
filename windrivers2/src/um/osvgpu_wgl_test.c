@@ -133,6 +133,25 @@ static BOOL check_viewport(void)
     return TRUE;
 }
 
+static BOOL check_resize(HWND wnd)
+{
+    const GLubyte red[4] = {255, 0, 0, 255};
+    GLubyte pixel[4] = {};
+    if (!SetWindowPos(wnd, NULL, 0, 0, width * 2, height * 2,
+                      SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE))
+        return FALSE;
+    glClearColor(1, 0, 0, 1);
+    glClear(GL_COLOR_BUFFER_BIT);
+    glReadPixels(width * 2 - 1, height * 2 - 1, 1, 1,
+                 GL_RGBA, GL_UNSIGNED_BYTE, pixel);
+    if (glGetError() != GL_NO_ERROR || memcmp(pixel, red, sizeof(pixel))) {
+        fputs("Resized framebuffer readback failed\n", stderr);
+        return FALSE;
+    }
+    return SetWindowPos(wnd, NULL, 0, 0, width, height,
+                        SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+}
+
 static BOOL check_triangle(const GLubyte color[4])
 {
     const GLubyte black[4] = {0, 0, 0, 255};
@@ -285,7 +304,8 @@ int main(int argc, char **argv)
         printf("ICD=%ls\n", path);
     }
     if (check_pixels(generic) &&
-        (generic || (check_viewport() && check_draw_and_swap(wnd, dc, frames))))
+        (generic || (check_viewport() && check_resize(wnd) &&
+                     check_draw_and_swap(wnd, dc, frames))))
         result = 0;
 done:
     if (result)
