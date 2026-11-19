@@ -7,9 +7,14 @@ typedef ULONG osvgpu_gl_context_handle;
 /* Windows OpenGL 1.1 ICD client dispatch ordinals, zero-based. */
 enum osvgpu_gl_slot {
     OSVGPU_GL_BEGIN = 7,
+    OSVGPU_GL_COLOR3F = 13,
+    OSVGPU_GL_COLOR3UB = 19,
     OSVGPU_GL_COLOR4F = 29,
+    OSVGPU_GL_COLOR4UB = 35,
     OSVGPU_GL_END = 43,
     OSVGPU_GL_VERTEX2F = 128,
+    OSVGPU_GL_VERTEX3F = 136,
+    OSVGPU_GL_VERTEX4F = 144,
     OSVGPU_GL_CLEAR = 203,
     OSVGPU_GL_CLEAR_COLOR = 206,
     OSVGPU_GL_FINISH = 216,

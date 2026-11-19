@@ -262,7 +262,22 @@ void APIENTRY color4f(GLfloat r, GLfloat g, GLfloat b, GLfloat a)
     memcpy(current->vertex_color, color, sizeof(color));
 }
 
-void APIENTRY vertex2f(GLfloat x, GLfloat y)
+void APIENTRY color3f(GLfloat r, GLfloat g, GLfloat b)
+{
+    color4f(r, g, b, 1.0f);
+}
+
+void APIENTRY color4ub(GLubyte r, GLubyte g, GLubyte b, GLubyte a)
+{
+    color4f(r / 255.0f, g / 255.0f, b / 255.0f, a / 255.0f);
+}
+
+void APIENTRY color3ub(GLubyte r, GLubyte g, GLubyte b)
+{
+    color4ub(r, g, b, 255);
+}
+
+void APIENTRY vertex4f(GLfloat x, GLfloat y, GLfloat z, GLfloat w)
 {
     if (!current->drawing) {
         set_error(GL_INVALID_OPERATION);
@@ -276,9 +291,20 @@ void APIENTRY vertex2f(GLfloat x, GLfloat y)
     auto &vertex = current->vertices[current->vertex_count++];
     vertex.position[0] = x;
     vertex.position[1] = y;
-    vertex.position[2] = 0.5f;
-    vertex.position[3] = 1.0f;
+    // Map OpenGL clip depth [-w, w] to the D3D range [0, w].
+    vertex.position[2] = z * 0.5f + w * 0.5f;
+    vertex.position[3] = w;
     memcpy(vertex.color, current->vertex_color, sizeof(vertex.color));
+}
+
+void APIENTRY vertex3f(GLfloat x, GLfloat y, GLfloat z)
+{
+    vertex4f(x, y, z, 1.0f);
+}
+
+void APIENTRY vertex2f(GLfloat x, GLfloat y)
+{
+    vertex4f(x, y, 0.0f, 1.0f);
 }
 
 void APIENTRY viewport(GLint x, GLint y, GLsizei width, GLsizei height)
@@ -462,9 +488,14 @@ const osvgpu_gl_dispatch &dispatch()
         for (PROC &slot : entries.slots)
             slot = reinterpret_cast<PROC>(unsupported);
         entries.slots[OSVGPU_GL_BEGIN] = reinterpret_cast<PROC>(begin);
+        entries.slots[OSVGPU_GL_COLOR3F] = reinterpret_cast<PROC>(color3f);
+        entries.slots[OSVGPU_GL_COLOR3UB] = reinterpret_cast<PROC>(color3ub);
         entries.slots[OSVGPU_GL_COLOR4F] = reinterpret_cast<PROC>(color4f);
+        entries.slots[OSVGPU_GL_COLOR4UB] = reinterpret_cast<PROC>(color4ub);
         entries.slots[OSVGPU_GL_END] = reinterpret_cast<PROC>(end);
         entries.slots[OSVGPU_GL_VERTEX2F] = reinterpret_cast<PROC>(vertex2f);
+        entries.slots[OSVGPU_GL_VERTEX3F] = reinterpret_cast<PROC>(vertex3f);
+        entries.slots[OSVGPU_GL_VERTEX4F] = reinterpret_cast<PROC>(vertex4f);
         entries.slots[OSVGPU_GL_CLEAR] = reinterpret_cast<PROC>(clear);
         entries.slots[OSVGPU_GL_CLEAR_COLOR] = reinterpret_cast<PROC>(clear_color);
         entries.slots[OSVGPU_GL_FINISH] = reinterpret_cast<PROC>(finish);

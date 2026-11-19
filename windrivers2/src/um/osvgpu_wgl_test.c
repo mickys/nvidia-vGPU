@@ -99,14 +99,16 @@ static void draw_frame(const GLubyte color[4], GLenum primitive)
     glClearColor(0, 0, 0, 1);
     glClear(GL_COLOR_BUFFER_BIT);
     glBegin(primitive);
-    glColor4f(color[0] / 255.0f, color[1] / 255.0f, color[2] / 255.0f, 1);
+    glColor3f(color[0] / 255.0f, color[1] / 255.0f, color[2] / 255.0f);
     glVertex2f(-1, -1);
-    glVertex2f(1, -1);
+    glColor3ub(color[0], color[1], color[2]);
+    glVertex3f(1, -1, -0.5f);
     if (primitive == GL_TRIANGLE_STRIP)
         glVertex2f(-1, 0);
     if (primitive == GL_TRIANGLE_FAN)
         glVertex2f(0, 0);
-    glVertex2f(-1, 1);
+    glColor4ub(color[0], color[1], color[2], color[3]);
+    glVertex4f(-2, 2, -1, 2);
     glEnd();
 }
 
