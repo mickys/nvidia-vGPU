@@ -193,6 +193,30 @@ static BOOL check_color_state(void)
     return TRUE;
 }
 
+static BOOL check_clear_during_primitive(void)
+{
+    const GLfloat expected[] = {0, 0, 0, 0};
+    GLfloat actual[4] = {0};
+    glBegin(GL_TRIANGLES);
+    glClearColor(1, 1, 1, 1);
+    glEnd();
+    const GLenum color_error = glGetError();
+
+    glBegin(GL_TRIANGLES);
+    glClear(GL_COLOR_BUFFER_BIT);
+    glEnd();
+    const GLenum clear_error = glGetError();
+
+    glGetFloatv(GL_COLOR_CLEAR_VALUE, actual);
+    if (color_error != GL_INVALID_OPERATION || clear_error != GL_INVALID_OPERATION ||
+        glGetError() != GL_NO_ERROR || memcmp(actual, expected, sizeof(actual))) {
+        fputs("Clear operations during glBegin changed state or did not report an error\n",
+              stderr);
+        return FALSE;
+    }
+    return TRUE;
+}
+
 static BOOL check_resize(HWND wnd)
 {
     const GLubyte red[4] = {255, 0, 0, 255};
@@ -456,7 +480,8 @@ int main(int argc, char **argv)
         printf("ICD=%ls\n", path);
     }
     if (check_pixels(generic) &&
-        (generic || (check_initial_state() && check_color_state() && check_viewport() && check_resize(wnd) &&
+        (generic || (check_initial_state() && check_color_state() && check_clear_during_primitive() &&
+                     check_viewport() && check_resize(wnd) &&
                      check_matrices(FALSE) && check_matrices(TRUE) &&
                      check_perspective(FALSE) && check_perspective(TRUE) &&
                      check_draw_and_swap(wnd, dc, frames))))

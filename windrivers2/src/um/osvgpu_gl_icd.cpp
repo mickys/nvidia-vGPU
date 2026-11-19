@@ -279,6 +279,14 @@ bool prepare_surface()
     return false;
 }
 
+bool outside_primitive()
+{
+    if (!current->drawing)
+        return true;
+    set_error(GL_INVALID_OPERATION);
+    return false;
+}
+
 ULONG_PTR APIENTRY unsupported()
 {
     set_error(GL_INVALID_OPERATION);
@@ -296,6 +304,8 @@ GLenum APIENTRY get_error()
 
 const GLubyte *APIENTRY get_string(GLenum name)
 {
+    if (!outside_primitive())
+        return nullptr;
     switch (name) {
     case GL_VENDOR: return reinterpret_cast<const GLubyte *>("Open Source vGPU Project");
     case GL_RENDERER: return reinterpret_cast<const GLubyte *>("OSVGPU hardware ICD (D3D11 triangle)");
@@ -310,10 +320,8 @@ const GLubyte *APIENTRY get_string(GLenum name)
 template<typename Scalar>
 void APIENTRY get_state(GLenum name, Scalar *values)
 {
-    if (current->drawing) {
-        set_error(GL_INVALID_OPERATION);
+    if (!outside_primitive())
         return;
-    }
     if (!values) {
         set_error(GL_INVALID_VALUE);
         return;
@@ -392,10 +400,8 @@ GLfloat clamp_color(GLfloat value)
 
 MatrixStack *matrix_stack_for_update()
 {
-    if (current->drawing) {
-        set_error(GL_INVALID_OPERATION);
+    if (!outside_primitive())
         return nullptr;
-    }
     return current->matrix_mode == GL_PROJECTION ? &current->projection : &current->modelview;
 }
 
@@ -634,10 +640,8 @@ void APIENTRY vertex2f(GLfloat x, GLfloat y)
 
 void APIENTRY viewport(GLint x, GLint y, GLsizei width, GLsizei height)
 {
-    if (current->drawing) {
-        set_error(GL_INVALID_OPERATION);
+    if (!outside_primitive())
         return;
-    }
     if (width < 0 || height < 0) {
         set_error(GL_INVALID_VALUE);
         return;
@@ -725,6 +729,8 @@ void APIENTRY end()
 
 void APIENTRY clear_color(GLclampf r, GLclampf g, GLclampf b, GLclampf a)
 {
+    if (!outside_primitive())
+        return;
     const GLfloat values[] = {r, g, b, a};
     for (UINT i = 0; i < ARRAYSIZE(values); ++i)
         current->color[i] = clamp_color(values[i]);
@@ -732,6 +738,8 @@ void APIENTRY clear_color(GLclampf r, GLclampf g, GLclampf b, GLclampf a)
 
 void APIENTRY clear(GLbitfield mask)
 {
+    if (!outside_primitive())
+        return;
     if (mask & ~(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT |
                  GL_ACCUM_BUFFER_BIT)) {
         set_error(GL_INVALID_VALUE);
@@ -745,6 +753,8 @@ void APIENTRY clear(GLbitfield mask)
 
 void APIENTRY flush()
 {
+    if (!outside_primitive())
+        return;
     if (current->immediate)
         current->immediate->Flush();
 }
@@ -768,6 +778,8 @@ D3D11_MAPPED_SUBRESOURCE map_target()
 
 void APIENTRY finish()
 {
+    if (!outside_primitive())
+        return;
     if (current->has_pixels && map_target().pData)
         current->immediate->Unmap(current->readback, 0);
 }
@@ -775,6 +787,8 @@ void APIENTRY finish()
 void APIENTRY read_pixels(GLint x, GLint y, GLsizei w, GLsizei h,
                           GLenum format, GLenum type, GLvoid *pixels)
 {
+    if (!outside_primitive())
+        return;
     if (format != GL_RGBA || type != GL_UNSIGNED_BYTE) {
         set_error(GL_INVALID_ENUM);
         return;
