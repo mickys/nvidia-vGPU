@@ -602,6 +602,53 @@ static void draw_lit_quad(GLenum mode, BOOL reverse)
     glEnd();
 }
 
+static BOOL check_display_lists(void)
+{
+    const GLubyte black[4] = {0, 0, 0, 255}, red[4] = {255, 0, 0, 255};
+    glViewport(0, 0, 16, 16);
+    glMatrixMode(GL_PROJECTION);
+    glLoadIdentity();
+    glMatrixMode(GL_MODELVIEW);
+    glLoadIdentity();
+    glClearColor(0, 0, 0, 1);
+    glClear(GL_COLOR_BUFFER_BIT);
+
+    GLuint list = glGenLists(2);
+    if (!list || glIsList(list) || glIsList(list + 1))
+        return FALSE;
+    glNewList(list, GL_COMPILE);
+    glShadeModel(GL_FLAT);
+    glNormal3f(1, 0, 0);
+    glColor3ub(255, 0, 0);
+    glBegin(GL_QUADS);
+    glVertex2f(-.25f, -.25f);
+    glVertex2f(.25f, -.25f);
+    glVertex2f(.25f, .25f);
+    glVertex2f(-.25f, .25f);
+    glEnd();
+    glEndList();
+    glNewList(list + 1, GL_COMPILE);
+    glCallList(list);
+    glEndList();
+    GLint shade = 0;
+    glGetIntegerv(GL_SHADE_MODEL, &shade);
+    BOOL passed = glIsList(list) && glIsList(list + 1) && shade == GL_SMOOTH &&
+        check_pixel("Compile-only list", 8, 8, black);
+    glTranslatef(.5f, 0, 0);
+    glCallList(list + 1);
+    glGetIntegerv(GL_SHADE_MODEL, &shade);
+    passed = passed && shade == GL_FLAT &&
+        check_pixel("List replay uses current modelview", 12, 8, red) &&
+        check_pixel("List did not draw at compile coordinates", 8, 8, black);
+    glDeleteLists(list, 2);
+    glCallList(list + 1);
+    passed = passed && !glIsList(list) && !glIsList(list + 1);
+    glLoadIdentity();
+    glNormal3f(0, 0, 1);
+    glShadeModel(GL_SMOOTH);
+    return passed && glGetError() == GL_NO_ERROR;
+}
+
 static BOOL check_lighting(void)
 {
     const GLfloat direction[4] = {1, 0, 0, 0};
@@ -988,7 +1035,7 @@ int main(int argc, char **argv)
         check_quad(GL_POLYGON, generic) &&
         check_point_or_line(GL_POINTS) && check_point_or_line(GL_LINES) &&
         check_point_or_line(GL_LINE_STRIP) && check_point_or_line(GL_LINE_LOOP) &&
-        (generic || check_lighting()) &&
+        (generic || (check_lighting() && check_display_lists())) &&
         (!depth || (check_depth(wnd) && check_depth_present(wnd, dc))) &&
         (generic || check_draw_and_swap(wnd, dc, frames)))
         result = 0;

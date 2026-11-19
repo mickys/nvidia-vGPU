@@ -7,6 +7,9 @@
 #include <new>
 #include <string.h>
 #include <type_traits>
+#include <utility>
+#include <cstdint>
+#include <climits>
 #include "osvgpu_gl_icd_abi.h"
 
 // Experimental amd64 ICD for immediate-mode fixed-function rendering and swap.
@@ -120,6 +123,23 @@ bool owns_monitor(IDXGIAdapter1 *adapter, HMONITOR monitor)
     return false;
 }
 
+enum class ListOp { begin, end, vertex, normal, color, material, shade, call };
+struct ListCommand {
+    ListOp op;
+    GLenum first = 0, second = 0;
+    GLfloat values[4] = {};
+};
+
+struct DisplayList {
+    GLuint name;
+    DisplayList *next = nullptr;
+    ListCommand *commands = nullptr;
+    size_t count = 0, capacity = 0;
+    bool defined = false;
+
+    ~DisplayList() { delete[] commands; }
+};
+
 struct Context {
     HDC dc;
     const int pixel_format;
@@ -148,6 +168,11 @@ struct Context {
     Light lights[light_count] = {};
     Material front_material{}, back_material{};
     Vec3 normal = {0, 0, 1};
+    DisplayList *lists = nullptr;
+    DisplayList *compiling = nullptr;
+    DisplayList pending_list{0};
+    bool compile_execute = false, compile_drawing = false, compile_failed = false;
+    unsigned list_depth = 0;
 
     Context(HDC dc, int format) : dc(dc), pixel_format(format)
     {
@@ -226,6 +251,11 @@ struct Context {
 
     ~Context()
     {
+        while (lists) {
+            auto *list = lists;
+            lists = list->next;
+            delete list;
+        }
         if (immediate) immediate->ClearState();
         invalidate_depth_state();
         if (vertex_buffer) vertex_buffer->Release();
@@ -446,6 +476,41 @@ void set_error(GLenum error)
 {
     if (current && current->error == GL_NO_ERROR)
         current->error = error;
+}
+
+bool record_list_command(const ListCommand &command)
+{
+    if (!current->compiling || current->list_depth)
+        return false;
+    auto &list = current->pending_list;
+    if (!current->compile_failed && list.count == list.capacity) {
+        if (list.capacity > SIZE_MAX / sizeof(ListCommand) / 2) {
+            current->compile_failed = true;
+        } else {
+            const size_t capacity = list.capacity ? 2 * list.capacity : 64;
+            auto *commands = new (std::nothrow) ListCommand[capacity];
+            if (commands) {
+                if (list.count)
+                    memcpy(commands, list.commands, list.count * sizeof(*commands));
+                delete[] list.commands;
+                list.commands = commands;
+                list.capacity = capacity;
+            } else {
+                current->compile_failed = true;
+            }
+        }
+        if (current->compile_failed)
+            set_error(GL_OUT_OF_MEMORY);
+    }
+    if (!current->compile_failed)
+        list.commands[list.count++] = command;
+    return !current->compile_execute;
+}
+
+bool recording_primitive()
+{
+    return current->compiling && !current->list_depth ?
+        current->compile_drawing : current->drawing;
 }
 
 bool prepare_surface()
@@ -743,6 +808,10 @@ void APIENTRY materialfv(GLenum face, GLenum pname, const GLfloat *value)
         set_error(GL_INVALID_VALUE);
         return;
     }
+    ListCommand command{ListOp::material, face, pname};
+    memcpy(command.values, value, (pname == GL_SHININESS ? 1 : 4) * sizeof(*value));
+    if (record_list_command(command))
+        return;
     if (face != GL_BACK)
         apply_material(current->front_material, pname, value);
     if (face != GL_FRONT)
@@ -784,7 +853,10 @@ void APIENTRY get_materialfv(GLenum face, GLenum pname, GLfloat *value)
 template<typename Scalar>
 void APIENTRY normal3(Scalar x, Scalar y, Scalar z)
 {
-    current->normal = {static_cast<GLfloat>(x), static_cast<GLfloat>(y), static_cast<GLfloat>(z)};
+    const GLfloat nx = static_cast<GLfloat>(x), ny = static_cast<GLfloat>(y),
+        nz = static_cast<GLfloat>(z);
+    if (!record_list_command({ListOp::normal, 0, 0, {nx, ny, nz}}))
+        current->normal = {nx, ny, nz};
 }
 
 template<typename Scalar>
@@ -798,12 +870,12 @@ void APIENTRY normal3v(const Scalar *value)
 
 void APIENTRY shade_model(GLenum mode)
 {
-    if (!outside_primitive())
-        return;
-    if (mode == GL_FLAT || mode == GL_SMOOTH)
-        current->shade = mode;
-    else
+    if (recording_primitive())
+        set_error(GL_INVALID_OPERATION);
+    else if (mode != GL_FLAT && mode != GL_SMOOTH)
         set_error(GL_INVALID_ENUM);
+    else if (!record_list_command({ListOp::shade, mode}))
+        current->shade = mode;
 }
 
 void APIENTRY cull_face(GLenum mode)
@@ -1044,7 +1116,7 @@ void APIENTRY pop_matrix()
 
 void APIENTRY begin(GLenum mode)
 {
-    if (current->drawing) {
+    if (recording_primitive()) {
         set_error(GL_INVALID_OPERATION);
         return;
     }
@@ -1055,6 +1127,10 @@ void APIENTRY begin(GLenum mode)
         set_error(GL_INVALID_ENUM);
         return;
     }
+    if (current->compiling && !current->list_depth)
+        current->compile_drawing = true;
+    if (record_list_command({ListOp::begin, mode}))
+        return;
     current->drawing = true;
     current->primitive = mode;
     current->clip_transform = multiply(current->projection.top, current->modelview.top);
@@ -1063,6 +1139,8 @@ void APIENTRY begin(GLenum mode)
 
 void APIENTRY color4f(GLfloat r, GLfloat g, GLfloat b, GLfloat a)
 {
+    if (record_list_command({ListOp::color, 0, 0, {r, g, b, a}}))
+        return;
     const GLfloat color[] = {r, g, b, a};
     memcpy(current->vertex_color, color, sizeof(color));
 }
@@ -1084,6 +1162,8 @@ void APIENTRY color3ub(GLubyte r, GLubyte g, GLubyte b)
 
 void APIENTRY vertex4f(GLfloat x, GLfloat y, GLfloat z, GLfloat w)
 {
+    if (record_list_command({ListOp::vertex, 0, 0, {x, y, z, w}}))
+        return;
     if (!current->drawing) {
         set_error(GL_INVALID_OPERATION);
         return;
@@ -1167,10 +1247,14 @@ void APIENTRY viewport(GLint x, GLint y, GLsizei width, GLsizei height)
 
 void APIENTRY end()
 {
-    if (!current->drawing) {
+    if (!recording_primitive()) {
         set_error(GL_INVALID_OPERATION);
         return;
     }
+    if (current->compiling && !current->list_depth)
+        current->compile_drawing = false;
+    if (record_list_command({ListOp::end}))
+        return;
     current->drawing = false;
     const UINT vertices = current->vertex_count;
     const GLenum primitive = current->primitive;
@@ -1514,6 +1598,155 @@ void APIENTRY read_pixels(GLint x, GLint y, GLsizei w, GLsizei h,
     current->immediate->Unmap(current->readback, 0);
 }
 
+DisplayList **find_list(GLuint name)
+{
+    auto **link = &current->lists;
+    while (*link && (*link)->name != name)
+        link = &(*link)->next;
+    return link;
+}
+
+GLuint APIENTRY gen_lists(GLsizei range)
+{
+    if (recording_primitive()) {
+        set_error(GL_INVALID_OPERATION);
+        return 0;
+    }
+    if (range < 0) {
+        set_error(GL_INVALID_VALUE);
+        return 0;
+    }
+    if (!range)
+        return 0;
+    uint64_t first = 1;
+    for (auto *list = current->lists; list;) {
+        if (list->name >= first && list->name - first < static_cast<GLuint>(range)) {
+            first = uint64_t(list->name) + 1;
+            list = current->lists;
+        } else {
+            list = list->next;
+        }
+    }
+    if (first + range - 1 > UINT_MAX)
+        return 0;
+    DisplayList *pending = nullptr;
+    for (GLsizei i = 0; i < range; ++i) {
+        auto *list = new (std::nothrow) DisplayList{static_cast<GLuint>(first + i), pending};
+        if (!list) {
+            while (pending) {
+                auto *next = pending->next;
+                delete pending;
+                pending = next;
+            }
+            set_error(GL_OUT_OF_MEMORY);
+            return 0;
+        }
+        pending = list;
+    }
+    *find_list(0) = pending;
+    return static_cast<GLuint>(first);
+}
+
+void APIENTRY new_list(GLuint name, GLenum mode)
+{
+    if (current->compiling || current->drawing) {
+        set_error(GL_INVALID_OPERATION);
+        return;
+    }
+    if (!name || (mode != GL_COMPILE && mode != GL_COMPILE_AND_EXECUTE)) {
+        set_error(name ? GL_INVALID_ENUM : GL_INVALID_VALUE);
+        return;
+    }
+    auto **link = find_list(name);
+    if (!*link)
+        *link = new (std::nothrow) DisplayList{name};
+    if (!*link) {
+        set_error(GL_OUT_OF_MEMORY);
+        return;
+    }
+    current->compiling = *link;
+    current->compile_execute = mode == GL_COMPILE_AND_EXECUTE;
+    current->compile_drawing = current->compile_failed = false;
+}
+
+void APIENTRY end_list()
+{
+    if (!current->compiling || current->compile_drawing || current->drawing) {
+        set_error(GL_INVALID_OPERATION);
+        return;
+    }
+    auto &pending = current->pending_list;
+    auto &list = *current->compiling;
+    if (!current->compile_failed) {
+        std::swap(list.commands, pending.commands);
+        list.count = pending.count;
+        list.capacity = pending.capacity;
+        list.defined = true;
+    }
+    delete[] pending.commands;
+    pending.commands = nullptr;
+    pending.count = pending.capacity = 0;
+    current->compiling = nullptr;
+}
+
+void APIENTRY call_list(GLuint name)
+{
+    if (record_list_command({ListOp::call, name}))
+        return;
+    const auto *list = *find_list(name);
+    if (!list || !list->defined || current->list_depth >= 64)
+        return;
+    ++current->list_depth;
+    for (size_t i = 0; i < list->count; ++i) {
+        const auto &command = list->commands[i];
+        const auto *v = command.values;
+        switch (command.op) {
+        case ListOp::begin: begin(command.first); break;
+        case ListOp::end: end(); break;
+        case ListOp::vertex: vertex4f(v[0], v[1], v[2], v[3]); break;
+        case ListOp::normal: normal3(v[0], v[1], v[2]); break;
+        case ListOp::color: color4f(v[0], v[1], v[2], v[3]); break;
+        case ListOp::material: materialfv(command.first, command.second, v); break;
+        case ListOp::shade: shade_model(command.first); break;
+        case ListOp::call: call_list(command.first); break;
+        }
+    }
+    --current->list_depth;
+}
+
+void APIENTRY delete_lists(GLuint first, GLsizei range)
+{
+    if (recording_primitive()) {
+        set_error(GL_INVALID_OPERATION);
+        return;
+    }
+    if (range < 0) {
+        set_error(GL_INVALID_VALUE);
+        return;
+    }
+    auto **link = &current->lists;
+    while (*link) {
+        auto *list = *link;
+        if (list != current->compiling && list->name >= first &&
+            list->name - first < static_cast<GLuint>(range)) {
+            *link = list->next;
+            delete list;
+        } else {
+            link = &list->next;
+        }
+    }
+}
+
+GLboolean APIENTRY is_list(GLuint name)
+{
+    if (recording_primitive()) {
+        set_error(GL_INVALID_OPERATION);
+        return GL_FALSE;
+    }
+    const auto *list = *find_list(name);
+    return list && list->defined ? GL_TRUE : GL_FALSE;
+}
+
 const osvgpu_gl_dispatch &dispatch()
 {
     // Windows ICD OpenGL 1.1 client table uses fixed entry ordinals.
@@ -1521,6 +1754,12 @@ const osvgpu_gl_dispatch &dispatch()
         osvgpu_gl_dispatch entries = {OSVGPU_GL_DISPATCH_COUNT, {}};
         for (PROC &slot : entries.slots)
             slot = reinterpret_cast<PROC>(unsupported);
+        entries.slots[OSVGPU_GL_NEW_LIST] = reinterpret_cast<PROC>(new_list);
+        entries.slots[OSVGPU_GL_END_LIST] = reinterpret_cast<PROC>(end_list);
+        entries.slots[OSVGPU_GL_CALL_LIST] = reinterpret_cast<PROC>(call_list);
+        entries.slots[OSVGPU_GL_DELETE_LISTS] = reinterpret_cast<PROC>(delete_lists);
+        entries.slots[OSVGPU_GL_GEN_LISTS] = reinterpret_cast<PROC>(gen_lists);
+        entries.slots[OSVGPU_GL_IS_LIST] = reinterpret_cast<PROC>(is_list);
         entries.slots[OSVGPU_GL_BEGIN] = reinterpret_cast<PROC>(begin);
         entries.slots[OSVGPU_GL_COLOR3F] = reinterpret_cast<PROC>(color3f);
         entries.slots[OSVGPU_GL_COLOR3UB] = reinterpret_cast<PROC>(color3ub);
