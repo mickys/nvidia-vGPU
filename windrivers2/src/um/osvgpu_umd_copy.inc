@@ -41,6 +41,7 @@ static HRESULT osvgpu_copy_region_now(osvgpu_umd_device *device,
     HRESULT status, released;
     if (!device || !src || !dst || src->device != device || dst->device != device ||
         !src->allocated || !dst->allocated || src->mapped || dst->mapped ||
+        ((src->desc.flags | dst->desc.flags) & OSVGPU_UMD_RESOURCE_RGBA8_4X) ||
         z ||
         src->desc.format != dst->desc.format ||
         dst->usage == D3D10_DDI_USAGE_IMMUTABLE || dst->usage > D3D10_DDI_USAGE_STAGING)
@@ -182,5 +183,64 @@ static void APIENTRY osvgpu_copy_resource(D3D10DDI_HDEVICE h,
             if(FAILED(status))break;
         }
     }
+    osvgpu_copy_result(device, status);
+}
+
+/* Resolve the internal color layout through scheduler-ordered CPU mappings.
+ * A linear DEFAULT texture can subsequently be sampled or copied to staging. */
+static void APIENTRY osvgpu_resolve_subresource(D3D10DDI_HDEVICE h,
+    D3D10DDI_HRESOURCE dst_h, UINT dst_sub, D3D10DDI_HRESOURCE src_h,
+    UINT src_sub, DXGI_FORMAT format)
+{
+    osvgpu_umd_device *device = osvgpu_device_from_handle(h);
+    osvgpu_umd_resource *src = osvgpu_resource_from_handle(src_h);
+    osvgpu_umd_resource *dst = osvgpu_resource_from_handle(dst_h);
+    HRESULT status = DXGI_ERROR_UNSUPPORTED;
+    D3DDDICB_LOCK read = {0}, write = {0};
+    D3DKMT_HANDLE locked[2];
+    UINT count = 0;
+    if (!OSVGPU_INTERNAL_RGBA8_4X || !device || !src || !dst ||
+        src->device != device || dst->device != device ||
+        !src->allocated || !dst->allocated || src->allocation == dst->allocation ||
+        src->mapped || dst->mapped || !src->pixels || !dst->pixels ||
+        dst->usage != D3D10_DDI_USAGE_DEFAULT || dst->presentable || dst->misc_flags ||
+        src_sub || dst_sub || format != DXGI_FORMAT_R8G8B8A8_UNORM ||
+        src->format != format || dst->format != format ||
+        src->desc.flags != OSVGPU_UMD_RESOURCE_RGBA8_4X || dst->desc.flags ||
+        src->desc.width != dst->desc.width || src->desc.height != dst->desc.height ||
+        !osvgpu_rgba8_4x_backing_matches(src->desc.width, src->desc.height,
+            src->desc.pitch, src->desc.allocation_bytes) ||
+        !device->callbacks || !device->callbacks->pfnLockCb ||
+        !device->callbacks->pfnUnlockCb)
+        goto done;
+    status = osvgpu_submit_pending_render(device);
+    if (FAILED(status)) goto done;
+
+    read.hAllocation = src->allocation;
+    read.Flags.LockEntire = read.Flags.ReadOnly = TRUE;
+    status = device->callbacks->pfnLockCb(device->runtime_device.handle, &read);
+    if (FAILED(status)) goto done;
+    locked[count++] = read.hAllocation;
+    if (!read.pData) { status = E_FAIL; goto release; }
+
+    write.hAllocation = dst->allocation;
+    write.Flags.LockEntire = write.Flags.WriteOnly = TRUE;
+    status = device->callbacks->pfnLockCb(device->runtime_device.handle, &write);
+    if (FAILED(status)) goto release;
+    locked[count++] = write.hAllocation;
+    const ULONG_PTR a = (ULONG_PTR)read.pData, b = (ULONG_PTR)write.pData;
+    if (!b || (a <= b ? b - a < src->desc.allocation_bytes :
+                        a - b < dst->desc.allocation_bytes) ||
+        osvgpu_rgba8_4x_resolve_linear(src->desc.width, src->desc.height,
+            read.pData, src->desc.allocation_bytes, write.pData,
+            dst->desc.pitch, dst->desc.allocation_bytes))
+        status = E_FAIL;
+release:;
+    D3DDDICB_UNLOCK unlock = {0};
+    unlock.NumAllocations = count;
+    unlock.phAllocations = locked;
+    HRESULT released = device->callbacks->pfnUnlockCb(device->runtime_device.handle, &unlock);
+    if (SUCCEEDED(status)) status = released;
+done:
     osvgpu_copy_result(device, status);
 }

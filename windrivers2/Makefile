@@ -55,6 +55,7 @@ SDK_UM ?=
 WDK_UM ?=
 OSVGPU_D3D_UMD_INTERFACE_VERSION ?= 0xB003
 OSVGPU_ENABLE_D3D10_CLEAR ?= 0
+OSVGPU_INTERNAL_RGBA8_4X ?= 0
 OSVGPU_DDI_TRACE ?= 0
 OSVGPU_EXPERIMENTAL_D3D10_1 ?= 0
 WDK_SHARED ?=
@@ -223,14 +224,14 @@ endif
 
 $(BUILD)/umd-trace.config: FORCE
 	mkdir -p $(BUILD)
-	@if ! test -f $@ || test "$$(cat $@)" != "$(OSVGPU_DDI_TRACE) $(OSVGPU_ENABLE_D3D10_CLEAR) $(OSVGPU_D3D_UMD_INTERFACE_VERSION) $(OSVGPU_EXPERIMENTAL_D3D10_1)"; then echo "$(OSVGPU_DDI_TRACE) $(OSVGPU_ENABLE_D3D10_CLEAR) $(OSVGPU_D3D_UMD_INTERFACE_VERSION) $(OSVGPU_EXPERIMENTAL_D3D10_1)" > $@; fi
+	@if ! test -f $@ || test "$$(cat $@)" != "$(OSVGPU_DDI_TRACE) $(OSVGPU_ENABLE_D3D10_CLEAR) $(OSVGPU_D3D_UMD_INTERFACE_VERSION) $(OSVGPU_EXPERIMENTAL_D3D10_1) $(OSVGPU_INTERNAL_RGBA8_4X)"; then echo "$(OSVGPU_DDI_TRACE) $(OSVGPU_ENABLE_D3D10_CLEAR) $(OSVGPU_D3D_UMD_INTERFACE_VERSION) $(OSVGPU_EXPERIMENTAL_D3D10_1) $(OSVGPU_INTERNAL_RGBA8_4X)" > $@; fi
 
 $(BUILD)/osvgpu-wddm-umd.dll: src/um/osvgpu_umd_stub.c include/osvgpu/texture.h include/osvgpu/escape.h include/osvgpu/mip_layout.h src/um/osvgpu_umd_shader.inc src/um/osvgpu_umd_pipeline.inc src/um/osvgpu_umd_states.inc src/um/osvgpu_umd_draw.inc src/um/osvgpu_umd_copy.inc src/um/osvgpu_umd_mip.inc include/osvgpu/draw.h src/shader.c include/osvgpu/shader.h include/osvgpu/compiler.h $(BUILD)/umd-version.obj include/osvgpu/umd_protocol.h include/osvgpu/wire.h include/dxmini.h Makefile $(BUILD)/umd-trace.config
 	test -f "$(WDK_UM)/d3d10umddi.h" -a -f "$(SDK_UM)/dxgiddi.h"
 	mkdir -p $(BUILD)
 	$(WINCC) -std=c11 -Wall -Wextra -Werror -Iinclude \
 	  -DD3D_UMD_INTERFACE_VERSION=$(OSVGPU_D3D_UMD_INTERFACE_VERSION) \
-	  -DOSVGPU_ENABLE_D3D10_CLEAR=$(OSVGPU_ENABLE_D3D10_CLEAR) \
+	  -DOSVGPU_ENABLE_D3D10_CLEAR=$(OSVGPU_ENABLE_D3D10_CLEAR) -DOSVGPU_INTERNAL_RGBA8_4X=$(OSVGPU_INTERNAL_RGBA8_4X) \
 	  -DOSVGPU_DDI_TRACE=$(OSVGPU_DDI_TRACE) -DOSVGPU_EXPERIMENTAL_D3D10_1=$(OSVGPU_EXPERIMENTAL_D3D10_1) \
 	  -idirafter "$(WDK_UM)" -idirafter "$(SDK_UM)" \
 	  -idirafter "$(WDK_SHARED)" -idirafter "$(SDK_SHARED)" \
@@ -366,7 +367,7 @@ $(BUILD)/osvgpu-umd-probe.exe: src/um/osvgpu_umd_probe.c include/osvgpu/umd_prot
 $(BUILD)/test_umd_draw.exe: tests/test_umd_draw.c tests/test_umd_copy.inc tests/test_umd_mip.inc tests/test_umd_blend.inc tests/test_umd_hazard.inc include/osvgpu/texture.h src/draw.c src/wire.c $(BUILD)/osvgpu-wddm-umd.dll
 	$(WINCC) -std=c11 -Wall -Wextra -Werror -Iinclude \
 	  -DD3D_UMD_INTERFACE_VERSION=$(OSVGPU_D3D_UMD_INTERFACE_VERSION) \
-	  -DOSVGPU_ENABLE_D3D10_CLEAR=1 -DOSVGPU_DDI_TRACE=0 \
+	  -DOSVGPU_ENABLE_D3D10_CLEAR=1 -DOSVGPU_INTERNAL_RGBA8_4X=1 -DOSVGPU_DDI_TRACE=0 \
 	  -DOSVGPU_EXPERIMENTAL_D3D10_1=$(OSVGPU_EXPERIMENTAL_D3D10_1) \
 	  -idirafter "$(WDK_UM)" -idirafter "$(SDK_UM)" \
 	  -idirafter "$(WDK_SHARED)" -idirafter "$(SDK_SHARED)" \

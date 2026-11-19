@@ -5339,6 +5339,10 @@ static NTSTATUS APIENTRY osvgpu_wddm_create_allocation(
            (!owns_backing_pages || desc->format != OSVGPU_DXGI_FORMAT_RGBA16_FLOAT)) ||
           ((desc->flags & OSVGPU_UMD_RESOURCE_TILED_MIPS) &&
            osvgpu_color_texel_bytes(desc->format)) ||
+          (desc->flags == OSVGPU_UMD_RESOURCE_RGBA8_4X &&
+           !owns_backing_pages && desc->format == OSVGPU_ESCAPE_FORMAT_R8G8B8A8_UNORM &&
+           osvgpu_rgba8_4x_backing_matches(desc->width, desc->height, desc->pitch,
+                                          desc->allocation_bytes)) ||
           (desc->flags == OSVGPU_UMD_RESOURCE_DEPTH &&
            !owns_backing_pages &&
            osvgpu_depth_layout_matches(desc->format, desc->width, desc->height, desc->pitch,
@@ -5671,9 +5675,9 @@ static NTSTATUS APIENTRY osvgpu_wddm_describe_allocation(
         allocation->desc.format ==
         OSVGPU_ESCAPE_FORMAT_R8G8B8A8_UNORM ?
             D3DDDIFMT_A8B8G8R8 : D3DDDIFMT_A8R8G8B8;
-    args->MultisampleMethod.NumSamples = 1;
-    /* DescribeAllocation reports the actual quality index, not a count.
-     * Single-sample surfaces use quality zero. */
+    args->MultisampleMethod.NumSamples =
+        allocation->desc.flags == OSVGPU_UMD_RESOURCE_RGBA8_4X ? 4 : 1;
+    /* Both layouts use quality index zero. */
     args->MultisampleMethod.NumQualityLevels = 0;
     args->RefreshRate.Numerator = 60;
     args->RefreshRate.Denominator = 1;
@@ -5765,10 +5769,12 @@ static NTSTATUS APIENTRY osvgpu_wddm_open_allocation(
                                      STATUS_INVALID_HANDLE);
             return osvgpu_wddm_mode_result(2, STATUS_INVALID_HANDLE);
         }
-        if (args->Flags.Create &&
-            (open_info->pPrivateDriverData == NULL ||
+        if ((!args->Flags.Create &&
+             allocation->desc.flags == OSVGPU_UMD_RESOURCE_RGBA8_4X) ||
+            (args->Flags.Create &&
+             (open_info->pPrivateDriverData == NULL ||
              open_info->PrivateDriverDataSize != (allocation->is_standard ?
-                 sizeof(osvgpu_wddm_primary_desc) : sizeof(allocation->desc)))) {
+                 sizeof(osvgpu_wddm_primary_desc) : sizeof(allocation->desc))))) {
             DXGKARGCB_RELEASEHANDLEDATA release_args = {0};
             release_args.ReleaseHandle = release_handle;
             release_args.Type = DXGK_HANDLE_ALLOCATION;
@@ -5994,7 +6000,13 @@ static NTSTATUS APIENTRY osvgpu_wddm_render_clear_only(
 
     BOOLEAN tiled = !depth && allocation->desc.flags ==
         (OSVGPU_UMD_RESOURCE_TILED_MIPS | (1u << OSVGPU_UMD_RESOURCE_MIP_SHIFT));
-    if (!depth && !tiled &&
+    BOOLEAN msaa = !depth && allocation->desc.flags == OSVGPU_UMD_RESOURCE_RGBA8_4X;
+    if (msaa && (allocation->is_standard ||
+        command.format != OSVGPU_ESCAPE_FORMAT_R8G8B8A8_UNORM ||
+        !osvgpu_rgba8_4x_backing_matches(command.width, command.height, command.pitch,
+                                       allocation->desc.allocation_bytes)))
+        return STATUS_INVALID_PARAMETER;
+    if (!depth && !tiled && !msaa &&
         (allocation->desc.flags || texel_bytes != sizeof(ULONG)))
         return STATUS_INVALID_PARAMETER;
 
@@ -6002,6 +6014,9 @@ static NTSTATUS APIENTRY osvgpu_wddm_render_clear_only(
             command.width, command.height, command.pitch, allocation->desc.allocation_bytes,
             command.format, command.rgba[0], command.rgba[1], command.rgba[2],
             push, RTL_NUMBER_OF(push), &clear_dwords) :
+         msaa ? osvgpu_encode_c997_rgba8_4x_clear(allocation->gpu_virtual_address,
+            command.pitch, command.width, command.height, allocation->desc.allocation_bytes,
+            command.rgba, push, RTL_NUMBER_OF(push), &clear_dwords) :
          tiled ? osvgpu_encode_c997_tiled_color_clear(allocation->gpu_virtual_address,
             command.pitch, command.width, command.height, allocation->desc.allocation_bytes,
             command.format, command.rgba, push, RTL_NUMBER_OF(push), &clear_dwords) :

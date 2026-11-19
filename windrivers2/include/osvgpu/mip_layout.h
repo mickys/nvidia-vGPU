@@ -143,6 +143,15 @@ static inline int osvgpu_rgba8_4x_layout_make(uint32_t width, uint32_t height,
     return osvgpu_mip_layout_make(width * 2, height * 2, 1, out);
 }
 
+static inline int osvgpu_rgba8_4x_backing_matches(
+    uint32_t width, uint32_t height, uint32_t pitch, uint32_t bytes)
+{
+    struct osvgpu_mip_layout layout;
+    return !osvgpu_rgba8_4x_layout_make(width, height, &layout) &&
+        pitch == layout.levels[0].row_bytes &&
+        bytes == ((layout.bytes + 4095u) & ~4095u);
+}
+
 static inline int osvgpu_rgba8_4x_sample_offset(
     const struct osvgpu_mip_layout *layout, uint32_t x, uint32_t y,
     uint32_t sample, uint32_t *out)

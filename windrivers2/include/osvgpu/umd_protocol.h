@@ -19,6 +19,11 @@
  * validation; the count is checked against dimensions and backing size. */
 #define OSVGPU_UMD_RESOURCE_TILED_MIPS 2u
 #define OSVGPU_UMD_RESOURCE_DEPTH 4u
+/* Typed RGBA8, one level and layer, 4 samples at quality index zero. */
+#define OSVGPU_UMD_RESOURCE_RGBA8_4X 8u
+#ifndef OSVGPU_INTERNAL_RGBA8_4X
+#define OSVGPU_INTERNAL_RGBA8_4X 0
+#endif
 #define OSVGPU_DXGI_FORMAT_D32_FLOAT_S8X24_UINT 20u
 #define OSVGPU_DXGI_FORMAT_D32_FLOAT 40u
 #define OSVGPU_DXGI_FORMAT_D24_UNORM_S8_UINT 45u

@@ -131,7 +131,17 @@ static LONG osvgpu_viewport_pixel_edge(double edge, UINT extent)
 static HRESULT osvgpu_build_draw_internal(osvgpu_umd_device *device,UINT count,UINT first,
     BOOL indexed,INT base_vertex,UINT instances,UINT first_instance)
 {
-    if(!(device->sample_mask&1))return S_OK;
+    const osvgpu_umd_rtv *view = device->render_targets[0];
+    const BOOL msaa = device->render_target_count && view && view->resource &&
+        view->resource->desc.flags == OSVGPU_UMD_RESOURCE_RGBA8_4X;
+    const UINT active_samples = device->sample_mask & (msaa ? 0xfu : 1u);
+    if (!active_samples) return S_OK;
+    if (msaa && (active_samples != 0xfu || device->render_target_count != 1 ||
+        device->depth_view ||
+        (device->raster_state && device->raster_state->desc.FillMode != D3D10_DDI_FILL_SOLID) ||
+        (device->topology != D3D10_DDI_PRIMITIVE_TOPOLOGY_TRIANGLELIST &&
+         device->topology != D3D10_DDI_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP)))
+        return OSVGPU_DRAW_REJECTION();
     struct osvgpu_wddm_draw command;
     osvgpu_umd_resource *resources[OSVGPU_DRAW_MAX_ALLOCATIONS];
     osvgpu_umd_shader *vs=device->shaders[1],*ps=device->shaders[0];
@@ -450,6 +460,7 @@ static HRESULT osvgpu_build_draw_internal(osvgpu_umd_device *device,UINT count,U
     device->pending_command_bytes=packet_bytes;device->pending_allocations=references;
     device->render_pending=TRUE;
     status=osvgpu_submit_pending_render(device);
+    if (FAILED(status) && msaa) device->render_pending = FALSE;
     if (SUCCEEDED(status) && batch_backing) target->gpu_copy_written = TRUE;
     if (SUCCEEDED(status) && backing && !batch_backing)
         status = osvgpu_copy_region_now(device, target, target_mip, backing_x, backing_y,

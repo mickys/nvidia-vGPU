@@ -35,6 +35,10 @@ static int color_target(const struct osvgpu_draw_allocation *a)
     if (!mapped(a) || !a->width || !a->height || a->width > 65535 ||
         a->height > 65535 || !texel_bytes)
         return 0;
+    if (a->flags == OSVGPU_UMD_RESOURCE_RGBA8_4X)
+        return a->format == OSVGPU_ESCAPE_FORMAT_R8G8B8A8_UNORM &&
+            a->bytes <= OSVGPU_RESOURCE_MAX_BYTES &&
+            osvgpu_rgba8_4x_backing_matches(a->width, a->height, a->pitch, (uint32_t)a->bytes);
     if (a->flags == tiled) {
         struct osvgpu_mip_layout layout;
         return a->bytes <= OSVGPU_RESOURCE_MAX_BYTES &&
@@ -113,6 +117,11 @@ int osvgpu_draw_validate(const struct osvgpu_wddm_draw *d,
         return reject(reason,3,OSVGPU_DRAW_INVALID);
     if(!depth_only && !color_target(rt))
         return reject(reason,3,OSVGPU_DRAW_INVALID);
+    if (rt->flags == OSVGPU_UMD_RESOURCE_RGBA8_4X &&
+        (d->format != rt->format || d->depth_control ||
+         (d->flags & OSVGPU_DRAW_WIREFRAME) ||
+         (d->topology != 4 && d->topology != 5)))
+        return reject(reason,3,OSVGPU_DRAW_UNSUPPORTED);
     const int stencil = !!(d->depth_control & OSVGPU_DRAW_STENCIL_ENABLE);
     if (!stencil && !zero(&d->stencil, sizeof(d->stencil)))
         return reject(reason,13,OSVGPU_DRAW_INVALID);
@@ -485,11 +494,15 @@ static void emit_color_target(uint32_t *push, size_t *words, unsigned slot,
     const int tiled = target->flags != 0;
     const uint32_t address[] = { (uint32_t)(target->gpu_va >> 32),(uint32_t)target->gpu_va };
     const uint32_t texel_bytes = osvgpu_color_texel_bytes(osvgpu_rgba8_storage_format(target->format));
-    const uint32_t extent[] = { tiled ? target->pitch / texel_bytes : target->pitch, target->height };
+    const uint32_t storage_height =
+        target->flags == OSVGPU_UMD_RESOURCE_RGBA8_4X ? 2 * target->height : target->height;
+    const uint32_t extent[] = {
+        tiled ? target->pitch / texel_bytes : target->pitch, storage_height
+    };
     /* C997 A8BL8GL8RL8 / A8RL8GL8BL8 select linear blending and sRGB stores. */
     const uint32_t layout[] = { osvgpu_color_target_format(target->format),
         tiled ? 0 : 0x1000 };
-    const uint32_t surface[] = { 1,tiled ? target->pitch*((target->height+7u)&~7u)/4 : 0,0 };
+    const uint32_t surface[] = { 1,tiled ? target->pitch*((storage_height+7u)&~7u)/4 : 0,0 };
     vertex_method(push,words,method,address,2);
     vertex_method(push,words,method+8,extent,2);
     vertex_method(push,words,method+16,layout,2);
@@ -514,7 +527,7 @@ int osvgpu_encode_c997_color_attachments(const struct osvgpu_draw_allocation *ta
         const struct osvgpu_draw_allocation *a=&targets[i];
         struct osvgpu_draw_allocation storage = *a;
         storage.format = osvgpu_rgba8_storage_format(a->format);
-        if (!color_target(&storage) ||
+        if (storage.flags == OSVGPU_UMD_RESOURCE_RGBA8_4X || !color_target(&storage) ||
             !osvgpu_color_target_format(a->format) ||
             write_masks[i]>15 ||
             a->width!=targets[0].width || a->height!=targets[0].height)
@@ -575,6 +588,8 @@ int osvgpu_encode_c997_target_state(const struct osvgpu_wddm_draw *d,
     };
     for(size_t i=0;i<sizeof(state)/sizeof(state[0]);i++) {
         uint32_t value=state[i][1];
+        if(state[i][0]==0x15d0 && alloc[d->target].flags==OSVGPU_UMD_RESOURCE_RGBA8_4X)
+            value=2;
         if(state[i][0]==0x121c && depth_only)value=0;
         if(state[i][0]==0x1a00)value=color_write_mask(d->blend.write_mask);
         vertex_method(push,&n,state[i][0],&value,1);
@@ -718,6 +733,8 @@ static int osvgpu_encode_c997_draw_internal(const struct osvgpu_wddm_draw *d,
     tail+=d->blend.enable?15u:0u;
     tail+=bias_enabled?7u:0u;
     tail+=d->topology==1?5u:0u;
+    const int msaa = alloc[d->target].flags == OSVGPU_UMD_RESOURCE_RGBA8_4X;
+    if (msaa) tail += 15u;
     for(uint32_t stage=0;stage<OSVGPU_DRAW_CBUF_STAGES;stage++){
         tail+=OSVGPU_DRAW_CBUF_SLOTS;
         uint32_t mask=d->cb_mask[stage];
@@ -787,6 +804,14 @@ static int osvgpu_encode_c997_draw_internal(const struct osvgpu_wddm_draw *d,
         vertex_method(push,&n,0x2140,&disabled_fragment,1);
     }
     for(size_t i=0;i<mrt_words;i++)push[n++]=mrt_state[i];
+    if (msaa) {
+        /* Four D3D standard positions, in sixteenths of a pixel, repeated
+         * for each pixel of the 2x2 sample-location grid. */
+        const uint32_t positions[4] = {0xeaa26e26u, 0xeaa26e26u, 0xeaa26e26u, 0xeaa26e26u};
+        const uint32_t mask[4] = {0xffffu, 0xffffu, 0xffffu, 0xffffu};
+        vertex_method(push, &n, 0x11e0, positions, 4);
+        vertex_method(push, &n, 0x0fbc, mask, 4);
+    }
     static const uint32_t topology[6]={0,0,1,3,4,5};
     v[0]=topology[d->topology]|(1u<<9);v[1]=d->instances;
     vertex_method(push,&n,0x0260,v,2); /* first primitive and instance, hardware iteration */
@@ -805,6 +830,10 @@ static int osvgpu_encode_c997_draw_internal(const struct osvgpu_wddm_draw *d,
     }else{
         v[0]=d->first;v[1]=d->count;
         vertex_method(push,&n,0x0270,v,2); /* atomic begin/draw/end */
+    }
+    if (msaa) {
+        const uint32_t centers[4] = {0x88888888u, 0x88888888u, 0x88888888u, 0x88888888u};
+        vertex_method(push, &n, 0x11e0, centers, 4);
     }
     *written=n;return 0;
 }
@@ -848,7 +877,7 @@ static int build_mrt_state(const struct osvgpu_wddm_mrt_draw *packet,
         }
         if(index>=allocation_count || !osvgpu_blend_valid(blend))return OSVGPU_DRAW_INVALID;
         targets[i]=alloc[index];
-        if(!color_target(&targets[i]) || (base->depth_control && !targets[i].flags))
+        if(targets[i].flags == OSVGPU_UMD_RESOURCE_RGBA8_4X || !color_target(&targets[i]) || (base->depth_control && !targets[i].flags))
             return OSVGPU_DRAW_INVALID;
         if (!i) targets[i].format = base->format;
         else if (reference & OSVGPU_DRAW_TARGET_SRGB) {

@@ -36,6 +36,47 @@ static void check(struct osvgpu_wddm_draw d,struct osvgpu_draw_allocation *a,
     if(got!=status || reason!=stage)fprintf(stderr,"got %d/%u expected %d/%u\n",got,reason,status,stage);
     assert(got==status && reason==stage);
 }
+static void test_rgba8_4x_draw(void)
+{
+    struct osvgpu_wddm_draw d = fixture();
+    struct osvgpu_draw_allocation a[] = {
+        {0x100000,8192,OSVGPU_UMD_RESOURCE_RGBA8_4X,32,16,256,28},
+        {0x110000,4096,1,240,1,240,0},
+        {0x120000,4096,1,384,1,384,0},
+        {0x130000,4096,1,96,1,96,0},
+    };
+    d.pitch = 256;
+    check(d, a, 0, 0);
+    a[0].bytes = 4096;
+    check(d, a, OSVGPU_DRAW_INVALID, 3);
+    a[0].bytes = 8192;
+    d.flags = OSVGPU_DRAW_WIREFRAME;
+    check(d, a, OSVGPU_DRAW_UNSUPPORTED, 3);
+    d.flags = 0;
+    uint32_t push[OSVGPU_C997_DRAW_MAX_DWORDS];
+    size_t words;
+    assert(!osvgpu_encode_c997_draw(&d, a, 4, push, OSVGPU_C997_DRAW_MAX_DWORDS, &words));
+    const uint32_t methods[] = {0x0808, 0x0818, 0x15d0, 0x11e0, 0x0fbc};
+    const uint32_t values[] = {64, 1, 2, 0xeaa26e26, 0xffff};
+    unsigned seen = 0;
+    for (size_t i = 0; i < words;) {
+        const uint32_t header = push[i++];
+        if (header >> 29 == 4) continue;
+        const uint32_t method = (header & 0xfff) * 4;
+        const uint32_t count = (header >> 16) & 0x1fff;
+        assert(count && count <= words - i);
+        for (unsigned k = 0; k < sizeof(methods)/sizeof(methods[0]); ++k) {
+            if (method != methods[k] || (seen & (1u << k))) continue;
+            assert(push[i] == values[k]);
+            if (method == 0x0808) assert(count == 2 && push[i+1] == 32);
+            if (method == 0x0818) assert(count == 3 && push[i+1] == 2048 && !push[i+2]);
+            seen |= 1u << k;
+        }
+        i += count;
+    }
+    assert(seen == 31 && push[words-1] == 0x88888888);
+}
+
 static void test_backed_draw(void)
 {
     const osvgpu_twod_surface linear={0x100010000,320,67,19,1,0,8192};
@@ -472,6 +513,7 @@ int main(void)
     test_mrt_draw();
     test_textured_mrt_draw();
     test_backed_draw();
+    test_rgba8_4x_draw();
     test_depth_state();
     struct osvgpu_draw_allocation a[]={
         {0x100000,4096,0,32,16,128,28},

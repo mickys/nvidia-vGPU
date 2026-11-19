@@ -190,7 +190,7 @@ typedef struct osvgpu_umd_device {
     D3D10_DDI_VIEWPORT viewports[16];
     D3D10_DDI_RECT scissors[16];
     UINT viewport_count, scissor_count;
-    osvgpu_umd_rtv *render_targets[8];
+    osvgpu_umd_rtv *render_targets[8], *rtv_list;
     UINT render_target_count;
     osvgpu_umd_dsv *depth_view, *depth_views;
     osvgpu_umd_shader *shaders[3];
@@ -231,6 +231,7 @@ struct osvgpu_umd_resource {
     UINT usage;
     UINT bind_flags;
     UINT map_flags;
+    UINT misc_flags;
     UINT format;
     BOOL presentable;
     BOOL auto_mips;
@@ -243,6 +244,7 @@ struct osvgpu_umd_resource {
 struct osvgpu_umd_rtv {
     ULONG magic;
     osvgpu_umd_resource *resource;
+    osvgpu_umd_rtv *next;
     UINT mip;
     UINT format;
 };
@@ -271,6 +273,9 @@ static double osvgpu_linear_to_srgb(double value)
     if (value >= 1.0) return 1.0;
     return value <= 0.0031308 ? value * 12.92 : 1.055 * pow(value, 1.0 / 2.4) - 0.055;
 }
+
+static void APIENTRY osvgpu_resolve_subresource(D3D10DDI_HDEVICE,
+    D3D10DDI_HRESOURCE, UINT, D3D10DDI_HRESOURCE, UINT, DXGI_FORMAT);
 
 static void APIENTRY osvgpu_gen_mips(D3D10DDI_HDEVICE,
     D3D10DDI_HSHADERRESOURCEVIEW);
@@ -733,7 +738,8 @@ static osvgpu_umd_resource *osvgpu_dxgi_resource(DXGI_DDI_HRESOURCE handle,
 {
     D3D10DDI_HRESOURCE typed = {(void *)handle};
     osvgpu_umd_resource *resource = osvgpu_resource_from_handle(typed);
-    return resource != NULL && resource->device == device && resource->allocated ?
+    return resource != NULL && resource->device == device && resource->allocated &&
+        !(resource->desc.flags & OSVGPU_UMD_RESOURCE_RGBA8_4X) ?
         resource : NULL;
 }
 
@@ -1421,6 +1427,8 @@ static HRESULT APIENTRY osvgpu_create_device(
     funcs->pfnSetRasterizerState = osvgpu_set_rasterizer_state;
     funcs->pfnResourceUpdateSubresourceUP = osvgpu_update_buffer;
     funcs->pfnDefaultConstantBufferUpdateSubresourceUP = osvgpu_update_buffer;
+    if (OSVGPU_INTERNAL_RGBA8_4X)
+        funcs->pfnResourceResolveSubresource = osvgpu_resolve_subresource;
     funcs->pfnResourceCopy = osvgpu_copy_resource;
     funcs->pfnResourceCopyRegion = osvgpu_copy_region;
     funcs->pfnResourceMap = osvgpu_resource_map;
@@ -1657,6 +1665,7 @@ static SIZE_T APIENTRY osvgpu_calc_private_resource_size(
             bindings |= D3D10_DDI_BIND_STREAM_OUTPUT;
         if (args->pMipInfoList == NULL || args->MipLevels != 1 ||
             args->ArraySize != 1 || args->Format != DXGI_FORMAT_UNKNOWN ||
+            args->SampleDesc.Count > 1 || args->SampleDesc.Quality ||
             args->MiscFlags != 0 || (args->BindFlags & ~bindings) != 0 ||
             args->pMipInfoList[0].TexelWidth == 0 ||
             args->pMipInfoList[0].TexelWidth > OSVGPU_UMD_MAX_RESOURCE_BYTES)
@@ -1684,6 +1693,20 @@ static SIZE_T APIENTRY osvgpu_calc_private_resource_size(
                          sizeof("ResourceCalc rejected dimension\r\n") - 1);
 #endif
         return (SIZE_T)-1;
+    }
+    if (args->SampleDesc.Count == 4) {
+        struct osvgpu_mip_layout layout;
+        if (!OSVGPU_INTERNAL_RGBA8_4X || args->SampleDesc.Quality ||
+            args->Format != DXGI_FORMAT_R8G8B8A8_UNORM ||
+            args->Usage != D3D10_DDI_USAGE_DEFAULT ||
+            args->BindFlags != D3D10_DDI_BIND_RENDER_TARGET ||
+            args->MapFlags || args->MiscFlags || args->pPrimaryDesc ||
+            args->pInitialDataUP || args->MipLevels != 1 || args->ArraySize != 1 ||
+            !args->pMipInfoList || args->pMipInfoList[0].TexelDepth != 1 ||
+            osvgpu_rgba8_4x_layout_make(args->pMipInfoList[0].TexelWidth,
+                args->pMipInfoList[0].TexelHeight, &layout))
+            return (SIZE_T)-1;
+        return sizeof(osvgpu_umd_resource);
     }
     if (osvgpu_depth_sample_bytes(args->Format)) {
         struct osvgpu_mip_level level;
@@ -1854,6 +1877,7 @@ static void APIENTRY osvgpu_create_resource(
     resource->usage = args->Usage;
     resource->bind_flags = args->BindFlags;
     resource->map_flags = args->MapFlags;
+    resource->misc_flags = args->MiscFlags;
     resource->auto_mips = !!(args->MiscFlags & D3D10_DDI_RESOURCE_AUTO_GEN_MIP_MAP);
     resource->desc.magic = OSVGPU_UMD_RESOURCE_MAGIC;
     resource->desc.version = OSVGPU_UMD_RESOURCE_VERSION;
@@ -1885,7 +1909,13 @@ static void APIENTRY osvgpu_create_resource(
         !(args->BindFlags & ~(D3D10_DDI_BIND_RENDER_TARGET | D3D10_DDI_BIND_SHADER_RESOURCE)) &&
         !args->pPrimaryDesc &&
         !(args->MiscFlags & ~D3D10_DDI_RESOURCE_AUTO_GEN_MIP_MAP);
-    if (osvgpu_depth_sample_bytes(args->Format)) {
+    if (args->SampleDesc.Count == 4) {
+        if (osvgpu_rgba8_4x_layout_make(resource->desc.width, resource->desc.height,
+                &mip_layout)) { status=E_INVALIDARG; goto failed; }
+        resource->desc.flags = OSVGPU_UMD_RESOURCE_RGBA8_4X;
+        pitch = mip_layout.levels[0].row_bytes;
+        allocation_bytes = (mip_layout.bytes + 4095u) & ~(SIZE_T)4095u;
+    } else if (osvgpu_depth_sample_bytes(args->Format)) {
         struct osvgpu_mip_level level;
         if (osvgpu_depth_layout_make(args->Format, resource->desc.width,
                 resource->desc.height, &level)) { status=E_INVALIDARG; goto failed; }
@@ -2046,6 +2076,7 @@ static void APIENTRY osvgpu_open_resource(
         goto invalid;
     }
     if (desc.width == 0 || desc.height == 0 ||
+        (desc.flags & OSVGPU_UMD_RESOURCE_RGBA8_4X) ||
         !OSVGPU_ESCAPE_FORMAT_IS_RGBA8(desc.format) ||
         (UINT64)desc.width * 4 > desc.pitch ||
         (UINT64)desc.pitch * desc.height > desc.allocation_bytes)
@@ -2083,6 +2114,12 @@ static void APIENTRY osvgpu_destroy_resource(
         osvgpu_resource_from_handle(resource_handle);
     if (device == NULL || resource == NULL || resource->device != device)
         return;
+    for (osvgpu_umd_rtv *view = device->rtv_list; view; view = view->next) {
+        if (view->resource != resource) continue;
+        for (UINT i = 0; i < 8; ++i)
+            if (device->render_targets[i] == view) device->render_targets[i] = NULL;
+        view->resource = NULL;
+    }
     for (osvgpu_umd_dsv *view = device->depth_views; view; view = view->next) {
         if (view->resource != resource) continue;
         if (device->depth_view == view) device->depth_view = NULL;
@@ -2182,6 +2219,9 @@ static void APIENTRY osvgpu_create_rtv(
     view->mip = args->Tex2D.MipSlice;
     view->format = args->Format;
     view->resource = osvgpu_resource_from_handle(args->hDrvResource);
+    osvgpu_umd_device *device = view->resource->device;
+    view->next = device->rtv_list;
+    device->rtv_list = view;
 }
 
 static void APIENTRY osvgpu_destroy_rtv(
@@ -2189,9 +2229,14 @@ static void APIENTRY osvgpu_destroy_rtv(
 {
     osvgpu_umd_rtv *view = (osvgpu_umd_rtv *)view_handle.pDrvPrivate;
     osvgpu_umd_device *device = osvgpu_device_from_handle(device_handle);
-    if (device && view) for (UINT i=0;i<8;++i)
+    if (!device || !view) return;
+    osvgpu_umd_rtv **link = &device->rtv_list;
+    while (*link && *link != view) link = &(*link)->next;
+    if (!*link) return;
+    *link = view->next;
+    for (UINT i = 0; i < 8; ++i)
         if (device->render_targets[i] == view) device->render_targets[i] = NULL;
-    if (view != NULL) memset(view, 0, sizeof(*view));
+    memset(view, 0, sizeof(*view));
 }
 
 /* Publish one bounded clear using the WDDM allocation list. CPU readback
@@ -2302,16 +2347,19 @@ static void APIENTRY osvgpu_clear_rtv(
         encoded[3] = color[3];
         clear_color = encoded;
     }
-    if (SUCCEEDED(status))
+    if (SUCCEEDED(status)) {
         status = osvgpu_submit_graphics_clear(device, clear_target, clear_color,
             OSVGPU_WDDM_COMMAND_CLEAR_TARGET);
+        /* A failed internal submission has no runtime fence to retain it. */
+        if (FAILED(status) && resource->desc.flags == OSVGPU_UMD_RESOURCE_RGBA8_4X)
+            device->render_pending = FALSE;
+    }
     if (SUCCEEDED(status) && clear_target != resource)
         status = osvgpu_copy_region_now(device,resource,view->mip,0,0,0,clear_target,0,NULL);
-    if (FAILED(status)) {
-        device->last_error = status;
-        return;
-    }
-    device->last_error = S_OK;
+    if (FAILED(status) && resource->desc.flags == OSVGPU_UMD_RESOURCE_RGBA8_4X &&
+        device->core_callbacks && device->core_callbacks->pfnSetErrorCb)
+        device->core_callbacks->pfnSetErrorCb(device->runtime_core, status);
+    device->last_error = status;
 }
 
 static void APIENTRY osvgpu_set_render_targets(
@@ -2327,7 +2375,10 @@ static void APIENTRY osvgpu_set_render_targets(
     for (UINT i=0;i<count;++i) {
         resolved[i] = views[i].pDrvPrivate;
         if (resolved[i] && (resolved[i]->magic != OSVGPU_UMD_VIEW_HANDLE_MAGIC ||
-            !resolved[i]->resource || resolved[i]->resource->device != device)) {
+            !resolved[i]->resource || resolved[i]->resource->device != device ||
+            !resolved[i]->resource->allocated ||
+            (resolved[i]->resource->desc.flags == OSVGPU_UMD_RESOURCE_RGBA8_4X &&
+             (i != 0 || count != 1 || depth.pDrvPrivate)))) {
             osvgpu_shader_error(device); return;
         }
     }
