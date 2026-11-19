@@ -12,7 +12,7 @@ Use the following cases to establish completion.
 | Desktop | Correct visible pixels on native discard, HWND flip sequential, HWND flip discard, and attached DirectComposition, with a sustained session and no device loss or shell crash | Discard has passed 362 samples on G01. Flip shows gray on G01 and G03 despite correct pre-present pixels. Application-owned shared textures passed on G01. |
 | Direct3D applications | Native D3D10/11 controls with verified readbacks, plus a representative hardware game or benchmark with visible output through launch, rendering and resize | Combined .340 textured MRT and FP16 passed. .343 FP16 and event-query shared handoff passed. G02 .344 initialized D3D11 Tutorial07, but all 958 NVIDIA Presents reported `DXGI_STATUS_OCCLUDED`. The games path has an unresolved TDR. |
 | Stock browsers | Hardware WebGL 1 and 2 in a stock browser with sandbox and application control enabled, identified hardware adapter, exact readback and visible canvas | G03 .344 native ANGLE returned exact NVIDIA pixels. Sandboxed Brave hardware WebGL 2 failed before context creation. Code Integrity rejected the compiler DLL in each of the three GPU processes that logged a fatal Viz error. WARP passed. |
-| OpenGL | Standard WGL loads the signed opt-in ICD, renders a representative OpenGL application and passes visible swaps, resize and an exact readback suite | G04 .354 passed exact display-list readbacks and 300 swaps with 20 desktop samples per hardware format. Mesa wglgears reached ten swaps on hardware D16. The captures did not verify visible gear pixels, and application resize remains open. |
+| OpenGL | Standard WGL loads the signed opt-in ICD, renders a representative OpenGL application and passes visible swaps, resize and an exact readback suite | G04 .354 passed exact display-list readbacks and 300 swaps with 20 desktop samples per hardware format. Mesa wglgears reached hardware D16 swaps, but paired readback found colored geometry in the back buffer and almost none in the owned desktop samples. Application resize remains open. |
 
 Treat flip presentation and warm restart as the highest-priority driver defects.
 Keep one owner per G01–G04 guest and batch related changes into a single candidate
@@ -13701,3 +13701,21 @@ for probe, application, and rollback evidence.
 
 See the [G04 .353 lighting qualification record](notes/g04-wgl-353-lighting-20261119.md)
 for the Mesa call audit, native probe and rollback evidence.
+
+## G04 WGL .354 wglgears presentation
+
+The .354 candidate (`75bb075`) passed both hardware display-list modes.
+The instrumented application kept its drawing code and sampled a 300×300
+RGBA back buffer before each swap and a grid of 625 application-owned
+desktop points after it. Frame 1 contained 16,631 red-dominant, 4,232
+green-dominant and 3,461 blue-dominant back-buffer pixels. Its desktop
+grid contained four red-dominant pixels, no green and one blue. Frame 2
+contained 25,561 nonblack back-buffer pixels with all three gear colors,
+while its desktop grid had no dominant-color samples. Both swaps
+succeeded. The probe exited 24 without reaching resize, and the before
+and after topology snapshots matched. Readback synchronizes the render
+work, so this comparison localizes the mismatch under that condition.
+
+The paired log and scratch probe source are in
+`out/wgl-354.Rx6v2g/qualification-paired.log` and
+`out/wgl-354.Rx6v2g/wglgears-paired.c`.
