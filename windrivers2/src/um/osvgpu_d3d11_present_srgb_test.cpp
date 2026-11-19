@@ -207,6 +207,7 @@ static bool run(HWND window, bool warp, bool bgra, bool srgb, const char *mode, 
 
     const bool composition = !strcmp(mode, "composition");
     const bool discard = !strcmp(mode, "hwnd-discard");
+    const bool flip_discard = !strcmp(mode, "hwnd-flip-discard");
     DXGI_SWAP_CHAIN_DESC1 desc = {};
     desc.Width = desc.Height = size;
     desc.Format = bgra ? DXGI_FORMAT_B8G8R8A8_UNORM : DXGI_FORMAT_R8G8B8A8_UNORM;
@@ -214,7 +215,8 @@ static bool run(HWND window, bool warp, bool bgra, bool srgb, const char *mode, 
     desc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
     desc.BufferCount = discard ? 1 : 2;
     desc.Scaling = DXGI_SCALING_STRETCH;
-    desc.SwapEffect = discard ? DXGI_SWAP_EFFECT_DISCARD : DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL;
+    desc.SwapEffect = discard ? DXGI_SWAP_EFFECT_DISCARD :
+        flip_discard ? DXGI_SWAP_EFFECT_FLIP_DISCARD : DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL;
     desc.AlphaMode = composition ? DXGI_ALPHA_MODE_PREMULTIPLIED : DXGI_ALPHA_MODE_IGNORE;
     ComPtr<IDXGISwapChain1> chain;
     ComPtr<IDCompositionDevice> compositor;
@@ -294,9 +296,12 @@ int main(int argc, char **argv)
     const bool rgba = argc >= 3 && (!strcmp(argv[2], "rgba8") || !strcmp(argv[2], "rgba8-unorm"));
     if ((argc < 5 || argc > 8) || (strcmp(argv[1], "hardware") && strcmp(argv[1], "warp")) ||
         (!bgra && !rgba) ||
-        (strcmp(argv[3], "hwnd") && strcmp(argv[3], "composition") && strcmp(argv[3], "hwnd-discard")) ||
+        (strcmp(argv[3], "hwnd") && strcmp(argv[3], "composition") &&
+         strcmp(argv[3], "hwnd-discard") && strcmp(argv[3], "hwnd-flip-discard")) ||
         (argc >= 7 && strcmp(argv[6], "readback"))) {
-        fprintf(stderr, "Usage: %s <hardware|warp> <bgra8|rgba8|bgra8-unorm|rgba8-unorm> <hwnd|composition|hwnd-discard> <capture-prefix> [display-device [readback [trace-gate]]]\n", argv[0]);
+        fprintf(stderr, "Usage: %s <hardware|warp> <bgra8|rgba8|bgra8-unorm|rgba8-unorm> "
+            "<hwnd|composition|hwnd-discard|hwnd-flip-discard> <capture-prefix> "
+            "[display-device [readback [trace-gate]]]\n", argv[0]);
         return 2;
     }
 
