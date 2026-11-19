@@ -128,6 +128,7 @@ OSVGPU_CA_DER ?= $(BUILD)/osvgpu-test-ca.cer
 OSVGPU_SIGN ?= osslsigncode
 OSVGPU_PACKAGE_DIR ?= out/osvgpu-wddm
 OSVGPU_COMPILER_DLLS = osvgpu-shader-compiler.dll libvkd3d-shader-1.dll libgcc_s_seh-1.dll libwinpthread-1.dll
+OSVGPU_COMPILER_STAGE_ARGS ?=
 OSVGPU_CATGEN ?= vendor/generate-cat-file/gencat.sh
 OSVGPU_HARDWARE_ID ?= PCI\VEN_10DE&DEV_26B1&SUBSYS_170E10DE
 OSVGPU_CAT_OS ?= _v100_X64_24H2
@@ -166,7 +167,7 @@ wddm-package: $(BUILD)/osvgpu-wddm.sys $(BUILD)/osvgpu-wddm-umd.dll $(BUILD)/osv
 	cp $(BUILD)/osvgpu-d3d10-clear-test.exe "$(OSVGPU_PACKAGE_DIR)/osvgpu-d3d10-clear-test.exe"
 	cp $(BUILD)/osvgpu-d3d10-present-test.exe "$(OSVGPU_PACKAGE_DIR)/osvgpu-d3d10-present-test.exe"
 	cp $(BUILD)/osvgpu-wddm-umd.dll "$(OSVGPU_PACKAGE_DIR)/osvgpu-wddm-umd.dll"
-	python3 tools/stage_shader_compiler.py --destination "$(OSVGPU_PACKAGE_DIR)"
+	python3 tools/stage_shader_compiler.py --destination "$(OSVGPU_PACKAGE_DIR)" $(OSVGPU_COMPILER_STAGE_ARGS)
 	cp "$(OSVGPU_CERT_DER)" "$(OSVGPU_PACKAGE_DIR)/osvgpu-test-publisher.cer"
 	cp "$(OSVGPU_CA_DER)" "$(OSVGPU_PACKAGE_DIR)/osvgpu-test-root.cer"
 	cp "$(OSVGPU_CA_CERT)" "$(OSVGPU_PACKAGE_DIR)/osvgpu-test-root.pem"

@@ -98,6 +98,18 @@ python3 windrivers2/tools/configure_windows_compiler.py --rustc "$rustc" \
 ninja -C "$build_root/mesa-nak-windows" src/nouveau/compiler/osvgpu-shader-compiler.dll
 ```
 
+When running the WDK `wddm-package` build, set
+`OSVGPU_COMPILER_STAGE_ARGS` to pass the standalone outputs directly. Supply
+the GCC runtime that matches the vkd3d DLL.
+
+```sh
+make -C windrivers2 wddm-package \
+  OSVGPU_COMPILER_STAGE_ARGS="--standalone \"$build_root\" \"$vkd3d_repo\" \"$vkd3d_dll\" \"$vkd3d_gcc_runtime\"" \
+  SDK_SHARED="$sdk_shared" SDK_UM="$sdk_um" WDK_SHARED="$wdk_shared" \
+  WDK_KM="$wdk_km" WDK_UM="$wdk_um" WDK_KM_LIB="$wdk_km_lib" \
+  OSVGPU_ENABLE_D3D10_CLEAR=1 OSVGPU_EXPERIMENTAL_D3D10_1=1
+```
+
 Keep the compiler ABI probe results for `vs_4_0`, `vs_4_1` and the
 `textured-draw.ps.dxbc` fixture with the package hashes and toolchain versions.
 Build the UMD with `OSVGPU_ENABLE_D3D10_CLEAR=1` and
