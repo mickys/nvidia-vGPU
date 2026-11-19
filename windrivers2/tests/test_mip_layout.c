@@ -31,8 +31,79 @@ static void coverage(uint32_t format, uint32_t width, uint32_t height, uint32_t 
     free(seen);
 }
 
+static void rgba8_4x_storage_and_resolve(void)
+{
+    struct osvgpu_mip_layout layout;
+    assert(!osvgpu_rgba8_4x_layout_make(9, 5, &layout));
+    assert(layout.levels[0].width == 18 && layout.levels[0].height == 10);
+    assert(layout.levels[0].row_bytes == 128 && layout.bytes == 2048);
+
+    /* Independent GOB offsets at the origin and across each tile boundary. */
+    const uint32_t offsets[3][4] = {
+        {0, 4, 16, 20}, {512, 516, 528, 532}, {1024, 1028, 1040, 1044}
+    };
+    const uint32_t coords[3][2] = {{0, 0}, {8, 0}, {0, 4}};
+    for (unsigned i = 0; i < 3; ++i)
+        for (unsigned sample = 0; sample < 4; ++sample) {
+            uint32_t offset;
+            assert(!osvgpu_rgba8_4x_sample_offset(&layout, coords[i][0],
+                coords[i][1], sample, &offset));
+            assert(offset == offsets[i][sample]);
+        }
+
+    uint8_t backing[2048] = {0};
+    uint8_t seen[2048 / 4] = {0};
+    for (unsigned y = 0; y < 5; ++y)
+        for (unsigned x = 0; x < 9; ++x)
+            for (unsigned sample = 0; sample < 4; ++sample) {
+                uint32_t offset;
+                assert(!osvgpu_rgba8_4x_sample_offset(&layout, x, y, sample, &offset));
+                assert(offset % 4 == 0 && offset + 4 <= sizeof(backing));
+                assert(!seen[offset / 4]);
+                seen[offset / 4] = 1;
+                backing[offset + 0] = x + sample * 2;
+                backing[offset + 1] = y + sample * 4;
+                backing[offset + 2] = sample & 1 ? 255 : 0;
+                backing[offset + 3] = 255;
+            }
+
+    const unsigned pitch = 40;
+    uint8_t resolved[5 * 40];
+    memset(resolved, 0xff, sizeof(resolved));
+    assert(osvgpu_rgba8_4x_resolve_linear(9, 5, backing, sizeof(backing) - 1,
+        resolved, pitch, sizeof(resolved)));
+    assert(osvgpu_rgba8_4x_resolve_linear(9, 5, backing, sizeof(backing),
+        resolved, pitch, sizeof(resolved) - 5));
+    assert(osvgpu_rgba8_4x_resolve_linear(9, 5, backing, sizeof(backing),
+        resolved, 35, sizeof(resolved)));
+    for (unsigned y = 0; y < 5; ++y)
+        for (unsigned byte = 0; byte < pitch; ++byte)
+            assert(resolved[y * pitch + byte] == 0xff);
+    assert(!osvgpu_rgba8_4x_resolve_linear(9, 5, backing, sizeof(backing),
+        resolved, pitch, sizeof(resolved)));
+    for (unsigned y = 0; y < 5; ++y) {
+        for (unsigned x = 0; x < 9; ++x) {
+            assert(resolved[y * pitch + x * 4 + 0] == x + 3);
+            assert(resolved[y * pitch + x * 4 + 1] == y + 6);
+            assert(resolved[y * pitch + x * 4 + 2] == 128);
+            assert(resolved[y * pitch + x * 4 + 3] == 255);
+        }
+        for (unsigned byte = 36; byte < pitch; ++byte)
+            assert(resolved[y * pitch + byte] == 0xff);
+    }
+
+    uint32_t offset;
+    assert(osvgpu_rgba8_4x_sample_offset(&layout, 9, 0, 0, &offset));
+    assert(osvgpu_rgba8_4x_sample_offset(&layout, 0, 5, 0, &offset));
+    assert(osvgpu_rgba8_4x_sample_offset(&layout, 0, 0, 4, &offset));
+    assert(osvgpu_rgba8_4x_layout_make(0, 5, &layout));
+    assert(osvgpu_rgba8_4x_layout_make(UINT32_MAX, 5, &layout));
+    assert(osvgpu_rgba8_4x_layout_make(8192, 8192, &layout));
+}
+
 int main(void)
 {
+    rgba8_4x_storage_and_resolve();
     struct osvgpu_mip_layout layout, saved;
     assert(!osvgpu_mip_layout_make(1024, 1, 11, &layout));
     const uint32_t sizes[] = {32768,16384,8192,4096,2048,1024,512,512,512,512,512};

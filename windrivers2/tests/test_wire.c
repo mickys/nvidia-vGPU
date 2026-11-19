@@ -8144,6 +8144,34 @@ static void test_rgb10a2_clear_encoder(void)
         0x1000, 128, 32, 16, 23u, rgba, push, capacity, &written), OSVGPU_ERR_RANGE);
 }
 
+static void test_rgba8_4x_clear_encoder(void)
+{
+    uint32_t push[OSVGPU_NV9097_CLEAR_DWORDS];
+    const uint32_t rgba[4] = {0, 0, 0, 0x3f800000};
+    const size_t capacity = OSVGPU_NV9097_CLEAR_DWORDS;
+    size_t written;
+
+    expect_int("RGBA8 4x clear", osvgpu_encode_c997_rgba8_4x_clear(
+        0x1000, 128, 9, 5, 2048, rgba, push, capacity, &written), OSVGPU_OK);
+    expect_u32("RGBA8 4x dwords", (uint32_t)written, capacity);
+    expect_u32("RGBA8 4x sample stride", push[58], 32);
+    expect_u32("RGBA8 4x sample height", push[59], 10);
+    expect_u32("RGBA8 4x format", push[61], 0xd5);
+    expect_u32("RGBA8 4x block-linear memory", push[62], 0);
+    expect_u32("RGBA8 4x array pitch", push[65], 512);
+    expect_u32("RGBA8 4x AA enable", push[68], 1);
+    expect_u32("RGBA8 4x AA mode", push[70], 2);
+    expect_u32("RGBA8 4x clip width", push[88], 9u << 16);
+    expect_u32("RGBA8 4x clip height", push[90], 5u << 16);
+    expect_u32("RGBA8 4x clear width", push[101], 9u << 16);
+    expect_u32("RGBA8 4x clear height", push[102], 5u << 16);
+    expect_int("RGBA8 4x truncated backing", osvgpu_encode_c997_rgba8_4x_clear(
+        0x1000, 128, 9, 5, 2047, rgba, push, capacity, &written), OSVGPU_ERR_RANGE);
+    expect_u32("RGBA8 4x truncated word count", (uint32_t)written, 0);
+    expect_int("RGBA8 4x single-sample pitch", osvgpu_encode_c997_rgba8_4x_clear(
+        0x1000, 64, 9, 5, 2048, rgba, push, capacity, &written), OSVGPU_ERR_RANGE);
+}
+
 static void test_nv9097_report_semaphore(void)
 {
     uint32_t push[OSVGPU_NV9097_REPORT_DWORDS];
@@ -8783,6 +8811,7 @@ int main(void)
     test_gpfifo_ring_reserve();
     test_nv9097_clear_encoder();
     test_rgb10a2_clear_encoder();
+    test_rgba8_4x_clear_encoder();
     test_nv9097_report_semaphore();
     test_nv9097_class_probe();
     test_nv9097_mme_load_probe();

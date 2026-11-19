@@ -2,6 +2,7 @@
 #ifndef OSVGPU_MIP_LAYOUT_H
 #define OSVGPU_MIP_LAYOUT_H
 #include <stdint.h>
+#include <stddef.h>
 #include "osvgpu/escape.h"
 #include "osvgpu/umd_protocol.h"
 #include "osvgpu/wire.h"
@@ -129,6 +130,55 @@ static inline int osvgpu_mip_texel_offset(const struct osvgpu_mip_layout *layout
     if (relative + layout->texel_bytes > level->bytes ||
         address + layout->texel_bytes > layout->bytes) return -1;
     *out = (uint32_t)address;
+    return 0;
+}
+
+/* RGBA8 4x uses a 2x2 grid of samples in each logical pixel (Mesa NIL
+ * SampleLayout::_2x2). The resulting layout describes sample coordinates. */
+static inline int osvgpu_rgba8_4x_layout_make(uint32_t width, uint32_t height,
+    struct osvgpu_mip_layout *out)
+{
+    if (width > OSVGPU_UMD_MAX_TEXTURE_DIMENSION / 2 ||
+        height > OSVGPU_UMD_MAX_TEXTURE_DIMENSION / 2) return -1;
+    return osvgpu_mip_layout_make(width * 2, height * 2, 1, out);
+}
+
+static inline int osvgpu_rgba8_4x_sample_offset(
+    const struct osvgpu_mip_layout *layout, uint32_t x, uint32_t y,
+    uint32_t sample, uint32_t *out)
+{
+    if (!layout || sample >= 4 || x >= layout->levels[0].width / 2 ||
+        y >= layout->levels[0].height / 2) return -1;
+    return osvgpu_mip_texel_offset(layout, 0, x * 2 + (sample & 1),
+        y * 2 + (sample >> 1), out);
+}
+/* Software resolve for disjoint, CPU-owned mappings. Source is RGBA8 4x
+ * in the layout above. Destination is linear RGBA8 1x. The caller must
+ * synchronize GPU access before mapping and before the next GPU use. */
+static inline int osvgpu_rgba8_4x_resolve_linear(uint32_t width, uint32_t height,
+    const uint8_t *src, uint32_t src_bytes, uint8_t *dst, uint32_t dst_pitch,
+    uint32_t dst_bytes)
+{
+    struct osvgpu_mip_layout layout;
+    if (!src || !dst || osvgpu_rgba8_4x_layout_make(width, height, &layout) ||
+        src_bytes < layout.bytes || dst_pitch < width * 4 ||
+        (uint64_t)(height - 1) * dst_pitch + width * 4 > dst_bytes) return -1;
+
+    for (uint32_t y = 0; y < height; ++y) {
+        uint8_t *row = dst + (size_t)y * dst_pitch;
+        for (uint32_t x = 0; x < width; ++x) {
+            unsigned sum[4] = {0};
+            for (uint32_t sample = 0; sample < 4; ++sample) {
+                uint32_t offset;
+                if (osvgpu_rgba8_4x_sample_offset(&layout, x, y, sample, &offset))
+                    return -1;
+                for (unsigned channel = 0; channel < 4; ++channel)
+                    sum[channel] += src[offset + channel];
+            }
+            for (unsigned channel = 0; channel < 4; ++channel)
+                row[x * 4 + channel] = (uint8_t)((sum[channel] + 2) / 4);
+        }
+    }
     return 0;
 }
 #endif

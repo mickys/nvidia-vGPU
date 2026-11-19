@@ -1640,6 +1640,7 @@ int osvgpu_encode_c997_program(uint64_t header_gpu_va, uint32_t stage,
 static int osvgpu_encode_nv9097_clear_format(
     uint64_t target_gpu_va, uint32_t pitch_bytes, uint32_t width,
     uint32_t height, uint32_t target_format, uint32_t texel_bytes, uint32_t tiled_bytes,
+    uint32_t aa_mode, uint32_t sample_height,
     const uint32_t rgba[4], uint32_t *push,
     size_t push_dwords, size_t *written_dwords)
 {
@@ -1647,11 +1648,10 @@ static int osvgpu_encode_nv9097_clear_format(
     const uint32_t target_address[2] = {
         (uint32_t)(target_gpu_va >> 32), (uint32_t)target_gpu_va
     };
-    const uint32_t dimensions[2] = { tiled_bytes ? pitch_bytes / texel_bytes : pitch_bytes, height };
+    const uint32_t dimensions[2] = { tiled_bytes ? pitch_bytes / texel_bytes : pitch_bytes, sample_height };
     const uint32_t format_memory[2] = { target_format, tiled_bytes ? 0 : 0x1000u };
     const uint32_t layout[3] = { 1u, tiled_bytes / 4, 0u };
     const uint32_t enabled[1] = { 1u };
-    const uint32_t aa_mode[1] = { 0u };
     const uint32_t compression[1] = { 0u };
     const uint32_t target_enable[1] = { 1u };
     const uint32_t target_select[1] = { 1u };
@@ -1726,7 +1726,7 @@ static int osvgpu_encode_nv9097_clear_format(
     EMIT(0x0810u, format_memory, 2u);
     EMIT(0x0818u, layout, 3u);
     EMIT(0x1534u, enabled, 1u);
-    EMIT(0x15d0u, aa_mode, 1u);
+    EMIT(0x15d0u, &aa_mode, 1u);
     EMIT(0x19e0u, compression, 1u);
     EMIT(0x0310u, target_enable, 1u);
     EMIT(0x121cu, target_select, 1u);
@@ -1763,7 +1763,7 @@ int osvgpu_encode_nv9097_clear_b8g8r8a8(
     size_t push_dwords, size_t *written_dwords)
 {
     return osvgpu_encode_nv9097_clear_format(target_gpu_va, pitch_bytes,
-        width, height, 0xcfu, 4, 0, rgba, push, push_dwords, written_dwords);
+        width, height, 0xcfu, 4, 0, 0, height, rgba, push, push_dwords, written_dwords);
 }
 
 int osvgpu_encode_nv9097_clear_r8g8b8a8(
@@ -1772,7 +1772,7 @@ int osvgpu_encode_nv9097_clear_r8g8b8a8(
     size_t push_dwords, size_t *written_dwords)
 {
     return osvgpu_encode_nv9097_clear_format(target_gpu_va, pitch_bytes,
-        width, height, 0xd5u, 4, 0, rgba, push, push_dwords, written_dwords);
+        width, height, 0xd5u, 4, 0, 0, height, rgba, push, push_dwords, written_dwords);
 }
 
 int osvgpu_encode_c997_linear_color_clear(
@@ -1784,7 +1784,7 @@ int osvgpu_encode_c997_linear_color_clear(
     if (!gpu_va || osvgpu_color_texel_bytes(format) != 4)
         return OSVGPU_ERR_RANGE;
     return osvgpu_encode_nv9097_clear_format(gpu_va, pitch, width, height,
-        osvgpu_color_target_format(format), 4, 0, rgba, push, capacity, written);
+        osvgpu_color_target_format(format), 4, 0, 0, height, rgba, push, capacity, written);
 }
 
 int osvgpu_encode_c997_tiled_color_clear(
@@ -1802,7 +1802,29 @@ int osvgpu_encode_c997_tiled_color_clear(
         return OSVGPU_ERR_RANGE;
     return osvgpu_encode_nv9097_clear_format(gpu_va, pitch, width, height,
         osvgpu_color_target_format(format), layout.texel_bytes,
-        layout.bytes, rgba, push, capacity, written);
+        layout.bytes, 0, height, rgba, push, capacity, written);
+}
+
+int osvgpu_encode_c997_rgba8_4x_clear(
+    uint64_t gpu_va, uint32_t pitch, uint32_t width, uint32_t height,
+    uint32_t bytes, const uint32_t rgba[4], uint32_t *push,
+    size_t capacity, size_t *written)
+{
+    struct osvgpu_mip_layout layout;
+    if (written) *written = 0;
+    if (!gpu_va || (gpu_va & 511u) ||
+        osvgpu_rgba8_4x_layout_make(width, height, &layout) ||
+        layout.levels[0].row_bytes != pitch || bytes < layout.bytes ||
+        bytes > OSVGPU_RESOURCE_MAX_BYTES || gpu_va >= OSVGPU_GPFIFO_GPU_VA_LIMIT ||
+        bytes > OSVGPU_GPFIFO_GPU_VA_LIMIT - gpu_va)
+        return OSVGPU_ERR_RANGE;
+
+    /* C997 SET_ANTI_ALIAS MODE_2X2. Target dimensions describe sample
+     * storage, while surface clip and clear rectangle use logical pixels. */
+    return osvgpu_encode_nv9097_clear_format(gpu_va, pitch, width, height,
+        osvgpu_color_target_format(OSVGPU_ESCAPE_FORMAT_R8G8B8A8_UNORM),
+        layout.texel_bytes, layout.bytes, 2, layout.levels[0].height,
+        rgba, push, capacity, written);
 }
 
 int osvgpu_encode_nv9097_report_semaphore(
