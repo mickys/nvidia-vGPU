@@ -8436,7 +8436,8 @@ static void test_alloc_ce_tsg(void)
 
 static void test_twod_present(void)
 {
-    osvgpu_twod_surface src = {0x100002000ull, 1280, 320, 240, 1, 0, 0};
+    /* A 300-pixel row occupies 1200 bytes before the UMD's 256-byte alignment. */
+    osvgpu_twod_surface src = {0x100002000ull, 1280, 300, 300, 1, 0, 1280u * 300u};
     osvgpu_twod_surface dst = {0x100080000ull, 3200, 800, 600, 0, 0, 0};
     uint32_t push[OSVGPU_TWOD_RECT_DWORDS + 1];
     uint32_t registers[0x1000 / 4] = {0};
@@ -8459,6 +8460,9 @@ static void test_twod_present(void)
     }
     expect_u32("2D destination BGRA", registers[0x200 / 4], 0xcf);
     expect_u32("2D source RGBA", registers[0x230 / 4], 0xd5);
+    expect_u32("2D source padded pitch", registers[0x244 / 4], 1280);
+    expect_u32("2D source logical width", registers[0x248 / 4], 300);
+    expect_u32("2D source logical height", registers[0x24c / 4], 300);
     expect_u32("2D destination high", registers[0x220 / 4], 1);
     expect_u32("2D source low", registers[0x254 / 4], 0x2000);
     expect_u32("2D dest x", registers[0x8b0 / 4], 100);
@@ -8470,7 +8474,7 @@ static void test_twod_present(void)
         4, 8, 12, 16, 0xff112233, push, OSVGPU_TWOD_RECT_DWORDS, &n), OSVGPU_OK);
     expect_u32("2D fill final y", push[n - 1], 24);
     expect_int("2D source extent", osvgpu_encode_twod_rect(&src, &dst,
-        319, 0, 0, 0, 2, 1, 0, push, OSVGPU_TWOD_RECT_DWORDS, &n), OSVGPU_ERR_RANGE);
+        299, 0, 0, 0, 2, 1, 0, push, OSVGPU_TWOD_RECT_DWORDS, &n), OSVGPU_ERR_RANGE);
     expect_int("2D destination extent", osvgpu_encode_twod_rect(&src, &dst,
         0, 0, 799, 0, 2, 1, 0, push, OSVGPU_TWOD_RECT_DWORDS, &n), OSVGPU_ERR_RANGE);
     push[0] = 0x12345678;
