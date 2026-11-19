@@ -8470,6 +8470,15 @@ static void test_twod_present(void)
     expect_u32("2D source x", registers[0x8d4 / 4], 4);
     expect_u32("2D source y launch", registers[0x8dc / 4], 5);
     expect_u32("2D no overflow", push[OSVGPU_TWOD_RECT_DWORDS], 0xcdcdcdcd);
+    --src.backing_bytes;
+    push[0] = 0x12345678;
+    expect_int("2D padded source backing too short", osvgpu_encode_twod_rect(&src, &dst,
+        0, 0, 0, 0, 300, 300, 0, push, OSVGPU_TWOD_RECT_DWORDS, &n), OSVGPU_ERR_RANGE);
+    expect_u32("2D short backing emits no words", (uint32_t)n, 0);
+    expect_u32("2D short backing leaves output", push[0], 0x12345678);
+    ++src.backing_bytes;
+    expect_int("2D full padded source backing", osvgpu_encode_twod_rect(&src, &dst,
+        0, 0, 0, 0, 300, 300, 0, push, OSVGPU_TWOD_RECT_DWORDS, &n), OSVGPU_OK);
     expect_int("2D fill", osvgpu_encode_twod_rect(NULL, &dst, 0, 0,
         4, 8, 12, 16, 0xff112233, push, OSVGPU_TWOD_RECT_DWORDS, &n), OSVGPU_OK);
     expect_u32("2D fill final y", push[n - 1], 24);
