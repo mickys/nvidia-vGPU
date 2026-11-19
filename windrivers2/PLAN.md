@@ -83,8 +83,10 @@ PID 6716 separately logged a rejection of `osvgpu-wddm-umd.dll`.
 The correlation establishes a signing obstacle inside the crashing
 GPU processes. It does not establish that the compiler rejection caused
 the invalid Skia backend format or identify a failed DXGI format.
-Evidence is in `/mnt/data/g03-344/evidence.zip` and
-`/mnt/data/g03-344/browser-results.txt`.
+WebGL 1 was inconclusive after harness startup failures. G03 returned to
+its original .330 package at Code 0 with baseline hashes and its original
+disk, EFI and TPM state verified. See `/mnt/data/g03-344/qualification.md`
+and `/mnt/data/g03-344/g03-344-qualification.zip`.
 
 ### Native FP16 qualification
 
