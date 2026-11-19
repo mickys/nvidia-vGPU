@@ -7373,16 +7373,59 @@ static NTSTATUS APIENTRY osvgpu_wddm_cancel_command(
     return STATUS_SUCCESS;
 }
 
+/* Keep this dump payload pointer-free and readable without kernel symbols. */
+typedef struct osvgpu_wddm_debug_snapshot {
+    CHAR signature[8];
+    ULONG version, size, reason;
+    ULONG submit_status, submit_dwords, submit_active;
+    ULONGLONG pending_fence, completed_fence, reported_fence;
+    ULONG expected_gpget, last_gpget, last_semaphore, completion_timeouts;
+} osvgpu_wddm_debug_snapshot;
+
 static NTSTATUS APIENTRY osvgpu_wddm_collect_debug_info(
     HANDLE adapter_handle, IN_CONST_PDXGKARG_COLLECTDBGINFO args)
 {
-    UNREFERENCED_PARAMETER(adapter_handle);
+    osvgpu_wddm_adapter *adapter = adapter_handle;
+
     if (args == NULL)
         return STATUS_INVALID_PARAMETER;
-    if (args->pBuffer != NULL && args->BufferSize != 0)
-        RtlZeroMemory(args->pBuffer, args->BufferSize);
     if (args->pExtension != NULL)
         RtlZeroMemory(args->pExtension, sizeof(*args->pExtension));
+    if (args->pBuffer == NULL || args->BufferSize == 0)
+        return STATUS_SUCCESS;
+    RtlZeroMemory(args->pBuffer, args->BufferSize);
+    if (adapter == NULL || args->BufferSize < sizeof(osvgpu_wddm_debug_snapshot))
+        return STATUS_SUCCESS;
+
+    /* Best-effort counters only. A timeout may leave the submission lock
+     * held, so collection does not acquire it or access the device. */
+    osvgpu_wddm_debug_snapshot snapshot = {
+        .signature = {'O', 'S', 'V', 'G', 'P', 'U', 'D', 'B'},
+        .version = 1,
+        .size = sizeof(snapshot),
+        .reason = args->Reason,
+        .submit_status = (ULONG)InterlockedCompareExchange(
+            &adapter->graphics_last_submit_status, 0, 0),
+        .submit_dwords = (ULONG)InterlockedCompareExchange(
+            &adapter->graphics_last_submit_dwords, 0, 0),
+        .submit_active = (ULONG)InterlockedCompareExchange(
+            &adapter->graphics_submit_active, 0, 0),
+        .pending_fence = (ULONGLONG)InterlockedCompareExchange64(
+            &adapter->graphics_pending_fence_id, 0, 0),
+        .completed_fence = (ULONGLONG)InterlockedCompareExchange64(
+            &adapter->graphics_completed_fence_id, 0, 0),
+        .reported_fence = (ULONGLONG)InterlockedCompareExchange64(
+            &adapter->graphics_last_reported_fence_id, 0, 0),
+        .expected_gpget = (ULONG)InterlockedCompareExchange(
+            &adapter->graphics_submit_expected_gpget, 0, 0),
+        .last_gpget = (ULONG)InterlockedCompareExchange(
+            &adapter->graphics_completion_last_gpget, 0, 0),
+        .last_semaphore = (ULONG)InterlockedCompareExchange(
+            &adapter->graphics_completion_last_semaphore, 0, 0),
+        .completion_timeouts = (ULONG)InterlockedCompareExchange(
+            &adapter->graphics_completion_timeout_count, 0, 0),
+    };
+    RtlCopyMemory(args->pBuffer, &snapshot, sizeof(snapshot));
     return STATUS_SUCCESS;
 }
 
