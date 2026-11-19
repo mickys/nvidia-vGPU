@@ -6518,11 +6518,13 @@ static NTSTATUS APIENTRY osvgpu_wddm_present(
         }
         patches[patch_count++] = (D3DDDI_PATCHLOCATIONLIST){
             .AllocationIndex = DXGK_PRESENT_DESTINATION_INDEX,
+            .SlotId = DXGK_PRESENT_DESTINATION_INDEX,
             .PatchOffset = (ULONG)((used + OSVGPU_TWOD_RECT_DST_ADDRESS_DWORD) * sizeof(ULONG))
         };
         if (!fill) {
             patches[patch_count++] = (D3DDDI_PATCHLOCATIONLIST){
                 .AllocationIndex = DXGK_PRESENT_SOURCE_INDEX,
+                .SlotId = DXGK_PRESENT_SOURCE_INDEX,
                 .PatchOffset = (ULONG)((used + OSVGPU_TWOD_RECT_SRC_ADDRESS_DWORD) * sizeof(ULONG))
             };
         }
