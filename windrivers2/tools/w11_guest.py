@@ -10,6 +10,9 @@ Subcommands:
   exec <domain> <path> [args...]         run a guest command, print exit code + output
   traces <domain>                        reg query the osvgpu-wddm Parameters trace values
 
+Commands that run a guest process propagate its exit status. Install status 3
+means the PnP update succeeded and Windows requires a restart.
+
 Every host round trip goes through `ssh edi virsh qemu-agent-command` with a
 timeout; all JSON is built with json.dumps (never hand-escaped).
 """
@@ -65,8 +68,11 @@ def push_file(domain, local_path, remote_path):
         handle = handle["handle"]
     try:
         for off in range(0, len(data), 32768):
-            chunk = base64.b64encode(data[off:off + 32768]).decode()
-            qga(domain, "guest-file-write", {"handle": handle, "buf-b64": chunk})
+            source = data[off:off + 32768]
+            chunk = base64.b64encode(source).decode()
+            result = qga(domain, "guest-file-write", {"handle": handle, "buf-b64": chunk})
+            if result.get("count") != len(source):
+                raise RuntimeError(f"short guest file write at offset {off}: {remote_path}")
     finally:
         qga(domain, "guest-file-close", {"handle": handle})
     return len(data)
@@ -98,10 +104,12 @@ def pull_file(domain, remote_path, local_path):
 
 
 def cmd_push(domain, local_dir):
-    guest_exec(domain,
+    rc, _, err = guest_exec(domain,
                "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe",
                ["-NoProfile", "-NonInteractive", "-Command",
                 f"New-Item -ItemType Directory -Force -Path '{REMOTE_DIR}' | Out-Null"])
+    if rc != 0:
+        raise RuntimeError(f"guest staging directory creation failed rc={rc}: {err}")
     import os
     for name in sorted(os.listdir(local_dir)):
         path = os.path.join(local_dir, name)
@@ -114,6 +122,7 @@ def cmd_install(domain):
     rc, out, err = guest_exec(domain, REMOTE_DIR + "\\osvgpu-install-wddm.exe",
                               [REMOTE_DIR + "\\osvgpu-wddm.inf"], timeout=180)
     print(f"exitcode={rc}\nstdout:\n{out}\nstderr:\n{err}")
+    return rc if rc is not None else 1
 
 
 def find_device(domain):
@@ -146,6 +155,7 @@ def cmd_restart_device(domain):
     rc, out, err = guest_exec(domain, "C:\\Windows\\System32\\pnputil.exe",
                               ["/restart-device", instance], timeout=120)
     print(f"instance={instance}\nexitcode={rc}\nstdout:\n{out}\nstderr:\n{err}")
+    return rc if rc is not None else 1
 
 
 def cmd_traces(domain):
@@ -153,11 +163,13 @@ def cmd_traces(domain):
         domain, "C:\\Windows\\System32\\reg.exe",
         ["query", TRACE_KEY], timeout=60)
     print(f"exitcode={rc}\n{out}\n{err}")
+    return rc if rc is not None else 1
 
 
 def cmd_exec(domain, path, *arg):
     rc, out, err = guest_exec(domain, path, list(arg), timeout=180)
     print(f"exitcode={rc}\nstdout:\n{out}\nstderr:\n{err}")
+    return rc if rc is not None else 1
 
 
 def cmd_pull(domain, remote_path, local_path):
@@ -169,14 +181,15 @@ def main():
         print(__doc__)
         sys.exit(2)
     cmd, domain = sys.argv[1], sys.argv[2]
-    {"push": lambda: cmd_push(domain, sys.argv[3]),
+    status = {"push": lambda: cmd_push(domain, sys.argv[3]),
      "install": lambda: cmd_install(domain),
      "device-id": lambda: cmd_device_id(domain),
      "restart-device": lambda: cmd_restart_device(domain),
      "traces": lambda: cmd_traces(domain),
      "pull": lambda: cmd_pull(domain, sys.argv[3], sys.argv[4]),
      "exec": lambda: cmd_exec(domain, sys.argv[3], *sys.argv[4:])}[cmd]()
+    return status if status is None or 0 <= status <= 255 else 1
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

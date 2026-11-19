@@ -219,7 +219,7 @@ $(BUILD)/osvgpu-wddm-umd.dll: src/um/osvgpu_umd_stub.c include/osvgpu/texture.h 
 
 $(BUILD)/osvgpu-install-wddm.exe: src/um/install_wddm.c
 	mkdir -p $(BUILD)
-	$(WINCC) -std=c11 -Wall -Wextra -Werror -o $@ $< -lnewdev
+	$(WINCC) -std=c11 -Wall -Wextra -Werror -municode -o $@ $< -lnewdev
 
 # Guest-side verifier for the miniport's bounded COPY0 startup trace.
 wddm-status: $(BUILD)/osvgpu-wddm-status.exe
