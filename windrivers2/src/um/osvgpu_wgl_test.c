@@ -207,16 +207,18 @@ static BOOL check_triangle(const GLubyte color[4])
 
 static BOOL check_matrices(void)
 {
-    const GLfloat scale[16] = {2, 0, 0, 0, 0, 2, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
+    const GLfloat identity[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
     const GLfloat shift[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0.25f, 0.25f, 0, 1};
     const GLubyte green[4] = {0, 255, 0, 255};
     glClearColor(0, 0, 0, 1);
     glClear(GL_COLOR_BUFFER_BIT);
     glMatrixMode(GL_PROJECTION);
-    glLoadIdentity();
+    glPushMatrix();
     glOrtho(0, 2, 0, 2, -1, 1);
     glMatrixMode(GL_MODELVIEW);
-    glLoadMatrixf(scale);
+    glPushMatrix();
+    glLoadMatrixf(identity);
+    glScalef(2, 2, 1);
     glMultMatrixf(shift);
     glTranslatef(0.25f, 0.25f, 0);
     glBegin(GL_TRIANGLES);
@@ -225,11 +227,14 @@ static BOOL check_matrices(void)
     glVertex2f(0.5f, -0.5f);
     glVertex2f(-0.5f, 0.5f);
     glEnd();
-    glLoadIdentity();
+    glPopMatrix();
     glMatrixMode(GL_PROJECTION);
-    glLoadIdentity();
+    glPopMatrix();
     glMatrixMode(GL_MODELVIEW);
-    return check_triangle(green);
+    GLint modelview = 0, projection = 0;
+    glGetIntegerv(GL_MODELVIEW_STACK_DEPTH, &modelview);
+    glGetIntegerv(GL_PROJECTION_STACK_DEPTH, &projection);
+    return modelview == 1 && projection == 1 && check_triangle(green);
 }
 
 static BOOL check_desktop(HWND wnd, const GLubyte color[4])

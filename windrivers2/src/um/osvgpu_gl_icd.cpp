@@ -15,6 +15,13 @@ struct Matrix {
     GLfloat values[16];
 };
 constexpr Matrix identity_matrix = {{1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1}};
+constexpr UINT modelview_depth = 32, projection_depth = 2;
+
+struct MatrixStack {
+    Matrix top = identity_matrix;
+    Matrix saved[modelview_depth - 1] = {};
+    UINT depth = 1;
+};
 
 Matrix multiply(const Matrix &left, const Matrix &right)
 {
@@ -55,7 +62,7 @@ struct Context {
     UINT vertex_count = 0;
     GLenum primitive = GL_TRIANGLES;
     GLenum matrix_mode = GL_MODELVIEW;
-    Matrix modelview = identity_matrix, projection = identity_matrix;
+    MatrixStack modelview{}, projection{};
     Matrix clip_transform = identity_matrix;
     GLfloat vertex_color[4] = {1, 1, 1, 1};
     bool drawing = false;
@@ -321,6 +328,18 @@ void APIENTRY get_integer(GLenum name, GLint *values)
     case GL_MATRIX_MODE:
         values[0] = current->matrix_mode;
         break;
+    case GL_MODELVIEW_STACK_DEPTH:
+        values[0] = current->modelview.depth;
+        break;
+    case GL_PROJECTION_STACK_DEPTH:
+        values[0] = current->projection.depth;
+        break;
+    case GL_MAX_MODELVIEW_STACK_DEPTH:
+        values[0] = modelview_depth;
+        break;
+    case GL_MAX_PROJECTION_STACK_DEPTH:
+        values[0] = projection_depth;
+        break;
     case GL_RED_BITS:
     case GL_GREEN_BITS:
     case GL_BLUE_BITS:
@@ -345,13 +364,19 @@ GLfloat clamp_color(GLfloat value)
     return !(value > 0.0f) ? 0.0f : value > 1.0f ? 1.0f : value;
 }
 
-Matrix *matrix_for_update()
+MatrixStack *matrix_stack_for_update()
 {
     if (current->drawing) {
         set_error(GL_INVALID_OPERATION);
         return nullptr;
     }
     return current->matrix_mode == GL_PROJECTION ? &current->projection : &current->modelview;
+}
+
+Matrix *matrix_for_update()
+{
+    auto *stack = matrix_stack_for_update();
+    return stack ? &stack->top : nullptr;
 }
 
 void APIENTRY matrix_mode(GLenum mode)
@@ -421,6 +446,42 @@ void APIENTRY translatef(GLfloat x, GLfloat y, GLfloat z)
     mult_matrixf(transform.values);
 }
 
+void APIENTRY scalef(GLfloat x, GLfloat y, GLfloat z)
+{
+    Matrix transform = identity_matrix;
+    transform.values[0] = x;
+    transform.values[5] = y;
+    transform.values[10] = z;
+    mult_matrixf(transform.values);
+}
+
+void APIENTRY push_matrix()
+{
+    auto *stack = matrix_stack_for_update();
+    if (!stack)
+        return;
+    const UINT limit = current->matrix_mode == GL_PROJECTION ? projection_depth : modelview_depth;
+    if (stack->depth == limit) {
+        set_error(GL_STACK_OVERFLOW);
+        return;
+    }
+    stack->saved[stack->depth - 1] = stack->top;
+    ++stack->depth;
+}
+
+void APIENTRY pop_matrix()
+{
+    auto *stack = matrix_stack_for_update();
+    if (!stack)
+        return;
+    if (stack->depth == 1) {
+        set_error(GL_STACK_UNDERFLOW);
+        return;
+    }
+    --stack->depth;
+    stack->top = stack->saved[stack->depth - 1];
+}
+
 void APIENTRY begin(GLenum mode)
 {
     if (current->drawing) {
@@ -433,7 +494,7 @@ void APIENTRY begin(GLenum mode)
     }
     current->drawing = true;
     current->primitive = mode;
-    current->clip_transform = multiply(current->projection, current->modelview);
+    current->clip_transform = multiply(current->projection.top, current->modelview.top);
     current->vertex_count = 0;
 }
 
@@ -692,6 +753,9 @@ const osvgpu_gl_dispatch &dispatch()
         entries.slots[OSVGPU_GL_MATRIX_MODE] = reinterpret_cast<PROC>(matrix_mode);
         entries.slots[OSVGPU_GL_MULT_MATRIXF] = reinterpret_cast<PROC>(mult_matrixf);
         entries.slots[OSVGPU_GL_ORTHO] = reinterpret_cast<PROC>(ortho);
+        entries.slots[OSVGPU_GL_POP_MATRIX] = reinterpret_cast<PROC>(pop_matrix);
+        entries.slots[OSVGPU_GL_PUSH_MATRIX] = reinterpret_cast<PROC>(push_matrix);
+        entries.slots[OSVGPU_GL_SCALEF] = reinterpret_cast<PROC>(scalef);
         entries.slots[OSVGPU_GL_TRANSLATEF] = reinterpret_cast<PROC>(translatef);
         entries.slots[OSVGPU_GL_VIEWPORT] = reinterpret_cast<PROC>(viewport);
         return entries;
