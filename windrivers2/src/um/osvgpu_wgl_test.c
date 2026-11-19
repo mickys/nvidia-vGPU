@@ -170,6 +170,29 @@ static BOOL check_initial_state(void)
         doublebuffer == GL_TRUE;
 }
 
+static BOOL check_color_state(void)
+{
+    const GLfloat expected_current[] = {-1, 0.25f, 2, 0.5f};
+    const GLdouble expected_clear[] = {0, 0.25, 1, 0.5};
+    GLfloat current[4] = {0};
+    GLdouble clear[4] = {0};
+
+    glColor4f(-1, 0.25f, 2, 0.5f);
+    glClearColor(-1, 0.25f, 2, 0.5f);
+    glGetFloatv(GL_CURRENT_COLOR, current);
+    glGetDoublev(GL_COLOR_CLEAR_VALUE, clear);
+    glColor4f(1, 1, 1, 1);
+    glClearColor(0, 0, 0, 0);
+
+    if (glGetError() != GL_NO_ERROR ||
+        memcmp(current, expected_current, sizeof(current)) ||
+        memcmp(clear, expected_clear, sizeof(clear))) {
+        fputs("Color state query failed\n", stderr);
+        return FALSE;
+    }
+    return TRUE;
+}
+
 static BOOL check_resize(HWND wnd)
 {
     const GLubyte red[4] = {255, 0, 0, 255};
@@ -433,7 +456,7 @@ int main(int argc, char **argv)
         printf("ICD=%ls\n", path);
     }
     if (check_pixels(generic) &&
-        (generic || (check_initial_state() && check_viewport() && check_resize(wnd) &&
+        (generic || (check_initial_state() && check_color_state() && check_viewport() && check_resize(wnd) &&
                      check_matrices(FALSE) && check_matrices(TRUE) &&
                      check_perspective(FALSE) && check_perspective(TRUE) &&
                      check_draw_and_swap(wnd, dc, frames))))

@@ -340,6 +340,17 @@ void APIENTRY get_state(GLenum name, Scalar *values)
         }
         break;
     }
+    case GL_CURRENT_COLOR:
+    case GL_COLOR_CLEAR_VALUE: {
+        if constexpr (std::is_floating_point_v<Scalar>) {
+            const GLfloat *color = name == GL_CURRENT_COLOR ? current->vertex_color : current->color;
+            for (unsigned i = 0; i < 4; ++i)
+                values[i] = color[i];
+        } else {
+            set_error(GL_INVALID_ENUM);
+        }
+        break;
+    }
     case GL_MATRIX_MODE:
         values[0] = current->matrix_mode;
         break;
@@ -568,7 +579,7 @@ void APIENTRY begin(GLenum mode)
 
 void APIENTRY color4f(GLfloat r, GLfloat g, GLfloat b, GLfloat a)
 {
-    const GLfloat color[] = {clamp_color(r), clamp_color(g), clamp_color(b), clamp_color(a)};
+    const GLfloat color[] = {r, g, b, a};
     memcpy(current->vertex_color, color, sizeof(color));
 }
 
@@ -607,7 +618,8 @@ void APIENTRY vertex4f(GLfloat x, GLfloat y, GLfloat z, GLfloat w)
     }
     // Map OpenGL clip depth [-w, w] to the D3D range [0, w].
     vertex.position[2] = vertex.position[2] * 0.5f + vertex.position[3] * 0.5f;
-    memcpy(vertex.color, current->vertex_color, sizeof(vertex.color));
+    for (unsigned i = 0; i < 4; ++i)
+        vertex.color[i] = clamp_color(current->vertex_color[i]);
 }
 
 void APIENTRY vertex3f(GLfloat x, GLfloat y, GLfloat z)
