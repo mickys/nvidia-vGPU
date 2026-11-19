@@ -10,6 +10,7 @@ Subcommands:
   restart-device <domain>                pnputil /restart-device on the vGPU
   exec <domain> <path> [args...]         run a guest command, print exit code + output
   exec-status <domain> <pid>              resume waiting for a guest command
+  console-ready <domain>                 check that Explorer and DWM are in the active console session
   traces <domain>                        reg query the osvgpu-wddm Parameters trace values
 
 Commands that run a guest process propagate its exit status. Install status 3
@@ -212,6 +213,27 @@ def cmd_exec_status(domain, pid):
     return report_exec(wait_guest_exec(domain, int(pid)))
 
 
+def cmd_console_ready(domain):
+    script = r'''
+$ErrorActionPreference = 'Stop'
+Add-Type -Name Console -Namespace Osvgpu -MemberDefinition @'
+[System.Runtime.InteropServices.DllImport("kernel32.dll")]
+public static extern uint WTSGetActiveConsoleSessionId();
+'@
+$session = [Osvgpu.Console]::WTSGetActiveConsoleSessionId()
+$desktop = @(Get-Process -Name explorer,dwm -ErrorAction SilentlyContinue |
+    Where-Object { $_.SessionId -eq $session })
+$ready = ($session -ne [uint32]::MaxValue) -and
+    ($desktop.ProcessName -contains 'explorer') -and ($desktop.ProcessName -contains 'dwm')
+[pscustomobject]@{ SessionId = $session; ExplorerAndDwmReady = $ready } | ConvertTo-Json -Compress
+if (-not $ready) { exit 2 }
+exit 0
+'''
+    return report_exec(guest_exec(domain,
+        r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe",
+        ["-NoProfile", "-NonInteractive", "-Command", script], timeout=30))
+
+
 def report_exec(result):
     rc, out, err = result
     print(f"exitcode={rc}\nstdout:\n{out}\nstderr:\n{err}")
@@ -258,6 +280,7 @@ def main():
      "traces": lambda: cmd_traces(domain),
      "pull": lambda: cmd_pull(domain, sys.argv[3], sys.argv[4]),
      "exec-status": lambda: cmd_exec_status(domain, sys.argv[3]),
+     "console-ready": lambda: cmd_console_ready(domain),
      "exec": lambda: cmd_exec(domain, sys.argv[3], *sys.argv[4:])}[cmd]()
     return status if status is None or 0 <= status <= 255 else 1
 
