@@ -118,7 +118,8 @@ int wmain(int argc, wchar_t **argv)
     const bool packed = d24s8 || d32s8;
     const bool depth_copy = packed || (argc >= 2 && wcscmp(argv[1], L"--copy-depth") == 0);
     const bool indexed_mrt = argc >= 2 && wcscmp(argv[1], L"--draw-indexed-mrt") == 0;
-    const bool textured_mrt = argc >= 2 && wcscmp(argv[1], L"--draw-textured-mrt") == 0;
+    const bool srgb_mrt = argc >= 2 && wcscmp(argv[1], L"--draw-textured-mrt-srgb") == 0;
+    const bool textured_mrt = srgb_mrt || (argc >= 2 && wcscmp(argv[1], L"--draw-textured-mrt") == 0);
     const bool mrt = textured_mrt || indexed_mrt || (argc >= 2 && wcscmp(argv[1], L"--draw-mrt") == 0);
     const bool indexed = indexed_mrt || (argc >= 2 && wcscmp(argv[1], L"--draw-indexed") == 0);
     const bool draw = indexed || mrt || depth_copy || mip_draw || (argc >= 2 && wcscmp(argv[1], L"--draw") == 0);
@@ -188,8 +189,14 @@ int wmain(int argc, wchar_t **argv)
         blend.RenderTarget[0].RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL;
         blend.RenderTarget[1].RenderTargetWriteMask = textured_mrt ?
             D3D11_COLOR_WRITE_ENABLE_ALL : D3D11_COLOR_WRITE_ENABLE_GREEN;
-        if (!check("CreateSecondTarget",device->CreateTexture2D(&desc,nullptr,&second_target)) ||
-            !check("CreateSecondRTV",device->CreateRenderTargetView(second_target,&rtv,&second_view)) ||
+        D3D11_TEXTURE2D_DESC second_desc = desc;
+        D3D11_RENDER_TARGET_VIEW_DESC second_rtv = rtv;
+        if (srgb_mrt) {
+            second_desc.Format = DXGI_FORMAT_R8G8B8A8_TYPELESS;
+            second_rtv.Format = DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
+        }
+        if (!check("CreateSecondTarget",device->CreateTexture2D(&second_desc,nullptr,&second_target)) ||
+            !check("CreateSecondRTV",device->CreateRenderTargetView(second_target,&second_rtv,&second_view)) ||
             !check("CreateMrtBlend",device->CreateBlendState(&blend,&mrt_blend))) goto cleanup;
         context->OMSetBlendState(mrt_blend,nullptr,UINT_MAX);
     }
@@ -273,10 +280,14 @@ int wmain(int argc, wchar_t **argv)
     for (UINT frame = 0; frame < 32; ++frame) {
         const FLOAT overwritten[4] = {0, 0, 1, 1};
         const FLOAT untouched[4] = {0, 0, 0, 0};
-        const UINT expected_second = textured_mrt ?
+        // UNORM stores 0.25 as 64. Encoding the sampled 64/255 as sRGB gives 137.
+        const UINT expected_second = srgb_mrt ?
+            (frame & 1 ? 0xff890000u : 0xff008900u) : textured_mrt ?
             (frame & 1 ? 0xffff0000u : 0xff00ff00u) : 0xffffff00u;
-        const FLOAT color[4] = {frame & 1 ? 0.0f : 1.0f, frame & 1 ? 1.0f : 0.0f, 0, 1};
-        const UINT expected = packed ? (frame % 4 == 0 ? 0xff0000ffu : 0xffff0000u) :
+        const FLOAT intensity = srgb_mrt ? 0.25f : 1.0f;
+        const FLOAT color[4] = {frame & 1 ? 0.0f : intensity, frame & 1 ? intensity : 0.0f, 0, 1};
+        const UINT expected = srgb_mrt ?
+            (frame & 1 ? 0xff004000u : 0xff000040u) : packed ? (frame % 4 == 0 ? 0xff0000ffu : 0xffff0000u) :
             frame & 1 ? (depth_copy ? 0xffff0000u : 0xff00ff00u) : 0xff0000ffu;
         D3D11_MAPPED_SUBRESOURCE mapped = {};
         UINT bad = 0;
@@ -362,6 +373,7 @@ int wmain(int argc, wchar_t **argv)
             if (bad) goto cleanup;
         }
     }
+    if (srgb_mrt) puts("Second MRT attachment uses an sRGB view");
     puts(textured_mrt ? "PASS: D3D11 16 Draw + 16 DrawIndexed with texture sampling and two targets, 131072 exact pixels" :
         indexed_mrt ? "PASS: D3D11 32 indexed draws to two targets, 131072 exact pixels" :
         indexed ? "PASS: D3D11 32 indexed draws, 65536 exact pixels, no device removal" :
