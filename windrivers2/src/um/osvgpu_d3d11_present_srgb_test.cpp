@@ -132,7 +132,28 @@ static bool read_back(ID3D11DeviceContext *context, ID3D11Texture2D *buffer,
         abs(rgba[2] - test.expected[2]) <= 1 && rgba[3] == 255;
 }
 
-static bool run(HWND window, bool warp, bool bgra, const char *mode, const char *prefix, bool readback)
+// Let the launcher enable tracing after initialization and the first clear.
+static bool wait_for_trace(const char *gate)
+{
+    char ready[MAX_PATH];
+    int length = snprintf(ready, sizeof(ready), "%s.ready", gate);
+    if (length < 0 || static_cast<size_t>(length) >= sizeof(ready)) return false;
+    HANDLE file = CreateFileA(ready, GENERIC_WRITE, FILE_SHARE_READ, nullptr,
+        CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE) return false;
+    CloseHandle(file);
+    const ULONGLONG deadline = GetTickCount64() + 8000;
+    do {
+        if (GetFileAttributesA(gate) != INVALID_FILE_ATTRIBUTES) return true;
+        pump_messages();
+        Sleep(20);
+    } while (GetTickCount64() < deadline);
+    fprintf(stderr, "Timed out waiting for trace gate %s\n", gate);
+    return false;
+}
+
+static bool run(HWND window, bool warp, bool bgra, const char *mode, const char *prefix,
+    bool readback, const char *gate)
 {
     ComPtr<IDXGIFactory2> factory;
     CHECK(CreateDXGIFactory1(IID_PPV_ARGS(&factory)));
@@ -224,6 +245,7 @@ static bool run(HWND window, bool warp, bool bgra, const char *mode, const char 
     for (unsigned i = 0; i < sizeof(frames) / sizeof(frames[0]); ++i) {
         context->ClearRenderTargetView(rtv.Get(), frames[i].linear);
         if (readback) passed &= read_back(context.Get(), buffer.Get(), staging.Get(), frames[i], bgra);
+        if (i == 0 && gate && !wait_for_trace(gate)) return false;
         CHECK(chain->Present(1, 0));
         CHECK(device->GetDeviceRemovedReason());
         pump_messages();
@@ -257,11 +279,11 @@ static BOOL CALLBACK select_monitor(HMONITOR monitor, HDC, LPRECT, LPARAM data)
 int main(int argc, char **argv)
 {
     setvbuf(stdout, nullptr, _IONBF, 0);
-    if ((argc < 5 || argc > 7) || (strcmp(argv[1], "hardware") && strcmp(argv[1], "warp")) ||
+    if ((argc < 5 || argc > 8) || (strcmp(argv[1], "hardware") && strcmp(argv[1], "warp")) ||
         (strcmp(argv[2], "bgra8") && strcmp(argv[2], "rgba8")) ||
         (strcmp(argv[3], "hwnd") && strcmp(argv[3], "composition") && strcmp(argv[3], "hwnd-discard")) ||
-        (argc == 7 && strcmp(argv[6], "readback"))) {
-        fprintf(stderr, "Usage: %s <hardware|warp> <bgra8|rgba8> <hwnd|composition|hwnd-discard> <capture-prefix> [display-device [readback]]\n", argv[0]);
+        (argc >= 7 && strcmp(argv[6], "readback"))) {
+        fprintf(stderr, "Usage: %s <hardware|warp> <bgra8|rgba8> <hwnd|composition|hwnd-discard> <capture-prefix> [display-device [readback [trace-gate]]]\n", argv[0]);
         return 2;
     }
 
@@ -294,7 +316,7 @@ int main(int argc, char **argv)
     ShowWindow(window, SW_SHOWNOACTIVATE);
     pump_messages();
     const bool ok = run(window, !strcmp(argv[1], "warp"), !strcmp(argv[2], "bgra8"),
-        argv[3], argv[4], argc == 7);
+        argv[3], argv[4], argc >= 7, argc == 8 ? argv[7] : nullptr);
     DestroyWindow(window);
     return ok ? 0 : 1;
 }
