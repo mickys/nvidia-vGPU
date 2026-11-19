@@ -217,6 +217,77 @@ static void test_rotate_present_resources(void)
         assert(resources[i].allocation == 100 + (i + 1) % 3);
 }
 
+struct residency_fixture {
+    UINT calls;
+    HRESULT second_result;
+};
+
+static HRESULT APIENTRY query_residency_test(HANDLE handle, const D3DDDICB_QUERYRESIDENCY *query)
+{
+    struct residency_fixture *fixture = handle;
+    const D3DDDI_RESIDENCYSTATUS results[] = {
+        D3DDDI_RESIDENCYSTATUS_RESIDENTINGPUMEMORY,
+        D3DDDI_RESIDENCYSTATUS_RESIDENTINSHAREDMEMORY,
+        D3DDDI_RESIDENCYSTATUS_NOTRESIDENT,
+        D3DDDI_RESIDENCYSTATUS_RESIDENTINSHAREDMEMORY
+    };
+    UINT index = fixture->calls++;
+    assert(index < ARRAYSIZE(results));
+    assert(query->NumAllocations == 1 && query->HandleList[0] == 100 + index);
+    if (index == 1 && FAILED(fixture->second_result))
+        return fixture->second_result;
+    *query->pResidencyStatus = results[index];
+    return S_OK;
+}
+
+static void test_dxgi_residency(void)
+{
+    struct residency_fixture fixture = {0};
+    D3DDDI_DEVICECALLBACKS callbacks = {0};
+    callbacks.pfnQueryResidencyCb = query_residency_test;
+    osvgpu_umd_device device = {0};
+    device.magic = OSVGPU_UMD_DEVICE_HANDLE_MAGIC;
+    device.callbacks = &callbacks;
+    device.runtime_device.handle = &fixture;
+
+    osvgpu_umd_resource resources[4] = {0};
+    DXGI_DDI_HRESOURCE handles[ARRAYSIZE(resources)];
+    DXGI_DDI_RESIDENCY statuses[ARRAYSIZE(resources)] = {0};
+    for (UINT i = 0; i < ARRAYSIZE(resources); ++i) {
+        resources[i].magic = OSVGPU_UMD_RESOURCE_HANDLE_MAGIC;
+        resources[i].device = &device;
+        resources[i].allocated = TRUE;
+        resources[i].allocation = 100 + i;
+        handles[i] = (DXGI_DDI_HRESOURCE)(ULONG_PTR)&resources[i];
+    }
+
+    DXGI_DDI_ARG_QUERYRESOURCERESIDENCY args = {0};
+    args.hDevice = (DXGI_DDI_HDEVICE)(ULONG_PTR)&device;
+    args.pResources = handles;
+    args.pStatus = statuses;
+    args.Resources = 1;
+    assert(osvgpu_dxgi_residency(&args) == S_OK);
+    assert(fixture.calls == 1 && statuses[0] == DXGI_DDI_RESIDENCY_FULLY_RESIDENT);
+
+    fixture.calls = 0;
+    args.Resources = 2;
+    assert(osvgpu_dxgi_residency(&args) == MAKE_HRESULT(0, 0x876, 2166));
+    assert(fixture.calls == 2 && statuses[1] == DXGI_DDI_RESIDENCY_RESIDENT_IN_SHARED_MEMORY);
+
+    fixture.calls = 0;
+    args.Resources = ARRAYSIZE(resources);
+    assert(osvgpu_dxgi_residency(&args) == MAKE_HRESULT(0, 0x876, 2165));
+    assert(fixture.calls == ARRAYSIZE(resources));
+    assert(statuses[2] == DXGI_DDI_RESIDENCY_EVICTED_TO_DISK);
+    assert(statuses[3] == DXGI_DDI_RESIDENCY_RESIDENT_IN_SHARED_MEMORY);
+
+    fixture.calls = 0;
+    fixture.second_result = E_ACCESSDENIED;
+    statuses[1] = 0;
+    assert(osvgpu_dxgi_residency(&args) == E_ACCESSDENIED);
+    assert(fixture.calls == 2 && statuses[1] == 0);
+}
+
 static BOOL fail_present_allocation;
 static HRESULT present_allocation_error;
 static void APIENTRY present_error_test(D3D10DDI_HRTCORELAYER core, HRESULT error)
@@ -740,6 +811,7 @@ int main(void)
     test_umd_hazards();
     test_texture_updates();
     test_rotate_present_resources();
+    test_dxgi_residency();
     test_event_query();
     test_present_resource();test_buffer_srv();test_index_binding();
     osvgpu_umd_device device={0};D3D10DDI_HDEVICE h={&device};

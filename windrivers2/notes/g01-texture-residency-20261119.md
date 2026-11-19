@@ -9,8 +9,11 @@ The adjacent UMD SHA-256 was
 The earlier same-binary presentation A/B returned public `S_OK` and status 2
 for the app texture query, then failed the next Map and Present with
 `DXGI_ERROR_DEVICE_REMOVED` and reason `DXGI_ERROR_DRIVER_INTERNAL_ERROR`.
-The no-query and back-buffer-query hardware cases did not remove the device,
-and WARP did not remove it.
+The no-query hardware control submitted both frames. An earlier same-binary
+hardware test also reproduced device removal after querying the swap-chain
+back buffer (evidence commit `b825952`). The app-texture A/B stopped after
+the first hardware removal and reused that back-buffer result. WARP
+submitted both frames with either resource or with the query omitted.
 
 The device-only probe uses the same explicit hardware adapter and requests
 feature level 10.1 through D3D11. A clear, copy, and staging Map returned the
@@ -75,3 +78,9 @@ console on the explicit OSVGPU adapter. The failure was reproduced on .336
 with exit 2. A passing run requires a healthy device immediately after the
 query, followed by a successful second Map with a green pixel. The probe
 exits at the first removal and does not issue another query.
+
+The CPU-only UMD harness (`make test-umd`) also checks the translation of
+fully resident, shared-memory, and evicted callback statuses, including
+aggregate precedence and propagation of a callback failure. It exercises
+the DDI implementation with a mocked runtime callback. The native probe
+remains the check for device removal across the Windows runtime boundary.
