@@ -2,7 +2,7 @@ CC ?= gcc
 CFLAGS ?= -std=c11 -Wall -Wextra -Werror -Iinclude
 BUILD := build
 
-.PHONY: test win wddm-check wddm wddm-package wgl-extension-package wddm-status wddm-umd-probe clean FORCE
+.PHONY: test win wddm-check wddm wddm-package wgl-extension-package verify-package-certs wddm-status wddm-umd-probe clean FORCE
 
 FORCE:
 
@@ -165,9 +165,14 @@ $(BUILD)/osvgpu-test-leaf.cer: $(OSVGPU_CERT)
 	$(OPENSSL) x509 -in $< -outform DER -out $@
 $(BUILD)/osvgpu-test-ca.cer: $(OSVGPU_CA_CERT)
 	$(OPENSSL) x509 -in $< -outform DER -out $@
-wddm-package: $(WDDM_OUTPUTS) $(BUILD)/osvgpu-wddm-umd.dll $(BUILD)/osvgpu-install-wddm.exe $(BUILD)/osvgpu-wddm-status.exe $(BUILD)/osvgpu-copy-escape.exe $(BUILD)/osvgpu-graphics-clear-test.exe $(BUILD)/osvgpu-d3d10-clear-test.exe $(BUILD)/osvgpu-d3d10-present-test.exe $(OSVGPU_CERT_DER) $(OSVGPU_CA_DER) src/kmd/osvgpu-wddm.inf tools/stage_shader_compiler.py tools/check_umd_exports.py
+
+verify-package-certs: $(OSVGPU_CERT_DER) $(OSVGPU_CA_DER)
+	test -f "$(OSVGPU_KEY)"
+	$(OPENSSL) x509 -in "$(OSVGPU_CERT)" -outform DER | cmp - "$(OSVGPU_CERT_DER)"
+	$(OPENSSL) x509 -in "$(OSVGPU_CA_CERT)" -outform DER | cmp - "$(OSVGPU_CA_DER)"
+
+wddm-package: $(WDDM_OUTPUTS) $(BUILD)/osvgpu-wddm-umd.dll $(BUILD)/osvgpu-install-wddm.exe $(BUILD)/osvgpu-wddm-status.exe $(BUILD)/osvgpu-copy-escape.exe $(BUILD)/osvgpu-graphics-clear-test.exe $(BUILD)/osvgpu-d3d10-clear-test.exe $(BUILD)/osvgpu-d3d10-present-test.exe verify-package-certs src/kmd/osvgpu-wddm.inf tools/stage_shader_compiler.py tools/check_umd_exports.py
 	python3 tools/check_umd_exports.py $(BUILD)/osvgpu-wddm-umd.dll
-	test -f "$(OSVGPU_CERT)" -a -f "$(OSVGPU_CERT_DER)" -a -f "$(OSVGPU_CA_CERT)" -a -f "$(OSVGPU_CA_DER)" -a -f "$(OSVGPU_KEY)"
 	test -x "$(OSVGPU_CATGEN)"
 	mkdir -p "$(OSVGPU_PACKAGE_DIR)"
 	cp src/kmd/osvgpu-wddm.inf "$(OSVGPU_PACKAGE_DIR)/osvgpu-wddm.inf"
@@ -354,8 +359,7 @@ $(BUILD)/osvgpu-wgl-test.exe: src/um/osvgpu_wgl_test.c
 # Keep WGL files and registration in a separate extension package.
 OSVGPU_WGL_PACKAGE_DIR ?= out/osvgpu-wgl
 
-wgl-extension-package: $(BUILD)/osvgpu-gl-icd.dll $(OSVGPU_CERT_DER) $(OSVGPU_CA_DER) src/kmd/osvgpu-wgl.inf
-	test -f "$(OSVGPU_CERT)" -a -f "$(OSVGPU_CERT_DER)" -a -f "$(OSVGPU_CA_CERT)" -a -f "$(OSVGPU_CA_DER)" -a -f "$(OSVGPU_KEY)"
+wgl-extension-package: $(BUILD)/osvgpu-gl-icd.dll verify-package-certs src/kmd/osvgpu-wgl.inf
 	test -x "$(OSVGPU_CATGEN)"
 	mkdir -p "$(OSVGPU_WGL_PACKAGE_DIR)"
 	cp src/kmd/osvgpu-wgl.inf "$(OSVGPU_WGL_PACKAGE_DIR)/osvgpu-wgl.inf"
