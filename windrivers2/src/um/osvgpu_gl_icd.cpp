@@ -6,6 +6,7 @@
 #include <cmath>
 #include <new>
 #include <string.h>
+#include <type_traits>
 #include "osvgpu_gl_icd_abi.h"
 
 // Experimental amd64 ICD for color clear, immediate-mode triangles and swap.
@@ -306,7 +307,8 @@ const GLubyte *APIENTRY get_string(GLenum name)
     }
 }
 
-void APIENTRY get_integer(GLenum name, GLint *values)
+template<typename Scalar>
+void APIENTRY get_state(GLenum name, Scalar *values)
 {
     if (current->drawing) {
         set_error(GL_INVALID_OPERATION);
@@ -326,6 +328,18 @@ void APIENTRY get_integer(GLenum name, GLint *values)
     case GL_MAX_VIEWPORT_DIMS:
         values[0] = values[1] = max_viewport;
         break;
+    case GL_MODELVIEW_MATRIX:
+    case GL_PROJECTION_MATRIX: {
+        if constexpr (std::is_floating_point_v<Scalar>) {
+            const Matrix &matrix = name == GL_MODELVIEW_MATRIX ?
+                current->modelview.top : current->projection.top;
+            for (unsigned i = 0; i < 16; ++i)
+                values[i] = matrix.values[i];
+        } else {
+            set_error(GL_INVALID_ENUM);
+        }
+        break;
+    }
     case GL_MATRIX_MODE:
         values[0] = current->matrix_mode;
         break;
@@ -800,7 +814,9 @@ const osvgpu_gl_dispatch &dispatch()
         entries.slots[OSVGPU_GL_FLUSH] = reinterpret_cast<PROC>(flush);
         entries.slots[OSVGPU_GL_READ_PIXELS] = reinterpret_cast<PROC>(read_pixels);
         entries.slots[OSVGPU_GL_GET_ERROR] = reinterpret_cast<PROC>(get_error);
-        entries.slots[OSVGPU_GL_GET_INTEGERV] = reinterpret_cast<PROC>(get_integer);
+        entries.slots[OSVGPU_GL_GET_DOUBLEV] = reinterpret_cast<PROC>(get_state<GLdouble>);
+        entries.slots[OSVGPU_GL_GET_FLOATV] = reinterpret_cast<PROC>(get_state<GLfloat>);
+        entries.slots[OSVGPU_GL_GET_INTEGERV] = reinterpret_cast<PROC>(get_state<GLint>);
         entries.slots[OSVGPU_GL_GET_STRING] = reinterpret_cast<PROC>(get_string);
         entries.slots[OSVGPU_GL_FRUSTUM] = reinterpret_cast<PROC>(frustum);
         entries.slots[OSVGPU_GL_LOAD_IDENTITY] = reinterpret_cast<PROC>(load_identity);

@@ -233,6 +233,24 @@ static BOOL check_matrices(BOOL double_parameters)
         glMultMatrixf(shift);
         glTranslatef(0.25f, 0.25f, 0);
     }
+    const GLfloat expected_modelview[16] = {
+        2, 0, 0, 0, 0, 2, 0, 0, 0, 0, 1, 0, 1, 1, 0, 1
+    };
+    const GLdouble expected_projection[16] = {
+        1, 0, 0, 0, 0, 1, 0, 0, 0, 0, -1, 0, -1, -1, 0, 1
+    };
+    GLfloat modelview_matrix[16] = {0};
+    GLdouble projection_matrix[16] = {0};
+    glGetFloatv(GL_MODELVIEW_MATRIX, modelview_matrix);
+    glGetDoublev(GL_PROJECTION_MATRIX, projection_matrix);
+    BOOL matrices_match = TRUE;
+    for (unsigned i = 0; i < 16; ++i) {
+        if (modelview_matrix[i] != expected_modelview[i] ||
+            projection_matrix[i] != expected_projection[i])
+            matrices_match = FALSE;
+    }
+    if (!matrices_match)
+        fputs("Matrix state query did not match the active transforms\n", stderr);
     glBegin(GL_TRIANGLES);
     glColor3ub(0, 255, 0);
     glVertex2f(-0.5f, -0.5f);
@@ -246,7 +264,7 @@ static BOOL check_matrices(BOOL double_parameters)
     GLint modelview = 0, projection = 0;
     glGetIntegerv(GL_MODELVIEW_STACK_DEPTH, &modelview);
     glGetIntegerv(GL_PROJECTION_STACK_DEPTH, &projection);
-    return modelview == 1 && projection == 1 && check_triangle(green);
+    return matrices_match && modelview == 1 && projection == 1 && check_triangle(green);
 }
 
 static BOOL check_perspective(BOOL double_parameters)
