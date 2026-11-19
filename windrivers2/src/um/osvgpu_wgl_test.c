@@ -193,25 +193,37 @@ static BOOL check_color_state(void)
     return TRUE;
 }
 
-static BOOL check_rgb_pack(void)
+static BOOL check_pixel_pack(void)
 {
-    const GLubyte expected[][8] = {
-        {255, 0, 255, 0x5a, 255, 0, 255, 0x5a},
-        {255, 0, 255, 255, 0, 255, 0x5a, 0x5a},
+    static const struct {
+        GLint alignment;
+        GLenum format;
+        unsigned components;
+        unsigned second_row;
+    } cases[] = {
+        {1, GL_RGB, 3, 3},
+        {2, GL_RGB, 3, 4},
+        {4, GL_RGB, 3, 4},
+        {8, GL_RGB, 3, 8},
+        {8, GL_RGBA, 4, 8},
     };
-    const GLint alignments[] = {4, 1};
+    const GLubyte magenta[] = {255, 0, 255, 255};
     glClearColor(1, 0, 1, 1);
     glClear(GL_COLOR_BUFFER_BIT);
-    for (unsigned i = 0; i < ARRAYSIZE(alignments); ++i) {
-        GLubyte rgb[8];
+    for (unsigned i = 0; i < ARRAYSIZE(cases); ++i) {
+        GLubyte actual[16], expected[16];
         GLint alignment = 0;
-        memset(rgb, 0x5a, sizeof(rgb));
-        glPixelStorei(GL_PACK_ALIGNMENT, alignments[i]);
+        memset(actual, 0x5a, sizeof(actual));
+        memset(expected, 0x5a, sizeof(expected));
+        memcpy(expected, magenta, cases[i].components);
+        memcpy(expected + cases[i].second_row, magenta, cases[i].components);
+        glPixelStorei(GL_PACK_ALIGNMENT, cases[i].alignment);
         glGetIntegerv(GL_PACK_ALIGNMENT, &alignment);
-        glReadPixels(0, 0, 1, 2, GL_RGB, GL_UNSIGNED_BYTE, rgb);
-        if (glGetError() != GL_NO_ERROR || alignment != alignments[i] ||
-            memcmp(rgb, expected[i], sizeof(rgb))) {
-            fputs("RGB pixel pack check failed\n", stderr);
+        glReadPixels(0, 0, 1, 2, cases[i].format, GL_UNSIGNED_BYTE, actual);
+        if (glGetError() != GL_NO_ERROR || alignment != cases[i].alignment ||
+            memcmp(actual, expected, sizeof(actual))) {
+            fprintf(stderr, "Pixel pack check failed for format %#x, alignment %d\n",
+                    cases[i].format, cases[i].alignment);
             glPixelStorei(GL_PACK_ALIGNMENT, 4);
             return FALSE;
         }
@@ -221,11 +233,10 @@ static BOOL check_rgb_pack(void)
     glPixelStorei(GL_PACK_SKIP_ROWS, 1);
     glPixelStorei(GL_PACK_SKIP_PIXELS, 1);
     GLubyte offset_pixels[32], expected_offset[32];
-    const GLubyte magenta[] = {255, 0, 255};
     memset(offset_pixels, 0x5a, sizeof(offset_pixels));
     memset(expected_offset, 0x5a, sizeof(expected_offset));
-    memcpy(expected_offset + 15, magenta, sizeof(magenta));
-    memcpy(expected_offset + 27, magenta, sizeof(magenta));
+    memcpy(expected_offset + 15, magenta, 3);
+    memcpy(expected_offset + 27, magenta, 3);
     glReadPixels(0, 0, 1, 2, GL_RGB, GL_UNSIGNED_BYTE, offset_pixels);
     glPixelStorei(GL_PACK_ROW_LENGTH, 0);
     glPixelStorei(GL_PACK_SKIP_ROWS, 0);
@@ -601,7 +612,7 @@ int main(int argc, char **argv)
         printf("ICD=%ls\n", path);
     }
     if ((generic || check_initial_zero_size(wnd)) &&
-        check_pixels(generic) && check_rgb_pack() &&
+        check_pixels(generic) && check_pixel_pack() &&
         (generic || (check_initial_state() && check_color_state() && check_clear_during_primitive() &&
                      check_viewport() && check_resize(wnd) &&
                      check_matrices(FALSE) && check_matrices(TRUE) &&
