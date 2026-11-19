@@ -159,8 +159,10 @@ struct Context {
         if (FAILED(hr))
             return static_cast<DWORD>(hr);
         hr = device->CreateRenderTargetView(target, nullptr, &view);
-        if (FAILED(hr))
+        if (FAILED(hr)) {
+            release_buffers();
             return static_cast<DWORD>(hr);
+        }
         D3D11_TEXTURE2D_DESC desc = {};
         target->GetDesc(&desc);
         desc.Usage = D3D11_USAGE_STAGING;
@@ -168,7 +170,11 @@ struct Context {
         desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
         desc.MiscFlags = 0;
         hr = device->CreateTexture2D(&desc, nullptr, &readback);
-        return FAILED(hr) ? static_cast<DWORD>(hr) : ERROR_SUCCESS;
+        if (FAILED(hr)) {
+            release_buffers();
+            return static_cast<DWORD>(hr);
+        }
+        return ERROR_SUCCESS;
     }
 
     DWORD resize_buffers()
@@ -178,8 +184,8 @@ struct Context {
             client.right <= 0 || client.bottom <= 0)
             return ERROR_INVALID_WINDOW_HANDLE;
         const UINT new_width = client.right, new_height = client.bottom;
-        if (new_width == width && new_height == height && readback)
-            return ERROR_SUCCESS;
+        if (new_width == width && new_height == height)
+            return readback ? ERROR_SUCCESS : acquire_buffers();
         if (!viewport_set) {
             viewport_set = true;
             viewport_width = width;
@@ -191,10 +197,7 @@ struct Context {
             return static_cast<DWORD>(hr);
         width = new_width;
         height = new_height;
-        const DWORD status = acquire_buffers();
-        if (status != ERROR_SUCCESS)
-            release_buffers();
-        return status;
+        return acquire_buffers();
     }
 
     bool initialize_draw()
