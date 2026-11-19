@@ -352,11 +352,12 @@ static BOOL check_perspective(BOOL double_parameters)
     return check_triangle(red);
 }
 
-static BOOL check_quad(GLenum primitive)
+static BOOL check_quad(GLenum primitive, BOOL generic)
 {
     const GLubyte orange[] = {255, 128, 0, 255};
     const GLubyte black[] = {0, 0, 0, 255};
     GLubyte pixels[height][width][4];
+    const unsigned compare_bytes = generic ? 3 : 4;
 
     glClearColor(0, 0, 0, 1);
     glClear(GL_COLOR_BUFFER_BIT);
@@ -382,7 +383,7 @@ static BOOL check_quad(GLenum primitive)
         for (unsigned x = 0; x < width; ++x) {
             const BOOL covered = x >= width / 4 && x < 3 * width / 4 &&
                                  y >= height / 4 && y < 3 * height / 4;
-            if (memcmp(pixels[y][x], covered ? orange : black, 4)) {
+            if (memcmp(pixels[y][x], covered ? orange : black, compare_bytes)) {
                 fprintf(stderr, "Primitive %#x readback mismatch at (%u,%u)\n",
                         primitive, x, y);
                 return FALSE;
@@ -532,9 +533,10 @@ int main(int argc, char **argv)
         (generic || (check_initial_state() && check_color_state() && check_clear_during_primitive() &&
                      check_viewport() && check_resize(wnd) &&
                      check_matrices(FALSE) && check_matrices(TRUE) &&
-                     check_perspective(FALSE) && check_perspective(TRUE) &&
-                     check_quad(GL_QUADS) && check_quad(GL_QUAD_STRIP) && check_quad(GL_POLYGON) &&
-                     check_draw_and_swap(wnd, dc, frames))))
+                     check_perspective(FALSE) && check_perspective(TRUE))) &&
+        check_quad(GL_QUADS, generic) && check_quad(GL_QUAD_STRIP, generic) &&
+        check_quad(GL_POLYGON, generic) &&
+        (generic || check_draw_and_swap(wnd, dc, frames)))
         result = 0;
 done:
     if (result)
