@@ -40,6 +40,22 @@ struct Vertex {
     GLfloat color[4];
 };
 
+bool owns_monitor(IDXGIAdapter1 *adapter, HMONITOR monitor)
+{
+    if (!monitor)
+        return false;
+    IDXGIOutput *output = nullptr;
+    for (UINT i = 0; adapter->EnumOutputs(i, &output) == S_OK; ++i) {
+        DXGI_OUTPUT_DESC desc = {};
+        const bool matches = SUCCEEDED(output->GetDesc(&desc)) &&
+            desc.AttachedToDesktop && desc.Monitor == monitor;
+        output->Release();
+        if (matches)
+            return true;
+    }
+    return false;
+}
+
 struct Context {
     HDC dc;
     osvgpu_gl_context_handle handle = 0;
@@ -109,29 +125,41 @@ struct Context {
                                         reinterpret_cast<void **>(&factory));
         if (FAILED(hr))
             return static_cast<DWORD>(hr);
-        hr = DXGI_ERROR_NOT_FOUND;
-        IDXGIAdapter1 *adapter = nullptr;
+        const HWND window = WindowFromDC(dc);
+        RECT client = {};
+        if (!GetClientRect(window, &client) || client.right <= 0 || client.bottom <= 0)
+            return ERROR_INVALID_WINDOW_HANDLE;
+        const HMONITOR monitor = MonitorFromWindow(window, MONITOR_DEFAULTTONULL);
+        IDXGIAdapter1 *adapter = nullptr, *selected = nullptr;
         for (UINT i = 0; factory->EnumAdapters1(i, &adapter) == S_OK; ++i) {
             DXGI_ADAPTER_DESC1 desc = {};
             if (SUCCEEDED(adapter->GetDesc1(&desc)) && desc.VendorId == 0x10de &&
                 desc.DeviceId == 0x26b1 && desc.SubSysId == 0x170e10de &&
                 !(desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) &&
                 wcsstr(desc.Description, L"Open Source vGPU")) {
-                const D3D_FEATURE_LEVEL level = D3D_FEATURE_LEVEL_10_0;
-                hr = D3D11CreateDevice(adapter, D3D_DRIVER_TYPE_UNKNOWN, nullptr,
-                    D3D11_CREATE_DEVICE_BGRA_SUPPORT, &level, 1, D3D11_SDK_VERSION,
-                    &device, nullptr, &immediate);
-                adapter->Release();
-                break;
+                if (owns_monitor(adapter, monitor)) {
+                    if (selected)
+                        selected->Release();
+                    selected = adapter;
+                    break;
+                }
+                if (!selected) {
+                    selected = adapter;
+                    continue;
+                }
             }
             adapter->Release();
         }
+        // Retain rendering on the first OSVGPU for windows on another adapter.
+        if (!selected)
+            return static_cast<DWORD>(DXGI_ERROR_NOT_FOUND);
+        const D3D_FEATURE_LEVEL level = D3D_FEATURE_LEVEL_10_0;
+        hr = D3D11CreateDevice(selected, D3D_DRIVER_TYPE_UNKNOWN, nullptr,
+            D3D11_CREATE_DEVICE_BGRA_SUPPORT, &level, 1, D3D11_SDK_VERSION,
+            &device, nullptr, &immediate);
+        selected->Release();
         if (FAILED(hr))
             return static_cast<DWORD>(hr);
-        RECT client = {};
-        if (!GetClientRect(WindowFromDC(dc), &client) ||
-            client.right <= 0 || client.bottom <= 0)
-            return ERROR_INVALID_WINDOW_HANDLE;
         width = client.right;
         height = client.bottom;
 
@@ -143,7 +171,7 @@ struct Context {
         swap_desc.SampleDesc.Count = 1;
         swap_desc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
         swap_desc.BufferCount = 1;
-        swap_desc.OutputWindow = WindowFromDC(dc);
+        swap_desc.OutputWindow = window;
         swap_desc.Windowed = TRUE;
         swap_desc.SwapEffect = DXGI_SWAP_EFFECT_DISCARD;
         hr = factory->CreateSwapChain(device, &swap_desc, &swap);
