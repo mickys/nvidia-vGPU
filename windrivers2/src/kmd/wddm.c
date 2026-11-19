@@ -80,6 +80,23 @@ typedef struct osvgpu_wddm_submit_packet {
 
 typedef struct osvgpu_wddm_allocation osvgpu_wddm_allocation;
 
+/* Versioned REG_BINARY layout for WddmAsyncTerminalTimeoutTrace. */
+typedef struct {
+    ULONG version;
+    ULONG timeout_count;
+    ULONGLONG interrupt_time_100ns;
+    ULONGLONG pending_fence;
+    ULONGLONG completed_fence;
+    ULONG poll_count;
+    ULONG semaphore;
+    ULONG gpget;
+    ULONG expected_gpget;
+    ULONG queue_depth;
+    ULONG queue_high_water;
+    ULONG submit_active;
+    ULONG last_submit_status;
+} osvgpu_wddm_timeout_snapshot;
+
 typedef struct osvgpu_wddm_adapter {
     PDEVICE_OBJECT physical_device;
     DXGKRNL_INTERFACE dxgk;
@@ -150,6 +167,9 @@ typedef struct osvgpu_wddm_adapter {
     volatile LONG graphics_dpc_notify_count;
     PEX_TIMER graphics_completion_timer;
     PIO_WORKITEM graphics_snapshot_work_item;
+    PIO_WORKITEM graphics_timeout_work_item;
+    volatile LONG graphics_timeout_work_pending;
+    osvgpu_wddm_timeout_snapshot graphics_timeout_snapshot;
     PVOID graphics_userd_page;
     PVOID graphics_gpfifo_page;
     osvgpu_wddm_allocation *texture_backing;
@@ -581,7 +601,52 @@ static VOID osvgpu_wddm_queue_graphics_snapshot(
                         DelayedWorkQueue, adapter);
 }
 
-static VOID osvgpu_wddm_wait_graphics_snapshot_worker(
+static VOID osvgpu_wddm_graphics_timeout_worker(
+    PDEVICE_OBJECT device_object, PVOID context)
+{
+    osvgpu_wddm_adapter *adapter = context;
+
+    UNREFERENCED_PARAMETER(device_object);
+    osvgpu_wddm_record_binary(L"WddmAsyncTerminalTimeoutTrace",
+        &adapter->graphics_timeout_snapshot,
+        sizeof(adapter->graphics_timeout_snapshot));
+    /* Final adapter access. Stop and remove wait for the pending write. */
+    InterlockedExchange(&adapter->graphics_timeout_work_pending, 0);
+}
+
+/* Called under graphics_submit_lock. There is one terminal poll per
+ * timer lifetime: timeout leaves the head active and does not rearm.
+ * Stop drains this write before the adapter can start again. */
+static VOID osvgpu_wddm_queue_graphics_timeout_snapshot(
+    osvgpu_wddm_adapter *adapter, ULONG polls, ULONG semaphore,
+    ULONG gpget, ULONG expected_gpget, ULONG timeout_count)
+{
+    ULONGLONG qpc_time;
+
+    adapter->graphics_timeout_snapshot = (osvgpu_wddm_timeout_snapshot) {
+        .version = 1,
+        .timeout_count = timeout_count,
+        .interrupt_time_100ns = KeQueryInterruptTimePrecise(&qpc_time),
+        .pending_fence = (ULONGLONG)adapter->graphics_pending_fence_id,
+        .completed_fence = (ULONGLONG)adapter->graphics_completed_fence_id,
+        .poll_count = polls,
+        .semaphore = semaphore,
+        .gpget = gpget,
+        .expected_gpget = expected_gpget,
+        .queue_depth = adapter->graphics_queue_count,
+        .queue_high_water = adapter->graphics_queue_high_water,
+        .submit_active = (ULONG)adapter->graphics_submit_active,
+        .last_submit_status = (ULONG)adapter->graphics_last_submit_status,
+    };
+    /* Give the terminal write its own work item and registry value so
+     * the periodic observer can neither coalesce it nor overwrite it. */
+    InterlockedExchange(&adapter->graphics_timeout_work_pending, 1);
+    IoQueueWorkItem(adapter->graphics_timeout_work_item,
+                    osvgpu_wddm_graphics_timeout_worker,
+                    DelayedWorkQueue, adapter);
+}
+
+static VOID osvgpu_wddm_wait_graphics_snapshot_workers(
     osvgpu_wddm_adapter *adapter)
 {
     LARGE_INTEGER delay;
@@ -590,7 +655,9 @@ static VOID osvgpu_wddm_wait_graphics_snapshot_worker(
         return;
     delay.QuadPart = -10000;
     while (InterlockedCompareExchange(
-               &adapter->graphics_snapshot_work_queued, 0, 0) != 0)
+               &adapter->graphics_snapshot_work_queued, 0, 0) != 0 ||
+           InterlockedCompareExchange(
+               &adapter->graphics_timeout_work_pending, 0, 0) != 0)
         (void)KeDelayExecutionThread(KernelMode, FALSE, &delay);
 }
 
@@ -2490,7 +2557,11 @@ static NTSTATUS NTAPI osvgpu_wddm_add_device(
     ExInitializeFastMutex(&adapter->rpc_mutex);
     ExInitializeFastMutex(&adapter->escape_mutex);
     adapter->graphics_snapshot_work_item = IoAllocateWorkItem(physical_device);
-    if (adapter->graphics_snapshot_work_item == NULL) {
+    if (adapter->graphics_snapshot_work_item != NULL)
+        adapter->graphics_timeout_work_item = IoAllocateWorkItem(physical_device);
+    if (adapter->graphics_timeout_work_item == NULL) {
+        if (adapter->graphics_snapshot_work_item != NULL)
+            IoFreeWorkItem(adapter->graphics_snapshot_work_item);
         ExFreePoolWithTag(adapter, OSVGPU_WDDM_TAG);
         osvgpu_wddm_record_qword(L"AddDeviceStatusTrace",
                                  STATUS_INSUFFICIENT_RESOURCES);
@@ -2751,7 +2822,7 @@ static NTSTATUS NTAPI osvgpu_wddm_stop_device(PVOID miniport_context)
     osvgpu_wddm_stop_vsync(adapter);
     osvgpu_wddm_stop_graphics_completion(adapter);
     KeFlushQueuedDpcs();
-    osvgpu_wddm_wait_graphics_snapshot_worker(adapter);
+    osvgpu_wddm_wait_graphics_snapshot_workers(adapter);
     osvgpu_wddm_unmap_bar(adapter);
     /* Host-visible pages require a separate host retirement guarantee. */
     osvgpu_wddm_free_unpublished(adapter);
@@ -2771,13 +2842,14 @@ static NTSTATUS NTAPI osvgpu_wddm_remove_device(PVOID miniport_context)
     osvgpu_wddm_stop_vsync(adapter);
     osvgpu_wddm_stop_graphics_completion(adapter);
     KeFlushQueuedDpcs();
-    osvgpu_wddm_wait_graphics_snapshot_worker(adapter);
+    osvgpu_wddm_wait_graphics_snapshot_workers(adapter);
     osvgpu_wddm_unmap_bar(adapter);
     /* Host-visible pages require a separate host retirement guarantee. */
     osvgpu_wddm_free_unpublished(adapter);
     RtlZeroMemory(&adapter->dxgk, sizeof(adapter->dxgk));
     if (adapter->graphics_snapshot_work_item != NULL)
         IoFreeWorkItem(adapter->graphics_snapshot_work_item);
+    IoFreeWorkItem(adapter->graphics_timeout_work_item);
     ExFreePoolWithTag(adapter, OSVGPU_WDDM_TAG);
     osvgpu_wddm_record_qword(L"RemoveDeviceStatusTrace", STATUS_SUCCESS);
     return STATUS_SUCCESS;
@@ -6929,11 +7001,14 @@ static VOID osvgpu_wddm_graphics_completion_timer(PEX_TIMER timer, PVOID context
 
     polls = (ULONG)InterlockedIncrement(&adapter->graphics_submit_poll_count);
     if (polls >= 5000) {
-        InterlockedIncrement(&adapter->graphics_completion_timeout_count);
+        ULONG timeout_count = (ULONG)InterlockedIncrement(
+            &adapter->graphics_completion_timeout_count);
         /* Preserve the active packet/backing on timeout for TDR; do not
          * reuse the mapped push page while the GPU may still reference it. */
+        osvgpu_wddm_queue_graphics_timeout_snapshot(adapter, polls, semaphore,
+                                                   gp_get, expected_gpget,
+                                                   timeout_count);
         KeReleaseSpinLock(&adapter->graphics_submit_lock, old_irql);
-        osvgpu_wddm_queue_graphics_snapshot(adapter);
         return;
     }
     (void)ExSetTimer(timer, -10000, 0, NULL);
