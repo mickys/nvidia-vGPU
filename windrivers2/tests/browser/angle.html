@@ -12,7 +12,8 @@ canvas { display: block; }
 <script type="module">
 const canvas = document.querySelector("canvas");
 const output = document.querySelector("#result");
-const result = { status: "running", userAgent: navigator.userAgent, checks: [] };
+const webgl1 = new URLSearchParams(location.search).get("webgl") === "1";
+const result = { status: "running", userAgent: navigator.userAgent, requestedWebGL: webgl1 ? 1 : 2, checks: [] };
 const report = () => {
   output.textContent = JSON.stringify(result, null, 2);
   document.title = "vGPU ANGLE — " + result.status;
@@ -25,8 +26,8 @@ const fail = error => {
 
 canvas.addEventListener("webglcontextlost", () => fail("WebGL context lost"));
 try {
-  const gl = canvas.getContext("webgl2", { antialias: false, alpha: false });
-  if (!gl) throw new Error("WebGL 2 context creation failed");
+  const gl = canvas.getContext(webgl1 ? "webgl" : "webgl2", { antialias: false, alpha: false });
+  if (!gl) throw new Error("WebGL " + result.requestedWebGL + " context creation failed");
 
   const debug = gl.getExtension("WEBGL_debug_renderer_info");
   result.rendererInfoAvailable = debug !== null;
@@ -46,19 +47,30 @@ try {
   }
 
   const program = gl.createProgram();
-  gl.attachShader(program, shader(gl.VERTEX_SHADER, `#version 300 es
+  gl.attachShader(program, shader(gl.VERTEX_SHADER, webgl1 ? `
+    attribute vec2 position;
+    varying vec2 uv;
+    void main() {
+      uv = position + 0.5;
+      gl_Position = vec4(position, 0.0, 1.0);
+    }` : `#version 300 es
     layout(location = 0) in vec2 position;
     out vec2 uv;
     void main() {
       uv = position + 0.5;
       gl_Position = vec4(position, 0.0, 1.0);
     }`));
-  gl.attachShader(program, shader(gl.FRAGMENT_SHADER, `#version 300 es
+  gl.attachShader(program, shader(gl.FRAGMENT_SHADER, webgl1 ? `
+    precision mediump float;
+    uniform sampler2D tex;
+    varying vec2 uv;
+    void main() { gl_FragColor = texture2D(tex, uv); }` : `#version 300 es
     precision highp float;
     uniform sampler2D tex;
     in vec2 uv;
     out vec4 color;
     void main() { color = texture(tex, uv); }`));
+  gl.bindAttribLocation(program, 0, "position");
   gl.linkProgram(program);
   if (!gl.getProgramParameter(program, gl.LINK_STATUS)) {
     throw new Error(gl.getProgramInfoLog(program));
@@ -77,7 +89,7 @@ try {
   gl.bindTexture(gl.TEXTURE_2D, gl.createTexture());
   gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
   gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
-  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, 2, 2, 0, gl.RGBA, gl.UNSIGNED_BYTE,
+  gl.texImage2D(gl.TEXTURE_2D, 0, webgl1 ? gl.RGBA : gl.RGBA8, 2, 2, 0, gl.RGBA, gl.UNSIGNED_BYTE,
     new Uint8Array([255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 0, 255]));
   gl.uniform1i(gl.getUniformLocation(program, "tex"), 0);
   gl.disable(gl.DITHER);

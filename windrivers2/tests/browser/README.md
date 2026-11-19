@@ -15,6 +15,11 @@ renderer or the masked `WebKit WebGL` string does not identify the
 adapter. Use the browser graphics report and process engine evidence
 to establish hardware acceleration.
 
+Open `angle.html?webgl=1` for an explicit WebGL 1 run with the same indexed
+geometry, texture and pixel checks. Use it to distinguish a WebGL 2 feature
+gate from a failure in the rendering path. The default URL requests
+WebGL 2, and each report records the requested and actual WebGL versions.
+
 ## Confirm the target and record the baseline
 
 Run from the Linux checkout. Confirm that the active and persistent disk paths are the expected assigned Windows image and that the active display device references the expected slice. Retain these records with the baseline evidence.
