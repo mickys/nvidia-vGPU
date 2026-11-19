@@ -253,6 +253,17 @@ static void test_color_attachments(void)
     targets[1].gpu_va=targets[0].gpu_va+4096;
     assert(osvgpu_encode_c997_color_attachments(targets,masks,2,push,38,&words)==OSVGPU_DRAW_INVALID);
     assert(!words && push[37]==0x82);
+
+    const uint32_t tiled=OSVGPU_UMD_RESOURCE_TILED_MIPS |
+        (1u<<OSVGPU_UMD_RESOURCE_MIP_SHIFT);
+    targets[0].format=OSVGPU_DXGI_FORMAT_RGB10A2_UNORM;
+    targets[1]=(struct osvgpu_draw_allocation){
+        0x200000,16384,tiled,64,32,512,OSVGPU_DXGI_FORMAT_RGBA16_FLOAT,
+    };
+    assert(!osvgpu_encode_c997_color_attachments(targets,masks,2,push,38,&words));
+    assert(words==38);
+    assert(push[10]==256 && push[13]==0xd1 && push[14]==0x1000);
+    assert(push[25]==64 && push[28]==0xca && push[29]==0 && push[32]==4096);
 }
 
 static void test_mrt_draw(void)
