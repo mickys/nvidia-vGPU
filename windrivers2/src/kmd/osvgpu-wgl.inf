@@ -18,9 +18,9 @@ OsVgpuWgl.Files=13
 osvgpu-gl-icd.dll=1
 
 [Manufacturer]
-%ProviderName%=OsVgpuWglModels,NTamd64
+%ProviderName%=OsVgpuWglModels,NTamd64.10.0...22000
 
-[OsVgpuWglModels.NTamd64]
+[OsVgpuWglModels.NTamd64.10.0...22000]
 %DeviceName%=OsVgpuWgl_Install,PCI\VEN_10DE&DEV_26B1&SUBSYS_170E10DE
 
 [OsVgpuWgl_Install]
