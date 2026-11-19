@@ -67,6 +67,7 @@ static bool capture(HWND window, const frame &test, const char *path)
     bool saved = false;
     bool matches = false;
     bool captured = false;
+    bool owns_samples = false;
     if (old && old != HGDI_ERROR) {
         const auto *pixels = static_cast<const BYTE *>(bits);
         constexpr POINT samples[] = {{48,48}, {144,48}, {96,96}, {48,144}, {144,144}};
@@ -76,14 +77,16 @@ static bool capture(HWND window, const frame &test, const char *path)
                 SRCCOPY | CAPTUREBLT) && GdiFlush();
             if (!captured) break;
             matches = true;
+            owns_samples = true;
             for (const auto &sample : samples) {
-                const long x = origin.x + sample.x - left;
-                const long y = origin.y + sample.y - top;
-                const BYTE *p = pixels + (y * width + x) * 4;
+                const POINT point = {origin.x + sample.x, origin.y + sample.y};
+                owns_samples &= WindowFromPoint(point) == window;
+                const size_t row = static_cast<size_t>(point.y - top) * width;
+                const BYTE *p = pixels + (row + (point.x - left)) * 4;
                 for (int channel = 0; channel < 3; ++channel)
                     matches &= abs(p[2 - channel] - test.expected[channel]) <= 1;
             }
-            if (matches) break;
+            if (matches && owns_samples) break;
             Sleep(50);
         }
         BITMAPFILEHEADER header = {};
@@ -97,15 +100,17 @@ static bool capture(HWND window, const frame &test, const char *path)
                 fwrite(bits, bytes, 1, file) == 1;
             saved = fclose(file) == 0 && saved;
         }
-        printf("Desktop=%dx%d%+d%+d Expected=%d,%d,%d Saved=%u Match=%u File=%s\n",
+        printf("Desktop=%dx%d%+d%+d Expected=%d,%d,%d Saved=%u Match=%u OwnsSamples=%u File=%s\n",
             width, height, left, top, test.expected[0], test.expected[1], test.expected[2],
-            saved, matches, path);
+            saved, matches && owns_samples, owns_samples, path);
         if (!captured) fprintf(stderr, "Desktop capture failed\n");
+        else if (!owns_samples) fprintf(stderr, "Probe window does not own all sample points\n");
         for (const auto &sample : samples) {
             if (!captured) break;
             const long x = origin.x + sample.x;
             const long y = origin.y + sample.y;
-            const BYTE *p = pixels + ((y - top) * width + x - left) * 4;
+            const size_t row = static_cast<size_t>(y - top) * width;
+            const BYTE *p = pixels + (row + (x - left)) * 4;
             printf("DesktopPixel(%ld,%ld)=%u,%u,%u\n", x, y, p[2], p[1], p[0]);
         }
         SelectObject(memory, old);
@@ -113,7 +118,7 @@ static bool capture(HWND window, const frame &test, const char *path)
     if (bitmap) DeleteObject(bitmap);
     if (memory) DeleteDC(memory);
     ReleaseDC(nullptr, screen);
-    return saved && matches;
+    return captured && saved && matches && owns_samples;
 }
 
 // Optional diagnostic. Mapping waits for the copy, so keep this out of
