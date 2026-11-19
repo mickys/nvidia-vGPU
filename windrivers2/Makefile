@@ -378,6 +378,7 @@ $(BUILD)/osvgpu-wgl-test.exe: src/um/osvgpu_wgl_test.c
 OSVGPU_WGL_PACKAGE_DIR ?= out/osvgpu-wgl
 
 wgl-extension-package: $(BUILD)/osvgpu-gl-icd.dll verify-package-certs src/kmd/osvgpu-wgl.inf
+	python3 tools/check_umd_exports.py --icd $(BUILD)/osvgpu-gl-icd.dll
 	test -x "$(OSVGPU_CATGEN)"
 	mkdir -p "$(OSVGPU_WGL_PACKAGE_DIR)"
 	cp src/kmd/osvgpu-wgl.inf "$(OSVGPU_WGL_PACKAGE_DIR)/osvgpu-wgl.inf"
