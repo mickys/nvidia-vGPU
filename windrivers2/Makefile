@@ -172,7 +172,8 @@ verify-package-certs: $(OSVGPU_CERT_DER) $(OSVGPU_CA_DER)
 	$(OPENSSL) x509 -in "$(OSVGPU_CERT)" -outform DER | cmp - "$(OSVGPU_CERT_DER)"
 	$(OPENSSL) x509 -in "$(OSVGPU_CA_CERT)" -outform DER | cmp - "$(OSVGPU_CA_DER)"
 
-wddm-package: $(WDDM_OUTPUTS) $(BUILD)/osvgpu-wddm-umd.dll $(BUILD)/osvgpu-install-wddm.exe $(BUILD)/osvgpu-wddm-status.exe $(BUILD)/osvgpu-copy-escape.exe $(BUILD)/osvgpu-graphics-clear-test.exe $(BUILD)/osvgpu-d3d10-clear-test.exe $(BUILD)/osvgpu-d3d10-present-test.exe verify-package-certs src/kmd/osvgpu-wddm.inf tools/stage_shader_compiler.py tools/check_umd_exports.py
+wddm-package: $(WDDM_OUTPUTS) $(BUILD)/osvgpu-wddm-umd.dll $(BUILD)/osvgpu-install-wddm.exe $(BUILD)/osvgpu-wddm-status.exe $(BUILD)/osvgpu-copy-escape.exe $(BUILD)/osvgpu-graphics-clear-test.exe $(BUILD)/osvgpu-d3d10-clear-test.exe $(BUILD)/osvgpu-d3d10-present-test.exe verify-package-certs src/kmd/osvgpu-wddm.inf tools/stage_shader_compiler.py tools/check_umd_exports.py tools/check_miniport_sections.py
+	python3 tools/check_miniport_sections.py $(BUILD)/osvgpu-wddm.sys
 	python3 tools/check_umd_exports.py $(BUILD)/osvgpu-wddm-umd.dll
 	test -x "$(OSVGPU_CATGEN)"
 	mkdir -p "$(OSVGPU_PACKAGE_DIR)"
