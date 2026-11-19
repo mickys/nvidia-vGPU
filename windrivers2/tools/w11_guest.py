@@ -63,7 +63,8 @@ def guest_exec(domain, path, arg, timeout=120):
 
 def wait_guest_exec(domain, pid, timeout=180):
     deadline = time.monotonic() + timeout
-    resume = shlex.join(["exec-status", domain, str(pid)])
+    resume = shlex.join([sys.executable, str(Path(__file__).resolve()),
+                         "exec-status", domain, str(pid)])
     while time.monotonic() < deadline:
         try:
             st = qga(domain, "guest-exec-status", {"pid": pid})
@@ -75,6 +76,11 @@ def wait_guest_exec(domain, pid, timeout=180):
         if st.get("exited"):
             out = base64.b64decode(st.get("out-data", "")).decode("utf-8", "replace")
             err = base64.b64decode(st.get("err-data", "")).decode("utf-8", "replace")
+            for key, stream in (("out-truncated", "stdout"),
+                                ("err-truncated", "stderr")):
+                if st.get(key):
+                    print(f"QGA truncated guest-exec pid {pid} {stream}",
+                          file=sys.stderr)
             return st.get("exitcode"), out, err
         time.sleep(2)
     raise RuntimeError(
