@@ -6771,6 +6771,14 @@ static NTSTATUS APIENTRY osvgpu_wddm_submit_command(
     }
 
     KeAcquireSpinLock(&adapter->graphics_submit_lock, &old_irql);
+    /* A failed queued start leaves its head in place for recovery. Refuse
+     * new submissions while that head has no running completion timer. */
+    if (adapter->graphics_queue_count != 0 && adapter->graphics_submit_active == 0) {
+        status = (NTSTATUS)InterlockedCompareExchange(
+            &adapter->graphics_last_submit_status, 0, 0);
+        KeReleaseSpinLock(&adapter->graphics_submit_lock, old_irql);
+        return NT_SUCCESS(status) ? STATUS_DEVICE_NOT_READY : status;
+    }
     if (adapter->graphics_queue_count == OSVGPU_WDDM_SUBMIT_QUEUE_SIZE) {
         KeReleaseSpinLock(&adapter->graphics_submit_lock, old_irql);
         osvgpu_wddm_record_qword(L"WddmSubmitRejectStageTrace", 4u);
