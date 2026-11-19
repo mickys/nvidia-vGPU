@@ -6502,7 +6502,8 @@ static int osvgpu_twod_surface_valid(const osvgpu_twod_surface *s)
 {
     if (!s || !s->gpu_va || s->gpu_va >> 40 || (s->gpu_va & 63u) ||
         !s->width || !s->height || s->width > 65535u || s->height > 65535u ||
-        s->pitch < (uint64_t)s->width * 4u || (s->pitch & 63u) ||
+        s->pitch < (uint64_t)s->width * 4u ||
+        (s->pitch & (OSVGPU_TWOD_PITCH_ALIGNMENT - 1u)) ||
         s->rgba_order > 1 || s->tiled > 1)
         return 0;
     uint32_t rows = s->height;

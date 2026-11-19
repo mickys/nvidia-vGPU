@@ -7416,7 +7416,8 @@ static NTSTATUS APIENTRY osvgpu_wddm_get_standard_allocation_driver_data(
     /* Shadow, staging and GDI surfaces report their pitch to Dxgkrnl.
      * Use the 2D engine's linear pitch alignment for their backing. */
     if (pitch_out != NULL)
-        pitch = (pitch + 63u) & ~63ull;
+        pitch = (pitch + OSVGPU_TWOD_PITCH_ALIGNMENT - 1u) &
+                ~(ULONGLONG)(OSVGPU_TWOD_PITCH_ALIGNMENT - 1u);
     if (pitch > MAXULONG) {
         status = STATUS_GRAPHICS_NO_VIDEO_MEMORY; goto done;
     }
