@@ -119,16 +119,12 @@ struct Context {
         if (factory) factory->Release();
     }
 
-    DWORD initialize_swap_chain()
+    DWORD initialize_swap_chain(HWND window, UINT client_width, UINT client_height)
     {
         HRESULT hr = CreateDXGIFactory1(__uuidof(IDXGIFactory1),
                                         reinterpret_cast<void **>(&factory));
         if (FAILED(hr))
             return static_cast<DWORD>(hr);
-        const HWND window = WindowFromDC(dc);
-        RECT client = {};
-        if (!GetClientRect(window, &client) || client.right <= 0 || client.bottom <= 0)
-            return ERROR_INVALID_WINDOW_HANDLE;
         const HMONITOR monitor = MonitorFromWindow(window, MONITOR_DEFAULTTONULL);
         IDXGIAdapter1 *adapter = nullptr, *selected = nullptr;
         for (UINT i = 0; factory->EnumAdapters1(i, &adapter) == S_OK; ++i) {
@@ -160,8 +156,8 @@ struct Context {
         selected->Release();
         if (FAILED(hr))
             return static_cast<DWORD>(hr);
-        width = client.right;
-        height = client.bottom;
+        width = client_width;
+        height = client_height;
 
         // Draw directly into the window's DXGI back buffer.
         DXGI_SWAP_CHAIN_DESC swap_desc = {};
@@ -206,13 +202,8 @@ struct Context {
         return ERROR_SUCCESS;
     }
 
-    DWORD resize_buffers()
+    DWORD resize_buffers(UINT new_width, UINT new_height)
     {
-        RECT client = {};
-        if (!GetClientRect(WindowFromDC(dc), &client) ||
-            client.right <= 0 || client.bottom <= 0)
-            return ERROR_INVALID_WINDOW_HANDLE;
-        const UINT new_width = client.right, new_height = client.bottom;
         if (new_width == width && new_height == height)
             return readback ? ERROR_SUCCESS : acquire_buffers();
         if (!viewport_set) {
@@ -298,12 +289,20 @@ void set_error(GLenum error)
 
 bool prepare_surface()
 {
+    const HWND window = WindowFromDC(current->dc);
+    RECT client = {};
+    if (!GetClientRect(window, &client) || client.right <= 0 || client.bottom <= 0) {
+        SetLastError(ERROR_INVALID_WINDOW_HANDLE);
+        set_error(GL_INVALID_OPERATION);
+        return false;
+    }
+    const UINT width = client.right, height = client.bottom;
     if (!current->tried_surface) {
         current->tried_surface = true;
-        current->surface_error = current->initialize_swap_chain();
+        current->surface_error = current->initialize_swap_chain(window, width, height);
     }
     const DWORD status = current->surface_error == ERROR_SUCCESS
-        ? current->resize_buffers() : current->surface_error;
+        ? current->resize_buffers(width, height) : current->surface_error;
     if (status == ERROR_SUCCESS)
         return true;
     SetLastError(status);
