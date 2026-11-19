@@ -178,7 +178,7 @@ static bool wait_for_trace(const char *gate)
 }
 
 static bool run(HWND window, bool warp, bool bgra, bool srgb, const char *mode, const char *prefix,
-    bool readback, const char *gate)
+    bool readback, bool flush, const char *gate)
 {
     ComPtr<IDXGIFactory2> factory;
     CHECK(CreateDXGIFactory1(IID_PPV_ARGS(&factory)));
@@ -272,6 +272,7 @@ static bool run(HWND window, bool warp, bool bgra, bool srgb, const char *mode, 
     const auto &frames = srgb ? srgb_frames : unorm_frames;
     for (unsigned i = 0; i < sizeof(frames) / sizeof(frames[0]); ++i) {
         context->ClearRenderTargetView(rtv.Get(), frames[i].linear);
+        if (flush) context->Flush();
         if (readback) passed &= read_back(context.Get(), buffer.Get(), staging.Get(), frames[i], bgra, !srgb);
         if (i == 0 && gate && !wait_for_trace(gate)) return false;
         CHECK(chain->Present(1, 0));
@@ -309,14 +310,16 @@ int main(int argc, char **argv)
     setvbuf(stdout, nullptr, _IONBF, 0);
     const bool bgra = argc >= 3 && (!strcmp(argv[2], "bgra8") || !strcmp(argv[2], "bgra8-unorm"));
     const bool rgba = argc >= 3 && (!strcmp(argv[2], "rgba8") || !strcmp(argv[2], "rgba8-unorm"));
+    const bool readback = argc >= 7 && !strcmp(argv[6], "readback");
+    const bool flush = argc >= 7 && !strcmp(argv[6], "flush");
     if ((argc < 5 || argc > 8) || (strcmp(argv[1], "hardware") && strcmp(argv[1], "warp")) ||
         (!bgra && !rgba) ||
         (strcmp(argv[3], "hwnd") && strcmp(argv[3], "composition") &&
          strcmp(argv[3], "hwnd-discard") && strcmp(argv[3], "hwnd-flip-discard")) ||
-        (argc >= 7 && strcmp(argv[6], "readback"))) {
+        (argc >= 7 && !readback && !flush) || (argc == 8 && !readback)) {
         fprintf(stderr, "Usage: %s <hardware|warp> <bgra8|rgba8|bgra8-unorm|rgba8-unorm> "
             "<hwnd|composition|hwnd-discard|hwnd-flip-discard> <capture-prefix> "
-            "[display-device [readback [trace-gate]]]\n", argv[0]);
+            "[display-device [flush|readback [trace-gate]]]\n", argv[0]);
         return 2;
     }
 
@@ -327,6 +330,7 @@ int main(int argc, char **argv)
         return 2;
     }
     printf("Backend=%s Family=%s Mode=%s Session=%lu\n", argv[1], argv[2], argv[3], session);
+    printf("PrePresent=%s\n", readback ? "readback" : flush ? "flush" : "none");
     if (!SetProcessDPIAware()) return 1;
     RECT area = {};
     if (argc >= 6) {
@@ -350,7 +354,7 @@ int main(int argc, char **argv)
     pump_messages();
     const bool srgb = !strcmp(argv[2], "bgra8") || !strcmp(argv[2], "rgba8");
     const bool ok = run(window, !strcmp(argv[1], "warp"), bgra, srgb,
-        argv[3], argv[4], argc >= 7, argc == 8 ? argv[7] : nullptr);
+        argv[3], argv[4], readback, flush, argc == 8 ? argv[7] : nullptr);
     DestroyWindow(window);
     return ok ? 0 : 1;
 }
