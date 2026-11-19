@@ -222,15 +222,17 @@ static bool run(HWND window, bool warp, bool bgra, bool srgb, const char *mode, 
 
     const bool composition = !strcmp(mode, "composition");
     const bool discard = !strcmp(mode, "hwnd-discard");
+    const bool blit_sequential = !strcmp(mode, "hwnd-blit-sequential");
     const bool flip_discard = !strcmp(mode, "hwnd-flip-discard");
     DXGI_SWAP_CHAIN_DESC1 desc = {};
     desc.Width = desc.Height = size;
     desc.Format = bgra ? DXGI_FORMAT_B8G8R8A8_UNORM : DXGI_FORMAT_R8G8B8A8_UNORM;
     desc.SampleDesc.Count = 1;
     desc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
-    desc.BufferCount = discard ? 1 : 2;
+    desc.BufferCount = discard || blit_sequential ? 1 : 2;
     desc.Scaling = DXGI_SCALING_STRETCH;
     desc.SwapEffect = discard ? DXGI_SWAP_EFFECT_DISCARD :
+        blit_sequential ? DXGI_SWAP_EFFECT_SEQUENTIAL :
         flip_discard ? DXGI_SWAP_EFFECT_FLIP_DISCARD : DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL;
     desc.AlphaMode = composition ? DXGI_ALPHA_MODE_PREMULTIPLIED : DXGI_ALPHA_MODE_IGNORE;
     ComPtr<IDXGISwapChain1> chain;
@@ -262,6 +264,13 @@ static bool run(HWND window, bool warp, bool bgra, bool srgb, const char *mode, 
                     output_desc.DeviceName, output_desc.AttachedToDesktop);
         }
     }
+
+    DXGI_SWAP_CHAIN_DESC1 actual = {};
+    CHECK(chain->GetDesc1(&actual));
+    printf("SwapEffect=%u BufferCount=%u Format=%u\n", static_cast<unsigned>(actual.SwapEffect),
+        actual.BufferCount, static_cast<unsigned>(actual.Format));
+    if (actual.SwapEffect != desc.SwapEffect || actual.BufferCount != desc.BufferCount)
+        return false;
 
     ComPtr<ID3D11Texture2D> buffer;
     CHECK(chain->GetBuffer(0, IID_PPV_ARGS(&buffer)));
@@ -331,10 +340,11 @@ int main(int argc, char **argv)
     if ((argc < 5 || argc > 8) || (strcmp(argv[1], "hardware") && strcmp(argv[1], "warp")) ||
         (!bgra && !rgba) ||
         (strcmp(argv[3], "hwnd") && strcmp(argv[3], "composition") &&
-         strcmp(argv[3], "hwnd-discard") && strcmp(argv[3], "hwnd-flip-discard")) ||
+         strcmp(argv[3], "hwnd-discard") && strcmp(argv[3], "hwnd-blit-sequential") &&
+         strcmp(argv[3], "hwnd-flip-discard")) ||
         (argc >= 7 && !readback && !flush && !immediate) || (argc == 8 && !readback)) {
         fprintf(stderr, "Usage: %s <hardware|warp> <bgra8|rgba8|bgra8-unorm|rgba8-unorm> "
-            "<hwnd|composition|hwnd-discard|hwnd-flip-discard> <capture-prefix> "
+            "<hwnd|composition|hwnd-discard|hwnd-blit-sequential|hwnd-flip-discard> <capture-prefix> "
             "[display-device [immediate|flush|readback [trace-gate]]]\n", argv[0]);
         return 2;
     }
