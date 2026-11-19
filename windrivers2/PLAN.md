@@ -126,7 +126,9 @@ restored .325 at Code 0 and the original VGA-only topology. See
 The independent desktop capture follow-up stopped during .345
 installation. PnPUtil exited 0, but the health scan recorded NVIDIA
 Code 43 and a new 262,144-byte WATCHDOG dump. The run stopped before
-cold restart, DISPLAY2 activation, or any graphics process. It adds
+cold restart, DISPLAY2 activation, or any graphics process. The same
+health log records a DWM crash with `MILERR_NO_HARDWARE_DEVICE`
+(0x8898008d) before the watchdog file timestamp. It adds
 no cube readback or display evidence. Rollback verified exact .325 at
 Code 0 on the original VGA-only topology, with the parent powered off.
 See `/mnt/data/g02-345-output/followup/watchdog-attempt/`.
@@ -144,8 +146,11 @@ adapter. One default DISPLAY2 capture matched the expected canvas.
 Other captures were black, obscured, or stale.
 
 Windows logged eight DWM crashes and restarts during the test window,
-seven with `0x8898008d` and one with `0x889800d3`. The evidence does
-not identify the cause. G01 retained the verified .336 baseline and
+seven with `MILERR_NO_HARDWARE_DEVICE` (0x8898008d) and one with
+`MILERR_NVIDIA_PRESENT_FAILURE` (0x889800d3), as defined by the Windows
+SDK. The first code also appeared in the G02 install health log. The
+shared DWM error does not establish a shared trigger or a link to the
+G01 .348 timeout. G01 retained the verified .336 baseline and
 boot time at Code 0, with DISPLAY2 attached after the final restart.
 Browser sandbox and Windows application-control settings were preserved.
 The two authorized disposable profiles and tasks were removed. Evidence
