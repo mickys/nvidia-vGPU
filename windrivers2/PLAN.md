@@ -123,6 +123,14 @@ Visible cube output and swap-chain resize remain unverified. Rollback
 restored .325 at Code 0 and the original VGA-only topology. See
 `/mnt/data/g02-345-output/qualification.md`.
 
+The independent desktop capture follow-up stopped during .345
+installation. PnPUtil exited 0, but the health scan recorded NVIDIA
+Code 43 and a new 262,144-byte WATCHDOG dump. The run stopped before
+cold restart, DISPLAY2 activation, or any graphics process. It adds
+no cube readback or display evidence. Rollback verified exact .325 at
+Code 0 on the original VGA-only topology, with the parent powered off.
+See `/mnt/data/g02-345-output/followup/watchdog-attempt/`.
+
 ### G01 stock Firefox on .336
 
 Signed stock Firefox 160.0.1 matched 12 of 12 WebGL 1 readbacks in both
