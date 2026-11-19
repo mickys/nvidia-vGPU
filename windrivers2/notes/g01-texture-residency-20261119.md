@@ -70,6 +70,27 @@ callback HRESULT, callback enum and final DDI HRESULT would distinguish
 those paths. This run does not justify changing driver residency or
 paging behavior, so .345 received no driver code changes from this work.
 
+### Trace-enabled .346 follow-up
+
+The offscreen process (PID 5424, console session 1) again read back
+the expected red pixel and reported a healthy device before querying.
+The public query returned `S_OK` and status 2. The immediately following
+device-status check returned `0x887A0020`, and the process exited 2.
+
+The OSVGPU ETW payloads containing PID `0x1530` show one queried
+allocation, callback HRESULT `S_OK`, callback residency 2
+(shared memory), and UMD DDI result `0x08760876`
+(`S_RESIDENT_IN_SHARED_MEMORY`). The Windows SDK defines that status
+as `MAKE_D3DSTATUS(2166)`, and the DXGI DDI contract explicitly requires
+it for this callback result. The trace rules out a failed query
+callback or an incorrect shared-memory translation. The next
+discriminator is whether the same runtime behavior occurs after querying
+the already rendered target, with a no-query control on the same build.
+Keep the separate gray-flip finding open.
+
+Raw probe output and ETW capture are in
+`/tmp/g01-residency-b3SFSE/result.txt` and `residency.etl`.
+
 ## Regression
 
 Build from `windrivers2` with
