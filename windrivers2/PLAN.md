@@ -9,7 +9,7 @@ Use the following cases to establish completion.
 | --- | --- | --- |
 | Install and rollback | Complete signed media, deterministic base and optional extension selection, and Code 0 after install and rollback on the assigned guests | Test-signed cold installs work. Live rebind can produce Code 43. Microsoft signing access is unavailable. |
 | Warm restart and recovery | Three consecutive ordinary Windows restarts at Code 0 without cycling the mdev, plus successful recovery from a graphics timeout and a verified post-recovery draw | Inherited ring descriptors block startup. Timeout recovery is unsupported. Preserve the ring ownership check until host quiescence is established. |
-| Desktop | Correct visible pixels on native discard, HWND flip sequential, HWND flip discard, and attached DirectComposition, with a sustained session and no device loss or shell crash | G01 .348 passed 192×192 blit discard and sequential. The 300×300 discard launch was followed by a TDR before the HWND flip cases. G03 .348 hardware DirectComposition matched zero desktop samples despite exact framebuffer readback. |
+| Desktop | Correct visible pixels on native discard, HWND flip sequential, HWND flip discard, and attached DirectComposition, with a sustained session and no device loss or shell crash | G03 .330 passed 240 exact discard frames with stable shell processes. G01 .348 passed 192×192 blit discard and sequential. The 300×300 discard launch was followed by a TDR before the HWND flip cases. G03 .348 hardware DirectComposition matched zero desktop samples despite exact framebuffer readback. |
 | Direct3D applications | Native D3D10/11 controls with verified readbacks, plus a representative hardware game or benchmark with visible output through launch, rendering and resize | Combined .340 textured MRT and FP16 passed. .343 FP16 and event-query shared handoff passed. G02 .345 Tutorial07 presented successfully on NVIDIA-owned DISPLAY2 and remained occluded on VGA. Visible cube output remains unverified. The games path has an unresolved TDR. |
 | Stock browsers | Hardware WebGL 1 and 2 in a stock browser with sandbox and application control enabled, identified hardware adapter, exact readback and visible canvas | G03 .344 native ANGLE returned exact NVIDIA pixels. Sandboxed Brave hardware WebGL 2 failed before context creation. Code Integrity rejected the compiler DLL in each of the three GPU processes that logged a fatal Viz error. Brave WARP passed. Stock Firefox on G01 .336 used software for WebGL 1 and blocked WebGL 2 before adapter selection. |
 | OpenGL | Standard WGL loads the signed opt-in ICD, renders a representative OpenGL application and passes visible swaps, resize and an exact readback suite | G04 .354 passed exact display-list readbacks and 300 swaps with 20 desktop samples per hardware format. G04 .348/.354 matched both solid-clear window sizes through 300×300. The child startup issue prevented the Mesa follow-up, so visible application output and resize remain open. |
@@ -54,6 +54,18 @@ snapshot could be attributed to those Presents, so the run leaves both
 the timeout cause and the effect of .348 on HWND flip unresolved.
 G01 returned to exact .336 at Code 0. The minidump remains on the offline
 child. Evidence is in the G01 .348 worktree under `out/g01-348/`.
+
+### G03 sustained desktop discard on .330
+
+On the verified .330 baseline, the 192×192 BGRA8 UNORM HWND blit-discard
+probe matched all 36,864 desktop pixels on each of 240 frames on NVIDIA
+DISPLAY2 and exited 0 in 82.45 seconds. Every Present, device-status
+query, and DWM flush returned `S_OK`. The probe used `Present(1,0)`
+without a pre-Present flush or readback. DWM and Explorer retained
+their start times, and no timeout, device removal, or shell crash was
+recorded during the run. The guest remained at Code 0 with its original
+driver hashes and topology after cleanup. Evidence is in the G03 soak
+worktree under `build/g03-discard-240/`.
 
 ### G02 Direct3D 11 application evidence
 
