@@ -59,6 +59,74 @@ completion or failure before the next Windows boot can publish rings.
 The warm evidence establishes that this guarantee is missing end to end.
 The failing layer still needs host-side reset tracing on the target mdev.
 
-This investigation used the existing restart records and read-only live
-checks. No new restart, driver installation, BAR write, overlay change,
-mdev operation, or shared-service change was performed.
+The initial investigation used the existing restart records and
+read-only live checks.
+
+## G01 process capture on November 19
+
+G01 was running the signed .326 miniport with Code 0. Before restarting,
+the controller verified the live overlay and inode documented above, the
+target mdev and its parent, and the inactive libvirt definition and TPM
+socket needed for the established G01-only shutdown/start. Windows event
+1074 recorded `shutdown.exe /r` at 13:42:10.763 UTC. Libvirt
+`qemu-monitor-event` and timestamped `strace -f -ttt -T -y -e trace=ioctl`
+were scoped to this domain, its QEMU process, and its vGPU worker.
+
+| UTC on edi | Reset evidence |
+| --- | --- |
+| 13:44:25.860050 | QEMU PID 231597 issued `VFIO_DEVICE_RESET` on fd 39, its VFIO device fd for G01. The mdev's IOMMU group was 41, open on QEMU fd 36. |
+| 13:44:25.909613 | Worker PID 231611 issued `NV_VFIO_VGPU_NOTIFY_POWER_OP` (`_IOWR('q', 0x0b, 16)`) on `/dev/nvidia-vgpu3`. The syscall returned 0 in 14 µs. The worker's startup journal identifies the G01 mdev UUID. |
+| 13:44:25.914910 | The VFIO reset syscall returned 0 after 54.860 ms. |
+| 13:44:25.938 | QMP reported `RESET` with `{"guest":true,"reason":"guest-reset"}`. |
+
+QEMU PID 231597, domain ID 293, worker PID 231611, and mdev inode 102967
+persisted through the warm reset. The worker notification inside the
+reset window and the 55 ms reset duration show that this attempt reached
+the VFIO reset path and received a prompt worker reply, well inside the
+25 s kernel wait. The target worker and kernel journals contained no
+matching reset error in that window.
+
+The syscall trace shows the notification opcode and syscall return. The
+worker's `NV_VFIO_VGPU_NOTIFY_POWER_OP_PARAMS.returnStatus` and the ioctl
+envelope's output `status` were opaque to strace. The matching module's
+`vgpu-devices.c` routes the notification to
+`nv_vfio_vgpu_notify_power_op()`, which copies `returnStatus` into the
+pending operation and wakes the waiter. Its transport return is separate
+from the payload. The reset exit in `nvidia-vgpu-vfio.c` replaces the
+reset result with the FLR result, so a worker-reported failure and a
+worker-reported success with stale state remain distinguishable only
+with explicit status evidence.
+
+Windows boot event 12 was recorded at 13:44:46.794 UTC. The fresh ring
+prepare at 13:45:14.202 UTC saw send and receive descriptors
+`0x27ffce80b` and `0x27ffcd80b`. Their PFNs match the allocations
+`0x27ffce` and `0x27ffcd` recorded before the restart.
+`RingInheritedDescriptorTrace=1`, prepare path 0, and
+`RingPrepareStatusTrace=0xc0000182` show that the page ownership guard
+stopped the new miniport before ring allocation. `StartTrace=0xac0000182`
+and PnP Code 43 confirm the failure. The exposed descriptors survived the
+reset and reply. These observations cannot establish whether the worker
+still held mappings or could still access the pages.
+
+The next diagnostic is to capture the G01 worker's power-op
+`returnStatus` and the notification envelope status at the ioctl boundary,
+then correlate them with the inherited-descriptor check. A failure
+status would locate the problem at the worker reset and its propagation
+through the VFIO result. `NV_OK` with the same inherited descriptors
+would show that reported success precedes complete retirement of the
+guest-visible ring state. The kernel's existing cleanup removes guest
+PFN bookkeeping, BAR1 mappings, and its mapping cache. The test still
+needs separate evidence of worker mapping and DMA quiescence before the
+guest ownership guard can be reconsidered.
+
+G01 shut down cleanly at 13:48:42.597 UTC. Its dedicated TPM helper
+exited with QEMU and was relaunched against the same TPM state directory
+before the 13:49:22 UTC start. Domain ID 309, QEMU PID 1618716, and worker
+PID 1618730 came up with the same overlay and mdev inode 102967. At
+13:49:41.924 UTC the same signed SYS hash recorded zero incoming
+descriptors, fresh allocation path 3, and prepare status 0. PnP
+reported Started with problem code 0 and QGA responded.
+
+Raw captures are under `/tmp/g01-reset.vhAeFG` on edi. The controller
+directory of the same name contains the host extracts, Windows PnP and
+ring telemetry, and the recovery record.
