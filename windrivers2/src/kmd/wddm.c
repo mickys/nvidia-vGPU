@@ -6028,7 +6028,7 @@ static NTSTATUS osvgpu_wddm_render_draw(HANDLE context_handle, INOUT_PDXGKARG_RE
     struct osvgpu_wddm_draw command;
     const SIZE_T packet_bytes = mrt ? sizeof(packet) : sizeof(command);
     struct osvgpu_draw_allocation views[OSVGPU_DRAW_MAX_ALLOCATIONS];
-    ULONG reason = 0;
+    uint32_t reason = 0;
     int result;
     uint32_t *push;
     size_t words = 0;
@@ -6141,7 +6141,7 @@ static NTSTATUS osvgpu_wddm_render_textured_private(HANDLE context_handle, INOUT
     struct osvgpu_wddm_draw *draw = indexed ? &index_packet->draw : &packet->draw;
     struct osvgpu_draw_textures *textures = indexed ? &index_packet->textures : &packet->textures;
     osvgpu_wddm_context *context = context_handle;
-    ULONG reason = 0;
+    uint32_t reason = 0;
     int result;
     uint32_t *push;
     size_t words = 0;
@@ -6480,7 +6480,7 @@ static NTSTATUS APIENTRY osvgpu_wddm_present(
         }
         if (osvgpu_encode_twod_rect(args->Flags.ColorFill ? NULL : &src, &dst,
             sx, sy, r->left, r->top, r->right - r->left, r->bottom - r->top,
-            args->Color, (ULONG *)args->pDmaBuffer + used, capacity - used, &written) != OSVGPU_OK) {
+            args->Color, (uint32_t *)args->pDmaBuffer + used, capacity - used, &written) != OSVGPU_OK) {
             status = STATUS_INVALID_PARAMETER; goto done;
         }
         used += written;
@@ -7258,7 +7258,7 @@ static NTSTATUS APIENTRY osvgpu_wddm_get_standard_allocation_driver_data(
     INOUT_PDXGKARG_GETSTANDARDALLOCATIONDRIVERDATA args)
 {
     ULONG width = 0, height = 0, format = D3DDDIFMT_X8R8G8B8;
-    ULONG *pitch_out = NULL;
+    UINT *pitch_out = NULL;
     ULONG magic = OSVGPU_WDDM_STANDARD_MAGIC;
     ULONGLONG pitch, bytes;
     LONG call_number;
@@ -7343,7 +7343,7 @@ static NTSTATUS APIENTRY osvgpu_wddm_get_standard_allocation_driver_data(
         desc->pitch = (ULONG)pitch;
         desc->format = OSVGPU_ESCAPE_FORMAT_B8G8R8A8_UNORM;
         desc->allocation_bytes = (ULONG)bytes;
-        if (pitch_out != NULL) *pitch_out = (ULONG)pitch;
+        if (pitch_out != NULL) *pitch_out = (UINT)pitch;
     }
 done:
     osvgpu_wddm_record_qword(L"StandardAllocationWidthTrace", width);
