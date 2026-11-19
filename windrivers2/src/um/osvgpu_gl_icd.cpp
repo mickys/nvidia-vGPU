@@ -695,6 +695,22 @@ void APIENTRY vertex2f(GLfloat x, GLfloat y)
     vertex4f(x, y, 0.0f, 1.0f);
 }
 
+void APIENTRY vertex2d(GLdouble x, GLdouble y)
+{
+    vertex2f(static_cast<GLfloat>(x), static_cast<GLfloat>(y));
+}
+
+void APIENTRY vertex3d(GLdouble x, GLdouble y, GLdouble z)
+{
+    vertex3f(static_cast<GLfloat>(x), static_cast<GLfloat>(y), static_cast<GLfloat>(z));
+}
+
+void APIENTRY vertex4d(GLdouble x, GLdouble y, GLdouble z, GLdouble w)
+{
+    vertex4f(static_cast<GLfloat>(x), static_cast<GLfloat>(y),
+             static_cast<GLfloat>(z), static_cast<GLfloat>(w));
+}
+
 void APIENTRY viewport(GLint x, GLint y, GLsizei width, GLsizei height)
 {
     if (!outside_primitive())
@@ -946,8 +962,11 @@ const osvgpu_gl_dispatch &dispatch()
         entries.slots[OSVGPU_GL_COLOR4F] = reinterpret_cast<PROC>(color4f);
         entries.slots[OSVGPU_GL_COLOR4UB] = reinterpret_cast<PROC>(color4ub);
         entries.slots[OSVGPU_GL_END] = reinterpret_cast<PROC>(end);
+        entries.slots[OSVGPU_GL_VERTEX2D] = reinterpret_cast<PROC>(vertex2d);
         entries.slots[OSVGPU_GL_VERTEX2F] = reinterpret_cast<PROC>(vertex2f);
+        entries.slots[OSVGPU_GL_VERTEX3D] = reinterpret_cast<PROC>(vertex3d);
         entries.slots[OSVGPU_GL_VERTEX3F] = reinterpret_cast<PROC>(vertex3f);
+        entries.slots[OSVGPU_GL_VERTEX4D] = reinterpret_cast<PROC>(vertex4d);
         entries.slots[OSVGPU_GL_VERTEX4F] = reinterpret_cast<PROC>(vertex4f);
         entries.slots[OSVGPU_GL_CLEAR] = reinterpret_cast<PROC>(clear);
         entries.slots[OSVGPU_GL_CLEAR_COLOR] = reinterpret_cast<PROC>(clear_color);

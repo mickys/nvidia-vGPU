@@ -453,16 +453,16 @@ static BOOL check_quad(GLenum primitive, BOOL generic)
     glClear(GL_COLOR_BUFFER_BIT);
     glBegin(primitive);
     glColor3ub(255, 128, 0);
-    glVertex2f(-0.5f, -0.5f);
-    glVertex2f( 0.5f, -0.5f);
+    glVertex2d(-0.5, -0.5);
+    glVertex3d(0.5, -0.5, 0);
     if (primitive == GL_QUAD_STRIP) {
         glVertex2f(-0.5f, 0);
         glVertex2f( 0.5f, 0);
-        glVertex2f(-0.5f, 0.5f);
+        glVertex4d(-1, 1, 0, 2);
         glVertex2f( 0.5f, 0.5f);
     } else {
         glVertex2f( 0.5f, 0.5f);
-        glVertex2f(-0.5f, 0.5f);
+        glVertex4d(-1, 1, 0, 2);
     }
     glEnd();
     glReadPixels(0, 0, width, height, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
