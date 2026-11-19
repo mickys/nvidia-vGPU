@@ -13794,6 +13794,14 @@ pitch 1264 and 49 words at pitch 1280. The replay and mixed native results
 are under `out/g04-present-ab.tf0I0D/`. A dedicated native check still
 has to verify the actual destination pitch and visible output on .348.
 
+The later .334/.354 G04 submission diagnostic was interrupted before it
+produced a complete matrix. Windows recorded bugcheck `0x116`
+(`VIDEO_TDR_FAILURE`), with status `0xc00000bb`. The guest subsequently
+returned to the original display topology. This run does not qualify
+timeout recovery or identify the command that caused the timeout.
+See `out/g04-present-ab.tf0I0D/recovery-events.log` and
+`out/g04-present-ab.tf0I0D/topology-final.log`.
+
 Signed .348 (`20342c8`) includes the reported standard-pitch alignment
 and distinct Present patch slots. Its hashes verified on edi in
 `/var/tmp/osvgpu-qualification-348-pitch.DheHoA`. Since .348 combines
