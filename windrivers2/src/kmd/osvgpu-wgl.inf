@@ -4,7 +4,7 @@ Class=Extension
 ClassGuid={e2f84ce7-8efa-411c-aa69-97454ca4cb57}
 ExtensionId={a570094d-df09-4642-95f9-03cdb8d502bd}
 Provider=%ProviderName%
-DriverVer=11/19/2026,2026.11.19.336
+DriverVer=11/19/2026,2026.11.19.337
 CatalogFile.NTamd64=osvgpu-wgl.cat
 PnpLockdown=1
 
