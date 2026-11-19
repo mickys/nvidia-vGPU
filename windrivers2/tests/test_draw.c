@@ -175,6 +175,47 @@ static void test_depth_state(void)
         rgba,color,OSVGPU_NV9097_CLEAR_DWORDS,&words)==OSVGPU_ERR_RANGE && !words);
 }
 
+static void test_fp16_target(void)
+{
+    const uint32_t format = OSVGPU_DXGI_FORMAT_RGBA16_FLOAT;
+    const uint32_t rgba[] = {0xc0000000u,0x3f000000u,0x40800000u,0x3e800000u};
+    uint32_t push[OSVGPU_NV9097_CLEAR_DWORDS];
+    size_t words;
+    assert(osvgpu_encode_c997_tiled_color_clear(0x100000,192,19,11,3072,format,
+        rgba,push,OSVGPU_NV9097_CLEAR_DWORDS,&words) == OSVGPU_OK);
+    assert(push[58] == 24 && push[59] == 11 && push[61] == 0xcau);
+    unsigned found = 0;
+    for (size_t i = 0; i + 4 < words; ++i) {
+        if (push[i] == 0x20030206u && push[i+1] == 1 && push[i+2] == 768)
+            found |= 1;
+        if (push[i] == 0x20040360u && !memcmp(&push[i+1],rgba,sizeof(rgba)))
+            found |= 2;
+    }
+    assert(found == 3);
+    assert(osvgpu_encode_c997_tiled_color_clear(0x100000,128,19,11,4096,format,
+        rgba,push,OSVGPU_NV9097_CLEAR_DWORDS,&words) == OSVGPU_ERR_RANGE && !words);
+    assert(osvgpu_encode_c997_tiled_color_clear(0x100000,192,19,11,3071,format,
+        rgba,push,OSVGPU_NV9097_CLEAR_DWORDS,&words) == OSVGPU_ERR_RANGE && !words);
+
+    struct osvgpu_wddm_draw d = fixture();
+    d.format = format;
+    d.pitch = 256;
+    struct osvgpu_draw_allocation a[] = {
+        {0x100000,4096,OSVGPU_UMD_RESOURCE_TILED_MIPS | (1u << OSVGPU_UMD_RESOURCE_MIP_SHIFT),
+            32,16,256,format},
+        {0x200000,4096,OSVGPU_UMD_RESOURCE_BUFFER,240,1,240,0},
+        {0x300000,4096,OSVGPU_UMD_RESOURCE_BUFFER,384,1,384,0},
+        {0x400000,4096,OSVGPU_UMD_RESOURCE_BUFFER,512,1,512,0},
+    };
+    assert(!osvgpu_encode_c997_target_state(&d,a,4,push,OSVGPU_NV9097_CLEAR_DWORDS,&words));
+    assert(push[6] == 32 && push[7] == 16 && push[9] == 0xcau && push[13] == 1024);
+    d.pitch = a[0].pitch = 128;
+    assert(osvgpu_draw_validate(&d,a,4,NULL) == OSVGPU_DRAW_INVALID);
+    d.pitch = a[0].pitch = 256;
+    a[0].flags = 0;
+    assert(osvgpu_draw_validate(&d,a,4,NULL) == OSVGPU_DRAW_INVALID);
+}
+
 static void test_target_blend_equation(void)
 {
     struct osvgpu_draw_blend blend = {
@@ -403,6 +444,7 @@ int main(void)
 {
     test_target_blend_equation();
     test_color_attachments();
+    test_fp16_target();
     test_mrt_draw();
     test_textured_mrt_draw();
     test_backed_draw();

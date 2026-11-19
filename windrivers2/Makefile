@@ -14,7 +14,7 @@ test: $(BUILD)/test_mip_layout $(BUILD)/test_texture $(BUILD)/test_wire $(BUILD)
 	$(BUILD)/test_shader
 	$(BUILD)/test_draw
 
-$(BUILD)/test_mip_layout: tests/test_mip_layout.c include/osvgpu/mip_layout.h include/osvgpu/umd_protocol.h include/osvgpu/wire.h
+$(BUILD)/test_mip_layout: tests/test_mip_layout.c include/osvgpu/mip_layout.h include/osvgpu/escape.h include/osvgpu/umd_protocol.h include/osvgpu/wire.h
 	mkdir -p $(BUILD)
 	$(CC) $(CFLAGS) -o $@ $<
 
@@ -269,6 +269,11 @@ $(BUILD)/osvgpu-d3d11-present-srgb-test.exe: src/um/osvgpu_d3d11_present_srgb_te
 	mkdir -p $(BUILD)
 	$(WINCXX) -std=c++17 -Wall -Wextra -Werror -fno-exceptions -fno-rtti \
 	  -static -o $@ $< -ld3d11 -ldxgi -ldcomp -ldwmapi -lgdi32
+
+$(BUILD)/osvgpu-d3d11-fp16-test.exe: src/um/osvgpu_d3d11_fp16_test.cpp src/um/osvgpu_test_adapter.hpp
+	mkdir -p $(BUILD)
+	$(WINCXX) -std=c++17 -Wall -Wextra -Werror -fno-exceptions -fno-rtti \
+	  -static -o $@ $< -ld3d11 -ldxgi -ld3dcompiler
 
 $(BUILD)/osvgpu-d3d11-srgb-test.exe: src/um/osvgpu_d3d11_srgb_test.cpp src/um/osvgpu_test_adapter.hpp
 	mkdir -p $(BUILD)
