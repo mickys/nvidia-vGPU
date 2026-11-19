@@ -13768,3 +13768,17 @@ VidSch submits the emitted buffers intact. A later source change
 (`45895ad`) assigns separate allocation slots and is absent from the
 staged .347 image. Capture actual patch and submit ranges before
 considering support for partial submissions.
+
+The G04 window-size comparison identified a separate layout discrepancy.
+The working 16×16 window used a 32×55 destination at pitch 128. The
+300×300 window used a 316×339 destination at pitch 1264. An offline replay
+with the same source and destination geometry returned zero DMA words at
+pitch 1264 and 49 words at pitch 1280. The replay and mixed native results
+are under `out/g04-present-ab.tf0I0D/`. A dedicated native check still
+has to verify the actual destination pitch and visible output on .348.
+
+Signed .348 (`20342c8`) includes the reported standard-pitch alignment
+and distinct Present patch slots. Its hashes verified on edi in
+`/var/tmp/osvgpu-qualification-348-pitch.DheHoA`. Since .348 combines
+these changes, a passing result should be accompanied by the observed
+destination pitch and a known-good small-window control.
