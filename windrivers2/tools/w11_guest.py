@@ -63,8 +63,15 @@ def guest_exec(domain, path, arg, timeout=120):
 
 def wait_guest_exec(domain, pid, timeout=180):
     deadline = time.monotonic() + timeout
+    resume = shlex.join(["exec-status", domain, str(pid)])
     while time.monotonic() < deadline:
-        st = qga(domain, "guest-exec-status", {"pid": pid})
+        try:
+            st = qga(domain, "guest-exec-status", {"pid": pid})
+        except (RuntimeError, subprocess.TimeoutExpired) as error:
+            raise RuntimeError(
+                f"Could not read guest-exec pid {pid}: {error}. "
+                f"To resume on the same guest boot, run {resume}."
+            ) from error
         if st.get("exited"):
             out = base64.b64decode(st.get("out-data", "")).decode("utf-8", "replace")
             err = base64.b64decode(st.get("err-data", "")).decode("utf-8", "replace")
@@ -72,7 +79,7 @@ def wait_guest_exec(domain, pid, timeout=180):
         time.sleep(2)
     raise RuntimeError(
         f"guest-exec pid {pid} did not exit within {timeout}s. "
-        f"To resume on the same guest boot, run exec-status {domain} {pid}."
+        f"To resume on the same guest boot, run {resume}."
     )
 
 
