@@ -189,6 +189,25 @@ baseline driver hashes, domain and mdev identity, backing chain, private
 EFI and TPM, and Windows policy. See
 `/mnt/data/g03-angle-dcomp-348/qualification.md` and its evidence archive.
 
+### G04 WGL window controls on .348
+
+On signed .348 (`20342c8`) with WGL .354, both hardware solid-clear
+controls exited 0. At 350 ms, all 256 pixels in the 16×16 window and all
+90,000 pixels in the 300×300 window matched each red, green, and blue
+clear. All six back-buffer readbacks and swaps passed. Both windows
+missed the first red check at 50 ms. A preliminary 16×16 attempt timed
+out before the first clear. The running SYS and both processes' loaded
+UMD and ICD matched the staged hashes.
+
+The guest agent stopped answering in the optional D3D11 phase. The
+logs contain no D3D11 process exit or pixels. A subsequent boot did not
+restore the agent or console in time for Mesa gears and resize. The
+controls establish large-window solid output on this configuration.
+The live pitch was unmeasured, so attribution to the pitch change
+remains open. Rollback restored signed .334/.354 at Code 0 with the
+original live VGA-primary topology. Evidence is in the G04 .348
+worktree under `out/g04-348.F9F6hT/`.
+
 ### Native FP16 qualification
 
 G03 qualified standalone test-signed WDDM .338 from `ac5d707`. NVIDIA
