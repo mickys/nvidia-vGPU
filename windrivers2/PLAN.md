@@ -30,12 +30,24 @@ All 958 NVIDIA Present calls returned `0x087A0001` (`DXGI_STATUS_OCCLUDED`),
 with a healthy device and process exit 0. The WARP reference showed the
 textured cube, recorded a window resize, and exited 0 after 13,014 render-loop
 iterations. The NVIDIA exit and iteration count leave visible hardware
-rendering unqualified. Future comparison needs the window's output ownership
-and unobscured client area confirmed alongside each Present status before
-attributing this result to the existing gray-flip defect.
+rendering unqualified.
+
+A separate .344 NVIDIA HWND discard control on the 1280×800 console
+returned `S_OK` on both Presents, stayed device-healthy, and exited 0.
+The probe owned all five desktop sample points on each frame. All ten
+samples matched within one RGB code value. The control and Tutorial07
+both loaded the same Driver Store UMD (SHA-256
+`854addf9bc3e2764ba325773e317343e644ed05e5f445a6c5fd5ac29a5132d2`).
+This establishes that ordinary discard could display the control's
+frames on that console. A matched Tutorial07 retest needs the window's
+output ownership and unobscured client area recorded alongside its Present
+results to isolate the occluded path.
 
 Evidence is in `/mnt/data/g02-344/evidence/`, including
-`nvidia2-pipe-fixed.log`, `warp2-pipe-fixed.log`, and the contact sheets.
+`nvidia2-pipe-fixed.log`, `warp2-pipe-fixed.log`,
+`direct-pipe-fixed.log`, and the contact sheets. `SOURCE-REVISION`
+identifies the .344 bundle as `d853766`. These runs did not exercise
+the corrected .345 submission behavior.
 
 ### Native FP16 qualification
 
