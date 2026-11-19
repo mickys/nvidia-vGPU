@@ -980,10 +980,9 @@ static HRESULT APIENTRY osvgpu_dxgi_blt(DXGI_DDI_ARG_BLT *args)
         (destination = osvgpu_dxgi_resource(args->hDstResource, device)) == NULL)
         return E_INVALIDARG;
     if (source == destination || source->mapped || destination->mapped ||
-        source->desc.format == OSVGPU_DXGI_FORMAT_RGB10A2_UNORM ||
-        destination->desc.format == OSVGPU_DXGI_FORMAT_RGB10A2_UNORM ||
-        source->desc.format == OSVGPU_DXGI_FORMAT_RGBA16_FLOAT ||
-        destination->desc.format == OSVGPU_DXGI_FORMAT_RGBA16_FLOAT ||
+        !OSVGPU_ESCAPE_FORMAT_IS_RGBA8(source->desc.format) ||
+        !OSVGPU_ESCAPE_FORMAT_IS_RGBA8(destination->desc.format) ||
+        source->desc.flags != 0 || destination->desc.flags != 0 ||
         args->SrcSubresource != 0 || args->DstSubresource != 0 ||
         args->Rotate != DXGI_DDI_MODE_ROTATION_IDENTITY ||
         (args->Flags.Value & ~0x0eu) != 0 ||
