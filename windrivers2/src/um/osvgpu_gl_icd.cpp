@@ -397,15 +397,21 @@ void APIENTRY load_identity()
         *matrix = identity_matrix;
 }
 
-void APIENTRY load_matrixf(const GLfloat *values)
+template<typename Scalar>
+void APIENTRY load_matrix(const Scalar *values)
 {
     if (auto *matrix = matrix_for_update()) {
-        if (values) memcpy(matrix->values, values, sizeof(matrix->values));
-        else set_error(GL_INVALID_VALUE);
+        if (!values) {
+            set_error(GL_INVALID_VALUE);
+            return;
+        }
+        for (unsigned i = 0; i < 16; ++i)
+            matrix->values[i] = static_cast<GLfloat>(values[i]);
     }
 }
 
-void APIENTRY mult_matrixf(const GLfloat *values)
+template<typename Scalar>
+void APIENTRY mult_matrix(const Scalar *values)
 {
     if (auto *matrix = matrix_for_update()) {
         if (!values) {
@@ -413,7 +419,8 @@ void APIENTRY mult_matrixf(const GLfloat *values)
             return;
         }
         Matrix right;
-        memcpy(right.values, values, sizeof(right.values));
+        for (unsigned i = 0; i < 16; ++i)
+            right.values[i] = static_cast<GLfloat>(values[i]);
         *matrix = multiply(*matrix, right);
     }
 }
@@ -459,7 +466,8 @@ void APIENTRY frustum(GLdouble left, GLdouble right, GLdouble bottom, GLdouble t
     *matrix = multiply(*matrix, transform);
 }
 
-void APIENTRY rotatef(GLfloat angle, GLfloat x, GLfloat y, GLfloat z)
+template<typename Scalar>
+void APIENTRY rotate(Scalar angle, Scalar x, Scalar y, Scalar z)
 {
     auto *matrix = matrix_for_update();
     if (!matrix)
@@ -481,22 +489,24 @@ void APIENTRY rotatef(GLfloat angle, GLfloat x, GLfloat y, GLfloat z)
     *matrix = multiply(*matrix, transform);
 }
 
-void APIENTRY translatef(GLfloat x, GLfloat y, GLfloat z)
+template<typename Scalar>
+void APIENTRY translate(Scalar x, Scalar y, Scalar z)
 {
     Matrix transform = identity_matrix;
     transform.values[12] = x;
     transform.values[13] = y;
     transform.values[14] = z;
-    mult_matrixf(transform.values);
+    mult_matrix(transform.values);
 }
 
-void APIENTRY scalef(GLfloat x, GLfloat y, GLfloat z)
+template<typename Scalar>
+void APIENTRY scale(Scalar x, Scalar y, Scalar z)
 {
     Matrix transform = identity_matrix;
     transform.values[0] = x;
     transform.values[5] = y;
     transform.values[10] = z;
-    mult_matrixf(transform.values);
+    mult_matrix(transform.values);
 }
 
 void APIENTRY push_matrix()
@@ -794,15 +804,20 @@ const osvgpu_gl_dispatch &dispatch()
         entries.slots[OSVGPU_GL_GET_STRING] = reinterpret_cast<PROC>(get_string);
         entries.slots[OSVGPU_GL_FRUSTUM] = reinterpret_cast<PROC>(frustum);
         entries.slots[OSVGPU_GL_LOAD_IDENTITY] = reinterpret_cast<PROC>(load_identity);
-        entries.slots[OSVGPU_GL_LOAD_MATRIXF] = reinterpret_cast<PROC>(load_matrixf);
+        entries.slots[OSVGPU_GL_LOAD_MATRIXF] = reinterpret_cast<PROC>(load_matrix<GLfloat>);
+        entries.slots[OSVGPU_GL_LOAD_MATRIXD] = reinterpret_cast<PROC>(load_matrix<GLdouble>);
         entries.slots[OSVGPU_GL_MATRIX_MODE] = reinterpret_cast<PROC>(matrix_mode);
-        entries.slots[OSVGPU_GL_MULT_MATRIXF] = reinterpret_cast<PROC>(mult_matrixf);
+        entries.slots[OSVGPU_GL_MULT_MATRIXF] = reinterpret_cast<PROC>(mult_matrix<GLfloat>);
+        entries.slots[OSVGPU_GL_MULT_MATRIXD] = reinterpret_cast<PROC>(mult_matrix<GLdouble>);
         entries.slots[OSVGPU_GL_ORTHO] = reinterpret_cast<PROC>(ortho);
         entries.slots[OSVGPU_GL_POP_MATRIX] = reinterpret_cast<PROC>(pop_matrix);
         entries.slots[OSVGPU_GL_PUSH_MATRIX] = reinterpret_cast<PROC>(push_matrix);
-        entries.slots[OSVGPU_GL_ROTATEF] = reinterpret_cast<PROC>(rotatef);
-        entries.slots[OSVGPU_GL_SCALEF] = reinterpret_cast<PROC>(scalef);
-        entries.slots[OSVGPU_GL_TRANSLATEF] = reinterpret_cast<PROC>(translatef);
+        entries.slots[OSVGPU_GL_ROTATEF] = reinterpret_cast<PROC>(rotate<GLfloat>);
+        entries.slots[OSVGPU_GL_ROTATED] = reinterpret_cast<PROC>(rotate<GLdouble>);
+        entries.slots[OSVGPU_GL_SCALEF] = reinterpret_cast<PROC>(scale<GLfloat>);
+        entries.slots[OSVGPU_GL_SCALED] = reinterpret_cast<PROC>(scale<GLdouble>);
+        entries.slots[OSVGPU_GL_TRANSLATEF] = reinterpret_cast<PROC>(translate<GLfloat>);
+        entries.slots[OSVGPU_GL_TRANSLATED] = reinterpret_cast<PROC>(translate<GLdouble>);
         entries.slots[OSVGPU_GL_VIEWPORT] = reinterpret_cast<PROC>(viewport);
         return entries;
     }();

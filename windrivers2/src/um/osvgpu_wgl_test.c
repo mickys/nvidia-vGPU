@@ -205,10 +205,15 @@ static BOOL check_triangle(const GLubyte color[4])
     return TRUE;
 }
 
-static BOOL check_matrices(void)
+static BOOL check_matrices(BOOL double_parameters)
 {
     const GLfloat identity[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
     const GLfloat shift[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0.25f, 0.25f, 0, 1};
+    GLdouble identity_double[16], shift_double[16];
+    for (unsigned i = 0; i < 16; ++i) {
+        identity_double[i] = identity[i];
+        shift_double[i] = shift[i];
+    }
     const GLubyte green[4] = {0, 255, 0, 255};
     glClearColor(0, 0, 0, 1);
     glClear(GL_COLOR_BUFFER_BIT);
@@ -217,10 +222,17 @@ static BOOL check_matrices(void)
     glOrtho(0, 2, 0, 2, -1, 1);
     glMatrixMode(GL_MODELVIEW);
     glPushMatrix();
-    glLoadMatrixf(identity);
-    glScalef(2, 2, 1);
-    glMultMatrixf(shift);
-    glTranslatef(0.25f, 0.25f, 0);
+    if (double_parameters) {
+        glLoadMatrixd(identity_double);
+        glScaled(2, 2, 1);
+        glMultMatrixd(shift_double);
+        glTranslated(0.25, 0.25, 0);
+    } else {
+        glLoadMatrixf(identity);
+        glScalef(2, 2, 1);
+        glMultMatrixf(shift);
+        glTranslatef(0.25f, 0.25f, 0);
+    }
     glBegin(GL_TRIANGLES);
     glColor3ub(0, 255, 0);
     glVertex2f(-0.5f, -0.5f);
@@ -237,7 +249,7 @@ static BOOL check_matrices(void)
     return modelview == 1 && projection == 1 && check_triangle(green);
 }
 
-static BOOL check_perspective(void)
+static BOOL check_perspective(BOOL double_parameters)
 {
     const GLubyte red[4] = {255, 0, 0, 255};
     glClearColor(0, 0, 0, 1);
@@ -248,7 +260,10 @@ static BOOL check_perspective(void)
     glMatrixMode(GL_MODELVIEW);
     glPushMatrix();
     glTranslatef(0, 0, -2);
-    glRotatef(180, 0, 0, 2);
+    if (double_parameters)
+        glRotated(180, 0, 0, 2);
+    else
+        glRotatef(180, 0, 0, 2);
     glBegin(GL_TRIANGLES);
     glColor3ub(255, 0, 0);
     glVertex3f(2, 2, 0);
@@ -401,7 +416,8 @@ int main(int argc, char **argv)
     }
     if (check_pixels(generic) &&
         (generic || (check_initial_state() && check_viewport() && check_resize(wnd) &&
-                     check_matrices() && check_perspective() &&
+                     check_matrices(FALSE) && check_matrices(TRUE) &&
+                     check_perspective(FALSE) && check_perspective(TRUE) &&
                      check_draw_and_swap(wnd, dc, frames))))
         result = 0;
 done:
