@@ -2611,6 +2611,7 @@ static NTSTATUS NTAPI osvgpu_wddm_start_device(
                                  (ULONGLONG)(ULONG)status);
         osvgpu_wddm_record_start_phase(5, status);
         if (!NT_SUCCESS(status)) {
+            osvgpu_wddm_unmap_bar(adapter);
             osvgpu_wddm_record_start_trace(10, status);
             return status;
         }
