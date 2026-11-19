@@ -316,5 +316,30 @@ static void test_mip_copies(void)
     assert(mip_copy_b[2048]==0xa5);
     osvgpu_copy_region(dh,bh,0,0,0,0,ah,0,&self_box);
     assert(d.last_error==E_INVALIDARG);
+    /* Eight-byte texels cross sectors at different source and destination x. */
+    assert(!osvgpu_color_mip_layout_make(OSVGPU_DXGI_FORMAT_RGBA16_FLOAT,9,9,1,&layout));
+    a.desc.format=b.desc.format=DXGI_FORMAT_R16G16B16A16_FLOAT;
+    a.desc.flags=b.desc.flags=OSVGPU_UMD_RESOURCE_TILED_MIPS|(1u<<OSVGPU_UMD_RESOURCE_MIP_SHIFT);
+    a.desc.width=b.desc.width=9;a.desc.height=b.desc.height=9;
+    a.desc.pitch=b.desc.pitch=layout.levels[0].row_bytes;
+    memset(mip_copy_b,0xa5,bytes);
+    for(UINT y=0;y<9;++y)for(UINT x=0;x<9;++x){
+        uint32_t offset;
+        const uint64_t value=UINT64_C(0x0123456789ab0000)|(y<<8)|x;
+        assert(!osvgpu_mip_texel_offset(&layout,0,x,y,&offset));
+        memcpy(mip_copy_a+offset,&value,sizeof(value));
+    }
+    const D3D10_DDI_BOX fp16_box={1,6,0,7,9,1};
+    osvgpu_copy_region(dh,bh,0,2,5,0,ah,0,&fp16_box);
+    assert(d.last_error==S_OK);
+    for(UINT y=0;y<9;++y)for(UINT x=0;x<9;++x){
+        uint32_t offset;
+        uint64_t value,expected=UINT64_C(0xa5a5a5a5a5a5a5a5);
+        if(x>=2 && x<8 && y>=5 && y<8)
+            expected=UINT64_C(0x0123456789ab0000)|((y+1)<<8)|(x-1);
+        assert(!osvgpu_mip_texel_offset(&layout,0,x,y,&offset));
+        memcpy(&value,mip_copy_b+offset,sizeof(value));
+        assert(value==expected);
+    }
     free(mip_copy_a);free(mip_copy_b);
 }
