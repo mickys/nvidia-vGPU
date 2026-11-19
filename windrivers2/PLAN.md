@@ -10,7 +10,7 @@ Use the following cases to establish completion.
 | Install and rollback | Complete signed media, deterministic base and optional extension selection, and Code 0 after install and rollback on the assigned guests | Test-signed cold installs work. Live rebind can produce Code 43. Microsoft signing access is unavailable. |
 | Warm restart and recovery | Three consecutive ordinary Windows restarts at Code 0 without cycling the mdev, plus successful recovery from a graphics timeout and a verified post-recovery draw | Inherited ring descriptors block startup. Timeout recovery is unsupported. Preserve the ring ownership check until host quiescence is established. |
 | Desktop | Correct visible pixels on native discard, HWND flip sequential, HWND flip discard, and attached DirectComposition, with a sustained session and no device loss or shell crash | Discard has passed 362 samples on G01. Flip shows gray on G01 and G03 despite correct pre-present pixels. Application-owned shared textures passed on G01. |
-| Direct3D applications | Native D3D10/11 controls with verified readbacks, plus a representative hardware game or benchmark with visible output through launch, rendering and resize | Combined .340 textured MRT and FP16 passed. .343 FP16 and event-query shared handoff passed. G02 .344 initialized D3D11 Tutorial07, but all 958 NVIDIA Presents reported `DXGI_STATUS_OCCLUDED`. The games path has an unresolved TDR. |
+| Direct3D applications | Native D3D10/11 controls with verified readbacks, plus a representative hardware game or benchmark with visible output through launch, rendering and resize | Combined .340 textured MRT and FP16 passed. .343 FP16 and event-query shared handoff passed. G02 .345 Tutorial07 returned `DXGI_STATUS_OCCLUDED` on all 955 NVIDIA Presents on the VGA console. The games path has an unresolved TDR. |
 | Stock browsers | Hardware WebGL 1 and 2 in a stock browser with sandbox and application control enabled, identified hardware adapter, exact readback and visible canvas | G03 .344 native ANGLE returned exact NVIDIA pixels. Sandboxed Brave hardware WebGL 2 failed before context creation. Code Integrity rejected the compiler DLL in each of the three GPU processes that logged a fatal Viz error. WARP passed. |
 | OpenGL | Standard WGL loads the signed opt-in ICD, renders a representative OpenGL application and passes visible swaps, resize and an exact readback suite | G04 .354 passed exact display-list readbacks and 300 swaps with 20 desktop samples per hardware format. Mesa wglgears reached hardware D16 swaps, but paired readback found colored geometry in the back buffer and almost none in the owned desktop samples. Application resize remains open. |
 
@@ -78,9 +78,25 @@ Evidence is in `/mnt/data/g02-344/evidence/`, including
 identifies the .344 bundle as `d853766`. The loaded SYS, UMD, and shader
 compiler hashes matched the package. Host and guest checks verified
 rollback to the original diagnostic child and .325 at Code 0, with the
-unsuffixed domain powered off. Corrected .345 submission still needs
-native qualification. The collected archive is
+unsuffixed domain powered off. The collected archive is
 `/mnt/data/g02-344-evidence.tar.gz`.
+
+The corrected signed .345 bundle (`9993a54`) passed NVIDIA mixed MRT at
+FL10.1 with 131,072 exact texel comparisons across 32 frames and native
+exit 0. The running miniport and the loaded UMD and shader compiler
+matched the signed package hashes. Tutorial07 ran on the NVIDIA render
+adapter with its foreground window on the VGA console. It owned all nine
+sampled client points before and after resize, yet all 955 Presents
+returned `DXGI_STATUS_OCCLUDED` and the client stayed blank. The process
+exited 0 with a healthy device. WARP displayed the cube on the same
+console. A matched run on a NVIDIA-owned display is needed to distinguish
+output ownership from application-specific presentation behavior.
+
+The first attempt lost the guest agent before the workloads. The
+fresh-overlay retry completed the workloads and restored the original
+diagnostic child's disk chain, EFI and TPM, with .325 at Code 0 on both
+adapters and the unsuffixed domain powered off. The archive is
+`/root/.t3/worktrees/vgpu-drivers/t3-b04c4536/windrivers2/tmp/g02-345/g02-345-evidence.tar.gz`.
 
 ### G03 Brave hardware WebGL 2 on .344
 
