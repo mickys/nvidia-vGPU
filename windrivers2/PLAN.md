@@ -11,7 +11,7 @@ Use the following cases to establish completion.
 | Warm restart and recovery | Three consecutive ordinary Windows restarts at Code 0 without cycling the mdev, plus successful recovery from a graphics timeout and a verified post-recovery draw | Inherited ring descriptors block startup. Timeout recovery is unsupported. Preserve the ring ownership check until host quiescence is established. |
 | Desktop | Correct visible pixels on native discard, HWND flip sequential, HWND flip discard, and attached DirectComposition, with a sustained session and no device loss or shell crash | Discard has passed 362 samples on G01. Flip shows gray on G01 and G03 despite correct pre-present pixels. Application-owned shared textures passed on G01. |
 | Direct3D applications | Native D3D10/11 controls with verified readbacks, plus a representative hardware game or benchmark with visible output through launch, rendering and resize | Combined .340 textured MRT and FP16 passed. .343 FP16 and event-query shared handoff passed. G02 .344 initialized D3D11 Tutorial07, but all 958 NVIDIA Presents reported `DXGI_STATUS_OCCLUDED`. The games path has an unresolved TDR. |
-| Stock browsers | Hardware WebGL 1 and 2 in a stock browser with sandbox and application control enabled, identified hardware adapter, exact readback and visible canvas | WARP passes. Brave hardware fails before context creation. Code Integrity signing rejection and Viz failure require separate evidence. |
+| Stock browsers | Hardware WebGL 1 and 2 in a stock browser with sandbox and application control enabled, identified hardware adapter, exact readback and visible canvas | G03 .344 native ANGLE returned exact NVIDIA pixels. Sandboxed Brave hardware WebGL 2 failed before context creation. Code Integrity rejected the compiler DLL in each of the three GPU processes that logged a fatal Viz error. WARP passed. |
 | OpenGL | Standard WGL loads the signed opt-in ICD, renders a representative OpenGL application and passes visible swaps, resize and an exact readback suite | G04 .353 passed exact lighting, culling and D16 readbacks, plus 300 swaps and 20 desktop samples on each hardware format. Mesa wglgears selects hardware D16 and reaches the unsupported display-list setup. |
 
 Treat flip presentation and warm restart as the highest-priority driver defects.
@@ -59,6 +59,32 @@ rollback to the original diagnostic child and .325 at Code 0, with the
 unsuffixed domain powered off. Corrected .345 submission still needs
 native qualification. The collected archive is
 `/mnt/data/g02-344-evidence.tar.gz`.
+
+### G03 Brave hardware WebGL 2 on .344
+
+Native ANGLE returned the expected clear and four exact draw samples on
+NVIDIA and WARP. The wrapper did not record native process exit codes.
+Sandboxed Brave's NVIDIA attempt failed to create the WebGL 2 context.
+The WARP retry passed all twelve sampled RGBA values and showed the
+workload on the desktop.
+
+In the retry, Code Integrity event 3033 recorded a signing-level
+rejection of `osvgpu-shader-compiler.dll` in the same process as each
+fatal Viz message. Comparing UTC event times and the guest's UTC+02:00
+browser timestamps gives these approximate intervals.
+
+| GPU PID | Time from compiler DLL rejection to fatal Viz log |
+| --- | ---: |
+| 6948 | 13.699 s |
+| 3156 | 0.275 s |
+| 7072 | 0.183 s |
+
+PID 6716 separately logged a rejection of `osvgpu-wddm-umd.dll`.
+The correlation establishes a signing obstacle inside the crashing
+GPU processes. It does not establish that the compiler rejection caused
+the invalid Skia backend format or identify a failed DXGI format.
+Evidence is in `/mnt/data/g03-344/evidence.zip` and
+`/mnt/data/g03-344/browser-results.txt`.
 
 ### Native FP16 qualification
 
