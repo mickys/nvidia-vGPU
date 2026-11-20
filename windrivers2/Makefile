@@ -395,8 +395,12 @@ $(BUILD)/osvgpu-umd-probe.exe: src/um/osvgpu_umd_probe.c include/osvgpu/umd_prot
 	$(WINCC) -std=c11 -Wall -Wextra -Werror -Iinclude -municode -o $@ $<
 
 # Standalone public and internal-gate replays using the G03 archives.
+SHADER_OWNERSHIP_HEADERS := include/dxmini.h \
+  $(addprefix include/osvgpu/,compiler.h draw.h escape.h mip_layout.h shader.h texture.h umd_protocol.h wire.h) \
+  $(addprefix src/um/osvgpu_umd_,copy.inc draw.inc mip.inc pipeline.inc shader.inc states.inc)
+
 $(BUILD)/test_umd_shader_ownership_geometry.exe: SHADER_GEOMETRY_FLAGS = -DOSVGPU_INTERNAL_GEOMETRY_DRAW=1
-$(BUILD)/test_umd_shader_ownership.exe $(BUILD)/test_umd_shader_ownership_geometry.exe: tests/test_umd_shader_ownership.c $(wildcard src/um/osvgpu_umd_*.inc) src/um/osvgpu_umd_stub.c src/shader.c src/draw.c src/wire.c
+$(BUILD)/test_umd_shader_ownership.exe $(BUILD)/test_umd_shader_ownership_geometry.exe: tests/test_umd_shader_ownership.c $(SHADER_OWNERSHIP_HEADERS) src/um/osvgpu_umd_stub.c src/shader.c src/draw.c src/wire.c Makefile
 	mkdir -p $(BUILD)
 	$(WINCC) -std=c11 -Wall -Wextra -Werror -Iinclude \
 	  -DD3D_UMD_INTERFACE_VERSION=$(OSVGPU_D3D_UMD_INTERFACE_VERSION) \
