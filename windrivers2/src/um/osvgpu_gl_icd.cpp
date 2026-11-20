@@ -3412,24 +3412,33 @@ void APIENTRY interleaved_arrays(GLenum format, GLsizei stride, const GLvoid *po
         set_error(GL_INVALID_VALUE);
         return;
     }
-    if (format != GL_T2F_C4UB_V3F && format != GL_T2F_C3F_V3F && format != GL_C3F_V3F) {
+    const bool normals = format == GL_N3F_V3F || format == GL_T2F_N3F_V3F;
+    if (!normals && format != GL_T2F_C4UB_V3F && format != GL_T2F_C3F_V3F &&
+        format != GL_C3F_V3F) {
         set_error(GL_INVALID_OPERATION);
         return;
     }
     const auto base = reinterpret_cast<uintptr_t>(pointer);
-    const bool texcoords = format != GL_C3F_V3F;
+    const bool texcoords = format != GL_C3F_V3F && format != GL_N3F_V3F;
     const bool byte_color = format == GL_T2F_C4UB_V3F;
-    const size_t color_offset = texcoords ? 2 * sizeof(GLfloat) : 0;
-    const size_t vertex_offset = color_offset + (byte_color ? 4 : 3 * sizeof(GLfloat));
+    const size_t attribute_offset = texcoords ? 2 * sizeof(GLfloat) : 0;
+    const size_t vertex_offset = attribute_offset + (byte_color ? 4 : 3 * sizeof(GLfloat));
     const GLsizei array_stride = stride ? stride : static_cast<GLsizei>(vertex_offset + 3 * sizeof(GLfloat));
     const auto pitch = static_cast<size_t>(array_stride);
+    const auto address = [base](size_t offset) {
+        return base && UINTPTR_MAX - base >= offset ? base + offset : 0;
+    };
     auto &arrays = current->arrays;
-    arrays.vertex = {base && UINTPTR_MAX - base >= vertex_offset ? base + vertex_offset : 0,
-                     pitch, 3, GL_FLOAT, array_stride};
-    arrays.color = {base && UINTPTR_MAX - base >= color_offset ? base + color_offset : 0,
-                    pitch, byte_color ? 4u : 3u,
-                    static_cast<GLenum>(byte_color ? GL_UNSIGNED_BYTE : GL_FLOAT), array_stride};
-    arrays.enabled = (arrays.enabled & array_fog) | array_vertex | array_color;
+    arrays.vertex = {address(vertex_offset), pitch, 3, GL_FLOAT, array_stride};
+    arrays.enabled = (arrays.enabled & array_fog) | array_vertex;
+    if (normals) {
+        arrays.normal = {address(attribute_offset), pitch, 3, GL_FLOAT, array_stride};
+        arrays.enabled |= array_normal;
+    } else {
+        arrays.color = {address(attribute_offset), pitch, byte_color ? 4u : 3u,
+                        static_cast<GLenum>(byte_color ? GL_UNSIGNED_BYTE : GL_FLOAT), array_stride};
+        arrays.enabled |= array_color;
+    }
     if (texcoords) {
         arrays.texcoord = {base, pitch, 2, GL_FLOAT, array_stride};
         arrays.enabled |= array_texcoord;
