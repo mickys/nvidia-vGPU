@@ -523,14 +523,14 @@ static inline int osvgpu_bc3_srgb_material_bindings(const struct osvgpu_draw_tex
         t->sampler_mask[1] == 1 && !t->sampler_mask[0];
 }
 
-/* The bounded InstancingFX11 material uses just PS t0/s0. */
+/* The bounded InstancingFX11 material and sky use just PS t0/s0. */
 static inline int osvgpu_bc1_mip_material_bindings(const struct osvgpu_draw_textures *t)
 {
     return t->srv_mask[1][0] == 1 && !t->srv_mask[1][1] && !t->srv_mask[1][2] &&
         !t->srv_mask[1][3] && t->sampler_mask[1] == 1;
 }
 
-static inline int osvgpu_bc1_mip_aniso(const struct osvgpu_texture_sampler *s)
+static inline int osvgpu_bc1_aniso_sampler(const struct osvgpu_texture_sampler *s)
 {
     return s->mip_filter == OSVGPU_SAMPLER_ANISO_LAST &&
         s->min_linear && s->mag_linear && s->address_u == 1 &&
@@ -545,7 +545,7 @@ static inline int osvgpu_textures_validate_targets(const struct osvgpu_draw_text
     if(!t || !allocations || !count || count>OSVGPU_DRAW_MAX_ALLOCATIONS)return -1;
     for(size_t i=0;i<target_count;i++)if(targets[i]>=count)return -1;
     for(unsigned stage=0;stage<2;stage++){
-        int array_sample = 0, bc1_mip = 0;
+        int array_sample = 0, bc1_aniso = 0;
         unsigned views = 0, pitch_rgba8_views = 0, mip_rgba8_views = 0;
         if(t->sampler_mask[stage]&~0xffffu)return -1;
         for(unsigned slot=0;slot<128;slot++){
@@ -568,8 +568,12 @@ static inline int osvgpu_textures_validate_targets(const struct osvgpu_draw_text
             if (allocations[index].flags & OSVGPU_UMD_RESOURCE_TILED_BC1_SRGB) {
                 if (stage != 1 || slot != 0 || !osvgpu_bc1_mip_material_bindings(t))
                     return -1;
-                bc1_mip = 1;
+                bc1_aniso = 1;
             }
+            if (OSVGPU_BC1_PITCH_ANISO_BUILD && stage == 1 && slot == 0 &&
+                (allocations[index].flags & OSVGPU_UMD_RESOURCE_LINEAR_BC1_SRGB) &&
+                osvgpu_bc1_mip_material_bindings(t))
+                bc1_aniso = 1;
             if (v->format == OSVGPU_DXGI_FORMAT_BC3_UNORM_SRGB &&
                 (stage != 1 || slot != 0 || !osvgpu_bc3_srgb_material_bindings(t)))
                 return -1;
@@ -600,7 +604,7 @@ static inline int osvgpu_textures_validate_targets(const struct osvgpu_draw_text
                     shadow->height, shadow->flags)) return -1;
                 continue;
             }
-            if (bc1_mip && osvgpu_bc1_mip_aniso(s))
+            if (bc1_aniso && osvgpu_bc1_aniso_sampler(s))
                 continue;
             if ((s->mip_filter == OSVGPU_SAMPLER_MIP_LINEAR_ANISO_16 &&
                  (stage != 1 || views != 1 || pitch_rgba8_views != 1)) ||

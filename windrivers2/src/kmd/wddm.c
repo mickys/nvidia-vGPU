@@ -2992,6 +2992,8 @@ static NTSTATUS APIENTRY osvgpu_wddm_query_adapter_info(
             info->features |= OSVGPU_UMD_FEATURE_BC3_SAMPLE;
         if (OSVGPU_INTERNAL_RG32_ARRAY_STORAGE)
             info->features |= OSVGPU_UMD_FEATURE_RG32_ARRAY_STORAGE;
+        if (OSVGPU_BC1_PITCH_ANISO_BUILD)
+            info->features |= OSVGPU_UMD_FEATURE_BC1_PITCH_ANISO;
         if (OSVGPU_BC1_MIP_SAMPLE_BUILD)
             info->features |= OSVGPU_UMD_FEATURE_TILED_BC1_SRGB;
         if (OSVGPU_INTERNAL_BC1_SRGB_SAMPLE)
