@@ -2558,6 +2558,7 @@ static void APIENTRY osvgpu_set_render_targets(
 {
     osvgpu_umd_device *device = osvgpu_device_from_handle(handle);
     osvgpu_umd_rtv *resolved[8];
+    BOOL msaa = FALSE;
     if (!device) return;
     if (count > 8 || clear > 8-count || (count && !views)) {
         osvgpu_shader_error(device); return;
@@ -2566,9 +2567,16 @@ static void APIENTRY osvgpu_set_render_targets(
         resolved[i] = views[i].pDrvPrivate;
         if (resolved[i] && (resolved[i]->magic != OSVGPU_UMD_VIEW_HANDLE_MAGIC ||
             !resolved[i]->resource || resolved[i]->resource->device != device ||
-            !resolved[i]->resource->allocated ||
-            (resolved[i]->resource->desc.flags == OSVGPU_UMD_RESOURCE_RGBA8_4X &&
-             (i != 0 || count != 1 || depth.pDrvPrivate)))) {
+            !resolved[i]->resource->allocated)) {
+            osvgpu_shader_error(device); return;
+        }
+        if (!resolved[i]) continue;
+        if (resolved[i]->resource->desc.flags == OSVGPU_UMD_RESOURCE_RGBA8_4X) {
+            if (i || depth.pDrvPrivate) {
+                osvgpu_shader_error(device); return;
+            }
+            msaa = TRUE;
+        } else if (msaa) {
             osvgpu_shader_error(device); return;
         }
     }
@@ -2584,7 +2592,8 @@ static void APIENTRY osvgpu_set_render_targets(
     device->depth_view = depth_view;
     if (count) memcpy(device->render_targets,resolved,count*sizeof(*resolved));
     if (clear) memset(device->render_targets+count,0,clear*sizeof(*resolved));
-    device->render_target_count = count;
+    /* Null trailing slots do not make a slot-zero 4x target an MRT draw. */
+    device->render_target_count = msaa ? 1 : count;
 }
 
 #include "osvgpu_umd_mip.inc"
