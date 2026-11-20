@@ -308,6 +308,57 @@ static void test_float_target(uint32_t format, uint32_t target_format)
     assert(osvgpu_draw_validate(&d,a,4,NULL) == OSVGPU_DRAW_INVALID);
 }
 
+static void test_squidroom_packed_vertex(void)
+{
+    struct osvgpu_wddm_draw d = fixture();
+    struct osvgpu_draw_allocation a[] = {
+        {0x100000,4096,0,32,16,128,28},
+        {0x200000,4096,OSVGPU_UMD_RESOURCE_BUFFER,240,1,240,0},
+        {0x300000,4096,OSVGPU_UMD_RESOURCE_BUFFER,384,1,384,0},
+        {0x400000,4096,OSVGPU_UMD_RESOURCE_BUFFER,72,1,128,0},
+    };
+    d.buffers[0].stride = 24;
+    d.attribute_count = 4;
+    d.attributes[0] = (struct osvgpu_draw_attribute){0,0,0,6,0,0};
+    d.attributes[1] = (struct osvgpu_draw_attribute){1,0,12,OSVGPU_DXGI_FORMAT_RGB10A2_UNORM,0,0};
+    d.attributes[2] = (struct osvgpu_draw_attribute){2,0,16,34,0,0};
+    d.attributes[3] = (struct osvgpu_draw_attribute){3,0,20,OSVGPU_DXGI_FORMAT_RGB10A2_UNORM,0,0};
+
+    uint32_t push[OSVGPU_C997_VERTEX_STATE_DWORDS];
+    size_t words;
+    check(d, a, 0, 0);
+    assert(!osvgpu_encode_c997_vertex_state(&d, a, 4, push, sizeof(push)/sizeof(*push), &words));
+    const uint32_t expected[] = {0x38400000,0x16000600,0x39e00800,0x16000a00};
+    unsigned seen = 0;
+    for (size_t i = 0; i < words;) {
+        const uint32_t header = push[i++];
+        const uint32_t count = (header >> 16) & 0x1fff;
+        const uint32_t method = (header & 0x1fff) * 4;
+        assert(count <= words-i);
+        if (method == 0x1c00) {
+            assert(push[i] == 0x1018 && push[i+2] == 0x400000);
+            seen |= 1;
+        } else if (method == 0x1160) {
+            assert(count == 32 && !memcmp(push+i, expected, sizeof(expected)));
+            seen |= 2;
+        }
+        i += count;
+    }
+    assert(seen == 3);
+    --a[3].width;
+    check(d, a, OSVGPU_DRAW_UNSUPPORTED, 6);
+    ++a[3].width;
+    d.attributes[1].format = 25; /* R10G10B10A2_UINT is a different fetch type. */
+    check(d, a, OSVGPU_DRAW_UNSUPPORTED, 6);
+    d.attributes[1].format = OSVGPU_DXGI_FORMAT_RGB10A2_UNORM;
+    d.attributes[2].format = 33; /* R16G16_TYPELESS */
+    check(d, a, OSVGPU_DRAW_UNSUPPORTED, 6);
+    d.attributes[2].format = 34;
+    d.attributes[3].reg = 2;
+    check(d, a, OSVGPU_DRAW_INVALID, 6);
+    puts("SquidRoom packed attributes: UNORM RGB order, half-float UV, stride, offsets and bounds passed");
+}
+
 static void test_packed_hdr_vertex_color(void)
 {
     const uint32_t format = OSVGPU_DXGI_FORMAT_RGBA16_FLOAT;
@@ -690,6 +741,7 @@ int main(void)
     test_color_attachments();
     test_float_target(OSVGPU_DXGI_FORMAT_RGBA16_FLOAT, 0xcau);
     test_float_target(OSVGPU_DXGI_FORMAT_RG32_FLOAT, 0xcbu);
+    test_squidroom_packed_vertex();
     test_packed_hdr_vertex_color();
     test_mrt_draw();
     test_textured_mrt_draw();
@@ -717,7 +769,7 @@ int main(void)
     d=fixture();d.buffers[31].stride=1;check(d,a,-1,5);
     d=fixture();d.attributes[1].reg=0;check(d,a,-1,6);
     d=fixture();d.attributes[1].slot=32;check(d,a,-1,6);
-    d=fixture();d.attributes[0].format=34;check(d,a,-2,6);
+    d=fixture();d.attributes[0].format=35;check(d,a,-2,6);
     d=fixture();d.attributes[1].offset=17;check(d,a,-2,6);
     d=fixture();d.buffers[0].offset=UINT32_MAX;check(d,a,-1,5);
     d=fixture();d.attributes[0].offset=UINT32_MAX;check(d,a,-2,6);
