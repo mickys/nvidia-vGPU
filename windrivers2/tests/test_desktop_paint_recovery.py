@@ -77,7 +77,8 @@ class GuestRetrievalTest(unittest.TestCase):
     def test_resume_after_partial_transfer_timeout(self):
         for change in ("unchanged", "identity", "state", "last_run", "result",
                        "replaced", "removed", "local", "retry_timeout", "late_inventory",
-                       "late_identity", "overlap", "failed_inventory", "one_pair", "prelaunch",
+                       "late_identity", "overlap", "failed_inventory", "malformed_inventory",
+                       "original_overlap", "malformed_status", "invalid_status", "one_pair", "prelaunch",
                        "missing_file", "wrong_probe"):
             with self.subTest(change=change):
                 self.check_interrupted_resume(change)
@@ -120,6 +121,17 @@ class GuestRetrievalTest(unittest.TestCase):
                 status = json.loads(files["probe-status.json"])
                 status["sha256"] = "0" * 64
                 files["probe-status.json"] = json.dumps(status).encode()
+            if change == "malformed_status":
+                files["probe-status.json"] = b'{"probe_pid":'
+            if change == "invalid_status":
+                status = json.loads(files["probe-status.json"])
+                status.update(probe_pid=None)
+                files["probe-status.json"] = json.dumps(status).encode()
+            malformed_inventory = iter((
+                "{", "null", "[]", '{"unknown":"' + "0" * 64 + '"}',
+                '{"stdout.log":null}', '{"stdout.log":"invalid"}',
+                '{"stdout.log":"' + "0" * 64 + '","stdout.log":"' + "1" * 64 + '"}',
+            ))
             phases = []
             pulls = []
             offsets = {}
@@ -162,6 +174,10 @@ class GuestRetrievalTest(unittest.TestCase):
                         phases.append(phase)
                         if phase == "inventory" and change == "failed_inventory" and not resuming:
                             return 1, "", "transient inventory failure"
+                        if phase in ("inventory", "resume-verify") and change == "malformed_inventory":
+                            invalid = next(malformed_inventory, None)
+                            if invalid is not None:
+                                return 0, invalid, ""
                         if phase == "stage":
                             staging_present = True
                         if phase == "start":
@@ -215,7 +231,8 @@ class GuestRetrievalTest(unittest.TestCase):
                     name = path.name
                     self.assertEqual(str(path.parent), remote)
                     self.assertEqual(args["mode"], "rb")
-                    if change == "overlap" and resuming and name == "stdout.log":
+                    if ((change == "overlap" and resuming or change == "original_overlap")
+                            and name == "stdout.log"):
                         if not transfer_entered.is_set():
                             transfer_entered.set()
                             self.assertTrue(release_transfer.wait(5))
@@ -287,7 +304,53 @@ class GuestRetrievalTest(unittest.TestCase):
                     identity.assert_called_once()
                     self.assertEqual((run / "report.json").read_bytes(), report)
                     return
-                if change in ("prelaunch", "missing_file", "wrong_probe"):
+                if change == "original_overlap":
+                    interrupted = False
+                    with ThreadPoolExecutor(max_workers=1) as pool:
+                        original = pool.submit(guest.main)
+                        try:
+                            self.assertTrue(transfer_entered.wait(5))
+                            run, = evidence.iterdir()
+                            self.assertEqual(json.loads(guest.saved_stdout(run, "task")), terminal)
+                            prior = {path.name: path.read_bytes() for path in run.iterdir()}
+                            with self.assertRaisesRegex(RuntimeError, "already in progress"):
+                                guest.resume_probe(run)
+                            self.assertEqual({path.name: path.read_bytes() for path in run.iterdir()},
+                                             prior)
+                            self.assertEqual(phases, ["stage", "start", "task", "inventory"])
+                        finally:
+                            release_transfer.set()
+                        self.assertEqual(original.result(timeout=5), 0)
+                    self.assertEqual(pulls, list(files))
+                    self.assertEqual(outcome_at_cleanup, [0])
+                    self.assertTrue(cleaned)
+                    return
+                if change == "malformed_inventory":
+                    interrupted = False
+                    with self.assertRaises(SystemExit) as stopped:
+                        guest.main()
+                    self.assertEqual(stopped.exception.code, 1)
+                    run, = evidence.iterdir()
+                    for retry in range(7):
+                        with self.subTest(retry=retry):
+                            self.assertEqual(json.loads((run / "inventory.qga.json").read_text())
+                                             ["exitcode"], 0)
+                            self.assertFalse((run / "report.json").exists())
+                            self.assertEqual(pulls, [])
+                            self.assertTrue(task_present and staging_present)
+                            if retry < 6:
+                                with self.assertRaisesRegex(RuntimeError, "Resume with"):
+                                    guest.resume_probe(run)
+                            else:
+                                self.assertEqual(guest.resume_probe(run), 0)
+                    self.assertEqual(phases, ["stage", "start", "task", "inventory"] +
+                                     ["resume-verify"] * 7 + ["cleanup"])
+                    self.assertEqual(pulls, list(files))
+                    self.assertEqual(outcome_at_cleanup, [0])
+                    self.assertTrue(cleaned)
+                    return
+                if change in ("prelaunch", "missing_file", "wrong_probe",
+                              "malformed_status", "invalid_status"):
                     interrupted = False
                     if change == "prelaunch":
                         self.assertEqual(guest.main(), 1)
@@ -303,6 +366,13 @@ class GuestRetrievalTest(unittest.TestCase):
                     run, = evidence.iterdir()
                     report = json.loads((run / "report.json").read_text())
                     self.assertEqual(report["qualification_exit_code"], 1)
+                    if change in ("malformed_status", "invalid_status"):
+                        self.assertIn("probe_status_error", report)
+                        self.assertEqual(len(report["frames"]), 4)
+                        self.assertTrue(task_present and staging_present)
+                        with self.assertRaisesRegex(RuntimeError, "Malformed probe status"):
+                            guest.resume_probe(run)
+                        self.assertEqual(phases, ["stage", "start", "task", "inventory"])
                     for name, data in files.items():
                         self.assertEqual((run / name).read_bytes(), data)
                     return
@@ -365,6 +435,11 @@ class GuestRetrievalTest(unittest.TestCase):
                     self.assertEqual(refused.exception.code, 1)
                     self.assertIn("does not confirm termination", err.getvalue())
                     self.assertEqual(pulls, ["result.frames", "stdout.log"])
+                    for invalid in ("{", "[]", json.dumps({**terminal, "result": False})):
+                        guest.save_json(status_path, {"exitcode": 0, "stdout": invalid})
+                        with self.assertRaisesRegex(ValueError, "Malformed scheduler status"):
+                            guest.resume_probe(run)
+                        self.assertEqual(phases, ["stage", "start", "task", "inventory"])
                     status_path.write_text(saved)
 
                     prior = {path.name: path.read_bytes() for path in run.iterdir()}
@@ -381,7 +456,7 @@ class GuestRetrievalTest(unittest.TestCase):
                                 self.assertTrue(transfer_entered.wait(5))
                                 second_result = pool.submit(resume).result(timeout=5)
                                 self.assertEqual(second_result, 1)
-                                self.assertIn("Resume already in progress", err.getvalue())
+                                self.assertIn("already in progress", err.getvalue())
                                 self.assertEqual(phases, ["stage", "start", "task", "inventory",
                                                           "resume-verify"])
                                 self.assertEqual({path.name: path.read_bytes() for path in run.iterdir()

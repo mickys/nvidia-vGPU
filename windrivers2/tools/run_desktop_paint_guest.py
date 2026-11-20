@@ -3,6 +3,7 @@
 
 import argparse
 import base64
+from contextlib import contextmanager
 import fcntl
 import hashlib
 import json
@@ -92,12 +93,42 @@ def collect_file(domain, remote, name, pending, destination, inventory):
 
 def saved_stdout(run, phase):
     log = json.loads((run / f"{phase}.qga.json").read_text(encoding="utf-8"))
-    if log["exitcode"] != 0:
+    if (not isinstance(log, dict) or type(log.get("exitcode")) is not int
+            or log["exitcode"] != 0 or not isinstance(log.get("stdout"), str)):
         raise RuntimeError(f"No successful {phase} record for {run}")
     return log["stdout"]
 
 
+def inventory_entries(pairs):
+    inventory = {}
+    for name, value in pairs:
+        if (name in inventory or name not in FILES or not isinstance(value, str)
+                or not re.fullmatch(r"[0-9a-fA-F]{64}", value)):
+            raise ValueError(f"Malformed inventory entry for {name!r}")
+        inventory[name] = value.lower()
+    return inventory
+
+
+def parse_inventory(stdout):
+    inventory = json.loads(stdout, object_pairs_hook=inventory_entries)
+    if not isinstance(inventory, dict):
+        raise ValueError("Inventory must be a JSON object")
+    return inventory
+
+
+def parse_task_status(stdout):
+    try:
+        return json.loads(stdout)
+    except ValueError as error:
+        raise ValueError(f"Malformed scheduler status: {error}. Guest evidence retained.") from error
+
+
 def is_terminal(status, baseline):
+    if (not isinstance(status, dict)
+            or not isinstance(status.get("state"), str) or not status["state"].strip()
+            or not isinstance(status.get("last_run"), str) or not status["last_run"].strip()
+            or type(status.get("result")) is not int or not baseline):
+        raise ValueError("Malformed scheduler status or baseline. Guest evidence retained.")
     # SCHED_S_TASK_HAS_NOT_RUN and SCHED_S_TASK_RUNNING are scheduler statuses.
     return (status["state"] == "Ready" and status["last_run"] != baseline
             and status["result"] not in (0x41303, 0x41301))
@@ -130,6 +161,11 @@ def run_probe(args):
 
     args.evidence_dir.mkdir(parents=True, exist_ok=True)
     run = Path(tempfile.mkdtemp(prefix="desktop-paint-guest-", dir=args.evidence_dir.resolve()))
+    with run_lock(run):
+        return run_locked(args, run, expected)
+
+
+def run_locked(args, run, expected):
     token = uuid.uuid4().hex
     remote = PureWindowsPath(w11_guest.REMOTE_DIR + "-paint-" + token)
     task = "OSVGPU-DesktopPaint-" + token
@@ -162,7 +198,7 @@ Start-ScheduledTask -TaskName $t
 """).strip()
     deadline = time.monotonic() + limit_seconds + 15
     while True:
-        task_status = json.loads(powershell(args.domain, run, "task", setup + """
+        task_status = parse_task_status(powershell(args.domain, run, "task", setup + """
 $info = Get-ScheduledTaskInfo -TaskName $t
 $state = (Get-ScheduledTask -TaskName $t).State.ToString()
 @{state=$state; last_run=$info.LastRunTime.ToString('o'); result=$info.LastTaskResult} |
@@ -179,14 +215,20 @@ $state = (Get-ScheduledTask -TaskName $t).State.ToString()
 
 def resume_probe(run):
     run = run.resolve()
+    with run_lock(run):
+        return resume_locked(run)
+
+
+@contextmanager
+def run_lock(run):
     # Lock the run directory itself so there is no lock file to remove or replace.
     fd = os.open(run, os.O_RDONLY | os.O_DIRECTORY)
     try:
         try:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
-            raise RuntimeError(f"Resume already in progress for {run}") from None
-        return resume_locked(run)
+            raise RuntimeError(f"Collection or resume already in progress for {run}") from None
+        yield
     finally:
         os.close(fd)
 
@@ -200,7 +242,7 @@ def resume_locked(run):
         raise RuntimeError("Saved task and staging identities do not match")
     if (run / "cleanup.qga.json").exists():
         raise RuntimeError("Cleanup was already attempted for this run")
-    task_status = json.loads(saved_stdout(run, "task"))
+    task_status = parse_task_status(saved_stdout(run, "task"))
     if not is_terminal(task_status, saved_stdout(run, "start").strip()):
         raise RuntimeError("Saved task status does not confirm termination")
     expected = metadata["expected_sha256"]
@@ -215,7 +257,7 @@ def resume_locked(run):
 def resume_cleanup(domain, run, remote, task, expected, task_status):
     # The report predates cleanup. Recheck the local evidence before relying on it.
     try:
-        inventory = json.loads(saved_stdout(run, "inventory"))
+        inventory = parse_inventory(saved_stdout(run, "inventory"))
         for name in FILES:
             if name in inventory and digest(run / name) != inventory[name].lower():
                 raise RuntimeError(f"Local evidence SHA-256 mismatch for {name}")
@@ -282,24 +324,20 @@ foreach ($name in {names}) {{
 """
     read_inventory = scan + "ConvertTo-Json -InputObject $files -Compress"
     try:
-        inventory_path = run / "inventory.qga.json"
         try:
-            snapshot = json.loads(inventory_path.read_text(encoding="utf-8"))
-        except FileNotFoundError:
-            snapshot = None
-        if snapshot is not None and snapshot["exitcode"] == 0:
-            inventory = json.loads(snapshot["stdout"])
-            if resuming:
-                current = json.loads(powershell(domain, run, "resume-verify",
-                                                setup + guard + read_inventory))
-                if ({name: value.lower() for name, value in current.items()} !=
-                        {name: value.lower() for name, value in inventory.items()}):
-                    raise RuntimeError("Inventory no longer matches the saved run")
-        else:
-            inventory = json.loads(powershell(domain, run, "inventory",
-                                              setup + (guard if resuming else "") + read_inventory))
+            inventory = parse_inventory(saved_stdout(run, "inventory"))
+        except (FileNotFoundError, RuntimeError, ValueError):
+            inventory = None
+        if inventory is None:
+            inventory = parse_inventory(powershell(domain, run, "inventory",
+                                                  setup + (guard if resuming else "") + read_inventory))
+        elif resuming:
+            current = parse_inventory(powershell(domain, run, "resume-verify",
+                                                 setup + guard + read_inventory))
+            if current != inventory:
+                raise RuntimeError("Inventory no longer matches the saved run")
         collect(domain, run, remote, inventory)
-    except (RuntimeError, OSError, subprocess.TimeoutExpired) as error:
+    except (RuntimeError, OSError, ValueError, subprocess.TimeoutExpired) as error:
         resume = shlex.join([sys.executable, str(Path(__file__).resolve()), "--resume", str(run)])
         raise RuntimeError(f"Evidence retrieval failed: {error}\nResume with {resume}") from error
 
@@ -324,11 +362,39 @@ if (Test-Path -LiteralPath $d) { throw 'Staging directory remains' }
     return report["qualification_exit_code"]
 
 
+def read_probe_status(path):
+    status = json.loads(path.read_text(encoding="utf-8-sig"))
+    if not isinstance(status, dict):
+        raise ValueError("Expected a JSON object")
+    for name, types in (
+        ("probe_pid", (int, type(None))),
+        ("process_status", (int, type(None))),
+        ("watchdog_expired", (bool,)),
+        ("error", (str, type(None))),
+        ("sha256", (str, type(None))),
+        ("executable", (str,)),
+    ):
+        if name not in status or type(status[name]) not in types:
+            raise ValueError(f"Invalid {name}")
+    if status["probe_pid"] is None:
+        if status["process_status"] is not None or status["watchdog_expired"] or not status["error"]:
+            raise ValueError("Inconsistent prelaunch status")
+    elif (status["probe_pid"] <= 0 or status["sha256"] is None
+          or not re.fullmatch(r"[0-9a-fA-F]{64}", status["sha256"])):
+        raise ValueError("Invalid launched probe identity")
+    return status
+
+
 def qualification_report(run, remote, expected, task_status, inventory):
     report = {"task": task_status, "probe": None, "frames": [], "tail": None,
               "read_error": None}
+    retention_reason = None
     if "probe-status.json" in inventory:
-        report["probe"] = json.loads((run / "probe-status.json").read_text(encoding="utf-8-sig"))
+        try:
+            report["probe"] = read_probe_status(run / "probe-status.json")
+        except ValueError as error:
+            retention_reason = f"Malformed probe status: {error}"
+            report["probe_status_error"] = str(error)
     if "result.frames" in inventory:
         with (run / "result.frames").open("rb") as stream:
             report["frames"], report["tail"] = recover_frames(stream)
@@ -336,9 +402,8 @@ def qualification_report(run, remote, expected, task_status, inventory):
         report["read_error"] = "result.frames absent"
     report["missing_files"] = [name for name in FILES if name not in inventory]
     probe = report["probe"]
-    retention_reason = None
     if probe is None or (probe["probe_pid"] is not None and probe["process_status"] is None):
-        retention_reason = "Probe lifecycle could not be confirmed"
+        retention_reason = retention_reason or "Probe lifecycle could not be confirmed"
     elif probe["probe_pid"] is not None:
         if (probe["sha256"].lower() != expected or
                 PureWindowsPath(probe["executable"]) != remote / PROBE):
