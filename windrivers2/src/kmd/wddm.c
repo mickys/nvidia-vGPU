@@ -117,6 +117,7 @@ typedef struct osvgpu_wddm_adapter {
     uint64_t system_gpu_va;
     uint64_t destination_gpu_va;
     BOOLEAN rings_published;
+    BOOLEAN message_published;
     BOOLEAN guest_info_complete;
     BOOLEAN rpc_poisoned;
     ULONG object_stage;
@@ -790,17 +791,20 @@ static void osvgpu_wddm_record_copy_trace(
 
 static void osvgpu_wddm_free_unpublished(osvgpu_wddm_adapter *adapter)
 {
+    /* Publishing the ring PFNs does not disclose the message PFN. Once
+     * disclosed, keep the message backing even after an acknowledged RPC. */
+    if (!adapter->message_published && adapter->message_page != NULL) {
+        MmFreeContiguousMemory(adapter->message_page);
+        adapter->message_page = NULL;
+    }
     if (adapter->rings_published)
         return;
     if (adapter->send_page != NULL)
         MmFreeContiguousMemory(adapter->send_page);
     if (adapter->recv_page != NULL)
         MmFreeContiguousMemory(adapter->recv_page);
-    if (adapter->message_page != NULL)
-        MmFreeContiguousMemory(adapter->message_page);
     adapter->send_page = NULL;
     adapter->recv_page = NULL;
-    adapter->message_page = NULL;
     adapter->send_pfn = 0;
     adapter->recv_pfn = 0;
 }
@@ -997,6 +1001,7 @@ static NTSTATUS osvgpu_wddm_rpc_guest_info(osvgpu_wddm_adapter *adapter)
      * let another StartDevice overwrite it or accept a late sequence-1
      * reply. Release the latch only after validating and draining the reply. */
     adapter->rpc_poisoned = TRUE;
+    adapter->message_published = TRUE;
     for (i = 0; i < store_count; ++i) {
         if (stores[i].where == OSVGPU_STORE_RING) {
             if (stores[i].offset > OSVGPU_RING_BYTES - sizeof(ULONG))
