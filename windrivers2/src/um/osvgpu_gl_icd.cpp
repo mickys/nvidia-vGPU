@@ -222,6 +222,7 @@ enum class ListOp { begin, end, vertex, translate, normal, color, material, shad
 
 struct PixelStoreState {
     GLint alignment = 4, row_length = 0, skip_rows = 0, skip_pixels = 0;
+    GLint swap_bytes = GL_FALSE, lsb_first = GL_FALSE;
 };
 
 struct TextureUpload {
@@ -412,6 +413,10 @@ struct DisplayList {
     ~DisplayList() { delete[] commands; }
 };
 
+struct TextureExtent {
+    GLsizei width = 0, height = 0;
+};
+
 struct TextureLevel {
     UINT width = 0, height = 0;
     GLenum format = GL_RGBA;
@@ -534,6 +539,8 @@ struct Context {
     ClientArrays arrays;
     ClientAttrib client_attribs[max_client_attrib_depth];
     unsigned client_attrib_depth = 0;
+
+    TextureExtent proxy_texture[max_texture_levels] = {};
 
     Texture &texture() { return bound_texture ? *bound_texture : default_texture; }
     HRESULT acquire_texture(ID3D11ShaderResourceView **srv, ID3D11SamplerState **sampler);
@@ -1236,6 +1243,10 @@ void APIENTRY get_state(GLenum name, Scalar *values)
     case GL_TEXTURE_BINDING_2D:
         store(0, current->texture().name);
         break;
+    case GL_PACK_SWAP_BYTES: store(0, current->pack.swap_bytes); break;
+    case GL_PACK_LSB_FIRST: store(0, current->pack.lsb_first); break;
+    case GL_UNPACK_SWAP_BYTES: store(0, current->unpack.swap_bytes); break;
+    case GL_UNPACK_LSB_FIRST: store(0, current->unpack.lsb_first); break;
     case GL_UNPACK_ALIGNMENT: store(0, current->unpack.alignment); break;
     case GL_UNPACK_ROW_LENGTH: store(0, current->unpack.row_length); break;
     case GL_UNPACK_SKIP_ROWS: store(0, current->unpack.skip_rows); break;
@@ -2387,7 +2398,7 @@ void APIENTRY tex_image2d(GLenum target, GLint level, GLint internal_format,
 {
     if (!outside_primitive())
         return;
-    if (target != GL_TEXTURE_2D ||
+    if ((target != GL_TEXTURE_2D && target != GL_PROXY_TEXTURE_2D) ||
         (format != GL_RGB && format != GL_RGBA && format != GL_LUMINANCE) ||
         type != GL_UNSIGNED_BYTE) {
         set_error(GL_INVALID_ENUM);
@@ -2397,14 +2408,47 @@ void APIENTRY tex_image2d(GLenum target, GLint level, GLint internal_format,
     const bool rgba_format = internal_format == 4 || internal_format == GL_RGBA ||
                              internal_format == GL_RGBA8;
     if (level < 0 || level >= static_cast<GLint>(max_texture_levels) || border != 0 ||
-        (!rgb && !rgba_format) || width <= 0 || height <= 0 ||
-        width > (max_texture_size >> level) || height > (max_texture_size >> level) ||
+        (!rgb && !rgba_format) || width < 0 || height < 0 ||
         (width & (width - 1)) || (height & (height - 1))) {
+        set_error(GL_INVALID_VALUE);
+        return;
+    }
+    const auto limit = max_texture_size >> level;
+    const bool fits = width > 0 && height > 0 && width <= limit && height <= limit;
+    // A proxy probe is immediate and only updates per-context metadata.
+    if (target == GL_PROXY_TEXTURE_2D) {
+        current->proxy_texture[level] = fits ? TextureExtent{width, height} : TextureExtent{};
+        return;
+    }
+    if (!fits) {
         set_error(GL_INVALID_VALUE);
         return;
     }
     submit_texture_upload({level, 0, 0, width, height, GLenum(rgb ? GL_RGB : GL_RGBA), {}},
                           format, pixels);
+}
+
+void APIENTRY get_tex_level_parameter_iv(GLenum target, GLint level, GLenum name, GLint *value)
+{
+    if (!outside_primitive())
+        return;
+    if ((target != GL_TEXTURE_2D && target != GL_PROXY_TEXTURE_2D) ||
+        (name != GL_TEXTURE_WIDTH && name != GL_TEXTURE_HEIGHT)) {
+        set_error(GL_INVALID_ENUM);
+        return;
+    }
+    if (level < 0 || level >= static_cast<GLint>(max_texture_levels)) {
+        set_error(GL_INVALID_VALUE);
+        return;
+    }
+    if (target == GL_PROXY_TEXTURE_2D) {
+        const auto &extent = current->proxy_texture[level];
+        *value = name == GL_TEXTURE_WIDTH ? extent.width : extent.height;
+        return;
+    }
+    ListLock<false> lock(current->list_space->texture_lock);
+    const auto &image = current->texture().levels[level];
+    *value = name == GL_TEXTURE_WIDTH ? image.width : image.height;
 }
 
 void APIENTRY tex_sub_image2d(GLenum target, GLint level, GLint x, GLint y,
@@ -3241,6 +3285,12 @@ void APIENTRY pixel_store_i(GLenum name, GLint value)
         return;
     GLint *parameter;
     switch (name) {
+    // Byte-sized components and the supported non-bitmap transfers need no
+    // conversion, but GLU saves and restores these client state flags.
+    case GL_PACK_SWAP_BYTES: current->pack.swap_bytes = (value != 0); return;
+    case GL_PACK_LSB_FIRST: current->pack.lsb_first = (value != 0); return;
+    case GL_UNPACK_SWAP_BYTES: current->unpack.swap_bytes = (value != 0); return;
+    case GL_UNPACK_LSB_FIRST: current->unpack.lsb_first = (value != 0); return;
     case GL_UNPACK_ALIGNMENT: parameter = &current->unpack.alignment; break;
     case GL_UNPACK_ROW_LENGTH: parameter = &current->unpack.row_length; break;
     case GL_UNPACK_SKIP_ROWS: parameter = &current->unpack.skip_rows; break;
@@ -4077,6 +4127,7 @@ const osvgpu_gl_dispatch &dispatch()
         entries.slots[OSVGPU_GL_GET_BOOLEANV] = reinterpret_cast<PROC>(get_state<GLboolean>);
         entries.slots[OSVGPU_GL_GET_DOUBLEV] = reinterpret_cast<PROC>(get_state<GLdouble>);
         entries.slots[OSVGPU_GL_GET_FLOATV] = reinterpret_cast<PROC>(get_state<GLfloat>);
+        entries.slots[OSVGPU_GL_GET_TEX_LEVEL_PARAMETER_IV] = reinterpret_cast<PROC>(get_tex_level_parameter_iv);
         entries.slots[OSVGPU_GL_GET_INTEGERV] = reinterpret_cast<PROC>(get_state<GLint>);
         entries.slots[OSVGPU_GL_GET_LIGHTFV] = reinterpret_cast<PROC>(get_lightfv);
         entries.slots[OSVGPU_GL_GET_MATERIALFV] = reinterpret_cast<PROC>(get_materialfv);
