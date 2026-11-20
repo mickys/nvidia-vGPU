@@ -5177,6 +5177,8 @@ static NTSTATUS osvgpu_wddm_allocate_gpu_backing(
     memory.h_memory = allocation->memory_handle;
     memory.h_class = OSVGPU_NV01_MEMORY_SYSTEM;
     memory.length = allocation_bytes;
+    if (allocation->desc.flags == OSVGPU_UMD_RESOURCE_D24S8_4X)
+        memory.format = OSVGPU_PTE_KIND_S8Z24;
     if (allocation->desc.flags == OSVGPU_UMD_RESOURCE_DEPTH) {
         if (allocation->desc.format == OSVGPU_DXGI_FORMAT_D16_UNORM)
             memory.format = OSVGPU_PTE_KIND_Z16;
@@ -5507,6 +5509,10 @@ static NTSTATUS APIENTRY osvgpu_wddm_create_allocation(
            !owns_backing_pages && desc->format == OSVGPU_ESCAPE_FORMAT_R8G8B8A8_UNORM &&
            osvgpu_rgba8_4x_backing_matches(desc->width, desc->height, desc->pitch,
                                           desc->allocation_bytes)) ||
+          (desc->flags == OSVGPU_UMD_RESOURCE_D24S8_4X &&
+           !owns_backing_pages && desc->format == OSVGPU_DXGI_FORMAT_D24_UNORM_S8_UINT &&
+           osvgpu_d24s8_4x_backing_matches(desc->width, desc->height, desc->pitch,
+                                         desc->allocation_bytes)) ||
           (desc->flags == OSVGPU_UMD_RESOURCE_DEPTH &&
            !owns_backing_pages &&
            osvgpu_depth_layout_matches(desc->format, desc->width, desc->height, desc->pitch,
@@ -5517,7 +5523,8 @@ static NTSTATUS APIENTRY osvgpu_wddm_create_allocation(
         desc->allocation_bytes == 0 ||
         desc->pitch < (ULONGLONG)desc->width *
             (desc->flags == OSVGPU_UMD_RESOURCE_BUFFER ? 1u :
-             desc->flags == OSVGPU_UMD_RESOURCE_DEPTH ?
+             (desc->flags == OSVGPU_UMD_RESOURCE_DEPTH ||
+              desc->flags == OSVGPU_UMD_RESOURCE_D24S8_4X) ?
              osvgpu_depth_sample_bytes(desc->format) : osvgpu_color_texel_bytes(desc->format)))
         return osvgpu_wddm_mode_result(1, STATUS_INVALID_PARAMETER);
     if (desc->format == OSVGPU_DXGI_FORMAT_RGBA32_FLOAT) {

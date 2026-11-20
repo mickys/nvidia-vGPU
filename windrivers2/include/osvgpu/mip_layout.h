@@ -273,19 +273,46 @@ static inline uint32_t osvgpu_depth_sample_bytes(uint32_t format)
     return 0;
 }
 
-/* Single-sample depth uses one 64-byte by 8-row GOB per block. */
-static inline int osvgpu_depth_layout_make(uint32_t format, uint32_t width,
-    uint32_t height, struct osvgpu_mip_level *level)
+/* C997 ZT_BLOCK_SIZE encodes width, height and depth as log2 GOB counts.
+ * One S8Z24 GOB is 64 bytes by eight sample rows. */
+#define OSVGPU_C997_ZT_BLOCK_SIZE 0u
+
+static inline int osvgpu_depth_sample_layout_make(uint32_t format, uint32_t width,
+    uint32_t height, uint32_t sample_scale, struct osvgpu_mip_level *level)
 {
     uint32_t sample_bytes = osvgpu_depth_sample_bytes(format);
     if (!sample_bytes || !width || !height ||
         width > OSVGPU_UMD_MAX_TEXTURE_DIMENSION ||
         height > OSVGPU_UMD_MAX_TEXTURE_DIMENSION) return -1;
-    uint32_t pitch = (width * sample_bytes + 63u) & ~63u;
-    uint64_t bytes = (uint64_t)pitch * ((height + 7u) & ~7u);
+    const uint32_t block_rows = 8u << ((OSVGPU_C997_ZT_BLOCK_SIZE >> 4) & 15u);
+    uint32_t pitch = (width * sample_scale * sample_bytes + 63u) & ~63u;
+    uint64_t bytes = (uint64_t)pitch *
+        ((height * sample_scale + block_rows - 1u) & ~(block_rows - 1u));
     if (bytes > OSVGPU_RESOURCE_MAX_BYTES) return -1;
     *level = (struct osvgpu_mip_level){width, height, pitch, 0, (uint32_t)bytes};
     return 0;
+}
+
+static inline int osvgpu_depth_layout_make(uint32_t format, uint32_t width,
+    uint32_t height, struct osvgpu_mip_level *level)
+{
+    return osvgpu_depth_sample_layout_make(format, width, height, 1, level);
+}
+
+static inline int osvgpu_d24s8_4x_layout_make(uint32_t width, uint32_t height,
+    struct osvgpu_mip_level *level)
+{
+    /* C997 AA mode 2X2 doubles both dimensions in sample space. */
+    return osvgpu_depth_sample_layout_make(OSVGPU_DXGI_FORMAT_D24_UNORM_S8_UINT,
+        width, height, 2, level);
+}
+
+static inline int osvgpu_d24s8_4x_backing_matches(uint32_t width, uint32_t height,
+    uint32_t pitch, uint32_t bytes)
+{
+    struct osvgpu_mip_level level;
+    return !osvgpu_d24s8_4x_layout_make(width, height, &level) &&
+        pitch == level.row_bytes && bytes == ((level.bytes + 4095u) & ~4095u);
 }
 
 static inline int osvgpu_depth_layout_matches(uint32_t format, uint32_t width,

@@ -1,4 +1,5 @@
 #include "osvgpu/draw.h"
+#include "osvgpu/mip_layout.h"
 #include "osvgpu/texture.h"
 #include <assert.h>
 #include <stdio.h>
@@ -113,6 +114,18 @@ static void test_backed_draw(void)
 
 static void test_depth_state(void)
 {
+    struct osvgpu_mip_level depth_layout;
+    assert(!osvgpu_d24s8_4x_layout_make(800, 600, &depth_layout));
+    assert(depth_layout.row_bytes == 6400 && depth_layout.bytes == 7680000);
+    assert(osvgpu_d24s8_4x_backing_matches(800, 600, 6400, 7680000));
+    assert(!osvgpu_d24s8_4x_backing_matches(800, 600, 3200, 7680000));
+    assert(!osvgpu_d24s8_4x_backing_matches(800, 600, 6400, 7675904));
+    assert(!osvgpu_d24s8_4x_layout_make(9, 5, &depth_layout));
+    assert(depth_layout.row_bytes == 128 && depth_layout.bytes == 2048);
+    assert(osvgpu_d24s8_4x_backing_matches(9, 5, 128, 4096));
+    assert(osvgpu_d24s8_4x_layout_make(0, 5, &depth_layout));
+    assert(osvgpu_d24s8_4x_layout_make(8192, 8192, &depth_layout));
+
     struct osvgpu_stencil_state stencil = {{1,2,3,4},{5,6,7,8},0x87,0xb4,0x52,0};
     uint32_t stencil_push[OSVGPU_C997_STENCIL_STATE_DWORDS];
     const uint32_t expected[] = {
@@ -176,7 +189,7 @@ static void test_depth_state(void)
     assert(osvgpu_encode_c997_depth_clear(0x123400000,17,9,128,2048,
         packed,0x3f000000,0x87,both,clear,
         OSVGPU_C997_DEPTH_CLEAR_DWORDS,&words)==0);
-    assert(words==OSVGPU_C997_DEPTH_CLEAR_DWORDS && clear[5]==0x16);
+    assert(words==OSVGPU_C997_DEPTH_CLEAR_DWORDS && clear[5]==0x16 && clear[6]==0);
     assert(clear[35]==0x20010364 && clear[36]==0x3f000000);
     assert(clear[37]==0x20010368 && clear[38]==0x87);
     assert(clear[42]==0x20010674 && clear[43]==both);
@@ -929,6 +942,18 @@ int main(void)
     memset(&d.stencil,0,sizeof(d.stencil));
     d.depth_control=0;
     assert(osvgpu_draw_validate(&d,depth_only_alloc,4,NULL)==OSVGPU_DRAW_INVALID);
+    /* A valid S8Z24 backing must not enter the single-sample depth encoder. */
+    depth_only_alloc[0] = (struct osvgpu_draw_allocation){
+        0x100000, 7680000, OSVGPU_UMD_RESOURCE_D24S8_4X, 800, 600, 6400,
+        OSVGPU_DXGI_FORMAT_D24_UNORM_S8_UINT};
+    d.width = 800;
+    d.height = 600;
+    d.pitch = 6400;
+    d.format = OSVGPU_DXGI_FORMAT_D24_UNORM_S8_UINT;
+    d.depth_control = 1 | (2u << OSVGPU_DRAW_DEPTH_COMPARE_SHIFT) | OSVGPU_DRAW_DEPTH_WRITE;
+    draw[0] = 0xdeadbeef;
+    assert(osvgpu_encode_c997_draw(&d,depth_only_alloc,4,draw,768,&words)==OSVGPU_DRAW_INVALID);
+    assert(!words && draw[0]==0xdeadbeef);
     for(uint32_t flags=0;flags<=OSVGPU_DRAW_FLAGS_MASK;flags++){
         if(flags&~OSVGPU_DRAW_FLAGS_MASK)continue;
         d=fixture();d.flags=flags;

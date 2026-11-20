@@ -255,6 +255,7 @@ static BOOL osvgpu_geometry_linkage(const osvgpu_umd_shader *vs,
 static HRESULT osvgpu_build_draw_internal(osvgpu_umd_device *device,UINT count,UINT first,
     BOOL indexed,INT base_vertex,UINT instances,UINT first_instance)
 {
+    if (device->depth_4x_bind_rejected) return OSVGPU_DRAW_REJECTION();
     const osvgpu_umd_rtv *view = device->render_targets[0];
     const BOOL msaa = device->render_target_count && view && view->resource &&
         view->resource->desc.flags == OSVGPU_UMD_RESOURCE_RGBA8_4X;

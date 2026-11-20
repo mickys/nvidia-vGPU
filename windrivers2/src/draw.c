@@ -334,7 +334,7 @@ int osvgpu_encode_c997_depth_state(uint64_t gpu_va, uint32_t width,
     if (format == OSVGPU_DXGI_FORMAT_D24_UNORM_S8_UINT) zt_format = 0x16;
     if (format == OSVGPU_DXGI_FORMAT_D32_FLOAT_S8X24_UINT) zt_format = 0x19;
     const uint32_t target[] = {
-        (uint32_t)(gpu_va >> 32), (uint32_t)gpu_va, zt_format, 0, level.bytes / 4
+        (uint32_t)(gpu_va >> 32), (uint32_t)gpu_va, zt_format, OSVGPU_C997_ZT_BLOCK_SIZE, level.bytes / 4
     };
     const uint32_t extent[] = {pitch / osvgpu_depth_sample_bytes(format), height, 1};
     const uint32_t zero_value = 0, one = 1;

@@ -145,6 +145,7 @@ static void write_msaa_sample(unsigned x, unsigned y, unsigned sample, const uin
     memcpy(msaa_mappings[0] + offset, color, 4);
 }
 static BOOL msaa_fail_write;
+static unsigned stock_depth_allocations, stock_depth_deallocations;
 
 static HRESULT APIENTRY allocate_msaa(HANDLE handle, D3DDDICB_ALLOCATE *args)
 {
@@ -152,6 +153,22 @@ static HRESULT APIENTRY allocate_msaa(HANDLE handle, D3DDDICB_ALLOCATE *args)
     D3DDDI_ALLOCATIONINFO2 *info = args->pAllocationInfo2;
     const osvgpu_umd_resource_desc *desc = info->pPrivateDriverData;
     assert(info->PrivateDriverDataSize == sizeof(*desc) && !info->Flags.Primary);
+    if (args->hResource == (HANDLE)8) {
+        assert(desc->format == DXGI_FORMAT_D24_UNORM_S8_UINT &&
+            desc->width == 800 && desc->height == 600 &&
+            desc->version == OSVGPU_UMD_RESOURCE_VERSION &&
+            desc->user_address == (uintptr_t)info->pSystemMem &&
+            desc->user_address && !(desc->user_address & 4095) &&
+            !desc->gpu_virtual_address);
+        assert(stock_depth_allocations < 2);
+        const BOOL msaa = stock_depth_allocations == 1;
+        assert(desc->flags == (msaa ? OSVGPU_UMD_RESOURCE_D24S8_4X : OSVGPU_UMD_RESOURCE_DEPTH));
+        assert(desc->pitch == (msaa ? 6400u : 3200u));
+        assert(desc->allocation_bytes == (msaa ? 7680000u : 1921024u));
+        ++stock_depth_allocations;
+        info->hAllocation = 510;
+        return S_OK;
+    }
     if (!args->hResource) {
         assert(msaa_compiled && msaa_allocations == 2 && msaa_program_allocations < 2);
         assert(desc->flags == OSVGPU_UMD_RESOURCE_BUFFER && desc->format == 0 &&
@@ -196,6 +213,10 @@ static HRESULT APIENTRY allocate_msaa(HANDLE handle, D3DDDICB_ALLOCATE *args)
 static HRESULT APIENTRY deallocate_msaa(HANDLE handle, const D3DDDICB_DEALLOCATE *args)
 {
     assert(handle == (HANDLE)2);
+    if (args->hResource == (HANDLE)8) {
+        ++stock_depth_deallocations;
+        return S_OK;
+    }
     if (!args->hResource) {
         assert(msaa_compiled && args->NumAllocations == 1 && args->HandleList);
         assert(*args->HandleList == 503 + msaa_program_frees);
@@ -523,6 +544,94 @@ static D3D10DDI_HSHADER create_compiled_msaa_shader(D3D10DDI_DEVICEFUNCS *funcs,
     return shader_handle;
 }
 
+/* The public TEXTURE2DMS DSV is translated to the single-subresource
+ * TEXTURE2D shape in the 10.x DDI. */
+static void check_stock_depth(D3D10DDI_DEVICEFUNCS *funcs, D3D10DDI_HDEVICE handle,
+    D3D10DDI_HRENDERTARGETVIEW existing_rtv)
+{
+    osvgpu_umd_device *device = handle.pDrvPrivate;
+    const D3D10DDI_MIPINFO mip = {800, 600, 1, 800, 600, 1};
+    D3D10DDIARG_CREATERESOURCE args = {
+        .ResourceDimension = D3D10DDIRESOURCE_TEXTURE2D, .pMipInfoList = &mip,
+        .Usage = D3D10_DDI_USAGE_DEFAULT, .BindFlags = D3D10_DDI_BIND_DEPTH_STENCIL,
+        .Format = DXGI_FORMAT_D24_UNORM_S8_UINT, .MipLevels = 1, .ArraySize = 1,
+        .SampleDesc = {4, 0},
+    };
+    osvgpu_umd_resource resource = {0};
+    osvgpu_umd_dsv view = {0};
+    const D3D10DDI_HRESOURCE res = {&resource};
+    const D3D10DDI_HRTRESOURCE runtime = {(HANDLE)8};
+    const D3D10DDI_HDEPTHSTENCILVIEW dsv = {&view}, no_depth = {0};
+    const D3D10DDIARG_CREATERESOURCE invalid[] = {
+        {.SampleDesc = {0, 0}}, {.SampleDesc = {2, 0}}, {.SampleDesc = {8, 0}},
+        {.SampleDesc = {4, 1}},
+    };
+    for (UINT i = 0; i <= 32; ++i) {
+        UINT quality = UINT_MAX;
+        funcs->pfnCheckMultisampleQualityLevels(handle, args.Format, i, &quality);
+        assert(quality == (i == 1 ? 1u : 0u));
+    }
+    UINT support = UINT_MAX;
+    funcs->pfnCheckFormatSupport(handle, args.Format, &support);
+    assert(!(support & (D3D10_DDI_FORMAT_SUPPORT_MULTISAMPLE_RENDERTARGET |
+                        D3D10_DDI_FORMAT_SUPPORT_MULTISAMPLE_LOAD)));
+    for (UINT i = 0; i < ARRAYSIZE(invalid) + 3; ++i) {
+        D3D10DDIARG_CREATERESOURCE bad = args;
+        if (i < ARRAYSIZE(invalid)) bad.SampleDesc = invalid[i].SampleDesc;
+        else if (i == ARRAYSIZE(invalid)) bad.MipLevels = 2;
+        else if (i == ARRAYSIZE(invalid) + 1) bad.ArraySize = 2;
+        else bad.BindFlags |= D3D10_DDI_BIND_SHADER_RESOURCE;
+        assert(funcs->pfnCalcPrivateResourceSize(handle, &bad) == (SIZE_T)-1);
+        funcs->pfnCreateResource(handle, &bad, res, runtime);
+        assert(!resource.allocated && !stock_depth_allocations);
+    }
+
+    for (UINT samples = 1; samples <= 4; samples += 3) {
+        args.SampleDesc.Count = samples;
+        D3D10DDIARG_CREATEDEPTHSTENCILVIEW desc = {
+            .hDrvResource = res, .Format = args.Format,
+            .ResourceDimension = args.ResourceDimension, .Tex2D.ArraySize = 1,
+        };
+        assert(funcs->pfnCalcPrivateDepthStencilViewSize(handle, &desc) == (SIZE_T)-1);
+        assert(funcs->pfnCalcPrivateResourceSize(handle, &args) == sizeof(resource));
+        funcs->pfnCreateResource(handle, &args, res, runtime);
+        assert(resource.allocated && stock_depth_allocations == (samples == 4 ? 2u : 1u));
+        assert(funcs->pfnCalcPrivateDepthStencilViewSize(handle, &desc) == sizeof(view));
+        for (UINT i = 0; i < 4; ++i) {
+            D3D10DDIARG_CREATEDEPTHSTENCILVIEW bad = desc;
+            if (i == 0) bad.Format = DXGI_FORMAT_D32_FLOAT;
+            if (i == 1) bad.Tex2D.MipSlice = 1;
+            if (i == 2) bad.Tex2D.FirstArraySlice = 1;
+            if (i == 3) bad.Tex2D.ArraySize = 2;
+            assert(funcs->pfnCalcPrivateDepthStencilViewSize(handle, &bad) == (SIZE_T)-1);
+        }
+        funcs->pfnCreateDepthStencilView(handle, &desc, dsv, (D3D10DDI_HRTDEPTHSTENCILVIEW){0});
+        assert(view.resource == &resource);
+        if (samples == 4) {
+            const unsigned draws = msaa_draws, clears = msaa_clears;
+            funcs->pfnClearDepthStencilView(handle, dsv, D3D10_DDI_CLEAR_DEPTH |
+                D3D10_DDI_CLEAR_STENCIL, 0.75f, 0x53);
+            assert(FAILED(device->last_error) && msaa_clears == clears && !device->render_pending);
+            for (UINT count = 0; count <= 1; ++count) {
+                funcs->pfnSetRenderTargets(handle, &existing_rtv, count, 1 - count, dsv);
+                assert(FAILED(device->last_error) && !device->depth_view &&
+                    device->render_target_count == 1 &&
+                    device->render_targets[0] == existing_rtv.pDrvPrivate);
+                device->last_error = S_OK;
+                funcs->pfnDraw(handle, 3, 0);
+                assert(FAILED(device->last_error) && msaa_draws == draws && !device->render_pending);
+            }
+            funcs->pfnSetRenderTargets(handle, &existing_rtv, 1, 0, no_depth);
+            funcs->pfnDraw(handle, 3, 0);
+            assert(msaa_draws == draws + 1 && device->last_error == S_OK);
+        }
+        funcs->pfnDestroyDepthStencilView(handle, dsv);
+        funcs->pfnDestroyResource(handle, res);
+        assert(stock_depth_deallocations == stock_depth_allocations);
+    }
+    puts("Stock 800x600 D24S8: 1x and 4x allocation/DSV passed, 4x caps and submission gated");
+}
+
 /* Run against the stock DLL's negotiated device table. The render callback
  * inspects a real UMD submission with fixture program allocations. */
 static void test_release_rgba8_samples(D3D10DDI_DEVICEFUNCS *funcs,
@@ -586,6 +695,7 @@ static void test_release_rgba8_samples(D3D10DDI_DEVICEFUNCS *funcs,
     funcs->pfnSetBlendState(handle, default_blend, NULL, 1);
     funcs->pfnDraw(handle, 3, 0);
     assert(msaa_draws == 1 && ((osvgpu_umd_device *)handle.pDrvPrivate)->last_error == S_OK);
+    check_stock_depth(funcs, handle, rtv);
     funcs->pfnDestroyRenderTargetView(handle, rtv);
     funcs->pfnDestroyResource(handle, target);
     assert(msaa_deallocations == 1 && !msaa_resident);
