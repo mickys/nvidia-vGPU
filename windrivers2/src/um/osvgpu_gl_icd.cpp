@@ -15,8 +15,23 @@
 
 // Experimental amd64 ICD for immediate-mode fixed-function rendering and swap.
 namespace {
-constexpr LONG depth_free_format = 1, depth16_format = 2;
-constexpr UINT depth16_bits = 16;
+constexpr LONG depth_free_format = 1, depth16_format = 2, depth32_format = 3;
+constexpr LONG pixel_format_count = depth32_format;
+
+struct DepthFormat {
+    DXGI_FORMAT storage;
+    BYTE bits;
+};
+
+constexpr DepthFormat depth_format(int index)
+{
+    switch (index) {
+    case depth16_format: return {DXGI_FORMAT_D16_UNORM, 16};
+    case depth32_format: return {DXGI_FORMAT_D32_FLOAT, 32};
+    default: return {DXGI_FORMAT_UNKNOWN, 0};
+    }
+}
+
 constexpr UINT max_vertices = 4095;
 constexpr unsigned max_list_nesting = 64;
 constexpr GLsizei max_viewport = D3D10_REQ_TEXTURE2D_U_OR_V_DIMENSION;
@@ -314,7 +329,7 @@ struct Context {
         if (factory) factory->Release();
     }
 
-    bool has_depth() const { return pixel_format == depth16_format; }
+    bool has_depth() const { return depth_format(pixel_format).bits != 0; }
 
     void invalidate_depth_state()
     {
@@ -421,7 +436,7 @@ struct Context {
             return static_cast<DWORD>(hr);
         }
         if (has_depth()) {
-            desc.Format = DXGI_FORMAT_D16_UNORM;
+            desc.Format = depth_format(pixel_format).storage;
             desc.Usage = D3D11_USAGE_DEFAULT;
             desc.BindFlags = D3D11_BIND_DEPTH_STENCIL;
             desc.CPUAccessFlags = 0;
@@ -735,7 +750,7 @@ void APIENTRY get_state(GLenum name, Scalar *values)
         store(0, 8);
         break;
     case GL_DEPTH_BITS:
-        store(0, current->has_depth() ? depth16_bits : 0);
+        store(0, depth_format(current->pixel_format).bits);
         break;
     case GL_DEPTH_WRITEMASK:
         store(0, current->depth_write);
@@ -1917,7 +1932,7 @@ const osvgpu_gl_dispatch &dispatch()
 
 bool valid_pixel_format(int index)
 {
-    return index >= depth_free_format && index <= depth16_format;
+    return index >= depth_free_format && index <= pixel_format_count;
 }
 
 PIXELFORMATDESCRIPTOR describe_pixel_format(int index)
@@ -1935,8 +1950,7 @@ PIXELFORMATDESCRIPTOR describe_pixel_format(int index)
     format.cGreenShift = 8;
     format.cBlueShift = 16;
     format.cAlphaShift = 24;
-    if (index == depth16_format)
-        format.cDepthBits = depth16_bits;
+    format.cDepthBits = depth_format(index).bits;
     return format;
 }
 
@@ -1963,7 +1977,7 @@ int pixel_attribute_slot(int attribute)
 int pixel_attribute(const PIXELFORMATDESCRIPTOR &format, int attribute)
 {
     switch (attribute) {
-    case WGL_NUMBER_PIXEL_FORMATS_ARB: return depth16_format;
+    case WGL_NUMBER_PIXEL_FORMATS_ARB: return pixel_format_count;
     case WGL_DRAW_TO_WINDOW_ARB: return !!(format.dwFlags & PFD_DRAW_TO_WINDOW);
     case WGL_DRAW_TO_BITMAP_ARB: return !!(format.dwFlags & PFD_DRAW_TO_BITMAP);
     case WGL_ACCELERATION_ARB: return WGL_FULL_ACCELERATION_ARB;
@@ -2101,7 +2115,7 @@ BOOL WINAPI choose_pixel_format(HDC dc, const int *integers, const FLOAT *floats
 
     UINT matches = 0;
     // The formats differ only in depth. Keep the depth-free format first when eligible.
-    for (int index = depth_free_format; index <= depth16_format && matches < capacity; ++index) {
+    for (int index = depth_free_format; index <= pixel_format_count && matches < capacity; ++index) {
         const auto format = describe_pixel_format(index);
         bool matches_format = true;
         for (const auto &requirement : requirements) {
@@ -2133,11 +2147,11 @@ ICD LONG APIENTRY DrvDescribePixelFormat(HDC, LONG index, ULONG bytes,
                                          PIXELFORMATDESCRIPTOR *out)
 {
     if (!out)
-        return depth16_format;
+        return pixel_format_count;
     if (!valid_pixel_format(index) || bytes < sizeof(*out))
         return 0;
     *out = describe_pixel_format(index);
-    return depth16_format;
+    return pixel_format_count;
 }
 
 ICD BOOL APIENTRY DrvSetPixelFormat(HDC dc, LONG index)
