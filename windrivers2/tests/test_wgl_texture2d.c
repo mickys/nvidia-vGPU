@@ -1,4 +1,4 @@
-/* Direct loaded-ICD control. The application uses no opengl32 entry points. */
+/* Direct loaded-ICD control, with a public WGL reference for the lifetime case. */
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <GL/gl.h>
@@ -21,6 +21,31 @@
 
 typedef osvgpu_gl_context_handle Handle;
 static const osvgpu_gl_dispatch *table;
+
+struct contexts {
+    HDC dc;
+    Handle icd[2];
+    HGLRC wgl[2];
+    const osvgpu_gl_dispatch *(APIENTRY *set)(HDC, Handle, osvgpu_gl_set_dispatch);
+    BOOL (APIENTRY *destroy)(Handle);
+    BOOL (WINAPI *make_current)(HDC, HGLRC);
+    BOOL (WINAPI *delete_wgl)(HGLRC);
+};
+
+static void select_context(const struct contexts *ctx, unsigned index)
+{
+    if (ctx->set) {
+        table = ctx->set(ctx->dc, ctx->icd[index], NULL);
+        CHECK(table && table->count == 336);
+    } else {
+        CHECK(ctx->make_current(ctx->dc, ctx->wgl[index]));
+    }
+}
+
+static void destroy_context(const struct contexts *ctx, unsigned index)
+{
+    CHECK(ctx->destroy ? ctx->destroy(ctx->icd[index]) : ctx->delete_wgl(ctx->wgl[index]));
+}
 
 GL(error, GLenum, (void), (), GET_ERROR)
 GL(new_list, void, (GLuint id, GLenum mode), (id,mode), NEW_LIST)
@@ -61,6 +86,8 @@ static void expect_binding(GLuint wanted)
 {
     GLint id = -1;
     get_int(GL_TEXTURE_BINDING_2D, &id);
+    if ((GLuint)id != wanted)
+        fprintf(stderr, "binding=%lu expected=%u\n", (unsigned long)(GLuint)id, wanted);
     CHECK((GLuint)id == wanted);
     expect_error(GL_NO_ERROR);
 }
@@ -124,22 +151,157 @@ static const GLubyte replacement[4] = {19, 53, 211, 113};
 static const GLubyte isolated[4] = {178, 42, 39, 81};
 static const GLubyte padded[16] = {19, 53, 211, 113, 253, 253, 253, 253, 178, 42, 39, 81};
 
+static void sample(BOOL pixels, const char *label, const GLubyte expected[4])
+{
+    if (pixels) {
+        quad(FALSE, 1);
+        pixel(label, 16, 16, expected, 0);
+    } else {
+        puts(label);
+    }
+}
+
+/* Both contexts enter with an empty namespace. A and B each finish with a
+ * different object identity for the same numeric name. */
+static void shared_lifetime(const struct contexts *ctx, BOOL pixels)
+{
+    GLuint name = 0;
+    select_context(ctx, 0);
+    gen(1, &name);
+    CHECK(name && !is_texture(name));
+    bind(GL_TEXTURE_2D, name);
+    filters(GL_NEAREST);
+    upload(1, 1, replacement);
+    enable(GL_TEXTURE_2D);
+    bind(GL_TEXTURE_2D, 0);
+    filters(GL_NEAREST);
+    upload(1, 1, isolated);
+    bind(GL_TEXTURE_2D, name);
+
+    select_context(ctx, 1);
+    expect_binding(0);
+    CHECK(is_texture(name));
+    bind(GL_TEXTURE_2D, name);
+    enable(GL_TEXTURE_2D);
+    expect_binding(name);
+    sample(pixels, "B before delete", replacement);
+
+    select_context(ctx, 0);
+    remove_names(1, &name);
+    expect_binding(0);
+    CHECK(!is_texture(name));
+    sample(pixels, "A default after delete", isolated);
+
+    select_context(ctx, 1);
+    expect_binding(name);
+    CHECK(!is_texture(name));
+    sample(pixels, "B retained after delete", replacement);
+    remove_names(1, &name);
+    expect_binding(name);
+    CHECK(!is_texture(name));
+
+    select_context(ctx, 0);
+    bind(GL_TEXTURE_2D, name);
+    CHECK(is_texture(name));
+    filters(GL_NEAREST);
+    upload(1, 1, atlas[1]);
+    sample(pixels, "A first reused name", atlas[1]);
+
+    select_context(ctx, 1);
+    expect_binding(name);
+    CHECK(is_texture(name));
+    sample(pixels, "B old object after reuse", replacement);
+    remove_names(1, &name);
+    expect_binding(name);
+    CHECK(!is_texture(name));
+    sample(pixels, "B old object after deleting A's replacement", replacement);
+
+    select_context(ctx, 0);
+    expect_binding(name);
+    CHECK(!is_texture(name));
+    sample(pixels, "A retained after B's delete", atlas[1]);
+
+    select_context(ctx, 1);
+    bind(GL_TEXTURE_2D, name);
+    expect_binding(name);
+    CHECK(is_texture(name));
+    filters(GL_NEAREST);
+    upload(1, 1, atlas[0]);
+    sample(pixels, "B explicitly rebound the same name", atlas[0]);
+
+    select_context(ctx, 0);
+    sample(pixels, "A still sees its retained object", atlas[1]);
+    select_context(ctx, 1);
+    destroy_context(ctx, 0);
+    expect_binding(name);
+    CHECK(is_texture(name));
+    sample(pixels, "B after teardown of A's retained binding", atlas[0]);
+    remove_names(1, &name);
+    expect_binding(0);
+    CHECK(!is_texture(name));
+    expect_error(GL_NO_ERROR);
+}
+
+static void reference_lifetime(HDC dc)
+{
+    HMODULE dll = LoadLibraryW(L"opengl32.dll");
+    CHECK(dll);
+    LOAD(wglCreateContext, HGLRC, (HDC));
+    LOAD(wglMakeCurrent, BOOL, (HDC, HGLRC));
+    LOAD(wglShareLists, BOOL, (HGLRC, HGLRC));
+    LOAD(wglDeleteContext, BOOL, (HGLRC));
+    LOAD(glGetString, const GLubyte *, (GLenum));
+    CHECK(wglCreateContext && wglMakeCurrent && wglShareLists && wglDeleteContext && glGetString);
+    osvgpu_gl_dispatch dispatch = {0};
+#define REF(slot, symbol) do { \
+    dispatch.slots[OSVGPU_GL_##slot] = GetProcAddress(dll, #symbol); \
+    CHECK(dispatch.slots[OSVGPU_GL_##slot]); \
+} while (0)
+    REF(GET_ERROR, glGetError);
+    REF(GEN_TEXTURES, glGenTextures);
+    REF(BIND_TEXTURE, glBindTexture);
+    REF(DELETE_TEXTURES, glDeleteTextures);
+    REF(IS_TEXTURE, glIsTexture);
+    REF(GET_INTEGERV, glGetIntegerv);
+    REF(TEX_PARAMETER_I, glTexParameteri);
+    REF(TEX_IMAGE2D, glTexImage2D);
+    REF(ENABLE, glEnable);
+    REF(VIEWPORT, glViewport);
+    REF(CLEAR_COLOR, glClearColor);
+    REF(CLEAR, glClear);
+    REF(COLOR4F, glColor4f);
+    REF(BEGIN, glBegin);
+    REF(END, glEnd);
+    REF(TEX_COORD2F, glTexCoord2f);
+    REF(VERTEX2F, glVertex2f);
+    REF(READ_PIXELS, glReadPixels);
+#undef REF
+    table = &dispatch;
+    const struct contexts ctx = {
+        .dc = dc, .wgl = {wglCreateContext(dc), wglCreateContext(dc)},
+        .make_current = wglMakeCurrent, .delete_wgl = wglDeleteContext,
+    };
+    CHECK(ctx.wgl[0] && ctx.wgl[1] && wglShareLists(ctx.wgl[0], ctx.wgl[1]));
+    select_context(&ctx, 0);
+    printf("public WGL vendor=%s renderer=%s version=%s\n",
+           glGetString(GL_VENDOR), glGetString(GL_RENDERER), glGetString(GL_VERSION));
+    CHECK(wglMakeCurrent(NULL, NULL));
+    shared_lifetime(&ctx, TRUE);
+    CHECK(wglMakeCurrent(NULL, NULL));
+    destroy_context(&ctx, 1);
+    table = NULL;
+    FreeLibrary(dll);
+}
+
 int main(int argc, char **argv)
 {
-    CHECK(argc == 3);
-    const int format = atoi(argv[1]);
-    const BOOL pixels = !strcmp(argv[2], "--pixels");
+    setvbuf(stdout, NULL, _IONBF, 0);
+    const BOOL reference = argc == 2 && !strcmp(argv[1], "--wgl-reference");
+    CHECK(reference || argc == 3 || argc == 4);
+    const BOOL lifetime = !reference && argc == 4 && !strcmp(argv[3], "--shared-lifetime");
+    CHECK(argc != 4 || lifetime);
+    const BOOL pixels = reference || !strcmp(argv[2], "--pixels");
     CHECK(pixels || !strcmp(argv[2], "--state"));
-    HMODULE dll = LoadLibraryW(L".\\osvgpu-gl-icd.dll");
-    CHECK(dll);
-    LOAD(DrvSetPixelFormat, BOOL, (HDC,LONG));
-    LOAD(DrvCreateContext, Handle, (HDC));
-    LOAD(DrvSetContext, const osvgpu_gl_dispatch *, (HDC,Handle,osvgpu_gl_set_dispatch));
-    LOAD(DrvShareLists, BOOL, (Handle,Handle));
-    LOAD(DrvReleaseContext, BOOL, (Handle));
-    LOAD(DrvDeleteContext, BOOL, (Handle));
-    CHECK(DrvSetPixelFormat && DrvCreateContext && DrvSetContext && DrvShareLists &&
-          DrvReleaseContext && DrvDeleteContext);
 
     RECT frame = {0,0,64,64};
     CHECK(AdjustWindowRect(&frame, WS_OVERLAPPEDWINDOW, FALSE));
@@ -149,9 +311,57 @@ int main(int argc, char **argv)
     RECT client;
     CHECK(GetClientRect(window, &client) && client.right >= 64 && client.bottom >= 64);
     HDC dc = GetDC(window);
-    PIXELFORMATDESCRIPTOR pfd;
+    CHECK(dc);
+    PIXELFORMATDESCRIPTOR pfd = {
+        .nSize = sizeof(pfd), .nVersion = 1,
+        .dwFlags = PFD_DRAW_TO_WINDOW | PFD_SUPPORT_OPENGL | PFD_DOUBLEBUFFER,
+        .iPixelType = PFD_TYPE_RGBA, .cColorBits = 32, .cAlphaBits = 8,
+    };
+    if (reference) {
+        const int chosen = ChoosePixelFormat(dc, &pfd);
+        CHECK(chosen && DescribePixelFormat(dc, chosen, sizeof(pfd), &pfd));
+        CHECK(pfd.cAlphaBits >= 8 && SetPixelFormat(dc, chosen, &pfd));
+        reference_lifetime(dc);
+        ReleaseDC(window, dc);
+        DestroyWindow(window);
+        puts("PASS public WGL shared lifetime");
+        return 0;
+    }
+
+    HMODULE dll = LoadLibraryW(L".\\osvgpu-gl-icd.dll");
+    CHECK(dll);
+    char path[MAX_PATH];
+    DWORD length = GetModuleFileNameA(dll, path, sizeof(path));
+    CHECK(length && length < sizeof(path));
+    printf("direct ICD %s\n", path);
+    LOAD(DrvSetPixelFormat, BOOL, (HDC,LONG));
+    LOAD(DrvCreateContext, Handle, (HDC));
+    LOAD(DrvSetContext, const osvgpu_gl_dispatch *, (HDC,Handle,osvgpu_gl_set_dispatch));
+    LOAD(DrvShareLists, BOOL, (Handle,Handle));
+    LOAD(DrvReleaseContext, BOOL, (Handle));
+    LOAD(DrvDeleteContext, BOOL, (Handle));
+    CHECK(DrvSetPixelFormat && DrvCreateContext && DrvSetContext && DrvShareLists &&
+          DrvReleaseContext && DrvDeleteContext);
+
+    const int format = atoi(argv[1]);
     CHECK(DescribePixelFormat(dc, format, sizeof(pfd), &pfd));
     CHECK(DrvSetPixelFormat(dc, format) && SetPixelFormat(dc, format, &pfd));
+    if (lifetime) {
+        const struct contexts ctx = {
+            .dc = dc, .icd = {DrvCreateContext(dc), DrvCreateContext(dc)},
+            .set = DrvSetContext, .destroy = DrvDeleteContext,
+        };
+        CHECK(ctx.icd[0] && ctx.icd[1] && DrvShareLists(ctx.icd[0], ctx.icd[1]));
+        shared_lifetime(&ctx, pixels);
+        CHECK(DrvReleaseContext(ctx.icd[1]));
+        destroy_context(&ctx, 1);
+        ReleaseDC(window, dc);
+        DestroyWindow(window);
+        FreeLibrary(dll);
+        printf("PASS format=%d %s shared lifetime\n", format, argv[2]);
+        return 0;
+    }
+
     Handle a = DrvCreateContext(dc), b = DrvCreateContext(dc), c = DrvCreateContext(dc);
     CHECK(a && b && c);
 #define SELECT(ctx) do { table = DrvSetContext(dc, ctx, NULL); CHECK(table && table->count == 336); } while (0)
