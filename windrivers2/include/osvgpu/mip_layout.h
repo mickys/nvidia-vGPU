@@ -301,20 +301,35 @@ static inline int osvgpu_mip_layout_from_resource(uint32_t format, uint32_t widt
 
 /* A one-GOB mip chain ends on a 512-byte boundary, so NIL's
  * level-zero tile alignment adds no padding between layers. */
-static inline int osvgpu_array_layout_make(uint32_t width, uint32_t height,
+static inline int osvgpu_color_array_layout_make(uint32_t format, uint32_t width, uint32_t height,
     uint32_t mips, uint32_t layers, struct osvgpu_mip_layout *out, uint32_t *bytes)
 {
     struct osvgpu_mip_layout layout;
+    uint32_t limit = OSVGPU_RESOURCE_MAX_BYTES;
+    if (format == OSVGPU_DXGI_FORMAT_RG32_FLOAT) {
+        if (width > 1024 || height > 1024 || layers > 3 || mips != 1)
+            return -1;
+        limit = OSVGPU_RG32_ARRAY_MAX_BYTES;
+    } else if (format != OSVGPU_ESCAPE_FORMAT_R8G8B8A8_UNORM) {
+        return -1;
+    }
     if (layers < 2 || !mips || layers > OSVGPU_UMD_MAX_ARRAY_SUBRESOURCES / mips ||
-        osvgpu_mip_layout_make(width, height, mips, &layout) ||
-        layout.bytes > OSVGPU_RESOURCE_MAX_BYTES / layers)
+        osvgpu_color_mip_layout_make(format, width, height, mips, &layout) ||
+        layout.bytes > limit / layers)
         return -1;
     uint64_t rounded = ((uint64_t)layout.bytes * layers + OSVGPU_PAGE_BYTES - 1u) &
         ~((uint64_t)OSVGPU_PAGE_BYTES - 1u);
-    if (rounded > OSVGPU_RESOURCE_MAX_BYTES) return -1;
+    if (rounded > limit) return -1;
     *out = layout;
     *bytes = (uint32_t)rounded;
     return 0;
+}
+
+static inline int osvgpu_array_layout_make(uint32_t width, uint32_t height,
+    uint32_t mips, uint32_t layers, struct osvgpu_mip_layout *out, uint32_t *bytes)
+{
+    return osvgpu_color_array_layout_make(OSVGPU_ESCAPE_FORMAT_R8G8B8A8_UNORM,
+        width, height, mips, layers, out, bytes);
 }
 
 struct osvgpu_array_span {
@@ -351,8 +366,8 @@ static inline int osvgpu_array_layout_from_resource(const osvgpu_umd_resource_de
         desc->version != OSVGPU_UMD_RESOURCE_TILED_ARRAY_VERSION ||
         !osvgpu_umd_resource_version_valid(desc) ||
         (desc->flags & ~mask) != (OSVGPU_UMD_RESOURCE_TILED_MIPS | OSVGPU_UMD_RESOURCE_TILED_ARRAY) ||
-        desc->format != OSVGPU_ESCAPE_FORMAT_R8G8B8A8_UNORM ||
-        osvgpu_array_layout_make(desc->width, desc->height, mips, layers, &layout, &bytes) ||
+        osvgpu_color_array_layout_make(desc->format, desc->width, desc->height,
+            mips, layers, &layout, &bytes) ||
         desc->pitch != layout.levels[0].row_bytes || desc->allocation_bytes != bytes ||
         osvgpu_array_span_make(&layout, layers, bytes, mips * layers - 1, &last))
         return -1;

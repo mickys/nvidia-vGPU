@@ -298,7 +298,7 @@ static void test_alloc_memory_indirect(void)
 {
     uint8_t msg[OSVGPU_PAGE_BYTES];
     osvgpu_alloc_memory mem;
-    uint64_t roots[8] = {0x12345,0x56789,3,4,5,6,7,8};
+    uint64_t roots[OSVGPU_RESOURCE_PFN_TABLES] = {0x12345,0x56789,3,4,5,6,7,8};
     uint64_t tables[2][512];
     fill_memory(&mem);
     mem.page_count = 600; mem.length = 600ull * OSVGPU_PAGE_BYTES;
@@ -329,8 +329,15 @@ static void test_alloc_memory_indirect(void)
     virt.h_client=mem.h_client;virt.h_device=mem.h_device;
     virt.h_vaspace=OSVGPU_VAS_H_OBJECT;virt.h_memory=0xc1d90021;
     virt.flags=OSVGPU_VIRT_FLAGS;virt.attr=OSVGPU_VIRT_ATTR;
-    const unsigned counts[]={600,4096};
-    for(unsigned c=0;c<2;c++) {
+    for (unsigned i = 0; i < OSVGPU_RESOURCE_PFN_TABLES; ++i)
+        roots[i] = 1 + i;
+    mem.page_count = OSVGPU_RG32_ARRAY_MAX_PAGES;
+    mem.length = OSVGPU_RG32_ARRAY_MAX_BYTES;
+    expect_int("indirect 24MiB", osvgpu_encode_alloc_memory_indirect(msg, sizeof msg,
+        &mem, roots, OSVGPU_RESOURCE_PFN_TABLES, 55), OSVGPU_OK);
+    expect_u32("twelve roots", *(uint32_t *)(msg + 0x50), 0xc0001);
+    const unsigned counts[]={600,4096,OSVGPU_RG32_ARRAY_MAX_PAGES};
+    for(unsigned c=0;c<sizeof(counts)/sizeof(counts[0]);c++) {
         virt.size=(uint64_t)counts[c]*OSVGPU_PAGE_BYTES;
         expect_int("large VA reserve",osvgpu_encode_alloc_virtmem_range(msg,sizeof msg,&virt,56),OSVGPU_OK);
         expect_u64("large VA span",*(uint64_t *)(msg+0x50),virt.size);
@@ -355,11 +362,11 @@ static void test_alloc_memory_indirect(void)
     expect_int("empty map range",osvgpu_encode_map_dma_range(msg,sizeof msg,&bad,57),OSVGPU_ERR_RANGE);
     bad.length=4097;
     expect_int("unaligned map range",osvgpu_encode_map_dma_range(msg,sizeof msg,&bad,57),OSVGPU_ERR_RANGE);
-    bad.length=4096;bad.offset=OSVGPU_RESOURCE_MAX_BYTES;
+    bad.length=4096;bad.offset=OSVGPU_RG32_ARRAY_MAX_BYTES;
     expect_int("resource map overflow",osvgpu_encode_map_dma_range(msg,sizeof msg,&bad,57),OSVGPU_ERR_RANGE);
     bad.offset=0;bad.dma_offset=UINT64_MAX-4095;
     expect_int("VA map overflow",osvgpu_encode_map_dma_range(msg,sizeof msg,&bad,57),OSVGPU_ERR_RANGE);
-    virt.size=OSVGPU_RESOURCE_MAX_BYTES+OSVGPU_PAGE_BYTES;
+    virt.size=OSVGPU_RG32_ARRAY_MAX_BYTES+OSVGPU_PAGE_BYTES;
     expect_int("oversize VA",osvgpu_encode_alloc_virtmem_range(msg,sizeof msg,&virt,56),OSVGPU_ERR_RANGE);
 
     mem.page_count++;

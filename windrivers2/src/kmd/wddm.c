@@ -2987,6 +2987,8 @@ static NTSTATUS APIENTRY osvgpu_wddm_query_adapter_info(
                          OSVGPU_UMD_FEATURE_RG32_FLOAT;
         if (OSVGPU_INTERNAL_BC3_SAMPLE)
             info->features |= OSVGPU_UMD_FEATURE_BC3_SAMPLE;
+        if (OSVGPU_INTERNAL_RG32_ARRAY_STORAGE)
+            info->features |= OSVGPU_UMD_FEATURE_RG32_ARRAY_STORAGE;
         if (OSVGPU_INTERNAL_BC3_MIP_SAMPLE)
             info->features |= OSVGPU_UMD_FEATURE_BC3_MIP_SAMPLE;
         osvgpu_wddm_record_qai(qai_sequence, L"Status", STATUS_SUCCESS);
@@ -5138,7 +5140,7 @@ static NTSTATUS osvgpu_wddm_allocate_gpu_backing(
 
     if (adapter->rpc_poisoned || adapter->message_page == NULL ||
         allocation->backing_mdl == NULL || allocation->page_count == 0 ||
-        allocation->page_count > OSVGPU_WDDM_MAX_ALLOC_PAGES)
+        allocation->page_count > OSVGPU_RG32_ARRAY_MAX_PAGES)
         return STATUS_DEVICE_PROTOCOL_ERROR;
     object_id = (ULONG)InterlockedIncrement(&adapter->resource_handle_sequence)
                 + 0x20u;
@@ -5522,6 +5524,7 @@ static NTSTATUS APIENTRY osvgpu_wddm_create_allocation(
     } else if (desc->flags & OSVGPU_UMD_RESOURCE_TILED_ARRAY) {
         struct osvgpu_mip_layout layout;
         if (owns_backing_pages ||
+            (desc->format == OSVGPU_DXGI_FORMAT_RG32_FLOAT && !OSVGPU_INTERNAL_RG32_ARRAY_STORAGE) ||
             osvgpu_array_layout_from_resource(desc, &layout))
             return osvgpu_wddm_mode_result(1, STATUS_INVALID_PARAMETER);
     } else if (desc->flags & OSVGPU_UMD_RESOURCE_TILED_MIPS) {
@@ -5542,7 +5545,9 @@ static NTSTATUS APIENTRY osvgpu_wddm_create_allocation(
         (desc->allocation_bytes & (PAGE_SIZE - 1u)) != 0)
         return osvgpu_wddm_mode_result(1, STATUS_INVALID_PARAMETER);
     page_count = desc->allocation_bytes / PAGE_SIZE;
-    if (page_count > OSVGPU_WDDM_MAX_ALLOC_PAGES)
+    const BOOLEAN rg32_array = desc->format == OSVGPU_DXGI_FORMAT_RG32_FLOAT &&
+        (desc->flags & OSVGPU_UMD_RESOURCE_TILED_ARRAY);
+    if (page_count > (rg32_array ? OSVGPU_RG32_ARRAY_MAX_PAGES : OSVGPU_WDDM_MAX_ALLOC_PAGES))
         return osvgpu_wddm_mode_result(1, STATUS_INVALID_PARAMETER);
 
     if (owns_backing_pages) {
@@ -6499,6 +6504,9 @@ static NTSTATUS osvgpu_wddm_render_textured_private(HANDLE context_handle, INOUT
         if (!allocation || allocation->magic != OSVGPU_WDDM_ALLOCATION_MAGIC ||
             !allocation->backing_mdl)
             return STATUS_INVALID_PARAMETER;
+        if ((allocation->desc.flags & OSVGPU_UMD_RESOURCE_TILED_ARRAY) &&
+            allocation->desc.format == OSVGPU_DXGI_FORMAT_RG32_FLOAT)
+            return STATUS_NOT_SUPPORTED;
         if ((allocation->desc.flags & OSVGPU_UMD_RESOURCE_TILED_ARRAY) &&
             (allocation->desc.version != OSVGPU_UMD_RESOURCE_TILED_ARRAY_VERSION ||
              MmGetMdlByteCount(allocation->backing_mdl) != allocation->desc.allocation_bytes))

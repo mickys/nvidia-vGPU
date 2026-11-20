@@ -303,10 +303,10 @@ static inline int osvgpu_array_texture_header(const struct osvgpu_draw_allocatio
 
     if (!output || !a->gpu_va || (a->gpu_va & 511) || a->gpu_va >= limit ||
         a->bytes > limit - a->gpu_va ||
-        a->format != OSVGPU_ESCAPE_FORMAT_R8G8B8A8_UNORM ||
         a->flags != (OSVGPU_UMD_RESOURCE_TILED_MIPS | OSVGPU_UMD_RESOURCE_TILED_ARRAY |
             (layers << OSVGPU_UMD_RESOURCE_LAYER_SHIFT) | (mips << OSVGPU_UMD_RESOURCE_MIP_SHIFT)) ||
-        osvgpu_array_layout_make(a->width, a->height, mips, layers, &layout, &bytes) ||
+        osvgpu_color_array_layout_make(a->format, a->width, a->height,
+            mips, layers, &layout, &bytes) ||
         a->bytes != bytes || a->pitch != layout.levels[0].row_bytes ||
         !layer_count || first_layer >= layers || layer_count > layers - first_layer ||
         !mip_count || first_mip >= mips || mip_count > mips - first_mip)

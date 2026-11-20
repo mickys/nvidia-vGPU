@@ -294,6 +294,8 @@ static HRESULT osvgpu_build_draw_internal(osvgpu_umd_device *device,UINT count,U
         (depth_only ? target->desc.flags!=OSVGPU_UMD_RESOURCE_DEPTH :
          !osvgpu_color_texel_bytes(target->desc.format)))
         return OSVGPU_DRAW_REJECTION();
+    if (target->desc.flags & OSVGPU_UMD_RESOURCE_TILED_ARRAY)
+        return OSVGPU_DRAW_REJECTION();
     if (gs && (target->desc.flags ||
         device->render_targets[0]->format != DXGI_FORMAT_R8G8B8A8_UNORM))
         return OSVGPU_DRAW_REJECTION();
@@ -480,6 +482,7 @@ static HRESULT osvgpu_build_draw_internal(osvgpu_umd_device *device,UINT count,U
             const osvgpu_umd_rtv *view=device->render_targets[slot];
             osvgpu_umd_resource *color=view ? view->resource : NULL;
             if(!color || !color->allocated || color->device!=device || view->mip ||
+               (color->desc.flags & OSVGPU_UMD_RESOURCE_TILED_ARRAY) ||
                 !osvgpu_color_texel_bytes(color->desc.format) ||
                 color->desc.width!=width || color->desc.height!=height ||
                 (color->desc.flags >> OSVGPU_UMD_RESOURCE_MIP_SHIFT)>1 ||

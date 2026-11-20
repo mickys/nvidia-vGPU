@@ -74,7 +74,7 @@ def main():
 #include "osvgpu/mip_layout.h"
 #include "osvgpu/shader.h"
 
-typedef uint32_t ULONG, UINT;
+typedef uint32_t ULONG, UINT, BOOLEAN;
 typedef uint64_t ULONGLONG;
 typedef unsigned char BYTE;
 typedef osvgpu_umd_standard_desc osvgpu_wddm_primary_desc;
@@ -191,6 +191,28 @@ static void test_allocation_formats(void)
     resource.allocation_bytes += PAGE_SIZE;
     resource.flags ^= OSVGPU_UMD_RESOURCE_LINEAR_BC1_SRGB | OSVGPU_UMD_RESOURCE_LINEAR_BC3;
     assert(classify(&resource, sizeof(resource)) == rejected);
+    resource.version = OSVGPU_UMD_RESOURCE_TILED_ARRAY_VERSION;
+    resource.format = OSVGPU_DXGI_FORMAT_RG32_FLOAT;
+    resource.width = resource.height = 1024;
+    resource.pitch = 8192;
+    resource.allocation_bytes = OSVGPU_RG32_ARRAY_MAX_BYTES;
+    resource.flags = OSVGPU_UMD_RESOURCE_TILED_ARRAY | OSVGPU_UMD_RESOURCE_TILED_MIPS |
+        (1u << OSVGPU_UMD_RESOURCE_MIP_SHIFT) | (3u << OSVGPU_UMD_RESOURCE_LAYER_SHIFT);
+    assert(classify(&resource, sizeof(resource)) ==
+        (OSVGPU_INTERNAL_RG32_ARRAY_STORAGE ? user_pages : rejected));
+    resource.allocation_bytes -= PAGE_SIZE;
+    assert(classify(&resource, sizeof(resource)) == rejected);
+    resource.allocation_bytes += 2 * PAGE_SIZE;
+    assert(classify(&resource, sizeof(resource)) == rejected);
+    resource.allocation_bytes = OSVGPU_RG32_ARRAY_MAX_BYTES;
+    resource.pitch = 4096;
+    assert(classify(&resource, sizeof(resource)) == rejected);
+    resource.pitch = 8192;
+    resource.user_address = 0;
+    assert(classify(&resource, sizeof(resource)) == rejected);
+    resource.user_address = PAGE_SIZE;
+    resource.version = OSVGPU_UMD_RESOURCE_VERSION;
+    assert(classify(&resource, sizeof(resource)) == rejected);
     resource.allocation_bytes = PAGE_SIZE;
 
     resource.flags = OSVGPU_UMD_RESOURCE_BUFFER;
@@ -246,10 +268,11 @@ static int public_geometry_gate(const struct draw_device *device)
         source.write_text(fixture)
         (source.parent / "triangle_inputs.h").write_text(inputs)
         cc = shlex.split(os.environ.get("CC", "cc"))
-        subprocess.run(cc + ["-std=c11", "-Wall", "-Wextra", "-Werror",
+        for opt in (0, 1):
+            subprocess.run(cc + [f"-DOSVGPU_INTERNAL_RG32_ARRAY_STORAGE={opt}", "-std=c11", "-Wall", "-Wextra", "-Werror",
                              "-I", str(ROOT / "include"), str(source),
                              str(ROOT / "src/shader.c"), "-o", str(exe)], check=True)
-        subprocess.run([str(exe)], check=True)
+            subprocess.run([str(exe)], check=True)
     print("WDDM allocation formats and modeled PROGRAM storage passed")
     if args.triangle is not None:
         print("VS/GS/PS copies match verified SPH/code bytes and have zero page padding")

@@ -2692,6 +2692,7 @@ int main(int argc, char **argv)
     test_resource_copies();
     test_mip_resource_creation();
     test_rg32_blur_prerequisite();
+    test_rg32_cascade_storage();
     test_tiled_color_creation();
     test_rgba8_sample_contract();
     assert(SetEnvironmentVariableW(L"OSVGPU_RGBA8_4X_QUALIFY", L"1"));

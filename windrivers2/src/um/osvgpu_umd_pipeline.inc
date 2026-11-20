@@ -250,7 +250,9 @@ static HRESULT osvgpu_array_srv_status(const osvgpu_umd_resource *r,
         !osvgpu_array_sample_capable(r->device))
         return DXGI_ERROR_UNSUPPORTED;
     struct osvgpu_mip_layout layout;
-    return a->Format == DXGI_FORMAT_R8G8B8A8_UNORM &&
+    return (a->Format == DXGI_FORMAT_R8G8B8A8_UNORM ||
+        (a->Format == DXGI_FORMAT_R32G32_FLOAT &&
+         (r->device->adapter->adapter_info.features & OSVGPU_UMD_FEATURE_RG32_ARRAY_STORAGE))) &&
         !osvgpu_array_layout_from_resource(&r->desc, &layout) ?
         S_OK : DXGI_ERROR_UNSUPPORTED;
 }
@@ -358,7 +360,8 @@ static void APIENTRY osvgpu_create_srv(D3D10DDI_HDEVICE h,
                            OSVGPU_UMD_RESOURCE_LINEAR_BC1_SRGB)) &&
         (r->linear_mip_count || (r->desc.flags & OSVGPU_UMD_RESOURCE_TILED_ARRAY))) {
         HRESULT status = osvgpu_array_srv_status(r, a);
-        if (SUCCEEDED(status)) {
+        /* The RG32F array capability admits storage and view tuples only. */
+        if (SUCCEEDED(status) && r->desc.format != OSVGPU_DXGI_FORMAT_RG32_FLOAT) {
             HRESULT compiler = osvgpu_load_compiler(d);
             if (compiler == E_OUTOFMEMORY)
                 status = compiler;

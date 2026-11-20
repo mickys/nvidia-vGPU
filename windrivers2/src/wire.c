@@ -388,7 +388,7 @@ int osvgpu_encode_alloc_memory_indirect(uint8_t *dst, size_t dst_bytes,
     int status;
     if (mem == NULL || table_pfns == NULL || mem->page_count == 0)
         return OSVGPU_ERR_ARGUMENT;
-    if (mem->page_count > OSVGPU_RESOURCE_MAX_PAGES)
+    if (mem->page_count > OSVGPU_RG32_ARRAY_MAX_PAGES)
         return OSVGPU_ERR_RANGE;
     expected = (mem->page_count + OSVGPU_PFN_TABLE_ENTRIES - 1u) /
         OSVGPU_PFN_TABLE_ENTRIES;
@@ -1155,7 +1155,7 @@ int osvgpu_encode_alloc_virtmem_range(uint8_t *dst, size_t dst_bytes,
         return OSVGPU_ERR_ARGUMENT;
     if (mem->flags != OSVGPU_VIRT_FLAGS || mem->attr != OSVGPU_VIRT_ATTR ||
         mem->size == 0 || (mem->size & (OSVGPU_PAGE_BYTES - 1u)) != 0 ||
-        mem->size > OSVGPU_RESOURCE_MAX_BYTES)
+        mem->size > OSVGPU_RG32_ARRAY_MAX_BYTES)
         return OSVGPU_ERR_RANGE;
     if (dst_bytes < OSVGPU_VIRTMEM_MESSAGE)
         return OSVGPU_ERR_RANGE;
@@ -1303,9 +1303,9 @@ int osvgpu_encode_map_dma_range(uint8_t *dst, size_t dst_bytes,
         (map->h_memory >= 0xff0000u && map->h_memory <= 0xffffffu))
         return OSVGPU_ERR_ARGUMENT;
     if ((map->offset & (OSVGPU_PAGE_BYTES - 1u)) != 0 ||
-        map->length == 0 || map->length > OSVGPU_RESOURCE_MAX_BYTES ||
+        map->length == 0 || map->length > OSVGPU_RG32_ARRAY_MAX_BYTES ||
         (map->length & (OSVGPU_PAGE_BYTES - 1u)) != 0 ||
-        map->offset > OSVGPU_RESOURCE_MAX_BYTES - map->length ||
+        map->offset > OSVGPU_RG32_ARRAY_MAX_BYTES - map->length ||
         map->dma_offset > UINT64_MAX - map->length ||
         map->flags != OSVGPU_MAP_DMA_FLAGS ||
         (map->dma_offset & (OSVGPU_PAGE_BYTES - 1u)) != 0)

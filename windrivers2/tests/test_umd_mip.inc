@@ -463,3 +463,176 @@ static void test_rg32_blur_prerequisite(void)
     VirtualFree(resource.pixels, 0, MEM_RELEASE);
     puts("RG32F negotiated stock-size allocation, typed views and t5; array shader rejected");
 }
+
+static HRESULT APIENTRY rg32_cascade_allocate_test(HANDLE h, D3DDDICB_ALLOCATE *args)
+{
+    (void)h;
+    assert(args->NumAllocations == 1 && args->pAllocationInfo2);
+    D3DDDI_ALLOCATIONINFO2 *info = args->pAllocationInfo2;
+    const osvgpu_umd_resource_desc *desc = info->pPrivateDriverData;
+    assert(desc->format == DXGI_FORMAT_R32G32_FLOAT && !info->Flags.Primary);
+    assert(desc->width == 1024 && desc->height == 1024 && desc->pitch == 8192);
+    assert(desc->user_address == (UINT64)(ULONG_PTR)info->pSystemMem);
+    if (desc->flags) {
+        assert(desc->version == OSVGPU_UMD_RESOURCE_TILED_ARRAY_VERSION);
+        assert(desc->flags == (OSVGPU_UMD_RESOURCE_TILED_ARRAY | OSVGPU_UMD_RESOURCE_TILED_MIPS |
+            (1u << OSVGPU_UMD_RESOURCE_MIP_SHIFT) | (3u << OSVGPU_UMD_RESOURCE_LAYER_SHIFT)));
+        assert(desc->allocation_bytes == OSVGPU_RG32_ARRAY_MAX_BYTES);
+        info->hAllocation = 1501;
+    } else {
+        assert(desc->version == OSVGPU_UMD_RESOURCE_VERSION && desc->allocation_bytes == 8388608);
+        info->hAllocation = 1502;
+    }
+    return S_OK;
+}
+
+static void test_rg32_cascade_storage(void)
+{
+    const UINT stride = 8388608, row_bytes = 8192, upload_pitch = row_bytes + 16;
+    osvgpu_umd_adapter adapter = {0};
+    D3DDDI_DEVICECALLBACKS callbacks = {
+        .pfnAllocateCb = rg32_cascade_allocate_test, .pfnLockCb = mip_copy_lock,
+        .pfnUnlockCb = mip_copy_unlock,
+    };
+    osvgpu_umd_device device = {
+        .magic = OSVGPU_UMD_DEVICE_HANDLE_MAGIC, .adapter = &adapter, .callbacks = &callbacks,
+    };
+    const D3D10DDI_HDEVICE h = {&device};
+    D3D10DDI_MIPINFO mip = {.TexelWidth = 1024, .TexelHeight = 1024, .TexelDepth = 1};
+    D3D10DDIARG_CREATERESOURCE args = {
+        .ResourceDimension = D3D10DDIRESOURCE_TEXTURE2D, .Usage = D3D10_DDI_USAGE_DEFAULT,
+        .Format = DXGI_FORMAT_R32G32_FLOAT, .pMipInfoList = &mip,
+        .MipLevels = 1, .ArraySize = 3, .SampleDesc = {1, 0},
+        .BindFlags = D3D10_DDI_BIND_SHADER_RESOURCE | D3D10_DDI_BIND_RENDER_TARGET,
+    };
+    adapter.adapter_info.features = OSVGPU_UMD_FEATURE_RG32_FLOAT |
+        OSVGPU_UMD_FEATURE_TILED_ARRAY | OSVGPU_UMD_FEATURE_ARRAY_SAMPLE;
+    assert(osvgpu_calc_private_resource_size(h, &args) == (SIZE_T)-1);
+    adapter.adapter_info.features |= OSVGPU_UMD_FEATURE_RG32_ARRAY_STORAGE;
+    assert(osvgpu_calc_private_resource_size(h, &args) == sizeof(osvgpu_umd_resource));
+    args.ArraySize = 4;
+    assert(osvgpu_calc_private_resource_size(h, &args) == (SIZE_T)-1);
+    args.ArraySize = 3;
+    args.MipLevels = 2;
+    assert(osvgpu_calc_private_resource_size(h, &args) == (SIZE_T)-1);
+    args.MipLevels = 1;
+
+    BYTE *input = malloc((size_t)upload_pitch * 1024 * 3);
+    assert(input);
+    D3D10_DDIARG_SUBRESOURCE_UP initial[3] = {0};
+    for (UINT layer = 0; layer < 3; ++layer) {
+        BYTE *slice = input + (size_t)layer * upload_pitch * 1024;
+        initial[layer].pSysMem = slice;
+        initial[layer].SysMemPitch = upload_pitch;
+        for (UINT y = 0; y < 1024; ++y) {
+            UINT *row = (UINT *)(slice + y * upload_pitch);
+            for (UINT x = 0; x < 1024; ++x) {
+                row[2 * x] = 0x3f000000u | (layer << 20) | (y << 10) | x;
+                row[2 * x + 1] = 0x40000000u | (layer << 20) | (x << 10) | y;
+            }
+        }
+    }
+    args.pInitialDataUP = initial;
+    initial[2].SysMemPitch = 4096;
+    assert(osvgpu_calc_private_resource_size(h, &args) == (SIZE_T)-1);
+    initial[2].SysMemPitch = upload_pitch;
+    osvgpu_umd_resource resource = {0}, staging = {0};
+    const D3D10DDI_HRESOURCE rh = {&resource}, sh = {&staging};
+    osvgpu_create_resource(h, &args, rh, (D3D10DDI_HRTRESOURCE){0});
+    assert(resource.allocated && resource.allocation == 1501);
+    args.Usage = D3D10_DDI_USAGE_STAGING;
+    args.BindFlags = 0;
+    args.ArraySize = 1;
+    args.MapFlags = D3D10_DDI_CPU_ACCESS_READ;
+    args.pInitialDataUP = NULL;
+    osvgpu_create_resource(h, &args, sh, (D3D10DDI_HRTRESOURCE){0});
+    assert(staging.allocated && staging.allocation == 1502);
+    mip_copy_a = resource.pixels;
+    mip_copy_b = staging.pixels;
+    const struct osvgpu_draw_allocation alloc = {
+        .gpu_va = UINT64_C(0x12800800000), .bytes = OSVGPU_RG32_ARRAY_MAX_BYTES,
+        .width = 1024, .height = 1024, .pitch = row_bytes,
+        .format = OSVGPU_DXGI_FORMAT_RG32_FLOAT, .flags = resource.desc.flags,
+    };
+    D3D10DDIARG_CREATERENDERTARGETVIEW rtv = {
+        .hDrvResource = rh, .Format = args.Format,
+        .ResourceDimension = D3D10DDIRESOURCE_TEXTURE2D, .Tex2D.ArraySize = 1,
+    };
+    D3D10DDIARG_CREATESHADERRESOURCEVIEW srv = {
+        .hDrvResource = rh, .Format = args.Format, .ResourceDimension = D3D10DDIRESOURCE_TEXTURE2D,
+        .Tex2D = {.MipLevels = 1, .ArraySize = 1},
+    };
+    UINT tic[8];
+    for (UINT layer = 0; layer < 3; ++layer) {
+        osvgpu_umd_rtv color = {0};
+        osvgpu_umd_srv view = {0};
+        D3D10DDI_HRENDERTARGETVIEW ch = {&color};
+        D3D10DDI_HSHADERRESOURCEVIEW vh = {&view};
+        rtv.Tex2D.FirstArraySlice = srv.Tex2D.FirstArraySlice = layer;
+        osvgpu_create_rtv(h, &rtv, ch, (D3D10DDI_HRTRENDERTARGETVIEW){0});
+        osvgpu_create_srv(h, &srv, vh, (D3D10DDI_HRTSHADERRESOURCEVIEW){0});
+        assert(color.resource == &resource && color.mip == 0 && color.layer == layer);
+        assert(view.resource == &resource && view.first_layer == layer && view.layer_count == 1);
+        struct osvgpu_buffer_view range = osvgpu_array_view(layer, 1, 0, 1);
+        assert(!osvgpu_array_texture_header(&alloc, &range, tic));
+        assert(tic[0] == 0x70d7ff84 && tic[1] == (UINT)(alloc.gpu_va + stride * layer) &&
+            tic[4] == (1023u | (5u << 23) | (7u << 29)) &&
+            tic[5] == (1023u | (1u << 31)) && tic[7] == 0);
+        assert(osvgpu_copy_region_now(&device, &staging, 0, 0, 0, 0,
+            &resource, layer, NULL) == S_OK);
+        D3D10DDI_MAPPED_SUBRESOURCE mapped = {0};
+        osvgpu_resource_map(h, sh, 0, D3D10_DDI_MAP_READ, 0, &mapped);
+        assert(mapped.pData && mapped.RowPitch == row_bytes);
+        for (UINT y = 0; y < 1024; ++y)
+            assert(!memcmp((const BYTE *)mapped.pData + y * mapped.RowPitch,
+                (const BYTE *)initial[layer].pSysMem + y * upload_pitch, row_bytes));
+        osvgpu_resource_unmap(h, sh, 0);
+        osvgpu_destroy_srv(h, vh);
+        osvgpu_destroy_rtv(h, ch);
+    }
+    rtv.Tex2D.FirstArraySlice = srv.Tex2D.FirstArraySlice = 3;
+    assert(osvgpu_calc_private_rtv_size(h, &rtv) == (SIZE_T)-1);
+    assert(osvgpu_calc_srv(h, &srv) == (SIZE_T)-1);
+    rtv.Tex2D.FirstArraySlice = 0;
+    rtv.Tex2D.MipSlice = 1;
+    assert(osvgpu_calc_private_rtv_size(h, &rtv) == (SIZE_T)-1);
+    srv.Tex2D.FirstArraySlice = 0;
+    srv.Tex2D.ArraySize = 3;
+    osvgpu_umd_srv full = {0};
+    D3D10DDI_HSHADERRESOURCEVIEW full_h = {&full};
+    osvgpu_create_srv(h, &srv, full_h, (D3D10DDI_HRTSHADERRESOURCEVIEW){0});
+    assert(full.resource == &resource && full.first_layer == 0 && full.layer_count == 3);
+    struct osvgpu_buffer_view whole = osvgpu_array_view(0, 3, 0, 1);
+    assert(!osvgpu_array_texture_header(&alloc, &whole, tic) &&
+        tic[5] == (1023u | (2u << 16) | (1u << 31)));
+    osvgpu_set_resources(h, 5, 1, &full_h);
+    osvgpu_umd_shader ps = {0};
+    ps.program.srv_mask[0] = ps.array_mask[0] = ps.program.sampler_mask = 1u << 5;
+    device.shaders[0] = &ps;
+    struct osvgpu_draw_textures textures;
+    osvgpu_umd_resource *references[OSVGPU_DRAW_MAX_ALLOCATIONS];
+    osvgpu_umd_resource unrelated_target = {.allocation = 1503};
+    UINT count = 0;
+    BOOL active;
+    assert(osvgpu_draw_textures(&device, &textures, references, &count, &unrelated_target,
+        0, &active) == DXGI_ERROR_UNSUPPORTED && !count);
+    osvgpu_destroy_srv(h, full_h);
+    const D3D10_DDI_BOX box = {7, 7, 0, 9, 8, 1};
+    const UINT patch[4] = {0x3f800000, 0x3f000000, 0x3f800001, 0x3f000001};
+    assert(osvgpu_update_mip_resource(&device, &resource, 1, &box, patch, sizeof(patch)) == S_OK);
+    memcpy(input + (size_t)upload_pitch * 1024 + 7 * upload_pitch + 7 * 8,
+        patch, sizeof(patch));
+    for (UINT layer = 0; layer < 3; ++layer) {
+        assert(osvgpu_copy_region_now(&device, &staging, 0, 0, 0, 0,
+            &resource, layer, NULL) == S_OK);
+        for (UINT y = 0; y < 1024; ++y)
+            assert(!memcmp(mip_copy_b + y * row_bytes,
+                (const BYTE *)initial[layer].pSysMem + y * upload_pitch, row_bytes));
+    }
+    assert(osvgpu_copy_region_now(&device, &staging, 0, 0, 0, 0,
+        &resource, 3, NULL) == E_INVALIDARG);
+    VirtualFree(staging.pixels, 0, MEM_RELEASE);
+    VirtualFree(resource.pixels, 0, MEM_RELEASE);
+    free(input);
+    puts("RG32F cascade storage, per-layer RTVs, SRV windows and 24 MiB staging roundtrip passed");
+}
