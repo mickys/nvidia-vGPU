@@ -29,7 +29,8 @@ static uint8_t srgb_target_samples[5][9][4][4];
 #define SRGB_TARGET_ALLOCATION 524
 static unsigned srgb_allocations, srgb_deallocations, srgb_lock_attempts, srgb_unlocks;
 static unsigned srgb_locked;
-static BOOL srgb_fail_write;
+static BOOL srgb_fail_write, srgb_present_resident, srgb_fail_allocate, srgb_fail_present;
+static unsigned srgb_presents;
 static uint8_t srgb_maps[3][4096];
 static unsigned depth_draws, depth_draw_hits;
 static UINT64 msaa_fence;
@@ -100,6 +101,11 @@ static HRESULT APIENTRY resident_msaa(HANDLE handle, D3DDDI_MAKERESIDENT *args)
 {
     assert(handle == (HANDLE)2 && args->hPagingQueue == 4 && args->NumAllocations == 1);
     const D3DKMT_HANDLE allocation = *args->AllocationList;
+    if (allocation == 523) {
+        assert(!srgb_present_resident);
+        srgb_present_resident = TRUE;
+        return S_OK;
+    }
     if (allocation == SRGB_TARGET_ALLOCATION) {
         assert(srgb_target_live && !srgb_target_resident);
         srgb_target_resident = TRUE;
@@ -129,6 +135,11 @@ static HRESULT APIENTRY evict_msaa(HANDLE handle, D3DDDICB_EVICT *args)
 {
     assert(handle == (HANDLE)2 && args->NumAllocations == 1);
     const D3DKMT_HANDLE allocation = *args->AllocationList;
+    if (allocation == 523) {
+        assert(srgb_present_resident);
+        srgb_present_resident = FALSE;
+        return S_OK;
+    }
     if (allocation == SRGB_TARGET_ALLOCATION) {
         assert(srgb_target_live && srgb_target_resident);
         srgb_target_resident = FALSE;
@@ -223,6 +234,8 @@ static HRESULT APIENTRY allocate_msaa(HANDLE handle, D3DDDICB_ALLOCATE *args)
         assert(desc->flags == expected_flags[srgb_allocations] &&
             desc->pitch == expected_pitch[srgb_allocations] &&
             desc->allocation_bytes == (runtime == 11 ? 7680000u : 4096u));
+        assert(info->pSystemMem && desc->user_address == (uintptr_t)info->pSystemMem);
+        if (srgb_fail_allocate) return E_FAIL;
         info->hAllocation = (D3DKMT_HANDLE)(520 + srgb_allocations++);
         return S_OK;
     }
@@ -1424,8 +1437,26 @@ static unsigned srgb_fixture_offset(unsigned x, unsigned y, unsigned columns)
         ((x / 4) % 2) * 64 + (y % 4) * 16 + (x % 4) * 4;
 }
 
+static HRESULT APIENTRY present_srgb_1x(HANDLE runtime, DXGIDDICB_PRESENT *args)
+{
+    assert(runtime == (HANDLE)2 && args->hContext == (HANDLE)3 &&
+        args->hSrcAllocation == 523 && !args->hDstAllocation &&
+        srgb_present_resident && !srgb_locked);
+    assert(!memcmp(srgb_maps[2], (const uint8_t[]){188,188,76,59}, 4));
+    ++srgb_presents;
+    return srgb_fail_present ? E_FAIL : S_OK;
+}
+
+static HRESULT APIENTRY unexpected_msaa_mode(HANDLE runtime, D3DDDICB_SETDISPLAYMODE *args)
+{
+    (void)runtime;
+    (void)args;
+    assert(!"MSAA backing reached the mode-set callback");
+    return E_FAIL;
+}
+
 static void test_private_srgb_resolve(const D3D10DDI_DEVICEFUNCS *funcs,
-    D3D10DDI_HDEVICE handle, BOOL enabled)
+    D3D10DDI_HDEVICE handle, const DXGI_DDI_BASE_FUNCTIONS *dxgi, BOOL enabled)
 {
     const DXGI_FORMAT format = DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
     D3D10DDI_MIPINFO mip = {800, 600, 1, 800, 600, 1};
@@ -1445,27 +1476,64 @@ static void test_private_srgb_resolve(const D3D10DDI_DEVICEFUNCS *funcs,
     osvgpu_umd_resource resources[3] = {0};
     const D3D10DDI_HRESOURCE source = {&resources[0]};
     const D3D10DDI_HRTRESOURCE stock = {(HANDLE)11};
-    assert(funcs->pfnCalcPrivateResourceSize(handle, &args) == (SIZE_T)-1);
-    funcs->pfnCreateResource(handle, &args, source, stock);
-    assert(!srgb_allocations && !resources[0].allocated);
-    args.pPrimaryDesc = NULL;
-    assert(funcs->pfnCalcPrivateResourceSize(handle, &args) == (SIZE_T)-1);
-    puts("Stock 800x600 typed sRGB 4x: quality zero, presentable allocation rejected before AllocateCb");
-    args.BindFlags = D3D10_DDI_BIND_RENDER_TARGET;
-    if (!enabled || GetEnvironmentVariableA("OSVGPU_TEST_SRGB_EXPECT_REJECTION", NULL, 0)) {
+    const UINT present_bind = args.BindFlags;
+    for (UINT i = 0; i < 3; ++i) {
+        primary.Flags = i == 0 ? 0 : i == 1 ? DXGI_DDI_PRIMARY_OPTIONAL | DXGI_DDI_PRIMARY_STEREO :
+                                            DXGI_DDI_PRIMARY_OPTIONAL;
+        primary.VidPnSourceId = i == 2 ? 1 : 0;
         assert(funcs->pfnCalcPrivateResourceSize(handle, &args) == (SIZE_T)-1);
         funcs->pfnCreateResource(handle, &args, source, stock);
-        assert(!srgb_allocations && !resources[0].allocated);
-        puts("Typed 800x600 sRGB: 4x quality zero, primary and offscreen allocations rejected");
+        assert(!srgb_allocations && !resources[0].allocated && !primary.DriverFlags);
+    }
+    primary.Flags = DXGI_DDI_PRIMARY_OPTIONAL;
+    primary.VidPnSourceId = 0;
+    if (!enabled) {
+        assert(funcs->pfnCalcPrivateResourceSize(handle, &args) == (SIZE_T)-1);
+        funcs->pfnCreateResource(handle, &args, source, stock);
+        assert(!srgb_allocations && !resources[0].allocated && !primary.DriverFlags);
+        args.BindFlags = D3D10_DDI_BIND_RENDER_TARGET;
+        args.pPrimaryDesc = NULL;
+        assert(funcs->pfnCalcPrivateResourceSize(handle, &args) == (SIZE_T)-1);
+        puts("Production 800x600 typed 4x: quality zero, presentable and offscreen allocation gated");
         return;
     }
-    assert(funcs->pfnCalcPrivateResourceSize(handle, &args) == sizeof(resources[0]));
+    const SIZE_T optional_size = funcs->pfnCalcPrivateResourceSize(handle, &args);
+    if (optional_size == (SIZE_T)-1) {
+        funcs->pfnCreateResource(handle, &args, source, stock);
+        assert(!srgb_allocations && !resources[0].allocated && !primary.DriverFlags);
+        puts("Predecessor optional 800x600 typed 4x descriptor rejected before AllocateCb");
+    }
+    assert(optional_size == sizeof(resources[0]));
+    srgb_fail_allocate = TRUE;
     funcs->pfnCreateResource(handle, &args, source, stock);
-    assert(resources[0].allocated && resources[0].format == format);
+    assert(!resources[0].allocated && !resources[0].pixels &&
+        !srgb_allocations && !primary.DriverFlags);
+    srgb_fail_allocate = FALSE;
+    funcs->pfnCreateResource(handle, &args, source, stock);
+    assert(resources[0].allocated && resources[0].presentable && resources[0].format == format &&
+        (primary.DriverFlags & DXGI_DDI_PRIMARY_DRIVER_FLAG_NO_SCANOUT));
+    const D3D10DDIARG_CREATERENDERTARGETVIEW rtv_desc = {
+        .hDrvResource = source, .Format = format, .ResourceDimension = args.ResourceDimension,
+        .Tex2D.ArraySize = 1,
+    };
+    osvgpu_umd_rtv render_view = {0};
+    const D3D10DDI_HRENDERTARGETVIEW rtv = {&render_view};
+    funcs->pfnCreateRenderTargetView(handle, &rtv_desc, rtv, (D3D10DDI_HRTRENDERTARGETVIEW){0});
+    assert(render_view.resource == &resources[0] && render_view.format == format);
+    funcs->pfnDestroyRenderTargetView(handle, rtv);
     funcs->pfnDestroyResource(handle, source);
     assert(srgb_deallocations == 1);
     mip = (D3D10DDI_MIPINFO){9, 5, 1, 9, 5, 1};
+    args.pPrimaryDesc = NULL;
+    args.BindFlags = present_bind;
     funcs->pfnCreateResource(handle, &args, source, (D3D10DDI_HRTRESOURCE){(HANDLE)12});
+    assert(resources[0].allocated && resources[0].presentable && resources[0].format == format);
+    const DXGI_DDI_HDEVICE dxgi_device = (DXGI_DDI_HDEVICE)(uintptr_t)handle.pDrvPrivate;
+    const DXGI_DDI_HRESOURCE msaa = (DXGI_DDI_HRESOURCE)(uintptr_t)&resources[0];
+    DXGI_DDI_ARG_PRESENT present = {.hDevice = dxgi_device, .hSurfaceToPresent = msaa};
+    assert(dxgi->pfnPresent(&present) == E_INVALIDARG && !srgb_presents);
+    DXGI_DDI_ARG_SETDISPLAYMODE mode = {.hDevice = dxgi_device, .hResource = msaa};
+    assert(dxgi->pfnSetDisplayMode(&mode) == E_INVALIDARG);
 
     const uint8_t input[][4][4] = {
         {{0,255,16,4},{255,0,32,32},{0,255,64,64},{255,0,128,136}},
@@ -1494,6 +1562,22 @@ static void test_private_srgb_resolve(const D3D10DDI_DEVICEFUNCS *funcs,
         args.BindFlags = i == 1 ? D3D10_DDI_BIND_RENDER_TARGET : D3D10_DDI_BIND_SHADER_RESOURCE;
         funcs->pfnCreateResource(handle, &args, dst, (D3D10DDI_HRTRESOURCE){(HANDLE)(uintptr_t)(12+i)});
         assert(resources[i].allocated && resources[i].format == format);
+        if (i == 2) {
+            const DXGI_DDI_HRESOURCE single = (DXGI_DDI_HRESOURCE)(uintptr_t)&resources[i];
+            DXGI_DDI_ARG_BLT blt = {.hDevice = dxgi_device, .hSrcResource = msaa,
+                .hDstResource = single, .DstRight = 9, .DstBottom = 5,
+                .Rotate = DXGI_DDI_MODE_ROTATION_IDENTITY};
+            assert(dxgi->pfnBlt(&blt) == E_INVALIDARG);
+            DXGI_DDI_HRESOURCE ids[] = {msaa, single};
+            DXGI_DDI_ARG_ROTATE_RESOURCE_IDENTITIES rotate = {
+                .hDevice = dxgi_device, .Resources = ARRAYSIZE(ids), .pResources = ids};
+            assert(dxgi->pfnRotateResourceIdentities(&rotate) == E_INVALIDARG);
+            assert(resources[0].allocation == 521 && resources[i].allocation == 523);
+            present.hSurfaceToPresent = single;
+            present.hDstResource = msaa;
+            assert(dxgi->pfnPresent(&present) == E_INVALIDARG && !srgb_presents);
+            present.hDstResource = 0;
+        }
         uint8_t expected[4096];
         memset(expected, 0xcd, sizeof(expected));
         for (UINT y = 0; y < 5; ++y)
@@ -1516,11 +1600,19 @@ static void test_private_srgb_resolve(const D3D10DDI_DEVICEFUNCS *funcs,
         assert(device->last_error == S_OK && srgb_lock_attempts == before + 4 &&
             srgb_unlocks == unlocks + 2 && !srgb_locked &&
             !memcmp(expected, srgb_maps[i], sizeof(expected)));
+        if (i == 2) {
+            assert(!srgb_presents);
+            srgb_fail_present = TRUE;
+            assert(dxgi->pfnPresent(&present) == E_FAIL && srgb_presents == 1);
+            srgb_fail_present = FALSE;
+            assert(dxgi->pfnPresent(&present) == S_OK && srgb_presents == 2);
+        }
     }
     for (UINT i = 0; i < 3; ++i)
         funcs->pfnDestroyResource(handle, (D3D10DDI_HRESOURCE){&resources[i]});
     assert(srgb_deallocations == srgb_allocations && srgb_allocations == 4);
-    puts("Typed sRGB resolve: 45 mixed pixels, four rotated sample positions, tiled and linear pitch, padding and lock retry passed");
+    assert(!srgb_present_resident);
+    puts("Optional 800x600 typed 4x: non-primary backing and NO_SCANOUT; explicit resolve and distinct 1x Present passed");
 }
 
 #include "test_umd_staging_subresources.inc"
@@ -1542,6 +1634,7 @@ static void test_internal_rgba8_4x(PFND3D10DDI_OPENADAPTER open_adapter, BOOL en
     }
     if (array_sampling)
         callbacks.pfnRenderCb = render_array_sample;
+    callbacks.pfnSetDisplayModeCb = unexpected_msaa_mode;
     callbacks.pfnCreateContextCb = create_msaa_context;
     callbacks.pfnDestroyContextCb = destroy_msaa_context;
     callbacks.pfnCreatePagingQueueCb = create_msaa_queue;
@@ -1579,9 +1672,12 @@ static void test_internal_rgba8_4x(PFND3D10DDI_OPENADAPTER open_adapter, BOOL en
     const D3D10DDI_HDEVICE handle = {&device};
     D3D10DDI_DEVICEFUNCS funcs;
     D3D10_1DDI_DEVICEFUNCS funcs_10_1;
+    DXGI1_3_DDI_BASE_FUNCTIONS dxgi = {0};
+    DXGI_DDI_BASE_CALLBACKS dxgi_callbacks = {.pfnPresentCb = present_srgb_1x};
     D3D10DDIARG_CREATEDEVICE create = {
         .hRTDevice = {(HANDLE)2}, .Interface = open.Interface, .hDrvDevice = handle,
         .pKTCallbacks = &callbacks, .pDeviceFuncs = &funcs,
+        .DXGIBaseDDI = {.pDXGIBaseCallbacks = &dxgi_callbacks, .pDXGIDDIBaseFunctions = (void *)&dxgi},
     };
     struct staging_busy_runtime core_runtime = {0};
     const D3D10DDI_CORELAYER_DEVICECALLBACKS core = {.pfnSetErrorCb = staging_busy_error};
@@ -1633,7 +1729,7 @@ static void test_internal_rgba8_4x(PFND3D10DDI_OPENADAPTER open_adapter, BOOL en
     assert(!(support & (D3D10_DDI_FORMAT_SUPPORT_MULTISAMPLE_RENDERTARGET |
         D3D10_DDI_FORMAT_SUPPORT_MULTISAMPLE_LOAD)));
     if (msaa_release || msaa_compiled)
-        test_private_srgb_resolve(&funcs, handle, enabled);
+        test_private_srgb_resolve(&funcs, handle, (const DXGI_DDI_BASE_FUNCTIONS *)&dxgi, enabled);
     if (msaa_release) {
         test_release_rgba8_samples(&funcs, handle, args);
         funcs.pfnDestroyDevice(handle);

@@ -359,7 +359,7 @@ static void APIENTRY osvgpu_resolve_subresource(D3D10DDI_HDEVICE h,
         src->device != device || dst->device != device ||
         !src->allocated || !dst->allocated || src->allocation == dst->allocation ||
         src->mapped || dst->mapped || !src->pixels || !dst->pixels ||
-        src->usage != D3D10_DDI_USAGE_DEFAULT || src->presentable || src->misc_flags ||
+        src->usage != D3D10_DDI_USAGE_DEFAULT || (src->presentable && !srgb) || src->misc_flags ||
         dst->usage != D3D10_DDI_USAGE_DEFAULT || dst->presentable || dst->misc_flags ||
         src_sub || dst_sub || (!srgb && format != DXGI_FORMAT_R8G8B8A8_UNORM) ||
         src->format != format || dst->format != format ||

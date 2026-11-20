@@ -822,6 +822,8 @@ static osvgpu_umd_device *osvgpu_dxgi_device(DXGI_DDI_HDEVICE handle)
     return osvgpu_device_from_handle(typed);
 }
 
+/* DXGI presentation operations take single-sample allocations.
+ * Even a private optional discard primary is only render/resolve storage. */
 static osvgpu_umd_resource *osvgpu_dxgi_resource(DXGI_DDI_HRESOURCE handle,
                                                 osvgpu_umd_device *device)
 {
@@ -2159,12 +2161,23 @@ static SIZE_T APIENTRY osvgpu_calc_private_resource_size(
     }
     if (args->SampleDesc.Count == 4 && args->Format != DXGI_FORMAT_D24_UNORM_S8_UINT) {
         struct osvgpu_mip_layout layout;
+        const UINT present_bind = D3D10_DDI_BIND_RENDER_TARGET | D3D10_DDI_BIND_PRESENT;
+        const UINT optional_flags = DXGI_DDI_PRIMARY_OPTIONAL | DXGI_DDI_PRIMARY_NONPREROTATED;
+        /* An optional discard primary uses ordinary render backing and
+         * advertises NO_SCANOUT after a successful allocation. */
+        const BOOL discard = args->Format == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB &&
+            args->BindFlags == present_bind &&
+            (!args->pPrimaryDesc ||
+             ((args->pPrimaryDesc->Flags & DXGI_DDI_PRIMARY_OPTIONAL) &&
+              !(args->pPrimaryDesc->Flags & ~optional_flags) &&
+              args->pPrimaryDesc->VidPnSourceId == 0));
+        const BOOL offscreen = args->BindFlags == D3D10_DDI_BIND_RENDER_TARGET &&
+            !args->pPrimaryDesc;
         if (!device->qualify_rgba8_4x || args->SampleDesc.Quality ||
             (args->Format != DXGI_FORMAT_R8G8B8A8_UNORM &&
              args->Format != DXGI_FORMAT_R8G8B8A8_UNORM_SRGB) ||
             args->Usage != D3D10_DDI_USAGE_DEFAULT ||
-            args->BindFlags != D3D10_DDI_BIND_RENDER_TARGET ||
-            args->MapFlags || args->MiscFlags || args->pPrimaryDesc ||
+            (!offscreen && !discard) || args->MapFlags || args->MiscFlags ||
             args->pInitialDataUP || args->MipLevels != 1 || args->ArraySize != 1 ||
             !args->pMipInfoList || args->pMipInfoList[0].TexelDepth != 1 ||
             osvgpu_rgba8_4x_layout_make(args->pMipInfoList[0].TexelWidth,
