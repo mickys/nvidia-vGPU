@@ -27,9 +27,8 @@ static HRESULT osvgpu_draw_textures(osvgpu_umd_device *device,
             osvgpu_umd_resource *r=v?v->resource:NULL;
             if(!v || v->device!=device || !r || !r->allocated || r->device!=device)
                 return DXGI_ERROR_UNSUPPORTED;
-            if (r->desc.flags & OSVGPU_UMD_RESOURCE_TILED_BC3)
-                return DXGI_ERROR_UNSUPPORTED;
-            const BOOL bc3 = (r->desc.flags & OSVGPU_UMD_RESOURCE_LINEAR_BC3) != 0;
+            const BOOL bc3 = (r->desc.flags &
+                (OSVGPU_UMD_RESOURCE_LINEAR_BC3 | OSVGPU_UMD_RESOURCE_TILED_BC3)) != 0;
             if (bc3 ? stage != 1 || slot != 0 || !(p->sampler_mask & 1u) ||
                     !osvgpu_bc3_srv_supported(r, v->format, v->first_mip,
                         v->mip_count, v->first_layer, v->layer_count) : r->linear_mip_count)
@@ -81,7 +80,7 @@ static HRESULT osvgpu_draw_textures(osvgpu_umd_device *device,
                     v->format,v->first_element,v->element_count};
             } else if (bc3) {
                 textures->views[stage][slot] = (struct osvgpu_buffer_view){
-                    OSVGPU_DXGI_FORMAT_BC3_UNORM, 0, 1};
+                    OSVGPU_DXGI_FORMAT_BC3_UNORM, v->first_mip, v->mip_count};
             } else if (!array) {
                 struct osvgpu_buffer_view *view = &textures->views[stage][slot];
                 if (osvgpu_rgba8_is_srgb(v->format)) view->format = v->format;

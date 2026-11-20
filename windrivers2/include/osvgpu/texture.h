@@ -135,10 +135,8 @@ static inline int osvgpu_bc3_texture_header(const struct osvgpu_draw_allocation 
     memcpy(output, words, sizeof(words));
     return 0;
 }
-/* Offline C997 descriptor candidate for private block-linear BC3.
- * Follow NIL's pre-Hopper descriptor path for one 2D layer. Retain the
- * level-zero address, logical extent and tile height for narrowed views.
- * This helper is deliberately outside the runtime descriptor dispatch. */
+/* C997 descriptor for private block-linear BC3. Follow NIL's pre-Hopper
+ * path and retain the level-zero address, extent and tile height. */
 static inline int osvgpu_bc3_mip_texture_header(const struct osvgpu_draw_allocation *a,
     uint32_t first, uint32_t count, uint32_t output[8])
 {
@@ -368,8 +366,11 @@ static inline int osvgpu_resource_view_header(const struct osvgpu_draw_allocatio
         return osvgpu_array_texture_header(a,v,output);
     if (a->flags == OSVGPU_UMD_RESOURCE_BUFFER)
         return osvgpu_buffer_texture_header(a,v->format,v->first,v->count,output);
-    if (v->format == OSVGPU_DXGI_FORMAT_BC3_UNORM)
+    if (v->format == OSVGPU_DXGI_FORMAT_BC3_UNORM) {
+        if (a->flags & OSVGPU_UMD_RESOURCE_TILED_BC3)
+            return osvgpu_bc3_mip_texture_header(a,v->first,v->count,output);
         return v->first == 0 && v->count == 1 ? osvgpu_bc3_texture_header(a,output) : -1;
+    }
     if (v->format && (!osvgpu_rgba8_is_srgb(v->format) ||
         osvgpu_rgba8_storage_format(v->format) != a->format))
         return -1;
@@ -407,6 +408,9 @@ static inline int osvgpu_textures_validate_targets(const struct osvgpu_draw_text
             uint32_t index=t->allocations[stage][slot];
             if(index>=count ||
                osvgpu_resource_view_header(&allocations[index],v,header))return -1;
+            if ((allocations[index].flags & OSVGPU_UMD_RESOURCE_TILED_BC3) &&
+                (stage != 1 || slot != 0 || !(t->sampler_mask[stage] & 1u)))
+                return -1;
             ++views;
             if (osvgpu_aniso_rgba8_view(allocations[index].format, v->format)) {
                 if (!allocations[index].flags)

@@ -2985,6 +2985,8 @@ static NTSTATUS APIENTRY osvgpu_wddm_query_adapter_info(
                          OSVGPU_UMD_FEATURE_TEXTURE_2D_ANISO;
         if (OSVGPU_INTERNAL_BC3_SAMPLE)
             info->features |= OSVGPU_UMD_FEATURE_BC3_SAMPLE;
+        if (OSVGPU_INTERNAL_BC3_MIP_SAMPLE)
+            info->features |= OSVGPU_UMD_FEATURE_BC3_MIP_SAMPLE;
         osvgpu_wddm_record_qai(qai_sequence, L"Status", STATUS_SUCCESS);
         return STATUS_SUCCESS;
     }
@@ -6475,10 +6477,11 @@ static NTSTATUS osvgpu_wddm_render_textured_private(HANDLE context_handle, INOUT
             (allocation->desc.version != OSVGPU_UMD_RESOURCE_TILED_ARRAY_VERSION ||
              MmGetMdlByteCount(allocation->backing_mdl) != allocation->desc.allocation_bytes))
             return STATUS_INVALID_PARAMETER;
-        if (allocation->desc.flags & OSVGPU_UMD_RESOURCE_TILED_BC3)
-            return STATUS_NOT_SUPPORTED;
-        if (allocation->desc.flags & OSVGPU_UMD_RESOURCE_LINEAR_BC3) {
-            if (!OSVGPU_INTERNAL_BC3_SAMPLE)
+        const ULONG bc3_storage = allocation->desc.flags &
+            (OSVGPU_UMD_RESOURCE_LINEAR_BC3 | OSVGPU_UMD_RESOURCE_TILED_BC3);
+        if (bc3_storage) {
+            if ((bc3_storage & OSVGPU_UMD_RESOURCE_TILED_BC3) ?
+                !OSVGPU_INTERNAL_BC3_MIP_SAMPLE : !OSVGPU_INTERNAL_BC3_SAMPLE)
                 return STATUS_NOT_SUPPORTED;
             if (allocation->desc.version != OSVGPU_UMD_RESOURCE_VERSION ||
                 MmGetMdlByteCount(allocation->backing_mdl) != allocation->desc.allocation_bytes)

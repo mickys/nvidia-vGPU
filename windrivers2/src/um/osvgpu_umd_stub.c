@@ -1328,6 +1328,13 @@ static BOOL osvgpu_bc3_sample_capable(const osvgpu_umd_device *device)
         (device->adapter->adapter_info.features & OSVGPU_UMD_FEATURE_BC3_SAMPLE);
 }
 
+static BOOL osvgpu_bc3_mip_sample_capable(const osvgpu_umd_device *device)
+{
+    const UINT required = OSVGPU_UMD_FEATURE_TILED_BC3 | OSVGPU_UMD_FEATURE_BC3_MIP_SAMPLE;
+    return OSVGPU_INTERNAL_BC3_MIP_SAMPLE && device->adapter &&
+        (device->adapter->adapter_info.features & required) == required;
+}
+
 #include "osvgpu_umd_shader.inc"
 #include "osvgpu_umd_pipeline.inc"
 #include "osvgpu_umd_states.inc"
@@ -1946,16 +1953,21 @@ static BOOL osvgpu_validate_bc3_resource(const osvgpu_umd_device *device,
         osvgpu_bc3_sample_capable(device) && args->MipLevels == 1 &&
         args->pInitialDataUP && !args->MapFlags &&
         (args->Usage == D3D10_DDI_USAGE_DEFAULT || args->Usage == D3D10_DDI_USAGE_IMMUTABLE);
+    const BOOL sampled_mips = args->BindFlags == D3D10_DDI_BIND_SHADER_RESOURCE &&
+        osvgpu_bc3_mip_sample_capable(device) && args->MipLevels > 1 &&
+        args->pInitialDataUP && !args->MapFlags && args->Usage == D3D10_DDI_USAGE_DEFAULT;
     struct osvgpu_mip_layout layout;
     if (args->ResourceDimension != D3D10DDIRESOURCE_TEXTURE2D ||
         !args->pMipInfoList || args->ArraySize != 1 ||
         args->SampleDesc.Count != 1 || args->SampleDesc.Quality ||
         args->MiscFlags || args->pPrimaryDesc ||
-        (!sampled && (args->BindFlags || (args->Usage == D3D10_DDI_USAGE_STAGING ?
+        (!sampled && !sampled_mips && (args->BindFlags || (args->Usage == D3D10_DDI_USAGE_STAGING ?
             (!args->MapFlags || (args->MapFlags & ~access)) :
             (args->Usage != D3D10_DDI_USAGE_DEFAULT || args->MapFlags)))) ||
         osvgpu_bc3_layout_make(args->pMipInfoList[0].TexelWidth,
-            args->pMipInfoList[0].TexelHeight, args->MipLevels, &layout))
+            args->pMipInfoList[0].TexelHeight, args->MipLevels, &layout) ||
+        (sampled_mips && osvgpu_bc3_layout_make_storage(args->pMipInfoList[0].TexelWidth,
+            args->pMipInfoList[0].TexelHeight, args->MipLevels, OSVGPU_UMD_RESOURCE_TILED_BC3, &layout)))
         return FALSE;
 
     for (UINT mip = 0; mip < layout.count; ++mip) {
@@ -2346,6 +2358,7 @@ static void APIENTRY osvgpu_create_resource(
             !osvgpu_bc3_layout_make_storage(resource->desc.width, resource->desc.height,
                 args->MipLevels, OSVGPU_UMD_RESOURCE_TILED_BC3, &mip_layout);
         if (!tiled_bc3) {
+            if (args->BindFlags && args->MipLevels > 1) { status = E_INVALIDARG; goto failed; }
             if (osvgpu_bc3_layout_make(resource->desc.width, resource->desc.height,
                     args->MipLevels, &mip_layout)) { status = E_INVALIDARG; goto failed; }
             resource->linear_mip_count = mip_layout.count;
