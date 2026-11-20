@@ -59,16 +59,17 @@ static BOOL osvgpu_copy_view_make(const osvgpu_umd_resource *r,UINT sub,
         return TRUE;
     }
     if (r->staging_mip_count) {
-        if (sub >= r->staging_mip_count ||
+        if (sub >= osvgpu_staging_subresource_count(r) ||
             !osvgpu_staging_mip_layout(r->desc.width, r->desc.height,
-                r->staging_mip_count, &v->layout) || v->layout.bytes > v->bytes)
+                r->staging_mip_count, r->staging_array_size, &v->layout) ||
+            v->layout.bytes > v->bytes / r->staging_array_size)
             return FALSE;
-        const struct osvgpu_mip_level *level = &v->layout.levels[sub];
+        const struct osvgpu_mip_level *level = &v->layout.levels[sub % r->staging_mip_count];
         v->bpp = 4;
         v->width = level->width;
         v->height = level->height;
         v->pitch = level->row_bytes;
-        v->base = level->offset;
+        v->base = (sub / r->staging_mip_count) * v->layout.bytes + level->offset;
         return TRUE;
     }
     if(sub)return FALSE;

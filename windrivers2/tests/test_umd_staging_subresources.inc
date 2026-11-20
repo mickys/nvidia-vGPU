@@ -21,7 +21,7 @@ struct staging_mip_allocation {
     unsigned locks, unlocks, fail_on_lock;
 };
 
-static struct staging_mip_allocation staging_mip_allocations[28];
+static struct staging_mip_allocation staging_mip_allocations[36];
 static unsigned staging_mip_count, staging_mip_frees, staging_mip_renders;
 static unsigned staging_mip_nonblocking_exclusive_locks, staging_mip_unlock_calls;
 static BOOL staging_mip_reject_render;
@@ -32,6 +32,7 @@ static unsigned primary_renders, primary_waits;
 static struct {
     D3DKMT_HANDLE source, destination;
     unsigned acquired, batches;
+    const BYTE *destination_before_lock;
 } staging_copy_trace;
 
 static struct staging_mip_allocation *staging_mip_allocation(D3DKMT_HANDLE handle)
@@ -177,6 +178,9 @@ static HRESULT APIENTRY lock_staging_mip(HANDLE handle, D3DDDICB_LOCK *args)
         if (staging_copy_trace.acquired) {
             assert(args->hAllocation == staging_copy_trace.destination);
             expected.WriteOnly = TRUE;
+            if (staging_copy_trace.destination_before_lock)
+                assert(!memcmp(allocation->data, staging_copy_trace.destination_before_lock,
+                    allocation->desc.allocation_bytes));
         } else {
             assert(args->hAllocation == staging_copy_trace.source);
             expected.ReadOnly = staging_copy_trace.destination != 0;
@@ -512,7 +516,7 @@ static void reject_bgra_staging_shapes(D3D10DDI_HDEVICE device,
     D3D10DDI_MIPINFO malformed[COPY_MIPS];
     memcpy(malformed, valid.pMipInfoList, sizeof(malformed));
     ++malformed[2].TexelWidth;
-    invalid[0].ArraySize = 2;
+    invalid[0].ArraySize = 12;
     invalid[1].SampleDesc.Count = 4;
     invalid[2].SampleDesc.Quality = 1;
     invalid[3].ResourceDimension = D3D10DDIRESOURCE_TEXTURE3D;
@@ -987,6 +991,177 @@ static void test_linear_copy_import(D3D10DDI_HDEVICE device,
     puts("G02 creator and imported single-mip alias to independent staging full backing PASS");
 }
 
+static void test_staging_arrays(D3D10DDI_HDEVICE device,
+    const D3D10DDI_DEVICEFUNCS *funcs, const struct staging_busy_runtime *core)
+{
+    static const D3D10DDI_MIPINFO mips[] = {
+        {.TexelWidth = 129, .TexelHeight = 5, .TexelDepth = 1},
+        {.TexelWidth = 64, .TexelHeight = 2, .TexelDepth = 1},
+        {.TexelWidth = 32, .TexelHeight = 1, .TexelDepth = 1},
+    };
+    const UINT pitches[] = {768, 256, 256};
+    const UINT offsets[] = {0, 3840, 4352, 4608, 8448, 8960};
+    const DXGI_FORMAT formats[][2] = {
+        {DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB},
+        {DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_B8G8R8A8_UNORM_SRGB},
+    };
+    const D3D10_DDI_BOX box = {9, 1, 0, 21, 2, 1};
+    for (UINT family = 0; family < ARRAYSIZE(formats); ++family) {
+        BYTE pixels[6][5][129 * 4];
+        D3D10_DDIARG_SUBRESOURCE_UP initial[6] = {0};
+        BYTE expected[12288];
+        memset(expected, 0x6d, sizeof(expected));
+        for (UINT sub = 0; sub < ARRAYSIZE(initial); ++sub) {
+            const UINT mip = sub % ARRAYSIZE(mips);
+            initial[sub].pSysMem = pixels[sub];
+            initial[sub].SysMemPitch = sizeof(pixels[sub][0]);
+            for (UINT y = 0; y < mips[mip].TexelHeight; ++y) {
+                for (UINT byte = 0; byte < mips[mip].TexelWidth * 4; ++byte)
+                    pixels[sub][y][byte] = (BYTE)(53 * sub + 7 * y + 3 * byte + family);
+                memcpy(expected + offsets[sub] + pitches[mip] * y, pixels[sub][y],
+                    mips[mip].TexelWidth * 4);
+            }
+        }
+        D3D10DDIARG_CREATERESOURCE args = {
+            .pMipInfoList = mips, .pInitialDataUP = initial,
+            .ResourceDimension = D3D10DDIRESOURCE_TEXTURE2D,
+            .Usage = D3D10_DDI_USAGE_STAGING,
+            .MapFlags = D3D10_DDI_CPU_ACCESS_READ | D3D10_DDI_CPU_ACCESS_WRITE,
+            .Format = formats[family][1], .MipLevels = 3, .ArraySize = 2,
+            .SampleDesc = {1, 0},
+        };
+        const unsigned before = staging_mip_count, errors = core->errors;
+        osvgpu_umd_resource private_resources[3] = {0};
+        const D3D10DDI_HRESOURCE src = {&private_resources[0]}, dst = {&private_resources[1]},
+            different = {&private_resources[2]};
+        initial[5].SysMemPitch = 127;
+        assert(funcs->pfnCalcPrivateResourceSize(device, &args) == (SIZE_T)-1);
+        initial[5].SysMemPitch = sizeof(pixels[5][0]);
+        assert(funcs->pfnCalcPrivateResourceSize(device, &args) == sizeof(private_resources[0]));
+        funcs->pfnCreateResource(device, &args, src, (D3D10DDI_HRTRESOURCE){(HANDLE)40});
+        args.Format = formats[family][0];
+        args.pInitialDataUP = NULL;
+        funcs->pfnCreateResource(device, &args, dst, (D3D10DDI_HRTRESOURCE){(HANDLE)41});
+        args.MipLevels = 1;
+        args.ArraySize = 6;
+        funcs->pfnCreateResource(device, &args, different, (D3D10DDI_HRTRESOURCE){(HANDLE)42});
+        assert(staging_mip_count == before + 3 && core->errors == errors);
+
+        struct staging_mip_allocation *source = staging_mip_allocation(before + 1);
+        struct staging_mip_allocation *dest = staging_mip_allocation(before + 2);
+        struct staging_mip_allocation *other = staging_mip_allocation(before + 3);
+        assert(!source->desc.flags && source->desc.format == formats[family][0] &&
+            source->desc.width == 129 && source->desc.height == 5 && source->desc.pitch == 768);
+        assert(source->desc.allocation_bytes == sizeof(expected) &&
+            dest->desc.allocation_bytes == sizeof(expected) && other->desc.allocation_bytes == 24576);
+        D3D10DDI_MAPPED_SUBRESOURCE first, last, rejected;
+        funcs->pfnStagingResourceMap(device, src, 0, D3D10_DDI_MAP_READ, 0, &first);
+        funcs->pfnStagingResourceMap(device, src, 5, D3D10_DDI_MAP_READWRITE, 0, &last);
+        assert(first.pData == source->data && first.RowPitch == 768 && first.DepthPitch == 3840);
+        assert(last.pData == source->data + offsets[5] && last.RowPitch == 256 &&
+            last.DepthPitch == 256 && source->locks == 1);
+        for (UINT sub = 0; sub < ARRAYSIZE(initial); ++sub) {
+            const UINT mip = sub % ARRAYSIZE(mips);
+            for (UINT y = 0; y < mips[mip].TexelHeight; ++y)
+                assert(!memcmp(source->data + offsets[sub] + pitches[mip] * y,
+                    pixels[sub][y], mips[mip].TexelWidth * 4));
+        }
+        funcs->pfnStagingResourceMap(device, src, 5, D3D10_DDI_MAP_READ, 0, &rejected);
+        assert(!rejected.pData && core->errors == errors + 1 && core->core_error == E_INVALIDARG);
+        funcs->pfnResourceCopy(device, dst, src);
+        assert(!dest->locks && core->errors == errors + 2 && core->core_error == E_INVALIDARG);
+        funcs->pfnStagingResourceUnmap(device, src, 0);
+        funcs->pfnStagingResourceUnmap(device, src, 6);
+        assert(source->locked);
+        ((BYTE *)last.pData)[12] = expected[offsets[5] + 12] = 0x92;
+        funcs->pfnStagingResourceUnmap(device, src, 5);
+        assert(!source->locked);
+        funcs->pfnStagingResourceMap(device, different, 5, D3D10_DDI_MAP_WRITE, 0, &last);
+        assert(last.pData == other->data + 5 * 3840 && last.RowPitch == 768);
+        funcs->pfnStagingResourceUnmap(device, different, 5);
+
+        BYTE untouched[sizeof(expected)];
+        memset(untouched, 0x6d, sizeof(untouched));
+        memcpy(dest->data, untouched, sizeof(untouched));
+        const unsigned source_locks = source->locks, dest_locks = dest->locks;
+        const unsigned source_unlocks = source->unlocks, dest_unlocks = dest->unlocks;
+        const unsigned unlock_calls = staging_mip_unlock_calls;
+        dest->lock_error = E_ACCESSDENIED;
+        funcs->pfnResourceCopy(device, dst, src);
+        assert(core->errors == errors + 3 && core->core_error == E_ACCESSDENIED);
+        assert(source->locks == source_locks + 1 && dest->locks == dest_locks + 1 &&
+            source->unlocks == source_unlocks + 1 && dest->unlocks == dest_unlocks &&
+            staging_mip_unlock_calls == unlock_calls + 1 && !source->locked && !dest->locked);
+        assert(!memcmp(dest->data, untouched, sizeof(untouched)));
+        puts("G02 array whole copy destination lock failure: unchanged backing and source released PASS");
+
+        dest->lock_error = S_OK;
+        staging_copy_trace.source = before + 1;
+        staging_copy_trace.destination = before + 2;
+        staging_copy_trace.destination_before_lock = untouched;
+        staging_copy_trace.batches = 0;
+        funcs->pfnResourceCopy(device, dst, src);
+        assert(staging_copy_trace.batches == 1 && !staging_copy_trace.acquired);
+        assert(source->locks == source_locks + 2 && dest->locks == dest_locks + 2);
+        assert(!memcmp(dest->data, expected, sizeof(expected)));
+        staging_copy_trace.source = 0;
+        staging_copy_trace.destination_before_lock = NULL;
+        puts("G02 array whole copy retry: one lock pair before writes and full backing PASS");
+        funcs->pfnResourceCopyRegion(device, dst, 2, 4, 0, 0, dst, 3, &box);
+        memcpy(expected + offsets[2] + 4 * 4, pixels[3][1] + 9 * 4, 12 * 4);
+        funcs->pfnResourceCopyRegion(device, dst, 4, 7, 0, 0, src, 0, &box);
+        memcpy(expected + offsets[4] + 7 * 4, pixels[0][1] + 9 * 4, 12 * 4);
+        assert(!memcmp(dest->data, expected, sizeof(expected)) && core->errors == errors + 3);
+
+        const UINT locks = source->locks + dest->locks + other->locks;
+        funcs->pfnResourceCopy(device, different, src);
+        assert(core->errors == errors + 4 && core->core_error == E_INVALIDARG);
+        funcs->pfnResourceCopyRegion(device, dst, 6, 0, 0, 0, src, 0, &box);
+        assert(core->errors == errors + 5 && core->core_error == E_INVALIDARG);
+        funcs->pfnResourceCopyRegion(device, dst, 5, 21, 0, 0, src, 3, &box);
+        assert(core->errors == errors + 6 && core->core_error == E_INVALIDARG);
+        assert(source->locks + dest->locks + other->locks == locks &&
+            !memcmp(dest->data, expected, sizeof(expected)));
+        funcs->pfnDestroyResource(device, different);
+        funcs->pfnDestroyResource(device, dst);
+        funcs->pfnDestroyResource(device, src);
+        assert(staging_mip_frees == staging_mip_count);
+    }
+
+    D3D10DDI_MIPINFO bounds = {.TexelWidth = 2048, .TexelHeight = 1024, .TexelDepth = 1};
+    D3D10DDIARG_CREATERESOURCE args = {
+        .pMipInfoList = &bounds, .ResourceDimension = D3D10DDIRESOURCE_TEXTURE2D,
+        .Usage = D3D10_DDI_USAGE_STAGING, .MapFlags = D3D10_DDI_CPU_ACCESS_READ,
+        .Format = DXGI_FORMAT_R8G8B8A8_UNORM, .MipLevels = 1, .ArraySize = 2,
+        .SampleDesc = {1, 0},
+    };
+    assert(funcs->pfnCalcPrivateResourceSize(device, &args) == sizeof(osvgpu_umd_resource));
+    osvgpu_umd_resource private_resource = {0};
+    const D3D10DDI_HRESOURCE resource = {&private_resource};
+    const UINT before = staging_mip_count;
+    funcs->pfnCreateResource(device, &args, resource, (D3D10DDI_HRTRESOURCE){(HANDLE)43});
+    assert(staging_mip_count == before + 1);
+    assert(staging_mip_allocation(before + 1)->desc.allocation_bytes == 16u * 1024 * 1024);
+    funcs->pfnDestroyResource(device, resource);
+    ++bounds.TexelHeight;
+    assert(funcs->pfnCalcPrivateResourceSize(device, &args) == (SIZE_T)-1);
+    bounds.TexelWidth = bounds.TexelHeight = 1;
+    args.ArraySize = 32;
+    funcs->pfnCreateResource(device, &args, resource, (D3D10DDI_HRTRESOURCE){(HANDLE)43});
+    struct staging_mip_allocation *allocation = staging_mip_allocation(staging_mip_count);
+    D3D10DDI_MAPPED_SUBRESOURCE mapped;
+    funcs->pfnStagingResourceMap(device, resource, 31, D3D10_DDI_MAP_READ, 0, &mapped);
+    assert(allocation->desc.allocation_bytes == 8192 && mapped.pData == allocation->data + 7936);
+    expect_staging_map_error(device, funcs, core, resource, 32, D3D10_DDI_MAP_READ, E_INVALIDARG);
+    funcs->pfnStagingResourceUnmap(device, resource, 31);
+    assert(!allocation->locked);
+    funcs->pfnDestroyResource(device, resource);
+    args.ArraySize = 33;
+    assert(funcs->pfnCalcPrivateResourceSize(device, &args) == (SIZE_T)-1);
+    assert(staging_mip_frees == staging_mip_count);
+    puts("G02 staging arrays: two slices, odd mips, map lifetime, copy bounds and layout PASS");
+}
+
 static void test_staging_subresources(D3D10DDI_HDEVICE device,
     const D3D10DDI_DEVICEFUNCS *funcs, const struct staging_busy_runtime *core)
 {
@@ -1017,7 +1192,7 @@ static void test_staging_subresources(D3D10DDI_HDEVICE device,
     args.Usage = D3D10_DDI_USAGE_STAGING;
     args.BindFlags = args.MiscFlags = 0;
     args.MapFlags = D3D10_DDI_CPU_ACCESS_READ;
-    args.ArraySize = 2;
+    args.ArraySize = 33;
     for (UINT levels = 1; levels <= 2; ++levels) {
         args.MipLevels = levels;
         assert(funcs->pfnCalcPrivateResourceSize(device, &args) == (SIZE_T)-1);
@@ -1173,5 +1348,6 @@ static void test_staging_subresources(D3D10DDI_HDEVICE device,
     test_staging_format_families(device, funcs, core);
     test_linear_copy_boundaries(device, funcs, core);
     test_linear_copy_import(device, funcs, core);
+    test_staging_arrays(device, funcs, core);
     puts("Staging subresources: linear layout, copies, maps, busy isolation and teardown passed");
 }

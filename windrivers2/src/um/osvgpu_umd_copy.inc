@@ -56,9 +56,9 @@ static HRESULT osvgpu_copy_now(osvgpu_umd_device *device,
     if (staging_chain) {
         /* Matching linear staging chains use the same layout in both allocations. */
         if (!osvgpu_staging_mip_layout(src->desc.width, src->desc.height,
-                src->staging_mip_count, &staging_layout) ||
-            staging_layout.bytes > src->desc.allocation_bytes ||
-            staging_layout.bytes > dst->desc.allocation_bytes)
+                src->staging_mip_count, src->staging_array_size, &staging_layout) ||
+            staging_layout.bytes > src->desc.allocation_bytes / src->staging_array_size ||
+            staging_layout.bytes > dst->desc.allocation_bytes / src->staging_array_size)
             return E_INVALIDARG;
     } else if (depth) {
         if (box || x || y || src_sub || dst_sub ||
@@ -105,7 +105,7 @@ static HRESULT osvgpu_copy_now(osvgpu_umd_device *device,
     locked[locks++] = src_lock.hAllocation;
     if (!src_lock.pData) { status = E_FAIL; goto release; }
     if (same) {
-        /* Distinct levels of this validated layout occupy disjoint storage. */
+        /* Distinct subresources of this validated layout occupy disjoint storage. */
         dst_lock.pData = src_lock.pData;
     } else {
         dst_lock.hAllocation = dst->allocation;
@@ -116,12 +116,15 @@ static HRESULT osvgpu_copy_now(osvgpu_umd_device *device,
         if (!dst_lock.pData) { status = E_FAIL; goto release; }
     }
     if (staging_chain) {
-        for (UINT mip = 0; mip < staging_layout.count; ++mip) {
-            const struct osvgpu_mip_level *level = &staging_layout.levels[mip];
-            for (UINT row = 0; row < level->height; ++row) {
-                const SIZE_T offset = level->offset + (SIZE_T)row * level->row_bytes;
-                memcpy((BYTE *)dst_lock.pData + offset,
-                    (const BYTE *)src_lock.pData + offset, (SIZE_T)level->width * 4);
+        for (UINT slice = 0; slice < src->staging_array_size; ++slice) {
+            const SIZE_T slice_base = (SIZE_T)slice * staging_layout.bytes;
+            for (UINT mip = 0; mip < staging_layout.count; ++mip) {
+                const struct osvgpu_mip_level *level = &staging_layout.levels[mip];
+                for (UINT row = 0; row < level->height; ++row) {
+                    const SIZE_T offset = slice_base + level->offset + (SIZE_T)row * level->row_bytes;
+                    memcpy((BYTE *)dst_lock.pData + offset,
+                        (const BYTE *)src_lock.pData + offset, (SIZE_T)level->width * 4);
+                }
             }
         }
     } else if (depth) {
@@ -206,14 +209,15 @@ static void APIENTRY osvgpu_copy_resource(D3D10DDI_HDEVICE h,
         UINT dc = dst->staging_mip_count ? dst->staging_mip_count :
             (dst->desc.flags & OSVGPU_UMD_RESOURCE_TILED_MIPS) ?
             (dst->desc.flags & OSVGPU_UMD_RESOURCE_MIP_MASK) >> OSVGPU_UMD_RESOURCE_MIP_SHIFT : 1;
-        if (sc && sc == dc) {
-            if (sc > 1 && src->staging_mip_count && dst->staging_mip_count &&
+        const UINT slices = max(1u, src->staging_array_size);
+        if (sc && sc == dc && slices == max(1u, dst->staging_array_size)) {
+            if (sc * slices > 1 && src->staging_mip_count && dst->staging_mip_count &&
                 src->usage == D3D10_DDI_USAGE_STAGING && dst->usage == D3D10_DDI_USAGE_STAGING &&
                 !src->desc.flags && !dst->desc.flags && !src->presentable && !dst->presentable) {
                 status = osvgpu_copy_now(device, dst, 0, 0, 0, 0, src, 0, NULL, TRUE);
             } else {
-                for (UINT mip = 0; mip < sc; ++mip) {
-                    status = osvgpu_copy_region_now(device, dst, mip, 0, 0, 0, src, mip, NULL);
+                for (UINT sub = 0; sub < sc * slices; ++sub) {
+                    status = osvgpu_copy_region_now(device, dst, sub, 0, 0, 0, src, sub, NULL);
                     if (FAILED(status)) break;
                 }
             }
