@@ -167,8 +167,12 @@ See `/mnt/data/g02-345-output/followup/watchdog-attempt/`.
 ### G01 stock Firefox on .336
 
 Signed stock Firefox 160.0.1 matched 12 of 12 WebGL 1 readbacks in both
-default and software-control profiles. GPU process counters attributed
-both runs to Microsoft Basic Render Driver (LUID `00000000:000070e6`).
+default and software-control profiles. Both contexts reported Microsoft Basic
+Render Driver. The sampled Firefox GPU PIDs showed activity on its LUID
+`00000000:000070e6`. The archived process snapshots lack creation times and
+the page results lack UTC frame bounds. See
+[Firefox GPU Engine activity](notes/active-display-path-evidence.md#firefox-gpu-engine-activity)
+for the offline join and capture requirements.
 Default support diagnostics reported software WebRender,
 `FEATURE_FAILURE_UNKNOWN_DEVICE_VENDOR` for D3D11 compositing and
 `FEATURE_FAILURE_HW_ANGLE_D3D11_DISABLED` for hardware ANGLE. Both
