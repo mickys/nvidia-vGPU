@@ -263,6 +263,8 @@ $(BUILD)/umd-trace.config: FORCE
 	mkdir -p $(BUILD)
 	@if ! test -f $@ || test "$$(cat $@)" != "$(OSVGPU_DDI_TRACE) $(OSVGPU_ENABLE_D3D10_CLEAR) $(OSVGPU_D3D_UMD_INTERFACE_VERSION) $(OSVGPU_EXPERIMENTAL_D3D10_1) $(OSVGPU_INTERNAL_RGBA8_4X)"; then echo "$(OSVGPU_DDI_TRACE) $(OSVGPU_ENABLE_D3D10_CLEAR) $(OSVGPU_D3D_UMD_INTERFACE_VERSION) $(OSVGPU_EXPERIMENTAL_D3D10_1) $(OSVGPU_INTERNAL_RGBA8_4X)" > $@; fi
 
+# MinGW hashes the output path when auto-selecting a DLL base. Use its
+# default DLL base while retaining ASLR and base relocations.
 $(BUILD)/osvgpu-wddm-umd.dll: src/um/osvgpu_umd_stub.c include/osvgpu/texture.h include/osvgpu/escape.h include/osvgpu/mip_layout.h src/um/osvgpu_umd_shader.inc src/um/osvgpu_umd_pipeline.inc src/um/osvgpu_umd_states.inc src/um/osvgpu_umd_draw.inc src/um/osvgpu_umd_copy.inc src/um/osvgpu_umd_mip.inc include/osvgpu/draw.h src/shader.c include/osvgpu/shader.h include/osvgpu/compiler.h $(BUILD)/umd-version.obj include/osvgpu/umd_protocol.h include/osvgpu/wire.h include/dxmini.h Makefile $(BUILD)/umd-trace.config
 	test -f "$(WDK_UM)/d3d10umddi.h" -a -f "$(SDK_UM)/dxgiddi.h"
 	mkdir -p $(BUILD)
@@ -272,7 +274,7 @@ $(BUILD)/osvgpu-wddm-umd.dll: src/um/osvgpu_umd_stub.c include/osvgpu/texture.h 
 	  -DOSVGPU_DDI_TRACE=$(OSVGPU_DDI_TRACE) -DOSVGPU_EXPERIMENTAL_D3D10_1=$(OSVGPU_EXPERIMENTAL_D3D10_1) \
 	  -idirafter "$(WDK_UM)" -idirafter "$(SDK_UM)" \
 	  -idirafter "$(WDK_SHARED)" -idirafter "$(SDK_SHARED)" \
-	  -shared -o $@ $< src/shader.c $(BUILD)/umd-version.obj -ladvapi32
+	  -shared -Wl,--disable-auto-image-base -o $@ $< src/shader.c $(BUILD)/umd-version.obj -ladvapi32
 
 $(BUILD)/osvgpu-install-wddm.exe: src/um/install_wddm.c
 	mkdir -p $(BUILD)
