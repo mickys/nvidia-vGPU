@@ -51,6 +51,10 @@ def parse_observer(path):
     bursts = {}
     placement = None
     for line in path.read_text().splitlines():
+        if re.match(r"\s*Phase\b", line) and not re.match(r"Phase=\d+ ", line):
+            raise ValueError(f"{path}: malformed phase prefix")
+        if re.match(r"Phase=1\s+try\b", line) and not re.match(r"Phase=1 try=\d+ ", line):
+            raise ValueError(f"{path}: malformed phase-1 attempt prefix")
         if re.match(r"Phase=1\s+(?:HWND|placement)\b", line):
             match = PLACEMENT.fullmatch(line)
             if not match or placement is not None:
