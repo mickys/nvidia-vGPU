@@ -57,29 +57,48 @@ offline fixtures.
 
 ## Desktop primary and DXGI identity
 
-Build the companion with `make desktop-adapter-identity`. Run
-`osvgpu-desktop-adapter-identity.exe` in the same interactive Windows
-session and boot as the CCD collector and the stock browser. Keep the
-UTC boot time, capture timestamps, raw logs and exit codes. Capture both
-collectors before and after the browser run. The companion reads GDI
-display-device names, state flags and IDs, then records the unfiltered
-`IDXGIFactory1::EnumAdapters1` ordinals, PCI fields, LUIDs, adapter flags
-and each output's GDI name and desktop attachment. Exit 0 requires a
-current factory and exactly one attached GDI primary with one matching
-attached DXGI output. The companion's completion status covers only
-this observation. GDI, CCD, DXGI and Firefox sample separately.
+Build the joined collector with `make desktop-adapter-identity`. From the
+interactive Windows session being qualified, run:
 
-Join the GDI primary row to the active CCD source by GDI name. Use the
-CCD source adapter LUID and the same GDI name to match the attached DXGI
-output and its parent ordinal. Retain the CCD target tuple and monitor
-path to identify the physical or virtual sink. Resolve the CCD source
-adapter interface path to its PnP instance and compare the PCI vendor,
-device and subsystem with DXGI and Firefox's sole active GPU row. These
-PCI fields are a browser join for the two distinct G01 devices. Ambiguous
-duplicates require more browser identity evidence. A DXGI software
-adapter or BasicDisplay alias can expose a different identity from the
-PnP adapter. Report that discrepancy explicitly and keep the raw rows.
-Use GPU-process PID and engine LUID evidence for WebGL execution.
+```powershell
+.\osvgpu-desktop-adapter-identity.exe > desktop-identity.log 2>&1
+$LASTEXITCODE
+```
+
+The collector brackets the GDI, DXGI and interface lookups with active CCD
+snapshots and repeats the identity observations. It records the session,
+UTC capture boundaries and the Windows WMI `Win32_OperatingSystem` machine
+name and `LastBootUpTime`. A missing boot marker makes the result incomplete.
+It uses SetupAPI to open each exact CCD source adapter interface and obtain
+the instance ID of its associated devnode.
+
+Exit 0 and the final `evidence=complete` require stable observations, one
+attached GDI primary, one attached DXGI output with that name, and one active
+CCD path with that source name and the same adapter LUID as the DXGI output.
+The `primary_path` index identifies the source LUID/ID, exact PnP instance
+and target tuple in the first capture. The output retains every active path
+and unfiltered DXGI ordinal. A repeated target tuple, contradictory source
+identity, distinct sources claiming one GDI name, or multiple sinks on the
+primary source prevents a complete source-and-sink join. A nonprimary clone
+can retain multiple distinct target tuples for one source.
+
+The CCD comparisons include endpoint identity, status, path flags, source
+geometry and target timing where available. The brackets detect differences
+visible at the sample points. Changes that revert between samples can escape
+detection because CCD, GDI, DXGI, SetupAPI and WMI have separate APIs.
+
+Run the joined collector before and after the stock browser run. Retain both
+logs, exit codes and browser evidence. Compare the source PnP instance's PCI
+vendor, device and subsystem with DXGI and Firefox's sole active GPU row.
+Duplicate PCI descriptors require more browser identity evidence. If a
+BasicDisplay or software adapter exposes a different LUID, the collector
+reports a mismatch and preserves both rows. Use GPU-process PID and engine
+LUID evidence for WebGL execution.
+
+Run `make test-desktop-adapter-identity WINDOWS_TEST_RUNNER=/path/to/wine64`
+for the offline join fixture. The fixture exercises the identity decisions
+with synthetic rows. Windows WMI availability, active CCD interface
+resolution, and the DXGI match still need native console validation.
 
 For a future authorized G01 qualification, Windows Display Settings
 should show an extended desktop with the OSVGPU-connected display as

@@ -524,23 +524,32 @@ wgl-extension-package: $(BUILD)/osvgpu-gl-icd.dll verify-package-certs src/kmd/o
 	$(OSVGPU_SIGN) verify -CAfile "$(OSVGPU_CA_CERT)" -in "$(OSVGPU_WGL_PACKAGE_DIR)/osvgpu-wgl.cat"
 	$(OSVGPU_SIGN) verify -CAfile "$(OSVGPU_CA_CERT)" -catalog "$(OSVGPU_WGL_PACKAGE_DIR)/osvgpu-wgl.cat" -in "$(OSVGPU_WGL_PACKAGE_DIR)/osvgpu-gl-icd.dll"
 
-.PHONY: active-display-paths desktop-adapter-identity test-active-display-paths
+DESKTOP_IDENTITY_LIBS := -ldxgi -luser32 -lsetupapi -lwbemuuid -lole32 -loleaut32
+
+.PHONY: active-display-paths desktop-adapter-identity test-active-display-paths test-desktop-adapter-identity
 active-display-paths: $(BUILD)/osvgpu-active-display-paths.exe
 
 desktop-adapter-identity: $(BUILD)/osvgpu-desktop-adapter-identity.exe
 
-$(BUILD)/osvgpu-desktop-adapter-identity.exe: src/um/osvgpu_desktop_adapter_identity.cpp
+$(BUILD)/osvgpu-desktop-adapter-identity.exe: src/um/osvgpu_desktop_adapter_identity.cpp src/um/osvgpu_active_display_paths.h
 	mkdir -p $(BUILD)
-	$(WINCXX) -std=c++17 -Wall -Wextra -Werror -static -o $@ $< -ldxgi -luser32
+	$(WINCXX) -std=c++17 -Wall -Wextra -Werror -static -o $@ $< $(DESKTOP_IDENTITY_LIBS)
+
+test-desktop-adapter-identity: $(BUILD)/test_desktop_adapter_identity.exe
+	$(WINDOWS_TEST_RUNNER) "$<"
+
+$(BUILD)/test_desktop_adapter_identity.exe: tests/test_desktop_adapter_identity.cpp src/um/osvgpu_desktop_adapter_identity.cpp src/um/osvgpu_active_display_paths.h
+	mkdir -p $(BUILD)
+	$(WINCXX) -std=c++17 -Wall -Wextra -Werror -O2 -static -o $@ $<
 
 test-active-display-paths: $(BUILD)/test_active_display_paths.exe
 	python3 tests/test_active_display_paths.py "$(WINDOWS_TEST_RUNNER)" "$<"
 
-$(BUILD)/osvgpu-active-display-paths.exe: src/um/osvgpu_active_display_paths.cpp
+$(BUILD)/osvgpu-active-display-paths.exe: src/um/osvgpu_active_display_paths.cpp src/um/osvgpu_active_display_paths.h
 	mkdir -p $(BUILD)
 	$(WINCXX) -std=c++17 -Wall -Wextra -Werror -static -o $@ $< -luser32
 
-$(BUILD)/test_active_display_paths.exe: tests/test_active_display_paths.cpp src/um/osvgpu_active_display_paths.cpp
+$(BUILD)/test_active_display_paths.exe: tests/test_active_display_paths.cpp src/um/osvgpu_active_display_paths.cpp src/um/osvgpu_active_display_paths.h
 	mkdir -p $(BUILD)
 	$(WINCXX) -std=c++17 -Wall -Wextra -Werror -static -o $@ $<
 
