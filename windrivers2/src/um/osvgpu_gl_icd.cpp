@@ -2194,19 +2194,20 @@ void APIENTRY mult_matrix(const Scalar *values)
 void generate_texture_coordinates(const GLfloat *position, GLfloat *uv);
 
 // Record object coordinates so a display list uses the caller's transforms.
-void APIENTRY raster_pos2i(GLint x, GLint y)
+void raster_position(GLdouble x, GLdouble y, GLdouble z)
 {
     if (!outside_primitive())
         return;
-    const GLfloat input[] = {static_cast<GLfloat>(x), static_cast<GLfloat>(y), 0, 1};
+    const GLfloat input[] = {static_cast<GLfloat>(x), static_cast<GLfloat>(y), static_cast<GLfloat>(z), 1};
     ListCommand command{ListOp::raster_position};
     command.plane[0] = x;
     command.plane[1] = y;
+    command.plane[2] = z;
     if (record_list_command(std::move(command)))
         return;
 
     // Keep intermediate precision near pixel boundaries used by glBitmap.
-    const GLdouble position[] = {GLdouble(x), GLdouble(y), 0, 1};
+    const GLdouble position[] = {x, y, z, 1};
     GLdouble eye[4], clip[4];
     transform(current->modelview.top, position, eye);
     transform(current->projection.top, eye, clip);
@@ -2239,6 +2240,10 @@ void APIENTRY raster_pos2i(GLint x, GLint y)
     generate_texture_coordinates(input, raster.uv);
     raster.fog_coord = current->fog.source == GL_FOG_COORDINATE_EXT ? current->fog_coord : eye[2];
 }
+
+void APIENTRY raster_pos2i(GLint x, GLint y) { raster_position(x, y, 0); }
+void APIENTRY raster_pos2f(GLfloat x, GLfloat y) { raster_position(x, y, 0); }
+void APIENTRY raster_pos3f(GLfloat x, GLfloat y, GLfloat z) { raster_position(x, y, z); }
 
 void APIENTRY ortho(GLdouble left, GLdouble right, GLdouble bottom, GLdouble top,
                    GLdouble near_z, GLdouble far_z)
@@ -4916,7 +4921,7 @@ void replay_list(GLuint name)
         case ListOp::vertex: vertex4f(v[0], v[1], v[2], v[3]); break;
         case ListOp::rectangle: rectangle(v[0], v[1], v[2], v[3]); break;
         case ListOp::raster_position:
-            raster_pos2i(static_cast<GLint>(command.plane[0]), static_cast<GLint>(command.plane[1]));
+            raster_position(command.plane[0], command.plane[1], command.plane[2]);
             break;
         case ListOp::polygon_stipple:
             if (!outside_primitive())
@@ -5341,7 +5346,9 @@ const osvgpu_gl_dispatch &dispatch()
         entries.slots[OSVGPU_GL_GET_POLYGON_STIPPLE] = reinterpret_cast<PROC>(get_polygon_stipple);
         entries.slots[OSVGPU_GL_BITMAP] = reinterpret_cast<PROC>(bitmap);
         entries.slots[OSVGPU_GL_RECTI] = reinterpret_cast<PROC>(rect_i);
+        entries.slots[OSVGPU_GL_RASTER_POS2F] = reinterpret_cast<PROC>(raster_pos2f);
         entries.slots[OSVGPU_GL_RASTER_POS2I] = reinterpret_cast<PROC>(raster_pos2i);
+        entries.slots[OSVGPU_GL_RASTER_POS3F] = reinterpret_cast<PROC>(raster_pos3f);
         entries.slots[OSVGPU_GL_TEX_COORD2F] = reinterpret_cast<PROC>(tex_coord2f);
         entries.slots[OSVGPU_GL_TEX_COORD2FV] = reinterpret_cast<PROC>(tex_coord2fv);
         entries.slots[OSVGPU_GL_TEX_PARAMETER_F] = reinterpret_cast<PROC>(tex_parameter_f);
