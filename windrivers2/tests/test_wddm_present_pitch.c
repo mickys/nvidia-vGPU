@@ -8,6 +8,14 @@
 #include "osvgpu/texture.h"
 
 __declspec(dllimport) void __stdcall ExitProcess(unsigned int);
+__declspec(dllimport) HANDLE WINAPI CreateFileMappingW(
+    HANDLE, PVOID, DWORD, DWORD, DWORD, PCWSTR);
+__declspec(dllimport) PVOID WINAPI MapViewOfFile(
+    HANDLE, DWORD, DWORD, DWORD, SIZE_T);
+__declspec(dllimport) BOOL WINAPI UnmapViewOfFile(const VOID *);
+__declspec(dllimport) BOOL WINAPI CloseHandle(HANDLE);
+
+#define TEST_FILE_MAP_WRITE 0x0002u
 int __cdecl printf(const char *, ...);
 #define CHECK(x) do { if (!(x)) { printf("line %d: %s\n", __LINE__, #x); ExitProcess(1); } } while (0)
 
@@ -93,6 +101,13 @@ static UCHAR rebind_storage[5][469 * PAGE_SIZE];
 static unsigned rebind_backings;
 static BOOLEAN testing_rebind;
 static DECLSPEC_ALIGN(PAGE_SIZE) UCHAR external_storage[110 * PAGE_SIZE];
+static PVOID producer_view, pinned_view;
+static unsigned probe_calls;
+
+static PVOID external_system_view(void)
+{
+    return pinned_view ? pinned_view : external_storage;
+}
 
 static PMDL new_mdl(PVOID address, ULONG bytes)
 {
@@ -116,9 +131,17 @@ static PMDL allocate_owned(ULONG bytes)
 
 static PMDL allocate_external(PVOID address, ULONG bytes)
 {
-    CHECK(address == external_storage && bytes <= sizeof(external_storage));
+    CHECK(address == (producer_view ? producer_view : external_storage));
+    CHECK(bytes <= (producer_view ? PAGE_SIZE : sizeof(external_storage)));
     ++external_calls;
-    return new_mdl(address, bytes);
+    return new_mdl(external_system_view(), bytes);
+}
+
+static void probe_external(PMDL mdl, KPROCESSOR_MODE mode, LOCK_OPERATION operation)
+{
+    CHECK(mode == UserMode && operation == IoModifyAccess);
+    CHECK(mdl->MappedSystemVa == external_system_view());
+    ++probe_calls;
 }
 
 static ULONGLONG pool[26][128];
@@ -140,7 +163,7 @@ static PVOID allocate_pool(SIZE_T bytes)
 #undef MmGetSystemAddressForMdlSafe
 #define MmGetSystemAddressForMdlSafe(mdl, priority) ((mdl)->MappedSystemVa)
 #define IoAllocateMdl(address, bytes, ...) allocate_external(address, bytes)
-#define MmProbeAndLockPages(mdl, ...) CHECK((mdl)->MappedSystemVa == external_storage)
+#define MmProbeAndLockPages(mdl, mode, operation) probe_external(mdl, mode, operation)
 #define ExAllocatePool2(flags, bytes, tag) allocate_pool(bytes)
 #define ExAcquireFastMutex(mutex) ((void)(mutex))
 #define ExReleaseFastMutex(mutex) ((void)(mutex))
@@ -150,8 +173,8 @@ static void free_owned_pages(PMDL mdl);
 static void free_owned_mdl(PMDL mdl);
 #define MmUnmapLockedPages(address, mdl) unmap_owned(address, mdl)
 #define MmFreePagesFromMdl(mdl) free_owned_pages(mdl)
-#define MmUnlockPages(mdl) do { CHECK((mdl)->MappedSystemVa == external_storage); ++unlocked; } while (0)
-#define IoFreeMdl(mdl) do { CHECK((mdl)->MappedSystemVa == external_storage); ++mdl_frees; } while (0)
+#define MmUnlockPages(mdl) do { CHECK((mdl)->MappedSystemVa == external_system_view()); ++unlocked; } while (0)
+#define IoFreeMdl(mdl) do { CHECK((mdl)->MappedSystemVa == external_system_view()); ++mdl_frees; } while (0)
 #undef ExFreePool
 #define ExFreePool(mdl) free_owned_mdl(mdl)
 #define ExFreePoolWithTag(pointer, tag) do { \
@@ -728,21 +751,30 @@ static void check_shared_lifetime(int producer_first)
         {.magic = OSVGPU_WDDM_DEVICE_MAGIC, .adapter = &adapter},
         {.magic = OSVGPU_WDDM_DEVICE_MAGIC, .adapter = &adapter},
     };
+    /* Two views of one section stand in for the producer VA and MDL system
+     * mapping. Wine keeps the section alive through the second view. */
+    HANDLE section = CreateFileMappingW((HANDLE)(LONG_PTR)-1, NULL,
+        PAGE_READWRITE, 0, PAGE_SIZE, NULL);
+    CHECK(section != NULL);
+    producer_view = MapViewOfFile(section, TEST_FILE_MAP_WRITE, 0, 0, PAGE_SIZE);
+    pinned_view = MapViewOfFile(section, TEST_FILE_MAP_WRITE, 0, 0, PAGE_SIZE);
+    CHECK(producer_view && pinned_view && producer_view != pinned_view);
+    CHECK(CloseHandle(section));
     osvgpu_umd_resource_desc desc = {
         .magic = OSVGPU_UMD_RESOURCE_MAGIC, .version = OSVGPU_UMD_RESOURCE_VERSION,
         .size = sizeof(desc), .width = 32, .height = 16, .pitch = 128,
         .format = OSVGPU_ESCAPE_FORMAT_B8G8R8A8_UNORM, .allocation_bytes = PAGE_SIZE,
-        .user_address = (ULONG_PTR)external_storage,
+        .user_address = (ULONG_PTR)producer_view,
     };
     DXGK_ALLOCATIONINFO info = {.pPrivateDriverData = &desc, .PrivateDriverDataSize = sizeof(desc)};
     DXGKARG_CREATEALLOCATION create = {.NumAllocations = 1, .pAllocationInfo = &info};
     create.Flags.Resource = 1;
-    const unsigned old_pins = external_calls;
+    const unsigned old_mdls = external_calls, old_probes = probe_calls;
     CHECK(osvgpu_wddm_create_allocation(&adapter, &create) == STATUS_SUCCESS);
     osvgpu_wddm_allocation *shared = info.hAllocation;
     CHECK(shared->resource == create.hResource && shared->backing_mdl);
-    CHECK(!shared->owns_backing_pages && shared->backing_system_address == external_storage);
-    CHECK(external_calls == old_pins + 1);
+    CHECK(!shared->owns_backing_pages && shared->backing_system_address == pinned_view);
+    CHECK(external_calls == old_mdls + 1 && probe_calls == old_probes + 1);
     const unsigned start_acquired = acquired, start_released = released;
     const unsigned start_unlocked = unlocked, start_mdl_frees = mdl_frees;
     const unsigned start_allocation_frees = allocation_frees, start_resource_frees = resource_frees;
@@ -769,17 +801,29 @@ static void check_shared_lifetime(int producer_first)
     DXGKARG_CLOSEALLOCATION close = {.NumAllocations = 1,
         .pOpenHandleList = &aliases[first].hDeviceSpecificAllocation};
     const ULONGLONG address = shared->gpu_virtual_address;
-    external_storage[0] = 0x51;
+    *(UCHAR *)producer_view = 0x51;
+    CHECK(*(UCHAR *)pinned_view == 0x51);
     CHECK(osvgpu_wddm_close_allocation(&devices[first], &close) == STATUS_SUCCESS);
+    if (producer_first) {
+        CHECK(UnmapViewOfFile(producer_view));
+        producer_view = NULL;
+    }
     close.pOpenHandleList = &aliases[survivor].hDeviceSpecificAllocation;
     osvgpu_wddm_allocation *remaining = aliases[survivor].hDeviceSpecificAllocation;
     CHECK(remaining->backing_mdl && remaining->gpu_virtual_address == address);
     CHECK(remaining->resource->magic == OSVGPU_WDDM_RESOURCE_MAGIC);
     CHECK(*(UCHAR *)remaining->backing_system_address == 0x51);
     *(UCHAR *)remaining->backing_system_address = 0x75;
-    CHECK(external_storage[0] == 0x75);
+    CHECK(*(UCHAR *)pinned_view == 0x75);
+    if (!producer_first)
+        CHECK(*(UCHAR *)producer_view == 0x75);
     CHECK(osvgpu_wddm_close_allocation(&devices[survivor], &close) == STATUS_SUCCESS);
-    CHECK(external_calls == old_pins + 1 && unlocked == start_unlocked && mdl_frees == start_mdl_frees);
+    if (!producer_first) {
+        CHECK(UnmapViewOfFile(producer_view));
+        producer_view = NULL;
+    }
+    CHECK(external_calls == old_mdls + 1 && probe_calls == old_probes + 1);
+    CHECK(unlocked == start_unlocked && mdl_frees == start_mdl_frees);
     CHECK(allocation_frees == start_allocation_frees && resource_frees == start_resource_frees);
     DXGKARG_DESTROYALLOCATION destroy = {.NumAllocations = 1, .pAllocationList = &info.hAllocation,
         .hResource = create.hResource};
@@ -789,8 +833,11 @@ static void check_shared_lifetime(int producer_first)
     CHECK(IsListEmpty(&adapter.allocations) && !shared->magic && !shared->backing_mdl);
     CHECK(unlocked == start_unlocked + 1 && mdl_frees == start_mdl_frees + 1);
     CHECK(allocation_frees == start_allocation_frees + 1 && resource_frees == start_resource_frees + 1);
-    printf("KMD shared lifetime %s first: failed opens, surviving access and final pin release pass\n",
-        producer_first ? "producer" : "consumer");
+    CHECK(UnmapViewOfFile(pinned_view));
+    pinned_view = NULL;
+    printf("KMD shared lifetime %s first: %s and final pin release pass\n",
+        producer_first ? "producer" : "consumer",
+        producer_first ? "consumer access after producer unmap" : "producer access after consumer close");
 }
 
 static void check_primary_rebind(osvgpu_wddm_device *device,
