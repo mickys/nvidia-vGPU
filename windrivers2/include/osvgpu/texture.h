@@ -162,8 +162,6 @@ static inline int osvgpu_bc3_texture_header(const struct osvgpu_draw_allocation 
     return osvgpu_bc_pitch_texture_header(a, OSVGPU_DXGI_FORMAT_BC3_UNORM, 0, 1, output);
 }
 
-/* Descriptor-only candidate. Native readback is required before wiring
- * BC1 sRGB into resource view validation or advertising sampling. */
 static inline int osvgpu_bc1_srgb_texture_header(const struct osvgpu_draw_allocation *a,
     uint32_t first, uint32_t count, uint32_t output[8])
 {
@@ -402,6 +400,8 @@ static inline int osvgpu_resource_view_header(const struct osvgpu_draw_allocatio
         return osvgpu_array_texture_header(a,v,output);
     if (a->flags == OSVGPU_UMD_RESOURCE_BUFFER)
         return osvgpu_buffer_texture_header(a,v->format,v->first,v->count,output);
+    if (v->format == OSVGPU_DXGI_FORMAT_BC1_UNORM_SRGB)
+        return osvgpu_bc1_srgb_texture_header(a,v->first,v->count,output);
     if (v->format == OSVGPU_DXGI_FORMAT_BC3_UNORM) {
         if (a->flags & OSVGPU_UMD_RESOURCE_TILED_BC3)
             return osvgpu_bc3_mip_texture_header(a,v->first,v->count,output);
@@ -444,7 +444,8 @@ static inline int osvgpu_textures_validate_targets(const struct osvgpu_draw_text
             uint32_t index=t->allocations[stage][slot];
             if(index>=count ||
                osvgpu_resource_view_header(&allocations[index],v,header))return -1;
-            if ((allocations[index].flags & OSVGPU_UMD_RESOURCE_TILED_BC3) &&
+            if ((allocations[index].flags & (OSVGPU_UMD_RESOURCE_TILED_BC3 |
+                 OSVGPU_UMD_RESOURCE_LINEAR_BC1_SRGB)) &&
                 (stage != 1 || slot != 0 || !(t->sampler_mask[stage] & 1u)))
                 return -1;
             ++views;

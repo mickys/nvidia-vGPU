@@ -2989,6 +2989,8 @@ static NTSTATUS APIENTRY osvgpu_wddm_query_adapter_info(
             info->features |= OSVGPU_UMD_FEATURE_BC3_SAMPLE;
         if (OSVGPU_INTERNAL_RG32_ARRAY_STORAGE)
             info->features |= OSVGPU_UMD_FEATURE_RG32_ARRAY_STORAGE;
+        if (OSVGPU_INTERNAL_BC1_SRGB_SAMPLE)
+            info->features |= OSVGPU_UMD_FEATURE_BC1_SRGB_SAMPLE;
         if (OSVGPU_INTERNAL_BC3_MIP_SAMPLE)
             info->features |= OSVGPU_UMD_FEATURE_BC3_MIP_SAMPLE;
         osvgpu_wddm_record_qai(qai_sequence, L"Status", STATUS_SUCCESS);
@@ -6456,6 +6458,19 @@ static NTSTATUS osvgpu_wddm_render_draw(HANDLE context_handle, INOUT_PDXGKARG_RE
     return STATUS_SUCCESS;
 }
 
+static NTSTATUS osvgpu_wddm_bc1_draw_allocation(const osvgpu_wddm_allocation *allocation)
+{
+    struct osvgpu_mip_layout layout;
+    if (!OSVGPU_INTERNAL_BC1_SRGB_SAMPLE)
+        return STATUS_NOT_SUPPORTED;
+    if (!allocation->backing_mdl ||
+        MmGetMdlByteCount(allocation->backing_mdl) != allocation->desc.allocation_bytes ||
+        osvgpu_bc_layout_from_resource(&allocation->desc, &layout) ||
+        layout.count != 1)
+        return STATUS_INVALID_PARAMETER;
+    return STATUS_SUCCESS;
+}
+
 static NTSTATUS osvgpu_wddm_render_textured_private(HANDLE context_handle, INOUT_PDXGKARG_RENDER args,
     PVOID storage,struct osvgpu_draw_allocation *views,ULONG operation)
 {
@@ -6511,8 +6526,11 @@ static NTSTATUS osvgpu_wddm_render_textured_private(HANDLE context_handle, INOUT
             (allocation->desc.version != OSVGPU_UMD_RESOURCE_TILED_ARRAY_VERSION ||
              MmGetMdlByteCount(allocation->backing_mdl) != allocation->desc.allocation_bytes))
             return STATUS_INVALID_PARAMETER;
-        if (allocation->desc.flags & OSVGPU_UMD_RESOURCE_LINEAR_BC1_SRGB)
-            return STATUS_NOT_SUPPORTED;
+        if (allocation->desc.flags & OSVGPU_UMD_RESOURCE_LINEAR_BC1_SRGB) {
+            status = osvgpu_wddm_bc1_draw_allocation(allocation);
+            if (!NT_SUCCESS(status))
+                return status;
+        }
         const ULONG bc3_storage = allocation->desc.flags &
             (OSVGPU_UMD_RESOURCE_LINEAR_BC3 | OSVGPU_UMD_RESOURCE_TILED_BC3);
         if (bc3_storage) {
@@ -6614,6 +6632,13 @@ static NTSTATUS osvgpu_wddm_render_textured_private(HANDLE context_handle, INOUT
             sizeof(dma_private->textures.textures[128]));
         osvgpu_wddm_record_qword(L"Bc3DrawSourceVaTrace", views[textures->allocations[1][0]].gpu_va);
         osvgpu_wddm_record_qword(L"Bc3DrawPidTrace", (ULONG_PTR)PsGetCurrentProcessId());
+    }
+    if ((textures->srv_mask[1][0] & 1u) &&
+        textures->views[1][0].format == OSVGPU_DXGI_FORMAT_BC1_UNORM_SRGB) {
+        osvgpu_wddm_record_binary(L"Bc1DrawTicTrace", dma_private->textures.textures[128],
+            sizeof(dma_private->textures.textures[128]));
+        osvgpu_wddm_record_qword(L"Bc1DrawSourceVaTrace", views[textures->allocations[1][0]].gpu_va);
+        osvgpu_wddm_record_qword(L"Bc1DrawPidTrace", (ULONG_PTR)PsGetCurrentProcessId());
     }
     osvgpu_wddm_record_qword(L"TextureDrawPreparedBytesTrace",dma_private->dma_bytes);
     args->pDmaBuffer = (PUCHAR)args->pDmaBuffer + dma_private->dma_bytes;

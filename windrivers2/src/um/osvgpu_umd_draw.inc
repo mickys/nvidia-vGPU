@@ -27,11 +27,16 @@ static HRESULT osvgpu_draw_textures(osvgpu_umd_device *device,
             osvgpu_umd_resource *r=v?v->resource:NULL;
             if(!v || v->device!=device || !r || !r->allocated || r->device!=device)
                 return DXGI_ERROR_UNSUPPORTED;
+            const BOOL bc1 = (r->desc.flags & OSVGPU_UMD_RESOURCE_LINEAR_BC1_SRGB) != 0;
+            if (bc1 && (stage != 1 || slot != 0 || !(p->sampler_mask & 1u) ||
+                !osvgpu_bc1_srgb_srv_supported(r, v->format, v->first_mip,
+                    v->mip_count, v->first_layer, v->layer_count)))
+                return DXGI_ERROR_UNSUPPORTED;
             const BOOL bc3 = (r->desc.flags &
                 (OSVGPU_UMD_RESOURCE_LINEAR_BC3 | OSVGPU_UMD_RESOURCE_TILED_BC3)) != 0;
             if (bc3 ? stage != 1 || slot != 0 || !(p->sampler_mask & 1u) ||
                     !osvgpu_bc3_srv_supported(r, v->format, v->first_mip,
-                        v->mip_count, v->first_layer, v->layer_count) : r->linear_mip_count)
+                        v->mip_count, v->first_layer, v->layer_count) : !bc1 && r->linear_mip_count)
                 return DXGI_ERROR_UNSUPPORTED;
             const BOOL array = (shader->array_mask[slot/32] & (1u << (slot%32))) != 0;
             if (array != ((r->desc.flags & OSVGPU_UMD_RESOURCE_TILED_ARRAY) != 0))
@@ -78,9 +83,9 @@ static HRESULT osvgpu_draw_textures(osvgpu_umd_device *device,
                    end>r->desc.width || end>r->desc.allocation_bytes)return DXGI_ERROR_UNSUPPORTED;
                 textures->views[stage][slot]=(struct osvgpu_buffer_view){
                     v->format,v->first_element,v->element_count};
-            } else if (bc3) {
+            } else if (bc1 || bc3) {
                 textures->views[stage][slot] = (struct osvgpu_buffer_view){
-                    OSVGPU_DXGI_FORMAT_BC3_UNORM, v->first_mip, v->mip_count};
+                    v->format, v->first_mip, v->mip_count};
             } else if (!array) {
                 struct osvgpu_buffer_view *view = &textures->views[stage][slot];
                 if (osvgpu_rgba8_is_srgb(v->format)) view->format = v->format;

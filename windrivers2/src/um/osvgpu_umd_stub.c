@@ -1340,6 +1340,14 @@ static BOOL osvgpu_rg32_float_capable(const osvgpu_umd_device *device)
         (device->adapter->adapter_info.features & OSVGPU_UMD_FEATURE_RG32_FLOAT);
 }
 
+static BOOL osvgpu_bc1_srgb_sample_capable(const osvgpu_umd_device *device)
+{
+    const UINT required = OSVGPU_UMD_FEATURE_BC1_SRGB_STORAGE |
+        OSVGPU_UMD_FEATURE_BC1_SRGB_SAMPLE;
+    return OSVGPU_INTERNAL_BC1_SRGB_SAMPLE && device->adapter &&
+        (device->adapter->adapter_info.features & required) == required;
+}
+
 static BOOL osvgpu_bc3_mip_sample_capable(const osvgpu_umd_device *device)
 {
     const UINT required = OSVGPU_UMD_FEATURE_TILED_BC3 | OSVGPU_UMD_FEATURE_BC3_MIP_SAMPLE;
@@ -3299,6 +3307,9 @@ static void APIENTRY osvgpu_check_format_support(
         *support = D3D10_DDI_FORMAT_SUPPORT_SHADER_SAMPLE |
                    D3D10_DDI_FORMAT_SUPPORT_RENDERTARGET |
                    D3D10_DDI_FORMAT_SUPPORT_BLENDABLE;
+    if (device && format == DXGI_FORMAT_BC1_UNORM_SRGB &&
+        osvgpu_bc1_srgb_sample_capable(device))
+        *support = D3D10_DDI_FORMAT_SUPPORT_SHADER_SAMPLE;
     if (device && device->qualify_rgba8_4x && format == DXGI_FORMAT_R8G8B8A8_UNORM)
         *support |= D3D10_DDI_FORMAT_SUPPORT_MULTISAMPLE_RENDERTARGET;
 }
@@ -3315,7 +3326,8 @@ static void APIENTRY osvgpu_check_multisample(
         return;
     if (sample_count == 1 &&
         (osvgpu_color_texel_bytes(osvgpu_rgba8_storage_format(format)) ||
-         osvgpu_depth_sample_bytes(format)))
+         osvgpu_depth_sample_bytes(format) ||
+         (format == DXGI_FORMAT_BC1_UNORM_SRGB && osvgpu_bc1_srgb_sample_capable(device))))
         *quality_levels = 1;
     if (sample_count == 4 && device->qualify_rgba8_4x && format == DXGI_FORMAT_R8G8B8A8_UNORM)
         *quality_levels = 1;

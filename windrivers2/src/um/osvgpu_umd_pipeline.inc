@@ -274,6 +274,19 @@ static BOOL osvgpu_bc3_srv_supported(const osvgpu_umd_resource *r,
         !osvgpu_bc3_layout_from_resource(&r->desc, &layout);
 }
 
+static BOOL osvgpu_bc1_srgb_srv_supported(const osvgpu_umd_resource *r,
+    DXGI_FORMAT format, UINT first_mip, UINT mip_count, UINT first_layer, UINT layer_count)
+{
+    struct osvgpu_mip_layout layout;
+    return osvgpu_bc1_srgb_sample_capable(r->device) &&
+        r->bind_flags == D3D10_DDI_BIND_SHADER_RESOURCE &&
+        format == DXGI_FORMAT_BC1_UNORM_SRGB && r->desc.format == (UINT)format &&
+        !first_mip && mip_count == 1 && !first_layer && layer_count == 1 &&
+        r->desc.flags == (OSVGPU_UMD_RESOURCE_LINEAR_BC1_SRGB |
+                          (1u << OSVGPU_UMD_RESOURCE_MIP_SHIFT)) &&
+        !osvgpu_bc_layout_from_resource(&r->desc, &layout);
+}
+
 /* Intrusive ownership keeps unbound views safe across resource destruction. */
 static SIZE_T osvgpu_calc_srv_impl(D3D10DDI_HDEVICE h,
     CONST D3D10DDIARG_CREATESHADERRESOURCEVIEW *a)
@@ -284,7 +297,10 @@ static SIZE_T osvgpu_calc_srv_impl(D3D10DDI_HDEVICE h,
     if(!r || r->device!=d || !r->allocated ||
        !(r->bind_flags&D3D10_DDI_BIND_SHADER_RESOURCE))return (SIZE_T)-1;
     if (r->desc.flags & OSVGPU_UMD_RESOURCE_LINEAR_BC1_SRGB)
-        return (SIZE_T)-1;
+        return a->ResourceDimension == D3D10DDIRESOURCE_TEXTURE2D &&
+            osvgpu_bc1_srgb_srv_supported(r, a->Format, a->Tex2D.MostDetailedMip,
+                a->Tex2D.MipLevels, a->Tex2D.FirstArraySlice, a->Tex2D.ArraySize) ?
+            sizeof(osvgpu_umd_srv) : (SIZE_T)-1;
     if (r->desc.flags & (OSVGPU_UMD_RESOURCE_LINEAR_BC3 | OSVGPU_UMD_RESOURCE_TILED_BC3))
         return a->ResourceDimension == D3D10DDIRESOURCE_TEXTURE2D &&
             osvgpu_bc3_srv_supported(r, a->Format, a->Tex2D.MostDetailedMip,

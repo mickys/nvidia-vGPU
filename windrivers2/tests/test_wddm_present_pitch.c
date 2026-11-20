@@ -614,9 +614,46 @@ static void check_flip_caps(osvgpu_wddm_adapter *adapter)
           OSVGPU_UMD_FEATURE_TILED_ARRAY | OSVGPU_UMD_FEATURE_ARRAY_SAMPLE |
           OSVGPU_UMD_FEATURE_PITCH_2D_ANISO_16 | OSVGPU_UMD_FEATURE_TEXTURE_2D_ANISO |
           OSVGPU_UMD_FEATURE_TILED_BC3 | OSVGPU_UMD_FEATURE_BC1_SRGB_STORAGE |
+          (OSVGPU_INTERNAL_BC1_SRGB_SAMPLE ? OSVGPU_UMD_FEATURE_BC1_SRGB_SAMPLE : 0) |
           (OSVGPU_INTERNAL_BC3_MIP_SAMPLE ? OSVGPU_UMD_FEATURE_BC3_MIP_SAMPLE : 0) |
           (OSVGPU_INTERNAL_BC3_SAMPLE ? OSVGPU_UMD_FEATURE_BC3_SAMPLE : 0)));
     printf("UMDRIVERPRIVATE features=%#x\n", info.features);
+}
+
+static void check_bc1_draw_allocation(void)
+{
+    MDL mdl = {0};
+    mdl.ByteCount = 372736;
+    osvgpu_wddm_allocation allocation = {
+        .backing_mdl = &mdl,
+        .desc = {
+            .version = OSVGPU_UMD_RESOURCE_VERSION,
+            .format = OSVGPU_DXGI_FORMAT_BC1_UNORM_SRGB,
+            .flags = OSVGPU_UMD_RESOURCE_LINEAR_BC1_SRGB |
+                (1u << OSVGPU_UMD_RESOURCE_MIP_SHIFT),
+            .width = 824, .height = 824, .pitch = 1792, .allocation_bytes = 372736,
+        },
+    };
+    CHECK(osvgpu_wddm_bc1_draw_allocation(&allocation) ==
+        (OSVGPU_INTERNAL_BC1_SRGB_SAMPLE ? STATUS_SUCCESS : STATUS_NOT_SUPPORTED));
+    if (OSVGPU_INTERNAL_BC1_SRGB_SAMPLE) {
+        --mdl.ByteCount;
+        CHECK(osvgpu_wddm_bc1_draw_allocation(&allocation) == STATUS_INVALID_PARAMETER);
+        ++mdl.ByteCount;
+        ++allocation.desc.version;
+        CHECK(osvgpu_wddm_bc1_draw_allocation(&allocation) == STATUS_INVALID_PARAMETER);
+        --allocation.desc.version;
+        allocation.desc.shared_format = allocation.desc.format;
+        CHECK(osvgpu_wddm_bc1_draw_allocation(&allocation) == STATUS_INVALID_PARAMETER);
+        allocation.desc.shared_format = 0;
+        struct osvgpu_mip_layout layout;
+        CHECK(!osvgpu_bc_layout_make_storage(allocation.desc.format, 824, 824, 2,
+            OSVGPU_UMD_RESOURCE_LINEAR_BC1_SRGB, &layout));
+        mdl.ByteCount = allocation.desc.allocation_bytes = osvgpu_bc3_allocation_bytes(&layout);
+        allocation.desc.flags += 1u << OSVGPU_UMD_RESOURCE_MIP_SHIFT;
+        CHECK(osvgpu_wddm_bc1_draw_allocation(&allocation) == STATUS_INVALID_PARAMETER);
+    }
+    printf("BC1 draw allocation opt-in=%u\n", OSVGPU_INTERNAL_BC1_SRGB_SAMPLE);
 }
 
 static void check_source_address(osvgpu_wddm_adapter *adapter,
@@ -1029,6 +1066,7 @@ static void check_primary_rebind(osvgpu_wddm_device *device,
 
 void mainCRTStartup(void)
 {
+    check_bc1_draw_allocation();
     ULONG message[8] = {0}, send[4] = {0};
     osvgpu_wddm_adapter adapter = {.message_page = message, .send_page = send};
     InitializeListHead(&adapter.allocations);
