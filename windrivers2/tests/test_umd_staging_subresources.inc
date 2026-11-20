@@ -277,8 +277,80 @@ static void verify_staging_mip_copy(D3D10DDI_HDEVICE device,
     }
 }
 
+static void test_staging_copy_recovery(D3D10DDI_HDEVICE device,
+    const D3D10DDI_DEVICEFUNCS *funcs, const struct staging_busy_runtime *core,
+    D3D10DDI_HRESOURCE destination, D3D10DDI_HRESOURCE source,
+    const struct staging_copy_region *region)
+{
+    struct staging_mip_allocation *src = staging_mip_allocation(7);
+    struct staging_mip_allocation *dst = staging_mip_allocation(8);
+    const struct staging_mip_allocation before[] = {*src, *dst};
+    BYTE *snapshots[ARRAYSIZE(before)];
+    const unsigned frees = staging_mip_frees, errors = core->errors;
+    const HRESULT failure = region ? E_ACCESSDENIED : E_OUTOFMEMORY;
+    const char *phase = region ? "ResourceCopyRegion" : "ResourceCopy";
+    for (unsigned i = 0; i < ARRAYSIZE(before); ++i) {
+        snapshots[i] = malloc(before[i].desc.allocation_bytes);
+        assert(snapshots[i]);
+        memcpy(snapshots[i], before[i].data, before[i].desc.allocation_bytes);
+    }
+
+    dst->lock_error = failure;
+    if (region) {
+        const D3D10_DDI_BOX box = {region->left, region->top, 0,
+            region->left + COPY_BOX_WIDTH, region->top + COPY_BOX_HEIGHT, 1};
+        funcs->pfnResourceCopyRegion(device, destination, region->dst_mip, region->dst_x,
+            region->dst_y, 0, source, region->src_mip, &box);
+    } else
+        funcs->pfnResourceCopy(device, destination, source);
+
+    assert(core->errors == errors + 1 && core->core_error == failure);
+    assert(src->locks == before[0].locks + 1 && src->unlocks == before[0].unlocks + 1);
+    assert(dst->locks == before[1].locks + 1 && dst->unlocks == before[1].unlocks);
+    assert(src->read_only && !src->write_only && dst->write_only && !dst->read_only);
+    assert(!src->locked && !dst->locked);
+
+    dst->lock_error = S_OK;
+    const D3D10DDI_HRESOURCE resources[] = {source, destination};
+    struct staging_mip_allocation *allocations[] = {src, dst};
+    for (unsigned i = 0; i < ARRAYSIZE(before); ++i) {
+        struct staging_mip_allocation *allocation = allocations[i];
+        assert(allocation->resource == before[i].resource && allocation->data == before[i].data);
+        assert(!memcmp(allocation->data, snapshots[i], before[i].desc.allocation_bytes));
+        free(snapshots[i]);
+
+        D3D10DDI_MAPPED_SUBRESOURCE mapped = {0};
+        const unsigned locks = allocation->locks, unlocks = allocation->unlocks;
+        funcs->pfnStagingResourceMap(device, resources[i], 0, D3D10_DDI_MAP_READ, 0, &mapped);
+        assert(mapped.pData == before[i].data && mapped.RowPitch == before[i].desc.pitch);
+        assert(allocation->locked && allocation->locks == locks + 1);
+        funcs->pfnStagingResourceUnmap(device, resources[i], 0);
+        assert(!allocation->locked && allocation->unlocks == unlocks + 1);
+    }
+    assert(staging_mip_count == 8 && staging_mip_frees == frees && core->errors == errors + 1);
+    printf("%s destination lock failure HRESULT=0x%08lx: source released, bytes unchanged, both resources remapped PASS\n",
+        phase, (unsigned long)failure);
+
+    if (region) {
+        const D3D10_DDI_BOX box = {region->left, region->top, 0,
+            region->left + COPY_BOX_WIDTH, region->top + COPY_BOX_HEIGHT, 1};
+        funcs->pfnResourceCopyRegion(device, destination, region->dst_mip, region->dst_x,
+            region->dst_y, 0, source, region->src_mip, &box);
+    } else
+        funcs->pfnResourceCopy(device, destination, source);
+
+    const unsigned copied_mips = region ? 1 : COPY_MIPS;
+    assert(src->locks == before[0].locks + 2 + copied_mips &&
+        src->unlocks == before[0].unlocks + 2 + copied_mips);
+    assert(dst->locks == before[1].locks + 2 + copied_mips &&
+        dst->unlocks == before[1].unlocks + 1 + copied_mips);
+    assert(!src->locked && !dst->locked && core->errors == errors + 1);
+    assert(staging_mip_count == 8 && staging_mip_frees == frees);
+    printf("%s retry on the same resources: %u mip lock pairs released PASS\n", phase, copied_mips);
+}
+
 static void test_staging_mip_copy(D3D10DDI_HDEVICE device,
-    const D3D10DDI_DEVICEFUNCS *funcs)
+    const D3D10DDI_DEVICEFUNCS *funcs, const struct staging_busy_runtime *core)
 {
     D3D10DDI_MIPINFO mips[COPY_MIPS] = {0};
     uint32_t pixels[COPY_MIPS][COPY_HEIGHT][COPY_WIDTH + 3] = {0};
@@ -308,15 +380,22 @@ static void test_staging_mip_copy(D3D10DDI_HDEVICE device,
     funcs->pfnCreateResource(device, &args, destination, (D3D10DDI_HRTRESOURCE){(HANDLE)17});
     assert(staging_mip_count == 8);
 
+    memset(staging_mip_allocation(8)->data, 0x6d, staging_mip_allocation(8)->desc.allocation_bytes);
     for (UINT i = 0; i < ARRAYSIZE(staging_copy_regions); ++i) {
         const struct staging_copy_region *region = &staging_copy_regions[i];
         const D3D10_DDI_BOX box = {region->left, region->top, 0,
             region->left + COPY_BOX_WIDTH, region->top + COPY_BOX_HEIGHT, 1};
         printf("ResourceCopyRegion %s\n", region->label);
-        funcs->pfnResourceCopy(device, destination, source);
+        if (i == 0)
+            test_staging_copy_recovery(device, funcs, core, destination, source, NULL);
+        else
+            funcs->pfnResourceCopy(device, destination, source);
         verify_staging_mip_copy(device, funcs, destination, "ResourceCopy", NULL);
-        funcs->pfnResourceCopyRegion(device, destination, region->dst_mip,
-            region->dst_x, region->dst_y, 0, source, region->src_mip, &box);
+        if (i == 0)
+            test_staging_copy_recovery(device, funcs, core, destination, source, region);
+        else
+            funcs->pfnResourceCopyRegion(device, destination, region->dst_mip,
+                region->dst_x, region->dst_y, 0, source, region->src_mip, &box);
         verify_staging_mip_copy(device, funcs, destination, "ResourceCopyRegion destination", region);
         verify_staging_mip_copy(device, funcs, source, "ResourceCopyRegion source", NULL);
     }
@@ -500,8 +579,8 @@ static void test_staging_subresources(D3D10DDI_HDEVICE device,
     assert(staging_mip_frees == 4);
     assert(core->errors == 1);
     test_staging_map_lifetime(device, funcs, core, args, staging);
-    test_staging_mip_copy(device, funcs);
-    assert(core->errors == 7 && staging_mip_renders == 3 &&
+    test_staging_mip_copy(device, funcs, core);
+    assert(core->errors == 9 && staging_mip_renders == 3 &&
         staging_mip_nonblocking_exclusive_locks == 5);
     puts("Staging subresources: linear layout, copies, maps, busy isolation and teardown passed");
 }
