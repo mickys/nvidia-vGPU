@@ -111,6 +111,10 @@ def stale(directory, transform):
     image = load(directory / source, *SOURCE_SIZE)
     width, height = RESIZED_SIZE
     rgb = {"crop": crop, "stretch": stretch}[transform](image, width, height)
+    write_rgb(path, rgb)
+
+
+def write_rgb(path, rgb):
     output = bytearray(path.read_bytes())
     output[54::4], output[55::4], output[56::4] = rgb[2::3], rgb[1::3], rgb[0::3]
     path.write_bytes(output)
@@ -132,15 +136,23 @@ def run_display2_controls(archive):
         log = re.sub(r"^Adapter=.*$", "Adapter=fixture Vendor=10de Device=26b1 "
                      "Feature=a100 LUID=00000000:00006b20", log, flags=re.MULTILINE)
         log = re.sub(r"HMONITOR=[0-9a-f]+ client=33,", "HMONITOR=2 client=1313,", log)
-        command = [sys.executable, "-B", str(TOOLS / "compare_tutorial07_paired_frames.py"),
-                   "--native-display2", str(directory)]
+        command = [sys.executable, "-B", str(TOOLS / "compare_tutorial07_paired_frames.py")]
 
-        def check(label, records, expected, marker):
-            path.write_text(records)
-            result = subprocess.run(command, capture_output=True, text=True)
+        def run(label, flags, expected, marker):
+            result = subprocess.run([*command, *flags], capture_output=True, text=True)
             if result.returncode != expected or marker not in result.stdout + result.stderr:
                 raise RuntimeError(f"{label}: {result.stdout}{result.stderr}")
+            verdict = "DISPLAY2 visible pixel verdict: PASS"
+            if (verdict in result.stdout) != (expected == 0 and "--native-display2-visible" in flags):
+                raise RuntimeError(f"{label}: unexpected verdict output")
             print(f"display2 fixture {label}: exit {expected}", flush=True)
+
+        def check(label, records, expected, marker, mode="--native-display2"):
+            path.write_text(records)
+            run(label, [mode, str(directory)], expected, marker)
+
+        def visible(label, records, expected, marker):
+            check(f"visible {label}", records, expected, marker, "--native-display2-visible")
 
         check("mapped", log, 0, "resized client vs fresh stretch:")
         check("wrong-output", log.replace("DISPLAY2", "DISPLAY1"), 1, "Owner PCI=")
@@ -151,12 +163,41 @@ def run_display2_controls(archive):
               1, "capture HMONITOR")
         check("bounds", log.replace("client=1313,", "client=1513,"), 1, "outside DISPLAY2")
         check("ownership", log.replace("owned=9/9", "owned=8/9"), 1, "Placement")
+        visible("retained BMPs with synthetic mapping", log, 0, "visible pixel verdict: PASS")
+        visible("origin outside output", log.replace("client=1313,", "client=1513,"),
+                1, "outside DISPLAY2")
+        shifted = log.index("Pair begin phase=1")
+        visible("origin changed within output",
+                log[:shifted] + log[shifted:].replace("client=1313,", "client=1314,"),
+                1, "client origin changed across resize")
+        visible("ownership", log.replace("owned=9/9", "owned=8/9"), 1, "Placement")
+        run("visible extra capture", ["--native-display2-visible", str(directory), str(directory)],
+            2, "requires one capture directory")
+        run("conflicting modes", ["--native-display2", "--native-display2-visible", str(directory)],
+            2, "not allowed with argument")
+
         stale(directory, "stretch")
         check("stale-reported", log, 0, "resized client vs stale stretch: changed_pixels=0/")
+        visible("stale", log, 1, "resized client differs from fresh stretch")
         paint(directory / "after-client.bmp", None)
         check("black-reported", log, 0, "uniform=RGB (0, 0, 0)")
+        visible("black", log, 1, "after-client: uniform RGB")
+        stale(directory, "stretch")
         shutil.copyfile(directory / "before-source.bmp", directory / "after-source.bmp")
         check("static-source-reported", log, 0, "source clear mask change: 0/")
+        visible("static", log, 1, "staged poses do not differ")
+
+        # Both poses have spatial detail and differ visibly, but a nearly flat
+        # field cannot distinguish a fresh stretch from a fresh crop by MAE.
+        width, height = SOURCE_SIZE
+        for phase, value in (("before", 32), ("after", 64)):
+            row = bytes([value] * 3) * (width - 10) + bytes([value + 8] * 3) * 10
+            rgb = row * height
+            write_rgb(directory / f"{phase}-source.bmp", rgb)
+            client = rgb if phase == "before" else stretch((width, height, rgb), *RESIZED_SIZE)
+            write_rgb(directory / f"{phase}-client.bmp", client)
+        check("ambiguous-reported", log, 0, "resized client vs fresh crop:")
+        visible("ambiguous", log, 1, "insufficient MAE margin over fresh crop")
         (directory / "app.exit").write_text("3\n")
         check("occluded-status", log.replace("Present=0x00000000", "Present=0x087a0001"),
               1, "DXGI_STATUS_OCCLUDED")

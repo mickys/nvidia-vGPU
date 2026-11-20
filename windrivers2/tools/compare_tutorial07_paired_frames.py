@@ -14,6 +14,9 @@ from tutorial07_bmp import read_bgra
 SOURCE_SIZE = (734, 501)
 RESIZED_SIZE = (634, 451)
 SOFTWARE_RGB_TOLERANCE = 1
+# Conservative acceptance thresholds calibrated on the retained software pairs.
+VISIBLE_RGB_TOLERANCE = 1
+VISIBLE_ALTERNATIVE_MARGIN = 1.0
 IMAGE_SIZES = {
     "before-source": SOURCE_SIZE,
     "before-client": SOURCE_SIZE,
@@ -185,7 +188,27 @@ def describe_pixels(label, rgb):
           f"distinct_rgb={len(colors)} uniform={'RGB ' + str(tuple(rgb[:3])) if uniform else 'no'}")
 
 
-def analyze(directory, native_display2=False):
+def verify_visible_pixels(images, initial, motion, scores):
+    print(f"DISPLAY2 visible pixel thresholds: max RGB error <= {VISIBLE_RGB_TOLERANCE}, "
+          f"alternative MAE margin > {VISIBLE_ALTERNATIVE_MARGIN:g} RGB code")
+    for name, (_, _, rgb) in images.items():
+        if rgb == rgb[:3] * (len(rgb) // 3):
+            raise ValueError(f"{name}: uniform RGB; visible content not established")
+    if motion[0] <= VISIBLE_RGB_TOLERANCE:
+        raise ValueError("staged poses do not differ beyond the visible RGB tolerance")
+    if initial[0] > VISIBLE_RGB_TOLERANCE:
+        raise ValueError("initial client differs from staged source beyond the visible RGB tolerance")
+    fresh_max, fresh_mae = scores["fresh stretch"]
+    if fresh_max > VISIBLE_RGB_TOLERANCE:
+        raise ValueError("resized client differs from fresh stretch beyond the visible RGB tolerance")
+    close = [name for name, (_, mae) in scores.items()
+             if name != "fresh stretch" and mae - fresh_mae <= VISIBLE_ALTERNATIVE_MARGIN]
+    if close:
+        raise ValueError(f"ambiguous resized pixels: insufficient MAE margin over {', '.join(close)}")
+    print("DISPLAY2 visible pixel verdict: PASS (changing content matches initial source and fresh stretch)")
+
+
+def analyze(directory, native_display2=False, visible=False):
     print(directory)
     verify_log(directory, native_display2)
     images = {name: load(directory / f"{name}.bmp", *size) for name, size in IMAGE_SIZES.items()}
@@ -231,21 +254,30 @@ def analyze(directory, native_display2=False):
         mae <= SOFTWARE_RGB_TOLERANCE for name, (_, mae) in scores.items() if name != "fresh stretch"
     ):
         raise ValueError("an alternative prediction is within the software mean-error threshold")
+    if visible:
+        verify_visible_pixels(images, initial, motion, scores)
     return {name: image[2] for name, image in images.items()}
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--native-display2", action="store_true",
-                        help="measure one DISPLAY2 capture without applying the software RGB verdict")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--native-display2", action="store_true",
+                      help="measure one DISPLAY2 capture without applying an RGB verdict")
+    mode.add_argument("--native-display2-visible", action="store_true",
+                      help="require changing DISPLAY2 pixels matching the initial source and fresh stretch "
+                      "(max RGB error 1, alternative MAE margin greater than 1)")
     parser.add_argument("captures", nargs="+", type=Path, metavar="CAPTURE_DIR")
     args = parser.parse_args()
-    if args.native_display2 and len(args.captures) != 1:
-        parser.error("--native-display2 requires one capture directory")
+    visible = args.native_display2_visible
+    native_display2 = args.native_display2 or visible
+    if native_display2 and len(args.captures) != 1:
+        flag = "--native-display2-visible" if visible else "--native-display2"
+        parser.error(f"{flag} requires one capture directory")
     reference = None
     for directory in args.captures:
         try:
-            images = analyze(directory, args.native_display2)
+            images = analyze(directory, native_display2, visible)
             if reference is None:
                 reference = images
             else:
