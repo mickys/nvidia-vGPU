@@ -170,10 +170,16 @@ static osvgpu_wddm_allocation *create_and_open(osvgpu_wddm_device *device,
     CHECK(osvgpu_wddm_create_allocation(device->adapter, &create) == STATUS_SUCCESS);
     osvgpu_wddm_allocation *allocation = info.hAllocation;
     CHECK(allocation && allocation->desc.pitch == pitch);
-    CHECK(info.Size == ((pitch * 339u + PAGE_SIZE - 1u) & ~(PAGE_SIZE - 1u)));
+    CHECK(info.Size == ((pitch * allocation->desc.height + PAGE_SIZE - 1u) & ~(PAGE_SIZE - 1u)));
     CHECK(info.Size == allocation->desc.allocation_bytes && !info.PitchAlignedSize);
     CHECK(allocation->owns_backing_pages == owned);
+    CHECK(info.FlagsWddm2.CpuVisible);
     CHECK(info.FlagsWddm2.ExistingSysMem == !owned);
+    CHECK(info.FlagsWddm2.Cached == !owned);
+    CHECK(info.PreferredSegment.SegmentId0 == OSVGPU_APERTURE_SEGMENT_ID);
+    CHECK(info.SupportedReadSegmentSet == 1u << (OSVGPU_APERTURE_SEGMENT_ID - 1u));
+    CHECK(info.SupportedWriteSegmentSet == info.SupportedReadSegmentSet);
+    CHECK(!info.EvictionSegmentSet);
     CHECK(owned_calls == old_owned + owned && external_calls == old_external + !owned);
 
     opening = allocation;
@@ -208,12 +214,13 @@ static void present(osvgpu_wddm_context *context, osvgpu_wddm_allocation *source
         .pDmaBufferPrivateData = &private_data, .DmaBufferPrivateDataSize = sizeof(private_data),
         .pAllocationList = allocations, .pPatchLocationListOut = patches,
         .PatchLocationListOutSize = RTL_NUMBER_OF(patches),
-        .SrcRect = {0, 0, 300, 300}, .DstRect = {0, 0, 300, 300}};
+        .SrcRect = {0, 0, min(300u, source->desc.width), min(300u, source->desc.height)},
+        .DstRect = {0, 0, min(300u, source->desc.width), min(300u, source->desc.height)}};
     args.Flags.Blt = 1;
     RtlZeroMemory(&private_data, sizeof(private_data));
     const unsigned old_setup = setup_calls;
     NTSTATUS status = osvgpu_wddm_present(context, &args);
-    printf("Present src=%lu dst=%lu status=%08lx DMA=%lu\n",
+    printf("Present src=%u dst=%u status=%08lx DMA=%lu\n",
         source->desc.pitch, destination->desc.pitch, (ULONG)status, private_data.dma_bytes);
     CHECK(status == expected);
     CHECK(present_status_trace == (ULONG)expected);
@@ -297,6 +304,58 @@ static void check_source_address(osvgpu_wddm_adapter *adapter,
     printf("source address: mode set and clear pass, rejected flips preserve state\n");
 }
 
+static void check_shared_primary(osvgpu_wddm_context *context, ULONG width)
+{
+    osvgpu_wddm_device *device = context->device;
+    osvgpu_wddm_adapter *adapter = device->adapter;
+    D3DKMDT_SHAREDPRIMARYSURFACEDATA primary = {width, 192, D3DDDIFMT_A8R8G8B8};
+    osvgpu_wddm_primary_desc desc = {0};
+    DXGKARG_GETSTANDARDALLOCATIONDRIVERDATA args = {
+        .StandardAllocationType = D3DKMDT_STANDARDALLOCATION_SHAREDPRIMARYSURFACE,
+        .pCreateSharedPrimarySurfaceData = &primary,
+    };
+    CHECK(osvgpu_wddm_get_standard_allocation_driver_data(adapter, &args) == STATUS_SUCCESS);
+    CHECK(args.AllocationPrivateDriverDataSize == sizeof(desc));
+    CHECK(args.ResourcePrivateDriverDataSize == 0);
+    args.pAllocationPrivateDriverData = &desc;
+    CHECK(osvgpu_wddm_get_standard_allocation_driver_data(adapter, &args) == STATUS_SUCCESS);
+    CHECK(desc.magic == OSVGPU_WDDM_PRIMARY_MAGIC);
+    CHECK(desc.width == width && desc.height == 192);
+    CHECK(desc.format == OSVGPU_ESCAPE_FORMAT_B8G8R8A8_UNORM);
+    CHECK(desc.pitch == width * 4u && desc.allocation_bytes == (width == 184 ? 143360 : 147456));
+    osvgpu_wddm_allocation *target = create_and_open(device, &desc, sizeof(desc), width * 4u, TRUE);
+    CHECK(target->is_primary);
+    CHECK(target->desc.allocation_bytes == desc.allocation_bytes);
+
+    D3DKMDT_SHADOWSURFACEDATA shadow = {width, 192, D3DDDIFMT_A8R8G8B8};
+    args.StandardAllocationType = D3DKMDT_STANDARDALLOCATION_SHADOWSURFACE;
+    args.pCreateShadowSurfaceData = &shadow;
+    CHECK(osvgpu_wddm_get_standard_allocation_driver_data(adapter, &args) == STATUS_SUCCESS);
+    CHECK(shadow.Pitch == 768 && desc.pitch == 768);
+    osvgpu_wddm_allocation *source = create_and_open(device, &desc, sizeof(desc), 768, TRUE);
+    present(context, source, target, width == 184 ? STATUS_INVALID_PARAMETER : STATUS_SUCCESS);
+
+    /* The system-display callback uses independent row strides. Test clipped
+     * right and bottom edges and verify the following backing byte is untouched. */
+    DXGKARG_SETVIDPNSOURCEADDRESS address = {
+        .PrimarySegment = OSVGPU_APERTURE_SEGMENT_ID,
+        .hAllocation = target,
+        .PrimaryAddress.QuadPart = 0x1000,
+        .Flags.ModeChange = 1,
+    };
+    CHECK(osvgpu_wddm_set_vidpn_source_address(adapter, &address) == STATUS_SUCCESS);
+    static ULONG pixels[192][196] = {{1, 2, 3}, {4, 5, 6}};
+    ULONG *backing = target->backing_system_address;
+    const ULONG end = width * 192;
+    backing[end - width - 3] = backing[end - 3] = backing[end] = 0;
+    osvgpu_wddm_system_display_write(adapter, pixels, width, 192, sizeof(pixels[0]),
+        width - 2, 190);
+    CHECK(backing[end - width - 3] == 0 && backing[end - width - 2] == 1);
+    CHECK(backing[end - width - 1] == 2 && backing[end - 3] == 0);
+    CHECK(backing[end - 2] == 4 && backing[end - 1] == 5 && backing[end] == 0);
+    printf("Shared primary width=%lu: producer, open, Present and system-display bounds pass\n", width);
+}
+
 void mainCRTStartup(void)
 {
     ULONG message[8] = {0}, send[4] = {0};
@@ -367,12 +426,14 @@ void mainCRTStartup(void)
     };
     for (ULONG pitch = 1264; pitch <= 1280; pitch += 16) {
         external.pitch = pitch;
-        external.allocation_bytes = (pitch * 339u + PAGE_SIZE - 1u) & ~(PAGE_SIZE - 1u);
+        external.allocation_bytes = (pitch * external.height + PAGE_SIZE - 1u) & ~(PAGE_SIZE - 1u);
         external.gpu_virtual_address = 0;
         osvgpu_wddm_allocation *opened = create_and_open(&device, &external, sizeof(external), pitch, FALSE);
         NTSTATUS expected = pitch == 1280 ? STATUS_SUCCESS : STATUS_INVALID_PARAMETER;
         present(&context, aligned, opened, expected);
         present(&context, opened, aligned, expected);
     }
+    check_shared_primary(&context, 184);
+    check_shared_primary(&context, 192);
     ExitProcess(0);
 }
