@@ -276,7 +276,10 @@ struct osvgpu_umd_resource {
     BOOL presentable;
     BOOL auto_mips;
     BOOL allocated;
-    BOOL mapped;
+    UINT mapped; /* Bit per mapped subresource. */
+    UINT staging_mip_count;
+    void *staging_map_base;
+    D3DKMT_HANDLE map_allocation;
     BOOL resident;
     BOOL residency_reference;
     UINT64 pending_paging_fence;
@@ -1807,6 +1810,35 @@ static HRESULT osvgpu_open_adapter(D3D10DDIARG_OPENADAPTER *args)
     return S_OK;
 }
 
+/* The KMD pins the full linear allocation. Only the UMD uses the
+ * packed mip offsets, and none of these resources are bound or shared. */
+static BOOL osvgpu_staging_mip_layout(UINT width, UINT height, UINT count,
+    struct osvgpu_mip_layout *layout)
+{
+    UINT bytes = 0;
+    if (!width || !height || width > OSVGPU_UMD_MAX_TEXTURE_DIMENSION ||
+        height > OSVGPU_UMD_MAX_TEXTURE_DIMENSION || !count || count > OSVGPU_MAX_MIP_LEVELS)
+        return FALSE;
+    for (UINT mip = 0; mip < count; ++mip) {
+        UINT pitch = (width * 4u + OSVGPU_UMD_ROW_ALIGNMENT - 1u) &
+            ~(OSVGPU_UMD_ROW_ALIGNMENT - 1u);
+        UINT64 level_bytes = (UINT64)pitch * height;
+        if (level_bytes > OSVGPU_UMD_MAX_RESOURCE_BYTES - bytes)
+            return FALSE;
+        layout->levels[mip] = (struct osvgpu_mip_level){
+            width, height, pitch, bytes, (UINT)level_bytes
+        };
+        bytes += (UINT)level_bytes;
+        if (width == 1 && height == 1 && mip + 1 < count)
+            return FALSE;
+        width = max(1u, width >> 1);
+        height = max(1u, height >> 1);
+    }
+    layout->count = count;
+    layout->bytes = bytes;
+    return TRUE;
+}
+
 static SIZE_T APIENTRY osvgpu_calc_private_resource_size(
     D3D10DDI_HDEVICE device_handle,
     CONST D3D10DDIARG_CREATERESOURCE *args)
@@ -1933,6 +1965,26 @@ static SIZE_T APIENTRY osvgpu_calc_private_resource_size(
         (args->MipLevels != 1 || args->MiscFlags || args->pMipInfoList[0].TexelDepth != 1 ||
          (args->Usage == D3D10_DDI_USAGE_DEFAULT && args->MapFlags)))
         return (SIZE_T)-1;
+    if (args->Usage == D3D10_DDI_USAGE_STAGING && args->MipLevels > 1) {
+        const UINT access = D3D10_DDI_CPU_ACCESS_READ | D3D10_DDI_CPU_ACCESS_WRITE;
+        struct osvgpu_mip_layout layout;
+        if (args->Format != DXGI_FORMAT_R8G8B8A8_UNORM || args->BindFlags ||
+            args->MiscFlags || args->pPrimaryDesc || !args->MapFlags ||
+            (args->MapFlags & ~access) ||
+            !osvgpu_staging_mip_layout(args->pMipInfoList[0].TexelWidth,
+                args->pMipInfoList[0].TexelHeight, args->MipLevels, &layout))
+            return (SIZE_T)-1;
+        for (UINT mip = 0; mip < layout.count; ++mip) {
+            const D3D10DDI_MIPINFO *info = &args->pMipInfoList[mip];
+            const struct osvgpu_mip_level *level = &layout.levels[mip];
+            if (info->TexelWidth != level->width || info->TexelHeight != level->height ||
+                info->TexelDepth != 1 ||
+                (args->pInitialDataUP && (!args->pInitialDataUP[mip].pSysMem ||
+                 args->pInitialDataUP[mip].SysMemPitch < level->width * 4u)))
+                return (SIZE_T)-1;
+        }
+        return sizeof(osvgpu_umd_resource);
+    }
     const BOOL auto_mips = args->Usage == D3D10_DDI_USAGE_DEFAULT &&
         args->BindFlags == (D3D10_DDI_BIND_SHADER_RESOURCE | D3D10_DDI_BIND_RENDER_TARGET) &&
         args->MiscFlags == D3D10_DDI_RESOURCE_AUTO_GEN_MIP_MAP;
@@ -2109,6 +2161,12 @@ static void APIENTRY osvgpu_create_resource(
         resource->desc.flags = OSVGPU_UMD_RESOURCE_DEPTH;
         pitch = level.row_bytes;
         allocation_bytes = (level.bytes + 4095u) & ~(SIZE_T)4095u;
+    } else if (args->Usage == D3D10_DDI_USAGE_STAGING && args->MipLevels > 1) {
+        if (!osvgpu_staging_mip_layout(resource->desc.width, resource->desc.height,
+                args->MipLevels, &mip_layout)) { status = E_INVALIDARG; goto failed; }
+        resource->staging_mip_count = mip_layout.count;
+        pitch = mip_layout.levels[0].row_bytes;
+        allocation_bytes = ((SIZE_T)mip_layout.bytes + 4095u) & ~(SIZE_T)4095u;
     } else if (args->MipLevels > 1 || tiled_color) {
         if (osvgpu_color_mip_layout_make(resource->desc.format, resource->desc.width,
                 resource->desc.height, args->MipLevels, &mip_layout)) { status=E_INVALIDARG; goto failed; }
@@ -2152,7 +2210,16 @@ static void APIENTRY osvgpu_create_resource(
         status = E_OUTOFMEMORY;
         goto failed;
     }
-    if (mip_layout.count && args->pInitialDataUP) {
+    if (resource->staging_mip_count && args->pInitialDataUP) {
+        for (UINT mip = 0; mip < mip_layout.count; ++mip) {
+            const struct osvgpu_mip_level *level = &mip_layout.levels[mip];
+            const D3D10_DDIARG_SUBRESOURCE_UP *initial = &args->pInitialDataUP[mip];
+            for (UINT y = 0; y < level->height; ++y)
+                memcpy((BYTE *)resource->pixels + level->offset + (SIZE_T)y * level->row_bytes,
+                    (const BYTE *)initial->pSysMem + (SIZE_T)y * initial->SysMemPitch,
+                    level->width * texel_bytes);
+        }
+    } else if (mip_layout.count && args->pInitialDataUP) {
         for (UINT mip=0;mip<mip_layout.count;++mip)
             for (UINT y=0;y<mip_layout.levels[mip].height;++y)
                 for (UINT x=0;x<mip_layout.levels[mip].width;++x) {
@@ -2307,6 +2374,13 @@ static void APIENTRY osvgpu_destroy_resource(
         osvgpu_resource_from_handle(resource_handle);
     if (device == NULL || resource == NULL || resource->device != device)
         return;
+    if (resource->mapped) {
+        D3DDDICB_UNLOCK unlock = {0};
+        unlock.NumAllocations = 1;
+        unlock.phAllocations = &resource->map_allocation;
+        device->last_error = device->callbacks->pfnUnlockCb(
+            device->runtime_device.handle, &unlock);
+    }
     for (osvgpu_umd_rtv *view = device->rtv_list; view; view = view->next) {
         if (view->resource != resource) continue;
         for (UINT i = 0; i < 8; ++i)
@@ -2697,9 +2771,8 @@ static BOOL APIENTRY osvgpu_resource_is_staging_busy(
                 return TRUE;
     }
 
-    /* Supported staging resources have one subresource and one allocation.
-     * A mapped staging resource already belongs to the CPU. Its copy paths
-     * reject mapped resources, so leave the application's lock alone. */
+    /* All staging mips share one allocation. A mapped allocation already
+     * belongs to the CPU, so leave the application's lock alone. */
     if (resource->mapped)
         return FALSE;
 
@@ -2742,8 +2815,9 @@ static void APIENTRY osvgpu_resource_map(
     BOOL writes = map_type != D3D10_DDI_MAP_READ;
     if (!mapped || !device) return;
     memset(mapped, 0, sizeof(*mapped));
-    if (!resource || resource->device != device || subresource ||
-        !resource->allocated || resource->mapped ||
+    if (!resource || resource->device != device ||
+        subresource >= max(1u, resource->staging_mip_count) ||
+        !resource->allocated || (resource->mapped & (1u << subresource)) ||
         (flags & ~D3D10_DDI_MAP_FLAG_DONOTWAIT)) goto failed;
     if (resource->usage == D3D10_DDI_USAGE_STAGING) {
         if (map_type != D3D10_DDI_MAP_READ && map_type != D3D10_DDI_MAP_WRITE &&
@@ -2755,12 +2829,23 @@ static void APIENTRY osvgpu_resource_map(
     } else goto failed;
     if ((reads && !(resource->map_flags & D3D10_DDI_CPU_ACCESS_READ)) ||
         (writes && !(resource->map_flags & D3D10_DDI_CPU_ACCESS_WRITE))) goto failed;
+    struct osvgpu_copy_view view;
+    if (resource->staging_mip_count && !osvgpu_copy_view_make(resource, subresource, &view))
+        goto failed;
+    if (resource->mapped) {
+        lock.pData = resource->staging_map_base;
+        goto mapped_level;
+    }
     status = osvgpu_submit_pending_render(device);
     if (FAILED(status)) goto failed;
     lock.hAllocation = resource->allocation;
     lock.Flags.LockEntire = TRUE;
-    lock.Flags.ReadOnly = reads && !writes;
-    lock.Flags.WriteOnly = writes && !reads;
+    /* One lock backs all mapped mips. Select access for the chain up front
+     * so a later Map of a different mip can use any allowed access mode. */
+    lock.Flags.ReadOnly = resource->staging_mip_count ?
+        !(resource->map_flags & D3D10_DDI_CPU_ACCESS_WRITE) : reads && !writes;
+    lock.Flags.WriteOnly = resource->staging_mip_count ?
+        !(resource->map_flags & D3D10_DDI_CPU_ACCESS_READ) : writes && !reads;
     lock.Flags.DonotWait = (flags & D3D10_DDI_MAP_FLAG_DONOTWAIT) != 0;
     /* DISCARD does not rename: the runtime lock orders reuse after GPU work. */
     status = device->callbacks->pfnLockCb(device->runtime_device.handle, &lock);
@@ -2781,10 +2866,19 @@ static void APIENTRY osvgpu_resource_map(
         if (SUCCEEDED(status)) status = E_FAIL;
         goto failed;
     }
-    resource->mapped = TRUE;
-    mapped->pData = lock.pData;
-    mapped->RowPitch = resource->desc.pitch;
-    mapped->DepthPitch = resource->desc.allocation_bytes;
+    resource->map_allocation = lock.hAllocation;
+    resource->staging_map_base = lock.pData;
+mapped_level:
+    resource->mapped |= 1u << subresource;
+    if (resource->staging_mip_count) {
+        mapped->pData = (BYTE *)lock.pData + view.base;
+        mapped->RowPitch = view.pitch;
+        mapped->DepthPitch = view.pitch * view.height;
+    } else {
+        mapped->pData = lock.pData;
+        mapped->RowPitch = resource->desc.pitch;
+        mapped->DepthPitch = resource->desc.allocation_bytes;
+    }
     device->last_error = S_OK;
     return;
 failed:
@@ -2804,19 +2898,26 @@ static void APIENTRY osvgpu_resource_unmap(
     D3DKMT_HANDLE allocation;
     HRESULT status;
     if (device == NULL || resource == NULL || resource->device != device ||
-        !resource->mapped || subresource != 0)
+        subresource >= max(1u, resource->staging_mip_count) ||
+        !(resource->mapped & (1u << subresource)))
         return;
-    allocation = resource->allocation;
+    const UINT remaining = resource->mapped & ~(1u << subresource);
+    if (remaining) {
+        resource->mapped = remaining;
+        device->last_error = S_OK;
+        return;
+    }
+    allocation = resource->map_allocation;
     memset(&unlock, 0, sizeof(unlock));
     unlock.NumAllocations = 1;
     unlock.phAllocations = &allocation;
     status = device->callbacks->pfnUnlockCb(
         device->runtime_device.handle, &unlock);
-    if (FAILED(status))
-        device->last_error = status;
-    else
-        device->last_error = S_OK;
-    resource->mapped = FALSE;
+    device->last_error = status;
+    if (SUCCEEDED(status) || !resource->staging_mip_count) {
+        resource->mapped = 0;
+        resource->staging_map_base = NULL;
+    }
 #if OSVGPU_DDI_TRACE
     osvgpu_trace_status("ResourceUnmap UnlockCb", status);
 #endif

@@ -109,8 +109,8 @@ static HRESULT osvgpu_copy_region_now(osvgpu_umd_device *device,
         memcpy(dst_lock.pData,src_lock.pData,depth_layout.bytes);
     } else if (!sv.tiled && !dv.tiled) {
         for (UINT row=0;row<height;++row)
-            memcpy((BYTE *)dst_lock.pData+(SIZE_T)(y+row)*dv.pitch+(SIZE_T)x*dv.bpp,
-                (const BYTE *)src_lock.pData+(SIZE_T)(top+row)*sv.pitch+(SIZE_T)left*sv.bpp,
+            memcpy((BYTE *)dst_lock.pData+dv.base+(SIZE_T)(y+row)*dv.pitch+(SIZE_T)x*dv.bpp,
+                (const BYTE *)src_lock.pData+sv.base+(SIZE_T)(top+row)*sv.pitch+(SIZE_T)left*sv.bpp,
                 (SIZE_T)width*sv.bpp);
     } else {
         const UINT sector_texels = 16u / sv.bpp;
@@ -174,10 +174,12 @@ static void APIENTRY osvgpu_copy_resource(D3D10DDI_HDEVICE h,
     osvgpu_umd_resource *src = osvgpu_resource_from_handle(src_h);
     HRESULT status = E_INVALIDARG;
     if (src && dst && src->desc.width == dst->desc.width && src->desc.height == dst->desc.height) {
-        UINT sc=(src->desc.flags & OSVGPU_UMD_RESOURCE_TILED_MIPS)?
-            (src->desc.flags & OSVGPU_UMD_RESOURCE_MIP_MASK)>>OSVGPU_UMD_RESOURCE_MIP_SHIFT:1;
-        UINT dc=(dst->desc.flags & OSVGPU_UMD_RESOURCE_TILED_MIPS)?
-            (dst->desc.flags & OSVGPU_UMD_RESOURCE_MIP_MASK)>>OSVGPU_UMD_RESOURCE_MIP_SHIFT:1;
+        UINT sc = src->staging_mip_count ? src->staging_mip_count :
+            (src->desc.flags & OSVGPU_UMD_RESOURCE_TILED_MIPS) ?
+            (src->desc.flags & OSVGPU_UMD_RESOURCE_MIP_MASK) >> OSVGPU_UMD_RESOURCE_MIP_SHIFT : 1;
+        UINT dc = dst->staging_mip_count ? dst->staging_mip_count :
+            (dst->desc.flags & OSVGPU_UMD_RESOURCE_TILED_MIPS) ?
+            (dst->desc.flags & OSVGPU_UMD_RESOURCE_MIP_MASK) >> OSVGPU_UMD_RESOURCE_MIP_SHIFT : 1;
         if(sc && sc==dc)for(UINT mip=0;mip<sc;++mip) {
             status=osvgpu_copy_region_now(device,dst,mip,0,0,0,src,mip,NULL);
             if(FAILED(status))break;

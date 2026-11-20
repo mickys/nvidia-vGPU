@@ -42,7 +42,7 @@ static HRESULT osvgpu_update_mip_resource(osvgpu_umd_device *device,
 
 struct osvgpu_copy_view {
     struct osvgpu_mip_layout layout;
-    UINT width,height,pitch,bytes,bpp,mip;
+    UINT width,height,pitch,bytes,bpp,mip,base;
     BOOL tiled;
 };
 static BOOL osvgpu_copy_view_make(const osvgpu_umd_resource *r,UINT sub,
@@ -56,6 +56,19 @@ static BOOL osvgpu_copy_view_make(const osvgpu_umd_resource *r,UINT sub,
             sub>=v->layout.count)return FALSE;
         v->tiled=TRUE;v->bpp=v->layout.texel_bytes;v->width=v->layout.levels[sub].width;
         v->height=v->layout.levels[sub].height;v->pitch=v->layout.levels[sub].row_bytes;
+        return TRUE;
+    }
+    if (r->staging_mip_count) {
+        if (sub >= r->staging_mip_count ||
+            !osvgpu_staging_mip_layout(r->desc.width, r->desc.height,
+                r->staging_mip_count, &v->layout) || v->layout.bytes > v->bytes)
+            return FALSE;
+        const struct osvgpu_mip_level *level = &v->layout.levels[sub];
+        v->bpp = 4;
+        v->width = level->width;
+        v->height = level->height;
+        v->pitch = level->row_bytes;
+        v->base = level->offset;
         return TRUE;
     }
     if(sub)return FALSE;
@@ -75,7 +88,7 @@ static BOOL osvgpu_copy_view_offset(const struct osvgpu_copy_view *v,
 {
     if(v->tiled)return !osvgpu_mip_texel_offset(&v->layout,v->mip,x,y,offset);
     if(x>=v->width || y>=v->height)return FALSE;
-    UINT64 address=(UINT64)y*v->pitch+(UINT64)x*v->bpp;
+    UINT64 address=v->base+(UINT64)y*v->pitch+(UINT64)x*v->bpp;
     if(address+v->bpp>v->bytes)return FALSE;
     *offset=(UINT)address;return TRUE;
 }
