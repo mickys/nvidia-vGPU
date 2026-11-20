@@ -251,7 +251,9 @@ probe loaded the UMD from the verified candidate's Driver Store
 directory. Rollback restored .330 (`oem7.inf`) at Code 0 with matching
 baseline driver hashes, domain and mdev identity, backing chain, private
 EFI and TPM, and Windows policy. See
-`/mnt/data/g03-angle-dcomp-348/qualification.md` and its evidence archive.
+`/mnt/data/g03-angle-dcomp-348/qualification.md` and its evidence archive. The
+[offline attachment and visibility comparison](notes/attached-directcomposition-boundary.md)
+records the matched native controls and the remaining compositor-side boundary.
 
 ### G04 WGL window controls on .348
 
