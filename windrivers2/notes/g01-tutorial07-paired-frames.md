@@ -67,6 +67,13 @@ clean and interruption builds. Only the Wine sources receive the software
 adapter and client-size overrides. Only the interruption builds respond to
 `ROUND51_TEST_SITE`. The runtime shader and DDS are under `sample/`.
 
+The output's parent directory must exist. The builder stages files in a
+private sibling directory and publishes the whole tree with a no-replace
+rename using GNU `mv`. A failed build or an interruption before publication
+can be retried with the same output path. An uncatchable interruption can
+leave a hidden `.tutorial07-build.*` directory in the parent. A destination
+that already exists or appears during the build causes the build to fail.
+
 Round51 used MinGW-w64 GCC 16-posix and GNU Binutils 2.47. The compiler
 embeds the DirectXMath and DDS loader source paths in assertions. The build
 maps those paths to their round51 spellings, including the different

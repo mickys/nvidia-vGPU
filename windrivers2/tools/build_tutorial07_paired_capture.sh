@@ -13,8 +13,19 @@ sdk=$(realpath -e -- "$1")
 math=$(realpath -e -- "$2")
 legacy=$(realpath -e -- "$3")
 rounds=$(realpath -e -- "$4")
-mkdir -- "$5"
-output=$(realpath -e -- "$5")
+destination_parent=$(realpath -e -- "$(dirname -- "$5")")
+destination="$destination_parent/$(basename -- "$5")"
+if [[ -e "$destination" || -L "$destination" ]]; then
+    printf 'Output already exists: %s\n' "$destination" >&2
+    exit 1
+fi
+
+# Keep incomplete builds out of the requested path, even after a hard kill.
+output=$(mktemp -d -- "$destination_parent/.tutorial07-build.XXXXXXXXXX")
+trap 'rm -rf -- "$output"' EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
 cd -- "$output"
 export TMPDIR="$PWD" SOURCE_DATE_EPOCH=0 LC_ALL=C
 
@@ -95,3 +106,7 @@ done
 
 sha256sum base/paired-capture.exe native/paired-capture.exe wine-clean/wine-clean.exe \
     wine-base-interrupt/wine-interrupt.exe wine-interrupt/wine-interrupt.exe
+
+# Refuse a destination that appeared during the build, including an empty directory.
+mv -T --no-copy --update=none-fail -- "$output" "$destination"
+trap - EXIT
