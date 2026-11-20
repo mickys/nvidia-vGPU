@@ -2,10 +2,33 @@
  * Interface mapping: SRV set1 bindings0..127, sampler set2 bindings0..15.
  * Call only after frontend validation; pool storage is a runtime obligation. */
 struct osvgpu_texture_usage {
-    uint32_t resources[4], buffers[4];
+    uint32_t resources[4], buffers[4], arrays[4];
     uint32_t samplers;
-    bool invalid, allow_buffers;
+    bool invalid, allow_buffers, allow_array_sample;
 };
+
+static bool osvgpu_array_sample_supported(nir_builder *b, const nir_tex_instr *tex)
+{
+    if (b->shader->info.stage != MESA_SHADER_FRAGMENT ||
+        tex->op != nir_texop_tex || tex->coord_components != 3 ||
+        nir_alu_type_get_base_type(tex->dest_type) != nir_type_float)
+        return false;
+
+    for (unsigned i = 0; i < tex->num_srcs; i++) {
+        switch (tex->src[i].src_type) {
+        case nir_tex_src_coord:
+        case nir_tex_src_texture_deref:
+        case nir_tex_src_sampler_deref:
+            break;
+        default:
+            return false;
+        }
+    }
+    int coord = nir_tex_instr_src_index(tex, nir_tex_src_coord);
+    return coord >= 0 && tex->src[coord].src.ssa->num_components == 3 &&
+           tex->src[coord].src.ssa->bit_size == 32;
+}
+
 static bool osvgpu_lower_texture(nir_builder *b,nir_instr *instr,void *data)
 {
     struct osvgpu_texture_usage *usage=data;
@@ -16,7 +39,8 @@ static bool osvgpu_lower_texture(nir_builder *b,nir_instr *instr,void *data)
        (buffer && (!usage->allow_buffers || tex->op!=nir_texop_txf ||
         (nir_alu_type_get_base_type(tex->dest_type)!=nir_type_float &&
          nir_alu_type_get_base_type(tex->dest_type)!=nir_type_uint))) ||
-       tex->is_array || tex->is_shadow){
+       (tex->is_array && (buffer || !usage->allow_array_sample ||
+        !osvgpu_array_sample_supported(b, tex))) || tex->is_shadow){
         usage->invalid=true;return false;
     }
     int ti=nir_tex_instr_src_index(tex,nir_tex_src_texture_deref);
@@ -36,10 +60,32 @@ static bool osvgpu_lower_texture(nir_builder *b,nir_instr *instr,void *data)
         usage->invalid=true;return false;
     }
     unsigned t=tv->data.binding,s=sv?sv->data.binding:0;
-    usage->resources[t/32]|=1u<<(t%32);
-    if(buffer)usage->buffers[t/32]|=1u<<(t%32);
+    const uint32_t bit = 1u << (t % 32);
+    const unsigned word = t / 32;
+    if ((usage->resources[word] & bit) &&
+        (((usage->arrays[word] & bit) != 0) != tex->is_array ||
+         ((usage->buffers[word] & bit) != 0) != buffer)) {
+        usage->invalid = true;
+        return false;
+    }
+    usage->resources[word] |= bit;
+    if (buffer) usage->buffers[word] |= bit;
+    if (tex->is_array) usage->arrays[word] |= bit;
     if(sv)usage->samplers|=1u<<s;
     b->cursor=nir_before_instr(instr);
+    if (tex->is_array) {
+        int coord = nir_tex_instr_src_index(tex, nir_tex_src_coord);
+        nir_def *xyz = tex->src[coord].src.ssa;
+        /* DXBC uses round-to-nearest-even for the array coordinate. Give
+         * NAK an exact integer float so its subsequent +0.5/truncation
+         * preserves ties. The TIC applies the narrower view depth and
+         * mip bounds. XY and the implicit LOD are unchanged. */
+        nir_def *layer = nir_fround_even(b, nir_channel(b, xyz, 2));
+        layer = nir_fmax(b, layer, nir_imm_float(b, 0.0f));
+        layer = nir_fmin(b, layer, nir_imm_float(b, 2047.0f));
+        nir_src_rewrite(&tex->src[coord].src,
+            nir_vec3(b, nir_channel(b, xyz, 0), nir_channel(b, xyz, 1), layer));
+    }
     /* Remove higher-index source first so the other index remains valid. */
     if(si>ti){nir_tex_instr_remove_src(tex,si);nir_tex_instr_remove_src(tex,ti);}
     else {nir_tex_instr_remove_src(tex,ti);if(si>=0)nir_tex_instr_remove_src(tex,si);}
@@ -50,9 +96,11 @@ static bool osvgpu_lower_texture(nir_builder *b,nir_instr *instr,void *data)
         nir_imm_int(b,(t+stage*128)|((s+stage*16)<<20)));
     return true;
 }
-static bool osvgpu_lower_textures(nir_shader *nir,struct osvgpu_texture_usage *usage,bool allow_buffers)
+static bool osvgpu_lower_textures(nir_shader *nir,struct osvgpu_texture_usage *usage,uint32_t flags)
 {
-    memset(usage,0,sizeof(*usage));usage->allow_buffers=allow_buffers;
+    memset(usage,0,sizeof(*usage));
+    usage->allow_buffers=(flags&OSVGPU_COMPILE_BUFFER_LOADS)!=0;
+    usage->allow_array_sample=(flags&OSVGPU_COMPILE_ARRAY_SAMPLE)!=0;
     nir_shader_instructions_pass(nir,osvgpu_lower_texture,nir_metadata_control_flow,usage);
     return !usage->invalid;
 }

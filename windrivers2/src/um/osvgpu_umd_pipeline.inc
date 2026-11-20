@@ -229,7 +229,7 @@ static void APIENTRY osvgpu_vs_resources(D3D10DDI_HDEVICE h,UINT f,UINT n,CONST 
 static void APIENTRY osvgpu_gs_resources(D3D10DDI_HDEVICE h,UINT f,UINT n,CONST D3D10DDI_HSHADERRESOURCEVIEW *v)
 {osvgpu_bind_resources(h,2,f,n,v);}
 
-/* Size valid array views so Create can report unsupported through SetErrorCb. */
+/* Size valid array views even when Create must report unsupported. */
 static HRESULT osvgpu_array_srv_status(const osvgpu_umd_resource *r,
     CONST D3D10DDIARG_CREATESHADERRESOURCEVIEW *a)
 {
@@ -246,7 +246,13 @@ static HRESULT osvgpu_array_srv_status(const osvgpu_umd_resource *r,
         !a->Tex2D.MipLevels || a->Tex2D.MostDetailedMip >= mips ||
         a->Tex2D.MipLevels > mips - a->Tex2D.MostDetailedMip)
         return E_INVALIDARG;
-    return DXGI_ERROR_UNSUPPORTED;
+    if (!(r->desc.flags & OSVGPU_UMD_RESOURCE_TILED_ARRAY) ||
+        !osvgpu_array_sample_capable(r->device))
+        return DXGI_ERROR_UNSUPPORTED;
+    struct osvgpu_mip_layout layout;
+    return a->Format == DXGI_FORMAT_R8G8B8A8_UNORM &&
+        !osvgpu_array_layout_from_resource(&r->desc, &layout) ?
+        S_OK : DXGI_ERROR_UNSUPPORTED;
 }
 
 /* Intrusive ownership keeps unbound views safe across resource destruction. */
@@ -259,7 +265,7 @@ static SIZE_T osvgpu_calc_srv_impl(D3D10DDI_HDEVICE h,
     if(!r || r->device!=d || !r->allocated ||
        !(r->bind_flags&D3D10_DDI_BIND_SHADER_RESOURCE))return (SIZE_T)-1;
     if (r->linear_mip_count || (r->desc.flags & OSVGPU_UMD_RESOURCE_TILED_ARRAY))
-        return osvgpu_array_srv_status(r, a) == DXGI_ERROR_UNSUPPORTED ?
+        return osvgpu_array_srv_status(r, a) != E_INVALIDARG ?
             sizeof(osvgpu_umd_srv) : (SIZE_T)-1;
     if(r->desc.flags==OSVGPU_UMD_RESOURCE_BUFFER){
         UINT element_bytes=osvgpu_buffer_format_bytes(a->Format);
@@ -326,8 +332,18 @@ static void APIENTRY osvgpu_create_srv(D3D10DDI_HDEVICE h,
     osvgpu_umd_resource *r = a ? osvgpu_resource_from_handle(a->hDrvResource) : NULL;
     if (r && r->device == d && r->allocated &&
         (r->linear_mip_count || (r->desc.flags & OSVGPU_UMD_RESOURCE_TILED_ARRAY))) {
-        osvgpu_shader_error_at(d, osvgpu_array_srv_status(r, a), __FILE__, __LINE__);
-        return;
+        HRESULT status = osvgpu_array_srv_status(r, a);
+        if (SUCCEEDED(status)) {
+            HRESULT compiler = osvgpu_load_compiler(d);
+            if (compiler == E_OUTOFMEMORY)
+                status = compiler;
+            else if (FAILED(compiler) || !d->compile_array)
+                status = DXGI_ERROR_UNSUPPORTED;
+        }
+        if (FAILED(status)) {
+            osvgpu_shader_error_at(d, status, __FILE__, __LINE__);
+            return;
+        }
     }
     if(!v || osvgpu_calc_srv(h,a)==(SIZE_T)-1){osvgpu_shader_error(d);return;}
     memset(v,0,sizeof(*v));v->device=d;
@@ -336,6 +352,7 @@ static void APIENTRY osvgpu_create_srv(D3D10DDI_HDEVICE h,
         v->first_element=a->Buffer.FirstElement;v->element_count=a->Buffer.NumElements;
     } else {
         v->first_mip=a->Tex2D.MostDetailedMip;v->mip_count=a->Tex2D.MipLevels;
+        v->first_layer=a->Tex2D.FirstArraySlice;v->layer_count=a->Tex2D.ArraySize;
     }
     v->next=d->srv_list;d->srv_list=v;
 }

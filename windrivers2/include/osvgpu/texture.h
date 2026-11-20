@@ -121,6 +121,65 @@ static inline int osvgpu_sampler_header(const struct osvgpu_texture_sampler *s,
 #define OSVGPU_SAMPLER_SLOTS 16u
 /* Optional draw extension. No caller-supplied GPU addresses or descriptor bits. */
 struct osvgpu_buffer_view { uint32_t format, first, count; };
+/* Negotiated by ARRAY_SAMPLE. Legacy kernels reject this format tag.
+ * For the tag, first/count pack mip in bits 0..15 and layer in bits 16..31. */
+#define OSVGPU_TEXTURE_ARRAY_VIEW UINT32_C(0x80000000)
+static inline struct osvgpu_buffer_view osvgpu_array_view(
+    uint32_t first_layer, uint32_t layers, uint32_t first_mip, uint32_t mips)
+{
+    return (struct osvgpu_buffer_view){OSVGPU_TEXTURE_ARRAY_VIEW,
+        (first_layer << 16) | first_mip, (layers << 16) | mips};
+}
+
+static inline int osvgpu_array_texture_header(const struct osvgpu_draw_allocation *a,
+    const struct osvgpu_buffer_view *v, uint32_t output[8])
+{
+    const uint32_t layers = osvgpu_umd_layer_count(a->flags);
+    const uint32_t mips = osvgpu_umd_mip_count(a->flags);
+    const uint32_t first_layer = v->first >> 16, layer_count = v->count >> 16;
+    const uint32_t first_mip = v->first & 0xffffu, mip_count = v->count & 0xffffu;
+    struct osvgpu_mip_layout layout;
+    struct osvgpu_array_span first, last;
+    uint32_t bytes, words[8] = {0};
+    const uint64_t limit = UINT64_C(1) << 48;
+
+    if (!output || !a->gpu_va || (a->gpu_va & 511) || a->gpu_va >= limit ||
+        a->bytes > limit - a->gpu_va ||
+        a->format != OSVGPU_ESCAPE_FORMAT_R8G8B8A8_UNORM ||
+        a->flags != (OSVGPU_UMD_RESOURCE_TILED_MIPS | OSVGPU_UMD_RESOURCE_TILED_ARRAY |
+            (layers << OSVGPU_UMD_RESOURCE_LAYER_SHIFT) | (mips << OSVGPU_UMD_RESOURCE_MIP_SHIFT)) ||
+        osvgpu_array_layout_make(a->width, a->height, mips, layers, &layout, &bytes) ||
+        a->bytes != bytes || a->pitch != layout.levels[0].row_bytes ||
+        !layer_count || first_layer >= layers || layer_count > layers - first_layer ||
+        !mip_count || first_mip >= mips || mip_count > mips - first_mip)
+        return -1;
+
+    const uint32_t last_mip = first_mip + mip_count - 1;
+    const uint32_t last_layer = first_layer + layer_count - 1;
+    if (osvgpu_array_span_make(&layout, layers, bytes, first_layer * mips + first_mip, &first) ||
+        osvgpu_array_span_make(&layout, layers, bytes, last_layer * mips + last_mip, &last))
+        return -1;
+
+    /* C997 and pinned NIL use level-zero geometry for layer stride, with
+     * absolute mip limits and a base rebased to the first visible layer. */
+    const uint64_t base = a->gpu_va + first.layer_base;
+    words[0] = osvgpu_color_texture_word(a->format);
+    words[1] = (uint32_t)base;
+    words[2] = (uint32_t)(base >> 32) | (3u << 21);
+    words[3] = (layer_count == 1 && !last_mip ? 0 : mips - 1) << 28;
+    words[4] = (a->width - 1) | (5u << 23) | (7u << 29);
+    words[5] = (a->height - 1) | ((layer_count - 1) << 16) | (1u << 31);
+    words[7] = first_mip | (last_mip << 4);
+    memcpy(output, words, sizeof(words));
+    return 0;
+}
+
+static inline int osvgpu_array_sampler_supported(const struct osvgpu_texture_sampler *s)
+{
+    /* The view bounds select the mip range. Limit arrays to unbiased
+     * samplers without an additional sampler LOD clamp. */
+    return s->mip_filter && s->min_lod == 0 && s->max_lod == 4095 && s->lod_bias == 0;
+}
 struct osvgpu_draw_textures {
     uint32_t srv_mask[2][4], sampler_mask[2];
     uint32_t allocations[2][128];
@@ -180,6 +239,8 @@ static inline int osvgpu_resource_view_header(const struct osvgpu_draw_allocatio
     const struct osvgpu_buffer_view *v,uint32_t output[8])
 {
     if (!a) return -1;
+    if (v->format == OSVGPU_TEXTURE_ARRAY_VIEW)
+        return osvgpu_array_texture_header(a,v,output);
     if (a->flags == OSVGPU_UMD_RESOURCE_BUFFER)
         return osvgpu_buffer_texture_header(a,v->format,v->first,v->count,output);
     if (v->format && (!osvgpu_rgba8_is_srgb(v->format) ||
@@ -203,12 +264,17 @@ static inline int osvgpu_textures_validate_targets(const struct osvgpu_draw_text
     if(!t || !allocations || !count || count>OSVGPU_DRAW_MAX_ALLOCATIONS)return -1;
     for(size_t i=0;i<target_count;i++)if(targets[i]>=count)return -1;
     for(unsigned stage=0;stage<2;stage++){
+        int array_sample = 0;
         if(t->sampler_mask[stage]&~0xffffu)return -1;
         for(unsigned slot=0;slot<128;slot++){
             const struct osvgpu_buffer_view *v=&t->views[stage][slot];
             if(!(t->srv_mask[stage][slot/32]&(1u<<(slot%32)))){
                 if(v->format || v->first || v->count)return -1;
                 continue;
+            }
+            if (v->format == OSVGPU_TEXTURE_ARRAY_VIEW) {
+                if (stage != 1 || !t->sampler_mask[stage]) return -1;
+                array_sample = 1;
             }
             uint32_t index=t->allocations[stage][slot];
             if(index>=count ||
@@ -224,7 +290,8 @@ static inline int osvgpu_textures_validate_targets(const struct osvgpu_draw_text
         }
         for(unsigned slot=0;slot<16;slot++)
             if((t->sampler_mask[stage]&(1u<<slot)) &&
-               osvgpu_sampler_header(&t->samplers[stage][slot],header))return -1;
+               (osvgpu_sampler_header(&t->samplers[stage][slot],header) ||
+                (array_sample && !osvgpu_array_sampler_supported(&t->samplers[stage][slot]))))return -1;
     }
     return 0;
 }

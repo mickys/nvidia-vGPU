@@ -18,14 +18,42 @@ static HRESULT osvgpu_draw_textures(osvgpu_umd_device *device,
         memcpy(textures->srv_mask[stage],p->srv_mask,sizeof(p->srv_mask));
         textures->sampler_mask[stage]=p->sampler_mask;
         if(p->sampler_mask&~0xffffu)return DXGI_ERROR_UNSUPPORTED;
+        BOOL array_sample = FALSE;
         for(UINT slot=0;slot<128;slot++){
             if(!(p->srv_mask[slot/32]&(1u<<(slot%32))))continue;
             *active=TRUE;
             osvgpu_umd_srv *v=device->shader_resources[stage][slot];
             osvgpu_umd_resource *r=v?v->resource:NULL;
             if(!v || v->device!=device || !r || !r->allocated || r->device!=device ||
-               r->linear_mip_count || (r->desc.flags & OSVGPU_UMD_RESOURCE_TILED_ARRAY))
+               r->linear_mip_count)
                 return DXGI_ERROR_UNSUPPORTED;
+            const BOOL array = (shader->array_mask[slot/32] & (1u << (slot%32))) != 0;
+            if (array != ((r->desc.flags & OSVGPU_UMD_RESOURCE_TILED_ARRAY) != 0))
+                return DXGI_ERROR_UNSUPPORTED;
+            if (array) {
+                struct osvgpu_mip_layout layout;
+                if (stage != 1 || !p->sampler_mask || !osvgpu_array_sample_capable(device) ||
+                    v->format != DXGI_FORMAT_R8G8B8A8_UNORM ||
+                    osvgpu_array_layout_from_resource(&r->desc, &layout) ||
+                    v->first_mip >= layout.count || !v->mip_count ||
+                    v->mip_count > layout.count - v->first_mip)
+                    return DXGI_ERROR_UNSUPPORTED;
+                const UINT layers = osvgpu_umd_layer_count(r->desc.flags);
+                if (v->first_layer >= layers || !v->layer_count ||
+                    v->layer_count > layers - v->first_layer)
+                    return DXGI_ERROR_UNSUPPORTED;
+
+                struct osvgpu_array_span span;
+                const UINT first = v->first_layer * layout.count + v->first_mip;
+                const UINT last = (v->first_layer + v->layer_count - 1) * layout.count +
+                    v->first_mip + v->mip_count - 1;
+                if (osvgpu_array_span_make(&layout, layers, r->desc.allocation_bytes, first, &span) ||
+                    osvgpu_array_span_make(&layout, layers, r->desc.allocation_bytes, last, &span))
+                    return DXGI_ERROR_UNSUPPORTED;
+                textures->views[stage][slot] = osvgpu_array_view(
+                    v->first_layer, v->layer_count, v->first_mip, v->mip_count);
+                array_sample = TRUE;
+            }
             if(r->allocation == target->allocation) {
                 /* Only multi-level targets render into a separate backing.
                  * Keep the entire sampled view disjoint from the write mip. */
@@ -44,7 +72,7 @@ static HRESULT osvgpu_draw_textures(osvgpu_umd_device *device,
                    end>r->desc.width || end>r->desc.allocation_bytes)return DXGI_ERROR_UNSUPPORTED;
                 textures->views[stage][slot]=(struct osvgpu_buffer_view){
                     v->format,v->first_element,v->element_count};
-            } else {
+            } else if (!array) {
                 struct osvgpu_buffer_view *view = &textures->views[stage][slot];
                 if (osvgpu_rgba8_is_srgb(v->format)) view->format = v->format;
                 if (r->desc.flags & OSVGPU_UMD_RESOURCE_TILED_MIPS) {
@@ -60,7 +88,10 @@ static HRESULT osvgpu_draw_textures(osvgpu_umd_device *device,
             if(!(p->sampler_mask&(1u<<slot)))continue;
             *active=TRUE;
             osvgpu_umd_sampler *sampler=device->samplers[stage][slot];
-            if(!sampler || sampler->device!=device || !sampler->packet_supported)
+            if(!sampler || sampler->device!=device || !sampler->packet_supported ||
+               (array_sample && (!osvgpu_array_sampler_supported(&sampler->packet) ||
+                sampler->desc.MipLODBias != 0 || sampler->desc.MinLOD > 0 ||
+                sampler->desc.MaxLOD < 15.99609375f)))
                 return DXGI_ERROR_UNSUPPORTED;
             textures->samplers[stage][slot]=sampler->packet;
         }

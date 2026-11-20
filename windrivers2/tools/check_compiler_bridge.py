@@ -100,8 +100,9 @@ assert out.code_bytes and out.code_bytes%16==0 and out.gprs>0
 results.append({'bound_cb_compile_only':True,'cb_mask':out.cb_mask,
                 'code_bytes':out.code_bytes,'gprs':out.gprs})
 free_shader(c.byref(out));assert not out.code and out.cb_mask==0
-req.flags=16
-assert compile_shader(c.byref(req),c.byref(out),error,len(error))==-1
+for invalid_flags in (16, 0x80000000):
+    req.flags=invalid_flags
+    assert compile_shader(c.byref(req),c.byref(out),error,len(error))==-1
 slot=fixtures/'constant-slot.vs.dxbc'
 subprocess.run([str(root/'build/vkd3d-host/vkd3d-compiler'),'-x','hlsl','-b','dxbc-tpf',
                '-p','vs_4_0','-e','vs_main',str(root/'tests/shaders/constant-slot.hlsl'),'-o',str(slot)],check=True)

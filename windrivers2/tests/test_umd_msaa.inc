@@ -2,7 +2,9 @@
 #include <d3dcompiler.h>
 #include "../src/um/osvgpu_rgba8_4x_shader.h"
 
-static BOOL msaa_compiled, msaa_release;
+static BOOL msaa_compiled, msaa_release, array_sampling;
+static struct osvgpu_wddm_textured_draw array_command;
+static D3DDDI_ALLOCATIONLIST array_refs[OSVGPU_DRAW_MAX_ALLOCATIONS];
 static unsigned msaa_expected_mask = 15;
 static unsigned msaa_program_allocations, msaa_program_evictions, msaa_program_frees;
 static const uint8_t *msaa_program_images[2];
@@ -29,7 +31,9 @@ static HRESULT APIENTRY query_msaa(HANDLE handle, const D3DDDICB_QUERYADAPTERINF
         .size = sizeof(osvgpu_umd_adapter_info), .device_id = 0x26b1,
         .features = OSVGPU_UMD_FEATURE_GRAPHICS_CLEAR |
             (GetEnvironmentVariableA("OSVGPU_TEST_TILED_ARRAY", NULL, 0) ?
-                OSVGPU_UMD_FEATURE_TILED_ARRAY : 0),
+                OSVGPU_UMD_FEATURE_TILED_ARRAY : 0) |
+            (GetEnvironmentVariableA("OSVGPU_TEST_ARRAY_SAMPLE", NULL, 0) ?
+                OSVGPU_UMD_FEATURE_ARRAY_SAMPLE : 0),
     };
     return S_OK;
 }
@@ -42,6 +46,12 @@ static HRESULT APIENTRY create_msaa_context(HANDLE handle, D3DDDICB_CREATECONTEX
     args->CommandBufferSize = sizeof(msaa_command);
     args->pAllocationList = msaa_refs;
     args->AllocationListSize = ARRAYSIZE(msaa_refs);
+    if (array_sampling) {
+        args->pCommandBuffer = &array_command;
+        args->CommandBufferSize = sizeof(array_command);
+        args->pAllocationList = array_refs;
+        args->AllocationListSize = ARRAYSIZE(array_refs);
+    }
     args->pPatchLocationList = &msaa_patch;
     args->PatchLocationListSize = 1;
     return S_OK;
@@ -443,13 +453,12 @@ static void check_msaa_resolve(BOOL drawn)
     }
 }
 
-static D3D10DDI_HSHADER create_compiled_msaa_shader(D3D10DDI_DEVICEFUNCS *funcs,
-    D3D10DDI_HDEVICE handle, BOOL vertex)
+static D3D10DDI_HSHADER create_compiled_test_shader(const D3D10DDI_DEVICEFUNCS *funcs,
+    D3D10DDI_HDEVICE handle, BOOL vertex, const char *source, const char *entry)
 {
     ID3DBlob *blob = NULL;
-    const HRESULT hr = D3DCompile(osvgpu_rgba8_4x_shader, sizeof(osvgpu_rgba8_4x_shader) - 1,
-        NULL, NULL, NULL, vertex ? "vs" : "ps", vertex ? "vs_4_0" : "ps_4_0",
-        0, 0, &blob, NULL);
+    const HRESULT hr = D3DCompile(source, strlen(source), NULL, NULL, NULL,
+        entry, vertex ? "vs_4_0" : "ps_4_0", 0, 0, &blob, NULL);
     assert(hr == S_OK && blob);
     const UINT *dxbc = ID3D10Blob_GetBufferPointer(blob);
     const SIZE_T size = ID3D10Blob_GetBufferSize(blob);
@@ -484,6 +493,14 @@ static D3D10DDI_HSHADER create_compiled_msaa_shader(D3D10DDI_DEVICEFUNCS *funcs,
     else
         funcs->pfnCreatePixelShader(handle, tokens, shader_handle, (D3D10DDI_HRTSHADER){0}, &io);
     ID3D10Blob_Release(blob);
+    return shader_handle;
+}
+
+static D3D10DDI_HSHADER create_compiled_msaa_shader(D3D10DDI_DEVICEFUNCS *funcs,
+    D3D10DDI_HDEVICE handle, BOOL vertex)
+{
+    const D3D10DDI_HSHADER shader_handle = create_compiled_test_shader(funcs, handle,
+        vertex, osvgpu_rgba8_4x_shader, vertex ? "vs" : "ps");
     const osvgpu_umd_shader *shader = shader_handle.pDrvPrivate;
     const unsigned slot = vertex ? 0 : 1;
     printf("%s native status=0x%08lx\n", vertex ? "VS" : "PS", (unsigned long)shader->native_status);
@@ -659,6 +676,7 @@ static void check_msaa_attachments(D3D10DDI_DEVICEFUNCS *funcs,
 }
 
 #include "test_umd_staging_subresources.inc"
+#include "test_umd_array_sample.inc"
 
 static void test_internal_rgba8_4x(PFND3D10DDI_OPENADAPTER open_adapter, BOOL enabled,
     BOOL staging_busy_only, BOOL subresources, BOOL use_10_1)
@@ -674,6 +692,8 @@ static void test_internal_rgba8_4x(PFND3D10DDI_OPENADAPTER open_adapter, BOOL en
         callbacks.pfnLockCb = lock_staging_mip;
         callbacks.pfnUnlockCb = unlock_staging_mip;
     }
+    if (array_sampling)
+        callbacks.pfnRenderCb = render_array_sample;
     callbacks.pfnCreateContextCb = create_msaa_context;
     callbacks.pfnDestroyContextCb = destroy_msaa_context;
     callbacks.pfnCreatePagingQueueCb = create_msaa_queue;
@@ -729,7 +749,9 @@ static void test_internal_rgba8_4x(PFND3D10DDI_OPENADAPTER open_adapter, BOOL en
     /* This fixture invokes only callbacks with the same slot and signature
      * in both tables. The UMD uses the same common prefix in production. */
     if (use_10_1) memcpy(&funcs, &funcs_10_1, sizeof(funcs));
-    if (subresources) {
+    if (array_sampling) {
+        test_array_sample(handle, &funcs, use_10_1 ? &funcs_10_1 : NULL, &core_runtime);
+    } else if (subresources) {
         test_staging_subresources(handle, &funcs, use_10_1 ? &funcs_10_1 : NULL, &core_runtime);
     } else {
         test_staging_busy(&funcs);

@@ -2600,8 +2600,11 @@ int main(int argc, char **argv)
 #endif
     const BOOL flip_table = argc == 3 && !strcmp(argv[1], "--dxgi-flip-table");
     const BOOL staging_busy_10_1 = argc == 3 && !strcmp(argv[1], "--staging-busy-10.1");
-    const BOOL subresources_10_1 = argc == 3 && !strcmp(argv[1], "--staging-subresources-10.1");
-    const BOOL subresources = subresources_10_1 ||
+    const BOOL array_10_1 = argc == 3 && !strcmp(argv[1], "--array-sample-10.1");
+    array_sampling = array_10_1 || (argc == 3 && !strcmp(argv[1], "--array-sample-10.0"));
+    const BOOL subresources_10_1 = array_10_1 ||
+        (argc == 3 && !strcmp(argv[1], "--staging-subresources-10.1"));
+    const BOOL subresources = array_sampling || subresources_10_1 ||
         (argc == 3 && !strcmp(argv[1], "--staging-subresources-10.0"));
     const BOOL off_10_1 = argc == 3 && !strcmp(argv[1], "--rgba8-4x-off-10.1");
     const BOOL compiled_10_0 = argc == 3 && !strcmp(argv[1], "--rgba8-4x-compiled-10.0");
@@ -2649,7 +2652,7 @@ int main(int argc, char **argv)
         return 0;
     }
     if (argc != 1) {
-        fprintf(stderr, "Usage: %s [--shared-format-parity|--dxgi-flip-table|--rgba8-4x-on|--rgba8-4x-off|--rgba8-4x-off-10.1|--rgba8-4x-release|--rgba8-4x-release-10.1|--rgba8-4x-compiled|--rgba8-4x-compiled-10.0|--rgba8-production|--rgba8-production-10.0|--staging-busy-10.1|--staging-subresources-10.0|--staging-subresources-10.1 <absolute-umd-path>]\n       %s --geometry <VS.dxbc> <GS.dxbc> <PS.dxbc> [unsupported-GS.dxbc]\n", argv[0], argv[0]);
+        fprintf(stderr, "Usage: %s [--shared-format-parity|--dxgi-flip-table|--rgba8-4x-on|--rgba8-4x-off|--rgba8-4x-off-10.1|--rgba8-4x-release|--rgba8-4x-release-10.1|--rgba8-4x-compiled|--rgba8-4x-compiled-10.0|--rgba8-production|--rgba8-production-10.0|--staging-busy-10.1|--staging-subresources-10.0|--staging-subresources-10.1|--array-sample-10.0|--array-sample-10.1 <absolute-umd-path>]\n       %s --geometry <VS.dxbc> <GS.dxbc> <PS.dxbc> [unsupported-GS.dxbc]\n", argv[0], argv[0]);
         return 2;
     }
 #if OSVGPU_EXPERIMENTAL_D3D10_1

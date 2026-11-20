@@ -24,6 +24,7 @@ int main(int argc,char **argv)
     if(argc!=5 && argc!=6)return 2;
     uint32_t expected_cb=0,expected_srv=0,expected_sampler=0;
     int bound_cb=0,frontend_failure=0,tutorial07=0,geometry=0;
+    int array_sample=0, array_reject=0;
     if(argc==6 && !strncmp(argv[5],"--cb-mask=",10)){
         char *end;unsigned long mask=strtoul(argv[5]+10,&end,0);
         if(*end || end==argv[5]+10 || mask>0x3fff)return 2;
@@ -32,6 +33,13 @@ int main(int argc,char **argv)
         bound_cb=1;frontend_failure=1;
     }else if(argc==6 && !strcmp(argv[5],"--texture-t3-s5")){
         expected_srv=1u<<3;expected_sampler=1u<<5;bound_cb=1;
+    }else if(argc==6 && !strcmp(argv[5],"--array-sample")){
+        expected_srv=1u<<3;expected_sampler=1u<<5;bound_cb=1;
+        array_sample=1;
+    }else if(argc==6 && !strcmp(argv[5],"--array-unsupported")){
+        array_sample=1;array_reject=1;
+    }else if(argc==6 && !strcmp(argv[5],"--array-disabled")){
+        array_reject=1;
     }else if(argc==6 && !strcmp(argv[5],"--tutorial07-ps")){
         expected_cb=1u<<2;expected_srv=1;expected_sampler=1;tutorial07=1;
     }else if(argc==6 && !strcmp(argv[5],"--tutorial07-vs")){
@@ -80,6 +88,8 @@ int main(int argc,char **argv)
     }
     if(bound_cb)req.flags=OSVGPU_COMPILE_BOUND_CBUFS;
     if(expected_srv)req.flags|=OSVGPU_COMPILE_BOUND_TEXTURES;
+    if(array_sample || array_reject)req.flags|=OSVGPU_COMPILE_BOUND_TEXTURES;
+    if(array_sample)req.flags|=OSVGPU_COMPILE_ARRAY_SAMPLE;
     if(tutorial07){
         if(req.stage!=(expected_srv ? 0u : 1u))return 1;
         req.flags=OSVGPU_COMPILE_BOUND_CBUFS | OSVGPU_COMPILE_BOUND_TEXTURES |
@@ -89,6 +99,11 @@ int main(int argc,char **argv)
     struct osvgpu_compiled_program out={.size=sizeof(out),.abi=OSVGPU_COMPILER_ABI};char error[1024]={0};
     int status=compile(&req,&out,error,sizeof(error));
     printf("CompileStatus=%d Error=%s\n",status,error);
+    if(array_reject){
+        int valid=status==OSVGPU_COMPILE_UNSUPPORTED && !out.code && !out.code_bytes && error[0];
+        release(&out);free(blob);FreeLibrary(module);
+        return valid ? 0 : 1;
+    }
     if(argc==6 && !strcmp(argv[5],"--expect-unsupported")){
         int valid = status == OSVGPU_COMPILE_UNSUPPORTED && !out.code && !out.code_bytes;
         if (valid) {

@@ -221,13 +221,14 @@ OSVGPU_COMPILER_API void osvgpu_compiler_free(struct osvgpu_compiled_program *ou
     out->size = sizeof(*out); out->abi = OSVGPU_COMPILER_ABI;
 }
 
-OSVGPU_COMPILER_API int osvgpu_compiler_compile(const struct osvgpu_compile_request *in,
-    struct osvgpu_compiled_program *out, char *error, uint32_t error_bytes)
+static int osvgpu_compile(const struct osvgpu_compile_request *in,
+    struct osvgpu_compiled_program *out, char *error, uint32_t error_bytes, uint32_t *array_mask)
 {
     uint32_t stage, count;
     if (!in || !out || in->size != sizeof(*in) || in->abi != OSVGPU_COMPILER_ABI ||
         out->size != sizeof(*out) || out->abi != OSVGPU_COMPILER_ABI ||
-        out->code != NULL || (in->flags & ~(OSVGPU_COMPILE_BOUND_CBUFS|OSVGPU_COMPILE_BOUND_TEXTURES|OSVGPU_COMPILE_ZERO_BASED_VERTEX_ID|OSVGPU_COMPILE_BUFFER_LOADS)) || in->sm != 89 ||
+        out->code != NULL || (in->flags & ~(OSVGPU_COMPILE_BOUND_CBUFS|OSVGPU_COMPILE_BOUND_TEXTURES|OSVGPU_COMPILE_ZERO_BASED_VERTEX_ID|OSVGPU_COMPILE_BUFFER_LOADS|OSVGPU_COMPILE_ARRAY_SAMPLE)) ||
+        ((in->flags&OSVGPU_COMPILE_ARRAY_SAMPLE) && !(in->flags&OSVGPU_COMPILE_BOUND_TEXTURES)) || in->sm != 89 ||
         in->input_count > 128 || in->output_count > 128 ||
         (in->input_count && !in->inputs) || (in->output_count && !in->outputs) ||
         osvgpu_shader_validate(in->code, in->dwords, &stage, &count) ||
@@ -336,7 +337,7 @@ OSVGPU_COMPILER_API int osvgpu_compiler_compile(const struct osvgpu_compile_requ
         status=OSVGPU_COMPILE_UNSUPPORTED;goto native_done;
     }
     struct osvgpu_texture_usage textures={0};
-    if((in->flags&OSVGPU_COMPILE_BOUND_TEXTURES) && !osvgpu_lower_textures(nir,&textures,(in->flags&OSVGPU_COMPILE_BUFFER_LOADS)!=0)){
+    if((in->flags&OSVGPU_COMPILE_BOUND_TEXTURES) && !osvgpu_lower_textures(nir,&textures,in->flags)){
         status=OSVGPU_COMPILE_UNSUPPORTED;goto native_done;
     }
     if(stage==OSVGPU_SHADER_VERTEX && (in->flags&OSVGPU_COMPILE_ZERO_BASED_VERTEX_ID)){
@@ -377,6 +378,7 @@ OSVGPU_COMPILER_API int osvgpu_compiler_compile(const struct osvgpu_compile_requ
     memcpy(out->srv_mask,textures.resources,sizeof(out->srv_mask));
     out->sampler_mask=textures.samplers;
     memcpy(out->buffer_mask,textures.buffers,sizeof(out->buffer_mask));
+    if (array_mask) memcpy(array_mask, textures.arrays, sizeof(textures.arrays));
     status = 0;
 native_done:
     if (binary) nak_shader_bin_destroy(binary);
@@ -394,4 +396,18 @@ done:
     if (dxbc_owned) vkd3d_shader_free_shader_code(&dxbc);
     free((void *)input_sig.code); free((void *)output_sig.code);
     return status;
+}
+
+OSVGPU_COMPILER_API int osvgpu_compiler_compile(const struct osvgpu_compile_request *in,
+    struct osvgpu_compiled_program *out, char *error, uint32_t error_bytes)
+{
+    return osvgpu_compile(in, out, error, error_bytes, NULL);
+}
+
+OSVGPU_COMPILER_API int osvgpu_compiler_compile_array(const struct osvgpu_compile_request *in,
+    struct osvgpu_compiled_program *out, char *error, uint32_t error_bytes, uint32_t array_mask[4])
+{
+    if (!array_mask || !in || !(in->flags & OSVGPU_COMPILE_ARRAY_SAMPLE))
+        return fail(error, error_bytes, OSVGPU_COMPILE_INVALID, "Array opt-in and output mask required");
+    return osvgpu_compile(in, out, error, error_bytes, array_mask);
 }

@@ -226,6 +226,7 @@ typedef struct osvgpu_umd_device {
     BOOL compiler_attempted;
     HRESULT compiler_status;
     osvgpu_compiler_compile_fn compile_native;
+    osvgpu_compiler_compile_array_fn compile_array;
     osvgpu_compiler_free_fn free_native;
     volatile HRESULT last_error;
 #if OSVGPU_INTERNAL_GEOMETRY_DRAW
@@ -241,6 +242,7 @@ struct osvgpu_umd_srv {
     DXGI_FORMAT format;
     UINT first_element, element_count;
     UINT first_mip, mip_count;
+    UINT first_layer, layer_count;
 };
 
 struct osvgpu_umd_sampler {
@@ -1261,6 +1263,12 @@ static void APIENTRY osvgpu_relocate_device_funcs(D3D10DDI_HDEVICE handle,
 
 _Static_assert(offsetof(D3D10DDI_DEVICEFUNCS, pfnRelocateDeviceFuncs) == 0x1b8,
     "x64 D3D10 relocation callback ABI");
+
+static BOOL osvgpu_array_sample_capable(const osvgpu_umd_device *device)
+{
+    const UINT required = OSVGPU_UMD_FEATURE_TILED_ARRAY | OSVGPU_UMD_FEATURE_ARRAY_SAMPLE;
+    return device->adapter && (device->adapter->adapter_info.features & required) == required;
+}
 
 #include "osvgpu_umd_shader.inc"
 #include "osvgpu_umd_pipeline.inc"

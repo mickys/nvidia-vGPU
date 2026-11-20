@@ -114,7 +114,7 @@ static HRESULT APIENTRY resident_staging_mip(HANDLE handle, D3DDDI_MAKERESIDENT 
 {
     assert(handle == (HANDLE)2 && args->hPagingQueue == 4 && args->NumAllocations == 1);
     struct staging_mip_allocation *allocation = staging_mip_allocation(*args->AllocationList);
-    assert(!allocation->resident && (!allocation->resource || allocation->mandatory_primary));
+    assert(!allocation->resident && (array_sampling || !allocation->resource || allocation->mandatory_primary));
     allocation->resident = TRUE;
     return S_OK;
 }

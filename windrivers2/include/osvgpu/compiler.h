@@ -23,6 +23,10 @@
 #define OSVGPU_COMPILE_ZERO_BASED_VERTEX_ID 4u
 /* Compile-only buffer-load opt-in; runtime must validate typed view metadata. */
 #define OSVGPU_COMPILE_BUFFER_LOADS 8u
+/* SM89 Texture2DArray SAMPLE opt-in. Requires BOUND_TEXTURES.
+ * The generated code assumes a layer-rebased 2D-array TIC whose depth and
+ * resource-view mip bounds describe the view. */
+#define OSVGPU_COMPILE_ARRAY_SAMPLE 16u
 #define OSVGPU_COMPILE_INVALID (-1)
 #define OSVGPU_COMPILE_UNSUPPORTED (-2)
 #define OSVGPU_COMPILE_FAILED (-3)
@@ -45,6 +49,8 @@ struct osvgpu_compiled_program {
 typedef int (*osvgpu_compiler_compile_fn)(const struct osvgpu_compile_request *,
     struct osvgpu_compiled_program *, char *, uint32_t);
 typedef void (*osvgpu_compiler_free_fn)(struct osvgpu_compiled_program *);
+typedef int (*osvgpu_compiler_compile_array_fn)(const struct osvgpu_compile_request *,
+    struct osvgpu_compiled_program *, char *, uint32_t, uint32_t array_mask[4]);
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -58,6 +64,10 @@ extern "C" {
  * DLL owns returned code until osvgpu_compiler_free(). Busy outputs are rejected. */
 OSVGPU_COMPILER_API int osvgpu_compiler_compile(const struct osvgpu_compile_request *,
     struct osvgpu_compiled_program *, char *error, uint32_t error_bytes);
+/* Optional ABI 3 entry point for runtime array sampling. The output mask
+ * identifies array SRV slots on success, independently of the buffer mask. */
+OSVGPU_COMPILER_API int osvgpu_compiler_compile_array(const struct osvgpu_compile_request *,
+    struct osvgpu_compiled_program *, char *, uint32_t, uint32_t array_mask[4]);
 OSVGPU_COMPILER_API void osvgpu_compiler_free(struct osvgpu_compiled_program *);
 #ifdef __cplusplus
 }

@@ -12216,6 +12216,17 @@ cases. Logs, build flags, module paths and SHA-256s are in
 - Native Windows API propagation of the rejection HRESULT, OSVGPU hardware
   array copy/readback, and hardware array sampling remain unverified.
 
+The offline SM89 compiler opt-in accepts plain pixel-shader DXBC SAMPLE
+with a float Texture2DArray and fixed texture and sampler slots. It rounds
+the view-relative layer to nearest even before NAK packs the array operand.
+Implicit LOD uses the array TIC's resource-view mip bounds. The compiler
+probe checks the SM89 instruction and slot encoding, rejects offset,
+explicit LOD, Load, comparison, bias and gradient forms, and compares
+ordinary Texture2D code and headers against the parent compiler.
+The compiler-only candidate left this opt-in disconnected from the UMD.
+The negotiated path below supplies slot identity, rebased layer depth, mip
+limits and backing validation.
+
 #### Tiled DEFAULT array upload and readback
 
 The allocation-private ABI keeps its 56-byte size. Version 3 encodes layer
@@ -12229,9 +12240,9 @@ Before pinning pages, the KMD reconstructs the one-GOB mip chain and checks
 pitch, exact page-rounded allocation size and the last layer's last mip span.
 The UMD checks each addressed span for initial upload, update and CPU copy.
 Whole-array copies involving the tiled layout validate all views and acquire
-both synchronized runtime locks before writing. Array SRVs still report
-unsupported and the GPU copy and texture paths require their existing
-single-layer layouts.
+both synchronized runtime locks before writing. The backing-only candidate
+kept array SRVs unsupported. If tiled padding exceeds the 16 MiB cap but
+the linear layout fits, allocation and copy retain the linear path.
 
 The offline qualification queue entry `G02-tiled-array-checked-spans`
 records descriptor rejection, byte-cap and overflow controls, the pinned
@@ -12239,6 +12250,49 @@ NIL vectors, loaded D3D10.0 and D3D10.1 UMD replays, and a WDK miniport
 build. The callback fixture checks byte 74,832 at slice 1, mip 2 and
 verifies cross-slice copy regions through mapped STAGING data. Native
 Windows upload and readback remain unverified.
+
+#### Negotiated DEFAULT Texture2DArray.Sample
+
+The draw path combines compiler opt-in `81ba835`, the corrected backing
+series `b6dd7cc+a9d7a22`, and the C997 and pinned Mesa NIL geometry from
+`G02-ada-array-shader-view`. It admits float pixel-shader implicit SAMPLE
+with fixed t/s slots and a private, single-sample DEFAULT RGBA8 UNORM
+array in the one-GOB tiled profile. The compiler reports array SRV slots
+through an optional ABI 3 export. A draw with array sampling requires that
+every active pixel sampler use an unbiased, unrestricted LOD range and
+representable point or linear filtering and addressing. This stage-wide
+restriction avoids pairing array slots with sampler states whose view-relative
+LOD behavior is outside the packet contract.
+
+The UMD requires both the tiled backing and array sampling feature bits.
+An explicit array tag in the existing sized texture-view record carries
+first/count pairs for layers and mips. An old kernel rejects the tag.
+A tiled-backing-only adapter and a compiler without the optional export
+both preserve array SRV rejection and ordinary Texture2D draws. Array
+resources that fall back to linear backing remain available for upload,
+update and copy/readback.
+
+At draw preparation the UMD checks both ends of the selected view against
+the complete backing. The KMD independently checks resource version, pinned
+byte count, full one-GOB layout, pitch, GPU address alignment and extent,
+view bounds, sampled-target aliasing, stage and sampler fields. The C997 TIC
+rebases the address by first layer times the full layer stride and encodes
+visible depth. It retains level-zero dimensions and backing mip geometry
+with separate first and last mip fields. The shader rounds the layer to
+nearest even before NAK integer packing. The pinned NIL/NAK contract relies
+on the texture unit to clamp the integer layer and implicit LOD to the TIC
+view. Native GPU readback of this behavior is pending.
+
+The offline queue entry `G02-array-sample-end-to-end` records loaded
+D3D10.0 and D3D10.1 runs with the matched compiler and with legacy kernel
+capabilities or compiler exports. It separates CPU reference pixels,
+SM89 instruction checks, and encoded draw and TIC checks. The fixtures
+cover first and last slice/mip, a rebased multi-layer mip range, malformed
+views and backing, biased sampler rejection, ordinary 2D, and array
+copy/readback on both backing layouts. No native GPU sample, guest
+deployment, or public API capability expansion was qualified. Load,
+comparison sampling, offsets, explicit LOD/bias/gradients, and other array
+resource or sampler profiles remain outside admission.
 
 ### GPFIFO encoder primitive
 

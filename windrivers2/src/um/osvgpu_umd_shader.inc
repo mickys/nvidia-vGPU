@@ -10,6 +10,7 @@ struct osvgpu_umd_shader {
     UINT dwords;
     HRESULT native_status;
     struct osvgpu_compiled_program program;
+    uint32_t array_mask[4];
     osvgpu_umd_resource program_resource;
 #if OSVGPU_INTERNAL_GEOMETRY_DRAW
     BOOL driver_owned_program;
@@ -63,6 +64,8 @@ static HRESULT osvgpu_load_compiler(osvgpu_umd_device *device)
         device->compile_native = NULL; device->free_native = NULL;
         status = HRESULT_FROM_WIN32(ERROR_PROC_NOT_FOUND); goto done;
     }
+    proc = GetProcAddress(device->compiler_module, "osvgpu_compiler_compile_array");
+    memcpy(&device->compile_array, &proc, sizeof(device->compile_array));
     status = S_OK;
 done:
     HeapFree(GetProcessHeap(), 0, path);
@@ -274,7 +277,14 @@ static void osvgpu_compile_owned_shader(osvgpu_umd_shader *shader)
     }
     shader->program.size = sizeof(shader->program);
     shader->program.abi = OSVGPU_COMPILER_ABI;
-    result = device->compile_native(&request, &shader->program, error, sizeof(error));
+    if (shader->stage == OSVGPU_SHADER_PIXEL && osvgpu_array_sample_capable(device) &&
+        device->compile_array) {
+        request.flags |= OSVGPU_COMPILE_ARRAY_SAMPLE;
+        result = device->compile_array(&request, &shader->program, error, sizeof(error),
+            shader->array_mask);
+    } else {
+        result = device->compile_native(&request, &shader->program, error, sizeof(error));
+    }
     /* Packet masks cover fourteen CBs,128SRVs and16samplers per stage. */
     if (result == 0 && ((shader->program.cb_mask & ~0x3fffu) ||
         (shader->program.sampler_mask & ~0xffffu))) {
@@ -282,8 +292,10 @@ static void osvgpu_compile_owned_shader(osvgpu_umd_shader *shader)
         result = OSVGPU_COMPILE_UNSUPPORTED;
     }
     if(result==0){
-        for(UINT i=0;i<4;i++)if(shader->program.buffer_mask[i]&~shader->program.srv_mask[i]){
-            /* Every typed buffer usage must also name an SRV slot. */
+        for(UINT i=0;i<4;i++)if(
+            ((shader->program.buffer_mask[i] | shader->array_mask[i]) & ~shader->program.srv_mask[i]) ||
+            (shader->program.buffer_mask[i] & shader->array_mask[i])){
+            /* Each typed slot must be an SRV of exactly one dimension. */
             device->free_native(&shader->program);
             result=OSVGPU_COMPILE_UNSUPPORTED;break;
         }
