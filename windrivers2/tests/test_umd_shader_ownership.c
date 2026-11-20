@@ -1,12 +1,8 @@
-/* CPU-only replay of archived DXBC and native images through the public UMD. */
+/* CPU-only replay of archived DXBC and native images through the UMD callbacks. */
 #include "../src/um/osvgpu_umd_stub.c"
 #include <assert.h>
 #include <stdio.h>
 #include <stdlib.h>
-
-#if OSVGPU_INTERNAL_GEOMETRY_DRAW
-#error This test requires the public geometry gate
-#endif
 
 struct archive {
     UINT tokens[1024], dwords;
@@ -21,13 +17,17 @@ static struct {
     const BYTE *backing;
     D3DKMT_HANDLE handle;
     BOOL resident;
-} uploads[3];
+    UINT stage;
+    BOOL callback_owned;
+} uploads[8];
+static D3DKMT_HANDLE bound_uploads[ARRAYSIZE(images)];
 
 static UINT stage, allocates, evicts, deallocates, frees, errors, waits;
 static HRESULT last_error;
 static BOOL fail_wait, fail_allocate, fail_compile;
 static void *uncertain_backing;
 static const void *last_deallocated_backing;
+static const struct osvgpu_compiled_program *last_freed_program;
 static osvgpu_compiler_compile_fn real_compile;
 static osvgpu_compiler_free_fn real_free;
 
@@ -61,6 +61,7 @@ static void free_image(struct osvgpu_compiled_program *program)
     const struct archive *image = &images[program->stage];
     assert(program->code && program->code_bytes == image->code_bytes);
     assert(!memcmp(program->code, image->code, image->code_bytes));
+    last_freed_program = program;
     real_free(program);
     assert(!program->code);
     ++frees;
@@ -73,32 +74,55 @@ static HRESULT APIENTRY allocate_image(HANDLE device, D3DDDICB_ALLOCATE *args)
     const osvgpu_umd_resource_desc *desc = info->pPrivateDriverData;
     const BYTE *backing = info->pSystemMem;
     const struct archive *image = &images[stage];
-    MEMORY_BASIC_INFORMATION region;
-    assert(info->PrivateDriverDataSize == sizeof(*desc));
-    assert(desc->magic == OSVGPU_UMD_RESOURCE_MAGIC && desc->flags == OSVGPU_UMD_RESOURCE_BUFFER);
-    assert(desc->user_address == (UINT64)(ULONG_PTR)backing);
-    assert(desc->height == 1 && desc->width == 128 + image->code_bytes);
-    assert(desc->pitch == desc->width && desc->allocation_bytes == 4096);
-    assert(VirtualQuery(backing, &region, sizeof(region)) && region.Protect == PAGE_READWRITE);
-    assert(!memcmp(backing, image->sph, 128));
-    assert(!memcmp(backing + 128, image->code, image->code_bytes));
-    for (UINT i = desc->width; i < desc->allocation_bytes; ++i) assert(backing[i] == 0);
+    BOOL callback_owned = FALSE;
+#if OSVGPU_INTERNAL_GEOMETRY_DRAW
+    if (!backing) {
+        const struct osvgpu_qualify_program_upload *upload = info->pPrivateDriverData;
+        assert(info->PrivateDriverDataSize == offsetof(struct osvgpu_qualify_program_upload, image) +
+            sizeof(image->sph) + image->code_bytes);
+        assert(upload->magic == OSVGPU_QUALIFY_PROGRAM_MAGIC && upload->stage == stage);
+        assert(upload->gprs == 24 && upload->image_bytes == sizeof(image->sph) + image->code_bytes);
+        assert(!fail_allocate);
+        void *copy = VirtualAlloc(NULL, sizeof(upload->image), MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+        assert(copy);
+        memcpy(copy, upload->image, upload->image_bytes);
+        backing = copy;
+        callback_owned = TRUE;
+    } else
+#endif
+    {
+        MEMORY_BASIC_INFORMATION region;
+        assert(info->PrivateDriverDataSize == sizeof(*desc));
+        assert(desc->magic == OSVGPU_UMD_RESOURCE_MAGIC && desc->flags == OSVGPU_UMD_RESOURCE_BUFFER);
+        assert(desc->user_address == (UINT64)(ULONG_PTR)backing);
+        assert(desc->height == 1 && desc->width == 128 + image->code_bytes);
+        assert(desc->pitch == desc->width && desc->allocation_bytes == 4096);
+        assert(VirtualQuery(backing, &region, sizeof(region)) && region.Protect == PAGE_READWRITE);
+        for (UINT i = desc->width; i < desc->allocation_bytes; ++i) assert(backing[i] == 0);
+    }
+    assert(!memcmp(backing, image->sph, sizeof(image->sph)));
+    assert(!memcmp(backing + sizeof(image->sph), image->code, image->code_bytes));
     ++allocates;
     if (fail_allocate) {
         uncertain_backing = (void *)backing;
         return E_OUTOFMEMORY;
     }
-    assert(!uploads[stage].handle);
-    uploads[stage].backing = backing;
-    uploads[stage].handle = info->hAllocation = 100 + stage;
+    UINT slot = allocates - 1;
+    assert(slot < ARRAYSIZE(uploads) && !uploads[slot].handle);
+    uploads[slot].backing = backing;
+    uploads[slot].stage = stage;
+    uploads[slot].callback_owned = callback_owned;
+    uploads[slot].handle = info->hAllocation = 100 + slot;
     return S_OK;
 }
 
 static HRESULT APIENTRY resident_image(HANDLE device, D3DDDI_MAKERESIDENT *args)
 {
     assert(device && args->NumAllocations == 1 && args->hPagingQueue == 2);
-    assert(uploads[stage].handle == *args->AllocationList && !uploads[stage].resident);
-    uploads[stage].resident = TRUE;
+    UINT slot = *args->AllocationList - 100;
+    assert(slot < ARRAYSIZE(uploads) && uploads[slot].handle == *args->AllocationList);
+    assert(!uploads[slot].resident);
+    uploads[slot].resident = TRUE;
     if (!fail_wait) return S_OK;
     args->PagingFenceValue = 5;
     return E_PENDING;
@@ -127,8 +151,12 @@ static HRESULT APIENTRY deallocate_image(HANDLE device, const D3DDDICB_DEALLOCAT
     assert(device && !args->hResource && args->NumAllocations == 1);
     UINT slot = *args->HandleList - 100;
     assert(slot < ARRAYSIZE(uploads) && uploads[slot].handle && !uploads[slot].resident);
-    assert(!memcmp(uploads[slot].backing, images[slot].sph, 128));
+    const struct archive *image = &images[uploads[slot].stage];
+    assert(!memcmp(uploads[slot].backing, image->sph, sizeof(image->sph)));
+    assert(!memcmp(uploads[slot].backing + sizeof(image->sph), image->code, image->code_bytes));
     last_deallocated_backing = uploads[slot].backing;
+    if (uploads[slot].callback_owned)
+        assert(VirtualFree((void *)uploads[slot].backing, 0, MEM_RELEASE));
     memset(&uploads[slot], 0, sizeof(uploads[slot]));
     ++deallocates;
     return S_OK;
@@ -214,7 +242,7 @@ static D3D10DDI_HSHADER create_image(D3D10DDI_DEVICEFUNCS *funcs, D3D10DDI_HDEVI
     return shader;
 }
 
-static struct osvgpu_wddm_draw command;
+static struct osvgpu_wddm_geometry_draw packet;
 static D3DDDI_ALLOCATIONLIST refs[8];
 static D3DDDI_PATCHLOCATIONLIST patch;
 static UINT64 fence;
@@ -223,8 +251,8 @@ static UINT renders;
 static HRESULT APIENTRY create_context(HANDLE device, D3DDDICB_CREATECONTEXT *args)
 {
     args->hContext = device;
-    args->pCommandBuffer = &command;
-    args->CommandBufferSize = sizeof(command);
+    args->pCommandBuffer = &packet;
+    args->CommandBufferSize = sizeof(packet);
     args->pAllocationList = refs;
     args->AllocationListSize = ARRAYSIZE(refs);
     args->pPatchLocationList = &patch;
@@ -250,18 +278,32 @@ static HRESULT APIENTRY create_queue(HANDLE device, D3DDDICB_CREATEPAGINGQUEUE *
 static HRESULT APIENTRY destroy_queue(HANDLE device, const D3DDDI_DESTROYPAGINGQUEUE *args)
 {
     assert(device && args->hPagingQueue == 2);
-    assert(deallocates == 4 && frees == 5);
+    assert(deallocates + 1 == allocates && frees == allocates && evicts == deallocates);
     return S_OK;
 }
 
 static HRESULT APIENTRY render(HANDLE device, D3DDDICB_RENDER *args)
 {
-    assert(device && args->CommandLength == sizeof(command));
-    assert(command.operation == OSVGPU_WDDM_COMMAND_DRAW && args->NumAllocations == 4);
-    assert(refs[command.vs].hAllocation == uploads[OSVGPU_SHADER_VERTEX].handle);
-    assert(refs[command.ps].hAllocation == uploads[OSVGPU_SHADER_PIXEL].handle);
-    assert(command.vs_bytes == images[OSVGPU_SHADER_VERTEX].code_bytes);
-    assert(command.ps_bytes == images[OSVGPU_SHADER_PIXEL].code_bytes);
+    const struct osvgpu_wddm_draw *command = &packet.draw;
+    assert(device);
+#if OSVGPU_INTERNAL_GEOMETRY_DRAW
+    if (bound_uploads[OSVGPU_SHADER_GEOMETRY]) {
+        assert(args->CommandLength == sizeof(packet) && args->NumAllocations == 5);
+        assert(command->operation == OSVGPU_WDDM_COMMAND_GEOMETRY_DRAW);
+        assert(packet.gs < args->NumAllocations);
+        assert(refs[packet.gs].hAllocation == bound_uploads[OSVGPU_SHADER_GEOMETRY]);
+        assert(packet.gs_bytes == images[OSVGPU_SHADER_GEOMETRY].code_bytes && packet.gs_gprs == 24);
+    } else
+#endif
+    {
+        assert(args->CommandLength == sizeof(*command) && args->NumAllocations == 4);
+        assert(command->operation == OSVGPU_WDDM_COMMAND_DRAW);
+    }
+    assert(command->vs < args->NumAllocations && command->ps < args->NumAllocations);
+    assert(refs[command->vs].hAllocation == bound_uploads[OSVGPU_SHADER_VERTEX]);
+    assert(refs[command->ps].hAllocation == bound_uploads[OSVGPU_SHADER_PIXEL]);
+    assert(command->vs_bytes == images[OSVGPU_SHADER_VERTEX].code_bytes);
+    assert(command->ps_bytes == images[OSVGPU_SHADER_PIXEL].code_bytes);
     ++renders;
     return S_OK;
 }
@@ -278,6 +320,82 @@ static void check_released(const void *backing)
 {
     MEMORY_BASIC_INFORMATION region;
     assert(VirtualQuery(backing, &region, sizeof(region)) && region.State == MEM_FREE);
+}
+
+static void check_live_image(const osvgpu_umd_shader *shader)
+{
+    D3DKMT_HANDLE allocation = shader->program_resource.allocation;
+    UINT slot = allocation - 100;
+    assert(slot < ARRAYSIZE(uploads) && uploads[slot].handle == allocation);
+    assert(uploads[slot].resident && uploads[slot].stage == shader->stage);
+    const struct archive *image = &images[shader->stage];
+    const BYTE *backing = uploads[slot].backing;
+    assert(!memcmp(backing, image->sph, sizeof(image->sph)));
+    assert(!memcmp(backing + sizeof(image->sph), image->code, image->code_bytes));
+    check_private(shader);
+}
+
+static BOOL contains_shader(const osvgpu_umd_device *device, const osvgpu_umd_shader *shader)
+{
+    for (const osvgpu_umd_shader *entry = device->shader_list; entry; entry = entry->next)
+        if (entry == shader) return TRUE;
+    return FALSE;
+}
+
+static D3D10DDI_HSHADER replace_bound_shader(D3D10DDI_DEVICEFUNCS *funcs,
+    D3D10DDI_HDEVICE handle, UINT shader_stage, D3D10DDI_HSHADER old)
+{
+    osvgpu_umd_device *device = handle.pDrvPrivate;
+    osvgpu_umd_shader *original = old.pDrvPrivate;
+    D3DKMT_HANDLE original_allocation = original->program_resource.allocation;
+    const void *original_backing = uploads[original_allocation - 100].backing;
+    UINT old_frees = frees, old_evicts = evicts, old_deallocates = deallocates;
+    UINT old_errors = errors, old_renders = renders, old_allocates = allocates;
+    assert(device->shaders[shader_stage] == original);
+
+    D3D10DDI_HSHADER replacement = create_image(funcs, handle, shader_stage, S_OK);
+    osvgpu_umd_shader *next = replacement.pDrvPrivate;
+    D3DKMT_HANDLE next_allocation = next->program_resource.allocation;
+    assert(next != original && next->program.code != original->program.code);
+    assert(next_allocation != original_allocation && allocates == old_allocates + 1);
+    check_live_image(next);
+    const void *next_backing = uploads[next_allocation - 100].backing;
+    assert(next_backing != original_backing);
+    assert(device->shaders[shader_stage] == original);
+    funcs->pfnDraw(handle, 3, 0);
+    assert(renders == old_renders + 1 && errors == old_errors);
+
+    PFND3D10DDI_SETSHADER bind[] = {
+        funcs->pfnPsSetShader, funcs->pfnVsSetShader, funcs->pfnGsSetShader,
+    };
+    bind[shader_stage](handle, replacement);
+    bound_uploads[shader_stage] = next_allocation;
+    assert(device->shaders[shader_stage] == next);
+    assert(contains_shader(device, original) && contains_shader(device, next));
+    assert(frees == old_frees && evicts == old_evicts && deallocates == old_deallocates);
+    check_live_image(original);
+    check_live_image(next);
+    funcs->pfnDraw(handle, 3, 0);
+    assert(renders == old_renders + 2 && errors == old_errors);
+
+    funcs->pfnDestroyShader(handle, old);
+    assert(!original->magic && !contains_shader(device, original));
+    assert(device->shaders[shader_stage] == next && contains_shader(device, next));
+    assert(frees == old_frees + 1 && evicts == old_evicts + 1 && deallocates == old_deallocates + 1);
+    assert(last_deallocated_backing == original_backing);
+    assert(last_freed_program == &original->program);
+    check_released(original_backing);
+    free(old.pDrvPrivate);
+    check_live_image(next);
+    funcs->pfnDraw(handle, 3, 0);
+    assert(renders == old_renders + 3 && errors == old_errors);
+    return replacement;
+}
+
+static const void *shader_backing(D3D10DDI_HSHADER handle)
+{
+    const osvgpu_umd_shader *shader = handle.pDrvPrivate;
+    return uploads[shader->program_resource.allocation - 100].backing;
 }
 
 int main(int argc, char **argv)
@@ -324,11 +442,16 @@ int main(int argc, char **argv)
     assert(uncertain_backing && !memcmp(uncertain_backing, images[OSVGPU_SHADER_VERTEX].sph, 128));
     assert(VirtualFree(uncertain_backing, 0, MEM_RELEASE));
     fail_allocate = FALSE;
+#if OSVGPU_INTERNAL_GEOMETRY_DRAW
+    device.qualify_geometry_draw = TRUE;
+#endif
 
     D3D10DDI_HSHADER vs = create_image(&funcs, handle, OSVGPU_SHADER_VERTEX, S_OK);
     D3D10DDI_HSHADER ps = create_image(&funcs, handle, OSVGPU_SHADER_PIXEL, S_OK);
     funcs.pfnVsSetShader(handle, vs);
     funcs.pfnPsSetShader(handle, ps);
+    bound_uploads[OSVGPU_SHADER_VERTEX] = ((osvgpu_umd_shader *)vs.pDrvPrivate)->program_resource.allocation;
+    bound_uploads[OSVGPU_SHADER_PIXEL] = ((osvgpu_umd_shader *)ps.pDrvPrivate)->program_resource.allocation;
     osvgpu_umd_shader *previous = device.shader_list;
     fail_wait = TRUE;
     create_image(&funcs, handle, OSVGPU_SHADER_GEOMETRY, D3DDDIERR_DEVICEREMOVED);
@@ -358,6 +481,9 @@ int main(int argc, char **argv)
 
     funcs.pfnDraw(handle, 3, 0);
     assert(renders == 1 && errors == 3);
+#if OSVGPU_INTERNAL_GEOMETRY_DRAW
+    device.qualify_geometry_draw = FALSE;
+#endif
     funcs.pfnGsSetShader(handle, gs);
     assert(device.shaders[OSVGPU_SHADER_GEOMETRY] == gs.pDrvPrivate);
     funcs.pfnDraw(handle, 3, 0);
@@ -367,11 +493,23 @@ int main(int argc, char **argv)
     check_private(gs.pDrvPrivate);
     funcs.pfnDraw(handle, 3, 0);
     assert(renders == 2 && errors == 4);
+#if OSVGPU_INTERNAL_GEOMETRY_DRAW
+    device.qualify_geometry_draw = TRUE;
     funcs.pfnGsSetShader(handle, gs);
+    bound_uploads[OSVGPU_SHADER_GEOMETRY] = ((osvgpu_umd_shader *)gs.pDrvPrivate)->program_resource.allocation;
+    gs = replace_bound_shader(&funcs, handle, OSVGPU_SHADER_GEOMETRY, gs);
+    device.qualify_geometry_draw = FALSE;
+    funcs.pfnDraw(handle, 3, 0);
+    assert(renders == 5 && errors == 5 && last_error == D3DDDIERR_DEVICEREMOVED);
+#else
+    vs = replace_bound_shader(&funcs, handle, OSVGPU_SHADER_VERTEX, vs);
+    ps = replace_bound_shader(&funcs, handle, OSVGPU_SHADER_PIXEL, ps);
+    funcs.pfnGsSetShader(handle, gs);
+#endif
 
-    const void *gs_backing = uploads[OSVGPU_SHADER_GEOMETRY].backing;
-    const void *vs_backing = uploads[OSVGPU_SHADER_VERTEX].backing;
-    const void *ps_backing = uploads[OSVGPU_SHADER_PIXEL].backing;
+    const void *gs_backing = shader_backing(gs);
+    const void *vs_backing = shader_backing(vs);
+    const void *ps_backing = shader_backing(ps);
     funcs.pfnDestroyShader(handle, gs);
     funcs.pfnDestroyShader(handle, gs);
     assert(!device.shaders[OSVGPU_SHADER_GEOMETRY] && !((osvgpu_umd_shader *)gs.pDrvPrivate)->magic);
@@ -385,15 +523,21 @@ int main(int argc, char **argv)
     /* Device destruction also handles shaders whose runtime storage is live. */
     funcs.pfnDestroyDevice(handle);
     assert(!device.shader_list && !device.compiler_module);
-    for (UINT i = 0; i < ARRAYSIZE(uploads); ++i) {
-        assert(!device.shaders[i] && !uploads[i].handle && !uploads[i].resident);
-    }
+    for (UINT i = 0; i < ARRAYSIZE(device.shaders); ++i) assert(!device.shaders[i]);
+    for (UINT i = 0; i < ARRAYSIZE(uploads); ++i)
+        assert(!uploads[i].handle && !uploads[i].resident && !uploads[i].backing);
     assert(!((osvgpu_umd_shader *)vs.pDrvPrivate)->magic && !((osvgpu_umd_shader *)ps.pDrvPrivate)->magic);
-    assert(allocates == 5 && evicts == 4 && deallocates == 4 && frees == 5);
+    const UINT replacements = OSVGPU_INTERNAL_GEOMETRY_DRAW ? 1 : 2;
+    assert(allocates == 5 + replacements && evicts == 4 + replacements);
+    assert(deallocates == evicts && frees == allocates);
     check_released(vs_backing);
     check_released(ps_backing);
     free(vs.pDrvPrivate);
     free(ps.pDrvPrivate);
-    puts("PASS: archived VS/GS/PS private ownership, failures, public geometry gate and cleanup");
+#if OSVGPU_INTERNAL_GEOMETRY_DRAW
+    puts("PASS: gated GS replacement, draw references, gate rejection and cleanup");
+#else
+    puts("PASS: public VS/PS replacement, draw references, GS rejection and cleanup");
+#endif
     return 0;
 }
