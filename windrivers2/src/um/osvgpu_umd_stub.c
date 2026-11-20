@@ -277,6 +277,7 @@ struct osvgpu_umd_resource {
     UINT map_flags;
     UINT misc_flags;
     UINT format;
+    BOOL texture_1d;
     BOOL presentable;
     BOOL auto_mips;
     BOOL allocated;
@@ -1533,6 +1534,7 @@ static BOOL osvgpu_translate_srv_10_1(const D3D10_1DDIARG_CREATESHADERRESOURCEVI
     dst->ResourceDimension = src->ResourceDimension;
     switch (src->ResourceDimension) {
     case D3D10DDIRESOURCE_BUFFER: dst->Buffer = src->Buffer; return TRUE;
+    case D3D10DDIRESOURCE_TEXTURE1D: dst->Tex1D = src->Tex1D; return TRUE;
     case D3D10DDIRESOURCE_TEXTURE2D: dst->Tex2D = src->Tex2D; return TRUE;
     case D3D10DDIRESOURCE_TEXTURECUBE:
         if (src->TexCube.First2DArrayFace || src->TexCube.NumCubes != 1)
@@ -2166,7 +2168,10 @@ static SIZE_T APIENTRY osvgpu_calc_private_resource_size(
         args->MapFlags || args->MiscFlags || args->pPrimaryDesc || !args->pInitialDataUP ||
         args->ArraySize != 6 || args->SampleDesc.Count != 1 || args->SampleDesc.Quality))
         return (SIZE_T)-1;
-    if (!cube && args->ResourceDimension != D3D10DDIRESOURCE_TEXTURE2D) {
+    const BOOL texture_1d = args->ResourceDimension == D3D10DDIRESOURCE_TEXTURE1D;
+    if ((texture_1d && (args->Format != DXGI_FORMAT_R32G32B32A32_FLOAT ||
+                        args->SampleDesc.Count != 1)) ||
+        (!cube && !texture_1d && args->ResourceDimension != D3D10DDIRESOURCE_TEXTURE2D)) {
 #if OSVGPU_DDI_TRACE
         osvgpu_trace_ddi("ResourceCalc rejected dimension\r\n",
                          sizeof("ResourceCalc rejected dimension\r\n") - 1);
@@ -2255,7 +2260,7 @@ static SIZE_T APIENTRY osvgpu_calc_private_resource_size(
             args->MapFlags || args->MiscFlags || args->pPrimaryDesc ||
             args->SampleDesc.Count != 1 || args->SampleDesc.Quality ||
             args->MipLevels != 1 || args->ArraySize != 1 || !mip || mip->TexelDepth != 1 ||
-            !initial || !initial->pSysMem ||
+            (texture_1d && mip->TexelHeight != 1) || !initial || !initial->pSysMem ||
             osvgpu_rgba32_float_pitch_layout(mip->TexelWidth, mip->TexelHeight, &pitch, &bytes))
             return (SIZE_T)-1;
         const UINT row_bytes = mip->TexelWidth * OSVGPU_RGBA32_FLOAT_TEXEL_BYTES;
@@ -2505,6 +2510,7 @@ static void APIENTRY osvgpu_create_resource(
     resource->desc.width = args->pMipInfoList[0].TexelWidth;
     resource->desc.height = args->pMipInfoList[0].TexelHeight;
     resource->format = args->Format;
+    resource->texture_1d = args->ResourceDimension == D3D10DDIRESOURCE_TEXTURE1D;
     resource->presentable = args->pPrimaryDesc != NULL ||
         (args->BindFlags & D3D10_DDI_BIND_PRESENT) != 0;
     resource->desc.format = osvgpu_rgba8_storage_format(args->Format);

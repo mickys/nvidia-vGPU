@@ -36,7 +36,8 @@ static HRESULT osvgpu_draw_textures(osvgpu_umd_device *device,
             *active=TRUE;
             osvgpu_umd_srv *v=device->shader_resources[stage][slot];
             osvgpu_umd_resource *r=v?v->resource:NULL;
-            if(!v || v->device!=device || !r || !r->allocated || r->device!=device)
+            /* Current TIC encoders have no Texture1D sampling contract. */
+            if(!v || v->device!=device || !r || !r->allocated || r->device!=device || r->texture_1d)
                 return DXGI_ERROR_UNSUPPORTED;
             const BOOL tiled_bc1 = (r->desc.flags & OSVGPU_UMD_RESOURCE_TILED_BC1_SRGB) != 0;
             const BOOL bc1 = tiled_bc1 || (r->desc.flags & OSVGPU_UMD_RESOURCE_LINEAR_BC1_SRGB);

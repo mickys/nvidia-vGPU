@@ -60,7 +60,15 @@ static BOOL osvgpu_copy_view_make(const osvgpu_umd_resource *r,UINT sub,
         return TRUE;
     }
     if(sub)return FALSE;
-    if(r->desc.flags==OSVGPU_UMD_RESOURCE_BUFFER) {
+    if (r->texture_1d) {
+        UINT pitch, bytes;
+        if (r->desc.flags || r->desc.format != OSVGPU_DXGI_FORMAT_RGBA32_FLOAT ||
+            r->desc.height != 1 ||
+            osvgpu_rgba32_float_pitch_layout(r->desc.width, 1, &pitch, &bytes) ||
+            r->desc.pitch != pitch || r->desc.allocation_bytes != bytes)
+            return FALSE;
+        v->bpp = OSVGPU_RGBA32_FLOAT_TEXEL_BYTES;
+    } else if(r->desc.flags==OSVGPU_UMD_RESOURCE_BUFFER) {
         if(r->desc.height!=1 || r->desc.format)return FALSE;
         v->bpp=1;
     } else {

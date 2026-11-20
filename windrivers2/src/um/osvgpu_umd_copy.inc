@@ -83,6 +83,7 @@ static HRESULT osvgpu_copy_now(osvgpu_umd_device *device,
      * order. Typed UNORM and sRGB share it within each RGBA8 or BGRA8 family. */
     if (!device || !src || !dst || src->device != device || dst->device != device ||
         !src->allocated || !dst->allocated || src->mapped || dst->mapped ||
+        src->texture_1d != dst->texture_1d ||
         ((src->desc.flags | dst->desc.flags) &
          (OSVGPU_UMD_RESOURCE_RGBA8_4X | OSVGPU_UMD_RESOURCE_D24S8_4X)) ||
         z ||

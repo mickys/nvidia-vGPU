@@ -315,6 +315,12 @@ static SIZE_T osvgpu_calc_srv_impl(D3D10DDI_HDEVICE h,
     osvgpu_umd_resource *r=osvgpu_resource_from_handle(a->hDrvResource);
     if(!r || r->device!=d || !r->allocated ||
        !(r->bind_flags&D3D10_DDI_BIND_SHADER_RESOURCE))return (SIZE_T)-1;
+    if (r->texture_1d)
+        return a->ResourceDimension == D3D10DDIRESOURCE_TEXTURE1D &&
+            osvgpu_color_view_compatible(r, a->Format, FALSE) &&
+            !a->Tex1D.MostDetailedMip && a->Tex1D.MipLevels == 1 &&
+            !a->Tex1D.FirstArraySlice && a->Tex1D.ArraySize == 1 ?
+            sizeof(osvgpu_umd_srv) : (SIZE_T)-1;
     if (r->desc.flags & (OSVGPU_UMD_RESOURCE_LINEAR_BC1_SRGB | OSVGPU_UMD_RESOURCE_TILED_BC1_SRGB))
         return a->ResourceDimension == D3D10DDIRESOURCE_TEXTURE2D &&
             osvgpu_bc1_srgb_srv_supported(r, a->Format, a->Tex2D.MostDetailedMip,
@@ -430,6 +436,11 @@ static void APIENTRY osvgpu_create_srv(D3D10DDI_HDEVICE h,
     v->dimension = a->ResourceDimension;
     if(a->ResourceDimension==D3D10DDIRESOURCE_BUFFER){
         v->first_element=a->Buffer.FirstElement;v->element_count=a->Buffer.NumElements;
+    } else if (a->ResourceDimension == D3D10DDIRESOURCE_TEXTURE1D) {
+        v->first_mip = a->Tex1D.MostDetailedMip;
+        v->mip_count = a->Tex1D.MipLevels;
+        v->first_layer = a->Tex1D.FirstArraySlice;
+        v->layer_count = a->Tex1D.ArraySize;
     } else if (a->ResourceDimension == D3D10DDIRESOURCE_TEXTURECUBE) {
         v->first_mip = a->TexCube.MostDetailedMip;
         v->mip_count = a->TexCube.MipLevels;
