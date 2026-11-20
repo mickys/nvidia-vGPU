@@ -1,5 +1,4 @@
-/* Shader object lifetime, stage state and eager native-code cache. Valid IR
- * remains owned when compilation fails; Draw must require a compiled program.
+/* Shader object lifetime, stage state and eager native-code cache.
  * Compilation by itself is not evidence of GPU shader execution. */
 #define OSVGPU_SHADER_HANDLE_MAGIC 0x5347564fu
 #define OSVGPU_SHADER_MAX_SIGNATURES 128u
@@ -28,16 +27,18 @@ static HRESULT osvgpu_load_compiler(osvgpu_umd_device *device)
     DWORD length, directory = 0;
     HRESULT status = E_FAIL;
     if (device->compiler_attempted) return device->compiler_status;
-    device->compiler_attempted = TRUE;
     path = HeapAlloc(GetProcessHeap(), 0, capacity * sizeof(WCHAR));
-    if (path == NULL) { device->compiler_status = E_OUTOFMEMORY; return E_OUTOFMEMORY; }
+    if (path == NULL) return E_OUTOFMEMORY;
     if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
             GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
             (LPCWSTR)(ULONG_PTR)&osvgpu_load_compiler, &owner)) {
         status = HRESULT_FROM_WIN32(GetLastError()); goto done;
     }
     length = GetModuleFileNameW(owner, path, capacity);
-    if (!length || length >= capacity) {
+    if (!length) {
+        status = HRESULT_FROM_WIN32(GetLastError()); goto done;
+    }
+    if (length >= capacity) {
         status = HRESULT_FROM_WIN32(ERROR_INSUFFICIENT_BUFFER); goto done;
     }
     for (DWORD i = 0; i < length; ++i) if (path[i] == L'\\') directory = i + 1;
@@ -62,7 +63,12 @@ static HRESULT osvgpu_load_compiler(osvgpu_umd_device *device)
     status = S_OK;
 done:
     HeapFree(GetProcessHeap(), 0, path);
+    if (status == HRESULT_FROM_WIN32(ERROR_NOT_ENOUGH_MEMORY))
+        status = E_OUTOFMEMORY;
+    /* Retry memory exhaustion. Cache successful loads and durable package
+     * failures on this device only. */
     device->compiler_status = status;
+    device->compiler_attempted = status != E_OUTOFMEMORY;
 #if OSVGPU_DDI_TRACE
     osvgpu_trace_status("Load shader compiler", status);
 #endif
@@ -138,24 +144,24 @@ static HRESULT osvgpu_upload_shader(osvgpu_umd_shader *shader)
 
 }
 
-static void osvgpu_release_internal_buffer(osvgpu_umd_resource *resource)
+static HRESULT osvgpu_release_internal_buffer(osvgpu_umd_resource *resource)
 {
     osvgpu_umd_device *device = resource->device;
-    HRESULT status;
+    HRESULT cleanup = S_OK;
     if (resource->resident) {
         D3DDDICB_EVICT evict;
         memset(&evict, 0, sizeof(evict));
         evict.NumAllocations = 1; evict.AllocationList = &resource->allocation;
-        status = device->callbacks->pfnEvictCb(device->runtime_device.handle, &evict);
-        if (FAILED(status)) device->last_error = status;
+        cleanup = device->callbacks->pfnEvictCb(device->runtime_device.handle, &evict);
     }
     if (resource->allocated) {
         D3DDDICB_DEALLOCATE deallocate;
         memset(&deallocate, 0, sizeof(deallocate));
         deallocate.NumAllocations = 1; deallocate.HandleList = &resource->allocation;
-        status = device->callbacks->pfnDeallocateCb(device->runtime_device.handle, &deallocate);
+        HRESULT status = device->callbacks->pfnDeallocateCb(
+            device->runtime_device.handle, &deallocate);
         if (FAILED(status)) {
-            device->last_error = status;
+            if (cleanup != D3DDDIERR_DEVICEREMOVED) cleanup = status;
             /* The device still owns the allocation. Keep its backing VAD
              * alive until device/process cleanup rather than freeing it. */
             resource->pixels = NULL;
@@ -163,10 +169,12 @@ static void osvgpu_release_internal_buffer(osvgpu_umd_resource *resource)
     }
     if (resource->pixels) VirtualFree(resource->pixels, 0, MEM_RELEASE);
     memset(resource, 0, sizeof(*resource));
+    if (FAILED(cleanup)) device->last_error = cleanup;
+    return cleanup;
 }
 
-static void osvgpu_release_shader_allocation(osvgpu_umd_shader *shader)
-{ osvgpu_release_internal_buffer(&shader->program_resource); }
+static HRESULT osvgpu_release_shader_allocation(osvgpu_umd_shader *shader)
+{ return osvgpu_release_internal_buffer(&shader->program_resource); }
 
 static HRESULT osvgpu_get_zero_cbuf(osvgpu_umd_device *device,osvgpu_umd_resource **out)
 {
@@ -314,7 +322,8 @@ static SIZE_T APIENTRY osvgpu_calc_shader_size(D3D10DDI_HDEVICE handle,
         (inputs + outputs) * sizeof(D3D10DDIARG_SIGNATURE_ENTRY);
 }
 
-static void osvgpu_shader_error_at(osvgpu_umd_device *device,const char *file,UINT line)
+static void osvgpu_shader_error_at(osvgpu_umd_device *device, HRESULT status,
+    const char *file, UINT line)
 {
 #if OSVGPU_DDI_TRACE
     osvgpu_trace_status(file,line);
@@ -322,12 +331,13 @@ static void osvgpu_shader_error_at(osvgpu_umd_device *device,const char *file,UI
     (void)file;(void)line;
 #endif
     if (device == NULL) return;
-    device->last_error = D3DDDIERR_DEVICEREMOVED;
+    device->last_error = status;
     if (device->core_callbacks != NULL && device->core_callbacks->pfnSetErrorCb != NULL)
         device->core_callbacks->pfnSetErrorCb(device->runtime_core, device->last_error);
 }
 
-#define osvgpu_shader_error(device) osvgpu_shader_error_at((device),__FILE__,__LINE__)
+#define osvgpu_shader_error(device) \
+    osvgpu_shader_error_at((device), D3DDDIERR_DEVICEREMOVED, __FILE__, __LINE__)
 
 static void osvgpu_create_shader(D3D10DDI_HDEVICE handle, CONST UINT *code,
     D3D10DDI_HSHADER shader_handle, D3D10DDI_HRTSHADER runtime_shader,
@@ -364,11 +374,26 @@ static void osvgpu_create_shader(D3D10DDI_HDEVICE handle, CONST UINT *code,
             memcpy(entries, io->pOutputSignature,
                 io->NumOutputSignatureEntries * sizeof(*entries));
     }
+    osvgpu_compile_owned_shader(shader);
+    if (FAILED(shader->native_status)) {
+        const HRESULT cause = shader->native_status;
+        /* The runtime can discard its private storage after a failed create
+         * without calling DestroyShader. Clean up before reporting the error. */
+        const HRESULT cleanup = osvgpu_release_shader_allocation(shader);
+        if (device->free_native && shader->program.code)
+            device->free_native(&shader->program);
+        memset(shader, 0, size);
+        /* Shader creation can report OOM or device removal. A compiler or
+         * upload failure that leaves the device unable to create this shader
+         * must not leak its private HRESULT across the DDI. */
+        const HRESULT status = (cause == E_OUTOFMEMORY ||
+            cause == D3DDDIERR_OUTOFVIDEOMEMORY) && cleanup != D3DDDIERR_DEVICEREMOVED
+            ? E_OUTOFMEMORY : D3DDDIERR_DEVICEREMOVED;
+        osvgpu_shader_error_at(device, status, __FILE__, __LINE__);
+        return;
+    }
     shader->next = device->shader_list;
     device->shader_list = shader;
-    /* Retain valid IR even if eager compilation is unavailable. Draw must
-     * require native_status==S_OK; failed compilation never supplies GPU code. */
-    osvgpu_compile_owned_shader(shader);
 #if OSVGPU_DDI_TRACE
     osvgpu_trace_status("Shader owned stage", (HRESULT)stage);
     osvgpu_trace_status("Shader owned dwords", (HRESULT)shader->dwords);
