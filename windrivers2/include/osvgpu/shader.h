@@ -12,6 +12,11 @@ int osvgpu_shader_validate(const uint32_t *code, size_t available_dwords,
     uint32_t *stage, uint32_t *dwords);
 #define OSVGPU_SHADER_HEADER_BYTES 128u
 /* Turing/Ada image: 128-byte SPH then 128-bit instructions, page padded. */
+static inline int osvgpu_shader_code_is_framed(uint32_t code_bytes)
+{
+    return code_bytes != 0 && code_bytes % 16u == 0;
+}
+
 int osvgpu_shader_image_size(uint32_t code_bytes, size_t allocation_limit,
     size_t *allocation_bytes);
 int osvgpu_shader_image_pack(const uint32_t sph[32], const void *code,

@@ -42,7 +42,7 @@ int osvgpu_shader_image_size(uint32_t code_bytes, size_t allocation_limit,
     uint64_t size;
     if (!allocation_bytes) return -1;
     *allocation_bytes = 0;
-    if (!code_bytes || code_bytes % 16) return -1;
+    if (!osvgpu_shader_code_is_framed(code_bytes)) return -1;
     size = ((uint64_t)code_bytes + OSVGPU_SHADER_HEADER_BYTES + 4095u) & ~UINT64_C(4095);
     if (size > SIZE_MAX || size > allocation_limit) return -1;
     *allocation_bytes = (size_t)size;
