@@ -2,12 +2,12 @@
  * Interface mapping: SRV set1 bindings0..127, sampler set2 bindings0..15.
  * Call only after frontend validation; pool storage is a runtime obligation. */
 struct osvgpu_texture_usage {
-    uint32_t resources[4], buffers[4], arrays[4];
+    uint32_t resources[4], buffers[4], arrays[4], cubes[4];
     uint32_t samplers;
-    bool invalid, allow_buffers, allow_array_sample;
+    bool invalid, allow_buffers, allow_array_sample, allow_cube_sample;
 };
 
-static bool osvgpu_array_sample_supported(nir_builder *b, const nir_tex_instr *tex)
+static bool osvgpu_implicit_sample_xyz(nir_builder *b, const nir_tex_instr *tex)
 {
     if (b->shader->info.stage != MESA_SHADER_FRAGMENT ||
         tex->op != nir_texop_tex || tex->coord_components != 3 ||
@@ -35,12 +35,15 @@ static bool osvgpu_lower_texture(nir_builder *b,nir_instr *instr,void *data)
     if(instr->type!=nir_instr_type_tex)return false;
     nir_tex_instr *tex=nir_instr_as_tex(instr);
     bool buffer=tex->sampler_dim==GLSL_SAMPLER_DIM_BUF;
-    if((tex->sampler_dim!=GLSL_SAMPLER_DIM_2D && !buffer) ||
+    const bool cube = tex->sampler_dim == GLSL_SAMPLER_DIM_CUBE;
+    if((tex->sampler_dim!=GLSL_SAMPLER_DIM_2D && !buffer && !cube) ||
+       (cube && (!usage->allow_cube_sample || tex->is_array ||
+        !osvgpu_implicit_sample_xyz(b, tex))) ||
        (buffer && (!usage->allow_buffers || tex->op!=nir_texop_txf ||
         (nir_alu_type_get_base_type(tex->dest_type)!=nir_type_float &&
          nir_alu_type_get_base_type(tex->dest_type)!=nir_type_uint))) ||
        (tex->is_array && (buffer || !usage->allow_array_sample ||
-        !osvgpu_array_sample_supported(b, tex))) || tex->is_shadow){
+        !osvgpu_implicit_sample_xyz(b, tex))) || tex->is_shadow){
         usage->invalid=true;return false;
     }
     int ti=nir_tex_instr_src_index(tex,nir_tex_src_texture_deref);
@@ -64,12 +67,14 @@ static bool osvgpu_lower_texture(nir_builder *b,nir_instr *instr,void *data)
     const unsigned word = t / 32;
     if ((usage->resources[word] & bit) &&
         (((usage->arrays[word] & bit) != 0) != tex->is_array ||
-         ((usage->buffers[word] & bit) != 0) != buffer)) {
+         ((usage->buffers[word] & bit) != 0) != buffer ||
+         ((usage->cubes[word] & bit) != 0) != cube)) {
         usage->invalid = true;
         return false;
     }
     usage->resources[word] |= bit;
     if (buffer) usage->buffers[word] |= bit;
+    if (cube) usage->cubes[word] |= bit;
     if (tex->is_array) usage->arrays[word] |= bit;
     if(sv)usage->samplers|=1u<<s;
     b->cursor=nir_before_instr(instr);
@@ -101,6 +106,7 @@ static bool osvgpu_lower_textures(nir_shader *nir,struct osvgpu_texture_usage *u
     memset(usage,0,sizeof(*usage));
     usage->allow_buffers=(flags&OSVGPU_COMPILE_BUFFER_LOADS)!=0;
     usage->allow_array_sample=(flags&OSVGPU_COMPILE_ARRAY_SAMPLE)!=0;
+    usage->allow_cube_sample = (flags & OSVGPU_COMPILE_CUBE_SAMPLE) != 0;
     nir_shader_instructions_pass(nir,osvgpu_lower_texture,nir_metadata_control_flow,usage);
     return !usage->invalid;
 }

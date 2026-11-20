@@ -27,6 +27,8 @@
  * The generated code assumes a layer-rebased 2D-array TIC whose depth and
  * resource-view mip bounds describe the view. */
 #define OSVGPU_COMPILE_ARRAY_SAMPLE 16u
+/* Compile-only TextureCube.Sample opt-in for the cube-mask entry point. */
+#define OSVGPU_COMPILE_CUBE_SAMPLE 32u
 #define OSVGPU_COMPILE_INVALID (-1)
 #define OSVGPU_COMPILE_UNSUPPORTED (-2)
 #define OSVGPU_COMPILE_FAILED (-3)
@@ -68,6 +70,10 @@ OSVGPU_COMPILER_API int osvgpu_compiler_compile(const struct osvgpu_compile_requ
  * identifies array SRV slots on success, independently of the buffer mask. */
 OSVGPU_COMPILER_API int osvgpu_compiler_compile_array(const struct osvgpu_compile_request *,
     struct osvgpu_compiled_program *, char *, uint32_t, uint32_t array_mask[4]);
+/* Offline compilation only. The returned mask identifies the slots that
+ * require cube TICs. The UMD has no cube resource binding path yet. */
+OSVGPU_COMPILER_API int osvgpu_compiler_compile_cube(const struct osvgpu_compile_request *,
+    struct osvgpu_compiled_program *, char *, uint32_t, uint32_t cube_mask[4]);
 OSVGPU_COMPILER_API void osvgpu_compiler_free(struct osvgpu_compiled_program *);
 #ifdef __cplusplus
 }
