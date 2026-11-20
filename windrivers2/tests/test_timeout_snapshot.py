@@ -14,9 +14,12 @@ SOURCE = Path(__file__).resolve().parents[1] / "src/kmd/wddm.c"
 
 
 def fixture(source):
-    layout = source.split("/* Versioned REG_BINARY layout", 1)[1].split(
-        "typedef struct osvgpu_wddm_adapter", 1
-    )[0].split("*/", 1)[1]
+    snapshot = re.search(
+        r"^typedef struct \{[^{}]*^\} osvgpu_wddm_timeout_snapshot;$",
+        source, re.M,
+    )
+    assert snapshot is not None, "timeout snapshot declaration not found"
+    layout = snapshot[0] + "\n"
     adapter = source.split("typedef struct osvgpu_wddm_adapter {", 1)[1].split(
         "} osvgpu_wddm_adapter;", 1
     )[0]
