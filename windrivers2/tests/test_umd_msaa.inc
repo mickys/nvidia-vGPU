@@ -2,7 +2,7 @@
 #include <d3dcompiler.h>
 #include "../src/um/osvgpu_rgba8_4x_shader.h"
 
-static BOOL msaa_compiled;
+static BOOL msaa_compiled, msaa_release;
 static unsigned msaa_program_allocations, msaa_program_evictions, msaa_program_frees;
 static const uint8_t *msaa_program_images[2];
 static osvgpu_umd_resource_desc msaa_program_descs[2];
@@ -147,9 +147,14 @@ static HRESULT APIENTRY allocate_msaa(HANDLE handle, D3DDDICB_ALLOCATE *args)
         return S_OK;
     }
     assert(msaa_allocations < 2);
-    assert(desc->width == 9 && desc->height == 5 &&
-        desc->pitch == (msaa_allocations ? OSVGPU_UMD_ROW_ALIGNMENT : 128));
-    assert(desc->flags == (msaa_allocations ? 0 : OSVGPU_UMD_RESOURCE_RGBA8_4X));
+    assert(desc->width == 9 && desc->height == 5);
+    if (msaa_release) {
+        assert(desc->pitch == 64);
+        assert(desc->flags == (OSVGPU_UMD_RESOURCE_TILED_MIPS | (1u << OSVGPU_UMD_RESOURCE_MIP_SHIFT)));
+    } else {
+        assert(desc->pitch == (msaa_allocations ? OSVGPU_UMD_ROW_ALIGNMENT : 128));
+        assert(desc->flags == (msaa_allocations ? 0 : OSVGPU_UMD_RESOURCE_RGBA8_4X));
+    }
     assert(desc->allocation_bytes == 4096);
     assert(desc->user_address == (ULONG_PTR)info->pSystemMem &&
            !(desc->user_address & 4095));
@@ -257,7 +262,8 @@ static HRESULT APIENTRY draw_msaa(HANDLE handle, D3DDDICB_RENDER *args)
     assert(handle == (HANDLE)2 && args->hContext == (HANDLE)3 && msaa_resident);
     assert(args->CommandLength == sizeof(*draw) && args->NumAllocations == 3);
     assert(draw->operation == OSVGPU_WDDM_COMMAND_DRAW && draw->target == 0 &&
-        draw->width == 9 && draw->height == 5 && draw->pitch == 128);
+        draw->width == 9 && draw->height == 5 &&
+        draw->pitch == (msaa_release ? 64 : 128));
     assert(msaa_refs[0].hAllocation == 501 &&
         msaa_refs[0].WriteOperation);
     const osvgpu_umd_resource_desc *target = &msaa_descs[0];
@@ -285,6 +291,10 @@ static HRESULT APIENTRY draw_msaa(HANDLE handle, D3DDDICB_RENDER *args)
     assert(msaa_refs[draw->vs].hAllocation == 503 && !msaa_refs[draw->vs].WriteOperation);
     assert(msaa_refs[draw->ps].hAllocation == 504 && !msaa_refs[draw->ps].WriteOperation);
     ++msaa_draws;
+    if (msaa_release) {
+        assert(msaa_method(push, words, 0x15d0) == 0);
+        return S_OK;
+    }
     if (msaa_compiled) {
         check_msaa_target(push, words);
         assert(!(draw->flags & (OSVGPU_DRAW_CULL_FRONT | OSVGPU_DRAW_CULL_BACK)));
@@ -329,6 +339,7 @@ static HRESULT APIENTRY draw_msaa(HANDLE handle, D3DDDICB_RENDER *args)
 static HRESULT APIENTRY render_msaa(HANDLE handle, D3DDDICB_RENDER *args)
 {
     assert(!args->CommandOffset && !args->NumPatchLocations && !msaa_locked);
+    if (msaa_release) return draw_msaa(handle, args);
     if (msaa_command.operation == OSVGPU_WDDM_COMMAND_CLEAR_TARGET) {
         assert(msaa_clears == 0 && msaa_draws == 0);
         return clear_msaa(handle, args);
@@ -433,6 +444,75 @@ static D3D10DDI_HSHADER create_compiled_msaa_shader(D3D10DDI_DEVICEFUNCS *funcs,
     return shader_handle;
 }
 
+/* Run against the stock DLL's negotiated device table. The render callback
+ * inspects a real UMD submission with fixture program allocations. */
+static void test_release_rgba8_samples(D3D10DDI_DEVICEFUNCS *funcs,
+    D3D10DDI_HDEVICE handle, D3D10DDIARG_CREATERESOURCE args)
+{
+    const DXGI_FORMAT formats[] = {
+        DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB,
+    };
+    assert(!funcs->pfnResourceResolveSubresource);
+    for (unsigned i = 0; i < ARRAYSIZE(formats); ++i) {
+        args.Format = formats[i];
+        for (UINT count = 0; count <= 32; ++count) {
+            UINT levels = UINT_MAX;
+            funcs->pfnCheckMultisampleQualityLevels(handle, args.Format, count, &levels);
+            assert(levels == (count == 1 ? 1u : 0u));
+            args.SampleDesc = (DXGI_SAMPLE_DESC){count, 0};
+            assert(funcs->pfnCalcPrivateResourceSize(handle, &args) ==
+                (count == 1 ? sizeof(msaa_source) : (SIZE_T)-1));
+            if (count != 1)
+                funcs->pfnCreateResource(handle, &args, (D3D10DDI_HRESOURCE){&msaa_source},
+                    (D3D10DDI_HRTRESOURCE){(HANDLE)1});
+        }
+        args.SampleDesc = (DXGI_SAMPLE_DESC){1, 1};
+        assert(funcs->pfnCalcPrivateResourceSize(handle, &args) == (SIZE_T)-1);
+    }
+    assert(!msaa_allocations && !msaa_source.allocated);
+    args.Format = formats[0];
+    args.SampleDesc = (DXGI_SAMPLE_DESC){1, 0};
+    const D3D10DDI_HRESOURCE target = {&msaa_source};
+    funcs->pfnCreateResource(handle, &args, target, (D3D10DDI_HRTRESOURCE){(HANDLE)1});
+    assert(msaa_allocations == 1 && msaa_source.allocated);
+
+    osvgpu_umd_rtv view;
+    const D3D10DDI_HRENDERTARGETVIEW rtv = {&view};
+    const D3D10DDIARG_CREATERENDERTARGETVIEW view_args = {
+        .hDrvResource = target, .Format = args.Format,
+        .ResourceDimension = D3D10DDIRESOURCE_TEXTURE2D, .Tex2D.ArraySize = 1,
+    };
+    funcs->pfnCreateRenderTargetView(handle, &view_args, rtv, (D3D10DDI_HRTRENDERTARGETVIEW){0});
+    funcs->pfnSetRenderTargets(handle, &rtv, 1, 0, (D3D10DDI_HDEPTHSTENCILVIEW){0});
+
+    osvgpu_umd_shader vs = {
+        .magic = OSVGPU_SHADER_HANDLE_MAGIC, .device = handle.pDrvPrivate, .stage = OSVGPU_SHADER_VERTEX,
+        .program_resource = {.allocated = TRUE, .resident = TRUE, .allocation = 503,
+            .device = handle.pDrvPrivate},
+        .program = {.code_bytes = 112, .gprs = 24},
+    };
+    osvgpu_umd_shader ps = vs;
+    ps.stage = OSVGPU_SHADER_PIXEL;
+    ps.program_resource.allocation = 504;
+    ps.program.code_bytes = 256;
+    funcs->pfnVsSetShader(handle, (D3D10DDI_HSHADER){&vs});
+    funcs->pfnPsSetShader(handle, (D3D10DDI_HSHADER){&ps});
+    funcs->pfnIaSetTopology(handle, D3D10_DDI_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    const D3D10_DDI_VIEWPORT viewport = {.Width = 9, .Height = 5, .MaxDepth = 1};
+    funcs->pfnSetViewports(handle, 1, 0, &viewport);
+    const D3D10DDI_HBLENDSTATE default_blend = {0};
+    funcs->pfnSetBlendState(handle, default_blend, NULL, 2);
+    funcs->pfnDraw(handle, 3, 0);
+    assert(!msaa_draws);
+    funcs->pfnSetBlendState(handle, default_blend, NULL, 1);
+    funcs->pfnDraw(handle, 3, 0);
+    assert(msaa_draws == 1 && ((osvgpu_umd_device *)handle.pDrvPrivate)->last_error == S_OK);
+    funcs->pfnDestroyRenderTargetView(handle, rtv);
+    funcs->pfnDestroyResource(handle, target);
+    assert(msaa_deallocations == 1 && !msaa_resident);
+    puts("Stock RGBA8 DDI: 1x=1 quality level, counts 0 and 2..32=0, 1x draw and mask passed, no resolve");
+}
+
 static void test_internal_rgba8_4x(PFND3D10DDI_OPENADAPTER open_adapter, BOOL enabled)
 {
     D3DDDI_DEVICECALLBACKS callbacks = {
@@ -454,12 +534,20 @@ static void test_internal_rgba8_4x(PFND3D10DDI_OPENADAPTER open_adapter, BOOL en
         .hRTAdapter = {(HANDLE)1}, .Interface = D3D10_0_7_DDI_INTERFACE_VERSION,
         .pAdapterCallbacks = &adapter_callbacks, .pAdapterFuncs = &adapter_funcs,
     };
-    if (msaa_compiled) {
+    if (msaa_compiled || msaa_release) {
         open.Interface = D3D10_1_7_DDI_INTERFACE_VERSION;
         open.pAdapterFuncs_2 = &adapter_funcs_2;
     }
     assert(open_adapter(&open) == S_OK);
-    if (msaa_compiled) {
+    if (msaa_release) {
+        UINT count = 0;
+        UINT64 versions[4];
+        assert(adapter_funcs_2.pfnGetSupportedVersions(open.hAdapter, &count, NULL) == S_OK);
+        assert(count && count <= ARRAYSIZE(versions));
+        assert(adapter_funcs_2.pfnGetSupportedVersions(open.hAdapter, &count, versions) == S_OK);
+        assert(versions[0] == D3D10_1_7_DDI_SUPPORTED);
+    }
+    if (msaa_compiled || msaa_release) {
         adapter_funcs.pfnCalcPrivateDeviceSize = adapter_funcs_2.pfnCalcPrivateDeviceSize;
         adapter_funcs.pfnCreateDevice = adapter_funcs_2.pfnCreateDevice;
         adapter_funcs.pfnCloseAdapter = adapter_funcs_2.pfnCloseAdapter;
@@ -472,12 +560,14 @@ static void test_internal_rgba8_4x(PFND3D10DDI_OPENADAPTER open_adapter, BOOL en
         .hRTDevice = {(HANDLE)2}, .Interface = open.Interface, .hDrvDevice = handle,
         .pKTCallbacks = &callbacks, .pDeviceFuncs = &funcs,
     };
-    if (msaa_compiled) create.p10_1DeviceFuncs = &funcs_10_1;
-    assert(adapter_funcs.pfnCalcPrivateDeviceSize(open.hAdapter, NULL) == sizeof(device));
+    if (msaa_compiled || msaa_release) create.p10_1DeviceFuncs = &funcs_10_1;
+    const SIZE_T device_size = adapter_funcs.pfnCalcPrivateDeviceSize(open.hAdapter, NULL);
+    const SIZE_T common_size = offsetof(osvgpu_umd_device, last_error) + sizeof(device.last_error);
+    assert(device_size >= common_size && device_size <= sizeof(device));
     assert(adapter_funcs.pfnCreateDevice(open.hAdapter, &create) == S_OK);
     /* This fixture invokes only callbacks with the same slot and signature
      * in both tables. The UMD uses the same common prefix in production. */
-    if (msaa_compiled) memcpy(&funcs, &funcs_10_1, sizeof(funcs));
+    if (msaa_compiled || msaa_release) memcpy(&funcs, &funcs_10_1, sizeof(funcs));
     UINT quality = UINT_MAX;
     funcs.pfnCheckMultisampleQualityLevels(handle, DXGI_FORMAT_R8G8B8A8_UNORM, 4, &quality);
     assert(quality == (UINT)msaa_compiled);
@@ -501,6 +591,12 @@ static void test_internal_rgba8_4x(PFND3D10DDI_OPENADAPTER open_adapter, BOOL en
     funcs.pfnCheckFormatSupport(handle, DXGI_FORMAT_B8G8R8A8_UNORM, &support);
     assert(!(support & (D3D10_DDI_FORMAT_SUPPORT_MULTISAMPLE_RENDERTARGET |
         D3D10_DDI_FORMAT_SUPPORT_MULTISAMPLE_LOAD)));
+    if (msaa_release) {
+        test_release_rgba8_samples(&funcs, handle, args);
+        funcs.pfnDestroyDevice(handle);
+        assert(adapter_funcs.pfnCloseAdapter(open.hAdapter) == S_OK);
+        return;
+    }
     if (!enabled) {
         assert(funcs.pfnCalcPrivateResourceSize(handle, &args) == (SIZE_T)-1);
         assert(!msaa_allocations);

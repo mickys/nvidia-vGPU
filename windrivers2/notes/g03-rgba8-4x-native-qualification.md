@@ -55,3 +55,9 @@ for the private storage and resolve code. It runs without the process
 opt-in. `--rgba8-4x-release` sets the process opt-in against a stock DLL
 and verifies that the public capability and private allocation stay
 disabled.
+
+Use `test_umd_draw.exe --rgba8-production <absolute-path-to-production-umd>`
+for the FL10.1 production control with the diagnostic environment request
+set. This loads the stock DLL and checks the UNORM and sRGB quality levels
+and resource admission for counts 0 through 32, the single-sample target
+and mask state in an encoded draw, and the absent resolve callback.

@@ -220,9 +220,6 @@ typedef struct osvgpu_umd_device {
     UINT render_target_count;
     osvgpu_umd_dsv *depth_view, *depth_views;
     osvgpu_umd_shader *shaders[3];
-#if OSVGPU_INTERNAL_GEOMETRY_DRAW
-    BOOL qualify_geometry_draw;
-#endif
     osvgpu_umd_shader *shader_list;
     BOOL qualify_rgba8_4x;
     HMODULE compiler_module;
@@ -231,6 +228,10 @@ typedef struct osvgpu_umd_device {
     osvgpu_compiler_compile_fn compile_native;
     osvgpu_compiler_free_fn free_native;
     volatile HRESULT last_error;
+#if OSVGPU_INTERNAL_GEOMETRY_DRAW
+    /* Keep the common prefix identical for loaded-DLL callback tests. */
+    BOOL qualify_geometry_draw;
+#endif
 } osvgpu_umd_device;
 
 struct osvgpu_umd_srv {

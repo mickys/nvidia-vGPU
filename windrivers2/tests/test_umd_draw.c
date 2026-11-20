@@ -1631,9 +1631,11 @@ int main(int argc, char **argv)
     if (argc == 3 && (!strcmp(argv[1], "--rgba8-4x-on") ||
             !strcmp(argv[1], "--rgba8-4x-off") ||
             !strcmp(argv[1], "--rgba8-4x-release") ||
+            !strcmp(argv[1], "--rgba8-production") ||
             !strcmp(argv[1], "--rgba8-4x-compiled"))) {
         msaa_compiled = !strcmp(argv[1], "--rgba8-4x-compiled");
-        const BOOL request = msaa_compiled || !strcmp(argv[1], "--rgba8-4x-release");
+        msaa_release = !strcmp(argv[1], "--rgba8-production");
+        const BOOL request = msaa_compiled || msaa_release || !strcmp(argv[1], "--rgba8-4x-release");
         assert(SetEnvironmentVariableW(L"OSVGPU_RGBA8_4X_QUALIFY", request ? L"1" : L"0"));
         HMODULE umd = LoadLibraryExA(argv[2], NULL,
             LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32);
@@ -1645,7 +1647,7 @@ int main(int argc, char **argv)
         DWORD length = GetModuleFileNameA(umd, loaded, sizeof(loaded));
         assert(length && length < sizeof(loaded));
         printf("LoadedUmdPath=%s\n", loaded);
-        FARPROC address = GetProcAddress(umd, msaa_compiled ? "OpenAdapter10_2" : "OpenAdapter10");
+        FARPROC address = GetProcAddress(umd, (msaa_compiled || msaa_release) ? "OpenAdapter10_2" : "OpenAdapter10");
         PFND3D10DDI_OPENADAPTER open_adapter;
         assert(address && sizeof(address) == sizeof(open_adapter));
         memcpy(&open_adapter, &address, sizeof(open_adapter));
@@ -1654,7 +1656,7 @@ int main(int argc, char **argv)
         return 0;
     }
     if (argc != 1) {
-        fprintf(stderr, "Usage: %s [--rgba8-4x-on|--rgba8-4x-off|--rgba8-4x-release|--rgba8-4x-compiled <absolute-umd-path>]\n       %s --geometry <VS.dxbc> <GS.dxbc> <PS.dxbc> [unsupported-GS.dxbc]\n", argv[0], argv[0]);
+        fprintf(stderr, "Usage: %s [--rgba8-4x-on|--rgba8-4x-off|--rgba8-4x-release|--rgba8-4x-compiled|--rgba8-production <absolute-umd-path>]\n       %s --geometry <VS.dxbc> <GS.dxbc> <PS.dxbc> [unsupported-GS.dxbc]\n", argv[0], argv[0]);
         return 2;
     }
 #if OSVGPU_EXPERIMENTAL_D3D10_1
