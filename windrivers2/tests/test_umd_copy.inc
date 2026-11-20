@@ -3,6 +3,7 @@ static HRESULT copy_lock_error = E_OUTOFMEMORY;
 static BYTE copy_src[192], copy_dst[256];
 static unsigned copy_locks, copy_unlocks, copy_outstanding, copy_fail_lock, copy_null_lock;
 static BOOL copy_fail_unlock, copy_render_seen, copy_expect_nowait;
+static D3DKMT_HANDLE copy_locked[2];
 static HRESULT APIENTRY copy_test_render(HANDLE h, D3DDDICB_RENDER *r)
 {
     (void)h; (void)r; assert(!copy_locks); copy_render_seen=TRUE;
@@ -15,16 +16,19 @@ static HRESULT APIENTRY copy_test_lock(HANDLE h, D3DDDICB_LOCK *r)
     assert(r->Flags.DonotWait == copy_expect_nowait);
     if(copy_locks==copy_fail_lock)return copy_lock_error;
     assert(r->hAllocation==101 || r->hAllocation==102);
-    if(r->hAllocation==101)assert(r->Flags.ReadOnly && !r->Flags.WriteOnly);
+    if(r->hAllocation==101 || copy_expect_nowait)
+        assert(r->Flags.ReadOnly && !r->Flags.WriteOnly);
     else assert(r->Flags.WriteOnly && !r->Flags.ReadOnly);
     r->pData=copy_locks==copy_null_lock?NULL:r->hAllocation==101?copy_src:copy_dst;
-    copy_outstanding++;
+    assert(copy_outstanding < ARRAYSIZE(copy_locked));
+    copy_locked[copy_outstanding++] = r->hAllocation;
     return S_OK;
 }
 static HRESULT APIENTRY copy_test_unlock(HANDLE h, const D3DDDICB_UNLOCK *r)
 {
     (void)h; assert(r->NumAllocations==copy_outstanding);
-    for(UINT i=0;i<r->NumAllocations;i++)assert(r->phAllocations[i]==101+i);
+    for(UINT i=0;i<r->NumAllocations;i++)
+        assert(r->phAllocations[i]==copy_locked[i]);
     copy_outstanding=0;copy_unlocks++;return copy_fail_unlock?E_FAIL:S_OK;
 }
 static void copy_reset(void)
@@ -140,4 +144,43 @@ static void test_resource_copies(void)
     assert(present_allocation_error==DXGI_DDI_ERR_WASSTILLDRAWING);
     assert(!src.mapped && !mapped.pData && !copy_outstanding && !copy_unlocks);
 
+    /* An offscreen clear's queued work must be submitted before the CPU copy.
+     * Flush then has nothing left to submit. A busy Map must leave the staging
+     * texture eligible for a second nonblocking attempt. */
+    src.usage = D3D10_DDI_USAGE_DEFAULT;
+    dst.usage = D3D10_DDI_USAGE_STAGING;
+    dst.map_flags = D3D10_DDI_CPU_ACCESS_READ;
+    src.desc.flags = dst.desc.flags = 0;
+    src.desc.width = dst.desc.width = 4;
+    src.desc.height = dst.desc.height = 3;
+    src.desc.format = dst.desc.format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    copy_reset();
+    d.render_pending = TRUE;
+    osvgpu_copy_resource(h, dh, sh);
+    assert(d.last_error == S_OK && copy_render_seen && !d.render_pending);
+    assert(copy_locks == 2 && copy_unlocks == 1 && !copy_outstanding);
+    osvgpu_flush(h);
+    assert(!d.render_pending && copy_locks == 2 && copy_unlocks == 1);
+
+    copy_expect_nowait = TRUE;
+    copy_fail_lock = 3;
+    copy_lock_error = D3DDDIERR_WASSTILLDRAWING;
+    present_allocation_error = S_OK;
+    osvgpu_resource_map(h, dh, 0, D3D10_DDI_MAP_READ, D3D10_DDI_MAP_FLAG_DONOTWAIT, &mapped);
+    assert(d.last_error == DXGI_DDI_ERR_WASSTILLDRAWING);
+    assert(present_allocation_error == DXGI_DDI_ERR_WASSTILLDRAWING);
+    assert(!dst.mapped && !mapped.pData && !mapped.RowPitch && !mapped.DepthPitch);
+    assert(copy_locks == 3 && copy_unlocks == 1 && !copy_outstanding);
+
+    present_allocation_error = S_OK;
+    osvgpu_resource_map(h, dh, 0, D3D10_DDI_MAP_READ, D3D10_DDI_MAP_FLAG_DONOTWAIT, &mapped);
+    assert(d.last_error == S_OK && present_allocation_error == S_OK && dst.mapped);
+    assert(mapped.pData == copy_dst && mapped.RowPitch == 40 && mapped.DepthPitch == 120);
+    for (unsigned row = 0; row < 3; ++row)
+        for (unsigned col = 0; col < 16; ++col)
+            assert(((BYTE *)mapped.pData)[row * mapped.RowPitch + col] == row * 32 + col + 7);
+    osvgpu_resource_unmap(h, dh, 0);
+    assert(d.last_error == S_OK && !dst.mapped && !copy_outstanding);
+    assert(copy_locks == 4 && copy_unlocks == 2);
+    puts("Staging copy, Flush, busy Map, and nonblocking retry passed");
 }
