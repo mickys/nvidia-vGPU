@@ -315,3 +315,38 @@ and the browser GPU sandbox enabled. The temporary task, profiles and
 browser files were removed. The evidence archive at
 `/tmp/g03-stock-t350fe/g03-stock-brave-evidence.zip` has SHA-256
 `65d6f53a90b146d61031cd0343521f93a2db5fc0f8def8fd592ec6658ec54bae`.
+
+### Verify the Firefox desktop captures
+
+Install Python 3 and Pillow on the offline parser machine. Run
+`python tests/browser/check_visible_canvas.py <copied-evidence-directory>`
+from `windrivers2` and retain its JSON and exit status as the visible-canvas
+result. The runner uses a new launch ID and a marker in a reserved row
+for each checkpoint. Ordinary animation uses a third row. The marker
+positions depend on the launch ID, and the verifier requires the rest of
+the strip to be black, including the superseded marker's row.
+
+Each PNG has a digest-linked sidecar with the page's CSS coordinates,
+publication and expiry times, and observations bracketing the PNG capture.
+The verifier joins the two observations to the launch, HWND owner PID and
+owner creation time in capture-run.json. It checks the capture order and
+requires both foreground and title observations to match. These point
+observations do not measure continuous foreground or process state.
+
+The runner obtains the named canvas's desktop bounding rectangle from
+Windows UI Automation before and after capture on the verified primary
+display. That rectangle independently anchors the projected quad, marker,
+and six tested positions. Keep the window, display, scroll position, and
+zoom fixed during measurement. A missed checkpoint, unavailable canvas
+bounds, or incompatible DPI fails visible verification. Native mixed-DPI
+and multi-display capture are outside this verification scope.
+
+`workload.json` describes WebGL readback. The GPU join and browser graphics
+report provide adapter attribution. `browser-process.json` describes Firefox
+process exit as observed when the runner finishes. A visible pass makes no
+claim about adapter selection or sustained presentation between checkpoints.
+Use `--legacy PNG PNG [PNG ...]` for older screenshots. This reports an
+observed quad and moving marker top row, which can include a clipped marker,
+without granting a runner-qualified visible pass.
+
+The two checkpoint markers have 78,400 nominal position pairs. Different launches can produce the same pair, and the one-physical-pixel raster tolerance can make neighboring positions pass with the same screenshots. Use the recorded launch ID, process lifetime, and capture timestamps to correlate a screenshot with its run.

@@ -7,7 +7,7 @@ body { background: #20242a; color: white; font: 16px system-ui; }
 canvas { display: block; }
 </style>
 <h1>vGPU ANGLE draw and present</h1>
-<canvas width="640" height="360"></canvas>
+<canvas width="640" height="360" role="img" aria-label="vGPU canvas capture surface"></canvas>
 <button id="start" hidden>Start measured frames</button>
 <pre id="result">Starting WebGL 2</pre>
 <script type="module">
@@ -16,16 +16,18 @@ const output = document.querySelector("#result");
 const params = new URLSearchParams(location.search);
 const webgl1 = params.get("webgl") === "1";
 const capture = params.get("capture") === "firefox";
+const runId = params.get("run");
 const startButton = document.querySelector("#start");
 const result = { status: "running", userAgent: navigator.userAgent, requestedWebGL: webgl1 ? 1 : 2, checks: [] };
 const report = () => {
   output.textContent = JSON.stringify(result, null, 2);
   document.title = "vGPU ANGLE — " + result.status;
-  if (capture && ["passed", "failed"].includes(result.status)) {
+  if (capture && (result.presentation || result.status === "failed")) {
     const pixels = result.checks.flatMap(check => check.pixels);
     const payload = {
-      status: result.status, webgl: result.requestedWebGL,
+      runId, status: result.status, webgl: result.requestedWebGL,
       startUtc: result.startUtc, endUtc: result.endUtc,
+      presentation: result.presentation,
       renderer: result.renderer, error: result.contextCreationStatus || result.error,
       actualRGBA: btoa(String.fromCharCode(...pixels.flatMap(pixel => pixel.actual)))
     };
@@ -46,6 +48,7 @@ if (capture) {
 }
 canvas.addEventListener("webglcontextlost", () => fail("WebGL context lost"));
 try {
+  if (capture && !/^[a-f0-9]{32}$/.test(runId)) throw new Error("Missing capture run ID");
   const gl = canvas.getContext(webgl1 ? "webgl" : "webgl2", { antialias: false, alpha: false });
   if (!gl) throw new Error("WebGL " + result.requestedWebGL + " context creation failed");
 
@@ -122,6 +125,7 @@ try {
   const intervals = [];
   let start;
   let previous;
+  let firstExpiry;
 
   function frame(now) {
     if (result.status !== "running") return;
@@ -136,16 +140,26 @@ try {
       gl.clear(gl.COLOR_BUFFER_BIT);
       gl.drawElements(gl.TRIANGLES, 6, gl.UNSIGNED_SHORT, 0);
 
-      // Move a white marker outside the quad so presentation can be checked visually.
-      const markerX = Math.floor(elapsed / 8) % (canvas.width - 24);
-      const markerY = canvas.height - 32;
+      // Ordinary animation and the two capture checkpoints occupy disjoint rows.
+      const complete = elapsed >= durationMs;
+      if (capture && first) firstExpiry = Date.now() + 6000;
+      const firstHeld = capture && !complete && elapsed < 6000 && Date.now() < firstExpiry;
+      const phase = !capture ? null : complete ? "complete" : firstHeld ? "frame1" : null;
+      let markerX = Math.floor(elapsed / 8) % (canvas.width - 24);
+      let markerY = canvas.height - 32;
+      if (phase) {
+        const last = phase === "complete";
+        const offset = last ? 8 : 0;
+        markerX = 16 + (last ? 304 : 0) + parseInt(runId.slice(offset, offset + 8), 16) % 280;
+        markerY = canvas.height - (last ? 72 : 52);
+      }
       gl.enable(gl.SCISSOR_TEST);
       gl.scissor(markerX, markerY, 24, 12);
       gl.clearColor(1, 1, 1, 1);
       gl.clear(gl.COLOR_BUFFER_BIT);
       gl.disable(gl.SCISSOR_TEST);
 
-      if (!intervals.length || elapsed >= durationMs) {
+      if (first || complete) {
         const checks = [...samples, [markerX + 12, markerY + 6, [255, 255, 255, 255]],
           [10, 50, [0, 0, 0, 255]]];
         const pixels = checks.map(([x, y, expected]) => {
@@ -153,23 +167,45 @@ try {
           gl.readPixels(x, y, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, actual);
           return { x, y, expected, actual: Array.from(actual) };
         });
-        if (capture && elapsed >= durationMs) result.endUtc = new Date().toISOString();
+        if (capture && complete) result.endUtc = new Date().toISOString();
         result.checks.push({ elapsed, pixels });
         if (pixels.some(p => p.expected.some((value, i) => value !== p.actual[i]))) {
           throw new Error("Pixel mismatch");
         }
         const rect = canvas.getBoundingClientRect();
+        const vx = x => rect.left + x * rect.width / canvas.width;
+        const vy = y => rect.top + (canvas.height - y) * rect.height / canvas.height;
         result.presentationSamples = pixels.map(({ x, y, expected }) => ({
-          viewportX: rect.left + (x + 0.5) * rect.width / canvas.width,
-          viewportY: rect.top + (canvas.height - y - 0.5) * rect.height / canvas.height,
+          viewportX: vx(x + 0.5),
+          viewportY: vy(y + 0.5),
           expectedRgb: expected.slice(0, 3)
         }));
         result.devicePixelRatio = window.devicePixelRatio;
+        if (phase) {
+          const publication = Date.now();
+          result.presentation = {
+            phase,
+            publishedUtc: new Date(publication).toISOString(),
+            expiresUtc: new Date(complete ? publication + 10000 : firstExpiry).toISOString(),
+            canvas: [rect.left, rect.top, rect.right, rect.bottom],
+            quad: [vx(canvas.width/4), vy(canvas.height*3/4),
+                   vx(canvas.width*3/4), vy(canvas.height/4)],
+            marker: [vx(markerX), vy(markerY+12), vx(markerX+24), vy(markerY)],
+            samples: result.presentationSamples.map(({viewportX, viewportY, expectedRgb}) =>
+              [viewportX, viewportY, ...expectedRgb]),
+            devicePixelRatio: result.devicePixelRatio
+          };
+        }
       }
       const error = gl.getError();
       if (error !== gl.NO_ERROR) throw new Error("GL error 0x" + error.toString(16));
 
       if (elapsed < durationMs) {
+        if (capture && first) report();
+        if (capture && !firstHeld && result.presentation) {
+          delete result.presentation;
+          report();
+        }
         requestAnimationFrame(frame);
       } else {
         intervals.sort((a, b) => a - b);

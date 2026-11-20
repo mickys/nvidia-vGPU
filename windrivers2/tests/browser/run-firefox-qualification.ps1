@@ -26,9 +26,18 @@ using System.Runtime.InteropServices;
 public static class FirefoxQualificationDesktop {
     [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
     [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr hwnd, out uint pid);
+    [DllImport("user32.dll")] public static extern IntPtr GetThreadDpiAwarenessContext();
+    [DllImport("user32.dll")] public static extern int GetAwarenessFromDpiAwarenessContext(IntPtr context);
+    public static int DpiAwareness() { return GetAwarenessFromDpiAwarenessContext(GetThreadDpiAwarenessContext()); }
+    [StructLayout(LayoutKind.Sequential)]
+    public struct Rect { public int Left, Top, Right, Bottom; }
+    [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr hwnd, out Rect rect);
 }
 '@
 [void][FirefoxQualificationDesktop]::SetProcessDPIAware()
+$dpiAwareness = [FirefoxQualificationDesktop]::DpiAwareness()
+if ($dpiAwareness -notin 1, 2) { throw 'Desktop capture requires a DPI-aware runner' }
 
 function Save-Desktop($label) {
     $log = "$out\desktop-$label.log"
@@ -71,8 +80,87 @@ function Save-Screen($screen, $label) {
 function Get-PageResult($title) {
     if ($title -match 'G01LOG ([A-Za-z0-9+/=]+)') {
         $json = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($Matches[1]))
-        Set-Content "$out\workload.json" $json -Encoding UTF8
-        return ConvertFrom-Json $json
+        $result = ConvertFrom-Json $json
+        if ($result.runId -cne $runId) { return }
+        if ($result.status -in 'passed', 'failed') {
+            Set-Content "$out\workload.json" $json -Encoding UTF8
+        }
+        return $result
+    }
+}
+
+function Get-CaptureWindow {
+    $rect = New-Object FirefoxQualificationDesktop+Rect
+    if (![FirefoxQualificationDesktop]::GetWindowRect($handle, [ref]$rect)) {
+        throw 'Cannot obtain Firefox window bounds'
+    }
+    return @($rect.Left, $rect.Top, $rect.Right, $rect.Bottom)
+}
+
+function Observe-CaptureWindow($title) {
+    [uint32]$ownerPid = 0
+    if (![FirefoxQualificationDesktop]::GetWindowThreadProcessId($handle, [ref]$ownerPid)) {
+        throw 'Cannot obtain the HWND owner'
+    }
+    $owner = Get-Process -Id $ownerPid
+    $browser.Refresh()
+    if ($owner.Id -ne $browser.Id -or $browser.HasExited) {
+        throw 'HWND no longer belongs to the measured Firefox process'
+    }
+    $attachedScreen = [Windows.Forms.Screen]::FromHandle($handle)
+    if ($attachedScreen.DeviceName -ne $device -or !$attachedScreen.Primary) {
+        throw 'Capture window is off the verified primary display'
+    }
+    $uiaWindow = [Windows.Automation.AutomationElement]::FromHandle($handle)
+    $namedCanvas = [Windows.Automation.PropertyCondition]::new(
+        [Windows.Automation.AutomationElement]::NameProperty, 'vGPU canvas capture surface')
+    $elements = $uiaWindow.FindAll([Windows.Automation.TreeScope]::Descendants, $namedCanvas)
+    if ($elements.Count -ne 1 -or $elements[0].Current.IsOffscreen) {
+        throw 'Unique on-screen canvas accessibility bounds unavailable'
+    }
+    $canvas = $elements[0].Current.BoundingRectangle
+    if ($canvas.IsEmpty -or $canvas.Width -le 0 -or $canvas.Height -le 0) {
+        throw 'Canvas accessibility bounds are empty'
+    }
+    $window = @(Get-CaptureWindow)
+    $bounds = $attachedScreen.Bounds
+    return [ordered]@{
+        utc = [DateTime]::UtcNow.ToString('o')
+        hwnd = $handle.ToInt64().ToString()
+        foregroundHwnd = [FirefoxQualificationDesktop]::GetForegroundWindow().ToInt64().ToString()
+        ownerPid = $owner.Id
+        ownerCreatedUtc = $owner.StartTime.ToUniversalTime().ToString('o')
+        titleMatches = ($browser.MainWindowTitle -ceq $title -and $browser.MainWindowHandle -eq $handle)
+        window = $window
+        canvas = @($canvas.Left, $canvas.Top, $canvas.Right, $canvas.Bottom)
+        screen = @{device=$device; x=$bounds.X; y=$bounds.Y; width=$bounds.Width; height=$bounds.Height}
+    }
+}
+
+function Save-Checkpoint($label, $title, $page) {
+    try {
+        $pre = Observe-CaptureWindow $title
+        $captureScreen = [Windows.Forms.Screen]::FromHandle($handle)
+        $bounds = $captureScreen.Bounds
+        if ($captureScreen.DeviceName -ne $pre.screen.device -or
+            $bounds.X -ne $pre.screen.x -or $bounds.Y -ne $pre.screen.y -or
+            $bounds.Width -ne $pre.screen.width -or $bounds.Height -ne $pre.screen.height) {
+            throw 'Capture screen bounds changed'
+        }
+        $startUtc = [DateTime]::UtcNow.ToString('o')
+        Save-Screen $captureScreen $label
+        $endUtc = [DateTime]::UtcNow.ToString('o')
+        $post = Observe-CaptureWindow $title
+        [ordered]@{
+            page = $page
+            before = $pre
+            after = $post
+            captureStartUtc = $startUtc
+            captureEndUtc = $endUtc
+            sha256 = (Get-FileHash -LiteralPath "$out\$label.png" -Algorithm SHA256).Hash
+        } | ConvertTo-Json -Depth 8 | Set-Content "$out\$label.screen.json" -Encoding UTF8
+    } catch {
+        $_ | Out-String | Set-Content "$out\$label.screen-error.txt" -Encoding UTF8
     }
 }
 
@@ -96,7 +184,9 @@ if ($primary.Count -ne 1 -or $primary[0] -cnotmatch '^gdi\[\d+\] name="([^"]+)"'
     throw 'Could not identify the primary display'
 }
 $device = $Matches[1]
-$url = ([uri]$workload).AbsoluteUri + "?webgl=$WebGL&capture=firefox"
+$runId = [Guid]::NewGuid().ToString('N')
+$url = ([uri]$workload).AbsoluteUri + "?webgl=$WebGL&capture=firefox&run=$runId"
+$launchUtc = [DateTime]::UtcNow.ToString('o')
 Start-Process -FilePath $fox -ArgumentList "-no-remote -profile `"$browserProfile`" `"$url`""
 $escapedProfile = [regex]::Escape($browserProfile)
 $profileArgument = '(?:^|\s)-profile\s+(?:"{0}"|{0})(?:\s|$)' -f $escapedProfile
@@ -104,6 +194,7 @@ Write-Host "Bring the workload tab to the foreground on $device and dismiss any 
 Write-Host 'The runner starts measured frames automatically after the counter baseline.'
 
 $job = $null
+$browser = $null
 try {
     $ready = $false
     for ($i = 0; $i -lt 120; $i++) {
@@ -120,6 +211,7 @@ try {
             continue
         }
         $browser = $windows[0]
+        $null = $browser.Handle
         $handle = $browser.MainWindowHandle
         if (Get-PageResult $browser.MainWindowTitle) {
             $screen = [Windows.Forms.Screen]::FromHandle($handle)
@@ -189,22 +281,48 @@ try {
     if ($browser.MainWindowTitle -notmatch '^vGPU ANGLE .+ ready') {
         throw 'Workload left its start gate before the counter baseline'
     }
+    [ordered]@{
+        webgl = $WebGL
+        runId = $runId
+        launchUtc = $launchUtc
+        invokeUtc = [DateTime]::UtcNow.ToString('o')
+        hwnd = $handle.ToInt64().ToString()
+        ownerPid = $browser.Id
+        ownerCreatedUtc = $browser.StartTime.ToUniversalTime().ToString('o')
+        device = $device
+        dpiAwareness = $dpiAwareness
+    } | ConvertTo-Json | Set-Content "$out\capture-run.json" -Encoding UTF8
     $invoke.Invoke()
-    Start-Sleep -Seconds 2
-    Save-Screen $screen frame1
+    $firstDeadline = [DateTime]::UtcNow.AddSeconds(8)
+    while ([DateTime]::UtcNow -lt $firstDeadline) {
+        $browser.Refresh()
+        if ($browser.HasExited) { throw 'Firefox root exited during measurement' }
+        $title = $browser.MainWindowTitle
+        $first = Get-PageResult $title
+        if ($first -and $first.status -eq 'running' -and $first.presentation) {
+            Start-Sleep -Milliseconds 250
+            Save-Checkpoint frame1 $title $first
+            break
+        }
+        if ($first -and $first.status -eq 'failed') { break }
+        Start-Sleep -Milliseconds 100
+    }
 
     $page = $null
     for ($i = 0; $i -lt 60; $i++) {
         $browser.Refresh()
         if ($browser.HasExited) { throw 'Firefox root exited during measurement' }
-        $page = Get-PageResult $browser.MainWindowTitle
-        if ($page) { break }
+        $title = $browser.MainWindowTitle
+        $measured = Get-PageResult $title
+        if ($measured -and $measured.status -in 'passed', 'failed') {
+            $page = $measured
+            break
+        }
         Start-Sleep -Seconds 1
     }
     if (!$page) { throw 'No measured page result' }
-    Save-Screen $screen complete
-    $foregroundAtEnd = [FirefoxQualificationDesktop]::GetForegroundWindow() -eq $handle -and
-        [Windows.Forms.Screen]::FromHandle($handle).DeviceName -eq $device
+    Start-Sleep -Milliseconds 250
+    Save-Checkpoint complete $title $page
     if (!(Wait-Job $job -Timeout 55) -or $job.State -ne 'Completed') {
         throw 'GPU Engine collection did not finish'
     }
@@ -220,7 +338,6 @@ try {
     if ($firstSample -gt [DateTimeOffset]$page.startUtc -or $lastSample -lt [DateTimeOffset]$page.endUtc) {
         throw 'GPU Engine sample sets do not cover the measured workload'
     }
-    if (!$foregroundAtEnd) { throw 'The workload was off the primary display or obscured at completion' }
     [ordered]@{
         startUtc = $page.startUtc
         endUtc = $page.endUtc
@@ -232,6 +349,13 @@ try {
     } | ConvertTo-Json | Set-Content "$out\join.json" -Encoding UTF8
     Write-Host "Capture saved to $out. Keep the browser open for the page JSON and about:support."
 } finally {
+    if ($browser) {
+        $browser.Refresh()
+        $exited = $browser.HasExited
+        $code = if ($exited) { $browser.ExitCode } else { $null }
+        [ordered]@{pid=$browser.Id; exited=$exited; exitCode=$code} |
+            ConvertTo-Json | Set-Content "$out\browser-process.json" -Encoding UTF8
+    }
     if ($job) {
         if ($job.State -in 'Running', 'NotStarted') { Stop-Job $job }
         Remove-Job $job
