@@ -98,7 +98,7 @@ def display2_mapping(lines):
     return int(monitor, 16), tuple(map(int, rect))
 
 
-def verify_pair(lines, phase, hwnd, width, height):
+def verify_pair(lines, phase, hwnd, width, height, capture_results):
     get_buffer, = records(lines, "Staging.GetBuffer=", r"Staging\.GetBuffer=0x00000000")
     staging, = records(lines, "Staging phase=", rf"Staging phase={phase} identity=([0-9a-fA-F]+) "
                        rf"size={SOURCE_SIZE[0]}x{SOURCE_SIZE[1]} format=28 samples=1")
@@ -111,6 +111,10 @@ def verify_pair(lines, phase, hwnd, width, height):
         count=2,
     )
     capture, = records(lines, "Enter Pair.DesktopCapture", r"Enter Pair\.DesktopCapture")
+    if capture_results:
+        saved, = records(lines, "Pair.DesktopCapture returned", r"Pair\.DesktopCapture returned saved=1")
+        if not capture[0] < saved[0] < after[0]:
+            raise ValueError("desktop save result outside capture interval")
     offsets = [record[0] for record in (get_buffer, staging, write, present, flush, before, capture, after)]
     if offsets != sorted(offsets):
         raise ValueError("capture markers are out of order")
@@ -143,6 +147,11 @@ def verify_log(directory, native_display2=False):
     if not begins[0][0] < ends[0][0] < resize[0] < begins[1][0] < ends[1][0] < final[0]:
         raise ValueError("expected two complete pairs bracketing one HWND client resize")
 
+    # Early collector versions did not emit a desktop save result.
+    capture_results = any(line.startswith("Pair.DesktopCapture returned") or
+                          line == "Enter Pair.PostCapturePlacement" for line in lines)
+    if capture_results:
+        records(lines, "Pair.DesktopCapture returned", r"Pair\.DesktopCapture returned saved=1", 2)
     placements = []
     hwnd = begins[0][1][2]
     for phase, ((start, begin), (end, complete), size) in enumerate(zip(
@@ -151,7 +160,7 @@ def verify_log(directory, native_display2=False):
         if begin.groups() != (str(phase), hwnd) or complete.groups() != (str(phase), hwnd):
             raise ValueError(f"phase {phase}: inconsistent pair phase or HWND")
         try:
-            placement = verify_pair(lines[start + 1:end], phase, hwnd, *size)
+            placement = verify_pair(lines[start + 1:end], phase, hwnd, *size, capture_results)
             if native_display2:
                 _, monitor, origin = placement
                 x, y = map(int, origin.split(","))

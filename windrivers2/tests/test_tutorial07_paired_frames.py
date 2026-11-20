@@ -59,6 +59,8 @@ def run_cases(archive):
         ("blank-initial-pair", blank_initial_pair),
         ("missing-client", lambda d: (d / "after-client.bmp").unlink()),
         ("truncated-client", lambda d: truncate_client(d / "after-client.bmp")),
+        ("contradictory-desktop-save", lambda d: edit_log(
+            d, r"^Enter Pair\.DesktopCapture$", "Enter Pair.DesktopCapture\nPair.DesktopCapture returned saved=0")),
         ("missing-stage-write", lambda d: edit_log(d, r"^Staging\.Write.*\n", "")),
         ("occluded-between-hit-points",
          lambda d: paint(d / "after-client.bmp", (210, 190, 16, 16))),
