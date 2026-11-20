@@ -10,6 +10,7 @@
 #include <limits>
 #include <memory>
 #include <algorithm>
+#include <array>
 #include <string.h>
 #include <type_traits>
 #include <utility>
@@ -201,7 +202,9 @@ struct FogState {
 struct FragmentConstants {
     GLfloat color[4];
     GLfloat linear_scale, linear_offset, density, mode;
-    GLfloat explicit_coord, alpha_func, alpha_ref, padding;
+    GLfloat explicit_coord, alpha_func, alpha_ref;
+    GLuint drawable_height;
+    GLuint stipple_rows[32];
 };
 static_assert(sizeof(FragmentConstants) % 16 == 0);
 
@@ -223,7 +226,9 @@ bool owns_monitor(IDXGIAdapter1 *adapter, HMONITOR monitor)
 
 enum class TextureMode : unsigned { none, modulate, decal, replace_rgba, replace_rgb, count };
 
-enum class ListOp { begin, end, vertex, rectangle, raster_position, bitmap, translate, normal, color, material, shade, call, enable, disable, alpha_func, blend_func,
+using StipplePattern = std::array<GLuint, 32>;
+
+enum class ListOp { polygon_stipple, begin, end, vertex, rectangle, raster_position, bitmap, translate, normal, color, material, shade, call, enable, disable, alpha_func, blend_func,
                     tex_coord, bind_texture, tex_env, texture_upload, array_draw, fog, hint,
                     fog_coord, push_attrib, pop_attrib, color_material, light_model, clip_plane, tex_gen_mode,
                     clear, clear_color, clear_depth, clear_stencil, depth_mask, stencil_mask, scissor, stencil_func, stencil_op, color_mask, draw_buffer, read_buffer, scale, push_matrix, pop_matrix };
@@ -377,7 +382,7 @@ struct TexGen {
 constexpr unsigned max_attrib_depth = 16;
 constexpr GLenum saved_enables[] = {GL_TEXTURE_2D, GL_DEPTH_TEST, GL_FRAMEBUFFER_SRGB,
     GL_BLEND, GL_ALPHA_TEST, GL_FOG, GL_LIGHTING, GL_NORMALIZE, GL_CULL_FACE, GL_COLOR_MATERIAL, GL_CLIP_PLANE0,
-    GL_TEXTURE_GEN_S, GL_TEXTURE_GEN_T, GL_SCISSOR_TEST, GL_STENCIL_TEST};
+    GL_TEXTURE_GEN_S, GL_TEXTURE_GEN_T, GL_SCISSOR_TEST, GL_STENCIL_TEST, GL_POLYGON_STIPPLE};
 
 struct RasterPosition {
     GLfloat window[4] = {0, 0, 0, 1};
@@ -422,6 +427,8 @@ struct AlphaTest {
 };
 
 struct ServerAttrib {
+    StipplePattern stipple;
+    bool stipple_enabled;
     AlphaTest alpha_test;
     ScissorState scissor;
     StencilState stencil;
@@ -580,6 +587,12 @@ struct Context {
     ID3D11RenderTargetView *view = nullptr, *srgb_view = nullptr;
     ID3D11BlendState *blend_state = nullptr;
     bool framebuffer_srgb = false, blend = false;
+    bool stipple_enabled = false;
+    StipplePattern stipple = [] {
+        StipplePattern pattern;
+        pattern.fill(~0u);
+        return pattern;
+    }();
     AlphaTest alpha_test;
     GLenum blend_src = GL_ONE, blend_dst = GL_ZERO;
     ID3D11DepthStencilView *depth_view = nullptr;
@@ -597,7 +610,7 @@ struct Context {
     IDXGIFactory1 *factory = nullptr;
     IDXGISwapChain *swap = nullptr;
     ID3D11VertexShader *vs = nullptr;
-    ID3D11PixelShader *pixel_shaders[2][2][2][static_cast<unsigned>(TextureMode::count)] = {};
+    ID3D11PixelShader *pixel_shaders[2][2][2][2][static_cast<unsigned>(TextureMode::count)] = {};
     ID3D11Buffer *fragment_buffer = nullptr;
     FogState fog;
     bool fog_enabled = false;
@@ -658,6 +671,7 @@ struct Context {
         case GL_SCISSOR_TEST: return &scissor.enabled;
         case GL_FRAMEBUFFER_SRGB: return &framebuffer_srgb;
         case GL_BLEND: return &blend;
+        case GL_POLYGON_STIPPLE: return &stipple_enabled;
         case GL_ALPHA_TEST: return &alpha_test.enabled;
         case GL_FOG: return &fog_enabled;
         case GL_LIGHTING: return &lighting;
@@ -765,11 +779,12 @@ struct Context {
                 for (auto *state : winding)
                     if (state) state->Release();
         if (layout) layout->Release();
-        for (auto &alpha : pixel_shaders)
-            for (auto &facing : alpha)
-                for (auto &variants : facing)
-                    for (auto *shader : variants)
-                        if (shader) shader->Release();
+        for (auto &stipple_variants : pixel_shaders)
+            for (auto &alpha : stipple_variants)
+                for (auto &facing : alpha)
+                    for (auto &variants : facing)
+                        for (auto *shader : variants)
+                            if (shader) shader->Release();
         if (fragment_buffer) fragment_buffer->Release();
         if (sample_view) sample_view->Release();
         for (auto *sampler : samplers)
@@ -969,7 +984,7 @@ struct Context {
         return acquire_buffers();
     }
 
-    bool initialize_draw(ID3D11PixelShader **shader = nullptr, TextureMode texture_mode = TextureMode::none, bool two_sided_draw = false, bool use_fog = true, bool alpha_test_draw = false)
+    bool initialize_draw(ID3D11PixelShader **shader = nullptr, TextureMode texture_mode = TextureMode::none, bool two_sided_draw = false, bool use_fog = true, bool alpha_test_draw = false, bool stippled = false)
     {
         HMODULE compiler = LoadLibraryExW(L"d3dcompiler_47.dll", nullptr,
                                           LOAD_LIBRARY_SEARCH_SYSTEM32);
@@ -984,8 +999,13 @@ struct Context {
             " float fogCoord : TEXCOORD1, float4 back : COLOR1) {"
             " V o; o.p = p; o.c = c; o.uv = uv; o.fogCoord = fogCoord; o.back = back; return o; }"
             "cbuffer Fragment : register(b0) { float4 fogColor; float scale, offset, density, mode;"
-            " float explicitCoord, alphaFunc, alphaRef; };"
-            "float4 shade(float4 c, float fogCoord) {\n"
+            " float explicitCoord, alphaFunc, alphaRef; uint height; uint4 pattern[8]; };"
+            "float4 shade(float4 c, float fogCoord, float2 position) {\n"
+            "#if STIPPLE\n"
+            " uint y = (height - 1u - (uint)position.y) & 31u;"
+            " uint bits = pattern[y >> 2][y & 3u];"
+            " if (((bits >> ((uint)position.x & 31u)) & 1u) == 0u) discard;\n"
+            "#endif\n"
             "#if ALPHA_TEST\n"
             // The ICD exposes eight alpha bits. Compare in the drawable's
             // fixed-point precision, before blending or depth/stencil writes.
@@ -1016,20 +1036,21 @@ struct Context {
             "#define PRIMARY i.c\n"
             "#endif\n"
             "float4 ps(V i FACING) : SV_Target {"
-            " return shade(PRIMARY, i.fogCoord); }"
+            " return shade(PRIMARY, i.fogCoord, i.p.xy); }"
             "Texture2D image : register(t0); SamplerState pointOrLinear : register(s0);"
             "float4 sample_ps(V i FACING) : SV_Target {"
-            " return shade(PRIMARY * image.Sample(pointOrLinear, i.uv), i.fogCoord); }"
+            " return shade(PRIMARY * image.Sample(pointOrLinear, i.uv), i.fogCoord, i.p.xy); }"
             "float4 decal_ps(V i FACING) : SV_Target {"
             " float4 c = PRIMARY; float4 texel = image.Sample(pointOrLinear, i.uv);"
-            " return shade(float4(lerp(c.rgb, texel.rgb, texel.a), c.a), i.fogCoord); }"
+            " return shade(float4(lerp(c.rgb, texel.rgb, texel.a), c.a), i.fogCoord, i.p.xy); }"
             "float4 replace_rgba_ps(V i FACING) : SV_Target {"
-            " return shade(image.Sample(pointOrLinear, i.uv), i.fogCoord); }"
+            " return shade(image.Sample(pointOrLinear, i.uv), i.fogCoord, i.p.xy); }"
             "float4 replace_rgb_ps(V i FACING) : SV_Target {"
-            " return shade(float4(image.Sample(pointOrLinear, i.uv).rgb, PRIMARY.a), i.fogCoord); }";
+            " return shade(float4(image.Sample(pointOrLinear, i.uv).rgb, PRIMARY.a), i.fogCoord, i.p.xy); }";
         if (shader) {
             const char *entries[] = {"ps", "sample_ps", "decal_ps", "replace_rgba_ps", "replace_rgb_ps"};
             const D3D_SHADER_MACRO macros[] = {
+                {"STIPPLE", stippled ? "1" : "0"},
                 {"USE_FOG", use_fog && fog_enabled ? "1" : "0"},
                 {"ALPHA_TEST", alpha_test_draw ? "1" : "0"},
                 {"TWO_SIDED", two_sided_draw ? "1" : "0"}, {nullptr, nullptr}
@@ -1077,7 +1098,7 @@ HRESULT Context::draw_clear(const D3D11_RECT &rect, bool color_clear, UINT aspec
     if (!prepare_draw_shaders())
         return E_FAIL;
     // Use the untextured, unfogged color shader for a scissored color clear.
-    auto *&shader = pixel_shaders[0][0][0][0];
+    auto *&shader = pixel_shaders[0][0][0][0][0];
     if (color_clear && !shader && !initialize_draw(&shader, TextureMode::none, false, false))
         return E_FAIL;
 
@@ -3147,12 +3168,13 @@ bool submit_vertex_batch(DrawKind kind)
     }
     const bool two_sided = polygons && current->lighting && current->two_sided;
     const auto &alpha = current->alpha_test;
-    auto &shader = current->pixel_shaders[alpha.enabled][two_sided][current->fog_enabled][static_cast<unsigned>(texture_mode)];
-    if (!shader && !current->initialize_draw(&shader, texture_mode, two_sided, true, alpha.enabled)) {
+    const bool stippled = polygons && current->stipple_enabled;
+    auto &shader = current->pixel_shaders[stippled][alpha.enabled][two_sided][current->fog_enabled][static_cast<unsigned>(texture_mode)];
+    if (!shader && !current->initialize_draw(&shader, texture_mode, two_sided, true, alpha.enabled, stippled)) {
         set_error(GL_INVALID_OPERATION);
         return false;
     }
-    if (current->fog_enabled || alpha.enabled) {
+    if (current->fog_enabled || alpha.enabled || stippled) {
         if (!current->fragment_buffer) {
             D3D11_BUFFER_DESC desc = {};
             desc.ByteWidth = sizeof(FragmentConstants);
@@ -3170,7 +3192,9 @@ bool submit_vertex_batch(DrawKind kind)
         const GLfloat scale = fog.start == fog.end ? 1.0f : -1.0f / (fog.end - fog.start);
         FragmentConstants constants = {{}, scale, -fog.end * scale, fog.density, fog.mode,
                                        fog.source == GL_FOG_COORDINATE_EXT ? 1.0f : 0.0f,
-                                       static_cast<GLfloat>(alpha.func - GL_NEVER), alpha.ref, 0};
+                                       static_cast<GLfloat>(alpha.func - GL_NEVER), alpha.ref, current->height, {}};
+        if (stippled)
+            std::copy(current->stipple.begin(), current->stipple.end(), constants.stipple_rows);
         memcpy(constants.color, fog.color, sizeof(constants.color));
         dc->UpdateSubresource(current->fragment_buffer, 0, nullptr, &constants, 0, 0);
     }
@@ -3296,7 +3320,7 @@ bool submit_vertex_batch(DrawKind kind)
     dc->IASetVertexBuffers(0, 1, &current->vertex_buffer, &stride, &offset);
     dc->VSSetShader(current->vs, nullptr, 0);
     dc->PSSetShader(shader, nullptr, 0);
-    ID3D11Buffer *fragment_buffer = (current->fog_enabled || alpha.enabled) ? current->fragment_buffer : nullptr;
+    ID3D11Buffer *fragment_buffer = (current->fog_enabled || alpha.enabled || stippled) ? current->fragment_buffer : nullptr;
     dc->PSSetConstantBuffers(0, 1, &fragment_buffer);
     dc->PSSetShaderResources(0, 1, &srv);
     dc->PSSetSamplers(0, 1, &sampler);
@@ -3381,6 +3405,64 @@ void draw_bitmap(GLsizei width, GLsizei height, const GLfloat *placement, Bitmap
     submit_vertex_batch(DrawKind::bitmap);
 }
 
+uint64_t bitmap_pitch(const PixelStoreState &store, GLsizei width)
+{
+    const uint64_t row_bits = store.row_length ? store.row_length : width;
+    const uint64_t alignment = store.alignment;
+    return ((row_bits + 7) / 8 + alignment - 1) & ~(alignment - 1);
+}
+
+void APIENTRY polygon_stipple(const GLubyte *bits)
+{
+    if (!outside_primitive() || !bits)
+        return;
+    const auto &store = current->unpack;
+    const BitmapView view = {bits, bitmap_pitch(store, 32), static_cast<uint64_t>(store.skip_rows),
+                             static_cast<uint64_t>(store.skip_pixels), store.lsb_first != GL_FALSE};
+    StipplePattern pattern{};
+    for (unsigned y = 0; y < 32; ++y)
+        for (unsigned x = 0; x < 32; ++x)
+            if (view.pixel(x, y))
+                pattern[y] |= 1u << x;
+    if (current->compiling && !current->list_depth) {
+        ListCommand command{ListOp::polygon_stipple};
+        auto &list = current->pending_list;
+        if (!current->compile_failed && sizeof(pattern) <= max_list_payload_bytes - list.payload_bytes)
+            command.bitmap.reset(new (std::nothrow) GLubyte[sizeof(pattern)]);
+        if (command.bitmap) {
+            memcpy(command.bitmap.get(), pattern.data(), sizeof(pattern));
+            list.payload_bytes += sizeof(pattern);
+        } else {
+            current->compile_failed = true;
+            set_error(GL_OUT_OF_MEMORY);
+        }
+        if (record_list_command(std::move(command)))
+            return;
+    }
+    current->stipple = pattern;
+}
+
+void APIENTRY get_polygon_stipple(GLubyte *bits)
+{
+    if (!outside_primitive() || !bits)
+        return;
+    const auto &store = current->pack;
+    const uint64_t pitch = bitmap_pitch(store, 32);
+    for (unsigned y = 0; y < 32; ++y) {
+        auto *row = bits + (uint64_t(store.skip_rows) + y) * pitch;
+        for (unsigned x = 0; x < 32; ++x) {
+            const unsigned bit = static_cast<unsigned>(store.skip_pixels) + x;
+            const unsigned shift = bit % 8;
+            const unsigned mask = 1u << (store.lsb_first ? shift : 7 - shift);
+            auto &byte = row[bit / 8];
+            if (current->stipple[y] & (1u << x))
+                byte |= mask;
+            else
+                byte &= ~mask;
+        }
+    }
+}
+
 void APIENTRY bitmap(GLsizei width, GLsizei height, GLfloat xorig, GLfloat yorig,
                      GLfloat xmove, GLfloat ymove, const GLubyte *bits)
 {
@@ -3391,9 +3473,7 @@ void APIENTRY bitmap(GLsizei width, GLsizei height, GLfloat xorig, GLfloat yorig
         return;
     }
     const auto &unpack = current->unpack;
-    const uint64_t row_bits = unpack.row_length ? unpack.row_length : width;
-    const uint64_t alignment = unpack.alignment;
-    const uint64_t pitch = ((row_bits + 7) / 8 + alignment - 1) & ~(alignment - 1);
+    const uint64_t pitch = bitmap_pitch(unpack, width);
     const BitmapView view = {width && height ? bits : nullptr, pitch,
                              static_cast<uint64_t>(unpack.skip_rows), static_cast<uint64_t>(unpack.skip_pixels),
                              unpack.lsb_first != GL_FALSE};
@@ -3493,7 +3573,7 @@ void APIENTRY set_capability(GLenum capability)
     }
     if ((capability == GL_FRAMEBUFFER_SRGB || capability == GL_BLEND || capability == GL_ALPHA_TEST ||
          capability == GL_STENCIL_TEST || capability == GL_TEXTURE_2D || capability == GL_FOG ||
-         capability == GL_COLOR_MATERIAL ||
+         capability == GL_COLOR_MATERIAL || capability == GL_POLYGON_STIPPLE ||
          capability == GL_CLIP_PLANE0 || capability == GL_TEXTURE_GEN_S ||
          capability == GL_TEXTURE_GEN_T || capability == GL_SCISSOR_TEST) &&
         record_list_command({enabled ? ListOp::enable : ListOp::disable, capability}))
@@ -4193,6 +4273,10 @@ void APIENTRY push_attrib(GLbitfield mask)
     // Save the groups this ICD implements, including when selected by GL_ALL_ATTRIB_BITS.
     auto &saved = current->attribs[current->attrib_depth++];
     saved.mask = mask;
+    if (mask & GL_POLYGON_STIPPLE_BIT)
+        saved.stipple = current->stipple;
+    if (mask & GL_POLYGON_BIT)
+        saved.stipple_enabled = current->stipple_enabled;
     if (mask & GL_SCISSOR_BIT)
         saved.scissor = current->scissor;
     if (mask & GL_DEPTH_BUFFER_BIT) {
@@ -4257,6 +4341,10 @@ void APIENTRY pop_attrib()
         return;
     }
     const auto &saved = current->attribs[--current->attrib_depth];
+    if (saved.mask & GL_POLYGON_STIPPLE_BIT)
+        current->stipple = saved.stipple;
+    if (saved.mask & GL_POLYGON_BIT)
+        current->stipple_enabled = saved.stipple_enabled;
     if (saved.mask & GL_SCISSOR_BIT)
         current->scissor = saved.scissor;
     if (saved.mask & GL_DEPTH_BUFFER_BIT) {
@@ -4346,6 +4434,11 @@ void replay_list(GLuint name)
         case ListOp::rectangle: rectangle(v[0], v[1], v[2], v[3]); break;
         case ListOp::raster_position:
             raster_pos2i(static_cast<GLint>(command.plane[0]), static_cast<GLint>(command.plane[1]));
+            break;
+        case ListOp::polygon_stipple:
+            if (!outside_primitive())
+                break;
+            memcpy(current->stipple.data(), command.bitmap.get(), sizeof(current->stipple));
             break;
         case ListOp::bitmap:
             draw_bitmap(command.first, command.second, v,
@@ -4756,6 +4849,8 @@ const osvgpu_gl_dispatch &dispatch()
         osvgpu_gl_dispatch entries = {OSVGPU_GL_DISPATCH_COUNT, {}};
         for (PROC &slot : entries.slots)
             slot = reinterpret_cast<PROC>(unsupported);
+        entries.slots[OSVGPU_GL_POLYGON_STIPPLE] = reinterpret_cast<PROC>(polygon_stipple);
+        entries.slots[OSVGPU_GL_GET_POLYGON_STIPPLE] = reinterpret_cast<PROC>(get_polygon_stipple);
         entries.slots[OSVGPU_GL_BITMAP] = reinterpret_cast<PROC>(bitmap);
         entries.slots[OSVGPU_GL_RECTI] = reinterpret_cast<PROC>(rect_i);
         entries.slots[OSVGPU_GL_RASTER_POS2I] = reinterpret_cast<PROC>(raster_pos2i);
