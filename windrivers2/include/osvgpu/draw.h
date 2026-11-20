@@ -100,6 +100,12 @@ struct osvgpu_wddm_draw {
     struct osvgpu_stencil_state stencil;
     uint32_t depth_bias, slope_scaled_depth_bias, depth_bias_clamp;
 };
+/* Internal geometry qualification packet. The miniport has no dispatch for it. */
+#define OSVGPU_WDDM_COMMAND_GEOMETRY_DRAW 16u
+struct osvgpu_wddm_geometry_draw {
+    struct osvgpu_wddm_draw draw;
+    uint32_t gs, gs_bytes, gs_gprs;
+};
 #define OSVGPU_WDDM_COMMAND_MRT_DRAW 13u
 #define OSVGPU_WDDM_COMMAND_INDEXED_MRT_DRAW 14u
 #define OSVGPU_DRAW_COLOR_TARGETS 8u
@@ -177,6 +183,9 @@ int osvgpu_encode_c997_backed_draw(const osvgpu_twod_surface *linear,
     uint32_t width, uint32_t height, const uint32_t *draw, size_t draw_words,
     uint32_t *push, size_t capacity, size_t *written);
 
+int osvgpu_encode_c997_geometry_draw(const struct osvgpu_wddm_geometry_draw *,
+    size_t packet_bytes, const struct osvgpu_draw_allocation *, size_t allocation_count,
+    uint32_t *push, size_t capacity, size_t *written);
 int osvgpu_encode_c997_draw(const struct osvgpu_wddm_draw *,
     const struct osvgpu_draw_allocation *, size_t allocation_count,
     uint32_t *push, size_t capacity, size_t *written);

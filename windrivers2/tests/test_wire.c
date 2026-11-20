@@ -7921,11 +7921,13 @@ static void test_c997_program(void)
 {
     uint32_t push[OSVGPU_C997_PROGRAM_DWORDS + 1u];
     size_t count;
-    for (unsigned stage = 0; stage < 2; ++stage) {
-        uint32_t type = stage ? 1 : 5;
+    for (unsigned stage = 0; stage < 3; ++stage) {
+        const uint32_t types[] = {5, 1, 4};
+        const uint32_t groups[] = {4, 0, 3};
+        uint32_t type = types[stage];
         memset(push, 0xcc, sizeof(push));
         expect_int("program encode", osvgpu_encode_c997_program(
-            UINT64_C(0x1234567800), stage, 24, stage ? 112 : 256,
+            UINT64_C(0x1234567800), stage, 24, stage == 1 ? 112 : 256,
             push, OSVGPU_C997_PROGRAM_DWORDS, &count), OSVGPU_OK);
         expect_u32("program words", (uint32_t)count, 11);
         expect_u32("program class", push[1], 0xc997);
@@ -7937,11 +7939,11 @@ static void test_c997_program(void)
         expect_u32("program address count", (push[4] >> 16) & 0x1fff, 3);
         expect_u32("program upper", push[5], 0x12);
         expect_u32("program lower", push[6], 0x34567800);
-        expect_u32("program prefetch", push[7], stage ? 1 : 2);
+        expect_u32("program prefetch", push[7], stage == 1 ? 1 : 2);
         expect_u32("program register method", (push[8] & 0x1fff) * 4, 0x200c + 64*type);
         expect_u32("program register count", (push[8] >> 16) & 0x1fff, 2);
         expect_u32("program gprs", push[9], 24);
-        expect_u32("program binding", push[10], stage ? 0 : 4);
+        expect_u32("program binding", push[10], groups[stage]);
         expect_u32("program capacity guard", push[11], 0xcccccccc);
     }
     expect_int("program prefetch clamp", osvgpu_encode_c997_program(0x1000,1,24,65536,push,11,&count),OSVGPU_OK);
@@ -7949,7 +7951,7 @@ static void test_c997_program(void)
     memset(push,0xcc,sizeof(push));
     expect_int("program bad alignment",osvgpu_encode_c997_program(0x1001,1,24,112,push,11,&count),OSVGPU_ERR_RANGE);
     expect_u32("program untouched",push[0],0xcccccccc);
-    expect_int("program bad stage",osvgpu_encode_c997_program(0x1000,2,24,112,push,11,&count),OSVGPU_ERR_RANGE);
+    expect_int("program bad stage",osvgpu_encode_c997_program(0x1000,3,24,112,push,11,&count),OSVGPU_ERR_RANGE);
     expect_int("program bad gprs",osvgpu_encode_c997_program(0x1000,1,256,112,push,11,&count),OSVGPU_ERR_RANGE);
     expect_int("program short buffer",osvgpu_encode_c997_program(0x1000,1,24,112,push,10,&count),OSVGPU_ERR_RANGE);
     expect_int("program VA wrap",osvgpu_encode_c997_program(OSVGPU_GPFIFO_GPU_VA_LIMIT-128,1,24,112,push,11,&count),OSVGPU_ERR_RANGE);

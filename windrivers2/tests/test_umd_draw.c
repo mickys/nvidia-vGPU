@@ -8,6 +8,7 @@ static BOOLEAN WINAPI test_present_provider_enabled(REGHANDLE, UCHAR, ULONGLONG)
 static ULONG WINAPI test_present_event(REGHANDLE, UCHAR, ULONGLONG, PCWSTR);
 #define EventProviderEnabled test_present_provider_enabled
 #define EventWriteString test_present_event
+#define OSVGPU_INTERNAL_GEOMETRY_DRAW 1
 #include "../src/um/osvgpu_umd_stub.c"
 #undef EventWriteString
 #undef EventProviderEnabled
@@ -1619,8 +1620,14 @@ static void test_tutorial07_draw(void)
     puts("Tutorial07 indexed draw state and missing-t0 control passed");
 }
 
+#include "test_umd_geometry.inc"
+
 int main(int argc, char **argv)
 {
+    if (argc == 5 && !strcmp(argv[1], "--geometry")) {
+        test_geometry_draw(argv[2], argv[3], argv[4]);
+        return 0;
+    }
     if (argc == 3 && (!strcmp(argv[1], "--rgba8-4x-on") ||
             !strcmp(argv[1], "--rgba8-4x-off") ||
             !strcmp(argv[1], "--rgba8-4x-release") ||
@@ -1647,7 +1654,7 @@ int main(int argc, char **argv)
         return 0;
     }
     if (argc != 1) {
-        fprintf(stderr, "Usage: %s [--rgba8-4x-on|--rgba8-4x-off|--rgba8-4x-release|--rgba8-4x-compiled <absolute-umd-path>]\n", argv[0]);
+        fprintf(stderr, "Usage: %s [--rgba8-4x-on|--rgba8-4x-off|--rgba8-4x-release|--rgba8-4x-compiled <absolute-umd-path>]\n       %s --geometry <VS.dxbc> <GS.dxbc> <PS.dxbc>\n", argv[0], argv[0]);
         return 2;
     }
 #if OSVGPU_EXPERIMENTAL_D3D10_1

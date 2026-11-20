@@ -3489,7 +3489,7 @@ int osvgpu_gpfifo_ring_reserve(uint32_t put, uint32_t get, uint32_t capacity,
  * NV9097 method set. The target VA/pitch must meet the 128-byte RT alignment
  * rules. rgba contains the four IEEE-754 clear-value bit patterns. */
 #define OSVGPU_C997_PROGRAM_DWORDS 11u
-/* stage is 1 for vertex, 0 for pixel. Address names the 128-byte SPH,
+/* stage is 0 for pixel, 1 for vertex, 2 for geometry. Address names the 128-byte SPH,
  * followed immediately by code_bytes of SM89 instructions. This emits program
  * binding only; caller must initialize graphics/SPH state before use. */
 int osvgpu_encode_c997_program(uint64_t header_gpu_va, uint32_t stage,
