@@ -43,6 +43,23 @@ static int fail(char *error, uint32_t bytes, int status, const char *message)
     return status;
 }
 
+/* The pinned vkd3d SPIR-V backend drops both decorations for this mode.
+ * Inspect the declarations after osvgpu_shader_validate checks framing. */
+static bool has_noperspective_centroid(const uint32_t *code, uint32_t count)
+{
+    for (uint32_t offset = 2; offset < count;) {
+        const uint32_t token = code[offset];
+        const uint32_t opcode = token & 0x7ffu;
+        const uint32_t interpolation = (token >> 11) & 0xfu;
+        /* DCL_INPUT_PS, DCL_INPUT_PS_SIV and LINEAR_NOPERSPECTIVE_CENTROID. */
+        if ((opcode == 0x62u || opcode == 0x64u) && interpolation == 5)
+            return true;
+        /* CUSTOMDATA stores the length in the next token. */
+        offset += opcode == 53u ? code[offset + 1] : (token >> 24) & 0x7fu;
+    }
+    return false;
+}
+
 /* Admit only the resource-free SM4 triangle passthrough form until the
  * bridge validates more GS operands and provides their runtime contracts.
  * Match complete DXBC instructions, including operand encodings. Token
@@ -145,6 +162,9 @@ OSVGPU_COMPILER_API int osvgpu_compiler_compile(const struct osvgpu_compile_requ
         count != in->dwords || stage != in->stage)
         return fail(error, error_bytes, OSVGPU_COMPILE_INVALID, "Invalid compiler request or output ownership");
     memset(out, 0, sizeof(*out)); out->size = sizeof(*out); out->abi = OSVGPU_COMPILER_ABI;
+    if (stage == OSVGPU_SHADER_PIXEL && has_noperspective_centroid(in->code, count))
+        return fail(error, error_bytes, OSVGPU_COMPILE_UNSUPPORTED,
+            "Pixel input noperspective centroid interpolation is unsupported");
     const bool geometry = stage == OSVGPU_SHADER_GEOMETRY;
     if (geometry && !geometry_passthrough(in))
         return fail(error, error_bytes, OSVGPU_COMPILE_UNSUPPORTED,
