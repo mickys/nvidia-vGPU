@@ -184,11 +184,8 @@ static HRESULT osvgpu_generate_mips(osvgpu_umd_srv *view)
     const BOOL srgb = osvgpu_rgba8_is_srgb(view->format);
     double decoded[256];
     if (srgb) {
-        for (UINT i = 0; i < 256; ++i) {
-            const double value = i / 255.0;
-            decoded[i] = value <= 0.04045 ? value / 12.92 :
-                pow((value + 0.055) / 1.055, 2.4);
-        }
+        for (UINT i = 0; i < 256; ++i)
+            decoded[i] = osvgpu_srgb_to_linear(i / 255.0);
     }
     const UINT end = view->first_mip + view->mip_count;
     for (UINT mip = view->first_mip + 1; SUCCEEDED(status) && mip < end; mip++) {

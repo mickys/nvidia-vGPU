@@ -278,6 +278,67 @@ static void APIENTRY osvgpu_copy_resource(D3D10DDI_HDEVICE h,
     osvgpu_copy_result(device, status);
 }
 
+/* The backing stores encoded bytes. Quantize the linear average by
+ * comparing it with the decoded midpoints of adjacent sRGB codes. */
+static BYTE osvgpu_srgb_resolve_channel(UINT64 sum, const UINT64 midpoints[255])
+{
+    UINT low = 0, high = 255;
+    while (low < high) {
+        const UINT mid = (low + high) / 2;
+        if (sum + 3u < midpoints[mid]) high = mid;
+        else low = mid + 1;
+    }
+    return (BYTE)low;
+}
+
+static int osvgpu_resolve_rgba8_srgb(const osvgpu_umd_resource_desc *src_desc,
+    const BYTE *src, const osvgpu_umd_resource_desc *dst_desc, BYTE *dst)
+{
+    struct osvgpu_mip_layout samples, tiled;
+    if (osvgpu_rgba8_4x_layout_make(src_desc->width, src_desc->height, &samples))
+        return -1;
+    if (dst_desc->flags) {
+        if (osvgpu_mip_layout_from_resource(dst_desc->format, dst_desc->width,
+                dst_desc->height, dst_desc->pitch, dst_desc->allocation_bytes,
+                dst_desc->flags, &tiled) || tiled.count != 1)
+            return -1;
+    } else if (dst_desc->pitch < dst_desc->width * 4u ||
+        (UINT64)(dst_desc->height - 1) * dst_desc->pitch + dst_desc->width * 4u >
+        dst_desc->allocation_bytes)
+        return -1;
+
+    /* Fixed-point sums make the result invariant under sample permutation.
+     * Allow three least-significant units in the comparison for four
+     * rounded inputs and the midpoint, so exact ties round upward. */
+    const double scale = 0x1p48;
+    UINT64 decoded[256], midpoints[255];
+    for (UINT i = 0; i < 256; ++i)
+        decoded[i] = (UINT64)(osvgpu_srgb_to_linear(i / 255.0) * scale + 0.5);
+    for (UINT i = 0; i < 255; ++i)
+        midpoints[i] = (UINT64)(osvgpu_srgb_to_linear((i + 0.5) / 255.0) * 4.0 * scale + 0.5);
+    for (UINT y = 0; y < dst_desc->height; ++y) {
+        for (UINT x = 0; x < dst_desc->width; ++x) {
+            UINT offset = y * dst_desc->pitch + x * 4u;
+            if (dst_desc->flags && osvgpu_mip_texel_offset(&tiled, 0, x, y, &offset))
+                return -1;
+            UINT64 rgb[3] = {0};
+            UINT alpha = 0;
+            for (UINT sample = 0; sample < 4; ++sample) {
+                UINT src_offset;
+                if (osvgpu_rgba8_4x_sample_offset(&samples, x, y, sample, &src_offset))
+                    return -1;
+                for (UINT channel = 0; channel < 3; ++channel)
+                    rgb[channel] += decoded[src[src_offset + channel]];
+                alpha += src[src_offset + 3];
+            }
+            for (UINT channel = 0; channel < 3; ++channel)
+                dst[offset + channel] = osvgpu_srgb_resolve_channel(rgb[channel], midpoints);
+            dst[offset + 3] = (BYTE)((alpha + 2) / 4);
+        }
+    }
+    return 0;
+}
+
 /* Resolve the internal color layout through scheduler-ordered CPU mappings.
  * A linear DEFAULT texture can subsequently be sampled or copied to staging. */
 static void APIENTRY osvgpu_resolve_subresource(D3D10DDI_HDEVICE h,
@@ -291,14 +352,22 @@ static void APIENTRY osvgpu_resolve_subresource(D3D10DDI_HDEVICE h,
     D3DDDICB_LOCK read = {0}, write = {0};
     D3DKMT_HANDLE locked[2];
     UINT count = 0;
+    const BOOL srgb = format == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
+    const UINT tiled_one_mip = OSVGPU_UMD_RESOURCE_TILED_MIPS |
+        (1u << OSVGPU_UMD_RESOURCE_MIP_SHIFT);
     if (!device || !device->qualify_rgba8_4x || !src || !dst ||
         src->device != device || dst->device != device ||
         !src->allocated || !dst->allocated || src->allocation == dst->allocation ||
         src->mapped || dst->mapped || !src->pixels || !dst->pixels ||
+        src->usage != D3D10_DDI_USAGE_DEFAULT || src->presentable || src->misc_flags ||
         dst->usage != D3D10_DDI_USAGE_DEFAULT || dst->presentable || dst->misc_flags ||
-        src_sub || dst_sub || format != DXGI_FORMAT_R8G8B8A8_UNORM ||
+        src_sub || dst_sub || (!srgb && format != DXGI_FORMAT_R8G8B8A8_UNORM) ||
         src->format != format || dst->format != format ||
-        src->desc.flags != OSVGPU_UMD_RESOURCE_RGBA8_4X || dst->desc.flags ||
+        src->desc.format != DXGI_FORMAT_R8G8B8A8_UNORM ||
+        dst->desc.format != DXGI_FORMAT_R8G8B8A8_UNORM ||
+        src->desc.flags != OSVGPU_UMD_RESOURCE_RGBA8_4X ||
+        (dst->desc.flags && !(srgb && dst->desc.flags == tiled_one_mip)) ||
+        (srgb && (dst->linear_mip_count || dst->linear_array_size)) ||
         src->desc.width != dst->desc.width || src->desc.height != dst->desc.height ||
         !osvgpu_rgba8_4x_backing_matches(src->desc.width, src->desc.height,
             src->desc.pitch, src->desc.allocation_bytes) ||
@@ -323,9 +392,10 @@ static void APIENTRY osvgpu_resolve_subresource(D3D10DDI_HDEVICE h,
     const ULONG_PTR a = (ULONG_PTR)read.pData, b = (ULONG_PTR)write.pData;
     if (!b || (a <= b ? b - a < src->desc.allocation_bytes :
                         a - b < dst->desc.allocation_bytes) ||
-        osvgpu_rgba8_4x_resolve_linear(src->desc.width, src->desc.height,
+        (srgb ? osvgpu_resolve_rgba8_srgb(&src->desc, read.pData, &dst->desc, write.pData) :
+         osvgpu_rgba8_4x_resolve_linear(src->desc.width, src->desc.height,
             read.pData, src->desc.allocation_bytes, write.pData,
-            dst->desc.pitch, dst->desc.allocation_bytes))
+            dst->desc.pitch, dst->desc.allocation_bytes)))
         status = E_FAIL;
 release:;
     D3DDDICB_UNLOCK unlock = {0};

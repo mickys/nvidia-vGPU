@@ -25,6 +25,10 @@ static osvgpu_wddm_command depth_retry_command;
 static osvgpu_umd_resource_desc depth_desc;
 static uint32_t *depth_samples;
 static BOOL depth_draw_fixture;
+static unsigned srgb_allocations, srgb_deallocations, srgb_lock_attempts, srgb_unlocks;
+static unsigned srgb_locked;
+static BOOL srgb_fail_write;
+static uint8_t srgb_maps[3][4096];
 static unsigned depth_draws, depth_draw_hits;
 static UINT64 msaa_fence;
 static uint8_t msaa_mappings[7][4096];
@@ -188,6 +192,20 @@ static HRESULT APIENTRY allocate_msaa(HANDLE handle, D3DDDICB_ALLOCATE *args)
     D3DDDI_ALLOCATIONINFO2 *info = args->pAllocationInfo2;
     const osvgpu_umd_resource_desc *desc = info->pPrivateDriverData;
     assert(info->PrivateDriverDataSize == sizeof(*desc) && !info->Flags.Primary);
+    const ULONG_PTR runtime = (ULONG_PTR)args->hResource;
+    if (runtime >= 11 && runtime <= 14) {
+        const UINT expected_flags[] = {OSVGPU_UMD_RESOURCE_RGBA8_4X, OSVGPU_UMD_RESOURCE_RGBA8_4X,
+            OSVGPU_UMD_RESOURCE_TILED_MIPS | (1u << OSVGPU_UMD_RESOURCE_MIP_SHIFT), 0};
+        const UINT expected_pitch[] = {6400, 128, 64, 256};
+        assert(runtime == 11 + srgb_allocations &&
+            desc->format == DXGI_FORMAT_R8G8B8A8_UNORM &&
+            desc->width == (runtime == 11 ? 800u : 9u) && desc->height == (runtime == 11 ? 600u : 5u));
+        assert(desc->flags == expected_flags[srgb_allocations] &&
+            desc->pitch == expected_pitch[srgb_allocations] &&
+            desc->allocation_bytes == (runtime == 11 ? 7680000u : 4096u));
+        info->hAllocation = (D3DKMT_HANDLE)(520 + srgb_allocations++);
+        return S_OK;
+    }
     if (args->hResource == (HANDLE)8) {
         assert(desc->format == DXGI_FORMAT_D24_UNORM_S8_UINT &&
             desc->version == OSVGPU_UMD_RESOURCE_VERSION &&
@@ -257,6 +275,12 @@ static HRESULT APIENTRY allocate_msaa(HANDLE handle, D3DDDICB_ALLOCATE *args)
 static HRESULT APIENTRY deallocate_msaa(HANDLE handle, const D3DDDICB_DEALLOCATE *args)
 {
     assert(handle == (HANDLE)2);
+    const ULONG_PTR runtime = (ULONG_PTR)args->hResource;
+    if (runtime >= 11 && runtime <= 14) {
+        assert(runtime == 11 + srgb_deallocations && srgb_deallocations < srgb_allocations && !srgb_locked);
+        ++srgb_deallocations;
+        return S_OK;
+    }
     if (args->hResource == (HANDLE)8) {
         assert(live_depth_allocation && depth_residency_refs == depth_evictions);
         assert(!args->NumAllocations && !args->HandleList);
@@ -685,6 +709,19 @@ static HRESULT APIENTRY render_msaa(HANDLE handle, D3DDDICB_RENDER *args)
 static HRESULT APIENTRY lock_msaa(HANDLE handle, D3DDDICB_LOCK *args)
 {
     assert(handle == (HANDLE)2);
+    if (args->hAllocation >= 521 && args->hAllocation <= 523) {
+        ++srgb_lock_attempts;
+        assert(args->Flags.LockEntire && !args->Flags.DonotWait);
+        if (args->hAllocation == 521) {
+            assert(!srgb_locked && args->Flags.ReadOnly && !args->Flags.WriteOnly);
+        } else {
+            assert(srgb_locked == 1 && args->Flags.WriteOnly && !args->Flags.ReadOnly);
+            if (srgb_fail_write) return E_FAIL;
+        }
+        ++srgb_locked;
+        args->pData = srgb_maps[args->hAllocation - 521];
+        return S_OK;
+    }
     ++msaa_locks;
     assert(msaa_clears == 1 &&
         args->Flags.LockEntire && !args->Flags.DonotWait);
@@ -705,6 +742,15 @@ static HRESULT APIENTRY lock_msaa(HANDLE handle, D3DDDICB_LOCK *args)
 
 static HRESULT APIENTRY unlock_msaa(HANDLE handle, const D3DDDICB_UNLOCK *args)
 {
+    if (srgb_locked) {
+        assert(handle == (HANDLE)2 && args->NumAllocations == srgb_locked &&
+            args->phAllocations[0] == 521);
+        if (srgb_locked == 2)
+            assert(args->phAllocations[1] == 522 || args->phAllocations[1] == 523);
+        srgb_locked = 0;
+        ++srgb_unlocks;
+        return S_OK;
+    }
     assert(handle == (HANDLE)2 && args->NumAllocations == msaa_locked);
     assert(args->phAllocations[0] == 501);
     if (!msaa_fail_write) assert(args->phAllocations[1] == 502);
@@ -1264,6 +1310,113 @@ static void test_paired_depth_msaa(D3D10DDI_DEVICEFUNCS *funcs, D3D10DDI_HDEVICE
     puts("RGBA8 4x + D24S8: matching bind, fail-closed malformed handles and mismatch, LESS pass/fail, sample masks, depth writes and 1x recovery passed");
 }
 
+/* Independent one-GOB color address oracle. The seeded samples vary
+ * across pixel, channel and sample, including at both GOB boundaries. */
+static unsigned srgb_fixture_offset(unsigned x, unsigned y, unsigned columns)
+{
+    const unsigned tile = (y / 8) * columns + x / 16;
+    return tile * 512 + ((x / 8) % 2) * 256 + ((y / 4) % 2) * 128 +
+        ((x / 4) % 2) * 64 + (y % 4) * 16 + (x % 4) * 4;
+}
+
+static void test_private_srgb_resolve(const D3D10DDI_DEVICEFUNCS *funcs,
+    D3D10DDI_HDEVICE handle, BOOL enabled)
+{
+    const DXGI_FORMAT format = DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
+    D3D10DDI_MIPINFO mip = {800, 600, 1, 800, 600, 1};
+    D3D10DDIARG_CREATERESOURCE args = {
+        .pMipInfoList = &mip, .ResourceDimension = D3D10DDIRESOURCE_TEXTURE2D,
+        .Usage = D3D10_DDI_USAGE_DEFAULT, .BindFlags = D3D10_DDI_BIND_RENDER_TARGET,
+        .Format = format, .MipLevels = 1, .ArraySize = 1, .SampleDesc = {4, 0},
+    };
+    DXGI_DDI_PRIMARY_DESC primary = {.Flags = DXGI_DDI_PRIMARY_OPTIONAL};
+    args.pPrimaryDesc = &primary;
+    args.BindFlags |= D3D10_DDI_BIND_PRESENT;
+    UINT quality = UINT_MAX, support = UINT_MAX;
+    funcs->pfnCheckMultisampleQualityLevels(handle, format, 4, &quality);
+    funcs->pfnCheckFormatSupport(handle, format, &support);
+    assert(!quality && !(support & (D3D10_DDI_FORMAT_SUPPORT_MULTISAMPLE_RENDERTARGET |
+                                    D3D10_DDI_FORMAT_SUPPORT_MULTISAMPLE_LOAD)));
+    osvgpu_umd_resource resources[3] = {0};
+    const D3D10DDI_HRESOURCE source = {&resources[0]};
+    const D3D10DDI_HRTRESOURCE stock = {(HANDLE)11};
+    assert(funcs->pfnCalcPrivateResourceSize(handle, &args) == (SIZE_T)-1);
+    funcs->pfnCreateResource(handle, &args, source, stock);
+    assert(!srgb_allocations && !resources[0].allocated);
+    args.pPrimaryDesc = NULL;
+    assert(funcs->pfnCalcPrivateResourceSize(handle, &args) == (SIZE_T)-1);
+    args.BindFlags = D3D10_DDI_BIND_RENDER_TARGET;
+    if (!enabled || GetEnvironmentVariableA("OSVGPU_TEST_SRGB_EXPECT_REJECTION", NULL, 0)) {
+        assert(funcs->pfnCalcPrivateResourceSize(handle, &args) == (SIZE_T)-1);
+        funcs->pfnCreateResource(handle, &args, source, stock);
+        assert(!srgb_allocations && !resources[0].allocated);
+        puts("Typed 800x600 sRGB: 4x quality zero, primary and offscreen allocations rejected");
+        return;
+    }
+    assert(funcs->pfnCalcPrivateResourceSize(handle, &args) == sizeof(resources[0]));
+    funcs->pfnCreateResource(handle, &args, source, stock);
+    assert(resources[0].allocated && resources[0].format == format);
+    funcs->pfnDestroyResource(handle, source);
+    assert(srgb_deallocations == 1);
+    mip = (D3D10DDI_MIPINFO){9, 5, 1, 9, 5, 1};
+    funcs->pfnCreateResource(handle, &args, source, (D3D10DDI_HRTRESOURCE){(HANDLE)12});
+
+    const uint8_t input[][4][4] = {
+        {{0,255,16,4},{255,0,32,32},{0,255,64,64},{255,0,128,136}},
+        {{16,2,240,20},{32,5,12,40},{64,9,110,60},{128,14,190,80}},
+        {{9,200,1,255},{10,190,64,0},{11,180,128,33},{12,170,192,32}},
+        {{128,64,32,255},{128,64,32,255},{128,64,32,255},{128,64,32,255}},
+        {{0,4,8,12},{5,7,9,13},{2,6,10,14},{3,5,7,15}},
+    };
+    /* Independent Decimal EOTF/OETF oracle, archived with the replay.
+     * The last pixel exercises exact midpoints on the linear toe. */
+    const uint8_t result[][4] = {
+        {188,188,76,59},{76,8,167,50},{11,185,123,80},{128,64,32,255},{3,6,9,14}
+    };
+    memset(srgb_maps, 0xcd, sizeof(srgb_maps));
+    for (UINT y = 0; y < 5; ++y)
+        for (UINT x = 0; x < 9; ++x)
+            for (UINT s = 0; s < 4; ++s) {
+                const UINT address = srgb_fixture_offset(2*x + s%2, 2*y + s/2, 2);
+                memcpy(srgb_maps[0] + address, input[(x+2*y)%ARRAYSIZE(input)][(s+x+y)%4], 4);
+            }
+
+    osvgpu_umd_device *device = handle.pDrvPrivate;
+    args.SampleDesc.Count = 1;
+    for (UINT i = 1; i <= 2; ++i) {
+        const D3D10DDI_HRESOURCE dst = {&resources[i]};
+        args.BindFlags = i == 1 ? D3D10_DDI_BIND_RENDER_TARGET : D3D10_DDI_BIND_SHADER_RESOURCE;
+        funcs->pfnCreateResource(handle, &args, dst, (D3D10DDI_HRTRESOURCE){(HANDLE)(uintptr_t)(12+i)});
+        assert(resources[i].allocated && resources[i].format == format);
+        uint8_t expected[4096];
+        memset(expected, 0xcd, sizeof(expected));
+        for (UINT y = 0; y < 5; ++y)
+            for (UINT x = 0; x < 9; ++x)
+                memcpy(expected + (i == 1 ? srgb_fixture_offset(x, y, 1) : 256*y+4*x),
+                    result[(x+2*y)%ARRAYSIZE(result)], 4);
+        const UINT before = srgb_lock_attempts;
+        funcs->pfnResourceResolveSubresource(handle, dst, 0, source, 0, DXGI_FORMAT_R8G8B8A8_UNORM);
+        assert(device->last_error == DXGI_ERROR_UNSUPPORTED && srgb_lock_attempts == before);
+        funcs->pfnResourceResolveSubresource(handle, dst, 1, source, 0, format);
+        assert(device->last_error == DXGI_ERROR_UNSUPPORTED && srgb_lock_attempts == before);
+        srgb_fail_write = TRUE;
+        const UINT unlocks = srgb_unlocks;
+        funcs->pfnResourceResolveSubresource(handle, dst, 0, source, 0, format);
+        assert(device->last_error == E_FAIL && srgb_lock_attempts == before + 2 &&
+            srgb_unlocks == unlocks + 1 && !srgb_locked);
+        for (UINT b = 0; b < sizeof(expected); ++b) assert(srgb_maps[i][b] == 0xcd);
+        srgb_fail_write = FALSE;
+        funcs->pfnResourceResolveSubresource(handle, dst, 0, source, 0, format);
+        assert(device->last_error == S_OK && srgb_lock_attempts == before + 4 &&
+            srgb_unlocks == unlocks + 2 && !srgb_locked &&
+            !memcmp(expected, srgb_maps[i], sizeof(expected)));
+    }
+    for (UINT i = 0; i < 3; ++i)
+        funcs->pfnDestroyResource(handle, (D3D10DDI_HRESOURCE){&resources[i]});
+    assert(srgb_deallocations == srgb_allocations && srgb_allocations == 4);
+    puts("Typed sRGB resolve: 45 mixed pixels, four rotated sample positions, tiled and linear pitch, padding and lock retry passed");
+}
+
 #include "test_umd_staging_subresources.inc"
 #include "test_umd_array_sample.inc"
 
@@ -1373,6 +1526,8 @@ static void test_internal_rgba8_4x(PFND3D10DDI_OPENADAPTER open_adapter, BOOL en
     funcs.pfnCheckFormatSupport(handle, DXGI_FORMAT_B8G8R8A8_UNORM, &support);
     assert(!(support & (D3D10_DDI_FORMAT_SUPPORT_MULTISAMPLE_RENDERTARGET |
         D3D10_DDI_FORMAT_SUPPORT_MULTISAMPLE_LOAD)));
+    if (msaa_release || msaa_compiled)
+        test_private_srgb_resolve(&funcs, handle, enabled);
     if (msaa_release) {
         test_release_rgba8_samples(&funcs, handle, args);
         funcs.pfnDestroyDevice(handle);

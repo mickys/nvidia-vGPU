@@ -319,6 +319,11 @@ static BOOL osvgpu_color_view_compatible(const osvgpu_umd_resource *resource,
          osvgpu_rgba8_is_srgb(format));
 }
 
+static double osvgpu_srgb_to_linear(double value)
+{
+    return value <= 0.04045 ? value / 12.92 : pow((value + 0.055) / 1.055, 2.4);
+}
+
 static double osvgpu_linear_to_srgb(double value)
 {
     if (!(value > 0.0)) return 0.0;
@@ -2146,7 +2151,8 @@ static SIZE_T APIENTRY osvgpu_calc_private_resource_size(
     if (args->SampleDesc.Count == 4 && args->Format != DXGI_FORMAT_D24_UNORM_S8_UINT) {
         struct osvgpu_mip_layout layout;
         if (!device->qualify_rgba8_4x || args->SampleDesc.Quality ||
-            args->Format != DXGI_FORMAT_R8G8B8A8_UNORM ||
+            (args->Format != DXGI_FORMAT_R8G8B8A8_UNORM &&
+             args->Format != DXGI_FORMAT_R8G8B8A8_UNORM_SRGB) ||
             args->Usage != D3D10_DDI_USAGE_DEFAULT ||
             args->BindFlags != D3D10_DDI_BIND_RENDER_TARGET ||
             args->MapFlags || args->MiscFlags || args->pPrimaryDesc ||
