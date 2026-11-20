@@ -40,6 +40,7 @@ static unsigned owned_unmaps, owned_page_frees, owned_mdl_frees;
 static unsigned freed_backings;
 static volatile LONG osvgpu_wddm_allocation_callback_sequence;
 static volatile LONG osvgpu_wddm_present_call_count;
+static volatile LONG osvgpu_wddm_qai_sequence;
 static volatile LONG osvgpu_wddm_source_address_count;
 static unsigned setup_calls, owned_calls, external_calls, published;
 static ULONG setup_status;
@@ -51,6 +52,20 @@ static void osvgpu_wddm_record_qword(PCWSTR name, ULONGLONG data)
     if (!wcscmp(name, expected))
         present_status_trace = data;
 }
+
+static void osvgpu_wddm_record_qai(ULONG sequence, PCWSTR field, ULONGLONG value)
+{
+    (void)sequence;
+    (void)field;
+    (void)value;
+}
+
+static void query_time(PLARGE_INTEGER time)
+{
+    time->QuadPart = 0;
+}
+
+#define KeQuerySystemTimePrecise query_time
 
 static NTSTATUS osvgpu_wddm_mode_result(ULONG operation, NTSTATUS status)
 {
@@ -416,6 +431,121 @@ static void check_partial_present(osvgpu_wddm_context *context)
     CHECK(osvgpu_wddm_present(context, &args) == STATUS_INVALID_PARAMETER);
     CHECK(!args.MultipassOffset && args.pDmaBuffer == dma && args.pPatchLocationListOut == patches);
     printf("KMD partial Present: two offset rectangles, edge pixel, multipass, padding and bounds passed\n");
+}
+
+static void check_flip_present(osvgpu_wddm_context *context)
+{
+    PDXGKDDI_PRESENT present_cb = osvgpu_wddm_present;
+    ULONG dma = 0;
+    DXGK_ALLOCATIONLIST allocations[DXGK_PRESENT_DESTINATION_INDEX + 1] = {0};
+    DXGKARG_PRESENT args = {
+        .pDmaBuffer = &dma, .DmaSize = sizeof(dma),
+        .pDmaBufferPrivateData = &private_data, .DmaBufferPrivateDataSize = sizeof(private_data),
+        .pAllocationList = allocations, .NumSrcAllocations = 1,
+    };
+    const DXGK_PRESENTFLAGS flags[] = {
+        {.Flip = 1}, {.Flip = 1, .FlipWithNoWait = 1},
+        {.RedirectedFlip = 1}, {.FlipWithMultiPlaneOverlay = 1},
+    };
+    const unsigned old_setup = setup_calls;
+    RtlZeroMemory(&private_data, sizeof(private_data));
+    for (unsigned i = 0; i < RTL_NUMBER_OF(flags); ++i) {
+        args.Flags = flags[i];
+        CHECK(present_cb(context, &args) == STATUS_NOT_SUPPORTED);
+        CHECK(args.pDmaBuffer == &dma && !args.MultipassOffset && !private_data.dma_bytes);
+        printf("Present Flags=%#x => STATUS_NOT_SUPPORTED\n", args.Flags.Value);
+    }
+    args.pDmaBuffer = NULL;
+    args.Flags = flags[0];
+    CHECK(present_cb(context, &args) == STATUS_INVALID_PARAMETER);
+    CHECK(present_status_trace == (ULONG)STATUS_INVALID_PARAMETER);
+    CHECK(setup_calls == old_setup && !dma);
+}
+
+static void check_flip_caps(osvgpu_wddm_adapter *adapter)
+{
+    PDXGKDDI_QUERYADAPTERINFO query_caps = osvgpu_wddm_query_adapter_info;
+    DXGK_DRIVERCAPS caps;
+    const ULONG sizes[] = {OSVGPU_DXGK_DRIVERCAPS_WDDM1_2_BYTES, sizeof(caps)};
+    DXGKARG_QUERYADAPTERINFO query = {
+        .Type = DXGKQAITYPE_DRIVERCAPS, .pOutputData = &caps,
+    };
+    const DXGK_PRESENTATIONCAPS expected = {
+        .AlignmentShift = OSVGPU_TWOD_PITCH_SHIFT, .SupportSoftwareDeviceBitmaps = 1,
+    };
+    CHECK(sizes[0] <= sizes[1]);
+    for (unsigned i = 0; i < RTL_NUMBER_OF(sizes); ++i) {
+        RtlFillMemory(&caps, sizeof(caps), 0xa5);
+        query.OutputDataSize = sizes[i];
+        CHECK(query_caps(adapter, &query) == STATUS_SUCCESS);
+        CHECK(caps.WDDMVersion == DXGKDDI_WDDMv2_9);
+        CHECK(caps.FlipCaps.Value == 0 && !caps.MaxQueuedFlipOnVSync);
+        CHECK(!caps.SupportDirectFlip && !caps.SupportMultiPlaneOverlay && !caps.MaxOverlays);
+        CHECK(caps.PresentationCaps.Value == expected.Value);
+        CHECK(caps.MemoryManagementCaps.SectionBackedPrimary);
+        CHECK(caps.MaxAllocationListSlotId == DXGK_PRESENT_MAX_INDEX);
+        for (ULONG offset = sizes[i]; offset < sizeof(caps); ++offset)
+            CHECK(((const UCHAR *)&caps)[offset] == 0xa5);
+    }
+    CHECK(!caps.MiscCaps.SupportContextlessPresent && !caps.MaxOverlayPlanes &&
+          !caps.SupportMultiPlaneOverlayImmediateFlip && !caps.MaxQueuedMultiPlaneOverlayFlipVSync &&
+          !caps.MaxHwQueuedFlips && !caps.HwQueuedFlipCaps.Value);
+    printf("DRIVERCAPS sizes=%lu/%lu FlipCaps=%#x PresentationCaps=%#x DirectFlip=%u MPO=%u slots=%u\n",
+        sizes[0], sizes[1], caps.FlipCaps.Value, caps.PresentationCaps.Value,
+        caps.SupportDirectFlip, caps.SupportMultiPlaneOverlay, caps.MaxAllocationListSlotId);
+
+    DXGK_WDDMDEVICECAPSIN device_input = {0};
+    DXGK_WDDMDEVICECAPS device_caps;
+    RtlFillMemory(&device_caps, sizeof(device_caps), 0xa5);
+    query = (DXGKARG_QUERYADAPTERINFO){
+        .Type = DXGKQAITYPE_WDDMDEVICECAPS, .pInputData = &device_input,
+        .InputDataSize = sizeof(device_input), .pOutputData = &device_caps,
+        .OutputDataSize = sizeof(device_caps),
+    };
+    CHECK(query_caps(adapter, &query) == STATUS_SUCCESS);
+    const DXGK_WDDMDEVICECAPS expected_device = {.WDDMVersion = DXGKDDI_WDDMv2_9};
+    CHECK(!memcmp(&device_caps, &expected_device, sizeof(device_caps)));
+
+    DXGK_DISPLAY_DRIVERCAPS_EXTENSION display;
+    RtlFillMemory(&display, sizeof(display), 0xa5);
+    query = (DXGKARG_QUERYADAPTERINFO){
+        .Type = DXGKQAITYPE_DISPLAY_DRIVERCAPS_EXTENSION,
+        .pOutputData = &display, .OutputDataSize = sizeof(display),
+    };
+    CHECK(query_caps(adapter, &query) == STATUS_SUCCESS);
+    for (ULONG offset = 0; offset < sizeof(display); ++offset)
+        CHECK(((const UCHAR *)&display)[offset] == 0);
+
+    DXGK_QUERYSEGMENTIN4 segment_in = {0};
+    DXGK_QUERYSEGMENTOUT4 segment_out = {0};
+    DXGK_SEGMENTDESCRIPTOR4 segments[2];
+    RtlFillMemory(segments, sizeof(segments), 0xa5);
+    query = (DXGKARG_QUERYADAPTERINFO){
+        .Type = DXGKQAITYPE_QUERYSEGMENT4, .pInputData = &segment_in,
+        .InputDataSize = sizeof(segment_in), .pOutputData = &segment_out,
+        .OutputDataSize = sizeof(segment_out),
+    };
+    CHECK(query_caps(adapter, &query) == STATUS_SUCCESS);
+    CHECK(segment_out.NbSegment == RTL_NUMBER_OF(segments));
+    CHECK(segment_out.SegmentDescriptorStride == sizeof(segments[0]));
+    segment_out.pSegmentDescriptor = (BYTE *)segments;
+    CHECK(query_caps(adapter, &query) == STATUS_SUCCESS);
+    CHECK(segments[0].Flags.Aperture && !segments[0].Flags.DirectFlip);
+    CHECK(!segments[1].Flags.Aperture && !segments[1].Flags.DirectFlip);
+    printf("WDDM device=%#x, display extensions zero, Segment4 flags=%#x/%#x\n",
+        device_caps.WDDMVersion, segments[0].Flags.Value, segments[1].Flags.Value);
+
+    osvgpu_umd_adapter_info info;
+    query = (DXGKARG_QUERYADAPTERINFO){
+        .Type = DXGKQAITYPE_UMDRIVERPRIVATE,
+        .pOutputData = &info, .OutputDataSize = sizeof(info),
+    };
+    CHECK(query_caps(adapter, &query) == STATUS_SUCCESS);
+    CHECK(info.magic == OSVGPU_UMD_ADAPTER_INFO_MAGIC &&
+          info.version == OSVGPU_UMD_ADAPTER_INFO_VERSION &&
+          info.size == sizeof(info) && info.device_id == OSVGPU_PCI_DEVICE_W11_04);
+    CHECK(info.features == (OSVGPU_UMD_FEATURE_COPY_PAGE | OSVGPU_UMD_FEATURE_GRAPHICS_CLEAR));
+    printf("UMDRIVERPRIVATE features=%#x\n", info.features);
 }
 
 static void check_source_address(osvgpu_wddm_adapter *adapter,
@@ -821,6 +951,8 @@ void mainCRTStartup(void)
     CHECK(desc.pitch == 1264);
     osvgpu_wddm_allocation *tight = create_and_open(&device, &desc, sizeof(desc), 1264, TRUE);
     CHECK(tight->is_primary);
+    check_flip_caps(&adapter);
+    check_flip_present(&context);
     check_source_address(&adapter, tight, aligned);
     setup_status = STATUS_DEVICE_NOT_READY;
     present(&context, aligned, tight, STATUS_INVALID_PARAMETER);

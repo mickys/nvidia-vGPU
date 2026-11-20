@@ -2103,6 +2103,108 @@ static void test_tutorial07_draw(void)
 #include "test_umd_geometry.inc"
 #endif
 
+static unsigned table_presents;
+
+static HRESULT APIENTRY table_present_cb(HANDLE device, DXGIDDICB_PRESENT *args)
+{
+    assert(device == (HANDLE)2 && args->hContext == (HANDLE)3);
+    assert(args->hSrcAllocation == 501 && !args->hDstAllocation);
+    assert(args->pDXGIContext == &table_presents);
+    ++table_presents;
+    return S_OK;
+}
+
+static void test_dxgi_flip_table(PFND3D10DDI_OPENADAPTER open_adapter)
+{
+    const D3DDDI_ADAPTERCALLBACKS adapter_callbacks = {.pfnQueryAdapterInfoCb = query_msaa};
+    D3D10_2DDI_ADAPTERFUNCS adapter_funcs;
+    D3D10DDIARG_OPENADAPTER open = {
+        .hRTAdapter = {(HANDLE)1}, .Interface = D3D10_0_7_DDI_INTERFACE_VERSION,
+        .pAdapterCallbacks = &adapter_callbacks, .pAdapterFuncs_2 = &adapter_funcs,
+    };
+    assert(open_adapter(&open) == S_OK);
+    UINT64 versions[4] = {0};
+    UINT count = ARRAYSIZE(versions);
+    assert(adapter_funcs.pfnGetSupportedVersions(open.hAdapter, &count, versions) == S_OK);
+#if OSVGPU_EXPERIMENTAL_D3D10_1
+    assert(count == 4 && versions[0] == D3D10_1_7_DDI_SUPPORTED &&
+           versions[1] == D3D10_1_DDI_SUPPORTED);
+#else
+    assert(count == 2);
+#endif
+    assert(versions[count - 2] == D3D10_0_7_DDI_SUPPORTED &&
+           versions[count - 1] == D3D10_0_DDI_SUPPORTED);
+
+    D3D11DDI_3DPIPELINESUPPORT_CAPS pipeline = {0};
+    D3D10_2DDIARG_GETCAPS caps = {
+        .Type = D3D11DDICAPS_3DPIPELINESUPPORT, .pData = &pipeline, .DataSize = sizeof(pipeline),
+    };
+    assert(adapter_funcs.pfnGetCaps(open.hAdapter, &caps) == S_OK);
+    assert(pipeline.Caps == D3D11DDI_ENCODE_3DPIPELINESUPPORT_CAP(
+#if OSVGPU_EXPERIMENTAL_D3D10_1
+        D3D11DDI_3DPIPELINELEVEL_10_1
+#else
+        D3D11DDI_3DPIPELINELEVEL_10_0
+#endif
+    ));
+
+    const D3DDDI_DEVICECALLBACKS callbacks = {
+        .pfnAllocateCb = allocate_msaa, .pfnDeallocateCb = deallocate_msaa,
+        .pfnRenderCb = render_msaa, .pfnLockCb = lock_msaa, .pfnUnlockCb = unlock_msaa,
+        .pfnCreateContextCb = create_msaa_context, .pfnDestroyContextCb = destroy_msaa_context,
+        .pfnCreatePagingQueueCb = create_msaa_queue, .pfnDestroyPagingQueueCb = destroy_msaa_queue,
+        .pfnMakeResidentCb = resident_msaa, .pfnEvictCb = evict_msaa,
+        .pfnEscapeCb = unexpected_msaa_escape,
+        .pfnWaitForSynchronizationObjectFromCpuCb = unexpected_msaa_wait,
+    };
+    DXGI_DDI_BASE_CALLBACKS dxgi_callbacks = {.pfnPresentCb = table_present_cb};
+    const UINT runtime_versions[] = {VISTA_GOLD_PRODUCT_VER,
+        VISTA_GOLD_PRODUCT_VER | DXGI_RESOLVE_SHARED_RESOURCE};
+    for (UINT i = 0; i < count; ++i) {
+        for (UINT j = 0; j < ARRAYSIZE(runtime_versions); ++j) {
+            osvgpu_umd_device device;
+            D3D10DDI_DEVICEFUNCS funcs = {0};
+            D3D10_1DDI_DEVICEFUNCS funcs_10_1 = {0};
+            DXGI1_3_DDI_BASE_FUNCTIONS dxgi = {0};
+            D3D10DDIARG_CREATEDEVICE create = {
+                .hRTDevice = {(HANDLE)2}, .hDrvDevice = {&device}, .pKTCallbacks = &callbacks,
+                .Interface = (UINT)(versions[i] >> 32),
+                .Version = (UINT)versions[i] | runtime_versions[j], .pDeviceFuncs = &funcs,
+                .DXGIBaseDDI = {.pDXGIBaseCallbacks = &dxgi_callbacks,
+                    .pDXGIDDIBaseFunctions = (DXGI_DDI_BASE_FUNCTIONS *)&dxgi},
+            };
+            const BOOL use_10_1 = create.Interface == D3D10_1_DDI_INTERFACE_VERSION ||
+                create.Interface == D3D10_1_7_DDI_INTERFACE_VERSION;
+            if (use_10_1)
+                create.p10_1DeviceFuncs = &funcs_10_1;
+            assert(!IS_DXGI1_2_BASE_FUNCTIONS(create.Interface, create.Version));
+            assert(!IS_DXGI1_3_BASE_FUNCTIONS(create.Interface, create.Version));
+            assert(adapter_funcs.pfnCreateDevice(open.hAdapter, &create) == S_OK);
+            assert(dxgi.pfnPresent && dxgi.pfnBlt && dxgi.pfnGetGammaCaps &&
+                   dxgi.pfnSetDisplayMode && dxgi.pfnSetResourcePriority &&
+                   dxgi.pfnQueryResourceResidency && dxgi.pfnRotateResourceIdentities);
+            assert(!!dxgi.pfnResolveSharedResource == (j != 0));
+            assert(!dxgi.pfnBlt1 && !dxgi.pfnPresent1 && !dxgi.pfnPresentMultiplaneOverlay);
+
+            osvgpu_umd_resource source = {
+                .magic = OSVGPU_UMD_RESOURCE_HANDLE_MAGIC, .device = &device,
+                .allocated = TRUE, .resident = TRUE, .allocation = 501,
+                .desc = {.format = DXGI_FORMAT_B8G8R8A8_UNORM},
+            };
+            DXGI_DDI_ARG_PRESENT present = {
+                .hDevice = (DXGI_DDI_HDEVICE)(ULONG_PTR)&device,
+                .hSurfaceToPresent = (DXGI_DDI_HRESOURCE)(ULONG_PTR)&source,
+                .pDXGIContext = &table_presents, .Flags.Flip = 1,
+            };
+            assert(dxgi.pfnPresent(&present) == S_OK && table_presents == i * 2 + j + 1);
+            (use_10_1 ? funcs_10_1.pfnDestroyDevice : funcs.pfnDestroyDevice)(create.hDrvDevice);
+            printf("DXGI interface=%#x version=%#x resolve=%u PresentCb dest=0\n",
+                create.Interface, create.Version, !!dxgi.pfnResolveSharedResource);
+        }
+    }
+    assert(adapter_funcs.pfnCloseAdapter(open.hAdapter) == S_OK);
+}
+
 int main(int argc, char **argv)
 {
 #if OSVGPU_INTERNAL_GEOMETRY_DRAW
@@ -2111,6 +2213,7 @@ int main(int argc, char **argv)
         return 0;
     }
 #endif
+    const BOOL flip_table = argc == 3 && !strcmp(argv[1], "--dxgi-flip-table");
     const BOOL staging_busy_10_1 = argc == 3 && !strcmp(argv[1], "--staging-busy-10.1");
     const BOOL subresources_10_1 = argc == 3 && !strcmp(argv[1], "--staging-subresources-10.1");
     const BOOL subresources = subresources_10_1 ||
@@ -2119,7 +2222,7 @@ int main(int argc, char **argv)
     const BOOL compiled_10_0 = argc == 3 && !strcmp(argv[1], "--rgba8-4x-compiled-10.0");
     const BOOL release_10_1 = argc == 3 && !strcmp(argv[1], "--rgba8-4x-release-10.1");
     const BOOL production_10_0 = argc == 3 && !strcmp(argv[1], "--rgba8-production-10.0");
-    if (argc == 3 && (off_10_1 || compiled_10_0 || release_10_1 || production_10_0 || subresources || staging_busy_10_1 || !strcmp(argv[1], "--rgba8-4x-on") ||
+    if (argc == 3 && (flip_table || off_10_1 || compiled_10_0 || release_10_1 || production_10_0 || subresources || staging_busy_10_1 || !strcmp(argv[1], "--rgba8-4x-on") ||
             !strcmp(argv[1], "--rgba8-4x-off") ||
             !strcmp(argv[1], "--rgba8-4x-release") ||
             !strcmp(argv[1], "--rgba8-production") ||
@@ -2142,16 +2245,19 @@ int main(int argc, char **argv)
         assert(length && length < sizeof(loaded));
         printf("LoadedUmdPath=%s\n", loaded);
         FARPROC address = GetProcAddress(umd,
-            use_10_1 ? "OpenAdapter10_2" : "OpenAdapter10");
+            (flip_table || use_10_1) ? "OpenAdapter10_2" : "OpenAdapter10");
         PFND3D10DDI_OPENADAPTER open_adapter;
         assert(address && sizeof(address) == sizeof(open_adapter));
         memcpy(&open_adapter, &address, sizeof(open_adapter));
-        test_internal_rgba8_4x(open_adapter, enabled, staging_busy_10_1, subresources, use_10_1);
+        if (flip_table)
+            test_dxgi_flip_table(open_adapter);
+        else
+            test_internal_rgba8_4x(open_adapter, enabled, staging_busy_10_1, subresources, use_10_1);
         assert(FreeLibrary(umd));
         return 0;
     }
     if (argc != 1) {
-        fprintf(stderr, "Usage: %s [--rgba8-4x-on|--rgba8-4x-off|--rgba8-4x-off-10.1|--rgba8-4x-release|--rgba8-4x-release-10.1|--rgba8-4x-compiled|--rgba8-4x-compiled-10.0|--rgba8-production|--rgba8-production-10.0|--staging-busy-10.1|--staging-subresources-10.0|--staging-subresources-10.1 <absolute-umd-path>]\n       %s --geometry <VS.dxbc> <GS.dxbc> <PS.dxbc> [unsupported-GS.dxbc]\n", argv[0], argv[0]);
+        fprintf(stderr, "Usage: %s [--dxgi-flip-table|--rgba8-4x-on|--rgba8-4x-off|--rgba8-4x-off-10.1|--rgba8-4x-release|--rgba8-4x-release-10.1|--rgba8-4x-compiled|--rgba8-4x-compiled-10.0|--rgba8-production|--rgba8-production-10.0|--staging-busy-10.1|--staging-subresources-10.0|--staging-subresources-10.1 <absolute-umd-path>]\n       %s --geometry <VS.dxbc> <GS.dxbc> <PS.dxbc> [unsupported-GS.dxbc]\n", argv[0], argv[0]);
         return 2;
     }
 #if OSVGPU_EXPERIMENTAL_D3D10_1

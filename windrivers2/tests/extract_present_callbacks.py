@@ -12,7 +12,8 @@ for name in (
     "OSVGPU_WDDM_ALLOCATION_MAGIC", "OSVGPU_WDDM_RESOURCE_MAGIC",
     "OSVGPU_WDDM_CONTEXT_MAGIC", "OSVGPU_WDDM_DEVICE_MAGIC",
     "OSVGPU_WDDM_DMA_PRIVATE_MAGIC", "OSVGPU_WDDM_MAX_ALLOC_PAGES",
-    "OSVGPU_APERTURE_SEGMENT_ID",
+    "OSVGPU_APERTURE_SEGMENT_ID", "OSVGPU_APERTURE_BASE", "OSVGPU_APERTURE_SIZE",
+    "OSVGPU_APERTURE_PAGE_COUNT", "OSVGPU_DXGK_DRIVERCAPS_WDDM1_2_BYTES",
 ):
     print(re.search(rf"^#define {name} .+$", source, re.M)[0])
 for name in ("device", "context", "resource", "allocation", "dma_private"):
@@ -22,7 +23,7 @@ for name in ("device", "context", "resource", "allocation", "dma_private"):
     )[0])
 print(re.search(r"^typedef .* osvgpu_wddm_primary_desc;$", source, re.M)[0])
 for name in (
-    "get_standard_allocation_driver_data", "release_allocation_backing",
+    "query_adapter_info", "get_standard_allocation_driver_data", "release_allocation_backing",
     "create_allocation",
     "destroy_allocation", "open_allocation",
     "close_allocation", "copy_surface", "present_rect_valid", "present",
