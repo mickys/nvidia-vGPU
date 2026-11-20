@@ -1436,7 +1436,7 @@ int osvgpu_encode_schedule(uint8_t *dst, size_t dst_bytes,
         return OSVGPU_ERR_ARGUMENT;
     if (sched->h_object != OSVGPU_CHANNEL_H_OBJECT ||
         sched->cmd != OSVGPU_CTRL_CMD_GPFIFO_SCHEDULE ||
-        sched->b_enable != 1u)
+        sched->b_enable > 1u)
         return OSVGPU_ERR_FORMAT;
     if (dst_bytes < OSVGPU_SCHEDULE_MESSAGE)
         return OSVGPU_ERR_RANGE;
@@ -1447,7 +1447,7 @@ int osvgpu_encode_schedule(uint8_t *dst, size_t dst_bytes,
     put_u32(payload + 0x00, sched->h_client);
     put_u32(payload + 0x04, sched->h_object);
     put_u32(payload + 0x08, sched->cmd);
-    payload[0x0c] = 1;
+    payload[0x0c] = (uint8_t)sched->b_enable;
     return OSVGPU_OK;
 }
 
@@ -1463,7 +1463,7 @@ int osvgpu_encode_ce_schedule(uint8_t *dst, size_t dst_bytes,
     if (sched->h_client != 0xc1d00001u ||
         sched->h_object != OSVGPU_CE_CHANNEL_H_OBJECT ||
         sched->cmd != OSVGPU_CTRL_CMD_GPFIFO_SCHEDULE ||
-        sched->b_enable != 1u)
+        sched->b_enable > 1u)
         return OSVGPU_ERR_FORMAT;
     if (dst_bytes < OSVGPU_SCHEDULE_MESSAGE)
         return OSVGPU_ERR_RANGE;
@@ -1474,7 +1474,7 @@ int osvgpu_encode_ce_schedule(uint8_t *dst, size_t dst_bytes,
     put_u32(payload + 0x00, sched->h_client);
     put_u32(payload + 0x04, sched->h_object);
     put_u32(payload + 0x08, sched->cmd);
-    payload[0x0c] = 1;
+    payload[0x0c] = (uint8_t)sched->b_enable;
     return OSVGPU_OK;
 }
 

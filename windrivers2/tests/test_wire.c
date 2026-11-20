@@ -994,6 +994,7 @@ static void test_alloc_channel(void)
 static void test_schedule(void)
 {
     uint8_t msg[OSVGPU_SCHEDULE_MESSAGE];
+    uint8_t expected[sizeof msg];
     osvgpu_header header;
     osvgpu_schedule sched;
 
@@ -1002,6 +1003,7 @@ static void test_schedule(void)
     sched.h_object = OSVGPU_CHANNEL_H_OBJECT;
     sched.cmd = OSVGPU_CTRL_CMD_GPFIFO_SCHEDULE;
     sched.b_enable = 1;
+    memset(msg, 0xff, sizeof msg);
     expect_int("encode schedule", osvgpu_encode_schedule(msg, sizeof msg, &sched, 34),
                OSVGPU_OK);
     expect_int("read schedule", osvgpu_header_read(msg, sizeof msg, &header), OSVGPU_OK);
@@ -1013,9 +1015,19 @@ static void test_schedule(void)
     expect_u32("schedule cmd", *(uint32_t *)(msg + 32 + 8), OSVGPU_CTRL_CMD_GPFIFO_SCHEDULE);
     expect_u32("schedule enable", msg[32 + 0x0c], 1u);
     expect_u32("schedule skip", msg[32 + 0x0d], 0);
+    expect_u32("schedule padding 0", msg[32 + 0x0e], 0);
+    expect_u32("schedule padding 1", msg[32 + 0x0f], 0);
+    memcpy(expected, msg, sizeof msg);
+    expected[32 + 0x0c] = 0;
+    memset(msg, 0xff, sizeof msg);
     sched.b_enable = 0;
-    expect_int("schedule off", osvgpu_encode_schedule(msg, sizeof msg, &sched, 34),
-               OSVGPU_ERR_FORMAT);
+    expect_int("schedule off",
+               osvgpu_encode_schedule(msg, sizeof msg, &sched, 34), OSVGPU_OK);
+    expect_int("schedule off packet", memcmp(msg, expected, sizeof msg), 0);
+    sched.b_enable = 0x100u;
+    expect_int("schedule invalid state",
+               osvgpu_encode_schedule(msg, sizeof msg, &sched, 34), OSVGPU_ERR_FORMAT);
+    expect_int("schedule rejected packet unchanged", memcmp(msg, expected, sizeof msg), 0);
     sched.b_enable = 1;
     sched.cmd = 0xa06c0101u;
     expect_int("schedule tsg cmd", osvgpu_encode_schedule(msg, sizeof msg, &sched, 34),
@@ -1032,6 +1044,7 @@ static void test_schedule(void)
 static void test_ce_schedule(void)
 {
     uint8_t msg[OSVGPU_SCHEDULE_MESSAGE];
+    uint8_t expected[sizeof msg];
     osvgpu_header header;
     osvgpu_schedule sched;
 
@@ -1040,6 +1053,7 @@ static void test_ce_schedule(void)
     sched.h_object = OSVGPU_CE_CHANNEL_H_OBJECT;
     sched.cmd = OSVGPU_CTRL_CMD_GPFIFO_SCHEDULE;
     sched.b_enable = 1;
+    memset(msg, 0xff, sizeof msg);
     expect_int("encode ce schedule",
                osvgpu_encode_ce_schedule(msg, sizeof msg, &sched, 44), OSVGPU_OK);
     expect_int("read ce schedule", osvgpu_header_read(msg, sizeof msg, &header), OSVGPU_OK);
@@ -1055,9 +1069,19 @@ static void test_ce_schedule(void)
     expect_int("ce schedule graphics object",
                osvgpu_encode_ce_schedule(msg, sizeof msg, &sched, 44), OSVGPU_ERR_FORMAT);
     sched.h_object = OSVGPU_CE_CHANNEL_H_OBJECT;
+    expect_u32("ce schedule padding 0", msg[32 + 0x0e], 0);
+    expect_u32("ce schedule padding 1", msg[32 + 0x0f], 0);
+    memcpy(expected, msg, sizeof msg);
+    expected[32 + 0x0c] = 0;
+    memset(msg, 0xff, sizeof msg);
     sched.b_enable = 0;
     expect_int("ce schedule off",
+               osvgpu_encode_ce_schedule(msg, sizeof msg, &sched, 44), OSVGPU_OK);
+    expect_int("ce schedule off packet", memcmp(msg, expected, sizeof msg), 0);
+    sched.b_enable = 0x100u;
+    expect_int("ce schedule invalid state",
                osvgpu_encode_ce_schedule(msg, sizeof msg, &sched, 44), OSVGPU_ERR_FORMAT);
+    expect_int("ce schedule rejected packet unchanged", memcmp(msg, expected, sizeof msg), 0);
 }
 
 static void test_alloc_ce_channel(void)

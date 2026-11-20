@@ -3450,7 +3450,7 @@ typedef struct osvgpu_schedule {
     uint32_t h_client;
     uint32_t h_object;
     uint32_t cmd;
-    uint32_t b_enable;
+    uint32_t b_enable; /* 0 disables the channel, 1 enables it. */
 } osvgpu_schedule;
 
 int osvgpu_encode_schedule(uint8_t *dst, size_t dst_bytes,
