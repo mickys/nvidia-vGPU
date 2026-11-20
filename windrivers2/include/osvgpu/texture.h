@@ -779,20 +779,83 @@ static inline int osvgpu_texture_pools_build(const struct osvgpu_draw_textures *
 /* C997 pool bindings, subchannel0 already bound. Pool addresses have only
  * eight upper bits in these methods, unlike the wider texture data address. */
 #define OSVGPU_TEXTURE_POOL_BIND_WORDS 14u
-static inline int osvgpu_texture_pool_bind(uint64_t base,uint32_t *push,size_t capacity)
+static inline int osvgpu_texture_pool_bind_layout(uint64_t base,
+    size_t bytes, size_t sampler_offset, uint32_t last_texture, uint32_t last_sampler,
+    uint32_t *push, size_t capacity)
 {
     uint32_t words[OSVGPU_TEXTURE_POOL_BIND_WORDS];
     if(!push || capacity<OSVGPU_TEXTURE_POOL_BIND_WORDS || !base || (base&4095) ||
-       base>(UINT64_C(1)<<40)-sizeof(struct osvgpu_texture_pools))return -1;
-    uint64_t sampler=base+offsetof(struct osvgpu_texture_pools,samplers);
+       bytes > (UINT64_C(1)<<40) || base>(UINT64_C(1)<<40)-bytes ||
+       (sampler_offset & 255u) || last_texture > 0x3fffffu || last_sampler > 0xfffffu ||
+       (uint64_t)(last_texture + 1u) * 32u > sampler_offset || sampler_offset > bytes ||
+       (uint64_t)(last_sampler + 1u) * 32u > bytes - sampler_offset)return -1;
+    uint64_t sampler=base+sampler_offset;
     words[0]=0x20000000u|(3u<<16)|(0x155cu>>2);
-    words[1]=(uint32_t)(sampler>>32);words[2]=(uint32_t)sampler;words[3]=31;
+    words[1]=(uint32_t)(sampler>>32);words[2]=(uint32_t)sampler;words[3]=last_sampler;
     words[4]=0x20000000u|(3u<<16)|(0x1574u>>2);
-    words[5]=(uint32_t)(base>>32);words[6]=(uint32_t)base;words[7]=255;
+    words[5]=(uint32_t)(base>>32);words[6]=(uint32_t)base;words[7]=last_texture;
     words[8]=0x20000000u|(1u<<16)|(0x1234u>>2);words[9]=0;
     words[10]=0x20000000u|(1u<<16)|(0x1330u>>2);words[11]=0;
     words[12]=0x20000000u|(1u<<16)|(0x1334u>>2);words[13]=0;
     memcpy(push,words,sizeof(words));return 0;
+}
+static inline int osvgpu_texture_pool_bind(uint64_t base, uint32_t *push, size_t capacity)
+{
+    return osvgpu_texture_pool_bind_layout(base, sizeof(struct osvgpu_texture_pools),
+        offsetof(struct osvgpu_texture_pools, samplers), 255, 31, push, capacity);
+}
+
+/* The private grass compiler probe uses sampler bits 20+ and TIC bits 0..19.
+ * These are pool indices, shared across stages. Scope this extension to the
+ * two stock GS texture slots and one sampler. Keep the TSC base aligned. */
+#define OSVGPU_GRASS_TIC_COVERAGE 256u
+#define OSVGPU_GRASS_TIC_RANDOM   257u
+#define OSVGPU_GRASS_TSC_POINT     32u
+#define OSVGPU_GRASS_POOL_FEATURES (OSVGPU_UMD_FEATURE_TILED_RGBA32_1D | \
+    OSVGPU_UMD_FEATURE_BGRA_SRGB_ARRAY | OSVGPU_UMD_FEATURE_BGRA_SRGB_ARRAY_SAMPLE)
+struct osvgpu_grass_texture_pools {
+    uint32_t textures[OSVGPU_GRASS_TIC_RANDOM + 1][8];
+    uint32_t padding[6][8];
+    uint32_t samplers[OSVGPU_GRASS_TSC_POINT + 1][8];
+};
+
+/* Kernel-owned, stable allocation metadata. The caller owns distinct output
+ * storage; inputs can be released only after the eventual GPU work retires. */
+static inline int osvgpu_grass_texture_pools_build(uint32_t features,
+    const struct osvgpu_texture_pools *ordinary,
+    const struct osvgpu_draw_allocation *coverage, const struct osvgpu_buffer_view *view,
+    const struct osvgpu_draw_allocation *random, const struct osvgpu_texture_sampler *point,
+    struct osvgpu_grass_texture_pools *pools)
+{
+    uint32_t coverage_tic[8], random_tic[8], point_tsc[8];
+    if (!OSVGPU_INTERNAL_TILED_RGBA32_1D || !OSVGPU_BGRA_SRGB_ARRAY_SAMPLE_BUILD ||
+        (features & OSVGPU_GRASS_POOL_FEATURES) != OSVGPU_GRASS_POOL_FEATURES ||
+        !ordinary || !coverage || !view || !random || !point || !pools ||
+        coverage == random || coverage->format != OSVGPU_ESCAPE_FORMAT_B8G8R8A8_UNORM ||
+        coverage->width != 256 || coverage->height != 256 ||
+        osvgpu_umd_layer_count(coverage->flags) != 5 || osvgpu_umd_mip_count(coverage->flags) != 5 ||
+        view->format != OSVGPU_TEXTURE_ARRAY_VIEW || view->first != 0 ||
+        view->count != ((5u << 16) | 5u) || random->width != 1024 ||
+        point->min_linear || point->mag_linear || point->mip_filter ||
+        point->address_u != 1 || point->address_v != 1 || point->min_lod || point->lod_bias ||
+        osvgpu_array_texture_header(coverage, view, coverage_tic) ||
+        osvgpu_rgba32_1d_texture_header(random, random_tic) ||
+        osvgpu_sampler_header(point, point_tsc))
+        return -1;
+    memcpy(pools->textures, ordinary->textures, sizeof(ordinary->textures));
+    memcpy(pools->textures[OSVGPU_GRASS_TIC_COVERAGE], coverage_tic, sizeof(coverage_tic));
+    memcpy(pools->textures[OSVGPU_GRASS_TIC_RANDOM], random_tic, sizeof(random_tic));
+    memset(pools->padding, 0, sizeof(pools->padding));
+    memcpy(pools->samplers, ordinary->samplers, sizeof(ordinary->samplers));
+    memcpy(pools->samplers[OSVGPU_GRASS_TSC_POINT], point_tsc, sizeof(point_tsc));
+    return 0;
+}
+
+static inline int osvgpu_grass_texture_pool_bind(uint64_t base, uint32_t *push, size_t capacity)
+{
+    return osvgpu_texture_pool_bind_layout(base, sizeof(struct osvgpu_grass_texture_pools),
+        offsetof(struct osvgpu_grass_texture_pools, samplers), OSVGPU_GRASS_TIC_RANDOM,
+        OSVGPU_GRASS_TSC_POINT, push, capacity);
 }
 int osvgpu_encode_c997_textured_draw(const struct osvgpu_wddm_draw *,
     const struct osvgpu_draw_textures *,const struct osvgpu_draw_allocation *,

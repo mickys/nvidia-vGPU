@@ -5473,6 +5473,52 @@ NTSTATUS osvgpu_wddm_prepare_texture_backing(osvgpu_wddm_adapter *adapter)
     return adapter->texture_backing_status;
 }
 
+static NTSTATUS osvgpu_wddm_upload_texture_pool(osvgpu_wddm_adapter *adapter,
+    const VOID *pool, SIZE_T bytes)
+{
+    const osvgpu_wddm_allocation *backing = adapter->texture_backing;
+    if (!backing || !NT_SUCCESS(adapter->texture_backing_status) ||
+        !backing->owns_backing_pages || !backing->backing_system_address ||
+        !backing->gpu_virtual_address || bytes > backing->desc.allocation_bytes)
+        return STATUS_DEVICE_NOT_READY;
+    RtlCopyMemory(backing->backing_system_address, pool, bytes);
+    KeMemoryBarrier();
+    return STATUS_SUCCESS;
+}
+
+/* Private staging entry. A future submit caller must serialize with ordinary
+ * graphics work, wait for prior pool readers and hold the source allocations
+ * through the consuming fence. This entry does not queue GPU work. */
+NTSTATUS osvgpu_wddm_stage_grass_texture_pool(osvgpu_wddm_adapter *adapter,
+    UINT features, const struct osvgpu_draw_textures *textures,
+    const struct osvgpu_draw_allocation *views, SIZE_T view_count, UINT target,
+    UINT coverage_index, const struct osvgpu_buffer_view *coverage_view,
+    UINT random_index, const struct osvgpu_texture_sampler *point,
+    struct osvgpu_texture_pools *ordinary, struct osvgpu_grass_texture_pools *grass,
+    ULONG *bindings, SIZE_T binding_capacity)
+{
+    C_ASSERT(sizeof(struct osvgpu_grass_texture_pools) <=
+        ((sizeof(struct osvgpu_texture_pools) + PAGE_SIZE - 1) & ~(PAGE_SIZE - 1)));
+    if (!views || coverage_index >= view_count || random_index >= view_count ||
+        coverage_index == target || random_index == target ||
+        !bindings || binding_capacity < OSVGPU_TEXTURE_POOL_BIND_WORDS ||
+        osvgpu_texture_pools_build(textures, views, view_count, target, ordinary) ||
+        osvgpu_grass_texture_pools_build(features, ordinary, &views[coverage_index],
+            coverage_view, &views[random_index], point, grass))
+        return STATUS_INVALID_PARAMETER;
+    NTSTATUS status = osvgpu_wddm_prepare_texture_backing(adapter);
+    if (!NT_SUCCESS(status))
+        return status;
+    uint32_t methods[OSVGPU_TEXTURE_POOL_BIND_WORDS];
+    if (osvgpu_grass_texture_pool_bind(adapter->texture_backing->gpu_virtual_address,
+        methods, RTL_NUMBER_OF(methods)))
+        return STATUS_INVALID_PARAMETER;
+    status = osvgpu_wddm_upload_texture_pool(adapter, grass, sizeof(*grass));
+    if (NT_SUCCESS(status))
+        RtlCopyMemory(bindings, methods, sizeof(methods));
+    return status;
+}
+
 static VOID osvgpu_wddm_record_allocation_rpc(
     NTSTATUS status, const ULONG header[8], ULONGLONG indices,
     BOOLEAN poisoned)
@@ -7610,14 +7656,11 @@ static NTSTATUS osvgpu_wddm_start_graphics_packet(
 
     *(volatile ULONG *)((PUCHAR)adapter->graphics_push_page +
         OSVGPU_GRAPHICS_SEMA_CPU_OFF + 0x20u) = 0;
-    if(packet->has_textures){
-        if(!adapter->texture_backing || !NT_SUCCESS(adapter->texture_backing_status) ||
-           !adapter->texture_backing->backing_system_address){
-            status=STATUS_DEVICE_NOT_READY;goto submit_done;
-        }
-        RtlCopyMemory(adapter->texture_backing->backing_system_address,
-            &packet->textures,sizeof(packet->textures));
-        KeMemoryBarrier();
+    if (packet->has_textures) {
+        status = osvgpu_wddm_upload_texture_pool(adapter, &packet->textures,
+            sizeof(packet->textures));
+        if (!NT_SUCCESS(status))
+            goto submit_done;
     }
     RtlCopyMemory(adapter->graphics_push_page, packet->dma, packet->dma_bytes);
     RtlCopyMemory((PUCHAR)adapter->graphics_push_page +
