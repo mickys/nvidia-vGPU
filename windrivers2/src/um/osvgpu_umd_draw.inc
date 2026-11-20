@@ -19,14 +19,18 @@ static HRESULT osvgpu_draw_textures(osvgpu_umd_device *device,
         textures->sampler_mask[stage]=p->sampler_mask;
         if(p->sampler_mask&~0xffffu)return DXGI_ERROR_UNSUPPORTED;
         BOOL array_sample = FALSE;
-        UINT views = 0, pitch_rgba8_views = 0;
+        UINT views = 0, pitch_rgba8_views = 0, mip_rgba8_views = 0;
         for(UINT slot=0;slot<128;slot++){
             if(!(p->srv_mask[slot/32]&(1u<<(slot%32))))continue;
             *active=TRUE;
             osvgpu_umd_srv *v=device->shader_resources[stage][slot];
             osvgpu_umd_resource *r=v?v->resource:NULL;
-            if(!v || v->device!=device || !r || !r->allocated || r->device!=device ||
-               r->linear_mip_count)
+            if(!v || v->device!=device || !r || !r->allocated || r->device!=device)
+                return DXGI_ERROR_UNSUPPORTED;
+            const BOOL bc3 = (r->desc.flags & OSVGPU_UMD_RESOURCE_LINEAR_BC3) != 0;
+            if (bc3 ? stage != 1 || slot != 0 || !(p->sampler_mask & 1u) ||
+                    !osvgpu_bc3_srv_supported(r, v->format, v->first_mip,
+                        v->mip_count, v->first_layer, v->layer_count) : r->linear_mip_count)
                 return DXGI_ERROR_UNSUPPORTED;
             const BOOL array = (shader->array_mask[slot/32] & (1u << (slot%32))) != 0;
             if (array != ((r->desc.flags & OSVGPU_UMD_RESOURCE_TILED_ARRAY) != 0))
@@ -73,6 +77,9 @@ static HRESULT osvgpu_draw_textures(osvgpu_umd_device *device,
                    end>r->desc.width || end>r->desc.allocation_bytes)return DXGI_ERROR_UNSUPPORTED;
                 textures->views[stage][slot]=(struct osvgpu_buffer_view){
                     v->format,v->first_element,v->element_count};
+            } else if (bc3) {
+                textures->views[stage][slot] = (struct osvgpu_buffer_view){
+                    OSVGPU_DXGI_FORMAT_BC3_UNORM, 0, 1};
             } else if (!array) {
                 struct osvgpu_buffer_view *view = &textures->views[stage][slot];
                 if (osvgpu_rgba8_is_srgb(v->format)) view->format = v->format;
@@ -82,10 +89,12 @@ static HRESULT osvgpu_draw_textures(osvgpu_umd_device *device,
                 }
             }
             ++views;
-            if (!r->desc.flags && !textures->views[stage][slot].format &&
-                (r->desc.format == DXGI_FORMAT_R8G8B8A8_UNORM ||
-                 r->desc.format == DXGI_FORMAT_B8G8R8A8_UNORM))
-                ++pitch_rgba8_views;
+            if (osvgpu_aniso_rgba8_view(r->desc.format, textures->views[stage][slot].format)) {
+                if (!r->desc.flags)
+                    ++pitch_rgba8_views;
+                else if (r->desc.flags & OSVGPU_UMD_RESOURCE_TILED_MIPS)
+                    ++mip_rgba8_views;
+            }
             UINT index=osvgpu_draw_reference(resources,references,r);
             if(index==OSVGPU_DRAW_UNBOUND)return DXGI_ERROR_UNSUPPORTED;
             textures->allocations[stage][slot]=index;
@@ -95,13 +104,24 @@ static HRESULT osvgpu_draw_textures(osvgpu_umd_device *device,
             *active=TRUE;
             osvgpu_umd_sampler *sampler=device->samplers[stage][slot];
             if(!sampler || sampler->device!=device || !sampler->packet_supported ||
-               (sampler->packet.mip_filter == OSVGPU_SAMPLER_MIP_LINEAR_ANISO_16 &&
-                (stage != 1 || views != 1 || pitch_rgba8_views != 1)) ||
                (array_sample && (!osvgpu_array_sampler_supported(&sampler->packet) ||
                 sampler->desc.MipLODBias != 0 || sampler->desc.MinLOD > 0 ||
                 sampler->desc.MaxLOD < 15.99609375f)))
                 return DXGI_ERROR_UNSUPPORTED;
-            textures->samplers[stage][slot]=sampler->packet;
+            struct osvgpu_texture_sampler packet = sampler->packet;
+            if (packet.mip_filter == OSVGPU_SAMPLER_MIP_LINEAR_ANISO_16) {
+                if (stage != 1 || views != 1)
+                    return DXGI_ERROR_UNSUPPORTED;
+                if (mip_rgba8_views == 1 && device->adapter &&
+                    (device->adapter->adapter_info.features & OSVGPU_UMD_FEATURE_TEXTURE_2D_ANISO) &&
+                    osvgpu_aniso_unrestricted_lod(&sampler->desc))
+                    packet.mip_filter = OSVGPU_SAMPLER_ANISO_LAST;
+                else if (pitch_rgba8_views != 1)
+                    return DXGI_ERROR_UNSUPPORTED;
+            } else if (packet.mip_filter >= OSVGPU_SAMPLER_ANISO_BASE &&
+                       (stage != 1 || views != 1 || pitch_rgba8_views + mip_rgba8_views != 1))
+                return DXGI_ERROR_UNSUPPORTED;
+            textures->samplers[stage][slot] = packet;
         }
     }
     return S_OK;

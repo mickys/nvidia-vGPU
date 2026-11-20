@@ -109,24 +109,27 @@ static void check_neighborhood(float value, int is_clamp)
 
 static void check_anisotropy(void)
 {
-    const UINT ratios[] = {1, 2, 4, 8, 16};
+    const int selectors[] = {-1, 0, 1, -1, 2, -1, 3, -1, 4, -1, 5, -1, 6, -1, -1, -1, 7, -1};
     D3D10_DDI_SAMPLER_DESC desc = {
         .Filter = D3D10_DDI_FILTER_ANISOTROPIC,
         .AddressU = 1, .AddressV = 1, .AddressW = 1, .MaxLOD = FLT_MAX,
     };
-    const uint32_t expected[8] = {0x00702000, 0x000000f2, 0x00fff000};
-    for (unsigned i = 0; i < sizeof(ratios) / sizeof(ratios[0]); ++i) {
+    for (unsigned ratio = 0; ratio < sizeof(selectors) / sizeof(selectors[0]); ++ratio) {
         struct osvgpu_texture_sampler sampler = {0};
         uint32_t words[8];
-        desc.MaxAnisotropy = ratios[i];
+        const int selector = selectors[ratio];
+        const uint32_t expected[8] = {
+            0x2000u | ((uint32_t)(selector < 0 ? 0 : selector) << 20),
+            selector > 0 ? 0xf2 : 0xe2, 0xfff000,
+        };
+        desc.MaxAnisotropy = ratio;
         const int accepted = osvgpu_sampler_packet(&desc, &sampler);
         ++checks;
-        if (accepted != (ratios[i] == 16) ||
+        if (accepted != (selector >= 0) ||
             (accepted && (osvgpu_sampler_header(&sampler, words) ||
                           memcmp(words, expected, sizeof(words))))) {
             ++mismatches;
-            fprintf(stderr, "unexpected sampler admission or C997 words for %ux\n",
-                    ratios[i]);
+            fprintf(stderr, "unexpected sampler admission or C997 words for %ux\n", ratio);
         }
     }
 }

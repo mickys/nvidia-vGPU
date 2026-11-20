@@ -64,6 +64,7 @@ WDK_UM ?=
 OSVGPU_D3D_UMD_INTERFACE_VERSION ?= 0xB003
 OSVGPU_ENABLE_D3D10_CLEAR ?= 0
 OSVGPU_INTERNAL_RGBA8_4X ?= 0
+OSVGPU_INTERNAL_BC3_SAMPLE ?= 0
 OSVGPU_DDI_TRACE ?= 0
 OSVGPU_EXPERIMENTAL_D3D10_1 ?= 0
 WDK_SHARED ?=
@@ -79,6 +80,7 @@ WDDM_DEBUG_CFLAGS := -g -gcodeview
 WDDM_DEBUG_LINK := /debug:full /opt:ref /pdb:"$(BUILD)/osvgpu-wddm.pdb" /pdbaltpath:%_PDB%
 endif
 WDDM_CFLAGS := -target x86_64-pc-windows-msvc -fms-extensions -D_AMD64_ -DAMD64 \
+	-DOSVGPU_INTERNAL_BC3_SAMPLE=$(OSVGPU_INTERNAL_BC3_SAMPLE) \
 	-D_WIN32_WINNT=0x0A00 -DNTDDI_VERSION=0x0A00000C \
 	-DDXGKDDI_INTERFACE_VERSION=DXGKDDI_INTERFACE_VERSION_WDDM2_9 -DOSVGPU_WDDM_MINIPORT \
 	-Wno-ignored-pragmas -Wno-unknown-attributes -Wno-pragma-pack -Wno-visibility \
@@ -146,7 +148,7 @@ $(WDDM_OUTPUTS) &: $(BUILD)/wddm.obj $(BUILD)/wire-wddm.obj $(BUILD)/draw-wddm.o
 
 $(BUILD)/kmd-symbols.config: FORCE
 	mkdir -p $(BUILD)
-	@if ! test -f "$@" || test "$$(cat "$@")" != "$(OSVGPU_KMD_SYMBOLS)"; then echo "$(OSVGPU_KMD_SYMBOLS)" > "$@"; fi
+	@if ! test -f "$@" || test "$$(cat "$@")" != "$(OSVGPU_KMD_SYMBOLS) $(OSVGPU_INTERNAL_BC3_SAMPLE)"; then echo "$(OSVGPU_KMD_SYMBOLS) $(OSVGPU_INTERNAL_BC3_SAMPLE)" > "$@"; fi
 
 $(BUILD)/wddm.obj: src/kmd/wddm.c src/kmd/osvgpu_wddm_mpo.inc include/osvgpu/texture.h include/osvgpu/mip_layout.h include/osvgpu/wire.h include/osvgpu/escape.h include/osvgpu/umd_protocol.h include/osvgpu/draw.h $(BUILD)/kmd-symbols.config
 	mkdir -p $(BUILD)
@@ -277,7 +279,7 @@ endif
 
 $(BUILD)/umd-trace.config: FORCE
 	mkdir -p $(BUILD)
-	@if ! test -f $@ || test "$$(cat $@)" != "$(OSVGPU_DDI_TRACE) $(OSVGPU_ENABLE_D3D10_CLEAR) $(OSVGPU_D3D_UMD_INTERFACE_VERSION) $(OSVGPU_EXPERIMENTAL_D3D10_1) $(OSVGPU_INTERNAL_RGBA8_4X)"; then echo "$(OSVGPU_DDI_TRACE) $(OSVGPU_ENABLE_D3D10_CLEAR) $(OSVGPU_D3D_UMD_INTERFACE_VERSION) $(OSVGPU_EXPERIMENTAL_D3D10_1) $(OSVGPU_INTERNAL_RGBA8_4X)" > $@; fi
+	@if ! test -f $@ || test "$$(cat $@)" != "$(OSVGPU_DDI_TRACE) $(OSVGPU_ENABLE_D3D10_CLEAR) $(OSVGPU_D3D_UMD_INTERFACE_VERSION) $(OSVGPU_EXPERIMENTAL_D3D10_1) $(OSVGPU_INTERNAL_RGBA8_4X) $(OSVGPU_INTERNAL_BC3_SAMPLE)"; then echo "$(OSVGPU_DDI_TRACE) $(OSVGPU_ENABLE_D3D10_CLEAR) $(OSVGPU_D3D_UMD_INTERFACE_VERSION) $(OSVGPU_EXPERIMENTAL_D3D10_1) $(OSVGPU_INTERNAL_RGBA8_4X) $(OSVGPU_INTERNAL_BC3_SAMPLE)" > $@; fi
 
 # MinGW hashes the output path when auto-selecting a DLL base. Use its
 # default DLL base while retaining ASLR and base relocations.
@@ -287,6 +289,7 @@ $(BUILD)/osvgpu-wddm-umd.dll: src/um/osvgpu_umd_stub.c include/osvgpu/texture.h 
 	$(WINCC) -std=c11 -Wall -Wextra -Werror -Iinclude \
 	  -DD3D_UMD_INTERFACE_VERSION=$(OSVGPU_D3D_UMD_INTERFACE_VERSION) \
 	  -DOSVGPU_ENABLE_D3D10_CLEAR=$(OSVGPU_ENABLE_D3D10_CLEAR) -DOSVGPU_INTERNAL_RGBA8_4X=$(OSVGPU_INTERNAL_RGBA8_4X) \
+	  -DOSVGPU_INTERNAL_BC3_SAMPLE=$(OSVGPU_INTERNAL_BC3_SAMPLE) \
 	  -DOSVGPU_DDI_TRACE=$(OSVGPU_DDI_TRACE) -DOSVGPU_EXPERIMENTAL_D3D10_1=$(OSVGPU_EXPERIMENTAL_D3D10_1) \
 	  -idirafter "$(WDK_UM)" -idirafter "$(SDK_UM)" \
 	  -idirafter "$(WDK_SHARED)" -idirafter "$(SDK_SHARED)" \

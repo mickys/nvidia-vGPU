@@ -255,6 +255,19 @@ static HRESULT osvgpu_array_srv_status(const osvgpu_umd_resource *r,
         S_OK : DXGI_ERROR_UNSUPPORTED;
 }
 
+static BOOL osvgpu_bc3_srv_supported(const osvgpu_umd_resource *r,
+    DXGI_FORMAT format, UINT first_mip, UINT mip_count, UINT first_layer, UINT layer_count)
+{
+    struct osvgpu_mip_layout layout;
+    return osvgpu_bc3_sample_capable(r->device) &&
+        r->bind_flags == D3D10_DDI_BIND_SHADER_RESOURCE &&
+        format == DXGI_FORMAT_BC3_UNORM && !first_mip && mip_count == 1 &&
+        !first_layer && layer_count == 1 &&
+        (r->desc.flags == (OSVGPU_UMD_RESOURCE_LINEAR_BC3 |
+                          (1u << OSVGPU_UMD_RESOURCE_MIP_SHIFT))) &&
+        !osvgpu_bc3_layout_from_resource(&r->desc, &layout);
+}
+
 /* Intrusive ownership keeps unbound views safe across resource destruction. */
 static SIZE_T osvgpu_calc_srv_impl(D3D10DDI_HDEVICE h,
     CONST D3D10DDIARG_CREATESHADERRESOURCEVIEW *a)
@@ -264,6 +277,11 @@ static SIZE_T osvgpu_calc_srv_impl(D3D10DDI_HDEVICE h,
     osvgpu_umd_resource *r=osvgpu_resource_from_handle(a->hDrvResource);
     if(!r || r->device!=d || !r->allocated ||
        !(r->bind_flags&D3D10_DDI_BIND_SHADER_RESOURCE))return (SIZE_T)-1;
+    if (r->desc.flags & OSVGPU_UMD_RESOURCE_LINEAR_BC3)
+        return a->ResourceDimension == D3D10DDIRESOURCE_TEXTURE2D &&
+            osvgpu_bc3_srv_supported(r, a->Format, a->Tex2D.MostDetailedMip,
+                a->Tex2D.MipLevels, a->Tex2D.FirstArraySlice, a->Tex2D.ArraySize) ?
+            sizeof(osvgpu_umd_srv) : (SIZE_T)-1;
     if (r->linear_mip_count || (r->desc.flags & OSVGPU_UMD_RESOURCE_TILED_ARRAY))
         return osvgpu_array_srv_status(r, a) != E_INVALIDARG ?
             sizeof(osvgpu_umd_srv) : (SIZE_T)-1;
@@ -331,6 +349,7 @@ static void APIENTRY osvgpu_create_srv(D3D10DDI_HDEVICE h,
     if(!d)return;
     osvgpu_umd_resource *r = a ? osvgpu_resource_from_handle(a->hDrvResource) : NULL;
     if (r && r->device == d && r->allocated &&
+        !(r->desc.flags & OSVGPU_UMD_RESOURCE_LINEAR_BC3) &&
         (r->linear_mip_count || (r->desc.flags & OSVGPU_UMD_RESOURCE_TILED_ARRAY))) {
         HRESULT status = osvgpu_array_srv_status(r, a);
         if (SUCCEEDED(status)) {

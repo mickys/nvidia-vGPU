@@ -1322,6 +1322,12 @@ static BOOL osvgpu_array_sample_capable(const osvgpu_umd_device *device)
     return device->adapter && (device->adapter->adapter_info.features & required) == required;
 }
 
+static BOOL osvgpu_bc3_sample_capable(const osvgpu_umd_device *device)
+{
+    return OSVGPU_INTERNAL_BC3_SAMPLE && device->adapter &&
+        (device->adapter->adapter_info.features & OSVGPU_UMD_FEATURE_BC3_SAMPLE);
+}
+
 #include "osvgpu_umd_shader.inc"
 #include "osvgpu_umd_pipeline.inc"
 #include "osvgpu_umd_states.inc"
@@ -1370,6 +1376,11 @@ static HRESULT osvgpu_get_tiled_render_backing(osvgpu_umd_resource *target,
     target->tiled_render_backing[mip] = backing;
     *out = backing;
     return S_OK;
+}
+
+static BOOL osvgpu_aniso_unrestricted_lod(const D3D10_DDI_SAMPLER_DESC *d)
+{
+    return d->MipLODBias == 0 && d->MinLOD <= 0 && d->MaxLOD >= 15.99609375f;
 }
 
 #include "osvgpu_umd_draw.inc"
@@ -1927,18 +1938,22 @@ static BOOL osvgpu_linear_mip_layout(UINT width, UINT height, UINT count,
     return bytes <= OSVGPU_UMD_MAX_RESOURCE_BYTES / slices;
 }
 
-/* Storage-only BC3 uses the private linear allocation and CPU data paths. */
-static BOOL osvgpu_validate_bc3_resource(const D3D10DDIARG_CREATERESOURCE *args)
+static BOOL osvgpu_validate_bc3_resource(const osvgpu_umd_device *device,
+    const D3D10DDIARG_CREATERESOURCE *args)
 {
     const UINT access = D3D10_DDI_CPU_ACCESS_READ | D3D10_DDI_CPU_ACCESS_WRITE;
+    const BOOL sampled = args->BindFlags == D3D10_DDI_BIND_SHADER_RESOURCE &&
+        osvgpu_bc3_sample_capable(device) && args->MipLevels == 1 &&
+        args->pInitialDataUP && !args->MapFlags &&
+        (args->Usage == D3D10_DDI_USAGE_DEFAULT || args->Usage == D3D10_DDI_USAGE_IMMUTABLE);
     struct osvgpu_mip_layout layout;
     if (args->ResourceDimension != D3D10DDIRESOURCE_TEXTURE2D ||
         !args->pMipInfoList || args->ArraySize != 1 ||
         args->SampleDesc.Count != 1 || args->SampleDesc.Quality ||
-        args->BindFlags || args->MiscFlags || args->pPrimaryDesc ||
-        (args->Usage == D3D10_DDI_USAGE_STAGING ?
+        args->MiscFlags || args->pPrimaryDesc ||
+        (!sampled && (args->BindFlags || (args->Usage == D3D10_DDI_USAGE_STAGING ?
             (!args->MapFlags || (args->MapFlags & ~access)) :
-            (args->Usage != D3D10_DDI_USAGE_DEFAULT || args->MapFlags)) ||
+            (args->Usage != D3D10_DDI_USAGE_DEFAULT || args->MapFlags)))) ||
         osvgpu_bc3_layout_make(args->pMipInfoList[0].TexelWidth,
             args->pMipInfoList[0].TexelHeight, args->MipLevels, &layout))
         return FALSE;
@@ -2062,7 +2077,7 @@ static SIZE_T APIENTRY osvgpu_calc_private_resource_size(
         return sizeof(osvgpu_umd_resource);
     }
     if (args->Format == DXGI_FORMAT_BC3_UNORM)
-        return osvgpu_validate_bc3_resource(args) ? sizeof(osvgpu_umd_resource) : (SIZE_T)-1;
+        return osvgpu_validate_bc3_resource(device, args) ? sizeof(osvgpu_umd_resource) : (SIZE_T)-1;
     const UINT storage_format = osvgpu_rgba8_storage_format(args->Format);
     const UINT texel_bytes = osvgpu_color_texel_bytes(storage_format);
     if (!texel_bytes) {
@@ -3198,6 +3213,21 @@ static void APIENTRY osvgpu_check_counter(
         *description_length = 0;
 }
 
+static UINT osvgpu_aniso_packet_mode(UINT ratio)
+{
+    switch (ratio) {
+    case 1: return OSVGPU_SAMPLER_ANISO_BASE;
+    case 2: return OSVGPU_SAMPLER_ANISO_BASE + 1;
+    case 4: return OSVGPU_SAMPLER_ANISO_BASE + 2;
+    case 6: return OSVGPU_SAMPLER_ANISO_BASE + 3;
+    case 8: return OSVGPU_SAMPLER_ANISO_BASE + 4;
+    case 10: return OSVGPU_SAMPLER_ANISO_BASE + 5;
+    case 12: return OSVGPU_SAMPLER_ANISO_BASE + 6;
+    case 16: return OSVGPU_SAMPLER_MIP_LINEAR_ANISO_16;
+    default: return 0;
+    }
+}
+
 /* Conversion is deliberately separate from state creation: unsupported state
  * may be retained, but must never silently change meaning during a draw. */
 static BOOL osvgpu_sampler_packet(const D3D10_DDI_SAMPLER_DESC *d,
@@ -3206,7 +3236,9 @@ static BOOL osvgpu_sampler_packet(const D3D10_DDI_SAMPLER_DESC *d,
     struct osvgpu_texture_sampler candidate={0};
     uint32_t header[8];
     const BOOL aniso = d && d->Filter == D3D10_DDI_FILTER_ANISOTROPIC;
-    if(!d || !out || (aniso ? d->MaxAnisotropy != 16 : ((UINT)d->Filter & ~0x15u) != 0) ||
+    const UINT mode = aniso ? osvgpu_aniso_packet_mode(d->MaxAnisotropy) : 0;
+    if(!d || !out || (aniso ? !mode : ((UINT)d->Filter & ~0x15u) != 0) ||
+       (mode >= OSVGPU_SAMPLER_ANISO_BASE && !osvgpu_aniso_unrestricted_lod(d)) ||
        !(d->MipLODBias>=-16.0f && d->MipLODBias<=15.99609375f) ||
        !(d->MinLOD<=d->MaxLOD))return FALSE;
     FLOAT min_lod=d->MinLOD<0.0f?0.0f:d->MinLOD>15.99609375f?15.99609375f:d->MinLOD;
@@ -3215,7 +3247,7 @@ static BOOL osvgpu_sampler_packet(const D3D10_DDI_SAMPLER_DESC *d,
     candidate.min_lod=(UINT)(min_lod*256.0+0.5);
     candidate.max_lod=(UINT)(max_lod*256.0+0.5);
     candidate.lod_bias=(INT)(d->MipLODBias*256.0+(d->MipLODBias<0.0f?-0.5:0.5));
-    candidate.mip_filter = aniso ? OSVGPU_SAMPLER_MIP_LINEAR_ANISO_16 :
+    candidate.mip_filter = aniso ? mode :
         (((UINT)d->Filter & 1u) ? 2u : 1u);
     candidate.min_linear=((UINT)d->Filter>>4)&1u;
     candidate.mag_linear=((UINT)d->Filter>>2)&1u;
@@ -3238,9 +3270,14 @@ static void APIENTRY osvgpu_create_sampler(D3D10DDI_HDEVICE h,
     if(!d)return;
     if(!s || !desc){osvgpu_shader_error(d);return;}
     memset(s,0,sizeof(*s));s->device=d;s->desc=*desc;
-    s->packet_supported = (desc->Filter != D3D10_DDI_FILTER_ANISOTROPIC ||
-        (d->adapter && (d->adapter->adapter_info.features & OSVGPU_UMD_FEATURE_PITCH_2D_ANISO_16))) &&
-        osvgpu_sampler_packet(desc, &s->packet);
+    if (!osvgpu_sampler_packet(desc, &s->packet))
+        return;
+    const UINT features = d->adapter ? d->adapter->adapter_info.features : 0;
+    const UINT mode = s->packet.mip_filter;
+    s->packet_supported = mode < OSVGPU_SAMPLER_MIP_LINEAR_ANISO_16 ||
+        (mode == OSVGPU_SAMPLER_MIP_LINEAR_ANISO_16 ?
+            (features & OSVGPU_UMD_FEATURE_PITCH_2D_ANISO_16) != 0 :
+            (features & OSVGPU_UMD_FEATURE_TEXTURE_2D_ANISO) != 0);
 }
 static void APIENTRY osvgpu_destroy_sampler(D3D10DDI_HDEVICE h,D3D10DDI_HSAMPLER handle)
 {

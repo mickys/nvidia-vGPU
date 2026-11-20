@@ -165,9 +165,18 @@ static inline int osvgpu_buffer_texture_header(const struct osvgpu_draw_allocati
  * D3D wrap=1, mirror=2, clamp=3. LOD uses8 fractional bits; bias is signed. */
 /* Keep the wire size unchanged. Older validators reject the new mode. */
 #define OSVGPU_SAMPLER_MIP_LINEAR_ANISO_16 3u
+/* Extended packet values 4–11 encode C997 ratio selectors 0–7. */
+#define OSVGPU_SAMPLER_ANISO_BASE 4u
+#define OSVGPU_SAMPLER_ANISO_LAST (OSVGPU_SAMPLER_ANISO_BASE + 7u)
+
+static inline int osvgpu_aniso_rgba8_view(uint32_t resource_format, uint32_t view_format)
+{
+    return !view_format && (resource_format == OSVGPU_ESCAPE_FORMAT_R8G8B8A8_UNORM ||
+                            resource_format == OSVGPU_ESCAPE_FORMAT_B8G8R8A8_UNORM);
+}
 struct osvgpu_texture_sampler {
     uint32_t min_linear, mag_linear, address_u, address_v, address_w;
-    uint32_t mip_filter, min_lod, max_lod; /* none 0, point 1, linear 2, 16x aniso 3 */
+    uint32_t mip_filter, min_lod, max_lod; /* none 0, point 1, linear 2, anisotropic modes above */
     int32_t lod_bias;
 };
 static inline int osvgpu_sampler_header(const struct osvgpu_texture_sampler *s,
@@ -176,17 +185,22 @@ static inline int osvgpu_sampler_header(const struct osvgpu_texture_sampler *s,
     uint32_t words[8]={0};
     if(!s || !output || s->min_linear>1 || s->mag_linear>1 ||
        s->address_u<1 || s->address_u>3 || s->address_v<1 || s->address_v>3 ||
-       s->address_w<1 || s->address_w>3 || s->mip_filter>OSVGPU_SAMPLER_MIP_LINEAR_ANISO_16 ||
-       (s->mip_filter==OSVGPU_SAMPLER_MIP_LINEAR_ANISO_16 &&
+       s->address_w<1 || s->address_w>3 || s->mip_filter>OSVGPU_SAMPLER_ANISO_LAST ||
+       (s->mip_filter>=OSVGPU_SAMPLER_MIP_LINEAR_ANISO_16 &&
         (!s->min_linear || !s->mag_linear)) ||
        s->min_lod>4095 || s->max_lod>4095 || s->min_lod>s->max_lod ||
        s->lod_bias < -4096 || s->lod_bias > 4095)return -1;
-    const int aniso = s->mip_filter == OSVGPU_SAMPLER_MIP_LINEAR_ANISO_16;
+    const int extended = s->mip_filter >= OSVGPU_SAMPLER_ANISO_BASE;
+    if (extended && (s->min_lod || s->max_lod != 4095 || s->lod_bias))
+        return -1;
+    const int aniso = s->mip_filter >= OSVGPU_SAMPLER_MIP_LINEAR_ANISO_16;
+    const uint32_t ratio = extended ? s->mip_filter - OSVGPU_SAMPLER_ANISO_BASE :
+        aniso ? 7u : 0u;
     /* Enable conversion when the bound image descriptor requests it. */
     words[0]=(s->address_u-1)|((s->address_v-1)<<3)|((s->address_w-1)<<6)|(1u<<13);
     /* C997 uses separate selectors for the ratio and minification mode. */
-    if (aniso) words[0] |= 7u << 20; /* MAX_ANISOTROPY_16_TO_1 */
-    words[1]=(s->mag_linear?2u:1u)|((aniso?3u:s->min_linear?2u:1u)<<4)|
+    words[0] |= ratio << 20;
+    words[1]=(s->mag_linear?2u:1u)|((ratio?3u:s->min_linear?2u:1u)<<4)|
         ((aniso ? 3u : s->mip_filter+1u)<<6)|(((uint32_t)s->lod_bias&0x1fffu)<<12);
     words[2]=s->min_lod|(s->max_lod<<12);
     memcpy(output,words,sizeof(words));return 0;
@@ -343,7 +357,7 @@ static inline int osvgpu_textures_validate_targets(const struct osvgpu_draw_text
     for(size_t i=0;i<target_count;i++)if(targets[i]>=count)return -1;
     for(unsigned stage=0;stage<2;stage++){
         int array_sample = 0;
-        unsigned views = 0, pitch_rgba8_views = 0;
+        unsigned views = 0, pitch_rgba8_views = 0, mip_rgba8_views = 0;
         if(t->sampler_mask[stage]&~0xffffu)return -1;
         for(unsigned slot=0;slot<128;slot++){
             const struct osvgpu_buffer_view *v=&t->views[stage][slot];
@@ -359,9 +373,12 @@ static inline int osvgpu_textures_validate_targets(const struct osvgpu_draw_text
             if(index>=count ||
                osvgpu_resource_view_header(&allocations[index],v,header))return -1;
             ++views;
-            if (!v->format && !v->first && !v->count && !allocations[index].flags &&
-                (allocations[index].format == 28 || allocations[index].format == 87))
-                ++pitch_rgba8_views;
+            if (osvgpu_aniso_rgba8_view(allocations[index].format, v->format)) {
+                if (!allocations[index].flags)
+                    ++pitch_rgba8_views;
+                else if (allocations[index].flags & OSVGPU_UMD_RESOURCE_TILED_MIPS)
+                    ++mip_rgba8_views;
+            }
             /* Reject writable-target aliasing even through a different index. */
             uint64_t start=allocations[index].gpu_va,end=start+allocations[index].bytes;
             for(size_t i=0;i<target_count;i++){
@@ -376,6 +393,8 @@ static inline int osvgpu_textures_validate_targets(const struct osvgpu_draw_text
                (osvgpu_sampler_header(&t->samplers[stage][slot],header) ||
                 (t->samplers[stage][slot].mip_filter == OSVGPU_SAMPLER_MIP_LINEAR_ANISO_16 &&
                  (stage != 1 || views != 1 || pitch_rgba8_views != 1)) ||
+                (t->samplers[stage][slot].mip_filter >= OSVGPU_SAMPLER_ANISO_BASE &&
+                 (stage != 1 || views != 1 || pitch_rgba8_views + mip_rgba8_views != 1)) ||
                 (array_sample && !osvgpu_array_sampler_supported(&t->samplers[stage][slot]))))return -1;
     }
     return 0;

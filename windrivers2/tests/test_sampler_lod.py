@@ -17,11 +17,16 @@ def main():
     args = parser.parse_args()
 
     source = args.source.read_text()
-    start = source.index("static BOOL osvgpu_sampler_packet(")
-    end = source.index("\n}\n", start) + len("\n}\n")
+    functions = []
+    for signature in ("static UINT osvgpu_aniso_packet_mode(",
+                      "static BOOL osvgpu_aniso_unrestricted_lod(",
+                      "static BOOL osvgpu_sampler_packet("):
+        start = source.index(signature)
+        end = source.index("\n}\n", start) + len("\n}\n")
+        functions.append(source[start:end])
     with tempfile.TemporaryDirectory() as directory:
         build = Path(directory)
-        (build / "sampler_packet.inc").write_text(source[start:end])
+        (build / "sampler_packet.inc").write_text("\n".join(functions))
         binary = build / "test_sampler_lod"
         subprocess.run([
             *shlex.split(os.environ.get("CC", "cc")), "-std=c11", "-O2",

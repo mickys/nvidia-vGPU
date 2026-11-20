@@ -2980,7 +2980,10 @@ static NTSTATUS APIENTRY osvgpu_wddm_query_adapter_info(
                          OSVGPU_UMD_FEATURE_GRAPHICS_CLEAR |
                          OSVGPU_UMD_FEATURE_TILED_ARRAY |
                          OSVGPU_UMD_FEATURE_ARRAY_SAMPLE |
-                         OSVGPU_UMD_FEATURE_PITCH_2D_ANISO_16;
+                         OSVGPU_UMD_FEATURE_PITCH_2D_ANISO_16 |
+                         OSVGPU_UMD_FEATURE_TEXTURE_2D_ANISO;
+        if (OSVGPU_INTERNAL_BC3_SAMPLE)
+            info->features |= OSVGPU_UMD_FEATURE_BC3_SAMPLE;
         osvgpu_wddm_record_qai(qai_sequence, L"Status", STATUS_SUCCESS);
         return STATUS_SUCCESS;
     }
@@ -6458,6 +6461,7 @@ static NTSTATUS osvgpu_wddm_render_textured_private(HANDLE context_handle, INOUT
     if (draw->operation != operation || (mrt && batched)) return STATUS_INVALID_PARAMETER;
     const UINT draw_allocations = args->AllocationListSize - (batched ? 1u : 0u);
     draw->flags &= ~OSVGPU_DRAW_BATCHED_BACKING;
+    BOOLEAN has_bc3_allocation = FALSE;
     RtlZeroMemory(views, OSVGPU_DRAW_MAX_ALLOCATIONS*sizeof(*views));
     for (UINT i = 0; i < args->AllocationListSize; ++i) {
         osvgpu_wddm_allocation *allocation =
@@ -6469,6 +6473,14 @@ static NTSTATUS osvgpu_wddm_render_textured_private(HANDLE context_handle, INOUT
             (allocation->desc.version != OSVGPU_UMD_RESOURCE_TILED_ARRAY_VERSION ||
              MmGetMdlByteCount(allocation->backing_mdl) != allocation->desc.allocation_bytes))
             return STATUS_INVALID_PARAMETER;
+        if (allocation->desc.flags & OSVGPU_UMD_RESOURCE_LINEAR_BC3) {
+            if (!OSVGPU_INTERNAL_BC3_SAMPLE)
+                return STATUS_NOT_SUPPORTED;
+            if (allocation->desc.version != OSVGPU_UMD_RESOURCE_VERSION ||
+                MmGetMdlByteCount(allocation->backing_mdl) != allocation->desc.allocation_bytes)
+                return STATUS_INVALID_PARAMETER;
+            has_bc3_allocation = TRUE;
+        }
         views[i].gpu_va = allocation->gpu_virtual_address;
         views[i].bytes = allocation->desc.allocation_bytes;
         views[i].flags = allocation->desc.flags;
@@ -6489,6 +6501,19 @@ static NTSTATUS osvgpu_wddm_render_textured_private(HANDLE context_handle, INOUT
         osvgpu_wddm_record_qword(L"WddmDrawValidationStatusTrace", (ULONG)OSVGPU_DRAW_INVALID);
         osvgpu_wddm_record_qword(L"WddmDrawValidationReasonTrace", 10u);
         return STATUS_INVALID_PARAMETER;
+    }
+    BOOLEAN bc3 = FALSE;
+    if (has_bc3_allocation) {
+        for (UINT stage = 0; stage < 2; ++stage) {
+            for (UINT slot = 0; slot < 128; ++slot) {
+                if (!(textures->srv_mask[stage][slot / 32] & (1u << (slot % 32))) ||
+                    textures->views[stage][slot].format != OSVGPU_DXGI_FORMAT_BC3_UNORM)
+                    continue;
+                if (stage != 1 || slot != 0 || !(textures->sampler_mask[stage] & 1u))
+                    return STATUS_NOT_SUPPORTED;
+                bc3 = TRUE;
+            }
+        }
     }
     push = ExAllocatePool2(POOL_FLAG_NON_PAGED,
         OSVGPU_C997_DRAW_MAX_DWORDS * sizeof(ULONG), OSVGPU_WDDM_CONTEXT_TAG);
@@ -6541,6 +6566,12 @@ static NTSTATUS osvgpu_wddm_render_textured_private(HANDLE context_handle, INOUT
     dma_private->dma_bytes = (ULONG)(words * sizeof(ULONG));
     dma_private->reserved = 0;
     dma_private->has_textures = 1;
+    if (bc3) {
+        osvgpu_wddm_record_binary(L"Bc3DrawTicTrace", dma_private->textures.textures[128],
+            sizeof(dma_private->textures.textures[128]));
+        osvgpu_wddm_record_qword(L"Bc3DrawSourceVaTrace", views[textures->allocations[1][0]].gpu_va);
+        osvgpu_wddm_record_qword(L"Bc3DrawPidTrace", (ULONG_PTR)PsGetCurrentProcessId());
+    }
     osvgpu_wddm_record_qword(L"TextureDrawPreparedBytesTrace",dma_private->dma_bytes);
     args->pDmaBuffer = (PUCHAR)args->pDmaBuffer + dma_private->dma_bytes;
     osvgpu_wddm_record_qword(L"WddmDrawDmaBytesTrace", dma_private->dma_bytes);

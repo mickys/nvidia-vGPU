@@ -609,7 +609,9 @@ static void check_flip_caps(osvgpu_wddm_adapter *adapter)
           info.version == OSVGPU_UMD_ADAPTER_INFO_VERSION &&
           info.size == sizeof(info) && info.device_id == OSVGPU_PCI_DEVICE_W11_04);
     CHECK(info.features == (OSVGPU_UMD_FEATURE_COPY_PAGE | OSVGPU_UMD_FEATURE_GRAPHICS_CLEAR |
-          OSVGPU_UMD_FEATURE_TILED_ARRAY | OSVGPU_UMD_FEATURE_ARRAY_SAMPLE));
+          OSVGPU_UMD_FEATURE_TILED_ARRAY | OSVGPU_UMD_FEATURE_ARRAY_SAMPLE |
+          OSVGPU_UMD_FEATURE_PITCH_2D_ANISO_16 | OSVGPU_UMD_FEATURE_TEXTURE_2D_ANISO |
+          (OSVGPU_INTERNAL_BC3_SAMPLE ? OSVGPU_UMD_FEATURE_BC3_SAMPLE : 0)));
     printf("UMDRIVERPRIVATE features=%#x\n", info.features);
 }
 
