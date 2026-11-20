@@ -61,6 +61,9 @@ def main():
     create = kmd[kmd.index("static NTSTATUS APIENTRY osvgpu_wddm_create_allocation("):]
     validation = create[create.index("    if (allocation_info->pPrivateDriverData != NULL"):
                         create.index("    if (owns_backing_pages) {")]
+    backing = kmd[kmd.index("static NTSTATUS osvgpu_wddm_allocate_gpu_backing("):]
+    kind_selection = backing[backing.index("    ULONG va_alignment = PAGE_SIZE;"):
+                             backing.index("    /* Function 52 reserves")]
     shader = (ROOT / "src/um/osvgpu_umd_shader.inc").read_text()
     upload = shader[shader.index("#define OSVGPU_QUALIFY_PROGRAM_MAGIC"):
                     shader.index("static HRESULT osvgpu_upload_qualification_program")]
@@ -73,6 +76,7 @@ def main():
 #include <wchar.h>
 #include "osvgpu/mip_layout.h"
 #include "osvgpu/shader.h"
+#include "osvgpu/wire.h"
 
 typedef uint32_t ULONG, UINT, BOOLEAN;
 typedef uint64_t ULONGLONG;
@@ -98,6 +102,22 @@ static void osvgpu_wddm_record_qword(const wchar_t *name, uint64_t value)
     (void)name;
     (void)value;
 }
+
+struct backing_test_allocation {
+    osvgpu_umd_resource_desc desc;
+};
+
+#define ExFreePoolWithTag(ptr, tag) ((void)0)
+static int backing_kind(const struct backing_test_allocation *allocation,
+                        uint32_t *kind, ULONG *alignment)
+{
+    osvgpu_alloc_memory memory = {0};
+""" + kind_selection + r"""
+    *kind = memory.format;
+    *alignment = va_alignment;
+    return 0;
+}
+#undef ExFreePoolWithTag
 
 """ + upload + r"""
 enum backing { rejected = STATUS_INVALID_PARAMETER, user_pages, driver_pages };
@@ -177,6 +197,23 @@ static void test_allocation_formats(void)
     resource.format = OSVGPU_DXGI_FORMAT_D32_FLOAT;
     assert(classify(&resource, sizeof(resource)) == user_pages);
 
+    struct osvgpu_mip_level depth_layout;
+    assert(!osvgpu_d24s8_4x_layout_make(800, 600, &depth_layout));
+    resource.width = 800;
+    resource.height = 600;
+    resource.pitch = depth_layout.row_bytes;
+    resource.allocation_bytes = depth_layout.bytes;
+    resource.format = OSVGPU_DXGI_FORMAT_D24_UNORM_S8_UINT;
+    resource.flags = OSVGPU_UMD_RESOURCE_D24S8_4X;
+    assert(classify(&resource, sizeof(resource)) == user_pages);
+    struct backing_test_allocation backing = {resource};
+    uint32_t kind;
+    ULONG alignment;
+    assert(!backing_kind(&backing, &kind, &alignment));
+    assert(kind == OSVGPU_PTE_KIND_S8Z24 && alignment == PAGE_SIZE);
+    resource.flags |= OSVGPU_UMD_RESOURCE_TILED_BC1_SRGB;
+    assert(classify(&resource, sizeof(resource)) == rejected);
+
     resource.format = OSVGPU_DXGI_FORMAT_BC1_UNORM_SRGB;
     resource.width = resource.height = 824;
     resource.pitch = 1792;
@@ -191,6 +228,33 @@ static void test_allocation_formats(void)
     resource.allocation_bytes += PAGE_SIZE;
     resource.flags ^= OSVGPU_UMD_RESOURCE_LINEAR_BC1_SRGB | OSVGPU_UMD_RESOURCE_LINEAR_BC3;
     assert(classify(&resource, sizeof(resource)) == rejected);
+    resource.width = resource.height = 1024;
+    resource.pitch = 2048;
+    resource.allocation_bytes = 704512;
+    resource.flags = OSVGPU_UMD_RESOURCE_TILED_BC1_SRGB | (11u << OSVGPU_UMD_RESOURCE_MIP_SHIFT);
+    assert(classify(&resource, sizeof(resource)) ==
+        (OSVGPU_BC1_MIP_SAMPLE_BUILD ? user_pages : rejected));
+    backing.desc = resource;
+    if (OSVGPU_BC1_MIP_SAMPLE_BUILD) {
+        assert(!backing_kind(&backing, &kind, &alignment));
+        assert(kind == OSVGPU_PTE_KIND_GENERIC_MEMORY && alignment == 8192);
+    } else {
+        assert(backing_kind(&backing, &kind, &alignment) == STATUS_INVALID_PARAMETER);
+    }
+    resource.allocation_bytes += PAGE_SIZE;
+    assert(classify(&resource, sizeof(resource)) == rejected);
+    resource.allocation_bytes -= PAGE_SIZE;
+    resource.pitch += 64;
+    assert(classify(&resource, sizeof(resource)) == rejected);
+    resource.pitch -= 64;
+    resource.flags |= OSVGPU_UMD_RESOURCE_LINEAR_BC1_SRGB;
+    assert(classify(&resource, sizeof(resource)) == rejected);
+    resource.flags ^= OSVGPU_UMD_RESOURCE_LINEAR_BC1_SRGB | OSVGPU_UMD_RESOURCE_D24S8_4X;
+    assert(classify(&resource, sizeof(resource)) == rejected);
+    resource.flags = OSVGPU_UMD_RESOURCE_TILED_BC1_SRGB | (11u << OSVGPU_UMD_RESOURCE_MIP_SHIFT);
+    resource.format = OSVGPU_DXGI_FORMAT_BC3_UNORM;
+    assert(classify(&resource, sizeof(resource)) == rejected);
+    resource.flags = OSVGPU_UMD_RESOURCE_LINEAR_BC3 | (1u << OSVGPU_UMD_RESOURCE_MIP_SHIFT);
     resource.format = OSVGPU_DXGI_FORMAT_BC3_UNORM_SRGB;
     resource.width = resource.height = 256;
     resource.pitch = 1024;
@@ -285,7 +349,10 @@ static int public_geometry_gate(const struct draw_device *device)
         (source.parent / "triangle_inputs.h").write_text(inputs)
         cc = shlex.split(os.environ.get("CC", "cc"))
         for opt in (0, 1):
-            subprocess.run(cc + [f"-DOSVGPU_INTERNAL_RG32_ARRAY_STORAGE={opt}", "-std=c11", "-Wall", "-Wextra", "-Werror",
+            subprocess.run(cc + [f"-DOSVGPU_INTERNAL_RG32_ARRAY_STORAGE={opt}",
+                             f"-DOSVGPU_INTERNAL_BC1_SRGB_SAMPLE={opt}",
+                             f"-DOSVGPU_INTERNAL_BC1_SRGB_MIP_SAMPLE={opt}",
+                             "-std=c11", "-Wall", "-Wextra", "-Werror",
                              "-I", str(ROOT / "include"), str(source),
                              str(ROOT / "src/shader.c"), "-o", str(exe)], check=True)
             subprocess.run([str(exe)], check=True)

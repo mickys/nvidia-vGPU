@@ -635,6 +635,7 @@ static void check_flip_caps(osvgpu_wddm_adapter *adapter)
           OSVGPU_UMD_FEATURE_TILED_ARRAY | OSVGPU_UMD_FEATURE_ARRAY_SAMPLE |
           OSVGPU_UMD_FEATURE_PITCH_2D_ANISO_16 | OSVGPU_UMD_FEATURE_TEXTURE_2D_ANISO |
           OSVGPU_UMD_FEATURE_TILED_BC3 | OSVGPU_UMD_FEATURE_BC1_SRGB_STORAGE |
+          (OSVGPU_BC1_MIP_SAMPLE_BUILD ? OSVGPU_UMD_FEATURE_TILED_BC1_SRGB : 0) |
           (OSVGPU_INTERNAL_BC1_SRGB_SAMPLE ? OSVGPU_UMD_FEATURE_BC1_SRGB_SAMPLE : 0) |
           ((OSVGPU_INTERNAL_BC1_SRGB_SAMPLE && OSVGPU_INTERNAL_RG32_ARRAY_STORAGE) ?
               OSVGPU_UMD_FEATURE_SCENE_SAMPLER : 0) |
@@ -704,7 +705,15 @@ static void check_bc1_draw_allocation(void)
         allocation.desc.flags += 1u << OSVGPU_UMD_RESOURCE_MIP_SHIFT;
         CHECK(osvgpu_wddm_bc1_draw_allocation(&allocation) == STATUS_INVALID_PARAMETER);
     }
-    printf("BC1 draw allocation opt-in=%u\n", OSVGPU_INTERNAL_BC1_SRGB_SAMPLE);
+    allocation.desc.flags = OSVGPU_UMD_RESOURCE_TILED_BC1_SRGB |
+        (11u << OSVGPU_UMD_RESOURCE_MIP_SHIFT);
+    allocation.desc.width = allocation.desc.height = 1024;
+    allocation.desc.pitch = 2048;
+    mdl.ByteCount = allocation.desc.allocation_bytes = 704512;
+    CHECK(osvgpu_wddm_bc1_draw_allocation(&allocation) ==
+        (OSVGPU_BC1_MIP_SAMPLE_BUILD ? STATUS_SUCCESS : STATUS_NOT_SUPPORTED));
+    printf("BC1 draw allocation pitch=%u tiled=%u\n",
+        OSVGPU_INTERNAL_BC1_SRGB_SAMPLE, OSVGPU_BC1_MIP_SAMPLE_BUILD);
 }
 
 static void check_source_address(osvgpu_wddm_adapter *adapter,

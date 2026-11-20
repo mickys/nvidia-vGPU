@@ -293,12 +293,13 @@ static BOOL osvgpu_bc1_srgb_srv_supported(const osvgpu_umd_resource *r,
         r->bind_flags != D3D10_DDI_BIND_SHADER_RESOURCE ||
         format != DXGI_FORMAT_BC1_UNORM_SRGB || r->desc.format != (UINT)format ||
         first_layer || layer_count != 1 ||
-        (r->desc.flags & ~OSVGPU_UMD_RESOURCE_MIP_MASK) != OSVGPU_UMD_RESOURCE_LINEAR_BC1_SRGB ||
         osvgpu_bc_layout_from_resource(&r->desc, &layout))
         return FALSE;
     if (layout.count == 1)
         return !first_mip && mip_count == 1;
-    return OSVGPU_INTERNAL_BC1_SRGB_MIP_SRV &&
+    const BOOL tiled = (r->desc.flags & OSVGPU_UMD_RESOURCE_TILED_BC1_SRGB) != 0;
+    return (tiled ? osvgpu_bc1_mip_sample_capable(r->device) :
+                    OSVGPU_INTERNAL_BC1_SRGB_MIP_SRV) &&
         mip_count && first_mip < layout.count && mip_count <= layout.count - first_mip;
 }
 
@@ -311,7 +312,7 @@ static SIZE_T osvgpu_calc_srv_impl(D3D10DDI_HDEVICE h,
     osvgpu_umd_resource *r=osvgpu_resource_from_handle(a->hDrvResource);
     if(!r || r->device!=d || !r->allocated ||
        !(r->bind_flags&D3D10_DDI_BIND_SHADER_RESOURCE))return (SIZE_T)-1;
-    if (r->desc.flags & OSVGPU_UMD_RESOURCE_LINEAR_BC1_SRGB)
+    if (r->desc.flags & (OSVGPU_UMD_RESOURCE_LINEAR_BC1_SRGB | OSVGPU_UMD_RESOURCE_TILED_BC1_SRGB))
         return a->ResourceDimension == D3D10DDIRESOURCE_TEXTURE2D &&
             osvgpu_bc1_srgb_srv_supported(r, a->Format, a->Tex2D.MostDetailedMip,
                 a->Tex2D.MipLevels, a->Tex2D.FirstArraySlice, a->Tex2D.ArraySize) ?
@@ -403,7 +404,7 @@ static void APIENTRY osvgpu_create_srv(D3D10DDI_HDEVICE h,
         !((r->desc.flags & OSVGPU_UMD_RESOURCE_TILED_ARRAY) &&
           r->desc.format == OSVGPU_DXGI_FORMAT_RGBA16_FLOAT) &&
         !(r->desc.flags & (OSVGPU_UMD_RESOURCE_LINEAR_BC3 | OSVGPU_UMD_RESOURCE_TILED_BC3 |
-                           OSVGPU_UMD_RESOURCE_LINEAR_BC1_SRGB)) &&
+                           OSVGPU_UMD_RESOURCE_LINEAR_BC1_SRGB | OSVGPU_UMD_RESOURCE_TILED_BC1_SRGB)) &&
         (r->linear_mip_count || (r->desc.flags & OSVGPU_UMD_RESOURCE_TILED_ARRAY))) {
         HRESULT status = osvgpu_array_srv_status(r, a);
         /* The RG32F array capability admits storage and view tuples only. */

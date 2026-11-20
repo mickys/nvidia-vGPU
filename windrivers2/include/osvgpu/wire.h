@@ -105,6 +105,7 @@
 #define OSVGPU_PTE_KIND_S8Z24 0x03u
 #define OSVGPU_PTE_KIND_ZF32_X24S8 0x04u
 #define OSVGPU_PTE_KIND_Z24S8 0x05u
+#define OSVGPU_PTE_KIND_GENERIC_MEMORY 0x06u
 #define OSVGPU_PFN_TABLE_ENTRIES (OSVGPU_PAGE_BYTES / 8u)
 #define OSVGPU_RESOURCE_MAX_PAGES 4096u
 #define OSVGPU_RESOURCE_MAX_BYTES (OSVGPU_RESOURCE_MAX_PAGES * OSVGPU_PAGE_BYTES)
@@ -175,8 +176,8 @@
  * only length 0x58. hDma is the 0x50a0 object. hMemory is the first
  * function-4 system page. Offset 0 and length 0x1000 cover that page.
  * Flags 0x8110 are DMA_OFFSET_FIXED, CACHE_SNOOP, and PAGE_SIZE_4KB.
- * dmaOffset is the GPU offset function 52 returned. The handler writes
- * the mapped address back at payload+0x28. */
+ * dmaOffset is an absolute GPU address inside the function-52 reservation.
+ * The handler writes the mapped address back at payload+0x28. */
 #define OSVGPU_SYSTEM_H_MEMORY 0xc1d30001u
 #define OSVGPU_USERD_H_MEMORY 0xc1d30002u
 /* USERD for the COPY0 channel. Not the graphics USERD page. */

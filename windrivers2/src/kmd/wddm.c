@@ -2992,6 +2992,8 @@ static NTSTATUS APIENTRY osvgpu_wddm_query_adapter_info(
             info->features |= OSVGPU_UMD_FEATURE_BC3_SAMPLE;
         if (OSVGPU_INTERNAL_RG32_ARRAY_STORAGE)
             info->features |= OSVGPU_UMD_FEATURE_RG32_ARRAY_STORAGE;
+        if (OSVGPU_BC1_MIP_SAMPLE_BUILD)
+            info->features |= OSVGPU_UMD_FEATURE_TILED_BC1_SRGB;
         if (OSVGPU_INTERNAL_BC1_SRGB_SAMPLE)
             info->features |= OSVGPU_UMD_FEATURE_BC1_SRGB_SAMPLE;
         if (OSVGPU_INTERNAL_FP16_CUBE_STORAGE)
@@ -5177,9 +5179,19 @@ static NTSTATUS osvgpu_wddm_allocate_gpu_backing(
     memory.h_memory = allocation->memory_handle;
     memory.h_class = OSVGPU_NV01_MEMORY_SYSTEM;
     memory.length = allocation_bytes;
-    if (allocation->desc.flags == OSVGPU_UMD_RESOURCE_D24S8_4X)
+    ULONG va_alignment = PAGE_SIZE;
+    if (allocation->desc.flags & OSVGPU_UMD_RESOURCE_TILED_BC1_SRGB) {
+        struct osvgpu_mip_layout layout;
+        if (!OSVGPU_BC1_MIP_SAMPLE_BUILD ||
+            osvgpu_bc_layout_from_resource(&allocation->desc, &layout)) {
+            ExFreePoolWithTag(pfns, OSVGPU_WDDM_ALLOCATION_TAG);
+            return STATUS_INVALID_PARAMETER;
+        }
+        va_alignment = osvgpu_bc3_alignment(&layout);
+        memory.format = OSVGPU_PTE_KIND_GENERIC_MEMORY;
+    } else if (allocation->desc.flags == OSVGPU_UMD_RESOURCE_D24S8_4X) {
         memory.format = OSVGPU_PTE_KIND_S8Z24;
-    if (allocation->desc.flags == OSVGPU_UMD_RESOURCE_DEPTH) {
+    } else if (allocation->desc.flags == OSVGPU_UMD_RESOURCE_DEPTH) {
         if (allocation->desc.format == OSVGPU_DXGI_FORMAT_D16_UNORM)
             memory.format = OSVGPU_PTE_KIND_Z16;
         if (allocation->desc.format == OSVGPU_DXGI_FORMAT_D24_UNORM_S8_UINT)
@@ -5187,6 +5199,14 @@ static NTSTATUS osvgpu_wddm_allocate_gpu_backing(
         if (allocation->desc.format == OSVGPU_DXGI_FORMAT_D32_FLOAT_S8X24_UINT)
             memory.format = OSVGPU_PTE_KIND_ZF32_X24S8;
     }
+    /* Function 52 reserves a page-aligned extent. For a larger alignment,
+     * reserve enough room for the worst page-aligned prefix. */
+    const ULONG reserve_slack = va_alignment - PAGE_SIZE;
+    if (allocation_bytes > OSVGPU_RG32_ARRAY_MAX_BYTES - reserve_slack) {
+        ExFreePoolWithTag(pfns, OSVGPU_WDDM_ALLOCATION_TAG);
+        return STATUS_INVALID_PARAMETER;
+    }
+    const ULONGLONG reservation_bytes = (ULONGLONG)allocation_bytes + reserve_slack;
     memory.page_count = allocation->page_count;
     memory.page_pfn = pfns[0];
     sequence = osvgpu_wddm_next_rpc_sequence(adapter);
@@ -5233,7 +5253,7 @@ static NTSTATUS osvgpu_wddm_allocate_gpu_backing(
     virtual_memory.h_memory = allocation->virtual_handle;
     virtual_memory.flags = OSVGPU_VIRT_FLAGS;
     virtual_memory.attr = OSVGPU_VIRT_ATTR;
-    virtual_memory.size = allocation_bytes;
+    virtual_memory.size = reservation_bytes;
     sequence = osvgpu_wddm_next_rpc_sequence(adapter);
     if (osvgpu_encode_alloc_virtmem_range(adapter->message_page, PAGE_SIZE,
             &virtual_memory, sequence) != OSVGPU_OK)
@@ -5244,12 +5264,21 @@ static NTSTATUS osvgpu_wddm_allocate_gpu_backing(
     if (!NT_SUCCESS(status))
         return status;
     allocation->virtual_reserved = TRUE;
-    allocation->gpu_virtual_address = *(volatile uint64_t *)
+    const ULONGLONG reservation_base = *(volatile uint64_t *)
         ((PUCHAR)adapter->message_page + OSVGPU_RPC_HEADER_BYTES + 0x40);
-    if (allocation->gpu_virtual_address == 0 ||
-        (allocation->gpu_virtual_address & (PAGE_SIZE - 1u)) != 0 ||
-        allocation->gpu_virtual_address > MAXULONGLONG - allocation_bytes)
+    const ULONGLONG va_limit =
+        (allocation->desc.flags & OSVGPU_UMD_RESOURCE_TILED_BC1_SRGB) ?
+        (UINT64_C(1) << 48) : MAXULONGLONG;
+    if (!reservation_base || (reservation_base & (PAGE_SIZE - 1u)) ||
+        reservation_base >= va_limit || reservation_bytes > va_limit - reservation_base)
         return STATUS_DEVICE_PROTOCOL_ERROR;
+
+    /* FIXED takes an absolute VA within the virtual object. Keep physical
+     * offset zero and use the original handle to release the entire extent. */
+    const ULONGLONG prefix = (0ull - reservation_base) & (va_alignment - 1u);
+    if (prefix > reservation_bytes - allocation_bytes)
+        return STATUS_DEVICE_PROTOCOL_ERROR;
+    const ULONGLONG mapped_va = reservation_base + prefix;
 
     map.h_client = 0xc1d00001u;
     map.h_device = 0xc1d10001u;
@@ -5258,7 +5287,7 @@ static NTSTATUS osvgpu_wddm_allocate_gpu_backing(
     map.length = allocation_bytes;
     map.flags = OSVGPU_MAP_DMA_FLAGS;
     map.offset = 0;
-    map.dma_offset = allocation->gpu_virtual_address;
+    map.dma_offset = mapped_va;
     sequence = osvgpu_wddm_next_rpc_sequence(adapter);
     if (osvgpu_encode_map_dma_range(adapter->message_page, PAGE_SIZE,
             &map, sequence) != OSVGPU_OK)
@@ -5269,8 +5298,9 @@ static NTSTATUS osvgpu_wddm_allocate_gpu_backing(
     if (!NT_SUCCESS(status))
         return status;
     if (*(volatile ULONGLONG *)((PUCHAR)adapter->message_page +
-            OSVGPU_RPC_HEADER_BYTES + 0x28) != allocation->gpu_virtual_address)
+            OSVGPU_RPC_HEADER_BYTES + 0x28) != mapped_va)
         return STATUS_DEVICE_PROTOCOL_ERROR;
+    allocation->gpu_virtual_address = mapped_va;
     return STATUS_SUCCESS;
 }
 
@@ -5298,6 +5328,7 @@ static NTSTATUS osvgpu_wddm_free_gpu_backing(
             return status;
         allocation->virtual_reserved = FALSE;
         allocation->virtual_handle = 0;
+        allocation->gpu_virtual_address = 0;
     }
     if (allocation->memory_registered) {
         object.h_object = allocation->memory_handle;
@@ -5535,7 +5566,8 @@ static NTSTATUS APIENTRY osvgpu_wddm_create_allocation(
             return osvgpu_wddm_mode_result(1, STATUS_INVALID_PARAMETER);
     } else if (osvgpu_bc_block_bytes(desc->format)) {
         struct osvgpu_mip_layout layout;
-        if (osvgpu_bc_layout_from_resource(desc, &layout))
+        if (((desc->flags & OSVGPU_UMD_RESOURCE_TILED_BC1_SRGB) && !OSVGPU_BC1_MIP_SAMPLE_BUILD) ||
+            osvgpu_bc_layout_from_resource(desc, &layout))
             return osvgpu_wddm_mode_result(1, STATUS_INVALID_PARAMETER);
     } else if (desc->flags & OSVGPU_UMD_RESOURCE_TILED_ARRAY) {
         struct osvgpu_mip_layout layout;
@@ -5992,7 +6024,8 @@ static NTSTATUS APIENTRY osvgpu_wddm_open_allocation(
               (allocation->desc.flags & (OSVGPU_UMD_RESOURCE_RGBA8_4X |
                                          OSVGPU_UMD_RESOURCE_TILED_ARRAY |
                                          OSVGPU_UMD_RESOURCE_TILED_BC3 |
-                                         OSVGPU_UMD_RESOURCE_LINEAR_BC1_SRGB)))) ||
+                                         OSVGPU_UMD_RESOURCE_LINEAR_BC1_SRGB |
+                                         OSVGPU_UMD_RESOURCE_TILED_BC1_SRGB)))) ||
             (args->Flags.Create &&
              (open_info->pPrivateDriverData == NULL ||
              open_info->PrivateDriverDataSize != (allocation->is_standard ?
@@ -6526,12 +6559,13 @@ static NTSTATUS osvgpu_wddm_render_draw(HANDLE context_handle, INOUT_PDXGKARG_RE
 static NTSTATUS osvgpu_wddm_bc1_draw_allocation(const osvgpu_wddm_allocation *allocation)
 {
     struct osvgpu_mip_layout layout;
-    if (!OSVGPU_INTERNAL_BC1_SRGB_SAMPLE)
+    const BOOLEAN tiled = (allocation->desc.flags & OSVGPU_UMD_RESOURCE_TILED_BC1_SRGB) != 0;
+    if (!OSVGPU_INTERNAL_BC1_SRGB_SAMPLE || (tiled && !OSVGPU_BC1_MIP_SAMPLE_BUILD))
         return STATUS_NOT_SUPPORTED;
     if (!allocation->backing_mdl ||
         MmGetMdlByteCount(allocation->backing_mdl) != allocation->desc.allocation_bytes ||
         osvgpu_bc_layout_from_resource(&allocation->desc, &layout) ||
-        layout.count != 1)
+        (!tiled && layout.count != 1))
         return STATUS_INVALID_PARAMETER;
     return STATUS_SUCCESS;
 }
@@ -6621,7 +6655,12 @@ static NTSTATUS osvgpu_wddm_render_textured_private(HANDLE context_handle, INOUT
             (allocation->desc.version != OSVGPU_UMD_RESOURCE_TILED_ARRAY_VERSION ||
              MmGetMdlByteCount(allocation->backing_mdl) != allocation->desc.allocation_bytes))
             return STATUS_INVALID_PARAMETER;
-        if (allocation->desc.flags & OSVGPU_UMD_RESOURCE_LINEAR_BC1_SRGB) {
+        if (allocation->desc.flags & (OSVGPU_UMD_RESOURCE_LINEAR_BC1_SRGB |
+                                      OSVGPU_UMD_RESOURCE_TILED_BC1_SRGB)) {
+            if ((allocation->desc.flags & OSVGPU_UMD_RESOURCE_TILED_BC1_SRGB) &&
+                (args->pAllocationList[i].WriteOperation || !osvgpu_bc1_mip_material_bindings(textures) ||
+                 textures->allocations[1][0] != i))
+                return STATUS_NOT_SUPPORTED;
             status = osvgpu_wddm_bc1_draw_allocation(allocation);
             if (!NT_SUCCESS(status))
                 return status;

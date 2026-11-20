@@ -18,7 +18,7 @@ static HRESULT osvgpu_draw_textures(osvgpu_umd_device *device,
         memcpy(textures->srv_mask[stage],p->srv_mask,sizeof(p->srv_mask));
         textures->sampler_mask[stage]=p->sampler_mask;
         if(p->sampler_mask&~0xffffu)return DXGI_ERROR_UNSUPPORTED;
-        BOOL array_sample = FALSE;
+        BOOL array_sample = FALSE, bc1_mip = FALSE;
         UINT views = 0, pitch_rgba8_views = 0, mip_rgba8_views = 0;
         for(UINT slot=0;slot<128;slot++){
             if(!(p->srv_mask[slot/32]&(1u<<(slot%32))))continue;
@@ -27,13 +27,15 @@ static HRESULT osvgpu_draw_textures(osvgpu_umd_device *device,
             osvgpu_umd_resource *r=v?v->resource:NULL;
             if(!v || v->device!=device || !r || !r->allocated || r->device!=device)
                 return DXGI_ERROR_UNSUPPORTED;
-            const BOOL bc1 = (r->desc.flags & OSVGPU_UMD_RESOURCE_LINEAR_BC1_SRGB) != 0;
+            const BOOL tiled_bc1 = (r->desc.flags & OSVGPU_UMD_RESOURCE_TILED_BC1_SRGB) != 0;
+            const BOOL bc1 = tiled_bc1 || (r->desc.flags & OSVGPU_UMD_RESOURCE_LINEAR_BC1_SRGB);
             if (bc1 && (stage != 1 || slot != 0 || !(p->sampler_mask & 1u) ||
-                /* C997's BC1 pitch descriptor addresses a standalone mip. */
-                osvgpu_umd_mip_count(r->desc.flags) != 1 ||
+                (tiled_bc1 ? !osvgpu_bc1_mip_material_bindings(textures) :
+                    osvgpu_umd_mip_count(r->desc.flags) != 1) ||
                 !osvgpu_bc1_srgb_srv_supported(r, v->format, v->first_mip,
                     v->mip_count, v->first_layer, v->layer_count)))
                 return DXGI_ERROR_UNSUPPORTED;
+            bc1_mip |= tiled_bc1;
             const BOOL bc3 = (r->desc.flags &
                 (OSVGPU_UMD_RESOURCE_LINEAR_BC3 | OSVGPU_UMD_RESOURCE_TILED_BC3)) != 0;
             if (bc3 ? stage != 1 || slot != 0 || !(p->sampler_mask & 1u) ||
@@ -131,7 +133,11 @@ static HRESULT osvgpu_draw_textures(osvgpu_umd_device *device,
                 sampler->desc.MipLODBias != 0 || sampler->desc.MinLOD > 0 ||
                 sampler->desc.MaxLOD < 15.99609375f))
                 return DXGI_ERROR_UNSUPPORTED;
-            if (packet.mip_filter == OSVGPU_SAMPLER_MIP_LINEAR_ANISO_16) {
+            if (bc1_mip && packet.mip_filter == OSVGPU_SAMPLER_MIP_LINEAR_ANISO_16) {
+                packet.mip_filter = OSVGPU_SAMPLER_ANISO_LAST;
+                if (!osvgpu_aniso_unrestricted_lod(&sampler->desc) || !osvgpu_bc1_mip_aniso(&packet))
+                    return DXGI_ERROR_UNSUPPORTED;
+            } else if (packet.mip_filter == OSVGPU_SAMPLER_MIP_LINEAR_ANISO_16) {
                 if (stage != 1 || views != 1)
                     return DXGI_ERROR_UNSUPPORTED;
                 if (mip_rgba8_views == 1 && device->adapter &&

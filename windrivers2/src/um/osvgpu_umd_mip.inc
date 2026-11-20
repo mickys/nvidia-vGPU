@@ -12,12 +12,13 @@ static BOOL osvgpu_copy_view_make(const osvgpu_umd_resource *r,UINT sub,
     memset(v,0,sizeof(*v));
     v->bytes=r->desc.allocation_bytes;v->mip=sub;
     if (r->desc.flags & (OSVGPU_UMD_RESOURCE_LINEAR_BC3 | OSVGPU_UMD_RESOURCE_TILED_BC3 |
-                         OSVGPU_UMD_RESOURCE_LINEAR_BC1_SRGB)) {
+                         OSVGPU_UMD_RESOURCE_LINEAR_BC1_SRGB | OSVGPU_UMD_RESOURCE_TILED_BC1_SRGB)) {
         if (osvgpu_bc_layout_from_resource(&r->desc, &v->layout) || sub >= v->layout.count)
             return FALSE;
         const struct osvgpu_mip_level *level = &v->layout.levels[sub];
         v->compressed = TRUE;
-        v->tiled = (r->desc.flags & OSVGPU_UMD_RESOURCE_TILED_BC3) != 0;
+        v->tiled = (r->desc.flags &
+            (OSVGPU_UMD_RESOURCE_TILED_BC3 | OSVGPU_UMD_RESOURCE_TILED_BC1_SRGB)) != 0;
         v->bpp = osvgpu_bc_block_bytes(r->desc.format);
         v->width = level->width;
         v->height = level->height;
@@ -77,7 +78,7 @@ static BOOL osvgpu_copy_view_offset(const struct osvgpu_copy_view *v,
         return !osvgpu_array_texel_offset(&v->layout, &v->array_span, x, y, offset);
     if (v->compressed) {
         if (v->tiled)
-            return !osvgpu_bc3_tiled_block_offset(&v->layout, v->mip, x, y, offset);
+            return !osvgpu_bc_tiled_block_offset(&v->layout, v->bpp, v->mip, x, y, offset);
         if (x >= osvgpu_bc3_blocks(v->width) || y >= osvgpu_bc3_blocks(v->height))
             return FALSE;
     } else if(v->tiled)return !osvgpu_mip_texel_offset(&v->layout,v->mip,x,y,offset);
@@ -128,7 +129,7 @@ static HRESULT osvgpu_update_mip_resource(osvgpu_umd_device *device,
     if (FAILED(status))return status;
     if (!lock.pData) status=E_FAIL;
     else if (view.compressed) {
-        if (osvgpu_upload_tiled_bc3(&view.layout, view.mip, lock.pData, data,
+        if (osvgpu_upload_tiled_bc(&view.layout, view.bpp, view.mip, lock.pData, data,
                 row_pitch, left, top, right - left, bottom - top))
             status = E_INVALIDARG;
     } else for (UINT y=top;y<bottom && SUCCEEDED(status);++y)

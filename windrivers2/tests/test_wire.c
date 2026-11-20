@@ -378,7 +378,7 @@ static void test_alloc_memory_depth_kinds(void)
     uint8_t msg[OSVGPU_PAGE_BYTES];
     const uint64_t pfns[] = {0x12345, 0x56789};
     const uint32_t kinds[] = {OSVGPU_PTE_KIND_Z16, OSVGPU_PTE_KIND_S8Z24,
-        OSVGPU_PTE_KIND_ZF32_X24S8, OSVGPU_PTE_KIND_Z24S8};
+        OSVGPU_PTE_KIND_ZF32_X24S8, OSVGPU_PTE_KIND_Z24S8, OSVGPU_PTE_KIND_GENERIC_MEMORY};
     osvgpu_alloc_memory mem;
 
     for (unsigned i = 0; i < sizeof kinds / sizeof kinds[0]; ++i) {

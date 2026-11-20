@@ -342,7 +342,8 @@ int osvgpu_encode_alloc_memory_pages(uint8_t *dst, size_t dst_bytes,
         (mem->format != 0 && mem->format != OSVGPU_PTE_KIND_Z16 &&
          mem->format != OSVGPU_PTE_KIND_S8Z24 &&
          mem->format != OSVGPU_PTE_KIND_ZF32_X24S8 &&
-         mem->format != OSVGPU_PTE_KIND_Z24S8) || mem->length == 0 ||
+         mem->format != OSVGPU_PTE_KIND_Z24S8 &&
+         mem->format != OSVGPU_PTE_KIND_GENERIC_MEMORY) || mem->length == 0 ||
         mem->page_count != page_count || mem->length >
             (uint64_t)page_count * OSVGPU_PAGE_BYTES)
         return OSVGPU_ERR_FORMAT;

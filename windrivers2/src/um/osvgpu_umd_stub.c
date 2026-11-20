@@ -1369,6 +1369,12 @@ static BOOL osvgpu_bc1_srgb_sample_capable(const osvgpu_umd_device *device)
         (device->adapter->adapter_info.features & required) == required;
 }
 
+static BOOL osvgpu_bc1_mip_sample_capable(const osvgpu_umd_device *device)
+{
+    return OSVGPU_BC1_MIP_SAMPLE_BUILD && osvgpu_bc1_srgb_sample_capable(device) &&
+        (device->adapter->adapter_info.features & OSVGPU_UMD_FEATURE_TILED_BC1_SRGB);
+}
+
 static BOOL osvgpu_bc3_mip_sample_capable(const osvgpu_umd_device *device)
 {
     const UINT required = OSVGPU_UMD_FEATURE_TILED_BC3 | OSVGPU_UMD_FEATURE_BC3_MIP_SAMPLE;
@@ -2376,17 +2382,16 @@ static SIZE_T APIENTRY osvgpu_calc_private_resource_size(
     return sizeof(osvgpu_umd_resource);
 }
 
-static int osvgpu_upload_tiled_bc3(const struct osvgpu_mip_layout *layout,
+static int osvgpu_upload_tiled_bc(const struct osvgpu_mip_layout *layout, UINT block_bytes,
     UINT mip, BYTE *dst, const BYTE *src, UINT pitch,
     UINT left, UINT top, UINT width, UINT height)
 {
     for (UINT y = 0; y < height; ++y)
         for (UINT x = 0; x < width; ++x) {
             UINT offset;
-            if (osvgpu_bc3_tiled_block_offset(layout, mip, left + x, top + y, &offset))
+            if (osvgpu_bc_tiled_block_offset(layout, block_bytes, mip, left + x, top + y, &offset))
                 return -1;
-            memcpy(dst + offset, src + (SIZE_T)y * pitch + (SIZE_T)x * OSVGPU_BC3_BLOCK_BYTES,
-                OSVGPU_BC3_BLOCK_BYTES);
+            memcpy(dst + offset, src + (SIZE_T)y * pitch + (SIZE_T)x * block_bytes, block_bytes);
         }
     return 0;
 }
@@ -2473,14 +2478,22 @@ static void APIENTRY osvgpu_create_resource(
     const UINT block_bytes = osvgpu_bc_block_bytes(args->Format);
     const UINT linear_storage = args->Format == DXGI_FORMAT_BC1_UNORM_SRGB ?
         OSVGPU_UMD_RESOURCE_LINEAR_BC1_SRGB : OSVGPU_UMD_RESOURCE_LINEAR_BC3;
-    BOOL tiled_bc3 = FALSE;
+    UINT tiled_storage = 0;
     if (block_bytes) {
-        tiled_bc3 = bc3 && args->Usage == D3D10_DDI_USAGE_DEFAULT && args->MipLevels > 1 &&
-            device->adapter &&
-            (device->adapter->adapter_info.features & OSVGPU_UMD_FEATURE_TILED_BC3) &&
-            !osvgpu_bc3_layout_make_storage(resource->desc.width, resource->desc.height,
-                args->MipLevels, OSVGPU_UMD_RESOURCE_TILED_BC3, &mip_layout);
-        if (!tiled_bc3) {
+        if (args->Usage == D3D10_DDI_USAGE_DEFAULT && args->MipLevels > 1 && device->adapter) {
+            const UINT features = device->adapter->adapter_info.features;
+            if (bc3 && (features & OSVGPU_UMD_FEATURE_TILED_BC3))
+                tiled_storage = OSVGPU_UMD_RESOURCE_TILED_BC3;
+            else if (args->Format == DXGI_FORMAT_BC1_UNORM_SRGB &&
+                     osvgpu_bc1_mip_sample_capable(device) &&
+                     args->BindFlags == D3D10_DDI_BIND_SHADER_RESOURCE && args->pInitialDataUP)
+                tiled_storage = OSVGPU_UMD_RESOURCE_TILED_BC1_SRGB;
+        }
+        if (tiled_storage &&
+            osvgpu_bc_layout_make_storage(args->Format, resource->desc.width,
+                resource->desc.height, args->MipLevels, tiled_storage, &mip_layout))
+            tiled_storage = 0;
+        if (!tiled_storage) {
             if ((bc3 && args->BindFlags && args->MipLevels > 1) ||
                 osvgpu_bc_layout_make_storage(args->Format, resource->desc.width,
                     resource->desc.height, args->MipLevels, linear_storage, &mip_layout)) {
@@ -2490,8 +2503,7 @@ static void APIENTRY osvgpu_create_resource(
             resource->linear_mip_count = mip_layout.count;
             resource->linear_array_size = 1;
         }
-        resource->desc.flags = (tiled_bc3 ? OSVGPU_UMD_RESOURCE_TILED_BC3 :
-            linear_storage) |
+        resource->desc.flags = (tiled_storage ? tiled_storage : linear_storage) |
             (args->MipLevels << OSVGPU_UMD_RESOURCE_MIP_SHIFT);
         pitch = mip_layout.levels[0].row_bytes;
         allocation_bytes = osvgpu_bc3_allocation_bytes(&mip_layout);
@@ -2584,11 +2596,11 @@ static void APIENTRY osvgpu_create_resource(
 #endif
         goto failed;
     }
-    if (tiled_bc3 && args->pInitialDataUP) {
+    if (tiled_storage && args->pInitialDataUP) {
         for (UINT mip = 0; mip < mip_layout.count; ++mip) {
             const struct osvgpu_mip_level *level = &mip_layout.levels[mip];
             const D3D10_DDIARG_SUBRESOURCE_UP *initial = &args->pInitialDataUP[mip];
-            if (osvgpu_upload_tiled_bc3(&mip_layout, mip, resource->pixels,
+            if (osvgpu_upload_tiled_bc(&mip_layout, block_bytes, mip, resource->pixels,
                     initial->pSysMem, initial->SysMemPitch, 0, 0,
                     osvgpu_bc3_blocks(level->width), osvgpu_bc3_blocks(level->height))) {
                 status = E_INVALIDARG;
@@ -3130,7 +3142,8 @@ static void APIENTRY osvgpu_update_buffer(D3D10DDI_HDEVICE device_handle,
     (void)depth_pitch;
     if (device == NULL) return;
     if (resource && (resource->desc.flags &
-            (OSVGPU_UMD_RESOURCE_TILED_MIPS | OSVGPU_UMD_RESOURCE_TILED_BC3))) {
+            (OSVGPU_UMD_RESOURCE_TILED_MIPS | OSVGPU_UMD_RESOURCE_TILED_BC3 |
+             OSVGPU_UMD_RESOURCE_TILED_BC1_SRGB))) {
         status=osvgpu_update_mip_resource(device,resource,subresource,box,data,row_pitch);
         goto failed;
     }

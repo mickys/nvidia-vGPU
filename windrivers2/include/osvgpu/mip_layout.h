@@ -59,18 +59,21 @@ static inline uint32_t osvgpu_bc3_blocks(uint32_t texels)
 /* Mesa NIL image.rs, extent.rs and tiling.rs, pinned at
  * 0a6fa60abb737d26ac8a316a4aad7c9ddf64f9e4. Minify in texels, convert
  * to complete blocks, then clamp the tile to the mip's GOB extent.
- * BC1 and typed BC3 sRGB use only the pitch-linear layout. */
+ * Typed BC3 sRGB uses only the pitch-linear layout. */
 static inline int osvgpu_bc_layout_make_storage(uint32_t format, uint32_t width, uint32_t height,
     uint32_t count, uint32_t storage, struct osvgpu_mip_layout *out)
 {
     struct osvgpu_mip_layout layout = {0};
-    const int tiled = storage == OSVGPU_UMD_RESOURCE_TILED_BC3;
+    const int tiled = storage == OSVGPU_UMD_RESOURCE_TILED_BC3 ||
+        storage == OSVGPU_UMD_RESOURCE_TILED_BC1_SRGB;
     const uint32_t block_bytes = osvgpu_bc_block_bytes(format);
     const int valid_storage = format == OSVGPU_DXGI_FORMAT_BC1_UNORM_SRGB ?
-        storage == OSVGPU_UMD_RESOURCE_LINEAR_BC1_SRGB :
+        (storage == OSVGPU_UMD_RESOURCE_LINEAR_BC1_SRGB ||
+         (storage == OSVGPU_UMD_RESOURCE_TILED_BC1_SRGB && count >= 2)) :
         (storage == OSVGPU_UMD_RESOURCE_LINEAR_BC3 &&
          (format != OSVGPU_DXGI_FORMAT_BC3_UNORM_SRGB || count == 1)) ||
-        (format == OSVGPU_DXGI_FORMAT_BC3_UNORM && tiled && count >= 2);
+        (format == OSVGPU_DXGI_FORMAT_BC3_UNORM &&
+         storage == OSVGPU_UMD_RESOURCE_TILED_BC3 && count >= 2);
     if (!valid_storage || !block_bytes || !out || !width || !height || width > OSVGPU_UMD_MAX_TEXTURE_DIMENSION ||
         height > OSVGPU_UMD_MAX_TEXTURE_DIMENSION || !count || count > OSVGPU_MAX_MIP_LEVELS)
         return -1;
@@ -154,35 +157,42 @@ static inline int osvgpu_bc3_layout_from_resource(const osvgpu_umd_resource_desc
         osvgpu_bc_layout_from_resource(desc, out) : -1;
 }
 
-/* TuringColor2D: one 16-byte sector half per BC3 block. */
+/* TuringColor2D byte offset within one GOB. */
 static inline uint32_t osvgpu_color_gob_offset(uint32_t xb, uint32_t y)
 {
     return ((xb & 32) << 3) | ((xb & 16) << 2) |
         ((y & 4) << 5) | ((y & 3) << 4) | (xb & 15);
 }
 
-/* Coordinates are in BC3 blocks. Layout must describe tiled BC3 backing. */
-static inline int osvgpu_bc3_tiled_block_offset(const struct osvgpu_mip_layout *layout,
-    uint32_t mip, uint32_t x, uint32_t y, uint32_t *out)
+/* Coordinates are in compression blocks. Layout must describe tiled BC backing. */
+static inline int osvgpu_bc_tiled_block_offset(const struct osvgpu_mip_layout *layout,
+    uint32_t block_bytes, uint32_t mip, uint32_t x, uint32_t y, uint32_t *out)
 {
-    if (!layout || !out || mip >= layout->count || mip >= OSVGPU_MAX_MIP_LEVELS ||
+    if ((block_bytes != OSVGPU_BC1_BLOCK_BYTES && block_bytes != OSVGPU_BC3_BLOCK_BYTES) ||
+        !layout || !out || mip >= layout->count || mip >= OSVGPU_MAX_MIP_LEVELS ||
         layout->gob_height_log2[mip] > 4)
         return -1;
     const struct osvgpu_mip_level *level = &layout->levels[mip];
     if (x >= osvgpu_bc3_blocks(level->width) || y >= osvgpu_bc3_blocks(level->height))
         return -1;
-    const uint32_t xb = x * OSVGPU_BC3_BLOCK_BYTES;
+    const uint32_t xb = x * block_bytes;
     const uint32_t gobs = 1u << layout->gob_height_log2[mip];
     const uint32_t gob_y = y / 8u;
     const uint64_t tile = (uint64_t)(gob_y / gobs) * (level->row_bytes / 64u) + xb / 64u;
     const uint64_t relative = (tile * gobs + gob_y % gobs) * 512u +
         osvgpu_color_gob_offset(xb, y);
     const uint64_t address = level->offset + relative;
-    if (relative + OSVGPU_BC3_BLOCK_BYTES > level->bytes ||
-        address + OSVGPU_BC3_BLOCK_BYTES > layout->bytes)
+    if (relative + block_bytes > level->bytes ||
+        address + block_bytes > layout->bytes)
         return -1;
     *out = (uint32_t)address;
     return 0;
+}
+
+static inline int osvgpu_bc3_tiled_block_offset(const struct osvgpu_mip_layout *layout,
+    uint32_t mip, uint32_t x, uint32_t y, uint32_t *out)
+{
+    return osvgpu_bc_tiled_block_offset(layout, OSVGPU_BC3_BLOCK_BYTES, mip, x, y, out);
 }
 
 /* Origins must start on blocks. An incomplete final block can only be
