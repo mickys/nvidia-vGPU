@@ -292,6 +292,95 @@ static void present(osvgpu_wddm_context *context, osvgpu_wddm_allocation *source
     }
 }
 
+/* Interpret the linear, point-sampled copy packet emitted by Present. */
+static void replay_present_copy(const ULONG *dma, const ULONG *source, ULONG *destination)
+{
+    CHECK(dma[2] == 0x200a6080 && dma[21] == 0x2004608c);
+    CHECK(dma[3] == 0xcf && dma[4] == 1 && dma[22] == 0xcf && dma[23] == 1);
+    CHECK(dma[13] == 0x200160a4 && dma[14] == 0 && dma[19] == 0x200160ab && dma[20] == 3);
+    CHECK(dma[26] == 0x20056091 && dma[32] == 0x20016222);
+    CHECK(dma[33] == 1 && dma[34] == 0x20016223 && dma[35] == 1 && dma[36] == 0x200c622c);
+    const ULONG *copy = dma + 37;
+    CHECK(copy[4] == 0 && copy[5] == 1 && copy[6] == 0 && copy[7] == 1);
+    CHECK(copy[8] == 0 && copy[10] == 0);
+    CHECK(dma[8] == 192 && dma[27] == 128);
+    CHECK(dma[9] == 23 && dma[10] == 9 && dma[28] == 19 && dma[29] == 8);
+    CHECK(copy[0] < 23 && copy[1] < 9 && copy[9] < 19 && copy[11] < 8);
+    CHECK(copy[2] > 0 && copy[2] <= min(23 - copy[0], 19 - copy[9]));
+    CHECK(copy[3] > 0 && copy[3] <= min(9 - copy[1], 8 - copy[11]));
+    for (ULONG y = 0; y < copy[3]; ++y)
+        for (ULONG x = 0; x < copy[2]; ++x)
+            destination[(copy[1] + y) * (dma[8] / 4) + copy[0] + x] =
+                source[(copy[11] + y) * (dma[27] / 4) + copy[9] + x];
+}
+
+static void check_partial_present(osvgpu_wddm_context *context)
+{
+    ULONG source_pixels[8 * 32], destination_pixels[9 * 48];
+    MDL source_mdl = {0}, destination_mdl = {0};
+    osvgpu_wddm_allocation source = {.magic = OSVGPU_WDDM_ALLOCATION_MAGIC,
+        .gpu_virtual_address = 0x100000, .backing_mdl = &source_mdl,
+        .desc = {.width = 19, .height = 8, .pitch = 128,
+            .allocation_bytes = sizeof(source_pixels),
+            .format = OSVGPU_ESCAPE_FORMAT_B8G8R8A8_UNORM}};
+    osvgpu_wddm_allocation destination = {.magic = OSVGPU_WDDM_ALLOCATION_MAGIC,
+        .is_primary = TRUE, .gpu_virtual_address = 0x200000, .backing_mdl = &destination_mdl,
+        .desc = {.width = 23, .height = 9, .pitch = 192,
+            .allocation_bytes = sizeof(destination_pixels),
+            .format = OSVGPU_ESCAPE_FORMAT_B8G8R8A8_UNORM}};
+    DXGK_ALLOCATIONLIST allocations[DXGK_PRESENT_DESTINATION_INDEX + 1] = {0};
+    allocations[DXGK_PRESENT_SOURCE_INDEX].hDeviceSpecificAllocation = &source;
+    allocations[DXGK_PRESENT_DESTINATION_INDEX].hDeviceSpecificAllocation = &destination;
+    RECT regions[] = {{10, 5, 13, 7}, {22, 8, 23, 9}};
+    ULONG dma[OSVGPU_TWOD_RECT_DWORDS];
+    D3DDDI_PATCHLOCATIONLIST patches[2];
+    DXGKARG_PRESENT args = {.DmaSize = sizeof(dma),
+        .pDmaBufferPrivateData = &private_data, .DmaBufferPrivateDataSize = sizeof(private_data),
+        .pAllocationList = allocations, .PatchLocationListOutSize = RTL_NUMBER_OF(patches),
+        .SrcRect = {2, 3, 17, 8}, .DstRect = {8, 4, 23, 9},
+        .SubRectCnt = RTL_NUMBER_OF(regions), .pDstSubRects = regions};
+    args.Flags.Blt = 1;
+    for (ULONG i = 0; i < RTL_NUMBER_OF(source_pixels); ++i)
+        source_pixels[i] = 0xff010000u + i;
+    for (ULONG i = 0; i < RTL_NUMBER_OF(destination_pixels); ++i)
+        destination_pixels[i] = 0x12340000u + i;
+
+    for (ULONG pass = 0; pass < RTL_NUMBER_OF(regions); ++pass) {
+        args.pDmaBuffer = dma;
+        args.pPatchLocationListOut = patches;
+        CHECK(osvgpu_wddm_present(context, &args) ==
+            (pass == 0 ? STATUS_GRAPHICS_INSUFFICIENT_DMA_BUFFER : STATUS_SUCCESS));
+        CHECK(args.MultipassOffset == pass + 1 && private_data.dma_bytes == 49 * sizeof(ULONG));
+        CHECK(args.pDmaBuffer == dma + 49 &&
+            args.pPatchLocationListOut == patches + RTL_NUMBER_OF(patches));
+        CHECK(dma[11] == 0 && dma[12] == 0x200000 && dma[30] == 0 && dma[31] == 0x100000);
+        replay_present_copy(dma, source_pixels, destination_pixels);
+    }
+    /* Destination-indexed oracle, independent of DMA decoding and DDI rect arithmetic. */
+    for (ULONG y = 0; y < 9; ++y)
+        for (ULONG x = 0; x < 48; ++x) {
+            ULONG expected = 0x12340000u + y * 48 + x;
+            if (x >= 10 && x < 13 && y >= 5 && y < 7)
+                expected = 0xff010000u + (y - 1) * 32 + (x - 6);
+            if (x == 22 && y == 8)
+                expected = 0xff010000u + 7 * 32 + 16;
+            if (destination_pixels[y * 48 + x] != expected)
+                printf("pixel (%lu,%lu): %08lx expected %08lx\n", x, y, destination_pixels[y * 48 + x], expected);
+            CHECK(destination_pixels[y * 48 + x] == expected);
+        }
+
+    args.SubRectCnt = 1;
+    args.MultipassOffset = 0;
+    args.pDmaBuffer = dma;
+    args.pPatchLocationListOut = patches;
+    regions[0] = (RECT){22, 8, 24, 9};
+    CHECK(osvgpu_wddm_present(context, &args) == STATUS_INVALID_PARAMETER);
+    regions[0] = (RECT){7, 4, 8, 5};
+    CHECK(osvgpu_wddm_present(context, &args) == STATUS_INVALID_PARAMETER);
+    CHECK(!args.MultipassOffset && args.pDmaBuffer == dma && args.pPatchLocationListOut == patches);
+    printf("KMD partial Present: two offset rectangles, edge pixel, multipass, padding and bounds passed\n");
+}
+
 static void check_source_address(osvgpu_wddm_adapter *adapter,
     osvgpu_wddm_allocation *primary, osvgpu_wddm_allocation *other)
 {
@@ -627,6 +716,7 @@ void mainCRTStartup(void)
         CHECK(ordinary->desc.allocation_bytes == 147456);
         printf("G01 ordinary KMD alias width=%lu pitch=768 bytes=147456 same backing\n", width);
     }
+    check_partial_present(&context);
     check_shared_primary(&context, 184);
     check_shared_primary(&context, 192);
     check_system_display_offset();
