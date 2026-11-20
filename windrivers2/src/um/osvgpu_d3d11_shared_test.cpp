@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include <windows.h>
+#include <tlhelp32.h>
+#include <wincrypt.h>
 #include <d3d11.h>
 #include <dxgi1_4.h>
 #include <wrl/client.h>
@@ -93,6 +95,13 @@ static bool finish_with_event(ID3D11DeviceContext *context, ID3D11Query *query,
 
 enum class AdapterMode { hardware, warp, local };
 
+static bool capture_umd_identity()
+{
+    WCHAR value[2] = {};
+    return GetEnvironmentVariableW(L"OSVGPU_SHARED_CAPTURE_UMD", value, 2) == 1 &&
+        value[0] == L'1';
+}
+
 static const char *adapter_name(AdapterMode mode)
 {
     switch (mode) {
@@ -112,16 +121,80 @@ static bool select_adapter(AdapterMode mode, ComPtr<IDXGIAdapter> &adapter)
     } else if (mode == AdapterMode::local) {
         CHECK(factory->EnumAdapters(0, &adapter));
     } else {
+        const bool require_unique = capture_umd_identity();
         for (UINT index = 0;; ++index) {
-            CHECK(factory->EnumAdapters(index, &adapter));
+            ComPtr<IDXGIAdapter> candidate;
+            const HRESULT status = factory->EnumAdapters(index, &candidate);
+            if (require_unique && status == DXGI_ERROR_NOT_FOUND && adapter) break;
+            if (!check("EnumAdapters", status)) return false;
             DXGI_ADAPTER_DESC desc = {};
-            CHECK(adapter->GetDesc(&desc));
-            if (desc.VendorId == 0x10de && desc.DeviceId == 0x26b1) break;
-            adapter.Reset();
+            CHECK(candidate->GetDesc(&desc));
+            if (desc.VendorId != 0x10de || desc.DeviceId != 0x26b1) continue;
+            if (require_unique && desc.SubSysId != 0x170e10de) continue;
+            if (adapter) {
+                fprintf(stderr, "Multiple adapters match the G01 PCI identity\n");
+                return false;
+            }
+            adapter = candidate;
+            if (!require_unique) break;
         }
     }
 
     return true;
+}
+
+static bool find_unique_umd_path(WCHAR (&path)[MAX_PATH])
+{
+    HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE, GetCurrentProcessId());
+    if (snapshot == INVALID_HANDLE_VALUE) return false;
+
+    MODULEENTRY32W entry = {};
+    entry.dwSize = sizeof(entry);
+    HMODULE match = nullptr;
+    for (BOOL more = Module32FirstW(snapshot, &entry); more;
+            more = Module32NextW(snapshot, &entry)) {
+        const int comparison = CompareStringOrdinal(entry.szModule, -1,
+            L"osvgpu-wddm-umd.dll", -1, TRUE);
+        if (!comparison || (comparison == CSTR_EQUAL && match)) {
+            if (comparison)
+                fprintf(stderr, "Multiple loaded modules match osvgpu-wddm-umd.dll\n");
+            CloseHandle(snapshot);
+            return false;
+        }
+        if (comparison == CSTR_EQUAL) match = entry.hModule;
+    }
+    const bool complete = GetLastError() == ERROR_NO_MORE_FILES;
+    CloseHandle(snapshot);
+    if (!complete || !match) return false;
+
+    const DWORD length = GetModuleFileNameW(match, path, MAX_PATH);
+    return length && length < MAX_PATH;
+}
+
+static bool read_sha256(const WCHAR *path, BYTE (&digest)[32])
+{
+    HANDLE file = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+        FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+    if (file == INVALID_HANDLE_VALUE) return false;
+
+    HCRYPTPROV provider = 0;
+    HCRYPTHASH hash = 0;
+    bool ok = CryptAcquireContextW(&provider, nullptr, nullptr, PROV_RSA_AES, CRYPT_VERIFYCONTEXT) &&
+        CryptCreateHash(provider, CALG_SHA_256, 0, 0, &hash);
+    BYTE buffer[16384];
+    while (ok) {
+        DWORD count = 0;
+        ok = ReadFile(file, buffer, sizeof(buffer), &count, nullptr) != FALSE;
+        if (!ok || !count) break;
+        ok = CryptHashData(hash, buffer, count, 0) != FALSE;
+    }
+    DWORD size = sizeof(digest);
+    if (ok) ok = CryptGetHashParam(hash, HP_HASHVAL, digest, &size, 0) && size == sizeof(digest);
+
+    if (hash) CryptDestroyHash(hash);
+    if (provider) CryptReleaseContext(provider, 0);
+    CloseHandle(file);
+    return ok;
 }
 
 static bool create_device(IDXGIAdapter *adapter, const char *role,
@@ -131,7 +204,28 @@ static bool create_device(IDXGIAdapter *adapter, const char *role,
     printf("Role=%s PID=%lu\n", role, GetCurrentProcessId());
     CHECK(D3D11CreateDevice(adapter, D3D_DRIVER_TYPE_UNKNOWN, nullptr,
         D3D11_CREATE_DEVICE_BGRA_SUPPORT, &level, 1, D3D11_SDK_VERSION, &device, nullptr, &context));
-    return osvgpu_test_adapter_identity(device.Get(), adapter);
+    const bool capture = capture_umd_identity();
+    if (!osvgpu_test_adapter_identity(device.Get(), adapter, !capture))
+        return false;
+    if (!capture) return true;
+
+    WCHAR path[MAX_PATH] = {};
+    BYTE digest[32];
+    const DWORD pid = GetCurrentProcessId();
+    if (!find_unique_umd_path(path) || !read_sha256(path, digest)) {
+        fprintf(stderr, "UMD identity unavailable Role=%s PID=%lu\n", role, pid);
+        return false;
+    }
+    printf("LoadedUmdPath=%ls\n", path);
+    constexpr char hex[] = "0123456789abcdef";
+    char sha256[65] = {};
+    for (size_t index = 0; index < sizeof(digest); ++index) {
+        sha256[2 * index] = hex[digest[index] >> 4];
+        sha256[2 * index + 1] = hex[digest[index] & 0xf];
+    }
+    printf("UmdIdentity Role=%s PID=%lu SHA256=%s Path=%ls\n", role, pid, sha256, path);
+    fflush(stdout);
+    return true;
 }
 
 static D3D11_TEXTURE2D_DESC shared_desc()
