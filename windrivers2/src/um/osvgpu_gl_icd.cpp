@@ -216,7 +216,7 @@ bool owns_monitor(IDXGIAdapter1 *adapter, HMONITOR monitor)
     return false;
 }
 
-enum class ListOp { begin, end, vertex, translate, normal, color, material, shade, call, enable, disable, blend_func,
+enum class ListOp { begin, end, vertex, raster_position, translate, normal, color, material, shade, call, enable, disable, blend_func,
                     tex_coord, bind_texture, tex_env, texture_upload, array_draw, fog, hint,
                     fog_coord, push_attrib, pop_attrib, color_material, light_model, clip_plane, tex_gen_mode };
 
@@ -358,6 +358,11 @@ constexpr GLenum saved_enables[] = {GL_TEXTURE_2D, GL_DEPTH_TEST, GL_FRAMEBUFFER
     GL_BLEND, GL_FOG, GL_LIGHTING, GL_NORMALIZE, GL_CULL_FACE, GL_COLOR_MATERIAL, GL_CLIP_PLANE0,
     GL_TEXTURE_GEN_S, GL_TEXTURE_GEN_T};
 
+struct RasterPosition {
+    GLfloat window[4] = {0, 0, 0, 1};
+    bool valid = true;
+};
+
 struct ServerAttrib {
     GLbitfield mask;
     TexGen texgen[2];
@@ -365,6 +370,7 @@ struct ServerAttrib {
     bool fog_enabled, enables[ARRAYSIZE(saved_enables)], lights[light_count];
     GLfloat fog_index, fog_coord, color[4], uv[2];
     Vec3 normal;
+    RasterPosition raster_position;
     bool lighting, color_material, two_sided, clip_plane_enabled;
     GLfloat scene_ambient[4];
     GLdouble eye_plane[4];
@@ -522,6 +528,7 @@ struct Context {
     FogState fog;
     bool fog_enabled = false;
     GLfloat fog_index = 0, fog_coord = 0;
+    RasterPosition raster_position;
     ServerAttrib attribs[max_attrib_depth];
     unsigned attrib_depth = 0;
     GLenum fog_hint = GL_DONT_CARE, perspective_hint = GL_DONT_CARE;
@@ -1196,14 +1203,14 @@ void APIENTRY get_state(GLenum name, Scalar *values)
         else
             values[index] = static_cast<Scalar>(value);
     };
-    const auto store_fog_scalar = [&store](GLfloat value) {
+    const auto store_rounded_scalar = [&store](GLfloat value, unsigned index = 0) {
         if constexpr (std::is_same_v<Scalar, GLint>) {
             const double bounded = std::clamp(static_cast<double>(value),
                                               static_cast<double>(INT_MIN),
                                               static_cast<double>(INT_MAX));
-            store(0, std::isnan(bounded) ? 0.0 : std::round(bounded));
+            store(index, std::isnan(bounded) ? 0.0 : std::round(bounded));
         } else {
-            store(0, value);
+            store(index, value);
         }
     };
     if (const bool *enabled = current->capability(name)) {
@@ -1220,7 +1227,7 @@ void APIENTRY get_state(GLenum name, Scalar *values)
     case GL_MAX_ATTRIB_STACK_DEPTH: store(0, max_attrib_depth); break;
     case GL_FOG_COORDINATE_ARRAY_TYPE_EXT: store(0, arrays.fog.type); break;
     case GL_FOG_COORDINATE_ARRAY_STRIDE_EXT: store(0, arrays.fog.specified_stride); break;
-    case GL_CURRENT_FOG_COORDINATE_EXT: store_fog_scalar(current->fog_coord); break;
+    case GL_CURRENT_FOG_COORDINATE_EXT: store_rounded_scalar(current->fog_coord); break;
     case GL_FOG_COORDINATE_SOURCE_EXT: store(0, current->fog.source); break;
     case GL_CLIENT_ATTRIB_STACK_DEPTH: store(0, current->client_attrib_depth); break;
     case GL_MAX_CLIENT_ATTRIB_STACK_DEPTH: store(0, max_client_attrib_depth); break;
@@ -1255,10 +1262,10 @@ void APIENTRY get_state(GLenum name, Scalar *values)
         store(0, current->uv[0]); store(1, current->uv[1]); store(2, 0); store(3, 1);
         break;
     case GL_FOG_MODE: store(0, current->fog.mode); break;
-    case GL_FOG_START: store_fog_scalar(current->fog.start); break;
-    case GL_FOG_END: store_fog_scalar(current->fog.end); break;
-    case GL_FOG_DENSITY: store_fog_scalar(current->fog.density); break;
-    case GL_FOG_INDEX: store_fog_scalar(current->fog_index); break;
+    case GL_FOG_START: store_rounded_scalar(current->fog.start); break;
+    case GL_FOG_END: store_rounded_scalar(current->fog.end); break;
+    case GL_FOG_DENSITY: store_rounded_scalar(current->fog.density); break;
+    case GL_FOG_INDEX: store_rounded_scalar(current->fog_index); break;
     case GL_FOG_HINT: store(0, current->fog_hint); break;
     case GL_PERSPECTIVE_CORRECTION_HINT: store(0, current->perspective_hint); break;
     case GL_FOG_COLOR:
@@ -1311,6 +1318,11 @@ void APIENTRY get_state(GLenum name, Scalar *values)
         }
         break;
     }
+    case GL_CURRENT_RASTER_POSITION_VALID: store(0, current->raster_position.valid); break;
+    case GL_CURRENT_RASTER_POSITION:
+        for (unsigned i = 0; i < 4; ++i)
+            store_rounded_scalar(current->raster_position.window[i], i);
+        break;
     case GL_VIEWPORT:
         store(0, current->viewport_x);
         store(1, current->viewport_y);
@@ -1807,6 +1819,42 @@ void APIENTRY mult_matrix(const Scalar *values)
             right.values[i] = static_cast<GLfloat>(values[i]);
         *matrix = multiply(*matrix, right);
     }
+}
+
+// Record object coordinates so a display list uses the caller's transforms.
+void APIENTRY raster_pos2i(GLint x, GLint y)
+{
+    if (!outside_primitive())
+        return;
+    const GLfloat input[] = {static_cast<GLfloat>(x), static_cast<GLfloat>(y), 0, 1};
+    ListCommand command{ListOp::raster_position};
+    command.plane[0] = x;
+    command.plane[1] = y;
+    if (record_list_command(std::move(command)))
+        return;
+
+    GLfloat eye[4], clip[4];
+    transform(current->modelview.top, input, eye);
+    transform(current->projection.top, eye, clip);
+    auto &raster = current->raster_position;
+    const GLfloat w = clip[3];
+    raster.valid = w > 0 &&
+        std::abs(clip[0]) <= w && std::abs(clip[1]) <= w && std::abs(clip[2]) <= w;
+    if (raster.valid && current->clip_plane_enabled) {
+        GLdouble distance = 0;
+        for (unsigned i = 0; i < 4; ++i)
+            distance += current->eye_plane[i] * eye[i];
+        raster.valid = distance >= 0;
+    }
+    if (!raster.valid)
+        return;
+
+    const auto width = current->viewport_set ? current->viewport_width : current->width;
+    const auto height = current->viewport_set ? current->viewport_height : current->height;
+    raster.window[0] = current->viewport_x + (clip[0] / w + 1) * width / 2;
+    raster.window[1] = current->viewport_y + (clip[1] / w + 1) * height / 2;
+    raster.window[2] = (clip[2] / w + 1) / 2;
+    raster.window[3] = w;
 }
 
 void APIENTRY ortho(GLdouble left, GLdouble right, GLdouble bottom, GLdouble top,
@@ -3531,6 +3579,7 @@ void APIENTRY push_attrib(GLbitfield mask)
         saved.clip_plane_enabled = current->clip_plane_enabled;
     }
     if (mask & GL_CURRENT_BIT) {
+        saved.raster_position = current->raster_position;
         saved.fog_coord = current->fog_coord;
         memcpy(saved.color, current->vertex_color, sizeof(saved.color));
         memcpy(saved.uv, current->uv, sizeof(saved.uv));
@@ -3577,6 +3626,7 @@ void APIENTRY pop_attrib()
         current->clip_plane_enabled = saved.clip_plane_enabled;
     }
     if (saved.mask & GL_CURRENT_BIT) {
+        current->raster_position = saved.raster_position;
         current->fog_coord = saved.fog_coord;
         memcpy(current->vertex_color, saved.color, sizeof(saved.color));
         memcpy(current->uv, saved.uv, sizeof(saved.uv));
@@ -3629,6 +3679,9 @@ void replay_list(GLuint name)
         case ListOp::begin: begin(command.first); break;
         case ListOp::end: end(); break;
         case ListOp::vertex: vertex4f(v[0], v[1], v[2], v[3]); break;
+        case ListOp::raster_position:
+            raster_pos2i(static_cast<GLint>(command.plane[0]), static_cast<GLint>(command.plane[1]));
+            break;
         case ListOp::translate: translate(v[0], v[1], v[2]); break;
         case ListOp::normal: normal3(v[0], v[1], v[2]); break;
         case ListOp::color: color4f(v[0], v[1], v[2], v[3]); break;
@@ -4018,6 +4071,7 @@ const osvgpu_gl_dispatch &dispatch()
         osvgpu_gl_dispatch entries = {OSVGPU_GL_DISPATCH_COUNT, {}};
         for (PROC &slot : entries.slots)
             slot = reinterpret_cast<PROC>(unsupported);
+        entries.slots[OSVGPU_GL_RASTER_POS2I] = reinterpret_cast<PROC>(raster_pos2i);
         entries.slots[OSVGPU_GL_TEX_COORD2F] = reinterpret_cast<PROC>(tex_coord2f);
         entries.slots[OSVGPU_GL_TEX_COORD2FV] = reinterpret_cast<PROC>(tex_coord2fv);
         entries.slots[OSVGPU_GL_TEX_PARAMETER_F] = reinterpret_cast<PROC>(tex_parameter_f);
