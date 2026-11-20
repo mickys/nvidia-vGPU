@@ -1784,6 +1784,22 @@ int main(int argc, char **argv)
     assert(!osvgpu_sampler_packet(&sampler_desc,&sampler_packet));
     assert(!memcmp(&packet_before,&sampler_packet,sizeof(packet_before)));
     sampler_desc.Filter=D3D10_DDI_FILTER_MIN_MAG_MIP_POINT;
+    /* Binary32 neighbors of the first U4.8 clamp and signed bias half-step. */
+    const FLOAT half_step[] = {0x1.fffffep-10f, 0x1p-9f, 0x1.000002p-9f};
+    for (unsigned i = 0; i < ARRAYSIZE(half_step); ++i) {
+        const INT expected = i != 0;
+        sampler_desc.MinLOD = sampler_desc.MaxLOD = half_step[i];
+        sampler_desc.MipLODBias = half_step[i];
+        assert(osvgpu_sampler_packet(&sampler_desc, &sampler_packet));
+        assert(sampler_packet.min_lod == (UINT)expected &&
+               sampler_packet.max_lod == (UINT)expected &&
+               sampler_packet.lod_bias == expected);
+        sampler_desc.MipLODBias = -half_step[i];
+        assert(osvgpu_sampler_packet(&sampler_desc, &sampler_packet));
+        assert(sampler_packet.lod_bias == -expected);
+    }
+    sampler_desc.MinLOD = -2.0f;
+    sampler_desc.MaxLOD = 4.0f;
     sampler_desc.MipLODBias=1.0f;assert(osvgpu_sampler_packet(&sampler_desc,&sampler_packet));
     assert(sampler_packet.lod_bias==256 && sampler_packet.mip_filter==1);
     sampler_desc.MipLODBias=0.0f;

@@ -2843,10 +2843,10 @@ static BOOL osvgpu_sampler_packet(const D3D10_DDI_SAMPLER_DESC *d,
        !(d->MinLOD<=d->MaxLOD))return FALSE;
     FLOAT min_lod=d->MinLOD<0.0f?0.0f:d->MinLOD>15.99609375f?15.99609375f:d->MinLOD;
     FLOAT max_lod=d->MaxLOD<0.0f?0.0f:d->MaxLOD>15.99609375f?15.99609375f:d->MaxLOD;
-    /* Keep the binary32 predecessor of the first half-step below the tie. */
+    /* Preserve binary32 neighbors of the first half-step through rounding. */
     candidate.min_lod=(UINT)(min_lod*256.0+0.5);
     candidate.max_lod=(UINT)(max_lod*256.0+0.5);
-    candidate.lod_bias=(INT)(d->MipLODBias*256.0f+(d->MipLODBias<0.0f?-0.5f:0.5f));
+    candidate.lod_bias=(INT)(d->MipLODBias*256.0+(d->MipLODBias<0.0f?-0.5:0.5));
     candidate.mip_filter=((UINT)d->Filter&1u)?2u:1u;
     candidate.min_linear=((UINT)d->Filter>>4)&1u;
     candidate.mag_linear=((UINT)d->Filter>>2)&1u;
