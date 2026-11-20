@@ -7,25 +7,42 @@ struct osvgpu_texture_usage {
     bool invalid, allow_buffers, allow_array_sample, allow_cube_sample;
 };
 
-static bool osvgpu_implicit_sample_xyz(nir_builder *b, const nir_tex_instr *tex)
+static bool osvgpu_sample_xyz_supported(nir_builder *b, const nir_tex_instr *tex,
+                                        bool allow_gradients)
 {
+    const bool explicit_gradients = allow_gradients && tex->op == nir_texop_txd;
     if (b->shader->info.stage != MESA_SHADER_FRAGMENT ||
-        tex->op != nir_texop_tex || tex->coord_components != 3 ||
+        (tex->op != nir_texop_tex && !explicit_gradients) ||
+        tex->coord_components != 3 ||
         nir_alu_type_get_base_type(tex->dest_type) != nir_type_float)
         return false;
 
+    unsigned gradients = 0;
     for (unsigned i = 0; i < tex->num_srcs; i++) {
         switch (tex->src[i].src_type) {
         case nir_tex_src_coord:
         case nir_tex_src_texture_deref:
         case nir_tex_src_sampler_deref:
             break;
+        case nir_tex_src_ddx:
+        case nir_tex_src_ddy: {
+            const nir_def *gradient = tex->src[i].src.ssa;
+            if (!explicit_gradients || gradient->num_components != 2 ||
+                gradient->bit_size != 32)
+                return false;
+            const unsigned bit = tex->src[i].src_type == nir_tex_src_ddx ? 1u : 2u;
+            if (gradients & bit)
+                return false;
+            gradients |= bit;
+            break;
+        }
         default:
             return false;
         }
     }
     int coord = nir_tex_instr_src_index(tex, nir_tex_src_coord);
-    return coord >= 0 && tex->src[coord].src.ssa->num_components == 3 &&
+    return (!explicit_gradients || gradients == 3) && coord >= 0 &&
+           tex->src[coord].src.ssa->num_components == 3 &&
            tex->src[coord].src.ssa->bit_size == 32;
 }
 
@@ -38,12 +55,12 @@ static bool osvgpu_lower_texture(nir_builder *b,nir_instr *instr,void *data)
     const bool cube = tex->sampler_dim == GLSL_SAMPLER_DIM_CUBE;
     if((tex->sampler_dim!=GLSL_SAMPLER_DIM_2D && !buffer && !cube) ||
        (cube && (!usage->allow_cube_sample || tex->is_array ||
-        !osvgpu_implicit_sample_xyz(b, tex))) ||
+        !osvgpu_sample_xyz_supported(b, tex, false))) ||
        (buffer && (!usage->allow_buffers || tex->op!=nir_texop_txf ||
         (nir_alu_type_get_base_type(tex->dest_type)!=nir_type_float &&
          nir_alu_type_get_base_type(tex->dest_type)!=nir_type_uint))) ||
        (tex->is_array && (buffer || !usage->allow_array_sample ||
-        !osvgpu_implicit_sample_xyz(b, tex))) || tex->is_shadow){
+        !osvgpu_sample_xyz_supported(b, tex, true))) || tex->is_shadow){
         usage->invalid=true;return false;
     }
     int ti=nir_tex_instr_src_index(tex,nir_tex_src_texture_deref);
@@ -84,7 +101,8 @@ static bool osvgpu_lower_texture(nir_builder *b,nir_instr *instr,void *data)
         /* DXBC uses round-to-nearest-even for the array coordinate. Give
          * NAK an exact integer float so its subsequent +0.5/truncation
          * preserves ties. The TIC applies the narrower view depth and
-         * mip bounds. XY and the implicit LOD are unchanged. */
+         * mip bounds. Preserve XY and the LOD source, including explicit
+         * XY gradients. */
         nir_def *layer = nir_fround_even(b, nir_channel(b, xyz, 2));
         layer = nir_fmax(b, layer, nir_imm_float(b, 0.0f));
         layer = nir_fmin(b, layer, nir_imm_float(b, 2047.0f));
