@@ -69,10 +69,23 @@ def collect(domain, run, remote, inventory):
         if destination.is_file() and digest(destination) == inventory[name].lower():
             continue
         pending = run / (name + ".part")
-        w11_guest.pull_file(domain, str(remote / name), pending)
-        if digest(pending) != inventory[name].lower():
-            raise RuntimeError(f"QGA retrieval SHA-256 mismatch for {name}")
-        pending.replace(destination)
+        if pending.is_file():
+            if digest(pending) == inventory[name].lower():
+                pending.replace(destination)
+                continue
+            # Keep the interrupted transfer until its replacement is verified.
+            with tempfile.TemporaryDirectory(dir=run) as retry:
+                collect_file(domain, remote, name, Path(retry) / name, destination, inventory)
+            pending.unlink()
+        else:
+            collect_file(domain, remote, name, pending, destination, inventory)
+
+
+def collect_file(domain, remote, name, pending, destination, inventory):
+    w11_guest.pull_file(domain, str(remote / name), pending)
+    if digest(pending) != inventory[name].lower():
+        raise RuntimeError(f"QGA retrieval SHA-256 mismatch for {name}")
+    pending.replace(destination)
 
 
 def saved_stdout(run, phase):
@@ -86,6 +99,26 @@ def is_terminal(status, baseline):
     # SCHED_S_TASK_HAS_NOT_RUN and SCHED_S_TASK_RUNNING are scheduler statuses.
     return (status["state"] == "Ready" and status["last_run"] != baseline
             and status["result"] not in (0x41303, 0x41301))
+
+
+def task_arguments(remote, expected, display, budget_ms, watchdog_ms):
+    worker = Path(__file__).with_name(WORKER)
+    # Keep console placement in Task Scheduler, as in the earlier interactive launcher.
+    # Run the pinned script bytes as an encoded command without changing execution policy.
+    invoke = CONSOLE_CHECK + f"""
+$bytes = [IO.File]::ReadAllBytes({quote(remote / WORKER)})
+$sha = [Security.Cryptography.SHA256]::Create()
+try {{
+    $hash = [BitConverter]::ToString($sha.ComputeHash($bytes)).Replace('-', '')
+}} finally {{
+    $sha.Dispose()
+}}
+if ($hash -ne '{digest(worker)}') {{ throw 'Staged watchdog script SHA-256 mismatch' }}
+$worker = [scriptblock]::Create([Text.Encoding]::UTF8.GetString($bytes))
+& $worker {quote(expected)} {quote(display)} {budget_ms} {watchdog_ms} {quote(remote)}
+exit $LASTEXITCODE
+"""
+    return f"-NoProfile -NonInteractive -WindowStyle Hidden -EncodedCommand {encoded(invoke)}"
 
 
 def run_probe(args):
@@ -109,21 +142,7 @@ def run_probe(args):
     worker = Path(__file__).with_name(WORKER)
     w11_guest.push_file(args.domain, worker, str(remote / WORKER))
 
-    # Keep console placement in Task Scheduler, as in the earlier interactive launcher.
-    # Run the pinned script bytes as an encoded command without changing execution policy.
-    invoke = CONSOLE_CHECK + f"""
-$bytes = [IO.File]::ReadAllBytes({quote(remote / WORKER)})
-$sha = [Security.Cryptography.SHA256]::Create()
-try {{
-    $hash = [BitConverter]::ToString($sha.ComputeHash($bytes)).Replace('-', '')
-}} finally {{
-    $sha.Dispose()
-}}
-if ($hash -ne '{digest(worker)}') {{ throw 'Staged watchdog script SHA-256 mismatch' }}
-$worker = [scriptblock]::Create([Text.Encoding]::UTF8.GetString($bytes))
-& $worker {quote(expected)} {quote(args.display)} {args.budget_ms} {args.watchdog_ms} {quote(remote)}
-exit $LASTEXITCODE
-"""
+    arguments = task_arguments(remote, expected, args.display, args.budget_ms, args.watchdog_ms)
     limit_seconds = (args.watchdog_ms + 999) // 1000 + 30
     baseline = powershell(args.domain, run, "start", setup + f"""
 $exe = Join-Path $d '{PROBE}'
@@ -132,7 +151,7 @@ if ((Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash -ne '{expected}') {{
 }}
 $principal = New-ScheduledTaskPrincipal -UserId {quote(args.user)} -LogonType Interactive -RunLevel Highest
 $action = New-ScheduledTaskAction -Execute {quote(POWERSHELL)} `
-    -Argument '-NoProfile -NonInteractive -WindowStyle Hidden -EncodedCommand {encoded(invoke)}'
+    -Argument {quote(arguments)}
 $settings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit (New-TimeSpan -Seconds {limit_seconds}) `
     -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
 Register-ScheduledTask -TaskName $t -Action $action -Principal $principal -Settings $settings | Out-Null
@@ -153,7 +172,7 @@ $state = (Get-ScheduledTask -TaskName $t).State.ToString()
             raise RuntimeError("Task termination could not be confirmed. Guest evidence retained.")
         time.sleep(1)
 
-    return retrieve(args.domain, run, remote, task, expected, task_status)
+    return retrieve(args.domain, run, remote, task, expected, task_status, arguments)
 
 
 def resume_probe(run):
@@ -169,18 +188,35 @@ def resume_probe(run):
     task_status = json.loads(saved_stdout(run, "task"))
     if not is_terminal(task_status, saved_stdout(run, "start").strip()):
         raise RuntimeError("Saved task status does not confirm termination")
-    return retrieve(metadata["domain"], run, remote, task, metadata["expected_sha256"],
-                    task_status)
+    expected = metadata["expected_sha256"]
+    arguments = task_arguments(remote, expected, metadata["display"], metadata["budget_ms"],
+                               metadata["watchdog_ms"])
+    return retrieve(metadata["domain"], run, remote, task, expected, task_status, arguments,
+                    resuming=True)
 
 
-def retrieve(domain, run, remote, task, expected, task_status):
+def task_guard(arguments, status):
+    return f"""
+$task = Get-ScheduledTask -TaskName $t -TaskPath '\\'
+$info = Get-ScheduledTaskInfo -InputObject $task
+$actions = @($task.Actions)
+if ($actions.Count -ne 1 -or $actions[0].Execute -ine {quote(POWERSHELL)} -or
+    $actions[0].Arguments -cne {quote(arguments)}) {{
+    throw 'Task action no longer matches the probe'
+}}
+if ($task.State -ne 'Ready' -or
+    $info.LastRunTime.ToString('o') -ne {quote(status["last_run"])} -or
+    $info.LastTaskResult -ne {int(status["result"])}) {{
+    throw 'Task no longer matches the collected terminal run'
+}}
+"""
+
+
+def retrieve(domain, run, remote, task, expected, task_status, arguments, resuming=False):
     setup = f"$d = {quote(remote)}\n$t = {quote(task)}\n"
+    guard = task_guard(arguments, task_status)
     names = ", ".join(map(quote, FILES))
-    try:
-        if (run / "inventory.qga.json").exists():
-            inventory = json.loads(saved_stdout(run, "inventory"))
-        else:
-            inventory = json.loads(powershell(domain, run, "inventory", setup + f"""
+    scan = f"""
 $files = @{{}}
 foreach ($name in {names}) {{
     $path = Join-Path $d $name
@@ -188,8 +224,20 @@ foreach ($name in {names}) {{
         $files[$name] = (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash
     }}
 }}
-ConvertTo-Json -InputObject $files -Compress
-"""))
+"""
+    read_inventory = scan + "ConvertTo-Json -InputObject $files -Compress"
+    try:
+        if (run / "inventory.qga.json").exists():
+            inventory = json.loads(saved_stdout(run, "inventory"))
+            if resuming:
+                current = json.loads(powershell(domain, run, "resume-verify",
+                                                setup + guard + read_inventory))
+                if ({name: value.lower() for name, value in current.items()} !=
+                        {name: value.lower() for name, value in inventory.items()}):
+                    raise RuntimeError("Inventory no longer matches the saved run")
+        else:
+            inventory = json.loads(powershell(domain, run, "inventory",
+                                              setup + (guard if resuming else "") + read_inventory))
         collect(domain, run, remote, inventory)
     except (RuntimeError, OSError, subprocess.TimeoutExpired) as error:
         resume = shlex.join([sys.executable, str(Path(__file__).resolve()), "--resume", str(run)])
@@ -220,17 +268,17 @@ ConvertTo-Json -InputObject $files -Compress
         missing = ", ".join(report["missing_files"])
         raise RuntimeError(f"Missing probe evidence: {missing}. Guest evidence retained.")
 
-    powershell(domain, run, "cleanup", setup + f"""
-$info = Get-ScheduledTaskInfo -TaskName $t
-if ((Get-ScheduledTask -TaskName $t).State -ne 'Ready' -or
-    $info.LastRunTime.ToString('o') -ne {quote(task_status["last_run"])} -or
-    $info.LastTaskResult -ne {int(task_status["result"])}) {{
-    throw 'Task no longer matches the collected terminal run'
-}}
-Unregister-ScheduledTask -TaskName $t -Confirm:$false
-if (Get-ScheduledTask -TaskName $t -ErrorAction SilentlyContinue) {{ throw 'Task remains' }}
+    checks = [f"$files[{quote(name)}] -ne {quote(value)}"
+              for name, value in inventory.items()]
+    checks.append(f"$files.Count -ne {len(inventory)}")
+    mismatch = " -or ".join(checks)
+    powershell(domain, run, "cleanup", setup + scan + f"""
+if ({mismatch}) {{ throw 'Inventory no longer matches the saved run' }}
+""" + guard + """
+Unregister-ScheduledTask -InputObject $task -Confirm:$false
+if (Get-ScheduledTask -TaskName $t -TaskPath '\\' -ErrorAction SilentlyContinue) { throw 'Task remains' }
 Remove-Item -LiteralPath $d -Recurse
-if (Test-Path -LiteralPath $d) {{ throw 'Staging directory remains' }}
+if (Test-Path -LiteralPath $d) { throw 'Staging directory remains' }
 """)
     if probe["watchdog_expired"]:
         return 124

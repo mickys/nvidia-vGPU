@@ -73,6 +73,13 @@ class RecoveryTest(unittest.TestCase):
 
 class GuestRetrievalTest(unittest.TestCase):
     def test_resume_after_partial_transfer_timeout(self):
+        for change in ("unchanged", "identity", "state", "last_run", "result",
+                       "replaced", "removed", "local", "retry_timeout", "late_inventory",
+                       "late_identity"):
+            with self.subTest(change=change):
+                self.check_interrupted_resume(change)
+
+    def check_interrupted_resume(self, change):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             probe = root / guest.PROBE
@@ -96,8 +103,12 @@ class GuestRetrievalTest(unittest.TestCase):
             pulls = []
             offsets = {}
             interrupted = True
+            resuming = False
+            registered_arguments = None
+            cleaned = False
 
             def execute(domain, executable, argv):
+                nonlocal registered_arguments, cleaned
                 self.assertEqual(domain, "mock-domain")
                 self.assertEqual(executable, guest.POWERSHELL)
                 script = base64.b64decode(argv[-1]).decode("utf-16-le")
@@ -105,6 +116,7 @@ class GuestRetrievalTest(unittest.TestCase):
                 self.assertIn(task, script)
                 for marker, phase, output in (
                     ("Unregister-ScheduledTask", "cleanup", ""),
+                    ("Task action no longer matches", "resume-verify", ""),
                     ("New-Item", "stage", ""),
                     ("Start-ScheduledTask", "start", "old"),
                     ("Get-ScheduledTaskInfo", "task", json.dumps(terminal)),
@@ -113,10 +125,38 @@ class GuestRetrievalTest(unittest.TestCase):
                     })),
                 ):
                     if marker in script:
+                        phases.append(phase)
+                        if phase == "start":
+                            registered_arguments = script.split("-Argument ", 1)[1].splitlines()[0]
+                        if "Task action no longer matches" in script:
+                            self.assertIn(f"$actions[0].Arguments -cne {registered_arguments}", script)
+                        if "Inventory no longer matches" in script:
+                            for name, data in files.items():
+                                digest = hashlib.sha256(data).hexdigest()
+                                self.assertIn(f"$files['{name}'] -ne '{digest}'", script)
+                            self.assertIn(f"$files.Count -ne {len(files)}", script)
+                            self.assertLess(script.index("Inventory no longer matches"),
+                                            script.index("Unregister-ScheduledTask"))
+                        if phase in ("resume-verify", "cleanup"):
+                            if "Task action no longer matches" in script and (
+                                change == "identity" or
+                                (phase == "cleanup" and change == "late_identity")
+                            ):
+                                return 1, "", "Task action no longer matches"
+                            if "Task no longer matches" in script and change in (
+                                "state", "last_run", "result"
+                            ):
+                                return 1, "", "Task no longer matches"
                         if phase == "cleanup":
+                            if "Inventory no longer matches" in script and change == "late_inventory":
+                                files["result.frames"] = b"late replacement"
+                                return 1, "", "Inventory no longer matches"
                             self.assertIn("$info.LastRunTime.ToString('o') -ne 'new'", script)
                             self.assertIn("$info.LastTaskResult -ne 0", script)
-                        phases.append(phase)
+                            cleaned = True
+                        if phase == "resume-verify":
+                            output = json.dumps({name: hashlib.sha256(data).hexdigest()
+                                                 for name, data in files.items()})
                         return 0, output, ""
                 self.fail(script)
 
@@ -137,7 +177,7 @@ class GuestRetrievalTest(unittest.TestCase):
                 self.assertEqual(command, "guest-file-read")
                 offset = offsets[name]
                 data = files[name]
-                if interrupted and name == "stdout.log":
+                if (interrupted or (resuming and change == "retry_timeout")) and name == "stdout.log":
                     if offset:
                         raise subprocess.TimeoutExpired("mock QGA read", 1)
                     data = data[:4]
@@ -169,7 +209,18 @@ class GuestRetrievalTest(unittest.TestCase):
                 self.assertIn("--resume", err.getvalue())
                 self.assertIn(str(run), err.getvalue())
 
+                if change == "replaced":
+                    files["result.frames"] = b"remote replacement"
+                if change == "removed":
+                    del files["result.frames"]
+                if change == "local":
+                    (run / "result.frames").write_bytes(b"changed complete file")
+                    (run / "stdout.log.part").write_bytes(files["stdout.log"])
+                if change == "retry_timeout":
+                    (run / "stdout.log.part").write_bytes(b"longer preserved partial")
+
                 interrupted = False
+                resuming = True
                 with patch.object(sys, "argv", ["wrapper", "--resume", str(run)]):
                     status_path = run / "task.qga.json"
                     saved = status_path.read_text()
@@ -183,6 +234,25 @@ class GuestRetrievalTest(unittest.TestCase):
                     self.assertEqual(pulls, ["result.frames", "stdout.log"])
                     status_path.write_text(saved)
 
+                    prior = {path.name: path.read_bytes() for path in run.iterdir()}
+                    if change not in ("unchanged", "local"):
+                        with self.assertRaises(SystemExit) as refused:
+                            guest.main()
+                        self.assertEqual(refused.exception.code, 1)
+                        for name, data in prior.items():
+                            if not change.startswith("late_"):
+                                self.assertEqual((run / name).read_bytes(), data, name)
+                            elif not name.endswith(".part"):
+                                self.assertEqual((run / name).read_bytes(), data, name)
+                        if not change.startswith("late_"):
+                            self.assertNotIn("cleanup", phases)
+                            self.assertFalse((run / "report.json").exists())
+                        if change not in ("retry_timeout", "late_inventory", "late_identity"):
+                            self.assertEqual(pulls, ["result.frames", "stdout.log"])
+                        self.assertEqual(offsets, {})
+                        self.assertFalse(cleaned)
+                        return
+
                     self.assertEqual(guest.main(), 0)
                     with self.assertRaises(SystemExit) as finished:
                         guest.main()
@@ -191,10 +261,13 @@ class GuestRetrievalTest(unittest.TestCase):
                 self.assertEqual(push.call_count, 2)
                 identity.assert_called_once()
 
-            self.assertEqual(phases, ["stage", "start", "task", "inventory", "cleanup"])
-            self.assertEqual(pulls, ["result.frames", "stdout.log", "stdout.log",
-                                     "stderr.log", "probe-status.json"])
+            self.assertEqual(phases, ["stage", "start", "task", "inventory",
+                                      "resume-verify", "cleanup"])
+            retry_pulls = ["result.frames"] if change == "local" else ["stdout.log"]
+            self.assertEqual(pulls, ["result.frames", "stdout.log"] + retry_pulls +
+                             ["stderr.log", "probe-status.json"])
             self.assertEqual(offsets, {})
+            self.assertTrue(cleaned)
             self.assertEqual(list(evidence.iterdir()), [run])
             for name, data in files.items():
                 self.assertEqual((run / name).read_bytes(), data)
