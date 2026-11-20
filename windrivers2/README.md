@@ -208,11 +208,16 @@ key in the caller's `BUILD` directory. Omitted certificate and CA key paths
 use the isolated build's defaults. Set the PEM and DER paths explicitly
 to reuse an established publisher and CA.
 
-The archive contains `wddm/`, `SOURCE-REVISION`, `DRIVER-VER`, and a detached
+The archive contains `wddm/`, `SOURCE-REVISION`, `DRIVER-VER`, `BUILD-FLAGS`, and a detached
 CMS signature over `SHA256SUMS`. The manifest covers the final packaged
 bytes, including the catalog, signed binaries, compiler inputs manifest and
-any PDB. The source revision identifies the tracked project files. The
-SDK/WDK headers and libraries, compiler toolchain and flags, catalog generator,
+any PDB. The source revision identifies the tracked project files.
+`BUILD-FLAGS` records the normalized named SYS and UMD switches from the
+clean-export build, including public graphics gates, the UMD interface
+revision, internal features, UMD tracing, and SYS symbols. Release switches
+use 0 or 1; the UMD interface version is recorded in hexadecimal. Use named
+switches for release builds. Raw SYS compiler and debug flag overrides are
+outside this provenance contract. The SDK/WDK, compiler and catalog generator,
 external compiler inputs and signing tools are separate inputs. Hashes in the
 compiler inputs manifest describe its own staging inputs before signing.
 

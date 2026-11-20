@@ -78,6 +78,37 @@ def release_build_option(option):
     return name + '=' + shlex.join(options).replace('$', '$$')
 
 
+def write_build_flags(build, output):
+    sections = []
+    recorded = {}
+    for component, stamp in [('SYS', 'kmd-symbols.config'), ('UMD', 'umd-trace.config')]:
+        flags = {}
+        for line in (build / stamp).read_text().splitlines():
+            name, _, value = line.partition('=')
+            if not re.fullmatch(r'OSVGPU_[A-Z0-9_]+', name) or name in flags:
+                raise ValueError(f'invalid {component} build flag name')
+            if name == 'OSVGPU_D3D_UMD_INTERFACE_VERSION':
+                if not re.fullmatch(r'0[xX][0-9a-fA-F]{1,8}|0|[1-9][0-9]{0,9}', value):
+                    raise ValueError('expected a numeric UMD interface version')
+                interface = int(value, 0)
+                if interface > 0xffffffff:
+                    raise ValueError('UMD interface version exceeds 32 bits')
+                value = f'0x{interface:X}'
+            elif value not in ('0', '1'):
+                raise ValueError(f'{component} {name} must be 0 or 1 for release provenance')
+            flags[name] = value
+        names = (build / f'{component.lower()}-release-switches').read_text().split()
+        if set(names) != flags.keys() or len(names) != len(flags):
+            raise ValueError(f'{component} stamp differs from its declared release switches')
+        for name, value in flags.items():
+            if name in recorded and recorded[name] != value:
+                raise ValueError(f'inconsistent SYS and UMD values for {name}')
+        recorded.update(flags)
+        sections.append(f'[{component}]\n' + ''.join(
+            f'{name}={value}\n' for name, value in sorted(flags.items())))
+    output.write_text(''.join(sections), encoding='ascii')
+
+
 def package_release(destination, openssl, make, key, cert, ca, ca_key, cert_der, ca_der,
                     build_options):
     build_options = [release_build_option(option) for option in build_options]
@@ -101,13 +132,23 @@ def package_release(destination, openssl, make, key, cert, ca, ca_key, cert_der,
         ca_key = ca_key or build / 'osvgpu-test-ca-key.pem'
         cert_der = cert_der or build / 'osvgpu-test-leaf.cer'
         ca_der = ca_der or build / 'osvgpu-test-ca.cer'
-        subprocess.run(
-            [make, 'wddm-package', f'BUILD={build}', f'OSVGPU_PACKAGE_DIR={package}',
-             f'OPENSSL={openssl}', f'OSVGPU_CERT={cert}', f'OSVGPU_KEY={key}',
-             f'OSVGPU_CA_CERT={ca}', f'OSVGPU_CA_KEY={ca_key}', f'OSVGPU_CERT_DER={cert_der}',
-             f'OSVGPU_CA_DER={ca_der}', *build_options,
-             f'OSVGPU_CA_SERIAL_ARGS=-CAserial "{build / "ca.srl"}" -CAcreateserial'],
-            cwd=source, check=True, close_fds=False)
+        options = [
+            f'BUILD={build}', f'OSVGPU_PACKAGE_DIR={package}', f'OPENSSL={openssl}',
+            f'OSVGPU_CERT={cert}', f'OSVGPU_KEY={key}', f'OSVGPU_CA_CERT={ca}',
+            f'OSVGPU_CA_KEY={ca_key}', f'OSVGPU_CERT_DER={cert_der}',
+            f'OSVGPU_CA_DER={ca_der}', *build_options,
+            f'OSVGPU_CA_SERIAL_ARGS=-CAserial "{build / "ca.srl"}" -CAcreateserial']
+        subprocess.run([make, 'release-build-flags', *options], cwd=source,
+                       check=True, close_fds=False)
+        archive.mkdir()
+        flags = archive / 'BUILD-FLAGS'
+        write_build_flags(build, flags)
+        validated_flags = flags.read_bytes()
+        subprocess.run([make, 'wddm-package', *options], cwd=source,
+                       check=True, close_fds=False)
+        write_build_flags(build, flags)
+        if flags.read_bytes() != validated_flags:
+            raise ValueError('build flags changed during packaging')
 
         inf = package / 'osvgpu-wddm.inf'
         if inf.read_bytes() != expected_inf:
@@ -120,7 +161,7 @@ def package_release(destination, openssl, make, key, cert, ca, ca_key, cert_der,
         (archive / 'DRIVER-VER').write_text(versions[0].strip() + '\n')
         manifest = archive / 'SHA256SUMS'
         files = sorted([*package.iterdir(), archive / 'SOURCE-REVISION',
-                        archive / 'DRIVER-VER'])
+                        archive / 'DRIVER-VER', flags])
         with manifest.open('w') as output:
             for path in files:
                 if path.is_symlink() or not path.is_file():

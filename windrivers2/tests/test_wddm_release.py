@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Verify release compiler argument forwarding without running signing tools."""
+import configparser
 import json
 import os
 from pathlib import Path
@@ -11,7 +12,7 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'tools'))
-from package_wddm_release import release_build_option
+from package_wddm_release import release_build_option, write_build_flags
 
 STAGE = 'OSVGPU_COMPILER_STAGE_ARGS'
 
@@ -67,6 +68,35 @@ class ReleaseCompilerArguments(unittest.TestCase):
             args = json.loads(result)
             self.assertEqual(args[0], 'tools/package_wddm_release.py')
             self.assertIn(f'{STAGE}={words}', args)
+
+
+class ReleaseBuildFlags(unittest.TestCase):
+    def test_named_stamps_and_normalized_interface(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            subprocess.run(['make', '-s', 'release-build-flags', f'BUILD={root}',
+                            'OSVGPU_D3D_UMD_INTERFACE_VERSION=45059',
+                            'OSVGPU_EXPERIMENTAL_D3D10_1=1', 'OSVGPU_DDI_TRACE=1',
+                            'OSVGPU_KMD_SYMBOLS=0', 'OSVGPU_INTERNAL_ALPHA_COVERAGE_1X=0'],
+                           cwd=ROOT, check=True)
+            umd = (root / 'umd-trace.config').read_text()
+            output = root / 'BUILD-FLAGS'
+            write_build_flags(root, output)
+            flags = configparser.ConfigParser()
+            flags.read(output)
+            self.assertEqual(flags['SYS']['OSVGPU_KMD_SYMBOLS'], '0')
+            self.assertEqual(flags['UMD']['OSVGPU_D3D_UMD_INTERFACE_VERSION'], '0xB003')
+            self.assertEqual(flags['UMD']['OSVGPU_EXPERIMENTAL_D3D10_1'], '1')
+            for invalid in (umd + 'OSVGPU_DDI_TRACE=1\n',
+                            umd.replace('TRACE=1', 'TRACE=secret'),
+                            umd.replace('45059', '4294967296'),
+                            umd.replace('OSVGPU_DDI_TRACE=1\n', ''),
+                            umd.replace('OSVGPU_INTERNAL_ALPHA_COVERAGE_1X=0\n', ''),
+                            umd.replace('ALPHA_COVERAGE_1X=0', 'ALPHA_COVERAGE_1X=1'),
+                            umd + 'OSVGPU_UNKNOWN=0\n'):
+                (root / 'umd-trace.config').write_text(invalid)
+                with self.assertRaises(ValueError):
+                    write_build_flags(root, output)
 
 
 if __name__ == '__main__':
