@@ -1468,6 +1468,7 @@ static void test_private_srgb_resolve(const D3D10DDI_DEVICEFUNCS *funcs,
     DXGI_DDI_PRIMARY_DESC primary = {.Flags = DXGI_DDI_PRIMARY_OPTIONAL};
     args.pPrimaryDesc = &primary;
     args.BindFlags |= D3D10_DDI_BIND_PRESENT;
+    args.MiscFlags = D3D10_DDI_RESOURCE_MISC_DISCARD_ON_PRESENT;
     UINT quality = UINT_MAX, support = UINT_MAX;
     funcs->pfnCheckMultisampleQualityLevels(handle, format, 4, &quality);
     funcs->pfnCheckFormatSupport(handle, format, &support);
@@ -1493,15 +1494,23 @@ static void test_private_srgb_resolve(const D3D10DDI_DEVICEFUNCS *funcs,
         assert(!srgb_allocations && !resources[0].allocated && !primary.DriverFlags);
         args.BindFlags = D3D10_DDI_BIND_RENDER_TARGET;
         args.pPrimaryDesc = NULL;
+        args.MiscFlags = 0;
         assert(funcs->pfnCalcPrivateResourceSize(handle, &args) == (SIZE_T)-1);
         puts("Production 800x600 typed 4x: quality zero, presentable and offscreen allocation gated");
         return;
     }
+    D3D10DDIARG_CREATERESOURCE invalid = args;
+    invalid.BindFlags = D3D10_DDI_BIND_RENDER_TARGET;
+    invalid.pPrimaryDesc = NULL;
+    assert(funcs->pfnCalcPrivateResourceSize(handle, &invalid) == (SIZE_T)-1);
+    invalid = args;
+    invalid.MiscFlags |= D3D10_DDI_RESOURCE_MISC_SHARED;
+    assert(funcs->pfnCalcPrivateResourceSize(handle, &invalid) == (SIZE_T)-1);
     const SIZE_T optional_size = funcs->pfnCalcPrivateResourceSize(handle, &args);
     if (optional_size == (SIZE_T)-1) {
         funcs->pfnCreateResource(handle, &args, source, stock);
         assert(!srgb_allocations && !resources[0].allocated && !primary.DriverFlags);
-        puts("Predecessor optional 800x600 typed 4x descriptor rejected before AllocateCb");
+        puts("Predecessor optional 800x600 typed 4x DISCARD_ON_PRESENT rejected before AllocateCb");
     }
     assert(optional_size == sizeof(resources[0]));
     srgb_fail_allocate = TRUE;
@@ -1557,6 +1566,7 @@ static void test_private_srgb_resolve(const D3D10DDI_DEVICEFUNCS *funcs,
 
     osvgpu_umd_device *device = handle.pDrvPrivate;
     args.SampleDesc.Count = 1;
+    args.MiscFlags = 0;
     for (UINT i = 1; i <= 2; ++i) {
         const D3D10DDI_HRESOURCE dst = {&resources[i]};
         args.BindFlags = i == 1 ? D3D10_DDI_BIND_RENDER_TARGET : D3D10_DDI_BIND_SHADER_RESOURCE;
@@ -1567,7 +1577,11 @@ static void test_private_srgb_resolve(const D3D10DDI_DEVICEFUNCS *funcs,
             DXGI_DDI_ARG_BLT blt = {.hDevice = dxgi_device, .hSrcResource = msaa,
                 .hDstResource = single, .DstRight = 9, .DstBottom = 5,
                 .Rotate = DXGI_DDI_MODE_ROTATION_IDENTITY};
-            assert(dxgi->pfnBlt(&blt) == E_INVALIDARG);
+            const UINT locks = srgb_lock_attempts;
+            blt.Flags.Resolve = TRUE;
+            blt.Flags.Present = TRUE;
+            assert(dxgi->pfnBlt(&blt) == E_INVALIDARG && srgb_lock_attempts == locks);
+            puts("Resolve|Present BltDXGI rejects the 4x source before lock");
             DXGI_DDI_HRESOURCE ids[] = {msaa, single};
             DXGI_DDI_ARG_ROTATE_RESOURCE_IDENTITIES rotate = {
                 .hDevice = dxgi_device, .Resources = ARRAYSIZE(ids), .pResources = ids};

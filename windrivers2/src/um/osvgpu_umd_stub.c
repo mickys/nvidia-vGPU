@@ -2173,11 +2173,12 @@ static SIZE_T APIENTRY osvgpu_calc_private_resource_size(
               args->pPrimaryDesc->VidPnSourceId == 0));
         const BOOL offscreen = args->BindFlags == D3D10_DDI_BIND_RENDER_TARGET &&
             !args->pPrimaryDesc;
+        const UINT allowed_misc = discard ? D3D10_DDI_RESOURCE_MISC_DISCARD_ON_PRESENT : 0u;
         if (!device->qualify_rgba8_4x || args->SampleDesc.Quality ||
             (args->Format != DXGI_FORMAT_R8G8B8A8_UNORM &&
              args->Format != DXGI_FORMAT_R8G8B8A8_UNORM_SRGB) ||
             args->Usage != D3D10_DDI_USAGE_DEFAULT ||
-            (!offscreen && !discard) || args->MapFlags || args->MiscFlags ||
+            (!offscreen && !discard) || args->MapFlags || (args->MiscFlags & ~allowed_misc) ||
             args->pInitialDataUP || args->MipLevels != 1 || args->ArraySize != 1 ||
             !args->pMipInfoList || args->pMipInfoList[0].TexelDepth != 1 ||
             osvgpu_rgba8_4x_layout_make(args->pMipInfoList[0].TexelWidth,

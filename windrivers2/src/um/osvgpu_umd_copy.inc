@@ -353,13 +353,16 @@ static void APIENTRY osvgpu_resolve_subresource(D3D10DDI_HDEVICE h,
     D3DKMT_HANDLE locked[2];
     UINT count = 0;
     const BOOL srgb = format == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
+    const BOOL discard_source = srgb && src && src->presentable;
+    const UINT allowed_src_misc = discard_source ? D3D10_DDI_RESOURCE_MISC_DISCARD_ON_PRESENT : 0u;
     const UINT tiled_one_mip = OSVGPU_UMD_RESOURCE_TILED_MIPS |
         (1u << OSVGPU_UMD_RESOURCE_MIP_SHIFT);
     if (!device || !device->qualify_rgba8_4x || !src || !dst ||
         src->device != device || dst->device != device ||
         !src->allocated || !dst->allocated || src->allocation == dst->allocation ||
         src->mapped || dst->mapped || !src->pixels || !dst->pixels ||
-        src->usage != D3D10_DDI_USAGE_DEFAULT || (src->presentable && !srgb) || src->misc_flags ||
+        src->usage != D3D10_DDI_USAGE_DEFAULT || (src->presentable && !discard_source) ||
+        (src->misc_flags & ~allowed_src_misc) ||
         dst->usage != D3D10_DDI_USAGE_DEFAULT || dst->presentable || dst->misc_flags ||
         src_sub || dst_sub || (!srgb && format != DXGI_FORMAT_R8G8B8A8_UNORM) ||
         src->format != format || dst->format != format ||
