@@ -224,7 +224,7 @@ bool owns_monitor(IDXGIAdapter1 *adapter, HMONITOR monitor)
 enum class ListOp { begin, end, vertex, rectangle, raster_position, bitmap, translate, normal, color, material, shade, call, enable, disable, blend_func,
                     tex_coord, bind_texture, tex_env, texture_upload, array_draw, fog, hint,
                     fog_coord, push_attrib, pop_attrib, color_material, light_model, clip_plane, tex_gen_mode,
-                    clear, clear_color, clear_depth, clear_stencil, depth_mask, stencil_mask, scissor };
+                    clear, clear_color, clear_depth, clear_stencil, depth_mask, stencil_mask, scissor, stencil_func, stencil_op, color_mask, draw_buffer, read_buffer, scale, push_matrix, pop_matrix };
 
 struct PixelStoreState {
     GLint alignment = 4, row_length = 0, skip_rows = 0, skip_pixels = 0;
@@ -375,7 +375,7 @@ struct TexGen {
 constexpr unsigned max_attrib_depth = 16;
 constexpr GLenum saved_enables[] = {GL_TEXTURE_2D, GL_DEPTH_TEST, GL_FRAMEBUFFER_SRGB,
     GL_BLEND, GL_FOG, GL_LIGHTING, GL_NORMALIZE, GL_CULL_FACE, GL_COLOR_MATERIAL, GL_CLIP_PLANE0,
-    GL_TEXTURE_GEN_S, GL_TEXTURE_GEN_T, GL_SCISSOR_TEST};
+    GL_TEXTURE_GEN_S, GL_TEXTURE_GEN_T, GL_SCISSOR_TEST, GL_STENCIL_TEST};
 
 struct RasterPosition {
     GLfloat window[4] = {0, 0, 0, 1};
@@ -391,10 +391,33 @@ struct ScissorState {
     bool initialized = false, enabled = false;
 };
 
+struct StencilState {
+    bool enabled = false;
+    GLenum func = GL_ALWAYS;
+    GLint ref = 0;
+    GLuint read_mask = ~0u, write_mask = ~0u;
+    GLint clear_value = 0;
+    GLenum fail = GL_KEEP, depth_fail = GL_KEEP, pass = GL_KEEP;
+};
+
+constexpr D3D11_STENCIL_OP stencil_operation(GLenum op)
+{
+    switch (op) {
+    case GL_KEEP: return D3D11_STENCIL_OP_KEEP;
+    case GL_ZERO: return D3D11_STENCIL_OP_ZERO;
+    case GL_REPLACE: return D3D11_STENCIL_OP_REPLACE;
+    case GL_INCR: return D3D11_STENCIL_OP_INCR_SAT;
+    case GL_DECR: return D3D11_STENCIL_OP_DECR_SAT;
+    case GL_INVERT: return D3D11_STENCIL_OP_INVERT;
+    default: return static_cast<D3D11_STENCIL_OP>(0);
+    }
+}
+
 struct ServerAttrib {
     ScissorState scissor;
-    GLuint stencil_write_mask;
-    GLint stencil_clear_value;
+    StencilState stencil;
+    UINT8 color_write_mask;
+    GLenum draw_buffer, read_buffer;
     GLclampd depth_clear_value;
     GLenum depth_func;
     bool depth_test, depth_write;
@@ -555,8 +578,9 @@ struct Context {
     bool depth_write = true;
     GLenum depth_func = GL_LESS;
     GLclampd depth_clear_value = 1.0;
-    GLuint stencil_write_mask = ~0u;
-    GLint stencil_clear_value = 0;
+    StencilState stencil;
+    UINT8 color_write_mask = D3D11_COLOR_WRITE_ENABLE_ALL;
+    GLenum draw_buffer = GL_BACK, read_buffer = GL_BACK;
     ScissorState scissor;
     IDXGIFactory1 *factory = nullptr;
     IDXGISwapChain *swap = nullptr;
@@ -627,6 +651,7 @@ struct Context {
         case GL_COLOR_MATERIAL: return &color_material;
         case GL_NORMALIZE: return &normalize;
         case GL_CULL_FACE: return &cull;
+        case GL_STENCIL_TEST: return &stencil.enabled;
         case GL_CLIP_PLANE0: return &clip_plane_enabled;
         default:
             return cap >= GL_LIGHT0 && cap < GL_LIGHT0 + light_count ?
@@ -777,14 +802,17 @@ struct Context {
             return S_OK;
         // GL_NEVER through GL_ALWAYS have the same order as D3D11's comparisons.
         D3D11_DEPTH_STENCIL_DESC desc = {};
-        desc.DepthEnable = TRUE;
-        desc.DepthWriteMask = depth_write ? D3D11_DEPTH_WRITE_MASK_ALL : D3D11_DEPTH_WRITE_MASK_ZERO;
+        desc.DepthEnable = depth_test;
+        desc.DepthWriteMask = depth_test && depth_write ? D3D11_DEPTH_WRITE_MASK_ALL : D3D11_DEPTH_WRITE_MASK_ZERO;
         desc.DepthFunc = static_cast<D3D11_COMPARISON_FUNC>(
             D3D11_COMPARISON_NEVER + depth_func - GL_NEVER);
-        desc.StencilReadMask = D3D11_DEFAULT_STENCIL_READ_MASK;
-        desc.StencilWriteMask = D3D11_DEFAULT_STENCIL_WRITE_MASK;
-        desc.FrontFace = {D3D11_STENCIL_OP_KEEP, D3D11_STENCIL_OP_KEEP,
-                          D3D11_STENCIL_OP_KEEP, D3D11_COMPARISON_ALWAYS};
+        desc.StencilEnable = stencil.enabled && has_stencil();
+        desc.StencilReadMask = static_cast<UINT8>(stencil.read_mask);
+        desc.StencilWriteMask = static_cast<UINT8>(stencil.write_mask);
+        desc.FrontFace = {stencil_operation(stencil.fail), stencil_operation(stencil.depth_fail),
+                          stencil_operation(stencil.pass), static_cast<D3D11_COMPARISON_FUNC>(
+                              D3D11_COMPARISON_NEVER + stencil.func - GL_NEVER)};
+        // GL 1.1 applies the same stencil function and operations to both faces.
         desc.BackFace = desc.FrontFace;
         return device->CreateDepthStencilState(&desc, &depth_state);
     }
@@ -1034,6 +1062,17 @@ HRESULT Context::draw_clear(const D3D11_RECT &rect, bool color_clear, UINT aspec
     HRESULT hr = device->CreateDepthStencilState(&desc, &state);
     if (FAILED(hr))
         return hr;
+    ID3D11BlendState *write_mask_state = nullptr;
+    if (color_clear && color_write_mask != D3D11_COLOR_WRITE_ENABLE_ALL) {
+        D3D11_BLEND_DESC blend_desc = {};
+        blend_desc.RenderTarget[0] = {FALSE, D3D11_BLEND_ONE, D3D11_BLEND_ZERO, D3D11_BLEND_OP_ADD,
+            D3D11_BLEND_ONE, D3D11_BLEND_ZERO, D3D11_BLEND_OP_ADD, color_write_mask};
+        hr = device->CreateBlendState(&blend_desc, &write_mask_state);
+        if (FAILED(hr)) {
+            state->Release();
+            return hr;
+        }
+    }
     D3D11_MAPPED_SUBRESOURCE mapped = {};
     hr = immediate->Map(vertex_buffer, 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped);
     if (SUCCEEDED(hr)) {
@@ -1061,12 +1100,13 @@ HRESULT Context::draw_clear(const D3D11_RECT &rect, bool color_clear, UINT aspec
         immediate->PSSetShader(color_clear ? shader : nullptr, nullptr, 0);
         immediate->RSSetState(nullptr);
         immediate->RSSetViewports(1, &viewport);
-        immediate->OMSetBlendState(nullptr, nullptr, UINT_MAX);
-        immediate->OMSetDepthStencilState(state, static_cast<UINT8>(stencil_clear_value));
+        immediate->OMSetBlendState(write_mask_state, nullptr, UINT_MAX);
+        immediate->OMSetDepthStencilState(state, static_cast<UINT8>(stencil.clear_value));
         immediate->OMSetRenderTargets(color_clear ? 1 : 0, color_clear ? &rtv : nullptr,
                                       aspects ? depth_view : nullptr);
         immediate->Draw(ARRAYSIZE(vertices), 0);
     }
+    if (write_mask_state) write_mask_state->Release();
     state->Release();
     return hr;
 }
@@ -1193,8 +1233,8 @@ HRESULT Context::acquire_blend_state()
         return S_OK;
     const auto src = blend_factor(blend_src), dst = blend_factor(blend_dst);
     D3D11_BLEND_DESC desc = {};
-    desc.RenderTarget[0] = {TRUE, src.rgb, dst.rgb, D3D11_BLEND_OP_ADD,
-        src.alpha, dst.alpha, D3D11_BLEND_OP_ADD, D3D11_COLOR_WRITE_ENABLE_ALL};
+    desc.RenderTarget[0] = {blend, src.rgb, dst.rgb, D3D11_BLEND_OP_ADD,
+        src.alpha, dst.alpha, D3D11_BLEND_OP_ADD, color_write_mask};
     return device->CreateBlendState(&desc, &blend_state);
 }
 
@@ -1537,14 +1577,26 @@ void APIENTRY get_state(GLenum name, Scalar *values)
         else
             store(0, current->depth_clear_value);
         break;
+    case GL_DRAW_BUFFER: store(0, current->draw_buffer); break;
+    case GL_READ_BUFFER: store(0, current->read_buffer); break;
+    case GL_COLOR_WRITEMASK:
+        for (unsigned i = 0; i < 4; ++i)
+            store(i, !!(current->color_write_mask & (1u << i)));
+        break;
+    case GL_STENCIL_FUNC: store(0, current->stencil.func); break;
+    case GL_STENCIL_REF: store(0, current->stencil.ref); break;
+    case GL_STENCIL_VALUE_MASK: store(0, current->stencil.read_mask); break;
+    case GL_STENCIL_FAIL: store(0, current->stencil.fail); break;
+    case GL_STENCIL_PASS_DEPTH_FAIL: store(0, current->stencil.depth_fail); break;
+    case GL_STENCIL_PASS_DEPTH_PASS: store(0, current->stencil.pass); break;
     case GL_STENCIL_BITS:
         store(0, depth_format(current->pixel_format).stencil_bits);
         break;
     case GL_STENCIL_WRITEMASK:
-        store(0, static_cast<GLint>(current->stencil_write_mask));
+        store(0, static_cast<GLint>(current->stencil.write_mask));
         break;
     case GL_STENCIL_CLEAR_VALUE:
-        store(0, current->stencil_clear_value);
+        store(0, current->stencil.clear_value);
         break;
     case GL_SCISSOR_TEST:
         store(0, current->scissor.enabled);
@@ -2102,17 +2154,25 @@ void APIENTRY translate(Scalar x, Scalar y, Scalar z)
 template<typename Scalar>
 void APIENTRY scale(Scalar x, Scalar y, Scalar z)
 {
+    auto *matrix = matrix_for_update();
+    if (!matrix)
+        return;
+    const auto sx = static_cast<GLfloat>(x);
+    const auto sy = static_cast<GLfloat>(y);
+    const auto sz = static_cast<GLfloat>(z);
+    if (record_list_command({ListOp::scale, 0, 0, {sx, sy, sz}}))
+        return;
     Matrix transform = identity_matrix;
-    transform.values[0] = x;
-    transform.values[5] = y;
-    transform.values[10] = z;
-    mult_matrix(transform.values);
+    transform.values[0] = sx;
+    transform.values[5] = sy;
+    transform.values[10] = sz;
+    *matrix = multiply(*matrix, transform);
 }
 
 void APIENTRY push_matrix()
 {
     auto *stack = matrix_stack_for_update();
-    if (!stack)
+    if (!stack || record_list_command({ListOp::push_matrix}))
         return;
     const UINT limit = current->matrix_mode == GL_PROJECTION ? projection_depth : modelview_depth;
     if (stack->depth == limit) {
@@ -2126,7 +2186,7 @@ void APIENTRY push_matrix()
 void APIENTRY pop_matrix()
 {
     auto *stack = matrix_stack_for_update();
-    if (!stack)
+    if (!stack || record_list_command({ListOp::pop_matrix}))
         return;
     if (stack->depth == 1) {
         set_error(GL_STACK_UNDERFLOW);
@@ -3192,7 +3252,8 @@ bool submit_vertex_batch(DrawKind kind)
         const auto rect = current->drawable_scissor();
         dc->RSSetScissorRects(1, &rect);
     }
-    if (current->blend) {
+    const bool custom_blend = current->blend || current->color_write_mask != D3D11_COLOR_WRITE_ENABLE_ALL;
+    if (custom_blend) {
         const HRESULT hr = current->acquire_blend_state();
         if (FAILED(hr)) {
             SetLastError(static_cast<DWORD>(hr));
@@ -3200,24 +3261,25 @@ bool submit_vertex_batch(DrawKind kind)
             return false;
         }
     }
-    dc->OMSetBlendState(current->blend ? current->blend_state : nullptr, nullptr, UINT_MAX);
-    auto *view = current->color_view();
-    if (current->depth_view && current->depth_test) {
+    dc->OMSetBlendState(custom_blend ? current->blend_state : nullptr, nullptr, UINT_MAX);
+    auto *view = current->draw_buffer != GL_NONE ? current->color_view() : nullptr;
+    const bool stencil_active = current->stencil.enabled && current->has_stencil();
+    if (current->depth_view && (current->depth_test || stencil_active)) {
         const HRESULT hr = current->acquire_depth_state();
         if (FAILED(hr)) {
             SetLastError(static_cast<DWORD>(hr));
             set_error(GL_INVALID_OPERATION);
             return false;
         }
-        dc->OMSetDepthStencilState(current->depth_state, 0);
-        dc->OMSetRenderTargets(1, &view, current->depth_view);
+        dc->OMSetDepthStencilState(current->depth_state, current->stencil.ref);
+        dc->OMSetRenderTargets(view ? 1 : 0, view ? &view : nullptr, current->depth_view);
     } else {
         if (current->has_depth())
             dc->OMSetDepthStencilState(nullptr, 0);
-        dc->OMSetRenderTargets(1, &view, nullptr);
+        dc->OMSetRenderTargets(view ? 1 : 0, view ? &view : nullptr, nullptr);
     }
     dc->Draw(count, 0);
-    current->has_pixels = true;
+    current->has_pixels |= view && current->color_write_mask;
     return true;
 }
 
@@ -3376,7 +3438,7 @@ void APIENTRY set_capability(GLenum capability)
         return;
     }
     if ((capability == GL_FRAMEBUFFER_SRGB || capability == GL_BLEND ||
-         capability == GL_TEXTURE_2D || capability == GL_FOG || capability == GL_COLOR_MATERIAL ||
+         capability == GL_STENCIL_TEST || capability == GL_TEXTURE_2D || capability == GL_FOG || capability == GL_COLOR_MATERIAL ||
          capability == GL_CLIP_PLANE0 || capability == GL_TEXTURE_GEN_S ||
          capability == GL_TEXTURE_GEN_T || capability == GL_SCISSOR_TEST) &&
         record_list_command({enabled ? ListOp::enable : ListOp::disable, capability}))
@@ -3384,6 +3446,10 @@ void APIENTRY set_capability(GLenum capability)
     if (*state == enabled)
         return;
     *state = enabled;
+    if (capability == GL_DEPTH_TEST || capability == GL_STENCIL_TEST)
+        current->invalidate_depth_state();
+    if (capability == GL_BLEND)
+        current->invalidate_blend_state();
     if (capability == GL_COLOR_MATERIAL && enabled)
         update_color_material();
 }
@@ -3526,14 +3592,90 @@ void APIENTRY clear_depth(GLclampd value)
 void APIENTRY clear_stencil(GLint value)
 {
     if (outside_primitive() && !record_list_command({ListOp::clear_stencil, static_cast<GLuint>(value)}))
-        current->stencil_clear_value = value;
+        current->stencil.clear_value = value;
 }
 
 void APIENTRY stencil_mask(GLuint mask)
 {
-    if (outside_primitive() && !record_list_command({ListOp::stencil_mask, mask}))
-        current->stencil_write_mask = mask;
+    if (outside_primitive() && !record_list_command({ListOp::stencil_mask, mask}) &&
+        current->stencil.write_mask != mask) {
+        current->stencil.write_mask = mask;
+        current->invalidate_depth_state();
+    }
 }
+
+void APIENTRY stencil_func(GLenum func, GLint ref, GLuint mask)
+{
+    if (!outside_primitive())
+        return;
+    if (func < GL_NEVER || func > GL_ALWAYS) {
+        set_error(GL_INVALID_ENUM);
+        return;
+    }
+    ListCommand command{ListOp::stencil_func, func, mask};
+    command.plane[0] = ref;
+    if (record_list_command(std::move(command)))
+        return;
+    auto &state = current->stencil;
+    state.ref = std::clamp(ref, 0, current->has_stencil() ? 255 : 0);
+    if (state.func != func || state.read_mask != mask) {
+        state.func = func;
+        state.read_mask = mask;
+        current->invalidate_depth_state();
+    }
+}
+
+void APIENTRY stencil_op(GLenum fail, GLenum depth_fail, GLenum pass)
+{
+    if (!outside_primitive())
+        return;
+    if (!stencil_operation(fail) || !stencil_operation(depth_fail) || !stencil_operation(pass)) {
+        set_error(GL_INVALID_ENUM);
+        return;
+    }
+    ListCommand command{ListOp::stencil_op, fail, depth_fail};
+    command.plane[0] = pass;
+    if (record_list_command(std::move(command)))
+        return;
+    auto &state = current->stencil;
+    if (state.fail != fail || state.depth_fail != depth_fail || state.pass != pass) {
+        state.fail = fail;
+        state.depth_fail = depth_fail;
+        state.pass = pass;
+        current->invalidate_depth_state();
+    }
+}
+
+void APIENTRY color_mask(GLboolean r, GLboolean g, GLboolean b, GLboolean a)
+{
+    if (!outside_primitive())
+        return;
+    const UINT8 mask = (r ? D3D11_COLOR_WRITE_ENABLE_RED : 0) |
+                       (g ? D3D11_COLOR_WRITE_ENABLE_GREEN : 0) |
+                       (b ? D3D11_COLOR_WRITE_ENABLE_BLUE : 0) |
+                       (a ? D3D11_COLOR_WRITE_ENABLE_ALPHA : 0);
+    if (!record_list_command({ListOp::color_mask, mask}) && current->color_write_mask != mask) {
+        current->color_write_mask = mask;
+        current->invalidate_blend_state();
+    }
+}
+
+void set_buffer(GLenum mode, bool reading)
+{
+    if (!outside_primitive())
+        return;
+    if (mode != GL_BACK && mode != GL_BACK_LEFT && (reading || mode != GL_NONE)) {
+        // This bounded ICD has one back buffer and no front-buffer rendering/readback.
+        const bool buffer_enum = (mode >= GL_FRONT_LEFT && mode <= GL_AUX3) || mode == GL_NONE;
+        set_error(buffer_enum ? GL_INVALID_OPERATION : GL_INVALID_ENUM);
+        return;
+    }
+    if (!record_list_command({reading ? ListOp::read_buffer : ListOp::draw_buffer, mode}))
+        (reading ? current->read_buffer : current->draw_buffer) = mode;
+}
+
+void APIENTRY draw_buffer(GLenum mode) { set_buffer(mode, false); }
+void APIENTRY read_buffer(GLenum mode) { set_buffer(mode, true); }
 
 void APIENTRY scissor(GLint x, GLint y, GLsizei width, GLsizei height)
 {
@@ -3588,10 +3730,11 @@ void APIENTRY clear(GLbitfield mask)
     }
     if (record_list_command({ListOp::clear, mask}))
         return;
-    const bool color_clear = mask & GL_COLOR_BUFFER_BIT;
+    const bool color_clear = (mask & GL_COLOR_BUFFER_BIT) &&
+        current->draw_buffer != GL_NONE && current->color_write_mask;
     const bool depth_clear = (mask & GL_DEPTH_BUFFER_BIT) &&
         current->has_depth() && current->depth_write;
-    const UINT8 stencil_mask = static_cast<UINT8>(current->stencil_write_mask);
+    const UINT8 stencil_mask = static_cast<UINT8>(current->stencil.write_mask);
     const bool stencil_clear = (mask & GL_STENCIL_BUFFER_BIT) && current->has_stencil() && stencil_mask;
     const UINT aspects = (depth_clear ? D3D11_CLEAR_DEPTH : 0) |
                          (stencil_clear ? D3D11_CLEAR_STENCIL : 0);
@@ -3602,7 +3745,8 @@ void APIENTRY clear(GLbitfield mask)
     if (rect.left == rect.right || rect.top == rect.bottom)
         return;
     const bool clipped = rect.left || rect.top || rect.right != full.right || rect.bottom != full.bottom;
-    if (clipped || (stencil_clear && stencil_mask != 0xff)) {
+    if (clipped || (stencil_clear && stencil_mask != 0xff) ||
+        (color_clear && current->color_write_mask != D3D11_COLOR_WRITE_ENABLE_ALL)) {
         const HRESULT hr = current->draw_clear(rect, color_clear, aspects, stencil_mask);
         if (FAILED(hr)) {
             SetLastError(static_cast<DWORD>(hr));
@@ -3612,7 +3756,7 @@ void APIENTRY clear(GLbitfield mask)
     } else {
         if (aspects)
             current->immediate->ClearDepthStencilView(current->depth_view, aspects,
-                static_cast<FLOAT>(current->depth_clear_value), static_cast<UINT8>(current->stencil_clear_value));
+                static_cast<FLOAT>(current->depth_clear_value), static_cast<UINT8>(current->stencil.clear_value));
         if (color_clear)
             current->immediate->ClearRenderTargetView(current->color_view(), current->color);
     }
@@ -3905,10 +4049,14 @@ void APIENTRY push_attrib(GLbitfield mask)
         saved.depth_clear_value = current->depth_clear_value;
         saved.depth_func = current->depth_func;
     }
-    if (mask & GL_STENCIL_BUFFER_BIT) {
-        saved.stencil_write_mask = current->stencil_write_mask;
-        saved.stencil_clear_value = current->stencil_clear_value;
+    if (mask & GL_STENCIL_BUFFER_BIT)
+        saved.stencil = current->stencil;
+    if (mask & GL_COLOR_BUFFER_BIT) {
+        saved.color_write_mask = current->color_write_mask;
+        saved.draw_buffer = current->draw_buffer;
     }
+    if (mask & GL_PIXEL_MODE_BIT)
+        saved.read_buffer = current->read_buffer;
     if (mask & GL_TEXTURE_BIT)
         std::copy_n(current->texgen, 2, saved.texgen);
     if (mask & GL_TRANSFORM_BIT) {
@@ -3966,9 +4114,16 @@ void APIENTRY pop_attrib()
         current->invalidate_depth_state();
     }
     if (saved.mask & GL_STENCIL_BUFFER_BIT) {
-        current->stencil_write_mask = saved.stencil_write_mask;
-        current->stencil_clear_value = saved.stencil_clear_value;
+        current->stencil = saved.stencil;
+        current->invalidate_depth_state();
     }
+    if (saved.mask & GL_COLOR_BUFFER_BIT) {
+        current->color_write_mask = saved.color_write_mask;
+        current->draw_buffer = saved.draw_buffer;
+        current->invalidate_blend_state();
+    }
+    if (saved.mask & GL_PIXEL_MODE_BIT)
+        current->read_buffer = saved.read_buffer;
     if (saved.mask & GL_TEXTURE_BIT)
         std::copy_n(saved.texgen, 2, current->texgen);
     if (saved.mask & GL_TRANSFORM_BIT) {
@@ -3988,6 +4143,8 @@ void APIENTRY pop_attrib()
         current->fog_enabled = saved.fog_enabled;
     }
     if (saved.mask & GL_ENABLE_BIT) {
+        current->invalidate_depth_state();
+        current->invalidate_blend_state();
         const bool tracked = current->color_material;
         for (unsigned i = 0; i < ARRAYSIZE(saved_enables); ++i)
             *current->capability(saved_enables[i]) = saved.enables[i];
@@ -4026,6 +4183,9 @@ void replay_list(GLuint name)
         const auto &command = list->commands[i];
         const auto *v = command.values;
         switch (command.op) {
+        case ListOp::scale: scale(v[0], v[1], v[2]); break;
+        case ListOp::push_matrix: push_matrix(); break;
+        case ListOp::pop_matrix: pop_matrix(); break;
         case ListOp::begin: begin(command.first); break;
         case ListOp::end: end(); break;
         case ListOp::vertex: vertex4f(v[0], v[1], v[2], v[3]); break;
@@ -4059,6 +4219,11 @@ void replay_list(GLuint name)
         case ListOp::clear_depth: clear_depth(command.plane[0]); break;
         case ListOp::depth_mask: depth_mask(static_cast<GLboolean>(command.first)); break;
         case ListOp::clear_stencil: clear_stencil(static_cast<GLint>(command.first)); break;
+        case ListOp::stencil_func: stencil_func(command.first, static_cast<GLint>(command.plane[0]), command.second); break;
+        case ListOp::stencil_op: stencil_op(command.first, command.second, static_cast<GLenum>(command.plane[0])); break;
+        case ListOp::color_mask: color_mask(command.first & 1, command.first & 2, command.first & 4, command.first & 8); break;
+        case ListOp::draw_buffer: draw_buffer(command.first); break;
+        case ListOp::read_buffer: read_buffer(command.first); break;
         case ListOp::stencil_mask: stencil_mask(command.first); break;
         case ListOp::scissor:
             scissor(static_cast<GLint>(command.plane[0]), static_cast<GLint>(command.plane[1]),
@@ -4532,6 +4697,11 @@ const osvgpu_gl_dispatch &dispatch()
         entries.slots[OSVGPU_GL_CLEAR_COLOR] = reinterpret_cast<PROC>(clear_color);
         entries.slots[OSVGPU_GL_SCISSOR] = reinterpret_cast<PROC>(scissor);
         entries.slots[OSVGPU_GL_CLEAR_STENCIL] = reinterpret_cast<PROC>(clear_stencil);
+        entries.slots[OSVGPU_GL_DRAW_BUFFER] = reinterpret_cast<PROC>(draw_buffer);
+        entries.slots[OSVGPU_GL_READ_BUFFER] = reinterpret_cast<PROC>(read_buffer);
+        entries.slots[OSVGPU_GL_COLOR_MASK] = reinterpret_cast<PROC>(color_mask);
+        entries.slots[OSVGPU_GL_STENCIL_FUNC] = reinterpret_cast<PROC>(stencil_func);
+        entries.slots[OSVGPU_GL_STENCIL_OP] = reinterpret_cast<PROC>(stencil_op);
         entries.slots[OSVGPU_GL_STENCIL_MASK] = reinterpret_cast<PROC>(stencil_mask);
         entries.slots[OSVGPU_GL_CLEAR_DEPTH] = reinterpret_cast<PROC>(clear_depth);
         entries.slots[OSVGPU_GL_DEPTH_MASK] = reinterpret_cast<PROC>(depth_mask);
