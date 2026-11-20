@@ -2147,13 +2147,14 @@ static SIZE_T APIENTRY osvgpu_calc_private_resource_size(
     }
     if (osvgpu_bc_block_bytes(args->Format))
         return osvgpu_validate_bc_resource(device, args) ? sizeof(osvgpu_umd_resource) : (SIZE_T)-1;
-    /* The pitch TIC supports opaque BGRX sampling. Keep this format out of
-     * render targets, presentation and layouts with additional subresources. */
+    /* BGRX uses typed, initialized 2D shader resources. UNORM may also
+     * use the one-GOB mip layout; sRGB remains pitch-linear. */
     if (osvgpu_bgrx8_format(args->Format) &&
         (args->BindFlags != D3D10_DDI_BIND_SHADER_RESOURCE ||
          (args->Usage != D3D10_DDI_USAGE_DEFAULT && args->Usage != D3D10_DDI_USAGE_IMMUTABLE) ||
          args->MapFlags || args->MiscFlags || args->pPrimaryDesc ||
-         args->MipLevels != 1 || args->ArraySize != 1 || !args->pMipInfoList ||
+         (args->Format == DXGI_FORMAT_B8G8R8X8_UNORM_SRGB && args->MipLevels != 1) ||
+         args->ArraySize != 1 || !args->pMipInfoList ||
          args->pMipInfoList[0].TexelDepth != 1 || !args->pInitialDataUP))
         return (SIZE_T)-1;
     if (args->Format == DXGI_FORMAT_R32G32B32A32_FLOAT) {

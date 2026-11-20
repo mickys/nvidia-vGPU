@@ -243,7 +243,9 @@ static inline int osvgpu_one_gob_mip_layout_make(uint32_t texel_bytes, uint32_t 
 static inline int osvgpu_color_mip_layout_make(uint32_t format, uint32_t width,
     uint32_t height, uint32_t count, struct osvgpu_mip_layout *out)
 {
-    if (osvgpu_bgrx8_format(format) || (osvgpu_color_is_offscreen_float(format) && count != 1))
+    if (format == OSVGPU_DXGI_FORMAT_BGRX8_SRGB ||
+        (format == OSVGPU_DXGI_FORMAT_BGRX8_UNORM && count < 2) ||
+        (osvgpu_color_is_offscreen_float(format) && count != 1))
         return -1;
     return osvgpu_one_gob_mip_layout_make(osvgpu_color_texel_bytes(format), width, height,
         count, out);
