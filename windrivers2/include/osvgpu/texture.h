@@ -10,12 +10,14 @@
 static inline uint32_t osvgpu_color_texture_word(uint32_t format)
 {
     const int fp16 = format == OSVGPU_DXGI_FORMAT_RGBA16_FLOAT;
-    const int bgra = format == OSVGPU_ESCAPE_FORMAT_B8G8R8A8_UNORM;
+    const int bgrx = osvgpu_bgrx8_format(format);
+    const int bgra = bgrx || format == OSVGPU_ESCAPE_FORMAT_B8G8R8A8_UNORM;
     const uint32_t size = fp16 ? 3u : format == OSVGPU_DXGI_FORMAT_RGB10A2_UNORM ? 9u :
         format == OSVGPU_DXGI_FORMAT_BC3_UNORM ? 0x26u : 8u; /* DXT45 for BC3 */
     const uint32_t type = fp16 ? 7u : 2u; /* NUM_FLOAT / NUM_UNORM */
     return size | (type << 7) | (type << 10) | (type << 13) | (type << 16) |
-        ((bgra ? 4u : 2u) << 19) | (3u << 22) | ((bgra ? 2u : 4u) << 25) | (5u << 28);
+        ((bgra ? 4u : 2u) << 19) | (3u << 22) | ((bgra ? 2u : 4u) << 25) |
+        ((bgrx ? 7u : 5u) << 28); /* BGRX has constant float one for alpha. */
 }
 
 /* Candidate sampled C997 header for the diagnostic RGBA8 4x RT backing.
@@ -99,6 +101,8 @@ static inline int osvgpu_texture_header(const struct osvgpu_draw_allocation *a,
     /* No texel border is stored in the allocation. Select sampler-provided
      * border color, as opposed to the zero encoding BORDER_SIZE_ONE. */
     words[4]=(a->width-1)|(((a->pitch>>21)&1u)<<17)|(7u<<23)|(7u<<29);
+    if (a->format == OSVGPU_DXGI_FORMAT_BGRX8_SRGB)
+        words[4] |= 1u << 22; /* SRGB_CONVERSION, independent of alpha swizzle. */
     words[5]=(a->height-1)|(1u<<31); /* normalized coordinates */
     memcpy(output,words,sizeof(words));return 0;
 }

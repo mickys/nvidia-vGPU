@@ -161,7 +161,7 @@ static inline int osvgpu_color_mip_layout_make(uint32_t format, uint32_t width,
     struct osvgpu_mip_layout result = {0};
     uint32_t max_levels = 0, extent = width > height ? width : height;
     result.texel_bytes = osvgpu_color_texel_bytes(format);
-    if (!result.texel_bytes || !out || !width || !height ||
+    if (!result.texel_bytes || osvgpu_bgrx8_format(format) || !out || !width || !height ||
         width > OSVGPU_UMD_MAX_TEXTURE_DIMENSION ||
         height > OSVGPU_UMD_MAX_TEXTURE_DIMENSION) return -1;
     while (extent) { ++max_levels; extent >>= 1; }

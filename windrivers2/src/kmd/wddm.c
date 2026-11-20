@@ -5484,7 +5484,8 @@ static NTSTATUS APIENTRY osvgpu_wddm_create_allocation(
         desc->size != sizeof(*desc) || desc->width == 0 || desc->height == 0 ||
         desc->pitch == 0 ||
         !((desc->flags == 0 && osvgpu_color_texel_bytes(desc->format) &&
-           (!owns_backing_pages || desc->format != OSVGPU_DXGI_FORMAT_RGBA16_FLOAT)) ||
+           (!owns_backing_pages || (desc->format != OSVGPU_DXGI_FORMAT_RGBA16_FLOAT &&
+                                   !osvgpu_bgrx8_format(desc->format)))) ||
           ((desc->flags & OSVGPU_UMD_RESOURCE_TILED_MIPS) &&
            osvgpu_color_texel_bytes(desc->format)) ||
           (desc->flags == OSVGPU_UMD_RESOURCE_RGBA8_4X &&
@@ -5835,6 +5836,10 @@ static NTSTATUS APIENTRY osvgpu_wddm_describe_allocation(
         case OSVGPU_DXGI_FORMAT_BC3_UNORM:
             args->Format = D3DDDIFMT_DXT5;
             break;
+        case OSVGPU_DXGI_FORMAT_BGRX8_UNORM:
+        case OSVGPU_DXGI_FORMAT_BGRX8_SRGB:
+            args->Format = D3DDDIFMT_X8R8G8B8;
+            break;
         case OSVGPU_DXGI_FORMAT_RGB10A2_UNORM:
             args->Format = D3DDDIFMT_A2B10G10R10;
             break;
@@ -6142,7 +6147,8 @@ static NTSTATUS APIENTRY osvgpu_wddm_render_clear_only(
     if (command.magic != OSVGPU_WDDM_COMMAND_MAGIC ||
         command.version != OSVGPU_WDDM_COMMAND_VERSION ||
         command.size != sizeof(command) ||
-        (!depth && command.operation != OSVGPU_WDDM_COMMAND_CLEAR_TARGET) ||
+        (!depth && (command.operation != OSVGPU_WDDM_COMMAND_CLEAR_TARGET ||
+                    osvgpu_bgrx8_format(command.format))) ||
         command.allocation_index != 0 || command.reserved != 0 ||
         command.width == 0 || command.height == 0 ||
         command.width > 0xffffu || command.height > 0xffffu ||

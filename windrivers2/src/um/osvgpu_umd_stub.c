@@ -2090,6 +2090,15 @@ static SIZE_T APIENTRY osvgpu_calc_private_resource_size(
     }
     if (args->Format == DXGI_FORMAT_BC3_UNORM)
         return osvgpu_validate_bc3_resource(device, args) ? sizeof(osvgpu_umd_resource) : (SIZE_T)-1;
+    /* The pitch TIC supports opaque BGRX sampling. Keep this format out of
+     * render targets, presentation and layouts with additional subresources. */
+    if (osvgpu_bgrx8_format(args->Format) &&
+        (args->BindFlags != D3D10_DDI_BIND_SHADER_RESOURCE ||
+         (args->Usage != D3D10_DDI_USAGE_DEFAULT && args->Usage != D3D10_DDI_USAGE_IMMUTABLE) ||
+         args->MapFlags || args->MiscFlags || args->pPrimaryDesc ||
+         args->MipLevels != 1 || args->ArraySize != 1 || !args->pMipInfoList ||
+         args->pMipInfoList[0].TexelDepth != 1 || !args->pInitialDataUP))
+        return (SIZE_T)-1;
     const UINT storage_format = osvgpu_rgba8_storage_format(args->Format);
     const UINT texel_bytes = osvgpu_color_texel_bytes(storage_format);
     if (!texel_bytes) {

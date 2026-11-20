@@ -1784,7 +1784,7 @@ int osvgpu_encode_c997_linear_color_clear(
     size_t capacity, size_t *written)
 {
     if (written) *written = 0;
-    if (!gpu_va || osvgpu_color_texel_bytes(format) != 4)
+    if (!gpu_va || osvgpu_color_texel_bytes(format) != 4 || osvgpu_bgrx8_format(format))
         return OSVGPU_ERR_RANGE;
     return osvgpu_encode_nv9097_clear_format(gpu_va, pitch, width, height,
         osvgpu_color_target_format(format), 4, 0, 0, height, rgba, push, capacity, written);
