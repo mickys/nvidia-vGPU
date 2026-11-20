@@ -16,10 +16,10 @@ static void check(HRESULT hr, const char *operation)
     }
 }
 
-static ID3DBlob *compile(const char *entry, const char *profile, const char *path)
+static ID3DBlob *compile(const char *hlsl, const char *entry, const char *profile, const char *path)
 {
     ID3DBlob *code = nullptr, *errors = nullptr;
-    HRESULT hr = D3DCompile(array_sample_hlsl, std::strlen(array_sample_hlsl),
+    HRESULT hr = D3DCompile(hlsl, std::strlen(hlsl),
         nullptr, nullptr, nullptr, entry, profile, 0, 0, &code, &errors);
     if (errors) {
         std::fputs(static_cast<const char *>(errors->GetBufferPointer()), stderr);
@@ -33,15 +33,25 @@ static ID3DBlob *compile(const char *entry, const char *profile, const char *pat
     return code;
 }
 
-int main()
+int main(int argc, char **)
 {
+    const bool deferred = argc > 1;
     ID3D11Device *device;
     ID3D11DeviceContext *context;
     const D3D_FEATURE_LEVEL requested = D3D_FEATURE_LEVEL_10_1;
     D3D_FEATURE_LEVEL actual;
     check(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0, &requested, 1,
         D3D11_SDK_VERSION, &device, &actual, &context), "D3D11CreateDevice");
-    std::printf("FeatureLevel=0x%x\n", actual);
+    std::printf("FeatureLevel=0x%x deferred=%u\n", actual, deferred);
+    ID3D11DeviceContext *record = context;
+    if (deferred) {
+        const HRESULT hr = device->CreateDeferredContext(0, &record);
+        if (hr == E_NOTIMPL || hr == DXGI_ERROR_UNSUPPORTED) {
+            std::printf("DeferredContext unsupported (0x%08lx)\n", (unsigned long)hr);
+            return 77;
+        }
+        check(hr, "CreateDeferredContext");
+    }
 
     uint32_t pixels[ARRAY_SAMPLE_LAYERS * ARRAY_SAMPLE_MIPS][ARRAY_SAMPLE_HEIGHT][ARRAY_SAMPLE_WIDTH];
     D3D11_SUBRESOURCE_DATA data[ARRAY_SAMPLE_LAYERS * ARRAY_SAMPLE_MIPS]{};
@@ -64,9 +74,20 @@ int main()
     view.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2DARRAY;
     view.Texture2DArray = {ARRAY_SAMPLE_FIRST_MIP, ARRAY_SAMPLE_MIP_COUNT,
         ARRAY_SAMPLE_FIRST_LAYER, ARRAY_SAMPLE_LAYER_COUNT};
-    ID3D11ShaderResourceView *srv;
-    check(device->CreateShaderResourceView(source, &view, &srv), "CreateShaderResourceView");
-    context->PSSetShaderResources(3, 1, &srv);
+    ID3D11ShaderResourceView *views[3];
+    check(device->CreateShaderResourceView(source, &view, &views[0]), "CreateShaderResourceView(A)");
+    view.Texture2DArray = {ARRAY_SAMPLE_B_MIP, 1, ARRAY_SAMPLE_B_LAYER, 1};
+    check(device->CreateShaderResourceView(source, &view, &views[1]), "CreateShaderResourceView(B)");
+    source->Release();
+
+    desc.MipLevels = desc.ArraySize = 1;
+    ID3D11Texture2D *flat;
+    for (auto &row : pixels[0])
+        for (auto &pixel : row)
+            pixel = ARRAY_SAMPLE_FLAT_COLOR;
+    check(device->CreateTexture2D(&desc, data, &flat), "CreateTexture2D(flat)");
+    check(device->CreateShaderResourceView(flat, nullptr, &views[2]), "CreateShaderResourceView(flat)");
+    flat->Release();
 
     D3D11_SAMPLER_DESC sampler_desc{};
     sampler_desc.Filter = D3D11_FILTER_MIN_MAG_MIP_POINT;
@@ -76,57 +97,93 @@ int main()
     sampler_desc.MaxLOD = D3D11_FLOAT32_MAX;
     ID3D11SamplerState *sampler;
     check(device->CreateSamplerState(&sampler_desc, &sampler), "CreateSamplerState");
-    context->PSSetSamplers(5, 1, &sampler);
+    record->PSSetSamplers(5, 1, &sampler);
 
-    ID3DBlob *vs_code = compile("vs", "vs_4_0", "public-vs.dxbc");
-    ID3DBlob *ps_code = compile("ps", "ps_4_0", "public-ps.dxbc");
+    ID3DBlob *vs_code = compile(array_sample_hlsl, "vs", "vs_4_0", "public-vs.dxbc");
+    ID3DBlob *ps_code = compile(array_sample_hlsl, "ps", "ps_4_0", "public-ps.dxbc");
     ID3D11VertexShader *vs;
     ID3D11PixelShader *ps;
     check(device->CreateVertexShader(vs_code->GetBufferPointer(), vs_code->GetBufferSize(),
         nullptr, &vs), "CreateVertexShader");
     check(device->CreatePixelShader(ps_code->GetBufferPointer(), ps_code->GetBufferSize(),
         nullptr, &ps), "CreatePixelShader");
-    context->VSSetShader(vs, nullptr, 0);
-    context->PSSetShader(ps, nullptr, 0);
+    record->VSSetShader(vs, nullptr, 0);
+    record->PSSetShader(ps, nullptr, 0);
 
     desc.MipLevels = desc.ArraySize = 1;
     desc.BindFlags = D3D11_BIND_RENDER_TARGET;
-    ID3D11Texture2D *target, *staging;
+    ID3DBlob *flat_code = compile(flat_sample_hlsl, "ps", "ps_4_0", "public-flat-ps.dxbc");
+    ID3D11PixelShader *flat_ps;
+    check(device->CreatePixelShader(flat_code->GetBufferPointer(), flat_code->GetBufferSize(),
+        nullptr, &flat_ps), "CreatePixelShader(flat)");
+
+    ID3D11Texture2D *target, *staging[sizeof(array_sample_sequence) - 1]{};
     ID3D11RenderTargetView *rtv;
     check(device->CreateTexture2D(&desc, nullptr, &target), "CreateTexture2D(target)");
     check(device->CreateRenderTargetView(target, nullptr, &rtv), "CreateRenderTargetView");
     desc.Usage = D3D11_USAGE_STAGING;
     desc.BindFlags = 0;
     desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
-    check(device->CreateTexture2D(&desc, nullptr, &staging), "CreateTexture2D(staging)");
-
-    const float clear[4] = {};
-    context->ClearRenderTargetView(rtv, clear);
-    context->OMSetRenderTargets(1, &rtv, nullptr);
+    record->OMSetRenderTargets(1, &rtv, nullptr);
     const D3D11_VIEWPORT viewport{0, 0, ARRAY_SAMPLE_WIDTH, ARRAY_SAMPLE_HEIGHT, 0, 1};
-    context->RSSetViewports(1, &viewport);
-    context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-    context->Draw(3, 0);
-    context->CopyResource(staging, target);
-    D3D11_MAPPED_SUBRESOURCE map;
-    check(context->Map(staging, 0, D3D11_MAP_READ, 0, &map), "Map(staging)");
-    unsigned mismatches = 0;
-    for (unsigned y = 0; y < ARRAY_SAMPLE_HEIGHT; ++y) {
-        const auto *row = static_cast<const unsigned char *>(map.pData) + y * map.RowPitch;
-        for (unsigned x = 0; x < ARRAY_SAMPLE_WIDTH; ++x) {
-            uint32_t pixel;
-            std::memcpy(&pixel, row + x * sizeof(pixel), sizeof(pixel));
-            const uint32_t expected = array_sample_color(
-                ARRAY_SAMPLE_FIRST_LAYER + array_sample_expected_layer(x),
-                ARRAY_SAMPLE_FIRST_MIP + array_sample_expected_mip(y));
-            std::printf("ArrayPixel %u %u %08x %08x\n", x, y, pixel, expected);
-            mismatches += pixel != expected;
+    record->RSSetViewports(1, &viewport);
+    record->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    ID3D11ShaderResourceView *null_view = nullptr;
+    const float clear[4] = {};
+    for (unsigned i = 0; i < sizeof(staging) / sizeof(staging[0]); ++i) {
+        const char step = array_sample_sequence[i];
+        if (step == ' ') {
+            record->PSSetShaderResources(3, 1, &null_view);
+            views[0]->Release();
+            continue;
         }
+        if (step == 'F') {
+            record->PSSetShaderResources(3, 1, &null_view);
+            views[1]->Release();
+            record->PSSetShader(flat_ps, nullptr, 0);
+        }
+        record->PSSetShaderResources(3, 1, &views[step == 'A' ? 0 : step == 'B' ? 1 : 2]);
+        record->ClearRenderTargetView(rtv, clear);
+        record->Draw(3, 0);
+        check(device->CreateTexture2D(&desc, nullptr, &staging[i]), "CreateTexture2D(staging)");
+        record->CopyResource(staging[i], target);
     }
-    context->Unmap(staging, 0);
-    std::printf("D3D11 array Sample mismatches=%u/%u\n", mismatches,
-        ARRAY_SAMPLE_HEIGHT * ARRAY_SAMPLE_WIDTH);
-    staging->Release();
+    record->PSSetShaderResources(3, 1, &null_view);
+    views[2]->Release();
+    if (deferred) {
+        ID3D11CommandList *list;
+        check(record->FinishCommandList(FALSE, &list), "FinishCommandList");
+        record->Release();
+        context->ExecuteCommandList(list, FALSE);
+        list->Release();
+    }
+
+    unsigned mismatches = 0, compared = 0;
+    for (unsigned i = 0; i < sizeof(staging) / sizeof(staging[0]); ++i) {
+        if (!staging[i]) continue;
+        D3D11_MAPPED_SUBRESOURCE map;
+        check(context->Map(staging[i], 0, D3D11_MAP_READ, 0, &map), "Map(staging)");
+        for (unsigned y = 0; y < ARRAY_SAMPLE_HEIGHT; ++y) {
+            const auto *row = static_cast<const unsigned char *>(map.pData) + y * map.RowPitch;
+            for (unsigned x = 0; x < ARRAY_SAMPLE_WIDTH; ++x) {
+                uint32_t pixel;
+                std::memcpy(&pixel, row + x * sizeof(pixel), sizeof(pixel));
+                const char step = array_sample_sequence[i];
+                const uint32_t expected = step == 'F' ? ARRAY_SAMPLE_FLAT_COLOR :
+                    step == 'B' ? array_sample_color(ARRAY_SAMPLE_B_LAYER, ARRAY_SAMPLE_B_MIP) :
+                    array_sample_color(ARRAY_SAMPLE_FIRST_LAYER + array_sample_expected_layer(x),
+                        ARRAY_SAMPLE_FIRST_MIP + array_sample_expected_mip(y));
+                std::printf("SequencePixel %u %u %u %08x %08x\n", i, x, y, pixel, expected);
+                mismatches += pixel != expected;
+                ++compared;
+            }
+        }
+        context->Unmap(staging[i], 0);
+        staging[i]->Release();
+    }
+    std::printf("D3D11 sequence mismatches=%u/%u deferred=%u\n", mismatches, compared, deferred);
+    flat_ps->Release();
+    flat_code->Release();
     rtv->Release();
     target->Release();
     ps->Release();
@@ -134,8 +191,6 @@ int main()
     ps_code->Release();
     vs_code->Release();
     sampler->Release();
-    srv->Release();
-    source->Release();
     context->Release();
     device->Release();
     return mismatches ? 3 : 0;

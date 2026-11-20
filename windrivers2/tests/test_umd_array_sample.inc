@@ -8,6 +8,8 @@ static unsigned array_renders;
 static const osvgpu_umd_shader *paired_vs, *paired_ps;
 static struct osvgpu_buffer_view expected_sample_view;
 static uint32_t expected_array_tic[8];
+static D3DKMT_HANDLE expected_sample_allocation;
+static unsigned paired_draw;
 
 static HRESULT APIENTRY render_array_sample(HANDLE handle, D3DDDICB_RENDER *args)
 {
@@ -32,6 +34,25 @@ static HRESULT APIENTRY render_array_sample(HANDLE handle, D3DDDICB_RENDER *args
         allocations, ARRAYSIZE(allocations), 0x1000000, &pools, push, ARRAYSIZE(push), &words, &reason));
     assert(words && !reason);
     uint32_t *tic = pools.textures[128 + 3];
+    if (paired_ps) {
+        const uint32_t binds[] = {
+            0x20030557, 0, 0x1002000, 31, 0x2003055d, 0, 0x1000000, 255,
+            0x2001048d, 0, 0x200104cc, 0, 0x200104cd, 0,
+        };
+        unsigned matching_binds = 0;
+        for (size_t word = 0; word + ARRAYSIZE(binds) <= words; ++word)
+            matching_binds += !memcmp(push + word, binds, sizeof(binds));
+        assert(matching_binds == 1);
+        const UINT slot = t->allocations[1][3];
+        assert(slot < ARRAYSIZE(allocations));
+        assert(array_refs[slot].hAllocation == expected_sample_allocation);
+        assert(!memcmp(t->views[0], (struct osvgpu_buffer_view[128]){0}, sizeof(t->views[0])));
+        assert(!memcmp(pools.textures[128 + 2], (uint32_t[8]){0}, sizeof(pools.textures[0])));
+        assert(!memcmp(pools.textures[128 + 4], (uint32_t[8]){0}, sizeof(pools.textures[0])));
+        printf("SequencePacket %u allocation=%u view=%08x:%08x:%08x pushwords=%zu\n",
+            paired_draw, expected_sample_allocation, t->views[1][3].format,
+            t->views[1][3].first, t->views[1][3].count, words);
+    }
     if (expected_sample_view.format == OSVGPU_TEXTURE_ARRAY_VIEW) {
         assert(tic[1] == expected_array_tic[1] + allocations[t->allocations[1][3]].gpu_va);
         for (UINT i = 0; i < ARRAYSIZE(expected_array_tic); ++i)
@@ -46,6 +67,12 @@ static HRESULT APIENTRY render_array_sample(HANDLE handle, D3DDDICB_RENDER *args
             allocations, ARRAYSIZE(allocations), &reason) && reason == 11);
     } else {
         assert((tic[2] >> 21) == 2);
+        if (paired_ps) {
+            uint32_t flat_tic[8] = {0x58d24908, 0, 2u << 21, 8,
+                18 | (7u << 23) | (7u << 29), 8 | (1u << 31), 0, 0};
+            flat_tic[1] = allocations[t->allocations[1][3]].gpu_va;
+            assert(!memcmp(tic, flat_tic, sizeof(flat_tic)));
+        }
     }
     if (paired_ps) {
         const osvgpu_umd_shader *shaders[] = {paired_vs, paired_ps};
@@ -117,13 +144,14 @@ static uint32_t array_reference_pixel(const osvgpu_umd_resource *resource,
 
 static void test_paired_array_pixels(D3D10DDI_HDEVICE device, const D3D10DDI_DEVICEFUNCS *funcs,
     const D3D10_1DDI_DEVICEFUNCS *funcs_10_1, const struct staging_busy_runtime *core,
-    D3D10DDI_HRESOURCE layers, unsigned errors)
+    D3D10DDI_HRESOURCE layers, D3D10DDI_HRESOURCE flat, unsigned errors)
 {
     const char *dump = getenv("OSVGPU_ARRAY_SAMPLE_DUMP");
-    char vs_path[64], ps_path[64];
+    char vs_path[64], ps_path[64], flat_path[64];
     if (dump) {
         assert((size_t)snprintf(vs_path, sizeof(vs_path), "ddi-%s-vs.dxbc", dump) < sizeof(vs_path));
         assert((size_t)snprintf(ps_path, sizeof(ps_path), "ddi-%s-ps.dxbc", dump) < sizeof(ps_path));
+        assert((size_t)snprintf(flat_path, sizeof(flat_path), "ddi-%s-flat-ps.dxbc", dump) < sizeof(flat_path));
     }
     D3D10DDIARG_SIGNATURE_ENTRY position = {D3D10_SB_NAME_POSITION, 0, 15};
     D3D10DDI_HSHADER vs = create_compiled_test_shader_with_input(funcs, device, TRUE,
@@ -146,35 +174,91 @@ static void test_paired_array_pixels(D3D10DDI_HDEVICE device, const D3D10DDI_DEV
     funcs->pfnVsSetShader(device, vs);
     funcs->pfnPsSetShader(device, ps);
 
-    osvgpu_umd_srv storage = {0};
-    const D3D10DDI_HSHADERRESOURCEVIEW srv = {&storage};
-    const D3D10DDIARG_TEX2D_SHADERRESOURCEVIEW range = {
-        .MostDetailedMip=ARRAY_SAMPLE_FIRST_MIP, .FirstArraySlice=ARRAY_SAMPLE_FIRST_LAYER,
-        .MipLevels=ARRAY_SAMPLE_MIP_COUNT, .ArraySize=ARRAY_SAMPLE_LAYER_COUNT,
+    const D3D10DDI_HSHADER flat_ps = create_compiled_test_shader_with_input(funcs, device,
+        FALSE, flat_sample_hlsl, "ps", &position, dump ? flat_path : NULL);
+    assert(((osvgpu_umd_shader *)flat_ps.pDrvPrivate)->native_status == S_OK);
+    osvgpu_umd_srv storage[3] = {0};
+    const D3D10DDI_HSHADERRESOURCEVIEW views[] = {{&storage[0]}, {&storage[1]}, {&storage[2]}};
+    const D3D10DDIARG_TEX2D_SHADERRESOURCEVIEW ranges[] = {
+        {.MostDetailedMip=ARRAY_SAMPLE_FIRST_MIP, .FirstArraySlice=ARRAY_SAMPLE_FIRST_LAYER,
+            .MipLevels=ARRAY_SAMPLE_MIP_COUNT, .ArraySize=ARRAY_SAMPLE_LAYER_COUNT},
+        {.MostDetailedMip=ARRAY_SAMPLE_B_MIP, .FirstArraySlice=ARRAY_SAMPLE_B_LAYER,
+            .MipLevels=1, .ArraySize=1},
+        {.MipLevels=1, .ArraySize=1},
     };
-    assert(create_array_test_view(device, funcs, funcs_10_1, layers, range, srv) == sizeof(storage));
-    funcs->pfnPsSetShaderResources(device, 3, 1, &srv);
-    expected_sample_view = osvgpu_array_view(range.FirstArraySlice, range.ArraySize,
-        range.MostDetailedMip, range.MipLevels);
-    /* Independent C997/NIL fixture for a 19x9 five-level array. */
-    const uint32_t tic[8] = {0x58d24908, 4096, 3u << 21, 4u << 28,
-        18 | (5u << 23) | (7u << 29), 8 | (1u << 16) | (1u << 31), 0, 0x21};
-    memcpy(expected_array_tic, tic, sizeof(tic));
-    const unsigned before = array_renders;
-    funcs->pfnDraw(device, 3, 0);
-    assert(array_renders == before + 1 && core->errors == errors);
-
-    for (unsigned y = 0; y < ARRAY_SAMPLE_HEIGHT; ++y) {
-        for (unsigned x = 0; x < ARRAY_SAMPLE_WIDTH; ++x) {
-            float layer = (x + 0.5f - 4.5f) / 4;
-            unsigned mip = y < 2 ? 0 : y < 6 ? 1 : 2;
-            uint32_t model = array_reference_pixel(layers.pDrvPrivate, range, layer, mip);
-            assert(model == array_sample_color(range.FirstArraySlice + array_sample_expected_layer(x),
-                range.MostDetailedMip + array_sample_expected_mip(y)));
-            if (dump) printf("ArrayModel %u %u %08x\n", x, y, model);
+    for (UINT i = 0; i < ARRAYSIZE(views); ++i)
+        assert(create_array_test_view(device, funcs, funcs_10_1, i == 2 ? flat : layers,
+            ranges[i], views[i]) == sizeof(storage[0]));
+    const D3DKMT_HANDLE array_id = ((osvgpu_umd_resource *)layers.pDrvPrivate)->allocation;
+    const D3DKMT_HANDLE flat_id = ((osvgpu_umd_resource *)flat.pDrvPrivate)->allocation;
+    /* Independent C997/NIL fixtures for the windows on one 19x9 five-level array. */
+    const uint32_t tics[][8] = {
+        {0x58d24908, 4096, 3u << 21, 4u << 28,
+            18 | (5u << 23) | (7u << 29), 8 | (1u << 16) | (1u << 31), 0, 0x21},
+        {0x58d24908, 12288, 3u << 21, 4u << 28,
+            18 | (5u << 23) | (7u << 29), 8 | (1u << 31), 0, 0x44},
+    };
+    const D3D10DDI_HSHADERRESOURCEVIEW null_view = {0};
+    const osvgpu_umd_device *d = device.pDrvPrivate;
+    for (paired_draw = 0; array_sample_sequence[paired_draw]; ++paired_draw) {
+        const char step = array_sample_sequence[paired_draw];
+        const unsigned before = array_renders;
+        if (step == ' ') {
+            funcs->pfnPsSetShaderResources(device, 3, 1, &null_view);
+            assert(!d->shader_resources[1][3] && array_renders == before);
+            funcs->pfnDestroyShaderResourceView(device, views[0]);
+            assert(staging_mip_allocation(array_id)->resident && !storage[0].resource);
+            puts("SequenceUnbind A destroyed; shared allocation still resident");
+            continue;
+        }
+        const UINT i = step == 'A' ? 0 : step == 'B' ? 1 : 2;
+        const D3D10DDIARG_TEX2D_SHADERRESOURCEVIEW range = ranges[i];
+        expected_sample_allocation = i == 2 ? flat_id : array_id;
+        expected_sample_view = (struct osvgpu_buffer_view){0};
+        if (i < 2) {
+            expected_sample_view = osvgpu_array_view(range.FirstArraySlice, range.ArraySize,
+                range.MostDetailedMip, range.MipLevels);
+            memcpy(expected_array_tic, tics[i], sizeof(expected_array_tic));
+            assert(d->shaders[0] == ps.pDrvPrivate);
+        } else {
+            funcs->pfnPsSetShaderResources(device, 3, 1, &null_view);
+            funcs->pfnDestroyShaderResourceView(device, views[1]);
+            assert(staging_mip_allocation(array_id)->resident);
+            const unsigned frees = staging_mip_frees;
+            funcs->pfnDestroyResource(device, layers);
+            assert(staging_mip_frees == frees + 1 && !staging_mip_allocations[array_id - 1].data);
+            puts("SequenceLifetime array evicted and freed after final array submission");
+            funcs->pfnPsSetShader(device, flat_ps);
+            paired_ps = flat_ps.pDrvPrivate;
+        }
+        funcs->pfnPsSetShaderResources(device, 3, 1, &views[i]);
+        funcs->pfnDraw(device, 3, 0);
+        assert(array_renders == before + 1 && core->errors == errors && !d->render_pending);
+        for (unsigned y = 0; y < ARRAY_SAMPLE_HEIGHT; ++y) {
+            for (unsigned x = 0; x < ARRAY_SAMPLE_WIDTH; ++x) {
+                uint32_t model;
+                if (i < 2) {
+                    float layer = (x + 0.5f - 4.5f) / 4;
+                    unsigned mip = y < 2 ? 0 : y < 6 ? 1 : 2;
+                    model = array_reference_pixel(layers.pDrvPrivate, range, layer, mip);
+                } else {
+                    const osvgpu_umd_resource *r = flat.pDrvPrivate;
+                    memcpy(&model, (const BYTE *)r->pixels + (r->desc.height / 2) * r->desc.pitch +
+                        (r->desc.width / 2) * sizeof(model), sizeof(model));
+                    assert(model == ARRAY_SAMPLE_FLAT_COLOR);
+                }
+                if (dump) printf("SequenceModel %u %u %u %08x\n", paired_draw, x, y, model);
+            }
         }
     }
-    funcs->pfnDestroyShaderResourceView(device, srv);
+    const unsigned draws = array_renders;
+    funcs->pfnFlush(device);
+    assert(array_renders == draws && core->errors == errors);
+    puts("SequenceFlush no pending draw");
+    funcs->pfnPsSetShaderResources(device, 3, 1, &null_view);
+    funcs->pfnDestroyShaderResourceView(device, views[2]);
+    funcs->pfnDestroyShader(device, flat_ps);
+    free(flat_ps.pDrvPrivate);
     funcs->pfnDestroyShader(device, ps);
     funcs->pfnDestroyShader(device, vs);
     free(ps.pDrvPrivate);
@@ -203,6 +287,12 @@ static void test_array_sample(D3D10DDI_HDEVICE device, const D3D10DDI_DEVICEFUNC
     args.BindFlags = D3D10_DDI_BIND_RENDER_TARGET;
     funcs->pfnCreateResource(device, &args, rt, (D3D10DDI_HRTRESOURCE){(HANDLE)30});
     args.BindFlags = D3D10_DDI_BIND_SHADER_RESOURCE;
+    uint32_t flat_pixels[ARRAY_SAMPLE_HEIGHT][ARRAY_SAMPLE_WIDTH];
+    for (unsigned y = 0; y < ARRAY_SAMPLE_HEIGHT; ++y)
+        for (unsigned x = 0; x < ARRAY_SAMPLE_WIDTH; ++x)
+            flat_pixels[y][x] = ARRAY_SAMPLE_FLAT_COLOR;
+    const D3D10_DDIARG_SUBRESOURCE_UP flat_initial = {flat_pixels, sizeof(flat_pixels[0]), 0};
+    args.pInitialDataUP = &flat_initial;
     funcs->pfnCreateResource(device, &args, tex, (D3D10DDI_HRTRESOURCE){(HANDLE)31});
     args.MipLevels = ARRAYSIZE(mips);
     args.ArraySize = ARRAY_SAMPLE_LAYERS;
@@ -319,7 +409,7 @@ static void test_array_sample(D3D10DDI_HDEVICE device, const D3D10DDI_DEVICEFUNC
             }
             funcs->pfnDestroyShaderResourceView(device, srv);
         }
-        test_paired_array_pixels(device, funcs, funcs_10_1, core, layers, errors);
+        test_paired_array_pixels(device, funcs, funcs_10_1, core, layers, tex, errors);
         funcs->pfnDestroyShader(device, aps);
     } else {
         assert(create_array_test_view(device, funcs, funcs_10_1, layers, range, srv) == sizeof(srv_storage));
@@ -331,7 +421,7 @@ static void test_array_sample(D3D10DDI_HDEVICE device, const D3D10DDI_DEVICEFUNC
     free(vs.pDrvPrivate);
     funcs->pfnDestroySampler(device, sampler);
     funcs->pfnDestroyRenderTargetView(device, rtv);
-    funcs->pfnDestroyResource(device, layers);
+    if (!capable) funcs->pfnDestroyResource(device, layers);
     funcs->pfnDestroyResource(device, tex);
     funcs->pfnDestroyResource(device, rt);
     assert(staging_mip_frees == staging_mip_count);
