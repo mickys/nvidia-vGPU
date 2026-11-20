@@ -509,8 +509,14 @@ wgl-extension-package: $(BUILD)/osvgpu-gl-icd.dll verify-package-certs src/kmd/o
 	$(OSVGPU_SIGN) verify -CAfile "$(OSVGPU_CA_CERT)" -in "$(OSVGPU_WGL_PACKAGE_DIR)/osvgpu-wgl.cat"
 	$(OSVGPU_SIGN) verify -CAfile "$(OSVGPU_CA_CERT)" -catalog "$(OSVGPU_WGL_PACKAGE_DIR)/osvgpu-wgl.cat" -in "$(OSVGPU_WGL_PACKAGE_DIR)/osvgpu-gl-icd.dll"
 
-.PHONY: active-display-paths test-active-display-paths
+.PHONY: active-display-paths desktop-adapter-identity test-active-display-paths
 active-display-paths: $(BUILD)/osvgpu-active-display-paths.exe
+
+desktop-adapter-identity: $(BUILD)/osvgpu-desktop-adapter-identity.exe
+
+$(BUILD)/osvgpu-desktop-adapter-identity.exe: src/um/osvgpu_desktop_adapter_identity.cpp
+	mkdir -p $(BUILD)
+	$(WINCXX) -std=c++17 -Wall -Wextra -Werror -static -o $@ $< -ldxgi -luser32
 
 test-active-display-paths: $(BUILD)/test_active_display_paths.exe
 	python3 tests/test_active_display_paths.py "$(WINDOWS_TEST_RUNNER)" "$<"
