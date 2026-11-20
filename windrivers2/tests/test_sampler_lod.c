@@ -52,11 +52,11 @@ static float code_value(int code)
     return ldexpf((float)code, -8);
 }
 
-static void check(float bias, float clamp)
+static void check(float bias, float minimum, float maximum)
 {
     D3D10_DDI_SAMPLER_DESC desc = {
         .AddressU = 1, .AddressV = 1, .AddressW = 1,
-        .MinLOD = clamp, .MaxLOD = clamp, .MipLODBias = bias,
+        .MinLOD = minimum, .MaxLOD = maximum, .MipLODBias = bias,
     };
     struct osvgpu_texture_sampler sampler = {0};
     const int expected_accept = bias >= code_value(BIAS_MIN) &&
@@ -65,8 +65,8 @@ static void check(float bias, float clamp)
     ++checks;
     if (accepted != expected_accept) {
         ++mismatches;
-        fprintf(stderr, "bias=%a clamp=%a accepted=%d expected=%d\n",
-                bias, clamp, accepted, expected_accept);
+        fprintf(stderr, "bias=%a min=%a max=%a accepted=%d expected=%d\n",
+                bias, minimum, maximum, accepted, expected_accept);
         return;
     }
     if (!accepted)
@@ -74,20 +74,24 @@ static void check(float bias, float clamp)
 
     const int expected_bias = bias < 0 ? -exact_magnitude(-bias, -BIAS_MIN) :
                                          exact_magnitude(bias, LOD_MAX);
-    const unsigned expected_clamp = exact_magnitude(clamp, LOD_MAX);
+    const unsigned expected_min = exact_magnitude(minimum, LOD_MAX);
+    const unsigned expected_max = exact_magnitude(maximum, LOD_MAX);
     uint32_t words[8] = {0};
     const int header_status = osvgpu_sampler_header(&sampler, words);
     const unsigned encoded_bias = (words[1] >> 12) & 0x1fff;
     const unsigned expected_encoding = (uint32_t)expected_bias & 0x1fff;
+    const unsigned encoded_min = words[2] & 0xfff;
+    const unsigned encoded_max = (words[2] >> 12) & 0xfff;
     if (header_status || sampler.lod_bias != expected_bias ||
-        encoded_bias != expected_encoding || sampler.min_lod != expected_clamp ||
-        sampler.max_lod != expected_clamp) {
+        encoded_bias != expected_encoding || sampler.min_lod != expected_min ||
+        sampler.max_lod != expected_max ||
+        encoded_min != expected_min || encoded_max != expected_max) {
         ++mismatches;
-        fprintf(stderr, "bias=%a clamp=%a: bias code=%d expected=%d, "
-                "encoded bias=%#x expected=%#x, min/max=%u/%u expected=%u, header=%d\n",
-                bias, clamp, sampler.lod_bias, expected_bias, encoded_bias,
+        fprintf(stderr, "bias=%a min=%a max=%a: bias code=%d expected=%d, "
+                "encoded bias=%#x expected=%#x, min/max=%u/%u encoded=%u/%u expected=%u/%u, header=%d\n",
+                bias, minimum, maximum, sampler.lod_bias, expected_bias, encoded_bias,
                 expected_encoding, sampler.min_lod, sampler.max_lod,
-                expected_clamp, header_status);
+                encoded_min, encoded_max, expected_min, expected_max, header_status);
     }
 }
 
@@ -97,9 +101,9 @@ static void check_neighborhood(float value, int is_clamp)
                              nextafterf(value, INFINITY)};
     for (unsigned i = 0; i < sizeof(samples) / sizeof(samples[0]); ++i) {
         if (is_clamp)
-            check(0, samples[i]);
+            check(0, samples[i], samples[i]);
         else
-            check(samples[i], 0);
+            check(samples[i], 0, 0);
     }
 }
 
@@ -114,9 +118,15 @@ int main(void)
     check_neighborhood(code_value(BIAS_MIN), 0);
     check_neighborhood(code_value(LOD_MAX), 0);
     check_neighborhood(0.0f, 0);
-    check(-0.0f, 0);
+    check(-0.0f, 0, 0);
     check_neighborhood(0.0f, 1);
     check_neighborhood(code_value(LOD_MAX), 1);
+
+    /* Cross one threshold at a time, with distinct codes in every pair. */
+    check(0, nextafterf(threshold(1), -INFINITY), threshold(449));
+    check(0, threshold(1), threshold(449));
+    check(0, threshold(129), nextafterf(threshold(449), -INFINITY));
+    check(0, threshold(129), threshold(449));
 
     printf("sampler LOD: %u checks, %u mismatches\n", checks, mismatches);
     return mismatches != 0;
