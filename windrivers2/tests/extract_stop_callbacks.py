@@ -23,12 +23,15 @@ print(source[start:end + len("} osvgpu_wddm_allocation;")])
 
 for signature in (
     "static BOOLEAN osvgpu_wddm_report_vsync(",
+    "static VOID osvgpu_wddm_arm_vsync(",
     "static VOID osvgpu_wddm_vsync_timer(",
     "static VOID osvgpu_wddm_record_vsync(",
     "static NTSTATUS APIENTRY osvgpu_wddm_get_scanline(",
     "static NTSTATUS APIENTRY osvgpu_wddm_control_interrupt(",
     "static NTSTATUS APIENTRY osvgpu_wddm_set_vidpn_source_address(",
     "static NTSTATUS APIENTRY osvgpu_wddm_commit_vidpn(",
+    "static NTSTATUS APIENTRY osvgpu_wddm_set_vidpn_source_visibility(",
+    "static NTSTATUS APIENTRY osvgpu_wddm_query_device_descriptor(",
     "static void osvgpu_wddm_free_unpublished(",
     "static void osvgpu_wddm_unmap_bar(",
     "static VOID osvgpu_wddm_wait_graphics_snapshot_workers(",
@@ -40,5 +43,7 @@ for signature in (
     "static NTSTATUS APIENTRY osvgpu_wddm_stop_and_release_post_display(",
     "static NTSTATUS APIENTRY osvgpu_wddm_system_display_enable(",
 ):
+    if signature == "static VOID osvgpu_wddm_arm_vsync(" and signature not in source:
+        continue  # Allow the same fixture to run against the prior candidate.
     start = source.index(signature)
     print(source[start:source.index("\n}", start) + 2])

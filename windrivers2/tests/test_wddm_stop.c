@@ -50,6 +50,17 @@ static void osvgpu_wddm_record_qword(PCWSTR name, ULONGLONG value)
     UNREFERENCED_PARAMETER(value);
 }
 
+static volatile LONG osvgpu_wddm_source_visibility_count;
+static volatile LONG osvgpu_wddm_device_descriptor_sequence;
+static volatile LONG osvgpu_wddm_child_callback_count;
+
+static void osvgpu_wddm_record_descriptor(ULONG sequence, PCWSTR name,
+                                         ULONGLONG value)
+{
+    UNREFERENCED_PARAMETER(sequence);
+    osvgpu_wddm_record_qword(name, value);
+}
+
 #undef KeAcquireSpinLock
 #undef KeReleaseSpinLock
 #define KeAcquireSpinLock(lock, irql) (check_lock_acquire(), *(irql) = PASSIVE_LEVEL)
@@ -206,6 +217,329 @@ static BOOLEAN APIENTRY queue_dpc(HANDLE device)
     return TRUE;
 }
 
+#define VIDPN_HANDLE ((D3DKMDT_HVIDPN)(ULONG_PTR)1)
+#define TOPOLOGY_HANDLE ((D3DKMDT_HVIDPNTOPOLOGY)(ULONG_PTR)2)
+#define SOURCE_SET ((D3DKMDT_HVIDPNSOURCEMODESET)(ULONG_PTR)3)
+#define TARGET_SET ((D3DKMDT_HVIDPNTARGETMODESET)(ULONG_PTR)4)
+
+static SIZE_T num_paths = 1;
+static unsigned vidpn_refs;
+static D3DKMDT_VIDPN_PRESENT_PATH path = {0};
+static D3DKMDT_VIDPN_SOURCE_MODE source_mode = {0};
+static D3DKMDT_VIDPN_TARGET_MODE target_mode = {0};
+static const DXGKARG_COMMITVIDPN functional = {
+    .hFunctionalVidPn = VIDPN_HANDLE, .AffectedVidPnSourceId = D3DDDI_ID_ALL
+};
+
+static NTSTATUS APIENTRY get_path_count(D3DKMDT_HVIDPNTOPOLOGY handle, SIZE_T *count)
+{
+    CHECK(handle == TOPOLOGY_HANDLE);
+    *count = num_paths;
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS APIENTRY acquire_path(D3DKMDT_HVIDPNTOPOLOGY handle,
+                                      const D3DKMDT_VIDPN_PRESENT_PATH **info)
+{
+    CHECK(handle == TOPOLOGY_HANDLE && num_paths == 1);
+    *info = &path;
+    ++vidpn_refs;
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS APIENTRY release_path(D3DKMDT_HVIDPNTOPOLOGY handle,
+                                      const D3DKMDT_VIDPN_PRESENT_PATH *info)
+{
+    CHECK(handle == TOPOLOGY_HANDLE && info == &path && vidpn_refs > 0);
+    --vidpn_refs;
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS APIENTRY get_topology(D3DKMDT_HVIDPN handle,
+                                      D3DKMDT_HVIDPNTOPOLOGY *topology,
+                                      const DXGK_VIDPNTOPOLOGY_INTERFACE **iface)
+{
+    static const DXGK_VIDPNTOPOLOGY_INTERFACE callbacks = {
+        .pfnGetNumPaths = get_path_count,
+        .pfnAcquireFirstPathInfo = acquire_path,
+        .pfnReleasePathInfo = release_path
+    };
+    CHECK(handle == VIDPN_HANDLE);
+    *topology = TOPOLOGY_HANDLE;
+    *iface = &callbacks;
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS APIENTRY acquire_source_mode(D3DKMDT_HVIDPNSOURCEMODESET handle,
+                                             const D3DKMDT_VIDPN_SOURCE_MODE **mode)
+{
+    CHECK(handle == SOURCE_SET);
+    *mode = &source_mode;
+    ++vidpn_refs;
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS APIENTRY release_source_mode(D3DKMDT_HVIDPNSOURCEMODESET handle,
+                                             const D3DKMDT_VIDPN_SOURCE_MODE *mode)
+{
+    CHECK(handle == SOURCE_SET && mode == &source_mode && vidpn_refs > 0);
+    --vidpn_refs;
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS APIENTRY acquire_target_mode(D3DKMDT_HVIDPNTARGETMODESET handle,
+                                             const D3DKMDT_VIDPN_TARGET_MODE **mode)
+{
+    CHECK(handle == TARGET_SET);
+    *mode = &target_mode;
+    ++vidpn_refs;
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS APIENTRY release_target_mode(D3DKMDT_HVIDPNTARGETMODESET handle,
+                                             const D3DKMDT_VIDPN_TARGET_MODE *mode)
+{
+    CHECK(handle == TARGET_SET && mode == &target_mode && vidpn_refs > 0);
+    --vidpn_refs;
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS APIENTRY acquire_source_set(D3DKMDT_HVIDPN handle, UINT id,
+                                            D3DKMDT_HVIDPNSOURCEMODESET *set,
+                                            const DXGK_VIDPNSOURCEMODESET_INTERFACE **iface)
+{
+    static const DXGK_VIDPNSOURCEMODESET_INTERFACE callbacks = {
+        .pfnAcquirePinnedModeInfo = acquire_source_mode,
+        .pfnReleaseModeInfo = release_source_mode
+    };
+    CHECK(handle == VIDPN_HANDLE && id == 0);
+    *set = SOURCE_SET;
+    *iface = &callbacks;
+    ++vidpn_refs;
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS APIENTRY acquire_target_set(D3DKMDT_HVIDPN handle, UINT id,
+                                            D3DKMDT_HVIDPNTARGETMODESET *set,
+                                            const DXGK_VIDPNTARGETMODESET_INTERFACE **iface)
+{
+    static const DXGK_VIDPNTARGETMODESET_INTERFACE callbacks = {
+        .pfnAcquirePinnedModeInfo = acquire_target_mode,
+        .pfnReleaseModeInfo = release_target_mode
+    };
+    CHECK(handle == VIDPN_HANDLE && id == 0);
+    *set = TARGET_SET;
+    *iface = &callbacks;
+    ++vidpn_refs;
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS APIENTRY release_source_set(D3DKMDT_HVIDPN handle,
+                                            D3DKMDT_HVIDPNSOURCEMODESET set)
+{
+    CHECK(handle == VIDPN_HANDLE && set == SOURCE_SET && vidpn_refs > 0);
+    --vidpn_refs;
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS APIENTRY release_target_set(D3DKMDT_HVIDPN handle,
+                                            D3DKMDT_HVIDPNTARGETMODESET set)
+{
+    CHECK(handle == VIDPN_HANDLE && set == TARGET_SET && vidpn_refs > 0);
+    --vidpn_refs;
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS APIENTRY query_vidpn(D3DKMDT_HVIDPN handle,
+                                     DXGK_VIDPN_INTERFACE_VERSION version,
+                                     const DXGK_VIDPN_INTERFACE **iface)
+{
+    static const DXGK_VIDPN_INTERFACE callbacks = {
+        .Version = DXGK_VIDPN_INTERFACE_VERSION_V1,
+        .pfnGetTopology = get_topology,
+        .pfnAcquireSourceModeSet = acquire_source_set,
+        .pfnReleaseSourceModeSet = release_source_set,
+        .pfnAcquireTargetModeSet = acquire_target_set,
+        .pfnReleaseTargetModeSet = release_target_set
+    };
+    CHECK(handle == VIDPN_HANDLE && version == callbacks.Version);
+    *iface = &callbacks;
+    return STATUS_SUCCESS;
+}
+
+static void init_vidpn(void)
+{
+    adapter.dxgk.DxgkCbQueryVidPnInterface = query_vidpn;
+    path.ContentTransformation.Scaling = D3DKMDT_VPPS_IDENTITY;
+    path.ContentTransformation.Rotation = D3DKMDT_VPPR_IDENTITY;
+    source_mode.Type = D3DKMDT_RMT_GRAPHICS;
+    source_mode.Format.Graphics.PrimSurfSize.cx = 800;
+    source_mode.Format.Graphics.PrimSurfSize.cy = 600;
+    source_mode.Format.Graphics.PixelFormat = D3DDDIFMT_A8R8G8B8;
+    target_mode.VideoSignalInfo = (D3DKMDT_VIDEO_SIGNAL_INFO){
+        .ActiveSize = {800, 600}, .TotalSize = {1056, 628},
+        .VSyncFreq = {60, 1}, .HSyncFreq = {37680, 1}, .PixelRate = 39790080,
+        .ScanLineOrdering = D3DDDI_VSSLO_PROGRESSIVE
+    };
+}
+
+static void check_vidpn_timing(void)
+{
+    PDXGKDDI_COMMITVIDPN commit = osvgpu_wddm_commit_vidpn;
+    PDXGKDDI_GETSCANLINE scan = osvgpu_wddm_get_scanline;
+    PDXGKDDI_CONTROLINTERRUPT control = osvgpu_wddm_control_interrupt;
+    PDXGKDDI_SETVIDPNSOURCEVISIBILITY visibility = osvgpu_wddm_set_vidpn_source_visibility;
+    PDXGKDDI_SETVIDPNSOURCEADDRESS bind = osvgpu_wddm_set_vidpn_source_address;
+    DXGKARG_SETVIDPNSOURCEVISIBILITY visible = { .Visible = TRUE };
+    DXGKARG_SETVIDPNSOURCEADDRESS address = {0};
+    DXGKARG_COMMITVIDPN power = functional;
+    DXGKARG_GETSCANLINE scanline = {0};
+    osvgpu_wddm_allocation primary = {0};
+    D3DKMDT_VIDEO_SIGNAL_INFO nominal, *signal = &target_mode.VideoSignalInfo;
+    UCHAR edid[128];
+    DXGK_DEVICE_DESCRIPTOR descriptor = {
+        .DescriptorLength = sizeof(edid), .DescriptorBuffer = edid
+    };
+
+    RtlZeroMemory(&adapter, sizeof(adapter));
+    init_vidpn();
+    nominal = *signal;
+    adapter.vsync_timer = (PEX_TIMER)&vsync;
+    adapter.dxgk.DeviceHandle = &adapter;
+    adapter.dxgk.DxgkCbSynchronizeExecution = synchronize;
+    adapter.dxgk.DxgkCbNotifyInterrupt = notify_interrupt;
+    adapter.dxgk.DxgkCbQueueDpc = queue_dpc;
+
+    CHECK(osvgpu_wddm_query_device_descriptor(&adapter, 0, &descriptor) == STATUS_SUCCESS);
+    const UCHAR *dtd = edid + 54;
+    signal->ActiveSize.cx = dtd[2] | ((dtd[4] & 0xf0) << 4);
+    signal->ActiveSize.cy = dtd[5] | ((dtd[7] & 0xf0) << 4);
+    signal->TotalSize.cx = signal->ActiveSize.cx + (dtd[3] | ((dtd[4] & 0xf) << 8));
+    signal->TotalSize.cy = signal->ActiveSize.cy + (dtd[6] | ((dtd[7] & 0xf) << 8));
+    signal->PixelRate = (dtd[0] | (dtd[1] << 8)) * 10000u;
+    signal->VSyncFreq.Numerator = (UINT)signal->PixelRate;
+    signal->VSyncFreq.Denominator = signal->TotalSize.cx * signal->TotalSize.cy;
+    signal->HSyncFreq.Numerator = (UINT)signal->PixelRate;
+    signal->HSyncFreq.Denominator = signal->TotalSize.cx;
+    CHECK(!(dtd[17] & 0x80));
+    D3DKMDT_VIDEO_SIGNAL_INFO edid_signal = *signal;
+    CHECK(commit(&adapter, &functional) == STATUS_SUCCESS);
+    CHECK(!vidpn_refs);
+    CHECK(control(&adapter, DXGK_INTERRUPT_CRTC_VSYNC, TRUE) == STATUS_SUCCESS);
+    CHECK(period == 165792 && due == -158400 && arms == 1);
+    clock_ticks = 158399;
+    CHECK(scan(&adapter, &scanline) == STATUS_SUCCESS);
+    CHECK(!scanline.InVerticalBlank && scanline.ScanLine == 599);
+    ++clock_ticks;
+    CHECK(scan(&adapter, &scanline) == STATUS_SUCCESS);
+    CHECK(scanline.InVerticalBlank && scanline.ScanLine == 600);
+
+    primary.magic = OSVGPU_WDDM_ALLOCATION_MAGIC;
+    primary.desc.format = OSVGPU_ESCAPE_FORMAT_B8G8R8A8_UNORM;
+    primary.backing_system_address = &primary;
+    address.hAllocation = &primary;
+    address.PrimaryAddress.QuadPart = 0x1234000;
+    CHECK(bind(&adapter, &address) == STATUS_SUCCESS);
+    CHECK(visibility(&adapter, &visible) == STATUS_SUCCESS);
+    visible.Visible = FALSE;
+    CHECK(visibility(&adapter, &visible) == STATUS_SUCCESS);
+    CHECK(!adapter.display_source_visible);
+    osvgpu_wddm_vsync_timer((PEX_TIMER)&vsync, &adapter);
+    CHECK(reports == 1 && reported_address == 0x1234000);
+
+    signal->TotalSize.cy++;
+    CHECK(commit(&adapter, &functional) == STATUS_NOT_SUPPORTED);
+    CHECK(!vidpn_refs && arms == 1 && !cancels && period == 165792);
+    CHECK(adapter.display_primary_address == 0x1234000 &&
+          adapter.display_primary_allocation == &primary);
+    clock_ticks += period;
+    osvgpu_wddm_vsync_timer((PEX_TIMER)&vsync, &adapter);
+    CHECK(reports == 2 && reported_address == 0x1234000);
+
+    *signal = nominal;
+    CHECK(commit(&adapter, &functional) == STATUS_SUCCESS);
+    CHECK(!vidpn_refs && period == 166667 && arms == 2 && due < 0);
+    osvgpu_wddm_vsync_timer((PEX_TIMER)&vsync, &adapter);
+    CHECK(reports == 2);
+    clock_ticks += -due;
+    CHECK(scan(&adapter, &scanline) == STATUS_SUCCESS);
+    CHECK(scanline.InVerticalBlank && scanline.ScanLine == 600);
+    osvgpu_wddm_vsync_timer((PEX_TIMER)&vsync, &adapter);
+    CHECK(reports == 3);
+
+    power.Flags.PathPowerTransition = TRUE;
+    power.Flags.PathPoweredOff = TRUE;
+    CHECK(commit(&adapter, &power) == STATUS_SUCCESS);
+    CHECK(!vidpn_refs && cancels == 1 && !adapter.display_mode_active);
+    CHECK(scan(&adapter, &scanline) == STATUS_DEVICE_NOT_READY);
+    clock_ticks += period;
+    osvgpu_wddm_vsync_timer((PEX_TIMER)&vsync, &adapter);
+    CHECK(reports == 3);
+    power.Flags.PathPoweredOff = FALSE;
+    CHECK(commit(&adapter, &power) == STATUS_SUCCESS);
+    CHECK(!vidpn_refs && period == 166667 && arms == 3);
+    clock_ticks += -due;
+    osvgpu_wddm_vsync_timer((PEX_TIMER)&vsync, &adapter);
+    CHECK(reports == 4 && reported_address == 0x1234000);
+
+    visible.Visible = TRUE;
+    CHECK(visibility(&adapter, &visible) == STATUS_SUCCESS);
+    num_paths = 0;
+    CHECK(commit(&adapter, &functional) == STATUS_SUCCESS);
+    CHECK(!vidpn_refs && cancels == 2 && !adapter.display_mode_active);
+    CHECK(!adapter.display_source_visible && !adapter.display_primary_allocation &&
+          !adapter.display_primary_address);
+    CHECK(scan(&adapter, &scanline) == STATUS_DEVICE_NOT_READY);
+    clock_ticks += period;
+    osvgpu_wddm_vsync_timer((PEX_TIMER)&vsync, &adapter);
+    CHECK(reports == 4 && dpc_requests == 4);
+
+    num_paths = 1;
+    *signal = edid_signal;
+    CHECK(commit(&adapter, &functional) == STATUS_SUCCESS);
+    CHECK(!vidpn_refs && period == 165792 && arms == 4);
+    clock_ticks += -due;
+    osvgpu_wddm_vsync_timer((PEX_TIMER)&vsync, &adapter);
+    CHECK(reports == 5 && dpc_requests == 5 && reported_address == 0);
+    CHECK(!adapter.display_source_visible && !adapter.display_primary_allocation);
+
+    signal->VSyncFreq.Numerator = 62500;
+    signal->VSyncFreq.Denominator = 10362;
+    CHECK(commit(&adapter, &functional) == STATUS_NOT_SUPPORTED);
+    *signal = edid_signal;
+    signal->VSyncFreq.Numerator = 625000;
+    signal->VSyncFreq.Denominator = 10362;
+    CHECK(commit(&adapter, &functional) == STATUS_SUCCESS);
+    CHECK(period == 165792 && arms == 4);
+
+    signal->ScanLineOrdering = D3DDDI_VSSLO_INTERLACED_UPPERFIELDFIRST;
+    CHECK(commit(&adapter, &functional) == STATUS_NOT_SUPPORTED);
+    *signal = edid_signal;
+    signal->VSyncFreq.Denominator = 0;
+    CHECK(commit(&adapter, &functional) == STATUS_NOT_SUPPORTED);
+    *signal = edid_signal;
+    signal->PixelRate++;
+    CHECK(commit(&adapter, &functional) == STATUS_NOT_SUPPORTED);
+    *signal = edid_signal;
+    signal->TotalSize.cx++;
+    CHECK(commit(&adapter, &functional) == STATUS_NOT_SUPPORTED);
+    CHECK(!vidpn_refs && period == 165792 && arms == 4);
+
+    *signal = nominal;
+    signal->PixelRate = 40000000;
+    CHECK(commit(&adapter, &functional) == STATUS_NOT_SUPPORTED);
+    *signal = edid_signal;
+    signal->HSyncFreq.Numerator = 1;
+    signal->HSyncFreq.Denominator = 1;
+    CHECK(commit(&adapter, &functional) == STATUS_NOT_SUPPORTED);
+    signal->HSyncFreq.Denominator = 0;
+    CHECK(commit(&adapter, &functional) == STATUS_NOT_SUPPORTED);
+    CHECK(!vidpn_refs && period == 165792 && arms == 4);
+
+    clock_ticks = arms = cancels = reports = dpc_requests = 0;
+    printf("WDDM EDID commit, refresh switch, visibility, power and withdrawal passed\n");
+}
+
 static void check_vsync(void)
 {
     PDXGKDDI_CONTROLINTERRUPT control = osvgpu_wddm_control_interrupt;
@@ -225,6 +559,9 @@ static void check_vsync(void)
     adapter.dxgk.DxgkCbQueueDpc = queue_dpc;
     CHECK(control(&adapter, DXGK_INTERRUPT_DMA_COMPLETED, TRUE) == STATUS_NOT_IMPLEMENTED);
     CHECK(!arms);
+    init_vidpn();
+    CHECK(commit(&adapter, &functional) == STATUS_SUCCESS);
+    CHECK(!vidpn_refs);
     CHECK(control(&adapter, DXGK_INTERRUPT_CRTC_VSYNC, TRUE) == STATUS_SUCCESS);
     CHECK(period == 166667 && due < 0);
     clock_ticks = -due - 1;
@@ -235,11 +572,7 @@ static void check_vsync(void)
     CHECK(scanline.InVerticalBlank && scanline.ScanLine == 600);
     scanline.VidPnTargetId = 1;
     CHECK(scan(&adapter, &scanline) == STATUS_INVALID_PARAMETER);
-    osvgpu_wddm_vsync_timer((PEX_TIMER)&vsync, &adapter);
-    CHECK(!reports && !dpc_requests);
-
-    /* Model an active 0-to-0 path, then exercise real source-address rebind. */
-    adapter.display_mode_active = 1;
+    /* Exercise source-address rebind on the committed path. */
     first.magic = second.magic = OSVGPU_WDDM_ALLOCATION_MAGIC;
     first.desc.format = second.desc.format = OSVGPU_ESCAPE_FORMAT_B8G8R8A8_UNORM;
     first.backing_system_address = &first;
@@ -381,6 +714,7 @@ static void check_system_display_enable(void)
 void mainCRTStartup(void)
 {
     check_system_display_enable();
+    check_vidpn_timing();
     check_vsync();
     check_stop(FALSE, FALSE);
     check_stop(TRUE, FALSE);
