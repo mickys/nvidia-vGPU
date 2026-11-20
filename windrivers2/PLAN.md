@@ -12298,6 +12298,17 @@ deployment, or public API capability expansion was qualified. Load,
 comparison sampling, offsets, explicit LOD/bias/gradients, and other array
 resource or sampler profiles remain outside admission.
 
+The `G02-array-sample-public-d3d11` offline replay pairs a public
+D3D11 draw and staging readback on WineD3D/llvmpipe with the loaded
+D3D10.0 and D3D10.1 OSVGPU callbacks. Both use byte-identical SM4 DXBC
+for a point-clamp Sample over layers 1–2 and mips 1–2 of a four-layer,
+five-mip RGBA8 array. All 171 software framebuffer pixels match the
+CPU view model over the candidate's initialized tiled backing. The
+callbacks validate the uploaded SM89 programs, array draw and C997
+descriptors. Native Ada sampling, including the texture unit's
+view-depth and implicit LOD clamp behavior, still requires hardware
+readback.
+
 ### GPFIFO encoder primitive
 
 The first queue-path code step is now in `include/osvgpu/wire.h` and

@@ -2,7 +2,10 @@
 /* Uses the loaded DDI and compiler. RenderCb invokes the same packet preparation
  * as the miniport with fixture VAs. The separate CPU pixel reference never
  * inspects a framebuffer. */
+#include "array_sample_pattern.h"
+
 static unsigned array_renders;
+static const osvgpu_umd_shader *paired_vs, *paired_ps;
 static struct osvgpu_buffer_view expected_sample_view;
 static uint32_t expected_array_tic[8];
 
@@ -43,6 +46,29 @@ static HRESULT APIENTRY render_array_sample(HANDLE handle, D3DDDICB_RENDER *args
             allocations, ARRAYSIZE(allocations), &reason) && reason == 11);
     } else {
         assert((tic[2] >> 21) == 2);
+    }
+    if (paired_ps) {
+        const osvgpu_umd_shader *shaders[] = {paired_vs, paired_ps};
+        const UINT indices[] = {array_command.draw.vs, array_command.draw.ps};
+        for (unsigned i = 0; i < ARRAYSIZE(shaders); ++i) {
+            const osvgpu_umd_shader *shader = shaders[i];
+            struct staging_mip_allocation *allocation =
+                staging_mip_allocation(array_refs[indices[i]].hAllocation);
+            assert(array_refs[indices[i]].hAllocation == shader->program_resource.allocation);
+            assert(shader->program.sm == 89 && shader->program.code_bytes);
+            assert(!memcmp(allocation->data, shader->program.sph, sizeof(shader->program.sph)));
+            assert(!memcmp((const BYTE *)allocation->data + 128, shader->program.code,
+                shader->program.code_bytes));
+        }
+        printf("PairedTIC %08x %08x %08x %08x %08x %08x %08x %08x\n",
+            tic[0], tic[1], tic[2], tic[3], tic[4], tic[5], tic[6], tic[7]);
+        const uint32_t *tsc = pools.samplers[16 + 5];
+        const uint32_t expected_tsc[8] = {0x00002092, 0x00000091, 0x00fff000};
+        assert(!memcmp(tsc, expected_tsc, sizeof(expected_tsc)));
+        assert(array_command.draw.width == ARRAY_SAMPLE_WIDTH &&
+            array_command.draw.height == ARRAY_SAMPLE_HEIGHT && array_command.draw.count == 3);
+        printf("PairedTSC %08x %08x %08x %08x %08x %08x %08x %08x\n",
+            tsc[0], tsc[1], tsc[2], tsc[3], tsc[4], tsc[5], tsc[6], tsc[7]);
     }
     ++array_renders;
     return S_OK;
@@ -89,11 +115,79 @@ static uint32_t array_reference_pixel(const osvgpu_umd_resource *resource,
     return pixel;
 }
 
+static void test_paired_array_pixels(D3D10DDI_HDEVICE device, const D3D10DDI_DEVICEFUNCS *funcs,
+    const D3D10_1DDI_DEVICEFUNCS *funcs_10_1, const struct staging_busy_runtime *core,
+    D3D10DDI_HRESOURCE layers, unsigned errors)
+{
+    const char *dump = getenv("OSVGPU_ARRAY_SAMPLE_DUMP");
+    char vs_path[64], ps_path[64];
+    if (dump) {
+        assert((size_t)snprintf(vs_path, sizeof(vs_path), "ddi-%s-vs.dxbc", dump) < sizeof(vs_path));
+        assert((size_t)snprintf(ps_path, sizeof(ps_path), "ddi-%s-ps.dxbc", dump) < sizeof(ps_path));
+    }
+    D3D10DDIARG_SIGNATURE_ENTRY position = {D3D10_SB_NAME_POSITION, 0, 15};
+    D3D10DDI_HSHADER vs = create_compiled_test_shader_with_input(funcs, device, TRUE,
+        array_sample_hlsl, "vs", NULL, dump ? vs_path : NULL);
+    D3D10DDI_HSHADER ps = create_compiled_test_shader_with_input(funcs, device, FALSE,
+        array_sample_hlsl, "ps", &position, dump ? ps_path : NULL);
+    paired_vs = vs.pDrvPrivate;
+    paired_ps = ps.pDrvPrivate;
+    printf("PairedCompile VS=0x%08lx PS=0x%08lx\n",
+        (unsigned long)paired_vs->native_status, (unsigned long)paired_ps->native_status);
+    assert(core->errors == errors && paired_vs->native_status == S_OK && paired_ps->native_status == S_OK);
+    assert(paired_ps->array_mask[0] == (1u << 3));
+    if (dump) {
+        char path[64];
+        assert((size_t)snprintf(path, sizeof(path), "ddi-%s-ps.sm89", dump) < sizeof(path));
+        FILE *file = fopen(path, "wb");
+        assert(file && fwrite(paired_ps->program.code, 1, paired_ps->program.code_bytes, file) ==
+            paired_ps->program.code_bytes && !fclose(file));
+    }
+    funcs->pfnVsSetShader(device, vs);
+    funcs->pfnPsSetShader(device, ps);
+
+    osvgpu_umd_srv storage = {0};
+    const D3D10DDI_HSHADERRESOURCEVIEW srv = {&storage};
+    const D3D10DDIARG_TEX2D_SHADERRESOURCEVIEW range = {
+        .MostDetailedMip=ARRAY_SAMPLE_FIRST_MIP, .FirstArraySlice=ARRAY_SAMPLE_FIRST_LAYER,
+        .MipLevels=ARRAY_SAMPLE_MIP_COUNT, .ArraySize=ARRAY_SAMPLE_LAYER_COUNT,
+    };
+    assert(create_array_test_view(device, funcs, funcs_10_1, layers, range, srv) == sizeof(storage));
+    funcs->pfnPsSetShaderResources(device, 3, 1, &srv);
+    expected_sample_view = osvgpu_array_view(range.FirstArraySlice, range.ArraySize,
+        range.MostDetailedMip, range.MipLevels);
+    /* Independent C997/NIL fixture for a 19x9 five-level array. */
+    const uint32_t tic[8] = {0x58d24908, 4096, 3u << 21, 4u << 28,
+        18 | (5u << 23) | (7u << 29), 8 | (1u << 16) | (1u << 31), 0, 0x21};
+    memcpy(expected_array_tic, tic, sizeof(tic));
+    const unsigned before = array_renders;
+    funcs->pfnDraw(device, 3, 0);
+    assert(array_renders == before + 1 && core->errors == errors);
+
+    for (unsigned y = 0; y < ARRAY_SAMPLE_HEIGHT; ++y) {
+        for (unsigned x = 0; x < ARRAY_SAMPLE_WIDTH; ++x) {
+            float layer = (x + 0.5f - 4.5f) / 4;
+            unsigned mip = y < 2 ? 0 : y < 6 ? 1 : 2;
+            uint32_t model = array_reference_pixel(layers.pDrvPrivate, range, layer, mip);
+            assert(model == array_sample_color(range.FirstArraySlice + array_sample_expected_layer(x),
+                range.MostDetailedMip + array_sample_expected_mip(y)));
+            if (dump) printf("ArrayModel %u %u %08x\n", x, y, model);
+        }
+    }
+    funcs->pfnDestroyShaderResourceView(device, srv);
+    funcs->pfnDestroyShader(device, ps);
+    funcs->pfnDestroyShader(device, vs);
+    free(ps.pDrvPrivate);
+    free(vs.pDrvPrivate);
+    paired_ps = paired_vs = NULL;
+    puts("Paired array Sample shader upload, validated draw and CPU view model PASS");
+}
+
 static void test_array_sample(D3D10DDI_HDEVICE device, const D3D10DDI_DEVICEFUNCS *funcs,
     const D3D10_1DDI_DEVICEFUNCS *funcs_10_1, const struct staging_busy_runtime *core)
 {
     static const D3D10DDI_MIPINFO mips[] = {
-        {.TexelWidth=19, .TexelHeight=9, .TexelDepth=1},
+        {.TexelWidth=ARRAY_SAMPLE_WIDTH, .TexelHeight=ARRAY_SAMPLE_HEIGHT, .TexelDepth=1},
         {.TexelWidth=9, .TexelHeight=4, .TexelDepth=1},
         {.TexelWidth=4, .TexelHeight=2, .TexelDepth=1},
         {.TexelWidth=2, .TexelHeight=1, .TexelDepth=1},
@@ -111,13 +205,13 @@ static void test_array_sample(D3D10DDI_HDEVICE device, const D3D10DDI_DEVICEFUNC
     args.BindFlags = D3D10_DDI_BIND_SHADER_RESOURCE;
     funcs->pfnCreateResource(device, &args, tex, (D3D10DDI_HRTRESOURCE){(HANDLE)31});
     args.MipLevels = ARRAYSIZE(mips);
-    args.ArraySize = 3;
-    uint32_t pixels[3 * ARRAYSIZE(mips)][9][19];
+    args.ArraySize = ARRAY_SAMPLE_LAYERS;
+    uint32_t pixels[ARRAY_SAMPLE_LAYERS * ARRAYSIZE(mips)][ARRAY_SAMPLE_HEIGHT][ARRAY_SAMPLE_WIDTH];
     D3D10_DDIARG_SUBRESOURCE_UP initial[ARRAYSIZE(pixels)];
     for (unsigned sub = 0; sub < ARRAYSIZE(pixels); ++sub) {
-        for (unsigned y = 0; y < 9; ++y)
-            for (unsigned x = 0; x < 19; ++x)
-                pixels[sub][y][x] = 0xff000000u | sub;
+        for (unsigned y = 0; y < ARRAY_SAMPLE_HEIGHT; ++y)
+            for (unsigned x = 0; x < ARRAY_SAMPLE_WIDTH; ++x)
+                pixels[sub][y][x] = array_sample_color(sub / ARRAYSIZE(mips), sub % ARRAYSIZE(mips));
         initial[sub] = (D3D10_DDIARG_SUBRESOURCE_UP){pixels[sub], sizeof(pixels[sub][0]), 0};
     }
     args.pInitialDataUP = initial;
@@ -132,13 +226,15 @@ static void test_array_sample(D3D10DDI_HDEVICE device, const D3D10DDI_DEVICEFUNC
     };
     funcs->pfnCreateRenderTargetView(device, &rt_args, rtv, (D3D10DDI_HRTRENDERTARGETVIEW){0});
     funcs->pfnSetRenderTargets(device, &rtv, 1, 0, (D3D10DDI_HDEPTHSTENCILVIEW){0});
-    const D3D10_DDI_VIEWPORT viewport = {.Width=19, .Height=9, .MaxDepth=1};
+    const D3D10_DDI_VIEWPORT viewport = {
+        .Width=ARRAY_SAMPLE_WIDTH, .Height=ARRAY_SAMPLE_HEIGHT, .MaxDepth=1};
     funcs->pfnSetViewports(device, 1, 0, &viewport);
     funcs->pfnIaSetTopology(device, D3D10_DDI_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
     osvgpu_umd_sampler sampler_storage;
     const D3D10DDI_HSAMPLER sampler = {&sampler_storage};
     D3D10_DDI_SAMPLER_DESC sampler_args = {
         .Filter=D3D10_DDI_FILTER_MIN_MAG_MIP_POINT, .MaxLOD=FLT_MAX,
+        .MaxAnisotropy=1, .ComparisonFunc=D3D10_DDI_COMPARISON_NEVER,
         .AddressU=D3D10_DDI_TEXTURE_ADDRESS_CLAMP, .AddressV=D3D10_DDI_TEXTURE_ADDRESS_CLAMP,
         .AddressW=D3D10_DDI_TEXTURE_ADDRESS_CLAMP,
     };
@@ -183,12 +279,12 @@ static void test_array_sample(D3D10DDI_HDEVICE device, const D3D10DDI_DEVICEFUNC
             {.MostDetailedMip=1, .FirstArraySlice=1, .MipLevels=3, .ArraySize=2},
             {.MostDetailedMip=4, .FirstArraySlice=2, .MipLevels=1, .ArraySize=1},
         };
-        assert(array_reference_pixel(&array, ranges[0], 0.5f, 0) == 0xff000000u);
-        assert(array_reference_pixel(&array, ranges[1], -5.0f, 0) == 0xff000006u);
-        assert(array_reference_pixel(&array, ranges[1], 0.5f, 0) == 0xff000006u);
-        assert(array_reference_pixel(&array, ranges[1], 0x1.000002p-1f, 0) == 0xff00000bu);
-        assert(array_reference_pixel(&array, ranges[1], 2.5f, 99) == 0xff00000du);
-        assert(array_reference_pixel(&array, ranges[2], 0.5f, 0) == 0xff00000eu);
+        assert(array_reference_pixel(&array, ranges[0], 0.5f, 0) == array_sample_color(0, 0));
+        assert(array_reference_pixel(&array, ranges[1], -5.0f, 0) == array_sample_color(1, 1));
+        assert(array_reference_pixel(&array, ranges[1], 0.5f, 0) == array_sample_color(1, 1));
+        assert(array_reference_pixel(&array, ranges[1], 0x1.000002p-1f, 0) == array_sample_color(2, 1));
+        assert(array_reference_pixel(&array, ranges[1], 2.5f, 99) == array_sample_color(2, 3));
+        assert(array_reference_pixel(&array, ranges[2], 0.5f, 0) == array_sample_color(2, 4));
         puts("CPU reference pixels: view-relative nearest-even, layer/mip limits PASS");
         for (UINT i = 0; i < ARRAYSIZE(ranges); ++i) {
             range = ranges[i];
@@ -198,7 +294,7 @@ static void test_array_sample(D3D10DDI_HDEVICE device, const D3D10DDI_DEVICEFUNC
             funcs->pfnPsSetShaderResources(device, 3, 1, &srv);
             expected_sample_view = osvgpu_array_view(range.FirstArraySlice, range.ArraySize,
                 range.MostDetailedMip, range.MipLevels);
-            /* Independent pinned C997/NIL vectors for 19x9, 5 mips, 3 layers. */
+            /* Independent pinned C997/NIL vectors for 19x9 and 5 mips. */
             const uint32_t mip_fields[] = {0, 0x31, 0x44};
             const uint32_t tic[8] = {0x58d24908, i * 4096, 3u << 21, i ? 4u << 28 : 0,
                 18 | (5u << 23) | (7u << 29), 8 | ((i == 1) << 16) | (1u << 31), 0, mip_fields[i]};
@@ -223,6 +319,7 @@ static void test_array_sample(D3D10DDI_HDEVICE device, const D3D10DDI_DEVICEFUNC
             }
             funcs->pfnDestroyShaderResourceView(device, srv);
         }
+        test_paired_array_pixels(device, funcs, funcs_10_1, core, layers, errors);
         funcs->pfnDestroyShader(device, aps);
     } else {
         assert(create_array_test_view(device, funcs, funcs_10_1, layers, range, srv) == sizeof(srv_storage));

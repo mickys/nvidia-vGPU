@@ -453,8 +453,9 @@ static void check_msaa_resolve(BOOL drawn)
     }
 }
 
-static D3D10DDI_HSHADER create_compiled_test_shader(const D3D10DDI_DEVICEFUNCS *funcs,
-    D3D10DDI_HDEVICE handle, BOOL vertex, const char *source, const char *entry)
+static D3D10DDI_HSHADER create_compiled_test_shader_with_input(const D3D10DDI_DEVICEFUNCS *funcs,
+    D3D10DDI_HDEVICE handle, BOOL vertex, const char *source, const char *entry,
+    D3D10DDIARG_SIGNATURE_ENTRY *pixel_input, const char *dump_path)
 {
     ID3DBlob *blob = NULL;
     const HRESULT hr = D3DCompile(source, strlen(source), NULL, NULL, NULL,
@@ -462,6 +463,10 @@ static D3D10DDI_HSHADER create_compiled_test_shader(const D3D10DDI_DEVICEFUNCS *
     assert(hr == S_OK && blob);
     const UINT *dxbc = ID3D10Blob_GetBufferPointer(blob);
     const SIZE_T size = ID3D10Blob_GetBufferSize(blob);
+    if (dump_path) {
+        FILE *file = fopen(dump_path, "wb");
+        assert(file && fwrite(dxbc, 1, size, file) == size && !fclose(file));
+    }
     assert(size >= 32 && dxbc[0] == 0x43425844 && dxbc[6] == size &&
         dxbc[7] <= (size - 32) / 4);
     const UINT *tokens = NULL;
@@ -481,7 +486,7 @@ static D3D10DDI_HSHADER create_compiled_test_shader(const D3D10DDI_DEVICEFUNCS *
     D3D10DDIARG_SIGNATURE_ENTRY output = {
         vertex ? D3D10_SB_NAME_POSITION : D3D10_SB_NAME_UNDEFINED, 0, 15};
     const D3D10DDIARG_STAGE_IO_SIGNATURES io = {
-        .pInputSignature = vertex ? &input : NULL, .NumInputSignatureEntries = vertex,
+        .pInputSignature = vertex ? &input : pixel_input, .NumInputSignatureEntries = vertex || pixel_input,
         .pOutputSignature = &output, .NumOutputSignatureEntries = 1,
     };
     const SIZE_T private_bytes = funcs->pfnCalcPrivateShaderSize(handle, tokens, &io);
@@ -494,6 +499,12 @@ static D3D10DDI_HSHADER create_compiled_test_shader(const D3D10DDI_DEVICEFUNCS *
         funcs->pfnCreatePixelShader(handle, tokens, shader_handle, (D3D10DDI_HRTSHADER){0}, &io);
     ID3D10Blob_Release(blob);
     return shader_handle;
+}
+
+static D3D10DDI_HSHADER create_compiled_test_shader(const D3D10DDI_DEVICEFUNCS *funcs,
+    D3D10DDI_HDEVICE handle, BOOL vertex, const char *source, const char *entry)
+{
+    return create_compiled_test_shader_with_input(funcs, handle, vertex, source, entry, NULL, NULL);
 }
 
 static D3D10DDI_HSHADER create_compiled_msaa_shader(D3D10DDI_DEVICEFUNCS *funcs,
