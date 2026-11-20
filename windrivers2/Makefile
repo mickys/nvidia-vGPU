@@ -18,6 +18,7 @@ test: $(BUILD)/test_mip_layout $(BUILD)/test_texture $(BUILD)/test_wire $(BUILD)
 	CC="$(CC)" python3 tests/test_wddm_allocation_formats.py
 	CC="$(CC)" python3 tests/test_sampler_lod.py
 	python3 tests/test_firefox_gpu_activity.py
+	python3 tests/test_wddm_release.py
 
 $(BUILD)/test_wddm_program_callbacks: tests/test_wddm_program_callbacks.c src/kmd/osvgpu_wddm_program.inc src/shader.c include/osvgpu/program_upload.h include/osvgpu/shader.h
 	mkdir -p $(BUILD)
@@ -250,6 +251,8 @@ OSVGPU_RELEASE_DIR ?= out/osvgpu-wddm-release
 # Keep the caller's existing signing key. Leave default certificates and CA
 # key to the isolated build, while resolving caller-supplied paths here.
 release_override = $(if $(filter-out file undefined,$(origin $(1))),$(abspath $($(1))))
+# Forward the caller's shell-word list as one argument, including embedded quotes.
+release_shell_quote = '$(subst ','"'"',$(1))'
 wddm-release:
 	+python3 tools/package_wddm_release.py "$(OSVGPU_RELEASE_DIR)" "$(OPENSSL)" "$(MAKE)" \
 	  "$(abspath $(OSVGPU_KEY))" "$(call release_override,OSVGPU_CERT)" \
@@ -257,7 +260,8 @@ wddm-release:
 	  "$(call release_override,OSVGPU_CERT_DER)" "$(call release_override,OSVGPU_CA_DER)" \
 	  "OSVGPU_CATGEN=$(abspath $(OSVGPU_CATGEN))" "SDK_SHARED=$(abspath $(SDK_SHARED))" \
 	  "SDK_UM=$(abspath $(SDK_UM))" "WDK_SHARED=$(abspath $(WDK_SHARED))" \
-	  "WDK_KM=$(abspath $(WDK_KM))" "WDK_UM=$(abspath $(WDK_UM))" "WDK_KM_LIB=$(abspath $(WDK_KM_LIB))"
+	  "WDK_KM=$(abspath $(WDK_KM))" "WDK_UM=$(abspath $(WDK_UM))" "WDK_KM_LIB=$(abspath $(WDK_KM_LIB))" \
+	  $(call release_shell_quote,OSVGPU_COMPILER_STAGE_ARGS=$(OSVGPU_COMPILER_STAGE_ARGS))
 
 wddm-package: $(WDDM_OUTPUTS) $(BUILD)/osvgpu-wddm-umd.dll $(BUILD)/osvgpu-install-wddm.exe $(BUILD)/osvgpu-wddm-status.exe $(BUILD)/osvgpu-copy-escape.exe $(BUILD)/osvgpu-graphics-clear-test.exe $(BUILD)/osvgpu-d3d10-clear-test.exe $(BUILD)/osvgpu-d3d10-present-test.exe verify-package-certs src/kmd/osvgpu-wddm.inf tools/stage_shader_compiler.py tools/check_umd_exports.py tools/check_miniport_sections.py
 	python3 tools/check_miniport_sections.py $(BUILD)/osvgpu-wddm.sys

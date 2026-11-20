@@ -6,9 +6,12 @@ import hashlib
 import os
 from pathlib import Path
 import re
+import shlex
 import subprocess
 import tarfile
 from tempfile import TemporaryDirectory
+
+from stage_shader_compiler import add_input_arguments
 
 
 def clean_revision():
@@ -52,8 +55,32 @@ def publish(archive, destination):
         raise OSError(error, os.strerror(error), destination)
 
 
+def release_build_option(option):
+    name, _, arguments = option.partition('=')
+    if name != 'OSVGPU_COMPILER_STAGE_ARGS':
+        return option
+    parser = argparse.ArgumentParser(add_help=False, exit_on_error=False)
+    add_input_arguments(parser)
+    parser.set_defaults(objdump=None)
+    try:
+        inputs = parser.parse_args(shlex.split(arguments))
+    except argparse.ArgumentError as error:
+        raise ValueError(f'invalid compiler staging arguments: {error}') from error
+    options = []
+    if inputs.objdump is not None:
+        objdump = inputs.objdump
+        if os.sep in objdump:
+            objdump = os.path.join(os.getcwd(), objdump)
+        options.append(f'--objdump={objdump}')
+    if inputs.standalone:
+        options.extend(['--standalone', *(str(path.resolve()) for path in inputs.standalone)])
+    # The submake expands dollars once before the recipe shell sees these words.
+    return name + '=' + shlex.join(options).replace('$', '$$')
+
+
 def package_release(destination, openssl, make, key, cert, ca, ca_key, cert_der, ca_der,
                     build_options):
+    build_options = [release_build_option(option) for option in build_options]
     revision = clean_revision()
     destination = destination.absolute()
     if os.path.lexists(destination):

@@ -70,12 +70,16 @@ def stage(destination, objdump, payload, mesa, vkd3d):
     (destination / 'compiler-source-manifest.json').write_text(json.dumps(manifest, indent=2) + '\n')
     print(f'Staged {len(payload)} amd64 compiler DLLs; imports and shader ABI exports verified')
 
-if __name__ == '__main__':
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--destination', type=Path, required=True)
+def add_input_arguments(parser):
     parser.add_argument('--objdump', default='x86_64-w64-mingw32-objdump')
     parser.add_argument('--standalone', type=Path, nargs=4,
                         metavar=('BUILD_ROOT', 'VKD3D_REPO', 'VKD3D_DLL', 'GCC_RUNTIME_DLL'))
+
+
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--destination', type=Path, required=True)
+    add_input_arguments(parser)
     args = parser.parse_args()
     if args.standalone:
         build, vkd3d, frontend, gcc_runtime = (path.resolve() for path in args.standalone)
