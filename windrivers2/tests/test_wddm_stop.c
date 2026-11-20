@@ -183,11 +183,30 @@ static void check_stop(BOOLEAN post, BOOLEAN remove_without_stop)
           adapter.graphics_gpfifo_page == &gpfifo);
 }
 
+static void check_system_display_enable(void)
+{
+    PDXGKDDI_SYSTEM_DISPLAY_ENABLE enable = osvgpu_wddm_system_display_enable;
+    UINT width = 123, height = 456;
+    D3DDDIFORMAT format = D3DDDIFMT_UNKNOWN;
+
+    RtlZeroMemory(&adapter, sizeof(adapter));
+    CHECK(enable(&adapter, 0, NULL, &width, &height, &format) ==
+          STATUS_NOT_SUPPORTED);
+    CHECK(enable(&adapter, 1, NULL, &width, &height, &format) ==
+          STATUS_NOT_SUPPORTED);
+    CHECK(enable(NULL, 0, NULL, &width, &height, &format) ==
+          STATUS_INVALID_PARAMETER);
+    CHECK(enable(&adapter, 0, NULL, NULL, &height, &format) ==
+          STATUS_INVALID_PARAMETER);
+    CHECK(width == 123 && height == 456 && format == D3DDDIFMT_UNKNOWN);
+}
+
 void mainCRTStartup(void)
 {
+    check_system_display_enable();
     check_stop(FALSE, FALSE);
     check_stop(TRUE, FALSE);
     check_stop(FALSE, TRUE);
-    printf("WDDM ordinary stop, POST fallback, and RemoveDevice cleanup passed\n");
+    printf("WDDM ordinary stop, POST fallback, RemoveDevice cleanup, and system-display enable rejection passed\n");
     ExitProcess(0);
 }

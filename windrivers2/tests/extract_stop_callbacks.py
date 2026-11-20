@@ -21,6 +21,7 @@ for signature in (
     "static NTSTATUS NTAPI osvgpu_wddm_stop_device(",
     "static NTSTATUS NTAPI osvgpu_wddm_remove_device(",
     "static NTSTATUS APIENTRY osvgpu_wddm_stop_and_release_post_display(",
+    "static NTSTATUS APIENTRY osvgpu_wddm_system_display_enable(",
 ):
     start = source.index(signature)
     print(source[start:source.index("\n}", start) + 2])

@@ -3383,7 +3383,8 @@ static NTSTATUS APIENTRY osvgpu_wddm_query_adapter_info(
     caps->HighestAcceptableAddress.QuadPart = -1;
     /* Present emits distinct patch slots for its source and destination. */
     caps->MaxAllocationListSlotId = DXGK_PRESENT_MAX_INDEX;
-    caps->SupportNonVGA = TRUE;
+    /* This adapter cannot release a POST framebuffer to the OS. */
+    caps->SupportNonVGA = FALSE;
     /* Expose one scheduler node for the render-only adapter. */
     caps->SchedulingCaps.MultiEngineAware = 1;
     caps->SchedulingCaps.CancelCommandAware = 0;
@@ -4659,15 +4660,15 @@ static NTSTATUS APIENTRY osvgpu_wddm_system_display_enable(
     PDXGKARG_SYSTEM_DISPLAY_ENABLE_FLAGS flags,
     UINT *width, UINT *height, D3DDDIFORMAT *color_format)
 {
-    UNREFERENCED_PARAMETER(miniport_context);
     UNREFERENCED_PARAMETER(flags);
-    if (target_id != 0 || width == NULL || height == NULL ||
+    if (miniport_context == NULL || width == NULL || height == NULL ||
         color_format == NULL)
         return STATUS_INVALID_PARAMETER;
-    *width = 800;
-    *height = 600;
-    *color_format = D3DDDIFMT_A8R8G8B8;
-    return STATUS_SUCCESS;
+
+    /* VidPN backing can be replaced or unmapped during ordinary
+     * allocation teardown. There is no bugcheck-safe scanout handoff. */
+    UNREFERENCED_PARAMETER(target_id);
+    return STATUS_NOT_SUPPORTED;
 }
 
 static VOID APIENTRY osvgpu_wddm_system_display_write(
