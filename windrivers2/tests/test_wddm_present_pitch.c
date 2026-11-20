@@ -69,7 +69,7 @@ static NTSTATUS osvgpu_wddm_setup_twod(osvgpu_wddm_adapter *adapter)
     return (NTSTATUS)setup_status;
 }
 
-static MDL mdls[16];
+static MDL mdls[18];
 static unsigned mdl_count;
 static UCHAR owned_storage[110 * PAGE_SIZE];
 static DECLSPEC_ALIGN(PAGE_SIZE) UCHAR external_storage[110 * PAGE_SIZE];
@@ -212,6 +212,28 @@ static osvgpu_wddm_allocation *create_and_open(osvgpu_wddm_device *device,
         osvgpu_umd_resource_desc *desc = description;
         CHECK(desc->pitch == pitch && desc->gpu_virtual_address == allocation->gpu_virtual_address);
     }
+    /* A consumer's non-create open resolves the published backing. Its private
+     * blob is input on this path, and may also be absent at the KMD callback. */
+    osvgpu_wddm_device consumer = {.magic = OSVGPU_WDDM_DEVICE_MAGIC, .adapter = device->adapter};
+    BYTE saved[sizeof(osvgpu_umd_resource_desc)];
+    CHECK(size <= sizeof(saved));
+    memcpy(saved, description, size);
+    const PMDL mdl = allocation->backing_mdl;
+    const PVOID backing = allocation->backing_system_address;
+    const ULONGLONG gpu_va = allocation->gpu_virtual_address;
+    CHECK(mdl && backing && gpu_va);
+    open.Flags.Create = FALSE;
+    open_info.hDeviceSpecificAllocation = NULL;
+    CHECK(osvgpu_wddm_open_allocation(&consumer, &open) == STATUS_SUCCESS);
+    CHECK(open_info.hDeviceSpecificAllocation == allocation);
+    CHECK(!memcmp(saved, description, size));
+    open_info.pPrivateDriverData = NULL;
+    open_info.PrivateDriverDataSize = 0;
+    open_info.hDeviceSpecificAllocation = NULL;
+    CHECK(osvgpu_wddm_open_allocation(&consumer, &open) == STATUS_SUCCESS);
+    CHECK(open_info.hDeviceSpecificAllocation == allocation);
+    CHECK(allocation->backing_mdl == mdl && allocation->backing_system_address == backing);
+    CHECK(allocation->gpu_virtual_address == gpu_va && allocation->desc.pitch == pitch);
     return allocation;
 }
 
@@ -591,6 +613,19 @@ void mainCRTStartup(void)
         NTSTATUS expected = pitch == 1280 ? STATUS_SUCCESS : STATUS_INVALID_PARAMETER;
         present(&context, aligned, opened, expected);
         present(&context, opened, aligned, expected);
+    }
+    external.height = 192;
+    for (ULONG width = 184; width <= 192; width += 8) {
+        external.width = width;
+        external.pitch = 768;
+        external.allocation_bytes = 147456;
+        external.gpu_virtual_address = 0;
+        osvgpu_wddm_allocation *ordinary =
+            create_and_open(&device, &external, sizeof(external), 768, FALSE);
+        CHECK(ordinary->desc.width == width && ordinary->desc.height == 192);
+        CHECK(ordinary->desc.format == OSVGPU_ESCAPE_FORMAT_B8G8R8A8_UNORM);
+        CHECK(ordinary->desc.allocation_bytes == 147456);
+        printf("G01 ordinary KMD alias width=%lu pitch=768 bytes=147456 same backing\n", width);
     }
     check_shared_primary(&context, 184);
     check_shared_primary(&context, 192);

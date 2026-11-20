@@ -1425,6 +1425,217 @@ static void test_present_pitch(void)
     puts("Present pitch fixture passed: upload, opened strides, row copies and HRESULT");
 }
 
+struct shared_layout_fixture {
+    osvgpu_umd_resource_desc private_data;
+    BYTE *source;
+    BYTE *destination;
+    D3DKMT_HANDLE read_handle;
+};
+
+static HRESULT APIENTRY shared_layout_allocate(HANDLE handle, D3DDDICB_ALLOCATE *args)
+{
+    struct shared_layout_fixture *fixture = handle;
+    D3DDDI_ALLOCATIONINFO2 *info = args->pAllocationInfo2;
+    assert(args->NumAllocations == 1 && info->pSystemMem);
+    assert(info->PrivateDriverDataSize == sizeof(fixture->private_data));
+    if (!fixture->source) {
+        fixture->private_data = *(osvgpu_umd_resource_desc *)info->pPrivateDriverData;
+        fixture->source = (BYTE *)info->pSystemMem;
+        info->hAllocation = 888;
+    } else {
+        fixture->destination = (BYTE *)info->pSystemMem;
+        info->hAllocation = 42;
+    }
+    return S_OK;
+}
+
+static HRESULT APIENTRY shared_layout_lock(HANDLE handle, D3DDDICB_LOCK *lock)
+{
+    struct shared_layout_fixture *fixture = handle;
+    assert(lock->Flags.LockEntire);
+    if (lock->Flags.ReadOnly) {
+        assert(lock->hAllocation == fixture->read_handle);
+        lock->pData = fixture->source;
+    } else {
+        assert(lock->hAllocation == 42 && lock->Flags.WriteOnly);
+        lock->pData = fixture->destination;
+    }
+    return S_OK;
+}
+
+static HRESULT APIENTRY shared_layout_unlock(HANDLE handle, const D3DDDICB_UNLOCK *unlock)
+{
+    struct shared_layout_fixture *fixture = handle;
+    assert(unlock->NumAllocations == 2 && unlock->phAllocations[0] == fixture->read_handle);
+    assert(unlock->phAllocations[1] == 42);
+    return S_OK;
+}
+
+static uint32_t shared_layout_pixel(UINT x, UINT y)
+{
+    return 0xc0000000u | (y << 16) | (x << 8) | (x ^ y);
+}
+
+static BOOL check_shared_layout_use(osvgpu_umd_device *device, osvgpu_umd_resource *source,
+    osvgpu_umd_resource *destination, UINT width, UINT pitch, UINT bytes)
+{
+    D3D10DDI_HDEVICE handle = {device};
+    const D3D10DDIARG_CREATESHADERRESOURCEVIEW args = {
+        .hDrvResource = {source}, .Format = DXGI_FORMAT_B8G8R8A8_UNORM,
+        .ResourceDimension = D3D10DDIRESOURCE_TEXTURE2D,
+        .Tex2D = {.MipLevels = 1, .ArraySize = 1},
+    };
+    osvgpu_umd_srv srv;
+    assert(osvgpu_calc_srv(handle, &args) == sizeof(srv));
+    osvgpu_create_srv(handle, &args, (D3D10DDI_HSHADERRESOURCEVIEW){&srv},
+        (D3D10DDI_HRTSHADERRESOURCEVIEW){0});
+    assert(srv.resource == source && srv.format == DXGI_FORMAT_B8G8R8A8_UNORM);
+    assert(srv.first_mip == 0 && srv.mip_count == 1);
+
+    osvgpu_umd_shader shader = {0};
+    shader.program.srv_mask[0] = 1;
+    device->shaders[1] = &shader;
+    device->shader_resources[0][0] = &srv;
+    struct osvgpu_draw_textures textures;
+    osvgpu_umd_resource *references[OSVGPU_DRAW_MAX_ALLOCATIONS];
+    UINT count = 0;
+    BOOL active;
+    assert(osvgpu_draw_textures(device, &textures, references, &count, destination, 0,
+        &active) == S_OK);
+    assert(active && count == 1 && references[0] == source && textures.allocations[0][0] == 0);
+    assert(textures.views[0][0].format == 0 && textures.views[0][0].first == 0);
+    /* KMD derives the TIC from its bound allocation, with no UMD format override.
+     * Decode the packet fields independently as in test_texture.c. */
+    const struct osvgpu_draw_allocation backing = {
+        .gpu_va = 0x20000, .bytes = source->desc.allocation_bytes, .flags = source->desc.flags,
+        .width = source->desc.width, .height = source->desc.height,
+        .format = source->desc.format, .pitch = source->desc.pitch,
+    };
+    uint32_t tic[8];
+    assert(!osvgpu_resource_view_header(&backing, &textures.views[0][0], tic));
+    assert(tic[0] == 0x54e24908 && tic[1] == 0x20000 && tic[2] == (2u << 21));
+    assert(tic[3] == pitch / 32 && (tic[4] & 0x1ffff) == width - 1);
+    assert((tic[5] & 0xffff) == 191 && !tic[7]);
+    device->shaders[1] = NULL;
+    osvgpu_destroy_srv(handle, (D3D10DDI_HSHADERRESOURCEVIEW){&srv});
+
+    struct osvgpu_copy_view view;
+    UINT offset;
+    assert(!osvgpu_copy_view_make(source, 1, &view));
+    assert(osvgpu_copy_view_make(source, 0, &view));
+    assert(!view.tiled && view.width == width && view.height == 192);
+    assert(view.bpp == 4 && view.pitch == pitch && view.bytes == bytes);
+    assert(osvgpu_copy_view_offset(&view, 0, 0, &offset) && offset == 0);
+    assert(osvgpu_copy_view_offset(&view, width - 1, 191, &offset));
+    assert(offset == pitch * 191 + (width - 1) * 4);
+
+    struct shared_layout_fixture *fixture = device->runtime_device.handle;
+    fixture->read_handle = source->allocation;
+    fixture->destination = (BYTE *)destination->pixels;
+    memset(fixture->destination, 0x5a, 147456);
+    osvgpu_copy_resource(handle, (D3D10DDI_HRESOURCE){destination}, args.hDrvResource);
+    assert(device->last_error == S_OK);
+    BOOL matches = TRUE;
+    for (UINT y = 0; y < 192; ++y) {
+        const uint32_t *row = (const uint32_t *)(fixture->destination + y * 768);
+        for (UINT x = 0; x < width; ++x)
+            if (row[x] != shared_layout_pixel(x, y)) matches = FALSE;
+        for (UINT x = width; x < 192; ++x)
+            assert(row[x] == 0x5a5a5a5a);
+    }
+    return matches;
+}
+
+static void test_shared_view_layout(void)
+{
+    const UINT widths[] = {192, 184};
+    for (UINT i = 0; i < ARRAYSIZE(widths); ++i) {
+        const UINT width = widths[i];
+        struct shared_layout_fixture fixture = {0};
+        D3DDDI_DEVICECALLBACKS callbacks = {.pfnAllocateCb = shared_layout_allocate,
+            .pfnLockCb = shared_layout_lock, .pfnUnlockCb = shared_layout_unlock};
+        osvgpu_umd_device producer = {.magic = OSVGPU_UMD_DEVICE_HANDLE_MAGIC,
+            .callbacks = &callbacks, .runtime_device.handle = &fixture};
+        osvgpu_umd_device consumer = producer;
+        D3D10DDI_MIPINFO mip = {.TexelWidth = width, .PhysicalWidth = width,
+            .TexelHeight = 192, .PhysicalHeight = 192, .TexelDepth = 1, .PhysicalDepth = 1};
+        D3D10DDIARG_CREATERESOURCE create = {.pMipInfoList = &mip,
+            .ResourceDimension = D3D10DDIRESOURCE_TEXTURE2D, .Usage = D3D10_DDI_USAGE_DEFAULT,
+            .BindFlags = D3D10_DDI_BIND_RENDER_TARGET | D3D10_DDI_BIND_SHADER_RESOURCE,
+            .MiscFlags = D3D10_DDI_RESOURCE_MISC_SHARED, .Format = DXGI_FORMAT_B8G8R8A8_UNORM,
+            .SampleDesc.Count = 1, .MipLevels = 1, .ArraySize = 1};
+        osvgpu_umd_resource original, opened, producer_staging, staging;
+        D3D10DDI_HDEVICE ph = {&producer}, ch = {&consumer};
+        osvgpu_create_resource(ph, &create, (D3D10DDI_HRESOURCE){&original},
+            (D3D10DDI_HRTRESOURCE){0});
+        assert(original.allocated && fixture.source == original.pixels);
+        assert(fixture.private_data.user_address == (UINT64)(ULONG_PTR)fixture.source);
+        assert(original.desc.pitch == 768 && original.desc.allocation_bytes == 147456);
+        memset(fixture.source, 0xa5, 147456);
+        for (UINT y = 0; y < 192; ++y)
+            for (UINT x = 0; x < width; ++x)
+                ((uint32_t *)(fixture.source + y * 768))[x] = shared_layout_pixel(x, y);
+
+        create.Usage = D3D10_DDI_USAGE_STAGING;
+        create.BindFlags = create.MiscFlags = 0;
+        create.MapFlags = D3D10_DDI_CPU_ACCESS_READ;
+        osvgpu_create_resource(ph, &create, (D3D10DDI_HRESOURCE){&producer_staging},
+            (D3D10DDI_HRTRESOURCE){0});
+        osvgpu_create_resource(ch, &create, (D3D10DDI_HRESOURCE){&staging},
+            (D3D10DDI_HRTRESOURCE){0});
+        assert(staging.allocated && staging.desc.pitch == 768);
+        assert(producer_staging.allocated && producer_staging.desc.pitch == 768);
+        assert(check_shared_layout_use(&producer, &original, &producer_staging, width, 768, 147456));
+
+        D3DDDI_OPENALLOCATIONINFO info = {.hAllocation = 41, .pPrivateDriverData = &fixture.private_data,
+            .PrivateDriverDataSize = sizeof(fixture.private_data)};
+        const D3D10DDIARG_OPENRESOURCE args = {.NumAllocations = 1, .pOpenAllocationInfo = &info};
+        osvgpu_open_resource(ch, &args, (D3D10DDI_HRESOURCE){&opened}, (D3D10DDI_HRTRESOURCE){0});
+        assert(opened.allocated && opened.allocation == 41 && !opened.pixels && !opened.desc.user_address);
+        assert(check_shared_layout_use(&consumer, &opened, &staging, width, 768, 147456));
+        printf("G01 shared view width=%u producer=768 open=768 UMD payload alias_matches=1\n", width);
+
+        osvgpu_umd_standard_desc standard = {.version = OSVGPU_WDDM_PRIMARY_VERSION,
+            .size = sizeof(standard), .width = width, .height = 192,
+            .format = OSVGPU_ESCAPE_FORMAT_B8G8R8A8_UNORM, .gpu_virtual_address = 0x20000};
+        info.pPrivateDriverData = &standard;
+        info.PrivateDriverDataSize = sizeof(standard);
+        for (UINT primary = 0; primary < 2; ++primary) {
+            standard.magic = primary ? OSVGPU_WDDM_PRIMARY_MAGIC : OSVGPU_WDDM_STANDARD_MAGIC;
+            standard.pitch = primary ? width * 4 : 768;
+            standard.allocation_bytes = standard.pitch == 736 ? 143360 : 147456;
+            osvgpu_open_resource(ch, &args, (D3D10DDI_HRESOURCE){&opened},
+                (D3D10DDI_HRTRESOURCE){0});
+            assert(opened.allocated && !opened.pixels && !opened.desc.user_address);
+            assert(opened.desc.gpu_virtual_address == standard.gpu_virtual_address);
+            /* Deliberately pair the standard descriptor with the producer backing.
+             * A tight stride is valid for its own backing, but cannot describe this alias. */
+            const BOOL alias_matches = standard.pitch == 768;
+            assert(check_shared_layout_use(&consumer, &opened, &staging, width,
+                standard.pitch, standard.allocation_bytes) == alias_matches);
+            if (!alias_matches) {
+                BYTE *producer_backing = fixture.source;
+                BYTE *standard_backing = VirtualAlloc(NULL, standard.allocation_bytes,
+                    MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+                assert(standard_backing);
+                for (UINT y = 0; y < 192; ++y)
+                    for (UINT x = 0; x < width; ++x)
+                        ((uint32_t *)(standard_backing + y * standard.pitch))[x] = shared_layout_pixel(x, y);
+                fixture.source = standard_backing;
+                assert(check_shared_layout_use(&consumer, &opened, &staging, width,
+                    standard.pitch, standard.allocation_bytes));
+                fixture.source = producer_backing;
+                assert(VirtualFree(standard_backing, 0, MEM_RELEASE));
+            }
+            printf("G01 shared view width=%u producer=768 open=%u magic=%#lx alias_matches=%d own_layout=pass\n",
+                width, standard.pitch, (unsigned long)standard.magic, alias_matches);
+        }
+        assert(VirtualFree(original.pixels, 0, MEM_RELEASE));
+        assert(VirtualFree(producer_staging.pixels, 0, MEM_RELEASE));
+        assert(VirtualFree(staging.pixels, 0, MEM_RELEASE));
+    }
+}
+
 static BOOL present_provider_enabled;
 static unsigned present_event_count;
 static WCHAR present_event[512];
@@ -1841,6 +2052,7 @@ int main(int argc, char **argv)
     test_shared_lifetime(FALSE);
     test_dxgi_blt_shared();
     test_present_pitch();
+    test_shared_view_layout();
     test_present_correlation();
     test_resource_copies();
     test_mip_resource_creation();
