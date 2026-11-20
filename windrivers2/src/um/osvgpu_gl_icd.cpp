@@ -218,7 +218,7 @@ bool owns_monitor(IDXGIAdapter1 *adapter, HMONITOR monitor)
 
 enum class ListOp { begin, end, vertex, normal, color, material, shade, call, enable, disable, blend_func,
                     tex_coord, bind_texture, tex_env, texture_upload, array_draw, fog, hint,
-                    fog_coord, push_attrib, pop_attrib, color_material, light_model, clip_plane };
+                    fog_coord, push_attrib, pop_attrib, color_material, light_model, clip_plane, tex_gen_mode };
 
 struct PixelStoreState {
     GLint alignment = 4, row_length = 0, skip_rows = 0, skip_pixels = 0;
@@ -347,12 +347,19 @@ struct ClientArrays {
     }
 };
 
+struct TexGen {
+    bool enabled = false;
+    GLenum mode = GL_EYE_LINEAR;
+};
+
 constexpr unsigned max_attrib_depth = 16;
 constexpr GLenum saved_enables[] = {GL_TEXTURE_2D, GL_DEPTH_TEST, GL_FRAMEBUFFER_SRGB,
-    GL_BLEND, GL_FOG, GL_LIGHTING, GL_NORMALIZE, GL_CULL_FACE, GL_COLOR_MATERIAL, GL_CLIP_PLANE0};
+    GL_BLEND, GL_FOG, GL_LIGHTING, GL_NORMALIZE, GL_CULL_FACE, GL_COLOR_MATERIAL, GL_CLIP_PLANE0,
+    GL_TEXTURE_GEN_S, GL_TEXTURE_GEN_T};
 
 struct ServerAttrib {
     GLbitfield mask;
+    TexGen texgen[2];
     FogState fog;
     bool fog_enabled, enables[ARRAYSIZE(saved_enables)], lights[light_count];
     GLfloat fog_index, fog_coord, color[4], uv[2];
@@ -519,6 +526,7 @@ struct Context {
     UINT sample_levels = 0;
     bool texture_enabled = false;
     GLenum texture_env = GL_MODULATE;
+    TexGen texgen[2];
     Texture default_texture, *bound_texture = nullptr;
     GLfloat uv[2] = {};
     PixelStoreState pack, unpack;
@@ -556,6 +564,8 @@ struct Context {
     {
         switch (cap) {
         case GL_TEXTURE_2D: return &texture_enabled;
+        case GL_TEXTURE_GEN_S: return &texgen[0].enabled;
+        case GL_TEXTURE_GEN_T: return &texgen[1].enabled;
         case GL_DEPTH_TEST: return &depth_test;
         case GL_FRAMEBUFFER_SRGB: return &framebuffer_srgb;
         case GL_BLEND: return &blend;
@@ -2434,12 +2444,90 @@ UINT primitive_batch_limit(GLenum primitive)
     return limit;
 }
 
+template<typename Scalar>
+void APIENTRY tex_gen_mode(GLenum coord, GLenum pname, Scalar mode)
+{
+    if (!outside_primitive())
+        return;
+    if ((coord != GL_S && coord != GL_T) || pname != GL_TEXTURE_GEN_MODE) {
+        set_error(GL_INVALID_ENUM);
+        return;
+    }
+    if (mode != GL_SPHERE_MAP && mode != GL_EYE_LINEAR && mode != GL_OBJECT_LINEAR) {
+        set_error(GL_INVALID_ENUM);
+        return;
+    }
+    const auto value = static_cast<GLenum>(mode);
+    if (!record_list_command({ListOp::tex_gen_mode, coord, value}))
+        current->texgen[coord - GL_S].mode = value;
+}
+
+template<typename Scalar>
+void APIENTRY tex_gen_mode_vector(GLenum coord, GLenum pname, const Scalar *value)
+{
+    if (!value) {
+        if (outside_primitive())
+            set_error(GL_INVALID_VALUE);
+        return;
+    }
+    tex_gen_mode(coord, pname, *value);
+}
+
+template<typename Scalar>
+void APIENTRY get_tex_gen(GLenum coord, GLenum pname, Scalar *value)
+{
+    if (!outside_primitive())
+        return;
+    if ((coord != GL_S && coord != GL_T) || pname != GL_TEXTURE_GEN_MODE) {
+        set_error(GL_INVALID_ENUM);
+        return;
+    }
+    if (!value) {
+        set_error(GL_INVALID_VALUE);
+        return;
+    }
+    *value = static_cast<Scalar>(current->texgen[coord - GL_S].mode);
+}
+
+void generate_texture_coordinates(const GLfloat *position, GLfloat *uv)
+{
+    const auto &s = current->texgen[0], &t = current->texgen[1];
+    if (!s.enabled && !t.enabled)
+        return;
+    GLfloat eye[4];
+    const auto &modelview = current->modelview.top;
+    transform(modelview, position, eye);
+    GLfloat sphere[2] = {0.5f, 0.5f};
+    if ((s.enabled && s.mode == GL_SPHERE_MAP) || (t.enabled && t.mode == GL_SPHERE_MAP)) {
+        const auto direction = normalized({eye[0], eye[1], eye[2]});
+        auto normal = transform_normal(modelview, current->normal);
+        if (current->normalize)
+            normal = normalized(normal);
+        const auto twice_dot = 2 * dot(normal, direction);
+        const Vec3 reflection = {direction.x - twice_dot * normal.x,
+                                 direction.y - twice_dot * normal.y,
+                                 direction.z - twice_dot * normal.z};
+        const auto denominator = 2 * std::hypot(reflection.x, reflection.y, reflection.z + 1);
+        if (denominator > 0) {
+            sphere[0] += reflection.x / denominator;
+            sphere[1] += reflection.y / denominator;
+        }
+    }
+    for (unsigned i = 0; i < 2; ++i) {
+        const auto &gen = current->texgen[i];
+        if (gen.enabled)
+            uv[i] = gen.mode == GL_SPHERE_MAP ? sphere[i] :
+                gen.mode == GL_OBJECT_LINEAR ? position[i] : eye[i];
+    }
+}
+
 void emit_vertex(GLfloat x, GLfloat y, GLfloat z, GLfloat w)
 {
     const UINT index = current->vertex_count++;
     auto &vertex = current->vertices[index];
     memcpy(vertex.uv, current->uv, sizeof(vertex.uv));
     const GLfloat input[] = {x, y, z, w};
+    generate_texture_coordinates(input, vertex.uv);
     transform(current->clip_transform, input, vertex.position);
     if (current->clip_plane_enabled) {
         GLdouble distance = 0;
@@ -2914,7 +3002,8 @@ void APIENTRY set_capability(GLenum capability)
     }
     if ((capability == GL_FRAMEBUFFER_SRGB || capability == GL_BLEND ||
          capability == GL_TEXTURE_2D || capability == GL_FOG || capability == GL_COLOR_MATERIAL ||
-         capability == GL_CLIP_PLANE0) &&
+         capability == GL_CLIP_PLANE0 || capability == GL_TEXTURE_GEN_S ||
+         capability == GL_TEXTURE_GEN_T) &&
         record_list_command({enabled ? ListOp::enable : ListOp::disable, capability}))
         return;
     if (*state == enabled)
@@ -3377,6 +3466,8 @@ void APIENTRY push_attrib(GLbitfield mask)
     // Save the groups this ICD implements, including when selected by GL_ALL_ATTRIB_BITS.
     auto &saved = current->attribs[current->attrib_depth++];
     saved.mask = mask;
+    if (mask & GL_TEXTURE_BIT)
+        std::copy_n(current->texgen, 2, saved.texgen);
     if (mask & GL_TRANSFORM_BIT) {
         std::copy_n(current->eye_plane, 4, saved.eye_plane);
         saved.clip_plane_enabled = current->clip_plane_enabled;
@@ -3421,6 +3512,8 @@ void APIENTRY pop_attrib()
         return;
     }
     const auto &saved = current->attribs[--current->attrib_depth];
+    if (saved.mask & GL_TEXTURE_BIT)
+        std::copy_n(saved.texgen, 2, current->texgen);
     if (saved.mask & GL_TRANSFORM_BIT) {
         std::copy_n(saved.eye_plane, 4, current->eye_plane);
         current->clip_plane_enabled = saved.clip_plane_enabled;
@@ -3482,6 +3575,7 @@ void replay_list(GLuint name)
         case ListOp::color: color4f(v[0], v[1], v[2], v[3]); break;
         case ListOp::material: materialfv(command.first, command.second, v); break;
         case ListOp::light_model: light_model_vector(command.first, v); break;
+        case ListOp::tex_gen_mode: tex_gen_mode(command.first, GL_TEXTURE_GEN_MODE, command.second); break;
         case ListOp::clip_plane: clip_plane(command.first, command.plane); break;
         case ListOp::color_material: color_material(command.first, command.second); break;
         case ListOp::shade: shade_model(command.first); break;
@@ -3873,6 +3967,15 @@ const osvgpu_gl_dispatch &dispatch()
         entries.slots[OSVGPU_GL_TEX_IMAGE2D] = reinterpret_cast<PROC>(tex_image2d);
         entries.slots[OSVGPU_GL_TEX_ENV_F] = reinterpret_cast<PROC>(tex_env_f);
         entries.slots[OSVGPU_GL_TEX_ENV_I] = reinterpret_cast<PROC>(tex_env_i);
+        entries.slots[OSVGPU_GL_TEX_GEN_D] = reinterpret_cast<PROC>(tex_gen_mode<GLdouble>);
+        entries.slots[OSVGPU_GL_TEX_GEN_DV] = reinterpret_cast<PROC>(tex_gen_mode_vector<GLdouble>);
+        entries.slots[OSVGPU_GL_TEX_GEN_F] = reinterpret_cast<PROC>(tex_gen_mode<GLfloat>);
+        entries.slots[OSVGPU_GL_TEX_GEN_FV] = reinterpret_cast<PROC>(tex_gen_mode_vector<GLfloat>);
+        entries.slots[OSVGPU_GL_TEX_GEN_I] = reinterpret_cast<PROC>(tex_gen_mode<GLint>);
+        entries.slots[OSVGPU_GL_TEX_GEN_IV] = reinterpret_cast<PROC>(tex_gen_mode_vector<GLint>);
+        entries.slots[OSVGPU_GL_GET_TEX_GEN_DV] = reinterpret_cast<PROC>(get_tex_gen<GLdouble>);
+        entries.slots[OSVGPU_GL_GET_TEX_GEN_FV] = reinterpret_cast<PROC>(get_tex_gen<GLfloat>);
+        entries.slots[OSVGPU_GL_GET_TEX_GEN_IV] = reinterpret_cast<PROC>(get_tex_gen<GLint>);
         entries.slots[OSVGPU_GL_BIND_TEXTURE] = reinterpret_cast<PROC>(bind_texture);
         entries.slots[OSVGPU_GL_DELETE_TEXTURES] = reinterpret_cast<PROC>(delete_textures);
         entries.slots[OSVGPU_GL_GEN_TEXTURES] = reinterpret_cast<PROC>(gen_textures);
