@@ -17,7 +17,8 @@ static inline uint32_t osvgpu_color_texture_word(uint32_t format)
     const int bgrx = osvgpu_bgrx8_format(format);
     const int bgra = bgrx || format == OSVGPU_ESCAPE_FORMAT_B8G8R8A8_UNORM;
     const uint32_t size = fp32 ? 1u : fp16 ? 3u : format == OSVGPU_DXGI_FORMAT_RGB10A2_UNORM ? 9u :
-        format == OSVGPU_DXGI_FORMAT_BC3_UNORM ? 0x26u : 8u; /* DXT45 for BC3 */
+        format == OSVGPU_DXGI_FORMAT_BC3_UNORM ? 0x26u : /* DXT45 */
+        format == OSVGPU_DXGI_FORMAT_BC1_UNORM_SRGB ? 0x24u : 8u; /* DXT1 */
     const uint32_t type = (fp32 || fp16) ? 7u : 2u; /* NUM_FLOAT / NUM_UNORM */
     return size | (type << 7) | (type << 10) | (type << 13) | (type << 16) |
         ((bgra ? 4u : 2u) << 19) | (3u << 22) | ((bgra ? 2u : 4u) << 25) |
@@ -119,21 +120,24 @@ static inline int osvgpu_texture_header(const struct osvgpu_draw_allocation *a,
     memcpy(output,words,sizeof(words));return 0;
 }
 
-/* C997 pitch TIC for a single-level, private BC3 allocation. NIL uses
- * the logical texel extent in the TIC and the block-row stride in bytes.
- * A linear storage mip chain has CPU offsets only; a mipmapped TIC needs
- * block-linear backing with hardware-derived offsets. */
-static inline int osvgpu_bc3_texture_header(const struct osvgpu_draw_allocation *a,
-    uint32_t output[8])
+/* NIL uses logical texel dimensions and a byte stride between block rows.
+ * The typed pitch descriptor covers exactly level zero of a single-level
+ * allocation. Linear storage mip offsets are for CPU transfers. */
+static inline int osvgpu_bc_pitch_texture_header(const struct osvgpu_draw_allocation *a,
+    uint32_t format, uint32_t first, uint32_t count, uint32_t output[8])
 {
-    const uint64_t limit = UINT64_C(1) << 49;
+    const int srgb = format == OSVGPU_DXGI_FORMAT_BC1_UNORM_SRGB;
+    const uint32_t storage = srgb ? OSVGPU_UMD_RESOURCE_LINEAR_BC1_SRGB :
+        OSVGPU_UMD_RESOURCE_LINEAR_BC3;
+    /* NIL constrains pre-Hopper addresses to 48 bits. Keep the existing
+     * C997 pitch address range for the legacy BC3 caller. */
+    const uint64_t limit = UINT64_C(1) << (srgb ? 48 : 49);
     struct osvgpu_mip_layout layout;
-    if (!output || !a->gpu_va || (a->gpu_va & 31) || a->gpu_va >= limit ||
-        a->bytes > limit - a->gpu_va || a->bytes > UINT32_MAX ||
-        a->format != OSVGPU_DXGI_FORMAT_BC3_UNORM ||
-        a->flags != (OSVGPU_UMD_RESOURCE_LINEAR_BC3 |
-            (1u << OSVGPU_UMD_RESOURCE_MIP_SHIFT)) ||
-        osvgpu_bc3_layout_make(a->width, a->height, 1, &layout) ||
+    if ((!srgb && format != OSVGPU_DXGI_FORMAT_BC3_UNORM) || first || count != 1 ||
+        !a || !output || !a->gpu_va || (a->gpu_va & 31) || a->gpu_va >= limit ||
+        a->bytes > limit - a->gpu_va || a->bytes > UINT32_MAX || a->format != format ||
+        a->flags != (storage | (1u << OSVGPU_UMD_RESOURCE_MIP_SHIFT)) ||
+        osvgpu_bc_layout_make_storage(format, a->width, a->height, 1, storage, &layout) ||
         a->pitch != layout.levels[0].row_bytes ||
         a->bytes != osvgpu_bc3_allocation_bytes(&layout))
         return -1;
@@ -143,7 +147,8 @@ static inline int osvgpu_bc3_texture_header(const struct osvgpu_draw_allocation 
         (uint32_t)a->gpu_va,
         (uint32_t)(a->gpu_va >> 32) | (2u << 21), /* SELECT_PITCH */
         (a->pitch >> 5) | (7u << 16), /* NIL's aniso2, aniso and iso quality */
-        (a->width - 1) | (7u << 23) | (7u << 29), /* TWO_D_NO_MIPMAP, sampler border */
+        /* Bit 150 converts stored RGB to linear. W selects stored alpha. */
+        (a->width - 1) | ((uint32_t)srgb << 22) | (7u << 23) | (7u << 29),
         (a->height - 1) | (1u << 31), /* normalized; depth one */
         (2u << 23) | (1u << 25), /* NIL's fine and coarse spread */
         0, /* resource level and view range [0,0], 1x1 samples */
@@ -151,6 +156,21 @@ static inline int osvgpu_bc3_texture_header(const struct osvgpu_draw_allocation 
     memcpy(output, words, sizeof(words));
     return 0;
 }
+static inline int osvgpu_bc3_texture_header(const struct osvgpu_draw_allocation *a,
+    uint32_t output[8])
+{
+    return osvgpu_bc_pitch_texture_header(a, OSVGPU_DXGI_FORMAT_BC3_UNORM, 0, 1, output);
+}
+
+/* Descriptor-only candidate. Native readback is required before wiring
+ * BC1 sRGB into resource view validation or advertising sampling. */
+static inline int osvgpu_bc1_srgb_texture_header(const struct osvgpu_draw_allocation *a,
+    uint32_t first, uint32_t count, uint32_t output[8])
+{
+    return osvgpu_bc_pitch_texture_header(a, OSVGPU_DXGI_FORMAT_BC1_UNORM_SRGB,
+        first, count, output);
+}
+
 /* C997 descriptor for private block-linear BC3. Follow NIL's pre-Hopper
  * path and retain the level-zero address, extent and tile height. */
 static inline int osvgpu_bc3_mip_texture_header(const struct osvgpu_draw_allocation *a,
