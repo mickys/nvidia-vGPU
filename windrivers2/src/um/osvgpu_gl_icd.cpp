@@ -279,10 +279,8 @@ struct ClientArray {
 };
 
 template <typename Scalar>
-GLfloat read_normal_component(const GLubyte *data)
+GLfloat normalized_component(Scalar value)
 {
-    Scalar value;
-    memcpy(&value, data, sizeof(value));
     if constexpr (std::is_integral_v<Scalar>) {
         // OpenGL 1.1 maps the full signed range linearly to [-1, 1].
         return static_cast<GLfloat>((2.0 * value + 1.0) /
@@ -290,6 +288,14 @@ GLfloat read_normal_component(const GLubyte *data)
     } else {
         return static_cast<GLfloat>(value);
     }
+}
+
+template <typename Scalar>
+GLfloat read_normal_component(const GLubyte *data)
+{
+    Scalar value;
+    memcpy(&value, data, sizeof(value));
+    return normalized_component(value);
 }
 
 template <typename Scalar>
@@ -352,6 +358,7 @@ struct ServerAttrib {
     GLfloat fog_index, fog_coord, color[4], uv[2];
     Vec3 normal;
     bool lighting, color_material, two_sided, clip_plane_enabled;
+    GLfloat scene_ambient[4];
     GLdouble eye_plane[4];
     GLenum shade, color_material_face, color_material_mode;
     Light light_state[light_count];
@@ -530,6 +537,7 @@ struct Context {
     Light lights[light_count] = {};
     Material front_material{}, back_material{};
     bool color_material = false, two_sided = false;
+    GLfloat scene_ambient[4] = {.2f, .2f, .2f, 1};
     GLenum color_material_face = GL_FRONT_AND_BACK, color_material_mode = GL_AMBIENT_AND_DIFFUSE;
     Vec3 normal = {0, 0, 1};
     ListSpace *list_space = nullptr;
@@ -1250,6 +1258,17 @@ void APIENTRY get_state(GLenum name, Scalar *values)
     case GL_FRONT_FACE: store(0, current->front_face); break;
     case GL_MAX_LIGHTS: store(0, light_count); break;
     case GL_LIGHT_MODEL_TWO_SIDE: store(0, current->two_sided); break;
+    case GL_LIGHT_MODEL_AMBIENT:
+        for (unsigned i = 0; i < 4; ++i) {
+            const auto value = current->scene_ambient[i];
+            if constexpr (std::is_same_v<Scalar, GLint>) {
+                const auto bounded = std::clamp(static_cast<double>(value), -1.0, 1.0);
+                store(i, std::isnan(bounded) ? 0.0 : bounded * INT_MAX);
+            } else {
+                store(i, value);
+            }
+        }
+        break;
     case GL_COLOR_MATERIAL_FACE: store(0, current->color_material_face); break;
     case GL_COLOR_MATERIAL_PARAMETER: store(0, current->color_material_mode); break;
     case GL_CURRENT_NORMAL: {
@@ -1600,6 +1619,19 @@ void APIENTRY front_face(GLenum mode)
         set_error(GL_INVALID_ENUM);
 }
 
+void apply_light_model(GLenum pname, const GLfloat *value)
+{
+    ListCommand command{ListOp::light_model, pname};
+    const unsigned count = pname == GL_LIGHT_MODEL_AMBIENT ? 4 : 1;
+    std::copy_n(value, count, command.values);
+    if (record_list_command(std::move(command)))
+        return;
+    if (pname == GL_LIGHT_MODEL_AMBIENT)
+        std::copy_n(value, count, current->scene_ambient);
+    else
+        current->two_sided = value[0] != 0;
+}
+
 template<typename Scalar>
 void APIENTRY light_model(GLenum pname, Scalar value)
 {
@@ -1609,9 +1641,8 @@ void APIENTRY light_model(GLenum pname, Scalar value)
         set_error(GL_INVALID_ENUM);
         return;
     }
-    const bool enabled = value != 0;
-    if (!record_list_command({ListOp::light_model, enabled}))
-        current->two_sided = enabled;
+    const GLfloat enabled = value != 0;
+    apply_light_model(pname, &enabled);
 }
 
 template<typename Scalar>
@@ -1619,11 +1650,23 @@ void APIENTRY light_model_vector(GLenum pname, const Scalar *value)
 {
     if (!outside_primitive())
         return;
+    if (pname != GL_LIGHT_MODEL_AMBIENT && pname != GL_LIGHT_MODEL_TWO_SIDE) {
+        set_error(GL_INVALID_ENUM);
+        return;
+    }
     if (!value) {
         set_error(GL_INVALID_VALUE);
         return;
     }
-    light_model(pname, *value);
+    if (pname == GL_LIGHT_MODEL_TWO_SIDE) {
+        const GLfloat enabled = *value != 0;
+        apply_light_model(pname, &enabled);
+        return;
+    }
+    GLfloat ambient[4];
+    for (unsigned i = 0; i < 4; ++i)
+        ambient[i] = normalized_component(value[i]);
+    apply_light_model(pname, ambient);
 }
 
 void shade_vertex(const GLfloat *input, GLenum face, GLfloat *color)
@@ -1648,9 +1691,8 @@ void shade_vertex(const GLfloat *input, GLenum face, GLfloat *color)
     GLfloat eye[4];
     transform(modelview, input, eye);
     for (unsigned i = 0; i < 3; ++i)
-        color[i] = emission[i] + .2f * ambient[i];
+        color[i] = emission[i] + current->scene_ambient[i] * ambient[i];
 
-    // Default scene ambient .2 and viewer at infinity.
     for (const auto &light : current->lights) {
         if (!light.enabled)
             continue;
@@ -3273,6 +3315,7 @@ void APIENTRY push_attrib(GLbitfield mask)
     if (mask & GL_LIGHTING_BIT) {
         saved.lighting = current->lighting;
         saved.two_sided = current->two_sided;
+        std::copy_n(current->scene_ambient, 4, saved.scene_ambient);
         saved.shade = current->shade;
         saved.color_material = current->color_material;
         saved.color_material_face = current->color_material_face;
@@ -3327,6 +3370,7 @@ void APIENTRY pop_attrib()
                                       current->color_material_mode != saved.color_material_mode;
         current->lighting = saved.lighting;
         current->two_sided = saved.two_sided;
+        std::copy_n(saved.scene_ambient, 4, current->scene_ambient);
         current->shade = saved.shade;
         current->color_material = saved.color_material;
         current->color_material_face = saved.color_material_face;
@@ -3357,7 +3401,7 @@ void replay_list(GLuint name)
         case ListOp::normal: normal3(v[0], v[1], v[2]); break;
         case ListOp::color: color4f(v[0], v[1], v[2], v[3]); break;
         case ListOp::material: materialfv(command.first, command.second, v); break;
-        case ListOp::light_model: light_model(GL_LIGHT_MODEL_TWO_SIDE, command.first); break;
+        case ListOp::light_model: light_model_vector(command.first, v); break;
         case ListOp::clip_plane: clip_plane(command.first, command.plane); break;
         case ListOp::color_material: color_material(command.first, command.second); break;
         case ListOp::shade: shade_model(command.first); break;
