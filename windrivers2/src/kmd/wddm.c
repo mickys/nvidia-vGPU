@@ -4659,9 +4659,11 @@ static VOID APIENTRY osvgpu_wddm_system_display_write(
     osvgpu_wddm_adapter *adapter = (osvgpu_wddm_adapter *)miniport_context;
     osvgpu_wddm_allocation *allocation;
     ULONG row_bytes, copy_width, copy_height;
+    ULONGLONG source_bytes, destination_bytes;
 
-    if (adapter == NULL || source == NULL || source_stride < 4u ||
-        position_x >= source_width || position_y >= source_height)
+    if (adapter == NULL || source == NULL || source_width == 0 ||
+        source_height == 0 || source_width > MAXULONG / 4u ||
+        source_stride < source_width * 4u)
         return;
     allocation = (osvgpu_wddm_allocation *)InterlockedCompareExchangePointer(
         &adapter->display_primary_allocation, NULL, NULL);
@@ -4669,17 +4671,24 @@ static VOID APIENTRY osvgpu_wddm_system_display_write(
         allocation->magic != OSVGPU_WDDM_ALLOCATION_MAGIC ||
         allocation->backing_system_address == NULL ||
         allocation->desc.format != OSVGPU_ESCAPE_FORMAT_B8G8R8A8_UNORM ||
+        allocation->desc.width > MAXULONG / 4u ||
         allocation->desc.pitch < allocation->desc.width * 4u)
         return;
+
+    /* PositionX/Y select the destination; the source starts at its first pixel. */
     if (position_x >= allocation->desc.width ||
-        position_y >= allocation->desc.height ||
-        allocation->desc.allocation_bytes <
-            (ULONGLONG)allocation->desc.pitch * allocation->desc.height)
+        position_y >= allocation->desc.height)
+        return;
+    destination_bytes = (ULONGLONG)allocation->desc.pitch * allocation->desc.height;
+    if (destination_bytes > allocation->desc.allocation_bytes ||
+        destination_bytes > MAXULONG_PTR -
+            (ULONG_PTR)allocation->backing_system_address)
         return;
     copy_width = min(source_width, allocation->desc.width - position_x);
     copy_height = min(source_height, allocation->desc.height - position_y);
     row_bytes = copy_width * 4u;
-    if (source_width > MAXULONG / 4u || source_stride < source_width * 4u)
+    source_bytes = (ULONGLONG)(copy_height - 1u) * source_stride + row_bytes;
+    if (source_bytes > MAXULONG_PTR - (ULONG_PTR)source)
         return;
     for (ULONG row = 0; row < copy_height; ++row) {
         RtlCopyMemory((PUCHAR)allocation->backing_system_address +

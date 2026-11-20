@@ -304,6 +304,74 @@ static void check_source_address(osvgpu_wddm_adapter *adapter,
     printf("source address: mode set and clear pass, rejected flips preserve state\n");
 }
 
+static void check_system_display_offset(void)
+{
+    static ULONG backing[192][192];
+    static ULONG expected[192][192];
+    const ULONG pixels[3][4] = {{1, 2, 3, 99}, {4, 5, 6, 99}, {7, 8, 9, 99}};
+    osvgpu_wddm_allocation target = {
+        .magic = OSVGPU_WDDM_ALLOCATION_MAGIC,
+        .backing_system_address = backing,
+        .desc = {
+            .width = 184, .height = 192, .pitch = sizeof(backing[0]),
+            .format = OSVGPU_ESCAPE_FORMAT_B8G8R8A8_UNORM,
+            .allocation_bytes = sizeof(backing),
+        },
+    };
+    osvgpu_wddm_adapter adapter = {.display_primary_allocation = &target};
+
+    RtlFillMemory(backing, sizeof(backing), 0xa5);
+    RtlFillMemory(expected, sizeof(expected), 0xa5);
+    expected[190][182] = 1;
+    expected[190][183] = 2;
+    expected[191][182] = 4;
+    expected[191][183] = 5;
+    osvgpu_wddm_system_display_write(&adapter, (PVOID)pixels, 2, 2,
+        sizeof(pixels[0]), 182, 190);
+    CHECK(!memcmp(backing, expected, sizeof(backing)));
+
+    /* Clip a small source on both edges and retain the destination padding. */
+    expected[191][183] = 1;
+    osvgpu_wddm_system_display_write(&adapter, (PVOID)pixels, 3, 3,
+        sizeof(pixels[0]), 183, 191);
+    CHECK(!memcmp(backing, expected, sizeof(backing)));
+
+    static const UINT rejected[][5] = {
+        /* Width, height, stride, destination X and Y. */
+        {2, 2, 16, 184, 190},
+        {2, 2, 16, 182, 192},
+        {2, 2, 16, MAXULONG, 190},
+        {2, 2, 16, 182, MAXULONG},
+        {0, 2, 16, 0, 0},
+        {2, 0, 16, 0, 0},
+        {3, 2, 8, 182, 190},
+        {MAXULONG / 4u + 1u, 2, MAXULONG, 0, 0},
+    };
+    for (UINT i = 0; i < RTL_NUMBER_OF(rejected); ++i) {
+        osvgpu_wddm_system_display_write(&adapter, (PVOID)pixels, rejected[i][0],
+            rejected[i][1], rejected[i][2], rejected[i][3], rejected[i][4]);
+        CHECK(!memcmp(backing, expected, sizeof(backing)));
+    }
+    target.desc.allocation_bytes -= 4;
+    osvgpu_wddm_system_display_write(&adapter, (PVOID)pixels, 2, 2,
+        sizeof(pixels[0]), 182, 190);
+    CHECK(!memcmp(backing, expected, sizeof(backing)));
+    target.desc.allocation_bytes = sizeof(backing);
+    target.desc.width = MAXULONG / 4u + 1u;
+    osvgpu_wddm_system_display_write(&adapter, (PVOID)pixels, 2, 2,
+        sizeof(pixels[0]), 0, 0);
+    CHECK(!memcmp(backing, expected, sizeof(backing)));
+    target.desc.width = 184;
+    osvgpu_wddm_system_display_write(&adapter, (PVOID)(MAXULONG_PTR - 7u), 2, 2,
+        sizeof(pixels[0]), 0, 0);
+    CHECK(!memcmp(backing, expected, sizeof(backing)));
+    target.backing_system_address = (PVOID)(MAXULONG_PTR - 7u);
+    osvgpu_wddm_system_display_write(&adapter, (PVOID)pixels, 2, 2,
+        sizeof(pixels[0]), 182, 190);
+    CHECK(!memcmp(backing, expected, sizeof(backing)));
+    printf("System-display destination offsets, clipping, padding and invalid bounds pass\n");
+}
+
 static void check_shared_primary(osvgpu_wddm_context *context, ULONG width)
 {
     osvgpu_wddm_device *device = context->device;
@@ -435,5 +503,6 @@ void mainCRTStartup(void)
     }
     check_shared_primary(&context, 184);
     check_shared_primary(&context, 192);
+    check_system_display_offset();
     ExitProcess(0);
 }
