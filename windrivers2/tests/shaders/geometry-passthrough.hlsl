@@ -17,3 +17,16 @@ void main(triangle Vertex input[3], inout TriangleStream<Vertex> stream)
     stream.RestartStrip();
 #endif
 }
+
+/* Matched position-only pipeline for offline draw qualification. */
+Vertex vs_main(float4 position : POSITION)
+{
+    Vertex output;
+    output.position = position;
+    return output;
+}
+
+float4 ps_main() : SV_Target
+{
+    return float4(1.0, 0.25, 0.0, 1.0);
+}

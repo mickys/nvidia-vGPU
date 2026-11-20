@@ -28,7 +28,7 @@ $(BUILD)/test_wire: src/wire.c tests/test_wire.c include/osvgpu/wire.h include/o
 	mkdir -p $(BUILD)
 	$(CC) $(CFLAGS) -o $@ src/wire.c tests/test_wire.c
 
-$(BUILD)/test_draw: include/osvgpu/texture.h include/osvgpu/escape.h include/osvgpu/mip_layout.h src/draw.c src/wire.c tests/test_draw.c include/osvgpu/draw.h include/osvgpu/umd_protocol.h include/osvgpu/wire.h
+$(BUILD)/test_draw: include/osvgpu/texture.h include/osvgpu/escape.h include/osvgpu/mip_layout.h src/draw.c src/wire.c tests/test_draw.c include/osvgpu/shader.h include/osvgpu/draw.h include/osvgpu/umd_protocol.h include/osvgpu/wire.h
 	mkdir -p $(BUILD)
 	$(CC) $(CFLAGS) -o $@ src/draw.c src/wire.c tests/test_draw.c
 
@@ -129,7 +129,7 @@ $(BUILD)/wddm.obj: src/kmd/wddm.c src/kmd/osvgpu_wddm_mpo.inc include/osvgpu/tex
 	mkdir -p $(BUILD)
 	$(CLANG) $(WDDM_CFLAGS) $(WDDM_DEBUG_CFLAGS) -c -o $@ $<
 
-$(BUILD)/draw-wddm.obj: src/draw.c include/osvgpu/texture.h include/osvgpu/escape.h include/osvgpu/mip_layout.h include/osvgpu/draw.h include/osvgpu/umd_protocol.h include/osvgpu/wire.h $(BUILD)/kmd-symbols.config
+$(BUILD)/draw-wddm.obj: src/draw.c include/osvgpu/shader.h include/osvgpu/texture.h include/osvgpu/escape.h include/osvgpu/mip_layout.h include/osvgpu/draw.h include/osvgpu/umd_protocol.h include/osvgpu/wire.h $(BUILD)/kmd-symbols.config
 	$(CLANG) $(WDDM_CFLAGS) $(WDDM_DEBUG_CFLAGS) -c -o $@ $<
 
 $(BUILD)/wire-wddm.obj: src/wire.c include/osvgpu/wire.h include/osvgpu/mip_layout.h include/osvgpu/escape.h $(BUILD)/kmd-symbols.config
@@ -389,7 +389,7 @@ $(BUILD)/osvgpu-umd-probe.exe: src/um/osvgpu_umd_probe.c include/osvgpu/umd_prot
 	$(WINCC) -std=c11 -Wall -Wextra -Werror -Iinclude -municode -o $@ $<
 
 # CPU-only executable exercising actual UMD callbacks with a mocked RenderCb.
-$(BUILD)/test_umd_draw.exe: tests/test_umd_draw.c tests/test_umd_msaa.inc src/um/osvgpu_rgba8_4x_shader.h tests/test_umd_copy.inc tests/test_umd_mip.inc tests/test_umd_blend.inc tests/test_umd_hazard.inc include/osvgpu/texture.h src/draw.c src/wire.c $(BUILD)/osvgpu-wddm-umd.dll
+$(BUILD)/test_umd_draw.exe: tests/test_umd_draw.c tests/test_umd_geometry.inc tests/test_umd_msaa.inc src/um/osvgpu_rgba8_4x_shader.h tests/test_umd_copy.inc tests/test_umd_mip.inc tests/test_umd_blend.inc tests/test_umd_hazard.inc include/osvgpu/texture.h src/draw.c src/wire.c $(BUILD)/osvgpu-wddm-umd.dll
 	$(WINCC) -std=c11 -Wall -Wextra -Werror -Iinclude \
 	  -DD3D_UMD_INTERFACE_VERSION=$(OSVGPU_D3D_UMD_INTERFACE_VERSION) \
 	  -DOSVGPU_ENABLE_D3D10_CLEAR=1 -DOSVGPU_INTERNAL_RGBA8_4X=1 -DOSVGPU_DDI_TRACE=0 \

@@ -29,6 +29,9 @@ _Static_assert(D3D10_SB_TOKENIZED_PROGRAM_TYPE_MASK == 0xffff0000u, "SM4 stage A
 #ifndef OSVGPU_ENABLE_D3D10_CLEAR
 #define OSVGPU_ENABLE_D3D10_CLEAR 0
 #endif
+#ifndef OSVGPU_INTERNAL_GEOMETRY_DRAW
+#define OSVGPU_INTERNAL_GEOMETRY_DRAW 0
+#endif
 #ifndef OSVGPU_DDI_TRACE
 #define OSVGPU_DDI_TRACE 0
 #endif
@@ -217,6 +220,9 @@ typedef struct osvgpu_umd_device {
     UINT render_target_count;
     osvgpu_umd_dsv *depth_view, *depth_views;
     osvgpu_umd_shader *shaders[3];
+#if OSVGPU_INTERNAL_GEOMETRY_DRAW
+    BOOL qualify_geometry_draw;
+#endif
     osvgpu_umd_shader *shader_list;
     BOOL qualify_rgba8_4x;
     HMODULE compiler_module;

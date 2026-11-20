@@ -1609,12 +1609,15 @@ int osvgpu_encode_c997_program(uint64_t header_gpu_va, uint32_t stage,
     if (!written_dwords) return OSVGPU_ERR_ARGUMENT;
     *written_dwords = 0;
     if (!push) return OSVGPU_ERR_ARGUMENT;
-    if (stage > 1 || !gprs || gprs > 255 || !code_bytes || code_bytes % 16 ||
+    if (stage > 2 || !gprs || gprs > 255 || !code_bytes || code_bytes % 16 ||
         !header_gpu_va || header_gpu_va >= OSVGPU_GPFIFO_GPU_VA_LIMIT ||
         header_gpu_va % 128 || image_bytes > OSVGPU_GPFIFO_GPU_VA_LIMIT - header_gpu_va ||
         capacity < OSVGPU_C997_PROGRAM_DWORDS)
         return OSVGPU_ERR_RANGE;
-    type = stage == 1 ? 1u : 5u;
+    /* D3D stage ordinals map to C997 pipeline types and CB binding groups. */
+    static const uint32_t types[] = {5, 1, 4};
+    static const uint32_t groups[] = {4, 0, 3};
+    type = types[stage];
     prefetch = (uint32_t)((image_bytes + 255u) / 256u);
     if (prefetch > 127) prefetch = 127;
     enable = 1u | (type << 4);
@@ -1622,7 +1625,7 @@ int osvgpu_encode_c997_program(uint64_t header_gpu_va, uint32_t stage,
     address[1] = (uint32_t)header_gpu_va;
     address[2] = prefetch;
     registers[0] = gprs;
-    registers[1] = stage == 1 ? 0u : 4u;
+    registers[1] = groups[stage];
     push[0] = 0x20010000u; push[1] = OSVGPU_ADA_A;
     status = osvgpu_nv9097_emit_method(push, capacity, &cursor,
         0x2000u + type * 64u, &enable, 1);

@@ -128,6 +128,46 @@ static LONG osvgpu_viewport_pixel_edge(double edge, UINT extent)
     return integer + (center > integer);
 }
 
+#if OSVGPU_INTERNAL_GEOMETRY_DRAW
+static BOOL osvgpu_full_signature(const D3D10DDIARG_SIGNATURE_ENTRY *entry,
+    UINT count, UINT system_value)
+{
+    return count == 1 && entry && entry->SystemValue == system_value &&
+        entry->Register == 0 && entry->Mask == 15;
+}
+
+static BOOL osvgpu_shader_resource_free(const osvgpu_umd_shader *shader)
+{
+    const struct osvgpu_compiled_program *p = &shader->program;
+    return !p->local_bytes && !p->cb_mask && !p->sampler_mask &&
+        !(p->srv_mask[0] | p->srv_mask[1] | p->srv_mask[2] | p->srv_mask[3]);
+}
+
+static BOOL osvgpu_geometry_linkage(const osvgpu_umd_shader *vs,
+    const osvgpu_umd_shader *gs, const osvgpu_umd_shader *ps)
+{
+    const D3D10DDIARG_STAGE_IO_SIGNATURES *v = &vs->signatures;
+    const D3D10DDIARG_STAGE_IO_SIGNATURES *g = &gs->signatures;
+    const D3D10DDIARG_STAGE_IO_SIGNATURES *p = &ps->signatures;
+    const uint32_t *sph = gs->program.sph;
+
+    /* C797 SPHV4T1: VTG v4, GS, stream zero, one thread per primitive,
+     * triangle strip of at most three vertices, position in and out. */
+    return SUCCEEDED(gs->native_status) && gs->program_resource.allocated &&
+        osvgpu_shader_resource_free(vs) && osvgpu_shader_resource_free(gs) &&
+        osvgpu_shader_resource_free(ps) &&
+        osvgpu_full_signature(v->pOutputSignature, v->NumOutputSignatureEntries, 1) &&
+        osvgpu_full_signature(g->pInputSignature, g->NumInputSignatureEntries, 1) &&
+        osvgpu_full_signature(g->pOutputSignature, g->NumOutputSignatureEntries, 1) &&
+        !p->NumInputSignatureEntries &&
+        osvgpu_full_signature(p->pOutputSignature, p->NumOutputSignatureEntries, 0) &&
+        (sph[0] & 0xf0003fffu) == 0x10001081u &&
+        (sph[2] >> 24) == 1u && ((sph[3] >> 24) & 15u) == 7u &&
+        (sph[4] & 0xfffu) == 3u &&
+        (sph[5] >> 28) == 15u && ((sph[13] >> 12) & 15u) == 15u;
+}
+#endif
+
 static HRESULT osvgpu_build_draw_internal(osvgpu_umd_device *device,UINT count,UINT first,
     BOOL indexed,INT base_vertex,UINT instances,UINT first_instance)
 {
@@ -157,8 +197,24 @@ static HRESULT osvgpu_build_draw_internal(osvgpu_umd_device *device,UINT count,U
         return OSVGPU_DRAW_REJECTION();
     if(!depth_only && (!device->render_target_count || !device->render_targets[0]))
         return OSVGPU_DRAW_REJECTION();
-    if(device->shaders[2] || !vs || (!ps && !depth_only))
+    if(!vs || (!ps && !depth_only))
         return OSVGPU_DRAW_REJECTION();
+    osvgpu_umd_shader *gs = device->shaders[OSVGPU_SHADER_GEOMETRY];
+    if (gs) {
+#if OSVGPU_INTERNAL_GEOMETRY_DRAW
+        const osvgpu_umd_raster *raster = device->raster_state;
+        struct osvgpu_draw_blend blend;
+        if (!device->qualify_geometry_draw || device->render_target_count != 1 ||
+            device->depth_view || !ps || indexed || instances != 1 || first_instance ||
+            count != 3 || device->topology != D3D10_DDI_PRIMITIVE_TOPOLOGY_TRIANGLELIST ||
+            (raster && raster->desc.FillMode != D3D10_DDI_FILL_SOLID) ||
+            !osvgpu_blend_packet(device, 0, &blend) || blend.enable ||
+            !osvgpu_geometry_linkage(vs, gs, ps))
+            return OSVGPU_DRAW_REJECTION();
+#else
+        return OSVGPU_DRAW_REJECTION();
+#endif
+    }
     if(FAILED(vs->native_status) || (ps && FAILED(ps->native_status)))
         return OSVGPU_DRAW_REJECTION();
     if(vs->program.local_bytes || (ps && ps->program.local_bytes))
@@ -170,10 +226,11 @@ static HRESULT osvgpu_build_draw_internal(osvgpu_umd_device *device,UINT count,U
         (depth_only ? target->desc.flags!=OSVGPU_UMD_RESOURCE_DEPTH :
          !osvgpu_color_texel_bytes(target->desc.format)))
         return OSVGPU_DRAW_REJECTION();
+    if (gs && target->desc.flags) return OSVGPU_DRAW_REJECTION();
     const UINT target_mip = depth_only ? 0 : device->render_targets[0]->mip;
     const UINT width = max(1u,target->desc.width >> target_mip);
     const UINT height = max(1u,target->desc.height >> target_mip);
-    /* With no geometry shader, rasterization selects viewport zero. */
+    /* The admitted position-only GS also selects viewport zero. */
     if(!device->viewport_count)return S_OK;
     status=osvgpu_submit_pending_render(device);if(FAILED(status))return status;
     memset(&command,0,sizeof(command));
@@ -413,6 +470,15 @@ static HRESULT osvgpu_build_draw_internal(osvgpu_umd_device *device,UINT count,U
         command.pitch = backing->desc.pitch;
     }
     UINT packet_bytes;
+#if OSVGPU_INTERNAL_GEOMETRY_DRAW
+    UINT geometry_ref = OSVGPU_DRAW_UNBOUND;
+    if (gs) {
+        const UINT next_ref = references;
+        geometry_ref = osvgpu_draw_reference(resources, &references, &gs->program_resource);
+        if (geometry_ref != next_ref) return OSVGPU_DRAW_REJECTION();
+        packet_bytes = sizeof(struct osvgpu_wddm_geometry_draw);
+    } else
+#endif
     if(mrt)packet_bytes=textured_active?sizeof(struct osvgpu_wddm_textured_mrt_draw):
         indexed?sizeof(indexed_mrt_packet):sizeof(*mrt_packet);
     else packet_bytes=indexed?sizeof(struct osvgpu_wddm_indexed_draw):textured_active?sizeof(textured):sizeof(command);
@@ -429,6 +495,16 @@ static HRESULT osvgpu_build_draw_internal(osvgpu_umd_device *device,UINT count,U
             (osvgpu_draw_writes_depth(&command) &&
              i+1==(command.depth_control & OSVGPU_DRAW_DEPTH_INDEX_MASK));
     }
+#if OSVGPU_INTERNAL_GEOMETRY_DRAW
+    if (gs) {
+        struct osvgpu_wddm_geometry_draw packet = {
+            command, geometry_ref, gs->program.code_bytes, gs->program.gprs,
+        };
+        packet.draw.size = sizeof(packet);
+        packet.draw.operation = OSVGPU_WDDM_COMMAND_GEOMETRY_DRAW;
+        memcpy(device->command_buffer, &packet, sizeof(packet));
+    } else
+#endif
     if(mrt){
         for(UINT slot=1;slot<mrt_packet->target_count;slot++){
             const UINT allocation=mrt_packet->additional_targets[slot-1] & ~OSVGPU_DRAW_TARGET_SRGB;
@@ -460,7 +536,7 @@ static HRESULT osvgpu_build_draw_internal(osvgpu_umd_device *device,UINT count,U
     device->pending_command_bytes=packet_bytes;device->pending_allocations=references;
     device->render_pending=TRUE;
     status=osvgpu_submit_pending_render(device);
-    if (FAILED(status) && msaa) device->render_pending = FALSE;
+    if (FAILED(status) && (msaa || gs)) device->render_pending = FALSE;
     if (SUCCEEDED(status) && batch_backing) target->gpu_copy_written = TRUE;
     if (SUCCEEDED(status) && backing && !batch_backing)
         status = osvgpu_copy_region_now(device, target, target_mip, backing_x, backing_y,
