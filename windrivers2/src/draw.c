@@ -118,6 +118,10 @@ int osvgpu_draw_validate(const struct osvgpu_wddm_draw *d,
         return reject(reason,3,OSVGPU_DRAW_INVALID);
     if(!depth_only && !color_target(rt))
         return reject(reason,3,OSVGPU_DRAW_INVALID);
+    const uint32_t sample_mask = d->flags & OSVGPU_DRAW_SAMPLE_MASK;
+    if (sample_mask && (rt->flags != OSVGPU_UMD_RESOURCE_RGBA8_4X ||
+                        sample_mask == OSVGPU_DRAW_SAMPLE_MASK))
+        return reject(reason,3,OSVGPU_DRAW_INVALID);
     if (rt->flags == OSVGPU_UMD_RESOURCE_RGBA8_4X &&
         (d->format != rt->format || d->depth_control ||
          (d->flags & OSVGPU_DRAW_WIREFRAME) ||
@@ -737,7 +741,11 @@ static int osvgpu_encode_c997_draw_internal(const struct osvgpu_wddm_draw *d,
     tail+=bias_enabled?7u:0u;
     tail+=d->topology==1?5u:0u;
     const int msaa = alloc[d->target].flags == OSVGPU_UMD_RESOURCE_RGBA8_4X;
+    const uint32_t sample_mask =
+        (d->flags & OSVGPU_DRAW_SAMPLE_MASK) >> OSVGPU_DRAW_SAMPLE_MASK_SHIFT;
     if (msaa) tail += 15u;
+    if (sample_mask) tail += 5u;
+    const uint32_t full_mask[4] = {0xffffu, 0xffffu, 0xffffu, 0xffffu};
     for(uint32_t stage=0;stage<OSVGPU_DRAW_CBUF_STAGES;stage++){
         tail+=OSVGPU_DRAW_CBUF_SLOTS;
         uint32_t mask=d->cb_mask[stage];
@@ -824,9 +832,10 @@ static int osvgpu_encode_c997_draw_internal(const struct osvgpu_wddm_draw *d,
         /* Four D3D standard positions, in sixteenths of a pixel, repeated
          * for each pixel of the 2x2 sample-location grid. */
         const uint32_t positions[4] = {0xeaa26e26u, 0xeaa26e26u, 0xeaa26e26u, 0xeaa26e26u};
-        const uint32_t mask[4] = {0xffffu, 0xffffu, 0xffffu, 0xffffu};
+        /* Like NVK, use identical low sample bits at all four pixel parities. */
+        const uint32_t mask[4] = {sample_mask, sample_mask, sample_mask, sample_mask};
         vertex_method(push, &n, 0x11e0, positions, 4);
-        vertex_method(push, &n, 0x0fbc, mask, 4);
+        vertex_method(push, &n, 0x0fbc, sample_mask ? mask : full_mask, 4);
     }
     static const uint32_t topology[6]={0,0,1,3,4,5};
     v[0]=topology[d->topology]|(1u<<9);v[1]=d->instances;
@@ -850,6 +859,8 @@ static int osvgpu_encode_c997_draw_internal(const struct osvgpu_wddm_draw *d,
     if (msaa) {
         const uint32_t centers[4] = {0x88888888u, 0x88888888u, 0x88888888u, 0x88888888u};
         vertex_method(push, &n, 0x11e0, centers, 4);
+        if (sample_mask)
+            vertex_method(push, &n, 0x0fbc, full_mask, 4);
     }
     *written=n;return 0;
 }

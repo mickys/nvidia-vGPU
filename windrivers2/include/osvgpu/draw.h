@@ -39,7 +39,11 @@ int osvgpu_encode_c997_depth_clear(uint64_t gpu_va, uint32_t width,
 #define OSVGPU_DRAW_NO_DEPTH_CLIP 64u
 #define OSVGPU_DRAW_SMOOTH_LINE 128u
 #define OSVGPU_DRAW_DEPTH_ONLY 256u
-#define OSVGPU_DRAW_FLAGS_MASK (31u | OSVGPU_DRAW_NO_DEPTH_CLIP | OSVGPU_DRAW_SMOOTH_LINE | OSVGPU_DRAW_DEPTH_ONLY)
+/* Partial 4x coverage only. Zero retains the legacy full-coverage packet.
+ * An empty API sample mask is handled before submission. */
+#define OSVGPU_DRAW_SAMPLE_MASK_SHIFT 9u
+#define OSVGPU_DRAW_SAMPLE_MASK (0xfu << OSVGPU_DRAW_SAMPLE_MASK_SHIFT)
+#define OSVGPU_DRAW_FLAGS_MASK (31u | OSVGPU_DRAW_NO_DEPTH_CLIP | OSVGPU_DRAW_SMOOTH_LINE | OSVGPU_DRAW_DEPTH_ONLY | OSVGPU_DRAW_SAMPLE_MASK)
 /* Render-only flag. The last allocation is the writable linear surface. */
 #define OSVGPU_DRAW_BATCHED_BACKING 32u
 #define OSVGPU_DRAW_INVALID (-1)

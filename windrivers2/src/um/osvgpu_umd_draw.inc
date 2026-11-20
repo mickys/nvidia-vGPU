@@ -98,7 +98,6 @@ static BOOL osvgpu_draw_profile(osvgpu_umd_device *device)
     const osvgpu_umd_raster *raster=device->raster_state;
     /* Raster defaults are solid,
      * clockwise-front, back-face cull, depth clip on, and no bias/scissor. */
-    if(!(device->sample_mask&1))return FALSE;
     if(raster && ((raster->desc.FillMode!=D3D10_DDI_FILL_SOLID &&
                    raster->desc.FillMode!=D3D10_DDI_FILL_WIREFRAME) ||
         raster->desc.CullMode<D3D10_DDI_CULL_NONE || raster->desc.CullMode>D3D10_DDI_CULL_BACK ||
@@ -177,7 +176,7 @@ static HRESULT osvgpu_build_draw_internal(osvgpu_umd_device *device,UINT count,U
         view->resource->desc.flags == OSVGPU_UMD_RESOURCE_RGBA8_4X;
     const UINT active_samples = device->sample_mask & (msaa ? 0xfu : 1u);
     if (!active_samples) return S_OK;
-    if (msaa && (active_samples != 0xfu || device->render_target_count != 1 ||
+    if (msaa && (device->render_target_count != 1 ||
         device->depth_view ||
         (device->raster_state && device->raster_state->desc.FillMode != D3D10_DDI_FILL_SOLID) ||
         (device->topology != D3D10_DDI_PRIMITIVE_TOPOLOGY_TRIANGLELIST &&
@@ -247,6 +246,8 @@ static HRESULT osvgpu_build_draw_internal(osvgpu_umd_device *device,UINT count,U
     if(!osvgpu_blend_packet(device,0,&command.blend))return OSVGPU_DRAW_REJECTION();
     command.magic=OSVGPU_WDDM_COMMAND_MAGIC;command.version=OSVGPU_WDDM_COMMAND_VERSION;
     command.size=sizeof(command);command.operation=OSVGPU_WDDM_COMMAND_DRAW;
+    if (msaa && active_samples != 0xfu)
+        command.flags |= active_samples << OSVGPU_DRAW_SAMPLE_MASK_SHIFT;
     const BOOL mip_backing = !depth_only &&
         (target->desc.flags >> OSVGPU_UMD_RESOURCE_MIP_SHIFT) > 1;
     osvgpu_umd_resource *backing = NULL;

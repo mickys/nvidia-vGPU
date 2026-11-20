@@ -806,7 +806,10 @@ int main(void)
         if(flags&OSVGPU_DRAW_SCISSOR){d.scissor[2]=32;d.scissor[3]=16;}
         draw[0]=0xdeadbeef;
         int result=osvgpu_encode_c997_draw(&d,a,4,draw,768,&words);
-        if((flags&12)==12 || (flags&(OSVGPU_DRAW_SMOOTH_LINE|OSVGPU_DRAW_DEPTH_ONLY))){assert(result==-1 && words==0 && draw[0]==0xdeadbeef);continue;}
+        if((flags&12)==12 || (flags&(OSVGPU_DRAW_SMOOTH_LINE|OSVGPU_DRAW_DEPTH_ONLY|OSVGPU_DRAW_SAMPLE_MASK))){
+            assert(result==-1 && words==0 && draw[0]==0xdeadbeef);
+            continue;
+        }
         assert(result==0 && words==606);
         unsigned raster_methods=0,fill_methods=0,line_methods=0,edge_methods=0;
         for(size_t pos=0;pos<words;){
