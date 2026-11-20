@@ -172,7 +172,7 @@ bool owns_monitor(IDXGIAdapter1 *adapter, HMONITOR monitor)
 
 enum class ListOp { begin, end, vertex, normal, color, material, shade, call, enable, disable, blend_func,
                     tex_coord, bind_texture, tex_env, texture_upload, array_draw, fog, hint,
-                    fog_coord, push_attrib, pop_attrib };
+                    fog_coord, push_attrib, pop_attrib, color_material };
 
 struct PixelStoreState {
     GLint alignment = 4, row_length = 0, skip_rows = 0, skip_pixels = 0;
@@ -258,7 +258,7 @@ struct ClientArrays {
 
 constexpr unsigned max_attrib_depth = 16;
 constexpr GLenum saved_enables[] = {GL_TEXTURE_2D, GL_DEPTH_TEST, GL_FRAMEBUFFER_SRGB,
-    GL_BLEND, GL_FOG, GL_LIGHTING, GL_NORMALIZE, GL_CULL_FACE};
+    GL_BLEND, GL_FOG, GL_LIGHTING, GL_NORMALIZE, GL_CULL_FACE, GL_COLOR_MATERIAL};
 
 struct ServerAttrib {
     GLbitfield mask;
@@ -266,6 +266,10 @@ struct ServerAttrib {
     bool fog_enabled, enables[ARRAYSIZE(saved_enables)], lights[light_count];
     GLfloat fog_index, fog_coord, color[4], uv[2];
     Vec3 normal;
+    bool lighting, color_material;
+    GLenum shade, color_material_face, color_material_mode;
+    Light light_state[light_count];
+    Material front_material, back_material;
 };
 
 constexpr unsigned max_client_attrib_depth = 16;
@@ -437,6 +441,8 @@ struct Context {
     GLenum shade = GL_SMOOTH, cull_face = GL_BACK, front_face = GL_CCW;
     Light lights[light_count] = {};
     Material front_material{}, back_material{};
+    bool color_material = false;
+    GLenum color_material_face = GL_FRONT_AND_BACK, color_material_mode = GL_AMBIENT_AND_DIFFUSE;
     Vec3 normal = {0, 0, 1};
     ListSpace *list_space = nullptr;
     GLuint compiling = 0;
@@ -459,6 +465,7 @@ struct Context {
         case GL_BLEND: return &blend;
         case GL_FOG: return &fog_enabled;
         case GL_LIGHTING: return &lighting;
+        case GL_COLOR_MATERIAL: return &color_material;
         case GL_NORMALIZE: return &normalize;
         case GL_CULL_FACE: return &cull;
         default:
@@ -1134,6 +1141,8 @@ void APIENTRY get_state(GLenum name, Scalar *values)
     case GL_CULL_FACE_MODE: store(0, current->cull_face); break;
     case GL_FRONT_FACE: store(0, current->front_face); break;
     case GL_MAX_LIGHTS: store(0, light_count); break;
+    case GL_COLOR_MATERIAL_FACE: store(0, current->color_material_face); break;
+    case GL_COLOR_MATERIAL_PARAMETER: store(0, current->color_material_mode); break;
     case GL_CURRENT_NORMAL: {
         const auto n = current->normal;
         if constexpr (std::is_same_v<Scalar, GLint>) {
@@ -1328,6 +1337,57 @@ void apply_material(Material &material, GLenum pname, const GLfloat *value)
         memcpy(material.emission, value, sizeof(material.emission));
 }
 
+void update_color_material()
+{
+    if (!current->color_material)
+        return;
+    if (current->color_material_face != GL_BACK)
+        apply_material(current->front_material, current->color_material_mode, current->vertex_color);
+    if (current->color_material_face != GL_FRONT)
+        apply_material(current->back_material, current->color_material_mode, current->vertex_color);
+}
+
+void APIENTRY color_material(GLenum face, GLenum mode)
+{
+    if (!outside_primitive())
+        return;
+    if ((face != GL_FRONT && face != GL_BACK && face != GL_FRONT_AND_BACK) ||
+        (mode != GL_AMBIENT && mode != GL_DIFFUSE && mode != GL_AMBIENT_AND_DIFFUSE &&
+         mode != GL_SPECULAR && mode != GL_EMISSION)) {
+        set_error(GL_INVALID_ENUM);
+        return;
+    }
+    if (record_list_command({ListOp::color_material, face, mode}))
+        return;
+    if (current->color_material_face == face && current->color_material_mode == mode)
+        return;
+    current->color_material_face = face;
+    current->color_material_mode = mode;
+    update_color_material();
+}
+
+bool material_tracks_color(GLenum face, GLenum pname)
+{
+    if (!current->color_material ||
+        (current->color_material_face != face && current->color_material_face != GL_FRONT_AND_BACK))
+        return false;
+    const GLenum mode = current->color_material_mode;
+    return mode == pname || (mode == GL_AMBIENT_AND_DIFFUSE &&
+                             (pname == GL_AMBIENT || pname == GL_DIFFUSE));
+}
+
+void apply_untracked_material(Material &material, GLenum face, GLenum pname, const GLfloat *value)
+{
+    if (pname == GL_AMBIENT_AND_DIFFUSE) {
+        if (!material_tracks_color(face, GL_AMBIENT))
+            apply_material(material, GL_AMBIENT, value);
+        if (!material_tracks_color(face, GL_DIFFUSE))
+            apply_material(material, GL_DIFFUSE, value);
+    } else if (!material_tracks_color(face, pname)) {
+        apply_material(material, pname, value);
+    }
+}
+
 void APIENTRY materialfv(GLenum face, GLenum pname, const GLfloat *value)
 {
     // Material updates are also legal between glBegin and glEnd.
@@ -1346,9 +1406,9 @@ void APIENTRY materialfv(GLenum face, GLenum pname, const GLfloat *value)
     if (record_list_command(std::move(command)))
         return;
     if (face != GL_BACK)
-        apply_material(current->front_material, pname, value);
+        apply_untracked_material(current->front_material, GL_FRONT, pname, value);
     if (face != GL_FRONT)
-        apply_material(current->back_material, pname, value);
+        apply_untracked_material(current->back_material, GL_BACK, pname, value);
 }
 
 void APIENTRY materialf(GLenum face, GLenum pname, GLfloat value)
@@ -1434,6 +1494,16 @@ void APIENTRY front_face(GLenum mode)
 void shade_vertex(const GLfloat *input, GLfloat *color)
 {
     const auto &material = current->front_material;
+    // The tracked inputs come from the vertex color, even when GL_CURRENT_BIT
+    // restored that color without restoring the material queried by glGetMaterial.
+    const auto *ambient = material_tracks_color(GL_FRONT, GL_AMBIENT) ?
+        current->vertex_color : material.ambient;
+    const auto *diffuse_color = material_tracks_color(GL_FRONT, GL_DIFFUSE) ?
+        current->vertex_color : material.diffuse;
+    const auto *specular_color = material_tracks_color(GL_FRONT, GL_SPECULAR) ?
+        current->vertex_color : material.specular;
+    const auto *emission = material_tracks_color(GL_FRONT, GL_EMISSION) ?
+        current->vertex_color : material.emission;
     const auto &modelview = current->modelview.top;
     Vec3 n = transform_normal(modelview, current->normal);
     if (current->normalize)
@@ -1441,7 +1511,7 @@ void shade_vertex(const GLfloat *input, GLfloat *color)
     GLfloat eye[4];
     transform(modelview, input, eye);
     for (unsigned i = 0; i < 3; ++i)
-        color[i] = material.emission[i] + .2f * material.ambient[i];
+        color[i] = emission[i] + .2f * ambient[i];
 
     // Default light model: one-sided, scene ambient .2, viewer at infinity.
     for (const auto &light : current->lights) {
@@ -1466,16 +1536,16 @@ void shade_vertex(const GLfloat *input, GLfloat *color)
             specular = std::pow(cosine > 0 ? cosine : 0, material.shininess);
         }
         for (unsigned i = 0; i < 3; ++i) {
-            const GLfloat contribution = light.ambient[i] * material.ambient[i] +
-                (diffuse > 0 ? diffuse : 0) * light.diffuse[i] * material.diffuse[i] +
-                specular * light.specular[i] * material.specular[i];
+            const GLfloat contribution = light.ambient[i] * ambient[i] +
+                (diffuse > 0 ? diffuse : 0) * light.diffuse[i] * diffuse_color[i] +
+                specular * light.specular[i] * specular_color[i];
             if (contribution != 0)
                 color[i] += attenuation * contribution;
         }
     }
     for (unsigned i = 0; i < 3; ++i)
         color[i] = clamp_color(color[i]);
-    color[3] = clamp_color(material.diffuse[3]);
+    color[3] = clamp_color(diffuse_color[3]);
 }
 
 MatrixStack *matrix_stack_for_update()
@@ -1681,6 +1751,12 @@ void APIENTRY color4f(GLfloat r, GLfloat g, GLfloat b, GLfloat a)
         return;
     const GLfloat color[] = {r, g, b, a};
     memcpy(current->vertex_color, color, sizeof(color));
+    update_color_material();
+}
+
+void APIENTRY color4fv(const GLfloat *color)
+{
+    color4f(color[0], color[1], color[2], color[3]);
 }
 
 void APIENTRY color3f(GLfloat r, GLfloat g, GLfloat b)
@@ -2451,10 +2527,14 @@ void APIENTRY set_capability(GLenum capability)
         return;
     }
     if ((capability == GL_FRAMEBUFFER_SRGB || capability == GL_BLEND ||
-         capability == GL_TEXTURE_2D || capability == GL_FOG) &&
+         capability == GL_TEXTURE_2D || capability == GL_FOG || capability == GL_COLOR_MATERIAL) &&
         record_list_command({enabled ? ListOp::enable : ListOp::disable, capability}))
         return;
+    if (*state == enabled)
+        return;
     *state = enabled;
+    if (capability == GL_COLOR_MATERIAL && enabled)
+        update_color_material();
 }
 
 void APIENTRY blend_func(GLenum src, GLenum dst)
@@ -2910,6 +2990,16 @@ void APIENTRY push_attrib(GLbitfield mask)
         saved.fog_index = current->fog_index;
         saved.fog_enabled = current->fog_enabled;
     }
+    if (mask & GL_LIGHTING_BIT) {
+        saved.lighting = current->lighting;
+        saved.shade = current->shade;
+        saved.color_material = current->color_material;
+        saved.color_material_face = current->color_material_face;
+        saved.color_material_mode = current->color_material_mode;
+        saved.front_material = current->front_material;
+        saved.back_material = current->back_material;
+        memcpy(saved.light_state, current->lights, sizeof(saved.light_state));
+    }
     if (mask & GL_ENABLE_BIT) {
         for (unsigned i = 0; i < ARRAYSIZE(saved_enables); ++i)
             saved.enables[i] = *current->capability(saved_enables[i]);
@@ -2939,10 +3029,24 @@ void APIENTRY pop_attrib()
         current->fog_enabled = saved.fog_enabled;
     }
     if (saved.mask & GL_ENABLE_BIT) {
+        const bool tracked = current->color_material;
         for (unsigned i = 0; i < ARRAYSIZE(saved_enables); ++i)
             *current->capability(saved_enables[i]) = saved.enables[i];
+        if (!tracked && !(saved.mask & GL_LIGHTING_BIT))
+            update_color_material();
         for (unsigned i = 0; i < light_count; ++i)
             current->lights[i].enabled = saved.lights[i];
+    }
+    if (saved.mask & GL_LIGHTING_BIT) {
+        current->lighting = saved.lighting;
+        current->shade = saved.shade;
+        current->color_material = saved.color_material;
+        current->color_material_face = saved.color_material_face;
+        current->color_material_mode = saved.color_material_mode;
+        current->front_material = saved.front_material;
+        current->back_material = saved.back_material;
+        update_color_material();
+        memcpy(current->lights, saved.light_state, sizeof(saved.light_state));
     }
 }
 
@@ -2963,6 +3067,7 @@ void replay_list(GLuint name)
         case ListOp::normal: normal3(v[0], v[1], v[2]); break;
         case ListOp::color: color4f(v[0], v[1], v[2], v[3]); break;
         case ListOp::material: materialfv(command.first, command.second, v); break;
+        case ListOp::color_material: color_material(command.first, command.second); break;
         case ListOp::shade: shade_model(command.first); break;
         case ListOp::fog_coord: fog_coord_scalar(v[0]); break;
         case ListOp::push_attrib: push_attrib(command.first); break;
@@ -3354,6 +3459,7 @@ const osvgpu_gl_dispatch &dispatch()
         entries.slots[OSVGPU_GL_COLOR3F] = reinterpret_cast<PROC>(color3f);
         entries.slots[OSVGPU_GL_COLOR3UB] = reinterpret_cast<PROC>(color3ub);
         entries.slots[OSVGPU_GL_COLOR4F] = reinterpret_cast<PROC>(color4f);
+        entries.slots[OSVGPU_GL_COLOR4FV] = reinterpret_cast<PROC>(color4fv);
         entries.slots[OSVGPU_GL_COLOR4UB] = reinterpret_cast<PROC>(color4ub);
         entries.slots[OSVGPU_GL_NORMAL3D] = reinterpret_cast<PROC>(normal3<GLdouble>);
         entries.slots[OSVGPU_GL_NORMAL3DV] = reinterpret_cast<PROC>(normal3v<GLdouble>);
@@ -3372,6 +3478,7 @@ const osvgpu_gl_dispatch &dispatch()
         entries.slots[OSVGPU_GL_MATERIALF] = reinterpret_cast<PROC>(materialf);
         entries.slots[OSVGPU_GL_MATERIALFV] = reinterpret_cast<PROC>(materialfv);
         entries.slots[OSVGPU_GL_SHADE_MODEL] = reinterpret_cast<PROC>(shade_model);
+        entries.slots[OSVGPU_GL_COLOR_MATERIAL] = reinterpret_cast<PROC>(color_material);
         entries.slots[OSVGPU_GL_CULL_FACE] = reinterpret_cast<PROC>(cull_face);
         entries.slots[OSVGPU_GL_FRONT_FACE] = reinterpret_cast<PROC>(front_face);
         entries.slots[OSVGPU_GL_END] = reinterpret_cast<PROC>(end);
