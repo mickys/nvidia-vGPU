@@ -16,7 +16,8 @@ output:
 
 - `osvgpu-d3d11-rgba8-4x-test.exe --nvidia` is the public control. Expect
   exit 2 after the 1× draw/readback control, with no 4× submissions.
-- `osvgpu-d3d11-rgba8-4x-test.exe --warp` is the pixel reference.
+- `osvgpu-d3d11-rgba8-4x-test.exe --warp` is the pixel reference
+  using `D3D11_STANDARD_MULTISAMPLE_PATTERN`.
 - `osvgpu-d3d11-rgba8-4x-test.exe --qualify-nvidia` sets the opt-in for
   that process and explicitly selects the NVIDIA PCI adapter. It allocates
   a 9×5 4× render target, clears it to blue, and resolves it to a linear
@@ -25,9 +26,16 @@ output:
   must show four red columns, one half-red/half-blue column, and four
   blue columns. It then checks each of the 16 sample masks with a
   distinct full-coverage draw color and a fresh clear before each draw.
-  A final resolve checks the combined result of four singleton draws
-  against the same target without an intervening clear. Every staging
-  readback checks all 45 pixels and device health. The 1× full-mask
+  Another resolve checks the combined result of four singleton draws
+  against the same target without an intervening clear. For sample identity
+  the probe uses the centroid fixture's odd-sixteenth horizontal and vertical
+  edge sweeps with singleton masks. The center pixel brackets the covered
+  position of each bit against the standard 4× order. It also checks that
+  all 23 non-identity permutations of the captured sweep rows fail the
+  same comparison. The NVIDIA path uses quality zero and requires that
+  order in the rasterized result. The probe prints both requested and
+  runtime-reported texture quality. Every staging readback checks all 45
+  pixels and device health. The 1× full-mask
   draw/readback runs before and after the 4× cases. The probe prints
   its selected adapter and loaded UMD/compiler
   paths. Hash those exact paths and match the running SYS to the package.

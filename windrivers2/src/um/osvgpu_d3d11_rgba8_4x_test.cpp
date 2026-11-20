@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT
+#include <algorithm>
 #include <windows.h>
 #include <d3d11.h>
 #include <d3dcompiler.h>
@@ -28,9 +29,16 @@ static constexpr Color blue = {{0, 0, 255, 255}};
 static constexpr Color red = {{255, 0, 0, 255}};
 static constexpr float clear_blue[] = {0, 0, 1, 1};
 
+struct Sweep {
+    UINT axis;
+    bool covered;
+};
+
+static constexpr Color one_red_sample = {{255, 0, 765, 1020}};
+
 static bool readback(ID3D11Device *device, ID3D11DeviceContext *ctx,
     ID3D11Texture2D *source, ID3D11Texture2D *resolved, ID3D11Texture2D *staging,
-    const char *label, Color expected, UINT samples = 1, bool edge = false)
+    const char *label, Color expected, UINT samples = 1, bool edge = false, Sweep *sweep = nullptr)
 {
     if (resolved)
         ctx->ResolveSubresource(resolved, 0, source, 0, format);
@@ -39,6 +47,11 @@ static bool readback(ID3D11Device *device, ID3D11DeviceContext *ctx,
     if (!check("Readback Map", ctx->Map(staging, 0, D3D11_MAP_READ, 0, &map)))
         return false;
     bool ok = map.pData && map.RowPitch >= width * 4;
+    if (ok && sweep) {
+        const auto *center = static_cast<const BYTE *>(map.pData) +
+            height / 2 * map.RowPitch + width / 2 * 4;
+        sweep->covered = center[0] != 0;
+    }
     for (UINT y = 0; ok && y < height; ++y) {
         const auto *row = static_cast<const BYTE *>(map.pData) + y * map.RowPitch;
         for (UINT x = 0; x < width; ++x) {
@@ -51,6 +64,14 @@ static bool readback(ID3D11Device *device, ID3D11DeviceContext *ctx,
                     value = {{255, 0, 255, 510}};
                     divisor = 2;
                 }
+            }
+            if (sweep) {
+                const UINT coordinate = sweep->axis ? y : x;
+                const UINT midpoint = (sweep->axis ? height : width) / 2;
+                const bool covered = coordinate < midpoint ||
+                    (coordinate == midpoint && sweep->covered);
+                value = covered ? one_red_sample : blue;
+                divisor = covered ? 4 : 1;
             }
             for (UINT c = 0; c < 4; ++c) {
                 if (pixel[c] < value.rgba[c] / divisor ||
@@ -68,6 +89,28 @@ static bool readback(ID3D11Device *device, ID3D11DeviceContext *ctx,
     const bool healthy = check("GetDeviceRemovedReason", device->GetDeviceRemovedReason());
     printf("%s match=%u\n", label, ok);
     return ok && healthy;
+}
+
+// Match test_d3d11_centroid.{cpp,py}: odd sixteenth-pixel edges bracket
+// the standard positions, measured from the top left of the pixel.
+static constexpr UINT sample_position[4][2] = {{6, 2}, {14, 6}, {2, 10}, {10, 14}};
+
+static UINT sweep_signature(UINT coordinate)
+{
+    UINT signature = 0;
+    for (UINT step = 1; step < 16; step += 2)
+        if (coordinate < step)
+            signature |= 1u << (step / 2);
+    return signature;
+}
+
+static bool matches_identity(const UINT (&observed)[4][2], const UINT (&rows)[4])
+{
+    for (UINT bit = 0; bit < 4; ++bit)
+        for (UINT axis = 0; axis < 2; ++axis)
+            if (observed[rows[bit]][axis] != sweep_signature(sample_position[bit][axis]))
+                return false;
+    return true;
 }
 
 static HRESULT compile_shader(const char *entry, const char *profile,
@@ -206,7 +249,16 @@ static int run(bool warp, bool qualify, bool wine_software)
     CHECK(device->CreateTexture2D(&desc, nullptr, &resolved));
     desc.BindFlags = D3D11_BIND_RENDER_TARGET;
     desc.SampleDesc.Count = 4;
+    if (warp)
+        desc.SampleDesc.Quality = static_cast<UINT>(D3D11_STANDARD_MULTISAMPLE_PATTERN);
+    const UINT requested_quality = desc.SampleDesc.Quality;
+    printf("RGBA8 4x requested quality=0x%x\n", requested_quality);
     CHECK(device->CreateTexture2D(&desc, nullptr, &source));
+    source->GetDesc(&desc);
+    printf("RGBA8 texture reports count=%u quality=0x%x\n",
+        desc.SampleDesc.Count, desc.SampleDesc.Quality);
+    if (desc.SampleDesc.Count != 4 || desc.SampleDesc.Quality != requested_quality)
+        return 1;
     CHECK(device->CreateRenderTargetView(source.Get(), nullptr, &rtv));
 
     ctx->ClearRenderTargetView(rtv.Get(), clear_blue);
@@ -268,6 +320,60 @@ static int run(bool warp, bool qualify, bool wine_software)
     if (!readback(device.Get(), ctx.Get(), source.Get(), resolved.Get(), staging.Get(),
             "4x accumulated singletons", single_sample_sum, 4))
         return 1;
+    UINT observed[4][2] = {};
+    for (UINT axis = 0; axis < 2; ++axis) {
+        for (UINT step = 1; step < 16; step += 2) {
+            // Viewport center is the center of the probed pixel. Convert
+            // (step/16 - 1/2) from pixel space to clip space.
+            char edge_position[32];
+            snprintf(edge_position, sizeof(edge_position), "(%d.0/%u.0)",
+                static_cast<int>(step) - 8, 8 * (axis ? height : width));
+            const D3D_SHADER_MACRO macros[] = {
+                {"RIGHT_EDGE", edge_position}, {"SWAP_AXES", axis ? "1" : "0"},
+                {nullptr, nullptr},
+            };
+            ComPtr<ID3D11VertexShader> sweep_vs;
+            CHECK(compile_shader("vs", "vs_4_0", macros, vs_code.ReleaseAndGetAddressOf()));
+            CHECK(device->CreateVertexShader(vs_code->GetBufferPointer(),
+                vs_code->GetBufferSize(), nullptr, &sweep_vs));
+            for (UINT bit = 0; bit < 4; ++bit) {
+                ctx->ClearRenderTargetView(rtv.Get(), clear_blue);
+                draw(rtv.Get(), sweep_vs.Get(), red_ps.Get(), 1u << bit);
+                Sweep sweep = {axis, false};
+                char label[64];
+                snprintf(label, sizeof(label), "4x sample-%c bit=%u edge=%u/16",
+                    axis ? 'y' : 'x', bit, step);
+                if (!readback(device.Get(), ctx.Get(), source.Get(), resolved.Get(), staging.Get(),
+                        label, blue, 1, false, &sweep))
+                    return 1;
+                if (sweep.covered)
+                    observed[bit][axis] |= 1u << (step / 2);
+            }
+        }
+    }
+
+    for (UINT bit = 0; bit < 4; ++bit)
+        printf("4x bit %u sweep x=0x%02x y=0x%02x expected x=0x%02x y=0x%02x\n",
+            bit, observed[bit][0], observed[bit][1],
+            sweep_signature(sample_position[bit][0]), sweep_signature(sample_position[bit][1]));
+
+    UINT rows[] = {0, 1, 2, 3};
+    if (!matches_identity(observed, rows)) {
+        fputs("4x sample identity mismatch against the standard position order.\n", stderr);
+        return 1;
+    }
+    // Each capture row is a draw with a singleton mask under identical
+    // geometry. Selecting a different row replays a permuted mask input.
+    UINT rejected = 0;
+    while (std::next_permutation(rows, rows + 4)) {
+        if (matches_identity(observed, rows)) {
+            fprintf(stderr, "4x identity accepted permuted bits %u%u%u%u.\n",
+                rows[0], rows[1], rows[2], rows[3]);
+            return 1;
+        }
+        ++rejected;
+    }
+    printf("4x standard sample identity matched; rejected %u permuted mappings\n", rejected);
     return single_control() ? 0 : 1;
 }
 
