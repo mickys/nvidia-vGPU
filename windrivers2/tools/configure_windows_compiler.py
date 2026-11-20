@@ -50,8 +50,10 @@ def configure_standalone(mesa, vkd3d, dll):
     definition = frontend / 'vkd3d-shader.def'
     definition.write_text('LIBRARY libvkd3d-shader-1.dll\nEXPORTS\n' +
                           '\n'.join(names) + '\n')
-    subprocess.run(['x86_64-w64-mingw32-dlltool', '-d', definition, '-l',
-                    frontend / 'libvkd3d-shader.dll.a'], check=True)
+    # dlltool derives archive member and internal symbol names from -l.
+    subprocess.run(['x86_64-w64-mingw32-dlltool', '--deterministic-libraries',
+                    '-t', 'vkd3d', '-d', definition.name, '-l', 'libvkd3d-shader.dll.a'],
+                   cwd=frontend, check=True)
 
     revision = subprocess.check_output(['git', '-C', vkd3d, 'rev-parse', 'HEAD'],
                                        text=True).strip()
@@ -64,7 +66,9 @@ shared_library('osvgpu-shader-compiler',
                          include_directories({quote(root / 'include')}, {quote(vkd3d / 'include')})],
   dependencies : [idep_nak, idep_vtn, idep_nir, idep_compiler, idep_mesautil,
                   idep_nvidia_headers, osvgpu_vkd3d],
-  c_args : ['-DOSVGPU_COMPILER_BUILD=1'], name_prefix : '', link_language : 'cpp')
+  c_args : ['-DOSVGPU_COMPILER_BUILD=1'],
+  link_args : ['-Wl,--no-insert-timestamp,--disable-auto-image-base'],
+  name_prefix : '', link_language : 'cpp')
 """
     if not source.exists():
         with tempfile.TemporaryDirectory(dir=build_root) as temporary:
@@ -86,6 +90,24 @@ shared_library('osvgpu-shader-compiler',
     print(f'Mesa: {mesa_tag}\nvkd3d headers: {revision}', flush=True)
     return source
 
+# Keep debug and macro source names stable under relocation. Leave the
+# full Mesa driver configuration unchanged.
+c_args = ['-D_WIN32_WINNT=0x0A00', '-mno-ms-bitfields']
+rust_args = []
+if args.standalone:
+    maps = [(build_root, '/osvgpu-build'), (root, '/osvgpu-source'),
+            (args.standalone[2].resolve(), '/vkd3d-source')]
+    # Both compilers prefer the last matching prefix. Match directory
+    # boundaries so an output named 'out' cannot also rewrite 'outside'.
+    maps.sort(key=lambda pair: len(pair[0].parts))
+    c_args.extend(f'-ffile-prefix-map={actual}/={logical}/' for actual, logical in maps)
+    rust_args.extend(f'--remap-path-prefix={actual}={logical}' for actual, logical in maps)
+
+
+def machine_list(values):
+    return '[' + ', '.join(quote(value) for value in values) + ']'
+
+
 cross = config / 'windows.ini'
 cross.write_text("""[binaries]
 c = 'x86_64-w64-mingw32-gcc-posix'
@@ -105,9 +127,8 @@ endian = 'little'
 needs_exe_wrapper = true
 """ + 'pkg_config_libdir = ' + quote(pkg) + "\n" + """
 [built-in options]
-c_args = ['-D_WIN32_WINNT=0x0A00', '-mno-ms-bitfields']
-cpp_args = ['-D_WIN32_WINNT=0x0A00', '-mno-ms-bitfields']
-""")
+""" + 'c_args = ' + machine_list(c_args) + '\ncpp_args = ' + machine_list(c_args) +
+    '\nrust_args = ' + machine_list(rust_args) + '\n')
 native = config / 'native.ini'
 native.write_text('[binaries]\nrust = ' + quote(rustc) + '\n')
 build = build_root / 'mesa-nak-windows'
@@ -130,9 +151,7 @@ command = [str(meson), 'setup', str(build), str(source), '--cross-file', str(cro
     '-Dplatforms=[]', '-Dglx=disabled', '-Degl=disabled', '-Dgbm=disabled',
     '-Dopengl=false', '-Dgles1=disabled', '-Dgles2=disabled', '-Dllvm=disabled',
     '-Dbuild-tests=false', '-Dvideo-codecs=[]',
-    '-Dzlib=disabled', '-Dzstd=disabled',
-    "-Dc_args=['-D_WIN32_WINNT=0x0A00','-mno-ms-bitfields']",
-    "-Dcpp_args=['-D_WIN32_WINNT=0x0A00','-mno-ms-bitfields']"]
+    '-Dzlib=disabled', '-Dzstd=disabled']
 if (build / 'meson-private/coredata.dat').exists():
     command.insert(2, '--reconfigure')
 print(shlex.join(command), flush=True)
