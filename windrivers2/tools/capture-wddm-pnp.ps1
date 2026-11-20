@@ -1,15 +1,77 @@
 # Run in an elevated Windows PowerShell session. This script only reads guest state.
-[CmdletBinding()]
+# Package verification checks the named staged package. Check the active extension
+# and loaded modules separately after binding.
+[CmdletBinding(DefaultParameterSetName='Diagnostic')]
 param(
     [Parameter(Mandatory)]
     [ValidateNotNullOrEmpty()]
     [string]$InstanceId,
 
-    [DateTimeOffset]$StartUtc
+    [DateTimeOffset]$StartUtc,
+
+    # Use the OEM name from this operation or the recorded prior binding.
+    [Parameter(Mandatory, ParameterSetName='Package')]
+    [ValidatePattern('^oem[0-9]+\.inf\z')]
+    [string]$PublishedInf,
+
+    # Directory containing the INF and payload from independently verified media.
+    [Parameter(Mandatory, ParameterSetName='Package')]
+    [string]$VerifiedPackageDirectory,
+
+    [Parameter(Mandatory, ParameterSetName='Package')]
+    [ValidateSet('wddm', 'wgl')]
+    [string]$Package,
+
+    [Parameter(ParameterSetName='Package')]
+    [switch]$RequireBoundBase
 )
 
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
+
+function Confirm-StorePackage {
+    $infName = "osvgpu-$Package.inf"
+    $catName = "osvgpu-$Package.cat"
+    $class = if ($Package -eq 'wddm') { 'Display' } else { 'Extension' }
+    $rows = @(Get-WindowsDriver -Online | Where-Object Driver -eq $PublishedInf)
+    if ($rows.Count -ne 1 -or $rows[0].ClassName -ne $class) {
+        throw "Expected one $class Driver Store row for $PublishedInf"
+    }
+    $storeInf = $rows[0].OriginalFileName
+    $storeRoot = [IO.Path]::Combine($env:SystemRoot, 'System32', 'DriverStore', 'FileRepository')
+    $storeDirectory = Split-Path -Parent $storeInf
+    if ((Split-Path -Leaf $storeInf) -ne $infName -or
+        (Split-Path -Parent $storeDirectory) -ne $storeRoot -or
+        (Split-Path -Leaf $storeDirectory) -notmatch ('^' + [regex]::Escape($infName) + '_amd64_[0-9a-f]+\z')) {
+        throw "Unexpected repository INF for ${PublishedInf}: $storeInf"
+    }
+
+    $mediaInf = Join-Path $VerifiedPackageDirectory $infName
+    $inf = Get-Content -LiteralPath $mediaInf -Raw
+    if ($inf -notmatch "(?im)^CatalogFile\.NTamd64\s*=\s*$([regex]::Escape($catName))[ \t]*\r?$") {
+        throw "Missing expected catalog declaration in $mediaInf"
+    }
+    $sourceFiles = [regex]::Match($inf, '(?im)^\[SourceDisksFiles\][ \t]*\r?\n([^\[]*)')
+    $payload = @(foreach ($line in ($sourceFiles.Groups[1].Value -split '\r?\n')) {
+        $entry = ($line -split ';', 2)[0].Trim()
+        if (!$entry) { continue }
+        if ($entry -notmatch '^([a-z0-9_.-]+)\s*=\s*1$' -or $Matches[1] -in '.', '..') {
+            throw "Unsupported SourceDisksFiles entry in ${mediaInf}: $entry"
+        }
+        $Matches[1]
+    })
+    if (!$payload.Count -or $inf -match '(?im)^\[SourceDisksFiles\.') {
+        throw "Expected a single flat payload list in $mediaInf"
+    }
+    foreach ($name in (@($infName, $catName) + $payload)) {
+        $expected = (Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path $VerifiedPackageDirectory $name)).Hash
+        $actual = (Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path $storeDirectory $name)).Hash
+        "PackageFile=$name SHA256=$actual ExpectedSHA256=$expected"
+        if ($actual -ne $expected) { throw "Hash mismatch for $PublishedInf $name" }
+    }
+    "RepositoryInf=$storeInf"
+}
+
 $boot = (Get-CimInstance Win32_OperatingSystem).LastBootUpTime
 if ($null -eq $boot) { throw 'Windows did not return LastBootUpTime' }
 $boot = $boot.ToUniversalTime()
@@ -23,6 +85,7 @@ if ($start -gt $now) { throw 'Event query start is later than capture time' }
 "StartUtc=$($start.ToString('o'))"
 "CaptureUtc=$($now.ToString('o'))"
 $failed = $false
+$boundInf = $null
 
 & pnputil.exe /enum-devices /instanceid $InstanceId /drivers /services /properties
 "PnpUtilExit=$LASTEXITCODE"
@@ -35,6 +98,7 @@ foreach ($key in 'ProblemCode', 'ProblemStatus', 'DevNodeStatus', 'DriverInfPath
             'ProblemStatus=unavailable'
         } elseif ($key -eq 'DriverInfPath' -and $data -is [string] -and $data) {
             "DriverInfPath=$data"
+            $boundInf = $data
         } elseif ($key -ne 'DriverInfPath' -and ($data -is [int32] -or $data -is [uint32])) {
             '{0}=0x{1:X8}' -f $key, $data
         } else {
@@ -42,6 +106,18 @@ foreach ($key in 'ProblemCode', 'ProblemStatus', 'DevNodeStatus', 'DriverInfPath
         }
     } catch {
         "$key QueryError=$($_.FullyQualifiedErrorId) $($_.Exception.Message)"
+        $failed = $true
+    }
+}
+
+if ($PSCmdlet.ParameterSetName -eq 'Package') {
+    try {
+        if ($RequireBoundBase -and ($Package -ne 'wddm' -or $boundInf -ne $PublishedInf)) {
+            throw "Expected the device to bind the base $PublishedInf, found $boundInf"
+        }
+        Confirm-StorePackage
+    } catch {
+        "PackageQueryError=$($_.FullyQualifiedErrorId) $($_.Exception.Message)"
         $failed = $true
     }
 }
@@ -102,5 +178,8 @@ foreach ($channel in 'Microsoft-Windows-Kernel-PnP/Configuration', 'System') {
     } else {
         "Channel=$channel MatchingRecords=$matched ScannedRecords=$scanned"
     }
+}
+if (!$failed -and $PSCmdlet.ParameterSetName -eq 'Package') {
+    "PackageVerified=$PublishedInf Package=$Package BoundBaseChecked=$RequireBoundBase"
 }
 exit ([int]$failed)
