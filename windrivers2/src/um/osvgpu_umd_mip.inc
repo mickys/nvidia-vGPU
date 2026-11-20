@@ -4,12 +4,25 @@ struct osvgpu_copy_view {
     struct osvgpu_array_span array_span;
     UINT width,height,pitch,bytes,bpp,mip,base;
     BOOL tiled;
+    BOOL bc3; /* Width and height stay in texels. Pitch and bpp describe blocks. */
 };
 static BOOL osvgpu_copy_view_make(const osvgpu_umd_resource *r,UINT sub,
     struct osvgpu_copy_view *v)
 {
     memset(v,0,sizeof(*v));
     v->bytes=r->desc.allocation_bytes;v->mip=sub;
+    if (r->desc.flags & OSVGPU_UMD_RESOURCE_LINEAR_BC3) {
+        if (osvgpu_bc3_layout_from_resource(&r->desc, &v->layout) || sub >= v->layout.count)
+            return FALSE;
+        const struct osvgpu_mip_level *level = &v->layout.levels[sub];
+        v->bc3 = TRUE;
+        v->bpp = OSVGPU_BC3_BLOCK_BYTES;
+        v->width = level->width;
+        v->height = level->height;
+        v->pitch = level->row_bytes;
+        v->base = level->offset;
+        return TRUE;
+    }
     if(r->desc.flags & OSVGPU_UMD_RESOURCE_TILED_MIPS) {
         if (r->desc.flags & OSVGPU_UMD_RESOURCE_TILED_ARRAY) {
             if (osvgpu_array_layout_from_resource(&r->desc, &v->layout) ||

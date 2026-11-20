@@ -5488,6 +5488,7 @@ static NTSTATUS APIENTRY osvgpu_wddm_create_allocation(
            !owns_backing_pages &&
            osvgpu_depth_layout_matches(desc->format, desc->width, desc->height, desc->pitch,
                                        desc->allocation_bytes)) ||
+          (desc->format == OSVGPU_DXGI_FORMAT_BC3_UNORM && !owns_backing_pages) ||
           (desc->flags == OSVGPU_UMD_RESOURCE_BUFFER && desc->format == 0 &&
            desc->height == 1)) ||
         desc->allocation_bytes == 0 ||
@@ -5496,7 +5497,11 @@ static NTSTATUS APIENTRY osvgpu_wddm_create_allocation(
              desc->flags == OSVGPU_UMD_RESOURCE_DEPTH ?
              osvgpu_depth_sample_bytes(desc->format) : osvgpu_color_texel_bytes(desc->format)))
         return osvgpu_wddm_mode_result(1, STATUS_INVALID_PARAMETER);
-    if (desc->flags & OSVGPU_UMD_RESOURCE_TILED_ARRAY) {
+    if (desc->format == OSVGPU_DXGI_FORMAT_BC3_UNORM) {
+        struct osvgpu_mip_layout layout;
+        if (osvgpu_bc3_layout_from_resource(desc, &layout))
+            return osvgpu_wddm_mode_result(1, STATUS_INVALID_PARAMETER);
+    } else if (desc->flags & OSVGPU_UMD_RESOURCE_TILED_ARRAY) {
         struct osvgpu_mip_layout layout;
         if (owns_backing_pages ||
             osvgpu_array_layout_from_resource(desc, &layout))
@@ -5513,7 +5518,8 @@ static NTSTATUS APIENTRY osvgpu_wddm_create_allocation(
          desc->user_address > MAXULONGLONG - desc->allocation_bytes ||
          (desc->user_address & (PAGE_SIZE - 1u)) != 0))
         return osvgpu_wddm_mode_result(1, STATUS_INVALID_PARAMETER);
-    minimum_bytes = (ULONGLONG)desc->pitch * desc->height;
+    minimum_bytes = (ULONGLONG)desc->pitch *
+        (desc->format == OSVGPU_DXGI_FORMAT_BC3_UNORM ? osvgpu_bc3_blocks(desc->height) : desc->height);
     if (minimum_bytes > desc->allocation_bytes ||
         (desc->allocation_bytes & (PAGE_SIZE - 1u)) != 0)
         return osvgpu_wddm_mode_result(1, STATUS_INVALID_PARAMETER);
@@ -5815,12 +5821,24 @@ static NTSTATUS APIENTRY osvgpu_wddm_describe_allocation(
         return osvgpu_wddm_mode_result(10, STATUS_INVALID_PARAMETER);
     args->Width = allocation->desc.width;
     args->Height = allocation->desc.height;
-    args->Format = allocation->desc.flags == OSVGPU_UMD_RESOURCE_BUFFER ?
-        D3DDDIFMT_VERTEXDATA : allocation->desc.format ==
-        OSVGPU_DXGI_FORMAT_RGB10A2_UNORM ? D3DDDIFMT_A2B10G10R10 :
-        allocation->desc.format ==
-        OSVGPU_ESCAPE_FORMAT_R8G8B8A8_UNORM ?
-            D3DDDIFMT_A8B8G8R8 : D3DDDIFMT_A8R8G8B8;
+    if (allocation->desc.flags == OSVGPU_UMD_RESOURCE_BUFFER) {
+        args->Format = D3DDDIFMT_VERTEXDATA;
+    } else {
+        switch (allocation->desc.format) {
+        case OSVGPU_DXGI_FORMAT_BC3_UNORM:
+            args->Format = D3DDDIFMT_DXT5;
+            break;
+        case OSVGPU_DXGI_FORMAT_RGB10A2_UNORM:
+            args->Format = D3DDDIFMT_A2B10G10R10;
+            break;
+        case OSVGPU_ESCAPE_FORMAT_R8G8B8A8_UNORM:
+            args->Format = D3DDDIFMT_A8B8G8R8;
+            break;
+        default:
+            args->Format = D3DDDIFMT_A8R8G8B8;
+            break;
+        }
+    }
     args->MultisampleMethod.NumSamples =
         allocation->desc.flags == OSVGPU_UMD_RESOURCE_RGBA8_4X ? 4 : 1;
     /* Both layouts use quality index zero. */

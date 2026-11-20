@@ -146,7 +146,6 @@ BOOL WINAPI DllMain(HINSTANCE module, DWORD reason, LPVOID reserved)
 #define OSVGPU_UMD_VIEW_HANDLE_MAGIC     0x55475654u
 #define OSVGPU_UMD_DEVICE_HANDLE_MAGIC   0x55475644u
 #define OSVGPU_UMD_MAX_RESOURCE_BYTES OSVGPU_RESOURCE_MAX_BYTES
-#define OSVGPU_UMD_ROW_ALIGNMENT         256u
 
 typedef struct osvgpu_umd_adapter {
     D3D10DDI_HRTADAPTER runtime_adapter;
@@ -1928,6 +1927,38 @@ static BOOL osvgpu_linear_mip_layout(UINT width, UINT height, UINT count,
     return bytes <= OSVGPU_UMD_MAX_RESOURCE_BYTES / slices;
 }
 
+/* Storage-only BC3 uses the private linear allocation and CPU data paths. */
+static BOOL osvgpu_validate_bc3_resource(const D3D10DDIARG_CREATERESOURCE *args)
+{
+    const UINT access = D3D10_DDI_CPU_ACCESS_READ | D3D10_DDI_CPU_ACCESS_WRITE;
+    struct osvgpu_mip_layout layout;
+    if (args->ResourceDimension != D3D10DDIRESOURCE_TEXTURE2D ||
+        !args->pMipInfoList || args->ArraySize != 1 ||
+        args->SampleDesc.Count != 1 || args->SampleDesc.Quality ||
+        args->BindFlags || args->MiscFlags || args->pPrimaryDesc ||
+        (args->Usage == D3D10_DDI_USAGE_STAGING ?
+            (!args->MapFlags || (args->MapFlags & ~access)) :
+            (args->Usage != D3D10_DDI_USAGE_DEFAULT || args->MapFlags)) ||
+        osvgpu_bc3_layout_make(args->pMipInfoList[0].TexelWidth,
+            args->pMipInfoList[0].TexelHeight, args->MipLevels, &layout))
+        return FALSE;
+
+    for (UINT mip = 0; mip < layout.count; ++mip) {
+        const struct osvgpu_mip_level *level = &layout.levels[mip];
+        const D3D10DDI_MIPINFO *info = &args->pMipInfoList[mip];
+        if (info->TexelWidth != level->width || info->TexelHeight != level->height ||
+            info->TexelDepth != 1)
+            return FALSE;
+        if (args->pInitialDataUP) {
+            const D3D10_DDIARG_SUBRESOURCE_UP *initial = &args->pInitialDataUP[mip];
+            if (!initial->pSysMem ||
+                !osvgpu_bc3_upload_pitch_valid(level->width, level->height, initial->SysMemPitch))
+                return FALSE;
+        }
+    }
+    return TRUE;
+}
+
 static SIZE_T APIENTRY osvgpu_calc_private_resource_size(
     D3D10DDI_HDEVICE device_handle,
     CONST D3D10DDIARG_CREATERESOURCE *args)
@@ -2030,6 +2061,8 @@ static SIZE_T APIENTRY osvgpu_calc_private_resource_size(
             return (SIZE_T)-1;
         return sizeof(osvgpu_umd_resource);
     }
+    if (args->Format == DXGI_FORMAT_BC3_UNORM)
+        return osvgpu_validate_bc3_resource(args) ? sizeof(osvgpu_umd_resource) : (SIZE_T)-1;
     const UINT storage_format = osvgpu_rgba8_storage_format(args->Format);
     const UINT texel_bytes = osvgpu_color_texel_bytes(storage_format);
     if (!texel_bytes) {
@@ -2267,7 +2300,17 @@ static void APIENTRY osvgpu_create_resource(
         !(args->BindFlags & ~(D3D10_DDI_BIND_RENDER_TARGET | D3D10_DDI_BIND_SHADER_RESOURCE)) &&
         !args->pPrimaryDesc &&
         !(args->MiscFlags & ~D3D10_DDI_RESOURCE_AUTO_GEN_MIP_MAP);
-    if (args->SampleDesc.Count == 4) {
+    const BOOL bc3 = args->Format == DXGI_FORMAT_BC3_UNORM;
+    if (bc3) {
+        if (osvgpu_bc3_layout_make(resource->desc.width, resource->desc.height,
+                args->MipLevels, &mip_layout)) { status = E_INVALIDARG; goto failed; }
+        resource->desc.flags = OSVGPU_UMD_RESOURCE_LINEAR_BC3 |
+            (args->MipLevels << OSVGPU_UMD_RESOURCE_MIP_SHIFT);
+        resource->linear_mip_count = mip_layout.count;
+        resource->linear_array_size = 1;
+        pitch = mip_layout.levels[0].row_bytes;
+        allocation_bytes = osvgpu_bc3_allocation_bytes(&mip_layout);
+    } else if (args->SampleDesc.Count == 4) {
         if (osvgpu_rgba8_4x_layout_make(resource->desc.width, resource->desc.height,
                 &mip_layout)) { status=E_INVALIDARG; goto failed; }
         resource->desc.flags = OSVGPU_UMD_RESOURCE_RGBA8_4X;
@@ -2344,7 +2387,16 @@ static void APIENTRY osvgpu_create_resource(
 #endif
         goto failed;
     }
-    if (resource->linear_mip_count && args->pInitialDataUP) {
+    if (bc3 && args->pInitialDataUP) {
+        for (UINT mip = 0; mip < mip_layout.count; ++mip) {
+            const struct osvgpu_mip_level *level = &mip_layout.levels[mip];
+            const D3D10_DDIARG_SUBRESOURCE_UP *initial = &args->pInitialDataUP[mip];
+            const UINT copy_bytes = osvgpu_bc3_blocks(level->width) * OSVGPU_BC3_BLOCK_BYTES;
+            for (UINT row = 0; row < osvgpu_bc3_blocks(level->height); ++row)
+                memcpy((BYTE *)resource->pixels + level->offset + (SIZE_T)row * level->row_bytes,
+                    (const BYTE *)initial->pSysMem + (SIZE_T)row * initial->SysMemPitch, copy_bytes);
+        }
+    } else if (resource->linear_mip_count && args->pInitialDataUP) {
         for (UINT sub = 0; sub < osvgpu_linear_subresource_count(resource); ++sub) {
             const struct osvgpu_mip_level *level = &mip_layout.levels[sub % mip_layout.count];
             const SIZE_T base = (sub / mip_layout.count) * mip_layout.bytes + level->offset;
@@ -2856,6 +2908,16 @@ static void APIENTRY osvgpu_update_buffer(D3D10DDI_HDEVICE device_handle,
     if (left > right || right > view.width || top > bottom || bottom > view.height)
         goto failed;
     if (left == right || top == bottom) { device->last_error = S_OK; return; }
+    if (view.bc3) {
+        if (!osvgpu_bc3_axis_valid(left, right - left, view.width) ||
+            !osvgpu_bc3_axis_valid(top, bottom - top, view.height) ||
+            !osvgpu_bc3_upload_pitch_valid(right - left, bottom - top, row_pitch))
+            goto failed;
+        left /= OSVGPU_BC3_BLOCK_EXTENT;
+        top /= OSVGPU_BC3_BLOCK_EXTENT;
+        right = osvgpu_bc3_blocks(right);
+        bottom = osvgpu_bc3_blocks(bottom);
+    }
     copy_bytes = (right - left) * view.bpp;
     source_pitch = view.bpp == 1 ? copy_bytes : row_pitch;
     if (source_pitch < copy_bytes) goto failed;
@@ -3010,7 +3072,7 @@ mapped_level:
     if (resource->linear_mip_count) {
         mapped->pData = (BYTE *)lock.pData + view.base;
         mapped->RowPitch = view.pitch;
-        mapped->DepthPitch = view.pitch * view.height;
+        mapped->DepthPitch = view.pitch * (view.bc3 ? osvgpu_bc3_blocks(view.height) : view.height);
     } else {
         mapped->pData = lock.pData;
         mapped->RowPitch = resource->desc.pitch;

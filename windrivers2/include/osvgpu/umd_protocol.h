@@ -17,6 +17,7 @@
 #define OSVGPU_UMD_RESOURCE_TILED_ARRAY_VERSION 3u
 /* D3D10 texture dimension bound; the independent allocation byte cap applies. */
 #define OSVGPU_UMD_MAX_TEXTURE_DIMENSION 8192u
+#define OSVGPU_UMD_ROW_ALIGNMENT 256u
 /* Byte-addressed backing; width/pitch are bytes, height is one, format UNKNOWN. */
 #define OSVGPU_UMD_RESOURCE_BUFFER 1u
 /* Tiled color, with mip count encoded in bits8..11. Existing linear
@@ -38,6 +39,9 @@
 /* Version 3 is private RGBA8 one-GOB backing. Bits 16..21 store the
  * layer count and the mip field keeps its version 1 meaning. */
 #define OSVGPU_UMD_RESOURCE_TILED_ARRAY 16u
+/* Private linear BC3 backing. The mip field counts one 2D mip chain. */
+#define OSVGPU_UMD_RESOURCE_LINEAR_BC3 32u
+#define OSVGPU_DXGI_FORMAT_BC3_UNORM 77u
 #define OSVGPU_UMD_RESOURCE_LAYER_SHIFT 16u
 #define OSVGPU_UMD_RESOURCE_LAYER_MASK 0x003f0000u
 #define OSVGPU_UMD_MAX_ARRAY_SUBRESOURCES 32u

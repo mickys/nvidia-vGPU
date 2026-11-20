@@ -16,6 +16,76 @@ struct osvgpu_mip_layout {
     struct osvgpu_mip_level levels[OSVGPU_MAX_MIP_LEVELS];
 };
 
+#define OSVGPU_BC3_BLOCK_EXTENT 4u
+#define OSVGPU_BC3_BLOCK_BYTES 16u
+
+static inline uint32_t osvgpu_bc3_blocks(uint32_t texels)
+{
+    return texels / OSVGPU_BC3_BLOCK_EXTENT + (texels % OSVGPU_BC3_BLOCK_EXTENT != 0);
+}
+
+/* DDS stores complete 4x4 blocks, including at logical mip edges. The
+ * private allocation pads each block row to the driver's 256-byte pitch. */
+static inline int osvgpu_bc3_layout_make(uint32_t width, uint32_t height,
+    uint32_t count, struct osvgpu_mip_layout *out)
+{
+    struct osvgpu_mip_layout layout = {0};
+    if (!out || !width || !height || width > OSVGPU_UMD_MAX_TEXTURE_DIMENSION ||
+        height > OSVGPU_UMD_MAX_TEXTURE_DIMENSION || !count || count > OSVGPU_MAX_MIP_LEVELS)
+        return -1;
+    for (uint32_t mip = 0; mip < count; ++mip) {
+        const uint32_t row_bytes = osvgpu_bc3_blocks(width) * OSVGPU_BC3_BLOCK_BYTES;
+        const uint32_t pitch = (row_bytes + OSVGPU_UMD_ROW_ALIGNMENT - 1u) &
+            ~(OSVGPU_UMD_ROW_ALIGNMENT - 1u);
+        const uint32_t bytes = pitch * osvgpu_bc3_blocks(height);
+        if (bytes > OSVGPU_RESOURCE_MAX_BYTES - layout.bytes)
+            return -1;
+        layout.levels[mip] = (struct osvgpu_mip_level){width, height, pitch, layout.bytes, bytes};
+        layout.bytes += bytes;
+        if (width == 1 && height == 1 && mip + 1 < count)
+            return -1;
+        width = width > 1 ? width >> 1 : 1;
+        height = height > 1 ? height >> 1 : 1;
+    }
+    layout.count = count;
+    *out = layout;
+    return 0;
+}
+
+static inline uint32_t osvgpu_bc3_allocation_bytes(const struct osvgpu_mip_layout *layout)
+{
+    return (layout->bytes + 4095u) & ~4095u;
+}
+
+static inline int osvgpu_bc3_layout_from_resource(const osvgpu_umd_resource_desc *desc,
+    struct osvgpu_mip_layout *out)
+{
+    if (desc->version != OSVGPU_UMD_RESOURCE_VERSION || desc->shared_format ||
+        desc->format != OSVGPU_DXGI_FORMAT_BC3_UNORM ||
+        (desc->flags & ~OSVGPU_UMD_RESOURCE_MIP_MASK) != OSVGPU_UMD_RESOURCE_LINEAR_BC3 ||
+        osvgpu_bc3_layout_make(desc->width, desc->height, osvgpu_umd_mip_count(desc->flags), out) ||
+        desc->pitch != out->levels[0].row_bytes ||
+        desc->allocation_bytes != osvgpu_bc3_allocation_bytes(out))
+        return -1;
+    return 0;
+}
+
+/* Origins must start on blocks. An incomplete final block can only be
+ * addressed at the logical edge of the mip. */
+static inline int osvgpu_bc3_axis_valid(uint32_t origin, uint32_t length, uint32_t extent)
+{
+    return origin <= extent && length <= extent - origin &&
+        origin % OSVGPU_BC3_BLOCK_EXTENT == 0 &&
+        (length % OSVGPU_BC3_BLOCK_EXTENT == 0 || length == extent - origin);
+}
+
+static inline int osvgpu_bc3_upload_pitch_valid(uint32_t width, uint32_t height, uint32_t pitch)
+{
+    const uint64_t row_bytes = (uint64_t)osvgpu_bc3_blocks(width) * OSVGPU_BC3_BLOCK_BYTES;
+    return width && height && pitch >= row_bytes &&
+        (uint64_t)(osvgpu_bc3_blocks(height) - 1u) * pitch + row_bytes <= SIZE_MAX;
+}
+
 /* Ada uncompressed color, one 64x8-byte GOB per block. Each mip
  * occupies whole GOBs; no array layers, compression or multisampling.
  * See NVIDIA clc997tex.h and Mesa NIL image.rs/tiling.rs. Choosing a
