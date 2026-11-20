@@ -1,0 +1,16 @@
+Windows Registry Editor Version 5.00
+
+[HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Control\WMI\Autologger\G04Round20Boot]
+"Guid"="{598b74c3-53d8-4a07-9dad-bd5ae612babe}"
+"Start"=dword:00000001
+"MaxFileSize"=dword:00000080
+
+[HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Control\WMI\Autologger\G04Round20Boot\{802ec45a-1e99-4b83-9920-87c98277ba9d}]
+"Enabled"=dword:00000001
+"EnableLevel"=dword:00000005
+"MatchAnyKeyword"=hex(b):41,0c,00,00,00,00,00,00
+
+[HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Control\WMI\Autologger\G04Round20Boot\{9c205a39-1250-487d-abd7-e831c6290539}]
+"Enabled"=dword:00000001
+"EnableLevel"=dword:00000005
+"MatchAnyKeyword"=hex(b):20,b0,01,00,00,00,00,00
