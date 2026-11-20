@@ -51,7 +51,7 @@ def parse_observer(path):
     bursts = {}
     placement = None
     for line in path.read_text().splitlines():
-        if line.startswith("Phase=1 HWND="):
+        if re.match(r"Phase=1\s+(?:HWND|placement)\b", line):
             match = PLACEMENT.fullmatch(line)
             if not match or placement is not None:
                 raise ValueError(f"{path}: malformed or duplicate phase-1 placement record")
@@ -72,6 +72,8 @@ def parse_observer(path):
             value = int(match[3], 16) if match[4] == "1" else None
         elif match := re.fullmatch(r"owned=(\d+)/(\d+) matched=\d+/\d+", record):
             key, value = "ownership_total", (int(match[1]), int(match[2]))
+        elif re.match(r"\s*(?:client|point)\b", record):
+            raise ValueError(f"{path}: malformed phase-1 sample in burst {attempt}")
         else:
             continue
         if isinstance(key, tuple) and key[1:] not in POINTS:
@@ -87,6 +89,7 @@ def validate_coordinates(path, bursts, placement):
         print("phase1_screen_coordinates=unchecked (no phase-1 client origin recorded)")
         return
     origin_x, origin_y, width, height = placement
+    checked = 0
     for attempt, burst in sorted(bursts.items()):
         for x, y in sorted(POINTS):
             sample = burst.get(("owned", x, y))
@@ -99,6 +102,8 @@ def validate_coordinates(path, bursts, placement):
             if (screen_x, screen_y) != expected:
                 raise ValueError(f"{path}: burst {attempt} client point {(x, y)}: "
                                  f"screen {(screen_x, screen_y)}, expected {expected}")
+            checked += 1
+    print(f"phase1_coordinate_pairs={checked}/{len(bursts) * len(POINTS)}")
     print(f"phase1_screen_coordinates=checked client_origin=({origin_x},{origin_y})")
 
 
