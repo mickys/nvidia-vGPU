@@ -36,6 +36,8 @@ static volatile LONG osvgpu_wddm_destroy_allocation_call_count;
 static LONG osvgpu_wddm_mpo3_calls, osvgpu_wddm_mpo3_disables;
 static unsigned acquired, released, unlocked, mdl_frees, allocation_frees, resource_frees;
 static osvgpu_wddm_allocation *retiring;
+static unsigned owned_unmaps, owned_page_frees, owned_mdl_frees;
+static unsigned freed_backings;
 static volatile LONG osvgpu_wddm_allocation_callback_sequence;
 static volatile LONG osvgpu_wddm_present_call_count;
 static volatile LONG osvgpu_wddm_source_address_count;
@@ -69,9 +71,12 @@ static NTSTATUS osvgpu_wddm_setup_twod(osvgpu_wddm_adapter *adapter)
     return (NTSTATUS)setup_status;
 }
 
-static MDL mdls[18];
+static MDL mdls[24];
 static unsigned mdl_count;
 static UCHAR owned_storage[110 * PAGE_SIZE];
+static UCHAR rebind_storage[5][469 * PAGE_SIZE];
+static unsigned rebind_backings;
+static BOOLEAN testing_rebind;
 static DECLSPEC_ALIGN(PAGE_SIZE) UCHAR external_storage[110 * PAGE_SIZE];
 
 static PMDL new_mdl(PVOID address, ULONG bytes)
@@ -85,8 +90,12 @@ static PMDL new_mdl(PVOID address, ULONG bytes)
 
 static PMDL allocate_owned(ULONG bytes)
 {
-    CHECK(bytes <= sizeof(owned_storage));
     ++owned_calls;
+    if (testing_rebind) {
+        CHECK(rebind_backings < RTL_NUMBER_OF(rebind_storage) && bytes <= sizeof(rebind_storage[0]));
+        return new_mdl(rebind_storage[rebind_backings++], bytes);
+    }
+    CHECK(bytes <= sizeof(owned_storage));
     return new_mdl(owned_storage, bytes);
 }
 
@@ -97,7 +106,7 @@ static PMDL allocate_external(PVOID address, ULONG bytes)
     return new_mdl(address, bytes);
 }
 
-static ULONGLONG pool[20][128];
+static ULONGLONG pool[26][128];
 static unsigned pool_count;
 
 static PVOID allocate_pool(SIZE_T bytes)
@@ -121,12 +130,15 @@ static PVOID allocate_pool(SIZE_T bytes)
 #define ExAcquireFastMutex(mutex) ((void)(mutex))
 #define ExReleaseFastMutex(mutex) ((void)(mutex))
 #define MmIsAddressValid(address) ((address) != NULL)
-#define MmUnmapLockedPages(...) CHECK(FALSE)
-#define MmFreePagesFromMdl(...) CHECK(FALSE)
+static void unmap_owned(PVOID address, PMDL mdl);
+static void free_owned_pages(PMDL mdl);
+static void free_owned_mdl(PMDL mdl);
+#define MmUnmapLockedPages(address, mdl) unmap_owned(address, mdl)
+#define MmFreePagesFromMdl(mdl) free_owned_pages(mdl)
 #define MmUnlockPages(mdl) do { CHECK((mdl)->MappedSystemVa == external_storage); ++unlocked; } while (0)
 #define IoFreeMdl(mdl) do { CHECK((mdl)->MappedSystemVa == external_storage); ++mdl_frees; } while (0)
 #undef ExFreePool
-#define ExFreePool(...) CHECK(FALSE)
+#define ExFreePool(mdl) free_owned_mdl(mdl)
 #define ExFreePoolWithTag(pointer, tag) do { \
     CHECK(pointer); \
     if ((tag) == OSVGPU_WDDM_ALLOCATION_TAG) ++allocation_frees; \
@@ -134,6 +146,30 @@ static PVOID allocate_pool(SIZE_T bytes)
 } while (0)
 
 #include "present_callbacks.inc"
+
+static void unmap_owned(PVOID address, PMDL mdl)
+{
+    CHECK(retiring && retiring->owns_backing_pages && !retiring->gpu_virtual_address);
+    CHECK(retiring->backing_mdl == mdl && mdl->MappedSystemVa == address);
+    CHECK(owned_unmaps == owned_page_frees && owned_page_frees == owned_mdl_frees);
+    ++owned_unmaps;
+}
+
+static void free_owned_pages(PMDL mdl)
+{
+    CHECK(retiring && retiring->backing_mdl == mdl && retiring->owns_backing_pages);
+    CHECK(owned_unmaps == owned_page_frees + 1 && owned_page_frees == owned_mdl_frees);
+    CHECK(mdl->ByteCount == retiring->desc.allocation_bytes);
+    RtlFillMemory(mdl->MappedSystemVa, mdl->ByteCount, 0xdd);
+    ++owned_page_frees;
+}
+
+static void free_owned_mdl(PMDL mdl)
+{
+    CHECK(retiring && retiring->backing_mdl == mdl && retiring->owns_backing_pages);
+    CHECK(owned_unmaps == owned_page_frees && owned_page_frees == owned_mdl_frees + 1);
+    ++owned_mdl_frees;
+}
 
 static NTSTATUS osvgpu_wddm_allocate_gpu_backing(osvgpu_wddm_adapter *adapter,
     osvgpu_wddm_allocation *allocation)
@@ -148,6 +184,7 @@ static NTSTATUS osvgpu_wddm_free_gpu_backing(osvgpu_wddm_adapter *adapter,
 {
     CHECK(adapter && allocation == retiring && allocation->gpu_virtual_address);
     allocation->gpu_virtual_address = 0;
+    ++freed_backings;
     return STATUS_SUCCESS;
 }
 
@@ -626,6 +663,108 @@ static void check_shared_lifetime(int producer_first)
         producer_first ? "producer" : "consumer");
 }
 
+static void check_primary_rebind(osvgpu_wddm_device *device,
+    const ULONG *widths, unsigned count, ULONG height)
+{
+    osvgpu_wddm_adapter *adapter = device->adapter;
+    static ULONG pixels[600][804];
+    const unsigned initial_frees = freed_backings;
+    const unsigned initial_owned_frees = owned_page_frees;
+    const unsigned initial_objects = allocation_frees;
+    const unsigned initial_unlocked = unlocked, initial_mdl_frees = mdl_frees;
+    osvgpu_wddm_allocation *previous = NULL;
+    ULONG *previous_pixels = NULL;
+    ULONGLONG previous_id = 0;
+    DXGKARG_SETVIDPNSOURCEADDRESS address = {
+        .PrimarySegment = OSVGPU_APERTURE_SEGMENT_ID,
+        .Flags.ModeChange = 1,
+    };
+    testing_rebind = TRUE;
+    CHECK(count > 0);
+    for (unsigned i = 0; i < count; ++i) {
+        const ULONG width = widths[i];
+        D3DKMDT_SHAREDPRIMARYSURFACEDATA surface = {width, height, D3DDDIFMT_A8R8G8B8};
+        osvgpu_wddm_primary_desc desc = {0};
+        DXGKARG_GETSTANDARDALLOCATIONDRIVERDATA standard = {
+            .StandardAllocationType = D3DKMDT_STANDARDALLOCATION_SHAREDPRIMARYSURFACE,
+            .pCreateSharedPrimarySurfaceData = &surface,
+            .pAllocationPrivateDriverData = &desc,
+        };
+        CHECK(osvgpu_wddm_get_standard_allocation_driver_data(adapter, &standard) == STATUS_SUCCESS);
+        osvgpu_wddm_allocation *current = create_and_open(device, &desc, sizeof(desc), width * 4, TRUE);
+        ULONG *backing = current->backing_system_address;
+        CHECK(backing != previous_pixels && current != previous &&
+            current->gpu_virtual_address != previous_id);
+        osvgpu_wddm_primary_desc retained = desc;
+        DXGK_OPENALLOCATIONINFO alias = {.hAllocation = published, .pPrivateDriverData = &desc,
+            .PrivateDriverDataSize = sizeof(desc)};
+        DXGKARG_OPENALLOCATION open = {.NumAllocations = 1, .pOpenAllocation = &alias};
+        osvgpu_wddm_device consumer = {.magic = OSVGPU_WDDM_DEVICE_MAGIC, .adapter = adapter};
+        CHECK(osvgpu_wddm_open_allocation(&consumer, &open) == STATUS_SUCCESS);
+        CHECK(alias.hDeviceSpecificAllocation == current && !memcmp(&retained, &desc, sizeof(desc)));
+        HANDLE alias_handle = alias.hDeviceSpecificAllocation;
+        DXGKARG_CLOSEALLOCATION close = {.NumAllocations = 1, .pOpenHandleList = &alias_handle};
+        CHECK(osvgpu_wddm_close_allocation(&consumer, &close) == STATUS_SUCCESS);
+        const unsigned previously_retired = i ? i - 1 : 0;
+        CHECK(freed_backings == initial_frees + previously_retired);
+        alias.hDeviceSpecificAllocation = NULL;
+        CHECK(osvgpu_wddm_open_allocation(&consumer, &open) == STATUS_SUCCESS);
+        CHECK(alias.hDeviceSpecificAllocation == current && !memcmp(&retained, &desc, sizeof(desc)));
+        CHECK(osvgpu_wddm_close_allocation(&consumer, &close) == STATUS_SUCCESS);
+        CHECK(freed_backings == initial_frees + previously_retired && current->backing_mdl &&
+            current->backing_system_address == backing && current->gpu_virtual_address == desc.gpu_virtual_address);
+
+        address.hAllocation = current;
+        address.PrimaryAddress.QuadPart = (i + 1) * PAGE_SIZE;
+        CHECK(osvgpu_wddm_set_vidpn_source_address(adapter, &address) == STATUS_SUCCESS);
+        CHECK(adapter->display_primary_allocation == current &&
+            adapter->display_primary_address == (i + 1) * PAGE_SIZE);
+        RtlFillMemory(backing, desc.allocation_bytes, 0xa5);
+        for (ULONG y = 0; y < height; ++y)
+            for (ULONG x = 0; x < RTL_NUMBER_OF(pixels[0]); ++x)
+                pixels[y][x] = ((i + 1) << 24) | (y << 12) | x;
+        osvgpu_wddm_system_display_write(adapter, pixels, widths[0], height, sizeof(pixels[0]), 0, 0);
+        for (ULONG y = 0; y < height; ++y)
+            for (ULONG x = 0; x < width; ++x)
+                CHECK(backing[y * width + x] == pixels[y][x]);
+        for (ULONG x = width * height; x < desc.allocation_bytes / 4; ++x)
+            CHECK(backing[x] == 0xa5a5a5a5);
+
+        if (previous) {
+            for (ULONG y = 0; y < height; ++y)
+                for (ULONG x = 0; x < widths[i - 1]; ++x)
+                    CHECK(previous_pixels[y * widths[i - 1] + x] == ((i << 24) | (y << 12) | x));
+            HANDLE handle = previous;
+            DXGKARG_DESTROYALLOCATION destroy = {.NumAllocations = 1, .pAllocationList = &handle};
+            retiring = previous;
+            CHECK(osvgpu_wddm_destroy_allocation(adapter, &destroy) == STATUS_SUCCESS);
+            CHECK(adapter->display_primary_allocation == current &&
+                freed_backings == initial_frees + i && owned_page_frees == initial_owned_frees + i &&
+                allocation_frees == initial_objects + i);
+            CHECK(!previous->magic && !previous->backing_mdl && !previous->backing_system_address);
+            CHECK(previous_pixels[0] == 0xdddddddd);
+        }
+        previous = current;
+        previous_pixels = backing;
+        previous_id = current->gpu_virtual_address;
+    }
+    HANDLE handle = previous;
+    DXGKARG_DESTROYALLOCATION destroy = {.NumAllocations = 1, .pAllocationList = &handle};
+    retiring = previous;
+    CHECK(osvgpu_wddm_destroy_allocation(adapter, &destroy) == STATUS_SUCCESS);
+    CHECK(adapter->display_primary_allocation == NULL &&
+        freed_backings == initial_frees + count && owned_page_frees == initial_owned_frees + count &&
+        allocation_frees == initial_objects + count);
+    osvgpu_wddm_system_display_write(adapter, pixels, widths[0], height, sizeof(pixels[0]), 0, 0);
+    CHECK(previous_pixels[0] == 0xdddddddd);
+    CHECK(unlocked == initial_unlocked && mdl_frees == initial_mdl_frees);
+    CHECK(!previous->magic && !previous->backing_mdl && !previous->backing_system_address);
+    CHECK(owned_unmaps == owned_page_frees && owned_page_frees == owned_mdl_frees);
+    testing_rebind = FALSE;
+    printf("Standard primary %lux%lu, %u bindings: pixels, alias reopen and owned retirement pass\n",
+        widths[0], height, count);
+}
+
 void mainCRTStartup(void)
 {
     ULONG message[8] = {0}, send[4] = {0};
@@ -720,7 +859,13 @@ void mainCRTStartup(void)
     check_shared_primary(&context, 184);
     check_shared_primary(&context, 192);
     check_system_display_offset();
+    const ULONG resize_widths[] = {192, 184, 192};
+    const ULONG fixed_widths[] = {800, 800};
+    check_primary_rebind(&device, resize_widths, RTL_NUMBER_OF(resize_widths), 192);
+    check_primary_rebind(&device, fixed_widths, RTL_NUMBER_OF(fixed_widths), 600);
+    const unsigned initial_owned_frees = owned_page_frees;
     check_shared_lifetime(1);
     check_shared_lifetime(0);
+    CHECK(owned_page_frees == initial_owned_frees && owned_mdl_frees == initial_owned_frees);
     ExitProcess(0);
 }

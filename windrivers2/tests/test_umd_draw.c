@@ -1636,6 +1636,115 @@ static void test_shared_view_layout(void)
     }
 }
 
+enum { REBIND_HEIGHT = 192, REBIND_STRIDE = 196 };
+
+struct primary_rebind_fixture {
+    UINT generation, retired;
+    D3DKMT_HANDLE locked;
+    BYTE *source;
+    ULONG output[REBIND_HEIGHT][REBIND_STRIDE];
+};
+
+static HRESULT APIENTRY lock_primary_rebind(HANDLE handle, D3DDDICB_LOCK *lock)
+{
+    struct primary_rebind_fixture *fixture = handle;
+    assert(!fixture->locked && lock->Flags.LockEntire);
+    if (lock->hAllocation == 99) {
+        assert(lock->Flags.WriteOnly);
+        lock->pData = fixture->output;
+    } else {
+        assert(lock->hAllocation == fixture->generation + 40 && lock->Flags.ReadOnly);
+        assert(fixture->generation > fixture->retired);
+        lock->pData = fixture->source;
+    }
+    fixture->locked = lock->hAllocation;
+    return S_OK;
+}
+
+static HRESULT APIENTRY unlock_primary_rebind(HANDLE handle, const D3DDDICB_UNLOCK *unlock)
+{
+    struct primary_rebind_fixture *fixture = handle;
+    assert(unlock->NumAllocations == 1 && *unlock->phAllocations == fixture->locked);
+    fixture->locked = 0;
+    return S_OK;
+}
+
+static HRESULT APIENTRY deallocate_primary_rebind(HANDLE handle, const D3DDDICB_DEALLOCATE *args)
+{
+    struct primary_rebind_fixture *fixture = handle;
+    assert(!fixture->locked && fixture->retired + 1 == fixture->generation);
+    assert(args->hResource == (HANDLE)(ULONG_PTR)(fixture->generation + 80));
+    assert(args->NumAllocations == 0);
+    ++fixture->retired;
+    return S_OK;
+}
+
+static void test_primary_resize_reopen(void)
+{
+    static struct primary_rebind_fixture fixture;
+    static ULONG backing[3][192 * REBIND_HEIGHT];
+    const D3DDDI_DEVICECALLBACKS callbacks = {.pfnLockCb = lock_primary_rebind,
+        .pfnUnlockCb = unlock_primary_rebind, .pfnDeallocateCb = deallocate_primary_rebind};
+    osvgpu_umd_device device = {.magic = OSVGPU_UMD_DEVICE_HANDLE_MAGIC,
+        .callbacks = &callbacks, .runtime_device.handle = &fixture};
+    D3D10DDI_HDEVICE handle = {&device};
+    osvgpu_umd_resource source, destination;
+    const UINT widths[] = {192, 184, 192};
+    for (UINT i = 0; i < ARRAYSIZE(widths); ++i) {
+        const UINT width = widths[i];
+        fixture.generation = i + 1;
+        fixture.source = (BYTE *)backing[i];
+        for (UINT y = 0; y < REBIND_HEIGHT; ++y)
+            for (UINT x = 0; x < width; ++x)
+                backing[i][y * width + x] = ((i + 1) << 24) | (y << 12) | x;
+
+        /* Standard-data fields verified by the KMD fixture. Runtime handles
+         * and the lock mapping are supplied by this fixture. */
+        const osvgpu_umd_standard_desc desc = {.magic = OSVGPU_WDDM_PRIMARY_MAGIC,
+            .version = OSVGPU_WDDM_PRIMARY_VERSION, .size = sizeof(desc),
+            .width = width, .height = REBIND_HEIGHT, .pitch = width * 4,
+            .format = OSVGPU_ESCAPE_FORMAT_B8G8R8A8_UNORM,
+            .allocation_bytes = width == 184 ? 143360 : 147456,
+            .gpu_virtual_address = 0x100000ull * (i + 1)};
+        D3DDDI_OPENALLOCATIONINFO info = {.hAllocation = i + 41,
+            .pPrivateDriverData = &desc, .PrivateDriverDataSize = sizeof(desc)};
+        D3D10DDIARG_OPENRESOURCE open = {.NumAllocations = 1, .pOpenAllocationInfo = &info};
+        osvgpu_open_resource(handle, &open, (D3D10DDI_HRESOURCE){&source},
+            (D3D10DDI_HRTRESOURCE){(HANDLE)(ULONG_PTR)(i + 81)});
+        assert(source.allocated && source.allocation == info.hAllocation &&
+            source.desc.width == width && source.desc.height == REBIND_HEIGHT &&
+            source.desc.pitch == desc.pitch && source.desc.allocation_bytes == desc.allocation_bytes &&
+            source.desc.gpu_virtual_address == desc.gpu_virtual_address && !source.pixels &&
+            source.pitch_origin == OSVGPU_PITCH_OPEN_PRIMARY);
+
+        destination = source;
+        destination.allocation = 99;
+        destination.desc.width = REBIND_STRIDE;
+        destination.desc.pitch = sizeof(fixture.output[0]);
+        destination.desc.allocation_bytes = sizeof(fixture.output);
+        memset(fixture.output, 0xa5, sizeof(fixture.output));
+        DXGI_DDI_ARG_BLT blt = {.hDevice = (DXGI_DDI_HDEVICE)(ULONG_PTR)&device,
+            .hSrcResource = (DXGI_DDI_HRESOURCE)(ULONG_PTR)&source,
+            .hDstResource = (DXGI_DDI_HRESOURCE)(ULONG_PTR)&destination,
+            .DstLeft = 2, .DstRight = width + 2, .DstBottom = REBIND_HEIGHT,
+            .Rotate = DXGI_DDI_MODE_ROTATION_IDENTITY};
+        blt.SrcSubresource = 1;
+        assert(osvgpu_dxgi_blt(&blt) == DXGI_ERROR_UNSUPPORTED && !fixture.locked);
+        blt.SrcSubresource = 0;
+        assert(osvgpu_dxgi_blt(&blt) == S_OK && !fixture.locked);
+        for (UINT y = 0; y < REBIND_HEIGHT; ++y)
+            for (UINT x = 0; x < REBIND_STRIDE; ++x)
+                assert(fixture.output[y][x] == (x >= 2 && x < width + 2 ?
+                    (((i + 1) << 24) | (y << 12) | (x - 2)) : 0xa5a5a5a5));
+        osvgpu_destroy_resource(handle, (D3D10DDI_HRESOURCE){&source});
+        assert(fixture.retired == i + 1 && !source.allocated && !source.allocation &&
+            !source.desc.pitch && !source.magic);
+        assert(osvgpu_dxgi_blt(&blt) == E_INVALIDARG && !fixture.locked);
+        memset(backing[i], 0xdd, sizeof(backing[i]));
+    }
+    puts("UMD standard primary destroy/reopen 192 -> 184 -> 192: pixels and lifetime pass");
+}
+
 static BOOL present_provider_enabled;
 static unsigned present_event_count;
 static WCHAR present_event[512];
@@ -2072,6 +2181,7 @@ int main(int argc, char **argv)
     test_umd_hazards();
     test_texture_updates();
     test_rotate_present_resources();
+    test_primary_resize_reopen();
     test_dxgi_residency();
     test_dxgi_blt_rejects_non_linear_color();
     test_dxgi_present_blt_pitch();
