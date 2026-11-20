@@ -50,6 +50,7 @@ def compare(reference, actual):
 def parse_observer(path):
     bursts = {}
     placement = None
+    seen_initial_placement = False
     for line in path.read_text().splitlines():
         phase = re.fullmatch(r"Phase=([01]) (.+)", line)
         if not phase:
@@ -60,6 +61,10 @@ def parse_observer(path):
                 raise ValueError(f"{path}: malformed phase prefix")
             continue
         if phase[1] == "0":
+            if phase[2].startswith("HWND="):
+                if seen_initial_placement:
+                    raise ValueError(f"{path}: duplicate phase-0 placement record")
+                seen_initial_placement = True
             continue
         payload = phase[2]
         if payload.startswith(("backbuffer=", "foreground requested=", "observer ",
