@@ -31,4 +31,4 @@ reboots and driver installs. Direct BAR0 writes require specific authorization.
 
 Authored sources are MIT (`LICENSE`). Read NVIDIA's open 535 headers and the
 project notes. Do not copy those trees into this directory. Do not commit
-binaries, dumps, or vendor snapshots. Scratch goes in `tmp/`, `build/`, and `out/`.
+binaries, dumps, or vendor snapshots. Use the workspace-level `AGENTS.md` for all build, scratch, and artifact paths.
