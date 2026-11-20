@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run the miniport's pre-MDL allocation format checks on a CPU."""
+"""Run the real pre-MDL format checks and the proposed PROGRAM fixture."""
 
 import os
 from pathlib import Path
@@ -19,6 +19,9 @@ def main():
     shader = (ROOT / "src/um/osvgpu_umd_shader.inc").read_text()
     upload = shader[shader.index("#define OSVGPU_QUALIFY_PROGRAM_MAGIC"):
                     shader.index("static HRESULT osvgpu_upload_qualification_program")]
+    draw = (ROOT / "src/um/osvgpu_umd_draw.inc").read_text()
+    geometry_gate = draw[draw.index("    osvgpu_umd_shader *gs = device->shaders[OSVGPU_SHADER_GEOMETRY];"):
+                         draw.index("    if(FAILED(vs->native_status)")]
     fixture = r"""
 #include <assert.h>
 #include <string.h>
@@ -69,7 +72,7 @@ static enum backing classify(void *data, size_t bytes)
     return owns_backing_pages ? driver_pages : user_pages;
 }
 
-int main(void)
+static void test_allocation_formats(void)
 {
     const UINT rgba = OSVGPU_ESCAPE_FORMAT_R8G8B8A8_UNORM;
     osvgpu_wddm_primary_desc surface = {
@@ -130,9 +133,22 @@ int main(void)
         memcpy(&truncated, &program, sizeof(truncated));
         assert(classify(&truncated, sizeof(truncated)) == rejected);
     }
+}
+""" + r"""
+/* Compile the production GS branch with the public build setting. */
+#define OSVGPU_INTERNAL_GEOMETRY_DRAW 0
+#define OSVGPU_DRAW_REJECTION() (-1)
+typedef struct program_allocation osvgpu_umd_shader;
+struct draw_device {
+    osvgpu_umd_shader *shaders[3];
+};
+
+static int public_geometry_gate(const struct draw_device *device)
+{
+""" + geometry_gate + r"""
     return 0;
 }
-"""
+""" + (ROOT / "tests/test_wddm_program_storage.inc").read_text()
     with tempfile.TemporaryDirectory() as tmp:
         source = Path(tmp) / "allocation_formats.c"
         exe = source.with_suffix("")
@@ -142,7 +158,7 @@ int main(void)
                              "-I", str(ROOT / "include"), str(source),
                              str(ROOT / "src/shader.c"), "-o", str(exe)], check=True)
         subprocess.run([str(exe)], check=True)
-    print("WDDM allocation format contract passed")
+    print("WDDM allocation formats and modeled PROGRAM storage passed")
 
 
 if __name__ == "__main__":
