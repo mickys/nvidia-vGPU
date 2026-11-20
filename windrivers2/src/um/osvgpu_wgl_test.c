@@ -8,6 +8,12 @@
 
 enum { width = 32, height = 16 };
 
+static BOOL win32_failure(const char *operation, DWORD error)
+{
+    fprintf(stderr, "%s failed, Win32 error=%lu (%#lx)\n", operation, error, error);
+    return FALSE;
+}
+
 static BOOL osvgpu_display_origin(POINT *origin)
 {
     for (DWORD i = 0; ; ++i) {
@@ -66,18 +72,18 @@ static int choose_gdi_format(HDC dc, PIXELFORMATDESCRIPTOR *pfd, BOOL depth)
         .cAlphaBits = depth ? 0 : 8, .cDepthBits = depth ? 16 : 0,
         .iLayerType = PFD_MAIN_PLANE,
     };
+    SetLastError(ERROR_SUCCESS);
     const int format = ChoosePixelFormat(dc, &request);
+    if (!format)
+        return win32_failure("ChoosePixelFormat", GetLastError());
     printf("ChoosePixelFormat=%d RequestFlags=%#lx ColorBits=%u AlphaBits=%u DepthBits=%u\n",
            format, request.dwFlags, request.cColorBits, request.cAlphaBits, request.cDepthBits);
-    if (!format || !DescribePixelFormat(dc, format, sizeof(*pfd), pfd))
-        return 0;
+    SetLastError(ERROR_SUCCESS);
+    if (!DescribePixelFormat(dc, format, sizeof(*pfd), pfd))
+        return win32_failure("DescribePixelFormat", GetLastError());
     printf("ReturnedFlags=%#lx ColorBits=%u AlphaBits=%u DepthBits=%u StencilBits=%u\n",
            pfd->dwFlags, pfd->cColorBits, pfd->cAlphaBits, pfd->cDepthBits, pfd->cStencilBits);
-    const DWORD required = PFD_DRAW_TO_WINDOW | PFD_SUPPORT_OPENGL | PFD_DOUBLEBUFFER;
-    return (pfd->dwFlags & required) == required &&
-        !(pfd->dwFlags & (PFD_GENERIC_FORMAT | PFD_GENERIC_ACCELERATED)) &&
-        pfd->iPixelType == PFD_TYPE_RGBA && pfd->cDepthBits == request.cDepthBits
-        ? format : 0;
+    return format;
 }
 
 static BOOL check_pixels(BOOL generic)
@@ -91,16 +97,18 @@ static BOOL check_pixels(BOOL generic)
         LARGE_INTEGER frequency, start, end;
         if (!QueryPerformanceFrequency(&frequency) || !QueryPerformanceCounter(&start))
             return FALSE;
+        SetLastError(ERROR_SUCCESS);
         glClearColor(colors[frame][0], colors[frame][1], colors[frame][2], colors[frame][3]);
         glClear(GL_COLOR_BUFFER_BIT);
         memset(pixels, 0x5a, sizeof(pixels));
         glReadPixels(0, 0, width, height, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
+        const DWORD diagnostic = GetLastError();
         if (!QueryPerformanceCounter(&end))
             return FALSE;
         const GLenum error = glGetError();
         if (error != GL_NO_ERROR) {
-            fprintf(stderr, "Frame %u GL error %#x, Win32 error %#lx\n",
-                    frame, error, GetLastError());
+            fprintf(stderr, "Frame %u glReadPixels sequence failed, GL error %#x, Win32 diagnostic=%#lx\n",
+                    frame, error, diagnostic);
             return FALSE;
         }
         for (unsigned y = 0; y < height; ++y) {
@@ -347,13 +355,19 @@ static BOOL check_triangle(const GLubyte color[4])
 {
     const GLubyte black[4] = {0, 0, 0, 255};
     GLubyte pixels[height][width][4];
+    SetLastError(ERROR_SUCCESS);
     glReadPixels(0, 0, width, height, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
+    const DWORD diagnostic = GetLastError();
     const GLenum error = glGetError();
     if (error != GL_NO_ERROR ||
         memcmp(pixels[height / 4][width / 3], color, 4) ||
         memcmp(pixels[5 * height / 8][width / 8], color, 4) ||
         memcmp(pixels[3 * height / 4][3 * width / 4], black, sizeof(black))) {
-        fprintf(stderr, "Triangle readback failed, GL error %#x\n", error);
+        if (error != GL_NO_ERROR)
+            fprintf(stderr, "Triangle readback failed, GL error=%#x, Win32 diagnostic=%#lx\n",
+                    error, diagnostic);
+        else
+            fputs("Triangle readback pixels did not match\n", stderr);
         return FALSE;
     }
     return TRUE;
@@ -891,24 +905,46 @@ static BOOL check_depth(HWND wnd)
     return glGetError() == GL_NO_ERROR;
 }
 
+static BOOL check_swap(HDC dc, const char *stage, unsigned frame)
+{
+    const DWORD diagnostic = GetLastError();
+    const GLenum error = glGetError();
+    if (error != GL_NO_ERROR) {
+        fprintf(stderr, "%s frame %u failed before SwapBuffers, GL error=%#x, Win32 diagnostic=%#lx\n",
+                stage, frame, error, diagnostic);
+        return FALSE;
+    }
+
+    SetLastError(ERROR_SUCCESS);
+    if (!SwapBuffers(dc)) {
+        const DWORD swap_error = GetLastError();
+        fprintf(stderr, "%s frame %u SwapBuffers failed, Win32 error=%lu (%#lx)\n",
+                stage, frame, swap_error, swap_error);
+        return FALSE;
+    }
+    return TRUE;
+}
+
 static BOOL check_depth_present(HWND wnd, HDC dc)
 {
     const GLubyte green[4] = {0, 255, 0, 255}, red[4] = {255, 0, 0, 255};
+    SetLastError(ERROR_SUCCESS);
     glEnable(GL_DEPTH_TEST);
     glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
     draw_depth_triangle(-0.5f, green);
     draw_depth_triangle(0.5f, red);
-    if (glGetError() != GL_NO_ERROR || !SwapBuffers(dc))
+    if (!check_swap(dc, "Depth enabled", 0))
         return FALSE;
     puts("Depth enabled SwapBuffers passed");
     if (!check_desktop(wnd, green))
         return FALSE;
 
+    SetLastError(ERROR_SUCCESS);
     glDisable(GL_DEPTH_TEST);
     glClear(GL_COLOR_BUFFER_BIT);
     draw_depth_triangle(-0.5f, green);
     draw_depth_triangle(0.5f, red);
-    if (glGetError() != GL_NO_ERROR || !SwapBuffers(dc))
+    if (!check_swap(dc, "Depth disabled", 0))
         return FALSE;
     puts("Depth disabled SwapBuffers passed");
     return check_desktop(wnd, red);
@@ -935,15 +971,12 @@ static BOOL check_draw_and_swap(HWND wnd, HDC dc, unsigned frames)
                             frame + 1 == frames;
         const GLubyte *color = sample ? sample_colors[samples % ARRAYSIZE(sample_colors)]
                                       : intermediate_color;
+        SetLastError(ERROR_SUCCESS);
         draw_frame(color, primitives[samples % ARRAYSIZE(primitives)]);
         if (sample && !check_triangle(color))
             return FALSE;
-        const GLenum error = glGetError();
-        if (error != GL_NO_ERROR || !SwapBuffers(dc)) {
-            fprintf(stderr, "Frame %u failed, GL error %#x, Win32 error %lu\n",
-                    frame, error, GetLastError());
+        if (!check_swap(dc, "Triangle", frame))
             return FALSE;
-        }
         if (sample) {
             printf("Frame=%u Triangle readback and SwapBuffers passed\n", frame);
             if (!check_desktop(wnd, color))
@@ -954,6 +987,35 @@ static BOOL check_draw_and_swap(HWND wnd, HDC dc, unsigned frames)
 
     printf("PresentedFrames=%u VerifiedFrames=%u ElapsedMs=%llu\n",
            frames, samples, GetTickCount64() - start);
+    return TRUE;
+}
+
+static BOOL check_icd(void)
+{
+    WCHAR path[32768], expected[32768];
+    HMODULE icd = GetModuleHandleW(L"osvgpu-gl-icd.dll");
+    if (!icd)
+        return win32_failure("GetModuleHandleW(osvgpu-gl-icd.dll)", GetLastError());
+    const DWORD length = GetModuleFileNameW(icd, path, ARRAYSIZE(path));
+    if (!length || length >= ARRAYSIZE(path))
+        return win32_failure("GetModuleFileNameW(ICD)", GetLastError());
+    printf("ICD=%ls\n", path);
+
+    SetLastError(ERROR_SUCCESS);
+    const DWORD expected_length = GetEnvironmentVariableW(L"OSVGPU_EXPECT_ICD", expected,
+                                                           ARRAYSIZE(expected));
+    if (!expected_length && GetLastError() == ERROR_ENVVAR_NOT_FOUND)
+        return TRUE;
+    if (!expected_length || expected_length >= ARRAYSIZE(expected) ||
+        !((expected[0] && expected[1] == L':' && expected[2] == L'\\') ||
+          (expected[0] == L'\\' && expected[1] == L'\\'))) {
+        fputs("OSVGPU_EXPECT_ICD must name an absolute Windows DLL path\n", stderr);
+        return FALSE;
+    }
+    if (GetModuleHandleW(expected) != icd) {
+        fprintf(stderr, "Loaded ICD path mismatch, expected=%ls actual=%ls\n", expected, path);
+        return FALSE;
+    }
     return TRUE;
 }
 
@@ -978,52 +1040,80 @@ int main(int argc, char **argv)
     const HINSTANCE instance = GetModuleHandleW(NULL);
     const WNDCLASSW wc = {.style = CS_OWNDC, .lpfnWndProc = DefWindowProcW,
                           .hInstance = instance, .lpszClassName = L"OSVGPU WGL fixture"};
-    if (!RegisterClassW(&wc))
+    if (!RegisterClassW(&wc)) {
+        win32_failure("RegisterClassW", GetLastError());
         return 1;
+    }
     POINT origin = {0, 0};
     if (!generic && !osvgpu_display_origin(&origin))
         return 1;
     HWND wnd = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW, wc.lpszClassName,
                                L"OSVGPU WGL fixture", WS_POPUP,
                              origin.x, origin.y, width, height, NULL, NULL, instance, NULL);
-    if (!wnd)
+    if (!wnd) {
+        win32_failure("CreateWindowExW", GetLastError());
         return 1;
+    }
     ShowWindow(wnd, SW_SHOWNOACTIVATE);
     UpdateWindow(wnd);
     const HDC dc = GetDC(wnd);
     PIXELFORMATDESCRIPTOR pfd = {0};
     HGLRC rc = NULL;
     int result = 1;
-    const int format = gdi ? choose_gdi_format(dc, &pfd, depth) : choose_format(dc, generic, &pfd);
-    if (!format || !SetPixelFormat(dc, format, &pfd))
+    if (!dc) {
+        win32_failure("GetDC", GetLastError());
         goto done;
+    }
+    const int format = gdi ? choose_gdi_format(dc, &pfd, depth) : choose_format(dc, generic, &pfd);
+    if (!format)
+        goto done;
+    SetLastError(ERROR_SUCCESS);
+    if (!SetPixelFormat(dc, format, &pfd)) {
+        win32_failure("SetPixelFormat", GetLastError());
+        goto done;
+    }
     printf("PixelFormat=%d Flags=%#lx AlphaBits=%u DepthBits=%u PID=%lu\n",
            format, pfd.dwFlags, pfd.cAlphaBits, pfd.cDepthBits, GetCurrentProcessId());
     SetLastError(ERROR_SUCCESS);
     rc = wglCreateContext(dc);
     if (!rc) {
-        fputs("wglCreateContext failed\n", stderr);
+        win32_failure("wglCreateContext", GetLastError());
         goto done;
     }
     SetLastError(ERROR_SUCCESS);
     if (!wglMakeCurrent(dc, rc)) {
-        fputs("wglMakeCurrent failed\n", stderr);
+        win32_failure("wglMakeCurrent", GetLastError());
         goto done;
     }
     const char *vendor = (const char *)glGetString(GL_VENDOR);
     const char *renderer = (const char *)glGetString(GL_RENDERER);
     const char *version = (const char *)glGetString(GL_VERSION);
-    if (!vendor || !renderer || !version)
+    if (!vendor || !renderer || !version) {
+        fprintf(stderr, "glGetString failed, GL error=%#x\n", glGetError());
         goto done;
+    }
     printf("Vendor=%s\nRenderer=%s\nVersion=%s\n", vendor, renderer, version);
-    if (strcmp(renderer, generic ? "GDI Generic" : "OSVGPU hardware ICD (D3D11 triangle)") != 0)
+
+    const DWORD generic_flags = pfd.dwFlags & (PFD_GENERIC_FORMAT | PFD_GENERIC_ACCELERATED);
+    const BOOL software = strcmp(renderer, "GDI Generic") == 0 ||
+                          generic_flags == PFD_GENERIC_FORMAT;
+    if (!generic && software) {
+        fputs("GDI software fallback selected\n", stderr);
         goto done;
-    if (!generic) {
-        WCHAR path[MAX_PATH];
-        HMODULE icd = GetModuleHandleW(L"osvgpu-gl-icd.dll");
-        if (!icd || !GetModuleFileNameW(icd, path, ARRAYSIZE(path)))
-            goto done;
-        printf("ICD=%ls\n", path);
+    }
+    const char *expected_renderer = generic ? "GDI Generic" : "OSVGPU hardware ICD (D3D11 triangle)";
+    if (strcmp(renderer, expected_renderer) != 0 || (!generic && generic_flags)) {
+        fprintf(stderr, "Unexpected GL implementation, expected renderer=%s, pixel format flags=%#lx\n",
+                expected_renderer, pfd.dwFlags);
+        goto done;
+    }
+    if (!generic && !check_icd())
+        goto done;
+    const DWORD required = PFD_DRAW_TO_WINDOW | PFD_SUPPORT_OPENGL | PFD_DOUBLEBUFFER;
+    if (gdi && ((pfd.dwFlags & required) != required || pfd.iPixelType != PFD_TYPE_RGBA ||
+                pfd.cDepthBits != (depth ? 16 : 0))) {
+        fprintf(stderr, "GDI pixel format did not meet the RGBA double-buffer/depth request\n");
+        goto done;
     }
     if ((generic || check_initial_zero_size(wnd)) &&
         check_pixels(generic) && check_pixel_pack() &&
@@ -1041,12 +1131,13 @@ int main(int argc, char **argv)
         result = 0;
 done:
     if (result)
-        fprintf(stderr, "WGL test failed, Win32 error=%lu\n", GetLastError());
+        fputs("WGL test failed\n", stderr);
     if (rc) {
         wglMakeCurrent(NULL, NULL);
         wglDeleteContext(rc);
     }
-    ReleaseDC(wnd, dc);
+    if (dc)
+        ReleaseDC(wnd, dc);
     DestroyWindow(wnd);
     return result;
 }
