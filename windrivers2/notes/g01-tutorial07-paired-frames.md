@@ -44,3 +44,40 @@ negative controls on temporary copies of capture A. It also checks that a
 one-code difference can pass per-capture validation and still fail exact
 replicate comparison. A successful comparison exits 0, rejected capture
 data exits 1, and invalid CLI usage exits 2.
+
+## Round51 collector build
+
+Build offline with the local DirectX SDK Samples and DirectXMath Git
+repositories, the retained G02 evidence and the G01 qualification archives.
+The script extracts the pinned revisions and regenerates the COFF resource.
+It uses the historical .345 staging header and the round46 collector patch.
+The repository's render-readback patch implements a later, different staging
+diagnostic. The small round46 base patch restores the older source changes.
+
+```sh
+windrivers2/tools/build_tutorial07_paired_capture.sh \
+  "$sdk_git" "$directxmath_git" "$legacy_evidence" "$qualification_artifacts" "$new_output"
+```
+
+The legacy evidence directory contains `g02-344` and `g02-345-output`.
+The qualification root contains `G01-round46`, `G01-round47` and
+`G01-round51`. The new output contains the round46 native control in
+`base/`, the marked native collector in `native/`, and separate Wine
+clean and interruption builds. Only the Wine sources receive the software
+adapter and client-size overrides. Only the interruption builds respond to
+`ROUND51_TEST_SITE`. The runtime shader and DDS are under `sample/`.
+
+Round51 used MinGW-w64 GCC 16-posix and GNU Binutils 2.47. The compiler
+embeds the DirectXMath and DDS loader source paths in assertions. The build
+maps those paths to their round51 spellings, including the different
+DirectXMath path used by the round46 control. It prints each executable's
+SHA-256 for comparison with `G01-round51/software/build.log`.
+
+For the historical Wine run configuration and watchdog cases, see
+`G01-round51/run.sh`. The existing verifier can replay its retained captures
+without starting Wine.
+
+```sh
+python3 -B "$qualification_artifacts/G01-round51/verify.py" \
+  "$qualification_artifacts/G01-round51/software"
+```
