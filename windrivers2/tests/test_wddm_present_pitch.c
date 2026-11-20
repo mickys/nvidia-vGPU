@@ -54,7 +54,10 @@ static unsigned vsync_lock_depth;
 static ULONGLONG reported_primary_address;
 static volatile LONG osvgpu_wddm_allocation_callback_sequence;
 static volatile LONG osvgpu_wddm_present_call_count;
-static volatile LONG osvgpu_wddm_present_etw_enabled;
+static volatile LONG osvgpu_wddm_informational_etw_enabled;
+static DECLSPEC_ALIGN(8) volatile LONG64 osvgpu_wddm_allocation_trace_sequence;
+#define PsGetCurrentProcessId() ((HANDLE)(ULONG_PTR)17)
+#define PsGetCurrentThreadId() ((HANDLE)(ULONG_PTR)23)
 static volatile LONG osvgpu_wddm_qai_sequence;
 static volatile LONG osvgpu_wddm_source_address_count;
 static unsigned setup_calls, owned_calls, external_calls, published;
@@ -284,12 +287,14 @@ static void osvgpu_wddm_release_pfn_tables(osvgpu_wddm_allocation *allocation)
 }
 
 static osvgpu_wddm_allocation *opening;
+static D3DKMT_HANDLE duplicate_open_handle;
 
 static PVOID APIENTRY acquire_data(const DXGKARGCB_GETHANDLEDATA *args,
     DXGKARG_RELEASE_HANDLE *release)
 {
     CHECK(args->Type == DXGK_HANDLE_ALLOCATION);
-    if (args->hObject != published)
+    if (args->hObject != published &&
+        (!duplicate_open_handle || args->hObject != duplicate_open_handle))
         return NULL;
     ++acquired;
     *release = opening;
@@ -897,7 +902,7 @@ static void check_shared_primary(osvgpu_wddm_context *context,
     const NTSTATUS expected = width == 184 ? STATUS_INVALID_PARAMETER : STATUS_SUCCESS;
     const unsigned old_events = present_events;
     adapter->dxgk.DxgkCbLogEtwEvent = capture_present_event;
-    CHECK(!osvgpu_wddm_present_etw_enabled);
+    CHECK(!osvgpu_wddm_informational_etw_enabled);
     present(context, source, target, expected);
     osvgpu_wddm_control_etw_logging(TRUE, 0, 3);
     present(context, source, target, expected);
@@ -948,6 +953,21 @@ static void check_shared_primary(osvgpu_wddm_context *context,
     printf("Shared primary width=%lu: producer, open, Present and system-display bounds pass\n", width);
 }
 
+static osvgpu_wddm_allocation_event allocation_events[32];
+static unsigned allocation_event_count;
+
+static VOID APIENTRY capture_allocation_event(const GUID *guid, UCHAR type,
+    USHORT bytes, PVOID data)
+{
+    CHECK(!memcmp(guid, &osvgpu_wddm_allocation_event_guid, sizeof(*guid)));
+    CHECK(type == 1 && bytes == sizeof(allocation_events[0]));
+    CHECK(allocation_event_count < RTL_NUMBER_OF(allocation_events));
+    osvgpu_wddm_allocation_event event = *(const osvgpu_wddm_allocation_event *)data;
+    CHECK(event.version == 1 && event.call_id && event.pid == 17 &&
+        event.tid == 23 && !event.reserved);
+    allocation_events[allocation_event_count++] = event;
+}
+
 static void check_shared_lifetime(int producer_first, ULONG shared_format)
 {
     ULONG message[8] = {0}, send[4] = {0};
@@ -978,6 +998,17 @@ static void check_shared_lifetime(int producer_first, ULONG shared_format)
     DXGK_ALLOCATIONINFO info = {.pPrivateDriverData = &desc, .PrivateDriverDataSize = sizeof(desc)};
     DXGKARG_CREATEALLOCATION create = {.NumAllocations = 1, .pAllocationInfo = &info};
     create.Flags.Resource = 1;
+    const BOOLEAN trace = producer_first && !shared_format;
+    allocation_event_count = 0;
+    adapter.dxgk.DxgkCbLogEtwEvent = capture_allocation_event;
+    devices[0].trace_id = 101;
+    devices[1].trace_id = 102;
+    osvgpu_wddm_control_etw_logging(TRUE, 0, trace ? 4 : 3);
+    if (trace) {
+        desc.magic = 0;
+        CHECK(osvgpu_wddm_create_allocation(&adapter, &create) == STATUS_INVALID_PARAMETER);
+        desc.magic = OSVGPU_UMD_RESOURCE_MAGIC;
+    }
     const unsigned old_mdls = external_calls, old_probes = probe_calls;
     CHECK(osvgpu_wddm_create_allocation(&adapter, &create) == STATUS_SUCCESS);
     osvgpu_wddm_allocation *shared = info.hAllocation;
@@ -1034,6 +1065,85 @@ static void check_shared_lifetime(int producer_first, ULONG shared_format)
         CHECK(UnmapViewOfFile(producer_view));
         producer_view = NULL;
     }
+    if (trace) {
+        const osvgpu_wddm_allocation_event *e = allocation_events;
+        CHECK(allocation_event_count == 14);
+        CHECK(e[0].operation == OSVGPU_ALLOCATION_CREATE &&
+              e[0].status == (ULONG)STATUS_INVALID_PARAMETER && !e[0].allocation_id);
+        CHECK(e[1].operation == OSVGPU_ALLOCATION_CREATE && e[1].status == STATUS_SUCCESS);
+        const ULONGLONG id = e[1].allocation_id;
+        CHECK(id == shared->trace_id && id != 0 && e[1].allocation_flags == 0x15 &&
+              e[1].input_flags == 1 && e[1].backing_class == 1 && e[1].private_bytes == sizeof(desc));
+        for (unsigned i = 2; i < allocation_event_count; i += 2) {
+            CHECK(e[i].call_id == e[i+1].call_id && e[i].call_id > e[i-1].call_id);
+            CHECK(e[i].device_id == e[i+1].device_id && e[i].count == 1 &&
+                  e[i].index == 0 && !e[i+1].allocation_id);
+            CHECK(e[i].allocation_id == (i == 6 ? 0 : id));
+            CHECK(e[i].status == e[i+1].status);
+        }
+        CHECK(e[2].operation == OSVGPU_ALLOCATION_OPEN_ENTRY && e[2].input_flags == 1);
+        CHECK(e[3].operation == OSVGPU_ALLOCATION_OPEN_RESULT && e[3].status == STATUS_SUCCESS);
+        CHECK(e[5].status == (ULONG)STATUS_INVALID_PARAMETER && e[5].index == 0);
+        CHECK(e[7].status == (ULONG)STATUS_INVALID_HANDLE && e[7].index == 0);
+        CHECK(e[9].status == STATUS_SUCCESS && !e[8].input_flags && e[8].device_id == 102);
+        CHECK(e[10].operation == OSVGPU_ALLOCATION_CLOSE_ENTRY && e[10].device_id == 101);
+        CHECK(e[11].operation == OSVGPU_ALLOCATION_CLOSE_RESULT);
+        CHECK(e[12].operation == OSVGPU_ALLOCATION_CLOSE_ENTRY && e[12].device_id == 102);
+        CHECK(e[13].operation == OSVGPU_ALLOCATION_CLOSE_RESULT);
+        /* Distinct runtime inputs can yield the same device-specific output
+         * on the same device. Keep both opens live during a partial open. */
+        duplicate_open_handle = published + 1;
+        DXGK_OPENALLOCATIONINFO duplicate[2] = {
+            {.hAllocation = published}, {.hAllocation = duplicate_open_handle},
+        };
+        open.NumAllocations = 1;
+        for (unsigned j = 0; j < RTL_NUMBER_OF(duplicate); ++j) {
+            open.pOpenAllocation = &duplicate[j];
+            CHECK(osvgpu_wddm_open_allocation(&devices[1], &open) == STATUS_SUCCESS);
+            CHECK(duplicate[j].hDeviceSpecificAllocation == shared);
+        }
+        CHECK(e[14].call_id != e[16].call_id && e[14].device_id == e[16].device_id &&
+              e[14].allocation_id == id && e[16].allocation_id == id &&
+              e[15].status == STATUS_SUCCESS && e[17].status == STATUS_SUCCESS);
+        duplicate_open_handle = 0;
+
+        DXGK_OPENALLOCATIONINFO partial[2] = {{.hAllocation = published}, {0}};
+        open.NumAllocations = 2;
+        open.pOpenAllocation = partial;
+        CHECK(osvgpu_wddm_open_allocation(&devices[1], &open) == STATUS_INVALID_HANDLE);
+        CHECK(acquired == start_acquired + 6 && released == start_released + 6);
+        CHECK(e[18].call_id == e[19].call_id && e[19].call_id == e[20].call_id);
+        CHECK(e[18].status == STATUS_SUCCESS && e[18].allocation_id == id);
+        CHECK(e[19].index == 1 && !e[19].allocation_id);
+        CHECK(e[20].operation == OSVGPU_ALLOCATION_OPEN_RESULT &&
+              e[20].status == (ULONG)STATUS_INVALID_HANDLE && e[20].index == 1 && e[20].count == 2);
+        HANDLE cleanup[] = {partial[0].hDeviceSpecificAllocation, NULL};
+        close.NumAllocations = 2;
+        close.pOpenHandleList = cleanup;
+        CHECK(osvgpu_wddm_close_allocation(&devices[1], &close) == STATUS_INVALID_PARAMETER);
+        CHECK(e[21].operation == OSVGPU_ALLOCATION_CLOSE_RESULT &&
+              e[21].status == (ULONG)STATUS_INVALID_PARAMETER && e[21].index == 1);
+        close.NumAllocations = 1;
+        const HANDLE *close_inputs[] = {cleanup, &duplicate[1].hDeviceSpecificAllocation,
+                                       &duplicate[0].hDeviceSpecificAllocation};
+        for (unsigned j = 0; j < RTL_NUMBER_OF(close_inputs); ++j) {
+            close.pOpenHandleList = close_inputs[j];
+            CHECK(close.pOpenHandleList[0] == shared);
+            CHECK(osvgpu_wddm_close_allocation(&devices[1], &close) == STATUS_SUCCESS);
+            const unsigned k = 22 + 2 * j;
+            CHECK(e[k].operation == OSVGPU_ALLOCATION_CLOSE_ENTRY &&
+                  e[k].allocation_id == id && e[k].device_id == 102 &&
+                  e[k].call_id == e[k+1].call_id && e[k+1].status == STATUS_SUCCESS);
+            if (j)
+                CHECK(e[k].call_id > e[k-2].call_id && e[k].index == e[k-2].index &&
+                      e[k].input_flags == e[k-2].input_flags);
+        }
+        CHECK(allocation_event_count == 28);
+        puts("Allocation ETW: exact create/open/close results, overlapping duplicate opens and partial cleanup pass");
+    } else {
+        CHECK(allocation_event_count == 0);
+    }
+    osvgpu_wddm_control_etw_logging(FALSE, 0, 4);
     CHECK(external_calls == old_mdls + 1 && probe_calls == old_probes + 1);
     CHECK(unlocked == start_unlocked && mdl_frees == start_mdl_frees);
     CHECK(allocation_frees == start_allocation_frees && resource_frees == start_resource_frees);

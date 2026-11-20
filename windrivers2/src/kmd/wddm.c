@@ -49,7 +49,8 @@ static volatile LONG osvgpu_wddm_recommend_functional_vidpn_count;
 static volatile LONG osvgpu_wddm_enum_vidpn_cofunc_count;
 static volatile LONG osvgpu_wddm_is_supported_vidpn_count;
 static volatile LONG osvgpu_wddm_present_call_count;
-static volatile LONG osvgpu_wddm_present_etw_enabled;
+static volatile LONG osvgpu_wddm_informational_etw_enabled;
+static DECLSPEC_ALIGN(8) volatile LONG64 osvgpu_wddm_allocation_trace_sequence;
 static volatile LONG osvgpu_wddm_recommend_monitor_modes_count;
 static volatile LONG osvgpu_wddm_update_monitor_link_info_count;
 static volatile LONG osvgpu_wddm_scanline_call_count;
@@ -235,6 +236,7 @@ typedef struct osvgpu_wddm_device {
     ULONG magic;
     osvgpu_wddm_adapter *adapter;
     HANDLE runtime_device;
+    ULONGLONG trace_id;
 } osvgpu_wddm_device;
 
 typedef struct osvgpu_wddm_context {
@@ -259,6 +261,8 @@ typedef struct osvgpu_wddm_allocation {
     ULONG page_count;
     ULONG memory_handle;
     ULONG virtual_handle;
+    ULONGLONG trace_id;
+    ULONG trace_flags;
     BOOLEAN memory_registered;
     BOOLEAN virtual_reserved;
     BOOLEAN owns_backing_pages;
@@ -5014,7 +5018,7 @@ static VOID APIENTRY osvgpu_wddm_control_etw_logging(
 {
     UNREFERENCED_PARAMETER(flags);
     /* ETW level 0 collects all levels; this event is informational (4). */
-    InterlockedExchange(&osvgpu_wddm_present_etw_enabled,
+    InterlockedExchange(&osvgpu_wddm_informational_etw_enabled,
                         enable && (level == 0 || level >= 4));
 }
 
@@ -5450,7 +5454,64 @@ static VOID osvgpu_wddm_record_allocation_rpc(
 #include "osvgpu_wddm_program.inc"
 #endif
 
-static NTSTATUS APIENTRY osvgpu_wddm_create_allocation(
+/* Classic informational event controlled by DxgkDdiControlEtwLogging.
+ * IDs are driver-load-local counters. No addresses or opaque runtime handles leave
+ * the driver in this event. A zero allocation ID denotes an unknown operand. */
+enum osvgpu_wddm_allocation_operation {
+    OSVGPU_ALLOCATION_CREATE = 1,
+    OSVGPU_ALLOCATION_OPEN_ENTRY,
+    OSVGPU_ALLOCATION_OPEN_RESULT,
+    OSVGPU_ALLOCATION_CLOSE_ENTRY,
+    OSVGPU_ALLOCATION_CLOSE_RESULT,
+};
+
+typedef struct osvgpu_wddm_allocation_event {
+    ULONGLONG call_id, device_id, allocation_id;
+    ULONG version, operation, pid, tid, status, count, index;
+    ULONG input_flags, allocation_flags, backing_class, private_bytes;
+    ULONG reserved;
+} osvgpu_wddm_allocation_event;
+
+C_ASSERT(sizeof(osvgpu_wddm_allocation_event) == 72);
+
+static const GUID osvgpu_wddm_allocation_event_guid =
+    {0x94c83253, 0x6dc6, 0x4860, {0xb5, 0xaf, 0xd4, 0x0b, 0x84, 0x68, 0xad, 0x3e}};
+
+static ULONGLONG osvgpu_wddm_begin_allocation_trace(
+    const osvgpu_wddm_adapter *adapter)
+{
+    if (!adapter || !ReadAcquire(&osvgpu_wddm_informational_etw_enabled) ||
+        !adapter->dxgk.DxgkCbLogEtwEvent)
+        return 0;
+    return InterlockedIncrement64(&osvgpu_wddm_allocation_trace_sequence);
+}
+
+static void osvgpu_wddm_emit_allocation_trace(const osvgpu_wddm_adapter *adapter,
+    ULONGLONG call_id, const osvgpu_wddm_device *device, ULONG operation,
+    NTSTATUS status, ULONG count, ULONG index, ULONG input_flags,
+    ULONG private_bytes, const osvgpu_wddm_allocation *allocation)
+{
+    if (!call_id)
+        return;
+    osvgpu_wddm_allocation_event event = {
+        .call_id = call_id, .device_id = device ? device->trace_id : 0,
+        .version = 1, .operation = operation,
+        .pid = (ULONG)(ULONG_PTR)PsGetCurrentProcessId(),
+        .tid = (ULONG)(ULONG_PTR)PsGetCurrentThreadId(),
+        .status = (ULONG)status, .count = count, .index = index,
+        .input_flags = input_flags, .private_bytes = private_bytes,
+    };
+    if (allocation && allocation->trace_id) {
+        event.allocation_id = allocation->trace_id;
+        event.allocation_flags = allocation->trace_flags;
+        /* 1 = retained producer pages, 2 = driver-owned pages. */
+        event.backing_class = allocation->owns_backing_pages ? 2u : 1u;
+    }
+    adapter->dxgk.DxgkCbLogEtwEvent(&osvgpu_wddm_allocation_event_guid,
+        1, sizeof(event), &event);
+}
+
+static NTSTATUS osvgpu_wddm_create_allocation_impl(
     HANDLE adapter_handle, INOUT_PDXGKARG_CREATEALLOCATION args)
 {
     osvgpu_wddm_adapter *adapter = (osvgpu_wddm_adapter *)adapter_handle;
@@ -5827,6 +5888,11 @@ static NTSTATUS APIENTRY osvgpu_wddm_create_allocation(
      * Shared primaries must not carry either ExistingSysMem or Cached. */
     allocation_info->FlagsWddm2.ExistingSysMem = !owns_backing_pages;
     allocation_info->FlagsWddm2.Cached = !owns_backing_pages;
+    if (args->Flags.Resource && !allocation->is_standard &&
+        !allocation->desc.flags && OSVGPU_ESCAPE_FORMAT_IS_RGBA8(allocation->desc.format)) {
+        allocation->trace_id = InterlockedIncrement64(&osvgpu_wddm_allocation_trace_sequence);
+        allocation->trace_flags = allocation_info->FlagsWddm2.Value;
+    }
     allocation_info->pAllocationUsageHint = NULL;
     allocation_info->AllocationPriority = D3DDDI_ALLOCATIONPRIORITY_NORMAL;
     allocation_info->hAllocation = allocation;
@@ -5855,6 +5921,25 @@ static NTSTATUS APIENTRY osvgpu_wddm_create_allocation(
     if (created_resource)
         args->hResource = resource;
     return osvgpu_wddm_mode_result(1, STATUS_SUCCESS);
+}
+
+static NTSTATUS APIENTRY osvgpu_wddm_create_allocation(
+    HANDLE adapter_handle, INOUT_PDXGKARG_CREATEALLOCATION args)
+{
+    osvgpu_wddm_adapter *adapter = adapter_handle;
+    const BOOLEAN candidate = args && args->Flags.Resource && args->NumAllocations == 1 &&
+        args->pAllocationInfo &&
+        args->pAllocationInfo[0].PrivateDriverDataSize == sizeof(osvgpu_umd_resource_desc);
+    const ULONGLONG call_id = candidate ? osvgpu_wddm_begin_allocation_trace(adapter) : 0;
+    const NTSTATUS status = osvgpu_wddm_create_allocation_impl(adapter_handle, args);
+    if (call_id) {
+        const osvgpu_wddm_allocation *allocation = NT_SUCCESS(status) ?
+            args->pAllocationInfo[0].hAllocation : NULL;
+        if (!allocation || allocation->trace_id)
+            osvgpu_wddm_emit_allocation_trace(adapter, call_id, NULL, OSVGPU_ALLOCATION_CREATE, status,
+                1, 0, args->Flags.Value, args->pAllocationInfo[0].PrivateDriverDataSize, allocation);
+    }
+    return status;
 }
 
 static NTSTATUS APIENTRY osvgpu_wddm_destroy_allocation(
@@ -5987,7 +6072,13 @@ static NTSTATUS APIENTRY osvgpu_wddm_open_allocation(
     HANDLE device_handle, IN_CONST_PDXGKARG_OPENALLOCATION args)
 {
     osvgpu_wddm_device *device = (osvgpu_wddm_device *)device_handle;
-    UINT i;
+    const osvgpu_wddm_adapter *adapter = device && device->magic == OSVGPU_WDDM_DEVICE_MAGIC ?
+        device->adapter : NULL;
+    const ULONGLONG call_id = osvgpu_wddm_begin_allocation_trace(adapter);
+    const ULONG count = args ? args->NumAllocations : 0;
+    const ULONG flags = args ? args->Flags.Value : 0;
+    NTSTATUS status;
+    UINT i = 0;
     LONG call_count = InterlockedIncrement(
         &osvgpu_wddm_open_allocation_call_count);
 
@@ -6016,7 +6107,8 @@ static NTSTATUS APIENTRY osvgpu_wddm_open_allocation(
         device->adapter->dxgk.DxgkCbReleaseHandleData == NULL) {
         osvgpu_wddm_record_qword(L"OpenAllocationStatusTrace",
                                  STATUS_INVALID_PARAMETER);
-        return osvgpu_wddm_mode_result(2, STATUS_INVALID_PARAMETER);
+        status = STATUS_INVALID_PARAMETER;
+        goto done;
     }
     for (i = 0; i < args->NumAllocations; ++i) {
         DXGKARGCB_GETHANDLEDATA get_data = {0};
@@ -6054,7 +6146,10 @@ static NTSTATUS APIENTRY osvgpu_wddm_open_allocation(
             }
             osvgpu_wddm_record_qword(L"OpenAllocationStatusTrace",
                                      STATUS_INVALID_HANDLE);
-            return osvgpu_wddm_mode_result(2, STATUS_INVALID_HANDLE);
+            status = STATUS_INVALID_HANDLE;
+            osvgpu_wddm_emit_allocation_trace(adapter, call_id, device, OSVGPU_ALLOCATION_OPEN_ENTRY,
+                status, count, i, flags, open_info->PrivateDriverDataSize, NULL);
+            goto done;
         }
         if ((!args->Flags.Create &&
              (allocation->desc.format == OSVGPU_DXGI_FORMAT_BC3_UNORM_SRGB ||
@@ -6069,12 +6164,17 @@ static NTSTATUS APIENTRY osvgpu_wddm_open_allocation(
              open_info->PrivateDriverDataSize != (allocation->is_standard ?
                  sizeof(osvgpu_wddm_primary_desc) : sizeof(allocation->desc))))) {
             DXGKARGCB_RELEASEHANDLEDATA release_args = {0};
+            if (call_id && allocation->trace_id)
+                osvgpu_wddm_emit_allocation_trace(adapter, call_id, device, OSVGPU_ALLOCATION_OPEN_ENTRY,
+                    STATUS_INVALID_PARAMETER, count, i, flags,
+                    open_info->PrivateDriverDataSize, allocation);
             release_args.ReleaseHandle = release_handle;
             release_args.Type = DXGK_HANDLE_ALLOCATION;
             device->adapter->dxgk.DxgkCbReleaseHandleData(release_args);
             osvgpu_wddm_record_qword(L"OpenAllocationStatusTrace",
                                      STATUS_INVALID_PARAMETER);
-            return osvgpu_wddm_mode_result(2, STATUS_INVALID_PARAMETER);
+            status = STATUS_INVALID_PARAMETER;
+            goto done;
         }
         open_info->hDeviceSpecificAllocation = allocation;
         if (args->Flags.Create) {
@@ -6086,6 +6186,9 @@ static NTSTATUS APIENTRY osvgpu_wddm_open_allocation(
                 desc->gpu_virtual_address = allocation->gpu_virtual_address;
             }
         }
+        if (call_id && allocation->trace_id)
+            osvgpu_wddm_emit_allocation_trace(adapter, call_id, device, OSVGPU_ALLOCATION_OPEN_ENTRY,
+                STATUS_SUCCESS, count, i, flags, open_info->PrivateDriverDataSize, allocation);
         /* The acquired reference protects the lookup itself. The KMD's
          * allocation remains alive until Dxgkrnl closes this binding, so the
          * reference need not be retained in a second wrapper object. */
@@ -6097,23 +6200,48 @@ static NTSTATUS APIENTRY osvgpu_wddm_open_allocation(
         }
     }
     osvgpu_wddm_record_qword(L"OpenAllocationStatusTrace", STATUS_SUCCESS);
-    return osvgpu_wddm_mode_result(2, STATUS_SUCCESS);
+    status = STATUS_SUCCESS;
+done:
+    osvgpu_wddm_emit_allocation_trace(adapter, call_id, device, OSVGPU_ALLOCATION_OPEN_RESULT, status,
+        count, i, flags, 0, NULL);
+    return osvgpu_wddm_mode_result(2, status);
 }
 
 static NTSTATUS APIENTRY osvgpu_wddm_close_allocation(
     HANDLE device_handle, IN_CONST_PDXGKARG_CLOSEALLOCATION args)
 {
-    UINT i;
+    const osvgpu_wddm_device *device = device_handle;
+    const osvgpu_wddm_adapter *adapter = device && device->magic == OSVGPU_WDDM_DEVICE_MAGIC ?
+        device->adapter : NULL;
+    const ULONGLONG call_id = osvgpu_wddm_begin_allocation_trace(adapter);
+    const ULONG count = args ? args->NumAllocations : 0;
+    NTSTATUS status = STATUS_INVALID_PARAMETER;
+    UINT i = 0;
 
-    if (device_handle == NULL || args == NULL || args->NumAllocations == 0 ||
-        args->pOpenHandleList == NULL)
-        return STATUS_INVALID_PARAMETER;
-    for (i = 0; i < args->NumAllocations; ++i) {
+    if (!device || !count || !args->pOpenHandleList)
+        goto done;
+    for (; i < count; ++i) {
         if (args->pOpenHandleList[i] == NULL)
-            return STATUS_INVALID_PARAMETER;
+            goto done;
     }
-    UNREFERENCED_PARAMETER(device_handle);
-    return STATUS_SUCCESS;
+
+    status = STATUS_SUCCESS;
+    if (call_id) {
+        /* Close receives only the device and the driver handles returned
+         * by OpenAllocation. This driver returns the backing allocation for
+         * every open, so a close entry identifies the device/allocation
+         * pair, never an individual open. Do not infer an open order. */
+        for (UINT j = 0; j < count; ++j) {
+            const osvgpu_wddm_allocation *allocation = args->pOpenHandleList[j];
+            if (allocation->trace_id)
+                osvgpu_wddm_emit_allocation_trace(adapter, call_id, device, OSVGPU_ALLOCATION_CLOSE_ENTRY,
+                    status, count, j, 0, 0, allocation);
+        }
+    }
+done:
+    osvgpu_wddm_emit_allocation_trace(adapter, call_id, device, OSVGPU_ALLOCATION_CLOSE_RESULT, status,
+        count, i, 0, 0, NULL);
+    return status;
 }
 
 /* Initial full-WDDM object lifetime. GPU allocations and command submission
@@ -6135,6 +6263,7 @@ static NTSTATUS APIENTRY osvgpu_wddm_create_device(
     device->magic = OSVGPU_WDDM_DEVICE_MAGIC;
     device->adapter = adapter;
     device->runtime_device = args->hDevice;
+    device->trace_id = InterlockedIncrement64(&osvgpu_wddm_allocation_trace_sequence);
     args->hDevice = device;
     return STATUS_SUCCESS;
 }
@@ -7110,7 +7239,7 @@ static NTSTATUS APIENTRY osvgpu_wddm_present(
         args->DmaBufferPrivateDataSize < sizeof(*private_data)) goto done;
     adapter = context->device->adapter;
     if (adapter == NULL) goto done;
-    if (ReadAcquire(&osvgpu_wddm_present_etw_enabled)) {
+    if (ReadAcquire(&osvgpu_wddm_informational_etw_enabled)) {
         log_present = adapter->dxgk.DxgkCbLogEtwEvent;
         if (log_present) {
             RtlZeroMemory(&event, sizeof(event));

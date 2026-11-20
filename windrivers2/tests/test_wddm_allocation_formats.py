@@ -58,7 +58,7 @@ def main():
     args = parser.parse_args()
     inputs = triangle_source(args.triangle)
     kmd = (ROOT / "src/kmd/wddm.c").read_text()
-    create = kmd[kmd.index("static NTSTATUS APIENTRY osvgpu_wddm_create_allocation("):]
+    create = kmd[kmd.index("static NTSTATUS osvgpu_wddm_create_allocation_impl("):]
     validation = create[create.index("    if (allocation_info->pPrivateDriverData != NULL"):
                         create.index("    if (owns_backing_pages) {")]
     backing = kmd[kmd.index("static NTSTATUS osvgpu_wddm_allocate_gpu_backing("):]

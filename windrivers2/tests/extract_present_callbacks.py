@@ -16,17 +16,20 @@ for name in (
     "OSVGPU_APERTURE_PAGE_COUNT", "OSVGPU_DXGK_DRIVERCAPS_WDDM1_2_BYTES",
 ):
     print(re.search(rf"^#define {name} .+$", source, re.M)[0])
+print(re.search(r"^enum osvgpu_wddm_allocation_operation \{.*?^\};", source, re.M | re.S)[0])
 for name in ("device", "context", "resource", "allocation", "dma_private",
-             "present_operand", "present_event"):
+             "present_operand", "present_event", "allocation_event"):
     print(re.search(
         rf"^typedef struct osvgpu_wddm_{name} \{{.*?^\}} osvgpu_wddm_{name};",
         source, re.M | re.S,
     )[0])
 print(re.search(r"^typedef .* osvgpu_wddm_primary_desc;$", source, re.M)[0])
 print(re.search(r"^static const GUID osvgpu_wddm_present_event_guid\s*=\s*[^;]+;", source, re.M)[0])
+print(re.search(r"^static const GUID osvgpu_wddm_allocation_event_guid\s*=\s*[^;]+;", source, re.M)[0])
 for name in (
     "query_adapter_info", "get_standard_allocation_driver_data", "release_allocation_backing",
-    "create_allocation",
+    "begin_allocation_trace", "emit_allocation_trace",
+    "create_allocation_impl", "create_allocation",
     "destroy_allocation", "open_allocation",
     "close_allocation", "copy_surface", "control_etw_logging", "present_rect_valid",
     "present_describe", "present",
