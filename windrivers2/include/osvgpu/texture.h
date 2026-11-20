@@ -17,6 +17,40 @@ static inline uint32_t osvgpu_color_texture_word(uint32_t format)
         ((bgra ? 4u : 2u) << 19) | (3u << 22) | ((bgra ? 2u : 4u) << 25) | (5u << 28);
 }
 
+/* Candidate sampled C997 header for the diagnostic RGBA8 4x RT backing.
+ * The exact backing flag denotes one mip and one slice. The RT uses one
+ * 64-byte x 8-row GOB per block, equivalent to NIL with a 512-byte tile
+ * limit. The TIC uses logical pixels and expands them via MODE_2X2.
+ * This encodes the descriptor only. Native qualification must establish the
+ * effective GPU mapping and sample reads before runtime view validation uses it. */
+static inline int osvgpu_rgba8_4x_texture_header(
+    const struct osvgpu_draw_allocation *a, uint32_t output[8])
+{
+    const uint64_t limit = OSVGPU_GPFIFO_GPU_VA_LIMIT;
+
+    if (!a || !output || a->format != OSVGPU_ESCAPE_FORMAT_R8G8B8A8_UNORM ||
+        a->flags != OSVGPU_UMD_RESOURCE_RGBA8_4X ||
+        !a->gpu_va || (a->gpu_va & (OSVGPU_PAGE_BYTES - 1u)) ||
+        a->gpu_va >= limit || a->bytes > limit - a->gpu_va ||
+        a->bytes > OSVGPU_RESOURCE_MAX_BYTES ||
+        !osvgpu_rgba8_4x_backing_matches(a->width, a->height, a->pitch,
+                                       (uint32_t)a->bytes))
+        return -1;
+
+    const uint32_t words[8] = {
+        osvgpu_color_texture_word(a->format),
+        (uint32_t)a->gpu_va,
+        (uint32_t)(a->gpu_va >> 32) | (3u << 21), /* BLOCKLINEAR */
+        7u << 16, /* One GOB, level zero, NIL LOD quality fields. */
+        (a->width - 1) | (1u << 23) | (7u << 29), /* TWO_D, sampler border. */
+        (a->height - 1) | (1u << 31), /* One slice, normalized coordinates. */
+        (2u << 23) | (1u << 25), /* NIL fine and coarse spread functions. */
+        2u << 8, /* MODE_2X2, view min/max mip zero. */
+    };
+    memcpy(output, words, sizeof(words));
+    return 0;
+}
+
 /* Mip views retain the original level-zero address/dimensions. Hardware view
  * limits select the exposed levels, so a narrowed view cannot escape the
  * validated chain. Every address derives from kernel-owned allocation data. */

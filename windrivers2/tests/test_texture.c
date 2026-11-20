@@ -164,8 +164,73 @@ static void fp16_views(void)
     rejected(a);
 }
 
+static void rgba8_4x_header(void)
+{
+    /* Exact vectors from the pinned NIL/C997 oracle, with the RT's one-GOB tiling. */
+    const uint32_t odd[8] = {0x58d24908, 0x34567000, 0x00600012, 0x00070000,
+                             0xe0800008, 0x80000004, 0x03000000, 0x00000200};
+    const uint32_t aligned[8] = {0x58d24908, 0x34567000, 0x00600012, 0x00070000,
+                                 0xe080001f, 0x8000000f, 0x03000000, 0x00000200};
+    const struct osvgpu_draw_allocation a = {
+        .gpu_va = UINT64_C(0x1234567000), .bytes = 4096,
+        .flags = OSVGPU_UMD_RESOURCE_RGBA8_4X, .width = 9, .height = 5,
+        .pitch = 128, .format = OSVGPU_ESCAPE_FORMAT_R8G8B8A8_UNORM,
+    };
+    uint32_t words[8];
+    assert(!osvgpu_rgba8_4x_texture_header(&a, words));
+    assert(!memcmp(words, odd, sizeof(words)));
+
+    struct osvgpu_draw_allocation b = a;
+    b.width = 32;
+    b.height = 16;
+    b.pitch = 256;
+    b.bytes = 8192;
+    assert(!osvgpu_rgba8_4x_texture_header(&b, words));
+    assert(!memcmp(words, aligned, sizeof(words)));
+
+    b.gpu_va = OSVGPU_GPFIFO_GPU_VA_LIMIT - 4096;
+    assert(osvgpu_rgba8_4x_texture_header(&b, words) == -1);
+#define REJECT_FIELD(field, value) do { \
+        b = a; \
+        b.field = (value); \
+        assert(osvgpu_rgba8_4x_texture_header(&b, words) == -1); \
+        assert(!memcmp(words, aligned, sizeof(words))); \
+    } while (0)
+    REJECT_FIELD(gpu_va, 0);
+    REJECT_FIELD(gpu_va, a.gpu_va + 512);
+    REJECT_FIELD(gpu_va, OSVGPU_GPFIFO_GPU_VA_LIMIT);
+    REJECT_FIELD(bytes, a.bytes - 1);
+    REJECT_FIELD(bytes, a.bytes + 4096);
+    REJECT_FIELD(bytes, (UINT64_C(1) << 32) + a.bytes);
+    REJECT_FIELD(pitch, a.pitch / 2);
+    REJECT_FIELD(pitch, a.pitch * 2);
+    REJECT_FIELD(width, UINT32_MAX);
+    REJECT_FIELD(height, UINT32_MAX);
+    REJECT_FIELD(format, OSVGPU_DXGI_FORMAT_RGBA8_SRGB);
+    REJECT_FIELD(flags, 0);
+    REJECT_FIELD(flags, a.flags | OSVGPU_UMD_RESOURCE_TILED_ARRAY);
+    REJECT_FIELD(flags, a.flags | (2u << OSVGPU_UMD_RESOURCE_MIP_SHIFT));
+#undef REJECT_FIELD
+    assert(osvgpu_rgba8_4x_texture_header(NULL, words) == -1);
+    assert(osvgpu_rgba8_4x_texture_header(&a, NULL) == -1);
+    assert(!memcmp(words, aligned, sizeof(words)));
+
+    /* The standalone encoder must not admit a 4x resource to a draw pool. */
+    const struct osvgpu_draw_allocation draw_allocations[] = {
+        {.gpu_va = 0x100000, .bytes = 4096, .width = 9, .height = 5,
+         .pitch = 128, .format = OSVGPU_ESCAPE_FORMAT_R8G8B8A8_UNORM}, a,
+    };
+    struct osvgpu_draw_textures textures = {0};
+    textures.srv_mask[1][0] = 1;
+    textures.allocations[1][0] = 1;
+    assert(osvgpu_resource_view_header(&a, &textures.views[1][0], words) == -1);
+    assert(osvgpu_textures_validate(&textures, draw_allocations, 2, 0) == -1);
+    assert(!memcmp(words, aligned, sizeof(words)));
+}
+
 int main(void)
 {
+ rgba8_4x_header();
  fp16_views();
  mip_views();
  srgb_views();
