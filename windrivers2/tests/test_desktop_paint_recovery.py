@@ -1,4 +1,6 @@
 import base64
+from concurrent.futures import ThreadPoolExecutor
+from threading import Event
 import hashlib
 import io
 import json
@@ -75,7 +77,8 @@ class GuestRetrievalTest(unittest.TestCase):
     def test_resume_after_partial_transfer_timeout(self):
         for change in ("unchanged", "identity", "state", "last_run", "result",
                        "replaced", "removed", "local", "retry_timeout", "late_inventory",
-                       "late_identity"):
+                       "late_identity", "overlap", "failed_inventory", "one_pair", "prelaunch",
+                       "missing_file", "wrong_probe"):
             with self.subTest(change=change):
                 self.check_interrupted_resume(change)
 
@@ -99,6 +102,18 @@ class GuestRetrievalTest(unittest.TestCase):
                     "executable": str(PureWindowsPath(remote) / guest.PROBE),
                 }).encode(),
             }
+            if change == "one_pair":
+                files["result.frames"] = b"".join(records(1))
+            if change == "prelaunch":
+                status = json.loads(files["probe-status.json"])
+                status.update(probe_pid=None, process_status=None, error="prelaunch hash refusal")
+                files = {"probe-status.json": json.dumps(status).encode()}
+            if change == "missing_file":
+                del files["stderr.log"]
+            if change == "wrong_probe":
+                status = json.loads(files["probe-status.json"])
+                status["sha256"] = "0" * 64
+                files["probe-status.json"] = json.dumps(status).encode()
             phases = []
             pulls = []
             offsets = {}
@@ -106,6 +121,9 @@ class GuestRetrievalTest(unittest.TestCase):
             resuming = False
             registered_arguments = None
             cleaned = False
+            transfer_entered = Event()
+            release_transfer = Event()
+            outcome_at_cleanup = []
 
             def execute(domain, executable, argv):
                 nonlocal registered_arguments, cleaned
@@ -126,6 +144,8 @@ class GuestRetrievalTest(unittest.TestCase):
                 ):
                     if marker in script:
                         phases.append(phase)
+                        if phase == "inventory" and change == "failed_inventory" and not resuming:
+                            return 1, "", "transient inventory failure"
                         if phase == "start":
                             registered_arguments = script.split("-Argument ", 1)[1].splitlines()[0]
                         if "Task action no longer matches" in script:
@@ -148,6 +168,8 @@ class GuestRetrievalTest(unittest.TestCase):
                             ):
                                 return 1, "", "Task no longer matches"
                         if phase == "cleanup":
+                            report = json.loads((next(evidence.iterdir()) / "report.json").read_text())
+                            outcome_at_cleanup.append(report.get("qualification_exit_code"))
                             if "Inventory no longer matches" in script and change == "late_inventory":
                                 files["result.frames"] = b"late replacement"
                                 return 1, "", "Inventory no longer matches"
@@ -167,6 +189,10 @@ class GuestRetrievalTest(unittest.TestCase):
                     name = path.name
                     self.assertEqual(str(path.parent), remote)
                     self.assertEqual(args["mode"], "rb")
+                    if change == "overlap" and resuming and name == "stdout.log":
+                        if not transfer_entered.is_set():
+                            transfer_entered.set()
+                            self.assertTrue(release_transfer.wait(5))
                     pulls.append(name)
                     offsets[name] = 0
                     return {"handle": name}
@@ -196,10 +222,52 @@ class GuestRetrievalTest(unittest.TestCase):
                   patch.object(sys, "argv", argv), patch("sys.stderr", new_callable=io.StringIO) as err,
                   patch("sys.stdout", new_callable=io.StringIO)):
                 identity.return_value.hex = "0" * 32
+                if change in ("prelaunch", "missing_file", "wrong_probe"):
+                    interrupted = False
+                    if change == "prelaunch":
+                        self.assertEqual(guest.main(), 1)
+                        self.assertEqual(outcome_at_cleanup, [1])
+                        self.assertTrue(cleaned)
+                    else:
+                        with self.assertRaises(SystemExit) as refused:
+                            guest.main()
+                        self.assertEqual(refused.exception.code, 1)
+                        self.assertIn("Guest evidence retained", err.getvalue())
+                        self.assertEqual(outcome_at_cleanup, [])
+                        self.assertFalse(cleaned)
+                    run, = evidence.iterdir()
+                    report = json.loads((run / "report.json").read_text())
+                    self.assertEqual(report["qualification_exit_code"], 1)
+                    for name, data in files.items():
+                        self.assertEqual((run / name).read_bytes(), data)
+                    return
                 with self.assertRaises(SystemExit) as stopped:
                     guest.main()
                 self.assertEqual(stopped.exception.code, 1)
                 run, = evidence.iterdir()
+                if change == "failed_inventory":
+                    inventory_path = run / "inventory.qga.json"
+                    self.assertEqual(json.loads(inventory_path.read_text())["exitcode"], 1)
+                    self.assertFalse((run / "report.json").exists())
+                    self.assertEqual(pulls, [])
+                    self.assertEqual(phases, ["stage", "start", "task", "inventory"])
+                    self.assertIn("--resume", err.getvalue())
+                    interrupted = False
+                    resuming = True
+                    with patch.object(sys, "argv", ["wrapper", "--resume", str(run)]):
+                        self.assertEqual(guest.main(), 0)
+                    inventory = json.loads(inventory_path.read_text())
+                    self.assertEqual(inventory["exitcode"], 0)
+                    self.assertEqual(json.loads(inventory["stdout"]), {
+                        name: hashlib.sha256(data).hexdigest() for name, data in files.items()
+                    })
+                    self.assertEqual(phases, ["stage", "start", "task", "inventory",
+                                              "resume-verify", "cleanup"])
+                    self.assertEqual(pulls, list(files))
+                    self.assertEqual(push.call_count, 2)
+                    self.assertEqual(outcome_at_cleanup, [int(change == "one_pair")])
+                    self.assertTrue(cleaned)
+                    return
                 self.assertEqual((run / "result.frames").read_bytes(), files["result.frames"])
                 self.assertEqual((run / "stdout.log.part").read_bytes(), b"samp")
                 self.assertFalse((run / "stdout.log").exists())
@@ -235,7 +303,29 @@ class GuestRetrievalTest(unittest.TestCase):
                     status_path.write_text(saved)
 
                     prior = {path.name: path.read_bytes() for path in run.iterdir()}
-                    if change not in ("unchanged", "local"):
+                    if change == "overlap":
+                        def resume():
+                            try:
+                                return guest.main()
+                            except SystemExit as error:
+                                return error.code
+
+                        with ThreadPoolExecutor(max_workers=2) as pool:
+                            first = pool.submit(resume)
+                            try:
+                                self.assertTrue(transfer_entered.wait(5))
+                                second_result = pool.submit(resume).result(timeout=5)
+                                self.assertEqual(second_result, 1)
+                                self.assertIn("Resume already in progress", err.getvalue())
+                                self.assertEqual(phases, ["stage", "start", "task", "inventory",
+                                                          "resume-verify"])
+                                self.assertEqual({path.name: path.read_bytes() for path in run.iterdir()
+                                                  if path.is_file() and path.name in prior}, prior)
+                                self.assertFalse((run / "report.json").exists())
+                            finally:
+                                release_transfer.set()
+                            self.assertEqual(first.result(timeout=5), 0)
+                    elif change not in ("unchanged", "local", "one_pair"):
                         with self.assertRaises(SystemExit) as refused:
                             guest.main()
                         self.assertEqual(refused.exception.code, 1)
@@ -247,13 +337,16 @@ class GuestRetrievalTest(unittest.TestCase):
                         if not change.startswith("late_"):
                             self.assertNotIn("cleanup", phases)
                             self.assertFalse((run / "report.json").exists())
-                        if change not in ("retry_timeout", "late_inventory", "late_identity"):
+                        if change not in ("retry_timeout", "late_inventory", "late_identity", "overlap", "failed_inventory", "one_pair", "prelaunch"):
                             self.assertEqual(pulls, ["result.frames", "stdout.log"])
                         self.assertEqual(offsets, {})
                         self.assertFalse(cleaned)
                         return
 
-                    self.assertEqual(guest.main(), 0)
+                    else:
+                        self.assertEqual(guest.main(), int(change == "one_pair"))
+                    self.assertEqual((run / "inventory.qga.json").read_bytes(),
+                                     prior["inventory.qga.json"])
                     with self.assertRaises(SystemExit) as finished:
                         guest.main()
                     self.assertEqual(finished.exception.code, 1)
@@ -268,6 +361,7 @@ class GuestRetrievalTest(unittest.TestCase):
                              ["stderr.log", "probe-status.json"])
             self.assertEqual(offsets, {})
             self.assertTrue(cleaned)
+            self.assertEqual(outcome_at_cleanup, [int(change == "one_pair")])
             self.assertEqual(list(evidence.iterdir()), [run])
             for name, data in files.items():
                 self.assertEqual((run / name).read_bytes(), data)
@@ -275,7 +369,8 @@ class GuestRetrievalTest(unittest.TestCase):
             report = json.loads((run / "report.json").read_text())
             self.assertEqual(report["task"], terminal)
             self.assertEqual(report["probe"]["probe_pid"], 312)
-            self.assertEqual([frame["frame"] for frame in report["frames"]], [1, 2, 3, 4])
+            expected_frames = [1] if change == "one_pair" else [1, 2, 3, 4]
+            self.assertEqual([frame["frame"] for frame in report["frames"]], expected_frames)
             self.assertEqual(report["tail"], "clean")
 
 

@@ -3,8 +3,10 @@
 
 import argparse
 import base64
+import fcntl
 import hashlib
 import json
+import os
 from pathlib import Path, PureWindowsPath
 import re
 import shlex
@@ -177,6 +179,19 @@ $state = (Get-ScheduledTask -TaskName $t).State.ToString()
 
 def resume_probe(run):
     run = run.resolve()
+    # Lock the run directory itself so there is no lock file to remove or replace.
+    fd = os.open(run, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise RuntimeError(f"Resume already in progress for {run}") from None
+        return resume_locked(run)
+    finally:
+        os.close(fd)
+
+
+def resume_locked(run):
     metadata = json.loads((run / "run.json").read_text(encoding="utf-8"))
     remote = PureWindowsPath(metadata["remote"])
     task = metadata["task"]
@@ -227,8 +242,13 @@ foreach ($name in {names}) {{
 """
     read_inventory = scan + "ConvertTo-Json -InputObject $files -Compress"
     try:
-        if (run / "inventory.qga.json").exists():
-            inventory = json.loads(saved_stdout(run, "inventory"))
+        inventory_path = run / "inventory.qga.json"
+        try:
+            snapshot = json.loads(inventory_path.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            snapshot = None
+        if snapshot is not None and snapshot["exitcode"] == 0:
+            inventory = json.loads(snapshot["stdout"])
             if resuming:
                 current = json.loads(powershell(domain, run, "resume-verify",
                                                 setup + guard + read_inventory))
@@ -253,20 +273,32 @@ foreach ($name in {names}) {{
     else:
         report["read_error"] = "result.frames absent"
     report["missing_files"] = [name for name in FILES if name not in inventory]
-    save_json(run / "report.json", report)
-
     probe = report["probe"]
+    retention_reason = None
     if probe is None or (probe["probe_pid"] is not None and probe["process_status"] is None):
-        raise RuntimeError("Probe lifecycle could not be confirmed. Guest evidence retained.")
-    if probe["probe_pid"] is not None and (
-        probe["sha256"].lower() != expected or
-        PureWindowsPath(probe["executable"]) != remote / PROBE
-    ):
-        raise RuntimeError("Launched probe identity mismatch. Guest evidence retained.")
+        retention_reason = "Probe lifecycle could not be confirmed"
+    elif probe["probe_pid"] is not None:
+        if (probe["sha256"].lower() != expected or
+                PureWindowsPath(probe["executable"]) != remote / PROBE):
+            retention_reason = "Launched probe identity mismatch"
+        elif report["missing_files"]:
+            missing = ", ".join(report["missing_files"])
+            retention_reason = f"Missing probe evidence: {missing}"
 
-    if probe["probe_pid"] is not None and report["missing_files"]:
-        missing = ", ".join(report["missing_files"])
-        raise RuntimeError(f"Missing probe evidence: {missing}. Guest evidence retained.")
+    outcome = 1
+    if retention_reason is None:
+        if probe["watchdog_expired"]:
+            outcome = 124
+        elif task_status["result"] == 0 and probe["error"] is None:
+            rc = probe["process_status"]
+            if rc == 0:
+                outcome = int(report["tail"] != "clean" or len(report["frames"]) != 4)
+            elif rc is not None and 0 < rc < 256:
+                outcome = rc
+    report["qualification_exit_code"] = outcome
+    save_json(run / "report.json", report)
+    if retention_reason is not None:
+        raise RuntimeError(f"{retention_reason}. Guest evidence retained.")
 
     checks = [f"$files[{quote(name)}] -ne {quote(value)}"
               for name, value in inventory.items()]
@@ -280,14 +312,7 @@ if (Get-ScheduledTask -TaskName $t -TaskPath '\\' -ErrorAction SilentlyContinue)
 Remove-Item -LiteralPath $d -Recurse
 if (Test-Path -LiteralPath $d) { throw 'Staging directory remains' }
 """)
-    if probe["watchdog_expired"]:
-        return 124
-    if task_status["result"] != 0 or probe["error"] is not None:
-        return 1
-    rc = probe["process_status"]
-    if rc != 0:
-        return rc if rc is not None and 0 < rc < 256 else 1
-    return int(report["tail"] != "clean" or len(report["frames"]) != 4)
+    return outcome
 
 
 def main():
