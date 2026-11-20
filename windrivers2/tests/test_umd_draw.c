@@ -233,6 +233,142 @@ static void test_rotate_present_resources(void)
         assert(resources[i].allocation == 100 + (i + 1) % 3);
 }
 
+struct rotate_fixture {
+    osvgpu_umd_device *device;
+    osvgpu_umd_resource *slot;
+    DXGI_FORMAT format;
+    UINT allocations, submits;
+    D3DKMT_HANDLE expected_allocation;
+    HRESULT submit_result;
+};
+
+static HRESULT APIENTRY allocate_rotate(HANDLE handle, D3DDDICB_ALLOCATE *args)
+{
+    struct rotate_fixture *fixture = handle;
+    assert(args->NumAllocations == 1 && args->pAllocationInfo2[0].pSystemMem);
+    assert(args->hResource == (HANDLE)(ULONG_PTR)(200 + fixture->allocations));
+    args->pAllocationInfo2[0].hAllocation = 100 + fixture->allocations;
+    args->hKMResource = 300 + fixture->allocations++;
+    return S_OK;
+}
+
+static HRESULT APIENTRY render_rotate(HANDLE handle, D3DDDICB_RENDER *args)
+{
+    struct rotate_fixture *fixture = handle;
+    osvgpu_umd_device *device = fixture->device;
+    const osvgpu_wddm_command *command = device->command_buffer;
+    assert(args->CommandLength == sizeof(*command) && args->NumAllocations == 1);
+    assert(command->operation == OSVGPU_WDDM_COMMAND_CLEAR_TARGET);
+    assert(command->format == (UINT)fixture->format && command->allocation_index == 0);
+    assert(command->pitch == fixture->slot->desc.pitch);
+    assert(device->allocation_list[0].WriteOperation);
+    assert(device->allocation_list[0].hAllocation == fixture->expected_allocation);
+    assert(fixture->slot->allocation == fixture->expected_allocation);
+    assert(device->render_targets[0]->resource == fixture->slot);
+    assert(fixture->slot->runtime_resource.handle == (HANDLE)(ULONG_PTR)200);
+    ++fixture->submits;
+    printf("rotate format=%u submit=%u RTV slot=0 allocation=%u result=%08lx\n",
+        (UINT)fixture->format, fixture->submits, fixture->expected_allocation,
+        (unsigned long)fixture->submit_result);
+    return fixture->submit_result;
+}
+
+static void test_rotate_bound_rtv(DXGI_FORMAT format)
+{
+    osvgpu_umd_device device = {0};
+    osvgpu_umd_resource resources[3] = {0};
+    struct rotate_fixture fixture = { .device = &device, .slot = &resources[0], .format = format };
+    D3DDDI_DEVICECALLBACKS callbacks = { .pfnAllocateCb = allocate_rotate, .pfnRenderCb = render_rotate };
+    osvgpu_wddm_command command;
+    D3DDDI_ALLOCATIONLIST allocation;
+    device.magic = OSVGPU_UMD_DEVICE_HANDLE_MAGIC;
+    device.callbacks = &callbacks;
+    device.runtime_device.handle = &fixture;
+    device.context_created = TRUE;
+    device.context = (HANDLE)(ULONG_PTR)1;
+    device.command_buffer = &command;
+    device.command_buffer_size = sizeof(command);
+    device.allocation_list = &allocation;
+    device.allocation_list_size = 1;
+    D3D10DDI_HDEVICE dh = { &device };
+
+    UINT support;
+    osvgpu_check_format_support(dh, format, &support);
+    assert(support == (D3D10_DDI_FORMAT_SUPPORT_SHADER_SAMPLE |
+        D3D10_DDI_FORMAT_SUPPORT_RENDERTARGET | D3D10_DDI_FORMAT_SUPPORT_BLENDABLE));
+    D3D10DDI_MIPINFO mip = { .TexelWidth = 17, .TexelHeight = 9, .TexelDepth = 1 };
+    D3D10DDIARG_CREATERESOURCE create = {
+        .pMipInfoList = &mip, .ResourceDimension = D3D10DDIRESOURCE_TEXTURE2D,
+        .Usage = D3D10_DDI_USAGE_DEFAULT, .BindFlags = D3D10_DDI_BIND_RENDER_TARGET,
+        .Format = format, .SampleDesc = {1, 0}, .MipLevels = 1, .ArraySize = 1
+    };
+    DXGI_DDI_HRESOURCE handles[3];
+    void *pixels[3];
+    const BOOL fp16 = format == DXGI_FORMAT_R16G16B16A16_FLOAT;
+    if (!fp16)
+        create.BindFlags |= D3D10_DDI_BIND_PRESENT;
+    for (UINT i = 0; i < ARRAYSIZE(resources); ++i) {
+        D3D10DDI_HRTRESOURCE runtime = { (HANDLE)(ULONG_PTR)(200 + i) };
+        osvgpu_create_resource(dh, &create, (D3D10DDI_HRESOURCE){ &resources[i] }, runtime);
+        assert(resources[i].allocated);
+        assert(!!(resources[i].desc.flags & OSVGPU_UMD_RESOURCE_TILED_MIPS) == fp16);
+        resources[i].resident = TRUE;
+        handles[i] = (DXGI_DDI_HRESOURCE)(ULONG_PTR)&resources[i];
+        pixels[i] = resources[i].pixels;
+    }
+    if (fp16) {
+        create.BindFlags |= D3D10_DDI_BIND_PRESENT;
+        assert(osvgpu_calc_private_resource_size(dh, &create) == (SIZE_T)-1);
+    }
+
+    osvgpu_umd_rtv view = {0};
+    D3D10DDI_HRENDERTARGETVIEW vh = { &view };
+    D3D10DDIARG_CREATERENDERTARGETVIEW rtv = {
+        .hDrvResource = { &resources[0] }, .Format = format,
+        .ResourceDimension = D3D10DDIRESOURCE_TEXTURE2D, .Tex2D.ArraySize = 1
+    };
+    osvgpu_create_rtv(dh, &rtv, vh, (D3D10DDI_HRTRENDERTARGETVIEW){0});
+    osvgpu_set_render_targets(dh, &vh, 1, 0, (D3D10DDI_HDEPTHSTENCILVIEW){0});
+    assert(device.render_targets[0] == &view);
+
+    DXGI_DDI_ARG_ROTATE_RESOURCE_IDENTITIES rotate = {
+        .hDevice = (DXGI_DDI_HDEVICE)(ULONG_PTR)&device,
+        .Resources = ARRAYSIZE(handles), .pResources = handles
+    };
+    FLOAT color[4] = {0.25f, 0.5f, 0.75f, 1.0f};
+    fixture.expected_allocation = 100;
+    fixture.submit_result = E_FAIL;
+    osvgpu_clear_rtv(dh, vh, color);
+    assert(device.last_error == E_FAIL && device.render_pending && fixture.submits == 1);
+
+    HRESULT status = osvgpu_dxgi_rotate(&rotate);
+    printf("rotate format=%u pending failure result=%08lx submits=%u\n",
+        (UINT)format, (unsigned long)status, fixture.submits);
+    assert(status == E_FAIL && device.render_pending && fixture.submits == 2);
+    for (UINT i = 0; i < ARRAYSIZE(resources); ++i)
+        assert(resources[i].allocation == 100 + i && resources[i].pixels == pixels[i]);
+
+    fixture.submit_result = S_OK;
+    for (UINT step = 1; step <= ARRAYSIZE(resources); ++step) {
+        assert(osvgpu_dxgi_rotate(&rotate) == S_OK && !device.render_pending);
+        for (UINT i = 0; i < ARRAYSIZE(resources); ++i) {
+            UINT backing = (i + step) % ARRAYSIZE(resources);
+            assert(resources[i].allocation == 100 + backing);
+            assert(resources[i].kernel_resource == 300 + backing);
+            assert(resources[i].pixels == pixels[backing]);
+            assert(resources[i].desc.user_address == (UINT64)(ULONG_PTR)pixels[backing]);
+            assert(resources[i].runtime_resource.handle == (HANDLE)(ULONG_PTR)(200 + i));
+        }
+        assert(fixture.submits == 2 + step);
+        fixture.expected_allocation = resources[0].allocation;
+        osvgpu_clear_rtv(dh, vh, color);
+        assert(device.last_error == S_OK && fixture.submits == 3 + step);
+    }
+    osvgpu_destroy_rtv(dh, vh);
+    for (UINT i = 0; i < ARRAYSIZE(resources); ++i)
+        assert(VirtualFree(pixels[i], 0, MEM_RELEASE));
+}
+
 struct residency_fixture {
     UINT calls;
     HRESULT second_result;
@@ -2545,6 +2681,8 @@ int main(int argc, char **argv)
     test_umd_hazards();
     test_texture_updates();
     test_rotate_present_resources();
+    test_rotate_bound_rtv(DXGI_FORMAT_B8G8R8A8_UNORM);
+    test_rotate_bound_rtv(DXGI_FORMAT_R16G16B16A16_FLOAT);
     test_primary_resize_reopen();
     test_dxgi_residency();
     test_dxgi_blt_rejects_non_linear_color();

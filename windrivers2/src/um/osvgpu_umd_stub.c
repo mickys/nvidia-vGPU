@@ -1014,12 +1014,12 @@ static HRESULT APIENTRY osvgpu_dxgi_rotate(DXGI_DDI_ARG_ROTATE_RESOURCE_IDENTITI
         osvgpu_umd_resource *resource = osvgpu_dxgi_resource(args->pResources[i], device);
         if (resource == NULL || resource->mapped)
             return E_INVALIDARG;
-        if (resource->desc.format == OSVGPU_DXGI_FORMAT_RGBA16_FLOAT)
-            return DXGI_ERROR_UNSUPPORTED;
         for (j = 0; j < i; ++j)
             if (args->pResources[j] == args->pResources[i])
                 return E_INVALIDARG;
     }
+    /* Submit work against the old identities before moving the backing.
+     * Views keep pointing to their logical slots, including offscreen RTVs. */
     status = osvgpu_submit_pending_render(device);
     if (FAILED(status))
         return status;
