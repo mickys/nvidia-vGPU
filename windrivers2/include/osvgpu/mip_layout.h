@@ -208,18 +208,17 @@ static inline int osvgpu_bc3_upload_pitch_valid(uint32_t width, uint32_t height,
  * occupies whole GOBs; no array layers, compression or multisampling.
  * See NVIDIA clc997tex.h and Mesa NIL image.rs/tiling.rs. Choosing a
  * one-GOB block keeps the same tile geometry at every mip level. */
-static inline int osvgpu_color_mip_layout_make(uint32_t format, uint32_t width,
+static inline int osvgpu_one_gob_mip_layout_make(uint32_t texel_bytes, uint32_t width,
     uint32_t height, uint32_t count, struct osvgpu_mip_layout *out)
 {
     struct osvgpu_mip_layout result = {0};
     uint32_t max_levels = 0, extent = width > height ? width : height;
-    result.texel_bytes = osvgpu_color_texel_bytes(format);
-    if (!result.texel_bytes || osvgpu_bgrx8_format(format) || !out || !width || !height ||
+    result.texel_bytes = texel_bytes;
+    if (!texel_bytes || !out || !width || !height ||
         width > OSVGPU_UMD_MAX_TEXTURE_DIMENSION ||
         height > OSVGPU_UMD_MAX_TEXTURE_DIMENSION) return -1;
     while (extent) { ++max_levels; extent >>= 1; }
-    if (!count || count > max_levels || count > OSVGPU_MAX_MIP_LEVELS ||
-        (osvgpu_color_is_offscreen_float(format) && count != 1)) return -1;
+    if (!count || count > max_levels || count > OSVGPU_MAX_MIP_LEVELS) return -1;
     result.count = count;
     for (uint32_t i = 0; i < count; ++i) {
         struct osvgpu_mip_level *level = &result.levels[i];
@@ -236,6 +235,15 @@ static inline int osvgpu_color_mip_layout_make(uint32_t format, uint32_t width,
     }
     *out = result;
     return 0;
+}
+
+static inline int osvgpu_color_mip_layout_make(uint32_t format, uint32_t width,
+    uint32_t height, uint32_t count, struct osvgpu_mip_layout *out)
+{
+    if (osvgpu_bgrx8_format(format) || (osvgpu_color_is_offscreen_float(format) && count != 1))
+        return -1;
+    return osvgpu_one_gob_mip_layout_make(osvgpu_color_texel_bytes(format), width, height,
+        count, out);
 }
 
 static inline int osvgpu_mip_layout_make(uint32_t width, uint32_t height,
@@ -310,11 +318,16 @@ static inline int osvgpu_color_array_layout_make(uint32_t format, uint32_t width
         if (width > 1024 || height > 1024 || layers > 3 || mips != 1)
             return -1;
         limit = OSVGPU_RG32_ARRAY_MAX_BYTES;
+    } else if (format == OSVGPU_DXGI_FORMAT_RGBA16_FLOAT) {
+        /* Only the private six-face cube class uses FP16 array backing. */
+        if (layers != 6 || width != height || width > 512)
+            return -1;
     } else if (format != OSVGPU_ESCAPE_FORMAT_R8G8B8A8_UNORM) {
         return -1;
     }
     if (layers < 2 || !mips || layers > OSVGPU_UMD_MAX_ARRAY_SUBRESOURCES / mips ||
-        osvgpu_color_mip_layout_make(format, width, height, mips, &layout) ||
+        osvgpu_one_gob_mip_layout_make(osvgpu_color_texel_bytes(format), width, height,
+            mips, &layout) ||
         layout.bytes > limit / layers)
         return -1;
     uint64_t rounded = ((uint64_t)layout.bytes * layers + OSVGPU_PAGE_BYTES - 1u) &
@@ -391,7 +404,7 @@ static inline int osvgpu_rg32_render_slice(const osvgpu_umd_resource_desc *desc,
 }
 
 /* Byte position of a validated color texel within an Ada/Turing 2D GOB.
- * Callers must obtain the layout from osvgpu_color_mip_layout_make. This helper
+ * Callers must supply a validated one-GOB layout. This helper
  * never addresses row padding or another mip for out-of-range coordinates. */
 static inline int osvgpu_mip_texel_offset(const struct osvgpu_mip_layout *layout,
     uint32_t mip, uint32_t x, uint32_t y, uint32_t *out)

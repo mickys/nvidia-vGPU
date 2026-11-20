@@ -65,6 +65,7 @@ OSVGPU_D3D_UMD_INTERFACE_VERSION ?= 0xB003
 OSVGPU_ENABLE_D3D10_CLEAR ?= 0
 OSVGPU_INTERNAL_RGBA8_4X ?= 0
 OSVGPU_INTERNAL_RG32_ARRAY_STORAGE ?= 0
+OSVGPU_INTERNAL_FP16_CUBE_STORAGE ?= 0
 OSVGPU_INTERNAL_BC3_SAMPLE ?= 0
 OSVGPU_INTERNAL_BC3_MIP_SAMPLE ?= 0
 OSVGPU_INTERNAL_BC1_SRGB_SAMPLE ?= 0
@@ -84,6 +85,7 @@ WDDM_DEBUG_LINK := /debug:full /opt:ref /pdb:"$(BUILD)/osvgpu-wddm.pdb" /pdbaltp
 endif
 WDDM_CFLAGS := -target x86_64-pc-windows-msvc -fms-extensions -D_AMD64_ -DAMD64 \
 	-DOSVGPU_INTERNAL_RG32_ARRAY_STORAGE=$(OSVGPU_INTERNAL_RG32_ARRAY_STORAGE) \
+	-DOSVGPU_INTERNAL_FP16_CUBE_STORAGE=$(OSVGPU_INTERNAL_FP16_CUBE_STORAGE) \
 	  -DOSVGPU_INTERNAL_BC3_SAMPLE=$(OSVGPU_INTERNAL_BC3_SAMPLE) \
 	-DOSVGPU_INTERNAL_BC3_MIP_SAMPLE=$(OSVGPU_INTERNAL_BC3_MIP_SAMPLE) \
 	-DOSVGPU_INTERNAL_BC1_SRGB_SAMPLE=$(OSVGPU_INTERNAL_BC1_SRGB_SAMPLE) \
@@ -125,7 +127,7 @@ $(BUILD)/present_callbacks.inc: tests/extract_present_callbacks.py src/kmd/wddm.
 	mkdir -p $(BUILD)
 	python3 $^ > $@
 
-$(BUILD)/test_wddm_present_pitch.exe: tests/test_wddm_present_pitch.c $(BUILD)/present_callbacks.inc $(BUILD)/wire-wddm.obj
+$(BUILD)/test_wddm_present_pitch.exe: tests/test_wddm_present_pitch.c $(BUILD)/present_callbacks.inc $(BUILD)/wire-wddm.obj include/osvgpu/mip_layout.h include/osvgpu/umd_protocol.h $(BUILD)/kmd-symbols.config
 	$(CLANG) $(WDDM_CFLAGS) -I$(BUILD) -O2 -mno-stack-arg-probe -c -o $(BUILD)/test_wddm_present_pitch.obj $<
 	$(LLD_LINK) /entry:mainCRTStartup /subsystem:console /nodefaultlib /out:$@ \
 	  $(BUILD)/test_wddm_present_pitch.obj $(BUILD)/wire-wddm.obj $(WIN_KERNEL32_IMPORT) \
@@ -154,7 +156,7 @@ $(WDDM_OUTPUTS) &: $(BUILD)/wddm.obj $(BUILD)/wire-wddm.obj $(BUILD)/draw-wddm.o
 
 $(BUILD)/kmd-symbols.config: FORCE
 	mkdir -p $(BUILD)
-	@if ! test -f "$@" || test "$$(cat "$@")" != "$(OSVGPU_KMD_SYMBOLS) $(OSVGPU_INTERNAL_BC3_SAMPLE) $(OSVGPU_INTERNAL_BC3_MIP_SAMPLE) $(OSVGPU_INTERNAL_BC1_SRGB_SAMPLE) $(OSVGPU_INTERNAL_RG32_ARRAY_STORAGE)"; then echo "$(OSVGPU_KMD_SYMBOLS) $(OSVGPU_INTERNAL_BC3_SAMPLE) $(OSVGPU_INTERNAL_BC3_MIP_SAMPLE) $(OSVGPU_INTERNAL_BC1_SRGB_SAMPLE) $(OSVGPU_INTERNAL_RG32_ARRAY_STORAGE)" > "$@"; fi
+	@if ! test -f "$@" || test "$$(cat "$@")" != "$(OSVGPU_KMD_SYMBOLS) $(OSVGPU_INTERNAL_BC3_SAMPLE) $(OSVGPU_INTERNAL_BC3_MIP_SAMPLE) $(OSVGPU_INTERNAL_BC1_SRGB_SAMPLE) $(OSVGPU_INTERNAL_RG32_ARRAY_STORAGE) $(OSVGPU_INTERNAL_FP16_CUBE_STORAGE)"; then echo "$(OSVGPU_KMD_SYMBOLS) $(OSVGPU_INTERNAL_BC3_SAMPLE) $(OSVGPU_INTERNAL_BC3_MIP_SAMPLE) $(OSVGPU_INTERNAL_BC1_SRGB_SAMPLE) $(OSVGPU_INTERNAL_RG32_ARRAY_STORAGE) $(OSVGPU_INTERNAL_FP16_CUBE_STORAGE)" > "$@"; fi
 
 $(BUILD)/wddm.obj: src/kmd/wddm.c src/kmd/osvgpu_wddm_mpo.inc include/osvgpu/texture.h include/osvgpu/mip_layout.h include/osvgpu/wire.h include/osvgpu/escape.h include/osvgpu/umd_protocol.h include/osvgpu/draw.h $(BUILD)/kmd-symbols.config
 	mkdir -p $(BUILD)

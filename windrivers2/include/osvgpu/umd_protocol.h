@@ -23,6 +23,10 @@
 #ifndef OSVGPU_INTERNAL_BC1_SRGB_SAMPLE
 #define OSVGPU_INTERNAL_BC1_SRGB_SAMPLE 0
 #endif
+#define OSVGPU_UMD_FEATURE_FP16_CUBE_STORAGE 0x00004000u
+#ifndef OSVGPU_INTERNAL_FP16_CUBE_STORAGE
+#define OSVGPU_INTERNAL_FP16_CUBE_STORAGE 0
+#endif
 #ifndef OSVGPU_INTERNAL_RG32_ARRAY_STORAGE
 #define OSVGPU_INTERNAL_RG32_ARRAY_STORAGE 0
 #endif
@@ -57,7 +61,7 @@
 #define OSVGPU_DXGI_FORMAT_D16_UNORM 55u
 #define OSVGPU_UMD_RESOURCE_MIP_SHIFT 8u
 #define OSVGPU_UMD_RESOURCE_MIP_MASK 0x0f00u
-/* Version 3 is private RGBA8 one-GOB backing. Bits 16..21 store the
+/* Version 3 is private one-GOB array backing. Bits 16..21 store the
  * layer count and the mip field keeps its version 1 meaning. */
 #define OSVGPU_UMD_RESOURCE_TILED_ARRAY 16u
 /* Private linear BC3 backing. The mip field counts one 2D mip chain. */

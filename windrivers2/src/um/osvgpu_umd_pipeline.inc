@@ -306,6 +306,10 @@ static SIZE_T osvgpu_calc_srv_impl(D3D10DDI_HDEVICE h,
             osvgpu_bc3_srv_supported(r, a->Format, a->Tex2D.MostDetailedMip,
                 a->Tex2D.MipLevels, a->Tex2D.FirstArraySlice, a->Tex2D.ArraySize) ?
             sizeof(osvgpu_umd_srv) : (SIZE_T)-1;
+    /* FP16 cube backing is transfer-only until the cube view path exists. */
+    if ((r->desc.flags & OSVGPU_UMD_RESOURCE_TILED_ARRAY) &&
+        r->desc.format == OSVGPU_DXGI_FORMAT_RGBA16_FLOAT)
+        return (SIZE_T)-1;
     if (r->linear_mip_count || (r->desc.flags & OSVGPU_UMD_RESOURCE_TILED_ARRAY))
         return osvgpu_array_srv_status(r, a) != E_INVALIDARG ?
             sizeof(osvgpu_umd_srv) : (SIZE_T)-1;

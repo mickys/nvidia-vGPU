@@ -2991,6 +2991,8 @@ static NTSTATUS APIENTRY osvgpu_wddm_query_adapter_info(
             info->features |= OSVGPU_UMD_FEATURE_RG32_ARRAY_STORAGE;
         if (OSVGPU_INTERNAL_BC1_SRGB_SAMPLE)
             info->features |= OSVGPU_UMD_FEATURE_BC1_SRGB_SAMPLE;
+        if (OSVGPU_INTERNAL_FP16_CUBE_STORAGE)
+            info->features |= OSVGPU_UMD_FEATURE_FP16_CUBE_STORAGE;
         if (OSVGPU_INTERNAL_BC3_MIP_SAMPLE)
             info->features |= OSVGPU_UMD_FEATURE_BC3_MIP_SAMPLE;
         osvgpu_wddm_record_qai(qai_sequence, L"Status", STATUS_SUCCESS);
@@ -5527,6 +5529,7 @@ static NTSTATUS APIENTRY osvgpu_wddm_create_allocation(
         struct osvgpu_mip_layout layout;
         if (owns_backing_pages ||
             (desc->format == OSVGPU_DXGI_FORMAT_RG32_FLOAT && !OSVGPU_INTERNAL_RG32_ARRAY_STORAGE) ||
+            (desc->format == OSVGPU_DXGI_FORMAT_RGBA16_FLOAT && !OSVGPU_INTERNAL_FP16_CUBE_STORAGE) ||
             osvgpu_array_layout_from_resource(desc, &layout))
             return osvgpu_wddm_mode_result(1, STATUS_INVALID_PARAMETER);
     } else if (desc->flags & OSVGPU_UMD_RESOURCE_TILED_MIPS) {
@@ -6570,8 +6573,9 @@ static NTSTATUS osvgpu_wddm_render_textured_private(HANDLE context_handle, INOUT
             !allocation->backing_mdl)
             return STATUS_INVALID_PARAMETER;
         if ((allocation->desc.flags & OSVGPU_UMD_RESOURCE_TILED_ARRAY) &&
-            allocation->desc.format == OSVGPU_DXGI_FORMAT_RG32_FLOAT &&
-            (!slice || i != draw->target))
+            (allocation->desc.format == OSVGPU_DXGI_FORMAT_RGBA16_FLOAT ||
+             (allocation->desc.format == OSVGPU_DXGI_FORMAT_RG32_FLOAT &&
+              (!slice || i != draw->target))))
             return STATUS_NOT_SUPPORTED;
         if ((allocation->desc.flags & OSVGPU_UMD_RESOURCE_TILED_ARRAY) &&
             (allocation->desc.version != OSVGPU_UMD_RESOURCE_TILED_ARRAY_VERSION ||

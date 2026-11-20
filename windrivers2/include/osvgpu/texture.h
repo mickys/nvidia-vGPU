@@ -299,7 +299,8 @@ static inline int osvgpu_array_texture_header(const struct osvgpu_draw_allocatio
     uint32_t bytes, words[8] = {0};
     const uint64_t limit = UINT64_C(1) << 48;
 
-    if (!output || !a->gpu_va || (a->gpu_va & 511) || a->gpu_va >= limit ||
+    if (a->format == OSVGPU_DXGI_FORMAT_RGBA16_FLOAT ||
+        !output || !a->gpu_va || (a->gpu_va & 511) || a->gpu_va >= limit ||
         a->bytes > limit - a->gpu_va ||
         a->flags != (OSVGPU_UMD_RESOURCE_TILED_MIPS | OSVGPU_UMD_RESOURCE_TILED_ARRAY |
             (layers << OSVGPU_UMD_RESOURCE_LAYER_SHIFT) | (mips << OSVGPU_UMD_RESOURCE_MIP_SHIFT)) ||

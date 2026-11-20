@@ -105,13 +105,13 @@ static NTSTATUS osvgpu_wddm_setup_twod(osvgpu_wddm_adapter *adapter)
     return (NTSTATUS)setup_status;
 }
 
-static MDL mdls[24];
+static MDL mdls[25];
 static unsigned mdl_count;
 static UCHAR owned_storage[110 * PAGE_SIZE];
 static UCHAR rebind_storage[5][469 * PAGE_SIZE];
 static unsigned rebind_backings;
 static BOOLEAN testing_rebind;
-static DECLSPEC_ALIGN(PAGE_SIZE) UCHAR external_storage[110 * PAGE_SIZE];
+static DECLSPEC_ALIGN(PAGE_SIZE) UCHAR external_storage[3072 * PAGE_SIZE];
 static PVOID producer_view, pinned_view;
 static unsigned probe_calls;
 
@@ -155,7 +155,7 @@ static void probe_external(PMDL mdl, KPROCESSOR_MODE mode, LOCK_OPERATION operat
     ++probe_calls;
 }
 
-static ULONGLONG pool[26][128];
+static ULONGLONG pool[27][128];
 static unsigned pool_count;
 
 static PVOID allocate_pool(SIZE_T bytes)
@@ -609,6 +609,7 @@ static void check_flip_caps(osvgpu_wddm_adapter *adapter)
           info.version == OSVGPU_UMD_ADAPTER_INFO_VERSION &&
           info.size == sizeof(info) && info.device_id == OSVGPU_PCI_DEVICE_W11_04);
     CHECK(info.features == (OSVGPU_UMD_FEATURE_RG32_FLOAT |
+          (OSVGPU_INTERNAL_FP16_CUBE_STORAGE ? OSVGPU_UMD_FEATURE_FP16_CUBE_STORAGE : 0) |
           (OSVGPU_INTERNAL_RG32_ARRAY_STORAGE ? OSVGPU_UMD_FEATURE_RG32_ARRAY_STORAGE : 0) |
           OSVGPU_UMD_FEATURE_COPY_PAGE | OSVGPU_UMD_FEATURE_GRAPHICS_CLEAR |
           OSVGPU_UMD_FEATURE_TILED_ARRAY | OSVGPU_UMD_FEATURE_ARRAY_SAMPLE |
@@ -1064,6 +1065,53 @@ static void check_primary_rebind(osvgpu_wddm_device *device,
         widths[0], height, count);
 }
 
+static void check_fp16_cube_allocation(void)
+{
+    ULONG message[8] = {0}, send[4] = {0};
+    osvgpu_wddm_adapter adapter = {.message_page = message, .send_page = send};
+    InitializeListHead(&adapter.allocations);
+    const osvgpu_umd_resource_desc stock = {
+        .magic = OSVGPU_UMD_RESOURCE_MAGIC, .version = OSVGPU_UMD_RESOURCE_TILED_ARRAY_VERSION,
+        .size = sizeof(stock), .width = 512, .height = 512, .pitch = 4096,
+        .format = OSVGPU_DXGI_FORMAT_RGBA16_FLOAT, .allocation_bytes = 12582912,
+        .flags = OSVGPU_UMD_RESOURCE_TILED_MIPS | OSVGPU_UMD_RESOURCE_TILED_ARRAY |
+            (1u << OSVGPU_UMD_RESOURCE_MIP_SHIFT) | (6u << OSVGPU_UMD_RESOURCE_LAYER_SHIFT),
+        .user_address = (ULONG_PTR)external_storage,
+    };
+    osvgpu_umd_resource_desc desc = stock;
+    DXGK_ALLOCATIONINFO info = {.pPrivateDriverData = &desc, .PrivateDriverDataSize = sizeof(desc)};
+    DXGKARG_CREATEALLOCATION create = {.NumAllocations = 1, .pAllocationInfo = &info};
+    const unsigned initial_probes = probe_calls;
+    desc.pitch += 64;
+    CHECK(osvgpu_wddm_create_allocation(&adapter, &create) == STATUS_INVALID_PARAMETER);
+    desc = stock;
+    desc.allocation_bytes -= PAGE_SIZE;
+    CHECK(osvgpu_wddm_create_allocation(&adapter, &create) == STATUS_INVALID_PARAMETER);
+    desc = stock;
+    desc.flags ^= 1u << OSVGPU_UMD_RESOURCE_LAYER_SHIFT;
+    CHECK(osvgpu_wddm_create_allocation(&adapter, &create) == STATUS_INVALID_PARAMETER);
+    desc = stock;
+    desc.version = OSVGPU_UMD_RESOURCE_VERSION;
+    CHECK(osvgpu_wddm_create_allocation(&adapter, &create) == STATUS_INVALID_PARAMETER);
+    CHECK(probe_calls == initial_probes && IsListEmpty(&adapter.allocations));
+    desc = stock;
+    if (OSVGPU_INTERNAL_FP16_CUBE_STORAGE) {
+        CHECK(osvgpu_wddm_create_allocation(&adapter, &create) == STATUS_SUCCESS);
+        retiring = info.hAllocation;
+        CHECK(retiring && !retiring->owns_backing_pages &&
+            info.Size == stock.allocation_bytes && retiring->page_count == 3072);
+        CHECK(probe_calls == initial_probes + 1);
+        DXGKARG_DESTROYALLOCATION destroy = {.NumAllocations = 1, .pAllocationList = &info.hAllocation};
+        CHECK(osvgpu_wddm_destroy_allocation(&adapter, &destroy) == STATUS_SUCCESS);
+    } else {
+        CHECK(osvgpu_wddm_create_allocation(&adapter, &create) == STATUS_INVALID_PARAMETER);
+        CHECK(probe_calls == initial_probes);
+    }
+    CHECK(IsListEmpty(&adapter.allocations));
+    printf("KMD FP16 cube gate=%u, malformed descriptors rejected before pinning\n",
+        OSVGPU_INTERNAL_FP16_CUBE_STORAGE);
+}
+
 void mainCRTStartup(void)
 {
     check_bc1_draw_allocation();
@@ -1169,5 +1217,6 @@ void mainCRTStartup(void)
     check_shared_lifetime(0, 0);
     check_shared_lifetime(1, OSVGPU_DXGI_FORMAT_BGRA8_SRGB);
     CHECK(owned_page_frees == initial_owned_frees && owned_mdl_frees == initial_owned_frees);
+    check_fp16_cube_allocation();
     ExitProcess(0);
 }

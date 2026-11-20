@@ -1922,8 +1922,12 @@ static HRESULT osvgpu_open_adapter(D3D10DDIARG_OPENADAPTER *args)
 static BOOL osvgpu_try_tiled_array_layout(const osvgpu_umd_device *device,
     const D3D10DDIARG_CREATERESOURCE *args, struct osvgpu_mip_layout *layout, UINT *bytes)
 {
+    const UINT feature = args->ResourceDimension == D3D10DDIRESOURCE_TEXTURECUBE ?
+        OSVGPU_UMD_FEATURE_FP16_CUBE_STORAGE : OSVGPU_UMD_FEATURE_TILED_ARRAY;
     return args->ArraySize > 1 && args->Usage == D3D10_DDI_USAGE_DEFAULT &&
-        (device->adapter->adapter_info.features & OSVGPU_UMD_FEATURE_TILED_ARRAY) &&
+        (args->Format != DXGI_FORMAT_R16G16B16A16_FLOAT ||
+         args->ResourceDimension == D3D10DDIRESOURCE_TEXTURECUBE) &&
+        device->adapter && (device->adapter->adapter_info.features & feature) &&
         !osvgpu_color_array_layout_make(args->Format, args->pMipInfoList[0].TexelWidth,
             args->pMipInfoList[0].TexelHeight,
             args->MipLevels, args->ArraySize, layout, bytes);
@@ -2090,7 +2094,13 @@ static SIZE_T APIENTRY osvgpu_calc_private_resource_size(
         } else return (SIZE_T)-1;
         return sizeof(osvgpu_umd_resource);
     }
-    if (args->ResourceDimension != D3D10DDIRESOURCE_TEXTURE2D) {
+    const BOOL cube = args->ResourceDimension == D3D10DDIRESOURCE_TEXTURECUBE;
+    if (cube && (args->Format != DXGI_FORMAT_R16G16B16A16_FLOAT ||
+        args->Usage != D3D10_DDI_USAGE_DEFAULT || args->BindFlags != D3D10_DDI_BIND_SHADER_RESOURCE ||
+        args->MapFlags || args->MiscFlags || args->pPrimaryDesc || !args->pInitialDataUP ||
+        args->ArraySize != 6 || args->SampleDesc.Count != 1 || args->SampleDesc.Quality))
+        return (SIZE_T)-1;
+    if (!cube && args->ResourceDimension != D3D10DDIRESOURCE_TEXTURE2D) {
 #if OSVGPU_DDI_TRACE
         osvgpu_trace_ddi("ResourceCalc rejected dimension\r\n",
                          sizeof("ResourceCalc rejected dimension\r\n") - 1);
@@ -2180,7 +2190,7 @@ static SIZE_T APIENTRY osvgpu_calc_private_resource_size(
     const BOOL rg32 = args->Format == DXGI_FORMAT_R32G32_FLOAT;
     if (rg32 && !osvgpu_rg32_float_capable(device))
         return (SIZE_T)-1;
-    if (osvgpu_color_is_offscreen_float(args->Format) &&
+    if (!cube && osvgpu_color_is_offscreen_float(args->Format) &&
         (args->MipLevels != 1 || args->MiscFlags || args->pMipInfoList[0].TexelDepth != 1 ||
          (args->Usage == D3D10_DDI_USAGE_DEFAULT && args->MapFlags)))
         return (SIZE_T)-1;
@@ -2201,8 +2211,8 @@ static SIZE_T APIENTRY osvgpu_calc_private_resource_size(
                  !osvgpu_rgba8_is_srgb(args->Format)) || args->BindFlags ||
                 !args->MapFlags || (args->MapFlags & ~access))
                 return (SIZE_T)-1;
-        } else if (args->Format != DXGI_FORMAT_R8G8B8A8_UNORM ||
-                   args->BindFlags != D3D10_DDI_BIND_SHADER_RESOURCE || args->MapFlags) {
+        } else if (!cube && (args->Format != DXGI_FORMAT_R8G8B8A8_UNORM ||
+                   args->BindFlags != D3D10_DDI_BIND_SHADER_RESOURCE || args->MapFlags)) {
             return (SIZE_T)-1;
         }
         UINT array_bytes;
@@ -2210,7 +2220,7 @@ static SIZE_T APIENTRY osvgpu_calc_private_resource_size(
         const UINT height = args->pMipInfoList[0].TexelHeight;
         if (args->MiscFlags || args->pPrimaryDesc ||
             (!osvgpu_try_tiled_array_layout(device, args, &layout, &array_bytes) &&
-                (rg32 || !osvgpu_linear_mip_layout(width, height, args->MipLevels,
+                (cube || rg32 || !osvgpu_linear_mip_layout(width, height, args->MipLevels,
                     args->ArraySize, &layout))))
             return (SIZE_T)-1;
         for (UINT mip = 0; mip < layout.count; ++mip) {
