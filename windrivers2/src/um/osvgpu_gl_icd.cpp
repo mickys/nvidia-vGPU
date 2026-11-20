@@ -231,6 +231,30 @@ bool owns_monitor(IDXGIAdapter1 *adapter, HMONITOR monitor)
     return false;
 }
 
+// DXGI factories snapshot adapters. A fresh enumeration finds the selected
+// adapter by LUID and observes its currently attached outputs.
+bool adapter_owns_current_output(LUID luid, HMONITOR monitor)
+{
+    IDXGIFactory1 *factory = nullptr;
+    if (!monitor || FAILED(CreateDXGIFactory1(__uuidof(IDXGIFactory1),
+            reinterpret_cast<void **>(&factory))))
+        return false;
+    bool owns = false;
+    IDXGIAdapter1 *adapter = nullptr;
+    for (UINT i = 0; factory->EnumAdapters1(i, &adapter) == S_OK; ++i) {
+        DXGI_ADAPTER_DESC1 desc = {};
+        const bool selected = SUCCEEDED(adapter->GetDesc1(&desc)) &&
+            desc.AdapterLuid.LowPart == luid.LowPart && desc.AdapterLuid.HighPart == luid.HighPart;
+        if (selected)
+            owns = owns_monitor(adapter, monitor);
+        adapter->Release();
+        if (selected)
+            break;
+    }
+    factory->Release();
+    return owns;
+}
+
 enum class TextureMode : unsigned { none, modulate, decal, replace_rgba, replace_rgb, count };
 
 using StipplePattern = std::array<GLuint, 32>;
@@ -594,6 +618,7 @@ struct ListLock {
 // Window color/depth storage has a lifetime independent of an HDC alias.
 struct Drawable {
     HWND window;
+    HMONITOR initial_fallback = nullptr;
     Drawable *next = nullptr;
     IDXGISwapChain *swap = nullptr;
     ID3D11Texture2D *target = nullptr, *readback = nullptr;
@@ -658,7 +683,7 @@ struct Context {
     IDXGIFactory1 *factory = nullptr;
     Drawable *drawable = nullptr, *drawables = nullptr;
     wchar_t drawable_property[64] = {};
-    HMONITOR device_monitor = nullptr;
+    LUID adapter_luid = {};
     ID3D11VertexShader *vs = nullptr;
     ID3D11PixelShader *pixel_shaders[2][2][2][2][static_cast<unsigned>(TextureMode::count)] = {};
     ID3D11Buffer *fragment_buffer = nullptr;
@@ -984,6 +1009,13 @@ struct Context {
         // Retain rendering on the first OSVGPU for windows on another adapter.
         if (!selected)
             return static_cast<DWORD>(DXGI_ERROR_NOT_FOUND);
+        DXGI_ADAPTER_DESC1 selected_desc = {};
+        hr = selected->GetDesc1(&selected_desc);
+        if (FAILED(hr)) {
+            selected->Release();
+            return static_cast<DWORD>(hr);
+        }
+        const bool attached = owns_monitor(selected, monitor);
         const D3D_FEATURE_LEVEL level = D3D_FEATURE_LEVEL_10_0;
         hr = D3D11CreateDevice(selected, D3D_DRIVER_TYPE_UNKNOWN, nullptr,
             D3D11_CREATE_DEVICE_BGRA_SUPPORT, &level, 1, D3D11_SDK_VERSION,
@@ -999,7 +1031,8 @@ struct Context {
             if (!(support & D3D11_FORMAT_SUPPORT_DEPTH_STENCIL))
                 return static_cast<DWORD>(DXGI_ERROR_UNSUPPORTED);
         }
-        device_monitor = MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST);
+        adapter_luid = selected_desc.AdapterLuid;
+        drawable->initial_fallback = attached ? nullptr : monitor;
         return ERROR_SUCCESS;
     }
 
@@ -5927,15 +5960,20 @@ ICD const osvgpu_gl_dispatch *APIENTRY DrvSetContext(HDC dc, osvgpu_gl_context_h
     }
     auto *drawable = context->find_drawable(window);
     const bool migrating = context->drawable && context->drawable != drawable;
-    if (migrating) {
-        // The retained surfaces belong to one device. This increment only
-        // migrates between windows on the same display and with private storage.
-        if (context->device_monitor &&
-            context->device_monitor != MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST)) {
+    bool owned_output = false;
+    if (context->tried_device && context->device_error == ERROR_SUCCESS) {
+        const HMONITOR monitor = MonitorFromWindow(window, MONITOR_DEFAULTTONULL);
+        // Keep the legacy fallback for the original active drawable only.
+        const bool initial_fallback = !migrating && drawable && drawable->initial_fallback &&
+            monitor == drawable->initial_fallback;
+        owned_output = adapter_owns_current_output(context->adapter_luid, monitor);
+        if (!owned_output && !initial_fallback) {
             ReleaseSRWLockExclusive(&contexts_lock);
             SetLastError(ERROR_INVALID_PIXEL_FORMAT);
             return nullptr;
         }
+    }
+    if (migrating) {
         for (auto *other = contexts; other; other = other->next) {
             if (other != context && other->find_drawable(window)) {
                 ReleaseSRWLockExclusive(&contexts_lock);
@@ -5962,21 +6000,21 @@ ICD const osvgpu_gl_dispatch *APIENTRY DrvSetContext(HDC dc, osvgpu_gl_context_h
             current->flush_binding();
         current->bound = false;
     }
-    if (migrating) {
-        if (context->device_error != ERROR_SUCCESS) {
-            // A failed initialization never created drawable storage or shaders.
-            if (context->immediate) context->immediate->Release();
-            if (context->device) context->device->Release();
-            if (context->factory) context->factory->Release();
-            context->immediate = nullptr;
-            context->device = nullptr;
-            context->factory = nullptr;
-            context->tried_device = false;
-            context->device_error = ERROR_SUCCESS;
-        } else if (context->immediate) {
-            context->immediate->OMSetRenderTargets(0, nullptr, nullptr);
-        }
+    if (context->device_error != ERROR_SUCCESS) {
+        // An unsuccessful initialization has no drawable storage or shaders.
+        if (context->immediate) context->immediate->Release();
+        if (context->device) context->device->Release();
+        if (context->factory) context->factory->Release();
+        context->immediate = nullptr;
+        context->device = nullptr;
+        context->factory = nullptr;
+        context->tried_device = false;
+        context->device_error = ERROR_SUCCESS;
+    } else if (migrating && context->immediate) {
+        context->immediate->OMSetRenderTargets(0, nullptr, nullptr);
     }
+    if (owned_output)
+        drawable->initial_fallback = nullptr;
     current = context;
     current->dc = dc;
     current->drawable = drawable;
