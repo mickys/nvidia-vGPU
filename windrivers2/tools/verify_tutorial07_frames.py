@@ -7,6 +7,8 @@ from pathlib import Path
 import re
 import struct
 
+from tutorial07_bmp import read_bgra
+
 
 RGB_TOLERANCE = 1  # Maximum channel delta in G02 round 11 and 14 WARP/NVIDIA pairs.
 BACKGROUND = (25, 25, 112)
@@ -24,14 +26,9 @@ READ = re.compile(r"point=(\d+),(\d+) observed=([0-9a-fA-F]{1,8}) expected=[0-9a
 
 
 def read_bmp(path, size):
-    data = path.read_bytes()
-    if len(data) != 54 + 4 * size * size or data[:2] != b"BM":
-        raise ValueError(f"{path}: invalid BMP signature or length")
-    if struct.unpack_from("<I", data, 2)[0] != len(data) or struct.unpack_from(
-        "<IIiiHHI", data, 10
-    ) != (54, 40, size, -size, 1, 32, 0):
-        raise ValueError(f"{path}: expected a {size}x{size} top-down uncompressed 32-bit BMP")
-    return [(r, g, b) for b, g, r, _ in struct.iter_unpack("BBBB", data[54:])]
+    return [(r, g, b) for b, g, r, _ in struct.iter_unpack(
+        "BBBB", read_bgra(path, size, size)
+    )]
 
 
 def delta(a, b):
