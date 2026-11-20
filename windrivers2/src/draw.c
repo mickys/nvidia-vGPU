@@ -83,7 +83,8 @@ int osvgpu_draw_validate(const struct osvgpu_wddm_draw *d,
     if(!d || !alloc || !n || n>OSVGPU_DRAW_MAX_ALLOCATIONS ||
         d->magic!=OSVGPU_WDDM_COMMAND_MAGIC || d->version!=OSVGPU_WDDM_COMMAND_VERSION ||
         d->size!=sizeof(*d) || d->operation!=OSVGPU_WDDM_COMMAND_DRAW ||
-        (d->depth_control & ~OSVGPU_DRAW_DEPTH_CONTROL_MASK) || (d->flags&~OSVGPU_DRAW_FLAGS_MASK) || !d->count || !d->instances ||
+        (d->depth_control & ~OSVGPU_DRAW_DEPTH_CONTROL_MASK) || (d->flags & ~(OSVGPU_DRAW_FLAGS_MASK |
+            (OSVGPU_INTERNAL_ALPHA_COVERAGE_1X ? OSVGPU_DRAW_ALPHA_COVERAGE : 0u))) || !d->count || !d->instances ||
         d->buffer_count>32 || d->attribute_count>32)
         return reject(reason,1,OSVGPU_DRAW_INVALID);
     if(!osvgpu_blend_valid(&d->blend))return reject(reason,12,OSVGPU_DRAW_INVALID);
@@ -124,6 +125,10 @@ int osvgpu_draw_validate(const struct osvgpu_wddm_draw *d,
                         sample_mask == OSVGPU_DRAW_SAMPLE_MASK))
         return reject(reason,3,OSVGPU_DRAW_INVALID);
     const int msaa = rt->flags == OSVGPU_UMD_RESOURCE_RGBA8_4X;
+    if ((d->flags & OSVGPU_DRAW_ALPHA_COVERAGE) &&
+        (msaa || depth_only || no_ps || !OSVGPU_ESCAPE_FORMAT_IS_RGBA8(d->format) ||
+         (d->flags & OSVGPU_DRAW_WIREFRAME) || (d->topology != 4 && d->topology != 5)))
+        return reject(reason,3,OSVGPU_DRAW_UNSUPPORTED);
     if (msaa &&
         ((d->depth_control & OSVGPU_DRAW_STENCIL_ENABLE) ||
          (d->flags & OSVGPU_DRAW_WIREFRAME) ||
@@ -786,6 +791,8 @@ static int osvgpu_encode_c997_draw_internal(const struct osvgpu_wddm_draw *d,
     /* Count the variable tail before writing to the scheduler buffer. */
     size_t tail=16u + (indexed?11u:3u) + OSVGPU_C997_PROGRAM_DWORDS +
         (d->ps==OSVGPU_DRAW_UNBOUND?2u:OSVGPU_C997_PROGRAM_DWORDS);
+    const int alpha_coverage = !!(d->flags & OSVGPU_DRAW_ALPHA_COVERAGE);
+    if (alpha_coverage) tail += 8u;
     if (geometry) tail += OSVGPU_C997_PROGRAM_DWORDS + 2u + OSVGPU_DRAW_CBUF_SLOTS;
     tail+=d->blend.enable?15u:0u;
     tail+=bias_enabled?7u:0u;
@@ -886,6 +893,13 @@ static int osvgpu_encode_c997_draw_internal(const struct osvgpu_wddm_draw *d,
         vertex_method(push, &n, 0x11e0, positions, 4);
         vertex_method(push, &n, 0x0fbc, sample_mask ? mask : full_mask, 4);
     }
+    if (alpha_coverage) {
+        /* The target enables AA rasterization in 1x mode. Qualify coverage
+         * by AA enable and the pixel shader's sample-mask output state. */
+        const uint32_t coverage_override = 3, enable = 1;
+        vertex_method(push, &n, 0x16b4, &coverage_override, 1);
+        vertex_method(push, &n, 0x153c, &enable, 1);
+    }
     static const uint32_t topology[6]={0,0,1,3,4,5};
     v[0]=topology[d->topology]|(1u<<9);v[1]=d->instances;
     vertex_method(push,&n,0x0260,v,2); /* first primitive and instance, hardware iteration */
@@ -910,6 +924,12 @@ static int osvgpu_encode_c997_draw_internal(const struct osvgpu_wddm_draw *d,
         vertex_method(push, &n, 0x11e0, centers, 4);
         if (sample_mask)
             vertex_method(push, &n, 0x0fbc, full_mask, 4);
+    }
+    if (alpha_coverage) {
+        const uint32_t disable = 0;
+        vertex_method(push, &n, 0x153c, &disable, 1);
+        /* Leave no A2C qualification state for subsequent draws. */
+        vertex_method(push, &n, 0x16b4, &disable, 1);
     }
     *written=n;return 0;
 }
@@ -938,7 +958,7 @@ int osvgpu_encode_c997_geometry_draw(const struct osvgpu_wddm_geometry_draw *pac
         base.first_instance || base.depth_control || base.cb_mask[0] || base.cb_mask[1] ||
         base.blend.enable || base.blend.write_mask != 15 || alloc[base.target].flags ||
         base.format != OSVGPU_ESCAPE_FORMAT_R8G8B8A8_UNORM ||
-        (base.flags & (OSVGPU_DRAW_DEPTH_ONLY | OSVGPU_DRAW_WIREFRAME)) ||
+        (base.flags & (OSVGPU_DRAW_DEPTH_ONLY | OSVGPU_DRAW_WIREFRAME | OSVGPU_DRAW_ALPHA_COVERAGE)) ||
         base.buffer_count != 1 || base.attribute_count != 1 ||
         base.buffers[0].stride != 16 || base.buffers[0].offset ||
         base.attributes[0].reg || base.attributes[0].slot || base.attributes[0].offset ||
@@ -975,7 +995,7 @@ static int build_mrt_state(const struct osvgpu_wddm_mrt_draw *packet,
     size_t allocation_count, struct osvgpu_wddm_draw *base,
     uint32_t *state,size_t *state_words,uint32_t *reason)
 {
-    if(packet->target_count<2 || packet->target_count>OSVGPU_DRAW_COLOR_TARGETS ||
+    if ((packet->draw.flags & OSVGPU_DRAW_ALPHA_COVERAGE) || packet->target_count<2 || packet->target_count>OSVGPU_DRAW_COLOR_TARGETS ||
        (packet->draw.flags&(OSVGPU_DRAW_DEPTH_ONLY|OSVGPU_DRAW_BATCHED_BACKING)))
         return reject(reason,1,OSVGPU_DRAW_INVALID);
     *base=packet->draw;

@@ -254,7 +254,18 @@ static BOOL osvgpu_blend_packet(const osvgpu_umd_device *device, UINT target,
     const D3D10_DDI_RENDER_TARGET_BLEND_DESC1 *rt = state ?
         &state->desc.RenderTarget[state->desc.IndependentBlendEnable ? target : 0] : NULL;
     b.write_mask = rt ? rt->RenderTargetWriteMask : 15;
-    if (state && state->desc.AlphaToCoverageEnable) return FALSE;
+    if (state && state->desc.AlphaToCoverageEnable) {
+        const osvgpu_umd_rtv *view = device->render_targets[0];
+        if (!OSVGPU_INTERNAL_ALPHA_COVERAGE_1X || !device->adapter ||
+            !(device->adapter->adapter_info.features & OSVGPU_UMD_FEATURE_ALPHA_COVERAGE_1X) ||
+            device->render_target_count != 1 || !view || !view->resource ||
+            view->resource->desc.flags == OSVGPU_UMD_RESOURCE_RGBA8_4X ||
+            (device->raster_state && device->raster_state->desc.FillMode != D3D10_DDI_FILL_SOLID) ||
+            !OSVGPU_ESCAPE_FORMAT_IS_RGBA8(view->format) ||
+            (device->topology != D3D10_DDI_PRIMITIVE_TOPOLOGY_TRIANGLELIST &&
+             device->topology != D3D10_DDI_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP))
+            return FALSE;
+    }
     if (rt && rt->BlendEnable) {
         b.enable=1;b.color_op=rt->BlendOp;
         b.color_src=rt->SrcBlend;b.color_dst=rt->DestBlend;
@@ -393,6 +404,7 @@ static HRESULT osvgpu_build_draw_internal(osvgpu_umd_device *device,UINT count,U
             device->vertex_offsets[0] || device->vertex_strides[0] != 16 ||
             device->topology != D3D10_DDI_PRIMITIVE_TOPOLOGY_TRIANGLELIST ||
             (raster && raster->desc.FillMode != D3D10_DDI_FILL_SOLID) ||
+            (device->blend_state && device->blend_state->desc.AlphaToCoverageEnable) ||
             !osvgpu_blend_packet(device, 0, &blend) || blend.enable || blend.write_mask != 15 ||
             !osvgpu_geometry_linkage(vs, gs, ps))
             return OSVGPU_DRAW_REJECTION();
@@ -437,6 +449,8 @@ static HRESULT osvgpu_build_draw_internal(osvgpu_umd_device *device,UINT count,U
     status=osvgpu_submit_pending_render(device);if(FAILED(status))return status;
     memset(&command,0,sizeof(command));
     if(!osvgpu_blend_packet(device,0,&command.blend))return OSVGPU_DRAW_REJECTION();
+    if (device->blend_state && device->blend_state->desc.AlphaToCoverageEnable)
+        command.flags |= OSVGPU_DRAW_ALPHA_COVERAGE;
     command.magic=OSVGPU_WDDM_COMMAND_MAGIC;command.version=OSVGPU_WDDM_COMMAND_VERSION;
     command.size=sizeof(command);command.operation=OSVGPU_WDDM_COMMAND_DRAW;
     command.flags |= target_slice << OSVGPU_DRAW_RT_LAYER_SHIFT;
