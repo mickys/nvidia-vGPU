@@ -38,10 +38,15 @@ static constexpr Color one_red_sample = {{255, 0, 765, 1020}};
 
 static bool readback(ID3D11Device *device, ID3D11DeviceContext *ctx,
     ID3D11Texture2D *source, ID3D11Texture2D *resolved, ID3D11Texture2D *staging,
-    const char *label, Color expected, UINT samples = 1, bool edge = false, Sweep *sweep = nullptr)
+    const char *label, Color expected, UINT samples = 1, bool edge = false, Sweep *sweep = nullptr,
+    bool *oracle_mismatch = nullptr)
 {
-    if (resolved)
+    if (resolved) {
         ctx->ResolveSubresource(resolved, 0, source, 0, format);
+        ctx->Flush();
+        if (!check("ResolveSubresource submission device status", device->GetDeviceRemovedReason()))
+            return false;
+    }
     ctx->CopyResource(staging, resolved ? resolved : source);
     D3D11_MAPPED_SUBRESOURCE map = {};
     if (!check("Readback Map", ctx->Map(staging, 0, D3D11_MAP_READ, 0, &map)))
@@ -52,6 +57,7 @@ static bool readback(ID3D11Device *device, ID3D11DeviceContext *ctx,
             height / 2 * map.RowPitch + width / 2 * 4;
         sweep->covered = center[0] != 0;
     }
+    bool pixel_mismatch = false;
     for (UINT y = 0; ok && y < height; ++y) {
         const auto *row = static_cast<const BYTE *>(map.pData) + y * map.RowPitch;
         for (UINT x = 0; x < width; ++x) {
@@ -78,6 +84,7 @@ static bool readback(ID3D11Device *device, ID3D11DeviceContext *ctx,
                     pixel[c] > (value.rgba[c] + divisor - 1) / divisor) {
                     printf("%s mismatch (%u,%u) channel %u: got %u expected %u/%u\n",
                         label, x, y, c, pixel[c], value.rgba[c], divisor);
+                    pixel_mismatch = true;
                     ok = false;
                     break;
                 }
@@ -87,6 +94,8 @@ static bool readback(ID3D11Device *device, ID3D11DeviceContext *ctx,
     }
     ctx->Unmap(staging, 0);
     const bool healthy = check("GetDeviceRemovedReason", device->GetDeviceRemovedReason());
+    if (oracle_mismatch)
+        *oracle_mismatch = healthy && pixel_mismatch;
     printf("%s match=%u\n", label, ok);
     return ok && healthy;
 }
@@ -133,7 +142,7 @@ static bool report_module(const wchar_t *name)
     return true;
 }
 
-static int run(bool warp, bool qualify, bool wine_software)
+static int run(bool warp, bool qualify, bool wine_software, bool matrix)
 {
     ComPtr<IDXGIFactory1> factory;
     CHECK(CreateDXGIFactory1(IID_PPV_ARGS(&factory)));
@@ -164,6 +173,10 @@ static int run(bool warp, bool qualify, bool wine_software)
     CHECK(D3D11CreateDevice(adapter.Get(), D3D_DRIVER_TYPE_UNKNOWN, nullptr, 0,
         &requested, 1, D3D11_SDK_VERSION, &device, &actual, &ctx));
     if (!osvgpu_test_adapter_identity(device.Get(), adapter.Get()) || actual != requested)
+        return 1;
+    printf("FeatureLevel=0x%x\n", static_cast<UINT>(actual));
+    if (!report_module(L"d3d11.dll") || !report_module(L"dxgi.dll") ||
+        !report_module(L"d3dcompiler_47.dll"))
         return 1;
     if (qualify && !report_module(L"osvgpu-wddm-umd.dll"))
         return 1;
@@ -234,6 +247,94 @@ static int run(bool warp, bool qualify, bool wine_software)
     };
     if (!single_control())
         return 1;
+    if (matrix) {
+        static constexpr const char *colors[] = {
+            "float4(1,0,0,1)", "float4(0,1,0,1)",
+            "float4(0,0,1,1)", "float4(1,1,1,1)",
+        };
+        ComPtr<ID3D11PixelShader> shaders[ARRAYSIZE(colors)];
+        for (UINT i = 0; i < ARRAYSIZE(colors); ++i) {
+            const D3D_SHADER_MACRO macros[] = {{"DRAW_COLOR", colors[i]}, {nullptr, nullptr}};
+            CHECK(compile_shader("ps", "ps_4_0", macros, ps_code.ReleaseAndGetAddressOf()));
+            CHECK(device->CreatePixelShader(ps_code->GetBufferPointer(),
+                ps_code->GetBufferSize(), nullptr, &shaders[i]));
+        }
+
+        auto run_case = [&](UINT bind_flags, UINT quality) {
+            printf("Case bind=0x%x count=4 quality=0x%08x\n", bind_flags, quality);
+            D3D11_TEXTURE2D_DESC source_desc = desc;
+            source_desc.SampleDesc = {4, quality};
+            source_desc.BindFlags = bind_flags;
+            ComPtr<ID3D11Texture2D> source, resolved;
+            ComPtr<ID3D11RenderTargetView> rtv;
+            ComPtr<ID3D11ShaderResourceView> srv;
+            if (!check("Create 4x source", device->CreateTexture2D(&source_desc, nullptr, &source))) {
+                puts("Views, render, resolve and readback skipped");
+                return false;
+            }
+            D3D11_TEXTURE2D_DESC reported = {};
+            source->GetDesc(&reported);
+            printf("Created source bind=0x%x count=%u quality=0x%08x\n",
+                reported.BindFlags, reported.SampleDesc.Count, reported.SampleDesc.Quality);
+            if (reported.BindFlags != bind_flags || reported.SampleDesc.Count != 4 ||
+                reported.SampleDesc.Quality != quality)
+                return false;
+
+            D3D11_RENDER_TARGET_VIEW_DESC rt_desc = {};
+            rt_desc.Format = format;
+            rt_desc.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2DMS;
+            if (!check("Create 4x RTV", device->CreateRenderTargetView(source.Get(), &rt_desc, &rtv)))
+                return false;
+            if (bind_flags & D3D11_BIND_SHADER_RESOURCE) {
+                D3D11_SHADER_RESOURCE_VIEW_DESC sr_desc = {};
+                sr_desc.Format = format;
+                sr_desc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2DMS;
+                if (!check("Create 4x SRV", device->CreateShaderResourceView(source.Get(), &sr_desc, &srv)))
+                    return false;
+            }
+
+            D3D11_TEXTURE2D_DESC dest_desc = desc;
+            dest_desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+            if (!check("Create 1x resolve destination",
+                    device->CreateTexture2D(&dest_desc, nullptr, &resolved)))
+                return false;
+
+            auto render = [&](bool replicated) {
+                ctx->ClearRenderTargetView(rtv.Get(), clear_blue);
+                for (UINT i = 0; i < ARRAYSIZE(colors); ++i)
+                    draw(rtv.Get(), full_vs.Get(), shaders[i].Get(), replicated ? UINT_MAX : 1u << i);
+                ctx->Flush();
+                return check("Render submission device status", device->GetDeviceRemovedReason());
+            };
+            static constexpr Color unique_sum = {{510, 510, 510, 1020}};
+            static constexpr Color white = {{255, 255, 255, 255}};
+            const bool unique = render(false) && readback(device.Get(), ctx.Get(), source.Get(),
+                resolved.Get(), staging.Get(), "Unique samples oracle", unique_sum, 4);
+            const bool replicated = render(true) && readback(device.Get(), ctx.Get(), source.Get(),
+                resolved.Get(), staging.Get(), "Replicated white control", white);
+            // The second readback uses the same comparator and already-resolved pixels.
+            bool rejected = false;
+            if (replicated)
+                readback(device.Get(), ctx.Get(), resolved.Get(), nullptr, staging.Get(),
+                    "Unique samples oracle on replicated input", unique_sum, 4, false, nullptr, &rejected);
+            printf("Case result unique=%u replicated=%u oracle_rejected_replication=%u\n",
+                unique, replicated, rejected);
+            return unique && replicated && rejected;
+        };
+
+        bool all_passed = true;
+        for (UINT bind : {UINT(D3D11_BIND_RENDER_TARGET),
+                UINT(D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE)}) {
+            for (UINT quality : {0u, UINT(D3D11_STANDARD_MULTISAMPLE_PATTERN),
+                    UINT(D3D11_CENTER_MULTISAMPLE_PATTERN)}) {
+                const bool passed = run_case(bind, quality);
+                printf("Case outcome=%s\n", passed ? "pass" : "fail");
+                all_passed &= passed;
+            }
+        }
+        const bool final_control = single_control();
+        return all_passed && final_control ? 0 : 1;
+    }
     if (!has_4x) {
         puts("SKIP: 4x unavailable. 1x control passed.");
         return 2;
@@ -379,9 +480,10 @@ static int run(bool warp, bool qualify, bool wine_software)
 
 int main(int argc, char **argv)
 {
-    if (argc != 2 || (strcmp(argv[1], "--warp") && strcmp(argv[1], "--nvidia") &&
+    const bool matrix = argc == 3 && !strcmp(argv[2], "--matrix");
+    if ((argc != 2 && !matrix) || (strcmp(argv[1], "--warp") && strcmp(argv[1], "--nvidia") &&
         strcmp(argv[1], "--qualify-nvidia") && strcmp(argv[1], "--wine-software"))) {
-        fprintf(stderr, "Usage: %s --warp|--nvidia|--qualify-nvidia|--wine-software\n", argv[0]);
+        fprintf(stderr, "Usage: %s --warp|--nvidia|--qualify-nvidia|--wine-software [--matrix]\n", argv[0]);
         return 1;
     }
     setvbuf(stdout, nullptr, _IONBF, 0);
@@ -396,5 +498,5 @@ int main(int argc, char **argv)
         fputs("Use --wine-software in an isolated software Wine session.\n", stderr);
         return 1;
     }
-    return run(!strcmp(argv[1], "--warp"), qualify, wine_software);
+    return run(!strcmp(argv[1], "--warp"), qualify, wine_software, matrix);
 }
