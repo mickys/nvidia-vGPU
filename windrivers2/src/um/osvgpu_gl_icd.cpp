@@ -193,6 +193,12 @@ struct Vertex {
     GLfloat back_color[4];
 };
 
+struct BoundaryVertex {
+    Vertex vertex;
+    GLdouble user_distance;
+    bool edge;
+};
+
 struct FogState {
     GLfloat color[4] = {};
     GLfloat start = 0, end = 1, density = 1, mode = GL_EXP;
@@ -228,7 +234,7 @@ enum class TextureMode : unsigned { none, modulate, decal, replace_rgba, replace
 
 using StipplePattern = std::array<GLuint, 32>;
 
-enum class ListOp { polygon_stipple, begin, end, vertex, rectangle, raster_position, bitmap, translate, normal, color, material, shade, call, enable, disable, alpha_func, blend_func,
+enum class ListOp { polygon_mode, edge_flag, polygon_stipple, begin, end, vertex, rectangle, raster_position, bitmap, translate, normal, color, material, shade, call, enable, disable, alpha_func, blend_func,
                     tex_coord, bind_texture, tex_env, texture_upload, array_draw, fog, hint,
                     fog_coord, push_attrib, pop_attrib, color_material, light_model, clip_plane, tex_gen_mode,
                     clear, clear_color, clear_depth, clear_stencil, depth_mask, stencil_mask, scissor, stencil_func, stencil_op, color_mask, draw_buffer, read_buffer, scale, push_matrix, pop_matrix };
@@ -428,7 +434,8 @@ struct AlphaTest {
 
 struct ServerAttrib {
     StipplePattern stipple;
-    bool stipple_enabled;
+    bool stipple_enabled, edge;
+    GLenum polygon_mode[2];
     AlphaTest alpha_test;
     ScissorState scissor;
     StencilState stencil;
@@ -642,6 +649,8 @@ struct Context {
     ID3D11Buffer *vertex_buffer = nullptr;
     ID3D11RasterizerState *raster[2][2][3] = {};
     bool lighting = false, normalize = false, cull = false;
+    GLenum polygon_mode[2] = {GL_FILL, GL_FILL};
+    bool edge = true;
     GLenum shade = GL_SMOOTH, cull_face = GL_BACK, front_face = GL_CCW;
     Light lights[light_count] = {};
     Material front_material{}, back_material{};
@@ -686,11 +695,11 @@ struct Context {
         }
     }
 
-    HRESULT acquire_raster(ID3D11RasterizerState **out)
+    HRESULT acquire_raster(ID3D11RasterizerState **out, GLenum culled_face)
     {
         const unsigned winding = front_face == GL_CCW;
-        const auto mode = !cull || cull_face == GL_FRONT_AND_BACK ? D3D11_CULL_NONE :
-            cull_face == GL_FRONT ? D3D11_CULL_FRONT : D3D11_CULL_BACK;
+        const auto mode = culled_face == GL_NONE ? D3D11_CULL_NONE :
+            culled_face == GL_FRONT ? D3D11_CULL_FRONT : D3D11_CULL_BACK;
         auto &state = raster[scissor.enabled][winding][mode - D3D11_CULL_NONE];
         if (!state) {
             D3D11_RASTERIZER_DESC desc = {};
@@ -711,11 +720,15 @@ struct Context {
     GLint viewport_x = 0, viewport_y = 0;
     GLsizei viewport_width = 0, viewport_height = 0;
     Vertex vertices[max_vertices] = {};
+    bool edges[max_vertices];
+    std::unique_ptr<BoundaryVertex[]> polygon;
+    size_t polygon_count = 0, polygon_capacity = 0;
     UINT vertex_count = 0;
     Vertex loop_start = {};
     GLdouble loop_start_distance = 0;
     bool draw_failed = false;
     GLenum primitive = GL_TRIANGLES;
+    UINT strip_parity = 0;
     GLenum matrix_mode = GL_MODELVIEW;
     MatrixStack modelview{}, projection{};
     Matrix clip_transform = identity_matrix;
@@ -1522,6 +1535,11 @@ void APIENTRY get_state(GLenum name, Scalar *values)
     case GL_SHADE_MODEL: store(0, current->shade); break;
     case GL_CULL_FACE_MODE: store(0, current->cull_face); break;
     case GL_FRONT_FACE: store(0, current->front_face); break;
+    case GL_POLYGON_MODE:
+        store(0, current->polygon_mode[0]);
+        store(1, current->polygon_mode[1]);
+        break;
+    case GL_EDGE_FLAG: store(0, current->edge); break;
     case GL_MAX_LIGHTS: store(0, light_count); break;
     case GL_LIGHT_MODEL_TWO_SIDE: store(0, current->two_sided); break;
     case GL_LIGHT_MODEL_AMBIENT:
@@ -1895,6 +1913,35 @@ void APIENTRY shade_model(GLenum mode)
         set_error(GL_INVALID_ENUM);
     else if (!record_list_command({ListOp::shade, mode}))
         current->shade = mode;
+}
+
+void APIENTRY polygon_mode(GLenum face, GLenum mode)
+{
+    if (!outside_primitive())
+        return;
+    if ((face != GL_FRONT && face != GL_BACK && face != GL_FRONT_AND_BACK) ||
+        (mode != GL_POINT && mode != GL_LINE && mode != GL_FILL)) {
+        set_error(GL_INVALID_ENUM);
+        return;
+    }
+    if (record_list_command({ListOp::polygon_mode, face, mode}))
+        return;
+    if (face != GL_BACK)
+        current->polygon_mode[0] = mode;
+    if (face != GL_FRONT)
+        current->polygon_mode[1] = mode;
+}
+
+void APIENTRY edge_flag(GLboolean enabled)
+{
+    if (!record_list_command({ListOp::edge_flag, enabled}))
+        current->edge = enabled != GL_FALSE;
+}
+
+void APIENTRY edge_flag_vector(const GLboolean *enabled)
+{
+    if (enabled)
+        edge_flag(*enabled);
 }
 
 void APIENTRY cull_face(GLenum mode)
@@ -2298,6 +2345,7 @@ void begin_draw(GLenum mode)
 {
     current->drawing = true;
     current->primitive = mode;
+    current->strip_parity = 0;
     current->clip_transform = multiply(current->projection.top, current->modelview.top);
     if (current->clip_plane_enabled) {
         // Move the fixed eye-space plane into this draw's object coordinates.
@@ -2810,8 +2858,30 @@ void APIENTRY tex_sub_image2d(GLenum target, GLint level, GLint x, GLint y,
     submit_texture_upload({level, x, y, width, height, GL_NONE, {}}, format, pixels);
 }
 
+constexpr UINT polygon_clip_planes = 7;
+
+bool polygon_outline(GLenum primitive)
+{
+    return primitive >= GL_TRIANGLES &&
+        (current->polygon_mode[0] != GL_FILL || current->polygon_mode[1] != GL_FILL);
+}
+
 UINT primitive_vertex_limit(GLenum primitive)
 {
+    if (polygon_outline(primitive)) {
+        // Mixed modes submit one polygon at a time to preserve blending and depth order.
+        if (current->polygon_mode[0] != current->polygon_mode[1]) {
+            return primitive == GL_QUADS || primitive == GL_QUAD_STRIP ? 4 : 3;
+        }
+        constexpr UINT triangles = max_vertices / (3 + polygon_clip_planes);
+        constexpr UINT quads = max_vertices / (4 + polygon_clip_planes);
+        switch (primitive) {
+        case GL_TRIANGLES: return triangles * 3;
+        case GL_QUADS: return quads * 4;
+        case GL_QUAD_STRIP: return quads * 2 + 2;
+        default: return triangles + 2;
+        }
+    }
     return primitive == GL_LINE_LOOP ? max_vertices - 1 :
         primitive <= GL_TRIANGLES ? max_vertices :
         primitive == GL_QUADS ? max_vertices / 6 * 4 :
@@ -2822,7 +2892,7 @@ UINT primitive_batch_limit(GLenum primitive)
 {
     UINT limit = primitive_vertex_limit(primitive);
     // Split independent lines on pairs and strips at even winding parity.
-    if (primitive == GL_LINES || primitive == GL_TRIANGLE_STRIP)
+    if (primitive == GL_LINES || (primitive == GL_TRIANGLE_STRIP && limit > 3))
         limit &= ~1u;
     return limit;
 }
@@ -2904,10 +2974,42 @@ void generate_texture_coordinates(const GLfloat *position, GLfloat *uv)
     }
 }
 
+BoundaryVertex *append_polygon_vertex()
+{
+    auto &capacity = current->polygon_capacity;
+    const size_t count = current->polygon_count;
+    if (count == capacity) {
+        constexpr size_t max_capacity = SIZE_MAX / sizeof(BoundaryVertex);
+        const size_t next = !capacity ? 16 : capacity + std::min(capacity, max_capacity - capacity);
+        std::unique_ptr<BoundaryVertex[]> grown;
+        if (next > capacity)
+            grown.reset(new (std::nothrow) BoundaryVertex[next]);
+        if (!grown) {
+            set_error(GL_OUT_OF_MEMORY);
+            current->draw_failed = true;
+            return nullptr;
+        }
+        if (count)
+            std::copy_n(current->polygon.get(), count, grown.get());
+        current->polygon = std::move(grown);
+        capacity = next;
+    }
+    return &current->polygon[current->polygon_count++];
+}
+
 void emit_vertex(GLfloat x, GLfloat y, GLfloat z, GLfloat w)
 {
-    const UINT index = current->vertex_count++;
-    auto &vertex = current->vertices[index];
+    const bool collect = current->primitive == GL_POLYGON && polygon_outline(GL_POLYGON);
+    auto *entry = collect ? append_polygon_vertex() : nullptr;
+    if (collect && !entry)
+        return;
+    const UINT index = current->vertex_count;
+    if (!collect)
+        ++current->vertex_count;
+    auto &vertex = entry ? entry->vertex : current->vertices[index];
+    (entry ? entry->edge : current->edges[index]) = current->edge;
+    if (entry)
+        entry->user_distance = 0;
     memcpy(vertex.uv, current->uv, sizeof(vertex.uv));
     const GLfloat input[] = {x, y, z, w};
     generate_texture_coordinates(input, vertex.uv);
@@ -2916,7 +3018,7 @@ void emit_vertex(GLfloat x, GLfloat y, GLfloat z, GLfloat w)
         GLdouble distance = 0;
         for (unsigned i = 0; i < 4; ++i)
             distance += current->object_plane[i] * input[i];
-        current->clip_distances[index] = distance;
+        (entry ? entry->user_distance : current->clip_distances[index]) = distance;
     }
     if (current->fog.source == GL_FOG_COORDINATE_EXT) {
         vertex.fog_coord = current->fog_coord;
@@ -2959,6 +3061,7 @@ bool continue_primitive()
     const UINT count = current->vertex_count;
     const auto retain = [](UINT target, UINT source) {
         current->vertices[target] = current->vertices[source];
+        current->edges[target] = current->edges[source];
         if (current->clip_plane_enabled)
             current->clip_distances[target] = current->clip_distances[source];
     };
@@ -2969,6 +3072,8 @@ bool continue_primitive()
         current->vertex_count = 1;
         break;
     case GL_TRIANGLE_STRIP:
+        current->strip_parity ^= (count - 2) & 1u;
+        [[fallthrough]];
     case GL_QUAD_STRIP:
         retain(0, count - 2);
         retain(1, count - 1);
@@ -3080,7 +3185,125 @@ Vertex intersect_plane(const Vertex &a, const Vertex &b, GLdouble da, GLdouble d
     return result;
 }
 
-bool submit_vertex_batch(DrawKind kind)
+GLdouble boundary_distance(const BoundaryVertex &v, UINT plane)
+{
+    const auto *p = v.vertex.position;
+    switch (plane) {
+    case 0: return v.user_distance;
+    case 1: return double(p[3]) + p[0];
+    case 2: return double(p[3]) - p[0];
+    case 3: return double(p[3]) + p[1];
+    case 4: return double(p[3]) - p[1];
+    case 5: return p[2];
+    default: return double(p[3]) - p[2];
+    }
+}
+
+bool clip_boundary(BoundaryVertex *&in, BoundaryVertex *&out, size_t &size,
+                   size_t capacity, bool user_clip)
+{
+    for (UINT plane = user_clip ? 0 : 1; plane < polygon_clip_planes && size; ++plane) {
+        size_t next_size = 0;
+        for (size_t j = 0; j < size; ++j) {
+            const auto &a = in[j ? j - 1 : size - 1];
+            const auto &b = in[j];
+            const double da = boundary_distance(a, plane), db = boundary_distance(b, plane);
+            // An outgoing intersection starts a visible clip edge.
+            if ((da < 0 && db > 0) || (da > 0 && db < 0)) {
+                if (next_size == capacity) {
+                    set_error(GL_INVALID_OPERATION);
+                    return false;
+                }
+                out[next_size++] = {intersect_plane(a.vertex, b.vertex, da, db), 0,
+                                    da > 0 || a.edge};
+            }
+            if (db >= 0) {
+                if (next_size == capacity) {
+                    set_error(GL_INVALID_OPERATION);
+                    return false;
+                }
+                out[next_size] = b;
+                if (db == 0 && boundary_distance(in[(j + 1) % size], plane) < 0)
+                    out[next_size].edge = true;
+                ++next_size;
+            }
+        }
+        size = next_size;
+        std::swap(in, out);
+    }
+    return true;
+}
+
+double boundary_area(const BoundaryVertex *in, size_t size)
+{
+    double area = 0;
+    for (size_t j = 0; j < size; ++j) {
+        const auto *a = in[j].vertex.position;
+        const auto *b = in[(j + 1) % size].vertex.position;
+        if (a[3] > 0 && b[3] > 0)
+            area += (double(a[0]) * b[1] - double(b[0]) * a[1]) / (double(a[3]) * b[3]);
+    }
+    return area;
+}
+
+bool boundary_front(double area)
+{
+    // Zero-area strip connectors can still have nonzero boundary edges.
+    return current->front_face == GL_CCW ? area > 0 : area < 0;
+}
+
+template <typename Emit>
+bool emit_polygon_boundaries(GLenum primitive, GLenum mode, Emit emit)
+{
+    // Assemble original GL polygons before clipping so triangulation edges never enter the line list.
+    const UINT count = current->vertex_count;
+    constexpr UINT capacity = 4 + polygon_clip_planes;
+    BoundaryVertex first[capacity], second[capacity];
+    const bool user_clip = current->clip_plane_enabled;
+    const UINT group = primitive == GL_QUADS || primitive == GL_QUAD_STRIP ? 4 : 3;
+    const UINT step = primitive == GL_QUAD_STRIP ? 2 :
+        primitive == GL_TRIANGLE_STRIP || primitive == GL_TRIANGLE_FAN ? 1 : group;
+    for (UINT i = 0; i + group <= count; i += step) {
+        const bool implicit_edges = primitive == GL_TRIANGLE_STRIP ||
+            primitive == GL_TRIANGLE_FAN || primitive == GL_QUAD_STRIP;
+        for (UINT j = 0; j < group; ++j) {
+            UINT index = i + j;
+            if (primitive == GL_TRIANGLE_STRIP && j < 2)
+                index = i + (j ^ ((i + current->strip_parity) & 1));
+            else if (primitive == GL_TRIANGLE_FAN && j == 0)
+                index = 0;
+            else if (primitive == GL_QUAD_STRIP && j >= 2)
+                index = i + (j ^ 1);
+            first[j] = {current->vertices[index], user_clip ? current->clip_distances[index] : 0,
+                        implicit_edges || current->edges[index]};
+        }
+        auto *in = first;
+        auto *out = second;
+        size_t size = group;
+        if (!clip_boundary(in, out, size, capacity, user_clip))
+            return false;
+        if (size < (mode == GL_LINE ? 2u : 1u))
+            continue;
+        const double area = boundary_area(in, size);
+        if (!std::isfinite(area))
+            continue;
+        const bool front = boundary_front(area);
+        if (current->polygon_mode[!front] != mode ||
+            (current->cull && current->cull_face == (front ? GL_FRONT : GL_BACK)))
+            continue;
+        const UINT provoking = i + group - 1;
+        for (UINT j = 0; j < size; ++j) {
+            if (!in[j].edge)
+                continue;
+            emit(in[j].vertex, provoking, front);
+            if (mode == GL_LINE)
+                emit(in[(j + 1) % size].vertex, provoking, front);
+        }
+    }
+    return true;
+}
+
+bool submit_vertex_pass(DrawKind kind, GLenum mode, GLenum culled_face, bool assembled = false)
 {
     const bool bitmap = kind == DrawKind::bitmap;
     const UINT vertices = current->vertex_count;
@@ -3089,8 +3312,7 @@ bool submit_vertex_batch(DrawKind kind)
     const bool flat = current->shade == GL_FLAT;
     const bool clipped = !bitmap && current->clip_plane_enabled;
     const bool polygons = primitive >= GL_TRIANGLES;
-    if (polygons && current->cull && current->cull_face == GL_FRONT_AND_BACK)
-        return true;
+    const bool outline = mode != GL_FILL;
     UINT count;
     D3D11_PRIMITIVE_TOPOLOGY topology = D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST;
     switch (primitive) {
@@ -3112,8 +3334,13 @@ bool submit_vertex_batch(DrawKind kind)
     case GL_QUAD_STRIP: count = vertices >= 4 ? (vertices / 2 - 1) * 6 : 0; break;
     default: count = vertices >= 3 ? (vertices - 2) * 3 : 0; break;
     }
+    if (assembled)
+        count = vertices;
     if (!count)
         return true;
+    if (outline)
+        topology = mode == GL_LINE ? D3D11_PRIMITIVE_TOPOLOGY_LINELIST :
+                                     D3D11_PRIMITIVE_TOPOLOGY_POINTLIST;
     if (!prepare_surface())
         return false;
     const bool use_viewport = !bitmap && current->viewport_set;
@@ -3148,7 +3375,7 @@ bool submit_vertex_batch(DrawKind kind)
     }
 
     ID3D11RasterizerState *raster = nullptr;
-    const HRESULT raster_hr = current->acquire_raster(&raster);
+    const HRESULT raster_hr = current->acquire_raster(&raster, culled_face);
     if (FAILED(raster_hr)) {
         SetLastError(static_cast<DWORD>(raster_hr));
         set_error(GL_INVALID_OPERATION);
@@ -3166,9 +3393,9 @@ bool submit_vertex_batch(DrawKind kind)
         default: texture_mode = TextureMode::modulate; break;
         }
     }
-    const bool two_sided = polygons && current->lighting && current->two_sided;
+    const bool two_sided = polygons && !outline && current->lighting && current->two_sided;
     const auto &alpha = current->alpha_test;
-    const bool stippled = polygons && current->stipple_enabled;
+    const bool stippled = polygons && !outline && current->stipple_enabled;
     auto &shader = current->pixel_shaders[stippled][alpha.enabled][two_sided][current->fog_enabled][static_cast<unsigned>(texture_mode)];
     if (!shader && !current->initialize_draw(&shader, texture_mode, two_sided, true, alpha.enabled, stippled)) {
         set_error(GL_INVALID_OPERATION);
@@ -3264,7 +3491,16 @@ bool submit_vertex_batch(DrawKind kind)
             write(polygon[i], provoking);
         }
     };
-    if ((flat || clipped) && topology == D3D11_PRIMITIVE_TOPOLOGY_LINELIST) {
+    bool emitted = true;
+    if (assembled) {
+        memcpy(target, source, count * sizeof(Vertex));
+    } else if (outline) {
+        emitted = emit_polygon_boundaries(primitive, mode, [&](const Vertex &vertex, UINT provoking, bool front) {
+            write(vertex, provoking);
+            if (!front && current->lighting && current->two_sided)
+                std::copy_n((target - 1)->back_color, 4, (target - 1)->color);
+        });
+    } else if ((flat || clipped) && topology == D3D11_PRIMITIVE_TOPOLOGY_LINELIST) {
         const UINT step = primitive == GL_LINES ? 2 : 1;
         for (UINT i = 0; i < count / 2; ++i) {
             const UINT first = i * step, last = first + 1;
@@ -3299,8 +3535,9 @@ bool submit_vertex_batch(DrawKind kind)
         for (UINT i = 0; i < vertices - 2; ++i) {
             const UINT provoking = primitive == GL_POLYGON ? 0 : i + 2;
             if (primitive == GL_TRIANGLE_STRIP) {
-                emit(i + (i & 1), provoking);
-                emit(i + 1 - (i & 1), provoking);
+                const UINT parity = (i + current->strip_parity) & 1;
+                emit(i + parity, provoking);
+                emit(i + 1 - parity, provoking);
             } else {
                 emit(0, provoking);
                 emit(i + 1, provoking);
@@ -3308,9 +3545,11 @@ bool submit_vertex_batch(DrawKind kind)
             emit(i + 2, provoking);
         }
     }
-    if (clipped)
+    if (!assembled && (clipped || outline))
         count = static_cast<UINT>(target - first_vertex);
     dc->Unmap(current->vertex_buffer, 0);
+    if (!emitted)
+        return false;
     if (!count)
         return true;
 
@@ -3359,6 +3598,102 @@ bool submit_vertex_batch(DrawKind kind)
     dc->Draw(count, 0);
     current->has_pixels |= view && current->color_write_mask;
     return true;
+}
+
+bool submit_polygon(const BoundaryVertex *polygon, size_t count)
+{
+    if (count < 3)
+        return true;
+
+    constexpr size_t max_capacity = SIZE_MAX / sizeof(BoundaryVertex) / 2;
+    if (count > max_capacity - polygon_clip_planes) {
+        set_error(GL_OUT_OF_MEMORY);
+        return false;
+    }
+    const size_t capacity = count + polygon_clip_planes;
+    std::unique_ptr<BoundaryVertex[]> scratch(new (std::nothrow) BoundaryVertex[2 * capacity]);
+    if (!scratch) {
+        set_error(GL_OUT_OF_MEMORY);
+        return false;
+    }
+    auto *in = scratch.get();
+    auto *out = in + capacity;
+    std::copy_n(polygon, count, in);
+    size_t size = count;
+    const bool clipped = current->clip_plane_enabled;
+    if (!clip_boundary(in, out, size, capacity, clipped))
+        return false;
+    const double area = boundary_area(in, size);
+    if (!size || !std::isfinite(area))
+        return true;
+    const bool front = boundary_front(area);
+    const GLenum face = front ? GL_FRONT : GL_BACK;
+    if (current->cull && (current->cull_face == face || current->cull_face == GL_FRONT_AND_BACK))
+        return true;
+    const GLenum mode = current->polygon_mode[!front];
+    if (mode == GL_FILL) {
+        if (!area)
+            return true;
+        // Continue the original fill fan at the previous rim vertex. Its
+        // anchor retains the provoking attributes and user clip distance.
+        constexpr UINT limit = max_vertices / 3 + 2;
+        current->vertices[0] = polygon[0].vertex;
+        current->clip_distances[0] = polygon[0].user_distance;
+        for (size_t first = 1; first + 1 < count;) {
+            const UINT rim = static_cast<UINT>(std::min(count - first, size_t(limit - 1)));
+            for (UINT i = 0; i < rim; ++i) {
+                current->vertices[i + 1] = polygon[first + i].vertex;
+                current->clip_distances[i + 1] = polygon[first + i].user_distance;
+            }
+            current->vertex_count = rim + 1;
+            if (!submit_vertex_pass(DrawKind::primitive, GL_FILL, GL_NONE))
+                return false;
+            first += rim - 1;
+        }
+        return true;
+    }
+
+    const UINT step = mode == GL_LINE ? 2 : 1;
+    if (size < step)
+        return true;
+    const auto write = [&](const Vertex &vertex) {
+        auto &target = current->vertices[current->vertex_count++];
+        target = vertex;
+        const auto &color = current->shade == GL_FLAT ? polygon[0].vertex : vertex;
+        const auto *selected = !front && current->lighting && current->two_sided ?
+            color.back_color : color.color;
+        std::copy_n(selected, 4, target.color);
+    };
+    for (size_t i = 0; i < size; ++i) {
+        if (!in[i].edge)
+            continue;
+        if (current->vertex_count + step > max_vertices) {
+            if (!submit_vertex_pass(DrawKind::primitive, mode, GL_NONE, true))
+                return false;
+            current->vertex_count = 0;
+        }
+        write(in[i].vertex);
+        if (mode == GL_LINE)
+            write(in[(i + 1) % size].vertex);
+    }
+    return !current->vertex_count || submit_vertex_pass(DrawKind::primitive, mode, GL_NONE, true);
+}
+
+bool submit_vertex_batch(DrawKind kind)
+{
+    const auto cull = current->cull ? current->cull_face : GL_NONE;
+    if (kind == DrawKind::bitmap || current->primitive < GL_TRIANGLES)
+        return submit_vertex_pass(kind, GL_FILL, cull == GL_FRONT_AND_BACK ? GL_NONE : cull);
+    if (cull == GL_FRONT_AND_BACK)
+        return true;
+    const auto front = current->polygon_mode[0], back = current->polygon_mode[1];
+    if (front == back)
+        return submit_vertex_pass(kind, front, front == GL_FILL ? cull : GL_NONE);
+
+    // The filled face keeps hardware winding and culling. Outlines select their face
+    // before submission because a line or point carries no polygon winding.
+    return (cull == GL_FRONT || submit_vertex_pass(kind, front, front == GL_FILL ? GL_BACK : GL_NONE)) &&
+        (cull == GL_BACK || submit_vertex_pass(kind, back, back == GL_FILL ? GL_FRONT : GL_NONE));
 }
 
 void draw_bitmap(GLsizei width, GLsizei height, const GLfloat *placement, BitmapView bitmap)
@@ -3506,6 +3841,15 @@ void APIENTRY bitmap(GLsizei width, GLsizei height, GLfloat xorig, GLfloat yorig
 void end_draw(DrawKind kind = DrawKind::primitive)
 {
     current->drawing = false;
+    if (current->primitive == GL_POLYGON && polygon_outline(GL_POLYGON)) {
+        const auto polygon = std::move(current->polygon);
+        const size_t count = std::exchange(current->polygon_count, 0);
+        current->polygon_capacity = 0;
+        if (!current->draw_failed)
+            submit_polygon(polygon.get(), count);
+        current->vertex_count = 0;
+        return;
+    }
     if (current->draw_failed)
         return;
     if (current->primitive == GL_LINE_LOOP && current->vertex_count >= 2) {
@@ -4254,6 +4598,8 @@ void submit_array_draw(GLenum mode, GLsizei count, unsigned attributes, Fetch fe
         if (attributes & array_normal)
             current->normal = vertex.normal;
         emit_vertex(vertex.position[0], vertex.position[1], vertex.position[2], vertex.position[3]);
+        if (current->draw_failed)
+            break;
     }
     current->fog_coord = saved_fog_coord;
     current->normal = saved_normal;
@@ -4275,8 +4621,10 @@ void APIENTRY push_attrib(GLbitfield mask)
     saved.mask = mask;
     if (mask & GL_POLYGON_STIPPLE_BIT)
         saved.stipple = current->stipple;
-    if (mask & GL_POLYGON_BIT)
+    if (mask & GL_POLYGON_BIT) {
         saved.stipple_enabled = current->stipple_enabled;
+        std::copy_n(current->polygon_mode, 2, saved.polygon_mode);
+    }
     if (mask & GL_SCISSOR_BIT)
         saved.scissor = current->scissor;
     if (mask & GL_DEPTH_BUFFER_BIT) {
@@ -4301,6 +4649,7 @@ void APIENTRY push_attrib(GLbitfield mask)
         saved.clip_plane_enabled = current->clip_plane_enabled;
     }
     if (mask & GL_CURRENT_BIT) {
+        saved.edge = current->edge;
         saved.raster_position = current->raster_position;
         saved.fog_coord = current->fog_coord;
         memcpy(saved.color, current->vertex_color, sizeof(saved.color));
@@ -4343,8 +4692,10 @@ void APIENTRY pop_attrib()
     const auto &saved = current->attribs[--current->attrib_depth];
     if (saved.mask & GL_POLYGON_STIPPLE_BIT)
         current->stipple = saved.stipple;
-    if (saved.mask & GL_POLYGON_BIT)
+    if (saved.mask & GL_POLYGON_BIT) {
         current->stipple_enabled = saved.stipple_enabled;
+        std::copy_n(saved.polygon_mode, 2, current->polygon_mode);
+    }
     if (saved.mask & GL_SCISSOR_BIT)
         current->scissor = saved.scissor;
     if (saved.mask & GL_DEPTH_BUFFER_BIT) {
@@ -4373,6 +4724,7 @@ void APIENTRY pop_attrib()
         current->clip_plane_enabled = saved.clip_plane_enabled;
     }
     if (saved.mask & GL_CURRENT_BIT) {
+        current->edge = saved.edge;
         current->raster_position = saved.raster_position;
         current->fog_coord = saved.fog_coord;
         memcpy(current->vertex_color, saved.color, sizeof(saved.color));
@@ -4425,6 +4777,8 @@ void replay_list(GLuint name)
         const auto &command = list->commands[i];
         const auto *v = command.values;
         switch (command.op) {
+        case ListOp::polygon_mode: polygon_mode(command.first, command.second); break;
+        case ListOp::edge_flag: edge_flag(static_cast<GLboolean>(command.first)); break;
         case ListOp::scale: scale(v[0], v[1], v[2]); break;
         case ListOp::push_matrix: push_matrix(); break;
         case ListOp::pop_matrix: pop_matrix(); break;
@@ -4849,6 +5203,9 @@ const osvgpu_gl_dispatch &dispatch()
         osvgpu_gl_dispatch entries = {OSVGPU_GL_DISPATCH_COUNT, {}};
         for (PROC &slot : entries.slots)
             slot = reinterpret_cast<PROC>(unsupported);
+        entries.slots[OSVGPU_GL_POLYGON_MODE] = reinterpret_cast<PROC>(polygon_mode);
+        entries.slots[OSVGPU_GL_EDGE_FLAG] = reinterpret_cast<PROC>(edge_flag);
+        entries.slots[OSVGPU_GL_EDGE_FLAGV] = reinterpret_cast<PROC>(edge_flag_vector);
         entries.slots[OSVGPU_GL_POLYGON_STIPPLE] = reinterpret_cast<PROC>(polygon_stipple);
         entries.slots[OSVGPU_GL_GET_POLYGON_STIPPLE] = reinterpret_cast<PROC>(get_polygon_stipple);
         entries.slots[OSVGPU_GL_BITMAP] = reinterpret_cast<PROC>(bitmap);
