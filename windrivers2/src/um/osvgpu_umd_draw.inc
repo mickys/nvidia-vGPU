@@ -294,6 +294,12 @@ static HRESULT osvgpu_build_draw_internal(osvgpu_umd_device *device,UINT count,U
         return OSVGPU_DRAW_REJECTION();
     if(!vs->program_resource.allocated || (ps && !ps->program_resource.allocated))
         return OSVGPU_DRAW_REJECTION();
+    if (ps && (ps->cube_mask[0] | ps->cube_mask[1] | ps->cube_mask[2] | ps->cube_mask[3])) {
+#if OSVGPU_DDI_TRACE
+        osvgpu_trace_status("Draw requires cube texture bindings", DXGI_ERROR_UNSUPPORTED);
+#endif
+        return DXGI_ERROR_UNSUPPORTED;
+    }
     target=depth_only?device->depth_view->resource:device->render_targets[0]->resource;
     if(!target || !target->allocated || target->device!=device ||
         (depth_only ? target->desc.flags!=OSVGPU_UMD_RESOURCE_DEPTH :

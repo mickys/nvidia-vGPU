@@ -53,6 +53,8 @@ typedef int (*osvgpu_compiler_compile_fn)(const struct osvgpu_compile_request *,
 typedef void (*osvgpu_compiler_free_fn)(struct osvgpu_compiled_program *);
 typedef int (*osvgpu_compiler_compile_array_fn)(const struct osvgpu_compile_request *,
     struct osvgpu_compiled_program *, char *, uint32_t, uint32_t array_mask[4]);
+typedef int (*osvgpu_compiler_compile_cube_fn)(const struct osvgpu_compile_request *,
+    struct osvgpu_compiled_program *, char *, uint32_t, uint32_t cube_mask[4]);
 #ifdef __cplusplus
 extern "C" {
 #endif
