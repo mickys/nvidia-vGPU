@@ -5,9 +5,14 @@ Build a dedicated WDDM candidate with `OSVGPU_INTERNAL_RGBA8_4X=1`,
 The UMD snapshots the process-local `OSVGPU_RGBA8_4X_QUALIFY=1` at device
 creation. Only that diagnostic device reports one quality level at 4×
 for RGBA8 UNORM and the optional DDI multisample render-target bit.
-Stock builds and ordinary processes retain the existing public capability
-answers. The qualification DDI still rejects multisample loads, other
-formats, other sample counts, and 4× resources outside the existing private
+The same per-device opt-in gates private 4× resource sizing and creation
+on both D3D10 dispatch tables. Rejected creation performs no allocation.
+4× resources cannot be opened as shared resources, and RTV creation and
+binding require an allocated resource owned by the device. Clear and draw
+require a valid target. The resolve callback is installed only on opted-in
+diagnostic devices. Ordinary 1× resources and capability answers use the
+existing paths. The qualification DDI still rejects multisample loads,
+other multisample formats and counts, and 4× requests outside the private
 allocation restrictions.
 
 After verifying the selected signed package and Code 0 on the isolated
@@ -64,13 +69,15 @@ not exercise the Windows scheduler, actual KMD submission, GPU execution
 or hardware readback.
 
 The older `--rgba8-4x-on` callback oracle remains a regression control
-for the private storage and resolve code. It runs without the process
-opt-in. `--rgba8-4x-release` sets the process opt-in against a stock DLL
-and verifies that the public capability and private allocation stay
-disabled.
+for private storage and resolve. It sets the process opt-in.
+`--rgba8-4x-compiled-10.0` exercises the compiled route through OpenAdapter10.
+`--rgba8-4x-off` and `--rgba8-4x-off-10.1` verify capability, size, direct
+creation and downstream rejection with opt-in disabled.
+`--rgba8-4x-release` and `--rgba8-4x-release-10.1` repeat those checks on a
+build with the 4× flag disabled and the process opt-in requested.
 
 Use `test_umd_draw.exe --rgba8-production <absolute-path-to-production-umd>`
 for the FL10.1 production control with the diagnostic environment request
-set. This loads the stock DLL and checks the UNORM and sRGB quality levels
+set. `--rgba8-production-10.0` runs the same control on the 10.0 table. This loads the stock DLL and checks the UNORM and sRGB quality levels
 and resource admission for counts 0 through 32, the single-sample target
 and mask state in an encoded draw, and the absent resolve callback.

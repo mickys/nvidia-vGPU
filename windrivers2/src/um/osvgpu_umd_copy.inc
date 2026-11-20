@@ -201,7 +201,7 @@ static void APIENTRY osvgpu_resolve_subresource(D3D10DDI_HDEVICE h,
     D3DDDICB_LOCK read = {0}, write = {0};
     D3DKMT_HANDLE locked[2];
     UINT count = 0;
-    if (!OSVGPU_INTERNAL_RGBA8_4X || !device || !src || !dst ||
+    if (!device || !device->qualify_rgba8_4x || !src || !dst ||
         src->device != device || dst->device != device ||
         !src->allocated || !dst->allocated || src->allocation == dst->allocation ||
         src->mapped || dst->mapped || !src->pixels || !dst->pixels ||

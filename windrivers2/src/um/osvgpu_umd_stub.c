@@ -1491,7 +1491,7 @@ static HRESULT APIENTRY osvgpu_create_device(
     device->runtime_device = args->hRTDevice;
     device->sample_mask = UINT_MAX;
 #if OSVGPU_INTERNAL_RGBA8_4X && OSVGPU_ENABLE_D3D10_CLEAR
-    /* Diagnostic capabilities are fixed at device creation and scoped to
+    /* Diagnostic 4x admission is fixed at device creation and scoped to
      * the probe process. Ordinary desktop and browser devices see 1x. */
     WCHAR qualify[2];
     device->qualify_rgba8_4x = GetEnvironmentVariableW(
@@ -1616,7 +1616,7 @@ static HRESULT APIENTRY osvgpu_create_device(
     funcs->pfnSetRasterizerState = osvgpu_set_rasterizer_state;
     funcs->pfnResourceUpdateSubresourceUP = osvgpu_update_buffer;
     funcs->pfnDefaultConstantBufferUpdateSubresourceUP = osvgpu_update_buffer;
-    if (OSVGPU_INTERNAL_RGBA8_4X)
+    if (device->qualify_rgba8_4x)
         funcs->pfnResourceResolveSubresource = osvgpu_resolve_subresource;
     funcs->pfnResourceCopy = osvgpu_copy_resource;
     funcs->pfnResourceCopyRegion = osvgpu_copy_region;
@@ -1843,7 +1843,8 @@ static SIZE_T APIENTRY osvgpu_calc_private_resource_size(
     D3D10DDI_HDEVICE device_handle,
     CONST D3D10DDIARG_CREATERESOURCE *args)
 {
-    if (osvgpu_device_from_handle(device_handle) == NULL || args == NULL) {
+    const osvgpu_umd_device *device = osvgpu_device_from_handle(device_handle);
+    if (device == NULL || args == NULL) {
 #if OSVGPU_DDI_TRACE
         osvgpu_trace_ddi("ResourceCalc rejected device or args\r\n",
                          sizeof("ResourceCalc rejected device or args\r\n") - 1);
@@ -1915,7 +1916,7 @@ static SIZE_T APIENTRY osvgpu_calc_private_resource_size(
     }
     if (args->SampleDesc.Count == 4) {
         struct osvgpu_mip_layout layout;
-        if (!OSVGPU_INTERNAL_RGBA8_4X || args->SampleDesc.Quality ||
+        if (!device->qualify_rgba8_4x || args->SampleDesc.Quality ||
             args->Format != DXGI_FORMAT_R8G8B8A8_UNORM ||
             args->Usage != D3D10_DDI_USAGE_DEFAULT ||
             args->BindFlags != D3D10_DDI_BIND_RENDER_TARGET ||

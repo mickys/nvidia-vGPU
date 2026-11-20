@@ -659,7 +659,7 @@ static void check_msaa_attachments(D3D10DDI_DEVICEFUNCS *funcs,
 #include "test_umd_staging_subresources.inc"
 
 static void test_internal_rgba8_4x(PFND3D10DDI_OPENADAPTER open_adapter, BOOL enabled,
-    BOOL staging_busy_only, BOOL subresources, BOOL subresources_10_1)
+    BOOL staging_busy_only, BOOL subresources, BOOL use_10_1)
 {
     D3DDDI_DEVICECALLBACKS callbacks = {
         .pfnAllocateCb = allocate_msaa, .pfnDeallocateCb = deallocate_msaa,
@@ -687,13 +687,12 @@ static void test_internal_rgba8_4x(PFND3D10DDI_OPENADAPTER open_adapter, BOOL en
         .hRTAdapter = {(HANDLE)1}, .Interface = D3D10_0_7_DDI_INTERFACE_VERSION,
         .pAdapterCallbacks = &adapter_callbacks, .pAdapterFuncs = &adapter_funcs,
     };
-    const BOOL use_10_1 = msaa_compiled || msaa_release || staging_busy_only || subresources_10_1;
     if (use_10_1) {
         open.Interface = D3D10_1_7_DDI_INTERFACE_VERSION;
         open.pAdapterFuncs_2 = &adapter_funcs_2;
     }
     assert(open_adapter(&open) == S_OK);
-    if (msaa_release) {
+    if (msaa_release && use_10_1) {
         UINT count = 0;
         UINT64 versions[4];
         assert(adapter_funcs_2.pfnGetSupportedVersions(open.hAdapter, &count, NULL) == S_OK);
@@ -740,7 +739,7 @@ static void test_internal_rgba8_4x(PFND3D10DDI_OPENADAPTER open_adapter, BOOL en
     }
     UINT quality = UINT_MAX;
     funcs.pfnCheckMultisampleQualityLevels(handle, DXGI_FORMAT_R8G8B8A8_UNORM, 4, &quality);
-    assert(quality == (UINT)msaa_compiled);
+    assert(quality == (UINT)enabled);
     funcs.pfnCheckMultisampleQualityLevels(handle, DXGI_FORMAT_R8G8B8A8_UNORM, 2, &quality);
     assert(!quality);
     funcs.pfnCheckMultisampleQualityLevels(handle, DXGI_FORMAT_B8G8R8A8_UNORM, 4, &quality);
@@ -757,7 +756,7 @@ static void test_internal_rgba8_4x(PFND3D10DDI_OPENADAPTER open_adapter, BOOL en
     funcs.pfnCheckFormatSupport(handle, args.Format, &support);
     assert(support == (D3D10_DDI_FORMAT_SUPPORT_SHADER_SAMPLE |
         D3D10_DDI_FORMAT_SUPPORT_RENDERTARGET | D3D10_DDI_FORMAT_SUPPORT_BLENDABLE |
-        (msaa_compiled ? D3D10_DDI_FORMAT_SUPPORT_MULTISAMPLE_RENDERTARGET : 0)));
+        (enabled ? D3D10_DDI_FORMAT_SUPPORT_MULTISAMPLE_RENDERTARGET : 0)));
     funcs.pfnCheckFormatSupport(handle, DXGI_FORMAT_B8G8R8A8_UNORM, &support);
     assert(!(support & (D3D10_DDI_FORMAT_SUPPORT_MULTISAMPLE_RENDERTARGET |
         D3D10_DDI_FORMAT_SUPPORT_MULTISAMPLE_LOAD)));
@@ -768,13 +767,35 @@ static void test_internal_rgba8_4x(PFND3D10DDI_OPENADAPTER open_adapter, BOOL en
         return;
     }
     if (!enabled) {
+        /* A direct create must reject even when the caller skips sizing. */
+        funcs.pfnCreateResource(handle, &args, src, (D3D10DDI_HRTRESOURCE){(HANDLE)1});
+        assert(!msaa_allocations && !msaa_source.allocated && !msaa_source.magic);
         assert(funcs.pfnCalcPrivateResourceSize(handle, &args) == (SIZE_T)-1);
-        assert(!msaa_allocations);
+        assert(!funcs.pfnResourceResolveSubresource);
+        osvgpu_umd_rtv view = {0};
+        const D3D10DDI_HRENDERTARGETVIEW rtv = {&view};
+        const D3D10DDIARG_CREATERENDERTARGETVIEW view_args = {
+            .hDrvResource = src, .Format = args.Format,
+            .ResourceDimension = D3D10DDIRESOURCE_TEXTURE2D, .Tex2D.ArraySize = 1,
+        };
+        assert(funcs.pfnCalcPrivateRenderTargetViewSize(handle, &view_args) == (SIZE_T)-1);
+        funcs.pfnCreateRenderTargetView(handle, &view_args, rtv,
+            (D3D10DDI_HRTRENDERTARGETVIEW){0});
+        assert(!view.resource && !device.rtv_list);
+        device.last_error = S_OK;
+        funcs.pfnSetRenderTargets(handle, &rtv, 1, 0, (D3D10DDI_HDEPTHSTENCILVIEW){0});
+        assert(FAILED(device.last_error) && !device.render_target_count && !device.render_targets[0]);
+        funcs.pfnClearRenderTargetView(handle, rtv, (FLOAT[]){0, 0, 0, 1});
+        funcs.pfnDraw(handle, 3, 0);
+        funcs.pfnFlush(handle);
+        assert(!device.render_pending && !msaa_allocations && !msaa_resident &&
+            !msaa_clears && !msaa_draws && !msaa_locks && !msaa_unlocks);
         funcs.pfnDestroyDevice(handle);
         assert(adapter_funcs.pfnCloseAdapter(open.hAdapter) == S_OK);
-        puts("RGBA8 4x control: private resource rejected and public capability disabled");
+        puts("RGBA8 4x control: caps off, size/create/view/bind rejected, resolve absent, no allocation or submission");
         return;
     }
+    assert(funcs.pfnResourceResolveSubresource);
     args.SampleDesc.Quality = 1;
     assert(funcs.pfnCalcPrivateResourceSize(handle, &args) == (SIZE_T)-1);
     args.SampleDesc.Quality = 0;

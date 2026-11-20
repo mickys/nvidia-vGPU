@@ -915,7 +915,7 @@ static void test_rgba8_sample_contract(void)
         assert(levels == (count == 1 ? 1u : 0u));
         args.SampleDesc.Count = count;
         assert(osvgpu_calc_private_resource_size(handle, &args) ==
-            (count == 1 || (OSVGPU_INTERNAL_RGBA8_4X && count == 4) ? sizeof(osvgpu_umd_resource) : (SIZE_T)-1));
+            (count == 1 ? sizeof(osvgpu_umd_resource) : (SIZE_T)-1));
     }
     args.SampleDesc = (DXGI_SAMPLE_DESC){1, 1};
     assert(osvgpu_calc_private_resource_size(handle, &args) == (SIZE_T)-1);
@@ -2006,14 +2006,21 @@ int main(int argc, char **argv)
     const BOOL subresources_10_1 = argc == 3 && !strcmp(argv[1], "--staging-subresources-10.1");
     const BOOL subresources = subresources_10_1 ||
         (argc == 3 && !strcmp(argv[1], "--staging-subresources-10.0"));
-    if (argc == 3 && (subresources || staging_busy_10_1 || !strcmp(argv[1], "--rgba8-4x-on") ||
+    const BOOL off_10_1 = argc == 3 && !strcmp(argv[1], "--rgba8-4x-off-10.1");
+    const BOOL compiled_10_0 = argc == 3 && !strcmp(argv[1], "--rgba8-4x-compiled-10.0");
+    const BOOL release_10_1 = argc == 3 && !strcmp(argv[1], "--rgba8-4x-release-10.1");
+    const BOOL production_10_0 = argc == 3 && !strcmp(argv[1], "--rgba8-production-10.0");
+    if (argc == 3 && (off_10_1 || compiled_10_0 || release_10_1 || production_10_0 || subresources || staging_busy_10_1 || !strcmp(argv[1], "--rgba8-4x-on") ||
             !strcmp(argv[1], "--rgba8-4x-off") ||
             !strcmp(argv[1], "--rgba8-4x-release") ||
             !strcmp(argv[1], "--rgba8-production") ||
             !strcmp(argv[1], "--rgba8-4x-compiled"))) {
-        msaa_compiled = !strcmp(argv[1], "--rgba8-4x-compiled");
-        msaa_release = !strcmp(argv[1], "--rgba8-production");
-        const BOOL request = msaa_compiled || msaa_release || !strcmp(argv[1], "--rgba8-4x-release");
+        msaa_compiled = compiled_10_0 || !strcmp(argv[1], "--rgba8-4x-compiled");
+        msaa_release = production_10_0 || !strcmp(argv[1], "--rgba8-production");
+        const BOOL enabled = msaa_compiled || !strcmp(argv[1], "--rgba8-4x-on");
+        const BOOL request = enabled || msaa_release || release_10_1 || !strcmp(argv[1], "--rgba8-4x-release");
+        const BOOL use_10_1 = off_10_1 || release_10_1 || staging_busy_10_1 || subresources_10_1 ||
+            (msaa_compiled && !compiled_10_0) || (msaa_release && !production_10_0);
         assert(SetEnvironmentVariableW(L"OSVGPU_RGBA8_4X_QUALIFY", request ? L"1" : L"0"));
         HMODULE umd = LoadLibraryExA(argv[2], NULL,
             LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32);
@@ -2026,17 +2033,16 @@ int main(int argc, char **argv)
         assert(length && length < sizeof(loaded));
         printf("LoadedUmdPath=%s\n", loaded);
         FARPROC address = GetProcAddress(umd,
-            (staging_busy_10_1 || subresources_10_1 || msaa_compiled || msaa_release) ? "OpenAdapter10_2" : "OpenAdapter10");
+            use_10_1 ? "OpenAdapter10_2" : "OpenAdapter10");
         PFND3D10DDI_OPENADAPTER open_adapter;
         assert(address && sizeof(address) == sizeof(open_adapter));
         memcpy(&open_adapter, &address, sizeof(open_adapter));
-        test_internal_rgba8_4x(open_adapter, msaa_compiled || !strcmp(argv[1], "--rgba8-4x-on"),
-            staging_busy_10_1, subresources, subresources_10_1);
+        test_internal_rgba8_4x(open_adapter, enabled, staging_busy_10_1, subresources, use_10_1);
         assert(FreeLibrary(umd));
         return 0;
     }
     if (argc != 1) {
-        fprintf(stderr, "Usage: %s [--rgba8-4x-on|--rgba8-4x-off|--rgba8-4x-release|--rgba8-4x-compiled|--rgba8-production|--staging-busy-10.1|--staging-subresources-10.0|--staging-subresources-10.1 <absolute-umd-path>]\n       %s --geometry <VS.dxbc> <GS.dxbc> <PS.dxbc> [unsupported-GS.dxbc]\n", argv[0], argv[0]);
+        fprintf(stderr, "Usage: %s [--rgba8-4x-on|--rgba8-4x-off|--rgba8-4x-off-10.1|--rgba8-4x-release|--rgba8-4x-release-10.1|--rgba8-4x-compiled|--rgba8-4x-compiled-10.0|--rgba8-production|--rgba8-production-10.0|--staging-busy-10.1|--staging-subresources-10.0|--staging-subresources-10.1 <absolute-umd-path>]\n       %s --geometry <VS.dxbc> <GS.dxbc> <PS.dxbc> [unsupported-GS.dxbc]\n", argv[0], argv[0]);
         return 2;
     }
 #if OSVGPU_EXPERIMENTAL_D3D10_1
@@ -2058,6 +2064,7 @@ int main(int argc, char **argv)
     test_mip_resource_creation();
     test_tiled_color_creation();
     test_rgba8_sample_contract();
+    assert(SetEnvironmentVariableW(L"OSVGPU_RGBA8_4X_QUALIFY", L"1"));
     test_internal_rgba8_4x(OpenAdapter10, OSVGPU_INTERNAL_RGBA8_4X, FALSE, FALSE, FALSE);
     test_depth_resource_admission();
     test_mip_copies();
