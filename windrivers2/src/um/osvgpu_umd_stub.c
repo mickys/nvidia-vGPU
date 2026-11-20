@@ -1124,6 +1124,8 @@ static void osvgpu_trace_bgra_read(const WCHAR *operation,
 }
 #endif
 
+static HRESULT osvgpu_dxgi_resolve_present(DXGI_DDI_ARG_BLT *args, osvgpu_umd_device *device);
+
 static HRESULT osvgpu_dxgi_blt_impl(DXGI_DDI_ARG_BLT *args)
 {
     osvgpu_umd_device *device;
@@ -1137,8 +1139,11 @@ static HRESULT osvgpu_dxgi_blt_impl(DXGI_DDI_ARG_BLT *args)
 #if OSVGPU_DDI_TRACE
     osvgpu_trace_ddi("DXGI Blt entered\r\n", sizeof("DXGI Blt entered\r\n") - 1);
 #endif
-    if (args == NULL || (device = osvgpu_dxgi_device(args->hDevice)) == NULL ||
-        (source = osvgpu_dxgi_resource(args->hSrcResource, device)) == NULL ||
+    if (args == NULL || (device = osvgpu_dxgi_device(args->hDevice)) == NULL)
+        return E_INVALIDARG;
+    if (args->Flags.Resolve)
+        return osvgpu_dxgi_resolve_present(args, device);
+    if ((source = osvgpu_dxgi_resource(args->hSrcResource, device)) == NULL ||
         (destination = osvgpu_dxgi_resource(args->hDstResource, device)) == NULL)
         return E_INVALIDARG;
     if (source == destination || source->mapped || destination->mapped ||

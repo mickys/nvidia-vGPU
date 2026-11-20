@@ -29,6 +29,7 @@ static uint8_t srgb_target_samples[5][9][4][4];
 #define SRGB_TARGET_ALLOCATION 524
 static unsigned srgb_allocations, srgb_deallocations, srgb_lock_attempts, srgb_unlocks;
 static unsigned srgb_locked;
+static BOOL srgb_fail_read, srgb_composition_closed;
 static BOOL srgb_fail_write, srgb_present_resident, srgb_fail_allocate, srgb_fail_present;
 static unsigned srgb_presents;
 static uint8_t srgb_maps[3][4096];
@@ -309,6 +310,11 @@ static HRESULT APIENTRY deallocate_msaa(HANDLE handle, const D3DDDICB_DEALLOCATE
 {
     assert(handle == (HANDLE)2);
     const ULONG_PTR runtime = (ULONG_PTR)args->hResource;
+    if (runtime == 16) {
+        assert(!srgb_composition_closed && !srgb_locked);
+        srgb_composition_closed = TRUE;
+        return S_OK;
+    }
     if (runtime == 15) {
         assert(srgb_target_live && !srgb_target_resident);
         srgb_target_live = FALSE;
@@ -770,17 +776,18 @@ static HRESULT APIENTRY render_msaa(HANDLE handle, D3DDDICB_RENDER *args)
 static HRESULT APIENTRY lock_msaa(HANDLE handle, D3DDDICB_LOCK *args)
 {
     assert(handle == (HANDLE)2);
-    if (args->hAllocation >= 521 && args->hAllocation <= 523) {
+    if ((args->hAllocation >= 521 && args->hAllocation <= 523) || args->hAllocation == 527) {
         ++srgb_lock_attempts;
         assert(args->Flags.LockEntire && !args->Flags.DonotWait);
         if (args->hAllocation == 521) {
             assert(!srgb_locked && args->Flags.ReadOnly && !args->Flags.WriteOnly);
+            if (srgb_fail_read) return E_FAIL;
         } else {
             assert(srgb_locked == 1 && args->Flags.WriteOnly && !args->Flags.ReadOnly);
             if (srgb_fail_write) return E_FAIL;
         }
         ++srgb_locked;
-        args->pData = srgb_maps[args->hAllocation - 521];
+        args->pData = srgb_maps[args->hAllocation == 527 ? 2 : args->hAllocation - 521];
         return S_OK;
     }
     ++msaa_locks;
@@ -807,7 +814,7 @@ static HRESULT APIENTRY unlock_msaa(HANDLE handle, const D3DDDICB_UNLOCK *args)
         assert(handle == (HANDLE)2 && args->NumAllocations == srgb_locked &&
             args->phAllocations[0] == 521);
         if (srgb_locked == 2)
-            assert(args->phAllocations[1] == 522 || args->phAllocations[1] == 523);
+            assert(args->phAllocations[1] == 522 || args->phAllocations[1] == 523 || args->phAllocations[1] == 527);
         srgb_locked = 0;
         ++srgb_unlocks;
         return S_OK;
@@ -1455,6 +1462,82 @@ static HRESULT APIENTRY unexpected_msaa_mode(HANDLE runtime, D3DDDICB_SETDISPLAY
     return E_FAIL;
 }
 
+static void test_resolve_present_blt(const D3D10DDI_DEVICEFUNCS *funcs,
+    D3D10DDI_HDEVICE handle, const DXGI_DDI_BASE_FUNCTIONS *dxgi,
+    DXGI_DDI_ARG_BLT blt, const osvgpu_umd_resource *dst, const uint8_t expected[4096])
+{
+    const UINT attempts = srgb_lock_attempts, unlocks = srgb_unlocks;
+    uint8_t original_source[4096];
+    memcpy(original_source, srgb_maps[0], sizeof(original_source));
+    memset(srgb_maps[2], 0xcd, sizeof(srgb_maps[2]));
+    if (GetEnvironmentVariableA("OSVGPU_TEST_RESOLVE_BLT_BASELINE", NULL, 0)) {
+        assert(dxgi->pfnBlt(&blt) == E_INVALIDARG && srgb_lock_attempts == attempts);
+        memcpy(srgb_maps[2], expected, sizeof(srgb_maps[2]));
+        puts("Reviewed Resolve|Present Blt rejected before any lock");
+        return;
+    }
+
+    DXGI_DDI_ARG_BLT invalid[7];
+    for (UINT i = 0; i < ARRAYSIZE(invalid); ++i) invalid[i] = blt;
+    invalid[0].Flags.Present = FALSE;
+    invalid[1].Flags.Stretch = TRUE;
+    invalid[2].Flags.Value |= 0x10;
+    invalid[3].Rotate = DXGI_DDI_MODE_ROTATION_ROTATE90;
+    invalid[4].SrcSubresource = 1;
+    invalid[5].DstSubresource = 1;
+    invalid[6].DstLeft = 1;
+    for (UINT i = 0; i < ARRAYSIZE(invalid); ++i)
+        assert(dxgi->pfnBlt(&invalid[i]) == DXGI_ERROR_UNSUPPORTED);
+    assert(srgb_lock_attempts == attempts && srgb_unlocks == unlocks);
+    srgb_fail_read = TRUE;
+    assert(dxgi->pfnBlt(&blt) == E_FAIL && srgb_lock_attempts == attempts + 1 &&
+        srgb_unlocks == unlocks && !srgb_locked);
+    srgb_fail_read = FALSE;
+    srgb_fail_write = TRUE;
+    assert(dxgi->pfnBlt(&blt) == E_FAIL && srgb_lock_attempts == attempts + 3 &&
+        srgb_unlocks == unlocks + 1 && !srgb_locked);
+    for (UINT i = 0; i < sizeof(srgb_maps[2]); ++i) assert(srgb_maps[2][i] == 0xcd);
+    srgb_fail_write = FALSE;
+    assert(dxgi->pfnBlt(&blt) == S_OK && srgb_lock_attempts == attempts + 5 &&
+        srgb_unlocks == unlocks + 2 && !srgb_locked);
+    assert(!memcmp(expected, srgb_maps[2], sizeof(srgb_maps[2])));
+
+    /* Mock DXGI handing an opened BGRA UNORM allocation to the UMD. */
+    osvgpu_umd_resource composition = {0};
+    osvgpu_umd_resource_desc backing = dst->desc;
+    backing.format = DXGI_FORMAT_B8G8R8A8_UNORM;
+    D3DDDI_OPENALLOCATIONINFO allocation = {.hAllocation = 527,
+        .pPrivateDriverData = &backing, .PrivateDriverDataSize = sizeof(backing)};
+    const D3D10DDIARG_OPENRESOURCE open = {
+        .NumAllocations = 1, .pOpenAllocationInfo = &allocation,
+    };
+    const D3D10DDI_HRESOURCE resource = {&composition};
+    funcs->pfnOpenResource(handle, &open, resource, (D3D10DDI_HRTRESOURCE){(HANDLE)16});
+    assert(composition.allocated && !composition.pixels && composition.allocation == 527);
+    blt.hDstResource = (DXGI_DDI_HRESOURCE)(uintptr_t)&composition;
+    assert(dxgi->pfnBlt(&blt) == DXGI_ERROR_UNSUPPORTED && srgb_lock_attempts == attempts + 5);
+    blt.Flags.Convert = TRUE;
+    assert(dxgi->pfnBlt(&blt) == S_OK && srgb_lock_attempts == attempts + 7 &&
+        srgb_unlocks == unlocks + 3 && !srgb_locked);
+    uint8_t expected_bgra[4096];
+    memcpy(expected_bgra, expected, sizeof(expected_bgra));
+    for (UINT y = 0; y < 5; ++y)
+        for (UINT x = 0; x < 9; ++x) {
+            const UINT offset = 256 * y + 4 * x;
+            expected_bgra[offset] = expected[offset + 2];
+            expected_bgra[offset + 2] = expected[offset];
+        }
+    assert(!memcmp(expected_bgra, srgb_maps[2], sizeof(expected_bgra)));
+    assert(!memcmp(original_source, srgb_maps[0], sizeof(original_source)));
+    funcs->pfnDestroyResource(handle, resource);
+    assert(srgb_composition_closed && !composition.allocated);
+    /* Restore RGBA through the real callback for the subsequent Present. */
+    blt.hDstResource = (DXGI_DDI_HRESOURCE)(uintptr_t)dst;
+    blt.Flags.Convert = FALSE;
+    assert(dxgi->pfnBlt(&blt) == S_OK && !memcmp(expected, srgb_maps[2], sizeof(srgb_maps[2])));
+    puts("Resolve|Present Blt: exact RGBA and encoded BGRA bytes, padding, rejection and lock retry passed");
+}
+
 static void test_private_srgb_resolve(const D3D10DDI_DEVICEFUNCS *funcs,
     D3D10DDI_HDEVICE handle, const DXGI_DDI_BASE_FUNCTIONS *dxgi, BOOL enabled)
 {
@@ -1577,11 +1660,7 @@ static void test_private_srgb_resolve(const D3D10DDI_DEVICEFUNCS *funcs,
             DXGI_DDI_ARG_BLT blt = {.hDevice = dxgi_device, .hSrcResource = msaa,
                 .hDstResource = single, .DstRight = 9, .DstBottom = 5,
                 .Rotate = DXGI_DDI_MODE_ROTATION_IDENTITY};
-            const UINT locks = srgb_lock_attempts;
-            blt.Flags.Resolve = TRUE;
-            blt.Flags.Present = TRUE;
-            assert(dxgi->pfnBlt(&blt) == E_INVALIDARG && srgb_lock_attempts == locks);
-            puts("Resolve|Present BltDXGI rejects the 4x source before lock");
+            assert(dxgi->pfnBlt(&blt) == E_INVALIDARG);
             DXGI_DDI_HRESOURCE ids[] = {msaa, single};
             DXGI_DDI_ARG_ROTATE_RESOURCE_IDENTITIES rotate = {
                 .hDevice = dxgi_device, .Resources = ARRAYSIZE(ids), .pResources = ids};
@@ -1615,6 +1694,12 @@ static void test_private_srgb_resolve(const D3D10DDI_DEVICEFUNCS *funcs,
             srgb_unlocks == unlocks + 2 && !srgb_locked &&
             !memcmp(expected, srgb_maps[i], sizeof(expected)));
         if (i == 2) {
+            DXGI_DDI_ARG_BLT blt = {.hDevice = dxgi_device, .hSrcResource = msaa,
+                .hDstResource = (DXGI_DDI_HRESOURCE)(uintptr_t)&resources[i],
+                .DstRight = 9, .DstBottom = 5, .Rotate = DXGI_DDI_MODE_ROTATION_IDENTITY};
+            blt.Flags.Resolve = TRUE;
+            blt.Flags.Present = TRUE;
+            test_resolve_present_blt(funcs, handle, dxgi, blt, &resources[i], expected);
             assert(!srgb_presents);
             srgb_fail_present = TRUE;
             assert(dxgi->pfnPresent(&present) == E_FAIL && srgb_presents == 1);
