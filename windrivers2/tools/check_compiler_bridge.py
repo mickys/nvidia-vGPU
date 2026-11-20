@@ -66,6 +66,17 @@ for stage in ['vs','ps']:
     assert compile_shader(c.byref(req),c.byref(out),error,len(error))==-1
     assert not out.code
     print(stage,'adapter, ownership, ABI and malformed framing pass',flush=True)
+centroid=fixtures/'noperspective-centroid.ps.dxbc'
+subprocess.run([str(root/'build/vkd3d-host/vkd3d-compiler'), '-x', 'hlsl',
+                '-b', 'dxbc-tpf', '-p', 'ps_4_0', '-e', 'ps_main',
+                str(root/'tests/shaders/noperspective-centroid.hlsl'),
+                '-o', str(centroid)], check=True)
+req,owned=request(centroid)
+out=Program();out.size=c.sizeof(out);out.abi=3;error=c.create_string_buffer(1024)
+status=compile_shader(c.byref(req),c.byref(out),error,len(error))
+assert status==-2 and not out.code and not out.code_bytes, (status,error.value)
+assert b'noperspective centroid' in error.value, error.value
+results.append({'noperspective_centroid_rejected':True})
 resource=fixtures/'constant.vs.dxbc'
 subprocess.run([str(root/'build/vkd3d-host/vkd3d-compiler'),'-x','hlsl','-b','dxbc-tpf','-p','vs_4_0','-e','vs_main',str(root/'tests/shaders/constant.hlsl'),'-o',str(resource)],check=True)
 req,owned=request(resource);out=Program();out.size=c.sizeof(out);out.abi=3;error=c.create_string_buffer(1024)
