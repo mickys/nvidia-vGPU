@@ -97,6 +97,21 @@ $(BUILD)/test_wddm_mpo.exe: tests/test_wddm_mpo.c src/kmd/osvgpu_wddm_mpo.inc
 	$(LLD_LINK) /entry:mainCRTStartup /subsystem:console /nodefaultlib /out:$@ \
 	  $(BUILD)/test_wddm_mpo.obj $(WIN_KERNEL32_IMPORT)
 
+# Exercise the stop DDIs with WDK declarations and mocked kernel services.
+.PHONY: test-wddm-stop
+test-wddm-stop: $(BUILD)/test_wddm_stop.exe
+	$(WINDOWS_TEST_RUNNER) "$<"
+
+$(BUILD)/stop_callbacks.inc: tests/extract_stop_callbacks.py src/kmd/wddm.c
+	mkdir -p $(BUILD)
+	python3 $^ > $@
+
+$(BUILD)/test_wddm_stop.exe: tests/test_wddm_stop.c $(BUILD)/stop_callbacks.inc include/osvgpu/draw.h include/osvgpu/texture.h include/osvgpu/wire.h
+	$(CLANG) $(WDDM_CFLAGS) -I$(BUILD) -O2 -Werror=incompatible-function-pointer-types -c -o $(BUILD)/test_wddm_stop.obj $<
+	$(LLD_LINK) /entry:mainCRTStartup /subsystem:console /nodefaultlib /out:$@ \
+	  $(BUILD)/test_wddm_stop.obj $(WIN_KERNEL32_IMPORT) \
+	  /usr/x86_64-w64-mingw32/lib/libmsvcrt.a
+
 $(BUILD)/present_callbacks.inc: tests/extract_present_callbacks.py src/kmd/wddm.c
 	mkdir -p $(BUILD)
 	python3 $^ > $@

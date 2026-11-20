@@ -4600,11 +4600,12 @@ static NTSTATUS APIENTRY osvgpu_wddm_stop_and_release_post_display(
     D3DDDI_VIDEO_PRESENT_TARGET_ID target_id,
     PDXGK_DISPLAY_INFORMATION display_info)
 {
-    UNREFERENCED_PARAMETER(miniport_context);
-    if (target_id != 0 || display_info == NULL)
+    if (miniport_context == NULL || target_id != 0 || display_info == NULL)
         return STATUS_INVALID_PARAMETER;
-    RtlZeroMemory(display_info, sizeof(*display_info));
-    return STATUS_SUCCESS;
+
+    /* No CPU-accessible POST framebuffer can be handed off. Failure
+     * requests the ordinary StopDevice path for guest teardown. */
+    return STATUS_NOT_SUPPORTED;
 }
 
 static NTSTATUS APIENTRY osvgpu_wddm_present_display_only(
