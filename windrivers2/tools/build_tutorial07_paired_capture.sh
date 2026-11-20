@@ -7,13 +7,15 @@ if [[ $# != 5 ]]; then
 fi
 
 umask 077
+unset CDPATH
 tools=$(cd -- "$(dirname -- "$0")" && pwd)
 sdk=$(realpath -e -- "$1")
 math=$(realpath -e -- "$2")
 legacy=$(realpath -e -- "$3")
 rounds=$(realpath -e -- "$4")
 mkdir -- "$5"
-cd -- "$5"
+output=$(realpath -e -- "$5")
+cd -- "$output"
 export TMPDIR="$PWD" SOURCE_DATE_EPOCH=0 LC_ALL=C
 
 sdk_pin=1ad8f0f6a3e4d9be7e54ca52640ac12b6565ab0c
@@ -26,7 +28,12 @@ for name in Tutorial07.cpp Tutorial07.rc Resource.h directx.ico DDSTextureLoader
     git -C "$sdk" show "$sdk_pin:$sample/$name" > "sample/$name"
 done
 git -C "$sdk" show "$sdk_pin:LICENSE" > sample/LICENSE
-git -C "$math" archive "$math_pin" Inc LICENSE | tar -x -C math
+# Read pinned blobs directly so local export attributes cannot alter them.
+git -C "$math" ls-tree -r --name-only -z "$math_pin" -- Inc LICENSE |
+    while IFS= read -r -d '' name; do
+        mkdir -p -- "math/$(dirname -- "$name")"
+        git -C "$math" show "$math_pin:$name" > "math/$name"
+    done
 
 cp -- "$legacy/g02-344/Tutorial07-instrumentation.diff" \
     "$legacy/g02-345-output/Tutorial07-placement.diff" \
@@ -56,7 +63,6 @@ x86_64-w64-mingw32-windres --version
 (cd sample && x86_64-w64-mingw32-windres -O coff Tutorial07.rc Tutorial07.res)
 sha256sum sample/Tutorial07.res
 
-output=$PWD
 build() (
     cd "$1"
     # DirectXMath and the DDS loader embed __FILE__ in their assertions.
