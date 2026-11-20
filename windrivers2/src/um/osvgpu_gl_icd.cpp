@@ -138,18 +138,21 @@ struct Vertex {
     GLfloat position[4];
     GLfloat color[4];
     GLfloat uv[2];
-    GLfloat eye_z;
+    GLfloat fog_coord;
 };
 
 struct FogState {
     GLfloat color[4] = {};
     GLfloat start = 0, end = 1, density = 1, mode = GL_EXP;
+    GLenum source = GL_FRAGMENT_DEPTH_EXT;
 };
 
 struct FogConstants {
     GLfloat color[4];
     GLfloat linear_scale, linear_offset, density, mode;
+    GLfloat explicit_coord, padding[3];
 };
+static_assert(sizeof(FogConstants) % 16 == 0);
 
 bool owns_monitor(IDXGIAdapter1 *adapter, HMONITOR monitor)
 {
@@ -168,7 +171,8 @@ bool owns_monitor(IDXGIAdapter1 *adapter, HMONITOR monitor)
 }
 
 enum class ListOp { begin, end, vertex, normal, color, material, shade, call, enable, disable, blend_func,
-                    tex_coord, bind_texture, tex_env, texture_upload, array_draw, fog, hint };
+                    tex_coord, bind_texture, tex_env, texture_upload, array_draw, fog, hint,
+                    fog_coord, push_attrib, pop_attrib };
 
 struct PixelStoreState {
     GLint alignment = 4, row_length = 0, skip_rows = 0, skip_pixels = 0;
@@ -180,7 +184,7 @@ struct TextureUpload {
     GLenum internal_format; // GL_NONE denotes a subimage update.
     std::unique_ptr<GLubyte[]> pixels;
 };
-enum ArrayAttribute : unsigned { array_vertex = 1, array_color = 2, array_texcoord = 4 };
+enum ArrayAttribute : unsigned { array_vertex = 1, array_color = 2, array_texcoord = 4, array_fog = 8 };
 
 struct ClientArray {
     uintptr_t base = 0;
@@ -191,6 +195,8 @@ struct ClientArray {
 
     size_t size() const
     {
+        if (type == GL_DOUBLE)
+            return components * sizeof(GLdouble);
         return components * (type == GL_UNSIGNED_BYTE ? sizeof(GLubyte) : sizeof(GLfloat));
     }
 
@@ -205,6 +211,10 @@ struct ClientArray {
         const auto *data = reinterpret_cast<const GLubyte *>(base + index * stride);
         if (type == GL_FLOAT) {
             memcpy(values, data, size());
+        } else if (type == GL_DOUBLE) {
+            GLdouble coordinate;
+            memcpy(&coordinate, data, sizeof(coordinate));
+            *values = static_cast<GLfloat>(coordinate);
         } else if (type == GL_INT) {
             GLint integers[4];
             memcpy(integers, data, components * sizeof(GLint));
@@ -219,26 +229,43 @@ struct ClientArray {
 
 struct ClientArrays {
     ClientArray vertex, color, texcoord;
+    ClientArray fog{0, sizeof(GLfloat), 1};
     unsigned enabled = 0;
 
     bool contains_address(uint64_t index) const
     {
-        return vertex.contains_address(index) &&
+        return (!(enabled & array_vertex) || vertex.contains_address(index)) &&
                (!(enabled & array_color) || color.contains_address(index)) &&
-               (!(enabled & array_texcoord) || texcoord.contains_address(index));
+               (!(enabled & array_texcoord) || texcoord.contains_address(index)) &&
+               (!(enabled & array_fog) || fog.contains_address(index));
     }
 
     Vertex read(size_t index) const
     {
         Vertex value = {};
         value.position[3] = value.color[3] = 1;
-        vertex.read(index, value.position);
+        if (enabled & array_vertex)
+            vertex.read(index, value.position);
         if (enabled & array_color)
             color.read(index, value.color);
         if (enabled & array_texcoord)
             texcoord.read(index, value.uv);
+        if (enabled & array_fog)
+            fog.read(index, &value.fog_coord);
         return value;
     }
+};
+
+constexpr unsigned max_attrib_depth = 16;
+constexpr GLenum saved_enables[] = {GL_TEXTURE_2D, GL_DEPTH_TEST, GL_FRAMEBUFFER_SRGB,
+    GL_BLEND, GL_FOG, GL_LIGHTING, GL_NORMALIZE, GL_CULL_FACE};
+
+struct ServerAttrib {
+    GLbitfield mask;
+    FogState fog;
+    bool fog_enabled, enables[ARRAYSIZE(saved_enables)], lights[light_count];
+    GLfloat fog_index, fog_coord, color[4], uv[2];
+    Vec3 normal;
 };
 
 constexpr unsigned max_client_attrib_depth = 16;
@@ -253,6 +280,7 @@ unsigned client_array_bit(GLenum name)
 {
     switch (name) {
     case GL_VERTEX_ARRAY: return array_vertex;
+    case GL_FOG_COORDINATE_ARRAY_EXT: return array_fog;
     case GL_COLOR_ARRAY: return array_color;
     case GL_TEXTURE_COORD_ARRAY: return array_texcoord;
     default: return 0;
@@ -382,7 +410,9 @@ struct Context {
     ID3D11Buffer *fog_buffer = nullptr;
     FogState fog;
     bool fog_enabled = false;
-    GLfloat fog_index = 0;
+    GLfloat fog_index = 0, fog_coord = 0;
+    ServerAttrib attribs[max_attrib_depth];
+    unsigned attrib_depth = 0;
     GLenum fog_hint = GL_DONT_CARE, perspective_hint = GL_DONT_CARE;
     ID3D11ShaderResourceView *sample_view = nullptr;
     ID3D11SamplerState *samplers[8] = {};
@@ -699,14 +729,16 @@ struct Context {
             GetProcAddress(compiler, "D3DCompile"));
         const char source[] =
             "struct V { float4 p : SV_Position; float4 c : COLOR; float2 uv : TEXCOORD0;"
-            " float eyeZ : TEXCOORD1; };"
+            " float fogCoord : TEXCOORD1; };"
             "V vs(float4 p : POSITION, float4 c : COLOR, float2 uv : TEXCOORD0,"
-            " float eyeZ : TEXCOORD1) {"
-            " V o; o.p = p; o.c = c; o.uv = uv; o.eyeZ = eyeZ; return o; }"
-            "cbuffer Fog : register(b0) { float4 fogColor; float scale, offset, density, mode; };"
-            "float4 applyFog(float4 c, float eyeZ) {\n"
+            " float fogCoord : TEXCOORD1) {"
+            " V o; o.p = p; o.c = c; o.uv = uv; o.fogCoord = fogCoord; return o; }"
+            "cbuffer Fog : register(b0) { float4 fogColor; float scale, offset, density, mode;"
+            " float explicitCoord; };"
+            "float4 applyFog(float4 c, float fogCoord) {\n"
             "#if USE_FOG\n"
-            " float z = abs(eyeZ);"
+            // The depth source uses the magnitude of eye-space Z. Explicit coordinates retain their sign.
+            " float z = explicitCoord ? fogCoord : abs(fogCoord);"
             " float d = density * z;"
             // GL_LINEAR = 9729 and GL_EXP = 2048. GL_EXP2 is the remaining mode.
             " float f = mode == 9729 ? z * scale + offset"
@@ -714,12 +746,12 @@ struct Context {
             " c.rgb = lerp(fogColor.rgb, c.rgb, saturate(f));\n"
             "#endif\n"
             " return c; }"
-            "float4 ps(V i) : SV_Target { return applyFog(i.c, i.eyeZ); }"
+            "float4 ps(V i) : SV_Target { return applyFog(i.c, i.fogCoord); }"
             "Texture2D image : register(t0); SamplerState pointOrLinear : register(s0);"
             "float4 sample_ps(V i) : SV_Target {"
-            " return applyFog(i.c * image.Sample(pointOrLinear, i.uv), i.eyeZ); }"
+            " return applyFog(i.c * image.Sample(pointOrLinear, i.uv), i.fogCoord); }"
             "float4 decal_ps(V i) : SV_Target { float4 texel = image.Sample(pointOrLinear, i.uv);"
-            " return applyFog(float4(lerp(i.c.rgb, texel.rgb, texel.a), i.c.a), i.eyeZ); }";
+            " return applyFog(float4(lerp(i.c.rgb, texel.rgb, texel.a), i.c.a), i.fogCoord); }";
         if (shader) {
             const char *entries[] = {"ps", "sample_ps", "decal_ps"};
             const D3D_SHADER_MACRO macros[] = {
@@ -984,7 +1016,7 @@ const GLubyte *APIENTRY get_string(GLenum name)
     case GL_VENDOR: return reinterpret_cast<const GLubyte *>("Open Source vGPU Project");
     case GL_RENDERER: return reinterpret_cast<const GLubyte *>("OSVGPU hardware ICD (D3D11 triangle)");
     case GL_VERSION: return reinterpret_cast<const GLubyte *>("1.1 OSVGPU triangle prototype");
-    case GL_EXTENSIONS: return reinterpret_cast<const GLubyte *>("GL_EXT_framebuffer_sRGB");
+    case GL_EXTENSIONS: return reinterpret_cast<const GLubyte *>("GL_EXT_framebuffer_sRGB GL_EXT_fog_coord");
     default:
         set_error(GL_INVALID_ENUM);
         return nullptr;
@@ -1001,6 +1033,7 @@ void APIENTRY get_pointerv(GLenum name, GLvoid **value)
     }
     const auto &arrays = current->arrays;
     switch (name) {
+    case GL_FOG_COORDINATE_ARRAY_POINTER_EXT: *value = reinterpret_cast<GLvoid *>(arrays.fog.base); break;
     case GL_VERTEX_ARRAY_POINTER: *value = reinterpret_cast<GLvoid *>(arrays.vertex.base); break;
     case GL_COLOR_ARRAY_POINTER: *value = reinterpret_cast<GLvoid *>(arrays.color.base); break;
     case GL_TEXTURE_COORD_ARRAY_POINTER: *value = reinterpret_cast<GLvoid *>(arrays.texcoord.base); break;
@@ -1043,6 +1076,12 @@ void APIENTRY get_state(GLenum name, Scalar *values)
         return;
     }
     switch (name) {
+    case GL_ATTRIB_STACK_DEPTH: store(0, current->attrib_depth); break;
+    case GL_MAX_ATTRIB_STACK_DEPTH: store(0, max_attrib_depth); break;
+    case GL_FOG_COORDINATE_ARRAY_TYPE_EXT: store(0, arrays.fog.type); break;
+    case GL_FOG_COORDINATE_ARRAY_STRIDE_EXT: store(0, arrays.fog.specified_stride); break;
+    case GL_CURRENT_FOG_COORDINATE_EXT: store_fog_scalar(current->fog_coord); break;
+    case GL_FOG_COORDINATE_SOURCE_EXT: store(0, current->fog.source); break;
     case GL_CLIENT_ATTRIB_STACK_DEPTH: store(0, current->client_attrib_depth); break;
     case GL_MAX_CLIENT_ATTRIB_STACK_DEPTH: store(0, max_client_attrib_depth); break;
     case GL_VERTEX_ARRAY_SIZE: store(0, arrays.vertex.components); break;
@@ -1667,6 +1706,23 @@ void APIENTRY color3ub(GLubyte r, GLubyte g, GLubyte b)
     color4ub(r, g, b, 255);
 }
 
+template<typename Scalar>
+void APIENTRY fog_coord_scalar(Scalar coordinate)
+{
+    if (!current)
+        return;
+    const GLfloat value = static_cast<GLfloat>(coordinate);
+    if (!record_list_command({ListOp::fog_coord, 0, 0, {value}}))
+        current->fog_coord = value;
+}
+
+template<typename Scalar>
+void APIENTRY fog_coord_vector(const Scalar *coordinate)
+{
+    if (current && coordinate)
+        fog_coord_scalar(*coordinate);
+}
+
 void APIENTRY tex_coord2f(GLfloat s, GLfloat t)
 {
     if (record_list_command({ListOp::tex_coord, 0, 0, {s, t}}))
@@ -2069,11 +2125,13 @@ void emit_vertex(GLfloat x, GLfloat y, GLfloat z, GLfloat w)
     memcpy(vertex.uv, current->uv, sizeof(vertex.uv));
     const GLfloat input[] = {x, y, z, w};
     transform(current->clip_transform, input, vertex.position);
-    if (current->fog_enabled) {
+    if (current->fog.source == GL_FOG_COORDINATE_EXT) {
+        vertex.fog_coord = current->fog_coord;
+    } else if (current->fog_enabled) {
         const auto *m = current->modelview.top.values;
-        vertex.eye_z = m[2] * x + m[6] * y + m[10] * z + m[14] * w;
+        vertex.fog_coord = m[2] * x + m[6] * y + m[10] * z + m[14] * w;
     } else {
-        vertex.eye_z = 0;
+        vertex.fog_coord = 0;
     }
     // Map OpenGL clip depth [-w, w] to the D3D range [0, w].
     vertex.position[2] = vertex.position[2] * 0.5f + vertex.position[3] * 0.5f;
@@ -2251,7 +2309,8 @@ void end_draw()
         const auto &fog = current->fog;
         // Match Mesa's finite linear coefficients when the start and end coincide.
         const GLfloat scale = fog.start == fog.end ? 1.0f : -1.0f / (fog.end - fog.start);
-        FogConstants constants = {{}, scale, -fog.end * scale, fog.density, fog.mode};
+        FogConstants constants = {{}, scale, -fog.end * scale, fog.density, fog.mode,
+                                  fog.source == GL_FOG_COORDINATE_EXT ? 1.0f : 0.0f, {}};
         memcpy(constants.color, fog.color, sizeof(constants.color));
         dc->UpdateSubresource(current->fog_buffer, 0, nullptr, &constants, 0, 0);
     }
@@ -2389,7 +2448,8 @@ void APIENTRY set_capability(GLenum capability)
         set_error(GL_INVALID_ENUM);
         return;
     }
-    if ((capability == GL_FRAMEBUFFER_SRGB || capability == GL_BLEND || capability == GL_TEXTURE_2D) &&
+    if ((capability == GL_FRAMEBUFFER_SRGB || capability == GL_BLEND ||
+         capability == GL_TEXTURE_2D || capability == GL_FOG) &&
         record_list_command({enabled ? ListOp::enable : ListOp::disable, capability}))
         return;
     *state = enabled;
@@ -2433,6 +2493,14 @@ void set_fog(GLenum name, const GLfloat *values)
     const GLfloat value = values[0];
     GLfloat *destination;
     switch (name) {
+    case GL_FOG_COORDINATE_SOURCE_EXT:
+        if (value != GL_FRAGMENT_DEPTH_EXT && value != GL_FOG_COORDINATE_EXT) {
+            set_error(GL_INVALID_ENUM);
+            return;
+        }
+        if (!record_list_command({ListOp::fog, name, 0, {value}}))
+            current->fog.source = static_cast<GLenum>(value);
+        return;
     case GL_FOG_COLOR: destination = current->fog.color; break;
     case GL_FOG_MODE:
         if (value != GL_LINEAR && value != GL_EXP && value != GL_EXP2) {
@@ -2796,6 +2864,8 @@ void submit_array_draw(GLenum mode, GLsizei count, unsigned attributes, Fetch fe
 {
     if (!outside_primitive())
         return;
+    // The current value after an enabled array draw is unspecified. Preserve the incoming value.
+    const GLfloat saved_fog_coord = current->fog_coord;
     GLfloat saved_uv[2], saved_color[4];
     memcpy(saved_uv, current->uv, sizeof(saved_uv));
     memcpy(saved_color, current->vertex_color, sizeof(saved_color));
@@ -2806,11 +2876,72 @@ void submit_array_draw(GLenum mode, GLsizei count, unsigned attributes, Fetch fe
             memcpy(current->uv, vertex.uv, sizeof(vertex.uv));
         if (attributes & array_color)
             memcpy(current->vertex_color, vertex.color, sizeof(vertex.color));
+        if (attributes & array_fog)
+            current->fog_coord = vertex.fog_coord;
         emit_vertex(vertex.position[0], vertex.position[1], vertex.position[2], vertex.position[3]);
     }
+    current->fog_coord = saved_fog_coord;
     memcpy(current->uv, saved_uv, sizeof(saved_uv));
     memcpy(current->vertex_color, saved_color, sizeof(saved_color));
     end_draw();
+}
+
+void APIENTRY push_attrib(GLbitfield mask)
+{
+    if (!outside_primitive() || record_list_command({ListOp::push_attrib, mask}))
+        return;
+    if (current->attrib_depth == max_attrib_depth) {
+        set_error(GL_STACK_OVERFLOW);
+        return;
+    }
+    // Save the groups this ICD implements, including when selected by GL_ALL_ATTRIB_BITS.
+    auto &saved = current->attribs[current->attrib_depth++];
+    saved.mask = mask;
+    if (mask & GL_CURRENT_BIT) {
+        saved.fog_coord = current->fog_coord;
+        memcpy(saved.color, current->vertex_color, sizeof(saved.color));
+        memcpy(saved.uv, current->uv, sizeof(saved.uv));
+        saved.normal = current->normal;
+    }
+    if (mask & GL_FOG_BIT) {
+        saved.fog = current->fog;
+        saved.fog_index = current->fog_index;
+        saved.fog_enabled = current->fog_enabled;
+    }
+    if (mask & GL_ENABLE_BIT) {
+        for (unsigned i = 0; i < ARRAYSIZE(saved_enables); ++i)
+            saved.enables[i] = *current->capability(saved_enables[i]);
+        for (unsigned i = 0; i < light_count; ++i)
+            saved.lights[i] = current->lights[i].enabled;
+    }
+}
+
+void APIENTRY pop_attrib()
+{
+    if (!outside_primitive() || record_list_command({ListOp::pop_attrib}))
+        return;
+    if (!current->attrib_depth) {
+        set_error(GL_STACK_UNDERFLOW);
+        return;
+    }
+    const auto &saved = current->attribs[--current->attrib_depth];
+    if (saved.mask & GL_CURRENT_BIT) {
+        current->fog_coord = saved.fog_coord;
+        memcpy(current->vertex_color, saved.color, sizeof(saved.color));
+        memcpy(current->uv, saved.uv, sizeof(saved.uv));
+        current->normal = saved.normal;
+    }
+    if (saved.mask & GL_FOG_BIT) {
+        current->fog = saved.fog;
+        current->fog_index = saved.fog_index;
+        current->fog_enabled = saved.fog_enabled;
+    }
+    if (saved.mask & GL_ENABLE_BIT) {
+        for (unsigned i = 0; i < ARRAYSIZE(saved_enables); ++i)
+            *current->capability(saved_enables[i]) = saved.enables[i];
+        for (unsigned i = 0; i < light_count; ++i)
+            current->lights[i].enabled = saved.lights[i];
+    }
 }
 
 // The outer call holds the namespace lock for nested replay too.
@@ -2831,6 +2962,9 @@ void replay_list(GLuint name)
         case ListOp::color: color4f(v[0], v[1], v[2], v[3]); break;
         case ListOp::material: materialfv(command.first, command.second, v); break;
         case ListOp::shade: shade_model(command.first); break;
+        case ListOp::fog_coord: fog_coord_scalar(v[0]); break;
+        case ListOp::push_attrib: push_attrib(command.first); break;
+        case ListOp::pop_attrib: pop_attrib(); break;
         case ListOp::fog: set_fog(command.first, v); break;
         case ListOp::hint: hint(command.first, command.second); break;
         case ListOp::call: replay_list(command.first); break;
@@ -2983,6 +3117,48 @@ void APIENTRY array_pointer(GLint size, GLenum type, GLsizei stride, const GLvoi
         current->arrays.texcoord = array;
 }
 
+void APIENTRY fog_coord_pointer(GLenum type, GLsizei stride, const GLvoid *pointer)
+{
+    if (!current || !outside_primitive())
+        return;
+    if (type != GL_FLOAT && type != GL_DOUBLE) {
+        set_error(GL_INVALID_ENUM);
+        return;
+    }
+    if (stride < 0) {
+        set_error(GL_INVALID_VALUE);
+        return;
+    }
+    ClientArray array{reinterpret_cast<uintptr_t>(pointer), static_cast<size_t>(stride),
+                      1, type, stride};
+    if (!array.stride)
+        array.stride = array.size();
+    current->arrays.fog = array;
+}
+
+void APIENTRY array_element(GLint index)
+{
+    if (!current)
+        return;
+    auto arrays = current->arrays;
+    if (!recording_primitive())
+        arrays.enabled &= ~array_vertex;
+    if (index < 0 || !arrays.contains_address(static_cast<uint64_t>(index))) {
+        set_error(GL_INVALID_OPERATION);
+        return;
+    }
+    const auto value = arrays.read(static_cast<size_t>(index));
+    // Record values at compile time so the list does not retain client addresses.
+    if (arrays.enabled & array_color)
+        color4f(value.color[0], value.color[1], value.color[2], value.color[3]);
+    if (arrays.enabled & array_texcoord)
+        tex_coord2f(value.uv[0], value.uv[1]);
+    if (arrays.enabled & array_fog)
+        fog_coord_scalar(value.fog_coord);
+    if (arrays.enabled & array_vertex)
+        vertex4f(value.position[0], value.position[1], value.position[2], value.position[3]);
+}
+
 void APIENTRY interleaved_arrays(GLenum format, GLsizei stride, const GLvoid *pointer)
 {
     if (!outside_primitive())
@@ -3012,7 +3188,7 @@ void APIENTRY interleaved_arrays(GLenum format, GLsizei stride, const GLvoid *po
     arrays.color = {base && UINTPTR_MAX - base >= color_offset ? base + color_offset : 0,
                     pitch, byte_color ? 4u : 3u,
                     static_cast<GLenum>(byte_color ? GL_UNSIGNED_BYTE : GL_FLOAT), array_stride};
-    arrays.enabled = array_vertex | array_color;
+    arrays.enabled = (arrays.enabled & array_fog) | array_vertex | array_color;
     if (texcoords) {
         arrays.texcoord = {base, pitch, 2, GL_FLOAT, array_stride};
         arrays.enabled |= array_texcoord;
@@ -3181,6 +3357,9 @@ const osvgpu_gl_dispatch &dispatch()
         entries.slots[OSVGPU_GL_NORMAL3DV] = reinterpret_cast<PROC>(normal3v<GLdouble>);
         entries.slots[OSVGPU_GL_NORMAL3F] = reinterpret_cast<PROC>(normal3<GLfloat>);
         entries.slots[OSVGPU_GL_NORMAL3FV] = reinterpret_cast<PROC>(normal3v<GLfloat>);
+        entries.slots[OSVGPU_GL_PUSH_ATTRIB] = reinterpret_cast<PROC>(push_attrib);
+        entries.slots[OSVGPU_GL_POP_ATTRIB] = reinterpret_cast<PROC>(pop_attrib);
+        entries.slots[OSVGPU_GL_ARRAY_ELEMENT] = reinterpret_cast<PROC>(array_element);
         entries.slots[OSVGPU_GL_FOGF] = reinterpret_cast<PROC>(fog_scalar<GLfloat>);
         entries.slots[OSVGPU_GL_FOGFV] = reinterpret_cast<PROC>(fog_vector<GLfloat>);
         entries.slots[OSVGPU_GL_FOGI] = reinterpret_cast<PROC>(fog_scalar<GLint>);
@@ -3613,6 +3792,16 @@ ICD PROC APIENTRY DrvGetProcAddress(LPCSTR name)
 {
     if (!name)
         return nullptr;
+    if (!strcmp(name, "glFogCoordfEXT"))
+        return reinterpret_cast<PROC>(fog_coord_scalar<GLfloat>);
+    if (!strcmp(name, "glFogCoordfvEXT"))
+        return reinterpret_cast<PROC>(fog_coord_vector<GLfloat>);
+    if (!strcmp(name, "glFogCoorddEXT"))
+        return reinterpret_cast<PROC>(fog_coord_scalar<GLdouble>);
+    if (!strcmp(name, "glFogCoorddvEXT"))
+        return reinterpret_cast<PROC>(fog_coord_vector<GLdouble>);
+    if (!strcmp(name, "glFogCoordPointerEXT"))
+        return reinterpret_cast<PROC>(fog_coord_pointer);
     if (!strcmp(name, "wglGetExtensionsStringARB"))
         return reinterpret_cast<PROC>(wgl_extensions);
     if (!strcmp(name, "wglGetExtensionsStringEXT"))
