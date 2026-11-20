@@ -3008,6 +3008,8 @@ static NTSTATUS APIENTRY osvgpu_wddm_query_adapter_info(
             info->features |= OSVGPU_UMD_FEATURE_BC1_SRGB_SAMPLE;
         if (OSVGPU_INTERNAL_FP16_CUBE_STORAGE)
             info->features |= OSVGPU_UMD_FEATURE_FP16_CUBE_STORAGE;
+        if (OSVGPU_BC3_SCENE_DRAW_BUILD)
+            info->features |= OSVGPU_UMD_FEATURE_BC3_SCENE_DRAW;
         if (OSVGPU_RG32_SCENE_DRAW_BUILD)
             info->features |= OSVGPU_UMD_FEATURE_RG32_SCENE_DRAW;
         if (OSVGPU_SCENE_SAMPLER_BUILD)
@@ -6663,6 +6665,10 @@ static NTSTATUS osvgpu_wddm_render_textured_private(HANDLE context_handle, INOUT
         material >= draw_allocations || args->pAllocationList[material].WriteOperation ||
         !osvgpu_scene_sampler_bindings(textures)))
         return STATUS_NOT_SUPPORTED;
+    const BOOLEAN bc3_scene = scene &&
+        textures->views[1][0].format == OSVGPU_DXGI_FORMAT_BC3_UNORM_SRGB;
+    if (bc3_scene && !OSVGPU_BC3_SCENE_DRAW_BUILD)
+        return STATUS_NOT_SUPPORTED;
     BOOLEAN has_bc3_allocation = FALSE, has_bc3_srgb_allocation = FALSE;
     RtlZeroMemory(views, OSVGPU_DRAW_MAX_ALLOCATIONS*sizeof(*views));
     for (UINT i = 0; i < args->AllocationListSize; ++i) {
@@ -6710,8 +6716,11 @@ static NTSTATUS osvgpu_wddm_render_textured_private(HANDLE context_handle, INOUT
             (OSVGPU_UMD_RESOURCE_LINEAR_BC3 | OSVGPU_UMD_RESOURCE_TILED_BC3);
         if (bc3_storage) {
             if (allocation->desc.format == OSVGPU_DXGI_FORMAT_BC3_UNORM_SRGB) {
-                if (!osvgpu_wddm_bc3_srgb_draw_allowed(draw, textures, i, draw_allocations,
-                    args->pAllocationList[i].WriteOperation))
+                if (bc3_scene ?
+                    (i != material || !osvgpu_scene_bc3_resource(allocation->desc.format,
+                        allocation->desc.width, allocation->desc.height, allocation->desc.flags)) :
+                    !osvgpu_wddm_bc3_srgb_draw_allowed(draw, textures, i, draw_allocations,
+                        args->pAllocationList[i].WriteOperation))
                     return STATUS_NOT_SUPPORTED;
                 has_bc3_srgb_allocation = TRUE;
             } else if (allocation->desc.format != OSVGPU_DXGI_FORMAT_BC3_UNORM ||
@@ -6748,6 +6757,11 @@ static NTSTATUS osvgpu_wddm_render_textured_private(HANDLE context_handle, INOUT
             const ULONGLONG dst = views[i].gpu_va;
             if (src < dst ? dst - src < views[shadow].bytes : src - dst < views[i].bytes)
                 return STATUS_INVALID_PARAMETER;
+            if (bc3_scene) {
+                const ULONGLONG tex = views[material].gpu_va;
+                if (tex < dst ? dst - tex < views[material].bytes : tex - dst < views[i].bytes)
+                    return STATUS_INVALID_PARAMETER;
+            }
         }
     }
     if (vertical_blur) {

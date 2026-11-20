@@ -434,13 +434,22 @@ static inline int osvgpu_scene_sampler_bindings(const struct osvgpu_draw_texture
     const struct osvgpu_texture_sampler *s = &t->samplers[1][0];
     return t->srv_mask[1][0] == 0x21u && !t->srv_mask[1][1] &&
         !t->srv_mask[1][2] && !t->srv_mask[1][3] && t->sampler_mask[1] == 0x21u &&
-        material->format == OSVGPU_DXGI_FORMAT_BC1_UNORM_SRGB &&
+        (material->format == OSVGPU_DXGI_FORMAT_BC1_UNORM_SRGB ||
+         material->format == OSVGPU_DXGI_FORMAT_BC3_UNORM_SRGB) &&
         material->first == 0 && material->count == 1 &&
         shadow->format == OSVGPU_TEXTURE_ARRAY_VIEW &&
         shadow->first == 0 && shadow->count == ((3u << 16) | 1u) &&
         s->min_linear == 1 && s->mag_linear == 1 &&
         s->address_u == 1 && s->address_v == 1 && s->address_w == 1 &&
         s->mip_filter == 2 && !s->min_lod && s->max_lod == 4095 && !s->lod_bias;
+}
+
+static inline int osvgpu_scene_bc3_resource(uint32_t format, uint32_t width,
+    uint32_t height, uint32_t flags)
+{
+    return format == OSVGPU_DXGI_FORMAT_BC3_UNORM_SRGB &&
+        width == 256 && height == 256 &&
+        flags == (OSVGPU_UMD_RESOURCE_LINEAR_BC3 | (1u << OSVGPU_UMD_RESOURCE_MIP_SHIFT));
 }
 
 static inline int osvgpu_scene_shadow_resource(uint32_t format, uint32_t width,
@@ -640,7 +649,12 @@ static inline int osvgpu_textures_validate_targets(const struct osvgpu_draw_text
                 osvgpu_single_pixel_texture_binding(t))
                 bc1_aniso = 1;
             if (v->format == OSVGPU_DXGI_FORMAT_BC3_UNORM_SRGB &&
-                (stage != 1 || slot != 0 || !osvgpu_bc3_srgb_material_bindings(t)))
+                (stage != 1 || slot != 0 ||
+                 (!osvgpu_bc3_srgb_material_bindings(t) &&
+                  (t->samplers[1][5].mip_filter != OSVGPU_SAMPLER_SCENE_SHADOW ||
+                   !osvgpu_scene_sampler_bindings(t) ||
+                   !osvgpu_scene_bc3_resource(allocations[index].format, allocations[index].width,
+                       allocations[index].height, allocations[index].flags)))))
                 return -1;
             if (v->format == OSVGPU_TEXTURE_RG32_HORIZONTAL_BLUR_VIEW ||
                 v->format == OSVGPU_TEXTURE_RG32_VERTICAL_BLUR_VIEW) {

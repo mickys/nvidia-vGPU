@@ -600,12 +600,23 @@ static HRESULT osvgpu_build_draw_internal(osvgpu_umd_device *device,UINT count,U
     BOOL textured_active=FALSE;
     status=osvgpu_draw_textures(device,&textured.textures,resources,&references,target,target_mip,&textured_active);
     if(FAILED(status))return status;
-    if (textured.textures.views[1][0].format == OSVGPU_DXGI_FORMAT_BC3_UNORM_SRGB &&
-        (!OSVGPU_INTERNAL_BC3_SRGB_DRAW || !device->adapter ||
-         !(device->adapter->adapter_info.features & OSVGPU_UMD_FEATURE_BC3_SRGB_DRAW) ||
-         !indexed || mrt || gs || msaa || device->depth_view || mip_backing || target_slice ||
-         instances != 1 || first_instance || !osvgpu_bc3_srgb_material_bindings(&textured.textures)))
-        return DXGI_ERROR_UNSUPPORTED;
+    if (textured.textures.views[1][0].format == OSVGPU_DXGI_FORMAT_BC3_UNORM_SRGB) {
+        if (!OSVGPU_INTERNAL_BC3_SRGB_DRAW || !device->adapter ||
+            !(device->adapter->adapter_info.features & OSVGPU_UMD_FEATURE_BC3_SRGB_DRAW))
+            return DXGI_ERROR_UNSUPPORTED;
+        if (textured.textures.samplers[1][5].mip_filter == OSVGPU_SAMPLER_SCENE_SHADOW) {
+            const osvgpu_umd_resource_desc *material =
+                &resources[textured.textures.allocations[1][0]]->desc;
+            if (!(device->adapter->adapter_info.features & OSVGPU_UMD_FEATURE_BC3_SCENE_DRAW) ||
+                !osvgpu_scene_bc3_resource(material->format, material->width, material->height,
+                    material->flags))
+                return DXGI_ERROR_UNSUPPORTED;
+        } else if (!indexed || mrt || gs || msaa || device->depth_view || mip_backing || target_slice ||
+                   instances != 1 || first_instance ||
+                   !osvgpu_bc3_srgb_material_bindings(&textured.textures)) {
+            return DXGI_ERROR_UNSUPPORTED;
+        }
+    }
     if (textured.textures.samplers[1][5].mip_filter == OSVGPU_SAMPLER_SCENE_SHADOW &&
         (!indexed || mrt || gs || msaa || depth_only || target_slice ||
          command.topology != D3D10_DDI_PRIMITIVE_TOPOLOGY_TRIANGLELIST ||
