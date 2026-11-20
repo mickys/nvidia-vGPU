@@ -578,6 +578,21 @@ static HRESULT osvgpu_build_draw_internal(osvgpu_umd_device *device,UINT count,U
     }else memcpy(device->command_buffer,&command,sizeof(command));
     device->pending_command_bytes=packet_bytes;device->pending_allocations=references;
     device->render_pending=TRUE;
+#if OSVGPU_DDI_TRACE
+    if (textured_active && osvgpu_bgra_read_enabled()) {
+        for (UINT stage = 0; stage < 2; ++stage) {
+            for (UINT slot = 0; slot < 128; ++slot) {
+                if (!(textured.textures.srv_mask[stage][slot / 32] & (1u << (slot % 32))))
+                    continue;
+                const osvgpu_umd_srv *view = device->shader_resources[stage][slot];
+                const UINT index = textured.textures.allocations[stage][slot];
+                osvgpu_trace_bgra_read(L"draw-packet", view->resource,
+                    depth_only ? NULL : resources[command.target],
+                    device->allocation_list[index].hAllocation, UINT_MAX, view, stage, slot);
+            }
+        }
+    }
+#endif
     status=osvgpu_submit_pending_render(device);
     if (FAILED(status) && (msaa || gs)) {
         device->render_pending = FALSE;

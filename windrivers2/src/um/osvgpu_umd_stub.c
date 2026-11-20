@@ -1043,6 +1043,55 @@ static BOOL osvgpu_dxgi_blt_layout_valid(const osvgpu_umd_resource_desc *desc)
         (UINT64)desc->height * desc->pitch <= desc->allocation_bytes;
 }
 
+#if OSVGPU_DDI_TRACE
+/* Dedicated keyword on the diagnostic UMD provider. This capture is scoped to
+ * the 192x192 BGRA flip probe and caps write attempts for each process. */
+#define OSVGPU_BGRA_READ_KEYWORD 0x100ull
+#define OSVGPU_BGRA_READ_LIMIT 128
+static volatile LONG osvgpu_bgra_read_count;
+
+static BOOL osvgpu_bgra_read_enabled(void)
+{
+    return osvgpu_ddi_trace_handle != 0 &&
+        EventProviderEnabled(osvgpu_ddi_trace_handle, 4, OSVGPU_BGRA_READ_KEYWORD) &&
+        InterlockedCompareExchange(&osvgpu_bgra_read_count, 0, 0) < OSVGPU_BGRA_READ_LIMIT;
+}
+
+static void osvgpu_trace_bgra_read(const WCHAR *operation,
+    const osvgpu_umd_resource *source, const osvgpu_umd_resource *destination,
+    D3DKMT_HANDLE allocation, UINT subresource, const osvgpu_umd_srv *view,
+    UINT stage, UINT slot)
+{
+    const osvgpu_umd_resource_desc *desc = &source->desc;
+    if (desc->format != OSVGPU_ESCAPE_FORMAT_B8G8R8A8_UNORM ||
+        desc->width != 192 || desc->height != 192 || !osvgpu_bgra_read_enabled())
+        return;
+
+    LONG count = InterlockedCompareExchange(&osvgpu_bgra_read_count, 0, 0);
+    while (count < OSVGPU_BGRA_READ_LIMIT) {
+        LONG previous = InterlockedCompareExchange(&osvgpu_bgra_read_count, count + 1, count);
+        if (previous == count)
+            break;
+        count = previous;
+    }
+    if (count >= OSVGPU_BGRA_READ_LIMIT)
+        return;
+
+    WCHAR line[384];
+    int length = swprintf(line, ARRAYSIZE(line),
+        L"osvgpu-bgra-read-v1 seq=%ld op=%ls context=0x%x src=0x%x dst=0x%x "
+        L"sub=%u pitch=%u bytes=%u layout=0x%x origin=%u storage=%u format=%u "
+        L"stage=%u slot=%u mip=%u,%u layer=%u,%u",
+        count + 1, operation, source->device->context, allocation, destination ? destination->allocation : 0,
+        subresource, desc->pitch, desc->allocation_bytes, desc->flags,
+        (UINT)source->pitch_origin, desc->format, view ? (UINT)view->format : source->format,
+        stage, slot, view ? view->first_mip : 0, view ? view->mip_count : 0,
+        view ? view->first_layer : 0, view ? view->layer_count : 0);
+    if (length > 0 && (size_t)length < ARRAYSIZE(line))
+        (void)EventWriteString(osvgpu_ddi_trace_handle, 4, OSVGPU_BGRA_READ_KEYWORD, line);
+}
+#endif
+
 static HRESULT osvgpu_dxgi_blt_impl(DXGI_DDI_ARG_BLT *args)
 {
     osvgpu_umd_device *device;
@@ -1099,6 +1148,10 @@ static HRESULT osvgpu_dxgi_blt_impl(DXGI_DDI_ARG_BLT *args)
     if (!source_lock.pData) {
         status = E_FAIL;
     } else {
+#if OSVGPU_DDI_TRACE
+        osvgpu_trace_bgra_read(L"blt-cpu", source, destination, source_lock.hAllocation,
+            args->SrcSubresource, NULL, 0, 0);
+#endif
         for (y = 0; y < source->desc.height; ++y)
             memcpy(snapshot + y * row_bytes, (const BYTE *)source_lock.pData +
                 (SIZE_T)y * source->desc.pitch, row_bytes);

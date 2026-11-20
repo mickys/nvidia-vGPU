@@ -21,6 +21,9 @@ static HRESULT osvgpu_submit_color_copy(osvgpu_umd_device *device,
     device->pending_command_bytes = sizeof(command);
     device->pending_allocations = 2;
     device->render_pending = TRUE;
+#if OSVGPU_DDI_TRACE
+    osvgpu_trace_bgra_read(L"copy-packet", src, dst, src->allocation, 0, NULL, 0, 0);
+#endif
     status = osvgpu_submit_pending_render(device);
     if (SUCCEEDED(status)) dst->gpu_copy_written = TRUE;
     return status;
@@ -158,6 +161,10 @@ static HRESULT osvgpu_copy_now(osvgpu_umd_device *device,
         locked[locks++] = dst_lock.hAllocation;
         if (!dst_lock.pData) { status = E_FAIL; goto release; }
     }
+#if OSVGPU_DDI_TRACE
+    osvgpu_trace_bgra_read(L"copy-cpu", src, dst, src_lock.hAllocation,
+        src_sub, NULL, 0, 0);
+#endif
     if (linear_chain) {
         for (UINT slice = 0; slice < src->linear_array_size; ++slice) {
             const SIZE_T slice_base = (SIZE_T)slice * linear_layout.bytes;
