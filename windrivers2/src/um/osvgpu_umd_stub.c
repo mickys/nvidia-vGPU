@@ -2307,6 +2307,9 @@ static void APIENTRY osvgpu_create_resource(
         allocation_bytes > OSVGPU_UMD_MAX_RESOURCE_BYTES ||
         allocation_bytes > UINT32_MAX) {
         status = E_OUTOFMEMORY;
+#if OSVGPU_DDI_TRACE
+        osvgpu_trace_status("CreateResource allocation size limit", status);
+#endif
         goto failed;
     }
     resource->pitch_origin = OSVGPU_PITCH_CREATE;
@@ -2336,6 +2339,9 @@ static void APIENTRY osvgpu_create_resource(
         MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
     if (resource->pixels == NULL) {
         status = E_OUTOFMEMORY;
+#if OSVGPU_DDI_TRACE
+        osvgpu_trace_status("CreateResource VirtualAlloc", status);
+#endif
         goto failed;
     }
     if (resource->linear_mip_count && args->pInitialDataUP) {
