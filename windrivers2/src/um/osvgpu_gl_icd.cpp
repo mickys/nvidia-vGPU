@@ -1,5 +1,6 @@
 #include <windows.h>
 #include <GL/gl.h>
+#include <GL/wglext.h>
 #include <d3d11.h>
 #include <d3dcompiler.h>
 #include <dxgi.h>
@@ -1913,17 +1914,14 @@ const osvgpu_gl_dispatch &dispatch()
     }();
     return table;
 }
+
+bool valid_pixel_format(int index)
+{
+    return index >= depth_free_format && index <= depth16_format;
 }
 
-#define ICD extern "C" __declspec(dllexport)
-
-ICD LONG APIENTRY DrvDescribePixelFormat(HDC, LONG index, ULONG bytes,
-                                         PIXELFORMATDESCRIPTOR *out)
+PIXELFORMATDESCRIPTOR describe_pixel_format(int index)
 {
-    if (!out)
-        return depth16_format;
-    if (index < depth_free_format || index > depth16_format || bytes < sizeof(*out))
-        return 0;
     PIXELFORMATDESCRIPTOR format = {};
     format.nSize = sizeof(format);
     format.nVersion = 1;
@@ -1939,13 +1937,212 @@ ICD LONG APIENTRY DrvDescribePixelFormat(HDC, LONG index, ULONG bytes,
     format.cAlphaShift = 24;
     if (index == depth16_format)
         format.cDepthBits = depth16_bits;
-    *out = format;
+    return format;
+}
+
+bool display_dc(HDC dc)
+{
+    if (GetObjectType(dc) == OBJ_DC && GetDeviceCaps(dc, TECHNOLOGY) == DT_RASDISPLAY)
+        return true;
+    SetLastError(ERROR_INVALID_HANDLE);
+    return false;
+}
+
+constexpr int attribute_slots = WGL_AUX_BUFFERS_ARB - WGL_NUMBER_PIXEL_FORMATS_ARB + 1;
+constexpr int transparency_slots = 5;
+
+int pixel_attribute_slot(int attribute)
+{
+    if (attribute >= WGL_NUMBER_PIXEL_FORMATS_ARB && attribute <= WGL_AUX_BUFFERS_ARB)
+        return attribute - WGL_NUMBER_PIXEL_FORMATS_ARB;
+    if (attribute >= WGL_TRANSPARENT_RED_VALUE_ARB && attribute <= WGL_TRANSPARENT_INDEX_VALUE_ARB)
+        return attribute_slots + attribute - WGL_TRANSPARENT_RED_VALUE_ARB;
+    return -1;
+}
+
+int pixel_attribute(const PIXELFORMATDESCRIPTOR &format, int attribute)
+{
+    switch (attribute) {
+    case WGL_NUMBER_PIXEL_FORMATS_ARB: return depth16_format;
+    case WGL_DRAW_TO_WINDOW_ARB: return !!(format.dwFlags & PFD_DRAW_TO_WINDOW);
+    case WGL_DRAW_TO_BITMAP_ARB: return !!(format.dwFlags & PFD_DRAW_TO_BITMAP);
+    case WGL_ACCELERATION_ARB: return WGL_FULL_ACCELERATION_ARB;
+    case WGL_NEED_PALETTE_ARB: return !!(format.dwFlags & PFD_NEED_PALETTE);
+    case WGL_NEED_SYSTEM_PALETTE_ARB: return !!(format.dwFlags & PFD_NEED_SYSTEM_PALETTE);
+    case WGL_SWAP_LAYER_BUFFERS_ARB: return !!(format.dwFlags & PFD_SWAP_LAYER_BUFFERS);
+    case WGL_SWAP_METHOD_ARB: return WGL_SWAP_UNDEFINED_ARB;
+    case WGL_SUPPORT_GDI_ARB: return !!(format.dwFlags & PFD_SUPPORT_GDI);
+    case WGL_SUPPORT_OPENGL_ARB: return !!(format.dwFlags & PFD_SUPPORT_OPENGL);
+    case WGL_DOUBLE_BUFFER_ARB: return !!(format.dwFlags & PFD_DOUBLEBUFFER);
+    case WGL_STEREO_ARB: return !!(format.dwFlags & PFD_STEREO);
+    case WGL_PIXEL_TYPE_ARB: return WGL_TYPE_RGBA_ARB;
+    case WGL_COLOR_BITS_ARB: return format.cColorBits;
+    case WGL_RED_BITS_ARB: return format.cRedBits;
+    case WGL_RED_SHIFT_ARB: return format.cRedShift;
+    case WGL_GREEN_BITS_ARB: return format.cGreenBits;
+    case WGL_GREEN_SHIFT_ARB: return format.cGreenShift;
+    case WGL_BLUE_BITS_ARB: return format.cBlueBits;
+    case WGL_BLUE_SHIFT_ARB: return format.cBlueShift;
+    case WGL_ALPHA_BITS_ARB: return format.cAlphaBits;
+    case WGL_ALPHA_SHIFT_ARB: return format.cAlphaShift;
+    case WGL_ACCUM_BITS_ARB: return format.cAccumBits;
+    case WGL_ACCUM_RED_BITS_ARB: return format.cAccumRedBits;
+    case WGL_ACCUM_GREEN_BITS_ARB: return format.cAccumGreenBits;
+    case WGL_ACCUM_BLUE_BITS_ARB: return format.cAccumBlueBits;
+    case WGL_ACCUM_ALPHA_BITS_ARB: return format.cAccumAlphaBits;
+    case WGL_DEPTH_BITS_ARB: return format.cDepthBits;
+    case WGL_STENCIL_BITS_ARB: return format.cStencilBits;
+    case WGL_AUX_BUFFERS_ARB: return format.cAuxBuffers;
+    default: return 0; // No layers, layer sharing or transparent colors.
+    }
+}
+
+BOOL invalid_pixel_attribute()
+{
+    SetLastError(ERROR_INVALID_DATA);
+    return FALSE;
+}
+
+template<typename T>
+BOOL WINAPI get_pixel_format_attributes(HDC dc, int index, int layer, UINT count,
+                                        const int *attributes, T *values)
+{
+    if (!display_dc(dc))
+        return FALSE;
+    if (count && (!attributes || !values)) {
+        SetLastError(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    for (UINT i = 0; i < count; ++i) {
+        if (pixel_attribute_slot(attributes[i]) < 0)
+            return invalid_pixel_attribute();
+        if (attributes[i] != WGL_NUMBER_PIXEL_FORMATS_ARB &&
+            (!valid_pixel_format(index) || layer != 0)) {
+            SetLastError(ERROR_INVALID_PIXEL_FORMAT);
+            return FALSE;
+        }
+    }
+    const auto format = describe_pixel_format(index);
+    for (UINT i = 0; i < count; ++i)
+        values[i] = static_cast<T>(pixel_attribute(format, attributes[i]));
+    return TRUE;
+}
+
+enum class Match { exact, minimum, query_only };
+
+Match pixel_attribute_match(int attribute)
+{
+    switch (attribute) {
+    case WGL_NUMBER_PIXEL_FORMATS_ARB:
+    case WGL_RED_SHIFT_ARB:
+    case WGL_GREEN_SHIFT_ARB:
+    case WGL_BLUE_SHIFT_ARB:
+    case WGL_ALPHA_SHIFT_ARB:
+        return Match::query_only;
+    case WGL_NUMBER_OVERLAYS_ARB:
+    case WGL_NUMBER_UNDERLAYS_ARB:
+    case WGL_COLOR_BITS_ARB:
+    case WGL_RED_BITS_ARB:
+    case WGL_GREEN_BITS_ARB:
+    case WGL_BLUE_BITS_ARB:
+    case WGL_ALPHA_BITS_ARB:
+    case WGL_ACCUM_BITS_ARB:
+    case WGL_ACCUM_RED_BITS_ARB:
+    case WGL_ACCUM_GREEN_BITS_ARB:
+    case WGL_ACCUM_BLUE_BITS_ARB:
+    case WGL_ACCUM_ALPHA_BITS_ARB:
+    case WGL_DEPTH_BITS_ARB:
+    case WGL_STENCIL_BITS_ARB:
+    case WGL_AUX_BUFFERS_ARB:
+        return Match::minimum;
+    default:
+        return Match::exact;
+    }
+}
+
+struct PixelRequirement {
+    int attribute = 0;
+    double value = 0;
+    Match match = Match::exact;
+};
+
+template<typename T>
+bool read_pixel_requirements(const T *list, PixelRequirement *requirements)
+{
+    for (; list && list[0]; list += 2) {
+        const double token = list[0];
+        if (!std::isfinite(token) || token < WGL_NUMBER_PIXEL_FORMATS_ARB ||
+            token > WGL_TRANSPARENT_INDEX_VALUE_ARB || token != std::trunc(token))
+            return false;
+        const int attribute = static_cast<int>(token);
+        const int slot = pixel_attribute_slot(attribute);
+        const Match match = pixel_attribute_match(attribute);
+        if (slot < 0 || !std::isfinite(list[1]))
+            return false;
+        if (match != Match::query_only)
+            requirements[slot] = {attribute, static_cast<double>(list[1]), match};
+    }
+    return true;
+}
+
+BOOL WINAPI choose_pixel_format(HDC dc, const int *integers, const FLOAT *floats,
+                                UINT capacity, int *formats, UINT *count)
+{
+    if (!display_dc(dc))
+        return FALSE;
+    if (!count || (capacity && !formats)) {
+        SetLastError(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    PixelRequirement requirements[attribute_slots + transparency_slots];
+    if (!read_pixel_requirements(integers, requirements) ||
+        !read_pixel_requirements(floats, requirements))
+        return invalid_pixel_attribute();
+
+    UINT matches = 0;
+    // The formats differ only in depth. Keep the depth-free format first when eligible.
+    for (int index = depth_free_format; index <= depth16_format && matches < capacity; ++index) {
+        const auto format = describe_pixel_format(index);
+        bool matches_format = true;
+        for (const auto &requirement : requirements) {
+            if (!requirement.attribute)
+                continue;
+            const int actual = pixel_attribute(format, requirement.attribute);
+            if (requirement.match == Match::minimum ? actual < requirement.value
+                                                     : actual != requirement.value) {
+                matches_format = false;
+                break;
+            }
+        }
+        if (matches_format)
+            formats[matches++] = index;
+    }
+    *count = matches;
+    return TRUE;
+}
+
+const char *WINAPI wgl_extensions(HDC dc)
+{
+    return display_dc(dc) ? "WGL_ARB_extensions_string WGL_ARB_pixel_format" : nullptr;
+}
+}
+
+#define ICD extern "C" __declspec(dllexport)
+
+ICD LONG APIENTRY DrvDescribePixelFormat(HDC, LONG index, ULONG bytes,
+                                         PIXELFORMATDESCRIPTOR *out)
+{
+    if (!out)
+        return depth16_format;
+    if (!valid_pixel_format(index) || bytes < sizeof(*out))
+        return 0;
+    *out = describe_pixel_format(index);
     return depth16_format;
 }
 
 ICD BOOL APIENTRY DrvSetPixelFormat(HDC dc, LONG index)
 {
-    return dc && index >= depth_free_format && index <= depth16_format;
+    return dc && valid_pixel_format(index);
 }
 
 ICD osvgpu_gl_context_handle APIENTRY DrvCreateContext(HDC dc)
@@ -1955,7 +2152,7 @@ ICD osvgpu_gl_context_handle APIENTRY DrvCreateContext(HDC dc)
         return 0;
     }
     const int pixel_format = GetPixelFormat(dc);
-    if (pixel_format < depth_free_format || pixel_format > depth16_format) {
+    if (!valid_pixel_format(pixel_format)) {
         SetLastError(ERROR_INVALID_PIXEL_FORMAT);
         return 0;
     }
@@ -2058,7 +2255,20 @@ ICD const osvgpu_gl_dispatch *APIENTRY DrvSetContext(HDC dc, osvgpu_gl_context_h
 }
 
 ICD BOOL APIENTRY DrvValidateVersion(ULONG version) { return version == 1; }
-ICD PROC APIENTRY DrvGetProcAddress(LPCSTR) { return nullptr; }
+ICD PROC APIENTRY DrvGetProcAddress(LPCSTR name)
+{
+    if (!name)
+        return nullptr;
+    if (!strcmp(name, "wglGetExtensionsStringARB"))
+        return reinterpret_cast<PROC>(wgl_extensions);
+    if (!strcmp(name, "wglChoosePixelFormatARB"))
+        return reinterpret_cast<PROC>(choose_pixel_format);
+    if (!strcmp(name, "wglGetPixelFormatAttribivARB"))
+        return reinterpret_cast<PROC>(get_pixel_format_attributes<int>);
+    if (!strcmp(name, "wglGetPixelFormatAttribfvARB"))
+        return reinterpret_cast<PROC>(get_pixel_format_attributes<FLOAT>);
+    return nullptr;
+}
 ICD void APIENTRY DrvSetCallbackProcs(INT, PROC *) {}
 ICD BOOL APIENTRY DrvSwapBuffers(HDC dc)
 {
