@@ -116,6 +116,42 @@ void transform(const Matrix &matrix, const GLfloat *input, GLfloat *output)
     }
 }
 
+// Solve modelview^T * eye_plane = object_plane in double precision.
+// The matrix is column-major, so each stored column is one row of the system.
+void transform_plane(const Matrix &matrix, const GLdouble *equation, GLdouble *eye_plane)
+{
+    GLdouble system[4][5];
+    for (unsigned row = 0; row < 4; ++row) {
+        for (unsigned col = 0; col < 4; ++col)
+            system[row][col] = matrix.values[row * 4 + col];
+        system[row][4] = equation[row];
+    }
+    for (unsigned col = 0; col < 4; ++col) {
+        unsigned pivot = col;
+        for (unsigned row = col + 1; row < 4; ++row)
+            if (std::abs(system[row][col]) > std::abs(system[pivot][col]))
+                pivot = row;
+        if (system[pivot][col] == 0) {
+            // OpenGL leaves the result undefined for a singular modelview.
+            std::fill_n(eye_plane, 4, 0.0);
+            return;
+        }
+        std::swap(system[col], system[pivot]);
+        const GLdouble divisor = system[col][col];
+        for (unsigned i = col; i < 5; ++i)
+            system[col][i] /= divisor;
+        for (unsigned row = 0; row < 4; ++row) {
+            if (row == col)
+                continue;
+            const GLdouble factor = system[row][col];
+            for (unsigned i = col; i < 5; ++i)
+                system[row][i] -= factor * system[col][i];
+        }
+    }
+    for (unsigned row = 0; row < 4; ++row)
+        eye_plane[row] = system[row][4];
+}
+
 constexpr unsigned light_count = 8;
 
 struct Light {
@@ -182,7 +218,7 @@ bool owns_monitor(IDXGIAdapter1 *adapter, HMONITOR monitor)
 
 enum class ListOp { begin, end, vertex, normal, color, material, shade, call, enable, disable, blend_func,
                     tex_coord, bind_texture, tex_env, texture_upload, array_draw, fog, hint,
-                    fog_coord, push_attrib, pop_attrib, color_material, light_model };
+                    fog_coord, push_attrib, pop_attrib, color_material, light_model, clip_plane };
 
 struct PixelStoreState {
     GLint alignment = 4, row_length = 0, skip_rows = 0, skip_pixels = 0;
@@ -307,7 +343,7 @@ struct ClientArrays {
 
 constexpr unsigned max_attrib_depth = 16;
 constexpr GLenum saved_enables[] = {GL_TEXTURE_2D, GL_DEPTH_TEST, GL_FRAMEBUFFER_SRGB,
-    GL_BLEND, GL_FOG, GL_LIGHTING, GL_NORMALIZE, GL_CULL_FACE, GL_COLOR_MATERIAL};
+    GL_BLEND, GL_FOG, GL_LIGHTING, GL_NORMALIZE, GL_CULL_FACE, GL_COLOR_MATERIAL, GL_CLIP_PLANE0};
 
 struct ServerAttrib {
     GLbitfield mask;
@@ -315,7 +351,8 @@ struct ServerAttrib {
     bool fog_enabled, enables[ARRAYSIZE(saved_enables)], lights[light_count];
     GLfloat fog_index, fog_coord, color[4], uv[2];
     Vec3 normal;
-    bool lighting, color_material, two_sided;
+    bool lighting, color_material, two_sided, clip_plane_enabled;
+    GLdouble eye_plane[4];
     GLenum shade, color_material_face, color_material_mode;
     Light light_state[light_count];
     Material front_material, back_material;
@@ -348,6 +385,7 @@ struct ListCommand {
     std::unique_ptr<TextureUpload> upload = {};
     std::unique_ptr<ArrayVertex[]> array_vertices = {};
     unsigned array_attributes = 0;
+    GLdouble plane[4] = {};
 };
 
 struct DisplayList {
@@ -518,6 +556,7 @@ struct Context {
         case GL_COLOR_MATERIAL: return &color_material;
         case GL_NORMALIZE: return &normalize;
         case GL_CULL_FACE: return &cull;
+        case GL_CLIP_PLANE0: return &clip_plane_enabled;
         default:
             return cap >= GL_LIGHT0 && cap < GL_LIGHT0 + light_count ?
                 &lights[cap - GL_LIGHT0].enabled : nullptr;
@@ -553,6 +592,9 @@ struct Context {
     GLenum matrix_mode = GL_MODELVIEW;
     MatrixStack modelview{}, projection{};
     Matrix clip_transform = identity_matrix;
+    GLdouble eye_plane[4] = {}, object_plane[4] = {};
+    GLdouble clip_distances[max_vertices];
+    bool clip_plane_enabled = false;
     GLfloat vertex_color[4] = {1, 1, 1, 1};
     bool drawing = false;
     bool tried_draw = false;
@@ -1169,6 +1211,7 @@ void APIENTRY get_state(GLenum name, Scalar *values)
     // The FL10_0 rasterizer uses this many fractional bits for screen-space vertex positions.
     case GL_SUBPIXEL_BITS: store(0, D3D10_SUBPIXEL_FRACTIONAL_BIT_COUNT); break;
     case GL_MAX_TEXTURE_SIZE: store(0, max_texture_size); break;
+    case GL_MAX_CLIP_PLANES: store(0, 1); break;
     case GL_TEXTURE_BINDING_2D:
         store(0, current->texture().name);
         break;
@@ -1811,11 +1854,56 @@ void APIENTRY pop_matrix()
     stack->top = stack->saved[stack->depth - 1];
 }
 
+void APIENTRY clip_plane(GLenum plane, const GLdouble *equation)
+{
+    if (!outside_primitive())
+        return;
+    if (plane != GL_CLIP_PLANE0) {
+        set_error(GL_INVALID_ENUM);
+        return;
+    }
+    if (!equation) {
+        set_error(GL_INVALID_VALUE);
+        return;
+    }
+    if (current->compiling && !current->list_depth) {
+        ListCommand command{ListOp::clip_plane, plane};
+        std::copy_n(equation, 4, command.plane);
+        if (record_list_command(std::move(command)))
+            return;
+    }
+    transform_plane(current->modelview.top, equation, current->eye_plane);
+}
+
+void APIENTRY get_clip_plane(GLenum plane, GLdouble *equation)
+{
+    if (!outside_primitive())
+        return;
+    if (plane != GL_CLIP_PLANE0) {
+        set_error(GL_INVALID_ENUM);
+        return;
+    }
+    if (!equation) {
+        set_error(GL_INVALID_VALUE);
+        return;
+    }
+    std::copy_n(current->eye_plane, 4, equation);
+}
+
 void begin_draw(GLenum mode)
 {
     current->drawing = true;
     current->primitive = mode;
     current->clip_transform = multiply(current->projection.top, current->modelview.top);
+    if (current->clip_plane_enabled) {
+        // Move the fixed eye-space plane into this draw's object coordinates.
+        const auto &matrix = current->modelview.top.values;
+        for (unsigned col = 0; col < 4; ++col) {
+            current->object_plane[col] = 0;
+            for (unsigned row = 0; row < 4; ++row)
+                current->object_plane[col] += matrix[col * 4 + row] * current->eye_plane[row];
+        }
+    }
     current->vertex_count = 0;
 }
 
@@ -2293,10 +2381,17 @@ UINT primitive_vertex_limit(GLenum primitive)
 
 void emit_vertex(GLfloat x, GLfloat y, GLfloat z, GLfloat w)
 {
-    auto &vertex = current->vertices[current->vertex_count++];
+    const UINT index = current->vertex_count++;
+    auto &vertex = current->vertices[index];
     memcpy(vertex.uv, current->uv, sizeof(vertex.uv));
     const GLfloat input[] = {x, y, z, w};
     transform(current->clip_transform, input, vertex.position);
+    if (current->clip_plane_enabled) {
+        GLdouble distance = 0;
+        for (unsigned i = 0; i < 4; ++i)
+            distance += current->object_plane[i] * input[i];
+        current->clip_distances[index] = distance;
+    }
     if (current->fog.source == GL_FOG_COORDINATE_EXT) {
         vertex.fog_coord = current->fog_coord;
     } else if (current->fog_enabled) {
@@ -2391,12 +2486,31 @@ void APIENTRY viewport(GLint x, GLint y, GLsizei width, GLsizei height)
     current->viewport_height = height > max_viewport ? max_viewport : height;
 }
 
+Vertex intersect_plane(const Vertex &a, const Vertex &b, GLdouble da, GLdouble db)
+{
+    const GLdouble t = da / (da - db);
+    const auto interpolate = [t](GLfloat x, GLfloat y) {
+        return static_cast<GLfloat>(x + t * (static_cast<GLdouble>(y) - x));
+    };
+    Vertex result;
+    for (unsigned i = 0; i < 4; ++i) {
+        result.position[i] = interpolate(a.position[i], b.position[i]);
+        result.color[i] = interpolate(a.color[i], b.color[i]);
+        result.back_color[i] = interpolate(a.back_color[i], b.back_color[i]);
+    }
+    for (unsigned i = 0; i < 2; ++i)
+        result.uv[i] = interpolate(a.uv[i], b.uv[i]);
+    result.fog_coord = interpolate(a.fog_coord, b.fog_coord);
+    return result;
+}
+
 void end_draw()
 {
     current->drawing = false;
     const UINT vertices = current->vertex_count;
     const GLenum primitive = current->primitive;
     const bool flat = current->shade == GL_FLAT;
+    const bool clipped = current->clip_plane_enabled;
     const bool polygons = primitive >= GL_TRIANGLES;
     if (polygons && current->cull && current->cull_face == GL_FRONT_AND_BACK)
         return;
@@ -2413,10 +2527,10 @@ void end_draw()
         break;
     case GL_LINE_STRIP:
     case GL_LINE_LOOP: {
-        topology = flat ? D3D11_PRIMITIVE_TOPOLOGY_LINELIST :
-                          D3D11_PRIMITIVE_TOPOLOGY_LINESTRIP;
+        topology = flat || clipped ? D3D11_PRIMITIVE_TOPOLOGY_LINELIST :
+                                    D3D11_PRIMITIVE_TOPOLOGY_LINESTRIP;
         const UINT closed = primitive == GL_LINE_LOOP;
-        count = vertices < 2 ? 0 : flat ? 2 * (vertices - 1 + closed) : vertices + closed;
+        count = vertices < 2 ? 0 : flat || clipped ? 2 * (vertices - 1 + closed) : vertices + closed;
         break;
     }
     case GL_TRIANGLES: count = vertices / 3 * 3; break;
@@ -2501,16 +2615,64 @@ void end_draw()
     }
     // Keep the shared buffer alive for queued GPU reads. Map orders reuse.
     const auto *source = current->vertices;
-    auto *target = static_cast<Vertex *>(mapped.pData);
-    const auto emit = [&](UINT index, UINT provoking) {
-        *target = source[index];
+    auto *const first_vertex = static_cast<Vertex *>(mapped.pData);
+    auto *target = first_vertex;
+    const auto write = [&](const Vertex &vertex, UINT provoking) {
+        *target = vertex;
         if (flat) {
             memcpy(target->color, source[provoking].color, sizeof(target->color));
             memcpy(target->back_color, source[provoking].back_color, sizeof(target->back_color));
         }
         ++target;
     };
-    if (flat && topology == D3D11_PRIMITIVE_TOPOLOGY_LINELIST) {
+    // One plane can turn a triangle into a quad. The buffer already holds
+    // twice the unexpanded triangle limit. Clipped points and lines never grow.
+    const UINT vertices_per_primitive = polygons ? 3 : primitive == GL_POINTS ? 1 : 2;
+    UINT pending[3], num_pending = 0;
+    const auto emit = [&](UINT index, UINT provoking) {
+        if (!clipped) {
+            write(source[index], provoking);
+            return;
+        }
+        pending[num_pending++] = index;
+        if (num_pending != vertices_per_primitive)
+            return;
+        num_pending = 0;
+        const auto *distance = current->clip_distances;
+        unsigned inside = 0;
+        for (UINT i = 0; i < vertices_per_primitive; ++i)
+            inside += distance[pending[i]] >= 0;
+        if (!inside)
+            return;
+        if (inside == vertices_per_primitive) {
+            for (UINT i = 0; i < vertices_per_primitive; ++i)
+                write(source[pending[i]], provoking);
+            return;
+        }
+        if (vertices_per_primitive == 2) {
+            const UINT a = pending[0], b = pending[1];
+            const auto intersection = intersect_plane(source[a], source[b], distance[a], distance[b]);
+            write(distance[a] >= 0 ? source[a] : intersection, provoking);
+            write(distance[b] >= 0 ? source[b] : intersection, provoking);
+            return;
+        }
+        Vertex polygon[4];
+        UINT size = 0;
+        for (UINT i = 0; i < 3; ++i) {
+            const UINT a = pending[(i + 2) % 3], b = pending[i];
+            const GLdouble da = distance[a], db = distance[b];
+            if ((da < 0 && db > 0) || (da > 0 && db < 0))
+                polygon[size++] = intersect_plane(source[a], source[b], da, db);
+            if (db >= 0)
+                polygon[size++] = source[b];
+        }
+        for (UINT i = 2; i < size; ++i) {
+            write(polygon[0], provoking);
+            write(polygon[i - 1], provoking);
+            write(polygon[i], provoking);
+        }
+    };
+    if ((flat || clipped) && topology == D3D11_PRIMITIVE_TOPOLOGY_LINELIST) {
         const UINT step = primitive == GL_LINES ? 2 : 1;
         for (UINT i = 0; i < count / 2; ++i) {
             const UINT first = i * step, last = (first + 1) % vertices;
@@ -2520,9 +2682,12 @@ void end_draw()
     } else if (primitive == GL_LINE_LOOP) {
         memcpy(target, source, vertices * sizeof(Vertex));
         target[vertices] = source[0];
-    } else if (flat && primitive == GL_TRIANGLES) {
+    } else if ((flat || clipped) && primitive == GL_TRIANGLES) {
         for (UINT i = 0; i < count; ++i)
             emit(i, i / 3 * 3 + 2);
+    } else if (clipped && primitive == GL_POINTS) {
+        for (UINT i = 0; i < count; ++i)
+            emit(i, i);
     } else if (topology != D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST ||
                primitive == GL_TRIANGLES) {
         memcpy(target, source, count * sizeof(Vertex));
@@ -2554,7 +2719,11 @@ void end_draw()
             emit(i + 2, provoking);
         }
     }
+    if (clipped)
+        count = static_cast<UINT>(target - first_vertex);
     dc->Unmap(current->vertex_buffer, 0);
+    if (!count)
+        return;
 
     const UINT stride = sizeof(Vertex), offset = 0;
     dc->IASetInputLayout(current->layout);
@@ -2629,7 +2798,8 @@ void APIENTRY set_capability(GLenum capability)
         return;
     }
     if ((capability == GL_FRAMEBUFFER_SRGB || capability == GL_BLEND ||
-         capability == GL_TEXTURE_2D || capability == GL_FOG || capability == GL_COLOR_MATERIAL) &&
+         capability == GL_TEXTURE_2D || capability == GL_FOG || capability == GL_COLOR_MATERIAL ||
+         capability == GL_CLIP_PLANE0) &&
         record_list_command({enabled ? ListOp::enable : ListOp::disable, capability}))
         return;
     if (*state == enabled)
@@ -3085,6 +3255,10 @@ void APIENTRY push_attrib(GLbitfield mask)
     // Save the groups this ICD implements, including when selected by GL_ALL_ATTRIB_BITS.
     auto &saved = current->attribs[current->attrib_depth++];
     saved.mask = mask;
+    if (mask & GL_TRANSFORM_BIT) {
+        std::copy_n(current->eye_plane, 4, saved.eye_plane);
+        saved.clip_plane_enabled = current->clip_plane_enabled;
+    }
     if (mask & GL_CURRENT_BIT) {
         saved.fog_coord = current->fog_coord;
         memcpy(saved.color, current->vertex_color, sizeof(saved.color));
@@ -3124,6 +3298,10 @@ void APIENTRY pop_attrib()
         return;
     }
     const auto &saved = current->attribs[--current->attrib_depth];
+    if (saved.mask & GL_TRANSFORM_BIT) {
+        std::copy_n(saved.eye_plane, 4, current->eye_plane);
+        current->clip_plane_enabled = saved.clip_plane_enabled;
+    }
     if (saved.mask & GL_CURRENT_BIT) {
         current->fog_coord = saved.fog_coord;
         memcpy(current->vertex_color, saved.color, sizeof(saved.color));
@@ -3180,6 +3358,7 @@ void replay_list(GLuint name)
         case ListOp::color: color4f(v[0], v[1], v[2], v[3]); break;
         case ListOp::material: materialfv(command.first, command.second, v); break;
         case ListOp::light_model: light_model(GL_LIGHT_MODEL_TWO_SIDE, command.first); break;
+        case ListOp::clip_plane: clip_plane(command.first, command.plane); break;
         case ListOp::color_material: color_material(command.first, command.second); break;
         case ListOp::shade: shade_model(command.first); break;
         case ListOp::fog_coord: fog_coord_scalar(v[0]); break;
@@ -3626,6 +3805,8 @@ const osvgpu_gl_dispatch &dispatch()
         entries.slots[OSVGPU_GL_MATERIALF] = reinterpret_cast<PROC>(materialf);
         entries.slots[OSVGPU_GL_MATERIALFV] = reinterpret_cast<PROC>(materialfv);
         entries.slots[OSVGPU_GL_SHADE_MODEL] = reinterpret_cast<PROC>(shade_model);
+        entries.slots[OSVGPU_GL_CLIP_PLANE] = reinterpret_cast<PROC>(clip_plane);
+        entries.slots[OSVGPU_GL_GET_CLIP_PLANE] = reinterpret_cast<PROC>(get_clip_plane);
         entries.slots[OSVGPU_GL_COLOR_MATERIAL] = reinterpret_cast<PROC>(color_material);
         entries.slots[OSVGPU_GL_CULL_FACE] = reinterpret_cast<PROC>(cull_face);
         entries.slots[OSVGPU_GL_FRONT_FACE] = reinterpret_cast<PROC>(front_face);
