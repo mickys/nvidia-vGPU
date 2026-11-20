@@ -94,6 +94,14 @@ class GuestRetrievalTest(unittest.TestCase):
             with self.subTest(change=change):
                 self.check_interrupted_resume(change)
 
+    def test_contradictory_prelaunch_evidence_retains_staging(self):
+        for change in ("prelaunch_frames", "prelaunch_resume", "prelaunch_redirect"):
+            with self.subTest(change=change):
+                self.check_interrupted_resume(change)
+
+    def test_failed_live_inventory_responses_are_preserved(self):
+        self.check_interrupted_resume("failed_live_inventory")
+
     def test_resume_after_lost_cleanup_acknowledgement(self):
         for change in ("lost_ack", "lost_ack_prelaunch", "lost_ack_partial",
                        "lost_ack_corrupt_local", "lost_ack_never_executed",
@@ -123,10 +131,15 @@ class GuestRetrievalTest(unittest.TestCase):
             }
             if change == "one_pair":
                 files["result.frames"] = b"".join(records(1))
-            if change in ("prelaunch", "lost_ack_prelaunch"):
+            if change.startswith("prelaunch") or change == "lost_ack_prelaunch":
                 status = json.loads(files["probe-status.json"])
                 status.update(probe_pid=None, process_status=None, error="prelaunch hash refusal")
                 files = {"probe-status.json": json.dumps(status).encode()}
+                terminal["result"] = 1
+                if change in ("prelaunch_frames", "prelaunch_resume"):
+                    files["result.frames"] = b"".join(records(1))
+                if change == "prelaunch_redirect":
+                    files["stdout.log"] = b""
             if change == "dirty_tail":
                 files["result.frames"] += b"f"
             if change == "task_failure":
@@ -157,6 +170,12 @@ class GuestRetrievalTest(unittest.TestCase):
                 '{"stdout.log":null}', '{"stdout.log":"invalid"}',
                 '{"stdout.log":"' + "0" * 64 + '","stdout.log":"' + "1" * 64 + '"}',
             ))
+            failed_live_responses = (
+                (1, "partial verification stdout", "verification failed"),
+                (0, "{", "malformed verification warning"),
+                (0, json.dumps({"result.frames": "0" * 64}), "different inventory warning"),
+            )
+            live_responses = iter(failed_live_responses)
             phases = []
             pulls = []
             offsets = {}
@@ -236,7 +255,7 @@ class GuestRetrievalTest(unittest.TestCase):
                                 files["result.frames"] = b"late replacement"
                                 return 1, "", "Inventory no longer matches"
                             self.assertIn("$info.LastRunTime.ToString('o') -ne 'new'", script)
-                            self.assertIn("$info.LastTaskResult -ne 0", script)
+                            self.assertIn(f"$info.LastTaskResult -ne {terminal['result']}", script)
                             self.assertTrue((next(evidence.iterdir()) / "cleanup-dispatched.json").is_file())
                             if change == "lost_ack_never_executed":
                                 raise subprocess.TimeoutExpired("mock QGA before execution", 1)
@@ -251,6 +270,10 @@ class GuestRetrievalTest(unittest.TestCase):
                                 self.assertIn("Remove-Item -LiteralPath $d", script)
                                 raise subprocess.TimeoutExpired("mock cleanup acknowledgement", 1)
                         if phase == "resume-verify":
+                            if change == "failed_live_inventory":
+                                failed = next(live_responses, None)
+                                if failed is not None:
+                                    return failed
                             if not task_present:
                                 return 1, "", "Task absent after cleanup"
                             output = json.dumps({name: hashlib.sha256(data).hexdigest()
@@ -463,6 +486,42 @@ class GuestRetrievalTest(unittest.TestCase):
                     self.assertEqual(outcome_at_cleanup, [0])
                     self.assertTrue(cleaned)
                     return
+                if change in ("prelaunch_frames", "prelaunch_resume", "prelaunch_redirect"):
+                    interrupted = False
+                    message = "prelaunch status conflicts with probe output"
+                    if change == "prelaunch_resume":
+                        with patch.object(guest, "collect", side_effect=subprocess.TimeoutExpired(
+                                "mock evidence collection", 1)):
+                            with self.assertRaises(SystemExit) as stopped:
+                                guest.main()
+                        self.assertEqual(stopped.exception.code, 1)
+                        run, = evidence.iterdir()
+                        self.assertFalse((run / "report.json").exists())
+                        with self.assertRaisesRegex(RuntimeError, message):
+                            guest.resume_probe(run)
+                    else:
+                        with self.assertRaises(SystemExit) as stopped:
+                            guest.main()
+                        self.assertEqual(stopped.exception.code, 1)
+                        self.assertIn(message, err.getvalue())
+                        run, = evidence.iterdir()
+                    report = json.loads((run / "report.json").read_text())
+                    self.assertEqual(report["qualification_exit_code"], 1)
+                    self.assertEqual(len(report["frames"]), int("result.frames" in files))
+                    self.assertFalse((run / "cleanup-dispatched.json").exists())
+                    with self.assertRaisesRegex(RuntimeError, message):
+                        guest.resume_probe(run)
+                    guest.save_json(run / "cleanup-dispatched.json", {"task": task, "remote": remote})
+                    with self.assertRaisesRegex(RuntimeError, "Cleanup remains unconfirmed.*" + message):
+                        guest.resume_probe(run)
+                    expected_phases = ["stage", "start", "task", "inventory"]
+                    if change == "prelaunch_resume":
+                        expected_phases.append("resume-verify")
+                    self.assertEqual(phases, expected_phases)
+                    self.assertTrue(task_present and staging_present)
+                    for name, data in files.items():
+                        self.assertEqual((run / name).read_bytes(), data)
+                    return
                 if change in ("prelaunch", "missing_file", "wrong_probe",
                               "malformed_status", "invalid_status"):
                     interrupted = False
@@ -541,6 +600,30 @@ class GuestRetrievalTest(unittest.TestCase):
 
                 interrupted = False
                 resuming = True
+                if change == "failed_live_inventory":
+                    pinned = (run / "inventory.qga.json").read_bytes()
+                    latest = run / "resume-verify.qga.json"
+                    snapshots = []
+                    for exitcode, stdout, stderr in failed_live_responses:
+                        with self.assertRaisesRegex(RuntimeError, "Evidence retrieval failed"):
+                            guest.resume_probe(run)
+                        snapshots.append(latest.read_bytes())
+                        self.assertEqual(json.loads(snapshots[-1]), {
+                            "exitcode": exitcode, "stdout": stdout, "stderr": stderr,
+                        })
+                        self.assertEqual((run / "inventory.qga.json").read_bytes(), pinned)
+                        self.assertEqual(pulls, ["result.frames", "stdout.log"])
+                        self.assertFalse((run / "report.json").exists())
+                        self.assertTrue(task_present and staging_present)
+                    self.assertEqual(guest.resume_probe(run), 0)
+                    for attempt, snapshot in enumerate(snapshots, 1):
+                        archived = run / f"resume-verify-failed-{attempt}.qga.json"
+                        self.assertEqual(archived.read_bytes(), snapshot)
+                    self.assertEqual((run / "inventory.qga.json").read_bytes(), pinned)
+                    self.assertEqual(phases, ["stage", "start", "task", "inventory"] +
+                                     ["resume-verify"] * 4 + ["cleanup"])
+                    self.assertTrue(cleaned)
+                    return
                 with patch.object(sys, "argv", ["wrapper", "--resume", str(run)]):
                     status_path = run / "task.qga.json"
                     saved = status_path.read_text()

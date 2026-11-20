@@ -366,14 +366,14 @@ if ($task.State -ne 'Ready' -or
 """
 
 
-def archive_inventory(run):
-    path = run / "inventory.qga.json"
+def archive_inventory(run, phase):
+    path = run / f"{phase}.qga.json"
     if path.exists():
-        attempts = len(list(run.glob("inventory-failed-*.qga.json")))
-        archived = run / f"inventory-failed-{attempts + 1}.qga.json"
+        attempts = len(list(run.glob(f"{phase}-failed-*.qga.json")))
+        archived = run / f"{phase}-failed-{attempts + 1}.qga.json"
         while archived.exists():
             attempts += 1
-            archived = run / f"inventory-failed-{attempts + 1}.qga.json"
+            archived = run / f"{phase}-failed-{attempts + 1}.qga.json"
         path.rename(archived)
 
 
@@ -397,10 +397,16 @@ foreach ($name in {names}) {{
         except (FileNotFoundError, RuntimeError, ValueError):
             inventory = None
         if inventory is None:
-            archive_inventory(run)
+            archive_inventory(run, "inventory")
             inventory = parse_inventory(powershell(domain, run, "inventory",
                                                   setup + (guard if resuming else "") + read_inventory))
         elif resuming:
+            try:
+                previous = parse_inventory(saved_stdout(run, "resume-verify"))
+            except (FileNotFoundError, RuntimeError, ValueError):
+                previous = None
+            if previous != inventory:
+                archive_inventory(run, "resume-verify")
             current = parse_inventory(powershell(domain, run, "resume-verify",
                                                  setup + guard + read_inventory))
             if current != inventory:
@@ -494,6 +500,8 @@ def qualification_report(run, remote, expected, task_status, inventory):
     probe = report["probe"]
     if probe is None or (probe["probe_pid"] is not None and probe["process_status"] is None):
         retention_reason = retention_reason or "Probe lifecycle could not be confirmed"
+    elif probe["probe_pid"] is None and inventory.keys() != {"probe-status.json"}:
+        retention_reason = "Probe lifecycle could not be confirmed: prelaunch status conflicts with probe output"
     elif probe["probe_pid"] is not None:
         if (probe["sha256"].lower() != expected or
                 PureWindowsPath(probe["executable"]) != remote / PROBE):
