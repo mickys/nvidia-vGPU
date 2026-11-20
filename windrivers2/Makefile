@@ -332,6 +332,11 @@ $(BUILD)/osvgpu-d3d11-present-srgb-test.exe: src/um/osvgpu_d3d11_present_srgb_te
 	$(WINCXX) -std=c++17 -Wall -Wextra -Werror -fno-exceptions -fno-rtti \
 	  -static -o $@ $< -ld3d11 -ldxgi -ldcomp -ldwmapi -lgdi32
 
+$(BUILD)/osvgpu-dxgi-resize-lifetime-test.exe: src/um/osvgpu_dxgi_resize_lifetime_test.cpp
+	mkdir -p $(BUILD)
+	$(WINCXX) -std=c++17 -Wall -Wextra -Werror -fno-exceptions -fno-rtti \
+	  -static -o $@ $< -ld3d11 -ldxgi -ldxguid
+
 # ANGLE_INCLUDE points at an ANGLE-compatible EGL/GLES include root.
 $(BUILD)/osvgpu-angle-window-test.exe: src/um/osvgpu_angle_window_test.cpp
 	test -n "$(ANGLE_INCLUDE)"
