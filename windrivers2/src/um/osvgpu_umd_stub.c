@@ -568,7 +568,12 @@ static HRESULT osvgpu_make_resource_resident(osvgpu_umd_resource *resource)
 #endif
     if (FAILED(status) && status != E_PENDING)
         return status;
+    /* A pending request must provide a way to wait before referencing it. */
+    if (status == E_PENDING && !resident.PagingFenceValue)
+        return E_FAIL;
     if (resident.PagingFenceValue != 0) {
+        if (!device->paging_sync_object || !device->callbacks->pfnWaitForSynchronizationObjectFromCpuCb)
+            return DXGI_ERROR_UNSUPPORTED;
         D3DDDICB_WAITFORSYNCHRONIZATIONOBJECTFROMCPU wait;
         memset(&wait, 0, sizeof(wait));
         wait.ObjectCount = 1;

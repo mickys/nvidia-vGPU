@@ -732,7 +732,7 @@ static int osvgpu_encode_c997_draw_internal(const struct osvgpu_wddm_draw *d,
     /* Count the variable tail before writing to the scheduler buffer. */
     size_t tail=16u + (indexed?11u:3u) + OSVGPU_C997_PROGRAM_DWORDS +
         (d->ps==OSVGPU_DRAW_UNBOUND?2u:OSVGPU_C997_PROGRAM_DWORDS);
-    if (geometry) tail += OSVGPU_C997_PROGRAM_DWORDS + 2u;
+    if (geometry) tail += OSVGPU_C997_PROGRAM_DWORDS + 2u + OSVGPU_DRAW_CBUF_SLOTS;
     tail+=d->blend.enable?15u:0u;
     tail+=bias_enabled?7u:0u;
     tail+=d->topology==1?5u:0u;
@@ -800,6 +800,10 @@ static int osvgpu_encode_c997_draw_internal(const struct osvgpu_wddm_draw *d,
     osvgpu_encode_c997_program(alloc[d->vs].gpu_va,1,d->vs_gprs,d->vs_bytes,
         push+n,capacity-n,&part);n+=part;
     if (geometry) {
+        /* Group 3 belongs to GS. Explicitly unbind every D3D CB slot
+         * before enabling the resource-free shader on the shared channel. */
+        for (uint32_t slot = 0; slot < OSVGPU_DRAW_CBUF_SLOTS; ++slot)
+            push[n++] = 0x80000000u | (slot << 20) | ((0x2410u + 3u * 32u) >> 2);
         const uint32_t gs_mode = 0; /* C997 SET_GS_MODE TYPE_ANY */
         vertex_method(push, &n, 0x0208, &gs_mode, 1);
         status = osvgpu_encode_c997_program(alloc[geometry->gs].gpu_va,
@@ -857,7 +861,7 @@ int osvgpu_encode_c997_draw(const struct osvgpu_wddm_draw *d,
 
 int osvgpu_encode_c997_geometry_draw(const struct osvgpu_wddm_geometry_draw *packet,
     size_t bytes, const struct osvgpu_draw_allocation *alloc, size_t count,
-    uint32_t *push, size_t capacity, size_t *written)
+    uint64_t write_mask, uint32_t *push, size_t capacity, size_t *written)
 {
     if (written) *written = 0;
     if (!packet || bytes != sizeof(*packet) || packet->draw.size != bytes ||
@@ -869,17 +873,36 @@ int osvgpu_encode_c997_geometry_draw(const struct osvgpu_wddm_geometry_draw *pac
     base.operation = OSVGPU_WDDM_COMMAND_DRAW;
     int status = osvgpu_draw_validate(&base, alloc, count, NULL);
     if (status) return status;
-    /* One nonindexed triangle, one single-sample color target, and no CBs. */
-    if (base.topology != 4 || base.count != 3 || base.instances != 1 ||
+    /* Match the fixture's single position stream and linear RGBA8 output. */
+    if (base.topology != 4 || base.first || base.count != 3 || base.instances != 1 ||
         base.first_instance || base.depth_control || base.cb_mask[0] || base.cb_mask[1] ||
-        base.blend.enable || alloc[base.target].flags ||
-        (base.flags & (OSVGPU_DRAW_DEPTH_ONLY | OSVGPU_DRAW_WIREFRAME)))
+        base.blend.enable || base.blend.write_mask != 15 || alloc[base.target].flags ||
+        base.format != OSVGPU_ESCAPE_FORMAT_R8G8B8A8_UNORM ||
+        (base.flags & (OSVGPU_DRAW_DEPTH_ONLY | OSVGPU_DRAW_WIREFRAME)) ||
+        base.buffer_count != 1 || base.attribute_count != 1 ||
+        base.buffers[0].stride != 16 || base.buffers[0].offset ||
+        base.attributes[0].reg || base.attributes[0].slot || base.attributes[0].offset ||
+        base.attributes[0].format != 2 || base.attributes[0].per_instance)
         return OSVGPU_DRAW_UNSUPPORTED;
-    if (packet->gs >= count || packet->gs == base.vs || packet->gs == base.ps ||
-        !program(&alloc[packet->gs], packet->gs_bytes, packet->gs_gprs))
+
+    /* Exactly five distinct, mapped ranges. An allocation-list ordinal alone
+     * does not prove that it names disjoint backing from another ordinal. */
+    const uint32_t refs[] = {base.target, base.vs, base.ps, base.buffers[0].allocation, packet->gs};
+    if (count != sizeof(refs) / sizeof(refs[0]) ||
+        write_mask != (UINT64_C(1) << base.target))
         return OSVGPU_DRAW_INVALID;
-    for (uint32_t i = 0; i < base.buffer_count; ++i)
-        if (base.buffers[i].allocation == packet->gs) return OSVGPU_DRAW_INVALID;
+    for (size_t i = 0; i < count; ++i) {
+        if (refs[i] >= count || !mapped(&alloc[refs[i]]))
+            return OSVGPU_DRAW_INVALID;
+        const struct osvgpu_draw_allocation *a = &alloc[refs[i]];
+        for (size_t j = 0; j < i; ++j) {
+            const struct osvgpu_draw_allocation *b = &alloc[refs[j]];
+            if (a->gpu_va < b->gpu_va + b->bytes && b->gpu_va < a->gpu_va + a->bytes)
+                return OSVGPU_DRAW_INVALID;
+        }
+    }
+    if (!program(&alloc[packet->gs], packet->gs_bytes, packet->gs_gprs))
+        return OSVGPU_DRAW_INVALID;
     return osvgpu_encode_c997_draw_internal(&base, alloc, count, push, capacity, written,
         NULL, NULL, 0, 0, NULL, 0, packet);
 }
