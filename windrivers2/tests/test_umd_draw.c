@@ -2132,7 +2132,10 @@ static void check_present_event(const WCHAR *callback, const WCHAR *fields,
     assert(!wcscmp(actual_callback, callback));
     assert(app_begin <= begin && begin <= end && end <= app_end);
     assert(fields_offset > 0 && !wcscmp(present_event + fields_offset, fields));
-    printf("  %ls\n", present_event);
+    printf("Tutorial07 Present phase=%u pid=%lu tid=%lu qpc=%lld,%lld valid=1\n",
+        present_event_count, GetCurrentProcessId(), GetCurrentThreadId(), app_begin, app_end);
+    printf("PRESENT-UMD %lu %lu %lld %ls\n",
+        GetCurrentProcessId(), GetCurrentThreadId(), end, present_event);
 }
 
 static HRESULT APIENTRY allocate_present_correlation(HANDLE handle, D3DDDICB_ALLOCATE *args)
@@ -2208,7 +2211,7 @@ static void test_present_correlation(void)
         device.trace_present = TRUE;
         present_provider_enabled = FALSE;
         assert(osvgpu_dxgi_present(&present) == S_OK);
-        assert(present_event_count == 3 * i);
+        assert(present_event_count == 4 * i);
         assert(fixture.locks == 0 && fixture.unlocks == 0);
 
         present_provider_enabled = TRUE;
@@ -2229,6 +2232,21 @@ static void test_present_correlation(void)
             L"dst_requested=1 alloc=0x378,0x29 bytes=147456,%u gpu_va=0x100001000,0x100002000",
             width, width, desc.pitch, width, desc.allocation_bytes);
         check_present_event(L"Blt", fields, begin.QuadPart, end.QuadPart);
+
+        /* A short destination rectangle fails before either backing is locked. */
+        --blt.DstRight;
+        fixture.locks = fixture.unlocks = 0;
+        assert(QueryPerformanceCounter(&begin));
+        assert(osvgpu_dxgi_blt(&blt) == DXGI_ERROR_UNSUPPORTED);
+        assert(QueryPerformanceCounter(&end));
+        assert(fixture.locks == 0 && fixture.unlocks == 0);
+        swprintf(fields, ARRAYSIZE(fields),
+            L"hr=0x887a0004 flags=0x8 sub=0,0 src=%ux192,768,87,0,1 dst=%ux192,%u,87,0,3 "
+            L"runtime_called=0 dst_rect_present=1 dst_rect=0,0,%u,192 "
+            L"dst_requested=1 alloc=0x378,0x29 bytes=147456,%u gpu_va=0x100001000,0x100002000",
+            width, width, desc.pitch, width - 1, desc.allocation_bytes);
+        check_present_event(L"Blt", fields, begin.QuadPart, end.QuadPart);
+        ++blt.DstRight;
 
         fixture.present_result = E_INVALIDARG;
         fixture.locks = fixture.unlocks = 0;
@@ -2255,7 +2273,7 @@ static void test_present_correlation(void)
             L"dst_requested=0 alloc=0x378,0x0 bytes=147456,0 gpu_va=0x100001000,0x0", width);
         check_present_event(L"Present", fields, begin.QuadPart, end.QuadPart);
         fixture.null_destination = FALSE;
-        assert(present_event_count == 3 * (i + 1));
+        assert(present_event_count == 4 * (i + 1));
         assert(VirtualFree(source.pixels, 0, MEM_RELEASE));
     }
     assert(fixture.presents == 8);

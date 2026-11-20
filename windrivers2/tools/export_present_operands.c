@@ -1,0 +1,85 @@
+/* SPDX-License-Identifier: MIT */
+/* Offline ETL reader. Build with x86_64-w64-mingw32-gcc -municode -ladvapi32
+ * (put -ladvapi32 after the source). */
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#include <evntrace.h>
+#include <evntcons.h>
+#include <stdio.h>
+#include <string.h>
+
+static const GUID umd =
+    {0x922f7743, 0xa85b, 0x4eb7, {0x8e, 0xed, 0x91, 0x86, 0x18, 0xc4, 0x60, 0x65}};
+static const GUID kmd =
+    {0x0d2ea40c, 0x525e, 0x4c64, {0xbd, 0x06, 0x36, 0xe9, 0x11, 0x26, 0x65, 0x9c}};
+static ULONG buffer_loss;
+static int malformed;
+
+static ULONG WINAPI buffer(EVENT_TRACE_LOGFILEW *log)
+{
+    if (log->EventsLost > buffer_loss)
+        buffer_loss = log->EventsLost;
+    return TRUE;
+}
+
+static void WINAPI event(EVENT_RECORD *record)
+{
+    const EVENT_HEADER *h = &record->EventHeader;
+    const unsigned char *bytes = record->UserData;
+    if (!memcmp(&h->ProviderId, &umd, sizeof(umd))) {
+        const WCHAR *line = record->UserData;
+        unsigned count = record->UserDataLength / sizeof(*line);
+        if (!(h->Flags & EVENT_HEADER_FLAG_STRING_ONLY) ||
+            record->UserDataLength % sizeof(*line) || !count || line[count - 1]) {
+            malformed = 1;
+            return;
+        }
+        for (unsigned i = 0; i + 1 < count; ++i) {
+            if (line[i] < 32 || line[i] > 126) {
+                malformed = 1;
+                return;
+            }
+        }
+        printf("PRESENT-UMD %lu %lu %lld %ls\n", h->ProcessId, h->ThreadId,
+               h->TimeStamp.QuadPart, line);
+    } else if (!memcmp(&h->ProviderId, &kmd, sizeof(kmd))) {
+        if (!(h->Flags & EVENT_HEADER_FLAG_CLASSIC_HEADER) ||
+            h->EventDescriptor.Opcode != 1 || record->UserDataLength != 160) {
+            malformed = 1;
+            return;
+        }
+        printf("PRESENT-KMD %lu %lu %lld ", h->ProcessId, h->ThreadId, h->TimeStamp.QuadPart);
+        for (unsigned i = 0; i < record->UserDataLength; ++i)
+            printf("%02x", bytes[i]);
+        puts("");
+    }
+}
+
+int wmain(int argc, WCHAR **argv)
+{
+    if (argc != 2) {
+        fputs("usage: export_present_operands.exe capture.etl\n", stderr);
+        return 2;
+    }
+    EVENT_TRACE_LOGFILEW log = {0};
+    log.LogFileName = argv[1];
+    log.ProcessTraceMode = PROCESS_TRACE_MODE_EVENT_RECORD | PROCESS_TRACE_MODE_RAW_TIMESTAMP;
+    log.EventRecordCallback = event;
+    log.BufferCallback = buffer;
+    TRACEHANDLE trace = OpenTraceW(&log);
+    if (trace == INVALID_PROCESSTRACE_HANDLE) {
+        fprintf(stderr, "OpenTraceW failed (%lu)\n", GetLastError());
+        return 2;
+    }
+    const TRACE_LOGFILE_HEADER *header = &log.LogfileHeader;
+    int complete = header->ReservedFlags == 1 && header->PerfFreq.QuadPart > 0 &&
+        header->EndTime.QuadPart && header->BuffersWritten &&
+        !(header->LogFileMode & EVENT_TRACE_FILE_MODE_CIRCULAR);
+    ULONG status = ProcessTrace(&trace, 1, NULL, NULL);
+    CloseTrace(trace);
+    complete = complete && !status && !malformed &&
+        !header->EventsLost && !header->BuffersLost && !buffer_loss;
+    printf("ETL complete=%d qpc_hz=%lld events_lost=%lu buffers_lost=%lu\n",
+           complete, header->PerfFreq.QuadPart, header->EventsLost, header->BuffersLost);
+    return complete && !fflush(stdout) && !ferror(stdout) ? 0 : 2;
+}

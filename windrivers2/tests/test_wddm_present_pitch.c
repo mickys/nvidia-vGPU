@@ -17,6 +17,7 @@ __declspec(dllimport) BOOL WINAPI CloseHandle(HANDLE);
 
 #define TEST_FILE_MAP_WRITE 0x0002u
 int __cdecl printf(const char *, ...);
+int __cdecl puts(const char *);
 #define CHECK(x) do { if (!(x)) { printf("line %d: %s\n", __LINE__, #x); ExitProcess(1); } } while (0)
 
 /* Keep the null message-page check in the extracted CreateAllocation. */
@@ -207,16 +208,12 @@ static VOID APIENTRY capture_present_event(const GUID *guid, UCHAR type,
     CHECK(present_event.begin_qpc < present_event.end_qpc);
     CHECK(present_event.sequence == (ULONG)osvgpu_wddm_present_call_count);
     ++present_events;
-    printf("KMD Present ETW seq=%lu flags=%#lx status=%08lx "
-           "src=%ux%u,%u,%#llx dst=%ux%u,%u,%#llx first=%lu emitted=%lu "
-           "src_origin=%ld,%ld dst_origin=%ld,%ld first_dst_origin=%ld,%ld\n",
-        present_event.sequence, present_event.flags, present_event.status,
-        present_event.src.width, present_event.src.height, present_event.src.pitch,
-        present_event.src.gpu_va, present_event.dst.width, present_event.dst.height,
-        present_event.dst.pitch, present_event.dst.gpu_va, present_event.first,
-        present_event.emitted, present_event.src_rect.left, present_event.src_rect.top,
-        present_event.dst_rect.left, present_event.dst_rect.top,
-        present_event.first_emitted_rect.left, present_event.first_emitted_rect.top);
+    /* Fixture stream uses the same header/payload envelope as the ETL exporter.
+     * The mocked kernel clock and synthetic PID/TID are fixture-local. */
+    printf("PRESENT-KMD 1 1 %lld ", present_event.end_qpc);
+    for (USHORT i = 0; i < bytes; ++i)
+        printf("%02x", ((const UCHAR *)data)[i]);
+    puts("");
 }
 
 static void unmap_owned(PVOID address, PMDL mdl)
@@ -611,7 +608,8 @@ static void check_flip_caps(osvgpu_wddm_adapter *adapter)
     CHECK(info.magic == OSVGPU_UMD_ADAPTER_INFO_MAGIC &&
           info.version == OSVGPU_UMD_ADAPTER_INFO_VERSION &&
           info.size == sizeof(info) && info.device_id == OSVGPU_PCI_DEVICE_W11_04);
-    CHECK(info.features == (OSVGPU_UMD_FEATURE_COPY_PAGE | OSVGPU_UMD_FEATURE_GRAPHICS_CLEAR));
+    CHECK(info.features == (OSVGPU_UMD_FEATURE_COPY_PAGE | OSVGPU_UMD_FEATURE_GRAPHICS_CLEAR |
+          OSVGPU_UMD_FEATURE_TILED_ARRAY | OSVGPU_UMD_FEATURE_ARRAY_SAMPLE));
     printf("UMDRIVERPRIVATE features=%#x\n", info.features);
 }
 
