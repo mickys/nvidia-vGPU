@@ -43,26 +43,93 @@ static int fail(char *error, uint32_t bytes, int status, const char *message)
     return status;
 }
 
-/* Check validated DXBC declarations before vkd3d lowers their qualifiers.
- * The backend loses noperspective centroid and may omit Sample on built-ins.
- * The draw ABI cannot carry the sample-frequency requirement. */
-static const char *unsupported_pixel_interpolation(const uint32_t *code, uint32_t count)
+/* SM89's pixel header has 32 generic input vectors. */
+enum { OSVGPU_PS_GENERIC_INPUTS = 32 };
+
+struct pixel_interpolation {
+    uint8_t centroid[OSVGPU_PS_GENERIC_INPUTS];
+    uint8_t other[OSVGPU_PS_GENERIC_INPUTS];
+    bool has_centroid;
+};
+
+/* Capture qualifiers before vkd3d drops the combined mode and can omit
+ * Sample on built-ins. The draw ABI cannot request sample-frequency shading. */
+static const char *read_pixel_interpolation(const struct osvgpu_compile_request *in,
+    struct pixel_interpolation *modes)
 {
-    for (uint32_t offset = 2; offset < count;) {
-        const uint32_t token = code[offset];
+    for (uint32_t offset = 2; offset < in->dwords;) {
+        const uint32_t token = in->code[offset];
         const uint32_t opcode = token & 0x7ffu;
-        /* Only DCL_INPUT_PS and DCL_INPUT_PS_SIV encode interpolation. */
-        if (opcode == 0x62u || opcode == 0x64u) {
-            const uint32_t interpolation = (token >> 11) & 0xfu;
-            if (interpolation == 5) /* LINEAR_NOPERSPECTIVE_CENTROID */
-                return "Pixel input noperspective centroid interpolation is unsupported";
-            if (interpolation == 6 || interpolation == 7) /* SM4.1 sample modes */
-                return "Sample-frequency pixel input interpolation is unsupported";
-        }
         /* CUSTOMDATA stores the length in the next token. */
-        offset += opcode == 53u ? code[offset + 1] : (token >> 24) & 0x7fu;
+        const uint32_t length = opcode == 53u ? in->code[offset + 1] : (token >> 24) & 0x7fu;
+        if (opcode >= 0x62u && opcode <= 0x64u) { /* DCL_INPUT_PS[_SGV/_SIV] */
+            const uint32_t mode = (token >> 11) & 0xfu;
+            if (mode == 6 || mode == 7)
+                return "Sample-frequency pixel input interpolation is unsupported";
+            if (mode == 5 && opcode != 0x62u)
+                return "System-value noperspective centroid interpolation is unsupported";
+
+            if (opcode == 0x62u) {
+                /* Four-component mask operand, one immediate v-register index. */
+                const uint32_t operand = length == 3 ? in->code[offset + 1] : 0;
+                const uint32_t reg = length == 3 ? in->code[offset + 2] : UINT32_MAX;
+                const uint32_t mask = (operand >> 4) & 15u;
+                if ((operand & ~0xf0u) == 0x101002u && mask && reg < OSVGPU_PS_GENERIC_INPUTS) {
+                    if (mode == 5) {
+                        modes->centroid[reg] |= mask;
+                        modes->has_centroid = true;
+                    } else {
+                        modes->other[reg] |= mask;
+                    }
+                } else if (mode == 5) {
+                    return "Unsupported noperspective centroid pixel input declaration";
+                }
+            }
+        }
+        offset += length;
+    }
+
+    for (uint32_t i = 0; i < in->input_count; i++) {
+        const struct osvgpu_compiler_signature *sig = &in->inputs[i];
+        if (sig->system_value == 10) /* SV_SampleIndex */
+            return "Sample-frequency pixel input interpolation is unsupported";
+        if (sig->system_value && sig->reg < OSVGPU_PS_GENERIC_INPUTS &&
+            (sig->mask & modes->centroid[sig->reg]))
+            return "System-value noperspective centroid interpolation is unsupported";
     }
     return NULL;
+}
+
+/* vkd3d's generic SPIR-V locations are the original DXBC registers.
+ * Restore both qualifiers before NIR lowers the variable to barycentrics.
+ * Refuse a declaration if the frontend cannot represent it separately from
+ * components with other qualifiers, or if it did not produce a matching input. */
+static bool restore_pixel_centroid(nir_shader *nir, const struct pixel_interpolation *modes)
+{
+    uint8_t remaining[OSVGPU_PS_GENERIC_INPUTS];
+    memcpy(remaining, modes->centroid, sizeof(remaining));
+    nir_foreach_shader_in_variable(var, nir) {
+        const int reg = var->data.location - VARYING_SLOT_VAR0;
+        if (reg < 0 || reg >= OSVGPU_PS_GENERIC_INPUTS || !modes->centroid[reg])
+            continue;
+        if (!glsl_type_is_vector_or_scalar(var->type) ||
+            glsl_get_base_type(var->type) != GLSL_TYPE_FLOAT)
+            return false;
+        const unsigned mask = ((1u << glsl_get_vector_elements(var->type)) - 1u)
+                              << var->data.location_frac;
+        if (!(mask & modes->centroid[reg]))
+            continue;
+        if (mask & modes->other[reg])
+            return false;
+        var->data.interpolation = INTERP_MODE_NOPERSPECTIVE;
+        var->data.centroid = true;
+        remaining[reg] &= ~mask;
+    }
+    for (unsigned reg = 0; reg < OSVGPU_PS_GENERIC_INPUTS; reg++) {
+        if (remaining[reg])
+            return false;
+    }
+    return true;
 }
 
 /* Admit only the resource-free SM4 triangle passthrough form until the
@@ -167,8 +234,9 @@ OSVGPU_COMPILER_API int osvgpu_compiler_compile(const struct osvgpu_compile_requ
         count != in->dwords || stage != in->stage)
         return fail(error, error_bytes, OSVGPU_COMPILE_INVALID, "Invalid compiler request or output ownership");
     memset(out, 0, sizeof(*out)); out->size = sizeof(*out); out->abi = OSVGPU_COMPILER_ABI;
+    struct pixel_interpolation pixel_modes = {0};
     if (stage == OSVGPU_SHADER_PIXEL) {
-        const char *reason = unsupported_pixel_interpolation(in->code, count);
+        const char *reason = read_pixel_interpolation(in, &pixel_modes);
         if (reason)
             return fail(error, error_bytes, OSVGPU_COMPILE_UNSUPPORTED, reason);
     }
@@ -181,6 +249,7 @@ OSVGPU_COMPILER_API int osvgpu_compiler_compile(const struct osvgpu_compile_requ
     nir_shader *nir = NULL;
     struct nak_shader_bin *binary = NULL;
     char *messages = NULL;
+    const char *lowering_error = NULL;
     int dxbc_owned = 0, spirv_owned = 0;
     int status = signature_blob(in->inputs, in->input_count, stage, 0, &input_sig);
     if (status) goto done;
@@ -243,6 +312,10 @@ OSVGPU_COMPILER_API int osvgpu_compiler_compile(const struct osvgpu_compile_requ
         stage == OSVGPU_SHADER_VERTEX ? MESA_SHADER_VERTEX : MESA_SHADER_FRAGMENT,
         "main", &options, nak_nir_options(nak));
     if (!nir) { status = OSVGPU_COMPILE_FAILED; goto native_done; }
+    if (pixel_modes.has_centroid && !restore_pixel_centroid(nir, &pixel_modes)) {
+        lowering_error = "Could not map noperspective centroid to a generic pixel input";
+        status = OSVGPU_COMPILE_UNSUPPORTED; goto native_done;
+    }
     /* vkd3d can emit SPIR-V helpers such as discard. NAK requires the
      * entrypoint body to contain their lowered instructions, not calls. */
     nir_lower_variable_initializers(nir, nir_var_function_temp);
@@ -280,7 +353,9 @@ OSVGPU_COMPILER_API int osvgpu_compiler_compile(const struct osvgpu_compile_requ
         BITSET_TEST(nir->info.system_values_read, SYSTEM_VALUE_DRAW_ID)) {
         status = OSVGPU_COMPILE_UNSUPPORTED; goto native_done;
     }
-    if (BITSET_TEST(nir->info.system_values_read, SYSTEM_VALUE_SAMPLE_POS) ||
+    if ((stage == OSVGPU_SHADER_PIXEL && nir->info.fs.uses_sample_shading) ||
+        BITSET_TEST(nir->info.system_values_read, SYSTEM_VALUE_SAMPLE_ID) ||
+        BITSET_TEST(nir->info.system_values_read, SYSTEM_VALUE_SAMPLE_POS) ||
         BITSET_TEST(nir->info.system_values_read, SYSTEM_VALUE_SAMPLE_POS_OR_CENTER)) {
         status = OSVGPU_COMPILE_UNSUPPORTED; goto native_done;
     }
@@ -309,7 +384,8 @@ native_done:
     glsl_type_singleton_decref();
 done:
     if (nak) nak_compiler_destroy(nak);
-    if (status) fail(error, error_bytes, status, messages ? messages : "Shader lowering unsupported or compilation failed");
+    if (status) fail(error, error_bytes, status, lowering_error ? lowering_error :
+        messages ? messages : "Shader lowering unsupported or compilation failed");
     else if (error && error_bytes) error[0] = 0;
     vkd3d_shader_free_messages(messages);
     /* A failed vkd3d compile can free generated SPIR-V without clearing its

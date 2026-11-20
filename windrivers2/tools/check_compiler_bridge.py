@@ -66,17 +66,24 @@ for stage in ['vs','ps']:
     assert compile_shader(c.byref(req),c.byref(out),error,len(error))==-1
     assert not out.code
     print(stage,'adapter, ownership, ABI and malformed framing pass',flush=True)
-centroid=fixtures/'noperspective-centroid.ps.dxbc'
-subprocess.run([str(root/'build/vkd3d-host/vkd3d-compiler'), '-x', 'hlsl',
-                '-b', 'dxbc-tpf', '-p', 'ps_4_0', '-e', 'ps_main',
-                str(root/'tests/shaders/noperspective-centroid.hlsl'),
-                '-o', str(centroid)], check=True)
-req,owned=request(centroid)
-out=Program();out.size=c.sizeof(out);out.abi=3;error=c.create_string_buffer(1024)
-status=compile_shader(c.byref(req),c.byref(out),error,len(error))
-assert status==-2 and not out.code and not out.code_bytes, (status,error.value)
-assert b'noperspective centroid' in error.value, error.value
-results.append({'noperspective_centroid_rejected':True})
+for profile in ('ps_4_0', 'ps_4_1'):
+    centroid = fixtures / f'noperspective-centroid.{profile}.dxbc'
+    subprocess.run([str(root/'build/vkd3d-host/vkd3d-compiler'), '-x', 'hlsl',
+                    '-b', 'dxbc-tpf', '-p', profile, '-e', 'ps_main',
+                    str(root/'tests/shaders/noperspective-centroid.hlsl'),
+                    '-o', str(centroid)], check=True)
+    req, owned = request(centroid)
+    out = Program()
+    out.size = c.sizeof(out)
+    out.abi = 3
+    error = c.create_string_buffer(1024)
+    status = compile_shader(c.byref(req), c.byref(out), error, len(error))
+    assert status == 0 and out.code and not out.local_bytes, (profile, status, error.value)
+    # NVC797_SPHV4T2_GENERIC_IMAP starts at bit 192. SCREEN_LINEAR is 3
+    # in each of the four two-bit component fields of input register 0.
+    assert out.sph[6] & 0xff == 0xff
+    free_shader(c.byref(out))
+    results.append({'noperspective_centroid_screen_linear': profile})
 resource=fixtures/'constant.vs.dxbc'
 subprocess.run([str(root/'build/vkd3d-host/vkd3d-compiler'),'-x','hlsl','-b','dxbc-tpf','-p','vs_4_0','-e','vs_main',str(root/'tests/shaders/constant.hlsl'),'-o',str(resource)],check=True)
 req,owned=request(resource);out=Program();out.size=c.sizeof(out);out.abi=3;error=c.create_string_buffer(1024)
