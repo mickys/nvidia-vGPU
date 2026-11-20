@@ -7,6 +7,26 @@
 #include "osvgpu/umd_protocol.h"
 #include "osvgpu/wire.h"
 
+/* RGBA32_FLOAT is a private, initialized pitch texture. Keep its layout
+ * separate from color targets and their copy, clear and mip paths. */
+static inline int osvgpu_rgba32_float_pitch_layout(uint32_t width, uint32_t height,
+    uint32_t *pitch, uint32_t *allocation_bytes)
+{
+    if (!width || !height || width > OSVGPU_UMD_MAX_TEXTURE_DIMENSION ||
+        height > OSVGPU_UMD_MAX_TEXTURE_DIMENSION)
+        return -1;
+    const uint32_t row_bytes = width * OSVGPU_RGBA32_FLOAT_TEXEL_BYTES;
+    const uint32_t aligned = (row_bytes + OSVGPU_UMD_ROW_ALIGNMENT - 1u) &
+        ~(OSVGPU_UMD_ROW_ALIGNMENT - 1u);
+    const uint64_t used = (uint64_t)aligned * height;
+    if (used > OSVGPU_RESOURCE_MAX_BYTES)
+        return -1;
+    *pitch = aligned;
+    *allocation_bytes = ((uint32_t)used + OSVGPU_PAGE_BYTES - 1u) &
+        ~(OSVGPU_PAGE_BYTES - 1u);
+    return 0;
+}
+
 #define OSVGPU_MAX_MIP_LEVELS 14u
 struct osvgpu_mip_level {
     uint32_t width, height, row_bytes, offset, bytes;

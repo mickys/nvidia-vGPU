@@ -304,6 +304,8 @@ struct osvgpu_umd_dsv {
 static BOOL osvgpu_color_view_compatible(const osvgpu_umd_resource *resource,
     UINT format, BOOL rtv)
 {
+    if (format == OSVGPU_DXGI_FORMAT_RGBA32_FLOAT)
+        return !rtv && resource->format == format && resource->desc.format == format;
     if ((!osvgpu_color_texel_bytes(format) && !osvgpu_rgba8_is_srgb(format)) ||
         osvgpu_rgba8_storage_format(format) != resource->desc.format)
         return FALSE;
@@ -878,7 +880,9 @@ static HRESULT osvgpu_dxgi_present_impl(DXGI_DDI_ARG_PRESENT *args, BOOL *runtim
         return E_INVALIDARG;
     }
     if (source->desc.format == OSVGPU_DXGI_FORMAT_RGBA16_FLOAT ||
-        (destination && destination->desc.format == OSVGPU_DXGI_FORMAT_RGBA16_FLOAT))
+        source->desc.format == OSVGPU_DXGI_FORMAT_RGBA32_FLOAT ||
+        (destination && (destination->desc.format == OSVGPU_DXGI_FORMAT_RGBA16_FLOAT ||
+                         destination->desc.format == OSVGPU_DXGI_FORMAT_RGBA32_FLOAT)))
         return DXGI_ERROR_UNSUPPORTED;
     status = osvgpu_submit_pending_render(device);
     if (SUCCEEDED(status))
@@ -929,7 +933,8 @@ static HRESULT APIENTRY osvgpu_dxgi_set_mode(DXGI_DDI_ARG_SETDISPLAYMODE *args)
         (resource = osvgpu_dxgi_resource(args->hResource, device)) == NULL ||
         args->SubResourceIndex != 0)
         return E_INVALIDARG;
-    if (resource->desc.format == OSVGPU_DXGI_FORMAT_RGBA16_FLOAT ||
+    if (resource->desc.format == OSVGPU_DXGI_FORMAT_RGBA32_FLOAT ||
+        resource->desc.format == OSVGPU_DXGI_FORMAT_RGBA16_FLOAT ||
         device->callbacks->pfnSetDisplayModeCb == NULL)
         return DXGI_ERROR_UNSUPPORTED;
     status = osvgpu_submit_pending_render(device);
@@ -1293,7 +1298,8 @@ static HRESULT APIENTRY osvgpu_dxgi_resolve(DXGI_DDI_ARG_RESOLVESHAREDRESOURCE *
     if (args == NULL || (device = osvgpu_dxgi_device(args->hDevice)) == NULL ||
         (resource = osvgpu_dxgi_resource(args->hResource, device)) == NULL)
         return E_INVALIDARG;
-    if (resource->desc.format == OSVGPU_DXGI_FORMAT_RGBA16_FLOAT)
+    if (resource->desc.format == OSVGPU_DXGI_FORMAT_RGBA32_FLOAT ||
+        resource->desc.format == OSVGPU_DXGI_FORMAT_RGBA16_FLOAT)
         return DXGI_ERROR_UNSUPPORTED;
     return osvgpu_submit_pending_render(device);
 }
@@ -2107,6 +2113,24 @@ static SIZE_T APIENTRY osvgpu_calc_private_resource_size(
          args->MipLevels != 1 || args->ArraySize != 1 || !args->pMipInfoList ||
          args->pMipInfoList[0].TexelDepth != 1 || !args->pInitialDataUP))
         return (SIZE_T)-1;
+    if (args->Format == DXGI_FORMAT_R32G32B32A32_FLOAT) {
+        const D3D10DDI_MIPINFO *mip = args->pMipInfoList;
+        const D3D10_DDIARG_SUBRESOURCE_UP *initial = args->pInitialDataUP;
+        UINT pitch, bytes;
+        if (args->Usage != D3D10_DDI_USAGE_DEFAULT ||
+            args->BindFlags != D3D10_DDI_BIND_SHADER_RESOURCE ||
+            args->MapFlags || args->MiscFlags || args->pPrimaryDesc ||
+            args->SampleDesc.Count != 1 || args->SampleDesc.Quality ||
+            args->MipLevels != 1 || args->ArraySize != 1 || !mip || mip->TexelDepth != 1 ||
+            !initial || !initial->pSysMem ||
+            osvgpu_rgba32_float_pitch_layout(mip->TexelWidth, mip->TexelHeight, &pitch, &bytes))
+            return (SIZE_T)-1;
+        const UINT row_bytes = mip->TexelWidth * OSVGPU_RGBA32_FLOAT_TEXEL_BYTES;
+        if (initial->SysMemPitch < row_bytes ||
+            (UINT64)(mip->TexelHeight - 1) * initial->SysMemPitch + row_bytes > SIZE_MAX)
+            return (SIZE_T)-1;
+        return sizeof(osvgpu_umd_resource);
+    }
     const UINT storage_format = osvgpu_rgba8_storage_format(args->Format);
     const UINT texel_bytes = osvgpu_color_texel_bytes(storage_format);
     if (!texel_bytes) {
@@ -2350,7 +2374,8 @@ static void APIENTRY osvgpu_create_resource(
         resource->desc.height = 1;
     }
     const UINT texel_bytes = resource->desc.flags == OSVGPU_UMD_RESOURCE_BUFFER ? 1u :
-        osvgpu_color_texel_bytes(resource->desc.format);
+        resource->desc.format == OSVGPU_DXGI_FORMAT_RGBA32_FLOAT ?
+            OSVGPU_RGBA32_FLOAT_TEXEL_BYTES : osvgpu_color_texel_bytes(resource->desc.format);
     row_bytes = (SIZE_T)resource->desc.width * texel_bytes;
     pitch = (row_bytes + OSVGPU_UMD_ROW_ALIGNMENT - 1u) &
             ~(SIZE_T)(OSVGPU_UMD_ROW_ALIGNMENT - 1u);

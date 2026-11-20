@@ -9,12 +9,13 @@
  * This word is shared by the block-linear and pitch-linear headers. */
 static inline uint32_t osvgpu_color_texture_word(uint32_t format)
 {
+    const int fp32 = format == OSVGPU_DXGI_FORMAT_RGBA32_FLOAT;
     const int fp16 = format == OSVGPU_DXGI_FORMAT_RGBA16_FLOAT;
     const int bgrx = osvgpu_bgrx8_format(format);
     const int bgra = bgrx || format == OSVGPU_ESCAPE_FORMAT_B8G8R8A8_UNORM;
-    const uint32_t size = fp16 ? 3u : format == OSVGPU_DXGI_FORMAT_RGB10A2_UNORM ? 9u :
+    const uint32_t size = fp32 ? 1u : fp16 ? 3u : format == OSVGPU_DXGI_FORMAT_RGB10A2_UNORM ? 9u :
         format == OSVGPU_DXGI_FORMAT_BC3_UNORM ? 0x26u : 8u; /* DXT45 for BC3 */
-    const uint32_t type = fp16 ? 7u : 2u; /* NUM_FLOAT / NUM_UNORM */
+    const uint32_t type = (fp32 || fp16) ? 7u : 2u; /* NUM_FLOAT / NUM_UNORM */
     return size | (type << 7) | (type << 10) | (type << 13) | (type << 16) |
         ((bgra ? 4u : 2u) << 19) | (3u << 22) | ((bgra ? 2u : 4u) << 25) |
         ((bgrx ? 7u : 5u) << 28); /* BGRX has constant float one for alpha. */
@@ -86,7 +87,15 @@ static inline int osvgpu_texture_header(const struct osvgpu_draw_allocation *a,
     if(a && (a->flags & OSVGPU_UMD_RESOURCE_TILED_MIPS))
         return osvgpu_mip_texture_header(a,0,
             (a->flags & OSVGPU_UMD_RESOURCE_MIP_MASK)>>OSVGPU_UMD_RESOURCE_MIP_SHIFT,output);
-    const uint32_t texel_bytes = a ? osvgpu_color_texel_bytes(a->format) : 0;
+    const int fp32 = a && a->format == OSVGPU_DXGI_FORMAT_RGBA32_FLOAT;
+    if (fp32) {
+        uint32_t pitch, bytes;
+        if (osvgpu_rgba32_float_pitch_layout(a->width, a->height, &pitch, &bytes) ||
+            a->pitch != pitch || a->bytes != bytes)
+            return -1;
+    }
+    const uint32_t texel_bytes = fp32 ? OSVGPU_RGBA32_FLOAT_TEXEL_BYTES :
+        a ? osvgpu_color_texel_bytes(a->format) : 0;
     if(!texel_bytes || !output || !a->gpu_va || (a->gpu_va&31) ||
        a->gpu_va>=(UINT64_C(1)<<49) || !a->width || !a->height ||
        a->width>OSVGPU_UMD_MAX_TEXTURE_DIMENSION || a->height>OSVGPU_UMD_MAX_TEXTURE_DIMENSION || a->pitch<a->width*texel_bytes ||
