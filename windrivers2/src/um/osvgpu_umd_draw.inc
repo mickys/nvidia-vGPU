@@ -19,6 +19,7 @@ static HRESULT osvgpu_draw_textures(osvgpu_umd_device *device,
         textures->sampler_mask[stage]=p->sampler_mask;
         if(p->sampler_mask&~0xffffu)return DXGI_ERROR_UNSUPPORTED;
         BOOL array_sample = FALSE;
+        UINT views = 0, pitch_rgba8_views = 0;
         for(UINT slot=0;slot<128;slot++){
             if(!(p->srv_mask[slot/32]&(1u<<(slot%32))))continue;
             *active=TRUE;
@@ -80,6 +81,11 @@ static HRESULT osvgpu_draw_textures(osvgpu_umd_device *device,
                     view->count = v->mip_count;
                 }
             }
+            ++views;
+            if (!r->desc.flags && !textures->views[stage][slot].format &&
+                (r->desc.format == DXGI_FORMAT_R8G8B8A8_UNORM ||
+                 r->desc.format == DXGI_FORMAT_B8G8R8A8_UNORM))
+                ++pitch_rgba8_views;
             UINT index=osvgpu_draw_reference(resources,references,r);
             if(index==OSVGPU_DRAW_UNBOUND)return DXGI_ERROR_UNSUPPORTED;
             textures->allocations[stage][slot]=index;
@@ -89,6 +95,8 @@ static HRESULT osvgpu_draw_textures(osvgpu_umd_device *device,
             *active=TRUE;
             osvgpu_umd_sampler *sampler=device->samplers[stage][slot];
             if(!sampler || sampler->device!=device || !sampler->packet_supported ||
+               (sampler->packet.mip_filter == OSVGPU_SAMPLER_MIP_LINEAR_ANISO_16 &&
+                (stage != 1 || views != 1 || pitch_rgba8_views != 1)) ||
                (array_sample && (!osvgpu_array_sampler_supported(&sampler->packet) ||
                 sampler->desc.MipLODBias != 0 || sampler->desc.MinLOD > 0 ||
                 sampler->desc.MaxLOD < 15.99609375f)))

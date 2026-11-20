@@ -2979,7 +2979,8 @@ static NTSTATUS APIENTRY osvgpu_wddm_query_adapter_info(
         info->features = OSVGPU_UMD_FEATURE_COPY_PAGE |
                          OSVGPU_UMD_FEATURE_GRAPHICS_CLEAR |
                          OSVGPU_UMD_FEATURE_TILED_ARRAY |
-                         OSVGPU_UMD_FEATURE_ARRAY_SAMPLE;
+                         OSVGPU_UMD_FEATURE_ARRAY_SAMPLE |
+                         OSVGPU_UMD_FEATURE_PITCH_2D_ANISO_16;
         osvgpu_wddm_record_qai(qai_sequence, L"Status", STATUS_SUCCESS);
         return STATUS_SUCCESS;
     }

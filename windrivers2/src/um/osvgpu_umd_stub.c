@@ -3205,7 +3205,8 @@ static BOOL osvgpu_sampler_packet(const D3D10_DDI_SAMPLER_DESC *d,
 {
     struct osvgpu_texture_sampler candidate={0};
     uint32_t header[8];
-    if(!d || !out || ((UINT)d->Filter & ~0x15u) ||
+    const BOOL aniso = d && d->Filter == D3D10_DDI_FILTER_ANISOTROPIC;
+    if(!d || !out || (aniso ? d->MaxAnisotropy != 16 : ((UINT)d->Filter & ~0x15u) != 0) ||
        !(d->MipLODBias>=-16.0f && d->MipLODBias<=15.99609375f) ||
        !(d->MinLOD<=d->MaxLOD))return FALSE;
     FLOAT min_lod=d->MinLOD<0.0f?0.0f:d->MinLOD>15.99609375f?15.99609375f:d->MinLOD;
@@ -3214,7 +3215,8 @@ static BOOL osvgpu_sampler_packet(const D3D10_DDI_SAMPLER_DESC *d,
     candidate.min_lod=(UINT)(min_lod*256.0+0.5);
     candidate.max_lod=(UINT)(max_lod*256.0+0.5);
     candidate.lod_bias=(INT)(d->MipLODBias*256.0+(d->MipLODBias<0.0f?-0.5:0.5));
-    candidate.mip_filter=((UINT)d->Filter&1u)?2u:1u;
+    candidate.mip_filter = aniso ? OSVGPU_SAMPLER_MIP_LINEAR_ANISO_16 :
+        (((UINT)d->Filter & 1u) ? 2u : 1u);
     candidate.min_linear=((UINT)d->Filter>>4)&1u;
     candidate.mag_linear=((UINT)d->Filter>>2)&1u;
     candidate.address_u=d->AddressU;candidate.address_v=d->AddressV;
@@ -3236,7 +3238,9 @@ static void APIENTRY osvgpu_create_sampler(D3D10DDI_HDEVICE h,
     if(!d)return;
     if(!s || !desc){osvgpu_shader_error(d);return;}
     memset(s,0,sizeof(*s));s->device=d;s->desc=*desc;
-    s->packet_supported=osvgpu_sampler_packet(desc,&s->packet);
+    s->packet_supported = (desc->Filter != D3D10_DDI_FILTER_ANISOTROPIC ||
+        (d->adapter && (d->adapter->adapter_info.features & OSVGPU_UMD_FEATURE_PITCH_2D_ANISO_16))) &&
+        osvgpu_sampler_packet(desc, &s->packet);
 }
 static void APIENTRY osvgpu_destroy_sampler(D3D10DDI_HDEVICE h,D3D10DDI_HSAMPLER handle)
 {

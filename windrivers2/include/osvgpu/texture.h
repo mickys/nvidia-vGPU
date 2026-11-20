@@ -163,9 +163,11 @@ static inline int osvgpu_buffer_texture_header(const struct osvgpu_draw_allocati
 }
 /* Portable packet representation, not raw hardware words. Address enums match
  * D3D wrap=1, mirror=2, clamp=3. LOD uses8 fractional bits; bias is signed. */
+/* Keep the wire size unchanged. Older validators reject the new mode. */
+#define OSVGPU_SAMPLER_MIP_LINEAR_ANISO_16 3u
 struct osvgpu_texture_sampler {
     uint32_t min_linear, mag_linear, address_u, address_v, address_w;
-    uint32_t mip_filter, min_lod, max_lod; /* none0, point1, linear2 */
+    uint32_t mip_filter, min_lod, max_lod; /* none 0, point 1, linear 2, 16x aniso 3 */
     int32_t lod_bias;
 };
 static inline int osvgpu_sampler_header(const struct osvgpu_texture_sampler *s,
@@ -174,13 +176,18 @@ static inline int osvgpu_sampler_header(const struct osvgpu_texture_sampler *s,
     uint32_t words[8]={0};
     if(!s || !output || s->min_linear>1 || s->mag_linear>1 ||
        s->address_u<1 || s->address_u>3 || s->address_v<1 || s->address_v>3 ||
-       s->address_w<1 || s->address_w>3 || s->mip_filter>2 ||
+       s->address_w<1 || s->address_w>3 || s->mip_filter>OSVGPU_SAMPLER_MIP_LINEAR_ANISO_16 ||
+       (s->mip_filter==OSVGPU_SAMPLER_MIP_LINEAR_ANISO_16 &&
+        (!s->min_linear || !s->mag_linear)) ||
        s->min_lod>4095 || s->max_lod>4095 || s->min_lod>s->max_lod ||
        s->lod_bias < -4096 || s->lod_bias > 4095)return -1;
+    const int aniso = s->mip_filter == OSVGPU_SAMPLER_MIP_LINEAR_ANISO_16;
     /* Enable conversion when the bound image descriptor requests it. */
     words[0]=(s->address_u-1)|((s->address_v-1)<<3)|((s->address_w-1)<<6)|(1u<<13);
-    words[1]=(s->mag_linear?2u:1u)|((s->min_linear?2u:1u)<<4)|
-        ((s->mip_filter+1u)<<6)|(((uint32_t)s->lod_bias&0x1fffu)<<12);
+    /* C997 uses separate selectors for the ratio and minification mode. */
+    if (aniso) words[0] |= 7u << 20; /* MAX_ANISOTROPY_16_TO_1 */
+    words[1]=(s->mag_linear?2u:1u)|((aniso?3u:s->min_linear?2u:1u)<<4)|
+        ((aniso ? 3u : s->mip_filter+1u)<<6)|(((uint32_t)s->lod_bias&0x1fffu)<<12);
     words[2]=s->min_lod|(s->max_lod<<12);
     memcpy(output,words,sizeof(words));return 0;
 }
@@ -246,7 +253,7 @@ static inline int osvgpu_array_sampler_supported(const struct osvgpu_texture_sam
 {
     /* The view bounds select the mip range. Limit arrays to unbiased
      * samplers without an additional sampler LOD clamp. */
-    return s->mip_filter && s->min_lod == 0 && s->max_lod == 4095 && s->lod_bias == 0;
+    return s->mip_filter && s->mip_filter <= 2 && s->min_lod == 0 && s->max_lod == 4095 && s->lod_bias == 0;
 }
 struct osvgpu_draw_textures {
     uint32_t srv_mask[2][4], sampler_mask[2];
@@ -336,6 +343,7 @@ static inline int osvgpu_textures_validate_targets(const struct osvgpu_draw_text
     for(size_t i=0;i<target_count;i++)if(targets[i]>=count)return -1;
     for(unsigned stage=0;stage<2;stage++){
         int array_sample = 0;
+        unsigned views = 0, pitch_rgba8_views = 0;
         if(t->sampler_mask[stage]&~0xffffu)return -1;
         for(unsigned slot=0;slot<128;slot++){
             const struct osvgpu_buffer_view *v=&t->views[stage][slot];
@@ -350,6 +358,10 @@ static inline int osvgpu_textures_validate_targets(const struct osvgpu_draw_text
             uint32_t index=t->allocations[stage][slot];
             if(index>=count ||
                osvgpu_resource_view_header(&allocations[index],v,header))return -1;
+            ++views;
+            if (!v->format && !v->first && !v->count && !allocations[index].flags &&
+                (allocations[index].format == 28 || allocations[index].format == 87))
+                ++pitch_rgba8_views;
             /* Reject writable-target aliasing even through a different index. */
             uint64_t start=allocations[index].gpu_va,end=start+allocations[index].bytes;
             for(size_t i=0;i<target_count;i++){
@@ -362,6 +374,8 @@ static inline int osvgpu_textures_validate_targets(const struct osvgpu_draw_text
         for(unsigned slot=0;slot<16;slot++)
             if((t->sampler_mask[stage]&(1u<<slot)) &&
                (osvgpu_sampler_header(&t->samplers[stage][slot],header) ||
+                (t->samplers[stage][slot].mip_filter == OSVGPU_SAMPLER_MIP_LINEAR_ANISO_16 &&
+                 (stage != 1 || views != 1 || pitch_rgba8_views != 1)) ||
                 (array_sample && !osvgpu_array_sampler_supported(&t->samplers[stage][slot]))))return -1;
     }
     return 0;

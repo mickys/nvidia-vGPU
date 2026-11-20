@@ -8,10 +8,10 @@ typedef int BOOL;
 typedef int32_t INT;
 typedef uint32_t UINT;
 typedef float FLOAT;
-enum { FALSE, TRUE };
+enum { FALSE, TRUE, D3D10_DDI_FILTER_ANISOTROPIC = 0x55 };
 
 typedef struct {
-    UINT Filter, AddressU, AddressV, AddressW;
+    UINT Filter, AddressU, AddressV, AddressW, MaxAnisotropy;
     FLOAT MinLOD, MaxLOD, MipLODBias;
 } D3D10_DDI_SAMPLER_DESC;
 
@@ -107,8 +107,33 @@ static void check_neighborhood(float value, int is_clamp)
     }
 }
 
+static void check_anisotropy(void)
+{
+    const UINT ratios[] = {1, 2, 4, 8, 16};
+    D3D10_DDI_SAMPLER_DESC desc = {
+        .Filter = D3D10_DDI_FILTER_ANISOTROPIC,
+        .AddressU = 1, .AddressV = 1, .AddressW = 1, .MaxLOD = FLT_MAX,
+    };
+    const uint32_t expected[8] = {0x00702000, 0x000000f2, 0x00fff000};
+    for (unsigned i = 0; i < sizeof(ratios) / sizeof(ratios[0]); ++i) {
+        struct osvgpu_texture_sampler sampler = {0};
+        uint32_t words[8];
+        desc.MaxAnisotropy = ratios[i];
+        const int accepted = osvgpu_sampler_packet(&desc, &sampler);
+        ++checks;
+        if (accepted != (ratios[i] == 16) ||
+            (accepted && (osvgpu_sampler_header(&sampler, words) ||
+                          memcmp(words, expected, sizeof(words))))) {
+            ++mismatches;
+            fprintf(stderr, "unexpected sampler admission or C997 words for %ux\n",
+                    ratios[i]);
+        }
+    }
+}
+
 int main(void)
 {
+    check_anisotropy();
     for (int code = 1; code <= -BIAS_MIN; ++code)
         check_neighborhood(-threshold(code), 0);
     for (int code = 1; code <= LOD_MAX; ++code) {
