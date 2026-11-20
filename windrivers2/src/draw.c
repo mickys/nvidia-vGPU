@@ -123,8 +123,9 @@ int osvgpu_draw_validate(const struct osvgpu_wddm_draw *d,
     if (sample_mask && (rt->flags != OSVGPU_UMD_RESOURCE_RGBA8_4X ||
                         sample_mask == OSVGPU_DRAW_SAMPLE_MASK))
         return reject(reason,3,OSVGPU_DRAW_INVALID);
-    if (rt->flags == OSVGPU_UMD_RESOURCE_RGBA8_4X &&
-        (d->format != rt->format || d->depth_control ||
+    const int msaa = rt->flags == OSVGPU_UMD_RESOURCE_RGBA8_4X;
+    if (msaa &&
+        (d->format != rt->format || (d->depth_control & OSVGPU_DRAW_STENCIL_ENABLE) ||
          (d->flags & OSVGPU_DRAW_WIREFRAME) ||
          (d->topology != 4 && d->topology != 5)))
         return reject(reason,3,OSVGPU_DRAW_UNSUPPORTED);
@@ -142,11 +143,13 @@ int osvgpu_draw_validate(const struct osvgpu_wddm_draw *d,
         const struct osvgpu_draw_allocation *zs=&alloc[ref-1];
         if(!mapped(zs) || (zs->gpu_va&511u) || zs->gpu_va>=(UINT64_C(1)<<40) ||
            zs->bytes>(UINT64_C(1)<<40)-zs->gpu_va ||
-           zs->flags!=OSVGPU_UMD_RESOURCE_DEPTH ||
+           zs->flags!=(msaa ? OSVGPU_UMD_RESOURCE_D24S8_4X : OSVGPU_UMD_RESOURCE_DEPTH) ||
            (stencil && !osvgpu_depth_has_stencil(zs->format)) ||
            zs->width!=d->width || zs->height!=d->height ||
            zs->bytes>OSVGPU_RESOURCE_MAX_BYTES ||
-           !osvgpu_depth_layout_matches(zs->format,zs->width,zs->height,zs->pitch,(uint32_t)zs->bytes))
+           (msaa ? (zs->format != OSVGPU_DXGI_FORMAT_D24_UNORM_S8_UINT ||
+                    !osvgpu_d24s8_4x_backing_matches(zs->width,zs->height,zs->pitch,(uint32_t)zs->bytes)) :
+                   !osvgpu_depth_layout_matches(zs->format,zs->width,zs->height,zs->pitch,(uint32_t)zs->bytes)))
             return reject(reason,13,OSVGPU_DRAW_INVALID);
         /* Reject pitch-linear color with depth after the G04 class error. */
         if(!rt->flags)return reject(reason,13,OSVGPU_DRAW_UNSUPPORTED);
@@ -770,12 +773,13 @@ static int osvgpu_encode_c997_draw_internal(const struct osvgpu_wddm_draw *d,
         }
         vertex_method(push,&n,method,&value,1);
     }
+    const int msaa = alloc[d->target].flags == OSVGPU_UMD_RESOURCE_RGBA8_4X;
     if(d->depth_control){
         const struct osvgpu_draw_allocation *zs=
             &alloc[(d->depth_control & OSVGPU_DRAW_DEPTH_INDEX_MASK)-1];
-        status=osvgpu_encode_c997_depth_state(zs->gpu_va,zs->width,zs->height,zs->pitch,
+        status=encode_depth_state(zs->gpu_va,zs->width,zs->height,zs->pitch,
             (uint32_t)zs->bytes,zs->format,(d->depth_control >> OSVGPU_DRAW_DEPTH_COMPARE_SHIFT)&15u,
-            !!(d->depth_control & OSVGPU_DRAW_DEPTH_WRITE),push+n,capacity-n,&part);
+            !!(d->depth_control & OSVGPU_DRAW_DEPTH_WRITE),msaa,push+n,capacity-n,&part);
         if(status)return status;
         n+=part;
     }
@@ -786,7 +790,6 @@ static int osvgpu_encode_c997_draw_internal(const struct osvgpu_wddm_draw *d,
     tail+=d->blend.enable?15u:0u;
     tail+=bias_enabled?7u:0u;
     tail+=d->topology==1?5u:0u;
-    const int msaa = alloc[d->target].flags == OSVGPU_UMD_RESOURCE_RGBA8_4X;
     const uint32_t sample_mask =
         (d->flags & OSVGPU_DRAW_SAMPLE_MASK) >> OSVGPU_DRAW_SAMPLE_MASK_SHIFT;
     if (msaa) tail += 15u;

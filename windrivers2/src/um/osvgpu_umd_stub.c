@@ -3076,43 +3076,42 @@ static void APIENTRY osvgpu_set_render_targets(
 {
     osvgpu_umd_device *device = osvgpu_device_from_handle(handle);
     osvgpu_umd_rtv *resolved[8];
-    BOOL msaa = FALSE;
+    BOOL msaa = FALSE, depth_msaa = FALSE;
     if (!device) return;
-    if (count > 8 || clear > 8-count || (count && !views)) {
-        osvgpu_shader_error(device); return;
-    }
     osvgpu_umd_dsv *depth_view = NULL;
     if (depth.pDrvPrivate) {
         for (depth_view = device->depth_views; depth_view; depth_view = depth_view->next)
             if (depth_view == depth.pDrvPrivate) break;
-        if (!depth_view || !depth_view->resource) {
-            osvgpu_shader_error(device);
-            return;
-        }
+        if (!depth_view || !depth_view->resource) goto rejected;
+        depth_msaa = depth_view->resource->desc.flags == OSVGPU_UMD_RESOURCE_D24S8_4X;
     }
-    if (depth_view && depth_view->resource->desc.flags == OSVGPU_UMD_RESOURCE_D24S8_4X) {
-        /* Keep the old bind intact and prevent draws against it until a
-         * supported attachment set is bound. */
-        device->depth_4x_bind_rejected = TRUE;
-        osvgpu_shader_error(device);
-        return;
-    }
+    if (count > 8 || clear > 8-count || (count && !views)) goto rejected;
     for (UINT i=0;i<count;++i) {
-        resolved[i] = views[i].pDrvPrivate;
-        if (resolved[i] && (resolved[i]->magic != OSVGPU_UMD_VIEW_HANDLE_MAGIC ||
+        resolved[i] = NULL;
+        if (!views[i].pDrvPrivate) continue;
+        for (resolved[i] = device->rtv_list; resolved[i]; resolved[i] = resolved[i]->next)
+            if (resolved[i] == views[i].pDrvPrivate) break;
+        if (!resolved[i] || resolved[i]->magic != OSVGPU_UMD_VIEW_HANDLE_MAGIC ||
             !resolved[i]->resource || resolved[i]->resource->device != device ||
-            !resolved[i]->resource->allocated)) {
-            osvgpu_shader_error(device); return;
-        }
-        if (!resolved[i]) continue;
+            !resolved[i]->resource->allocated)
+            goto rejected;
         if (resolved[i]->resource->desc.flags == OSVGPU_UMD_RESOURCE_RGBA8_4X) {
-            if (i || depth.pDrvPrivate) {
-                osvgpu_shader_error(device); return;
-            }
             msaa = TRUE;
+            if (i) goto rejected;
         } else if (msaa) {
-            osvgpu_shader_error(device); return;
+            goto rejected;
         }
+    }
+    if (depth_msaa || (msaa && depth_view)) {
+        if (!msaa || !depth_msaa) goto rejected;
+        const osvgpu_umd_resource_desc *color = &resolved[0]->resource->desc;
+        const osvgpu_umd_resource *zs = depth_view->resource;
+        if (!zs->allocated || zs->device != device ||
+            color->format != DXGI_FORMAT_R8G8B8A8_UNORM ||
+            resolved[0]->format != DXGI_FORMAT_R8G8B8A8_UNORM ||
+            zs->desc.format != DXGI_FORMAT_D24_UNORM_S8_UINT ||
+            color->width != zs->desc.width || color->height != zs->desc.height)
+            goto rejected;
     }
     device->depth_4x_bind_rejected = FALSE;
     device->depth_view = depth_view;
@@ -3120,6 +3119,16 @@ static void APIENTRY osvgpu_set_render_targets(
     if (clear) memset(device->render_targets+count,0,clear*sizeof(*resolved));
     /* Null trailing slots do not make a slot-zero 4x target an MRT draw. */
     device->render_target_count = msaa ? 1 : count;
+    return;
+
+rejected:
+    /* A rejected paired bind leaves the old attachments intact. Suppress
+     * drawing against them until the runtime binds a supported set. */
+    if (depth.pDrvPrivate ||
+        (device->depth_view && device->depth_view->resource &&
+         device->depth_view->resource->desc.flags == OSVGPU_UMD_RESOURCE_D24S8_4X))
+        device->depth_4x_bind_rejected = TRUE;
+    osvgpu_shader_error(device);
 }
 
 #include "osvgpu_umd_mip.inc"

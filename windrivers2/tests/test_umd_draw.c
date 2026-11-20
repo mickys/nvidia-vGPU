@@ -2427,6 +2427,7 @@ static void test_tutorial07_draw(void)
     };
     osvgpu_umd_dsv dsv = {.resource = &resources[CUBE_DEPTH]};
     device.depth_views = &dsv;
+    device.rtv_list = &rtv;
     osvgpu_set_render_targets(h, &(D3D10DDI_HRENDERTARGETVIEW){&rtv}, 1, 0,
         (D3D10DDI_HDEPTHSTENCILVIEW){&dsv});
     osvgpu_viewports(h, 1, 0, &(D3D10_DDI_VIEWPORT){0, 0, 192, 192, 0, 1});

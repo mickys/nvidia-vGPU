@@ -270,7 +270,6 @@ static HRESULT osvgpu_build_draw_internal(osvgpu_umd_device *device,UINT count,U
     const UINT active_samples = device->sample_mask & (msaa ? 0xfu : 1u);
     if (!active_samples) return S_OK;
     if (msaa && (device->render_target_count != 1 ||
-        device->depth_view ||
         (device->raster_state && device->raster_state->desc.FillMode != D3D10_DDI_FILL_SOLID) ||
         (device->topology != D3D10_DDI_PRIMITIVE_TOPOLOGY_TRIANGLELIST &&
          device->topology != D3D10_DDI_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP)))
@@ -385,9 +384,15 @@ static HRESULT osvgpu_build_draw_internal(osvgpu_umd_device *device,UINT count,U
         return OSVGPU_DRAW_REJECTION();
     const BOOL stencil_enabled=zs && depth->StencilEnable &&
         osvgpu_depth_has_stencil(zs->desc.format);
+    if (msaa && device->depth_view &&
+        (!zs || !zs->allocated || zs->device != device ||
+         zs->desc.flags != OSVGPU_UMD_RESOURCE_D24S8_4X ||
+         zs->desc.format != DXGI_FORMAT_D24_UNORM_S8_UINT ||
+         zs->desc.width != width || zs->desc.height != height || stencil_enabled))
+        return OSVGPU_DRAW_REJECTION();
     if(zs && (depth->DepthEnable || stencil_enabled)){
         if(!zs->allocated || zs->device!=device ||
-           zs->desc.flags!=OSVGPU_UMD_RESOURCE_DEPTH ||
+           zs->desc.flags!=(msaa ? OSVGPU_UMD_RESOURCE_D24S8_4X : OSVGPU_UMD_RESOURCE_DEPTH) ||
            zs->desc.width!=width || zs->desc.height!=height ||
            (depth->DepthEnable && (depth->DepthFunc<1 || depth->DepthFunc>8 ||
                                    depth->DepthWriteMask>1)))

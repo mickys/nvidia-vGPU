@@ -76,6 +76,34 @@ static void test_rgba8_4x_draw(void)
         i += count;
     }
     assert(seen == 31 && push[words-1] == 0x88888888);
+    struct osvgpu_draw_allocation paired[5];
+    memcpy(paired, a, sizeof(a));
+    paired[4] = (struct osvgpu_draw_allocation){
+        0x140000, 8192, OSVGPU_UMD_RESOURCE_D24S8_4X, 32, 16, 256,
+        OSVGPU_DXGI_FORMAT_D24_UNORM_S8_UINT};
+    d.depth_control = 5 | (2u << OSVGPU_DRAW_DEPTH_COMPARE_SHIFT) | OSVGPU_DRAW_DEPTH_WRITE;
+    assert(!osvgpu_draw_validate(&d, paired, 5, NULL));
+    assert(!osvgpu_encode_c997_draw(&d, paired, 5, push, sizeof(push) / sizeof(push[0]), &words));
+    struct osvgpu_wddm_indexed_draw indexed = {.draw = d, .index_allocation = 3, .index_format = 57};
+    indexed.draw.size = sizeof(indexed);
+    indexed.draw.operation = OSVGPU_WDDM_COMMAND_INDEXED_DRAW;
+    struct osvgpu_texture_pools pools;
+    assert(!osvgpu_indexed_draw_prepare(&indexed, sizeof(indexed), paired, 5, 0x200000,
+        &pools, push, sizeof(push) / sizeof(push[0]), &words, NULL) && words);
+    struct osvgpu_draw_allocation invalid[] = {
+        {0x140000, 8192, OSVGPU_UMD_RESOURCE_DEPTH, 32, 16, 128, OSVGPU_DXGI_FORMAT_D24_UNORM_S8_UINT},
+        {0x140000, 8192, OSVGPU_UMD_RESOURCE_D24S8_4X, 32, 15, 256, OSVGPU_DXGI_FORMAT_D24_UNORM_S8_UINT},
+        {0x140000, 8192, OSVGPU_UMD_RESOURCE_D24S8_4X, 32, 16, 128, OSVGPU_DXGI_FORMAT_D24_UNORM_S8_UINT},
+        {0x140000, 4096, OSVGPU_UMD_RESOURCE_D24S8_4X, 32, 16, 256, OSVGPU_DXGI_FORMAT_D24_UNORM_S8_UINT},
+        {0x140000, 8192, OSVGPU_UMD_RESOURCE_D24S8_4X, 32, 16, 256, OSVGPU_DXGI_FORMAT_D32_FLOAT},
+    };
+    for (size_t i = 0; i < sizeof(invalid) / sizeof(invalid[0]); ++i) {
+        paired[4] = invalid[i];
+        push[0] = 0xdeadbeef;
+        assert(osvgpu_encode_c997_draw(&d, paired, 5, push, sizeof(push) / sizeof(push[0]), &words) ==
+            OSVGPU_DRAW_INVALID);
+        assert(!words && push[0] == 0xdeadbeef);
+    }
 }
 
 static void test_backed_draw(void)
