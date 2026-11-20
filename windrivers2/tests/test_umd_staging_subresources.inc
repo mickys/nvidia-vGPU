@@ -253,7 +253,7 @@ static void test_staging_map_lifetime(D3D10DDI_HDEVICE device,
 
 static void verify_staging_mip_copy(D3D10DDI_HDEVICE device,
     const D3D10DDI_DEVICEFUNCS *funcs, D3D10DDI_HRESOURCE resource,
-    const char *phase, BOOL after_region)
+    const char *phase, const struct staging_copy_region *region)
 {
     for (UINT mip = 0; mip < COPY_MIPS; ++mip) {
         const UINT width = COPY_WIDTH >> mip, height = COPY_HEIGHT >> mip;
@@ -265,7 +265,7 @@ static void verify_staging_mip_copy(D3D10DDI_HDEVICE device,
             for (UINT x = 0; x < width; ++x) {
                 uint32_t actual;
                 memcpy(&actual, row + x * sizeof(actual), sizeof(actual));
-                const uint32_t expected = staging_copy_expected(mip, x, y, after_region);
+                const uint32_t expected = staging_copy_expected(mip, x, y, region);
                 if (actual != expected)
                     fprintf(stderr, "%s mip %u (%u,%u) actual=%08x expected=%08x\n",
                         phase, mip, x, y, actual, expected);
@@ -308,14 +308,18 @@ static void test_staging_mip_copy(D3D10DDI_HDEVICE device,
     funcs->pfnCreateResource(device, &args, destination, (D3D10DDI_HRTRESOURCE){(HANDLE)17});
     assert(staging_mip_count == 8);
 
-    funcs->pfnResourceCopy(device, destination, source);
-    verify_staging_mip_copy(device, funcs, destination, "ResourceCopy", FALSE);
-
-    const D3D10_DDI_BOX box = {COPY_LEFT, COPY_TOP, 0, COPY_RIGHT, COPY_BOTTOM, 1};
-    funcs->pfnResourceCopyRegion(device, destination, COPY_DST_MIP, COPY_DST_X, COPY_DST_Y, 0,
-        source, COPY_SRC_MIP, &box);
-    verify_staging_mip_copy(device, funcs, destination, "ResourceCopyRegion destination", TRUE);
-    verify_staging_mip_copy(device, funcs, source, "ResourceCopyRegion source", FALSE);
+    for (UINT i = 0; i < ARRAYSIZE(staging_copy_regions); ++i) {
+        const struct staging_copy_region *region = &staging_copy_regions[i];
+        const D3D10_DDI_BOX box = {region->left, region->top, 0,
+            region->left + COPY_BOX_WIDTH, region->top + COPY_BOX_HEIGHT, 1};
+        printf("ResourceCopyRegion %s\n", region->label);
+        funcs->pfnResourceCopy(device, destination, source);
+        verify_staging_mip_copy(device, funcs, destination, "ResourceCopy", NULL);
+        funcs->pfnResourceCopyRegion(device, destination, region->dst_mip,
+            region->dst_x, region->dst_y, 0, source, region->src_mip, &box);
+        verify_staging_mip_copy(device, funcs, destination, "ResourceCopyRegion destination", region);
+        verify_staging_mip_copy(device, funcs, source, "ResourceCopyRegion source", NULL);
+    }
     funcs->pfnDestroyResource(device, destination);
     funcs->pfnDestroyResource(device, source);
     assert(staging_mip_frees == 8);

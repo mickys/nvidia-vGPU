@@ -18,7 +18,7 @@ using Microsoft::WRL::ComPtr;
 } while (false)
 
 static bool verify(ID3D11DeviceContext *context, ID3D11Texture2D *texture,
-    const char *phase, bool after_region)
+    const char *phase, const staging_copy_region *region)
 {
     for (UINT mip = 0; mip < COPY_MIPS; ++mip) {
         const UINT width = COPY_WIDTH >> mip, height = COPY_HEIGHT >> mip;
@@ -38,7 +38,7 @@ static bool verify(ID3D11DeviceContext *context, ID3D11Texture2D *texture,
             for (UINT x = 0; x < width; ++x) {
                 uint32_t actual;
                 std::memcpy(&actual, row + x * sizeof(actual), sizeof(actual));
-                const uint32_t expected = staging_copy_expected(mip, x, y, after_region);
+                const uint32_t expected = staging_copy_expected(mip, x, y, region);
                 if (actual != expected) {
                     fprintf(stderr, "%s mip %u (%u,%u) actual=%08x expected=%08x\n",
                         phase, mip, x, y, actual, expected);
@@ -119,15 +119,18 @@ int main(int argc, char **argv)
     ComPtr<ID3D11Texture2D> source, destination;
     CHECK(device->CreateTexture2D(&desc, initial, &source));
     CHECK(device->CreateTexture2D(&desc, nullptr, &destination));
-    context->CopyResource(destination.Get(), source.Get());
-    if (!verify(context.Get(), destination.Get(), "CopyResource", false)) return 1;
-
-    const D3D11_BOX box = {COPY_LEFT, COPY_TOP, 0, COPY_RIGHT, COPY_BOTTOM, 1};
-    context->CopySubresourceRegion(destination.Get(), COPY_DST_MIP, COPY_DST_X, COPY_DST_Y, 0,
-        source.Get(), COPY_SRC_MIP, &box);
-    if (!verify(context.Get(), destination.Get(), "CopySubresourceRegion destination", true) ||
-        !verify(context.Get(), source.Get(), "CopySubresourceRegion source", false))
-        return 1;
+    for (const auto &region : staging_copy_regions) {
+        const D3D11_BOX box = {region.left, region.top, 0,
+            region.left + COPY_BOX_WIDTH, region.top + COPY_BOX_HEIGHT, 1};
+        printf("CopySubresourceRegion %s\n", region.label);
+        context->CopyResource(destination.Get(), source.Get());
+        if (!verify(context.Get(), destination.Get(), "CopyResource", nullptr)) return 1;
+        context->CopySubresourceRegion(destination.Get(), region.dst_mip,
+            region.dst_x, region.dst_y, 0, source.Get(), region.src_mip, &box);
+        if (!verify(context.Get(), destination.Get(), "CopySubresourceRegion destination", &region) ||
+            !verify(context.Get(), source.Get(), "CopySubresourceRegion source", nullptr))
+            return 1;
+    }
     CHECK(device->GetDeviceRemovedReason());
     return 0;
 }
