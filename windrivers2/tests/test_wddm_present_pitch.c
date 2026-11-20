@@ -610,6 +610,7 @@ static void check_flip_caps(osvgpu_wddm_adapter *adapter)
           info.size == sizeof(info) && info.device_id == OSVGPU_PCI_DEVICE_W11_04);
     CHECK(info.features == (OSVGPU_UMD_FEATURE_RG32_FLOAT |
           OSVGPU_UMD_FEATURE_BC3_SRGB_STORAGE |
+          (OSVGPU_INTERNAL_BC3_SRGB_DRAW ? OSVGPU_UMD_FEATURE_BC3_SRGB_DRAW : 0) |
           (OSVGPU_INTERNAL_FP16_CUBE_STORAGE ? OSVGPU_UMD_FEATURE_FP16_CUBE_STORAGE : 0) |
           (OSVGPU_INTERNAL_RG32_ARRAY_STORAGE ? OSVGPU_UMD_FEATURE_RG32_ARRAY_STORAGE : 0) |
           OSVGPU_UMD_FEATURE_COPY_PAGE | OSVGPU_UMD_FEATURE_GRAPHICS_CLEAR |
@@ -622,6 +623,34 @@ static void check_flip_caps(osvgpu_wddm_adapter *adapter)
           (OSVGPU_INTERNAL_BC3_MIP_SAMPLE ? OSVGPU_UMD_FEATURE_BC3_MIP_SAMPLE : 0) |
           (OSVGPU_INTERNAL_BC3_SAMPLE ? OSVGPU_UMD_FEATURE_BC3_SAMPLE : 0)));
     printf("UMDRIVERPRIVATE features=%#x\n", info.features);
+}
+
+static void check_bc3_srgb_draw_gate(void)
+{
+    static struct osvgpu_draw_textures textures = {0};
+    struct osvgpu_wddm_draw draw = {
+        .operation = OSVGPU_WDDM_COMMAND_INDEXED_DRAW,
+        .instances = 1,
+    };
+    textures.srv_mask[1][0] = 1;
+    textures.sampler_mask[1] = 1;
+    textures.allocations[1][0] = 1;
+    textures.views[1][0].format = OSVGPU_DXGI_FORMAT_BC3_UNORM_SRGB;
+    CHECK(osvgpu_wddm_bc3_srgb_draw_allowed(&draw, &textures, 1, 2, FALSE) ==
+          !!OSVGPU_INTERNAL_BC3_SRGB_DRAW);
+    CHECK(!osvgpu_wddm_bc3_srgb_draw_allowed(&draw, &textures, 1, 2, TRUE));
+    CHECK(!osvgpu_wddm_bc3_srgb_draw_allowed(&draw, &textures, 0, 2, FALSE));
+    draw.operation = OSVGPU_WDDM_COMMAND_TEXTURED_DRAW;
+    CHECK(!osvgpu_wddm_bc3_srgb_draw_allowed(&draw, &textures, 1, 2, FALSE));
+    draw.operation = OSVGPU_WDDM_COMMAND_INDEXED_DRAW;
+    draw.flags = OSVGPU_DRAW_BATCHED_BACKING;
+    CHECK(!osvgpu_wddm_bc3_srgb_draw_allowed(&draw, &textures, 1, 2, FALSE));
+    draw.flags = 0;
+    textures.srv_mask[1][0] |= 1u << 5;
+    textures.sampler_mask[1] |= 1u << 5;
+    CHECK(!osvgpu_wddm_bc3_srgb_draw_allowed(&draw, &textures, 1, 2, FALSE));
+    printf("BC3 sRGB indexed material miniport gate=%u; malformed routes rejected\n",
+           (unsigned)!!OSVGPU_INTERNAL_BC3_SRGB_DRAW);
 }
 
 static void check_bc1_draw_allocation(void)
@@ -1118,6 +1147,7 @@ static void check_fp16_cube_allocation(void)
 void mainCRTStartup(void)
 {
     check_bc1_draw_allocation();
+    check_bc3_srgb_draw_gate();
     ULONG message[8] = {0}, send[4] = {0};
     osvgpu_wddm_adapter adapter = {.message_page = message, .send_page = send};
     InitializeListHead(&adapter.allocations);

@@ -2986,6 +2986,8 @@ static NTSTATUS APIENTRY osvgpu_wddm_query_adapter_info(
                          OSVGPU_UMD_FEATURE_PITCH_2D_ANISO_16 |
                          OSVGPU_UMD_FEATURE_TEXTURE_2D_ANISO |
                          OSVGPU_UMD_FEATURE_RG32_FLOAT;
+        if (OSVGPU_INTERNAL_BC3_SRGB_DRAW)
+            info->features |= OSVGPU_UMD_FEATURE_BC3_SRGB_DRAW;
         if (OSVGPU_INTERNAL_BC3_SAMPLE)
             info->features |= OSVGPU_UMD_FEATURE_BC3_SAMPLE;
         if (OSVGPU_INTERNAL_RG32_ARRAY_STORAGE)
@@ -6518,6 +6520,17 @@ static NTSTATUS osvgpu_wddm_bc1_draw_allocation(const osvgpu_wddm_allocation *al
     return STATUS_SUCCESS;
 }
 
+static BOOLEAN osvgpu_wddm_bc3_srgb_draw_allowed(const struct osvgpu_wddm_draw *draw,
+    const struct osvgpu_draw_textures *textures, UINT index, UINT count, BOOLEAN write)
+{
+    return OSVGPU_INTERNAL_BC3_SRGB_DRAW && draw->operation == OSVGPU_WDDM_COMMAND_INDEXED_DRAW &&
+        !(draw->flags & (OSVGPU_DRAW_BATCHED_BACKING | OSVGPU_DRAW_RT_LAYER_MASK | OSVGPU_DRAW_DEPTH_ONLY)) &&
+        !draw->depth_control && draw->instances == 1 && !draw->first_instance &&
+        draw->target < count && textures->allocations[1][0] == index && !write &&
+        textures->views[1][0].format == OSVGPU_DXGI_FORMAT_BC3_UNORM_SRGB &&
+        osvgpu_bc3_srgb_material_bindings(textures);
+}
+
 static NTSTATUS osvgpu_wddm_render_textured_private(HANDLE context_handle, INOUT_PDXGKARG_RENDER args,
     PVOID storage,struct osvgpu_draw_allocation *views,ULONG operation)
 {
@@ -6568,7 +6581,6 @@ static NTSTATUS osvgpu_wddm_render_textured_private(HANDLE context_handle, INOUT
                 if (textures->srv_mask[stage][word])
                     return STATUS_NOT_SUPPORTED;
     }
-    draw->flags &= ~(OSVGPU_DRAW_BATCHED_BACKING | OSVGPU_DRAW_RT_LAYER_MASK);
     if (!OSVGPU_SCENE_SAMPLER_BUILD) {
         for (UINT stage = 0; stage < 2; ++stage)
             for (UINT slot = 0; slot < 16; ++slot)
@@ -6576,7 +6588,7 @@ static NTSTATUS osvgpu_wddm_render_textured_private(HANDLE context_handle, INOUT
                     textures->samplers[stage][slot].mip_filter == OSVGPU_SAMPLER_SCENE_SHADOW)
                     return STATUS_NOT_SUPPORTED;
     }
-    BOOLEAN has_bc3_allocation = FALSE;
+    BOOLEAN has_bc3_allocation = FALSE, has_bc3_srgb_allocation = FALSE;
     RtlZeroMemory(views, OSVGPU_DRAW_MAX_ALLOCATIONS*sizeof(*views));
     for (UINT i = 0; i < args->AllocationListSize; ++i) {
         osvgpu_wddm_allocation *allocation =
@@ -6601,11 +6613,16 @@ static NTSTATUS osvgpu_wddm_render_textured_private(HANDLE context_handle, INOUT
         const ULONG bc3_storage = allocation->desc.flags &
             (OSVGPU_UMD_RESOURCE_LINEAR_BC3 | OSVGPU_UMD_RESOURCE_TILED_BC3);
         if (bc3_storage) {
-            if (allocation->desc.format != OSVGPU_DXGI_FORMAT_BC3_UNORM)
+            if (allocation->desc.format == OSVGPU_DXGI_FORMAT_BC3_UNORM_SRGB) {
+                if (!osvgpu_wddm_bc3_srgb_draw_allowed(draw, textures, i, draw_allocations,
+                    args->pAllocationList[i].WriteOperation))
+                    return STATUS_NOT_SUPPORTED;
+                has_bc3_srgb_allocation = TRUE;
+            } else if (allocation->desc.format != OSVGPU_DXGI_FORMAT_BC3_UNORM ||
+                ((bc3_storage & OSVGPU_UMD_RESOURCE_TILED_BC3) ?
+                 !OSVGPU_INTERNAL_BC3_MIP_SAMPLE : !OSVGPU_INTERNAL_BC3_SAMPLE)) {
                 return STATUS_NOT_SUPPORTED;
-            if ((bc3_storage & OSVGPU_UMD_RESOURCE_TILED_BC3) ?
-                !OSVGPU_INTERNAL_BC3_MIP_SAMPLE : !OSVGPU_INTERNAL_BC3_SAMPLE)
-                return STATUS_NOT_SUPPORTED;
+            }
             if (allocation->desc.version != OSVGPU_UMD_RESOURCE_VERSION ||
                 MmGetMdlByteCount(allocation->backing_mdl) != allocation->desc.allocation_bytes)
                 return STATUS_INVALID_PARAMETER;
@@ -6622,6 +6639,10 @@ static NTSTATUS osvgpu_wddm_render_textured_private(HANDLE context_handle, INOUT
             !osvgpu_wddm_draw_render_slice(&views[i], allocation, slice))
             return STATUS_INVALID_PARAMETER;
     }
+    if (has_bc3_srgb_allocation &&
+        (views[draw->target].flags & OSVGPU_UMD_RESOURCE_RGBA8_4X))
+        return STATUS_NOT_SUPPORTED;
+    draw->flags &= ~(OSVGPU_DRAW_BATCHED_BACKING | OSVGPU_DRAW_RT_LAYER_MASK);
     result = mrt ? osvgpu_textured_mrt_draw_validate(mrt_packet,packet_bytes,views,draw_allocations,&reason) :
         indexed ? osvgpu_indexed_draw_validate(index_packet,packet_bytes,views,draw_allocations,&reason) :
         osvgpu_textured_draw_validate(packet,packet_bytes,views,draw_allocations,&reason);
@@ -6640,7 +6661,8 @@ static NTSTATUS osvgpu_wddm_render_textured_private(HANDLE context_handle, INOUT
         for (UINT stage = 0; stage < 2; ++stage) {
             for (UINT slot = 0; slot < 128; ++slot) {
                 if (!(textures->srv_mask[stage][slot / 32] & (1u << (slot % 32))) ||
-                    textures->views[stage][slot].format != OSVGPU_DXGI_FORMAT_BC3_UNORM)
+                    (textures->views[stage][slot].format != OSVGPU_DXGI_FORMAT_BC3_UNORM &&
+                     textures->views[stage][slot].format != OSVGPU_DXGI_FORMAT_BC3_UNORM_SRGB))
                     continue;
                 if (stage != 1 || slot != 0 || !(textures->sampler_mask[stage] & 1u))
                     return STATUS_NOT_SUPPORTED;

@@ -502,6 +502,14 @@ static inline int osvgpu_resource_view_header(const struct osvgpu_draw_allocatio
     if (!status && v->format) output[4] |= 1u << 22;
     return status;
 }
+static inline int osvgpu_bc3_srgb_material_bindings(const struct osvgpu_draw_textures *t)
+{
+    return t->srv_mask[1][0] == 1 &&
+        !(t->srv_mask[1][1] | t->srv_mask[1][2] | t->srv_mask[1][3]) &&
+        !(t->srv_mask[0][0] | t->srv_mask[0][1] | t->srv_mask[0][2] | t->srv_mask[0][3]) &&
+        t->sampler_mask[1] == 1 && !t->sampler_mask[0];
+}
+
 static inline int osvgpu_textures_validate_targets(const struct osvgpu_draw_textures *t,
     const struct osvgpu_draw_allocation *allocations,size_t count,const uint32_t *targets,size_t target_count)
 {
@@ -528,6 +536,9 @@ static inline int osvgpu_textures_validate_targets(const struct osvgpu_draw_text
             if ((allocations[index].flags & (OSVGPU_UMD_RESOURCE_TILED_BC3 |
                  OSVGPU_UMD_RESOURCE_LINEAR_BC1_SRGB)) &&
                 (stage != 1 || slot != 0 || !(t->sampler_mask[stage] & 1u)))
+                return -1;
+            if (v->format == OSVGPU_DXGI_FORMAT_BC3_UNORM_SRGB &&
+                (stage != 1 || slot != 0 || !osvgpu_bc3_srgb_material_bindings(t)))
                 return -1;
             ++views;
             if (osvgpu_aniso_rgba8_view(allocations[index].format, v->format)) {

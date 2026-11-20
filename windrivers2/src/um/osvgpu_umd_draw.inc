@@ -34,9 +34,7 @@ static HRESULT osvgpu_draw_textures(osvgpu_umd_device *device,
                 return DXGI_ERROR_UNSUPPORTED;
             const BOOL bc3 = (r->desc.flags &
                 (OSVGPU_UMD_RESOURCE_LINEAR_BC3 | OSVGPU_UMD_RESOURCE_TILED_BC3)) != 0;
-            /* Typed BC3 sRGB view qualification ends before draw submission. */
-            if (bc3 ? r->desc.format == OSVGPU_DXGI_FORMAT_BC3_UNORM_SRGB ||
-                    stage != 1 || slot != 0 || !(p->sampler_mask & 1u) ||
+            if (bc3 ? stage != 1 || slot != 0 || !(p->sampler_mask & 1u) ||
                     !osvgpu_bc3_srv_supported(r, v->format, v->first_mip,
                         v->mip_count, v->first_layer, v->layer_count) : !bc1 && r->linear_mip_count)
                 return DXGI_ERROR_UNSUPPORTED;
@@ -508,6 +506,12 @@ static HRESULT osvgpu_build_draw_internal(osvgpu_umd_device *device,UINT count,U
     BOOL textured_active=FALSE;
     status=osvgpu_draw_textures(device,&textured.textures,resources,&references,target,target_mip,&textured_active);
     if(FAILED(status))return status;
+    if (textured.textures.views[1][0].format == OSVGPU_DXGI_FORMAT_BC3_UNORM_SRGB &&
+        (!OSVGPU_INTERNAL_BC3_SRGB_DRAW || !device->adapter ||
+         !(device->adapter->adapter_info.features & OSVGPU_UMD_FEATURE_BC3_SRGB_DRAW) ||
+         !indexed || mrt || gs || msaa || device->depth_view || mip_backing || target_slice ||
+         instances != 1 || first_instance || !osvgpu_bc3_srgb_material_bindings(&textured.textures)))
+        return DXGI_ERROR_UNSUPPORTED;
     if (target_slice && textured_active) return OSVGPU_DRAW_REJECTION();
     struct osvgpu_wddm_indexed_mrt_draw indexed_mrt_packet={0};
     struct osvgpu_wddm_mrt_draw *mrt_packet=&indexed_mrt_packet.mrt;
