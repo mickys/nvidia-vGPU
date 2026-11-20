@@ -29,6 +29,8 @@ static HRESULT osvgpu_draw_textures(osvgpu_umd_device *device,
                 return DXGI_ERROR_UNSUPPORTED;
             const BOOL bc1 = (r->desc.flags & OSVGPU_UMD_RESOURCE_LINEAR_BC1_SRGB) != 0;
             if (bc1 && (stage != 1 || slot != 0 || !(p->sampler_mask & 1u) ||
+                /* C997's BC1 pitch descriptor addresses a standalone mip. */
+                osvgpu_umd_mip_count(r->desc.flags) != 1 ||
                 !osvgpu_bc1_srgb_srv_supported(r, v->format, v->first_mip,
                     v->mip_count, v->first_layer, v->layer_count)))
                 return DXGI_ERROR_UNSUPPORTED;

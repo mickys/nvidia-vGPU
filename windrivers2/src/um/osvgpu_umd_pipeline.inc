@@ -289,13 +289,17 @@ static BOOL osvgpu_bc1_srgb_srv_supported(const osvgpu_umd_resource *r,
     DXGI_FORMAT format, UINT first_mip, UINT mip_count, UINT first_layer, UINT layer_count)
 {
     struct osvgpu_mip_layout layout;
-    return osvgpu_bc1_srgb_sample_capable(r->device) &&
-        r->bind_flags == D3D10_DDI_BIND_SHADER_RESOURCE &&
-        format == DXGI_FORMAT_BC1_UNORM_SRGB && r->desc.format == (UINT)format &&
-        !first_mip && mip_count == 1 && !first_layer && layer_count == 1 &&
-        r->desc.flags == (OSVGPU_UMD_RESOURCE_LINEAR_BC1_SRGB |
-                          (1u << OSVGPU_UMD_RESOURCE_MIP_SHIFT)) &&
-        !osvgpu_bc_layout_from_resource(&r->desc, &layout);
+    if (!osvgpu_bc1_srgb_sample_capable(r->device) ||
+        r->bind_flags != D3D10_DDI_BIND_SHADER_RESOURCE ||
+        format != DXGI_FORMAT_BC1_UNORM_SRGB || r->desc.format != (UINT)format ||
+        first_layer || layer_count != 1 ||
+        (r->desc.flags & ~OSVGPU_UMD_RESOURCE_MIP_MASK) != OSVGPU_UMD_RESOURCE_LINEAR_BC1_SRGB ||
+        osvgpu_bc_layout_from_resource(&r->desc, &layout))
+        return FALSE;
+    if (layout.count == 1)
+        return !first_mip && mip_count == 1;
+    return OSVGPU_INTERNAL_BC1_SRGB_MIP_SRV &&
+        mip_count && first_mip < layout.count && mip_count <= layout.count - first_mip;
 }
 
 /* Intrusive ownership keeps unbound views safe across resource destruction. */
