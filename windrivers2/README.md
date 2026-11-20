@@ -236,6 +236,16 @@ match its INF, SYS, UMD and catalog SHA-256 values against the authenticated
 manifest before reading the source revision. Multiple builds can share
 one `DriverVer`.
 
+Install and roll back the base miniport and UMD as one matched package. Verify
+the loaded SYS and UMD paths and hashes against that package after activation
+and any required restart. The allocation-private ABI retains version 1 for
+legacy descriptors with a zero reserved word, including ordinary shared UNORM.
+Shared sRGB or typeless allocations that carry a separate view format use
+version 2. Recreate shared resources after changing packages. Legacy
+descriptors reopen using their stored format because they have no separate
+view format. Standard primary and standard shared surfaces keep their own
+version-1 descriptor.
+
 `.273` validates ordered region and full-resource copies on hardware: all
 1024 sampled pixels match after GPU and staging source overwrites. Nine
 texture and six indexed regression cases also pass. Nonblocking Map now

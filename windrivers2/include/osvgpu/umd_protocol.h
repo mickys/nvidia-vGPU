@@ -2,6 +2,7 @@
 #define OSVGPU_UMD_PROTOCOL_H
 
 #include <stdint.h>
+#include "escape.h"
 
 #define OSVGPU_UMD_ADAPTER_INFO_MAGIC 0x4147564fu
 #define OSVGPU_UMD_ADAPTER_INFO_VERSION 1u
@@ -10,6 +11,7 @@
 #define OSVGPU_UMD_FEATURE_GRAPHICS_CLEAR 0x00000004u
 #define OSVGPU_UMD_RESOURCE_MAGIC 0x5256474fu
 #define OSVGPU_UMD_RESOURCE_VERSION 1u
+#define OSVGPU_UMD_RESOURCE_SHARED_FORMAT_VERSION 2u
 /* D3D10 texture dimension bound; the independent allocation byte cap applies. */
 #define OSVGPU_UMD_MAX_TEXTURE_DIMENSION 8192u
 /* Byte-addressed backing; width/pitch are bytes, height is one, format UNKNOWN. */
@@ -71,10 +73,22 @@ typedef struct osvgpu_umd_resource_desc {
     uint32_t format;
     uint32_t flags;
     uint32_t allocation_bytes;
-    uint32_t reserved;
+    /* Reserved and zero in version 1. Version 2 carries the sRGB or
+     * typeless format of shared RGBA8 storage. */
+    uint32_t shared_format;
     uint64_t user_address;
     uint64_t gpu_virtual_address;
 } osvgpu_umd_resource_desc;
+
+static inline int osvgpu_umd_resource_version_valid(const osvgpu_umd_resource_desc *desc)
+{
+    if (desc->version == OSVGPU_UMD_RESOURCE_VERSION)
+        return desc->shared_format == 0;
+    return desc->version == OSVGPU_UMD_RESOURCE_SHARED_FORMAT_VERSION &&
+        OSVGPU_ESCAPE_FORMAT_IS_RGBA8(desc->format) && desc->shared_format != 0 &&
+        desc->shared_format != desc->format &&
+        osvgpu_rgba8_storage_format(desc->shared_format) == desc->format;
+}
 
 #if defined(__cplusplus)
 static_assert(sizeof(osvgpu_umd_resource_desc) == 56,

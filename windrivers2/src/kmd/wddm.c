@@ -5387,7 +5387,7 @@ static NTSTATUS APIENTRY osvgpu_wddm_create_allocation(
                                  desc->allocation_bytes);
     }
     if (desc->magic != OSVGPU_UMD_RESOURCE_MAGIC ||
-        desc->version != OSVGPU_UMD_RESOURCE_VERSION ||
+        !osvgpu_umd_resource_version_valid(desc) ||
         desc->size != sizeof(*desc) || desc->width == 0 || desc->height == 0 ||
         desc->pitch == 0 ||
         !((desc->flags == 0 && osvgpu_color_texel_bytes(desc->format) &&
@@ -5404,7 +5404,7 @@ static NTSTATUS APIENTRY osvgpu_wddm_create_allocation(
                                        desc->allocation_bytes)) ||
           (desc->flags == OSVGPU_UMD_RESOURCE_BUFFER && desc->format == 0 &&
            desc->height == 1)) ||
-        desc->reserved != 0 || desc->allocation_bytes == 0 ||
+        desc->allocation_bytes == 0 ||
         desc->pitch < (ULONGLONG)desc->width *
             (desc->flags == OSVGPU_UMD_RESOURCE_BUFFER ? 1u :
              desc->flags == OSVGPU_UMD_RESOURCE_DEPTH ?

@@ -137,6 +137,23 @@ static void test_allocation_formats(void)
         .format = rgba, .allocation_bytes = PAGE_SIZE, .user_address = PAGE_SIZE
     };
     assert(classify(&resource, sizeof(resource)) == user_pages);
+    resource.shared_format = OSVGPU_DXGI_FORMAT_RGBA8_SRGB;
+    assert(classify(&resource, sizeof(resource)) == rejected);
+    resource.version = OSVGPU_UMD_RESOURCE_SHARED_FORMAT_VERSION;
+    assert(classify(&resource, sizeof(resource)) == user_pages);
+    assert(classify(&resource, sizeof(resource) - 1) == rejected);
+    assert(classify(&resource, sizeof(resource) + 1) == rejected);
+    resource.size--;
+    assert(classify(&resource, sizeof(resource)) == rejected);
+    resource.size++;
+    resource.version++;
+    assert(classify(&resource, sizeof(resource)) == rejected);
+    resource.version = OSVGPU_UMD_RESOURCE_SHARED_FORMAT_VERSION;
+    resource.shared_format = OSVGPU_DXGI_FORMAT_BGRA8_SRGB;
+    assert(classify(&resource, sizeof(resource)) == rejected);
+    resource.shared_format = 0;
+    assert(classify(&resource, sizeof(resource)) == rejected);
+    resource.version = OSVGPU_UMD_RESOURCE_VERSION;
     resource.pitch = 64;
     resource.flags = OSVGPU_UMD_RESOURCE_TILED_MIPS | (2u << OSVGPU_UMD_RESOURCE_MIP_SHIFT);
     assert(classify(&resource, sizeof(resource)) == user_pages);

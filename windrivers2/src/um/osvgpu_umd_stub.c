@@ -2159,6 +2159,11 @@ static void APIENTRY osvgpu_create_resource(
     resource->presentable = args->pPrimaryDesc != NULL ||
         (args->BindFlags & D3D10_DDI_BIND_PRESENT) != 0;
     resource->desc.format = osvgpu_rgba8_storage_format(args->Format);
+    if ((args->MiscFlags & D3D10_DDI_RESOURCE_MISC_SHARED) &&
+        resource->format != resource->desc.format) {
+        resource->desc.version = OSVGPU_UMD_RESOURCE_SHARED_FORMAT_VERSION;
+        resource->desc.shared_format = resource->format;
+    }
 
     if (args->ResourceDimension == D3D10DDIRESOURCE_BUFFER) {
         resource->desc.flags = OSVGPU_UMD_RESOURCE_BUFFER;
@@ -2345,7 +2350,7 @@ static void APIENTRY osvgpu_open_resource(
         pitch_origin = OSVGPU_PITCH_OPEN_UMD;
         memcpy(&desc, info->pPrivateDriverData, sizeof(desc));
         if (desc.magic != OSVGPU_UMD_RESOURCE_MAGIC ||
-            desc.version != OSVGPU_UMD_RESOURCE_VERSION || desc.size != sizeof(desc))
+            desc.size != sizeof(desc) || !osvgpu_umd_resource_version_valid(&desc))
             goto invalid;
     } else if (info->PrivateDriverDataSize == sizeof(osvgpu_umd_standard_desc)) {
         osvgpu_umd_standard_desc standard;
@@ -2382,7 +2387,7 @@ static void APIENTRY osvgpu_open_resource(
     resource->runtime_resource = runtime_resource;
     resource->desc = desc;
     resource->pitch_origin = pitch_origin;
-    resource->format = desc.format;
+    resource->format = desc.shared_format ? desc.shared_format : desc.format;
     resource->kernel_resource = args->hKMResource.handle;
     resource->allocation = info->hAllocation;
     resource->usage = D3D10_DDI_USAGE_DEFAULT;

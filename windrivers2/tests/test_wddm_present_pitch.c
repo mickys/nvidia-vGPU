@@ -817,7 +817,7 @@ static void check_shared_primary(osvgpu_wddm_context *context,
     printf("Shared primary width=%lu: producer, open, Present and system-display bounds pass\n", width);
 }
 
-static void check_shared_lifetime(int producer_first)
+static void check_shared_lifetime(int producer_first, ULONG shared_format)
 {
     ULONG message[8] = {0}, send[4] = {0};
     osvgpu_wddm_adapter adapter = {.message_page = message, .send_page = send};
@@ -838,10 +838,11 @@ static void check_shared_lifetime(int producer_first)
     CHECK(producer_view && pinned_view && producer_view != pinned_view);
     CHECK(CloseHandle(section));
     osvgpu_umd_resource_desc desc = {
-        .magic = OSVGPU_UMD_RESOURCE_MAGIC, .version = OSVGPU_UMD_RESOURCE_VERSION,
+        .magic = OSVGPU_UMD_RESOURCE_MAGIC, .version = shared_format ?
+            OSVGPU_UMD_RESOURCE_SHARED_FORMAT_VERSION : OSVGPU_UMD_RESOURCE_VERSION,
         .size = sizeof(desc), .width = 32, .height = 16, .pitch = 128,
         .format = OSVGPU_ESCAPE_FORMAT_B8G8R8A8_UNORM, .allocation_bytes = PAGE_SIZE,
-        .user_address = (ULONG_PTR)producer_view,
+        .user_address = (ULONG_PTR)producer_view, .shared_format = shared_format,
     };
     DXGK_ALLOCATIONINFO info = {.pPrivateDriverData = &desc, .PrivateDriverDataSize = sizeof(desc)};
     DXGKARG_CREATEALLOCATION create = {.NumAllocations = 1, .pAllocationInfo = &info};
@@ -863,6 +864,9 @@ static void check_shared_lifetime(int producer_first)
     DXGKARG_OPENALLOCATION open = {.NumAllocations = 1, .pOpenAllocation = &aliases[0]};
     open.Flags.Create = 1;
     CHECK(osvgpu_wddm_open_allocation(&devices[0], &open) == STATUS_SUCCESS);
+    CHECK(desc.gpu_virtual_address == shared->gpu_virtual_address);
+    CHECK(shared->desc.version == desc.version && shared->desc.shared_format == shared_format);
+    CHECK(desc.shared_format == shared_format);
     open.pOpenAllocation = &aliases[1];
     CHECK(osvgpu_wddm_open_allocation(&devices[1], &open) == STATUS_INVALID_PARAMETER);
     CHECK(!aliases[1].hDeviceSpecificAllocation);
@@ -912,8 +916,8 @@ static void check_shared_lifetime(int producer_first)
     CHECK(allocation_frees == start_allocation_frees + 1 && resource_frees == start_resource_frees + 1);
     CHECK(UnmapViewOfFile(pinned_view));
     pinned_view = NULL;
-    printf("KMD shared lifetime %s first: %s and final pin release pass\n",
-        producer_first ? "producer" : "consumer",
+    printf("KMD shared lifetime descriptor v%lu, %s first: %s and final pin release pass\n",
+        desc.version, producer_first ? "producer" : "consumer",
         producer_first ? "consumer access after producer unmap" : "producer access after consumer close");
 }
 
@@ -1119,8 +1123,9 @@ void mainCRTStartup(void)
     check_primary_rebind(&device, resize_widths, RTL_NUMBER_OF(resize_widths), 192);
     check_primary_rebind(&device, fixed_widths, RTL_NUMBER_OF(fixed_widths), 600);
     const unsigned initial_owned_frees = owned_page_frees;
-    check_shared_lifetime(1);
-    check_shared_lifetime(0);
+    check_shared_lifetime(1, 0);
+    check_shared_lifetime(0, 0);
+    check_shared_lifetime(1, OSVGPU_DXGI_FORMAT_BGRA8_SRGB);
     CHECK(owned_page_frees == initial_owned_frees && owned_mdl_frees == initial_owned_frees);
     ExitProcess(0);
 }
