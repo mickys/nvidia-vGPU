@@ -21,11 +21,18 @@ struct staging_mip_allocation {
     unsigned locks, unlocks, fail_on_lock;
 };
 
-static struct staging_mip_allocation staging_mip_allocations[18];
+static struct staging_mip_allocation staging_mip_allocations[28];
 static unsigned staging_mip_count, staging_mip_frees, staging_mip_renders;
 static unsigned staging_mip_nonblocking_exclusive_locks, staging_mip_unlock_calls;
 static BOOL staging_mip_reject_render;
 static unsigned primary_renders, primary_waits;
+
+/* Scoped expectations for copies, so maps and unrelated callbacks use the
+ * normal fixture. UnlockCb receives the acquired handles in one batch. */
+static struct {
+    D3DKMT_HANDLE source, destination;
+    unsigned acquired, batches;
+} staging_copy_trace;
 
 static struct staging_mip_allocation *staging_mip_allocation(D3DKMT_HANDLE handle)
 {
@@ -164,6 +171,19 @@ static HRESULT APIENTRY lock_staging_mip(HANDLE handle, D3DDDICB_LOCK *args)
     assert(handle == (HANDLE)2 && args->Flags.LockEntire);
     struct staging_mip_allocation *allocation = staging_mip_allocation(args->hAllocation);
     assert(!allocation->locked);
+    if (staging_copy_trace.source) {
+        D3DDDICB_LOCKFLAGS expected = {.LockEntire = TRUE};
+        assert(staging_copy_trace.acquired < (staging_copy_trace.destination ? 2u : 1u));
+        if (staging_copy_trace.acquired) {
+            assert(args->hAllocation == staging_copy_trace.destination);
+            expected.WriteOnly = TRUE;
+        } else {
+            assert(args->hAllocation == staging_copy_trace.source);
+            expected.ReadOnly = staging_copy_trace.destination != 0;
+        }
+        assert(args->Flags.Value == expected.Value && !args->NumPages && !args->pPages);
+        ++staging_copy_trace.acquired;
+    }
     ++allocation->locks;
     allocation->read_only = args->Flags.ReadOnly;
     allocation->write_only = args->Flags.WriteOnly;
@@ -198,6 +218,15 @@ static HRESULT APIENTRY lock_staging_mip(HANDLE handle, D3DDDICB_LOCK *args)
 static HRESULT APIENTRY unlock_staging_mip(HANDLE handle, const D3DDDICB_UNLOCK *args)
 {
     assert(handle == (HANDLE)2 && args->NumAllocations >= 1 && args->NumAllocations <= 2);
+    if (staging_copy_trace.source) {
+        assert(args->NumAllocations == (staging_copy_trace.destination ? 2u : 1u));
+        assert(args->NumAllocations == staging_copy_trace.acquired);
+        assert(args->phAllocations[0] == staging_copy_trace.source);
+        if (staging_copy_trace.destination)
+            assert(args->phAllocations[1] == staging_copy_trace.destination);
+        staging_copy_trace.acquired = 0;
+        ++staging_copy_trace.batches;
+    }
     ++staging_mip_unlock_calls;
     for (unsigned i = 0; i < args->NumAllocations; ++i) {
         struct staging_mip_allocation *allocation = staging_mip_allocation(args->phAllocations[i]);
@@ -801,6 +830,163 @@ static void test_staging_format_families(D3D10DDI_HDEVICE device,
     assert(staging_mip_frees == staging_mip_count);
 }
 
+static BYTE boundary_pixel(UINT mip, UINT y, UINT byte)
+{
+    return (BYTE)(37 * mip + 47 * y + 13 * byte + byte / 4);
+}
+
+static void test_linear_copy_boundaries(D3D10DDI_HDEVICE device,
+    const D3D10DDI_DEVICEFUNCS *funcs, const struct staging_busy_runtime *core)
+{
+    static const struct {
+        UINT count;
+        D3D10DDI_MIPINFO levels[3];
+        UINT pitches[3], offsets[3];
+    } cases[] = {
+        {1, {{.TexelWidth = 1, .TexelHeight = 1, .TexelDepth = 1}}, {256}, {0}},
+        {2, {{.TexelWidth = 1, .TexelHeight = 3, .TexelDepth = 1},
+             {.TexelWidth = 1, .TexelHeight = 1, .TexelDepth = 1}}, {256, 256}, {0, 768}},
+        {3, {{.TexelWidth = 65, .TexelHeight = 5, .TexelDepth = 1},
+             {.TexelWidth = 32, .TexelHeight = 2, .TexelDepth = 1},
+             {.TexelWidth = 16, .TexelHeight = 1, .TexelDepth = 1}},
+             {512, 256, 256}, {0, 2560, 3072}},
+    };
+    const unsigned errors = core->errors;
+    for (UINT c = 0; c < ARRAYSIZE(cases); ++c) {
+        const UINT count = cases[c].count;
+        const D3D10DDI_MIPINFO *levels = cases[c].levels;
+        D3D10DDIARG_CREATERESOURCE create = {
+            .pMipInfoList = levels, .ResourceDimension = D3D10DDIRESOURCE_TEXTURE2D,
+            .Usage = D3D10_DDI_USAGE_STAGING, .Format = DXGI_FORMAT_R8G8B8A8_UNORM,
+            .MipLevels = count, .ArraySize = 1, .SampleDesc = {1, 0},
+        };
+        osvgpu_umd_resource resources[2];
+        const D3D10DDI_HRESOURCE src = {&resources[0]}, dst = {&resources[1]};
+        const D3DKMT_HANDLE source = staging_mip_count + 1, destination = source + 1;
+        create.MapFlags = D3D10_DDI_CPU_ACCESS_WRITE;
+        funcs->pfnCreateResource(device, &create, src, (D3D10DDI_HRTRESOURCE){(HANDLE)61});
+        create.MapFlags = D3D10_DDI_CPU_ACCESS_READ;
+        funcs->pfnCreateResource(device, &create, dst, (D3D10DDI_HRTRESOURCE){(HANDLE)62});
+        struct staging_mip_allocation *from = staging_mip_allocation(source);
+        struct staging_mip_allocation *to = staging_mip_allocation(destination);
+        BYTE original[4096], expected[4096];
+        assert(from->data != to->data && from->desc.allocation_bytes == sizeof(original) &&
+            to->desc.allocation_bytes == sizeof(expected));
+        memset(original, 0x38, sizeof(original));
+        memset(expected, 0xb6, sizeof(expected));
+        for (UINT mip = 0; mip < count; ++mip)
+            for (UINT y = 0; y < levels[mip].TexelHeight; ++y)
+                for (UINT byte = 0; byte < levels[mip].TexelWidth * 4; ++byte) {
+                    UINT index = cases[c].offsets[mip] + y * cases[c].pitches[mip] + byte;
+                    original[index] = expected[index] = boundary_pixel(mip, y, byte);
+                }
+        memcpy(from->data, original, sizeof(original));
+        staging_copy_trace.source = source;
+        staging_copy_trace.destination = destination;
+        staging_copy_trace.batches = 0;
+        memset(to->data, 0xb6, sizeof(expected));
+        funcs->pfnResourceCopy(device, dst, src);
+        assert(staging_copy_trace.batches == 1 && !staging_copy_trace.acquired);
+        assert(!memcmp(to->data, expected, sizeof(expected)));
+
+        staging_copy_trace.batches = 0;
+        memset(to->data, 0xb6, sizeof(expected));
+        for (UINT mip = 0; mip < count; ++mip)
+            funcs->pfnResourceCopyRegion(device, dst, mip, 0, 0, 0, src, mip, NULL);
+        assert(staging_copy_trace.batches == count && !staging_copy_trace.acquired);
+        assert(!memcmp(to->data, expected, sizeof(expected)));
+        assert(!memcmp(from->data, original, sizeof(original)));
+        printf("G02 linear copy %ux%u mips=%u whole=1 region=%u full backing PASS\n",
+            levels[0].TexelWidth, levels[0].TexelHeight, count, count);
+
+        if (count == 3) {
+            /* Different subresources of the same allocation are legal.
+             * Translate a 17x2 box between the 512- and 256-byte rows. */
+            const D3D10_DDI_BOX box = {45, 2, 0, 62, 4, 1};
+            for (UINT y = 0; y < 2; ++y)
+                for (UINT byte = 0; byte < 17 * 4; ++byte)
+                    original[2560 + y * 256 + 9 * 4 + byte] =
+                        boundary_pixel(0, y + 2, 45 * 4 + byte);
+            staging_copy_trace.destination = 0;
+            staging_copy_trace.batches = 0;
+            funcs->pfnResourceCopyRegion(device, src, 1, 9, 0, 0, src, 0, &box);
+            assert(staging_copy_trace.batches == 1 && !staging_copy_trace.acquired);
+            assert(!memcmp(from->data, original, sizeof(original)));
+            puts("G02 same allocation disjoint mips 512->256 full backing PASS");
+        }
+        staging_copy_trace.source = 0;
+        funcs->pfnDestroyResource(device, dst);
+        funcs->pfnDestroyResource(device, src);
+    }
+    assert(core->errors == errors && staging_mip_frees == staging_mip_count);
+}
+
+static void test_linear_copy_import(D3D10DDI_HDEVICE device,
+    const D3D10DDI_DEVICEFUNCS *funcs, const struct staging_busy_runtime *core)
+{
+    const unsigned errors = core->errors;
+    const D3D10DDI_MIPINFO level = {.TexelWidth = 3, .TexelHeight = 5, .TexelDepth = 1};
+    D3D10DDIARG_CREATERESOURCE create = {
+        .pMipInfoList = &level, .ResourceDimension = D3D10DDIRESOURCE_TEXTURE2D,
+        .Usage = D3D10_DDI_USAGE_DEFAULT, .BindFlags = D3D10_DDI_BIND_RENDER_TARGET,
+        .MiscFlags = D3D10_DDI_RESOURCE_MISC_SHARED, .Format = DXGI_FORMAT_B8G8R8A8_UNORM,
+        .MipLevels = 1, .ArraySize = 1, .SampleDesc = {1, 0},
+    };
+    osvgpu_umd_resource resources[3];
+    const D3D10DDI_HRESOURCE original = {&resources[0]}, alias = {&resources[1]},
+        staging = {&resources[2]};
+    const D3DKMT_HANDLE producer = staging_mip_count + 1, opened = producer + 1,
+        readback = opened + 1;
+    funcs->pfnCreateResource(device, &create, original, (D3D10DDI_HRTRESOURCE){(HANDLE)61});
+    struct staging_mip_allocation *backing = staging_mip_allocation(producer);
+    assert(backing->desc.pitch == 256 && backing->desc.allocation_bytes == 4096);
+    /* Model a runtime alias with its own handle and the creator's backing. */
+    const D3D10DDI_HRTRESOURCE alias_runtime = {(HANDLE)62};
+    assert(staging_mip_count < ARRAYSIZE(staging_mip_allocations));
+    staging_mip_allocations[staging_mip_count++] = (struct staging_mip_allocation){
+        .resource = alias_runtime.handle, .desc = backing->desc, .data = backing->data,
+    };
+    D3DDDI_OPENALLOCATIONINFO info = {
+        .hAllocation = opened, .pPrivateDriverData = &backing->desc,
+        .PrivateDriverDataSize = sizeof(backing->desc),
+    };
+    const D3D10DDIARG_OPENRESOURCE open = {
+        .NumAllocations = 1, .pOpenAllocationInfo = &info, .hKMResource = {72},
+    };
+    funcs->pfnOpenResource(device, &open, alias, alias_runtime);
+    assert(resources[1].allocation == opened && !resources[1].staging_mip_count &&
+        resources[1].usage == D3D10_DDI_USAGE_DEFAULT && !resources[1].pixels);
+
+    create.Usage = D3D10_DDI_USAGE_STAGING;
+    create.BindFlags = create.MiscFlags = 0;
+    create.MapFlags = D3D10_DDI_CPU_ACCESS_READ;
+    funcs->pfnCreateResource(device, &create, staging, (D3D10DDI_HRTRESOURCE){(HANDLE)63});
+    struct staging_mip_allocation *dst = staging_mip_allocation(readback);
+    BYTE expected[4096];
+    assert(dst->desc.allocation_bytes == sizeof(expected) && dst->data != backing->data);
+    memset(backing->data, 0x4b, sizeof(expected));
+    memset(expected, 0xe4, sizeof(expected));
+    for (UINT y = 0; y < 5; ++y)
+        for (UINT byte = 0; byte < 12; ++byte)
+            backing->data[y * 256 + byte] = expected[y * 256 + byte] = boundary_pixel(0, y, byte);
+    const D3D10DDI_HRESOURCE sources[] = {original, alias};
+    for (UINT i = 0; i < ARRAYSIZE(sources); ++i) {
+        memset(dst->data, 0xe4, sizeof(expected));
+        staging_copy_trace.source = producer + i;
+        staging_copy_trace.destination = readback;
+        staging_copy_trace.batches = 0;
+        funcs->pfnResourceCopy(device, staging, sources[i]);
+        assert(staging_copy_trace.batches == 1 && !staging_copy_trace.acquired);
+        assert(!memcmp(dst->data, expected, sizeof(expected)));
+    }
+    staging_copy_trace.source = 0;
+    funcs->pfnDestroyResource(device, staging);
+    funcs->pfnDestroyResource(device, alias);
+    funcs->pfnDestroyResource(device, original);
+    assert(core->errors == errors && staging_mip_frees == staging_mip_count);
+    puts("G02 creator and imported single-mip alias to independent staging full backing PASS");
+}
+
 static void test_staging_subresources(D3D10DDI_HDEVICE device,
     const D3D10DDI_DEVICEFUNCS *funcs, const struct staging_busy_runtime *core)
 {
@@ -985,5 +1171,7 @@ static void test_staging_subresources(D3D10DDI_HDEVICE device,
     assert(staging_mip_renders == 3 && staging_mip_nonblocking_exclusive_locks == 7);
     test_mandatory_primary_bgra(device, funcs, core);
     test_staging_format_families(device, funcs, core);
+    test_linear_copy_boundaries(device, funcs, core);
+    test_linear_copy_import(device, funcs, core);
     puts("Staging subresources: linear layout, copies, maps, busy isolation and teardown passed");
 }
