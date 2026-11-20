@@ -99,13 +99,16 @@ OSVGPU_COMPILER_API int osvgpu_compiler_compile(const struct osvgpu_compile_requ
     uint32_t stage, count;
     if (!in || !out || in->size != sizeof(*in) || in->abi != OSVGPU_COMPILER_ABI ||
         out->size != sizeof(*out) || out->abi != OSVGPU_COMPILER_ABI ||
-        out->code != NULL || (in->flags & ~(OSVGPU_COMPILE_BOUND_CBUFS|OSVGPU_COMPILE_BOUND_TEXTURES|OSVGPU_COMPILE_ZERO_BASED_VERTEX_ID|OSVGPU_COMPILE_BUFFER_LOADS)) || in->sm != 89 || in->stage > 1 ||
+        out->code != NULL || (in->flags & ~(OSVGPU_COMPILE_BOUND_CBUFS|OSVGPU_COMPILE_BOUND_TEXTURES|OSVGPU_COMPILE_ZERO_BASED_VERTEX_ID|OSVGPU_COMPILE_BUFFER_LOADS)) || in->sm != 89 ||
         in->input_count > 128 || in->output_count > 128 ||
         (in->input_count && !in->inputs) || (in->output_count && !in->outputs) ||
         osvgpu_shader_validate(in->code, in->dwords, &stage, &count) ||
         count != in->dwords || stage != in->stage)
         return fail(error, error_bytes, OSVGPU_COMPILE_INVALID, "Invalid compiler request or output ownership");
     memset(out, 0, sizeof(*out)); out->size = sizeof(*out); out->abi = OSVGPU_COMPILER_ABI;
+    if (stage == OSVGPU_SHADER_GEOMETRY)
+        return fail(error, error_bytes, OSVGPU_COMPILE_UNSUPPORTED,
+            "Geometry shaders are unsupported by the native pipeline");
     struct vkd3d_shader_code input_sig = {0}, output_sig = {0}, dxbc = {0}, spirv = {0};
     struct nak_compiler *nak = NULL;
     nir_shader *nir = NULL;
