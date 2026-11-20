@@ -2994,6 +2994,8 @@ static NTSTATUS APIENTRY osvgpu_wddm_query_adapter_info(
             info->features |= OSVGPU_UMD_FEATURE_RG32_ARRAY_STORAGE;
         if (OSVGPU_BC1_PITCH_ANISO_BUILD)
             info->features |= OSVGPU_UMD_FEATURE_BC1_PITCH_ANISO;
+        if (OSVGPU_RG32_HORIZONTAL_BLUR_BUILD)
+            info->features |= OSVGPU_UMD_FEATURE_RG32_HORIZONTAL_BLUR;
         if (OSVGPU_BC1_MIP_SAMPLE_BUILD)
             info->features |= OSVGPU_UMD_FEATURE_TILED_BC1_SRGB;
         if (OSVGPU_INTERNAL_BC1_SRGB_SAMPLE)
@@ -6649,10 +6651,20 @@ static NTSTATUS osvgpu_wddm_render_textured_private(HANDLE context_handle, INOUT
             !allocation->backing_mdl)
             return STATUS_INVALID_PARAMETER;
         if ((allocation->desc.flags & OSVGPU_UMD_RESOURCE_TILED_ARRAY) &&
-            (allocation->desc.format == OSVGPU_DXGI_FORMAT_RGBA16_FLOAT ||
-             (allocation->desc.format == OSVGPU_DXGI_FORMAT_RG32_FLOAT &&
-              (!slice || i != draw->target))))
+            allocation->desc.format == OSVGPU_DXGI_FORMAT_RGBA16_FLOAT)
             return STATUS_NOT_SUPPORTED;
+        if ((allocation->desc.flags & OSVGPU_UMD_RESOURCE_TILED_ARRAY) &&
+            allocation->desc.format == OSVGPU_DXGI_FORMAT_RG32_FLOAT &&
+            (!slice || i != draw->target)) {
+            const UINT slot = OSVGPU_RG32_HORIZONTAL_BLUR_SLOT;
+            if (!OSVGPU_RG32_HORIZONTAL_BLUR_BUILD || indexed || mrt || batched ||
+                draw->topology != 5 || draw->count != 4 || draw->first ||
+                draw->instances != 1 || draw->first_instance ||
+                i == draw->target || args->pAllocationList[i].WriteOperation ||
+                i >= draw_allocations || !osvgpu_rg32_horizontal_blur_bindings(textures) ||
+                textures->allocations[1][slot] != i)
+                return STATUS_NOT_SUPPORTED;
+        }
         if ((allocation->desc.flags & OSVGPU_UMD_RESOURCE_TILED_ARRAY) &&
             (allocation->desc.version != OSVGPU_UMD_RESOURCE_TILED_ARRAY_VERSION ||
              MmGetMdlByteCount(allocation->backing_mdl) != allocation->desc.allocation_bytes))

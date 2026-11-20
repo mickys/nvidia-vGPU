@@ -6,6 +6,17 @@ static UINT osvgpu_draw_reference(osvgpu_umd_resource **resources,UINT *count,
     if(*count==OSVGPU_DRAW_MAX_ALLOCATIONS)return OSVGPU_DRAW_UNBOUND;
     resources[*count]=resource;return (*count)++;
 }
+static BOOL osvgpu_rg32_horizontal_blur_sampler(const D3D10_DDI_SAMPLER_DESC *d)
+{
+    return d->Filter == D3D10_DDI_FILTER_MIN_MAG_MIP_POINT &&
+        d->AddressU == D3D10_DDI_TEXTURE_ADDRESS_CLAMP &&
+        d->AddressV == D3D10_DDI_TEXTURE_ADDRESS_CLAMP &&
+        d->AddressW == D3D10_DDI_TEXTURE_ADDRESS_BORDER &&
+        d->ComparisonFunc == D3D10_DDI_COMPARISON_NEVER &&
+        !d->MipLODBias && !d->MinLOD && !d->MaxLOD &&
+        !d->BorderColor[0] && !d->BorderColor[1] && !d->BorderColor[2] && !d->BorderColor[3];
+}
+
 static HRESULT osvgpu_draw_textures(osvgpu_umd_device *device,
     struct osvgpu_draw_textures *textures,osvgpu_umd_resource **resources,
     UINT *references,osvgpu_umd_resource *target,UINT target_mip,BOOL *active)
@@ -18,7 +29,7 @@ static HRESULT osvgpu_draw_textures(osvgpu_umd_device *device,
         memcpy(textures->srv_mask[stage],p->srv_mask,sizeof(p->srv_mask));
         textures->sampler_mask[stage]=p->sampler_mask;
         if(p->sampler_mask&~0xffffu)return DXGI_ERROR_UNSUPPORTED;
-        BOOL array_sample = FALSE, bc1_aniso = FALSE;
+        BOOL array_sample = FALSE, bc1_aniso = FALSE, rg32_blur = FALSE;
         UINT views = 0, pitch_rgba8_views = 0, mip_rgba8_views = 0;
         for(UINT slot=0;slot<128;slot++){
             if(!(p->srv_mask[slot/32]&(1u<<(slot%32))))continue;
@@ -49,8 +60,19 @@ static HRESULT osvgpu_draw_textures(osvgpu_umd_device *device,
                 return DXGI_ERROR_UNSUPPORTED;
             if (array) {
                 struct osvgpu_mip_layout layout;
+                const BOOL rg32 = v->format == DXGI_FORMAT_R32G32_FLOAT;
                 if (stage != 1 || !p->sampler_mask || !osvgpu_array_sample_capable(device) ||
-                    v->format != DXGI_FORMAT_R8G8B8A8_UNORM ||
+                    (!rg32 && v->format != DXGI_FORMAT_R8G8B8A8_UNORM) ||
+                    (rg32 && (!(device->adapter->adapter_info.features &
+                               OSVGPU_UMD_FEATURE_RG32_HORIZONTAL_BLUR) ||
+                        !osvgpu_scene_shadow_resource(r->desc.format, r->desc.width,
+                            r->desc.height, r->desc.flags) ||
+                        device->render_target_count != 1 ||
+                        !osvgpu_rg32_horizontal_blur_target(target->desc.format, target->desc.width,
+                            target->desc.height, target->desc.flags) ||
+                        slot != OSVGPU_RG32_HORIZONTAL_BLUR_SLOT ||
+                        p->sampler_mask != OSVGPU_RG32_HORIZONTAL_BLUR_MASK ||
+                        v->first_mip || v->mip_count != 1 || v->layer_count != 1)) ||
                     osvgpu_array_layout_from_resource(&r->desc, &layout) ||
                     v->first_mip >= layout.count || !v->mip_count ||
                     v->mip_count > layout.count - v->first_mip)
@@ -69,7 +91,12 @@ static HRESULT osvgpu_draw_textures(osvgpu_umd_device *device,
                     return DXGI_ERROR_UNSUPPORTED;
                 textures->views[stage][slot] = osvgpu_array_view(
                     v->first_layer, v->layer_count, v->first_mip, v->mip_count);
-                array_sample = TRUE;
+                if (rg32) {
+                    textures->views[stage][slot].format = OSVGPU_TEXTURE_RG32_HORIZONTAL_BLUR_VIEW;
+                    rg32_blur = TRUE;
+                } else {
+                    array_sample = TRUE;
+                }
             }
             if(r->allocation == target->allocation) {
                 /* Only multi-level targets render into a separate backing.
@@ -116,6 +143,16 @@ static HRESULT osvgpu_draw_textures(osvgpu_umd_device *device,
             if(!(p->sampler_mask&(1u<<slot)))continue;
             *active=TRUE;
             osvgpu_umd_sampler *sampler=device->samplers[stage][slot];
+            if (rg32_blur) {
+                if (!sampler || sampler->device != device ||
+                    !osvgpu_rg32_horizontal_blur_sampler(&sampler->desc))
+                    return DXGI_ERROR_UNSUPPORTED;
+                textures->samplers[stage][slot] = (struct osvgpu_texture_sampler){
+                    .address_u = 3, .address_v = 3, .address_w = 4,
+                    .mip_filter = OSVGPU_SAMPLER_RG32_HORIZONTAL_BLUR,
+                };
+                continue;
+            }
             if (!sampler || sampler->device != device || !sampler->packet_supported)
                 return DXGI_ERROR_UNSUPPORTED;
             struct osvgpu_texture_sampler packet = sampler->packet;
@@ -153,6 +190,8 @@ static HRESULT osvgpu_draw_textures(osvgpu_umd_device *device,
                 return DXGI_ERROR_UNSUPPORTED;
             textures->samplers[stage][slot] = packet;
         }
+        if (rg32_blur && !osvgpu_rg32_horizontal_blur_bindings(textures))
+            return DXGI_ERROR_UNSUPPORTED;
         if (scene_sampler && !osvgpu_scene_sampler_bindings(textures))
             return DXGI_ERROR_UNSUPPORTED;
     }
@@ -528,6 +567,12 @@ static HRESULT osvgpu_build_draw_internal(osvgpu_umd_device *device,UINT count,U
          !indexed || mrt || gs || msaa || device->depth_view || mip_backing || target_slice ||
          instances != 1 || first_instance || !osvgpu_bc3_srgb_material_bindings(&textured.textures)))
         return DXGI_ERROR_UNSUPPORTED;
+    if (textured.textures.views[1][OSVGPU_RG32_HORIZONTAL_BLUR_SLOT].format ==
+            OSVGPU_TEXTURE_RG32_HORIZONTAL_BLUR_VIEW &&
+        (indexed || mrt || gs || depth_only || count != 4 || first ||
+         instances != 1 || first_instance ||
+         device->topology != D3D10_DDI_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP))
+        return OSVGPU_DRAW_REJECTION();
     if (target_slice && textured_active) return OSVGPU_DRAW_REJECTION();
     struct osvgpu_wddm_indexed_mrt_draw indexed_mrt_packet={0};
     struct osvgpu_wddm_mrt_draw *mrt_packet=&indexed_mrt_packet.mrt;

@@ -250,6 +250,9 @@ static inline int osvgpu_buffer_texture_header(const struct osvgpu_draw_allocati
 /* Exact non-comparison stock shadow sampler. This mode implies transparent
  * black, compare NEVER, and no compare enable. Legacy validators reject it. */
 #define OSVGPU_SAMPLER_SCENE_SHADOW (OSVGPU_SAMPLER_ANISO_LAST + 1u)
+#define OSVGPU_SAMPLER_RG32_HORIZONTAL_BLUR (OSVGPU_SAMPLER_ANISO_LAST + 2u)
+#define OSVGPU_RG32_HORIZONTAL_BLUR_SLOT 5u
+#define OSVGPU_RG32_HORIZONTAL_BLUR_MASK (1u << OSVGPU_RG32_HORIZONTAL_BLUR_SLOT)
 
 static inline int osvgpu_aniso_rgba8_view(uint32_t resource_format, uint32_t view_format)
 {
@@ -274,6 +277,17 @@ static inline int osvgpu_sampler_header(const struct osvgpu_texture_sampler *s,
          * disabled (function NEVER). Linear mag/mip and anisotropic min. */
         words[0] = 2u | (2u << 3) | (3u << 6) | (1u << 13) | (7u << 20);
         words[1] = 2u | (3u << 4) | (3u << 6);
+        memcpy(output, words, sizeof(words));
+        return 0;
+    }
+    if (s && output && s->mip_filter == OSVGPU_SAMPLER_RG32_HORIZONTAL_BLUR) {
+        if (s->min_linear || s->mag_linear || s->address_u != 3 ||
+            s->address_v != 3 || s->address_w != 4 ||
+            s->min_lod || s->max_lod || s->lod_bias)
+            return -1;
+        /* Point min/mag/mip, edge/edge/zero border, LOD fixed at zero. */
+        words[0] = 2u | (2u << 3) | (3u << 6) | (1u << 13);
+        words[1] = 1u | (1u << 4) | (2u << 6);
         memcpy(output, words, sizeof(words));
         return 0;
     }
@@ -307,6 +321,7 @@ struct osvgpu_buffer_view { uint32_t format, first, count; };
 /* Negotiated by ARRAY_SAMPLE. Legacy kernels reject this format tag.
  * For the tag, first/count pack mip in bits 0..15 and layer in bits 16..31. */
 #define OSVGPU_TEXTURE_ARRAY_VIEW UINT32_C(0x80000000)
+#define OSVGPU_TEXTURE_RG32_HORIZONTAL_BLUR_VIEW UINT32_C(0x80000001)
 static inline struct osvgpu_buffer_view osvgpu_array_view(
     uint32_t first_layer, uint32_t layers, uint32_t first_mip, uint32_t mips)
 {
@@ -433,6 +448,25 @@ static inline int osvgpu_scene_shadow_resource(uint32_t format, uint32_t width,
             (1u << OSVGPU_UMD_RESOURCE_MIP_SHIFT) | (3u << OSVGPU_UMD_RESOURCE_LAYER_SHIFT));
 }
 
+static inline int osvgpu_rg32_horizontal_blur_target(uint32_t format,
+    uint32_t width, uint32_t height, uint32_t flags)
+{
+    return format == OSVGPU_DXGI_FORMAT_RG32_FLOAT && width == 1024 && height == 1024 &&
+        flags == (OSVGPU_UMD_RESOURCE_TILED_MIPS | (1u << OSVGPU_UMD_RESOURCE_MIP_SHIFT));
+}
+
+static inline int osvgpu_rg32_horizontal_blur_bindings(const struct osvgpu_draw_textures *t)
+{
+    const unsigned slot = OSVGPU_RG32_HORIZONTAL_BLUR_SLOT;
+    return !t->srv_mask[0][0] && !t->srv_mask[0][1] && !t->srv_mask[0][2] &&
+        !t->srv_mask[0][3] && !t->sampler_mask[0] &&
+        t->srv_mask[1][0] == OSVGPU_RG32_HORIZONTAL_BLUR_MASK &&
+        !t->srv_mask[1][1] && !t->srv_mask[1][2] && !t->srv_mask[1][3] &&
+        t->sampler_mask[1] == OSVGPU_RG32_HORIZONTAL_BLUR_MASK &&
+        t->views[1][slot].format == OSVGPU_TEXTURE_RG32_HORIZONTAL_BLUR_VIEW &&
+        t->samplers[1][slot].mip_filter == OSVGPU_SAMPLER_RG32_HORIZONTAL_BLUR;
+}
+
 #define OSVGPU_WDDM_COMMAND_TEXTURED_DRAW 9u
 /* Opcodes4/5 and6/7 predate explicit blend state; use9/10 for these layouts. */
 /* Distinct opcode keeps existing draw packets unambiguous. Base header.size
@@ -487,6 +521,10 @@ static inline int osvgpu_resource_view_header(const struct osvgpu_draw_allocatio
     if (!a || !v) return -1;
     if (v->format == OSVGPU_TEXTURE_ARRAY_VIEW)
         return osvgpu_array_texture_header(a,v,output);
+    if (v->format == OSVGPU_TEXTURE_RG32_HORIZONTAL_BLUR_VIEW)
+        return osvgpu_scene_shadow_resource(a->format, a->width, a->height, a->flags) &&
+            !(v->first & 0xffffu) && v->count == 0x10001u ?
+            osvgpu_array_texture_header(a, v, output) : -1;
     if (a->flags == OSVGPU_UMD_RESOURCE_BUFFER)
         return osvgpu_buffer_texture_header(a,v->format,v->first,v->count,output);
     if (v->format == OSVGPU_DXGI_FORMAT_BC1_UNORM_SRGB) {
@@ -577,6 +615,15 @@ static inline int osvgpu_textures_validate_targets(const struct osvgpu_draw_text
             if (v->format == OSVGPU_DXGI_FORMAT_BC3_UNORM_SRGB &&
                 (stage != 1 || slot != 0 || !osvgpu_bc3_srgb_material_bindings(t)))
                 return -1;
+            if (v->format == OSVGPU_TEXTURE_RG32_HORIZONTAL_BLUR_VIEW) {
+                if (stage != 1 || slot != OSVGPU_RG32_HORIZONTAL_BLUR_SLOT ||
+                    target_count != 1 || !osvgpu_rg32_horizontal_blur_bindings(t))
+                    return -1;
+                const struct osvgpu_draw_allocation *target = &allocations[targets[0]];
+                if (!osvgpu_rg32_horizontal_blur_target(target->format, target->width,
+                        target->height, target->flags))
+                    return -1;
+            }
             ++views;
             if (osvgpu_aniso_rgba8_view(allocations[index].format, v->format)) {
                 if (!allocations[index].flags)
@@ -597,6 +644,12 @@ static inline int osvgpu_textures_validate_targets(const struct osvgpu_draw_text
             if (!(t->sampler_mask[stage] & (1u << slot))) continue;
             const struct osvgpu_texture_sampler *s = &t->samplers[stage][slot];
             if (osvgpu_sampler_header(s, header)) return -1;
+            if (s->mip_filter == OSVGPU_SAMPLER_RG32_HORIZONTAL_BLUR) {
+                if (stage != 1 || slot != OSVGPU_RG32_HORIZONTAL_BLUR_SLOT ||
+                    !osvgpu_rg32_horizontal_blur_bindings(t))
+                    return -1;
+                continue;
+            }
             if (s->mip_filter == OSVGPU_SAMPLER_SCENE_SHADOW) {
                 if (stage != 1 || slot != 5 || !osvgpu_scene_sampler_bindings(t)) return -1;
                 const struct osvgpu_draw_allocation *shadow = &allocations[t->allocations[1][5]];
