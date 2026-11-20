@@ -107,7 +107,8 @@ Vec3 transform_normal(const Matrix &matrix, Vec3 n)
             (a.z*n.x + b.z*n.y + c.z*n.z)/det};
 }
 
-void transform(const Matrix &matrix, const GLfloat *input, GLfloat *output)
+template<typename Scalar>
+void transform(const Matrix &matrix, const Scalar *input, Scalar *output)
 {
     for (UINT row = 0; row < 4; ++row) {
         output[row] = 0;
@@ -216,13 +217,26 @@ bool owns_monitor(IDXGIAdapter1 *adapter, HMONITOR monitor)
     return false;
 }
 
-enum class ListOp { begin, end, vertex, raster_position, translate, normal, color, material, shade, call, enable, disable, blend_func,
+enum class ListOp { begin, end, vertex, raster_position, bitmap, translate, normal, color, material, shade, call, enable, disable, blend_func,
                     tex_coord, bind_texture, tex_env, texture_upload, array_draw, fog, hint,
                     fog_coord, push_attrib, pop_attrib, color_material, light_model, clip_plane, tex_gen_mode };
 
 struct PixelStoreState {
     GLint alignment = 4, row_length = 0, skip_rows = 0, skip_pixels = 0;
     GLint swap_bytes = GL_FALSE, lsb_first = GL_FALSE;
+};
+
+struct BitmapView {
+    const GLubyte *bits;
+    uint64_t pitch, skip_rows, skip_bits;
+    bool lsb_first;
+
+    bool pixel(uint64_t x, uint64_t y) const
+    {
+        const uint64_t bit = skip_bits + x;
+        const unsigned shift = bit % 8;
+        return bits[(y + skip_rows) * pitch + bit / 8] & (1u << (lsb_first ? shift : 7 - shift));
+    }
 };
 
 struct TextureUpload {
@@ -360,6 +374,9 @@ constexpr GLenum saved_enables[] = {GL_TEXTURE_2D, GL_DEPTH_TEST, GL_FRAMEBUFFER
 
 struct RasterPosition {
     GLfloat window[4] = {0, 0, 0, 1};
+    GLfloat color[4] = {1, 1, 1, 1};
+    GLfloat uv[2] = {};
+    GLfloat fog_coord = 0;
     bool valid = true;
 };
 
@@ -407,6 +424,7 @@ struct ListCommand {
     std::unique_ptr<ArrayVertex[]> array_vertices = {};
     unsigned array_attributes = 0;
     GLdouble plane[4] = {};
+    std::unique_ptr<GLubyte[]> bitmap = {};
 };
 
 struct DisplayList {
@@ -1821,6 +1839,8 @@ void APIENTRY mult_matrix(const Scalar *values)
     }
 }
 
+void generate_texture_coordinates(const GLfloat *position, GLfloat *uv);
+
 // Record object coordinates so a display list uses the caller's transforms.
 void APIENTRY raster_pos2i(GLint x, GLint y)
 {
@@ -1833,11 +1853,13 @@ void APIENTRY raster_pos2i(GLint x, GLint y)
     if (record_list_command(std::move(command)))
         return;
 
-    GLfloat eye[4], clip[4];
-    transform(current->modelview.top, input, eye);
+    // Keep intermediate precision near pixel boundaries used by glBitmap.
+    const GLdouble position[] = {GLdouble(x), GLdouble(y), 0, 1};
+    GLdouble eye[4], clip[4];
+    transform(current->modelview.top, position, eye);
     transform(current->projection.top, eye, clip);
     auto &raster = current->raster_position;
-    const GLfloat w = clip[3];
+    const GLdouble w = clip[3];
     raster.valid = w > 0 &&
         std::abs(clip[0]) <= w && std::abs(clip[1]) <= w && std::abs(clip[2]) <= w;
     if (raster.valid && current->clip_plane_enabled) {
@@ -1855,6 +1877,14 @@ void APIENTRY raster_pos2i(GLint x, GLint y)
     raster.window[1] = current->viewport_y + (clip[1] / w + 1) * height / 2;
     raster.window[2] = (clip[2] / w + 1) / 2;
     raster.window[3] = w;
+    if (current->lighting)
+        shade_vertex(input, GL_FRONT, raster.color);
+    else
+        for (unsigned i = 0; i < 4; ++i)
+            raster.color[i] = clamp_color(current->vertex_color[i]);
+    memcpy(raster.uv, current->uv, sizeof(raster.uv));
+    generate_texture_coordinates(input, raster.uv);
+    raster.fog_coord = current->fog.source == GL_FOG_COORDINATE_EXT ? current->fog_coord : eye[2];
 }
 
 void APIENTRY ortho(GLdouble left, GLdouble right, GLdouble bottom, GLdouble top,
@@ -2662,7 +2692,7 @@ void emit_vertex(GLfloat x, GLfloat y, GLfloat z, GLfloat w)
     }
 }
 
-bool submit_vertex_batch();
+bool submit_vertex_batch(bool bitmap = false);
 
 bool continue_primitive()
 {
@@ -2795,13 +2825,13 @@ Vertex intersect_plane(const Vertex &a, const Vertex &b, GLdouble da, GLdouble d
     return result;
 }
 
-bool submit_vertex_batch()
+bool submit_vertex_batch(bool bitmap)
 {
     const UINT vertices = current->vertex_count;
-    const GLenum primitive = current->primitive == GL_LINE_LOOP ?
+    const GLenum primitive = bitmap ? GL_POINTS : current->primitive == GL_LINE_LOOP ?
         GL_LINE_STRIP : current->primitive;
     const bool flat = current->shade == GL_FLAT;
-    const bool clipped = current->clip_plane_enabled;
+    const bool clipped = !bitmap && current->clip_plane_enabled;
     const bool polygons = primitive >= GL_TRIANGLES;
     if (polygons && current->cull && current->cull_face == GL_FRONT_AND_BACK)
         return true;
@@ -2830,10 +2860,11 @@ bool submit_vertex_batch()
         return true;
     if (!prepare_surface())
         return false;
-    const INT64 width = current->viewport_set ? current->viewport_width : current->width;
-    const INT64 height = current->viewport_set ? current->viewport_height : current->height;
-    const INT64 x = current->viewport_x;
-    const INT64 y = static_cast<INT64>(current->height) - current->viewport_y - height;
+    const bool use_viewport = !bitmap && current->viewport_set;
+    const INT64 width = use_viewport ? current->viewport_width : current->width;
+    const INT64 height = use_viewport ? current->viewport_height : current->height;
+    const INT64 x = bitmap ? 0 : current->viewport_x;
+    const INT64 y = bitmap ? 0 : static_cast<INT64>(current->height) - current->viewport_y - height;
     if (!width || !height || x + width <= 0 || y + height <= 0 ||
         x >= current->width || y >= current->height)
         return true;
@@ -3051,6 +3082,92 @@ bool submit_vertex_batch()
     dc->Draw(count, 0);
     current->has_pixels = true;
     return true;
+}
+
+void draw_bitmap(GLsizei width, GLsizei height, const GLfloat *placement, BitmapView bitmap)
+{
+    auto &raster = current->raster_position;
+    if (!raster.valid)
+        return;
+    const double x = std::floor(double(raster.window[0]) - placement[0]);
+    const double y = std::floor(double(raster.window[1]) - placement[1]);
+    raster.window[0] += placement[2];
+    raster.window[1] += placement[3];
+    if (!bitmap.bits || !width || !height || !std::isfinite(x) || !std::isfinite(y) ||
+        !prepare_surface())
+        return;
+
+    // Bitmap fragments use window coordinates and clip to the drawable.
+    const double left = std::max(0.0, x), bottom = std::max(0.0, y);
+    const double right = std::min(double(current->width), x + width);
+    const double top = std::min(double(current->height), y + height);
+    if (left >= right || bottom >= top)
+        return;
+
+    Vertex vertex = {};
+    vertex.position[2] = raster.window[2];
+    vertex.position[3] = 1;
+    memcpy(vertex.color, raster.color, sizeof(vertex.color));
+    memcpy(vertex.uv, raster.uv, sizeof(vertex.uv));
+    vertex.fog_coord = raster.fog_coord;
+    current->vertex_count = 0;
+    for (UINT py = static_cast<UINT>(bottom); py < top; ++py) {
+        vertex.position[1] = (2.0f * py + 1) / current->height - 1;
+        for (UINT px = static_cast<UINT>(left); px < right; ++px) {
+            if (!bitmap.pixel(static_cast<uint64_t>(px - x), static_cast<uint64_t>(py - y)))
+                continue;
+            vertex.position[0] = (2.0f * px + 1) / current->width - 1;
+            current->vertices[current->vertex_count++] = vertex;
+            if (current->vertex_count == max_vertices) {
+                if (!submit_vertex_batch(true))
+                    return;
+                current->vertex_count = 0;
+            }
+        }
+    }
+    submit_vertex_batch(true);
+}
+
+void APIENTRY bitmap(GLsizei width, GLsizei height, GLfloat xorig, GLfloat yorig,
+                     GLfloat xmove, GLfloat ymove, const GLubyte *bits)
+{
+    if (!outside_primitive())
+        return;
+    if (width < 0 || height < 0) {
+        set_error(GL_INVALID_VALUE);
+        return;
+    }
+    const auto &unpack = current->unpack;
+    const uint64_t row_bits = unpack.row_length ? unpack.row_length : width;
+    const uint64_t alignment = unpack.alignment;
+    const uint64_t pitch = ((row_bits + 7) / 8 + alignment - 1) & ~(alignment - 1);
+    const BitmapView view = {width && height ? bits : nullptr, pitch,
+                             static_cast<uint64_t>(unpack.skip_rows), static_cast<uint64_t>(unpack.skip_pixels),
+                             unpack.lsb_first != GL_FALSE};
+    ListCommand command{ListOp::bitmap, static_cast<GLenum>(width), static_cast<GLenum>(height),
+                        {xorig, yorig, xmove, ymove}};
+    const GLfloat placement[] = {xorig, yorig, xmove, ymove};
+    if (current->compiling && !current->list_depth && view.bits) {
+        auto &list = current->pending_list;
+        const uint64_t packed_pitch = (uint64_t(width) + 7) / 8;
+        const uint64_t bytes = packed_pitch * height;
+        if (!current->compile_failed && bytes <= max_list_payload_bytes - list.payload_bytes)
+            command.bitmap.reset(new (std::nothrow) GLubyte[bytes]());
+        if (!command.bitmap) {
+            current->compile_failed = true;
+            set_error(GL_OUT_OF_MEMORY);
+            if (!current->compile_execute)
+                return;
+        } else {
+            for (GLsizei y = 0; y < height; ++y)
+                for (GLsizei x = 0; x < width; ++x)
+                    if (view.pixel(x, y))
+                        command.bitmap[y * packed_pitch + x / 8] |= 0x80u >> (x % 8);
+            list.payload_bytes += bytes;
+        }
+    }
+    if (!record_list_command(std::move(command)))
+        draw_bitmap(width, height, placement, view);
 }
 
 void end_draw()
@@ -3682,6 +3799,10 @@ void replay_list(GLuint name)
         case ListOp::raster_position:
             raster_pos2i(static_cast<GLint>(command.plane[0]), static_cast<GLint>(command.plane[1]));
             break;
+        case ListOp::bitmap:
+            draw_bitmap(command.first, command.second, v,
+                        {command.bitmap.get(), (uint64_t(command.first) + 7) / 8, 0, 0, false});
+            break;
         case ListOp::translate: translate(v[0], v[1], v[2]); break;
         case ListOp::normal: normal3(v[0], v[1], v[2]); break;
         case ListOp::color: color4f(v[0], v[1], v[2], v[3]); break;
@@ -4071,6 +4192,7 @@ const osvgpu_gl_dispatch &dispatch()
         osvgpu_gl_dispatch entries = {OSVGPU_GL_DISPATCH_COUNT, {}};
         for (PROC &slot : entries.slots)
             slot = reinterpret_cast<PROC>(unsupported);
+        entries.slots[OSVGPU_GL_BITMAP] = reinterpret_cast<PROC>(bitmap);
         entries.slots[OSVGPU_GL_RASTER_POS2I] = reinterpret_cast<PROC>(raster_pos2i);
         entries.slots[OSVGPU_GL_TEX_COORD2F] = reinterpret_cast<PROC>(tex_coord2f);
         entries.slots[OSVGPU_GL_TEX_COORD2FV] = reinterpret_cast<PROC>(tex_coord2fv);
