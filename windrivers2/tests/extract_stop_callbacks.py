@@ -1,17 +1,34 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: MIT
-"""Extract the real stop callbacks and their guest teardown helpers."""
+"""Extract the real stop callbacks and synthetic vblank callbacks."""
 
 from pathlib import Path
 import sys
 
 
 source = Path(sys.argv[1]).read_text()
+start = source.index("#define OSVGPU_VSYNC_PERIOD_100NS ")
+print(source[start:source.index("#define OSVGPU_DXGK_DRIVERCAPS", start)])
+start = source.index("#define OSVGPU_WDDM_ALLOCATION_MAGIC ")
+print(source[start:source.index("\n", start)])
 start = source.index("#define OSVGPU_WDDM_SUBMIT_QUEUE_SIZE ")
 end = source.index("} osvgpu_wddm_adapter;", start)
 print(source[start:end + len("} osvgpu_wddm_adapter;")])
 
+start = source.index("typedef struct osvgpu_wddm_resource {")
+print(source[start:source.index("typedef struct osvgpu_wddm_allocation {", start)])
+start = source.index("typedef struct osvgpu_wddm_allocation {")
+end = source.index("} osvgpu_wddm_allocation;", start)
+print(source[start:end + len("} osvgpu_wddm_allocation;")])
+
 for signature in (
+    "static BOOLEAN osvgpu_wddm_report_vsync(",
+    "static VOID osvgpu_wddm_vsync_timer(",
+    "static VOID osvgpu_wddm_record_vsync(",
+    "static NTSTATUS APIENTRY osvgpu_wddm_get_scanline(",
+    "static NTSTATUS APIENTRY osvgpu_wddm_control_interrupt(",
+    "static NTSTATUS APIENTRY osvgpu_wddm_set_vidpn_source_address(",
+    "static NTSTATUS APIENTRY osvgpu_wddm_commit_vidpn(",
     "static void osvgpu_wddm_free_unpublished(",
     "static void osvgpu_wddm_unmap_bar(",
     "static VOID osvgpu_wddm_wait_graphics_snapshot_workers(",

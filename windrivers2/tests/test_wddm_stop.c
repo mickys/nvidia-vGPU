@@ -26,6 +26,23 @@ static void free_page(PVOID);
 static void free_item(PIO_WORKITEM);
 static void free_context(PVOID, ULONG);
 static void query_time(PLARGE_INTEGER);
+static ULONG64 query_interrupt_time(PULONG64);
+static BOOLEAN set_timer(PEX_TIMER, LONGLONG, LONGLONG, PEXT_SET_PARAMETERS);
+static BOOLEAN cancel_timer(PEX_TIMER, PEXT_CANCEL_PARAMETERS);
+static NTSTATUS APIENTRY synchronize(HANDLE, PKSYNCHRONIZE_ROUTINE, PVOID, ULONG, PBOOLEAN);
+static VOID APIENTRY notify_interrupt(HANDLE, DXGKARGCB_NOTIFY_INTERRUPT_DATA *);
+static BOOLEAN APIENTRY queue_dpc(HANDLE);
+static unsigned lock_depth;
+static volatile LONG osvgpu_wddm_scanline_call_count;
+static volatile LONG osvgpu_wddm_control_interrupt_call_count;
+static volatile LONG osvgpu_wddm_source_address_count;
+static volatile LONG osvgpu_wddm_display_commit_count;
+
+static NTSTATUS osvgpu_wddm_mode_result(ULONG tag, NTSTATUS status)
+{
+    UNREFERENCED_PARAMETER(tag);
+    return status;
+}
 
 static void osvgpu_wddm_record_qword(PCWSTR name, ULONGLONG value)
 {
@@ -35,8 +52,17 @@ static void osvgpu_wddm_record_qword(PCWSTR name, ULONGLONG value)
 
 #undef KeAcquireSpinLock
 #undef KeReleaseSpinLock
-#define KeAcquireSpinLock(lock, irql) (*(irql) = PASSIVE_LEVEL)
-#define KeReleaseSpinLock(lock, irql) ((void)(irql))
+#define KeAcquireSpinLock(lock, irql) (check_lock_acquire(), *(irql) = PASSIVE_LEVEL)
+#define KeReleaseSpinLock(lock, irql) do { CHECK(lock_depth-- == 1); (void)(irql); } while (0)
+
+static void check_lock_acquire(void)
+{
+    CHECK(lock_depth++ == 0);
+}
+
+#define ExSetTimer set_timer
+#define ExCancelTimer cancel_timer
+#define KeQueryInterruptTimePrecise query_interrupt_time
 #define ExDeleteTimer delete_timer
 #define KeFlushQueuedDpcs flush_dpcs
 #define KeDelayExecutionThread wait_workers
@@ -51,6 +77,11 @@ static osvgpu_wddm_adapter adapter;
 static ULONG timers, flushes, waits, unmaps, pages, items, contexts;
 static char vsync, completion, bar, send, recv, message, push, userd, gpfifo;
 static char snapshot, timeout;
+static ULONG64 clock_ticks;
+static LONGLONG due, period;
+static unsigned arms, cancels, reports, dpc_requests;
+static BOOLEAN fail_synchronize;
+static LONGLONG reported_address;
 
 static BOOLEAN delete_timer(PEX_TIMER timer, BOOLEAN cancel, BOOLEAN wait,
                             PVOID parameters)
@@ -59,6 +90,11 @@ static BOOLEAN delete_timer(PEX_TIMER timer, BOOLEAN cancel, BOOLEAN wait,
     CHECK(adapter.dxgk.DeviceHandle == &adapter && unmaps == 0 && flushes == 0);
     if (timers == 0) {
         CHECK(timer == (PEX_TIMER)&vsync && adapter.vsync_enabled == 0);
+        CHECK(!lock_depth && !adapter.vsync_timer && !adapter.display_mode_active);
+        /* A queued expiry reaches the callback while delete joins it. */
+        unsigned before = reports;
+        osvgpu_wddm_vsync_timer(timer, &adapter);
+        CHECK(reports == before);
     } else {
         CHECK(timers == 1 && timer == (PEX_TIMER)&completion);
         CHECK(adapter.graphics_completion_timer == NULL);
@@ -121,6 +157,143 @@ static void query_time(PLARGE_INTEGER time)
     time->QuadPart = 1;
 }
 
+static ULONG64 query_interrupt_time(PULONG64 qpc)
+{
+    *qpc = 0;
+    return clock_ticks;
+}
+
+static BOOLEAN set_timer(PEX_TIMER timer, LONGLONG delay,
+                         LONGLONG interval, PEXT_SET_PARAMETERS params)
+{
+    CHECK(timer == (PEX_TIMER)&vsync && !params);
+    due = delay;
+    period = interval;
+    ++arms;
+    return FALSE; /* Timer was previously inactive, not a failure. */
+}
+
+static BOOLEAN cancel_timer(PEX_TIMER timer, PEXT_CANCEL_PARAMETERS params)
+{
+    CHECK(timer == (PEX_TIMER)&vsync && !params);
+    ++cancels;
+    return FALSE; /* Model expiry already queued. */
+}
+
+static NTSTATUS APIENTRY synchronize(HANDLE device, PKSYNCHRONIZE_ROUTINE report,
+                                    PVOID context, ULONG message, PBOOLEAN result)
+{
+    CHECK(device == &adapter && context == &adapter && message == 0);
+    if (fail_synchronize)
+        return STATUS_UNSUCCESSFUL;
+    *result = report(context);
+    return STATUS_SUCCESS;
+}
+
+static VOID APIENTRY notify_interrupt(HANDLE device,
+                                      DXGKARGCB_NOTIFY_INTERRUPT_DATA *data)
+{
+    CHECK(device == &adapter && data->InterruptType == DXGK_INTERRUPT_CRTC_VSYNC);
+    CHECK(data->CrtcVsync.VidPnTargetId == 0 && data->Flags.Value == 0);
+    reported_address = data->CrtcVsync.PhysicalAddress.QuadPart;
+    ++reports;
+}
+
+static BOOLEAN APIENTRY queue_dpc(HANDLE device)
+{
+    CHECK(device == &adapter && reports > dpc_requests);
+    ++dpc_requests;
+    return TRUE;
+}
+
+static void check_vsync(void)
+{
+    PDXGKDDI_CONTROLINTERRUPT control = osvgpu_wddm_control_interrupt;
+    PDXGKDDI_GETSCANLINE scan = osvgpu_wddm_get_scanline;
+    PDXGKDDI_SETVIDPNSOURCEADDRESS bind = osvgpu_wddm_set_vidpn_source_address;
+    PDXGKDDI_COMMITVIDPN commit = osvgpu_wddm_commit_vidpn;
+    DXGKARG_GETSCANLINE scanline = {0};
+    DXGKARG_SETVIDPNSOURCEADDRESS address = {0};
+    DXGKARG_COMMITVIDPN empty = {0};
+    osvgpu_wddm_allocation first = {0}, second = {0};
+
+    RtlZeroMemory(&adapter, sizeof(adapter));
+    adapter.vsync_timer = (PEX_TIMER)&vsync;
+    adapter.dxgk.DeviceHandle = &adapter;
+    adapter.dxgk.DxgkCbSynchronizeExecution = synchronize;
+    adapter.dxgk.DxgkCbNotifyInterrupt = notify_interrupt;
+    adapter.dxgk.DxgkCbQueueDpc = queue_dpc;
+    CHECK(control(&adapter, DXGK_INTERRUPT_DMA_COMPLETED, TRUE) == STATUS_NOT_IMPLEMENTED);
+    CHECK(!arms);
+    CHECK(control(&adapter, DXGK_INTERRUPT_CRTC_VSYNC, TRUE) == STATUS_SUCCESS);
+    CHECK(period == 166667 && due < 0);
+    clock_ticks = -due - 1;
+    CHECK(scan(&adapter, &scanline) == STATUS_SUCCESS);
+    CHECK(!scanline.InVerticalBlank && scanline.ScanLine == 599);
+    ++clock_ticks;
+    CHECK(scan(&adapter, &scanline) == STATUS_SUCCESS);
+    CHECK(scanline.InVerticalBlank && scanline.ScanLine == 600);
+    scanline.VidPnTargetId = 1;
+    CHECK(scan(&adapter, &scanline) == STATUS_INVALID_PARAMETER);
+    osvgpu_wddm_vsync_timer((PEX_TIMER)&vsync, &adapter);
+    CHECK(!reports && !dpc_requests);
+
+    /* Model an active 0-to-0 path, then exercise real source-address rebind. */
+    adapter.display_mode_active = 1;
+    first.magic = second.magic = OSVGPU_WDDM_ALLOCATION_MAGIC;
+    first.desc.format = second.desc.format = OSVGPU_ESCAPE_FORMAT_B8G8R8A8_UNORM;
+    first.backing_system_address = &first;
+    second.backing_system_address = &second;
+    address.hAllocation = &first;
+    address.PrimaryAddress.QuadPart = 0x1234000;
+    CHECK(bind(&adapter, &address) == STATUS_SUCCESS);
+    clock_ticks += period;
+    osvgpu_wddm_vsync_timer((PEX_TIMER)&vsync, &adapter);
+    CHECK(reports == 1 && dpc_requests == 1 && reported_address == 0x1234000);
+    CHECK(adapter.vsync_report_count == 1 && adapter.vsync_callback_ran);
+    address.hAllocation = &second;
+    address.PrimaryAddress.QuadPart = 0x9876000;
+    CHECK(bind(&adapter, &address) == STATUS_SUCCESS);
+    address.VidPnSourceId = 1;
+    CHECK(bind(&adapter, &address) == STATUS_INVALID_PARAMETER);
+    CHECK(control(&adapter, DXGK_INTERRUPT_CRTC_VSYNC, TRUE) == STATUS_SUCCESS);
+    CHECK(arms == 1);
+    clock_ticks += 3 * period;
+    osvgpu_wddm_vsync_timer((PEX_TIMER)&vsync, &adapter);
+    osvgpu_wddm_vsync_timer((PEX_TIMER)&vsync, &adapter);
+    CHECK(reports == 2 && dpc_requests == 2 && reported_address == 0x9876000);
+
+    CHECK(control(&adapter, DXGK_INTERRUPT_CRTC_VSYNC, FALSE) == STATUS_SUCCESS);
+    osvgpu_wddm_vsync_timer((PEX_TIMER)&vsync, &adapter);
+    CHECK(reports == 2 && cancels == 1);
+    CHECK(control(&adapter, DXGK_INTERRUPT_CRTC_VSYNC, TRUE) == STATUS_SUCCESS);
+    CHECK(arms == 2);
+    osvgpu_wddm_vsync_timer((PEX_TIMER)&vsync, &adapter);
+    CHECK(reports == 2); /* Old expiry before the new deadline. */
+
+    fail_synchronize = TRUE;
+    clock_ticks += period;
+    osvgpu_wddm_vsync_timer((PEX_TIMER)&vsync, &adapter);
+    CHECK(reports == 2 && dpc_requests == 2 && adapter.vsync_report_count == 2);
+    CHECK(adapter.vsync_notify_status == STATUS_UNSUCCESSFUL && !adapter.vsync_callback_ran);
+    fail_synchronize = FALSE;
+
+    CHECK(commit(&adapter, &empty) == STATUS_SUCCESS);
+    CHECK(!adapter.display_mode_active && !adapter.display_primary_address &&
+          !adapter.display_primary_allocation);
+    clock_ticks += period;
+    osvgpu_wddm_vsync_timer((PEX_TIMER)&vsync, &adapter);
+    CHECK(reports == 2 && dpc_requests == 2);
+
+    adapter.display_mode_active = 1;
+    osvgpu_wddm_stop_vsync(&adapter);
+    CHECK(timers == 1 && !adapter.vsync_timer);
+    CHECK(control(&adapter, DXGK_INTERRUPT_CRTC_VSYNC, TRUE) == STATUS_DEVICE_NOT_READY);
+    osvgpu_wddm_vsync_timer((PEX_TIMER)&vsync, &adapter);
+    CHECK(reports == 2 && dpc_requests == 2 && arms == 2);
+    printf("WDDM synthetic vblank phase, rebind, accounting and timer detach passed\n");
+}
+
 static void check_stop(BOOLEAN post, BOOLEAN remove_without_stop)
 {
     PDXGKDDI_STOP_DEVICE stop = osvgpu_wddm_stop_device;
@@ -134,6 +307,10 @@ static void check_stop(BOOLEAN post, BOOLEAN remove_without_stop)
     adapter.dxgk.DeviceHandle = &adapter;
     adapter.vsync_timer = (PEX_TIMER)&vsync;
     adapter.vsync_enabled = 1;
+    adapter.display_mode_active = 1;
+    adapter.dxgk.DxgkCbSynchronizeExecution = synchronize;
+    adapter.dxgk.DxgkCbNotifyInterrupt = notify_interrupt;
+    adapter.dxgk.DxgkCbQueueDpc = queue_dpc;
     adapter.graphics_completion_timer = (PEX_TIMER)&completion;
     adapter.graphics_submit_active = 1;
     adapter.preempt_pending = TRUE;
@@ -204,6 +381,7 @@ static void check_system_display_enable(void)
 void mainCRTStartup(void)
 {
     check_system_display_enable();
+    check_vsync();
     check_stop(FALSE, FALSE);
     check_stop(TRUE, FALSE);
     check_stop(FALSE, TRUE);

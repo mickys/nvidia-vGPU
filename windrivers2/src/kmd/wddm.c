@@ -21,7 +21,11 @@
 #define OSVGPU_WDDM_DMA_PRIVATE_MAGIC 0x4d445647u
 #define OSVGPU_RPC_PAGE_COUNT 3u
 #define OSVGPU_VSYNC_PERIOD_100NS 166667ll
-#define OSVGPU_VSYNC_BLANK_START_100NS ((166667ull * 600ull) / 628ull)
+#define OSVGPU_VSYNC_ACTIVE_LINES 600ull
+#define OSVGPU_VSYNC_TOTAL_LINES 628ull
+#define OSVGPU_VSYNC_BLANK_START_100NS \
+    ((OSVGPU_VSYNC_PERIOD_100NS * OSVGPU_VSYNC_ACTIVE_LINES + \
+      OSVGPU_VSYNC_TOTAL_LINES - 1) / OSVGPU_VSYNC_TOTAL_LINES)
 #define OSVGPU_DXGK_DRIVERCAPS_WDDM1_2_BYTES 0x220u
 
 /* Preserve the known driver-capability ABI offsets across interface versions. */
@@ -194,8 +198,10 @@ typedef struct osvgpu_wddm_adapter {
     PVOID volatile display_primary_allocation;
     volatile BOOLEAN display_source_visible;
     volatile LONG display_mode_active;
+    KSPIN_LOCK vsync_lock;
     PEX_TIMER vsync_timer;
     volatile LONG vsync_enabled;
+    ULONGLONG vsync_next_report;
     volatile LONG vsync_report_count;
     volatile LONG vsync_notify_status;
     volatile LONG vsync_callback_ran;
@@ -2492,8 +2498,7 @@ static BOOLEAN osvgpu_wddm_report_vsync(PVOID context)
 {
     osvgpu_wddm_adapter *adapter = context;
     DXGKARGCB_NOTIFY_INTERRUPT_DATA interrupt_data;
-    if (adapter == NULL || adapter->vsync_enabled == 0 ||
-        adapter->dxgk.DxgkCbNotifyInterrupt == NULL)
+    if (adapter->dxgk.DxgkCbNotifyInterrupt == NULL)
         return FALSE;
     RtlZeroMemory(&interrupt_data, sizeof(interrupt_data));
     interrupt_data.InterruptType = DXGK_INTERRUPT_CRTC_VSYNC;
@@ -2509,29 +2514,51 @@ static BOOLEAN osvgpu_wddm_report_vsync(PVOID context)
 static VOID osvgpu_wddm_vsync_timer(PEX_TIMER timer, PVOID context)
 {
     osvgpu_wddm_adapter *adapter = context;
-    BOOLEAN callback_ran = FALSE;
+    BOOLEAN reported = FALSE;
+    KIRQL old_irql;
+    ULONG64 qpc_time;
+    ULONGLONG now;
     NTSTATUS status;
-    UNREFERENCED_PARAMETER(timer);
-    if (adapter == NULL || adapter->vsync_enabled == 0 ||
-        adapter->dxgk.DxgkCbSynchronizeExecution == NULL)
-        return;
-    status = adapter->dxgk.DxgkCbSynchronizeExecution(
-        adapter->dxgk.DeviceHandle, osvgpu_wddm_report_vsync, adapter,
-        0, &callback_ran);
-    InterlockedExchange(&adapter->vsync_notify_status, status);
-    InterlockedExchange(&adapter->vsync_callback_ran, callback_ran ? 1 : 0);
-    if (NT_SUCCESS(status) && callback_ran &&
-        adapter->dxgk.DxgkCbQueueDpc != NULL)
-        (void)adapter->dxgk.DxgkCbQueueDpc(adapter->dxgk.DeviceHandle);
+
+    /* Hold the gate through the notification and DPC request so disable
+     * cannot return while a report is still being delivered. */
+    KeAcquireSpinLock(&adapter->vsync_lock, &old_irql);
+    now = KeQueryInterruptTimePrecise(&qpc_time);
+    if (timer == adapter->vsync_timer && adapter->vsync_enabled &&
+        adapter->display_mode_active && now >= adapter->vsync_next_report &&
+        adapter->dxgk.DxgkCbSynchronizeExecution != NULL) {
+        /* Coalesce late callbacks and reject an old expiry delivered
+         * before the newly armed deadline after disable/re-enable. */
+        adapter->vsync_next_report = now + OSVGPU_VSYNC_PERIOD_100NS -
+            (now - adapter->vsync_next_report) % OSVGPU_VSYNC_PERIOD_100NS;
+        status = adapter->dxgk.DxgkCbSynchronizeExecution(
+            adapter->dxgk.DeviceHandle, osvgpu_wddm_report_vsync, adapter,
+            0, &reported);
+        InterlockedExchange(&adapter->vsync_notify_status, status);
+        InterlockedExchange(&adapter->vsync_callback_ran, reported ? 1 : 0);
+        if (NT_SUCCESS(status) && reported &&
+            adapter->dxgk.DxgkCbQueueDpc != NULL)
+            (void)adapter->dxgk.DxgkCbQueueDpc(adapter->dxgk.DeviceHandle);
+    }
+    KeReleaseSpinLock(&adapter->vsync_lock, old_irql);
 }
 
 static VOID osvgpu_wddm_stop_vsync(osvgpu_wddm_adapter *adapter)
 {
-    InterlockedExchange(&adapter->vsync_enabled, 0);
-    if (adapter->vsync_timer != NULL) {
-        (void)ExDeleteTimer(adapter->vsync_timer, TRUE, TRUE, NULL);
-        adapter->vsync_timer = NULL;
-    }
+    KIRQL old_irql;
+    PEX_TIMER timer;
+
+    KeAcquireSpinLock(&adapter->vsync_lock, &old_irql);
+    adapter->vsync_enabled = 0;
+    adapter->display_mode_active = 0;
+    adapter->display_source_visible = FALSE;
+    InterlockedExchangePointer(&adapter->display_primary_allocation, NULL);
+    adapter->display_primary_address = 0;
+    timer = adapter->vsync_timer;
+    adapter->vsync_timer = NULL;
+    KeReleaseSpinLock(&adapter->vsync_lock, old_irql);
+    if (timer != NULL)
+        (void)ExDeleteTimer(timer, TRUE, TRUE, NULL);
 }
 
 static VOID osvgpu_wddm_record_vsync(osvgpu_wddm_adapter *adapter)
@@ -2568,6 +2595,7 @@ static NTSTATUS NTAPI osvgpu_wddm_add_device(
 #endif
     adapter->physical_device = physical_device;
     KeInitializeSpinLock(&adapter->aperture_lock);
+    KeInitializeSpinLock(&adapter->vsync_lock);
     KeInitializeSpinLock(&adapter->graphics_submit_lock);
     ExInitializeFastMutex(&adapter->rpc_mutex);
     ExInitializeFastMutex(&adapter->escape_mutex);
@@ -4260,7 +4288,9 @@ static NTSTATUS APIENTRY osvgpu_wddm_commit_vidpn(
                 (source->Format.Graphics.PixelFormat != D3DDDIFMT_A8R8G8B8 &&
                  source->Format.Graphics.PixelFormat != D3DDDIFMT_X8R8G8B8) ||
                 target->VideoSignalInfo.ActiveSize.cx != 800 ||
-                target->VideoSignalInfo.ActiveSize.cy != 600 ||
+                target->VideoSignalInfo.ActiveSize.cy != OSVGPU_VSYNC_ACTIVE_LINES ||
+                target->VideoSignalInfo.TotalSize.cx != 1056 ||
+                target->VideoSignalInfo.TotalSize.cy != OSVGPU_VSYNC_TOTAL_LINES ||
                 target->VideoSignalInfo.VSyncFreq.Denominator == 0 ||
                 target->VideoSignalInfo.VSyncFreq.Numerator !=
                     60ull * target->VideoSignalInfo.VSyncFreq.Denominator ||
@@ -4282,16 +4312,19 @@ static NTSTATUS APIENTRY osvgpu_wddm_commit_vidpn(
         !primary->is_primary)) { status = STATUS_INVALID_HANDLE; goto done; }
     /* Only this fixed virtual raster is supported. Validate the entire
      * transaction before publishing state, including the ID_ALL case. */
+    KIRQL old_irql;
+    KeAcquireSpinLock(&adapter->vsync_lock, &old_irql);
     if (path_count == 0) {
-        InterlockedExchange(&adapter->display_mode_active, 0);
+        adapter->display_mode_active = 0;
         adapter->display_source_visible = FALSE;
         InterlockedExchangePointer(&adapter->display_primary_allocation, NULL);
         adapter->display_primary_address = 0;
     } else {
         if (primary != NULL)
             InterlockedExchangePointer(&adapter->display_primary_allocation, primary);
-        InterlockedExchange(&adapter->display_mode_active, args->Flags.PathPoweredOff ? 0 : 1);
+        adapter->display_mode_active = !args->Flags.PathPoweredOff;
     }
+    KeReleaseSpinLock(&adapter->vsync_lock, old_irql);
     status = STATUS_SUCCESS;
     stage = 0;
 done:
@@ -4474,8 +4507,8 @@ static NTSTATUS APIENTRY osvgpu_wddm_get_scanline(
     /* Match the only supported target: active 800x600, total 1056x628,
      * 60 Hz. Interrupt time keeps the phase stable across wall-clock edits. */
     frame_phase = KeQueryInterruptTimePrecise(&qpc_time) % OSVGPU_VSYNC_PERIOD_100NS;
-    scanline = (ULONG)((frame_phase * 628ull) / OSVGPU_VSYNC_PERIOD_100NS);
-    args->InVerticalBlank = (scanline >= 600u);
+    scanline = (ULONG)((frame_phase * OSVGPU_VSYNC_TOTAL_LINES) / OSVGPU_VSYNC_PERIOD_100NS);
+    args->InVerticalBlank = (scanline >= OSVGPU_VSYNC_ACTIVE_LINES);
     args->ScanLine = scanline;
     osvgpu_wddm_record_qword(L"GetScanLineTargetTrace",
                              args->VidPnTargetId);
@@ -4492,8 +4525,9 @@ static NTSTATUS APIENTRY osvgpu_wddm_control_interrupt(
     IN_BOOLEAN enable_interrupt)
 {
     osvgpu_wddm_adapter *adapter = (osvgpu_wddm_adapter *)adapter_handle;
+    KIRQL old_irql;
     ULONG64 qpc_time;
-    ULONGLONG phase, delay;
+    ULONGLONG now, phase, delay;
     if (adapter == NULL)
         return STATUS_INVALID_PARAMETER;
     osvgpu_wddm_record_qword(L"ControlInterruptTypeTrace", interrupt_type);
@@ -4502,21 +4536,27 @@ static NTSTATUS APIENTRY osvgpu_wddm_control_interrupt(
         (ULONG)InterlockedIncrement(&osvgpu_wddm_control_interrupt_call_count));
     if (interrupt_type != DXGK_INTERRUPT_CRTC_VSYNC)
         return STATUS_NOT_IMPLEMENTED;
-    if (adapter->vsync_timer == NULL)
+    KeAcquireSpinLock(&adapter->vsync_lock, &old_irql);
+    if (adapter->vsync_timer == NULL) {
+        KeReleaseSpinLock(&adapter->vsync_lock, old_irql);
         return STATUS_DEVICE_NOT_READY;
-    if (enable_interrupt) {
-        phase = KeQueryInterruptTimePrecise(&qpc_time) % OSVGPU_VSYNC_PERIOD_100NS;
+    }
+    if (enable_interrupt && !adapter->vsync_enabled) {
+        now = KeQueryInterruptTimePrecise(&qpc_time);
+        phase = now % OSVGPU_VSYNC_PERIOD_100NS;
         delay = (OSVGPU_VSYNC_BLANK_START_100NS + OSVGPU_VSYNC_PERIOD_100NS - phase) %
             OSVGPU_VSYNC_PERIOD_100NS;
         if (delay == 0)
             delay = OSVGPU_VSYNC_PERIOD_100NS;
-        InterlockedExchange(&adapter->vsync_enabled, 1);
+        adapter->vsync_next_report = now + delay;
+        adapter->vsync_enabled = 1;
         (void)ExSetTimer(adapter->vsync_timer, -(LONG64)delay,
                          OSVGPU_VSYNC_PERIOD_100NS, NULL);
-    } else {
-        InterlockedExchange(&adapter->vsync_enabled, 0);
+    } else if (!enable_interrupt && adapter->vsync_enabled) {
+        adapter->vsync_enabled = 0;
         (void)ExCancelTimer(adapter->vsync_timer, NULL);
     }
+    KeReleaseSpinLock(&adapter->vsync_lock, old_irql);
     osvgpu_wddm_record_vsync(adapter);
     return STATUS_SUCCESS;
 }
