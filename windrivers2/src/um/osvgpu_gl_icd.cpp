@@ -138,6 +138,17 @@ struct Vertex {
     GLfloat position[4];
     GLfloat color[4];
     GLfloat uv[2];
+    GLfloat eye_z;
+};
+
+struct FogState {
+    GLfloat color[4] = {};
+    GLfloat start = 0, end = 1, density = 1, mode = GL_EXP;
+};
+
+struct FogConstants {
+    GLfloat color[4];
+    GLfloat linear_scale, linear_offset, density, mode;
 };
 
 bool owns_monitor(IDXGIAdapter1 *adapter, HMONITOR monitor)
@@ -157,7 +168,7 @@ bool owns_monitor(IDXGIAdapter1 *adapter, HMONITOR monitor)
 }
 
 enum class ListOp { begin, end, vertex, normal, color, material, shade, call, enable, disable, blend_func,
-                    tex_coord, bind_texture, tex_env, texture_upload, array_draw };
+                    tex_coord, bind_texture, tex_env, texture_upload, array_draw, fog, hint };
 
 struct PixelStoreState {
     GLint alignment = 4, row_length = 0, skip_rows = 0, skip_pixels = 0;
@@ -367,7 +378,12 @@ struct Context {
     IDXGIFactory1 *factory = nullptr;
     IDXGISwapChain *swap = nullptr;
     ID3D11VertexShader *vs = nullptr;
-    ID3D11PixelShader *ps = nullptr, *textured_ps = nullptr, *decal_ps = nullptr;
+    ID3D11PixelShader *pixel_shaders[2][3] = {};
+    ID3D11Buffer *fog_buffer = nullptr;
+    FogState fog;
+    bool fog_enabled = false;
+    GLfloat fog_index = 0;
+    GLenum fog_hint = GL_DONT_CARE, perspective_hint = GL_DONT_CARE;
     ID3D11ShaderResourceView *sample_view = nullptr;
     ID3D11SamplerState *samplers[8] = {};
     LONG64 sample_revision = 0;
@@ -383,10 +399,6 @@ struct Context {
     unsigned client_attrib_depth = 0;
 
     Texture &texture() { return bound_texture ? *bound_texture : default_texture; }
-    ID3D11PixelShader *&texture_shader()
-    {
-        return texture_env == GL_DECAL ? decal_ps : textured_ps;
-    }
     HRESULT acquire_texture(ID3D11ShaderResourceView **srv, ID3D11SamplerState **sampler);
     ID3D11InputLayout *layout = nullptr;
     ID3D11Buffer *vertex_buffer = nullptr;
@@ -415,6 +427,7 @@ struct Context {
         case GL_DEPTH_TEST: return &depth_test;
         case GL_FRAMEBUFFER_SRGB: return &framebuffer_srgb;
         case GL_BLEND: return &blend;
+        case GL_FOG: return &fog_enabled;
         case GL_LIGHTING: return &lighting;
         case GL_NORMALIZE: return &normalize;
         case GL_CULL_FACE: return &cull;
@@ -507,9 +520,10 @@ struct Context {
             for (auto *state : winding)
                 if (state) state->Release();
         if (layout) layout->Release();
-        if (ps) ps->Release();
-        if (textured_ps) textured_ps->Release();
-        if (decal_ps) decal_ps->Release();
+        for (auto &variants : pixel_shaders)
+            for (auto *shader : variants)
+                if (shader) shader->Release();
+        if (fog_buffer) fog_buffer->Release();
         if (sample_view) sample_view->Release();
         for (auto *sampler : samplers)
             if (sampler) sampler->Release();
@@ -675,7 +689,7 @@ struct Context {
         return acquire_buffers();
     }
 
-    bool initialize_draw(bool textured = false)
+    bool initialize_draw(ID3D11PixelShader **shader = nullptr, unsigned texture_mode = 0)
     {
         HMODULE compiler = LoadLibraryExW(L"d3dcompiler_47.dll", nullptr,
                                           LOAD_LIBRARY_SEARCH_SYSTEM32);
@@ -684,22 +698,39 @@ struct Context {
         const auto compile = reinterpret_cast<decltype(&D3DCompile)>(
             GetProcAddress(compiler, "D3DCompile"));
         const char source[] =
-            "struct V { float4 p : SV_Position; float4 c : COLOR; float2 uv : TEXCOORD; };"
-            "V vs(float4 p : POSITION, float4 c : COLOR, float2 uv : TEXCOORD) {"
-            " V o; o.p = p; o.c = c; o.uv = uv; return o; }"
-            "float4 ps(V i) : SV_Target { return i.c; }"
+            "struct V { float4 p : SV_Position; float4 c : COLOR; float2 uv : TEXCOORD0;"
+            " float eyeZ : TEXCOORD1; };"
+            "V vs(float4 p : POSITION, float4 c : COLOR, float2 uv : TEXCOORD0,"
+            " float eyeZ : TEXCOORD1) {"
+            " V o; o.p = p; o.c = c; o.uv = uv; o.eyeZ = eyeZ; return o; }"
+            "cbuffer Fog : register(b0) { float4 fogColor; float scale, offset, density, mode; };"
+            "float4 applyFog(float4 c, float eyeZ) {\n"
+            "#if USE_FOG\n"
+            " float z = abs(eyeZ);"
+            " float d = density * z;"
+            // GL_LINEAR = 9729 and GL_EXP = 2048. GL_EXP2 is the remaining mode.
+            " float f = mode == 9729 ? z * scale + offset"
+            "   : exp(mode == 2048 ? -d : -d*d);"
+            " c.rgb = lerp(fogColor.rgb, c.rgb, saturate(f));\n"
+            "#endif\n"
+            " return c; }"
+            "float4 ps(V i) : SV_Target { return applyFog(i.c, i.eyeZ); }"
             "Texture2D image : register(t0); SamplerState pointOrLinear : register(s0);"
-            "float4 sample_ps(V i) : SV_Target { return i.c * image.Sample(pointOrLinear, i.uv); }"
+            "float4 sample_ps(V i) : SV_Target {"
+            " return applyFog(i.c * image.Sample(pointOrLinear, i.uv), i.eyeZ); }"
             "float4 decal_ps(V i) : SV_Target { float4 texel = image.Sample(pointOrLinear, i.uv);"
-            " return float4(lerp(i.c.rgb, texel.rgb, texel.a), i.c.a); }";
-        if (textured) {
+            " return applyFog(float4(lerp(i.c.rgb, texel.rgb, texel.a), i.c.a), i.eyeZ); }";
+        if (shader) {
+            const char *entries[] = {"ps", "sample_ps", "decal_ps"};
+            const D3D_SHADER_MACRO macros[] = {
+                {"USE_FOG", fog_enabled ? "1" : "0"}, {nullptr, nullptr}
+            };
             ID3DBlob *pixel = nullptr;
             const bool ok = compile &&
-                SUCCEEDED(compile(source, sizeof(source) - 1, nullptr, nullptr, nullptr,
-                                  texture_env == GL_DECAL ? "decal_ps" : "sample_ps",
-                                  "ps_4_0", 0, 0, &pixel, nullptr)) &&
+                SUCCEEDED(compile(source, sizeof(source) - 1, nullptr, macros, nullptr,
+                                  entries[texture_mode], "ps_4_0", 0, 0, &pixel, nullptr)) &&
                 SUCCEEDED(device->CreatePixelShader(pixel->GetBufferPointer(),
-                          pixel->GetBufferSize(), nullptr, &texture_shader()));
+                          pixel->GetBufferSize(), nullptr, shader));
             if (pixel) pixel->Release();
             FreeLibrary(compiler);
             return ok;
@@ -708,8 +739,9 @@ struct Context {
             {"POSITION", 0, DXGI_FORMAT_R32G32B32A32_FLOAT, 0, 0, D3D11_INPUT_PER_VERTEX_DATA, 0},
             {"COLOR", 0, DXGI_FORMAT_R32G32B32A32_FLOAT, 0, 16, D3D11_INPUT_PER_VERTEX_DATA, 0},
             {"TEXCOORD", 0, DXGI_FORMAT_R32G32_FLOAT, 0, 32, D3D11_INPUT_PER_VERTEX_DATA, 0},
+            {"TEXCOORD", 1, DXGI_FORMAT_R32_FLOAT, 0, 40, D3D11_INPUT_PER_VERTEX_DATA, 0},
         };
-        ID3DBlob *vertex = nullptr, *pixel = nullptr;
+        ID3DBlob *vertex = nullptr;
         D3D11_BUFFER_DESC vertices_desc = {};
         // Flat strips and loops expand into individual line segments.
         vertices_desc.ByteWidth = 2 * sizeof(vertices);
@@ -719,16 +751,11 @@ struct Context {
         const bool ok = compile &&
             SUCCEEDED(compile(source, sizeof(source) - 1, nullptr, nullptr, nullptr,
                               "vs", "vs_4_0", 0, 0, &vertex, nullptr)) &&
-            SUCCEEDED(compile(source, sizeof(source) - 1, nullptr, nullptr, nullptr,
-                              "ps", "ps_4_0", 0, 0, &pixel, nullptr)) &&
             SUCCEEDED(device->CreateVertexShader(vertex->GetBufferPointer(),
                       vertex->GetBufferSize(), nullptr, &vs)) &&
-            SUCCEEDED(device->CreatePixelShader(pixel->GetBufferPointer(),
-                      pixel->GetBufferSize(), nullptr, &ps)) &&
             SUCCEEDED(device->CreateInputLayout(elements, ARRAYSIZE(elements),
                       vertex->GetBufferPointer(), vertex->GetBufferSize(), &layout)) &&
             SUCCEEDED(device->CreateBuffer(&vertices_desc, nullptr, &vertex_buffer));
-        if (pixel) pixel->Release();
         if (vertex) vertex->Release();
         FreeLibrary(compiler);
         return ok;
@@ -761,8 +788,6 @@ HRESULT Context::acquire_texture(ID3D11ShaderResourceView **srv, ID3D11SamplerSt
         data[levels++] = {level.rgba, width * 4, 0};
     }
 
-    if (!texture_shader() && !initialize_draw(true))
-        return E_FAIL;
     // A non-mipmapped filter needs a view restricted to level zero.
     if (sample_revision != image.revision || sample_levels != levels) {
         D3D11_TEXTURE2D_DESC desc = {};
@@ -998,6 +1023,16 @@ void APIENTRY get_state(GLenum name, Scalar *values)
         else
             values[index] = static_cast<Scalar>(value);
     };
+    const auto store_fog_scalar = [&store](GLfloat value) {
+        if constexpr (std::is_same_v<Scalar, GLint>) {
+            const double bounded = std::clamp(static_cast<double>(value),
+                                              static_cast<double>(INT_MIN),
+                                              static_cast<double>(INT_MAX));
+            store(0, std::isnan(bounded) ? 0.0 : std::round(bounded));
+        } else {
+            store(0, value);
+        }
+    };
     if (const bool *enabled = current->capability(name)) {
         store(0, *enabled);
         return;
@@ -1030,6 +1065,21 @@ void APIENTRY get_state(GLenum name, Scalar *values)
     case GL_UNPACK_SKIP_PIXELS: store(0, current->unpack.skip_pixels); break;
     case GL_CURRENT_TEXTURE_COORDS:
         store(0, current->uv[0]); store(1, current->uv[1]); store(2, 0); store(3, 1);
+        break;
+    case GL_FOG_MODE: store(0, current->fog.mode); break;
+    case GL_FOG_START: store_fog_scalar(current->fog.start); break;
+    case GL_FOG_END: store_fog_scalar(current->fog.end); break;
+    case GL_FOG_DENSITY: store_fog_scalar(current->fog.density); break;
+    case GL_FOG_INDEX: store_fog_scalar(current->fog_index); break;
+    case GL_FOG_HINT: store(0, current->fog_hint); break;
+    case GL_PERSPECTIVE_CORRECTION_HINT: store(0, current->perspective_hint); break;
+    case GL_FOG_COLOR:
+        for (unsigned i = 0; i < 4; ++i) {
+            if constexpr (std::is_same_v<Scalar, GLint>)
+                store(i, static_cast<GLint>(static_cast<double>(current->fog.color[i]) * INT_MAX));
+            else
+                store(i, current->fog.color[i]);
+        }
         break;
     case GL_BLEND_SRC: store(0, current->blend_src); break;
     case GL_BLEND_DST: store(0, current->blend_dst); break;
@@ -2019,6 +2069,12 @@ void emit_vertex(GLfloat x, GLfloat y, GLfloat z, GLfloat w)
     memcpy(vertex.uv, current->uv, sizeof(vertex.uv));
     const GLfloat input[] = {x, y, z, w};
     transform(current->clip_transform, input, vertex.position);
+    if (current->fog_enabled) {
+        const auto *m = current->modelview.top.values;
+        vertex.eye_z = m[2] * x + m[6] * y + m[10] * z + m[14] * w;
+    } else {
+        vertex.eye_z = 0;
+    }
     // Map OpenGL clip depth [-w, w] to the D3D range [0, w].
     vertex.position[2] = vertex.position[2] * 0.5f + vertex.position[3] * 0.5f;
     if (current->lighting)
@@ -2173,6 +2229,32 @@ void end_draw()
     }
 
     auto *dc = current->immediate;
+    const unsigned texture_mode = !srv ? 0 : current->texture_env == GL_DECAL ? 2 : 1;
+    auto &shader = current->pixel_shaders[current->fog_enabled][texture_mode];
+    if (!shader && !current->initialize_draw(&shader, texture_mode)) {
+        set_error(GL_INVALID_OPERATION);
+        return;
+    }
+    if (current->fog_enabled) {
+        if (!current->fog_buffer) {
+            D3D11_BUFFER_DESC desc = {};
+            desc.ByteWidth = sizeof(FogConstants);
+            desc.Usage = D3D11_USAGE_DEFAULT;
+            desc.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+            const HRESULT result = current->device->CreateBuffer(&desc, nullptr, &current->fog_buffer);
+            if (FAILED(result)) {
+                SetLastError(static_cast<DWORD>(result));
+                set_error(GL_INVALID_OPERATION);
+                return;
+            }
+        }
+        const auto &fog = current->fog;
+        // Match Mesa's finite linear coefficients when the start and end coincide.
+        const GLfloat scale = fog.start == fog.end ? 1.0f : -1.0f / (fog.end - fog.start);
+        FogConstants constants = {{}, scale, -fog.end * scale, fog.density, fog.mode};
+        memcpy(constants.color, fog.color, sizeof(constants.color));
+        dc->UpdateSubresource(current->fog_buffer, 0, nullptr, &constants, 0, 0);
+    }
     D3D11_MAPPED_SUBRESOURCE mapped = {};
     const HRESULT hr = dc->Map(current->vertex_buffer, 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped);
     if (FAILED(hr)) {
@@ -2240,7 +2322,9 @@ void end_draw()
     dc->IASetPrimitiveTopology(topology);
     dc->IASetVertexBuffers(0, 1, &current->vertex_buffer, &stride, &offset);
     dc->VSSetShader(current->vs, nullptr, 0);
-    dc->PSSetShader(srv ? current->texture_shader() : current->ps, nullptr, 0);
+    dc->PSSetShader(shader, nullptr, 0);
+    ID3D11Buffer *fog_buffer = current->fog_enabled ? current->fog_buffer : nullptr;
+    dc->PSSetConstantBuffers(0, 1, &fog_buffer);
     dc->PSSetShaderResources(0, 1, &srv);
     dc->PSSetSamplers(0, 1, &sampler);
     dc->RSSetState(raster);
@@ -2340,6 +2424,94 @@ GLboolean APIENTRY is_enabled(GLenum capability)
         return current->arrays.enabled & bit ? GL_TRUE : GL_FALSE;
     set_error(GL_INVALID_ENUM);
     return GL_FALSE;
+}
+
+void set_fog(GLenum name, const GLfloat *values)
+{
+    if (!outside_primitive())
+        return;
+    const GLfloat value = values[0];
+    GLfloat *destination;
+    switch (name) {
+    case GL_FOG_COLOR: destination = current->fog.color; break;
+    case GL_FOG_MODE:
+        if (value != GL_LINEAR && value != GL_EXP && value != GL_EXP2) {
+            set_error(GL_INVALID_ENUM);
+            return;
+        }
+        destination = &current->fog.mode;
+        break;
+    case GL_FOG_DENSITY:
+        if (value < 0) {
+            set_error(GL_INVALID_VALUE);
+            return;
+        }
+        destination = &current->fog.density;
+        break;
+    case GL_FOG_START: destination = &current->fog.start; break;
+    case GL_FOG_END: destination = &current->fog.end; break;
+    case GL_FOG_INDEX: destination = &current->fog_index; break;
+    default:
+        set_error(GL_INVALID_ENUM);
+        return;
+    }
+    ListCommand command{ListOp::fog, name};
+    const unsigned count = name == GL_FOG_COLOR ? 4 : 1;
+    std::copy_n(values, count, command.values);
+    if (record_list_command(std::move(command)))
+        return;
+    for (unsigned i = 0; i < count; ++i)
+        destination[i] = name == GL_FOG_COLOR ? clamp_color(values[i]) : values[i];
+}
+
+template<typename Scalar>
+void APIENTRY fog_scalar(GLenum name, Scalar value)
+{
+    if (!outside_primitive())
+        return;
+    if (name == GL_FOG_COLOR) {
+        set_error(GL_INVALID_ENUM);
+        return;
+    }
+    const GLfloat converted = static_cast<GLfloat>(value);
+    set_fog(name, &converted);
+}
+
+template<typename Scalar>
+void APIENTRY fog_vector(GLenum name, const Scalar *values)
+{
+    if (!outside_primitive())
+        return;
+    if (!values) {
+        set_error(GL_INVALID_VALUE);
+        return;
+    }
+    GLfloat converted[4];
+    const unsigned count = name == GL_FOG_COLOR ? 4 : 1;
+    for (unsigned i = 0; i < count; ++i) {
+        if constexpr (std::is_same_v<Scalar, GLint>)
+            converted[i] = name == GL_FOG_COLOR ?
+                static_cast<GLfloat>((2.0 * values[i] + 1.0) / 4294967295.0) :
+                static_cast<GLfloat>(values[i]);
+        else
+            converted[i] = values[i];
+    }
+    set_fog(name, converted);
+}
+
+void APIENTRY hint(GLenum target, GLenum mode)
+{
+    if (!outside_primitive())
+        return;
+    if ((target != GL_FOG_HINT && target != GL_PERSPECTIVE_CORRECTION_HINT) ||
+        (mode != GL_DONT_CARE && mode != GL_FASTEST && mode != GL_NICEST)) {
+        set_error(GL_INVALID_ENUM);
+        return;
+    }
+    if (record_list_command({ListOp::hint, target, mode}))
+        return;
+    // Perspective interpolation and per-fragment fog are used for all hint modes.
+    (target == GL_FOG_HINT ? current->fog_hint : current->perspective_hint) = mode;
 }
 
 void APIENTRY clear_depth(GLclampd value)
@@ -2659,6 +2831,8 @@ void replay_list(GLuint name)
         case ListOp::color: color4f(v[0], v[1], v[2], v[3]); break;
         case ListOp::material: materialfv(command.first, command.second, v); break;
         case ListOp::shade: shade_model(command.first); break;
+        case ListOp::fog: set_fog(command.first, v); break;
+        case ListOp::hint: hint(command.first, command.second); break;
         case ListOp::call: replay_list(command.first); break;
         case ListOp::enable: set_capability<true>(command.first); break;
         case ListOp::disable: set_capability<false>(command.first); break;
@@ -3007,6 +3181,11 @@ const osvgpu_gl_dispatch &dispatch()
         entries.slots[OSVGPU_GL_NORMAL3DV] = reinterpret_cast<PROC>(normal3v<GLdouble>);
         entries.slots[OSVGPU_GL_NORMAL3F] = reinterpret_cast<PROC>(normal3<GLfloat>);
         entries.slots[OSVGPU_GL_NORMAL3FV] = reinterpret_cast<PROC>(normal3v<GLfloat>);
+        entries.slots[OSVGPU_GL_FOGF] = reinterpret_cast<PROC>(fog_scalar<GLfloat>);
+        entries.slots[OSVGPU_GL_FOGFV] = reinterpret_cast<PROC>(fog_vector<GLfloat>);
+        entries.slots[OSVGPU_GL_FOGI] = reinterpret_cast<PROC>(fog_scalar<GLint>);
+        entries.slots[OSVGPU_GL_FOGIV] = reinterpret_cast<PROC>(fog_vector<GLint>);
+        entries.slots[OSVGPU_GL_HINT] = reinterpret_cast<PROC>(hint);
         entries.slots[OSVGPU_GL_LIGHTF] = reinterpret_cast<PROC>(lightf);
         entries.slots[OSVGPU_GL_LIGHTFV] = reinterpret_cast<PROC>(lightfv);
         entries.slots[OSVGPU_GL_MATERIALF] = reinterpret_cast<PROC>(materialf);
