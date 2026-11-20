@@ -375,6 +375,21 @@ static inline int osvgpu_array_layout_from_resource(const osvgpu_umd_resource_de
     return 0;
 }
 
+/* RG32F array writes reuse the single-target encoder. Its allocation view
+ * requires a page-aligned base and span. Storage-only arrays may have a
+ * smaller alignment and remain valid for upload and staging copies. */
+static inline int osvgpu_rg32_render_slice(const osvgpu_umd_resource_desc *desc,
+    uint32_t selector, struct osvgpu_array_span *span)
+{
+    struct osvgpu_mip_layout layout;
+    if (desc->format != OSVGPU_DXGI_FORMAT_RG32_FLOAT || !selector ||
+        osvgpu_array_layout_from_resource(desc, &layout) ||
+        layout.bytes % OSVGPU_PAGE_BYTES)
+        return -1;
+    return osvgpu_array_span_make(&layout, osvgpu_umd_layer_count(desc->flags),
+        desc->allocation_bytes, selector - 1, span);
+}
+
 /* Byte position of a validated color texel within an Ada/Turing 2D GOB.
  * Callers must obtain the layout from osvgpu_color_mip_layout_make. This helper
  * never addresses row padding or another mip for out-of-range coordinates. */

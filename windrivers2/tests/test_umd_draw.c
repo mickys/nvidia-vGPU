@@ -3088,7 +3088,7 @@ int main(int argc, char **argv)
     device.raster_state=NULL;expected_flags=OSVGPU_DRAW_CULL_BACK;
     assert(osvgpu_build_draw(&device,3,2)==S_OK && submitted==4);
     expect_clear=TRUE;FLOAT color[4]={1,0,0,1};
-    assert(osvgpu_submit_graphics_clear(&device,&target,color,OSVGPU_WDDM_COMMAND_CLEAR_TARGET)==S_OK);
+    assert(osvgpu_submit_graphics_clear(&device,&target,color,OSVGPU_WDDM_COMMAND_CLEAR_TARGET,0)==S_OK);
     assert(submitted==5 && !device.render_pending);
     expect_clear=FALSE;expect_cbuf=TRUE;
     osvgpu_umd_resource cb={0};cb.magic=OSVGPU_UMD_RESOURCE_HANDLE_MAGIC;

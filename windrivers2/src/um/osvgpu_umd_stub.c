@@ -2016,6 +2016,12 @@ static BOOL osvgpu_validate_bc_resource(const osvgpu_umd_device *device,
     return TRUE;
 }
 
+/* A private depth-only R32_TYPELESS resource has one supported view: D32_FLOAT. */
+static DXGI_FORMAT osvgpu_depth_storage_format(DXGI_FORMAT format)
+{
+    return format == DXGI_FORMAT_R32_TYPELESS ? DXGI_FORMAT_D32_FLOAT : format;
+}
+
 static SIZE_T APIENTRY osvgpu_calc_private_resource_size(
     D3D10DDI_HDEVICE device_handle,
     CONST D3D10DDIARG_CREATERESOURCE *args)
@@ -2105,7 +2111,8 @@ static SIZE_T APIENTRY osvgpu_calc_private_resource_size(
             return (SIZE_T)-1;
         return sizeof(osvgpu_umd_resource);
     }
-    if (osvgpu_depth_sample_bytes(args->Format)) {
+    const DXGI_FORMAT depth_format = osvgpu_depth_storage_format(args->Format);
+    if (osvgpu_depth_sample_bytes(depth_format)) {
         struct osvgpu_mip_level level;
         if (!args->pMipInfoList || args->MipLevels != 1 || args->ArraySize != 1 ||
             args->SampleDesc.Count != 1 || args->SampleDesc.Quality ||
@@ -2113,7 +2120,7 @@ static SIZE_T APIENTRY osvgpu_calc_private_resource_size(
             args->BindFlags != D3D10_DDI_BIND_DEPTH_STENCIL ||
             args->MapFlags || args->MiscFlags || args->pPrimaryDesc ||
             args->pInitialDataUP || args->pMipInfoList[0].TexelDepth != 1 ||
-            osvgpu_depth_layout_make(args->Format, args->pMipInfoList[0].TexelWidth,
+            osvgpu_depth_layout_make(depth_format, args->pMipInfoList[0].TexelWidth,
                 args->pMipInfoList[0].TexelHeight, &level))
             return (SIZE_T)-1;
         return sizeof(osvgpu_umd_resource);
@@ -2449,9 +2456,10 @@ static void APIENTRY osvgpu_create_resource(
         resource->desc.flags = OSVGPU_UMD_RESOURCE_RGBA8_4X;
         pitch = mip_layout.levels[0].row_bytes;
         allocation_bytes = (mip_layout.bytes + 4095u) & ~(SIZE_T)4095u;
-    } else if (osvgpu_depth_sample_bytes(args->Format)) {
+    } else if (osvgpu_depth_sample_bytes(osvgpu_depth_storage_format(args->Format))) {
         struct osvgpu_mip_level level;
-        if (osvgpu_depth_layout_make(args->Format, resource->desc.width,
+        resource->desc.format = osvgpu_depth_storage_format(args->Format);
+        if (osvgpu_depth_layout_make(resource->desc.format, resource->desc.width,
                 resource->desc.height, &level)) { status=E_INVALIDARG; goto failed; }
         resource->desc.flags = OSVGPU_UMD_RESOURCE_DEPTH;
         pitch = level.row_bytes;
@@ -2863,7 +2871,7 @@ static void APIENTRY osvgpu_destroy_rtv(
  * scheduler-tracked write fence before exposing it to the CPU. */
 static HRESULT osvgpu_submit_graphics_clear(
     osvgpu_umd_device *device, osvgpu_umd_resource *resource,
-    const FLOAT color[4], UINT operation)
+    const FLOAT color[4], UINT operation, UINT target_slice)
 {
     osvgpu_wddm_command command;
     if (device == NULL || resource == NULL || color == NULL ||
@@ -2882,6 +2890,7 @@ static HRESULT osvgpu_submit_graphics_clear(
     command.height = resource->desc.height;
     command.pitch = resource->desc.pitch;
     command.format = resource->desc.format;
+    command.reserved = target_slice;
     memcpy(command.rgba, color, sizeof(command.rgba));
     memset(&device->allocation_list[0], 0, sizeof(device->allocation_list[0]));
     device->allocation_list[0].hAllocation = resource->allocation;
@@ -2920,7 +2929,7 @@ static void APIENTRY osvgpu_clear_dsv(D3D10DDI_HDEVICE handle,
         memcpy(&value[2], &aspects, sizeof(aspects));
     }
     if (SUCCEEDED(status))
-        status = osvgpu_submit_graphics_clear(device, view->resource, value, OSVGPU_WDDM_COMMAND_CLEAR_DEPTH);
+        status = osvgpu_submit_graphics_clear(device, view->resource, value, OSVGPU_WDDM_COMMAND_CLEAR_DEPTH, 0);
     if (FAILED(status)) osvgpu_shader_error(device);
 }
 
@@ -2949,11 +2958,16 @@ static void APIENTRY osvgpu_clear_rtv(
         device->callbacks->pfnRenderCb == NULL)
         return;
     resource = view->resource;
+    UINT target_slice = 0;
     if (resource->desc.flags & OSVGPU_UMD_RESOURCE_TILED_ARRAY) {
-        device->last_error = DXGI_ERROR_UNSUPPORTED;
-        if (device->core_callbacks && device->core_callbacks->pfnSetErrorCb)
-            device->core_callbacks->pfnSetErrorCb(device->runtime_core, device->last_error);
-        return;
+        struct osvgpu_array_span span;
+        if (osvgpu_rg32_render_slice(&resource->desc, view->layer + 1, &span)) {
+            device->last_error = DXGI_ERROR_UNSUPPORTED;
+            if (device->core_callbacks && device->core_callbacks->pfnSetErrorCb)
+                device->core_callbacks->pfnSetErrorCb(device->runtime_core, device->last_error);
+            return;
+        }
+        target_slice = view->layer + 1;
     }
     status = osvgpu_submit_pending_render(device);
     if (FAILED(status)) {
@@ -2961,7 +2975,7 @@ static void APIENTRY osvgpu_clear_rtv(
         return;
     }
     osvgpu_umd_resource *clear_target = resource;
-    if ((resource->desc.flags >> OSVGPU_UMD_RESOURCE_MIP_SHIFT) > 1)
+    if (osvgpu_umd_mip_count(resource->desc.flags) > 1)
         status = osvgpu_get_tiled_render_backing(resource, view->mip, &clear_target);
     if (SUCCEEDED(status)) status = osvgpu_make_resource_resident(clear_target);
     FLOAT encoded[4];
@@ -2974,7 +2988,7 @@ static void APIENTRY osvgpu_clear_rtv(
     }
     if (SUCCEEDED(status)) {
         status = osvgpu_submit_graphics_clear(device, clear_target, clear_color,
-            OSVGPU_WDDM_COMMAND_CLEAR_TARGET);
+            OSVGPU_WDDM_COMMAND_CLEAR_TARGET, target_slice);
         /* A failed internal submission has no runtime fence to retain it. */
         if (FAILED(status) && resource->desc.flags == OSVGPU_UMD_RESOURCE_RGBA8_4X)
             device->render_pending = FALSE;

@@ -44,6 +44,9 @@ int osvgpu_encode_c997_depth_clear(uint64_t gpu_va, uint32_t width,
 #define OSVGPU_DRAW_SAMPLE_MASK_SHIFT 9u
 #define OSVGPU_DRAW_SAMPLE_MASK (0xfu << OSVGPU_DRAW_SAMPLE_MASK_SHIFT)
 #define OSVGPU_DRAW_FLAGS_MASK (31u | OSVGPU_DRAW_NO_DEPTH_CLIP | OSVGPU_DRAW_SMOOTH_LINE | OSVGPU_DRAW_DEPTH_ONLY | OSVGPU_DRAW_SAMPLE_MASK)
+/* Render-only selector. Zero is ordinary storage; 1..3 are RG32F slices 0..2. */
+#define OSVGPU_DRAW_RT_LAYER_SHIFT 13u
+#define OSVGPU_DRAW_RT_LAYER_MASK (3u << OSVGPU_DRAW_RT_LAYER_SHIFT)
 /* Render-only flag. The last allocation is the writable linear surface. */
 #define OSVGPU_DRAW_BATCHED_BACKING 32u
 #define OSVGPU_DRAW_INVALID (-1)

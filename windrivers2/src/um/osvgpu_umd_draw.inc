@@ -305,8 +305,14 @@ static HRESULT osvgpu_build_draw_internal(osvgpu_umd_device *device,UINT count,U
         (depth_only ? target->desc.flags!=OSVGPU_UMD_RESOURCE_DEPTH :
          !osvgpu_color_texel_bytes(target->desc.format)))
         return OSVGPU_DRAW_REJECTION();
-    if (target->desc.flags & OSVGPU_UMD_RESOURCE_TILED_ARRAY)
-        return OSVGPU_DRAW_REJECTION();
+    UINT target_slice = 0;
+    if (target->desc.flags & OSVGPU_UMD_RESOURCE_TILED_ARRAY) {
+        struct osvgpu_array_span span;
+        if (!indexed || depth_only || mrt || gs ||
+            osvgpu_rg32_render_slice(&target->desc, view->layer + 1, &span))
+            return OSVGPU_DRAW_REJECTION();
+        target_slice = view->layer + 1;
+    }
     if (gs && (target->desc.flags ||
         device->render_targets[0]->format != DXGI_FORMAT_R8G8B8A8_UNORM))
         return OSVGPU_DRAW_REJECTION();
@@ -320,10 +326,11 @@ static HRESULT osvgpu_build_draw_internal(osvgpu_umd_device *device,UINT count,U
     if(!osvgpu_blend_packet(device,0,&command.blend))return OSVGPU_DRAW_REJECTION();
     command.magic=OSVGPU_WDDM_COMMAND_MAGIC;command.version=OSVGPU_WDDM_COMMAND_VERSION;
     command.size=sizeof(command);command.operation=OSVGPU_WDDM_COMMAND_DRAW;
+    command.flags |= target_slice << OSVGPU_DRAW_RT_LAYER_SHIFT;
     if (msaa && active_samples != 0xfu)
         command.flags |= active_samples << OSVGPU_DRAW_SAMPLE_MASK_SHIFT;
     const BOOL mip_backing = !depth_only &&
-        (target->desc.flags >> OSVGPU_UMD_RESOURCE_MIP_SHIFT) > 1;
+        osvgpu_umd_mip_count(target->desc.flags) > 1;
     osvgpu_umd_resource *backing = NULL;
     if (mrt && mip_backing) return OSVGPU_DRAW_REJECTION();
     if (mip_backing) {
@@ -483,6 +490,7 @@ static HRESULT osvgpu_build_draw_internal(osvgpu_umd_device *device,UINT count,U
     BOOL textured_active=FALSE;
     status=osvgpu_draw_textures(device,&textured.textures,resources,&references,target,target_mip,&textured_active);
     if(FAILED(status))return status;
+    if (target_slice && textured_active) return OSVGPU_DRAW_REJECTION();
     struct osvgpu_wddm_indexed_mrt_draw indexed_mrt_packet={0};
     struct osvgpu_wddm_mrt_draw *mrt_packet=&indexed_mrt_packet.mrt;
     if(mrt){

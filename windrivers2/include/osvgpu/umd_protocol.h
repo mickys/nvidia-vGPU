@@ -174,7 +174,7 @@ typedef struct osvgpu_wddm_command {
     uint32_t height;
     uint32_t pitch;
     uint32_t format;
-    uint32_t reserved;
+    uint32_t reserved; /* CLEAR_TARGET: RG32F array slice plus one, otherwise zero. */
     uint32_t rgba[4];
 } osvgpu_wddm_command;
 

@@ -6132,6 +6132,24 @@ static NTSTATUS APIENTRY osvgpu_wddm_destroy_context(HANDLE context_handle)
 /* Accept one bounded UMD clear command. The UMD supplies an allocation-list
  * index, never a GPU address. Emit a native NV9097 stream using the GPUVA
  * assigned to that KMD-owned allocation. */
+/* Resolve an RTV slice from the private allocation and its pinned extent.
+ * The existing single-target encoders receive only this layer's address. */
+static BOOLEAN osvgpu_wddm_rg32_render_slice(const osvgpu_wddm_allocation *allocation,
+    ULONG selector, ULONGLONG *address, ULONG *bytes)
+{
+    struct osvgpu_array_span span;
+    const ULONGLONG base = allocation->gpu_virtual_address;
+    if (!OSVGPU_INTERNAL_RG32_ARRAY_STORAGE || allocation->is_standard ||
+        MmGetMdlByteCount(allocation->backing_mdl) != allocation->desc.allocation_bytes ||
+        !base || base % OSVGPU_PAGE_BYTES || base >= OSVGPU_GPFIFO_GPU_VA_LIMIT ||
+        allocation->desc.allocation_bytes > OSVGPU_GPFIFO_GPU_VA_LIMIT - base ||
+        osvgpu_rg32_render_slice(&allocation->desc, selector, &span))
+        return FALSE;
+    *address = base + span.begin;
+    *bytes = span.end - span.begin;
+    return TRUE;
+}
+
 static NTSTATUS APIENTRY osvgpu_wddm_render_clear_only(
     HANDLE context_handle, INOUT_PDXGKARG_RENDER args)
 {
@@ -6176,7 +6194,7 @@ static NTSTATUS APIENTRY osvgpu_wddm_render_clear_only(
         command.size != sizeof(command) ||
         (!depth && (command.operation != OSVGPU_WDDM_COMMAND_CLEAR_TARGET ||
                     osvgpu_bgrx8_format(command.format))) ||
-        command.allocation_index != 0 || command.reserved != 0 ||
+        command.allocation_index != 0 || (depth && command.reserved) ||
         command.width == 0 || command.height == 0 ||
         command.width > 0xffffu || command.height > 0xffffu ||
         !texel_bytes || command.pitch < (ULONGLONG)command.width * texel_bytes ||
@@ -6206,6 +6224,14 @@ static NTSTATUS APIENTRY osvgpu_wddm_render_clear_only(
 
     BOOLEAN tiled = !depth && allocation->desc.flags ==
         (OSVGPU_UMD_RESOURCE_TILED_MIPS | (1u << OSVGPU_UMD_RESOURCE_MIP_SHIFT));
+    ULONGLONG target_address = allocation->gpu_virtual_address;
+    ULONG target_bytes = allocation->desc.allocation_bytes;
+    if (command.reserved) {
+        if (!osvgpu_wddm_rg32_render_slice(allocation, command.reserved,
+                &target_address, &target_bytes))
+            return STATUS_INVALID_PARAMETER;
+        tiled = TRUE;
+    }
     BOOLEAN msaa = !depth && allocation->desc.flags == OSVGPU_UMD_RESOURCE_RGBA8_4X;
     if (msaa && (allocation->is_standard ||
         command.format != OSVGPU_ESCAPE_FORMAT_R8G8B8A8_UNORM ||
@@ -6223,8 +6249,8 @@ static NTSTATUS APIENTRY osvgpu_wddm_render_clear_only(
          msaa ? osvgpu_encode_c997_rgba8_4x_clear(allocation->gpu_virtual_address,
             command.pitch, command.width, command.height, allocation->desc.allocation_bytes,
             command.rgba, push, RTL_NUMBER_OF(push), &clear_dwords) :
-         tiled ? osvgpu_encode_c997_tiled_color_clear(allocation->gpu_virtual_address,
-            command.pitch, command.width, command.height, allocation->desc.allocation_bytes,
+         tiled ? osvgpu_encode_c997_tiled_color_clear(target_address,
+            command.pitch, command.width, command.height, target_bytes,
             command.format, command.rgba, push, RTL_NUMBER_OF(push), &clear_dwords) :
          osvgpu_encode_c997_linear_color_clear(
             allocation->gpu_virtual_address, command.pitch, command.width,
@@ -6272,7 +6298,7 @@ static NTSTATUS APIENTRY osvgpu_wddm_render_clear_only(
     osvgpu_wddm_record_qword(L"RenderClearDmaUsedBytesTrace",
                              clear_dwords * sizeof(ULONG));
     osvgpu_wddm_record_qword(L"RenderClearEmbeddedGpuVaTrace",
-                             allocation->gpu_virtual_address);
+                             target_address);
     osvgpu_wddm_record_qword(L"WddmRenderRejectStageTrace", 0u);
     return STATUS_SUCCESS;
 }
@@ -6347,6 +6373,19 @@ static BOOLEAN osvgpu_wddm_mrt_write_access(const struct osvgpu_wddm_mrt_draw *m
 
 /* Resolve every address through the OS-owned allocation list before encoding
  * an experimental resource-free draw into the scheduler DMA buffer. */
+static BOOLEAN osvgpu_wddm_draw_render_slice(struct osvgpu_draw_allocation *view,
+    const osvgpu_wddm_allocation *allocation, ULONG selector)
+{
+    ULONGLONG address;
+    ULONG bytes;
+    if (!osvgpu_wddm_rg32_render_slice(allocation, selector, &address, &bytes))
+        return FALSE;
+    view->gpu_va = address;
+    view->bytes = bytes;
+    view->flags = OSVGPU_UMD_RESOURCE_TILED_MIPS | (1u << OSVGPU_UMD_RESOURCE_MIP_SHIFT);
+    return TRUE;
+}
+
 static NTSTATUS osvgpu_wddm_render_draw(HANDLE context_handle, INOUT_PDXGKARG_RENDER args, ULONG operation)
 {
     osvgpu_wddm_context *context = context_handle;
@@ -6510,7 +6549,18 @@ static NTSTATUS osvgpu_wddm_render_textured_private(HANDLE context_handle, INOUT
     const BOOLEAN batched = (draw->flags & OSVGPU_DRAW_BATCHED_BACKING) != 0;
     if (draw->operation != operation || (mrt && batched)) return STATUS_INVALID_PARAMETER;
     const UINT draw_allocations = args->AllocationListSize - (batched ? 1u : 0u);
-    draw->flags &= ~OSVGPU_DRAW_BATCHED_BACKING;
+    const ULONG slice = (draw->flags & OSVGPU_DRAW_RT_LAYER_MASK) >> OSVGPU_DRAW_RT_LAYER_SHIFT;
+    if (slice && (!indexed || batched || (draw->flags & OSVGPU_DRAW_DEPTH_ONLY) ||
+                  draw->target >= draw_allocations))
+        return STATUS_INVALID_PARAMETER;
+    if (slice) {
+        /* Array writes are admitted for texture-free geometry only. */
+        for (UINT stage = 0; stage < 2; ++stage)
+            for (UINT word = 0; word < 4; ++word)
+                if (textures->srv_mask[stage][word])
+                    return STATUS_NOT_SUPPORTED;
+    }
+    draw->flags &= ~(OSVGPU_DRAW_BATCHED_BACKING | OSVGPU_DRAW_RT_LAYER_MASK);
     BOOLEAN has_bc3_allocation = FALSE;
     RtlZeroMemory(views, OSVGPU_DRAW_MAX_ALLOCATIONS*sizeof(*views));
     for (UINT i = 0; i < args->AllocationListSize; ++i) {
@@ -6520,7 +6570,8 @@ static NTSTATUS osvgpu_wddm_render_textured_private(HANDLE context_handle, INOUT
             !allocation->backing_mdl)
             return STATUS_INVALID_PARAMETER;
         if ((allocation->desc.flags & OSVGPU_UMD_RESOURCE_TILED_ARRAY) &&
-            allocation->desc.format == OSVGPU_DXGI_FORMAT_RG32_FLOAT)
+            allocation->desc.format == OSVGPU_DXGI_FORMAT_RG32_FLOAT &&
+            (!slice || i != draw->target))
             return STATUS_NOT_SUPPORTED;
         if ((allocation->desc.flags & OSVGPU_UMD_RESOURCE_TILED_ARRAY) &&
             (allocation->desc.version != OSVGPU_UMD_RESOURCE_TILED_ARRAY_VERSION ||
@@ -6549,6 +6600,9 @@ static NTSTATUS osvgpu_wddm_render_textured_private(HANDLE context_handle, INOUT
         views[i].height = allocation->desc.height;
         views[i].pitch = allocation->desc.pitch;
         views[i].format = allocation->desc.format;
+        if (slice && i == draw->target &&
+            !osvgpu_wddm_draw_render_slice(&views[i], allocation, slice))
+            return STATUS_INVALID_PARAMETER;
     }
     result = mrt ? osvgpu_textured_mrt_draw_validate(mrt_packet,packet_bytes,views,draw_allocations,&reason) :
         indexed ? osvgpu_indexed_draw_validate(index_packet,packet_bytes,views,draw_allocations,&reason) :
