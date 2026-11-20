@@ -536,6 +536,25 @@ static void check_vidpn_timing(void)
     CHECK(commit(&adapter, &functional) == STATUS_NOT_SUPPORTED);
     CHECK(!vidpn_refs && period == 165792 && arms == 4);
 
+    *signal = edid_signal;
+    primary.is_primary = TRUE;
+    osvgpu_wddm_allocation replacement = primary;
+    CHECK(bind(&adapter, &address) == STATUS_SUCCESS);
+    DXGKARG_COMMITVIDPN rebinding = functional;
+    rebinding.hPrimaryAllocation = &primary;
+    CHECK(commit(&adapter, &rebinding) == STATUS_SUCCESS);
+    CHECK(adapter.display_primary_address == 0x1234000);
+    rebinding.hPrimaryAllocation = &replacement;
+    CHECK(commit(&adapter, &rebinding) == STATUS_SUCCESS);
+    CHECK(adapter.display_primary_allocation == &replacement && adapter.display_primary_address == 0);
+    address.hAllocation = &replacement;
+    address.PrimaryAddress.QuadPart = 0x1345000;
+    CHECK(bind(&adapter, &address) == STATUS_SUCCESS);
+    clock_ticks += period;
+    osvgpu_wddm_vsync_timer((PEX_TIMER)&vsync, &adapter);
+    CHECK(reported_address == 0x1345000);
+    puts("CommitVidPn replacement invalidates old offset, legacy bind publishes new offset");
+
     clock_ticks = arms = cancels = reports = dpc_requests = 0;
     printf("WDDM EDID commit, refresh switch, visibility, power and withdrawal passed\n");
 }

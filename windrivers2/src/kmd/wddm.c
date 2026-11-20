@@ -4241,10 +4241,15 @@ static NTSTATUS APIENTRY osvgpu_wddm_set_vidpn_source_address(
         status = STATUS_INVALID_PARAMETER;
         goto done;
     }
+    /* Only the PASSIVE_LEVEL mode-set path reaches publication. Use the
+     * same lock as the software vblank reporter and allocation retirement. */
+    KIRQL old_irql;
+    KeAcquireSpinLock(&adapter->vsync_lock, &old_irql);
     adapter->display_primary_address =
         (ULONGLONG)args->PrimaryAddress.QuadPart;
     InterlockedExchangePointer(&adapter->display_primary_allocation,
                                 allocation);
+    KeReleaseSpinLock(&adapter->vsync_lock, old_irql);
 done:
     osvgpu_wddm_record_qword(L"SetVidPnSourceAddressStatusTrace", status);
     return osvgpu_wddm_mode_result(7, status);
@@ -4392,8 +4397,12 @@ static NTSTATUS APIENTRY osvgpu_wddm_commit_vidpn(
         InterlockedExchangePointer(&adapter->display_primary_allocation, NULL);
         adapter->display_primary_address = 0;
     } else {
-        if (primary != NULL)
-            InterlockedExchangePointer(&adapter->display_primary_allocation, primary);
+        if (primary != NULL &&
+            InterlockedExchangePointer(&adapter->display_primary_allocation, primary) != primary) {
+            /* CommitVidPn has no segment offset for the replacement.
+             * The next source-address callback publishes that offset. */
+            adapter->display_primary_address = 0;
+        }
         adapter->display_mode_active = !args->Flags.PathPoweredOff;
     }
     if (adapter->vsync_enabled && adapter->vsync_timer != NULL) {
@@ -5876,8 +5885,12 @@ static NTSTATUS APIENTRY osvgpu_wddm_destroy_allocation(
     for (i = 0; i < args->NumAllocations; ++i) {
         osvgpu_wddm_allocation *allocation =
             (osvgpu_wddm_allocation *)args->pAllocationList[i];
-        (void)InterlockedCompareExchangePointer(
-            &adapter->display_primary_allocation, NULL, allocation);
+        KIRQL old_irql;
+        KeAcquireSpinLock(&adapter->vsync_lock, &old_irql);
+        if (InterlockedCompareExchangePointer(
+                &adapter->display_primary_allocation, NULL, allocation) == allocation)
+            adapter->display_primary_address = 0;
+        KeReleaseSpinLock(&adapter->vsync_lock, old_irql);
         NTSTATUS status = osvgpu_wddm_free_gpu_backing(adapter, allocation);
         if (!NT_SUCCESS(status)) {
             ExReleaseFastMutex(&adapter->escape_mutex);

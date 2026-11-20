@@ -30,7 +30,7 @@ for name in (
     "destroy_allocation", "open_allocation",
     "close_allocation", "copy_surface", "control_etw_logging", "present_rect_valid",
     "present_describe", "present",
-    "bc1_draw_allocation", "bc3_srgb_draw_allowed", "patch_dma_buffer", "set_vidpn_source_address", "system_display_write",
+    "bc1_draw_allocation", "bc3_srgb_draw_allowed", "patch_dma_buffer", "set_vidpn_source_address", "system_display_write", "report_vsync",
 ):
     print(re.search(
         rf"^static [^\n]*\bosvgpu_wddm_{name}\([^;{{]*\{{.*?^\}}",

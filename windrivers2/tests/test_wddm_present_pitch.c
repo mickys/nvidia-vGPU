@@ -24,6 +24,8 @@ int __cdecl puts(const char *);
 typedef struct {
     LIST_ENTRY allocations;
     FAST_MUTEX escape_mutex;
+    KSPIN_LOCK vsync_lock;
+    volatile LONG vsync_report_count;
     DXGKRNL_INTERFACE dxgk;
     ULONG *message_page, *send_page;
     BOOLEAN rpc_poisoned;
@@ -47,6 +49,9 @@ static unsigned acquired, released, unlocked, mdl_frees, allocation_frees, resou
 static osvgpu_wddm_allocation *retiring;
 static unsigned owned_unmaps, owned_page_frees, owned_mdl_frees;
 static unsigned freed_backings;
+static BOOLEAN fail_free_backing_once;
+static unsigned vsync_lock_depth;
+static ULONGLONG reported_primary_address;
 static volatile LONG osvgpu_wddm_allocation_callback_sequence;
 static volatile LONG osvgpu_wddm_present_call_count;
 static volatile LONG osvgpu_wddm_present_etw_enabled;
@@ -177,6 +182,18 @@ static PVOID allocate_pool(SIZE_T bytes)
 #define MmProbeAndLockPages(mdl, mode, operation) probe_external(mdl, mode, operation)
 #define ExAllocatePool2(flags, bytes, tag) allocate_pool(bytes)
 #define ExAcquireFastMutex(mutex) ((void)(mutex))
+#undef KeAcquireSpinLock
+#undef KeReleaseSpinLock
+#define KeAcquireSpinLock(lock, irql) do { (void)(lock); CHECK(vsync_lock_depth++ == 0); *(irql) = PASSIVE_LEVEL; } while (0)
+#define KeReleaseSpinLock(lock, irql) do { (void)(lock); (void)(irql); CHECK(vsync_lock_depth-- == 1); } while (0)
+
+static VOID APIENTRY notify_primary_vsync(HANDLE device, DXGKARGCB_NOTIFY_INTERRUPT_DATA *data)
+{
+    CHECK(device && data->InterruptType == DXGK_INTERRUPT_CRTC_VSYNC &&
+        data->CrtcVsync.VidPnTargetId == 0);
+    reported_primary_address = data->CrtcVsync.PhysicalAddress.QuadPart;
+}
+
 #define ExReleaseFastMutex(mutex) ((void)(mutex))
 #define MmIsAddressValid(address) ((address) != NULL)
 static void unmap_owned(PVOID address, PMDL mdl);
@@ -251,7 +268,11 @@ static NTSTATUS osvgpu_wddm_allocate_gpu_backing(osvgpu_wddm_adapter *adapter,
 static NTSTATUS osvgpu_wddm_free_gpu_backing(osvgpu_wddm_adapter *adapter,
     osvgpu_wddm_allocation *allocation)
 {
-    CHECK(adapter && allocation == retiring && allocation->gpu_virtual_address);
+    CHECK(adapter && allocation == retiring && allocation->gpu_virtual_address && !vsync_lock_depth);
+    if (fail_free_backing_once) {
+        fail_free_backing_once = FALSE;
+        return STATUS_UNSUCCESSFUL;
+    }
     allocation->gpu_virtual_address = 0;
     ++freed_backings;
     return STATUS_SUCCESS;
@@ -1047,6 +1068,9 @@ static void check_primary_rebind(osvgpu_wddm_device *device,
         .Flags.ModeChange = 1,
     };
     testing_rebind = TRUE;
+    const DXGKRNL_INTERFACE saved = adapter->dxgk;
+    adapter->dxgk.DeviceHandle = adapter;
+    adapter->dxgk.DxgkCbNotifyInterrupt = notify_primary_vsync;
     CHECK(count > 0);
     for (unsigned i = 0; i < count; ++i) {
         const ULONG width = widths[i];
@@ -1086,6 +1110,7 @@ static void check_primary_rebind(osvgpu_wddm_device *device,
         CHECK(osvgpu_wddm_set_vidpn_source_address(adapter, &address) == STATUS_SUCCESS);
         CHECK(adapter->display_primary_allocation == current &&
             adapter->display_primary_address == (i + 1) * PAGE_SIZE);
+        CHECK(osvgpu_wddm_report_vsync(adapter) && reported_primary_address == (i + 1) * PAGE_SIZE);
         RtlFillMemory(backing, desc.allocation_bytes, 0xa5);
         for (ULONG y = 0; y < height; ++y)
             for (ULONG x = 0; x < RTL_NUMBER_OF(pixels[0]); ++x)
@@ -1098,6 +1123,24 @@ static void check_primary_rebind(osvgpu_wddm_device *device,
             CHECK(backing[x] == 0xa5a5a5a5);
 
         if (previous) {
+            if (width == widths[i - 1]) {
+                DXGKARG_SETVIDPNSOURCEADDRESS alternate = address;
+                alternate.hAllocation = previous;
+                alternate.PrimaryAddress.QuadPart = i * PAGE_SIZE;
+                CHECK(osvgpu_wddm_set_vidpn_source_address(adapter, &alternate) == STATUS_SUCCESS);
+                CHECK(adapter->display_primary_allocation == previous &&
+                    osvgpu_wddm_report_vsync(adapter) && reported_primary_address == i * PAGE_SIZE);
+                const ULONG format = current->desc.format;
+                current->desc.format = OSVGPU_ESCAPE_FORMAT_R8G8B8A8_UNORM;
+                CHECK(osvgpu_wddm_set_vidpn_source_address(adapter, &address) == STATUS_INVALID_PARAMETER);
+                CHECK(adapter->display_primary_allocation == previous &&
+                    osvgpu_wddm_report_vsync(adapter) && reported_primary_address == i * PAGE_SIZE);
+                current->desc.format = format;
+                CHECK(osvgpu_wddm_set_vidpn_source_address(adapter, &address) == STATUS_SUCCESS);
+                CHECK(adapter->display_primary_allocation == current &&
+                    osvgpu_wddm_report_vsync(adapter) && reported_primary_address == (i + 1) * PAGE_SIZE);
+                puts("800x600 primary A/B/A/B mode publication, invalid format refusal and retry pass");
+            }
             for (ULONG y = 0; y < height; ++y)
                 for (ULONG x = 0; x < widths[i - 1]; ++x)
                     CHECK(previous_pixels[y * widths[i - 1] + x] == ((i << 24) | (y << 12) | x));
@@ -1108,6 +1151,7 @@ static void check_primary_rebind(osvgpu_wddm_device *device,
             CHECK(adapter->display_primary_allocation == current &&
                 freed_backings == initial_frees + i && owned_page_frees == initial_owned_frees + i &&
                 allocation_frees == initial_objects + i);
+            CHECK(osvgpu_wddm_report_vsync(adapter) && reported_primary_address == (i + 1) * PAGE_SIZE);
             CHECK(!previous->magic && !previous->backing_mdl && !previous->backing_system_address);
             CHECK(previous_pixels[0] == 0xdddddddd);
         }
@@ -1118,7 +1162,14 @@ static void check_primary_rebind(osvgpu_wddm_device *device,
     HANDLE handle = previous;
     DXGKARG_DESTROYALLOCATION destroy = {.NumAllocations = 1, .pAllocationList = &handle};
     retiring = previous;
+    fail_free_backing_once = TRUE;
+    CHECK(osvgpu_wddm_destroy_allocation(adapter, &destroy) == STATUS_UNSUCCESSFUL);
+    CHECK(previous->magic && previous->backing_mdl && previous->backing_system_address && !fail_free_backing_once);
+    CHECK(freed_backings == initial_frees + count - 1 && !adapter->display_primary_allocation);
+    CHECK(osvgpu_wddm_report_vsync(adapter) && reported_primary_address == 0);
     CHECK(osvgpu_wddm_destroy_allocation(adapter, &destroy) == STATUS_SUCCESS);
+    CHECK(osvgpu_wddm_report_vsync(adapter) && reported_primary_address == 0);
+    puts("Selected retirement clears vblank offset, failed backing free retains pages, retry releases once");
     CHECK(adapter->display_primary_allocation == NULL &&
         freed_backings == initial_frees + count && owned_page_frees == initial_owned_frees + count &&
         allocation_frees == initial_objects + count);
@@ -1127,6 +1178,7 @@ static void check_primary_rebind(osvgpu_wddm_device *device,
     CHECK(unlocked == initial_unlocked && mdl_frees == initial_mdl_frees);
     CHECK(!previous->magic && !previous->backing_mdl && !previous->backing_system_address);
     CHECK(owned_unmaps == owned_page_frees && owned_page_frees == owned_mdl_frees);
+    adapter->dxgk = saved;
     testing_rebind = FALSE;
     printf("Standard primary %lux%lu, %u bindings: pixels, alias reopen and owned retirement pass\n",
         widths[0], height, count);
