@@ -22,14 +22,28 @@ def main():
 #include <assert.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <wchar.h>
+
+#include "osvgpu/wire.h"
 
 #define TRUE 1
 #define FALSE 0
 #define VOID void
 typedef int KIRQL;
 typedef void *PEX_TIMER;
+typedef int32_t NTSTATUS;
+typedef uint32_t ULONG, *PULONG;
+typedef unsigned char *PUCHAR;
+typedef uint64_t ULONGLONG;
+typedef struct { int64_t QuadPart; } LARGE_INTEGER;
+#define STATUS_SUCCESS 0
+#define STATUS_PENDING 0x103
+#define STATUS_DEVICE_CONFIGURATION_ERROR ((NTSTATUS)0xc0000182u)
+#define STATUS_INSUFFICIENT_RESOURCES ((NTSTATUS)0xc000009au)
+#define PAGE_SHIFT 12
 typedef struct {
     int rings_published;
+    void *bar0;
     void *send_page, *recv_page, *message_page;
     uint64_t send_pfn, recv_pfn;
     int graphics_submit_lock;
@@ -40,6 +54,31 @@ typedef struct {
 
 static unsigned freed, deleted;
 static int locked;
+static unsigned inherited_descriptor;
+
+static ULONG READ_REGISTER_ULONG(PULONG reg)
+{
+    return *reg;
+}
+static void KeQuerySystemTimePrecise(LARGE_INTEGER *time)
+{
+    time->QuadPart = 1;
+}
+static void osvgpu_wddm_record_qword(const wchar_t *name, ULONGLONG value)
+{
+    if (wcscmp(name, L"RingInheritedDescriptorTrace") == 0)
+        inherited_descriptor = (unsigned)value;
+}
+static void *osvgpu_wddm_alloc_page(void)
+{
+    assert(0 && "inherited descriptors must block ring allocation");
+    return NULL;
+}
+static LARGE_INTEGER MmGetPhysicalAddress(void *page)
+{
+    assert(page);
+    return (LARGE_INTEGER){0};
+}
 
 static void MmFreeContiguousMemory(void *page)
 {
@@ -71,6 +110,22 @@ static void ExDeleteTimer(PEX_TIMER timer, int cancel, int wait, void *reserved)
 }
 """
     cases = r"""
+static void check_one_stale_descriptor(unsigned offset)
+{
+    static ULONG bar[(OSVGPU_BAR0_RPC + OSVGPU_RPC_RECV_HI) / sizeof(ULONG) + 1];
+    osvgpu_wddm_adapter fresh = { .bar0 = bar };
+    ULONG *descriptor = &bar[(OSVGPU_BAR0_RPC + offset) / sizeof(ULONG)];
+    const ULONG stale = 0x7ffce000u;
+
+    *descriptor = stale | OSVGPU_DESC_VALID;
+    inherited_descriptor = 2;
+    assert(osvgpu_wddm_prepare_rings(&fresh) == STATUS_DEVICE_CONFIGURATION_ERROR);
+    assert(inherited_descriptor == 1 && !fresh.rings_published &&
+           !fresh.send_page && !fresh.recv_page && !fresh.message_page);
+    assert(*descriptor == (stale | OSVGPU_DESC_VALID));
+    *descriptor = 0;
+}
+
 int main(void)
 {
     int send, recv, message, timer;
@@ -110,6 +165,9 @@ int main(void)
            !adapter.preempt_pending);
     osvgpu_wddm_stop_graphics_completion(&adapter);
     assert(deleted == 2 && adapter.graphics_restart_blocked);
+
+    check_one_stale_descriptor(OSVGPU_RPC_SEND_LO);
+    check_one_stale_descriptor(OSVGPU_RPC_RECV_LO);
     return 0;
 }
 """
@@ -131,12 +189,14 @@ int main(void)
         source.write_text("\n".join((
             stubs,
             function("static void osvgpu_wddm_free_unpublished("),
+            ring,
             function("static VOID osvgpu_wddm_stop_graphics_completion("),
             cases,
         )))
         compiler = shlex.split(os.environ.get("CC", "cc"))
         subprocess.run(
             [*compiler, "-std=c11", "-Wall", "-Wextra", "-Werror",
+             "-I", ROOT / "include",
              "-o", binary, source], check=True
         )
         subprocess.run([binary], check=True)
