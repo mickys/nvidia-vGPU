@@ -90,12 +90,26 @@ static bool finish_with_event(ID3D11DeviceContext *context, ID3D11Query *query)
     return false;
 }
 
-static bool select_adapter(bool warp, ComPtr<IDXGIAdapter> &adapter)
+enum class AdapterMode { hardware, warp, local };
+
+static const char *adapter_name(AdapterMode mode)
+{
+    switch (mode) {
+    case AdapterMode::hardware: return "hardware";
+    case AdapterMode::warp: return "warp";
+    case AdapterMode::local: return "local";
+    }
+    abort();
+}
+
+static bool select_adapter(AdapterMode mode, ComPtr<IDXGIAdapter> &adapter)
 {
     ComPtr<IDXGIFactory4> factory;
     CHECK(CreateDXGIFactory1(IID_PPV_ARGS(&factory)));
-    if (warp) {
+    if (mode == AdapterMode::warp) {
         CHECK(factory->EnumWarpAdapter(IID_PPV_ARGS(&adapter)));
+    } else if (mode == AdapterMode::local) {
+        CHECK(factory->EnumAdapters(0, &adapter));
     } else {
         for (UINT index = 0;; ++index) {
             CHECK(factory->EnumAdapters(index, &adapter));
@@ -173,10 +187,10 @@ static void clear(ID3D11DeviceContext *context, ID3D11RenderTargetView *target, 
     context->ClearRenderTargetView(target, rgba);
 }
 
-static bool run(bool warp, bool use_event)
+static bool run(AdapterMode mode, bool use_event)
 {
     ComPtr<IDXGIAdapter> adapter;
-    if (!select_adapter(warp, adapter)) return false;
+    if (!select_adapter(mode, adapter)) return false;
     ComPtr<ID3D11Device> producer, consumer;
     ComPtr<ID3D11DeviceContext> producer_context, consumer_context;
     if (!create_device(adapter.Get(), "producer", producer, producer_context) ||
@@ -261,12 +275,12 @@ static bool get_luid(IDXGIAdapter *adapter, uint64_t &luid)
     return true;
 }
 
-static bool run_consumer(bool warp, HANDLE ready, HANDLE ack, const HANDLE (&shared)[2],
+static bool run_consumer(AdapterMode mode, HANDLE ready, HANDLE ack, const HANDLE (&shared)[2],
     uint64_t producer_luid)
 {
     ComPtr<IDXGIAdapter> adapter;
     uint64_t luid = 0;
-    if (!select_adapter(warp, adapter) || !get_luid(adapter.Get(), luid)) return false;
+    if (!select_adapter(mode, adapter) || !get_luid(adapter.Get(), luid)) return false;
     if (luid != producer_luid) {
         fprintf(stderr, "Cross-process adapter LUID mismatch: consumer=%016llx producer=%016llx\n",
             static_cast<unsigned long long>(luid), static_cast<unsigned long long>(producer_luid));
@@ -279,7 +293,7 @@ static bool run_consumer(bool warp, HANDLE ready, HANDLE ack, const HANDLE (&sha
     const auto desc = shared_desc();
     ComPtr<ID3D11Texture2D> alias[2];
     for (UINT slot = 0; slot < 2; ++slot) {
-        printf("ImportSlot=%u\n", slot);
+        printf("ImportSlot=%u LegacyHandle=%p\n", slot, shared[slot]);
         if (!open_shared(device.Get(), shared[slot], desc, alias[slot])) return false;
     }
 
@@ -327,13 +341,68 @@ static bool exchange_frames(HANDLE child, HANDLE ready, HANDLE ack,
     return wait_for("Wait for consumer exit", WaitForSingleObject(child, handoff_timeout));
 }
 
-static bool run_producer(bool warp)
+static bool record_consumer_exit(HANDLE child, bool exchanged)
+{
+    const DWORD status = WaitForSingleObject(child, 0);
+    bool forced = false;
+    if (!exchanged && status == WAIT_TIMEOUT) {
+        forced = win_check("Stop consumer", TerminateProcess(child, 125));
+        if (!wait_for("Wait for consumer after cleanup", WaitForSingleObject(child, 5000))) {
+            printf("ConsumerExitKind=unobserved\n");
+            return false;
+        }
+    } else if (!wait_for("Observe consumer exit", status)) {
+        printf("ConsumerExitKind=unobserved\n");
+        return false;
+    }
+    DWORD exit_code = 0;
+    if (!win_check("Get consumer exit code", GetExitCodeProcess(child, &exit_code))) {
+        printf("ConsumerExitKind=unobserved\n");
+        return false;
+    }
+    printf("ConsumerExitKind=%s ConsumerExit=%lu\n", forced ? "parent-forced" : "child-exit",
+        exit_code);
+    return exchanged && !forced && exit_code == 0;
+}
+
+static bool spawn_consumer(AdapterMode mode, HANDLE ready, HANDLE ack,
+    const HANDLE (&shared)[2], uint64_t luid, KernelHandle &child)
+{
+    WCHAR path[32768] = {};
+    const DWORD size = GetModuleFileNameW(nullptr, path, sizeof(path) / sizeof(path[0]));
+    if (!win_check("Get executable path", size && size < sizeof(path) / sizeof(path[0]))) return false;
+    WCHAR command[32768] = {};
+    // DXGI legacy handles are passed as values, never inherited as kernel handles.
+    const int length = swprintf(command, sizeof(command) / sizeof(command[0]),
+        L"\"%ls\" %hs consumer %llu %llu %llu %llu %llu", path, adapter_name(mode),
+        static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(ready)),
+        static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(ack)),
+        static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(shared[0])),
+        static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(shared[1])),
+        static_cast<unsigned long long>(luid));
+    if (length < 0 || static_cast<size_t>(length) >= sizeof(command) / sizeof(command[0])) {
+        fprintf(stderr, "Consumer command line too long\n");
+        return false;
+    }
+    STARTUPINFOW startup = {};
+    startup.cb = sizeof(startup);
+    PROCESS_INFORMATION process = {};
+    if (!win_check("Create consumer process", CreateProcessW(path, command, nullptr, nullptr, TRUE,
+            0, nullptr, nullptr, &startup, &process)))
+        return false;
+    child.value = process.hProcess;
+    CloseHandle(process.hThread);
+    printf("SpawnedConsumerPID=%lu\n", process.dwProcessId);
+    return true;
+}
+
+static bool run_producer(AdapterMode mode)
 {
     ComPtr<IDXGIAdapter> adapter;
     ComPtr<ID3D11Device> device;
     ComPtr<ID3D11DeviceContext> context;
     uint64_t luid = 0;
-    if (!select_adapter(warp, adapter) || !get_luid(adapter.Get(), luid) ||
+    if (!select_adapter(mode, adapter) || !get_luid(adapter.Get(), luid) ||
         !create_device(adapter.Get(), "producer", device, context))
         return false;
 
@@ -346,6 +415,7 @@ static bool run_producer(bool warp)
     CHECK(device->CreateQuery(&query_desc, &query));
     for (UINT slot = 0; slot < 2; ++slot) {
         if (!create_shared(device.Get(), desc, source[slot], target[slot], shared[slot])) return false;
+        printf("ExportSlot=%u LegacyHandle=%p\n", slot, shared[slot]);
         printf("ProducerFrame=%u Slot=%u\n", slot, slot);
         clear(context.Get(), target[slot].Get(), frames[slot]);
         if (!finish_with_event(context.Get(), query.Get())) return false;
@@ -361,44 +431,13 @@ static bool run_producer(bool warp)
     KernelHandle ack{CreateEventW(&inheritable, FALSE, FALSE, nullptr)};
     if (!win_check("Create ack event", ack.value != nullptr)) return false;
 
-    WCHAR path[32768] = {};
-    const DWORD size = GetModuleFileNameW(nullptr, path, sizeof(path) / sizeof(path[0]));
-    if (!win_check("Get executable path", size && size < sizeof(path) / sizeof(path[0]))) return false;
-    WCHAR command[32768] = {};
-    // DXGI legacy handles are passed as values, never inherited as kernel handles.
-    const int length = swprintf(command, sizeof(command) / sizeof(command[0]),
-        L"\"%ls\" %ls consumer %llu %llu %llu %llu %llu", path, warp ? L"warp" : L"hardware",
-        static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(ready.value)),
-        static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(ack.value)),
-        static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(shared[0])),
-        static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(shared[1])),
-        static_cast<unsigned long long>(luid));
-    if (length < 0 || static_cast<size_t>(length) >= sizeof(command) / sizeof(command[0])) {
-        fprintf(stderr, "Consumer command line too long\n");
-        return false;
-    }
-    STARTUPINFOW startup = {};
-    startup.cb = sizeof(startup);
-    PROCESS_INFORMATION process = {};
-    if (!win_check("Create consumer process", CreateProcessW(path, command, nullptr, nullptr, TRUE,
-            0, nullptr, nullptr, &startup, &process)))
-        return false;
-    KernelHandle child{process.hProcess};
-    CloseHandle(process.hThread);
-    printf("SpawnedConsumerPID=%lu\n", process.dwProcessId);
+    KernelHandle child;
+    if (!spawn_consumer(mode, ready.value, ack.value, shared, luid, child)) return false;
     const bool exchanged = exchange_frames(child.value, ready.value, ack.value, context.Get(),
         query.Get(), target);
-    DWORD exit_code = 0;
-    if (!win_check("Get consumer exit code", GetExitCodeProcess(child.value, &exit_code)))
-        return false;
-    if (!exchanged && WaitForSingleObject(child.value, 0) == WAIT_TIMEOUT) {
-        if (win_check("Stop consumer", TerminateProcess(child.value, 1)))
-            wait_for("Wait for stopped consumer", WaitForSingleObject(child.value, 5000));
-        if (!win_check("Get stopped consumer exit code", GetExitCodeProcess(child.value, &exit_code)))
-            return false;
-    }
-    printf("ConsumerExit=%lu\n", exit_code);
-    const bool pass = exchanged && exit_code == 0;
+    const bool child_ok = record_consumer_exit(child.value, exchanged);
+    const bool producer_ok = check("Producer GetDeviceRemovedReason", device->GetDeviceRemovedReason());
+    const bool pass = child_ok && producer_ok;
     printf("CrossProcessHandoff=%s\n", pass ? "PASS" : "FAIL");
     return pass;
 }
@@ -424,23 +463,29 @@ static bool parse_u64(const char *text, uint64_t &value)
 int main(int argc, char **argv)
 {
     setvbuf(stdout, nullptr, _IONBF, 0);
-    if (argc < 2 || (strcmp(argv[1], "hardware") && strcmp(argv[1], "warp"))) {
-        fprintf(stderr, "Usage: %s <hardware|warp> [event|cross-process]\n", argv[0]);
+    AdapterMode mode;
+    if (argc >= 2 && !strcmp(argv[1], "hardware"))
+        mode = AdapterMode::hardware;
+    else if (argc >= 2 && !strcmp(argv[1], "warp"))
+        mode = AdapterMode::warp;
+    else if (argc >= 2 && !strcmp(argv[1], "local"))
+        mode = AdapterMode::local;
+    else {
+        fprintf(stderr, "Usage: %s <hardware|warp|local> [event|cross-process]\n", argv[0]);
         return 2;
     }
-    const bool warp = !strcmp(argv[1], "warp");
     const bool producer = argc == 3 && !strcmp(argv[2], "cross-process");
     const bool consumer = argc == 8 && !strcmp(argv[2], "consumer");
     printf("Backend=%s\n", argv[1]);
     if (argc == 2 || (argc == 3 && !strcmp(argv[2], "event")))
-        return run(warp, argc == 3) ? 0 : 1;
+        return run(mode, argc == 3) ? 0 : 1;
     if (!producer && !consumer) {
-        fprintf(stderr, "Usage: %s <hardware|warp> [event|cross-process]\n", argv[0]);
+        fprintf(stderr, "Usage: %s <hardware|warp|local> [event|cross-process]\n", argv[0]);
         return 2;
     }
     KernelHandle timer{CreateThread(nullptr, 0, watchdog, nullptr, 0, nullptr)};
     if (!win_check("Start watchdog", timer.value != nullptr)) return 1;
-    if (producer) return run_producer(warp) ? 0 : 1;
+    if (producer) return run_producer(mode) ? 0 : 1;
 
     HANDLE handles[4] = {};
     for (UINT index = 0; index < 4; ++index) {
@@ -451,5 +496,6 @@ int main(int argc, char **argv)
     uint64_t luid = 0;
     if (!parse_u64(argv[7], luid)) return 2;
     const HANDLE shared[] = {handles[2], handles[3]};
-    return run_consumer(warp, handles[0], handles[1], shared, luid) ? 0 : 1;
+    printf("ConsumerStartedPID=%lu\n", GetCurrentProcessId());
+    return run_consumer(mode, handles[0], handles[1], shared, luid) ? 0 : 1;
 }
