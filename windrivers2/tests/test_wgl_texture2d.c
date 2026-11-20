@@ -60,6 +60,8 @@ GL(enable, void, (GLenum cap), (cap), ENABLE)
 GL(disable, void, (GLenum cap), (cap), DISABLE)
 GL(get_int, void, (GLenum name, GLint *out), (name, out), GET_INTEGERV)
 GL(param, void, (GLenum target, GLenum name, GLint val), (target, name, val), TEX_PARAMETER_I)
+GL(env_f, void, (GLenum target, GLenum name, GLfloat val), (target, name, val), TEX_ENV_F)
+GL(env_i, void, (GLenum target, GLenum name, GLint val), (target, name, val), TEX_ENV_I)
 GL(image, void, (GLenum t, GLint l, GLint f, GLsizei w, GLsizei h, GLint b, GLenum pf,
                  GLenum type, const void *p), (t,l,f,w,h,b,pf,type,p), TEX_IMAGE2D)
 GL(store, void, (GLenum name, GLint val), (name,val), PIXEL_STORE_I)
@@ -386,6 +388,33 @@ int main(int argc, char **argv)
     }
     filters(GL_NEAREST);
     enable(GL_TEXTURE_2D);
+    new_list(72, GL_COMPILE);
+    env_f(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_DECAL);
+    end_list();
+    expect_error(GL_NO_ERROR);
+    if (pixels) {
+        quad(FALSE, 1);
+        pixel("compiled decal leaves modulation active", 16, 16, atlas[0], 0);
+    }
+    call_list(72);
+    expect_error(GL_NO_ERROR);
+    env_i(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_ADD);
+    expect_error(GL_INVALID_ENUM);
+    if (pixels) {
+        quad(FALSE, 1);
+        pixel("decal partial alpha preserves primary alpha", 16, 16,
+              (const GLubyte[]){183,159,159,255}, 1);
+        pixel("decal opaque texel", 48, 48, (const GLubyte[]){192,192,32,255}, 0);
+        if (format == 4) {
+            enable(GL_FRAMEBUFFER_SRGB);
+            quad(FALSE, 1);
+            pixel("decal with framebuffer sRGB", 16, 16,
+                  (const GLubyte[]){220,207,207,255}, 1);
+            disable(GL_FRAMEBUFFER_SRGB);
+        }
+    }
+    env_i(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_MODULATE);
+    expect_error(GL_NO_ERROR);
     if (pixels) {
         for (int srgb = 0; srgb < 3; ++srgb) {
             (srgb == 1 ? enable : disable)(GL_FRAMEBUFFER_SRGB);

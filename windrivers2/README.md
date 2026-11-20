@@ -28,14 +28,15 @@ level-zero `GL_RGBA8` or `GL_RGBA` from `GL_RGBA/GL_UNSIGNED_BYTE` uploads at
 power-of-two dimensions from 1 to 1024 per axis, with zero border and unpack
 alignment. Named images and filter parameters share through `wglShareLists`
 within the existing same-format restriction. The default image, current
-binding, coordinates and enable state belong to the context. Sampling uses
-`glTexCoord2f[v]`, repeat wrapping, nearest or linear filters, and the default
-modulate texture environment. Select `GL_NEAREST` or `GL_LINEAR` for minification
+binding, coordinates, enable state and environment mode belong to the context. Sampling uses
+`glTexCoord2f[v]`, repeat wrapping, nearest or linear filters, and the
+RGBA texture environments `GL_MODULATE` (default) and `GL_DECAL` through
+`glTexEnvf` and `glTexEnvi`. Select `GL_NEAREST` or `GL_LINEAR` for minification
 to make a level-zero-only image complete. The texture input is linear RGBA8.
 On the sRGB-capable window format, framebuffer sRGB controls output encoding.
 
 This subset covers full image replacement. Subimages, mip chains, texture
-matrices, texture coordinate arrays, other texture targets and environments,
+matrices, texture coordinate arrays, other texture targets and environment modes,
 and image or parameter commands inside display lists remain unsupported.
 
 ## Read-only PnP capture

@@ -152,7 +152,7 @@ bool owns_monitor(IDXGIAdapter1 *adapter, HMONITOR monitor)
 }
 
 enum class ListOp { begin, end, vertex, normal, color, material, shade, call, enable, disable, blend_func,
-                    tex_coord, bind_texture };
+                    tex_coord, bind_texture, tex_env };
 struct ListCommand {
     ListOp op;
     GLenum first = 0, second = 0;
@@ -264,16 +264,21 @@ struct Context {
     IDXGIFactory1 *factory = nullptr;
     IDXGISwapChain *swap = nullptr;
     ID3D11VertexShader *vs = nullptr;
-    ID3D11PixelShader *ps = nullptr, *textured_ps = nullptr;
+    ID3D11PixelShader *ps = nullptr, *textured_ps = nullptr, *decal_ps = nullptr;
     ID3D11ShaderResourceView *sample_view = nullptr;
     ID3D11SamplerState *samplers[4] = {};
     LONG64 sample_revision = 0;
     bool texture_enabled = false;
+    GLenum texture_env = GL_MODULATE;
     Texture default_texture, *bound_texture = nullptr;
     GLfloat uv[2] = {};
     GLint unpack_alignment = 4;
 
     Texture &texture() { return bound_texture ? *bound_texture : default_texture; }
+    ID3D11PixelShader *&texture_shader()
+    {
+        return texture_env == GL_DECAL ? decal_ps : textured_ps;
+    }
     HRESULT acquire_texture(ID3D11ShaderResourceView **srv, ID3D11SamplerState **sampler);
     ID3D11InputLayout *layout = nullptr;
     ID3D11Buffer *vertex_buffer = nullptr;
@@ -400,6 +405,7 @@ struct Context {
         if (layout) layout->Release();
         if (ps) ps->Release();
         if (textured_ps) textured_ps->Release();
+        if (decal_ps) decal_ps->Release();
         if (sample_view) sample_view->Release();
         for (auto *sampler : samplers)
             if (sampler) sampler->Release();
@@ -579,14 +585,17 @@ struct Context {
             " V o; o.p = p; o.c = c; o.uv = uv; return o; }"
             "float4 ps(V i) : SV_Target { return i.c; }"
             "Texture2D image : register(t0); SamplerState pointOrLinear : register(s0);"
-            "float4 sample_ps(V i) : SV_Target { return i.c * image.Sample(pointOrLinear, i.uv); }";
+            "float4 sample_ps(V i) : SV_Target { return i.c * image.Sample(pointOrLinear, i.uv); }"
+            "float4 decal_ps(V i) : SV_Target { float4 texel = image.Sample(pointOrLinear, i.uv);"
+            " return float4(lerp(i.c.rgb, texel.rgb, texel.a), i.c.a); }";
         if (textured) {
             ID3DBlob *pixel = nullptr;
             const bool ok = compile &&
                 SUCCEEDED(compile(source, sizeof(source) - 1, nullptr, nullptr, nullptr,
-                                  "sample_ps", "ps_4_0", 0, 0, &pixel, nullptr)) &&
+                                  texture_env == GL_DECAL ? "decal_ps" : "sample_ps",
+                                  "ps_4_0", 0, 0, &pixel, nullptr)) &&
                 SUCCEEDED(device->CreatePixelShader(pixel->GetBufferPointer(),
-                          pixel->GetBufferSize(), nullptr, &textured_ps));
+                          pixel->GetBufferSize(), nullptr, &texture_shader()));
             if (pixel) pixel->Release();
             FreeLibrary(compiler);
             return ok;
@@ -631,7 +640,7 @@ HRESULT Context::acquire_texture(ID3D11ShaderResourceView **srv, ID3D11SamplerSt
     // A level-zero image alone is incomplete with a mipmap minification filter.
     if (!image.rgba || (image.min_filter != GL_NEAREST && image.min_filter != GL_LINEAR))
         return S_OK;
-    if (!textured_ps && !initialize_draw(true))
+    if (!texture_shader() && !initialize_draw(true))
         return E_FAIL;
     if (sample_revision != image.revision) {
         D3D11_TEXTURE2D_DESC desc = {};
@@ -1598,6 +1607,25 @@ void APIENTRY tex_parameter_i(GLenum target, GLenum parameter, GLint value)
     set_error(GL_INVALID_ENUM);
 }
 
+void APIENTRY tex_env_f(GLenum target, GLenum parameter, GLfloat value)
+{
+    if (!outside_primitive())
+        return;
+    if (target != GL_TEXTURE_ENV || parameter != GL_TEXTURE_ENV_MODE ||
+        (value != GL_MODULATE && value != GL_DECAL)) {
+        set_error(GL_INVALID_ENUM);
+        return;
+    }
+    const auto mode = static_cast<GLenum>(value);
+    if (!record_list_command({ListOp::tex_env, mode}))
+        current->texture_env = mode;
+}
+
+void APIENTRY tex_env_i(GLenum target, GLenum parameter, GLint value)
+{
+    tex_env_f(target, parameter, static_cast<GLfloat>(value));
+}
+
 void APIENTRY tex_image2d(GLenum target, GLint level, GLint internal_format,
                           GLsizei width, GLsizei height, GLint border,
                           GLenum format, GLenum type, const GLvoid *pixels)
@@ -1876,7 +1904,7 @@ void APIENTRY end()
     dc->IASetPrimitiveTopology(topology);
     dc->IASetVertexBuffers(0, 1, &current->vertex_buffer, &stride, &offset);
     dc->VSSetShader(current->vs, nullptr, 0);
-    dc->PSSetShader(srv ? current->textured_ps : current->ps, nullptr, 0);
+    dc->PSSetShader(srv ? current->texture_shader() : current->ps, nullptr, 0);
     dc->PSSetShaderResources(0, 1, &srv);
     dc->PSSetSamplers(0, 1, &sampler);
     dc->RSSetState(raster);
@@ -2260,6 +2288,7 @@ void replay_list(GLuint name)
         case ListOp::blend_func: blend_func(command.first, command.second); break;
         case ListOp::tex_coord: tex_coord2f(v[0], v[1]); break;
         case ListOp::bind_texture: bind_texture(command.first, command.second); break;
+        case ListOp::tex_env: tex_env_i(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, command.first); break;
         }
     }
     --current->list_depth;
@@ -2319,6 +2348,8 @@ const osvgpu_gl_dispatch &dispatch()
         entries.slots[OSVGPU_GL_TEX_COORD2FV] = reinterpret_cast<PROC>(tex_coord2fv);
         entries.slots[OSVGPU_GL_TEX_PARAMETER_I] = reinterpret_cast<PROC>(tex_parameter_i);
         entries.slots[OSVGPU_GL_TEX_IMAGE2D] = reinterpret_cast<PROC>(tex_image2d);
+        entries.slots[OSVGPU_GL_TEX_ENV_F] = reinterpret_cast<PROC>(tex_env_f);
+        entries.slots[OSVGPU_GL_TEX_ENV_I] = reinterpret_cast<PROC>(tex_env_i);
         entries.slots[OSVGPU_GL_BIND_TEXTURE] = reinterpret_cast<PROC>(bind_texture);
         entries.slots[OSVGPU_GL_DELETE_TEXTURES] = reinterpret_cast<PROC>(delete_textures);
         entries.slots[OSVGPU_GL_GEN_TEXTURES] = reinterpret_cast<PROC>(gen_textures);
