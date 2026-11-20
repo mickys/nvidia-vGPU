@@ -234,7 +234,7 @@ enum class TextureMode : unsigned { none, modulate, decal, replace_rgba, replace
 
 using StipplePattern = std::array<GLuint, 32>;
 
-enum class ListOp { polygon_offset, polygon_mode, edge_flag, polygon_stipple, begin, end, vertex, rectangle, raster_position, bitmap, translate, normal, color, material, shade, call, enable, disable, alpha_func, blend_func,
+enum class ListOp { depth_range, polygon_offset, polygon_mode, edge_flag, polygon_stipple, begin, end, vertex, rectangle, raster_position, bitmap, translate, normal, color, material, shade, call, enable, disable, alpha_func, blend_func,
                     tex_coord, bind_texture, tex_env, texture_upload, array_draw, fog, hint,
                     fog_coord, push_attrib, pop_attrib, color_material, light_model, clip_plane, tex_gen_mode,
                     clear, clear_color, clear_depth, clear_stencil, depth_mask, stencil_mask, scissor, stencil_func, stencil_op, color_mask, draw_buffer, read_buffer, scale, push_matrix, pop_matrix };
@@ -439,6 +439,7 @@ struct PolygonOffset {
 };
 
 struct ServerAttrib {
+    std::array<GLclampd, 2> depth_range;
     PolygonOffset polygon_offset;
     StipplePattern stipple;
     bool stipple_enabled, edge;
@@ -758,6 +759,7 @@ struct Context {
         return S_OK;
     }
     UINT width = 0, height = 0;
+    std::array<GLclampd, 2> depth_range = {0, 1};
     bool viewport_set = false;
     GLint viewport_x = 0, viewport_y = 0;
     GLsizei viewport_width = 0, viewport_height = 0;
@@ -1130,8 +1132,9 @@ struct Context {
         };
         ID3DBlob *vertex = nullptr;
         D3D11_BUFFER_DESC vertices_desc = {};
-        // Flat strips and loops expand into individual line segments.
-        vertices_desc.ByteWidth = 2 * sizeof(vertices);
+        // A triangle clipped by the user plane and both Z planes can
+        // produce six vertices, then four triangles in the upload.
+        vertices_desc.ByteWidth = 4 * sizeof(vertices);
         vertices_desc.Usage = D3D11_USAGE_DYNAMIC;
         vertices_desc.BindFlags = D3D11_BIND_VERTEX_BUFFER;
         vertices_desc.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
@@ -1624,6 +1627,15 @@ void APIENTRY get_state(GLenum name, Scalar *values)
     case GL_CURRENT_RASTER_POSITION:
         for (unsigned i = 0; i < 4; ++i)
             store_rounded_scalar(current->raster_position.window[i], i);
+        break;
+    case GL_DEPTH_RANGE:
+        for (unsigned i = 0; i < current->depth_range.size(); ++i) {
+            const GLclampd value = current->depth_range[i];
+            if constexpr (std::is_same_v<Scalar, GLint>)
+                store(i, std::lround(value * INT_MAX));
+            else
+                store(i, value);
+        }
         break;
     case GL_VIEWPORT:
         store(0, current->viewport_x);
@@ -2215,7 +2227,8 @@ void APIENTRY raster_pos2i(GLint x, GLint y)
     const auto height = current->viewport_set ? current->viewport_height : current->height;
     raster.window[0] = current->viewport_x + (clip[0] / w + 1) * width / 2;
     raster.window[1] = current->viewport_y + (clip[1] / w + 1) * height / 2;
-    raster.window[2] = (clip[2] / w + 1) / 2;
+    const auto [near_z, far_z] = current->depth_range;
+    raster.window[2] = near_z + (clip[2] / w + 1) / 2 * (far_z - near_z);
     raster.window[3] = w;
     if (current->lighting)
         shade_vertex(input, GL_FRONT, raster.color);
@@ -3077,8 +3090,6 @@ void emit_vertex(GLfloat x, GLfloat y, GLfloat z, GLfloat w)
     } else {
         vertex.fog_coord = 0;
     }
-    // Map OpenGL clip depth [-w, w] to the D3D range [0, w].
-    vertex.position[2] = vertex.position[2] * 0.5f + vertex.position[3] * 0.5f;
     if (current->lighting)
         shade_vertex(input, GL_FRONT, vertex.color);
     else
@@ -3201,6 +3212,21 @@ void APIENTRY vertex_vector(const Scalar *values)
              Dimensions == 4 ? static_cast<GLfloat>(values[3]) : 1.0f);
 }
 
+void APIENTRY depth_range(GLclampd near_z, GLclampd far_z)
+{
+    if (!outside_primitive())
+        return;
+    ListCommand command{ListOp::depth_range};
+    command.plane[0] = near_z;
+    command.plane[1] = far_z;
+    if (record_list_command(std::move(command)))
+        return;
+    const auto clamp_depth = [](GLclampd value) {
+        return !(value > 0) ? 0.0 : std::min(value, 1.0);
+    };
+    current->depth_range = {clamp_depth(near_z), clamp_depth(far_z)};
+}
+
 void APIENTRY viewport(GLint x, GLint y, GLsizei width, GLsizei height)
 {
     if (!outside_primitive())
@@ -3218,9 +3244,13 @@ void APIENTRY viewport(GLint x, GLint y, GLsizei width, GLsizei height)
 
 Vertex intersect_plane(const Vertex &a, const Vertex &b, GLdouble da, GLdouble db)
 {
-    const GLdouble t = da / (da - db);
-    const auto interpolate = [t](GLfloat x, GLfloat y) {
-        return static_cast<GLfloat>(x + t * (static_cast<GLdouble>(y) - x));
+    // Compute both endpoint weights directly. Deriving one as 1 - t
+    // can erase the smaller weight when the clipped distances differ greatly.
+    const GLdouble distance = da - db;
+    const GLdouble weight_a = -db / distance;
+    const GLdouble weight_b = da / distance;
+    const auto interpolate = [weight_a, weight_b](GLfloat x, GLfloat y) {
+        return static_cast<GLfloat>(weight_a * x + weight_b * y);
     };
     Vertex result;
     for (unsigned i = 0; i < 4; ++i) {
@@ -3243,15 +3273,28 @@ GLdouble boundary_distance(const BoundaryVertex &v, UINT plane)
     case 2: return double(p[3]) - p[0];
     case 3: return double(p[3]) + p[1];
     case 4: return double(p[3]) - p[1];
-    case 5: return p[2];
+    case 5: return double(p[3]) + p[2];
     default: return double(p[3]) - p[2];
     }
 }
 
-bool clip_boundary(BoundaryVertex *&in, BoundaryVertex *&out, size_t &size,
-                   size_t capacity, bool user_clip)
+constexpr UINT near_clip_plane = 5, far_clip_plane = 6;
+
+Vertex boundary_intersection(const BoundaryVertex &a, const BoundaryVertex &b,
+                             double da, double db, UINT plane)
 {
-    for (UINT plane = user_clip ? 0 : 1; plane < polygon_clip_planes && size; ++plane) {
+    Vertex vertex = intersect_plane(a.vertex, b.vertex, da, db);
+    if (plane == near_clip_plane)
+        vertex.position[2] = -vertex.position[3];
+    else if (plane == far_clip_plane)
+        vertex.position[2] = vertex.position[3];
+    return vertex;
+}
+
+bool clip_boundary(BoundaryVertex *&in, BoundaryVertex *&out, size_t &size,
+                   size_t capacity, UINT first_plane, UINT end_plane)
+{
+    for (UINT plane = first_plane; plane < end_plane && size; ++plane) {
         size_t next_size = 0;
         for (size_t j = 0; j < size; ++j) {
             const auto &a = in[j ? j - 1 : size - 1];
@@ -3263,7 +3306,7 @@ bool clip_boundary(BoundaryVertex *&in, BoundaryVertex *&out, size_t &size,
                     set_error(GL_INVALID_OPERATION);
                     return false;
                 }
-                out[next_size++] = {intersect_plane(a.vertex, b.vertex, da, db), 0,
+                out[next_size++] = {boundary_intersection(a, b, da, db, plane), 0,
                                     da > 0 || a.edge};
             }
             if (db >= 0) {
@@ -3329,7 +3372,7 @@ bool emit_polygon_boundaries(GLenum primitive, GLenum mode, Emit emit)
         auto *in = first;
         auto *out = second;
         size_t size = group;
-        if (!clip_boundary(in, out, size, capacity, user_clip))
+        if (!clip_boundary(in, out, size, capacity, user_clip ? 0 : 1, polygon_clip_planes))
             return false;
         if (size < (mode == GL_LINE ? 2u : 1u))
             continue;
@@ -3359,9 +3402,16 @@ bool submit_vertex_pass(DrawKind kind, GLenum mode, GLenum culled_face, bool ass
     const GLenum primitive = bitmap ? GL_POINTS : current->primitive == GL_LINE_LOOP ?
         GL_LINE_STRIP : current->primitive;
     const bool flat = current->shade == GL_FLAT;
-    const bool clipped = !bitmap && current->clip_plane_enabled;
+    const bool user_clip = !bitmap && current->clip_plane_enabled;
     const bool polygons = primitive >= GL_TRIANGLES;
     const bool outline = mode != GL_FILL;
+    const auto *source = current->vertices;
+    const bool depth_clip = !bitmap && !outline &&
+        std::any_of(source, source + vertices, [](const Vertex &v) {
+            const auto *p = v.position;
+            return p[2] < -p[3] || p[2] > p[3];
+        });
+    const bool clipped = user_clip || depth_clip;
     UINT count;
     D3D11_PRIMITIVE_TOPOLOGY topology = D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST;
     switch (primitive) {
@@ -3404,9 +3454,14 @@ bool submit_vertex_pass(DrawKind kind, GLenum mode, GLenum culled_face, bool ass
     // opposite horizontal edge, so bias rectangles by one raster subpixel.
     constexpr FLOAT rectangle_y_bias = 1.0f / (1u << D3D10_SUBPIXEL_FRACTIONAL_BIT_COUNT);
     const FLOAT draw_y = static_cast<FLOAT>(y) + (kind == DrawKind::rectangle ? rectangle_y_bias : 0);
+    const auto [near_z, far_z] = current->depth_range;
+    // Bitmap vertices already carry the window depth captured by glRasterPos.
+    const bool reverse_depth = !bitmap && near_z > far_z;
     const D3D11_VIEWPORT draw_viewport = {
         static_cast<FLOAT>(x), draw_y,
-        static_cast<FLOAT>(width), static_cast<FLOAT>(height), 0, 1
+        static_cast<FLOAT>(width), static_cast<FLOAT>(height),
+        bitmap ? 0.0f : static_cast<FLOAT>(std::min(near_z, far_z)),
+        bitmap ? 1.0f : static_cast<FLOAT>(std::max(near_z, far_z))
     };
     if (!current->prepare_draw_shaders()) {
         set_error(GL_INVALID_OPERATION);
@@ -3482,7 +3537,6 @@ bool submit_vertex_pass(DrawKind kind, GLenum mode, GLenum culled_face, bool ass
         return false;
     }
     // Keep the shared buffer alive for queued GPU reads. Map orders reuse.
-    const auto *source = current->vertices;
     auto *const first_vertex = static_cast<Vertex *>(mapped.pData);
     auto *target = first_vertex;
     const auto write = [&](const Vertex &vertex, UINT provoking) {
@@ -3493,51 +3547,53 @@ bool submit_vertex_pass(DrawKind kind, GLenum mode, GLenum culled_face, bool ass
         }
         ++target;
     };
-    // One plane can turn a triangle into a quad. The buffer already holds
-    // twice the unexpanded triangle limit. Clipped points and lines never grow.
+    // Classify and interpolate in the original OpenGL clip volume so an
+    // outside endpoint cannot round onto a D3D plane before clipping.
     const UINT vertices_per_primitive = polygons ? 3 : primitive == GL_POINTS ? 1 : 2;
-    UINT pending[3], num_pending = 0;
+    constexpr UINT clip_capacity = 6;
+    BoundaryVertex input[clip_capacity], output[clip_capacity];
+    UINT num_pending = 0;
+    bool clip_ok = true;
     const auto emit = [&](UINT index, UINT provoking) {
         if (!clipped) {
             write(source[index], provoking);
             return;
         }
-        pending[num_pending++] = index;
+        if (!clip_ok)
+            return;
+        input[num_pending++] = {source[index], user_clip ? current->clip_distances[index] : 0, true};
         if (num_pending != vertices_per_primitive)
             return;
         num_pending = 0;
-        const auto *distance = current->clip_distances;
-        unsigned inside = 0;
-        for (UINT i = 0; i < vertices_per_primitive; ++i)
-            inside += distance[pending[i]] >= 0;
-        if (!inside)
-            return;
-        if (inside == vertices_per_primitive) {
+        if (vertices_per_primitive < 3) {
+            for (UINT plane = user_clip ? 0 : near_clip_plane; plane <= far_clip_plane;
+                 plane = plane == 0 ? near_clip_plane : plane + 1) {
+                if (plane != 0 && !depth_clip)
+                    break;
+                auto &a = input[0];
+                auto &b = input[vertices_per_primitive - 1];
+                const double da = boundary_distance(a, plane), db = boundary_distance(b, plane);
+                if (da < 0 && db < 0)
+                    return;
+                if (da < 0 || db < 0)
+                    (da < 0 ? a : b).vertex = boundary_intersection(a, b, da, db, plane);
+            }
             for (UINT i = 0; i < vertices_per_primitive; ++i)
-                write(source[pending[i]], provoking);
+                write(input[i].vertex, provoking);
             return;
         }
-        if (vertices_per_primitive == 2) {
-            const UINT a = pending[0], b = pending[1];
-            const auto intersection = intersect_plane(source[a], source[b], distance[a], distance[b]);
-            write(distance[a] >= 0 ? source[a] : intersection, provoking);
-            write(distance[b] >= 0 ? source[b] : intersection, provoking);
+
+        auto *in = input;
+        auto *out = output;
+        size_t size = 3;
+        clip_ok = (!user_clip || clip_boundary(in, out, size, clip_capacity, 0, 1)) &&
+            (!depth_clip || clip_boundary(in, out, size, clip_capacity, near_clip_plane, far_clip_plane + 1));
+        if (!clip_ok)
             return;
-        }
-        Vertex polygon[4];
-        UINT size = 0;
-        for (UINT i = 0; i < 3; ++i) {
-            const UINT a = pending[(i + 2) % 3], b = pending[i];
-            const GLdouble da = distance[a], db = distance[b];
-            if ((da < 0 && db > 0) || (da > 0 && db < 0))
-                polygon[size++] = intersect_plane(source[a], source[b], da, db);
-            if (db >= 0)
-                polygon[size++] = source[b];
-        }
-        for (UINT i = 2; i < size; ++i) {
-            write(polygon[0], provoking);
-            write(polygon[i - 1], provoking);
-            write(polygon[i], provoking);
+        for (size_t i = 2; i < size; ++i) {
+            write(in[0].vertex, provoking);
+            write(in[i - 1].vertex, provoking);
+            write(in[i].vertex, provoking);
         }
     };
     bool emitted = true;
@@ -3596,8 +3652,17 @@ bool submit_vertex_pass(DrawKind kind, GLenum mode, GLenum culled_face, bool ass
     }
     if (!assembled && (clipped || outline))
         count = static_cast<UINT>(target - first_vertex);
+    if (emitted && clip_ok && !bitmap) {
+        // Map the surviving GL clip Z directly to the D3D clip volume.
+        // Evaluate the sum in double before rounding to the vertex format.
+        for (UINT i = 0; i < count; ++i) {
+            auto &position = first_vertex[i].position;
+            const double z = reverse_depth ? -double(position[2]) : double(position[2]);
+            position[2] = static_cast<GLfloat>((double(position[3]) + z) * 0.5);
+        }
+    }
     dc->Unmap(current->vertex_buffer, 0);
-    if (!emitted)
+    if (!emitted || !clip_ok)
         return false;
     if (!count)
         return true;
@@ -3670,7 +3735,7 @@ bool submit_polygon(const BoundaryVertex *polygon, size_t count)
     std::copy_n(polygon, count, in);
     size_t size = count;
     const bool clipped = current->clip_plane_enabled;
-    if (!clip_boundary(in, out, size, capacity, clipped))
+    if (!clip_boundary(in, out, size, capacity, clipped ? 0 : 1, polygon_clip_planes))
         return false;
     const double area = boundary_area(in, size);
     if (!size || !std::isfinite(area))
@@ -4675,6 +4740,8 @@ void APIENTRY push_attrib(GLbitfield mask)
     // Save the groups this ICD implements, including when selected by GL_ALL_ATTRIB_BITS.
     auto &saved = current->attribs[current->attrib_depth++];
     saved.mask = mask;
+    if (mask & GL_VIEWPORT_BIT)
+        saved.depth_range = current->depth_range;
     if (mask & GL_POLYGON_STIPPLE_BIT)
         saved.stipple = current->stipple;
     if (mask & GL_POLYGON_BIT) {
@@ -4747,6 +4814,8 @@ void APIENTRY pop_attrib()
         return;
     }
     const auto &saved = current->attribs[--current->attrib_depth];
+    if (saved.mask & GL_VIEWPORT_BIT)
+        current->depth_range = saved.depth_range;
     if (saved.mask & GL_POLYGON_STIPPLE_BIT)
         current->stipple = saved.stipple;
     if (saved.mask & GL_POLYGON_BIT) {
@@ -4878,6 +4947,7 @@ void replay_list(GLuint name)
         case ListOp::clear: clear(command.first); break;
         case ListOp::clear_color: clear_color(v[0], v[1], v[2], v[3]); break;
         case ListOp::clear_depth: clear_depth(command.plane[0]); break;
+        case ListOp::depth_range: depth_range(command.plane[0], command.plane[1]); break;
         case ListOp::depth_mask: depth_mask(static_cast<GLboolean>(command.first)); break;
         case ListOp::clear_stencil: clear_stencil(static_cast<GLint>(command.first)); break;
         case ListOp::stencil_func: stencil_func(command.first, static_cast<GLint>(command.plane[0]), command.second); break;
@@ -5395,6 +5465,7 @@ const osvgpu_gl_dispatch &dispatch()
         entries.slots[OSVGPU_GL_GET_LIGHTFV] = reinterpret_cast<PROC>(get_lightfv);
         entries.slots[OSVGPU_GL_GET_MATERIALFV] = reinterpret_cast<PROC>(get_materialfv);
         entries.slots[OSVGPU_GL_GET_STRING] = reinterpret_cast<PROC>(get_string);
+        entries.slots[OSVGPU_GL_DEPTH_RANGE] = reinterpret_cast<PROC>(depth_range);
         entries.slots[OSVGPU_GL_FRUSTUM] = reinterpret_cast<PROC>(frustum);
         entries.slots[OSVGPU_GL_LOAD_IDENTITY] = reinterpret_cast<PROC>(load_identity);
         entries.slots[OSVGPU_GL_LOAD_MATRIXF] = reinterpret_cast<PROC>(load_matrix<GLfloat>);
