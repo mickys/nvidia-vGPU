@@ -96,7 +96,8 @@ class GuestRetrievalTest(unittest.TestCase):
 
     def test_resume_after_lost_cleanup_acknowledgement(self):
         for change in ("lost_ack", "lost_ack_prelaunch", "lost_ack_partial",
-                       "lost_ack_corrupt_local", "lost_ack_never_executed"):
+                       "lost_ack_corrupt_local", "lost_ack_never_executed",
+                       "lost_ack_verify_timeout", "lost_ack_failed_receipt"):
             with self.subTest(change=change):
                 self.check_interrupted_resume(change)
 
@@ -182,6 +183,8 @@ class GuestRetrievalTest(unittest.TestCase):
                     self.assertNotIn("Unregister-ScheduledTask", script)
                     self.assertNotIn("Remove-Item", script)
                     self.assertNotIn("Start-ScheduledTask", script)
+                    if change == "lost_ack_verify_timeout":
+                        raise subprocess.TimeoutExpired("mock presence check", 1)
                     return 0, json.dumps({"task_present": task_present,
                                           "staging_present": staging_present}), ""
                 for marker, phase, output in (
@@ -238,8 +241,12 @@ class GuestRetrievalTest(unittest.TestCase):
                             if change == "lost_ack_never_executed":
                                 raise subprocess.TimeoutExpired("mock QGA before execution", 1)
                             task_present = False
-                            staging_present = change == "lost_ack_partial"
+                            staging_present = change in ("lost_ack_partial", "lost_ack_failed_receipt")
                             cleaned = not staging_present
+                            if change == "lost_ack_failed_receipt":
+                                return 1, "", "mock removal failure"
+                            if change == "lost_ack_verify_timeout":
+                                raise KeyboardInterrupt
                             if change.startswith("lost_ack"):
                                 self.assertIn("Remove-Item -LiteralPath $d", script)
                                 raise subprocess.TimeoutExpired("mock cleanup acknowledgement", 1)
@@ -294,18 +301,23 @@ class GuestRetrievalTest(unittest.TestCase):
                 identity.return_value.hex = "0" * 32
                 if change.startswith("lost_ack"):
                     interrupted = False
-                    with self.assertRaises(SystemExit) as stopped:
+                    with self.assertRaises((SystemExit, KeyboardInterrupt)) as stopped:
                         guest.main()
+                    self.assertIsInstance(stopped.exception, SystemExit)
                     self.assertEqual(stopped.exception.code, 1)
                     self.assertIn("Cleanup remains unconfirmed", err.getvalue())
+                    if change != "lost_ack_failed_receipt":
+                        self.assertIn("transport acknowledgement unavailable", err.getvalue())
                     self.assertEqual(task_present, change == "lost_ack_never_executed")
                     self.assertEqual(staging_present, change in ("lost_ack_partial",
-                                                                "lost_ack_never_executed"))
+                                            "lost_ack_never_executed", "lost_ack_failed_receipt"))
                     run, = evidence.iterdir()
                     outcome = int(change == "lost_ack_prelaunch")
                     report = (run / "report.json").read_bytes()
                     self.assertEqual(json.loads(report)["qualification_exit_code"], outcome)
-                    self.assertFalse((run / "cleanup.qga.json").exists())
+                    receipt = run / "cleanup.qga.json"
+                    self.assertEqual(receipt.exists(), change == "lost_ack_failed_receipt")
+                    retained = {path.name: path.read_bytes() for path in run.iterdir()}
                     for name, data in files.items():
                         self.assertEqual((run / name).read_bytes(), data)
                     if change == "lost_ack_corrupt_local":
@@ -313,14 +325,26 @@ class GuestRetrievalTest(unittest.TestCase):
                     err.seek(0)
                     err.truncate(0)
                     with patch.object(sys, "argv", ["wrapper", "--resume", str(run)]):
-                        if change in ("lost_ack_partial", "lost_ack_corrupt_local", "lost_ack_never_executed"):
+                        if change in ("lost_ack_partial", "lost_ack_corrupt_local",
+                                      "lost_ack_never_executed", "lost_ack_verify_timeout",
+                                      "lost_ack_failed_receipt"):
                             with self.assertRaises(SystemExit) as refused:
                                 guest.main()
                             self.assertEqual(refused.exception.code, 1)
                             self.assertIn("Cleanup remains unconfirmed", err.getvalue())
+                            if change in ("lost_ack_partial", "lost_ack_failed_receipt",
+                                          "lost_ack_never_executed"):
+                                task_state = "present" if task_present else "absent"
+                                self.assertIn(f"task {task} is {task_state}", err.getvalue())
+                                self.assertIn(f"staging {remote} is present", err.getvalue())
+                                self.assertIn("Inspect the remaining resources manually", err.getvalue())
+                            if change == "lost_ack_verify_timeout":
+                                self.assertIn("task and staging presence are unknown", err.getvalue())
+                                self.assertIn(f"--resume {run}", err.getvalue())
                         else:
                             self.assertEqual(guest.main(), outcome)
                             self.assertIn("Cleanup verified", err.getvalue())
+                            self.assertIn("task and staging are absent", err.getvalue())
                             self.assertIn(f"qualification exit code {outcome}", err.getvalue())
                             self.assertEqual(guest.main(), outcome)
                     expected_phases = ["stage", "start", "task", "inventory", "cleanup"]
@@ -332,6 +356,9 @@ class GuestRetrievalTest(unittest.TestCase):
                     self.assertEqual(push.call_count, 2)
                     identity.assert_called_once()
                     self.assertEqual((run / "report.json").read_bytes(), report)
+                    for name, data in retained.items():
+                        if change != "lost_ack_corrupt_local" or name != "stdout.log":
+                            self.assertEqual((run / name).read_bytes(), data, name)
                     return
                 if change.startswith("before_dispatch"):
                     interrupted = False
@@ -339,15 +366,19 @@ class GuestRetrievalTest(unittest.TestCase):
 
                     def stop_before_dispatch(path, data):
                         if path.name == "cleanup-dispatched.json":
-                            raise OSError("mock interruption before dispatch")
+                            raise KeyboardInterrupt
                         save_json(path, data)
 
                     with patch.object(guest, "save_json", side_effect=stop_before_dispatch):
-                        with self.assertRaises(SystemExit) as stopped:
+                        with self.assertRaises((SystemExit, KeyboardInterrupt)) as stopped:
                             guest.main()
+                        self.assertIsInstance(stopped.exception, SystemExit)
                         self.assertEqual(stopped.exception.code, 1)
                     run, = evidence.iterdir()
+                    self.assertIn("Cleanup dispatch was not sent", err.getvalue())
+                    self.assertIn(f"--resume {run}", err.getvalue())
                     report = (run / "report.json").read_bytes()
+                    retained = {path.name: path.read_bytes() for path in run.iterdir()}
                     self.assertFalse((run / "cleanup-dispatched.json").exists())
                     if change == "before_dispatch_absent":
                         task_present = staging_present = False
@@ -364,6 +395,8 @@ class GuestRetrievalTest(unittest.TestCase):
                     self.assertEqual(phases, expected_phases)
                     self.assertEqual(pulls, list(files))
                     self.assertEqual((run / "report.json").read_bytes(), report)
+                    for name, data in retained.items():
+                        self.assertEqual((run / name).read_bytes(), data, name)
                     return
                 failed_diagnostics = {"one_pair": 1, "dirty_tail": 1, "task_failure": 1,
                                       "child_failure": 7, "watchdog": 124, "worker_error": 1}
@@ -569,7 +602,7 @@ class GuestRetrievalTest(unittest.TestCase):
                             prior_phases = phases.copy()
                             with self.assertRaisesRegex(RuntimeError, "Cleanup remains unconfirmed"):
                                 guest.resume_probe(run)
-                            self.assertEqual(phases, prior_phases)
+                            self.assertEqual(phases, prior_phases + ["cleanup-verify"])
                         return
 
                     else:

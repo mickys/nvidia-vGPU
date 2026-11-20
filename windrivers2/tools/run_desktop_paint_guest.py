@@ -240,18 +240,21 @@ def resume_locked(run):
     match = re.fullmatch(r"OSVGPU-DesktopPaint-([a-f0-9]{32})", task)
     if not match or remote != PureWindowsPath(w11_guest.REMOTE_DIR + "-paint-" + match[1]):
         raise RuntimeError("Saved task and staging identities do not match")
+    dispatched = (run / "cleanup-dispatched.json").exists()
     if (run / "cleanup.qga.json").exists():
         try:
             saved_stdout(run, "cleanup")
         except (OSError, RuntimeError, ValueError) as error:
-            raise RuntimeError(f"Cleanup remains unconfirmed: {error}") from error
-        raise RuntimeError("Cleanup was already attempted for this run")
+            if not dispatched:
+                raise RuntimeError(f"Cleanup remains unconfirmed: {error}") from error
+        else:
+            raise RuntimeError("Cleanup was already attempted for this run")
     task_status = parse_task_status(saved_stdout(run, "task"))
     if not is_terminal(task_status, saved_stdout(run, "start").strip()):
         raise RuntimeError("Saved task status does not confirm termination")
     expected = metadata["expected_sha256"]
     domain = metadata["domain"]
-    if (run / "cleanup-dispatched.json").exists():
+    if dispatched:
         return resume_cleanup(domain, run, remote, task, expected, task_status)
     if (run / "report.json").exists():
         report = verified_report(run, remote, expected, task_status)
@@ -291,7 +294,13 @@ def resume_cleanup(domain, run, remote, task, expected, task_status):
         dispatch = json.loads((run / "cleanup-dispatched.json").read_text(encoding="utf-8"))
         if dispatch != {"task": task, "remote": str(remote)} or not cleanup_allowed(report):
             raise RuntimeError("Cleanup dispatch does not match an eligible run")
+    except (OSError, RuntimeError, ValueError, KeyError) as error:
+        raise RuntimeError(
+            f"Cleanup remains unconfirmed: local evidence verification failed ({error}). "
+            f"Inspect the saved evidence in {run}."
+        ) from error
 
+    try:
         phase = "cleanup-verify"
         try:
             observed = json.loads(saved_stdout(run, phase))
@@ -305,19 +314,39 @@ $tasks = @(Get-ScheduledTask | Where-Object {{ $_.TaskPath -eq '\\' -and $_.Task
 @{{task_present=($tasks.Count -ne 0); staging_present=(Test-Path -LiteralPath $d)}} |
     ConvertTo-Json -Compress
 """))
-        if not cleanup_absent(observed):
-            raise RuntimeError(f"Expected task and staging to be absent, observed {observed}")
-    except (OSError, RuntimeError, ValueError, KeyError, subprocess.TimeoutExpired) as error:
-        raise RuntimeError(f"Cleanup remains unconfirmed: {error}") from error
+        if not (isinstance(observed, dict) and observed.keys() == {"task_present", "staging_present"}
+                and all(type(value) is bool for value in observed.values())):
+            raise ValueError("Invalid cleanup presence response")
+    except (OSError, RuntimeError, ValueError, KeyError, subprocess.TimeoutExpired,
+            KeyboardInterrupt) as error:
+        raise RuntimeError(
+            f"Cleanup remains unconfirmed: task and staging presence are unknown "
+            f"({error or type(error).__name__}). Local evidence: {run}. "
+            f"Retry the read-only check with {resume_command(run)}"
+        ) from error
+
+    if not cleanup_absent(observed):
+        task_state = "present" if observed["task_present"] else "absent"
+        staging_state = "present" if observed["staging_present"] else "absent"
+        raise RuntimeError(
+            f"Cleanup remains unconfirmed: task {task} is {task_state}, "
+            f"staging {remote} is {staging_state}. Local evidence: {run}. "
+            "Inspect the remaining resources manually. Resume only checks presence."
+        )
 
     outcome = report["qualification_exit_code"]
-    print(f"Cleanup verified for {run}, qualification exit code {outcome}", file=sys.stderr)
+    print(f"Cleanup verified for {run}: task and staging are absent, "
+          f"qualification exit code {outcome}", file=sys.stderr)
     return outcome
 
 
 def cleanup_absent(observed):
     return (isinstance(observed, dict) and observed.keys() == {"task_present", "staging_present"}
             and observed["task_present"] is False and observed["staging_present"] is False)
+
+
+def resume_command(run):
+    return shlex.join([sys.executable, str(Path(__file__).resolve()), "--resume", str(run)])
 
 
 def task_guard(arguments, status):
@@ -403,12 +432,23 @@ if (Test-Path -LiteralPath $d) { throw 'Staging directory remains' }
 """
     # An interruption after recording dispatch may happen before QGA accepts the
     # request. Resume can only observe the result, so it must never replay cleanup.
-    save_json(run / "cleanup-dispatched.json", {"task": task, "remote": str(remote)})
+    try:
+        save_json(run / "cleanup-dispatched.json", {"task": task, "remote": str(remote)})
+    except (OSError, KeyboardInterrupt) as error:
+        raise RuntimeError(
+            f"Cleanup dispatch was not sent ({error or type(error).__name__}). "
+            f"Local evidence: {run}. Resume with {resume_command(run)}"
+        ) from error
     try:
         powershell(domain, run, "cleanup", script)
-    except (OSError, RuntimeError, subprocess.TimeoutExpired) as error:
-        resume = shlex.join([sys.executable, str(Path(__file__).resolve()), "--resume", str(run)])
-        raise RuntimeError(f"Cleanup remains unconfirmed: {error}\nInspect with {resume}") from error
+    except (OSError, RuntimeError, subprocess.TimeoutExpired, KeyboardInterrupt) as error:
+        detail = error or type(error).__name__
+        if not (run / "cleanup.qga.json").exists():
+            detail = f"transport acknowledgement unavailable ({detail})"
+        raise RuntimeError(
+            f"Cleanup remains unconfirmed: {detail}. Local evidence: {run}. "
+            f"Inspect with {resume_command(run)}"
+        ) from error
     return report["qualification_exit_code"]
 
 
