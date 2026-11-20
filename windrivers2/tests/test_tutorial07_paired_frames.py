@@ -114,7 +114,55 @@ def stale(directory, transform):
     path.write_bytes(output)
 
 
+def run_display2_controls(archive):
+    # Exercise the native log contract with software pixels and fabricated mapping.
+    with tempfile.TemporaryDirectory(prefix="paired-display2-") as tmp:
+        directory = Path(tmp)
+        for name in FILES:
+            if name != "runtime.log":
+                shutil.copyfile(archive / "capture-a" / name, directory / name)
+        path = directory / "app.stdout"
+        log = path.read_text()
+        log = re.sub(r"^Owner PCI=.*$", lambda match: (
+            "Owner PCI=10de:26b1 LUID=00000000:00006b20 "
+            r"\\.\DISPLAY2" + " HMONITOR=2 rect=(1280,0)-(2080,600)"
+        ), log, flags=re.MULTILINE)
+        log = re.sub(r"^Adapter=.*$", "Adapter=fixture Vendor=10de Device=26b1 "
+                     "Feature=a100 LUID=00000000:00006b20", log, flags=re.MULTILINE)
+        log = re.sub(r"HMONITOR=[0-9a-f]+ client=33,", "HMONITOR=2 client=1313,", log)
+        command = [sys.executable, "-B", str(TOOLS / "compare_tutorial07_paired_frames.py"),
+                   "--native-display2", str(directory)]
+
+        def check(label, records, expected, marker):
+            path.write_text(records)
+            result = subprocess.run(command, capture_output=True, text=True)
+            if result.returncode != expected or marker not in result.stdout + result.stderr:
+                raise RuntimeError(f"{label}: {result.stdout}{result.stderr}")
+            print(f"display2 fixture {label}: exit {expected}", flush=True)
+
+        check("mapped", log, 0, "resized client vs fresh stretch:")
+        check("wrong-output", log.replace("DISPLAY2", "DISPLAY1"), 1, "Owner PCI=")
+        check("wrong-adapter", log.replace("Feature=a100 LUID=00000000:00006b20",
+                                           "Feature=a100 LUID=00000000:00006b21"),
+              1, "render adapter or output monitor")
+        check("wrong-monitor", log.replace("HMONITOR=2 client=", "HMONITOR=3 client="),
+              1, "capture HMONITOR")
+        check("bounds", log.replace("client=1313,", "client=1513,"), 1, "outside DISPLAY2")
+        check("ownership", log.replace("owned=9/9", "owned=8/9"), 1, "Placement")
+        stale(directory, "stretch")
+        check("stale-reported", log, 0, "resized client vs stale stretch: changed_pixels=0/")
+        paint(directory / "after-client.bmp", None)
+        check("black-reported", log, 0, "uniform=RGB (0, 0, 0)")
+        shutil.copyfile(directory / "before-source.bmp", directory / "after-source.bmp")
+        check("static-source-reported", log, 0, "source clear mask change: 0/")
+        (directory / "app.exit").write_text("3\n")
+        check("occluded-status", log.replace("Present=0x00000000", "Present=0x087a0001"),
+              1, "DXGI_STATUS_OCCLUDED")
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("archive", type=Path)
-    run_cases(parser.parse_args().archive)
+    archive = parser.parse_args().archive
+    run_cases(archive)
+    run_display2_controls(archive)

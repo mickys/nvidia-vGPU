@@ -146,6 +146,14 @@ Visible cube output and swap-chain resize remain unverified. Rollback
 restored .325 at Code 0 and the original VGA-only topology. See
 `/mnt/data/g02-345-output/qualification.md`.
 
+The retained .325 small-window Tutorial07 variant separately verifies
+textured cube staging against native WARP and owned DISPLAY2 pixels at
+width 192. At width 184 the staged cube remained correct while the
+desktop observations failed to match. The full-size .345 sample still
+needs paired pre-Present and client captures at two poses across its
+HWND resize. The existing collector and DISPLAY2 replay are described in
+[the G02 paired-frame note](notes/g02-tutorial07-display2-pairs.md).
+
 The independent desktop capture follow-up stopped during .345
 installation. PnPUtil exited 0, but the health scan recorded NVIDIA
 Code 43 and a new 262,144-byte WATCHDOG dump. The run stopped before

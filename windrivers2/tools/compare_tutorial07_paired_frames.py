@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
-"""Verify offline Tutorial07 WineD3D/llvmpipe paired captures in round47 format."""
+"""Verify Tutorial07 software pairs or measure native NVIDIA DISPLAY2 pairs."""
 
 import argparse
+from collections import Counter
 import hashlib
 from pathlib import Path
 import re
@@ -19,6 +20,7 @@ IMAGE_SIZES = {
     "after-source": SOURCE_SIZE,
     "after-client": RESIZED_SIZE,
 }
+MIDNIGHT_BLUE = bytes((25, 25, 112))
 
 
 def load(path, width, height):
@@ -78,6 +80,24 @@ def records(lines, prefix, pattern, count=1):
     return matches
 
 
+def display2_mapping(lines):
+    owner, = records(
+        lines, "Owner PCI=", r"Owner PCI=10de:26b1 LUID=([0-9a-fA-F]{8}:[0-9a-fA-F]{8}) "
+        + re.escape(r"\\.\DISPLAY2") + r" HMONITOR=([0-9a-fA-F]+) "
+        r"rect=\((-?\d+),(-?\d+)\)-\((-?\d+),(-?\d+)\)",
+    )
+    adapter, = records(
+        lines, "Adapter=", r"Adapter=.+ Vendor=10de Device=26b1 Feature=([0-9a-fA-F]+) "
+        r"LUID=([0-9a-fA-F]{8}:[0-9a-fA-F]{8})",
+    )
+    luid, monitor, *rect = owner[1].groups()
+    feature, render_luid = adapter[1].groups()
+    if owner[0] >= adapter[0] or luid.lower() != render_luid.lower() or not int(monitor, 16):
+        raise ValueError("render adapter or output monitor does not match DISPLAY2")
+    print(f"DISPLAY2 LUID={luid} HMONITOR={monitor} feature={feature} rect={','.join(rect)}")
+    return int(monitor, 16), tuple(map(int, rect))
+
+
 def verify_pair(lines, phase, hwnd, width, height):
     get_buffer, = records(lines, "Staging.GetBuffer=", r"Staging\.GetBuffer=0x00000000")
     staging, = records(lines, "Staging phase=", rf"Staging phase={phase} identity=([0-9a-fA-F]+) "
@@ -103,14 +123,19 @@ def verify_pair(lines, phase, hwnd, width, height):
     return identity, monitor, origin
 
 
-def verify_log(directory):
-    if (directory / "app.exit").read_text().strip() != "0":
-        raise ValueError("application did not exit successfully")
-    runtime = (directory / "runtime.log").read_text()
-    if 'GL_RENDERER: "llvmpipe' not in runtime or re.search(r"resize_?buffers", runtime, re.IGNORECASE):
-        raise ValueError("expected llvmpipe renderer and no runtime ResizeBuffers record")
-
+def verify_log(directory, native_display2=False):
     lines = (directory / "app.stdout").read_text().splitlines()
+    if (directory / "app.exit").read_text().strip() != "0":
+        occluded = sum(line.lower() == "present=0x087a0001" for line in lines)
+        detail = f" ({occluded} DXGI_STATUS_OCCLUDED Present records)" if occluded else ""
+        raise ValueError(f"application did not exit successfully{detail}")
+    if native_display2:
+        output_monitor, (left, top, right, bottom) = display2_mapping(lines)
+    else:
+        runtime = (directory / "runtime.log").read_text()
+        if 'GL_RENDERER: "llvmpipe' not in runtime or re.search(r"resize_?buffers", runtime, re.IGNORECASE):
+            raise ValueError("expected llvmpipe renderer and no runtime ResizeBuffers record")
+
     begins = records(lines, "Pair begin ", r"Pair begin phase=([01]) HWND=([0-9a-fA-F]+) elapsed_tick_ms=\d+", 2)
     ends = records(lines, "Pair complete ", r"Pair complete phase=([01]) HWND=([0-9a-fA-F]+)", 2)
     resize, = records(lines, "WindowResize=", rf"WindowResize=1 Client={RESIZED_SIZE[0]}x{RESIZED_SIZE[1]} Frame=\d+")
@@ -126,28 +151,59 @@ def verify_log(directory):
         if begin.groups() != (str(phase), hwnd) or complete.groups() != (str(phase), hwnd):
             raise ValueError(f"phase {phase}: inconsistent pair phase or HWND")
         try:
-            placements.append(verify_pair(lines[start + 1:end], phase, hwnd, *size))
+            placement = verify_pair(lines[start + 1:end], phase, hwnd, *size)
+            if native_display2:
+                _, monitor, origin = placement
+                x, y = map(int, origin.split(","))
+                width, height = size
+                if not re.fullmatch(r"[0-9a-fA-F]+", monitor) or int(monitor, 16) != output_monitor:
+                    raise ValueError("capture HMONITOR does not match DISPLAY2")
+                if not (left <= x < x + width <= right and top <= y < y + height <= bottom):
+                    raise ValueError("capture client lies outside DISPLAY2")
+            placements.append(placement)
         except ValueError as error:
             raise ValueError(f"phase {phase}: {error}") from error
     if placements[0] != placements[1]:
         raise ValueError("staging identity, monitor or client origin changed across resize")
 
 
-def analyze(directory):
+def describe_pixels(label, rgb):
+    pixels = len(rgb) // 3
+    colors = Counter(zip(rgb[0::3], rgb[1::3], rgb[2::3]))
+    clear = colors[tuple(MIDNIGHT_BLUE)]
+    uniform = len(colors) == 1
+    print(f"{label}: MidnightBlue={clear}/{pixels} nonclear={pixels - clear} "
+          f"distinct_rgb={len(colors)} uniform={'RGB ' + str(tuple(rgb[:3])) if uniform else 'no'}")
+
+
+def analyze(directory, native_display2=False):
     print(directory)
-    verify_log(directory)
+    verify_log(directory, native_display2)
     images = {name: load(directory / f"{name}.bmp", *size) for name, size in IMAGE_SIZES.items()}
     before_source = images["before-source"]
     before_client = images["before-client"]
     after_source = images["after-source"]
     after_client = images["after-client"]
-    for name in ("before-source", "after-source"):
-        _, _, rgb = images[name]
-        if rgb == rgb[:3] * (len(rgb) // 3):
-            raise ValueError(f"{name}: uniform staged source")
-    if compare("initial client vs initial source", before_client[2], before_source[2])[0] > SOFTWARE_RGB_TOLERANCE:
+    if native_display2:
+        for name, (_, _, rgb) in images.items():
+            describe_pixels(name, rgb)
+    else:
+        for name in ("before-source", "after-source"):
+            _, _, rgb = images[name]
+            if rgb == rgb[:3] * (len(rgb) // 3):
+                raise ValueError(f"{name}: uniform staged source")
+    initial = compare("initial client vs initial source", before_client[2], before_source[2])
+    if not native_display2 and initial[0] > SOFTWARE_RGB_TOLERANCE:
         raise ValueError("initial client differs from staged source beyond software tolerance")
-    if compare("source pose change", after_source[2], before_source[2])[0] <= SOFTWARE_RGB_TOLERANCE:
+    motion = compare("source pose change", after_source[2], before_source[2])
+    if native_display2:
+        before_rgb, after_rgb = before_source[2], after_source[2]
+        changed_mask = sum(
+            (before_rgb[i:i + 3] == MIDNIGHT_BLUE) != (after_rgb[i:i + 3] == MIDNIGHT_BLUE)
+            for i in range(0, len(before_rgb), 3)
+        )
+        print(f"source clear mask change: {changed_mask}/{len(before_rgb) // 3} pixels")
+    if not native_display2 and motion[0] <= SOFTWARE_RGB_TOLERANCE:
         raise ValueError("staged poses do not differ beyond software tolerance")
 
     width, height, actual = after_client
@@ -160,21 +216,27 @@ def analyze(directory):
     scores = {name: compare(f"resized client vs {name}", actual, prediction)
               for name, prediction in candidates.items()}
     compare("fresh vs stale stretched predictions", candidates["fresh stretch"], candidates["stale stretch"])
-    if scores["fresh stretch"][0] > SOFTWARE_RGB_TOLERANCE:
+    if not native_display2 and scores["fresh stretch"][0] > SOFTWARE_RGB_TOLERANCE:
         raise ValueError("resized client differs from fresh stretch beyond software tolerance")
-    if any(mae <= SOFTWARE_RGB_TOLERANCE for name, (_, mae) in scores.items() if name != "fresh stretch"):
+    if not native_display2 and any(
+        mae <= SOFTWARE_RGB_TOLERANCE for name, (_, mae) in scores.items() if name != "fresh stretch"
+    ):
         raise ValueError("an alternative prediction is within the software mean-error threshold")
     return {name: image[2] for name, image in images.items()}
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--native-display2", action="store_true",
+                        help="measure one DISPLAY2 capture without applying the software RGB verdict")
     parser.add_argument("captures", nargs="+", type=Path, metavar="CAPTURE_DIR")
     args = parser.parse_args()
+    if args.native_display2 and len(args.captures) != 1:
+        parser.error("--native-display2 requires one capture directory")
     reference = None
     for directory in args.captures:
         try:
-            images = analyze(directory)
+            images = analyze(directory, args.native_display2)
             if reference is None:
                 reference = images
             else:
