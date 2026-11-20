@@ -130,7 +130,8 @@ static BOOL settle_desktop(ULONGLONG start, DWORD budget)
     }
 }
 
-static int observe(HWND window, HMONITOR monitor, DWORD budget, ULONGLONG start)
+static int observe(HWND window, HMONITOR monitor, DWORD budget, ULONGLONG start,
+                   HANDLE results)
 {
     BOOL all_match = TRUE;
     for (unsigned i = 0; i < ARRAYSIZE(colors); ++i) {
@@ -171,8 +172,13 @@ static int observe(HWND window, HMONITOR monitor, DWORD budget, ULONGLONG start)
             TRACE("client_guard", GetPixel, dc, guard.x, guard.y) : CLR_INVALID;
         if (dc)
             TRACE("client_read", ReleaseDC, window, dc);
-        log_line("frame=%u client_colorref=%08lX client_guard=%08lX\n",
-                 requested, (unsigned long)client, (unsigned long)client_guard);
+        char record[640];
+        int client_length = snprintf(record, sizeof(record),
+                                     "frame=%u client_colorref=%08lX client_guard=%08lX\n",
+                                     requested, (unsigned long)client, (unsigned long)client_guard);
+        if (client_length < 0 || (size_t)client_length >= sizeof(record))
+            return 1;
+        log_line("%s", record);
 
         stage(start, "desktop_settle");
         if (!settle_desktop(start, budget))
@@ -195,7 +201,10 @@ static int observe(HWND window, HMONITOR monitor, DWORD budget, ULONGLONG start)
         BOOL match = owned && client == paint_color && client_guard == background &&
             desktop == paint_color && desktop_guard == background;
         DWORD observer_pid = TRACE("desktop_summary", GetCurrentProcessId);
-        log_line("frame=%u client_xy=%ld,%ld screen_xy=%ld,%ld guard_xy=%ld,%ld"
+        char *summary = record + client_length;
+        size_t summary_size = sizeof(record) - (size_t)client_length;
+        int summary_length = snprintf(summary, summary_size,
+                 "frame=%u client_xy=%ld,%ld screen_xy=%ld,%ld guard_xy=%ld,%ld"
                  " hwnd=%p hit=%p pid=%lu observer_pid=%lu owned=%d"
                  " expected_argb=%08lX desktop_colorref=%08lX"
                  " desktop_argb=%08lX desktop_guard=%08lX"
@@ -207,6 +216,19 @@ static int observe(HWND window, HMONITOR monitor, DWORD budget, ULONGLONG start)
                  desktop == CLR_INVALID ? (unsigned long)CLR_INVALID : argb(desktop),
                  (unsigned long)desktop_guard,
                  (unsigned long)background, match);
+        if (summary_length < 0 || (size_t)summary_length >= summary_size)
+            return 1;
+        if (results != INVALID_HANDLE_VALUE) {
+            DWORD length = (DWORD)(client_length + summary_length);
+            DWORD written;
+            /* Keep stdout out of the result write and flush sequence. */
+            if (!WriteFile(results, record, length, &written, NULL) ||
+                written != length || !FlushFileBuffers(results)) {
+                fputs("result_file_write_failed\n", stderr);
+                return GetTickCount64() - start >= budget ? 2 : 1;
+            }
+        }
+        log_line("%s", summary);
         if (GetTickCount64() - start >= budget)
             return 2;
         all_match = all_match && match;
@@ -217,16 +239,17 @@ static int observe(HWND window, HMONITOR monitor, DWORD budget, ULONGLONG start)
 int wmain(int argc, wchar_t **argv)
 {
     DWORD budget = 5000;
-    if (argc == 3) {
+    ULONGLONG start = probe_start = GetTickCount64();
+    if (argc > 4)
+        return 3;
+    if (argc >= 3) {
         wchar_t *end;
         unsigned long value = wcstoul(argv[2], &end, 10);
         if (argv[2][0] < L'0' || argv[2][0] > L'9' || *end || value < 1 || value > 60000)
             return 3;
         budget = value;
-    } else if (argc > 3) {
-        return 3;
     }
-    ULONGLONG start = probe_start = GetTickCount64();
+    setvbuf(stdout, NULL, _IONBF, 0);
     stage(start, "setup");
     if (!TRACE("setup", SetProcessDPIAware) && !TRACE("setup", IsProcessDPIAware))
         return 3;
@@ -251,9 +274,20 @@ int wmain(int argc, wchar_t **argv)
                         bounds.top + 40, 300, 200, NULL, NULL, instance, NULL);
     if (!window)
         return 3;
-    paint_color = colors[0];
-    TRACE("setup", ShowWindow, window, SW_SHOWNOACTIVATE);
-    int result = observe(window, selection.monitor, budget, start);
+    HANDLE results = INVALID_HANDLE_VALUE;
+    if (argc == 4)
+        results = CreateFileW(argv[3], GENERIC_WRITE, FILE_SHARE_READ, NULL,
+                              CREATE_NEW, FILE_ATTRIBUTE_NORMAL, NULL);
+    int result = 3;
+    if (argc < 4 || results != INVALID_HANDLE_VALUE) {
+        paint_color = colors[0];
+        TRACE("setup", ShowWindow, window, SW_SHOWNOACTIVATE);
+        result = observe(window, selection.monitor, budget, start, results);
+    }
+    if (results != INVALID_HANDLE_VALUE)
+        CloseHandle(results);
+    else if (argc == 4)
+        fputs("result_file_open_failed\n", stderr);
     if (result == 2)
         stage(start, "deadline_exceeded");
     stage(start, "cleanup");
