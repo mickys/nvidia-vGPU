@@ -4,7 +4,8 @@ struct geometry_fixture {
     osvgpu_umd_device *device;
     osvgpu_umd_resource_desc desc[5];
     UINT allocated, resident, evicted, deallocated, rendered;
-    BOOL reject_render;
+    BOOL reject_render, reject_residency, pending_residency, omit_fence, reject_wait;
+    UINT waited;
     uint32_t baseline[OSVGPU_C997_DRAW_MAX_DWORDS];
     size_t baseline_words;
 };
@@ -28,10 +29,29 @@ static HRESULT APIENTRY geometry_allocate(HANDLE handle, D3DDDICB_ALLOCATE *allo
 static HRESULT APIENTRY geometry_resident(HANDLE handle, D3DDDI_MAKERESIDENT *resident)
 {
     struct geometry_fixture *f = handle;
+    if (f->reject_residency) {
+        assert(resident->NumAllocations == 1 && resident->AllocationList[0] == GEOMETRY_PROGRAM + 2);
+        return E_OUTOFMEMORY;
+    }
+    if (f->pending_residency) {
+        assert(resident->NumAllocations == 1 && resident->AllocationList[0] == GEOMETRY_PROGRAM + 2);
+        resident->PagingFenceValue = f->omit_fence ? 0 : 7;
+        return E_PENDING;
+    }
     assert(resident->NumAllocations == 1 &&
         resident->AllocationList[0] == GEOMETRY_PROGRAM + f->resident);
     ++f->resident;
     return S_OK;
+}
+
+static HRESULT APIENTRY geometry_wait(HANDLE handle,
+    const D3DDDICB_WAITFORSYNCHRONIZATIONOBJECTFROMCPU *wait)
+{
+    struct geometry_fixture *f = handle;
+    assert(wait->ObjectCount == 1 && wait->ObjectHandleArray[0] == 1 &&
+        wait->FenceValueArray[0] == 7 && f->rendered == 1);
+    ++f->waited;
+    return f->reject_wait ? E_FAIL : S_OK;
 }
 
 static HRESULT APIENTRY geometry_evict(HANDLE handle, D3DDDICB_EVICT *evict)
@@ -71,6 +91,7 @@ static HRESULT APIENTRY geometry_render(HANDLE handle, D3DDDICB_RENDER *render)
     assert(gs == (device->shaders[OSVGPU_SHADER_GEOMETRY] != NULL));
     assert(render->NumAllocations == (gs ? 5u : 4u) && !render->NumPatchLocations);
     struct osvgpu_draw_allocation views[5];
+    uint64_t write_mask = 0;
     for (UINT i = 0; i < render->NumAllocations; ++i) {
         D3DKMT_HANDLE allocation = device->allocation_list[i].hAllocation;
         assert(allocation >= GEOMETRY_TARGET && allocation < GEOMETRY_TARGET + 5);
@@ -81,6 +102,7 @@ static HRESULT APIENTRY geometry_render(HANDLE handle, D3DDDICB_RENDER *render)
             desc->width, desc->height, desc->pitch, desc->format,
         };
         assert(device->allocation_list[i].WriteOperation == (i == draw->target));
+        if (device->allocation_list[i].WriteOperation) write_mask |= UINT64_C(1) << i;
     }
     uint32_t push[OSVGPU_C997_DRAW_MAX_DWORDS];
     size_t words = 0;
@@ -90,21 +112,32 @@ static HRESULT APIENTRY geometry_render(HANDLE handle, D3DDDICB_RENDER *render)
         const struct osvgpu_compiled_program *program = &device->shaders[2]->program;
         assert(packet->gs_bytes == program->code_bytes && packet->gs_gprs == program->gprs);
         assert(!osvgpu_encode_c997_geometry_draw(packet, sizeof(*packet), views,
-            render->NumAllocations, push, ARRAYSIZE(push), &words));
+            render->NumAllocations, write_mask, push, ARRAYSIZE(push), &words));
         assert(words > f->baseline_words);
         geometry_dump("geometry.push", push, words * sizeof(*push));
+        assert(osvgpu_encode_c997_geometry_draw(packet, sizeof(*packet), views,
+            render->NumAllocations, write_mask | (UINT64_C(1) << packet->gs),
+            push, ARRAYSIZE(push), &words) == OSVGPU_DRAW_INVALID && !words);
+        assert(osvgpu_encode_c997_geometry_draw(packet, sizeof(*packet), views,
+            render->NumAllocations, 0, push, ARRAYSIZE(push), &words) == OSVGPU_DRAW_INVALID && !words);
+        struct osvgpu_draw_allocation saved = views[packet->gs];
+        views[packet->gs].gpu_va = views[draw->vs].gpu_va;
+        assert(osvgpu_encode_c997_geometry_draw(packet, sizeof(*packet), views,
+            render->NumAllocations, write_mask, push, ARRAYSIZE(push), &words) ==
+            OSVGPU_DRAW_INVALID && !words);
+        views[packet->gs] = saved;
         struct osvgpu_wddm_geometry_draw invalid = *packet;
         invalid.gs = draw->vs;
         assert(osvgpu_encode_c997_geometry_draw(&invalid, sizeof(invalid), views,
-            render->NumAllocations, push, ARRAYSIZE(push), &words) && !words);
+            render->NumAllocations, write_mask, push, ARRAYSIZE(push), &words) && !words);
         invalid = *packet;
         invalid.gs_bytes += 16;
         assert(osvgpu_encode_c997_geometry_draw(&invalid, sizeof(invalid), views,
-            render->NumAllocations, push, ARRAYSIZE(push), &words) && !words);
+            render->NumAllocations, write_mask, push, ARRAYSIZE(push), &words) && !words);
         invalid = *packet;
         invalid.draw.topology = D3D10_DDI_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP;
         assert(osvgpu_encode_c997_geometry_draw(&invalid, sizeof(invalid), views,
-            render->NumAllocations, push, ARRAYSIZE(push), &words) == OSVGPU_DRAW_UNSUPPORTED && !words);
+            render->NumAllocations, write_mask, push, ARRAYSIZE(push), &words) == OSVGPU_DRAW_UNSUPPORTED && !words);
     } else {
         assert(render->CommandLength == sizeof(*draw));
         assert(!osvgpu_draw_validate(draw, views, render->NumAllocations, NULL));
@@ -123,7 +156,7 @@ static HRESULT APIENTRY geometry_render(HANDLE handle, D3DDDICB_RENDER *render)
     return f->reject_render ? E_FAIL : S_OK;
 }
 
-static D3D10DDI_HSHADER geometry_create(D3D10DDI_HDEVICE device, const char *path, UINT stage)
+static D3D10DDI_HSHADER geometry_create(D3D10DDI_HDEVICE device, const char *path, UINT stage, BOOL supported)
 {
     UINT data[1024];
     FILE *file = fopen(path, "rb");
@@ -159,6 +192,10 @@ static D3D10DDI_HSHADER geometry_create(D3D10DDI_HDEVICE device, const char *pat
     assert(handle.pDrvPrivate);
     osvgpu_create_shader(device, code, handle, (D3D10DDI_HRTSHADER){0}, &io, stage);
     const osvgpu_umd_shader *shader = handle.pDrvPrivate;
+    if (!supported) {
+        assert(!shader->magic && !shader->program_resource.allocated);
+        return handle;
+    }
     assert(shader->magic == OSVGPU_SHADER_HANDLE_MAGIC && shader->native_status == S_OK);
     const struct osvgpu_compiled_program *program = &shader->program;
     const osvgpu_umd_resource *resource = &shader->program_resource;
@@ -176,12 +213,14 @@ static D3D10DDI_HSHADER geometry_create(D3D10DDI_HDEVICE device, const char *pat
     return handle;
 }
 
-static void test_geometry_draw(const char *vs, const char *gs, const char *ps)
+static void test_geometry_draw(const char *vs, const char *gs, const char *ps,
+    const char *unsupported)
 {
     struct osvgpu_wddm_geometry_draw command = {0};
     D3DDDI_ALLOCATIONLIST allocations[5];
     D3DDDI_DEVICECALLBACKS callbacks = {
         .pfnAllocateCb = geometry_allocate, .pfnMakeResidentCb = geometry_resident,
+        .pfnWaitForSynchronizationObjectFromCpuCb = geometry_wait,
         .pfnEvictCb = geometry_evict, .pfnDeallocateCb = geometry_free, .pfnRenderCb = geometry_render,
     };
     struct geometry_fixture f = {.desc = {
@@ -190,7 +229,7 @@ static void test_geometry_draw(const char *vs, const char *gs, const char *ps)
     }};
     osvgpu_umd_device device = {
         .magic = OSVGPU_UMD_DEVICE_HANDLE_MAGIC, .context_created = TRUE, .context = (HANDLE)1,
-        .callbacks = &callbacks, .runtime_device.handle = &f, .paging_queue_created = TRUE,
+        .callbacks = &callbacks, .runtime_device.handle = &f, .paging_queue_created = TRUE, .paging_sync_object = 1,
         .command_buffer = &command, .command_buffer_size = sizeof(command),
         .allocation_list = allocations, .allocation_list_size = ARRAYSIZE(allocations),
         .sample_mask = UINT_MAX, .topology = D3D10_DDI_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
@@ -198,9 +237,16 @@ static void test_geometry_draw(const char *vs, const char *gs, const char *ps)
     };
     f.device = &device;
     const D3D10DDI_HDEVICE h = {&device};
-    const D3D10DDI_HSHADER v = geometry_create(h, vs, OSVGPU_SHADER_VERTEX);
-    const D3D10DDI_HSHADER p = geometry_create(h, ps, OSVGPU_SHADER_PIXEL);
-    const D3D10DDI_HSHADER g = geometry_create(h, gs, OSVGPU_SHADER_GEOMETRY);
+    if (unsupported) {
+        const D3D10DDI_HSHADER rejected = geometry_create(h, unsupported, OSVGPU_SHADER_GEOMETRY, FALSE);
+        assert(device.last_error == D3DDDIERR_DEVICEREMOVED && !device.shader_list &&
+            !f.allocated && !f.resident && !f.deallocated && !f.rendered);
+        free(rejected.pDrvPrivate);
+        device.last_error = S_OK;
+    }
+    const D3D10DDI_HSHADER v = geometry_create(h, vs, OSVGPU_SHADER_VERTEX, TRUE);
+    const D3D10DDI_HSHADER p = geometry_create(h, ps, OSVGPU_SHADER_PIXEL, TRUE);
+    const D3D10DDI_HSHADER g = geometry_create(h, gs, OSVGPU_SHADER_GEOMETRY, TRUE);
     osvgpu_umd_resource target = {.device = &device, .allocated = TRUE, .resident = TRUE,
         .allocation = GEOMETRY_TARGET, .desc = f.desc[0]};
     osvgpu_umd_rtv view = {.resource = &target, .format = 28};
@@ -227,6 +273,10 @@ static void test_geometry_draw(const char *vs, const char *gs, const char *ps)
     assert(osvgpu_build_draw_internal(&device, 3, 0, TRUE, 0, 1, 0) == DXGI_ERROR_UNSUPPORTED);
     assert(osvgpu_build_draw_internal(&device, 3, 0, FALSE, 0, 2, 0) == DXGI_ERROR_UNSUPPORTED);
     assert(osvgpu_build_draw(&device, 6, 0) == DXGI_ERROR_UNSUPPORTED);
+    assert(osvgpu_build_draw(&device, 3, 1) == DXGI_ERROR_UNSUPPORTED);
+    device.vertex_strides[0] = 12;
+    assert(osvgpu_build_draw(&device, 3, 0) == DXGI_ERROR_UNSUPPORTED);
+    device.vertex_strides[0] = sizeof(vertices[0]);
     osvgpu_umd_shader *shader = g.pDrvPrivate;
     shader->program.cb_mask = 1;
     assert(osvgpu_build_draw(&device, 3, 0) == DXGI_ERROR_UNSUPPORTED);
@@ -243,10 +293,26 @@ static void test_geometry_draw(const char *vs, const char *gs, const char *ps)
     device.stream_outputs[0] = NULL;
     assert(f.rendered == 1);
 
+    f.reject_residency = TRUE;
+    shader->program_resource.resident = FALSE;
+    assert(osvgpu_build_draw(&device, 3, 0) == E_OUTOFMEMORY && f.rendered == 1 &&
+        !device.render_pending && !shader->program_resource.resident);
+    f.reject_residency = FALSE;
+    f.pending_residency = f.omit_fence = TRUE;
+    assert(osvgpu_build_draw(&device, 3, 0) == E_FAIL && f.rendered == 1 &&
+        !f.waited && !shader->program_resource.resident);
+    f.omit_fence = FALSE;
+    f.reject_wait = TRUE;
+    assert(osvgpu_build_draw(&device, 3, 0) == E_FAIL && f.rendered == 1 &&
+        f.waited == 1 && !shader->program_resource.resident);
+    f.reject_wait = FALSE;
     osvgpu_draw(h, 3, 0);
+    assert(f.waited == 2 && shader->program_resource.resident);
+    f.pending_residency = FALSE;
     assert(device.last_error == S_OK && f.rendered == 2 && !device.render_pending);
     f.reject_render = TRUE;
-    assert(osvgpu_build_draw(&device, 3, 0) == E_FAIL && f.rendered == 3 && !device.render_pending);
+    assert(osvgpu_build_draw(&device, 3, 0) == E_FAIL && f.rendered == 3 && !device.render_pending &&
+        !device.pending_command_bytes && !device.pending_allocations);
     f.reject_render = FALSE;
     osvgpu_bind_gs(h, (D3D10DDI_HSHADER){0});
     assert(osvgpu_build_draw(&device, 3, 0) == S_OK && f.rendered == 4 && !f.evicted);

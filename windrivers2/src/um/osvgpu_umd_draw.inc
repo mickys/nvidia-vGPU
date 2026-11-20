@@ -203,12 +203,19 @@ static HRESULT osvgpu_build_draw_internal(osvgpu_umd_device *device,UINT count,U
     if (gs) {
 #if OSVGPU_INTERNAL_GEOMETRY_DRAW
         const osvgpu_umd_raster *raster = device->raster_state;
+        const D3D10DDIARG_INPUT_ELEMENT_DESC *position = layout && layout->count == 1 ?
+            &layout->elements[0] : NULL;
         struct osvgpu_draw_blend blend;
         if (!device->qualify_geometry_draw || device->render_target_count != 1 ||
             device->depth_view || !ps || indexed || instances != 1 || first_instance ||
-            count != 3 || device->topology != D3D10_DDI_PRIMITIVE_TOPOLOGY_TRIANGLELIST ||
+            first || count != 3 || !position || position->InputRegister || position->InputSlot ||
+            position->AlignedByteOffset || position->Format != DXGI_FORMAT_R32G32B32A32_FLOAT ||
+            position->InputSlotClass != D3D10_DDI_INPUT_PER_VERTEX_DATA ||
+            position->InstanceDataStepRate || !device->vertex_buffers[0] ||
+            device->vertex_offsets[0] || device->vertex_strides[0] != 16 ||
+            device->topology != D3D10_DDI_PRIMITIVE_TOPOLOGY_TRIANGLELIST ||
             (raster && raster->desc.FillMode != D3D10_DDI_FILL_SOLID) ||
-            !osvgpu_blend_packet(device, 0, &blend) || blend.enable ||
+            !osvgpu_blend_packet(device, 0, &blend) || blend.enable || blend.write_mask != 15 ||
             !osvgpu_geometry_linkage(vs, gs, ps))
             return OSVGPU_DRAW_REJECTION();
 #else
@@ -226,7 +233,9 @@ static HRESULT osvgpu_build_draw_internal(osvgpu_umd_device *device,UINT count,U
         (depth_only ? target->desc.flags!=OSVGPU_UMD_RESOURCE_DEPTH :
          !osvgpu_color_texel_bytes(target->desc.format)))
         return OSVGPU_DRAW_REJECTION();
-    if (gs && target->desc.flags) return OSVGPU_DRAW_REJECTION();
+    if (gs && (target->desc.flags ||
+        device->render_targets[0]->format != DXGI_FORMAT_R8G8B8A8_UNORM))
+        return OSVGPU_DRAW_REJECTION();
     const UINT target_mip = depth_only ? 0 : device->render_targets[0]->mip;
     const UINT width = max(1u,target->desc.width >> target_mip);
     const UINT height = max(1u,target->desc.height >> target_mip);
@@ -536,7 +545,11 @@ static HRESULT osvgpu_build_draw_internal(osvgpu_umd_device *device,UINT count,U
     device->pending_command_bytes=packet_bytes;device->pending_allocations=references;
     device->render_pending=TRUE;
     status=osvgpu_submit_pending_render(device);
-    if (FAILED(status) && (msaa || gs)) device->render_pending = FALSE;
+    if (FAILED(status) && (msaa || gs)) {
+        device->render_pending = FALSE;
+        device->pending_command_bytes = 0;
+        device->pending_allocations = 0;
+    }
     if (SUCCEEDED(status) && batch_backing) target->gpu_copy_written = TRUE;
     if (SUCCEEDED(status) && backing && !batch_backing)
         status = osvgpu_copy_region_now(device, target, target_mip, backing_x, backing_y,

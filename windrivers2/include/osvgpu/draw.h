@@ -183,9 +183,12 @@ int osvgpu_encode_c997_backed_draw(const osvgpu_twod_surface *linear,
     uint32_t width, uint32_t height, const uint32_t *draw, size_t draw_words,
     uint32_t *push, size_t capacity, size_t *written);
 
+/* write_mask is derived from WDDM WriteOperation flags. The encoder checks
+ * packet bounds and GPU VA ranges, without establishing shader provenance
+ * or physical backing immutability. */
 int osvgpu_encode_c997_geometry_draw(const struct osvgpu_wddm_geometry_draw *,
     size_t packet_bytes, const struct osvgpu_draw_allocation *, size_t allocation_count,
-    uint32_t *push, size_t capacity, size_t *written);
+    uint64_t write_mask, uint32_t *push, size_t capacity, size_t *written);
 int osvgpu_encode_c997_draw(const struct osvgpu_wddm_draw *,
     const struct osvgpu_draw_allocation *, size_t allocation_count,
     uint32_t *push, size_t capacity, size_t *written);

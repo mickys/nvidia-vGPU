@@ -1624,8 +1624,8 @@ static void test_tutorial07_draw(void)
 
 int main(int argc, char **argv)
 {
-    if (argc == 5 && !strcmp(argv[1], "--geometry")) {
-        test_geometry_draw(argv[2], argv[3], argv[4]);
+    if ((argc == 5 || argc == 6) && !strcmp(argv[1], "--geometry")) {
+        test_geometry_draw(argv[2], argv[3], argv[4], argc == 6 ? argv[5] : NULL);
         return 0;
     }
     if (argc == 3 && (!strcmp(argv[1], "--rgba8-4x-on") ||
@@ -1654,7 +1654,7 @@ int main(int argc, char **argv)
         return 0;
     }
     if (argc != 1) {
-        fprintf(stderr, "Usage: %s [--rgba8-4x-on|--rgba8-4x-off|--rgba8-4x-release|--rgba8-4x-compiled <absolute-umd-path>]\n       %s --geometry <VS.dxbc> <GS.dxbc> <PS.dxbc>\n", argv[0], argv[0]);
+        fprintf(stderr, "Usage: %s [--rgba8-4x-on|--rgba8-4x-off|--rgba8-4x-release|--rgba8-4x-compiled <absolute-umd-path>]\n       %s --geometry <VS.dxbc> <GS.dxbc> <PS.dxbc> [unsupported-GS.dxbc]\n", argv[0], argv[0]);
         return 2;
     }
 #if OSVGPU_EXPERIMENTAL_D3D10_1
