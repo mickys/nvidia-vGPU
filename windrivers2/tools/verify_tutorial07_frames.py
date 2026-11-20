@@ -51,10 +51,11 @@ def parse_observer(path):
     bursts = {}
     placement = None
     for line in path.read_text().splitlines():
-        if not line.lstrip().lower().startswith("phase"):
+        if not re.match(r"\s*Phase\s*[:=]", line, re.IGNORECASE):
             # Shared logs contain unrelated application messages. Observer records
             # retain their payload markers even when the phase label is damaged.
-            if re.search(r"\btry=\d+ |\bHWND=\S+ PID=\d+ monitor=|\bplacement failed HWND=", line):
+            if re.search(r"^\s*(?:[^\s]+\s+)?(?:try=\d+ (?:client=|point=|foreground=|owned=)|"
+                         r"HWND=\S+ PID=\d+ monitor=|placement failed HWND=)", line):
                 raise ValueError(f"{path}: malformed phase prefix")
             continue
         phase = re.fullmatch(r"Phase=([01]) (.+)", line)
