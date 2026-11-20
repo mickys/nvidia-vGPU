@@ -157,7 +157,7 @@ bool owns_monitor(IDXGIAdapter1 *adapter, HMONITOR monitor)
 }
 
 enum class ListOp { begin, end, vertex, normal, color, material, shade, call, enable, disable, blend_func,
-                    tex_coord, bind_texture, tex_env, texture_upload, indexed_draw };
+                    tex_coord, bind_texture, tex_env, texture_upload, array_draw };
 
 struct UnpackState {
     GLint alignment = 4, row_length = 0, skip_rows = 0, skip_pixels = 0;
@@ -169,13 +169,73 @@ struct TextureUpload {
     GLenum internal_format; // GL_NONE denotes a subimage update.
     std::unique_ptr<GLubyte[]> pixels;
 };
+enum ArrayAttribute : unsigned { array_vertex = 1, array_color = 2, array_texcoord = 4 };
+
+struct ClientArray {
+    uintptr_t base = 0;
+    size_t stride = 0;
+    unsigned components = 0;
+    GLenum type = GL_FLOAT;
+
+    size_t size() const
+    {
+        return components * (type == GL_UNSIGNED_BYTE ? sizeof(GLubyte) : sizeof(GLfloat));
+    }
+
+    bool contains_address(uint64_t index) const
+    {
+        return base && stride && UINTPTR_MAX - base >= size() - 1 &&
+               index <= (UINTPTR_MAX - base - (size() - 1)) / stride;
+    }
+
+    void read(size_t index, GLfloat *values) const
+    {
+        const auto *data = reinterpret_cast<const GLubyte *>(base + index * stride);
+        if (type == GL_FLOAT) {
+            memcpy(values, data, size());
+        } else if (type == GL_INT) {
+            GLint integers[4];
+            memcpy(integers, data, components * sizeof(GLint));
+            for (unsigned i = 0; i < components; ++i)
+                values[i] = static_cast<GLfloat>(integers[i]);
+        } else {
+            for (unsigned i = 0; i < components; ++i)
+                values[i] = data[i] / 255.0f;
+        }
+    }
+};
+
+struct ClientArrays {
+    ClientArray vertex, color, texcoord;
+    unsigned enabled = 0;
+
+    bool contains_address(uint64_t index) const
+    {
+        return vertex.contains_address(index) &&
+               (!(enabled & array_color) || color.contains_address(index)) &&
+               (!(enabled & array_texcoord) || texcoord.contains_address(index));
+    }
+
+    Vertex read(size_t index) const
+    {
+        Vertex value = {};
+        value.position[3] = value.color[3] = 1;
+        vertex.read(index, value.position);
+        if (enabled & array_color)
+            color.read(index, value.color);
+        if (enabled & array_texcoord)
+            texcoord.read(index, value.uv);
+        return value;
+    }
+};
+
 struct ListCommand {
     ListOp op;
     GLenum first = 0, second = 0;
     GLfloat values[4] = {};
     std::unique_ptr<TextureUpload> upload = {};
-    std::unique_ptr<Vertex[]> indexed_vertices = {};
-    bool indexed_texcoords = false;
+    std::unique_ptr<Vertex[]> array_vertices = {};
+    unsigned array_attributes = 0;
 };
 
 struct DisplayList {
@@ -299,9 +359,7 @@ struct Context {
     GLfloat uv[2] = {};
     UnpackState unpack;
     // Client-owned storage, read only during array draws.
-    const GLvoid *interleaved_pointer = nullptr;
-    size_t interleaved_stride = 0;
-    GLenum interleaved_format = 0;
+    ClientArrays arrays;
 
     Texture &texture() { return bound_texture ? *bound_texture : default_texture; }
     ID3D11PixelShader *&texture_shader()
@@ -2510,7 +2568,7 @@ void APIENTRY end_list()
 }
 
 template <typename Fetch>
-void submit_array_draw(GLenum mode, GLsizei count, bool texcoords, Fetch fetch)
+void submit_array_draw(GLenum mode, GLsizei count, unsigned attributes, Fetch fetch)
 {
     if (!outside_primitive())
         return;
@@ -2520,10 +2578,11 @@ void submit_array_draw(GLenum mode, GLsizei count, bool texcoords, Fetch fetch)
     begin_draw(mode);
     for (GLsizei i = 0; i < count; ++i) {
         const Vertex vertex = fetch(i);
-        if (texcoords)
+        if (attributes & array_texcoord)
             memcpy(current->uv, vertex.uv, sizeof(vertex.uv));
-        memcpy(current->vertex_color, vertex.color, sizeof(vertex.color));
-        emit_vertex(vertex.position[0], vertex.position[1], vertex.position[2], 1);
+        if (attributes & array_color)
+            memcpy(current->vertex_color, vertex.color, sizeof(vertex.color));
+        emit_vertex(vertex.position[0], vertex.position[1], vertex.position[2], vertex.position[3]);
     }
     memcpy(current->uv, saved_uv, sizeof(saved_uv));
     memcpy(current->vertex_color, saved_color, sizeof(saved_color));
@@ -2559,9 +2618,9 @@ void replay_list(GLuint name)
             if (outside_primitive())
                 apply_texture_upload(*command.upload, GL_RGBA, command.upload->pixels.get(), {1});
             break;
-        case ListOp::indexed_draw:
-            submit_array_draw(command.first, command.second, command.indexed_texcoords,
-                              [&](GLsizei i) { return command.indexed_vertices[i]; });
+        case ListOp::array_draw:
+            submit_array_draw(command.first, command.second, command.array_attributes,
+                              [&](GLsizei i) { return command.array_vertices[i]; });
             break;
         }
     }
@@ -2600,6 +2659,69 @@ void APIENTRY delete_lists(GLuint first, GLsizei range)
     }
 }
 
+template <bool Enable>
+void APIENTRY set_client_state(GLenum array)
+{
+    if (!outside_primitive())
+        return;
+    unsigned attribute;
+    switch (array) {
+    case GL_VERTEX_ARRAY: attribute = array_vertex; break;
+    case GL_COLOR_ARRAY: attribute = array_color; break;
+    case GL_TEXTURE_COORD_ARRAY: attribute = array_texcoord; break;
+    case GL_NORMAL_ARRAY:
+    case GL_INDEX_ARRAY:
+    case GL_EDGE_FLAG_ARRAY:
+        if (Enable)
+            set_error(GL_INVALID_OPERATION);
+        return;
+    default:
+        set_error(GL_INVALID_ENUM);
+        return;
+    }
+    if (Enable)
+        current->arrays.enabled |= attribute;
+    else
+        current->arrays.enabled &= ~attribute;
+}
+
+template <ArrayAttribute Attribute>
+void APIENTRY array_pointer(GLint size, GLenum type, GLsizei stride, const GLvoid *pointer)
+{
+    if (!outside_primitive())
+        return;
+    const GLint min_size = Attribute == array_vertex ? 2 : Attribute == array_color ? 3 : 1;
+    if (size < min_size || size > 4 || stride < 0) {
+        set_error(GL_INVALID_VALUE);
+        return;
+    }
+    const bool valid_type = type == GL_FLOAT || type == GL_DOUBLE || type == GL_SHORT ||
+                            type == GL_INT || (Attribute == array_color &&
+                            (type == GL_BYTE || type == GL_UNSIGNED_BYTE ||
+                             type == GL_UNSIGNED_SHORT || type == GL_UNSIGNED_INT));
+    if (!valid_type) {
+        set_error(GL_INVALID_ENUM);
+        return;
+    }
+    if ((type != GL_FLOAT && !(Attribute == array_vertex && type == GL_INT) &&
+         !(Attribute == array_color && type == GL_UNSIGNED_BYTE)) ||
+        (Attribute == array_texcoord && size != 2)) {
+        set_error(GL_INVALID_OPERATION);
+        return;
+    }
+
+    ClientArray array = {reinterpret_cast<uintptr_t>(pointer), static_cast<size_t>(stride),
+                         static_cast<unsigned>(size), type};
+    if (!array.stride)
+        array.stride = array.size();
+    if constexpr (Attribute == array_vertex)
+        current->arrays.vertex = array;
+    else if constexpr (Attribute == array_color)
+        current->arrays.color = array;
+    else
+        current->arrays.texcoord = array;
+}
+
 void APIENTRY interleaved_arrays(GLenum format, GLsizei stride, const GLvoid *pointer)
 {
     if (!outside_primitive())
@@ -2616,38 +2738,55 @@ void APIENTRY interleaved_arrays(GLenum format, GLsizei stride, const GLvoid *po
         set_error(GL_INVALID_OPERATION);
         return;
     }
-    current->interleaved_pointer = pointer;
-    current->interleaved_stride = stride ? stride :
-        (format == GL_T2F_C4UB_V3F ? 5 * sizeof(GLfloat) + 4 :
-         format == GL_C3F_V3F ? 6 * sizeof(GLfloat) : 8 * sizeof(GLfloat));
-    current->interleaved_format = format;
+    const auto base = reinterpret_cast<uintptr_t>(pointer);
+    const bool texcoords = format != GL_C3F_V3F;
+    const bool byte_color = format == GL_T2F_C4UB_V3F;
+    const size_t color_offset = texcoords ? 2 * sizeof(GLfloat) : 0;
+    const size_t vertex_offset = color_offset + (byte_color ? 4 : 3 * sizeof(GLfloat));
+    const size_t pitch = stride ? static_cast<size_t>(stride) : vertex_offset + 3 * sizeof(GLfloat);
+    auto &arrays = current->arrays;
+    arrays.vertex = {base && UINTPTR_MAX - base >= vertex_offset ? base + vertex_offset : 0,
+                     pitch, 3, GL_FLOAT};
+    arrays.color = {base && UINTPTR_MAX - base >= color_offset ? base + color_offset : 0,
+                    pitch, byte_color ? 4u : 3u,
+                    static_cast<GLenum>(byte_color ? GL_UNSIGNED_BYTE : GL_FLOAT)};
+    arrays.enabled = array_vertex | array_color;
+    if (texcoords) {
+        arrays.texcoord = {base, pitch, 2, GL_FLOAT};
+        arrays.enabled |= array_texcoord;
+    }
 }
 
-struct InterleavedRecords {
-    const uintptr_t base = reinterpret_cast<uintptr_t>(current->interleaved_pointer);
-    const size_t stride = current->interleaved_stride;
-    const bool texcoords = current->interleaved_format != GL_C3F_V3F;
-    const bool byte_color = current->interleaved_format == GL_T2F_C4UB_V3F;
-    const size_t uv_size = texcoords ? 2 * sizeof(GLfloat) : 0;
-    const size_t color_size = byte_color ? 4 : 3 * sizeof(GLfloat);
-    const size_t record_size = uv_size + color_size + 3 * sizeof(GLfloat);
-
-    Vertex read(size_t index) const
-    {
-        const auto *record = reinterpret_cast<const GLubyte *>(base + index * stride);
-        Vertex vertex = {};
-        memcpy(vertex.uv, record, uv_size);
-        vertex.color[3] = 1;
-        if (byte_color) {
-            for (unsigned i = 0; i < 4; ++i)
-                vertex.color[i] = record[uv_size + i] / 255.0f;
-        } else {
-            memcpy(vertex.color, record + uv_size, color_size);
-        }
-        memcpy(vertex.position, record + uv_size + color_size, 3 * sizeof(GLfloat));
-        return vertex;
+template <typename Fetch>
+void draw_client_records(GLenum mode, GLsizei count, unsigned attributes, Fetch fetch)
+{
+    if (!current->compiling || current->list_depth) {
+        submit_array_draw(mode, count, attributes, fetch);
+        return;
     }
-};
+
+    // Keep object-space data so list replay uses replay-time matrices and state.
+    auto &list = current->pending_list;
+    const size_t bytes = size_t(count) * sizeof(Vertex);
+    std::unique_ptr<Vertex[]> snapshot;
+    if (!current->compile_failed && bytes <= max_list_payload_bytes - list.payload_bytes)
+        snapshot.reset(new (std::nothrow) Vertex[count]);
+    if (!snapshot) {
+        if (!current->compile_failed)
+            set_error(GL_OUT_OF_MEMORY);
+        current->compile_failed = true;
+        if (current->compile_execute)
+            submit_array_draw(mode, count, attributes, fetch);
+        return;
+    }
+    for (GLsizei i = 0; i < count; ++i)
+        snapshot[i] = fetch(i);
+    if (current->compile_execute)
+        submit_array_draw(mode, count, attributes, [&](GLsizei i) { return snapshot[i]; });
+    list.payload_bytes += bytes;
+    record_list_command({ListOp::array_draw, mode, static_cast<GLenum>(count), {},
+                         {}, std::move(snapshot), attributes});
+}
 
 void APIENTRY draw_arrays(GLenum mode, GLint first, GLsizei count)
 {
@@ -2661,26 +2800,20 @@ void APIENTRY draw_arrays(GLenum mode, GLint first, GLsizei count)
         set_error(GL_INVALID_VALUE);
         return;
     }
-    if (!count || !current->interleaved_format)
+    const auto &arrays = current->arrays;
+    if (!count || !(arrays.enabled & array_vertex))
         return;
-    if (!current->interleaved_pointer || current->compiling) {
-        set_error(GL_INVALID_OPERATION);
-        return;
-    }
     if (static_cast<UINT>(count) > primitive_vertex_limit(mode)) {
         set_error(GL_OUT_OF_MEMORY);
         return;
     }
-
-    const InterleavedRecords records;
     const uint64_t last = static_cast<uint64_t>(first) + count - 1;
-    if (UINTPTR_MAX - records.base < records.record_size - 1 ||
-        last > (UINTPTR_MAX - records.base - (records.record_size - 1)) / records.stride) {
+    if (!arrays.contains_address(last)) {
         set_error(GL_INVALID_OPERATION);
         return;
     }
-    submit_array_draw(mode, count, records.texcoords,
-                      [&](GLsizei i) { return records.read(static_cast<size_t>(first) + i); });
+    draw_client_records(mode, count, arrays.enabled,
+                        [&](GLsizei i) { return arrays.read(static_cast<size_t>(first) + i); });
 }
 
 void APIENTRY draw_elements(GLenum mode, GLsizei count, GLenum type, const GLvoid *indices)
@@ -2696,17 +2829,17 @@ void APIENTRY draw_elements(GLenum mode, GLsizei count, GLenum type, const GLvoi
         set_error(GL_INVALID_VALUE);
         return;
     }
-    if (!count || !current->interleaved_format)
+    const auto &arrays = current->arrays;
+    if (!count || !(arrays.enabled & array_vertex))
         return;
     if (static_cast<UINT>(count) > primitive_vertex_limit(mode)) {
         set_error(GL_OUT_OF_MEMORY);
         return;
     }
 
-    const InterleavedRecords records;
     const size_t index_size = type == GL_UNSIGNED_BYTE ? 1 : type == GL_UNSIGNED_SHORT ? 2 : 4;
     const auto index_base = reinterpret_cast<uintptr_t>(indices);
-    if (!records.base || !index_base || UINTPTR_MAX - records.base < records.record_size - 1 ||
+    if (!arrays.contains_address(0) || !index_base ||
         UINTPTR_MAX - index_base < size_t(count) * index_size - 1) {
         set_error(GL_INVALID_OPERATION);
         return;
@@ -2717,45 +2850,18 @@ void APIENTRY draw_elements(GLenum mode, GLsizei count, GLenum type, const GLvoi
         memcpy(&index, reinterpret_cast<const void *>(index_base + size_t(i) * index_size), index_size);
         return index;
     };
-    const size_t last = (UINTPTR_MAX - records.base - (records.record_size - 1)) / records.stride;
     const GLuint type_max = type == GL_UNSIGNED_BYTE ? UINT8_MAX :
                             type == GL_UNSIGNED_SHORT ? UINT16_MAX : UINT32_MAX;
-    if (last < type_max) {
+    if (!arrays.contains_address(type_max)) {
         for (GLsizei i = 0; i < count; ++i) {
-            if (index_at(i) > last) {
+            if (!arrays.contains_address(index_at(i))) {
                 set_error(GL_INVALID_OPERATION);
                 return;
             }
         }
     }
-
-    const auto fetch = [&](GLsizei i) { return records.read(index_at(i)); };
-    if (!current->compiling || current->list_depth) {
-        submit_array_draw(mode, count, records.texcoords, fetch);
-        return;
-    }
-
-    // Keep object-space data so list replay uses replay-time matrices and state.
-    auto &list = current->pending_list;
-    const size_t bytes = size_t(count) * sizeof(Vertex);
-    std::unique_ptr<Vertex[]> snapshot;
-    if (!current->compile_failed && bytes <= max_list_payload_bytes - list.payload_bytes)
-        snapshot.reset(new (std::nothrow) Vertex[count]);
-    if (!snapshot) {
-        if (!current->compile_failed)
-            set_error(GL_OUT_OF_MEMORY);
-        current->compile_failed = true;
-        if (current->compile_execute)
-            submit_array_draw(mode, count, records.texcoords, fetch);
-        return;
-    }
-    for (GLsizei i = 0; i < count; ++i)
-        snapshot[i] = fetch(i);
-    if (current->compile_execute)
-        submit_array_draw(mode, count, records.texcoords, [&](GLsizei i) { return snapshot[i]; });
-    list.payload_bytes += bytes;
-    record_list_command({ListOp::indexed_draw, mode, static_cast<GLenum>(count), {},
-                         {}, std::move(snapshot), records.texcoords});
+    draw_client_records(mode, count, arrays.enabled,
+                        [&](GLsizei i) { return arrays.read(index_at(i)); });
 }
 
 GLboolean APIENTRY is_list(GLuint name)
@@ -2796,6 +2902,11 @@ const osvgpu_gl_dispatch &dispatch()
         entries.slots[OSVGPU_GL_IS_LIST] = reinterpret_cast<PROC>(is_list);
         entries.slots[OSVGPU_GL_COLOR3FV] = reinterpret_cast<PROC>(color3fv);
         entries.slots[OSVGPU_GL_COLOR4UBV] = reinterpret_cast<PROC>(color4ubv);
+        entries.slots[OSVGPU_GL_COLOR_POINTER] = reinterpret_cast<PROC>(array_pointer<array_color>);
+        entries.slots[OSVGPU_GL_DISABLE_CLIENT_STATE] = reinterpret_cast<PROC>(set_client_state<false>);
+        entries.slots[OSVGPU_GL_ENABLE_CLIENT_STATE] = reinterpret_cast<PROC>(set_client_state<true>);
+        entries.slots[OSVGPU_GL_TEX_COORD_POINTER] = reinterpret_cast<PROC>(array_pointer<array_texcoord>);
+        entries.slots[OSVGPU_GL_VERTEX_POINTER] = reinterpret_cast<PROC>(array_pointer<array_vertex>);
         entries.slots[OSVGPU_GL_INTERLEAVED_ARRAYS] = reinterpret_cast<PROC>(interleaved_arrays);
         entries.slots[OSVGPU_GL_DRAW_ARRAYS] = reinterpret_cast<PROC>(draw_arrays);
         entries.slots[OSVGPU_GL_DRAW_ELEMENTS] = reinterpret_cast<PROC>(draw_elements);
