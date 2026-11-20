@@ -1,22 +1,31 @@
 /* SPDX-License-Identifier: MIT */
 #include "staging_mip_copy_pattern.h"
 
+enum { PRIMARY_WIDTH = COPY_WIDTH >> 1, PRIMARY_HEIGHT = COPY_HEIGHT >> 1 };
+static const uint32_t primary_clear_pixel = 0xffff0000;
+
+static uint32_t mandatory_primary_pixel(UINT x, UINT y)
+{
+    return 0xda000000u | ((0x85u + y) << 16) | ((0x42u + y) << 8) | (0x21u + x);
+}
+
 /* Reuse the adapter/context setup, but exercise only resources created by
  * the loaded DDI. The fixture owns kernel allocation and scheduler state. */
 struct staging_mip_allocation {
     HANDLE resource;
     osvgpu_umd_resource_desc desc;
     BYTE *data;
-    BOOL locked, resident, outstanding;
+    BOOL locked, resident, outstanding, mandatory_primary;
     BOOL null_lock, read_only, write_only;
     HRESULT lock_error;
     unsigned locks, unlocks;
 };
 
-static struct staging_mip_allocation staging_mip_allocations[11];
+static struct staging_mip_allocation staging_mip_allocations[13];
 static unsigned staging_mip_count, staging_mip_frees, staging_mip_renders;
 static unsigned staging_mip_nonblocking_exclusive_locks;
 static BOOL staging_mip_reject_render;
+static unsigned primary_renders, primary_waits;
 
 static struct staging_mip_allocation *staging_mip_allocation(D3DKMT_HANDLE handle)
 {
@@ -31,12 +40,41 @@ static HRESULT APIENTRY allocate_staging_mip(HANDLE handle, D3DDDICB_ALLOCATE *a
     assert(handle == (HANDLE)2 && args->NumAllocations == 1);
     assert(staging_mip_count < ARRAYSIZE(staging_mip_allocations));
     D3DDDI_ALLOCATIONINFO2 *info = args->pAllocationInfo2;
-    assert(info->PrivateDriverDataSize == sizeof(osvgpu_umd_resource_desc));
     struct staging_mip_allocation *allocation = &staging_mip_allocations[staging_mip_count];
     allocation->resource = args->hResource;
-    allocation->desc = *(const osvgpu_umd_resource_desc *)info->pPrivateDriverData;
-    allocation->data = (BYTE *)info->pSystemMem;
-    assert(allocation->data && allocation->desc.user_address == (ULONG_PTR)allocation->data);
+    if (info->Flags.Primary) {
+        osvgpu_umd_standard_desc *desc = info->pPrivateDriverData;
+        assert(!info->pSystemMem && info->VidPnSourceId == 0);
+        assert(info->PrivateDriverDataSize == sizeof(*desc) &&
+            desc->magic == OSVGPU_WDDM_PRIMARY_MAGIC &&
+            desc->version == OSVGPU_WDDM_PRIMARY_VERSION && desc->size == sizeof(*desc));
+        assert(desc->format == DXGI_FORMAT_B8G8R8A8_UNORM &&
+            desc->width == PRIMARY_WIDTH && desc->height == PRIMARY_HEIGHT &&
+            desc->pitch == 512 && desc->allocation_bytes == 12288 &&
+            !desc->gpu_virtual_address);
+        allocation->mandatory_primary = TRUE;
+        allocation->desc.width = desc->width;
+        allocation->desc.height = desc->height;
+        allocation->desc.pitch = desc->pitch;
+        allocation->desc.format = desc->format;
+        allocation->desc.allocation_bytes = desc->allocation_bytes;
+        /* Model VidMm's section-backed pages after the KMD aperture bind. */
+        allocation->data = VirtualAlloc(NULL, desc->allocation_bytes,
+            MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+        assert(allocation->data);
+        memset(allocation->data, 0x79, desc->allocation_bytes);
+        for (UINT y = 0; y < desc->height; ++y) {
+            uint32_t *row = (uint32_t *)(allocation->data + y * desc->pitch);
+            for (UINT x = 0; x < desc->width; ++x)
+                row[x] = mandatory_primary_pixel(x, y);
+        }
+        desc->gpu_virtual_address = 0x400000;
+    } else {
+        assert(info->PrivateDriverDataSize == sizeof(osvgpu_umd_resource_desc));
+        allocation->desc = *(const osvgpu_umd_resource_desc *)info->pPrivateDriverData;
+        allocation->data = (BYTE *)info->pSystemMem;
+        assert(allocation->data && allocation->desc.user_address == (ULONG_PTR)allocation->data);
+    }
     info->hAllocation = ++staging_mip_count;
     return S_OK;
 }
@@ -57,6 +95,8 @@ static HRESULT APIENTRY deallocate_staging_mip(HANDLE handle, const D3DDDICB_DEA
     }
     assert(allocation && allocation->data && !allocation->locked &&
         !allocation->resident && !allocation->outstanding);
+    if (allocation->mandatory_primary)
+        assert(VirtualFree(allocation->data, 0, MEM_RELEASE));
     allocation->data = NULL;
     ++staging_mip_frees;
     return S_OK;
@@ -66,7 +106,7 @@ static HRESULT APIENTRY resident_staging_mip(HANDLE handle, D3DDDI_MAKERESIDENT 
 {
     assert(handle == (HANDLE)2 && args->hPagingQueue == 4 && args->NumAllocations == 1);
     struct staging_mip_allocation *allocation = staging_mip_allocation(*args->AllocationList);
-    assert(!allocation->resident && !allocation->resource);
+    assert(!allocation->resident && (!allocation->resource || allocation->mandatory_primary));
     allocation->resident = TRUE;
     return S_OK;
 }
@@ -86,6 +126,18 @@ static HRESULT APIENTRY render_staging_mip(HANDLE handle, D3DDDICB_RENDER *args)
     memcpy(&command, &msaa_command, sizeof(command));
     assert(handle == (HANDLE)2 && args->hContext == (HANDLE)3);
     assert(args->CommandLength == sizeof(command) && args->NumAllocations == 1);
+    struct staging_mip_allocation *target = staging_mip_allocation(msaa_refs[0].hAllocation);
+    if (target->mandatory_primary) {
+        const FLOAT color[] = {1, 0, 0, 1};
+        assert(target->resident && !target->locked && !target->outstanding);
+        assert(command.operation == OSVGPU_WDDM_COMMAND_CLEAR_TARGET &&
+            command.width == PRIMARY_WIDTH && command.height == PRIMARY_HEIGHT &&
+            command.allocation_index == 0 && msaa_refs[0].WriteOperation);
+        assert(!memcmp(command.rgba, color, sizeof(color)));
+        target->outstanding = TRUE;
+        ++primary_renders;
+        return S_OK;
+    }
     assert(command.operation == OSVGPU_WDDM_COMMAND_CLEAR_TARGET &&
         command.width == 2 && command.height == 2 && command.allocation_index == 0);
     assert(msaa_refs[0].hAllocation == 3 && msaa_refs[0].WriteOperation);
@@ -124,6 +176,18 @@ static HRESULT APIENTRY lock_staging_mip(HANDLE handle, D3DDDICB_LOCK *args)
     }
     if (allocation->outstanding && args->Flags.DonotWait)
         return D3DDDIERR_WASSTILLDRAWING;
+    if (allocation->mandatory_primary) {
+        assert(args->Flags.ReadOnly && !args->Flags.WriteOnly &&
+            !args->Flags.DonotWait && !args->Flags.IgnoreSync);
+        if (allocation->outstanding) {
+            for (UINT y = 0; y < allocation->desc.height; ++y) {
+                uint32_t *row = (uint32_t *)(allocation->data + y * allocation->desc.pitch);
+                for (UINT x = 0; x < allocation->desc.width; ++x)
+                    row[x] = primary_clear_pixel;
+            }
+            ++primary_waits;
+        }
+    }
     allocation->outstanding = FALSE;
     allocation->locked = TRUE;
     args->pData = allocation->null_lock ? NULL : allocation->data;
@@ -513,6 +577,105 @@ static void test_staging_mip_copy(D3D10DDI_HDEVICE device,
     assert(core->errors == errors + (bgra ? 3 : 2));
 }
 
+static void test_mandatory_primary_bgra(D3D10DDI_HDEVICE device,
+    const D3D10DDI_DEVICEFUNCS *funcs, const struct staging_busy_runtime *core)
+{
+    const unsigned before = staging_mip_count, errors = core->errors;
+    D3D10DDI_MIPINFO mips[COPY_MIPS] = {0};
+    for (UINT mip = 0; mip < COPY_MIPS; ++mip) {
+        mips[mip].TexelWidth = COPY_WIDTH >> mip;
+        mips[mip].TexelHeight = COPY_HEIGHT >> mip;
+        mips[mip].TexelDepth = 1;
+    }
+    DXGI_DDI_PRIMARY_DESC primary = {0};
+    D3D10DDIARG_CREATERESOURCE args = {
+        .pMipInfoList = &mips[1], .pPrimaryDesc = &primary,
+        .ResourceDimension = D3D10DDIRESOURCE_TEXTURE2D,
+        .Usage = D3D10_DDI_USAGE_DEFAULT,
+        .BindFlags = D3D10_DDI_BIND_RENDER_TARGET | D3D10_DDI_BIND_PRESENT,
+        .Format = DXGI_FORMAT_B8G8R8A8_UNORM, .MipLevels = 1, .ArraySize = 1,
+        .SampleDesc = {1, 0},
+    };
+    D3D10DDI_HRESOURCE source = {&msaa_source}, destination = {&msaa_destination};
+    assert(funcs->pfnCalcPrivateResourceSize(device, &args) == sizeof(msaa_source));
+    funcs->pfnCreateResource(device, &args, source, (D3D10DDI_HRTRESOURCE){(HANDLE)20});
+    struct staging_mip_allocation *scanout = staging_mip_allocation(before + 1);
+    assert(scanout->mandatory_primary && !msaa_source.pixels && !msaa_source.desc.user_address);
+    assert(msaa_source.desc.gpu_virtual_address == 0x400000 &&
+        !(primary.DriverFlags & DXGI_DDI_PRIMARY_DRIVER_FLAG_NO_SCANOUT));
+
+    args.pMipInfoList = mips;
+    args.pPrimaryDesc = NULL;
+    args.Usage = D3D10_DDI_USAGE_STAGING;
+    args.BindFlags = 0;
+    args.MapFlags = D3D10_DDI_CPU_ACCESS_READ;
+    args.MipLevels = COPY_MIPS;
+    assert(funcs->pfnCalcPrivateResourceSize(device, &args) == sizeof(msaa_destination));
+    funcs->pfnCreateResource(device, &args, destination, (D3D10DDI_HRTRESOURCE){(HANDLE)21});
+    struct staging_mip_allocation *staging = staging_mip_allocation(before + 2);
+    assert(staging->data == msaa_destination.pixels);
+    memset(staging->data, 0x5b, staging->desc.allocation_bytes);
+
+    funcs->pfnResourceCopy(device, destination, source);
+    assert(core->errors == errors + 1 && core->core_error == E_INVALIDARG);
+    assert(!scanout->locks && !staging->locks);
+    funcs->pfnResourceCopyRegion(device, destination, 1, 0, 0, 0, source, 0, NULL);
+    assert(scanout->locks == 1 && scanout->unlocks == 1);
+    assert(staging->locks == 1 && staging->unlocks == 1 && staging->write_only);
+
+    const D3D10_DDI_BOX pattern_box = {40, 12, 0, 46, 15, 1};
+    funcs->pfnResourceCopyRegion(device, destination, 2, 2, 1, 0, source, 0, &pattern_box);
+    assert(scanout->locks == 2 && scanout->unlocks == 2);
+    assert(staging->locks == 2 && staging->unlocks == 2 && staging->write_only);
+
+    const D3D10DDIARG_CREATERENDERTARGETVIEW rtv = {
+        .hDrvResource = source, .Format = args.Format,
+        .ResourceDimension = D3D10DDIRESOURCE_TEXTURE2D,
+        .Tex2D = {.ArraySize = 1},
+    };
+    osvgpu_umd_rtv private_view;
+    const D3D10DDI_HRENDERTARGETVIEW view = {&private_view};
+    funcs->pfnCreateRenderTargetView(device, &rtv, view, (D3D10DDI_HRTRENDERTARGETVIEW){0});
+    FLOAT red[] = {1, 0, 0, 1};
+    funcs->pfnClearRenderTargetView(device, view, red);
+    assert(primary_renders == 1 && scanout->outstanding && !primary_waits);
+    const D3D10_DDI_BOX box = {37, 9, 0, 50, 13, 1};
+    funcs->pfnResourceCopyRegion(device, destination, 2, 7, 5, 0, source, 0, &box);
+    assert(!scanout->outstanding && primary_waits == 1 &&
+        scanout->locks == 3 && scanout->unlocks == 3);
+    assert(staging->locks == 3 && staging->unlocks == 3 && staging->write_only);
+    funcs->pfnDestroyRenderTargetView(device, view);
+    funcs->pfnDestroyResource(device, source);
+    assert(!scanout->data && staging->data);
+
+    const UINT pitches[] = {768, 512, 256, 256, 256};
+    for (UINT mip = 0; mip < COPY_MIPS; ++mip) {
+        D3D10DDI_MAPPED_SUBRESOURCE mapped = {0};
+        funcs->pfnStagingResourceMap(device, destination, mip, D3D10_DDI_MAP_READ, 0, &mapped);
+        assert(mapped.pData && mapped.RowPitch == pitches[mip] &&
+            mapped.DepthPitch == pitches[mip] * mips[mip].TexelHeight && staging->read_only);
+        for (UINT y = 0; y < mips[mip].TexelHeight; ++y) {
+            const uint32_t *row = (const uint32_t *)((const BYTE *)mapped.pData + y * mapped.RowPitch);
+            for (UINT x = 0; x < mapped.RowPitch / sizeof(*row); ++x) {
+                uint32_t expected = 0x5b5b5b5b;
+                if (mip == 1 && x < mips[mip].TexelWidth)
+                    expected = mandatory_primary_pixel(x, y);
+                if (mip == 2 && x >= 2 && x < 8 && y >= 1 && y < 4)
+                    expected = mandatory_primary_pixel(x - 2 + 40, y - 1 + 12);
+                if (mip == 2 && x >= 7 && x < 20 && y >= 5 && y < 9)
+                    expected = primary_clear_pixel;
+                assert(row[x] == expected);
+            }
+        }
+        funcs->pfnStagingResourceUnmap(device, destination, mip);
+    }
+    assert(staging->locks == 3 + COPY_MIPS && staging->unlocks == staging->locks);
+    funcs->pfnDestroyResource(device, destination);
+    assert(staging_mip_frees == staging_mip_count && core->errors == errors + 1);
+    puts("Mandatory BGRA8 primary: whole mip 1 (512->512), boxed mip 2 (512->256), "
+        "BGRA bytes, untouched texels/padding/mips, synchronized lock and ownership PASS");
+}
+
 static void test_staging_subresources(D3D10DDI_HDEVICE device,
     const D3D10DDI_DEVICEFUNCS *funcs, const struct staging_busy_runtime *core)
 {
@@ -694,5 +857,6 @@ static void test_staging_subresources(D3D10DDI_HDEVICE device,
     puts("BGRA8 staging mip copy and optional primary readback:");
     test_staging_mip_copy(device, funcs, core, TRUE);
     assert(staging_mip_renders == 3 && staging_mip_nonblocking_exclusive_locks == 7);
+    test_mandatory_primary_bgra(device, funcs, core);
     puts("Staging subresources: linear layout, copies, maps, busy isolation and teardown passed");
 }
