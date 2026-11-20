@@ -32,8 +32,13 @@ int osvgpu_encode_c997_depth_state(uint64_t gpu_va, uint32_t width,
     uint32_t height, uint32_t pitch, uint32_t bytes, uint32_t format, uint32_t compare,
     uint32_t write_enable, uint32_t *push, size_t capacity, size_t *written);
 #define OSVGPU_C997_DEPTH_CLEAR_DWORDS 52u
+#define OSVGPU_C997_DEPTH_CLEAR_4X_DWORDS 62u
 int osvgpu_encode_c997_depth_clear(uint64_t gpu_va, uint32_t width,
     uint32_t height, uint32_t pitch, uint32_t bytes, uint32_t format,
+    uint32_t depth_bits, uint32_t stencil, uint32_t aspects,
+    uint32_t *push, size_t capacity, size_t *written);
+int osvgpu_encode_c997_depth_clear_4x(uint64_t gpu_va, uint32_t width,
+    uint32_t height, uint32_t pitch, uint32_t bytes,
     uint32_t depth_bits, uint32_t stencil, uint32_t aspects,
     uint32_t *push, size_t capacity, size_t *written);
 #define OSVGPU_DRAW_NO_DEPTH_CLIP 64u

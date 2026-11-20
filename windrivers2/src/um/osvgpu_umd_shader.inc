@@ -200,6 +200,7 @@ static HRESULT osvgpu_release_internal_buffer(osvgpu_umd_resource *resource)
 {
     osvgpu_umd_device *device = resource->device;
     HRESULT cleanup = S_OK;
+    osvgpu_cancel_render_for_allocation(device, resource->allocation);
     if (resource->resident || resource->residency_reference) {
         D3DDDICB_EVICT evict;
         memset(&evict, 0, sizeof(evict));

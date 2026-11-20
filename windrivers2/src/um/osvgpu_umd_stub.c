@@ -615,6 +615,24 @@ static HRESULT osvgpu_make_resource_resident(osvgpu_umd_resource *resource)
     return S_OK;
 }
 
+/* RenderCb owns accepted work. Only remove a local retry that would
+ * otherwise reference an allocation after its UMD owner releases it. */
+static void osvgpu_cancel_render_for_allocation(osvgpu_umd_device *device,
+    D3DKMT_HANDLE allocation)
+{
+    if (!allocation || !device->render_pending || !device->allocation_list ||
+        device->pending_allocations > device->allocation_list_size)
+        return;
+    for (UINT i = 0; i < device->pending_allocations; ++i) {
+        if (device->allocation_list[i].hAllocation != allocation)
+            continue;
+        device->render_pending = FALSE;
+        device->pending_command_bytes = 0;
+        device->pending_allocations = 0;
+        return;
+    }
+}
+
 static HRESULT osvgpu_submit_pending_render(osvgpu_umd_device *device)
 {
     D3DDDICB_RENDER render;
@@ -2761,6 +2779,7 @@ static void APIENTRY osvgpu_destroy_resource(
         osvgpu_resource_from_handle(resource_handle);
     if (device == NULL || resource == NULL || resource->device != device)
         return;
+    osvgpu_cancel_render_for_allocation(device, resource->allocation);
     if (resource->mapped) {
         D3DDDICB_UNLOCK unlock = {0};
         unlock.NumAllocations = 1;
@@ -2946,7 +2965,8 @@ static void APIENTRY osvgpu_clear_dsv(D3D10DDI_HDEVICE handle,
     osvgpu_umd_dsv *view = device->depth_views;
     while (view && view != view_handle.pDrvPrivate) view = view->next;
     if (!view || !view->resource ||
-        view->resource->desc.flags != OSVGPU_UMD_RESOURCE_DEPTH ||
+        (view->resource->desc.flags != OSVGPU_UMD_RESOURCE_DEPTH &&
+         view->resource->desc.flags != OSVGPU_UMD_RESOURCE_D24S8_4X) ||
         (flags & ~(D3D10_DDI_CLEAR_DEPTH | D3D10_DDI_CLEAR_STENCIL)) ||
         ((flags & D3D10_DDI_CLEAR_STENCIL) &&
          !osvgpu_depth_has_stencil(view->resource->desc.format)) ||

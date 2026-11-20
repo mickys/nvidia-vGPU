@@ -198,6 +198,17 @@ static void test_depth_state(void)
         OSVGPU_C997_DEPTH_CLEAR_DWORDS,&words)==0);
     assert(clear[35]==0x20010368 && clear[36]==0xff);
     assert(clear[40]==0x20010674 && clear[41]==OSVGPU_CLEAR_STENCIL_ASPECT);
+    uint32_t msaa_clear[OSVGPU_C997_DEPTH_CLEAR_4X_DWORDS + 1] = {0xfeedface};
+    const size_t depth_only_words = OSVGPU_C997_DEPTH_CLEAR_4X_DWORDS - 2;
+    assert(osvgpu_encode_c997_depth_clear_4x(0x123400000, 9, 5, 128, 4096,
+        0x3f800000, 0, 0, msaa_clear, depth_only_words - 1, &words) == OSVGPU_DRAW_INVALID);
+    assert(!words && msaa_clear[0] == 0xfeedface);
+    assert(osvgpu_encode_c997_depth_clear_4x(0x123400000, 9, 5, 128, 2048,
+        0x3f800000, 0, 0, msaa_clear, depth_only_words, &words) == OSVGPU_DRAW_INVALID);
+    assert(!words && msaa_clear[0] == 0xfeedface);
+    assert(!osvgpu_encode_c997_depth_clear_4x(0x123400000, 9, 5, 128, 4096,
+        0x3f800000, 0, 0, msaa_clear, depth_only_words, &words));
+    assert(words == depth_only_words && !msaa_clear[words]);
     const uint32_t float_stencil=OSVGPU_DXGI_FORMAT_D32_FLOAT_S8X24_UINT;
     assert(!osvgpu_encode_c997_depth_clear(0x123400000,17,9,192,3072,
         float_stencil,0x3f000000,0x87,both,clear,

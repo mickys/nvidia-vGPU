@@ -62,7 +62,7 @@
 #define OSVGPU_UMD_RESOURCE_TILED_MIPS 2u
 #define OSVGPU_UMD_RESOURCE_DEPTH 4u
 /* Private packed S8Z24 backing, four samples at quality zero, one mip/layer.
- * This allocation contract does not enable depth clears or draws. */
+ * This allocation contract supports private clears. */
 #define OSVGPU_UMD_RESOURCE_D24S8_4X 0x1000u
 /* Typed RGBA8, one level and layer, 4 samples at quality index zero. */
 #define OSVGPU_UMD_RESOURCE_RGBA8_4X 8u

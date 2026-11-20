@@ -6231,7 +6231,8 @@ static NTSTATUS APIENTRY osvgpu_wddm_render_clear_only(
         allocation->desc.height != command.height ||
         allocation->desc.pitch != command.pitch ||
         allocation->desc.format != command.format ||
-        (depth && allocation->desc.flags != OSVGPU_UMD_RESOURCE_DEPTH) ||
+        (depth && allocation->desc.flags != OSVGPU_UMD_RESOURCE_DEPTH &&
+         allocation->desc.flags != OSVGPU_UMD_RESOURCE_D24S8_4X) ||
         allocation->desc.allocation_bytes <
             (ULONGLONG)command.pitch * command.height)
     {
@@ -6259,7 +6260,15 @@ static NTSTATUS APIENTRY osvgpu_wddm_render_clear_only(
         (allocation->desc.flags || texel_bytes != sizeof(ULONG)))
         return STATUS_INVALID_PARAMETER;
 
-    if ((depth ? osvgpu_encode_c997_depth_clear(allocation->gpu_virtual_address,
+    const BOOLEAN depth_msaa = depth && allocation->desc.flags == OSVGPU_UMD_RESOURCE_D24S8_4X;
+    if (depth_msaa && (allocation->is_standard ||
+        command.format != OSVGPU_DXGI_FORMAT_D24_UNORM_S8_UINT))
+        return STATUS_INVALID_PARAMETER;
+    if ((depth_msaa ? osvgpu_encode_c997_depth_clear_4x(target_address,
+            command.width, command.height, command.pitch, target_bytes,
+            command.rgba[0], command.rgba[1], command.rgba[2],
+            push, RTL_NUMBER_OF(push), &clear_dwords) :
+         depth ? osvgpu_encode_c997_depth_clear(allocation->gpu_virtual_address,
             command.width, command.height, command.pitch, allocation->desc.allocation_bytes,
             command.format, command.rgba[0], command.rgba[1], command.rgba[2],
             push, RTL_NUMBER_OF(push), &clear_dwords) :

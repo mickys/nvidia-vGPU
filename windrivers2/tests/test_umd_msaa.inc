@@ -14,6 +14,16 @@ static osvgpu_umd_resource msaa_source, msaa_destination;
 static unsigned msaa_allocations, msaa_deallocations, msaa_clears, msaa_draws;
 static unsigned msaa_locks, msaa_unlocks;
 static unsigned msaa_resident;
+static unsigned stock_depth_allocations, stock_depth_deallocations;
+static unsigned depth_clear_count, depth_render_calls, depth_waits;
+static unsigned depth_residency_refs, depth_evictions;
+static D3DKMT_HANDLE live_depth_allocation;
+static BOOL unrelated_buffer_live, release_color_fail_render;
+static unsigned release_color_render_calls;
+static BOOL depth_fail_render, depth_retry_pending, depth_fail_wait;
+static osvgpu_wddm_command depth_retry_command;
+static osvgpu_umd_resource_desc depth_desc;
+static uint32_t *depth_samples;
 static UINT64 msaa_fence;
 static uint8_t msaa_mappings[7][4096];
 static struct osvgpu_wddm_draw msaa_command;
@@ -82,6 +92,13 @@ static HRESULT APIENTRY resident_msaa(HANDLE handle, D3DDDI_MAKERESIDENT *args)
 {
     assert(handle == (HANDLE)2 && args->hPagingQueue == 4 && args->NumAllocations == 1);
     const D3DKMT_HANDLE allocation = *args->AllocationList;
+    if (allocation >= 510) {
+        assert(allocation == live_depth_allocation && !depth_waits && depth_fail_wait &&
+            depth_residency_refs == depth_evictions);
+        ++depth_residency_refs;
+        args->PagingFenceValue = 73;
+        return E_PENDING;
+    }
     if (msaa_compiled && (allocation == 503 || allocation == 504)) {
         assert(allocation == 502 + msaa_program_allocations);
         msaa_resident |= 1u << (allocation - 502);
@@ -99,6 +116,12 @@ static HRESULT APIENTRY evict_msaa(HANDLE handle, D3DDDICB_EVICT *args)
 {
     assert(handle == (HANDLE)2 && args->NumAllocations == 1);
     const D3DKMT_HANDLE allocation = *args->AllocationList;
+    if (allocation >= 510) {
+        assert(allocation == live_depth_allocation && depth_waits == 2 &&
+            depth_residency_refs == depth_evictions + 1);
+        ++depth_evictions;
+        return S_OK;
+    }
     if (msaa_compiled && (allocation == 503 || allocation == 504)) {
         const unsigned bit = 1u << (allocation - 502);
         assert(msaa_resident & bit);
@@ -131,6 +154,17 @@ static HRESULT APIENTRY unexpected_msaa_wait(HANDLE handle,
     return E_FAIL;
 }
 
+static HRESULT APIENTRY wait_msaa(HANDLE handle,
+    const D3DDDICB_WAITFORSYNCHRONIZATIONOBJECTFROMCPU *args)
+{
+    assert(handle == (HANDLE)2 && args->ObjectCount == 1 &&
+        *args->ObjectHandleArray == 5 && *args->FenceValueArray == 73);
+    ++depth_waits;
+    if (!depth_fail_wait) return S_OK;
+    depth_fail_wait = FALSE;
+    return E_FAIL;
+}
+
 /* Independent fixture writer for this fixed 128-byte sample pitch.
  * Each GOB has eight rows and four 16-byte runs per row. */
 static void write_msaa_sample(unsigned x, unsigned y, unsigned sample, const uint8_t color[4])
@@ -145,7 +179,6 @@ static void write_msaa_sample(unsigned x, unsigned y, unsigned sample, const uin
     memcpy(msaa_mappings[0] + offset, color, 4);
 }
 static BOOL msaa_fail_write;
-static unsigned stock_depth_allocations, stock_depth_deallocations;
 
 static HRESULT APIENTRY allocate_msaa(HANDLE handle, D3DDDICB_ALLOCATE *args)
 {
@@ -155,18 +188,27 @@ static HRESULT APIENTRY allocate_msaa(HANDLE handle, D3DDDICB_ALLOCATE *args)
     assert(info->PrivateDriverDataSize == sizeof(*desc) && !info->Flags.Primary);
     if (args->hResource == (HANDLE)8) {
         assert(desc->format == DXGI_FORMAT_D24_UNORM_S8_UINT &&
-            desc->width == 800 && desc->height == 600 &&
             desc->version == OSVGPU_UMD_RESOURCE_VERSION &&
             desc->user_address == (uintptr_t)info->pSystemMem &&
             desc->user_address && !(desc->user_address & 4095) &&
             !desc->gpu_virtual_address);
-        assert(stock_depth_allocations < 2);
-        const BOOL msaa = stock_depth_allocations == 1;
+        assert(stock_depth_allocations < 3 && !live_depth_allocation);
+        const BOOL msaa = stock_depth_allocations != 0;
+        const BOOL padded = stock_depth_allocations == 2;
+        assert(desc->width == (padded ? 9u : 800u) && desc->height == (padded ? 5u : 600u));
         assert(desc->flags == (msaa ? OSVGPU_UMD_RESOURCE_D24S8_4X : OSVGPU_UMD_RESOURCE_DEPTH));
-        assert(desc->pitch == (msaa ? 6400u : 3200u));
-        assert(desc->allocation_bytes == (msaa ? 7680000u : 1921024u));
-        ++stock_depth_allocations;
-        info->hAllocation = 510;
+        assert(desc->pitch == (padded ? 128u : msaa ? 6400u : 3200u));
+        assert(desc->allocation_bytes == (padded ? 4096u : msaa ? 7680000u : 1921024u));
+        depth_desc = *desc;
+        live_depth_allocation = 510 + stock_depth_allocations++;
+        info->hAllocation = live_depth_allocation;
+        return S_OK;
+    }
+    if (args->hResource == (HANDLE)9) {
+        assert(!unrelated_buffer_live && desc->flags == OSVGPU_UMD_RESOURCE_BUFFER &&
+            desc->width == 32 && desc->allocation_bytes == 4096);
+        unrelated_buffer_live = TRUE;
+        info->hAllocation = 509;
         return S_OK;
     }
     if (!args->hResource) {
@@ -214,7 +256,15 @@ static HRESULT APIENTRY deallocate_msaa(HANDLE handle, const D3DDDICB_DEALLOCATE
 {
     assert(handle == (HANDLE)2);
     if (args->hResource == (HANDLE)8) {
+        assert(live_depth_allocation && depth_residency_refs == depth_evictions);
+        assert(!args->NumAllocations && !args->HandleList);
+        live_depth_allocation = 0;
         ++stock_depth_deallocations;
+        return S_OK;
+    }
+    if (args->hResource == (HANDLE)9) {
+        assert(unrelated_buffer_live && !args->NumAllocations && !args->HandleList);
+        unrelated_buffer_live = FALSE;
         return S_OK;
     }
     if (!args->hResource) {
@@ -418,10 +468,135 @@ static HRESULT APIENTRY draw_msaa(HANDLE handle, D3DDDICB_RENDER *args)
     return S_OK;
 }
 
+/* Interpret the emitted C997 methods over a logical sample plane. The
+ * reference checks sample coverage and packed values without assuming a
+ * CPU-visible byte swizzle inside an S8Z24 GOB. */
+static HRESULT check_depth_clear_packet(HANDLE handle, const D3DDDICB_RENDER *args)
+{
+    const osvgpu_wddm_command *cmd = (const void *)&msaa_command;
+    assert(handle == (HANDLE)2 && args->hContext == (HANDLE)3);
+    assert(args->NumAllocations == 1 && args->CommandLength == sizeof(*cmd));
+    assert(live_depth_allocation && msaa_refs[0].hAllocation == live_depth_allocation &&
+        msaa_refs[0].WriteOperation);
+    assert(depth_residency_refs == depth_evictions + 1);
+    ++depth_render_calls;
+    assert(!cmd->allocation_index && !cmd->reserved && !cmd->rgba[3]);
+    assert(cmd->width == depth_desc.width && cmd->height == depth_desc.height &&
+        cmd->pitch == depth_desc.pitch && cmd->format == depth_desc.format &&
+        depth_samples && depth_waits == 2);
+    if (depth_retry_pending) {
+        assert(!memcmp(cmd, &depth_retry_command, sizeof(*cmd)));
+        depth_retry_pending = FALSE;
+    }
+    if (depth_fail_render) {
+        depth_retry_command = *cmd;
+        depth_retry_pending = TRUE;
+        depth_fail_render = FALSE;
+        return E_FAIL;
+    }
+
+    const BOOL msaa = depth_desc.flags == OSVGPU_UMD_RESOURCE_D24S8_4X;
+    uint32_t push[OSVGPU_C997_DEPTH_CLEAR_4X_DWORDS];
+    size_t words = 0;
+    const int status = msaa ?
+        osvgpu_encode_c997_depth_clear_4x(0x100000, cmd->width, cmd->height, cmd->pitch,
+            depth_desc.allocation_bytes, cmd->rgba[0], cmd->rgba[1], cmd->rgba[2],
+            push, ARRAYSIZE(push), &words) :
+        osvgpu_encode_c997_depth_clear(0x100000, cmd->width, cmd->height, cmd->pitch,
+            depth_desc.allocation_bytes, cmd->format, cmd->rgba[0], cmd->rgba[1],
+            cmd->rgba[2], push, ARRAYSIZE(push), &words);
+    assert(!status && words);
+    size_t clear_start = 0;
+    for (size_t cursor = 0; cursor < words;) {
+        const uint32_t header = push[cursor];
+        assert(header >> 29 == 1);
+        if ((header & 0x1fff) * 4 == 0x19d0) {
+            clear_start = cursor;
+            break;
+        }
+        cursor += 1 + ((header >> 16) & 0x1fff);
+    }
+    assert(clear_start && clear_start + 1 < words);
+    assert(msaa_method(push, clear_start, 0x0fe4) == 0x100000);
+    assert(msaa_method(push, clear_start, 0x0fe8) == 0x16);
+    const UINT block = msaa_method(push, clear_start, 0x0fec);
+    assert(block == 0);
+    const UINT mode = msaa_method(push, clear_start, 0x15d0);
+    assert(mode == (msaa ? 2u : 0u));
+    const UINT scale = mode == 2 ? 2 : 1;
+    const UINT stride = msaa_method(push, clear_start, 0x1228);
+    const UINT sample_height = msaa_method(push, clear_start, 0x122c);
+    const UINT layer_words = msaa_method(push, clear_start, 0x0ff0);
+    const UINT block_rows = 8u << ((block >> 4) & 15);
+    assert(stride == cmd->pitch / 4 && sample_height == cmd->height * scale);
+    assert(msaa_method(push, clear_start, 0x1538) == 1 &&
+        msaa_method(push, clear_start, 0x1230) == 1 &&
+        msaa_method(push, clear_start, 0x179c) == 0);
+    assert(layer_words == stride * ((sample_height + block_rows - 1) & ~(block_rows - 1)) &&
+        layer_words <= depth_desc.allocation_bytes / 4);
+    assert(msaa_method(push, clear_start, 0x19cc) == 0 &&
+        msaa_method(push, clear_start, 0x10f8) == 0x10);
+    if (msaa) {
+        assert(msaa_method(push, clear_start, 0x1534) == 1 &&
+            msaa_method(push, clear_start, 0x1944) == 1 &&
+            msaa_method(push, clear_start, 0x194c) == 0 &&
+            msaa_method(push, clear_start, 0x111c) == 0 &&
+            msaa_method(push, words, 0x1944) == 0);
+    }
+    const UINT horizontal = msaa_method(push, clear_start, 0x0d6c);
+    const UINT vertical = msaa_method(push, clear_start, 0x0d70);
+    assert(!(horizontal & 0xffff) && !(vertical & 0xffff));
+    const UINT width = min(horizontal >> 16, msaa_method(push, clear_start, 0x0ff4) >> 16);
+    const UINT height = min(vertical >> 16, msaa_method(push, clear_start, 0x0ff8) >> 16);
+    assert(width <= stride / scale && height <= sample_height / scale);
+    const UINT aspects = push[clear_start + 1];
+    assert(aspects && !(aspects & ~3u));
+    UINT depth = 0, stencil = 0;
+    if (aspects & 1) {
+        const UINT bits = msaa_method(push, clear_start, 0x0d90);
+        float value;
+        memcpy(&value, &bits, sizeof(value));
+        depth = (UINT)(value * 16777215.0 + 0.5);
+    }
+    if (aspects & 2) stencil = msaa_method(push, clear_start, 0x0da0);
+    const UINT mask = ((aspects & 1) ? 0xffffffu : 0) |
+                      ((aspects & 2) ? 0xff000000u : 0);
+    for (UINT y = 0; y < height * scale; ++y)
+        for (UINT x = 0; x < width * scale; ++x) {
+            uint32_t *sample = &depth_samples[y * stride + x];
+            *sample = (*sample & ~mask) | (depth | (stencil << 24));
+        }
+    ++depth_clear_count;
+    return S_OK;
+}
+
+static HRESULT check_release_color_clear(HANDLE handle, const D3DDDICB_RENDER *args)
+{
+    const osvgpu_wddm_command *cmd = (const void *)&msaa_command;
+    assert(handle == (HANDLE)2 && args->hContext == (HANDLE)3 &&
+        args->NumAllocations == 1 && args->CommandLength == sizeof(*cmd));
+    assert(msaa_allocations == 1 && !msaa_deallocations && msaa_resident == 1 &&
+        msaa_refs[0].hAllocation == 501 && msaa_refs[0].WriteOperation);
+    assert(cmd->width == 9 && cmd->height == 5 && cmd->pitch == 64 &&
+        cmd->format == DXGI_FORMAT_R8G8B8A8_UNORM);
+    ++release_color_render_calls;
+    if (release_color_fail_render) return E_FAIL;
+    uint32_t push[OSVGPU_NV9097_CLEAR_DWORDS];
+    size_t words;
+    assert(!osvgpu_encode_c997_tiled_color_clear(0x100000, cmd->pitch,
+        cmd->width, cmd->height, msaa_descs[0].allocation_bytes, cmd->format,
+        cmd->rgba, push, ARRAYSIZE(push), &words) && words);
+    return S_OK;
+}
+
 static HRESULT APIENTRY render_msaa(HANDLE handle, D3DDDICB_RENDER *args)
 {
     assert(!args->CommandOffset && !args->NumPatchLocations && !msaa_locked);
-    if (msaa_release) return draw_msaa(handle, args);
+    if (msaa_command.operation == OSVGPU_WDDM_COMMAND_CLEAR_DEPTH)
+        return check_depth_clear_packet(handle, args);
+    if (msaa_release)
+        return msaa_command.operation == OSVGPU_WDDM_COMMAND_CLEAR_TARGET ?
+            check_release_color_clear(handle, args) : draw_msaa(handle, args);
     if (msaa_command.operation == OSVGPU_WDDM_COMMAND_CLEAR_TARGET) {
         assert(msaa_clears == 0 && msaa_draws == 0);
         return clear_msaa(handle, args);
@@ -544,13 +719,93 @@ static D3D10DDI_HSHADER create_compiled_msaa_shader(D3D10DDI_DEVICEFUNCS *funcs,
     return shader_handle;
 }
 
+static void check_depth_contents(UINT scale, UINT step)
+{
+    const UINT words = depth_desc.allocation_bytes / 4;
+    const UINT stride = depth_desc.pitch / 4;
+    for (UINT i = 0; i < words; ++i) {
+        BOOL covered = i % stride < depth_desc.width * scale &&
+                       i / stride < depth_desc.height * scale;
+        UINT expected = 0x81434567u ^ i;
+        if (covered) {
+            if (step == 1) expected = (expected & 0xff000000u) | 0xbfffffu;
+            if (step == 2) expected = 0x69bfffffu;
+            if (step == 3) expected = 0x69ffffffu;
+            if (step == 4) expected = 0x53000000u;
+        }
+        assert(depth_samples[i] == expected);
+    }
+}
+
+static void run_depth_clears(D3D10DDI_DEVICEFUNCS *funcs, D3D10DDI_HDEVICE handle,
+    D3D10DDI_HDEPTHSTENCILVIEW dsv, UINT scale, BOOL reject_before_destroy)
+{
+    osvgpu_umd_device *device = handle.pDrvPrivate;
+    const UINT before = depth_clear_count;
+    const UINT words = depth_desc.allocation_bytes / 4;
+    depth_samples = malloc(depth_desc.allocation_bytes);
+    assert(depth_samples);
+    for (UINT i = 0; i < words; ++i) depth_samples[i] = 0x81434567u ^ i;
+    depth_waits = 0;
+    depth_fail_wait = TRUE;
+    funcs->pfnClearDepthStencilView(handle, dsv, D3D10_DDI_CLEAR_DEPTH, 2.0f, 0);
+    assert(FAILED(device->last_error) && !depth_waits && depth_clear_count == before);
+    funcs->pfnClearDepthStencilView(handle, dsv, D3D10_DDI_CLEAR_DEPTH, 0.75f, 0x53);
+    assert(FAILED(device->last_error) && depth_waits == 1 && !device->render_pending);
+    check_depth_contents(scale, 0);
+    depth_fail_render = TRUE;
+    funcs->pfnClearDepthStencilView(handle, dsv, D3D10_DDI_CLEAR_DEPTH, 0.75f, 0x53);
+    assert(FAILED(device->last_error) && depth_waits == 2 && device->render_pending &&
+        depth_retry_pending && depth_clear_count == before);
+    check_depth_contents(scale, 0);
+    if (scale == 1) {
+        osvgpu_umd_resource unrelated = {0};
+        const D3D10DDI_HRESOURCE unrelated_handle = {&unrelated};
+        const D3D10DDI_MIPINFO buffer_size = {.TexelWidth = 32};
+        const D3D10DDIARG_CREATERESOURCE buffer = {
+            .ResourceDimension = D3D10DDIRESOURCE_BUFFER, .pMipInfoList = &buffer_size,
+            .Usage = D3D10_DDI_USAGE_DEFAULT, .BindFlags = D3D10_DDI_BIND_VERTEX_BUFFER,
+            .MipLevels = 1, .ArraySize = 1, .SampleDesc = {1, 0},
+        };
+        funcs->pfnCreateResource(handle, &buffer, unrelated_handle, (D3D10DDI_HRTRESOURCE){(HANDLE)9});
+        assert(unrelated.allocated && unrelated_buffer_live);
+        funcs->pfnDestroyResource(handle, unrelated_handle);
+        assert(!unrelated_buffer_live && device->render_pending);
+    }
+    /* Flush retries the same pending depth-only command. */
+    funcs->pfnFlush(handle);
+    assert(device->last_error == S_OK && !device->render_pending && !depth_retry_pending &&
+        depth_clear_count == before + 1);
+    check_depth_contents(scale, 1);
+    funcs->pfnClearDepthStencilView(handle, dsv, D3D10_DDI_CLEAR_STENCIL, 0.25f, 0x69);
+    assert(device->last_error == S_OK && depth_clear_count == before + 2);
+    check_depth_contents(scale, 2);
+    /* Exact first BasicHLSL11 depth clear, after seeding stencil. */
+    funcs->pfnClearDepthStencilView(handle, dsv, D3D10_DDI_CLEAR_DEPTH, 1.0f, 0);
+    assert(device->last_error == S_OK && depth_clear_count == before + 3);
+    check_depth_contents(scale, 3);
+    funcs->pfnClearDepthStencilView(handle, dsv, D3D10_DDI_CLEAR_DEPTH |
+        D3D10_DDI_CLEAR_STENCIL, 0.0f, 0x53);
+    assert(device->last_error == S_OK && depth_clear_count == before + 4);
+    check_depth_contents(scale, 4);
+    if (reject_before_destroy) {
+        depth_fail_render = TRUE;
+        funcs->pfnClearDepthStencilView(handle, dsv, D3D10_DDI_CLEAR_DEPTH, 1.0f, 0);
+        assert(FAILED(device->last_error) && device->render_pending &&
+            depth_retry_pending && depth_clear_count == before + 4);
+        check_depth_contents(scale, 4);
+    }
+    free(depth_samples);
+    depth_samples = NULL;
+}
+
 /* The public TEXTURE2DMS DSV is translated to the single-subresource
  * TEXTURE2D shape in the 10.x DDI. */
 static void check_stock_depth(D3D10DDI_DEVICEFUNCS *funcs, D3D10DDI_HDEVICE handle,
     D3D10DDI_HRENDERTARGETVIEW existing_rtv)
 {
     osvgpu_umd_device *device = handle.pDrvPrivate;
-    const D3D10DDI_MIPINFO mip = {800, 600, 1, 800, 600, 1};
+    D3D10DDI_MIPINFO mip = {800, 600, 1, 800, 600, 1};
     D3D10DDIARG_CREATERESOURCE args = {
         .ResourceDimension = D3D10DDIRESOURCE_TEXTURE2D, .pMipInfoList = &mip,
         .Usage = D3D10_DDI_USAGE_DEFAULT, .BindFlags = D3D10_DDI_BIND_DEPTH_STENCIL,
@@ -586,7 +841,9 @@ static void check_stock_depth(D3D10DDI_DEVICEFUNCS *funcs, D3D10DDI_HDEVICE hand
         assert(!resource.allocated && !stock_depth_allocations);
     }
 
-    for (UINT samples = 1; samples <= 4; samples += 3) {
+    for (UINT fixture = 0; fixture < 3; ++fixture) {
+        const UINT samples = fixture ? 4 : 1;
+        if (fixture == 2) mip = (D3D10DDI_MIPINFO){9, 5, 1, 9, 5, 1};
         args.SampleDesc.Count = samples;
         D3D10DDIARG_CREATEDEPTHSTENCILVIEW desc = {
             .hDrvResource = res, .Format = args.Format,
@@ -595,7 +852,7 @@ static void check_stock_depth(D3D10DDI_DEVICEFUNCS *funcs, D3D10DDI_HDEVICE hand
         assert(funcs->pfnCalcPrivateDepthStencilViewSize(handle, &desc) == (SIZE_T)-1);
         assert(funcs->pfnCalcPrivateResourceSize(handle, &args) == sizeof(resource));
         funcs->pfnCreateResource(handle, &args, res, runtime);
-        assert(resource.allocated && stock_depth_allocations == (samples == 4 ? 2u : 1u));
+        assert(resource.allocated && stock_depth_allocations == fixture + 1);
         assert(funcs->pfnCalcPrivateDepthStencilViewSize(handle, &desc) == sizeof(view));
         for (UINT i = 0; i < 4; ++i) {
             D3D10DDIARG_CREATEDEPTHSTENCILVIEW bad = desc;
@@ -608,10 +865,7 @@ static void check_stock_depth(D3D10DDI_DEVICEFUNCS *funcs, D3D10DDI_HDEVICE hand
         funcs->pfnCreateDepthStencilView(handle, &desc, dsv, (D3D10DDI_HRTDEPTHSTENCILVIEW){0});
         assert(view.resource == &resource);
         if (samples == 4) {
-            const unsigned draws = msaa_draws, clears = msaa_clears;
-            funcs->pfnClearDepthStencilView(handle, dsv, D3D10_DDI_CLEAR_DEPTH |
-                D3D10_DDI_CLEAR_STENCIL, 0.75f, 0x53);
-            assert(FAILED(device->last_error) && msaa_clears == clears && !device->render_pending);
+            const unsigned draws = msaa_draws;
             for (UINT count = 0; count <= 1; ++count) {
                 funcs->pfnSetRenderTargets(handle, &existing_rtv, count, 1 - count, dsv);
                 assert(FAILED(device->last_error) && !device->depth_view &&
@@ -625,11 +879,24 @@ static void check_stock_depth(D3D10DDI_DEVICEFUNCS *funcs, D3D10DDI_HDEVICE hand
             funcs->pfnDraw(handle, 3, 0);
             assert(msaa_draws == draws + 1 && device->last_error == S_OK);
         }
+        const BOOL reject_before_destroy = fixture != 1;
+        run_depth_clears(funcs, handle, dsv, samples == 4 ? 2 : 1, reject_before_destroy);
+        const UINT render_calls = depth_render_calls;
         funcs->pfnDestroyDepthStencilView(handle, dsv);
+        assert(device->render_pending == reject_before_destroy);
         funcs->pfnDestroyResource(handle, res);
-        assert(stock_depth_deallocations == stock_depth_allocations);
+        assert(!live_depth_allocation && stock_depth_deallocations == stock_depth_allocations &&
+            depth_residency_refs == depth_evictions && depth_evictions == stock_depth_allocations);
+        funcs->pfnFlush(handle);
+        funcs->pfnFlush(handle);
+        assert(!device->render_pending && depth_render_calls == render_calls);
+        if (reject_before_destroy) {
+            assert(!device->pending_command_bytes && !device->pending_allocations &&
+                depth_retry_pending);
+            depth_retry_pending = FALSE;
+        }
     }
-    puts("Stock 800x600 D24S8: 1x and 4x allocation/DSV passed, 4x caps and submission gated");
+    puts("D24S8: stock and padded clear contents, live retry, destroy cancellation and balanced ownership passed");
 }
 
 /* Run against the stock DLL's negotiated device table. The render callback
@@ -696,9 +963,20 @@ static void test_release_rgba8_samples(D3D10DDI_DEVICEFUNCS *funcs,
     funcs->pfnDraw(handle, 3, 0);
     assert(msaa_draws == 1 && ((osvgpu_umd_device *)handle.pDrvPrivate)->last_error == S_OK);
     check_stock_depth(funcs, handle, rtv);
+    osvgpu_umd_device *device = handle.pDrvPrivate;
+    FLOAT color[4] = {0.25f, 0.5f, 0.75f, 1.0f};
+    funcs->pfnClearRenderTargetView(handle, rtv, color);
+    assert(release_color_render_calls == 1 && device->last_error == S_OK && !device->render_pending);
+    release_color_fail_render = TRUE;
+    funcs->pfnClearRenderTargetView(handle, rtv, color);
+    assert(release_color_render_calls == 2 && FAILED(device->last_error) && device->render_pending);
     funcs->pfnDestroyRenderTargetView(handle, rtv);
     funcs->pfnDestroyResource(handle, target);
     assert(msaa_deallocations == 1 && !msaa_resident);
+    funcs->pfnFlush(handle);
+    assert(release_color_render_calls == 2 && !device->render_pending &&
+        !device->pending_command_bytes && !device->pending_allocations);
+    puts("Ordinary RGBA8 clear: accepted after depth teardown, rejected clear canceled on destroy");
     puts("Stock RGBA8 DDI: 1x=1 quality level, counts 0 and 2..32=0, 1x draw and mask passed, no resolve");
 }
 
@@ -822,7 +1100,7 @@ static void test_internal_rgba8_4x(PFND3D10DDI_OPENADAPTER open_adapter, BOOL en
     callbacks.pfnMakeResidentCb = subresources ? resident_staging_mip : resident_msaa;
     callbacks.pfnEvictCb = subresources ? evict_staging_mip : evict_msaa;
     callbacks.pfnEscapeCb = unexpected_msaa_escape;
-    callbacks.pfnWaitForSynchronizationObjectFromCpuCb = unexpected_msaa_wait;
+    callbacks.pfnWaitForSynchronizationObjectFromCpuCb = wait_msaa;
     const D3DDDI_ADAPTERCALLBACKS adapter_callbacks = {.pfnQueryAdapterInfoCb = query_msaa};
     D3D10DDI_ADAPTERFUNCS adapter_funcs;
     D3D10_2DDI_ADAPTERFUNCS adapter_funcs_2;

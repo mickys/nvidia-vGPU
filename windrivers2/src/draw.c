@@ -313,9 +313,9 @@ int osvgpu_encode_c997_stencil_state(const struct osvgpu_stencil_state *state,
     return 0;
 }
 
-int osvgpu_encode_c997_depth_state(uint64_t gpu_va, uint32_t width,
+static int encode_depth_state(uint64_t gpu_va, uint32_t width,
     uint32_t height, uint32_t pitch, uint32_t bytes, uint32_t format, uint32_t compare,
-    uint32_t write_enable, uint32_t *push, size_t capacity, size_t *written)
+    uint32_t write_enable, int msaa, uint32_t *push, size_t capacity, size_t *written)
 {
     struct osvgpu_mip_level level;
     if (written) *written = 0;
@@ -323,12 +323,16 @@ int osvgpu_encode_c997_depth_state(uint64_t gpu_va, uint32_t width,
         !gpu_va || (gpu_va & 511u) || gpu_va >= (UINT64_C(1) << 40) ||
         bytes > (UINT64_C(1) << 40) - gpu_va ||
         compare > 8 || write_enable > 1 || (!compare && write_enable) ||
-        osvgpu_depth_layout_make(format, width, height, &level) ||
+        (msaa ? osvgpu_d24s8_4x_layout_make(width, height, &level) :
+                osvgpu_depth_layout_make(format, width, height, &level)) ||
+        (msaa && (format != OSVGPU_DXGI_FORMAT_D24_UNORM_S8_UINT ||
+                  bytes != ((level.bytes + 4095u) & ~4095u))) ||
         level.row_bytes != pitch || level.bytes > bytes ||
         bytes > OSVGPU_RESOURCE_MAX_BYTES)
         return OSVGPU_DRAW_INVALID;
 
-    /* C997 ZT uses padded row width in samples and an array pitch in words. */
+    /* C997 ZT uses sample-space extents and an array pitch in words.
+     * Clear rectangles and surface clips are in logical pixels. */
     uint32_t zt_format = 0x0a; /* ZF32 */
     if (format == OSVGPU_DXGI_FORMAT_D16_UNORM) zt_format = 0x13;
     if (format == OSVGPU_DXGI_FORMAT_D24_UNORM_S8_UINT) zt_format = 0x16;
@@ -336,7 +340,9 @@ int osvgpu_encode_c997_depth_state(uint64_t gpu_va, uint32_t width,
     const uint32_t target[] = {
         (uint32_t)(gpu_va >> 32), (uint32_t)gpu_va, zt_format, OSVGPU_C997_ZT_BLOCK_SIZE, level.bytes / 4
     };
-    const uint32_t extent[] = {pitch / osvgpu_depth_sample_bytes(format), height, 1};
+    const uint32_t extent[] = {
+        pitch / osvgpu_depth_sample_bytes(format), height * (msaa ? 2u : 1u), 1
+    };
     const uint32_t zero_value = 0, one = 1;
     const uint32_t depth_enable = compare != 0;
     const uint32_t depth_func = compare ? 0x200 + compare - 1 : 0x207;
@@ -355,12 +361,23 @@ int osvgpu_encode_c997_depth_state(uint64_t gpu_va, uint32_t width,
     return 0;
 }
 
-int osvgpu_encode_c997_depth_clear(uint64_t gpu_va, uint32_t width,
+int osvgpu_encode_c997_depth_state(uint64_t gpu_va, uint32_t width,
+    uint32_t height, uint32_t pitch, uint32_t bytes, uint32_t format, uint32_t compare,
+    uint32_t write_enable, uint32_t *push, size_t capacity, size_t *written)
+{
+    return encode_depth_state(gpu_va, width, height, pitch, bytes, format, compare,
+        write_enable, 0, push, capacity, written);
+}
+
+static int encode_depth_clear(uint64_t gpu_va, uint32_t width,
     uint32_t height, uint32_t pitch, uint32_t bytes, uint32_t format,
-    uint32_t depth_bits, uint32_t stencil, uint32_t aspects,
+    uint32_t depth_bits, uint32_t stencil, uint32_t aspects, int msaa,
     uint32_t *push, size_t capacity, size_t *written)
 {
-    const uint32_t object = 0xc997, zero_value = 0, clear_rect = 0x10;
+    const uint32_t object = 0xc997, zero_value = 0, one = 1, clear_rect = 0x10;
+    const uint32_t aa_mode = msaa ? 2u : 0u; /* 2x2 or 1x1 */
+    const size_t max_words = msaa ? OSVGPU_C997_DEPTH_CLEAR_4X_DWORDS :
+        OSVGPU_C997_DEPTH_CLEAR_DWORDS;
     if (written) *written = 0;
     if (!aspects) aspects = OSVGPU_CLEAR_DEPTH_ASPECT;
     uint32_t clear_mask = OSVGPU_CLEAR_DEPTH_ASPECT;
@@ -368,19 +385,25 @@ int osvgpu_encode_c997_depth_clear(uint64_t gpu_va, uint32_t width,
         clear_mask |= OSVGPU_CLEAR_STENCIL_ASPECT;
     const uint32_t both = OSVGPU_CLEAR_DEPTH_ASPECT | OSVGPU_CLEAR_STENCIL_ASPECT;
     if (!push || !written ||
-        capacity < OSVGPU_C997_DEPTH_CLEAR_DWORDS - (aspects == both ? 0u : 2u) ||
+        capacity < max_words - (aspects == both ? 0u : 2u) ||
         (aspects & ~clear_mask) || depth_bits > 0x3f800000 ||
         (!(aspects & OSVGPU_CLEAR_DEPTH_ASPECT) && depth_bits) ||
         (!(aspects & OSVGPU_CLEAR_STENCIL_ASPECT) && stencil) || stencil > 255)
         return OSVGPU_DRAW_INVALID;
     size_t n = 0, state_words = 0;
-    int status = osvgpu_encode_c997_depth_state(gpu_va, width, height, pitch,
-        bytes, format, 8, 1, push + 2, capacity - 2, &state_words);
+    int status = encode_depth_state(gpu_va, width, height, pitch,
+        bytes, format, 8, 1, msaa, push + 2, capacity - 2, &state_words);
     if (status) return status;
     vertex_method(push, &n, 0, &object, 1);
     n += state_words;
     const uint32_t rect[] = {width << 16, height << 16};
-    vertex_method(push, &n, 0x15d0, &zero_value, 1); /* single sample */
+    if (msaa) {
+        vertex_method(push, &n, 0x1534, &one, 1); /* anti-alias enable */
+        vertex_method(push, &n, 0x111c, &zero_value, 1); /* stencil compression off */
+        vertex_method(push, &n, 0x1944, &one, 1); /* ignore render predication */
+        vertex_method(push, &n, 0x194c, &zero_value, 1); /* window clip off */
+    }
+    vertex_method(push, &n, 0x15d0, &aa_mode, 1);
     vertex_method(push, &n, 0x0d6c, rect, 2);
     vertex_method(push, &n, 0x10f8, &clear_rect, 1);
     if (aspects & OSVGPU_CLEAR_DEPTH_ASPECT)
@@ -390,12 +413,33 @@ int osvgpu_encode_c997_depth_clear(uint64_t gpu_va, uint32_t width,
     /* A previous draw or color clear may have used a smaller surface. */
     vertex_method(push, &n, 0x0ff4, rect, 2); /* surface clip */
     vertex_method(push, &n, 0x19d0, &aspects, 1);
+    if (msaa)
+        vertex_method(push, &n, 0x1944, &zero_value, 1); /* restore render-enable control */
     vertex_method(push, &n, 0x10f8, &zero_value, 1);
     vertex_method(push, &n, 0x1538, &zero_value, 1);
     vertex_method(push, &n, 0x12cc, &zero_value, 1);
     vertex_method(push, &n, 0x12e8, &zero_value, 1);
     *written = n;
     return 0;
+}
+
+int osvgpu_encode_c997_depth_clear(uint64_t gpu_va, uint32_t width,
+    uint32_t height, uint32_t pitch, uint32_t bytes, uint32_t format,
+    uint32_t depth_bits, uint32_t stencil, uint32_t aspects,
+    uint32_t *push, size_t capacity, size_t *written)
+{
+    return encode_depth_clear(gpu_va, width, height, pitch, bytes, format,
+        depth_bits, stencil, aspects, 0, push, capacity, written);
+}
+
+int osvgpu_encode_c997_depth_clear_4x(uint64_t gpu_va, uint32_t width,
+    uint32_t height, uint32_t pitch, uint32_t bytes,
+    uint32_t depth_bits, uint32_t stencil, uint32_t aspects,
+    uint32_t *push, size_t capacity, size_t *written)
+{
+    return encode_depth_clear(gpu_va, width, height, pitch, bytes,
+        OSVGPU_DXGI_FORMAT_D24_UNORM_S8_UINT, depth_bits, stencil, aspects, 1,
+        push, capacity, written);
 }
 
 int osvgpu_encode_c997_vertex_state(const struct osvgpu_wddm_draw *d,
