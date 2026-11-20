@@ -1094,6 +1094,8 @@ void APIENTRY get_state(GLenum name, Scalar *values)
     case GL_TEXTURE_COORD_ARRAY_TYPE: store(0, arrays.texcoord.type); break;
     case GL_TEXTURE_COORD_ARRAY_STRIDE: store(0, arrays.texcoord.specified_stride); break;
     case GL_FRAMEBUFFER_SRGB_CAPABLE_EXT: store(0, srgb_capable(current->pixel_format)); break;
+    // The FL10_0 rasterizer uses this many fractional bits for screen-space vertex positions.
+    case GL_SUBPIXEL_BITS: store(0, D3D10_SUBPIXEL_FRACTIONAL_BIT_COUNT); break;
     case GL_MAX_TEXTURE_SIZE: store(0, max_texture_size); break;
     case GL_TEXTURE_BINDING_2D:
         store(0, current->texture().name);
