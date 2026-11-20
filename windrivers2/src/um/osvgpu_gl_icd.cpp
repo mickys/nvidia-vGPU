@@ -234,7 +234,7 @@ enum class TextureMode : unsigned { none, modulate, decal, replace_rgba, replace
 
 using StipplePattern = std::array<GLuint, 32>;
 
-enum class ListOp { depth_range, polygon_offset, polygon_mode, edge_flag, polygon_stipple, begin, end, vertex, rectangle, raster_position, bitmap, translate, normal, color, material, shade, call, enable, disable, alpha_func, blend_func,
+enum class ListOp { front_face, depth_range, polygon_offset, polygon_mode, edge_flag, polygon_stipple, begin, end, vertex, rectangle, raster_position, bitmap, translate, normal, color, material, shade, call, enable, disable, alpha_func, blend_func,
                     tex_coord, bind_texture, tex_env, texture_upload, array_draw, fog, hint,
                     fog_coord, push_attrib, pop_attrib, color_material, light_model, clip_plane, tex_gen_mode,
                     clear, clear_color, clear_depth, clear_stencil, depth_mask, stencil_mask, scissor, stencil_func, stencil_op, color_mask, draw_buffer, read_buffer, scale, push_matrix, pop_matrix };
@@ -2019,10 +2019,12 @@ void APIENTRY front_face(GLenum mode)
 {
     if (!outside_primitive())
         return;
-    if (mode == GL_CW || mode == GL_CCW)
-        current->front_face = mode;
-    else
+    if (mode != GL_CW && mode != GL_CCW) {
         set_error(GL_INVALID_ENUM);
+        return;
+    }
+    if (!record_list_command({ListOp::front_face, mode}))
+        current->front_face = mode;
 }
 
 void apply_light_model(GLenum pname, const GLfloat *value)
@@ -4927,6 +4929,7 @@ void replay_list(GLuint name)
         const auto *v = command.values;
         switch (command.op) {
         case ListOp::polygon_offset: polygon_offset(v[0], v[1]); break;
+        case ListOp::front_face: front_face(command.first); break;
         case ListOp::polygon_mode: polygon_mode(command.first, command.second); break;
         case ListOp::edge_flag: edge_flag(static_cast<GLboolean>(command.first)); break;
         case ListOp::scale: scale(v[0], v[1], v[2]); break;
