@@ -234,7 +234,7 @@ enum class TextureMode : unsigned { none, modulate, decal, replace_rgba, replace
 
 using StipplePattern = std::array<GLuint, 32>;
 
-enum class ListOp { polygon_mode, edge_flag, polygon_stipple, begin, end, vertex, rectangle, raster_position, bitmap, translate, normal, color, material, shade, call, enable, disable, alpha_func, blend_func,
+enum class ListOp { polygon_offset, polygon_mode, edge_flag, polygon_stipple, begin, end, vertex, rectangle, raster_position, bitmap, translate, normal, color, material, shade, call, enable, disable, alpha_func, blend_func,
                     tex_coord, bind_texture, tex_env, texture_upload, array_draw, fog, hint,
                     fog_coord, push_attrib, pop_attrib, color_material, light_model, clip_plane, tex_gen_mode,
                     clear, clear_color, clear_depth, clear_stencil, depth_mask, stencil_mask, scissor, stencil_func, stencil_op, color_mask, draw_buffer, read_buffer, scale, push_matrix, pop_matrix };
@@ -388,7 +388,8 @@ struct TexGen {
 constexpr unsigned max_attrib_depth = 16;
 constexpr GLenum saved_enables[] = {GL_TEXTURE_2D, GL_DEPTH_TEST, GL_FRAMEBUFFER_SRGB,
     GL_BLEND, GL_ALPHA_TEST, GL_FOG, GL_LIGHTING, GL_NORMALIZE, GL_CULL_FACE, GL_COLOR_MATERIAL, GL_CLIP_PLANE0,
-    GL_TEXTURE_GEN_S, GL_TEXTURE_GEN_T, GL_SCISSOR_TEST, GL_STENCIL_TEST, GL_POLYGON_STIPPLE};
+    GL_TEXTURE_GEN_S, GL_TEXTURE_GEN_T, GL_SCISSOR_TEST, GL_STENCIL_TEST, GL_POLYGON_STIPPLE,
+    GL_POLYGON_OFFSET_FILL};
 
 struct RasterPosition {
     GLfloat window[4] = {0, 0, 0, 1};
@@ -432,7 +433,13 @@ struct AlphaTest {
     GLclampf ref = 0;
 };
 
+struct PolygonOffset {
+    GLfloat factor = 0, units = 0;
+    bool enabled = false;
+};
+
 struct ServerAttrib {
+    PolygonOffset polygon_offset;
     StipplePattern stipple;
     bool stipple_enabled, edge;
     GLenum polygon_mode[2];
@@ -648,6 +655,8 @@ struct Context {
     ID3D11InputLayout *layout = nullptr;
     ID3D11Buffer *vertex_buffer = nullptr;
     ID3D11RasterizerState *raster[2][2][3] = {};
+    ID3D11RasterizerState *biased_raster[2][2][3] = {};
+    PolygonOffset polygon_offset;
     bool lighting = false, normalize = false, cull = false;
     GLenum polygon_mode[2] = {GL_FILL, GL_FILL};
     bool edge = true;
@@ -681,6 +690,7 @@ struct Context {
         case GL_FRAMEBUFFER_SRGB: return &framebuffer_srgb;
         case GL_BLEND: return &blend;
         case GL_POLYGON_STIPPLE: return &stipple_enabled;
+        case GL_POLYGON_OFFSET_FILL: return &polygon_offset.enabled;
         case GL_ALPHA_TEST: return &alpha_test.enabled;
         case GL_FOG: return &fog_enabled;
         case GL_LIGHTING: return &lighting;
@@ -695,12 +705,35 @@ struct Context {
         }
     }
 
-    HRESULT acquire_raster(ID3D11RasterizerState **out, GLenum culled_face)
+    void invalidate_biased_raster()
+    {
+        for (auto &scissored : biased_raster)
+            for (auto &winding : scissored)
+                for (auto *&state : winding) {
+                    if (state)
+                        state->Release();
+                    state = nullptr;
+                }
+    }
+
+    void set_polygon_offset(GLfloat factor, GLfloat units)
+    {
+        if (factor == polygon_offset.factor && units == polygon_offset.units)
+            return;
+        polygon_offset.factor = factor;
+        polygon_offset.units = units;
+        invalidate_biased_raster();
+    }
+
+    HRESULT acquire_raster(ID3D11RasterizerState **out, GLenum culled_face, bool filled_polygon)
     {
         const unsigned winding = front_face == GL_CCW;
         const auto mode = culled_face == GL_NONE ? D3D11_CULL_NONE :
             culled_face == GL_FRONT ? D3D11_CULL_FRONT : D3D11_CULL_BACK;
-        auto &state = raster[scissor.enabled][winding][mode - D3D11_CULL_NONE];
+        const bool biased = filled_polygon && has_depth() && polygon_offset.enabled &&
+            (polygon_offset.factor != 0 || polygon_offset.units != 0);
+        auto &states = biased ? biased_raster : raster;
+        auto &state = states[scissor.enabled][winding][mode - D3D11_CULL_NONE];
         if (!state) {
             D3D11_RASTERIZER_DESC desc = {};
             desc.FillMode = D3D11_FILL_SOLID;
@@ -708,6 +741,15 @@ struct Context {
             desc.FrontCounterClockwise = winding;
             desc.DepthClipEnable = TRUE;
             desc.ScissorEnable = scissor.enabled;
+            if (biased) {
+                // D3D exposes constant bias as integer depth-format steps.
+                const double units = polygon_offset.units;
+                if (!std::isnan(units))
+                    desc.DepthBias = static_cast<INT>(std::clamp(std::round(units),
+                        static_cast<double>(INT_MIN), static_cast<double>(INT_MAX)));
+                if (std::isfinite(polygon_offset.factor))
+                    desc.SlopeScaledDepthBias = polygon_offset.factor;
+            }
             const HRESULT hr = device->CreateRasterizerState(&desc, &state);
             if (FAILED(hr))
                 return hr;
@@ -791,6 +833,7 @@ struct Context {
             for (auto &winding : scissored)
                 for (auto *state : winding)
                     if (state) state->Release();
+        invalidate_biased_raster();
         if (layout) layout->Release();
         for (auto &stipple_variants : pixel_shaders)
             for (auto &alpha : stipple_variants)
@@ -1535,6 +1578,12 @@ void APIENTRY get_state(GLenum name, Scalar *values)
     case GL_SHADE_MODEL: store(0, current->shade); break;
     case GL_CULL_FACE_MODE: store(0, current->cull_face); break;
     case GL_FRONT_FACE: store(0, current->front_face); break;
+    case GL_POLYGON_OFFSET_FACTOR:
+        store_rounded_scalar(current->polygon_offset.factor);
+        break;
+    case GL_POLYGON_OFFSET_UNITS:
+        store_rounded_scalar(current->polygon_offset.units);
+        break;
     case GL_POLYGON_MODE:
         store(0, current->polygon_mode[0]);
         store(1, current->polygon_mode[1]);
@@ -3375,7 +3424,7 @@ bool submit_vertex_pass(DrawKind kind, GLenum mode, GLenum culled_face, bool ass
     }
 
     ID3D11RasterizerState *raster = nullptr;
-    const HRESULT raster_hr = current->acquire_raster(&raster, culled_face);
+    const HRESULT raster_hr = current->acquire_raster(&raster, culled_face, polygons && !outline);
     if (FAILED(raster_hr)) {
         SetLastError(static_cast<DWORD>(raster_hr));
         set_error(GL_INVALID_OPERATION);
@@ -3918,6 +3967,7 @@ void APIENTRY set_capability(GLenum capability)
     if ((capability == GL_FRAMEBUFFER_SRGB || capability == GL_BLEND || capability == GL_ALPHA_TEST ||
          capability == GL_STENCIL_TEST || capability == GL_TEXTURE_2D || capability == GL_FOG ||
          capability == GL_COLOR_MATERIAL || capability == GL_POLYGON_STIPPLE ||
+         capability == GL_POLYGON_OFFSET_FILL ||
          capability == GL_CLIP_PLANE0 || capability == GL_TEXTURE_GEN_S ||
          capability == GL_TEXTURE_GEN_T || capability == GL_SCISSOR_TEST) &&
         record_list_command({enabled ? ListOp::enable : ListOp::disable, capability}))
@@ -3931,6 +3981,12 @@ void APIENTRY set_capability(GLenum capability)
         current->invalidate_blend_state();
     if (capability == GL_COLOR_MATERIAL && enabled)
         update_color_material();
+}
+
+void APIENTRY polygon_offset(GLfloat factor, GLfloat units)
+{
+    if (outside_primitive() && !record_list_command({ListOp::polygon_offset, 0, 0, {factor, units}}))
+        current->set_polygon_offset(factor, units);
 }
 
 void APIENTRY alpha_func(GLenum func, GLclampf ref)
@@ -4623,6 +4679,7 @@ void APIENTRY push_attrib(GLbitfield mask)
         saved.stipple = current->stipple;
     if (mask & GL_POLYGON_BIT) {
         saved.stipple_enabled = current->stipple_enabled;
+        saved.polygon_offset = current->polygon_offset;
         std::copy_n(current->polygon_mode, 2, saved.polygon_mode);
     }
     if (mask & GL_SCISSOR_BIT)
@@ -4694,6 +4751,8 @@ void APIENTRY pop_attrib()
         current->stipple = saved.stipple;
     if (saved.mask & GL_POLYGON_BIT) {
         current->stipple_enabled = saved.stipple_enabled;
+        current->set_polygon_offset(saved.polygon_offset.factor, saved.polygon_offset.units);
+        current->polygon_offset.enabled = saved.polygon_offset.enabled;
         std::copy_n(saved.polygon_mode, 2, current->polygon_mode);
     }
     if (saved.mask & GL_SCISSOR_BIT)
@@ -4777,6 +4836,7 @@ void replay_list(GLuint name)
         const auto &command = list->commands[i];
         const auto *v = command.values;
         switch (command.op) {
+        case ListOp::polygon_offset: polygon_offset(v[0], v[1]); break;
         case ListOp::polygon_mode: polygon_mode(command.first, command.second); break;
         case ListOp::edge_flag: edge_flag(static_cast<GLboolean>(command.first)); break;
         case ListOp::scale: scale(v[0], v[1], v[2]); break;
@@ -5206,6 +5266,7 @@ const osvgpu_gl_dispatch &dispatch()
         entries.slots[OSVGPU_GL_POLYGON_MODE] = reinterpret_cast<PROC>(polygon_mode);
         entries.slots[OSVGPU_GL_EDGE_FLAG] = reinterpret_cast<PROC>(edge_flag);
         entries.slots[OSVGPU_GL_EDGE_FLAGV] = reinterpret_cast<PROC>(edge_flag_vector);
+        entries.slots[OSVGPU_GL_POLYGON_OFFSET] = reinterpret_cast<PROC>(polygon_offset);
         entries.slots[OSVGPU_GL_POLYGON_STIPPLE] = reinterpret_cast<PROC>(polygon_stipple);
         entries.slots[OSVGPU_GL_GET_POLYGON_STIPPLE] = reinterpret_cast<PROC>(get_polygon_stipple);
         entries.slots[OSVGPU_GL_BITMAP] = reinterpret_cast<PROC>(bitmap);
