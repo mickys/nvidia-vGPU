@@ -200,10 +200,53 @@ static void bc3_linear_layout(void)
     assert(!osvgpu_color_texel_bytes(OSVGPU_DXGI_FORMAT_BC3_UNORM));
 }
 
+static void bc3_tiled_layout(void)
+{
+    struct osvgpu_mip_layout layout;
+    osvgpu_umd_resource_desc desc = {
+        .version = OSVGPU_UMD_RESOURCE_VERSION, .format = OSVGPU_DXGI_FORMAT_BC3_UNORM,
+        .width = 67, .height = 517, .pitch = 320, .allocation_bytes = 114688,
+        .flags = OSVGPU_UMD_RESOURCE_TILED_BC3 | (10u << OSVGPU_UMD_RESOURCE_MIP_SHIFT),
+    };
+    const uint32_t offsets[] = {0, 81920, 106496, 110592, 111616,
+        112128, 112640, 113152, 113664, 114176};
+    const uint32_t pitches[] = {320, 192, 64, 64, 64, 64, 64, 64, 64, 64};
+    const uint8_t tile_heights[] = {4, 4, 3, 1, 0, 0, 0, 0, 0, 0};
+    assert(!osvgpu_bc3_layout_from_resource(&desc, &layout));
+    for (unsigned i = 0; i < 10; ++i) {
+        assert(layout.levels[i].offset == offsets[i] && layout.levels[i].row_bytes == pitches[i]);
+        assert(layout.gob_height_log2[i] == tile_heights[i]);
+    }
+    uint32_t address;
+    assert(!osvgpu_bc3_tiled_block_offset(&layout, 0, 0, 8, &address) && address == 512);
+    assert(!osvgpu_bc3_tiled_block_offset(&layout, 0, 4, 0, &address) && address == 8192);
+    assert(!osvgpu_bc3_tiled_block_offset(&layout, 0, 16, 128, &address) && address == 73728);
+    assert(!osvgpu_bc3_tiled_block_offset(&layout, 9, 0, 0, &address) && address == 114176);
+    assert(osvgpu_bc3_tiled_block_offset(&layout, 0, 17, 0, &address));
+    assert(osvgpu_bc3_tiled_block_offset(&layout, 0, 16, 130, &address));
+    assert(osvgpu_bc3_tiled_block_offset(&layout, 9, 1, 0, &address));
+    assert(osvgpu_bc3_tiled_block_offset(&layout, 10, 0, 0, &address));
+
+    desc.allocation_bytes -= 4096;
+    assert(osvgpu_bc3_layout_from_resource(&desc, &layout));
+    desc.allocation_bytes += 4096;
+    ++desc.pitch;
+    assert(osvgpu_bc3_layout_from_resource(&desc, &layout));
+    --desc.pitch;
+    desc.flags |= OSVGPU_UMD_RESOURCE_LINEAR_BC3;
+    assert(osvgpu_bc3_layout_from_resource(&desc, &layout));
+    assert(osvgpu_bc3_layout_make_storage(67, 517, 1, OSVGPU_UMD_RESOURCE_TILED_BC3, &layout));
+    assert(osvgpu_bc3_layout_make_storage(67, 517, 11, OSVGPU_UMD_RESOURCE_TILED_BC3, &layout));
+    assert(osvgpu_bc3_layout_make_storage(4096, 4096, 2, OSVGPU_UMD_RESOURCE_TILED_BC3, &layout));
+    assert(!osvgpu_bc3_layout_make_storage(17, 257, 2, OSVGPU_UMD_RESOURCE_TILED_BC3, &layout));
+    assert(layout.bytes == 18432 && osvgpu_bc3_allocation_bytes(&layout) == 24576);
+}
+
 int main(void)
 {
     rgba8_4x_storage_and_resolve();
     bc3_linear_layout();
+    bc3_tiled_layout();
     struct osvgpu_mip_layout layout, saved;
     assert(!osvgpu_mip_layout_make(1024, 1, 11, &layout));
     const uint32_t sizes[] = {32768,16384,8192,4096,2048,1024,512,512,512,512,512};

@@ -259,7 +259,8 @@ static void APIENTRY osvgpu_copy_resource(D3D10DDI_HDEVICE h,
         const UINT dst_slices = max(1u, max(dst->linear_array_size, osvgpu_umd_layer_count(dst->desc.flags)));
         if (sc == dc && slices == dst_slices) {
             if ((src->desc.flags | dst->desc.flags) &
-                (OSVGPU_UMD_RESOURCE_TILED_ARRAY | OSVGPU_UMD_RESOURCE_LINEAR_BC3)) {
+                (OSVGPU_UMD_RESOURCE_TILED_ARRAY | OSVGPU_UMD_RESOURCE_LINEAR_BC3 |
+                 OSVGPU_UMD_RESOURCE_TILED_BC3)) {
                 status = osvgpu_copy_now(device, dst, 0, 0, 0, 0, src, 0, NULL, FALSE, sc * slices);
             } else if (sc * slices > 1 && src->linear_mip_count && dst->linear_mip_count &&
                 !src->desc.flags && !dst->desc.flags && !src->presentable && !dst->presentable) {

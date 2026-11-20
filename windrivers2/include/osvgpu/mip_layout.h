@@ -14,6 +14,7 @@ struct osvgpu_mip_level {
 struct osvgpu_mip_layout {
     uint32_t count, bytes, texel_bytes;
     struct osvgpu_mip_level levels[OSVGPU_MAX_MIP_LEVELS];
+    uint8_t gob_height_log2[OSVGPU_MAX_MIP_LEVELS];
 };
 
 #define OSVGPU_BC3_BLOCK_EXTENT 4u
@@ -24,20 +25,36 @@ static inline uint32_t osvgpu_bc3_blocks(uint32_t texels)
     return texels / OSVGPU_BC3_BLOCK_EXTENT + (texels % OSVGPU_BC3_BLOCK_EXTENT != 0);
 }
 
-/* DDS stores complete 4x4 blocks, including at logical mip edges. The
- * private allocation pads each block row to the driver's 256-byte pitch. */
-static inline int osvgpu_bc3_layout_make(uint32_t width, uint32_t height,
-    uint32_t count, struct osvgpu_mip_layout *out)
+/* Mesa NIL image.rs, extent.rs and tiling.rs, pinned at
+ * 0a6fa60abb737d26ac8a316a4aad7c9ddf64f9e4. Minify in texels, convert
+ * to complete BC3 blocks, then clamp the tile to the mip's GOB extent. */
+static inline int osvgpu_bc3_layout_make_storage(uint32_t width, uint32_t height,
+    uint32_t count, uint32_t storage, struct osvgpu_mip_layout *out)
 {
     struct osvgpu_mip_layout layout = {0};
+    const int tiled = storage == OSVGPU_UMD_RESOURCE_TILED_BC3;
     if (!out || !width || !height || width > OSVGPU_UMD_MAX_TEXTURE_DIMENSION ||
-        height > OSVGPU_UMD_MAX_TEXTURE_DIMENSION || !count || count > OSVGPU_MAX_MIP_LEVELS)
+        height > OSVGPU_UMD_MAX_TEXTURE_DIMENSION || !count || count > OSVGPU_MAX_MIP_LEVELS ||
+        (tiled ? count < 2 : storage != OSVGPU_UMD_RESOURCE_LINEAR_BC3))
         return -1;
+
+    uint32_t tile_log2 = !tiled ? 0 :
+        height >= 86 ? 4 : height >= 43 ? 3 : height >= 22 ? 2 : height >= 11 ? 1 : 0;
     for (uint32_t mip = 0; mip < count; ++mip) {
         const uint32_t row_bytes = osvgpu_bc3_blocks(width) * OSVGPU_BC3_BLOCK_BYTES;
-        const uint32_t pitch = (row_bytes + OSVGPU_UMD_ROW_ALIGNMENT - 1u) &
-            ~(OSVGPU_UMD_ROW_ALIGNMENT - 1u);
-        const uint32_t bytes = pitch * osvgpu_bc3_blocks(height);
+        uint32_t rows = osvgpu_bc3_blocks(height);
+        const uint32_t alignment = tiled ? 64u : OSVGPU_UMD_ROW_ALIGNMENT;
+        const uint32_t pitch = (row_bytes + alignment - 1u) & ~(alignment - 1u);
+        if (tiled) {
+            /* Ceil(log2(GOB rows)), capped by the base tile. Mip extents
+             * only decrease, so the preceding level is an equivalent cap. */
+            while (tile_log2 && rows <= (8u << (tile_log2 - 1u)))
+                --tile_log2;
+            const uint32_t tile_rows = 8u << tile_log2;
+            rows = (rows + tile_rows - 1u) & ~(tile_rows - 1u);
+            layout.gob_height_log2[mip] = (uint8_t)tile_log2;
+        }
+        const uint32_t bytes = pitch * rows;
         if (bytes > OSVGPU_RESOURCE_MAX_BYTES - layout.bytes)
             return -1;
         layout.levels[mip] = (struct osvgpu_mip_level){width, height, pitch, layout.bytes, bytes};
@@ -52,21 +69,64 @@ static inline int osvgpu_bc3_layout_make(uint32_t width, uint32_t height,
     return 0;
 }
 
+static inline int osvgpu_bc3_layout_make(uint32_t width, uint32_t height,
+    uint32_t count, struct osvgpu_mip_layout *out)
+{
+    return osvgpu_bc3_layout_make_storage(width, height, count,
+        OSVGPU_UMD_RESOURCE_LINEAR_BC3, out);
+}
+
 static inline uint32_t osvgpu_bc3_allocation_bytes(const struct osvgpu_mip_layout *layout)
 {
-    return (layout->bytes + 4095u) & ~4095u;
+    /* NIL aligns the layer stride to the base tile and the allocation to
+     * max(page, base tile). With one layer, round once to the larger. */
+    const uint32_t tile = 512u << layout->gob_height_log2[0];
+    const uint32_t alignment = tile > OSVGPU_PAGE_BYTES ? tile : OSVGPU_PAGE_BYTES;
+    return (layout->bytes + alignment - 1u) & ~(alignment - 1u);
 }
 
 static inline int osvgpu_bc3_layout_from_resource(const osvgpu_umd_resource_desc *desc,
     struct osvgpu_mip_layout *out)
 {
+    const uint32_t storage = desc->flags & ~OSVGPU_UMD_RESOURCE_MIP_MASK;
     if (desc->version != OSVGPU_UMD_RESOURCE_VERSION || desc->shared_format ||
         desc->format != OSVGPU_DXGI_FORMAT_BC3_UNORM ||
-        (desc->flags & ~OSVGPU_UMD_RESOURCE_MIP_MASK) != OSVGPU_UMD_RESOURCE_LINEAR_BC3 ||
-        osvgpu_bc3_layout_make(desc->width, desc->height, osvgpu_umd_mip_count(desc->flags), out) ||
+        osvgpu_bc3_layout_make_storage(desc->width, desc->height,
+            osvgpu_umd_mip_count(desc->flags), storage, out) ||
         desc->pitch != out->levels[0].row_bytes ||
         desc->allocation_bytes != osvgpu_bc3_allocation_bytes(out))
         return -1;
+    return 0;
+}
+
+/* TuringColor2D: one 16-byte sector half per BC3 block. */
+static inline uint32_t osvgpu_color_gob_offset(uint32_t xb, uint32_t y)
+{
+    return ((xb & 32) << 3) | ((xb & 16) << 2) |
+        ((y & 4) << 5) | ((y & 3) << 4) | (xb & 15);
+}
+
+/* Coordinates are in BC3 blocks. Layout must describe tiled BC3 backing. */
+static inline int osvgpu_bc3_tiled_block_offset(const struct osvgpu_mip_layout *layout,
+    uint32_t mip, uint32_t x, uint32_t y, uint32_t *out)
+{
+    if (!layout || !out || mip >= layout->count || mip >= OSVGPU_MAX_MIP_LEVELS ||
+        layout->gob_height_log2[mip] > 4)
+        return -1;
+    const struct osvgpu_mip_level *level = &layout->levels[mip];
+    if (x >= osvgpu_bc3_blocks(level->width) || y >= osvgpu_bc3_blocks(level->height))
+        return -1;
+    const uint32_t xb = x * OSVGPU_BC3_BLOCK_BYTES;
+    const uint32_t gobs = 1u << layout->gob_height_log2[mip];
+    const uint32_t gob_y = y / 8u;
+    const uint64_t tile = (uint64_t)(gob_y / gobs) * (level->row_bytes / 64u) + xb / 64u;
+    const uint64_t relative = (tile * gobs + gob_y % gobs) * 512u +
+        osvgpu_color_gob_offset(xb, y);
+    const uint64_t address = level->offset + relative;
+    if (relative + OSVGPU_BC3_BLOCK_BYTES > level->bytes ||
+        address + OSVGPU_BC3_BLOCK_BYTES > layout->bytes)
+        return -1;
+    *out = (uint32_t)address;
     return 0;
 }
 
@@ -254,8 +314,7 @@ static inline int osvgpu_mip_texel_offset(const struct osvgpu_mip_layout *layout
     if (x >= level->width || y >= level->height) return -1;
     uint64_t xb = (uint64_t)x * layout->texel_bytes;
     uint64_t gob = (uint64_t)(y / 8) * (level->row_bytes / 64) + xb / 64;
-    uint64_t within = ((xb & 32) << 3) | ((xb & 16) << 2) |
-        ((uint64_t)(y & 4) << 5) | ((uint64_t)(y & 3) << 4) | (xb & 15);
+    uint32_t within = osvgpu_color_gob_offset((uint32_t)xb, y);
     uint64_t relative = gob * 512 + within;
     uint64_t address = level->offset + relative;
     if (relative + layout->texel_bytes > level->bytes ||

@@ -11,11 +11,12 @@ static BOOL osvgpu_copy_view_make(const osvgpu_umd_resource *r,UINT sub,
 {
     memset(v,0,sizeof(*v));
     v->bytes=r->desc.allocation_bytes;v->mip=sub;
-    if (r->desc.flags & OSVGPU_UMD_RESOURCE_LINEAR_BC3) {
+    if (r->desc.flags & (OSVGPU_UMD_RESOURCE_LINEAR_BC3 | OSVGPU_UMD_RESOURCE_TILED_BC3)) {
         if (osvgpu_bc3_layout_from_resource(&r->desc, &v->layout) || sub >= v->layout.count)
             return FALSE;
         const struct osvgpu_mip_level *level = &v->layout.levels[sub];
         v->bc3 = TRUE;
+        v->tiled = (r->desc.flags & OSVGPU_UMD_RESOURCE_TILED_BC3) != 0;
         v->bpp = OSVGPU_BC3_BLOCK_BYTES;
         v->width = level->width;
         v->height = level->height;
@@ -73,8 +74,13 @@ static BOOL osvgpu_copy_view_offset(const struct osvgpu_copy_view *v,
 {
     if (v->array_span.end)
         return !osvgpu_array_texel_offset(&v->layout, &v->array_span, x, y, offset);
-    if(v->tiled)return !osvgpu_mip_texel_offset(&v->layout,v->mip,x,y,offset);
-    if(x>=v->width || y>=v->height)return FALSE;
+    if (v->bc3) {
+        if (v->tiled)
+            return !osvgpu_bc3_tiled_block_offset(&v->layout, v->mip, x, y, offset);
+        if (x >= osvgpu_bc3_blocks(v->width) || y >= osvgpu_bc3_blocks(v->height))
+            return FALSE;
+    } else if(v->tiled)return !osvgpu_mip_texel_offset(&v->layout,v->mip,x,y,offset);
+    else if(x>=v->width || y>=v->height)return FALSE;
     UINT64 address=v->base+(UINT64)y*v->pitch+(UINT64)x*v->bpp;
     if(address+v->bpp>v->bytes)return FALSE;
     *offset=(UINT)address;return TRUE;
@@ -91,14 +97,28 @@ static HRESULT osvgpu_update_mip_resource(osvgpu_umd_device *device,
         resource->usage!=D3D10_DDI_USAGE_DEFAULT || !data ||
         !osvgpu_copy_view_make(resource, subresource, &view) || !view.tiled)
         return E_INVALIDARG;
-    if (box && (box->left>=box->right || box->top>=box->bottom || box->front>=box->back))return S_OK;
+    if (!view.bc3 && box &&
+        (box->left >= box->right || box->top >= box->bottom || box->front >= box->back))
+        return S_OK;
     if (box && (box->left<0 || box->top<0 || box->front!=0 || box->back!=1 ||
         box->right<0 || box->bottom<0))return E_INVALIDARG;
     UINT left=box?(UINT)box->left:0, right=box?(UINT)box->right:view.width;
     UINT top=box?(UINT)box->top:0, bottom=box?(UINT)box->bottom:view.height;
-    if (right>view.width || bottom>view.height || left>right || top>bottom ||
-        row_pitch<(right-left)*view.bpp ||
-        (UINT64)(bottom - top - 1) * row_pitch + (right - left) * view.bpp > SIZE_MAX)return E_INVALIDARG;
+    if (right > view.width || bottom > view.height || left > right || top > bottom)
+        return E_INVALIDARG;
+    if (view.bc3) {
+        if (left == right || top == bottom) return S_OK;
+        if (!osvgpu_bc3_axis_valid(left, right - left, view.width) ||
+            !osvgpu_bc3_axis_valid(top, bottom - top, view.height) ||
+            !osvgpu_bc3_upload_pitch_valid(right - left, bottom - top, row_pitch))
+            return E_INVALIDARG;
+        left /= OSVGPU_BC3_BLOCK_EXTENT;
+        top /= OSVGPU_BC3_BLOCK_EXTENT;
+        right = osvgpu_bc3_blocks(right);
+        bottom = osvgpu_bc3_blocks(bottom);
+    } else if (row_pitch < (right - left) * view.bpp ||
+        (UINT64)(bottom - top - 1) * row_pitch + (right - left) * view.bpp > SIZE_MAX)
+        return E_INVALIDARG;
     HRESULT status=osvgpu_submit_pending_render(device);
     if (FAILED(status))return status;
     D3DDDICB_LOCK lock={0};lock.hAllocation=resource->allocation;
@@ -106,7 +126,11 @@ static HRESULT osvgpu_update_mip_resource(osvgpu_umd_device *device,
     status=device->callbacks->pfnLockCb(device->runtime_device.handle,&lock);
     if (FAILED(status))return status;
     if (!lock.pData) status=E_FAIL;
-    else for (UINT y=top;y<bottom && SUCCEEDED(status);++y)
+    else if (view.bc3) {
+        if (osvgpu_upload_tiled_bc3(&view.layout, view.mip, lock.pData, data,
+                row_pitch, left, top, right - left, bottom - top))
+            status = E_INVALIDARG;
+    } else for (UINT y=top;y<bottom && SUCCEEDED(status);++y)
         for (UINT x=left;x<right;++x) {
             uint32_t offset;
             if (!osvgpu_copy_view_offset(&view, x, y, &offset)) {

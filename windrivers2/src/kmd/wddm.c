@@ -2976,7 +2976,8 @@ static NTSTATUS APIENTRY osvgpu_wddm_query_adapter_info(
         info->version = OSVGPU_UMD_ADAPTER_INFO_VERSION;
         info->size = sizeof(*info);
         info->device_id = OSVGPU_PCI_DEVICE_W11_04;
-        info->features = OSVGPU_UMD_FEATURE_COPY_PAGE |
+        info->features = OSVGPU_UMD_FEATURE_TILED_BC3 |
+                         OSVGPU_UMD_FEATURE_COPY_PAGE |
                          OSVGPU_UMD_FEATURE_GRAPHICS_CLEAR |
                          OSVGPU_UMD_FEATURE_TILED_ARRAY |
                          OSVGPU_UMD_FEATURE_ARRAY_SAMPLE |
@@ -5939,7 +5940,8 @@ static NTSTATUS APIENTRY osvgpu_wddm_open_allocation(
         }
         if ((!args->Flags.Create &&
              (allocation->desc.flags & (OSVGPU_UMD_RESOURCE_RGBA8_4X |
-                                         OSVGPU_UMD_RESOURCE_TILED_ARRAY))) ||
+                                         OSVGPU_UMD_RESOURCE_TILED_ARRAY |
+                                         OSVGPU_UMD_RESOURCE_TILED_BC3))) ||
             (args->Flags.Create &&
              (open_info->pPrivateDriverData == NULL ||
              open_info->PrivateDriverDataSize != (allocation->is_standard ?
@@ -6473,6 +6475,8 @@ static NTSTATUS osvgpu_wddm_render_textured_private(HANDLE context_handle, INOUT
             (allocation->desc.version != OSVGPU_UMD_RESOURCE_TILED_ARRAY_VERSION ||
              MmGetMdlByteCount(allocation->backing_mdl) != allocation->desc.allocation_bytes))
             return STATUS_INVALID_PARAMETER;
+        if (allocation->desc.flags & OSVGPU_UMD_RESOURCE_TILED_BC3)
+            return STATUS_NOT_SUPPORTED;
         if (allocation->desc.flags & OSVGPU_UMD_RESOURCE_LINEAR_BC3) {
             if (!OSVGPU_INTERNAL_BC3_SAMPLE)
                 return STATUS_NOT_SUPPORTED;

@@ -27,6 +27,8 @@ static HRESULT osvgpu_draw_textures(osvgpu_umd_device *device,
             osvgpu_umd_resource *r=v?v->resource:NULL;
             if(!v || v->device!=device || !r || !r->allocated || r->device!=device)
                 return DXGI_ERROR_UNSUPPORTED;
+            if (r->desc.flags & OSVGPU_UMD_RESOURCE_TILED_BC3)
+                return DXGI_ERROR_UNSUPPORTED;
             const BOOL bc3 = (r->desc.flags & OSVGPU_UMD_RESOURCE_LINEAR_BC3) != 0;
             if (bc3 ? stage != 1 || slot != 0 || !(p->sampler_mask & 1u) ||
                     !osvgpu_bc3_srv_supported(r, v->format, v->first_mip,
