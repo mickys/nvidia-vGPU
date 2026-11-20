@@ -9,6 +9,9 @@ param(
 
     [DateTimeOffset]$StartUtc,
 
+    # Include same-boot registration failure candidates and exact-instance removal.
+    [switch]$IncludeAdapterRegistration,
+
     # Use the OEM name from this operation or the recorded prior binding.
     [Parameter(Mandatory, ParameterSetName='Package')]
     [ValidatePattern('^oem[0-9]+\.inf\z')]
@@ -128,14 +131,35 @@ foreach ($action in 'qc', 'query') {
     if ($LASTEXITCODE -ne 0) { $failed = $true }
 }
 
-foreach ($channel in 'Microsoft-Windows-Kernel-PnP/Configuration', 'System') {
+$channels = @('Microsoft-Windows-Kernel-PnP/Configuration', 'System')
+if ($IncludeAdapterRegistration) {
+    $channels += 'Microsoft-Windows-Kernel-PnP/Device Management', 'Microsoft-Windows-DxgKrnl-Admin'
+    "AdapterRegistrationBootStartUtc=$($boot.ToString('o'))"
+    'DxgKrnlAdmin457And549=UnattributedCandidates'
+}
+
+foreach ($channel in $channels) {
     $provider = if ($channel -eq 'System') { "Provider[@Name='Microsoft-Windows-Kernel-PnP'] and " } else { '' }
+    $eventStart = $start
+    $dxgAdmin = $channel -eq 'Microsoft-Windows-DxgKrnl-Admin'
+    $pnpManagement = $channel -eq 'Microsoft-Windows-Kernel-PnP/Device Management'
+    if ($dxgAdmin) {
+        $provider = "Provider[@Name='Microsoft-Windows-DxgKrnl'] and (EventID=457 or EventID=549) and "
+        $eventStart = $boot
+    } elseif ($pnpManagement) {
+        $provider = "Provider[@Name='Microsoft-Windows-Kernel-PnP'] and EventID=1011 and "
+        $eventStart = $boot
+    }
     # Explicit UTC in XPath avoids Windows PowerShell reinterpreting UTC
     # FilterHashtable DateTime bounds as local time.
-    $xpath = "*[System[${provider}TimeCreated[@SystemTime >= '$($start.ToString('o'))' and @SystemTime <= '$($now.ToString('o'))']]]"
+    $xpath = "*[System[${provider}TimeCreated[@SystemTime >= '$($eventStart.ToString('o'))' and @SystemTime <= '$($now.ToString('o'))']]]"
     try {
         $metadata = Get-WinEvent -ListLog $channel
         "Channel=$channel Enabled=$($metadata.IsEnabled) RecordCount=$($metadata.RecordCount)"
+        if (($dxgAdmin -or $pnpManagement) -and $metadata.IsEnabled -eq $false) {
+            "Channel=$channel EvidenceError=ChannelDisabled"
+            $failed = $true
+        }
     } catch {
         "Channel=$channel MetadataError=$($_.FullyQualifiedErrorId) $($_.Exception.Message)"
         $failed = $true
@@ -154,8 +178,13 @@ foreach ($channel in 'Microsoft-Windows-Kernel-PnP/Configuration', 'System') {
                 if ($xml.DocumentElement.LocalName -ne 'Event') {
                     throw 'Expected an Event XML root'
                 }
-                $fields = $xml.SelectNodes("/*[local-name()='Event']/*[local-name()='EventData']/*[local-name()='Data'][not(*)] | /*[local-name()='Event']/*[local-name()='UserData']//*[not(*)]")
-                if ($fields | Where-Object { $_.InnerText -ieq $InstanceId }) {
+                $fields = @()
+                if ($pnpManagement) {
+                    $fields = $xml.SelectNodes("/*[local-name()='Event']/*[local-name()='EventData']/*[local-name()='Data'][@Name='DeviceInstanceId' and not(*)]")
+                } elseif (!$dxgAdmin) {
+                    $fields = $xml.SelectNodes("/*[local-name()='Event']/*[local-name()='EventData']/*[local-name()='Data'][not(*)] | /*[local-name()='Event']/*[local-name()='UserData']//*[not(*)]")
+                }
+                if ($dxgAdmin -or ($fields | Where-Object { $_.InnerText -ieq $InstanceId })) {
                     $matched++
                     $raw
                 }
@@ -176,7 +205,8 @@ foreach ($channel in 'Microsoft-Windows-Kernel-PnP/Configuration', 'System') {
         "Channel=$channel PartialRecords=$matched ScannedRecords=$scanned ParseErrors=$parseErrors"
         $failed = $true
     } else {
-        "Channel=$channel MatchingRecords=$matched ScannedRecords=$scanned"
+        $countLabel = if ($dxgAdmin) { 'CandidateRecords' } else { 'MatchingRecords' }
+        "Channel=$channel $countLabel=$matched ScannedRecords=$scanned"
     }
 }
 if (!$failed -and $PSCmdlet.ParameterSetName -eq 'Package') {

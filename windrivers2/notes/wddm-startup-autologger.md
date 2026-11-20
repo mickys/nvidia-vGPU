@@ -114,3 +114,124 @@ Join event 110 to 24/25 and 27 by adapter pointer within the trace, and
 match PnP 216/218 by the full PCI instance. Use the broad recipe when
 you need StartDevice 138/139. For failures, preserve same-boot DxgKrnl
 Admin 549 and Kernel-PnP Device Management 1011 from their durable channels.
+
+## Attributing a cold registration failure
+
+Use the same [read-only PnP collector](../tools/capture-wddm-pnp.ps1)
+with `-IncludeAdapterRegistration` and the full PCI instance. The extra
+queries begin at the current Windows boot even when `-StartUtc` includes
+pre-boot selection history. They preserve raw XML from
+`Microsoft-Windows-DxgKrnl-Admin` (457/549, all candidates) and
+`Microsoft-Windows-Kernel-PnP/Device Management` (1011, exact
+`DeviceInstanceId`). A disabled or unreadable channel makes that evidence
+incomplete. A zero count describes the returned records. Check channel
+retention and the independent boot anchor, such as System Kernel-General
+12 `StartTime`.
+
+On the retained 10.0.26100.9974 provider:
+
+| Event | What the payload can establish |
+| --- | --- |
+| DxgKrnl Admin 549 v1 | `GraphicsVendorId`, NTSTATUS and reason. Reason 3 is `StartAdapter_AddAdapterFailed`. Reasons 1 and 2 refer to the StartDevice DDI and InitAdapter stages. |
+| DxgKrnl Admin 457 v0 | `pDeviceObject`, `Message`, `BucketingString`, `DescriptionString` and `Status` if the provider emits it. The object can be compared to the device-object chain in a matching boot trace. This event has its own trigger and status. |
+| DxgKrnl 494 v0 | Generic diagnostic `EventDescription` and `EventData1`–`EventData5` with agent/type/partition fields. Older traces contain validation text here. The inspected descriptor has opcode 3 (DCStart). Require payload and same-attempt context that distinguish live validation from rundown. |
+| DxgKrnl 110 v1 and 24/25 v0 | 110 gives hardware IDs and report-time LUID. Join 24/25 by the boot-local adapter pointer for selected capability fields and device object. 24 and 25 describe different phases. |
+| Kernel-PnP 400/410/411 and 1011 | An exact instance can be tied to configuration, driver name/package and PnP status where the record supplies those fields. 1011 gives the instance and removed count. Its schema has no NTSTATUS. |
+
+Keep the boot cutoff, complete device inventory, ordered selection/binding
+history, exact instance, published INF and independently verified package
+hashes. Use loaded-image backing path and hash where available. On teardown,
+a selected SYS hash plus fresh miniport callbacks supports a weaker execution
+association than a loaded-image sample. A current binding alone cannot
+identify the package during an earlier attempt.
+
+Check candidate records against the same boot and package interval. Require
+an unambiguous device-object or adapter-pointer chain wherever the schema
+supplies those keys. For 549, corroborate with unique inventoried hardware,
+exact-instance PnP events and the same-attempt trace where available.
+Report that association as inferred. Multiple eligible adapters, retries
+or intervening binding changes without a distinguishing key leave the
+status unassigned. Vendor or time proximity alone cannot resolve ties.
+Treat NTSTATUS in 549, PnP problem status, and the StartDevice DDI status
+as separate observations.
+
+For a stopped ETL, retain its header plus the successful final
+`ControlTraceW` stop output when available, provider masks and levels,
+trace start/end, and the capture mode and limit. Require zero events lost,
+zero log buffers lost and zero real-time buffers lost (where applicable),
+successful decode, and coverage of the full attempt with eligible masks
+before claiming a complete ETW sequence. Unknown or nonzero loss, wrap,
+early stop, or excluded providers/events invalidate that claim. Positive
+records can still be quoted as observations with their loss caveat.
+Keep durable EVTX evidence independent of ETL coverage.
+
+For validation text in an independently authorized future capture, verify
+the installed build's descriptors using `Get-WinEvent -ListProvider`.
+On the retained build, 494 uses provider keyword `0x40000000` and 549
+uses Base `0x1` with Admin channel bit `0x0800000000000000`.
+Both existing recipes omit the 494 keyword. If needed, extend the existing
+focused session's DxgKrnl MatchAny mask to `0x0800000048000c41` at
+level 5 to include these bits. This is mask eligibility on the inspected
+build. Delivery of live validation text depends on the rejection path.
+This also adds DriverEvents `0x400` for 457.
+Keep the broad recipe for the StartDevice DDI and other broad milestones.
+The retained failed G04 ETL lost 108,359 events. The healthy focused ETL
+reported zero loss, but its mask did not cover 494 or 549. Neither trace
+establishes that an invalid-operand diagnostic would have fired.
+
+### When the event payload ends at status
+
+Start with offline inspection of the matching DxgKrnl image and symbols.
+A public symbol or disassembled reject branch can locate a prospective
+observation point. The image alone cannot recover runtime input. A dump
+or local kernel debug snapshot taken later can show surviving state.
+Neither can generally recover transient arguments after adapter teardown.
+Driver Verifier changes runtime behavior and has no documented guarantee
+of reporting the internal DxgKrnl operand. An ETW stack, where supported
+for the event and captured, may locate the reporting code. It does not
+save the earlier validator's arguments.
+
+The least invasive supported route identified for observing the transient
+operand is a narrowly scoped **remote WinDbg/KD kernel-debug session** on
+a separately authorized disposable replica, with a breakpoint before the
+specific rejecting branch or call and a return observation. This requires:
+
+1. A matched cold reproduction with the exact OS build, target instance,
+   signed package and topology, private boot state and a rollback path.
+   Pin the exact `dxgkrnl.sys`, kernel and miniport images and matching
+   symbols by PDB GUID/age. Preserve a normal, debugger-free control.
+2. A separate debugger host with Debugging Tools for Windows and symbols
+   pre-cached for an offline network. For KDNET the target must support
+   a debugger NIC and have an isolated host route, permitted UDP port
+   (Microsoft recommends 50000–50039) and the generated KDNET key. Check
+   target support using the matching `kdnet.exe` and `VerifiedNICList.xml`.
+   If the NIC is unsupported, use a supported serial connection such as
+   a VM COM endpoint and host named pipe, where available. The chosen
+   Windows loader entry needs kernel debugging enabled (`bcdedit /debug
+   {ID} on`) and matching transport settings. For KDNET the debugger connects with
+   `windbg -k net:port=<port>,key=<key>`. Attach before normal driver startup. Boot-loader debugging is a separate setting.
+   Administrative access and separate authorization for BCD and any
+   Secure Boot/BitLocker prerequisites are required. Stop if the lane's
+   policy forbids those prerequisites.
+3. A verified symbol or build-specific instruction address for the rejecting
+   branch, plus an unambiguous target device object/context within that
+   boot. Use a target-scoped breakpoint, preferably hardware execute if
+   available and suitable, and resume promptly. Record call stack, relevant
+   registers and bounded memory before reuse, the branch taken and returned
+   NTSTATUS. For capability validation capture the consumed buffer and
+   length. For an identity check capture the tested value and assignment
+   or publication state. An outer return breakpoint alone gives the
+   aggregate error already available in 549.
+
+Public symbols offer function names where published. They may omit private
+types, locals or inlined validator names. If the matched image and public
+symbols cannot resolve the check, request Microsoft diagnosis or matching
+private symbols. Report only operands decoded from the actual instruction
+and runtime state. Breakpoints can perturb boot timing, so compare the
+stage and status with the normal reproduction. Restore the disposable
+replica's debug configuration after any separately authorized work.
+
+[Microsoft KDNET setup](https://learn.microsoft.com/en-us/windows-hardware/drivers/debugger/setting-up-a-network-debugging-connection-automatically)
+· [Microsoft VM serial setup](https://learn.microsoft.com/en-us/windows-hardware/drivers/debugger/attaching-to-a-virtual-machine--kernel-mode-)
+· [Microsoft breakpoints](https://learn.microsoft.com/en-us/windows-hardware/drivers/debuggercmds/ba--break-on-access-)
+· [Microsoft public and private symbols](https://learn.microsoft.com/en-us/windows-hardware/drivers/debugger/public-and-private-symbols)

@@ -57,6 +57,15 @@ for other instances or events without the supplied instance. Metadata,
 query, and XML parse errors are labeled and cause exit 1. An unavailable
 `ProblemStatus` stays distinguishable from a raw status of zero.
 
+For a cold adapter-registration failure, add `-IncludeAdapterRegistration`.
+It saves exact-instance Kernel-PnP 1011 and unassigned DxgKrnl Admin
+457/549 XML from the current boot, regardless of `-StartUtc`.
+With independently verified base media, also pass `-Package wddm`,
+`-PublishedInf <oemN.inf>`, `-VerifiedPackageDirectory <path>`, and
+`-RequireBoundBase` to pin the selected INF, catalog and payload hashes.
+See [startup evidence and attribution](notes/wddm-startup-autologger.md#attributing-a-cold-registration-failure)
+for the limits of these records.
+
 Run the regression checks on Windows with
 `powershell.exe -NoProfile -NonInteractive -File .\windrivers2\tests\test_capture_wddm_pnp.ps1`.
 
