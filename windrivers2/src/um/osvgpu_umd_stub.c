@@ -355,6 +355,8 @@ static void APIENTRY osvgpu_copy_region(D3D10DDI_HDEVICE, D3D10DDI_HRESOURCE,
 static void APIENTRY osvgpu_resource_map(
     D3D10DDI_HDEVICE, D3D10DDI_HRESOURCE, UINT, D3D10_DDI_MAP, UINT,
     D3D10DDI_MAPPED_SUBRESOURCE *);
+static BOOL APIENTRY osvgpu_resource_is_staging_busy(
+    D3D10DDI_HDEVICE, D3D10DDI_HRESOURCE);
 static void APIENTRY osvgpu_resource_unmap(
     D3D10DDI_HDEVICE, D3D10DDI_HRESOURCE, UINT);
 static void APIENTRY osvgpu_check_format_support(
@@ -1625,6 +1627,7 @@ static HRESULT APIENTRY osvgpu_create_device(
     /* D3D10 dispatches staging maps through their dedicated callbacks. */
     funcs->pfnStagingResourceMap = osvgpu_resource_map;
     funcs->pfnStagingResourceUnmap = osvgpu_resource_unmap;
+    funcs->pfnResourceIsStagingBusy = osvgpu_resource_is_staging_busy;
     funcs->pfnCheckFormatSupport = osvgpu_check_format_support;
 #if OSVGPU_DDI_TRACE
     osvgpu_trace_ddi("Resource and format callbacks populated\r\n",
@@ -2670,6 +2673,60 @@ failed:
     if (FAILED(status) && device->core_callbacks != NULL &&
         device->core_callbacks->pfnSetErrorCb != NULL)
         device->core_callbacks->pfnSetErrorCb(device->runtime_core, status);
+}
+
+static BOOL APIENTRY osvgpu_resource_is_staging_busy(
+    D3D10DDI_HDEVICE device_handle, D3D10DDI_HRESOURCE resource_handle)
+{
+    osvgpu_umd_device *device = osvgpu_device_from_handle(device_handle);
+    const osvgpu_umd_resource *resource = osvgpu_resource_from_handle(resource_handle);
+    if (!device)
+        return TRUE;
+    if (!resource || resource->device != device || !resource->allocated ||
+        !resource->allocation || resource->usage != D3D10_DDI_USAGE_STAGING)
+        goto critical_error;
+
+    /* Check unsubmitted references locally. The runtime lock only sees
+     * submitted work, and this query must not flush the command buffer. */
+    if (device->render_pending) {
+        if (!device->allocation_list ||
+            device->pending_allocations > device->allocation_list_size)
+            goto critical_error;
+        for (UINT i = 0; i < device->pending_allocations; ++i)
+            if (device->allocation_list[i].hAllocation == resource->allocation)
+                return TRUE;
+    }
+
+    /* Supported staging resources have one subresource and one allocation.
+     * A mapped staging resource already belongs to the CPU. Its copy paths
+     * reject mapped resources, so leave the application's lock alone. */
+    if (resource->mapped)
+        return FALSE;
+
+    D3DDDICB_LOCK lock = {0};
+    lock.hAllocation = resource->allocation;
+    lock.Flags.LockEntire = TRUE;
+    lock.Flags.DonotWait = TRUE;
+    /* Use an exclusive, synchronized probe so GPU reads count as well as
+     * writes. No CPU access is performed through the temporary mapping. */
+    HRESULT status = device->callbacks->pfnLockCb(device->runtime_device.handle, &lock);
+    if (status == D3DDDIERR_WASSTILLDRAWING)
+        return TRUE;
+    if (FAILED(status))
+        goto critical_error;
+
+    D3DDDICB_UNLOCK unlock = {0};
+    unlock.NumAllocations = 1;
+    unlock.phAllocations = &lock.hAllocation;
+    status = device->callbacks->pfnUnlockCb(device->runtime_device.handle, &unlock);
+    if (SUCCEEDED(status) && lock.pData)
+        return FALSE;
+
+critical_error:
+    device->last_error = D3DDDIERR_DEVICEREMOVED;
+    if (device->core_callbacks && device->core_callbacks->pfnSetErrorCb)
+        device->core_callbacks->pfnSetErrorCb(device->runtime_core, device->last_error);
+    return TRUE;
 }
 
 static void APIENTRY osvgpu_resource_map(

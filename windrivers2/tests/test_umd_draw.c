@@ -8,7 +8,9 @@ static BOOLEAN WINAPI test_present_provider_enabled(REGHANDLE, UCHAR, ULONGLONG)
 static ULONG WINAPI test_present_event(REGHANDLE, UCHAR, ULONGLONG, PCWSTR);
 #define EventProviderEnabled test_present_provider_enabled
 #define EventWriteString test_present_event
+#ifndef OSVGPU_INTERNAL_GEOMETRY_DRAW
 #define OSVGPU_INTERNAL_GEOMETRY_DRAW 1
+#endif
 #include "../src/um/osvgpu_umd_stub.c"
 #undef EventWriteString
 #undef EventProviderEnabled
@@ -1620,15 +1622,20 @@ static void test_tutorial07_draw(void)
     puts("Tutorial07 indexed draw state and missing-t0 control passed");
 }
 
+#if OSVGPU_INTERNAL_GEOMETRY_DRAW
 #include "test_umd_geometry.inc"
+#endif
 
 int main(int argc, char **argv)
 {
+#if OSVGPU_INTERNAL_GEOMETRY_DRAW
     if ((argc == 5 || argc == 6) && !strcmp(argv[1], "--geometry")) {
         test_geometry_draw(argv[2], argv[3], argv[4], argc == 6 ? argv[5] : NULL);
         return 0;
     }
-    if (argc == 3 && (!strcmp(argv[1], "--rgba8-4x-on") ||
+#endif
+    const BOOL staging_busy_10_1 = argc == 3 && !strcmp(argv[1], "--staging-busy-10.1");
+    if (argc == 3 && (staging_busy_10_1 || !strcmp(argv[1], "--rgba8-4x-on") ||
             !strcmp(argv[1], "--rgba8-4x-off") ||
             !strcmp(argv[1], "--rgba8-4x-release") ||
             !strcmp(argv[1], "--rgba8-production") ||
@@ -1647,16 +1654,18 @@ int main(int argc, char **argv)
         DWORD length = GetModuleFileNameA(umd, loaded, sizeof(loaded));
         assert(length && length < sizeof(loaded));
         printf("LoadedUmdPath=%s\n", loaded);
-        FARPROC address = GetProcAddress(umd, (msaa_compiled || msaa_release) ? "OpenAdapter10_2" : "OpenAdapter10");
+        FARPROC address = GetProcAddress(umd,
+            (staging_busy_10_1 || msaa_compiled || msaa_release) ? "OpenAdapter10_2" : "OpenAdapter10");
         PFND3D10DDI_OPENADAPTER open_adapter;
         assert(address && sizeof(address) == sizeof(open_adapter));
         memcpy(&open_adapter, &address, sizeof(open_adapter));
-        test_internal_rgba8_4x(open_adapter, msaa_compiled || !strcmp(argv[1], "--rgba8-4x-on"));
+        test_internal_rgba8_4x(open_adapter, msaa_compiled || !strcmp(argv[1], "--rgba8-4x-on"),
+            staging_busy_10_1);
         assert(FreeLibrary(umd));
         return 0;
     }
     if (argc != 1) {
-        fprintf(stderr, "Usage: %s [--rgba8-4x-on|--rgba8-4x-off|--rgba8-4x-release|--rgba8-4x-compiled|--rgba8-production <absolute-umd-path>]\n       %s --geometry <VS.dxbc> <GS.dxbc> <PS.dxbc> [unsupported-GS.dxbc]\n", argv[0], argv[0]);
+        fprintf(stderr, "Usage: %s [--rgba8-4x-on|--rgba8-4x-off|--rgba8-4x-release|--rgba8-4x-compiled|--rgba8-production|--staging-busy-10.1 <absolute-umd-path>]\n       %s --geometry <VS.dxbc> <GS.dxbc> <PS.dxbc> [unsupported-GS.dxbc]\n", argv[0], argv[0]);
         return 2;
     }
 #if OSVGPU_EXPERIMENTAL_D3D10_1
@@ -1675,7 +1684,7 @@ int main(int argc, char **argv)
     test_mip_resource_creation();
     test_tiled_color_creation();
     test_rgba8_sample_contract();
-    test_internal_rgba8_4x(OpenAdapter10, OSVGPU_INTERNAL_RGBA8_4X);
+    test_internal_rgba8_4x(OpenAdapter10, OSVGPU_INTERNAL_RGBA8_4X, FALSE);
     test_depth_resource_admission();
     test_mip_copies();
     test_umd_blend();

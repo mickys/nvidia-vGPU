@@ -184,3 +184,131 @@ static void test_resource_copies(void)
     assert(copy_locks == 4 && copy_unlocks == 2);
     puts("Staging copy, Flush, busy Map, and nonblocking retry passed");
 }
+
+struct staging_busy_runtime {
+    HRESULT lock_status, unlock_status, core_error;
+    BOOL map_call, null_data, locked;
+    unsigned locks, unlocks, errors;
+    D3DKMT_HANDLE locked_handle;
+    BYTE bytes[16];
+};
+
+static HRESULT APIENTRY staging_busy_lock(HANDLE handle, D3DDDICB_LOCK *lock)
+{
+    struct staging_busy_runtime *runtime = handle;
+    D3DDDICB_LOCKFLAGS flags = {0};
+    flags.LockEntire = flags.DonotWait = TRUE;
+    flags.ReadOnly = runtime->map_call;
+    assert(lock->Flags.Value == flags.Value && lock->hAllocation == 101);
+    assert(!lock->pData && !runtime->locked);
+    ++runtime->locks;
+    if (FAILED(runtime->lock_status))
+        return runtime->lock_status;
+    lock->hAllocation = runtime->map_call ? 101 : 102;
+    lock->pData = runtime->null_data ? NULL : runtime->bytes;
+    runtime->locked_handle = lock->hAllocation;
+    runtime->locked = TRUE;
+    return S_OK;
+}
+
+static HRESULT APIENTRY staging_busy_unlock(HANDLE handle, const D3DDDICB_UNLOCK *unlock)
+{
+    struct staging_busy_runtime *runtime = handle;
+    assert(runtime->locked && unlock->NumAllocations == 1);
+    assert(unlock->phAllocations[0] == runtime->locked_handle);
+    ++runtime->unlocks;
+    if (SUCCEEDED(runtime->unlock_status))
+        runtime->locked = FALSE;
+    return runtime->unlock_status;
+}
+
+static HRESULT APIENTRY staging_busy_render(HANDLE handle, D3DDDICB_RENDER *render)
+{
+    (void)handle;
+    (void)render;
+    assert(!"Staging busy query submitted work");
+    return E_FAIL;
+}
+
+static void APIENTRY staging_busy_error(D3D10DDI_HRTCORELAYER core, HRESULT status)
+{
+    struct staging_busy_runtime *runtime = core.handle;
+    runtime->core_error = status;
+    ++runtime->errors;
+}
+
+static void test_staging_busy(const D3D10DDI_DEVICEFUNCS *funcs)
+{
+    const PFND3D10DDI_RESOURCEISSTAGINGBUSY busy = funcs->pfnResourceIsStagingBusy;
+    assert(busy);
+    struct staging_busy_runtime runtime = {0};
+    const D3DDDI_DEVICECALLBACKS callbacks = {
+        .pfnRenderCb = staging_busy_render,
+        .pfnLockCb = staging_busy_lock,
+        .pfnUnlockCb = staging_busy_unlock,
+    };
+    const D3D10DDI_CORELAYER_DEVICECALLBACKS core = {.pfnSetErrorCb = staging_busy_error};
+    D3DDDI_ALLOCATIONLIST references[] = {{.hAllocation = 200}, {.hAllocation = 101}};
+    BYTE command[4] = {0};
+    osvgpu_umd_device device = {
+        .magic = OSVGPU_UMD_DEVICE_HANDLE_MAGIC, .callbacks = &callbacks, .core_callbacks = &core,
+        .runtime_device = {&runtime}, .runtime_core = {&runtime},
+        .context_created = TRUE, .context = (HANDLE)1,
+        .command_buffer = command, .command_buffer_size = sizeof(command),
+        .allocation_list = references, .allocation_list_size = ARRAYSIZE(references),
+        .pending_command_bytes = sizeof(command), .pending_allocations = ARRAYSIZE(references),
+        .render_pending = TRUE,
+    };
+    osvgpu_umd_resource resource = {
+        .magic = OSVGPU_UMD_RESOURCE_HANDLE_MAGIC, .device = &device,
+        .allocation = 101, .allocated = TRUE, .usage = D3D10_DDI_USAGE_STAGING,
+        .map_flags = D3D10_DDI_CPU_ACCESS_WRITE,
+        .desc = {.pitch = 16, .allocation_bytes = sizeof(runtime.bytes)},
+    };
+    const D3D10DDI_HDEVICE h = {&device};
+    const D3D10DDI_HRESOURCE r = {&resource};
+
+    assert(busy(h, r) && !runtime.locks && !runtime.unlocks && !runtime.errors);
+    assert(device.render_pending && device.pending_allocations == ARRAYSIZE(references));
+    references[1].hAllocation = 201;
+    assert(!busy(h, r) && runtime.locks == 1 && runtime.unlocks == 1);
+    assert(device.render_pending && !resource.mapped && !runtime.locked);
+    assert(resource.allocation == 101 && !runtime.errors);
+    device.render_pending = FALSE;
+
+    runtime.lock_status = D3DDDIERR_WASSTILLDRAWING;
+    assert(busy(h, r) && runtime.locks == 2 && runtime.unlocks == 1);
+    assert(!runtime.locked && !runtime.errors && device.last_error == S_OK);
+
+    runtime.lock_status = S_OK;
+    runtime.map_call = TRUE;
+    resource.map_flags = D3D10_DDI_CPU_ACCESS_READ;
+    D3D10DDI_MAPPED_SUBRESOURCE mapping = {0};
+    funcs->pfnStagingResourceMap(h, r, 0, D3D10_DDI_MAP_READ,
+        D3D10_DDI_MAP_FLAG_DONOTWAIT, &mapping);
+    assert(mapping.pData == runtime.bytes && mapping.RowPitch == 16 && mapping.DepthPitch == 16);
+    assert(!busy(h, r) && runtime.locks == 3 && runtime.unlocks == 1);
+    assert(resource.mapped && runtime.locked && !runtime.errors);
+    funcs->pfnStagingResourceUnmap(h, r, 0);
+    assert(!resource.mapped && !runtime.locked && runtime.unlocks == 2);
+    runtime.map_call = FALSE;
+    assert(!busy(h, r) && runtime.locks == 4 && runtime.unlocks == 3);
+
+    runtime.lock_status = E_FAIL;
+    assert(busy(h, r) && runtime.locks == 5 && runtime.unlocks == 3);
+    assert(runtime.errors == 1 && runtime.core_error == D3DDDIERR_DEVICEREMOVED && !runtime.locked);
+    runtime.lock_status = S_OK;
+    runtime.null_data = TRUE;
+    assert(busy(h, r) && runtime.locks == 6 && runtime.unlocks == 4);
+    assert(runtime.errors == 2 && !runtime.locked && !resource.mapped);
+    runtime.null_data = FALSE;
+
+    resource.allocated = FALSE;
+    assert(busy(h, r) && runtime.errors == 3 && runtime.locks == 6);
+    resource.allocated = TRUE;
+    runtime.unlock_status = E_FAIL;
+    assert(busy(h, r) && runtime.locks == 7 && runtime.unlocks == 5);
+    assert(runtime.errors == 4 && device.last_error == D3DDDIERR_DEVICEREMOVED);
+    assert(!resource.mapped && runtime.locked && resource.allocation == 101);
+    puts("Staging busy DDI: queued, idle, in-flight, mapped, invalid and failure cases passed");
+}

@@ -656,7 +656,8 @@ static void check_msaa_attachments(D3D10DDI_DEVICEFUNCS *funcs,
     puts("RGBA8 4x attachment matrix: allocation, atomic bind rejection and resolve admission PASS");
 }
 
-static void test_internal_rgba8_4x(PFND3D10DDI_OPENADAPTER open_adapter, BOOL enabled)
+static void test_internal_rgba8_4x(PFND3D10DDI_OPENADAPTER open_adapter, BOOL enabled,
+    BOOL staging_busy_only)
 {
     D3DDDI_DEVICECALLBACKS callbacks = {
         .pfnAllocateCb = allocate_msaa, .pfnDeallocateCb = deallocate_msaa,
@@ -677,7 +678,8 @@ static void test_internal_rgba8_4x(PFND3D10DDI_OPENADAPTER open_adapter, BOOL en
         .hRTAdapter = {(HANDLE)1}, .Interface = D3D10_0_7_DDI_INTERFACE_VERSION,
         .pAdapterCallbacks = &adapter_callbacks, .pAdapterFuncs = &adapter_funcs,
     };
-    if (msaa_compiled || msaa_release) {
+    const BOOL use_10_1 = msaa_compiled || msaa_release || staging_busy_only;
+    if (use_10_1) {
         open.Interface = D3D10_1_7_DDI_INTERFACE_VERSION;
         open.pAdapterFuncs_2 = &adapter_funcs_2;
     }
@@ -690,7 +692,7 @@ static void test_internal_rgba8_4x(PFND3D10DDI_OPENADAPTER open_adapter, BOOL en
         assert(adapter_funcs_2.pfnGetSupportedVersions(open.hAdapter, &count, versions) == S_OK);
         assert(versions[0] == D3D10_1_7_DDI_SUPPORTED);
     }
-    if (msaa_compiled || msaa_release) {
+    if (use_10_1) {
         adapter_funcs.pfnCalcPrivateDeviceSize = adapter_funcs_2.pfnCalcPrivateDeviceSize;
         adapter_funcs.pfnCreateDevice = adapter_funcs_2.pfnCreateDevice;
         adapter_funcs.pfnCloseAdapter = adapter_funcs_2.pfnCloseAdapter;
@@ -703,14 +705,20 @@ static void test_internal_rgba8_4x(PFND3D10DDI_OPENADAPTER open_adapter, BOOL en
         .hRTDevice = {(HANDLE)2}, .Interface = open.Interface, .hDrvDevice = handle,
         .pKTCallbacks = &callbacks, .pDeviceFuncs = &funcs,
     };
-    if (msaa_compiled || msaa_release) create.p10_1DeviceFuncs = &funcs_10_1;
+    if (use_10_1) create.p10_1DeviceFuncs = &funcs_10_1;
     const SIZE_T device_size = adapter_funcs.pfnCalcPrivateDeviceSize(open.hAdapter, NULL);
     const SIZE_T common_size = offsetof(osvgpu_umd_device, last_error) + sizeof(device.last_error);
     assert(device_size >= common_size && device_size <= sizeof(device));
     assert(adapter_funcs.pfnCreateDevice(open.hAdapter, &create) == S_OK);
     /* This fixture invokes only callbacks with the same slot and signature
      * in both tables. The UMD uses the same common prefix in production. */
-    if (msaa_compiled || msaa_release) memcpy(&funcs, &funcs_10_1, sizeof(funcs));
+    if (use_10_1) memcpy(&funcs, &funcs_10_1, sizeof(funcs));
+    test_staging_busy(&funcs);
+    if (staging_busy_only) {
+        funcs.pfnDestroyDevice(handle);
+        assert(adapter_funcs.pfnCloseAdapter(open.hAdapter) == S_OK);
+        return;
+    }
     UINT quality = UINT_MAX;
     funcs.pfnCheckMultisampleQualityLevels(handle, DXGI_FORMAT_R8G8B8A8_UNORM, 4, &quality);
     assert(quality == (UINT)msaa_compiled);
