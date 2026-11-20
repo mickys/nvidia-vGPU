@@ -12,28 +12,34 @@ struct archive {
     size_t code_bytes;
 };
 
-static struct archive images[3];
+enum { REPLACEMENT_PIXEL = 3, FIRST_UPLOAD_HANDLE = 100 };
+static struct archive images[4];
 static struct {
     const BYTE *backing;
     D3DKMT_HANDLE handle;
-    BOOL resident;
-    UINT stage;
+    BOOL residency_reference;
+    UINT image_index;
     BOOL callback_owned;
-} uploads[8];
-static D3DKMT_HANDLE bound_uploads[ARRAYSIZE(images)];
+} uploads[9];
+static D3DKMT_HANDLE bound_uploads[REPLACEMENT_PIXEL];
 
-static UINT stage, allocates, evicts, deallocates, frees, errors, waits;
+static UINT creating_image, allocates, make_residents, evicts, deallocates, frees, errors, waits;
+static UINT residency_failures, queues_destroyed;
+static const void *teardown_backings[2];
 static HRESULT last_error;
-static BOOL fail_wait, fail_allocate, fail_compile;
+static BOOL fail_wait, fail_allocate, fail_compile, fail_residency;
 static void *uncertain_backing;
 static const void *last_deallocated_backing;
 static const struct osvgpu_compiled_program *last_freed_program;
 static osvgpu_compiler_compile_fn real_compile;
 static osvgpu_compiler_free_fn real_free;
 
-static void check_private(const osvgpu_umd_shader *shader)
+static void check_released(const void *backing);
+
+static void check_private(const osvgpu_umd_shader *shader, UINT image_index)
 {
-    const struct archive *image = &images[shader->stage];
+    const struct archive *image = &images[image_index];
+    assert(shader->stage == image->tokens[0] >> 16);
     assert(shader->dwords == image->dwords);
     assert(!memcmp(shader->code, image->tokens, image->dwords * sizeof(UINT)));
     assert(shader->signatures.NumInputSignatureEntries == image->input_count);
@@ -53,13 +59,30 @@ static int compile_image(const struct osvgpu_compile_request *request,
     if (fail_compile) return OSVGPU_COMPILE_NOMEM;
     int result = real_compile(request, program, error, bytes);
     if (result) fprintf(stderr, "Compiler stage %u: %s (%d)\n", request->stage, error, result);
+    if (!result && creating_image == REPLACEMENT_PIXEL && !images[REPLACEMENT_PIXEL].code_bytes) {
+        struct archive *image = &images[REPLACEMENT_PIXEL];
+        const struct archive *original = &images[OSVGPU_SHADER_PIXEL];
+        assert(program->code_bytes && program->code_bytes <= sizeof(image->code));
+        image->code_bytes = program->code_bytes;
+        memcpy(image->code, program->code, program->code_bytes);
+        memcpy(image->sph, program->sph, sizeof(image->sph));
+        assert(image->code_bytes != original->code_bytes ||
+               memcmp(image->code, original->code, image->code_bytes));
+    }
     return result;
 }
 
 static void free_image(struct osvgpu_compiled_program *program)
 {
     const struct archive *image = &images[program->stage];
-    assert(program->code && program->code_bytes == image->code_bytes);
+    const struct archive *replacement = &images[REPLACEMENT_PIXEL];
+    assert(program->code);
+    if (program->stage == OSVGPU_SHADER_PIXEL && replacement->code_bytes &&
+        program->code_bytes == replacement->code_bytes &&
+        !memcmp(program->code, replacement->code, program->code_bytes))
+        image = replacement;
+    assert(program->code_bytes == image->code_bytes);
+    assert(!memcmp(program->sph, image->sph, sizeof(image->sph)));
     assert(!memcmp(program->code, image->code, image->code_bytes));
     last_freed_program = program;
     real_free(program);
@@ -73,14 +96,14 @@ static HRESULT APIENTRY allocate_image(HANDLE device, D3DDDICB_ALLOCATE *args)
     D3DDDI_ALLOCATIONINFO2 *info = args->pAllocationInfo2;
     const osvgpu_umd_resource_desc *desc = info->pPrivateDriverData;
     const BYTE *backing = info->pSystemMem;
-    const struct archive *image = &images[stage];
+    const struct archive *image = &images[creating_image];
     BOOL callback_owned = FALSE;
 #if OSVGPU_INTERNAL_GEOMETRY_DRAW
     if (!backing) {
         const struct osvgpu_qualify_program_upload *upload = info->pPrivateDriverData;
         assert(info->PrivateDriverDataSize == offsetof(struct osvgpu_qualify_program_upload, image) +
             sizeof(image->sph) + image->code_bytes);
-        assert(upload->magic == OSVGPU_QUALIFY_PROGRAM_MAGIC && upload->stage == stage);
+        assert(upload->magic == OSVGPU_QUALIFY_PROGRAM_MAGIC && upload->stage == image->tokens[0] >> 16);
         assert(upload->gprs == 24 && upload->image_bytes == sizeof(image->sph) + image->code_bytes);
         assert(!fail_allocate);
         void *copy = VirtualAlloc(NULL, sizeof(upload->image), MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
@@ -110,19 +133,26 @@ static HRESULT APIENTRY allocate_image(HANDLE device, D3DDDICB_ALLOCATE *args)
     UINT slot = allocates - 1;
     assert(slot < ARRAYSIZE(uploads) && !uploads[slot].handle);
     uploads[slot].backing = backing;
-    uploads[slot].stage = stage;
+    uploads[slot].image_index = creating_image;
     uploads[slot].callback_owned = callback_owned;
-    uploads[slot].handle = info->hAllocation = 100 + slot;
+    uploads[slot].handle = info->hAllocation = FIRST_UPLOAD_HANDLE + slot;
     return S_OK;
 }
 
 static HRESULT APIENTRY resident_image(HANDLE device, D3DDDI_MAKERESIDENT *args)
 {
     assert(device && args->NumAllocations == 1 && args->hPagingQueue == 2);
-    UINT slot = *args->AllocationList - 100;
+    UINT slot = *args->AllocationList - FIRST_UPLOAD_HANDLE;
     assert(slot < ARRAYSIZE(uploads) && uploads[slot].handle == *args->AllocationList);
-    assert(!uploads[slot].resident);
-    uploads[slot].resident = TRUE;
+    assert(!uploads[slot].residency_reference);
+    ++make_residents;
+    if (fail_residency) {
+        assert(uploads[slot].image_index == REPLACEMENT_PIXEL);
+        ++residency_failures;
+        return D3DDDIERR_OUTOFVIDEOMEMORY;
+    }
+    /* Pending residency also requires an eviction, even if the wait fails. */
+    uploads[slot].residency_reference = TRUE;
     if (!fail_wait) return S_OK;
     args->PagingFenceValue = 5;
     return E_PENDING;
@@ -139,9 +169,10 @@ static HRESULT APIENTRY wait_image(HANDLE device, const D3DDDICB_WAITFORSYNCHRON
 static HRESULT APIENTRY evict_image(HANDLE device, D3DDDICB_EVICT *args)
 {
     assert(device && args->NumAllocations == 1);
-    UINT slot = *args->AllocationList - 100;
-    assert(slot < ARRAYSIZE(uploads) && uploads[slot].handle && uploads[slot].resident);
-    uploads[slot].resident = FALSE;
+    UINT slot = *args->AllocationList - FIRST_UPLOAD_HANDLE;
+    assert(slot < ARRAYSIZE(uploads) && uploads[slot].handle == *args->AllocationList);
+    assert(uploads[slot].residency_reference);
+    uploads[slot].residency_reference = FALSE;
     ++evicts;
     return S_OK;
 }
@@ -149,9 +180,10 @@ static HRESULT APIENTRY evict_image(HANDLE device, D3DDDICB_EVICT *args)
 static HRESULT APIENTRY deallocate_image(HANDLE device, const D3DDDICB_DEALLOCATE *args)
 {
     assert(device && !args->hResource && args->NumAllocations == 1);
-    UINT slot = *args->HandleList - 100;
-    assert(slot < ARRAYSIZE(uploads) && uploads[slot].handle && !uploads[slot].resident);
-    const struct archive *image = &images[uploads[slot].stage];
+    UINT slot = *args->HandleList - FIRST_UPLOAD_HANDLE;
+    assert(slot < ARRAYSIZE(uploads) && uploads[slot].handle == *args->HandleList);
+    assert(!uploads[slot].residency_reference);
+    const struct archive *image = &images[uploads[slot].image_index];
     assert(!memcmp(uploads[slot].backing, image->sph, sizeof(image->sph)));
     assert(!memcmp(uploads[slot].backing + sizeof(image->sph), image->code, image->code_bytes));
     last_deallocated_backing = uploads[slot].backing;
@@ -210,12 +242,12 @@ static void load_archive(struct archive *image, char **paths)
 }
 
 static D3D10DDI_HSHADER create_image(D3D10DDI_DEVICEFUNCS *funcs, D3D10DDI_HDEVICE device,
-    UINT shader_stage, HRESULT expected)
+    UINT image_index, HRESULT expected)
 {
-    stage = shader_stage;
+    creating_image = image_index;
     struct archive *caller = malloc(sizeof(*caller));
     assert(caller);
-    *caller = images[stage];
+    *caller = images[image_index];
     D3D10DDIARG_STAGE_IO_SIGNATURES io = {
         .pInputSignature = caller->inputs, .NumInputSignatureEntries = caller->input_count,
         .pOutputSignature = caller->outputs, .NumOutputSignatureEntries = caller->output_count,
@@ -228,7 +260,7 @@ static D3D10DDI_HSHADER create_image(D3D10DDI_DEVICEFUNCS *funcs, D3D10DDI_HDEVI
         funcs->pfnCreatePixelShader, funcs->pfnCreateVertexShader, funcs->pfnCreateGeometryShader,
     };
     UINT old_errors = errors;
-    create[stage](device, caller->tokens, shader, (D3D10DDI_HRTSHADER){0}, &io);
+    create[caller->tokens[0] >> 16](device, caller->tokens, shader, (D3D10DDI_HRTSHADER){0}, &io);
     SecureZeroMemory(caller, sizeof(*caller));
     free(caller);
     if (FAILED(expected)) {
@@ -238,7 +270,7 @@ static D3D10DDI_HSHADER create_image(D3D10DDI_DEVICEFUNCS *funcs, D3D10DDI_HDEVI
         return (D3D10DDI_HSHADER){0};
     }
     assert(errors == old_errors);
-    check_private(shader.pDrvPrivate);
+    check_private(shader.pDrvPrivate, image_index);
     return shader;
 }
 
@@ -278,7 +310,13 @@ static HRESULT APIENTRY create_queue(HANDLE device, D3DDDICB_CREATEPAGINGQUEUE *
 static HRESULT APIENTRY destroy_queue(HANDLE device, const D3DDDI_DESTROYPAGINGQUEUE *args)
 {
     assert(device && args->hPagingQueue == 2);
-    assert(deallocates + 1 == allocates && frees == allocates && evicts == deallocates);
+    assert(deallocates == make_residents && deallocates + 1 == allocates && frees == allocates);
+    assert(evicts + residency_failures == deallocates);
+    for (UINT i = 0; i < ARRAYSIZE(uploads); ++i)
+        assert(!uploads[i].handle && !uploads[i].residency_reference && !uploads[i].backing);
+    for (UINT i = 0; i < ARRAYSIZE(teardown_backings); ++i)
+        if (teardown_backings[i]) check_released(teardown_backings[i]);
+    ++queues_destroyed;
     return S_OK;
 }
 
@@ -303,7 +341,9 @@ static HRESULT APIENTRY render(HANDLE device, D3DDDICB_RENDER *args)
     assert(refs[command->vs].hAllocation == bound_uploads[OSVGPU_SHADER_VERTEX]);
     assert(refs[command->ps].hAllocation == bound_uploads[OSVGPU_SHADER_PIXEL]);
     assert(command->vs_bytes == images[OSVGPU_SHADER_VERTEX].code_bytes);
-    assert(command->ps_bytes == images[OSVGPU_SHADER_PIXEL].code_bytes);
+    UINT ps_slot = bound_uploads[OSVGPU_SHADER_PIXEL] - FIRST_UPLOAD_HANDLE;
+    assert(ps_slot < ARRAYSIZE(uploads) && uploads[ps_slot].residency_reference);
+    assert(command->ps_bytes == images[uploads[ps_slot].image_index].code_bytes);
     ++renders;
     return S_OK;
 }
@@ -325,14 +365,15 @@ static void check_released(const void *backing)
 static void check_live_image(const osvgpu_umd_shader *shader)
 {
     D3DKMT_HANDLE allocation = shader->program_resource.allocation;
-    UINT slot = allocation - 100;
+    UINT slot = allocation - FIRST_UPLOAD_HANDLE;
     assert(slot < ARRAYSIZE(uploads) && uploads[slot].handle == allocation);
-    assert(uploads[slot].resident && uploads[slot].stage == shader->stage);
-    const struct archive *image = &images[shader->stage];
+    assert(uploads[slot].residency_reference);
+    UINT image_index = uploads[slot].image_index;
+    const struct archive *image = &images[image_index];
     const BYTE *backing = uploads[slot].backing;
     assert(!memcmp(backing, image->sph, sizeof(image->sph)));
     assert(!memcmp(backing + sizeof(image->sph), image->code, image->code_bytes));
-    check_private(shader);
+    check_private(shader, image_index);
 }
 
 static BOOL contains_shader(const osvgpu_umd_device *device, const osvgpu_umd_shader *shader)
@@ -348,9 +389,10 @@ static D3D10DDI_HSHADER replace_bound_shader(D3D10DDI_DEVICEFUNCS *funcs,
     osvgpu_umd_device *device = handle.pDrvPrivate;
     osvgpu_umd_shader *original = old.pDrvPrivate;
     D3DKMT_HANDLE original_allocation = original->program_resource.allocation;
-    const void *original_backing = uploads[original_allocation - 100].backing;
+    const void *original_backing = uploads[original_allocation - FIRST_UPLOAD_HANDLE].backing;
     UINT old_frees = frees, old_evicts = evicts, old_deallocates = deallocates;
     UINT old_errors = errors, old_renders = renders, old_allocates = allocates;
+    UINT old_make_residents = make_residents;
     assert(device->shaders[shader_stage] == original);
 
     D3D10DDI_HSHADER replacement = create_image(funcs, handle, shader_stage, S_OK);
@@ -358,8 +400,9 @@ static D3D10DDI_HSHADER replace_bound_shader(D3D10DDI_DEVICEFUNCS *funcs,
     D3DKMT_HANDLE next_allocation = next->program_resource.allocation;
     assert(next != original && next->program.code != original->program.code);
     assert(next_allocation != original_allocation && allocates == old_allocates + 1);
+    assert(make_residents == old_make_residents + 1);
     check_live_image(next);
-    const void *next_backing = uploads[next_allocation - 100].backing;
+    const void *next_backing = uploads[next_allocation - FIRST_UPLOAD_HANDLE].backing;
     assert(next_backing != original_backing);
     assert(device->shaders[shader_stage] == original);
     funcs->pfnDraw(handle, 3, 0);
@@ -389,22 +432,85 @@ static D3D10DDI_HSHADER replace_bound_shader(D3D10DDI_DEVICEFUNCS *funcs,
     check_live_image(next);
     funcs->pfnDraw(handle, 3, 0);
     assert(renders == old_renders + 3 && errors == old_errors);
+    assert(make_residents == old_make_residents + 1);
     return replacement;
 }
 
 static const void *shader_backing(D3D10DDI_HSHADER handle)
 {
     const osvgpu_umd_shader *shader = handle.pDrvPrivate;
-    return uploads[shader->program_resource.allocation - 100].backing;
+    return uploads[shader->program_resource.allocation - FIRST_UPLOAD_HANDLE].backing;
+}
+
+static void retry_pixel_shader(D3D10DDI_DEVICEFUNCS *funcs, D3D10DDI_HDEVICE handle,
+    D3D10DDI_HSHADER vs, D3D10DDI_HSHADER ps)
+{
+    osvgpu_umd_device *device = handle.pDrvPrivate;
+    const osvgpu_umd_shader *previous = device->shader_list;
+    UINT old_allocates = allocates, old_make_residents = make_residents;
+    UINT old_errors = errors, old_renders = renders, old_waits = waits;
+    UINT old_frees = frees, old_deallocates = deallocates, old_evicts = evicts;
+
+    fail_residency = TRUE;
+    create_image(funcs, handle, REPLACEMENT_PIXEL, E_OUTOFMEMORY);
+    fail_residency = FALSE;
+    assert(errors == old_errors + 1 && device->shader_list == previous);
+    assert(device->shaders[OSVGPU_SHADER_VERTEX] == vs.pDrvPrivate);
+    assert(device->shaders[OSVGPU_SHADER_PIXEL] == ps.pDrvPrivate);
+    assert(allocates == old_allocates + 1 && make_residents == old_make_residents + 1);
+    assert(residency_failures == 1 && waits == old_waits && evicts == old_evicts);
+    assert(deallocates == old_deallocates + 1 && frees == old_frees + 1);
+    assert(!uploads[old_allocates].handle && !uploads[old_allocates].backing);
+    check_released(last_deallocated_backing);
+    check_live_image(vs.pDrvPrivate);
+    check_live_image(ps.pDrvPrivate);
+    funcs->pfnDraw(handle, 3, 0);
+    assert(renders == old_renders + 1 && errors == old_errors + 1);
+    assert(make_residents == old_make_residents + 1);
+
+    D3D10DDI_HSHADER replacement = create_image(funcs, handle, REPLACEMENT_PIXEL, S_OK);
+    const osvgpu_umd_shader *next = replacement.pDrvPrivate;
+    D3DKMT_HANDLE original_allocation = bound_uploads[OSVGPU_SHADER_PIXEL];
+    D3DKMT_HANDLE next_allocation = next->program_resource.allocation;
+    assert(next_allocation != original_allocation);
+    assert(next_allocation != FIRST_UPLOAD_HANDLE + old_allocates);
+    assert(device->shaders[OSVGPU_SHADER_PIXEL] == ps.pDrvPrivate);
+    assert(allocates == old_allocates + 2 && make_residents == old_make_residents + 2);
+    check_live_image(next);
+    funcs->pfnPsSetShader(handle, replacement);
+    bound_uploads[OSVGPU_SHADER_PIXEL] = next_allocation;
+    assert(device->shaders[OSVGPU_SHADER_PIXEL] == next);
+    funcs->pfnDraw(handle, 3, 0);
+    assert(renders == old_renders + 2 && errors == old_errors + 1);
+
+    const void *backing = shader_backing(replacement);
+    funcs->pfnDestroyShader(handle, replacement);
+    assert(!next->magic && !device->shaders[OSVGPU_SHADER_PIXEL] && device->shader_list == previous);
+    assert(evicts == old_evicts + 1 && deallocates == old_deallocates + 2 && frees == old_frees + 2);
+    assert(make_residents == old_make_residents + 2 && waits == old_waits);
+    assert(last_deallocated_backing == backing && last_freed_program == &next->program);
+    check_released(backing);
+    free(replacement.pDrvPrivate);
+    funcs->pfnPsSetShader(handle, ps);
+    bound_uploads[OSVGPU_SHADER_PIXEL] = original_allocation;
+    puts("PASS: replacement PS residency OOM, original draw, retry and cleanup");
 }
 
 int main(int argc, char **argv)
 {
     assert(argc == 10); /* pixel, vertex, geometry, each DXBC / SPH / code */
-    for (UINT i = 0; i < ARRAYSIZE(images); ++i) {
+    for (UINT i = 0; i < REPLACEMENT_PIXEL; ++i) {
         load_archive(&images[i], argv + 1 + 3 * i);
         assert(images[i].tokens[0] >> 16 == i);
     }
+    /* Change the archived constant-color PS green immediate, preserving stage I/O. */
+    images[REPLACEMENT_PIXEL] = images[OSVGPU_SHADER_PIXEL];
+    struct archive *replacement = &images[REPLACEMENT_PIXEL];
+    assert(replacement->dwords == 14 && replacement->tokens[5] == 0x08000036 &&
+           replacement->tokens[8] == 0x00004002 && replacement->tokens[10] == 0x3e800000);
+    replacement->tokens[10] = 0x3f000000;
+    replacement->code_bytes = 0;
+
     const D3DDDI_DEVICECALLBACKS callbacks = {
         .pfnAllocateCb = allocate_image, .pfnDeallocateCb = deallocate_image,
         .pfnMakeResidentCb = resident_image, .pfnEvictCb = evict_image,
@@ -432,11 +538,11 @@ int main(int argc, char **argv)
 
     fail_compile = TRUE;
     create_image(&funcs, handle, OSVGPU_SHADER_VERTEX, E_OUTOFMEMORY);
-    assert(!device.shader_list && !allocates && !frees);
+    assert(!device.shader_list && !allocates && !make_residents && !frees);
     fail_compile = FALSE;
     fail_allocate = TRUE;
     create_image(&funcs, handle, OSVGPU_SHADER_VERTEX, E_OUTOFMEMORY);
-    assert(!device.shader_list && allocates == 1 && frees == 1 && !deallocates && !evicts);
+    assert(!device.shader_list && allocates == 1 && frees == 1 && !make_residents && !deallocates && !evicts);
     /* The offline callback published no allocation. Reclaim its retained
      * VAD here after confirming the UMD preserved uncertain backing. */
     assert(uncertain_backing && !memcmp(uncertain_backing, images[OSVGPU_SHADER_VERTEX].sph, 128));
@@ -452,17 +558,6 @@ int main(int argc, char **argv)
     funcs.pfnPsSetShader(handle, ps);
     bound_uploads[OSVGPU_SHADER_VERTEX] = ((osvgpu_umd_shader *)vs.pDrvPrivate)->program_resource.allocation;
     bound_uploads[OSVGPU_SHADER_PIXEL] = ((osvgpu_umd_shader *)ps.pDrvPrivate)->program_resource.allocation;
-    osvgpu_umd_shader *previous = device.shader_list;
-    fail_wait = TRUE;
-    create_image(&funcs, handle, OSVGPU_SHADER_GEOMETRY, D3DDDIERR_DEVICEREMOVED);
-    assert(device.shader_list == previous && !device.shaders[OSVGPU_SHADER_GEOMETRY]);
-    assert(device.shaders[OSVGPU_SHADER_VERTEX] == vs.pDrvPrivate);
-    assert(device.shaders[OSVGPU_SHADER_PIXEL] == ps.pDrvPrivate);
-    assert(waits == 1 && evicts == 1 && deallocates == 1 && frees == 2);
-    check_released(last_deallocated_backing);
-    fail_wait = FALSE;
-    D3D10DDI_HSHADER gs = create_image(&funcs, handle, OSVGPU_SHADER_GEOMETRY, S_OK);
-
     osvgpu_umd_resource target = {.device = &device, .allocated = TRUE, .resident = TRUE,
         .allocation = 200, .desc = {.width = 32, .height = 32, .pitch = 128, .format = DXGI_FORMAT_R8G8B8A8_UNORM}};
     osvgpu_umd_rtv view = {.resource = &target, .format = DXGI_FORMAT_R8G8B8A8_UNORM};
@@ -480,43 +575,41 @@ int main(int argc, char **argv)
     device.viewports[0] = (D3D10_DDI_VIEWPORT){0, 0, 32, 32, 0, 1};
 
     funcs.pfnDraw(handle, 3, 0);
-    assert(renders == 1 && errors == 3);
-#if OSVGPU_INTERNAL_GEOMETRY_DRAW
-    device.qualify_geometry_draw = FALSE;
-#endif
+    assert(renders == 1 && errors == 2 && make_residents == 2);
+    retry_pixel_shader(&funcs, handle, vs, ps);
+
+    D3D10DDI_HSHADER gs = create_image(&funcs, handle, OSVGPU_SHADER_GEOMETRY, S_OK);
     funcs.pfnGsSetShader(handle, gs);
     assert(device.shaders[OSVGPU_SHADER_GEOMETRY] == gs.pDrvPrivate);
-    funcs.pfnDraw(handle, 3, 0);
-    assert(renders == 1 && errors == 4 && last_error == D3DDDIERR_DEVICEREMOVED);
     funcs.pfnGsSetShader(handle, (D3D10DDI_HSHADER){0});
-    assert(!device.shaders[OSVGPU_SHADER_GEOMETRY] && frees == 2 && deallocates == 1);
-    check_private(gs.pDrvPrivate);
+    assert(!device.shaders[OSVGPU_SHADER_GEOMETRY] && frees == 3 && deallocates == 2);
+    check_live_image(gs.pDrvPrivate);
     funcs.pfnDraw(handle, 3, 0);
-    assert(renders == 2 && errors == 4);
+    assert(renders == 4 && errors == 3);
 #if OSVGPU_INTERNAL_GEOMETRY_DRAW
-    device.qualify_geometry_draw = TRUE;
     funcs.pfnGsSetShader(handle, gs);
     bound_uploads[OSVGPU_SHADER_GEOMETRY] = ((osvgpu_umd_shader *)gs.pDrvPrivate)->program_resource.allocation;
     gs = replace_bound_shader(&funcs, handle, OSVGPU_SHADER_GEOMETRY, gs);
     device.qualify_geometry_draw = FALSE;
-    funcs.pfnDraw(handle, 3, 0);
-    assert(renders == 5 && errors == 5 && last_error == D3DDDIERR_DEVICEREMOVED);
 #else
     vs = replace_bound_shader(&funcs, handle, OSVGPU_SHADER_VERTEX, vs);
     ps = replace_bound_shader(&funcs, handle, OSVGPU_SHADER_PIXEL, ps);
     funcs.pfnGsSetShader(handle, gs);
 #endif
+    UINT old_renders = renders;
+    funcs.pfnDraw(handle, 3, 0);
+    assert(renders == old_renders && errors == 4 && last_error == D3DDDIERR_DEVICEREMOVED);
 
     const void *gs_backing = shader_backing(gs);
-    const void *vs_backing = shader_backing(vs);
-    const void *ps_backing = shader_backing(ps);
+    teardown_backings[0] = shader_backing(vs);
+    teardown_backings[1] = shader_backing(ps);
     funcs.pfnDestroyShader(handle, gs);
     funcs.pfnDestroyShader(handle, gs);
     assert(!device.shaders[OSVGPU_SHADER_GEOMETRY] && !((osvgpu_umd_shader *)gs.pDrvPrivate)->magic);
     assert(device.shaders[OSVGPU_SHADER_VERTEX] == vs.pDrvPrivate);
     assert(device.shaders[OSVGPU_SHADER_PIXEL] == ps.pDrvPrivate);
-    check_private(vs.pDrvPrivate);
-    check_private(ps.pDrvPrivate);
+    check_live_image(vs.pDrvPrivate);
+    check_live_image(ps.pDrvPrivate);
     check_released(gs_backing);
     free(gs.pDrvPrivate);
 
@@ -525,13 +618,13 @@ int main(int argc, char **argv)
     assert(!device.shader_list && !device.compiler_module);
     for (UINT i = 0; i < ARRAYSIZE(device.shaders); ++i) assert(!device.shaders[i]);
     for (UINT i = 0; i < ARRAYSIZE(uploads); ++i)
-        assert(!uploads[i].handle && !uploads[i].resident && !uploads[i].backing);
+        assert(!uploads[i].handle && !uploads[i].residency_reference && !uploads[i].backing);
     assert(!((osvgpu_umd_shader *)vs.pDrvPrivate)->magic && !((osvgpu_umd_shader *)ps.pDrvPrivate)->magic);
     const UINT replacements = OSVGPU_INTERNAL_GEOMETRY_DRAW ? 1 : 2;
-    assert(allocates == 5 + replacements && evicts == 4 + replacements);
-    assert(deallocates == evicts && frees == allocates);
-    check_released(vs_backing);
-    check_released(ps_backing);
+    assert(queues_destroyed == 1 && allocates == 6 + replacements && evicts == 4 + replacements);
+    assert(make_residents == allocates - 1 && deallocates == make_residents && frees == allocates);
+    memset(teardown_backings, 0, sizeof(teardown_backings));
+    memset(bound_uploads, 0, sizeof(bound_uploads));
     free(vs.pDrvPrivate);
     free(ps.pDrvPrivate);
 #if OSVGPU_INTERNAL_GEOMETRY_DRAW
@@ -539,5 +632,25 @@ int main(int argc, char **argv)
 #else
     puts("PASS: public VS/PS replacement, draw references, GS rejection and cleanup");
 #endif
+    /* A failed wait is terminal. Exercise it on a fresh device. */
+    assert(osvgpu_create_device((D3D10DDI_HADAPTER){&adapter}, &args) == S_OK);
+    assert(osvgpu_load_compiler(&device) == S_OK);
+    real_compile = device.compile_native;
+    real_free = device.free_native;
+    device.compile_native = compile_image;
+    device.free_native = free_image;
+#if OSVGPU_INTERNAL_GEOMETRY_DRAW
+    device.qualify_geometry_draw = TRUE;
+#endif
+    fail_wait = TRUE;
+    create_image(&funcs, handle, OSVGPU_SHADER_GEOMETRY, D3DDDIERR_DEVICEREMOVED);
+    assert(errors == 5 && !device.shader_list && !device.shaders[OSVGPU_SHADER_GEOMETRY]);
+    assert(waits == 1 && allocates == 7 + replacements && evicts == 5 + replacements);
+    assert(make_residents == 6 + replacements && deallocates == make_residents && frees == allocates);
+    teardown_backings[0] = last_deallocated_backing;
+    check_released(teardown_backings[0]);
+    funcs.pfnDestroyDevice(handle);
+    assert(queues_destroyed == 2);
+    puts("PASS: pending residency wait failure, eviction and teardown");
     return 0;
 }
