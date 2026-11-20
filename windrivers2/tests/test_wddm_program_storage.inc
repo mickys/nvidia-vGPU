@@ -113,16 +113,44 @@ static enum result program_deallocate(struct program_device *device,
     return INVALID_UPLOAD;
 }
 
+struct program_input {
+    const void *sph, *code;
+    uint32_t code_bytes, gprs;
+};
+
+#include "triangle_inputs.h"
+
+static struct program_input get_fixture_input(uint32_t stage, uint32_t sph[32], uint32_t code[4])
+{
+#ifdef VERIFIED_TRIANGLE
+    (void)sph;
+    (void)code;
+    return triangle[stage];
+#else
+    sph[0] = 0x10000001u | (stage << 10);
+    sph[1] = stage;
+    code[0] = stage + 1;
+    code[1] = 2;
+    code[2] = 3;
+    code[3] = 4;
+    return (struct program_input){sph, code, 4 * sizeof(*code), 16};
+#endif
+}
+
 static size_t pack_program(struct program_packet *packet, uint32_t stage)
 {
-    const uint32_t sph[32] = {0x10000001u | (stage << 10), stage};
-    const uint32_t code[4] = {stage + 1, 2, 3, 4};
+    uint32_t fixture_sph[32] = {0}, fixture_code[4];
+    const struct program_input input = get_fixture_input(stage, fixture_sph, fixture_code);
+    uint32_t sph[32];
+    memcpy(sph, input.sph, sizeof(sph));
     size_t used;
-    assert(!osvgpu_shader_image_pack(sph, code, sizeof(code), packet->image,
+    assert(!osvgpu_shader_image_pack(sph, input.code, input.code_bytes, packet->image,
                                     sizeof(packet->image), &used));
+    assert(used == sizeof(sph) + input.code_bytes);
     packet->header = (struct program_header){
-        PROGRAM_TAG, PROGRAM_VERSION, sizeof(packet->header), stage, 16, (uint32_t)used, 0
+        PROGRAM_TAG, PROGRAM_VERSION, sizeof(packet->header), stage, input.gprs, (uint32_t)used, 0
     };
+    memset(packet->image + used, 0xa5, sizeof(packet->image) - used);
     return sizeof(packet->header) + used;
 }
 
@@ -148,12 +176,15 @@ static uint32_t upload_stage(struct program_device *device, uint32_t stage,
 
 static void check_image(const struct program_device *device, uint32_t stage)
 {
-    struct program_packet expected;
-    pack_program(&expected, stage);
+    uint32_t fixture_sph[32] = {0}, fixture_code[4];
+    const struct program_input input = get_fixture_input(stage, fixture_sph, fixture_code);
     const struct program_allocation *allocation = &device->stages[stage];
     assert(allocation->handle && allocation->image &&
            (uintptr_t)allocation->image % PAGE_SIZE == 0);
-    assert(!memcmp(allocation->image, expected.image, PAGE_SIZE));
+    assert(!memcmp(allocation->image, input.sph, OSVGPU_SHADER_HEADER_BYTES));
+    assert(!memcmp(allocation->image + OSVGPU_SHADER_HEADER_BYTES, input.code, input.code_bytes));
+    for (size_t i = OSVGPU_SHADER_HEADER_BYTES + input.code_bytes; i < PAGE_SIZE; ++i)
+        assert(allocation->image[i] == 0);
 }
 
 static enum result release_stage(struct program_device *device, uint32_t *handle)
@@ -246,7 +277,10 @@ static void test_program_lifetime(void)
     }};
     assert(public_geometry_gate(&bound) == -1);
     assert(public_geometry_gate(&(struct draw_device){0}) == 0);
+    assert(!upload_stage(&device, stages[0], INVALID_UPLOAD));
     uint32_t foreign = upload_stage(&other, stages[0], SUCCESS);
+    assert(foreign != handles[0]);
+    assert(other.stages[stages[0]].image != device.stages[stages[0]].image);
     for (unsigned i = 0; i < STAGE_COUNT; ++i) {
         check_image(&device, stages[i]);
         for (unsigned j = 0; j < i; ++j)
@@ -268,6 +302,10 @@ static void test_program_lifetime(void)
     assert(device.acquired == 4 && device.freed == 4 &&
            device.published == 4 && device.retired == 4);
     assert(other.acquired == 1 && other.freed == 1 && other.retired == 1);
+    for (unsigned stage = 0; stage < STAGE_COUNT; ++stage) {
+        assert(!device.stages[stage].image && !device.stages[stage].handle);
+        assert(!other.stages[stage].image && !other.stages[stage].handle);
+    }
 }
 
 static void test_partial_program_set(void)
@@ -299,6 +337,10 @@ static void test_partial_program_set(void)
     assert(!device.pending_release[OSVGPU_SHADER_GEOMETRY]);
     assert(release_stage(&device, &gs) == INVALID_UPLOAD);
     assert(device.acquired == 3 && device.freed == 3 && device.retired == 2);
+    for (unsigned stage = 0; stage < STAGE_COUNT; ++stage) {
+        assert(!device.pending_release[stage]);
+        assert(!device.stages[stage].image && !device.stages[stage].handle);
+    }
 }
 
 int main(void)
