@@ -22,8 +22,10 @@ for name in ("device", "context", "resource", "allocation", "dma_private"):
     )[0])
 print(re.search(r"^typedef .* osvgpu_wddm_primary_desc;$", source, re.M)[0])
 for name in (
-    "get_standard_allocation_driver_data", "create_allocation",
-    "open_allocation", "copy_surface", "present_rect_valid", "present",
+    "get_standard_allocation_driver_data", "release_allocation_backing",
+    "create_allocation",
+    "destroy_allocation", "open_allocation",
+    "close_allocation", "copy_surface", "present_rect_valid", "present",
     "patch_dma_buffer", "set_vidpn_source_address", "system_display_write",
 ):
     print(re.search(

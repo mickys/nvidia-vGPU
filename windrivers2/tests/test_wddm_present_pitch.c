@@ -27,11 +27,15 @@ static NTSTATUS osvgpu_wddm_allocate_gpu_backing(osvgpu_wddm_adapter *,
     osvgpu_wddm_allocation *);
 static NTSTATUS osvgpu_wddm_free_gpu_backing(osvgpu_wddm_adapter *,
     osvgpu_wddm_allocation *);
-static void osvgpu_wddm_release_allocation_backing(osvgpu_wddm_allocation *);
+static void osvgpu_wddm_release_pfn_tables(osvgpu_wddm_allocation *);
 
 static volatile LONG osvgpu_wddm_standard_allocation_call_count;
 static volatile LONG osvgpu_wddm_create_allocation_call_count;
 static volatile LONG osvgpu_wddm_open_allocation_call_count;
+static volatile LONG osvgpu_wddm_destroy_allocation_call_count;
+static LONG osvgpu_wddm_mpo3_calls, osvgpu_wddm_mpo3_disables;
+static unsigned acquired, released, unlocked, mdl_frees, allocation_frees, resource_frees;
+static osvgpu_wddm_allocation *retiring;
 static volatile LONG osvgpu_wddm_allocation_callback_sequence;
 static volatile LONG osvgpu_wddm_present_call_count;
 static volatile LONG osvgpu_wddm_source_address_count;
@@ -93,7 +97,7 @@ static PMDL allocate_external(PVOID address, ULONG bytes)
     return new_mdl(address, bytes);
 }
 
-static ULONGLONG pool[16][128];
+static ULONGLONG pool[20][128];
 static unsigned pool_count;
 
 static PVOID allocate_pool(SIZE_T bytes)
@@ -119,9 +123,15 @@ static PVOID allocate_pool(SIZE_T bytes)
 #define MmIsAddressValid(address) ((address) != NULL)
 #define MmUnmapLockedPages(...) CHECK(FALSE)
 #define MmFreePagesFromMdl(...) CHECK(FALSE)
-#define MmUnlockPages(...) CHECK(FALSE)
-#define IoFreeMdl(...) CHECK(FALSE)
-#define ExFreePoolWithTag(...) CHECK(FALSE)
+#define MmUnlockPages(mdl) do { CHECK((mdl)->MappedSystemVa == external_storage); ++unlocked; } while (0)
+#define IoFreeMdl(mdl) do { CHECK((mdl)->MappedSystemVa == external_storage); ++mdl_frees; } while (0)
+#undef ExFreePool
+#define ExFreePool(...) CHECK(FALSE)
+#define ExFreePoolWithTag(pointer, tag) do { \
+    CHECK(pointer); \
+    if ((tag) == OSVGPU_WDDM_ALLOCATION_TAG) ++allocation_frees; \
+    else { CHECK((tag) == OSVGPU_WDDM_RESOURCE_TAG); ++resource_frees; } \
+} while (0)
 
 #include "present_callbacks.inc"
 
@@ -136,13 +146,14 @@ static NTSTATUS osvgpu_wddm_allocate_gpu_backing(osvgpu_wddm_adapter *adapter,
 static NTSTATUS osvgpu_wddm_free_gpu_backing(osvgpu_wddm_adapter *adapter,
     osvgpu_wddm_allocation *allocation)
 {
-    CHECK(FALSE);
-    return STATUS_UNSUCCESSFUL;
+    CHECK(adapter && allocation == retiring && allocation->gpu_virtual_address);
+    allocation->gpu_virtual_address = 0;
+    return STATUS_SUCCESS;
 }
 
-static void osvgpu_wddm_release_allocation_backing(osvgpu_wddm_allocation *allocation)
+static void osvgpu_wddm_release_pfn_tables(osvgpu_wddm_allocation *allocation)
 {
-    CHECK(FALSE);
+    CHECK(allocation == retiring && !allocation->gpu_virtual_address);
 }
 
 static osvgpu_wddm_allocation *opening;
@@ -150,14 +161,18 @@ static osvgpu_wddm_allocation *opening;
 static PVOID APIENTRY acquire_data(const DXGKARGCB_GETHANDLEDATA *args,
     DXGKARG_RELEASE_HANDLE *release)
 {
-    CHECK(args->Type == DXGK_HANDLE_ALLOCATION && args->hObject == published);
+    CHECK(args->Type == DXGK_HANDLE_ALLOCATION);
+    if (args->hObject != published)
+        return NULL;
+    ++acquired;
     *release = opening;
     return opening;
 }
 
 static VOID APIENTRY release_data(DXGKARGCB_RELEASEHANDLEDATA args)
 {
-    CHECK(args.ReleaseHandle && args.Type == DXGK_HANDLE_ALLOCATION);
+    CHECK(args.ReleaseHandle == opening && args.Type == DXGK_HANDLE_ALLOCATION);
+    ++released;
 }
 
 static osvgpu_wddm_allocation *create_and_open(osvgpu_wddm_device *device,
@@ -424,6 +439,82 @@ static void check_shared_primary(osvgpu_wddm_context *context, ULONG width)
     printf("Shared primary width=%lu: producer, open, Present and system-display bounds pass\n", width);
 }
 
+static void check_shared_lifetime(int producer_first)
+{
+    ULONG message[8] = {0}, send[4] = {0};
+    osvgpu_wddm_adapter adapter = {.message_page = message, .send_page = send};
+    InitializeListHead(&adapter.allocations);
+    adapter.dxgk.DxgkCbAcquireHandleData = acquire_data;
+    adapter.dxgk.DxgkCbReleaseHandleData = release_data;
+    osvgpu_wddm_device devices[2] = {
+        {.magic = OSVGPU_WDDM_DEVICE_MAGIC, .adapter = &adapter},
+        {.magic = OSVGPU_WDDM_DEVICE_MAGIC, .adapter = &adapter},
+    };
+    osvgpu_umd_resource_desc desc = {
+        .magic = OSVGPU_UMD_RESOURCE_MAGIC, .version = OSVGPU_UMD_RESOURCE_VERSION,
+        .size = sizeof(desc), .width = 32, .height = 16, .pitch = 128,
+        .format = OSVGPU_ESCAPE_FORMAT_B8G8R8A8_UNORM, .allocation_bytes = PAGE_SIZE,
+        .user_address = (ULONG_PTR)external_storage,
+    };
+    DXGK_ALLOCATIONINFO info = {.pPrivateDriverData = &desc, .PrivateDriverDataSize = sizeof(desc)};
+    DXGKARG_CREATEALLOCATION create = {.NumAllocations = 1, .pAllocationInfo = &info};
+    create.Flags.Resource = 1;
+    const unsigned old_pins = external_calls;
+    CHECK(osvgpu_wddm_create_allocation(&adapter, &create) == STATUS_SUCCESS);
+    osvgpu_wddm_allocation *shared = info.hAllocation;
+    CHECK(shared->resource == create.hResource && shared->backing_mdl);
+    CHECK(!shared->owns_backing_pages && shared->backing_system_address == external_storage);
+    CHECK(external_calls == old_pins + 1);
+    const unsigned start_acquired = acquired, start_released = released;
+    const unsigned start_unlocked = unlocked, start_mdl_frees = mdl_frees;
+    const unsigned start_allocation_frees = allocation_frees, start_resource_frees = resource_frees;
+    opening = shared;
+    DXGK_OPENALLOCATIONINFO aliases[2] = {
+        {.hAllocation = published, .pPrivateDriverData = &desc, .PrivateDriverDataSize = sizeof(desc)},
+        {.hAllocation = published},
+    };
+    DXGKARG_OPENALLOCATION open = {.NumAllocations = 1, .pOpenAllocation = &aliases[0]};
+    open.Flags.Create = 1;
+    CHECK(osvgpu_wddm_open_allocation(&devices[0], &open) == STATUS_SUCCESS);
+    open.pOpenAllocation = &aliases[1];
+    CHECK(osvgpu_wddm_open_allocation(&devices[1], &open) == STATUS_INVALID_PARAMETER);
+    CHECK(!aliases[1].hDeviceSpecificAllocation);
+    open.Flags.Create = 0;
+    aliases[1].hAllocation = 0;
+    CHECK(osvgpu_wddm_open_allocation(&devices[1], &open) == STATUS_INVALID_HANDLE);
+    CHECK(!aliases[1].hDeviceSpecificAllocation);
+    aliases[1].hAllocation = published;
+    CHECK(osvgpu_wddm_open_allocation(&devices[1], &open) == STATUS_SUCCESS);
+    CHECK(acquired == start_acquired + 3 && released == start_released + 3);
+    CHECK(aliases[0].hDeviceSpecificAllocation == shared && aliases[1].hDeviceSpecificAllocation == shared);
+    const unsigned first = producer_first ? 0 : 1, survivor = 1 - first;
+    DXGKARG_CLOSEALLOCATION close = {.NumAllocations = 1,
+        .pOpenHandleList = &aliases[first].hDeviceSpecificAllocation};
+    const ULONGLONG address = shared->gpu_virtual_address;
+    external_storage[0] = 0x51;
+    CHECK(osvgpu_wddm_close_allocation(&devices[first], &close) == STATUS_SUCCESS);
+    close.pOpenHandleList = &aliases[survivor].hDeviceSpecificAllocation;
+    osvgpu_wddm_allocation *remaining = aliases[survivor].hDeviceSpecificAllocation;
+    CHECK(remaining->backing_mdl && remaining->gpu_virtual_address == address);
+    CHECK(remaining->resource->magic == OSVGPU_WDDM_RESOURCE_MAGIC);
+    CHECK(*(UCHAR *)remaining->backing_system_address == 0x51);
+    *(UCHAR *)remaining->backing_system_address = 0x75;
+    CHECK(external_storage[0] == 0x75);
+    CHECK(osvgpu_wddm_close_allocation(&devices[survivor], &close) == STATUS_SUCCESS);
+    CHECK(external_calls == old_pins + 1 && unlocked == start_unlocked && mdl_frees == start_mdl_frees);
+    CHECK(allocation_frees == start_allocation_frees && resource_frees == start_resource_frees);
+    DXGKARG_DESTROYALLOCATION destroy = {.NumAllocations = 1, .pAllocationList = &info.hAllocation,
+        .hResource = create.hResource};
+    destroy.Flags.DestroyResource = 1;
+    retiring = shared;
+    CHECK(osvgpu_wddm_destroy_allocation(&adapter, &destroy) == STATUS_SUCCESS);
+    CHECK(IsListEmpty(&adapter.allocations) && !shared->magic && !shared->backing_mdl);
+    CHECK(unlocked == start_unlocked + 1 && mdl_frees == start_mdl_frees + 1);
+    CHECK(allocation_frees == start_allocation_frees + 1 && resource_frees == start_resource_frees + 1);
+    printf("KMD shared lifetime %s first: failed opens, surviving access and final pin release pass\n",
+        producer_first ? "producer" : "consumer");
+}
+
 void mainCRTStartup(void)
 {
     ULONG message[8] = {0}, send[4] = {0};
@@ -504,5 +595,7 @@ void mainCRTStartup(void)
     check_shared_primary(&context, 184);
     check_shared_primary(&context, 192);
     check_system_display_offset();
+    check_shared_lifetime(1);
+    check_shared_lifetime(0);
     ExitProcess(0);
 }

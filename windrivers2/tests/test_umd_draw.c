@@ -1140,6 +1140,163 @@ static void test_open_color_resource(void)
     assert(device.last_error == S_OK);
 }
 
+struct shared_lifetime {
+    BYTE backing[4096];
+    unsigned live, pins, unpins;
+};
+
+struct shared_binding {
+    struct shared_lifetime *shared;
+    unsigned slot;
+    unsigned deallocations, locks, unlocks;
+    BYTE readback[4096];
+};
+
+static HRESULT APIENTRY allocate_shared_lifetime(HANDLE handle, D3DDDICB_ALLOCATE *args)
+{
+    struct shared_binding *binding = handle;
+    struct shared_lifetime *shared = binding->shared;
+    assert(binding->slot == 0 && !shared->live && args->NumAllocations == 1);
+    assert(args->hResource == binding);
+    D3DDDI_ALLOCATIONINFO2 *info = args->pAllocationInfo2;
+    osvgpu_umd_resource_desc *desc = info->pPrivateDriverData;
+    assert(info->pSystemMem && desc->allocation_bytes == sizeof(shared->backing));
+    assert(desc->user_address == (UINT_PTR)info->pSystemMem);
+    /* Model the pinned mapping independently of the creator's process VA. */
+    memcpy(shared->backing, info->pSystemMem, sizeof(shared->backing));
+    shared->live = 1;
+    ++shared->pins;
+    info->hAllocation = 41;
+    args->hKMResource = 51;
+    desc->gpu_virtual_address = 0x20000;
+    return S_OK;
+}
+
+static HRESULT APIENTRY deallocate_shared_lifetime(HANDLE handle, const D3DDDICB_DEALLOCATE *args)
+{
+    struct shared_binding *binding = handle;
+    struct shared_lifetime *shared = binding->shared;
+    const unsigned bit = 1u << binding->slot;
+    assert(args->hResource == binding && !args->NumAllocations);
+    assert(shared->live & bit);
+    ++binding->deallocations;
+    shared->live &= ~bit;
+    if (!shared->live) ++shared->unpins;
+    return S_OK;
+}
+
+static HRESULT APIENTRY lock_shared_lifetime(HANDLE handle, D3DDDICB_LOCK *lock)
+{
+    struct shared_binding *binding = handle;
+    assert(binding->shared->live & (1u << binding->slot));
+    assert(lock->Flags.LockEntire);
+    if (lock->Flags.ReadOnly) {
+        assert(lock->hAllocation == 41 + binding->slot);
+        lock->pData = binding->shared->backing;
+    } else {
+        assert(lock->Flags.WriteOnly && lock->hAllocation == 60);
+        lock->pData = binding->readback;
+    }
+    ++binding->locks;
+    return S_OK;
+}
+
+static HRESULT APIENTRY unlock_shared_lifetime(HANDLE handle, const D3DDDICB_UNLOCK *unlock)
+{
+    struct shared_binding *binding = handle;
+    for (UINT i = 0; i < unlock->NumAllocations; ++i) {
+        D3DKMT_HANDLE allocation = unlock->phAllocations[i];
+        assert(allocation == 41 + binding->slot || allocation == 60);
+        ++binding->unlocks;
+    }
+    return S_OK;
+}
+
+static void test_shared_lifetime(BOOL producer_first)
+{
+    struct shared_lifetime shared = {0};
+    struct shared_binding bindings[2] = {{.shared = &shared}, {.shared = &shared, .slot = 1}};
+    static const D3DDDI_DEVICECALLBACKS callbacks = {
+        .pfnAllocateCb = allocate_shared_lifetime, .pfnDeallocateCb = deallocate_shared_lifetime,
+        .pfnLockCb = lock_shared_lifetime, .pfnUnlockCb = unlock_shared_lifetime,
+    };
+    osvgpu_umd_device devices[2] = {
+        {.magic = OSVGPU_UMD_DEVICE_HANDLE_MAGIC, .callbacks = &callbacks, .runtime_device.handle = &bindings[0]},
+        {.magic = OSVGPU_UMD_DEVICE_HANDLE_MAGIC, .callbacks = &callbacks, .runtime_device.handle = &bindings[1]},
+    };
+    D3D10DDI_HDEVICE handles[2] = {{&devices[0]}, {&devices[1]}};
+    osvgpu_umd_resource resources[2];
+    D3D10DDI_HRESOURCE objects[2] = {{&resources[0]}, {&resources[1]}};
+    D3D10DDI_HRTRESOURCE runtime[2] = {{&bindings[0]}, {&bindings[1]}};
+    UINT pixels[4] = {0xabab1234, 0xfedc5678, 0x06abcdef, 0x91827364};
+    const D3D10_DDIARG_SUBRESOURCE_UP initial = {.pSysMem = pixels, .SysMemPitch = 8};
+    const D3D10DDI_MIPINFO mip = {.TexelWidth = 2, .PhysicalWidth = 2,
+        .TexelHeight = 2, .PhysicalHeight = 2, .TexelDepth = 1, .PhysicalDepth = 1};
+    const D3D10DDIARG_CREATERESOURCE create = {
+        .pMipInfoList = &mip, .pInitialDataUP = &initial, .ResourceDimension = D3D10DDIRESOURCE_TEXTURE2D,
+        .Usage = D3D10_DDI_USAGE_DEFAULT, .BindFlags = D3D10_DDI_BIND_RENDER_TARGET,
+        .MiscFlags = D3D10_DDI_RESOURCE_MISC_SHARED, .Format = DXGI_FORMAT_B8G8R8A8_UNORM,
+        .SampleDesc.Count = 1, .MipLevels = 1, .ArraySize = 1,
+    };
+    osvgpu_create_resource(handles[0], &create, objects[0], runtime[0]);
+    assert(resources[0].pixels && resources[0].allocated && shared.pins == 1);
+    void *creator_va = resources[0].pixels;
+    osvgpu_umd_resource_desc desc = resources[0].desc;
+    D3DDDI_OPENALLOCATIONINFO info = {.hAllocation = 42, .pPrivateDriverData = &desc,
+        .PrivateDriverDataSize = sizeof(desc)};
+    const D3D10DDIARG_OPENRESOURCE open = {.NumAllocations = 1, .pOpenAllocationInfo = &info,
+        .hKMResource = {52}};
+    for (unsigned invalid = 0; invalid < 2; ++invalid) {
+        desc = resources[0].desc;
+        if (invalid == 0) desc.version++;
+        else desc.pitch = 1;
+        memset(&resources[1], 0xa5, sizeof(resources[1]));
+        shared.live |= 2; /* Runtime tentatively opens the consumer alias. */
+        osvgpu_open_resource(handles[1], &open, objects[1], runtime[1]);
+        assert(devices[1].last_error == D3DDDIERR_DEVICEREMOVED);
+        assert(!resources[1].magic && !resources[1].allocated && !resources[1].pixels);
+        osvgpu_destroy_resource(handles[1], objects[1]);
+        assert(shared.live == 3 && shared.pins == 1 && !shared.unpins);
+        shared.live &= ~2u; /* Runtime unwinds the rejected open. */
+        assert(!bindings[0].deallocations && !bindings[1].deallocations);
+    }
+    devices[1].last_error = S_OK;
+    desc = resources[0].desc;
+    shared.live |= 2;
+    osvgpu_open_resource(handles[1], &open, objects[1], runtime[1]);
+    assert(resources[1].allocated && resources[1].allocation == 42);
+    assert(!resources[1].pixels && !resources[1].desc.user_address);
+    osvgpu_umd_rtv views[2] = {{.resource = &resources[0]}, {.resource = &resources[1]}};
+    for (unsigned i = 0; i < 2; ++i) devices[i].render_targets[0] = devices[i].rtv_list = &views[i];
+
+    const unsigned first = producer_first ? 0 : 1, survivor = 1 - first;
+    osvgpu_destroy_resource(handles[survivor], objects[first]);
+    assert(shared.live == 3 && !bindings[first].deallocations);
+    osvgpu_destroy_resource(handles[first], objects[first]);
+    assert(!resources[first].magic && !views[first].resource && !devices[first].render_targets[0]);
+    assert(views[survivor].resource == &resources[survivor] && devices[survivor].render_targets[0] == &views[survivor]);
+    assert(shared.live == (1u << survivor) && shared.pins == 1 && !shared.unpins);
+    MEMORY_BASIC_INFORMATION memory;
+    assert(VirtualQuery(creator_va, &memory, sizeof(memory)));
+    assert(memory.State == (producer_first ? MEM_FREE : MEM_COMMIT));
+    osvgpu_umd_resource destination = resources[survivor];
+    destination.allocation = 60;
+    destination.usage = D3D10_DDI_USAGE_STAGING;
+    destination.pixels = NULL;
+    assert(osvgpu_copy_region_now(&devices[survivor], &destination, 0, 0, 0, 0,
+        &resources[survivor], 0, NULL) == S_OK);
+    assert(bindings[survivor].locks == 2 && bindings[survivor].unlocks == 2);
+    assert(!memcmp(bindings[survivor].readback, pixels, 8));
+    assert(!memcmp(bindings[survivor].readback + destination.desc.pitch, pixels + 2, 8));
+    osvgpu_destroy_resource(handles[survivor], objects[survivor]);
+    assert(!views[survivor].resource && !devices[survivor].render_targets[0]);
+    assert(!shared.live && shared.pins == 1 && shared.unpins == 1);
+    assert(bindings[0].deallocations == 1 && bindings[1].deallocations == 1);
+    assert(VirtualQuery(creator_va, &memory, sizeof(memory)) && memory.State == MEM_FREE);
+    printf("UMD shared lifetime %s first: failed imports, device cleanup and surviving pixel copy pass\n",
+        producer_first ? "producer" : "consumer");
+}
+
 enum { PRESENT_WIDTH = 316, PRESENT_HEIGHT = 339, PRESENT_TIGHT = 1264,
        PRESENT_ALIGNED = 1280 };
 
@@ -1680,6 +1837,8 @@ int main(int argc, char **argv)
     assert(osvgpu_viewport_pixel_edge(80.0,64)==64);
     test_tutorial07_draw();
     test_open_color_resource();
+    test_shared_lifetime(TRUE);
+    test_shared_lifetime(FALSE);
     test_dxgi_blt_shared();
     test_present_pitch();
     test_present_correlation();
