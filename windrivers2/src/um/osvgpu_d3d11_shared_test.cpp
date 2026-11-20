@@ -72,9 +72,10 @@ static bool verify_pixels(const char *role, ID3D11Device *device, ID3D11DeviceCo
     return matches == total && rejected_matches == 0;
 }
 
-static bool finish_with_event(ID3D11DeviceContext *context, ID3D11Query *query)
+static bool finish_with_event(ID3D11DeviceContext *context, ID3D11Query *query,
+    const char *role = "Producer")
 {
-    printf("Producer End(event)\n");
+    printf("%s End(event)\n", role);
     context->End(query);
     context->Flush();
     const ULONGLONG deadline = GetTickCount64() + 5000;
@@ -86,7 +87,7 @@ static bool finish_with_event(ID3D11DeviceContext *context, ID3D11Query *query)
             return check("GetData(event)", status) && complete;
         Sleep(1);
     } while (GetTickCount64() < deadline);
-    fprintf(stderr, "Producer event query timed out\n");
+    fprintf(stderr, "%s event query timed out\n", role);
     return false;
 }
 
@@ -179,11 +180,12 @@ static bool open_shared(ID3D11Device *device, HANDLE shared, const D3D11_TEXTURE
     return true;
 }
 
-static void clear(ID3D11DeviceContext *context, ID3D11RenderTargetView *target, Bgra color)
+static void clear(ID3D11DeviceContext *context, ID3D11RenderTargetView *target, Bgra color,
+    const char *role = "Producer")
 {
     const FLOAT rgba[] = {color.red / 255.f, color.green / 255.f,
         color.blue / 255.f, color.alpha / 255.f};
-    printf("Producer ClearRenderTargetView\n");
+    printf("%s ClearRenderTargetView\n", role);
     context->ClearRenderTargetView(target, rgba);
 }
 
@@ -442,6 +444,253 @@ static bool run_producer(AdapterMode mode)
     return pass;
 }
 
+// Only the coordinator owns the process deadlines. It never calls D3D.
+enum class ExitProbe : uint64_t { graceful, rundown, sequence };
+
+struct ExitExport {
+    uint64_t luid;
+    uintptr_t legacy_handle;
+};
+
+struct ExportView {
+    ExitExport *data;
+    explicit ExportView(HANDLE mapping) : data(static_cast<ExitExport *>(
+        MapViewOfFile(mapping, FILE_MAP_WRITE, 0, 0, sizeof(ExitExport)))) {}
+    ~ExportView() { if (data) UnmapViewOfFile(data); }
+};
+
+static bool run_exit_producer(AdapterMode mode, ExitProbe probe, HANDLE mapping,
+    HANDLE ready, HANDLE imported)
+{
+    printf("Role=exit-producer PID=%lu\n", GetCurrentProcessId());
+    ExportView view(mapping);
+    if (!win_check("Map producer export", view.data != nullptr)) return false;
+    ComPtr<IDXGIAdapter> adapter;
+    ComPtr<ID3D11Device> device;
+    ComPtr<ID3D11DeviceContext> context;
+    ComPtr<ID3D11Texture2D> source;
+    ComPtr<ID3D11RenderTargetView> target;
+    ComPtr<ID3D11Query> query;
+    if (probe != ExitProbe::sequence) {
+        HANDLE shared = nullptr;
+        const D3D11_QUERY_DESC query_desc = {D3D11_QUERY_EVENT, 0};
+        if (!select_adapter(mode, adapter) || !get_luid(adapter.Get(), view.data->luid) ||
+            !create_device(adapter.Get(), "producer", device, context) ||
+            !create_shared(device.Get(), shared_desc(), source, target, shared))
+            return false;
+        CHECK(device->CreateQuery(&query_desc, &query));
+        clear(context.Get(), target.Get(), frames[0]);
+        if (!finish_with_event(context.Get(), query.Get())) return false;
+        view.data->legacy_handle = reinterpret_cast<uintptr_t>(shared);
+        printf("ExitExport LegacyHandle=%p Luid=%016llx\n", shared,
+            static_cast<unsigned long long>(view.data->luid));
+    } else {
+        // Offline control for the Win32 handoff only.
+        view.data->legacy_handle = 1;
+    }
+
+    if (!win_check("Signal exit export ready", SetEvent(ready)) ||
+        !wait_for("Wait for original import", WaitForSingleObject(imported, handoff_timeout)))
+        return false;
+    puts("ProducerImportAck=observed");
+    if (device && !check("Producer final GetDeviceRemovedReason", device->GetDeviceRemovedReason()))
+        return false;
+    if (probe == ExitProbe::graceful) {
+        puts("ProducerExitPath=graceful-release");
+        return true;
+    }
+    puts("ProducerExitPath=process-rundown");
+    // Leave COM references live when entering process rundown.
+    ExitProcess(0);
+}
+
+static bool verify_exit_pixels(const char *role, ID3D11Device *device,
+    ID3D11DeviceContext *context, ID3D11Query *query, ID3D11Texture2D *alias,
+    D3D11_TEXTURE2D_DESC desc,
+    const Bgra &wanted, const Bgra &rejected)
+{
+    // The UMD's copy packet requires mixed layouts and two DEFAULT resources.
+    // Stage from consumer-owned linear storage so no CPU lock targets the import.
+    desc.MiscFlags = 0;
+    ComPtr<ID3D11Texture2D> tiled, linear;
+    CHECK(device->CreateTexture2D(&desc, nullptr, &tiled));
+    desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+    CHECK(device->CreateTexture2D(&desc, nullptr, &linear));
+    printf("%s CopyResource alias-to-tiled\n", role);
+    context->CopyResource(tiled.Get(), alias);
+    printf("%s CopyResource tiled-to-linear\n", role);
+    context->CopyResource(linear.Get(), tiled.Get());
+    return finish_with_event(context, query, role) &&
+        verify_pixels(role, device, context, linear.Get(), desc, wanted, &rejected);
+}
+
+static bool run_exit_consumer(AdapterMode mode, ExitProbe probe, HANDLE mapping,
+    HANDLE imported, HANDLE producer)
+{
+    printf("Role=exit-consumer PID=%lu\n", GetCurrentProcessId());
+    const auto desc = shared_desc();
+    if (mode == AdapterMode::hardware &&
+        !win_check("Enable process-local GPU color copy",
+            SetEnvironmentVariableW(L"OSVGPU_GPU_COLOR_COPY", L"1")))
+        return false;
+    ComPtr<IDXGIAdapter> adapter;
+    ComPtr<ID3D11Device> device;
+    ComPtr<ID3D11DeviceContext> context;
+    ComPtr<ID3D11Texture2D> alias;
+    {
+        ExportView view(mapping);
+        if (!win_check("Map consumer export", view.data != nullptr)) return false;
+        if (probe != ExitProbe::sequence) {
+            uint64_t luid = 0;
+            if (!select_adapter(mode, adapter) || !get_luid(adapter.Get(), luid)) return false;
+            const bool same = luid == view.data->luid;
+            printf("ExitSameAdapter=%u ProducerLuid=%016llx ConsumerLuid=%016llx\n", same,
+                static_cast<unsigned long long>(view.data->luid), static_cast<unsigned long long>(luid));
+            if (!same || !create_device(adapter.Get(), "consumer", device, context) ||
+                !open_shared(device.Get(), reinterpret_cast<HANDLE>(view.data->legacy_handle),
+                    desc, alias))
+                return false;
+        } else if (view.data->legacy_handle != 1) {
+            return false;
+        }
+    }
+
+    // Producer can exit successfully only after this acknowledgement.
+    puts(probe == ExitProbe::sequence ? "SequenceExportReceived=1" : "OriginalImportHeld=1");
+    const DWORD before_ack = WaitForSingleObject(producer, 0);
+    if (before_ack != WAIT_TIMEOUT) {
+        fprintf(stderr, "Producer unavailable before import ack: WaitStatus=0x%08lx\n", before_ack);
+        return false;
+    }
+    puts("ProducerRunningAtImportAck=1");
+    if (!win_check("Signal original import", SetEvent(imported)) ||
+        !wait_for("Wait for producer process termination", WaitForSingleObject(producer, handoff_timeout)))
+        return false;
+    DWORD exit_code = 0;
+    if (!win_check("Read producer exit code", GetExitCodeProcess(producer, &exit_code))) return false;
+    printf("ConsumerObservedProducerTermination=%lu\n", exit_code);
+    if (exit_code != 0) return false;
+    if (probe == ExitProbe::sequence) return true;
+
+    ComPtr<ID3D11Query> query;
+    const D3D11_QUERY_DESC query_desc = {D3D11_QUERY_EVENT, 0};
+    const bool read_ok = check("Consumer CreateQuery(event)", device->CreateQuery(&query_desc, &query)) &&
+        verify_exit_pixels("PostExitProducerSentinel", device.Get(), context.Get(),
+            query.Get(), alias.Get(), desc, frames[0], frames[1]);
+    bool write_ok = false;
+    if (read_ok) {
+        ComPtr<ID3D11RenderTargetView> target;
+        if (check("Consumer CreateRenderTargetView", device->CreateRenderTargetView(alias.Get(),
+                nullptr, &target))) {
+            clear(context.Get(), target.Get(), frames[1], "Consumer");
+            write_ok = finish_with_event(context.Get(), query.Get(), "Consumer") &&
+                verify_exit_pixels("PostExitConsumerSentinel", device.Get(), context.Get(),
+                    query.Get(), alias.Get(), desc, frames[1], frames[0]);
+        }
+    }
+    alias.Reset();
+    puts("OriginalImportReleased=1");
+    context->Flush();
+    const bool healthy = check("Consumer final GetDeviceRemovedReason", device->GetDeviceRemovedReason());
+    return read_ok && write_ok && healthy;
+}
+
+static bool spawn_exit_child(AdapterMode mode, const wchar_t *role, ExitProbe probe,
+    HANDLE mapping, HANDLE event, HANDLE peer, KernelHandle &child)
+{
+    WCHAR path[32768] = {};
+    const DWORD size = GetModuleFileNameW(nullptr, path, sizeof(path) / sizeof(path[0]));
+    if (!win_check("Get executable path", size && size < sizeof(path) / sizeof(path[0]))) return false;
+    WCHAR command[32768] = {};
+    const int length = swprintf(command, sizeof(command) / sizeof(command[0]),
+        L"\"%ls\" %hs %ls %llu %llu %llu %llu", path, adapter_name(mode), role,
+        static_cast<unsigned long long>(probe),
+        static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(mapping)),
+        static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(event)),
+        static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(peer)));
+    if (length < 0 || static_cast<size_t>(length) >= sizeof(command) / sizeof(command[0])) {
+        fprintf(stderr, "Exit probe command line too long\n");
+        return false;
+    }
+    STARTUPINFOW startup = {};
+    startup.cb = sizeof(startup);
+    PROCESS_INFORMATION process = {};
+    if (!win_check("Create exit probe child", CreateProcessW(path, command, nullptr, nullptr, TRUE,
+            0, nullptr, nullptr, &startup, &process)))
+        return false;
+    child.value = process.hProcess;
+    CloseHandle(process.hThread);
+    printf("Spawned %ls PID=%lu\n", role, process.dwProcessId);
+    return true;
+}
+
+static bool record_exit_child(const char *role, HANDLE child, bool deadline_expired)
+{
+    if (!child) {
+        printf("%sExitKind=not-started\n", role);
+        return false;
+    }
+    DWORD status = WaitForSingleObject(child, 0);
+    const char *kind = "child-exit";
+    if (status == WAIT_TIMEOUT) {
+        if (win_check("Stop exit probe child", TerminateProcess(child, deadline_expired ? 124 : 125)))
+            kind = deadline_expired ? "watchdog" : "coordinator-cleanup";
+        status = WaitForSingleObject(child, 5000);
+    }
+    DWORD code = 0;
+    if (!wait_for("Observe exit probe child termination", status) ||
+        !win_check("Read exit probe child status", GetExitCodeProcess(child, &code))) {
+        printf("%sExitKind=unobserved\n", role);
+        return false;
+    }
+    printf("%sExitKind=%s %sExit=%lu\n", role, kind, role, code);
+    return !strcmp(kind, "child-exit") && code == 0;
+}
+
+static bool run_exit_probe(AdapterMode mode, ExitProbe probe)
+{
+    printf("Role=coordinator PID=%lu ExitProbe=%s\n", GetCurrentProcessId(),
+        probe == ExitProbe::sequence ? "sequence-only" :
+        probe == ExitProbe::rundown ? "rundown" : "graceful");
+    SECURITY_ATTRIBUTES inheritable = {sizeof(inheritable), nullptr, TRUE};
+    KernelHandle mapping{CreateFileMappingW(INVALID_HANDLE_VALUE, &inheritable, PAGE_READWRITE,
+        0, sizeof(ExitExport), nullptr)};
+    KernelHandle ready{CreateEventW(&inheritable, TRUE, FALSE, nullptr)};
+    KernelHandle imported{CreateEventW(&inheritable, TRUE, FALSE, nullptr)};
+    if (!win_check("Create exit probe IPC", mapping.value && ready.value && imported.value))
+        return false;
+
+    KernelHandle producer, consumer, producer_wait;
+    DWORD status = WAIT_FAILED;
+    if (spawn_exit_child(mode, L"exit-producer", probe, mapping.value, ready.value,
+            imported.value, producer)) {
+        const HANDLE waits[] = {producer.value, ready.value};
+        status = WaitForMultipleObjects(2, waits, FALSE, handoff_timeout);
+        if (status == WAIT_OBJECT_0 + 1) {
+            if (win_check("Duplicate producer wait handle", DuplicateHandle(GetCurrentProcess(),
+                    producer.value, GetCurrentProcess(), &producer_wait.value,
+                    SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, TRUE, 0)) &&
+                spawn_exit_child(mode, L"exit-consumer", probe, mapping.value, imported.value,
+                    producer_wait.value, consumer))
+                status = WaitForSingleObject(consumer.value, 2 * handoff_timeout);
+            else
+                status = WAIT_FAILED;
+        } else if (status == WAIT_OBJECT_0) {
+            puts("ProducerExitedBeforeExport=1");
+            status = WAIT_FAILED;
+        }
+    }
+    const bool timed_out = status == WAIT_TIMEOUT;
+    if (timed_out) puts("CoordinatorDeadline=expired");
+    const bool completed = consumer.value && wait_for("Wait for exit consumer", status);
+    const bool producer_ok = record_exit_child("Producer", producer.value, timed_out);
+    const bool consumer_ok = record_exit_child("Consumer", consumer.value, timed_out);
+    const bool pass = completed && producer_ok && consumer_ok;
+    printf("%s=%s\n", probe == ExitProbe::sequence ? "ProcessExitSequence" : "ProducerExitProbe",
+        pass ? "PASS" : "FAIL");
+    return pass;
+}
+
 static DWORD WINAPI watchdog(void *)
 {
     // Covers driver calls that can block inside D3D, including staging Map.
@@ -471,7 +720,7 @@ int main(int argc, char **argv)
     else if (argc >= 2 && !strcmp(argv[1], "local"))
         mode = AdapterMode::local;
     else {
-        fprintf(stderr, "Usage: %s <hardware|warp|local> [event|cross-process]\n", argv[0]);
+        fprintf(stderr, "Usage: %s <hardware|warp|local> [event|cross-process|producer-exit|producer-exit-rundown|producer-exit-sequence]\n", argv[0]);
         return 2;
     }
     const bool producer = argc == 3 && !strcmp(argv[2], "cross-process");
@@ -479,8 +728,31 @@ int main(int argc, char **argv)
     printf("Backend=%s\n", argv[1]);
     if (argc == 2 || (argc == 3 && !strcmp(argv[2], "event")))
         return run(mode, argc == 3) ? 0 : 1;
+    if (argc == 3 && !strcmp(argv[2], "producer-exit"))
+        return run_exit_probe(mode, ExitProbe::graceful) ? 0 : 1;
+    if (argc == 3 && !strcmp(argv[2], "producer-exit-rundown"))
+        return run_exit_probe(mode, ExitProbe::rundown) ? 0 : 1;
+    if (argc == 3 && mode == AdapterMode::local && !strcmp(argv[2], "producer-exit-sequence"))
+        return run_exit_probe(mode, ExitProbe::sequence) ? 0 : 1;
+    if (argc == 7 && (!strcmp(argv[2], "exit-producer") || !strcmp(argv[2], "exit-consumer"))) {
+        uint64_t probe = 0;
+        if (!parse_u64(argv[3], probe) || probe > static_cast<uint64_t>(ExitProbe::sequence) ||
+            (probe == static_cast<uint64_t>(ExitProbe::sequence) && mode != AdapterMode::local))
+            return 2;
+        HANDLE handles[3] = {};
+        for (UINT index = 0; index < 3; ++index) {
+            uint64_t value = 0;
+            if (!parse_u64(argv[index + 4], value) || !value || value > UINTPTR_MAX) return 2;
+            handles[index] = reinterpret_cast<HANDLE>(static_cast<uintptr_t>(value));
+        }
+        const auto variant = static_cast<ExitProbe>(probe);
+        const bool ok = !strcmp(argv[2], "exit-producer") ?
+            run_exit_producer(mode, variant, handles[0], handles[1], handles[2]) :
+            run_exit_consumer(mode, variant, handles[0], handles[1], handles[2]);
+        return ok ? 0 : 1;
+    }
     if (!producer && !consumer) {
-        fprintf(stderr, "Usage: %s <hardware|warp|local> [event|cross-process]\n", argv[0]);
+        fprintf(stderr, "Usage: %s <hardware|warp|local> [event|cross-process|producer-exit|producer-exit-rundown|producer-exit-sequence]\n", argv[0]);
         return 2;
     }
     KernelHandle timer{CreateThread(nullptr, 0, watchdog, nullptr, 0, nullptr)};
