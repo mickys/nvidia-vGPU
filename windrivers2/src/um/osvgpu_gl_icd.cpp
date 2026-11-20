@@ -159,7 +159,7 @@ bool owns_monitor(IDXGIAdapter1 *adapter, HMONITOR monitor)
 enum class ListOp { begin, end, vertex, normal, color, material, shade, call, enable, disable, blend_func,
                     tex_coord, bind_texture, tex_env, texture_upload, array_draw };
 
-struct UnpackState {
+struct PixelStoreState {
     GLint alignment = 4, row_length = 0, skip_rows = 0, skip_pixels = 0;
 };
 
@@ -174,8 +174,9 @@ enum ArrayAttribute : unsigned { array_vertex = 1, array_color = 2, array_texcoo
 struct ClientArray {
     uintptr_t base = 0;
     size_t stride = 0;
-    unsigned components = 0;
+    unsigned components = 4;
     GLenum type = GL_FLOAT;
+    GLsizei specified_stride = 0; // Queried stride may be zero for tightly packed arrays.
 
     size_t size() const
     {
@@ -228,6 +229,24 @@ struct ClientArrays {
         return value;
     }
 };
+
+constexpr unsigned max_client_attrib_depth = 16;
+
+struct ClientAttrib {
+    GLbitfield mask = 0;
+    ClientArrays arrays;
+    PixelStoreState pack, unpack;
+};
+
+unsigned client_array_bit(GLenum name)
+{
+    switch (name) {
+    case GL_VERTEX_ARRAY: return array_vertex;
+    case GL_COLOR_ARRAY: return array_color;
+    case GL_TEXTURE_COORD_ARRAY: return array_texcoord;
+    default: return 0;
+    }
+}
 
 struct ListCommand {
     ListOp op;
@@ -357,9 +376,11 @@ struct Context {
     GLenum texture_env = GL_MODULATE;
     Texture default_texture, *bound_texture = nullptr;
     GLfloat uv[2] = {};
-    UnpackState unpack;
+    PixelStoreState pack, unpack;
     // Client-owned storage, read only during array draws.
     ClientArrays arrays;
+    ClientAttrib client_attribs[max_client_attrib_depth];
+    unsigned client_attrib_depth = 0;
 
     Texture &texture() { return bound_texture ? *bound_texture : default_texture; }
     ID3D11PixelShader *&texture_shader()
@@ -440,10 +461,6 @@ struct Context {
     GLfloat color[4] = {};
     GLenum error = GL_NO_ERROR;
     bool has_pixels = false;
-    GLint pack_alignment = 4;
-    GLint pack_row_length = 0;
-    GLint pack_skip_rows = 0;
-    GLint pack_skip_pixels = 0;
 
     ID3D11RenderTargetView *color_view() const
     {
@@ -949,6 +966,23 @@ const GLubyte *APIENTRY get_string(GLenum name)
     }
 }
 
+void APIENTRY get_pointerv(GLenum name, GLvoid **value)
+{
+    if (!outside_primitive())
+        return;
+    if (!value) {
+        set_error(GL_INVALID_VALUE);
+        return;
+    }
+    const auto &arrays = current->arrays;
+    switch (name) {
+    case GL_VERTEX_ARRAY_POINTER: *value = reinterpret_cast<GLvoid *>(arrays.vertex.base); break;
+    case GL_COLOR_ARRAY_POINTER: *value = reinterpret_cast<GLvoid *>(arrays.color.base); break;
+    case GL_TEXTURE_COORD_ARRAY_POINTER: *value = reinterpret_cast<GLvoid *>(arrays.texcoord.base); break;
+    default: set_error(GL_INVALID_ENUM); break;
+    }
+}
+
 template<typename Scalar>
 void APIENTRY get_state(GLenum name, Scalar *values)
 {
@@ -968,7 +1002,23 @@ void APIENTRY get_state(GLenum name, Scalar *values)
         store(0, *enabled);
         return;
     }
+    const auto &arrays = current->arrays;
+    if (const auto bit = client_array_bit(name)) {
+        store(0, (arrays.enabled & bit) != 0);
+        return;
+    }
     switch (name) {
+    case GL_CLIENT_ATTRIB_STACK_DEPTH: store(0, current->client_attrib_depth); break;
+    case GL_MAX_CLIENT_ATTRIB_STACK_DEPTH: store(0, max_client_attrib_depth); break;
+    case GL_VERTEX_ARRAY_SIZE: store(0, arrays.vertex.components); break;
+    case GL_VERTEX_ARRAY_TYPE: store(0, arrays.vertex.type); break;
+    case GL_VERTEX_ARRAY_STRIDE: store(0, arrays.vertex.specified_stride); break;
+    case GL_COLOR_ARRAY_SIZE: store(0, arrays.color.components); break;
+    case GL_COLOR_ARRAY_TYPE: store(0, arrays.color.type); break;
+    case GL_COLOR_ARRAY_STRIDE: store(0, arrays.color.specified_stride); break;
+    case GL_TEXTURE_COORD_ARRAY_SIZE: store(0, arrays.texcoord.components); break;
+    case GL_TEXTURE_COORD_ARRAY_TYPE: store(0, arrays.texcoord.type); break;
+    case GL_TEXTURE_COORD_ARRAY_STRIDE: store(0, arrays.texcoord.specified_stride); break;
     case GL_FRAMEBUFFER_SRGB_CAPABLE_EXT: store(0, srgb_capable(current->pixel_format)); break;
     case GL_MAX_TEXTURE_SIZE: store(0, max_texture_size); break;
     case GL_TEXTURE_BINDING_2D:
@@ -1043,16 +1093,16 @@ void APIENTRY get_state(GLenum name, Scalar *values)
         break;
     }
     case GL_PACK_ALIGNMENT:
-        store(0, current->pack_alignment);
+        store(0, current->pack.alignment);
         break;
     case GL_PACK_ROW_LENGTH:
-        store(0, current->pack_row_length);
+        store(0, current->pack.row_length);
         break;
     case GL_PACK_SKIP_ROWS:
-        store(0, current->pack_skip_rows);
+        store(0, current->pack.skip_rows);
         break;
     case GL_PACK_SKIP_PIXELS:
-        store(0, current->pack_skip_pixels);
+        store(0, current->pack.skip_pixels);
         break;
     case GL_MATRIX_MODE:
         store(0, current->matrix_mode);
@@ -1765,7 +1815,7 @@ void APIENTRY tex_env_i(GLenum target, GLenum parameter, GLint value)
 
 bool unpack_texture_rows(GLubyte *destination, size_t row_bytes, GLsizei width,
                          GLsizei height, bool rgb, GLenum format, const GLvoid *pixels,
-                         const UnpackState &state)
+                         const PixelStoreState &state)
 {
     const size_t components = format == GL_LUMINANCE ? 1 : format == GL_RGB ? 3 : 4;
     const size_t mask = state.alignment - 1;
@@ -1801,7 +1851,7 @@ bool unpack_texture_rows(GLubyte *destination, size_t row_bytes, GLsizei width,
 }
 
 void apply_texture_upload(const TextureUpload &upload, GLenum format, const GLvoid *pixels,
-                          const UnpackState &unpack)
+                          const PixelStoreState &unpack)
 {
     const GLint level = upload.level, x = upload.x, y = upload.y;
     const GLsizei width = upload.width, height = upload.height;
@@ -2286,6 +2336,8 @@ GLboolean APIENTRY is_enabled(GLenum capability)
         return GL_FALSE;
     if (const auto *state = current->capability(capability))
         return *state ? GL_TRUE : GL_FALSE;
+    if (const auto bit = client_array_bit(capability))
+        return current->arrays.enabled & bit ? GL_TRUE : GL_FALSE;
     set_error(GL_INVALID_ENUM);
     return GL_FALSE;
 }
@@ -2387,10 +2439,10 @@ void APIENTRY pixel_store_i(GLenum name, GLint value)
     case GL_UNPACK_ROW_LENGTH: parameter = &current->unpack.row_length; break;
     case GL_UNPACK_SKIP_ROWS: parameter = &current->unpack.skip_rows; break;
     case GL_UNPACK_SKIP_PIXELS: parameter = &current->unpack.skip_pixels; break;
-    case GL_PACK_ALIGNMENT: parameter = &current->pack_alignment; break;
-    case GL_PACK_ROW_LENGTH: parameter = &current->pack_row_length; break;
-    case GL_PACK_SKIP_ROWS: parameter = &current->pack_skip_rows; break;
-    case GL_PACK_SKIP_PIXELS: parameter = &current->pack_skip_pixels; break;
+    case GL_PACK_ALIGNMENT: parameter = &current->pack.alignment; break;
+    case GL_PACK_ROW_LENGTH: parameter = &current->pack.row_length; break;
+    case GL_PACK_SKIP_ROWS: parameter = &current->pack.skip_rows; break;
+    case GL_PACK_SKIP_PIXELS: parameter = &current->pack.skip_pixels; break;
     default:
         set_error(GL_INVALID_ENUM);
         return;
@@ -2435,11 +2487,11 @@ void APIENTRY read_pixels(GLint x, GLint y, GLsizei w, GLsizei h,
     }
     const SIZE_T components = format == GL_RGBA ? 4 : 3;
     const SIZE_T row_bytes = static_cast<SIZE_T>(w) * components;
-    const SIZE_T alignment = current->pack_alignment;
-    const SIZE_T row_length = current->pack_row_length ? current->pack_row_length : w;
+    const SIZE_T alignment = current->pack.alignment;
+    const SIZE_T row_length = current->pack.row_length ? current->pack.row_length : w;
     const SIZE_T stride = (row_length * components + alignment - 1) & ~(alignment - 1);
-    const SIZE_T skip_bytes = static_cast<SIZE_T>(current->pack_skip_pixels) * components;
-    const SIZE_T last_row = static_cast<SIZE_T>(current->pack_skip_rows) + h - 1;
+    const SIZE_T skip_bytes = static_cast<SIZE_T>(current->pack.skip_pixels) * components;
+    const SIZE_T last_row = static_cast<SIZE_T>(current->pack.skip_rows) + h - 1;
     const SIZE_T available = static_cast<SIZE_T>(-1) - reinterpret_cast<ULONG_PTR>(pixels);
     if (skip_bytes + row_bytes > available ||
         last_row > (available - skip_bytes - row_bytes) / stride) {
@@ -2451,7 +2503,7 @@ void APIENTRY read_pixels(GLint x, GLint y, GLsizei w, GLsizei h,
     if (!mapped.pData)
         return;
     const auto *src = static_cast<const BYTE *>(mapped.pData);
-    auto *dst = static_cast<BYTE *>(pixels) + current->pack_skip_rows * stride + skip_bytes;
+    auto *dst = static_cast<BYTE *>(pixels) + current->pack.skip_rows * stride + skip_bytes;
     for (GLint row = 0; row < h; ++row) {
         const auto *source = src + (height - 1 - y - row) * mapped.RowPitch + x * 4;
         auto *destination = dst + static_cast<SIZE_T>(row) * stride;
@@ -2659,24 +2711,59 @@ void APIENTRY delete_lists(GLuint first, GLsizei range)
     }
 }
 
+// Client state commands execute immediately in both display-list compile modes.
+void APIENTRY push_client_attrib(GLbitfield mask)
+{
+    if (!outside_primitive())
+        return;
+    if (current->client_attrib_depth == max_client_attrib_depth) {
+        set_error(GL_STACK_OVERFLOW);
+        return;
+    }
+    auto &saved = current->client_attribs[current->client_attrib_depth++];
+    saved.mask = mask;
+    if (mask & GL_CLIENT_VERTEX_ARRAY_BIT)
+        saved.arrays = current->arrays;
+    if (mask & GL_CLIENT_PIXEL_STORE_BIT) {
+        saved.pack = current->pack;
+        saved.unpack = current->unpack;
+    }
+}
+
+void APIENTRY pop_client_attrib()
+{
+    if (!outside_primitive())
+        return;
+    if (!current->client_attrib_depth) {
+        set_error(GL_STACK_UNDERFLOW);
+        return;
+    }
+    const auto &saved = current->client_attribs[--current->client_attrib_depth];
+    if (saved.mask & GL_CLIENT_VERTEX_ARRAY_BIT)
+        current->arrays = saved.arrays;
+    if (saved.mask & GL_CLIENT_PIXEL_STORE_BIT) {
+        current->pack = saved.pack;
+        current->unpack = saved.unpack;
+    }
+}
+
 template <bool Enable>
 void APIENTRY set_client_state(GLenum array)
 {
     if (!outside_primitive())
         return;
-    unsigned attribute;
-    switch (array) {
-    case GL_VERTEX_ARRAY: attribute = array_vertex; break;
-    case GL_COLOR_ARRAY: attribute = array_color; break;
-    case GL_TEXTURE_COORD_ARRAY: attribute = array_texcoord; break;
-    case GL_NORMAL_ARRAY:
-    case GL_INDEX_ARRAY:
-    case GL_EDGE_FLAG_ARRAY:
-        if (Enable)
-            set_error(GL_INVALID_OPERATION);
-        return;
-    default:
-        set_error(GL_INVALID_ENUM);
+    const auto attribute = client_array_bit(array);
+    if (!attribute) {
+        switch (array) {
+        case GL_NORMAL_ARRAY:
+        case GL_INDEX_ARRAY:
+        case GL_EDGE_FLAG_ARRAY:
+            if (Enable)
+                set_error(GL_INVALID_OPERATION);
+            break;
+        default:
+            set_error(GL_INVALID_ENUM);
+        }
         return;
     }
     if (Enable)
@@ -2711,7 +2798,7 @@ void APIENTRY array_pointer(GLint size, GLenum type, GLsizei stride, const GLvoi
     }
 
     ClientArray array = {reinterpret_cast<uintptr_t>(pointer), static_cast<size_t>(stride),
-                         static_cast<unsigned>(size), type};
+                         static_cast<unsigned>(size), type, stride};
     if (!array.stride)
         array.stride = array.size();
     if constexpr (Attribute == array_vertex)
@@ -2743,16 +2830,17 @@ void APIENTRY interleaved_arrays(GLenum format, GLsizei stride, const GLvoid *po
     const bool byte_color = format == GL_T2F_C4UB_V3F;
     const size_t color_offset = texcoords ? 2 * sizeof(GLfloat) : 0;
     const size_t vertex_offset = color_offset + (byte_color ? 4 : 3 * sizeof(GLfloat));
-    const size_t pitch = stride ? static_cast<size_t>(stride) : vertex_offset + 3 * sizeof(GLfloat);
+    const GLsizei array_stride = stride ? stride : static_cast<GLsizei>(vertex_offset + 3 * sizeof(GLfloat));
+    const auto pitch = static_cast<size_t>(array_stride);
     auto &arrays = current->arrays;
     arrays.vertex = {base && UINTPTR_MAX - base >= vertex_offset ? base + vertex_offset : 0,
-                     pitch, 3, GL_FLOAT};
+                     pitch, 3, GL_FLOAT, array_stride};
     arrays.color = {base && UINTPTR_MAX - base >= color_offset ? base + color_offset : 0,
                     pitch, byte_color ? 4u : 3u,
-                    static_cast<GLenum>(byte_color ? GL_UNSIGNED_BYTE : GL_FLOAT)};
+                    static_cast<GLenum>(byte_color ? GL_UNSIGNED_BYTE : GL_FLOAT), array_stride};
     arrays.enabled = array_vertex | array_color;
     if (texcoords) {
-        arrays.texcoord = {base, pitch, 2, GL_FLOAT};
+        arrays.texcoord = {base, pitch, 2, GL_FLOAT, array_stride};
         arrays.enabled |= array_texcoord;
     }
 }
@@ -2959,6 +3047,9 @@ const osvgpu_gl_dispatch &dispatch()
         entries.slots[OSVGPU_GL_PIXEL_STORE_I] = reinterpret_cast<PROC>(pixel_store_i);
         entries.slots[OSVGPU_GL_READ_PIXELS] = reinterpret_cast<PROC>(read_pixels);
         entries.slots[OSVGPU_GL_GET_ERROR] = reinterpret_cast<PROC>(get_error);
+        entries.slots[OSVGPU_GL_GET_POINTERV] = reinterpret_cast<PROC>(get_pointerv);
+        entries.slots[OSVGPU_GL_PUSH_CLIENT_ATTRIB] = reinterpret_cast<PROC>(push_client_attrib);
+        entries.slots[OSVGPU_GL_POP_CLIENT_ATTRIB] = reinterpret_cast<PROC>(pop_client_attrib);
         entries.slots[OSVGPU_GL_GET_BOOLEANV] = reinterpret_cast<PROC>(get_state<GLboolean>);
         entries.slots[OSVGPU_GL_GET_DOUBLEV] = reinterpret_cast<PROC>(get_state<GLdouble>);
         entries.slots[OSVGPU_GL_GET_FLOATV] = reinterpret_cast<PROC>(get_state<GLfloat>);
