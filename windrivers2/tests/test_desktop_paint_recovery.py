@@ -1,13 +1,17 @@
+import base64
+import hashlib
 import io
 import json
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 READER = Path(__file__).resolve().parents[1] / "tools" / "recover_desktop_paint.py"
 sys.path.insert(0, str(READER.parent))
+import run_desktop_paint_guest as guest
 from recover_desktop_paint import MAX_PAIR_BYTES, recover_frames
 
 
@@ -65,6 +69,141 @@ class RecoveryTest(unittest.TestCase):
         self.assertEqual(result["process_status"], 1)
         self.assertEqual([frame["frame"] for frame in result["frames"]], [1, 2])
         self.assertEqual(result["tail"], "clean")
+
+
+class GuestRetrievalTest(unittest.TestCase):
+    def test_resume_after_partial_transfer_timeout(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            probe = root / guest.PROBE
+            probe.write_bytes(b"mock executable")
+            expected = guest.digest(probe)
+            evidence = root / "evidence"
+            remote = guest.w11_guest.REMOTE_DIR + "-paint-" + "0" * 32
+            task = "OSVGPU-DesktopPaint-" + "0" * 32
+            terminal = {"state": "Ready", "last_run": "new", "result": 0}
+            files = {
+                "result.frames": b"".join(b"".join(records(i)) for i in range(1, 5)),
+                "stdout.log": b"sample output",
+                "stderr.log": b"",
+                "probe-status.json": json.dumps({
+                    "probe_pid": 312, "process_status": 0, "watchdog_expired": False,
+                    "error": None, "sha256": expected,
+                    "executable": str(PureWindowsPath(remote) / guest.PROBE),
+                }).encode(),
+            }
+            phases = []
+            pulls = []
+            offsets = {}
+            interrupted = True
+
+            def execute(domain, executable, argv):
+                self.assertEqual(domain, "mock-domain")
+                self.assertEqual(executable, guest.POWERSHELL)
+                script = base64.b64decode(argv[-1]).decode("utf-16-le")
+                self.assertIn(remote, script)
+                self.assertIn(task, script)
+                for marker, phase, output in (
+                    ("Unregister-ScheduledTask", "cleanup", ""),
+                    ("New-Item", "stage", ""),
+                    ("Start-ScheduledTask", "start", "old"),
+                    ("Get-ScheduledTaskInfo", "task", json.dumps(terminal)),
+                    ("Get-FileHash", "inventory", json.dumps({
+                        name: hashlib.sha256(data).hexdigest() for name, data in files.items()
+                    })),
+                ):
+                    if marker in script:
+                        if phase == "cleanup":
+                            self.assertIn("$info.LastRunTime.ToString('o') -ne 'new'", script)
+                            self.assertIn("$info.LastTaskResult -ne 0", script)
+                        phases.append(phase)
+                        return 0, output, ""
+                self.fail(script)
+
+            def qga(domain, command, args):
+                self.assertEqual(domain, "mock-domain")
+                if command == "guest-file-open":
+                    path = PureWindowsPath(args["path"])
+                    name = path.name
+                    self.assertEqual(str(path.parent), remote)
+                    self.assertEqual(args["mode"], "rb")
+                    pulls.append(name)
+                    offsets[name] = 0
+                    return {"handle": name}
+                name = args["handle"]
+                if command == "guest-file-close":
+                    del offsets[name]
+                    return {}
+                self.assertEqual(command, "guest-file-read")
+                offset = offsets[name]
+                data = files[name]
+                if interrupted and name == "stdout.log":
+                    if offset:
+                        raise subprocess.TimeoutExpired("mock QGA read", 1)
+                    data = data[:4]
+                offsets[name] = len(data)
+                return {"buf-b64": base64.b64encode(data[offset:]).decode(),
+                        "eof": len(data) == len(files[name])}
+
+            argv = ["wrapper", "mock-domain", "mock-user", str(probe), expected,
+                    str(evidence), "--display", r"\\.\DISPLAY2"]
+            with (patch.object(guest.w11_guest, "virsh",
+                               side_effect=AssertionError("Unexpected live transport")),
+                  patch.object(guest.w11_guest, "guest_exec", side_effect=execute),
+                  patch.object(guest.w11_guest, "push_file") as push,
+                  patch.object(guest.w11_guest, "qga", side_effect=qga),
+                  patch.object(guest.uuid, "uuid4") as identity,
+                  patch.object(sys, "argv", argv), patch("sys.stderr", new_callable=io.StringIO) as err,
+                  patch("sys.stdout", new_callable=io.StringIO)):
+                identity.return_value.hex = "0" * 32
+                with self.assertRaises(SystemExit) as stopped:
+                    guest.main()
+                self.assertEqual(stopped.exception.code, 1)
+                run, = evidence.iterdir()
+                self.assertEqual((run / "result.frames").read_bytes(), files["result.frames"])
+                self.assertEqual((run / "stdout.log.part").read_bytes(), b"samp")
+                self.assertFalse((run / "stdout.log").exists())
+                self.assertFalse((run / "report.json").exists())
+                self.assertEqual(offsets, {})
+                self.assertEqual(phases, ["stage", "start", "task", "inventory"])
+                self.assertIn("--resume", err.getvalue())
+                self.assertIn(str(run), err.getvalue())
+
+                interrupted = False
+                with patch.object(sys, "argv", ["wrapper", "--resume", str(run)]):
+                    status_path = run / "task.qga.json"
+                    saved = status_path.read_text()
+                    guest.save_json(status_path, {
+                        "exitcode": 0, "stdout": json.dumps({**terminal, "last_run": "old"}),
+                    })
+                    with self.assertRaises(SystemExit) as refused:
+                        guest.main()
+                    self.assertEqual(refused.exception.code, 1)
+                    self.assertIn("does not confirm termination", err.getvalue())
+                    self.assertEqual(pulls, ["result.frames", "stdout.log"])
+                    status_path.write_text(saved)
+
+                    self.assertEqual(guest.main(), 0)
+                    with self.assertRaises(SystemExit) as finished:
+                        guest.main()
+                    self.assertEqual(finished.exception.code, 1)
+                    self.assertIn("Cleanup was already attempted", err.getvalue())
+                self.assertEqual(push.call_count, 2)
+                identity.assert_called_once()
+
+            self.assertEqual(phases, ["stage", "start", "task", "inventory", "cleanup"])
+            self.assertEqual(pulls, ["result.frames", "stdout.log", "stdout.log",
+                                     "stderr.log", "probe-status.json"])
+            self.assertEqual(offsets, {})
+            self.assertEqual(list(evidence.iterdir()), [run])
+            for name, data in files.items():
+                self.assertEqual((run / name).read_bytes(), data)
+                self.assertFalse((run / (name + ".part")).exists())
+            report = json.loads((run / "report.json").read_text())
+            self.assertEqual(report["task"], terminal)
+            self.assertEqual(report["probe"]["probe_pid"], 312)
+            self.assertEqual([frame["frame"] for frame in report["frames"]], [1, 2, 3, 4])
+            self.assertEqual(report["tail"], "clean")
 
 
 if __name__ == "__main__":

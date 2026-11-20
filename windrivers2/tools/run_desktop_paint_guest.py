@@ -7,6 +7,9 @@ import hashlib
 import json
 from pathlib import Path, PureWindowsPath
 import re
+import shlex
+import subprocess
+import sys
 import tempfile
 import time
 import uuid
@@ -62,11 +65,27 @@ def collect(domain, run, remote, inventory):
     for name in FILES:
         if name not in inventory:
             continue
+        destination = run / name
+        if destination.is_file() and digest(destination) == inventory[name].lower():
+            continue
         pending = run / (name + ".part")
         w11_guest.pull_file(domain, str(remote / name), pending)
         if digest(pending) != inventory[name].lower():
             raise RuntimeError(f"QGA retrieval SHA-256 mismatch for {name}")
-        pending.rename(run / name)
+        pending.replace(destination)
+
+
+def saved_stdout(run, phase):
+    log = json.loads((run / f"{phase}.qga.json").read_text(encoding="utf-8"))
+    if log["exitcode"] != 0:
+        raise RuntimeError(f"No successful {phase} record for {run}")
+    return log["stdout"]
+
+
+def is_terminal(status, baseline):
+    # SCHED_S_TASK_HAS_NOT_RUN and SCHED_S_TASK_RUNNING are scheduler statuses.
+    return (status["state"] == "Ready" and status["last_run"] != baseline
+            and status["result"] not in (0x41303, 0x41301))
 
 
 def run_probe(args):
@@ -128,16 +147,40 @@ $state = (Get-ScheduledTask -TaskName $t).State.ToString()
 @{state=$state; last_run=$info.LastRunTime.ToString('o'); result=$info.LastTaskResult} |
     ConvertTo-Json -Compress
 """))
-        # SCHED_S_TASK_HAS_NOT_RUN and SCHED_S_TASK_RUNNING are scheduler statuses.
-        if (task_status["state"] == "Ready" and task_status["last_run"] != baseline
-                and task_status["result"] not in (0x41303, 0x41301)):
+        if is_terminal(task_status, baseline):
             break
         if time.monotonic() >= deadline:
             raise RuntimeError("Task termination could not be confirmed. Guest evidence retained.")
         time.sleep(1)
 
+    return retrieve(args.domain, run, remote, task, expected, task_status)
+
+
+def resume_probe(run):
+    run = run.resolve()
+    metadata = json.loads((run / "run.json").read_text(encoding="utf-8"))
+    remote = PureWindowsPath(metadata["remote"])
+    task = metadata["task"]
+    match = re.fullmatch(r"OSVGPU-DesktopPaint-([a-f0-9]{32})", task)
+    if not match or remote != PureWindowsPath(w11_guest.REMOTE_DIR + "-paint-" + match[1]):
+        raise RuntimeError("Saved task and staging identities do not match")
+    if (run / "cleanup.qga.json").exists():
+        raise RuntimeError("Cleanup was already attempted for this run")
+    task_status = json.loads(saved_stdout(run, "task"))
+    if not is_terminal(task_status, saved_stdout(run, "start").strip()):
+        raise RuntimeError("Saved task status does not confirm termination")
+    return retrieve(metadata["domain"], run, remote, task, metadata["expected_sha256"],
+                    task_status)
+
+
+def retrieve(domain, run, remote, task, expected, task_status):
+    setup = f"$d = {quote(remote)}\n$t = {quote(task)}\n"
     names = ", ".join(map(quote, FILES))
-    inventory = json.loads(powershell(args.domain, run, "inventory", setup + f"""
+    try:
+        if (run / "inventory.qga.json").exists():
+            inventory = json.loads(saved_stdout(run, "inventory"))
+        else:
+            inventory = json.loads(powershell(domain, run, "inventory", setup + f"""
 $files = @{{}}
 foreach ($name in {names}) {{
     $path = Join-Path $d $name
@@ -147,7 +190,11 @@ foreach ($name in {names}) {{
 }}
 ConvertTo-Json -InputObject $files -Compress
 """))
-    collect(args.domain, run, remote, inventory)
+        collect(domain, run, remote, inventory)
+    except (RuntimeError, OSError, subprocess.TimeoutExpired) as error:
+        resume = shlex.join([sys.executable, str(Path(__file__).resolve()), "--resume", str(run)])
+        raise RuntimeError(f"Evidence retrieval failed: {error}\nResume with {resume}") from error
+
     report = {"task": task_status, "probe": None, "frames": [], "tail": None,
               "read_error": None}
     if "probe-status.json" in inventory:
@@ -173,12 +220,17 @@ ConvertTo-Json -InputObject $files -Compress
         missing = ", ".join(report["missing_files"])
         raise RuntimeError(f"Missing probe evidence: {missing}. Guest evidence retained.")
 
-    powershell(args.domain, run, "cleanup", setup + """
-if ((Get-ScheduledTask -TaskName $t).State -ne 'Ready') { throw 'Task is not idle' }
+    powershell(domain, run, "cleanup", setup + f"""
+$info = Get-ScheduledTaskInfo -TaskName $t
+if ((Get-ScheduledTask -TaskName $t).State -ne 'Ready' -or
+    $info.LastRunTime.ToString('o') -ne {quote(task_status["last_run"])} -or
+    $info.LastTaskResult -ne {int(task_status["result"])}) {{
+    throw 'Task no longer matches the collected terminal run'
+}}
 Unregister-ScheduledTask -TaskName $t -Confirm:$false
-if (Get-ScheduledTask -TaskName $t -ErrorAction SilentlyContinue) { throw 'Task remains' }
+if (Get-ScheduledTask -TaskName $t -ErrorAction SilentlyContinue) {{ throw 'Task remains' }}
 Remove-Item -LiteralPath $d -Recurse
-if (Test-Path -LiteralPath $d) { throw 'Staging directory remains' }
+if (Test-Path -LiteralPath $d) {{ throw 'Staging directory remains' }}
 """)
     if probe["watchdog_expired"]:
         return 124
@@ -192,6 +244,15 @@ if (Test-Path -LiteralPath $d) { throw 'Staging directory remains' }
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.epilog = "Resume terminal evidence retrieval with --resume RUN_DIRECTORY."
+    if sys.argv[1:2] == ["--resume"]:
+        parser.add_argument("--resume", type=Path, required=True, metavar="RUN_DIRECTORY")
+        args = parser.parse_args()
+        try:
+            return resume_probe(args.resume)
+        except (OSError, RuntimeError, ValueError, KeyError, subprocess.TimeoutExpired) as error:
+            parser.exit(1, f"{error}\n")
+
     parser.add_argument("domain")
     parser.add_argument("user", help=r"existing console account, e.g. COMPUTER\micky")
     parser.add_argument("probe", type=Path)
@@ -209,7 +270,7 @@ def main():
         parser.error("invalid probe budget or watchdog duration")
     try:
         return run_probe(args)
-    except (OSError, RuntimeError, ValueError) as error:
+    except (OSError, RuntimeError, ValueError, subprocess.TimeoutExpired) as error:
         parser.exit(1, f"{error}\n")
 
 
