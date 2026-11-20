@@ -76,6 +76,8 @@ static HRESULT osvgpu_copy_now(osvgpu_umd_device *device,
     D3DKMT_HANDLE locked[2];
     UINT locks = 0, left = 0, top = 0, right, bottom, width = 0, height = 0;
     struct osvgpu_copy_view sv,dv;
+    const BOOL stencil_stage = dst && dst->device == device &&
+        dst->format == DXGI_FORMAT_R24G8_TYPELESS;
     HRESULT status, released;
     /* The allocation format identifies the byte layout, including channel
      * order. Typed UNORM and sRGB share it within each RGBA8 or BGRA8 family. */
@@ -84,7 +86,8 @@ static HRESULT osvgpu_copy_now(osvgpu_umd_device *device,
         ((src->desc.flags | dst->desc.flags) &
          (OSVGPU_UMD_RESOURCE_RGBA8_4X | OSVGPU_UMD_RESOURCE_D24S8_4X)) ||
         z ||
-        src->desc.format != dst->desc.format ||
+        (!stencil_stage && (src->format == DXGI_FORMAT_R24G8_TYPELESS ||
+                            src->desc.format != dst->desc.format)) ||
         dst->usage == D3D10_DDI_USAGE_IMMUTABLE || dst->usage > D3D10_DDI_USAGE_STAGING)
         return E_INVALIDARG;
     if (box && (box->left >= box->right || box->top >= box->bottom ||
@@ -92,7 +95,28 @@ static HRESULT osvgpu_copy_now(osvgpu_umd_device *device,
     const BOOL depth = ((src->desc.flags | dst->desc.flags) & OSVGPU_UMD_RESOURCE_DEPTH) != 0;
     struct osvgpu_mip_level depth_layout;
     struct osvgpu_mip_layout linear_layout;
-    if (linear_chain) {
+    if (stencil_stage) {
+        if (linear_chain || whole_chain || box || x || y ||
+            src_sub || dst_sub || src->desc.flags != OSVGPU_UMD_RESOURCE_DEPTH ||
+            src->desc.format != OSVGPU_DXGI_FORMAT_D24_UNORM_S8_UINT ||
+            dst->usage != D3D10_DDI_USAGE_STAGING ||
+            src->desc.width != dst->desc.width || src->desc.height != dst->desc.height ||
+            !osvgpu_copy_view_make(dst, 0, &dv))
+            return E_INVALIDARG;
+        memset(&sv, 0, sizeof(sv));
+        if (osvgpu_mip_layout_make(dv.width, dv.height, 1, &sv.layout) ||
+            src->desc.pitch != sv.layout.levels[0].row_bytes ||
+            src->desc.allocation_bytes < sv.layout.bytes)
+            return E_INVALIDARG;
+        /* Single-sample S8Z24 uses the same 64-byte by eight-row GOB
+         * geometry as a tiled four-byte color texel. Copy all four bytes. */
+        sv.tiled = TRUE;
+        sv.width = width = dv.width;
+        sv.height = height = dv.height;
+        sv.pitch = src->desc.pitch;
+        sv.bytes = src->desc.allocation_bytes;
+        sv.bpp = 4;
+    } else if (linear_chain) {
         /* Matching linear mip chains use the same layout in both allocations. */
         if (!osvgpu_linear_mip_layout(src->desc.width, src->desc.height,
                 src->linear_mip_count, src->linear_array_size, &linear_layout) ||
@@ -191,7 +215,7 @@ static HRESULT osvgpu_copy_now(osvgpu_umd_device *device,
                 }
             }
         }
-    } else if (depth) {
+    } else if (depth && !stencil_stage) {
         memcpy(dst_lock.pData,src_lock.pData,depth_layout.bytes);
     } else if (whole_chain) {
         for (UINT sub = 0; sub < whole_chain; ++sub) {
@@ -213,6 +237,8 @@ release:
      * mappings and failures of the second lock. Keep the first failure. */
     unlock.NumAllocations = locks; unlock.phAllocations = locked;
     released = device->callbacks->pfnUnlockCb(device->runtime_device.handle, &unlock);
+    if (stencil_stage)
+        dst->stencil_snapshot_valid = SUCCEEDED(status) && SUCCEEDED(released);
     return FAILED(status) ? status : released;
 }
 
@@ -239,9 +265,15 @@ static void APIENTRY osvgpu_copy_region(D3D10DDI_HDEVICE h,
     D3D10DDI_HRESOURCE src, UINT src_sub, const D3D10_DDI_BOX *box)
 {
     osvgpu_umd_device *device = osvgpu_device_from_handle(h);
+    osvgpu_umd_resource *destination = osvgpu_resource_from_handle(dst);
+    if (destination && destination->device == device &&
+        destination->format == DXGI_FORMAT_R24G8_TYPELESS) {
+        destination->stencil_snapshot_valid = FALSE;
+        osvgpu_copy_result(device, E_INVALIDARG);
+        return;
+    }
     osvgpu_copy_result(device, osvgpu_copy_region_now(device,
-        osvgpu_resource_from_handle(dst), dst_sub, x, y, z,
-        osvgpu_resource_from_handle(src), src_sub, box));
+        destination, dst_sub, x, y, z, osvgpu_resource_from_handle(src), src_sub, box));
 }
 
 static void APIENTRY osvgpu_copy_resource(D3D10DDI_HDEVICE h,
@@ -251,6 +283,8 @@ static void APIENTRY osvgpu_copy_resource(D3D10DDI_HDEVICE h,
     osvgpu_umd_resource *dst = osvgpu_resource_from_handle(dst_h);
     osvgpu_umd_resource *src = osvgpu_resource_from_handle(src_h);
     HRESULT status = E_INVALIDARG;
+    if (dst && dst->device == device && dst->format == DXGI_FORMAT_R24G8_TYPELESS)
+        dst->stencil_snapshot_valid = FALSE;
     if (src && dst && src->desc.width == dst->desc.width && src->desc.height == dst->desc.height) {
         const UINT sc = src->linear_mip_count ? src->linear_mip_count :
             max(1u, osvgpu_umd_mip_count(src->desc.flags));

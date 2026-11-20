@@ -4458,9 +4458,20 @@ void APIENTRY pixel_store_i(GLenum name, GLint value)
 
 HRESULT create_stencil_readback()
 {
-    // Native OSVGPU does not support CPU-readable depth staging. On Wine,
-    // qualify the packed order on a private one-texel DSV before reading
-    // the drawable. The GL backend can put stencil in the low byte.
+    // OSVGPU copies typed D24S8 to a linear staging texture in the
+    // same DXGI format family. Its S8Z24 stencil byte is the high byte.
+    if (!GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "wine_get_version")) {
+        D3D11_TEXTURE2D_DESC desc = {};
+        desc.Width = current->width;
+        desc.Height = current->height;
+        desc.MipLevels = desc.ArraySize = desc.SampleDesc.Count = 1;
+        desc.Format = DXGI_FORMAT_R24G8_TYPELESS;
+        desc.Usage = D3D11_USAGE_STAGING;
+        desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+        current->stencil_byte = 3;
+        return current->device->CreateTexture2D(&desc, nullptr, &current->stencil_readback);
+    }
+    // Wine's GL backend can put stencil in the low byte.
     D3D11_TEXTURE2D_DESC desc = {};
     desc.Width = desc.Height = desc.MipLevels = desc.ArraySize = desc.SampleDesc.Count = 1;
     desc.Format = DXGI_FORMAT_D24_UNORM_S8_UINT;
@@ -4535,8 +4546,7 @@ void APIENTRY read_pixels(GLint x, GLint y, GLsizei w, GLsizei h,
     }
     if (w == 0 || h == 0)
         return;
-    if (stencil && (!current->has_stencil() ||
-        !GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "wine_get_version"))) {
+    if (stencil && !current->has_stencil()) {
         set_error(GL_INVALID_OPERATION);
         return;
     }

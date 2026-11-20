@@ -289,6 +289,7 @@ struct osvgpu_umd_resource {
     BOOL residency_reference;
     UINT64 pending_paging_fence;
     BOOL gpu_copy_written;
+    BOOL stencil_snapshot_valid;
 };
 
 struct osvgpu_umd_rtv {
@@ -2191,6 +2192,19 @@ static SIZE_T APIENTRY osvgpu_calc_private_resource_size(
             return (SIZE_T)-1;
         return sizeof(osvgpu_umd_resource);
     }
+    if (args->Format == DXGI_FORMAT_R24G8_TYPELESS) {
+        if (!args->pMipInfoList || args->MipLevels != 1 || args->ArraySize != 1 ||
+            args->SampleDesc.Count != 1 || args->SampleDesc.Quality ||
+            args->Usage != D3D10_DDI_USAGE_STAGING || args->BindFlags ||
+            args->MapFlags != D3D10_DDI_CPU_ACCESS_READ ||
+            args->MiscFlags || args->pPrimaryDesc || args->pInitialDataUP ||
+            args->pMipInfoList[0].TexelDepth != 1 ||
+            !args->pMipInfoList[0].TexelWidth || !args->pMipInfoList[0].TexelHeight ||
+            args->pMipInfoList[0].TexelWidth > OSVGPU_UMD_MAX_TEXTURE_DIMENSION ||
+            args->pMipInfoList[0].TexelHeight > OSVGPU_UMD_MAX_TEXTURE_DIMENSION)
+            return (SIZE_T)-1;
+        return sizeof(osvgpu_umd_resource);
+    }
     const DXGI_FORMAT depth_format = osvgpu_depth_storage_format(args->Format);
     if (osvgpu_depth_sample_bytes(depth_format)) {
         struct osvgpu_mip_level level;
@@ -2483,6 +2497,10 @@ static void APIENTRY osvgpu_create_resource(
     resource->presentable = args->pPrimaryDesc != NULL ||
         (args->BindFlags & D3D10_DDI_BIND_PRESENT) != 0;
     resource->desc.format = osvgpu_rgba8_storage_format(args->Format);
+    /* Staging uses ordinary linear four-byte backing. The resource's DDI
+     * format remains R24G8_TYPELESS and has no renderable or sampled views. */
+    if (args->Format == DXGI_FORMAT_R24G8_TYPELESS)
+        resource->desc.format = OSVGPU_ESCAPE_FORMAT_R8G8B8A8_UNORM;
     if ((args->MiscFlags & D3D10_DDI_RESOURCE_MISC_SHARED) &&
         resource->format != resource->desc.format) {
         resource->desc.version = OSVGPU_UMD_RESOURCE_SHARED_FORMAT_VERSION;
@@ -3318,6 +3336,8 @@ static void APIENTRY osvgpu_resource_map(
         subresource >= max(1u, osvgpu_linear_subresource_count(resource)) ||
         !resource->allocated || (resource->mapped & (1u << subresource)) ||
         (flags & ~D3D10_DDI_MAP_FLAG_DONOTWAIT)) goto failed;
+    if (resource->format == DXGI_FORMAT_R24G8_TYPELESS && !resource->stencil_snapshot_valid)
+        goto failed;
     if (resource->usage == D3D10_DDI_USAGE_STAGING) {
         if (map_type != D3D10_DDI_MAP_READ && map_type != D3D10_DDI_MAP_WRITE &&
             map_type != D3D10_DDI_MAP_READWRITE) goto failed;
