@@ -44,8 +44,8 @@ TID to the probe marker and require the entire callback QPC interval
 to fall inside that single app Present interval. Keep every match in
 order. A missing match, lost event, unmatched thread or incomplete
 capture leaves callback selection unresolved. The scope is synchronous
-app-process execution. The trace emits no kernel or DWM records and
-does not use the legacy trace file.
+app-process execution. The UMD provider records only that process's
+callbacks.
 [QueryPerformanceCounter](https://learn.microsoft.com/en-us/windows/win32/api/profileapi/nf-profileapi-queryperformancecounter) · [ETW EventWriteString](https://learn.microsoft.com/en-us/windows/win32/api/evntprov/nf-evntprov-eventwritestring)
 
 Each completed UMD callback reports the return HRESULT, DDI flags,
@@ -56,7 +56,54 @@ imported standard-allocation metadata and 4 is imported primary metadata.
 Origin 0 is unknown, with an all-zero tuple for an absent or unresolved
 resource. Compare the destination edges where `dst_rect_present=1`.
 `runtime_called=1` means the Present callback invoked the runtime's
-PresentCb. Records contain no allocation handles, addresses or pixels.
+PresentCb. The v2 record includes the two process-local allocation
+handles, backing byte counts and GPU VAs from resource metadata.
+A zero GPU VA means the metadata supplies no address. Use
+`dst_requested` to distinguish an absent destination from a supplied
+resource that failed lookup. For a successful UMD Blt, the source
+byte offset is zero and the destination offset is
+`DstTop * dst.pitch + DstLeft * 4`. PresentCb does not carry a rectangle.
+
+## Match a kernel Present
+
+In a separately authorized capture, collect DxgKrnl presentation history
+alongside the UMD provider in a QPC-clock ETW session. Enable the
+DxgKrnl miniport logging control at informational level or with all
+levels enabled. Preserve event payloads, headers and session loss stats.
+The miniport uses its existing DxgKrnl ETW callback to log classic event
+GUID `{0d2ea40c-525e-4c64-bd06-36e91126659c}`, type 1. Verify delivery
+with a known positive case before interpreting an absent event.
+
+The 160-byte little-endian kernel payload contains two 64-bit QPC ticks,
+eight 32-bit unsigned values (sequence, flags, NTSTATUS, source count,
+destination count, subrect count, input multipass offset, encoded rect
+count), three RECTs (source, destination, first encoded destination),
+then source and destination operands. Each RECT is four signed 32-bit
+edges in left, top, right, bottom order. Each operand contains a 64-bit
+GPU VA followed by 32-bit width, height, pitch, backing bytes, format
+and layout. Unsupported flags may be rejected before either allocation
+is inspected. A zero encoded count means there is no first encoded
+destination rectangle.
+
+For a direct synchronous match, require the same PID/TID, containment
+inside the UMD Present interval, and a unique match on the nonzero GPU
+VAs for each supplied operand within the same adapter and lifetime.
+The UMD handles and KMD GPU VAs are different namespaces. A null UMD
+destination has no identity to join. Use DxgKrnl present-history tokens
+for any later compositor leg and leave attribution open where the
+token and allocation records cannot establish it. A successful UMD
+Blt can be matched within the app marker without a kernel Present.
+
+For a single encoded kernel blit rectangle with destination origin
+`(dx,dy)`, its source origin is
+`(SrcRect.left + dx - DstRect.left, SrcRect.top + dy - DstRect.top)`.
+For each linear operand, multiply its row by its own pitch and add
+four times its column to obtain the backing byte offset. The first
+DMA packet patches destination and source address pairs at bytes 44
+and 120 respectively with allocation offset zero. The event describes
+the first encoded rectangle in each call. Use a single-rectangle match
+when comparing offsets. The callback status and packet construction
+leave submission, completion and desktop output to separate evidence.
 
 ## Offline comparison
 

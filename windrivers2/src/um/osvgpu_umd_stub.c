@@ -1150,6 +1150,9 @@ done:
 struct osvgpu_present_surface {
     UINT width, height, pitch, format, layout;
     enum osvgpu_pitch_origin origin;
+    D3DKMT_HANDLE allocation;
+    UINT bytes;
+    UINT64 gpu_va;
 };
 
 static struct osvgpu_present_surface osvgpu_present_surface(
@@ -1160,7 +1163,8 @@ static struct osvgpu_present_surface osvgpu_present_surface(
         return (struct osvgpu_present_surface){0};
     const osvgpu_umd_resource_desc *desc = &resource->desc;
     return (struct osvgpu_present_surface){desc->width, desc->height, desc->pitch,
-        desc->format, desc->flags, resource->pitch_origin};
+        desc->format, desc->flags, resource->pitch_origin, resource->allocation,
+        desc->allocation_bytes, desc->gpu_virtual_address};
 }
 
 static osvgpu_umd_device *osvgpu_present_trace_device(DXGI_DDI_HDEVICE handle)
@@ -1172,21 +1176,25 @@ static osvgpu_umd_device *osvgpu_present_trace_device(DXGI_DDI_HDEVICE handle)
 
 static void osvgpu_present_trace_write(const WCHAR *callback, LONGLONG begin, HRESULT status,
     struct osvgpu_present_surface src, struct osvgpu_present_surface dst,
-    UINT flags, UINT src_sub, UINT dst_sub, BOOL runtime_called, const DXGI_DDI_ARG_BLT *blt)
+    UINT flags, UINT src_sub, UINT dst_sub, BOOL runtime_called, BOOL dst_requested,
+    const DXGI_DDI_ARG_BLT *blt)
 {
     LARGE_INTEGER end;
     WCHAR line[512];
     if (!QueryPerformanceCounter(&end))
         return;
     int length = swprintf(line, ARRAYSIZE(line),
-        L"osvgpu-present-v1 callback=%ls qpc=%lld,%lld hr=0x%08x flags=0x%x sub=%u,%u "
+        L"osvgpu-present-v2 callback=%ls qpc=%lld,%lld hr=0x%08x flags=0x%x sub=%u,%u "
         L"src=%ux%u,%u,%u,%u,%u dst=%ux%u,%u,%u,%u,%u "
-        L"runtime_called=%u dst_rect_present=%u dst_rect=%u,%u,%u,%u",
+        L"runtime_called=%u dst_rect_present=%u dst_rect=%u,%u,%u,%u "
+        L"dst_requested=%u alloc=0x%x,0x%x bytes=%u,%u gpu_va=0x%llx,0x%llx",
         callback, begin, end.QuadPart, (UINT)status, flags, src_sub, dst_sub,
         src.width, src.height, src.pitch, src.format, src.layout, (UINT)src.origin,
         dst.width, dst.height, dst.pitch, dst.format, dst.layout, (UINT)dst.origin,
         (UINT)runtime_called, (UINT)(blt != NULL), blt ? blt->DstLeft : 0,
-        blt ? blt->DstTop : 0, blt ? blt->DstRight : 0, blt ? blt->DstBottom : 0);
+        blt ? blt->DstTop : 0, blt ? blt->DstRight : 0, blt ? blt->DstBottom : 0,
+        (UINT)dst_requested, src.allocation, dst.allocation, src.bytes, dst.bytes,
+        (unsigned long long)src.gpu_va, (unsigned long long)dst.gpu_va);
     if (length > 0 && (size_t)length < ARRAYSIZE(line))
         (void)EventWriteString(osvgpu_present_trace_handle, 4, 0, line);
 }
@@ -1204,7 +1212,7 @@ static HRESULT APIENTRY osvgpu_dxgi_present(DXGI_DDI_ARG_PRESENT *args)
     HRESULT status = osvgpu_dxgi_present_impl(args, &runtime_called);
     osvgpu_present_trace_write(L"Present", begin.QuadPart, status, src, dst,
         args->Flags.Value, args->SrcSubResourceIndex, args->DstSubResourceIndex,
-        runtime_called, NULL);
+        runtime_called, args->hDstResource != 0, NULL);
     return status;
 }
 
@@ -1219,7 +1227,8 @@ static HRESULT APIENTRY osvgpu_dxgi_blt(DXGI_DDI_ARG_BLT *args)
     struct osvgpu_present_surface dst = osvgpu_present_surface(args->hDstResource, device);
     HRESULT status = osvgpu_dxgi_blt_impl(args);
     osvgpu_present_trace_write(L"Blt", begin.QuadPart, status, src, dst,
-        args->Flags.Value, args->SrcSubresource, args->DstSubresource, FALSE, args);
+        args->Flags.Value, args->SrcSubresource, args->DstSubresource, FALSE,
+        args->hDstResource != 0, args);
     return status;
 }
 

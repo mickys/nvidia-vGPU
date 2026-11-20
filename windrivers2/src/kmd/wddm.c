@@ -46,6 +46,7 @@ static volatile LONG osvgpu_wddm_recommend_functional_vidpn_count;
 static volatile LONG osvgpu_wddm_enum_vidpn_cofunc_count;
 static volatile LONG osvgpu_wddm_is_supported_vidpn_count;
 static volatile LONG osvgpu_wddm_present_call_count;
+static volatile LONG osvgpu_wddm_present_etw_enabled;
 static volatile LONG osvgpu_wddm_recommend_monitor_modes_count;
 static volatile LONG osvgpu_wddm_update_monitor_link_info_count;
 static volatile LONG osvgpu_wddm_scanline_call_count;
@@ -4880,9 +4881,10 @@ static NTSTATUS APIENTRY osvgpu_wddm_query_interface(
 static VOID APIENTRY osvgpu_wddm_control_etw_logging(
     IN_BOOLEAN enable, IN_ULONG flags, IN_UCHAR level)
 {
-    UNREFERENCED_PARAMETER(enable);
     UNREFERENCED_PARAMETER(flags);
-    UNREFERENCED_PARAMETER(level);
+    /* ETW level 0 collects all levels; this event is informational (4). */
+    InterlockedExchange(&osvgpu_wddm_present_etw_enabled,
+                        enable && (level == 0 || level >= 4));
 }
 
 static NTSTATUS APIENTRY osvgpu_wddm_escape(
@@ -6579,6 +6581,34 @@ static BOOLEAN osvgpu_wddm_present_rect_valid(
         (ULONG)rect->bottom <= allocation->desc.height;
 }
 
+typedef struct osvgpu_wddm_present_operand {
+    ULONGLONG gpu_va;
+    ULONG width, height, pitch, bytes, format, layout;
+} osvgpu_wddm_present_operand;
+
+typedef struct osvgpu_wddm_present_event {
+    LONGLONG begin_qpc, end_qpc;
+    ULONG sequence, flags, status, src_count, dst_count;
+    ULONG subrect_count, first, emitted;
+    RECT src_rect, dst_rect, first_emitted_rect;
+    osvgpu_wddm_present_operand src, dst;
+} osvgpu_wddm_present_event;
+
+static const GUID osvgpu_wddm_present_event_guid =
+    {0x0d2ea40c, 0x525e, 0x4c64, {0xbd, 0x06, 0x36, 0xe9, 0x11, 0x26, 0x65, 0x9c}};
+
+C_ASSERT(sizeof(osvgpu_wddm_present_event) == 160);
+
+static osvgpu_wddm_present_operand osvgpu_wddm_present_describe(
+    const osvgpu_wddm_allocation *allocation)
+{
+    if (!allocation || allocation->magic != OSVGPU_WDDM_ALLOCATION_MAGIC)
+        return (osvgpu_wddm_present_operand){0};
+    return (osvgpu_wddm_present_operand){allocation->gpu_virtual_address,
+        allocation->desc.width, allocation->desc.height, allocation->desc.pitch,
+        allocation->desc.allocation_bytes, allocation->desc.format, allocation->desc.flags};
+}
+
 /* Present generates GPU 2D DMA. Execution and fence retirement happen on
  * the same ordered queue as Render; never copy pixels in this callback. */
 static NTSTATUS APIENTRY osvgpu_wddm_present(
@@ -6586,12 +6616,14 @@ static NTSTATUS APIENTRY osvgpu_wddm_present(
 {
     osvgpu_wddm_context *context = context_handle;
     osvgpu_wddm_adapter *adapter;
-    osvgpu_wddm_allocation *source, *destination;
+    osvgpu_wddm_allocation *source = NULL, *destination = NULL;
     osvgpu_twod_surface src = {0}, dst = {0};
     osvgpu_wddm_dma_private *private_data;
     ULONG capacity, count, index, first, patch_count = 0;
     size_t used = 0, written = 0;
     NTSTATUS status = STATUS_INVALID_PARAMETER;
+    DXGKCB_LOG_ETW_EVENT log_present = NULL;
+    osvgpu_wddm_present_event event;
     ULONG sequence = InterlockedIncrement(&osvgpu_wddm_present_call_count);
     if (context == NULL || context->magic != OSVGPU_WDDM_CONTEXT_MAGIC ||
         context->device == NULL || context->device->magic != OSVGPU_WDDM_DEVICE_MAGIC ||
@@ -6600,6 +6632,14 @@ static NTSTATUS APIENTRY osvgpu_wddm_present(
         args->DmaBufferPrivateDataSize < sizeof(*private_data)) goto done;
     adapter = context->device->adapter;
     if (adapter == NULL) goto done;
+    if (ReadAcquire(&osvgpu_wddm_present_etw_enabled)) {
+        log_present = adapter->dxgk.DxgkCbLogEtwEvent;
+        if (log_present) {
+            RtlZeroMemory(&event, sizeof(event));
+            event.begin_qpc = KeQueryPerformanceCounter(NULL).QuadPart;
+            event.first = args->MultipassOffset;
+        }
+    }
     osvgpu_wddm_record_qword(L"PresentSequenceTrace", sequence);
     osvgpu_wddm_record_qword(L"PresentFlagsTrace", args->Flags.Value);
     osvgpu_wddm_record_qword(L"PresentSourceCountTrace", args->NumSrcAllocations);
@@ -6685,6 +6725,8 @@ static NTSTATUS APIENTRY osvgpu_wddm_present(
                 .PatchOffset = (ULONG)((used + OSVGPU_TWOD_RECT_SRC_ADDRESS_DWORD) * sizeof(ULONG))
             };
         }
+        if (log_present && event.emitted++ == 0)
+            event.first_emitted_rect = *r;
         used += written;
     }
     private_data = args->pDmaBufferPrivateData;
@@ -6702,6 +6744,20 @@ static NTSTATUS APIENTRY osvgpu_wddm_present(
     status = index == count ? STATUS_SUCCESS : STATUS_GRAPHICS_INSUFFICIENT_DMA_BUFFER;
 done:
     osvgpu_wddm_record_qword(L"PresentStatusTrace", (ULONG)status);
+    if (log_present) {
+        event.end_qpc = KeQueryPerformanceCounter(NULL).QuadPart;
+        event.sequence = sequence;
+        event.flags = args->Flags.Value;
+        event.status = (ULONG)status;
+        event.src_count = args->NumSrcAllocations;
+        event.dst_count = args->NumDstAllocations;
+        event.subrect_count = args->SubRectCnt;
+        event.src_rect = args->SrcRect;
+        event.dst_rect = args->DstRect;
+        event.src = osvgpu_wddm_present_describe(source);
+        event.dst = osvgpu_wddm_present_describe(destination);
+        log_present(&osvgpu_wddm_present_event_guid, 1, sizeof(event), &event);
+    }
     return status;
 }
 

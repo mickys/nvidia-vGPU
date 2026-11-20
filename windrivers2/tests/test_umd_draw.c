@@ -1378,6 +1378,7 @@ struct present_pitch_fixture {
     HRESULT present_result;
     void *source_backing;
     void *dxgi_context;
+    BOOL null_destination;
 };
 
 static HRESULT APIENTRY lock_present_pitch(HANDLE handle, D3DDDICB_LOCK *lock)
@@ -1407,7 +1408,8 @@ static HRESULT APIENTRY unlock_present_pitch(HANDLE handle, const D3DDDICB_UNLOC
 static HRESULT APIENTRY present_pitch_result(HANDLE handle, DXGIDDICB_PRESENT *present)
 {
     struct present_pitch_fixture *fixture = handle;
-    assert(present->hSrcAllocation == 888 && present->hDstAllocation == 41);
+    assert(present->hSrcAllocation == 888 &&
+        present->hDstAllocation == (fixture->null_destination ? 0u : 41u));
     assert(present->hContext == (HANDLE)1);
     assert(present->pDXGIContext == fixture->dxgi_context);
     assert(!present->BroadcastContextCount && !present->BroadcastSrcAllocation &&
@@ -1842,7 +1844,7 @@ static void check_present_event(const WCHAR *callback, const WCHAR *fields,
     WCHAR actual_callback[8];
     LONGLONG begin, end;
     int fields_offset = 0;
-    assert(swscanf(present_event, L"osvgpu-present-v1 callback=%7ls qpc=%lld,%lld %n",
+    assert(swscanf(present_event, L"osvgpu-present-v2 callback=%7ls qpc=%lld,%lld %n",
         actual_callback, &begin, &end, &fields_offset) == 3);
     assert(!wcscmp(actual_callback, callback));
     assert(app_begin <= begin && begin <= end && end <= app_end);
@@ -1850,10 +1852,20 @@ static void check_present_event(const WCHAR *callback, const WCHAR *fields,
     printf("  %ls\n", present_event);
 }
 
+static HRESULT APIENTRY allocate_present_correlation(HANDLE handle, D3DDDICB_ALLOCATE *args)
+{
+    HRESULT status = allocate_present_test(handle, args);
+    assert(SUCCEEDED(status));
+    assert(args->pAllocationInfo2[0].PrivateDriverDataSize == sizeof(osvgpu_umd_resource_desc));
+    osvgpu_umd_resource_desc *desc = args->pAllocationInfo2[0].pPrivateDriverData;
+    desc->gpu_virtual_address = 0x100001000ull;
+    return status;
+}
+
 static void test_present_correlation(void)
 {
     struct present_pitch_fixture fixture = {0};
-    D3DDDI_DEVICECALLBACKS callbacks = {.pfnAllocateCb = allocate_present_test,
+    D3DDDI_DEVICECALLBACKS callbacks = {.pfnAllocateCb = allocate_present_correlation,
         .pfnLockCb = lock_present_pitch, .pfnUnlockCb = unlock_present_pitch};
     osvgpu_umd_device device = {.magic = OSVGPU_UMD_DEVICE_HANDLE_MAGIC,
         .callbacks = &callbacks, .runtime_device.handle = &fixture,
@@ -1865,7 +1877,8 @@ static void test_present_correlation(void)
     DXGI_DDI_HRESOURCE dst = (DXGI_DDI_HRESOURCE)(ULONG_PTR)&destination;
     osvgpu_umd_standard_desc desc = {.magic = OSVGPU_WDDM_STANDARD_MAGIC,
         .version = OSVGPU_WDDM_PRIMARY_VERSION, .size = sizeof(desc),
-        .height = 192, .format = OSVGPU_ESCAPE_FORMAT_B8G8R8A8_UNORM};
+        .height = 192, .format = OSVGPU_ESCAPE_FORMAT_B8G8R8A8_UNORM,
+        .gpu_virtual_address = 0x100002000ull};
     D3DDDI_OPENALLOCATIONINFO allocation = {.hAllocation = 41,
         .pPrivateDriverData = &desc, .PrivateDriverDataSize = sizeof(desc)};
     const D3D10DDIARG_OPENRESOURCE open = {.NumAllocations = 1, .pOpenAllocationInfo = &allocation};
@@ -1912,12 +1925,12 @@ static void test_present_correlation(void)
         device.trace_present = TRUE;
         present_provider_enabled = FALSE;
         assert(osvgpu_dxgi_present(&present) == S_OK);
-        assert(present_event_count == 2 * i);
+        assert(present_event_count == 3 * i);
         assert(fixture.locks == 0 && fixture.unlocks == 0);
 
         present_provider_enabled = TRUE;
         LARGE_INTEGER begin, end;
-        WCHAR fields[256];
+        WCHAR fields[384];
         fixture.locks = fixture.unlocks = 0;
         memset(source.pixels, 0xa7, source.desc.allocation_bytes);
         memset(present_destination, 0xcc, sizeof(present_destination));
@@ -1929,8 +1942,9 @@ static void test_present_correlation(void)
         assert(present_destination[desc.pitch * 192] == 0xcc);
         swprintf(fields, ARRAYSIZE(fields),
             L"hr=0x00000000 flags=0x8 sub=0,0 src=%ux192,768,87,0,1 dst=%ux192,%u,87,0,3 "
-            L"runtime_called=0 dst_rect_present=1 dst_rect=0,0,%u,192",
-            width, width, desc.pitch, width);
+            L"runtime_called=0 dst_rect_present=1 dst_rect=0,0,%u,192 "
+            L"dst_requested=1 alloc=0x378,0x29 bytes=147456,%u gpu_va=0x100001000,0x100002000",
+            width, width, desc.pitch, width, desc.allocation_bytes);
         check_present_event(L"Blt", fields, begin.QuadPart, end.QuadPart);
 
         fixture.present_result = E_INVALIDARG;
@@ -1942,14 +1956,26 @@ static void test_present_correlation(void)
         assert(fixture.locks == 0 && fixture.unlocks == 0);
         swprintf(fields, ARRAYSIZE(fields),
             L"hr=0x80070057 flags=0x1 sub=0,0 src=%ux192,768,87,0,1 dst=%ux192,%u,87,0,3 "
-            L"runtime_called=1 dst_rect_present=0 dst_rect=0,0,0,0",
-            width, width, desc.pitch);
+            L"runtime_called=1 dst_rect_present=0 dst_rect=0,0,0,0 "
+            L"dst_requested=1 alloc=0x378,0x29 bytes=147456,%u gpu_va=0x100001000,0x100002000",
+            width, width, desc.pitch, desc.allocation_bytes);
         check_present_event(L"Present", fields, begin.QuadPart, end.QuadPart);
         fixture.present_result = S_OK;
-        assert(present_event_count == 2 * (i + 1));
+        fixture.null_destination = TRUE;
+        present.hDstResource = 0;
+        assert(QueryPerformanceCounter(&begin));
+        assert(osvgpu_dxgi_present(&present) == S_OK);
+        assert(QueryPerformanceCounter(&end));
+        swprintf(fields, ARRAYSIZE(fields),
+            L"hr=0x00000000 flags=0x1 sub=0,0 src=%ux192,768,87,0,1 dst=0x0,0,0,0,0 "
+            L"runtime_called=1 dst_rect_present=0 dst_rect=0,0,0,0 "
+            L"dst_requested=0 alloc=0x378,0x0 bytes=147456,0 gpu_va=0x100001000,0x0", width);
+        check_present_event(L"Present", fields, begin.QuadPart, end.QuadPart);
+        fixture.null_destination = FALSE;
+        assert(present_event_count == 3 * (i + 1));
         assert(VirtualFree(source.pixels, 0, MEM_RELEASE));
     }
-    assert(fixture.presents == 6);
+    assert(fixture.presents == 8);
     present_provider_enabled = FALSE;
     osvgpu_present_trace_handle = 0;
 }

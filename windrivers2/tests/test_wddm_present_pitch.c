@@ -48,6 +48,7 @@ static unsigned owned_unmaps, owned_page_frees, owned_mdl_frees;
 static unsigned freed_backings;
 static volatile LONG osvgpu_wddm_allocation_callback_sequence;
 static volatile LONG osvgpu_wddm_present_call_count;
+static volatile LONG osvgpu_wddm_present_etw_enabled;
 static volatile LONG osvgpu_wddm_qai_sequence;
 static volatile LONG osvgpu_wddm_source_address_count;
 static unsigned setup_calls, owned_calls, external_calls, published;
@@ -74,6 +75,15 @@ static void query_time(PLARGE_INTEGER time)
 }
 
 #define KeQuerySystemTimePrecise query_time
+
+static LARGE_INTEGER present_clock(PLARGE_INTEGER frequency)
+{
+    static LONGLONG tick;
+    CHECK(!frequency);
+    return (LARGE_INTEGER){.QuadPart = ++tick};
+}
+
+#define KeQueryPerformanceCounter present_clock
 
 static NTSTATUS osvgpu_wddm_mode_result(ULONG operation, NTSTATUS status)
 {
@@ -184,6 +194,30 @@ static void free_owned_mdl(PMDL mdl);
 } while (0)
 
 #include "present_callbacks.inc"
+
+static osvgpu_wddm_present_event present_event;
+static unsigned present_events;
+
+static VOID APIENTRY capture_present_event(const GUID *guid, UCHAR type,
+    USHORT bytes, PVOID data)
+{
+    CHECK(!memcmp(guid, &osvgpu_wddm_present_event_guid, sizeof(*guid)));
+    CHECK(type == 1 && bytes == sizeof(present_event));
+    memcpy(&present_event, data, bytes);
+    CHECK(present_event.begin_qpc < present_event.end_qpc);
+    CHECK(present_event.sequence == (ULONG)osvgpu_wddm_present_call_count);
+    ++present_events;
+    printf("KMD Present ETW seq=%lu flags=%#lx status=%08lx "
+           "src=%ux%u,%u,%#llx dst=%ux%u,%u,%#llx first=%lu emitted=%lu "
+           "src_origin=%ld,%ld dst_origin=%ld,%ld first_dst_origin=%ld,%ld\n",
+        present_event.sequence, present_event.flags, present_event.status,
+        present_event.src.width, present_event.src.height, present_event.src.pitch,
+        present_event.src.gpu_va, present_event.dst.width, present_event.dst.height,
+        present_event.dst.pitch, present_event.dst.gpu_va, present_event.first,
+        present_event.emitted, present_event.src_rect.left, present_event.src_rect.top,
+        present_event.dst_rect.left, present_event.dst_rect.top,
+        present_event.first_emitted_rect.left, present_event.first_emitted_rect.top);
+}
 
 static void unmap_owned(PVOID address, PMDL mdl)
 {
@@ -325,6 +359,7 @@ static void present(osvgpu_wddm_context *context, osvgpu_wddm_allocation *source
     DXGKARG_PRESENT args = {.pDmaBuffer = dma, .DmaSize = sizeof(dma),
         .pDmaBufferPrivateData = &private_data, .DmaBufferPrivateDataSize = sizeof(private_data),
         .pAllocationList = allocations, .pPatchLocationListOut = patches,
+        .NumSrcAllocations = 1, .NumDstAllocations = destination != NULL,
         .PatchLocationListOutSize = RTL_NUMBER_OF(patches),
         .SrcRect = {0, 0, min(300u, source->desc.width), min(300u, source->desc.height)},
         .DstRect = {0, 0, min(300u, source->desc.width), min(300u, source->desc.height)}};
@@ -333,7 +368,8 @@ static void present(osvgpu_wddm_context *context, osvgpu_wddm_allocation *source
     const unsigned old_setup = setup_calls;
     NTSTATUS status = osvgpu_wddm_present(context, &args);
     printf("Present src=%u dst=%u status=%08lx DMA=%lu\n",
-        source->desc.pitch, destination->desc.pitch, (ULONG)status, private_data.dma_bytes);
+        source->desc.pitch, destination ? destination->desc.pitch : 0,
+        (ULONG)status, private_data.dma_bytes);
     CHECK(status == expected);
     CHECK(present_status_trace == (ULONG)expected);
     if (expected == STATUS_SUCCESS) {
@@ -391,6 +427,7 @@ static void replay_present_copy(const ULONG *dma, const ULONG *source, ULONG *de
 
 static void check_partial_present(osvgpu_wddm_context *context)
 {
+    context->device->adapter->dxgk.DxgkCbLogEtwEvent = capture_present_event;
     ULONG source_pixels[8 * 32], destination_pixels[9 * 48];
     MDL source_mdl = {0}, destination_mdl = {0};
     osvgpu_wddm_allocation source = {.magic = OSVGPU_WDDM_ALLOCATION_MAGIC,
@@ -420,6 +457,7 @@ static void check_partial_present(osvgpu_wddm_context *context)
     for (ULONG i = 0; i < RTL_NUMBER_OF(destination_pixels); ++i)
         destination_pixels[i] = 0x12340000u + i;
 
+    osvgpu_wddm_control_etw_logging(TRUE, 0, 0);
     for (ULONG pass = 0; pass < RTL_NUMBER_OF(regions); ++pass) {
         args.pDmaBuffer = dma;
         args.pPatchLocationListOut = patches;
@@ -429,8 +467,14 @@ static void check_partial_present(osvgpu_wddm_context *context)
         CHECK(args.pDmaBuffer == dma + 49 &&
             args.pPatchLocationListOut == patches + RTL_NUMBER_OF(patches));
         CHECK(dma[11] == 0 && dma[12] == 0x200000 && dma[30] == 0 && dma[31] == 0x100000);
+        CHECK(present_event.first == pass && present_event.subrect_count == 2);
+        CHECK(present_event.emitted == 1 &&
+              !memcmp(&present_event.first_emitted_rect, &regions[pass], sizeof(RECT)));
+        CHECK(!memcmp(&present_event.src_rect, &args.SrcRect, sizeof(RECT)) &&
+              !memcmp(&present_event.dst_rect, &args.DstRect, sizeof(RECT)));
         replay_present_copy(dma, source_pixels, destination_pixels);
     }
+    osvgpu_wddm_control_etw_logging(FALSE, 0, 0);
     /* Destination-indexed oracle, independent of DMA decoding and DDI rect arithmetic. */
     for (ULONG y = 0; y < 9; ++y)
         for (ULONG x = 0; x < 48; ++x) {
@@ -688,8 +732,10 @@ static void check_system_display_offset(void)
     printf("System-display destination offsets, clipping, padding and invalid bounds pass\n");
 }
 
-static void check_shared_primary(osvgpu_wddm_context *context, ULONG width)
+static void check_shared_primary(osvgpu_wddm_context *context,
+    osvgpu_wddm_allocation *ordinary)
 {
+    const ULONG width = ordinary->desc.width;
     osvgpu_wddm_device *device = context->device;
     osvgpu_wddm_adapter *adapter = device->adapter;
     D3DKMDT_SHAREDPRIMARYSURFACEDATA primary = {width, 192, D3DDDIFMT_A8R8G8B8};
@@ -717,7 +763,38 @@ static void check_shared_primary(osvgpu_wddm_context *context, ULONG width)
     CHECK(osvgpu_wddm_get_standard_allocation_driver_data(adapter, &args) == STATUS_SUCCESS);
     CHECK(shadow.Pitch == 768 && desc.pitch == 768);
     osvgpu_wddm_allocation *source = create_and_open(device, &desc, sizeof(desc), 768, TRUE);
-    present(context, source, target, width == 184 ? STATUS_INVALID_PARAMETER : STATUS_SUCCESS);
+    const NTSTATUS expected = width == 184 ? STATUS_INVALID_PARAMETER : STATUS_SUCCESS;
+    const unsigned old_events = present_events;
+    adapter->dxgk.DxgkCbLogEtwEvent = capture_present_event;
+    CHECK(!osvgpu_wddm_present_etw_enabled);
+    present(context, source, target, expected);
+    osvgpu_wddm_control_etw_logging(TRUE, 0, 3);
+    present(context, source, target, expected);
+    CHECK(present_events == old_events);
+    osvgpu_wddm_control_etw_logging(TRUE, 0, 4);
+    present(context, source, target, expected);
+    /* The helper repeats rejections with zero DMA space to check precedence. */
+    const unsigned expected_events = old_events + (expected == STATUS_SUCCESS ? 1 : 2);
+    CHECK(present_events == expected_events && present_event.status == (ULONG)expected);
+    CHECK(present_event.src.gpu_va == source->gpu_virtual_address &&
+          present_event.dst.gpu_va == target->gpu_virtual_address);
+    CHECK(present_event.src.width == width && present_event.dst.width == width &&
+          present_event.src.pitch == 768 && present_event.dst.pitch == width * 4 &&
+          present_event.dst.bytes == target->desc.allocation_bytes);
+    CHECK(present_event.emitted == (expected == STATUS_SUCCESS));
+    present(context, source, NULL, STATUS_INVALID_HANDLE);
+    CHECK(present_events == expected_events + 2 && present_event.dst_count == 0 &&
+          present_event.src.gpu_va == source->gpu_virtual_address &&
+          !present_event.dst.gpu_va && !present_event.dst.pitch && !present_event.emitted);
+    present(context, ordinary, source, STATUS_SUCCESS);
+    CHECK(present_events == expected_events + 3 && present_event.emitted == 1 &&
+          present_event.src.gpu_va == ordinary->gpu_virtual_address &&
+          present_event.dst.gpu_va == source->gpu_virtual_address &&
+          present_event.src.width == width && present_event.dst.width == width &&
+          present_event.src.pitch == 768 && present_event.dst.pitch == 768);
+    osvgpu_wddm_control_etw_logging(FALSE, 0, 4);
+    present(context, source, target, expected);
+    CHECK(present_events == expected_events + 3);
 
     /* The system-display callback uses independent row strides. Test clipped
      * right and bottom edges and verify the following backing byte is untouched. */
@@ -1033,10 +1110,9 @@ void mainCRTStartup(void)
         CHECK(ordinary->desc.format == OSVGPU_ESCAPE_FORMAT_B8G8R8A8_UNORM);
         CHECK(ordinary->desc.allocation_bytes == 147456);
         printf("G01 ordinary KMD alias width=%lu pitch=768 bytes=147456 same backing\n", width);
+        check_shared_primary(&context, ordinary);
     }
     check_partial_present(&context);
-    check_shared_primary(&context, 184);
-    check_shared_primary(&context, 192);
     check_system_display_offset();
     const ULONG resize_widths[] = {192, 184, 192};
     const ULONG fixed_widths[] = {800, 800};
