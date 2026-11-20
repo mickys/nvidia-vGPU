@@ -1,0 +1,123 @@
+#include <float.h>
+#include <math.h>
+#include <stdio.h>
+
+#include "osvgpu/texture.h"
+
+typedef int BOOL;
+typedef int32_t INT;
+typedef uint32_t UINT;
+typedef float FLOAT;
+enum { FALSE, TRUE };
+
+typedef struct {
+    UINT Filter, AddressU, AddressV, AddressW;
+    FLOAT MinLOD, MaxLOD, MipLODBias;
+} D3D10_DDI_SAMPLER_DESC;
+
+#include "sampler_packet.inc"
+
+_Static_assert(FLT_RADIX == 2 && FLT_MANT_DIG == 24 && FLT_MAX_EXP == 128 &&
+               FLT_MIN_EXP == -125, "binary32 float required");
+_Static_assert(DBL_MANT_DIG >= 53, "at least binary64 precision required");
+
+enum { BIAS_MIN = -4096, LOD_MAX = 4095 };
+
+static unsigned checks;
+static unsigned mismatches;
+
+/* The positive magnitude enters code n at the exact rational (2n-1)/512.
+ * These small integer numerators and power-of-two divisions are exact. */
+static float threshold(int code)
+{
+    return ldexpf((float)(2 * code - 1), -9);
+}
+
+static int exact_magnitude(float magnitude, int max_code)
+{
+    int low = 0;
+    int high = max_code;
+    while (low < high) {
+        int middle = (low + high + 1) / 2;
+        if (magnitude < threshold(middle))
+            high = middle - 1;
+        else
+            low = middle;
+    }
+    return low;
+}
+
+static float code_value(int code)
+{
+    return ldexpf((float)code, -8);
+}
+
+static void check(float bias, float clamp)
+{
+    D3D10_DDI_SAMPLER_DESC desc = {
+        .AddressU = 1, .AddressV = 1, .AddressW = 1,
+        .MinLOD = clamp, .MaxLOD = clamp, .MipLODBias = bias,
+    };
+    struct osvgpu_texture_sampler sampler = {0};
+    const int expected_accept = bias >= code_value(BIAS_MIN) &&
+                                bias <= code_value(LOD_MAX);
+    const int accepted = osvgpu_sampler_packet(&desc, &sampler);
+    ++checks;
+    if (accepted != expected_accept) {
+        ++mismatches;
+        fprintf(stderr, "bias=%a clamp=%a accepted=%d expected=%d\n",
+                bias, clamp, accepted, expected_accept);
+        return;
+    }
+    if (!accepted)
+        return;
+
+    const int expected_bias = bias < 0 ? -exact_magnitude(-bias, -BIAS_MIN) :
+                                         exact_magnitude(bias, LOD_MAX);
+    const unsigned expected_clamp = exact_magnitude(clamp, LOD_MAX);
+    uint32_t words[8] = {0};
+    const int header_status = osvgpu_sampler_header(&sampler, words);
+    const unsigned encoded_bias = (words[1] >> 12) & 0x1fff;
+    const unsigned expected_encoding = (uint32_t)expected_bias & 0x1fff;
+    if (header_status || sampler.lod_bias != expected_bias ||
+        encoded_bias != expected_encoding || sampler.min_lod != expected_clamp ||
+        sampler.max_lod != expected_clamp) {
+        ++mismatches;
+        fprintf(stderr, "bias=%a clamp=%a: bias code=%d expected=%d, "
+                "encoded bias=%#x expected=%#x, min/max=%u/%u expected=%u, header=%d\n",
+                bias, clamp, sampler.lod_bias, expected_bias, encoded_bias,
+                expected_encoding, sampler.min_lod, sampler.max_lod,
+                expected_clamp, header_status);
+    }
+}
+
+static void check_neighborhood(float value, int is_clamp)
+{
+    const float samples[] = {nextafterf(value, -INFINITY), value,
+                             nextafterf(value, INFINITY)};
+    for (unsigned i = 0; i < sizeof(samples) / sizeof(samples[0]); ++i) {
+        if (is_clamp)
+            check(0, samples[i]);
+        else
+            check(samples[i], 0);
+    }
+}
+
+int main(void)
+{
+    for (int code = 1; code <= -BIAS_MIN; ++code)
+        check_neighborhood(-threshold(code), 0);
+    for (int code = 1; code <= LOD_MAX; ++code) {
+        check_neighborhood(threshold(code), 0);
+        check_neighborhood(threshold(code), 1);
+    }
+    check_neighborhood(code_value(BIAS_MIN), 0);
+    check_neighborhood(code_value(LOD_MAX), 0);
+    check_neighborhood(0.0f, 0);
+    check(-0.0f, 0);
+    check_neighborhood(0.0f, 1);
+    check_neighborhood(code_value(LOD_MAX), 1);
+
+    printf("sampler LOD: %u checks, %u mismatches\n", checks, mismatches);
+    return mismatches != 0;
+}
