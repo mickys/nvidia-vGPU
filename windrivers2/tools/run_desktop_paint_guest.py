@@ -157,6 +157,7 @@ ConvertTo-Json -InputObject $files -Compress
             report["frames"], report["tail"] = recover_frames(stream)
     else:
         report["read_error"] = "result.frames absent"
+    report["missing_files"] = [name for name in FILES if name not in inventory]
     save_json(run / "report.json", report)
 
     probe = report["probe"]
@@ -167,6 +168,10 @@ ConvertTo-Json -InputObject $files -Compress
         PureWindowsPath(probe["executable"]) != remote / PROBE
     ):
         raise RuntimeError("Launched probe identity mismatch. Guest evidence retained.")
+
+    if probe["probe_pid"] is not None and report["missing_files"]:
+        missing = ", ".join(report["missing_files"])
+        raise RuntimeError(f"Missing probe evidence: {missing}. Guest evidence retained.")
 
     powershell(args.domain, run, "cleanup", setup + """
 if ((Get-ScheduledTask -TaskName $t).State -ne 'Ready') { throw 'Task is not idle' }
