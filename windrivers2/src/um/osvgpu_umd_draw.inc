@@ -381,7 +381,22 @@ static HRESULT osvgpu_build_draw_internal(osvgpu_umd_device *device,UINT count,U
     HRESULT status;
     if(!device->context_created) return OSVGPU_DRAW_REJECTION();
     if(!osvgpu_draw_profile(device)) return OSVGPU_DRAW_REJECTION();
-    const BOOL depth_only=!device->render_target_count && device->depth_view;
+    /* A null PS produces no color output. Keep the runtime's RTV binding
+     * intact and submit just the single-sample depth/stencil work. */
+    const BOOL null_ps_with_rtv = !ps && device->render_target_count == 1 && device->depth_view;
+    if (null_ps_with_rtv) {
+        if (device->blend_state && device->blend_state->desc.AlphaToCoverageEnable)
+            return OSVGPU_DRAW_REJECTION();
+        const osvgpu_umd_resource *color = view ? view->resource : NULL;
+        const osvgpu_umd_resource *depth = device->depth_view->resource;
+        if (msaa || !color || !color->allocated || color->device != device || !depth ||
+            view->layer || !osvgpu_color_texel_bytes(color->desc.format) ||
+            max(1u, color->desc.width >> view->mip) != depth->desc.width ||
+            max(1u, color->desc.height >> view->mip) != depth->desc.height)
+            return OSVGPU_DRAW_REJECTION();
+    }
+    const BOOL depth_only = device->depth_view &&
+        (!device->render_target_count || null_ps_with_rtv);
     const BOOL mrt = device->render_target_count > 1;
     if(device->render_target_count > OSVGPU_DRAW_COLOR_TARGETS)
         return OSVGPU_DRAW_REJECTION();
