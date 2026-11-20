@@ -2081,7 +2081,12 @@ static BOOL osvgpu_validate_bc_resource(const osvgpu_umd_device *device,
     return TRUE;
 }
 
-/* A private depth-only R32_TYPELESS resource has one supported view: D32_FLOAT. */
+#ifndef OSVGPU_INTERNAL_D32_SHADOW_STORAGE
+#define OSVGPU_INTERNAL_D32_SHADOW_STORAGE 0
+#endif
+
+/* The stock shadow writer uses the existing uncompressed D32 backing.
+ * Shader-resource view admission still needs a qualified depth read path. */
 static DXGI_FORMAT osvgpu_depth_storage_format(DXGI_FORMAT format)
 {
     return format == DXGI_FORMAT_R32_TYPELESS ? DXGI_FORMAT_D32_FLOAT : format;
@@ -2210,12 +2215,15 @@ static SIZE_T APIENTRY osvgpu_calc_private_resource_size(
     }
     const DXGI_FORMAT depth_format = osvgpu_depth_storage_format(args->Format);
     if (osvgpu_depth_sample_bytes(depth_format)) {
+        const BOOL shadow_storage = OSVGPU_INTERNAL_D32_SHADOW_STORAGE &&
+            args->Format == DXGI_FORMAT_R32_TYPELESS && args->SampleDesc.Count == 1 &&
+            args->BindFlags == (D3D10_DDI_BIND_DEPTH_STENCIL | D3D10_DDI_BIND_SHADER_RESOURCE);
         struct osvgpu_mip_level level;
         if (!args->pMipInfoList || args->MipLevels != 1 || args->ArraySize != 1 ||
             (args->SampleDesc.Count != 1 &&
              !(args->SampleDesc.Count == 4 && args->Format == DXGI_FORMAT_D24_UNORM_S8_UINT)) ||
             args->SampleDesc.Quality || args->Usage != D3D10_DDI_USAGE_DEFAULT ||
-            args->BindFlags != D3D10_DDI_BIND_DEPTH_STENCIL ||
+            (!shadow_storage && args->BindFlags != D3D10_DDI_BIND_DEPTH_STENCIL) ||
             args->MapFlags || args->MiscFlags || args->pPrimaryDesc ||
             args->pInitialDataUP || args->pMipInfoList[0].TexelDepth != 1 ||
             (args->SampleDesc.Count == 4 ?
