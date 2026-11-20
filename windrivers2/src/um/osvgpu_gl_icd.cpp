@@ -16,6 +16,7 @@
 #include <utility>
 #include <cstdint>
 #include <climits>
+#include <cwchar>
 #include "osvgpu_gl_icd_abi.h"
 
 // Experimental amd64 ICD for immediate-mode fixed-function rendering and swap.
@@ -590,6 +591,43 @@ struct ListLock {
     }
 };
 
+// Window color/depth storage has a lifetime independent of an HDC alias.
+struct Drawable {
+    HWND window;
+    Drawable *next = nullptr;
+    IDXGISwapChain *swap = nullptr;
+    ID3D11Texture2D *target = nullptr, *readback = nullptr;
+    ID3D11RenderTargetView *view = nullptr, *srgb_view = nullptr;
+    ID3D11DepthStencilView *depth_view = nullptr;
+    ID3D11Texture2D *stencil_readback = nullptr;
+    UINT stencil_byte = 0;
+    UINT width = 0, height = 0;
+    bool has_pixels = false;
+
+    void release_buffers()
+    {
+        if (depth_view) depth_view->Release();
+        if (stencil_readback) stencil_readback->Release();
+        if (srgb_view) srgb_view->Release();
+        if (view) view->Release();
+        if (readback) readback->Release();
+        if (target) target->Release();
+        depth_view = nullptr;
+        stencil_readback = nullptr;
+        srgb_view = nullptr;
+        view = nullptr;
+        readback = nullptr;
+        target = nullptr;
+        has_pixels = false;
+    }
+
+    ~Drawable()
+    {
+        release_buffers();
+        if (swap) swap->Release();
+    }
+};
+
 struct Context {
     HDC dc;
     const int pixel_format;
@@ -598,8 +636,6 @@ struct Context {
     bool bound = false;
     ID3D11Device *device = nullptr;
     ID3D11DeviceContext *immediate = nullptr;
-    ID3D11Texture2D *target = nullptr, *readback = nullptr;
-    ID3D11RenderTargetView *view = nullptr, *srgb_view = nullptr;
     ID3D11BlendState *blend_state = nullptr;
     bool framebuffer_srgb = false, blend = false;
     bool stipple_enabled = false;
@@ -610,9 +646,6 @@ struct Context {
     }();
     AlphaTest alpha_test;
     GLenum blend_src = GL_ONE, blend_dst = GL_ZERO;
-    ID3D11DepthStencilView *depth_view = nullptr;
-    ID3D11Texture2D *stencil_readback = nullptr;
-    UINT stencil_byte = 0;
     ID3D11DepthStencilState *depth_state = nullptr;
     bool depth_test = false;
     bool depth_write = true;
@@ -623,7 +656,9 @@ struct Context {
     GLenum draw_buffer = GL_BACK, read_buffer = GL_BACK;
     ScissorState scissor;
     IDXGIFactory1 *factory = nullptr;
-    IDXGISwapChain *swap = nullptr;
+    Drawable *drawable = nullptr, *drawables = nullptr;
+    wchar_t drawable_property[64] = {};
+    HMONITOR device_monitor = nullptr;
     ID3D11VertexShader *vs = nullptr;
     ID3D11PixelShader *pixel_shaders[2][2][2][2][static_cast<unsigned>(TextureMode::count)] = {};
     ID3D11Buffer *fragment_buffer = nullptr;
@@ -676,8 +711,36 @@ struct Context {
 
     Context(HDC dc, int format) : dc(dc), pixel_format(format)
     {
+        std::swprintf(drawable_property, ARRAYSIZE(drawable_property), L"OSVGPU.GL.Drawable.%p",
+                      static_cast<void *>(this));
         for (unsigned i = 0; i < 3; ++i)
             lights[0].diffuse[i] = lights[0].specular[i] = 1;
+    }
+
+    Drawable *find_drawable(HWND window) const
+    {
+        for (auto *d = drawables; d; d = d->next)
+            if (d->window == window && GetPropW(window, drawable_property) == d)
+                return d;
+        return nullptr;
+    }
+
+    void retire_drawables()
+    {
+        for (auto **link = &drawables; *link;) {
+            auto *d = *link;
+            if (d != drawable && GetPropW(d->window, drawable_property) != d) {
+                *link = d->next;
+                delete d;
+            } else {
+                link = &d->next;
+            }
+        }
+    }
+
+    void flush_binding()
+    {
+        if (immediate) immediate->Flush();
     }
 
     bool *capability(GLenum cap)
@@ -758,7 +821,6 @@ struct Context {
         *out = state;
         return S_OK;
     }
-    UINT width = 0, height = 0;
     std::array<GLclampd, 2> depth_range = {0, 1};
     bool viewport_set = false;
     GLint viewport_x = 0, viewport_y = 0;
@@ -782,15 +844,14 @@ struct Context {
     GLfloat vertex_color[4] = {1, 1, 1, 1};
     bool drawing = false;
     bool tried_draw = false;
-    bool tried_surface = false;
-    DWORD surface_error = ERROR_SUCCESS;
+    bool tried_device = false;
+    DWORD device_error = ERROR_SUCCESS;
     GLfloat color[4] = {};
     GLenum error = GL_NO_ERROR;
-    bool has_pixels = false;
 
     ID3D11RenderTargetView *color_view() const
     {
-        return framebuffer_srgb && srgb_view ? srgb_view : view;
+        return framebuffer_srgb && drawable->srgb_view ? drawable->srgb_view : drawable->view;
     }
 
     void invalidate_blend_state()
@@ -800,24 +861,6 @@ struct Context {
     }
 
     HRESULT acquire_blend_state();
-
-    void release_buffers()
-    {
-        if (immediate && view) immediate->OMSetRenderTargets(0, nullptr, nullptr);
-        if (depth_view) depth_view->Release();
-        if (stencil_readback) stencil_readback->Release();
-        if (srgb_view) srgb_view->Release();
-        if (view) view->Release();
-        if (readback) readback->Release();
-        if (target) target->Release();
-        depth_view = nullptr;
-        stencil_readback = nullptr;
-        srgb_view = nullptr;
-        view = nullptr;
-        readback = nullptr;
-        target = nullptr;
-        has_pixels = false;
-    }
 
     ~Context()
     {
@@ -848,8 +891,13 @@ struct Context {
         for (auto *sampler : samplers)
             if (sampler) sampler->Release();
         if (vs) vs->Release();
-        release_buffers();
-        if (swap) swap->Release();
+        while (drawables) {
+            auto *d = drawables;
+            drawables = d->next;
+            if (GetPropW(d->window, drawable_property) == d)
+                RemovePropW(d->window, drawable_property);
+            delete d;
+        }
         if (immediate) immediate->Release();
         if (device) device->Release();
         if (factory) factory->Release();
@@ -861,9 +909,9 @@ struct Context {
 
     D3D11_RECT drawable_scissor() const
     {
-        const auto clamp_x = [&](INT64 x) { return static_cast<LONG>(std::clamp<INT64>(x, 0, width)); };
-        const auto clamp_y = [&](INT64 y) { return static_cast<LONG>(std::clamp<INT64>(y, 0, height)); };
-        const INT64 top = static_cast<INT64>(height) - scissor.y;
+        const auto clamp_x = [&](INT64 x) { return static_cast<LONG>(std::clamp<INT64>(x, 0, drawable->width)); };
+        const auto clamp_y = [&](INT64 y) { return static_cast<LONG>(std::clamp<INT64>(y, 0, drawable->height)); };
+        const INT64 top = static_cast<INT64>(drawable->height) - scissor.y;
         return {clamp_x(scissor.x), clamp_y(top - scissor.height),
                 clamp_x(static_cast<INT64>(scissor.x) + scissor.width), clamp_y(top)};
     }
@@ -906,7 +954,7 @@ struct Context {
         return device->CreateDepthStencilState(&desc, &depth_state);
     }
 
-    DWORD initialize_swap_chain(HWND window, UINT client_width, UINT client_height)
+    DWORD initialize_device(HWND window)
     {
         HRESULT hr = CreateDXGIFactory1(__uuidof(IDXGIFactory1),
                                         reinterpret_cast<void **>(&factory));
@@ -951,9 +999,19 @@ struct Context {
             if (!(support & D3D11_FORMAT_SUPPORT_DEPTH_STENCIL))
                 return static_cast<DWORD>(DXGI_ERROR_UNSUPPORTED);
         }
-        width = client_width;
-        height = client_height;
+        device_monitor = MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST);
+        return ERROR_SUCCESS;
+    }
 
+    void release_buffers()
+    {
+        if (immediate && drawable->view)
+            immediate->OMSetRenderTargets(0, nullptr, nullptr);
+        drawable->release_buffers();
+    }
+
+    DWORD initialize_swap_chain(UINT width, UINT height)
+    {
         // Draw directly into the window's DXGI back buffer.
         DXGI_SWAP_CHAIN_DESC swap_desc = {};
         swap_desc.BufferDesc.Width = width;
@@ -962,23 +1020,25 @@ struct Context {
         swap_desc.SampleDesc.Count = 1;
         swap_desc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
         swap_desc.BufferCount = 1;
-        swap_desc.OutputWindow = window;
+        swap_desc.OutputWindow = drawable->window;
         swap_desc.Windowed = TRUE;
         swap_desc.SwapEffect = DXGI_SWAP_EFFECT_DISCARD;
-        hr = factory->CreateSwapChain(device, &swap_desc, &swap);
+        const HRESULT hr = factory->CreateSwapChain(device, &swap_desc, &drawable->swap);
         if (FAILED(hr))
             return static_cast<DWORD>(hr);
+        drawable->width = width;
+        drawable->height = height;
         factory->MakeWindowAssociation(swap_desc.OutputWindow, DXGI_MWA_NO_ALT_ENTER);
         return ERROR_SUCCESS;
     }
 
     DWORD acquire_buffers()
     {
-        HRESULT hr = swap->GetBuffer(0, __uuidof(ID3D11Texture2D),
-                             reinterpret_cast<void **>(&target));
+        HRESULT hr = drawable->swap->GetBuffer(0, __uuidof(ID3D11Texture2D),
+                             reinterpret_cast<void **>(&drawable->target));
         if (FAILED(hr))
             return static_cast<DWORD>(hr);
-        hr = device->CreateRenderTargetView(target, nullptr, &view);
+        hr = device->CreateRenderTargetView(drawable->target, nullptr, &drawable->view);
         if (FAILED(hr)) {
             release_buffers();
             return static_cast<DWORD>(hr);
@@ -988,19 +1048,19 @@ struct Context {
             D3D11_RENDER_TARGET_VIEW_DESC srgb_desc = {};
             srgb_desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
             srgb_desc.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2D;
-            hr = device->CreateRenderTargetView(target, &srgb_desc, &srgb_view);
+            hr = device->CreateRenderTargetView(drawable->target, &srgb_desc, &drawable->srgb_view);
             if (FAILED(hr)) {
                 release_buffers();
                 return static_cast<DWORD>(hr);
             }
         }
         D3D11_TEXTURE2D_DESC desc = {};
-        target->GetDesc(&desc);
+        drawable->target->GetDesc(&desc);
         desc.Usage = D3D11_USAGE_STAGING;
         desc.BindFlags = 0;
         desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
         desc.MiscFlags = 0;
-        hr = device->CreateTexture2D(&desc, nullptr, &readback);
+        hr = device->CreateTexture2D(&desc, nullptr, &drawable->readback);
         if (FAILED(hr)) {
             release_buffers();
             return static_cast<DWORD>(hr);
@@ -1013,7 +1073,7 @@ struct Context {
             ID3D11Texture2D *depth = nullptr;
             hr = device->CreateTexture2D(&desc, nullptr, &depth);
             if (SUCCEEDED(hr)) {
-                hr = device->CreateDepthStencilView(depth, nullptr, &depth_view);
+                hr = device->CreateDepthStencilView(depth, nullptr, &drawable->depth_view);
                 depth->Release();
             }
             if (FAILED(hr)) {
@@ -1026,19 +1086,19 @@ struct Context {
 
     DWORD resize_buffers(UINT new_width, UINT new_height)
     {
-        if (new_width == width && new_height == height)
-            return readback ? ERROR_SUCCESS : acquire_buffers();
+        if (new_width == drawable->width && new_height == drawable->height)
+            return drawable->readback ? ERROR_SUCCESS : acquire_buffers();
         if (!viewport_set) {
             viewport_set = true;
-            viewport_width = width;
-            viewport_height = height;
+            viewport_width = drawable->width;
+            viewport_height = drawable->height;
         }
         release_buffers();
-        const HRESULT hr = swap->ResizeBuffers(0, new_width, new_height, DXGI_FORMAT_UNKNOWN, 0);
+        const HRESULT hr = drawable->swap->ResizeBuffers(0, new_width, new_height, DXGI_FORMAT_UNKNOWN, 0);
         if (FAILED(hr))
             return static_cast<DWORD>(hr);
-        width = new_width;
-        height = new_height;
+        drawable->width = new_width;
+        drawable->height = new_height;
         return acquire_buffers();
     }
 
@@ -1216,7 +1276,7 @@ HRESULT Context::draw_clear(const D3D11_RECT &rect, bool color_clear, UINT aspec
         immediate->OMSetBlendState(write_mask_state, nullptr, UINT_MAX);
         immediate->OMSetDepthStencilState(state, static_cast<UINT8>(stencil.clear_value));
         immediate->OMSetRenderTargets(color_clear ? 1 : 0, color_clear ? &rtv : nullptr,
-                                      aspects ? depth_view : nullptr);
+                                      aspects ? drawable->depth_view : nullptr);
         immediate->Draw(ARRAYSIZE(vertices), 0);
     }
     if (write_mask_state) write_mask_state->Release();
@@ -1389,7 +1449,10 @@ bool recording_primitive()
 
 DWORD prepare_surface_status()
 {
-    const HWND window = WindowFromDC(current->dc);
+    auto *drawable = current->drawable;
+    const HWND window = drawable->window;
+    if (WindowFromDC(current->dc) != window || GetPropW(window, current->drawable_property) != drawable)
+        return ERROR_INVALID_WINDOW_HANDLE;
     RECT client = {};
     const BOOL valid_client = GetClientRect(window, &client);
     if (!valid_client || client.right <= 0 || client.bottom <= 0) {
@@ -1400,12 +1463,18 @@ DWORD prepare_surface_status()
     const UINT width = client.right, height = client.bottom;
     if (current->has_stencil() && (width > max_viewport || height > max_viewport))
         return ERROR_INVALID_WINDOW_HANDLE;
-    if (!current->tried_surface) {
-        current->tried_surface = true;
-        current->surface_error = current->initialize_swap_chain(window, width, height);
+    if (!current->tried_device) {
+        current->tried_device = true;
+        current->device_error = current->initialize_device(window);
     }
-    return current->surface_error == ERROR_SUCCESS
-        ? current->resize_buffers(width, height) : current->surface_error;
+    if (current->device_error != ERROR_SUCCESS)
+        return current->device_error;
+    if (!drawable->swap) {
+        const DWORD status = current->initialize_swap_chain(width, height);
+        if (status != ERROR_SUCCESS)
+            return status;
+    }
+    return current->resize_buffers(width, height);
 }
 
 bool prepare_surface()
@@ -1640,8 +1709,8 @@ void APIENTRY get_state(GLenum name, Scalar *values)
     case GL_VIEWPORT:
         store(0, current->viewport_x);
         store(1, current->viewport_y);
-        store(2, current->viewport_set ? current->viewport_width : static_cast<GLint>(current->width));
-        store(3, current->viewport_set ? current->viewport_height : static_cast<GLint>(current->height));
+        store(2, current->viewport_set ? current->viewport_width : static_cast<GLint>(current->drawable->width));
+        store(3, current->viewport_set ? current->viewport_height : static_cast<GLint>(current->drawable->height));
         break;
     case GL_MAX_VIEWPORT_DIMS:
         store(0, max_viewport);
@@ -2226,8 +2295,8 @@ void raster_position(GLdouble x, GLdouble y, GLdouble z)
     if (!raster.valid)
         return;
 
-    const auto width = current->viewport_set ? current->viewport_width : current->width;
-    const auto height = current->viewport_set ? current->viewport_height : current->height;
+    const auto width = current->viewport_set ? current->viewport_width : current->drawable->width;
+    const auto height = current->viewport_set ? current->viewport_height : current->drawable->height;
     // Apply the viewport scale and bias in window-coordinate precision.
     // Keeping the scale product in double can place integral positions just
     // below a pixel boundary, which shifts the subsequent bitmap by one.
@@ -3456,12 +3525,12 @@ bool submit_vertex_pass(DrawKind kind, GLenum mode, GLenum culled_face, bool ass
     if (!prepare_surface())
         return false;
     const bool use_viewport = !bitmap && current->viewport_set;
-    const INT64 width = use_viewport ? current->viewport_width : current->width;
-    const INT64 height = use_viewport ? current->viewport_height : current->height;
+    const INT64 width = use_viewport ? current->viewport_width : current->drawable->width;
+    const INT64 height = use_viewport ? current->viewport_height : current->drawable->height;
     const INT64 x = bitmap ? 0 : current->viewport_x;
-    const INT64 y = bitmap ? 0 : static_cast<INT64>(current->height) - current->viewport_y - height;
+    const INT64 y = bitmap ? 0 : static_cast<INT64>(current->drawable->height) - current->viewport_y - height;
     if (!width || !height || x + width <= 0 || y + height <= 0 ||
-        x >= current->width || y >= current->height)
+        x >= current->drawable->width || y >= current->drawable->height)
         return true;
     // GL window Y increases upward. D3D's top-edge tie includes the
     // opposite horizontal edge, so bias rectangles by one raster subpixel.
@@ -3536,7 +3605,7 @@ bool submit_vertex_pass(DrawKind kind, GLenum mode, GLenum culled_face, bool ass
         const GLfloat scale = fog.start == fog.end ? 1.0f : -1.0f / (fog.end - fog.start);
         FragmentConstants constants = {{}, scale, -fog.end * scale, fog.density, fog.mode,
                                        fog.source == GL_FOG_COORDINATE_EXT ? 1.0f : 0.0f,
-                                       static_cast<GLfloat>(alpha.func - GL_NEVER), alpha.ref, current->height, {}};
+                                       static_cast<GLfloat>(alpha.func - GL_NEVER), alpha.ref, current->drawable->height, {}};
         if (stippled)
             std::copy(current->stipple.begin(), current->stipple.end(), constants.stipple_rows);
         memcpy(constants.color, fog.color, sizeof(constants.color));
@@ -3708,7 +3777,7 @@ bool submit_vertex_pass(DrawKind kind, GLenum mode, GLenum culled_face, bool ass
     dc->OMSetBlendState(custom_blend ? current->blend_state : nullptr, nullptr, UINT_MAX);
     auto *view = current->draw_buffer != GL_NONE ? current->color_view() : nullptr;
     const bool stencil_active = current->stencil.enabled && current->has_stencil();
-    if (current->depth_view && (current->depth_test || stencil_active)) {
+    if (current->drawable->depth_view && (current->depth_test || stencil_active)) {
         const HRESULT hr = current->acquire_depth_state();
         if (FAILED(hr)) {
             SetLastError(static_cast<DWORD>(hr));
@@ -3716,14 +3785,14 @@ bool submit_vertex_pass(DrawKind kind, GLenum mode, GLenum culled_face, bool ass
             return false;
         }
         dc->OMSetDepthStencilState(current->depth_state, current->stencil.ref);
-        dc->OMSetRenderTargets(view ? 1 : 0, view ? &view : nullptr, current->depth_view);
+        dc->OMSetRenderTargets(view ? 1 : 0, view ? &view : nullptr, current->drawable->depth_view);
     } else {
         if (current->has_depth())
             dc->OMSetDepthStencilState(nullptr, 0);
         dc->OMSetRenderTargets(view ? 1 : 0, view ? &view : nullptr, nullptr);
     }
     dc->Draw(count, 0);
-    current->has_pixels |= view && current->color_write_mask;
+    current->drawable->has_pixels |= view && current->color_write_mask;
     return true;
 }
 
@@ -3838,8 +3907,8 @@ void draw_bitmap(GLsizei width, GLsizei height, const GLfloat *placement, Bitmap
 
     // Bitmap fragments use window coordinates and clip to the drawable.
     const double left = std::max(0.0, x), bottom = std::max(0.0, y);
-    const double right = std::min(double(current->width), x + width);
-    const double top = std::min(double(current->height), y + height);
+    const double right = std::min(double(current->drawable->width), x + width);
+    const double top = std::min(double(current->drawable->height), y + height);
     if (left >= right || bottom >= top)
         return;
 
@@ -3851,11 +3920,11 @@ void draw_bitmap(GLsizei width, GLsizei height, const GLfloat *placement, Bitmap
     vertex.fog_coord = raster.fog_coord;
     current->vertex_count = 0;
     for (UINT py = static_cast<UINT>(bottom); py < top; ++py) {
-        vertex.position[1] = (2.0f * py + 1) / current->height - 1;
+        vertex.position[1] = (2.0f * py + 1) / current->drawable->height - 1;
         for (UINT px = static_cast<UINT>(left); px < right; ++px) {
             if (!bitmap.pixel(static_cast<uint64_t>(px - x), static_cast<uint64_t>(py - y)))
                 continue;
-            vertex.position[0] = (2.0f * px + 1) / current->width - 1;
+            vertex.position[0] = (2.0f * px + 1) / current->drawable->width - 1;
             current->vertices[current->vertex_count++] = vertex;
             if (current->vertex_count == max_vertices) {
                 if (!submit_vertex_batch(DrawKind::bitmap))
@@ -4367,7 +4436,7 @@ void APIENTRY clear(GLbitfield mask)
                          (stencil_clear ? D3D11_CLEAR_STENCIL : 0);
     if ((!color_clear && !aspects) || !prepare_surface())
         return;
-    const D3D11_RECT full = {0, 0, static_cast<LONG>(current->width), static_cast<LONG>(current->height)};
+    const D3D11_RECT full = {0, 0, static_cast<LONG>(current->drawable->width), static_cast<LONG>(current->drawable->height)};
     const auto rect = current->scissor.enabled ? current->drawable_scissor() : full;
     if (rect.left == rect.right || rect.top == rect.bottom)
         return;
@@ -4382,12 +4451,12 @@ void APIENTRY clear(GLbitfield mask)
         }
     } else {
         if (aspects)
-            current->immediate->ClearDepthStencilView(current->depth_view, aspects,
+            current->immediate->ClearDepthStencilView(current->drawable->depth_view, aspects,
                 static_cast<FLOAT>(current->depth_clear_value), static_cast<UINT8>(current->stencil.clear_value));
         if (color_clear)
             current->immediate->ClearRenderTargetView(current->color_view(), current->color);
     }
-    current->has_pixels |= color_clear;
+    current->drawable->has_pixels |= color_clear;
 }
 
 void APIENTRY flush()
@@ -4422,8 +4491,8 @@ void APIENTRY finish()
 {
     if (!outside_primitive())
         return;
-    if (current->has_pixels && map_readback(current->readback, current->target, current->width * 4).pData)
-        current->immediate->Unmap(current->readback, 0);
+    if (current->drawable->has_pixels && map_readback(current->drawable->readback, current->drawable->target, current->drawable->width * 4).pData)
+        current->immediate->Unmap(current->drawable->readback, 0);
 }
 
 void APIENTRY pixel_store_i(GLenum name, GLint value)
@@ -4464,14 +4533,14 @@ HRESULT create_stencil_readback()
     // same DXGI format family. Its S8Z24 stencil byte is the high byte.
     if (!GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "wine_get_version")) {
         D3D11_TEXTURE2D_DESC desc = {};
-        desc.Width = current->width;
-        desc.Height = current->height;
+        desc.Width = current->drawable->width;
+        desc.Height = current->drawable->height;
         desc.MipLevels = desc.ArraySize = desc.SampleDesc.Count = 1;
         desc.Format = DXGI_FORMAT_R24G8_TYPELESS;
         desc.Usage = D3D11_USAGE_STAGING;
         desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
-        current->stencil_byte = 3;
-        return current->device->CreateTexture2D(&desc, nullptr, &current->stencil_readback);
+        current->drawable->stencil_byte = 3;
+        return current->device->CreateTexture2D(&desc, nullptr, &current->drawable->stencil_readback);
     }
     // Wine's GL backend can put stencil in the low byte.
     D3D11_TEXTURE2D_DESC desc = {};
@@ -4499,7 +4568,7 @@ HRESULT create_stencil_readback()
             memcpy(&packed, mapped.pData, sizeof(packed));
             current->immediate->Unmap(stage, 0);
             if (packed == marker || packed == (DWORD(marker) << 24)) {
-                current->stencil_byte = packed == marker ? 0 : 3;
+                current->drawable->stencil_byte = packed == marker ? 0 : 3;
                 hr = S_OK;
             }
         }
@@ -4510,14 +4579,14 @@ HRESULT create_stencil_readback()
     if (FAILED(hr))
         return hr;
 
-    desc.Width = current->width;
-    desc.Height = current->height;
-    return current->device->CreateTexture2D(&desc, nullptr, &current->stencil_readback);
+    desc.Width = current->drawable->width;
+    desc.Height = current->drawable->height;
+    return current->device->CreateTexture2D(&desc, nullptr, &current->drawable->stencil_readback);
 }
 
 D3D11_MAPPED_SUBRESOURCE map_stencil()
 {
-    if (!current->stencil_readback) {
+    if (!current->drawable->stencil_readback) {
         const HRESULT hr = create_stencil_readback();
         if (FAILED(hr)) {
             SetLastError(static_cast<DWORD>(hr));
@@ -4526,8 +4595,8 @@ D3D11_MAPPED_SUBRESOURCE map_stencil()
         }
     }
     ID3D11Resource *source = nullptr;
-    current->depth_view->GetResource(&source);
-    const auto mapped = map_readback(current->stencil_readback, source, current->width * 4);
+    current->drawable->depth_view->GetResource(&source);
+    const auto mapped = map_readback(current->drawable->stencil_readback, source, current->drawable->width * 4);
     source->Release();
     return mapped;
 }
@@ -4554,16 +4623,16 @@ void APIENTRY read_pixels(GLint x, GLint y, GLsizei w, GLsizei h,
     }
     // A failed initialization leaves zero-sized backing storage, so check its
     // status before using the backing dimensions to validate the rectangle.
-    if ((stencil || !current->has_pixels) && !prepare_surface())
+    if (!prepare_surface())
         return;
-    const UINT width = current->width, height = current->height;
+    const UINT width = current->drawable->width, height = current->drawable->height;
     if (x > static_cast<GLint>(width) ||
         y > static_cast<GLint>(height) || w > static_cast<GLint>(width) - x ||
         h > static_cast<GLint>(height) - y) {
         set_error(GL_INVALID_VALUE);
         return;
     }
-    if (!pixels || (!stencil && !current->has_pixels)) {
+    if (!pixels || (!stencil && !current->drawable->has_pixels)) {
         set_error(GL_INVALID_OPERATION);
         return;
     }
@@ -4589,7 +4658,7 @@ void APIENTRY read_pixels(GLint x, GLint y, GLsizei w, GLsizei h,
     }
 
     const auto mapped = stencil ? map_stencil() :
-        map_readback(current->readback, current->target, width * 4);
+        map_readback(current->drawable->readback, current->drawable->target, width * 4);
     if (!mapped.pData)
         return;
     const auto *src = static_cast<const BYTE *>(mapped.pData);
@@ -4601,13 +4670,13 @@ void APIENTRY read_pixels(GLint x, GLint y, GLsizei w, GLsizei h,
             memcpy(destination, source, row_bytes);
         } else if (stencil) {
             for (GLint col = 0; col < w; ++col)
-                destination[col] = source[col * 4 + current->stencil_byte];
+                destination[col] = source[col * 4 + current->drawable->stencil_byte];
         } else {
             for (GLint col = 0; col < w; ++col)
                 memcpy(destination + col * 3, source + col * 4, 3);
         }
     }
-    current->immediate->Unmap(stencil ? current->stencil_readback : current->readback, 0);
+    current->immediate->Unmap(stencil ? current->drawable->stencil_readback : current->drawable->readback, 0);
 }
 
 DisplayList **find_list(GLuint name)
@@ -5821,6 +5890,7 @@ ICD BOOL APIENTRY DrvReleaseContext(osvgpu_gl_context_handle handle)
     if (!current || current->handle != handle)
         return FALSE;
     AcquireSRWLockExclusive(&contexts_lock);
+    current->flush_binding();
     current->bound = false;
     current = nullptr;
     ReleaseSRWLockExclusive(&contexts_lock);
@@ -5837,6 +5907,14 @@ ICD const osvgpu_gl_dispatch *APIENTRY DrvSetContext(HDC dc, osvgpu_gl_context_h
         SetLastError(ERROR_INVALID_HANDLE);
         return nullptr;
     }
+    const HWND window = WindowFromDC(dc);
+    DWORD owner = 0;
+    if (!window || !GetWindowThreadProcessId(window, &owner) || owner != GetCurrentProcessId()) {
+        ReleaseSRWLockExclusive(&contexts_lock);
+        SetLastError(ERROR_INVALID_WINDOW_HANDLE);
+        return nullptr;
+    }
+
     if (GetPixelFormat(dc) != context->pixel_format) {
         ReleaseSRWLockExclusive(&contexts_lock);
         SetLastError(ERROR_INVALID_PIXEL_FORMAT);
@@ -5847,18 +5925,65 @@ ICD const osvgpu_gl_dispatch *APIENTRY DrvSetContext(HDC dc, osvgpu_gl_context_h
         SetLastError(ERROR_BUSY);
         return nullptr;
     }
-    if (context->tried_surface && context->dc != dc) {
-        ReleaseSRWLockExclusive(&contexts_lock);
-        SetLastError(ERROR_INVALID_HANDLE);
-        return nullptr;
+    auto *drawable = context->find_drawable(window);
+    const bool migrating = context->drawable && context->drawable != drawable;
+    if (migrating) {
+        // The retained surfaces belong to one device. This increment only
+        // migrates between windows on the same display and with private storage.
+        if (context->device_monitor &&
+            context->device_monitor != MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST)) {
+            ReleaseSRWLockExclusive(&contexts_lock);
+            SetLastError(ERROR_INVALID_PIXEL_FORMAT);
+            return nullptr;
+        }
+        for (auto *other = contexts; other; other = other->next) {
+            if (other != context && other->find_drawable(window)) {
+                ReleaseSRWLockExclusive(&contexts_lock);
+                SetLastError(ERROR_BUSY);
+                return nullptr;
+            }
+        }
     }
-    if (current)
+    if (!drawable) {
+        drawable = new (std::nothrow) Drawable{window};
+        if (!drawable || !SetPropW(window, context->drawable_property, drawable)) {
+            const DWORD error = drawable ? GetLastError() : ERROR_OUTOFMEMORY;
+            delete drawable;
+            ReleaseSRWLockExclusive(&contexts_lock);
+            SetLastError(error);
+            return nullptr;
+        }
+        drawable->next = context->drawables;
+        context->drawables = drawable;
+    }
+
+    if (current) {
+        if (current != context || migrating || current->dc != dc)
+            current->flush_binding();
         current->bound = false;
+    }
+    if (migrating) {
+        if (context->device_error != ERROR_SUCCESS) {
+            // A failed initialization never created drawable storage or shaders.
+            if (context->immediate) context->immediate->Release();
+            if (context->device) context->device->Release();
+            if (context->factory) context->factory->Release();
+            context->immediate = nullptr;
+            context->device = nullptr;
+            context->factory = nullptr;
+            context->tried_device = false;
+            context->device_error = ERROR_SUCCESS;
+        } else if (context->immediate) {
+            context->immediate->OMSetRenderTargets(0, nullptr, nullptr);
+        }
+    }
     current = context;
     current->dc = dc;
+    current->drawable = drawable;
+    current->retire_drawables();
     current->bound = true;
     RECT client = {};
-    if (GetClientRect(WindowFromDC(dc), &client) && client.right > 0 && client.bottom > 0) {
+    if (GetClientRect(window, &client) && client.right > 0 && client.bottom > 0) {
         if (!current->viewport_set)
             viewport(0, 0, client.right, client.bottom);
         if (!current->scissor.initialized)
@@ -5898,7 +6023,8 @@ ICD PROC APIENTRY DrvGetProcAddress(LPCSTR name)
 ICD void APIENTRY DrvSetCallbackProcs(INT, PROC *) {}
 ICD BOOL APIENTRY DrvSwapBuffers(HDC dc)
 {
-    if (!current || current->dc != dc) {
+    if (!current || WindowFromDC(dc) != current->drawable->window ||
+        GetPixelFormat(dc) != current->pixel_format) {
         SetLastError(ERROR_INVALID_HANDLE);
         return FALSE;
     }
@@ -5906,12 +6032,12 @@ ICD BOOL APIENTRY DrvSwapBuffers(HDC dc)
         SetLastError(ERROR_INVALID_OPERATION);
         return FALSE;
     }
-    if (!current->has_pixels) {
-        const DWORD status = prepare_surface_status();
+    const DWORD status = prepare_surface_status();
+    if (status != ERROR_SUCCESS || !current->drawable->has_pixels) {
         SetLastError(status == ERROR_SUCCESS ? ERROR_INVALID_OPERATION : status);
         return FALSE;
     }
-    const HRESULT hr = current->swap->Present(1, 0);
+    const HRESULT hr = current->drawable->swap->Present(1, 0);
     if (hr != S_OK)
         SetLastError(static_cast<DWORD>(hr));
     return hr == S_OK;
