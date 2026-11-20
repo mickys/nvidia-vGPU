@@ -277,8 +277,8 @@ struct osvgpu_umd_resource {
     BOOL auto_mips;
     BOOL allocated;
     UINT mapped; /* Bit per mapped subresource. */
-    UINT staging_mip_count;
-    UINT staging_array_size;
+    UINT linear_mip_count;
+    UINT linear_array_size;
     void *staging_map_base;
     D3DKMT_HANDLE map_allocation;
     BOOL resident;
@@ -1821,22 +1821,22 @@ static HRESULT osvgpu_open_adapter(D3D10DDIARG_OPENADAPTER *args)
 }
 
 /* The resource map bitmap tracks one bit per CPU-mapped subresource. */
-#define OSVGPU_STAGING_MAX_SUBRESOURCES 32u
+#define OSVGPU_LINEAR_MAX_SUBRESOURCES 32u
 
-static UINT osvgpu_staging_subresource_count(const osvgpu_umd_resource *resource)
+static UINT osvgpu_linear_subresource_count(const osvgpu_umd_resource *resource)
 {
-    return resource->staging_mip_count * resource->staging_array_size;
+    return resource->linear_mip_count * resource->linear_array_size;
 }
 
-/* Compute one slice of a private, unbound and unshared linear allocation.
+/* Compute one slice of a private, unshared linear allocation.
  * The KMD pins the entire backing using the descriptor byte count. */
-static BOOL osvgpu_staging_mip_layout(UINT width, UINT height, UINT count,
+static BOOL osvgpu_linear_mip_layout(UINT width, UINT height, UINT count,
     UINT slices, struct osvgpu_mip_layout *layout)
 {
     UINT bytes = 0;
     if (!width || !height || width > OSVGPU_UMD_MAX_TEXTURE_DIMENSION ||
         height > OSVGPU_UMD_MAX_TEXTURE_DIMENSION || !count || count > OSVGPU_MAX_MIP_LEVELS ||
-        !slices || slices > OSVGPU_STAGING_MAX_SUBRESOURCES / count)
+        !slices || slices > OSVGPU_LINEAR_MAX_SUBRESOURCES / count)
         return FALSE;
     for (UINT mip = 0; mip < count; ++mip) {
         UINT pitch = (width * 4u + OSVGPU_UMD_ROW_ALIGNMENT - 1u) &
@@ -1971,7 +1971,8 @@ static SIZE_T APIENTRY osvgpu_calc_private_resource_size(
     }
     if (args->pMipInfoList == NULL || !args->MipLevels ||
         !args->ArraySize ||
-        (args->ArraySize != 1 && args->Usage != D3D10_DDI_USAGE_STAGING) ||
+        (args->ArraySize != 1 && args->Usage != D3D10_DDI_USAGE_STAGING &&
+         args->Usage != D3D10_DDI_USAGE_DEFAULT) ||
         args->SampleDesc.Count != 1 ||
         args->SampleDesc.Quality != 0) {
 #if OSVGPU_DDI_TRACE
@@ -1987,16 +1988,22 @@ static SIZE_T APIENTRY osvgpu_calc_private_resource_size(
         (args->MipLevels != 1 || args->MiscFlags || args->pMipInfoList[0].TexelDepth != 1 ||
          (args->Usage == D3D10_DDI_USAGE_DEFAULT && args->MapFlags)))
         return (SIZE_T)-1;
-    if (args->Usage == D3D10_DDI_USAGE_STAGING &&
-        (args->MipLevels > 1 || args->ArraySize > 1)) {
+    if (args->ArraySize > 1 ||
+        (args->Usage == D3D10_DDI_USAGE_STAGING && args->MipLevels > 1)) {
         const UINT access = D3D10_DDI_CPU_ACCESS_READ | D3D10_DDI_CPU_ACCESS_WRITE;
         struct osvgpu_mip_layout layout;
-        /* Typed sRGB uses the same linear allocation layout as UNORM. */
-        if ((!OSVGPU_ESCAPE_FORMAT_IS_RGBA8(args->Format) &&
-             !osvgpu_rgba8_is_srgb(args->Format)) || args->BindFlags ||
-            args->MiscFlags || args->pPrimaryDesc || !args->MapFlags ||
-            (args->MapFlags & ~access) ||
-            !osvgpu_staging_mip_layout(args->pMipInfoList[0].TexelWidth,
+        if (args->Usage == D3D10_DDI_USAGE_STAGING) {
+            /* Typed sRGB uses the same linear allocation layout as UNORM. */
+            if ((!OSVGPU_ESCAPE_FORMAT_IS_RGBA8(args->Format) &&
+                 !osvgpu_rgba8_is_srgb(args->Format)) || args->BindFlags ||
+                !args->MapFlags || (args->MapFlags & ~access))
+                return (SIZE_T)-1;
+        } else if (args->Format != DXGI_FORMAT_R8G8B8A8_UNORM ||
+                   args->BindFlags != D3D10_DDI_BIND_SHADER_RESOURCE || args->MapFlags) {
+            return (SIZE_T)-1;
+        }
+        if (args->MiscFlags || args->pPrimaryDesc ||
+            !osvgpu_linear_mip_layout(args->pMipInfoList[0].TexelWidth,
                 args->pMipInfoList[0].TexelHeight, args->MipLevels, args->ArraySize, &layout))
             return (SIZE_T)-1;
         for (UINT mip = 0; mip < layout.count; ++mip) {
@@ -2198,12 +2205,12 @@ static void APIENTRY osvgpu_create_resource(
         resource->desc.flags = OSVGPU_UMD_RESOURCE_DEPTH;
         pitch = level.row_bytes;
         allocation_bytes = (level.bytes + 4095u) & ~(SIZE_T)4095u;
-    } else if (args->Usage == D3D10_DDI_USAGE_STAGING &&
-        (args->MipLevels > 1 || args->ArraySize > 1)) {
-        if (!osvgpu_staging_mip_layout(resource->desc.width, resource->desc.height,
+    } else if (args->ArraySize > 1 ||
+        (args->Usage == D3D10_DDI_USAGE_STAGING && args->MipLevels > 1)) {
+        if (!osvgpu_linear_mip_layout(resource->desc.width, resource->desc.height,
                 args->MipLevels, args->ArraySize, &mip_layout)) { status = E_INVALIDARG; goto failed; }
-        resource->staging_mip_count = mip_layout.count;
-        resource->staging_array_size = args->ArraySize;
+        resource->linear_mip_count = mip_layout.count;
+        resource->linear_array_size = args->ArraySize;
         pitch = mip_layout.levels[0].row_bytes;
         allocation_bytes = ((SIZE_T)mip_layout.bytes * args->ArraySize + 4095u) & ~(SIZE_T)4095u;
     } else if (args->MipLevels > 1 || tiled_color) {
@@ -2249,8 +2256,8 @@ static void APIENTRY osvgpu_create_resource(
         status = E_OUTOFMEMORY;
         goto failed;
     }
-    if (resource->staging_mip_count && args->pInitialDataUP) {
-        for (UINT sub = 0; sub < osvgpu_staging_subresource_count(resource); ++sub) {
+    if (resource->linear_mip_count && args->pInitialDataUP) {
+        for (UINT sub = 0; sub < osvgpu_linear_subresource_count(resource); ++sub) {
             const struct osvgpu_mip_level *level = &mip_layout.levels[sub % mip_layout.count];
             const SIZE_T base = (sub / mip_layout.count) * mip_layout.bytes + level->offset;
             const D3D10_DDIARG_SUBRESOURCE_UP *initial = &args->pInitialDataUP[sub];
@@ -2727,7 +2734,8 @@ static void APIENTRY osvgpu_update_buffer(D3D10DDI_HDEVICE device_handle,
     D3DDDICB_UNLOCK unlock;
     D3DKMT_HANDLE allocation;
     HRESULT status = E_INVALIDARG;
-    UINT left, right, top, bottom, bytes_per_pixel, copy_bytes, y;
+    UINT left, right, top, bottom, copy_bytes, y;
+    struct osvgpu_copy_view view;
     SIZE_T source_pitch;
     (void)depth_pitch;
     if (device == NULL) return;
@@ -2736,31 +2744,22 @@ static void APIENTRY osvgpu_update_buffer(D3D10DDI_HDEVICE device_handle,
         goto failed;
     }
     if (resource == NULL || resource->device != device ||
-        resource->usage != D3D10_DDI_USAGE_DEFAULT || subresource != 0 ||
-        !resource->allocated || resource->mapped || data == NULL)
+        resource->usage != D3D10_DDI_USAGE_DEFAULT ||
+        !resource->allocated || resource->mapped || data == NULL ||
+        !osvgpu_copy_view_make(resource, subresource, &view))
         goto failed;
-    if (resource->desc.flags == OSVGPU_UMD_RESOURCE_BUFFER) {
-        bytes_per_pixel = 1;
-        if (resource->desc.height != 1) goto failed;
-    } else {
-        bytes_per_pixel = osvgpu_color_texel_bytes(resource->desc.format);
-        if (resource->desc.flags != 0 || !bytes_per_pixel) goto failed;
-    }
     if (box != NULL && (box->left < 0 || box->right < 0 ||
         box->top < 0 || box->bottom < 0 || box->front != 0 || box->back != 1))
         goto failed;
     left = box ? (UINT)box->left : 0;
-    right = box ? (UINT)box->right : resource->desc.width;
+    right = box ? (UINT)box->right : view.width;
     top = box ? (UINT)box->top : 0;
-    bottom = box ? (UINT)box->bottom : resource->desc.height;
-    if (left > right || right > resource->desc.width || top > bottom ||
-        bottom > resource->desc.height ||
-        (UINT64)resource->desc.width * bytes_per_pixel > resource->desc.pitch ||
-        (UINT64)resource->desc.pitch * resource->desc.height > resource->desc.allocation_bytes)
+    bottom = box ? (UINT)box->bottom : view.height;
+    if (left > right || right > view.width || top > bottom || bottom > view.height)
         goto failed;
     if (left == right || top == bottom) { device->last_error = S_OK; return; }
-    copy_bytes = (right - left) * bytes_per_pixel;
-    source_pitch = bytes_per_pixel == 1 ? copy_bytes : row_pitch;
+    copy_bytes = (right - left) * view.bpp;
+    source_pitch = view.bpp == 1 ? copy_bytes : row_pitch;
     if (source_pitch < copy_bytes) goto failed;
     status = osvgpu_submit_pending_render(device);
     if (FAILED(status)) goto failed;
@@ -2772,8 +2771,8 @@ static void APIENTRY osvgpu_update_buffer(D3D10DDI_HDEVICE device_handle,
     if (FAILED(status)) goto failed;
     if (lock.pData != NULL)
         for (y = top; y < bottom; ++y)
-            memcpy((BYTE *)lock.pData + (SIZE_T)y * resource->desc.pitch +
-                       (SIZE_T)left * bytes_per_pixel,
+            memcpy((BYTE *)lock.pData + view.base + (SIZE_T)y * view.pitch +
+                       (SIZE_T)left * view.bpp,
                    (const BYTE *)data + (SIZE_T)(y - top) * source_pitch,
                    copy_bytes);
     allocation = lock.hAllocation;
@@ -2856,7 +2855,7 @@ static void APIENTRY osvgpu_resource_map(
     if (!mapped || !device) return;
     memset(mapped, 0, sizeof(*mapped));
     if (!resource || resource->device != device ||
-        subresource >= max(1u, osvgpu_staging_subresource_count(resource)) ||
+        subresource >= max(1u, osvgpu_linear_subresource_count(resource)) ||
         !resource->allocated || (resource->mapped & (1u << subresource)) ||
         (flags & ~D3D10_DDI_MAP_FLAG_DONOTWAIT)) goto failed;
     if (resource->usage == D3D10_DDI_USAGE_STAGING) {
@@ -2870,7 +2869,7 @@ static void APIENTRY osvgpu_resource_map(
     if ((reads && !(resource->map_flags & D3D10_DDI_CPU_ACCESS_READ)) ||
         (writes && !(resource->map_flags & D3D10_DDI_CPU_ACCESS_WRITE))) goto failed;
     struct osvgpu_copy_view view;
-    if (resource->staging_mip_count && !osvgpu_copy_view_make(resource, subresource, &view))
+    if (resource->linear_mip_count && !osvgpu_copy_view_make(resource, subresource, &view))
         goto failed;
     if (resource->mapped) {
         lock.pData = resource->staging_map_base;
@@ -2882,9 +2881,9 @@ static void APIENTRY osvgpu_resource_map(
     lock.Flags.LockEntire = TRUE;
     /* One lock backs all mapped subresources. Select access for the allocation
      * so later Maps can use any allowed access mode. */
-    lock.Flags.ReadOnly = resource->staging_mip_count ?
+    lock.Flags.ReadOnly = resource->linear_mip_count ?
         !(resource->map_flags & D3D10_DDI_CPU_ACCESS_WRITE) : reads && !writes;
-    lock.Flags.WriteOnly = resource->staging_mip_count ?
+    lock.Flags.WriteOnly = resource->linear_mip_count ?
         !(resource->map_flags & D3D10_DDI_CPU_ACCESS_READ) : writes && !reads;
     lock.Flags.DonotWait = (flags & D3D10_DDI_MAP_FLAG_DONOTWAIT) != 0;
     /* DISCARD does not rename: the runtime lock orders reuse after GPU work. */
@@ -2910,7 +2909,7 @@ static void APIENTRY osvgpu_resource_map(
     resource->staging_map_base = lock.pData;
 mapped_level:
     resource->mapped |= 1u << subresource;
-    if (resource->staging_mip_count) {
+    if (resource->linear_mip_count) {
         mapped->pData = (BYTE *)lock.pData + view.base;
         mapped->RowPitch = view.pitch;
         mapped->DepthPitch = view.pitch * view.height;
@@ -2938,7 +2937,7 @@ static void APIENTRY osvgpu_resource_unmap(
     D3DKMT_HANDLE allocation;
     HRESULT status;
     if (device == NULL || resource == NULL || resource->device != device ||
-        subresource >= max(1u, osvgpu_staging_subresource_count(resource)) ||
+        subresource >= max(1u, osvgpu_linear_subresource_count(resource)) ||
         !(resource->mapped & (1u << subresource)))
         return;
     const UINT remaining = resource->mapped & ~(1u << subresource);
@@ -2954,7 +2953,7 @@ static void APIENTRY osvgpu_resource_unmap(
     status = device->callbacks->pfnUnlockCb(
         device->runtime_device.handle, &unlock);
     device->last_error = status;
-    if (SUCCEEDED(status) || !resource->staging_mip_count) {
+    if (SUCCEEDED(status) || !resource->linear_mip_count) {
         resource->mapped = 0;
         resource->staging_map_base = NULL;
     }

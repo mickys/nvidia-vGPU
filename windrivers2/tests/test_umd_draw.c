@@ -194,6 +194,7 @@ static void test_texture_updates(void)
     r.desc.allocation_bytes=96;box.right=box.left;
     osvgpu_update_buffer(h,rh,0,&box,source,20,0);assert(device.last_error==S_OK && update_locks==2);
     r.desc.flags=OSVGPU_UMD_RESOURCE_BUFFER;r.desc.width=r.desc.pitch=32;r.desc.height=1;
+    r.desc.format=DXGI_FORMAT_UNKNOWN;
     box=(D3D10_DDI_BOX){4,0,0,12,1,1};
     osvgpu_update_buffer(h,rh,0,&box,source,0,0);
     assert(device.last_error==S_OK && update_locks==3 && update_unlocks==3);

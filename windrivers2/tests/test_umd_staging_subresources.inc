@@ -21,7 +21,7 @@ struct staging_mip_allocation {
     unsigned locks, unlocks, fail_on_lock;
 };
 
-static struct staging_mip_allocation staging_mip_allocations[38];
+static struct staging_mip_allocation staging_mip_allocations[40];
 static unsigned staging_mip_count, staging_mip_frees, staging_mip_renders;
 static unsigned staging_mip_nonblocking_exclusive_locks, staging_mip_unlock_calls;
 static BOOL staging_mip_reject_render;
@@ -966,7 +966,7 @@ static void test_linear_copy_import(D3D10DDI_HDEVICE device,
         .NumAllocations = 1, .pOpenAllocationInfo = &info, .hKMResource = {72},
     };
     funcs->pfnOpenResource(device, &open, alias, alias_runtime);
-    assert(resources[1].allocation == opened && !resources[1].staging_mip_count &&
+    assert(resources[1].allocation == opened && !resources[1].linear_mip_count &&
         resources[1].usage == D3D10_DDI_USAGE_DEFAULT && !resources[1].pixels);
 
     create.Usage = D3D10_DDI_USAGE_STAGING;
@@ -1000,7 +1000,7 @@ static void test_linear_copy_import(D3D10DDI_HDEVICE device,
 }
 
 static void test_staging_public_array_vector(D3D10DDI_HDEVICE device,
-    const D3D10DDI_DEVICEFUNCS *funcs, const struct staging_busy_runtime *core)
+    const D3D10DDI_DEVICEFUNCS *funcs, const struct staging_busy_runtime *core, BOOL default_source)
 {
     D3D10DDI_MIPINFO mips[COPY_MIPS] = {0};
     uint32_t pixels[COPY_SLICES * COPY_MIPS][COPY_HEIGHT][COPY_WIDTH + 3] = {0};
@@ -1028,27 +1028,69 @@ static void test_staging_public_array_vector(D3D10DDI_HDEVICE device,
     };
     const unsigned before = staging_mip_count, errors = core->errors;
     const D3D10DDI_HRESOURCE source = {&msaa_source}, destination = {&msaa_destination};
+    uint32_t stale[COPY_HEIGHT][COPY_WIDTH + 3] = {0};
+    if (default_source) {
+        args.Usage = D3D10_DDI_USAGE_DEFAULT;
+        args.MapFlags = 0;
+        args.BindFlags = D3D10_DDI_BIND_RENDER_TARGET;
+        assert(funcs->pfnCalcPrivateResourceSize(device, &args) == (SIZE_T)-1);
+        args.BindFlags = D3D10_DDI_BIND_SHADER_RESOURCE;
+        initial[COPY_UPDATED_SUBRESOURCE].SysMemPitch = 1;
+        assert(funcs->pfnCalcPrivateResourceSize(device, &args) == (SIZE_T)-1);
+        initial[COPY_UPDATED_SUBRESOURCE].SysMemPitch = sizeof(stale[0]);
+        initial[COPY_UPDATED_SUBRESOURCE].pSysMem = stale;
+    }
+    const char *usage = default_source ? "DEFAULT" : "STAGING";
     assert(funcs->pfnCalcPrivateResourceSize(device, &args) == sizeof(msaa_source));
     funcs->pfnCreateResource(device, &args, source, (D3D10DDI_HRTRESOURCE){(HANDLE)44});
+    args.Usage = D3D10_DDI_USAGE_STAGING;
+    args.BindFlags = 0;
+    args.MapFlags = D3D10_DDI_CPU_ACCESS_READ;
     args.pInitialDataUP = NULL;
     funcs->pfnCreateResource(device, &args, destination, (D3D10DDI_HRTRESOURCE){(HANDLE)45});
     assert(staging_mip_count == before + 2 && core->errors == errors);
+    if (default_source) {
+        struct staging_mip_allocation *src = staging_mip_allocation(before + 1);
+        struct staging_mip_allocation *dst = staging_mip_allocation(before + 2);
+        assert(!src->desc.flags && src->desc.pitch == 768 &&
+            src->desc.allocation_bytes == 106496 &&
+            dst->desc.allocation_bytes == src->desc.allocation_bytes);
+        const D3D10DDIARG_CREATESHADERRESOURCEVIEW srv = {
+            .hDrvResource = source, .Format = args.Format, .ResourceDimension = args.ResourceDimension,
+            .Tex2D = {.MipLevels = 1, .ArraySize = 1},
+        };
+        assert(funcs->pfnCalcPrivateShaderResourceViewSize(device, &srv) == (SIZE_T)-1);
+        funcs->pfnResourceUpdateSubresourceUP(device, source, COPY_UPDATED_SUBRESOURCE, NULL,
+            pixels[COPY_UPDATED_SUBRESOURCE], sizeof(stale[0]), 0);
+        assert(src->locks == 1 && src->unlocks == 1 && src->write_only && !src->locked);
+    }
     for (UINT i = 0; i < ARRAYSIZE(staging_array_copy_regions); ++i) {
         const struct staging_copy_region *region = &staging_array_copy_regions[i];
-        printf("Array ResourceCopyRegion %s (subresources %u -> %u)\n",
-            region->label, region->src_subresource, region->dst_subresource);
+        printf("%s array ResourceCopyRegion %s (subresources %u -> %u)\n",
+            usage, region->label, region->src_subresource, region->dst_subresource);
+        staging_copy_trace.source = before + 1;
+        staging_copy_trace.destination = before + 2;
+        staging_copy_trace.batches = 0;
         staging_copy_attempt(device, funcs, destination, source, NULL);
+        assert(staging_copy_trace.batches == 1);
+        staging_copy_trace.source = 0;
         verify_staging_copy(device, funcs, destination, COPY_SLICES, "Array ResourceCopy", NULL, FALSE);
+        staging_copy_trace.source = before + 1;
+        staging_copy_trace.batches = 0;
         staging_copy_attempt(device, funcs, destination, source, region);
+        assert(staging_copy_trace.batches == 1);
+        staging_copy_trace.source = 0;
         verify_staging_copy(device, funcs, destination, COPY_SLICES,
             "Array ResourceCopyRegion destination", region, FALSE);
-        verify_staging_copy(device, funcs, source, COPY_SLICES,
-            "Array ResourceCopyRegion source", NULL, FALSE);
+        if (default_source)
+            staging_copy_attempt(device, funcs, destination, source, NULL);
+        verify_staging_copy(device, funcs, default_source ? destination : source, COPY_SLICES,
+            "Array source verification", NULL, FALSE);
     }
     funcs->pfnDestroyResource(device, destination);
     funcs->pfnDestroyResource(device, source);
     assert(staging_mip_frees == staging_mip_count && core->errors == errors);
-    puts("G02 public staging array vector PASS");
+    printf("G02 public %s array readback vector PASS\n", usage);
 }
 
 static void test_staging_arrays(D3D10DDI_HDEVICE device,
@@ -1409,6 +1451,7 @@ static void test_staging_subresources(D3D10DDI_HDEVICE device,
     test_linear_copy_boundaries(device, funcs, core);
     test_linear_copy_import(device, funcs, core);
     test_staging_arrays(device, funcs, core);
-    test_staging_public_array_vector(device, funcs, core);
+    test_staging_public_array_vector(device, funcs, core, FALSE);
+    test_staging_public_array_vector(device, funcs, core, TRUE);
     puts("Staging subresources: linear layout, copies, maps, busy isolation and teardown passed");
 }

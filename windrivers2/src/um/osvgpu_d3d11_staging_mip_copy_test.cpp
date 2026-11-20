@@ -73,9 +73,10 @@ int main(int argc, char **argv)
     const bool warp = argc >= 2 && !std::strcmp(argv[1], "warp");
     const bool hardware = argc >= 2 && !std::strcmp(argv[1], "hardware");
     const bool wine = argc >= 2 && !std::strcmp(argv[1], "--wine");
-    const bool array = argc == 3 && !std::strcmp(argv[2], "--array");
+    const bool default_source = argc == 3 && !std::strcmp(argv[2], "--default-array");
+    const bool array = default_source || (argc == 3 && !std::strcmp(argv[2], "--array"));
     if ((!warp && !hardware && !wine) || (argc != 2 && !array)) {
-        fprintf(stderr, "Usage: %s hardware|warp|--wine [--array]\n", argv[0]);
+        fprintf(stderr, "Usage: %s hardware|warp|--wine [--array|--default-array]\n", argv[0]);
         return 1;
     }
 
@@ -143,7 +144,20 @@ int main(int argc, char **argv)
         initial[sub].SysMemPitch = sizeof(pixels[sub][0]);
     }
     ComPtr<ID3D11Texture2D> source, destination;
-    CHECK(device->CreateTexture2D(&desc, initial, &source));
+    D3D11_TEXTURE2D_DESC source_desc = desc;
+    uint32_t stale[COPY_HEIGHT][COPY_WIDTH + 3] = {};
+    if (default_source) {
+        source_desc.Usage = D3D11_USAGE_DEFAULT;
+        source_desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+        source_desc.CPUAccessFlags = 0;
+        initial[COPY_UPDATED_SUBRESOURCE].pSysMem = stale;
+    }
+    CHECK(device->CreateTexture2D(&source_desc, initial, &source));
+    if (default_source) {
+        context->UpdateSubresource(source.Get(), COPY_UPDATED_SUBRESOURCE, nullptr,
+            pixels[COPY_UPDATED_SUBRESOURCE], sizeof(stale[0]), 0);
+    }
+    printf("SourceUsage=%s Slices=%u Mips=%u\n", default_source ? "DEFAULT" : "STAGING", slices, desc.MipLevels);
     CHECK(device->CreateTexture2D(&desc, nullptr, &destination));
     const auto &regions = array ? staging_array_copy_regions : staging_copy_regions;
     for (const auto &region : regions) {
@@ -155,8 +169,12 @@ int main(int argc, char **argv)
         if (!verify(context.Get(), destination.Get(), slices, "CopyResource", nullptr)) return 1;
         context->CopySubresourceRegion(destination.Get(), region.dst_subresource,
             region.dst_x, region.dst_y, 0, source.Get(), region.src_subresource, &box);
-        if (!verify(context.Get(), destination.Get(), slices, "CopySubresourceRegion destination", &region) ||
-            !verify(context.Get(), source.Get(), slices, "CopySubresourceRegion source", nullptr))
+        if (!verify(context.Get(), destination.Get(), slices, "CopySubresourceRegion destination", &region))
+            return 1;
+        if (default_source)
+            context->CopyResource(destination.Get(), source.Get());
+        if (!verify(context.Get(), default_source ? destination.Get() : source.Get(), slices,
+            "Source verification", nullptr))
             return 1;
     }
     CHECK(device->GetDeviceRemovedReason());

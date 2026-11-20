@@ -247,6 +247,7 @@ static SIZE_T osvgpu_calc_srv_impl(D3D10DDI_HDEVICE h,
         return sizeof(osvgpu_umd_srv);
     }
     if(a->ResourceDimension!=D3D10DDIRESOURCE_TEXTURE2D ||
+       r->linear_array_size > 1 ||
        !osvgpu_color_texel_bytes(r->desc.format) ||
        !osvgpu_color_view_compatible(r,a->Format,FALSE) ||
        a->Tex2D.FirstArraySlice || a->Tex2D.ArraySize!=1)

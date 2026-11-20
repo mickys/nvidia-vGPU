@@ -6,7 +6,8 @@
 
 enum {
     COPY_WIDTH = 133, COPY_HEIGHT = 47, COPY_MIPS = 5, COPY_SLICES = 2,
-    COPY_BOX_WIDTH = 13, COPY_BOX_HEIGHT = 4
+    COPY_BOX_WIDTH = 13, COPY_BOX_HEIGHT = 4,
+    COPY_UPDATED_SUBRESOURCE = COPY_MIPS + 2
 };
 
 struct staging_copy_region {

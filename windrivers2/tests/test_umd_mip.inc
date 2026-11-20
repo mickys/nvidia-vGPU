@@ -304,6 +304,36 @@ static void test_mip_copies(void)
     assert(mip_copy_locks==before+1 && mip_copy_unlocks==unlocks+1);
     assert(osvgpu_wait_present_copy(&b)==S_OK && mip_copy_locks==before+1);
 
+    /* A boxed copy to slice 1, mip 1 needs an offset absent from the GPU packet. */
+    b.desc.width = 8;
+    b.desc.height = 4;
+    b.linear_array_size = 2;
+    b.linear_mip_count = 2;
+    struct osvgpu_mip_layout linear;
+    assert(osvgpu_linear_mip_layout(8, 4, 2, 2, &linear));
+    assert(2 * linear.bytes <= bytes);
+    b.desc.pitch = linear.levels[0].row_bytes;
+    const UINT array_offset = linear.bytes + linear.levels[1].offset + 4;
+    const D3D10_DDI_BOX tile_pixel = {3, 7, 0, 4, 8, 1};
+    const D3D10_DDI_BOX array_pixel = {1, 0, 0, 2, 1, 1};
+    UINT tile_offset;
+    assert(!osvgpu_mip_texel_offset(&layout, 0, 3, 7, &tile_offset));
+    memset(mip_copy_b, 0xa5, bytes);
+    before = mip_copy_locks;
+    osvgpu_copy_region(dh, bh, 3, 1, 0, 0, ah, 0, &tile_pixel);
+    assert(d.last_error == S_OK && mip_copy_locks == before + 2);
+    for (UINT i = 0; i < bytes; ++i) {
+        BYTE expected = 0xa5;
+        if (i >= array_offset && i < array_offset + 4)
+            expected = mip_copy_a[tile_offset + i - array_offset];
+        assert(mip_copy_b[i] == expected);
+    }
+    memset(mip_copy_a + tile_offset, 0, 4);
+    osvgpu_copy_region(dh, ah, 0, 3, 7, 0, bh, 3, &array_pixel);
+    assert(d.last_error == S_OK && mip_copy_locks == before + 4);
+    assert(!memcmp(mip_copy_b + array_offset, mip_copy_a + tile_offset, 4));
+    b.linear_array_size = b.linear_mip_count = 0;
+
     a.desc.flags=b.desc.flags=OSVGPU_UMD_RESOURCE_DEPTH;
     a.desc.format=b.desc.format=DXGI_FORMAT_D32_FLOAT;
     a.desc.width=b.desc.width=17;
