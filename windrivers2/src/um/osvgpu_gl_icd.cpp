@@ -573,6 +573,8 @@ struct Context {
     bool framebuffer_srgb = false, blend = false;
     GLenum blend_src = GL_ONE, blend_dst = GL_ZERO;
     ID3D11DepthStencilView *depth_view = nullptr;
+    ID3D11Texture2D *stencil_readback = nullptr;
+    UINT stencil_byte = 0;
     ID3D11DepthStencilState *depth_state = nullptr;
     bool depth_test = false;
     bool depth_write = true;
@@ -721,11 +723,13 @@ struct Context {
     {
         if (immediate && view) immediate->OMSetRenderTargets(0, nullptr, nullptr);
         if (depth_view) depth_view->Release();
+        if (stencil_readback) stencil_readback->Release();
         if (srgb_view) srgb_view->Release();
         if (view) view->Release();
         if (readback) readback->Release();
         if (target) target->Release();
         depth_view = nullptr;
+        stencil_readback = nullptr;
         srgb_view = nullptr;
         view = nullptr;
         readback = nullptr;
@@ -3771,16 +3775,19 @@ void APIENTRY flush()
         current->immediate->Flush();
 }
 
-D3D11_MAPPED_SUBRESOURCE map_target()
+D3D11_MAPPED_SUBRESOURCE map_readback(ID3D11Texture2D *stage, ID3D11Resource *source, UINT row_bytes)
 {
     D3D11_MAPPED_SUBRESOURCE mapped = {};
-    current->immediate->CopyResource(current->readback, current->target);
-    HRESULT hr = current->immediate->Map(current->readback, 0, D3D11_MAP_READ, 0, &mapped);
-    if (SUCCEEDED(hr))
+    current->immediate->CopyResource(stage, source);
+    HRESULT hr = current->immediate->Map(stage, 0, D3D11_MAP_READ, 0, &mapped);
+    const bool mapped_ok = SUCCEEDED(hr);
+    if (mapped_ok)
         hr = current->device->GetDeviceRemovedReason();
+    if (SUCCEEDED(hr) && (!mapped.pData || mapped.RowPitch < row_bytes))
+        hr = E_FAIL;
     if (FAILED(hr)) {
-        if (mapped.pData)
-            current->immediate->Unmap(current->readback, 0);
+        if (mapped_ok)
+            current->immediate->Unmap(stage, 0);
         mapped = {};
         SetLastError(static_cast<DWORD>(hr));
         set_error(GL_INVALID_OPERATION);
@@ -3792,7 +3799,7 @@ void APIENTRY finish()
 {
     if (!outside_primitive())
         return;
-    if (current->has_pixels && map_target().pData)
+    if (current->has_pixels && map_readback(current->readback, current->target, current->width * 4).pData)
         current->immediate->Unmap(current->readback, 0);
 }
 
@@ -3828,12 +3835,76 @@ void APIENTRY pixel_store_i(GLenum name, GLint value)
     *parameter = value;
 }
 
+HRESULT create_stencil_readback()
+{
+    // Native OSVGPU does not support CPU-readable depth staging. On Wine,
+    // qualify the packed order on a private one-texel DSV before reading
+    // the drawable. The GL backend can put stencil in the low byte.
+    D3D11_TEXTURE2D_DESC desc = {};
+    desc.Width = desc.Height = desc.MipLevels = desc.ArraySize = desc.SampleDesc.Count = 1;
+    desc.Format = DXGI_FORMAT_D24_UNORM_S8_UINT;
+    desc.BindFlags = D3D11_BIND_DEPTH_STENCIL;
+    ID3D11Texture2D *sample = nullptr, *stage = nullptr;
+    ID3D11DepthStencilView *view = nullptr;
+    HRESULT hr = current->device->CreateTexture2D(&desc, nullptr, &sample);
+    if (SUCCEEDED(hr))
+        hr = current->device->CreateDepthStencilView(sample, nullptr, &view);
+    desc.BindFlags = 0;
+    desc.Usage = D3D11_USAGE_STAGING;
+    desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+    if (SUCCEEDED(hr))
+        hr = current->device->CreateTexture2D(&desc, nullptr, &stage);
+    if (SUCCEEDED(hr)) {
+        constexpr BYTE marker = 0xa5;
+        current->immediate->ClearDepthStencilView(view, D3D11_CLEAR_DEPTH | D3D11_CLEAR_STENCIL,
+                                                   0.0f, marker);
+        const auto mapped = map_readback(stage, sample, 4);
+        hr = E_FAIL;
+        if (mapped.pData) {
+            DWORD packed;
+            memcpy(&packed, mapped.pData, sizeof(packed));
+            current->immediate->Unmap(stage, 0);
+            if (packed == marker || packed == (DWORD(marker) << 24)) {
+                current->stencil_byte = packed == marker ? 0 : 3;
+                hr = S_OK;
+            }
+        }
+    }
+    if (stage) stage->Release();
+    if (view) view->Release();
+    if (sample) sample->Release();
+    if (FAILED(hr))
+        return hr;
+
+    desc.Width = current->width;
+    desc.Height = current->height;
+    return current->device->CreateTexture2D(&desc, nullptr, &current->stencil_readback);
+}
+
+D3D11_MAPPED_SUBRESOURCE map_stencil()
+{
+    if (!current->stencil_readback) {
+        const HRESULT hr = create_stencil_readback();
+        if (FAILED(hr)) {
+            SetLastError(static_cast<DWORD>(hr));
+            set_error(GL_INVALID_OPERATION);
+            return {};
+        }
+    }
+    ID3D11Resource *source = nullptr;
+    current->depth_view->GetResource(&source);
+    const auto mapped = map_readback(current->stencil_readback, source, current->width * 4);
+    source->Release();
+    return mapped;
+}
+
 void APIENTRY read_pixels(GLint x, GLint y, GLsizei w, GLsizei h,
                           GLenum format, GLenum type, GLvoid *pixels)
 {
     if (!outside_primitive())
         return;
-    if ((format != GL_RGBA && format != GL_RGB) || type != GL_UNSIGNED_BYTE) {
+    const bool stencil = format == GL_STENCIL_INDEX;
+    if ((!stencil && format != GL_RGBA && format != GL_RGB) || type != GL_UNSIGNED_BYTE) {
         set_error(GL_INVALID_ENUM);
         return;
     }
@@ -3843,9 +3914,14 @@ void APIENTRY read_pixels(GLint x, GLint y, GLsizei w, GLsizei h,
     }
     if (w == 0 || h == 0)
         return;
+    if (stencil && (!current->has_stencil() ||
+        !GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "wine_get_version"))) {
+        set_error(GL_INVALID_OPERATION);
+        return;
+    }
     // A failed initialization leaves zero-sized backing storage, so check its
     // status before using the backing dimensions to validate the rectangle.
-    if (!current->has_pixels && !prepare_surface())
+    if ((stencil || !current->has_pixels) && !prepare_surface())
         return;
     const UINT width = current->width, height = current->height;
     if (x > static_cast<GLint>(width) ||
@@ -3854,25 +3930,33 @@ void APIENTRY read_pixels(GLint x, GLint y, GLsizei w, GLsizei h,
         set_error(GL_INVALID_VALUE);
         return;
     }
-    if (!pixels || !current->has_pixels) {
+    if (!pixels || (!stencil && !current->has_pixels)) {
         set_error(GL_INVALID_OPERATION);
         return;
     }
-    const SIZE_T components = format == GL_RGBA ? 4 : 3;
+    const SIZE_T components = stencil ? 1 : format == GL_RGBA ? 4 : 3;
     const SIZE_T row_bytes = static_cast<SIZE_T>(w) * components;
     const SIZE_T alignment = current->pack.alignment;
     const SIZE_T row_length = current->pack.row_length ? current->pack.row_length : w;
+    const SIZE_T max_size = static_cast<SIZE_T>(-1);
+    const SIZE_T skip_pixels = current->pack.skip_pixels;
+    if (row_length > (max_size - alignment + 1) / components ||
+        skip_pixels > max_size / components) {
+        set_error(GL_INVALID_OPERATION);
+        return;
+    }
     const SIZE_T stride = (row_length * components + alignment - 1) & ~(alignment - 1);
-    const SIZE_T skip_bytes = static_cast<SIZE_T>(current->pack.skip_pixels) * components;
+    const SIZE_T skip_bytes = skip_pixels * components;
     const SIZE_T last_row = static_cast<SIZE_T>(current->pack.skip_rows) + h - 1;
     const SIZE_T available = static_cast<SIZE_T>(-1) - reinterpret_cast<ULONG_PTR>(pixels);
-    if (skip_bytes + row_bytes > available ||
+    if (row_bytes > available || skip_bytes > available - row_bytes ||
         last_row > (available - skip_bytes - row_bytes) / stride) {
         set_error(GL_INVALID_OPERATION);
         return;
     }
 
-    const D3D11_MAPPED_SUBRESOURCE mapped = map_target();
+    const auto mapped = stencil ? map_stencil() :
+        map_readback(current->readback, current->target, width * 4);
     if (!mapped.pData)
         return;
     const auto *src = static_cast<const BYTE *>(mapped.pData);
@@ -3882,12 +3966,15 @@ void APIENTRY read_pixels(GLint x, GLint y, GLsizei w, GLsizei h,
         auto *destination = dst + static_cast<SIZE_T>(row) * stride;
         if (components == 4) {
             memcpy(destination, source, row_bytes);
+        } else if (stencil) {
+            for (GLint col = 0; col < w; ++col)
+                destination[col] = source[col * 4 + current->stencil_byte];
         } else {
             for (GLint col = 0; col < w; ++col)
                 memcpy(destination + col * 3, source + col * 4, 3);
         }
     }
-    current->immediate->Unmap(current->readback, 0);
+    current->immediate->Unmap(stencil ? current->stencil_readback : current->readback, 0);
 }
 
 DisplayList **find_list(GLuint name)
