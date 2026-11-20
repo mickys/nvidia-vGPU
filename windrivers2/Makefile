@@ -466,3 +466,17 @@ wgl-extension-package: $(BUILD)/osvgpu-gl-icd.dll verify-package-certs src/kmd/o
 	rm "$(OSVGPU_WGL_PACKAGE_DIR)/osvgpu-wgl.cat.unsigned"
 	$(OSVGPU_SIGN) verify -CAfile "$(OSVGPU_CA_CERT)" -in "$(OSVGPU_WGL_PACKAGE_DIR)/osvgpu-wgl.cat"
 	$(OSVGPU_SIGN) verify -CAfile "$(OSVGPU_CA_CERT)" -catalog "$(OSVGPU_WGL_PACKAGE_DIR)/osvgpu-wgl.cat" -in "$(OSVGPU_WGL_PACKAGE_DIR)/osvgpu-gl-icd.dll"
+
+.PHONY: active-display-paths test-active-display-paths
+active-display-paths: $(BUILD)/osvgpu-active-display-paths.exe
+
+test-active-display-paths: $(BUILD)/test_active_display_paths.exe
+	python3 tests/test_active_display_paths.py "$(WINDOWS_TEST_RUNNER)" "$<"
+
+$(BUILD)/osvgpu-active-display-paths.exe: src/um/osvgpu_active_display_paths.cpp
+	mkdir -p $(BUILD)
+	$(WINCXX) -std=c++17 -Wall -Wextra -Werror -static -o $@ $< -luser32
+
+$(BUILD)/test_active_display_paths.exe: tests/test_active_display_paths.cpp src/um/osvgpu_active_display_paths.cpp
+	mkdir -p $(BUILD)
+	$(WINCXX) -std=c++17 -Wall -Wextra -Werror -static -o $@ $<
