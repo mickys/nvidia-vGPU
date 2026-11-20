@@ -76,12 +76,17 @@ static inline int osvgpu_bc3_layout_make(uint32_t width, uint32_t height,
         OSVGPU_UMD_RESOURCE_LINEAR_BC3, out);
 }
 
-static inline uint32_t osvgpu_bc3_allocation_bytes(const struct osvgpu_mip_layout *layout)
+static inline uint32_t osvgpu_bc3_alignment(const struct osvgpu_mip_layout *layout)
 {
     /* NIL aligns the layer stride to the base tile and the allocation to
      * max(page, base tile). With one layer, round once to the larger. */
     const uint32_t tile = 512u << layout->gob_height_log2[0];
-    const uint32_t alignment = tile > OSVGPU_PAGE_BYTES ? tile : OSVGPU_PAGE_BYTES;
+    return tile > OSVGPU_PAGE_BYTES ? tile : OSVGPU_PAGE_BYTES;
+}
+
+static inline uint32_t osvgpu_bc3_allocation_bytes(const struct osvgpu_mip_layout *layout)
+{
+    const uint32_t alignment = osvgpu_bc3_alignment(layout);
     return (layout->bytes + alignment - 1u) & ~(alignment - 1u);
 }
 

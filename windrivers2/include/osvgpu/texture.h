@@ -135,6 +135,41 @@ static inline int osvgpu_bc3_texture_header(const struct osvgpu_draw_allocation 
     memcpy(output, words, sizeof(words));
     return 0;
 }
+/* Offline C997 descriptor candidate for private block-linear BC3.
+ * Follow NIL's pre-Hopper descriptor path for one 2D layer. Retain the
+ * level-zero address, logical extent and tile height for narrowed views.
+ * This helper is deliberately outside the runtime descriptor dispatch. */
+static inline int osvgpu_bc3_mip_texture_header(const struct osvgpu_draw_allocation *a,
+    uint32_t first, uint32_t count, uint32_t output[8])
+{
+    const uint64_t limit = UINT64_C(1) << 48; /* NIL's pre-Hopper address range. */
+    struct osvgpu_mip_layout layout;
+    if (!a || !output || !a->gpu_va || a->gpu_va >= limit ||
+        a->bytes > limit - a->gpu_va || a->bytes > UINT32_MAX ||
+        a->format != OSVGPU_DXGI_FORMAT_BC3_UNORM ||
+        (a->flags & ~OSVGPU_UMD_RESOURCE_MIP_MASK) != OSVGPU_UMD_RESOURCE_TILED_BC3 ||
+        osvgpu_bc3_layout_make_storage(a->width, a->height, osvgpu_umd_mip_count(a->flags),
+            OSVGPU_UMD_RESOURCE_TILED_BC3, &layout) ||
+        a->pitch != layout.levels[0].row_bytes || a->bytes != osvgpu_bc3_allocation_bytes(&layout) ||
+        (a->gpu_va & (osvgpu_bc3_alignment(&layout) - 1u)) ||
+        !count || first >= layout.count || count > layout.count - first)
+        return -1;
+
+    const uint32_t last = first + count - 1;
+    const uint32_t max_mip = last ? layout.count - 1 : 0;
+    const uint32_t words[8] = {
+        osvgpu_color_texture_word(a->format),
+        (uint32_t)a->gpu_va,
+        (uint32_t)(a->gpu_va >> 32) | (3u << 21), /* SELECT_BLOCKLINEAR */
+        ((uint32_t)layout.gob_height_log2[0] << 3) | (7u << 16) | (max_mip << 28),
+        (a->width - 1) | (1u << 23) | (7u << 29), /* TWO_D, sampler border */
+        (a->height - 1) | (1u << 31), /* Normalized coordinates, depth one */
+        (2u << 23) | (1u << 25), /* NIL fine and coarse spread */
+        first | (last << 4), /* Absolute view range, 1x1 samples */
+    };
+    memcpy(output, words, sizeof(words));
+    return 0;
+}
 static inline uint32_t osvgpu_buffer_format_bytes(uint32_t format)
 {return format==2?16u:format==62?1u:0u;}
 /* Typed buffer descriptor preparation. The view range is checked against the
