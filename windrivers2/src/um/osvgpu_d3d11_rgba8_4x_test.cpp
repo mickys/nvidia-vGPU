@@ -20,39 +20,61 @@ static bool check(const char *step, HRESULT hr)
 }
 #define CHECK(call) do { if (!check(#call, (call))) return 1; } while (0)
 
-static bool resolve_and_check(ID3D11Device *device, ID3D11DeviceContext *ctx,
+struct Color {
+    UINT rgba[4];
+};
+
+static constexpr Color blue = {{0, 0, 255, 255}};
+static constexpr Color red = {{255, 0, 0, 255}};
+static constexpr float clear_blue[] = {0, 0, 1, 1};
+
+static bool readback(ID3D11Device *device, ID3D11DeviceContext *ctx,
     ID3D11Texture2D *source, ID3D11Texture2D *resolved, ID3D11Texture2D *staging,
-    bool drawn)
+    const char *label, Color expected, UINT samples = 1, bool edge = false)
 {
-    ctx->ResolveSubresource(resolved, 0, source, 0, format);
-    ctx->CopyResource(staging, resolved);
+    if (resolved)
+        ctx->ResolveSubresource(resolved, 0, source, 0, format);
+    ctx->CopyResource(staging, resolved ? resolved : source);
     D3D11_MAPPED_SUBRESOURCE map = {};
-    if (!check("Resolve readback Map", ctx->Map(staging, 0, D3D11_MAP_READ, 0, &map)))
+    if (!check("Readback Map", ctx->Map(staging, 0, D3D11_MAP_READ, 0, &map)))
         return false;
     bool ok = map.pData && map.RowPitch >= width * 4;
     for (UINT y = 0; ok && y < height; ++y) {
         const auto *row = static_cast<const BYTE *>(map.pData) + y * map.RowPitch;
         for (UINT x = 0; x < width; ++x) {
             const BYTE *pixel = row + x * 4;
-            const bool red_blue = drawn && x < width / 2 ?
-                pixel[0] == 255 && pixel[2] == 0 :
-                drawn && x == width / 2 ?
-                    (pixel[0] == 127 || pixel[0] == 128) &&
-                    (pixel[2] == 127 || pixel[2] == 128) :
-                    pixel[0] == 0 && pixel[2] == 255;
-            if (!red_blue || pixel[1] != 0 || pixel[3] != 255) {
-                printf("Mismatch (%u,%u) RGBA=%u,%u,%u,%u\n",
-                    x, y, pixel[0], pixel[1], pixel[2], pixel[3]);
-                ok = false;
-                break;
+            UINT divisor = samples;
+            Color value = expected;
+            if (edge && x >= width / 2) {
+                value = blue;
+                if (x == width / 2) {
+                    value = {{255, 0, 255, 510}};
+                    divisor = 2;
+                }
             }
+            for (UINT c = 0; c < 4; ++c) {
+                if (pixel[c] < value.rgba[c] / divisor ||
+                    pixel[c] > (value.rgba[c] + divisor - 1) / divisor) {
+                    printf("%s mismatch (%u,%u) channel %u: got %u expected %u/%u\n",
+                        label, x, y, c, pixel[c], value.rgba[c], divisor);
+                    ok = false;
+                    break;
+                }
+            }
+            if (!ok) break;
         }
     }
     ctx->Unmap(staging, 0);
     const bool healthy = check("GetDeviceRemovedReason", device->GetDeviceRemovedReason());
-    printf("%s checked %u pixels, match=%u\n", drawn ? "Edge coverage resolve" :
-        "Clear resolve", width * height, ok);
+    printf("%s match=%u\n", label, ok);
     return ok && healthy;
+}
+
+static HRESULT compile_shader(const char *entry, const char *profile,
+    const D3D_SHADER_MACRO *macros, ID3DBlob **code)
+{
+    return D3DCompile(osvgpu_rgba8_4x_shader, sizeof(osvgpu_rgba8_4x_shader) - 1,
+        nullptr, macros, nullptr, entry, profile, 0, 0, code, nullptr);
 }
 
 static bool report_module(const wchar_t *name)
@@ -68,7 +90,7 @@ static bool report_module(const wchar_t *name)
     return true;
 }
 
-static int run(bool warp, bool qualify)
+static int run(bool warp, bool qualify, bool wine_software)
 {
     ComPtr<IDXGIFactory1> factory;
     CHECK(CreateDXGIFactory1(IID_PPV_ARGS(&factory)));
@@ -77,6 +99,8 @@ static int run(bool warp, bool qualify)
         ComPtr<IDXGIFactory4> factory4;
         CHECK(factory.As(&factory4));
         CHECK(factory4->EnumWarpAdapter(IID_PPV_ARGS(&adapter)));
+    } else if (wine_software) {
+        CHECK(factory->EnumAdapters(0, &adapter));
     } else {
         for (UINT index = 0; factory->EnumAdapters(index, &adapter) == S_OK; ++index) {
             DXGI_ADAPTER_DESC desc = {};
@@ -106,52 +130,36 @@ static int run(bool warp, bool qualify)
     printf("RGBA8 support=0x%x 4x levels=%u\n", support, levels);
     const UINT required = D3D11_FORMAT_SUPPORT_MULTISAMPLE_RENDERTARGET |
         D3D11_FORMAT_SUPPORT_MULTISAMPLE_RESOLVE;
-    if (!levels || (support & required) != required) {
-        puts("4x unavailable. No clear, draw or resolve submitted.");
-        return 2;
-    }
-
-    if (!warp && !qualify) {
-        fputs("Unexpected public 4x capability in the NVIDIA control.\n", stderr);
-        return 1;
-    }
+    const bool has_4x = levels && (support & required) == required;
 
     D3D11_TEXTURE2D_DESC desc = {};
     desc.Width = width;
     desc.Height = height;
     desc.MipLevels = desc.ArraySize = 1;
     desc.Format = format;
-    desc.SampleDesc.Count = 4;
-    desc.BindFlags = D3D11_BIND_RENDER_TARGET;
-    ComPtr<ID3D11Texture2D> source, resolved, staging;
-    ComPtr<ID3D11RenderTargetView> rtv;
-    CHECK(device->CreateTexture2D(&desc, nullptr, &source));
-    CHECK(device->CreateRenderTargetView(source.Get(), nullptr, &rtv));
     desc.SampleDesc.Count = 1;
-    desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
-    CHECK(device->CreateTexture2D(&desc, nullptr, &resolved));
+    desc.BindFlags = D3D11_BIND_RENDER_TARGET;
+    ComPtr<ID3D11Texture2D> single, staging;
+    ComPtr<ID3D11RenderTargetView> single_rtv;
+    CHECK(device->CreateTexture2D(&desc, nullptr, &single));
+    CHECK(device->CreateRenderTargetView(single.Get(), nullptr, &single_rtv));
     desc.BindFlags = 0;
     desc.Usage = D3D11_USAGE_STAGING;
     desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
     CHECK(device->CreateTexture2D(&desc, nullptr, &staging));
+    desc.Usage = D3D11_USAGE_DEFAULT;
+    desc.CPUAccessFlags = 0;
 
-    const float blue[] = {0, 0, 1, 1};
-    ctx->ClearRenderTargetView(rtv.Get(), blue);
-    if (!resolve_and_check(device.Get(), ctx.Get(), source.Get(), resolved.Get(),
-            staging.Get(), false))
-        return 1;
-
+    const D3D_SHADER_MACRO full_macros[] = {{"RIGHT_EDGE", "2"}, {nullptr, nullptr}};
     ComPtr<ID3DBlob> vs_code, ps_code;
-    CHECK(D3DCompile(osvgpu_rgba8_4x_shader, sizeof(osvgpu_rgba8_4x_shader) - 1, nullptr, nullptr, nullptr,
-        "vs", "vs_4_0", 0, 0, &vs_code, nullptr));
-    CHECK(D3DCompile(osvgpu_rgba8_4x_shader, sizeof(osvgpu_rgba8_4x_shader) - 1, nullptr, nullptr, nullptr,
-        "ps", "ps_4_0", 0, 0, &ps_code, nullptr));
-    ComPtr<ID3D11VertexShader> vs;
-    ComPtr<ID3D11PixelShader> ps;
+    ComPtr<ID3D11VertexShader> full_vs;
+    ComPtr<ID3D11PixelShader> red_ps;
+    CHECK(compile_shader("vs", "vs_4_0", full_macros, &vs_code));
     CHECK(device->CreateVertexShader(vs_code->GetBufferPointer(),
-        vs_code->GetBufferSize(), nullptr, &vs));
+        vs_code->GetBufferSize(), nullptr, &full_vs));
+    CHECK(compile_shader("ps", "ps_4_0", nullptr, &ps_code));
     CHECK(device->CreatePixelShader(ps_code->GetBufferPointer(),
-        ps_code->GetBufferSize(), nullptr, &ps));
+        ps_code->GetBufferSize(), nullptr, &red_ps));
     if (qualify && !report_module(L"osvgpu-shader-compiler.dll"))
         return 1;
     D3D11_RASTERIZER_DESC raster = {};
@@ -164,22 +172,110 @@ static int run(bool warp, bool qualify)
     D3D11_VIEWPORT vp = {0, 0, float(width), float(height), 0, 1};
     ctx->RSSetViewports(1, &vp);
     ctx->RSSetState(rs.Get());
-    ctx->OMSetRenderTargets(1, rtv.GetAddressOf(), nullptr);
-    ctx->OMSetBlendState(nullptr, nullptr, UINT_MAX);
     ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-    ctx->VSSetShader(vs.Get(), nullptr, 0);
-    ctx->PSSetShader(ps.Get(), nullptr, 0);
-    ctx->Draw(3, 0);
-    ctx->OMSetRenderTargets(0, nullptr, nullptr);
-    return resolve_and_check(device.Get(), ctx.Get(), source.Get(), resolved.Get(),
-        staging.Get(), true) ? 0 : 1;
+
+    auto draw = [&](ID3D11RenderTargetView *view, ID3D11VertexShader *vs,
+                    ID3D11PixelShader *ps, UINT mask) {
+        ctx->OMSetRenderTargets(1, &view, nullptr);
+        ctx->OMSetBlendState(nullptr, nullptr, mask);
+        ctx->VSSetShader(vs, nullptr, 0);
+        ctx->PSSetShader(ps, nullptr, 0);
+        ctx->Draw(3, 0);
+        ctx->OMSetRenderTargets(0, nullptr, nullptr);
+    };
+    auto single_control = [&]() {
+        ctx->ClearRenderTargetView(single_rtv.Get(), clear_blue);
+        draw(single_rtv.Get(), full_vs.Get(), red_ps.Get(), UINT_MAX);
+        return readback(device.Get(), ctx.Get(), single.Get(), nullptr, staging.Get(),
+            "1x full-mask control", red);
+    };
+    if (!single_control())
+        return 1;
+    if (!has_4x) {
+        puts("SKIP: 4x unavailable. 1x control passed.");
+        return 2;
+    }
+    if (!warp && !qualify && !wine_software) {
+        fputs("Unexpected public 4x capability in the NVIDIA control.\n", stderr);
+        return 1;
+    }
+
+    ComPtr<ID3D11Texture2D> source, resolved;
+    ComPtr<ID3D11RenderTargetView> rtv;
+    desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+    CHECK(device->CreateTexture2D(&desc, nullptr, &resolved));
+    desc.BindFlags = D3D11_BIND_RENDER_TARGET;
+    desc.SampleDesc.Count = 4;
+    CHECK(device->CreateTexture2D(&desc, nullptr, &source));
+    CHECK(device->CreateRenderTargetView(source.Get(), nullptr, &rtv));
+
+    ctx->ClearRenderTargetView(rtv.Get(), clear_blue);
+    if (!readback(device.Get(), ctx.Get(), source.Get(), resolved.Get(), staging.Get(),
+            "4x clear resolve", blue))
+        return 1;
+
+    // Keep the original geometry check for the partially covered center column.
+    ComPtr<ID3D11VertexShader> edge_vs;
+    CHECK(compile_shader("vs", "vs_4_0", nullptr, vs_code.ReleaseAndGetAddressOf()));
+    CHECK(device->CreateVertexShader(vs_code->GetBufferPointer(),
+        vs_code->GetBufferSize(), nullptr, &edge_vs));
+    draw(rtv.Get(), edge_vs.Get(), red_ps.Get(), UINT_MAX);
+    if (!readback(device.Get(), ctx.Get(), source.Get(), resolved.Get(), staging.Get(),
+            "4x edge resolve", red, 1, true))
+        return 1;
+
+    ComPtr<ID3D11PixelShader> single_sample_ps[4];
+    UINT single_sample_count = 0;
+    Color single_sample_sum = {};
+    for (UINT mask = 0; mask < 16; ++mask) {
+        // Each mask uses a distinct RGBA color. Red is always set so each
+        // covered sample contributes a measurable increment over the clear.
+        const Color color = {{255, (mask & 1) * 255, ((mask >> 1) & 1) * 255,
+            (mask >> 2) * 85}};
+        char expression[64];
+        snprintf(expression, sizeof(expression), "float4(1, %u, %u, %u.0/255.0)",
+            color.rgba[1] / 255, color.rgba[2] / 255, color.rgba[3]);
+        const D3D_SHADER_MACRO macros[] = {{"DRAW_COLOR", expression}, {nullptr, nullptr}};
+        ComPtr<ID3D11PixelShader> ps;
+        CHECK(compile_shader("ps", "ps_4_0", macros, ps_code.ReleaseAndGetAddressOf()));
+        CHECK(device->CreatePixelShader(ps_code->GetBufferPointer(),
+            ps_code->GetBufferSize(), nullptr, &ps));
+
+        ctx->ClearRenderTargetView(rtv.Get(), clear_blue);
+        draw(rtv.Get(), full_vs.Get(), ps.Get(), mask == 15 ? UINT_MAX : mask);
+        UINT covered = 0;
+        for (UINT bit = 1; bit < 16; bit <<= 1)
+            if (mask & bit) ++covered;
+        Color sum = {};
+        for (UINT c = 0; c < 4; ++c)
+            sum.rgba[c] = covered * color.rgba[c] + (4 - covered) * blue.rgba[c];
+        char label[32];
+        snprintf(label, sizeof(label), "4x mask 0x%x", mask);
+        if (!readback(device.Get(), ctx.Get(), source.Get(), resolved.Get(), staging.Get(),
+                label, sum, 4))
+            return 1;
+        if (covered == 1) {
+            single_sample_ps[single_sample_count++] = ps;
+            for (UINT c = 0; c < 4; ++c)
+                single_sample_sum.rgba[c] += color.rgba[c];
+        }
+    }
+
+    // A mask whose singleton bit aliases another would leave clear samples.
+    ctx->ClearRenderTargetView(rtv.Get(), clear_blue);
+    for (UINT i = 0; i < 4; ++i)
+        draw(rtv.Get(), full_vs.Get(), single_sample_ps[i].Get(), 1u << i);
+    if (!readback(device.Get(), ctx.Get(), source.Get(), resolved.Get(), staging.Get(),
+            "4x accumulated singletons", single_sample_sum, 4))
+        return 1;
+    return single_control() ? 0 : 1;
 }
 
 int main(int argc, char **argv)
 {
     if (argc != 2 || (strcmp(argv[1], "--warp") && strcmp(argv[1], "--nvidia") &&
-        strcmp(argv[1], "--qualify-nvidia"))) {
-        fprintf(stderr, "Usage: %s --warp|--nvidia|--qualify-nvidia\n", argv[0]);
+        strcmp(argv[1], "--qualify-nvidia") && strcmp(argv[1], "--wine-software"))) {
+        fprintf(stderr, "Usage: %s --warp|--nvidia|--qualify-nvidia|--wine-software\n", argv[0]);
         return 1;
     }
     setvbuf(stdout, nullptr, _IONBF, 0);
@@ -188,5 +284,11 @@ int main(int argc, char **argv)
             L"OSVGPU_RGBA8_4X_QUALIFY", qualify ? L"1" : L"0") ?
                 S_OK : HRESULT_FROM_WIN32(GetLastError())))
         return 1;
-    return run(!strcmp(argv[1], "--warp"), qualify);
+    const bool wine_software = !strcmp(argv[1], "--wine-software");
+    const bool wine = GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "wine_get_version") != nullptr;
+    if (wine_software != wine) {
+        fputs("Use --wine-software in an isolated software Wine session.\n", stderr);
+        return 1;
+    }
+    return run(!strcmp(argv[1], "--warp"), qualify, wine_software);
 }

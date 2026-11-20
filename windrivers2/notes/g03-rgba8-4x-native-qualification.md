@@ -15,7 +15,7 @@ G03 child, run these with a bounded wait and capture the process exit and
 output:
 
 - `osvgpu-d3d11-rgba8-4x-test.exe --nvidia` is the public control. Expect
-  exit 2 at the capability check with no submissions.
+  exit 2 after the 1× draw/readback control, with no 4× submissions.
 - `osvgpu-d3d11-rgba8-4x-test.exe --warp` is the pixel reference.
 - `osvgpu-d3d11-rgba8-4x-test.exe --qualify-nvidia` sets the opt-in for
   that process and explicitly selects the NVIDIA PCI adapter. It allocates
@@ -23,8 +23,13 @@ output:
   1× RGBA8 texture. It then draws a red triangle with all samples enabled.
   Its vertical edge bisects the center column, so the second resolve
   must show four red columns, one half-red/half-blue column, and four
-  blue columns. Both staging readbacks check all 45 pixels and device
-  health. The probe prints its selected adapter and loaded UMD/compiler
+  blue columns. It then checks each of the 16 sample masks with a
+  distinct full-coverage draw color and a fresh clear before each draw.
+  A final resolve checks the combined result of four singleton draws
+  against the same target without an intervening clear. Every staging
+  readback checks all 45 pixels and device health. The 1× full-mask
+  draw/readback runs before and after the 4× cases. The probe prints
+  its selected adapter and loaded UMD/compiler
   paths. Hash those exact paths and match the running SYS to the package.
 
 Use the lane's approved cold procedure on a disposable overlay with
