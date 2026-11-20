@@ -181,6 +181,9 @@ typedef struct osvgpu_wddm_adapter {
     ULONGLONG graphics_target_gpu_va;
     BOOLEAN graphics_target_mapped;
     LIST_ENTRY allocations;
+#ifdef OSVGPU_OFFLINE_PROGRAM_CALLBACK_CHECK
+    LIST_ENTRY program_allocations;
+#endif
     volatile LONG resource_handle_sequence;
     volatile LONG rpc_sequence;
     FAST_MUTEX rpc_mutex;
@@ -2551,6 +2554,9 @@ static NTSTATUS NTAPI osvgpu_wddm_add_device(
     }
     RtlZeroMemory(adapter, sizeof(*adapter));
     InitializeListHead(&adapter->allocations);
+#ifdef OSVGPU_OFFLINE_PROGRAM_CALLBACK_CHECK
+    InitializeListHead(&adapter->program_allocations);
+#endif
     adapter->physical_device = physical_device;
     KeInitializeSpinLock(&adapter->aperture_lock);
     KeInitializeSpinLock(&adapter->graphics_submit_lock);
@@ -5266,6 +5272,10 @@ static VOID osvgpu_wddm_record_allocation_rpc(
             ((ULONGLONG)header[i * 2 + 1] << 32));
 }
 
+#ifdef OSVGPU_OFFLINE_PROGRAM_CALLBACK_CHECK
+#include "osvgpu_wddm_program.inc"
+#endif
+
 static NTSTATUS APIENTRY osvgpu_wddm_create_allocation(
     HANDLE adapter_handle, INOUT_PDXGKARG_CREATEALLOCATION args)
 {
@@ -7849,8 +7859,13 @@ NTSTATUS NTAPI DriverEntry(
     initialization.DxgkDdiPowerRuntimeControlRequest =
         osvgpu_wddm_power_runtime_control_request;
     initialization.DxgkDdiCreateDevice = osvgpu_wddm_create_device;
+#ifdef OSVGPU_OFFLINE_PROGRAM_CALLBACK_CHECK
+    initialization.DxgkDdiCreateAllocation = osvgpu_wddm_create_program_allocation;
+    initialization.DxgkDdiDestroyAllocation = osvgpu_wddm_destroy_program_allocation;
+#else
     initialization.DxgkDdiCreateAllocation = osvgpu_wddm_create_allocation;
     initialization.DxgkDdiDestroyAllocation = osvgpu_wddm_destroy_allocation;
+#endif
     initialization.DxgkDdiDescribeAllocation = osvgpu_wddm_describe_allocation;
     initialization.DxgkDdiDestroyDevice = osvgpu_wddm_destroy_device;
     initialization.DxgkDdiOpenAllocation = osvgpu_wddm_open_allocation;
@@ -7897,5 +7912,11 @@ NTSTATUS NTAPI DriverEntry(
     osvgpu_wddm_record_qword(L"ModeFailureCountTrace", 0);
     osvgpu_wddm_record_qword(L"ModeFirstFailureTagTrace", 0);
     osvgpu_wddm_record_qword(L"ModeFirstFailureStatusTrace", 0);
+#ifdef OSVGPU_OFFLINE_PROGRAM_CALLBACK_CHECK
+    /* Compile-check the DDI table, but never register the offline callbacks
+     * with VidMm before their output allocation policy is established. */
+    return STATUS_NOT_SUPPORTED;
+#else
     return DxgkInitialize(driver_object, registry_path, &initialization);
+#endif
 }
