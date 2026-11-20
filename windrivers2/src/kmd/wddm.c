@@ -3008,6 +3008,8 @@ static NTSTATUS APIENTRY osvgpu_wddm_query_adapter_info(
             info->features |= OSVGPU_UMD_FEATURE_BC1_SRGB_SAMPLE;
         if (OSVGPU_INTERNAL_FP16_CUBE_STORAGE)
             info->features |= OSVGPU_UMD_FEATURE_FP16_CUBE_STORAGE;
+        if (OSVGPU_RG32_SCENE_DRAW_BUILD)
+            info->features |= OSVGPU_UMD_FEATURE_RG32_SCENE_DRAW;
         if (OSVGPU_SCENE_SAMPLER_BUILD)
             info->features |= OSVGPU_UMD_FEATURE_SCENE_SAMPLER;
         if (OSVGPU_INTERNAL_BC3_MIP_SAMPLE)
@@ -6650,13 +6652,17 @@ static NTSTATUS osvgpu_wddm_render_textured_private(HANDLE context_handle, INOUT
                 if (textures->srv_mask[stage][word])
                     return STATUS_NOT_SUPPORTED;
     }
-    if (!OSVGPU_SCENE_SAMPLER_BUILD) {
-        for (UINT stage = 0; stage < 2; ++stage)
-            for (UINT slot = 0; slot < 16; ++slot)
-                if ((textures->sampler_mask[stage] & (1u << slot)) &&
-                    textures->samplers[stage][slot].mip_filter == OSVGPU_SAMPLER_SCENE_SHADOW)
-                    return STATUS_NOT_SUPPORTED;
-    }
+    const BOOLEAN scene = (textures->sampler_mask[1] & (1u << 5)) &&
+        textures->samplers[1][5].mip_filter == OSVGPU_SAMPLER_SCENE_SHADOW;
+    const UINT shadow = textures->allocations[1][5];
+    const UINT material = textures->allocations[1][0];
+    if (scene && (!OSVGPU_RG32_SCENE_DRAW_BUILD || !indexed || slice ||
+        (draw->flags & OSVGPU_DRAW_DEPTH_ONLY) || draw->topology != 4 ||
+        draw->instances != 1 || draw->first_instance || shadow >= draw_allocations ||
+        shadow == draw->target || args->pAllocationList[shadow].WriteOperation ||
+        material >= draw_allocations || args->pAllocationList[material].WriteOperation ||
+        !osvgpu_scene_sampler_bindings(textures)))
+        return STATUS_NOT_SUPPORTED;
     BOOLEAN has_bc3_allocation = FALSE, has_bc3_srgb_allocation = FALSE;
     RtlZeroMemory(views, OSVGPU_DRAW_MAX_ALLOCATIONS*sizeof(*views));
     for (UINT i = 0; i < args->AllocationListSize; ++i) {
@@ -6676,13 +6682,14 @@ static NTSTATUS osvgpu_wddm_render_textured_private(HANDLE context_handle, INOUT
             allocation->desc.format == OSVGPU_DXGI_FORMAT_RG32_FLOAT &&
             (!slice || i != draw->target)) {
             const UINT slot = OSVGPU_RG32_HORIZONTAL_BLUR_SLOT;
-            if (!OSVGPU_RG32_HORIZONTAL_BLUR_BUILD || indexed || mrt || batched ||
-                draw->topology != 5 || draw->count != 4 || draw->first ||
-                draw->instances != 1 || draw->first_instance ||
-                i == draw->target || args->pAllocationList[i].WriteOperation ||
-                i >= draw_allocations || !osvgpu_rg32_horizontal_blur_bindings(textures) ||
-                textures->allocations[1][slot] != i ||
-                textures->views[1][slot].format != OSVGPU_TEXTURE_RG32_HORIZONTAL_BLUR_VIEW)
+            if (!(scene && i == shadow) &&
+                (!OSVGPU_RG32_HORIZONTAL_BLUR_BUILD || indexed || mrt || batched ||
+                 draw->topology != 5 || draw->count != 4 || draw->first ||
+                 draw->instances != 1 || draw->first_instance ||
+                 i == draw->target || args->pAllocationList[i].WriteOperation ||
+                 i >= draw_allocations || !osvgpu_rg32_horizontal_blur_bindings(textures) ||
+                 textures->allocations[1][slot] != i ||
+                 textures->views[1][slot].format != OSVGPU_TEXTURE_RG32_HORIZONTAL_BLUR_VIEW))
                 return STATUS_NOT_SUPPORTED;
         }
         if ((allocation->desc.flags & OSVGPU_UMD_RESOURCE_TILED_ARRAY) &&
@@ -6727,6 +6734,21 @@ static NTSTATUS osvgpu_wddm_render_textured_private(HANDLE context_handle, INOUT
         if (slice && i == draw->target &&
             !osvgpu_wddm_draw_render_slice(&views[i], allocation, slice))
             return STATUS_INVALID_PARAMETER;
+    }
+    if (scene) {
+        const UINT target = draw->target;
+        if (target >= draw_allocations ||
+            (views[target].flags & OSVGPU_UMD_RESOURCE_RGBA8_4X))
+            return STATUS_INVALID_PARAMETER;
+        /* Include depth and copy-back destinations, even under another allocation index. */
+        const ULONGLONG src = views[shadow].gpu_va;
+        for (UINT i = 0; i < args->AllocationListSize; ++i) {
+            if (i != target && !args->pAllocationList[i].WriteOperation)
+                continue;
+            const ULONGLONG dst = views[i].gpu_va;
+            if (src < dst ? dst - src < views[shadow].bytes : src - dst < views[i].bytes)
+                return STATUS_INVALID_PARAMETER;
+        }
     }
     if (vertical_blur) {
         const UINT source = textures->allocations[1][blur_slot];
