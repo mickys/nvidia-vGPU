@@ -15,7 +15,11 @@ POINTS = {
     (16, 16), (175, 16), (16, 175), (175, 175),
 }
 FOREGROUND = re.compile(r"foreground=([01]) foregroundHWND=\w+")
-OWNERSHIP = re.compile(r"client=(\d+),(\d+) screen=-?\d+,-?\d+ hit=\w+ owned=([01]) Enter GetPixel")
+PLACEMENT = re.compile(
+    r"Phase=1 HWND=\w+ PID=\d+ monitor=\w+ \S+ "
+    r"client=\((-?\d+),(-?\d+)\) (\d+)x(\d+) visible=1 foreground=[01]"
+)
+OWNERSHIP = re.compile(r"client=(\d+),(\d+) screen=(-?\d+),(-?\d+) hit=\w+ owned=([01]) Enter GetPixel")
 READ = re.compile(r"point=(\d+),(\d+) observed=([0-9a-fA-F]{1,8}) expected=[0-9a-fA-F]+ valid=([01]) match=[01]")
 
 
@@ -45,7 +49,14 @@ def compare(reference, actual):
 
 def parse_observer(path):
     bursts = {}
+    placement = None
     for line in path.read_text().splitlines():
+        if line.startswith("Phase=1 HWND="):
+            match = PLACEMENT.fullmatch(line)
+            if not match or placement is not None:
+                raise ValueError(f"{path}: malformed or duplicate phase-1 placement record")
+            placement = tuple(map(int, match.groups()))
+            continue
         prefix = re.fullmatch(r"Phase=1 try=(\d+) (.*)", line)
         if not prefix:
             continue
@@ -54,7 +65,8 @@ def parse_observer(path):
         if match := FOREGROUND.fullmatch(record):
             key, value = "foreground", match[1] == "1"
         elif match := OWNERSHIP.fullmatch(record):
-            key, value = ("owned", int(match[1]), int(match[2])), match[3] == "1"
+            key = ("owned", int(match[1]), int(match[2]))
+            value = (int(match[3]), int(match[4]), match[5] == "1")
         elif match := READ.fullmatch(record):
             key = ("read", int(match[1]), int(match[2]))
             value = int(match[3], 16) if match[4] == "1" else None
@@ -67,17 +79,40 @@ def parse_observer(path):
         if key in burst:
             raise ValueError(f"{path}: duplicate phase-1 record in burst {attempt}: {key}")
         burst[key] = value
-    return bursts
+    return bursts, placement
+
+
+def validate_coordinates(path, bursts, placement):
+    if placement is None:
+        print("phase1_screen_coordinates=unchecked (no phase-1 client origin recorded)")
+        return
+    origin_x, origin_y, width, height = placement
+    for attempt, burst in sorted(bursts.items()):
+        for x, y in sorted(POINTS):
+            sample = burst.get(("owned", x, y))
+            if sample is None:
+                continue
+            screen_x, screen_y, _ = sample
+            expected = (origin_x + x, origin_y + y)
+            if not (0 <= x < width and 0 <= y < height):
+                raise ValueError(f"{path}: burst {attempt} client point {(x, y)} outside {width}x{height}")
+            if (screen_x, screen_y) != expected:
+                raise ValueError(f"{path}: burst {attempt} client point {(x, y)}: "
+                                 f"screen {(screen_x, screen_y)}, expected {expected}")
+    print(f"phase1_screen_coordinates=checked client_origin=({origin_x},{origin_y})")
 
 
 def classify(burst, initial, resized):
     colors = {}
     for x, y in POINTS:
         value = burst.get(("read", x, y))
-        if burst.get(("owned", x, y)) and value is not None and value <= 0xffffff:
+        sample = burst.get(("owned", x, y))
+        if sample is not None and sample[2] and value is not None and value <= 0xffffff:
             colors[x, y] = (value & 255, (value >> 8) & 255, value >> 16)
     if colors.keys() != POINTS:
-        label = "invalid-ownership" if any(not burst.get(("owned", *p)) for p in POINTS) else "invalid-read"
+        label = "invalid-ownership" if any(
+            not burst.get(("owned", *p), (0, 0, False))[2] for p in POINTS
+        ) else "invalid-read"
         return label, len(colors)
     if burst.get("ownership_total") != (len(POINTS), len(POINTS)):
         return "invalid-ownership-summary", len(colors)
@@ -105,9 +140,10 @@ def classify_log(initial, resized, observer):
     if max(separations) <= 2 * RGB_TOLERANCE:
         raise ValueError("reference colors cannot separate initial and resized frames")
     print(f"reference_point_RGB_deltas={sorted(separations)}")
-    bursts = parse_observer(observer)
+    bursts, placement = parse_observer(observer)
     if not bursts:
         raise ValueError(f"{observer}: no phase-1 bursts")
+    validate_coordinates(observer, bursts, placement)
     passed = True
     for attempt, burst in sorted(bursts.items()):
         label, valid = classify(burst, initial, resized)
