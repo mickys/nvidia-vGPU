@@ -13,7 +13,7 @@ struct staging_mip_allocation {
     unsigned locks, unlocks;
 };
 
-static struct staging_mip_allocation staging_mip_allocations[8];
+static struct staging_mip_allocation staging_mip_allocations[11];
 static unsigned staging_mip_count, staging_mip_frees, staging_mip_renders;
 static unsigned staging_mip_nonblocking_exclusive_locks;
 static BOOL staging_mip_reject_render;
@@ -118,7 +118,8 @@ static HRESULT APIENTRY lock_staging_mip(HANDLE handle, D3DDDICB_LOCK *args)
     if (FAILED(allocation->lock_error))
         return allocation->lock_error;
     if (args->Flags.DonotWait && !args->Flags.ReadOnly && !args->Flags.WriteOnly) {
-        assert(args->hAllocation == 2 || args->hAllocation == 4);
+        assert(args->hAllocation == 2 || args->hAllocation == 4 ||
+            args->hAllocation == 10);
         ++staging_mip_nonblocking_exclusive_locks;
     }
     if (allocation->outstanding && args->Flags.DonotWait)
@@ -251,21 +252,38 @@ static void test_staging_map_lifetime(D3D10DDI_HDEVICE device,
     puts("Staging map lifetime: odd full chain, both orders, duplicate and failed maps, reuse and one mip passed");
 }
 
+/* BGRA memory order, with independently varying blue and red bytes. */
+static uint32_t bgra_staging_pixel(UINT mip, UINT x, UINT y)
+{
+    return (0xd3u << 24) | ((0xc1u + mip + y) << 16) |
+        ((0x42u + y) << 8) | (0x19u + x);
+}
+
 static void verify_staging_mip_copy(D3D10DDI_HDEVICE device,
     const D3D10DDI_DEVICEFUNCS *funcs, D3D10DDI_HRESOURCE resource,
-    const char *phase, const struct staging_copy_region *region)
+    const char *phase, const struct staging_copy_region *region, BOOL bgra)
 {
+    const UINT bgra_pitches[] = {768, 512, 256, 256, 256};
     for (UINT mip = 0; mip < COPY_MIPS; ++mip) {
         const UINT width = COPY_WIDTH >> mip, height = COPY_HEIGHT >> mip;
         D3D10DDI_MAPPED_SUBRESOURCE mapped = {0};
         funcs->pfnStagingResourceMap(device, resource, mip, D3D10_DDI_MAP_READ, 0, &mapped);
         assert(mapped.pData && mapped.RowPitch >= width * sizeof(uint32_t));
+        if (bgra) {
+            assert(mapped.RowPitch == bgra_pitches[mip]);
+            assert(mapped.DepthPitch == bgra_pitches[mip] * height);
+        }
         for (UINT y = 0; y < height; ++y) {
             const BYTE *row = (const BYTE *)mapped.pData + y * mapped.RowPitch;
             for (UINT x = 0; x < width; ++x) {
                 uint32_t actual;
                 memcpy(&actual, row + x * sizeof(actual), sizeof(actual));
-                const uint32_t expected = staging_copy_expected(mip, x, y, region);
+                uint32_t expected = staging_copy_expected(mip, x, y, region);
+                if (bgra) {
+                    /* Check the BGRA bytes at the originating coordinate. */
+                    expected = bgra_staging_pixel((expected >> 16) & 0xff,
+                        expected & 0xff, (expected >> 8) & 0xff);
+                }
                 if (actual != expected)
                     fprintf(stderr, "%s mip %u (%u,%u) actual=%08x expected=%08x\n",
                         phase, mip, x, y, actual, expected);
@@ -349,9 +367,46 @@ static void test_staging_copy_recovery(D3D10DDI_HDEVICE device,
     printf("%s retry on the same resources: %u mip lock pairs released PASS\n", phase, copied_mips);
 }
 
-static void test_staging_mip_copy(D3D10DDI_HDEVICE device,
-    const D3D10DDI_DEVICEFUNCS *funcs, const struct staging_busy_runtime *core)
+static void reject_bgra_staging_shapes(D3D10DDI_HDEVICE device,
+    const D3D10DDI_DEVICEFUNCS *funcs, D3D10DDIARG_CREATERESOURCE valid)
 {
+    D3D10DDIARG_CREATERESOURCE invalid[11];
+    for (UINT i = 0; i < ARRAYSIZE(invalid); ++i)
+        invalid[i] = valid;
+
+    DXGI_DDI_PRIMARY_DESC primary = {.Flags = DXGI_DDI_PRIMARY_OPTIONAL};
+    D3D10DDI_MIPINFO malformed[COPY_MIPS];
+    memcpy(malformed, valid.pMipInfoList, sizeof(malformed));
+    ++malformed[2].TexelWidth;
+    invalid[0].ArraySize = 2;
+    invalid[1].SampleDesc.Count = 4;
+    invalid[2].SampleDesc.Quality = 1;
+    invalid[3].ResourceDimension = D3D10DDIRESOURCE_TEXTURE3D;
+    invalid[4].Format = DXGI_FORMAT_B8G8R8A8_UNORM_SRGB;
+    invalid[5].Format = DXGI_FORMAT_B8G8R8A8_TYPELESS;
+    invalid[6].BindFlags = D3D10_DDI_BIND_SHADER_RESOURCE;
+    invalid[7].MiscFlags = D3D10_DDI_RESOURCE_AUTO_GEN_MIP_MAP;
+    invalid[8].MapFlags = 0;
+    invalid[9].pPrimaryDesc = &primary;
+    invalid[10].pMipInfoList = malformed;
+
+    const unsigned before = staging_mip_count;
+    osvgpu_umd_resource private_resource = {0};
+    D3D10DDI_HRESOURCE resource = {&private_resource};
+    for (UINT i = 0; i < ARRAYSIZE(invalid); ++i) {
+        assert(funcs->pfnCalcPrivateResourceSize(device, &invalid[i]) == (SIZE_T)-1);
+        funcs->pfnCreateResource(device, &invalid[i], resource,
+            (D3D10DDI_HRTRESOURCE){(HANDLE)19});
+        assert(staging_mip_count == before);
+    }
+}
+
+static void test_staging_mip_copy(D3D10DDI_HDEVICE device,
+    const D3D10DDI_DEVICEFUNCS *funcs, const struct staging_busy_runtime *core,
+    BOOL bgra)
+{
+    const unsigned before = staging_mip_count;
+    const unsigned errors = core->errors;
     D3D10DDI_MIPINFO mips[COPY_MIPS] = {0};
     uint32_t pixels[COPY_MIPS][COPY_HEIGHT][COPY_WIDTH + 3] = {0};
     D3D10_DDIARG_SUBRESOURCE_UP initial[COPY_MIPS] = {0};
@@ -362,7 +417,8 @@ static void test_staging_mip_copy(D3D10DDI_HDEVICE device,
         mips[mip].TexelDepth = 1;
         for (UINT y = 0; y < height; ++y)
             for (UINT x = 0; x < width; ++x)
-                pixels[mip][y][x] = staging_copy_pixel(mip, x, y);
+                pixels[mip][y][x] = bgra ? bgra_staging_pixel(mip, x, y) :
+                    staging_copy_pixel(mip, x, y);
         initial[mip].pSysMem = pixels[mip];
         initial[mip].SysMemPitch = sizeof(pixels[mip][0]);
     }
@@ -370,38 +426,91 @@ static void test_staging_mip_copy(D3D10DDI_HDEVICE device,
         .pMipInfoList = mips, .pInitialDataUP = initial,
         .ResourceDimension = D3D10DDIRESOURCE_TEXTURE2D,
         .Usage = D3D10_DDI_USAGE_STAGING, .MapFlags = D3D10_DDI_CPU_ACCESS_READ,
-        .Format = DXGI_FORMAT_R8G8B8A8_UNORM, .MipLevels = COPY_MIPS, .ArraySize = 1,
+        .Format = bgra ? DXGI_FORMAT_B8G8R8A8_UNORM : DXGI_FORMAT_R8G8B8A8_UNORM,
+        .MipLevels = COPY_MIPS, .ArraySize = 1,
         .SampleDesc = {1, 0},
     };
     D3D10DDI_HRESOURCE source = {&msaa_source}, destination = {&msaa_destination};
     assert(funcs->pfnCalcPrivateResourceSize(device, &args) == sizeof(msaa_source));
+    if (bgra)
+        reject_bgra_staging_shapes(device, funcs, args);
     funcs->pfnCreateResource(device, &args, source, (D3D10DDI_HRTRESOURCE){(HANDLE)16});
     args.pInitialDataUP = NULL;
     funcs->pfnCreateResource(device, &args, destination, (D3D10DDI_HRTRESOURCE){(HANDLE)17});
-    assert(staging_mip_count == 8);
+    assert(staging_mip_count == before + 2);
+    if (bgra) {
+        struct staging_mip_allocation *allocation = staging_mip_allocation(before + 2);
+        assert(allocation->desc.format == DXGI_FORMAT_B8G8R8A8_UNORM &&
+            !allocation->desc.flags && allocation->desc.pitch == 768 &&
+            allocation->desc.allocation_bytes == 53248);
+        allocation->outstanding = TRUE;
+        assert(funcs->pfnResourceIsStagingBusy(device, destination));
+        D3D10DDI_MAPPED_SUBRESOURCE mapped = {(void *)1, 1, 1};
+        funcs->pfnStagingResourceMap(device, destination, 2, D3D10_DDI_MAP_READ,
+            D3D10_DDI_MAP_FLAG_DONOTWAIT, &mapped);
+        assert(core->errors == errors + 1 && core->core_error == DXGI_DDI_ERR_WASSTILLDRAWING);
+        assert(!mapped.pData && !mapped.RowPitch && !mapped.DepthPitch && !allocation->locked);
+        allocation->outstanding = FALSE;
+        assert(!funcs->pfnResourceIsStagingBusy(device, destination));
+        expect_staging_map_error(device, funcs, core, destination, COPY_MIPS,
+            D3D10_DDI_MAP_READ, E_INVALIDARG);
+    }
 
-    memset(staging_mip_allocation(8)->data, 0x6d, staging_mip_allocation(8)->desc.allocation_bytes);
+    if (!bgra)
+        memset(staging_mip_allocation(8)->data, 0x6d, staging_mip_allocation(8)->desc.allocation_bytes);
     for (UINT i = 0; i < ARRAYSIZE(staging_copy_regions); ++i) {
         const struct staging_copy_region *region = &staging_copy_regions[i];
         const D3D10_DDI_BOX box = {region->left, region->top, 0,
             region->left + COPY_BOX_WIDTH, region->top + COPY_BOX_HEIGHT, 1};
         printf("ResourceCopyRegion %s\n", region->label);
-        if (i == 0)
+        if (!bgra && i == 0)
             test_staging_copy_recovery(device, funcs, core, destination, source, NULL);
         else
             funcs->pfnResourceCopy(device, destination, source);
-        verify_staging_mip_copy(device, funcs, destination, "ResourceCopy", NULL);
-        if (i == 0)
+        verify_staging_mip_copy(device, funcs, destination, "ResourceCopy", NULL, bgra);
+        if (!bgra && i == 0)
             test_staging_copy_recovery(device, funcs, core, destination, source, region);
         else
             funcs->pfnResourceCopyRegion(device, destination, region->dst_mip,
                 region->dst_x, region->dst_y, 0, source, region->src_mip, &box);
-        verify_staging_mip_copy(device, funcs, destination, "ResourceCopyRegion destination", region);
-        verify_staging_mip_copy(device, funcs, source, "ResourceCopyRegion source", NULL);
+        verify_staging_mip_copy(device, funcs, destination, "ResourceCopyRegion destination", region, bgra);
+        verify_staging_mip_copy(device, funcs, source, "ResourceCopyRegion source", NULL, bgra);
+    }
+    funcs->pfnDestroyResource(device, source);
+    if (bgra) {
+        /* A single-mip copy-present primary can feed an individual staging mip. */
+        DXGI_DDI_PRIMARY_DESC primary = {.Flags = DXGI_DDI_PRIMARY_OPTIONAL};
+        D3D10DDIARG_CREATERESOURCE present = args;
+        present.Usage = D3D10_DDI_USAGE_DEFAULT;
+        present.BindFlags = D3D10_DDI_BIND_RENDER_TARGET | D3D10_DDI_BIND_PRESENT;
+        present.MapFlags = 0;
+        present.MipLevels = 1;
+        present.pInitialDataUP = initial;
+        present.pPrimaryDesc = &primary;
+        assert(funcs->pfnCalcPrivateResourceSize(device, &present) == sizeof(msaa_source));
+        funcs->pfnCreateResource(device, &present, source, (D3D10DDI_HRTRESOURCE){(HANDLE)18});
+        assert(staging_mip_count == before + 3);
+        funcs->pfnResourceCopy(device, destination, source);
+        assert(core->errors == errors + 3 && core->core_error == E_INVALIDARG);
+        const struct staging_copy_region *region = &staging_copy_regions[0];
+        const D3D10_DDI_BOX box = {region->left, region->top, 0,
+            region->left + COPY_BOX_WIDTH, region->top + COPY_BOX_HEIGHT, 1};
+        funcs->pfnResourceCopyRegion(device, destination, region->dst_mip,
+            region->dst_x, region->dst_y, 0, source, 0, &box);
+        D3D10DDI_MAPPED_SUBRESOURCE mapped = {0};
+        funcs->pfnStagingResourceMap(device, destination, region->dst_mip, D3D10_DDI_MAP_READ,
+            0, &mapped);
+        assert(mapped.pData && mapped.RowPitch == 256);
+        const BYTE *pixel = (const BYTE *)mapped.pData + region->dst_y * mapped.RowPitch +
+            region->dst_x * 4;
+        assert(pixel[0] == 0x19 + region->left && pixel[1] == 0x42 + region->top &&
+            pixel[2] == 0xc1 + region->top && pixel[3] == 0xd3);
+        funcs->pfnStagingResourceUnmap(device, destination, region->dst_mip);
+        funcs->pfnDestroyResource(device, source);
     }
     funcs->pfnDestroyResource(device, destination);
-    funcs->pfnDestroyResource(device, source);
-    assert(staging_mip_frees == 8);
+    assert(staging_mip_frees == staging_mip_count);
+    assert(core->errors == errors + (bgra ? 3 : 2));
 }
 
 static void test_staging_subresources(D3D10DDI_HDEVICE device,
@@ -579,8 +688,11 @@ static void test_staging_subresources(D3D10DDI_HDEVICE device,
     assert(staging_mip_frees == 4);
     assert(core->errors == 1);
     test_staging_map_lifetime(device, funcs, core, args, staging);
-    test_staging_mip_copy(device, funcs, core);
+    test_staging_mip_copy(device, funcs, core, FALSE);
     assert(core->errors == 9 && staging_mip_renders == 3 &&
         staging_mip_nonblocking_exclusive_locks == 5);
+    puts("BGRA8 staging mip copy and optional primary readback:");
+    test_staging_mip_copy(device, funcs, core, TRUE);
+    assert(staging_mip_renders == 3 && staging_mip_nonblocking_exclusive_locks == 7);
     puts("Staging subresources: linear layout, copies, maps, busy isolation and teardown passed");
 }
