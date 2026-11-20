@@ -22,6 +22,7 @@ def main():
 #include <assert.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <string.h>
 #include <wchar.h>
 
 #include "osvgpu/wire.h"
@@ -36,14 +37,31 @@ typedef uint32_t ULONG, *PULONG;
 typedef unsigned char *PUCHAR;
 typedef uint64_t ULONGLONG;
 typedef struct { int64_t QuadPart; } LARGE_INTEGER;
+typedef LARGE_INTEGER PHYSICAL_ADDRESS;
 #define STATUS_SUCCESS 0
+#define STATUS_ALERTED 0x101
 #define STATUS_PENDING 0x103
+#define STATUS_DEVICE_BUSY ((NTSTATUS)0x80000011u)
+#define STATUS_DEVICE_NOT_READY ((NTSTATUS)0xc00000a3u)
+#define STATUS_DEVICE_PROTOCOL_ERROR ((NTSTATUS)0xc0000186u)
+#define STATUS_DATA_ERROR ((NTSTATUS)0xc000003eu)
+#define STATUS_IO_TIMEOUT ((NTSTATUS)0xc00000b5u)
 #define STATUS_DEVICE_CONFIGURATION_ERROR ((NTSTATUS)0xc0000182u)
 #define STATUS_INSUFFICIENT_RESOURCES ((NTSTATUS)0xc000009au)
 #define PAGE_SHIFT 12
+#define PAGE_SIZE (1u << PAGE_SHIFT)
+#define NT_SUCCESS(status) ((status) >= 0)
+#define RTL_NUMBER_OF(array) (sizeof(array) / sizeof((array)[0]))
+#define RtlZeroMemory(ptr, size) memset(ptr, 0, size)
+#define UNREFERENCED_PARAMETER(value) ((void)(value))
+#define KernelMode 0
 typedef struct {
     int rings_published;
+    int rpc_poisoned, guest_info_complete;
     void *bar0;
+    ULONG bar0_length;
+    PHYSICAL_ADDRESS bar0_physical;
+    ULONG pci_bar0[2];
     void *send_page, *recv_page, *message_page;
     uint64_t send_pfn, recv_pfn;
     int graphics_submit_lock;
@@ -55,10 +73,45 @@ typedef struct {
 static unsigned freed, deleted;
 static int locked;
 static unsigned inherited_descriptor;
+static unsigned bar_writes;
+static osvgpu_wddm_adapter *bootstrap;
+enum bootstrap_reply { NO_REPLY, WRONG_SEQUENCE, NO_RING_ACK, MATCHING_REPLY };
+static enum bootstrap_reply reply;
 
 static ULONG READ_REGISTER_ULONG(PULONG reg)
 {
     return *reg;
+}
+static void WRITE_REGISTER_ULONG(PULONG reg, ULONG value)
+{
+    ++bar_writes;
+    *reg = value;
+}
+static void KeMemoryBarrier(void) {}
+static void osvgpu_wddm_record_rpc_trace(ULONG result, ULONG put, ULONG get,
+                                        const ULONG *response)
+{
+    (void)result;
+    (void)put;
+    (void)get;
+    (void)response;
+}
+static NTSTATUS KeDelayExecutionThread(int mode, int alertable,
+                                      const LARGE_INTEGER *delay)
+{
+    assert(mode == KernelMode && !alertable && delay->QuadPart < 0);
+    if (reply != NO_REPLY) {
+        ULONG *message = bootstrap->message_page;
+        ULONG *send = bootstrap->send_page;
+        ULONG *recv = bootstrap->recv_page;
+        message[4] = 0;
+        message[6] = reply == WRONG_SEQUENCE ? 2 : 1;
+        if (reply != NO_RING_ACK) {
+            send[3] = send[2];
+            recv[2] = OSVGPU_RING_ENTRY_BYTES;
+        }
+    }
+    return STATUS_SUCCESS;
 }
 static void KeQuerySystemTimePrecise(LARGE_INTEGER *time)
 {
@@ -77,7 +130,7 @@ static void *osvgpu_wddm_alloc_page(void)
 static LARGE_INTEGER MmGetPhysicalAddress(void *page)
 {
     assert(page);
-    return (LARGE_INTEGER){0};
+    return (LARGE_INTEGER){3 * PAGE_SIZE};
 }
 
 static void MmFreeContiguousMemory(void *page)
@@ -110,6 +163,41 @@ static void ExDeleteTimer(PEX_TIMER timer, int cancel, int wait, void *reserved)
 }
 """
     cases = r"""
+static void check_bootstrap(enum bootstrap_reply scenario, NTSTATUS expected)
+{
+    static ULONG bar[(OSVGPU_BAR0_RPC + OSVGPU_RPC_DOORBELL) / sizeof(ULONG) + 1];
+    ULONG send[PAGE_SIZE / sizeof(ULONG)], recv[PAGE_SIZE / sizeof(ULONG)];
+    ULONG message[PAGE_SIZE / sizeof(ULONG)], late_message[PAGE_SIZE / sizeof(ULONG)];
+    osvgpu_wddm_adapter adapter = {
+        .bar0 = bar, .bar0_length = sizeof(bar),
+        .send_page = send, .recv_page = recv, .message_page = message,
+        .send_pfn = 1, .recv_pfn = 2,
+    };
+    unsigned writes;
+
+    bootstrap = &adapter;
+    reply = scenario;
+    assert(osvgpu_wddm_rpc_guest_info(&adapter) == expected);
+    assert(adapter.rings_published);
+    if (expected == STATUS_SUCCESS) {
+        assert(adapter.guest_info_complete && !adapter.rpc_poisoned);
+        assert(recv[2] == recv[3]);
+        return;
+    }
+
+    assert(!adapter.guest_info_complete && adapter.rpc_poisoned);
+    assert(recv[3] == 0);
+    /* The first request's matching reply and ring entry arrive before retry. */
+    reply = MATCHING_REPLY;
+    LARGE_INTEGER delay = { -1 };
+    KeDelayExecutionThread(KernelMode, FALSE, &delay);
+    memcpy(late_message, message, sizeof(message));
+    writes = bar_writes;
+    assert(osvgpu_wddm_rpc_guest_info(&adapter) == STATUS_IO_TIMEOUT);
+    assert(memcmp(late_message, message, sizeof(message)) == 0);
+    assert(bar_writes == writes && recv[3] == 0 && !adapter.guest_info_complete);
+}
+
 static void check_one_stale_descriptor(unsigned offset)
 {
     static ULONG bar[(OSVGPU_BAR0_RPC + OSVGPU_RPC_RECV_HI) / sizeof(ULONG) + 1];
@@ -168,6 +256,10 @@ int main(void)
 
     check_one_stale_descriptor(OSVGPU_RPC_SEND_LO);
     check_one_stale_descriptor(OSVGPU_RPC_RECV_LO);
+    check_bootstrap(NO_REPLY, STATUS_IO_TIMEOUT);
+    check_bootstrap(WRONG_SEQUENCE, STATUS_DEVICE_PROTOCOL_ERROR);
+    check_bootstrap(NO_RING_ACK, STATUS_IO_TIMEOUT);
+    check_bootstrap(MATCHING_REPLY, STATUS_SUCCESS);
     return 0;
 }
 """
@@ -190,6 +282,8 @@ int main(void)
             stubs,
             function("static void osvgpu_wddm_free_unpublished("),
             ring,
+            function("static NTSTATUS osvgpu_wddm_ack_rpc_reply("),
+            function("static NTSTATUS osvgpu_wddm_rpc_guest_info("),
             function("static VOID osvgpu_wddm_stop_graphics_completion("),
             cases,
         )))
@@ -197,7 +291,7 @@ int main(void)
         subprocess.run(
             [*compiler, "-std=c11", "-Wall", "-Wextra", "-Werror",
              "-I", ROOT / "include",
-             "-o", binary, source], check=True
+             "-o", binary, source, ROOT / "src/wire.c"], check=True
         )
         subprocess.run([binary], check=True)
 

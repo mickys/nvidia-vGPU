@@ -993,6 +993,10 @@ static NTSTATUS osvgpu_wddm_rpc_guest_info(osvgpu_wddm_adapter *adapter)
                                put, message_hi, message_lo,
                                &put_after) != OSVGPU_OK)
         return STATUS_DATA_ERROR;
+    /* Once the message can reach the host, a failed bootstrap must not
+     * let another StartDevice overwrite it or accept a late sequence-1
+     * reply. Release the latch only after validating and draining the reply. */
+    adapter->rpc_poisoned = TRUE;
     for (i = 0; i < store_count; ++i) {
         if (stores[i].where == OSVGPU_STORE_RING) {
             if (stores[i].offset > OSVGPU_RING_BYTES - sizeof(ULONG))
@@ -1113,11 +1117,10 @@ static NTSTATUS osvgpu_wddm_rpc_guest_info(osvgpu_wddm_adapter *adapter)
     }
 
     status = osvgpu_wddm_ack_rpc_reply(adapter, put_after);
-    if (!NT_SUCCESS(status)) {
-        adapter->rpc_poisoned = TRUE;
+    if (!NT_SUCCESS(status))
         return status;
-    }
     adapter->guest_info_complete = TRUE;
+    adapter->rpc_poisoned = FALSE;
     return STATUS_SUCCESS;
 }
 
