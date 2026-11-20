@@ -4,20 +4,21 @@ struct osvgpu_copy_view {
     struct osvgpu_array_span array_span;
     UINT width,height,pitch,bytes,bpp,mip,base;
     BOOL tiled;
-    BOOL bc3; /* Width and height stay in texels. Pitch and bpp describe blocks. */
+    BOOL compressed; /* Width and height stay in texels. Pitch and bpp describe blocks. */
 };
 static BOOL osvgpu_copy_view_make(const osvgpu_umd_resource *r,UINT sub,
     struct osvgpu_copy_view *v)
 {
     memset(v,0,sizeof(*v));
     v->bytes=r->desc.allocation_bytes;v->mip=sub;
-    if (r->desc.flags & (OSVGPU_UMD_RESOURCE_LINEAR_BC3 | OSVGPU_UMD_RESOURCE_TILED_BC3)) {
-        if (osvgpu_bc3_layout_from_resource(&r->desc, &v->layout) || sub >= v->layout.count)
+    if (r->desc.flags & (OSVGPU_UMD_RESOURCE_LINEAR_BC3 | OSVGPU_UMD_RESOURCE_TILED_BC3 |
+                         OSVGPU_UMD_RESOURCE_LINEAR_BC1_SRGB)) {
+        if (osvgpu_bc_layout_from_resource(&r->desc, &v->layout) || sub >= v->layout.count)
             return FALSE;
         const struct osvgpu_mip_level *level = &v->layout.levels[sub];
-        v->bc3 = TRUE;
+        v->compressed = TRUE;
         v->tiled = (r->desc.flags & OSVGPU_UMD_RESOURCE_TILED_BC3) != 0;
-        v->bpp = OSVGPU_BC3_BLOCK_BYTES;
+        v->bpp = osvgpu_bc_block_bytes(r->desc.format);
         v->width = level->width;
         v->height = level->height;
         v->pitch = level->row_bytes;
@@ -74,7 +75,7 @@ static BOOL osvgpu_copy_view_offset(const struct osvgpu_copy_view *v,
 {
     if (v->array_span.end)
         return !osvgpu_array_texel_offset(&v->layout, &v->array_span, x, y, offset);
-    if (v->bc3) {
+    if (v->compressed) {
         if (v->tiled)
             return !osvgpu_bc3_tiled_block_offset(&v->layout, v->mip, x, y, offset);
         if (x >= osvgpu_bc3_blocks(v->width) || y >= osvgpu_bc3_blocks(v->height))
@@ -97,7 +98,7 @@ static HRESULT osvgpu_update_mip_resource(osvgpu_umd_device *device,
         resource->usage!=D3D10_DDI_USAGE_DEFAULT || !data ||
         !osvgpu_copy_view_make(resource, subresource, &view) || !view.tiled)
         return E_INVALIDARG;
-    if (!view.bc3 && box &&
+    if (!view.compressed && box &&
         (box->left >= box->right || box->top >= box->bottom || box->front >= box->back))
         return S_OK;
     if (box && (box->left<0 || box->top<0 || box->front!=0 || box->back!=1 ||
@@ -106,11 +107,11 @@ static HRESULT osvgpu_update_mip_resource(osvgpu_umd_device *device,
     UINT top=box?(UINT)box->top:0, bottom=box?(UINT)box->bottom:view.height;
     if (right > view.width || bottom > view.height || left > right || top > bottom)
         return E_INVALIDARG;
-    if (view.bc3) {
+    if (view.compressed) {
         if (left == right || top == bottom) return S_OK;
         if (!osvgpu_bc3_axis_valid(left, right - left, view.width) ||
             !osvgpu_bc3_axis_valid(top, bottom - top, view.height) ||
-            !osvgpu_bc3_upload_pitch_valid(right - left, bottom - top, row_pitch))
+            !osvgpu_bc_upload_pitch_valid(right - left, bottom - top, row_pitch, view.bpp))
             return E_INVALIDARG;
         left /= OSVGPU_BC3_BLOCK_EXTENT;
         top /= OSVGPU_BC3_BLOCK_EXTENT;
@@ -126,7 +127,7 @@ static HRESULT osvgpu_update_mip_resource(osvgpu_umd_device *device,
     status=device->callbacks->pfnLockCb(device->runtime_device.handle,&lock);
     if (FAILED(status))return status;
     if (!lock.pData) status=E_FAIL;
-    else if (view.bc3) {
+    else if (view.compressed) {
         if (osvgpu_upload_tiled_bc3(&view.layout, view.mip, lock.pData, data,
                 row_pitch, left, top, right - left, bottom - top))
             status = E_INVALIDARG;

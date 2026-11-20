@@ -1945,27 +1945,34 @@ static BOOL osvgpu_linear_mip_layout(UINT width, UINT height, UINT count,
     return bytes <= OSVGPU_UMD_MAX_RESOURCE_BYTES / slices;
 }
 
-static BOOL osvgpu_validate_bc3_resource(const osvgpu_umd_device *device,
+static BOOL osvgpu_validate_bc_resource(const osvgpu_umd_device *device,
     const D3D10DDIARG_CREATERESOURCE *args)
 {
     const UINT access = D3D10_DDI_CPU_ACCESS_READ | D3D10_DDI_CPU_ACCESS_WRITE;
-    const BOOL sampled = args->BindFlags == D3D10_DDI_BIND_SHADER_RESOURCE &&
+    const BOOL bc1 = args->Format == DXGI_FORMAT_BC1_UNORM_SRGB;
+    const UINT linear_storage = bc1 ? OSVGPU_UMD_RESOURCE_LINEAR_BC1_SRGB :
+        OSVGPU_UMD_RESOURCE_LINEAR_BC3;
+    const BOOL bc1_upload = bc1 && args->BindFlags == D3D10_DDI_BIND_SHADER_RESOURCE &&
+        args->Usage == D3D10_DDI_USAGE_DEFAULT && args->pInitialDataUP && !args->MapFlags;
+    const BOOL sampled = !bc1 && args->BindFlags == D3D10_DDI_BIND_SHADER_RESOURCE &&
         osvgpu_bc3_sample_capable(device) && args->MipLevels == 1 &&
         args->pInitialDataUP && !args->MapFlags &&
         (args->Usage == D3D10_DDI_USAGE_DEFAULT || args->Usage == D3D10_DDI_USAGE_IMMUTABLE);
-    const BOOL sampled_mips = args->BindFlags == D3D10_DDI_BIND_SHADER_RESOURCE &&
+    const BOOL sampled_mips = !bc1 && args->BindFlags == D3D10_DDI_BIND_SHADER_RESOURCE &&
         osvgpu_bc3_mip_sample_capable(device) && args->MipLevels > 1 &&
         args->pInitialDataUP && !args->MapFlags && args->Usage == D3D10_DDI_USAGE_DEFAULT;
     struct osvgpu_mip_layout layout;
-    if (args->ResourceDimension != D3D10DDIRESOURCE_TEXTURE2D ||
+    if ((bc1 && (!device->adapter ||
+         !(device->adapter->adapter_info.features & OSVGPU_UMD_FEATURE_BC1_SRGB_STORAGE))) ||
+        args->ResourceDimension != D3D10DDIRESOURCE_TEXTURE2D ||
         !args->pMipInfoList || args->ArraySize != 1 ||
         args->SampleDesc.Count != 1 || args->SampleDesc.Quality ||
         args->MiscFlags || args->pPrimaryDesc ||
-        (!sampled && !sampled_mips && (args->BindFlags || (args->Usage == D3D10_DDI_USAGE_STAGING ?
+        (!sampled && !sampled_mips && !bc1_upload && (args->BindFlags || (args->Usage == D3D10_DDI_USAGE_STAGING ?
             (!args->MapFlags || (args->MapFlags & ~access)) :
             (args->Usage != D3D10_DDI_USAGE_DEFAULT || args->MapFlags)))) ||
-        osvgpu_bc3_layout_make(args->pMipInfoList[0].TexelWidth,
-            args->pMipInfoList[0].TexelHeight, args->MipLevels, &layout) ||
+        osvgpu_bc_layout_make_storage(args->Format, args->pMipInfoList[0].TexelWidth,
+            args->pMipInfoList[0].TexelHeight, args->MipLevels, linear_storage, &layout) ||
         (sampled_mips && osvgpu_bc3_layout_make_storage(args->pMipInfoList[0].TexelWidth,
             args->pMipInfoList[0].TexelHeight, args->MipLevels, OSVGPU_UMD_RESOURCE_TILED_BC3, &layout)))
         return FALSE;
@@ -1979,7 +1986,8 @@ static BOOL osvgpu_validate_bc3_resource(const osvgpu_umd_device *device,
         if (args->pInitialDataUP) {
             const D3D10_DDIARG_SUBRESOURCE_UP *initial = &args->pInitialDataUP[mip];
             if (!initial->pSysMem ||
-                !osvgpu_bc3_upload_pitch_valid(level->width, level->height, initial->SysMemPitch))
+                !osvgpu_bc_upload_pitch_valid(level->width, level->height,
+                    initial->SysMemPitch, osvgpu_bc_block_bytes(args->Format)))
                 return FALSE;
         }
     }
@@ -2088,8 +2096,8 @@ static SIZE_T APIENTRY osvgpu_calc_private_resource_size(
             return (SIZE_T)-1;
         return sizeof(osvgpu_umd_resource);
     }
-    if (args->Format == DXGI_FORMAT_BC3_UNORM)
-        return osvgpu_validate_bc3_resource(device, args) ? sizeof(osvgpu_umd_resource) : (SIZE_T)-1;
+    if (osvgpu_bc_block_bytes(args->Format))
+        return osvgpu_validate_bc_resource(device, args) ? sizeof(osvgpu_umd_resource) : (SIZE_T)-1;
     /* The pitch TIC supports opaque BGRX sampling. Keep this format out of
      * render targets, presentation and layouts with additional subresources. */
     if (osvgpu_bgrx8_format(args->Format) &&
@@ -2359,22 +2367,28 @@ static void APIENTRY osvgpu_create_resource(
         !args->pPrimaryDesc &&
         !(args->MiscFlags & ~D3D10_DDI_RESOURCE_AUTO_GEN_MIP_MAP);
     const BOOL bc3 = args->Format == DXGI_FORMAT_BC3_UNORM;
+    const UINT block_bytes = osvgpu_bc_block_bytes(args->Format);
+    const UINT linear_storage = bc3 ? OSVGPU_UMD_RESOURCE_LINEAR_BC3 :
+        OSVGPU_UMD_RESOURCE_LINEAR_BC1_SRGB;
     BOOL tiled_bc3 = FALSE;
-    if (bc3) {
-        tiled_bc3 = args->Usage == D3D10_DDI_USAGE_DEFAULT && args->MipLevels > 1 &&
+    if (block_bytes) {
+        tiled_bc3 = bc3 && args->Usage == D3D10_DDI_USAGE_DEFAULT && args->MipLevels > 1 &&
             device->adapter &&
             (device->adapter->adapter_info.features & OSVGPU_UMD_FEATURE_TILED_BC3) &&
             !osvgpu_bc3_layout_make_storage(resource->desc.width, resource->desc.height,
                 args->MipLevels, OSVGPU_UMD_RESOURCE_TILED_BC3, &mip_layout);
         if (!tiled_bc3) {
-            if (args->BindFlags && args->MipLevels > 1) { status = E_INVALIDARG; goto failed; }
-            if (osvgpu_bc3_layout_make(resource->desc.width, resource->desc.height,
-                    args->MipLevels, &mip_layout)) { status = E_INVALIDARG; goto failed; }
+            if ((bc3 && args->BindFlags && args->MipLevels > 1) ||
+                osvgpu_bc_layout_make_storage(args->Format, resource->desc.width,
+                    resource->desc.height, args->MipLevels, linear_storage, &mip_layout)) {
+                status = E_INVALIDARG;
+                goto failed;
+            }
             resource->linear_mip_count = mip_layout.count;
             resource->linear_array_size = 1;
         }
         resource->desc.flags = (tiled_bc3 ? OSVGPU_UMD_RESOURCE_TILED_BC3 :
-            OSVGPU_UMD_RESOURCE_LINEAR_BC3) |
+            linear_storage) |
             (args->MipLevels << OSVGPU_UMD_RESOURCE_MIP_SHIFT);
         pitch = mip_layout.levels[0].row_bytes;
         allocation_bytes = osvgpu_bc3_allocation_bytes(&mip_layout);
@@ -2466,11 +2480,11 @@ static void APIENTRY osvgpu_create_resource(
                 goto failed;
             }
         }
-    } else if (bc3 && args->pInitialDataUP) {
+    } else if (block_bytes && args->pInitialDataUP) {
         for (UINT mip = 0; mip < mip_layout.count; ++mip) {
             const struct osvgpu_mip_level *level = &mip_layout.levels[mip];
             const D3D10_DDIARG_SUBRESOURCE_UP *initial = &args->pInitialDataUP[mip];
-            const UINT copy_bytes = osvgpu_bc3_blocks(level->width) * OSVGPU_BC3_BLOCK_BYTES;
+            const UINT copy_bytes = osvgpu_bc3_blocks(level->width) * block_bytes;
             for (UINT row = 0; row < osvgpu_bc3_blocks(level->height); ++row)
                 memcpy((BYTE *)resource->pixels + level->offset + (SIZE_T)row * level->row_bytes,
                     (const BYTE *)initial->pSysMem + (SIZE_T)row * initial->SysMemPitch, copy_bytes);
@@ -2988,10 +3002,10 @@ static void APIENTRY osvgpu_update_buffer(D3D10DDI_HDEVICE device_handle,
     if (left > right || right > view.width || top > bottom || bottom > view.height)
         goto failed;
     if (left == right || top == bottom) { device->last_error = S_OK; return; }
-    if (view.bc3) {
+    if (view.compressed) {
         if (!osvgpu_bc3_axis_valid(left, right - left, view.width) ||
             !osvgpu_bc3_axis_valid(top, bottom - top, view.height) ||
-            !osvgpu_bc3_upload_pitch_valid(right - left, bottom - top, row_pitch))
+            !osvgpu_bc_upload_pitch_valid(right - left, bottom - top, row_pitch, view.bpp))
             goto failed;
         left /= OSVGPU_BC3_BLOCK_EXTENT;
         top /= OSVGPU_BC3_BLOCK_EXTENT;
@@ -3152,7 +3166,7 @@ mapped_level:
     if (resource->linear_mip_count) {
         mapped->pData = (BYTE *)lock.pData + view.base;
         mapped->RowPitch = view.pitch;
-        mapped->DepthPitch = view.pitch * (view.bc3 ? osvgpu_bc3_blocks(view.height) : view.height);
+        mapped->DepthPitch = view.pitch * (view.compressed ? osvgpu_bc3_blocks(view.height) : view.height);
     } else {
         mapped->pData = lock.pData;
         mapped->RowPitch = resource->desc.pitch;

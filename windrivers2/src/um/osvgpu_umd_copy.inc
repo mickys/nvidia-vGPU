@@ -102,7 +102,7 @@ static HRESULT osvgpu_copy_now(osvgpu_umd_device *device,
         /* Validate the entire shape before writing any subresource. */
         for (UINT sub = 0; sub < whole_chain; ++sub) {
             if (!osvgpu_copy_view_make(src, sub, &sv) || !osvgpu_copy_view_make(dst, sub, &dv) ||
-                sv.width != dv.width || sv.height != dv.height || sv.bpp != dv.bpp || sv.bc3 != dv.bc3)
+                sv.width != dv.width || sv.height != dv.height || sv.bpp != dv.bpp || sv.compressed != dv.compressed)
                 return E_INVALIDARG;
         }
     } else if (depth) {
@@ -117,7 +117,7 @@ static HRESULT osvgpu_copy_now(osvgpu_umd_device *device,
             return E_INVALIDARG;
     } else {
         if (!osvgpu_copy_view_make(src,src_sub,&sv) ||
-            !osvgpu_copy_view_make(dst,dst_sub,&dv) || sv.bpp!=dv.bpp || sv.bc3!=dv.bc3)
+            !osvgpu_copy_view_make(dst,dst_sub,&dv) || sv.bpp!=dv.bpp || sv.compressed!=dv.compressed)
             return E_INVALIDARG;
         if (box && (box->left < 0 || box->top < 0 || box->right < 0 ||
             box->bottom < 0 || box->front != 0 || box->back != 1)) return E_INVALIDARG;
@@ -130,7 +130,7 @@ static HRESULT osvgpu_copy_now(osvgpu_umd_device *device,
         if ((UINT64)x+width > dv.width || (UINT64)y+height > dv.height)
             return E_INVALIDARG;
         if (!width || !height) return S_OK;
-        if (sv.bc3) {
+        if (sv.compressed) {
             if (!osvgpu_bc3_axis_valid(left, width, sv.width) ||
                 !osvgpu_bc3_axis_valid(top, height, sv.height) ||
                 !osvgpu_bc3_axis_valid(x, width, dv.width) ||
@@ -199,8 +199,8 @@ static HRESULT osvgpu_copy_now(osvgpu_umd_device *device,
                 break;
             }
             status = osvgpu_copy_rectangle(&sv, &dv, src_lock.pData, dst_lock.pData,
-                0, 0, 0, 0, sv.bc3 ? osvgpu_bc3_blocks(sv.width) : sv.width,
-                sv.bc3 ? osvgpu_bc3_blocks(sv.height) : sv.height);
+                0, 0, 0, 0, sv.compressed ? osvgpu_bc3_blocks(sv.width) : sv.width,
+                sv.compressed ? osvgpu_bc3_blocks(sv.height) : sv.height);
             if (FAILED(status)) break;
         }
     } else {
@@ -260,7 +260,7 @@ static void APIENTRY osvgpu_copy_resource(D3D10DDI_HDEVICE h,
         if (sc == dc && slices == dst_slices) {
             if ((src->desc.flags | dst->desc.flags) &
                 (OSVGPU_UMD_RESOURCE_TILED_ARRAY | OSVGPU_UMD_RESOURCE_LINEAR_BC3 |
-                 OSVGPU_UMD_RESOURCE_TILED_BC3)) {
+                 OSVGPU_UMD_RESOURCE_TILED_BC3 | OSVGPU_UMD_RESOURCE_LINEAR_BC1_SRGB)) {
                 status = osvgpu_copy_now(device, dst, 0, 0, 0, 0, src, 0, NULL, FALSE, sc * slices);
             } else if (sc * slices > 1 && src->linear_mip_count && dst->linear_mip_count &&
                 !src->desc.flags && !dst->desc.flags && !src->presentable && !dst->presentable) {

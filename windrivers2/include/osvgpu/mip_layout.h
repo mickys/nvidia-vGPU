@@ -19,6 +19,16 @@ struct osvgpu_mip_layout {
 
 #define OSVGPU_BC3_BLOCK_EXTENT 4u
 #define OSVGPU_BC3_BLOCK_BYTES 16u
+#define OSVGPU_BC1_BLOCK_BYTES 8u
+
+static inline uint32_t osvgpu_bc_block_bytes(uint32_t format)
+{
+    switch (format) {
+    case OSVGPU_DXGI_FORMAT_BC1_UNORM_SRGB: return OSVGPU_BC1_BLOCK_BYTES;
+    case OSVGPU_DXGI_FORMAT_BC3_UNORM: return OSVGPU_BC3_BLOCK_BYTES;
+    default: return 0;
+    }
+}
 
 static inline uint32_t osvgpu_bc3_blocks(uint32_t texels)
 {
@@ -27,21 +37,25 @@ static inline uint32_t osvgpu_bc3_blocks(uint32_t texels)
 
 /* Mesa NIL image.rs, extent.rs and tiling.rs, pinned at
  * 0a6fa60abb737d26ac8a316a4aad7c9ddf64f9e4. Minify in texels, convert
- * to complete BC3 blocks, then clamp the tile to the mip's GOB extent. */
-static inline int osvgpu_bc3_layout_make_storage(uint32_t width, uint32_t height,
+ * to complete blocks, then clamp the tile to the mip's GOB extent.
+ * BC1 uses only the pitch-linear layout. */
+static inline int osvgpu_bc_layout_make_storage(uint32_t format, uint32_t width, uint32_t height,
     uint32_t count, uint32_t storage, struct osvgpu_mip_layout *out)
 {
     struct osvgpu_mip_layout layout = {0};
     const int tiled = storage == OSVGPU_UMD_RESOURCE_TILED_BC3;
-    if (!out || !width || !height || width > OSVGPU_UMD_MAX_TEXTURE_DIMENSION ||
-        height > OSVGPU_UMD_MAX_TEXTURE_DIMENSION || !count || count > OSVGPU_MAX_MIP_LEVELS ||
-        (tiled ? count < 2 : storage != OSVGPU_UMD_RESOURCE_LINEAR_BC3))
+    const uint32_t block_bytes = osvgpu_bc_block_bytes(format);
+    const int valid_storage = format == OSVGPU_DXGI_FORMAT_BC1_UNORM_SRGB ?
+        storage == OSVGPU_UMD_RESOURCE_LINEAR_BC1_SRGB :
+        storage == OSVGPU_UMD_RESOURCE_LINEAR_BC3 || (tiled && count >= 2);
+    if (!valid_storage || !block_bytes || !out || !width || !height || width > OSVGPU_UMD_MAX_TEXTURE_DIMENSION ||
+        height > OSVGPU_UMD_MAX_TEXTURE_DIMENSION || !count || count > OSVGPU_MAX_MIP_LEVELS)
         return -1;
 
     uint32_t tile_log2 = !tiled ? 0 :
         height >= 86 ? 4 : height >= 43 ? 3 : height >= 22 ? 2 : height >= 11 ? 1 : 0;
     for (uint32_t mip = 0; mip < count; ++mip) {
-        const uint32_t row_bytes = osvgpu_bc3_blocks(width) * OSVGPU_BC3_BLOCK_BYTES;
+        const uint32_t row_bytes = osvgpu_bc3_blocks(width) * block_bytes;
         uint32_t rows = osvgpu_bc3_blocks(height);
         const uint32_t alignment = tiled ? 64u : OSVGPU_UMD_ROW_ALIGNMENT;
         const uint32_t pitch = (row_bytes + alignment - 1u) & ~(alignment - 1u);
@@ -69,6 +83,13 @@ static inline int osvgpu_bc3_layout_make_storage(uint32_t width, uint32_t height
     return 0;
 }
 
+static inline int osvgpu_bc3_layout_make_storage(uint32_t width, uint32_t height,
+    uint32_t count, uint32_t storage, struct osvgpu_mip_layout *out)
+{
+    return osvgpu_bc_layout_make_storage(OSVGPU_DXGI_FORMAT_BC3_UNORM,
+        width, height, count, storage, out);
+}
+
 static inline int osvgpu_bc3_layout_make(uint32_t width, uint32_t height,
     uint32_t count, struct osvgpu_mip_layout *out)
 {
@@ -90,18 +111,24 @@ static inline uint32_t osvgpu_bc3_allocation_bytes(const struct osvgpu_mip_layou
     return (layout->bytes + alignment - 1u) & ~(alignment - 1u);
 }
 
-static inline int osvgpu_bc3_layout_from_resource(const osvgpu_umd_resource_desc *desc,
+static inline int osvgpu_bc_layout_from_resource(const osvgpu_umd_resource_desc *desc,
     struct osvgpu_mip_layout *out)
 {
     const uint32_t storage = desc->flags & ~OSVGPU_UMD_RESOURCE_MIP_MASK;
     if (desc->version != OSVGPU_UMD_RESOURCE_VERSION || desc->shared_format ||
-        desc->format != OSVGPU_DXGI_FORMAT_BC3_UNORM ||
-        osvgpu_bc3_layout_make_storage(desc->width, desc->height,
+        osvgpu_bc_layout_make_storage(desc->format, desc->width, desc->height,
             osvgpu_umd_mip_count(desc->flags), storage, out) ||
         desc->pitch != out->levels[0].row_bytes ||
         desc->allocation_bytes != osvgpu_bc3_allocation_bytes(out))
         return -1;
     return 0;
+}
+
+static inline int osvgpu_bc3_layout_from_resource(const osvgpu_umd_resource_desc *desc,
+    struct osvgpu_mip_layout *out)
+{
+    return desc->format == OSVGPU_DXGI_FORMAT_BC3_UNORM ?
+        osvgpu_bc_layout_from_resource(desc, out) : -1;
 }
 
 /* TuringColor2D: one 16-byte sector half per BC3 block. */
@@ -144,11 +171,17 @@ static inline int osvgpu_bc3_axis_valid(uint32_t origin, uint32_t length, uint32
         (length % OSVGPU_BC3_BLOCK_EXTENT == 0 || length == extent - origin);
 }
 
-static inline int osvgpu_bc3_upload_pitch_valid(uint32_t width, uint32_t height, uint32_t pitch)
+static inline int osvgpu_bc_upload_pitch_valid(uint32_t width, uint32_t height,
+    uint32_t pitch, uint32_t block_bytes)
 {
-    const uint64_t row_bytes = (uint64_t)osvgpu_bc3_blocks(width) * OSVGPU_BC3_BLOCK_BYTES;
+    const uint64_t row_bytes = (uint64_t)osvgpu_bc3_blocks(width) * block_bytes;
     return width && height && pitch >= row_bytes &&
         (uint64_t)(osvgpu_bc3_blocks(height) - 1u) * pitch + row_bytes <= SIZE_MAX;
+}
+
+static inline int osvgpu_bc3_upload_pitch_valid(uint32_t width, uint32_t height, uint32_t pitch)
+{
+    return osvgpu_bc_upload_pitch_valid(width, height, pitch, OSVGPU_BC3_BLOCK_BYTES);
 }
 
 /* Ada uncompressed color, one 64x8-byte GOB per block. Each mip

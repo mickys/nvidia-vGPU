@@ -2977,6 +2977,7 @@ static NTSTATUS APIENTRY osvgpu_wddm_query_adapter_info(
         info->size = sizeof(*info);
         info->device_id = OSVGPU_PCI_DEVICE_W11_04;
         info->features = OSVGPU_UMD_FEATURE_TILED_BC3 |
+                         OSVGPU_UMD_FEATURE_BC1_SRGB_STORAGE |
                          OSVGPU_UMD_FEATURE_COPY_PAGE |
                          OSVGPU_UMD_FEATURE_GRAPHICS_CLEAR |
                          OSVGPU_UMD_FEATURE_TILED_ARRAY |
@@ -5496,7 +5497,7 @@ static NTSTATUS APIENTRY osvgpu_wddm_create_allocation(
            !owns_backing_pages &&
            osvgpu_depth_layout_matches(desc->format, desc->width, desc->height, desc->pitch,
                                        desc->allocation_bytes)) ||
-          (desc->format == OSVGPU_DXGI_FORMAT_BC3_UNORM && !owns_backing_pages) ||
+          (osvgpu_bc_block_bytes(desc->format) && !owns_backing_pages) ||
           (desc->flags == OSVGPU_UMD_RESOURCE_BUFFER && desc->format == 0 &&
            desc->height == 1)) ||
         desc->allocation_bytes == 0 ||
@@ -5505,9 +5506,9 @@ static NTSTATUS APIENTRY osvgpu_wddm_create_allocation(
              desc->flags == OSVGPU_UMD_RESOURCE_DEPTH ?
              osvgpu_depth_sample_bytes(desc->format) : osvgpu_color_texel_bytes(desc->format)))
         return osvgpu_wddm_mode_result(1, STATUS_INVALID_PARAMETER);
-    if (desc->format == OSVGPU_DXGI_FORMAT_BC3_UNORM) {
+    if (osvgpu_bc_block_bytes(desc->format)) {
         struct osvgpu_mip_layout layout;
-        if (osvgpu_bc3_layout_from_resource(desc, &layout))
+        if (osvgpu_bc_layout_from_resource(desc, &layout))
             return osvgpu_wddm_mode_result(1, STATUS_INVALID_PARAMETER);
     } else if (desc->flags & OSVGPU_UMD_RESOURCE_TILED_ARRAY) {
         struct osvgpu_mip_layout layout;
@@ -5527,7 +5528,7 @@ static NTSTATUS APIENTRY osvgpu_wddm_create_allocation(
          (desc->user_address & (PAGE_SIZE - 1u)) != 0))
         return osvgpu_wddm_mode_result(1, STATUS_INVALID_PARAMETER);
     minimum_bytes = (ULONGLONG)desc->pitch *
-        (desc->format == OSVGPU_DXGI_FORMAT_BC3_UNORM ? osvgpu_bc3_blocks(desc->height) : desc->height);
+        (osvgpu_bc_block_bytes(desc->format) ? osvgpu_bc3_blocks(desc->height) : desc->height);
     if (minimum_bytes > desc->allocation_bytes ||
         (desc->allocation_bytes & (PAGE_SIZE - 1u)) != 0)
         return osvgpu_wddm_mode_result(1, STATUS_INVALID_PARAMETER);
@@ -5833,6 +5834,9 @@ static NTSTATUS APIENTRY osvgpu_wddm_describe_allocation(
         args->Format = D3DDDIFMT_VERTEXDATA;
     } else {
         switch (allocation->desc.format) {
+        case OSVGPU_DXGI_FORMAT_BC1_UNORM_SRGB:
+            args->Format = D3DDDIFMT_DXT1;
+            break;
         case OSVGPU_DXGI_FORMAT_BC3_UNORM:
             args->Format = D3DDDIFMT_DXT5;
             break;
@@ -5948,7 +5952,8 @@ static NTSTATUS APIENTRY osvgpu_wddm_open_allocation(
         if ((!args->Flags.Create &&
              (allocation->desc.flags & (OSVGPU_UMD_RESOURCE_RGBA8_4X |
                                          OSVGPU_UMD_RESOURCE_TILED_ARRAY |
-                                         OSVGPU_UMD_RESOURCE_TILED_BC3))) ||
+                                         OSVGPU_UMD_RESOURCE_TILED_BC3 |
+                                         OSVGPU_UMD_RESOURCE_LINEAR_BC1_SRGB))) ||
             (args->Flags.Create &&
              (open_info->pPrivateDriverData == NULL ||
              open_info->PrivateDriverDataSize != (allocation->is_standard ?
@@ -6483,6 +6488,8 @@ static NTSTATUS osvgpu_wddm_render_textured_private(HANDLE context_handle, INOUT
             (allocation->desc.version != OSVGPU_UMD_RESOURCE_TILED_ARRAY_VERSION ||
              MmGetMdlByteCount(allocation->backing_mdl) != allocation->desc.allocation_bytes))
             return STATUS_INVALID_PARAMETER;
+        if (allocation->desc.flags & OSVGPU_UMD_RESOURCE_LINEAR_BC1_SRGB)
+            return STATUS_NOT_SUPPORTED;
         const ULONG bc3_storage = allocation->desc.flags &
             (OSVGPU_UMD_RESOURCE_LINEAR_BC3 | OSVGPU_UMD_RESOURCE_TILED_BC3);
         if (bc3_storage) {
