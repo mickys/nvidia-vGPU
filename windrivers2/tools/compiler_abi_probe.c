@@ -86,7 +86,16 @@ int main(int argc,char **argv)
     int status=compile(&req,&out,error,sizeof(error));
     printf("CompileStatus=%d Error=%s\n",status,error);
     if(argc==6 && !strcmp(argv[5],"--expect-unsupported")){
-        int valid=status==OSVGPU_COMPILE_UNSUPPORTED && !out.code;free(blob);FreeLibrary(module);return valid?0:1;
+        int valid = status == OSVGPU_COMPILE_UNSUPPORTED && !out.code && !out.code_bytes;
+        if (valid) {
+            --req.dwords;
+            status = compile(&req, &out, error, sizeof(error));
+            printf("TruncatedCompileStatus=%d Error=%s\n", status, error);
+            valid = status == OSVGPU_COMPILE_INVALID && !out.code && !out.code_bytes;
+        }
+        free(blob);
+        FreeLibrary(module);
+        return valid ? 0 : 1;
     }
     if(frontend_failure){
         for(unsigned attempt=0;attempt<16;attempt++){
