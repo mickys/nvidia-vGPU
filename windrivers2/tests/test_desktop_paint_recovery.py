@@ -82,6 +82,12 @@ class GuestRetrievalTest(unittest.TestCase):
             with self.subTest(change=change):
                 self.check_interrupted_resume(change)
 
+    def test_resume_after_lost_cleanup_acknowledgement(self):
+        for change in ("lost_ack", "lost_ack_failed_probe", "lost_ack_partial",
+                       "lost_ack_corrupt_local"):
+            with self.subTest(change=change):
+                self.check_interrupted_resume(change)
+
     def check_interrupted_resume(self, change):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -102,7 +108,7 @@ class GuestRetrievalTest(unittest.TestCase):
                     "executable": str(PureWindowsPath(remote) / guest.PROBE),
                 }).encode(),
             }
-            if change == "one_pair":
+            if change in ("one_pair", "lost_ack_failed_probe"):
                 files["result.frames"] = b"".join(records(1))
             if change == "prelaunch":
                 status = json.loads(files["probe-status.json"])
@@ -121,17 +127,27 @@ class GuestRetrievalTest(unittest.TestCase):
             resuming = False
             registered_arguments = None
             cleaned = False
+            task_present = staging_present = False
             transfer_entered = Event()
             release_transfer = Event()
             outcome_at_cleanup = []
 
             def execute(domain, executable, argv):
-                nonlocal registered_arguments, cleaned
+                nonlocal registered_arguments, cleaned, task_present, staging_present
                 self.assertEqual(domain, "mock-domain")
                 self.assertEqual(executable, guest.POWERSHELL)
                 script = base64.b64decode(argv[-1]).decode("utf-16-le")
                 self.assertIn(remote, script)
                 self.assertIn(task, script)
+                if ("Get-ScheduledTask |" in script and
+                        "Test-Path -LiteralPath $d" in script):
+                    phases.append("cleanup-verify")
+                    self.assertIn(r"$_.TaskPath -eq '\' -and $_.TaskName -eq $t", script)
+                    self.assertNotIn("Unregister-ScheduledTask", script)
+                    self.assertNotIn("Remove-Item", script)
+                    self.assertNotIn("Start-ScheduledTask", script)
+                    return 0, json.dumps({"task_present": task_present,
+                                          "staging_present": staging_present}), ""
                 for marker, phase, output in (
                     ("Unregister-ScheduledTask", "cleanup", ""),
                     ("Task action no longer matches", "resume-verify", ""),
@@ -146,7 +162,10 @@ class GuestRetrievalTest(unittest.TestCase):
                         phases.append(phase)
                         if phase == "inventory" and change == "failed_inventory" and not resuming:
                             return 1, "", "transient inventory failure"
+                        if phase == "stage":
+                            staging_present = True
                         if phase == "start":
+                            task_present = True
                             registered_arguments = script.split("-Argument ", 1)[1].splitlines()[0]
                         if "Task action no longer matches" in script:
                             self.assertIn(f"$actions[0].Arguments -cne {registered_arguments}", script)
@@ -175,8 +194,15 @@ class GuestRetrievalTest(unittest.TestCase):
                                 return 1, "", "Inventory no longer matches"
                             self.assertIn("$info.LastRunTime.ToString('o') -ne 'new'", script)
                             self.assertIn("$info.LastTaskResult -ne 0", script)
-                            cleaned = True
+                            task_present = False
+                            staging_present = change == "lost_ack_partial"
+                            cleaned = not staging_present
+                            if change.startswith("lost_ack"):
+                                self.assertIn("Remove-Item -LiteralPath $d", script)
+                                raise subprocess.TimeoutExpired("mock cleanup acknowledgement", 1)
                         if phase == "resume-verify":
+                            if not task_present:
+                                return 1, "", "Task absent after cleanup"
                             output = json.dumps({name: hashlib.sha256(data).hexdigest()
                                                  for name, data in files.items()})
                         return 0, output, ""
@@ -222,6 +248,45 @@ class GuestRetrievalTest(unittest.TestCase):
                   patch.object(sys, "argv", argv), patch("sys.stderr", new_callable=io.StringIO) as err,
                   patch("sys.stdout", new_callable=io.StringIO)):
                 identity.return_value.hex = "0" * 32
+                if change.startswith("lost_ack"):
+                    interrupted = False
+                    with self.assertRaises(SystemExit) as stopped:
+                        guest.main()
+                    self.assertEqual(stopped.exception.code, 1)
+                    self.assertFalse(task_present)
+                    self.assertEqual(staging_present, change == "lost_ack_partial")
+                    run, = evidence.iterdir()
+                    outcome = int(change == "lost_ack_failed_probe")
+                    report = (run / "report.json").read_bytes()
+                    self.assertEqual(json.loads(report)["qualification_exit_code"], outcome)
+                    self.assertFalse((run / "cleanup.qga.json").exists())
+                    for name, data in files.items():
+                        self.assertEqual((run / name).read_bytes(), data)
+                    if change == "lost_ack_corrupt_local":
+                        (run / "stdout.log").write_bytes(b"modified")
+                    err.seek(0)
+                    err.truncate(0)
+                    with patch.object(sys, "argv", ["wrapper", "--resume", str(run)]):
+                        if change in ("lost_ack_partial", "lost_ack_corrupt_local"):
+                            with self.assertRaises(SystemExit) as refused:
+                                guest.main()
+                            self.assertEqual(refused.exception.code, 1)
+                            self.assertIn("Cleanup remains unconfirmed", err.getvalue())
+                        else:
+                            self.assertEqual(guest.main(), outcome)
+                            self.assertIn("Cleanup verified", err.getvalue())
+                            self.assertIn(f"qualification exit code {outcome}", err.getvalue())
+                            self.assertEqual(guest.main(), outcome)
+                    expected_phases = ["stage", "start", "task", "inventory", "cleanup"]
+                    if change != "lost_ack_corrupt_local":
+                        expected_phases.append("cleanup-verify")
+                    self.assertEqual(phases, expected_phases)
+                    self.assertEqual(outcome_at_cleanup, [outcome])
+                    self.assertEqual(pulls, list(files))
+                    self.assertEqual(push.call_count, 2)
+                    identity.assert_called_once()
+                    self.assertEqual((run / "report.json").read_bytes(), report)
+                    return
                 if change in ("prelaunch", "missing_file", "wrong_probe"):
                     interrupted = False
                     if change == "prelaunch":

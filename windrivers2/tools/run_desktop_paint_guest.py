@@ -204,10 +204,50 @@ def resume_locked(run):
     if not is_terminal(task_status, saved_stdout(run, "start").strip()):
         raise RuntimeError("Saved task status does not confirm termination")
     expected = metadata["expected_sha256"]
+    if (run / "report.json").exists():
+        return resume_cleanup(metadata["domain"], run, remote, task, expected, task_status)
     arguments = task_arguments(remote, expected, metadata["display"], metadata["budget_ms"],
                                metadata["watchdog_ms"])
     return retrieve(metadata["domain"], run, remote, task, expected, task_status, arguments,
                     resuming=True)
+
+
+def resume_cleanup(domain, run, remote, task, expected, task_status):
+    # The report predates cleanup. Recheck the local evidence before relying on it.
+    try:
+        inventory = json.loads(saved_stdout(run, "inventory"))
+        for name in FILES:
+            if name in inventory and digest(run / name) != inventory[name].lower():
+                raise RuntimeError(f"Local evidence SHA-256 mismatch for {name}")
+        report, retention_reason = qualification_report(run, remote, expected, task_status,
+                                                         inventory)
+        if retention_reason is not None:
+            raise RuntimeError(f"{retention_reason}. Guest evidence retained.")
+        if report != json.loads((run / "report.json").read_text(encoding="utf-8")):
+            raise RuntimeError("Recorded qualification does not match the verified evidence")
+
+        absent = {"task_present": False, "staging_present": False}
+        phase = "cleanup-verify"
+        try:
+            observed = json.loads(saved_stdout(run, phase))
+        except (FileNotFoundError, RuntimeError, ValueError):
+            observed = None
+        if observed != absent:
+            observed = json.loads(powershell(domain, run, phase, f"""
+$d = {quote(remote)}
+$t = {quote(task)}
+$tasks = @(Get-ScheduledTask | Where-Object {{ $_.TaskPath -eq '\\' -and $_.TaskName -eq $t }})
+@{{task_present=($tasks.Count -ne 0); staging_present=(Test-Path -LiteralPath $d)}} |
+    ConvertTo-Json -Compress
+"""))
+        if observed != absent:
+            raise RuntimeError(f"Expected task and staging to be absent, observed {observed}")
+    except (OSError, RuntimeError, ValueError, KeyError, subprocess.TimeoutExpired) as error:
+        raise RuntimeError(f"Cleanup remains unconfirmed: {error}") from error
+
+    outcome = report["qualification_exit_code"]
+    print(f"Cleanup verified for {run}, qualification exit code {outcome}", file=sys.stderr)
+    return outcome
 
 
 def task_guard(arguments, status):
@@ -263,6 +303,28 @@ foreach ($name in {names}) {{
         resume = shlex.join([sys.executable, str(Path(__file__).resolve()), "--resume", str(run)])
         raise RuntimeError(f"Evidence retrieval failed: {error}\nResume with {resume}") from error
 
+    report, retention_reason = qualification_report(run, remote, expected, task_status,
+                                                     inventory)
+    save_json(run / "report.json", report)
+    if retention_reason is not None:
+        raise RuntimeError(f"{retention_reason}. Guest evidence retained.")
+
+    checks = [f"$files[{quote(name)}] -ne {quote(value)}"
+              for name, value in inventory.items()]
+    checks.append(f"$files.Count -ne {len(inventory)}")
+    mismatch = " -or ".join(checks)
+    powershell(domain, run, "cleanup", setup + scan + f"""
+if ({mismatch}) {{ throw 'Inventory no longer matches the saved run' }}
+""" + guard + """
+Unregister-ScheduledTask -InputObject $task -Confirm:$false
+if (Get-ScheduledTask -TaskName $t -TaskPath '\\' -ErrorAction SilentlyContinue) { throw 'Task remains' }
+Remove-Item -LiteralPath $d -Recurse
+if (Test-Path -LiteralPath $d) { throw 'Staging directory remains' }
+""")
+    return report["qualification_exit_code"]
+
+
+def qualification_report(run, remote, expected, task_status, inventory):
     report = {"task": task_status, "probe": None, "frames": [], "tail": None,
               "read_error": None}
     if "probe-status.json" in inventory:
@@ -296,28 +358,12 @@ foreach ($name in {names}) {{
             elif rc is not None and 0 < rc < 256:
                 outcome = rc
     report["qualification_exit_code"] = outcome
-    save_json(run / "report.json", report)
-    if retention_reason is not None:
-        raise RuntimeError(f"{retention_reason}. Guest evidence retained.")
-
-    checks = [f"$files[{quote(name)}] -ne {quote(value)}"
-              for name, value in inventory.items()]
-    checks.append(f"$files.Count -ne {len(inventory)}")
-    mismatch = " -or ".join(checks)
-    powershell(domain, run, "cleanup", setup + scan + f"""
-if ({mismatch}) {{ throw 'Inventory no longer matches the saved run' }}
-""" + guard + """
-Unregister-ScheduledTask -InputObject $task -Confirm:$false
-if (Get-ScheduledTask -TaskName $t -TaskPath '\\' -ErrorAction SilentlyContinue) { throw 'Task remains' }
-Remove-Item -LiteralPath $d -Recurse
-if (Test-Path -LiteralPath $d) { throw 'Staging directory remains' }
-""")
-    return outcome
+    return report, retention_reason
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.epilog = "Resume terminal evidence retrieval with --resume RUN_DIRECTORY."
+    parser.epilog = "Resume terminal evidence retrieval or verify cleanup with --resume RUN_DIRECTORY."
     if sys.argv[1:2] == ["--resume"]:
         parser.add_argument("--resume", type=Path, required=True, metavar="RUN_DIRECTORY")
         args = parser.parse_args()
