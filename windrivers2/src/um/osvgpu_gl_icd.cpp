@@ -7,6 +7,8 @@
 #include <dxgi.h>
 #include <cmath>
 #include <new>
+#include <memory>
+#include <algorithm>
 #include <string.h>
 #include <type_traits>
 #include <utility>
@@ -21,6 +23,8 @@ constexpr LONG srgb_depth32_format = 4, pixel_format_count = srgb_depth32_format
 
 constexpr unsigned max_texture_levels = 11;
 constexpr GLsizei max_texture_size = 1 << (max_texture_levels - 1);
+// Allow a complete maximum-size mip chain and additional uploads per list.
+constexpr size_t max_list_texture_bytes = 32 * 1024 * 1024;
 alignas(8) LONG64 image_revision = 0;
 
 constexpr bool srgb_capable(int index)
@@ -153,18 +157,30 @@ bool owns_monitor(IDXGIAdapter1 *adapter, HMONITOR monitor)
 }
 
 enum class ListOp { begin, end, vertex, normal, color, material, shade, call, enable, disable, blend_func,
-                    tex_coord, bind_texture, tex_env };
+                    tex_coord, bind_texture, tex_env, texture_upload };
+
+struct UnpackState {
+    GLint alignment = 4, row_length = 0, skip_rows = 0, skip_pixels = 0;
+};
+
+struct TextureUpload {
+    GLint level, x, y;
+    GLsizei width, height;
+    GLenum internal_format; // GL_NONE denotes a subimage update.
+    std::unique_ptr<GLubyte[]> pixels;
+};
 struct ListCommand {
     ListOp op;
     GLenum first = 0, second = 0;
     GLfloat values[4] = {};
+    std::unique_ptr<TextureUpload> upload = {};
 };
 
 struct DisplayList {
     GLuint name;
     DisplayList *next = nullptr;
     ListCommand *commands = nullptr;
-    size_t count = 0, capacity = 0;
+    size_t count = 0, capacity = 0, texture_bytes = 0;
     bool defined = false;
 
     ~DisplayList() { delete[] commands; }
@@ -279,7 +295,7 @@ struct Context {
     GLenum texture_env = GL_MODULATE;
     Texture default_texture, *bound_texture = nullptr;
     GLfloat uv[2] = {};
-    GLint unpack_alignment = 4;
+    UnpackState unpack;
 
     Texture &texture() { return bound_texture ? *bound_texture : default_texture; }
     ID3D11PixelShader *&texture_shader()
@@ -767,7 +783,7 @@ HRESULT Context::acquire_blend_state()
     return device->CreateBlendState(&desc, &blend_state);
 }
 
-bool record_list_command(const ListCommand &command)
+bool record_list_command(ListCommand command)
 {
     if (!current->compiling || current->list_depth)
         return false;
@@ -780,7 +796,7 @@ bool record_list_command(const ListCommand &command)
             auto *commands = new (std::nothrow) ListCommand[capacity];
             if (commands) {
                 if (list.count)
-                    memcpy(commands, list.commands, list.count * sizeof(*commands));
+                    std::move(list.commands, list.commands + list.count, commands);
                 delete[] list.commands;
                 list.commands = commands;
                 list.capacity = capacity;
@@ -792,7 +808,7 @@ bool record_list_command(const ListCommand &command)
             set_error(GL_OUT_OF_MEMORY);
     }
     if (!current->compile_failed)
-        list.commands[list.count++] = command;
+        list.commands[list.count++] = std::move(command);
     return !current->compile_execute;
 }
 
@@ -894,7 +910,10 @@ void APIENTRY get_state(GLenum name, Scalar *values)
     case GL_TEXTURE_BINDING_2D:
         store(0, current->texture().name);
         break;
-    case GL_UNPACK_ALIGNMENT: store(0, current->unpack_alignment); break;
+    case GL_UNPACK_ALIGNMENT: store(0, current->unpack.alignment); break;
+    case GL_UNPACK_ROW_LENGTH: store(0, current->unpack.row_length); break;
+    case GL_UNPACK_SKIP_ROWS: store(0, current->unpack.skip_rows); break;
+    case GL_UNPACK_SKIP_PIXELS: store(0, current->unpack.skip_pixels); break;
     case GL_CURRENT_TEXTURE_COORDS:
         store(0, current->uv[0]); store(1, current->uv[1]); store(2, 0); store(3, 1);
         break;
@@ -1119,7 +1138,7 @@ void APIENTRY materialfv(GLenum face, GLenum pname, const GLfloat *value)
     }
     ListCommand command{ListOp::material, face, pname};
     memcpy(command.values, value, (pname == GL_SHININESS ? 1 : 4) * sizeof(*value));
-    if (record_list_command(command))
+    if (record_list_command(std::move(command)))
         return;
     if (face != GL_BACK)
         apply_material(current->front_material, pname, value);
@@ -1665,13 +1684,25 @@ void APIENTRY tex_env_i(GLenum target, GLenum parameter, GLint value)
     tex_env_f(target, parameter, static_cast<GLfloat>(value));
 }
 
-void unpack_texture_rows(GLubyte *destination, size_t row_bytes, GLsizei width,
-                         GLsizei height, bool rgb, GLenum format, const GLvoid *pixels)
+bool unpack_texture_rows(GLubyte *destination, size_t row_bytes, GLsizei width,
+                         GLsizei height, bool rgb, GLenum format, const GLvoid *pixels,
+                         const UnpackState &state)
 {
     const size_t components = format == GL_RGB ? 3 : 4;
-    const size_t mask = current->unpack_alignment - 1;
-    const size_t pitch = (width * components + mask) & ~mask;
-    const auto *source = static_cast<const GLubyte *>(pixels);
+    const size_t mask = state.alignment - 1;
+    const size_t row_length = state.row_length ? state.row_length : width;
+    const size_t pitch = (row_length * components + mask) & ~mask;
+    const size_t skip_bytes = static_cast<size_t>(state.skip_pixels) * components;
+    const size_t last_row = static_cast<size_t>(state.skip_rows) + height - 1;
+    const size_t bytes = static_cast<size_t>(width) * components;
+    const size_t available = UINTPTR_MAX - reinterpret_cast<uintptr_t>(pixels);
+    if (skip_bytes + bytes > available ||
+        last_row > (available - skip_bytes - bytes) / pitch) {
+        set_error(GL_INVALID_OPERATION);
+        return false;
+    }
+    const auto *source = static_cast<const GLubyte *>(pixels) +
+        state.skip_rows * pitch + skip_bytes;
     for (GLsizei y = 0; y < height; ++y) {
         auto *row = destination + y * row_bytes;
         const auto *input = source + y * pitch;
@@ -1684,76 +1715,41 @@ void unpack_texture_rows(GLubyte *destination, size_t row_bytes, GLsizei width,
             }
         }
     }
+    return true;
 }
 
-void APIENTRY tex_image2d(GLenum target, GLint level, GLint internal_format,
-                          GLsizei width, GLsizei height, GLint border,
-                          GLenum format, GLenum type, const GLvoid *pixels)
+void apply_texture_upload(const TextureUpload &upload, GLenum format, const GLvoid *pixels,
+                          const UnpackState &unpack)
 {
-    if (!outside_primitive())
-        return;
-    if (target != GL_TEXTURE_2D || (format != GL_RGB && format != GL_RGBA) ||
-        type != GL_UNSIGNED_BYTE) {
-        set_error(GL_INVALID_ENUM);
-        return;
-    }
-    const bool rgb = internal_format == 3 || internal_format == GL_RGB || internal_format == GL_RGB8;
-    const bool rgba_format = internal_format == 4 || internal_format == GL_RGBA ||
-                             internal_format == GL_RGBA8;
-    if (level < 0 || level >= static_cast<GLint>(max_texture_levels) || border != 0 ||
-        (!rgb && !rgba_format) || width <= 0 || height <= 0 ||
-        width > (max_texture_size >> level) || height > (max_texture_size >> level) ||
-        (width & (width - 1)) || (height & (height - 1))) {
-        set_error(GL_INVALID_VALUE);
-        return;
-    }
-    if (current->compiling) {
-        set_error(GL_INVALID_OPERATION);
-        return;
-    }
-    const size_t row_bytes = static_cast<size_t>(width) * 4;
-    auto *rgba = new (std::nothrow) GLubyte[row_bytes * height];
-    if (!rgba) {
-        set_error(GL_OUT_OF_MEMORY);
-        return;
-    }
-    if (pixels) {
-        unpack_texture_rows(rgba, row_bytes, width, height, rgb, format, pixels);
-    } else {
-        memset(rgba, 0, row_bytes * height);
-        if (rgb)
-            for (size_t i = 3; i < row_bytes * height; i += 4)
-                rgba[i] = 255;
-    }
-    ListLock<true> lock(current->list_space->texture_lock);
-    auto &image = current->texture();
-    auto &upload = image.levels[level];
-    delete[] upload.rgba;
-    upload.rgba = rgba;
-    upload.width = width;
-    upload.height = height;
-    upload.format = rgb ? GL_RGB : GL_RGBA;
-    image.revision = InterlockedIncrement64(&image_revision);
-}
-
-void APIENTRY tex_sub_image2d(GLenum target, GLint level, GLint x, GLint y,
-                              GLsizei width, GLsizei height, GLenum format,
-                              GLenum type, const GLvoid *pixels)
-{
-    if (!outside_primitive())
-        return;
-    if (target != GL_TEXTURE_2D || (format != GL_RGB && format != GL_RGBA) ||
-        type != GL_UNSIGNED_BYTE) {
-        set_error(GL_INVALID_ENUM);
-        return;
-    }
-    if (level < 0 || level >= static_cast<GLint>(max_texture_levels) ||
-        x < 0 || y < 0 || width < 0 || height < 0) {
-        set_error(GL_INVALID_VALUE);
-        return;
-    }
-    if (current->compiling) {
-        set_error(GL_INVALID_OPERATION);
+    const GLint level = upload.level, x = upload.x, y = upload.y;
+    const GLsizei width = upload.width, height = upload.height;
+    const GLenum internal_format = upload.internal_format;
+    if (internal_format != GL_NONE) {
+        const bool rgb = internal_format == GL_RGB;
+        const size_t row_bytes = static_cast<size_t>(width) * 4;
+        std::unique_ptr<GLubyte[]> rgba(new (std::nothrow) GLubyte[row_bytes * height]);
+        if (!rgba) {
+            set_error(GL_OUT_OF_MEMORY);
+            return;
+        }
+        if (pixels) {
+            if (!unpack_texture_rows(rgba.get(), row_bytes, width, height, rgb, format, pixels, unpack))
+                return;
+        } else {
+            memset(rgba.get(), 0, row_bytes * height);
+            if (rgb)
+                for (size_t i = 3; i < row_bytes * height; i += 4)
+                    rgba[i] = 255;
+        }
+        ListLock<true> lock(current->list_space->texture_lock);
+        auto &image = current->texture();
+        auto &destination = image.levels[level];
+        delete[] destination.rgba;
+        destination.rgba = rgba.release();
+        destination.width = width;
+        destination.height = height;
+        destination.format = internal_format;
+        image.revision = InterlockedIncrement64(&image_revision);
         return;
     }
 
@@ -1778,10 +1774,102 @@ void APIENTRY tex_sub_image2d(GLenum target, GLint level, GLint x, GLint y,
     }
 
     const size_t row_bytes = image.width * 4;
-    unpack_texture_rows(image.rgba + y * row_bytes + x * 4, row_bytes, width, height,
-                        image.format == GL_RGB, format, pixels);
+    if (!unpack_texture_rows(image.rgba + y * row_bytes + x * 4, row_bytes, width, height,
+                             image.format == GL_RGB, format, pixels, unpack))
+        return;
     // Every sharing context must rebuild its cached immutable texture on next use.
     texture.revision = InterlockedIncrement64(&image_revision);
+}
+
+void submit_texture_upload(TextureUpload upload, GLenum format, const GLvoid *pixels)
+{
+    if (!current->compiling || current->list_depth) {
+        apply_texture_upload(upload, format, pixels, current->unpack);
+        return;
+    }
+
+    auto &list = current->pending_list;
+    const size_t bytes = pixels ? size_t(upload.width) * upload.height * 4 : 0;
+    std::unique_ptr<TextureUpload> snapshot;
+    if (!current->compile_failed && bytes + sizeof(TextureUpload) <=
+            max_list_texture_bytes - list.texture_bytes) {
+        snapshot.reset(new (std::nothrow) TextureUpload{std::move(upload)});
+        if (snapshot && bytes) {
+            snapshot->pixels.reset(new (std::nothrow) GLubyte[bytes]);
+            if (!snapshot->pixels) {
+                snapshot.reset();
+            } else if (!unpack_texture_rows(snapshot->pixels.get(), size_t(upload.width) * 4,
+                           upload.width, upload.height, false, format, pixels, current->unpack)) {
+                return;
+            }
+        }
+    }
+    if (!snapshot) {
+        if (!current->compile_failed)
+            set_error(GL_OUT_OF_MEMORY);
+        current->compile_failed = true;
+        if (current->compile_execute)
+            apply_texture_upload(upload, format, pixels, current->unpack);
+        return;
+    }
+
+    if (current->compile_execute)
+        apply_texture_upload(*snapshot, GL_RGBA, snapshot->pixels.get(), {1});
+    list.texture_bytes += bytes + sizeof(TextureUpload);
+    record_list_command({ListOp::texture_upload, 0, 0, {}, std::move(snapshot)});
+}
+
+void APIENTRY tex_image2d(GLenum target, GLint level, GLint internal_format,
+                          GLsizei width, GLsizei height, GLint border,
+                          GLenum format, GLenum type, const GLvoid *pixels)
+{
+    if (!outside_primitive())
+        return;
+    if (target != GL_TEXTURE_2D || (format != GL_RGB && format != GL_RGBA) ||
+        type != GL_UNSIGNED_BYTE) {
+        set_error(GL_INVALID_ENUM);
+        return;
+    }
+    const bool rgb = internal_format == 3 || internal_format == GL_RGB || internal_format == GL_RGB8;
+    const bool rgba_format = internal_format == 4 || internal_format == GL_RGBA ||
+                             internal_format == GL_RGBA8;
+    if (level < 0 || level >= static_cast<GLint>(max_texture_levels) || border != 0 ||
+        (!rgb && !rgba_format) || width <= 0 || height <= 0 ||
+        width > (max_texture_size >> level) || height > (max_texture_size >> level) ||
+        (width & (width - 1)) || (height & (height - 1))) {
+        set_error(GL_INVALID_VALUE);
+        return;
+    }
+    submit_texture_upload({level, 0, 0, width, height, GLenum(rgb ? GL_RGB : GL_RGBA), {}},
+                          format, pixels);
+}
+
+void APIENTRY tex_sub_image2d(GLenum target, GLint level, GLint x, GLint y,
+                              GLsizei width, GLsizei height, GLenum format,
+                              GLenum type, const GLvoid *pixels)
+{
+    if (!outside_primitive())
+        return;
+    if (target != GL_TEXTURE_2D || (format != GL_RGB && format != GL_RGBA) ||
+        type != GL_UNSIGNED_BYTE) {
+        set_error(GL_INVALID_ENUM);
+        return;
+    }
+    if (level < 0 || level >= static_cast<GLint>(max_texture_levels) ||
+        x < 0 || y < 0 || width < 0 || height < 0) {
+        set_error(GL_INVALID_VALUE);
+        return;
+    }
+    // A compiled update is checked against the replay-time destination.
+    // No supported image at this level can contain a larger nonempty update.
+    if (current->compiling && !current->list_depth && width && height) {
+        const auto limit = max_texture_size >> level;
+        if (width > limit || height > limit || !pixels) {
+            set_error(GL_INVALID_VALUE);
+            return;
+        }
+    }
+    submit_texture_upload({level, x, y, width, height, GL_NONE, {}}, format, pixels);
 }
 
 void APIENTRY vertex4f(GLfloat x, GLfloat y, GLfloat z, GLfloat w)
@@ -2198,7 +2286,10 @@ void APIENTRY pixel_store_i(GLenum name, GLint value)
         return;
     GLint *parameter;
     switch (name) {
-    case GL_UNPACK_ALIGNMENT: parameter = &current->unpack_alignment; break;
+    case GL_UNPACK_ALIGNMENT: parameter = &current->unpack.alignment; break;
+    case GL_UNPACK_ROW_LENGTH: parameter = &current->unpack.row_length; break;
+    case GL_UNPACK_SKIP_ROWS: parameter = &current->unpack.skip_rows; break;
+    case GL_UNPACK_SKIP_PIXELS: parameter = &current->unpack.skip_pixels; break;
     case GL_PACK_ALIGNMENT: parameter = &current->pack_alignment; break;
     case GL_PACK_ROW_LENGTH: parameter = &current->pack_row_length; break;
     case GL_PACK_SKIP_ROWS: parameter = &current->pack_skip_rows; break;
@@ -2367,6 +2458,7 @@ void APIENTRY end_list()
             std::swap(list->commands, pending.commands);
             list->count = pending.count;
             list->capacity = pending.capacity;
+            list->texture_bytes = pending.texture_bytes;
             list->defined = true;
         } else {
             set_error(GL_OUT_OF_MEMORY);
@@ -2374,7 +2466,7 @@ void APIENTRY end_list()
     }
     delete[] pending.commands;
     pending.commands = nullptr;
-    pending.count = pending.capacity = 0;
+    pending.count = pending.capacity = pending.texture_bytes = 0;
     current->compiling = 0;
 }
 
@@ -2403,6 +2495,10 @@ void replay_list(GLuint name)
         case ListOp::tex_coord: tex_coord2f(v[0], v[1]); break;
         case ListOp::bind_texture: bind_texture(command.first, command.second); break;
         case ListOp::tex_env: tex_env_i(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, command.first); break;
+        case ListOp::texture_upload:
+            if (outside_primitive())
+                apply_texture_upload(*command.upload, GL_RGBA, command.upload->pixels.get(), {1});
+            break;
         }
     }
     --current->list_depth;

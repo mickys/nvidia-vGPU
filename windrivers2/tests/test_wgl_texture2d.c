@@ -52,6 +52,7 @@ GL(error, GLenum, (void), (), GET_ERROR)
 GL(new_list, void, (GLuint id, GLenum mode), (id,mode), NEW_LIST)
 GL(end_list, void, (void), (), END_LIST)
 GL(call_list, void, (GLuint id), (id), CALL_LIST)
+GL(delete_lists, void, (GLuint id, GLsizei count), (id,count), DELETE_LISTS)
 GL(gen, void, (GLsizei n, GLuint *ids), (n, ids), GEN_TEXTURES)
 GL(remove_names, void, (GLsizei n, const GLuint *ids), (n, ids), DELETE_TEXTURES)
 GL(bind, void, (GLenum target, GLuint id), (target, id), BIND_TEXTURE)
@@ -417,7 +418,133 @@ static void shared_lifetime(const struct contexts *ctx, BOOL pixels)
     expect_error(GL_NO_ERROR);
 }
 
-static void reference_lifetime(HDC dc)
+static void list_pixels(BOOL pixels, const char *label, const GLubyte low[4],
+                        const GLubyte high[4], const GLubyte right[4])
+{
+    if (!pixels)
+        return;
+    quad(FALSE, 1);
+    pixel(label, 16, 16, low, 0);
+    pixel(label, 16, 48, high, 0);
+    pixel(label, 48, 48, right, 0);
+}
+
+static void list_texture_uploads(const struct contexts *ctx, BOOL pixels)
+{
+    const GLubyte red[4] = {255,0,0,255}, green[4] = {0,255,0,255};
+    const GLubyte blue[4] = {0,0,255,255};
+    GLuint names[2];
+    select_context(ctx, 0);
+    gen(2, names);
+    for (unsigned i = 0; i < 2; ++i) {
+        bind(GL_TEXTURE_2D, names[i]);
+        filters(GL_NEAREST);
+        upload(1, 1, isolated);
+    }
+    enable(GL_TEXTURE_2D);
+
+    // Upload two RGB rows from a cropped layout. The subimage uses a
+    // different unpack layout, and pixel-store calls take effect immediately.
+    GLubyte source[48] = {
+        [19] = 255, [24] = 255, [36] = 255, [39] = 255
+    };
+    GLubyte update[8] = {19,53,211,113, 178,42,39,81};
+    for (unsigned i = 0; i < 2; ++i) {
+        const GLuint list = 81 + i;
+        const GLuint destination = names[i], previous = names[1 - i];
+        bind(GL_TEXTURE_2D, previous);
+        if (i)
+            upload(1, 1, isolated);
+        new_list(list, i ? GL_COMPILE_AND_EXECUTE : GL_COMPILE);
+        bind(GL_TEXTURE_2D, destination);
+        store(GL_UNPACK_ALIGNMENT, 8);
+        store(GL_UNPACK_ROW_LENGTH, 3);
+        store(GL_UNPACK_SKIP_ROWS, 1);
+        store(GL_UNPACK_SKIP_PIXELS, 1);
+        image(GL_TEXTURE_2D, 0, GL_RGBA8, 2, 2, 0, GL_RGB, GL_UNSIGNED_BYTE, source);
+        expect_error(GL_NO_ERROR);
+        store(GL_UNPACK_ALIGNMENT, 1);
+        store(GL_UNPACK_ROW_LENGTH, 0);
+        store(GL_UNPACK_SKIP_ROWS, 0);
+        store(GL_UNPACK_SKIP_PIXELS, 0);
+        sub_image(GL_TEXTURE_2D, 0, 0, 0, 1, 2, GL_RGBA, GL_UNSIGNED_BYTE, update);
+        expect_error(GL_NO_ERROR);
+        // Grow the command array after both upload payloads have been stored.
+        for (int j = 0; j < 65; ++j)
+            coord(0, 0);
+        end_list();
+        expect_binding(i ? destination : previous);
+        list_pixels(pixels, "compile-mode bound texture", i ? replacement : isolated,
+                    isolated, i ? green : isolated);
+        bind(GL_TEXTURE_2D, destination);
+        list_pixels(pixels, "compile-mode destination", i ? replacement : isolated,
+                    isolated, i ? green : isolated);
+    }
+
+    memset(source, 0, sizeof(source));
+    memset(update, 0, sizeof(update));
+    // Both shared lists must remain valid when their author is destroyed.
+    select_context(ctx, 1);
+    destroy_context(ctx, 0);
+    enable(GL_TEXTURE_2D);
+    store(GL_UNPACK_ALIGNMENT, 4);
+    store(GL_UNPACK_ROW_LENGTH, 73);
+    store(GL_UNPACK_SKIP_ROWS, 3);
+    store(GL_UNPACK_SKIP_PIXELS, 7);
+    for (unsigned i = 0; i < 2; ++i) {
+        call_list(81 + i);
+        expect_binding(names[i]);
+        list_pixels(pixels, "shared captured image and subimage", replacement, isolated, green);
+        if (pixels)
+            pixel("captured image bottom-right", 48, 16, blue, 0);
+    }
+    GLint value;
+    get_int(GL_UNPACK_ALIGNMENT, &value); CHECK(value == 4);
+    get_int(GL_UNPACK_ROW_LENGTH, &value); CHECK(value == 73);
+    get_int(GL_UNPACK_SKIP_ROWS, &value); CHECK(value == 3);
+    get_int(GL_UNPACK_SKIP_PIXELS, &value); CHECK(value == 7);
+    store(GL_UNPACK_ROW_LENGTH, 0);
+    store(GL_UNPACK_SKIP_ROWS, 0);
+    store(GL_UNPACK_SKIP_PIXELS, 0);
+    new_list(81, GL_COMPILE);
+    end_list();
+    delete_lists(82, 1);
+    upload(1, 1, red);
+    call_list(81);
+    call_list(82);
+    expect_binding(names[1]);
+    list_pixels(pixels, "replaced and deleted upload lists", red, red, red);
+    delete_lists(81, 1);
+    if (ctx->set && !pixels) {
+        // A failed redefinition preserves the previous list and its commands.
+        GLint size;
+        get_int(GL_MAX_TEXTURE_SIZE, &size);
+        CHECK(size >= 1024);
+        GLubyte *large = calloc((size_t)size * size, 4);
+        CHECK(large);
+        new_list(83, GL_COMPILE);
+        bind(GL_TEXTURE_2D, names[0]);
+        end_list();
+        new_list(83, GL_COMPILE);
+        bind(GL_TEXTURE_2D, 0);
+        const size_t uploads = (32u * 1024 * 1024) / ((size_t)size * size * 4);
+        for (size_t i = 1; i < uploads; ++i)
+            upload(size, size, large);
+        image(GL_TEXTURE_2D, 0, GL_RGBA8, size, size, 0, GL_RGBA, GL_UNSIGNED_BYTE, large);
+        expect_error(GL_OUT_OF_MEMORY);
+        end_list();
+        free(large);
+        call_list(83);
+        expect_binding(names[0]);
+        delete_lists(83, 1);
+        puts("PASS bounded upload capture preserves the previous list");
+    }
+    remove_names(2, names);
+    expect_error(GL_NO_ERROR);
+    puts("PASS texture upload list capture and shared replay");
+}
+
+static void reference_lifetime(HDC dc, BOOL uploads)
 {
     HMODULE dll = LoadLibraryW(L"opengl32.dll");
     CHECK(dll);
@@ -440,6 +567,12 @@ static void reference_lifetime(HDC dc)
     REF(GET_INTEGERV, glGetIntegerv);
     REF(TEX_PARAMETER_I, glTexParameteri);
     REF(TEX_IMAGE2D, glTexImage2D);
+    REF(TEX_SUB_IMAGE2D, glTexSubImage2D);
+    REF(PIXEL_STORE_I, glPixelStorei);
+    REF(NEW_LIST, glNewList);
+    REF(END_LIST, glEndList);
+    REF(CALL_LIST, glCallList);
+    REF(DELETE_LISTS, glDeleteLists);
     REF(ENABLE, glEnable);
     REF(VIEWPORT, glViewport);
     REF(CLEAR_COLOR, glClearColor);
@@ -461,7 +594,7 @@ static void reference_lifetime(HDC dc)
     printf("public WGL vendor=%s renderer=%s version=%s\n",
            glGetString(GL_VENDOR), glGetString(GL_RENDERER), glGetString(GL_VERSION));
     CHECK(wglMakeCurrent(NULL, NULL));
-    shared_lifetime(&ctx, TRUE);
+    (uploads ? list_texture_uploads : shared_lifetime)(&ctx, TRUE);
     CHECK(wglMakeCurrent(NULL, NULL));
     destroy_context(&ctx, 1);
     table = NULL;
@@ -471,10 +604,12 @@ static void reference_lifetime(HDC dc)
 int main(int argc, char **argv)
 {
     setvbuf(stdout, NULL, _IONBF, 0);
-    const BOOL reference = argc == 2 && !strcmp(argv[1], "--wgl-reference");
+    const BOOL reference_uploads = argc == 2 && !strcmp(argv[1], "--wgl-reference-list-uploads");
+    const BOOL reference = reference_uploads || (argc == 2 && !strcmp(argv[1], "--wgl-reference"));
     CHECK(reference || argc == 3 || argc == 4);
     const BOOL lifetime = !reference && argc == 4 && !strcmp(argv[3], "--shared-lifetime");
-    CHECK(argc != 4 || lifetime);
+    const BOOL list_uploads = !reference && argc == 4 && !strcmp(argv[3], "--list-uploads");
+    CHECK(argc != 4 || lifetime || list_uploads);
     const BOOL pixels = reference || !strcmp(argv[2], "--pixels");
     CHECK(pixels || !strcmp(argv[2], "--state"));
 
@@ -496,10 +631,10 @@ int main(int argc, char **argv)
         const int chosen = ChoosePixelFormat(dc, &pfd);
         CHECK(chosen && DescribePixelFormat(dc, chosen, sizeof(pfd), &pfd));
         CHECK(pfd.cAlphaBits >= 8 && SetPixelFormat(dc, chosen, &pfd));
-        reference_lifetime(dc);
+        reference_lifetime(dc, reference_uploads);
         ReleaseDC(window, dc);
         DestroyWindow(window);
-        puts("PASS public WGL shared lifetime");
+        puts(reference_uploads ? "PASS public WGL texture upload lists" : "PASS public WGL shared lifetime");
         return 0;
     }
 
@@ -521,19 +656,19 @@ int main(int argc, char **argv)
     const int format = atoi(argv[1]);
     CHECK(DescribePixelFormat(dc, format, sizeof(pfd), &pfd));
     CHECK(DrvSetPixelFormat(dc, format) && SetPixelFormat(dc, format, &pfd));
-    if (lifetime) {
+    if (lifetime || list_uploads) {
         const struct contexts ctx = {
             .dc = dc, .icd = {DrvCreateContext(dc), DrvCreateContext(dc)},
             .set = DrvSetContext, .destroy = DrvDeleteContext,
         };
         CHECK(ctx.icd[0] && ctx.icd[1] && DrvShareLists(ctx.icd[0], ctx.icd[1]));
-        shared_lifetime(&ctx, pixels);
+        (list_uploads ? list_texture_uploads : shared_lifetime)(&ctx, pixels);
         CHECK(DrvReleaseContext(ctx.icd[1]));
         destroy_context(&ctx, 1);
         ReleaseDC(window, dc);
         DestroyWindow(window);
         FreeLibrary(dll);
-        printf("PASS format=%d %s shared lifetime\n", format, argv[2]);
+        printf("PASS format=%d %s %s\n", format, argv[2], argv[3]);
         return 0;
     }
 
