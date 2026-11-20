@@ -846,6 +846,76 @@ static void test_index_binding(void)
 #include "test_umd_mip.inc"
 #include "test_umd_blend.inc"
 #include "test_umd_hazard.inc"
+static HRESULT APIENTRY capture_window_clear(HANDLE handle, D3DDDICB_RENDER *render)
+{
+    const osvgpu_umd_device *device = handle;
+    const osvgpu_wddm_command *command = device->command_buffer;
+    assert(render->CommandLength == sizeof(*command) && render->NumAllocations == 1);
+    assert(command->operation == OSVGPU_WDDM_COMMAND_CLEAR_TARGET);
+    assert(command->format == DXGI_FORMAT_R8G8B8A8_UNORM && command->allocation_index == 0);
+    assert(device->allocation_list[0].hAllocation == 401 &&
+        device->allocation_list[0].WriteOperation);
+    return S_OK;
+}
+
+static void test_srgb_window_views(void)
+{
+    osvgpu_wddm_command command = {0};
+    D3DDDI_ALLOCATIONLIST allocation = {0};
+    const D3DDDI_DEVICECALLBACKS callbacks = {.pfnRenderCb = capture_window_clear};
+    osvgpu_umd_device device = {
+        .magic = OSVGPU_UMD_DEVICE_HANDLE_MAGIC,
+        .callbacks = &callbacks, .context_created = TRUE, .context = (HANDLE)1,
+        .command_buffer = &command, .command_buffer_size = sizeof(command),
+        .allocation_list = &allocation, .allocation_list_size = 1,
+    };
+    device.runtime_device.handle = &device;
+    D3D10DDI_HDEVICE handle = {&device};
+    osvgpu_umd_resource resource = {
+        .magic = OSVGPU_UMD_RESOURCE_HANDLE_MAGIC, .device = &device,
+        .allocated = TRUE, .resident = TRUE, .allocation = 401,
+        .format = DXGI_FORMAT_R8G8B8A8_UNORM, .usage = D3D10_DDI_USAGE_DEFAULT,
+        .bind_flags = D3D10_DDI_BIND_RENDER_TARGET | D3D10_DDI_BIND_PRESENT,
+        .desc = {.width = 32, .height = 32, .pitch = 128, .format = DXGI_FORMAT_R8G8B8A8_UNORM},
+    };
+    D3D10DDIARG_CREATERENDERTARGETVIEW args = {
+        .hDrvResource = {&resource}, .Format = DXGI_FORMAT_R8G8B8A8_UNORM_SRGB,
+        .ResourceDimension = D3D10DDIRESOURCE_TEXTURE2D, .Tex2D = {.ArraySize = 1},
+    };
+    assert(osvgpu_calc_private_rtv_size(handle, &args) == (SIZE_T)-1);
+    resource.presentable = TRUE;
+    assert(osvgpu_calc_private_rtv_size(handle, &args) == sizeof(osvgpu_umd_rtv));
+    UINT support = 0;
+    osvgpu_check_format_support(handle, args.Format, &support);
+    assert(support & D3D10_DDI_FORMAT_SUPPORT_BLENDABLE);
+    osvgpu_umd_rtv linear = {0}, encoded = {0};
+    D3D10DDI_HRENDERTARGETVIEW views[] = {{&linear}, {&encoded}};
+    osvgpu_create_rtv(handle, &args, views[1], (D3D10DDI_HRTRENDERTARGETVIEW){0});
+    args.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    osvgpu_create_rtv(handle, &args, views[0], (D3D10DDI_HRTRENDERTARGETVIEW){0});
+
+    FLOAT color[] = {0.25f, 0.5f, 0.75f, 0.375f};
+    const int expected[][4] = {{64, 128, 191, 96}, {137, 188, 225, 96}};
+    for (UINT mode = 0; mode < 3; ++mode) {
+        const UINT srgb = mode == 1;
+        const osvgpu_umd_rtv *view = views[srgb].pDrvPrivate;
+        assert(view->resource == &resource);
+        memset(&command, 0, sizeof(command));
+        osvgpu_clear_rtv(handle, views[srgb], color);
+        assert(device.last_error == S_OK && !device.render_pending);
+        assert(command.operation == OSVGPU_WDDM_COMMAND_CLEAR_TARGET);
+        FLOAT submitted_color[4];
+        memcpy(submitted_color, command.rgba, sizeof(submitted_color));
+        for (UINT channel = 0; channel < 4; ++channel)
+            assert((int)roundf(submitted_color[channel] * 255.0f) == expected[srgb][channel]);
+        assert(submitted_color[3] == color[3]);
+    }
+    for (UINT i = 0; i < 2; ++i)
+        osvgpu_destroy_rtv(handle, views[i]);
+    assert(!device.rtv_list);
+    puts("presentable UNORM/sRGB RTV aliases and clear packets passed");
+}
+
 static HRESULT APIENTRY capture_depth_clear(HANDLE handle, D3DDDICB_RENDER *render)
 {
     osvgpu_umd_device *device=handle;
@@ -2282,6 +2352,7 @@ int main(int argc, char **argv)
     assert(SetEnvironmentVariableW(L"OSVGPU_RGBA8_4X_QUALIFY", L"1"));
     test_internal_rgba8_4x(OpenAdapter10, OSVGPU_INTERNAL_RGBA8_4X, FALSE, FALSE, FALSE);
     test_depth_resource_admission();
+    test_srgb_window_views();
     test_mip_copies();
     test_umd_blend();
     test_umd_hazards();

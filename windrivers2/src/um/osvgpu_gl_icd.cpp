@@ -1,5 +1,6 @@
 #include <windows.h>
 #include <GL/gl.h>
+#include <GL/glext.h>
 #include <GL/wglext.h>
 #include <d3d11.h>
 #include <d3dcompiler.h>
@@ -16,7 +17,12 @@
 // Experimental amd64 ICD for immediate-mode fixed-function rendering and swap.
 namespace {
 constexpr LONG depth_free_format = 1, depth16_format = 2, depth32_format = 3;
-constexpr LONG pixel_format_count = depth32_format;
+constexpr LONG srgb_depth32_format = 4, pixel_format_count = srgb_depth32_format;
+
+constexpr bool srgb_capable(int index)
+{
+    return index == srgb_depth32_format;
+}
 
 struct DepthFormat {
     DXGI_FORMAT storage;
@@ -27,7 +33,8 @@ constexpr DepthFormat depth_format(int index)
 {
     switch (index) {
     case depth16_format: return {DXGI_FORMAT_D16_UNORM, 16};
-    case depth32_format: return {DXGI_FORMAT_D32_FLOAT, 32};
+    case depth32_format:
+    case srgb_depth32_format: return {DXGI_FORMAT_D32_FLOAT, 32};
     default: return {DXGI_FORMAT_UNKNOWN, 0};
     }
 }
@@ -140,7 +147,7 @@ bool owns_monitor(IDXGIAdapter1 *adapter, HMONITOR monitor)
     return false;
 }
 
-enum class ListOp { begin, end, vertex, normal, color, material, shade, call };
+enum class ListOp { begin, end, vertex, normal, color, material, shade, call, enable, disable, blend_func };
 struct ListCommand {
     ListOp op;
     GLenum first = 0, second = 0;
@@ -209,7 +216,10 @@ struct Context {
     ID3D11Device *device = nullptr;
     ID3D11DeviceContext *immediate = nullptr;
     ID3D11Texture2D *target = nullptr, *readback = nullptr;
-    ID3D11RenderTargetView *view = nullptr;
+    ID3D11RenderTargetView *view = nullptr, *srgb_view = nullptr;
+    ID3D11BlendState *blend_state = nullptr;
+    bool framebuffer_srgb = false, blend = false;
+    GLenum blend_src = GL_ONE, blend_dst = GL_ZERO;
     ID3D11DepthStencilView *depth_view = nullptr;
     ID3D11DepthStencilState *depth_state = nullptr;
     bool depth_test = false;
@@ -244,6 +254,8 @@ struct Context {
     {
         switch (cap) {
         case GL_DEPTH_TEST: return &depth_test;
+        case GL_FRAMEBUFFER_SRGB: return &framebuffer_srgb;
+        case GL_BLEND: return &blend;
         case GL_LIGHTING: return &lighting;
         case GL_NORMALIZE: return &normalize;
         case GL_CULL_FACE: return &cull;
@@ -295,14 +307,29 @@ struct Context {
     GLint pack_skip_rows = 0;
     GLint pack_skip_pixels = 0;
 
+    ID3D11RenderTargetView *color_view() const
+    {
+        return framebuffer_srgb && srgb_view ? srgb_view : view;
+    }
+
+    void invalidate_blend_state()
+    {
+        if (blend_state) blend_state->Release();
+        blend_state = nullptr;
+    }
+
+    HRESULT acquire_blend_state();
+
     void release_buffers()
     {
         if (immediate && view) immediate->OMSetRenderTargets(0, nullptr, nullptr);
         if (depth_view) depth_view->Release();
+        if (srgb_view) srgb_view->Release();
         if (view) view->Release();
         if (readback) readback->Release();
         if (target) target->Release();
         depth_view = nullptr;
+        srgb_view = nullptr;
         view = nullptr;
         readback = nullptr;
         target = nullptr;
@@ -315,6 +342,7 @@ struct Context {
             list_space->release();
         if (immediate) immediate->ClearState();
         invalidate_depth_state();
+        invalidate_blend_state();
         if (vertex_buffer) vertex_buffer->Release();
         for (auto &winding : raster)
             for (auto *state : winding)
@@ -423,6 +451,17 @@ struct Context {
         if (FAILED(hr)) {
             release_buffers();
             return static_cast<DWORD>(hr);
+        }
+        if (srgb_capable(pixel_format)) {
+            // Both views alias the UNORM swap buffer. Its stored bytes go directly to Present.
+            D3D11_RENDER_TARGET_VIEW_DESC srgb_desc = {};
+            srgb_desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
+            srgb_desc.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2D;
+            hr = device->CreateRenderTargetView(target, &srgb_desc, &srgb_view);
+            if (FAILED(hr)) {
+                release_buffers();
+                return static_cast<DWORD>(hr);
+            }
         }
         D3D11_TEXTURE2D_DESC desc = {};
         target->GetDesc(&desc);
@@ -535,6 +574,40 @@ void set_error(GLenum error)
         current->error = error;
 }
 
+// D3D11's alpha operands cannot use the color versions of these factors.
+struct BlendFactor {
+    D3D11_BLEND rgb, alpha;
+};
+
+constexpr BlendFactor blend_factor(GLenum factor)
+{
+    switch (factor) {
+    case GL_ZERO: return {D3D11_BLEND_ZERO, D3D11_BLEND_ZERO};
+    case GL_ONE: return {D3D11_BLEND_ONE, D3D11_BLEND_ONE};
+    case GL_SRC_COLOR: return {D3D11_BLEND_SRC_COLOR, D3D11_BLEND_SRC_ALPHA};
+    case GL_ONE_MINUS_SRC_COLOR: return {D3D11_BLEND_INV_SRC_COLOR, D3D11_BLEND_INV_SRC_ALPHA};
+    case GL_DST_COLOR: return {D3D11_BLEND_DEST_COLOR, D3D11_BLEND_DEST_ALPHA};
+    case GL_ONE_MINUS_DST_COLOR: return {D3D11_BLEND_INV_DEST_COLOR, D3D11_BLEND_INV_DEST_ALPHA};
+    case GL_SRC_ALPHA: return {D3D11_BLEND_SRC_ALPHA, D3D11_BLEND_SRC_ALPHA};
+    case GL_ONE_MINUS_SRC_ALPHA: return {D3D11_BLEND_INV_SRC_ALPHA, D3D11_BLEND_INV_SRC_ALPHA};
+    case GL_DST_ALPHA: return {D3D11_BLEND_DEST_ALPHA, D3D11_BLEND_DEST_ALPHA};
+    case GL_ONE_MINUS_DST_ALPHA: return {D3D11_BLEND_INV_DEST_ALPHA, D3D11_BLEND_INV_DEST_ALPHA};
+    case GL_SRC_ALPHA_SATURATE: return {D3D11_BLEND_SRC_ALPHA_SAT, D3D11_BLEND_ONE};
+    default: return {};
+    }
+}
+
+HRESULT Context::acquire_blend_state()
+{
+    if (blend_state)
+        return S_OK;
+    const auto src = blend_factor(blend_src), dst = blend_factor(blend_dst);
+    D3D11_BLEND_DESC desc = {};
+    desc.RenderTarget[0] = {TRUE, src.rgb, dst.rgb, D3D11_BLEND_OP_ADD,
+        src.alpha, dst.alpha, D3D11_BLEND_OP_ADD, D3D11_COLOR_WRITE_ENABLE_ALL};
+    return device->CreateBlendState(&desc, &blend_state);
+}
+
 bool record_list_command(const ListCommand &command)
 {
     if (!current->compiling || current->list_depth)
@@ -630,7 +703,7 @@ const GLubyte *APIENTRY get_string(GLenum name)
     case GL_VENDOR: return reinterpret_cast<const GLubyte *>("Open Source vGPU Project");
     case GL_RENDERER: return reinterpret_cast<const GLubyte *>("OSVGPU hardware ICD (D3D11 triangle)");
     case GL_VERSION: return reinterpret_cast<const GLubyte *>("1.1 OSVGPU triangle prototype");
-    case GL_EXTENSIONS: return reinterpret_cast<const GLubyte *>("");
+    case GL_EXTENSIONS: return reinterpret_cast<const GLubyte *>("GL_EXT_framebuffer_sRGB");
     default:
         set_error(GL_INVALID_ENUM);
         return nullptr;
@@ -657,6 +730,9 @@ void APIENTRY get_state(GLenum name, Scalar *values)
         return;
     }
     switch (name) {
+    case GL_FRAMEBUFFER_SRGB_CAPABLE_EXT: store(0, srgb_capable(current->pixel_format)); break;
+    case GL_BLEND_SRC: store(0, current->blend_src); break;
+    case GL_BLEND_DST: store(0, current->blend_dst); break;
     case GL_LIST_INDEX: store(0, current->compiling); break;
     case GL_LIST_MODE:
         store(0, current->compiling ?
@@ -1453,6 +1529,16 @@ void APIENTRY end()
     dc->PSSetShader(current->ps, nullptr, 0);
     dc->RSSetState(raster);
     dc->RSSetViewports(1, &draw_viewport);
+    if (current->blend) {
+        const HRESULT hr = current->acquire_blend_state();
+        if (FAILED(hr)) {
+            SetLastError(static_cast<DWORD>(hr));
+            set_error(GL_INVALID_OPERATION);
+            return;
+        }
+    }
+    dc->OMSetBlendState(current->blend ? current->blend_state : nullptr, nullptr, UINT_MAX);
+    auto *view = current->color_view();
     if (current->depth_view && current->depth_test) {
         const HRESULT hr = current->acquire_depth_state();
         if (FAILED(hr)) {
@@ -1461,11 +1547,11 @@ void APIENTRY end()
             return;
         }
         dc->OMSetDepthStencilState(current->depth_state, 0);
-        dc->OMSetRenderTargets(1, &current->view, current->depth_view);
+        dc->OMSetRenderTargets(1, &view, current->depth_view);
     } else {
         if (current->has_depth())
             dc->OMSetDepthStencilState(nullptr, 0);
-        dc->OMSetRenderTargets(1, &current->view, nullptr);
+        dc->OMSetRenderTargets(1, &view, nullptr);
     }
     dc->Draw(count, 0);
     current->has_pixels = true;
@@ -1485,10 +1571,34 @@ void APIENTRY set_capability(GLenum capability)
 {
     if (!outside_primitive())
         return;
-    if (auto *state = current->capability(capability))
-        *state = enabled;
-    else
+    auto *state = current->capability(capability);
+    if (!state) {
         set_error(GL_INVALID_ENUM);
+        return;
+    }
+    if ((capability == GL_FRAMEBUFFER_SRGB || capability == GL_BLEND) &&
+        record_list_command({enabled ? ListOp::enable : ListOp::disable, capability}))
+        return;
+    *state = enabled;
+}
+
+void APIENTRY blend_func(GLenum src, GLenum dst)
+{
+    if (!outside_primitive())
+        return;
+    if (!blend_factor(src).rgb || !blend_factor(dst).rgb ||
+        src == GL_SRC_COLOR || src == GL_ONE_MINUS_SRC_COLOR ||
+        dst == GL_DST_COLOR || dst == GL_ONE_MINUS_DST_COLOR || dst == GL_SRC_ALPHA_SATURATE) {
+        set_error(GL_INVALID_ENUM);
+        return;
+    }
+    if (record_list_command({ListOp::blend_func, src, dst}))
+        return;
+    if (src != current->blend_src || dst != current->blend_dst) {
+        current->blend_src = src;
+        current->blend_dst = dst;
+        current->invalidate_blend_state();
+    }
 }
 
 GLboolean APIENTRY is_enabled(GLenum capability)
@@ -1550,7 +1660,7 @@ void APIENTRY clear(GLbitfield mask)
         current->immediate->ClearDepthStencilView(current->depth_view, D3D11_CLEAR_DEPTH,
                                                    static_cast<FLOAT>(current->depth_clear_value), 0);
     if (color_clear) {
-        current->immediate->ClearRenderTargetView(current->view, current->color);
+        current->immediate->ClearRenderTargetView(current->color_view(), current->color);
         current->has_pixels = true;
     }
 }
@@ -1792,6 +1902,9 @@ void replay_list(GLuint name)
         case ListOp::material: materialfv(command.first, command.second, v); break;
         case ListOp::shade: shade_model(command.first); break;
         case ListOp::call: replay_list(command.first); break;
+        case ListOp::enable: set_capability<true>(command.first); break;
+        case ListOp::disable: set_capability<false>(command.first); break;
+        case ListOp::blend_func: blend_func(command.first, command.second); break;
         }
     }
     --current->list_depth;
@@ -1892,6 +2005,7 @@ const osvgpu_gl_dispatch &dispatch()
         entries.slots[OSVGPU_GL_CLEAR_COLOR] = reinterpret_cast<PROC>(clear_color);
         entries.slots[OSVGPU_GL_CLEAR_DEPTH] = reinterpret_cast<PROC>(clear_depth);
         entries.slots[OSVGPU_GL_DEPTH_MASK] = reinterpret_cast<PROC>(depth_mask);
+        entries.slots[OSVGPU_GL_BLEND_FUNC] = reinterpret_cast<PROC>(blend_func);
         entries.slots[OSVGPU_GL_DEPTH_FUNC] = reinterpret_cast<PROC>(depth_func);
         entries.slots[OSVGPU_GL_ENABLE] = reinterpret_cast<PROC>(set_capability<true>);
         entries.slots[OSVGPU_GL_DISABLE] = reinterpret_cast<PROC>(set_capability<false>);
@@ -1964,6 +2078,7 @@ bool display_dc(HDC dc)
 
 constexpr int attribute_slots = WGL_AUX_BUFFERS_ARB - WGL_NUMBER_PIXEL_FORMATS_ARB + 1;
 constexpr int transparency_slots = 5;
+constexpr int srgb_attribute_slot = attribute_slots + transparency_slots;
 
 int pixel_attribute_slot(int attribute)
 {
@@ -1971,13 +2086,17 @@ int pixel_attribute_slot(int attribute)
         return attribute - WGL_NUMBER_PIXEL_FORMATS_ARB;
     if (attribute >= WGL_TRANSPARENT_RED_VALUE_ARB && attribute <= WGL_TRANSPARENT_INDEX_VALUE_ARB)
         return attribute_slots + attribute - WGL_TRANSPARENT_RED_VALUE_ARB;
+    if (attribute == WGL_FRAMEBUFFER_SRGB_CAPABLE_ARB)
+        return srgb_attribute_slot;
     return -1;
 }
 
-int pixel_attribute(const PIXELFORMATDESCRIPTOR &format, int attribute)
+int pixel_attribute(int index, int attribute)
 {
+    const auto format = describe_pixel_format(index);
     switch (attribute) {
     case WGL_NUMBER_PIXEL_FORMATS_ARB: return pixel_format_count;
+    case WGL_FRAMEBUFFER_SRGB_CAPABLE_ARB: return srgb_capable(index);
     case WGL_DRAW_TO_WINDOW_ARB: return !!(format.dwFlags & PFD_DRAW_TO_WINDOW);
     case WGL_DRAW_TO_BITMAP_ARB: return !!(format.dwFlags & PFD_DRAW_TO_BITMAP);
     case WGL_ACCELERATION_ARB: return WGL_FULL_ACCELERATION_ARB;
@@ -2036,9 +2155,8 @@ BOOL WINAPI get_pixel_format_attributes(HDC dc, int index, int layer, UINT count
             return FALSE;
         }
     }
-    const auto format = describe_pixel_format(index);
     for (UINT i = 0; i < count; ++i)
-        values[i] = static_cast<T>(pixel_attribute(format, attributes[i]));
+        values[i] = static_cast<T>(pixel_attribute(index, attributes[i]));
     return TRUE;
 }
 
@@ -2086,7 +2204,7 @@ bool read_pixel_requirements(const T *list, PixelRequirement *requirements)
     for (; list && list[0]; list += 2) {
         const double token = list[0];
         if (!std::isfinite(token) || token < WGL_NUMBER_PIXEL_FORMATS_ARB ||
-            token > WGL_TRANSPARENT_INDEX_VALUE_ARB || token != std::trunc(token))
+            token > WGL_FRAMEBUFFER_SRGB_CAPABLE_ARB || token != std::trunc(token))
             return false;
         const int attribute = static_cast<int>(token);
         const int slot = pixel_attribute_slot(attribute);
@@ -2108,20 +2226,19 @@ BOOL WINAPI choose_pixel_format(HDC dc, const int *integers, const FLOAT *floats
         SetLastError(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-    PixelRequirement requirements[attribute_slots + transparency_slots];
+    PixelRequirement requirements[srgb_attribute_slot + 1];
     if (!read_pixel_requirements(integers, requirements) ||
         !read_pixel_requirements(floats, requirements))
         return invalid_pixel_attribute();
 
     UINT matches = 0;
-    // The formats differ only in depth. Keep the depth-free format first when eligible.
+    // Keep the original linear formats first when eligible.
     for (int index = depth_free_format; index <= pixel_format_count && matches < capacity; ++index) {
-        const auto format = describe_pixel_format(index);
         bool matches_format = true;
         for (const auto &requirement : requirements) {
             if (!requirement.attribute)
                 continue;
-            const int actual = pixel_attribute(format, requirement.attribute);
+            const int actual = pixel_attribute(index, requirement.attribute);
             if (requirement.match == Match::minimum ? actual < requirement.value
                                                      : actual != requirement.value) {
                 matches_format = false;
@@ -2135,9 +2252,18 @@ BOOL WINAPI choose_pixel_format(HDC dc, const int *integers, const FLOAT *floats
     return TRUE;
 }
 
+constexpr char wgl_extension_string[] =
+    "WGL_ARB_extensions_string WGL_ARB_pixel_format WGL_ARB_framebuffer_sRGB "
+    "WGL_EXT_extensions_string WGL_EXT_pixel_format WGL_EXT_framebuffer_sRGB";
+
 const char *WINAPI wgl_extensions(HDC dc)
 {
-    return display_dc(dc) ? "WGL_ARB_extensions_string WGL_ARB_pixel_format" : nullptr;
+    return display_dc(dc) ? wgl_extension_string : nullptr;
+}
+
+const char *WINAPI wgl_extensions_ext()
+{
+    return current ? wgl_extensions(current->dc) : nullptr;
 }
 }
 
@@ -2275,11 +2401,13 @@ ICD PROC APIENTRY DrvGetProcAddress(LPCSTR name)
         return nullptr;
     if (!strcmp(name, "wglGetExtensionsStringARB"))
         return reinterpret_cast<PROC>(wgl_extensions);
-    if (!strcmp(name, "wglChoosePixelFormatARB"))
+    if (!strcmp(name, "wglGetExtensionsStringEXT"))
+        return reinterpret_cast<PROC>(wgl_extensions_ext);
+    if (!strcmp(name, "wglChoosePixelFormatARB") || !strcmp(name, "wglChoosePixelFormatEXT"))
         return reinterpret_cast<PROC>(choose_pixel_format);
-    if (!strcmp(name, "wglGetPixelFormatAttribivARB"))
+    if (!strcmp(name, "wglGetPixelFormatAttribivARB") || !strcmp(name, "wglGetPixelFormatAttribivEXT"))
         return reinterpret_cast<PROC>(get_pixel_format_attributes<int>);
-    if (!strcmp(name, "wglGetPixelFormatAttribfvARB"))
+    if (!strcmp(name, "wglGetPixelFormatAttribfvARB") || !strcmp(name, "wglGetPixelFormatAttribfvEXT"))
         return reinterpret_cast<PROC>(get_pixel_format_attributes<FLOAT>);
     return nullptr;
 }

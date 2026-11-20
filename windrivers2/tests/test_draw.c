@@ -275,6 +275,49 @@ static void test_target_blend_equation(void)
     assert(!words && push[0]==0x200707b8);
 }
 
+static void test_window_srgb_blend(void)
+{
+    struct osvgpu_wddm_draw draw = fixture();
+    const uint32_t unorm = draw.format;
+    const struct osvgpu_draw_allocation alloc[] = {
+        {0x100000,4096,0,32,16,128,unorm},
+        {0x200000,4096,OSVGPU_UMD_RESOURCE_BUFFER,512,1,512,0},
+        {0x300000,4096,OSVGPU_UMD_RESOURCE_BUFFER,512,1,512,0},
+        {0x400000,4096,OSVGPU_UMD_RESOURCE_BUFFER,512,1,512,0},
+    };
+    draw.blend = (struct osvgpu_draw_blend){
+        .enable = 1, .write_mask = 15,
+        .color_op = 1, .color_src = 5, .color_dst = 6,
+        .alpha_op = 1, .alpha_src = 5, .alpha_dst = 6,
+    };
+    uint32_t push[OSVGPU_C997_DRAW_MAX_DWORDS];
+    for (unsigned mode = 0; mode < 3; ++mode) {
+        const unsigned srgb = mode == 1;
+        draw.format = srgb ? OSVGPU_DXGI_FORMAT_RGBA8_SRGB : unorm;
+        size_t words;
+        assert(!osvgpu_encode_c997_draw(&draw, alloc, 4, push, OSVGPU_C997_DRAW_MAX_DWORDS, &words));
+        unsigned formats = 0, equations = 0;
+        for (size_t pos = 0; pos < words;) {
+            const uint32_t head = push[pos++];
+            if (immediate_binding(head))
+                continue;
+            const unsigned method = (head & 0x1fff) * 4, count = (head >> 16) & 0x1fff;
+            assert(pos + count <= words);
+            if (method == 0x0810) {
+                assert(count == 2 && push[pos] == (srgb ? 0xd6 : 0xd5) && push[pos + 1] == 0x1000);
+                ++formats;
+            }
+            if (method == 0x1e00) {
+                const uint32_t expected[] = {1, 1, 5, 6, 1, 5, 6};
+                assert(count == 7 && !memcmp(push + pos, expected, sizeof(expected)));
+                ++equations;
+            }
+            pos += count;
+        }
+        assert(formats == 1 && equations == 1);
+    }
+}
+
 static void test_color_attachments(void)
 {
     struct osvgpu_draw_allocation targets[] = {
@@ -508,6 +551,7 @@ static void test_textured_mrt_draw(void)
 int main(void)
 {
     test_target_blend_equation();
+    test_window_srgb_blend();
     test_color_attachments();
     test_fp16_target();
     test_mrt_draw();
