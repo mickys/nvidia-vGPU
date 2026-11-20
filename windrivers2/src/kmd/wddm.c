@@ -2859,10 +2859,10 @@ static VOID osvgpu_wddm_stop_graphics_completion(osvgpu_wddm_adapter *adapter)
     KeAcquireSpinLock(&adapter->graphics_submit_lock, &old_irql);
     PEX_TIMER timer = adapter->graphics_completion_timer;
     adapter->graphics_completion_timer = NULL;
-    /* Timer deletion drains the guest callback, but proves nothing about
-     * GPU consumption of an in-flight push buffer. Keep this latched across
-     * repeated stops so StartDevice cannot reuse its DMA backing. */
-    if (adapter->graphics_submit_active != 0)
+    /* A stopped timer proves neither GPU retirement nor scheduler
+     * retirement. A queued successor can remain after a failed start with
+     * no active packet. Keep restart blocked until ownership is resolved. */
+    if (adapter->graphics_submit_active != 0 || adapter->graphics_queue_count != 0)
         adapter->graphics_restart_blocked = TRUE;
     InterlockedExchange(&adapter->graphics_submit_active, 0);
     adapter->preempt_pending = FALSE;

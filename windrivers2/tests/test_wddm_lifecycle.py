@@ -426,6 +426,32 @@ static void check_failure_before_message_publication(void)
     }
 }
 
+static void check_stopped_queued_fault(void)
+{
+    int send, recv, message, timer;
+    /* The prior fence retired, but an accepted successor failed to start.
+     * No packet is active and the accepted head still belongs to VidSch. */
+    osvgpu_wddm_adapter adapter = {
+        .rings_published = TRUE, .message_published = TRUE,
+        .send_page = &send, .recv_page = &recv, .message_page = &message,
+        .graphics_completion_timer = &timer,
+        .graphics_queue_head = 3, .graphics_queue_count = 1,
+    };
+    DXGK_START_INFO start_info = {0};
+    DXGKRNL_INTERFACE interface = {&adapter, device_info, read_pci};
+    ULONG sources = 0, children = 0;
+    unsigned writes = bar_writes, frees_before = freed;
+    assert(!adapter.graphics_submit_active);
+    assert(osvgpu_wddm_stop_device(&adapter) == STATUS_SUCCESS);
+    assert(adapter.graphics_restart_blocked && !adapter.graphics_queue_count);
+    assert(osvgpu_wddm_stop_device(&adapter) == STATUS_SUCCESS);
+    assert(osvgpu_wddm_start_device(&adapter, &start_info, &interface,
+        &sources, &children) == STATUS_DEVICE_CONFIGURATION_ERROR);
+    assert(!sources && !children && !adapter.bar0 && bar_writes == writes);
+    assert(freed == frees_before && adapter.send_page == &send &&
+           adapter.recv_page == &recv && adapter.message_page == &message);
+}
+
 static void check_one_stale_descriptor(unsigned offset)
 {
     static ULONG bar[(OSVGPU_BAR0_RPC + OSVGPU_RPC_RECV_HI) / sizeof(ULONG) + 1];
@@ -483,6 +509,7 @@ int main(void)
     osvgpu_wddm_stop_graphics_completion(&adapter);
     assert(deleted == 2 && adapter.graphics_restart_blocked);
 
+    check_stopped_queued_fault();
     check_one_stale_descriptor(OSVGPU_RPC_SEND_LO);
     check_one_stale_descriptor(OSVGPU_RPC_RECV_LO);
     check_bootstrap(NO_REPLY, STATUS_IO_TIMEOUT);
