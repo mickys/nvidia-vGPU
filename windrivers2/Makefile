@@ -14,6 +14,7 @@ test: $(BUILD)/test_mip_layout $(BUILD)/test_texture $(BUILD)/test_wire $(BUILD)
 	$(BUILD)/test_shader
 	$(BUILD)/test_draw
 	CC="$(CC)" python3 tests/test_wddm_lifecycle.py
+	CC="$(CC)" python3 tests/test_wddm_allocation_formats.py
 
 # Override with a different Wine loader or a native Windows runner.
 WINDOWS_TEST_RUNNER ?= wine
