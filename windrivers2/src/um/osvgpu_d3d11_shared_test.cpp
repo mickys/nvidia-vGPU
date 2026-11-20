@@ -3,6 +3,7 @@
 #include <tlhelp32.h>
 #include <wincrypt.h>
 #include <d3d11.h>
+#include <d3dcompiler.h>
 #include <dxgi1_4.h>
 #include <wrl/client.h>
 #include <stdio.h>
@@ -324,6 +325,185 @@ static bool run(AdapterMode mode, bool use_event)
     ComPtr<ID3D11Texture2D> opened;
     if (!open_shared(consumer.Get(), shared, desc, opened)) return false;
     return verify_pixels("Consumer", consumer.Get(), consumer_context.Get(), opened.Get(), desc);
+}
+
+static bool verify_format_desc(const char *role, ID3D11Texture2D *texture,
+    const D3D11_TEXTURE2D_DESC &desc)
+{
+    D3D11_TEXTURE2D_DESC actual = {};
+    texture->GetDesc(&actual);
+    printf("%s Desc format=%u size=%ux%u mips=%u array=%u sample=%u:%u usage=%u bind=%#x cpu=%#x misc=%#x\n",
+        role, actual.Format, actual.Width, actual.Height, actual.MipLevels, actual.ArraySize,
+        actual.SampleDesc.Count, actual.SampleDesc.Quality, actual.Usage, actual.BindFlags,
+        actual.CPUAccessFlags, actual.MiscFlags);
+    return actual.Format == desc.Format && actual.Width == desc.Width &&
+        actual.Height == desc.Height && actual.MipLevels == desc.MipLevels &&
+        actual.ArraySize == desc.ArraySize && actual.SampleDesc.Count == desc.SampleDesc.Count &&
+        actual.SampleDesc.Quality == desc.SampleDesc.Quality && actual.Usage == desc.Usage &&
+        actual.BindFlags == desc.BindFlags && actual.CPUAccessFlags == desc.CPUAccessFlags &&
+        actual.MiscFlags == desc.MiscFlags;
+}
+
+static bool format_views(ID3D11Device *device, ID3D11Texture2D *texture, DXGI_FORMAT format,
+    ComPtr<ID3D11RenderTargetView> &rtv, ComPtr<ID3D11ShaderResourceView> &srv)
+{
+    D3D11_RENDER_TARGET_VIEW_DESC target = {};
+    target.Format = format;
+    target.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2D;
+    CHECK(device->CreateRenderTargetView(texture, &target, &rtv));
+    rtv->GetDesc(&target);
+    D3D11_SHADER_RESOURCE_VIEW_DESC sampled = {};
+    sampled.Format = format;
+    sampled.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+    sampled.Texture2D.MipLevels = 1;
+    CHECK(device->CreateShaderResourceView(texture, &sampled, &srv));
+    srv->GetDesc(&sampled);
+    printf("Views requested=%u RTV=%u SRV=%u\n", format, target.Format, sampled.Format);
+    return target.Format == format && target.ViewDimension == D3D11_RTV_DIMENSION_TEXTURE2D &&
+        target.Texture2D.MipSlice == 0 && sampled.Format == format &&
+        sampled.ViewDimension == D3D11_SRV_DIMENSION_TEXTURE2D &&
+        sampled.Texture2D.MostDetailedMip == 0 && sampled.Texture2D.MipLevels == 1;
+}
+
+static bool verify_sample(ID3D11Device *device, ID3D11DeviceContext *context,
+    ID3D11ShaderResourceView *srv, const Bgra &wanted)
+{
+    const char shader[] =
+        "float4 vs(float4 p : POSITION) : SV_Position { return p; }"
+        "Texture2D tex : register(t0); SamplerState point_sampler : register(s0);"
+        "float4 ps() : SV_Target { return tex.Sample(point_sampler, float2(0.5,0.5)); }";
+    ComPtr<ID3DBlob> vc, pc;
+    CHECK(D3DCompile(shader, sizeof(shader) - 1, nullptr, nullptr, nullptr, "vs", "vs_4_0", 0, 0, &vc, nullptr));
+    CHECK(D3DCompile(shader, sizeof(shader) - 1, nullptr, nullptr, nullptr, "ps", "ps_4_0", 0, 0, &pc, nullptr));
+    ComPtr<ID3D11VertexShader> vs;
+    ComPtr<ID3D11PixelShader> ps;
+    CHECK(device->CreateVertexShader(vc->GetBufferPointer(), vc->GetBufferSize(), nullptr, &vs));
+    CHECK(device->CreatePixelShader(pc->GetBufferPointer(), pc->GetBufferSize(), nullptr, &ps));
+    const D3D11_INPUT_ELEMENT_DESC pos = {"POSITION", 0, DXGI_FORMAT_R32G32B32A32_FLOAT,
+        0, 0, D3D11_INPUT_PER_VERTEX_DATA, 0};
+    ComPtr<ID3D11InputLayout> layout;
+    CHECK(device->CreateInputLayout(&pos, 1, vc->GetBufferPointer(), vc->GetBufferSize(), &layout));
+    const float vertices[][4] = {{-1, 1, 0, 1}, {3, 1, 0, 1}, {-1, -3, 0, 1}};
+    const D3D11_BUFFER_DESC bd = {sizeof(vertices), D3D11_USAGE_IMMUTABLE, D3D11_BIND_VERTEX_BUFFER, 0, 0, 0};
+    const D3D11_SUBRESOURCE_DATA data = {vertices, 0, 0};
+    ComPtr<ID3D11Buffer> buffer;
+    CHECK(device->CreateBuffer(&bd, &data, &buffer));
+
+    D3D11_SAMPLER_DESC sd = {};
+    sd.Filter = D3D11_FILTER_MIN_MAG_MIP_POINT;
+    sd.AddressU = sd.AddressV = sd.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
+    sd.ComparisonFunc = D3D11_COMPARISON_NEVER;
+    sd.MaxAnisotropy = 1;
+    sd.MaxLOD = D3D11_FLOAT32_MAX;
+    ComPtr<ID3D11SamplerState> sampler;
+    CHECK(device->CreateSamplerState(&sd, &sampler));
+
+    auto desc = shared_desc();
+    desc.MiscFlags = 0;
+    desc.BindFlags = D3D11_BIND_RENDER_TARGET;
+    desc.Width = desc.Height = 16;
+    ComPtr<ID3D11Texture2D> output;
+    ComPtr<ID3D11RenderTargetView> target;
+    CHECK(device->CreateTexture2D(&desc, nullptr, &output));
+    CHECK(device->CreateRenderTargetView(output.Get(), nullptr, &target));
+    const UINT stride = sizeof(vertices[0]), offset = 0;
+    const D3D11_VIEWPORT viewport = {0, 0, 16, 16, 0, 1};
+    context->IASetVertexBuffers(0, 1, buffer.GetAddressOf(), &stride, &offset);
+    context->IASetInputLayout(layout.Get());
+    context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    context->RSSetViewports(1, &viewport);
+    context->VSSetShader(vs.Get(), nullptr, 0);
+    context->PSSetShader(ps.Get(), nullptr, 0);
+    context->PSSetSamplers(0, 1, sampler.GetAddressOf());
+    context->PSSetShaderResources(0, 1, &srv);
+    context->OMSetRenderTargets(1, target.GetAddressOf(), nullptr);
+    const float zero[4] = {};
+    context->ClearRenderTargetView(target.Get(), zero);
+    context->Draw(3, 0);
+    context->OMSetRenderTargets(0, nullptr, nullptr);
+    ID3D11ShaderResourceView *unbound = nullptr;
+    context->PSSetShaderResources(0, 1, &unbound);
+    return verify_pixels("Sample", device, context, output.Get(), desc, wanted);
+}
+
+static constexpr Bgra format_raw = {225, 188, 137, 96};
+// IEC sRGB decode of the stored RGB bytes rounded to UNORM8. Alpha stays linear.
+static constexpr Bgra format_decoded = {192, 128, 64, 96};
+
+static bool verify_format_samples(const char *role, ID3D11Device *device,
+    ID3D11DeviceContext *context, ID3D11Texture2D *texture, DXGI_FORMAT format,
+    ID3D11ShaderResourceView *srv)
+{
+    printf("SampleRole=%s ResourceFormat=%u\n", role, format);
+    const bool srgb = format == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB;
+    const bool sampled = verify_sample(device, context, srv, srgb ? format_decoded : format_raw);
+    if (format != DXGI_FORMAT_B8G8R8A8_TYPELESS) return sampled;
+    ComPtr<ID3D11RenderTargetView> encoded_rtv;
+    ComPtr<ID3D11ShaderResourceView> decoded_srv;
+    if (!format_views(device, texture, DXGI_FORMAT_B8G8R8A8_UNORM_SRGB, encoded_rtv, decoded_srv))
+        return false;
+    return verify_sample(device, context, decoded_srv.Get(), format_decoded) && sampled;
+}
+
+static bool run_format(AdapterMode mode, DXGI_FORMAT format, bool reference)
+{
+    const bool typeless = format == DXGI_FORMAT_B8G8R8A8_TYPELESS;
+    const auto write_format = typeless ? DXGI_FORMAT_B8G8R8A8_UNORM : format;
+    printf("FormatProbe=%s ResourceFormat=%u\n",
+        reference ? "public-private-reference" : "legacy-share", format);
+
+    ComPtr<IDXGIAdapter> adapter;
+    if (!select_adapter(mode, adapter)) return false;
+    ComPtr<ID3D11Device> producer, consumer;
+    ComPtr<ID3D11DeviceContext> producer_context, consumer_context;
+    if (!create_device(adapter.Get(), "producer", producer, producer_context))
+        return false;
+    auto desc = shared_desc();
+    if (reference) desc.MiscFlags = 0;
+    desc.Format = format;
+    ComPtr<ID3D11Texture2D> source, opened;
+    CHECK(producer->CreateTexture2D(&desc, nullptr, &source));
+    if (!verify_format_desc("Creator", source.Get(), desc)) return false;
+    ComPtr<ID3D11RenderTargetView> rtv;
+    ComPtr<ID3D11ShaderResourceView> srv;
+    if (!format_views(producer.Get(), source.Get(), write_format, rtv, srv))
+        return false;
+    HANDLE shared = nullptr;
+    if (!reference) {
+        ComPtr<IDXGIResource> resource;
+        CHECK(source.As(&resource));
+        CHECK(resource->GetSharedHandle(&shared));
+        if (!shared) {
+            fprintf(stderr, "GetSharedHandle returned a null handle\n");
+            return false;
+        }
+    }
+    if (write_format == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB) {
+        const FLOAT rgba[] = {0.25f, 0.5f, 0.75f, format_raw.alpha / 255.f};
+        producer_context->ClearRenderTargetView(rtv.Get(), rgba);
+    } else {
+        clear(producer_context.Get(), rtv.Get(), format_raw);
+    }
+    const bool creator_raw = verify_pixels("CreatorRaw", producer.Get(), producer_context.Get(),
+        source.Get(), desc, format_raw);
+    const bool creator_sample = verify_format_samples("creator", producer.Get(), producer_context.Get(),
+        source.Get(), format, srv.Get());
+    if (reference) return creator_raw && creator_sample;
+
+    if (!create_device(adapter.Get(), "consumer", consumer, consumer_context))
+        return false;
+    if (producer.Get() == consumer.Get()) return false;
+    CHECK(consumer->OpenSharedResource(shared, IID_PPV_ARGS(&opened)));
+    if (!verify_format_desc("Opener", opened.Get(), desc)) return false;
+    const bool opener_raw = verify_pixels("OpenerRaw", consumer.Get(), consumer_context.Get(),
+        opened.Get(), desc, format_raw);
+    ComPtr<ID3D11RenderTargetView> opener_rtv;
+    ComPtr<ID3D11ShaderResourceView> opener_srv;
+    if (!format_views(consumer.Get(), opened.Get(), write_format, opener_rtv, opener_srv))
+        return false;
+    const bool opener_sample = verify_format_samples("opener", consumer.Get(), consumer_context.Get(),
+        opened.Get(), format, opener_srv.Get());
+    return creator_raw && creator_sample && opener_raw && opener_sample;
 }
 
 // Frame 0 and 1 initialize A and B. The same aliases stay open for 2 through 5.
@@ -814,8 +994,23 @@ int main(int argc, char **argv)
     else if (argc >= 2 && !strcmp(argv[1], "local"))
         mode = AdapterMode::local;
     else {
-        fprintf(stderr, "Usage: %s <hardware|warp|local> [event|cross-process|producer-exit|producer-exit-rundown|producer-exit-sequence]\n", argv[0]);
+        fprintf(stderr, "Usage: %s <hardware|warp|local> [event|format-share <unorm|srgb|typeless>|format-reference <unorm|srgb|typeless>|cross-process|producer-exit|producer-exit-rundown|producer-exit-sequence]\n", argv[0]);
         return 2;
+    }
+    if (argc == 4 && (!strcmp(argv[2], "format-share") || !strcmp(argv[2], "format-reference"))) {
+        DXGI_FORMAT format;
+        if (!strcmp(argv[3], "unorm")) format = DXGI_FORMAT_B8G8R8A8_UNORM;
+        else if (!strcmp(argv[3], "srgb")) format = DXGI_FORMAT_B8G8R8A8_UNORM_SRGB;
+        else if (!strcmp(argv[3], "typeless")) format = DXGI_FORMAT_B8G8R8A8_TYPELESS;
+        else return 2;
+        const bool reference = !strcmp(argv[2], "format-reference");
+        if (reference && mode == AdapterMode::hardware) return 2;
+        KernelHandle timer{CreateThread(nullptr, 0, watchdog, nullptr, 0, nullptr)};
+        if (!win_check("Start watchdog", timer.value != nullptr)) return 1;
+        printf("Backend=%s\n", argv[1]);
+        const bool ok = run_format(mode, format, reference);
+        printf("FormatResult=%s\n", ok ? "PASS" : "FAIL");
+        return ok ? 0 : 1;
     }
     const bool producer = argc == 3 && !strcmp(argv[2], "cross-process");
     const bool consumer = argc == 8 && !strcmp(argv[2], "consumer");
@@ -846,7 +1041,7 @@ int main(int argc, char **argv)
         return ok ? 0 : 1;
     }
     if (!producer && !consumer) {
-        fprintf(stderr, "Usage: %s <hardware|warp|local> [event|cross-process|producer-exit|producer-exit-rundown|producer-exit-sequence]\n", argv[0]);
+        fprintf(stderr, "Usage: %s <hardware|warp|local> [event|format-share <unorm|srgb|typeless>|format-reference <unorm|srgb|typeless>|cross-process|producer-exit|producer-exit-rundown|producer-exit-sequence]\n", argv[0]);
         return 2;
     }
     KernelHandle timer{CreateThread(nullptr, 0, watchdog, nullptr, 0, nullptr)};

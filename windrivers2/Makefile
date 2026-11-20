@@ -362,7 +362,7 @@ $(BUILD)/osvgpu-d3d11-fp16-test.exe: src/um/osvgpu_d3d11_fp16_test.cpp src/um/os
 $(BUILD)/osvgpu-d3d11-shared-test.exe: src/um/osvgpu_d3d11_shared_test.cpp src/um/osvgpu_test_adapter.hpp
 	mkdir -p $(BUILD)
 	$(WINCXX) -std=c++17 -Wall -Wextra -Werror -fno-exceptions -fno-rtti \
-	  -static -o $@ $< -ld3d11 -ldxgi
+	  -static -o $@ $< -ld3d11 -ldxgi -ld3dcompiler
 
 $(BUILD)/osvgpu-d3d11-srgb-test.exe: src/um/osvgpu_d3d11_srgb_test.cpp src/um/osvgpu_test_adapter.hpp
 	mkdir -p $(BUILD)

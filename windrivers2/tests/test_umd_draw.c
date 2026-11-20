@@ -1213,6 +1213,7 @@ static void test_open_color_resource(void)
 
 struct shared_lifetime {
     BYTE backing[4096];
+    osvgpu_umd_resource_desc exported;
     unsigned live, pins, unpins;
 };
 
@@ -1240,6 +1241,7 @@ static HRESULT APIENTRY allocate_shared_lifetime(HANDLE handle, D3DDDICB_ALLOCAT
     info->hAllocation = 41;
     args->hKMResource = 51;
     desc->gpu_virtual_address = 0x20000;
+    shared->exported = *desc;
     return S_OK;
 }
 
@@ -1283,47 +1285,104 @@ static HRESULT APIENTRY unlock_shared_lifetime(HANDLE handle, const D3DDDICB_UNL
     return S_OK;
 }
 
-static void test_shared_lifetime(BOOL producer_first, DXGI_FORMAT format)
+/* The shared fixture submits no GPU work. Reuse the context and paging
+ * setup used by the loaded DDI tests, with per-device allocation callbacks. */
+static HRESULT APIENTRY create_shared_context(HANDLE handle, D3DDDICB_CREATECONTEXT *args)
+{
+    assert(handle);
+    return create_msaa_context((HANDLE)2, args);
+}
+
+static HRESULT APIENTRY destroy_shared_context(HANDLE handle, const D3DDDICB_DESTROYCONTEXT *args)
+{
+    assert(handle);
+    return destroy_msaa_context((HANDLE)2, args);
+}
+
+static HRESULT APIENTRY create_shared_queue(HANDLE handle, D3DDDICB_CREATEPAGINGQUEUE *args)
+{
+    assert(handle);
+    return create_msaa_queue((HANDLE)2, args);
+}
+
+static HRESULT APIENTRY destroy_shared_queue(HANDLE handle, const D3DDDI_DESTROYPAGINGQUEUE *args)
+{
+    assert(handle);
+    return destroy_msaa_queue((HANDLE)2, args);
+}
+
+static HRESULT APIENTRY unexpected_shared_render(HANDLE handle, D3DDDICB_RENDER *args)
+{
+    (void)handle;
+    (void)args;
+    assert(!"Shared format fixture must not render");
+    return E_FAIL;
+}
+
+static void test_shared_lifetime(BOOL producer_first, DXGI_FORMAT format,
+    PFND3D10DDI_OPENADAPTER open_adapter, BOOL legacy)
 {
     struct shared_lifetime shared = {0};
     struct shared_binding bindings[2] = {{.shared = &shared}, {.shared = &shared, .slot = 1}};
     static const D3DDDI_DEVICECALLBACKS callbacks = {
         .pfnAllocateCb = allocate_shared_lifetime, .pfnDeallocateCb = deallocate_shared_lifetime,
         .pfnLockCb = lock_shared_lifetime, .pfnUnlockCb = unlock_shared_lifetime,
+        .pfnCreateContextCb = create_shared_context, .pfnDestroyContextCb = destroy_shared_context,
+        .pfnCreatePagingQueueCb = create_shared_queue, .pfnDestroyPagingQueueCb = destroy_shared_queue,
+        .pfnMakeResidentCb = resident_msaa, .pfnEvictCb = evict_msaa,
+        .pfnEscapeCb = unexpected_msaa_escape, .pfnRenderCb = unexpected_shared_render,
+        .pfnWaitForSynchronizationObjectFromCpuCb = unexpected_msaa_wait,
     };
-    osvgpu_umd_device devices[2] = {
-        {.magic = OSVGPU_UMD_DEVICE_HANDLE_MAGIC, .callbacks = &callbacks, .runtime_device.handle = &bindings[0]},
-        {.magic = OSVGPU_UMD_DEVICE_HANDLE_MAGIC, .callbacks = &callbacks, .runtime_device.handle = &bindings[1]},
-    };
+    osvgpu_umd_device devices[2];
     D3D10DDI_HDEVICE handles[2] = {{&devices[0]}, {&devices[1]}};
+    D3D10DDI_DEVICEFUNCS funcs[2];
+    D3D10DDI_ADAPTERFUNCS adapter_funcs;
+    const D3DDDI_ADAPTERCALLBACKS adapter_callbacks = {.pfnQueryAdapterInfoCb = query_msaa};
+    D3D10DDIARG_OPENADAPTER adapter = {
+        .hRTAdapter = {(HANDLE)1}, .Interface = D3D10_0_7_DDI_INTERFACE_VERSION,
+        .pAdapterCallbacks = &adapter_callbacks, .pAdapterFuncs = &adapter_funcs,
+    };
+    assert(open_adapter(&adapter) == S_OK);
+    assert(adapter_funcs.pfnCalcPrivateDeviceSize(adapter.hAdapter, NULL) == sizeof(devices[0]));
+    for (UINT i = 0; i < 2; ++i) {
+        D3D10DDIARG_CREATEDEVICE create_device = {
+            .hRTDevice = {&bindings[i]}, .Interface = adapter.Interface,
+            .hDrvDevice = handles[i], .pKTCallbacks = &callbacks, .pDeviceFuncs = &funcs[i],
+        };
+        assert(adapter_funcs.pfnCreateDevice(adapter.hAdapter, &create_device) == S_OK);
+    }
     osvgpu_umd_resource resources[2];
     D3D10DDI_HRESOURCE objects[2] = {{&resources[0]}, {&resources[1]}};
     D3D10DDI_HRTRESOURCE runtime[2] = {{&bindings[0]}, {&bindings[1]}};
-    UINT pixels[4] = {0xabab1234, 0xfedc5678, 0x06abcdef, 0x91827364};
+    UINT pixels[4] = {0x6089bce1, 0xad623719, 0x71ab5c3d, 0x91827364};
     const D3D10_DDIARG_SUBRESOURCE_UP initial = {.pSysMem = pixels, .SysMemPitch = 8};
     const D3D10DDI_MIPINFO mip = {.TexelWidth = 2, .PhysicalWidth = 2,
         .TexelHeight = 2, .PhysicalHeight = 2, .TexelDepth = 1, .PhysicalDepth = 1};
     const D3D10DDIARG_CREATERESOURCE create = {
         .pMipInfoList = &mip, .pInitialDataUP = &initial, .ResourceDimension = D3D10DDIRESOURCE_TEXTURE2D,
-        .Usage = D3D10_DDI_USAGE_DEFAULT, .BindFlags = D3D10_DDI_BIND_RENDER_TARGET |
-            (osvgpu_rgba8_is_srgb(format) ? D3D10_DDI_BIND_SHADER_RESOURCE : 0),
+        .Usage = D3D10_DDI_USAGE_DEFAULT, .BindFlags = D3D10_DDI_BIND_RENDER_TARGET | D3D10_DDI_BIND_SHADER_RESOURCE,
         .MiscFlags = D3D10_DDI_RESOURCE_MISC_SHARED, .Format = format,
         .SampleDesc.Count = 1, .MipLevels = 1, .ArraySize = 1,
     };
-    osvgpu_create_resource(handles[0], &create, objects[0], runtime[0]);
+    assert(funcs[0].pfnCalcPrivateResourceSize(handles[0], &create) == sizeof(resources[0]));
+    funcs[0].pfnCreateResource(handles[0], &create, objects[0], runtime[0]);
     assert(resources[0].pixels && resources[0].allocated && shared.pins == 1);
-    const UINT version = osvgpu_rgba8_is_srgb(format) ?
+    const DXGI_FORMAT storage = DXGI_FORMAT_B8G8R8A8_UNORM;
+    assert(resources[0].desc.format == storage && resources[0].format == format);
+    const UINT version = format != storage ?
         OSVGPU_UMD_RESOURCE_SHARED_FORMAT_VERSION : OSVGPU_UMD_RESOURCE_VERSION;
     assert(resources[0].desc.version == version);
-    assert(resources[0].desc.shared_format == (osvgpu_rgba8_is_srgb(format) ? format : 0));
+    assert(resources[0].desc.shared_format == (format != storage ? format : 0));
     void *creator_va = resources[0].pixels;
-    osvgpu_umd_resource_desc desc = resources[0].desc;
+    assert(!memcmp(&shared.exported, &resources[0].desc, sizeof(shared.exported)));
+    osvgpu_umd_resource_desc desc = shared.exported;
     D3DDDI_OPENALLOCATIONINFO info = {.hAllocation = 42, .pPrivateDriverData = &desc,
         .PrivateDriverDataSize = sizeof(desc)};
     const D3D10DDIARG_OPENRESOURCE open = {.NumAllocations = 1, .pOpenAllocationInfo = &info,
         .hKMResource = {52}};
+    assert(funcs[1].pfnCalcPrivateOpenedResourceSize(handles[1], &open) == sizeof(resources[1]));
     for (unsigned invalid = 0; invalid < 5; ++invalid) {
-        desc = resources[0].desc;
+        desc = shared.exported;
         if (invalid == 0) desc.version = OSVGPU_UMD_RESOURCE_SHARED_FORMAT_VERSION + 1;
         else if (invalid == 1) desc.pitch = 1;
         else if (invalid == 2) desc.shared_format = DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
@@ -1332,39 +1391,54 @@ static void test_shared_lifetime(BOOL producer_first, DXGI_FORMAT format)
             OSVGPU_UMD_RESOURCE_SHARED_FORMAT_VERSION : OSVGPU_UMD_RESOURCE_VERSION;
         memset(&resources[1], 0xa5, sizeof(resources[1]));
         shared.live |= 2; /* Runtime tentatively opens the consumer alias. */
-        osvgpu_open_resource(handles[1], &open, objects[1], runtime[1]);
+        funcs[1].pfnOpenResource(handles[1], &open, objects[1], runtime[1]);
         assert(devices[1].last_error == D3DDDIERR_DEVICEREMOVED);
         assert(!resources[1].magic && !resources[1].allocated && !resources[1].pixels);
-        osvgpu_destroy_resource(handles[1], objects[1]);
+        funcs[1].pfnDestroyResource(handles[1], objects[1]);
         assert(shared.live == 3 && shared.pins == 1 && !shared.unpins);
         shared.live &= ~2u; /* Runtime unwinds the rejected open. */
         assert(!bindings[0].deallocations && !bindings[1].deallocations);
     }
     devices[1].last_error = S_OK;
-    desc = resources[0].desc;
+    desc = shared.exported;
+    if (legacy) {
+        desc.version = OSVGPU_UMD_RESOURCE_VERSION;
+        desc.shared_format = 0;
+    }
     shared.live |= 2;
-    osvgpu_open_resource(handles[1], &open, objects[1], runtime[1]);
+    funcs[1].pfnOpenResource(handles[1], &open, objects[1], runtime[1]);
     assert(resources[1].allocated && resources[1].allocation == 42);
-    assert(resources[1].format == format);
+    assert(devices[1].last_error == S_OK);
+    assert(resources[1].format == (legacy ? storage : format));
+    assert(resources[1].desc.version == desc.version && resources[1].desc.format == storage &&
+        resources[1].desc.shared_format == desc.shared_format);
+    assert(resources[1].desc.width == desc.width && resources[1].desc.height == desc.height &&
+        resources[1].desc.pitch == desc.pitch && resources[1].desc.allocation_bytes == desc.allocation_bytes &&
+        resources[1].desc.gpu_virtual_address == desc.gpu_virtual_address);
     assert(!resources[1].pixels && !resources[1].desc.user_address);
-    if (osvgpu_rgba8_is_srgb(format)) {
-        UINT support = 0;
-        osvgpu_check_format_support(handles[0], format, &support);
-        const UINT required = D3D10_DDI_FORMAT_SUPPORT_SHADER_SAMPLE |
-            D3D10_DDI_FORMAT_SUPPORT_RENDERTARGET | D3D10_DDI_FORMAT_SUPPORT_BLENDABLE;
-        assert((support & required) == required);
-        for (UINT i = 0; i < 2; ++i) {
+    UINT support = 0;
+    funcs[0].pfnCheckFormatSupport(handles[0], format == DXGI_FORMAT_B8G8R8A8_TYPELESS ? storage : format, &support);
+    const UINT required = D3D10_DDI_FORMAT_SUPPORT_SHADER_SAMPLE |
+        D3D10_DDI_FORMAT_SUPPORT_RENDERTARGET | D3D10_DDI_FORMAT_SUPPORT_BLENDABLE;
+    assert((support & required) == required);
+    for (UINT i = 0; i < 2; ++i) {
+        const BOOL typeless = resources[i].format == DXGI_FORMAT_B8G8R8A8_TYPELESS;
+        const DXGI_FORMAT view_formats[] = {
+            typeless ? storage : resources[i].format, DXGI_FORMAT_B8G8R8A8_UNORM_SRGB,
+        };
+        for (UINT view = 0; view < (typeless ? 2u : 1u); ++view) {
+            const DXGI_FORMAT requested = view_formats[view];
             const D3D10DDIARG_CREATESHADERRESOURCEVIEW args = {
-                .hDrvResource = objects[i], .Format = format,
+                .hDrvResource = objects[i], .Format = requested,
                 .ResourceDimension = D3D10DDIRESOURCE_TEXTURE2D,
                 .Tex2D = {.MipLevels = 1, .ArraySize = 1},
             };
             osvgpu_umd_srv srv = {0};
-            assert(osvgpu_calc_srv(handles[i], &args) == sizeof(srv));
+            assert(funcs[i].pfnCalcPrivateShaderResourceViewSize(handles[i], &args) == sizeof(srv));
             const D3D10DDI_HSHADERRESOURCEVIEW srv_handle = {&srv};
-            osvgpu_create_srv(handles[i], &args, srv_handle, (D3D10DDI_HRTSHADERRESOURCEVIEW){0});
-            assert(srv.resource == &resources[i] && srv.format == format);
-            osvgpu_set_resources(handles[i], 0, 1, &srv_handle);
+            funcs[i].pfnCreateShaderResourceView(handles[i], &args, srv_handle, (D3D10DDI_HRTSHADERRESOURCEVIEW){0});
+            assert(srv.resource == &resources[i] && srv.format == requested);
+            funcs[i].pfnPsSetShaderResources(handles[i], 0, 1, &srv_handle);
 
             osvgpu_umd_shader shader = {0};
             shader.program.srv_mask[0] = 1;
@@ -1373,10 +1447,13 @@ static void test_shared_lifetime(BOOL producer_first, DXGI_FORMAT format)
             osvgpu_umd_resource *references[OSVGPU_DRAW_MAX_ALLOCATIONS];
             UINT count = 0;
             BOOL active = FALSE;
+            /* Inspect the CPU packet and TIC helpers using the bound UMD view. */
             assert(osvgpu_draw_textures(&devices[i], &textures, references, &count,
                 &resources[1 - i], 0, &active) == S_OK);
             assert(active && count == 1 && references[0] == &resources[i]);
-            assert(textures.allocations[1][0] == 0 && textures.views[1][0].format == format);
+            const BOOL srgb = osvgpu_rgba8_is_srgb(requested);
+            assert(textures.allocations[1][0] == 0 &&
+                textures.views[1][0].format == (srgb ? requested : 0));
             const struct osvgpu_draw_allocation backing = {
                 .gpu_va = resources[i].desc.gpu_virtual_address,
                 .bytes = resources[i].desc.allocation_bytes, .flags = resources[i].desc.flags,
@@ -1385,31 +1462,31 @@ static void test_shared_lifetime(BOOL producer_first, DXGI_FORMAT format)
             };
             uint32_t tic[8];
             assert(!osvgpu_resource_view_header(&backing, &textures.views[1][0], tic));
-            assert(tic[4] & (1u << 22));
-            osvgpu_destroy_srv(handles[i], srv_handle);
+            assert(!!(tic[4] & (1u << 22)) == srgb);
+            funcs[i].pfnDestroyShaderResourceView(handles[i], srv_handle);
             devices[i].shaders[0] = NULL;
             const D3D10DDIARG_CREATERENDERTARGETVIEW target = {
-                .hDrvResource = objects[i], .Format = format,
+                .hDrvResource = objects[i], .Format = requested,
                 .ResourceDimension = D3D10DDIRESOURCE_TEXTURE2D,
                 .Tex2D = {.ArraySize = 1},
             };
             osvgpu_umd_rtv rtv = {0};
             const D3D10DDI_HRENDERTARGETVIEW rtv_handle = {&rtv};
-            assert(osvgpu_calc_private_rtv_size(handles[i], &target) == sizeof(rtv));
-            osvgpu_create_rtv(handles[i], &target, rtv_handle, (D3D10DDI_HRTRENDERTARGETVIEW){0});
-            assert(rtv.resource == &resources[i] && rtv.format == format);
-            osvgpu_destroy_rtv(handles[i], rtv_handle);
-            printf("Shared BGRA8 sRGB %s: SRV, RTV, sample packet and TIC pass\n",
-                i ? "opener" : "creator");
+            assert(funcs[i].pfnCalcPrivateRenderTargetViewSize(handles[i], &target) == sizeof(rtv));
+            funcs[i].pfnCreateRenderTargetView(handles[i], &target, rtv_handle, (D3D10DDI_HRTRENDERTARGETVIEW){0});
+            assert(rtv.resource == &resources[i] && rtv.format == requested);
+            funcs[i].pfnDestroyRenderTargetView(handles[i], rtv_handle);
+            printf("Shared format=%u %s descriptor=v%u view=%u: SRV, RTV, sample packet and TIC pass\n",
+                format, i ? "opener" : "creator", resources[i].desc.version, requested);
         }
     }
     osvgpu_umd_rtv views[2] = {{.resource = &resources[0]}, {.resource = &resources[1]}};
     for (unsigned i = 0; i < 2; ++i) devices[i].render_targets[0] = devices[i].rtv_list = &views[i];
 
     const unsigned first = producer_first ? 0 : 1, survivor = 1 - first;
-    osvgpu_destroy_resource(handles[survivor], objects[first]);
+    funcs[survivor].pfnDestroyResource(handles[survivor], objects[first]);
     assert(shared.live == 3 && !bindings[first].deallocations);
-    osvgpu_destroy_resource(handles[first], objects[first]);
+    funcs[first].pfnDestroyResource(handles[first], objects[first]);
     assert(!resources[first].magic && !views[first].resource && !devices[first].render_targets[0]);
     assert(views[survivor].resource == &resources[survivor] && devices[survivor].render_targets[0] == &views[survivor]);
     assert(shared.live == (1u << survivor) && shared.pins == 1 && !shared.unpins);
@@ -1420,16 +1497,19 @@ static void test_shared_lifetime(BOOL producer_first, DXGI_FORMAT format)
     destination.allocation = 60;
     destination.usage = D3D10_DDI_USAGE_STAGING;
     destination.pixels = NULL;
-    assert(osvgpu_copy_region_now(&devices[survivor], &destination, 0, 0, 0, 0,
-        &resources[survivor], 0, NULL) == S_OK);
+    funcs[survivor].pfnResourceCopyRegion(handles[survivor], (D3D10DDI_HRESOURCE){&destination},
+        0, 0, 0, 0, objects[survivor], 0, NULL);
+    assert(devices[survivor].last_error == S_OK);
     assert(bindings[survivor].locks == 2 && bindings[survivor].unlocks == 2);
     assert(!memcmp(bindings[survivor].readback, pixels, 8));
     assert(!memcmp(bindings[survivor].readback + destination.desc.pitch, pixels + 2, 8));
-    osvgpu_destroy_resource(handles[survivor], objects[survivor]);
+    funcs[survivor].pfnDestroyResource(handles[survivor], objects[survivor]);
     assert(!views[survivor].resource && !devices[survivor].render_targets[0]);
     assert(!shared.live && shared.pins == 1 && shared.unpins == 1);
     assert(bindings[0].deallocations == 1 && bindings[1].deallocations == 1);
     assert(VirtualQuery(creator_va, &memory, sizeof(memory)) && memory.State == MEM_FREE);
+    for (UINT i = 0; i < 2; ++i) funcs[i].pfnDestroyDevice(handles[i]);
+    assert(adapter_funcs.pfnCloseAdapter(adapter.hAdapter) == S_OK);
     printf("UMD shared lifetime %s first: failed imports, device cleanup and surviving pixel copy pass\n",
         producer_first ? "producer" : "consumer");
 }
@@ -2372,7 +2452,8 @@ int main(int argc, char **argv)
 {
     if (argc == 2 && !strcmp(argv[1], "--shared-format-parity")) {
         setvbuf(stdout, NULL, _IONBF, 0);
-        test_shared_lifetime(TRUE, DXGI_FORMAT_B8G8R8A8_UNORM_SRGB);
+        puts("SharedHandoff=simulated-runtime CallbackSource=linked-umd");
+        test_shared_lifetime(TRUE, DXGI_FORMAT_B8G8R8A8_UNORM_SRGB, OpenAdapter10, FALSE);
         return 0;
     }
 #if OSVGPU_INTERNAL_GEOMETRY_DRAW
@@ -2390,7 +2471,8 @@ int main(int argc, char **argv)
     const BOOL compiled_10_0 = argc == 3 && !strcmp(argv[1], "--rgba8-4x-compiled-10.0");
     const BOOL release_10_1 = argc == 3 && !strcmp(argv[1], "--rgba8-4x-release-10.1");
     const BOOL production_10_0 = argc == 3 && !strcmp(argv[1], "--rgba8-production-10.0");
-    if (argc == 3 && (flip_table || off_10_1 || compiled_10_0 || release_10_1 || production_10_0 || subresources || staging_busy_10_1 || !strcmp(argv[1], "--rgba8-4x-on") ||
+    const BOOL shared_format = argc == 3 && !strcmp(argv[1], "--shared-format-parity");
+    if (argc == 3 && (shared_format || flip_table || off_10_1 || compiled_10_0 || release_10_1 || production_10_0 || subresources || staging_busy_10_1 || !strcmp(argv[1], "--rgba8-4x-on") ||
             !strcmp(argv[1], "--rgba8-4x-off") ||
             !strcmp(argv[1], "--rgba8-4x-release") ||
             !strcmp(argv[1], "--rgba8-production") ||
@@ -2417,7 +2499,13 @@ int main(int argc, char **argv)
         PFND3D10DDI_OPENADAPTER open_adapter;
         assert(address && sizeof(address) == sizeof(open_adapter));
         memcpy(&open_adapter, &address, sizeof(open_adapter));
-        if (flip_table)
+        if (shared_format) {
+            puts("SharedHandoff=simulated-runtime CallbackSource=loaded-umd");
+            test_shared_lifetime(TRUE, DXGI_FORMAT_B8G8R8A8_UNORM, open_adapter, FALSE);
+            test_shared_lifetime(TRUE, DXGI_FORMAT_B8G8R8A8_UNORM_SRGB, open_adapter, FALSE);
+            test_shared_lifetime(TRUE, DXGI_FORMAT_B8G8R8A8_TYPELESS, open_adapter, FALSE);
+            test_shared_lifetime(TRUE, DXGI_FORMAT_B8G8R8A8_UNORM_SRGB, open_adapter, TRUE);
+        } else if (flip_table)
             test_dxgi_flip_table(open_adapter);
         else
             test_internal_rgba8_4x(open_adapter, enabled, staging_busy_10_1, subresources, use_10_1);
@@ -2425,7 +2513,7 @@ int main(int argc, char **argv)
         return 0;
     }
     if (argc != 1) {
-        fprintf(stderr, "Usage: %s [--dxgi-flip-table|--rgba8-4x-on|--rgba8-4x-off|--rgba8-4x-off-10.1|--rgba8-4x-release|--rgba8-4x-release-10.1|--rgba8-4x-compiled|--rgba8-4x-compiled-10.0|--rgba8-production|--rgba8-production-10.0|--staging-busy-10.1|--staging-subresources-10.0|--staging-subresources-10.1 <absolute-umd-path>]\n       %s --geometry <VS.dxbc> <GS.dxbc> <PS.dxbc> [unsupported-GS.dxbc]\n", argv[0], argv[0]);
+        fprintf(stderr, "Usage: %s [--shared-format-parity|--dxgi-flip-table|--rgba8-4x-on|--rgba8-4x-off|--rgba8-4x-off-10.1|--rgba8-4x-release|--rgba8-4x-release-10.1|--rgba8-4x-compiled|--rgba8-4x-compiled-10.0|--rgba8-production|--rgba8-production-10.0|--staging-busy-10.1|--staging-subresources-10.0|--staging-subresources-10.1 <absolute-umd-path>]\n       %s --geometry <VS.dxbc> <GS.dxbc> <PS.dxbc> [unsupported-GS.dxbc]\n", argv[0], argv[0]);
         return 2;
     }
 #if OSVGPU_EXPERIMENTAL_D3D10_1
@@ -2437,9 +2525,9 @@ int main(int argc, char **argv)
     assert(osvgpu_viewport_pixel_edge(80.0,64)==64);
     test_tutorial07_draw();
     test_open_color_resource();
-    test_shared_lifetime(TRUE, DXGI_FORMAT_B8G8R8A8_UNORM);
-    test_shared_lifetime(TRUE, DXGI_FORMAT_B8G8R8A8_UNORM_SRGB);
-    test_shared_lifetime(FALSE, DXGI_FORMAT_B8G8R8A8_UNORM);
+    test_shared_lifetime(TRUE, DXGI_FORMAT_B8G8R8A8_UNORM, OpenAdapter10, FALSE);
+    test_shared_lifetime(TRUE, DXGI_FORMAT_B8G8R8A8_UNORM_SRGB, OpenAdapter10, FALSE);
+    test_shared_lifetime(FALSE, DXGI_FORMAT_B8G8R8A8_UNORM, OpenAdapter10, FALSE);
     test_dxgi_blt_shared();
     test_present_pitch();
     test_shared_view_layout();
