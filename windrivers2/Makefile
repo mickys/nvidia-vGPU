@@ -389,6 +389,15 @@ $(BUILD)/osvgpu-umd-probe.exe: src/um/osvgpu_umd_probe.c include/osvgpu/umd_prot
 	mkdir -p $(BUILD)
 	$(WINCC) -std=c11 -Wall -Wextra -Werror -Iinclude -municode -o $@ $<
 
+# Standalone public-geometry replay. Inputs are supplied from the G03 archives.
+$(BUILD)/test_umd_shader_ownership.exe: tests/test_umd_shader_ownership.c $(wildcard src/um/osvgpu_umd_*.inc) src/um/osvgpu_umd_stub.c src/shader.c src/draw.c src/wire.c
+	mkdir -p $(BUILD)
+	$(WINCC) -std=c11 -Wall -Wextra -Werror -Iinclude \
+	  -DD3D_UMD_INTERFACE_VERSION=$(OSVGPU_D3D_UMD_INTERFACE_VERSION) \
+	  -idirafter "$(WDK_UM)" -idirafter "$(SDK_UM)" \
+	  -idirafter "$(WDK_SHARED)" -idirafter "$(SDK_SHARED)" \
+	  -o $@ $< src/shader.c src/draw.c src/wire.c -ladvapi32
+
 # CPU-only executable exercising actual UMD callbacks with a mocked RenderCb.
 $(BUILD)/test_umd_draw.exe: tests/test_umd_draw.c tests/test_umd_geometry.inc tests/test_umd_msaa.inc src/um/osvgpu_rgba8_4x_shader.h tests/test_umd_copy.inc tests/test_umd_mip.inc tests/test_umd_blend.inc tests/test_umd_hazard.inc include/osvgpu/texture.h src/draw.c src/wire.c $(BUILD)/osvgpu-wddm-umd.dll
 	$(WINCC) -std=c11 -Wall -Wextra -Werror -Iinclude \
