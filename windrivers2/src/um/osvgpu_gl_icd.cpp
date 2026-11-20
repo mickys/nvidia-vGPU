@@ -217,7 +217,7 @@ bool owns_monitor(IDXGIAdapter1 *adapter, HMONITOR monitor)
     return false;
 }
 
-enum class ListOp { begin, end, vertex, raster_position, bitmap, translate, normal, color, material, shade, call, enable, disable, blend_func,
+enum class ListOp { begin, end, vertex, rectangle, raster_position, bitmap, translate, normal, color, material, shade, call, enable, disable, blend_func,
                     tex_coord, bind_texture, tex_env, texture_upload, array_draw, fog, hint,
                     fog_coord, push_attrib, pop_attrib, color_material, light_model, clip_plane, tex_gen_mode };
 
@@ -2692,7 +2692,9 @@ void emit_vertex(GLfloat x, GLfloat y, GLfloat z, GLfloat w)
     }
 }
 
-bool submit_vertex_batch(bool bitmap = false);
+enum class DrawKind { primitive, bitmap, rectangle };
+
+bool submit_vertex_batch(DrawKind kind = DrawKind::primitive);
 
 bool continue_primitive()
 {
@@ -2825,8 +2827,9 @@ Vertex intersect_plane(const Vertex &a, const Vertex &b, GLdouble da, GLdouble d
     return result;
 }
 
-bool submit_vertex_batch(bool bitmap)
+bool submit_vertex_batch(DrawKind kind)
 {
+    const bool bitmap = kind == DrawKind::bitmap;
     const UINT vertices = current->vertex_count;
     const GLenum primitive = bitmap ? GL_POINTS : current->primitive == GL_LINE_LOOP ?
         GL_LINE_STRIP : current->primitive;
@@ -2868,8 +2871,12 @@ bool submit_vertex_batch(bool bitmap)
     if (!width || !height || x + width <= 0 || y + height <= 0 ||
         x >= current->width || y >= current->height)
         return true;
+    // GL window Y increases upward. D3D's top-edge tie includes the
+    // opposite horizontal edge, so bias rectangles by one raster subpixel.
+    constexpr FLOAT rectangle_y_bias = 1.0f / (1u << D3D10_SUBPIXEL_FRACTIONAL_BIT_COUNT);
+    const FLOAT draw_y = static_cast<FLOAT>(y) + (kind == DrawKind::rectangle ? rectangle_y_bias : 0);
     const D3D11_VIEWPORT draw_viewport = {
-        static_cast<FLOAT>(x), static_cast<FLOAT>(y),
+        static_cast<FLOAT>(x), draw_y,
         static_cast<FLOAT>(width), static_cast<FLOAT>(height), 0, 1
     };
     if (!current->tried_draw) {
@@ -3119,13 +3126,13 @@ void draw_bitmap(GLsizei width, GLsizei height, const GLfloat *placement, Bitmap
             vertex.position[0] = (2.0f * px + 1) / current->width - 1;
             current->vertices[current->vertex_count++] = vertex;
             if (current->vertex_count == max_vertices) {
-                if (!submit_vertex_batch(true))
+                if (!submit_vertex_batch(DrawKind::bitmap))
                     return;
                 current->vertex_count = 0;
             }
         }
     }
-    submit_vertex_batch(true);
+    submit_vertex_batch(DrawKind::bitmap);
 }
 
 void APIENTRY bitmap(GLsizei width, GLsizei height, GLfloat xorig, GLfloat yorig,
@@ -3170,7 +3177,7 @@ void APIENTRY bitmap(GLsizei width, GLsizei height, GLfloat xorig, GLfloat yorig
         draw_bitmap(width, height, placement, view);
 }
 
-void end_draw()
+void end_draw(DrawKind kind = DrawKind::primitive)
 {
     current->drawing = false;
     if (current->draw_failed)
@@ -3182,7 +3189,7 @@ void end_draw()
         if (current->clip_plane_enabled)
             current->clip_distances[last] = current->loop_start_distance;
     }
-    submit_vertex_batch();
+    submit_vertex_batch(kind);
 }
 
 void APIENTRY end()
@@ -3196,6 +3203,25 @@ void APIENTRY end()
     if (record_list_command({ListOp::end}))
         return;
     end_draw();
+}
+
+void rectangle(GLfloat x1, GLfloat y1, GLfloat x2, GLfloat y2)
+{
+    if (!outside_primitive() || record_list_command({ListOp::rectangle, 0, 0, {x1, y1, x2, y2}}))
+        return;
+
+    begin_draw(GL_QUADS);
+    emit_vertex(x1, y1, 0.0f, 1.0f);
+    emit_vertex(x2, y1, 0.0f, 1.0f);
+    emit_vertex(x2, y2, 0.0f, 1.0f);
+    emit_vertex(x1, y2, 0.0f, 1.0f);
+    end_draw(DrawKind::rectangle);
+}
+
+void APIENTRY rect_i(GLint x1, GLint y1, GLint x2, GLint y2)
+{
+    rectangle(static_cast<GLfloat>(x1), static_cast<GLfloat>(y1),
+              static_cast<GLfloat>(x2), static_cast<GLfloat>(y2));
 }
 
 void APIENTRY clear_color(GLclampf r, GLclampf g, GLclampf b, GLclampf a)
@@ -3796,6 +3822,7 @@ void replay_list(GLuint name)
         case ListOp::begin: begin(command.first); break;
         case ListOp::end: end(); break;
         case ListOp::vertex: vertex4f(v[0], v[1], v[2], v[3]); break;
+        case ListOp::rectangle: rectangle(v[0], v[1], v[2], v[3]); break;
         case ListOp::raster_position:
             raster_pos2i(static_cast<GLint>(command.plane[0]), static_cast<GLint>(command.plane[1]));
             break;
@@ -4193,6 +4220,7 @@ const osvgpu_gl_dispatch &dispatch()
         for (PROC &slot : entries.slots)
             slot = reinterpret_cast<PROC>(unsupported);
         entries.slots[OSVGPU_GL_BITMAP] = reinterpret_cast<PROC>(bitmap);
+        entries.slots[OSVGPU_GL_RECTI] = reinterpret_cast<PROC>(rect_i);
         entries.slots[OSVGPU_GL_RASTER_POS2I] = reinterpret_cast<PROC>(raster_pos2i);
         entries.slots[OSVGPU_GL_TEX_COORD2F] = reinterpret_cast<PROC>(tex_coord2f);
         entries.slots[OSVGPU_GL_TEX_COORD2FV] = reinterpret_cast<PROC>(tex_coord2fv);
