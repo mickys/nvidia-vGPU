@@ -414,7 +414,7 @@ $(BUILD)/test_umd_shader_ownership.exe $(BUILD)/test_umd_shader_ownership_geomet
 	  $(SHADER_GEOMETRY_FLAGS) -o $@ $< src/shader.c src/draw.c src/wire.c -ladvapi32
 
 # CPU-only executable exercising actual UMD callbacks with a mocked RenderCb.
-$(BUILD)/test_umd_draw.exe: tests/test_umd_draw.c tests/test_umd_geometry.inc tests/test_umd_msaa.inc src/um/osvgpu_rgba8_4x_shader.h tests/test_umd_copy.inc tests/test_umd_mip.inc tests/test_umd_blend.inc tests/test_umd_hazard.inc include/osvgpu/texture.h src/draw.c src/wire.c $(BUILD)/osvgpu-wddm-umd.dll
+$(BUILD)/test_umd_draw.exe: tests/test_umd_draw.c tests/test_umd_geometry.inc tests/test_umd_msaa.inc src/um/osvgpu_rgba8_4x_shader.h tests/test_umd_copy.inc tests/test_umd_staging_subresources.inc tests/test_umd_mip.inc tests/test_umd_blend.inc tests/test_umd_hazard.inc include/osvgpu/texture.h src/draw.c src/wire.c $(BUILD)/osvgpu-wddm-umd.dll
 	$(WINCC) -std=c11 -Wall -Wextra -Werror -Iinclude \
 	  -DD3D_UMD_INTERFACE_VERSION=$(OSVGPU_D3D_UMD_INTERFACE_VERSION) \
 	  -DOSVGPU_ENABLE_D3D10_CLEAR=1 -DOSVGPU_INTERNAL_RGBA8_4X=1 -DOSVGPU_DDI_TRACE=0 \

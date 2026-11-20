@@ -1635,7 +1635,10 @@ int main(int argc, char **argv)
     }
 #endif
     const BOOL staging_busy_10_1 = argc == 3 && !strcmp(argv[1], "--staging-busy-10.1");
-    if (argc == 3 && (staging_busy_10_1 || !strcmp(argv[1], "--rgba8-4x-on") ||
+    const BOOL subresources_10_1 = argc == 3 && !strcmp(argv[1], "--staging-subresources-10.1");
+    const BOOL subresources = subresources_10_1 ||
+        (argc == 3 && !strcmp(argv[1], "--staging-subresources-10.0"));
+    if (argc == 3 && (subresources || staging_busy_10_1 || !strcmp(argv[1], "--rgba8-4x-on") ||
             !strcmp(argv[1], "--rgba8-4x-off") ||
             !strcmp(argv[1], "--rgba8-4x-release") ||
             !strcmp(argv[1], "--rgba8-production") ||
@@ -1655,17 +1658,17 @@ int main(int argc, char **argv)
         assert(length && length < sizeof(loaded));
         printf("LoadedUmdPath=%s\n", loaded);
         FARPROC address = GetProcAddress(umd,
-            (staging_busy_10_1 || msaa_compiled || msaa_release) ? "OpenAdapter10_2" : "OpenAdapter10");
+            (staging_busy_10_1 || subresources_10_1 || msaa_compiled || msaa_release) ? "OpenAdapter10_2" : "OpenAdapter10");
         PFND3D10DDI_OPENADAPTER open_adapter;
         assert(address && sizeof(address) == sizeof(open_adapter));
         memcpy(&open_adapter, &address, sizeof(open_adapter));
         test_internal_rgba8_4x(open_adapter, msaa_compiled || !strcmp(argv[1], "--rgba8-4x-on"),
-            staging_busy_10_1);
+            staging_busy_10_1, subresources, subresources_10_1);
         assert(FreeLibrary(umd));
         return 0;
     }
     if (argc != 1) {
-        fprintf(stderr, "Usage: %s [--rgba8-4x-on|--rgba8-4x-off|--rgba8-4x-release|--rgba8-4x-compiled|--rgba8-production|--staging-busy-10.1 <absolute-umd-path>]\n       %s --geometry <VS.dxbc> <GS.dxbc> <PS.dxbc> [unsupported-GS.dxbc]\n", argv[0], argv[0]);
+        fprintf(stderr, "Usage: %s [--rgba8-4x-on|--rgba8-4x-off|--rgba8-4x-release|--rgba8-4x-compiled|--rgba8-production|--staging-busy-10.1|--staging-subresources-10.0|--staging-subresources-10.1 <absolute-umd-path>]\n       %s --geometry <VS.dxbc> <GS.dxbc> <PS.dxbc> [unsupported-GS.dxbc]\n", argv[0], argv[0]);
         return 2;
     }
 #if OSVGPU_EXPERIMENTAL_D3D10_1
@@ -1684,7 +1687,7 @@ int main(int argc, char **argv)
     test_mip_resource_creation();
     test_tiled_color_creation();
     test_rgba8_sample_contract();
-    test_internal_rgba8_4x(OpenAdapter10, OSVGPU_INTERNAL_RGBA8_4X, FALSE);
+    test_internal_rgba8_4x(OpenAdapter10, OSVGPU_INTERNAL_RGBA8_4X, FALSE, FALSE, FALSE);
     test_depth_resource_admission();
     test_mip_copies();
     test_umd_blend();

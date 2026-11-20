@@ -656,19 +656,28 @@ static void check_msaa_attachments(D3D10DDI_DEVICEFUNCS *funcs,
     puts("RGBA8 4x attachment matrix: allocation, atomic bind rejection and resolve admission PASS");
 }
 
+#include "test_umd_staging_subresources.inc"
+
 static void test_internal_rgba8_4x(PFND3D10DDI_OPENADAPTER open_adapter, BOOL enabled,
-    BOOL staging_busy_only)
+    BOOL staging_busy_only, BOOL subresources, BOOL subresources_10_1)
 {
     D3DDDI_DEVICECALLBACKS callbacks = {
         .pfnAllocateCb = allocate_msaa, .pfnDeallocateCb = deallocate_msaa,
         .pfnRenderCb = render_msaa, .pfnLockCb = lock_msaa, .pfnUnlockCb = unlock_msaa,
     };
+    if (subresources) {
+        callbacks.pfnAllocateCb = allocate_staging_mip;
+        callbacks.pfnDeallocateCb = deallocate_staging_mip;
+        callbacks.pfnRenderCb = render_staging_mip;
+        callbacks.pfnLockCb = lock_staging_mip;
+        callbacks.pfnUnlockCb = unlock_staging_mip;
+    }
     callbacks.pfnCreateContextCb = create_msaa_context;
     callbacks.pfnDestroyContextCb = destroy_msaa_context;
     callbacks.pfnCreatePagingQueueCb = create_msaa_queue;
     callbacks.pfnDestroyPagingQueueCb = destroy_msaa_queue;
-    callbacks.pfnMakeResidentCb = resident_msaa;
-    callbacks.pfnEvictCb = evict_msaa;
+    callbacks.pfnMakeResidentCb = subresources ? resident_staging_mip : resident_msaa;
+    callbacks.pfnEvictCb = subresources ? evict_staging_mip : evict_msaa;
     callbacks.pfnEscapeCb = unexpected_msaa_escape;
     callbacks.pfnWaitForSynchronizationObjectFromCpuCb = unexpected_msaa_wait;
     const D3DDDI_ADAPTERCALLBACKS adapter_callbacks = {.pfnQueryAdapterInfoCb = query_msaa};
@@ -678,7 +687,7 @@ static void test_internal_rgba8_4x(PFND3D10DDI_OPENADAPTER open_adapter, BOOL en
         .hRTAdapter = {(HANDLE)1}, .Interface = D3D10_0_7_DDI_INTERFACE_VERSION,
         .pAdapterCallbacks = &adapter_callbacks, .pAdapterFuncs = &adapter_funcs,
     };
-    const BOOL use_10_1 = msaa_compiled || msaa_release || staging_busy_only;
+    const BOOL use_10_1 = msaa_compiled || msaa_release || staging_busy_only || subresources_10_1;
     if (use_10_1) {
         open.Interface = D3D10_1_7_DDI_INTERFACE_VERSION;
         open.pAdapterFuncs_2 = &adapter_funcs_2;
@@ -705,6 +714,12 @@ static void test_internal_rgba8_4x(PFND3D10DDI_OPENADAPTER open_adapter, BOOL en
         .hRTDevice = {(HANDLE)2}, .Interface = open.Interface, .hDrvDevice = handle,
         .pKTCallbacks = &callbacks, .pDeviceFuncs = &funcs,
     };
+    struct staging_busy_runtime core_runtime = {0};
+    const D3D10DDI_CORELAYER_DEVICECALLBACKS core = {.pfnSetErrorCb = staging_busy_error};
+    if (subresources) {
+        create.hRTCoreLayer.handle = &core_runtime;
+        create.pUMCallbacks = &core;
+    }
     if (use_10_1) create.p10_1DeviceFuncs = &funcs_10_1;
     const SIZE_T device_size = adapter_funcs.pfnCalcPrivateDeviceSize(open.hAdapter, NULL);
     const SIZE_T common_size = offsetof(osvgpu_umd_device, last_error) + sizeof(device.last_error);
@@ -713,8 +728,13 @@ static void test_internal_rgba8_4x(PFND3D10DDI_OPENADAPTER open_adapter, BOOL en
     /* This fixture invokes only callbacks with the same slot and signature
      * in both tables. The UMD uses the same common prefix in production. */
     if (use_10_1) memcpy(&funcs, &funcs_10_1, sizeof(funcs));
-    test_staging_busy(&funcs);
-    if (staging_busy_only) {
+    if (subresources) {
+        test_staging_subresources(handle, &funcs);
+        assert(!core_runtime.errors);
+    } else {
+        test_staging_busy(&funcs);
+    }
+    if (staging_busy_only || subresources) {
         funcs.pfnDestroyDevice(handle);
         assert(adapter_funcs.pfnCloseAdapter(open.hAdapter) == S_OK);
         return;
