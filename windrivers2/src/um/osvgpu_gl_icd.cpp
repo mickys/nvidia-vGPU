@@ -141,6 +141,49 @@ struct DisplayList {
     ~DisplayList() { delete[] commands; }
 };
 
+struct ListSpace {
+    SRWLOCK lock = SRWLOCK_INIT;
+    LONG refs = 1;
+    bool shared = false; // Protected by contexts_lock.
+    DisplayList *lists = nullptr;
+
+    void release()
+    {
+        if (!InterlockedDecrement(&refs))
+            delete this;
+    }
+
+    ~ListSpace()
+    {
+        while (lists) {
+            auto *list = lists;
+            lists = list->next;
+            delete list;
+        }
+    }
+};
+
+template <bool exclusive>
+struct ListLock {
+    SRWLOCK &lock;
+
+    explicit ListLock(ListSpace &space) : lock(space.lock)
+    {
+        if constexpr (exclusive)
+            AcquireSRWLockExclusive(&lock);
+        else
+            AcquireSRWLockShared(&lock);
+    }
+
+    ~ListLock()
+    {
+        if constexpr (exclusive)
+            ReleaseSRWLockExclusive(&lock);
+        else
+            ReleaseSRWLockShared(&lock);
+    }
+};
+
 struct Context {
     HDC dc;
     const int pixel_format;
@@ -169,8 +212,8 @@ struct Context {
     Light lights[light_count] = {};
     Material front_material{}, back_material{};
     Vec3 normal = {0, 0, 1};
-    DisplayList *lists = nullptr;
-    DisplayList *compiling = nullptr;
+    ListSpace *list_space = nullptr;
+    GLuint compiling = 0;
     DisplayList pending_list{0};
     bool compile_execute = false, compile_drawing = false, compile_failed = false;
     unsigned list_depth = 0;
@@ -252,11 +295,8 @@ struct Context {
 
     ~Context()
     {
-        while (lists) {
-            auto *list = lists;
-            lists = list->next;
-            delete list;
-        }
+        if (list_space)
+            list_space->release();
         if (immediate) immediate->ClearState();
         invalidate_depth_state();
         if (vertex_buffer) vertex_buffer->Release();
@@ -601,7 +641,7 @@ void APIENTRY get_state(GLenum name, Scalar *values)
         return;
     }
     switch (name) {
-    case GL_LIST_INDEX: store(0, current->compiling ? current->compiling->name : 0); break;
+    case GL_LIST_INDEX: store(0, current->compiling); break;
     case GL_LIST_MODE:
         store(0, current->compiling ?
             (current->compile_execute ? GL_COMPILE_AND_EXECUTE : GL_COMPILE) : 0);
@@ -1618,7 +1658,7 @@ void APIENTRY read_pixels(GLint x, GLint y, GLsizei w, GLsizei h,
 
 DisplayList **find_list(GLuint name)
 {
-    auto **link = &current->lists;
+    auto **link = &current->list_space->lists;
     while (*link && (*link)->name != name)
         link = &(*link)->next;
     return link;
@@ -1636,11 +1676,12 @@ GLuint APIENTRY gen_lists(GLsizei range)
     }
     if (!range)
         return 0;
+    ListLock<true> lock(*current->list_space);
     uint64_t first = 1;
-    for (auto *list = current->lists; list;) {
+    for (auto *list = current->list_space->lists; list;) {
         if (list->name >= first && list->name - first < static_cast<GLuint>(range)) {
             first = uint64_t(list->name) + 1;
-            list = current->lists;
+            list = current->list_space->lists;
         } else {
             list = list->next;
         }
@@ -1675,6 +1716,7 @@ void APIENTRY new_list(GLuint name, GLenum mode)
         set_error(name ? GL_INVALID_ENUM : GL_INVALID_VALUE);
         return;
     }
+    ListLock<true> lock(*current->list_space);
     auto **link = find_list(name);
     if (!*link)
         *link = new (std::nothrow) DisplayList{name};
@@ -1682,7 +1724,7 @@ void APIENTRY new_list(GLuint name, GLenum mode)
         set_error(GL_OUT_OF_MEMORY);
         return;
     }
-    current->compiling = *link;
+    current->compiling = name;
     current->compile_execute = mode == GL_COMPILE_AND_EXECUTE;
     current->compile_drawing = current->compile_failed = false;
 }
@@ -1694,23 +1736,30 @@ void APIENTRY end_list()
         return;
     }
     auto &pending = current->pending_list;
-    auto &list = *current->compiling;
     if (!current->compile_failed) {
-        std::swap(list.commands, pending.commands);
-        list.count = pending.count;
-        list.capacity = pending.capacity;
-        list.defined = true;
+        ListLock<true> lock(*current->list_space);
+        auto **link = find_list(current->compiling);
+        // Another context can delete the name while this context records.
+        if (!*link)
+            *link = new (std::nothrow) DisplayList{current->compiling};
+        if (auto *list = *link) {
+            std::swap(list->commands, pending.commands);
+            list->count = pending.count;
+            list->capacity = pending.capacity;
+            list->defined = true;
+        } else {
+            set_error(GL_OUT_OF_MEMORY);
+        }
     }
     delete[] pending.commands;
     pending.commands = nullptr;
     pending.count = pending.capacity = 0;
-    current->compiling = nullptr;
+    current->compiling = 0;
 }
 
-void APIENTRY call_list(GLuint name)
+// The outer call holds the namespace lock for nested replay too.
+void replay_list(GLuint name)
 {
-    if (record_list_command({ListOp::call, name}))
-        return;
     const auto *list = *find_list(name);
     if (!list || !list->defined || current->list_depth >= max_list_nesting)
         return;
@@ -1726,10 +1775,18 @@ void APIENTRY call_list(GLuint name)
         case ListOp::color: color4f(v[0], v[1], v[2], v[3]); break;
         case ListOp::material: materialfv(command.first, command.second, v); break;
         case ListOp::shade: shade_model(command.first); break;
-        case ListOp::call: call_list(command.first); break;
+        case ListOp::call: replay_list(command.first); break;
         }
     }
     --current->list_depth;
+}
+
+void APIENTRY call_list(GLuint name)
+{
+    if (record_list_command({ListOp::call, name}))
+        return;
+    ListLock<false> lock(*current->list_space);
+    replay_list(name);
 }
 
 void APIENTRY delete_lists(GLuint first, GLsizei range)
@@ -1742,10 +1799,11 @@ void APIENTRY delete_lists(GLuint first, GLsizei range)
         set_error(GL_INVALID_VALUE);
         return;
     }
-    auto **link = &current->lists;
+    ListLock<true> lock(*current->list_space);
+    auto **link = &current->list_space->lists;
     while (*link) {
         auto *list = *link;
-        if (list != current->compiling && list->name >= first &&
+        if (list->name != current->compiling && list->name >= first &&
             list->name - first < static_cast<GLuint>(range)) {
             *link = list->next;
             delete list;
@@ -1761,6 +1819,7 @@ GLboolean APIENTRY is_list(GLuint name)
         set_error(GL_INVALID_OPERATION);
         return GL_FALSE;
     }
+    ListLock<false> lock(*current->list_space);
     const auto *list = *find_list(name);
     return list && list->defined ? GL_TRUE : GL_FALSE;
 }
@@ -1906,6 +1965,13 @@ ICD osvgpu_gl_context_handle APIENTRY DrvCreateContext(HDC dc)
         return 0;
     }
 
+    context->list_space = new (std::nothrow) ListSpace;
+    if (!context->list_space) {
+        delete context;
+        SetLastError(ERROR_OUTOFMEMORY);
+        return 0;
+    }
+
     AcquireSRWLockExclusive(&contexts_lock);
     const osvgpu_gl_context_handle handle = next_handle;
     if (handle) {
@@ -2015,7 +2081,39 @@ ICD BOOL APIENTRY DrvSwapBuffers(HDC dc)
     return hr == S_OK;
 }
 ICD BOOL APIENTRY DrvCopyContext(osvgpu_gl_context_handle, osvgpu_gl_context_handle, UINT) { return FALSE; }
-ICD BOOL APIENTRY DrvShareLists(osvgpu_gl_context_handle, osvgpu_gl_context_handle) { return FALSE; }
+ICD BOOL APIENTRY DrvShareLists(osvgpu_gl_context_handle source_handle,
+                                osvgpu_gl_context_handle dest_handle)
+{
+    AcquireSRWLockExclusive(&contexts_lock);
+    Context *source = *find_context(source_handle);
+    Context *dest = *find_context(dest_handle);
+    DWORD error = ERROR_SUCCESS;
+    ListSpace *previous = nullptr;
+    if (!source || !dest) {
+        error = ERROR_INVALID_HANDLE;
+    } else if (source->pixel_format != dest->pixel_format) {
+        error = ERROR_INVALID_PIXEL_FORMAT;
+    } else if (source->list_space != dest->list_space) {
+        if (dest->bound && dest != current) {
+            error = ERROR_BUSY;
+        } else if (dest->list_space->shared || dest->list_space->lists) {
+            // Joining a namespace must not abandon a previous one in use.
+            error = ERROR_INVALID_OPERATION;
+        } else {
+            // The destination is private and cannot be executing on another thread.
+            previous = dest->list_space;
+            InterlockedIncrement(&source->list_space->refs);
+            source->list_space->shared = true;
+            dest->list_space = source->list_space;
+        }
+    }
+    ReleaseSRWLockExclusive(&contexts_lock);
+    if (previous)
+        previous->release();
+    if (error)
+        SetLastError(error);
+    return error == ERROR_SUCCESS;
+}
 ICD BOOL APIENTRY DrvDescribeLayerPlane(HDC, INT, INT, UINT, LPLAYERPLANEDESCRIPTOR)
 {
     return FALSE;

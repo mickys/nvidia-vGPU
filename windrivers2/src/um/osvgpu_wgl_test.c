@@ -664,6 +664,108 @@ static BOOL check_display_lists(void)
     return passed && glGetError() == GL_NO_ERROR;
 }
 
+static BOOL check_shared_lists(HDC dc, HGLRC *source)
+{
+    BOOL passed = FALSE;
+    DWORD error;
+    HGLRC dest = NULL;
+    const char *stage = "define source list";
+    const GLuint list = glGenLists(1);
+    if (!list)
+        goto done;
+    glNewList(list, GL_COMPILE);
+    glShadeModel(GL_FLAT);
+    glEndList();
+    if (!glIsList(list) || glGetError() != GL_NO_ERROR)
+        goto done;
+
+    stage = "create and bind destination";
+    dest = wglCreateContext(dc);
+    if (!dest || !wglMakeCurrent(dc, dest))
+        goto done;
+
+    stage = "reject populated destination and preserve both definitions";
+    if (glIsList(list))
+        goto done;
+    glNewList(list, GL_COMPILE);
+    glShadeModel(GL_SMOOTH);
+    glEndList();
+    SetLastError(ERROR_SUCCESS);
+    if (wglShareLists(*source, dest) || GetLastError() == ERROR_SUCCESS)
+        goto done;
+    GLint shade = 0;
+    glShadeModel(GL_FLAT);
+    glCallList(list);
+    glGetIntegerv(GL_SHADE_MODEL, &shade);
+    if (!glIsList(list) || shade != GL_SMOOTH || glGetError() != GL_NO_ERROR)
+        goto done;
+    glDeleteLists(list, 1);
+    if (!wglMakeCurrent(dc, *source))
+        goto done;
+    glShadeModel(GL_SMOOTH);
+    glCallList(list);
+    glGetIntegerv(GL_SHADE_MODEL, &shade);
+    if (!glIsList(list) || shade != GL_FLAT || glGetError() != GL_NO_ERROR)
+        goto done;
+
+    stage = "share and replay source list in rebound destination";
+    if (!wglShareLists(*source, dest) || !wglMakeCurrent(dc, dest))
+        goto done;
+    glGetIntegerv(GL_SHADE_MODEL, &shade);
+    if (shade != GL_SMOOTH || !glIsList(list))
+        goto done;
+    glCallList(list);
+    glGetIntegerv(GL_SHADE_MODEL, &shade);
+    if (shade != GL_FLAT || glGetError() != GL_NO_ERROR)
+        goto done;
+
+    stage = "publish destination list back to source";
+    const GLuint other = glGenLists(1);
+    if (!other || other == list)
+        goto done;
+    glNewList(other, GL_COMPILE);
+    glShadeModel(GL_SMOOTH);
+    glEndList();
+    if (!wglMakeCurrent(dc, *source) || !glIsList(other))
+        goto done;
+    glCallList(other);
+    glGetIntegerv(GL_SHADE_MODEL, &shade);
+    if (shade != GL_SMOOTH || glGetError() != GL_NO_ERROR)
+        goto done;
+
+    stage = "delete creator first and replay in surviving context";
+    if (!wglMakeCurrent(NULL, NULL) || !wglDeleteContext(*source))
+        goto done;
+    *source = NULL;
+    if (!wglMakeCurrent(dc, dest) || !glIsList(list) || !glIsList(other))
+        goto done;
+    glCallList(other);
+    glCallList(list);
+    glGetIntegerv(GL_SHADE_MODEL, &shade);
+    if (shade != GL_FLAT || glGetError() != GL_NO_ERROR)
+        goto done;
+    glDeleteLists(list, 1);
+    if (glIsList(list) || !glIsList(other) || glGetError() != GL_NO_ERROR)
+        goto done;
+    stage = "release and delete last context";
+    passed = TRUE;
+
+done:
+    error = GetLastError();
+    if (!wglMakeCurrent(NULL, NULL) && passed) {
+        error = GetLastError();
+        passed = FALSE;
+    }
+    if (dest && !wglDeleteContext(dest) && passed) {
+        error = GetLastError();
+        passed = FALSE;
+    }
+    if (!passed)
+        return win32_failure(stage, error);
+    puts("Shared display-list lifetime passed");
+    return TRUE;
+}
+
 static BOOL check_lighting(void)
 {
     const GLfloat direction[4] = {1, 0, 0, 0};
@@ -1033,6 +1135,7 @@ static BOOL check_icd(const char *renderer)
 int main(int argc, char **argv)
 {
     const BOOL generic = argc == 2 && strcmp(argv[1], "--generic") == 0;
+    const BOOL share_lists = argc == 2 && strcmp(argv[1], "--share-lists") == 0;
     const BOOL depth = argc > 1 && strcmp(argv[1], "--choose-depth") == 0;
     const BOOL gdi = depth || (argc > 1 && strcmp(argv[1], "--choose") == 0);
     const int first = gdi ? 2 : 1;
@@ -1043,8 +1146,8 @@ int main(int argc, char **argv)
         if (*end || !count || count > 10000)
             return 2;
         frames = (unsigned)count;
-    } else if (argc != first && !generic) {
-        fprintf(stderr, "Usage: %s [--generic | [--choose | --choose-depth] [--frames count]]\n", argv[0]);
+    } else if (argc != first && !generic && !share_lists) {
+        fprintf(stderr, "Usage: %s [--generic | --share-lists | [--choose | --choose-depth] [--frames count]]\n", argv[0]);
         return 2;
     }
     setvbuf(stdout, NULL, _IONBF, 0);
@@ -1120,6 +1223,10 @@ int main(int argc, char **argv)
     }
     if (!generic && !check_icd(renderer))
         goto done;
+    if (share_lists) {
+        result = check_shared_lists(dc, &rc) ? 0 : 1;
+        goto done;
+    }
     const DWORD required = PFD_DRAW_TO_WINDOW | PFD_SUPPORT_OPENGL | PFD_DOUBLEBUFFER;
     if (gdi && ((pfd.dwFlags & required) != required || pfd.iPixelType != PFD_TYPE_RGBA ||
                 pfd.cDepthBits != (depth ? 16 : 0))) {
@@ -1138,7 +1245,7 @@ int main(int argc, char **argv)
         check_point_or_line(GL_LINE_STRIP) && check_point_or_line(GL_LINE_LOOP) &&
         (generic || (check_lighting() && check_display_lists())) &&
         (!depth || (check_depth(wnd) && check_depth_present(wnd, dc))) &&
-        (generic || check_draw_and_swap(wnd, dc, frames)))
+        (generic || (check_draw_and_swap(wnd, dc, frames) && check_shared_lists(dc, &rc))))
         result = 0;
 done:
     if (result)
