@@ -8,6 +8,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include "osvgpu_test_adapter.hpp"
+#include "osvgpu_test_phase_log.hpp"
 
 using Microsoft::WRL::ComPtr;
 
@@ -16,6 +17,18 @@ static bool check(const char *step, HRESULT hr)
     printf("%s=0x%08lx\n", step, static_cast<unsigned long>(hr));
     return hr == S_OK;
 }
+
+#define PHASE_CALL(frame, phase, call, status) do { \
+    if (!phases.record(frame, phase, "begin")) return false; \
+    status = (call); \
+    if (!phases.record(frame, phase, "end", status)) return false; \
+} while (0)
+
+#define CHECK_PHASE(frame, phase, call) do { \
+    HRESULT phase_status; \
+    PHASE_CALL(frame, phase, call, phase_status); \
+    if (!check(#call, phase_status)) return false; \
+} while (0)
 
 #define CHECK(call) do { if (!check(#call, (call))) return false; } while (0)
 
@@ -207,8 +220,26 @@ static bool wait_for_trace(const char *gate)
     return false;
 }
 
+// This optional query observes immediate-context work through End. It does
+// not identify the scheduler fence for Present or the compositor.
+static HRESULT wait_for_event(ID3D11DeviceContext *context, ID3D11Query *event)
+{
+    context->End(event);
+    context->Flush();
+    const ULONGLONG deadline = GetTickCount64() + 5000;
+    do {
+        BOOL complete = FALSE;
+        const HRESULT status = context->GetData(event, &complete, sizeof(complete),
+            D3D11_ASYNC_GETDATA_DONOTFLUSH);
+        if (status != S_FALSE) return status == S_OK && !complete ? E_FAIL : status;
+        Sleep(1);
+    } while (GetTickCount64() < deadline);
+    return HRESULT_FROM_WIN32(ERROR_TIMEOUT);
+}
+
 static bool run(HWND window, int size, bool warp, bool bgra, bool srgb, const char *mode, const char *prefix,
-    bool readback, bool flush, UINT sync_interval, const char *gate, unsigned frame_count)
+    bool readback, bool flush, UINT sync_interval, const char *gate, unsigned frame_count,
+    osvgpu_test_phase_log &phases, bool event_query)
 {
     ComPtr<IDXGIFactory2> factory;
     CHECK(CreateDXGIFactory1(IID_PPV_ARGS(&factory)));
@@ -244,7 +275,7 @@ static bool run(HWND window, int size, bool warp, bool bgra, bool srgb, const ch
     ComPtr<ID3D11Device> device;
     ComPtr<ID3D11DeviceContext> context;
     const D3D_FEATURE_LEVEL level = D3D_FEATURE_LEVEL_10_1;
-    CHECK(D3D11CreateDevice(warp ? nullptr : adapter.Get(),
+    CHECK_PHASE(0, "device_create", D3D11CreateDevice(warp ? nullptr : adapter.Get(),
         warp ? D3D_DRIVER_TYPE_WARP : D3D_DRIVER_TYPE_UNKNOWN, nullptr,
         D3D11_CREATE_DEVICE_BGRA_SUPPORT, &level, 1, D3D11_SDK_VERSION,
         &device, nullptr, &context));
@@ -270,7 +301,8 @@ static bool run(HWND window, int size, bool warp, bool bgra, bool srgb, const ch
     ComPtr<IDCompositionTarget> target;
     ComPtr<IDCompositionVisual> visual;
     if (composition) {
-        CHECK(factory->CreateSwapChainForComposition(device.Get(), &desc, nullptr, &chain));
+        CHECK_PHASE(0, "swap_chain_create",
+            factory->CreateSwapChainForComposition(device.Get(), &desc, nullptr, &chain));
         CHECK(DCompositionCreateDevice(nullptr, IID_PPV_ARGS(&compositor)));
         CHECK(compositor->CreateTargetForHwnd(window, TRUE, &target));
         CHECK(compositor->CreateVisual(&visual));
@@ -279,7 +311,8 @@ static bool run(HWND window, int size, bool warp, bool bgra, bool srgb, const ch
         CHECK(compositor->Commit());
         CHECK(compositor->WaitForCommitCompletion());
     } else {
-        CHECK(factory->CreateSwapChainForHwnd(device.Get(), window, &desc, nullptr, nullptr, &chain));
+        CHECK_PHASE(0, "swap_chain_create",
+            factory->CreateSwapChainForHwnd(device.Get(), window, &desc, nullptr, nullptr, &chain));
         MONITORINFOEXW monitor = {};
         monitor.cbSize = sizeof(monitor);
         if (GetMonitorInfoW(MonitorFromWindow(window, MONITOR_DEFAULTTONULL), &monitor))
@@ -320,6 +353,12 @@ static bool run(HWND window, int size, bool warp, bool bgra, bool srgb, const ch
         CHECK(device->CreateTexture2D(&cpu, nullptr, &staging));
     }
 
+    ComPtr<ID3D11Query> event;
+    if (event_query) {
+        const D3D11_QUERY_DESC query_desc = {D3D11_QUERY_EVENT, 0};
+        CHECK(device->CreateQuery(&query_desc, &event));
+    }
+
     bool passed = true;
     ComPtr<IDXGISwapChain3> indexed_chain;
     if (!discard && !blit_sequential)
@@ -327,28 +366,50 @@ static bool run(HWND window, int size, bool warp, bool bgra, bool srgb, const ch
     const auto &frames = srgb ? srgb_frames : unorm_frames;
     for (unsigned i = 0; i < frame_count; ++i) {
         const frame &expected = frames[i % (sizeof(frames) / sizeof(frames[0]))];
+        const unsigned number = i + 1;
+        HRESULT status;
+        if (!phases.record(number, "clear", "begin")) return false;
         context->ClearRenderTargetView(rtv.Get(), expected.linear);
-        if (flush) context->Flush();
-        if (readback) passed &= read_back(context.Get(), buffer.Get(), staging.Get(), size, expected, bgra, !srgb);
+        if (!phases.record(number, "clear", "end")) return false;
+        if (flush) {
+            if (!phases.record(number, "context_flush", "begin")) return false;
+            context->Flush();
+            if (!phases.record(number, "context_flush", "end")) return false;
+        }
+        if (readback) {
+            PHASE_CALL(number, "readback",
+                read_back(context.Get(), buffer.Get(), staging.Get(), size, expected, bgra, !srgb)
+                    ? S_OK : E_FAIL, status);
+            passed &= status == S_OK;
+        }
         if (i == 0 && gate && !wait_for_trace(gate)) return false;
         if (indexed_chain)
             printf("Frame=%u BackBufferIndexBeforePresent=%u\n",
                 i + 1, indexed_chain->GetCurrentBackBufferIndex());
-        const HRESULT present_status = chain->Present(sync_interval, 0);
+        HRESULT present_status;
+        PHASE_CALL(number, "present", chain->Present(sync_interval, 0), present_status);
         const bool presented = check("Present", present_status);
-        const bool healthy = check("GetDeviceRemovedReason", device->GetDeviceRemovedReason());
+        PHASE_CALL(number, "device_status", device->GetDeviceRemovedReason(), status);
+        const bool healthy = check("GetDeviceRemovedReason", status);
         if (!presented || !healthy) return false;
+        if (event) {
+            PHASE_CALL(number, "event_wait", wait_for_event(context.Get(), event.Get()), status);
+            if (!check("GetData(event)", status)) return false;
+        }
         if (indexed_chain)
             printf("Frame=%u BackBufferIndexAfterPresent=%u\n",
                 i + 1, indexed_chain->GetCurrentBackBufferIndex());
         pump_messages();
-        CHECK(DwmFlush());
+        CHECK_PHASE(number, "dwm_flush", DwmFlush());
         char path[MAX_PATH];
         if (i < 2) {
             const int written = snprintf(path, sizeof(path), "%s-%u.bmp", prefix, i + 1);
             if (written < 0 || static_cast<size_t>(written) >= sizeof(path)) return false;
         }
-        passed &= capture(window, size, expected, i < 2 ? path : nullptr, frame_count > 2);
+        PHASE_CALL(number, "capture",
+            capture(window, size, expected, i < 2 ? path : nullptr, frame_count > 2)
+                ? S_OK : E_FAIL, status);
+        passed &= status == S_OK;
         if (frame_count > 2 && !passed) {
             fprintf(stderr, "Soak failed at frame %u of %u\n", i + 1, frame_count);
             return false;
@@ -376,9 +437,15 @@ static BOOL CALLBACK select_monitor(HMONITOR monitor, HDC, LPRECT, LPARAM data)
     return FALSE;
 }
 
-int main(int argc, char **argv)
+static int probe(int argc, char **argv, osvgpu_test_phase_log &phases)
 {
-    setvbuf(stdout, nullptr, _IONBF, 0);
+    const bool event_query = argc >= 2 && !strcmp(argv[argc - 1], "--event-query");
+    if (event_query) --argc;
+    const char *phase_path = nullptr;
+    if (argc >= 3 && !strcmp(argv[argc - 2], "--phase-log")) {
+        phase_path = argv[argc - 1];
+        argc -= 2;
+    }
     int size = default_size;
     unsigned frame_count = 2;
     if (argc >= 3 && !strcmp(argv[argc - 2], "--frames")) {
@@ -414,11 +481,12 @@ int main(int argc, char **argv)
         (argc >= 7 && !readback && !flush && !immediate) || (argc == 8 && !readback)) {
         fprintf(stderr, "Usage: %s <hardware|warp> <bgra8|rgba8|bgra8-unorm|rgba8-unorm> "
             "<hwnd|composition|hwnd-discard|hwnd-blit-sequential|hwnd-flip-discard> <capture-prefix> "
-            "[display-device [immediate|flush|readback [trace-gate]]] [--size pixels] [--frames count]\n",
+            "[display-device [immediate|flush|readback [trace-gate]]] [--size pixels] [--frames count] [--phase-log new-file] [--event-query]\n",
             argv[0]);
         return 2;
     }
 
+    if (!phases.open(phase_path) || !phases.record(0, "run", "begin")) return 1;
     DWORD session = 0;
     if (!ProcessIdToSessionId(GetCurrentProcessId(), &session) ||
         session == 0 || session != WTSGetActiveConsoleSessionId()) {
@@ -453,7 +521,25 @@ int main(int argc, char **argv)
     const bool srgb = !strcmp(argv[2], "bgra8") || !strcmp(argv[2], "rgba8");
     printf("ClientSize=%dx%d\n", size, size);
     const bool ok = run(window, size, !strcmp(argv[1], "warp"), bgra, srgb,
-        argv[3], argv[4], readback, flush, sync_interval, argc == 8 ? argv[7] : nullptr, frame_count);
-    DestroyWindow(window);
-    return ok ? 0 : 1;
+        argv[3], argv[4], readback, flush, sync_interval, argc == 8 ? argv[7] : nullptr,
+        frame_count, phases, event_query);
+    if (!phases.record(0, "window_destroy", "begin")) {
+        DestroyWindow(window);
+        return 1;
+    }
+    const BOOL destroyed = DestroyWindow(window);
+    if (!phases.record(0, "window_destroy", "end", destroyed ? S_OK : E_FAIL)) return 1;
+    const bool passed = ok && destroyed;
+    if (!phases.record(0, "run", "end", passed ? S_OK : E_FAIL)) return 1;
+    return passed ? 0 : 1;
+}
+
+int main(int argc, char **argv)
+{
+    setvbuf(stdout, nullptr, _IONBF, 0);
+    osvgpu_test_phase_log phases;
+    const int code = probe(argc, argv, phases);
+    // The caller must also observe process exit 0. A terminal record is
+    // written before the actual process exit and cannot prove it occurred.
+    return phases.record(0, "exit", "intent", static_cast<HRESULT>(code)) ? code : 1;
 }
