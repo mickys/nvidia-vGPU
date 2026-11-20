@@ -32,6 +32,9 @@ def fixture(source):
     )
     workers_end = source.index("static void osvgpu_wddm_record_qai", workers_start)
     workers = source[workers_start:workers_end]
+    markers = source.split("typedef struct osvgpu_wddm_completion_markers", 1)[1].split(
+        "/* Caller holds graphics_submit_lock", 1
+    )[0]
     terminal = source.split("    if (polls >= 5000) {", 1)[1].split(
         "    (void)ExSetTimer(timer, -10000, 0, NULL);", 1
     )[0]
@@ -73,7 +76,7 @@ typedef struct {
 #define DelayedWorkQueue 1
 #define KernelMode 0
 #define FALSE 0
-""" + layout + "typedef struct {\n" + "\n".join(scalars) + r"""
+""" + layout + "typedef struct osvgpu_wddm_completion_markers" + markers + "typedef struct {\n" + "\n".join(scalars) + r"""
 } osvgpu_wddm_adapter;
 
 static osvgpu_wddm_adapter adapter;
@@ -143,7 +146,10 @@ static void osvgpu_wddm_record_binary(const wchar_t *name, const void *data,
 static void terminal_poll(osvgpu_wddm_adapter *adapter)
 {
     int old_irql = 0;
-    ULONG polls = 5000, semaphore = 0xfeed, gp_get = 10, expected_gpget = 12;
+    ULONG polls = 5000;
+    osvgpu_wddm_completion_markers markers = {
+        .semaphore = 0xfeed, .gp_get = 10, .expected_gpget = 12,
+    };
     locked = 1;
     if (polls >= 5000) {
 """ + terminal.replace("&adapter->graphics_submit_lock", "&locked") + r"""

@@ -7050,15 +7050,44 @@ static BOOLEAN osvgpu_wddm_report_graphics_fault(PVOID context)
     data.DmaFaulted.NodeOrdinal = 0;
     data.DmaFaulted.EngineOrdinal = 0;
     adapter->dxgk.DxgkCbNotifyInterrupt(adapter->dxgk.DeviceHandle, &data);
+    InterlockedExchange(&adapter->graphics_dpc_queue_status,
+        adapter->dxgk.DxgkCbQueueDpc(adapter->dxgk.DeviceHandle));
+    return TRUE;
+}
+
+typedef struct osvgpu_wddm_completion_markers {
+    ULONG semaphore, gp_get, expected_gpget;
+} osvgpu_wddm_completion_markers;
+
+/* Caller holds graphics_submit_lock and has verified an active head and a
+ * live timer. Stop detaches the timer under this lock before unmapping. */
+static BOOLEAN osvgpu_wddm_sample_graphics_completion(
+    osvgpu_wddm_adapter *adapter, osvgpu_wddm_completion_markers *markers)
+{
+    KeMemoryBarrier();
+    markers->semaphore = *(volatile ULONG *)((PUCHAR)adapter->graphics_push_page +
+        OSVGPU_GRAPHICS_SEMA_CPU_OFF + 0x20u);
+    markers->gp_get = *(volatile ULONG *)((PUCHAR)adapter->graphics_userd_page +
+        OSVGPU_USERD_GPGET_OFF);
+    InterlockedExchange(&adapter->graphics_completion_last_semaphore,
+                        (LONG)markers->semaphore);
+    InterlockedExchange(&adapter->graphics_completion_last_gpget,
+                        (LONG)markers->gp_get);
+    markers->expected_gpget = (ULONG)InterlockedCompareExchange(
+        &adapter->graphics_submit_expected_gpget, 0, 0);
+    if (markers->semaphore != OSVGPU_HOST_SEMA_C ||
+        markers->gp_get != markers->expected_gpget)
+        return FALSE;
+
+    InterlockedExchange64(&adapter->graphics_completed_fence_id,
+        InterlockedCompareExchange64(&adapter->graphics_pending_fence_id, 0, 0));
     return TRUE;
 }
 
 static VOID osvgpu_wddm_graphics_completion_timer(PEX_TIMER timer, PVOID context)
 {
     osvgpu_wddm_adapter *adapter = context;
-    ULONG semaphore;
-    ULONG gp_get;
-    ULONG expected_gpget;
+    osvgpu_wddm_completion_markers markers;
     ULONG polls;
     KIRQL old_irql;
 
@@ -7069,36 +7098,25 @@ static VOID osvgpu_wddm_graphics_completion_timer(PEX_TIMER timer, PVOID context
         KeReleaseSpinLock(&adapter->graphics_submit_lock, old_irql);
         return;
     }
-    KeMemoryBarrier();
-    semaphore = *(volatile ULONG *)((PUCHAR)adapter->graphics_push_page +
-        OSVGPU_GRAPHICS_SEMA_CPU_OFF + 0x20u);
-    gp_get = *(volatile ULONG *)((PUCHAR)adapter->graphics_userd_page +
-        OSVGPU_USERD_GPGET_OFF);
-    InterlockedExchange(&adapter->graphics_completion_last_semaphore,
-                        (LONG)semaphore);
-    InterlockedExchange(&adapter->graphics_completion_last_gpget,
-                        (LONG)gp_get);
-    expected_gpget = (ULONG)InterlockedCompareExchange(
-        &adapter->graphics_submit_expected_gpget, 0, 0);
-    if (semaphore == OSVGPU_HOST_SEMA_C && gp_get == expected_gpget) {
-        ULONGLONG fence_id = (ULONGLONG)InterlockedCompareExchange64(
-            &adapter->graphics_pending_fence_id, 0, 0);
-        NTSTATUS queue_status = STATUS_NOT_SUPPORTED;
+    if (osvgpu_wddm_sample_graphics_completion(adapter, &markers)) {
         osvgpu_wddm_fault_report fault = {.adapter = adapter, .status = STATUS_SUCCESS};
-        InterlockedExchange64(&adapter->graphics_completed_fence_id,
-                              (LONG64)fence_id);
-        InterlockedIncrement(&adapter->graphics_completion_success_count);
+        NTSTATUS notify_status;
         /* Keep the completed head reserved while notifying VidSch.
          * SubmitCommand can append work, but cannot start a new packet
          * and arm its timer until this fence has been reported. */
         KeReleaseSpinLock(&adapter->graphics_submit_lock, old_irql);
-        (void)osvgpu_wddm_notify_completed_fence(adapter, NULL);
+        notify_status = osvgpu_wddm_notify_completed_fence(adapter, NULL);
 
         KeAcquireSpinLock(&adapter->graphics_submit_lock, &old_irql);
         if (adapter->graphics_completion_timer != timer) {
             KeReleaseSpinLock(&adapter->graphics_submit_lock, old_irql);
             return;
         }
+        /* Keep the head reserved on failure so later packets and faults
+         * cannot overtake the completion. Share the bounded poll budget. */
+        if (!NT_SUCCESS(notify_status))
+            goto poll_again;
+        InterlockedIncrement(&adapter->graphics_completion_success_count);
         adapter->graphics_queue_head = (adapter->graphics_queue_head + 1u) %
             OSVGPU_WDDM_SUBMIT_QUEUE_SIZE;
         --adapter->graphics_queue_count;
@@ -7114,10 +7132,12 @@ static VOID osvgpu_wddm_graphics_completion_timer(PEX_TIMER timer, PVOID context
             (void)osvgpu_wddm_finish_preemption(adapter);
         } else {
             BOOLEAN reported = FALSE;
-            NTSTATUS notify_status = STATUS_NOT_SUPPORTED;
+            notify_status = STATUS_NOT_SUPPORTED;
             /* VidSch already accepted this packet. Keep the queue for
              * recovery and report its failure after the completed fence. */
-            if (adapter->dxgk.DxgkCbSynchronizeExecution && adapter->dxgk.DxgkCbNotifyInterrupt)
+            if (adapter->dxgk.DxgkCbSynchronizeExecution != NULL &&
+                adapter->dxgk.DxgkCbNotifyInterrupt != NULL &&
+                adapter->dxgk.DxgkCbQueueDpc != NULL)
                 notify_status = adapter->dxgk.DxgkCbSynchronizeExecution(
                     adapter->dxgk.DeviceHandle, osvgpu_wddm_report_graphics_fault,
                     &fault, 0, &reported);
@@ -7127,22 +7147,18 @@ static VOID osvgpu_wddm_graphics_completion_timer(PEX_TIMER timer, PVOID context
                 NT_SUCCESS(notify_status) && !reported ? STATUS_UNSUCCESSFUL : notify_status);
             osvgpu_wddm_queue_graphics_snapshot(adapter);
         }
-        if (adapter->dxgk.DxgkCbQueueDpc != NULL)
-            queue_status = adapter->dxgk.DxgkCbQueueDpc(
-                adapter->dxgk.DeviceHandle);
-        InterlockedExchange(&adapter->graphics_dpc_queue_status,
-                            queue_status);
         return;
     }
 
+poll_again:
     polls = (ULONG)InterlockedIncrement(&adapter->graphics_submit_poll_count);
     if (polls >= 5000) {
         ULONG timeout_count = (ULONG)InterlockedIncrement(
             &adapter->graphics_completion_timeout_count);
-        /* Preserve the active packet/backing on timeout for TDR; do not
-         * reuse the mapped push page while the GPU may still reference it. */
-        osvgpu_wddm_queue_graphics_timeout_snapshot(adapter, polls, semaphore,
-                                                   gp_get, expected_gpget,
+        /* Preserve the active packet and backing for TDR if hardware
+         * completion or notification fails to make progress. */
+        osvgpu_wddm_queue_graphics_timeout_snapshot(adapter, polls, markers.semaphore,
+                                                   markers.gp_get, markers.expected_gpget,
                                                    timeout_count);
         KeReleaseSpinLock(&adapter->graphics_submit_lock, old_irql);
         return;
@@ -7365,7 +7381,8 @@ static BOOLEAN osvgpu_wddm_report_completed_fence(PVOID context)
     if (report == NULL || report->adapter == NULL)
         return FALSE;
     adapter = report->adapter;
-    if (adapter->dxgk.DxgkCbNotifyInterrupt == NULL)
+    if (adapter->dxgk.DxgkCbNotifyInterrupt == NULL ||
+        adapter->dxgk.DxgkCbQueueDpc == NULL)
         return FALSE;
     /* Sample and compare inside the interrupt serialization shared by
      * the timer and QueryCurrentFence. A caller's earlier sample may
@@ -7384,6 +7401,10 @@ static BOOLEAN osvgpu_wddm_report_completed_fence(PVOID context)
                                         &interrupt_data);
     InterlockedExchange64(&adapter->graphics_last_reported_fence_id,
                           (LONG64)report->fence_id);
+    /* Pair the notification with its DPC even when QueryCurrentFence wins.
+     * FALSE means dxgkrnl already has a DPC queued for this adapter. */
+    InterlockedExchange(&adapter->graphics_dpc_queue_status,
+        adapter->dxgk.DxgkCbQueueDpc(adapter->dxgk.DeviceHandle));
     return TRUE;
 }
 
@@ -7467,7 +7488,8 @@ static NTSTATUS osvgpu_wddm_notify_completed_fence(
 
     if (adapter == NULL ||
         adapter->dxgk.DxgkCbSynchronizeExecution == NULL ||
-        adapter->dxgk.DxgkCbNotifyInterrupt == NULL)
+        adapter->dxgk.DxgkCbNotifyInterrupt == NULL ||
+        adapter->dxgk.DxgkCbQueueDpc == NULL)
         return STATUS_NOT_SUPPORTED;
     report.adapter = adapter;
     report.fence_id = 0;
@@ -7490,11 +7512,20 @@ static NTSTATUS APIENTRY osvgpu_wddm_query_fence(
     HANDLE adapter_handle, INOUT_PDXGKARG_QUERYCURRENTFENCE args)
 {
     osvgpu_wddm_adapter *adapter = (osvgpu_wddm_adapter *)adapter_handle;
+    osvgpu_wddm_completion_markers markers;
+    KIRQL old_irql;
     NTSTATUS status;
 
     if (adapter == NULL || args == NULL || args->NodeOrdinal != 0 ||
         args->EngineOrdinal != 0)
         return STATUS_INVALID_PARAMETER;
+    /* A completion can become visible between timer polls. Sample the
+     * same reserved head, then publish under interrupt serialization.
+     * Only the timer retires the head and starts its successor. */
+    KeAcquireSpinLock(&adapter->graphics_submit_lock, &old_irql);
+    if (adapter->graphics_completion_timer != NULL && adapter->graphics_submit_active != 0)
+        (void)osvgpu_wddm_sample_graphics_completion(adapter, &markers);
+    KeReleaseSpinLock(&adapter->graphics_submit_lock, old_irql);
     status = osvgpu_wddm_notify_completed_fence(adapter, &args->CurrentFence);
     if (!NT_SUCCESS(status))
         return status;
