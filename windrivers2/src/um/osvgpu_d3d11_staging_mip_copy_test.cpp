@@ -20,11 +20,34 @@ using Microsoft::WRL::ComPtr;
 static bool verify(ID3D11DeviceContext *context, ID3D11Texture2D *texture,
     UINT slices, const char *phase, const staging_copy_region *region)
 {
-    for (UINT sub = 0; sub < slices * COPY_MIPS; ++sub) {
+    const UINT count = slices * COPY_MIPS;
+    for (UINT index = 0; index < count; ++index) {
+        // Read the destination before any sibling can synchronize it.
+        const UINT sub = (index + (region ? region->dst_subresource : 0)) % count;
         const UINT mip = sub % COPY_MIPS;
         const UINT width = COPY_WIDTH >> mip, height = COPY_HEIGHT >> mip;
         D3D11_MAPPED_SUBRESOURCE mapped{};
-        const HRESULT hr = context->Map(texture, sub, D3D11_MAP_READ, 0, &mapped);
+        const bool poll = region && index == 0;
+        const ULONGLONG start = GetTickCount64();
+        UINT attempts = 0;
+        HRESULT hr;
+        do {
+            ++attempts;
+            mapped = {};
+            hr = context->Map(texture, sub, D3D11_MAP_READ,
+                poll ? D3D11_MAP_FLAG_DO_NOT_WAIT : 0, &mapped);
+            if (poll && hr == DXGI_ERROR_WAS_STILL_DRAWING && mapped.pData) {
+                fprintf(stderr, "Busy Map unexpectedly returned a pointer\n");
+                return false;
+            }
+            if (!poll || hr != DXGI_ERROR_WAS_STILL_DRAWING ||
+                GetTickCount64() - start >= 750)
+                break;
+            Sleep(5);
+        } while (true);
+        if (poll)
+            printf("Nonblocking subresource=%u hr=0x%08lx attempts=%u elapsed_ms=%llu\n",
+                sub, static_cast<unsigned long>(hr), attempts, GetTickCount64() - start);
         if (FAILED(hr)) {
             fprintf(stderr, "%s subresource %u Map failed (0x%08lx)\n",
                 phase, sub, static_cast<unsigned long>(hr));
