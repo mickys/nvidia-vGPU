@@ -481,3 +481,10 @@ $(BUILD)/osvgpu-active-display-paths.exe: src/um/osvgpu_active_display_paths.cpp
 $(BUILD)/test_active_display_paths.exe: tests/test_active_display_paths.cpp src/um/osvgpu_active_display_paths.cpp
 	mkdir -p $(BUILD)
 	$(WINCXX) -std=c++17 -Wall -Wextra -Werror -static -o $@ $<
+
+.PHONY: desktop-paint
+desktop-paint: $(BUILD)/osvgpu-desktop-paint.exe
+
+$(BUILD)/osvgpu-desktop-paint.exe: src/um/osvgpu_desktop_paint.c
+	@mkdir -p $(dir $@)
+	$(WINCC) -std=c11 -Wall -Wextra -Werror -municode -o $@ $< -luser32 -lgdi32
