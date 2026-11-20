@@ -2425,6 +2425,15 @@ UINT primitive_vertex_limit(GLenum primitive)
         primitive == GL_QUAD_STRIP ? max_vertices / 6 * 2 + 2 : max_vertices / 3 + 2;
 }
 
+UINT primitive_batch_limit(GLenum primitive)
+{
+    UINT limit = primitive_vertex_limit(primitive);
+    // Split independent lines on pairs and strips at even winding parity.
+    if (primitive == GL_LINES || primitive == GL_TRIANGLE_STRIP)
+        limit &= ~1u;
+    return limit;
+}
+
 void emit_vertex(GLfloat x, GLfloat y, GLfloat z, GLfloat w)
 {
     const UINT index = current->vertex_count++;
@@ -2515,14 +2524,8 @@ void APIENTRY vertex4f(GLfloat x, GLfloat y, GLfloat z, GLfloat w)
     if (current->draw_failed)
         return;
 
-    // Keep each batch within the existing upload bound, including expansion
-    // for flat lines, triangulation, and clipping. Split independent lines on
-    // pairs and triangle strips after an even number of triangles so the next
-    // batch starts at the original winding parity.
-    UINT limit = primitive_vertex_limit(current->primitive);
-    if (current->primitive == GL_LINES || current->primitive == GL_TRIANGLE_STRIP)
-        limit &= ~1u;
-    if (current->vertex_count == limit && !continue_primitive()) {
+    if (current->vertex_count == primitive_batch_limit(current->primitive) &&
+        !continue_primitive()) {
         current->draw_failed = true;
         return;
     }
@@ -3336,8 +3339,15 @@ void submit_array_draw(GLenum mode, GLsizei count, unsigned attributes, Fetch fe
     GLfloat saved_uv[2], saved_color[4];
     memcpy(saved_uv, current->uv, sizeof(saved_uv));
     memcpy(saved_color, current->vertex_color, sizeof(saved_color));
+    // Keep single-batch draws intact, including strips at the original limit.
+    const UINT limit = static_cast<UINT>(count) <= primitive_vertex_limit(mode)
+        ? static_cast<UINT>(count) : primitive_batch_limit(mode);
     begin_draw(mode);
     for (GLsizei i = 0; i < count; ++i) {
+        if (current->vertex_count == limit && !continue_primitive()) {
+            current->draw_failed = true;
+            break;
+        }
         const ArrayVertex vertex = fetch(i);
         if (attributes & array_texcoord)
             memcpy(current->uv, vertex.uv, sizeof(vertex.uv));
@@ -3748,9 +3758,9 @@ void draw_client_records(GLenum mode, GLsizei count, unsigned attributes, Fetch 
 
     // Keep object-space data so list replay uses replay-time matrices and state.
     auto &list = current->pending_list;
-    const size_t bytes = size_t(count) * sizeof(ArrayVertex);
     std::unique_ptr<ArrayVertex[]> snapshot;
-    if (!current->compile_failed && bytes <= max_list_payload_bytes - list.payload_bytes)
+    if (!current->compile_failed &&
+        size_t(count) <= (max_list_payload_bytes - list.payload_bytes) / sizeof(ArrayVertex))
         snapshot.reset(new (std::nothrow) ArrayVertex[count]);
     if (!snapshot) {
         if (!current->compile_failed)
@@ -3764,7 +3774,7 @@ void draw_client_records(GLenum mode, GLsizei count, unsigned attributes, Fetch 
         snapshot[i] = fetch(i);
     if (current->compile_execute)
         submit_array_draw(mode, count, attributes, [&](GLsizei i) { return snapshot[i]; });
-    list.payload_bytes += bytes;
+    list.payload_bytes += size_t(count) * sizeof(ArrayVertex);
     record_list_command({ListOp::array_draw, mode, static_cast<GLenum>(count), {},
                          {}, std::move(snapshot), attributes});
 }
@@ -3784,10 +3794,6 @@ void APIENTRY draw_arrays(GLenum mode, GLint first, GLsizei count)
     const auto &arrays = current->arrays;
     if (!count || !(arrays.enabled & array_vertex))
         return;
-    if (static_cast<UINT>(count) > primitive_vertex_limit(mode)) {
-        set_error(GL_OUT_OF_MEMORY);
-        return;
-    }
     const uint64_t last = static_cast<uint64_t>(first) + count - 1;
     if (!arrays.contains_address(last)) {
         set_error(GL_INVALID_OPERATION);
@@ -3813,10 +3819,6 @@ void APIENTRY draw_elements(GLenum mode, GLsizei count, GLenum type, const GLvoi
     const auto &arrays = current->arrays;
     if (!count || !(arrays.enabled & array_vertex))
         return;
-    if (static_cast<UINT>(count) > primitive_vertex_limit(mode)) {
-        set_error(GL_OUT_OF_MEMORY);
-        return;
-    }
 
     const size_t index_size = type == GL_UNSIGNED_BYTE ? 1 : type == GL_UNSIGNED_SHORT ? 2 : 4;
     const auto index_base = reinterpret_cast<uintptr_t>(indices);
