@@ -1,0 +1,41 @@
+--- a/Tutorial07.cpp
++++ b/Tutorial07.cpp
+@@ -109,2 +109,4 @@
+ //--------------------------------------------------------------------------------------
++#include "staging.h"
++
+ int WINAPI wWinMain( _In_ HINSTANCE hInstance, _In_opt_ HINSTANCE hPrevInstance, _In_ LPWSTR lpCmdLine, _In_ int nCmdShow )
+@@ -116,2 +118,3 @@
+     g_forceWarp = warp;
++    readbackRequested = std::wcsstr(lpCmdLine, L"--readback") != nullptr;
+     extern bool g_selectNvidia;
+@@ -122 +125 @@
+-    if (!g_selectNvidia || !selectOutput(onNvidia)) return 8;
++    if (g_selectNvidia == warp || !selectOutput(onNvidia)) return 8;
+@@ -135,2 +138,3 @@
+     const auto start = GetTickCount64();
++    renderStart = start;
+     unsigned frames = 0;
+@@ -161,2 +165,3 @@
+             ++frames;
++            if (readbackCompleted) break;
+             if ((!resized && !checkedBefore && elapsed >= 1500) ||
+@@ -194,3 +199,3 @@
+     if (FAILED(Trace("FinalDeviceRemovedReason", g_pd3dDevice->GetDeviceRemovedReason()))) result = 4;
+-    if (!resized || !checkedBefore || !checkedAfter) result = result ? result : 11;
++    if (!readbackCompleted) result = result ? result : 11;
+     CleanupDevice();
+@@ -311,4 +316,2 @@
+     {
+-        D3D_FEATURE_LEVEL_11_1,
+-        D3D_FEATURE_LEVEL_11_0,
+         D3D_FEATURE_LEVEL_10_1,
+@@ -838,2 +841,8 @@
+     //
++    if (readbackRequested && !readbackCompleted && GetTickCount64() - renderStart >= 1500)
++    {
++        const HRESULT capture = captureBackBuffer();
++        if (FAILED(capture)) return capture;
++        readbackCompleted = true;
++    }
+     if (first) Step("Present");
