@@ -1,0 +1,212 @@
+#!/usr/bin/env python3
+"""Run a staged desktop paint probe through the Windows interactive task and QGA."""
+
+import argparse
+import base64
+import hashlib
+import json
+from pathlib import Path, PureWindowsPath
+import re
+import tempfile
+import time
+import uuid
+
+from recover_desktop_paint import recover_frames
+import w11_guest
+
+POWERSHELL = r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe"
+PROBE = "osvgpu-desktop-paint.exe"
+WORKER = "run-desktop-paint-probe.ps1"
+FILES = ("result.frames", "stdout.log", "stderr.log", "probe-status.json")
+CONSOLE_CHECK = r"""
+Add-Type -Name Console -Namespace Osvgpu -MemberDefinition @'
+[System.Runtime.InteropServices.DllImport("kernel32.dll")]
+public static extern uint WTSGetActiveConsoleSessionId();
+'@
+$session = [Osvgpu.Console]::WTSGetActiveConsoleSessionId()
+if ($session -eq [uint32]::MaxValue -or (Get-Process -Id $PID).SessionId -ne $session) {
+    throw 'Task is outside the active console session'
+}
+"""
+
+
+def quote(value):
+    return "'" + str(value).replace("'", "''") + "'"
+
+
+def encoded(script):
+    return base64.b64encode(
+        ("$ErrorActionPreference = 'Stop'\n" + script).encode("utf-16-le")
+    ).decode("ascii")
+
+
+def digest(path):
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def save_json(path, data):
+    path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+
+
+def powershell(domain, run, phase, script):
+    rc, stdout, stderr = w11_guest.guest_exec(
+        domain, POWERSHELL, ["-NoProfile", "-NonInteractive", "-EncodedCommand", encoded(script)]
+    )
+    save_json(run / f"{phase}.qga.json", {"exitcode": rc, "stdout": stdout, "stderr": stderr})
+    if rc != 0:
+        raise RuntimeError(f"{phase} failed (PowerShell exit {rc}): {stderr}")
+    return stdout
+
+
+def collect(domain, run, remote, inventory):
+    for name in FILES:
+        if name not in inventory:
+            continue
+        pending = run / (name + ".part")
+        w11_guest.pull_file(domain, str(remote / name), pending)
+        if digest(pending) != inventory[name].lower():
+            raise RuntimeError(f"QGA retrieval SHA-256 mismatch for {name}")
+        pending.rename(run / name)
+
+
+def run_probe(args):
+    expected = args.sha256.lower()
+    if digest(args.probe) != expected:
+        raise ValueError("Local probe SHA-256 mismatch")
+
+    args.evidence_dir.mkdir(parents=True, exist_ok=True)
+    run = Path(tempfile.mkdtemp(prefix="desktop-paint-guest-", dir=args.evidence_dir.resolve()))
+    token = uuid.uuid4().hex
+    remote = PureWindowsPath(w11_guest.REMOTE_DIR + "-paint-" + token)
+    task = "OSVGPU-DesktopPaint-" + token
+    setup = f"$d = {quote(remote)}\n$t = {quote(task)}\n"
+    save_json(run / "run.json", {"domain": args.domain, "remote": str(remote), "task": task,
+                                "user": args.user, "display": args.display,
+                                "budget_ms": args.budget_ms, "watchdog_ms": args.watchdog_ms,
+                                "expected_sha256": expected})
+    print(run, flush=True)
+    powershell(args.domain, run, "stage", setup + "New-Item -ItemType Directory -Path $d | Out-Null")
+    w11_guest.push_file(args.domain, args.probe, str(remote / PROBE))
+    worker = Path(__file__).with_name(WORKER)
+    w11_guest.push_file(args.domain, worker, str(remote / WORKER))
+
+    # Keep console placement in Task Scheduler, as in the earlier interactive launcher.
+    # Run the pinned script bytes as an encoded command without changing execution policy.
+    invoke = CONSOLE_CHECK + f"""
+$bytes = [IO.File]::ReadAllBytes({quote(remote / WORKER)})
+$sha = [Security.Cryptography.SHA256]::Create()
+try {{
+    $hash = [BitConverter]::ToString($sha.ComputeHash($bytes)).Replace('-', '')
+}} finally {{
+    $sha.Dispose()
+}}
+if ($hash -ne '{digest(worker)}') {{ throw 'Staged watchdog script SHA-256 mismatch' }}
+$worker = [scriptblock]::Create([Text.Encoding]::UTF8.GetString($bytes))
+& $worker {quote(expected)} {quote(args.display)} {args.budget_ms} {args.watchdog_ms} {quote(remote)}
+exit $LASTEXITCODE
+"""
+    limit_seconds = (args.watchdog_ms + 999) // 1000 + 30
+    baseline = powershell(args.domain, run, "start", setup + f"""
+$exe = Join-Path $d '{PROBE}'
+if ((Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash -ne '{expected}') {{
+    throw 'Staged probe SHA-256 mismatch'
+}}
+$principal = New-ScheduledTaskPrincipal -UserId {quote(args.user)} -LogonType Interactive -RunLevel Highest
+$action = New-ScheduledTaskAction -Execute {quote(POWERSHELL)} `
+    -Argument '-NoProfile -NonInteractive -WindowStyle Hidden -EncodedCommand {encoded(invoke)}'
+$settings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit (New-TimeSpan -Seconds {limit_seconds}) `
+    -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
+Register-ScheduledTask -TaskName $t -Action $action -Principal $principal -Settings $settings | Out-Null
+(Get-ScheduledTaskInfo -TaskName $t).LastRunTime.ToString('o')
+Start-ScheduledTask -TaskName $t
+""").strip()
+    deadline = time.monotonic() + limit_seconds + 15
+    while True:
+        task_status = json.loads(powershell(args.domain, run, "task", setup + """
+$info = Get-ScheduledTaskInfo -TaskName $t
+$state = (Get-ScheduledTask -TaskName $t).State.ToString()
+@{state=$state; last_run=$info.LastRunTime.ToString('o'); result=$info.LastTaskResult} |
+    ConvertTo-Json -Compress
+"""))
+        # SCHED_S_TASK_HAS_NOT_RUN and SCHED_S_TASK_RUNNING are scheduler statuses.
+        if (task_status["state"] == "Ready" and task_status["last_run"] != baseline
+                and task_status["result"] not in (0x41303, 0x41301)):
+            break
+        if time.monotonic() >= deadline:
+            raise RuntimeError("Task termination could not be confirmed. Guest evidence retained.")
+        time.sleep(1)
+
+    names = ", ".join(map(quote, FILES))
+    inventory = json.loads(powershell(args.domain, run, "inventory", setup + f"""
+$files = @{{}}
+foreach ($name in {names}) {{
+    $path = Join-Path $d $name
+    if (Test-Path -LiteralPath $path -PathType Leaf) {{
+        $files[$name] = (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash
+    }}
+}}
+ConvertTo-Json -InputObject $files -Compress
+"""))
+    collect(args.domain, run, remote, inventory)
+    report = {"task": task_status, "probe": None, "frames": [], "tail": None,
+              "read_error": None}
+    if "probe-status.json" in inventory:
+        report["probe"] = json.loads((run / "probe-status.json").read_text(encoding="utf-8-sig"))
+    if "result.frames" in inventory:
+        with (run / "result.frames").open("rb") as stream:
+            report["frames"], report["tail"] = recover_frames(stream)
+    else:
+        report["read_error"] = "result.frames absent"
+    save_json(run / "report.json", report)
+
+    probe = report["probe"]
+    if probe is None or (probe["probe_pid"] is not None and probe["process_status"] is None):
+        raise RuntimeError("Probe lifecycle could not be confirmed. Guest evidence retained.")
+    if probe["probe_pid"] is not None and (
+        probe["sha256"].lower() != expected or
+        PureWindowsPath(probe["executable"]) != remote / PROBE
+    ):
+        raise RuntimeError("Launched probe identity mismatch. Guest evidence retained.")
+
+    powershell(args.domain, run, "cleanup", setup + """
+if ((Get-ScheduledTask -TaskName $t).State -ne 'Ready') { throw 'Task is not idle' }
+Unregister-ScheduledTask -TaskName $t -Confirm:$false
+if (Get-ScheduledTask -TaskName $t -ErrorAction SilentlyContinue) { throw 'Task remains' }
+Remove-Item -LiteralPath $d -Recurse
+if (Test-Path -LiteralPath $d) { throw 'Staging directory remains' }
+""")
+    if probe["watchdog_expired"]:
+        return 124
+    if task_status["result"] != 0 or probe["error"] is not None:
+        return 1
+    rc = probe["process_status"]
+    if rc != 0:
+        return rc if rc is not None and 0 < rc < 256 else 1
+    return int(report["tail"] != "clean" or len(report["frames"]) != 4)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("domain")
+    parser.add_argument("user", help=r"existing console account, e.g. COMPUTER\micky")
+    parser.add_argument("probe", type=Path)
+    parser.add_argument("sha256", help="approved probe SHA-256")
+    parser.add_argument("evidence_dir", type=Path)
+    parser.add_argument("--display", required=True)
+    parser.add_argument("--budget-ms", type=int, default=5000)
+    parser.add_argument("--watchdog-ms", type=int, default=15000)
+    args = parser.parse_args()
+    if not re.fullmatch(r"[0-9a-fA-F]{64}", args.sha256):
+        parser.error("expected a 64-digit SHA-256")
+    if not re.fullmatch(r"\\\\\.\\DISPLAY[1-9][0-9]*", args.display, re.IGNORECASE):
+        parser.error(r"display must be a GDI name such as \\.\DISPLAY2")
+    if not 1 <= args.budget_ms <= 60000 or not 1 <= args.watchdog_ms <= 120000:
+        parser.error("invalid probe budget or watchdog duration")
+    try:
+        return run_probe(args)
+    except (OSError, RuntimeError, ValueError) as error:
+        parser.exit(1, f"{error}\n")
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
