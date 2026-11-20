@@ -447,7 +447,8 @@ static PVOID osvgpu_wddm_alloc_page(void)
                                                    boundary, MmNonCached);
 }
 
-static void osvgpu_wddm_record_qword(PCWSTR value, ULONGLONG data)
+static void osvgpu_wddm_record_value(PCWSTR value, ULONG type,
+                                     PVOID data, ULONG size)
 {
     UNICODE_STRING path = RTL_CONSTANT_STRING(
         L"\\Registry\\Machine\\System\\CurrentControlSet\\Services\\osvgpu-wddm\\Parameters");
@@ -470,8 +471,35 @@ static void osvgpu_wddm_record_qword(PCWSTR value, ULONGLONG data)
                              REG_OPTION_NON_VOLATILE, NULL);
     if (!NT_SUCCESS(key_status))
         return;
-    (void)ZwSetValueKey(key, &value_name, 0, REG_QWORD, &data, sizeof(data));
+    (void)ZwSetValueKey(key, &value_name, 0, type, data, size);
     ZwClose(key);
+}
+
+
+static void osvgpu_wddm_record_qword(PCWSTR value, ULONGLONG data)
+{
+    osvgpu_wddm_record_value(value, REG_QWORD, &data, sizeof(data));
+}
+
+/* One registry value per slot keeps the callback arguments and UTC stamp
+ * together. Adapter and child records cannot overwrite one another. */
+static void osvgpu_wddm_record_restart_callback(PCWSTR name, NTSTATUS status,
+                                               ULONG uid, ULONG state, ULONG action)
+{
+    struct {
+        ULONGLONG time_100ns;
+        ULONG version, status, uid, state, action, reserved;
+    } record = {0};
+    LARGE_INTEGER time;
+
+    KeQuerySystemTimePrecise(&time);
+    record.time_100ns = (ULONGLONG)time.QuadPart;
+    record.version = 1;
+    record.status = (ULONG)status;
+    record.uid = uid;
+    record.state = state;
+    record.action = action;
+    osvgpu_wddm_record_value(name, REG_BINARY, &record, sizeof(record));
 }
 
 /* Passive display-DDI errors survive later successful rollback callbacks.
@@ -4734,12 +4762,15 @@ static NTSTATUS APIENTRY osvgpu_wddm_stop_and_release_post_display(
     D3DDDI_VIDEO_PRESENT_TARGET_ID target_id,
     PDXGK_DISPLAY_INFORMATION display_info)
 {
+    NTSTATUS status = STATUS_NOT_SUPPORTED;
     if (miniport_context == NULL || target_id != 0 || display_info == NULL)
-        return STATUS_INVALID_PARAMETER;
+        status = STATUS_INVALID_PARAMETER;
 
     /* No CPU-accessible POST framebuffer can be handed off. Failure
      * requests the ordinary StopDevice path for guest teardown. */
-    return STATUS_NOT_SUPPORTED;
+    osvgpu_wddm_record_restart_callback(L"StopReleasePostDisplayTrace", status,
+                                        target_id, 0, 0);
+    return status;
 }
 
 static NTSTATUS APIENTRY osvgpu_wddm_present_display_only(
@@ -4856,9 +4887,20 @@ static NTSTATUS APIENTRY osvgpu_wddm_set_power_state(
     IN_DEVICE_POWER_STATE device_power_state, IN_POWER_ACTION action_type)
 {
     UNREFERENCED_PARAMETER(miniport_context);
-    UNREFERENCED_PARAMETER(device_uid);
-    UNREFERENCED_PARAMETER(device_power_state);
-    UNREFERENCED_PARAMETER(action_type);
+    /* DISPLAY_ADAPTER_HW_ID (Video.h) is the all-ones UID. ActionType
+     * is unreliable in D0, so only bucket reset on a non-D0 request. */
+    const BOOLEAN reset = device_power_state != PowerDeviceD0 &&
+                          action_type == PowerActionShutdownReset;
+    const BOOLEAN resume = device_power_state == PowerDeviceD0;
+    PCWSTR slot;
+    if (device_uid == (ULONG)-1)
+        slot = resume ? L"AdapterPowerD0Trace" :
+            (reset ? L"AdapterShutdownResetTrace" : L"AdapterPowerTransitionTrace");
+    else
+        slot = resume ? L"ChildPowerD0Trace" :
+            (reset ? L"ChildShutdownResetTrace" : L"ChildPowerTransitionTrace");
+    osvgpu_wddm_record_restart_callback(slot, STATUS_SUCCESS, device_uid,
+                                        (ULONG)device_power_state, (ULONG)action_type);
     return STATUS_SUCCESS;
 }
 

@@ -162,6 +162,27 @@ static void osvgpu_wddm_record_qword(const wchar_t *name, ULONGLONG value)
     if (wcscmp(name, L"RingInheritedDescriptorTrace") == 0)
         inherited_descriptor = (unsigned)value;
 }
+#define APIENTRY
+#define IN_CONST_PVOID const void *
+#define IN_ULONG ULONG
+#define IN_DEVICE_POWER_STATE unsigned
+#define IN_POWER_ACTION unsigned
+#define PowerDeviceD0 1u
+#define PowerDeviceD3 4u
+#define PowerActionSleep 2u
+#define PowerActionShutdownReset 5u
+#define REG_BINARY 3u
+typedef int BOOLEAN;
+typedef ULONG D3DDDI_VIDEO_PRESENT_TARGET_ID;
+typedef struct { ULONG untouched; } DXGK_DISPLAY_INFORMATION, *PDXGK_DISPLAY_INFORMATION;
+static const wchar_t *restart_name;
+static uint32_t restart_words[8];
+static void osvgpu_wddm_record_value(PCWSTR name, ULONG type, PVOID data, ULONG size)
+{
+    assert(type == REG_BINARY && size == sizeof(restart_words));
+    restart_name = name;
+    memcpy(restart_words, data, size);
+}
 static void *osvgpu_wddm_alloc_page(void)
 {
     assert(allocated < RTL_NUMBER_OF(startup_pages) && startup_pages[allocated]);
@@ -468,8 +489,51 @@ static void check_one_stale_descriptor(unsigned offset)
     *descriptor = 0;
 }
 
+static void expect_restart_callback(PCWSTR name, NTSTATUS status,
+                                    ULONG uid, ULONG state, ULONG action)
+{
+    assert(wcscmp(restart_name, name) == 0);
+    assert(restart_words[0] == 1 && restart_words[1] == 0);
+    assert(restart_words[2] == 1 && restart_words[3] == (ULONG)status);
+    assert(restart_words[4] == uid && restart_words[5] == state);
+    assert(restart_words[6] == action && restart_words[7] == 0);
+}
+static void test_restart_observation(void)
+{
+    int context = 0;
+    DXGK_DISPLAY_INFORMATION display = {0xabcdef};
+    assert(osvgpu_wddm_set_power_state(&context, (ULONG)-1, PowerDeviceD3,
+                                      PowerActionShutdownReset) == STATUS_SUCCESS);
+    expect_restart_callback(L"AdapterShutdownResetTrace", STATUS_SUCCESS,
+                            (ULONG)-1, PowerDeviceD3, PowerActionShutdownReset);
+    assert(osvgpu_wddm_set_power_state(&context, (ULONG)-1, PowerDeviceD0,
+                                      PowerActionShutdownReset) == STATUS_SUCCESS);
+    expect_restart_callback(L"AdapterPowerD0Trace", STATUS_SUCCESS,
+                            (ULONG)-1, PowerDeviceD0, PowerActionShutdownReset);
+    assert(osvgpu_wddm_set_power_state(&context, 7, PowerDeviceD3,
+                                      PowerActionShutdownReset) == STATUS_SUCCESS);
+    expect_restart_callback(L"ChildShutdownResetTrace", STATUS_SUCCESS,
+                            7, PowerDeviceD3, PowerActionShutdownReset);
+    assert(osvgpu_wddm_set_power_state(NULL, 7, PowerDeviceD3, PowerActionSleep) ==
+           STATUS_SUCCESS);
+    expect_restart_callback(L"ChildPowerTransitionTrace", STATUS_SUCCESS,
+                            7, PowerDeviceD3, PowerActionSleep);
+    assert(osvgpu_wddm_stop_and_release_post_display(&context, 0, &display) ==
+           STATUS_NOT_SUPPORTED);
+    expect_restart_callback(L"StopReleasePostDisplayTrace", STATUS_NOT_SUPPORTED, 0, 0, 0);
+    assert(osvgpu_wddm_stop_and_release_post_display(&context, 1, &display) ==
+           STATUS_INVALID_PARAMETER);
+    expect_restart_callback(L"StopReleasePostDisplayTrace", STATUS_INVALID_PARAMETER, 1, 0, 0);
+    assert(osvgpu_wddm_stop_and_release_post_display(NULL, 0, &display) ==
+           STATUS_INVALID_PARAMETER);
+    assert(osvgpu_wddm_stop_and_release_post_display(&context, 0, NULL) ==
+           STATUS_INVALID_PARAMETER);
+    assert(display.untouched == 0xabcdef);
+}
+
 int main(void)
 {
+    test_restart_observation();
     int send, recv, message, timer;
     osvgpu_wddm_adapter adapter = {
         .send_page = &send, .message_page = &message, .send_pfn = 1
@@ -544,6 +608,9 @@ int main(void)
             function("static NTSTATUS osvgpu_wddm_rpc_guest_info("),
             function("static VOID osvgpu_wddm_stop_graphics_completion("),
             function("static void osvgpu_wddm_record_teardown_status("),
+            function("static void osvgpu_wddm_record_restart_callback("),
+            function("static NTSTATUS APIENTRY osvgpu_wddm_stop_and_release_post_display("),
+            function("static NTSTATUS APIENTRY osvgpu_wddm_set_power_state("),
             function("static NTSTATUS NTAPI osvgpu_wddm_stop_device("),
             function("static NTSTATUS NTAPI osvgpu_wddm_remove_device("),
             start,
