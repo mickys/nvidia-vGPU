@@ -32,6 +32,7 @@ typedef struct { UINT NodeOrdinal, EngineOrdinal, CurrentFence; }
 typedef struct {
     UINT InterruptType;
     struct { UINT SubmissionFenceId, NodeOrdinal, EngineOrdinal; } DmaCompleted;
+    struct { UINT PreemptionFenceId, LastCompletedFenceId, NodeOrdinal, EngineOrdinal; } DmaPreempted;
     struct { UINT FaultedFenceId, NodeOrdinal, EngineOrdinal; NTSTATUS Status; } DmaFaulted;
 } DXGKARGCB_NOTIFY_INTERRUPT_DATA;
 
@@ -55,6 +56,8 @@ typedef struct {
     int graphics_completion_last_semaphore, graphics_completion_last_gpget;
     int graphics_submit_expected_gpget, graphics_dpc_notify_count;
     int graphics_submit_active, graphics_queued_fault_fence;
+    int preempt_pending, preempt_report_inflight, preempt_reports, preempt_notify_status;
+    UINT preempt_fence_id;
     int graphics_queued_fault_status, graphics_queued_fault_notify;
     PEX_TIMER graphics_completion_timer;
     PVOID graphics_push_page, graphics_userd_page;
@@ -71,6 +74,8 @@ typedef struct {
 #define STATUS_INVALID_PARAMETER (-3)
 #define DXGK_INTERRUPT_DMA_COMPLETED 1
 #define DXGK_INTERRUPT_DMA_FAULTED 2
+#define DXGK_INTERRUPT_DMA_PREEMPTED 3
+#define STATUS_DEVICE_NOT_READY (-4)
 #define OSVGPU_GRAPHICS_SEMA_CPU_OFF 0
 #define OSVGPU_USERD_GPGET_OFF 0
 #define OSVGPU_HOST_SEMA_C 0xfaceu
@@ -93,6 +98,9 @@ static int fail_sync, skip_sync, pause_timer, pause_query, fail_fault_sync;
 static int next_start_calls, timer_rearms, snapshots, timeout_snapshots;
 static UINT notified_fence, faulted_fence;
 static int completion_before_fault;
+static UINT preempted_fence, preempt_completed_fence;
+static void (*before_sync)(void);
+static osvgpu_wddm_adapter *preempt_race_adapter;
 
 static void notify(PVOID device, DXGKARGCB_NOTIFY_INTERRUPT_DATA *data)
 {
@@ -102,6 +110,10 @@ static void notify(PVOID device, DXGKARGCB_NOTIFY_INTERRUPT_DATA *data)
         assert(data->DmaFaulted.Status == STATUS_UNSUCCESSFUL);
         faulted_fence = data->DmaFaulted.FaultedFenceId;
         completion_before_fault = notified_fence == 8;
+    } else if (data->InterruptType == DXGK_INTERRUPT_DMA_PREEMPTED) {
+        assert(data->DmaPreempted.NodeOrdinal == 0 && data->DmaPreempted.EngineOrdinal == 0);
+        preempted_fence = data->DmaPreempted.PreemptionFenceId;
+        preempt_completed_fence = data->DmaPreempted.LastCompletedFenceId;
     } else {
         assert(data->InterruptType == DXGK_INTERRUPT_DMA_COMPLETED);
         assert(data->DmaCompleted.NodeOrdinal == 0 && data->DmaCompleted.EngineOrdinal == 0);
@@ -112,7 +124,8 @@ static void notify(PVOID device, DXGKARGCB_NOTIFY_INTERRUPT_DATA *data)
 
 static BOOLEAN queue_dpc(PVOID device)
 {
-    assert(device == NULL && irql == 3 && interrupts == requests + 1);
+    assert(device == NULL && (irql == 3 || (irql <= 2 && preempted_fence)) &&
+           interrupts == requests + 1);
     ++requests;
     if (queued)
         return FALSE;
@@ -136,6 +149,11 @@ static NTSTATUS synchronize(PVOID device, BOOLEAN (*callback)(PVOID),
     if ((irql == 2 && pause_timer) || (irql == 0 && pause_query)) {
         pthread_barrier_wait(&timer_waiting);
         pthread_barrier_wait(&resume_timer);
+    }
+    if (before_sync) {
+        void (*hook)(void) = before_sync;
+        before_sync = NULL;
+        hook();
     }
     if (fail_sync || (fail_fault_sync && requests == 2))
         return STATUS_UNSUCCESSFUL;
@@ -180,10 +198,7 @@ static NTSTATUS osvgpu_wddm_start_graphics_packet(
     return STATUS_UNSUCCESSFUL;
 }
 
-static void osvgpu_wddm_finish_preemption(osvgpu_wddm_adapter *adapter)
-{
-    assert(irql == 2 && !adapter->graphics_queue_count);
-}
+static NTSTATUS osvgpu_wddm_finish_preemption(osvgpu_wddm_adapter *adapter);
 
 static void osvgpu_wddm_queue_graphics_snapshot(osvgpu_wddm_adapter *adapter)
 {
@@ -307,6 +322,34 @@ static void query_between_polls(osvgpu_wddm_adapter *adapter, ULONG *push, ULONG
     assert(query.CurrentFence == 7 && interrupts == 1);
 }
 
+static void query_new_completion(void)
+{
+    QUERY_FENCE query = {0};
+
+    /* Inject the next packet's real marker reads before preemption sync. */
+    preempt_race_adapter->graphics_pending_fence_id = 8;
+    preempt_race_adapter->graphics_submit_active = 1;
+    assert(osvgpu_wddm_query_fence(preempt_race_adapter, &query) == STATUS_SUCCESS);
+    assert(query.CurrentFence == 8 && notified_fence == 8 && requests == 2);
+}
+
+static void preempt_query_race(osvgpu_wddm_adapter *adapter)
+{
+    QUERY_FENCE query = {0};
+    assert(osvgpu_wddm_query_fence(adapter, &query) == STATUS_SUCCESS);
+    assert(query.CurrentFence == 7 && notified_fence == 7 && requests == 1);
+    adapter->graphics_queue_count = 0;
+    adapter->graphics_submit_active = 0;
+    adapter->preempt_pending = TRUE;
+    adapter->preempt_fence_id = 20;
+    preempt_race_adapter = adapter;
+    before_sync = query_new_completion;
+    assert(osvgpu_wddm_finish_preemption(adapter) == STATUS_SUCCESS);
+    assert(preempted_fence == 20 && preempt_completed_fence == 8);
+    assert(!adapter->preempt_pending && requests == 3 && interrupts == 3);
+    puts("Query reported DMA fence 8 before preemption 20 reported LastCompletedFenceId 8");
+}
+
 int main(int argc, char **argv)
 {
     ULONG push[9] = {[8] = OSVGPU_HOST_SEMA_C};
@@ -328,6 +371,10 @@ int main(int argc, char **argv)
     }
     if (argc > 1 && !strcmp(argv[1], "timer-wins")) {
         query_between_polls(&adapter, push, &get, 1);
+        return 0;
+    }
+    if (argc > 1 && !strcmp(argv[1], "preempt-query-race")) {
+        preempt_query_race(&adapter);
         return 0;
     }
     fail_fault_sync = argc > 1;
@@ -401,7 +448,7 @@ int main(int argc, char **argv)
 
 def fixture(source):
     report = source.split("typedef struct osvgpu_wddm_fence_report_context", 1)[1]
-    report = report.split("typedef struct osvgpu_wddm_preempt_report_context", 1)[0]
+    report = report.split("static NTSTATUS osvgpu_wddm_notify_completed_fence(", 1)[0]
     notify = source.rsplit("static NTSTATUS osvgpu_wddm_notify_completed_fence(", 1)[1]
     notify = notify.split("static NTSTATUS APIENTRY osvgpu_wddm_reset_timeout_unavailable", 1)[0]
     timer = source.split("typedef struct osvgpu_wddm_fault_report", 1)[1]
@@ -428,3 +475,4 @@ if __name__ == "__main__":
         subprocess.run([binary, "fail-fault-sync"], check=True)
         subprocess.run([binary, "between-polls"], check=True)
         subprocess.run([binary, "timer-wins"], check=True)
+        subprocess.run([binary, "preempt-query-race"], check=True)

@@ -8139,7 +8139,7 @@ static BOOLEAN osvgpu_wddm_report_completed_fence(PVOID context)
 
 typedef struct osvgpu_wddm_preempt_report_context {
     osvgpu_wddm_adapter *adapter;
-    UINT fence_id, completed_fence_id;
+    UINT fence_id;
 } osvgpu_wddm_preempt_report_context;
 
 static BOOLEAN osvgpu_wddm_report_preemption(PVOID context)
@@ -8148,16 +8148,16 @@ static BOOLEAN osvgpu_wddm_report_preemption(PVOID context)
     osvgpu_wddm_fence_report_context completed;
     DXGKARGCB_NOTIFY_INTERRUPT_DATA data = {0};
     osvgpu_wddm_adapter *adapter = report->adapter;
-    /* A completion DPC can have retired the final packet but not notified
-     * VidSch yet. Publish that completion before the preemption notification. */
-    if (report->completed_fence_id != 0) {
-        completed.adapter = adapter;
-        completed.fence_id = report->completed_fence_id;
-        (void)osvgpu_wddm_report_completed_fence(&completed);
-    }
+    /* Select and publish the completed DMA fence inside the same
+     * interrupt serialization as the preemption notification. A query
+     * can publish a newer fence after we select the preemption request. */
+    completed.adapter = adapter;
+    completed.fence_id = 0;
+    if (!osvgpu_wddm_report_completed_fence(&completed))
+        return FALSE;
     data.InterruptType = DXGK_INTERRUPT_DMA_PREEMPTED;
     data.DmaPreempted.PreemptionFenceId = report->fence_id;
-    data.DmaPreempted.LastCompletedFenceId = report->completed_fence_id;
+    data.DmaPreempted.LastCompletedFenceId = completed.fence_id;
     data.DmaPreempted.NodeOrdinal = 0;
     data.DmaPreempted.EngineOrdinal = 0;
     adapter->dxgk.DxgkCbNotifyInterrupt(adapter->dxgk.DeviceHandle, &data);
@@ -8182,8 +8182,6 @@ static NTSTATUS osvgpu_wddm_finish_preemption(osvgpu_wddm_adapter *adapter)
     InterlockedExchange(&adapter->preempt_report_inflight, 1);
     report.adapter = adapter;
     report.fence_id = adapter->preempt_fence_id;
-    report.completed_fence_id = (UINT)InterlockedCompareExchange64(
-        &adapter->graphics_completed_fence_id, 0, 0);
     KeReleaseSpinLock(&adapter->graphics_submit_lock, old_irql);
     if (adapter->dxgk.DxgkCbSynchronizeExecution == NULL ||
         adapter->dxgk.DxgkCbNotifyInterrupt == NULL) {
