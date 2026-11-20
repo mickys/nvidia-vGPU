@@ -34,7 +34,9 @@ static HRESULT osvgpu_draw_textures(osvgpu_umd_device *device,
                 return DXGI_ERROR_UNSUPPORTED;
             const BOOL bc3 = (r->desc.flags &
                 (OSVGPU_UMD_RESOURCE_LINEAR_BC3 | OSVGPU_UMD_RESOURCE_TILED_BC3)) != 0;
-            if (bc3 ? stage != 1 || slot != 0 || !(p->sampler_mask & 1u) ||
+            /* Typed BC3 sRGB view qualification ends before draw submission. */
+            if (bc3 ? r->desc.format == OSVGPU_DXGI_FORMAT_BC3_UNORM_SRGB ||
+                    stage != 1 || slot != 0 || !(p->sampler_mask & 1u) ||
                     !osvgpu_bc3_srv_supported(r, v->format, v->first_mip,
                         v->mip_count, v->first_layer, v->layer_count) : !bc1 && r->linear_mip_count)
                 return DXGI_ERROR_UNSUPPORTED;

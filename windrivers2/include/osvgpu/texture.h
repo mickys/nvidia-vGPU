@@ -17,7 +17,8 @@ static inline uint32_t osvgpu_color_texture_word(uint32_t format)
     const int bgrx = osvgpu_bgrx8_format(format);
     const int bgra = bgrx || format == OSVGPU_ESCAPE_FORMAT_B8G8R8A8_UNORM;
     const uint32_t size = fp32 ? 1u : fp16 ? 3u : format == OSVGPU_DXGI_FORMAT_RGB10A2_UNORM ? 9u :
-        format == OSVGPU_DXGI_FORMAT_BC3_UNORM ? 0x26u : /* DXT45 */
+        (format == OSVGPU_DXGI_FORMAT_BC3_UNORM ||
+         format == OSVGPU_DXGI_FORMAT_BC3_UNORM_SRGB) ? 0x26u : /* DXT45 */
         format == OSVGPU_DXGI_FORMAT_BC1_UNORM_SRGB ? 0x24u : 8u; /* DXT1 */
     const uint32_t type = (fp32 || fp16) ? 7u : 2u; /* NUM_FLOAT / NUM_UNORM */
     return size | (type << 7) | (type << 10) | (type << 13) | (type << 16) |
@@ -126,8 +127,9 @@ static inline int osvgpu_texture_header(const struct osvgpu_draw_allocation *a,
 static inline int osvgpu_bc_pitch_texture_header(const struct osvgpu_draw_allocation *a,
     uint32_t format, uint32_t first, uint32_t count, uint32_t output[8])
 {
-    const int srgb = format == OSVGPU_DXGI_FORMAT_BC1_UNORM_SRGB;
-    const uint32_t storage = srgb ? OSVGPU_UMD_RESOURCE_LINEAR_BC1_SRGB :
+    const int bc1 = format == OSVGPU_DXGI_FORMAT_BC1_UNORM_SRGB;
+    const int srgb = bc1 || format == OSVGPU_DXGI_FORMAT_BC3_UNORM_SRGB;
+    const uint32_t storage = bc1 ? OSVGPU_UMD_RESOURCE_LINEAR_BC1_SRGB :
         OSVGPU_UMD_RESOURCE_LINEAR_BC3;
     /* NIL constrains pre-Hopper addresses to 48 bits. Keep the existing
      * C997 pitch address range for the legacy BC3 caller. */
@@ -472,13 +474,15 @@ int osvgpu_indexed_draw_prepare(const struct osvgpu_wddm_indexed_draw *,
 static inline int osvgpu_resource_view_header(const struct osvgpu_draw_allocation *a,
     const struct osvgpu_buffer_view *v,uint32_t output[8])
 {
-    if (!a) return -1;
+    if (!a || !v) return -1;
     if (v->format == OSVGPU_TEXTURE_ARRAY_VIEW)
         return osvgpu_array_texture_header(a,v,output);
     if (a->flags == OSVGPU_UMD_RESOURCE_BUFFER)
         return osvgpu_buffer_texture_header(a,v->format,v->first,v->count,output);
     if (v->format == OSVGPU_DXGI_FORMAT_BC1_UNORM_SRGB)
         return osvgpu_bc1_srgb_texture_header(a,v->first,v->count,output);
+    if (v->format == OSVGPU_DXGI_FORMAT_BC3_UNORM_SRGB)
+        return osvgpu_bc_pitch_texture_header(a,v->format,v->first,v->count,output);
     if (v->format == OSVGPU_DXGI_FORMAT_BC3_UNORM) {
         if (a->flags & OSVGPU_UMD_RESOURCE_TILED_BC3)
             return osvgpu_bc3_mip_texture_header(a,v->first,v->count,output);

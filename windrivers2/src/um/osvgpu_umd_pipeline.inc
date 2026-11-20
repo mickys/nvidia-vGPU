@@ -262,7 +262,18 @@ static BOOL osvgpu_bc3_srv_supported(const osvgpu_umd_resource *r,
 {
     struct osvgpu_mip_layout layout;
     if (r->bind_flags != D3D10_DDI_BIND_SHADER_RESOURCE ||
-        format != DXGI_FORMAT_BC3_UNORM || first_layer || layer_count != 1)
+        r->desc.format != (UINT)format || first_layer || layer_count != 1)
+        return FALSE;
+#if OSVGPU_INTERNAL_BC3_SRGB_SRV
+    if (format == DXGI_FORMAT_BC3_UNORM_SRGB)
+        return r->device->adapter &&
+            (r->device->adapter->adapter_info.features & OSVGPU_UMD_FEATURE_BC3_SRGB_STORAGE) &&
+            !first_mip && mip_count == 1 &&
+            r->desc.flags == (OSVGPU_UMD_RESOURCE_LINEAR_BC3 |
+                             (1u << OSVGPU_UMD_RESOURCE_MIP_SHIFT)) &&
+            !osvgpu_bc_layout_from_resource(&r->desc, &layout);
+#endif
+    if (format != DXGI_FORMAT_BC3_UNORM)
         return FALSE;
     if (r->desc.flags & OSVGPU_UMD_RESOURCE_TILED_BC3)
         return osvgpu_bc3_mip_sample_capable(r->device) &&
