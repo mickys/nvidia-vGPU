@@ -269,7 +269,7 @@ static HRESULT osvgpu_build_draw_internal(osvgpu_umd_device *device,UINT count,U
         view->resource->desc.flags == OSVGPU_UMD_RESOURCE_RGBA8_4X;
     const UINT active_samples = device->sample_mask & (msaa ? 0xfu : 1u);
     if (!active_samples) return S_OK;
-    if (msaa && (view->format != DXGI_FORMAT_R8G8B8A8_UNORM || device->render_target_count != 1 ||
+    if (msaa && (device->render_target_count != 1 ||
         (device->raster_state && device->raster_state->desc.FillMode != D3D10_DDI_FILL_SOLID) ||
         (device->topology != D3D10_DDI_PRIMITIVE_TOPOLOGY_TRIANGLELIST &&
          device->topology != D3D10_DDI_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP)))

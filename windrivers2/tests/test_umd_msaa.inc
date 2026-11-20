@@ -24,7 +24,9 @@ static BOOL depth_fail_render, depth_retry_pending, depth_fail_wait;
 static osvgpu_wddm_command depth_retry_command;
 static osvgpu_umd_resource_desc depth_desc;
 static uint32_t *depth_samples;
-static BOOL depth_draw_fixture;
+static BOOL depth_draw_fixture, srgb_target_fixture, srgb_target_live, srgb_target_resident;
+static uint8_t srgb_target_samples[5][9][4][4];
+#define SRGB_TARGET_ALLOCATION 524
 static unsigned srgb_allocations, srgb_deallocations, srgb_lock_attempts, srgb_unlocks;
 static unsigned srgb_locked;
 static BOOL srgb_fail_write;
@@ -98,6 +100,11 @@ static HRESULT APIENTRY resident_msaa(HANDLE handle, D3DDDI_MAKERESIDENT *args)
 {
     assert(handle == (HANDLE)2 && args->hPagingQueue == 4 && args->NumAllocations == 1);
     const D3DKMT_HANDLE allocation = *args->AllocationList;
+    if (allocation == SRGB_TARGET_ALLOCATION) {
+        assert(srgb_target_live && !srgb_target_resident);
+        srgb_target_resident = TRUE;
+        return S_OK;
+    }
     if (allocation >= 510) {
         assert(allocation == live_depth_allocation && !depth_waits && depth_fail_wait &&
             depth_residency_refs == depth_evictions);
@@ -122,6 +129,11 @@ static HRESULT APIENTRY evict_msaa(HANDLE handle, D3DDDICB_EVICT *args)
 {
     assert(handle == (HANDLE)2 && args->NumAllocations == 1);
     const D3DKMT_HANDLE allocation = *args->AllocationList;
+    if (allocation == SRGB_TARGET_ALLOCATION) {
+        assert(srgb_target_live && srgb_target_resident);
+        srgb_target_resident = FALSE;
+        return S_OK;
+    }
     if (allocation >= 510) {
         assert(allocation == live_depth_allocation && depth_waits == 2 &&
             depth_residency_refs == depth_evictions + 1);
@@ -193,6 +205,14 @@ static HRESULT APIENTRY allocate_msaa(HANDLE handle, D3DDDICB_ALLOCATE *args)
     const osvgpu_umd_resource_desc *desc = info->pPrivateDriverData;
     assert(info->PrivateDriverDataSize == sizeof(*desc) && !info->Flags.Primary);
     const ULONG_PTR runtime = (ULONG_PTR)args->hResource;
+    if (runtime == 15) {
+        assert(!srgb_target_live && desc->flags == OSVGPU_UMD_RESOURCE_RGBA8_4X &&
+            desc->format == DXGI_FORMAT_R8G8B8A8_UNORM && desc->width == 9 &&
+            desc->height == 5 && desc->pitch == 128 && desc->allocation_bytes == 4096);
+        srgb_target_live = TRUE;
+        info->hAllocation = SRGB_TARGET_ALLOCATION;
+        return S_OK;
+    }
     if (runtime >= 11 && runtime <= 14) {
         const UINT expected_flags[] = {OSVGPU_UMD_RESOURCE_RGBA8_4X, OSVGPU_UMD_RESOURCE_RGBA8_4X,
             OSVGPU_UMD_RESOURCE_TILED_MIPS | (1u << OSVGPU_UMD_RESOURCE_MIP_SHIFT), 0};
@@ -276,6 +296,11 @@ static HRESULT APIENTRY deallocate_msaa(HANDLE handle, const D3DDDICB_DEALLOCATE
 {
     assert(handle == (HANDLE)2);
     const ULONG_PTR runtime = (ULONG_PTR)args->hResource;
+    if (runtime == 15) {
+        assert(srgb_target_live && !srgb_target_resident);
+        srgb_target_live = FALSE;
+        return S_OK;
+    }
     if (runtime >= 11 && runtime <= 14) {
         assert(runtime == 11 + srgb_deallocations && srgb_deallocations < srgb_allocations && !srgb_locked);
         ++srgb_deallocations;
@@ -619,14 +644,19 @@ static HRESULT draw_depth_msaa(HANDLE handle, const D3DDDICB_RENDER *args)
 {
     const struct osvgpu_wddm_draw *draw = &msaa_command;
     assert(handle == (HANDLE)2 && args->hContext == (HANDLE)3);
-    assert(args->CommandLength == sizeof(*draw) && args->NumAllocations == 4);
+    const BOOL with_depth = draw->depth_control != 0;
+    assert(args->CommandLength == sizeof(*draw) && args->NumAllocations == (with_depth ? 4u : 3u));
     assert(draw->target == 0 && draw->vs == 1 && draw->ps == 2 && draw->count == 3 &&
-        draw->width == 9 && draw->height == 5 && draw->format == DXGI_FORMAT_R8G8B8A8_UNORM);
-    assert(msaa_refs[0].WriteOperation && msaa_refs[0].hAllocation == 501 &&
-        msaa_refs[3].hAllocation == live_depth_allocation);
-    assert((draw->depth_control & OSVGPU_DRAW_DEPTH_INDEX_MASK) == 4 &&
-        !(draw->depth_control & OSVGPU_DRAW_STENCIL_ENABLE));
-    assert(msaa_refs[3].WriteOperation == !!(draw->depth_control & OSVGPU_DRAW_DEPTH_WRITE));
+        draw->width == 9 && draw->height == 5 && draw->format ==
+        (srgb_target_fixture ? DXGI_FORMAT_R8G8B8A8_UNORM_SRGB : DXGI_FORMAT_R8G8B8A8_UNORM));
+    assert(msaa_refs[0].WriteOperation &&
+        msaa_refs[0].hAllocation == (srgb_target_fixture ? SRGB_TARGET_ALLOCATION : 501));
+    if (with_depth) {
+        assert(msaa_refs[3].hAllocation == live_depth_allocation &&
+            (draw->depth_control & OSVGPU_DRAW_DEPTH_INDEX_MASK) == 4 &&
+            !(draw->depth_control & OSVGPU_DRAW_STENCIL_ENABLE));
+        assert(msaa_refs[3].WriteOperation == !!(draw->depth_control & OSVGPU_DRAW_DEPTH_WRITE));
+    } else assert(srgb_target_fixture);
     const struct osvgpu_draw_allocation alloc[] = {
         {0x100000, 4096, OSVGPU_UMD_RESOURCE_RGBA8_4X, 9, 5, 128, DXGI_FORMAT_R8G8B8A8_UNORM},
         {0x110000, 4096, OSVGPU_UMD_RESOURCE_BUFFER, 1024, 1, 1024, 0},
@@ -636,7 +666,7 @@ static HRESULT draw_depth_msaa(HANDLE handle, const D3DDDICB_RENDER *args)
     };
     uint32_t push[OSVGPU_C997_DRAW_MAX_DWORDS];
     size_t words = 0;
-    assert(!osvgpu_encode_c997_draw(draw, alloc, ARRAYSIZE(alloc), push, ARRAYSIZE(push), &words));
+    assert(!osvgpu_encode_c997_draw(draw, alloc, args->NumAllocations, push, ARRAYSIZE(push), &words));
     size_t before_draw = 0;
     for (size_t i = 0; i < words;) {
         const uint32_t header = push[i];
@@ -652,8 +682,17 @@ static HRESULT draw_depth_msaa(HANDLE handle, const D3DDDICB_RENDER *args)
         i += 1 + ((header >> 16) & 0x1fff);
     }
     assert(before_draw);
-    check_msaa_target(push, before_draw);
-    assert(msaa_method(push, before_draw, 0x0fe4) == 0x130000 &&
+    if (srgb_target_fixture) {
+        assert(msaa_method(push, before_draw, 0x0810) == 0xd6 &&
+            msaa_method(push, before_draw, 0x0808) == 32 &&
+            msaa_method(push, before_draw, 0x080c) == 10 &&
+            msaa_method(push, before_draw, 0x0814) == 0 &&
+            msaa_method(push, before_draw, 0x081c) == 512 &&
+            msaa_method(push, before_draw, 0x15d0) == 2);
+    } else {
+        check_msaa_target(push, before_draw);
+    }
+    if (with_depth) assert(msaa_method(push, before_draw, 0x0fe4) == 0x130000 &&
         msaa_method(push, before_draw, 0x0fe8) == 0x16 &&
         msaa_method(push, before_draw, 0x0fec) == 0 &&
         msaa_method(push, before_draw, 0x0ff0) == 512 &&
@@ -665,7 +704,7 @@ static HRESULT draw_depth_msaa(HANDLE handle, const D3DDDICB_RENDER *args)
         msaa_method(push, before_draw, 0x12cc) == 1 &&
         msaa_method(push, before_draw, 0x130c) == 0x201);
     const unsigned writes = msaa_method(push, before_draw, 0x12e8);
-    assert(writes == !!msaa_refs[3].WriteOperation);
+    assert(writes == (with_depth && !!msaa_refs[3].WriteOperation));
     const unsigned mask = msaa_method(push, before_draw, 0x0fbc);
     for (unsigned parity = 0; parity < 4; ++parity) {
         assert(msaa_method(push, before_draw, 0x0fbc + 4 * parity) == mask);
@@ -679,7 +718,15 @@ static HRESULT draw_depth_msaa(HANDLE handle, const D3DDDICB_RENDER *args)
             for (unsigned sample = 0; sample < 4; ++sample) {
                 if (!(mask & (1u << sample)) || (x == 4 && (sample & 1))) continue;
                 uint32_t *depth = &depth_samples[(2 * y + sample / 2) * 32 + 2 * x + sample % 2];
-                if (!(*depth & 0xffffffu)) continue;
+                if (with_depth && !(*depth & 0xffffffu)) continue;
+                if (srgb_target_fixture) {
+                    static const double shader_color[] = {0.25, 0.5, 0.75, 0.25};
+                    for (unsigned channel = 0; channel < 4; ++channel) {
+                        const double v = shader_color[channel];
+                        const double encoded = channel == 3 ? v : 1.055 * pow(v, 1.0 / 2.4) - 0.055;
+                        srgb_target_samples[y][x][sample][channel] = (uint8_t)(encoded * 255.0 + 0.5);
+                    }
+                }
                 ++depth_draw_hits;
                 if (writes) *depth &= 0xff000000u;
             }
@@ -692,8 +739,9 @@ static HRESULT APIENTRY render_msaa(HANDLE handle, D3DDDICB_RENDER *args)
     assert(!args->CommandOffset && !args->NumPatchLocations && !msaa_locked);
     if (msaa_command.operation == OSVGPU_WDDM_COMMAND_CLEAR_DEPTH)
         return check_depth_clear_packet(handle, args);
-    if (depth_draw_fixture && msaa_command.operation == OSVGPU_WDDM_COMMAND_DRAW &&
-        msaa_command.depth_control)
+    if (msaa_command.operation == OSVGPU_WDDM_COMMAND_DRAW &&
+        ((depth_draw_fixture && msaa_command.depth_control) ||
+         (srgb_target_fixture && msaa_refs[0].hAllocation == SRGB_TARGET_ALLOCATION)))
         return draw_depth_msaa(handle, args);
     if (msaa_release)
         return msaa_command.operation == OSVGPU_WDDM_COMMAND_CLEAR_TARGET ?
@@ -830,7 +878,8 @@ static D3D10DDI_HSHADER create_compiled_msaa_shader(D3D10DDI_DEVICEFUNCS *funcs,
     D3D10DDI_HDEVICE handle, BOOL vertex)
 {
     const D3D10DDI_HSHADER shader_handle = create_compiled_test_shader(funcs, handle,
-        vertex, osvgpu_rgba8_4x_shader, vertex ? "vs" : "ps");
+        vertex, vertex ? osvgpu_rgba8_4x_shader :
+            "float4 ps() : SV_Target { return float4(0.25,0.5,0.75,0.25); }", vertex ? "vs" : "ps");
     const osvgpu_umd_shader *shader = shader_handle.pDrvPrivate;
     const unsigned slot = vertex ? 0 : 1;
     printf("%s native status=0x%08lx\n", vertex ? "VS" : "PS", (unsigned long)shader->native_status);
@@ -1226,43 +1275,52 @@ static void test_paired_depth_msaa(D3D10DDI_DEVICEFUNCS *funcs, D3D10DDI_HDEVICE
     assert(depth_samples);
     for (UINT i = 0; i < depth_desc.allocation_bytes / 4; ++i) depth_samples[i] = 0x53ffffffu;
     funcs->pfnSetBlendState(handle, (D3D10DDI_HBLENDSTATE){0}, NULL, UINT_MAX);
-    const D3D10DDI_HDEPTHSTENCILVIEW unregistered_dsv = {(void *)(uintptr_t)1};
-    const D3D10DDI_HRENDERTARGETVIEW unregistered_rtv = {(void *)(uintptr_t)1};
-    funcs->pfnSetRenderTargets(handle, &color, 1, 0, no_depth);
-    msaa_expected_mask = 15;
-    const UINT color_draws = msaa_draws;
-    funcs->pfnSetRenderTargets(handle, &color, 1, 0, unregistered_dsv);
-    assert(FAILED(device->last_error) && !device->depth_view &&
-        device->render_target_count == 1 && device->render_targets[0] == color.pDrvPrivate);
-    funcs->pfnDraw(handle, 3, 0);
-    assert(msaa_draws == color_draws && !device->render_pending);
-    assert(device->depth_4x_bind_rejected);
-    funcs->pfnSetRenderTargets(handle, &color, 1, 0, no_depth);
-    funcs->pfnDraw(handle, 3, 0);
-    assert(msaa_draws == color_draws + 1 && device->last_error == S_OK);
-
-    funcs->pfnSetRenderTargets(handle, &color, 1, 0, dsv);
-    assert(device->depth_view == &view && !device->depth_4x_bind_rejected);
-    const D3D10DDI_HRENDERTARGETVIEW *const invalid_views[] = {
-        &unregistered_rtv, NULL, &color
-    };
-    const UINT invalid_counts[] = {1, 1, 9};
-    for (UINT i = 0; i < ARRAYSIZE(invalid_views); ++i) {
-        funcs->pfnSetRenderTargets(handle, invalid_views[i], invalid_counts[i], 0,
-            i == 2 ? no_depth : dsv);
-        assert(FAILED(device->last_error) && device->depth_4x_bind_rejected &&
-            device->depth_view == &view && device->render_target_count == 1 &&
-            device->render_targets[0] == color.pDrvPrivate);
+    depth_draws = 0;
+    if (!srgb_target_fixture) {
+        const D3D10DDI_HDEPTHSTENCILVIEW unregistered_dsv = {(void *)(uintptr_t)1};
+        const D3D10DDI_HRENDERTARGETVIEW unregistered_rtv = {(void *)(uintptr_t)1};
+        funcs->pfnSetRenderTargets(handle, &color, 1, 0, no_depth);
+        msaa_expected_mask = 15;
+        const UINT color_draws = msaa_draws;
+        funcs->pfnSetRenderTargets(handle, &color, 1, 0, unregistered_dsv);
+        assert(FAILED(device->last_error) && !device->depth_view &&
+            device->render_target_count == 1 && device->render_targets[0] == color.pDrvPrivate);
         funcs->pfnDraw(handle, 3, 0);
-        assert(!depth_draws && msaa_draws == color_draws + 1 && !device->render_pending);
+        assert(msaa_draws == color_draws && !device->render_pending);
+        assert(device->depth_4x_bind_rejected);
+        funcs->pfnSetRenderTargets(handle, &color, 1, 0, no_depth);
+        funcs->pfnDraw(handle, 3, 0);
+        assert(msaa_draws == color_draws + 1 && device->last_error == S_OK);
+
         funcs->pfnSetRenderTargets(handle, &color, 1, 0, dsv);
-        assert(!device->depth_4x_bind_rejected);
+        assert(device->depth_view == &view && !device->depth_4x_bind_rejected);
+        const D3D10DDI_HRENDERTARGETVIEW *const invalid_views[] = {
+            &unregistered_rtv, NULL, &color
+        };
+        const UINT invalid_counts[] = {1, 1, 9};
+        for (UINT i = 0; i < ARRAYSIZE(invalid_views); ++i) {
+            funcs->pfnSetRenderTargets(handle, invalid_views[i], invalid_counts[i], 0,
+                i == 2 ? no_depth : dsv);
+            assert(FAILED(device->last_error) && device->depth_4x_bind_rejected &&
+                device->depth_view == &view && device->render_target_count == 1 &&
+                device->render_targets[0] == color.pDrvPrivate);
+            funcs->pfnDraw(handle, 3, 0);
+            assert(!depth_draws && msaa_draws == color_draws + 1 && !device->render_pending);
+            funcs->pfnSetRenderTargets(handle, &color, 1, 0, dsv);
+            assert(!device->depth_4x_bind_rejected);
+        }
+        funcs->pfnSetRenderTargets(handle, &single, 1, 0, dsv);
+        assert(device->depth_view == &view && device->render_targets[0] == color.pDrvPrivate &&
+            device->depth_4x_bind_rejected && FAILED(device->last_error));
+        funcs->pfnDraw(handle, 3, 0);
+        assert(!depth_draws && !device->render_pending);
+    } else {
+        funcs->pfnSetRenderTargets(handle, &color, 1, 0, no_depth);
+        funcs->pfnDraw(handle, 3, 0);
+        assert(depth_draws == 1 && depth_draw_hits == 90);
+        depth_draws = 0;
+        memset(srgb_target_samples, 0xcd, sizeof(srgb_target_samples));
     }
-    funcs->pfnSetRenderTargets(handle, &single, 1, 0, dsv);
-    assert(device->depth_view == &view && device->render_targets[0] == color.pDrvPrivate &&
-        device->depth_4x_bind_rejected && FAILED(device->last_error));
-    funcs->pfnDraw(handle, 3, 0);
-    assert(!depth_draws && !device->render_pending);
     funcs->pfnSetRenderTargets(handle, &color, 1, 0, dsv);
     funcs->pfnClearDepthStencilView(handle, dsv, D3D10_DDI_CLEAR_DEPTH, 0.0f, 0);
     funcs->pfnDraw(handle, 3, 0);
@@ -1281,6 +1339,17 @@ static void test_paired_depth_msaa(D3D10DDI_DEVICEFUNCS *funcs, D3D10DDI_HDEVICE
         funcs->pfnSetBlendState(handle, (D3D10DDI_HBLENDSTATE){0}, NULL, 1u << sample);
         funcs->pfnDraw(handle, 3, 0);
         assert(depth_draws == 2 + sample && depth_draw_hits == (sample & 1 ? 20u : 25u));
+        if (srgb_target_fixture) {
+            const uint8_t encoded[] = {137, 188, 225, 64};
+            const uint8_t untouched[] = {0xcd, 0xcd, 0xcd, 0xcd};
+            for (UINT y = 0; y < 5; ++y)
+                for (UINT x = 0; x < 9; ++x)
+                    for (UINT i = 0; i < 4; ++i) {
+                        const BOOL written = i <= sample && (x < 4 || (x == 4 && !(i & 1)));
+                        assert(!memcmp(srgb_target_samples[y][x][i],
+                            written ? encoded : untouched, sizeof(encoded)));
+                    }
+        }
     }
     funcs->pfnSetBlendState(handle, (D3D10DDI_HBLENDSTATE){0}, NULL, 0);
     funcs->pfnDraw(handle, 3, 0);
@@ -1308,6 +1377,42 @@ static void test_paired_depth_msaa(D3D10DDI_DEVICEFUNCS *funcs, D3D10DDI_HDEVICE
     depth_draw_fixture = FALSE;
     funcs->pfnSetRenderTargets(handle, &color, 1, 0, no_depth);
     puts("RGBA8 4x + D24S8: matching bind, fail-closed malformed handles and mismatch, LESS pass/fail, sample masks, depth writes and 1x recovery passed");
+}
+
+static void test_typed_srgb_draw(D3D10DDI_DEVICEFUNCS *funcs, D3D10DDI_HDEVICE handle,
+    D3D10DDI_HRENDERTARGETVIEW single)
+{
+    const D3D10DDI_MIPINFO mip = {9, 5, 1, 9, 5, 1};
+    const D3D10DDIARG_CREATERESOURCE args = {
+        .pMipInfoList = &mip, .ResourceDimension = D3D10DDIRESOURCE_TEXTURE2D,
+        .Usage = D3D10_DDI_USAGE_DEFAULT, .BindFlags = D3D10_DDI_BIND_RENDER_TARGET,
+        .Format = DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, .MipLevels = 1, .ArraySize = 1,
+        .SampleDesc = {4, 0},
+    };
+    osvgpu_umd_resource color = {0};
+    osvgpu_umd_rtv view = {0};
+    const D3D10DDI_HRESOURCE resource = {&color};
+    const D3D10DDI_HRENDERTARGETVIEW rtv = {&view};
+    funcs->pfnCreateResource(handle, &args, resource, (D3D10DDI_HRTRESOURCE){(HANDLE)15});
+    assert(color.allocated && srgb_target_live);
+    const D3D10DDIARG_CREATERENDERTARGETVIEW desc = {
+        .hDrvResource = resource, .Format = args.Format,
+        .ResourceDimension = args.ResourceDimension, .Tex2D.ArraySize = 1,
+    };
+    assert(funcs->pfnCalcPrivateRenderTargetViewSize(handle, &desc) == sizeof(view));
+    D3D10DDIARG_CREATERENDERTARGETVIEW incompatible = desc;
+    incompatible.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    assert(funcs->pfnCalcPrivateRenderTargetViewSize(handle, &incompatible) == (SIZE_T)-1);
+    funcs->pfnCreateRenderTargetView(handle, &desc, rtv, (D3D10DDI_HRTRENDERTARGETVIEW){0});
+    assert(view.resource == &color && view.format == args.Format);
+
+    srgb_target_fixture = TRUE;
+    test_paired_depth_msaa(funcs, handle, rtv, single);
+    funcs->pfnDestroyRenderTargetView(handle, rtv);
+    funcs->pfnDestroyResource(handle, resource);
+    assert(!srgb_target_live && !srgb_target_resident);
+    srgb_target_fixture = FALSE;
+    puts("Typed sRGB draw: C997 d6, modeled 137/188/225/64, four sample masks, paired depth and 1x recovery passed");
 }
 
 /* Independent one-GOB color address oracle. The seeded samples vary
@@ -1345,6 +1450,7 @@ static void test_private_srgb_resolve(const D3D10DDI_DEVICEFUNCS *funcs,
     assert(!srgb_allocations && !resources[0].allocated);
     args.pPrimaryDesc = NULL;
     assert(funcs->pfnCalcPrivateResourceSize(handle, &args) == (SIZE_T)-1);
+    puts("Stock 800x600 typed sRGB 4x: quality zero, presentable allocation rejected before AllocateCb");
     args.BindFlags = D3D10_DDI_BIND_RENDER_TARGET;
     if (!enabled || GetEnvironmentVariableA("OSVGPU_TEST_SRGB_EXPECT_REJECTION", NULL, 0)) {
         assert(funcs->pfnCalcPrivateResourceSize(handle, &args) == (SIZE_T)-1);
@@ -1684,6 +1790,8 @@ static void test_internal_rgba8_4x(PFND3D10DDI_OPENADAPTER open_adapter, BOOL en
         }
         assert(draws == 46);
         test_paired_depth_msaa(&funcs, handle, views[0], single_rtv);
+        test_typed_srgb_draw(&funcs, handle, single_rtv);
+        funcs.pfnSetRenderTargets(handle, views, 1, 0, no_depth);
         funcs.pfnResourceResolveSubresource(handle, dst, 0, src, 0, args.Format);
         assert(device.last_error == S_OK && msaa_locks == 4 && msaa_unlocks == 2);
         funcs.pfnSetRasterizerState(handle, (D3D10DDI_HRASTERIZERSTATE){0});

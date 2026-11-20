@@ -3114,7 +3114,7 @@ static void APIENTRY osvgpu_set_render_targets(
         const osvgpu_umd_resource *zs = depth_view->resource;
         if (!zs->allocated || zs->device != device ||
             color->format != DXGI_FORMAT_R8G8B8A8_UNORM ||
-            resolved[0]->format != DXGI_FORMAT_R8G8B8A8_UNORM ||
+            resolved[0]->format != resolved[0]->resource->format ||
             zs->desc.format != DXGI_FORMAT_D24_UNORM_S8_UINT ||
             color->width != zs->desc.width || color->height != zs->desc.height)
             goto rejected;

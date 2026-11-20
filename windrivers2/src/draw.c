@@ -125,7 +125,7 @@ int osvgpu_draw_validate(const struct osvgpu_wddm_draw *d,
         return reject(reason,3,OSVGPU_DRAW_INVALID);
     const int msaa = rt->flags == OSVGPU_UMD_RESOURCE_RGBA8_4X;
     if (msaa &&
-        (d->format != rt->format || (d->depth_control & OSVGPU_DRAW_STENCIL_ENABLE) ||
+        ((d->depth_control & OSVGPU_DRAW_STENCIL_ENABLE) ||
          (d->flags & OSVGPU_DRAW_WIREFRAME) ||
          (d->topology != 4 && d->topology != 5)))
         return reject(reason,3,OSVGPU_DRAW_UNSUPPORTED);
