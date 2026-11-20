@@ -61,6 +61,29 @@ static inline int osvgpu_rgba8_4x_texture_header(
     return 0;
 }
 
+/* Dedicated ONE_D TIC. Do not substitute the pitch or buffer header. */
+static inline int osvgpu_rgba32_1d_texture_header(const struct osvgpu_draw_allocation *a,
+    uint32_t output[8])
+{
+    const uint64_t limit = UINT64_C(1) << 48;
+    if (!a || !output || !a->gpu_va || (a->gpu_va & 511u) ||
+        a->gpu_va >= limit || a->bytes > limit - a->gpu_va ||
+        a->format != OSVGPU_DXGI_FORMAT_RGBA32_FLOAT ||
+        a->flags != OSVGPU_UMD_RESOURCE_TILED_RGBA32_1D ||
+        !osvgpu_rgba32_1d_layout_matches(a->width, a->height, a->pitch, a->bytes))
+        return -1;
+    const uint32_t words[8] = {
+        osvgpu_color_texture_word(a->format), (uint32_t)a->gpu_va,
+        (uint32_t)(a->gpu_va >> 32) | (3u << 21), /* BLOCKLINEAR */
+        7u << 16, /* One GOB, high LOD quality, level zero. */
+        (a->width - 1) | (7u << 29), /* ONE_D, sampler border. */
+        1u << 31, /* Height/depth one, normalized coordinates. */
+        (2u << 23) | (1u << 25), 0,
+    };
+    memcpy(output, words, sizeof(words));
+    return 0;
+}
+
 /* Mip views retain the original level-zero address/dimensions. Hardware view
  * limits select the exposed levels, so a narrowed view cannot escape the
  * validated chain. Every address derives from kernel-owned allocation data. */

@@ -2998,6 +2998,8 @@ static NTSTATUS APIENTRY osvgpu_wddm_query_adapter_info(
             info->features |= OSVGPU_UMD_FEATURE_RG32_ARRAY_STORAGE;
         if (OSVGPU_BGRA_SRGB_ARRAY_SAMPLE_BUILD)
             info->features |= OSVGPU_UMD_FEATURE_BGRA_SRGB_ARRAY_SAMPLE;
+        if (OSVGPU_INTERNAL_TILED_RGBA32_1D)
+            info->features |= OSVGPU_UMD_FEATURE_TILED_RGBA32_1D;
         if (OSVGPU_INTERNAL_ALPHA_COVERAGE_1X)
             info->features |= OSVGPU_UMD_FEATURE_ALPHA_COVERAGE_1X;
         if (OSVGPU_INTERNAL_BGRA_SRGB_ARRAY)
@@ -5201,7 +5203,9 @@ static NTSTATUS osvgpu_wddm_allocate_gpu_backing(
     memory.h_class = OSVGPU_NV01_MEMORY_SYSTEM;
     memory.length = allocation_bytes;
     ULONG va_alignment = PAGE_SIZE;
-    if (allocation->desc.flags & OSVGPU_UMD_RESOURCE_TILED_BC1_SRGB) {
+    if (allocation->desc.flags == OSVGPU_UMD_RESOURCE_TILED_RGBA32_1D) {
+        memory.format = OSVGPU_PTE_KIND_GENERIC_MEMORY;
+    } else if (allocation->desc.flags & OSVGPU_UMD_RESOURCE_TILED_BC1_SRGB) {
         struct osvgpu_mip_layout layout;
         if (!OSVGPU_BC1_MIP_SAMPLE_BUILD ||
             osvgpu_bc_layout_from_resource(&allocation->desc, &layout)) {
@@ -5555,8 +5559,9 @@ static NTSTATUS APIENTRY osvgpu_wddm_create_allocation(
                                    !osvgpu_bgrx8_format(desc->format)))) ||
           ((desc->flags & OSVGPU_UMD_RESOURCE_TILED_MIPS) &&
            osvgpu_color_texel_bytes(desc->format)) ||
-          (!desc->flags && !owns_backing_pages &&
-           desc->format == OSVGPU_DXGI_FORMAT_RGBA32_FLOAT) ||
+          ((!desc->flags || (OSVGPU_INTERNAL_TILED_RGBA32_1D &&
+                            desc->flags == OSVGPU_UMD_RESOURCE_TILED_RGBA32_1D)) &&
+           !owns_backing_pages && desc->format == OSVGPU_DXGI_FORMAT_RGBA32_FLOAT) ||
           (desc->flags == OSVGPU_UMD_RESOURCE_RGBA8_4X &&
            !owns_backing_pages && desc->format == OSVGPU_ESCAPE_FORMAT_R8G8B8A8_UNORM &&
            osvgpu_rgba8_4x_backing_matches(desc->width, desc->height, desc->pitch,
@@ -5579,7 +5584,13 @@ static NTSTATUS APIENTRY osvgpu_wddm_create_allocation(
               desc->flags == OSVGPU_UMD_RESOURCE_D24S8_4X) ?
              osvgpu_depth_sample_bytes(desc->format) : osvgpu_color_texel_bytes(desc->format)))
         return osvgpu_wddm_mode_result(1, STATUS_INVALID_PARAMETER);
-    if (desc->format == OSVGPU_DXGI_FORMAT_RGBA32_FLOAT) {
+    if (desc->flags == OSVGPU_UMD_RESOURCE_TILED_RGBA32_1D) {
+        if (!OSVGPU_INTERNAL_TILED_RGBA32_1D || desc->format != OSVGPU_DXGI_FORMAT_RGBA32_FLOAT ||
+            desc->version != OSVGPU_UMD_RESOURCE_VERSION ||
+            !osvgpu_rgba32_1d_layout_matches(desc->width, desc->height, desc->pitch,
+                desc->allocation_bytes))
+            return osvgpu_wddm_mode_result(1, STATUS_INVALID_PARAMETER);
+    } else if (desc->format == OSVGPU_DXGI_FORMAT_RGBA32_FLOAT) {
         uint32_t pitch, bytes;
         if (desc->version != OSVGPU_UMD_RESOURCE_VERSION ||
             osvgpu_rgba32_float_pitch_layout(desc->width, desc->height, &pitch, &bytes) ||
@@ -6049,6 +6060,7 @@ static NTSTATUS APIENTRY osvgpu_wddm_open_allocation(
              (allocation->desc.format == OSVGPU_DXGI_FORMAT_BC3_UNORM_SRGB ||
               (allocation->desc.flags & (OSVGPU_UMD_RESOURCE_RGBA8_4X |
                                          OSVGPU_UMD_RESOURCE_TILED_ARRAY |
+                                         OSVGPU_UMD_RESOURCE_TILED_RGBA32_1D |
                                          OSVGPU_UMD_RESOURCE_TILED_BC3 |
                                          OSVGPU_UMD_RESOURCE_LINEAR_BC1_SRGB |
                                          OSVGPU_UMD_RESOURCE_TILED_BC1_SRGB)))) ||

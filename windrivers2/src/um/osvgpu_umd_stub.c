@@ -2602,6 +2602,16 @@ static void APIENTRY osvgpu_create_resource(
         resource->desc.flags = OSVGPU_UMD_RESOURCE_DEPTH;
         pitch = level.row_bytes;
         allocation_bytes = (level.bytes + 4095u) & ~(SIZE_T)4095u;
+    } else if (resource->texture_1d && OSVGPU_INTERNAL_TILED_RGBA32_1D &&
+               device->adapter &&
+               (device->adapter->adapter_info.features & OSVGPU_UMD_FEATURE_TILED_RGBA32_1D)) {
+        if (osvgpu_rgba32_1d_layout_make(resource->desc.width, &mip_layout)) {
+            status = E_INVALIDARG;
+            goto failed;
+        }
+        resource->desc.flags = OSVGPU_UMD_RESOURCE_TILED_RGBA32_1D;
+        pitch = mip_layout.levels[0].row_bytes;
+        allocation_bytes = (mip_layout.bytes + 4095u) & ~(SIZE_T)4095u;
     } else if (osvgpu_try_tiled_array_layout(device, args, &mip_layout, &tiled_array_bytes)) {
         resource->desc.version = OSVGPU_UMD_RESOURCE_TILED_ARRAY_VERSION;
         resource->desc.flags = OSVGPU_UMD_RESOURCE_TILED_MIPS | OSVGPU_UMD_RESOURCE_TILED_ARRAY |

@@ -254,6 +254,23 @@ static inline int osvgpu_one_gob_mip_layout_make(uint32_t texel_bytes, uint32_t 
     return 0;
 }
 
+/* Ada/Turing 1D sampled images use a single GOB in each tile dimension. */
+static inline int osvgpu_rgba32_1d_layout_make(uint32_t width,
+    struct osvgpu_mip_layout *layout)
+{
+    return osvgpu_one_gob_mip_layout_make(OSVGPU_RGBA32_FLOAT_TEXEL_BYTES,
+        width, 1, 1, layout);
+}
+
+static inline int osvgpu_rgba32_1d_layout_matches(uint32_t width, uint32_t height,
+    uint32_t pitch, uint64_t bytes)
+{
+    struct osvgpu_mip_layout layout;
+    return height == 1 && !osvgpu_rgba32_1d_layout_make(width, &layout) &&
+        pitch == layout.levels[0].row_bytes &&
+        bytes == ((layout.bytes + OSVGPU_PAGE_BYTES - 1u) & ~(OSVGPU_PAGE_BYTES - 1u));
+}
+
 static inline int osvgpu_color_mip_layout_make(uint32_t format, uint32_t width,
     uint32_t height, uint32_t count, struct osvgpu_mip_layout *out)
 {
