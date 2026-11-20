@@ -108,9 +108,12 @@ def classify_log(initial, resized, observer):
     bursts = parse_observer(observer)
     if not bursts:
         raise ValueError(f"{observer}: no phase-1 bursts")
+    passed = True
     for attempt, burst in sorted(bursts.items()):
         label, valid = classify(burst, initial, resized)
         print(f"burst={attempt} classification={label} valid_owned={valid}/{len(POINTS)}")
+        passed &= label == "fresh-resized-cube"
+    return passed
 
 
 def main():
@@ -120,16 +123,18 @@ def main():
     staging.add_argument("size", type=int, choices=(184, 192))
     staging.add_argument("reference", type=Path)
     staging.add_argument("actual", type=Path)
-    desktop = commands.add_parser("desktop", help="report a classification for each observer burst")
+    desktop = commands.add_parser("desktop", help="require a visible resized cube in every observer burst")
     desktop.add_argument("initial", type=Path, help="192x192 staging reference")
     desktop.add_argument("resized", type=Path, help="184x184 staging reference")
     desktop.add_argument("observer", type=Path, help="round 14/15 format observer log")
+    desktop.add_argument("--report-only", action="store_true",
+                         help="report classifications without failing on non-fresh frames")
     args = parser.parse_args()
     try:
         if args.command == "staging":
             return compare(read_bmp(args.reference, args.size), read_bmp(args.actual, args.size))
-        classify_log(read_bmp(args.initial, 192), read_bmp(args.resized, 184), args.observer)
-        return 0
+        passed = classify_log(read_bmp(args.initial, 192), read_bmp(args.resized, 184), args.observer)
+        return int(not passed and not args.report_only)
     except (OSError, ValueError) as error:
         parser.error(str(error))
 
