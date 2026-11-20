@@ -7000,8 +7000,9 @@ static NTSTATUS APIENTRY osvgpu_wddm_present(
     capacity = min(args->DmaSize, OSVGPU_GRAPHICS_SEMA_CPU_OFF) / sizeof(ULONG);
     const BOOLEAN fill = args->Flags.ColorFill;
     const ULONG patches_per_rect = fill ? 1u : 2u;
+    const ULONG dwords_per_rect = fill ? OSVGPU_TWOD_FILL_DWORDS : OSVGPU_TWOD_COPY_DWORDS;
     D3DDDI_PATCHLOCATIONLIST *patches = args->pPatchLocationListOut;
-    if (capacity < OSVGPU_TWOD_RECT_DWORDS ||
+    if (capacity < dwords_per_rect ||
         args->PatchLocationListOutSize < patches_per_rect) {
         status = STATUS_GRAPHICS_INSUFFICIENT_DMA_BUFFER; goto done;
     }
@@ -7012,7 +7013,7 @@ static NTSTATUS APIENTRY osvgpu_wddm_present(
     for (index = first; index < count; ++index) {
         const RECT *r = args->SubRectCnt != 0 ? &args->pDstSubRects[index] : &args->DstRect;
         ULONG sx = 0, sy = 0;
-        if (capacity - used < OSVGPU_TWOD_RECT_DWORDS ||
+        if (capacity - used < dwords_per_rect ||
             args->PatchLocationListOutSize - patch_count < patches_per_rect) break;
         if (!osvgpu_wddm_present_rect_valid(r, destination) ||
             r->left < args->DstRect.left || r->top < args->DstRect.top ||

@@ -3870,6 +3870,8 @@ int osvgpu_encode_ce_push2_tail(uint32_t push[OSVGPU_CE_DMA_DWORDS], uint32_t gp
 #define OSVGPU_TWOD_CLASS 0x902du
 #define OSVGPU_TWOD_H_OBJECT 0xc1dd0001u
 #define OSVGPU_TWOD_RECT_DWORDS 64u
+#define OSVGPU_TWOD_COPY_DWORDS 49u
+#define OSVGPU_TWOD_FILL_DWORDS 31u
 #define OSVGPU_TWOD_PITCH_SHIFT 6u
 #define OSVGPU_TWOD_PITCH_ALIGNMENT (1u << OSVGPU_TWOD_PITCH_SHIFT)
 /* High dword of each adjacent high/low address pair in one rectangle. */

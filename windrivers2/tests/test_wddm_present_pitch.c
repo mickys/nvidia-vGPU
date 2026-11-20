@@ -454,6 +454,7 @@ static void check_partial_present(osvgpu_wddm_context *context)
     for (ULONG i = 0; i < RTL_NUMBER_OF(destination_pixels); ++i)
         destination_pixels[i] = 0x12340000u + i;
 
+    args.DmaSize = 49 * sizeof(ULONG);
     osvgpu_wddm_control_etw_logging(TRUE, 0, 0);
     for (ULONG pass = 0; pass < RTL_NUMBER_OF(regions); ++pass) {
         args.pDmaBuffer = dma;
@@ -494,6 +495,23 @@ static void check_partial_present(osvgpu_wddm_context *context)
     regions[0] = (RECT){7, 4, 8, 5};
     CHECK(osvgpu_wddm_present(context, &args) == STATUS_INVALID_PARAMETER);
     CHECK(!args.MultipassOffset && args.pDmaBuffer == dma && args.pPatchLocationListOut == patches);
+    allocations[DXGK_PRESENT_SOURCE_INDEX].hDeviceSpecificAllocation = NULL;
+    args.Flags = (DXGK_PRESENTFLAGS){.ColorFill = 1};
+    args.Color = 0xff4080bfu;
+    args.SubRectCnt = 0;
+    args.DmaSize = 31 * sizeof(ULONG) - 1;
+    args.PatchLocationListOutSize = 1;
+    CHECK(osvgpu_wddm_present(context, &args) == STATUS_GRAPHICS_INSUFFICIENT_DMA_BUFFER);
+    CHECK(!args.MultipassOffset && args.pDmaBuffer == dma && args.pPatchLocationListOut == patches);
+    args.DmaSize = 31 * sizeof(ULONG);
+    dma[31] = 0xdeadbeef;
+    CHECK(osvgpu_wddm_present(context, &args) == STATUS_SUCCESS);
+    CHECK(args.MultipassOffset == 1 && private_data.dma_bytes == 31 * sizeof(ULONG));
+    CHECK(args.pDmaBuffer == dma + 31 && args.pPatchLocationListOut == patches + 1);
+    CHECK(patches[0].AllocationIndex == DXGK_PRESENT_DESTINATION_INDEX);
+    CHECK(dma[22] == args.Color && dma[31] == 0xdeadbeef);
+    puts("KMD color-fill Present: short DMA rejected, exact DMA accepted");
+
     printf("KMD partial Present: two offset rectangles, edge pixel, multipass, padding and bounds passed\n");
 }
 

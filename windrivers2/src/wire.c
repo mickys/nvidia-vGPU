@@ -6560,7 +6560,8 @@ int osvgpu_encode_twod_rect(const osvgpu_twod_surface *source,
         source_x > source->width || width > source->width - source_x ||
         source_y > source->height || height > source->height - source_y))
         return OSVGPU_ERR_RANGE;
-    if (capacity < OSVGPU_TWOD_RECT_DWORDS) return OSVGPU_ERR_RANGE;
+    if (capacity < (source ? OSVGPU_TWOD_COPY_DWORDS : OSVGPU_TWOD_FILL_DWORDS))
+        return OSVGPU_ERR_RANGE;
 #define TWOD(method, count) do { \
     push[n++] = 0x20000000u | ((count) << 16) | (3u << 13) | ((method) >> 2); \
     memcpy(push + n, values, (count) * sizeof(uint32_t)); n += (count); \
