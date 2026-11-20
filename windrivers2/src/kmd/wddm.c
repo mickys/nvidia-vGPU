@@ -2996,6 +2996,8 @@ static NTSTATUS APIENTRY osvgpu_wddm_query_adapter_info(
             info->features |= OSVGPU_UMD_FEATURE_BC1_PITCH_ANISO;
         if (OSVGPU_RG32_HORIZONTAL_BLUR_BUILD)
             info->features |= OSVGPU_UMD_FEATURE_RG32_HORIZONTAL_BLUR;
+        if (OSVGPU_RG32_VERTICAL_BLUR_BUILD)
+            info->features |= OSVGPU_UMD_FEATURE_RG32_VERTICAL_BLUR;
         if (OSVGPU_BC1_MIP_SAMPLE_BUILD)
             info->features |= OSVGPU_UMD_FEATURE_TILED_BC1_SRGB;
         if (OSVGPU_INTERNAL_BC1_SRGB_SAMPLE)
@@ -6625,10 +6627,18 @@ static NTSTATUS osvgpu_wddm_render_textured_private(HANDLE context_handle, INOUT
     if (draw->operation != operation || (mrt && batched)) return STATUS_INVALID_PARAMETER;
     const UINT draw_allocations = args->AllocationListSize - (batched ? 1u : 0u);
     const ULONG slice = (draw->flags & OSVGPU_DRAW_RT_LAYER_MASK) >> OSVGPU_DRAW_RT_LAYER_SHIFT;
-    if (slice && (!indexed || batched || (draw->flags & OSVGPU_DRAW_DEPTH_ONLY) ||
+    const UINT blur_slot = OSVGPU_RG32_HORIZONTAL_BLUR_SLOT;
+    const BOOLEAN vertical_blur = textures->views[1][blur_slot].format ==
+        OSVGPU_TEXTURE_RG32_VERTICAL_BLUR_VIEW;
+    if (vertical_blur && (!OSVGPU_RG32_VERTICAL_BLUR_BUILD || !slice || indexed ||
+        mrt || batched || draw->topology != 5 || draw->count != 4 || draw->first ||
+        draw->instances != 1 || draw->first_instance ||
+        !osvgpu_rg32_horizontal_blur_bindings(textures)))
+        return STATUS_NOT_SUPPORTED;
+    if (slice && ((!indexed && !vertical_blur) || batched || (draw->flags & OSVGPU_DRAW_DEPTH_ONLY) ||
                   draw->target >= draw_allocations))
         return STATUS_INVALID_PARAMETER;
-    if (slice) {
+    if (slice && !vertical_blur) {
         /* Array writes are admitted for texture-free geometry only. */
         for (UINT stage = 0; stage < 2; ++stage)
             for (UINT word = 0; word < 4; ++word)
@@ -6662,7 +6672,8 @@ static NTSTATUS osvgpu_wddm_render_textured_private(HANDLE context_handle, INOUT
                 draw->instances != 1 || draw->first_instance ||
                 i == draw->target || args->pAllocationList[i].WriteOperation ||
                 i >= draw_allocations || !osvgpu_rg32_horizontal_blur_bindings(textures) ||
-                textures->allocations[1][slot] != i)
+                textures->allocations[1][slot] != i ||
+                textures->views[1][slot].format != OSVGPU_TEXTURE_RG32_HORIZONTAL_BLUR_VIEW)
                 return STATUS_NOT_SUPPORTED;
         }
         if ((allocation->desc.flags & OSVGPU_UMD_RESOURCE_TILED_ARRAY) &&
@@ -6706,6 +6717,24 @@ static NTSTATUS osvgpu_wddm_render_textured_private(HANDLE context_handle, INOUT
         views[i].format = allocation->desc.format;
         if (slice && i == draw->target &&
             !osvgpu_wddm_draw_render_slice(&views[i], allocation, slice))
+            return STATUS_INVALID_PARAMETER;
+    }
+    if (vertical_blur) {
+        const UINT source = textures->allocations[1][blur_slot];
+        const osvgpu_wddm_allocation *target =
+            args->pAllocationList[draw->target].hDeviceSpecificAllocation;
+        if (source >= draw_allocations || source == draw->target ||
+            args->pAllocationList[source].WriteOperation ||
+            !osvgpu_scene_shadow_resource(target->desc.format, target->desc.width,
+                target->desc.height, target->desc.flags))
+            return STATUS_INVALID_PARAMETER;
+        const osvgpu_wddm_allocation *input =
+            args->pAllocationList[source].hDeviceSpecificAllocation;
+        if (MmGetMdlByteCount(input->backing_mdl) != input->desc.allocation_bytes)
+            return STATUS_INVALID_PARAMETER;
+        const ULONGLONG src = views[source].gpu_va, dst = target->gpu_virtual_address;
+        if (src < dst ? dst - src < views[source].bytes :
+                        src - dst < target->desc.allocation_bytes)
             return STATUS_INVALID_PARAMETER;
     }
     if (has_bc3_srgb_allocation &&

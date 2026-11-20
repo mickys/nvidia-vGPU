@@ -56,9 +56,25 @@ static HRESULT osvgpu_draw_textures(osvgpu_umd_device *device,
                         v->mip_count, v->first_layer, v->layer_count) : !bc1 && r->linear_mip_count)
                 return DXGI_ERROR_UNSUPPORTED;
             const BOOL array = (shader->array_mask[slot/32] & (1u << (slot%32))) != 0;
-            if (array != ((r->desc.flags & OSVGPU_UMD_RESOURCE_TILED_ARRAY) != 0))
+            const BOOL vertical = array && stage == 1 &&
+                slot == OSVGPU_RG32_HORIZONTAL_BLUR_SLOT &&
+                p->sampler_mask == OSVGPU_RG32_HORIZONTAL_BLUR_MASK &&
+                osvgpu_array_sample_capable(device) &&
+                (device->adapter->adapter_info.features & OSVGPU_UMD_FEATURE_RG32_VERTICAL_BLUR) &&
+                device->render_target_count == 1 && v->format == DXGI_FORMAT_R32G32_FLOAT &&
+                !v->first_layer && v->layer_count == 1 && !v->first_mip && v->mip_count == 1 &&
+                osvgpu_rg32_horizontal_blur_target(r->desc.format, r->desc.width,
+                    r->desc.height, r->desc.flags) &&
+                osvgpu_scene_shadow_resource(target->desc.format, target->desc.width,
+                    target->desc.height, target->desc.flags);
+            if (!vertical && array != ((r->desc.flags & OSVGPU_UMD_RESOURCE_TILED_ARRAY) != 0))
                 return DXGI_ERROR_UNSUPPORTED;
-            if (array) {
+            if (vertical) {
+                textures->views[stage][slot] = (struct osvgpu_buffer_view){
+                    OSVGPU_TEXTURE_RG32_VERTICAL_BLUR_VIEW, 0, 0x10001u,
+                };
+                rg32_blur = TRUE;
+            } else if (array) {
                 struct osvgpu_mip_layout layout;
                 const BOOL rg32 = v->format == DXGI_FORMAT_R32G32_FLOAT;
                 if (stage != 1 || !p->sampler_mask || !osvgpu_array_sample_capable(device) ||
@@ -373,7 +389,8 @@ static HRESULT osvgpu_build_draw_internal(osvgpu_umd_device *device,UINT count,U
     UINT target_slice = 0;
     if (target->desc.flags & OSVGPU_UMD_RESOURCE_TILED_ARRAY) {
         struct osvgpu_array_span span;
-        if (!indexed || depth_only || mrt || gs ||
+        if ((!indexed && (!device->adapter || !(device->adapter->adapter_info.features &
+                OSVGPU_UMD_FEATURE_RG32_VERTICAL_BLUR))) || depth_only || mrt || gs ||
             osvgpu_rg32_render_slice(&target->desc, view->layer + 1, &span))
             return OSVGPU_DRAW_REJECTION();
         target_slice = view->layer + 1;
@@ -567,13 +584,15 @@ static HRESULT osvgpu_build_draw_internal(osvgpu_umd_device *device,UINT count,U
          !indexed || mrt || gs || msaa || device->depth_view || mip_backing || target_slice ||
          instances != 1 || first_instance || !osvgpu_bc3_srgb_material_bindings(&textured.textures)))
         return DXGI_ERROR_UNSUPPORTED;
-    if (textured.textures.views[1][OSVGPU_RG32_HORIZONTAL_BLUR_SLOT].format ==
-            OSVGPU_TEXTURE_RG32_HORIZONTAL_BLUR_VIEW &&
+    const UINT blur_view = textured.textures.views[1][OSVGPU_RG32_HORIZONTAL_BLUR_SLOT].format;
+    const BOOL vertical_blur = blur_view == OSVGPU_TEXTURE_RG32_VERTICAL_BLUR_VIEW;
+    if ((vertical_blur || blur_view == OSVGPU_TEXTURE_RG32_HORIZONTAL_BLUR_VIEW) &&
         (indexed || mrt || gs || depth_only || count != 4 || first ||
          instances != 1 || first_instance ||
          device->topology != D3D10_DDI_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP))
         return OSVGPU_DRAW_REJECTION();
-    if (target_slice && textured_active) return OSVGPU_DRAW_REJECTION();
+    if (target_slice && (textured_active || !indexed) && !vertical_blur)
+        return OSVGPU_DRAW_REJECTION();
     struct osvgpu_wddm_indexed_mrt_draw indexed_mrt_packet={0};
     struct osvgpu_wddm_mrt_draw *mrt_packet=&indexed_mrt_packet.mrt;
     if(mrt){

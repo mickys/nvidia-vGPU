@@ -322,6 +322,7 @@ struct osvgpu_buffer_view { uint32_t format, first, count; };
  * For the tag, first/count pack mip in bits 0..15 and layer in bits 16..31. */
 #define OSVGPU_TEXTURE_ARRAY_VIEW UINT32_C(0x80000000)
 #define OSVGPU_TEXTURE_RG32_HORIZONTAL_BLUR_VIEW UINT32_C(0x80000001)
+#define OSVGPU_TEXTURE_RG32_VERTICAL_BLUR_VIEW UINT32_C(0x80000002)
 static inline struct osvgpu_buffer_view osvgpu_array_view(
     uint32_t first_layer, uint32_t layers, uint32_t first_mip, uint32_t mips)
 {
@@ -463,7 +464,8 @@ static inline int osvgpu_rg32_horizontal_blur_bindings(const struct osvgpu_draw_
         t->srv_mask[1][0] == OSVGPU_RG32_HORIZONTAL_BLUR_MASK &&
         !t->srv_mask[1][1] && !t->srv_mask[1][2] && !t->srv_mask[1][3] &&
         t->sampler_mask[1] == OSVGPU_RG32_HORIZONTAL_BLUR_MASK &&
-        t->views[1][slot].format == OSVGPU_TEXTURE_RG32_HORIZONTAL_BLUR_VIEW &&
+        (t->views[1][slot].format == OSVGPU_TEXTURE_RG32_HORIZONTAL_BLUR_VIEW ||
+         t->views[1][slot].format == OSVGPU_TEXTURE_RG32_VERTICAL_BLUR_VIEW) &&
         t->samplers[1][slot].mip_filter == OSVGPU_SAMPLER_RG32_HORIZONTAL_BLUR;
 }
 
@@ -521,6 +523,23 @@ static inline int osvgpu_resource_view_header(const struct osvgpu_draw_allocatio
     if (!a || !v) return -1;
     if (v->format == OSVGPU_TEXTURE_ARRAY_VIEW)
         return osvgpu_array_texture_header(a,v,output);
+    if (v->format == OSVGPU_TEXTURE_RG32_VERTICAL_BLUR_VIEW) {
+        /* A size-one Texture2D backing still has an array SRV in the stock
+         * pass. Encode ARRAY_2D with depth one and no rebase. */
+        if (!osvgpu_rg32_horizontal_blur_target(a->format, a->width, a->height, a->flags) ||
+            v->first || v->count != 0x10001u || !output || !a->gpu_va ||
+            (a->gpu_va & 511u) || a->gpu_va >= (UINT64_C(1) << 48) ||
+            a->bytes > (UINT64_C(1) << 48) - a->gpu_va ||
+            a->pitch != 8192 || a->bytes != 8388608)
+            return -1;
+        const uint32_t words[8] = {
+            osvgpu_color_texture_word(a->format), (uint32_t)a->gpu_va,
+            (uint32_t)(a->gpu_va >> 32) | (3u << 21), 0,
+            1023u | (5u << 23) | (7u << 29), 1023u | (1u << 31), 0, 0,
+        };
+        memcpy(output, words, sizeof(words));
+        return 0;
+    }
     if (v->format == OSVGPU_TEXTURE_RG32_HORIZONTAL_BLUR_VIEW)
         return osvgpu_scene_shadow_resource(a->format, a->width, a->height, a->flags) &&
             !(v->first & 0xffffu) && v->count == 0x10001u ?
@@ -615,7 +634,8 @@ static inline int osvgpu_textures_validate_targets(const struct osvgpu_draw_text
             if (v->format == OSVGPU_DXGI_FORMAT_BC3_UNORM_SRGB &&
                 (stage != 1 || slot != 0 || !osvgpu_bc3_srgb_material_bindings(t)))
                 return -1;
-            if (v->format == OSVGPU_TEXTURE_RG32_HORIZONTAL_BLUR_VIEW) {
+            if (v->format == OSVGPU_TEXTURE_RG32_HORIZONTAL_BLUR_VIEW ||
+                v->format == OSVGPU_TEXTURE_RG32_VERTICAL_BLUR_VIEW) {
                 if (stage != 1 || slot != OSVGPU_RG32_HORIZONTAL_BLUR_SLOT ||
                     target_count != 1 || !osvgpu_rg32_horizontal_blur_bindings(t))
                     return -1;
