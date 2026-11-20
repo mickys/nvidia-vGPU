@@ -58,8 +58,12 @@ def parse_observer(path):
         elif match := READ.fullmatch(record):
             key = ("read", int(match[1]), int(match[2]))
             value = int(match[3], 16) if match[4] == "1" else None
+        elif match := re.fullmatch(r"owned=(\d+)/(\d+) matched=\d+/\d+", record):
+            key, value = "ownership_total", (int(match[1]), int(match[2]))
         else:
             continue
+        if isinstance(key, tuple) and key[1:] not in POINTS:
+            raise ValueError(f"{path}: unexpected phase-1 point in burst {attempt}: {key[1:]}")
         if key in burst:
             raise ValueError(f"{path}: duplicate phase-1 record in burst {attempt}: {key}")
         burst[key] = value
@@ -75,6 +79,8 @@ def classify(burst, initial, resized):
     if colors.keys() != POINTS:
         label = "invalid-ownership" if any(not burst.get(("owned", *p)) for p in POINTS) else "invalid-read"
         return label, len(colors)
+    if burst.get("ownership_total") != (len(POINTS), len(POINTS)):
+        return "invalid-ownership-summary", len(colors)
     if not burst.get("foreground"):
         return "invalid-foreground", len(colors)
 
