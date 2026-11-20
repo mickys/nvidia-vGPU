@@ -1147,6 +1147,7 @@ struct present_pitch_fixture {
     unsigned locks, unlocks, presents;
     HRESULT present_result;
     void *source_backing;
+    void *dxgi_context;
 };
 
 static HRESULT APIENTRY lock_present_pitch(HANDLE handle, D3DDDICB_LOCK *lock)
@@ -1178,6 +1179,11 @@ static HRESULT APIENTRY present_pitch_result(HANDLE handle, DXGIDDICB_PRESENT *p
     struct present_pitch_fixture *fixture = handle;
     assert(present->hSrcAllocation == 888 && present->hDstAllocation == 41);
     assert(present->hContext == (HANDLE)1);
+    assert(present->pDXGIContext == fixture->dxgi_context);
+    assert(!present->BroadcastContextCount && !present->BroadcastSrcAllocation &&
+           !present->BroadcastDstAllocation);
+    assert(!present->PrivateDriverDataSize && !present->pPrivateDriverData);
+    assert(!present->bOptimizeForComposition && !present->SyncIntervalOverrideValid);
     ++fixture->presents;
     return fixture->present_result;
 }
@@ -1309,8 +1315,7 @@ static void test_present_correlation(void)
     DXGI_DDI_HRESOURCE dst = (DXGI_DDI_HRESOURCE)(ULONG_PTR)&destination;
     osvgpu_umd_standard_desc desc = {.magic = OSVGPU_WDDM_STANDARD_MAGIC,
         .version = OSVGPU_WDDM_PRIMARY_VERSION, .size = sizeof(desc),
-        .height = 192, .format = OSVGPU_ESCAPE_FORMAT_R8G8B8A8_UNORM,
-        .allocation_bytes = 147456};
+        .height = 192, .format = OSVGPU_ESCAPE_FORMAT_B8G8R8A8_UNORM};
     D3DDDI_OPENALLOCATIONINFO allocation = {.hAllocation = 41,
         .pPrivateDriverData = &desc, .PrivateDriverDataSize = sizeof(desc)};
     const D3D10DDIARG_OPENRESOURCE open = {.NumAllocations = 1, .pOpenAllocationInfo = &allocation};
@@ -1319,21 +1324,26 @@ static void test_present_correlation(void)
     const D3D10DDIARG_CREATERESOURCE create = {
         .pMipInfoList = &mip, .ResourceDimension = D3D10DDIRESOURCE_TEXTURE2D,
         .Usage = D3D10_DDI_USAGE_DEFAULT, .BindFlags = D3D10_DDI_BIND_RENDER_TARGET |
-            D3D10_DDI_BIND_PRESENT, .Format = DXGI_FORMAT_R8G8B8A8_UNORM,
+            D3D10_DDI_BIND_PRESENT, .Format = DXGI_FORMAT_B8G8R8A8_UNORM,
         .SampleDesc.Count = 1, .MipLevels = 1, .ArraySize = 1,
     };
     const UINT widths[] = {192, 184};
+    fixture.dxgi_context = &allocation;
     osvgpu_present_trace_handle = 1;
     puts("Tutorial07 DXGI callback correlation fixture:");
     for (UINT i = 0; i < ARRAYSIZE(widths); ++i) {
         const UINT width = widths[i];
         mip.TexelWidth = mip.PhysicalWidth = desc.width = width;
         desc.pitch = width * 4;
+        desc.allocation_bytes = width == 184 ? 143360 : 147456;
         osvgpu_create_resource(handle, &create, (D3D10DDI_HRESOURCE){&source},
             (D3D10DDI_HRTRESOURCE){0});
         osvgpu_open_resource(handle, &open, (D3D10DDI_HRESOURCE){&destination},
             (D3D10DDI_HRTRESOURCE){0});
         assert(source.allocated && destination.allocated);
+        assert(source.desc.pitch == 768 && source.desc.allocation_bytes == 147456);
+        assert(destination.desc.pitch == desc.pitch &&
+               destination.desc.allocation_bytes == desc.allocation_bytes);
         source.resident = destination.resident = TRUE;
         fixture.source_backing = source.pixels;
         DXGI_DDI_ARG_BLT blt = {.hDevice = dxgi, .hSrcResource = src,
@@ -1341,9 +1351,11 @@ static void test_present_correlation(void)
             .Rotate = DXGI_DDI_MODE_ROTATION_IDENTITY};
         blt.Flags.Present = TRUE;
         DXGI_DDI_ARG_PRESENT present = {.hDevice = dxgi, .hSurfaceToPresent = src,
-            .hDstResource = dst};
+            .hDstResource = dst, .pDXGIContext = fixture.dxgi_context};
+        present.Flags.Blt = TRUE;
 
         /* Both conditions are required, even when a session is collecting. */
+        fixture.locks = fixture.unlocks = 0;
         present_provider_enabled = TRUE;
         device.trace_present = FALSE;
         assert(osvgpu_dxgi_present(&present) == S_OK);
@@ -1351,6 +1363,7 @@ static void test_present_correlation(void)
         present_provider_enabled = FALSE;
         assert(osvgpu_dxgi_present(&present) == S_OK);
         assert(present_event_count == 2 * i);
+        assert(fixture.locks == 0 && fixture.unlocks == 0);
 
         present_provider_enabled = TRUE;
         LARGE_INTEGER begin, end;
@@ -1365,17 +1378,20 @@ static void test_present_correlation(void)
         assert(present_destination[desc.pitch * 192 - 1] == 0xa7);
         assert(present_destination[desc.pitch * 192] == 0xcc);
         swprintf(fields, ARRAYSIZE(fields),
-            L"hr=0x00000000 flags=0x8 sub=0,0 src=%ux192,768,28,0,1 dst=%ux192,%u,28,0,3 "
+            L"hr=0x00000000 flags=0x8 sub=0,0 src=%ux192,768,87,0,1 dst=%ux192,%u,87,0,3 "
             L"runtime_called=0 dst_rect_present=1 dst_rect=0,0,%u,192",
             width, width, desc.pitch, width);
         check_present_event(L"Blt", fields, begin.QuadPart, end.QuadPart);
 
         fixture.present_result = E_INVALIDARG;
+        fixture.locks = fixture.unlocks = 0;
         assert(QueryPerformanceCounter(&begin));
         assert(osvgpu_dxgi_present(&present) == E_INVALIDARG);
         assert(QueryPerformanceCounter(&end));
+        assert(device.last_error == E_INVALIDARG);
+        assert(fixture.locks == 0 && fixture.unlocks == 0);
         swprintf(fields, ARRAYSIZE(fields),
-            L"hr=0x80070057 flags=0x0 sub=0,0 src=%ux192,768,28,0,1 dst=%ux192,%u,28,0,3 "
+            L"hr=0x80070057 flags=0x1 sub=0,0 src=%ux192,768,87,0,1 dst=%ux192,%u,87,0,3 "
             L"runtime_called=1 dst_rect_present=0 dst_rect=0,0,0,0",
             width, width, desc.pitch);
         check_present_event(L"Present", fields, begin.QuadPart, end.QuadPart);
