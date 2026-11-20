@@ -90,7 +90,13 @@ class GuestRetrievalTest(unittest.TestCase):
                 self.check_interrupted_resume(change)
 
     def test_resume_after_report_before_cleanup_dispatch(self):
-        for change in ("before_dispatch", "before_dispatch_absent"):
+        for change in ("before_dispatch", "before_dispatch_absent", "before_dispatch_torn_write"):
+            with self.subTest(change=change):
+                self.check_interrupted_resume(change)
+
+    def test_resume_after_marker_publication_or_legacy_damage(self):
+        for change in ("dispatch_directory_sync", "dispatch_legacy_present",
+                       "dispatch_legacy_absent"):
             with self.subTest(change=change):
                 self.check_interrupted_resume(change)
 
@@ -256,7 +262,9 @@ class GuestRetrievalTest(unittest.TestCase):
                                 return 1, "", "Inventory no longer matches"
                             self.assertIn("$info.LastRunTime.ToString('o') -ne 'new'", script)
                             self.assertIn(f"$info.LastTaskResult -ne {terminal['result']}", script)
-                            self.assertTrue((next(evidence.iterdir()) / "cleanup-dispatched.json").is_file())
+                            marker = next(evidence.iterdir()) / guest.DISPATCH_MARKER
+                            self.assertEqual(json.loads(marker.read_bytes()),
+                                             {"task": task, "remote": remote})
                             if change == "lost_ack_never_executed":
                                 raise subprocess.TimeoutExpired("mock QGA before execution", 1)
                             task_present = False
@@ -383,24 +391,67 @@ class GuestRetrievalTest(unittest.TestCase):
                         if change != "lost_ack_corrupt_local" or name != "stdout.log":
                             self.assertEqual((run / name).read_bytes(), data, name)
                     return
-                if change.startswith("before_dispatch"):
+                if change.startswith(("before_dispatch", "dispatch_")):
                     interrupted = False
-                    save_json = guest.save_json
+                    fsync = guest.os.fsync
 
-                    def stop_before_dispatch(path, data):
-                        if path.name == "cleanup-dispatched.json":
+                    def interrupt_marker_write(data, stream, **kwargs):
+                        stream.write('{"task":')
+                        stream.flush()
+                        self.assertEqual(Path(stream.name).read_bytes(), b'{"task":')
+                        self.assertFalse((Path(stream.name).parent / guest.DISPATCH_MARKER).exists())
+                        raise KeyboardInterrupt
+
+                    def interrupt_directory_sync(fd):
+                        marker = next(evidence.iterdir()) / guest.DISPATCH_MARKER
+                        if marker.exists():
+                            self.assertEqual(json.loads(marker.read_bytes()),
+                                             {"task": task, "remote": remote})
                             raise KeyboardInterrupt
-                        save_json(path, data)
+                        fsync(fd)
 
-                    with patch.object(guest, "save_json", side_effect=stop_before_dispatch):
-                        with self.assertRaises((SystemExit, KeyboardInterrupt)) as stopped:
+                    if change == "dispatch_directory_sync":
+                        interruption = patch.object(guest.os, "fsync", side_effect=interrupt_directory_sync)
+                    elif change == "before_dispatch_torn_write":
+                        interruption = patch.object(guest.json, "dump", side_effect=interrupt_marker_write)
+                    else:
+                        interruption = patch.object(guest, "publish_dispatch_marker",
+                                                    side_effect=KeyboardInterrupt)
+                    with interruption:
+                        with self.assertRaises(SystemExit) as stopped:
                             guest.main()
-                        self.assertIsInstance(stopped.exception, SystemExit)
                         self.assertEqual(stopped.exception.code, 1)
                     run, = evidence.iterdir()
+                    marker = run / guest.DISPATCH_MARKER
+                    self.assertEqual(phases, ["stage", "start", "task", "inventory"])
+                    self.assertEqual(outcome_at_cleanup, [])
+                    self.assertEqual(list(run.glob(f".{guest.DISPATCH_MARKER}.*")), [])
+                    if change.startswith("dispatch_"):
+                        if change == "dispatch_directory_sync":
+                            self.assertIn("Resume only checks presence with", err.getvalue())
+                        else:
+                            self.assertFalse(marker.exists())
+                            marker.write_bytes(b'{"task":')
+                        snapshot = marker.read_bytes()
+                        if change == "dispatch_legacy_absent":
+                            task_present = staging_present = False
+                            self.assertEqual(guest.resume_probe(run), 0)
+                        else:
+                            with self.assertRaisesRegex(RuntimeError, "Resume only checks presence"):
+                                guest.resume_probe(run)
+                        if change.startswith("dispatch_legacy"):
+                            self.assertIn("Cleanup dispatch is ambiguous", err.getvalue())
+                        self.assertEqual(marker.read_bytes(), snapshot)
+                        self.assertEqual(phases, ["stage", "start", "task", "inventory", "cleanup-verify"])
+                        self.assertEqual(outcome_at_cleanup, [])
+                        self.assertEqual(pulls, list(files))
+                        return
                     self.assertIn("Cleanup dispatch was not sent", err.getvalue())
                     self.assertIn(f"--resume {run}", err.getvalue())
                     report = (run / "report.json").read_bytes()
+                    if change == "before_dispatch_torn_write":
+                        # A hard stop can leave the unpublished temporary file behind.
+                        (run / f".{guest.DISPATCH_MARKER}.orphan").write_bytes(b'{"task":')
                     retained = {path.name: path.read_bytes() for path in run.iterdir()}
                     self.assertFalse((run / "cleanup-dispatched.json").exists())
                     if change == "before_dispatch_absent":
@@ -413,7 +464,7 @@ class GuestRetrievalTest(unittest.TestCase):
                         self.assertEqual(outcome_at_cleanup, [0])
                         self.assertTrue(cleaned)
                     expected_phases = ["stage", "start", "task", "inventory", "resume-verify"]
-                    if change == "before_dispatch":
+                    if change != "before_dispatch_absent":
                         expected_phases.append("cleanup")
                     self.assertEqual(phases, expected_phases)
                     self.assertEqual(pulls, list(files))

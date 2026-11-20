@@ -11,6 +11,7 @@ import os
 from pathlib import Path, PureWindowsPath
 import re
 import shlex
+import stat
 import subprocess
 import sys
 import tempfile
@@ -24,6 +25,7 @@ POWERSHELL = r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe"
 PROBE = "osvgpu-desktop-paint.exe"
 WORKER = "run-desktop-paint-probe.ps1"
 FILES = ("result.frames", "stdout.log", "stderr.log", "probe-status.json")
+DISPATCH_MARKER = "cleanup-dispatched.json"
 CONSOLE_CHECK = r"""
 Add-Type -Name Console -Namespace Osvgpu -MemberDefinition @'
 [System.Runtime.InteropServices.DllImport("kernel32.dll")]
@@ -52,6 +54,31 @@ def digest(path):
 
 def save_json(path, data):
     path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+
+
+def dispatch_marker_mode(run):
+    try:
+        return (run / DISPATCH_MARKER).lstat().st_mode
+    except FileNotFoundError:
+        return None
+
+
+def publish_dispatch_marker(run, task, remote):
+    with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=run,
+                                     prefix=f".{DISPATCH_MARKER}.") as pending:
+        json.dump({"task": task, "remote": str(remote)}, pending, indent=2)
+        pending.write("\n")
+        pending.flush()
+        os.fsync(pending.fileno())
+        # Publish a complete file without replacing any earlier dispatch evidence.
+        os.link(pending.name, run / DISPATCH_MARKER)
+    # Persist both the marker entry and the run directory's entry.
+    for directory in (run, run.parent):
+        fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
 
 
 def powershell(domain, run, phase, script):
@@ -240,7 +267,7 @@ def resume_locked(run):
     match = re.fullmatch(r"OSVGPU-DesktopPaint-([a-f0-9]{32})", task)
     if not match or remote != PureWindowsPath(w11_guest.REMOTE_DIR + "-paint-" + match[1]):
         raise RuntimeError("Saved task and staging identities do not match")
-    dispatched = (run / "cleanup-dispatched.json").exists()
+    dispatched = dispatch_marker_mode(run) is not None
     if (run / "cleanup.qga.json").exists():
         try:
             saved_stdout(run, "cleanup")
@@ -291,14 +318,28 @@ def retain_failed_diagnostic(report):
 def resume_cleanup(domain, run, remote, task, expected, task_status):
     try:
         report = verified_report(run, remote, expected, task_status)
-        dispatch = json.loads((run / "cleanup-dispatched.json").read_text(encoding="utf-8"))
-        if dispatch != {"task": task, "remote": str(remote)} or not cleanup_allowed(report):
+        if not cleanup_allowed(report):
             raise RuntimeError("Cleanup dispatch does not match an eligible run")
     except (OSError, RuntimeError, ValueError, KeyError) as error:
         raise RuntimeError(
             f"Cleanup remains unconfirmed: local evidence verification failed ({error}). "
             f"Inspect the saved evidence in {run}."
         ) from error
+
+    marker = run / DISPATCH_MARKER
+    try:
+        if not stat.S_ISREG(dispatch_marker_mode(run) or 0):
+            raise ValueError("Expected a regular file")
+        dispatch = json.loads(marker.read_text(encoding="utf-8"))
+        if not (isinstance(dispatch, dict) and dispatch.keys() == {"task", "remote"}
+                and all(isinstance(value, str) for value in dispatch.values())):
+            raise ValueError("Invalid dispatch marker fields")
+    except (OSError, ValueError) as error:
+        print(f"Cleanup dispatch is ambiguous: malformed or unreadable marker {marker} "
+              f"({error}). Resume only checks presence.", file=sys.stderr)
+    else:
+        if dispatch != {"task": task, "remote": str(remote)}:
+            raise RuntimeError(f"Cleanup remains unconfirmed: dispatch identity mismatch in {marker}")
 
     try:
         phase = "cleanup-verify"
@@ -438,17 +479,20 @@ if (Test-Path -LiteralPath $d) { throw 'Staging directory remains' }
 """
     # An interruption after recording dispatch may happen before QGA accepts the
     # request. Resume can only observe the result, so it must never replay cleanup.
+    published = False
     try:
-        save_json(run / "cleanup-dispatched.json", {"task": task, "remote": str(remote)})
-    except (OSError, KeyboardInterrupt) as error:
-        raise RuntimeError(
-            f"Cleanup dispatch was not sent ({error or type(error).__name__}). "
-            f"Local evidence: {run}. Resume with {resume_command(run)}"
-        ) from error
-    try:
+        publish_dispatch_marker(run, task, remote)
+        published = True
         powershell(domain, run, "cleanup", script)
     except (OSError, RuntimeError, subprocess.TimeoutExpired, KeyboardInterrupt) as error:
         detail = error or type(error).__name__
+        if not published:
+            if dispatch_marker_mode(run) is not None:
+                message = (f"Cleanup marker publication did not finish ({detail}). "
+                           f"Resume only checks presence with {resume_command(run)}")
+            else:
+                message = f"Cleanup dispatch was not sent ({detail}). Resume with {resume_command(run)}"
+            raise RuntimeError(f"Local evidence: {run}. {message}") from error
         if not (run / "cleanup.qga.json").exists():
             detail = f"transport acknowledgement unavailable ({detail})"
         raise RuntimeError(
