@@ -999,8 +999,62 @@ static void test_linear_copy_import(D3D10DDI_HDEVICE device,
     puts("G02 creator and imported single-mip alias to independent staging full backing PASS");
 }
 
+static void test_default_array_srv(D3D10DDI_HDEVICE device,
+    const D3D10DDI_DEVICEFUNCS *funcs, const D3D10_1DDI_DEVICEFUNCS *funcs_10_1,
+    const struct staging_busy_runtime *core, D3D10DDI_HRESOURCE source)
+{
+    static const struct {
+        D3D10DDIARG_TEX2D_SHADERRESOURCEVIEW range;
+        HRESULT status;
+    } cases[] = {
+        {{.MipLevels = COPY_MIPS, .ArraySize = COPY_SLICES}, DXGI_ERROR_UNSUPPORTED},
+        {{.MipLevels = 1, .ArraySize = 1}, DXGI_ERROR_UNSUPPORTED},
+        {{.MostDetailedMip = COPY_MIPS - 1, .FirstArraySlice = COPY_SLICES - 1,
+            .MipLevels = 1, .ArraySize = 1}, DXGI_ERROR_UNSUPPORTED},
+        {{.FirstArraySlice = COPY_SLICES, .MipLevels = 1, .ArraySize = 1}, E_INVALIDARG},
+        {{.FirstArraySlice = 1, .MipLevels = 1, .ArraySize = UINT_MAX}, E_INVALIDARG},
+        {{.MostDetailedMip = COPY_MIPS, .MipLevels = 1, .ArraySize = 1}, E_INVALIDARG},
+        {{.MostDetailedMip = 1, .MipLevels = UINT_MAX, .ArraySize = 1}, E_INVALIDARG},
+        {{.MipLevels = 1}, E_INVALIDARG},
+        {{.ArraySize = 1}, E_INVALIDARG},
+    };
+    osvgpu_umd_device *d = osvgpu_device_from_handle(device);
+    osvgpu_umd_srv *head = d->srv_list;
+    unsigned errors = core->errors;
+    const unsigned renders = staging_mip_renders;
+    for (UINT i = 0; i < ARRAYSIZE(cases); ++i) {
+        const D3D10DDIARG_CREATESHADERRESOURCEVIEW args = {
+            .hDrvResource = source, .Format = DXGI_FORMAT_R8G8B8A8_UNORM,
+            .ResourceDimension = D3D10DDIRESOURCE_TEXTURE2D, .Tex2D = cases[i].range,
+        };
+        osvgpu_umd_srv storage = {0};
+        const D3D10DDI_HSHADERRESOURCEVIEW view = {&storage};
+        const D3D10DDI_HRTSHADERRESOURCEVIEW runtime = {0};
+        const SIZE_T expected = cases[i].status == E_INVALIDARG ? (SIZE_T)-1 : sizeof(storage);
+        if (funcs_10_1) {
+            const D3D10_1DDIARG_CREATESHADERRESOURCEVIEW args_10_1 = {
+                .hDrvResource = args.hDrvResource, .Format = args.Format,
+                .ResourceDimension = args.ResourceDimension, .Tex2D = args.Tex2D,
+            };
+            assert(funcs_10_1->pfnCalcPrivateShaderResourceViewSize(device, &args_10_1) == expected);
+            assert(core->errors == errors);
+            funcs_10_1->pfnCreateShaderResourceView(device, &args_10_1, view, runtime);
+        } else {
+            assert(funcs->pfnCalcPrivateShaderResourceViewSize(device, &args) == expected);
+            assert(core->errors == errors);
+            funcs->pfnCreateShaderResourceView(device, &args, view, runtime);
+        }
+        assert(core->errors == ++errors && core->core_error == cases[i].status);
+        assert(d->last_error == cases[i].status && d->srv_list == head && !storage.resource);
+        assert(staging_mip_renders == renders);
+    }
+    printf("D3D10.%u DEFAULT array SRV rejection: %u descriptors PASS\n",
+        funcs_10_1 ? 1u : 0u, (unsigned)ARRAYSIZE(cases));
+}
+
 static void test_staging_public_array_vector(D3D10DDI_HDEVICE device,
-    const D3D10DDI_DEVICEFUNCS *funcs, const struct staging_busy_runtime *core, BOOL default_source)
+    const D3D10DDI_DEVICEFUNCS *funcs, const D3D10_1DDI_DEVICEFUNCS *funcs_10_1,
+    const struct staging_busy_runtime *core, BOOL default_source)
 {
     D3D10DDI_MIPINFO mips[COPY_MIPS] = {0};
     uint32_t pixels[COPY_SLICES * COPY_MIPS][COPY_HEIGHT][COPY_WIDTH + 3] = {0};
@@ -1055,11 +1109,6 @@ static void test_staging_public_array_vector(D3D10DDI_HDEVICE device,
         assert(!src->desc.flags && src->desc.pitch == 768 &&
             src->desc.allocation_bytes == 106496 &&
             dst->desc.allocation_bytes == src->desc.allocation_bytes);
-        const D3D10DDIARG_CREATESHADERRESOURCEVIEW srv = {
-            .hDrvResource = source, .Format = args.Format, .ResourceDimension = args.ResourceDimension,
-            .Tex2D = {.MipLevels = 1, .ArraySize = 1},
-        };
-        assert(funcs->pfnCalcPrivateShaderResourceViewSize(device, &srv) == (SIZE_T)-1);
         funcs->pfnResourceUpdateSubresourceUP(device, source, COPY_UPDATED_SUBRESOURCE, NULL,
             pixels[COPY_UPDATED_SUBRESOURCE], sizeof(stale[0]), 0);
         assert(src->locks == 1 && src->unlocks == 1 && src->write_only && !src->locked);
@@ -1087,9 +1136,12 @@ static void test_staging_public_array_vector(D3D10DDI_HDEVICE device,
         verify_staging_copy(device, funcs, default_source ? destination : source, COPY_SLICES,
             "Array source verification", NULL, FALSE);
     }
+    assert(core->errors == errors);
+    if (default_source)
+        test_default_array_srv(device, funcs, funcs_10_1, core, source);
     funcs->pfnDestroyResource(device, destination);
     funcs->pfnDestroyResource(device, source);
-    assert(staging_mip_frees == staging_mip_count && core->errors == errors);
+    assert(staging_mip_frees == staging_mip_count);
     printf("G02 public %s array readback vector PASS\n", usage);
 }
 
@@ -1265,7 +1317,8 @@ static void test_staging_arrays(D3D10DDI_HDEVICE device,
 }
 
 static void test_staging_subresources(D3D10DDI_HDEVICE device,
-    const D3D10DDI_DEVICEFUNCS *funcs, const struct staging_busy_runtime *core)
+    const D3D10DDI_DEVICEFUNCS *funcs, const D3D10_1DDI_DEVICEFUNCS *funcs_10_1,
+    const struct staging_busy_runtime *core)
 {
     const D3D10DDI_MIPINFO mips[] = {
         {.TexelWidth = 4, .TexelHeight = 4, .TexelDepth = 1},
@@ -1451,7 +1504,7 @@ static void test_staging_subresources(D3D10DDI_HDEVICE device,
     test_linear_copy_boundaries(device, funcs, core);
     test_linear_copy_import(device, funcs, core);
     test_staging_arrays(device, funcs, core);
-    test_staging_public_array_vector(device, funcs, core, FALSE);
-    test_staging_public_array_vector(device, funcs, core, TRUE);
+    test_staging_public_array_vector(device, funcs, funcs_10_1, core, FALSE);
+    test_staging_public_array_vector(device, funcs, funcs_10_1, core, TRUE);
     puts("Staging subresources: linear layout, copies, maps, busy isolation and teardown passed");
 }

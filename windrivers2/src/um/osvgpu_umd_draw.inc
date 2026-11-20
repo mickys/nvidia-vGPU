@@ -23,7 +23,8 @@ static HRESULT osvgpu_draw_textures(osvgpu_umd_device *device,
             *active=TRUE;
             osvgpu_umd_srv *v=device->shader_resources[stage][slot];
             osvgpu_umd_resource *r=v?v->resource:NULL;
-            if(!v || v->device!=device || !r || !r->allocated || r->device!=device)
+            if(!v || v->device!=device || !r || !r->allocated || r->device!=device ||
+               r->linear_mip_count)
                 return DXGI_ERROR_UNSUPPORTED;
             if(r->allocation == target->allocation) {
                 /* Only multi-level targets render into a separate backing.

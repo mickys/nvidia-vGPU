@@ -728,7 +728,7 @@ static void test_internal_rgba8_4x(PFND3D10DDI_OPENADAPTER open_adapter, BOOL en
      * in both tables. The UMD uses the same common prefix in production. */
     if (use_10_1) memcpy(&funcs, &funcs_10_1, sizeof(funcs));
     if (subresources) {
-        test_staging_subresources(handle, &funcs, &core_runtime);
+        test_staging_subresources(handle, &funcs, use_10_1 ? &funcs_10_1 : NULL, &core_runtime);
     } else {
         test_staging_busy(&funcs);
     }

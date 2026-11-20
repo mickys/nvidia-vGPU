@@ -12157,6 +12157,65 @@ queue execution only; it must not be treated as a renderer. The first code
 change should therefore land the validated submit/fence contract and bounded
 KMD queue path, before turning on any D3D device version.
 
+#### DEFAULT RGBA8 Texture2DArray SRV qualification
+
+Candidate `c1478be8` admits a bounded, single-sample DEFAULT RGBA8 UNORM
+array with `BIND_SHADER_RESOURCE` for upload, update and copy/readback. Its
+original size callback rejected array SRVs, and direct invocation of Create
+on that path reported device removal. `CheckFormatSupport` reports
+`SHADER_SAMPLE` per format for working 2D sampling. The query takes no view
+dimension or array size. The 10.0 interface remains advertised and the typed
+10.1 table remains build-gated. Array allocation success and the format bit
+leave array shader access outside the qualified profile.
+
+The WDK 10.0 and 10.1 view descriptors both use
+`D3D10DDIRESOURCE_TEXTURE2D` and the same `Tex2D` layout in member order
+`MostDetailedMip, FirstArraySlice, MipLevels, ArraySize`. The 10.1 wrapper
+copies that member into the common descriptor. The common size callback
+returns private storage size for an in-range array descriptor so creation
+can report `DXGI_ERROR_UNSUPPORTED` via `pfnSetErrorCb`. Invalid array
+ranges return the existing size sentinel and report `E_INVALIDARG` if
+Create is invoked directly. Creation leaves the view list untouched, and
+draw preparation also rejects linear subresource backing.
+
+The copy allocation uses aligned linear rows and byte offsets
+`slice * slice_bytes + mip.offset`. The total backing is rounded to pages.
+The private UMD resource tracks slice and mip counts, while the allocation
+wire descriptor exposes level-zero dimensions and pitch, backing extent,
+and zero layout flags. Textured draw opcodes 9, 10 and 15 carry
+`{format, first, count}` per slot for a 2D mip range or buffer element
+range. The kernel builds a pitch-linear 2D TIC or a block-linear 2D mip TIC
+from allocation metadata. NVIDIA's open 535 `clc997tex.h` identifies
+`TWO_D_ARRAY` and depth fields. Support still requires a verified Ada
+array layer stride and mip layout, array TIC base/depth and mip limits for
+a rebased view, and packet metadata that lets the KMD validate the full
+view span against the backing. The compiler bridge in
+`src/compiler/osvgpu_tex.inc` rejects NIR texture operations with
+`is_array`. It needs a verified SM89 array texture instruction path with
+view-relative layer selection and D3D slice and LOD bounds semantics.
+A one-layer view still needs that array shader contract.
+
+Offline replay on the incremental branch exited 0 in each of the following
+cases. Logs, build flags, module paths and SHA-256s are in
+`out/array-srv-audit/`.
+
+- Both real UMD DDI tables under Wine with mocked runtime callbacks passed
+  nine descriptors each. Full, slice-zero and slice-one/mip-four views
+  reported unsupported. Out-of-bounds origins, empty ranges and UINT_MAX
+  counts reported invalid argument. Failed creates registered no view and
+  generated no render callback. The same runs passed 120 per-subresource
+  copy/readback checks each across DEFAULT and STAGING sources, plus the
+  staging lock, map, busy, bounds and failure controls.
+- The UMD callback suite passed existing 2D mip-range creation and packet
+  checks, including first mip 1. The portable suite passed, including
+  36,878 sampler LOD comparisons with zero mismatches.
+- The D3D11 API copy reference used WineD3D with llvmpipe at FL10.1. DEFAULT
+  and STAGING array controls matched 60 per-subresource checks each, and
+  the single-slice control matched 30. These are software copy pixels.
+  The OSVGPU DLL was exercised separately by the callback fixture.
+- Native Windows API propagation of the rejection HRESULT, OSVGPU hardware
+  array copy/readback, and hardware array sampling remain unverified.
+
 ### GPFIFO encoder primitive
 
 The first queue-path code step is now in `include/osvgpu/wire.h` and
