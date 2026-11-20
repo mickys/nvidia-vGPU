@@ -408,7 +408,7 @@ $(BUILD)/osvgpu-d3d10-raster-test.exe: src/um/osvgpu_d3d10_draw_test.cpp
 	$(CLANGXX) --target=x86_64-w64-windows-gnu -std=c++17 -Wall -Wextra -Werror \
 	  -DOSVGPU_RASTER_MATRIX=1 -fno-exceptions -fno-rtti -nostdlib++ -municode -o $@ $< -ld3d10 -ldxgi
 
-$(BUILD)/compiler-abi-probe.exe: tools/compiler_abi_probe.c include/osvgpu/compiler.h
+$(BUILD)/compiler-abi-probe.exe: tools/compiler_abi_probe.c include/osvgpu/compiler.h include/osvgpu/shader.h
 	$(WINCC) -std=c11 -Wall -Wextra -Werror -Iinclude -o $@ $<
 
 $(BUILD)/osvgpu-d3d10-cbuf-test.exe: src/um/osvgpu_d3d10_draw_test.cpp

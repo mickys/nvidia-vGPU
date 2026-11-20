@@ -1884,6 +1884,15 @@ int main(int argc, char **argv)
     osvgpu_set_resources(h,4,1,&view_hb);assert(FAILED(device.last_error));
     device.last_error=S_OK;osvgpu_destroy_srv(h,view_hb);assert(!device.srv_list);
     test_device=&device;
+    /* A compiled GS handle can bind, but must block packet submission. */
+    osvgpu_umd_shader gs = {
+        .magic=OSVGPU_SHADER_HANDLE_MAGIC, .device=&device,
+        .stage=OSVGPU_SHADER_GEOMETRY, .native_status=S_OK,
+    };
+    osvgpu_bind_gs(h, (D3D10DDI_HSHADER){&gs});
+    assert(device.shaders[OSVGPU_SHADER_GEOMETRY] == &gs);
+    assert(osvgpu_build_draw(&device,3,2)==DXGI_ERROR_UNSUPPORTED && submitted==0);
+    osvgpu_bind_gs(h, (D3D10DDI_HSHADER){0});
     osvgpu_draw(h,3,2);assert(submitted==1 && device.last_error==S_OK && !device.render_pending);
     osvgpu_umd_resource index_resource={0};index_resource.magic=OSVGPU_UMD_RESOURCE_HANDLE_MAGIC;
     index_resource.device=&device;index_resource.allocated=index_resource.resident=TRUE;

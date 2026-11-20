@@ -48,8 +48,10 @@ typedef void (*osvgpu_compiler_free_fn)(struct osvgpu_compiled_program *);
 #ifdef __cplusplus
 extern "C" {
 #endif
-/* Flags0 admits resource-free SM4 VS/PS; BOUND_CBUFS opt-in reports the
- * required per-stage D3D CB slot mask in cb_mask. Runtime bindings must exist
+/* Flags0 admits resource-free SM4 VS/PS and the SM4.0 position-only triangle
+ * passthrough GS subset for offline compilation. A bound GS still prevents
+ * drawing. BOUND_CBUFS opt-in reports the required per-stage D3D CB slot mask
+ * in cb_mask. Runtime bindings must exist
  * before requesting that flag for GPU execution. Other resources return an
  * error; they must gain real lowering/runtime bindings before being admitted.
  * Zero the output, then initialize output.size/abi. Caller owns inputs;
