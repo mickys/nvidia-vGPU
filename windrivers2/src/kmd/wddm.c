@@ -2993,6 +2993,8 @@ static NTSTATUS APIENTRY osvgpu_wddm_query_adapter_info(
             info->features |= OSVGPU_UMD_FEATURE_BC1_SRGB_SAMPLE;
         if (OSVGPU_INTERNAL_FP16_CUBE_STORAGE)
             info->features |= OSVGPU_UMD_FEATURE_FP16_CUBE_STORAGE;
+        if (OSVGPU_SCENE_SAMPLER_BUILD)
+            info->features |= OSVGPU_UMD_FEATURE_SCENE_SAMPLER;
         if (OSVGPU_INTERNAL_BC3_MIP_SAMPLE)
             info->features |= OSVGPU_UMD_FEATURE_BC3_MIP_SAMPLE;
         osvgpu_wddm_record_qai(qai_sequence, L"Status", STATUS_SUCCESS);
@@ -6564,6 +6566,13 @@ static NTSTATUS osvgpu_wddm_render_textured_private(HANDLE context_handle, INOUT
                     return STATUS_NOT_SUPPORTED;
     }
     draw->flags &= ~(OSVGPU_DRAW_BATCHED_BACKING | OSVGPU_DRAW_RT_LAYER_MASK);
+    if (!OSVGPU_SCENE_SAMPLER_BUILD) {
+        for (UINT stage = 0; stage < 2; ++stage)
+            for (UINT slot = 0; slot < 16; ++slot)
+                if ((textures->sampler_mask[stage] & (1u << slot)) &&
+                    textures->samplers[stage][slot].mip_filter == OSVGPU_SAMPLER_SCENE_SHADOW)
+                    return STATUS_NOT_SUPPORTED;
+    }
     BOOLEAN has_bc3_allocation = FALSE;
     RtlZeroMemory(views, OSVGPU_DRAW_MAX_ALLOCATIONS*sizeof(*views));
     for (UINT i = 0; i < args->AllocationListSize; ++i) {

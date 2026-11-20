@@ -8,11 +8,16 @@ typedef int BOOL;
 typedef int32_t INT;
 typedef uint32_t UINT;
 typedef float FLOAT;
-enum { FALSE, TRUE, D3D10_DDI_FILTER_ANISOTROPIC = 0x55 };
+enum {
+    FALSE, TRUE, D3D10_DDI_FILTER_ANISOTROPIC = 0x55,
+    D3D10_DDI_TEXTURE_ADDRESS_CLAMP = 3,
+    D3D10_DDI_TEXTURE_ADDRESS_BORDER = 4,
+    D3D10_DDI_COMPARISON_NEVER = 1,
+};
 
 typedef struct {
-    UINT Filter, AddressU, AddressV, AddressW, MaxAnisotropy;
-    FLOAT MinLOD, MaxLOD, MipLODBias;
+    UINT Filter, AddressU, AddressV, AddressW, MaxAnisotropy, ComparisonFunc;
+    FLOAT MinLOD, MaxLOD, MipLODBias, BorderColor[4];
 } D3D10_DDI_SAMPLER_DESC;
 
 #include "sampler_packet.inc"

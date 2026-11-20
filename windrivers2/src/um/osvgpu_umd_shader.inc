@@ -12,6 +12,7 @@ struct osvgpu_umd_shader {
     struct osvgpu_compiled_program program;
     uint32_t array_mask[4];
     uint32_t cube_mask[4];
+    BOOL scene_pairs;
     osvgpu_umd_resource program_resource;
 #if OSVGPU_INTERNAL_GEOMETRY_DRAW
     BOOL driver_owned_program;
@@ -283,8 +284,17 @@ static void osvgpu_compile_owned_shader(osvgpu_umd_shader *shader)
     if (shader->stage == OSVGPU_SHADER_PIXEL && osvgpu_array_sample_capable(device) &&
         device->compile_array) {
         request.flags |= OSVGPU_COMPILE_ARRAY_SAMPLE;
-        result = device->compile_array(&request, &shader->program, error, sizeof(error),
-            shader->array_mask);
+        result = OSVGPU_COMPILE_UNSUPPORTED;
+        if (device->adapter->adapter_info.features & OSVGPU_UMD_FEATURE_SCENE_SAMPLER) {
+            request.flags |= OSVGPU_COMPILE_SCENE_PAIRS;
+            result = device->compile_array(&request, &shader->program, error, sizeof(error),
+                shader->array_mask);
+            shader->scene_pairs = result == 0;
+            request.flags &= ~OSVGPU_COMPILE_SCENE_PAIRS;
+        }
+        if (result == OSVGPU_COMPILE_UNSUPPORTED || result == OSVGPU_COMPILE_INVALID)
+            result = device->compile_array(&request, &shader->program, error, sizeof(error),
+                shader->array_mask);
     } else {
         result = device->compile_native(&request, &shader->program, error, sizeof(error));
     }

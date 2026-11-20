@@ -4,7 +4,7 @@
 struct osvgpu_texture_usage {
     uint32_t resources[4], buffers[4], arrays[4], cubes[4];
     uint32_t samplers;
-    bool invalid, allow_buffers, allow_array_sample, allow_cube_sample;
+    bool invalid, allow_buffers, allow_array_sample, allow_cube_sample, require_scene_pairs;
 };
 
 static bool osvgpu_sample_xyz_supported(nir_builder *b, const nir_tex_instr *tex,
@@ -94,6 +94,15 @@ static bool osvgpu_lower_texture(nir_builder *b,nir_instr *instr,void *data)
         usage->invalid=true;return false;
     }
     unsigned t=tv->data.binding,s=sv?sv->data.binding:0;
+    if (usage->require_scene_pairs) {
+        const bool material = t == 0 && s == 0 && !tex->is_array && !buffer &&
+            tex->op == nir_texop_tex && b->shader->info.stage == MESA_SHADER_FRAGMENT;
+        const bool shadow = t == 5 && s == 5 && tex->is_array && tex->op == nir_texop_txd;
+        if (!sv || (!material && !shadow)) {
+            usage->invalid = true;
+            return false;
+        }
+    }
     /* The three-tap variance blur uses one signed texel offset on t5/s5. */
     if (tex->is_array && nir_tex_instr_src_index(tex, nir_tex_src_offset) >= 0 &&
         (t != 5 || !sv || s != 5)) {
@@ -145,6 +154,8 @@ static bool osvgpu_lower_textures(nir_shader *nir,struct osvgpu_texture_usage *u
     usage->allow_buffers=(flags&OSVGPU_COMPILE_BUFFER_LOADS)!=0;
     usage->allow_array_sample=(flags&OSVGPU_COMPILE_ARRAY_SAMPLE)!=0;
     usage->allow_cube_sample = (flags & OSVGPU_COMPILE_CUBE_SAMPLE) != 0;
+    usage->require_scene_pairs = (flags & OSVGPU_COMPILE_SCENE_PAIRS) != 0;
     nir_shader_instructions_pass(nir,osvgpu_lower_texture,nir_metadata_control_flow,usage);
-    return !usage->invalid;
+    return !usage->invalid && (!usage->require_scene_pairs ||
+        (usage->resources[0] == 0x21u && usage->arrays[0] == 0x20u));
 }

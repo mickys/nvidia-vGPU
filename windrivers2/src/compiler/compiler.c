@@ -227,10 +227,12 @@ static int osvgpu_compile(const struct osvgpu_compile_request *in,
     uint32_t stage, count;
     if (!in || !out || in->size != sizeof(*in) || in->abi != OSVGPU_COMPILER_ABI ||
         out->size != sizeof(*out) || out->abi != OSVGPU_COMPILER_ABI ||
-        out->code != NULL || (in->flags & ~(OSVGPU_COMPILE_BOUND_CBUFS|OSVGPU_COMPILE_BOUND_TEXTURES|OSVGPU_COMPILE_ZERO_BASED_VERTEX_ID|OSVGPU_COMPILE_BUFFER_LOADS|OSVGPU_COMPILE_ARRAY_SAMPLE|OSVGPU_COMPILE_CUBE_SAMPLE)) ||
+        out->code != NULL || (in->flags & ~(OSVGPU_COMPILE_BOUND_CBUFS|OSVGPU_COMPILE_BOUND_TEXTURES|OSVGPU_COMPILE_ZERO_BASED_VERTEX_ID|OSVGPU_COMPILE_BUFFER_LOADS|OSVGPU_COMPILE_ARRAY_SAMPLE|OSVGPU_COMPILE_CUBE_SAMPLE|OSVGPU_COMPILE_SCENE_PAIRS)) ||
         ((in->flags & OSVGPU_COMPILE_CUBE_SAMPLE) &&
          (!cube_mask || !(in->flags & OSVGPU_COMPILE_BOUND_TEXTURES) ||
           (in->flags & OSVGPU_COMPILE_ARRAY_SAMPLE))) ||
+        ((in->flags & OSVGPU_COMPILE_SCENE_PAIRS) &&
+         (!array_mask || !(in->flags & OSVGPU_COMPILE_ARRAY_SAMPLE))) ||
         ((in->flags&OSVGPU_COMPILE_ARRAY_SAMPLE) && !(in->flags&OSVGPU_COMPILE_BOUND_TEXTURES)) || in->sm != 89 ||
         in->input_count > 128 || in->output_count > 128 ||
         (in->input_count && !in->inputs) || (in->output_count && !in->outputs) ||

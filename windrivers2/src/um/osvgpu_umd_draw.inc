@@ -105,16 +105,30 @@ static HRESULT osvgpu_draw_textures(osvgpu_umd_device *device,
             if(index==OSVGPU_DRAW_UNBOUND)return DXGI_ERROR_UNSUPPORTED;
             textures->allocations[stage][slot]=index;
         }
+        BOOL scene_sampler = FALSE;
         for(UINT slot=0;slot<16;slot++){
             if(!(p->sampler_mask&(1u<<slot)))continue;
             *active=TRUE;
             osvgpu_umd_sampler *sampler=device->samplers[stage][slot];
-            if(!sampler || sampler->device!=device || !sampler->packet_supported ||
-               (array_sample && (!osvgpu_array_sampler_supported(&sampler->packet) ||
-                sampler->desc.MipLODBias != 0 || sampler->desc.MinLOD > 0 ||
-                sampler->desc.MaxLOD < 15.99609375f)))
+            if (!sampler || sampler->device != device || !sampler->packet_supported)
                 return DXGI_ERROR_UNSUPPORTED;
             struct osvgpu_texture_sampler packet = sampler->packet;
+            if (packet.mip_filter == OSVGPU_SAMPLER_SCENE_SHADOW) {
+                if (stage != 1 || slot != 5 || !array_sample || !shader->scene_pairs ||
+                    !(p->srv_mask[0] & (1u << 5)) ||
+                    !(shader->array_mask[0] & (1u << 5)))
+                    return DXGI_ERROR_UNSUPPORTED;
+                const osvgpu_umd_resource_desc *shadow = &device->shader_resources[1][5]->resource->desc;
+                if (!osvgpu_scene_shadow_resource(shadow->format, shadow->width,
+                    shadow->height, shadow->flags)) return DXGI_ERROR_UNSUPPORTED;
+                textures->samplers[stage][slot] = packet;
+                scene_sampler = TRUE;
+                continue;
+            }
+            if (array_sample && (!osvgpu_array_sampler_supported(&packet) ||
+                sampler->desc.MipLODBias != 0 || sampler->desc.MinLOD > 0 ||
+                sampler->desc.MaxLOD < 15.99609375f))
+                return DXGI_ERROR_UNSUPPORTED;
             if (packet.mip_filter == OSVGPU_SAMPLER_MIP_LINEAR_ANISO_16) {
                 if (stage != 1 || views != 1)
                     return DXGI_ERROR_UNSUPPORTED;
@@ -129,6 +143,8 @@ static HRESULT osvgpu_draw_textures(osvgpu_umd_device *device,
                 return DXGI_ERROR_UNSUPPORTED;
             textures->samplers[stage][slot] = packet;
         }
+        if (scene_sampler && !osvgpu_scene_sampler_bindings(textures))
+            return DXGI_ERROR_UNSUPPORTED;
     }
     return S_OK;
 }

@@ -3436,6 +3436,15 @@ static BOOL osvgpu_sampler_packet(const D3D10_DDI_SAMPLER_DESC *d,
     candidate.mag_linear=((UINT)d->Filter>>2)&1u;
     candidate.address_u=d->AddressU;candidate.address_v=d->AddressV;
     candidate.address_w=d->AddressW;
+    if (mode == OSVGPU_SAMPLER_MIP_LINEAR_ANISO_16 &&
+        d->AddressU == D3D10_DDI_TEXTURE_ADDRESS_CLAMP &&
+        d->AddressV == D3D10_DDI_TEXTURE_ADDRESS_CLAMP &&
+        d->AddressW == D3D10_DDI_TEXTURE_ADDRESS_BORDER &&
+        d->ComparisonFunc == D3D10_DDI_COMPARISON_NEVER &&
+        d->MipLODBias == 0 && d->MinLOD == 0 && d->MaxLOD == 0 &&
+        d->BorderColor[0] == 0 && d->BorderColor[1] == 0 &&
+        d->BorderColor[2] == 0 && d->BorderColor[3] == 0)
+        candidate.mip_filter = OSVGPU_SAMPLER_SCENE_SHADOW;
     if(osvgpu_sampler_header(&candidate,header))return FALSE;
     *out=candidate;return TRUE;
 }
@@ -3457,6 +3466,10 @@ static void APIENTRY osvgpu_create_sampler(D3D10DDI_HDEVICE h,
         return;
     const UINT features = d->adapter ? d->adapter->adapter_info.features : 0;
     const UINT mode = s->packet.mip_filter;
+    if (mode == OSVGPU_SAMPLER_SCENE_SHADOW) {
+        s->packet_supported = (features & OSVGPU_UMD_FEATURE_SCENE_SAMPLER) != 0;
+        return;
+    }
     s->packet_supported = mode < OSVGPU_SAMPLER_MIP_LINEAR_ANISO_16 ||
         (mode == OSVGPU_SAMPLER_MIP_LINEAR_ANISO_16 ?
             (features & OSVGPU_UMD_FEATURE_PITCH_2D_ANISO_16) != 0 :
