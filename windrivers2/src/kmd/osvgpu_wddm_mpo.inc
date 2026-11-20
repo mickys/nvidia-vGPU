@@ -28,8 +28,7 @@ static NTSTATUS APIENTRY osvgpu_wddm_set_source_address_mpo3(
 
     /* Disabled planes need no allocation/context data. In particular the
      * cleanup call in the .270 dump supplies ContextCount=0 and NULL data. */
-    InterlockedExchangePointer(&adapter->display_primary_allocation, NULL);
-    adapter->display_primary_address = 0;
+    osvgpu_wddm_primary_publish(&adapter->primary_binding, NULL, 0);
     plane->OutputFlags.Value = 0;
     args->OutputFlags.Value = 0;
     InterlockedIncrement(&osvgpu_wddm_mpo3_disables);

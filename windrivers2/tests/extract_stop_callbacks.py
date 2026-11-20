@@ -13,7 +13,8 @@ start = source.index("#define OSVGPU_WDDM_ALLOCATION_MAGIC ")
 print(source[start:source.index("\n", start)])
 start = source.index("#define OSVGPU_WDDM_SUBMIT_QUEUE_SIZE ")
 end = source.index("} osvgpu_wddm_adapter;", start)
-print(source[start:end + len("} osvgpu_wddm_adapter;")])
+print(source[start:end + len("} osvgpu_wddm_adapter;")].replace(
+    '#include "osvgpu_wddm_primary.inc"', ""))
 
 start = source.index("typedef struct osvgpu_wddm_resource {")
 print(source[start:source.index("typedef struct osvgpu_wddm_allocation {", start)])

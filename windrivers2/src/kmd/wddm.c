@@ -101,6 +101,8 @@ typedef struct {
     ULONG last_submit_status;
 } osvgpu_wddm_timeout_snapshot;
 
+#include "osvgpu_wddm_primary.inc"
+
 typedef struct osvgpu_wddm_adapter {
     PDEVICE_OBJECT physical_device;
     DXGKRNL_INTERFACE dxgk;
@@ -193,8 +195,7 @@ typedef struct osvgpu_wddm_adapter {
     volatile LONG rpc_sequence;
     FAST_MUTEX rpc_mutex;
     FAST_MUTEX escape_mutex;
-    volatile ULONGLONG display_primary_address;
-    PVOID volatile display_primary_allocation;
+    osvgpu_wddm_primary_binding primary_binding;
     volatile BOOLEAN display_source_visible;
     volatile LONG display_mode_active;
     ULONG display_frame_period;
@@ -2504,7 +2505,7 @@ static BOOLEAN osvgpu_wddm_report_vsync(PVOID context)
     interrupt_data.InterruptType = DXGK_INTERRUPT_CRTC_VSYNC;
     interrupt_data.CrtcVsync.VidPnTargetId = 0;
     interrupt_data.CrtcVsync.PhysicalAddress.QuadPart =
-        adapter->display_primary_address;
+        osvgpu_wddm_primary_offset(&adapter->primary_binding);
     adapter->dxgk.DxgkCbNotifyInterrupt(adapter->dxgk.DeviceHandle,
                                         &interrupt_data);
     InterlockedIncrement(&adapter->vsync_report_count);
@@ -2570,8 +2571,7 @@ static VOID osvgpu_wddm_stop_vsync(osvgpu_wddm_adapter *adapter)
     adapter->display_mode_active = 0;
     adapter->display_frame_period = 0;
     adapter->display_source_visible = FALSE;
-    InterlockedExchangePointer(&adapter->display_primary_allocation, NULL);
-    adapter->display_primary_address = 0;
+    osvgpu_wddm_primary_publish(&adapter->primary_binding, NULL, 0);
     timer = adapter->vsync_timer;
     adapter->vsync_timer = NULL;
     KeReleaseSpinLock(&adapter->vsync_lock, old_irql);
@@ -4245,10 +4245,8 @@ static NTSTATUS APIENTRY osvgpu_wddm_set_vidpn_source_address(
      * same lock as the software vblank reporter and allocation retirement. */
     KIRQL old_irql;
     KeAcquireSpinLock(&adapter->vsync_lock, &old_irql);
-    adapter->display_primary_address =
-        (ULONGLONG)args->PrimaryAddress.QuadPart;
-    InterlockedExchangePointer(&adapter->display_primary_allocation,
-                                allocation);
+    osvgpu_wddm_primary_publish(&adapter->primary_binding, allocation,
+        (ULONGLONG)args->PrimaryAddress.QuadPart);
     KeReleaseSpinLock(&adapter->vsync_lock, old_irql);
 done:
     osvgpu_wddm_record_qword(L"SetVidPnSourceAddressStatusTrace", status);
@@ -4394,15 +4392,11 @@ static NTSTATUS APIENTRY osvgpu_wddm_commit_vidpn(
     if (path_count == 0) {
         adapter->display_mode_active = 0;
         adapter->display_source_visible = FALSE;
-        InterlockedExchangePointer(&adapter->display_primary_allocation, NULL);
-        adapter->display_primary_address = 0;
+        osvgpu_wddm_primary_publish(&adapter->primary_binding, NULL, 0);
     } else {
-        if (primary != NULL &&
-            InterlockedExchangePointer(&adapter->display_primary_allocation, primary) != primary) {
-            /* CommitVidPn has no segment offset for the replacement.
-             * The next source-address callback publishes that offset. */
-            adapter->display_primary_address = 0;
-        }
+        /* Commit has no segment offset for a replacement allocation. */
+        if (primary != NULL)
+            osvgpu_wddm_primary_replace(&adapter->primary_binding, primary);
         adapter->display_mode_active = !args->Flags.PathPoweredOff;
     }
     if (adapter->vsync_enabled && adapter->vsync_timer != NULL) {
@@ -4752,8 +4746,7 @@ static NTSTATUS APIENTRY osvgpu_wddm_present_display_only(
         args->BytesPerPixel != 4 || args->Pitch <= 0 || args->Flags.Rotate)
         return STATUS_INVALID_PARAMETER;
     ExAcquireFastMutex(&adapter->escape_mutex);
-    allocation = (osvgpu_wddm_allocation *)InterlockedCompareExchangePointer(
-        &adapter->display_primary_allocation, NULL, NULL);
+    allocation = osvgpu_wddm_primary_allocation(&adapter->primary_binding);
     if (allocation == NULL ||
         allocation->magic != OSVGPU_WDDM_ALLOCATION_MAGIC ||
         allocation->backing_system_address == NULL ||
@@ -4813,8 +4806,7 @@ static VOID APIENTRY osvgpu_wddm_system_display_write(
         source_height == 0 || source_width > MAXULONG / 4u ||
         source_stride < source_width * 4u)
         return;
-    allocation = (osvgpu_wddm_allocation *)InterlockedCompareExchangePointer(
-        &adapter->display_primary_allocation, NULL, NULL);
+    allocation = osvgpu_wddm_primary_allocation(&adapter->primary_binding);
     if (allocation == NULL ||
         allocation->magic != OSVGPU_WDDM_ALLOCATION_MAGIC ||
         allocation->backing_system_address == NULL ||
@@ -5887,9 +5879,7 @@ static NTSTATUS APIENTRY osvgpu_wddm_destroy_allocation(
             (osvgpu_wddm_allocation *)args->pAllocationList[i];
         KIRQL old_irql;
         KeAcquireSpinLock(&adapter->vsync_lock, &old_irql);
-        if (InterlockedCompareExchangePointer(
-                &adapter->display_primary_allocation, NULL, allocation) == allocation)
-            adapter->display_primary_address = 0;
+        osvgpu_wddm_primary_retire(&adapter->primary_binding, allocation);
         KeReleaseSpinLock(&adapter->vsync_lock, old_irql);
         NTSTATUS status = osvgpu_wddm_free_gpu_backing(adapter, allocation);
         if (!NT_SUCCESS(status)) {

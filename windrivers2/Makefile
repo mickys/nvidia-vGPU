@@ -120,7 +120,7 @@ override UMD_FEATURE_SWITCHES := \
 override feature_defines = $(foreach flag,$(1),-D$(flag)=$(strip $($(flag))))
 override feature_values = $(foreach flag,$(1),$(call release_shell_quote,$(flag)=$(strip $($(flag)))))
 
-WDDM_CFLAGS := -target x86_64-pc-windows-msvc -fms-extensions -D_AMD64_ -DAMD64 \
+WDDM_CFLAGS := -target x86_64-pc-windows-msvc -mcx16 -fms-extensions -D_AMD64_ -DAMD64 \
 	$(call feature_defines,$(SYS_FEATURE_SWITCHES)) \
 	-D_WIN32_WINNT=0x0A00 -DNTDDI_VERSION=0x0A00000C \
 	-DDXGKDDI_INTERFACE_VERSION=DXGKDDI_INTERFACE_VERSION_WDDM2_9 -DOSVGPU_WDDM_MINIPORT \
@@ -135,7 +135,7 @@ wddm-check:
 # User-mode CPU harness for the real allocation-cleanup MPO callback. It uses
 # WDK ABI types but imports no kernel services and never opens a GPU device.
 WIN_KERNEL32_IMPORT ?= /usr/x86_64-w64-mingw32/lib/libkernel32.a
-$(BUILD)/test_wddm_mpo.exe: tests/test_wddm_mpo.c src/kmd/osvgpu_wddm_mpo.inc
+$(BUILD)/test_wddm_mpo.exe: tests/test_wddm_mpo.c src/kmd/osvgpu_wddm_mpo.inc src/kmd/osvgpu_wddm_primary.inc
 	mkdir -p $(BUILD)
 	$(CLANG) $(WDDM_CFLAGS) -O2 -c -o $(BUILD)/test_wddm_mpo.obj $<
 	$(LLD_LINK) /entry:mainCRTStartup /subsystem:console /nodefaultlib /out:$@ \
@@ -150,7 +150,7 @@ $(BUILD)/stop_callbacks.inc: tests/extract_stop_callbacks.py src/kmd/wddm.c
 	mkdir -p $(BUILD)
 	python3 $^ > $@
 
-$(BUILD)/test_wddm_stop.exe: tests/test_wddm_stop.c $(BUILD)/stop_callbacks.inc include/osvgpu/draw.h include/osvgpu/texture.h include/osvgpu/wire.h
+$(BUILD)/test_wddm_stop.exe: tests/test_wddm_stop.c $(BUILD)/stop_callbacks.inc include/osvgpu/draw.h include/osvgpu/texture.h include/osvgpu/wire.h src/kmd/osvgpu_wddm_primary.inc src/kmd/osvgpu_wddm_mpo.inc
 	$(CLANG) $(WDDM_CFLAGS) -I$(BUILD) -O2 -Werror=incompatible-function-pointer-types -c -o $(BUILD)/test_wddm_stop.obj $<
 	$(LLD_LINK) /entry:mainCRTStartup /subsystem:console /nodefaultlib /out:$@ \
 	  $(BUILD)/test_wddm_stop.obj $(WIN_KERNEL32_IMPORT) \
@@ -160,7 +160,7 @@ $(BUILD)/present_callbacks.inc: tests/extract_present_callbacks.py src/kmd/wddm.
 	mkdir -p $(BUILD)
 	python3 $^ > $@
 
-$(BUILD)/test_wddm_present_pitch.exe: tests/test_wddm_present_pitch.c $(BUILD)/present_callbacks.inc $(BUILD)/wire-wddm.obj include/osvgpu/mip_layout.h include/osvgpu/umd_protocol.h include/osvgpu/texture.h include/osvgpu/draw.h $(BUILD)/kmd-symbols.config
+$(BUILD)/test_wddm_present_pitch.exe: tests/test_wddm_present_pitch.c $(BUILD)/present_callbacks.inc $(BUILD)/wire-wddm.obj include/osvgpu/mip_layout.h include/osvgpu/umd_protocol.h include/osvgpu/texture.h include/osvgpu/draw.h $(BUILD)/kmd-symbols.config src/kmd/osvgpu_wddm_primary.inc
 	$(CLANG) $(WDDM_CFLAGS) -I$(BUILD) -O2 -mno-stack-arg-probe -c -o $(BUILD)/test_wddm_present_pitch.obj $<
 	$(LLD_LINK) /entry:mainCRTStartup /subsystem:console /nodefaultlib /out:$@ \
 	  $(BUILD)/test_wddm_present_pitch.obj $(BUILD)/wire-wddm.obj $(WIN_KERNEL32_IMPORT) \
@@ -193,7 +193,7 @@ $(BUILD)/kmd-symbols.config: FORCE
 	  printf '%s\n' $(call feature_values,OSVGPU_KMD_SYMBOLS $(SYS_FEATURE_SWITCHES)) > "$$tmp"; \
 	  cmp -s "$$tmp" "$@" || mv "$$tmp" "$@"
 
-$(BUILD)/wddm.obj: src/kmd/wddm.c src/kmd/osvgpu_wddm_mpo.inc include/osvgpu/texture.h include/osvgpu/mip_layout.h include/osvgpu/wire.h include/osvgpu/escape.h include/osvgpu/umd_protocol.h include/osvgpu/draw.h $(BUILD)/kmd-symbols.config
+$(BUILD)/wddm.obj: src/kmd/wddm.c src/kmd/osvgpu_wddm_mpo.inc include/osvgpu/texture.h include/osvgpu/mip_layout.h include/osvgpu/wire.h include/osvgpu/escape.h include/osvgpu/umd_protocol.h include/osvgpu/draw.h $(BUILD)/kmd-symbols.config src/kmd/osvgpu_wddm_primary.inc
 	mkdir -p $(BUILD)
 	$(CLANG) $(WDDM_CFLAGS) $(WDDM_DEBUG_CFLAGS) -c -o $@ $<
 

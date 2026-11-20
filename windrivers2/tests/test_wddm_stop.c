@@ -2,6 +2,28 @@
 /* CPU-only fixture using WDK DDIs and mocked teardown services. */
 #include <ntddk.h>
 #include <dispmprt.h>
+static void (*before_primary_exchange)(void);
+static void (*after_primary_exchange)(void);
+static BOOLEAN test_primary_exchange(volatile LONG64 *destination,
+    LONG64 high, LONG64 low, LONG64 *expected)
+{
+    if (high == 0x2000 && before_primary_exchange) {
+        void (*callback)(void) = before_primary_exchange;
+        before_primary_exchange = NULL;
+        callback();
+    }
+    const BOOLEAN exchanged = InterlockedCompareExchange128(destination, high, low, expected);
+    if (exchanged && high == 0x2000 && after_primary_exchange) {
+        void (*callback)(void) = after_primary_exchange;
+        after_primary_exchange = NULL;
+        callback();
+    }
+    return exchanged;
+}
+#undef InterlockedCompareExchange128
+#define InterlockedCompareExchange128 test_primary_exchange
+#include "../src/kmd/osvgpu_wddm_primary.inc"
+#undef InterlockedCompareExchange128
 #include <stdio.h>
 #include "osvgpu/draw.h"
 #include "osvgpu/texture.h"
@@ -83,6 +105,7 @@ static void check_lock_acquire(void)
 #define ExFreePoolWithTag free_context
 #define KeQuerySystemTimePrecise query_time
 #include "stop_callbacks.inc"
+#include "../src/kmd/osvgpu_wddm_mpo.inc"
 
 static osvgpu_wddm_adapter adapter;
 static ULONG timers, flushes, waits, unmaps, pages, items, contexts;
@@ -450,8 +473,8 @@ static void check_vidpn_timing(void)
     signal->TotalSize.cy++;
     CHECK(commit(&adapter, &functional) == STATUS_NOT_SUPPORTED);
     CHECK(!vidpn_refs && arms == 1 && !cancels && period == 165792);
-    CHECK(adapter.display_primary_address == 0x1234000 &&
-          adapter.display_primary_allocation == &primary);
+    CHECK(osvgpu_wddm_primary_offset(&adapter.primary_binding) == 0x1234000 &&
+          osvgpu_wddm_primary_allocation(&adapter.primary_binding) == &primary);
     clock_ticks += period;
     osvgpu_wddm_vsync_timer((PEX_TIMER)&vsync, &adapter);
     CHECK(reports == 2 && reported_address == 0x1234000);
@@ -487,8 +510,8 @@ static void check_vidpn_timing(void)
     num_paths = 0;
     CHECK(commit(&adapter, &functional) == STATUS_SUCCESS);
     CHECK(!vidpn_refs && cancels == 2 && !adapter.display_mode_active);
-    CHECK(!adapter.display_source_visible && !adapter.display_primary_allocation &&
-          !adapter.display_primary_address);
+    CHECK(!adapter.display_source_visible && !osvgpu_wddm_primary_allocation(&adapter.primary_binding) &&
+          !osvgpu_wddm_primary_offset(&adapter.primary_binding));
     CHECK(scan(&adapter, &scanline) == STATUS_DEVICE_NOT_READY);
     clock_ticks += period;
     osvgpu_wddm_vsync_timer((PEX_TIMER)&vsync, &adapter);
@@ -501,7 +524,7 @@ static void check_vidpn_timing(void)
     clock_ticks += -due;
     osvgpu_wddm_vsync_timer((PEX_TIMER)&vsync, &adapter);
     CHECK(reports == 5 && dpc_requests == 5 && reported_address == 0);
-    CHECK(!adapter.display_source_visible && !adapter.display_primary_allocation);
+    CHECK(!adapter.display_source_visible && !osvgpu_wddm_primary_allocation(&adapter.primary_binding));
 
     signal->VSyncFreq.Numerator = 62500;
     signal->VSyncFreq.Denominator = 10362;
@@ -543,10 +566,10 @@ static void check_vidpn_timing(void)
     DXGKARG_COMMITVIDPN rebinding = functional;
     rebinding.hPrimaryAllocation = &primary;
     CHECK(commit(&adapter, &rebinding) == STATUS_SUCCESS);
-    CHECK(adapter.display_primary_address == 0x1234000);
+    CHECK(osvgpu_wddm_primary_offset(&adapter.primary_binding) == 0x1234000);
     rebinding.hPrimaryAllocation = &replacement;
     CHECK(commit(&adapter, &rebinding) == STATUS_SUCCESS);
-    CHECK(adapter.display_primary_allocation == &replacement && adapter.display_primary_address == 0);
+    CHECK(osvgpu_wddm_primary_allocation(&adapter.primary_binding) == &replacement && osvgpu_wddm_primary_offset(&adapter.primary_binding) == 0);
     address.hAllocation = &replacement;
     address.PrimaryAddress.QuadPart = 0x1345000;
     CHECK(bind(&adapter, &address) == STATUS_SUCCESS);
@@ -631,8 +654,8 @@ static void check_vsync(void)
     fail_synchronize = FALSE;
 
     CHECK(commit(&adapter, &empty) == STATUS_SUCCESS);
-    CHECK(!adapter.display_mode_active && !adapter.display_primary_address &&
-          !adapter.display_primary_allocation);
+    CHECK(!adapter.display_mode_active && !osvgpu_wddm_primary_offset(&adapter.primary_binding) &&
+          !osvgpu_wddm_primary_allocation(&adapter.primary_binding));
     clock_ticks += period;
     osvgpu_wddm_vsync_timer((PEX_TIMER)&vsync, &adapter);
     CHECK(reports == 2 && dpc_requests == 2);
@@ -730,8 +753,64 @@ static void check_system_display_enable(void)
     CHECK(width == 123 && height == 456 && format == D3DDDIFMT_UNKNOWN);
 }
 
+static osvgpu_wddm_adapter *concurrent_adapter;
+static ULONGLONG concurrent_reported_offset;
+static VOID APIENTRY notify_interleaved_vsync(HANDLE device, DXGKARGCB_NOTIFY_INTERRUPT_DATA *data)
+{
+    CHECK(device == concurrent_adapter && data->InterruptType == DXGK_INTERRUPT_CRTC_VSYNC);
+    concurrent_reported_offset = data->CrtcVsync.PhysicalAddress.QuadPart;
+}
+static void interrupt_legacy_publish(void)
+{
+    DXGK_MULTIPLANE_OVERLAY_PLANE3 plane = {0};
+    DXGK_MULTIPLANE_OVERLAY_PLANE3 *planes[] = {&plane};
+    DXGKARG_SETVIDPNSOURCEADDRESSWITHMULTIPLANEOVERLAY3 args = {
+        .PlaneCount = 1, .ppPlanes = planes,
+    };
+    CHECK(lock_depth == 1);
+    CHECK(osvgpu_wddm_set_source_address_mpo3(concurrent_adapter, &args) == STATUS_SUCCESS);
+    CHECK(!osvgpu_wddm_primary_allocation(&concurrent_adapter->primary_binding));
+    CHECK(!osvgpu_wddm_primary_offset(&concurrent_adapter->primary_binding));
+    CHECK(osvgpu_wddm_report_vsync(concurrent_adapter) && concurrent_reported_offset == 0);
+    CHECK(lock_depth == 1);
+}
+
+static void check_primary_interleave(void)
+{
+    static osvgpu_wddm_adapter adapter;
+    osvgpu_wddm_allocation a = {.magic = OSVGPU_WDDM_ALLOCATION_MAGIC,
+        .desc.format = OSVGPU_ESCAPE_FORMAT_B8G8R8A8_UNORM};
+    osvgpu_wddm_allocation b = a;
+    a.backing_system_address = &a;
+    b.backing_system_address = &b;
+    DXGKARG_SETVIDPNSOURCEADDRESS mode = {
+        .hAllocation = &a, .PrimaryAddress.QuadPart = 0x1000,
+    };
+    CHECK(osvgpu_wddm_set_vidpn_source_address(&adapter, &mode) == STATUS_SUCCESS);
+    concurrent_adapter = &adapter;
+    adapter.dxgk.DeviceHandle = &adapter;
+    adapter.dxgk.DxgkCbNotifyInterrupt = notify_interleaved_vsync;
+    before_primary_exchange = interrupt_legacy_publish;
+    mode.hAllocation = &b;
+    mode.PrimaryAddress.QuadPart = 0x2000;
+    CHECK(osvgpu_wddm_set_vidpn_source_address(&adapter, &mode) == STATUS_SUCCESS);
+    CHECK(!before_primary_exchange && !lock_depth);
+    DECLSPEC_ALIGN(16) LONG64 snapshot[2];
+    osvgpu_wddm_primary_read(&adapter.primary_binding, snapshot);
+    CHECK(snapshot[0] == (LONG64)(ULONG_PTR)&b && snapshot[1] == 0x2000);
+    CHECK(osvgpu_wddm_report_vsync(&adapter) && concurrent_reported_offset == 0x2000);
+    after_primary_exchange = interrupt_legacy_publish;
+    CHECK(osvgpu_wddm_set_vidpn_source_address(&adapter, &mode) == STATUS_SUCCESS);
+    CHECK(!after_primary_exchange && !lock_depth);
+    osvgpu_wddm_primary_read(&adapter.primary_binding, snapshot);
+    CHECK(!snapshot[0] && !snapshot[1]);
+    CHECK(osvgpu_wddm_report_vsync(&adapter) && concurrent_reported_offset == 0);
+    puts("MPO3 disable before and after legacy atomic publication: coherent binding and vblank offset");
+}
+
 void mainCRTStartup(void)
 {
+    check_primary_interleave();
     check_system_display_enable();
     check_vidpn_timing();
     check_vsync();
