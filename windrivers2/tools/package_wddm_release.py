@@ -1,0 +1,133 @@
+#!/usr/bin/env python3
+"""Build and authenticate the final bytes of one signed WDDM release."""
+import argparse
+import ctypes
+import hashlib
+import os
+from pathlib import Path
+import re
+import subprocess
+import tarfile
+from tempfile import TemporaryDirectory
+
+
+def clean_revision():
+    revision = subprocess.check_output(
+        ['git', 'rev-parse', '--verify', 'HEAD^{commit}'], text=True).strip()
+    if subprocess.check_output(['git', 'status', '--porcelain', '--untracked-files=no']):
+        raise ValueError('a release requires a clean tracked Git checkout')
+    return revision
+
+
+def export_source(revision, source):
+    root = Path(subprocess.check_output(
+        ['git', 'rev-parse', '--show-toplevel'], text=True).rstrip('\n'))
+    subtree = Path.cwd().relative_to(root).as_posix()
+    # Archive the pinned subtree, independent of the checkout and index.
+    source.mkdir()
+    with subprocess.Popen(
+            ['git', 'archive', '--format=tar', f'{revision}:{subtree}'],
+            cwd=root, stdout=subprocess.PIPE) as archive:
+        with tarfile.open(fileobj=archive.stdout, mode='r|') as tar:
+            for entry in tar:
+                if not (entry.isfile() or entry.isdir()):
+                    raise ValueError(f'unsupported source archive entry: {entry.name}')
+                tar.extract(entry, source, filter='data')
+        if archive.wait():
+            raise ValueError('could not export the pinned source revision')
+
+
+def publish(archive, destination):
+    # Linux renameat2 performs the existence check and publication atomically,
+    # including when another process creates an empty destination directory.
+    renameat2 = ctypes.CDLL(None, use_errno=True).renameat2
+    renameat2.argtypes = (ctypes.c_int, ctypes.c_char_p, ctypes.c_int,
+                          ctypes.c_char_p, ctypes.c_uint)
+    renameat2.restype = ctypes.c_int
+    at_fdcwd = -100
+    rename_noreplace = 1
+    if renameat2(at_fdcwd, os.fsencode(archive), at_fdcwd,
+                 os.fsencode(destination), rename_noreplace):
+        error = ctypes.get_errno()
+        raise OSError(error, os.strerror(error), destination)
+
+
+def package_release(destination, openssl, make, key, cert, ca, ca_key, cert_der, ca_der,
+                    build_options):
+    revision = clean_revision()
+    destination = destination.absolute()
+    if os.path.lexists(destination):
+        raise FileExistsError(f'File exists: {destination}')
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(prefix='.wddm-release-', dir=destination.parent) as scratch:
+        scratch = Path(scratch)
+        source = scratch / 'source'
+        archive = scratch / 'archive'
+        package = archive / 'wddm'
+        build = scratch / 'build'
+        build.mkdir()
+        export_source(revision, source)
+        expected_inf = (source / 'src/kmd/osvgpu-wddm.inf').read_bytes()
+
+        cert = cert or build / 'osvgpu-test-leaf.pem'
+        ca = ca or build / 'osvgpu-test-ca.pem'
+        ca_key = ca_key or build / 'osvgpu-test-ca-key.pem'
+        cert_der = cert_der or build / 'osvgpu-test-leaf.cer'
+        ca_der = ca_der or build / 'osvgpu-test-ca.cer'
+        subprocess.run(
+            [make, 'wddm-package', f'BUILD={build}', f'OSVGPU_PACKAGE_DIR={package}',
+             f'OPENSSL={openssl}', f'OSVGPU_CERT={cert}', f'OSVGPU_KEY={key}',
+             f'OSVGPU_CA_CERT={ca}', f'OSVGPU_CA_KEY={ca_key}', f'OSVGPU_CERT_DER={cert_der}',
+             f'OSVGPU_CA_DER={ca_der}', *build_options,
+             f'OSVGPU_CA_SERIAL_ARGS=-CAserial "{build / "ca.srl"}" -CAcreateserial'],
+            cwd=source, check=True, close_fds=False)
+
+        inf = package / 'osvgpu-wddm.inf'
+        if inf.read_bytes() != expected_inf:
+            raise ValueError('packaged INF differs from the recorded source revision')
+        versions = re.findall(r'^DriverVer[ \t]*=[ \t]*([^\r\n]+)',
+                              inf.read_text(), re.MULTILINE | re.IGNORECASE)
+        if len(versions) != 1:
+            raise ValueError('packaged INF must have exactly one DriverVer')
+        (archive / 'SOURCE-REVISION').write_text(revision + '\n')
+        (archive / 'DRIVER-VER').write_text(versions[0].strip() + '\n')
+        manifest = archive / 'SHA256SUMS'
+        files = sorted([*package.iterdir(), archive / 'SOURCE-REVISION',
+                        archive / 'DRIVER-VER'])
+        with manifest.open('w') as output:
+            for path in files:
+                if path.is_symlink() or not path.is_file():
+                    raise ValueError(f'expected a regular release file: {path.name}')
+                data = path.read_bytes()
+                if re.search(rb'-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----', data):
+                    raise ValueError(f'private key material in release file: {path.name}')
+                digest = hashlib.sha256(data).hexdigest()
+                output.write(f'{digest}  {path.relative_to(archive).as_posix()}\n')
+
+        signature = archive / 'SHA256SUMS.p7s'
+        subprocess.run(
+            [openssl, 'cms', '-sign', '-binary', '-md', 'sha256', '-in', manifest,
+             '-signer', cert, '-inkey', key, '-outform', 'DER', '-out', signature],
+            check=True)
+        subprocess.run(
+            [openssl, 'cms', '-verify', '-binary', '-inform', 'DER', '-in', signature,
+             '-content', manifest, '-nointern', '-certfile', cert, '-CAfile', ca,
+             '-purpose', 'any', '-out', '/dev/null'], check=True)
+        subprocess.run(['sha256sum', '--strict', '--check', manifest.name],
+                       cwd=archive, check=True)
+        publish(archive, destination)
+
+
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('destination', type=Path)
+    parser.add_argument('openssl')
+    parser.add_argument('make')
+    for name in ('key', 'cert', 'ca', 'ca_key', 'cert_der', 'ca_der'):
+        parser.add_argument(name, type=lambda path: Path(path) if path else None)
+    parser.add_argument('build_options', nargs='*')
+    args = parser.parse_args()
+    try:
+        package_release(**vars(args))
+    except (OSError, ValueError, subprocess.CalledProcessError) as error:
+        parser.exit(1, f'{parser.prog}: {error}\n')
