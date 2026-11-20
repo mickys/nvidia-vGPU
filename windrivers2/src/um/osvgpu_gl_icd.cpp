@@ -134,11 +134,19 @@ struct Material {
     GLfloat shininess = 0;
 };
 
+struct ArrayVertex {
+    GLfloat position[4];
+    GLfloat color[4];
+    GLfloat uv[2];
+    GLfloat fog_coord;
+};
+
 struct Vertex {
     GLfloat position[4];
     GLfloat color[4];
     GLfloat uv[2];
     GLfloat fog_coord;
+    GLfloat back_color[4];
 };
 
 struct FogState {
@@ -172,7 +180,7 @@ bool owns_monitor(IDXGIAdapter1 *adapter, HMONITOR monitor)
 
 enum class ListOp { begin, end, vertex, normal, color, material, shade, call, enable, disable, blend_func,
                     tex_coord, bind_texture, tex_env, texture_upload, array_draw, fog, hint,
-                    fog_coord, push_attrib, pop_attrib, color_material };
+                    fog_coord, push_attrib, pop_attrib, color_material, light_model };
 
 struct PixelStoreState {
     GLint alignment = 4, row_length = 0, skip_rows = 0, skip_pixels = 0;
@@ -240,9 +248,9 @@ struct ClientArrays {
                (!(enabled & array_fog) || fog.contains_address(index));
     }
 
-    Vertex read(size_t index) const
+    ArrayVertex read(size_t index) const
     {
-        Vertex value = {};
+        ArrayVertex value = {};
         value.position[3] = value.color[3] = 1;
         if (enabled & array_vertex)
             vertex.read(index, value.position);
@@ -266,7 +274,7 @@ struct ServerAttrib {
     bool fog_enabled, enables[ARRAYSIZE(saved_enables)], lights[light_count];
     GLfloat fog_index, fog_coord, color[4], uv[2];
     Vec3 normal;
-    bool lighting, color_material;
+    bool lighting, color_material, two_sided;
     GLenum shade, color_material_face, color_material_mode;
     Light light_state[light_count];
     Material front_material, back_material;
@@ -296,7 +304,7 @@ struct ListCommand {
     GLenum first = 0, second = 0;
     GLfloat values[4] = {};
     std::unique_ptr<TextureUpload> upload = {};
-    std::unique_ptr<Vertex[]> array_vertices = {};
+    std::unique_ptr<ArrayVertex[]> array_vertices = {};
     unsigned array_attributes = 0;
 };
 
@@ -410,7 +418,7 @@ struct Context {
     IDXGIFactory1 *factory = nullptr;
     IDXGISwapChain *swap = nullptr;
     ID3D11VertexShader *vs = nullptr;
-    ID3D11PixelShader *pixel_shaders[2][3] = {};
+    ID3D11PixelShader *pixel_shaders[2][2][3] = {};
     ID3D11Buffer *fog_buffer = nullptr;
     FogState fog;
     bool fog_enabled = false;
@@ -441,7 +449,7 @@ struct Context {
     GLenum shade = GL_SMOOTH, cull_face = GL_BACK, front_face = GL_CCW;
     Light lights[light_count] = {};
     Material front_material{}, back_material{};
-    bool color_material = false;
+    bool color_material = false, two_sided = false;
     GLenum color_material_face = GL_FRONT_AND_BACK, color_material_mode = GL_AMBIENT_AND_DIFFUSE;
     Vec3 normal = {0, 0, 1};
     ListSpace *list_space = nullptr;
@@ -557,9 +565,10 @@ struct Context {
             for (auto *state : winding)
                 if (state) state->Release();
         if (layout) layout->Release();
-        for (auto &variants : pixel_shaders)
-            for (auto *shader : variants)
-                if (shader) shader->Release();
+        for (auto &facing : pixel_shaders)
+            for (auto &variants : facing)
+                for (auto *shader : variants)
+                    if (shader) shader->Release();
         if (fog_buffer) fog_buffer->Release();
         if (sample_view) sample_view->Release();
         for (auto *sampler : samplers)
@@ -726,7 +735,7 @@ struct Context {
         return acquire_buffers();
     }
 
-    bool initialize_draw(ID3D11PixelShader **shader = nullptr, unsigned texture_mode = 0)
+    bool initialize_draw(ID3D11PixelShader **shader = nullptr, unsigned texture_mode = 0, bool two_sided_draw = false)
     {
         HMODULE compiler = LoadLibraryExW(L"d3dcompiler_47.dll", nullptr,
                                           LOAD_LIBRARY_SEARCH_SYSTEM32);
@@ -736,10 +745,10 @@ struct Context {
             GetProcAddress(compiler, "D3DCompile"));
         const char source[] =
             "struct V { float4 p : SV_Position; float4 c : COLOR; float2 uv : TEXCOORD0;"
-            " float fogCoord : TEXCOORD1; };"
+            " float fogCoord : TEXCOORD1; float4 back : COLOR1; };"
             "V vs(float4 p : POSITION, float4 c : COLOR, float2 uv : TEXCOORD0,"
-            " float fogCoord : TEXCOORD1) {"
-            " V o; o.p = p; o.c = c; o.uv = uv; o.fogCoord = fogCoord; return o; }"
+            " float fogCoord : TEXCOORD1, float4 back : COLOR1) {"
+            " V o; o.p = p; o.c = c; o.uv = uv; o.fogCoord = fogCoord; o.back = back; return o; }"
             "cbuffer Fog : register(b0) { float4 fogColor; float scale, offset, density, mode;"
             " float explicitCoord; };"
             "float4 applyFog(float4 c, float fogCoord) {\n"
@@ -752,17 +761,27 @@ struct Context {
             "   : exp(mode == 2048 ? -d : -d*d);"
             " c.rgb = lerp(fogColor.rgb, c.rgb, saturate(f));\n"
             "#endif\n"
-            " return c; }"
-            "float4 ps(V i) : SV_Target { return applyFog(i.c, i.fogCoord); }"
+            " return c; }\n"
+            "#if TWO_SIDED\n"
+            "#define FACING , bool front : SV_IsFrontFace\n"
+            "#define PRIMARY (front ? i.c : i.back)\n"
+            "#else\n"
+            "#define FACING\n"
+            "#define PRIMARY i.c\n"
+            "#endif\n"
+            "float4 ps(V i FACING) : SV_Target {"
+            " return applyFog(PRIMARY, i.fogCoord); }"
             "Texture2D image : register(t0); SamplerState pointOrLinear : register(s0);"
-            "float4 sample_ps(V i) : SV_Target {"
-            " return applyFog(i.c * image.Sample(pointOrLinear, i.uv), i.fogCoord); }"
-            "float4 decal_ps(V i) : SV_Target { float4 texel = image.Sample(pointOrLinear, i.uv);"
-            " return applyFog(float4(lerp(i.c.rgb, texel.rgb, texel.a), i.c.a), i.fogCoord); }";
+            "float4 sample_ps(V i FACING) : SV_Target {"
+            " return applyFog(PRIMARY * image.Sample(pointOrLinear, i.uv), i.fogCoord); }"
+            "float4 decal_ps(V i FACING) : SV_Target {"
+            " float4 c = PRIMARY; float4 texel = image.Sample(pointOrLinear, i.uv);"
+            " return applyFog(float4(lerp(c.rgb, texel.rgb, texel.a), c.a), i.fogCoord); }";
         if (shader) {
             const char *entries[] = {"ps", "sample_ps", "decal_ps"};
             const D3D_SHADER_MACRO macros[] = {
-                {"USE_FOG", fog_enabled ? "1" : "0"}, {nullptr, nullptr}
+                {"USE_FOG", fog_enabled ? "1" : "0"},
+                {"TWO_SIDED", two_sided_draw ? "1" : "0"}, {nullptr, nullptr}
             };
             ID3DBlob *pixel = nullptr;
             const bool ok = compile &&
@@ -779,6 +798,7 @@ struct Context {
             {"COLOR", 0, DXGI_FORMAT_R32G32B32A32_FLOAT, 0, 16, D3D11_INPUT_PER_VERTEX_DATA, 0},
             {"TEXCOORD", 0, DXGI_FORMAT_R32G32_FLOAT, 0, 32, D3D11_INPUT_PER_VERTEX_DATA, 0},
             {"TEXCOORD", 1, DXGI_FORMAT_R32_FLOAT, 0, 40, D3D11_INPUT_PER_VERTEX_DATA, 0},
+            {"COLOR", 1, DXGI_FORMAT_R32G32B32A32_FLOAT, 0, offsetof(Vertex, back_color), D3D11_INPUT_PER_VERTEX_DATA, 0},
         };
         ID3DBlob *vertex = nullptr;
         D3D11_BUFFER_DESC vertices_desc = {};
@@ -1141,6 +1161,7 @@ void APIENTRY get_state(GLenum name, Scalar *values)
     case GL_CULL_FACE_MODE: store(0, current->cull_face); break;
     case GL_FRONT_FACE: store(0, current->front_face); break;
     case GL_MAX_LIGHTS: store(0, light_count); break;
+    case GL_LIGHT_MODEL_TWO_SIDE: store(0, current->two_sided); break;
     case GL_COLOR_MATERIAL_FACE: store(0, current->color_material_face); break;
     case GL_COLOR_MATERIAL_PARAMETER: store(0, current->color_material_mode); break;
     case GL_CURRENT_NORMAL: {
@@ -1491,29 +1512,57 @@ void APIENTRY front_face(GLenum mode)
         set_error(GL_INVALID_ENUM);
 }
 
-void shade_vertex(const GLfloat *input, GLfloat *color)
+template<typename Scalar>
+void APIENTRY light_model(GLenum pname, Scalar value)
 {
-    const auto &material = current->front_material;
+    if (!outside_primitive())
+        return;
+    if (pname != GL_LIGHT_MODEL_TWO_SIDE) {
+        set_error(GL_INVALID_ENUM);
+        return;
+    }
+    const bool enabled = value != 0;
+    if (!record_list_command({ListOp::light_model, enabled}))
+        current->two_sided = enabled;
+}
+
+template<typename Scalar>
+void APIENTRY light_model_vector(GLenum pname, const Scalar *value)
+{
+    if (!outside_primitive())
+        return;
+    if (!value) {
+        set_error(GL_INVALID_VALUE);
+        return;
+    }
+    light_model(pname, *value);
+}
+
+void shade_vertex(const GLfloat *input, GLenum face, GLfloat *color)
+{
+    const auto &material = face == GL_FRONT ? current->front_material : current->back_material;
     // The tracked inputs come from the vertex color, even when GL_CURRENT_BIT
     // restored that color without restoring the material queried by glGetMaterial.
-    const auto *ambient = material_tracks_color(GL_FRONT, GL_AMBIENT) ?
+    const auto *ambient = material_tracks_color(face, GL_AMBIENT) ?
         current->vertex_color : material.ambient;
-    const auto *diffuse_color = material_tracks_color(GL_FRONT, GL_DIFFUSE) ?
+    const auto *diffuse_color = material_tracks_color(face, GL_DIFFUSE) ?
         current->vertex_color : material.diffuse;
-    const auto *specular_color = material_tracks_color(GL_FRONT, GL_SPECULAR) ?
+    const auto *specular_color = material_tracks_color(face, GL_SPECULAR) ?
         current->vertex_color : material.specular;
-    const auto *emission = material_tracks_color(GL_FRONT, GL_EMISSION) ?
+    const auto *emission = material_tracks_color(face, GL_EMISSION) ?
         current->vertex_color : material.emission;
     const auto &modelview = current->modelview.top;
     Vec3 n = transform_normal(modelview, current->normal);
     if (current->normalize)
         n = normalized(n);
+    if (face == GL_BACK)
+        n = {-n.x, -n.y, -n.z};
     GLfloat eye[4];
     transform(modelview, input, eye);
     for (unsigned i = 0; i < 3; ++i)
         color[i] = emission[i] + .2f * ambient[i];
 
-    // Default light model: one-sided, scene ambient .2, viewer at infinity.
+    // Default scene ambient .2 and viewer at infinity.
     for (const auto &light : current->lights) {
         if (!light.enabled)
             continue;
@@ -2214,10 +2263,15 @@ void emit_vertex(GLfloat x, GLfloat y, GLfloat z, GLfloat w)
     // Map OpenGL clip depth [-w, w] to the D3D range [0, w].
     vertex.position[2] = vertex.position[2] * 0.5f + vertex.position[3] * 0.5f;
     if (current->lighting)
-        shade_vertex(input, vertex.color);
+        shade_vertex(input, GL_FRONT, vertex.color);
     else
         for (unsigned i = 0; i < 4; ++i)
             vertex.color[i] = clamp_color(current->vertex_color[i]);
+    // Point and line lighting always uses the front color.
+    if (current->lighting && current->two_sided && current->primitive >= GL_TRIANGLES)
+        shade_vertex(input, GL_BACK, vertex.back_color);
+    else
+        memcpy(vertex.back_color, vertex.color, sizeof(vertex.back_color));
 }
 
 void APIENTRY vertex4f(GLfloat x, GLfloat y, GLfloat z, GLfloat w)
@@ -2366,8 +2420,9 @@ void end_draw()
 
     auto *dc = current->immediate;
     const unsigned texture_mode = !srv ? 0 : current->texture_env == GL_DECAL ? 2 : 1;
-    auto &shader = current->pixel_shaders[current->fog_enabled][texture_mode];
-    if (!shader && !current->initialize_draw(&shader, texture_mode)) {
+    const bool two_sided = polygons && current->lighting && current->two_sided;
+    auto &shader = current->pixel_shaders[two_sided][current->fog_enabled][texture_mode];
+    if (!shader && !current->initialize_draw(&shader, texture_mode, two_sided)) {
         set_error(GL_INVALID_OPERATION);
         return;
     }
@@ -2404,8 +2459,10 @@ void end_draw()
     auto *target = static_cast<Vertex *>(mapped.pData);
     const auto emit = [&](UINT index, UINT provoking) {
         *target = source[index];
-        if (flat)
+        if (flat) {
             memcpy(target->color, source[provoking].color, sizeof(target->color));
+            memcpy(target->back_color, source[provoking].back_color, sizeof(target->back_color));
+        }
         ++target;
     };
     if (flat && topology == D3D11_PRIMITIVE_TOPOLOGY_LINELIST) {
@@ -2953,7 +3010,7 @@ void submit_array_draw(GLenum mode, GLsizei count, unsigned attributes, Fetch fe
     memcpy(saved_color, current->vertex_color, sizeof(saved_color));
     begin_draw(mode);
     for (GLsizei i = 0; i < count; ++i) {
-        const Vertex vertex = fetch(i);
+        const ArrayVertex vertex = fetch(i);
         if (attributes & array_texcoord)
             memcpy(current->uv, vertex.uv, sizeof(vertex.uv));
         if (attributes & array_color)
@@ -2992,6 +3049,7 @@ void APIENTRY push_attrib(GLbitfield mask)
     }
     if (mask & GL_LIGHTING_BIT) {
         saved.lighting = current->lighting;
+        saved.two_sided = current->two_sided;
         saved.shade = current->shade;
         saved.color_material = current->color_material;
         saved.color_material_face = current->color_material_face;
@@ -3038,14 +3096,19 @@ void APIENTRY pop_attrib()
             current->lights[i].enabled = saved.lights[i];
     }
     if (saved.mask & GL_LIGHTING_BIT) {
+        const bool selector_changed = current->color_material_face != saved.color_material_face ||
+                                      current->color_material_mode != saved.color_material_mode;
         current->lighting = saved.lighting;
+        current->two_sided = saved.two_sided;
         current->shade = saved.shade;
         current->color_material = saved.color_material;
         current->color_material_face = saved.color_material_face;
         current->color_material_mode = saved.color_material_mode;
         current->front_material = saved.front_material;
         current->back_material = saved.back_material;
-        update_color_material();
+        // Restoring a different selector also restores its saved material values.
+        if (!selector_changed)
+            update_color_material();
         memcpy(current->lights, saved.light_state, sizeof(saved.light_state));
     }
 }
@@ -3067,6 +3130,7 @@ void replay_list(GLuint name)
         case ListOp::normal: normal3(v[0], v[1], v[2]); break;
         case ListOp::color: color4f(v[0], v[1], v[2], v[3]); break;
         case ListOp::material: materialfv(command.first, command.second, v); break;
+        case ListOp::light_model: light_model(GL_LIGHT_MODEL_TWO_SIDE, command.first); break;
         case ListOp::color_material: color_material(command.first, command.second); break;
         case ListOp::shade: shade_model(command.first); break;
         case ListOp::fog_coord: fog_coord_scalar(v[0]); break;
@@ -3312,10 +3376,10 @@ void draw_client_records(GLenum mode, GLsizei count, unsigned attributes, Fetch 
 
     // Keep object-space data so list replay uses replay-time matrices and state.
     auto &list = current->pending_list;
-    const size_t bytes = size_t(count) * sizeof(Vertex);
-    std::unique_ptr<Vertex[]> snapshot;
+    const size_t bytes = size_t(count) * sizeof(ArrayVertex);
+    std::unique_ptr<ArrayVertex[]> snapshot;
     if (!current->compile_failed && bytes <= max_list_payload_bytes - list.payload_bytes)
-        snapshot.reset(new (std::nothrow) Vertex[count]);
+        snapshot.reset(new (std::nothrow) ArrayVertex[count]);
     if (!snapshot) {
         if (!current->compile_failed)
             set_error(GL_OUT_OF_MEMORY);
@@ -3475,6 +3539,10 @@ const osvgpu_gl_dispatch &dispatch()
         entries.slots[OSVGPU_GL_HINT] = reinterpret_cast<PROC>(hint);
         entries.slots[OSVGPU_GL_LIGHTF] = reinterpret_cast<PROC>(lightf);
         entries.slots[OSVGPU_GL_LIGHTFV] = reinterpret_cast<PROC>(lightfv);
+        entries.slots[OSVGPU_GL_LIGHT_MODELF] = reinterpret_cast<PROC>(light_model<GLfloat>);
+        entries.slots[OSVGPU_GL_LIGHT_MODELFV] = reinterpret_cast<PROC>(light_model_vector<GLfloat>);
+        entries.slots[OSVGPU_GL_LIGHT_MODELI] = reinterpret_cast<PROC>(light_model<GLint>);
+        entries.slots[OSVGPU_GL_LIGHT_MODELIV] = reinterpret_cast<PROC>(light_model_vector<GLint>);
         entries.slots[OSVGPU_GL_MATERIALF] = reinterpret_cast<PROC>(materialf);
         entries.slots[OSVGPU_GL_MATERIALFV] = reinterpret_cast<PROC>(materialfv);
         entries.slots[OSVGPU_GL_SHADE_MODEL] = reinterpret_cast<PROC>(shade_model);
