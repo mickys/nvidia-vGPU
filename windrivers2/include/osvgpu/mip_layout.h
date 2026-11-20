@@ -101,12 +101,73 @@ static inline int osvgpu_mip_layout_from_resource(uint32_t format, uint32_t widt
     struct osvgpu_mip_layout *out)
 {
     struct osvgpu_mip_layout layout;
-    uint32_t count = (flags & OSVGPU_UMD_RESOURCE_MIP_MASK) >> OSVGPU_UMD_RESOURCE_MIP_SHIFT;
+    uint32_t count = osvgpu_umd_mip_count(flags);
     if (!out || flags != (OSVGPU_UMD_RESOURCE_TILED_MIPS |
             (count << OSVGPU_UMD_RESOURCE_MIP_SHIFT)) ||
         osvgpu_color_mip_layout_make(format, width, height, count, &layout) ||
         pitch != layout.levels[0].row_bytes || bytes < layout.bytes ||
         bytes > OSVGPU_RESOURCE_MAX_BYTES) return -1;
+    *out = layout;
+    return 0;
+}
+
+/* A one-GOB mip chain ends on a 512-byte boundary, so NIL's
+ * level-zero tile alignment adds no padding between layers. */
+static inline int osvgpu_array_layout_make(uint32_t width, uint32_t height,
+    uint32_t mips, uint32_t layers, struct osvgpu_mip_layout *out, uint32_t *bytes)
+{
+    struct osvgpu_mip_layout layout;
+    if (layers < 2 || !mips || layers > OSVGPU_UMD_MAX_ARRAY_SUBRESOURCES / mips ||
+        osvgpu_mip_layout_make(width, height, mips, &layout) ||
+        layout.bytes > OSVGPU_RESOURCE_MAX_BYTES / layers)
+        return -1;
+    uint64_t rounded = ((uint64_t)layout.bytes * layers + OSVGPU_PAGE_BYTES - 1u) &
+        ~((uint64_t)OSVGPU_PAGE_BYTES - 1u);
+    if (rounded > OSVGPU_RESOURCE_MAX_BYTES) return -1;
+    *out = layout;
+    *bytes = (uint32_t)rounded;
+    return 0;
+}
+
+struct osvgpu_array_span {
+    uint32_t mip, layer_base, begin, end;
+};
+
+/* Layout must come from the one-GOB mip or array helpers. End is exclusive. */
+static inline int osvgpu_array_span_make(const struct osvgpu_mip_layout *layout,
+    uint32_t layers, uint32_t bytes, uint32_t sub, struct osvgpu_array_span *out)
+{
+    if (!layout->count || layout->count > OSVGPU_MAX_MIP_LEVELS ||
+        sub / layout->count >= layers) return -1;
+    uint32_t mip = sub % layout->count;
+    const struct osvgpu_mip_level *level = &layout->levels[mip];
+    uint64_t base = (uint64_t)(sub / layout->count) * layout->bytes;
+    uint64_t begin = base + level->offset;
+    if (!level->bytes || level->offset > layout->bytes ||
+        level->bytes > layout->bytes - level->offset ||
+        begin > bytes || level->bytes > bytes - begin) return -1;
+    *out = (struct osvgpu_array_span){mip, (uint32_t)base,
+        (uint32_t)begin, (uint32_t)(begin + level->bytes)};
+    return 0;
+}
+
+static inline int osvgpu_array_layout_from_resource(const osvgpu_umd_resource_desc *desc,
+    struct osvgpu_mip_layout *out)
+{
+    struct osvgpu_mip_layout layout;
+    struct osvgpu_array_span last;
+    uint32_t bytes, mips = osvgpu_umd_mip_count(desc->flags);
+    uint32_t layers = osvgpu_umd_layer_count(desc->flags);
+    const uint32_t mask = OSVGPU_UMD_RESOURCE_MIP_MASK | OSVGPU_UMD_RESOURCE_LAYER_MASK;
+    if (desc->magic != OSVGPU_UMD_RESOURCE_MAGIC || desc->size != sizeof(*desc) ||
+        desc->version != OSVGPU_UMD_RESOURCE_TILED_ARRAY_VERSION ||
+        !osvgpu_umd_resource_version_valid(desc) ||
+        (desc->flags & ~mask) != (OSVGPU_UMD_RESOURCE_TILED_MIPS | OSVGPU_UMD_RESOURCE_TILED_ARRAY) ||
+        desc->format != OSVGPU_ESCAPE_FORMAT_R8G8B8A8_UNORM ||
+        osvgpu_array_layout_make(desc->width, desc->height, mips, layers, &layout, &bytes) ||
+        desc->pitch != layout.levels[0].row_bytes || desc->allocation_bytes != bytes ||
+        osvgpu_array_span_make(&layout, layers, bytes, mips * layers - 1, &last))
+        return -1;
     *out = layout;
     return 0;
 }
@@ -129,6 +190,17 @@ static inline int osvgpu_mip_texel_offset(const struct osvgpu_mip_layout *layout
     uint64_t address = level->offset + relative;
     if (relative + layout->texel_bytes > level->bytes ||
         address + layout->texel_bytes > layout->bytes) return -1;
+    *out = (uint32_t)address;
+    return 0;
+}
+
+static inline int osvgpu_array_texel_offset(const struct osvgpu_mip_layout *layout,
+    const struct osvgpu_array_span *span, uint32_t x, uint32_t y, uint32_t *out)
+{
+    uint32_t offset;
+    if (osvgpu_mip_texel_offset(layout, span->mip, x, y, &offset)) return -1;
+    uint64_t address = (uint64_t)span->layer_base + offset;
+    if (address < span->begin || address + layout->texel_bytes > span->end) return -1;
     *out = (uint32_t)address;
     return 0;
 }

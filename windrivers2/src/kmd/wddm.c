@@ -2931,7 +2931,8 @@ static NTSTATUS APIENTRY osvgpu_wddm_query_adapter_info(
         info->size = sizeof(*info);
         info->device_id = OSVGPU_PCI_DEVICE_W11_04;
         info->features = OSVGPU_UMD_FEATURE_COPY_PAGE |
-                         OSVGPU_UMD_FEATURE_GRAPHICS_CLEAR;
+                         OSVGPU_UMD_FEATURE_GRAPHICS_CLEAR |
+                         OSVGPU_UMD_FEATURE_TILED_ARRAY;
         osvgpu_wddm_record_qai(qai_sequence, L"Status", STATUS_SUCCESS);
         return STATUS_SUCCESS;
     }
@@ -5410,7 +5411,12 @@ static NTSTATUS APIENTRY osvgpu_wddm_create_allocation(
              desc->flags == OSVGPU_UMD_RESOURCE_DEPTH ?
              osvgpu_depth_sample_bytes(desc->format) : osvgpu_color_texel_bytes(desc->format)))
         return osvgpu_wddm_mode_result(1, STATUS_INVALID_PARAMETER);
-    if (desc->flags & OSVGPU_UMD_RESOURCE_TILED_MIPS) {
+    if (desc->flags & OSVGPU_UMD_RESOURCE_TILED_ARRAY) {
+        struct osvgpu_mip_layout layout;
+        if (owns_backing_pages ||
+            osvgpu_array_layout_from_resource(desc, &layout))
+            return osvgpu_wddm_mode_result(1, STATUS_INVALID_PARAMETER);
+    } else if (desc->flags & OSVGPU_UMD_RESOURCE_TILED_MIPS) {
         struct osvgpu_mip_layout mip_layout;
         if (owns_backing_pages || osvgpu_mip_layout_from_resource(
                 desc->format, desc->width, desc->height, desc->pitch, desc->allocation_bytes,
@@ -5825,7 +5831,8 @@ static NTSTATUS APIENTRY osvgpu_wddm_open_allocation(
             return osvgpu_wddm_mode_result(2, STATUS_INVALID_HANDLE);
         }
         if ((!args->Flags.Create &&
-             allocation->desc.flags == OSVGPU_UMD_RESOURCE_RGBA8_4X) ||
+             (allocation->desc.flags & (OSVGPU_UMD_RESOURCE_RGBA8_4X |
+                                         OSVGPU_UMD_RESOURCE_TILED_ARRAY))) ||
             (args->Flags.Create &&
              (open_info->pPrivateDriverData == NULL ||
              open_info->PrivateDriverDataSize != (allocation->is_standard ?

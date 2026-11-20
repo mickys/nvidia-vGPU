@@ -1820,8 +1820,17 @@ static HRESULT osvgpu_open_adapter(D3D10DDIARG_OPENADAPTER *args)
     return S_OK;
 }
 
+static BOOL osvgpu_try_tiled_array_layout(const osvgpu_umd_device *device,
+    const D3D10DDIARG_CREATERESOURCE *args, struct osvgpu_mip_layout *layout, UINT *bytes)
+{
+    return args->ArraySize > 1 && args->Usage == D3D10_DDI_USAGE_DEFAULT &&
+        (device->adapter->adapter_info.features & OSVGPU_UMD_FEATURE_TILED_ARRAY) &&
+        !osvgpu_array_layout_make(args->pMipInfoList[0].TexelWidth, args->pMipInfoList[0].TexelHeight,
+            args->MipLevels, args->ArraySize, layout, bytes);
+}
+
 /* The resource map bitmap tracks one bit per CPU-mapped subresource. */
-#define OSVGPU_LINEAR_MAX_SUBRESOURCES 32u
+#define OSVGPU_LINEAR_MAX_SUBRESOURCES OSVGPU_UMD_MAX_ARRAY_SUBRESOURCES
 
 static UINT osvgpu_linear_subresource_count(const osvgpu_umd_resource *resource)
 {
@@ -2002,9 +2011,12 @@ static SIZE_T APIENTRY osvgpu_calc_private_resource_size(
                    args->BindFlags != D3D10_DDI_BIND_SHADER_RESOURCE || args->MapFlags) {
             return (SIZE_T)-1;
         }
+        UINT array_bytes;
+        const UINT width = args->pMipInfoList[0].TexelWidth;
+        const UINT height = args->pMipInfoList[0].TexelHeight;
         if (args->MiscFlags || args->pPrimaryDesc ||
-            !osvgpu_linear_mip_layout(args->pMipInfoList[0].TexelWidth,
-                args->pMipInfoList[0].TexelHeight, args->MipLevels, args->ArraySize, &layout))
+            (!osvgpu_try_tiled_array_layout(device, args, &layout, &array_bytes) &&
+                !osvgpu_linear_mip_layout(width, height, args->MipLevels, args->ArraySize, &layout)))
             return (SIZE_T)-1;
         for (UINT mip = 0; mip < layout.count; ++mip) {
             const D3D10DDI_MIPINFO *info = &args->pMipInfoList[mip];
@@ -2018,7 +2030,8 @@ static SIZE_T APIENTRY osvgpu_calc_private_resource_size(
             for (UINT sub = 0; sub < args->ArraySize * layout.count; ++sub) {
                 const struct osvgpu_mip_level *level = &layout.levels[sub % layout.count];
                 const D3D10_DDIARG_SUBRESOURCE_UP *initial = &args->pInitialDataUP[sub];
-                if (!initial->pSysMem || initial->SysMemPitch < level->width * 4u)
+                if (!initial->pSysMem || initial->SysMemPitch < level->width * 4u ||
+                    (UINT64)(level->height - 1) * initial->SysMemPitch + level->width * 4u > SIZE_MAX)
                     return (SIZE_T)-1;
             }
         }
@@ -2184,6 +2197,7 @@ static void APIENTRY osvgpu_create_resource(
     allocation_bytes = (pitch * resource->desc.height + 4095u) &
                        ~(SIZE_T)4095u;
     struct osvgpu_mip_layout mip_layout = {0};
+    UINT tiled_array_bytes;
     /* Offscreen render targets can pair with a tiled depth target and be sampled.
      * Keep primary/present resources on the existing linear scanout path. */
     BOOL tiled_color = args->ResourceDimension == D3D10DDIRESOURCE_TEXTURE2D &&
@@ -2205,6 +2219,13 @@ static void APIENTRY osvgpu_create_resource(
         resource->desc.flags = OSVGPU_UMD_RESOURCE_DEPTH;
         pitch = level.row_bytes;
         allocation_bytes = (level.bytes + 4095u) & ~(SIZE_T)4095u;
+    } else if (osvgpu_try_tiled_array_layout(device, args, &mip_layout, &tiled_array_bytes)) {
+        resource->desc.version = OSVGPU_UMD_RESOURCE_TILED_ARRAY_VERSION;
+        resource->desc.flags = OSVGPU_UMD_RESOURCE_TILED_MIPS | OSVGPU_UMD_RESOURCE_TILED_ARRAY |
+            (args->MipLevels << OSVGPU_UMD_RESOURCE_MIP_SHIFT) |
+            (args->ArraySize << OSVGPU_UMD_RESOURCE_LAYER_SHIFT);
+        pitch = mip_layout.levels[0].row_bytes;
+        allocation_bytes = tiled_array_bytes;
     } else if (args->ArraySize > 1 ||
         (args->Usage == D3D10_DDI_USAGE_STAGING && args->MipLevels > 1)) {
         if (!osvgpu_linear_mip_layout(resource->desc.width, resource->desc.height,
@@ -2267,18 +2288,29 @@ static void APIENTRY osvgpu_create_resource(
                     level->width * texel_bytes);
         }
     } else if (mip_layout.count && args->pInitialDataUP) {
-        for (UINT mip=0;mip<mip_layout.count;++mip)
-            for (UINT y=0;y<mip_layout.levels[mip].height;++y)
-                for (UINT x=0;x<mip_layout.levels[mip].width;++x) {
-                    uint32_t offset;
-                    if (osvgpu_mip_texel_offset(&mip_layout,mip,x,y,&offset)) {
-                        VirtualFree(resource->pixels,0,MEM_RELEASE);
-                        resource->pixels=NULL; status=E_INVALIDARG; goto failed;
+        const BOOL array = (resource->desc.flags & OSVGPU_UMD_RESOURCE_TILED_ARRAY) != 0;
+        const UINT layers = array ? args->ArraySize : 1;
+        for (UINT sub = 0; sub < layers * mip_layout.count; ++sub) {
+            struct osvgpu_array_span span;
+            if (osvgpu_array_span_make(&mip_layout, layers, resource->desc.allocation_bytes,
+                    sub, &span)) {
+                status = E_INVALIDARG;
+                goto failed;
+            }
+            const struct osvgpu_mip_level *level = &mip_layout.levels[span.mip];
+            const D3D10_DDIARG_SUBRESOURCE_UP *initial = &args->pInitialDataUP[sub];
+            for (UINT y = 0; y < level->height; ++y)
+                for (UINT x = 0; x < level->width; ++x) {
+                    UINT offset;
+                    if (osvgpu_array_texel_offset(&mip_layout, &span, x, y, &offset)) {
+                        status = E_INVALIDARG;
+                        goto failed;
                     }
-                    memcpy((BYTE *)resource->pixels+offset,
-                        (const BYTE *)args->pInitialDataUP[mip].pSysMem+
-                        (SIZE_T)y*args->pInitialDataUP[mip].SysMemPitch+(SIZE_T)x*texel_bytes, texel_bytes);
+                    memcpy((BYTE *)resource->pixels + offset,
+                        (const BYTE *)initial->pSysMem + (SIZE_T)y * initial->SysMemPitch +
+                        (SIZE_T)x * texel_bytes, texel_bytes);
                 }
+        }
     } else if (args->pInitialDataUP != NULL && args->pInitialDataUP[0].pSysMem != NULL) {
         UINT y;
         for (y = 0; y < resource->desc.height; ++y)
@@ -2302,12 +2334,8 @@ allocate_backing:
     osvgpu_trace_status("CreateResource AllocateCb",status);
     osvgpu_trace_status("CreateResource allocation",(HRESULT)allocation_info.hAllocation);
 #endif
-    if (FAILED(status)) {
-        if (resource->pixels != NULL)
-            VirtualFree(resource->pixels, 0, MEM_RELEASE);
-        resource->pixels = NULL;
+    if (FAILED(status))
         goto failed;
-    }
     if (mandatory_primary)
         resource->desc.gpu_virtual_address = primary_desc.gpu_virtual_address;
     if (args->pPrimaryDesc != NULL && !mandatory_primary)
@@ -2317,6 +2345,9 @@ allocate_backing:
     resource->allocated = TRUE;
     return;
 failed:
+    if (resource->pixels != NULL)
+        VirtualFree(resource->pixels, 0, MEM_RELEASE);
+    resource->pixels = NULL;
     device->last_error = status;
 #if OSVGPU_DDI_TRACE
     osvgpu_trace_status("CreateResource failed", status);
@@ -2382,7 +2413,7 @@ static void APIENTRY osvgpu_open_resource(
         goto invalid;
     }
     if (desc.width == 0 || desc.height == 0 ||
-        (desc.flags & OSVGPU_UMD_RESOURCE_RGBA8_4X) ||
+        (desc.flags & (OSVGPU_UMD_RESOURCE_RGBA8_4X | OSVGPU_UMD_RESOURCE_TILED_ARRAY)) ||
         !OSVGPU_ESCAPE_FORMAT_IS_RGBA8(desc.format) ||
         (UINT64)desc.width * 4 > desc.pitch ||
         (UINT64)desc.pitch * desc.height > desc.allocation_bytes)

@@ -27,7 +27,9 @@ static HRESULT APIENTRY query_msaa(HANDLE handle, const D3DDDICB_QUERYADAPTERINF
     *(osvgpu_umd_adapter_info *)args->pPrivateDriverData = (osvgpu_umd_adapter_info){
         .magic = OSVGPU_UMD_ADAPTER_INFO_MAGIC, .version = OSVGPU_UMD_ADAPTER_INFO_VERSION,
         .size = sizeof(osvgpu_umd_adapter_info), .device_id = 0x26b1,
-        .features = OSVGPU_UMD_FEATURE_GRAPHICS_CLEAR,
+        .features = OSVGPU_UMD_FEATURE_GRAPHICS_CLEAR |
+            (GetEnvironmentVariableA("OSVGPU_TEST_TILED_ARRAY", NULL, 0) ?
+                OSVGPU_UMD_FEATURE_TILED_ARRAY : 0),
     };
     return S_OK;
 }

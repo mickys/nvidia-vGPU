@@ -101,6 +101,62 @@ static void rgba8_4x_storage_and_resolve(void)
     assert(osvgpu_rgba8_4x_layout_make(8192, 8192, &layout));
 }
 
+static void tiled_array_descriptor(void)
+{
+    osvgpu_umd_resource_desc desc = {
+        .magic = OSVGPU_UMD_RESOURCE_MAGIC, .size = sizeof(desc),
+        .version = OSVGPU_UMD_RESOURCE_TILED_ARRAY_VERSION,
+        .width = 33, .height = 23, .pitch = 192,
+        .format = OSVGPU_ESCAPE_FORMAT_R8G8B8A8_UNORM,
+        .flags = OSVGPU_UMD_RESOURCE_TILED_ARRAY | OSVGPU_UMD_RESOURCE_TILED_MIPS |
+            (6u << OSVGPU_UMD_RESOURCE_MIP_SHIFT) | (3u << OSVGPU_UMD_RESOURCE_LAYER_SHIFT),
+        .allocation_bytes = 24576,
+    };
+    struct osvgpu_mip_layout layout;
+    struct osvgpu_array_span span;
+    assert(!osvgpu_array_layout_from_resource(&desc, &layout) && layout.bytes == 7680);
+    assert(!osvgpu_array_span_make(&layout, 3, desc.allocation_bytes, 17, &span));
+    assert(span.mip == 5 && span.layer_base == 15360 && span.begin == 22528 && span.end == 23040);
+    uint32_t offset;
+    assert(!osvgpu_array_texel_offset(&layout, &span, 0, 0, &offset) && offset == 22528);
+    assert(osvgpu_array_texel_offset(&layout, &span, 1, 0, &offset));
+    assert(osvgpu_array_span_make(&layout, 3, 23039, 17, &span));
+    assert(osvgpu_array_span_make(&layout, 3, desc.allocation_bytes, 18, &span));
+    assert(osvgpu_array_span_make(&layout, 3, desc.allocation_bytes, UINT32_MAX, &span));
+    assert(osvgpu_array_layout_make(33, 23, 6, UINT32_MAX, &layout, &offset));
+    assert(osvgpu_array_layout_make(33, 23, UINT32_MAX, 3, &layout, &offset));
+    assert(osvgpu_array_layout_make(2048, 2048, 1, 2, &layout, &offset));
+    assert(!osvgpu_array_layout_make(2048, 1024, 1, 2, &layout, &offset));
+    assert(offset == OSVGPU_RESOURCE_MAX_BYTES);
+
+    const osvgpu_umd_resource_desc valid = desc;
+    for (unsigned i = 0; i < 10; ++i) {
+        desc = valid;
+        switch (i) {
+        case 0: desc.version = OSVGPU_UMD_RESOURCE_VERSION; break;
+        case 1: desc.version = OSVGPU_UMD_RESOURCE_SHARED_FORMAT_VERSION; break;
+        case 2: ++desc.version; break;
+        case 3: desc.shared_format = 29; break;
+        case 4: --desc.pitch; break;
+        case 5: desc.flags |= OSVGPU_UMD_RESOURCE_RGBA8_4X; break;
+        case 6: desc.flags &= ~OSVGPU_UMD_RESOURCE_LAYER_MASK; break;
+        case 7: desc.allocation_bytes -= OSVGPU_PAGE_BYTES; break;
+        case 8: desc.allocation_bytes += OSVGPU_PAGE_BYTES; break;
+        case 9: desc.format = OSVGPU_ESCAPE_FORMAT_B8G8R8A8_UNORM; break;
+        }
+        assert(osvgpu_array_layout_from_resource(&desc, &layout));
+    }
+    desc = valid;
+    desc.flags = 0;
+    assert(!osvgpu_umd_resource_version_valid(&desc));
+    desc.version = OSVGPU_UMD_RESOURCE_VERSION;
+    assert(osvgpu_umd_resource_version_valid(&desc));
+    desc.version = OSVGPU_UMD_RESOURCE_SHARED_FORMAT_VERSION;
+    desc.shared_format = 29;
+    assert(osvgpu_umd_resource_version_valid(&desc));
+    puts("Tiled array descriptor versions, spans, bounds and byte cap passed");
+}
+
 int main(void)
 {
     rgba8_4x_storage_and_resolve();
@@ -148,6 +204,7 @@ int main(void)
     assert(osvgpu_mip_layout_make(1,1,2,&layout));
     assert(osvgpu_mip_layout_make(16,16,0,&layout));
     assert(osvgpu_mip_layout_make(16,16,6,&layout));
+    tiled_array_descriptor();
     puts("Bounded tiled mip layout tests passed");
     return 0;
 }

@@ -26,12 +26,47 @@ static HRESULT osvgpu_submit_color_copy(osvgpu_umd_device *device,
     return status;
 }
 
+static HRESULT osvgpu_copy_rectangle(const struct osvgpu_copy_view *sv,
+    const struct osvgpu_copy_view *dv, const BYTE *source_data, BYTE *destination_data,
+    UINT left, UINT top, UINT x, UINT y, UINT width, UINT height)
+{
+    if (!sv->tiled && !dv->tiled) {
+        for (UINT row = 0; row < height; ++row)
+            memcpy(destination_data + dv->base + (SIZE_T)(y + row) * dv->pitch + (SIZE_T)x * dv->bpp,
+                source_data + sv->base + (SIZE_T)(top + row) * sv->pitch + (SIZE_T)left * sv->bpp,
+                (SIZE_T)width * sv->bpp);
+    } else {
+        const UINT sector_texels = 16u / sv->bpp;
+        for (UINT row = 0; row < height; ++row) {
+            for (UINT col = 0; col < width;) {
+                UINT src_x = left + col, dst_x = x + col;
+                UINT run = width - col;
+                /* Stop at either block-linear view's 16-byte sector boundary. */
+                UINT src_run = sector_texels - (src_x % sector_texels);
+                UINT dst_run = sector_texels - (dst_x % sector_texels);
+                if (sv->tiled && run > src_run) run = src_run;
+                if (dv->tiled && run > dst_run) run = dst_run;
+
+                UINT so, doff;
+                if (!osvgpu_copy_view_offset(sv, src_x, top + row, &so) ||
+                    !osvgpu_copy_view_offset(dv, dst_x, y + row, &doff))
+                    return E_INVALIDARG;
+                BYTE *destination = (BYTE *)destination_data + doff;
+                const BYTE *source = (const BYTE *)source_data + so;
+                memcpy(destination, source, (SIZE_T)run * sv->bpp);
+                col += run;
+            }
+        }
+    }
+    return S_OK;
+}
+
 /* CPU fallback copies use blocking runtime locks on the real allocations. Submitting prior
  * work before locking preserves GPU->CPU->GPU ordering; no copy is deferred
  * to a later Map (which would incorrectly observe subsequent source writes). */
 static HRESULT osvgpu_copy_now(osvgpu_umd_device *device,
     osvgpu_umd_resource *dst, UINT dst_sub, UINT x, UINT y, UINT z,
-    osvgpu_umd_resource *src, UINT src_sub, const D3D10_DDI_BOX *box, BOOL linear_chain)
+    osvgpu_umd_resource *src, UINT src_sub, const D3D10_DDI_BOX *box, BOOL linear_chain, UINT array_chain)
 {
     D3DDDICB_LOCK src_lock = {0}, dst_lock = {0};
     D3DDDICB_UNLOCK unlock = {0};
@@ -60,6 +95,13 @@ static HRESULT osvgpu_copy_now(osvgpu_umd_device *device,
             linear_layout.bytes > src->desc.allocation_bytes / src->linear_array_size ||
             linear_layout.bytes > dst->desc.allocation_bytes / src->linear_array_size)
             return E_INVALIDARG;
+    } else if (array_chain) {
+        /* Validate the entire shape before writing any subresource. */
+        for (UINT sub = 0; sub < array_chain; ++sub) {
+            if (!osvgpu_copy_view_make(src, sub, &sv) || !osvgpu_copy_view_make(dst, sub, &dv) ||
+                sv.width != dv.width || sv.height != dv.height || sv.bpp != dv.bpp)
+                return E_INVALIDARG;
+        }
     } else if (depth) {
         if (box || x || y || src_sub || dst_sub ||
             src->desc.flags != OSVGPU_UMD_RESOURCE_DEPTH ||
@@ -94,7 +136,7 @@ static HRESULT osvgpu_copy_now(osvgpu_umd_device *device,
     const UINT tiled = OSVGPU_UMD_RESOURCE_TILED_MIPS |
         (1u << OSVGPU_UMD_RESOURCE_MIP_SHIFT);
     /* The packet carries allocation handles and uses their top-level pitches. */
-    if (!linear_chain && !depth && OSVGPU_ESCAPE_FORMAT_IS_RGBA8(src->desc.format) && device->gpu_color_copy && device->context_created && sv.tiled != dv.tiled &&
+    if (!linear_chain && !array_chain && !depth && OSVGPU_ESCAPE_FORMAT_IS_RGBA8(src->desc.format) && device->gpu_color_copy && device->context_created && sv.tiled != dv.tiled &&
         !src_sub && !dst_sub && sv.pitch == src->desc.pitch && dv.pitch == dst->desc.pitch &&
         (src->desc.flags | dst->desc.flags) == tiled &&
         src->usage == D3D10_DDI_USAGE_DEFAULT && dst->usage == D3D10_DDI_USAGE_DEFAULT)
@@ -130,35 +172,19 @@ static HRESULT osvgpu_copy_now(osvgpu_umd_device *device,
         }
     } else if (depth) {
         memcpy(dst_lock.pData,src_lock.pData,depth_layout.bytes);
-    } else if (!sv.tiled && !dv.tiled) {
-        for (UINT row=0;row<height;++row)
-            memcpy((BYTE *)dst_lock.pData+dv.base+(SIZE_T)(y+row)*dv.pitch+(SIZE_T)x*dv.bpp,
-                (const BYTE *)src_lock.pData+sv.base+(SIZE_T)(top+row)*sv.pitch+(SIZE_T)left*sv.bpp,
-                (SIZE_T)width*sv.bpp);
-    } else {
-        const UINT sector_texels = 16u / sv.bpp;
-        for (UINT row = 0; row < height; ++row) {
-            for (UINT col = 0; col < width;) {
-                UINT src_x = left + col, dst_x = x + col;
-                UINT run = width - col;
-                /* Stop at either block-linear view's 16-byte sector boundary. */
-                UINT src_run = sector_texels - (src_x % sector_texels);
-                UINT dst_run = sector_texels - (dst_x % sector_texels);
-                if (sv.tiled && run > src_run) run = src_run;
-                if (dv.tiled && run > dst_run) run = dst_run;
-
-                UINT so, doff;
-                if (!osvgpu_copy_view_offset(&sv, src_x, top + row, &so) ||
-                    !osvgpu_copy_view_offset(&dv, dst_x, y + row, &doff)) {
-                    status = E_INVALIDARG;
-                    goto release;
-                }
-                BYTE *destination = (BYTE *)dst_lock.pData + doff;
-                const BYTE *source = (const BYTE *)src_lock.pData + so;
-                memcpy(destination, source, (SIZE_T)run * sv.bpp);
-                col += run;
+    } else if (array_chain) {
+        for (UINT sub = 0; sub < array_chain; ++sub) {
+            if (!osvgpu_copy_view_make(src, sub, &sv) || !osvgpu_copy_view_make(dst, sub, &dv)) {
+                status = E_INVALIDARG;
+                break;
             }
+            status = osvgpu_copy_rectangle(&sv, &dv, src_lock.pData, dst_lock.pData,
+                0, 0, 0, 0, sv.width, sv.height);
+            if (FAILED(status)) break;
         }
+    } else {
+        status = osvgpu_copy_rectangle(&sv, &dv, src_lock.pData, dst_lock.pData,
+            left, top, x, y, width, height);
     }
 release:
     /* Release every successful lock, including successful locks with NULL
@@ -172,7 +198,7 @@ static HRESULT osvgpu_copy_region_now(osvgpu_umd_device *device,
     osvgpu_umd_resource *dst, UINT dst_sub, UINT x, UINT y, UINT z,
     osvgpu_umd_resource *src, UINT src_sub, const D3D10_DDI_BOX *box)
 {
-    return osvgpu_copy_now(device, dst, dst_sub, x, y, z, src, src_sub, box, FALSE);
+    return osvgpu_copy_now(device, dst, dst_sub, x, y, z, src, src_sub, box, FALSE, 0);
 }
 
 static void osvgpu_copy_result(osvgpu_umd_device *device, HRESULT status)
@@ -204,17 +230,18 @@ static void APIENTRY osvgpu_copy_resource(D3D10DDI_HDEVICE h,
     osvgpu_umd_resource *src = osvgpu_resource_from_handle(src_h);
     HRESULT status = E_INVALIDARG;
     if (src && dst && src->desc.width == dst->desc.width && src->desc.height == dst->desc.height) {
-        UINT sc = src->linear_mip_count ? src->linear_mip_count :
-            (src->desc.flags & OSVGPU_UMD_RESOURCE_TILED_MIPS) ?
-            (src->desc.flags & OSVGPU_UMD_RESOURCE_MIP_MASK) >> OSVGPU_UMD_RESOURCE_MIP_SHIFT : 1;
-        UINT dc = dst->linear_mip_count ? dst->linear_mip_count :
-            (dst->desc.flags & OSVGPU_UMD_RESOURCE_TILED_MIPS) ?
-            (dst->desc.flags & OSVGPU_UMD_RESOURCE_MIP_MASK) >> OSVGPU_UMD_RESOURCE_MIP_SHIFT : 1;
-        const UINT slices = max(1u, src->linear_array_size);
-        if (sc && sc == dc && slices == max(1u, dst->linear_array_size)) {
-            if (sc * slices > 1 && src->linear_mip_count && dst->linear_mip_count &&
+        const UINT sc = src->linear_mip_count ? src->linear_mip_count :
+            max(1u, osvgpu_umd_mip_count(src->desc.flags));
+        const UINT dc = dst->linear_mip_count ? dst->linear_mip_count :
+            max(1u, osvgpu_umd_mip_count(dst->desc.flags));
+        const UINT slices = max(1u, max(src->linear_array_size, osvgpu_umd_layer_count(src->desc.flags)));
+        const UINT dst_slices = max(1u, max(dst->linear_array_size, osvgpu_umd_layer_count(dst->desc.flags)));
+        if (sc == dc && slices == dst_slices) {
+            if ((src->desc.flags | dst->desc.flags) & OSVGPU_UMD_RESOURCE_TILED_ARRAY) {
+                status = osvgpu_copy_now(device, dst, 0, 0, 0, 0, src, 0, NULL, FALSE, sc * slices);
+            } else if (sc * slices > 1 && src->linear_mip_count && dst->linear_mip_count &&
                 !src->desc.flags && !dst->desc.flags && !src->presentable && !dst->presentable) {
-                status = osvgpu_copy_now(device, dst, 0, 0, 0, 0, src, 0, NULL, TRUE);
+                status = osvgpu_copy_now(device, dst, 0, 0, 0, 0, src, 0, NULL, TRUE, 0);
             } else {
                 for (UINT sub = 0; sub < sc * slices; ++sub) {
                     status = osvgpu_copy_region_now(device, dst, sub, 0, 0, 0, src, sub, NULL);

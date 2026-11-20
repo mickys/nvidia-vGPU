@@ -159,6 +159,18 @@ static void test_allocation_formats(void)
     assert(classify(&resource, sizeof(resource)) == user_pages);
     resource.flags |= 0x10000u;
     assert(classify(&resource, sizeof(resource)) == rejected);
+    resource.flags = OSVGPU_UMD_RESOURCE_TILED_ARRAY | OSVGPU_UMD_RESOURCE_TILED_MIPS |
+        (2u << OSVGPU_UMD_RESOURCE_MIP_SHIFT) | (3u << OSVGPU_UMD_RESOURCE_LAYER_SHIFT);
+    assert(classify(&resource, sizeof(resource)) == rejected);
+    resource.version = OSVGPU_UMD_RESOURCE_TILED_ARRAY_VERSION;
+    assert(classify(&resource, sizeof(resource)) == user_pages);
+    resource.allocation_bytes = 2 * PAGE_SIZE;
+    assert(classify(&resource, sizeof(resource)) == rejected);
+    resource.allocation_bytes = PAGE_SIZE;
+    resource.user_address = UINT64_MAX - PAGE_SIZE + 1;
+    assert(classify(&resource, sizeof(resource)) == rejected);
+    resource.user_address = PAGE_SIZE;
+    resource.version = OSVGPU_UMD_RESOURCE_VERSION;
     resource.flags = OSVGPU_UMD_RESOURCE_RGBA8_4X;
     assert(classify(&resource, sizeof(resource)) == user_pages);
     resource.flags = OSVGPU_UMD_RESOURCE_DEPTH;

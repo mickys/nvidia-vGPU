@@ -12216,6 +12216,30 @@ cases. Logs, build flags, module paths and SHA-256s are in
 - Native Windows API propagation of the rejection HRESULT, OSVGPU hardware
   array copy/readback, and hardware array sampling remain unverified.
 
+#### Tiled DEFAULT array upload and readback
+
+The allocation-private ABI keeps its 56-byte size. Version 3 encodes layer
+and mip counts in the flags and is gated by the KMD's tiled-array capability.
+Older KMDs still receive the version 1 linear DEFAULT array descriptor.
+Version 2 still carries the shared RGBA8 format, and STAGING arrays retain
+their linear mapping layout. The version 3 profile is private, single-sample
+DEFAULT RGBA8 UNORM with shader-resource binding and at most 32 subresources.
+
+Before pinning pages, the KMD reconstructs the one-GOB mip chain and checks
+pitch, exact page-rounded allocation size and the last layer's last mip span.
+The UMD checks each addressed span for initial upload, update and CPU copy.
+Whole-array copies involving the tiled layout validate all views and acquire
+both synchronized runtime locks before writing. Array SRVs still report
+unsupported and the GPU copy and texture paths require their existing
+single-layer layouts.
+
+The offline qualification queue entry `G02-tiled-array-checked-spans`
+records descriptor rejection, byte-cap and overflow controls, the pinned
+NIL vectors, loaded D3D10.0 and D3D10.1 UMD replays, and a WDK miniport
+build. The callback fixture checks byte 74,832 at slice 1, mip 2 and
+verifies cross-slice copy regions through mapped STAGING data. Native
+Windows upload and readback remain unverified.
+
 ### GPFIFO encoder primitive
 
 The first queue-path code step is now in `include/osvgpu/wire.h` and

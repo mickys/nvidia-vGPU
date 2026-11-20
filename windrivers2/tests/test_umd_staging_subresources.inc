@@ -1106,13 +1106,49 @@ static void test_staging_public_array_vector(D3D10DDI_HDEVICE device,
     if (default_source) {
         struct staging_mip_allocation *src = staging_mip_allocation(before + 1);
         struct staging_mip_allocation *dst = staging_mip_allocation(before + 2);
-        assert(!src->desc.flags && src->desc.pitch == 768 &&
-            src->desc.allocation_bytes == 106496 &&
-            dst->desc.allocation_bytes == src->desc.allocation_bytes);
+        const BOOL tiled = GetEnvironmentVariableA("OSVGPU_TEST_TILED_ARRAY", NULL, 0) != 0;
+        uint32_t raw;
+        const UINT raw_offset = 74832; /* NIL layer 1, mip 2, x=4, y=1. */
+        assert(dst->desc.allocation_bytes == 106496);
+        if (tiled) {
+            assert(src->desc.version == OSVGPU_UMD_RESOURCE_TILED_ARRAY_VERSION &&
+                src->desc.flags == (OSVGPU_UMD_RESOURCE_TILED_ARRAY | OSVGPU_UMD_RESOURCE_TILED_MIPS |
+                    (5u << OSVGPU_UMD_RESOURCE_MIP_SHIFT) | (2u << OSVGPU_UMD_RESOURCE_LAYER_SHIFT)) &&
+                src->desc.pitch == 576 && src->desc.allocation_bytes == 81920);
+            memcpy(&raw, src->data + raw_offset, sizeof(raw));
+            assert(raw == 0);
+            memcpy(&raw, src->data + 35328 + 80, sizeof(raw));
+            assert(raw == staging_copy_pixel(2, 4, 1));
+            const unsigned rejected = core->errors;
+            const UINT invalid_subs[] = {COPY_SLICES * COPY_MIPS, UINT_MAX};
+            for (UINT i = 0; i < ARRAYSIZE(invalid_subs); ++i) {
+                funcs->pfnResourceUpdateSubresourceUP(device, source, invalid_subs[i], NULL,
+                    pixels[COPY_UPDATED_SUBRESOURCE], sizeof(stale[0]), 0);
+                assert(core->core_error == E_INVALIDARG);
+                funcs->pfnResourceCopyRegion(device, destination, 0, 0, 0, 0,
+                    source, invalid_subs[i], NULL);
+                assert(core->core_error == E_INVALIDARG);
+            }
+            const D3D10_DDI_BOX outside = {32, 0, 0, 34, 1, 1};
+            funcs->pfnResourceUpdateSubresourceUP(device, source, COPY_UPDATED_SUBRESOURCE, &outside,
+                pixels[COPY_UPDATED_SUBRESOURCE], sizeof(stale[0]), 0);
+            assert(core->core_error == E_INVALIDARG && core->errors == rejected + 5);
+            assert(!src->locks && !dst->locks);
+        } else {
+            assert(src->desc.version == OSVGPU_UMD_RESOURCE_VERSION &&
+                !src->desc.flags && src->desc.pitch == 768 &&
+                src->desc.allocation_bytes == dst->desc.allocation_bytes);
+        }
         funcs->pfnResourceUpdateSubresourceUP(device, source, COPY_UPDATED_SUBRESOURCE, NULL,
             pixels[COPY_UPDATED_SUBRESOURCE], sizeof(stale[0]), 0);
         assert(src->locks == 1 && src->unlocks == 1 && src->write_only && !src->locked);
+        if (tiled) {
+            memcpy(&raw, src->data + raw_offset, sizeof(raw));
+            assert(raw == staging_copy_pixel(COPY_UPDATED_SUBRESOURCE, 4, 1));
+            printf("G02 tiled array v3 raw offset %u, slice 1 mip 2, and pre-lock bounds PASS\n", raw_offset);
+        }
     }
+    const unsigned copy_errors = core->errors;
     for (UINT i = 0; i < ARRAYSIZE(staging_array_copy_regions); ++i) {
         const struct staging_copy_region *region = &staging_array_copy_regions[i];
         printf("%s array ResourceCopyRegion %s (subresources %u -> %u)\n",
@@ -1136,7 +1172,7 @@ static void test_staging_public_array_vector(D3D10DDI_HDEVICE device,
         verify_staging_copy(device, funcs, default_source ? destination : source, COPY_SLICES,
             "Array source verification", NULL, FALSE);
     }
-    assert(core->errors == errors);
+    assert(core->errors == copy_errors);
     if (default_source)
         test_default_array_srv(device, funcs, funcs_10_1, core, source);
     funcs->pfnDestroyResource(device, destination);
@@ -1506,5 +1542,19 @@ static void test_staging_subresources(D3D10DDI_HDEVICE device,
     test_staging_arrays(device, funcs, core);
     test_staging_public_array_vector(device, funcs, funcs_10_1, core, FALSE);
     test_staging_public_array_vector(device, funcs, funcs_10_1, core, TRUE);
+    /* Tiled padding crosses 16 MiB, but the original linear layout still fits. */
+    D3D10DDI_MIPINFO cap_mip = {.TexelWidth = 305, .TexelHeight = 6553, .TexelDepth = 1};
+    D3D10DDIARG_CREATERESOURCE cap_args = {.pMipInfoList = &cap_mip,
+        .ResourceDimension = D3D10DDIRESOURCE_TEXTURE2D, .Usage = D3D10_DDI_USAGE_DEFAULT,
+        .BindFlags = D3D10_DDI_BIND_SHADER_RESOURCE, .Format = DXGI_FORMAT_R8G8B8A8_UNORM,
+        .SampleDesc = {1, 0}, .MipLevels = 1, .ArraySize = 2};
+    osvgpu_umd_resource cap_resource = {0};
+    D3D10DDI_HRESOURCE cap_handle = {&cap_resource};
+    assert(funcs->pfnCalcPrivateResourceSize(device, &cap_args) == sizeof(cap_resource));
+    funcs->pfnCreateResource(device, &cap_args, cap_handle, (D3D10DDI_HRTRESOURCE){(HANDLE)81});
+    assert(cap_resource.allocated && cap_resource.desc.version == 1 &&
+        cap_resource.linear_array_size == 2 && cap_resource.desc.pitch == 1280 &&
+        cap_resource.desc.allocation_bytes == 16u * 1024 * 1024);
+    funcs->pfnDestroyResource(device, cap_handle);
     puts("Staging subresources: linear layout, copies, maps, busy isolation and teardown passed");
 }

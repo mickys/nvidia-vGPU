@@ -9,9 +9,11 @@
 #define OSVGPU_UMD_FEATURE_COPY_PAGE 0x00000001u
 #define OSVGPU_UMD_FEATURE_DISPLAY_ONLY 0x00000002u
 #define OSVGPU_UMD_FEATURE_GRAPHICS_CLEAR 0x00000004u
+#define OSVGPU_UMD_FEATURE_TILED_ARRAY 0x00000008u
 #define OSVGPU_UMD_RESOURCE_MAGIC 0x5256474fu
 #define OSVGPU_UMD_RESOURCE_VERSION 1u
 #define OSVGPU_UMD_RESOURCE_SHARED_FORMAT_VERSION 2u
+#define OSVGPU_UMD_RESOURCE_TILED_ARRAY_VERSION 3u
 /* D3D10 texture dimension bound; the independent allocation byte cap applies. */
 #define OSVGPU_UMD_MAX_TEXTURE_DIMENSION 8192u
 /* Byte-addressed backing; width/pitch are bytes, height is one, format UNKNOWN. */
@@ -32,6 +34,23 @@
 #define OSVGPU_DXGI_FORMAT_D16_UNORM 55u
 #define OSVGPU_UMD_RESOURCE_MIP_SHIFT 8u
 #define OSVGPU_UMD_RESOURCE_MIP_MASK 0x0f00u
+/* Version 3 is private RGBA8 one-GOB backing. Bits 16..21 store the
+ * layer count and the mip field keeps its version 1 meaning. */
+#define OSVGPU_UMD_RESOURCE_TILED_ARRAY 16u
+#define OSVGPU_UMD_RESOURCE_LAYER_SHIFT 16u
+#define OSVGPU_UMD_RESOURCE_LAYER_MASK 0x003f0000u
+#define OSVGPU_UMD_MAX_ARRAY_SUBRESOURCES 32u
+
+static inline uint32_t osvgpu_umd_mip_count(uint32_t flags)
+{
+    return (flags & OSVGPU_UMD_RESOURCE_MIP_MASK) >> OSVGPU_UMD_RESOURCE_MIP_SHIFT;
+}
+
+static inline uint32_t osvgpu_umd_layer_count(uint32_t flags)
+{
+    return (flags & OSVGPU_UMD_RESOURCE_LAYER_MASK) >> OSVGPU_UMD_RESOURCE_LAYER_SHIFT;
+}
+
 #define OSVGPU_WDDM_COMMAND_MAGIC 0x4347564fu
 #define OSVGPU_WDDM_COMMAND_VERSION 1u
 #define OSVGPU_WDDM_COMMAND_CLEAR_TARGET 1u
@@ -73,7 +92,7 @@ typedef struct osvgpu_umd_resource_desc {
     uint32_t format;
     uint32_t flags;
     uint32_t allocation_bytes;
-    /* Reserved and zero in version 1. Version 2 carries the sRGB or
+    /* Reserved and zero except in version 2, which carries the sRGB or
      * typeless format of shared RGBA8 storage. */
     uint32_t shared_format;
     uint64_t user_address;
@@ -82,6 +101,11 @@ typedef struct osvgpu_umd_resource_desc {
 
 static inline int osvgpu_umd_resource_version_valid(const osvgpu_umd_resource_desc *desc)
 {
+    if (desc->version == OSVGPU_UMD_RESOURCE_TILED_ARRAY_VERSION)
+        return desc->shared_format == 0 &&
+            (desc->flags & OSVGPU_UMD_RESOURCE_TILED_ARRAY);
+    if (desc->flags & (OSVGPU_UMD_RESOURCE_TILED_ARRAY | OSVGPU_UMD_RESOURCE_LAYER_MASK))
+        return 0;
     if (desc->version == OSVGPU_UMD_RESOURCE_VERSION)
         return desc->shared_format == 0;
     return desc->version == OSVGPU_UMD_RESOURCE_SHARED_FORMAT_VERSION &&

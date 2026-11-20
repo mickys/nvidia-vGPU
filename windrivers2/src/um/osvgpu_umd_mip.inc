@@ -1,47 +1,7 @@
 /* SPDX-License-Identifier: MIT */
-/* CPU uploads target the real runtime allocation. They never write a stale
- * creation-time mapping after VidMm has moved or locked the resource. */
-static HRESULT osvgpu_update_mip_resource(osvgpu_umd_device *device,
-    osvgpu_umd_resource *resource, UINT subresource, const D3D10_DDI_BOX *box,
-    const void *data, UINT row_pitch)
-{
-    struct osvgpu_mip_layout layout;
-    if (!resource || resource->device!=device || !resource->allocated || resource->mapped ||
-        resource->usage!=D3D10_DDI_USAGE_DEFAULT || !data ||
-        osvgpu_mip_layout_from_resource(resource->desc.format,resource->desc.width,resource->desc.height,
-            resource->desc.pitch,resource->desc.allocation_bytes,resource->desc.flags,&layout) ||
-        subresource>=layout.count) return E_INVALIDARG;
-    const struct osvgpu_mip_level *level=&layout.levels[subresource];
-    if (box && (box->left>=box->right || box->top>=box->bottom || box->front>=box->back))return S_OK;
-    if (box && (box->left<0 || box->top<0 || box->front!=0 || box->back!=1 ||
-        box->right<0 || box->bottom<0))return E_INVALIDARG;
-    UINT left=box?(UINT)box->left:0, right=box?(UINT)box->right:level->width;
-    UINT top=box?(UINT)box->top:0, bottom=box?(UINT)box->bottom:level->height;
-    if (right>level->width || bottom>level->height || left>right || top>bottom ||
-        row_pitch<(right-left)*layout.texel_bytes)return E_INVALIDARG;
-    HRESULT status=osvgpu_submit_pending_render(device);
-    if (FAILED(status))return status;
-    D3DDDICB_LOCK lock={0};lock.hAllocation=resource->allocation;
-    lock.Flags.LockEntire=TRUE;lock.Flags.WriteOnly=TRUE;
-    status=device->callbacks->pfnLockCb(device->runtime_device.handle,&lock);
-    if (FAILED(status))return status;
-    if (!lock.pData) status=E_FAIL;
-    else for (UINT y=top;y<bottom && SUCCEEDED(status);++y)
-        for (UINT x=left;x<right;++x) {
-            uint32_t offset;
-            if (osvgpu_mip_texel_offset(&layout,subresource,x,y,&offset)) {
-                status=E_INVALIDARG;break;
-            }
-            memcpy((BYTE *)lock.pData+offset,(const BYTE *)data+
-                (SIZE_T)(y-top)*row_pitch+(SIZE_T)(x-left)*layout.texel_bytes, layout.texel_bytes);
-        }
-    D3DDDICB_UNLOCK unlock={0};unlock.NumAllocations=1;unlock.phAllocations=&lock.hAllocation;
-    HRESULT released=device->callbacks->pfnUnlockCb(device->runtime_device.handle,&unlock);
-    return FAILED(status)?status:released;
-}
-
 struct osvgpu_copy_view {
     struct osvgpu_mip_layout layout;
+    struct osvgpu_array_span array_span;
     UINT width,height,pitch,bytes,bpp,mip,base;
     BOOL tiled;
 };
@@ -51,11 +11,22 @@ static BOOL osvgpu_copy_view_make(const osvgpu_umd_resource *r,UINT sub,
     memset(v,0,sizeof(*v));
     v->bytes=r->desc.allocation_bytes;v->mip=sub;
     if(r->desc.flags & OSVGPU_UMD_RESOURCE_TILED_MIPS) {
-        if(osvgpu_mip_layout_from_resource(r->desc.format,r->desc.width,r->desc.height,
-                r->desc.pitch,v->bytes,r->desc.flags,&v->layout) ||
-            sub>=v->layout.count)return FALSE;
-        v->tiled=TRUE;v->bpp=v->layout.texel_bytes;v->width=v->layout.levels[sub].width;
-        v->height=v->layout.levels[sub].height;v->pitch=v->layout.levels[sub].row_bytes;
+        if (r->desc.flags & OSVGPU_UMD_RESOURCE_TILED_ARRAY) {
+            if (osvgpu_array_layout_from_resource(&r->desc, &v->layout) ||
+                osvgpu_array_span_make(&v->layout, osvgpu_umd_layer_count(r->desc.flags),
+                    v->bytes, sub, &v->array_span))
+                return FALSE;
+            v->mip = v->array_span.mip;
+        } else if (osvgpu_mip_layout_from_resource(r->desc.format, r->desc.width, r->desc.height,
+                r->desc.pitch, v->bytes, r->desc.flags, &v->layout) || sub >= v->layout.count) {
+            return FALSE;
+        }
+        const struct osvgpu_mip_level *level = &v->layout.levels[v->mip];
+        v->tiled = TRUE;
+        v->bpp = v->layout.texel_bytes;
+        v->width = level->width;
+        v->height = level->height;
+        v->pitch = level->row_bytes;
         return TRUE;
     }
     if (r->linear_mip_count) {
@@ -87,11 +58,53 @@ static BOOL osvgpu_copy_view_make(const osvgpu_umd_resource *r,UINT sub,
 static BOOL osvgpu_copy_view_offset(const struct osvgpu_copy_view *v,
     UINT x,UINT y,UINT *offset)
 {
+    if (v->array_span.end)
+        return !osvgpu_array_texel_offset(&v->layout, &v->array_span, x, y, offset);
     if(v->tiled)return !osvgpu_mip_texel_offset(&v->layout,v->mip,x,y,offset);
     if(x>=v->width || y>=v->height)return FALSE;
     UINT64 address=v->base+(UINT64)y*v->pitch+(UINT64)x*v->bpp;
     if(address+v->bpp>v->bytes)return FALSE;
     *offset=(UINT)address;return TRUE;
+}
+
+/* CPU uploads target the real runtime allocation. They never write a stale
+ * creation-time mapping after VidMm has moved or locked the resource. */
+static HRESULT osvgpu_update_mip_resource(osvgpu_umd_device *device,
+    osvgpu_umd_resource *resource, UINT subresource, const D3D10_DDI_BOX *box,
+    const void *data, UINT row_pitch)
+{
+    struct osvgpu_copy_view view;
+    if (!resource || resource->device!=device || !resource->allocated || resource->mapped ||
+        resource->usage!=D3D10_DDI_USAGE_DEFAULT || !data ||
+        !osvgpu_copy_view_make(resource, subresource, &view) || !view.tiled)
+        return E_INVALIDARG;
+    if (box && (box->left>=box->right || box->top>=box->bottom || box->front>=box->back))return S_OK;
+    if (box && (box->left<0 || box->top<0 || box->front!=0 || box->back!=1 ||
+        box->right<0 || box->bottom<0))return E_INVALIDARG;
+    UINT left=box?(UINT)box->left:0, right=box?(UINT)box->right:view.width;
+    UINT top=box?(UINT)box->top:0, bottom=box?(UINT)box->bottom:view.height;
+    if (right>view.width || bottom>view.height || left>right || top>bottom ||
+        row_pitch<(right-left)*view.bpp ||
+        (UINT64)(bottom - top - 1) * row_pitch + (right - left) * view.bpp > SIZE_MAX)return E_INVALIDARG;
+    HRESULT status=osvgpu_submit_pending_render(device);
+    if (FAILED(status))return status;
+    D3DDDICB_LOCK lock={0};lock.hAllocation=resource->allocation;
+    lock.Flags.LockEntire=TRUE;lock.Flags.WriteOnly=TRUE;
+    status=device->callbacks->pfnLockCb(device->runtime_device.handle,&lock);
+    if (FAILED(status))return status;
+    if (!lock.pData) status=E_FAIL;
+    else for (UINT y=top;y<bottom && SUCCEEDED(status);++y)
+        for (UINT x=left;x<right;++x) {
+            uint32_t offset;
+            if (!osvgpu_copy_view_offset(&view, x, y, &offset)) {
+                status=E_INVALIDARG;break;
+            }
+            memcpy((BYTE *)lock.pData+offset,(const BYTE *)data+
+                (SIZE_T)(y-top)*row_pitch+(SIZE_T)(x-left)*view.bpp, view.bpp);
+        }
+    D3DDDICB_UNLOCK unlock={0};unlock.NumAllocations=1;unlock.phAllocations=&lock.hAllocation;
+    HRESULT released=device->callbacks->pfnUnlockCb(device->runtime_device.handle,&unlock);
+    return FAILED(status)?status:released;
 }
 
 /* Source texel centers are at half-integers. Keep the interpolation weights
