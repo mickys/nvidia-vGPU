@@ -8,15 +8,30 @@ canvas { display: block; }
 </style>
 <h1>vGPU ANGLE draw and present</h1>
 <canvas width="640" height="360"></canvas>
+<button id="start" hidden>Start measured frames</button>
 <pre id="result">Starting WebGL 2</pre>
 <script type="module">
 const canvas = document.querySelector("canvas");
 const output = document.querySelector("#result");
-const webgl1 = new URLSearchParams(location.search).get("webgl") === "1";
+const params = new URLSearchParams(location.search);
+const webgl1 = params.get("webgl") === "1";
+const capture = params.get("capture") === "firefox";
+const startButton = document.querySelector("#start");
 const result = { status: "running", userAgent: navigator.userAgent, requestedWebGL: webgl1 ? 1 : 2, checks: [] };
 const report = () => {
   output.textContent = JSON.stringify(result, null, 2);
   document.title = "vGPU ANGLE — " + result.status;
+  if (capture && ["passed", "failed"].includes(result.status)) {
+    const pixels = result.checks.flatMap(check => check.pixels);
+    const payload = {
+      status: result.status, webgl: result.requestedWebGL,
+      startUtc: result.startUtc, endUtc: result.endUtc,
+      renderer: result.renderer, error: result.contextCreationStatus || result.error,
+      actualRGBA: btoa(String.fromCharCode(...pixels.flatMap(pixel => pixel.actual)))
+    };
+    document.title += " G01LOG " +
+      btoa(String.fromCharCode(...new TextEncoder().encode(JSON.stringify(payload))));
+  }
 };
 const fail = error => {
   result.status = "failed";
@@ -24,6 +39,11 @@ const fail = error => {
   report();
 };
 
+if (capture) {
+  canvas.addEventListener("webglcontextcreationerror", event => {
+    result.contextCreationStatus = event.statusMessage;
+  });
+}
 canvas.addEventListener("webglcontextlost", () => fail("WebGL context lost"));
 try {
   const gl = canvas.getContext(webgl1 ? "webgl" : "webgl2", { antialias: false, alpha: false });
@@ -106,10 +126,12 @@ try {
   function frame(now) {
     if (result.status !== "running") return;
     try {
+      const first = start === undefined;
       start ??= now;
       if (previous !== undefined) intervals.push(now - previous);
       previous = now;
       const elapsed = now - start;
+      if (capture && first) result.startUtc = new Date().toISOString();
       gl.clearColor(0, 0, 0, 1);
       gl.clear(gl.COLOR_BUFFER_BIT);
       gl.drawElements(gl.TRIANGLES, 6, gl.UNSIGNED_SHORT, 0);
@@ -131,6 +153,7 @@ try {
           gl.readPixels(x, y, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, actual);
           return { x, y, expected, actual: Array.from(actual) };
         });
+        if (capture && elapsed >= durationMs) result.endUtc = new Date().toISOString();
         result.checks.push({ elapsed, pixels });
         if (pixels.some(p => p.expected.some((value, i) => value !== p.actual[i]))) {
           throw new Error("Pixel mismatch");
@@ -163,8 +186,20 @@ try {
     }
   }
 
+  if (capture) {
+    result.status = "ready";
+    startButton.hidden = false;
+    startButton.addEventListener("click", () => {
+      if (result.status !== "ready") return;
+      startButton.hidden = true;
+      result.status = "running";
+      report();
+      requestAnimationFrame(frame);
+    }, { once: true });
+  } else {
+    requestAnimationFrame(frame);
+  }
   report();
-  requestAnimationFrame(frame);
 } catch (error) {
   fail(error);
 }

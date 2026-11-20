@@ -131,67 +131,22 @@ records support the software conclusion alongside the public renderer and
 pixel results. A strict process-lifetime and interval join requires a new
 capture. The steps below are for a future authorized run.
 
-Use the existing browser runner and workload, the joined desktop collector,
-and Windows PowerShell's supported [Get-Counter][counter] and
-[Win32_Process][process] interfaces. Use the same interactive session and
-boot for both desktop captures, and save the exact Firefox executable and
-disposable profile paths. Record which PID belongs to the workload tab
-using Firefox's about:processes and record the GPU child PID separately.
-When the tab moves to a different process or a relevant process restarts,
-treat it as a new run. The Windows data identifies an engine owner.
-Firefox supplies the tab association, and the page supplies the renderer
-and pixels.
+Use the [stock Firefox qualification runner](../tests/browser/README.md#launch-stock-firefox)
+to collect the inputs in one interactive session. It brackets the test with
+the joined desktop collector, launches a signed Firefox with a fresh profile,
+and takes its first process snapshot after the workload has initialized WebGL
+and before the runner starts the measured frames. It uses [Get-Counter][counter] and [Win32_Process][process] to export
+all GPU Engine counter sample statuses and values, including the first baseline, and takes
+the second process snapshot after sampling while the workload is still open.
+The page records UTC immediately before the first draw and immediately after
+the last readback. Browser launch and screenshot times do not establish the
+frame interval.
 
-1. Run the desktop collector before the run and retain its exit code and
-   log. After Firefox starts, identify the participating processes and
-   take the first process snapshot before sampling. Repeat the snapshot
-   immediately after sampling, while the workload tab is still open.
-   Run the desktop collector again after the second process snapshot.
-   Both desktop captures must exit 0.
-2. Replace the existing engine job's filter and export with the export
-   below. Keep all statuses and values. Start sampling before the measured
-   frames and retain the first sample as a baseline. Capture explicit ISO
-   UTC bounds in the page just before measured WebGL work and just after
-   the last measured readback (for example, using
-   `new Date().toISOString()`). Include them in the page result and
-   retain the renderer and exact readback output. Browser launch and
-   screenshot times do not establish the frame interval.
-
-```powershell
-function Save-FirefoxProcesses($Path, [switch]$After) {
-    $queryStart = [DateTime]::UtcNow
-    $processes = @(Get-CimInstance Win32_Process -Filter "Name='firefox.exe'" -ErrorAction Stop)
-    $observed = [DateTime]::UtcNow
-    if ($After) { $observed = $queryStart }
-    $processes | Select-Object ProcessId,ParentProcessId,SessionId,CommandLine,ExecutablePath,
-        @{Name='CreationUtc'; Expression={$_.CreationDate.ToUniversalTime().ToString('o')}},
-        @{Name='ObservedUtc'; Expression={$observed.ToString('o')}} |
-        Export-Csv $Path -NoTypeInformation -Encoding UTF8
-}
-# Before the engine job, with the test Firefox processes present
-Save-FirefoxProcesses process-before.csv
-
-# In the existing engine job (English Windows counter names)
-Get-Counter '\GPU Engine(*)\Utilization Percentage' -SampleInterval 1 -MaxSamples 34 -ErrorAction Stop |
-    ForEach-Object { $_.CounterSamples } |
-    Select-Object InstanceName,Status,
-        @{Name='TimestampUtc'; Expression={$_.Timestamp.ToUniversalTime().ToString('o')}},
-        @{Name='CookedValue'; Expression={$_.CookedValue.ToString('R', [cultureinfo]::InvariantCulture)}} |
-    Export-Csv engines.csv -NoTypeInformation -Encoding UTF8
-
-# After the job completes and before Firefox closes
-Save-FirefoxProcesses process-after.csv -After
-```
-
-Run the offline join once per identified process using the saved UTC
-workload bounds, exact paths and PIDs:
-
-```text
-python3 tools/check_firefox_gpu_activity.py --desktop-before before.log --desktop-after after.log --process-before process-before.csv --process-after process-after.csv --engines engines.csv --start START_UTC --end END_UTC --root ROOT_PID --worker WORKER_PID --role gpu --executable FIREFOX_EXE --profile PROFILE_PATH
-```
-
-Use `--role tab` for the verified content PID. The parser requires stable
-boot, session, active paths, DXGI inventory and process creation identity.
+The runner's join metadata identifies the GPU child. For a separate tab join,
+use Firefox's about:processes to verify the workload tab PID and supply
+`--role tab` with that PID. Treat a move to a different tab process as a new
+run. The parser requires stable boot, session, active paths, DXGI inventory
+and process creation identity.
 It reports every adapter with valid positive samples whose two sample
 endpoints fall within the measured interval, with at most two seconds
 between endpoints for the one-second cadence. Missing or ambiguous

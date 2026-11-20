@@ -97,6 +97,52 @@ Receive-Job $counters -Wait
 
 Correlate the Edge `--type=gpu-process` PID, adapter LUID and active 3D engine with the active adapter and renderer from the GPU report. If adapter attribution or PID sampling is missing, use a GPU activity ETW trace (DxgKrnl and process events) to map engine activity to the adapter and process before claiming hardware acceleration. Compare against both software modes, since DWM can use a hardware composition engine even when WebGL uses software. Classify rendering correctness from the readbacks and presentation from the console recording. Compare repeated runs of the same mode and keep the software-control results alongside them.
 
+## Launch stock Firefox
+
+On an authorized G01 run, use Windows PowerShell 5.1 in the interactive
+console. Copy `run-firefox-qualification.ps1` and `angle.html` to the same
+directory and use the read-only desktop collector built by
+`make desktop-adapter-identity`. Start each WebGL version in a new output
+directory. This entry point uses the normal Firefox sandbox and the existing
+Windows and browser policies.
+
+```powershell
+$fox = 'C:\Program Files\Mozilla Firefox\firefox.exe'
+$collector = 'C:\qualification\osvgpu-desktop-adapter-identity.exe'
+$out = 'C:\qualification\firefox-webgl2'
+.\run-firefox-qualification.ps1 -Firefox $fox -DesktopCollector $collector -OutputDirectory $out -WebGL 2
+```
+
+Dismiss first-run prompts through the browser UI and leave the workload in
+the foreground on the OSVGPU primary display. The runner invokes **Start
+measured frames** once the first process snapshot and counter baseline are
+saved. Keep Firefox open and retain the full JSON from the workload and
+the Firefox `about:support` report from that profile after the run. Compare
+Firefox's active adapter with the joined PnP and DXGI identity. Check the
+renderer and both sets of six exact pixel readbacks, and use the captured
+canvas and console recording to verify visible delivery.
+
+The new output directory contains both desktop logs and exit codes, both
+process inventories with creation times, the GPU Engine CSV, the page
+result extracted from the title, desktop screenshots and the arguments
+for the GPU-child join. Copy the evidence directory to the offline parser
+machine. Preserve the Windows executable and profile strings in
+`join.json` verbatim. With Python 3 installed, the following PowerShell
+example runs the offline join from `windrivers2`:
+
+```powershell
+$j = Get-Content "$out\join.json" -Raw | ConvertFrom-Json
+python tools/check_firefox_gpu_activity.py `
+    --desktop-before "$out\desktop-before.log" --desktop-after "$out\desktop-after.log" `
+    --process-before "$out\process-before.csv" --process-after "$out\process-after.csv" `
+    --engines "$out\engines.csv" --start $j.startUtc --end $j.endUtc `
+    --root $j.root --worker $j.worker --role $j.role --executable $j.executable --profile $j.profile
+```
+
+A blocked WebGL context retains its failure in `workload.json`. A passed
+page and a successful capture still require the strict join and the renderer,
+readback and visible-canvas checks before claiming hardware WebGL.
+
 ## Rebuild the Windows shader compiler
 
 The standalone build uses Mesa 26.3.0
