@@ -563,8 +563,9 @@ $(BUILD)/osvgpu-d3d10-buffer-test.exe: src/um/osvgpu_d3d10_buffer_test.cpp src/u
 
 $(BUILD)/osvgpu-gl-icd.dll: src/um/osvgpu_gl_icd.cpp src/um/osvgpu_gl_icd_abi.h
 	mkdir -p $(BUILD)
+	# Pin the PE timestamp and preferred base independently of the output path.
 	$(WINCXX) -std=c++17 -Wall -Wextra -Werror -Wno-cast-function-type -static \
-	  -fno-exceptions -fno-rtti -shared -o $@ $< -ld3d11 -ldxgi -lgdi32
+	  -fno-exceptions -fno-rtti -shared -Wl,--no-insert-timestamp,--image-base,0x2f9940000 -o $@ $< -ld3d11 -ldxgi -lgdi32
 
 $(BUILD)/osvgpu-wgl-test.exe: src/um/osvgpu_wgl_test.c
 	mkdir -p $(BUILD)
