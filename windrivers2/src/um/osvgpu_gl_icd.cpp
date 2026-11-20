@@ -216,7 +216,7 @@ bool owns_monitor(IDXGIAdapter1 *adapter, HMONITOR monitor)
     return false;
 }
 
-enum class ListOp { begin, end, vertex, normal, color, material, shade, call, enable, disable, blend_func,
+enum class ListOp { begin, end, vertex, translate, normal, color, material, shade, call, enable, disable, blend_func,
                     tex_coord, bind_texture, tex_env, texture_upload, array_draw, fog, hint,
                     fog_coord, push_attrib, pop_attrib, color_material, light_model, clip_plane, tex_gen_mode };
 
@@ -1865,11 +1865,19 @@ void APIENTRY rotate(Scalar angle, Scalar x, Scalar y, Scalar z)
 template<typename Scalar>
 void APIENTRY translate(Scalar x, Scalar y, Scalar z)
 {
+    auto *matrix = matrix_for_update();
+    if (!matrix)
+        return;
+    const auto tx = static_cast<GLfloat>(x);
+    const auto ty = static_cast<GLfloat>(y);
+    const auto tz = static_cast<GLfloat>(z);
+    if (record_list_command({ListOp::translate, 0, 0, {tx, ty, tz}}))
+        return;
     Matrix transform = identity_matrix;
-    transform.values[12] = x;
-    transform.values[13] = y;
-    transform.values[14] = z;
-    mult_matrix(transform.values);
+    transform.values[12] = tx;
+    transform.values[13] = ty;
+    transform.values[14] = tz;
+    *matrix = multiply(*matrix, transform);
 }
 
 template<typename Scalar>
@@ -3571,6 +3579,7 @@ void replay_list(GLuint name)
         case ListOp::begin: begin(command.first); break;
         case ListOp::end: end(); break;
         case ListOp::vertex: vertex4f(v[0], v[1], v[2], v[3]); break;
+        case ListOp::translate: translate(v[0], v[1], v[2]); break;
         case ListOp::normal: normal3(v[0], v[1], v[2]); break;
         case ListOp::color: color4f(v[0], v[1], v[2], v[3]); break;
         case ListOp::material: materialfv(command.first, command.second, v); break;
