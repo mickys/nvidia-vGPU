@@ -29,9 +29,9 @@ static HRESULT osvgpu_submit_color_copy(osvgpu_umd_device *device,
 /* CPU fallback copies use blocking runtime locks on the real allocations. Submitting prior
  * work before locking preserves GPU->CPU->GPU ordering; no copy is deferred
  * to a later Map (which would incorrectly observe subsequent source writes). */
-static HRESULT osvgpu_copy_region_now(osvgpu_umd_device *device,
+static HRESULT osvgpu_copy_now(osvgpu_umd_device *device,
     osvgpu_umd_resource *dst, UINT dst_sub, UINT x, UINT y, UINT z,
-    osvgpu_umd_resource *src, UINT src_sub, const D3D10_DDI_BOX *box)
+    osvgpu_umd_resource *src, UINT src_sub, const D3D10_DDI_BOX *box, BOOL staging_chain)
 {
     D3DDDICB_LOCK src_lock = {0}, dst_lock = {0};
     D3DDDICB_UNLOCK unlock = {0};
@@ -52,7 +52,15 @@ static HRESULT osvgpu_copy_region_now(osvgpu_umd_device *device,
                 box->front >= box->back)) return S_OK;
     const BOOL depth = ((src->desc.flags | dst->desc.flags) & OSVGPU_UMD_RESOURCE_DEPTH) != 0;
     struct osvgpu_mip_level depth_layout;
-    if (depth) {
+    struct osvgpu_mip_layout staging_layout;
+    if (staging_chain) {
+        /* Matching linear staging chains use the same layout in both allocations. */
+        if (!osvgpu_staging_mip_layout(src->desc.width, src->desc.height,
+                src->staging_mip_count, &staging_layout) ||
+            staging_layout.bytes > src->desc.allocation_bytes ||
+            staging_layout.bytes > dst->desc.allocation_bytes)
+            return E_INVALIDARG;
+    } else if (depth) {
         if (box || x || y || src_sub || dst_sub ||
             src->desc.flags != OSVGPU_UMD_RESOURCE_DEPTH ||
             dst->desc.flags != OSVGPU_UMD_RESOURCE_DEPTH ||
@@ -86,7 +94,7 @@ static HRESULT osvgpu_copy_region_now(osvgpu_umd_device *device,
     const UINT tiled = OSVGPU_UMD_RESOURCE_TILED_MIPS |
         (1u << OSVGPU_UMD_RESOURCE_MIP_SHIFT);
     /* The 2D copy packet supports only the RGBA8/BGRA8 formats. */
-    if (!depth && OSVGPU_ESCAPE_FORMAT_IS_RGBA8(src->desc.format) && device->gpu_color_copy && device->context_created && sv.tiled != dv.tiled &&
+    if (!staging_chain && !depth && OSVGPU_ESCAPE_FORMAT_IS_RGBA8(src->desc.format) && device->gpu_color_copy && device->context_created && sv.tiled != dv.tiled &&
         (src->desc.flags | dst->desc.flags) == tiled &&
         src->usage == D3D10_DDI_USAGE_DEFAULT && dst->usage == D3D10_DDI_USAGE_DEFAULT)
         return osvgpu_submit_color_copy(device, src, dst, left, top, x, y, width, height);
@@ -107,7 +115,16 @@ static HRESULT osvgpu_copy_region_now(osvgpu_umd_device *device,
         locked[locks++] = dst_lock.hAllocation;
         if (!dst_lock.pData) { status = E_FAIL; goto release; }
     }
-    if (depth) {
+    if (staging_chain) {
+        for (UINT mip = 0; mip < staging_layout.count; ++mip) {
+            const struct osvgpu_mip_level *level = &staging_layout.levels[mip];
+            for (UINT row = 0; row < level->height; ++row) {
+                const SIZE_T offset = level->offset + (SIZE_T)row * level->row_bytes;
+                memcpy((BYTE *)dst_lock.pData + offset,
+                    (const BYTE *)src_lock.pData + offset, (SIZE_T)level->width * 4);
+            }
+        }
+    } else if (depth) {
         memcpy(dst_lock.pData,src_lock.pData,depth_layout.bytes);
     } else if (!sv.tiled && !dv.tiled) {
         for (UINT row=0;row<height;++row)
@@ -147,6 +164,13 @@ release:
     return FAILED(status) ? status : released;
 }
 
+static HRESULT osvgpu_copy_region_now(osvgpu_umd_device *device,
+    osvgpu_umd_resource *dst, UINT dst_sub, UINT x, UINT y, UINT z,
+    osvgpu_umd_resource *src, UINT src_sub, const D3D10_DDI_BOX *box)
+{
+    return osvgpu_copy_now(device, dst, dst_sub, x, y, z, src, src_sub, box, FALSE);
+}
+
 static void osvgpu_copy_result(osvgpu_umd_device *device, HRESULT status)
 {
     if (!device) return;
@@ -182,9 +206,17 @@ static void APIENTRY osvgpu_copy_resource(D3D10DDI_HDEVICE h,
         UINT dc = dst->staging_mip_count ? dst->staging_mip_count :
             (dst->desc.flags & OSVGPU_UMD_RESOURCE_TILED_MIPS) ?
             (dst->desc.flags & OSVGPU_UMD_RESOURCE_MIP_MASK) >> OSVGPU_UMD_RESOURCE_MIP_SHIFT : 1;
-        if(sc && sc==dc)for(UINT mip=0;mip<sc;++mip) {
-            status=osvgpu_copy_region_now(device,dst,mip,0,0,0,src,mip,NULL);
-            if(FAILED(status))break;
+        if (sc && sc == dc) {
+            if (sc > 1 && src->staging_mip_count && dst->staging_mip_count &&
+                src->usage == D3D10_DDI_USAGE_STAGING && dst->usage == D3D10_DDI_USAGE_STAGING &&
+                !src->desc.flags && !dst->desc.flags && !src->presentable && !dst->presentable) {
+                status = osvgpu_copy_now(device, dst, 0, 0, 0, 0, src, 0, NULL, TRUE);
+            } else {
+                for (UINT mip = 0; mip < sc; ++mip) {
+                    status = osvgpu_copy_region_now(device, dst, mip, 0, 0, 0, src, mip, NULL);
+                    if (FAILED(status)) break;
+                }
+            }
         }
     }
     osvgpu_copy_result(device, status);
