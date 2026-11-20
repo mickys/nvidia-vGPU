@@ -23,6 +23,21 @@ Ordinary warm restart can return Code 43, and timeout recovery, representative
 game workloads, and stock-browser hardware WebGL remain open. The current
 acceptance criteria and lane rules are in [PLAN.md](PLAN.md#windows-vgpu-driver-completion-criteria).
 
+The opt-in ICD has a bounded immediate-mode `GL_TEXTURE_2D` path. It accepts
+level-zero `GL_RGBA8` or `GL_RGBA` from `GL_RGBA/GL_UNSIGNED_BYTE` uploads at
+power-of-two dimensions from 1 to 1024 per axis, with zero border and unpack
+alignment. Named images and filter parameters share through `wglShareLists`
+within the existing same-format restriction. The default image, current
+binding, coordinates and enable state belong to the context. Sampling uses
+`glTexCoord2f[v]`, repeat wrapping, nearest or linear filters, and the default
+modulate texture environment. Select `GL_NEAREST` or `GL_LINEAR` for minification
+to make a level-zero-only image complete. The texture input is linear RGBA8.
+On the sRGB-capable window format, framebuffer sRGB controls output encoding.
+
+This subset covers full image replacement. Subimages, mip chains, texture
+matrices, texture coordinate arrays, other texture targets and environments,
+and image or parameter commands inside display lists remain unsupported.
+
 ## Read-only PnP capture
 
 In elevated Windows PowerShell, pass the complete assigned PCI instance ID.

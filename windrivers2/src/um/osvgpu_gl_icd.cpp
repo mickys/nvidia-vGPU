@@ -19,6 +19,9 @@ namespace {
 constexpr LONG depth_free_format = 1, depth16_format = 2, depth32_format = 3;
 constexpr LONG srgb_depth32_format = 4, pixel_format_count = srgb_depth32_format;
 
+constexpr GLsizei max_texture_size = 1024;
+alignas(8) LONG64 image_revision = 0;
+
 constexpr bool srgb_capable(int index)
 {
     return index == srgb_depth32_format;
@@ -129,6 +132,7 @@ struct Material {
 struct Vertex {
     GLfloat position[4];
     GLfloat color[4];
+    GLfloat uv[2];
 };
 
 bool owns_monitor(IDXGIAdapter1 *adapter, HMONITOR monitor)
@@ -147,7 +151,8 @@ bool owns_monitor(IDXGIAdapter1 *adapter, HMONITOR monitor)
     return false;
 }
 
-enum class ListOp { begin, end, vertex, normal, color, material, shade, call, enable, disable, blend_func };
+enum class ListOp { begin, end, vertex, normal, color, material, shade, call, enable, disable, blend_func,
+                    tex_coord, bind_texture };
 struct ListCommand {
     ListOp op;
     GLenum first = 0, second = 0;
@@ -164,11 +169,34 @@ struct DisplayList {
     ~DisplayList() { delete[] commands; }
 };
 
+// The namespace owns one reference. Each binding keeps its own reference
+// so a deleted name can be reused while another context still has it bound.
+struct Texture {
+    GLuint name = 0;
+    Texture *next = nullptr;
+    unsigned refs = 1;
+    bool defined = false;
+    GLenum min_filter = GL_NEAREST_MIPMAP_LINEAR, mag_filter = GL_LINEAR;
+    UINT width = 0, height = 0;
+    LONG64 revision = 0;
+    GLubyte *rgba = nullptr;
+
+    ~Texture() { delete[] rgba; }
+    void release()
+    {
+        if (!--refs)
+            delete this;
+    }
+};
+
 struct ListSpace {
     SRWLOCK lock = SRWLOCK_INIT;
     LONG refs = 1;
     bool shared = false; // Protected by contexts_lock.
     DisplayList *lists = nullptr;
+    SRWLOCK texture_lock = SRWLOCK_INIT;
+    Texture *textures = nullptr;
+    GLuint next_texture = 1;
 
     void release()
     {
@@ -178,6 +206,11 @@ struct ListSpace {
 
     ~ListSpace()
     {
+        while (textures) {
+            auto *texture = textures;
+            textures = texture->next;
+            texture->release();
+        }
         while (lists) {
             auto *list = lists;
             lists = list->next;
@@ -190,7 +223,9 @@ template <bool exclusive>
 struct ListLock {
     SRWLOCK &lock;
 
-    explicit ListLock(ListSpace &space) : lock(space.lock)
+    explicit ListLock(ListSpace &space) : ListLock(space.lock) {}
+
+    explicit ListLock(SRWLOCK &lock) : lock(lock)
     {
         if constexpr (exclusive)
             AcquireSRWLockExclusive(&lock);
@@ -229,7 +264,17 @@ struct Context {
     IDXGIFactory1 *factory = nullptr;
     IDXGISwapChain *swap = nullptr;
     ID3D11VertexShader *vs = nullptr;
-    ID3D11PixelShader *ps = nullptr;
+    ID3D11PixelShader *ps = nullptr, *textured_ps = nullptr;
+    ID3D11ShaderResourceView *sample_view = nullptr;
+    ID3D11SamplerState *samplers[4] = {};
+    LONG64 sample_revision = 0;
+    bool texture_enabled = false;
+    Texture default_texture, *bound_texture = nullptr;
+    GLfloat uv[2] = {};
+    GLint unpack_alignment = 4;
+
+    Texture &texture() { return bound_texture ? *bound_texture : default_texture; }
+    HRESULT acquire_texture(ID3D11ShaderResourceView **srv, ID3D11SamplerState **sampler);
     ID3D11InputLayout *layout = nullptr;
     ID3D11Buffer *vertex_buffer = nullptr;
     ID3D11RasterizerState *raster[2][3] = {};
@@ -253,6 +298,7 @@ struct Context {
     bool *capability(GLenum cap)
     {
         switch (cap) {
+        case GL_TEXTURE_2D: return &texture_enabled;
         case GL_DEPTH_TEST: return &depth_test;
         case GL_FRAMEBUFFER_SRGB: return &framebuffer_srgb;
         case GL_BLEND: return &blend;
@@ -338,6 +384,10 @@ struct Context {
 
     ~Context()
     {
+        if (bound_texture) {
+            ListLock<true> lock(list_space->texture_lock);
+            bound_texture->release();
+        }
         if (list_space)
             list_space->release();
         if (immediate) immediate->ClearState();
@@ -349,6 +399,10 @@ struct Context {
                 if (state) state->Release();
         if (layout) layout->Release();
         if (ps) ps->Release();
+        if (textured_ps) textured_ps->Release();
+        if (sample_view) sample_view->Release();
+        for (auto *sampler : samplers)
+            if (sampler) sampler->Release();
         if (vs) vs->Release();
         release_buffers();
         if (swap) swap->Release();
@@ -511,7 +565,7 @@ struct Context {
         return acquire_buffers();
     }
 
-    bool initialize_draw()
+    bool initialize_draw(bool textured = false)
     {
         HMODULE compiler = LoadLibraryExW(L"d3dcompiler_47.dll", nullptr,
                                           LOAD_LIBRARY_SEARCH_SYSTEM32);
@@ -520,13 +574,27 @@ struct Context {
         const auto compile = reinterpret_cast<decltype(&D3DCompile)>(
             GetProcAddress(compiler, "D3DCompile"));
         const char source[] =
-            "struct V { float4 p : SV_Position; float4 c : COLOR; };"
-            "V vs(float4 p : POSITION, float4 c : COLOR) {"
-            " V o; o.p = p; o.c = c; return o; }"
-            "float4 ps(V i) : SV_Target { return i.c; }";
+            "struct V { float4 p : SV_Position; float4 c : COLOR; float2 uv : TEXCOORD; };"
+            "V vs(float4 p : POSITION, float4 c : COLOR, float2 uv : TEXCOORD) {"
+            " V o; o.p = p; o.c = c; o.uv = uv; return o; }"
+            "float4 ps(V i) : SV_Target { return i.c; }"
+            "Texture2D image : register(t0); SamplerState pointOrLinear : register(s0);"
+            "float4 sample_ps(V i) : SV_Target { return i.c * image.Sample(pointOrLinear, i.uv); }";
+        if (textured) {
+            ID3DBlob *pixel = nullptr;
+            const bool ok = compile &&
+                SUCCEEDED(compile(source, sizeof(source) - 1, nullptr, nullptr, nullptr,
+                                  "sample_ps", "ps_4_0", 0, 0, &pixel, nullptr)) &&
+                SUCCEEDED(device->CreatePixelShader(pixel->GetBufferPointer(),
+                          pixel->GetBufferSize(), nullptr, &textured_ps));
+            if (pixel) pixel->Release();
+            FreeLibrary(compiler);
+            return ok;
+        }
         const D3D11_INPUT_ELEMENT_DESC elements[] = {
             {"POSITION", 0, DXGI_FORMAT_R32G32B32A32_FLOAT, 0, 0, D3D11_INPUT_PER_VERTEX_DATA, 0},
             {"COLOR", 0, DXGI_FORMAT_R32G32B32A32_FLOAT, 0, 16, D3D11_INPUT_PER_VERTEX_DATA, 0},
+            {"TEXCOORD", 0, DXGI_FORMAT_R32G32_FLOAT, 0, 32, D3D11_INPUT_PER_VERTEX_DATA, 0},
         };
         ID3DBlob *vertex = nullptr, *pixel = nullptr;
         D3D11_BUFFER_DESC vertices_desc = {};
@@ -553,6 +621,59 @@ struct Context {
         return ok;
     }
 };
+
+HRESULT Context::acquire_texture(ID3D11ShaderResourceView **srv, ID3D11SamplerState **sampler)
+{
+    if (!texture_enabled)
+        return S_OK;
+    ListLock<false> lock(list_space->texture_lock);
+    const Texture &image = texture();
+    // A level-zero image alone is incomplete with a mipmap minification filter.
+    if (!image.rgba || (image.min_filter != GL_NEAREST && image.min_filter != GL_LINEAR))
+        return S_OK;
+    if (!textured_ps && !initialize_draw(true))
+        return E_FAIL;
+    if (sample_revision != image.revision) {
+        D3D11_TEXTURE2D_DESC desc = {};
+        desc.Width = image.width;
+        desc.Height = image.height;
+        desc.MipLevels = desc.ArraySize = desc.SampleDesc.Count = 1;
+        desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        desc.Usage = D3D11_USAGE_IMMUTABLE;
+        desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+        D3D11_SUBRESOURCE_DATA data = {image.rgba, image.width * 4, 0};
+        ID3D11Texture2D *texture = nullptr;
+        HRESULT hr = device->CreateTexture2D(&desc, &data, &texture);
+        if (FAILED(hr))
+            return hr;
+        ID3D11ShaderResourceView *view = nullptr;
+        hr = device->CreateShaderResourceView(texture, nullptr, &view);
+        texture->Release();
+        if (FAILED(hr))
+            return hr;
+        if (sample_view) sample_view->Release();
+        sample_view = view;
+        sample_revision = image.revision;
+    }
+    const unsigned min_linear = image.min_filter == GL_LINEAR;
+    const unsigned mag_linear = image.mag_filter == GL_LINEAR;
+    auto &state = samplers[2 * min_linear + mag_linear];
+    if (!state) {
+        D3D11_SAMPLER_DESC desc = {};
+        desc.Filter = D3D11_ENCODE_BASIC_FILTER(min_linear, mag_linear,
+            D3D11_FILTER_TYPE_POINT, D3D11_FILTER_REDUCTION_TYPE_STANDARD);
+        desc.AddressU = desc.AddressV = desc.AddressW = D3D11_TEXTURE_ADDRESS_WRAP;
+        desc.MaxAnisotropy = 1;
+        desc.ComparisonFunc = D3D11_COMPARISON_NEVER;
+        desc.MaxLOD = D3D11_FLOAT32_MAX;
+        const HRESULT hr = device->CreateSamplerState(&desc, &state);
+        if (FAILED(hr))
+            return hr;
+    }
+    *srv = sample_view;
+    *sampler = state;
+    return S_OK;
+}
 
 thread_local Context *current = nullptr;
 SRWLOCK contexts_lock = SRWLOCK_INIT;
@@ -731,6 +852,14 @@ void APIENTRY get_state(GLenum name, Scalar *values)
     }
     switch (name) {
     case GL_FRAMEBUFFER_SRGB_CAPABLE_EXT: store(0, srgb_capable(current->pixel_format)); break;
+    case GL_MAX_TEXTURE_SIZE: store(0, max_texture_size); break;
+    case GL_TEXTURE_BINDING_2D:
+        store(0, current->texture().name);
+        break;
+    case GL_UNPACK_ALIGNMENT: store(0, current->unpack_alignment); break;
+    case GL_CURRENT_TEXTURE_COORDS:
+        store(0, current->uv[0]); store(1, current->uv[1]); store(2, 0); store(3, 1);
+        break;
     case GL_BLEND_SRC: store(0, current->blend_src); break;
     case GL_BLEND_DST: store(0, current->blend_dst); break;
     case GL_LIST_INDEX: store(0, current->compiling); break;
@@ -1302,6 +1431,217 @@ void APIENTRY color3ub(GLubyte r, GLubyte g, GLubyte b)
     color4ub(r, g, b, 255);
 }
 
+void APIENTRY tex_coord2f(GLfloat s, GLfloat t)
+{
+    if (record_list_command({ListOp::tex_coord, 0, 0, {s, t}}))
+        return;
+    current->uv[0] = s;
+    current->uv[1] = t;
+}
+
+void APIENTRY tex_coord2fv(const GLfloat *uv)
+{
+    if (!uv) {
+        set_error(GL_INVALID_VALUE);
+        return;
+    }
+    tex_coord2f(uv[0], uv[1]);
+}
+
+// The caller holds texture_lock and only inserts through the returned link.
+Texture **find_texture(GLuint name)
+{
+    auto **link = &current->list_space->textures;
+    while (*link && (*link)->name != name)
+        link = &(*link)->next;
+    return link;
+}
+
+void bind_texture_object(Texture *texture)
+{
+    if (texture)
+        ++texture->refs;
+    if (current->bound_texture)
+        current->bound_texture->release();
+    current->bound_texture = texture;
+}
+
+void APIENTRY bind_texture(GLenum target, GLuint name)
+{
+    if (!outside_primitive())
+        return;
+    if (target != GL_TEXTURE_2D) {
+        set_error(GL_INVALID_ENUM);
+        return;
+    }
+    if (record_list_command({ListOp::bind_texture, target, name}))
+        return;
+    ListLock<true> lock(current->list_space->texture_lock);
+    Texture *texture = nullptr;
+    if (name) {
+        auto **link = find_texture(name);
+        if (!*link)
+            *link = new (std::nothrow) Texture{name};
+        texture = *link;
+        if (!texture) {
+            set_error(GL_OUT_OF_MEMORY);
+            return;
+        }
+        texture->defined = true;
+    }
+    bind_texture_object(texture);
+}
+
+void APIENTRY gen_textures(GLsizei count, GLuint *names)
+{
+    if (!outside_primitive())
+        return;
+    if (count < 0 || (count && !names)) {
+        set_error(GL_INVALID_VALUE);
+        return;
+    }
+    auto &space = *current->list_space;
+    ListLock<true> lock(space.texture_lock);
+    Texture *pending = nullptr;
+    GLuint name = space.next_texture;
+    for (GLsizei i = 0; i < count; ++i) {
+        while (name && *find_texture(name))
+            ++name;
+        auto *texture = name ? new (std::nothrow) Texture{name} : nullptr;
+        if (!texture) {
+            while (pending) {
+                auto *next = pending->next;
+                pending->release();
+                pending = next;
+            }
+            set_error(GL_OUT_OF_MEMORY);
+            return;
+        }
+        texture->next = pending;
+        pending = texture;
+        ++name;
+    }
+    for (GLsizei i = count; i > 0; --i) {
+        auto *texture = pending;
+        pending = pending->next;
+        names[i - 1] = texture->name;
+        texture->next = space.textures;
+        space.textures = texture;
+    }
+    space.next_texture = name;
+}
+
+void APIENTRY delete_textures(GLsizei count, const GLuint *names)
+{
+    if (!outside_primitive())
+        return;
+    if (count < 0 || (count && !names)) {
+        set_error(GL_INVALID_VALUE);
+        return;
+    }
+    ListLock<true> lock(current->list_space->texture_lock);
+    for (GLsizei i = 0; i < count; ++i) {
+        auto **link = find_texture(names[i]);
+        if (auto *texture = *link) {
+            *link = texture->next;
+            texture->next = nullptr;
+            if (texture == current->bound_texture)
+                bind_texture_object(nullptr);
+            texture->release();
+        }
+    }
+}
+
+GLboolean APIENTRY is_texture(GLuint name)
+{
+    if (!outside_primitive())
+        return GL_FALSE;
+    ListLock<false> lock(current->list_space->texture_lock);
+    auto *texture = *find_texture(name);
+    return texture && texture->defined ? GL_TRUE : GL_FALSE;
+}
+
+void APIENTRY tex_parameter_i(GLenum target, GLenum parameter, GLint value)
+{
+    if (!outside_primitive())
+        return;
+    if (target != GL_TEXTURE_2D) {
+        set_error(GL_INVALID_ENUM);
+        return;
+    }
+    if (current->compiling) {
+        set_error(GL_INVALID_OPERATION);
+        return;
+    }
+    ListLock<true> lock(current->list_space->texture_lock);
+    auto &texture = current->texture();
+    switch (parameter) {
+    case GL_TEXTURE_MIN_FILTER:
+        if (value == GL_NEAREST || value == GL_LINEAR ||
+            (value >= GL_NEAREST_MIPMAP_NEAREST && value <= GL_LINEAR_MIPMAP_LINEAR)) {
+            texture.min_filter = value;
+            return;
+        }
+        break;
+    case GL_TEXTURE_MAG_FILTER:
+        if (value == GL_NEAREST || value == GL_LINEAR) {
+            texture.mag_filter = value;
+            return;
+        }
+        break;
+    case GL_TEXTURE_WRAP_S:
+    case GL_TEXTURE_WRAP_T:
+        if (value == GL_REPEAT)
+            return;
+        break;
+    }
+    set_error(GL_INVALID_ENUM);
+}
+
+void APIENTRY tex_image2d(GLenum target, GLint level, GLint internal_format,
+                          GLsizei width, GLsizei height, GLint border,
+                          GLenum format, GLenum type, const GLvoid *pixels)
+{
+    if (!outside_primitive())
+        return;
+    if (target != GL_TEXTURE_2D || format != GL_RGBA || type != GL_UNSIGNED_BYTE) {
+        set_error(GL_INVALID_ENUM);
+        return;
+    }
+    if (level != 0 || border != 0 || (internal_format != GL_RGBA8 && internal_format != GL_RGBA) ||
+        width <= 0 || height <= 0 || width > max_texture_size || height > max_texture_size ||
+        (width & (width - 1)) || (height & (height - 1))) {
+        set_error(GL_INVALID_VALUE);
+        return;
+    }
+    if (current->compiling) {
+        set_error(GL_INVALID_OPERATION);
+        return;
+    }
+    const size_t row_bytes = static_cast<size_t>(width) * 4;
+    auto *rgba = new (std::nothrow) GLubyte[row_bytes * height];
+    if (!rgba) {
+        set_error(GL_OUT_OF_MEMORY);
+        return;
+    }
+    if (pixels) {
+        const size_t mask = current->unpack_alignment - 1;
+        const size_t pitch = (row_bytes + mask) & ~mask;
+        auto *source = static_cast<const GLubyte *>(pixels);
+        for (GLsizei y = 0; y < height; ++y)
+            memcpy(rgba + y * row_bytes, source + y * pitch, row_bytes);
+    } else {
+        memset(rgba, 0, row_bytes * height);
+    }
+    ListLock<true> lock(current->list_space->texture_lock);
+    auto &image = current->texture();
+    delete[] image.rgba;
+    image.rgba = rgba;
+    image.width = width;
+    image.height = height;
+    image.revision = InterlockedIncrement64(&image_revision);
+}
+
 void APIENTRY vertex4f(GLfloat x, GLfloat y, GLfloat z, GLfloat w)
 {
     if (record_list_command({ListOp::vertex, 0, 0, {x, y, z, w}}))
@@ -1319,6 +1659,7 @@ void APIENTRY vertex4f(GLfloat x, GLfloat y, GLfloat z, GLfloat w)
         return;
     }
     auto &vertex = current->vertices[current->vertex_count++];
+    memcpy(vertex.uv, current->uv, sizeof(vertex.uv));
     const GLfloat input[] = {x, y, z, w};
     transform(current->clip_transform, input, vertex.position);
     // Map OpenGL clip depth [-w, w] to the D3D range [0, w].
@@ -1450,6 +1791,15 @@ void APIENTRY end()
         return;
     }
 
+    ID3D11ShaderResourceView *srv = nullptr;
+    ID3D11SamplerState *sampler = nullptr;
+    const HRESULT texture_hr = current->acquire_texture(&srv, &sampler);
+    if (FAILED(texture_hr)) {
+        SetLastError(static_cast<DWORD>(texture_hr));
+        set_error(texture_hr == E_OUTOFMEMORY ? GL_OUT_OF_MEMORY : GL_INVALID_OPERATION);
+        return;
+    }
+
     ID3D11RasterizerState *raster = nullptr;
     const HRESULT raster_hr = current->acquire_raster(&raster);
     if (FAILED(raster_hr)) {
@@ -1526,7 +1876,9 @@ void APIENTRY end()
     dc->IASetPrimitiveTopology(topology);
     dc->IASetVertexBuffers(0, 1, &current->vertex_buffer, &stride, &offset);
     dc->VSSetShader(current->vs, nullptr, 0);
-    dc->PSSetShader(current->ps, nullptr, 0);
+    dc->PSSetShader(srv ? current->textured_ps : current->ps, nullptr, 0);
+    dc->PSSetShaderResources(0, 1, &srv);
+    dc->PSSetSamplers(0, 1, &sampler);
     dc->RSSetState(raster);
     dc->RSSetViewports(1, &draw_viewport);
     if (current->blend) {
@@ -1576,7 +1928,7 @@ void APIENTRY set_capability(GLenum capability)
         set_error(GL_INVALID_ENUM);
         return;
     }
-    if ((capability == GL_FRAMEBUFFER_SRGB || capability == GL_BLEND) &&
+    if ((capability == GL_FRAMEBUFFER_SRGB || capability == GL_BLEND || capability == GL_TEXTURE_2D) &&
         record_list_command({enabled ? ListOp::enable : ListOp::disable, capability}))
         return;
     *state = enabled;
@@ -1704,6 +2056,7 @@ void APIENTRY pixel_store_i(GLenum name, GLint value)
         return;
     GLint *parameter;
     switch (name) {
+    case GL_UNPACK_ALIGNMENT: parameter = &current->unpack_alignment; break;
     case GL_PACK_ALIGNMENT: parameter = &current->pack_alignment; break;
     case GL_PACK_ROW_LENGTH: parameter = &current->pack_row_length; break;
     case GL_PACK_SKIP_ROWS: parameter = &current->pack_skip_rows; break;
@@ -1712,7 +2065,7 @@ void APIENTRY pixel_store_i(GLenum name, GLint value)
         set_error(GL_INVALID_ENUM);
         return;
     }
-    if (value < 0 || (name == GL_PACK_ALIGNMENT &&
+    if (value < 0 || ((name == GL_PACK_ALIGNMENT || name == GL_UNPACK_ALIGNMENT) &&
         value != 1 && value != 2 && value != 4 && value != 8)) {
         set_error(GL_INVALID_VALUE);
         return;
@@ -1905,6 +2258,8 @@ void replay_list(GLuint name)
         case ListOp::enable: set_capability<true>(command.first); break;
         case ListOp::disable: set_capability<false>(command.first); break;
         case ListOp::blend_func: blend_func(command.first, command.second); break;
+        case ListOp::tex_coord: tex_coord2f(v[0], v[1]); break;
+        case ListOp::bind_texture: bind_texture(command.first, command.second); break;
         }
     }
     --current->list_depth;
@@ -1960,6 +2315,14 @@ const osvgpu_gl_dispatch &dispatch()
         osvgpu_gl_dispatch entries = {OSVGPU_GL_DISPATCH_COUNT, {}};
         for (PROC &slot : entries.slots)
             slot = reinterpret_cast<PROC>(unsupported);
+        entries.slots[OSVGPU_GL_TEX_COORD2F] = reinterpret_cast<PROC>(tex_coord2f);
+        entries.slots[OSVGPU_GL_TEX_COORD2FV] = reinterpret_cast<PROC>(tex_coord2fv);
+        entries.slots[OSVGPU_GL_TEX_PARAMETER_I] = reinterpret_cast<PROC>(tex_parameter_i);
+        entries.slots[OSVGPU_GL_TEX_IMAGE2D] = reinterpret_cast<PROC>(tex_image2d);
+        entries.slots[OSVGPU_GL_BIND_TEXTURE] = reinterpret_cast<PROC>(bind_texture);
+        entries.slots[OSVGPU_GL_DELETE_TEXTURES] = reinterpret_cast<PROC>(delete_textures);
+        entries.slots[OSVGPU_GL_GEN_TEXTURES] = reinterpret_cast<PROC>(gen_textures);
+        entries.slots[OSVGPU_GL_IS_TEXTURE] = reinterpret_cast<PROC>(is_texture);
         entries.slots[OSVGPU_GL_NEW_LIST] = reinterpret_cast<PROC>(new_list);
         entries.slots[OSVGPU_GL_END_LIST] = reinterpret_cast<PROC>(end_list);
         entries.slots[OSVGPU_GL_CALL_LIST] = reinterpret_cast<PROC>(call_list);
@@ -2448,7 +2811,7 @@ ICD BOOL APIENTRY DrvShareLists(osvgpu_gl_context_handle source_handle,
     } else if (source->list_space != dest->list_space) {
         if (dest->bound && dest != current) {
             error = ERROR_BUSY;
-        } else if (dest->list_space->shared || dest->list_space->lists) {
+        } else if (dest->list_space->shared || dest->list_space->lists || dest->list_space->textures) {
             // Joining a namespace must not abandon a previous one in use.
             error = ERROR_INVALID_OPERATION;
         } else {
