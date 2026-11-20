@@ -1969,7 +1969,9 @@ static SIZE_T APIENTRY osvgpu_calc_private_resource_size(
     if (args->Usage == D3D10_DDI_USAGE_STAGING && args->MipLevels > 1) {
         const UINT access = D3D10_DDI_CPU_ACCESS_READ | D3D10_DDI_CPU_ACCESS_WRITE;
         struct osvgpu_mip_layout layout;
-        if (!OSVGPU_ESCAPE_FORMAT_IS_RGBA8(args->Format) || args->BindFlags ||
+        /* Typed sRGB uses the same linear allocation layout as UNORM. */
+        if ((!OSVGPU_ESCAPE_FORMAT_IS_RGBA8(args->Format) &&
+             !osvgpu_rgba8_is_srgb(args->Format)) || args->BindFlags ||
             args->MiscFlags || args->pPrimaryDesc || !args->MapFlags ||
             (args->MapFlags & ~access) ||
             !osvgpu_staging_mip_layout(args->pMipInfoList[0].TexelWidth,
