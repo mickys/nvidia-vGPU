@@ -16,6 +16,7 @@ test: $(BUILD)/test_mip_layout $(BUILD)/test_texture $(BUILD)/test_wire $(BUILD)
 	$(BUILD)/test_wddm_program_callbacks
 	CC="$(CC)" python3 tests/test_wddm_lifecycle.py
 	CC="$(CC)" python3 tests/test_wddm_allocation_formats.py
+	CC="$(CC)" python3 tests/test_sampler_lod.py
 
 $(BUILD)/test_wddm_program_callbacks: tests/test_wddm_program_callbacks.c src/kmd/osvgpu_wddm_program.inc src/shader.c include/osvgpu/program_upload.h include/osvgpu/shader.h
 	mkdir -p $(BUILD)
