@@ -113,10 +113,10 @@ static NTSTATUS osvgpu_wddm_setup_twod(osvgpu_wddm_adapter *adapter)
     return (NTSTATUS)setup_status;
 }
 
-static MDL mdls[25];
+static MDL mdls[40];
 static unsigned mdl_count;
 static UCHAR owned_storage[110 * PAGE_SIZE];
-static UCHAR rebind_storage[5][469 * PAGE_SIZE];
+static UCHAR rebind_storage[13][469 * PAGE_SIZE];
 static unsigned rebind_backings;
 static BOOLEAN testing_rebind;
 static DECLSPEC_ALIGN(PAGE_SIZE) UCHAR external_storage[3072 * PAGE_SIZE];
@@ -163,7 +163,7 @@ static void probe_external(PMDL mdl, KPROCESSOR_MODE mode, LOCK_OPERATION operat
     ++probe_calls;
 }
 
-static ULONGLONG pool[27][128];
+static ULONGLONG pool[42][128];
 static unsigned pool_count;
 
 static PVOID allocate_pool(SIZE_T bytes)
@@ -218,10 +218,20 @@ static void free_owned_mdl(PMDL mdl);
 
 static osvgpu_wddm_present_event present_event;
 static unsigned present_events;
+static unsigned present_rejections;
+static osvgpu_wddm_present_rejection present_rejection;
 
 static VOID APIENTRY capture_present_event(const GUID *guid, UCHAR type,
     USHORT bytes, PVOID data)
 {
+    if (!memcmp(guid, &osvgpu_wddm_present_rejection_guid, sizeof(*guid))) {
+        CHECK(type == 1 && bytes == sizeof(present_rejection));
+        memcpy(&present_rejection, data, bytes);
+        CHECK(present_rejection.sequence == present_event.sequence &&
+              present_rejection.status == present_event.status);
+        ++present_rejections;
+        return;
+    }
     CHECK(!memcmp(guid, &osvgpu_wddm_present_event_guid, sizeof(*guid)));
     CHECK(type == 1 && bytes == sizeof(present_event));
     memcpy(&present_event, data, bytes);
@@ -485,8 +495,11 @@ static void check_partial_present(osvgpu_wddm_context *context)
     for (ULONG pass = 0; pass < RTL_NUMBER_OF(regions); ++pass) {
         args.pDmaBuffer = dma;
         args.pPatchLocationListOut = patches;
-        CHECK(osvgpu_wddm_present(context, &args) ==
-            (pass == 0 ? STATUS_GRAPHICS_INSUFFICIENT_DMA_BUFFER : STATUS_SUCCESS));
+        const unsigned old_events = present_events, old_rejections = present_rejections;
+        const NTSTATUS status = pass == 0 ? STATUS_GRAPHICS_INSUFFICIENT_DMA_BUFFER : STATUS_SUCCESS;
+        CHECK(osvgpu_wddm_present(context, &args) == status);
+        CHECK(present_events == old_events + 1 && present_event.status == (ULONG)status &&
+              present_rejections == old_rejections);
         CHECK(args.MultipassOffset == pass + 1 && private_data.dma_bytes == 49 * sizeof(ULONG));
         CHECK(args.pDmaBuffer == dma + 49 &&
             args.pPatchLocationListOut == patches + RTL_NUMBER_OF(patches));
@@ -499,6 +512,7 @@ static void check_partial_present(osvgpu_wddm_context *context)
         replay_present_copy(dma, source_pixels, destination_pixels);
     }
     osvgpu_wddm_control_etw_logging(FALSE, 0, 0);
+    puts("Present ETW: both continuation passes produced no rejection companions");
     /* Destination-indexed oracle, independent of DMA decoding and DDI rect arithmetic. */
     for (ULONG y = 0; y < 9; ++y)
         for (ULONG x = 0; x < 48; ++x) {
@@ -901,17 +915,21 @@ static void check_shared_primary(osvgpu_wddm_context *context,
     osvgpu_wddm_allocation *source = create_and_open(device, &desc, sizeof(desc), 768, TRUE);
     const NTSTATUS expected = width == 184 ? STATUS_INVALID_PARAMETER : STATUS_SUCCESS;
     const unsigned old_events = present_events;
+    const unsigned old_rejections = present_rejections;
     adapter->dxgk.DxgkCbLogEtwEvent = capture_present_event;
     CHECK(!osvgpu_wddm_informational_etw_enabled);
     present(context, source, target, expected);
+    CHECK(present_events == old_events && present_rejections == old_rejections);
     osvgpu_wddm_control_etw_logging(TRUE, 0, 3);
     present(context, source, target, expected);
-    CHECK(present_events == old_events);
+    CHECK(present_events == old_events && present_rejections == old_rejections);
     osvgpu_wddm_control_etw_logging(TRUE, 0, 4);
     present(context, source, target, expected);
     /* The helper repeats rejections with zero DMA space to check precedence. */
     const unsigned expected_events = old_events + (expected == STATUS_SUCCESS ? 1 : 2);
     CHECK(present_events == expected_events && present_event.status == (ULONG)expected);
+    const unsigned expected_rejections = old_rejections + (expected == STATUS_SUCCESS ? 0 : 2);
+    CHECK(present_rejections == expected_rejections);
     CHECK(present_event.src.gpu_va == source->gpu_virtual_address &&
           present_event.dst.gpu_va == target->gpu_virtual_address);
     CHECK(present_event.src.width == width && present_event.dst.width == width &&
@@ -930,7 +948,7 @@ static void check_shared_primary(osvgpu_wddm_context *context,
           present_event.src.pitch == 768 && present_event.dst.pitch == 768);
     osvgpu_wddm_control_etw_logging(FALSE, 0, 4);
     present(context, source, target, expected);
-    CHECK(present_events == expected_events + 3);
+    CHECK(present_events == expected_events + 3 && present_rejections == expected_rejections);
 
     /* The system-display callback uses independent row strides. Test clipped
      * right and bottom edges and verify the following backing byte is untouched. */
@@ -1160,6 +1178,135 @@ static void check_shared_lifetime(int producer_first, ULONG shared_format)
     printf("KMD shared lifetime descriptor v%lu, %s first: %s and final pin release pass\n",
         desc.version, producer_first ? "producer" : "consumer",
         producer_first ? "consumer access after producer unmap" : "producer access after consumer close");
+}
+
+static void check_width_boundary(osvgpu_wddm_context *context, ULONG width)
+{
+    const ULONG client = width - 6;
+    osvgpu_wddm_device *device = context->device;
+    osvgpu_wddm_adapter *adapter = device->adapter;
+    osvgpu_umd_resource_desc external = {
+        .magic = OSVGPU_UMD_RESOURCE_MAGIC, .version = OSVGPU_UMD_RESOURCE_VERSION,
+        .size = sizeof(external), .width = client, .height = 451,
+        .format = OSVGPU_ESCAPE_FORMAT_R8G8B8A8_UNORM, .pitch = 3072,
+        .allocation_bytes = 1388544,
+        .user_address = (ULONG_PTR)external_storage,
+    };
+    osvgpu_wddm_allocation *source = create_and_open(device, &external, sizeof(external), 3072, FALSE);
+    D3DKMDT_SHADOWSURFACEDATA shadow = {width, 480, D3DDDIFMT_A8R8G8B8};
+    D3DKMDT_STAGINGSURFACEDATA staging = {width, 480};
+    D3DKMDT_GDISURFACEDATA gdi = {width, 480, D3DDDIFMT_A8R8G8B8, D3DKMDT_GDISURFACE_TEXTURE};
+    D3DKMDT_SHAREDPRIMARYSURFACEDATA primary = {width, 480, D3DDDIFMT_A8R8G8B8};
+    testing_rebind = TRUE;
+    adapter->dxgk.DxgkCbLogEtwEvent = capture_present_event;
+    for (ULONG type = 1; type <= 4; ++type) {
+        osvgpu_wddm_primary_desc desc = {0};
+        DXGKARG_GETSTANDARDALLOCATIONDRIVERDATA standard = {
+            .StandardAllocationType = type, .pAllocationPrivateDriverData = &desc};
+        switch (type) {
+        case D3DKMDT_STANDARDALLOCATION_SHAREDPRIMARYSURFACE:
+            standard.pCreateSharedPrimarySurfaceData = &primary; break;
+        case D3DKMDT_STANDARDALLOCATION_SHADOWSURFACE:
+            standard.pCreateShadowSurfaceData = &shadow; break;
+        case D3DKMDT_STANDARDALLOCATION_STAGINGSURFACE:
+            standard.pCreateStagingSurfaceData = &staging; break;
+        default:
+            standard.pCreateGdiSurfaceData = &gdi; break;
+        }
+        CHECK(osvgpu_wddm_get_standard_allocation_driver_data(adapter, &standard) == STATUS_SUCCESS);
+        const BOOLEAN tight = type == D3DKMDT_STANDARDALLOCATION_SHAREDPRIMARYSURFACE;
+        const ULONG pitch = tight ? width * 4 : width == 737 ? 3008 : 2944;
+        CHECK(desc.pitch == pitch && desc.width == width && desc.height == 480);
+        CHECK(desc.allocation_bytes == ((pitch * 480 + PAGE_SIZE - 1u) & ~(PAGE_SIZE - 1u)));
+        if (type == D3DKMDT_STANDARDALLOCATION_SHADOWSURFACE) CHECK(shadow.Pitch == pitch);
+        if (type == D3DKMDT_STANDARDALLOCATION_STAGINGSURFACE) CHECK(staging.Pitch == pitch);
+        if (type == D3DKMDT_STANDARDALLOCATION_GDISURFACE) CHECK(gdi.Pitch == pitch);
+        osvgpu_wddm_allocation *dest = create_and_open(device, &desc, sizeof(desc), pitch, TRUE);
+        const NTSTATUS expected = tight && width == 737 ? STATUS_INVALID_PARAMETER : STATUS_SUCCESS;
+        const ULONG trials = width == 736 && type == D3DKMDT_STANDARDALLOCATION_GDISURFACE ? 10 : 4;
+        for (ULONG dirty = 0; dirty < trials; ++dirty) {
+            ULONG dma[2 * OSVGPU_TWOD_RECT_DWORDS] = {0};
+            D3DDDI_PATCHLOCATIONLIST patches[4] = {0};
+            DXGK_ALLOCATIONLIST list[DXGK_PRESENT_DESTINATION_INDEX + 1] = {0};
+            list[DXGK_PRESENT_SOURCE_INDEX].hDeviceSpecificAllocation = source;
+            list[DXGK_PRESENT_DESTINATION_INDEX].hDeviceSpecificAllocation = dest;
+            RECT rects[] = {{5,31,35,52}, {(LONG)client-7,467,(LONG)client+3,477}};
+            DXGKARG_PRESENT args = {.DmaSize = sizeof(dma), .pDmaBuffer = dma,
+                .pDmaBufferPrivateData = &private_data,
+                .DmaBufferPrivateDataSize = sizeof(private_data),
+                .pAllocationList = list, .pPatchLocationListOut = patches,
+                .PatchLocationListOutSize = RTL_NUMBER_OF(patches),
+                .SrcRect = {0,0,(LONG)client,451}, .DstRect = {3,26,(LONG)client+3,477}};
+            args.NumSrcAllocations = args.NumDstAllocations = 1;
+            args.Flags.Blt = 1;
+            if (dirty) {
+                args.SubRectCnt = 2;
+                args.pDstSubRects = rects;
+                if (dirty == 2) ++rects[1].right;
+                if (dirty == 3) args.pDstSubRects = NULL;
+            } else {
+                args.SubRectCnt = 1;
+                args.pDstSubRects = &args.DstRect;
+            }
+            RtlZeroMemory(&private_data, sizeof(private_data));
+            const ULONGLONG va = source->gpu_virtual_address;
+            if (dirty == 4) source->gpu_virtual_address += 4; /* encoder alignment */
+            if (dirty == 5) setup_status = STATUS_INVALID_PARAMETER;
+            if (dirty == 6) args.pPatchLocationListOut = NULL;
+            if (dirty == 7) args.DstRect.right = (LONG)width + 1;
+            if (dirty == 8) rects[0].left = 2; /* reject before encoding any rect */
+            if (dirty == 9) args.MultipassOffset = args.SubRectCnt;
+            const unsigned setup = setup_calls;
+            const unsigned diagnostic_count = present_rejections;
+            osvgpu_wddm_control_etw_logging(TRUE, 0, 4);
+            const NTSTATUS status = osvgpu_wddm_present(context, &args);
+            osvgpu_wddm_control_etw_logging(FALSE, 0, 4);
+            source->gpu_virtual_address = va;
+            setup_status = STATUS_SUCCESS;
+            CHECK(status == (dirty >= 2 ? STATUS_INVALID_PARAMETER : expected));
+            CHECK(present_rejections == diagnostic_count + (status == STATUS_INVALID_PARAMETER));
+            if (status == STATUS_INVALID_PARAMETER) {
+                const ULONG reasons[] = {0,0,OSVGPU_PRESENT_REJECT_DIRTY_RECT,
+                    OSVGPU_PRESENT_REJECT_DIRTY_LIST, OSVGPU_PRESENT_REJECT_ENCODER,
+                    OSVGPU_PRESENT_REJECT_SETUP, OSVGPU_PRESENT_REJECT_PATCH_LIST,
+                    OSVGPU_PRESENT_REJECT_DEST_RECT, OSVGPU_PRESENT_REJECT_DIRTY_RECT,
+                    OSVGPU_PRESENT_REJECT_DIRTY_LIST};
+                const ULONG reason = expected != STATUS_SUCCESS ?
+                    OSVGPU_PRESENT_REJECT_PITCH : reasons[dirty];
+                CHECK(present_rejection.reason == reason && present_rejection.src_kind == 1 &&
+                      present_rejection.dst_kind == (tight ? 3u : 2u) &&
+                      present_rejection.src_pitch == 3072 && present_rejection.dst_pitch == pitch);
+                RECT reported_rect = {0};
+                if (dirty == 2 && reason == OSVGPU_PRESENT_REJECT_DIRTY_RECT)
+                    reported_rect = (RECT){(LONG)client - 7, 467, (LONG)client + 4, 477};
+                if (dirty == 4)
+                    reported_rect = (RECT){5, 31, 35, 52};
+                if (dirty == 8)
+                    reported_rect = (RECT){2, 31, 35, 52};
+                CHECK(!memcmp(&present_rejection.dirty_rect, &reported_rect, sizeof(reported_rect)));
+                CHECK(present_rejection.encoder_result == (dirty == 4 ? OSVGPU_ERR_RANGE : 0));
+                printf("Present rejection reason=%lu encoder=%ld\n", reason, present_rejection.encoder_result);
+            }
+            if (NT_SUCCESS(status)) {
+                CHECK(args.MultipassOffset == (dirty ? 2 : 1));
+                CHECK(private_data.dma_bytes == (dirty ? 392 : 196));
+                CHECK(dma[8] == pitch && dma[27] == 3072);
+                if (dirty) {
+                    CHECK(dma[37] == 5 && dma[38] == 31 && dma[46] == 2 && dma[48] == 5);
+                    CHECK(dma[49+37] == (ULONG)client-7 && dma[49+38] == 467 &&
+                          dma[49+46] == (ULONG)client-10 && dma[49+48] == 441);
+                }
+            } else {
+                CHECK(!private_data.dma_bytes && args.pDmaBuffer == dma);
+                CHECK(args.MultipassOffset == (dirty == 9 ? args.SubRectCnt : 0));
+                CHECK(setup_calls == setup + (expected == STATUS_SUCCESS &&
+                    (dirty == 2 || dirty == 4 || dirty == 5 || dirty == 8) ? 1 : 0));
+            }
+            printf("Width boundary client=%lu standard=%lu type=%lu pitch=%lu bytes=%lu dirty=%lu status=%08lx dma=%lu\n",
+                client, width, type, pitch, desc.allocation_bytes, dirty, (ULONG)status, private_data.dma_bytes);
+        }
+    }
+    testing_rebind = FALSE;
 }
 
 static void check_primary_rebind(osvgpu_wddm_device *device,
@@ -1449,5 +1596,7 @@ void mainCRTStartup(void)
     check_shared_lifetime(1, OSVGPU_DXGI_FORMAT_BGRA8_SRGB);
     CHECK(owned_page_frees == initial_owned_frees && owned_mdl_frees == initial_owned_frees);
     check_fp16_cube_allocation();
+    check_width_boundary(&context, 737);
+    check_width_boundary(&context, 736);
     ExitProcess(0);
 }

@@ -7216,6 +7216,36 @@ static osvgpu_wddm_present_operand osvgpu_wddm_present_describe(
         allocation->desc.allocation_bytes, allocation->desc.format, allocation->desc.flags};
 }
 
+enum osvgpu_wddm_present_rejection_reason {
+    OSVGPU_PRESENT_REJECT_DEST_RECT = 1,
+    OSVGPU_PRESENT_REJECT_PITCH,
+    OSVGPU_PRESENT_REJECT_DIRTY_LIST,
+    OSVGPU_PRESENT_REJECT_PATCH_LIST,
+    OSVGPU_PRESENT_REJECT_SETUP,
+    OSVGPU_PRESENT_REJECT_DIRTY_RECT,
+    OSVGPU_PRESENT_REJECT_ENCODER,
+};
+
+/* Companion to the unchanged Present event, joined by its sequence.
+ * Only an ordinary blit that returns STATUS_INVALID_PARAMETER emits it. */
+typedef struct osvgpu_wddm_present_rejection {
+    ULONG sequence, reason, status, src_kind, dst_kind, src_pitch, dst_pitch;
+    LONG encoder_result;
+    RECT dirty_rect;
+} osvgpu_wddm_present_rejection;
+
+C_ASSERT(sizeof(osvgpu_wddm_present_rejection) == 48);
+
+static const GUID osvgpu_wddm_present_rejection_guid =
+    {0xd4bb5f18, 0xec6d, 0x4c15, {0xab, 0x33, 0x56, 0x0b, 0x78, 0xe9, 0x46, 0x75}};
+
+static ULONG osvgpu_wddm_present_kind(const osvgpu_wddm_allocation *allocation)
+{
+    /* The standard descriptor collapses GDI, shadow and staging into one
+     * kind. Present cannot recover which GetStandardAllocation call made it. */
+    return allocation->is_primary ? 3u : allocation->is_standard ? 2u : 1u;
+}
+
 /* Present generates GPU 2D DMA. Execution and fence retirement happen on
  * the same ordered queue as Render; never copy pixels in this callback. */
 static NTSTATUS APIENTRY osvgpu_wddm_present(
@@ -7231,6 +7261,9 @@ static NTSTATUS APIENTRY osvgpu_wddm_present(
     NTSTATUS status = STATUS_INVALID_PARAMETER;
     DXGKCB_LOG_ETW_EVENT log_present = NULL;
     osvgpu_wddm_present_event event;
+    ULONG reason = 0;
+    LONG encoder_result = 0;
+    const RECT *bad_rect = NULL;
     ULONG sequence = InterlockedIncrement(&osvgpu_wddm_present_call_count);
     if (context == NULL || context->magic != OSVGPU_WDDM_CONTEXT_MAGIC ||
         context->device == NULL || context->device->magic != OSVGPU_WDDM_DEVICE_MAGIC ||
@@ -7272,7 +7305,10 @@ static NTSTATUS APIENTRY osvgpu_wddm_present(
         status = STATUS_INVALID_HANDLE; goto done;
     }
     if ((args->Flags.ColorFill && source != NULL) ||
-        !osvgpu_wddm_present_rect_valid(&args->DstRect, destination)) goto done;
+        !osvgpu_wddm_present_rect_valid(&args->DstRect, destination)) {
+        reason = OSVGPU_PRESENT_REJECT_DEST_RECT;
+        goto done;
+    }
     if (!args->Flags.ColorFill &&
         (!osvgpu_wddm_present_rect_valid(&args->SrcRect, source) ||
          args->SrcRect.right - args->SrcRect.left != args->DstRect.right - args->DstRect.left ||
@@ -7282,13 +7318,18 @@ static NTSTATUS APIENTRY osvgpu_wddm_present(
     /* Opened and shared-primary allocations can have a fixed stride.
      * Reject an incompatible layout before DMA sizing or 2D setup can
      * mask the error. The encoded pitch must describe the actual pages. */
-    if ((src.pitch | dst.pitch) & (OSVGPU_TWOD_PITCH_ALIGNMENT - 1u))
+    if ((src.pitch | dst.pitch) & (OSVGPU_TWOD_PITCH_ALIGNMENT - 1u)) {
+        reason = OSVGPU_PRESENT_REJECT_PITCH;
         goto done;
+    }
     osvgpu_wddm_record_qword(L"PresentSourceGpuVaTrace", src.gpu_va);
     osvgpu_wddm_record_qword(L"PresentDestinationGpuVaTrace", dst.gpu_va);
     count = args->SubRectCnt != 0 ? args->SubRectCnt : 1;
     first = args->MultipassOffset;
-    if (first >= count || (args->SubRectCnt != 0 && args->pDstSubRects == NULL)) goto done;
+    if (first >= count || (args->SubRectCnt != 0 && args->pDstSubRects == NULL)) {
+        reason = OSVGPU_PRESENT_REJECT_DIRTY_LIST;
+        goto done;
+    }
     capacity = min(args->DmaSize, OSVGPU_GRAPHICS_SEMA_CPU_OFF) / sizeof(ULONG);
     const BOOLEAN fill = args->Flags.ColorFill;
     const ULONG patches_per_rect = fill ? 1u : 2u;
@@ -7298,10 +7339,16 @@ static NTSTATUS APIENTRY osvgpu_wddm_present(
         args->PatchLocationListOutSize < patches_per_rect) {
         status = STATUS_GRAPHICS_INSUFFICIENT_DMA_BUFFER; goto done;
     }
-    if (patches == NULL) goto done;
+    if (patches == NULL) {
+        reason = OSVGPU_PRESENT_REJECT_PATCH_LIST;
+        goto done;
+    }
     status = osvgpu_wddm_setup_twod(adapter);
     osvgpu_wddm_record_qword(L"PresentTwodSetupStatusTrace", (ULONG)status);
-    if (!NT_SUCCESS(status)) goto done;
+    if (!NT_SUCCESS(status)) {
+        reason = OSVGPU_PRESENT_REJECT_SETUP;
+        goto done;
+    }
     for (index = first; index < count; ++index) {
         const RECT *r = args->SubRectCnt != 0 ? &args->pDstSubRects[index] : &args->DstRect;
         ULONG sx = 0, sy = 0;
@@ -7310,16 +7357,23 @@ static NTSTATUS APIENTRY osvgpu_wddm_present(
         if (!osvgpu_wddm_present_rect_valid(r, destination) ||
             r->left < args->DstRect.left || r->top < args->DstRect.top ||
             r->right > args->DstRect.right || r->bottom > args->DstRect.bottom) {
-            status = STATUS_INVALID_PARAMETER; goto done;
+            reason = OSVGPU_PRESENT_REJECT_DIRTY_RECT;
+            bad_rect = r;
+            status = STATUS_INVALID_PARAMETER;
+            goto done;
         }
         if (!args->Flags.ColorFill) {
             sx = args->SrcRect.left + r->left - args->DstRect.left;
             sy = args->SrcRect.top + r->top - args->DstRect.top;
         }
-        if (osvgpu_encode_twod_rect(args->Flags.ColorFill ? NULL : &src, &dst,
+        encoder_result = osvgpu_encode_twod_rect(args->Flags.ColorFill ? NULL : &src, &dst,
             sx, sy, r->left, r->top, r->right - r->left, r->bottom - r->top,
-            args->Color, (uint32_t *)args->pDmaBuffer + used, capacity - used, &written) != OSVGPU_OK) {
-            status = STATUS_INVALID_PARAMETER; goto done;
+            args->Color, (uint32_t *)args->pDmaBuffer + used, capacity - used, &written);
+        if (encoder_result != OSVGPU_OK) {
+            reason = OSVGPU_PRESENT_REJECT_ENCODER;
+            bad_rect = r;
+            status = STATUS_INVALID_PARAMETER;
+            goto done;
         }
         patches[patch_count++] = (D3DDDI_PATCHLOCATIONLIST){
             .AllocationIndex = DXGK_PRESENT_DESTINATION_INDEX,
@@ -7365,6 +7419,18 @@ done:
         event.src = osvgpu_wddm_present_describe(source);
         event.dst = osvgpu_wddm_present_describe(destination);
         log_present(&osvgpu_wddm_present_event_guid, 1, sizeof(event), &event);
+        if (reason && status == STATUS_INVALID_PARAMETER && args->Flags.Blt &&
+            !args->Flags.ColorFill) {
+            osvgpu_wddm_present_rejection rejection = {
+                .sequence = sequence, .reason = reason, .status = (ULONG)status,
+                .src_kind = osvgpu_wddm_present_kind(source),
+                .dst_kind = osvgpu_wddm_present_kind(destination),
+                .src_pitch = event.src.pitch, .dst_pitch = event.dst.pitch,
+                .encoder_result = encoder_result,
+                .dirty_rect = bad_rect ? *bad_rect : (RECT){0},
+            };
+            log_present(&osvgpu_wddm_present_rejection_guid, 1, sizeof(rejection), &rejection);
+        }
     }
     return status;
 }
