@@ -89,3 +89,28 @@ later. The adapter pointer joined event 24 to the NVIDIA PCI identity
 and LUID in event 110. Keep the ordering and join keys when reporting
 startup. An early PnP completion cannot establish the later graphics
 registration.
+
+## Focused adapter identity and lifecycle capture
+
+Use the [focused registry recipe](../tools/wddm-startup-autologger-focused.reg)
+when the investigation needs the adapter's PCI identity and LUID, adapter
+start/stop, device start, and exact-instance PnP timing. Follow the same
+procedure with session `G04FocusedIdentity` and the default
+`System32\LogFiles\WMI\G04FocusedIdentity.etl` path. Use one boot of a
+disposable child with private EFI and TPM state. Stop the session promptly
+after the target starts.
+
+The focused AutoLogger matches DxgKrnl `0x08000840` and Kernel-PnP
+`0x8020` at level 5. Both enable `EVENT_ENABLE_PROPERTY_IGNORE_KEYWORD_0`
+(`0x10`). It uses 64 KiB buffers, 32–128 buffers, and a 128 MB file cap.
+For the bounded live probe, use the same masks in the provider file and add
+`-bs 64 -nb 32 128` to the 32 MB `logman start` command. The live probe
+checks provider delivery. Use a boot trace for startup milestones.
+
+Record `EVENT_TRACE_PROPERTIES.EventsLost` and both buffer-loss counters
+from the successful `ControlTraceW` stop, or read the stopped ETL header
+for events lost and buffers lost. `logman query` reports buffer loss.
+Join event 110 to 24/25 and 27 by adapter pointer within the trace, and
+match PnP 216/218 by the full PCI instance. Use the broad recipe when
+you need StartDevice 138/139. For failures, preserve same-boot DxgKrnl
+Admin 549 and Kernel-PnP Device Management 1011 from their durable channels.

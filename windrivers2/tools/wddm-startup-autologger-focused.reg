@@ -1,0 +1,21 @@
+Windows Registry Editor Version 5.00
+
+[HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Control\WMI\Autologger\G04FocusedIdentity]
+"Guid"="{efe5e103-e05b-4ec8-9809-3e7307bb3afb}"
+"Start"=dword:00000001
+"MaxFileSize"=dword:00000080
+"BufferSize"=dword:00000040
+"MinimumBuffers"=dword:00000020
+"MaximumBuffers"=dword:00000080
+
+[HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Control\WMI\Autologger\G04FocusedIdentity\{802ec45a-1e99-4b83-9920-87c98277ba9d}]
+"Enabled"=dword:00000001
+"EnableLevel"=dword:00000005
+"EnableProperty"=dword:00000010
+"MatchAnyKeyword"=hex(b):40,08,00,08,00,00,00,00
+
+[HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Control\WMI\Autologger\G04FocusedIdentity\{9c205a39-1250-487d-abd7-e831c6290539}]
+"Enabled"=dword:00000001
+"EnableLevel"=dword:00000005
+"EnableProperty"=dword:00000010
+"MatchAnyKeyword"=hex(b):20,80,00,00,00,00,00,00
