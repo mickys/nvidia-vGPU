@@ -4,6 +4,10 @@
 #include <dxgi1_4.h>
 #include <wrl/client.h>
 #include <stdio.h>
+#include <stdlib.h>
+#include <stdint.h>
+#include <errno.h>
+#include <wchar.h>
 #include <string.h>
 #include "osvgpu_test_adapter.hpp"
 
@@ -17,10 +21,15 @@ static bool check(const char *step, HRESULT hr)
 
 #define CHECK(call) do { if (!check(#call, (call))) return false; } while (0)
 
-static constexpr BYTE expected[] = {191, 128, 64, 255};
+struct Bgra {
+    BYTE blue, green, red, alpha;
+};
+static_assert(sizeof(Bgra) == 4);
+static constexpr Bgra expected = {191, 128, 64, 255};
 
 static bool verify_pixels(const char *role, ID3D11Device *device, ID3D11DeviceContext *context,
-    ID3D11Texture2D *texture, D3D11_TEXTURE2D_DESC desc)
+    ID3D11Texture2D *texture, D3D11_TEXTURE2D_DESC desc, const Bgra &wanted = expected,
+    const Bgra *rejected = nullptr)
 {
     printf("Readback=%s\n", role);
     desc.Usage = D3D11_USAGE_STAGING;
@@ -37,12 +46,14 @@ static bool verify_pixels(const char *role, ID3D11Device *device, ID3D11DeviceCo
     D3D11_MAPPED_SUBRESOURCE mapped = {};
     CHECK(context->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &mapped));
 
-    UINT matches = 0;
+    UINT matches = 0, rejected_matches = 0;
     for (UINT y = 0; y < desc.Height; ++y) {
         const auto *row = static_cast<const BYTE *>(mapped.pData) + y * mapped.RowPitch;
         for (UINT x = 0; x < desc.Width; ++x) {
             const BYTE *pixel = row + x * sizeof(expected);
-            if (memcmp(pixel, expected, sizeof(expected)) == 0) {
+            if (rejected && memcmp(pixel, rejected, sizeof(*rejected)) == 0)
+                ++rejected_matches;
+            if (memcmp(pixel, &wanted, sizeof(wanted)) == 0) {
                 ++matches;
             } else if (matches == y * desc.Width + x) {
                 fprintf(stderr, "%s first mismatch at (%u,%u): BGRA=%u,%u,%u,%u\n",
@@ -53,9 +64,12 @@ static bool verify_pixels(const char *role, ID3D11Device *device, ID3D11DeviceCo
     context->Unmap(staging.Get(), 0);
     const UINT total = desc.Width * desc.Height;
     printf("Exact%sPixels=%u/%u ExpectedBGRA=%u,%u,%u,%u\n",
-        role, matches, total, expected[0], expected[1], expected[2], expected[3]);
+        role, matches, total, wanted.blue, wanted.green, wanted.red, wanted.alpha);
+    if (rejected)
+        printf("RejectedCurrentPixels=%u/%u BGRA=%u,%u,%u,%u\n", rejected_matches, total,
+            rejected->blue, rejected->green, rejected->red, rejected->alpha);
     CHECK(device->GetDeviceRemovedReason());
-    return matches == total;
+    return matches == total && rejected_matches == 0;
 }
 
 static bool finish_with_event(ID3D11DeviceContext *context, ID3D11Query *query)
@@ -76,11 +90,10 @@ static bool finish_with_event(ID3D11DeviceContext *context, ID3D11Query *query)
     return false;
 }
 
-static bool run(bool warp, bool use_event)
+static bool select_adapter(bool warp, ComPtr<IDXGIAdapter> &adapter)
 {
     ComPtr<IDXGIFactory4> factory;
     CHECK(CreateDXGIFactory1(IID_PPV_ARGS(&factory)));
-    ComPtr<IDXGIAdapter> adapter;
     if (warp) {
         CHECK(factory->EnumWarpAdapter(IID_PPV_ARGS(&adapter)));
     } else {
@@ -93,25 +106,21 @@ static bool run(bool warp, bool use_event)
         }
     }
 
-    constexpr D3D_FEATURE_LEVEL level = D3D_FEATURE_LEVEL_10_1;
-    constexpr UINT flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT;
-    ComPtr<ID3D11Device> producer, consumer;
-    ComPtr<ID3D11DeviceContext> producer_context, consumer_context;
-    printf("Role=producer\n");
-    CHECK(D3D11CreateDevice(adapter.Get(), D3D_DRIVER_TYPE_UNKNOWN, nullptr,
-        flags, &level, 1, D3D11_SDK_VERSION, &producer, nullptr, &producer_context));
-    if (!osvgpu_test_adapter_identity(producer.Get(), adapter.Get())) return false;
-    printf("Role=consumer\n");
-    CHECK(D3D11CreateDevice(adapter.Get(), D3D_DRIVER_TYPE_UNKNOWN, nullptr,
-        flags, &level, 1, D3D11_SDK_VERSION, &consumer, nullptr, &consumer_context));
-    if (!osvgpu_test_adapter_identity(consumer.Get(), adapter.Get())) return false;
-    ComPtr<IUnknown> producer_identity, consumer_identity;
-    CHECK(producer.As(&producer_identity));
-    CHECK(consumer.As(&consumer_identity));
-    const bool distinct = producer_identity.Get() != consumer_identity.Get();
-    printf("DistinctDevices=%u\n", distinct);
-    if (!distinct) return false;
+    return true;
+}
 
+static bool create_device(IDXGIAdapter *adapter, const char *role,
+    ComPtr<ID3D11Device> &device, ComPtr<ID3D11DeviceContext> &context)
+{
+    constexpr D3D_FEATURE_LEVEL level = D3D_FEATURE_LEVEL_10_1;
+    printf("Role=%s PID=%lu\n", role, GetCurrentProcessId());
+    CHECK(D3D11CreateDevice(adapter, D3D_DRIVER_TYPE_UNKNOWN, nullptr,
+        D3D11_CREATE_DEVICE_BGRA_SUPPORT, &level, 1, D3D11_SDK_VERSION, &device, nullptr, &context));
+    return osvgpu_test_adapter_identity(device.Get(), adapter);
+}
+
+static D3D11_TEXTURE2D_DESC shared_desc()
+{
     D3D11_TEXTURE2D_DESC desc = {};
     desc.Width = 64;
     desc.Height = 32;
@@ -121,22 +130,70 @@ static bool run(bool warp, bool use_event)
     desc.Usage = D3D11_USAGE_DEFAULT;
     desc.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
     desc.MiscFlags = D3D11_RESOURCE_MISC_SHARED;
-    ComPtr<ID3D11Texture2D> source;
-    CHECK(producer->CreateTexture2D(&desc, nullptr, &source));
+    return desc;
+}
 
+static bool create_shared(ID3D11Device *device, const D3D11_TEXTURE2D_DESC &desc,
+    ComPtr<ID3D11Texture2D> &source, ComPtr<ID3D11RenderTargetView> &target, HANDLE &shared)
+{
+    CHECK(device->CreateTexture2D(&desc, nullptr, &source));
     ComPtr<IDXGIResource> resource;
     CHECK(source.As(&resource));
-    HANDLE shared = nullptr;
     CHECK(resource->GetSharedHandle(&shared));
     if (!shared) {
         fprintf(stderr, "GetSharedHandle returned a null handle\n");
         return false;
     }
-    // This legacy shared handle stays valid while the resource is alive.
+    // The legacy DXGI handle stays valid while the resource is alive.
+    CHECK(device->CreateRenderTargetView(source.Get(), nullptr, &target));
+    return true;
+}
+
+static bool open_shared(ID3D11Device *device, HANDLE shared, const D3D11_TEXTURE2D_DESC &desc,
+    ComPtr<ID3D11Texture2D> &opened)
+{
+    printf("Consumer OpenSharedResource begin\n");
+    CHECK(device->OpenSharedResource(shared, IID_PPV_ARGS(&opened)));
+    D3D11_TEXTURE2D_DESC actual = {};
+    opened->GetDesc(&actual);
+    if (actual.Width != desc.Width || actual.Height != desc.Height ||
+        actual.Format != desc.Format || actual.SampleDesc.Count != 1 ||
+        actual.SampleDesc.Quality != 0 || actual.MipLevels != 1 || actual.ArraySize != 1) {
+        fprintf(stderr, "Opened texture description mismatch\n");
+        return false;
+    }
+    return true;
+}
+
+static void clear(ID3D11DeviceContext *context, ID3D11RenderTargetView *target, Bgra color)
+{
+    const FLOAT rgba[] = {color.red / 255.f, color.green / 255.f,
+        color.blue / 255.f, color.alpha / 255.f};
+    printf("Producer ClearRenderTargetView\n");
+    context->ClearRenderTargetView(target, rgba);
+}
+
+static bool run(bool warp, bool use_event)
+{
+    ComPtr<IDXGIAdapter> adapter;
+    if (!select_adapter(warp, adapter)) return false;
+    ComPtr<ID3D11Device> producer, consumer;
+    ComPtr<ID3D11DeviceContext> producer_context, consumer_context;
+    if (!create_device(adapter.Get(), "producer", producer, producer_context) ||
+        !create_device(adapter.Get(), "consumer", consumer, consumer_context))
+        return false;
+    ComPtr<IUnknown> producer_identity, consumer_identity;
+    CHECK(producer.As(&producer_identity));
+    CHECK(consumer.As(&consumer_identity));
+    const bool distinct = producer_identity.Get() != consumer_identity.Get();
+    printf("DistinctDevices=%u\n", distinct);
+    if (!distinct) return false;
+
+    const auto desc = shared_desc();
+    ComPtr<ID3D11Texture2D> source;
     ComPtr<ID3D11RenderTargetView> target;
-    CHECK(producer->CreateRenderTargetView(source.Get(), nullptr, &target));
-    constexpr FLOAT rgba[] = {expected[2] / 255.f, expected[1] / 255.f,
-        expected[0] / 255.f, expected[3] / 255.f};
+    HANDLE shared = nullptr;
+    if (!create_shared(producer.Get(), desc, source, target, shared)) return false;
     ComPtr<ID3D11Query> query;
     if (use_event) {
         const D3D11_QUERY_DESC query_desc = {D3D11_QUERY_EVENT, 0};
@@ -146,8 +203,7 @@ static bool run(bool warp, bool use_event)
         if (!finish_with_event(producer_context.Get(), query.Get()))
             return false;
     }
-    printf("Producer ClearRenderTargetView\n");
-    producer_context->ClearRenderTargetView(target.Get(), rgba);
+    clear(producer_context.Get(), target.Get(), expected);
     // Keep the producer's blocking map out of the event-based handoff.
     const bool producer_ready = use_event ?
         finish_with_event(producer_context.Get(), query.Get()) :
@@ -156,28 +212,244 @@ static bool run(bool warp, bool use_event)
         return false;
 
     ComPtr<ID3D11Texture2D> opened;
-    printf("Consumer OpenSharedResource begin\n");
-    CHECK(consumer->OpenSharedResource(shared, IID_PPV_ARGS(&opened)));
-    D3D11_TEXTURE2D_DESC actual = {};
-    opened->GetDesc(&actual);
-    if (actual.Width != desc.Width || actual.Height != desc.Height ||
-        actual.Format != desc.Format || actual.SampleDesc.Count != 1 ||
-        actual.SampleDesc.Quality != 0 || actual.MipLevels != 1 || actual.ArraySize != 1) {
-        fprintf(stderr, "Opened texture description mismatch\n");
+    if (!open_shared(consumer.Get(), shared, desc, opened)) return false;
+    return verify_pixels("Consumer", consumer.Get(), consumer_context.Get(), opened.Get(), desc);
+}
+
+// Frame 0 and 1 initialize A and B. The same aliases stay open for 2 through 5.
+static constexpr Bgra frames[] = {
+    {17, 61, 103, 255}, {31, 79, 127, 255}, {47, 97, 149, 255},
+    {67, 113, 167, 255}, {83, 137, 193, 255}, {101, 157, 223, 255},
+};
+static constexpr UINT frame_count = sizeof(frames) / sizeof(frames[0]);
+static constexpr bool unique_frame_colors()
+{
+    for (UINT frame = 1; frame < frame_count; ++frame) {
+        // A different blue byte is enough to disambiguate the full BGRA pixels.
+        if (frames[frame - 1].blue >= frames[frame].blue) return false;
+    }
+    return true;
+}
+static_assert(unique_frame_colors());
+static constexpr DWORD handoff_timeout = 15000;
+
+struct KernelHandle {
+    HANDLE value = nullptr;
+    ~KernelHandle() { if (value) CloseHandle(value); }
+};
+
+static bool win_check(const char *step, bool ok)
+{
+    if (!ok) fprintf(stderr, "%s failed: Win32Error=%lu\n", step, GetLastError());
+    return ok;
+}
+
+static bool wait_for(const char *step, DWORD status)
+{
+    if (status == WAIT_OBJECT_0) return true;
+    if (status == WAIT_FAILED) return win_check(step, false);
+    fprintf(stderr, "%s failed: WaitStatus=0x%08lx\n", step, status);
+    return false;
+}
+
+static bool get_luid(IDXGIAdapter *adapter, uint64_t &luid)
+{
+    DXGI_ADAPTER_DESC desc = {};
+    CHECK(adapter->GetDesc(&desc));
+    luid = (static_cast<uint64_t>(static_cast<DWORD>(desc.AdapterLuid.HighPart)) << 32)
+        | desc.AdapterLuid.LowPart;
+    return true;
+}
+
+static bool run_consumer(bool warp, HANDLE ready, HANDLE ack, const HANDLE (&shared)[2],
+    uint64_t producer_luid)
+{
+    ComPtr<IDXGIAdapter> adapter;
+    uint64_t luid = 0;
+    if (!select_adapter(warp, adapter) || !get_luid(adapter.Get(), luid)) return false;
+    if (luid != producer_luid) {
+        fprintf(stderr, "Cross-process adapter LUID mismatch: consumer=%016llx producer=%016llx\n",
+            static_cast<unsigned long long>(luid), static_cast<unsigned long long>(producer_luid));
         return false;
     }
 
-    return verify_pixels("Consumer", consumer.Get(), consumer_context.Get(), opened.Get(), desc);
+    ComPtr<ID3D11Device> device;
+    ComPtr<ID3D11DeviceContext> context;
+    if (!create_device(adapter.Get(), "consumer", device, context)) return false;
+    const auto desc = shared_desc();
+    ComPtr<ID3D11Texture2D> alias[2];
+    for (UINT slot = 0; slot < 2; ++slot) {
+        printf("ImportSlot=%u\n", slot);
+        if (!open_shared(device.Get(), shared[slot], desc, alias[slot])) return false;
+    }
+
+    // Producer holds A at frame 0 until this read and acknowledgement complete.
+    printf("Control=stale Slot=0 ActualFrame=0 RejectedFrame=2\n");
+    if (!verify_pixels("Stale", device.Get(), context.Get(), alias[0].Get(), desc,
+            frames[0], &frames[2]) || !win_check("Signal stale ack", SetEvent(ack)))
+        return false;
+
+    for (UINT frame = 2; frame < frame_count; ++frame) {
+        if (!wait_for("Wait for producer frame", WaitForSingleObject(ready, handoff_timeout)))
+            return false;
+        const UINT slot = frame % 2;
+        printf("Control=current Slot=%u ExpectedFrame=%u\n", slot, frame);
+        if (!verify_pixels("Current", device.Get(), context.Get(), alias[slot].Get(), desc,
+                frames[frame]))
+            return false;
+        if (frame == 2) {
+            printf("Control=wrong-allocation Slot=1 ActualFrame=1 RejectedFrame=2\n");
+            if (!verify_pixels("WrongAllocation", device.Get(), context.Get(), alias[1].Get(),
+                    desc, frames[1], &frames[2]))
+                return false;
+        }
+        if (!win_check("Signal frame ack", SetEvent(ack))) return false;
+    }
+    return true;
+}
+
+static bool exchange_frames(HANDLE child, HANDLE ready, HANDLE ack,
+    ID3D11DeviceContext *context, ID3D11Query *query,
+    const ComPtr<ID3D11RenderTargetView> (&target)[2])
+{
+    // Prefer the acknowledgement if the child has already acknowledged and exited.
+    const HANDLE waits[] = {ack, child};
+    if (!wait_for("Wait for stale control ack", WaitForMultipleObjects(2, waits, FALSE,
+            handoff_timeout)))
+        return false;
+    for (UINT frame = 2; frame < frame_count; ++frame) {
+        printf("ProducerFrame=%u Slot=%u\n", frame, frame % 2);
+        clear(context, target[frame % 2].Get(), frames[frame]);
+        if (!finish_with_event(context, query) || !win_check("Signal frame ready", SetEvent(ready)) ||
+            !wait_for("Wait for frame ack", WaitForMultipleObjects(2, waits, FALSE, handoff_timeout)))
+            return false;
+    }
+    return wait_for("Wait for consumer exit", WaitForSingleObject(child, handoff_timeout));
+}
+
+static bool run_producer(bool warp)
+{
+    ComPtr<IDXGIAdapter> adapter;
+    ComPtr<ID3D11Device> device;
+    ComPtr<ID3D11DeviceContext> context;
+    uint64_t luid = 0;
+    if (!select_adapter(warp, adapter) || !get_luid(adapter.Get(), luid) ||
+        !create_device(adapter.Get(), "producer", device, context))
+        return false;
+
+    const auto desc = shared_desc();
+    ComPtr<ID3D11Texture2D> source[2];
+    ComPtr<ID3D11RenderTargetView> target[2];
+    HANDLE shared[2] = {};
+    ComPtr<ID3D11Query> query;
+    const D3D11_QUERY_DESC query_desc = {D3D11_QUERY_EVENT, 0};
+    CHECK(device->CreateQuery(&query_desc, &query));
+    for (UINT slot = 0; slot < 2; ++slot) {
+        if (!create_shared(device.Get(), desc, source[slot], target[slot], shared[slot])) return false;
+        printf("ProducerFrame=%u Slot=%u\n", slot, slot);
+        clear(context.Get(), target[slot].Get(), frames[slot]);
+        if (!finish_with_event(context.Get(), query.Get())) return false;
+    }
+    if (shared[0] == shared[1]) {
+        fprintf(stderr, "Producer exports have identical legacy handles\n");
+        return false;
+    }
+
+    SECURITY_ATTRIBUTES inheritable = {sizeof(inheritable), nullptr, TRUE};
+    KernelHandle ready{CreateEventW(&inheritable, FALSE, FALSE, nullptr)};
+    if (!win_check("Create ready event", ready.value != nullptr)) return false;
+    KernelHandle ack{CreateEventW(&inheritable, FALSE, FALSE, nullptr)};
+    if (!win_check("Create ack event", ack.value != nullptr)) return false;
+
+    WCHAR path[32768] = {};
+    const DWORD size = GetModuleFileNameW(nullptr, path, sizeof(path) / sizeof(path[0]));
+    if (!win_check("Get executable path", size && size < sizeof(path) / sizeof(path[0]))) return false;
+    WCHAR command[32768] = {};
+    // DXGI legacy handles are passed as values, never inherited as kernel handles.
+    const int length = swprintf(command, sizeof(command) / sizeof(command[0]),
+        L"\"%ls\" %ls consumer %llu %llu %llu %llu %llu", path, warp ? L"warp" : L"hardware",
+        static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(ready.value)),
+        static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(ack.value)),
+        static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(shared[0])),
+        static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(shared[1])),
+        static_cast<unsigned long long>(luid));
+    if (length < 0 || static_cast<size_t>(length) >= sizeof(command) / sizeof(command[0])) {
+        fprintf(stderr, "Consumer command line too long\n");
+        return false;
+    }
+    STARTUPINFOW startup = {};
+    startup.cb = sizeof(startup);
+    PROCESS_INFORMATION process = {};
+    if (!win_check("Create consumer process", CreateProcessW(path, command, nullptr, nullptr, TRUE,
+            0, nullptr, nullptr, &startup, &process)))
+        return false;
+    KernelHandle child{process.hProcess};
+    CloseHandle(process.hThread);
+    printf("SpawnedConsumerPID=%lu\n", process.dwProcessId);
+    const bool exchanged = exchange_frames(child.value, ready.value, ack.value, context.Get(),
+        query.Get(), target);
+    DWORD exit_code = 0;
+    if (!win_check("Get consumer exit code", GetExitCodeProcess(child.value, &exit_code)))
+        return false;
+    if (!exchanged && WaitForSingleObject(child.value, 0) == WAIT_TIMEOUT) {
+        if (win_check("Stop consumer", TerminateProcess(child.value, 1)))
+            wait_for("Wait for stopped consumer", WaitForSingleObject(child.value, 5000));
+        if (!win_check("Get stopped consumer exit code", GetExitCodeProcess(child.value, &exit_code)))
+            return false;
+    }
+    printf("ConsumerExit=%lu\n", exit_code);
+    const bool pass = exchanged && exit_code == 0;
+    printf("CrossProcessHandoff=%s\n", pass ? "PASS" : "FAIL");
+    return pass;
+}
+
+static DWORD WINAPI watchdog(void *)
+{
+    // Covers driver calls that can block inside D3D, including staging Map.
+    Sleep(60000);
+    // Avoid waiting on a CRT stream lock owned by the stalled thread.
+    TerminateProcess(GetCurrentProcess(), 124);
+    return 0;
+}
+
+static bool parse_u64(const char *text, uint64_t &value)
+{
+    if (*text < '0' || *text > '9') return false;
+    char *end = nullptr;
+    errno = 0;
+    value = strtoull(text, &end, 10);
+    return errno == 0 && *end == '\0';
 }
 
 int main(int argc, char **argv)
 {
     setvbuf(stdout, nullptr, _IONBF, 0);
-    if (argc < 2 || argc > 3 || (strcmp(argv[1], "hardware") && strcmp(argv[1], "warp")) ||
-        (argc == 3 && strcmp(argv[2], "event"))) {
-        fprintf(stderr, "Usage: %s <hardware|warp> [event]\n", argv[0]);
+    if (argc < 2 || (strcmp(argv[1], "hardware") && strcmp(argv[1], "warp"))) {
+        fprintf(stderr, "Usage: %s <hardware|warp> [event|cross-process]\n", argv[0]);
         return 2;
     }
+    const bool warp = !strcmp(argv[1], "warp");
+    const bool producer = argc == 3 && !strcmp(argv[2], "cross-process");
+    const bool consumer = argc == 8 && !strcmp(argv[2], "consumer");
     printf("Backend=%s\n", argv[1]);
-    return run(!strcmp(argv[1], "warp"), argc == 3) ? 0 : 1;
+    if (argc == 2 || (argc == 3 && !strcmp(argv[2], "event")))
+        return run(warp, argc == 3) ? 0 : 1;
+    if (!producer && !consumer) {
+        fprintf(stderr, "Usage: %s <hardware|warp> [event|cross-process]\n", argv[0]);
+        return 2;
+    }
+    KernelHandle timer{CreateThread(nullptr, 0, watchdog, nullptr, 0, nullptr)};
+    if (!win_check("Start watchdog", timer.value != nullptr)) return 1;
+    if (producer) return run_producer(warp) ? 0 : 1;
+
+    HANDLE handles[4] = {};
+    for (UINT index = 0; index < 4; ++index) {
+        uint64_t value = 0;
+        if (!parse_u64(argv[index + 3], value) || !value || value > UINTPTR_MAX) return 2;
+        handles[index] = reinterpret_cast<HANDLE>(static_cast<uintptr_t>(value));
+    }
+    uint64_t luid = 0;
+    if (!parse_u64(argv[7], luid)) return 2;
+    const HANDLE shared[] = {handles[2], handles[3]};
+    return run_consumer(warp, handles[0], handles[1], shared, luid) ? 0 : 1;
 }
