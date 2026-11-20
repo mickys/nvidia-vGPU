@@ -257,6 +257,90 @@ static void test_fp16_target(void)
     assert(osvgpu_draw_validate(&d,a,4,NULL) == OSVGPU_DRAW_INVALID);
 }
 
+static void test_packed_hdr_vertex_color(void)
+{
+    const uint32_t format = OSVGPU_DXGI_FORMAT_RGBA16_FLOAT;
+    struct osvgpu_wddm_draw d = fixture();
+    d.format = format;
+    d.pitch = 192;
+    d.width = 18;
+    d.height = 11;
+    d.first = 3;
+    d.buffers[0].stride = 24;
+    d.attributes[1].format = format;
+    struct osvgpu_draw_allocation a[] = {
+        {0x100000,4096,OSVGPU_UMD_RESOURCE_TILED_MIPS | (1u << OSVGPU_UMD_RESOURCE_MIP_SHIFT),
+            18,11,192,format},
+        {0x200000,4096,OSVGPU_UMD_RESOURCE_BUFFER,240,1,240,0},
+        {0x300000,4096,OSVGPU_UMD_RESOURCE_BUFFER,384,1,384,0},
+        {0x400000,4096,OSVGPU_UMD_RESOURCE_BUFFER,144,1,144,0},
+        {0x500000,4096,0,18,11,128,OSVGPU_ESCAPE_FORMAT_B8G8R8A8_UNORM},
+    };
+
+    check(d, a, 0, 0);
+    uint32_t push[OSVGPU_C997_DRAW_MAX_DWORDS];
+    size_t words;
+    assert(!osvgpu_encode_c997_draw(&d, a, 4, push, OSVGPU_C997_DRAW_MAX_DWORDS, &words));
+    unsigned seen = 0;
+    for (size_t i = 0; i < words;) {
+        const uint32_t header = push[i++];
+        if (header >> 29 == 4) continue;
+        const uint32_t method = (header & 0x1fff) * 4;
+        const uint32_t count = (header >> 16) & 0x1fff;
+        assert(count && count <= words - i);
+        if (method == 0x1160) {
+            assert(count == 32 && push[i] == ((1u << 21) | (7u << 27)));
+            assert(push[i + 1] == ((3u << 21) | (7u << 27) | (16u << 7)));
+            seen |= 1;
+        } else if (method == 0x0810) {
+            assert(count == 2 && push[i] == 0xcau);
+            seen |= 2;
+        }
+        i += count;
+    }
+    assert(seen == 3);
+    --a[3].width;
+    check(d, a, OSVGPU_DRAW_UNSUPPORTED, 6);
+    puts("Packed HDR color: C997 float16x4 fetch, FP16 target and final-byte bound verified");
+
+    struct osvgpu_wddm_textured_draw tone = {0};
+    tone.draw = d;
+    tone.draw.size = sizeof(tone);
+    tone.draw.operation = OSVGPU_WDDM_COMMAND_TEXTURED_DRAW;
+    tone.draw.target = 4;
+    tone.draw.format = a[4].format;
+    tone.draw.pitch = a[4].pitch;
+    tone.draw.first = 0;
+    tone.draw.attribute_count = 1;
+    memset(&tone.draw.attributes[1], 0, sizeof(tone.draw.attributes[1]));
+    tone.textures.srv_mask[1][0] = 1;
+    tone.textures.views[1][0].count = 1;
+    tone.textures.sampler_mask[1] = 1;
+    tone.textures.samplers[1][0] = (struct osvgpu_texture_sampler){
+        .address_u=3,.address_v=3,.address_w=3,.mip_filter=1,
+    };
+    struct osvgpu_texture_pools pools;
+    uint32_t reason;
+    assert(!osvgpu_textured_draw_prepare(&tone, sizeof(tone), a, 5, 0x600000,
+        &pools, push, OSVGPU_C997_DRAW_MAX_DWORDS, &words, &reason));
+    assert(pools.textures[128][0] == 0x58d7ff83u &&
+        pools.textures[128][1] == 0x100000 && pools.textures[128][2] == 3u << 21);
+    seen = 0;
+    for (size_t i = 0; i < words;) {
+        const uint32_t header = push[i++];
+        if (header >> 29 == 4) continue;
+        const uint32_t count = (header >> 16) & 0x1fff;
+        assert(count && count <= words - i);
+        if ((header & 0x1fff) * 4 == 0x0810) {
+            assert(count == 2 && push[i] == 0xcfu);
+            ++seen;
+        }
+        i += count;
+    }
+    assert(seen == 1);
+    puts("Tone-map packet: tiled FP16 SRV and ordinary BGRA8 target verified");
+}
+
 static void test_target_blend_equation(void)
 {
     struct osvgpu_draw_blend blend = {
@@ -554,6 +638,7 @@ int main(void)
     test_window_srgb_blend();
     test_color_attachments();
     test_fp16_target();
+    test_packed_hdr_vertex_color();
     test_mrt_draw();
     test_textured_mrt_draw();
     test_backed_draw();

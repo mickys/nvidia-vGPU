@@ -17,6 +17,7 @@ uint32_t osvgpu_vertex_format_bytes(uint32_t format)
     switch(format){
     case 2: case 3: case 4: return 16; /* R32G32B32A32 */
     case 6: case 7: case 8: return 12; /* R32G32B32 */
+    case OSVGPU_DXGI_FORMAT_RGBA16_FLOAT: return 8;
     case 16: case 17: case 18: return 8; /* R32G32 */
     case 38: /* R16G16_SINT */
     case 28: case 30: case 32: case 41: case 42: case 43: return 4;
@@ -228,6 +229,7 @@ static uint32_t vertex_attribute(uint32_t format)
     switch(format){
     case 2: case 3: case 4: widths=1;type=format==2?7:format==3?4:3;break;
     case 6: case 7: case 8: widths=2;type=format==6?7:format==7?4:3;break;
+    case OSVGPU_DXGI_FORMAT_RGBA16_FLOAT: widths=3;type=7;break; /* R16_G16_B16_A16, NUM_FLOAT */
     case 16: case 17: case 18: widths=4;type=format==16?7:format==17?4:3;break;
     case 28: case 30: case 32: widths=10;type=format==28?2:format==30?4:3;break;
     case 38: widths=15;type=3;break; /* C997 R16_G16, NUM_SINT */
