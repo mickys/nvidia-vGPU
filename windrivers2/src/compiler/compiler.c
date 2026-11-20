@@ -12,6 +12,7 @@
 #include "compiler/spirv/nir_spirv.h"
 #include "nouveau/headers/nv_device_info.h"
 #include "nouveau/compiler/nak.h"
+#include "util/mesa-blake3.h"
 #include "util/ralloc.h"
 
 /* Not yet a runtime CB ABI: programs needing these tables are rejected. */
@@ -171,6 +172,35 @@ static bool geometry_passthrough(const struct osvgpu_compile_request *in)
     return in->code[in->dwords - 1] == 0x0100003e; /* ret */
 }
 
+/* This GS profile is limited to the verified InstancingFX11 GSQuadmain
+ * instruction stream. The digest covers operand encodings and control flow,
+ * including the three-vertex strip and the immediate CB0[9] declaration.
+ * Feed the original tokens to vkd3d and NAK for normal compilation. */
+static bool geometry_leaf_lighting(const struct osvgpu_compile_request *in)
+{
+    static const blake3_hash tokens = {
+        0xbc, 0xc8, 0x1c, 0x77, 0xe7, 0x56, 0xdb, 0x04,
+        0x9b, 0x5f, 0x77, 0xd2, 0xdf, 0x1b, 0x10, 0x84,
+        0x85, 0x5c, 0x21, 0x17, 0xe1, 0x91, 0x77, 0x19,
+        0xaf, 0xc4, 0xb1, 0x8b, 0x2c, 0xef, 0x62, 0x5d,
+    };
+    if (!(in->flags & OSVGPU_COMPILE_BOUND_CBUFS) ||
+        in->dwords != 259 || in->input_count != 3 || in->output_count != 3)
+        return false;
+    for (uint32_t reg = 0; reg < 3; ++reg) {
+        const uint32_t system_value = reg == 0; /* SV_Position */
+        const uint32_t mask = reg == 1 ? 7 : 15; /* TEXCOORD.xyz, COLOR.xyzw */
+        const struct osvgpu_compiler_signature *input = &in->inputs[reg];
+        const struct osvgpu_compiler_signature *output = &in->outputs[reg];
+        if (input->reg != reg || input->system_value != system_value || input->mask != mask ||
+            output->reg != reg || output->system_value != system_value || output->mask != mask)
+            return false;
+    }
+    blake3_hash digest;
+    _mesa_blake3_compute(in->code, in->dwords * sizeof(*in->code), digest);
+    return memcmp(digest, tokens, sizeof(tokens)) == 0;
+}
+
 static int signature_blob(const struct osvgpu_compiler_signature *sig,
     uint32_t count, uint32_t stage, int output, struct vkd3d_shader_code *blob)
 {
@@ -247,9 +277,10 @@ static int osvgpu_compile(const struct osvgpu_compile_request *in,
             return fail(error, error_bytes, OSVGPU_COMPILE_UNSUPPORTED, reason);
     }
     const bool geometry = stage == OSVGPU_SHADER_GEOMETRY;
-    if (geometry && !geometry_passthrough(in))
+    const bool leaf = geometry && geometry_leaf_lighting(in);
+    if (geometry && !leaf && !geometry_passthrough(in))
         return fail(error, error_bytes, OSVGPU_COMPILE_UNSUPPORTED,
-            "Only resource-free SM4 triangle position passthrough geometry shaders are supported");
+            "Geometry shader is outside the supported SM4 triangle profiles");
     struct vkd3d_shader_code input_sig = {0}, output_sig = {0}, dxbc = {0}, spirv = {0};
     struct nak_compiler *nak = NULL;
     nir_shader *nir = NULL;
@@ -270,14 +301,15 @@ static int osvgpu_compile(const struct osvgpu_compile_request *in,
     dxbc_owned = 1;
     vkd3d_shader_free_messages(messages); messages = NULL;
     struct vkd3d_shader_resource_binding cb_bindings[158]={0};
-    for(uint32_t i=0;i<14;i++){
+    for(uint32_t i=0;i<(leaf ? 1u : 14u);i++){
         cb_bindings[i].type=VKD3D_SHADER_DESCRIPTOR_TYPE_CBV;
         cb_bindings[i].register_index=i;
-        cb_bindings[i].shader_visibility=stage==1?VKD3D_SHADER_VISIBILITY_VERTEX:VKD3D_SHADER_VISIBILITY_PIXEL;
+        cb_bindings[i].shader_visibility=leaf ? VKD3D_SHADER_VISIBILITY_GEOMETRY :
+            stage==1?VKD3D_SHADER_VISIBILITY_VERTEX:VKD3D_SHADER_VISIBILITY_PIXEL;
         cb_bindings[i].flags=VKD3D_SHADER_BINDING_FLAG_BUFFER;
         cb_bindings[i].binding=(struct vkd3d_shader_descriptor_binding){0,i,1};
     }
-    if(in->flags&OSVGPU_COMPILE_BOUND_TEXTURES)for(uint32_t i=0;i<144;i++){
+    if(!geometry && (in->flags&OSVGPU_COMPILE_BOUND_TEXTURES))for(uint32_t i=0;i<144;i++){
         uint32_t n=14+i,slot=i<128?i:i-128;
         cb_bindings[n].type=i<128?VKD3D_SHADER_DESCRIPTOR_TYPE_SRV:VKD3D_SHADER_DESCRIPTOR_TYPE_SAMPLER;
         cb_bindings[n].register_index=slot;
@@ -289,11 +321,11 @@ static int osvgpu_compile(const struct osvgpu_compile_request *in,
     }
     const struct vkd3d_shader_interface_info cb_interface={
         .type=VKD3D_SHADER_STRUCTURE_TYPE_INTERFACE_INFO,
-        .bindings=cb_bindings,.binding_count=(in->flags&OSVGPU_COMPILE_BOUND_TEXTURES)?158:14,
+        .bindings=cb_bindings,.binding_count=leaf ? 1u : (in->flags&OSVGPU_COMPILE_BOUND_TEXTURES)?158:14,
     };
     const struct vkd3d_shader_compile_info info = {
         .type = VKD3D_SHADER_STRUCTURE_TYPE_COMPILE_INFO, .source = dxbc,
-        .next=in->flags && !geometry ? &cb_interface : NULL,
+        .next=(leaf || (in->flags && !geometry)) ? &cb_interface : NULL,
         .source_type = VKD3D_SHADER_SOURCE_DXBC_TPF,
         .target_type = VKD3D_SHADER_TARGET_SPIRV_BINARY,
         .log_level = VKD3D_SHADER_LOG_ERROR,
@@ -373,6 +405,12 @@ static int osvgpu_compile(const struct osvgpu_compile_request *in,
     binary = nak_compile_shader(nir, false, nak, 0, stage == 0 ? &key : NULL, false);
     if (!binary || !binary->code_size || binary->code_size % 16) {
         status = OSVGPU_COMPILE_FAILED; goto native_done;
+    }
+    if (leaf && (cb_mask != 1 || binary->info.slm_size || textures.samplers ||
+                 memcmp(textures.resources, (const uint32_t[4]){0}, sizeof(textures.resources)))) {
+        lowering_error = "Leaf geometry shader requires CB0 with no textures or local memory";
+        status = OSVGPU_COMPILE_UNSUPPORTED;
+        goto native_done;
     }
     out->code = malloc(binary->code_size);
     if (!out->code) { status = OSVGPU_COMPILE_NOMEM; goto native_done; }
