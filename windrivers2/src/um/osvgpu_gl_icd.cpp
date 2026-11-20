@@ -22,6 +22,9 @@ namespace {
 constexpr LONG depth_free_format = 1, depth16_format = 2, depth32_format = 3;
 constexpr LONG srgb_depth32_format = 4, pixel_format_count = srgb_depth32_format;
 
+// Reserved internally until stencil testing, writes and GL readback are qualified.
+constexpr LONG depth24_stencil8_format = pixel_format_count + 1;
+
 constexpr unsigned max_texture_levels = 11;
 constexpr GLsizei max_texture_size = 1 << (max_texture_levels - 1);
 // Bound captured client data per list while allowing a maximum-size mip chain.
@@ -35,16 +38,17 @@ constexpr bool srgb_capable(int index)
 
 struct DepthFormat {
     DXGI_FORMAT storage;
-    BYTE bits;
+    BYTE bits, stencil_bits;
 };
 
 constexpr DepthFormat depth_format(int index)
 {
     switch (index) {
-    case depth16_format: return {DXGI_FORMAT_D16_UNORM, 16};
+    case depth24_stencil8_format: return {DXGI_FORMAT_D24_UNORM_S8_UINT, 24, 8};
+    case depth16_format: return {DXGI_FORMAT_D16_UNORM, 16, 0};
     case depth32_format:
-    case srgb_depth32_format: return {DXGI_FORMAT_D32_FLOAT, 32};
-    default: return {DXGI_FORMAT_UNKNOWN, 0};
+    case srgb_depth32_format: return {DXGI_FORMAT_D32_FLOAT, 32, 0};
+    default: return {DXGI_FORMAT_UNKNOWN, 0, 0};
     }
 }
 
@@ -219,7 +223,8 @@ bool owns_monitor(IDXGIAdapter1 *adapter, HMONITOR monitor)
 
 enum class ListOp { begin, end, vertex, rectangle, raster_position, bitmap, translate, normal, color, material, shade, call, enable, disable, blend_func,
                     tex_coord, bind_texture, tex_env, texture_upload, array_draw, fog, hint,
-                    fog_coord, push_attrib, pop_attrib, color_material, light_model, clip_plane, tex_gen_mode };
+                    fog_coord, push_attrib, pop_attrib, color_material, light_model, clip_plane, tex_gen_mode,
+                    clear, clear_color, clear_depth, clear_stencil, depth_mask, stencil_mask, scissor };
 
 struct PixelStoreState {
     GLint alignment = 4, row_length = 0, skip_rows = 0, skip_pixels = 0;
@@ -370,7 +375,7 @@ struct TexGen {
 constexpr unsigned max_attrib_depth = 16;
 constexpr GLenum saved_enables[] = {GL_TEXTURE_2D, GL_DEPTH_TEST, GL_FRAMEBUFFER_SRGB,
     GL_BLEND, GL_FOG, GL_LIGHTING, GL_NORMALIZE, GL_CULL_FACE, GL_COLOR_MATERIAL, GL_CLIP_PLANE0,
-    GL_TEXTURE_GEN_S, GL_TEXTURE_GEN_T};
+    GL_TEXTURE_GEN_S, GL_TEXTURE_GEN_T, GL_SCISSOR_TEST};
 
 struct RasterPosition {
     GLfloat window[4] = {0, 0, 0, 1};
@@ -380,7 +385,19 @@ struct RasterPosition {
     bool valid = true;
 };
 
+struct ScissorState {
+    GLint x = 0, y = 0;
+    GLsizei width = 0, height = 0;
+    bool initialized = false, enabled = false;
+};
+
 struct ServerAttrib {
+    ScissorState scissor;
+    GLuint stencil_write_mask;
+    GLint stencil_clear_value;
+    GLclampd depth_clear_value;
+    GLenum depth_func;
+    bool depth_test, depth_write;
     GLbitfield mask;
     TexGen texgen[2];
     FogState fog;
@@ -538,6 +555,9 @@ struct Context {
     bool depth_write = true;
     GLenum depth_func = GL_LESS;
     GLclampd depth_clear_value = 1.0;
+    GLuint stencil_write_mask = ~0u;
+    GLint stencil_clear_value = 0;
+    ScissorState scissor;
     IDXGIFactory1 *factory = nullptr;
     IDXGISwapChain *swap = nullptr;
     ID3D11VertexShader *vs = nullptr;
@@ -571,7 +591,7 @@ struct Context {
     HRESULT acquire_texture(ID3D11ShaderResourceView **srv, ID3D11SamplerState **sampler);
     ID3D11InputLayout *layout = nullptr;
     ID3D11Buffer *vertex_buffer = nullptr;
-    ID3D11RasterizerState *raster[2][3] = {};
+    ID3D11RasterizerState *raster[2][2][3] = {};
     bool lighting = false, normalize = false, cull = false;
     GLenum shade = GL_SMOOTH, cull_face = GL_BACK, front_face = GL_CCW;
     Light lights[light_count] = {};
@@ -599,6 +619,7 @@ struct Context {
         case GL_TEXTURE_GEN_S: return &texgen[0].enabled;
         case GL_TEXTURE_GEN_T: return &texgen[1].enabled;
         case GL_DEPTH_TEST: return &depth_test;
+        case GL_SCISSOR_TEST: return &scissor.enabled;
         case GL_FRAMEBUFFER_SRGB: return &framebuffer_srgb;
         case GL_BLEND: return &blend;
         case GL_FOG: return &fog_enabled;
@@ -618,13 +639,14 @@ struct Context {
         const unsigned winding = front_face == GL_CCW;
         const auto mode = !cull || cull_face == GL_FRONT_AND_BACK ? D3D11_CULL_NONE :
             cull_face == GL_FRONT ? D3D11_CULL_FRONT : D3D11_CULL_BACK;
-        auto &state = raster[winding][mode - D3D11_CULL_NONE];
+        auto &state = raster[scissor.enabled][winding][mode - D3D11_CULL_NONE];
         if (!state) {
             D3D11_RASTERIZER_DESC desc = {};
             desc.FillMode = D3D11_FILL_SOLID;
             desc.CullMode = mode;
             desc.FrontCounterClockwise = winding;
             desc.DepthClipEnable = TRUE;
+            desc.ScissorEnable = scissor.enabled;
             const HRESULT hr = device->CreateRasterizerState(&desc, &state);
             if (FAILED(hr))
                 return hr;
@@ -698,9 +720,10 @@ struct Context {
         invalidate_depth_state();
         invalidate_blend_state();
         if (vertex_buffer) vertex_buffer->Release();
-        for (auto &winding : raster)
-            for (auto *state : winding)
-                if (state) state->Release();
+        for (auto &scissored : raster)
+            for (auto &winding : scissored)
+                for (auto *state : winding)
+                    if (state) state->Release();
         if (layout) layout->Release();
         for (auto &facing : pixel_shaders)
             for (auto &variants : facing)
@@ -719,6 +742,28 @@ struct Context {
     }
 
     bool has_depth() const { return depth_format(pixel_format).bits != 0; }
+
+    bool has_stencil() const { return depth_format(pixel_format).stencil_bits != 0; }
+
+    D3D11_RECT drawable_scissor() const
+    {
+        const auto clamp_x = [&](INT64 x) { return static_cast<LONG>(std::clamp<INT64>(x, 0, width)); };
+        const auto clamp_y = [&](INT64 y) { return static_cast<LONG>(std::clamp<INT64>(y, 0, height)); };
+        const INT64 top = static_cast<INT64>(height) - scissor.y;
+        return {clamp_x(scissor.x), clamp_y(top - scissor.height),
+                clamp_x(static_cast<INT64>(scissor.x) + scissor.width), clamp_y(top)};
+    }
+
+    bool prepare_draw_shaders()
+    {
+        if (!tried_draw) {
+            tried_draw = true;
+            initialize_draw();
+        }
+        return vertex_buffer != nullptr;
+    }
+
+    HRESULT draw_clear(const D3D11_RECT &rect, bool color_clear, UINT aspects, UINT8 stencil_mask);
 
     void invalidate_depth_state()
     {
@@ -781,6 +826,14 @@ struct Context {
         selected->Release();
         if (FAILED(hr))
             return static_cast<DWORD>(hr);
+        if (has_stencil()) {
+            UINT support = 0;
+            hr = device->CheckFormatSupport(depth_format(pixel_format).storage, &support);
+            if (FAILED(hr))
+                return static_cast<DWORD>(hr);
+            if (!(support & D3D11_FORMAT_SUPPORT_DEPTH_STENCIL))
+                return static_cast<DWORD>(DXGI_ERROR_UNSUPPORTED);
+        }
         width = client_width;
         height = client_height;
 
@@ -872,7 +925,7 @@ struct Context {
         return acquire_buffers();
     }
 
-    bool initialize_draw(ID3D11PixelShader **shader = nullptr, unsigned texture_mode = 0, bool two_sided_draw = false)
+    bool initialize_draw(ID3D11PixelShader **shader = nullptr, unsigned texture_mode = 0, bool two_sided_draw = false, bool use_fog = true)
     {
         HMODULE compiler = LoadLibraryExW(L"d3dcompiler_47.dll", nullptr,
                                           LOAD_LIBRARY_SEARCH_SYSTEM32);
@@ -917,7 +970,7 @@ struct Context {
         if (shader) {
             const char *entries[] = {"ps", "sample_ps", "decal_ps"};
             const D3D_SHADER_MACRO macros[] = {
-                {"USE_FOG", fog_enabled ? "1" : "0"},
+                {"USE_FOG", use_fog && fog_enabled ? "1" : "0"},
                 {"TWO_SIDED", two_sided_draw ? "1" : "0"}, {nullptr, nullptr}
             };
             ID3DBlob *pixel = nullptr;
@@ -957,6 +1010,66 @@ struct Context {
         return ok;
     }
 };
+
+HRESULT Context::draw_clear(const D3D11_RECT &rect, bool color_clear, UINT aspects, UINT8 stencil_mask)
+{
+    if (!prepare_draw_shaders())
+        return E_FAIL;
+    // Use the untextured, unfogged color shader for a scissored color clear.
+    auto *&shader = pixel_shaders[0][0][0];
+    if (color_clear && !shader && !initialize_draw(&shader, 0, false, false))
+        return E_FAIL;
+
+    D3D11_DEPTH_STENCIL_DESC desc = {};
+    desc.DepthEnable = !!(aspects & D3D11_CLEAR_DEPTH);
+    desc.DepthWriteMask = D3D11_DEPTH_WRITE_MASK_ALL;
+    desc.DepthFunc = D3D11_COMPARISON_ALWAYS;
+    desc.StencilEnable = !!(aspects & D3D11_CLEAR_STENCIL);
+    desc.StencilReadMask = D3D11_DEFAULT_STENCIL_READ_MASK;
+    desc.StencilWriteMask = stencil_mask;
+    desc.FrontFace = {D3D11_STENCIL_OP_KEEP, D3D11_STENCIL_OP_KEEP,
+                      D3D11_STENCIL_OP_REPLACE, D3D11_COMPARISON_ALWAYS};
+    desc.BackFace = desc.FrontFace;
+    ID3D11DepthStencilState *state = nullptr;
+    HRESULT hr = device->CreateDepthStencilState(&desc, &state);
+    if (FAILED(hr))
+        return hr;
+    D3D11_MAPPED_SUBRESOURCE mapped = {};
+    hr = immediate->Map(vertex_buffer, 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped);
+    if (SUCCEEDED(hr)) {
+        const FLOAT z = static_cast<FLOAT>(depth_clear_value);
+        Vertex vertices[4] = {};
+        const GLfloat corners[4][2] = {{-1, -1}, {-1, 1}, {1, -1}, {1, 1}};
+        for (unsigned i = 0; i < ARRAYSIZE(vertices); ++i) {
+            std::copy_n(corners[i], 2, vertices[i].position);
+            vertices[i].position[2] = z;
+            vertices[i].position[3] = 1;
+            std::copy_n(color, 4, vertices[i].color);
+        }
+        memcpy(mapped.pData, vertices, sizeof(vertices));
+        immediate->Unmap(vertex_buffer, 0);
+
+        // The viewport defines the clear region independently of GL's draw viewport.
+        const D3D11_VIEWPORT viewport = {static_cast<FLOAT>(rect.left), static_cast<FLOAT>(rect.top),
+            static_cast<FLOAT>(rect.right - rect.left), static_cast<FLOAT>(rect.bottom - rect.top), 0, 1};
+        const UINT stride = sizeof(Vertex), offset = 0;
+        auto *rtv = color_view();
+        immediate->IASetInputLayout(layout);
+        immediate->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
+        immediate->IASetVertexBuffers(0, 1, &vertex_buffer, &stride, &offset);
+        immediate->VSSetShader(vs, nullptr, 0);
+        immediate->PSSetShader(color_clear ? shader : nullptr, nullptr, 0);
+        immediate->RSSetState(nullptr);
+        immediate->RSSetViewports(1, &viewport);
+        immediate->OMSetBlendState(nullptr, nullptr, UINT_MAX);
+        immediate->OMSetDepthStencilState(state, static_cast<UINT8>(stencil_clear_value));
+        immediate->OMSetRenderTargets(color_clear ? 1 : 0, color_clear ? &rtv : nullptr,
+                                      aspects ? depth_view : nullptr);
+        immediate->Draw(ARRAYSIZE(vertices), 0);
+    }
+    state->Release();
+    return hr;
+}
 
 HRESULT Context::acquire_texture(ID3D11ShaderResourceView **srv, ID3D11SamplerState **sampler)
 {
@@ -1131,6 +1244,8 @@ DWORD prepare_surface_status()
         return ERROR_INVALID_WINDOW_HANDLE;
     }
     const UINT width = client.right, height = client.bottom;
+    if (current->has_stencil() && (width > max_viewport || height > max_viewport))
+        return ERROR_INVALID_WINDOW_HANDLE;
     if (!current->tried_surface) {
         current->tried_surface = true;
         current->surface_error = current->initialize_swap_chain(window, width, height);
@@ -1423,7 +1538,22 @@ void APIENTRY get_state(GLenum name, Scalar *values)
             store(0, current->depth_clear_value);
         break;
     case GL_STENCIL_BITS:
-        store(0, 0);
+        store(0, depth_format(current->pixel_format).stencil_bits);
+        break;
+    case GL_STENCIL_WRITEMASK:
+        store(0, static_cast<GLint>(current->stencil_write_mask));
+        break;
+    case GL_STENCIL_CLEAR_VALUE:
+        store(0, current->stencil_clear_value);
+        break;
+    case GL_SCISSOR_TEST:
+        store(0, current->scissor.enabled);
+        break;
+    case GL_SCISSOR_BOX:
+        store(0, current->scissor.x);
+        store(1, current->scissor.y);
+        store(2, current->scissor.width);
+        store(3, current->scissor.height);
         break;
     case GL_DOUBLEBUFFER:
     case GL_RGBA_MODE:
@@ -2879,11 +3009,7 @@ bool submit_vertex_batch(DrawKind kind)
         static_cast<FLOAT>(x), draw_y,
         static_cast<FLOAT>(width), static_cast<FLOAT>(height), 0, 1
     };
-    if (!current->tried_draw) {
-        current->tried_draw = true;
-        current->initialize_draw();
-    }
-    if (!current->vertex_buffer) {
+    if (!current->prepare_draw_shaders()) {
         set_error(GL_INVALID_OPERATION);
         return false;
     }
@@ -3062,6 +3188,10 @@ bool submit_vertex_batch(DrawKind kind)
     dc->PSSetSamplers(0, 1, &sampler);
     dc->RSSetState(raster);
     dc->RSSetViewports(1, &draw_viewport);
+    if (current->scissor.enabled) {
+        const auto rect = current->drawable_scissor();
+        dc->RSSetScissorRects(1, &rect);
+    }
     if (current->blend) {
         const HRESULT hr = current->acquire_blend_state();
         if (FAILED(hr)) {
@@ -3228,6 +3358,8 @@ void APIENTRY clear_color(GLclampf r, GLclampf g, GLclampf b, GLclampf a)
 {
     if (!outside_primitive())
         return;
+    if (record_list_command({ListOp::clear_color, 0, 0, {r, g, b, a}}))
+        return;
     const GLfloat values[] = {r, g, b, a};
     for (UINT i = 0; i < ARRAYSIZE(values); ++i)
         current->color[i] = clamp_color(values[i]);
@@ -3246,7 +3378,7 @@ void APIENTRY set_capability(GLenum capability)
     if ((capability == GL_FRAMEBUFFER_SRGB || capability == GL_BLEND ||
          capability == GL_TEXTURE_2D || capability == GL_FOG || capability == GL_COLOR_MATERIAL ||
          capability == GL_CLIP_PLANE0 || capability == GL_TEXTURE_GEN_S ||
-         capability == GL_TEXTURE_GEN_T) &&
+         capability == GL_TEXTURE_GEN_T || capability == GL_SCISSOR_TEST) &&
         record_list_command({enabled ? ListOp::enable : ListOp::disable, capability}))
         return;
     if (*state == enabled)
@@ -3385,13 +3517,44 @@ void APIENTRY hint(GLenum target, GLenum mode)
 
 void APIENTRY clear_depth(GLclampd value)
 {
-    if (outside_primitive())
+    ListCommand command{ListOp::clear_depth};
+    command.plane[0] = value;
+    if (outside_primitive() && !record_list_command(std::move(command)))
         current->depth_clear_value = !(value > 0.0) ? 0.0 : value > 1.0 ? 1.0 : value;
+}
+
+void APIENTRY clear_stencil(GLint value)
+{
+    if (outside_primitive() && !record_list_command({ListOp::clear_stencil, static_cast<GLuint>(value)}))
+        current->stencil_clear_value = value;
+}
+
+void APIENTRY stencil_mask(GLuint mask)
+{
+    if (outside_primitive() && !record_list_command({ListOp::stencil_mask, mask}))
+        current->stencil_write_mask = mask;
+}
+
+void APIENTRY scissor(GLint x, GLint y, GLsizei width, GLsizei height)
+{
+    if (!outside_primitive())
+        return;
+    if (width < 0 || height < 0) {
+        set_error(GL_INVALID_VALUE);
+        return;
+    }
+    ListCommand command{ListOp::scissor};
+    command.plane[0] = x;
+    command.plane[1] = y;
+    command.plane[2] = width;
+    command.plane[3] = height;
+    if (!record_list_command(std::move(command)))
+        current->scissor = {x, y, width, height, true, current->scissor.enabled};
 }
 
 void APIENTRY depth_mask(GLboolean write)
 {
-    if (!outside_primitive())
+    if (!outside_primitive() || record_list_command({ListOp::depth_mask, write}))
         return;
     const bool enabled = write != GL_FALSE;
     if (enabled != current->depth_write) {
@@ -3423,18 +3586,37 @@ void APIENTRY clear(GLbitfield mask)
         set_error(GL_INVALID_VALUE);
         return;
     }
+    if (record_list_command({ListOp::clear, mask}))
+        return;
     const bool color_clear = mask & GL_COLOR_BUFFER_BIT;
     const bool depth_clear = (mask & GL_DEPTH_BUFFER_BIT) &&
         current->has_depth() && current->depth_write;
-    if ((!color_clear && !depth_clear) || !prepare_surface())
+    const UINT8 stencil_mask = static_cast<UINT8>(current->stencil_write_mask);
+    const bool stencil_clear = (mask & GL_STENCIL_BUFFER_BIT) && current->has_stencil() && stencil_mask;
+    const UINT aspects = (depth_clear ? D3D11_CLEAR_DEPTH : 0) |
+                         (stencil_clear ? D3D11_CLEAR_STENCIL : 0);
+    if ((!color_clear && !aspects) || !prepare_surface())
         return;
-    if (depth_clear)
-        current->immediate->ClearDepthStencilView(current->depth_view, D3D11_CLEAR_DEPTH,
-                                                   static_cast<FLOAT>(current->depth_clear_value), 0);
-    if (color_clear) {
-        current->immediate->ClearRenderTargetView(current->color_view(), current->color);
-        current->has_pixels = true;
+    const D3D11_RECT full = {0, 0, static_cast<LONG>(current->width), static_cast<LONG>(current->height)};
+    const auto rect = current->scissor.enabled ? current->drawable_scissor() : full;
+    if (rect.left == rect.right || rect.top == rect.bottom)
+        return;
+    const bool clipped = rect.left || rect.top || rect.right != full.right || rect.bottom != full.bottom;
+    if (clipped || (stencil_clear && stencil_mask != 0xff)) {
+        const HRESULT hr = current->draw_clear(rect, color_clear, aspects, stencil_mask);
+        if (FAILED(hr)) {
+            SetLastError(static_cast<DWORD>(hr));
+            set_error(GL_INVALID_OPERATION);
+            return;
+        }
+    } else {
+        if (aspects)
+            current->immediate->ClearDepthStencilView(current->depth_view, aspects,
+                static_cast<FLOAT>(current->depth_clear_value), static_cast<UINT8>(current->stencil_clear_value));
+        if (color_clear)
+            current->immediate->ClearRenderTargetView(current->color_view(), current->color);
     }
+    current->has_pixels |= color_clear;
 }
 
 void APIENTRY flush()
@@ -3715,6 +3897,18 @@ void APIENTRY push_attrib(GLbitfield mask)
     // Save the groups this ICD implements, including when selected by GL_ALL_ATTRIB_BITS.
     auto &saved = current->attribs[current->attrib_depth++];
     saved.mask = mask;
+    if (mask & GL_SCISSOR_BIT)
+        saved.scissor = current->scissor;
+    if (mask & GL_DEPTH_BUFFER_BIT) {
+        saved.depth_write = current->depth_write;
+        saved.depth_test = current->depth_test;
+        saved.depth_clear_value = current->depth_clear_value;
+        saved.depth_func = current->depth_func;
+    }
+    if (mask & GL_STENCIL_BUFFER_BIT) {
+        saved.stencil_write_mask = current->stencil_write_mask;
+        saved.stencil_clear_value = current->stencil_clear_value;
+    }
     if (mask & GL_TEXTURE_BIT)
         std::copy_n(current->texgen, 2, saved.texgen);
     if (mask & GL_TRANSFORM_BIT) {
@@ -3762,6 +3956,19 @@ void APIENTRY pop_attrib()
         return;
     }
     const auto &saved = current->attribs[--current->attrib_depth];
+    if (saved.mask & GL_SCISSOR_BIT)
+        current->scissor = saved.scissor;
+    if (saved.mask & GL_DEPTH_BUFFER_BIT) {
+        current->depth_write = saved.depth_write;
+        current->depth_test = saved.depth_test;
+        current->depth_clear_value = saved.depth_clear_value;
+        current->depth_func = saved.depth_func;
+        current->invalidate_depth_state();
+    }
+    if (saved.mask & GL_STENCIL_BUFFER_BIT) {
+        current->stencil_write_mask = saved.stencil_write_mask;
+        current->stencil_clear_value = saved.stencil_clear_value;
+    }
     if (saved.mask & GL_TEXTURE_BIT)
         std::copy_n(saved.texgen, 2, current->texgen);
     if (saved.mask & GL_TRANSFORM_BIT) {
@@ -3847,6 +4054,16 @@ void replay_list(GLuint name)
         case ListOp::call: replay_list(command.first); break;
         case ListOp::enable: set_capability<true>(command.first); break;
         case ListOp::disable: set_capability<false>(command.first); break;
+        case ListOp::clear: clear(command.first); break;
+        case ListOp::clear_color: clear_color(v[0], v[1], v[2], v[3]); break;
+        case ListOp::clear_depth: clear_depth(command.plane[0]); break;
+        case ListOp::depth_mask: depth_mask(static_cast<GLboolean>(command.first)); break;
+        case ListOp::clear_stencil: clear_stencil(static_cast<GLint>(command.first)); break;
+        case ListOp::stencil_mask: stencil_mask(command.first); break;
+        case ListOp::scissor:
+            scissor(static_cast<GLint>(command.plane[0]), static_cast<GLint>(command.plane[1]),
+                    static_cast<GLsizei>(command.plane[2]), static_cast<GLsizei>(command.plane[3]));
+            break;
         case ListOp::blend_func: blend_func(command.first, command.second); break;
         case ListOp::tex_coord: tex_coord2f(v[0], v[1]); break;
         case ListOp::bind_texture: bind_texture(command.first, command.second); break;
@@ -4313,6 +4530,9 @@ const osvgpu_gl_dispatch &dispatch()
             reinterpret_cast<PROC>(vertex_vector<GLfloat, 4>);
         entries.slots[OSVGPU_GL_CLEAR] = reinterpret_cast<PROC>(clear);
         entries.slots[OSVGPU_GL_CLEAR_COLOR] = reinterpret_cast<PROC>(clear_color);
+        entries.slots[OSVGPU_GL_SCISSOR] = reinterpret_cast<PROC>(scissor);
+        entries.slots[OSVGPU_GL_CLEAR_STENCIL] = reinterpret_cast<PROC>(clear_stencil);
+        entries.slots[OSVGPU_GL_STENCIL_MASK] = reinterpret_cast<PROC>(stencil_mask);
         entries.slots[OSVGPU_GL_CLEAR_DEPTH] = reinterpret_cast<PROC>(clear_depth);
         entries.slots[OSVGPU_GL_DEPTH_MASK] = reinterpret_cast<PROC>(depth_mask);
         entries.slots[OSVGPU_GL_BLEND_FUNC] = reinterpret_cast<PROC>(blend_func);
@@ -4379,6 +4599,7 @@ PIXELFORMATDESCRIPTOR describe_pixel_format(int index)
     format.cBlueShift = 16;
     format.cAlphaShift = 24;
     format.cDepthBits = depth_format(index).bits;
+    format.cStencilBits = depth_format(index).stencil_bits;
     return format;
 }
 
@@ -4701,9 +4922,12 @@ ICD const osvgpu_gl_dispatch *APIENTRY DrvSetContext(HDC dc, osvgpu_gl_context_h
     current->dc = dc;
     current->bound = true;
     RECT client = {};
-    if (!current->viewport_set && GetClientRect(WindowFromDC(dc), &client) &&
-        client.right > 0 && client.bottom > 0)
-        viewport(0, 0, client.right, client.bottom);
+    if (GetClientRect(WindowFromDC(dc), &client) && client.right > 0 && client.bottom > 0) {
+        if (!current->viewport_set)
+            viewport(0, 0, client.right, client.bottom);
+        if (!current->scissor.initialized)
+            current->scissor = {0, 0, client.right, client.bottom, true, current->scissor.enabled};
+    }
     ReleaseSRWLockExclusive(&contexts_lock);
     return &dispatch();
 }
