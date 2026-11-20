@@ -879,10 +879,10 @@ static HRESULT osvgpu_dxgi_present_impl(DXGI_DDI_ARG_PRESENT *args, BOOL *runtim
 #endif
         return E_INVALIDARG;
     }
-    if (source->desc.format == OSVGPU_DXGI_FORMAT_RGBA16_FLOAT ||
-        source->desc.format == OSVGPU_DXGI_FORMAT_RGBA32_FLOAT ||
-        (destination && (destination->desc.format == OSVGPU_DXGI_FORMAT_RGBA16_FLOAT ||
-                         destination->desc.format == OSVGPU_DXGI_FORMAT_RGBA32_FLOAT)))
+    if (source->desc.format == OSVGPU_DXGI_FORMAT_RGBA32_FLOAT ||
+        osvgpu_color_is_offscreen_float(source->desc.format) ||
+        (destination && (destination->desc.format == OSVGPU_DXGI_FORMAT_RGBA32_FLOAT ||
+                         osvgpu_color_is_offscreen_float(destination->desc.format))))
         return DXGI_ERROR_UNSUPPORTED;
     status = osvgpu_submit_pending_render(device);
     if (SUCCEEDED(status))
@@ -934,7 +934,7 @@ static HRESULT APIENTRY osvgpu_dxgi_set_mode(DXGI_DDI_ARG_SETDISPLAYMODE *args)
         args->SubResourceIndex != 0)
         return E_INVALIDARG;
     if (resource->desc.format == OSVGPU_DXGI_FORMAT_RGBA32_FLOAT ||
-        resource->desc.format == OSVGPU_DXGI_FORMAT_RGBA16_FLOAT ||
+        osvgpu_color_is_offscreen_float(resource->desc.format) ||
         device->callbacks->pfnSetDisplayModeCb == NULL)
         return DXGI_ERROR_UNSUPPORTED;
     status = osvgpu_submit_pending_render(device);
@@ -1299,7 +1299,7 @@ static HRESULT APIENTRY osvgpu_dxgi_resolve(DXGI_DDI_ARG_RESOLVESHAREDRESOURCE *
         (resource = osvgpu_dxgi_resource(args->hResource, device)) == NULL)
         return E_INVALIDARG;
     if (resource->desc.format == OSVGPU_DXGI_FORMAT_RGBA32_FLOAT ||
-        resource->desc.format == OSVGPU_DXGI_FORMAT_RGBA16_FLOAT)
+        osvgpu_color_is_offscreen_float(resource->desc.format))
         return DXGI_ERROR_UNSUPPORTED;
     return osvgpu_submit_pending_render(device);
 }
@@ -1332,6 +1332,12 @@ static BOOL osvgpu_bc3_sample_capable(const osvgpu_umd_device *device)
 {
     return OSVGPU_INTERNAL_BC3_SAMPLE && device->adapter &&
         (device->adapter->adapter_info.features & OSVGPU_UMD_FEATURE_BC3_SAMPLE);
+}
+
+static BOOL osvgpu_rg32_float_capable(const osvgpu_umd_device *device)
+{
+    return device->adapter &&
+        (device->adapter->adapter_info.features & OSVGPU_UMD_FEATURE_RG32_FLOAT);
 }
 
 static BOOL osvgpu_bc3_mip_sample_capable(const osvgpu_umd_device *device)
@@ -2154,8 +2160,11 @@ static SIZE_T APIENTRY osvgpu_calc_private_resource_size(
     }
     if (args->Format == DXGI_FORMAT_R10G10B10A2_UNORM && args->MiscFlags)
         return (SIZE_T)-1;
-    /* FP16 is a typed, single-level offscreen Texture2D. */
-    if (args->Format == DXGI_FORMAT_R16G16B16A16_FLOAT &&
+    /* RG32F backing is private, typed, single-slice and single-level. */
+    if (args->Format == DXGI_FORMAT_R32G32_FLOAT &&
+        (!osvgpu_rg32_float_capable(device) || args->ArraySize != 1))
+        return (SIZE_T)-1;
+    if (osvgpu_color_is_offscreen_float(args->Format) &&
         (args->MipLevels != 1 || args->MiscFlags || args->pMipInfoList[0].TexelDepth != 1 ||
          (args->Usage == D3D10_DDI_USAGE_DEFAULT && args->MapFlags)))
         return (SIZE_T)-1;
@@ -2236,7 +2245,7 @@ static SIZE_T APIENTRY osvgpu_calc_private_resource_size(
          args->pInitialDataUP == NULL || args->pInitialDataUP[0].pSysMem == NULL))
         return (SIZE_T)-1;
     if (args->Usage == D3D10_DDI_USAGE_DEFAULT &&
-        ((!args->BindFlags && args->Format != DXGI_FORMAT_R16G16B16A16_FLOAT) ||
+        ((!args->BindFlags && !osvgpu_color_is_offscreen_float(args->Format)) ||
          (args->BindFlags &&
           !(args->BindFlags & (D3D10_DDI_BIND_RENDER_TARGET | D3D10_DDI_BIND_SHADER_RESOURCE))) ||
          (args->BindFlags & ~(D3D10_DDI_BIND_RENDER_TARGET | D3D10_DDI_BIND_SHADER_RESOURCE |
@@ -3260,7 +3269,8 @@ static void APIENTRY osvgpu_check_format_support(
         return;
     const osvgpu_umd_device *device = osvgpu_device_from_handle(device_handle);
     *support = 0;
-    if (device && osvgpu_color_target_format(format))
+    if (device && osvgpu_color_target_format(format) &&
+        (format != DXGI_FORMAT_R32G32_FLOAT || osvgpu_rg32_float_capable(device)))
         *support = D3D10_DDI_FORMAT_SUPPORT_SHADER_SAMPLE |
                    D3D10_DDI_FORMAT_SUPPORT_RENDERTARGET |
                    D3D10_DDI_FORMAT_SUPPORT_BLENDABLE;
@@ -3276,7 +3286,7 @@ static void APIENTRY osvgpu_check_multisample(
         return;
     const osvgpu_umd_device *device = osvgpu_device_from_handle(device_handle);
     *quality_levels = 0;
-    if (!device)
+    if (!device || (format == DXGI_FORMAT_R32G32_FLOAT && !osvgpu_rg32_float_capable(device)))
         return;
     if (sample_count == 1 &&
         (osvgpu_color_texel_bytes(osvgpu_rgba8_storage_format(format)) ||

@@ -17,6 +17,7 @@
 #define OSVGPU_DXGI_FORMAT_RGBA32_FLOAT 2u
 #define OSVGPU_RGBA32_FLOAT_TEXEL_BYTES 16u
 #define OSVGPU_DXGI_FORMAT_RGBA16_FLOAT 10u
+#define OSVGPU_DXGI_FORMAT_RG32_FLOAT 16u
 #define OSVGPU_DXGI_FORMAT_RGBA8_TYPELESS 27u
 #define OSVGPU_DXGI_FORMAT_RGBA8_SRGB 29u
 #define OSVGPU_DXGI_FORMAT_BGRX8_UNORM 88u
@@ -54,10 +55,16 @@ static inline int osvgpu_rgba8_is_srgb(uint32_t format)
     ((format) == OSVGPU_ESCAPE_FORMAT_B8G8R8A8_UNORM || \
      (format) == OSVGPU_ESCAPE_FORMAT_R8G8B8A8_UNORM)
 
+static inline int osvgpu_color_is_offscreen_float(uint32_t format)
+{
+    return format == OSVGPU_DXGI_FORMAT_RGBA16_FLOAT ||
+        format == OSVGPU_DXGI_FORMAT_RG32_FLOAT;
+}
+
 /* Native offscreen storage formats. The escape and present paths remain RGBA8. */
 static inline uint32_t osvgpu_color_texel_bytes(uint32_t format)
 {
-    if (format == OSVGPU_DXGI_FORMAT_RGBA16_FLOAT) return 8u;
+    if (osvgpu_color_is_offscreen_float(format)) return 8u;
     return (OSVGPU_ESCAPE_FORMAT_IS_RGBA8(format) ||
         format == OSVGPU_DXGI_FORMAT_RGB10A2_UNORM ||
         osvgpu_bgrx8_format(format)) ? 4u : 0u;
@@ -68,6 +75,7 @@ static inline uint32_t osvgpu_color_target_format(uint32_t format)
     /* NVIDIA clc597.h SET_COLOR_TARGET_FORMAT_V. */
     switch (format) {
     case OSVGPU_DXGI_FORMAT_RGB10A2_UNORM: return 0xd1u; /* A2B10G10R10 */
+    case OSVGPU_DXGI_FORMAT_RG32_FLOAT: return 0xcbu; /* RF32_GF32 */
     case OSVGPU_DXGI_FORMAT_RGBA16_FLOAT: return 0xcau; /* RF16_GF16_BF16_AF16 */
     case OSVGPU_ESCAPE_FORMAT_R8G8B8A8_UNORM: return 0xd5u;
     case OSVGPU_DXGI_FORMAT_RGBA8_SRGB: return 0xd6u;

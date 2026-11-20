@@ -137,15 +137,15 @@ static void rgb10a2_views(void)
     rejected(a);
 }
 
-static void fp16_views(void)
+static void float_views(uint32_t format, uint32_t components)
 {
     struct osvgpu_draw_allocation a = {
         .gpu_va = 0x100000, .bytes = 4096, .width = 19, .height = 11,
-        .pitch = 256, .format = OSVGPU_DXGI_FORMAT_RGBA16_FLOAT,
+        .pitch = 256, .format = format,
     };
     uint32_t h[8];
     assert(!osvgpu_texture_header(&a,h));
-    assert(h[0] == 0x58d7ff83u); /* R16_G16_B16_A16, FLOAT, identity swizzle */
+    assert(h[0] == components);
     assert(h[2] == 2u << 21 && h[3] == 8 && (h[4] & 0xffff) == 18);
     a.pitch = 128;
     rejected(a); /* Four-byte storage would accept this pitch. */
@@ -153,7 +153,7 @@ static void fp16_views(void)
     a.flags = OSVGPU_UMD_RESOURCE_TILED_MIPS | (1u << OSVGPU_UMD_RESOURCE_MIP_SHIFT);
     struct osvgpu_buffer_view view = {0,0,1};
     assert(!osvgpu_resource_view_header(&a,&view,h));
-    assert(h[0] == 0x58d7ff83u && h[2] == 3u << 21 && !h[3] && !h[7]);
+    assert(h[0] == components && h[2] == 3u << 21 && !h[3] && !h[7]);
     assert(!(h[4] & (1u << 22)));
     view.format = OSVGPU_DXGI_FORMAT_RGBA8_SRGB;
     assert(osvgpu_resource_view_header(&a,&view,h));
@@ -231,7 +231,8 @@ static void rgba8_4x_header(void)
 int main(void)
 {
  rgba8_4x_header();
- fp16_views();
+ float_views(OSVGPU_DXGI_FORMAT_RGBA16_FLOAT, 0x58d7ff83u);
+ float_views(OSVGPU_DXGI_FORMAT_RG32_FLOAT, 0x70d7ff84u);
  mip_views();
  srgb_views();
  rgb10a2_views();

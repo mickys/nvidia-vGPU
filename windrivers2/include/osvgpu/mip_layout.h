@@ -219,7 +219,7 @@ static inline int osvgpu_color_mip_layout_make(uint32_t format, uint32_t width,
         height > OSVGPU_UMD_MAX_TEXTURE_DIMENSION) return -1;
     while (extent) { ++max_levels; extent >>= 1; }
     if (!count || count > max_levels || count > OSVGPU_MAX_MIP_LEVELS ||
-        (format == OSVGPU_DXGI_FORMAT_RGBA16_FLOAT && count != 1)) return -1;
+        (osvgpu_color_is_offscreen_float(format) && count != 1)) return -1;
     result.count = count;
     for (uint32_t i = 0; i < count; ++i) {
         struct osvgpu_mip_level *level = &result.levels[i];

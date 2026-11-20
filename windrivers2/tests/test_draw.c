@@ -216,15 +216,14 @@ static void test_depth_state(void)
         rgba,color,OSVGPU_NV9097_CLEAR_DWORDS,&words)==OSVGPU_ERR_RANGE && !words);
 }
 
-static void test_fp16_target(void)
+static void test_float_target(uint32_t format, uint32_t target_format)
 {
-    const uint32_t format = OSVGPU_DXGI_FORMAT_RGBA16_FLOAT;
     const uint32_t rgba[] = {0xc0000000u,0x3f000000u,0x40800000u,0x3e800000u};
     uint32_t push[OSVGPU_NV9097_CLEAR_DWORDS];
     size_t words;
     assert(osvgpu_encode_c997_tiled_color_clear(0x100000,192,19,11,3072,format,
         rgba,push,OSVGPU_NV9097_CLEAR_DWORDS,&words) == OSVGPU_OK);
-    assert(push[58] == 24 && push[59] == 11 && push[61] == 0xcau);
+    assert(push[58] == 24 && push[59] == 11 && push[61] == target_format);
     unsigned found = 0;
     for (size_t i = 0; i + 4 < words; ++i) {
         if (push[i] == 0x20030206u && push[i+1] == 1 && push[i+2] == 768)
@@ -249,7 +248,7 @@ static void test_fp16_target(void)
         {0x400000,4096,OSVGPU_UMD_RESOURCE_BUFFER,512,1,512,0},
     };
     assert(!osvgpu_encode_c997_target_state(&d,a,4,push,OSVGPU_NV9097_CLEAR_DWORDS,&words));
-    assert(push[6] == 32 && push[7] == 16 && push[9] == 0xcau && push[13] == 1024);
+    assert(push[6] == 32 && push[7] == 16 && push[9] == target_format && push[13] == 1024);
     d.pitch = a[0].pitch = 128;
     assert(osvgpu_draw_validate(&d,a,4,NULL) == OSVGPU_DRAW_INVALID);
     d.pitch = a[0].pitch = 256;
@@ -637,7 +636,8 @@ int main(void)
     test_target_blend_equation();
     test_window_srgb_blend();
     test_color_attachments();
-    test_fp16_target();
+    test_float_target(OSVGPU_DXGI_FORMAT_RGBA16_FLOAT, 0xcau);
+    test_float_target(OSVGPU_DXGI_FORMAT_RG32_FLOAT, 0xcbu);
     test_packed_hdr_vertex_color();
     test_mrt_draw();
     test_textured_mrt_draw();

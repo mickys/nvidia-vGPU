@@ -373,3 +373,93 @@ static void test_mip_copies(void)
     }
     free(mip_copy_a);free(mip_copy_b);
 }
+
+static HRESULT APIENTRY rg32_allocate_test(HANDLE h, D3DDDICB_ALLOCATE *args)
+{
+    (void)h;
+    assert(args->NumAllocations == 1 && args->pAllocationInfo2);
+    D3DDDI_ALLOCATIONINFO2 *info = args->pAllocationInfo2;
+    const osvgpu_umd_resource_desc *desc = info->pPrivateDriverData;
+    assert(desc->format == DXGI_FORMAT_R32G32_FLOAT);
+    assert(desc->flags == (OSVGPU_UMD_RESOURCE_TILED_MIPS |
+        (1u << OSVGPU_UMD_RESOURCE_MIP_SHIFT)));
+    assert(desc->width == 1024 && desc->height == 1024 && desc->pitch == 8192);
+    assert(desc->allocation_bytes == 8388608 && !info->Flags.Primary);
+    info->hAllocation = 992;
+    return S_OK;
+}
+
+static void test_rg32_blur_prerequisite(void)
+{
+    osvgpu_umd_adapter adapter = {0};
+    D3DDDI_DEVICECALLBACKS callbacks = {.pfnAllocateCb = rg32_allocate_test};
+    osvgpu_umd_device device = {
+        .magic = OSVGPU_UMD_DEVICE_HANDLE_MAGIC, .adapter = &adapter,
+        .callbacks = &callbacks,
+    };
+    D3D10DDI_HDEVICE h = {&device};
+    D3D10DDI_MIPINFO mip = {.TexelWidth = 1024, .TexelHeight = 1024, .TexelDepth = 1};
+    D3D10DDIARG_CREATERESOURCE args = {
+        .ResourceDimension = D3D10DDIRESOURCE_TEXTURE2D, .Usage = D3D10_DDI_USAGE_DEFAULT,
+        .Format = DXGI_FORMAT_R32G32_FLOAT, .pMipInfoList = &mip,
+        .MipLevels = 1, .ArraySize = 1, .SampleDesc = {1, 0},
+        .BindFlags = D3D10_DDI_BIND_SHADER_RESOURCE | D3D10_DDI_BIND_RENDER_TARGET,
+    };
+    UINT support;
+    osvgpu_check_format_support(h, args.Format, &support);
+    assert(!support && osvgpu_calc_private_resource_size(h, &args) == (SIZE_T)-1);
+    adapter.adapter_info.features = OSVGPU_UMD_FEATURE_RG32_FLOAT;
+    osvgpu_check_format_support(h, args.Format, &support);
+    assert(support == (D3D10_DDI_FORMAT_SUPPORT_SHADER_SAMPLE |
+        D3D10_DDI_FORMAT_SUPPORT_RENDERTARGET | D3D10_DDI_FORMAT_SUPPORT_BLENDABLE));
+    args.ArraySize = 3;
+    assert(osvgpu_calc_private_resource_size(h, &args) == (SIZE_T)-1);
+    args.ArraySize = 1;
+    args.MipLevels = 2;
+    assert(osvgpu_calc_private_resource_size(h, &args) == (SIZE_T)-1);
+    args.MipLevels = 1;
+    args.MiscFlags = D3D10_DDI_RESOURCE_MISC_SHARED;
+    assert(osvgpu_calc_private_resource_size(h, &args) == (SIZE_T)-1);
+    args.MiscFlags = 0;
+    osvgpu_umd_resource resource;
+    D3D10DDI_HRESOURCE rh = {&resource};
+    osvgpu_create_resource(h, &args, rh, (D3D10DDI_HRTRESOURCE){0});
+    assert(resource.allocated && resource.allocation == 992);
+
+    D3D10DDIARG_CREATERENDERTARGETVIEW rtv = {
+        .hDrvResource = rh, .Format = args.Format,
+        .ResourceDimension = D3D10DDIRESOURCE_TEXTURE2D, .Tex2D.ArraySize = 1,
+    };
+    D3D10DDIARG_CREATESHADERRESOURCEVIEW srv = {
+        .hDrvResource = rh, .Format = args.Format, .ResourceDimension = D3D10DDIRESOURCE_TEXTURE2D,
+        .Tex2D = {.MipLevels = 1, .ArraySize = 1},
+    };
+    assert(osvgpu_calc_private_rtv_size(h, &rtv) == sizeof(osvgpu_umd_rtv));
+    assert(osvgpu_calc_srv(h, &srv) == sizeof(osvgpu_umd_srv));
+    srv.Format = DXGI_FORMAT_R32G32_UINT;
+    assert(osvgpu_calc_srv(h, &srv) == (SIZE_T)-1);
+    srv.Format = args.Format;
+    osvgpu_umd_srv view;
+    D3D10DDI_HSHADERRESOURCEVIEW view_h = {&view};
+    osvgpu_create_srv(h, &srv, view_h, (D3D10DDI_HRTSHADERRESOURCEVIEW){0});
+    osvgpu_set_resources(h, 5, 1, &view_h);
+
+    osvgpu_umd_shader ps = {0};
+    ps.program.srv_mask[0] = 1u << 5;
+    ps.array_mask[0] = 1u << 5;
+    device.shaders[0] = &ps;
+    struct osvgpu_draw_textures textures;
+    osvgpu_umd_resource *references[OSVGPU_DRAW_MAX_ALLOCATIONS];
+    osvgpu_umd_resource target = {.allocation = 993};
+    UINT count = 0;
+    BOOL active;
+    assert(osvgpu_draw_textures(&device, &textures, references, &count, &target, 0,
+        &active) == DXGI_ERROR_UNSUPPORTED && !count);
+    ps.array_mask[0] = 0;
+    assert(osvgpu_draw_textures(&device, &textures, references, &count, &target, 0,
+        &active) == S_OK && active && count == 1 && references[0] == &resource);
+    assert(textures.srv_mask[1][0] == (1u << 5) && textures.allocations[1][5] == 0);
+    osvgpu_destroy_srv(h, view_h);
+    VirtualFree(resource.pixels, 0, MEM_RELEASE);
+    puts("RG32F negotiated stock-size allocation, typed views and t5; array shader rejected");
+}
