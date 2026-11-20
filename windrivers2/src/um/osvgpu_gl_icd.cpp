@@ -514,7 +514,7 @@ bool recording_primitive()
         current->compile_drawing : current->drawing;
 }
 
-bool prepare_surface()
+DWORD prepare_surface_status()
 {
     const HWND window = WindowFromDC(current->dc);
     RECT client = {};
@@ -522,17 +522,20 @@ bool prepare_surface()
     if (!valid_client || client.right <= 0 || client.bottom <= 0) {
         if (valid_client && current->has_depth())
             current->release_buffers();
-        SetLastError(ERROR_INVALID_WINDOW_HANDLE);
-        set_error(GL_INVALID_OPERATION);
-        return false;
+        return ERROR_INVALID_WINDOW_HANDLE;
     }
     const UINT width = client.right, height = client.bottom;
     if (!current->tried_surface) {
         current->tried_surface = true;
         current->surface_error = current->initialize_swap_chain(window, width, height);
     }
-    const DWORD status = current->surface_error == ERROR_SUCCESS
+    return current->surface_error == ERROR_SUCCESS
         ? current->resize_buffers(width, height) : current->surface_error;
+}
+
+bool prepare_surface()
+{
+    const DWORD status = prepare_surface_status();
     if (status == ERROR_SUCCESS)
         return true;
     SetLastError(status);
@@ -1560,15 +1563,23 @@ void APIENTRY read_pixels(GLint x, GLint y, GLsizei w, GLsizei h,
         set_error(GL_INVALID_ENUM);
         return;
     }
-    const UINT width = current->width, height = current->height;
-    if (x < 0 || y < 0 || w < 0 || h < 0 || x > static_cast<GLint>(width) ||
-        y > static_cast<GLint>(height) || w > static_cast<GLint>(width) - x ||
-        h > static_cast<GLint>(height) - y) {
+    if (x < 0 || y < 0 || w < 0 || h < 0) {
         set_error(GL_INVALID_VALUE);
         return;
     }
     if (w == 0 || h == 0)
         return;
+    // A failed initialization leaves zero-sized backing storage, so check its
+    // status before using the backing dimensions to validate the rectangle.
+    if (!current->has_pixels && !prepare_surface())
+        return;
+    const UINT width = current->width, height = current->height;
+    if (x > static_cast<GLint>(width) ||
+        y > static_cast<GLint>(height) || w > static_cast<GLint>(width) - x ||
+        h > static_cast<GLint>(height) - y) {
+        set_error(GL_INVALID_VALUE);
+        return;
+    }
     if (!pixels || !current->has_pixels) {
         set_error(GL_INVALID_OPERATION);
         return;
@@ -1985,10 +1996,19 @@ ICD PROC APIENTRY DrvGetProcAddress(LPCSTR) { return nullptr; }
 ICD void APIENTRY DrvSetCallbackProcs(INT, PROC *) {}
 ICD BOOL APIENTRY DrvSwapBuffers(HDC dc)
 {
-    if (!current || current->dc != dc || current->drawing)
+    if (!current || current->dc != dc) {
+        SetLastError(ERROR_INVALID_HANDLE);
         return FALSE;
-    if (!current->has_pixels)
+    }
+    if (current->drawing) {
+        SetLastError(ERROR_INVALID_OPERATION);
         return FALSE;
+    }
+    if (!current->has_pixels) {
+        const DWORD status = prepare_surface_status();
+        SetLastError(status == ERROR_SUCCESS ? ERROR_INVALID_OPERATION : status);
+        return FALSE;
+    }
     const HRESULT hr = current->swap->Present(1, 0);
     if (hr != S_OK)
         SetLastError(static_cast<DWORD>(hr));
