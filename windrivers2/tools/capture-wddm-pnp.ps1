@@ -1,6 +1,7 @@
 # Run in an elevated Windows PowerShell session. This script only reads guest state.
-# Package verification checks the named staged package. Check the active extension
-# and loaded modules separately after binding.
+# Package verification checks the named staged package. -RequireRegisteredWgl
+# additionally checks the exact device's configured ICD against that package.
+# Extension selection and the loaded ICD module require separate evidence.
 [CmdletBinding(DefaultParameterSetName='Diagnostic')]
 param(
     [Parameter(Mandatory)]
@@ -26,11 +27,36 @@ param(
     [string]$Package,
 
     [Parameter(ParameterSetName='Package')]
-    [switch]$RequireBoundBase
+    [switch]$RequireBoundBase,
+
+    # Require the exact display instance to register this verified WGL ICD.
+    [Parameter(ParameterSetName='Package')]
+    [switch]$RequireRegisteredWgl
 )
 
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
+
+function Confirm-RegisteredWgl([string]$ExpectedIcd) {
+    $properties = @(Get-PnpDeviceProperty -InstanceId $InstanceId -KeyName DEVPKEY_Device_Driver)
+    if ($properties.Count -ne 1 -or $properties[0].Data -isnot [string] -or
+        $properties[0].Data -notmatch '^\{4d36e968-e325-11ce-bfc1-08002be10318\}\\[0-9]{4}\z') {
+        throw "Expected one display class driver key for $InstanceId"
+    }
+    $driverKey = $properties[0].Data
+    $registryPath = "HKLM:\SYSTEM\CurrentControlSet\Control\Class\$driverKey"
+    $registration = Get-Item -LiteralPath $registryPath
+    if ($registration.GetValueKind('OpenGLDriverName') -ne [Microsoft.Win32.RegistryValueKind]::String) {
+        throw "Expected OpenGLDriverName REG_SZ at $registryPath"
+    }
+    $icd = $registration.GetValue('OpenGLDriverName', $null,
+        [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+    if ($icd -isnot [string] -or ![string]::Equals($icd, $ExpectedIcd, [StringComparison]::OrdinalIgnoreCase)) {
+        throw "OpenGLDriverName does not match the verified $PublishedInf ICD at $ExpectedIcd"
+    }
+    "RegisteredWglDriverKey=$driverKey"
+    "RegisteredWglPath=$icd"
+}
 
 function Confirm-StorePackage {
     $infName = "osvgpu-$Package.inf"
@@ -66,6 +92,10 @@ function Confirm-StorePackage {
     if (!$payload.Count -or $inf -match '(?im)^\[SourceDisksFiles\.') {
         throw "Expected a single flat payload list in $mediaInf"
     }
+    $icdName = 'osvgpu-gl-icd.dll'
+    if ($RequireRegisteredWgl -and $icdName -notin $payload) {
+        throw "Missing expected ICD payload in $mediaInf"
+    }
     foreach ($name in (@($infName, $catName) + $payload)) {
         $expected = (Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path $VerifiedPackageDirectory $name)).Hash
         $actual = (Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path $storeDirectory $name)).Hash
@@ -73,6 +103,9 @@ function Confirm-StorePackage {
         if ($actual -ne $expected) { throw "Hash mismatch for $PublishedInf $name" }
     }
     "RepositoryInf=$storeInf"
+    if ($RequireRegisteredWgl) {
+        Confirm-RegisteredWgl (Join-Path $storeDirectory $icdName)
+    }
 }
 
 $boot = (Get-CimInstance Win32_OperatingSystem).LastBootUpTime
@@ -115,6 +148,9 @@ foreach ($key in 'ProblemCode', 'ProblemStatus', 'DevNodeStatus', 'DriverInfPath
 
 if ($PSCmdlet.ParameterSetName -eq 'Package') {
     try {
+        if ($RequireRegisteredWgl -and ($Package -ne 'wgl' -or $RequireBoundBase)) {
+            throw '-RequireRegisteredWgl requires -Package wgl without -RequireBoundBase'
+        }
         if ($RequireBoundBase -and ($Package -ne 'wddm' -or $boundInf -ne $PublishedInf)) {
             throw "Expected the device to bind the base $PublishedInf, found $boundInf"
         }
@@ -211,5 +247,6 @@ foreach ($channel in $channels) {
 }
 if (!$failed -and $PSCmdlet.ParameterSetName -eq 'Package') {
     "PackageVerified=$PublishedInf Package=$Package BoundBaseChecked=$RequireBoundBase"
+    if ($RequireRegisteredWgl) { "RegisteredWglVerified=$PublishedInf" }
 }
 exit ([int]$failed)
