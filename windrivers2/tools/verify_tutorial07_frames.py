@@ -51,19 +51,26 @@ def parse_observer(path):
     bursts = {}
     placement = None
     for line in path.read_text().splitlines():
-        if re.match(r"\s*Phase\b", line) and not re.match(r"Phase=\d+ ", line):
+        if not line.lstrip().lower().startswith("phase"):
+            continue
+        phase = re.fullmatch(r"Phase=([01]) (.+)", line)
+        if not phase:
             raise ValueError(f"{path}: malformed phase prefix")
-        if re.match(r"Phase=1\s+try\b", line) and not re.match(r"Phase=1 try=\d+ ", line):
-            raise ValueError(f"{path}: malformed phase-1 attempt prefix")
-        if re.match(r"Phase=1\s+(?:HWND|placement)\b", line):
+        if phase[1] == "0":
+            continue
+        payload = phase[2]
+        if payload.startswith(("backbuffer=", "foreground requested=", "observer ",
+                               "sampleReference=", "viewportCount=")):
+            continue
+        if payload.startswith("HWND"):
             match = PLACEMENT.fullmatch(line)
             if not match or placement is not None:
                 raise ValueError(f"{path}: malformed or duplicate phase-1 placement record")
             placement = tuple(map(int, match.groups()))
             continue
-        prefix = re.fullmatch(r"Phase=1 try=(\d+) (.*)", line)
+        prefix = re.fullmatch(r"try=(0|[1-9][0-9]*) (.+)", payload)
         if not prefix:
-            continue
+            raise ValueError(f"{path}: malformed phase-1 record")
         attempt, record = prefix.groups()
         burst = bursts.setdefault(int(attempt), {})
         if match := FOREGROUND.fullmatch(record):
@@ -76,10 +83,8 @@ def parse_observer(path):
             value = int(match[3], 16) if match[4] == "1" else None
         elif match := re.fullmatch(r"owned=(\d+)/(\d+) matched=\d+/\d+", record):
             key, value = "ownership_total", (int(match[1]), int(match[2]))
-        elif re.match(r"\s*(?:client|point)\b", record):
-            raise ValueError(f"{path}: malformed phase-1 sample in burst {attempt}")
         else:
-            continue
+            raise ValueError(f"{path}: malformed phase-1 sample in burst {attempt}")
         if isinstance(key, tuple) and key[1:] not in POINTS:
             raise ValueError(f"{path}: unexpected phase-1 point in burst {attempt}: {key[1:]}")
         if key in burst:
