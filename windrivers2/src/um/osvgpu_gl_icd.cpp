@@ -198,12 +198,12 @@ struct FogState {
     GLenum source = GL_FRAGMENT_DEPTH_EXT;
 };
 
-struct FogConstants {
+struct FragmentConstants {
     GLfloat color[4];
     GLfloat linear_scale, linear_offset, density, mode;
-    GLfloat explicit_coord, padding[3];
+    GLfloat explicit_coord, alpha_func, alpha_ref, padding;
 };
-static_assert(sizeof(FogConstants) % 16 == 0);
+static_assert(sizeof(FragmentConstants) % 16 == 0);
 
 bool owns_monitor(IDXGIAdapter1 *adapter, HMONITOR monitor)
 {
@@ -221,7 +221,7 @@ bool owns_monitor(IDXGIAdapter1 *adapter, HMONITOR monitor)
     return false;
 }
 
-enum class ListOp { begin, end, vertex, rectangle, raster_position, bitmap, translate, normal, color, material, shade, call, enable, disable, blend_func,
+enum class ListOp { begin, end, vertex, rectangle, raster_position, bitmap, translate, normal, color, material, shade, call, enable, disable, alpha_func, blend_func,
                     tex_coord, bind_texture, tex_env, texture_upload, array_draw, fog, hint,
                     fog_coord, push_attrib, pop_attrib, color_material, light_model, clip_plane, tex_gen_mode,
                     clear, clear_color, clear_depth, clear_stencil, depth_mask, stencil_mask, scissor, stencil_func, stencil_op, color_mask, draw_buffer, read_buffer, scale, push_matrix, pop_matrix };
@@ -374,7 +374,7 @@ struct TexGen {
 
 constexpr unsigned max_attrib_depth = 16;
 constexpr GLenum saved_enables[] = {GL_TEXTURE_2D, GL_DEPTH_TEST, GL_FRAMEBUFFER_SRGB,
-    GL_BLEND, GL_FOG, GL_LIGHTING, GL_NORMALIZE, GL_CULL_FACE, GL_COLOR_MATERIAL, GL_CLIP_PLANE0,
+    GL_BLEND, GL_ALPHA_TEST, GL_FOG, GL_LIGHTING, GL_NORMALIZE, GL_CULL_FACE, GL_COLOR_MATERIAL, GL_CLIP_PLANE0,
     GL_TEXTURE_GEN_S, GL_TEXTURE_GEN_T, GL_SCISSOR_TEST, GL_STENCIL_TEST};
 
 struct RasterPosition {
@@ -413,7 +413,14 @@ constexpr D3D11_STENCIL_OP stencil_operation(GLenum op)
     }
 }
 
+struct AlphaTest {
+    bool enabled = false;
+    GLenum func = GL_ALWAYS;
+    GLclampf ref = 0;
+};
+
 struct ServerAttrib {
+    AlphaTest alpha_test;
     ScissorState scissor;
     StencilState stencil;
     UINT8 color_write_mask;
@@ -571,6 +578,7 @@ struct Context {
     ID3D11RenderTargetView *view = nullptr, *srgb_view = nullptr;
     ID3D11BlendState *blend_state = nullptr;
     bool framebuffer_srgb = false, blend = false;
+    AlphaTest alpha_test;
     GLenum blend_src = GL_ONE, blend_dst = GL_ZERO;
     ID3D11DepthStencilView *depth_view = nullptr;
     ID3D11Texture2D *stencil_readback = nullptr;
@@ -587,8 +595,8 @@ struct Context {
     IDXGIFactory1 *factory = nullptr;
     IDXGISwapChain *swap = nullptr;
     ID3D11VertexShader *vs = nullptr;
-    ID3D11PixelShader *pixel_shaders[2][2][3] = {};
-    ID3D11Buffer *fog_buffer = nullptr;
+    ID3D11PixelShader *pixel_shaders[2][2][2][3] = {};
+    ID3D11Buffer *fragment_buffer = nullptr;
     FogState fog;
     bool fog_enabled = false;
     GLfloat fog_index = 0, fog_coord = 0;
@@ -648,6 +656,7 @@ struct Context {
         case GL_SCISSOR_TEST: return &scissor.enabled;
         case GL_FRAMEBUFFER_SRGB: return &framebuffer_srgb;
         case GL_BLEND: return &blend;
+        case GL_ALPHA_TEST: return &alpha_test.enabled;
         case GL_FOG: return &fog_enabled;
         case GL_LIGHTING: return &lighting;
         case GL_COLOR_MATERIAL: return &color_material;
@@ -754,11 +763,12 @@ struct Context {
                 for (auto *state : winding)
                     if (state) state->Release();
         if (layout) layout->Release();
-        for (auto &facing : pixel_shaders)
-            for (auto &variants : facing)
-                for (auto *shader : variants)
-                    if (shader) shader->Release();
-        if (fog_buffer) fog_buffer->Release();
+        for (auto &alpha : pixel_shaders)
+            for (auto &facing : alpha)
+                for (auto &variants : facing)
+                    for (auto *shader : variants)
+                        if (shader) shader->Release();
+        if (fragment_buffer) fragment_buffer->Release();
         if (sample_view) sample_view->Release();
         for (auto *sampler : samplers)
             if (sampler) sampler->Release();
@@ -957,7 +967,7 @@ struct Context {
         return acquire_buffers();
     }
 
-    bool initialize_draw(ID3D11PixelShader **shader = nullptr, unsigned texture_mode = 0, bool two_sided_draw = false, bool use_fog = true)
+    bool initialize_draw(ID3D11PixelShader **shader = nullptr, unsigned texture_mode = 0, bool two_sided_draw = false, bool use_fog = true, bool alpha_test_draw = false)
     {
         HMODULE compiler = LoadLibraryExW(L"d3dcompiler_47.dll", nullptr,
                                           LOAD_LIBRARY_SEARCH_SYSTEM32);
@@ -971,9 +981,21 @@ struct Context {
             "V vs(float4 p : POSITION, float4 c : COLOR, float2 uv : TEXCOORD0,"
             " float fogCoord : TEXCOORD1, float4 back : COLOR1) {"
             " V o; o.p = p; o.c = c; o.uv = uv; o.fogCoord = fogCoord; o.back = back; return o; }"
-            "cbuffer Fog : register(b0) { float4 fogColor; float scale, offset, density, mode;"
-            " float explicitCoord; };"
-            "float4 applyFog(float4 c, float fogCoord) {\n"
+            "cbuffer Fragment : register(b0) { float4 fogColor; float scale, offset, density, mode;"
+            " float explicitCoord, alphaFunc, alphaRef; };"
+            "float4 shade(float4 c, float fogCoord) {\n"
+            "#if ALPHA_TEST\n"
+            // The ICD exposes eight alpha bits. Compare in the drawable's
+            // fixed-point precision, before blending or depth/stencil writes.
+            " float a = round(saturate(c.a) * 255.0);"
+            " float ref = round(alphaRef * 255.0);"
+            // The comparison enums are contiguous from GL_NEVER through GL_ALWAYS.
+            " bool accepted = alphaFunc == 7 || (alphaFunc == 1 && a < ref) ||"
+            " (alphaFunc == 2 && a == ref) || (alphaFunc == 3 && a <= ref) ||"
+            " (alphaFunc == 4 && a > ref) || (alphaFunc == 5 && a != ref) ||"
+            " (alphaFunc == 6 && a >= ref);"
+            " clip(accepted ? 1.0 : -1.0);\n"
+            "#endif\n"
             "#if USE_FOG\n"
             // The depth source uses the magnitude of eye-space Z. Explicit coordinates retain their sign.
             " float z = explicitCoord ? fogCoord : abs(fogCoord);"
@@ -992,17 +1014,18 @@ struct Context {
             "#define PRIMARY i.c\n"
             "#endif\n"
             "float4 ps(V i FACING) : SV_Target {"
-            " return applyFog(PRIMARY, i.fogCoord); }"
+            " return shade(PRIMARY, i.fogCoord); }"
             "Texture2D image : register(t0); SamplerState pointOrLinear : register(s0);"
             "float4 sample_ps(V i FACING) : SV_Target {"
-            " return applyFog(PRIMARY * image.Sample(pointOrLinear, i.uv), i.fogCoord); }"
+            " return shade(PRIMARY * image.Sample(pointOrLinear, i.uv), i.fogCoord); }"
             "float4 decal_ps(V i FACING) : SV_Target {"
             " float4 c = PRIMARY; float4 texel = image.Sample(pointOrLinear, i.uv);"
-            " return applyFog(float4(lerp(c.rgb, texel.rgb, texel.a), c.a), i.fogCoord); }";
+            " return shade(float4(lerp(c.rgb, texel.rgb, texel.a), c.a), i.fogCoord); }";
         if (shader) {
             const char *entries[] = {"ps", "sample_ps", "decal_ps"};
             const D3D_SHADER_MACRO macros[] = {
                 {"USE_FOG", use_fog && fog_enabled ? "1" : "0"},
+                {"ALPHA_TEST", alpha_test_draw ? "1" : "0"},
                 {"TWO_SIDED", two_sided_draw ? "1" : "0"}, {nullptr, nullptr}
             };
             ID3DBlob *pixel = nullptr;
@@ -1048,7 +1071,7 @@ HRESULT Context::draw_clear(const D3D11_RECT &rect, bool color_clear, UINT aspec
     if (!prepare_draw_shaders())
         return E_FAIL;
     // Use the untextured, unfogged color shader for a scissored color clear.
-    auto *&shader = pixel_shaders[0][0][0];
+    auto *&shader = pixel_shaders[0][0][0][0];
     if (color_clear && !shader && !initialize_draw(&shader, 0, false, false))
         return E_FAIL;
 
@@ -1452,6 +1475,13 @@ void APIENTRY get_state(GLenum name, Scalar *values)
             else
                 store(i, current->fog.color[i]);
         }
+        break;
+    case GL_ALPHA_TEST_FUNC: store(0, current->alpha_test.func); break;
+    case GL_ALPHA_TEST_REF:
+        if constexpr (std::is_same_v<Scalar, GLint>)
+            store(0, std::round(static_cast<double>(current->alpha_test.ref) * INT_MAX));
+        else
+            store(0, current->alpha_test.ref);
         break;
     case GL_BLEND_SRC: store(0, current->blend_src); break;
     case GL_BLEND_DST: store(0, current->blend_dst); break;
@@ -3098,18 +3128,19 @@ bool submit_vertex_batch(DrawKind kind)
     auto *dc = current->immediate;
     const unsigned texture_mode = !srv ? 0 : current->texture_env == GL_DECAL ? 2 : 1;
     const bool two_sided = polygons && current->lighting && current->two_sided;
-    auto &shader = current->pixel_shaders[two_sided][current->fog_enabled][texture_mode];
-    if (!shader && !current->initialize_draw(&shader, texture_mode, two_sided)) {
+    const auto &alpha = current->alpha_test;
+    auto &shader = current->pixel_shaders[alpha.enabled][two_sided][current->fog_enabled][texture_mode];
+    if (!shader && !current->initialize_draw(&shader, texture_mode, two_sided, true, alpha.enabled)) {
         set_error(GL_INVALID_OPERATION);
         return false;
     }
-    if (current->fog_enabled) {
-        if (!current->fog_buffer) {
+    if (current->fog_enabled || alpha.enabled) {
+        if (!current->fragment_buffer) {
             D3D11_BUFFER_DESC desc = {};
-            desc.ByteWidth = sizeof(FogConstants);
+            desc.ByteWidth = sizeof(FragmentConstants);
             desc.Usage = D3D11_USAGE_DEFAULT;
             desc.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
-            const HRESULT result = current->device->CreateBuffer(&desc, nullptr, &current->fog_buffer);
+            const HRESULT result = current->device->CreateBuffer(&desc, nullptr, &current->fragment_buffer);
             if (FAILED(result)) {
                 SetLastError(static_cast<DWORD>(result));
                 set_error(GL_INVALID_OPERATION);
@@ -3119,10 +3150,11 @@ bool submit_vertex_batch(DrawKind kind)
         const auto &fog = current->fog;
         // Match Mesa's finite linear coefficients when the start and end coincide.
         const GLfloat scale = fog.start == fog.end ? 1.0f : -1.0f / (fog.end - fog.start);
-        FogConstants constants = {{}, scale, -fog.end * scale, fog.density, fog.mode,
-                                  fog.source == GL_FOG_COORDINATE_EXT ? 1.0f : 0.0f, {}};
+        FragmentConstants constants = {{}, scale, -fog.end * scale, fog.density, fog.mode,
+                                       fog.source == GL_FOG_COORDINATE_EXT ? 1.0f : 0.0f,
+                                       static_cast<GLfloat>(alpha.func - GL_NEVER), alpha.ref, 0};
         memcpy(constants.color, fog.color, sizeof(constants.color));
-        dc->UpdateSubresource(current->fog_buffer, 0, nullptr, &constants, 0, 0);
+        dc->UpdateSubresource(current->fragment_buffer, 0, nullptr, &constants, 0, 0);
     }
     D3D11_MAPPED_SUBRESOURCE mapped = {};
     const HRESULT hr = dc->Map(current->vertex_buffer, 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped);
@@ -3246,8 +3278,8 @@ bool submit_vertex_batch(DrawKind kind)
     dc->IASetVertexBuffers(0, 1, &current->vertex_buffer, &stride, &offset);
     dc->VSSetShader(current->vs, nullptr, 0);
     dc->PSSetShader(shader, nullptr, 0);
-    ID3D11Buffer *fog_buffer = current->fog_enabled ? current->fog_buffer : nullptr;
-    dc->PSSetConstantBuffers(0, 1, &fog_buffer);
+    ID3D11Buffer *fragment_buffer = (current->fog_enabled || alpha.enabled) ? current->fragment_buffer : nullptr;
+    dc->PSSetConstantBuffers(0, 1, &fragment_buffer);
     dc->PSSetShaderResources(0, 1, &srv);
     dc->PSSetSamplers(0, 1, &sampler);
     dc->RSSetState(raster);
@@ -3441,8 +3473,9 @@ void APIENTRY set_capability(GLenum capability)
         set_error(GL_INVALID_ENUM);
         return;
     }
-    if ((capability == GL_FRAMEBUFFER_SRGB || capability == GL_BLEND ||
-         capability == GL_STENCIL_TEST || capability == GL_TEXTURE_2D || capability == GL_FOG || capability == GL_COLOR_MATERIAL ||
+    if ((capability == GL_FRAMEBUFFER_SRGB || capability == GL_BLEND || capability == GL_ALPHA_TEST ||
+         capability == GL_STENCIL_TEST || capability == GL_TEXTURE_2D || capability == GL_FOG ||
+         capability == GL_COLOR_MATERIAL ||
          capability == GL_CLIP_PLANE0 || capability == GL_TEXTURE_GEN_S ||
          capability == GL_TEXTURE_GEN_T || capability == GL_SCISSOR_TEST) &&
         record_list_command({enabled ? ListOp::enable : ListOp::disable, capability}))
@@ -3456,6 +3489,20 @@ void APIENTRY set_capability(GLenum capability)
         current->invalidate_blend_state();
     if (capability == GL_COLOR_MATERIAL && enabled)
         update_color_material();
+}
+
+void APIENTRY alpha_func(GLenum func, GLclampf ref)
+{
+    if (!outside_primitive())
+        return;
+    if (func < GL_NEVER || func > GL_ALWAYS) {
+        set_error(GL_INVALID_ENUM);
+        return;
+    }
+    if (record_list_command({ListOp::alpha_func, func, 0, {ref}}))
+        return;
+    current->alpha_test.func = func;
+    current->alpha_test.ref = clamp_color(ref);
 }
 
 void APIENTRY blend_func(GLenum src, GLenum dst)
@@ -4139,6 +4186,7 @@ void APIENTRY push_attrib(GLbitfield mask)
     if (mask & GL_STENCIL_BUFFER_BIT)
         saved.stencil = current->stencil;
     if (mask & GL_COLOR_BUFFER_BIT) {
+        saved.alpha_test = current->alpha_test;
         saved.color_write_mask = current->color_write_mask;
         saved.draw_buffer = current->draw_buffer;
     }
@@ -4205,6 +4253,7 @@ void APIENTRY pop_attrib()
         current->invalidate_depth_state();
     }
     if (saved.mask & GL_COLOR_BUFFER_BIT) {
+        current->alpha_test = saved.alpha_test;
         current->color_write_mask = saved.color_write_mask;
         current->draw_buffer = saved.draw_buffer;
         current->invalidate_blend_state();
@@ -4316,6 +4365,7 @@ void replay_list(GLuint name)
             scissor(static_cast<GLint>(command.plane[0]), static_cast<GLint>(command.plane[1]),
                     static_cast<GLsizei>(command.plane[2]), static_cast<GLsizei>(command.plane[3]));
             break;
+        case ListOp::alpha_func: alpha_func(command.first, v[0]); break;
         case ListOp::blend_func: blend_func(command.first, command.second); break;
         case ListOp::tex_coord: tex_coord2f(v[0], v[1]); break;
         case ListOp::bind_texture: bind_texture(command.first, command.second); break;
@@ -4792,6 +4842,7 @@ const osvgpu_gl_dispatch &dispatch()
         entries.slots[OSVGPU_GL_STENCIL_MASK] = reinterpret_cast<PROC>(stencil_mask);
         entries.slots[OSVGPU_GL_CLEAR_DEPTH] = reinterpret_cast<PROC>(clear_depth);
         entries.slots[OSVGPU_GL_DEPTH_MASK] = reinterpret_cast<PROC>(depth_mask);
+        entries.slots[OSVGPU_GL_ALPHA_FUNC] = reinterpret_cast<PROC>(alpha_func);
         entries.slots[OSVGPU_GL_BLEND_FUNC] = reinterpret_cast<PROC>(blend_func);
         entries.slots[OSVGPU_GL_DEPTH_FUNC] = reinterpret_cast<PROC>(depth_func);
         entries.slots[OSVGPU_GL_ENABLE] = reinterpret_cast<PROC>(set_capability<true>);
