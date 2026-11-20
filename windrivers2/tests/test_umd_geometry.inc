@@ -5,7 +5,10 @@ struct geometry_fixture {
     osvgpu_umd_resource_desc desc[5];
     UINT allocated, resident, evicted, deallocated, rendered;
     BOOL reject_render, reject_residency, pending_residency, omit_fence, reject_wait;
-    UINT waited;
+    UINT waited, geometry_accepted;
+    BOOL paging_destroyed, context_destroyed;
+    const BYTE *images[3];
+    BOOL in_flight[3], destroy_requested[3];
     uint32_t baseline[OSVGPU_C997_DRAW_MAX_DWORDS];
     size_t baseline_words;
 };
@@ -15,13 +18,26 @@ static HRESULT APIENTRY geometry_allocate(HANDLE handle, D3DDDICB_ALLOCATE *allo
     struct geometry_fixture *f = handle;
     assert(!allocate->hResource && allocate->NumAllocations == 1 && f->allocated < 3);
     D3DDDI_ALLOCATIONINFO2 *info = allocate->pAllocationInfo2;
-    const osvgpu_umd_resource_desc *desc = info->pPrivateDriverData;
-    assert(info->PrivateDriverDataSize == sizeof(*desc) && desc->height == 1);
-    assert(desc->flags == OSVGPU_UMD_RESOURCE_BUFFER && desc->width == desc->pitch);
-    assert(desc->width > OSVGPU_SHADER_HEADER_BYTES && desc->allocation_bytes == 4096);
-    assert((UINT_PTR)info->pSystemMem == desc->user_address);
+    const struct osvgpu_qualify_program_upload *upload = info->pPrivateDriverData;
+    const UINT stages[] = {OSVGPU_SHADER_VERTEX, OSVGPU_SHADER_PIXEL, OSVGPU_SHADER_GEOMETRY};
+    assert(!info->pSystemMem && upload->magic == OSVGPU_QUALIFY_PROGRAM_MAGIC);
+    assert(upload->stage == stages[f->allocated] && upload->gprs && upload->gprs <= 255);
+    assert(upload->image_bytes > OSVGPU_SHADER_HEADER_BYTES &&
+        upload->image_bytes <= sizeof(upload->image) && !(upload->image_bytes % 16));
+    assert(info->PrivateDriverDataSize ==
+        offsetof(struct osvgpu_qualify_program_upload, image) + upload->image_bytes);
+    BYTE *copy = VirtualAlloc(NULL, sizeof(upload->image), MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    DWORD previous;
+    assert(copy && copy != upload->image);
+    memcpy(copy, upload->image, upload->image_bytes);
+    assert(VirtualProtect(copy, sizeof(upload->image), PAGE_READONLY, &previous));
+    f->images[f->allocated] = copy;
     const UINT index = 2 + f->allocated++;
-    f->desc[index] = *desc;
+    f->desc[index] = (osvgpu_umd_resource_desc){
+        .flags = OSVGPU_UMD_RESOURCE_BUFFER, .height = 1,
+        .width = upload->image_bytes, .pitch = upload->image_bytes,
+        .allocation_bytes = sizeof(upload->image),
+    };
     info->hAllocation = GEOMETRY_TARGET + index;
     return S_OK;
 }
@@ -29,6 +45,7 @@ static HRESULT APIENTRY geometry_allocate(HANDLE handle, D3DDDICB_ALLOCATE *allo
 static HRESULT APIENTRY geometry_resident(HANDLE handle, D3DDDI_MAKERESIDENT *resident)
 {
     struct geometry_fixture *f = handle;
+    assert(resident->hPagingQueue == 2);
     if (f->reject_residency) {
         assert(resident->NumAllocations == 1 && resident->AllocationList[0] == GEOMETRY_PROGRAM + 2);
         return E_OUTOFMEMORY;
@@ -49,7 +66,7 @@ static HRESULT APIENTRY geometry_wait(HANDLE handle,
 {
     struct geometry_fixture *f = handle;
     assert(wait->ObjectCount == 1 && wait->ObjectHandleArray[0] == 1 &&
-        wait->FenceValueArray[0] == 7 && f->rendered == 1);
+        wait->FenceValueArray[0] == 7 && f->rendered <= 1);
     ++f->waited;
     return f->reject_wait ? E_FAIL : S_OK;
 }
@@ -68,11 +85,43 @@ static HRESULT APIENTRY geometry_free(HANDLE handle, const D3DDDICB_DEALLOCATE *
     assert(!free_cb->hResource && free_cb->NumAllocations == 1 &&
         free_cb->HandleList[0] == GEOMETRY_PROGRAM + 2 - f->deallocated);
     assert(f->evicted == f->deallocated + 1);
-    MEMORY_BASIC_INFORMATION memory;
-    const void *image = (void *)(UINT_PTR)f->desc[4 - f->deallocated].user_address;
-    assert(VirtualQuery(image, &memory, sizeof(memory)) && memory.State == MEM_COMMIT);
+    const UINT index = 2 - f->deallocated;
+    assert(f->images[index] && !f->destroy_requested[index]);
+    f->destroy_requested[index] = TRUE;
     ++f->deallocated;
     return S_OK;
+}
+
+/* The mock holds allocation-list references until simulated completion.
+ * DeallocateCb records handle retirement while those references are live. */
+static HRESULT APIENTRY geometry_destroy_paging(HANDLE handle, const D3DDDI_DESTROYPAGINGQUEUE *destroy)
+{
+    struct geometry_fixture *f = handle;
+    assert(destroy->hPagingQueue == 2 && f->deallocated == 3);
+    f->paging_destroyed = TRUE;
+    return S_OK;
+}
+
+static HRESULT APIENTRY geometry_destroy_context(HANDLE handle, const D3DDDICB_DESTROYCONTEXT *destroy)
+{
+    struct geometry_fixture *f = handle;
+    assert(destroy->hContext == (HANDLE)1 && f->paging_destroyed);
+    f->context_destroyed = TRUE;
+    return S_OK;
+}
+
+static void geometry_complete(struct geometry_fixture *f)
+{
+    assert(f->context_destroyed && f->geometry_accepted == 1);
+    for (UINT i = 0; i < 3; ++i) {
+        MEMORY_BASIC_INFORMATION memory;
+        assert(f->in_flight[i] && f->destroy_requested[i]);
+        assert(VirtualQuery(f->images[i], &memory, sizeof(memory)) &&
+            memory.State == MEM_COMMIT && memory.Protect == PAGE_READONLY);
+        f->in_flight[i] = FALSE;
+        assert(VirtualFree((void *)f->images[i], 0, MEM_RELEASE));
+        f->images[i] = NULL;
+    }
 }
 
 static void geometry_dump(const char *path, const void *data, size_t bytes)
@@ -96,6 +145,8 @@ static HRESULT APIENTRY geometry_render(HANDLE handle, D3DDDICB_RENDER *render)
         D3DKMT_HANDLE allocation = device->allocation_list[i].hAllocation;
         assert(allocation >= GEOMETRY_TARGET && allocation < GEOMETRY_TARGET + 5);
         const UINT index = allocation - GEOMETRY_TARGET;
+        if (index >= 2)
+            assert(f->images[index - 2] && !f->destroy_requested[index - 2]);
         const osvgpu_umd_resource_desc *desc = &f->desc[index];
         views[i] = (struct osvgpu_draw_allocation){
             UINT64_C(0x130010000) + index * 4096, desc->allocation_bytes, desc->flags,
@@ -152,6 +203,10 @@ static HRESULT APIENTRY geometry_render(HANDLE handle, D3DDDICB_RENDER *render)
             geometry_dump("baseline.push", push, words * sizeof(*push));
         }
     }
+    if (gs && !f->reject_render) {
+        ++f->geometry_accepted;
+        for (UINT i = 0; i < 3; ++i) f->in_flight[i] = TRUE;
+    }
     ++f->rendered;
     return f->reject_render ? E_FAIL : S_OK;
 }
@@ -190,7 +245,13 @@ static D3D10DDI_HSHADER geometry_create(D3D10DDI_HDEVICE device, const char *pat
     assert(bytes != (SIZE_T)-1);
     const D3D10DDI_HSHADER handle = {calloc(1, bytes)};
     assert(handle.pDrvPrivate);
-    osvgpu_create_shader(device, code, handle, (D3D10DDI_HRTSHADER){0}, &io, stage);
+    const D3D10DDI_HRTSHADER runtime = {0};
+    if (stage == OSVGPU_SHADER_VERTEX)
+        osvgpu_create_vs(device, code, handle, runtime, &io);
+    else if (stage == OSVGPU_SHADER_PIXEL)
+        osvgpu_create_ps(device, code, handle, runtime, &io);
+    else
+        osvgpu_create_gs(device, code, handle, runtime, &io);
     const osvgpu_umd_shader *shader = handle.pDrvPrivate;
     if (!supported) {
         assert(!shader->magic && !shader->program_resource.allocated);
@@ -200,7 +261,9 @@ static D3D10DDI_HSHADER geometry_create(D3D10DDI_HDEVICE device, const char *pat
     const struct osvgpu_compiled_program *program = &shader->program;
     const osvgpu_umd_resource *resource = &shader->program_resource;
     assert(resource->allocated && resource->resident);
-    const BYTE *image = resource->pixels;
+    const struct geometry_fixture *f = shader->device->runtime_device.handle;
+    assert(shader->driver_owned_program && !resource->pixels && !resource->desc.user_address);
+    const BYTE *image = f->images[resource->allocation - GEOMETRY_PROGRAM];
     assert(!memcmp(image, program->sph, sizeof(program->sph)) &&
         !memcmp(image + sizeof(program->sph), program->code, program->code_bytes));
     assert(resource->desc.width == sizeof(program->sph) + program->code_bytes);
@@ -221,6 +284,7 @@ static void test_geometry_draw(const char *vs, const char *gs, const char *ps,
     D3DDDI_DEVICECALLBACKS callbacks = {
         .pfnAllocateCb = geometry_allocate, .pfnMakeResidentCb = geometry_resident,
         .pfnWaitForSynchronizationObjectFromCpuCb = geometry_wait,
+        .pfnDestroyPagingQueueCb = geometry_destroy_paging, .pfnDestroyContextCb = geometry_destroy_context,
         .pfnEvictCb = geometry_evict, .pfnDeallocateCb = geometry_free, .pfnRenderCb = geometry_render,
     };
     struct geometry_fixture f = {.desc = {
@@ -229,7 +293,7 @@ static void test_geometry_draw(const char *vs, const char *gs, const char *ps,
     }};
     osvgpu_umd_device device = {
         .magic = OSVGPU_UMD_DEVICE_HANDLE_MAGIC, .context_created = TRUE, .context = (HANDLE)1,
-        .callbacks = &callbacks, .runtime_device.handle = &f, .paging_queue_created = TRUE, .paging_sync_object = 1,
+        .callbacks = &callbacks, .runtime_device.handle = &f, .paging_queue_created = TRUE, .paging_queue = 2, .paging_sync_object = 1,
         .command_buffer = &command, .command_buffer_size = sizeof(command),
         .allocation_list = allocations, .allocation_list_size = ARRAYSIZE(allocations),
         .sample_mask = UINT_MAX, .topology = D3D10_DDI_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
@@ -244,9 +308,13 @@ static void test_geometry_draw(const char *vs, const char *gs, const char *ps,
         free(rejected.pDrvPrivate);
         device.last_error = S_OK;
     }
+    device.qualify_geometry_draw = TRUE;
     const D3D10DDI_HSHADER v = geometry_create(h, vs, OSVGPU_SHADER_VERTEX, TRUE);
     const D3D10DDI_HSHADER p = geometry_create(h, ps, OSVGPU_SHADER_PIXEL, TRUE);
+    f.pending_residency = TRUE;
     const D3D10DDI_HSHADER g = geometry_create(h, gs, OSVGPU_SHADER_GEOMETRY, TRUE);
+    assert(f.waited == 1 && !f.rendered);
+    f.pending_residency = FALSE;
     osvgpu_umd_resource target = {.device = &device, .allocated = TRUE, .resident = TRUE,
         .allocation = GEOMETRY_TARGET, .desc = f.desc[0]};
     osvgpu_umd_rtv view = {.resource = &target, .format = 28};
@@ -265,6 +333,7 @@ static void test_geometry_draw(const char *vs, const char *gs, const char *ps,
     osvgpu_bind_ps(h, p);
     assert(osvgpu_build_draw(&device, 3, 0) == S_OK && f.rendered == 1);
     osvgpu_bind_gs(h, g);
+    device.qualify_geometry_draw = FALSE;
     assert(osvgpu_build_draw(&device, 3, 0) == DXGI_ERROR_UNSUPPORTED && f.rendered == 1);
     device.qualify_geometry_draw = TRUE;
     device.topology = D3D10_DDI_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP;
@@ -285,6 +354,13 @@ static void test_geometry_draw(const char *vs, const char *gs, const char *ps,
     assert(osvgpu_build_draw(&device, 3, 0) == DXGI_ERROR_UNSUPPORTED);
     shader->program.sph[3] ^= 1u << 24;
     osvgpu_umd_shader *vertex_shader = v.pDrvPrivate;
+    osvgpu_umd_shader *pixel_shader = p.pDrvPrivate;
+    osvgpu_umd_shader *linked[] = {vertex_shader, shader, pixel_shader};
+    for (UINT i = 0; i < ARRAYSIZE(linked); ++i) {
+        linked[i]->driver_owned_program = FALSE;
+        assert(osvgpu_build_draw(&device, 3, 0) == DXGI_ERROR_UNSUPPORTED);
+        linked[i]->driver_owned_program = TRUE;
+    }
     vertex_shader->signatures.pOutputSignature[0].Mask = 7;
     assert(osvgpu_build_draw(&device, 3, 0) == DXGI_ERROR_UNSUPPORTED);
     vertex_shader->signatures.pOutputSignature[0].Mask = 15;
@@ -300,14 +376,14 @@ static void test_geometry_draw(const char *vs, const char *gs, const char *ps,
     f.reject_residency = FALSE;
     f.pending_residency = f.omit_fence = TRUE;
     assert(osvgpu_build_draw(&device, 3, 0) == E_FAIL && f.rendered == 1 &&
-        !f.waited && !shader->program_resource.resident);
+        f.waited == 1 && !shader->program_resource.resident);
     f.omit_fence = FALSE;
     f.reject_wait = TRUE;
     assert(osvgpu_build_draw(&device, 3, 0) == E_FAIL && f.rendered == 1 &&
-        f.waited == 1 && !shader->program_resource.resident);
+        f.waited == 2 && !shader->program_resource.resident);
     f.reject_wait = FALSE;
     osvgpu_draw(h, 3, 0);
-    assert(f.waited == 2 && shader->program_resource.resident);
+    assert(f.waited == 3 && shader->program_resource.resident);
     f.pending_residency = FALSE;
     assert(device.last_error == S_OK && f.rendered == 2 && !device.render_pending);
     f.reject_render = TRUE;
@@ -319,17 +395,16 @@ static void test_geometry_draw(const char *vs, const char *gs, const char *ps,
     osvgpu_bind_gs(h, g);
     osvgpu_destroy_shader(h, g);
     assert(!device.shaders[2] && f.evicted == 1 && f.deallocated == 1);
-    MEMORY_BASIC_INFORMATION memory;
-    assert(VirtualQuery((void *)(UINT_PTR)f.desc[4].user_address, &memory, sizeof(memory)) &&
-        memory.State == MEM_FREE);
+    assert(f.images[2] && f.in_flight[2] && f.destroy_requested[2]);
     free(g.pDrvPrivate);
     assert(osvgpu_build_draw(&device, 3, 0) == S_OK && f.rendered == 5);
-    osvgpu_destroy_shader(h, p);
-    osvgpu_destroy_shader(h, v);
+    osvgpu_destroy_device(h);
+    assert(!device.magic && !device.shader_list);
     free(p.pDrvPrivate);
     free(v.pDrvPrivate);
-    assert(f.allocated == 3 && f.resident == 3 && f.evicted == 3 && f.deallocated == 3);
-    assert(!device.shader_list);
-    osvgpu_destroy_shader_compiler(&device);
-    puts("Real VS/GS/PS upload, draw packet, rejected render, unbind and cleanup passed");
+    assert(f.allocated == 3 && f.resident == 2 && f.evicted == 3 && f.deallocated == 3 &&
+        f.geometry_accepted == 1);
+    geometry_complete(&f);
+    assert(!f.images[0] && !f.images[1] && !f.images[2]);
+    puts("Linked VS/GS/PS driver-copy allocation, paging wait, failed Render, unbind and retirement passed");
 }

@@ -11,6 +11,9 @@ struct osvgpu_umd_shader {
     HRESULT native_status;
     struct osvgpu_compiled_program program;
     osvgpu_umd_resource program_resource;
+#if OSVGPU_INTERNAL_GEOMETRY_DRAW
+    BOOL driver_owned_program;
+#endif
     osvgpu_umd_shader *next;
     D3D10DDIARG_STAGE_IO_SIGNATURES signatures;
     UINT code[];
@@ -77,14 +80,15 @@ done:
 
 /* All internal buffers pair hResource=NULL allocation with handle-list
  * deallocation. Published backing is retained on uncertain callback failures. */
-static HRESULT osvgpu_allocate_internal_buffer(osvgpu_umd_resource *resource)
+static HRESULT osvgpu_allocate_internal_buffer_data(osvgpu_umd_resource *resource,
+    void *private_data, UINT private_bytes)
 {
     osvgpu_umd_device *device=resource->device;
     D3DDDICB_ALLOCATE allocate;D3DDDI_ALLOCATIONINFO2 info;HRESULT status;
     memset(&allocate, 0, sizeof(allocate)); memset(&info, 0, sizeof(info));
     info.pSystemMem = resource->pixels;
-    info.pPrivateDriverData = &resource->desc;
-    info.PrivateDriverDataSize = sizeof(resource->desc);
+    info.pPrivateDriverData = private_data;
+    info.PrivateDriverDataSize = private_bytes;
     allocate.NumAllocations = 1; allocate.pAllocationInfo2 = &info;
     status = device->callbacks->pfnAllocateCb(device->runtime_device.handle, &allocate);
     if (FAILED(status)) {
@@ -109,6 +113,43 @@ static HRESULT osvgpu_allocate_internal_buffer(osvgpu_umd_resource *resource)
     return status;
 }
 
+static HRESULT osvgpu_allocate_internal_buffer(osvgpu_umd_resource *resource)
+{
+    return osvgpu_allocate_internal_buffer_data(resource, &resource->desc, sizeof(resource->desc));
+}
+
+#if OSVGPU_INTERNAL_GEOMETRY_DRAW
+/* Offline callback contract. The private blob is copied during AllocateCb.
+ * The receiving driver owns its copy and retires it by allocation handle. */
+#define OSVGPU_QUALIFY_PROGRAM_MAGIC 0x5047564fu
+struct osvgpu_qualify_program_upload {
+    UINT magic, stage, gprs, image_bytes;
+    BYTE image[4096];
+};
+
+static HRESULT osvgpu_upload_qualification_program(osvgpu_umd_shader *shader,
+    size_t allocation_bytes)
+{
+    struct osvgpu_qualify_program_upload upload = {0};
+    osvgpu_umd_resource *resource = &shader->program_resource;
+    size_t used_bytes;
+    if (allocation_bytes != sizeof(upload.image) ||
+        osvgpu_shader_image_pack(shader->program.sph, shader->program.code,
+            shader->program.code_bytes, upload.image, allocation_bytes, &used_bytes))
+        return DXGI_ERROR_UNSUPPORTED;
+
+    upload.magic = OSVGPU_QUALIFY_PROGRAM_MAGIC;
+    upload.stage = shader->stage;
+    upload.gprs = shader->program.gprs;
+    upload.image_bytes = (UINT)used_bytes;
+    resource->desc.width = resource->desc.pitch = upload.image_bytes;
+    HRESULT status = osvgpu_allocate_internal_buffer_data(resource, &upload,
+        offsetof(struct osvgpu_qualify_program_upload, image) + upload.image_bytes);
+    shader->driver_owned_program = SUCCEEDED(status);
+    return status;
+}
+#endif
+
 /* Native programs are device-private allocations, not fake runtime resources.
  * pfnAllocateCb(hResource=NULL) and handle-list deallocation are paired. */
 static HRESULT osvgpu_upload_shader(osvgpu_umd_shader *shader)
@@ -124,6 +165,16 @@ static HRESULT osvgpu_upload_shader(osvgpu_umd_shader *shader)
     resource->magic = OSVGPU_UMD_RESOURCE_HANDLE_MAGIC;
     resource->device = device;
     resource->usage = D3D10_DDI_USAGE_IMMUTABLE;
+    resource->desc.magic = OSVGPU_UMD_RESOURCE_MAGIC;
+    resource->desc.version = OSVGPU_UMD_RESOURCE_VERSION;
+    resource->desc.size = sizeof(resource->desc);
+    resource->desc.flags = OSVGPU_UMD_RESOURCE_BUFFER;
+    resource->desc.height = 1;
+    resource->desc.allocation_bytes = (UINT)allocation_bytes;
+#if OSVGPU_INTERNAL_GEOMETRY_DRAW
+    if (device->qualify_geometry_draw)
+        return osvgpu_upload_qualification_program(shader, allocation_bytes);
+#endif
     resource->pixels = VirtualAlloc(NULL, allocation_bytes,
         MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
     if (!resource->pixels) return E_OUTOFMEMORY;
@@ -132,13 +183,7 @@ static HRESULT osvgpu_upload_shader(osvgpu_umd_shader *shader)
         VirtualFree(resource->pixels, 0, MEM_RELEASE); resource->pixels = NULL;
         return E_INVALIDARG;
     }
-    resource->desc.magic = OSVGPU_UMD_RESOURCE_MAGIC;
-    resource->desc.version = OSVGPU_UMD_RESOURCE_VERSION;
-    resource->desc.size = sizeof(resource->desc);
-    resource->desc.flags = OSVGPU_UMD_RESOURCE_BUFFER;
-    resource->desc.width = (UINT)used_bytes; resource->desc.height = 1;
-    resource->desc.pitch = (UINT)used_bytes;
-    resource->desc.allocation_bytes = (UINT)allocation_bytes;
+    resource->desc.width = resource->desc.pitch = (UINT)used_bytes;
     resource->desc.user_address = (UINT64)(ULONG_PTR)resource->pixels;
     return osvgpu_allocate_internal_buffer(resource);
 

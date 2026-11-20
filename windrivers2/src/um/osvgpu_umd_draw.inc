@@ -153,7 +153,8 @@ static BOOL osvgpu_geometry_linkage(const osvgpu_umd_shader *vs,
 
     /* C797 SPHV4T1: VTG v4, GS, stream zero, one thread per primitive,
      * triangle strip of at most three vertices, position in and out. */
-    return SUCCEEDED(gs->native_status) && gs->program_resource.allocated &&
+    return vs->driver_owned_program && gs->driver_owned_program && ps->driver_owned_program &&
+        SUCCEEDED(gs->native_status) && gs->program_resource.allocated &&
         osvgpu_shader_resource_free(vs) && osvgpu_shader_resource_free(gs) &&
         osvgpu_shader_resource_free(ps) &&
         osvgpu_full_signature(v->pOutputSignature, v->NumOutputSignatureEntries, 1) &&
