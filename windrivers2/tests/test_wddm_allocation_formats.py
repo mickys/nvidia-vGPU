@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Run the real pre-MDL format checks and the proposed PROGRAM fixture."""
 
+import argparse
+import hashlib
 import os
 from pathlib import Path
 import shlex
@@ -11,7 +13,50 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[1]
 
 
+# G03 limited position-only triangle. The GS hashes are from the original
+# Round 30 manifest. VS/PS outputs were reproduced with the archived Round
+# 30 and 31 compilers from the same Round 31 hash-verified DXBC inputs.
+TRIANGLE = {
+    "vs": ("VERTEX", 80,
+           "82885b2a96db587787c2c13a98dcca81fc280f39470cdeba5f586657cb8a0660",
+           "ad3bbb1b285200d8804bb91d1fb7b51f66c63a8b0c4a04cae348da1e56bc2487"),
+    "gs": ("GEOMETRY", 304,
+           "c46eb1bbd6cea8dee04b32d05c567810c1510a2e6ea9021db11a3893591ea68c",
+           "323a75a96f61c7648f41acb02a5aa33c4454f221313b684f536f41503d5cd047"),
+    "ps": ("PIXEL", 112,
+           "fa27f4df306143bb53f826885d08ab18239f520ce48f6338288572a4c87b88e9",
+           "a7a84ea22f5c2a523bc4f249c32e8a02704895be9a97c00ca135ffc67815bbad"),
+}
+
+
+def triangle_source(directory):
+    if directory is None:
+        return ""
+
+    arrays = []
+    stages = []
+    for name, (stage, code_bytes, sph_hash, code_hash) in TRIANGLE.items():
+        for kind, size, expected_hash in (("sph", 128, sph_hash),
+                                          ("code", code_bytes, code_hash)):
+            path = directory / f"{name}.{kind}"
+            data = path.read_bytes()
+            if len(data) != size or hashlib.sha256(data).hexdigest() != expected_hash:
+                raise SystemExit(f"Triangle fixture length or SHA-256 mismatch: {path}")
+            print(f"{name}.{kind}: {size} bytes, SHA-256 {expected_hash}", flush=True)
+            values = ", ".join(str(byte) for byte in data)
+            arrays.append(f"static const unsigned char {name}_{kind}[] = {{{values}}};")
+        stages.append(f"    [OSVGPU_SHADER_{stage}] = "
+                      f"{{{name}_sph, {name}_code, sizeof({name}_code), 24}},")
+
+    return "\n".join(["#define VERIFIED_TRIANGLE 1", *arrays,
+                      "static const struct program_input triangle[] = {", *stages, "};"])
+
+
 def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--triangle", type=Path, help="directory with verified VS/GS/PS SPH and code")
+    args = parser.parse_args()
+    inputs = triangle_source(args.triangle)
     kmd = (ROOT / "src/kmd/wddm.c").read_text()
     create = kmd[kmd.index("static NTSTATUS APIENTRY osvgpu_wddm_create_allocation("):]
     validation = create[create.index("    if (allocation_info->pPrivateDriverData != NULL"):
@@ -148,17 +193,21 @@ static int public_geometry_gate(const struct draw_device *device)
 """ + geometry_gate + r"""
     return 0;
 }
-""" + (ROOT / "tests/test_wddm_program_storage.inc").read_text()
+"""
+    fixture += (ROOT / "tests/test_wddm_program_storage.inc").read_text()
     with tempfile.TemporaryDirectory() as tmp:
         source = Path(tmp) / "allocation_formats.c"
         exe = source.with_suffix("")
         source.write_text(fixture)
+        (source.parent / "triangle_inputs.h").write_text(inputs)
         cc = shlex.split(os.environ.get("CC", "cc"))
         subprocess.run(cc + ["-std=c11", "-Wall", "-Wextra", "-Werror",
                              "-I", str(ROOT / "include"), str(source),
                              str(ROOT / "src/shader.c"), "-o", str(exe)], check=True)
         subprocess.run([str(exe)], check=True)
     print("WDDM allocation formats and modeled PROGRAM storage passed")
+    if args.triangle is not None:
+        print("VS/GS/PS copies match verified SPH/code bytes and have zero page padding")
 
 
 if __name__ == "__main__":
