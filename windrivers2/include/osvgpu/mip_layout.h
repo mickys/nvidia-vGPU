@@ -364,7 +364,8 @@ static inline int osvgpu_color_array_layout_make(uint32_t format, uint32_t width
         /* Only the private six-face cube class uses FP16 array backing. */
         if (layers != 6 || width != height || width > 512)
             return -1;
-    } else if (format != OSVGPU_ESCAPE_FORMAT_R8G8B8A8_UNORM) {
+    } else if (format != OSVGPU_ESCAPE_FORMAT_R8G8B8A8_UNORM &&
+               format != OSVGPU_ESCAPE_FORMAT_B8G8R8A8_UNORM) {
         return -1;
     }
     if (layers < 2 || !mips || layers > OSVGPU_UMD_MAX_ARRAY_SUBRESOURCES / mips ||

@@ -184,6 +184,18 @@ static void test_allocation_formats(void)
     assert(classify(&resource, sizeof(resource)) == rejected);
     resource.version = OSVGPU_UMD_RESOURCE_TILED_ARRAY_VERSION;
     assert(classify(&resource, sizeof(resource)) == user_pages);
+    osvgpu_umd_resource_desc bgra = resource;
+    bgra.format = OSVGPU_ESCAPE_FORMAT_B8G8R8A8_UNORM;
+    assert(classify(&bgra, sizeof(bgra)) ==
+        (OSVGPU_INTERNAL_BGRA_SRGB_ARRAY ? user_pages : rejected));
+    bgra.pitch += 64;
+    assert(classify(&bgra, sizeof(bgra)) == rejected);
+    bgra.pitch -= 64;
+    bgra.allocation_bytes += PAGE_SIZE;
+    assert(classify(&bgra, sizeof(bgra)) == rejected);
+    bgra.allocation_bytes -= PAGE_SIZE;
+    bgra.shared_format = OSVGPU_DXGI_FORMAT_BGRA8_SRGB;
+    assert(classify(&bgra, sizeof(bgra)) == rejected);
     resource.allocation_bytes = 2 * PAGE_SIZE;
     assert(classify(&resource, sizeof(resource)) == rejected);
     resource.allocation_bytes = PAGE_SIZE;
@@ -352,6 +364,7 @@ static int public_geometry_gate(const struct draw_device *device)
             subprocess.run(cc + [f"-DOSVGPU_INTERNAL_RG32_ARRAY_STORAGE={opt}",
                              f"-DOSVGPU_INTERNAL_BC1_SRGB_SAMPLE={opt}",
                              f"-DOSVGPU_INTERNAL_BC1_SRGB_MIP_SAMPLE={opt}",
+                             f"-DOSVGPU_INTERNAL_BGRA_SRGB_ARRAY={opt}",
                              "-std=c11", "-Wall", "-Wextra", "-Werror",
                              "-I", str(ROOT / "include"), str(source),
                              str(ROOT / "src/shader.c"), "-o", str(exe)], check=True)

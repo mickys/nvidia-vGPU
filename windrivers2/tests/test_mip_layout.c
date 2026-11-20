@@ -142,10 +142,13 @@ static void tiled_array_descriptor(void)
         case 6: desc.flags &= ~OSVGPU_UMD_RESOURCE_LAYER_MASK; break;
         case 7: desc.allocation_bytes -= OSVGPU_PAGE_BYTES; break;
         case 8: desc.allocation_bytes += OSVGPU_PAGE_BYTES; break;
-        case 9: desc.format = OSVGPU_ESCAPE_FORMAT_B8G8R8A8_UNORM; break;
+        case 9: desc.format = OSVGPU_DXGI_FORMAT_BGRA8_SRGB; break;
         }
         assert(osvgpu_array_layout_from_resource(&desc, &layout));
     }
+    desc = valid;
+    desc.format = OSVGPU_ESCAPE_FORMAT_B8G8R8A8_UNORM;
+    assert(!osvgpu_array_layout_from_resource(&desc, &layout));
     desc = valid;
     desc.flags = 0;
     assert(!osvgpu_umd_resource_version_valid(&desc));

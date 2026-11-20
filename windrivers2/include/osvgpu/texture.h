@@ -343,6 +343,7 @@ static inline int osvgpu_array_texture_header(const struct osvgpu_draw_allocatio
     const uint64_t limit = UINT64_C(1) << 48;
 
     if (a->format == OSVGPU_DXGI_FORMAT_RGBA16_FLOAT ||
+        a->format == OSVGPU_ESCAPE_FORMAT_B8G8R8A8_UNORM ||
         !output || !a->gpu_va || (a->gpu_va & 511) || a->gpu_va >= limit ||
         a->bytes > limit - a->gpu_va ||
         a->flags != (OSVGPU_UMD_RESOURCE_TILED_MIPS | OSVGPU_UMD_RESOURCE_TILED_ARRAY |
