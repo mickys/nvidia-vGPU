@@ -342,8 +342,9 @@ static inline int osvgpu_array_texture_header(const struct osvgpu_draw_allocatio
     uint32_t bytes, words[8] = {0};
     const uint64_t limit = UINT64_C(1) << 48;
 
+    const int srgb = a->format == OSVGPU_ESCAPE_FORMAT_B8G8R8A8_UNORM;
     if (a->format == OSVGPU_DXGI_FORMAT_RGBA16_FLOAT ||
-        a->format == OSVGPU_ESCAPE_FORMAT_B8G8R8A8_UNORM ||
+        (srgb && !OSVGPU_BGRA_SRGB_ARRAY_SAMPLE_BUILD) ||
         !output || !a->gpu_va || (a->gpu_va & 511) || a->gpu_va >= limit ||
         a->bytes > limit - a->gpu_va ||
         a->flags != (OSVGPU_UMD_RESOURCE_TILED_MIPS | OSVGPU_UMD_RESOURCE_TILED_ARRAY |
@@ -368,7 +369,7 @@ static inline int osvgpu_array_texture_header(const struct osvgpu_draw_allocatio
     words[1] = (uint32_t)base;
     words[2] = (uint32_t)(base >> 32) | (3u << 21);
     words[3] = (layer_count == 1 && !last_mip ? 0 : mips - 1) << 28;
-    words[4] = (a->width - 1) | (5u << 23) | (7u << 29);
+    words[4] = (a->width - 1) | ((uint32_t)srgb << 22) | (5u << 23) | (7u << 29);
     words[5] = (a->height - 1) | ((layer_count - 1) << 16) | (1u << 31);
     words[7] = first_mip | (last_mip << 4);
     memcpy(output, words, sizeof(words));
@@ -582,13 +583,13 @@ static inline int osvgpu_bc3_srgb_material_bindings(const struct osvgpu_draw_tex
 }
 
 /* The bounded InstancingFX11 material and sky use just PS t0/s0. */
-static inline int osvgpu_bc1_mip_material_bindings(const struct osvgpu_draw_textures *t)
+static inline int osvgpu_single_pixel_texture_binding(const struct osvgpu_draw_textures *t)
 {
     return t->srv_mask[1][0] == 1 && !t->srv_mask[1][1] && !t->srv_mask[1][2] &&
         !t->srv_mask[1][3] && t->sampler_mask[1] == 1;
 }
 
-static inline int osvgpu_bc1_aniso_sampler(const struct osvgpu_texture_sampler *s)
+static inline int osvgpu_aniso_16_wrap_sampler(const struct osvgpu_texture_sampler *s)
 {
     return s->mip_filter == OSVGPU_SAMPLER_ANISO_LAST &&
         s->min_linear && s->mag_linear && s->address_u == 1 &&
@@ -603,7 +604,7 @@ static inline int osvgpu_textures_validate_targets(const struct osvgpu_draw_text
     if(!t || !allocations || !count || count>OSVGPU_DRAW_MAX_ALLOCATIONS)return -1;
     for(size_t i=0;i<target_count;i++)if(targets[i]>=count)return -1;
     for(unsigned stage=0;stage<2;stage++){
-        int array_sample = 0, bc1_aniso = 0;
+        int array_sample = 0, bc1_aniso = 0, bgra_array = 0;
         unsigned views = 0, pitch_rgba8_views = 0, mip_rgba8_views = 0;
         if(t->sampler_mask[stage]&~0xffffu)return -1;
         for(unsigned slot=0;slot<128;slot++){
@@ -619,18 +620,24 @@ static inline int osvgpu_textures_validate_targets(const struct osvgpu_draw_text
             uint32_t index=t->allocations[stage][slot];
             if(index>=count ||
                osvgpu_resource_view_header(&allocations[index],v,header))return -1;
+            if (v->format == OSVGPU_TEXTURE_ARRAY_VIEW &&
+                allocations[index].format == OSVGPU_ESCAPE_FORMAT_B8G8R8A8_UNORM) {
+                if (slot || !osvgpu_single_pixel_texture_binding(t))
+                    return -1;
+                bgra_array = 1;
+            }
             if ((allocations[index].flags & (OSVGPU_UMD_RESOURCE_TILED_BC3 |
                  OSVGPU_UMD_RESOURCE_LINEAR_BC1_SRGB)) &&
                 (stage != 1 || slot != 0 || !(t->sampler_mask[stage] & 1u)))
                 return -1;
             if (allocations[index].flags & OSVGPU_UMD_RESOURCE_TILED_BC1_SRGB) {
-                if (stage != 1 || slot != 0 || !osvgpu_bc1_mip_material_bindings(t))
+                if (stage != 1 || slot != 0 || !osvgpu_single_pixel_texture_binding(t))
                     return -1;
                 bc1_aniso = 1;
             }
             if (OSVGPU_BC1_PITCH_ANISO_BUILD && stage == 1 && slot == 0 &&
                 (allocations[index].flags & OSVGPU_UMD_RESOURCE_LINEAR_BC1_SRGB) &&
-                osvgpu_bc1_mip_material_bindings(t))
+                osvgpu_single_pixel_texture_binding(t))
                 bc1_aniso = 1;
             if (v->format == OSVGPU_DXGI_FORMAT_BC3_UNORM_SRGB &&
                 (stage != 1 || slot != 0 || !osvgpu_bc3_srgb_material_bindings(t)))
@@ -678,7 +685,7 @@ static inline int osvgpu_textures_validate_targets(const struct osvgpu_draw_text
                     shadow->height, shadow->flags)) return -1;
                 continue;
             }
-            if (bc1_aniso && osvgpu_bc1_aniso_sampler(s))
+            if ((bc1_aniso || bgra_array) && osvgpu_aniso_16_wrap_sampler(s))
                 continue;
             if ((s->mip_filter == OSVGPU_SAMPLER_MIP_LINEAR_ANISO_16 &&
                  (stage != 1 || views != 1 || pitch_rgba8_views != 1)) ||

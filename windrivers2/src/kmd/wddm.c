@@ -2992,6 +2992,8 @@ static NTSTATUS APIENTRY osvgpu_wddm_query_adapter_info(
             info->features |= OSVGPU_UMD_FEATURE_BC3_SAMPLE;
         if (OSVGPU_INTERNAL_RG32_ARRAY_STORAGE)
             info->features |= OSVGPU_UMD_FEATURE_RG32_ARRAY_STORAGE;
+        if (OSVGPU_BGRA_SRGB_ARRAY_SAMPLE_BUILD)
+            info->features |= OSVGPU_UMD_FEATURE_BGRA_SRGB_ARRAY_SAMPLE;
         if (OSVGPU_INTERNAL_BGRA_SRGB_ARRAY)
             info->features |= OSVGPU_UMD_FEATURE_BGRA_SRGB_ARRAY;
         if (OSVGPU_BC1_PITCH_ANISO_BUILD)
@@ -6665,7 +6667,10 @@ static NTSTATUS osvgpu_wddm_render_textured_private(HANDLE context_handle, INOUT
             return STATUS_INVALID_PARAMETER;
         if ((allocation->desc.flags & OSVGPU_UMD_RESOURCE_TILED_ARRAY) &&
             (allocation->desc.format == OSVGPU_DXGI_FORMAT_RGBA16_FLOAT ||
-             allocation->desc.format == OSVGPU_ESCAPE_FORMAT_B8G8R8A8_UNORM))
+             (allocation->desc.format == OSVGPU_ESCAPE_FORMAT_B8G8R8A8_UNORM &&
+              (!OSVGPU_BGRA_SRGB_ARRAY_SAMPLE_BUILD || i >= draw_allocations ||
+               args->pAllocationList[i].WriteOperation || !osvgpu_single_pixel_texture_binding(textures) ||
+               textures->allocations[1][0] != i || textures->views[1][0].format != OSVGPU_TEXTURE_ARRAY_VIEW))))
             return STATUS_NOT_SUPPORTED;
         if ((allocation->desc.flags & OSVGPU_UMD_RESOURCE_TILED_ARRAY) &&
             allocation->desc.format == OSVGPU_DXGI_FORMAT_RG32_FLOAT &&
@@ -6687,7 +6692,7 @@ static NTSTATUS osvgpu_wddm_render_textured_private(HANDLE context_handle, INOUT
         if (allocation->desc.flags & (OSVGPU_UMD_RESOURCE_LINEAR_BC1_SRGB |
                                       OSVGPU_UMD_RESOURCE_TILED_BC1_SRGB)) {
             if ((allocation->desc.flags & OSVGPU_UMD_RESOURCE_TILED_BC1_SRGB) &&
-                (args->pAllocationList[i].WriteOperation || !osvgpu_bc1_mip_material_bindings(textures) ||
+                (args->pAllocationList[i].WriteOperation || !osvgpu_single_pixel_texture_binding(textures) ||
                  textures->allocations[1][0] != i))
                 return STATUS_NOT_SUPPORTED;
             status = osvgpu_wddm_bc1_draw_allocation(allocation);

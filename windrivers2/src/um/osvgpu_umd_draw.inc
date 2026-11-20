@@ -29,7 +29,7 @@ static HRESULT osvgpu_draw_textures(osvgpu_umd_device *device,
         memcpy(textures->srv_mask[stage],p->srv_mask,sizeof(p->srv_mask));
         textures->sampler_mask[stage]=p->sampler_mask;
         if(p->sampler_mask&~0xffffu)return DXGI_ERROR_UNSUPPORTED;
-        BOOL array_sample = FALSE, bc1_aniso = FALSE, rg32_blur = FALSE;
+        BOOL array_sample = FALSE, bc1_aniso = FALSE, rg32_blur = FALSE, bgra_array = FALSE;
         UINT views = 0, pitch_rgba8_views = 0, mip_rgba8_views = 0;
         for(UINT slot=0;slot<128;slot++){
             if(!(p->srv_mask[slot/32]&(1u<<(slot%32))))continue;
@@ -41,14 +41,14 @@ static HRESULT osvgpu_draw_textures(osvgpu_umd_device *device,
             const BOOL tiled_bc1 = (r->desc.flags & OSVGPU_UMD_RESOURCE_TILED_BC1_SRGB) != 0;
             const BOOL bc1 = tiled_bc1 || (r->desc.flags & OSVGPU_UMD_RESOURCE_LINEAR_BC1_SRGB);
             if (bc1 && (stage != 1 || slot != 0 || !(p->sampler_mask & 1u) ||
-                (tiled_bc1 ? !osvgpu_bc1_mip_material_bindings(textures) :
+                (tiled_bc1 ? !osvgpu_single_pixel_texture_binding(textures) :
                     osvgpu_umd_mip_count(r->desc.flags) != 1) ||
                 !osvgpu_bc1_srgb_srv_supported(r, v->format, v->first_mip,
                     v->mip_count, v->first_layer, v->layer_count)))
                 return DXGI_ERROR_UNSUPPORTED;
             bc1_aniso |= tiled_bc1 || (bc1 && OSVGPU_BC1_PITCH_ANISO_BUILD &&
                 (device->adapter->adapter_info.features & OSVGPU_UMD_FEATURE_BC1_PITCH_ANISO) &&
-                osvgpu_bc1_mip_material_bindings(textures));
+                osvgpu_single_pixel_texture_binding(textures));
             const BOOL bc3 = (r->desc.flags &
                 (OSVGPU_UMD_RESOURCE_LINEAR_BC3 | OSVGPU_UMD_RESOURCE_TILED_BC3)) != 0;
             if (bc3 ? stage != 1 || slot != 0 || !(p->sampler_mask & 1u) ||
@@ -77,8 +77,13 @@ static HRESULT osvgpu_draw_textures(osvgpu_umd_device *device,
             } else if (array) {
                 struct osvgpu_mip_layout layout;
                 const BOOL rg32 = v->format == DXGI_FORMAT_R32G32_FLOAT;
+                const BOOL srgb = v->format == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB &&
+                    r->desc.format == OSVGPU_ESCAPE_FORMAT_B8G8R8A8_UNORM &&
+                    OSVGPU_BGRA_SRGB_ARRAY_SAMPLE_BUILD && osvgpu_bgra_srgb_array_capable(device) &&
+                    (device->adapter->adapter_info.features & OSVGPU_UMD_FEATURE_BGRA_SRGB_ARRAY_SAMPLE) &&
+                    !slot && osvgpu_single_pixel_texture_binding(textures);
                 if (stage != 1 || !p->sampler_mask || !osvgpu_array_sample_capable(device) ||
-                    (!rg32 && v->format != DXGI_FORMAT_R8G8B8A8_UNORM) ||
+                    (!rg32 && !srgb && v->format != DXGI_FORMAT_R8G8B8A8_UNORM) ||
                     (rg32 && (!(device->adapter->adapter_info.features &
                                OSVGPU_UMD_FEATURE_RG32_HORIZONTAL_BLUR) ||
                         !osvgpu_scene_shadow_resource(r->desc.format, r->desc.width,
@@ -112,6 +117,7 @@ static HRESULT osvgpu_draw_textures(osvgpu_umd_device *device,
                     rg32_blur = TRUE;
                 } else {
                     array_sample = TRUE;
+                    bgra_array |= srgb;
                 }
             }
             if(r->allocation == target->allocation) {
@@ -184,13 +190,21 @@ static HRESULT osvgpu_draw_textures(osvgpu_umd_device *device,
                 scene_sampler = TRUE;
                 continue;
             }
+            if (bgra_array && packet.mip_filter == OSVGPU_SAMPLER_MIP_LINEAR_ANISO_16) {
+                packet.mip_filter = OSVGPU_SAMPLER_ANISO_LAST;
+                if (!osvgpu_aniso_unrestricted_lod(&sampler->desc) ||
+                    !osvgpu_aniso_16_wrap_sampler(&packet))
+                    return DXGI_ERROR_UNSUPPORTED;
+                textures->samplers[stage][slot] = packet;
+                continue;
+            }
             if (array_sample && (!osvgpu_array_sampler_supported(&packet) ||
                 sampler->desc.MipLODBias != 0 || sampler->desc.MinLOD > 0 ||
                 sampler->desc.MaxLOD < 15.99609375f))
                 return DXGI_ERROR_UNSUPPORTED;
             if (bc1_aniso && packet.mip_filter == OSVGPU_SAMPLER_MIP_LINEAR_ANISO_16) {
                 packet.mip_filter = OSVGPU_SAMPLER_ANISO_LAST;
-                if (!osvgpu_aniso_unrestricted_lod(&sampler->desc) || !osvgpu_bc1_aniso_sampler(&packet))
+                if (!osvgpu_aniso_unrestricted_lod(&sampler->desc) || !osvgpu_aniso_16_wrap_sampler(&packet))
                     return DXGI_ERROR_UNSUPPORTED;
             } else if (packet.mip_filter == OSVGPU_SAMPLER_MIP_LINEAR_ANISO_16) {
                 if (stage != 1 || views != 1)
