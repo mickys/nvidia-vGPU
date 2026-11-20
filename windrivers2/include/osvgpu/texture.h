@@ -19,7 +19,8 @@ static inline uint32_t osvgpu_color_texture_word(uint32_t format)
     const uint32_t size = fp32 ? 1u : fp16 ? 3u : format == OSVGPU_DXGI_FORMAT_RGB10A2_UNORM ? 9u :
         (format == OSVGPU_DXGI_FORMAT_BC3_UNORM ||
          format == OSVGPU_DXGI_FORMAT_BC3_UNORM_SRGB) ? 0x26u : /* DXT45 */
-        format == OSVGPU_DXGI_FORMAT_BC1_UNORM_SRGB ? 0x24u : 8u; /* DXT1 */
+        (format == OSVGPU_DXGI_FORMAT_BC1_UNORM ||
+         format == OSVGPU_DXGI_FORMAT_BC1_UNORM_SRGB) ? 0x24u : 8u; /* DXT1 */
     const uint32_t type = (fp32 || fp16) ? 7u : 2u; /* NUM_FLOAT / NUM_UNORM */
     return size | (type << 7) | (type << 10) | (type << 13) | (type << 16) |
         ((bgra ? 4u : 2u) << 19) | (3u << 22) | ((bgra ? 2u : 4u) << 25) |
@@ -127,15 +128,17 @@ static inline int osvgpu_texture_header(const struct osvgpu_draw_allocation *a,
 static inline int osvgpu_bc_pitch_texture_header(const struct osvgpu_draw_allocation *a,
     uint32_t format, uint32_t first, uint32_t count, uint32_t output[8])
 {
-    const int bc1 = format == OSVGPU_DXGI_FORMAT_BC1_UNORM_SRGB;
-    const int srgb = bc1 || format == OSVGPU_DXGI_FORMAT_BC3_UNORM_SRGB;
+    const int bc1 = format == OSVGPU_DXGI_FORMAT_BC1_UNORM ||
+        format == OSVGPU_DXGI_FORMAT_BC1_UNORM_SRGB;
+    const int srgb = format == OSVGPU_DXGI_FORMAT_BC1_UNORM_SRGB ||
+        format == OSVGPU_DXGI_FORMAT_BC3_UNORM_SRGB;
     const uint32_t storage = bc1 ? OSVGPU_UMD_RESOURCE_LINEAR_BC1_SRGB :
         OSVGPU_UMD_RESOURCE_LINEAR_BC3;
     /* NIL constrains pre-Hopper addresses to 48 bits. Keep the existing
      * C997 pitch address range for the legacy BC3 caller. */
-    const uint64_t limit = UINT64_C(1) << (srgb ? 48 : 49);
+    const uint64_t limit = UINT64_C(1) << (bc1 || srgb ? 48 : 49);
     struct osvgpu_mip_layout layout;
-    if ((!srgb && format != OSVGPU_DXGI_FORMAT_BC3_UNORM) || first || count != 1 ||
+    if ((!bc1 && !srgb && format != OSVGPU_DXGI_FORMAT_BC3_UNORM) || first || count != 1 ||
         !a || !output || !a->gpu_va || (a->gpu_va & 31) || a->gpu_va >= limit ||
         a->bytes > limit - a->gpu_va || a->bytes > UINT32_MAX || a->format != format ||
         a->flags != (storage | (1u << OSVGPU_UMD_RESOURCE_MIP_SHIFT)) ||
@@ -562,7 +565,7 @@ static inline int osvgpu_resource_view_header(const struct osvgpu_draw_allocatio
             return osvgpu_bc_mip_texture_header(a,v->format,v->first,v->count,output);
         return osvgpu_bc1_srgb_texture_header(a,v->first,v->count,output);
     }
-    if (v->format == OSVGPU_DXGI_FORMAT_BC3_UNORM_SRGB)
+    if (v->format == OSVGPU_DXGI_FORMAT_BC1_UNORM || v->format == OSVGPU_DXGI_FORMAT_BC3_UNORM_SRGB)
         return osvgpu_bc_pitch_texture_header(a,v->format,v->first,v->count,output);
     if (v->format == OSVGPU_DXGI_FORMAT_BC3_UNORM) {
         if (a->flags & OSVGPU_UMD_RESOURCE_TILED_BC3)
@@ -606,6 +609,14 @@ static inline int osvgpu_aniso_16_wrap_sampler(const struct osvgpu_texture_sampl
         !s->min_lod && s->max_lod == 4095 && !s->lod_bias;
 }
 
+/* Stock SquidRoom uses the linear-wrap sampler at s1 for its normal map. */
+static inline int osvgpu_bc1_normal_sampler(const struct osvgpu_texture_sampler *s)
+{
+    return s->min_linear == 1 && s->mag_linear == 1 && s->mip_filter == 2 &&
+        s->address_u == 1 && s->address_v == 1 && s->address_w == 1 &&
+        !s->min_lod && s->max_lod == 4095 && !s->lod_bias;
+}
+
 static inline int osvgpu_textures_validate_targets(const struct osvgpu_draw_textures *t,
     const struct osvgpu_draw_allocation *allocations,size_t count,const uint32_t *targets,size_t target_count)
 {
@@ -635,8 +646,12 @@ static inline int osvgpu_textures_validate_targets(const struct osvgpu_draw_text
                     return -1;
                 bgra_array = 1;
             }
-            if ((allocations[index].flags & (OSVGPU_UMD_RESOURCE_TILED_BC3 |
-                 OSVGPU_UMD_RESOURCE_LINEAR_BC1_SRGB)) &&
+            if (v->format == OSVGPU_DXGI_FORMAT_BC1_UNORM) {
+                if (stage != 1 || slot != 1 || !(t->sampler_mask[stage] & 2u) ||
+                    !osvgpu_bc1_normal_sampler(&t->samplers[stage][1]))
+                    return -1;
+            } else if ((allocations[index].flags & (OSVGPU_UMD_RESOURCE_TILED_BC3 |
+                        OSVGPU_UMD_RESOURCE_LINEAR_BC1_SRGB)) &&
                 (stage != 1 || slot != 0 || !(t->sampler_mask[stage] & 1u)))
                 return -1;
             if (allocations[index].flags & OSVGPU_UMD_RESOURCE_TILED_BC1_SRGB) {

@@ -293,7 +293,8 @@ static BOOL osvgpu_bc1_srgb_srv_supported(const osvgpu_umd_resource *r,
     struct osvgpu_mip_layout layout;
     if (!osvgpu_bc1_srgb_sample_capable(r->device) ||
         r->bind_flags != D3D10_DDI_BIND_SHADER_RESOURCE ||
-        format != DXGI_FORMAT_BC1_UNORM_SRGB || r->desc.format != (UINT)format ||
+        (format != DXGI_FORMAT_BC1_UNORM_SRGB && format != DXGI_FORMAT_BC1_UNORM) ||
+        r->desc.format != (UINT)format ||
         first_layer || layer_count != 1 ||
         osvgpu_bc_layout_from_resource(&r->desc, &layout))
         return FALSE;

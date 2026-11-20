@@ -40,13 +40,22 @@ static HRESULT osvgpu_draw_textures(osvgpu_umd_device *device,
                 return DXGI_ERROR_UNSUPPORTED;
             const BOOL tiled_bc1 = (r->desc.flags & OSVGPU_UMD_RESOURCE_TILED_BC1_SRGB) != 0;
             const BOOL bc1 = tiled_bc1 || (r->desc.flags & OSVGPU_UMD_RESOURCE_LINEAR_BC1_SRGB);
-            if (bc1 && (stage != 1 || slot != 0 || !(p->sampler_mask & 1u) ||
+            const BOOL bc1_normal = v->format == DXGI_FORMAT_BC1_UNORM;
+            if (bc1_normal) {
+                const osvgpu_umd_sampler *normal_sampler = device->samplers[stage][1];
+                if (stage != 1 || slot != 1 || !(p->sampler_mask & 2u) ||
+                    !normal_sampler || normal_sampler->device != device ||
+                    !normal_sampler->packet_supported ||
+                    !osvgpu_bc1_normal_sampler(&normal_sampler->packet))
+                    return DXGI_ERROR_UNSUPPORTED;
+            }
+            if (bc1 && (stage != 1 || (!bc1_normal && (slot != 0 || !(p->sampler_mask & 1u))) ||
                 (tiled_bc1 ? !osvgpu_single_pixel_texture_binding(textures) :
                     osvgpu_umd_mip_count(r->desc.flags) != 1) ||
                 !osvgpu_bc1_srgb_srv_supported(r, v->format, v->first_mip,
                     v->mip_count, v->first_layer, v->layer_count)))
                 return DXGI_ERROR_UNSUPPORTED;
-            bc1_aniso |= tiled_bc1 || (bc1 && OSVGPU_BC1_PITCH_ANISO_BUILD &&
+            bc1_aniso |= tiled_bc1 || (bc1 && !bc1_normal && OSVGPU_BC1_PITCH_ANISO_BUILD &&
                 (device->adapter->adapter_info.features & OSVGPU_UMD_FEATURE_BC1_PITCH_ANISO) &&
                 osvgpu_single_pixel_texture_binding(textures));
             const BOOL bc3 = (r->desc.flags &

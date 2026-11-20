@@ -44,6 +44,7 @@ struct osvgpu_mip_layout {
 static inline uint32_t osvgpu_bc_block_bytes(uint32_t format)
 {
     switch (format) {
+    case OSVGPU_DXGI_FORMAT_BC1_UNORM:
     case OSVGPU_DXGI_FORMAT_BC1_UNORM_SRGB: return OSVGPU_BC1_BLOCK_BYTES;
     case OSVGPU_DXGI_FORMAT_BC3_UNORM:
     case OSVGPU_DXGI_FORMAT_BC3_UNORM_SRGB: return OSVGPU_BC3_BLOCK_BYTES;
@@ -67,7 +68,10 @@ static inline int osvgpu_bc_layout_make_storage(uint32_t format, uint32_t width,
     const int tiled = storage == OSVGPU_UMD_RESOURCE_TILED_BC3 ||
         storage == OSVGPU_UMD_RESOURCE_TILED_BC1_SRGB;
     const uint32_t block_bytes = osvgpu_bc_block_bytes(format);
-    const int valid_storage = format == OSVGPU_DXGI_FORMAT_BC1_UNORM_SRGB ?
+    /* The linear BC1 backing is identical for both typed interpretations. */
+    const int valid_storage = format == OSVGPU_DXGI_FORMAT_BC1_UNORM ?
+        storage == OSVGPU_UMD_RESOURCE_LINEAR_BC1_SRGB && count == 1 :
+        format == OSVGPU_DXGI_FORMAT_BC1_UNORM_SRGB ?
         (storage == OSVGPU_UMD_RESOURCE_LINEAR_BC1_SRGB ||
          (storage == OSVGPU_UMD_RESOURCE_TILED_BC1_SRGB && count >= 2)) :
         (storage == OSVGPU_UMD_RESOURCE_LINEAR_BC3 &&

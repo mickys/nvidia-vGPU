@@ -5580,7 +5580,8 @@ static NTSTATUS APIENTRY osvgpu_wddm_create_allocation(
             return osvgpu_wddm_mode_result(1, STATUS_INVALID_PARAMETER);
     } else if (osvgpu_bc_block_bytes(desc->format)) {
         struct osvgpu_mip_layout layout;
-        if (((desc->flags & OSVGPU_UMD_RESOURCE_TILED_BC1_SRGB) && !OSVGPU_BC1_MIP_SAMPLE_BUILD) ||
+        if ((desc->format == OSVGPU_DXGI_FORMAT_BC1_UNORM && !OSVGPU_INTERNAL_BC1_SRGB_SAMPLE) ||
+            ((desc->flags & OSVGPU_UMD_RESOURCE_TILED_BC1_SRGB) && !OSVGPU_BC1_MIP_SAMPLE_BUILD) ||
             osvgpu_bc_layout_from_resource(desc, &layout))
             return osvgpu_wddm_mode_result(1, STATUS_INVALID_PARAMETER);
     } else if (desc->flags & OSVGPU_UMD_RESOURCE_TILED_ARRAY) {
@@ -5918,6 +5919,7 @@ static NTSTATUS APIENTRY osvgpu_wddm_describe_allocation(
         case OSVGPU_DXGI_FORMAT_RGBA32_FLOAT:
             args->Format = D3DDDIFMT_A32B32G32R32F;
             break;
+        case OSVGPU_DXGI_FORMAT_BC1_UNORM:
         case OSVGPU_DXGI_FORMAT_BC1_UNORM_SRGB:
             args->Format = D3DDDIFMT_DXT1;
             break;
@@ -6707,6 +6709,10 @@ static NTSTATUS osvgpu_wddm_render_textured_private(HANDLE context_handle, INOUT
             if ((allocation->desc.flags & OSVGPU_UMD_RESOURCE_TILED_BC1_SRGB) &&
                 (args->pAllocationList[i].WriteOperation || !osvgpu_single_pixel_texture_binding(textures) ||
                  textures->allocations[1][0] != i))
+                return STATUS_NOT_SUPPORTED;
+            if (allocation->desc.format == OSVGPU_DXGI_FORMAT_BC1_UNORM &&
+                (args->pAllocationList[i].WriteOperation || i >= draw_allocations ||
+                 !(textures->srv_mask[1][0] & 2u) || textures->allocations[1][1] != i))
                 return STATUS_NOT_SUPPORTED;
             status = osvgpu_wddm_bc1_draw_allocation(allocation);
             if (!NT_SUCCESS(status))
