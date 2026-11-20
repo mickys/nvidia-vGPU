@@ -306,10 +306,19 @@ static SIZE_T osvgpu_calc_srv_impl(D3D10DDI_HDEVICE h,
             osvgpu_bc3_srv_supported(r, a->Format, a->Tex2D.MostDetailedMip,
                 a->Tex2D.MipLevels, a->Tex2D.FirstArraySlice, a->Tex2D.ArraySize) ?
             sizeof(osvgpu_umd_srv) : (SIZE_T)-1;
-    /* FP16 cube backing is transfer-only until the cube view path exists. */
     if ((r->desc.flags & OSVGPU_UMD_RESOURCE_TILED_ARRAY) &&
-        r->desc.format == OSVGPU_DXGI_FORMAT_RGBA16_FLOAT)
-        return (SIZE_T)-1;
+        r->desc.format == OSVGPU_DXGI_FORMAT_RGBA16_FLOAT) {
+        struct osvgpu_mip_layout layout;
+        return a->ResourceDimension == D3D10DDIRESOURCE_TEXTURECUBE &&
+            a->Format == DXGI_FORMAT_R16G16B16A16_FLOAT &&
+            r->bind_flags == D3D10_DDI_BIND_SHADER_RESOURCE &&
+            d->adapter &&
+            (d->adapter->adapter_info.features & OSVGPU_UMD_FEATURE_FP16_CUBE_STORAGE) &&
+            !osvgpu_array_layout_from_resource(&r->desc, &layout) &&
+            a->TexCube.MipLevels && a->TexCube.MostDetailedMip < layout.count &&
+            a->TexCube.MipLevels <= layout.count - a->TexCube.MostDetailedMip ?
+            sizeof(osvgpu_umd_srv) : (SIZE_T)-1;
+    }
     if (r->linear_mip_count || (r->desc.flags & OSVGPU_UMD_RESOURCE_TILED_ARRAY))
         return osvgpu_array_srv_status(r, a) != E_INVALIDARG ?
             sizeof(osvgpu_umd_srv) : (SIZE_T)-1;
@@ -376,6 +385,8 @@ static void APIENTRY osvgpu_create_srv(D3D10DDI_HDEVICE h,
     if(!d)return;
     osvgpu_umd_resource *r = a ? osvgpu_resource_from_handle(a->hDrvResource) : NULL;
     if (r && r->device == d && r->allocated &&
+        !((r->desc.flags & OSVGPU_UMD_RESOURCE_TILED_ARRAY) &&
+          r->desc.format == OSVGPU_DXGI_FORMAT_RGBA16_FLOAT) &&
         !(r->desc.flags & (OSVGPU_UMD_RESOURCE_LINEAR_BC3 | OSVGPU_UMD_RESOURCE_TILED_BC3 |
                            OSVGPU_UMD_RESOURCE_LINEAR_BC1_SRGB)) &&
         (r->linear_mip_count || (r->desc.flags & OSVGPU_UMD_RESOURCE_TILED_ARRAY))) {
@@ -396,8 +407,13 @@ static void APIENTRY osvgpu_create_srv(D3D10DDI_HDEVICE h,
     if(!v || osvgpu_calc_srv(h,a)==(SIZE_T)-1){osvgpu_shader_error(d);return;}
     memset(v,0,sizeof(*v));v->device=d;
     v->resource=osvgpu_resource_from_handle(a->hDrvResource);v->format=a->Format;
+    v->dimension = a->ResourceDimension;
     if(a->ResourceDimension==D3D10DDIRESOURCE_BUFFER){
         v->first_element=a->Buffer.FirstElement;v->element_count=a->Buffer.NumElements;
+    } else if (a->ResourceDimension == D3D10DDIRESOURCE_TEXTURECUBE) {
+        v->first_mip = a->TexCube.MostDetailedMip;
+        v->mip_count = a->TexCube.MipLevels;
+        v->layer_count = 6;
     } else {
         v->first_mip=a->Tex2D.MostDetailedMip;v->mip_count=a->Tex2D.MipLevels;
         v->first_layer=a->Tex2D.FirstArraySlice;v->layer_count=a->Tex2D.ArraySize;

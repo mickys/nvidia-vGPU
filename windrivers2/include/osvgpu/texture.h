@@ -331,6 +331,42 @@ static inline int osvgpu_array_texture_header(const struct osvgpu_draw_allocatio
     return 0;
 }
 
+/* Encode one complete FP16 cube. C997 uses the level-zero address and
+ * dimensions to resolve faces, even for a view of a narrowed mip range. */
+static inline int osvgpu_fp16_cube_texture_header(const struct osvgpu_draw_allocation *a,
+    uint32_t first_mip, uint32_t mip_count, uint32_t output[8])
+{
+    const uint64_t limit = UINT64_C(1) << 48;
+    struct osvgpu_mip_layout layout;
+    uint32_t bytes;
+
+    if (!a || !output || a->format != OSVGPU_DXGI_FORMAT_RGBA16_FLOAT ||
+        !a->gpu_va || (a->gpu_va & 511u) || a->gpu_va >= limit ||
+        a->bytes > limit - a->gpu_va)
+        return -1;
+
+    const uint32_t mips = osvgpu_umd_mip_count(a->flags);
+    if (a->flags != (OSVGPU_UMD_RESOURCE_TILED_MIPS | OSVGPU_UMD_RESOURCE_TILED_ARRAY |
+            (6u << OSVGPU_UMD_RESOURCE_LAYER_SHIFT) | (mips << OSVGPU_UMD_RESOURCE_MIP_SHIFT)) ||
+        osvgpu_color_array_layout_make(a->format, a->width, a->height, mips, 6, &layout, &bytes) ||
+        a->bytes != bytes || a->pitch != layout.levels[0].row_bytes ||
+        !mip_count || first_mip >= mips || mip_count > mips - first_mip)
+        return -1;
+
+    const uint32_t words[8] = {
+        osvgpu_color_texture_word(a->format),
+        (uint32_t)a->gpu_va,
+        (uint32_t)(a->gpu_va >> 32) | (3u << 21),
+        (7u << 16) | ((mips - 1) << 28),
+        (a->width - 1) | (3u << 23) | (7u << 29), /* CUBEMAP, sampler border. */
+        (a->height - 1) | (1u << 31), /* Depth is one cube. */
+        (2u << 23) | (1u << 25),
+        first_mip | ((first_mip + mip_count - 1) << 4),
+    };
+    memcpy(output, words, sizeof(words));
+    return 0;
+}
+
 static inline int osvgpu_array_sampler_supported(const struct osvgpu_texture_sampler *s)
 {
     /* The view bounds select the mip range. Limit arrays to unbiased

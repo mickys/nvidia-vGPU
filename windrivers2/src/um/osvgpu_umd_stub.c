@@ -243,6 +243,7 @@ struct osvgpu_umd_srv {
     UINT first_element, element_count;
     UINT first_mip, mip_count;
     UINT first_layer, layer_count;
+    D3D10DDIRESOURCE_TYPE dimension;
 };
 
 struct osvgpu_umd_sampler {
@@ -1488,6 +1489,12 @@ static BOOL osvgpu_translate_srv_10_1(const D3D10_1DDIARG_CREATESHADERRESOURCEVI
     switch (src->ResourceDimension) {
     case D3D10DDIRESOURCE_BUFFER: dst->Buffer = src->Buffer; return TRUE;
     case D3D10DDIRESOURCE_TEXTURE2D: dst->Tex2D = src->Tex2D; return TRUE;
+    case D3D10DDIRESOURCE_TEXTURECUBE:
+        if (src->TexCube.First2DArrayFace || src->TexCube.NumCubes != 1)
+            return FALSE;
+        dst->TexCube.MostDetailedMip = src->TexCube.MostDetailedMip;
+        dst->TexCube.MipLevels = src->TexCube.MipLevels;
+        return TRUE;
     default: return FALSE;
     }
 }
