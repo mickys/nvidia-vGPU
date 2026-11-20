@@ -241,40 +241,63 @@ def resume_locked(run):
     if not match or remote != PureWindowsPath(w11_guest.REMOTE_DIR + "-paint-" + match[1]):
         raise RuntimeError("Saved task and staging identities do not match")
     if (run / "cleanup.qga.json").exists():
+        try:
+            saved_stdout(run, "cleanup")
+        except (OSError, RuntimeError, ValueError) as error:
+            raise RuntimeError(f"Cleanup remains unconfirmed: {error}") from error
         raise RuntimeError("Cleanup was already attempted for this run")
     task_status = parse_task_status(saved_stdout(run, "task"))
     if not is_terminal(task_status, saved_stdout(run, "start").strip()):
         raise RuntimeError("Saved task status does not confirm termination")
     expected = metadata["expected_sha256"]
+    domain = metadata["domain"]
+    if (run / "cleanup-dispatched.json").exists():
+        return resume_cleanup(domain, run, remote, task, expected, task_status)
     if (run / "report.json").exists():
-        return resume_cleanup(metadata["domain"], run, remote, task, expected, task_status)
+        report = verified_report(run, remote, expected, task_status)
+        if not cleanup_allowed(report):
+            return retain_failed_diagnostic(report)
     arguments = task_arguments(remote, expected, metadata["display"], metadata["budget_ms"],
                                metadata["watchdog_ms"])
-    return retrieve(metadata["domain"], run, remote, task, expected, task_status, arguments,
-                    resuming=True)
+    return retrieve(domain, run, remote, task, expected, task_status, arguments, resuming=True)
+
+
+def verified_report(run, remote, expected, task_status):
+    inventory = parse_inventory(saved_stdout(run, "inventory"))
+    for name, sha256 in inventory.items():
+        if digest(run / name) != sha256:
+            raise RuntimeError(f"Local evidence SHA-256 mismatch for {name}")
+    report, retention_reason = qualification_report(run, remote, expected, task_status, inventory)
+    if retention_reason is not None:
+        raise RuntimeError(f"{retention_reason}. Guest evidence retained.")
+    if report != json.loads((run / "report.json").read_text(encoding="utf-8")):
+        raise RuntimeError("Recorded qualification does not match the verified evidence")
+    return report
+
+
+def cleanup_allowed(report):
+    return report["probe"]["probe_pid"] is None or report["qualification_exit_code"] == 0
+
+
+def retain_failed_diagnostic(report):
+    outcome = report["qualification_exit_code"]
+    print(f"Launched diagnostic failed (exit {outcome}). Guest evidence retained.", file=sys.stderr)
+    return outcome
 
 
 def resume_cleanup(domain, run, remote, task, expected, task_status):
-    # The report predates cleanup. Recheck the local evidence before relying on it.
     try:
-        inventory = parse_inventory(saved_stdout(run, "inventory"))
-        for name in FILES:
-            if name in inventory and digest(run / name) != inventory[name].lower():
-                raise RuntimeError(f"Local evidence SHA-256 mismatch for {name}")
-        report, retention_reason = qualification_report(run, remote, expected, task_status,
-                                                         inventory)
-        if retention_reason is not None:
-            raise RuntimeError(f"{retention_reason}. Guest evidence retained.")
-        if report != json.loads((run / "report.json").read_text(encoding="utf-8")):
-            raise RuntimeError("Recorded qualification does not match the verified evidence")
+        report = verified_report(run, remote, expected, task_status)
+        dispatch = json.loads((run / "cleanup-dispatched.json").read_text(encoding="utf-8"))
+        if dispatch != {"task": task, "remote": str(remote)} or not cleanup_allowed(report):
+            raise RuntimeError("Cleanup dispatch does not match an eligible run")
 
-        absent = {"task_present": False, "staging_present": False}
         phase = "cleanup-verify"
         try:
             observed = json.loads(saved_stdout(run, phase))
         except (FileNotFoundError, RuntimeError, ValueError):
             observed = None
-        if observed != absent:
+        if not cleanup_absent(observed):
             observed = json.loads(powershell(domain, run, phase, f"""
 $d = {quote(remote)}
 $t = {quote(task)}
@@ -282,7 +305,7 @@ $tasks = @(Get-ScheduledTask | Where-Object {{ $_.TaskPath -eq '\\' -and $_.Task
 @{{task_present=($tasks.Count -ne 0); staging_present=(Test-Path -LiteralPath $d)}} |
     ConvertTo-Json -Compress
 """))
-        if observed != absent:
+        if not cleanup_absent(observed):
             raise RuntimeError(f"Expected task and staging to be absent, observed {observed}")
     except (OSError, RuntimeError, ValueError, KeyError, subprocess.TimeoutExpired) as error:
         raise RuntimeError(f"Cleanup remains unconfirmed: {error}") from error
@@ -290,6 +313,11 @@ $tasks = @(Get-ScheduledTask | Where-Object {{ $_.TaskPath -eq '\\' -and $_.Task
     outcome = report["qualification_exit_code"]
     print(f"Cleanup verified for {run}, qualification exit code {outcome}", file=sys.stderr)
     return outcome
+
+
+def cleanup_absent(observed):
+    return (isinstance(observed, dict) and observed.keys() == {"task_present", "staging_present"}
+            and observed["task_present"] is False and observed["staging_present"] is False)
 
 
 def task_guard(arguments, status):
@@ -307,6 +335,17 @@ if ($task.State -ne 'Ready' -or
     throw 'Task no longer matches the collected terminal run'
 }}
 """
+
+
+def archive_inventory(run):
+    path = run / "inventory.qga.json"
+    if path.exists():
+        attempts = len(list(run.glob("inventory-failed-*.qga.json")))
+        archived = run / f"inventory-failed-{attempts + 1}.qga.json"
+        while archived.exists():
+            attempts += 1
+            archived = run / f"inventory-failed-{attempts + 1}.qga.json"
+        path.rename(archived)
 
 
 def retrieve(domain, run, remote, task, expected, task_status, arguments, resuming=False):
@@ -329,6 +368,7 @@ foreach ($name in {names}) {{
         except (FileNotFoundError, RuntimeError, ValueError):
             inventory = None
         if inventory is None:
+            archive_inventory(run)
             inventory = parse_inventory(powershell(domain, run, "inventory",
                                                   setup + (guard if resuming else "") + read_inventory))
         elif resuming:
@@ -346,19 +386,29 @@ foreach ($name in {names}) {{
     save_json(run / "report.json", report)
     if retention_reason is not None:
         raise RuntimeError(f"{retention_reason}. Guest evidence retained.")
+    if not cleanup_allowed(report):
+        return retain_failed_diagnostic(report)
 
     checks = [f"$files[{quote(name)}] -ne {quote(value)}"
               for name, value in inventory.items()]
     checks.append(f"$files.Count -ne {len(inventory)}")
     mismatch = " -or ".join(checks)
-    powershell(domain, run, "cleanup", setup + scan + f"""
+    script = setup + scan + f"""
 if ({mismatch}) {{ throw 'Inventory no longer matches the saved run' }}
 """ + guard + """
 Unregister-ScheduledTask -InputObject $task -Confirm:$false
 if (Get-ScheduledTask -TaskName $t -TaskPath '\\' -ErrorAction SilentlyContinue) { throw 'Task remains' }
 Remove-Item -LiteralPath $d -Recurse
 if (Test-Path -LiteralPath $d) { throw 'Staging directory remains' }
-""")
+"""
+    # An interruption after recording dispatch may happen before QGA accepts the
+    # request. Resume can only observe the result, so it must never replay cleanup.
+    save_json(run / "cleanup-dispatched.json", {"task": task, "remote": str(remote)})
+    try:
+        powershell(domain, run, "cleanup", script)
+    except (OSError, RuntimeError, subprocess.TimeoutExpired) as error:
+        resume = shlex.join([sys.executable, str(Path(__file__).resolve()), "--resume", str(run)])
+        raise RuntimeError(f"Cleanup remains unconfirmed: {error}\nInspect with {resume}") from error
     return report["qualification_exit_code"]
 
 
