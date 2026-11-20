@@ -596,6 +596,9 @@ struct Context {
     GLsizei viewport_width = 0, viewport_height = 0;
     Vertex vertices[max_vertices] = {};
     UINT vertex_count = 0;
+    Vertex loop_start = {};
+    GLdouble loop_start_distance = 0;
+    bool draw_failed = false;
     GLenum primitive = GL_TRIANGLES;
     GLenum matrix_mode = GL_MODELVIEW;
     MatrixStack modelview{}, projection{};
@@ -1947,6 +1950,7 @@ void begin_draw(GLenum mode)
         }
     }
     current->vertex_count = 0;
+    current->draw_failed = false;
 }
 
 void APIENTRY begin(GLenum mode)
@@ -2454,6 +2458,50 @@ void emit_vertex(GLfloat x, GLfloat y, GLfloat z, GLfloat w)
         shade_vertex(input, GL_BACK, vertex.back_color);
     else
         memcpy(vertex.back_color, vertex.color, sizeof(vertex.back_color));
+    if (current->primitive == GL_LINE_LOOP && !index) {
+        current->loop_start = vertex;
+        if (current->clip_plane_enabled)
+            current->loop_start_distance = current->clip_distances[0];
+    }
+}
+
+bool submit_vertex_batch();
+
+bool continue_primitive()
+{
+    if (!submit_vertex_batch())
+        return false;
+
+    // Carry already shaded and transformed vertices, including their clip
+    // distances. Only the carried vertices participate in the next batch.
+    const UINT count = current->vertex_count;
+    const auto retain = [](UINT target, UINT source) {
+        current->vertices[target] = current->vertices[source];
+        if (current->clip_plane_enabled)
+            current->clip_distances[target] = current->clip_distances[source];
+    };
+    switch (current->primitive) {
+    case GL_LINE_STRIP:
+    case GL_LINE_LOOP:
+        retain(0, count - 1);
+        current->vertex_count = 1;
+        break;
+    case GL_TRIANGLE_STRIP:
+    case GL_QUAD_STRIP:
+        retain(0, count - 2);
+        retain(1, count - 1);
+        current->vertex_count = 2;
+        break;
+    case GL_TRIANGLE_FAN:
+    case GL_POLYGON:
+        retain(1, count - 1);
+        current->vertex_count = 2;
+        break;
+    default:
+        current->vertex_count = 0;
+        break;
+    }
+    return true;
 }
 
 void APIENTRY vertex4f(GLfloat x, GLfloat y, GLfloat z, GLfloat w)
@@ -2464,8 +2512,18 @@ void APIENTRY vertex4f(GLfloat x, GLfloat y, GLfloat z, GLfloat w)
         set_error(GL_INVALID_OPERATION);
         return;
     }
-    if (current->vertex_count == primitive_vertex_limit(current->primitive)) {
-        set_error(GL_OUT_OF_MEMORY);
+    if (current->draw_failed)
+        return;
+
+    // Keep each batch within the existing upload bound, including expansion
+    // for flat lines, triangulation, and clipping. Split independent lines on
+    // pairs and triangle strips after an even number of triangles so the next
+    // batch starts at the original winding parity.
+    UINT limit = primitive_vertex_limit(current->primitive);
+    if (current->primitive == GL_LINES || current->primitive == GL_TRIANGLE_STRIP)
+        limit &= ~1u;
+    if (current->vertex_count == limit && !continue_primitive()) {
+        current->draw_failed = true;
         return;
     }
     emit_vertex(x, y, z, w);
@@ -2500,7 +2558,7 @@ void APIENTRY vertex4d(GLdouble x, GLdouble y, GLdouble z, GLdouble w)
 template<typename Scalar, unsigned Dimensions>
 void APIENTRY vertex_vector(const Scalar *values)
 {
-    if (!current->drawing) {
+    if (!recording_primitive()) {
         set_error(GL_INVALID_OPERATION);
         return;
     }
@@ -2546,16 +2604,16 @@ Vertex intersect_plane(const Vertex &a, const Vertex &b, GLdouble da, GLdouble d
     return result;
 }
 
-void end_draw()
+bool submit_vertex_batch()
 {
-    current->drawing = false;
     const UINT vertices = current->vertex_count;
-    const GLenum primitive = current->primitive;
+    const GLenum primitive = current->primitive == GL_LINE_LOOP ?
+        GL_LINE_STRIP : current->primitive;
     const bool flat = current->shade == GL_FLAT;
     const bool clipped = current->clip_plane_enabled;
     const bool polygons = primitive >= GL_TRIANGLES;
     if (polygons && current->cull && current->cull_face == GL_FRONT_AND_BACK)
-        return;
+        return true;
     UINT count;
     D3D11_PRIMITIVE_TOPOLOGY topology = D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST;
     switch (primitive) {
@@ -2568,27 +2626,26 @@ void end_draw()
         count = vertices / 2 * 2;
         break;
     case GL_LINE_STRIP:
-    case GL_LINE_LOOP: {
         topology = flat || clipped ? D3D11_PRIMITIVE_TOPOLOGY_LINELIST :
                                     D3D11_PRIMITIVE_TOPOLOGY_LINESTRIP;
-        const UINT closed = primitive == GL_LINE_LOOP;
-        count = vertices < 2 ? 0 : flat || clipped ? 2 * (vertices - 1 + closed) : vertices + closed;
+        count = vertices < 2 ? 0 : flat || clipped ? 2 * (vertices - 1) : vertices;
         break;
-    }
     case GL_TRIANGLES: count = vertices / 3 * 3; break;
     case GL_QUADS: count = vertices / 4 * 6; break;
     case GL_QUAD_STRIP: count = vertices >= 4 ? (vertices / 2 - 1) * 6 : 0; break;
     default: count = vertices >= 3 ? (vertices - 2) * 3 : 0; break;
     }
-    if (!count || !prepare_surface())
-        return;
+    if (!count)
+        return true;
+    if (!prepare_surface())
+        return false;
     const INT64 width = current->viewport_set ? current->viewport_width : current->width;
     const INT64 height = current->viewport_set ? current->viewport_height : current->height;
     const INT64 x = current->viewport_x;
     const INT64 y = static_cast<INT64>(current->height) - current->viewport_y - height;
     if (!width || !height || x + width <= 0 || y + height <= 0 ||
         x >= current->width || y >= current->height)
-        return;
+        return true;
     const D3D11_VIEWPORT draw_viewport = {
         static_cast<FLOAT>(x), static_cast<FLOAT>(y),
         static_cast<FLOAT>(width), static_cast<FLOAT>(height), 0, 1
@@ -2599,7 +2656,7 @@ void end_draw()
     }
     if (!current->vertex_buffer) {
         set_error(GL_INVALID_OPERATION);
-        return;
+        return false;
     }
 
     ID3D11ShaderResourceView *srv = nullptr;
@@ -2608,7 +2665,7 @@ void end_draw()
     if (FAILED(texture_hr)) {
         SetLastError(static_cast<DWORD>(texture_hr));
         set_error(texture_hr == E_OUTOFMEMORY ? GL_OUT_OF_MEMORY : GL_INVALID_OPERATION);
-        return;
+        return false;
     }
 
     ID3D11RasterizerState *raster = nullptr;
@@ -2616,7 +2673,7 @@ void end_draw()
     if (FAILED(raster_hr)) {
         SetLastError(static_cast<DWORD>(raster_hr));
         set_error(GL_INVALID_OPERATION);
-        return;
+        return false;
     }
 
     auto *dc = current->immediate;
@@ -2625,7 +2682,7 @@ void end_draw()
     auto &shader = current->pixel_shaders[two_sided][current->fog_enabled][texture_mode];
     if (!shader && !current->initialize_draw(&shader, texture_mode, two_sided)) {
         set_error(GL_INVALID_OPERATION);
-        return;
+        return false;
     }
     if (current->fog_enabled) {
         if (!current->fog_buffer) {
@@ -2637,7 +2694,7 @@ void end_draw()
             if (FAILED(result)) {
                 SetLastError(static_cast<DWORD>(result));
                 set_error(GL_INVALID_OPERATION);
-                return;
+                return false;
             }
         }
         const auto &fog = current->fog;
@@ -2653,7 +2710,7 @@ void end_draw()
     if (FAILED(hr)) {
         SetLastError(static_cast<DWORD>(hr));
         set_error(GL_INVALID_OPERATION);
-        return;
+        return false;
     }
     // Keep the shared buffer alive for queued GPU reads. Map orders reuse.
     const auto *source = current->vertices;
@@ -2717,13 +2774,10 @@ void end_draw()
     if ((flat || clipped) && topology == D3D11_PRIMITIVE_TOPOLOGY_LINELIST) {
         const UINT step = primitive == GL_LINES ? 2 : 1;
         for (UINT i = 0; i < count / 2; ++i) {
-            const UINT first = i * step, last = (first + 1) % vertices;
+            const UINT first = i * step, last = first + 1;
             emit(first, last);
             emit(last, last);
         }
-    } else if (primitive == GL_LINE_LOOP) {
-        memcpy(target, source, vertices * sizeof(Vertex));
-        target[vertices] = source[0];
     } else if ((flat || clipped) && primitive == GL_TRIANGLES) {
         for (UINT i = 0; i < count; ++i)
             emit(i, i / 3 * 3 + 2);
@@ -2765,7 +2819,7 @@ void end_draw()
         count = static_cast<UINT>(target - first_vertex);
     dc->Unmap(current->vertex_buffer, 0);
     if (!count)
-        return;
+        return true;
 
     const UINT stride = sizeof(Vertex), offset = 0;
     dc->IASetInputLayout(current->layout);
@@ -2784,7 +2838,7 @@ void end_draw()
         if (FAILED(hr)) {
             SetLastError(static_cast<DWORD>(hr));
             set_error(GL_INVALID_OPERATION);
-            return;
+            return false;
         }
     }
     dc->OMSetBlendState(current->blend ? current->blend_state : nullptr, nullptr, UINT_MAX);
@@ -2794,7 +2848,7 @@ void end_draw()
         if (FAILED(hr)) {
             SetLastError(static_cast<DWORD>(hr));
             set_error(GL_INVALID_OPERATION);
-            return;
+            return false;
         }
         dc->OMSetDepthStencilState(current->depth_state, 0);
         dc->OMSetRenderTargets(1, &view, current->depth_view);
@@ -2805,6 +2859,22 @@ void end_draw()
     }
     dc->Draw(count, 0);
     current->has_pixels = true;
+    return true;
+}
+
+void end_draw()
+{
+    current->drawing = false;
+    if (current->draw_failed)
+        return;
+    if (current->primitive == GL_LINE_LOOP && current->vertex_count >= 2) {
+        // The loop limit reserves space for the closing vertex.
+        const UINT last = current->vertex_count++;
+        current->vertices[last] = current->loop_start;
+        if (current->clip_plane_enabled)
+            current->clip_distances[last] = current->loop_start_distance;
+    }
+    submit_vertex_batch();
 }
 
 void APIENTRY end()
