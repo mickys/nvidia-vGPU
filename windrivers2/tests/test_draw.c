@@ -1000,6 +1000,50 @@ int main(void)
         0xa00000,&prepared_pools,draw,768,&words,&reason)==-1 && words==0);
     assert(!memcmp(&old_pools,&prepared_pools,sizeof(old_pools)) && !memcmp(saved_draw,draw,sizeof(draw)));
 
+    struct osvgpu_wddm_textured_draw bc3_packet = packet;
+    struct osvgpu_draw_allocation bc3_alloc[6];
+    memcpy(bc3_alloc, texture_alloc, sizeof(bc3_alloc));
+    const uint32_t bc3_flags = OSVGPU_UMD_RESOURCE_LINEAR_BC3 |
+        (1u << OSVGPU_UMD_RESOURCE_MIP_SHIFT);
+    bc3_alloc[5] = (struct osvgpu_draw_allocation){
+        UINT64_C(0x12800900000), 262144, bc3_flags, 512, 512, 2048,
+        OSVGPU_DXGI_FORMAT_BC3_UNORM
+    };
+    struct osvgpu_buffer_view *bc3_view = &bc3_packet.textures.views[1][3];
+    *bc3_view = (struct osvgpu_buffer_view){OSVGPU_DXGI_FORMAT_BC3_UNORM, 0, 1};
+    /* C997 fields from the pinned NIL descriptor, using MarbleClouds geometry. */
+    const uint32_t bc3_tic[8] = {
+        0x58d24926, 0x00900000, 0x00400128, 0x00070040,
+        0xe38001ff, 0x800001ff, 0x03000000, 0
+    };
+    assert(!osvgpu_textured_draw_prepare(&bc3_packet, sizeof(bc3_packet), bc3_alloc, 6,
+        0xa00000, &prepared_pools, draw, 768, &words, &reason) && words == 732);
+    assert(!memcmp(prepared_pools.textures[131], bc3_tic, sizeof(bc3_tic)));
+    const struct osvgpu_draw_allocation invalid_bc3[] = {
+        {0x900000, 262144, bc3_flags, 512, 512, 256, OSVGPU_DXGI_FORMAT_BC3_UNORM},
+        {0x900000, 262143, bc3_flags, 512, 512, 2048, OSVGPU_DXGI_FORMAT_BC3_UNORM},
+        {0x900000, 262144, bc3_flags, 512, 512, 2048, OSVGPU_ESCAPE_FORMAT_R8G8B8A8_UNORM},
+        {0x900000, 327680, bc3_flags + (1u << OSVGPU_UMD_RESOURCE_MIP_SHIFT),
+            512, 512, 2048, OSVGPU_DXGI_FORMAT_BC3_UNORM},
+        {0x900010, 262144, bc3_flags, 512, 512, 2048, OSVGPU_DXGI_FORMAT_BC3_UNORM},
+        {(UINT64_C(1) << 49) - 4096, 262144, bc3_flags, 512, 512, 2048,
+            OSVGPU_DXGI_FORMAT_BC3_UNORM},
+    };
+    const struct osvgpu_draw_allocation stock_bc3 = bc3_alloc[5];
+    for (size_t i = 0; i < sizeof(invalid_bc3) / sizeof(invalid_bc3[0]); ++i) {
+        bc3_alloc[5] = invalid_bc3[i];
+        assert(osvgpu_textured_draw_validate(&bc3_packet, sizeof(bc3_packet),
+            bc3_alloc, 6, &reason) == -1 && reason == 11);
+    }
+    bc3_alloc[5] = stock_bc3;
+    bc3_view->first = 1;
+    assert(osvgpu_textured_draw_validate(&bc3_packet, sizeof(bc3_packet),
+        bc3_alloc, 6, &reason) == -1 && reason == 11);
+    bc3_view->first = 0;
+    bc3_view->count = 2;
+    assert(osvgpu_textured_draw_validate(&bc3_packet, sizeof(bc3_packet),
+        bc3_alloc, 6, &reason) == -1 && reason == 11);
+
     assert(osvgpu_textured_draw_validate(&packet,sizeof(packet)-1,texture_alloc,6,&reason)==-1 && reason==1);
     packet.draw.operation=OSVGPU_WDDM_COMMAND_DRAW;
     assert(osvgpu_textured_draw_validate(&packet,sizeof(packet),texture_alloc,6,&reason)==-1 && reason==1);

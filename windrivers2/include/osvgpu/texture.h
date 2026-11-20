@@ -11,7 +11,8 @@ static inline uint32_t osvgpu_color_texture_word(uint32_t format)
 {
     const int fp16 = format == OSVGPU_DXGI_FORMAT_RGBA16_FLOAT;
     const int bgra = format == OSVGPU_ESCAPE_FORMAT_B8G8R8A8_UNORM;
-    const uint32_t size = fp16 ? 3u : format == OSVGPU_DXGI_FORMAT_RGB10A2_UNORM ? 9u : 8u;
+    const uint32_t size = fp16 ? 3u : format == OSVGPU_DXGI_FORMAT_RGB10A2_UNORM ? 9u :
+        format == OSVGPU_DXGI_FORMAT_BC3_UNORM ? 0x26u : 8u; /* DXT45 for BC3 */
     const uint32_t type = fp16 ? 7u : 2u; /* NUM_FLOAT / NUM_UNORM */
     return size | (type << 7) | (type << 10) | (type << 13) | (type << 16) |
         ((bgra ? 4u : 2u) << 19) | (3u << 22) | ((bgra ? 2u : 4u) << 25) | (5u << 28);
@@ -100,6 +101,39 @@ static inline int osvgpu_texture_header(const struct osvgpu_draw_allocation *a,
     words[4]=(a->width-1)|(((a->pitch>>21)&1u)<<17)|(7u<<23)|(7u<<29);
     words[5]=(a->height-1)|(1u<<31); /* normalized coordinates */
     memcpy(output,words,sizeof(words));return 0;
+}
+
+/* C997 pitch TIC for a single-level, private BC3 allocation. NIL uses
+ * the logical texel extent in the TIC and the block-row stride in bytes.
+ * A linear storage mip chain has CPU offsets only; a mipmapped TIC needs
+ * block-linear backing with hardware-derived offsets. */
+static inline int osvgpu_bc3_texture_header(const struct osvgpu_draw_allocation *a,
+    uint32_t output[8])
+{
+    const uint64_t limit = UINT64_C(1) << 49;
+    struct osvgpu_mip_layout layout;
+    if (!output || !a->gpu_va || (a->gpu_va & 31) || a->gpu_va >= limit ||
+        a->bytes > limit - a->gpu_va || a->bytes > UINT32_MAX ||
+        a->format != OSVGPU_DXGI_FORMAT_BC3_UNORM ||
+        a->flags != (OSVGPU_UMD_RESOURCE_LINEAR_BC3 |
+            (1u << OSVGPU_UMD_RESOURCE_MIP_SHIFT)) ||
+        osvgpu_bc3_layout_make(a->width, a->height, 1, &layout) ||
+        a->pitch != layout.levels[0].row_bytes ||
+        a->bytes != osvgpu_bc3_allocation_bytes(&layout))
+        return -1;
+
+    const uint32_t words[8] = {
+        osvgpu_color_texture_word(a->format),
+        (uint32_t)a->gpu_va,
+        (uint32_t)(a->gpu_va >> 32) | (2u << 21), /* SELECT_PITCH */
+        (a->pitch >> 5) | (7u << 16), /* NIL's aniso2, aniso and iso quality */
+        (a->width - 1) | (7u << 23) | (7u << 29), /* TWO_D_NO_MIPMAP, sampler border */
+        (a->height - 1) | (1u << 31), /* normalized; depth one */
+        (2u << 23) | (1u << 25), /* NIL's fine and coarse spread */
+        0, /* resource level and view range [0,0], 1x1 samples */
+    };
+    memcpy(output, words, sizeof(words));
+    return 0;
 }
 static inline uint32_t osvgpu_buffer_format_bytes(uint32_t format)
 {return format==2?16u:format==62?1u:0u;}
@@ -217,7 +251,8 @@ static inline int osvgpu_array_sampler_supported(const struct osvgpu_texture_sam
 struct osvgpu_draw_textures {
     uint32_t srv_mask[2][4], sampler_mask[2];
     uint32_t allocations[2][128];
-    /* Texture2D uses zero for native storage or the family sRGB format. Buffers use a typed format. */
+    /* Texture2D uses zero for native storage, the family sRGB format, or
+     * explicit BC3_UNORM. Buffers use a typed format. */
     struct osvgpu_buffer_view views[2][128];
     struct osvgpu_texture_sampler samplers[2][16];
 };
@@ -277,6 +312,8 @@ static inline int osvgpu_resource_view_header(const struct osvgpu_draw_allocatio
         return osvgpu_array_texture_header(a,v,output);
     if (a->flags == OSVGPU_UMD_RESOURCE_BUFFER)
         return osvgpu_buffer_texture_header(a,v->format,v->first,v->count,output);
+    if (v->format == OSVGPU_DXGI_FORMAT_BC3_UNORM)
+        return v->first == 0 && v->count == 1 ? osvgpu_bc3_texture_header(a,output) : -1;
     if (v->format && (!osvgpu_rgba8_is_srgb(v->format) ||
         osvgpu_rgba8_storage_format(v->format) != a->format))
         return -1;
