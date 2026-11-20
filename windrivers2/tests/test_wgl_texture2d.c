@@ -60,6 +60,7 @@ GL(enable, void, (GLenum cap), (cap), ENABLE)
 GL(disable, void, (GLenum cap), (cap), DISABLE)
 GL(get_int, void, (GLenum name, GLint *out), (name, out), GET_INTEGERV)
 GL(param, void, (GLenum target, GLenum name, GLint val), (target, name, val), TEX_PARAMETER_I)
+GL(param_f, void, (GLenum target, GLenum name, GLfloat val), (target, name, val), TEX_PARAMETER_F)
 GL(env_f, void, (GLenum target, GLenum name, GLfloat val), (target, name, val), TEX_ENV_F)
 GL(env_i, void, (GLenum target, GLenum name, GLint val), (target, name, val), TEX_ENV_I)
 GL(image, void, (GLenum t, GLint l, GLint f, GLsizei w, GLsizei h, GLint b, GLenum pf,
@@ -124,15 +125,13 @@ static void corner(float x, float y, float s, float t)
     vertex(x, y);
 }
 
-/* GL 1.1 screen-aligned, modulated texture quad. UVs either span the image
- * or hold at its center as an independent filtering control. */
-static void quad(BOOL center, GLfloat modulation)
+/* A screen-aligned quad with a controlled texture-coordinate gradient. */
+static void textured_quad(GLfloat lo, GLfloat hi, GLfloat modulation)
 {
     viewport(0, 0, 64, 64);
     clear_color(0, 0, 0, 0);
     clear(GL_COLOR_BUFFER_BIT);
     color(modulation, 1, modulation, 1);
-    const GLfloat lo = center ? 0.5f : 0.0f, hi = center ? 0.5f : 1.0f;
     begin(GL_QUADS);
     corner(-1, -1, lo, lo);
     corner(1, -1, hi, lo);
@@ -140,6 +139,11 @@ static void quad(BOOL center, GLfloat modulation)
     corner(-1, 1, lo, hi);
     end();
     expect_error(GL_NO_ERROR);
+}
+
+static void quad(BOOL center, GLfloat modulation)
+{
+    textured_quad(center ? 0.5f : 0.0f, center ? 0.5f : 1.0f, modulation);
 }
 
 static const GLubyte atlas[4][4] = {
@@ -152,6 +156,73 @@ static const GLubyte white[4] = {255, 255, 255, 255};
 static const GLubyte replacement[4] = {19, 53, 211, 113};
 static const GLubyte isolated[4] = {178, 42, 39, 81};
 static const GLubyte padded[16] = {19, 53, 211, 113, 253, 253, 253, 253, 178, 42, 39, 81};
+
+static void mip_sample(BOOL pixels, GLfloat span, const char *label,
+                       const GLubyte expected[4], int tolerance)
+{
+    if (pixels) {
+        textured_quad(0, span, 1);
+        pixel(label, 16, 16, expected, tolerance);
+    }
+}
+
+static void mip_chain(BOOL pixels, BOOL srgb)
+{
+    const GLubyte base[8][4] = {
+        {64,0,0,255}, {64,0,0,255}, {64,0,0,255}, {64,0,0,255},
+        {64,0,0,255}, {64,0,0,255}, {64,0,0,255}, {64,0,0,255},
+    };
+    const GLubyte middle[2][4] = {{0,64,0,255}, {0,64,0,255}};
+    const GLubyte tail[4] = {0,0,128,255};
+    GLuint name;
+    gen(1, &name);
+    bind(GL_TEXTURE_2D, name);
+    enable(GL_TEXTURE_2D);
+    image(GL_TEXTURE_2D, 2, GL_RGBA8, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, tail);
+    expect_error(GL_NO_ERROR);
+    upload(4, 2, base[0]);
+    param_f(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST_MIPMAP_NEAREST);
+    expect_error(GL_NO_ERROR);
+    mip_sample(pixels, 32, "missing middle level", white, 0);
+    image(GL_TEXTURE_2D, 1, GL_RGBA8, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, middle);
+    expect_error(GL_NO_ERROR);
+    mip_sample(pixels, 32, "wrong middle size", white, 0);
+    image(GL_TEXTURE_2D, 1, GL_RGB8, 2, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, middle);
+    expect_error(GL_NO_ERROR);
+    mip_sample(pixels, 32, "wrong middle format", white, 0);
+    image(GL_TEXTURE_2D, 1, GL_RGBA, 2, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, middle);
+    expect_error(GL_NO_ERROR);
+    mip_sample(pixels, 1, "mip base", base[0], 0);
+    mip_sample(pixels, 32, "mip middle", middle[0], 0);
+    mip_sample(pixels, 64, "mip tail", tail, 0);
+    if (srgb) {
+        enable(GL_FRAMEBUFFER_SRGB);
+        mip_sample(pixels, 32, "mip middle sRGB", (const GLubyte[]){0,137,0,255}, 1);
+        disable(GL_FRAMEBUFFER_SRGB);
+    }
+    param(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST_MIPMAP_LINEAR);
+    mip_sample(pixels, 22.627417f, "fractional mip blend", (const GLubyte[]){32,32,0,255}, 2);
+    param(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    mip_sample(pixels, 64, "level zero filter after mip chain", base[0], 0);
+    param(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_NEAREST);
+    mip_sample(pixels, 64, "restore mip chain without upload", tail, 0);
+    param(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
+    mip_sample(pixels, 22.627417f, "trilinear mip blend", (const GLubyte[]){32,32,0,255}, 2);
+    upload(2, 2, atlas[0]);
+    mip_sample(pixels, 64, "base redefinition invalidates chain", white, 0);
+    const GLubyte rgb[8] = {19, 53, 211, 253, 178, 42, 39, 253};
+    filters(GL_NEAREST);
+    image(GL_TEXTURE_2D, 0, 3, 1, 2, 0, GL_RGB, GL_UNSIGNED_BYTE, rgb);
+    expect_error(GL_NO_ERROR);
+    if (pixels) {
+        quad(FALSE, 1);
+        pixel("padded RGB first row", 16, 16, (const GLubyte[]){19,53,211,255}, 0);
+        pixel("padded RGB second row", 16, 48, (const GLubyte[]){178,42,39,255}, 0);
+    }
+    remove_names(1, &name);
+    expect_binding(0);
+    disable(GL_TEXTURE_2D);
+}
 
 static void sample(BOOL pixels, const char *label, const GLubyte expected[4])
 {
@@ -371,6 +442,7 @@ int main(int argc, char **argv)
     SELECT(a);
     CHECK(!enabled(GL_TEXTURE_2D));
     expect_binding(0);
+    mip_chain(pixels, format == 4);
     GLuint id = 0;
     gen(1, &id);
     expect_error(GL_NO_ERROR);
@@ -379,7 +451,7 @@ int main(int argc, char **argv)
     CHECK(is_texture(id));
     expect_binding(id);
     upload(2, 2, atlas[0]);
-    image(GL_TEXTURE_2D, 1, GL_RGBA8, 2, 2, 0, GL_RGBA, GL_UNSIGNED_BYTE, atlas);
+    image(GL_TEXTURE_2D, 11, GL_RGBA8, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, atlas);
     expect_error(GL_INVALID_VALUE);
     if (pixels) {
         enable(GL_TEXTURE_2D);
@@ -491,6 +563,13 @@ int main(int argc, char **argv)
     }
 
     SELECT(a);
+    image(GL_TEXTURE_2D, 1, GL_RGBA8, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, atlas[2]);
+    param(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST_MIPMAP_NEAREST);
+    expect_error(GL_NO_ERROR);
+    SELECT(b);
+    mip_sample(pixels, 64, "shared mip after upload", atlas[2], 0);
+
+    SELECT(a);
     remove_names(1, &id);
     CHECK(!is_texture(id));
     expect_binding(0);
@@ -503,6 +582,7 @@ int main(int argc, char **argv)
     if (pixels) {
         quad(FALSE, 1);
         pixel("retained deleted object", 16, 16, replacement, 0);
+        mip_sample(TRUE, 64, "retained deleted object mip", atlas[2], 0);
     }
     bind(GL_TEXTURE_2D, id);
     if (pixels) {
