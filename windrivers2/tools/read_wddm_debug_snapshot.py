@@ -9,13 +9,24 @@ from pathlib import Path
 
 SIGNATURE = b"OSVGPUDB"
 HEADER = struct.Struct("<8s2I")
-LAYOUTS = {1: struct.Struct("<8s6I3Q4I"), 2: struct.Struct("<8s6I3Q8I")}
+LAYOUTS = {1: struct.Struct("<8s6I3Q4I"), 2: struct.Struct("<8s6I3Q8I"),
+           3: struct.Struct("<8s6I3Q8I3Q")}
 FIELDS = (
     "reason", "submit_status", "submit_dwords", "submit_active",
     "pending_fence", "completed_fence", "reported_fence",
     "expected_gpget", "last_gpget", "last_semaphore", "completion_timeouts",
     "queue_depth", "preempt_pending", "preempt_fence", "preempt_inflight",
+    "accepted_packet", "published_packet", "completed_packet",
 )
+PACKETS = FIELDS[-3:]
+
+
+def describe_packet(value):
+    if not value:
+        return "unobserved"
+    kind = {1: "render", 2: "present"}.get(value >> 48, "unknown")
+    return f"{kind} fence={value & 0xffffffff:#x} dma_bytes={(value >> 32) & 0xffff}"
+
 
 
 def snapshots(data):
@@ -44,7 +55,8 @@ def main():
                         found = True
                         print(f"Snapshot at file offset {offset:#x}, version {version}")
                         for name, value in fields.items():
-                            print(f"{name}={value:#x}")
+                            suffix = f" ({describe_packet(value)})" if name in PACKETS else ""
+                            print(f"{name}={value:#x}{suffix}")
     except OSError as error:
         parser.exit(2, f"{error}\n")
     if not found:

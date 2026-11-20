@@ -46,6 +46,7 @@ typedef struct {
     } dxgk;
     LONG64 graphics_completed_fence_id, graphics_last_reported_fence_id;
     LONG64 graphics_pending_fence_id, graphics_last_submit_gpu_va;
+    LONG64 graphics_last_published_packet, graphics_last_completed_packet;
     int graphics_dpc_queue_status, graphics_fence_notify_status;
     int graphics_fence_notify_result, graphics_fence_query_count;
     int graphics_submit_count, graphics_last_submit_dwords;
@@ -234,14 +235,16 @@ static void query_between_polls(osvgpu_wddm_adapter *adapter, ULONG *push, ULONG
     QUERY_FENCE query = {0};
     pthread_t thread;
 
+    const LONG64 published = (2LL << 48) | (196LL << 32) | 7;
+    adapter->graphics_last_published_packet = published;
     /* Each marker alone is insufficient. The timer must still own the head. */
     push[8] = 0;
     assert(osvgpu_wddm_query_fence(adapter, &query) == STATUS_SUCCESS);
-    assert(query.CurrentFence == 0 && !interrupts);
+    assert(query.CurrentFence == 0 && !interrupts && !adapter->graphics_last_completed_packet);
     push[8] = OSVGPU_HOST_SEMA_C;
     *get = 2;
     assert(osvgpu_wddm_query_fence(adapter, &query) == STATUS_SUCCESS);
-    assert(query.CurrentFence == 0 && !interrupts);
+    assert(query.CurrentFence == 0 && !interrupts && !adapter->graphics_last_completed_packet);
     *get = 3;
 
     if (timer_wins) {
@@ -276,6 +279,7 @@ static void query_between_polls(osvgpu_wddm_adapter *adapter, ULONG *push, ULONG
            query.CurrentFence, interrupts);
     fflush(stdout);
     assert(query.CurrentFence == 7 && notified_fence == 7);
+    assert(adapter->graphics_last_completed_packet == published);
     assert(interrupts == 1 && requests == 1);
     assert(adapter->graphics_queue_count == 1 && adapter->graphics_submit_active);
     assert(adapter->graphics_queue_head == 0 && next_start_calls == 0 && timer_rearms == 0);

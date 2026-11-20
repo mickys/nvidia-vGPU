@@ -78,6 +78,7 @@ typedef struct osvgpu_wddm_submit_packet {
     ULONG fence_id;
     ULONG dma_bytes;
     ULONG has_textures;
+    ULONG diagnostic_kind;
     struct osvgpu_texture_pools textures;
     UCHAR dma[OSVGPU_GRAPHICS_SEMA_CPU_OFF];
 } osvgpu_wddm_submit_packet;
@@ -153,6 +154,9 @@ typedef struct osvgpu_wddm_adapter {
     volatile LONG64 graphics_completed_fence_id;
     volatile LONG64 graphics_pending_fence_id;
     volatile LONG64 graphics_last_reported_fence_id;
+    volatile LONG64 graphics_last_accepted_packet;
+    volatile LONG64 graphics_last_published_packet;
+    volatile LONG64 graphics_last_completed_packet;
     volatile LONG64 graphics_last_submit_gpu_va;
     volatile LONG graphics_last_submit_dwords;
     volatile LONG graphics_last_submit_status;
@@ -7284,8 +7288,17 @@ static NTSTATUS APIENTRY osvgpu_wddm_patch_dma_buffer(
     return STATUS_SUCCESS;
 }
 
-/* Caller holds graphics_submit_lock. Only the queue head owns the shared
- * mapped push page; queued DMA bytes live in nonpaged adapter storage. */
+/* One atomic word per phase. Kind 0 means no observation, 1 means Render,
+ * and 2 means the KMD-generated Present stream. DMA size fits in 16 bits. */
+C_ASSERT(OSVGPU_GRAPHICS_SEMA_CPU_OFF <= 0xffffu);
+static LONG64 osvgpu_wddm_packet_breadcrumb(const osvgpu_wddm_submit_packet *packet)
+{
+    return (LONG64)(((ULONGLONG)packet->diagnostic_kind << 48) |
+                    ((ULONGLONG)packet->dma_bytes << 32) | packet->fence_id);
+}
+
+/* Caller holds graphics_submit_lock. Only the queue head owns the mapped push
+ * page. Queued DMA bytes live in nonpaged adapter storage. */
 static NTSTATUS osvgpu_wddm_start_graphics_packet(
     osvgpu_wddm_adapter *adapter, const osvgpu_wddm_submit_packet *packet)
 {
@@ -7372,6 +7385,11 @@ static NTSTATUS osvgpu_wddm_start_graphics_packet(
     KeMemoryBarrier();
     WRITE_REGISTER_ULONG((PULONG)((PUCHAR)adapter->bar0 +
         OSVGPU_USERMODE_DOORBELL), adapter->graphics_work_token);
+    /* Last doorbell write recorded by software. A dump taken between the
+     * MMIO write and this record can still show the preceding packet. The
+     * pending fence, active flag and acceptance record are sampled separately. */
+    InterlockedExchange64(&adapter->graphics_last_published_packet,
+                          osvgpu_wddm_packet_breadcrumb(packet));
     InterlockedExchange64(&adapter->graphics_pending_fence_id,
                           packet->fence_id);
     InterlockedExchange(&adapter->graphics_submit_expected_gpget,
@@ -7473,6 +7491,7 @@ static NTSTATUS APIENTRY osvgpu_wddm_submit_command(
     packet->fence_id = args->SubmissionFenceId;
     packet->dma_bytes = dma_private->dma_bytes;
     packet->has_textures = dma_private->has_textures;
+    packet->diagnostic_kind = dma_private->reserved == 1 ? 2u : 1u;
     if(packet->has_textures)RtlCopyMemory(&packet->textures,&dma_private->textures,sizeof(packet->textures));
     RtlCopyMemory(packet->dma, dma_private->dma_buffer, packet->dma_bytes);
     ++adapter->graphics_queue_count;
@@ -7483,6 +7502,9 @@ static NTSTATUS APIENTRY osvgpu_wddm_submit_command(
         if (!NT_SUCCESS(status))
             --adapter->graphics_queue_count;
     }
+    if (NT_SUCCESS(status))
+        InterlockedExchange64(&adapter->graphics_last_accepted_packet,
+                              osvgpu_wddm_packet_breadcrumb(packet));
     KeReleaseSpinLock(&adapter->graphics_submit_lock, old_irql);
     osvgpu_wddm_record_qword(L"WddmSubmitRejectStageTrace",
                              NT_SUCCESS(status) ? 0 : 5);
@@ -7537,6 +7559,8 @@ static BOOLEAN osvgpu_wddm_sample_graphics_completion(
 
     InterlockedExchange64(&adapter->graphics_completed_fence_id,
         InterlockedCompareExchange64(&adapter->graphics_pending_fence_id, 0, 0));
+    InterlockedExchange64(&adapter->graphics_last_completed_packet,
+        InterlockedCompareExchange64(&adapter->graphics_last_published_packet, 0, 0));
     return TRUE;
 }
 
@@ -8178,11 +8202,14 @@ typedef struct osvgpu_wddm_debug_snapshot {
     ULONGLONG pending_fence, completed_fence, reported_fence;
     ULONG expected_gpget, last_gpget, last_semaphore, completion_timeouts;
     ULONG queue_depth, preempt_pending, preempt_fence, preempt_inflight;
+    ULONGLONG accepted_packet, published_packet, completed_packet;
 } osvgpu_wddm_debug_snapshot;
 
 #define OSVGPU_WDDM_DEBUG_V1_SIZE FIELD_OFFSET(osvgpu_wddm_debug_snapshot, queue_depth)
 C_ASSERT(OSVGPU_WDDM_DEBUG_V1_SIZE == 72);
-C_ASSERT(sizeof(osvgpu_wddm_debug_snapshot) == 88);
+#define OSVGPU_WDDM_DEBUG_V2_SIZE FIELD_OFFSET(osvgpu_wddm_debug_snapshot, accepted_packet)
+C_ASSERT(OSVGPU_WDDM_DEBUG_V2_SIZE == 88);
+C_ASSERT(sizeof(osvgpu_wddm_debug_snapshot) == 112);
 C_ASSERT(FIELD_OFFSET(osvgpu_wddm_debug_snapshot, pending_fence) == 32);
 
 static NTSTATUS APIENTRY osvgpu_wddm_collect_debug_info(
@@ -8203,10 +8230,12 @@ static NTSTATUS APIENTRY osvgpu_wddm_collect_debug_info(
     /* Best-effort counters only. A timeout may leave the submission lock
      * held, so collection does not acquire it or access the device. */
     const BOOLEAN full = args->BufferSize >= sizeof(osvgpu_wddm_debug_snapshot);
+    const BOOLEAN queue_info = args->BufferSize >= OSVGPU_WDDM_DEBUG_V2_SIZE;
     osvgpu_wddm_debug_snapshot snapshot = {
         .signature = {'O', 'S', 'V', 'G', 'P', 'U', 'D', 'B'},
-        .version = full ? 2 : 1,
-        .size = full ? sizeof(snapshot) : OSVGPU_WDDM_DEBUG_V1_SIZE,
+        .version = full ? 3 : (queue_info ? 2 : 1),
+        .size = full ? sizeof(snapshot) :
+            (queue_info ? OSVGPU_WDDM_DEBUG_V2_SIZE : OSVGPU_WDDM_DEBUG_V1_SIZE),
         .reason = args->Reason,
         .submit_status = (ULONG)InterlockedCompareExchange(
             &adapter->graphics_last_submit_status, 0, 0),
@@ -8233,6 +8262,12 @@ static NTSTATUS APIENTRY osvgpu_wddm_collect_debug_info(
         .preempt_fence = ReadULongNoFence(&adapter->preempt_fence_id),
         .preempt_inflight = (ULONG)InterlockedCompareExchange(
             &adapter->preempt_report_inflight, 0, 0),
+        .accepted_packet = (ULONGLONG)InterlockedCompareExchange64(
+            &adapter->graphics_last_accepted_packet, 0, 0),
+        .published_packet = (ULONGLONG)InterlockedCompareExchange64(
+            &adapter->graphics_last_published_packet, 0, 0),
+        .completed_packet = (ULONGLONG)InterlockedCompareExchange64(
+            &adapter->graphics_last_completed_packet, 0, 0),
     };
     RtlCopyMemory(args->pBuffer, &snapshot, snapshot.size);
     return STATUS_SUCCESS;
