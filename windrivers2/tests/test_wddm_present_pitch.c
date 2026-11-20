@@ -609,6 +609,7 @@ static void check_flip_caps(osvgpu_wddm_adapter *adapter)
           info.version == OSVGPU_UMD_ADAPTER_INFO_VERSION &&
           info.size == sizeof(info) && info.device_id == OSVGPU_PCI_DEVICE_W11_04);
     CHECK(info.features == (OSVGPU_UMD_FEATURE_RG32_FLOAT |
+          OSVGPU_UMD_FEATURE_BC3_SRGB_STORAGE |
           (OSVGPU_INTERNAL_FP16_CUBE_STORAGE ? OSVGPU_UMD_FEATURE_FP16_CUBE_STORAGE : 0) |
           (OSVGPU_INTERNAL_RG32_ARRAY_STORAGE ? OSVGPU_UMD_FEATURE_RG32_ARRAY_STORAGE : 0) |
           OSVGPU_UMD_FEATURE_COPY_PAGE | OSVGPU_UMD_FEATURE_GRAPHICS_CLEAR |

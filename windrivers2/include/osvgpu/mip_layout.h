@@ -45,7 +45,8 @@ static inline uint32_t osvgpu_bc_block_bytes(uint32_t format)
 {
     switch (format) {
     case OSVGPU_DXGI_FORMAT_BC1_UNORM_SRGB: return OSVGPU_BC1_BLOCK_BYTES;
-    case OSVGPU_DXGI_FORMAT_BC3_UNORM: return OSVGPU_BC3_BLOCK_BYTES;
+    case OSVGPU_DXGI_FORMAT_BC3_UNORM:
+    case OSVGPU_DXGI_FORMAT_BC3_UNORM_SRGB: return OSVGPU_BC3_BLOCK_BYTES;
     default: return 0;
     }
 }
@@ -58,7 +59,7 @@ static inline uint32_t osvgpu_bc3_blocks(uint32_t texels)
 /* Mesa NIL image.rs, extent.rs and tiling.rs, pinned at
  * 0a6fa60abb737d26ac8a316a4aad7c9ddf64f9e4. Minify in texels, convert
  * to complete blocks, then clamp the tile to the mip's GOB extent.
- * BC1 uses only the pitch-linear layout. */
+ * BC1 and typed BC3 sRGB use only the pitch-linear layout. */
 static inline int osvgpu_bc_layout_make_storage(uint32_t format, uint32_t width, uint32_t height,
     uint32_t count, uint32_t storage, struct osvgpu_mip_layout *out)
 {
@@ -67,7 +68,9 @@ static inline int osvgpu_bc_layout_make_storage(uint32_t format, uint32_t width,
     const uint32_t block_bytes = osvgpu_bc_block_bytes(format);
     const int valid_storage = format == OSVGPU_DXGI_FORMAT_BC1_UNORM_SRGB ?
         storage == OSVGPU_UMD_RESOURCE_LINEAR_BC1_SRGB :
-        storage == OSVGPU_UMD_RESOURCE_LINEAR_BC3 || (tiled && count >= 2);
+        (storage == OSVGPU_UMD_RESOURCE_LINEAR_BC3 &&
+         (format != OSVGPU_DXGI_FORMAT_BC3_UNORM_SRGB || count == 1)) ||
+        (format == OSVGPU_DXGI_FORMAT_BC3_UNORM && tiled && count >= 2);
     if (!valid_storage || !block_bytes || !out || !width || !height || width > OSVGPU_UMD_MAX_TEXTURE_DIMENSION ||
         height > OSVGPU_UMD_MAX_TEXTURE_DIMENSION || !count || count > OSVGPU_MAX_MIP_LEVELS)
         return -1;

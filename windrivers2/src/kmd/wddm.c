@@ -2978,6 +2978,7 @@ static NTSTATUS APIENTRY osvgpu_wddm_query_adapter_info(
         info->device_id = OSVGPU_PCI_DEVICE_W11_04;
         info->features = OSVGPU_UMD_FEATURE_TILED_BC3 |
                          OSVGPU_UMD_FEATURE_BC1_SRGB_STORAGE |
+                         OSVGPU_UMD_FEATURE_BC3_SRGB_STORAGE |
                          OSVGPU_UMD_FEATURE_COPY_PAGE |
                          OSVGPU_UMD_FEATURE_GRAPHICS_CLEAR |
                          OSVGPU_UMD_FEATURE_TILED_ARRAY |
@@ -5865,6 +5866,7 @@ static NTSTATUS APIENTRY osvgpu_wddm_describe_allocation(
             args->Format = D3DDDIFMT_DXT1;
             break;
         case OSVGPU_DXGI_FORMAT_BC3_UNORM:
+        case OSVGPU_DXGI_FORMAT_BC3_UNORM_SRGB:
             args->Format = D3DDDIFMT_DXT5;
             break;
         case OSVGPU_DXGI_FORMAT_BGRX8_UNORM:
@@ -5977,10 +5979,11 @@ static NTSTATUS APIENTRY osvgpu_wddm_open_allocation(
             return osvgpu_wddm_mode_result(2, STATUS_INVALID_HANDLE);
         }
         if ((!args->Flags.Create &&
-             (allocation->desc.flags & (OSVGPU_UMD_RESOURCE_RGBA8_4X |
+             (allocation->desc.format == OSVGPU_DXGI_FORMAT_BC3_UNORM_SRGB ||
+              (allocation->desc.flags & (OSVGPU_UMD_RESOURCE_RGBA8_4X |
                                          OSVGPU_UMD_RESOURCE_TILED_ARRAY |
                                          OSVGPU_UMD_RESOURCE_TILED_BC3 |
-                                         OSVGPU_UMD_RESOURCE_LINEAR_BC1_SRGB))) ||
+                                         OSVGPU_UMD_RESOURCE_LINEAR_BC1_SRGB)))) ||
             (args->Flags.Create &&
              (open_info->pPrivateDriverData == NULL ||
              open_info->PrivateDriverDataSize != (allocation->is_standard ?
@@ -6598,6 +6601,8 @@ static NTSTATUS osvgpu_wddm_render_textured_private(HANDLE context_handle, INOUT
         const ULONG bc3_storage = allocation->desc.flags &
             (OSVGPU_UMD_RESOURCE_LINEAR_BC3 | OSVGPU_UMD_RESOURCE_TILED_BC3);
         if (bc3_storage) {
+            if (allocation->desc.format != OSVGPU_DXGI_FORMAT_BC3_UNORM)
+                return STATUS_NOT_SUPPORTED;
             if ((bc3_storage & OSVGPU_UMD_RESOURCE_TILED_BC3) ?
                 !OSVGPU_INTERNAL_BC3_MIP_SAMPLE : !OSVGPU_INTERNAL_BC3_SAMPLE)
                 return STATUS_NOT_SUPPORTED;

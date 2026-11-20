@@ -1983,25 +1983,28 @@ static BOOL osvgpu_validate_bc_resource(const osvgpu_umd_device *device,
 {
     const UINT access = D3D10_DDI_CPU_ACCESS_READ | D3D10_DDI_CPU_ACCESS_WRITE;
     const BOOL bc1 = args->Format == DXGI_FORMAT_BC1_UNORM_SRGB;
+    const BOOL bc3 = args->Format == DXGI_FORMAT_BC3_UNORM;
+    const UINT storage_feature = bc1 ? OSVGPU_UMD_FEATURE_BC1_SRGB_STORAGE :
+        OSVGPU_UMD_FEATURE_BC3_SRGB_STORAGE;
     const UINT linear_storage = bc1 ? OSVGPU_UMD_RESOURCE_LINEAR_BC1_SRGB :
         OSVGPU_UMD_RESOURCE_LINEAR_BC3;
-    const BOOL bc1_upload = bc1 && args->BindFlags == D3D10_DDI_BIND_SHADER_RESOURCE &&
+    const BOOL typed_srgb_upload = !bc3 && args->BindFlags == D3D10_DDI_BIND_SHADER_RESOURCE &&
         args->Usage == D3D10_DDI_USAGE_DEFAULT && args->pInitialDataUP && !args->MapFlags;
-    const BOOL sampled = !bc1 && args->BindFlags == D3D10_DDI_BIND_SHADER_RESOURCE &&
+    const BOOL sampled = bc3 && args->BindFlags == D3D10_DDI_BIND_SHADER_RESOURCE &&
         osvgpu_bc3_sample_capable(device) && args->MipLevels == 1 &&
         args->pInitialDataUP && !args->MapFlags &&
         (args->Usage == D3D10_DDI_USAGE_DEFAULT || args->Usage == D3D10_DDI_USAGE_IMMUTABLE);
-    const BOOL sampled_mips = !bc1 && args->BindFlags == D3D10_DDI_BIND_SHADER_RESOURCE &&
+    const BOOL sampled_mips = bc3 && args->BindFlags == D3D10_DDI_BIND_SHADER_RESOURCE &&
         osvgpu_bc3_mip_sample_capable(device) && args->MipLevels > 1 &&
         args->pInitialDataUP && !args->MapFlags && args->Usage == D3D10_DDI_USAGE_DEFAULT;
     struct osvgpu_mip_layout layout;
-    if ((bc1 && (!device->adapter ||
-         !(device->adapter->adapter_info.features & OSVGPU_UMD_FEATURE_BC1_SRGB_STORAGE))) ||
+    if ((!bc3 && (!device->adapter ||
+         !(device->adapter->adapter_info.features & storage_feature))) ||
         args->ResourceDimension != D3D10DDIRESOURCE_TEXTURE2D ||
         !args->pMipInfoList || args->ArraySize != 1 ||
         args->SampleDesc.Count != 1 || args->SampleDesc.Quality ||
         args->MiscFlags || args->pPrimaryDesc ||
-        (!sampled && !sampled_mips && !bc1_upload && (args->BindFlags || (args->Usage == D3D10_DDI_USAGE_STAGING ?
+        (!sampled && !sampled_mips && !typed_srgb_upload && (args->BindFlags || (args->Usage == D3D10_DDI_USAGE_STAGING ?
             (!args->MapFlags || (args->MapFlags & ~access)) :
             (args->Usage != D3D10_DDI_USAGE_DEFAULT || args->MapFlags)))) ||
         osvgpu_bc_layout_make_storage(args->Format, args->pMipInfoList[0].TexelWidth,
@@ -2443,8 +2446,8 @@ static void APIENTRY osvgpu_create_resource(
         !(args->MiscFlags & ~D3D10_DDI_RESOURCE_AUTO_GEN_MIP_MAP);
     const BOOL bc3 = args->Format == DXGI_FORMAT_BC3_UNORM;
     const UINT block_bytes = osvgpu_bc_block_bytes(args->Format);
-    const UINT linear_storage = bc3 ? OSVGPU_UMD_RESOURCE_LINEAR_BC3 :
-        OSVGPU_UMD_RESOURCE_LINEAR_BC1_SRGB;
+    const UINT linear_storage = args->Format == DXGI_FORMAT_BC1_UNORM_SRGB ?
+        OSVGPU_UMD_RESOURCE_LINEAR_BC1_SRGB : OSVGPU_UMD_RESOURCE_LINEAR_BC3;
     BOOL tiled_bc3 = FALSE;
     if (block_bytes) {
         tiled_bc3 = bc3 && args->Usage == D3D10_DDI_USAGE_DEFAULT && args->MipLevels > 1 &&

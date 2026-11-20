@@ -191,6 +191,22 @@ static void test_allocation_formats(void)
     resource.allocation_bytes += PAGE_SIZE;
     resource.flags ^= OSVGPU_UMD_RESOURCE_LINEAR_BC1_SRGB | OSVGPU_UMD_RESOURCE_LINEAR_BC3;
     assert(classify(&resource, sizeof(resource)) == rejected);
+    resource.format = OSVGPU_DXGI_FORMAT_BC3_UNORM_SRGB;
+    resource.width = resource.height = 256;
+    resource.pitch = 1024;
+    resource.allocation_bytes = 65536;
+    assert(classify(&resource, sizeof(resource)) == user_pages);
+    resource.pitch = 256;
+    assert(classify(&resource, sizeof(resource)) == rejected);
+    resource.pitch = 1024;
+    resource.allocation_bytes -= PAGE_SIZE;
+    assert(classify(&resource, sizeof(resource)) == rejected);
+    resource.allocation_bytes += PAGE_SIZE;
+    resource.flags += 1u << OSVGPU_UMD_RESOURCE_MIP_SHIFT;
+    assert(classify(&resource, sizeof(resource)) == rejected);
+    resource.flags = OSVGPU_UMD_RESOURCE_TILED_BC3 | (2u << OSVGPU_UMD_RESOURCE_MIP_SHIFT);
+    assert(classify(&resource, sizeof(resource)) == rejected);
+
     resource.version = OSVGPU_UMD_RESOURCE_TILED_ARRAY_VERSION;
     resource.format = OSVGPU_DXGI_FORMAT_RG32_FLOAT;
     resource.width = resource.height = 1024;
