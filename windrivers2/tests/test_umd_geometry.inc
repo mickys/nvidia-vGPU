@@ -5,7 +5,7 @@ struct geometry_fixture {
     osvgpu_umd_resource_desc desc[5];
     UINT allocated, resident, evicted, deallocated, rendered;
     BOOL reject_render, reject_residency, pending_residency, omit_fence, reject_wait;
-    UINT waited, geometry_accepted;
+    UINT waited, geometry_accepted, pending_requests;
     BOOL paging_destroyed, context_destroyed;
     const BYTE *images[3];
     BOOL in_flight[3], destroy_requested[3];
@@ -52,6 +52,7 @@ static HRESULT APIENTRY geometry_resident(HANDLE handle, D3DDDI_MAKERESIDENT *re
     }
     if (f->pending_residency) {
         assert(resident->NumAllocations == 1 && resident->AllocationList[0] == GEOMETRY_PROGRAM + 2);
+        ++f->pending_requests;
         resident->PagingFenceValue = f->omit_fence ? 0 : 7;
         return E_PENDING;
     }
@@ -311,7 +312,17 @@ static void test_geometry_draw(const char *vs, const char *gs, const char *ps,
     device.qualify_geometry_draw = TRUE;
     const D3D10DDI_HSHADER v = geometry_create(h, vs, OSVGPU_SHADER_VERTEX, TRUE);
     const D3D10DDI_HSHADER p = geometry_create(h, ps, OSVGPU_SHADER_PIXEL, TRUE);
-    f.pending_residency = TRUE;
+    f.pending_residency = f.omit_fence = TRUE;
+    D3D10DDI_HSHADER failed = geometry_create(h, gs, OSVGPU_SHADER_GEOMETRY, FALSE);
+    assert(device.last_error == D3DDDIERR_DEVICEREMOVED && !f.waited &&
+        f.pending_requests == 1 && f.evicted == 1 && f.deallocated == 1);
+    free(failed.pDrvPrivate);
+    assert(VirtualFree((void *)f.images[2], 0, MEM_RELEASE));
+    f.images[2] = NULL;
+    f.destroy_requested[2] = FALSE;
+    f.allocated = 2;
+    f.evicted = f.deallocated = f.pending_requests = 0;
+    f.omit_fence = FALSE;
     const D3D10DDI_HSHADER g = geometry_create(h, gs, OSVGPU_SHADER_GEOMETRY, TRUE);
     assert(f.waited == 1 && !f.rendered);
     f.pending_residency = FALSE;
@@ -370,21 +381,18 @@ static void test_geometry_draw(const char *vs, const char *gs, const char *ps,
     assert(f.rendered == 1);
 
     f.reject_residency = TRUE;
+    /* Inject a fresh residency request after the fixture drops its prior ref. */
     shader->program_resource.resident = FALSE;
+    shader->program_resource.residency_reference = FALSE;
     assert(osvgpu_build_draw(&device, 3, 0) == E_OUTOFMEMORY && f.rendered == 1 &&
         !device.render_pending && !shader->program_resource.resident);
     f.reject_residency = FALSE;
-    f.pending_residency = f.omit_fence = TRUE;
-    assert(osvgpu_build_draw(&device, 3, 0) == E_FAIL && f.rendered == 1 &&
-        f.waited == 1 && !shader->program_resource.resident);
-    f.omit_fence = FALSE;
-    f.reject_wait = TRUE;
+    f.pending_residency = f.reject_wait = TRUE;
     assert(osvgpu_build_draw(&device, 3, 0) == E_FAIL && f.rendered == 1 &&
         f.waited == 2 && !shader->program_resource.resident);
-    f.reject_wait = FALSE;
+    f.pending_residency = f.reject_wait = FALSE;
     osvgpu_draw(h, 3, 0);
-    assert(f.waited == 3 && shader->program_resource.resident);
-    f.pending_residency = FALSE;
+    assert(f.waited == 3 && f.pending_requests == 2 && shader->program_resource.resident);
     assert(device.last_error == S_OK && f.rendered == 2 && !device.render_pending);
     f.reject_render = TRUE;
     assert(osvgpu_build_draw(&device, 3, 0) == E_FAIL && f.rendered == 3 && !device.render_pending &&

@@ -277,6 +277,8 @@ struct osvgpu_umd_resource {
     BOOL allocated;
     BOOL mapped;
     BOOL resident;
+    BOOL residency_reference;
+    UINT64 pending_paging_fence;
     BOOL gpu_copy_written;
 };
 
@@ -557,38 +559,45 @@ static HRESULT osvgpu_make_resource_resident(osvgpu_umd_resource *resource)
     device = resource->device;
     if (!device->paging_queue_created || device->callbacks == NULL)
         return DXGI_ERROR_UNSUPPORTED;
-    memset(&resident, 0, sizeof(resident));
-    resident.hPagingQueue = device->paging_queue;
-    resident.NumAllocations = 1;
-    resident.AllocationList = &resource->allocation;
-    status = device->callbacks->pfnMakeResidentCb(
-        device->runtime_device.handle, &resident);
+    if (!resource->residency_reference) {
+        memset(&resident, 0, sizeof(resident));
+        resident.hPagingQueue = device->paging_queue;
+        resident.NumAllocations = 1;
+        resident.AllocationList = &resource->allocation;
+        status = device->callbacks->pfnMakeResidentCb(
+            device->runtime_device.handle, &resident);
 #if OSVGPU_DDI_TRACE
-    osvgpu_trace_status("MakeResidentCb", status);
+        osvgpu_trace_status("MakeResidentCb", status);
 #endif
-    if (FAILED(status) && status != E_PENDING)
-        return status;
-    /* A pending request must provide a way to wait before referencing it. */
-    if (status == E_PENDING && !resident.PagingFenceValue)
-        return E_FAIL;
-    if (resident.PagingFenceValue != 0) {
-        if (!device->paging_sync_object || !device->callbacks->pfnWaitForSynchronizationObjectFromCpuCb)
-            return DXGI_ERROR_UNSUPPORTED;
-        D3DDDICB_WAITFORSYNCHRONIZATIONOBJECTFROMCPU wait;
-        memset(&wait, 0, sizeof(wait));
-        wait.ObjectCount = 1;
-        wait.ObjectHandleArray = &device->paging_sync_object;
-        wait.FenceValueArray = &resident.PagingFenceValue;
-        status = device->callbacks->pfnWaitForSynchronizationObjectFromCpuCb(
-            device->runtime_device.handle, &wait);
-#if OSVGPU_DDI_TRACE
-        osvgpu_trace_status("WaitPagingFenceCb", status);
-#endif
-        if (FAILED(status))
+        if (FAILED(status) && status != E_PENDING)
             return status;
+        /* E_PENDING already acquired a residency reference. A failed wait
+         * must leave it available for teardown and a retry of the same fence. */
+        resource->residency_reference = TRUE;
+        if (resident.NumAllocations != 1)
+            return E_OUTOFMEMORY;
+        resource->pending_paging_fence = resident.PagingFenceValue;
+        if (status != E_PENDING && !resource->pending_paging_fence) {
+            resource->resident = TRUE;
+            return S_OK;
+        }
     }
-    if (resident.NumAllocations != 1)
-        return E_OUTOFMEMORY;
+    if (!resource->pending_paging_fence)
+        return E_FAIL;
+    if (!device->paging_sync_object || !device->callbacks->pfnWaitForSynchronizationObjectFromCpuCb)
+        return DXGI_ERROR_UNSUPPORTED;
+    D3DDDICB_WAITFORSYNCHRONIZATIONOBJECTFROMCPU wait = {0};
+    wait.ObjectCount = 1;
+    wait.ObjectHandleArray = &device->paging_sync_object;
+    wait.FenceValueArray = &resource->pending_paging_fence;
+    status = device->callbacks->pfnWaitForSynchronizationObjectFromCpuCb(
+        device->runtime_device.handle, &wait);
+#if OSVGPU_DDI_TRACE
+    osvgpu_trace_status("WaitPagingFenceCb", status);
+#endif
+    if (FAILED(status))
+        return status;
+    resource->pending_paging_fence = 0;
     resource->resident = TRUE;
     return S_OK;
 }
@@ -2332,7 +2341,7 @@ static void APIENTRY osvgpu_destroy_resource(
             HeapFree(GetProcessHeap(), 0, backing);
         }
     }
-    if (resource->resident) {
+    if (resource->resident || resource->residency_reference) {
         D3DDDICB_EVICT evict;
         memset(&evict, 0, sizeof(evict));
         evict.NumAllocations = 1;
