@@ -2226,8 +2226,14 @@ void raster_position(GLdouble x, GLdouble y, GLdouble z)
 
     const auto width = current->viewport_set ? current->viewport_width : current->width;
     const auto height = current->viewport_set ? current->viewport_height : current->height;
-    raster.window[0] = current->viewport_x + (clip[0] / w + 1) * width / 2;
-    raster.window[1] = current->viewport_y + (clip[1] / w + 1) * height / 2;
+    // Apply the viewport scale and bias in window-coordinate precision.
+    // Keeping the scale product in double can place integral positions just
+    // below a pixel boundary, which shifts the subsequent bitmap by one.
+    const GLfloat half_width = width * 0.5f, half_height = height * 0.5f;
+    const GLfloat scaled_x = static_cast<GLfloat>(clip[0] / w) * half_width;
+    const GLfloat scaled_y = static_cast<GLfloat>(clip[1] / w) * half_height;
+    raster.window[0] = scaled_x + (current->viewport_x + half_width);
+    raster.window[1] = scaled_y + (current->viewport_y + half_height);
     const auto [near_z, far_z] = current->depth_range;
     raster.window[2] = near_z + (clip[2] / w + 1) / 2 * (far_z - near_z);
     raster.window[3] = w;
