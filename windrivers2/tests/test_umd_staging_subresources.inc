@@ -1,4 +1,6 @@
 /* SPDX-License-Identifier: MIT */
+#include "staging_mip_copy_pattern.h"
+
 /* Reuse the adapter/context setup, but exercise only resources created by
  * the loaded DDI. The fixture owns kernel allocation and scheduler state. */
 struct staging_mip_allocation {
@@ -11,7 +13,7 @@ struct staging_mip_allocation {
     unsigned locks, unlocks;
 };
 
-static struct staging_mip_allocation staging_mip_allocations[6];
+static struct staging_mip_allocation staging_mip_allocations[8];
 static unsigned staging_mip_count, staging_mip_frees, staging_mip_renders;
 static unsigned staging_mip_nonblocking_exclusive_locks;
 static BOOL staging_mip_reject_render;
@@ -249,6 +251,76 @@ static void test_staging_map_lifetime(D3D10DDI_HDEVICE device,
     puts("Staging map lifetime: odd full chain, both orders, duplicate and failed maps, reuse and one mip passed");
 }
 
+static void verify_staging_mip_copy(D3D10DDI_HDEVICE device,
+    const D3D10DDI_DEVICEFUNCS *funcs, D3D10DDI_HRESOURCE resource,
+    const char *phase, BOOL after_region)
+{
+    for (UINT mip = 0; mip < COPY_MIPS; ++mip) {
+        const UINT width = COPY_WIDTH >> mip, height = COPY_HEIGHT >> mip;
+        D3D10DDI_MAPPED_SUBRESOURCE mapped = {0};
+        funcs->pfnStagingResourceMap(device, resource, mip, D3D10_DDI_MAP_READ, 0, &mapped);
+        assert(mapped.pData && mapped.RowPitch >= width * sizeof(uint32_t));
+        for (UINT y = 0; y < height; ++y) {
+            const BYTE *row = (const BYTE *)mapped.pData + y * mapped.RowPitch;
+            for (UINT x = 0; x < width; ++x) {
+                uint32_t actual;
+                memcpy(&actual, row + x * sizeof(actual), sizeof(actual));
+                const uint32_t expected = staging_copy_expected(mip, x, y, after_region);
+                if (actual != expected)
+                    fprintf(stderr, "%s mip %u (%u,%u) actual=%08x expected=%08x\n",
+                        phase, mip, x, y, actual, expected);
+                assert(actual == expected);
+            }
+        }
+        funcs->pfnStagingResourceUnmap(device, resource, mip);
+        printf("%s mip %u %ux%u RowPitch=%u PASS\n", phase, mip, width, height, mapped.RowPitch);
+    }
+}
+
+static void test_staging_mip_copy(D3D10DDI_HDEVICE device,
+    const D3D10DDI_DEVICEFUNCS *funcs)
+{
+    D3D10DDI_MIPINFO mips[COPY_MIPS] = {0};
+    uint32_t pixels[COPY_MIPS][COPY_HEIGHT][COPY_WIDTH + 3] = {0};
+    D3D10_DDIARG_SUBRESOURCE_UP initial[COPY_MIPS] = {0};
+    for (UINT mip = 0; mip < COPY_MIPS; ++mip) {
+        const UINT width = COPY_WIDTH >> mip, height = COPY_HEIGHT >> mip;
+        mips[mip].TexelWidth = width;
+        mips[mip].TexelHeight = height;
+        mips[mip].TexelDepth = 1;
+        for (UINT y = 0; y < height; ++y)
+            for (UINT x = 0; x < width; ++x)
+                pixels[mip][y][x] = staging_copy_pixel(mip, x, y);
+        initial[mip].pSysMem = pixels[mip];
+        initial[mip].SysMemPitch = sizeof(pixels[mip][0]);
+    }
+    D3D10DDIARG_CREATERESOURCE args = {
+        .pMipInfoList = mips, .pInitialDataUP = initial,
+        .ResourceDimension = D3D10DDIRESOURCE_TEXTURE2D,
+        .Usage = D3D10_DDI_USAGE_STAGING, .MapFlags = D3D10_DDI_CPU_ACCESS_READ,
+        .Format = DXGI_FORMAT_R8G8B8A8_UNORM, .MipLevels = COPY_MIPS, .ArraySize = 1,
+        .SampleDesc = {1, 0},
+    };
+    D3D10DDI_HRESOURCE source = {&msaa_source}, destination = {&msaa_destination};
+    assert(funcs->pfnCalcPrivateResourceSize(device, &args) == sizeof(msaa_source));
+    funcs->pfnCreateResource(device, &args, source, (D3D10DDI_HRTRESOURCE){(HANDLE)16});
+    args.pInitialDataUP = NULL;
+    funcs->pfnCreateResource(device, &args, destination, (D3D10DDI_HRTRESOURCE){(HANDLE)17});
+    assert(staging_mip_count == 8);
+
+    funcs->pfnResourceCopy(device, destination, source);
+    verify_staging_mip_copy(device, funcs, destination, "ResourceCopy", FALSE);
+
+    const D3D10_DDI_BOX box = {COPY_LEFT, COPY_TOP, 0, COPY_RIGHT, COPY_BOTTOM, 1};
+    funcs->pfnResourceCopyRegion(device, destination, COPY_DST_MIP, COPY_DST_X, COPY_DST_Y, 0,
+        source, COPY_SRC_MIP, &box);
+    verify_staging_mip_copy(device, funcs, destination, "ResourceCopyRegion destination", TRUE);
+    verify_staging_mip_copy(device, funcs, source, "ResourceCopyRegion source", FALSE);
+    funcs->pfnDestroyResource(device, destination);
+    funcs->pfnDestroyResource(device, source);
+    assert(staging_mip_frees == 8);
+}
+
 static void test_staging_subresources(D3D10DDI_HDEVICE device,
     const D3D10DDI_DEVICEFUNCS *funcs, const struct staging_busy_runtime *core)
 {
@@ -424,5 +496,8 @@ static void test_staging_subresources(D3D10DDI_HDEVICE device,
     assert(staging_mip_frees == 4);
     assert(core->errors == 1);
     test_staging_map_lifetime(device, funcs, core, args, staging);
+    test_staging_mip_copy(device, funcs);
+    assert(core->errors == 7 && staging_mip_renders == 3 &&
+        staging_mip_nonblocking_exclusive_locks == 5);
     puts("Staging subresources: linear layout, copies, maps, busy isolation and teardown passed");
 }
