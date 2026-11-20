@@ -2,7 +2,7 @@ CC ?= gcc
 CFLAGS ?= -std=c11 -Wall -Wextra -Werror -Iinclude
 BUILD := build
 
-.PHONY: test test-umd win wddm-check wddm wddm-package wgl-extension-package verify-package-certs wddm-status wddm-umd-probe clean FORCE
+.PHONY: test test-umd win wddm-check wddm wddm-package wddm-release wgl-extension-package verify-package-certs wddm-status wddm-umd-probe clean FORCE
 
 FORCE:
 
@@ -163,6 +163,7 @@ OSVGPU_HARDWARE_ID ?= PCI\VEN_10DE&DEV_26B1&SUBSYS_170E10DE
 OSVGPU_CAT_OS ?= _v100_X64_24H2
 OSVGPU_CAT_OS_ATTR ?= 2:10.0
 OPENSSL ?= openssl
+OSVGPU_CA_SERIAL_ARGS ?= -CAcreateserial
 $(BUILD)/osvgpu-test-ca-key.pem:
 	$(OPENSSL) genrsa -out $@ 2048
 $(BUILD)/osvgpu-test-ca.pem: $(OSVGPU_CA_KEY)
@@ -178,7 +179,7 @@ $(BUILD)/osvgpu-test-leaf.csr: $(OSVGPU_KEY)
 	  -addext "extendedKeyUsage=codeSigning" \
 	  -addext "subjectKeyIdentifier=hash"
 $(BUILD)/osvgpu-test-leaf.pem: $(BUILD)/osvgpu-test-leaf.csr $(OSVGPU_CA_CERT) $(OSVGPU_CA_KEY)
-	$(OPENSSL) x509 -req -copy_extensions copy -in "$<" -CA "$(OSVGPU_CA_CERT)" -CAkey "$(OSVGPU_CA_KEY)" -CAcreateserial -out "$@" -days 3650 -sha256
+	$(OPENSSL) x509 -req -copy_extensions copy -in "$<" -CA "$(OSVGPU_CA_CERT)" -CAkey "$(OSVGPU_CA_KEY)" $(OSVGPU_CA_SERIAL_ARGS) -out "$@" -days 3650 -sha256
 $(BUILD)/osvgpu-test-leaf.cer: $(OSVGPU_CERT)
 	$(OPENSSL) x509 -in $< -outform DER -out $@
 $(BUILD)/osvgpu-test-ca.cer: $(OSVGPU_CA_CERT)
@@ -188,6 +189,20 @@ verify-package-certs: $(OSVGPU_CERT_DER) $(OSVGPU_CA_DER)
 	test -f "$(OSVGPU_KEY)"
 	$(OPENSSL) x509 -in "$(OSVGPU_CERT)" -outform DER | cmp - "$(OSVGPU_CERT_DER)"
 	$(OPENSSL) x509 -in "$(OSVGPU_CA_CERT)" -outform DER | cmp - "$(OSVGPU_CA_DER)"
+
+# Produce a new, independently verifiable archive from a clean source revision.
+OSVGPU_RELEASE_DIR ?= out/osvgpu-wddm-release
+# Keep the caller's existing signing key. Leave default certificates and CA
+# key to the isolated build, while resolving caller-supplied paths here.
+release_override = $(if $(filter-out file undefined,$(origin $(1))),$(abspath $($(1))))
+wddm-release:
+	+python3 tools/package_wddm_release.py "$(OSVGPU_RELEASE_DIR)" "$(OPENSSL)" "$(MAKE)" \
+	  "$(abspath $(OSVGPU_KEY))" "$(call release_override,OSVGPU_CERT)" \
+	  "$(call release_override,OSVGPU_CA_CERT)" "$(call release_override,OSVGPU_CA_KEY)" \
+	  "$(call release_override,OSVGPU_CERT_DER)" "$(call release_override,OSVGPU_CA_DER)" \
+	  "OSVGPU_CATGEN=$(abspath $(OSVGPU_CATGEN))" "SDK_SHARED=$(abspath $(SDK_SHARED))" \
+	  "SDK_UM=$(abspath $(SDK_UM))" "WDK_SHARED=$(abspath $(WDK_SHARED))" \
+	  "WDK_KM=$(abspath $(WDK_KM))" "WDK_UM=$(abspath $(WDK_UM))" "WDK_KM_LIB=$(abspath $(WDK_KM_LIB))"
 
 wddm-package: $(WDDM_OUTPUTS) $(BUILD)/osvgpu-wddm-umd.dll $(BUILD)/osvgpu-install-wddm.exe $(BUILD)/osvgpu-wddm-status.exe $(BUILD)/osvgpu-copy-escape.exe $(BUILD)/osvgpu-graphics-clear-test.exe $(BUILD)/osvgpu-d3d10-clear-test.exe $(BUILD)/osvgpu-d3d10-present-test.exe verify-package-certs src/kmd/osvgpu-wddm.inf tools/stage_shader_compiler.py tools/check_umd_exports.py tools/check_miniport_sections.py
 	python3 tools/check_miniport_sections.py $(BUILD)/osvgpu-wddm.sys

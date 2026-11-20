@@ -167,6 +167,50 @@ signed SYS used for crash analysis or Microsoft signing review. Compare
 the CodeView GUID and age from `llvm-readobj --coff-debug-directory`
 with `llvm-pdbutil dump -summary` before pairing them.
 
+For a signed release archive, run `make wddm-release` with the same SDK,
+WDK, compiler payload, catalog generator, and signing inputs as
+`wddm-package`. Use absolute paths in `OSVGPU_COMPILER_STAGE_ARGS` and
+for external tool or flag overrides that refer to files. The release target
+requires a clean tracked Git checkout. It exports the pinned `windrivers2`
+tree into private scratch and builds there with an empty build directory.
+Pass the path to an existing signing key via `OSVGPU_KEY`, or use the
+key in the caller's `BUILD` directory. Omitted certificate and CA key paths
+use the isolated build's defaults. Set the PEM and DER paths explicitly
+to reuse an established publisher and CA.
+
+The archive contains `wddm/`, `SOURCE-REVISION`, `DRIVER-VER`, and a detached
+CMS signature over `SHA256SUMS`. The manifest covers the final packaged
+bytes, including the catalog, signed binaries, compiler inputs manifest and
+any PDB. The source revision identifies the tracked project files. The
+SDK/WDK headers and libraries, compiler toolchain and flags, catalog generator,
+external compiler inputs and signing tools are separate inputs. Hashes in the
+compiler inputs manifest describe its own staging inputs before signing.
+
+Set `OSVGPU_RELEASE_DIR` to a new directory on a Linux filesystem supporting
+`renameat2` with `RENAME_NOREPLACE`. Publication moves the complete verified
+archive into place atomically and fails if the destination already exists.
+If termination interrupts the build before publication, retry at the same
+destination. After the terminated build and its children have exited, remove
+its leftover private `.wddm-release-*` scratch directory from the destination's
+parent. It can contain the generated test CA key.
+
+From the archive root, verify with the publisher certificate and CA
+obtained from the release trust record, then check the package hashes.
+
+```sh
+openssl cms -verify -binary -inform DER -in SHA256SUMS.p7s \
+  -content SHA256SUMS -nointern -certfile /trusted/publisher.pem \
+  -CAfile /trusted/root.pem -purpose any -out /dev/null
+sha256sum --strict --check SHA256SUMS
+sha256sum SHA256SUMS
+cat DRIVER-VER SOURCE-REVISION
+```
+
+Record the manifest SHA-256 with results. To identify a copy of a package,
+match its INF, SYS, UMD and catalog SHA-256 values against the authenticated
+manifest before reading the source revision. Multiple builds can share
+one `DriverVer`.
+
 `.273` validates ordered region and full-resource copies on hardware: all
 1024 sampled pixels match after GPU and staging source overwrites. Nine
 texture and six indexed regression cases also pass. Nonblocking Map now
