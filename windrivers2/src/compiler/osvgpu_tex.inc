@@ -30,7 +30,8 @@ static bool osvgpu_sample_xyz_supported(nir_builder *b, const nir_tex_instr *tex
             if (!nir_scalar_is_const(x) || !nir_scalar_is_const(y))
                 return false;
             const int64_t dx = nir_scalar_as_int(x), dy = nir_scalar_as_int(y);
-            if (dx < -1 || dx > 1 || dy < -1 || dy > 1 || (dx && dy))
+            /* Stock separable blur kernels reach 15 taps (offsets -7 through 7). */
+            if (dx < -7 || dx > 7 || dy < -7 || dy > 7 || (dx && dy))
                 return false;
             break;
         }
@@ -103,7 +104,7 @@ static bool osvgpu_lower_texture(nir_builder *b,nir_instr *instr,void *data)
             return false;
         }
     }
-    /* The three-tap variance blur uses one signed texel offset on t5/s5. */
+    /* The separable variance blur uses signed axial offsets on t5/s5. */
     if (tex->is_array && nir_tex_instr_src_index(tex, nir_tex_src_offset) >= 0 &&
         (t != 5 || !sv || s != 5)) {
         usage->invalid = true;
