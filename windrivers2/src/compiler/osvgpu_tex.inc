@@ -20,6 +20,20 @@ static bool osvgpu_sample_xyz_supported(nir_builder *b, const nir_tex_instr *tex
     unsigned gradients = 0;
     for (unsigned i = 0; i < tex->num_srcs; i++) {
         switch (tex->src[i].src_type) {
+        case nir_tex_src_offset: {
+            if (!tex->is_array || explicit_gradients)
+                return false;
+            nir_def *offset = tex->src[i].src.ssa;
+            if (offset->num_components != 2 || offset->bit_size != 32)
+                return false;
+            nir_scalar x = {offset, 0}, y = {offset, 1};
+            if (!nir_scalar_is_const(x) || !nir_scalar_is_const(y))
+                return false;
+            const int64_t dx = nir_scalar_as_int(x), dy = nir_scalar_as_int(y);
+            if (dx < -1 || dx > 1 || dy < -1 || dy > 1 || (dx && dy))
+                return false;
+            break;
+        }
         case nir_tex_src_coord:
         case nir_tex_src_texture_deref:
         case nir_tex_src_sampler_deref:
@@ -80,6 +94,12 @@ static bool osvgpu_lower_texture(nir_builder *b,nir_instr *instr,void *data)
         usage->invalid=true;return false;
     }
     unsigned t=tv->data.binding,s=sv?sv->data.binding:0;
+    /* The three-tap variance blur uses one signed texel offset on t5/s5. */
+    if (tex->is_array && nir_tex_instr_src_index(tex, nir_tex_src_offset) >= 0 &&
+        (t != 5 || !sv || s != 5)) {
+        usage->invalid = true;
+        return false;
+    }
     const uint32_t bit = 1u << (t % 32);
     const unsigned word = t / 32;
     if ((usage->resources[word] & bit) &&
