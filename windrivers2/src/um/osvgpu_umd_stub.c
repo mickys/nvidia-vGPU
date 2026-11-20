@@ -2197,8 +2197,15 @@ static SIZE_T APIENTRY osvgpu_calc_private_resource_size(
     /* Optional primaries use copy presentation; mandatory primaries use
      * the standard-allocation path, with VidMm-owned scanout backing. */
     if ((args->pPrimaryDesc != NULL || (args->BindFlags & D3D10_DDI_BIND_PRESENT)) &&
-        !OSVGPU_ESCAPE_FORMAT_IS_RGBA8(args->Format))
-        return (SIZE_T)-1;
+        !OSVGPU_ESCAPE_FORMAT_IS_RGBA8(args->Format)) {
+        /* A copy-presented sRGB buffer keeps its typed view and stores encoded
+         * bytes in linear RGBA8 backing. Mandatory scanout stays UNORM. */
+        if (!osvgpu_rgba8_is_srgb(args->Format) ||
+            !(args->BindFlags & D3D10_DDI_BIND_RENDER_TARGET) ||
+            (args->pPrimaryDesc != NULL &&
+             !(args->pPrimaryDesc->Flags & DXGI_DDI_PRIMARY_OPTIONAL)))
+            return (SIZE_T)-1;
+    }
     if (args->pPrimaryDesc != NULL &&
         (!(args->BindFlags & D3D10_DDI_BIND_PRESENT) ||
          args->Usage != D3D10_DDI_USAGE_DEFAULT ||
