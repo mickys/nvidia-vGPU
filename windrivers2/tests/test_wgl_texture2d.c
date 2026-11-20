@@ -3,6 +3,7 @@
 #include <windows.h>
 #include <GL/gl.h>
 #include <GL/glext.h>
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -65,6 +66,9 @@ GL(env_f, void, (GLenum target, GLenum name, GLfloat val), (target, name, val), 
 GL(env_i, void, (GLenum target, GLenum name, GLint val), (target, name, val), TEX_ENV_I)
 GL(image, void, (GLenum t, GLint l, GLint f, GLsizei w, GLsizei h, GLint b, GLenum pf,
                  GLenum type, const void *p), (t,l,f,w,h,b,pf,type,p), TEX_IMAGE2D)
+GL(sub_image, void, (GLenum t, GLint l, GLint x, GLint y, GLsizei w, GLsizei h,
+                     GLenum f, GLenum type, const void *p),
+   (t,l,x,y,w,h,f,type,p), TEX_SUB_IMAGE2D)
 GL(store, void, (GLenum name, GLint val), (name,val), PIXEL_STORE_I)
 GL(viewport, void, (GLint x, GLint y, GLsizei w, GLsizei h), (x,y,w,h), VIEWPORT)
 GL(clear_color, void, (GLfloat r, GLfloat g, GLfloat b, GLfloat a), (r,g,b,a), CLEAR_COLOR)
@@ -126,9 +130,9 @@ static void corner(float x, float y, float s, float t)
 }
 
 /* A screen-aligned quad with a controlled texture-coordinate gradient. */
-static void textured_quad(GLfloat lo, GLfloat hi, GLfloat modulation)
+static void textured_quad_size(GLsizei size, GLfloat lo, GLfloat hi, GLfloat modulation)
 {
-    viewport(0, 0, 64, 64);
+    viewport(0, 0, size, size);
     clear_color(0, 0, 0, 0);
     clear(GL_COLOR_BUFFER_BIT);
     color(modulation, 1, modulation, 1);
@@ -139,6 +143,11 @@ static void textured_quad(GLfloat lo, GLfloat hi, GLfloat modulation)
     corner(-1, 1, lo, hi);
     end();
     expect_error(GL_NO_ERROR);
+}
+
+static void textured_quad(GLfloat lo, GLfloat hi, GLfloat modulation)
+{
+    textured_quad_size(64, lo, hi, modulation);
 }
 
 static void quad(BOOL center, GLfloat modulation)
@@ -156,6 +165,99 @@ static const GLubyte white[4] = {255, 255, 255, 255};
 static const GLubyte replacement[4] = {19, 53, 211, 113};
 static const GLubyte isolated[4] = {178, 42, 39, 81};
 static const GLubyte padded[16] = {19, 53, 211, 113, 253, 253, 253, 253, 178, 42, 39, 81};
+
+static void shared_sub_image(const struct contexts *ctx, BOOL pixels, GLuint previous)
+{
+    static const GLubyte rgb_rows[2][8] = {
+        {255, 0, 0, 99, 99, 99, 99, 99}, {0, 255, 0, 78, 78, 78, 78, 78}
+    };
+    static const GLubyte rgba_rows[2][8] = {
+        {0, 0, 255, 17, 99, 99, 99, 99}, {255, 255, 255, 51, 78, 78, 78, 78}
+    };
+    static const GLubyte red[4] = {255, 0, 0, 255}, green[4] = {0, 255, 0, 255};
+    static const GLubyte black[4] = {0, 0, 0, 0}, opaque_black[4] = {0, 0, 0, 255};
+    GLuint name;
+    select_context(ctx, 0);
+    gen(1, &name);
+    bind(GL_TEXTURE_2D, name);
+    for (GLint level = 0; level < 4; ++level)
+        image(GL_TEXTURE_2D, level, GL_RGBA8, 8 >> level, 8 >> level, 0,
+              GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+    filters(GL_NEAREST);
+    param(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST_MIPMAP_NEAREST);
+    store(GL_UNPACK_ALIGNMENT, 8);
+    expect_error(GL_NO_ERROR);
+
+    select_context(ctx, 1);
+    bind(GL_TEXTURE_2D, name);
+    if (pixels) {
+        textured_quad_size(4, 0, 1, 1);
+        pixel("shared cached mip before update", 1, 1, black, 0);
+    }
+    select_context(ctx, 0);
+    sub_image(GL_TEXTURE_2D, 1, 1, 1, 1, 2, GL_RGB, GL_UNSIGNED_BYTE, rgb_rows);
+    expect_error(GL_NO_ERROR);
+    if (pixels) {
+        select_context(ctx, 1);
+        textured_quad_size(4, 0, 1, 1);
+        pixel("shared RGB update", 1, 1, red, 0);
+        pixel("shared RGB update padded second row", 1, 2, green, 0);
+        pixel("shared neighbor before RGBA update", 2, 1, black, 0);
+        select_context(ctx, 0);
+    }
+    sub_image(GL_TEXTURE_2D, 1, 2, 1, 1, 2, GL_RGBA, GL_UNSIGNED_BYTE, rgba_rows);
+    expect_error(GL_NO_ERROR);
+    sub_image(GL_TEXTURE_2D, 1, 4, 4, 0, 0, GL_RGB, GL_UNSIGNED_BYTE, NULL);
+    expect_error(GL_NO_ERROR);
+    sub_image(GL_TEXTURE_2D, 1, 3, 1, 2, 2, GL_RGBA, GL_UNSIGNED_BYTE, rgba_rows);
+    expect_error(GL_INVALID_VALUE);
+    sub_image(GL_TEXTURE_2D, 1, 1, INT_MAX, 1, 2, GL_RGBA, GL_UNSIGNED_BYTE, rgba_rows);
+    expect_error(GL_INVALID_VALUE);
+    sub_image(GL_TEXTURE_2D, 1, 1, 1, INT_MAX, 2, GL_RGBA, GL_UNSIGNED_BYTE, rgba_rows);
+    expect_error(GL_INVALID_VALUE);
+    sub_image(GL_TEXTURE_2D, 1, -1, 1, 1, 2, GL_RGBA, GL_UNSIGNED_BYTE, rgba_rows);
+    expect_error(GL_INVALID_VALUE);
+    sub_image(GL_TEXTURE_2D, 4, 0, 0, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, rgba_rows);
+    expect_error(GL_INVALID_OPERATION);
+
+    select_context(ctx, 1);
+    if (pixels) {
+        textured_quad_size(4, 0, 1, 1);
+        for (int y = 0; y < 4; ++y) {
+            for (int x = 0; x < 4; ++x) {
+                const GLubyte *expected = black;
+                if (x == 1 && (y == 1 || y == 2))
+                    expected = y == 1 ? red : green;
+                if (x == 2 && (y == 1 || y == 2))
+                    expected = rgba_rows[y - 1];
+                pixel("shared updated mip and neighbors", x, y, expected, 0);
+            }
+        }
+        quad(FALSE, 1);
+        pixel("base level preserved", 16, 16, black, 0);
+    }
+
+    select_context(ctx, 0);
+    image(GL_TEXTURE_2D, 0, GL_RGB8, 4, 4, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+    filters(GL_NEAREST);
+    sub_image(GL_TEXTURE_2D, 0, 1, 1, 1, 2, GL_RGBA, GL_UNSIGNED_BYTE, rgba_rows);
+    expect_error(GL_NO_ERROR);
+    select_context(ctx, 1);
+    if (pixels) {
+        textured_quad_size(4, 0, 1, 1);
+        const GLubyte blue[4] = {0, 0, 255, 255};
+        pixel("RGBA input to RGB image", 1, 1, blue, 0);
+        pixel("RGBA input to RGB image padded second row", 1, 2, white, 0);
+        pixel("RGB neighbor preserves opaque alpha", 2, 2, opaque_black, 0);
+    }
+    bind(GL_TEXTURE_2D, previous);
+    select_context(ctx, 0);
+    remove_names(1, &name);
+    bind(GL_TEXTURE_2D, previous);
+    store(GL_UNPACK_ALIGNMENT, 4);
+    expect_error(GL_NO_ERROR);
+    puts("PASS partial texture update validation and shared mip");
+}
 
 static void mip_sample(BOOL pixels, GLfloat span, const char *label,
                        const GLubyte expected[4], int tolerance)
@@ -551,6 +653,9 @@ int main(int argc, char **argv)
         quad(FALSE, 1);
         pixel("shared initial", 16, 16, atlas[0], 0);
     }
+
+    const struct contexts shared = {.dc = dc, .icd = {a, b}, .set = DrvSetContext};
+    shared_sub_image(&shared, pixels, id);
 
     SELECT(a);
     store(GL_UNPACK_ALIGNMENT, 8);

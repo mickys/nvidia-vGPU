@@ -1665,6 +1665,27 @@ void APIENTRY tex_env_i(GLenum target, GLenum parameter, GLint value)
     tex_env_f(target, parameter, static_cast<GLfloat>(value));
 }
 
+void unpack_texture_rows(GLubyte *destination, size_t row_bytes, GLsizei width,
+                         GLsizei height, bool rgb, GLenum format, const GLvoid *pixels)
+{
+    const size_t components = format == GL_RGB ? 3 : 4;
+    const size_t mask = current->unpack_alignment - 1;
+    const size_t pitch = (width * components + mask) & ~mask;
+    const auto *source = static_cast<const GLubyte *>(pixels);
+    for (GLsizei y = 0; y < height; ++y) {
+        auto *row = destination + y * row_bytes;
+        const auto *input = source + y * pitch;
+        if (!rgb && components == 4) {
+            memcpy(row, input, width * 4);
+        } else {
+            for (GLsizei x = 0; x < width; ++x) {
+                memcpy(row + x * 4, input + x * components, 3);
+                row[x * 4 + 3] = 255;
+            }
+        }
+    }
+}
+
 void APIENTRY tex_image2d(GLenum target, GLint level, GLint internal_format,
                           GLsizei width, GLsizei height, GLint border,
                           GLenum format, GLenum type, const GLvoid *pixels)
@@ -1696,23 +1717,8 @@ void APIENTRY tex_image2d(GLenum target, GLint level, GLint internal_format,
         set_error(GL_OUT_OF_MEMORY);
         return;
     }
-    const size_t components = format == GL_RGB ? 3 : 4;
     if (pixels) {
-        const size_t mask = current->unpack_alignment - 1;
-        const size_t pitch = (width * components + mask) & ~mask;
-        auto *source = static_cast<const GLubyte *>(pixels);
-        for (GLsizei y = 0; y < height; ++y) {
-            auto *row = rgba + y * row_bytes;
-            const auto *input = source + y * pitch;
-            if (!rgb && components == 4) {
-                memcpy(row, input, row_bytes);
-            } else {
-                for (GLsizei x = 0; x < width; ++x) {
-                    memcpy(row + x * 4, input + x * components, 3);
-                    row[x * 4 + 3] = 255;
-                }
-            }
-        }
+        unpack_texture_rows(rgba, row_bytes, width, height, rgb, format, pixels);
     } else {
         memset(rgba, 0, row_bytes * height);
         if (rgb)
@@ -1728,6 +1734,54 @@ void APIENTRY tex_image2d(GLenum target, GLint level, GLint internal_format,
     upload.height = height;
     upload.format = rgb ? GL_RGB : GL_RGBA;
     image.revision = InterlockedIncrement64(&image_revision);
+}
+
+void APIENTRY tex_sub_image2d(GLenum target, GLint level, GLint x, GLint y,
+                              GLsizei width, GLsizei height, GLenum format,
+                              GLenum type, const GLvoid *pixels)
+{
+    if (!outside_primitive())
+        return;
+    if (target != GL_TEXTURE_2D || (format != GL_RGB && format != GL_RGBA) ||
+        type != GL_UNSIGNED_BYTE) {
+        set_error(GL_INVALID_ENUM);
+        return;
+    }
+    if (level < 0 || level >= static_cast<GLint>(max_texture_levels) ||
+        x < 0 || y < 0 || width < 0 || height < 0) {
+        set_error(GL_INVALID_VALUE);
+        return;
+    }
+    if (current->compiling) {
+        set_error(GL_INVALID_OPERATION);
+        return;
+    }
+
+    ListLock<true> lock(current->list_space->texture_lock);
+    auto &texture = current->texture();
+    auto &image = texture.levels[level];
+    if (!image.rgba) {
+        set_error(GL_INVALID_OPERATION);
+        return;
+    }
+    if (width > static_cast<GLsizei>(image.width) || height > static_cast<GLsizei>(image.height) ||
+        x > static_cast<GLint>(image.width) - width ||
+        y > static_cast<GLint>(image.height) - height) {
+        set_error(GL_INVALID_VALUE);
+        return;
+    }
+    if (!width || !height)
+        return;
+    if (!pixels) {
+        set_error(GL_INVALID_VALUE);
+        return;
+    }
+
+    const size_t row_bytes = image.width * 4;
+    unpack_texture_rows(image.rgba + y * row_bytes + x * 4, row_bytes, width, height,
+                        image.format == GL_RGB, format, pixels);
+    // Every sharing context must rebuild its cached immutable texture on next use.
+    texture.revision = InterlockedIncrement64(&image_revision);
 }
 
 void APIENTRY vertex4f(GLfloat x, GLfloat y, GLfloat z, GLfloat w)
@@ -2408,6 +2462,7 @@ const osvgpu_gl_dispatch &dispatch()
         entries.slots[OSVGPU_GL_TEX_COORD2FV] = reinterpret_cast<PROC>(tex_coord2fv);
         entries.slots[OSVGPU_GL_TEX_PARAMETER_F] = reinterpret_cast<PROC>(tex_parameter_f);
         entries.slots[OSVGPU_GL_TEX_PARAMETER_I] = reinterpret_cast<PROC>(tex_parameter_i);
+        entries.slots[OSVGPU_GL_TEX_SUB_IMAGE2D] = reinterpret_cast<PROC>(tex_sub_image2d);
         entries.slots[OSVGPU_GL_TEX_IMAGE2D] = reinterpret_cast<PROC>(tex_image2d);
         entries.slots[OSVGPU_GL_TEX_ENV_F] = reinterpret_cast<PROC>(tex_env_f);
         entries.slots[OSVGPU_GL_TEX_ENV_I] = reinterpret_cast<PROC>(tex_env_i);

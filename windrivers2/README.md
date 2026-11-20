@@ -38,7 +38,8 @@ Incomplete textures leave the primary color unchanged. The texture input
 is linear RGBA8 after upload conversion. On the sRGB-capable window format,
 framebuffer sRGB controls output encoding.
 
-This subset covers full image replacement. Subimages, automatic mip generation,
+Full image replacement and rectangular updates of allocated levels use the
+same upload formats and unpack alignment. Automatic mip generation,
 texture matrices, texture coordinate arrays, other texture targets and
 environment modes, and image or parameter commands inside display lists
 remain unsupported.
