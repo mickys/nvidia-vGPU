@@ -5,6 +5,7 @@
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
+#include <wchar.h>
 
 enum { width = 32, height = 16 };
 
@@ -990,15 +991,25 @@ static BOOL check_draw_and_swap(HWND wnd, HDC dc, unsigned frames)
     return TRUE;
 }
 
-static BOOL check_icd(void)
+static BOOL check_icd(const char *renderer)
 {
+    // The OSVGPU ICD returns GL_RENDERER directly from static DLL storage.
+    HMODULE icd;
+    if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                            GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                            (LPCWSTR)renderer, &icd)) {
+        fputs("Current GL_RENDERER address does not identify an ICD image\n", stderr);
+        return FALSE;
+    }
     WCHAR path[32768], expected[32768];
-    HMODULE icd = GetModuleHandleW(L"osvgpu-gl-icd.dll");
-    if (!icd)
-        return win32_failure("GetModuleHandleW(osvgpu-gl-icd.dll)", GetLastError());
     const DWORD length = GetModuleFileNameW(icd, path, ARRAYSIZE(path));
     if (!length || length >= ARRAYSIZE(path))
         return win32_failure("GetModuleFileNameW(ICD)", GetLastError());
+    const WCHAR *name = wcsrchr(path, L'\\');
+    if (!name || _wcsicmp(name + 1, L"osvgpu-gl-icd.dll") != 0) {
+        fprintf(stderr, "Unexpected current GL_RENDERER image: %ls\n", path);
+        return FALSE;
+    }
     printf("ICD=%ls\n", path);
 
     SetLastError(ERROR_SUCCESS);
@@ -1012,7 +1023,7 @@ static BOOL check_icd(void)
         fputs("OSVGPU_EXPECT_ICD must name an absolute Windows DLL path\n", stderr);
         return FALSE;
     }
-    if (GetModuleHandleW(expected) != icd) {
+    if (CompareStringOrdinal(expected, -1, path, -1, TRUE) != CSTR_EQUAL) {
         fprintf(stderr, "Loaded ICD path mismatch, expected=%ls actual=%ls\n", expected, path);
         return FALSE;
     }
@@ -1107,7 +1118,7 @@ int main(int argc, char **argv)
                 expected_renderer, pfd.dwFlags);
         goto done;
     }
-    if (!generic && !check_icd())
+    if (!generic && !check_icd(renderer))
         goto done;
     const DWORD required = PFD_DRAW_TO_WINDOW | PFD_SUPPORT_OPENGL | PFD_DOUBLEBUFFER;
     if (gdi && ((pfd.dwFlags & required) != required || pfd.iPixelType != PFD_TYPE_RGBA ||
