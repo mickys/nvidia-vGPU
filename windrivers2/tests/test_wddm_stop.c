@@ -72,6 +72,28 @@ static void osvgpu_wddm_record_qword(PCWSTR name, ULONGLONG value)
     UNREFERENCED_PARAMETER(value);
 }
 
+static unsigned restart_records;
+static ULONG restart_status, restart_target;
+
+/* Intercept only the registry write; extract the real telemetry formatter. */
+static void osvgpu_wddm_record_value(PCWSTR name, ULONG type,
+    const void *data, ULONG bytes)
+{
+    struct {
+        ULONGLONG time_100ns;
+        ULONG version, status, uid, state, action, reserved;
+    } record;
+
+    CHECK(!wcscmp(name, L"StopReleasePostDisplayTrace"));
+    CHECK(type == REG_BINARY && bytes == sizeof(record));
+    RtlCopyMemory(&record, data, sizeof(record));
+    CHECK(record.time_100ns == 1 && record.version == 1 &&
+          !record.state && !record.action && !record.reserved);
+    restart_status = record.status;
+    restart_target = record.uid;
+    ++restart_records;
+}
+
 static volatile LONG osvgpu_wddm_source_visibility_count;
 static volatile LONG osvgpu_wddm_device_descriptor_sequence;
 static volatile LONG osvgpu_wddm_child_callback_count;
@@ -689,7 +711,14 @@ static void check_stop(BOOLEAN post, BOOLEAN remove_without_stop)
     adapter.graphics_completion_timer = (PEX_TIMER)&completion;
     adapter.graphics_submit_active = 1;
     adapter.preempt_pending = TRUE;
+    /* Model a published, unretired head without a doorbell or timeout. */
     adapter.graphics_queue_count = 1;
+    adapter.graphics_queue[0].fence_id = 7;
+    adapter.graphics_pending_fence_id = 7;
+    adapter.graphics_completed_fence_id = 6;
+    adapter.graphics_last_published_packet = 70;
+    adapter.graphics_last_completed_packet = 60;
+    const unsigned reports_before = reports, dpcs_before = dpc_requests;
     adapter.graphics_snapshot_work_queued = 1;
     adapter.graphics_timeout_work_pending = 1;
     adapter.graphics_snapshot_work_item = (PIO_WORKITEM)&snapshot;
@@ -707,10 +736,19 @@ static void check_stop(BOOLEAN post, BOOLEAN remove_without_stop)
 
     if (post) {
         RtlFillMemory(&info, sizeof(info), 0xa5);
+        restart_records = 0;
         CHECK(release_post(&adapter, 0, &info) == STATUS_NOT_SUPPORTED);
+        CHECK(restart_records == 1 && restart_status == (ULONG)STATUS_NOT_SUPPORTED &&
+              restart_target == 0);
         CHECK(release_post(NULL, 0, &info) == STATUS_INVALID_PARAMETER);
+        CHECK(restart_records == 2 && restart_status == (ULONG)STATUS_INVALID_PARAMETER &&
+              restart_target == 0);
         CHECK(release_post(&adapter, 1, &info) == STATUS_INVALID_PARAMETER);
+        CHECK(restart_records == 3 && restart_status == (ULONG)STATUS_INVALID_PARAMETER &&
+              restart_target == 1);
         CHECK(release_post(&adapter, 0, NULL) == STATUS_INVALID_PARAMETER);
+        CHECK(restart_records == 4 && restart_status == (ULONG)STATUS_INVALID_PARAMETER &&
+              restart_target == 0);
         for (SIZE_T byte = 0; byte < sizeof(info); ++byte)
             CHECK(((PUCHAR)&info)[byte] == 0xa5);
         CHECK(!timers && !flushes && !waits && !unmaps && !pages);
@@ -729,6 +767,10 @@ static void check_stop(BOOLEAN post, BOOLEAN remove_without_stop)
     CHECK(flushes == (remove_without_stop ? 1u : 3u));
     CHECK(pages == (post ? 0u : 1u) && items == 2 && contexts == 1);
     CHECK(adapter.graphics_restart_blocked && !adapter.graphics_submit_active);
+    CHECK(!adapter.graphics_queue_count && !adapter.graphics_queue_head);
+    CHECK(adapter.graphics_pending_fence_id == 7 && adapter.graphics_completed_fence_id == 6 &&
+          adapter.graphics_last_published_packet == 70 && adapter.graphics_last_completed_packet == 60);
+    CHECK(reports == reports_before && dpc_requests == dpcs_before);
     CHECK(adapter.send_page == &send && adapter.recv_page == &recv);
     CHECK(adapter.message_page == (post ? &message : NULL));
     CHECK(adapter.graphics_push_page == &push && adapter.graphics_userd_page == &userd &&

@@ -41,6 +41,7 @@ for signature in (
     "static void osvgpu_wddm_record_teardown_status(",
     "static NTSTATUS NTAPI osvgpu_wddm_stop_device(",
     "static NTSTATUS NTAPI osvgpu_wddm_remove_device(",
+    "static void osvgpu_wddm_record_restart_callback(",
     "static NTSTATUS APIENTRY osvgpu_wddm_stop_and_release_post_display(",
     "static NTSTATUS APIENTRY osvgpu_wddm_system_display_enable(",
 ):
