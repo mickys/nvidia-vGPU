@@ -10,7 +10,7 @@ import re
 
 parser = argparse.ArgumentParser()
 parser.add_argument('--inf', required=True, type=Path)
-parser.add_argument('--kind', required=True, choices=('kmd', 'umd'))
+parser.add_argument('--kind', required=True, choices=('kmd', 'umd', 'wgl'))
 parser.add_argument('--output', required=True, type=Path)
 args = parser.parse_args()
 match = re.search(r'^DriverVer\s*=\s*[^,\r\n]+,\s*(\d+)\.(\d+)\.(\d+)\.(\d+)\s*$',
@@ -23,8 +23,11 @@ if any(value > 65535 for value in version):
 file_version = '.'.join(map(str, version))
 product = (0, 1, 0, version[-1])
 product_version = '.'.join(map(str, product))
-filename = 'osvgpu-wddm.sys' if args.kind == 'kmd' else 'osvgpu-wddm-umd.dll'
-description = 'OSVGPU experimental WDDM miniport' if args.kind == 'kmd' else 'OSVGPU experimental Direct3D UMD'
+filename, description = {
+    'kmd': ('osvgpu-wddm.sys', 'OSVGPU experimental WDDM miniport'),
+    'umd': ('osvgpu-wddm-umd.dll', 'OSVGPU experimental Direct3D UMD'),
+    'wgl': ('osvgpu-gl-icd.dll', 'OSVGPU experimental OpenGL ICD'),
+}[args.kind]
 file_type = 'VFT_DRV' if args.kind == 'kmd' else 'VFT_DLL'
 subtype = 'VFT2_DRV_DISPLAY' if args.kind == 'kmd' else 'VFT2_UNKNOWN'
 text = f'''// Generated from the project's INF; do not edit build output.

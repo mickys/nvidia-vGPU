@@ -178,6 +178,9 @@ WINRC ?= x86_64-w64-mingw32-windres
 $(BUILD)/%-version.rc: src/kmd/osvgpu-wddm.inf tools/gen_windows_version.py
 	python3 tools/gen_windows_version.py --inf $< --kind $* --output $@
 
+$(BUILD)/wgl-version.rc: src/kmd/osvgpu-wgl.inf tools/gen_windows_version.py
+	python3 tools/gen_windows_version.py --inf $< --kind wgl --output $@
+
 $(BUILD)/%-version.obj: $(BUILD)/%-version.rc
 	$(WINRC) -O coff -i $< -o $@
 
@@ -573,11 +576,11 @@ $(BUILD)/osvgpu-d3d10-buffer-test.exe: src/um/osvgpu_d3d10_buffer_test.cpp src/u
 	$(CLANGXX) --target=x86_64-w64-windows-gnu -std=c++17 -Wall -Wextra -Werror \
 	  -fno-exceptions -fno-rtti -nostdlib++ -o $@ $< -ld3d10 -ldxgi
 
-$(BUILD)/osvgpu-gl-icd.dll: src/um/osvgpu_gl_icd.cpp src/um/osvgpu_gl_icd_abi.h
+$(BUILD)/osvgpu-gl-icd.dll: src/um/osvgpu_gl_icd.cpp src/um/osvgpu_gl_icd_abi.h $(BUILD)/wgl-version.obj
 	mkdir -p $(BUILD)
 	# Pin the PE timestamp and preferred base independently of the output path.
 	$(WINCXX) -std=c++17 -Wall -Wextra -Werror -Wno-cast-function-type -static \
-	  -fno-exceptions -fno-rtti -shared -Wl,--no-insert-timestamp,--image-base,0x2f9940000 -o $@ $< -ld3d11 -ldxgi -lgdi32
+	  -fno-exceptions -fno-rtti -shared -Wl,--no-insert-timestamp,--image-base,0x2f9940000 -o $@ $< $(BUILD)/wgl-version.obj -ld3d11 -ldxgi -lgdi32
 
 $(BUILD)/osvgpu-wgl-test.exe: src/um/osvgpu_wgl_test.c
 	mkdir -p $(BUILD)
