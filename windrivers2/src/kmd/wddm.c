@@ -2146,7 +2146,7 @@ static NTSTATUS osvgpu_wddm_submit_graphics_clear(
     ULONG gp_put;
     uint32_t next_put;
     ULONG attempt;
-    NTSTATUS status = STATUS_IO_TIMEOUT;
+    NTSTATUS status;
     ULONGLONG reject_mask = 0;
 
     if (adapter == NULL) reject_mask |= 1ull << 0;
@@ -2269,6 +2269,7 @@ static NTSTATUS osvgpu_wddm_submit_graphics_clear(
     WRITE_REGISTER_ULONG((PULONG)((PUCHAR)adapter->bar0 +
         OSVGPU_USERMODE_DOORBELL), adapter->graphics_work_token);
 
+    status = STATUS_IO_TIMEOUT;
     for (attempt = 0; attempt < 200; ++attempt) {
         LARGE_INTEGER delay;
         ULONG semaphore;
