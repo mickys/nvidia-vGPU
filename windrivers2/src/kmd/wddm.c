@@ -154,6 +154,7 @@ typedef struct osvgpu_wddm_adapter {
     volatile LONG graphics_submit_active;
     BOOLEAN graphics_restart_blocked;
     KSPIN_LOCK graphics_submit_lock;
+    BOOLEAN graphics_accepting_submissions; /* protected by graphics_submit_lock */
 #if OSVGPU_EXPERIMENTAL_CLEAR_REFERENCE
     LIST_ENTRY clear_reference_allocations;
     ULONGLONG clear_reference_sequence;
@@ -3010,6 +3011,10 @@ static NTSTATUS NTAPI osvgpu_wddm_start_device(
     osvgpu_wddm_record_qword(L"StartDeviceChildCountTrace",
                              *number_of_children);
     osvgpu_wddm_record_start_trace(0, STATUS_SUCCESS);
+    KIRQL irql;
+    KeAcquireSpinLock(&adapter->graphics_submit_lock, &irql);
+    adapter->graphics_accepting_submissions = TRUE;
+    KeReleaseSpinLock(&adapter->graphics_submit_lock, irql);
     return STATUS_SUCCESS;
 }
 
@@ -3019,6 +3024,7 @@ static VOID osvgpu_wddm_stop_graphics_completion(osvgpu_wddm_adapter *adapter)
 {
     KIRQL old_irql;
     KeAcquireSpinLock(&adapter->graphics_submit_lock, &old_irql);
+    adapter->graphics_accepting_submissions = FALSE;
     PEX_TIMER timer = adapter->graphics_completion_timer;
     adapter->graphics_completion_timer = NULL;
     adapter->graphics_completion_state = OSVGPU_COMPLETION_POLLING;
@@ -8070,6 +8076,13 @@ static NTSTATUS APIENTRY osvgpu_wddm_submit_command(
         osvgpu_wddm_record_qword(L"WddmSubmitRejectStageTrace", 2u);
         return osvgpu_wddm_submit_rejected(adapter, args, 2);
     }
+    /* Serialize with Stop before inspecting private DMA or adapter backing.
+     * Keep the lock through acceptance and any immediate GPPUT publication. */
+    KeAcquireSpinLock(&adapter->graphics_submit_lock, &old_irql);
+    if (!adapter->graphics_accepting_submissions) {
+        KeReleaseSpinLock(&adapter->graphics_submit_lock, old_irql);
+        return STATUS_DEVICE_NOT_READY;
+    }
     dma_private = (osvgpu_wddm_dma_private *)args->pDmaBufferPrivateData;
     if (dma_private->magic != OSVGPU_WDDM_DMA_PRIVATE_MAGIC ||
         dma_private->size != sizeof(*dma_private) ||
@@ -8087,6 +8100,7 @@ static NTSTATUS APIENTRY osvgpu_wddm_submit_command(
         dma_private->dma_bytes == 0 ||
         dma_private->dma_bytes > OSVGPU_GRAPHICS_SEMA_CPU_OFF ||
         dma_private->dma_bytes > args->DmaBufferSize) {
+        KeReleaseSpinLock(&adapter->graphics_submit_lock, old_irql);
         osvgpu_wddm_record_qword(L"WddmSubmitRejectStageTrace", 3u);
         return osvgpu_wddm_submit_rejected(adapter, args, 3);
     }
@@ -8096,15 +8110,18 @@ static NTSTATUS APIENTRY osvgpu_wddm_submit_command(
     if (dma_private->reserved == OSVGPU_WDDM_CLEAR_REFERENCE_KIND) {
         if (args->DmaBufferPrivateDataSubmissionStartOffset != 0 ||
             args->DmaBufferPrivateDataSubmissionEndOffset < sizeof(*dma_private) ||
-            args->DmaBufferPrivateDataSubmissionEndOffset > args->DmaBufferPrivateDataSize)
+            args->DmaBufferPrivateDataSubmissionEndOffset > args->DmaBufferPrivateDataSize) {
+            KeReleaseSpinLock(&adapter->graphics_submit_lock, old_irql);
             return osvgpu_wddm_submit_rejected(adapter, args, 3);
+        }
         dma = dma_private->clear_reference.dma;
     } else
 #endif
-    if (!dma || args->DmaBufferSubmissionStartOffset != 0)
+    if (!dma || args->DmaBufferSubmissionStartOffset != 0) {
+        KeReleaseSpinLock(&adapter->graphics_submit_lock, old_irql);
         return osvgpu_wddm_submit_rejected(adapter, args, 3);
+    }
 
-    KeAcquireSpinLock(&adapter->graphics_submit_lock, &old_irql);
 #if OSVGPU_EXPERIMENTAL_CLEAR_REFERENCE
     if (dma_private->reserved == OSVGPU_WDDM_CLEAR_REFERENCE_KIND &&
         !osvgpu_wddm_clear_reference_lookup(adapter, dma_private)) {

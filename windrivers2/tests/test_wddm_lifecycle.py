@@ -97,7 +97,7 @@ typedef struct {
     ULONG pci_bar0[2];
     void *send_page, *recv_page, *message_page;
     uint64_t send_pfn, recv_pfn;
-    int graphics_submit_lock;
+    int graphics_submit_lock, graphics_accepting_submissions;
     PEX_TIMER graphics_completion_timer;
     int graphics_submit_active, graphics_restart_blocked, preempt_pending;
     int graphics_completion_state;
@@ -297,9 +297,14 @@ static NTSTATUS osvgpu_wddm_run_copy(osvgpu_wddm_adapter *adapter,
 }
 static void osvgpu_wddm_vsync_timer(void) {}
 static void osvgpu_wddm_graphics_completion_timer(void) {}
+static int fail_completion_timer;
 static PEX_TIMER ExAllocateTimer(void (*callback)(void), PVOID context, ULONG flags)
 {
-    assert(callback && context && flags == EX_TIMER_HIGH_RESOLUTION);
+    osvgpu_wddm_adapter *adapter = context;
+    assert(callback && adapter && flags == EX_TIMER_HIGH_RESOLUTION);
+    assert(!adapter->graphics_accepting_submissions);
+    if (callback == osvgpu_wddm_graphics_completion_timer && fail_completion_timer)
+        return NULL;
     return context;
 }
 static NTSTATUS device_info(PVOID device, DXGK_DEVICE_INFO *info)
@@ -354,15 +359,21 @@ static void check_bootstrap(enum bootstrap_reply scenario, NTSTATUS expected)
     reply = scenario;
     assert(osvgpu_wddm_start_device(&adapter, &start_info,
                                      &interface, &sources, &children) == expected);
+    assert(adapter.graphics_accepting_submissions == (expected == STATUS_SUCCESS));
     assert(allocated == 3);
     assert(adapter.rings_published && adapter.message_published);
     assert(osvgpu_wddm_stop_device(&adapter) == STATUS_SUCCESS);
     assert(!adapter.bar0 && !adapter.dxgk.DeviceHandle && unmapped == unmaps_before + 1);
+    assert(!adapter.graphics_accepting_submissions);
     assert(freed == frees_before && adapter.message_page == message);
     if (expected == STATUS_SUCCESS) {
         assert(adapter.guest_info_complete && !adapter.rpc_poisoned);
         assert(recv[2] == recv[3]);
         assert(setup_stages == 4 && sources == 1 && children == 1);
+    } else if (fail_completion_timer) {
+        assert(expected == STATUS_INSUFFICIENT_RESOURCES && adapter.guest_info_complete);
+        assert(setup_stages == 4 && !adapter.vsync_timer && !adapter.graphics_completion_timer);
+        assert(!sources && !children);
     } else {
         assert(!setup_stages && !sources && !children);
         assert(!adapter.guest_info_complete && adapter.rpc_poisoned);
@@ -380,7 +391,7 @@ static void check_bootstrap(enum bootstrap_reply scenario, NTSTATUS expected)
     }
 
     assert(osvgpu_wddm_remove_device(&adapter) == STATUS_SUCCESS);
-    assert(unmapped == unmaps_before + (expected == STATUS_SUCCESS ? 1 : 2));
+    assert(unmapped == unmaps_before + (expected == STATUS_SUCCESS || fail_completion_timer ? 1 : 2));
     assert(freed == frees_before);
     assert(contexts_freed == contexts_before + 1 &&
            work_items_freed == work_items_before + 2);
@@ -400,7 +411,7 @@ static void check_bootstrap(enum bootstrap_reply scenario, NTSTATUS expected)
     assert(!fresh.bar0 && !fresh.message_page && !fresh.send_page && !fresh.recv_page);
     assert(allocated == 3 && bar_writes == writes && freed == frees_before);
 
-    if (expected != STATUS_SUCCESS) {
+    if (expected != STATUS_SUCCESS && !fail_completion_timer) {
         /* Model a host clearing descriptors without retiring its captured PFNs. */
         ULONG second_send[PAGE_SIZE / sizeof(ULONG)], second_recv[PAGE_SIZE / sizeof(ULONG)];
         ULONG second_message[PAGE_SIZE / sizeof(ULONG)];
@@ -583,6 +594,9 @@ int main(void)
     check_bootstrap(WRONG_SEQUENCE, STATUS_DEVICE_PROTOCOL_ERROR);
     check_bootstrap(NO_RING_ACK, STATUS_IO_TIMEOUT);
     check_bootstrap(MATCHING_REPLY, STATUS_SUCCESS);
+    fail_completion_timer = 1;
+    check_bootstrap(MATCHING_REPLY, STATUS_INSUFFICIENT_RESOURCES);
+    fail_completion_timer = 0;
     check_failure_before_message_publication();
     return 0;
 }
