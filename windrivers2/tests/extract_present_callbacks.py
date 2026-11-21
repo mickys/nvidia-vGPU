@@ -31,6 +31,9 @@ print(re.search(r"^enum osvgpu_wddm_present_rejection_reason \{.*?^\};", source,
 route_layout_start = source.index("/* Versioned Present route rejection event.")
 route_layout_end = source.index("/* Present generates GPU 2D DMA.", route_layout_start)
 print(source[route_layout_start:route_layout_end])
+start = source.find("#if OSVGPU_EXPERIMENTAL_CLEAR_REFERENCE\n#define")
+if start >= 0:
+    print(source[start:source.index("\n#endif", start) + len("\n#endif")])
 for name in (
     "query_adapter_info", "get_standard_allocation_driver_data", "release_allocation_backing",
     "begin_allocation_trace", "emit_allocation_trace",

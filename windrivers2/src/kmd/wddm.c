@@ -152,6 +152,10 @@ typedef struct osvgpu_wddm_adapter {
     volatile LONG graphics_submit_active;
     BOOLEAN graphics_restart_blocked;
     KSPIN_LOCK graphics_submit_lock;
+#if OSVGPU_EXPERIMENTAL_CLEAR_REFERENCE
+    LIST_ENTRY clear_reference_allocations;
+    ULONGLONG clear_reference_sequence;
+#endif
     ULONG graphics_queue_head;
     ULONG graphics_queue_count;
     ULONG graphics_queue_high_water;
@@ -265,6 +269,10 @@ typedef struct osvgpu_wddm_resource {
 typedef struct osvgpu_wddm_allocation {
     ULONG magic;
     LIST_ENTRY adapter_link;
+#if OSVGPU_EXPERIMENTAL_CLEAR_REFERENCE
+    LIST_ENTRY clear_reference_link;
+    ULONGLONG clear_reference_id;
+#endif
     osvgpu_wddm_resource *resource;
     osvgpu_umd_resource_desc desc;
     PMDL backing_mdl;
@@ -300,7 +308,18 @@ typedef struct osvgpu_wddm_dma_private {
     ULONG dma_bytes;
     ULONG reserved;
     ULONG has_textures;
+#if OSVGPU_EXPERIMENTAL_CLEAR_REFERENCE
+    union {
+        struct osvgpu_texture_pools textures;
+        struct {
+            ULONGLONG generation;
+            ULONGLONG host_va;
+            ULONG dma[OSVGPU_NV9097_CLEAR_DWORDS];
+        } clear_reference;
+    };
+#else
     struct osvgpu_texture_pools textures;
+#endif
 } osvgpu_wddm_dma_private;
 
 C_ASSERT(sizeof(osvgpu_wddm_dma_private) == 9248);
@@ -312,6 +331,82 @@ typedef struct osvgpu_wddm_process {
 
 #define OSVGPU_WDDM_RESOURCE_MAGIC 0x5256474fu
 #define OSVGPU_WDDM_ALLOCATION_MAGIC 0x4156474fu
+
+#if OSVGPU_EXPERIMENTAL_CLEAR_REFERENCE
+#define OSVGPU_WDDM_CLEAR_REFERENCE_KIND 2u
+#define OSVGPU_WDDM_CLEAR_PATCH_ID 1u
+
+static BOOLEAN osvgpu_wddm_clear_reference_shape(
+    const osvgpu_wddm_allocation *a)
+{
+    return !a->is_standard && !a->owns_backing_pages &&
+        a->desc.format == OSVGPU_ESCAPE_FORMAT_R8G8B8A8_UNORM &&
+        a->desc.flags == (OSVGPU_UMD_RESOURCE_TILED_MIPS |
+                         (1u << OSVGPU_UMD_RESOURCE_MIP_SHIFT));
+}
+
+static BOOLEAN osvgpu_wddm_clear_reference_fixed(
+    const osvgpu_wddm_allocation *a)
+{
+    return osvgpu_wddm_clear_reference_shape(a) && a->backing_mdl &&
+        a->memory_registered && a->virtual_reserved && a->memory_handle &&
+        a->virtual_handle && a->gpu_virtual_address;
+}
+
+static BOOLEAN osvgpu_wddm_clear_reference_register(
+    osvgpu_wddm_adapter *adapter, osvgpu_wddm_allocation *a)
+{
+    KIRQL irql;
+    if (!osvgpu_wddm_clear_reference_fixed(a))
+        return FALSE;
+    KeAcquireSpinLock(&adapter->graphics_submit_lock, &irql);
+    if (adapter->clear_reference_sequence != (ULONGLONG)-1) {
+        a->clear_reference_id = ++adapter->clear_reference_sequence;
+        InsertTailList(&adapter->clear_reference_allocations,
+                       &a->clear_reference_link);
+    }
+    KeReleaseSpinLock(&adapter->graphics_submit_lock, irql);
+    return a->clear_reference_id != 0;
+}
+
+static VOID osvgpu_wddm_clear_reference_detach(
+    osvgpu_wddm_adapter *adapter, osvgpu_wddm_allocation *a)
+{
+    KIRQL irql;
+    KeAcquireSpinLock(&adapter->graphics_submit_lock, &irql);
+    if (a->clear_reference_id) {
+        RemoveEntryList(&a->clear_reference_link);
+        a->clear_reference_id = 0;
+    }
+    KeReleaseSpinLock(&adapter->graphics_submit_lock, irql);
+}
+
+/* Hold graphics_submit_lock. Never dereference a recorded allocation
+ * pointer: only objects still linked in this adapter are examined. */
+static const osvgpu_wddm_allocation *osvgpu_wddm_clear_reference_lookup(
+    const osvgpu_wddm_adapter *adapter, const osvgpu_wddm_dma_private *data)
+{
+    const ULONGLONG id = data->clear_reference.generation;
+    const ULONGLONG va = data->clear_reference.host_va;
+    const ULONG word = OSVGPU_NV9097_CLEAR_ADDRESS_DWORD;
+    if (!id || !va || data->dma_bytes != OSVGPU_NV9097_CLEAR_DWORDS * sizeof(ULONG) ||
+        data->has_textures)
+        return NULL;
+    const ULONG *dma = data->clear_reference.dma;
+    if (dma[word - 1] != 0x20020200u || dma[word] != (ULONG)(va >> 32) ||
+        dma[word + 1] != (ULONG)va)
+        return NULL;
+    const LIST_ENTRY *head = &adapter->clear_reference_allocations;
+    for (const LIST_ENTRY *entry = head->Flink; entry != head; entry = entry->Flink) {
+        const osvgpu_wddm_allocation *a =
+            CONTAINING_RECORD(entry, osvgpu_wddm_allocation, clear_reference_link);
+        if (a->clear_reference_id == id)
+            return a->gpu_virtual_address == va && osvgpu_wddm_clear_reference_fixed(a)
+                ? a : NULL;
+    }
+    return NULL;
+}
+#endif
 
 static const ULONG osvgpu_start_copy_data[4] = {
     0x53564750u, 0x20261114u, 0xa5c39e71u, 0x0f1e2d3cu
@@ -2668,6 +2763,9 @@ static NTSTATUS NTAPI osvgpu_wddm_add_device(
     }
     RtlZeroMemory(adapter, sizeof(*adapter));
     InitializeListHead(&adapter->allocations);
+#if OSVGPU_EXPERIMENTAL_CLEAR_REFERENCE
+    InitializeListHead(&adapter->clear_reference_allocations);
+#endif
 #ifdef OSVGPU_OFFLINE_PROGRAM_CALLBACK_CHECK
     InitializeListHead(&adapter->program_allocations);
 #endif
@@ -6001,6 +6099,10 @@ static NTSTATUS osvgpu_wddm_create_allocation_impl(
      * Shared primaries must not carry either ExistingSysMem or Cached. */
     allocation_info->FlagsWddm2.ExistingSysMem = !owns_backing_pages;
     allocation_info->FlagsWddm2.Cached = !owns_backing_pages;
+#if OSVGPU_EXPERIMENTAL_CLEAR_REFERENCE
+    allocation_info->FlagsWddm2.AccessedPhysically =
+        osvgpu_wddm_clear_reference_register(adapter, allocation);
+#endif
     if (args->Flags.Resource && !allocation->is_standard &&
         !allocation->desc.flags && OSVGPU_ESCAPE_FORMAT_IS_RGBA8(allocation->desc.format)) {
         allocation->trace_id = InterlockedIncrement64(&osvgpu_wddm_allocation_trace_sequence);
@@ -6094,6 +6196,11 @@ static NTSTATUS APIENTRY osvgpu_wddm_destroy_allocation(
         KeAcquireSpinLock(&adapter->vsync_lock, &old_irql);
         osvgpu_wddm_primary_retire(&adapter->primary_binding, allocation);
         KeReleaseSpinLock(&adapter->vsync_lock, old_irql);
+#if OSVGPU_EXPERIMENTAL_CLEAR_REFERENCE
+        /* VidMm synchronizes accepted allocation references before Destroy.
+         * Invalidate any stale unsubmitted DMA before starting remote release. */
+        osvgpu_wddm_clear_reference_detach(adapter, allocation);
+#endif
         NTSTATUS status = osvgpu_wddm_free_gpu_backing(adapter, allocation);
         if (!NT_SUCCESS(status)) {
             ExReleaseFastMutex(&adapter->escape_mutex);
@@ -6601,6 +6708,17 @@ static NTSTATUS APIENTRY osvgpu_wddm_render_clear_only(
         return STATUS_DEVICE_PROTOCOL_ERROR;
     }
 
+#if OSVGPU_EXPERIMENTAL_CLEAR_REFERENCE
+    const BOOLEAN patch_clear = tiled && !command.reserved &&
+        osvgpu_wddm_clear_reference_shape(allocation);
+    if (patch_clear && (!allocation->clear_reference_id ||
+        !osvgpu_wddm_clear_reference_fixed(allocation)))
+        return STATUS_INVALID_PARAMETER;
+    if (patch_clear && !args->PatchLocationListOutSize)
+        return STATUS_GRAPHICS_INSUFFICIENT_DMA_BUFFER;
+    if (patch_clear && (!args->pPatchLocationListOut || args->MultipassOffset))
+        return STATUS_INVALID_PARAMETER;
+#endif
     /* Translate into scratch first. A retry can supply a larger DMA
      * buffer without advancing either the command or DMA cursor. */
     if (clear_dwords * sizeof(ULONG) > args->DmaSize)
@@ -6630,6 +6748,24 @@ static NTSTATUS APIENTRY osvgpu_wddm_render_clear_only(
     dma_private->dma_bytes = (ULONG)(clear_dwords * sizeof(ULONG));
     dma_private->reserved = 0;
     dma_private->has_textures = 0;
+#if OSVGPU_EXPERIMENTAL_CLEAR_REFERENCE
+    if (patch_clear) {
+        dma_private->reserved = OSVGPU_WDDM_CLEAR_REFERENCE_KIND;
+        dma_private->clear_reference.generation = allocation->clear_reference_id;
+        dma_private->clear_reference.host_va = target_address;
+        /* Submit has no DMA CPU pointer. Keep the exact prepatched clear
+         * bytes in the private record, independent of DMA kernel mappings. */
+        RtlCopyMemory(dma_private->clear_reference.dma, push,
+                      sizeof(dma_private->clear_reference.dma));
+        dma_private->dma_buffer = NULL;
+        *args->pPatchLocationListOut++ = (D3DDDI_PATCHLOCATIONLIST){
+            .AllocationIndex = 0,
+            .SlotId = DXGK_PRESENT_DESTINATION_INDEX,
+            .DriverId = OSVGPU_WDDM_CLEAR_PATCH_ID,
+            .PatchOffset = OSVGPU_NV9097_CLEAR_ADDRESS_DWORD * sizeof(ULONG),
+        };
+    }
+#endif
 
     osvgpu_wddm_record_qword(L"RenderClearAllocationGpuVaTrace",
                              allocation->gpu_virtual_address);
@@ -7635,6 +7771,40 @@ static NTSTATUS APIENTRY osvgpu_wddm_patch_dma_buffer(
              (args->pDmaBuffer == NULL || args->pPatchLocationList == NULL ||
               args->pAllocationList == NULL)))
         return STATUS_INVALID_PARAMETER;
+#if OSVGPU_EXPERIMENTAL_CLEAR_REFERENCE
+    const osvgpu_wddm_dma_private *data = args->pDmaBufferPrivateData;
+    if (data && args->DmaBufferPrivateDataSize >= sizeof(*data) &&
+        data->magic == OSVGPU_WDDM_DMA_PRIVATE_MAGIC && data->size == sizeof(*data) &&
+        data->reserved == OSVGPU_WDDM_CLEAR_REFERENCE_KIND) {
+        const UINT start = args->DmaBufferSubmissionStartOffset;
+        const UINT private_end = args->DmaBufferPrivateDataSubmissionEndOffset;
+        if (args->Flags.Paging || args->PatchLocationListSubmissionLength != 1 ||
+            args->AllocationListSize != 1 || start % sizeof(ULONG) ||
+            args->DmaBufferPrivateDataSubmissionStartOffset != 0 ||
+            private_end < sizeof(*data) || private_end > args->DmaBufferPrivateDataSize ||
+            args->DmaBufferSubmissionEndOffset - start != sizeof(data->clear_reference.dma))
+            return STATUS_INVALID_PARAMETER;
+        const ULONG offset = start + OSVGPU_NV9097_CLEAR_ADDRESS_DWORD * sizeof(ULONG);
+        if (RtlCompareMemory((const UCHAR *)args->pDmaBuffer + start,
+                             data->clear_reference.dma, sizeof(data->clear_reference.dma)) !=
+                sizeof(data->clear_reference.dma))
+            return STATUS_INVALID_PARAMETER;
+        const D3DDDI_PATCHLOCATIONLIST *entry =
+            &args->pPatchLocationList[args->PatchLocationListSubmissionStart];
+        const DXGK_ALLOCATIONLIST *ref = args->pAllocationList;
+        if (entry->AllocationIndex || entry->SlotId != DXGK_PRESENT_DESTINATION_INDEX ||
+            entry->DriverId != OSVGPU_WDDM_CLEAR_PATCH_ID || entry->AllocationOffset ||
+            entry->PatchOffset != offset || entry->SplitOffset || !ref->WriteOperation)
+            return STATUS_INVALID_PARAMETER;
+        KIRQL irql;
+        KeAcquireSpinLock(&adapter->graphics_submit_lock, &irql);
+        const osvgpu_wddm_allocation *a = osvgpu_wddm_clear_reference_lookup(adapter, data);
+        const BOOLEAN valid = a && ref->hDeviceSpecificAllocation == a;
+        KeReleaseSpinLock(&adapter->graphics_submit_lock, irql);
+        /* VidMm placement has no bearing on this fixed host VA. */
+        return valid ? STATUS_SUCCESS : STATUS_INVALID_PARAMETER;
+    }
+#endif
     for (i = 0; i < args->PatchLocationListSubmissionLength; ++i) {
         const D3DDDI_PATCHLOCATIONLIST *patch =
             &args->pPatchLocationList[
@@ -7852,13 +8022,17 @@ static NTSTATUS APIENTRY osvgpu_wddm_submit_command(
     dma_private = (osvgpu_wddm_dma_private *)args->pDmaBufferPrivateData;
     if (dma_private->magic != OSVGPU_WDDM_DMA_PRIVATE_MAGIC ||
         dma_private->size != sizeof(*dma_private) ||
-        dma_private->dma_buffer == NULL || dma_private->reserved > 1 ||
+#if OSVGPU_EXPERIMENTAL_CLEAR_REFERENCE
+        dma_private->reserved > OSVGPU_WDDM_CLEAR_REFERENCE_KIND ||
+#else
+        dma_private->reserved > 1 ||
+#endif
         dma_private->has_textures > 1 ||
         (dma_private->has_textures && (dma_private->reserved || !adapter->texture_backing ||
          !NT_SUCCESS(adapter->texture_backing_status))) ||
         ((args->Flags.Present || args->Flags.RedirectedPresent) && dma_private->reserved != 1) ||
-        args->DmaBufferSubmissionStartOffset != 0 ||
-        args->DmaBufferSubmissionEndOffset != dma_private->dma_bytes ||
+        args->DmaBufferSubmissionEndOffset - args->DmaBufferSubmissionStartOffset !=
+            dma_private->dma_bytes ||
         dma_private->dma_bytes == 0 ||
         dma_private->dma_bytes > OSVGPU_GRAPHICS_SEMA_CPU_OFF ||
         dma_private->dma_bytes > args->DmaBufferSize) {
@@ -7866,7 +8040,27 @@ static NTSTATUS APIENTRY osvgpu_wddm_submit_command(
         return osvgpu_wddm_submit_rejected(adapter, args, 3);
     }
 
+    const void *dma = dma_private->dma_buffer;
+#if OSVGPU_EXPERIMENTAL_CLEAR_REFERENCE
+    if (dma_private->reserved == OSVGPU_WDDM_CLEAR_REFERENCE_KIND) {
+        if (args->DmaBufferPrivateDataSubmissionStartOffset != 0 ||
+            args->DmaBufferPrivateDataSubmissionEndOffset < sizeof(*dma_private) ||
+            args->DmaBufferPrivateDataSubmissionEndOffset > args->DmaBufferPrivateDataSize)
+            return osvgpu_wddm_submit_rejected(adapter, args, 3);
+        dma = dma_private->clear_reference.dma;
+    } else
+#endif
+    if (!dma || args->DmaBufferSubmissionStartOffset != 0)
+        return osvgpu_wddm_submit_rejected(adapter, args, 3);
+
     KeAcquireSpinLock(&adapter->graphics_submit_lock, &old_irql);
+#if OSVGPU_EXPERIMENTAL_CLEAR_REFERENCE
+    if (dma_private->reserved == OSVGPU_WDDM_CLEAR_REFERENCE_KIND &&
+        !osvgpu_wddm_clear_reference_lookup(adapter, dma_private)) {
+        KeReleaseSpinLock(&adapter->graphics_submit_lock, old_irql);
+        return osvgpu_wddm_submit_rejected(adapter, args, 3);
+    }
+#endif
     if (adapter->graphics_queue_count == OSVGPU_WDDM_SUBMIT_QUEUE_SIZE) {
         KeReleaseSpinLock(&adapter->graphics_submit_lock, old_irql);
         osvgpu_wddm_record_qword(L"WddmSubmitRejectStageTrace", 4u);
@@ -7879,7 +8073,7 @@ static NTSTATUS APIENTRY osvgpu_wddm_submit_command(
     packet->has_textures = dma_private->has_textures;
     packet->diagnostic_kind = dma_private->reserved == 1 ? 2u : 1u;
     if(packet->has_textures)RtlCopyMemory(&packet->textures,&dma_private->textures,sizeof(packet->textures));
-    RtlCopyMemory(packet->dma, dma_private->dma_buffer, packet->dma_bytes);
+    RtlCopyMemory(packet->dma, dma, packet->dma_bytes);
     ++adapter->graphics_queue_count;
     if (adapter->graphics_queue_count > adapter->graphics_queue_high_water)
         adapter->graphics_queue_high_water = adapter->graphics_queue_count;

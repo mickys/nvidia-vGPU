@@ -1725,6 +1725,8 @@ static int osvgpu_encode_nv9097_clear_format(
         return OSVGPU_ERR_RANGE;
     push[cursor++] = mme_fifo_config;
     push[cursor++] = mme_view_mask;
+    if (cursor + 1u != OSVGPU_NV9097_CLEAR_ADDRESS_DWORD)
+        return OSVGPU_ERR_RANGE;
     EMIT(0x0800u, target_address, 2u);
     EMIT(0x0808u, dimensions, 2u);
     EMIT(0x0810u, format_memory, 2u);

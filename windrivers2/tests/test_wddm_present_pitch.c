@@ -26,6 +26,11 @@ typedef struct {
     LIST_ENTRY allocations;
     FAST_MUTEX escape_mutex;
     KSPIN_LOCK vsync_lock;
+#if OSVGPU_EXPERIMENTAL_CLEAR_REFERENCE
+    KSPIN_LOCK graphics_submit_lock;
+    LIST_ENTRY clear_reference_allocations;
+    ULONGLONG clear_reference_sequence;
+#endif
     volatile LONG vsync_report_count;
     DXGKRNL_INTERFACE dxgk;
     ULONG *message_page, *send_page;
@@ -1052,6 +1057,9 @@ static void check_shared_lifetime(int producer_first, ULONG shared_format)
     ULONG message[8] = {0}, send[4] = {0};
     osvgpu_wddm_adapter adapter = {.message_page = message, .send_page = send};
     InitializeListHead(&adapter.allocations);
+#if OSVGPU_EXPERIMENTAL_CLEAR_REFERENCE
+    InitializeListHead(&adapter.clear_reference_allocations);
+#endif
     adapter.dxgk.DxgkCbAcquireHandleData = acquire_data;
     adapter.dxgk.DxgkCbReleaseHandleData = release_data;
     osvgpu_wddm_device devices[2] = {
@@ -1508,6 +1516,9 @@ static void check_fp16_cube_allocation(void)
     ULONG message[8] = {0}, send[4] = {0};
     osvgpu_wddm_adapter adapter = {.message_page = message, .send_page = send};
     InitializeListHead(&adapter.allocations);
+#if OSVGPU_EXPERIMENTAL_CLEAR_REFERENCE
+    InitializeListHead(&adapter.clear_reference_allocations);
+#endif
     const osvgpu_umd_resource_desc stock = {
         .magic = OSVGPU_UMD_RESOURCE_MAGIC, .version = OSVGPU_UMD_RESOURCE_TILED_ARRAY_VERSION,
         .size = sizeof(stock), .width = 512, .height = 512, .pitch = 4096,
@@ -1557,6 +1568,9 @@ void mainCRTStartup(void)
     ULONG message[8] = {0}, send[4] = {0};
     osvgpu_wddm_adapter adapter = {.message_page = message, .send_page = send};
     InitializeListHead(&adapter.allocations);
+#if OSVGPU_EXPERIMENTAL_CLEAR_REFERENCE
+    InitializeListHead(&adapter.clear_reference_allocations);
+#endif
     adapter.dxgk.DxgkCbAcquireHandleData = acquire_data;
     adapter.dxgk.DxgkCbReleaseHandleData = release_data;
     osvgpu_wddm_device device = {.magic = OSVGPU_WDDM_DEVICE_MAGIC, .adapter = &adapter};
