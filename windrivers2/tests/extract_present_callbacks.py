@@ -18,7 +18,8 @@ for name in (
     print(re.search(rf"^#define {name} .+$", source, re.M)[0])
 print(re.search(r"^enum osvgpu_wddm_allocation_operation \{.*?^\};", source, re.M | re.S)[0])
 for name in ("device", "context", "resource", "allocation", "dma_private",
-             "present_operand", "present_event", "allocation_event", "present_rejection"):
+             "present_operand", "present_event", "allocation_event", "present_rejection",
+             "source_address_event"):
     print(re.search(
         rf"^typedef struct osvgpu_wddm_{name} \{{.*?^\}} osvgpu_wddm_{name};",
         source, re.M | re.S,
@@ -27,6 +28,7 @@ print(re.search(r"^typedef .* osvgpu_wddm_primary_desc;$", source, re.M)[0])
 print(re.search(r"^static const GUID osvgpu_wddm_present_event_guid\s*=\s*[^;]+;", source, re.M)[0])
 print(re.search(r"^static const GUID osvgpu_wddm_allocation_event_guid\s*=\s*[^;]+;", source, re.M)[0])
 print(re.search(r"^static const GUID osvgpu_wddm_present_rejection_guid\s*=\s*[^;]+;", source, re.M)[0])
+print(re.search(r"^static const GUID osvgpu_wddm_source_address_event_guid\s*=\s*[^;]+;", source, re.M)[0])
 print(re.search(r"^enum osvgpu_wddm_present_rejection_reason \{.*?^\};", source, re.M | re.S)[0])
 route_layout_start = source.index("/* Versioned Present route rejection event.")
 route_layout_end = source.index("/* Present generates GPU 2D DMA.", route_layout_start)

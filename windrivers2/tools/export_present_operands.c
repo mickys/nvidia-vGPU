@@ -14,6 +14,8 @@ static const GUID kmd =
     {0x0d2ea40c, 0x525e, 0x4c64, {0xbd, 0x06, 0x36, 0xe9, 0x11, 0x26, 0x65, 0x9c}};
 static const GUID route =
     {0xb3bec531, 0x8a9d, 0x44d1, {0x8b, 0x2f, 0x5c, 0x70, 0xc9, 0x52, 0x03, 0x69}};
+static const GUID source_address =
+    {0x5372758d, 0x56ef, 0x4097, {0x96, 0x52, 0xe8, 0xc0, 0xef, 0x60, 0x8a, 0x1d}};
 static ULONG buffer_loss;
 static int malformed;
 
@@ -28,13 +30,15 @@ static void WINAPI event(EVENT_RECORD *record)
 {
     const EVENT_HEADER *h = &record->EventHeader;
     const unsigned char *bytes = record->UserData;
-    if (!memcmp(&h->ProviderId, &route, sizeof(route))) {
+    const int is_source_address = !memcmp(&h->ProviderId, &source_address, sizeof(source_address));
+    if (is_source_address || !memcmp(&h->ProviderId, &route, sizeof(route))) {
         if (!(h->Flags & EVENT_HEADER_FLAG_CLASSIC_HEADER) ||
-            h->EventDescriptor.Opcode != 1 || record->UserDataLength != 48) {
+            h->EventDescriptor.Opcode != 1 || record->UserDataLength != (is_source_address ? 72 : 48)) {
             malformed = 1;
             return;
         }
-        printf("PRESENT-ROUTE-V1 %lld ", h->TimeStamp.QuadPart);
+        printf("%s %lld ", is_source_address ? "SOURCE-ADDRESS-V1" : "PRESENT-ROUTE-V1",
+               h->TimeStamp.QuadPart);
         for (unsigned i = 0; i < record->UserDataLength; ++i)
             printf("%02x", bytes[i]);
         puts("");

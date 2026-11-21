@@ -43,6 +43,7 @@ static volatile LONG osvgpu_wddm_qai_sequence;
 static volatile LONG osvgpu_wddm_query_interface_sequence;
 static volatile LONG osvgpu_wddm_display_commit_count;
 static volatile LONG osvgpu_wddm_source_address_count;
+static volatile LONG osvgpu_wddm_adapter_trace_sequence;
 static volatile LONG osvgpu_wddm_source_visibility_count;
 static volatile LONG osvgpu_wddm_update_active_path_count;
 static volatile LONG osvgpu_wddm_recommend_functional_vidpn_count;
@@ -117,6 +118,7 @@ typedef struct {
 
 typedef struct osvgpu_wddm_adapter {
     PDEVICE_OBJECT physical_device;
+    ULONG source_address_trace_id;
     DXGKRNL_INTERFACE dxgk;
     PVOID bar0;
     ULONG bar0_length;
@@ -2786,6 +2788,8 @@ static NTSTATUS NTAPI osvgpu_wddm_add_device(
                                  STATUS_INSUFFICIENT_RESOURCES);
         return STATUS_INSUFFICIENT_RESOURCES;
     }
+    adapter->source_address_trace_id =
+        (ULONG)InterlockedIncrement(&osvgpu_wddm_adapter_trace_sequence);
     *miniport_context = adapter;
     osvgpu_wddm_record_qword(L"AddDeviceStatusTrace", STATUS_SUCCESS);
     return STATUS_SUCCESS;
@@ -4359,6 +4363,20 @@ done:
     return osvgpu_wddm_mode_result(9, status);
 }
 
+/* Source-address request and returned status. Success records guest
+ * primary bookkeeping only. No allocation pointers or scanout address. */
+typedef struct osvgpu_wddm_source_address_event {
+    LONGLONG begin_qpc, end_qpc;
+    ULONGLONG requested_address;
+    ULONG sequence, adapter_id, source_id, segment, flags, status;
+    ULONG pid, tid, context_count, presence, version, bytes;
+} osvgpu_wddm_source_address_event;
+
+C_ASSERT(sizeof(osvgpu_wddm_source_address_event) == 72);
+
+static const GUID osvgpu_wddm_source_address_event_guid =
+    {0x5372758d, 0x56ef, 0x4097, {0x96, 0x52, 0xe8, 0xc0, 0xef, 0x60, 0x8a, 0x1d}};
+
 static NTSTATUS APIENTRY osvgpu_wddm_set_vidpn_source_address(
     IN_CONST_HANDLE adapter_handle,
     IN_CONST_PDXGKARG_SETVIDPNSOURCEADDRESS args)
@@ -4368,6 +4386,33 @@ static NTSTATUS APIENTRY osvgpu_wddm_set_vidpn_source_address(
     NTSTATUS status = STATUS_SUCCESS;
     osvgpu_wddm_allocation *allocation =
         args != NULL ? (osvgpu_wddm_allocation *)args->hAllocation : NULL;
+
+    DXGKCB_LOG_ETW_EVENT log = NULL;
+    osvgpu_wddm_source_address_event event;
+    /* Legacy source-address calls are PASSIVE_LEVEL. Keep new telemetry
+     * disabled at elevated IRQL, including any future MMIO flip route. */
+    if (adapter != NULL && ReadAcquire(&osvgpu_wddm_informational_etw_enabled) &&
+        KeGetCurrentIrql() == PASSIVE_LEVEL)
+        log = adapter->dxgk.DxgkCbLogEtwEvent;
+    if (log != NULL) {
+        event = (osvgpu_wddm_source_address_event){
+            .begin_qpc = KeQueryPerformanceCounter(NULL).QuadPart,
+            .sequence = (ULONG)sequence,
+            .adapter_id = adapter->source_address_trace_id,
+            .pid = (ULONG)(ULONG_PTR)PsGetCurrentProcessId(),
+            .tid = (ULONG)(ULONG_PTR)PsGetCurrentThreadId(),
+            .version = 1, .bytes = sizeof(event),
+        };
+        if (args != NULL) {
+            event.source_id = args->VidPnSourceId;
+            event.segment = args->PrimarySegment;
+            event.requested_address = (ULONGLONG)args->PrimaryAddress.QuadPart;
+            event.flags = args->Flags.Value;
+            event.context_count = args->ContextCount;
+            /* bit 0: top-level args present; bit 1: allocation handle present */
+            event.presence = 1u | (allocation != NULL ? 2u : 0u);
+        }
+    }
 
     osvgpu_wddm_record_qword(L"SetVidPnSourceAddressSequenceTrace", sequence);
     if (args != NULL) {
@@ -4411,7 +4456,13 @@ static NTSTATUS APIENTRY osvgpu_wddm_set_vidpn_source_address(
     KeReleaseSpinLock(&adapter->vsync_lock, old_irql);
 done:
     osvgpu_wddm_record_qword(L"SetVidPnSourceAddressStatusTrace", status);
-    return osvgpu_wddm_mode_result(7, status);
+    status = osvgpu_wddm_mode_result(7, status);
+    if (log != NULL) {
+        event.status = (ULONG)status;
+        event.end_qpc = KeQueryPerformanceCounter(NULL).QuadPart;
+        log(&osvgpu_wddm_source_address_event_guid, 1, sizeof(event), &event);
+    }
+    return status;
 }
 
 #include "osvgpu_wddm_mpo.inc"

@@ -22,6 +22,10 @@ start = source.index("typedef struct osvgpu_wddm_allocation {")
 end = source.index("} osvgpu_wddm_allocation;", start)
 print(source[start:end + len("} osvgpu_wddm_allocation;")])
 
+start = source.index("typedef struct osvgpu_wddm_source_address_event {")
+end = source.index("static NTSTATUS APIENTRY osvgpu_wddm_set_vidpn_source_address(", start)
+print(source[start:end])
+
 for signature in (
     "static BOOLEAN osvgpu_wddm_report_vsync(",
     "static VOID osvgpu_wddm_arm_vsync(",

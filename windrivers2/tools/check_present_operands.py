@@ -12,6 +12,7 @@ MARKER = re.compile(
 )
 KMD = struct.Struct("<qq8I12iQ6IQ6I")
 ROUTE_V1 = struct.Struct("<QQ6I2HI")
+SOURCE_ADDRESS_V1 = struct.Struct("<qqQ12I")
 OPERAND = "width height pitch format layout".split()
 
 
@@ -81,10 +82,33 @@ def decode_route_v1(payload):
                 guard_mask=guard, dma_null=bool(guard & 1), path=route, version=version)
 
 
+def decode_source_address_v1(payload):
+    begin, end, address, *fields = SOURCE_ADDRESS_V1.unpack(bytes.fromhex(payload))
+    result = dict(zip(("sequence adapter_id source_id segment flags status pid tid "
+                       "context_count presence version bytes").split(), fields, strict=True))
+    presence, status = result["presence"], result["status"]
+    if (result["version"] != 1 or result["bytes"] != SOURCE_ADDRESS_V1.size
+            or presence not in (0, 1, 3)
+            or status not in (0, 0xc000000d, 0xc00000bb)
+            or (not presence and (address or result["source_id"] or result["segment"]
+                                  or result["flags"] or result["context_count"] or status != 0xc000000d))
+            or (status == 0 and (result["source_id"] or result["context_count"]))):
+        raise ValueError("invalid source-address record")
+    result.update(qpc=[begin, end], requested_address=address if presence else None,
+                  outcome="primary bookkeeping accepted" if status == 0 else "request rejected")
+    return result
+
+
 def read_events(lines):
     events = []
     for number, line in enumerate(lines, 1):
-        if line.startswith("PRESENT-ROUTE-V1 "):
+        if line.startswith("SOURCE-ADDRESS-V1 "):
+            _, tick, payload = line.split(maxsplit=2)
+            event = decode_source_address_v1(payload)
+            if not 0 < event["qpc"][0] <= event["qpc"][1] <= int(tick):
+                raise ValueError(f"invalid source-address clock at line {number}")
+            events.append(dict(kind="SOURCE_ADDRESS", event_qpc=int(tick), line=number, **event))
+        elif line.startswith("PRESENT-ROUTE-V1 "):
             _, tick, payload = line.split(maxsplit=2)
             event = decode_route_v1(payload)
             if not 0 < event["qpc"][0] <= event["qpc"][1] <= int(tick):

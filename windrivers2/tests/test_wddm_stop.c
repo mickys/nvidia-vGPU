@@ -126,6 +126,20 @@ static void check_lock_acquire(void)
 #define IoFreeWorkItem free_item
 #define ExFreePoolWithTag free_context
 #define KeQuerySystemTimePrecise query_time
+static volatile LONG osvgpu_wddm_informational_etw_enabled;
+
+static LARGE_INTEGER source_address_clock(PLARGE_INTEGER frequency)
+{
+    static LONGLONG tick;
+    CHECK(frequency == NULL);
+    return (LARGE_INTEGER){.QuadPart = ++tick};
+}
+
+#undef KeGetCurrentIrql
+#define KeGetCurrentIrql() PASSIVE_LEVEL
+#define KeQueryPerformanceCounter source_address_clock
+#define PsGetCurrentProcessId() ((HANDLE)(ULONG_PTR)17)
+#define PsGetCurrentThreadId() ((HANDLE)(ULONG_PTR)23)
 #include "stop_callbacks.inc"
 #include "../src/kmd/osvgpu_wddm_mpo.inc"
 
@@ -604,6 +618,20 @@ static void check_vidpn_timing(void)
     printf("WDDM EDID commit, refresh switch, visibility, power and withdrawal passed\n");
 }
 
+static unsigned source_address_events;
+static osvgpu_wddm_source_address_event source_address_event;
+
+static VOID APIENTRY capture_source_address(const GUID *guid, UCHAR type,
+    USHORT bytes, PVOID data)
+{
+    CHECK(!memcmp(guid, &osvgpu_wddm_source_address_event_guid, sizeof(*guid)));
+    CHECK(!lock_depth && type == 1 && bytes == sizeof(source_address_event));
+    RtlCopyMemory(&source_address_event, data, bytes);
+    CHECK(source_address_event.version == 1 && source_address_event.bytes == bytes &&
+          source_address_event.begin_qpc < source_address_event.end_qpc);
+    ++source_address_events;
+}
+
 static void check_vsync(void)
 {
     PDXGKDDI_CONTROLINTERRUPT control = osvgpu_wddm_control_interrupt;
@@ -648,11 +676,21 @@ static void check_vsync(void)
     osvgpu_wddm_vsync_timer((PEX_TIMER)&vsync, &adapter);
     CHECK(reports == 1 && dpc_requests == 1 && reported_address == 0x1234000);
     CHECK(adapter.vsync_report_count == 1 && adapter.vsync_callback_ran);
+    adapter.dxgk.DxgkCbLogEtwEvent = capture_source_address;
+    osvgpu_wddm_informational_etw_enabled = 1;
     address.hAllocation = &second;
     address.PrimaryAddress.QuadPart = 0x9876000;
     CHECK(bind(&adapter, &address) == STATUS_SUCCESS);
+    CHECK(source_address_events == 1 && source_address_event.status == STATUS_SUCCESS &&
+          source_address_event.requested_address == 0x9876000);
     address.VidPnSourceId = 1;
+    address.PrimaryAddress.QuadPart = 0xabcdef000LL;
     CHECK(bind(&adapter, &address) == STATUS_INVALID_PARAMETER);
+    CHECK(source_address_events == 2 &&
+          source_address_event.status == (ULONG)STATUS_INVALID_PARAMETER &&
+          source_address_event.source_id == 1 &&
+          source_address_event.requested_address == 0xabcdef000LL);
+    osvgpu_wddm_informational_etw_enabled = 0;
     CHECK(control(&adapter, DXGK_INTERRUPT_CRTC_VSYNC, TRUE) == STATUS_SUCCESS);
     CHECK(arms == 1);
     clock_ticks += 3 * period;

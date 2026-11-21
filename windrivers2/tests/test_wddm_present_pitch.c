@@ -23,6 +23,7 @@ int __cdecl puts(const char *);
 
 /* Keep the null message-page check in the extracted CreateAllocation. */
 typedef struct {
+    ULONG source_address_trace_id;
     LIST_ENTRY allocations;
     FAST_MUTEX escape_mutex;
     KSPIN_LOCK vsync_lock;
@@ -218,6 +219,10 @@ static void free_owned_mdl(PMDL mdl);
     if ((tag) == OSVGPU_WDDM_ALLOCATION_TAG) ++allocation_frees; \
     else { CHECK((tag) == OSVGPU_WDDM_RESOURCE_TAG); ++resource_frees; } \
 } while (0)
+
+static KIRQL test_irql;
+#undef KeGetCurrentIrql
+#define KeGetCurrentIrql() (test_irql)
 
 #include "present_callbacks.inc"
 
@@ -877,6 +882,89 @@ static void check_source_address(osvgpu_wddm_adapter *adapter,
     CHECK(osvgpu_wddm_primary_offset(&adapter->primary_binding) == 0);
     CHECK(osvgpu_wddm_primary_allocation(&adapter->primary_binding) == NULL);
     printf("source address: mode set and clear pass, rejected flips preserve state\n");
+}
+
+static osvgpu_wddm_source_address_event address_event;
+static unsigned address_events;
+
+static VOID APIENTRY capture_source_address(const GUID *guid, UCHAR type,
+    USHORT bytes, PVOID data)
+{
+    CHECK(!memcmp(guid, &osvgpu_wddm_source_address_event_guid, sizeof(*guid)));
+    CHECK(type == 1 && bytes == sizeof(address_event) && !vsync_lock_depth);
+    CHECK(test_irql == PASSIVE_LEVEL);
+    memcpy(&address_event, data, bytes);
+    CHECK(address_event.version == 1 && address_event.bytes == bytes &&
+          address_event.sequence == (ULONG)osvgpu_wddm_source_address_count &&
+          address_event.adapter_id == 42 && address_event.pid == 17 &&
+          address_event.tid == 23 && address_event.begin_qpc < address_event.end_qpc);
+    ++address_events;
+    printf("SOURCE-ADDRESS-V1 %lld ", address_event.end_qpc);
+    for (USHORT i = 0; i < bytes; ++i)
+        printf("%02x", ((const UCHAR *)data)[i]);
+    puts("");
+}
+
+static void check_source_address_trace(osvgpu_wddm_allocation *primary)
+{
+    osvgpu_wddm_adapter adapter = {.source_address_trace_id = 42};
+    DXGKARG_SETVIDPNSOURCEADDRESS args = {
+        .PrimarySegment = OSVGPU_APERTURE_SEGMENT_ID,
+        .PrimaryAddress.QuadPart = 0x123456789abLL,
+        .hAllocation = primary,
+        .Flags.ModeChange = 1,
+    };
+    PDXGKDDI_SETVIDPNSOURCEADDRESS call = osvgpu_wddm_set_vidpn_source_address;
+    adapter.dxgk.DxgkCbLogEtwEvent = capture_source_address;
+    osvgpu_wddm_control_etw_logging(FALSE, 0, 4);
+    CHECK(call(&adapter, &args) == STATUS_SUCCESS && !address_events);
+    osvgpu_wddm_control_etw_logging(TRUE, 0, 4);
+    CHECK(call(&adapter, &args) == STATUS_SUCCESS && address_events == 1);
+    CHECK(address_event.status == STATUS_SUCCESS && address_event.presence == 3 &&
+          !address_event.source_id && !address_event.context_count &&
+          address_event.segment == args.PrimarySegment &&
+          address_event.requested_address == (ULONGLONG)args.PrimaryAddress.QuadPart &&
+          address_event.flags == args.Flags.Value &&
+          osvgpu_wddm_primary_offset(&adapter.primary_binding) == address_event.requested_address);
+
+    args.Flags.Value = 0;
+    args.Flags.FlipOnNextVSync = 1;
+    args.PrimarySegment = 77;
+    args.PrimaryAddress.QuadPart = 0x9876543210LL;
+    /* This rejected request must never dereference the allocation. */
+    args.hAllocation = (HANDLE)(ULONG_PTR)1;
+    args.ContextCount = 1;
+    CHECK(call(&adapter, &args) == STATUS_NOT_SUPPORTED && address_events == 2);
+    CHECK(address_event.status == (ULONG)STATUS_NOT_SUPPORTED &&
+          address_event.requested_address == (ULONGLONG)args.PrimaryAddress.QuadPart &&
+          address_event.segment == 77 && address_event.flags == args.Flags.Value &&
+          address_event.presence == 3 && address_event.context_count == 1);
+    CHECK(osvgpu_wddm_primary_offset(&adapter.primary_binding) == 0x123456789abULL &&
+          osvgpu_wddm_primary_allocation(&adapter.primary_binding) == primary);
+
+    args.VidPnSourceId = 9;
+    CHECK(call(&adapter, &args) == STATUS_INVALID_PARAMETER && address_events == 3);
+    CHECK(address_event.status == (ULONG)STATUS_INVALID_PARAMETER && address_event.source_id == 9);
+    CHECK(call(&adapter, NULL) == STATUS_INVALID_PARAMETER && address_events == 4);
+    CHECK(address_event.status == (ULONG)STATUS_INVALID_PARAMETER &&
+          !address_event.presence && !address_event.requested_address &&
+          !address_event.segment && !address_event.flags);
+    CHECK(call(NULL, &args) == STATUS_INVALID_PARAMETER && address_events == 4);
+
+    test_irql = HIGH_LEVEL;
+    args.VidPnSourceId = 0;
+    CHECK(call(&adapter, &args) == STATUS_NOT_SUPPORTED && address_events == 4);
+    test_irql = PASSIVE_LEVEL;
+    args.hAllocation = NULL;
+    args.ContextCount = 0;
+    args.Flags.Value = 0;
+    args.PrimaryAddress.QuadPart = 0;
+    CHECK(call(&adapter, &args) == STATUS_SUCCESS && address_events == 5);
+    CHECK(address_event.presence == 1 && !address_event.requested_address &&
+          !osvgpu_wddm_primary_allocation(&adapter.primary_binding));
+    adapter.dxgk.DxgkCbLogEtwEvent = NULL;
+    CHECK(call(&adapter, &args) == STATUS_SUCCESS && address_events == 5);
+    osvgpu_wddm_control_etw_logging(FALSE, 0, 4);
 }
 
 static void check_system_display_offset(void)
@@ -1625,6 +1713,7 @@ void mainCRTStartup(void)
     check_flip_caps(&adapter);
     check_flip_present(&context);
     check_source_address(&adapter, tight, aligned);
+    check_source_address_trace(tight);
     setup_status = STATUS_DEVICE_NOT_READY;
     present(&context, aligned, tight, STATUS_INVALID_PARAMETER);
     present(&context, tight, aligned, STATUS_INVALID_PARAMETER);
