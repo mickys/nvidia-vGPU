@@ -373,10 +373,10 @@ G03 restored its original .330 at Code 0. Evidence is in
 
 ## Local workspace
 
-Build and validate this lane from `/mnt/workdir/tahoe-and-nvidia-4090`.
-Builds, signed packages, evidence, scratch files and G04-specific scripts live
-there. Bring reviewed source, documentation and reusable tools back to the
-Git checkout for commits.
+Use the workspace layout and lane handoff procedure in [AGENTS.md](../AGENTS.md#lane-checkout-and-patch-handoff).
+Each G01–G04 lane reuses its checkout. Publish the tested patch and evidence
+before resetting the lane to the integrated HEAD. The sole merger integrates
+reviewed queue entries into `src/`.
 
 ## Pixel shader depth output
 
