@@ -79,7 +79,8 @@ typedef enum osvgpu_wddm_completion_state {
     OSVGPU_COMPLETION_QUERY_REPORTED,
     OSVGPU_COMPLETION_WAITING_FOR_REPORT,
     OSVGPU_COMPLETION_RETIRE_ARMED,
-    OSVGPU_COMPLETION_HARDWARE_TIMEOUT
+    OSVGPU_COMPLETION_HARDWARE_TIMEOUT,
+    OSVGPU_COMPLETION_PREEMPT_ARMED
 } osvgpu_wddm_completion_state;
 
 #define OSVGPU_APERTURE_PAGE_COUNT 16384u
@@ -2918,6 +2919,7 @@ static VOID osvgpu_wddm_stop_graphics_completion(osvgpu_wddm_adapter *adapter)
     KeAcquireSpinLock(&adapter->graphics_submit_lock, &old_irql);
     PEX_TIMER timer = adapter->graphics_completion_timer;
     adapter->graphics_completion_timer = NULL;
+    adapter->graphics_completion_state = OSVGPU_COMPLETION_POLLING;
     /* A stopped timer proves neither GPU retirement nor scheduler
      * retirement. A queued successor can remain after a failed start with
      * no active packet. Keep restart blocked until ownership is resolved. */
@@ -7710,12 +7712,15 @@ static NTSTATUS osvgpu_wddm_start_graphics_packet(
     InterlockedExchange(&adapter->graphics_submit_expected_gpget,
                         (LONG)next_put);
     ++adapter->graphics_completion_generation;
+    const BOOLEAN reuse_idle_arm =
+        adapter->graphics_completion_state == OSVGPU_COMPLETION_PREEMPT_ARMED;
     adapter->graphics_completion_state = OSVGPU_COMPLETION_POLLING;
     InterlockedExchange(&adapter->graphics_submit_poll_count, 0);
     /* SubmitCommand may run at DISPATCH_LEVEL. Poll completion from a timer
      * callback instead of waiting here. Keep the single-flight gate set
      * until both the host semaphore and GPGET are visible. */
-    (void)ExSetTimer(adapter->graphics_completion_timer, -10000, 0, NULL);
+    if (!reuse_idle_arm)
+        (void)ExSetTimer(adapter->graphics_completion_timer, -10000, 0, NULL);
     /* SubmitCommand can run above PASSIVE_LEVEL. Start the independent
      * observer now so it captures the first completion polls, even if the
      * GPU never consumes the submitted packet. */
@@ -7897,6 +7902,15 @@ static VOID osvgpu_wddm_graphics_completion_timer(PEX_TIMER timer, PVOID context
     if (adapter == NULL)
         return;
     KeAcquireSpinLock(&adapter->graphics_submit_lock, &old_irql);
+    if (adapter->graphics_completion_timer == timer &&
+        adapter->graphics_completion_state == OSVGPU_COMPLETION_PREEMPT_ARMED) {
+        /* An idle retry owns this arm until it fires or a DMA start
+         * transfers it to the new packet's first poll. */
+        adapter->graphics_completion_state = OSVGPU_COMPLETION_POLLING;
+        KeReleaseSpinLock(&adapter->graphics_submit_lock, old_irql);
+        (void)osvgpu_wddm_finish_preemption(adapter);
+        return;
+    }
     if (adapter->graphics_completion_timer != timer || adapter->graphics_submit_active == 0 ||
         adapter->graphics_completion_state == OSVGPU_COMPLETION_WAITING_FOR_REPORT ||
         adapter->graphics_completion_state == OSVGPU_COMPLETION_HARDWARE_TIMEOUT) {
@@ -8251,6 +8265,7 @@ static BOOLEAN osvgpu_wddm_report_preemption(PVOID context)
     data.DmaPreempted.EngineOrdinal = 0;
     adapter->dxgk.DxgkCbNotifyInterrupt(adapter->dxgk.DeviceHandle, &data);
     InterlockedIncrement(&adapter->preempt_reports);
+    (void)adapter->dxgk.DxgkCbQueueDpc(adapter->dxgk.DeviceHandle);
     return TRUE;
 }
 
@@ -8261,7 +8276,11 @@ static NTSTATUS osvgpu_wddm_finish_preemption(osvgpu_wddm_adapter *adapter)
     BOOLEAN callback_ran = FALSE;
     NTSTATUS status;
     KeAcquireSpinLock(&adapter->graphics_submit_lock, &old_irql);
-    if (!adapter->preempt_pending || adapter->graphics_queue_count != 0 ||
+    /* An idle DDI can report synchronously even without a timer. Only
+     * deferred retries below require a live timer owner. */
+    if (!adapter->preempt_pending ||
+        adapter->graphics_completion_state == OSVGPU_COMPLETION_PREEMPT_ARMED ||
+        adapter->graphics_queue_count != 0 ||
         adapter->graphics_submit_active != 0 || adapter->preempt_report_inflight != 0) {
         KeReleaseSpinLock(&adapter->graphics_submit_lock, old_irql);
         return STATUS_SUCCESS;
@@ -8283,15 +8302,20 @@ static NTSTATUS osvgpu_wddm_finish_preemption(osvgpu_wddm_adapter *adapter)
             status = STATUS_UNSUCCESSFUL;
     }
     InterlockedExchange(&adapter->preempt_notify_status, status);
-    if (NT_SUCCESS(status)) {
-        KeAcquireSpinLock(&adapter->graphics_submit_lock, &old_irql);
-        if (adapter->preempt_fence_id == report.fence_id)
-            adapter->preempt_pending = FALSE;
-        KeReleaseSpinLock(&adapter->graphics_submit_lock, old_irql);
-        if (adapter->dxgk.DxgkCbQueueDpc != NULL)
-            (void)adapter->dxgk.DxgkCbQueueDpc(adapter->dxgk.DeviceHandle);
-    }
+    KeAcquireSpinLock(&adapter->graphics_submit_lock, &old_irql);
+    if (NT_SUCCESS(status) && adapter->preempt_fence_id == report.fence_id)
+        adapter->preempt_pending = FALSE;
     InterlockedExchange(&adapter->preempt_report_inflight, 0);
+    if (adapter->graphics_completion_timer != NULL && adapter->preempt_pending) {
+        /* DMA (including a parked head) retains its timer ownership.
+         * Retry only at idle, without replacing a live DMA arm. */
+        if (adapter->graphics_submit_active == 0 && adapter->graphics_queue_count == 0) {
+            adapter->graphics_completion_state = OSVGPU_COMPLETION_PREEMPT_ARMED;
+            (void)ExSetTimer(adapter->graphics_completion_timer, -100000, 0, NULL);
+        }
+        status = STATUS_SUCCESS;
+    }
+    KeReleaseSpinLock(&adapter->graphics_submit_lock, old_irql);
     return status;
 }
 

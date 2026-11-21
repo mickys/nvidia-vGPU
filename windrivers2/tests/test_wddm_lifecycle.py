@@ -100,6 +100,7 @@ typedef struct {
     int graphics_submit_lock;
     PEX_TIMER graphics_completion_timer;
     int graphics_submit_active, graphics_restart_blocked, preempt_pending;
+    int graphics_completion_state;
     unsigned graphics_queue_head, graphics_queue_count;
     void *graphics_snapshot_work_item, *graphics_timeout_work_item;
     DXGKRNL_INTERFACE dxgk;
@@ -259,6 +260,8 @@ static int InterlockedCompareExchange(int *value, int replacement, int expected)
         *value = replacement;
     return old;
 }
+#define OSVGPU_COMPLETION_POLLING 0
+
 static void ExDeleteTimer(PEX_TIMER timer, int cancel, int wait, void *reserved)
 {
     assert(!locked && timer && cancel && wait && !reserved);

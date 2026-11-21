@@ -27,6 +27,10 @@ typedef unsigned char *PUCHAR;
 typedef void VOID, *PEX_TIMER;
 typedef struct { UINT fence_id; } osvgpu_wddm_submit_packet;
 typedef void *PVOID, *HANDLE;
+typedef struct {
+    UINT NodeOrdinal, EngineOrdinal, PreemptionFenceId;
+    struct { UINT Value; } Flags;
+} PREEMPT, *IN_CONST_PDXGKARG_PREEMPTCOMMAND;
 typedef struct { UINT NodeOrdinal, EngineOrdinal, CurrentFence; }
     QUERY_FENCE, *INOUT_PDXGKARG_QUERYCURRENTFENCE;
 typedef struct {
@@ -58,6 +62,7 @@ typedef struct {
     int graphics_submit_active, graphics_queued_fault_fence;
     int preempt_pending, preempt_report_inflight, preempt_reports, preempt_notify_status;
     UINT preempt_fence_id;
+    int preempt_requests;
     int graphics_queued_fault_status, graphics_queued_fault_notify;
     PEX_TIMER graphics_completion_timer;
     osvgpu_wddm_completion_state graphics_completion_state;
@@ -98,7 +103,8 @@ static pthread_barrier_t timer_waiting, resume_timer;
 static _Thread_local int irql;
 static int interrupts, requests, queued, drained, drain_count;
 static int fail_sync, skip_sync, pause_timer, pause_query, fail_fault_sync;
-static int timer_deleted;
+static int timer_deleted, preempt_sync_failures, preempt_rearms, allow_successor;
+static ULONG *successor_semaphore, *successor_gpget;
 static int next_start_calls, timer_rearms, snapshots, timeout_snapshots;
 static UINT notified_fence, faulted_fence;
 static int completion_before_fault;
@@ -159,6 +165,10 @@ static NTSTATUS synchronize(PVOID device, BOOLEAN (*callback)(PVOID),
         before_sync = NULL;
         hook();
     }
+    if (preempt_sync_failures && requests == 1 && irql == 2) {
+        --preempt_sync_failures;
+        return STATUS_UNSUCCESSFUL;
+    }
     if (fail_sync || (fail_fault_sync && requests == 2))
         return STATUS_UNSUCCESSFUL;
     if (skip_sync) {
@@ -190,8 +200,11 @@ static void KeReleaseSpinLock(pthread_mutex_t *lock, KIRQL previous)
 
 static void ExSetTimer(PEX_TIMER timer, int due, int period, PVOID params)
 {
-    assert(irql == 2 && timer && due == -10000 && period == 0 && params == NULL);
-    ++timer_rearms;
+    assert(irql == 2 && timer && (due == -10000 || due == -100000) && period == 0 && params == NULL);
+    if (due == -100000)
+        ++preempt_rearms;
+    else
+        ++timer_rearms;
 }
 
 static void ExDeleteTimer(PEX_TIMER timer, int cancel, int wait, PVOID reserved)
@@ -203,6 +216,20 @@ static void ExDeleteTimer(PEX_TIMER timer, int cancel, int wait, PVOID reserved)
 static NTSTATUS osvgpu_wddm_start_graphics_packet(
     osvgpu_wddm_adapter *adapter, const osvgpu_wddm_submit_packet *next)
 {
+    if (allow_successor) {
+        ++next_start_calls;
+        if (successor_semaphore != NULL) {
+            *successor_semaphore = 0;
+            *successor_gpget = 0;
+        }
+        adapter->graphics_pending_fence_id = next->fence_id;
+        adapter->graphics_submit_active = 1;
+        ++adapter->graphics_completion_generation;
+        adapter->graphics_completion_state = OSVGPU_COMPLETION_POLLING;
+        adapter->graphics_submit_poll_count = 0;
+        ExSetTimer(adapter->graphics_completion_timer, -10000, 0, NULL);
+        return STATUS_SUCCESS;
+    }
     assert(irql == 2 && !adapter->graphics_submit_active && next->fence_id == 9);
     ++next_start_calls;
     return STATUS_UNSUCCESSFUL;
@@ -212,7 +239,8 @@ static NTSTATUS osvgpu_wddm_finish_preemption(osvgpu_wddm_adapter *adapter);
 
 static void osvgpu_wddm_queue_graphics_snapshot(osvgpu_wddm_adapter *adapter)
 {
-    assert(irql == 2 && adapter->graphics_queue_count == 1);
+    (void)adapter;
+    assert(irql == 2);
     ++snapshots;
 }
 
@@ -431,6 +459,70 @@ static void query_before_markers(osvgpu_wddm_adapter *adapter, ULONG *push, int 
     puts(query_first ? "query-before-final-return" : "query-after-final-return");
 }
 
+static void deferred_preemption(osvgpu_wddm_adapter *adapter, int stop)
+{
+    PREEMPT request = {.PreemptionFenceId = 20};
+    QUERY_FENCE query = {0};
+    irql = 2;
+    assert(osvgpu_wddm_preempt_command(adapter, &request) == STATUS_SUCCESS);
+    irql = 0;
+    assert(adapter->preempt_pending && !interrupts && !preempt_rearms);
+    preempt_sync_failures = 41;
+    tick(adapter);
+    assert(notified_fence == 7 && interrupts == 1 && !preempted_fence &&
+           adapter->preempt_pending && !adapter->graphics_submit_active);
+    if (!preempt_rearms)
+        fprintf(stderr, "accepted preempt is idle with no retry armed\n");
+    assert(preempt_rearms == 1);
+    drain(adapter);
+    if (stop) {
+        PEX_TIMER timer = adapter->graphics_completion_timer;
+        osvgpu_wddm_stop_graphics_completion(adapter);
+        assert(timer_deleted == 1 && !adapter->preempt_pending);
+        irql = 2;
+        osvgpu_wddm_graphics_completion_timer(timer, adapter);
+        irql = 0;
+        assert(interrupts == 1 && preempt_rearms == 1);
+        puts("Stop detached an armed idle retry without notification");
+        return;
+    }
+    for (int i = 0; i < 40; ++i) {
+        tick(adapter);
+        assert(interrupts == 1 && adapter->preempt_pending && preempt_rearms == i + 2);
+    }
+    skip_sync = 1;
+    tick(adapter);
+    assert(interrupts == 1 && adapter->preempt_pending && preempt_rearms == 42);
+    skip_sync = 0;
+    tick(adapter);
+    assert(interrupts == 2 && requests == 2 && preempted_fence == 20 &&
+           preempt_completed_fence == 7 && !adapter->preempt_pending);
+    tick(adapter);
+    assert(interrupts == 2 && preempt_rearms == 42);
+    assert(osvgpu_wddm_query_fence(adapter, &query) == STATUS_SUCCESS);
+    assert(query.CurrentFence == 7 && interrupts == 2);
+    drain(adapter);
+    puts("DMA 7 then preempt 20/7, after 41 sync errors and one false routine result");
+}
+
+static void idle_preemption(osvgpu_wddm_adapter *adapter)
+{
+    PREEMPT request = {.PreemptionFenceId = 20};
+    adapter->graphics_submit_active = 0;
+    adapter->graphics_queue_count = 0;
+    fail_sync = 1;
+    irql = 2;
+    assert(osvgpu_wddm_preempt_command(adapter, &request) == STATUS_SUCCESS);
+    irql = 0;
+    assert(adapter->preempt_pending && preempt_rearms == 1 && !interrupts);
+    fail_sync = 0;
+    tick(adapter);
+    assert(preempted_fence == 20 && !preempt_completed_fence && interrupts == 1);
+    assert(!adapter->preempt_pending);
+    drain(adapter);
+    puts("idle preempt accepted and retried without fabricated DMA fence");
+}
+
 static void late_report(osvgpu_wddm_adapter *adapter, ULONG *push, ULONG *get,
                         const char *mode)
 {
@@ -505,6 +597,131 @@ static void late_report(osvgpu_wddm_adapter *adapter, ULONG *push, ULONG *get,
     puts(mode);
 }
 
+static void combined(osvgpu_wddm_adapter *adapter, ULONG *push, ULONG *get,
+                     const char *mode)
+{
+    PREEMPT request = {.PreemptionFenceId = 20};
+    QUERY_FENCE query = {0};
+    PEX_TIMER timer = adapter->graphics_completion_timer;
+    pthread_t thread;
+    const int overlap = !strcmp(mode, "combined-overlap");
+    const int early_query_first = !strcmp(mode, "combined-early-query-first");
+    const int early_timer_first = !strcmp(mode, "combined-early-timer-first");
+    const int stop_dma = !strcmp(mode, "combined-stop-dma");
+    const int stop_preempt = !strcmp(mode, "combined-stop-preempt");
+
+    adapter->graphics_queue_count = 2;
+    adapter->graphics_queue[1].fence_id = 9;
+    adapter->graphics_submit_poll_count = 4999;
+    allow_successor = 1;
+    successor_semaphore = &push[8];
+    successor_gpget = get;
+    irql = 2;
+    assert(osvgpu_wddm_preempt_command(adapter, &request) == STATUS_SUCCESS);
+    irql = 0;
+    assert(adapter->preempt_pending && !preempt_rearms && !requests);
+    if (early_query_first || early_timer_first) {
+        late_adapter = adapter;
+        late_semaphore = &push[8];
+        *late_semaphore = 0;
+        if (early_query_first) {
+            assert(!pthread_barrier_init(&timer_waiting, NULL, 2));
+            assert(!pthread_barrier_init(&resume_timer, NULL, 2));
+            pause_timer = 1;
+        }
+        before_sync = sample_between_query_and_report;
+        assert(osvgpu_wddm_query_fence(adapter, &query) == STATUS_SUCCESS);
+        assert(query.CurrentFence == 7 && requests == 1 && !preempt_rearms);
+        if (early_query_first) {
+            assert(!timeout_snapshots && !timer_rearms);
+            fail_sync = 1;
+            pthread_barrier_wait(&resume_timer);
+            assert(!pthread_join(late_timer, NULL));
+            pause_timer = 0;
+        }
+    } else if (overlap) {
+        assert(!pthread_barrier_init(&timer_waiting, NULL, 2));
+        assert(!pthread_barrier_init(&resume_timer, NULL, 2));
+        pause_timer = 1;
+        assert(!pthread_create(&thread, NULL, tick, adapter));
+        pthread_barrier_wait(&timer_waiting);
+        assert(osvgpu_wddm_query_fence(adapter, &query) == STATUS_SUCCESS);
+        assert(query.CurrentFence == 7 && !timer_rearms && !preempt_rearms);
+        fail_sync = 1;
+        pthread_barrier_wait(&resume_timer);
+        assert(!pthread_join(thread, NULL));
+        pause_timer = 0;
+    } else {
+        fail_sync = 1;
+        tick(adapter);
+        assert(!timer_rearms && !preempt_rearms && !requests);
+    }
+    fail_sync = 0;
+    for (int i = 0; i < 2; ++i) {
+        assert(osvgpu_wddm_query_fence(adapter, &query) == STATUS_SUCCESS);
+        assert(query.CurrentFence == 7 && requests == 1);
+    }
+    assert(timer_rearms == 1 && !preempt_rearms && timeout_snapshots == 1);
+    assert(!next_start_calls && !preempted_fence);
+    if (!stop_dma) {
+        tick(adapter);
+        assert(timer_rearms == 2 && next_start_calls == 1 && requests == 1);
+        assert(!preempt_rearms && !preempted_fence && adapter->graphics_queue_count == 1);
+        assert(osvgpu_wddm_query_fence(adapter, &query) == STATUS_SUCCESS);
+        assert(query.CurrentFence == 7 && requests == 1);
+        *successor_semaphore = OSVGPU_HOST_SEMA_C;
+        *successor_gpget = 3;
+        fail_fault_sync = stop_preempt;
+        tick(adapter);
+        fail_fault_sync = 0;
+        assert(notified_fence == 9);
+        if (!stop_preempt) {
+            assert(requests == 3 && preempted_fence == 20);
+            assert(preempt_completed_fence == 9 && !adapter->preempt_pending);
+            drain(adapter);
+            puts(mode);
+            return;
+        }
+        assert(requests == 2 && !preempted_fence);
+        assert(preempt_rearms == 1 && adapter->preempt_pending);
+    }
+    osvgpu_wddm_stop_graphics_completion(adapter);
+    irql = 2;
+    osvgpu_wddm_graphics_completion_timer(timer, adapter);
+    irql = 0;
+    assert(timer_deleted == 1 && !adapter->preempt_pending);
+    assert(adapter->graphics_restart_blocked == stop_dma);
+    assert(timer_rearms == (stop_dma ? 1 : 2));
+    assert(preempt_rearms == (stop_dma ? 0 : 1));
+    assert(requests == (stop_dma ? 1 : 2));
+    puts(mode);
+}
+
+static void residual(osvgpu_wddm_adapter *adapter, int overlap)
+{
+    PREEMPT request = {.PreemptionFenceId = 20};
+    irql = 2;
+    assert(osvgpu_wddm_preempt_command(adapter, &request) == STATUS_SUCCESS);
+    if (overlap) {
+        request.PreemptionFenceId = 21;
+        assert(osvgpu_wddm_preempt_command(adapter, &request) == STATUS_SUCCESS);
+    }
+    irql = 0;
+    if (!overlap) {
+        allow_successor = 1;
+        for (UINT n = 0; n < 64; ++n) {
+            adapter->graphics_queue[(adapter->graphics_queue_head + 1) % 2].fence_id = 8 + n;
+            ++adapter->graphics_queue_count;
+            tick(adapter);
+            assert(!preempted_fence && !preempt_rearms && adapter->preempt_pending);
+        }
+    }
+    tick(adapter);
+    assert(preempted_fence == (overlap ? 21 : 20));
+    assert(preempt_completed_fence == (overlap ? 7 : 71));
+    puts(overlap ? "residual: overlapping IDs overwrite" : "residual: 64 arrivals postpone preempt");
+}
+
 int main(int argc, char **argv)
 {
     ULONG push[9] = {[8] = OSVGPU_HOST_SEMA_C};
@@ -520,6 +737,45 @@ int main(int argc, char **argv)
     };
     QUERY_FENCE query = {0};
     pthread_t timer;
+    if (argc > 1 && !strncmp(argv[1], "combined-", 9)) {
+        combined(&adapter, push, &get, argv[1]);
+        return 0;
+    }
+    if (argc > 1 && !strncmp(argv[1], "residual-", 9)) {
+        residual(&adapter, !strcmp(argv[1], "residual-overlap"));
+        return 0;
+    }
+    if (argc > 1 && !strcmp(argv[1], "deferred-preempt")) {
+        deferred_preemption(&adapter, 0);
+        return 0;
+    }
+    if (argc > 1 && !strcmp(argv[1], "stop-preempt")) {
+        deferred_preemption(&adapter, 1);
+        return 0;
+    }
+    if (argc > 1 && !strncmp(argv[1], "detached-", 9)) {
+        PREEMPT request = {.PreemptionFenceId = 20};
+        adapter.graphics_submit_active = 0;
+        adapter.graphics_queue_count = 0;
+        osvgpu_wddm_stop_graphics_completion(&adapter);
+        irql = 2;
+        fail_sync = !strcmp(argv[1], "detached-sync-error");
+        skip_sync = !strcmp(argv[1], "detached-no-callback");
+        if (!strcmp(argv[1], "detached-no-dpc"))
+            adapter.dxgk.DxgkCbQueueDpc = NULL;
+        const int success = !strcmp(argv[1], "detached-success");
+        NTSTATUS status = osvgpu_wddm_preempt_command(&adapter, &request);
+        assert(status == (success ? STATUS_SUCCESS : STATUS_UNSUCCESSFUL));
+        assert(adapter.preempt_requests == 1 && adapter.preempt_pending == !success);
+        assert(interrupts == success && requests == success);
+        assert(preempted_fence == (success ? 20u : 0u));
+        assert(!preempt_rearms && !timer_rearms && !next_start_calls);
+        return 0;
+    }
+    if (argc > 1 && !strcmp(argv[1], "idle-preempt")) {
+        idle_preemption(&adapter);
+        return 0;
+    }
     if (argc > 1 && !strcmp(argv[1], "between-polls")) {
         query_between_polls(&adapter, push, &get, 0);
         return 0;
@@ -619,6 +875,8 @@ def fixture(source):
     state = "typedef enum osvgpu_wddm_completion_state" + state.split("} osvgpu_wddm_completion_state;", 1)[0] + "} osvgpu_wddm_completion_state;\n"
     stop = source.split("static VOID osvgpu_wddm_stop_graphics_completion(", 1)[1]
     stop = "static VOID osvgpu_wddm_stop_graphics_completion(" + stop.split("/* Registry traces", 1)[0]
+    preempt = source.split("static NTSTATUS APIENTRY osvgpu_wddm_preempt_command(", 1)[1]
+    preempt = preempt.split("\n}", 1)[0]
     report = source.split("typedef struct osvgpu_wddm_fence_report_context", 1)[1]
     report = report.split("static NTSTATUS osvgpu_wddm_notify_completed_fence(", 1)[0]
     notify = source.rsplit("static NTSTATUS osvgpu_wddm_notify_completed_fence(", 1)[1]
@@ -631,7 +889,9 @@ def fixture(source):
         "#include <stdint.h>\n" + state + STUBS + stop + "#define IN_CONST_PVOID const void *\n"
         + "static VOID APIENTRY osvgpu_wddm_dpc(" + dpc
         + "typedef struct osvgpu_wddm_fault_report" + timer + "typedef struct osvgpu_wddm_fence_report_context" + report
-        + "static NTSTATUS osvgpu_wddm_notify_completed_fence(" + notify + REPLAY
+        + "static NTSTATUS osvgpu_wddm_notify_completed_fence(" + notify
+        + "static NTSTATUS APIENTRY osvgpu_wddm_preempt_command(" + preempt + "\n}\n"
+        + REPLAY
     )
 
 
@@ -655,3 +915,9 @@ if __name__ == "__main__":
         for mode in ("query-before-final-return", "query-after-final-return"):
             subprocess.run([binary, mode], check=True)
         subprocess.run([binary, "stale-generation"], check=True)
+        for mode in ("detached-success", "detached-sync-error", "detached-no-callback",
+                     "detached-no-dpc", "deferred-preempt", "stop-preempt", "idle-preempt", "combined-normal",
+                     "combined-overlap", "combined-stop-dma", "combined-stop-preempt",
+                     "combined-early-query-first", "combined-early-timer-first",
+                     "residual-overlap", "residual-sustained"):
+            subprocess.run([binary, mode], check=True)
