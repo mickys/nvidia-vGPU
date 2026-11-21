@@ -39,6 +39,8 @@ typedef int32_t NTSTATUS;
 typedef uint32_t ULONG, *PULONG;
 typedef unsigned char *PUCHAR;
 typedef uint64_t ULONGLONG;
+typedef int BOOLEAN;
+/* PUBLICATION_TYPES */
 typedef struct { int64_t QuadPart; } LARGE_INTEGER;
 typedef LARGE_INTEGER PHYSICAL_ADDRESS;
 typedef struct { int unused; } DXGK_START_INFO, *PDXGK_START_INFO;
@@ -98,6 +100,8 @@ typedef struct {
     void *send_page, *recv_page, *message_page;
     uint64_t send_pfn, recv_pfn;
     int graphics_submit_lock, graphics_accepting_submissions;
+    osvgpu_wddm_publication graphics_publication, graphics_stop_publication;
+    BOOLEAN graphics_stop_publication_valid;
     PEX_TIMER graphics_completion_timer;
     int graphics_submit_active, graphics_restart_blocked, preempt_pending;
     int graphics_completion_state;
@@ -601,6 +605,9 @@ int main(void)
     return 0;
 }
 """
+    begin = SOURCE.index("typedef enum osvgpu_wddm_publication_state {")
+    end = SOURCE.index("#define OSVGPU_APERTURE_PAGE_COUNT", begin)
+    stubs = stubs.replace("/* PUBLICATION_TYPES */", SOURCE[begin:end])
     start = function("static NTSTATUS NTAPI osvgpu_wddm_start_device(")
     assert start.index("if (adapter->graphics_restart_blocked)") < start.index(
         "osvgpu_wddm_unmap_bar(adapter)"

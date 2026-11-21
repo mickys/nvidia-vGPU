@@ -84,6 +84,21 @@ typedef enum osvgpu_wddm_completion_state {
     OSVGPU_COMPLETION_PREEMPT_ARMED
 } osvgpu_wddm_completion_state;
 
+/* Guest observations only. Posting a doorbell does not acknowledge receipt. */
+typedef enum osvgpu_wddm_publication_state {
+    OSVGPU_PUBLICATION_NOT_ATTEMPTED,
+    OSVGPU_PUBLICATION_UNCERTAIN,
+    OSVGPU_PUBLICATION_POSTED
+} osvgpu_wddm_publication_state;
+
+typedef struct osvgpu_wddm_publication {
+    ULONGLONG attempt;
+    osvgpu_wddm_publication_state state;
+    ULONG fence, expected_gpget;
+    ULONG semaphore, gpget;
+    BOOLEAN sampled, matched;
+} osvgpu_wddm_publication;
+
 #define OSVGPU_APERTURE_PAGE_COUNT 16384u
 
 typedef struct osvgpu_wddm_submit_packet {
@@ -186,6 +201,9 @@ typedef struct osvgpu_wddm_adapter {
     /* Protected by graphics_submit_lock. Generation survives timer detach. */
     osvgpu_wddm_completion_state graphics_completion_state;
     ULONGLONG graphics_completion_generation;
+    osvgpu_wddm_publication graphics_publication;
+    osvgpu_wddm_publication graphics_stop_publication;
+    BOOLEAN graphics_stop_publication_valid;
     volatile LONG graphics_snapshot_work_queued;
     volatile LONG graphics_completion_success_count;
     volatile LONG graphics_completion_timeout_count;
@@ -3013,6 +3031,8 @@ static NTSTATUS NTAPI osvgpu_wddm_start_device(
     osvgpu_wddm_record_start_trace(0, STATUS_SUCCESS);
     KIRQL irql;
     KeAcquireSpinLock(&adapter->graphics_submit_lock, &irql);
+    RtlZeroMemory(&adapter->graphics_publication, sizeof(adapter->graphics_publication));
+    adapter->graphics_stop_publication_valid = FALSE;
     adapter->graphics_accepting_submissions = TRUE;
     KeReleaseSpinLock(&adapter->graphics_submit_lock, irql);
     return STATUS_SUCCESS;
@@ -3025,6 +3045,10 @@ static VOID osvgpu_wddm_stop_graphics_completion(osvgpu_wddm_adapter *adapter)
     KIRQL old_irql;
     KeAcquireSpinLock(&adapter->graphics_submit_lock, &old_irql);
     adapter->graphics_accepting_submissions = FALSE;
+    if (!adapter->graphics_stop_publication_valid) {
+        adapter->graphics_stop_publication = adapter->graphics_publication;
+        adapter->graphics_stop_publication_valid = TRUE;
+    }
     PEX_TIMER timer = adapter->graphics_completion_timer;
     adapter->graphics_completion_timer = NULL;
     adapter->graphics_completion_state = OSVGPU_COMPLETION_POLLING;
@@ -7987,6 +8011,14 @@ static NTSTATUS osvgpu_wddm_start_graphics_packet(
     RtlCopyMemory((PUCHAR)adapter->graphics_gpfifo_page +
         ((SIZE_T)((gp_put + 1u) % OSVGPU_CHANNEL_ENTRIES) *
             sizeof(ULONGLONG)), fence_entry, sizeof(fence_entry));
+    /* All fallible preparation is done. Record the attempt before either
+     * GPPUT or the doorbell can expose it to the host. */
+    adapter->graphics_publication = (osvgpu_wddm_publication){
+        .attempt = ++adapter->graphics_completion_generation,
+        .state = OSVGPU_PUBLICATION_UNCERTAIN,
+        .fence = packet->fence_id,
+        .expected_gpget = next_put,
+    };
     KeMemoryBarrier();
     *(volatile ULONG *)((PUCHAR)adapter->graphics_userd_page +
         OSVGPU_USERD_GPPUT_OFF) = next_put;
@@ -8002,7 +8034,7 @@ static NTSTATUS osvgpu_wddm_start_graphics_packet(
                           packet->fence_id);
     InterlockedExchange(&adapter->graphics_submit_expected_gpget,
                         (LONG)next_put);
-    ++adapter->graphics_completion_generation;
+    adapter->graphics_publication.state = OSVGPU_PUBLICATION_POSTED;
     const BOOLEAN reuse_idle_arm =
         adapter->graphics_completion_state == OSVGPU_COMPLETION_PREEMPT_ARMED;
     adapter->graphics_completion_state = OSVGPU_COMPLETION_POLLING;
@@ -8201,6 +8233,16 @@ static BOOLEAN osvgpu_wddm_sample_graphics_completion(
                         (LONG)markers->gp_get);
     markers->expected_gpget = (ULONG)InterlockedCompareExchange(
         &adapter->graphics_submit_expected_gpget, 0, 0);
+    osvgpu_wddm_publication *publication = &adapter->graphics_publication;
+    /* Keep matched evidence sticky for this attempt. A later sample must
+     * not replace the pair that already proved retirement. */
+    if (!publication->matched) {
+        publication->sampled = TRUE;
+        publication->semaphore = markers->semaphore;
+        publication->gpget = markers->gp_get;
+        publication->matched = markers->semaphore == OSVGPU_HOST_SEMA_C &&
+            markers->gp_get == markers->expected_gpget;
+    }
     if (markers->semaphore != OSVGPU_HOST_SEMA_C ||
         markers->gp_get != markers->expected_gpget)
         return FALSE;

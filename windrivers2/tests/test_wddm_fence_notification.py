@@ -23,6 +23,7 @@ typedef unsigned UINT, ULONG;
 typedef uint64_t ULONGLONG;
 typedef int64_t LONG64;
 typedef int BOOLEAN, NTSTATUS, LONG, KIRQL;
+/* PUBLICATION_TYPES */
 typedef unsigned char *PUCHAR;
 typedef void VOID, *PEX_TIMER;
 typedef struct { UINT fence_id; } osvgpu_wddm_submit_packet;
@@ -67,7 +68,9 @@ typedef struct {
     PEX_TIMER graphics_completion_timer;
     osvgpu_wddm_completion_state graphics_completion_state;
     uint64_t graphics_completion_generation;
-    int graphics_restart_blocked;
+    int graphics_restart_blocked, graphics_accepting_submissions;
+    osvgpu_wddm_publication graphics_publication, graphics_stop_publication;
+    BOOLEAN graphics_stop_publication_valid;
     PVOID graphics_push_page, graphics_userd_page;
     pthread_mutex_t graphics_submit_lock;
     UINT graphics_queue_head, graphics_queue_count;
@@ -885,8 +888,11 @@ def fixture(source):
     timer = timer.split("static NTSTATUS APIENTRY osvgpu_wddm_submit_virtual_unavailable", 1)[0]
     dpc = source.rsplit("static VOID APIENTRY osvgpu_wddm_dpc(", 1)[1]
     dpc = dpc.split("static NTSTATUS APIENTRY osvgpu_wddm_query_child_relations", 1)[0]
+    begin = source.index("typedef enum osvgpu_wddm_publication_state {")
+    end = source.index("#define OSVGPU_APERTURE_PAGE_COUNT", begin)
+    stubs = STUBS.replace("/* PUBLICATION_TYPES */", source[begin:end])
     return (
-        "#include <stdint.h>\n" + state + STUBS + stop + "#define IN_CONST_PVOID const void *\n"
+        "#include <stdint.h>\n" + state + stubs + stop + "#define IN_CONST_PVOID const void *\n"
         + "static VOID APIENTRY osvgpu_wddm_dpc(" + dpc
         + "typedef struct osvgpu_wddm_fault_report" + timer + "typedef struct osvgpu_wddm_fence_report_context" + report
         + "static NTSTATUS osvgpu_wddm_notify_completed_fence(" + notify

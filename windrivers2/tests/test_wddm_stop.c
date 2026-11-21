@@ -751,6 +751,10 @@ static void check_stop(BOOLEAN post, BOOLEAN remove_without_stop)
     adapter.preempt_pending = TRUE;
     /* Model a published, unretired head without a doorbell or timeout. */
     adapter.graphics_queue_count = 1;
+    adapter.graphics_publication = (osvgpu_wddm_publication){
+        .attempt = 17, .state = OSVGPU_PUBLICATION_POSTED, .fence = 7,
+        .expected_gpget = 8, .semaphore = 0, .gpget = 6, .sampled = TRUE,
+    };
     adapter.graphics_queue[0].fence_id = 7;
     adapter.graphics_pending_fence_id = 7;
     adapter.graphics_completed_fence_id = 6;
@@ -797,6 +801,9 @@ static void check_stop(BOOLEAN post, BOOLEAN remove_without_stop)
         CHECK(stop(&adapter) == STATUS_SUCCESS);
         CHECK(timers == 2 && flushes == 1 && waits == 2 && unmaps == 1);
         CHECK(!items && !contexts && !adapter.dxgk.DeviceHandle);
+        CHECK(adapter.graphics_stop_publication_valid);
+        /* A second Stop and Remove must not replace the first snapshot. */
+        adapter.graphics_publication.gpget = 7;
         CHECK(stop(&adapter) == STATUS_SUCCESS);
         CHECK(timers == 2 && flushes == 2 && waits == 2 && unmaps == 1);
     }
@@ -813,6 +820,15 @@ static void check_stop(BOOLEAN post, BOOLEAN remove_without_stop)
     CHECK(adapter.message_page == (post ? &message : NULL));
     CHECK(adapter.graphics_push_page == &push && adapter.graphics_userd_page == &userd &&
           adapter.graphics_gpfifo_page == &gpfifo);
+    CHECK(adapter.graphics_stop_publication_valid &&
+          adapter.graphics_stop_publication.attempt == 17 &&
+          adapter.graphics_stop_publication.state == OSVGPU_PUBLICATION_POSTED &&
+          adapter.graphics_stop_publication.fence == 7 &&
+          adapter.graphics_stop_publication.expected_gpget == 8 &&
+          adapter.graphics_stop_publication.sampled &&
+          !adapter.graphics_stop_publication.matched &&
+          adapter.graphics_stop_publication.semaphore == 0 &&
+          adapter.graphics_stop_publication.gpget == 6);
 }
 
 static void check_system_display_enable(void)
