@@ -576,6 +576,15 @@ struct DisplayList {
     size_t count = 0, capacity = 0, payload_bytes = 0;
     bool defined = false;
 
+    LONG refs = 1;
+
+    void retain() { InterlockedIncrement(&refs); }
+    void release()
+    {
+        if (!InterlockedDecrement(&refs))
+            delete this;
+    }
+
     ~DisplayList() { delete[] commands; }
 };
 
@@ -633,7 +642,7 @@ struct ListSpace {
         while (lists) {
             auto *list = lists;
             lists = list->next;
-            delete list;
+            list->release();
         }
     }
 };
@@ -662,23 +671,16 @@ struct ListLock {
 };
 
 constexpr wchar_t drawable_property[] = L"OSVGPU.GL.Drawable";
-// Window storage is shared by compatible contexts using the same backend.
-struct Drawable {
-    HWND window;
-    HMONITOR initial_fallback = nullptr;
-    Drawable *next = nullptr;
+constexpr wchar_t window_generation_property[] = L"OSVGPU.GL.WindowGeneration";
+// These objects move together when a failed drawable is taken out of service.
+struct DrawableStorage {
     IDXGISwapChain *swap = nullptr;
     ID3D11Texture2D *target = nullptr, *readback = nullptr;
     ID3D11RenderTargetView *view = nullptr, *srgb_view = nullptr;
     ID3D11DepthStencilView *depth_view = nullptr;
     ID3D11Texture2D *stencil_readback = nullptr;
     UINT stencil_byte = 0;
-    UINT width = 0, height = 0;
     bool has_pixels = false;
-
-    // Independent devices let another window render while DXGI Present
-    // waits for this window thread.
-    bool presenting = false;
     osvgpu_gl_context_handle active = 0;
     IDXGIFactory1 *factory = nullptr;
     ID3D11Device *device = nullptr;
@@ -753,37 +755,81 @@ struct Drawable {
         has_pixels = false;
     }
 
-    ~Drawable()
+    void release_device_storage()
     {
         if (immediate) immediate->ClearState();
         release_buffers();
-        if (swap) swap->Release();
+        if (auto *object = std::exchange(swap, nullptr)) object->Release();
         discard_depth();
         discard_blend();
         discard_biased_raster();
-        if (vertex_buffer) vertex_buffer->Release();
+        if (auto *object = std::exchange(vertex_buffer, nullptr)) object->Release();
         for (auto &scissored : raster)
             for (auto &winding : scissored)
-                for (auto *state : winding)
-                    if (state) state->Release();
-        if (layout) layout->Release();
+                for (auto *&state : winding)
+                    if (auto *object = std::exchange(state, nullptr)) object->Release();
+        if (auto *object = std::exchange(layout, nullptr)) object->Release();
         for (auto &stipple_variants : pixel_shaders)
             for (auto &alpha : stipple_variants)
                 for (auto &facing : alpha)
                     for (auto &variants : facing)
-                        for (auto *shader : variants)
-                            if (shader) shader->Release();
-        if (fragment_buffer) fragment_buffer->Release();
-        if (sample_view) sample_view->Release();
-        for (auto *sampler : samplers)
-            if (sampler) sampler->Release();
-        if (vs) vs->Release();
+                        for (auto *&shader : variants)
+                            if (auto *object = std::exchange(shader, nullptr)) object->Release();
+        if (auto *object = std::exchange(fragment_buffer, nullptr)) object->Release();
+        if (auto *object = std::exchange(sample_view, nullptr)) object->Release();
+        for (auto *&sampler : samplers)
+            if (auto *object = std::exchange(sampler, nullptr)) object->Release();
+        if (auto *object = std::exchange(vs, nullptr)) object->Release();
         reset_device();
     }
+
+};
+
+// An HWND property survives device replacement, but Windows discards it
+// when the window dies. Old contexts keep their drawable generation.
+struct Drawable : DrawableStorage {
+    const HWND window;
+    const HANDLE generation;
+    HMONITOR initial_fallback = nullptr;
+    Drawable *next = nullptr;
+    Drawable *reserved_next = nullptr;
+    bool reserved_retirement = false;
+    UINT width = 0, height = 0;
+    bool presenting = false;
+    bool recreating = false;
+    bool configuring = false;
+    bool initialized = false;
+    DWORD loss_error = ERROR_SUCCESS;
+
+    Drawable(HWND window, HANDLE generation) : window(window), generation(generation) {}
+
+    bool live_window() const
+    {
+        return generation && GetPropW(window, window_generation_property) == generation;
+    }
+
+    // The first terminal result stays with this drawable generation. The
+    // backend and other HWNDs can still use the same adapter LUID.
+    DWORD observe_status(DWORD status)
+    {
+        switch (static_cast<HRESULT>(status)) {
+        case DXGI_ERROR_DEVICE_REMOVED:
+        case DXGI_ERROR_DEVICE_RESET:
+        case DXGI_ERROR_DEVICE_HUNG:
+        case DXGI_ERROR_DRIVER_INTERNAL_ERROR:
+            if (loss_error == ERROR_SUCCESS)
+                loss_error = status;
+            break;
+        }
+        return status;
+    }
+
+    ~Drawable() { release_device_storage(); }
 };
 
 struct Backend {
-    unsigned refs = 0; // Context associations, protected by contexts_lock.
+    unsigned refs = 0; // Context associations and recreation pins under contexts_lock.
+    Backend *retired_next = nullptr;
     Drawable *drawables = nullptr;
     CRITICAL_SECTION lock;
     const int pixel_format;
@@ -799,20 +845,13 @@ struct Backend {
     Drawable *find(HWND window) const
     {
         for (auto *d = drawables; d; d = d->next)
-            if (d->window == window && GetPropW(window, drawable_property) == d)
+            if (d->window == window && d->live_window() && GetPropW(window, drawable_property) == d)
                 return d;
         return nullptr;
     }
 
     ~Backend()
     {
-        while (drawables) {
-            auto *d = drawables;
-            drawables = d->next;
-            if (GetPropW(d->window, drawable_property) == d)
-                RemovePropW(d->window, drawable_property);
-            delete d;
-        }
         DeleteCriticalSection(&lock);
     }
 };
@@ -827,7 +866,8 @@ struct BackendLock {
     {
         if (!backend) return;
         EnterCriticalSection(&backend->lock);
-        if (owner && !drawable->presenting && drawable->active != owner) {
+        if (owner && !drawable->presenting && !drawable->recreating && !drawable->configuring && drawable->loss_error == ERROR_SUCCESS &&
+            drawable->active != owner) {
             if (drawable->immediate) drawable->immediate->ClearState();
             drawable->discard_depth();
             drawable->discard_blend();
@@ -837,6 +877,61 @@ struct BackendLock {
     }
     ~BackendLock() { if (backend) LeaveCriticalSection(&backend->lock); }
 };
+
+// A bound context pins its association while the issuing thread is in DXGI.
+// Other threads cannot release its TLS or destroy/rebind the bound context.
+thread_local bool in_surface_setup = false;
+SRWLOCK surface_slots_lock = SRWLOCK_INIT;
+
+struct SurfaceSetup {
+    static SurfaceSetup *slots;
+    SurfaceSetup *next = nullptr;
+    Backend &backend;
+    Drawable &drawable;
+    bool reserved = false;
+
+    // Called with exactly one acquisition of backend.lock and no registry lock.
+    SurfaceSetup(Backend &backend, Drawable &drawable) : backend(backend), drawable(drawable)
+    {
+        AcquireSRWLockExclusive(&surface_slots_lock);
+        auto *slot = slots;
+        while (slot && slot->drawable.window != drawable.window)
+            slot = slot->next;
+        if (!slot && !in_surface_setup) {
+            next = slots;
+            slots = this;
+            reserved = true;
+            drawable.configuring = true;
+            in_surface_setup = true;
+        }
+        ReleaseSRWLockExclusive(&surface_slots_lock);
+    }
+
+    ~SurfaceSetup()
+    {
+        if (!reserved)
+            return;
+        AcquireSRWLockExclusive(&surface_slots_lock);
+        auto **link = &slots;
+        while (*link != this)
+            link = &(*link)->next;
+        *link = next;
+        drawable.configuring = false;
+        in_surface_setup = false;
+        ReleaseSRWLockExclusive(&surface_slots_lock);
+    }
+
+    template<typename Call>
+    auto unlocked(Call call)
+    {
+        LeaveCriticalSection(&backend.lock);
+        auto result = call();
+        EnterCriticalSection(&backend.lock);
+        return result;
+    }
+};
+
+SurfaceSetup *SurfaceSetup::slots = nullptr;
 
 struct Context {
     HDC dc;
@@ -864,6 +959,7 @@ struct Context {
     GLenum draw_buffer = GL_BACK, read_buffer = GL_BACK;
     ScissorState scissor;
     Backend *backend = nullptr;
+    Backend *binding_backend = nullptr; // Pins the context and exposes its backend during rundown.
     Drawable *drawable = nullptr;
     FogState fog;
     bool fog_enabled = false;
@@ -913,7 +1009,8 @@ struct Context {
     void flush_binding()
     {
         BackendLock lock(backend);
-        if (drawable && drawable->immediate && !drawable->presenting)
+        if (drawable && drawable->immediate && !drawable->presenting && !drawable->configuring &&
+            drawable->loss_error == ERROR_SUCCESS)
             drawable->immediate->Flush();
     }
 
@@ -1130,6 +1227,23 @@ struct Context {
         drawable->release_buffers();
     }
 
+    DWORD verify_surface_target(UINT width, UINT height) const
+    {
+        const HWND window = drawable->window;
+        DWORD owner = 0;
+        if (!drawable->live_window() || GetPropW(window, drawable_property) != drawable ||
+            WindowFromDC(dc) != window || !GetWindowThreadProcessId(window, &owner) ||
+            owner != GetCurrentProcessId())
+            return ERROR_INVALID_WINDOW_HANDLE;
+        if (GetPixelFormat(dc) != pixel_format)
+            return ERROR_INVALID_PIXEL_FORMAT;
+        RECT client = {};
+        if (!GetClientRect(window, &client))
+            return ERROR_INVALID_WINDOW_HANDLE;
+        return client.right == static_cast<LONG>(width) && client.bottom == static_cast<LONG>(height) ?
+            ERROR_SUCCESS : ERROR_RETRY;
+    }
+
     DWORD initialize_swap_chain(UINT width, UINT height)
     {
         // Draw directly into the window's DXGI back buffer.
@@ -1143,12 +1257,29 @@ struct Context {
         swap_desc.OutputWindow = drawable->window;
         swap_desc.Windowed = TRUE;
         swap_desc.SwapEffect = DXGI_SWAP_EFFECT_DISCARD;
-        const HRESULT hr = drawable->factory->CreateSwapChain(drawable->device, &swap_desc, &drawable->swap);
-        if (FAILED(hr))
-            return static_cast<DWORD>(hr);
+        SurfaceSetup operation(*backend, *drawable);
+        if (!operation.reserved)
+            return ERROR_BUSY;
+        IDXGISwapChain *created = nullptr;
+        const HRESULT hr = operation.unlocked([&] {
+            return drawable->factory->CreateSwapChain(drawable->device, &swap_desc, &created);
+        });
+        DWORD status = verify_surface_target(width, height);
+        if (SUCCEEDED(hr) && status == ERROR_SUCCESS) {
+            operation.unlocked([&] {
+                return drawable->factory->MakeWindowAssociation(swap_desc.OutputWindow, DXGI_MWA_NO_ALT_ENTER);
+            });
+            status = verify_surface_target(width, height);
+        }
+        if (FAILED(hr) || status != ERROR_SUCCESS) {
+            drawable->observe_status(static_cast<DWORD>(hr));
+            if (created)
+                operation.unlocked([&] { return created->Release(); });
+            return status != ERROR_SUCCESS ? status : static_cast<DWORD>(hr);
+        }
+        drawable->swap = created;
         drawable->width = width;
         drawable->height = height;
-        drawable->factory->MakeWindowAssociation(swap_desc.OutputWindow, DXGI_MWA_NO_ALT_ENTER);
         return ERROR_SUCCESS;
     }
 
@@ -1208,17 +1339,30 @@ struct Context {
     {
         if (new_width == drawable->width && new_height == drawable->height)
             return drawable->readback ? ERROR_SUCCESS : acquire_buffers();
+        SurfaceSetup operation(*backend, *drawable);
+        if (!operation.reserved)
+            return ERROR_BUSY;
         if (!viewport_set) {
             viewport_set = true;
             viewport_width = drawable->width;
             viewport_height = drawable->height;
         }
         release_buffers();
-        const HRESULT hr = drawable->swap->ResizeBuffers(0, new_width, new_height, DXGI_FORMAT_UNKNOWN, 0);
+        const HRESULT hr = operation.unlocked([&] {
+            return drawable->swap->ResizeBuffers(0, new_width, new_height, DXGI_FORMAT_UNKNOWN, 0);
+        });
+        const DWORD status = verify_surface_target(new_width, new_height);
+        drawable->observe_status(static_cast<DWORD>(hr));
+        if (SUCCEEDED(hr)) {
+            // ResizeBuffers has already changed this chain, even if a newer
+            // client extent requires another attempt before publishing views.
+            drawable->width = new_width;
+            drawable->height = new_height;
+        }
+        if (status != ERROR_SUCCESS)
+            return status;
         if (FAILED(hr))
             return static_cast<DWORD>(hr);
-        drawable->width = new_width;
-        drawable->height = new_height;
         return acquire_buffers();
     }
 
@@ -1479,9 +1623,12 @@ HRESULT Context::acquire_texture(ID3D11ShaderResourceView **srv, ID3D11SamplerSt
 }
 
 thread_local Context *current = nullptr;
+thread_local UINT_PTR binding_serial = 0;
 SRWLOCK contexts_lock = SRWLOCK_INIT;
 Context *contexts = nullptr;
 osvgpu_gl_context_handle next_handle = 1;
+UINT_PTR next_window_generation = 1;
+Drawable *reserved_drawables = nullptr;
 
 // The caller holds contexts_lock. Returning the link also lets deletion unlink it.
 Context **find_context(osvgpu_gl_context_handle handle)
@@ -1492,20 +1639,138 @@ Context **find_context(osvgpu_gl_context_handle handle)
     return link;
 }
 
-// Context association and the drawable registry are protected by contexts_lock.
-DWORD select_drawable(Context &context, HWND window)
+// Accessed only with contexts_lock held. A reservation stays discoverable
+// even if every ordinary context reference to the backend is deleted.
+void reserve_window(Drawable *d)
 {
-    auto *previous = context.backend;
-    auto *backend = previous && previous->adapter_error == ERROR_SUCCESS ? previous : nullptr;
+    d->reserved_next = reserved_drawables;
+    reserved_drawables = d;
+}
+
+void unreserve_window(Drawable *d)
+{
+    auto **link = &reserved_drawables;
+    while (*link != d)
+        link = &(*link)->reserved_next;
+    *link = d->reserved_next;
+    d->reserved_next = nullptr;
+}
+
+// Unlink under the registry/backend locks and destroy GPU storage once
+// the caller has released both. The queues themselves need no allocation.
+struct RetiredDrawables {
+    Drawable *drawables = nullptr;
+    Backend *backends = nullptr;
+
+    void add(Drawable *d)
+    {
+        // A recycled HWND must not start a new swap chain until the old
+        // chain's final driver-owned release, even across generations.
+        if (d->swap || d->device || (d->live_window() && d->generation)) {
+            d->reserved_retirement = true;
+            reserve_window(d);
+        }
+        d->next = drawables;
+        drawables = d;
+    }
+
+    void drain()
+    {
+        while (drawables) {
+            auto *d = drawables;
+            drawables = d->next;
+            d->release_device_storage();
+            if (d->reserved_retirement) {
+                AcquireSRWLockExclusive(&contexts_lock);
+                unreserve_window(d);
+                ReleaseSRWLockExclusive(&contexts_lock);
+            }
+            delete d;
+        }
+        while (backends) {
+            auto *backend = backends;
+            backends = backend->retired_next;
+            delete backend;
+        }
+    }
+
+    ~RetiredDrawables() { drain(); }
+};
+
+// Ownership of detached work is transferred only while holding contexts_lock.
+Drawable *pending_drawables = nullptr;
+Backend *pending_backends = nullptr;
+
+void defer_retirement(RetiredDrawables &work)
+{
+    while (work.drawables) {
+        auto *drawable = work.drawables;
+        work.drawables = drawable->next;
+        drawable->next = pending_drawables;
+        pending_drawables = drawable;
+    }
+    while (work.backends) {
+        auto *backend = work.backends;
+        work.backends = backend->retired_next;
+        backend->retired_next = pending_backends;
+        pending_backends = backend;
+    }
+}
+
+void drain_pending_retirement()
+{
+    RetiredDrawables work;
+    AcquireSRWLockExclusive(&contexts_lock);
+    work.drawables = std::exchange(pending_drawables, nullptr);
+    work.backends = std::exchange(pending_backends, nullptr);
+    ReleaseSRWLockExclusive(&contexts_lock);
+    work.drain();
+}
+
+void release_backend(Backend *backend, RetiredDrawables &retired)
+{
+    if (--backend->refs)
+        return;
+    while (backend->drawables) {
+        auto *d = backend->drawables;
+        backend->drawables = d->next;
+        const bool registered = d->live_window() && GetPropW(d->window, drawable_property) == d;
+        if (registered)
+            RemovePropW(d->window, drawable_property);
+        retired.add(d);
+    }
+    backend->retired_next = retired.backends;
+    retired.backends = backend;
+}
+
+struct DrawableRundown {
+    Backend *backend = nullptr;
     Drawable *drawable = nullptr;
-    for (auto *peer = contexts; peer; peer = peer->next) {
-        if (!peer->backend) continue;
-        if (auto *found = peer->backend->find(window)) {
-            if (backend && backend != peer->backend)
-                return ERROR_BUSY; // D3D objects belong to their original device.
-            backend = peer->backend;
-            drawable = found;
-            break;
+    DrawableStorage storage;
+};
+
+// Context association and the drawable registry are protected by contexts_lock.
+DWORD select_drawable(Context &context, HWND window, DrawableRundown &rundown,
+                      RetiredDrawables &retired)
+{
+    for (auto *d = reserved_drawables; d; d = d->reserved_next)
+        if (d != rundown.drawable && d->window == window)
+            return ERROR_BUSY;
+    auto *previous = context.backend;
+    auto *backend = rundown.backend;
+    auto *drawable = rundown.drawable;
+    if (!drawable) {
+        backend = previous && previous->adapter_error == ERROR_SUCCESS ? previous : nullptr;
+        for (auto *peer = contexts; peer; peer = peer->next) {
+            auto *owner = peer->binding_backend ? peer->binding_backend : peer->backend;
+            if (!owner) continue;
+            if (auto *found = owner->find(window)) {
+                if (backend && backend != owner)
+                    return ERROR_BUSY; // D3D objects belong to their original device.
+                backend = owner;
+                drawable = found;
+                break;
+            }
         }
     }
 
@@ -1519,7 +1784,7 @@ DWORD select_drawable(Context &context, HWND window)
         if (error == ERROR_SUCCESS) {
             initial_window = true;
             for (auto *peer = contexts; peer; peer = peer->next) {
-                auto *candidate = peer->backend;
+                auto *candidate = peer->binding_backend ? peer->binding_backend : peer->backend;
                 if (candidate && candidate->adapter_error == ERROR_SUCCESS &&
                     candidate->pixel_format == context.pixel_format &&
                     same_adapter(candidate->adapter_luid, luid)) {
@@ -1537,33 +1802,66 @@ DWORD select_drawable(Context &context, HWND window)
 
     {
         BackendLock lock(backend);
+        if (rundown.drawable && (!drawable->live_window() || GetPropW(window, drawable_property) != drawable))
+            return ERROR_INVALID_WINDOW_HANDLE;
+        const bool same_live_window = context.drawable && context.drawable->window == window &&
+            context.drawable->live_window();
         if (backend->adapter_error == ERROR_SUCCESS && !initial_window) {
-            const bool initial_fallback = drawable &&
-                (!context.drawable || context.drawable == drawable ||
+            const auto *origin = same_live_window ? context.drawable : drawable;
+            const bool initial_fallback = origin &&
+                (!context.drawable || same_live_window ||
                  (previous && previous->adapter_error != ERROR_SUCCESS)) &&
-                drawable->initial_fallback && drawable->initial_fallback == monitor;
+                origin->initial_fallback && origin->initial_fallback == monitor;
             owned_output = adapter_owns_current_output(backend->adapter_luid, monitor);
             if (!owned_output && !initial_fallback)
                 return ERROR_INVALID_PIXEL_FORMAT;
         }
-        if (!drawable) {
-            drawable = new (std::nothrow) Drawable{window};
+        if (same_live_window && context.drawable->loss_error != ERROR_SUCCESS)
+            return ERROR_SUCCESS;
+
+        if (drawable && drawable->configuring)
+            return ERROR_BUSY;
+        if (drawable && drawable->recreating && drawable != rundown.drawable)
+            return ERROR_BUSY;
+        auto *lost = drawable && drawable->loss_error != ERROR_SUCCESS ? drawable : nullptr;
+        if (drawable && !drawable->recreating &&
+            ((lost && drawable->tried_device) || drawable->device_error != ERROR_SUCCESS)) {
+            // Keep the registered slot and backend alive during COM rundown.
+            // No caller can initialize its replacement until rundown ends.
+            drawable->recreating = true;
+            reserve_window(drawable);
+            context.binding_backend = backend;
+            ++backend->refs;
+            rundown.backend = backend;
+            rundown.drawable = drawable;
+            rundown.storage = std::exchange(static_cast<DrawableStorage &>(*drawable), {});
+            return ERROR_SUCCESS;
+        }
+        if (!drawable || lost) {
+            HANDLE generation = GetPropW(window, window_generation_property);
+            if (!generation && backend->adapter_error == ERROR_SUCCESS) {
+                if (!next_window_generation)
+                    return ERROR_OUTOFMEMORY;
+                generation = reinterpret_cast<HANDLE>(next_window_generation++);
+                if (!SetPropW(window, window_generation_property, generation))
+                    return GetLastError();
+            }
+            drawable = new (std::nothrow) Drawable{window, generation};
             if (!drawable) return ERROR_OUTOFMEMORY;
-            // Failed discovery is private and has no drawable storage. Retry at
-            // the next bind without reserving this HWND against other contexts.
+            // Failed discovery has no registered surface. Retry at next bind.
             if (backend->adapter_error == ERROR_SUCCESS &&
                 !SetPropW(window, drawable_property, drawable)) {
                 const DWORD status = GetLastError();
                 delete drawable;
                 return status;
             }
-            if (initial_window && !owned_output)
+            if (lost)
+                drawable->initial_fallback = lost->initial_fallback;
+            else if (initial_window && !owned_output)
                 drawable->initial_fallback = monitor;
             drawable->next = backend->drawables;
             backend->drawables = drawable;
         }
-        if (drawable->device_error != ERROR_SUCCESS)
-            drawable->reset_device();
         if (owned_output)
             drawable->initial_fallback = nullptr;
         if (previous != backend) {
@@ -1582,13 +1880,13 @@ DWORD select_drawable(Context &context, HWND window)
         context.drawable = drawable;
     }
     if (previous && previous != backend)
-        delete previous; // Only private failed-discovery backends can be replaced.
+        release_backend(previous, retired); // Only private failed discovery can be replaced.
     return ERROR_SUCCESS;
 }
 
 // Called with contexts_lock held. Reservation inspection and device teardown
 // share the backend lock, and a presenting context remains in the list.
-void retire_drawables(Backend *backend)
+void retire_drawables(Backend *backend, RetiredDrawables &retired)
 {
     BackendLock lock(backend);
     for (auto **link = &backend->drawables; *link;) {
@@ -1599,9 +1897,13 @@ void retire_drawables(Backend *backend)
                 retained = true;
                 break;
             }
-        if (!retained && !d->presenting && GetPropW(d->window, drawable_property) != d) {
+        const bool registered = d->live_window() && GetPropW(d->window, drawable_property) == d;
+        if (!retained && !d->presenting && !d->recreating && !d->configuring &&
+            (!registered || !d->initialized || d->loss_error != ERROR_SUCCESS)) {
+            if (registered)
+                RemovePropW(d->window, drawable_property);
             *link = d->next;
-            delete d;
+            retired.add(d);
         } else {
             link = &d->next;
         }
@@ -1609,15 +1911,13 @@ void retire_drawables(Backend *backend)
 }
 
 // The caller holds contexts_lock and does not hold the backend lock.
-void delete_context_storage(Context *context)
+void delete_context_storage(Context *context, RetiredDrawables &retired)
 {
     auto *backend = context->backend;
     delete context;
     if (backend) {
-        if (!--backend->refs)
-            delete backend;
-        else
-            retire_drawables(backend);
+        retire_drawables(backend, retired);
+        release_backend(backend, retired);
     }
 }
 
@@ -1708,9 +2008,13 @@ DWORD prepare_surface_status()
         return ERROR_INVALID_WINDOW_HANDLE;
     if (current->backend->adapter_error != ERROR_SUCCESS)
         return current->backend->adapter_error;
+    if (!drawable->live_window())
+        return ERROR_INVALID_WINDOW_HANDLE;
+    if (drawable->loss_error != ERROR_SUCCESS)
+        return drawable->loss_error;
     if (GetPropW(window, drawable_property) != drawable)
         return ERROR_INVALID_WINDOW_HANDLE;
-    if (current->drawable->presenting)
+    if (drawable->presenting || drawable->recreating || drawable->configuring)
         return ERROR_BUSY;
     RECT client = {};
     const BOOL valid_client = GetClientRect(window, &client);
@@ -1731,9 +2035,12 @@ DWORD prepare_surface_status()
     if (!drawable->swap) {
         const DWORD status = current->initialize_swap_chain(width, height);
         if (status != ERROR_SUCCESS)
-            return status;
+            return drawable->observe_status(status);
     }
-    return current->resize_buffers(width, height);
+    const DWORD status = current->resize_buffers(width, height);
+    if (status == ERROR_SUCCESS)
+        drawable->initialized = true;
+    return drawable->observe_status(status);
 }
 
 bool prepare_surface()
@@ -3784,7 +4091,8 @@ bool submit_vertex_pass(DrawKind kind, GLenum mode, GLenum culled_face, bool ass
         topology = mode == GL_LINE ? D3D11_PRIMITIVE_TOPOLOGY_LINELIST :
                                      D3D11_PRIMITIVE_TOPOLOGY_POINTLIST;
     BackendLock backing(current->backend, current->drawable, current->handle);
-    if (!prepare_surface())
+    // draw_bitmap owns the outer lock and has already prepared its surface.
+    if (!bitmap && !prepare_surface())
         return false;
     const bool use_viewport = !bitmap && current->viewport_set;
     const INT64 width = use_viewport ? current->viewport_width : current->drawable->width;
@@ -4727,9 +5035,7 @@ void APIENTRY flush()
 {
     if (!outside_primitive())
         return;
-    BackendLock backing(current->backend);
-    if (current->drawable->immediate && !current->drawable->presenting)
-        current->drawable->immediate->Flush();
+    current->flush_binding();
 }
 
 D3D11_MAPPED_SUBRESOURCE map_readback(ID3D11Texture2D *stage, ID3D11Resource *source, UINT row_bytes)
@@ -4746,7 +5052,7 @@ D3D11_MAPPED_SUBRESOURCE map_readback(ID3D11Texture2D *stage, ID3D11Resource *so
         if (mapped_ok)
             current->drawable->immediate->Unmap(stage, 0);
         mapped = {};
-        SetLastError(static_cast<DWORD>(hr));
+        SetLastError(current->drawable->observe_status(static_cast<DWORD>(hr)));
         set_error(GL_INVALID_OPERATION);
     }
     return mapped;
@@ -4757,8 +5063,11 @@ void APIENTRY finish()
     if (!outside_primitive())
         return;
     BackendLock backing(current->backend, current->drawable, current->handle);
-    if (current->drawable->presenting) {
-        SetLastError(ERROR_BUSY);
+    if (current->drawable->loss_error != ERROR_SUCCESS || current->drawable->presenting ||
+        current->drawable->recreating || current->drawable->configuring) {
+        const auto *drawable = current->drawable;
+        SetLastError(!drawable->live_window() ? ERROR_INVALID_WINDOW_HANDLE :
+                     drawable->loss_error != ERROR_SUCCESS ? drawable->loss_error : ERROR_BUSY);
         set_error(GL_INVALID_OPERATION);
         return;
     }
@@ -5034,15 +5343,23 @@ void APIENTRY end_list()
     if (!current->compile_failed) {
         ListLock<true> lock(*current->list_space);
         auto **link = find_list(current->compiling);
-        // Another context can delete the name while this context records.
-        if (!*link)
-            *link = new (std::nothrow) DisplayList{current->compiling};
-        if (auto *list = *link) {
+        auto *previous = *link;
+        // Published commands are immutable. Replace a defined list even if
+        // another context is still replaying it. A peer may also have removed
+        // the name since recording began.
+        auto *list = previous && !previous->defined ? previous :
+            new (std::nothrow) DisplayList{current->compiling};
+        if (list) {
             std::swap(list->commands, pending.commands);
             list->count = pending.count;
             list->capacity = pending.capacity;
             list->payload_bytes = pending.payload_bytes;
             list->defined = true;
+            if (previous && previous != list) {
+                list->next = previous->next;
+                previous->release();
+            }
+            *link = list;
         } else {
             set_error(GL_OUT_OF_MEMORY);
         }
@@ -5258,12 +5575,22 @@ void APIENTRY pop_attrib()
     }
 }
 
-// The outer call holds the namespace lock for nested replay too.
 void replay_list(GLuint name)
 {
-    const auto *list = *find_list(name);
-    if (!list || !list->defined || current->list_depth >= max_list_nesting)
+    if (current->list_depth >= max_list_nesting)
         return;
+    auto release = [](DisplayList *list) { list->release(); };
+    std::unique_ptr<DisplayList, decltype(release)> list(nullptr, release);
+    {
+        ListLock<false> lock(*current->list_space);
+        auto *found = *find_list(name);
+        if (!found || !found->defined)
+            return;
+        found->retain();
+        list.reset(found);
+    }
+    // Commands can enter DXGI and wait on a peer publishing a list. Pin only
+    // this definition across playback. Nested calls resolve their own names.
     ++current->list_depth;
     for (size_t i = 0; i < list->count; ++i) {
         const auto &command = list->commands[i];
@@ -5347,7 +5674,6 @@ void APIENTRY call_list(GLuint name)
 {
     if (record_list_command({ListOp::call, name}))
         return;
-    ListLock<false> lock(*current->list_space);
     replay_list(name);
 }
 
@@ -5368,7 +5694,7 @@ void APIENTRY delete_lists(GLuint first, GLsizei range)
         if (list->name != current->compiling && list->name >= first &&
             list->name - first < static_cast<GLuint>(range)) {
             *link = list->next;
-            delete list;
+            list->release();
         } else {
             link = &list->next;
         }
@@ -5691,165 +6017,192 @@ GLboolean APIENTRY is_list(GLuint name)
     return list && list->defined ? GL_TRUE : GL_FALSE;
 }
 
+// DXGI can dispatch a window callback on this thread during surface setup.
+// Reject reentrant GL commands at dispatch, before they can alter the issuing
+// command's vertices, state, list execution or readback parameters. Keep
+// glGetError callable so the callback can consume the error. The reservation
+// is thread-local, so a peer on its own thread can still use the backend.
+template<auto Function>
+struct SurfaceGuard;
+
+template<typename Result, typename... Args, Result (APIENTRY *Function)(Args...)>
+struct SurfaceGuard<Function> {
+    static Result APIENTRY call(Args... args)
+    {
+        if (in_surface_setup) {
+            SetLastError(ERROR_BUSY);
+            set_error(GL_INVALID_OPERATION);
+            return Result{};
+        }
+        return Function(args...);
+    }
+};
+
+template<auto Function>
+PROC surface_guarded_proc()
+{
+    return reinterpret_cast<PROC>(SurfaceGuard<Function>::call);
+}
+
 const osvgpu_gl_dispatch &dispatch()
 {
     // Windows ICD OpenGL 1.1 client table uses fixed entry ordinals.
     static const osvgpu_gl_dispatch table = [] {
         osvgpu_gl_dispatch entries = {OSVGPU_GL_DISPATCH_COUNT, {}};
         for (PROC &slot : entries.slots)
-            slot = reinterpret_cast<PROC>(unsupported);
-        entries.slots[OSVGPU_GL_POLYGON_MODE] = reinterpret_cast<PROC>(polygon_mode);
-        entries.slots[OSVGPU_GL_EDGE_FLAG] = reinterpret_cast<PROC>(edge_flag);
-        entries.slots[OSVGPU_GL_EDGE_FLAGV] = reinterpret_cast<PROC>(edge_flag_vector);
-        entries.slots[OSVGPU_GL_POLYGON_OFFSET] = reinterpret_cast<PROC>(polygon_offset);
-        entries.slots[OSVGPU_GL_POLYGON_STIPPLE] = reinterpret_cast<PROC>(polygon_stipple);
-        entries.slots[OSVGPU_GL_GET_POLYGON_STIPPLE] = reinterpret_cast<PROC>(get_polygon_stipple);
-        entries.slots[OSVGPU_GL_BITMAP] = reinterpret_cast<PROC>(bitmap);
-        entries.slots[OSVGPU_GL_RECTI] = reinterpret_cast<PROC>(rect_i);
-        entries.slots[OSVGPU_GL_RASTER_POS2F] = reinterpret_cast<PROC>(raster_pos2f);
-        entries.slots[OSVGPU_GL_RASTER_POS2I] = reinterpret_cast<PROC>(raster_pos2i);
-        entries.slots[OSVGPU_GL_RASTER_POS3F] = reinterpret_cast<PROC>(raster_pos3f);
-        entries.slots[OSVGPU_GL_TEX_COORD2F] = reinterpret_cast<PROC>(tex_coord2f);
-        entries.slots[OSVGPU_GL_TEX_COORD2FV] = reinterpret_cast<PROC>(tex_coord2fv);
-        entries.slots[OSVGPU_GL_TEX_PARAMETER_F] = reinterpret_cast<PROC>(tex_parameter_f);
-        entries.slots[OSVGPU_GL_TEX_PARAMETER_I] = reinterpret_cast<PROC>(tex_parameter_i);
-        entries.slots[OSVGPU_GL_TEX_SUB_IMAGE2D] = reinterpret_cast<PROC>(tex_sub_image2d);
-        entries.slots[OSVGPU_GL_TEX_IMAGE2D] = reinterpret_cast<PROC>(tex_image2d);
-        entries.slots[OSVGPU_GL_TEX_ENV_F] = reinterpret_cast<PROC>(tex_env_f);
-        entries.slots[OSVGPU_GL_TEX_ENV_I] = reinterpret_cast<PROC>(tex_env_i);
-        entries.slots[OSVGPU_GL_TEX_GEN_D] = reinterpret_cast<PROC>(tex_gen_mode<GLdouble>);
-        entries.slots[OSVGPU_GL_TEX_GEN_DV] = reinterpret_cast<PROC>(tex_gen_mode_vector<GLdouble>);
-        entries.slots[OSVGPU_GL_TEX_GEN_F] = reinterpret_cast<PROC>(tex_gen_mode<GLfloat>);
-        entries.slots[OSVGPU_GL_TEX_GEN_FV] = reinterpret_cast<PROC>(tex_gen_mode_vector<GLfloat>);
-        entries.slots[OSVGPU_GL_TEX_GEN_I] = reinterpret_cast<PROC>(tex_gen_mode<GLint>);
-        entries.slots[OSVGPU_GL_TEX_GEN_IV] = reinterpret_cast<PROC>(tex_gen_mode_vector<GLint>);
-        entries.slots[OSVGPU_GL_GET_TEX_GEN_DV] = reinterpret_cast<PROC>(get_tex_gen<GLdouble>);
-        entries.slots[OSVGPU_GL_GET_TEX_GEN_FV] = reinterpret_cast<PROC>(get_tex_gen<GLfloat>);
-        entries.slots[OSVGPU_GL_GET_TEX_GEN_IV] = reinterpret_cast<PROC>(get_tex_gen<GLint>);
-        entries.slots[OSVGPU_GL_BIND_TEXTURE] = reinterpret_cast<PROC>(bind_texture);
-        entries.slots[OSVGPU_GL_DELETE_TEXTURES] = reinterpret_cast<PROC>(delete_textures);
-        entries.slots[OSVGPU_GL_GEN_TEXTURES] = reinterpret_cast<PROC>(gen_textures);
-        entries.slots[OSVGPU_GL_IS_TEXTURE] = reinterpret_cast<PROC>(is_texture);
-        entries.slots[OSVGPU_GL_NEW_LIST] = reinterpret_cast<PROC>(new_list);
-        entries.slots[OSVGPU_GL_END_LIST] = reinterpret_cast<PROC>(end_list);
-        entries.slots[OSVGPU_GL_CALL_LIST] = reinterpret_cast<PROC>(call_list);
-        entries.slots[OSVGPU_GL_DELETE_LISTS] = reinterpret_cast<PROC>(delete_lists);
-        entries.slots[OSVGPU_GL_GEN_LISTS] = reinterpret_cast<PROC>(gen_lists);
-        entries.slots[OSVGPU_GL_IS_LIST] = reinterpret_cast<PROC>(is_list);
-        entries.slots[OSVGPU_GL_COLOR3FV] = reinterpret_cast<PROC>(color3fv);
-        entries.slots[OSVGPU_GL_COLOR4UBV] = reinterpret_cast<PROC>(color4ubv);
-        entries.slots[OSVGPU_GL_COLOR_POINTER] = reinterpret_cast<PROC>(array_pointer<array_color>);
-        entries.slots[OSVGPU_GL_DISABLE_CLIENT_STATE] = reinterpret_cast<PROC>(set_client_state<false>);
-        entries.slots[OSVGPU_GL_ENABLE_CLIENT_STATE] = reinterpret_cast<PROC>(set_client_state<true>);
-        entries.slots[OSVGPU_GL_TEX_COORD_POINTER] = reinterpret_cast<PROC>(array_pointer<array_texcoord>);
-        entries.slots[OSVGPU_GL_NORMAL_POINTER] = reinterpret_cast<PROC>(normal_pointer);
-        entries.slots[OSVGPU_GL_VERTEX_POINTER] = reinterpret_cast<PROC>(array_pointer<array_vertex>);
-        entries.slots[OSVGPU_GL_INTERLEAVED_ARRAYS] = reinterpret_cast<PROC>(interleaved_arrays);
-        entries.slots[OSVGPU_GL_DRAW_ARRAYS] = reinterpret_cast<PROC>(draw_arrays);
-        entries.slots[OSVGPU_GL_DRAW_ELEMENTS] = reinterpret_cast<PROC>(draw_elements);
-        entries.slots[OSVGPU_GL_BEGIN] = reinterpret_cast<PROC>(begin);
-        entries.slots[OSVGPU_GL_COLOR3F] = reinterpret_cast<PROC>(color3f);
-        entries.slots[OSVGPU_GL_COLOR3UB] = reinterpret_cast<PROC>(color3ub);
-        entries.slots[OSVGPU_GL_COLOR4F] = reinterpret_cast<PROC>(color4f);
-        entries.slots[OSVGPU_GL_COLOR4FV] = reinterpret_cast<PROC>(color4fv);
-        entries.slots[OSVGPU_GL_COLOR4UB] = reinterpret_cast<PROC>(color4ub);
-        entries.slots[OSVGPU_GL_NORMAL3D] = reinterpret_cast<PROC>(normal3<GLdouble>);
-        entries.slots[OSVGPU_GL_NORMAL3DV] = reinterpret_cast<PROC>(normal3v<GLdouble>);
-        entries.slots[OSVGPU_GL_NORMAL3F] = reinterpret_cast<PROC>(normal3<GLfloat>);
-        entries.slots[OSVGPU_GL_NORMAL3FV] = reinterpret_cast<PROC>(normal3v<GLfloat>);
-        entries.slots[OSVGPU_GL_PUSH_ATTRIB] = reinterpret_cast<PROC>(push_attrib);
-        entries.slots[OSVGPU_GL_POP_ATTRIB] = reinterpret_cast<PROC>(pop_attrib);
-        entries.slots[OSVGPU_GL_ARRAY_ELEMENT] = reinterpret_cast<PROC>(array_element);
-        entries.slots[OSVGPU_GL_FOGF] = reinterpret_cast<PROC>(fog_scalar<GLfloat>);
-        entries.slots[OSVGPU_GL_FOGFV] = reinterpret_cast<PROC>(fog_vector<GLfloat>);
-        entries.slots[OSVGPU_GL_FOGI] = reinterpret_cast<PROC>(fog_scalar<GLint>);
-        entries.slots[OSVGPU_GL_FOGIV] = reinterpret_cast<PROC>(fog_vector<GLint>);
-        entries.slots[OSVGPU_GL_HINT] = reinterpret_cast<PROC>(hint);
-        entries.slots[OSVGPU_GL_LIGHTF] = reinterpret_cast<PROC>(lightf);
-        entries.slots[OSVGPU_GL_LIGHTFV] = reinterpret_cast<PROC>(lightfv);
-        entries.slots[OSVGPU_GL_LIGHT_MODELF] = reinterpret_cast<PROC>(light_model<GLfloat>);
-        entries.slots[OSVGPU_GL_LIGHT_MODELFV] = reinterpret_cast<PROC>(light_model_vector<GLfloat>);
-        entries.slots[OSVGPU_GL_LIGHT_MODELI] = reinterpret_cast<PROC>(light_model<GLint>);
-        entries.slots[OSVGPU_GL_LIGHT_MODELIV] = reinterpret_cast<PROC>(light_model_vector<GLint>);
-        entries.slots[OSVGPU_GL_MATERIALF] = reinterpret_cast<PROC>(materialf);
-        entries.slots[OSVGPU_GL_MATERIALFV] = reinterpret_cast<PROC>(materialfv);
-        entries.slots[OSVGPU_GL_SHADE_MODEL] = reinterpret_cast<PROC>(shade_model);
-        entries.slots[OSVGPU_GL_CLIP_PLANE] = reinterpret_cast<PROC>(clip_plane);
-        entries.slots[OSVGPU_GL_GET_CLIP_PLANE] = reinterpret_cast<PROC>(get_clip_plane);
-        entries.slots[OSVGPU_GL_COLOR_MATERIAL] = reinterpret_cast<PROC>(color_material);
-        entries.slots[OSVGPU_GL_CULL_FACE] = reinterpret_cast<PROC>(cull_face);
-        entries.slots[OSVGPU_GL_FRONT_FACE] = reinterpret_cast<PROC>(front_face);
-        entries.slots[OSVGPU_GL_END] = reinterpret_cast<PROC>(end);
-        entries.slots[OSVGPU_GL_VERTEX2D] = reinterpret_cast<PROC>(vertex2d);
+            slot = surface_guarded_proc<unsupported>();
+        entries.slots[OSVGPU_GL_POLYGON_MODE] = surface_guarded_proc<polygon_mode>();
+        entries.slots[OSVGPU_GL_EDGE_FLAG] = surface_guarded_proc<edge_flag>();
+        entries.slots[OSVGPU_GL_EDGE_FLAGV] = surface_guarded_proc<edge_flag_vector>();
+        entries.slots[OSVGPU_GL_POLYGON_OFFSET] = surface_guarded_proc<polygon_offset>();
+        entries.slots[OSVGPU_GL_POLYGON_STIPPLE] = surface_guarded_proc<polygon_stipple>();
+        entries.slots[OSVGPU_GL_GET_POLYGON_STIPPLE] = surface_guarded_proc<get_polygon_stipple>();
+        entries.slots[OSVGPU_GL_BITMAP] = surface_guarded_proc<bitmap>();
+        entries.slots[OSVGPU_GL_RECTI] = surface_guarded_proc<rect_i>();
+        entries.slots[OSVGPU_GL_RASTER_POS2F] = surface_guarded_proc<raster_pos2f>();
+        entries.slots[OSVGPU_GL_RASTER_POS2I] = surface_guarded_proc<raster_pos2i>();
+        entries.slots[OSVGPU_GL_RASTER_POS3F] = surface_guarded_proc<raster_pos3f>();
+        entries.slots[OSVGPU_GL_TEX_COORD2F] = surface_guarded_proc<tex_coord2f>();
+        entries.slots[OSVGPU_GL_TEX_COORD2FV] = surface_guarded_proc<tex_coord2fv>();
+        entries.slots[OSVGPU_GL_TEX_PARAMETER_F] = surface_guarded_proc<tex_parameter_f>();
+        entries.slots[OSVGPU_GL_TEX_PARAMETER_I] = surface_guarded_proc<tex_parameter_i>();
+        entries.slots[OSVGPU_GL_TEX_SUB_IMAGE2D] = surface_guarded_proc<tex_sub_image2d>();
+        entries.slots[OSVGPU_GL_TEX_IMAGE2D] = surface_guarded_proc<tex_image2d>();
+        entries.slots[OSVGPU_GL_TEX_ENV_F] = surface_guarded_proc<tex_env_f>();
+        entries.slots[OSVGPU_GL_TEX_ENV_I] = surface_guarded_proc<tex_env_i>();
+        entries.slots[OSVGPU_GL_TEX_GEN_D] = surface_guarded_proc<tex_gen_mode<GLdouble>>();
+        entries.slots[OSVGPU_GL_TEX_GEN_DV] = surface_guarded_proc<tex_gen_mode_vector<GLdouble>>();
+        entries.slots[OSVGPU_GL_TEX_GEN_F] = surface_guarded_proc<tex_gen_mode<GLfloat>>();
+        entries.slots[OSVGPU_GL_TEX_GEN_FV] = surface_guarded_proc<tex_gen_mode_vector<GLfloat>>();
+        entries.slots[OSVGPU_GL_TEX_GEN_I] = surface_guarded_proc<tex_gen_mode<GLint>>();
+        entries.slots[OSVGPU_GL_TEX_GEN_IV] = surface_guarded_proc<tex_gen_mode_vector<GLint>>();
+        entries.slots[OSVGPU_GL_GET_TEX_GEN_DV] = surface_guarded_proc<get_tex_gen<GLdouble>>();
+        entries.slots[OSVGPU_GL_GET_TEX_GEN_FV] = surface_guarded_proc<get_tex_gen<GLfloat>>();
+        entries.slots[OSVGPU_GL_GET_TEX_GEN_IV] = surface_guarded_proc<get_tex_gen<GLint>>();
+        entries.slots[OSVGPU_GL_BIND_TEXTURE] = surface_guarded_proc<bind_texture>();
+        entries.slots[OSVGPU_GL_DELETE_TEXTURES] = surface_guarded_proc<delete_textures>();
+        entries.slots[OSVGPU_GL_GEN_TEXTURES] = surface_guarded_proc<gen_textures>();
+        entries.slots[OSVGPU_GL_IS_TEXTURE] = surface_guarded_proc<is_texture>();
+        entries.slots[OSVGPU_GL_NEW_LIST] = surface_guarded_proc<new_list>();
+        entries.slots[OSVGPU_GL_END_LIST] = surface_guarded_proc<end_list>();
+        entries.slots[OSVGPU_GL_CALL_LIST] = surface_guarded_proc<call_list>();
+        entries.slots[OSVGPU_GL_DELETE_LISTS] = surface_guarded_proc<delete_lists>();
+        entries.slots[OSVGPU_GL_GEN_LISTS] = surface_guarded_proc<gen_lists>();
+        entries.slots[OSVGPU_GL_IS_LIST] = surface_guarded_proc<is_list>();
+        entries.slots[OSVGPU_GL_COLOR3FV] = surface_guarded_proc<color3fv>();
+        entries.slots[OSVGPU_GL_COLOR4UBV] = surface_guarded_proc<color4ubv>();
+        entries.slots[OSVGPU_GL_COLOR_POINTER] = surface_guarded_proc<array_pointer<array_color>>();
+        entries.slots[OSVGPU_GL_DISABLE_CLIENT_STATE] = surface_guarded_proc<set_client_state<false>>();
+        entries.slots[OSVGPU_GL_ENABLE_CLIENT_STATE] = surface_guarded_proc<set_client_state<true>>();
+        entries.slots[OSVGPU_GL_TEX_COORD_POINTER] = surface_guarded_proc<array_pointer<array_texcoord>>();
+        entries.slots[OSVGPU_GL_NORMAL_POINTER] = surface_guarded_proc<normal_pointer>();
+        entries.slots[OSVGPU_GL_VERTEX_POINTER] = surface_guarded_proc<array_pointer<array_vertex>>();
+        entries.slots[OSVGPU_GL_INTERLEAVED_ARRAYS] = surface_guarded_proc<interleaved_arrays>();
+        entries.slots[OSVGPU_GL_DRAW_ARRAYS] = surface_guarded_proc<draw_arrays>();
+        entries.slots[OSVGPU_GL_DRAW_ELEMENTS] = surface_guarded_proc<draw_elements>();
+        entries.slots[OSVGPU_GL_BEGIN] = surface_guarded_proc<begin>();
+        entries.slots[OSVGPU_GL_COLOR3F] = surface_guarded_proc<color3f>();
+        entries.slots[OSVGPU_GL_COLOR3UB] = surface_guarded_proc<color3ub>();
+        entries.slots[OSVGPU_GL_COLOR4F] = surface_guarded_proc<color4f>();
+        entries.slots[OSVGPU_GL_COLOR4FV] = surface_guarded_proc<color4fv>();
+        entries.slots[OSVGPU_GL_COLOR4UB] = surface_guarded_proc<color4ub>();
+        entries.slots[OSVGPU_GL_NORMAL3D] = surface_guarded_proc<normal3<GLdouble>>();
+        entries.slots[OSVGPU_GL_NORMAL3DV] = surface_guarded_proc<normal3v<GLdouble>>();
+        entries.slots[OSVGPU_GL_NORMAL3F] = surface_guarded_proc<normal3<GLfloat>>();
+        entries.slots[OSVGPU_GL_NORMAL3FV] = surface_guarded_proc<normal3v<GLfloat>>();
+        entries.slots[OSVGPU_GL_PUSH_ATTRIB] = surface_guarded_proc<push_attrib>();
+        entries.slots[OSVGPU_GL_POP_ATTRIB] = surface_guarded_proc<pop_attrib>();
+        entries.slots[OSVGPU_GL_ARRAY_ELEMENT] = surface_guarded_proc<array_element>();
+        entries.slots[OSVGPU_GL_FOGF] = surface_guarded_proc<fog_scalar<GLfloat>>();
+        entries.slots[OSVGPU_GL_FOGFV] = surface_guarded_proc<fog_vector<GLfloat>>();
+        entries.slots[OSVGPU_GL_FOGI] = surface_guarded_proc<fog_scalar<GLint>>();
+        entries.slots[OSVGPU_GL_FOGIV] = surface_guarded_proc<fog_vector<GLint>>();
+        entries.slots[OSVGPU_GL_HINT] = surface_guarded_proc<hint>();
+        entries.slots[OSVGPU_GL_LIGHTF] = surface_guarded_proc<lightf>();
+        entries.slots[OSVGPU_GL_LIGHTFV] = surface_guarded_proc<lightfv>();
+        entries.slots[OSVGPU_GL_LIGHT_MODELF] = surface_guarded_proc<light_model<GLfloat>>();
+        entries.slots[OSVGPU_GL_LIGHT_MODELFV] = surface_guarded_proc<light_model_vector<GLfloat>>();
+        entries.slots[OSVGPU_GL_LIGHT_MODELI] = surface_guarded_proc<light_model<GLint>>();
+        entries.slots[OSVGPU_GL_LIGHT_MODELIV] = surface_guarded_proc<light_model_vector<GLint>>();
+        entries.slots[OSVGPU_GL_MATERIALF] = surface_guarded_proc<materialf>();
+        entries.slots[OSVGPU_GL_MATERIALFV] = surface_guarded_proc<materialfv>();
+        entries.slots[OSVGPU_GL_SHADE_MODEL] = surface_guarded_proc<shade_model>();
+        entries.slots[OSVGPU_GL_CLIP_PLANE] = surface_guarded_proc<clip_plane>();
+        entries.slots[OSVGPU_GL_GET_CLIP_PLANE] = surface_guarded_proc<get_clip_plane>();
+        entries.slots[OSVGPU_GL_COLOR_MATERIAL] = surface_guarded_proc<color_material>();
+        entries.slots[OSVGPU_GL_CULL_FACE] = surface_guarded_proc<cull_face>();
+        entries.slots[OSVGPU_GL_FRONT_FACE] = surface_guarded_proc<front_face>();
+        entries.slots[OSVGPU_GL_END] = surface_guarded_proc<end>();
+        entries.slots[OSVGPU_GL_VERTEX2D] = surface_guarded_proc<vertex2d>();
         entries.slots[OSVGPU_GL_VERTEX2DV] =
-            reinterpret_cast<PROC>(vertex_vector<GLdouble, 2>);
-        entries.slots[OSVGPU_GL_VERTEX2F] = reinterpret_cast<PROC>(vertex2f);
+            surface_guarded_proc<vertex_vector<GLdouble, 2>>();
+        entries.slots[OSVGPU_GL_VERTEX2F] = surface_guarded_proc<vertex2f>();
         entries.slots[OSVGPU_GL_VERTEX2FV] =
-            reinterpret_cast<PROC>(vertex_vector<GLfloat, 2>);
-        entries.slots[OSVGPU_GL_VERTEX3D] = reinterpret_cast<PROC>(vertex3d);
+            surface_guarded_proc<vertex_vector<GLfloat, 2>>();
+        entries.slots[OSVGPU_GL_VERTEX3D] = surface_guarded_proc<vertex3d>();
         entries.slots[OSVGPU_GL_VERTEX3DV] =
-            reinterpret_cast<PROC>(vertex_vector<GLdouble, 3>);
-        entries.slots[OSVGPU_GL_VERTEX3F] = reinterpret_cast<PROC>(vertex3f);
+            surface_guarded_proc<vertex_vector<GLdouble, 3>>();
+        entries.slots[OSVGPU_GL_VERTEX3F] = surface_guarded_proc<vertex3f>();
         entries.slots[OSVGPU_GL_VERTEX3FV] =
-            reinterpret_cast<PROC>(vertex_vector<GLfloat, 3>);
-        entries.slots[OSVGPU_GL_VERTEX4D] = reinterpret_cast<PROC>(vertex4d);
+            surface_guarded_proc<vertex_vector<GLfloat, 3>>();
+        entries.slots[OSVGPU_GL_VERTEX4D] = surface_guarded_proc<vertex4d>();
         entries.slots[OSVGPU_GL_VERTEX4DV] =
-            reinterpret_cast<PROC>(vertex_vector<GLdouble, 4>);
-        entries.slots[OSVGPU_GL_VERTEX4F] = reinterpret_cast<PROC>(vertex4f);
+            surface_guarded_proc<vertex_vector<GLdouble, 4>>();
+        entries.slots[OSVGPU_GL_VERTEX4F] = surface_guarded_proc<vertex4f>();
         entries.slots[OSVGPU_GL_VERTEX4FV] =
-            reinterpret_cast<PROC>(vertex_vector<GLfloat, 4>);
-        entries.slots[OSVGPU_GL_CLEAR] = reinterpret_cast<PROC>(clear);
-        entries.slots[OSVGPU_GL_CLEAR_COLOR] = reinterpret_cast<PROC>(clear_color);
-        entries.slots[OSVGPU_GL_SCISSOR] = reinterpret_cast<PROC>(scissor);
-        entries.slots[OSVGPU_GL_CLEAR_STENCIL] = reinterpret_cast<PROC>(clear_stencil);
-        entries.slots[OSVGPU_GL_DRAW_BUFFER] = reinterpret_cast<PROC>(draw_buffer);
-        entries.slots[OSVGPU_GL_READ_BUFFER] = reinterpret_cast<PROC>(read_buffer);
-        entries.slots[OSVGPU_GL_COLOR_MASK] = reinterpret_cast<PROC>(color_mask);
-        entries.slots[OSVGPU_GL_STENCIL_FUNC] = reinterpret_cast<PROC>(stencil_func);
-        entries.slots[OSVGPU_GL_STENCIL_OP] = reinterpret_cast<PROC>(stencil_op);
-        entries.slots[OSVGPU_GL_STENCIL_MASK] = reinterpret_cast<PROC>(stencil_mask);
-        entries.slots[OSVGPU_GL_CLEAR_DEPTH] = reinterpret_cast<PROC>(clear_depth);
-        entries.slots[OSVGPU_GL_DEPTH_MASK] = reinterpret_cast<PROC>(depth_mask);
-        entries.slots[OSVGPU_GL_ALPHA_FUNC] = reinterpret_cast<PROC>(alpha_func);
-        entries.slots[OSVGPU_GL_BLEND_FUNC] = reinterpret_cast<PROC>(blend_func);
-        entries.slots[OSVGPU_GL_DEPTH_FUNC] = reinterpret_cast<PROC>(depth_func);
-        entries.slots[OSVGPU_GL_ENABLE] = reinterpret_cast<PROC>(set_capability<true>);
-        entries.slots[OSVGPU_GL_DISABLE] = reinterpret_cast<PROC>(set_capability<false>);
-        entries.slots[OSVGPU_GL_IS_ENABLED] = reinterpret_cast<PROC>(is_enabled);
-        entries.slots[OSVGPU_GL_FINISH] = reinterpret_cast<PROC>(finish);
-        entries.slots[OSVGPU_GL_FLUSH] = reinterpret_cast<PROC>(flush);
-        entries.slots[OSVGPU_GL_PIXEL_STORE_I] = reinterpret_cast<PROC>(pixel_store_i);
-        entries.slots[OSVGPU_GL_READ_PIXELS] = reinterpret_cast<PROC>(read_pixels);
+            surface_guarded_proc<vertex_vector<GLfloat, 4>>();
+        entries.slots[OSVGPU_GL_CLEAR] = surface_guarded_proc<clear>();
+        entries.slots[OSVGPU_GL_CLEAR_COLOR] = surface_guarded_proc<clear_color>();
+        entries.slots[OSVGPU_GL_SCISSOR] = surface_guarded_proc<scissor>();
+        entries.slots[OSVGPU_GL_CLEAR_STENCIL] = surface_guarded_proc<clear_stencil>();
+        entries.slots[OSVGPU_GL_DRAW_BUFFER] = surface_guarded_proc<draw_buffer>();
+        entries.slots[OSVGPU_GL_READ_BUFFER] = surface_guarded_proc<read_buffer>();
+        entries.slots[OSVGPU_GL_COLOR_MASK] = surface_guarded_proc<color_mask>();
+        entries.slots[OSVGPU_GL_STENCIL_FUNC] = surface_guarded_proc<stencil_func>();
+        entries.slots[OSVGPU_GL_STENCIL_OP] = surface_guarded_proc<stencil_op>();
+        entries.slots[OSVGPU_GL_STENCIL_MASK] = surface_guarded_proc<stencil_mask>();
+        entries.slots[OSVGPU_GL_CLEAR_DEPTH] = surface_guarded_proc<clear_depth>();
+        entries.slots[OSVGPU_GL_DEPTH_MASK] = surface_guarded_proc<depth_mask>();
+        entries.slots[OSVGPU_GL_ALPHA_FUNC] = surface_guarded_proc<alpha_func>();
+        entries.slots[OSVGPU_GL_BLEND_FUNC] = surface_guarded_proc<blend_func>();
+        entries.slots[OSVGPU_GL_DEPTH_FUNC] = surface_guarded_proc<depth_func>();
+        entries.slots[OSVGPU_GL_ENABLE] = surface_guarded_proc<set_capability<true>>();
+        entries.slots[OSVGPU_GL_DISABLE] = surface_guarded_proc<set_capability<false>>();
+        entries.slots[OSVGPU_GL_IS_ENABLED] = surface_guarded_proc<is_enabled>();
+        entries.slots[OSVGPU_GL_FINISH] = surface_guarded_proc<finish>();
+        entries.slots[OSVGPU_GL_FLUSH] = surface_guarded_proc<flush>();
+        entries.slots[OSVGPU_GL_PIXEL_STORE_I] = surface_guarded_proc<pixel_store_i>();
+        entries.slots[OSVGPU_GL_READ_PIXELS] = surface_guarded_proc<read_pixels>();
         entries.slots[OSVGPU_GL_GET_ERROR] = reinterpret_cast<PROC>(get_error);
-        entries.slots[OSVGPU_GL_GET_POINTERV] = reinterpret_cast<PROC>(get_pointerv);
-        entries.slots[OSVGPU_GL_PUSH_CLIENT_ATTRIB] = reinterpret_cast<PROC>(push_client_attrib);
-        entries.slots[OSVGPU_GL_POP_CLIENT_ATTRIB] = reinterpret_cast<PROC>(pop_client_attrib);
-        entries.slots[OSVGPU_GL_GET_BOOLEANV] = reinterpret_cast<PROC>(get_state<GLboolean>);
-        entries.slots[OSVGPU_GL_GET_DOUBLEV] = reinterpret_cast<PROC>(get_state<GLdouble>);
-        entries.slots[OSVGPU_GL_GET_FLOATV] = reinterpret_cast<PROC>(get_state<GLfloat>);
-        entries.slots[OSVGPU_GL_GET_TEX_LEVEL_PARAMETER_IV] = reinterpret_cast<PROC>(get_tex_level_parameter_iv);
-        entries.slots[OSVGPU_GL_GET_INTEGERV] = reinterpret_cast<PROC>(get_state<GLint>);
-        entries.slots[OSVGPU_GL_GET_LIGHTFV] = reinterpret_cast<PROC>(get_lightfv);
-        entries.slots[OSVGPU_GL_GET_MATERIALFV] = reinterpret_cast<PROC>(get_materialfv);
-        entries.slots[OSVGPU_GL_GET_STRING] = reinterpret_cast<PROC>(get_string);
-        entries.slots[OSVGPU_GL_DEPTH_RANGE] = reinterpret_cast<PROC>(depth_range);
-        entries.slots[OSVGPU_GL_FRUSTUM] = reinterpret_cast<PROC>(frustum);
-        entries.slots[OSVGPU_GL_LOAD_IDENTITY] = reinterpret_cast<PROC>(load_identity);
-        entries.slots[OSVGPU_GL_LOAD_MATRIXF] = reinterpret_cast<PROC>(load_matrix<GLfloat>);
-        entries.slots[OSVGPU_GL_LOAD_MATRIXD] = reinterpret_cast<PROC>(load_matrix<GLdouble>);
-        entries.slots[OSVGPU_GL_MATRIX_MODE] = reinterpret_cast<PROC>(matrix_mode);
-        entries.slots[OSVGPU_GL_MULT_MATRIXF] = reinterpret_cast<PROC>(mult_matrix<GLfloat>);
-        entries.slots[OSVGPU_GL_MULT_MATRIXD] = reinterpret_cast<PROC>(mult_matrix<GLdouble>);
-        entries.slots[OSVGPU_GL_ORTHO] = reinterpret_cast<PROC>(ortho);
-        entries.slots[OSVGPU_GL_POP_MATRIX] = reinterpret_cast<PROC>(pop_matrix);
-        entries.slots[OSVGPU_GL_PUSH_MATRIX] = reinterpret_cast<PROC>(push_matrix);
-        entries.slots[OSVGPU_GL_ROTATEF] = reinterpret_cast<PROC>(rotate<GLfloat>);
-        entries.slots[OSVGPU_GL_ROTATED] = reinterpret_cast<PROC>(rotate<GLdouble>);
-        entries.slots[OSVGPU_GL_SCALEF] = reinterpret_cast<PROC>(scale<GLfloat>);
-        entries.slots[OSVGPU_GL_SCALED] = reinterpret_cast<PROC>(scale<GLdouble>);
-        entries.slots[OSVGPU_GL_TRANSLATEF] = reinterpret_cast<PROC>(translate<GLfloat>);
-        entries.slots[OSVGPU_GL_TRANSLATED] = reinterpret_cast<PROC>(translate<GLdouble>);
-        entries.slots[OSVGPU_GL_VIEWPORT] = reinterpret_cast<PROC>(viewport);
+        entries.slots[OSVGPU_GL_GET_POINTERV] = surface_guarded_proc<get_pointerv>();
+        entries.slots[OSVGPU_GL_PUSH_CLIENT_ATTRIB] = surface_guarded_proc<push_client_attrib>();
+        entries.slots[OSVGPU_GL_POP_CLIENT_ATTRIB] = surface_guarded_proc<pop_client_attrib>();
+        entries.slots[OSVGPU_GL_GET_BOOLEANV] = surface_guarded_proc<get_state<GLboolean>>();
+        entries.slots[OSVGPU_GL_GET_DOUBLEV] = surface_guarded_proc<get_state<GLdouble>>();
+        entries.slots[OSVGPU_GL_GET_FLOATV] = surface_guarded_proc<get_state<GLfloat>>();
+        entries.slots[OSVGPU_GL_GET_TEX_LEVEL_PARAMETER_IV] = surface_guarded_proc<get_tex_level_parameter_iv>();
+        entries.slots[OSVGPU_GL_GET_INTEGERV] = surface_guarded_proc<get_state<GLint>>();
+        entries.slots[OSVGPU_GL_GET_LIGHTFV] = surface_guarded_proc<get_lightfv>();
+        entries.slots[OSVGPU_GL_GET_MATERIALFV] = surface_guarded_proc<get_materialfv>();
+        entries.slots[OSVGPU_GL_GET_STRING] = surface_guarded_proc<get_string>();
+        entries.slots[OSVGPU_GL_DEPTH_RANGE] = surface_guarded_proc<depth_range>();
+        entries.slots[OSVGPU_GL_FRUSTUM] = surface_guarded_proc<frustum>();
+        entries.slots[OSVGPU_GL_LOAD_IDENTITY] = surface_guarded_proc<load_identity>();
+        entries.slots[OSVGPU_GL_LOAD_MATRIXF] = surface_guarded_proc<load_matrix<GLfloat>>();
+        entries.slots[OSVGPU_GL_LOAD_MATRIXD] = surface_guarded_proc<load_matrix<GLdouble>>();
+        entries.slots[OSVGPU_GL_MATRIX_MODE] = surface_guarded_proc<matrix_mode>();
+        entries.slots[OSVGPU_GL_MULT_MATRIXF] = surface_guarded_proc<mult_matrix<GLfloat>>();
+        entries.slots[OSVGPU_GL_MULT_MATRIXD] = surface_guarded_proc<mult_matrix<GLdouble>>();
+        entries.slots[OSVGPU_GL_ORTHO] = surface_guarded_proc<ortho>();
+        entries.slots[OSVGPU_GL_POP_MATRIX] = surface_guarded_proc<pop_matrix>();
+        entries.slots[OSVGPU_GL_PUSH_MATRIX] = surface_guarded_proc<push_matrix>();
+        entries.slots[OSVGPU_GL_ROTATEF] = surface_guarded_proc<rotate<GLfloat>>();
+        entries.slots[OSVGPU_GL_ROTATED] = surface_guarded_proc<rotate<GLdouble>>();
+        entries.slots[OSVGPU_GL_SCALEF] = surface_guarded_proc<scale<GLfloat>>();
+        entries.slots[OSVGPU_GL_SCALED] = surface_guarded_proc<scale<GLdouble>>();
+        entries.slots[OSVGPU_GL_TRANSLATEF] = surface_guarded_proc<translate<GLfloat>>();
+        entries.slots[OSVGPU_GL_TRANSLATED] = surface_guarded_proc<translate<GLdouble>>();
+        entries.slots[OSVGPU_GL_VIEWPORT] = surface_guarded_proc<viewport>();
         return entries;
     }();
     return table;
@@ -6144,27 +6497,34 @@ ICD osvgpu_gl_context_handle APIENTRY DrvCreateLayerContext(HDC dc, INT layer)
 
 ICD BOOL APIENTRY DrvDeleteContext(osvgpu_gl_context_handle handle)
 {
+    drain_pending_retirement();
+    RetiredDrawables retired;
     AcquireSRWLockExclusive(&contexts_lock);
     Context **link = find_context(handle);
     Context *context = *link;
-    if (!context || context->bound || context->swapping) {
+    if (!context || context->bound || context->swapping || context->binding_backend) {
         ReleaseSRWLockExclusive(&contexts_lock);
         return FALSE;
     }
     *link = context->next;
-    delete_context_storage(context);
+    delete_context_storage(context, retired);
     ReleaseSRWLockExclusive(&contexts_lock);
     return TRUE;
 }
 
 ICD BOOL APIENTRY DrvReleaseContext(osvgpu_gl_context_handle handle)
 {
+    if (in_surface_setup) {
+        SetLastError(ERROR_BUSY);
+        return FALSE;
+    }
     if (!current || current->handle != handle)
         return FALSE;
     AcquireSRWLockExclusive(&contexts_lock);
     current->flush_binding();
     current->bound = false;
     current = nullptr;
+    ++binding_serial;
     ReleaseSRWLockExclusive(&contexts_lock);
     return TRUE;
 }
@@ -6172,6 +6532,17 @@ ICD BOOL APIENTRY DrvReleaseContext(osvgpu_gl_context_handle handle)
 ICD const osvgpu_gl_dispatch *APIENTRY DrvSetContext(HDC dc, osvgpu_gl_context_handle handle,
                                                     osvgpu_gl_set_dispatch)
 {
+    if (in_surface_setup) {
+        SetLastError(ERROR_BUSY);
+        return nullptr;
+    }
+    const auto entry_serial = binding_serial;
+    drain_pending_retirement();
+    if (binding_serial != entry_serial) {
+        SetLastError(ERROR_BUSY);
+        return nullptr;
+    }
+    RetiredDrawables retired;
     AcquireSRWLockExclusive(&contexts_lock);
     Context *context = *find_context(handle);
     if (!context || !dc) {
@@ -6192,15 +6563,46 @@ ICD const osvgpu_gl_dispatch *APIENTRY DrvSetContext(HDC dc, osvgpu_gl_context_h
         SetLastError(ERROR_INVALID_PIXEL_FORMAT);
         return nullptr;
     }
-    if (context->swapping || (context->bound && context != current)) {
+    if (context->swapping || context->binding_backend || (context->bound && context != current)) {
         ReleaseSRWLockExclusive(&contexts_lock);
         SetLastError(ERROR_BUSY);
         return nullptr;
     }
     auto *previous = context->drawable;
-    const DWORD status = select_drawable(*context, window);
+    DrawableRundown rundown;
+    DWORD status = select_drawable(*context, window, rundown, retired);
+    if (rundown.drawable) {
+        const auto serial = binding_serial;
+        ReleaseSRWLockExclusive(&contexts_lock);
+        rundown.storage.release_device_storage();
+        AcquireSRWLockExclusive(&contexts_lock);
+        auto *slot = rundown.drawable;
+        auto *backend = rundown.backend;
+        {
+            BackendLock lock(backend);
+            if (!slot->live_window() || GetPropW(window, drawable_property) != slot ||
+                WindowFromDC(dc) != window ||
+                !GetWindowThreadProcessId(window, &owner) || owner != GetCurrentProcessId())
+                status = ERROR_INVALID_WINDOW_HANDLE;
+            else if (GetPixelFormat(dc) != context->pixel_format)
+                status = ERROR_INVALID_PIXEL_FORMAT;
+            else if (binding_serial != serial)
+                status = ERROR_BUSY; // A reentrant bind or release changed this thread.
+        }
+        if (status == ERROR_SUCCESS)
+            status = select_drawable(*context, window, rundown, retired);
+        {
+            BackendLock lock(backend);
+            slot->recreating = false;
+        }
+        unreserve_window(slot);
+        context->binding_backend = nullptr;
+        retire_drawables(backend, retired);
+        release_backend(backend, retired);
+    }
     if (status != ERROR_SUCCESS) {
         ReleaseSRWLockExclusive(&contexts_lock);
+        retired.drain();
         SetLastError(status);
         return nullptr;
     }
@@ -6211,7 +6613,8 @@ ICD const osvgpu_gl_dispatch *APIENTRY DrvSetContext(HDC dc, osvgpu_gl_context_h
     }
     current = context;
     current->dc = dc;
-    retire_drawables(current->backend);
+    retire_drawables(current->backend, retired);
+    ++binding_serial;
     current->bound = true;
     RECT client = {};
     if (GetClientRect(window, &client) && client.right > 0 && client.bottom > 0) {
@@ -6220,6 +6623,9 @@ ICD const osvgpu_gl_dispatch *APIENTRY DrvSetContext(HDC dc, osvgpu_gl_context_h
         if (!current->scissor.initialized)
             current->scissor = {0, 0, client.right, client.bottom, true, current->scissor.enabled};
     }
+    // Association and TLS are committed exactly once. Storage detached by
+    // this commit is drained by a later entry, never by this return path.
+    defer_retirement(retired);
     ReleaseSRWLockExclusive(&contexts_lock);
     return &dispatch();
 }
@@ -6230,15 +6636,15 @@ ICD PROC APIENTRY DrvGetProcAddress(LPCSTR name)
     if (!name)
         return nullptr;
     if (!strcmp(name, "glFogCoordfEXT"))
-        return reinterpret_cast<PROC>(fog_coord_scalar<GLfloat>);
+        return surface_guarded_proc<fog_coord_scalar<GLfloat>>();
     if (!strcmp(name, "glFogCoordfvEXT"))
-        return reinterpret_cast<PROC>(fog_coord_vector<GLfloat>);
+        return surface_guarded_proc<fog_coord_vector<GLfloat>>();
     if (!strcmp(name, "glFogCoorddEXT"))
-        return reinterpret_cast<PROC>(fog_coord_scalar<GLdouble>);
+        return surface_guarded_proc<fog_coord_scalar<GLdouble>>();
     if (!strcmp(name, "glFogCoorddvEXT"))
-        return reinterpret_cast<PROC>(fog_coord_vector<GLdouble>);
+        return surface_guarded_proc<fog_coord_vector<GLdouble>>();
     if (!strcmp(name, "glFogCoordPointerEXT"))
-        return reinterpret_cast<PROC>(fog_coord_pointer);
+        return surface_guarded_proc<fog_coord_pointer>();
     if (!strcmp(name, "wglGetExtensionsStringARB"))
         return reinterpret_cast<PROC>(wgl_extensions);
     if (!strcmp(name, "wglGetExtensionsStringEXT"))
@@ -6254,6 +6660,17 @@ ICD PROC APIENTRY DrvGetProcAddress(LPCSTR name)
 ICD void APIENTRY DrvSetCallbackProcs(INT, PROC *) {}
 ICD BOOL APIENTRY DrvSwapBuffers(HDC dc)
 {
+    if (in_surface_setup) {
+        SetLastError(ERROR_BUSY);
+        return FALSE;
+    }
+    const auto entry_serial = binding_serial;
+    drain_pending_retirement();
+    if (binding_serial != entry_serial) {
+        SetLastError(ERROR_BUSY);
+        return FALSE;
+    }
+    RetiredDrawables retired;
     auto *context = current;
     if (!context || WindowFromDC(dc) != context->drawable->window ||
         GetPixelFormat(dc) != context->pixel_format) {
@@ -6303,12 +6720,14 @@ ICD BOOL APIENTRY DrvSwapBuffers(HDC dc)
     if (swap) {
         {
             BackendLock backing(backend);
+            drawable->observe_status(status);
             drawable->presenting = false;
         }
-        retire_drawables(backend);
+        retire_drawables(backend, retired);
     }
     context->swapping = false;
     ReleaseSRWLockExclusive(&contexts_lock);
+    retired.drain();
     if (status != ERROR_SUCCESS)
         SetLastError(status);
     return status == ERROR_SUCCESS;
@@ -6318,6 +6737,10 @@ ICD BOOL APIENTRY DrvCopyContext(osvgpu_gl_context_handle, osvgpu_gl_context_han
 ICD BOOL APIENTRY DrvShareLists(osvgpu_gl_context_handle source_handle,
                                 osvgpu_gl_context_handle dest_handle)
 {
+    if (in_surface_setup) {
+        SetLastError(ERROR_BUSY);
+        return FALSE;
+    }
     AcquireSRWLockExclusive(&contexts_lock);
     Context *source = *find_context(source_handle);
     Context *dest = *find_context(dest_handle);
