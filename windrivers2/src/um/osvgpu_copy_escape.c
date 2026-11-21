@@ -19,6 +19,10 @@ typedef struct osvgpu_enum_adapters2 {
     osvgpu_adapter_info *adapters;
 } osvgpu_enum_adapters2;
 
+/* Keep this standalone helper buildable without WDK headers.
+ * D3DDDI_ESCAPEFLAGS.HardwareAccess is bit 0. */
+#define OSVGPU_KMT_ESCAPE_HARDWARE_ACCESS 0x1u
+
 typedef struct osvgpu_kmt_escape {
     ULONG adapter;
     ULONG device;
@@ -187,6 +191,8 @@ static int osvgpu_init_graphics_channel(HMODULE gdi32)
         packet.status = STATUS_PENDING;
         escape_args.adapter = open_args.adapter;
         escape_args.type = 0; /* D3DKMT_ESCAPE_DRIVERPRIVATE */
+        /* Adapter-wide probe. Request Level Two while the Escape runs. */
+        escape_args.flags = OSVGPU_KMT_ESCAPE_HARDWARE_ACCESS;
         escape_args.private_data = &packet;
         escape_args.private_data_size = sizeof(packet);
         status = escape(&escape_args);

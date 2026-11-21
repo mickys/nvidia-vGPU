@@ -208,12 +208,16 @@ int wmain(void)
     escape_args.hAdapter = selected_adapter;
     escape_args.hDevice = device_handle;
     escape_args.Type = D3DKMT_ESCAPE_DRIVERPRIVATE;
+    /* Request Level Two for the synchronous raw hardware access. */
+    escape_args.Flags.HardwareAccess = 1;
     escape_args.pPrivateDriverData = &clear;
     escape_args.PrivateDriverDataSize = sizeof(clear);
     status = escape(&escape_args);
     if (status < 0 || clear.status != STATUS_SUCCESS) {
         fwprintf(stderr, L"GPU clear failed: escape=0x%08lX kmd=0x%08lX\n",
                  (ULONG)status, clear.status);
+        if (status >= 0)
+            status = STATUS_UNSUCCESSFUL;
         goto done;
     }
     for (i = 0; i < 512; ++i) {
