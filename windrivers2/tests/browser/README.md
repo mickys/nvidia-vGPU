@@ -122,6 +122,26 @@ Firefox's active adapter with the joined PnP and DXGI identity. Check the
 renderer and both sets of six exact pixel readbacks, and use the captured
 canvas and console recording to verify visible delivery.
 
+For an opt-in exit observation, add `-ObserveExitSeconds 120` (maximum
+600). When the runner prompts after capturing the workload, save the page
+JSON and `about:support`, then close Firefox normally within that window.
+The runner never closes or relaunches the browser. Startup or interrupted
+workload failures take an immediate snapshot instead. The default still
+returns without waiting and leaves Firefox open.
+
+`browser-exits.json` keeps separate process-object observations for the
+actual launcher and the profile-matched HWND root. It records each retained
+handle's PID and available creation UTC and session, the selected HWND,
+whether the two identities match, the runner phase, and the actual
+unsigned OS exit code if readable. A timeout or unavailable handle leaves
+the code unknown. Launcher and root exits are independent evidence when their identities
+differ. Parentage comes from the separate process trace. A nonzero browser exit is separate from the
+workload verdict. The runner does not observe child exits. For child
+lifetimes and stronger image/exit attribution, retain the separate
+[pre-launch ETW capture](prelaunch-trace.md) through the operator's normal
+close. Join the runner's OS process times to the trace independently of the
+provider's CreateTime tokens and stop events.
+
 The new output directory contains both desktop logs and exit codes, both
 process inventories with creation times, the GPU Engine CSV, the page
 result extracted from the title, desktop screenshots and the arguments
@@ -342,8 +362,8 @@ bounds, or incompatible DPI fails visible verification. Native mixed-DPI
 and multi-display capture are outside this verification scope.
 
 `workload.json` describes WebGL readback. The GPU join and browser graphics
-report provide adapter attribution. `browser-process.json` describes Firefox
-process exit as observed when the runner finishes. A visible pass makes no
+report provide adapter attribution. `browser-process.json` contains the
+immediate HWND-root process snapshot taken before any optional exit wait. A visible pass makes no
 claim about adapter selection or sustained presentation between checkpoints.
 Use `--legacy PNG PNG [PNG ...]` for older screenshots. This reports an
 observed quad and moving marker top row, which can include a clipped marker,

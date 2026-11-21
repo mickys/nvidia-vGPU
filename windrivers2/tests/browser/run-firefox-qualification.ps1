@@ -4,7 +4,8 @@ param(
     [Parameter(Mandatory)][string]$Firefox,
     [Parameter(Mandatory)][string]$DesktopCollector,
     [Parameter(Mandatory)][string]$OutputDirectory,
-    [ValidateSet(1, 2)][int]$WebGL = 2
+    [ValidateSet(1, 2)][int]$WebGL = 2,
+    [ValidateRange(0, 600)][int]$ObserveExitSeconds = 0
 )
 $ErrorActionPreference = 'Stop'
 $fox = (Get-Item -LiteralPath $Firefox).FullName
@@ -51,6 +52,111 @@ function Save-Desktop($label) {
     $session = (Get-Process -Id $PID).SessionId
     if ($lines -cnotcontains "session=$session") { throw 'Desktop collector session mismatch' }
     return $lines
+}
+
+function Test-FirefoxProfileRoot($entry, $executable, $profilePattern) {
+    return ($entry.ExecutablePath -eq $executable -and $entry.CommandLine -match $profilePattern -and
+        $entry.CommandLine -notmatch '(?:^|\s)-contentproc(?:\s|$)')
+}
+
+function New-FirefoxProcessObservation($process) {
+    if (!$process) { return }
+    $record = [ordered]@{
+        process = $process
+        pid = $process.Id
+        creationUtc = $null
+        sessionId = $null
+        handleRetained = $false
+    }
+    try {
+        $null = $process.Handle
+        $record.handleRetained = $true
+    } catch {
+        # An inaccessible handle cannot supply a process-exit observation.
+    }
+    try { $record.creationUtc = $process.StartTime.ToUniversalTime() } catch {}
+    try { $record.sessionId = $process.SessionId } catch {}
+    return $record
+}
+
+function Start-FirefoxObservedLauncher($executable, $arguments) {
+    $info = [Diagnostics.ProcessStartInfo]::new($executable, $arguments)
+    $info.UseShellExecute = $false
+    return New-FirefoxProcessObservation ([Diagnostics.Process]::Start($info))
+}
+
+function Test-FirefoxProcessLifetime($tracked, $entry) {
+    if (!$tracked.handleRetained -or !$tracked.creationUtc -or !$entry.CreationDate -or
+        $tracked.pid -ne $entry.ProcessId -or $null -eq $tracked.sessionId -or
+        $tracked.sessionId -ne $entry.SessionId) { return $false }
+    # CIM's creation timestamp is reported to microsecond precision.
+    return [Math]::Abs(($tracked.creationUtc - $entry.CreationDate.ToUniversalTime()).Ticks) -lt 10
+}
+
+function Get-FirefoxExitObservation($tracked) {
+    if (!$tracked) { return }
+    $result = [ordered]@{
+        pid = $tracked.pid
+        creationUtc = if ($tracked.creationUtc) { $tracked.creationUtc.ToString('o') } else { $null }
+        sessionId = $tracked.sessionId
+        handleRetained = $tracked.handleRetained
+        observedUtc = [DateTime]::UtcNow.ToString('o')
+        status = 'unknown'
+        reason = 'handle-unavailable'
+        exitCode = $null
+        exitUtc = $null
+    }
+    if (!$tracked.handleRetained) { return $result }
+    try {
+        if ($tracked.process.HasExited) {
+            $result.exitCode = ([long]$tracked.process.ExitCode -band 0xffffffffL)
+            $result.status = 'observed'
+            $result.reason = $null
+            try { $result.exitUtc = $tracked.process.ExitTime.ToUniversalTime().ToString('o') } catch {}
+        } else {
+            $result.reason = 'still-running'
+        }
+    } catch {
+        $result.reason = 'exit-query-failed'
+    }
+    return $result
+}
+
+function Get-FirefoxProcessExits($launcher, $root, [int]$waitMilliseconds) {
+    if (!$root) { $waitMilliseconds = 0 }
+    $relation = 'no-root'
+    if ($root) {
+        $relation = if (!$launcher) { 'launcher-unavailable' }
+            elseif ($root.pid -ne $launcher.pid) { 'distinct-launcher-and-root' }
+            elseif ($launcher.creationUtc -and $root.creationUtc -eq $launcher.creationUtc) { 'same-process' }
+            else { 'same-pid-lifetime-unconfirmed' }
+    }
+    $watch = [Diagnostics.Stopwatch]::StartNew()
+    do {
+        $rootExit = Get-FirefoxExitObservation $root
+        # One process has one result even when both roles point to its handles.
+        $launcherExit = if ($relation -eq 'same-process' -and $launcher.handleRetained -and $rootExit.handleRetained) { $rootExit }
+            else { Get-FirefoxExitObservation $launcher }
+        $left = $waitMilliseconds - $watch.ElapsedMilliseconds
+        if ($left -le 0 -or !$root -or
+            ($launcherExit.reason -ne 'still-running' -and $rootExit.reason -ne 'still-running')) { break }
+        Start-Sleep -Milliseconds ([Math]::Min(100, $left))
+    } while ($true)
+    $timedOut = $waitMilliseconds -gt 0 -and
+        ($launcherExit.reason -eq 'still-running' -or $rootExit.reason -eq 'still-running')
+    if ($timedOut) {
+        foreach ($entry in $launcherExit, $rootExit) {
+            if ($entry.reason -eq 'still-running') { $entry.reason = 'timeout' }
+        }
+    }
+    return [ordered]@{
+        relationship = $relation
+        waitMilliseconds = $waitMilliseconds
+        elapsedMilliseconds = $watch.ElapsedMilliseconds
+        timedOut = $timedOut
+        launcher = $launcherExit
+        hwndRoot = $rootExit
+    }
 }
 
 function Save-FirefoxProcesses($path, [switch]$After) {
@@ -186,22 +292,32 @@ if ($primary.Count -ne 1 -or $primary[0] -cnotmatch '^gdi\[\d+\] name="([^"]+)"'
 $device = $Matches[1]
 $runId = [Guid]::NewGuid().ToString('N')
 $url = ([uri]$workload).AbsoluteUri + "?webgl=$WebGL&capture=firefox&run=$runId"
-$launchUtc = [DateTime]::UtcNow.ToString('o')
-Start-Process -FilePath $fox -ArgumentList "-no-remote -profile `"$browserProfile`" `"$url`""
-$escapedProfile = [regex]::Escape($browserProfile)
-$profileArgument = '(?:^|\s)-profile\s+(?:"{0}"|{0})(?:\s|$)' -f $escapedProfile
-Write-Host "Bring the workload tab to the foreground on $device and dismiss any first-run prompts."
-Write-Host 'The runner starts measured frames automatically after the counter baseline.'
-
 $job = $null
 $browser = $null
+$launcherObservation = $null
+$rootObservation = $null
+$observedHwnd = $null
+$runFailure = $null
+$runPhase = 'launch'
 try {
+    $launchUtc = [DateTime]::UtcNow.ToString('o')
+    $arguments = "-no-remote -profile `"$browserProfile`" `"$url`""
+    if ($ObserveExitSeconds) {
+        $launcherObservation = Start-FirefoxObservedLauncher $fox $arguments
+    } else {
+        Start-Process -FilePath $fox -ArgumentList $arguments
+    }
+    $runPhase = 'startup'
+    $escapedProfile = [regex]::Escape($browserProfile)
+    $profileArgument = '(?:^|\s)-profile\s+(?:"{0}"|{0})(?:\s|$)' -f $escapedProfile
+    Write-Host "Bring the workload tab to the foreground on $device and dismiss any first-run prompts."
+    Write-Host 'The runner starts measured frames automatically after the counter baseline.'
+
     $ready = $false
     for ($i = 0; $i -lt 120; $i++) {
         # The Windows Firefox launcher can hand off to a different PID.
         $roots = @(Get-CimInstance Win32_Process -Filter "Name='firefox.exe'" | Where-Object {
-            $_.ExecutablePath -eq $fox -and $_.CommandLine -match $profileArgument -and
-            $_.CommandLine -notmatch '(?:^|\s)-contentproc(?:\s|$)'
+            Test-FirefoxProfileRoot $_ $fox $profileArgument
         })
         $windows = @($roots | ForEach-Object {
             Get-Process -Id $_.ProcessId -ErrorAction SilentlyContinue
@@ -210,9 +326,34 @@ try {
             Start-Sleep -Seconds 1
             continue
         }
-        $browser = $windows[0]
-        $null = $browser.Handle
-        $handle = $browser.MainWindowHandle
+        $candidate = $windows[0]
+        if ($ObserveExitSeconds) {
+            $tracked = New-FirefoxProcessObservation $candidate
+            $metadata = @($roots | Where-Object { $_.ProcessId -eq $tracked.pid })
+            if ($metadata.Count -ne 1 -or !(Test-FirefoxProcessLifetime $tracked $metadata[0])) {
+                Start-Sleep -Seconds 1
+                continue
+            }
+            $candidate.Refresh()
+            $selectedHwnd = $candidate.MainWindowHandle
+            [uint32]$selectedOwner = 0
+            if ($candidate.HasExited -or $selectedHwnd -eq [IntPtr]::Zero -or
+                ![FirefoxQualificationDesktop]::GetWindowThreadProcessId($selectedHwnd, [ref]$selectedOwner) -or
+                $selectedOwner -ne $tracked.pid) {
+                Start-Sleep -Seconds 1
+                continue
+            }
+            $rootObservation = $tracked
+        } else {
+            $null = $candidate.Handle
+        }
+        $browser = $candidate
+        if ($ObserveExitSeconds) {
+            $handle = $selectedHwnd
+            $observedHwnd = $handle.ToInt64().ToString()
+        } else {
+            $handle = $browser.MainWindowHandle
+        }
         if (Get-PageResult $browser.MainWindowTitle) {
             $screen = [Windows.Forms.Screen]::FromHandle($handle)
             if ($screen.DeviceName -eq $device) { Save-Screen $screen complete }
@@ -231,6 +372,7 @@ try {
         Start-Sleep -Seconds 1
     }
     if (!$ready) { throw 'Workload did not become ready on the primary display' }
+    $runPhase = 'workload'
     $root = [Windows.Automation.AutomationElement]::FromHandle($handle)
     $condition = [Windows.Automation.PropertyCondition]::new(
         [Windows.Automation.AutomationElement]::NameProperty, 'Start measured frames')
@@ -329,6 +471,7 @@ try {
     Receive-Job $job
     $null = Save-FirefoxProcesses "$out\process-after.csv" -After
     $null = Save-Desktop after
+    $runPhase = 'post-workload'
 
     if ($page.status -ne 'passed' -or !$page.startUtc -or !$page.endUtc -or $gpu.Count -ne 1) {
         throw 'No successful bounded workload or unique initial GPU child. See captured evidence.'
@@ -347,17 +490,55 @@ try {
         executable = $fox
         profile = $browserProfile
     } | ConvertTo-Json | Set-Content "$out\join.json" -Encoding UTF8
-    Write-Host "Capture saved to $out. Keep the browser open for the page JSON and about:support."
+    if (!$ObserveExitSeconds) {
+        Write-Host "Capture saved to $out. Keep the browser open for the page JSON and about:support."
+    }
+} catch {
+    $runFailure = $_
+    throw
 } finally {
-    if ($browser) {
-        $browser.Refresh()
-        $exited = $browser.HasExited
-        $code = if ($exited) { $browser.ExitCode } else { $null }
-        [ordered]@{pid=$browser.Id; exited=$exited; exitCode=$code} |
-            ConvertTo-Json | Set-Content "$out\browser-process.json" -Encoding UTF8
+    $finalFailure = $null
+    try {
+        if ($browser) {
+            $browser.Refresh()
+            $exited = $browser.HasExited
+            $code = if ($exited) { $browser.ExitCode } else { $null }
+            [ordered]@{pid=$browser.Id; exited=$exited; exitCode=$code} |
+                ConvertTo-Json | Set-Content "$out\browser-process.json" -Encoding UTF8
+        }
+    } catch {
+        $finalFailure = $_
+        Write-Warning "Cannot save the legacy browser process snapshot: $_" -WarningAction Continue
     }
-    if ($job) {
-        if ($job.State -in 'Running', 'NotStarted') { Stop-Job $job }
-        Remove-Job $job
+    try {
+        if ($job) {
+            if ($job.State -in 'Running', 'NotStarted') { Stop-Job $job }
+            Remove-Job $job
+        }
+    } catch {
+        if (!$finalFailure) { $finalFailure = $_ }
+        Write-Warning "Cannot clean up the counter job: $_" -WarningAction Continue
     }
+    try {
+        if ($ObserveExitSeconds) {
+            $waitMilliseconds = 0
+            if ($runPhase -eq 'post-workload' -and $rootObservation) {
+                Write-Host "Save the page JSON and about:support to $out, then close Firefox normally."
+                Write-Host "The exit observation window is $ObserveExitSeconds seconds."
+                $waitMilliseconds = $ObserveExitSeconds * 1000
+            }
+            $evidence = Get-FirefoxProcessExits $launcherObservation $rootObservation $waitMilliseconds
+            $evidence.runId = $runId
+            $evidence.launchUtc = $launchUtc
+            $evidence.phase = $runPhase
+            $evidence.runnerSucceeded = !$runFailure
+            $evidence.hwnd = $observedHwnd
+            $evidence.childExitsObserved = $false
+            $evidence | ConvertTo-Json -Depth 5 | Set-Content "$out\browser-exits.json" -Encoding UTF8
+        }
+    } catch {
+        if (!$finalFailure) { $finalFailure = $_ }
+        Write-Warning "Cannot save browser exit observations: $_" -WarningAction Continue
+    }
+    if (!$runFailure -and $finalFailure) { throw $finalFailure }
 }
