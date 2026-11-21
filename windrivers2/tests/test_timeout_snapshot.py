@@ -25,10 +25,15 @@ def fixture(source):
     )[0]
     scalars = re.findall(
         r"^    (?:volatile )?(?:LONG64|LONG|ULONG|BOOLEAN|PIO_WORKITEM|"
-        r"osvgpu_wddm_timeout_snapshot) (?:graphics_|preempt_|submit_)[^;]+;",
+        r"osvgpu_wddm_timeout_snapshot|osvgpu_wddm_completion_state) (?:graphics_|preempt_|submit_)[^;]+;",
         adapter,
         re.M,
     )
+    state = re.search(
+        r"^typedef enum osvgpu_wddm_completion_state \{[^{}]*"
+        r"^\} osvgpu_wddm_completion_state;$", source, re.M,
+    )
+    assert state is not None, "completion state declaration not found"
     binary_writer = source.index("static void osvgpu_wddm_record_binary")
     workers_start = source.index(
         "static VOID osvgpu_wddm_graphics_snapshot_worker(", binary_writer
@@ -39,7 +44,7 @@ def fixture(source):
         "/* Caller holds graphics_submit_lock", 1
     )[0]
     terminal = source.split("    if (polls >= 5000) {", 1)[1].split(
-        "    (void)ExSetTimer(timer, -10000, 0, NULL);", 1
+        "\n    (void)ExSetTimer(timer, -10000, 0, NULL);", 1
     )[0]
 
     for name in ("stop_device", "remove_device"):
@@ -79,7 +84,7 @@ typedef struct {
 #define DelayedWorkQueue 1
 #define KernelMode 0
 #define FALSE 0
-""" + layout + "typedef struct osvgpu_wddm_completion_markers" + markers + "typedef struct {\n" + "\n".join(scalars) + r"""
+""" + layout + state[0] + "\n" + "typedef struct osvgpu_wddm_completion_markers" + markers + "typedef struct {\n" + "\n".join(scalars) + r"""
 } osvgpu_wddm_adapter;
 
 static osvgpu_wddm_adapter adapter;
@@ -150,6 +155,10 @@ static void terminal_poll(osvgpu_wddm_adapter *adapter)
 {
     int old_irql = 0;
     ULONG polls = 5000;
+    BOOLEAN markers_matched = FALSE;
+    /* A hardware timeout must leave the timer disarmed. */
+    #define ExSetTimer(timer, due, period, params) (assert(0))
+
     osvgpu_wddm_completion_markers markers = {
         .semaphore = 0xfeed, .gp_get = 10, .expected_gpget = 12,
     };
@@ -185,6 +194,7 @@ int main(void)
         assert(adapter.graphics_submit_active == 1);
         assert(adapter.graphics_queue_count == 3);
         assert(adapter.graphics_completion_timeout_count == 1);
+        assert(adapter.graphics_completion_state == OSVGPU_COMPLETION_HARDWARE_TIMEOUT);
 
         /* Simulate stop changing live state before draining the queued write. */
         adapter.graphics_submit_active = 0;
