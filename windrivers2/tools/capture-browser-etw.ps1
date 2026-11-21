@@ -1,0 +1,76 @@
+# Run elevated in a separate terminal. Launch and close the browser normally
+# from the interactive user session while this script owns the trace.
+[CmdletBinding()]
+param(
+    [Parameter(Mandatory)][string]$OutputDirectory,
+    [Parameter(Mandatory)][string]$LossReader
+)
+$ErrorActionPreference = 'Stop'
+$reader = (Get-Item -LiteralPath $LossReader).FullName
+if (Test-Path -LiteralPath $OutputDirectory) { throw 'Use a new trace directory' }
+$out = (New-Item -ItemType Directory -Path $OutputDirectory).FullName
+$etl = Join-Path $out 'kernel.etl'
+$kernel = Join-Path $out 'kernel.xml.txt'
+$ci = Join-Path $out 'ci.xml.txt'
+$session = 'OSVGPU-browser-' + [Guid]::NewGuid().ToString('N')
+$boot = (Get-CimInstance Win32_OperatingSystem).LastBootUpTime.ToUniversalTime()
+"ETL=$etl KernelXML=$kernel CodeIntegrityXML=$ci"
+$startLog = Join-Path $out 'start.txt'
+$stopLog = Join-Path $out 'stop.txt'
+$provider = '{22fb2cd6-0e7b-422b-a0c7-2fad1fd0e716}'
+& logman.exe start $session -ets -p $provider 0x50 4 -bs 64 -nb 32 128 `
+    -f bin -max 128 -o $etl > $startLog
+if ($LASTEXITCODE -ne 0) { throw "ETW start failed. See $startLog" }
+try {
+    $start = [datetime]::UtcNow
+    $null = Read-Host 'Launch the stock browser as the interactive user, run the workload, close it, then press Enter'
+    $end = [datetime]::UtcNow
+} finally {
+    & logman.exe stop $session -ets > $stopLog
+    if ($LASTEXITCODE -ne 0) { throw "ETW stop failed. See $stopLog" }
+}
+
+$file = Get-Item -LiteralPath $etl
+$loss = & $reader $etl
+if ($LASTEXITCODE -ne 0) { throw 'Could not read finalized ETL loss counters' }
+$counters = $loss | ConvertFrom-Json
+$encoding = [Text.UTF8Encoding]::new($false)
+function Write-Events($filename, [scriptblock]$query, [switch]$AllowEmpty) {
+    $writer = [IO.StreamWriter]::new($filename, $false, $encoding)
+    $count = 0
+    try {
+        & $query | ForEach-Object {
+            $xml = $_.ToXml()
+            if ($xml -match '[\r\n]') { throw 'Multiline Event XML cannot be exported losslessly as one record per line' }
+            $writer.WriteLine($xml)
+            $count++
+        }
+    } catch {
+        if (!$AllowEmpty -or $count -ne 0 -or $_.FullyQualifiedErrorId -notlike 'NoMatchingEventsFound,*') {
+            throw
+        }
+    } finally {
+        $writer.Dispose()
+    }
+    $count
+}
+$kernelCount = Write-Events $kernel { Get-WinEvent -Path $etl -Oldest }
+$channel = 'Microsoft-Windows-CodeIntegrity/Operational'
+$log = Get-WinEvent -ListLog $channel
+if (!$log.IsEnabled) { throw "Disabled event channel: $channel" }
+$xpath = "*[System[TimeCreated[@SystemTime >= '$($start.ToString('o'))' and @SystemTime <= '$($end.ToString('o'))']]]"
+$ciCount = Write-Events $ci { Get-WinEvent -LogName $channel -FilterXPath $xpath -Oldest } -AllowEmpty
+if ((Get-CimInstance Win32_OperatingSystem).LastBootUpTime.ToUniversalTime() -ne $boot) {
+    throw 'Boot changed during capture'
+}
+[ordered]@{
+    computer=$env:COMPUTERNAME; boot=$boot.ToString('o')
+    start=$start.ToString('o'); end=$end.ToString('o')
+    events_lost=$counters.events_lost; buffers_lost=$counters.buffers_lost
+    buffers_written=$counters.buffers_written; provider_records=$counters.provider_records
+    size_limited=($file.Length -ge (127MB))
+    kernel_records=$kernelCount; ci_records=$ciCount; ci_xpath=$xpath
+} | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $out 'capture.json') -Encoding UTF8
+if ($file.Length -ge (127MB) -or $counters.events_lost -ne 0 -or $counters.buffers_lost -ne 0) {
+    throw 'Trace may be truncated or lost events. Preserve the capture for diagnosis.'
+}
