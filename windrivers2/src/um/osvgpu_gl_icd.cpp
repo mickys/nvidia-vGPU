@@ -308,7 +308,7 @@ using StipplePattern = std::array<GLuint, 32>;
 enum class ListOp { front_face, depth_range, polygon_offset, polygon_mode, edge_flag, polygon_stipple, begin, end, vertex, rectangle, raster_position, bitmap, translate, normal, color, material, shade, call, enable, disable, alpha_func, blend_func,
                     tex_coord, bind_texture, tex_env, texture_upload, array_draw, fog, hint,
                     fog_coord, push_attrib, pop_attrib, color_material, light_model, clip_plane, tex_gen_mode,
-                    clear, clear_color, clear_depth, clear_stencil, depth_mask, stencil_mask, scissor, stencil_func, stencil_op, color_mask, draw_buffer, read_buffer, scale, push_matrix, pop_matrix };
+                    clear, clear_index, clear_color, clear_depth, clear_stencil, depth_mask, stencil_mask, scissor, stencil_func, stencil_op, color_mask, draw_buffer, read_buffer, scale, push_matrix, pop_matrix };
 
 struct PixelStoreState {
     GLint alignment = 4, row_length = 0, skip_rows = 0, skip_pixels = 0;
@@ -511,6 +511,7 @@ struct PolygonOffset {
 
 struct ServerAttrib {
     std::array<GLclampd, 2> depth_range;
+    GLfloat clear_index;
     PolygonOffset polygon_offset;
     StipplePattern stipple;
     bool stipple_enabled, edge;
@@ -1091,6 +1092,7 @@ struct Context {
         return S_OK;
     }
     std::array<GLclampd, 2> depth_range = {0, 1};
+    GLfloat clear_index = 0;
     bool viewport_set = false;
     GLint viewport_x = 0, viewport_y = 0;
     GLsizei viewport_width = 0, viewport_height = 0;
@@ -2264,6 +2266,8 @@ void APIENTRY get_state(GLenum name, Scalar *values)
         for (unsigned i = 0; i < 4; ++i)
             store_rounded_scalar(current->raster_position.window[i], i);
         break;
+    case GL_INDEX_BITS: store(0, 0); break;
+    case GL_INDEX_CLEAR_VALUE: store_rounded_scalar(current->clear_index); break;
     case GL_DEPTH_RANGE:
         for (unsigned i = 0; i < current->depth_range.size(); ++i) {
             const GLclampd value = current->depth_range[i];
@@ -2888,6 +2892,7 @@ void raster_position(GLdouble x, GLdouble y, GLdouble z)
 
 void APIENTRY raster_pos2i(GLint x, GLint y) { raster_position(x, y, 0); }
 void APIENTRY raster_pos2f(GLfloat x, GLfloat y) { raster_position(x, y, 0); }
+void APIENTRY raster_pos3i(GLint x, GLint y, GLint z) { raster_position(x, y, z); }
 void APIENTRY raster_pos3f(GLfloat x, GLfloat y, GLfloat z) { raster_position(x, y, z); }
 
 void APIENTRY ortho(GLdouble left, GLdouble right, GLdouble bottom, GLdouble top,
@@ -3830,6 +3835,11 @@ void APIENTRY vertex2f(GLfloat x, GLfloat y)
     vertex4f(x, y, 0.0f, 1.0f);
 }
 
+void APIENTRY vertex2i(GLint x, GLint y)
+{
+    vertex2f(static_cast<GLfloat>(x), static_cast<GLfloat>(y));
+}
+
 void APIENTRY vertex2d(GLdouble x, GLdouble y)
 {
     vertex2f(static_cast<GLfloat>(x), static_cast<GLfloat>(y));
@@ -4045,6 +4055,24 @@ bool emit_polygon_boundaries(GLenum primitive, GLenum mode, Emit emit)
     return true;
 }
 
+bool screen_aligned_rectangle(const Vertex *corners)
+{
+    for (unsigned i = 0; i < 4; ++i)
+        if (!(corners[i].position[3] > 0))
+            return false;
+
+    const auto same_coordinate = [&](unsigned a, unsigned b, unsigned axis) {
+        const auto *p = corners[a].position;
+        const auto *q = corners[b].position;
+        return double(p[axis]) * q[3] == double(q[axis]) * p[3];
+    };
+    const auto aligned = [&](unsigned horizontal_axis, unsigned vertical_axis) {
+        return same_coordinate(0, 1, vertical_axis) && same_coordinate(2, 3, vertical_axis) &&
+            same_coordinate(1, 2, horizontal_axis) && same_coordinate(3, 0, horizontal_axis);
+    };
+    return aligned(0, 1) || aligned(1, 0);
+}
+
 bool submit_vertex_pass(DrawKind kind, GLenum mode, GLenum culled_face, bool assembled = false)
 {
     const bool bitmap = kind == DrawKind::bitmap;
@@ -4102,10 +4130,12 @@ bool submit_vertex_pass(DrawKind kind, GLenum mode, GLenum culled_face, bool ass
     if (!width || !height || x + width <= 0 || y + height <= 0 ||
         x >= current->drawable->width || y >= current->drawable->height)
         return true;
-    // GL window Y increases upward. D3D's top-edge tie includes the
-    // opposite horizontal edge, so bias rectangles by one raster subpixel.
+    // Preserve the horizontal-edge tie adjustment for screen-aligned
+    // rectangles. A viewport shift also moves oblique edges, which should
+    // follow the same rasterization as the equivalent explicit quad.
+    const bool aligned_rectangle = kind == DrawKind::rectangle && screen_aligned_rectangle(source);
     constexpr FLOAT rectangle_y_bias = 1.0f / (1u << D3D10_SUBPIXEL_FRACTIONAL_BIT_COUNT);
-    const FLOAT draw_y = static_cast<FLOAT>(y) + (kind == DrawKind::rectangle ? rectangle_y_bias : 0);
+    const FLOAT draw_y = static_cast<FLOAT>(y) + (aligned_rectangle ? rectangle_y_bias : 0);
     const auto [near_z, far_z] = current->depth_range;
     // Bitmap vertices already carry the window depth captured by glRasterPos.
     const bool reverse_depth = !bitmap && near_z > far_z;
@@ -4642,7 +4672,7 @@ void APIENTRY end()
     end_draw();
 }
 
-void rectangle(GLfloat x1, GLfloat y1, GLfloat x2, GLfloat y2)
+void APIENTRY rectangle(GLfloat x1, GLfloat y1, GLfloat x2, GLfloat y2)
 {
     if (!outside_primitive() || record_list_command({ListOp::rectangle, 0, 0, {x1, y1, x2, y2}}))
         return;
@@ -4659,6 +4689,12 @@ void APIENTRY rect_i(GLint x1, GLint y1, GLint x2, GLint y2)
 {
     rectangle(static_cast<GLfloat>(x1), static_cast<GLfloat>(y1),
               static_cast<GLfloat>(x2), static_cast<GLfloat>(y2));
+}
+
+void APIENTRY clear_index(GLfloat value)
+{
+    if (outside_primitive() && !record_list_command({ListOp::clear_index, 0, 0, {value}}))
+        current->clear_index = std::trunc(value);
 }
 
 void APIENTRY clear_color(GLclampf r, GLclampf g, GLclampf b, GLclampf a)
@@ -5441,6 +5477,7 @@ void APIENTRY push_attrib(GLbitfield mask)
     if (mask & GL_STENCIL_BUFFER_BIT)
         saved.stencil = current->stencil;
     if (mask & GL_COLOR_BUFFER_BIT) {
+        saved.clear_index = current->clear_index;
         saved.alpha_test = current->alpha_test;
         saved.color_write_mask = current->color_write_mask;
         saved.draw_buffer = current->draw_buffer;
@@ -5519,6 +5556,7 @@ void APIENTRY pop_attrib()
         current->invalidate_depth_state();
     }
     if (saved.mask & GL_COLOR_BUFFER_BIT) {
+        current->clear_index = saved.clear_index;
         current->alpha_test = saved.alpha_test;
         current->color_write_mask = saved.color_write_mask;
         current->draw_buffer = saved.draw_buffer;
@@ -5637,6 +5675,7 @@ void replay_list(GLuint name)
         case ListOp::enable: set_capability<true>(command.first); break;
         case ListOp::disable: set_capability<false>(command.first); break;
         case ListOp::clear: clear(command.first); break;
+        case ListOp::clear_index: clear_index(v[0]); break;
         case ListOp::clear_color: clear_color(v[0], v[1], v[2], v[3]); break;
         case ListOp::clear_depth: clear_depth(command.plane[0]); break;
         case ListOp::depth_range: depth_range(command.plane[0], command.plane[1]); break;
@@ -6058,9 +6097,11 @@ const osvgpu_gl_dispatch &dispatch()
         entries.slots[OSVGPU_GL_POLYGON_STIPPLE] = surface_guarded_proc<polygon_stipple>();
         entries.slots[OSVGPU_GL_GET_POLYGON_STIPPLE] = surface_guarded_proc<get_polygon_stipple>();
         entries.slots[OSVGPU_GL_BITMAP] = surface_guarded_proc<bitmap>();
+        entries.slots[OSVGPU_GL_RECTF] = surface_guarded_proc<rectangle>();
         entries.slots[OSVGPU_GL_RECTI] = surface_guarded_proc<rect_i>();
         entries.slots[OSVGPU_GL_RASTER_POS2F] = surface_guarded_proc<raster_pos2f>();
         entries.slots[OSVGPU_GL_RASTER_POS2I] = surface_guarded_proc<raster_pos2i>();
+        entries.slots[OSVGPU_GL_RASTER_POS3I] = surface_guarded_proc<raster_pos3i>();
         entries.slots[OSVGPU_GL_RASTER_POS3F] = surface_guarded_proc<raster_pos3f>();
         entries.slots[OSVGPU_GL_TEX_COORD2F] = surface_guarded_proc<tex_coord2f>();
         entries.slots[OSVGPU_GL_TEX_COORD2FV] = surface_guarded_proc<tex_coord2fv>();
@@ -6136,6 +6177,7 @@ const osvgpu_gl_dispatch &dispatch()
         entries.slots[OSVGPU_GL_VERTEX2D] = surface_guarded_proc<vertex2d>();
         entries.slots[OSVGPU_GL_VERTEX2DV] =
             surface_guarded_proc<vertex_vector<GLdouble, 2>>();
+        entries.slots[OSVGPU_GL_VERTEX2I] = surface_guarded_proc<vertex2i>();
         entries.slots[OSVGPU_GL_VERTEX2F] = surface_guarded_proc<vertex2f>();
         entries.slots[OSVGPU_GL_VERTEX2FV] =
             surface_guarded_proc<vertex_vector<GLfloat, 2>>();
@@ -6152,6 +6194,7 @@ const osvgpu_gl_dispatch &dispatch()
         entries.slots[OSVGPU_GL_VERTEX4FV] =
             surface_guarded_proc<vertex_vector<GLfloat, 4>>();
         entries.slots[OSVGPU_GL_CLEAR] = surface_guarded_proc<clear>();
+        entries.slots[OSVGPU_GL_CLEAR_INDEX] = surface_guarded_proc<clear_index>();
         entries.slots[OSVGPU_GL_CLEAR_COLOR] = surface_guarded_proc<clear_color>();
         entries.slots[OSVGPU_GL_SCISSOR] = surface_guarded_proc<scissor>();
         entries.slots[OSVGPU_GL_CLEAR_STENCIL] = surface_guarded_proc<clear_stencil>();
