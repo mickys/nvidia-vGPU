@@ -20,8 +20,11 @@ mkdir "%report%\scratch" || exit /b 2
 dism /English /Image:%image% /ScratchDir:"%report%\scratch" /LogPath:"%report%\before-dism.log" /Get-Drivers /Format:Table >"%report%\before.txt" 2>&1
 if errorlevel 1 goto failed
 set "baselineFound="
-for /f "usebackq tokens=1,2 delims=| " %%A in ("%report%\before.txt") do (
-    if /i "%%A"=="%~nx2" if /i "%%B"=="osvgpu-wddm.inf" set "baselineFound=1"
+rem Split at column separators first. The remainder check rejects multiword INF cells.
+for /f "usebackq tokens=1,2 delims=|" %%A in ("%report%\before.txt") do (
+    for /f "tokens=1,*" %%C in ("%%A") do for /f "tokens=1,*" %%E in ("%%B") do (
+        if "%%D"=="" if "%%F"=="" if /i "%%C"=="%~nx2" if /i "%%E"=="osvgpu-wddm.inf" set "baselineFound=1"
+    )
 )
 if not defined baselineFound goto failed
 dism /English /Image:%image% /ScratchDir:"%report%\scratch" /LogPath:"%report%\add-dism.log" /Add-Driver /Driver:"%inf%" >"%report%\add.txt" 2>&1
@@ -31,8 +34,10 @@ if not "%result%"=="0" goto failed
 dism /English /Image:%image% /ScratchDir:"%report%\scratch" /LogPath:"%report%\after-dism.log" /Get-Drivers /Format:Table >"%report%\after.txt" 2>&1
 if errorlevel 1 goto failed
 type "%report%\add.txt"
-for /f "usebackq tokens=1,2 delims=| " %%A in ("%report%\after.txt") do (
-    if /i "%%B"=="osvgpu-wddm.inf" echo %%A %%B
+for /f "usebackq tokens=1,2 delims=|" %%A in ("%report%\after.txt") do (
+    for /f "tokens=1,*" %%C in ("%%A") do for /f "tokens=1,*" %%E in ("%%B") do (
+        if "%%D"=="" if "%%F"=="" if /i "%%E"=="osvgpu-wddm.inf" echo %%C %%E
+    )
 )
 echo DISM staging finished. Verify both package entries before shutting down WinPE.
 exit /b 0
