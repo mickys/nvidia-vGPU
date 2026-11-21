@@ -312,3 +312,155 @@ static void test_staging_busy(const D3D10DDI_DEVICEFUNCS *funcs)
     assert(!resource.mapped && runtime.locked && resource.allocation == 101);
     puts("Staging busy DDI: queued, idle, in-flight, mapped, invalid and failure cases passed");
 }
+
+struct copy_only_runtime {
+    BYTE *backing[3];
+    BOOL locked[3];
+    unsigned allocations, releases;
+};
+
+static HRESULT APIENTRY allocate_copy_only(HANDLE handle, D3DDDICB_ALLOCATE *args)
+{
+    struct copy_only_runtime *runtime = handle;
+    const ULONG_PTR slot = (ULONG_PTR)args->hResource - 1u;
+    assert(slot < ARRAYSIZE(runtime->backing) && !runtime->backing[slot]);
+    assert(args->NumAllocations == 1 && args->pAllocationInfo2->pSystemMem);
+    const osvgpu_umd_resource_desc *desc = args->pAllocationInfo2->pPrivateDriverData;
+    assert(!desc->flags && desc->width == 9 && desc->height == 5 &&
+           desc->pitch == OSVGPU_UMD_ROW_ALIGNMENT && desc->allocation_bytes == 4096);
+    runtime->backing[slot] = (BYTE *)args->pAllocationInfo2->pSystemMem;
+    args->pAllocationInfo2->hAllocation = (D3DKMT_HANDLE)(slot + 1);
+    ++runtime->allocations;
+    return S_OK;
+}
+
+static HRESULT APIENTRY deallocate_copy_only(HANDLE handle, const D3DDDICB_DEALLOCATE *args)
+{
+    struct copy_only_runtime *runtime = handle;
+    const ULONG_PTR slot = (ULONG_PTR)args->hResource - 1u;
+    assert(slot < ARRAYSIZE(runtime->backing) && runtime->backing[slot] && !runtime->locked[slot]);
+    runtime->backing[slot] = NULL;
+    ++runtime->releases;
+    return S_OK;
+}
+
+static HRESULT APIENTRY lock_copy_only(HANDLE handle, D3DDDICB_LOCK *args)
+{
+    struct copy_only_runtime *runtime = handle;
+    const UINT slot = args->hAllocation - 1u;
+    assert(slot < ARRAYSIZE(runtime->backing) && runtime->backing[slot] && !runtime->locked[slot]);
+    runtime->locked[slot] = TRUE;
+    args->pData = runtime->backing[slot];
+    return S_OK;
+}
+
+static HRESULT APIENTRY unlock_copy_only(HANDLE handle, const D3DDDICB_UNLOCK *args)
+{
+    struct copy_only_runtime *runtime = handle;
+    for (UINT i = 0; i < args->NumAllocations; ++i) {
+        const UINT slot = args->phAllocations[i] - 1u;
+        assert(slot < ARRAYSIZE(runtime->backing) && runtime->locked[slot]);
+        runtime->locked[slot] = FALSE;
+    }
+    return S_OK;
+}
+
+static void test_copy_only_textures(void)
+{
+    static const D3DDDI_DEVICECALLBACKS callbacks = {
+        .pfnAllocateCb = allocate_copy_only, .pfnDeallocateCb = deallocate_copy_only,
+        .pfnLockCb = lock_copy_only, .pfnUnlockCb = unlock_copy_only,
+    };
+    const DXGI_FORMAT formats[] = {
+        DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_B8G8R8A8_UNORM_SRGB,
+        DXGI_FORMAT_B8G8R8A8_TYPELESS, DXGI_FORMAT_R8G8B8A8_UNORM,
+        DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, DXGI_FORMAT_R8G8B8A8_TYPELESS,
+    };
+    const D3D10DDI_MIPINFO mip = {9,5,1,9,5,1};
+    for (UINT f = 0; f < ARRAYSIZE(formats); ++f) {
+        struct copy_only_runtime runtime = {0};
+        osvgpu_umd_device device = {.magic = OSVGPU_UMD_DEVICE_HANDLE_MAGIC,
+            .callbacks = &callbacks, .runtime_device = {&runtime}};
+        const D3D10DDI_HDEVICE h = {&device};
+        osvgpu_umd_resource resources[3] = {0};
+        const D3D10DDI_HRESOURCE src = {&resources[0]}, dst = {&resources[1]}, staging = {&resources[2]};
+        UINT pixels[5][9];
+        for (UINT y = 0; y < 5; ++y)
+            for (UINT x = 0; x < 9; ++x)
+                pixels[y][x] = 0xab000000u | (y << 16) | (x << 8) | (x ^ y);
+        const D3D10_DDIARG_SUBRESOURCE_UP initial = {.pSysMem = pixels, .SysMemPitch = sizeof(pixels[0])};
+        D3D10DDIARG_CREATERESOURCE desc = {
+            .pMipInfoList = &mip, .ResourceDimension = D3D10DDIRESOURCE_TEXTURE2D,
+            .Usage = D3D10_DDI_USAGE_DEFAULT, .Format = formats[f],
+            .SampleDesc.Count = 1, .MipLevels = 1, .ArraySize = 1,
+        };
+        assert(osvgpu_calc_private_resource_size(h, &desc) == sizeof(resources[0]));
+        desc.MapFlags = D3D10_DDI_CPU_ACCESS_READ;
+        assert(osvgpu_calc_private_resource_size(h, &desc) == (SIZE_T)-1);
+        desc.MapFlags = 0;
+        desc.MiscFlags = D3D10_DDI_RESOURCE_MISC_SHARED;
+        assert(osvgpu_calc_private_resource_size(h, &desc) == (SIZE_T)-1);
+        desc.MiscFlags = 0;
+        desc.SampleDesc.Count = 2;
+        assert(osvgpu_calc_private_resource_size(h, &desc) == (SIZE_T)-1);
+        desc.SampleDesc.Count = 1;
+        const D3D10DDI_MIPINFO invalid = {0,5,1,0,5,1};
+        desc.pMipInfoList = &invalid;
+        assert(osvgpu_calc_private_resource_size(h, &desc) == (SIZE_T)-1);
+        desc.pMipInfoList = &mip;
+        desc.pInitialDataUP = &initial;
+        osvgpu_create_resource(h, &desc, src, (D3D10DDI_HRTRESOURCE){(HANDLE)1});
+        desc.pInitialDataUP = NULL;
+        osvgpu_create_resource(h, &desc, dst, (D3D10DDI_HRTRESOURCE){(HANDLE)2});
+        desc.Usage = D3D10_DDI_USAGE_STAGING;
+        desc.MapFlags = D3D10_DDI_CPU_ACCESS_READ;
+        osvgpu_create_resource(h, &desc, staging, (D3D10DDI_HRTRESOURCE){(HANDLE)3});
+        assert(runtime.allocations == 3 && resources[0].format == formats[f] &&
+               resources[1].format == formats[f] && !resources[1].bind_flags);
+        const DXGI_FORMAT view_format = f == 2 || f == 5 ?
+            osvgpu_rgba8_storage_format(formats[f]) : formats[f];
+        const D3D10DDIARG_CREATERENDERTARGETVIEW ra = {
+            .hDrvResource = dst, .Format = view_format,
+            .ResourceDimension = D3D10DDIRESOURCE_TEXTURE2D, .Tex2D.ArraySize = 1,
+        };
+        const D3D10DDIARG_CREATESHADERRESOURCEVIEW sa = {
+            .hDrvResource = dst, .Format = view_format, .ResourceDimension = D3D10DDIRESOURCE_TEXTURE2D,
+            .Tex2D = {.MipLevels = 1, .ArraySize = 1},
+        };
+        assert(osvgpu_calc_private_rtv_size(h, &ra) == (SIZE_T)-1);
+        assert(osvgpu_calc_srv(h, &sa) == (SIZE_T)-1);
+
+        const D3D10_DDI_BOX box = {1, 2, 0, 4, 4, 1};
+        for (UINT region = 0; region < 2; ++region) {
+            memset(runtime.backing[1], 0xa5, 4096);
+            if (region)
+                osvgpu_copy_region(h, dst, 0, 4, 1, 0, src, 0, &box);
+            else
+                osvgpu_copy_resource(h, dst, src);
+            assert(device.last_error == S_OK);
+            osvgpu_copy_resource(h, staging, dst);
+            assert(device.last_error == S_OK);
+            D3D10DDI_MAPPED_SUBRESOURCE map = {0};
+            osvgpu_resource_map(h, staging, 0, D3D10_DDI_MAP_READ, 0, &map);
+            assert(device.last_error == S_OK && map.pData == runtime.backing[2]);
+            for (UINT y = 0; y < 5; ++y) {
+                for (UINT x = 0; x < 9; ++x) {
+                    const UINT expected = !region ? pixels[y][x] :
+                        y >= 1 && y < 3 && x >= 4 && x < 7 ? pixels[y + 1][x - 3] : 0xa5a5a5a5u;
+                    UINT actual;
+                    memcpy(&actual, (BYTE *)map.pData + y * map.RowPitch + x * 4, 4);
+                    assert(actual == expected);
+                }
+                for (UINT off = 36; off < resources[1].desc.pitch; ++off)
+                    assert(runtime.backing[1][y * resources[1].desc.pitch + off] == 0xa5);
+            }
+            osvgpu_resource_unmap(h, staging, 0);
+            assert(device.last_error == S_OK);
+        }
+        osvgpu_destroy_resource(h, dst);
+        osvgpu_destroy_resource(h, staging);
+        osvgpu_destroy_resource(h, src);
+        assert(runtime.releases == 3 && !runtime.backing[0] && !runtime.backing[1] && !runtime.backing[2]);
+    }
+    puts("Copy-only RGBA8/BGRA8 variants: create, whole/region copy, staging and lifetime pass");
+}

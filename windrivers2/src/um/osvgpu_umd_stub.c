@@ -2386,8 +2386,14 @@ static SIZE_T APIENTRY osvgpu_calc_private_resource_size(
         (args->BindFlags != D3D10_DDI_BIND_SHADER_RESOURCE || args->MapFlags != 0 ||
          args->pInitialDataUP == NULL || args->pInitialDataUP[0].pSysMem == NULL))
         return (SIZE_T)-1;
+    /* A plain RGBA8-family Texture2D can be a copy operand without views. */
+    const BOOL copy_only = !args->BindFlags &&
+        args->ResourceDimension == D3D10DDIRESOURCE_TEXTURE2D &&
+        OSVGPU_ESCAPE_FORMAT_IS_RGBA8(storage_format) &&
+        !args->MapFlags && !args->MiscFlags && !args->pPrimaryDesc &&
+        args->pMipInfoList[0].TexelDepth == 1;
     if (args->Usage == D3D10_DDI_USAGE_DEFAULT &&
-        ((!args->BindFlags && !osvgpu_color_is_offscreen_float(args->Format)) ||
+        ((!args->BindFlags && !copy_only && !osvgpu_color_is_offscreen_float(args->Format)) ||
          (args->BindFlags &&
           !(args->BindFlags & (D3D10_DDI_BIND_RENDER_TARGET | D3D10_DDI_BIND_SHADER_RESOURCE))) ||
          (args->BindFlags & ~(D3D10_DDI_BIND_RENDER_TARGET | D3D10_DDI_BIND_SHADER_RESOURCE |

@@ -2691,6 +2691,7 @@ int main(int argc, char **argv)
     test_shared_view_layout();
     test_present_correlation();
     test_resource_copies();
+    test_copy_only_textures();
     test_mip_resource_creation();
     test_rg32_blur_prerequisite();
     test_rg32_cascade_storage();
@@ -2882,7 +2883,7 @@ int main(int argc, char **argv)
     texture_args.BindFlags|=D3D10_DDI_BIND_DEPTH_STENCIL;
     assert(osvgpu_calc_private_resource_size(h,&texture_args)==(SIZE_T)-1);
     texture_args.BindFlags=0;
-    assert(osvgpu_calc_private_resource_size(h,&texture_args)==(SIZE_T)-1);
+    assert(osvgpu_calc_private_resource_size(h,&texture_args)==sizeof(osvgpu_umd_resource));
     texture_args.Format=DXGI_FORMAT_R10G10B10A2_UNORM;
     texture_args.BindFlags=D3D10_DDI_BIND_SHADER_RESOURCE | D3D10_DDI_BIND_RENDER_TARGET;
     assert(osvgpu_calc_private_resource_size(h,&texture_args)==sizeof(osvgpu_umd_resource));
