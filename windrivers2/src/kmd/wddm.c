@@ -132,7 +132,6 @@ typedef struct osvgpu_wddm_adapter {
     ULONG memory_stage;
     ULONG ce_stage;
     ULONG ce_work_token;
-    ULONG ce_copy_count;
     BOOLEAN copy_complete;
     ULONG graphics_stage;
     BOOLEAN twod_ready;
@@ -2462,8 +2461,8 @@ static NTSTATUS osvgpu_wddm_run_copy(osvgpu_wddm_adapter *adapter,
     ULONG actual[4] = {0};
     ULONG semaphore;
     ULONG attempt;
-    ULONG ring_slots = (PAGE_SIZE / 8u) - 2u;
-    ULONG ring_index;
+    ULONG gp_get, gp_put;
+    uint32_t next_put;
 
     if (expected == NULL || actual_output == NULL || bytes == 0 ||
         bytes > PAGE_SIZE || (bytes & 3u) != 0)
@@ -2475,9 +2474,15 @@ static NTSTATUS osvgpu_wddm_run_copy(osvgpu_wddm_adapter *adapter,
         return STATUS_DEVICE_NOT_READY;
     if (adapter->rpc_poisoned)
         return STATUS_DEVICE_PROTOCOL_ERROR;
-    /* Calls are serialized and each one waits for its semaphore, so the
-     * completed GPFIFO slots can be safely reused after the producer wraps. */
-    ring_index = adapter->ce_copy_count % ring_slots;
+    /* The fixed pushbuffer and semaphore are shared by all synchronous
+     * copies. Reserve one entry only when the previous submission is drained. */
+    gp_get = *(volatile ULONG *)((PUCHAR)adapter->ce_userd_page +
+                                  OSVGPU_USERD_GPGET_OFF);
+    gp_put = *(volatile ULONG *)((PUCHAR)adapter->ce_userd_page +
+                                  OSVGPU_USERD_GPPUT_OFF);
+    if (gp_get != gp_put || osvgpu_gpfifo_ring_reserve(gp_put, gp_get,
+            OSVGPU_CHANNEL_ENTRIES, 1, &next_put) != OSVGPU_OK)
+        return STATUS_DEVICE_BUSY;
 
     RtlZeroMemory(adapter->destination_page, PAGE_SIZE);
     RtlCopyMemory(adapter->system_memory_page, expected, bytes);
@@ -2487,19 +2492,20 @@ static NTSTATUS osvgpu_wddm_run_copy(osvgpu_wddm_adapter *adapter,
                                   OSVGPU_CE_DMA_SEMA_C) != OSVGPU_OK)
         return STATUS_DATA_ERROR;
 
-    /* Slot zero is reserved by the channel setup; the first method starts at
-     * byte 0x40, matching the GPFIFO entry in slot one. */
+    /* The copy packet binds the CE object itself. The first entry can
+     * therefore use the initial producer slot, like every later copy. */
     RtlCopyMemory((PUCHAR)adapter->ce_push_page + OSVGPU_CE_DMA_OFF,
                   dma, sizeof(dma));
-    RtlCopyMemory((PUCHAR)adapter->ce_gpfifo_page + 8u +
-                      ring_index * 8u,
+    RtlCopyMemory((PUCHAR)adapter->ce_gpfifo_page +
+                      (SIZE_T)gp_put * sizeof(gp),
                   gp, sizeof(gp));
     /* Clear the old completion before reusing its semaphore address so a
      * matching prior value cannot make this submission look complete. */
     *(volatile ULONG *)((PUCHAR)adapter->ce_push_page +
                         OSVGPU_CE_DMA_SEMA_CPU) = 0;
+    KeMemoryBarrier();
     *(volatile ULONG *)((PUCHAR)adapter->ce_userd_page + OSVGPU_USERD_GPPUT_OFF) =
-        OSVGPU_CE_DMA_GPPUT + ring_index;
+        next_put;
     KeMemoryBarrier();
 
     WRITE_REGISTER_ULONG((PULONG)((PUCHAR)adapter->bar0 +
@@ -2513,11 +2519,15 @@ static NTSTATUS osvgpu_wddm_run_copy(osvgpu_wddm_adapter *adapter,
                       min(bytes, sizeof(actual)));
         semaphore = *(volatile ULONG *)((PUCHAR)adapter->ce_push_page +
                                         OSVGPU_CE_DMA_SEMA_CPU);
-        if (RtlCompareMemory(adapter->destination_page, expected, bytes) ==
-                bytes && semaphore == OSVGPU_CE_DMA_SEMA_C) {
+        /* Prefer to return with the ring ready for another copy. If GET
+         * lags until the last poll, the data and semaphore still prove this
+         * copy completed. The admission check protects reuse until GET catches up. */
+        if (semaphore == OSVGPU_CE_DMA_SEMA_C &&
+            (attempt == 199 || *(volatile ULONG *)((PUCHAR)adapter->ce_userd_page +
+                OSVGPU_USERD_GPGET_OFF) == next_put) &&
+            RtlCompareMemory(adapter->destination_page, expected, bytes) == bytes) {
             RtlCopyMemory(actual_output, adapter->destination_page, bytes);
             adapter->copy_complete = TRUE;
-            ++adapter->ce_copy_count;
             osvgpu_wddm_record_copy_trace(expected, actual, semaphore,
                                           STATUS_SUCCESS);
             return STATUS_SUCCESS;
