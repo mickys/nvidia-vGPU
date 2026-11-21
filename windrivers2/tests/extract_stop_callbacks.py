@@ -41,6 +41,8 @@ for signature in (
     "static void osvgpu_wddm_unmap_bar(",
     "static VOID osvgpu_wddm_wait_graphics_snapshot_workers(",
     "static VOID osvgpu_wddm_stop_vsync(",
+    "static void osvgpu_wddm_open_source_identity(",
+    "static void osvgpu_wddm_open_graphics_admission(",
     "static VOID osvgpu_wddm_stop_graphics_completion(",
     "static void osvgpu_wddm_record_teardown_status(",
     "static NTSTATUS NTAPI osvgpu_wddm_stop_device(",

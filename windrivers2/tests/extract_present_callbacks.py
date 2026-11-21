@@ -19,7 +19,7 @@ for name in (
 print(re.search(r"^enum osvgpu_wddm_allocation_operation \{.*?^\};", source, re.M | re.S)[0])
 for name in ("device", "context", "resource", "allocation", "dma_private",
              "present_operand", "present_event", "allocation_event", "present_rejection",
-             "source_address_event"):
+             "source_address_event", "source_identity_event"):
     print(re.search(
         rf"^typedef struct osvgpu_wddm_{name} \{{.*?^\}} osvgpu_wddm_{name};",
         source, re.M | re.S,
@@ -29,6 +29,8 @@ print(re.search(r"^static const GUID osvgpu_wddm_present_event_guid\s*=\s*[^;]+;
 print(re.search(r"^static const GUID osvgpu_wddm_allocation_event_guid\s*=\s*[^;]+;", source, re.M)[0])
 print(re.search(r"^static const GUID osvgpu_wddm_present_rejection_guid\s*=\s*[^;]+;", source, re.M)[0])
 print(re.search(r"^static const GUID osvgpu_wddm_source_address_event_guid\s*=\s*[^;]+;", source, re.M)[0])
+print(re.search(r"^static const GUID osvgpu_wddm_source_identity_event_guid\s*=\s*[^;]+;", source, re.M)[0])
+print(re.search(r"^static const DEVPROPKEY osvgpu_instance_key = .*?^};", source, re.M | re.S)[0])
 print(re.search(r"^enum osvgpu_wddm_present_rejection_reason \{.*?^\};", source, re.M | re.S)[0])
 route_layout_start = source.index("/* Versioned Present route rejection event.")
 route_layout_end = source.index("/* Present generates GPU 2D DMA.", route_layout_start)
@@ -43,7 +45,7 @@ for name in (
     "destroy_allocation", "open_allocation",
     "close_allocation", "copy_surface", "control_etw_logging", "present_rect_valid",
     "present_describe", "present_kind", "present",
-    "bc1_draw_allocation", "bc3_srgb_draw_allowed", "patch_dma_buffer", "set_vidpn_source_address", "system_display_write", "report_vsync",
+    "bc1_draw_allocation", "bc3_srgb_draw_allowed", "patch_dma_buffer", "cache_source_identity", "open_source_identity", "set_vidpn_source_address", "system_display_write", "report_vsync",
 ):
     print(re.search(
         rf"^static [^\n]*\bosvgpu_wddm_{name}\([^;{{]*\{{.*?^\}}",

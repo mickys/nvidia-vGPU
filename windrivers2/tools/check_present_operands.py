@@ -99,10 +99,27 @@ def decode_source_address_v1(payload):
     return result
 
 
+def decode_source_identity_v1(payload, tick):
+    begin, start_id, sequence, adapter_id, source_id, chars, raw = struct.unpack(
+        "<qQ4I400s", bytes.fromhex(payload))
+    if not (0 < begin <= tick and start_id and adapter_id and 5 <= chars < 200
+            and not any(raw[chars * 2:])):
+        raise ValueError("invalid source identity record")
+    instance = raw[:chars * 2].decode("utf-16-le")
+    if (not instance.startswith("PCI" + chr(92)) or
+            any(not 0x21 <= ord(char) <= 0x7e for char in instance)):
+        raise ValueError("invalid PCI instance")
+    return dict(kind="SOURCE_IDENTITY", event_qpc=tick, begin_qpc=begin, start_id=start_id,
+                sequence=sequence, adapter_id=adapter_id, source_id=source_id, instance=instance)
+
+
 def read_events(lines):
     events = []
     for number, line in enumerate(lines, 1):
-        if line.startswith("SOURCE-ADDRESS-V1 "):
+        if line.startswith("SOURCE-IDENTITY-V1 "):
+            _, tick, payload = line.split(maxsplit=2)
+            events.append(dict(line=number, **decode_source_identity_v1(payload, int(tick))))
+        elif line.startswith("SOURCE-ADDRESS-V1 "):
             _, tick, payload = line.split(maxsplit=2)
             event = decode_source_address_v1(payload)
             if not 0 < event["qpc"][0] <= event["qpc"][1] <= int(tick):
@@ -125,6 +142,34 @@ def read_events(lines):
     return events
 
 
+def source_identity_pairs(events):
+    """Pair only exact callback occurrences within a single verified export."""
+    requests, identities, instances = {}, {}, {}
+    for event in events:
+        if event["kind"] not in {"SOURCE_ADDRESS", "SOURCE_IDENTITY"}:
+            continue
+        identity = event["kind"] == "SOURCE_IDENTITY"
+        begin = event["begin_qpc"] if identity else event["qpc"][0]
+        key = (event["adapter_id"], event["source_id"], event["sequence"], begin)
+        (identities if identity else requests).setdefault(key, []).append(event)
+        if identity:
+            instances.setdefault((event["adapter_id"], event["start_id"]), set()).add(
+                event["instance"].casefold())
+    pairs = []
+    for key, hits in identities.items():
+        candidates = requests.get(key, ())
+        if len(hits) != 1 or len(candidates) != 1:
+            continue
+        identity, request = hits[0], candidates[0]
+        generation = (identity["adapter_id"], identity["start_id"])
+        if (request["presence"] & 1 and request["line"] < identity["line"]
+                and request["event_qpc"] <= identity["event_qpc"]
+                and len(instances[generation]) == 1):
+            pairs.append(dict(request_line=request["line"], identity_line=identity["line"],
+                              instance=identity["instance"], start_id=identity["start_id"]))
+    return pairs
+
+
 def match(markers, events):
     results = []
     for phase, pid, tid, begin, end, valid in markers:
@@ -135,6 +180,8 @@ def match(markers, events):
             raise ValueError(f"overlapping Present markers on PID/TID {pid}/{tid}")
 
         def inside(event, span):
+            if event["kind"] == "SOURCE_IDENTITY":
+                return False
             return ((event["pid"], event["tid"]) == (pid, tid)
                     and span[0] <= event["qpc"][0] <= event["qpc"][1] <= span[1])
 
@@ -214,7 +261,8 @@ def main():
             requests = match(markers, events)
             windowed = {event["line"] for request in requests for event in request["records"]}
             report = dict(status="candidates only; allocation lifetime and request identity require evidence",
-                          requests=requests, outside_request_windows=[
+                          requests=requests, source_identity_pairs=source_identity_pairs(events),
+                          outside_request_windows=[
                               event for event in events if event["line"] not in windowed])
     except (OSError, ValueError, AttributeError, struct.error) as error:
         parser.exit(2, f"{error}\n")

@@ -58,6 +58,7 @@ static unsigned lock_depth;
 static volatile LONG osvgpu_wddm_scanline_call_count;
 static volatile LONG osvgpu_wddm_control_interrupt_call_count;
 static volatile LONG osvgpu_wddm_source_address_count;
+static DECLSPEC_ALIGN(8) volatile LONG64 osvgpu_wddm_identity_start_sequence;
 static volatile LONG osvgpu_wddm_display_commit_count;
 
 static NTSTATUS osvgpu_wddm_mode_result(ULONG tag, NTSTATUS status)
@@ -747,6 +748,7 @@ static void check_stop(BOOLEAN post, BOOLEAN remove_without_stop)
     adapter.dxgk.DxgkCbNotifyInterrupt = notify_interrupt;
     adapter.dxgk.DxgkCbQueueDpc = queue_dpc;
     adapter.graphics_completion_timer = (PEX_TIMER)&completion;
+    adapter.source_identity_start = 3;
     adapter.graphics_submit_active = 1;
     adapter.preempt_pending = TRUE;
     /* Model a published, unretired head without a doorbell or timeout. */
@@ -812,6 +814,7 @@ static void check_stop(BOOLEAN post, BOOLEAN remove_without_stop)
     CHECK(flushes == (remove_without_stop ? 1u : 3u));
     CHECK(pages == (post ? 0u : 1u) && items == 2 && contexts == 1);
     CHECK(adapter.graphics_restart_blocked && !adapter.graphics_submit_active);
+    CHECK(!adapter.source_identity_start);
     CHECK(!adapter.graphics_queue_count && !adapter.graphics_queue_head);
     CHECK(adapter.graphics_pending_fence_id == 7 && adapter.graphics_completed_fence_id == 6 &&
           adapter.graphics_last_published_packet == 70 && adapter.graphics_last_completed_packet == 60);
@@ -904,8 +907,38 @@ static void check_primary_interleave(void)
     puts("MPO3 disable before and after legacy atomic publication: coherent binding and vblank offset");
 }
 
+static void check_admission_identity(void)
+{
+    static osvgpu_wddm_adapter isolated;
+    isolated.source_identity_chars = 8;
+    isolated.physical_device = (PDEVICE_OBJECT)&isolated;
+    isolated.graphics_publication.attempt = 7;
+    isolated.graphics_stop_publication_valid = TRUE;
+    isolated.graphics_stop_publication.attempt = 5;
+    osvgpu_wddm_open_graphics_admission(&isolated, isolated.physical_device);
+    const LONG64 start = isolated.source_identity_start;
+    CHECK(start && isolated.graphics_accepting_submissions &&
+          !isolated.graphics_publication.attempt && !isolated.graphics_stop_publication_valid);
+    isolated.graphics_publication.attempt = 8;
+    osvgpu_wddm_stop_graphics_completion(&isolated);
+    CHECK(!isolated.source_identity_start && !isolated.graphics_accepting_submissions &&
+          isolated.graphics_stop_publication_valid && isolated.graphics_stop_publication.attempt == 8);
+    isolated.graphics_publication.attempt = 9;
+    osvgpu_wddm_stop_graphics_completion(&isolated);
+    CHECK(isolated.graphics_stop_publication.attempt == 8);
+    osvgpu_wddm_open_graphics_admission(&isolated, isolated.physical_device);
+    CHECK(isolated.source_identity_start && isolated.source_identity_start != start &&
+          isolated.graphics_accepting_submissions && !isolated.graphics_publication.attempt &&
+          !isolated.graphics_stop_publication_valid);
+    osvgpu_wddm_stop_graphics_completion(&isolated);
+    osvgpu_wddm_open_graphics_admission(&isolated, NULL);
+    CHECK(!isolated.source_identity_start && isolated.graphics_accepting_submissions);
+    puts("WDDM admission identity and publication reset/freeze passed");
+}
+
 void mainCRTStartup(void)
 {
+    check_admission_identity();
     check_primary_interleave();
     check_system_display_enable();
     check_vidpn_timing();

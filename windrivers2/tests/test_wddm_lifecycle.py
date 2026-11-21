@@ -55,7 +55,11 @@ typedef struct {
     } PartialResourceList;
 } CM_FULL_RESOURCE_DESCRIPTOR, *PCM_FULL_RESOURCE_DESCRIPTOR;
 typedef struct { ULONG Count; CM_FULL_RESOURCE_DESCRIPTOR List[1]; } CM_RESOURCE_LIST, *PCM_RESOURCE_LIST;
-typedef struct { PCM_RESOURCE_LIST TranslatedResourceList; } DXGK_DEVICE_INFO;
+typedef void *PDEVICE_OBJECT;
+typedef struct {
+    PCM_RESOURCE_LIST TranslatedResourceList;
+    PDEVICE_OBJECT PhysicalDeviceObject;
+} DXGK_DEVICE_INFO;
 typedef struct {
     ULONG VendorID, DeviceID;
     union { struct { ULONG BaseAddresses[2]; } type0; } u;
@@ -102,6 +106,9 @@ typedef struct {
     int graphics_submit_lock, graphics_accepting_submissions;
     osvgpu_wddm_publication graphics_publication, graphics_stop_publication;
     BOOLEAN graphics_stop_publication_valid;
+    int64_t source_identity_start;
+    ULONG source_identity_chars;
+    PDEVICE_OBJECT physical_device;
     PEX_TIMER graphics_completion_timer;
     int graphics_submit_active, graphics_restart_blocked, preempt_pending;
     int graphics_completion_state;
@@ -121,6 +128,7 @@ static ULONG *host_message, *host_send, *host_recv;
 enum bootstrap_reply { NO_REPLY, WRONG_SEQUENCE, NO_RING_ACK, MATCHING_REPLY };
 static enum bootstrap_reply reply;
 static int osvgpu_wddm_start_attempt_id;
+static int64_t osvgpu_wddm_identity_start_sequence;
 static ULONG startup_bar[OSVGPU_BAR0_BYTES / sizeof(ULONG)];
 static ULONG *startup_pages[3];
 static unsigned allocated, first_pfn, setup_stages;
@@ -251,6 +259,9 @@ static void KeReleaseSpinLock(int *lock, KIRQL irql)
     assert(locked && irql == 0);
     locked = 0;
 }
+#define InterlockedExchange64(field, value) (*(field) = (value))
+#define InterlockedIncrement64(field) (++*(field))
+
 static void InterlockedExchange(int *value, int replacement)
 {
     assert(locked);
@@ -323,6 +334,7 @@ static NTSTATUS device_info(PVOID device, DXGK_DEVICE_INFO *info)
     };
     assert(device);
     info->TranslatedResourceList = &resources;
+    info->PhysicalDeviceObject = device;
     return STATUS_SUCCESS;
 }
 static NTSTATUS read_pci(PVOID device, ULONG space, PVOID data, ULONG offset,
@@ -345,6 +357,10 @@ static void check_bootstrap(enum bootstrap_reply scenario, NTSTATUS expected)
     osvgpu_wddm_adapter adapter = {
         .graphics_snapshot_work_item = send, .graphics_timeout_work_item = recv,
     };
+    adapter.physical_device = &adapter;
+    adapter.source_identity_chars = 8;
+    adapter.source_identity_start = 99;
+    adapter.graphics_publication.attempt = 77;
     DXGK_START_INFO start_info = {0};
     DXGKRNL_INTERFACE interface = {&adapter, device_info, read_pci};
     ULONG sources = 0, children = 0;
@@ -364,11 +380,13 @@ static void check_bootstrap(enum bootstrap_reply scenario, NTSTATUS expected)
     assert(osvgpu_wddm_start_device(&adapter, &start_info,
                                      &interface, &sources, &children) == expected);
     assert(adapter.graphics_accepting_submissions == (expected == STATUS_SUCCESS));
+    assert((adapter.source_identity_start != 0) == (expected == STATUS_SUCCESS));
+    assert(adapter.graphics_publication.attempt == (expected == STATUS_SUCCESS ? 0 : 77));
     assert(allocated == 3);
     assert(adapter.rings_published && adapter.message_published);
     assert(osvgpu_wddm_stop_device(&adapter) == STATUS_SUCCESS);
     assert(!adapter.bar0 && !adapter.dxgk.DeviceHandle && unmapped == unmaps_before + 1);
-    assert(!adapter.graphics_accepting_submissions);
+    assert(!adapter.graphics_accepting_submissions && !adapter.source_identity_start);
     assert(freed == frees_before && adapter.message_page == message);
     if (expected == STATUS_SUCCESS) {
         assert(adapter.guest_info_complete && !adapter.rpc_poisoned);
@@ -637,6 +655,8 @@ int main(void)
             function("static NTSTATUS APIENTRY osvgpu_wddm_set_power_state("),
             function("static NTSTATUS NTAPI osvgpu_wddm_stop_device("),
             function("static NTSTATUS NTAPI osvgpu_wddm_remove_device("),
+            function("static void osvgpu_wddm_open_source_identity("),
+            function("static void osvgpu_wddm_open_graphics_admission("),
             start,
             cases,
         )))

@@ -71,6 +71,7 @@ typedef struct {
     int graphics_restart_blocked, graphics_accepting_submissions;
     osvgpu_wddm_publication graphics_publication, graphics_stop_publication;
     BOOLEAN graphics_stop_publication_valid;
+    int64_t source_identity_start;
     PVOID graphics_push_page, graphics_userd_page;
     pthread_mutex_t graphics_submit_lock;
     UINT graphics_queue_head, graphics_queue_count;

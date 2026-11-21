@@ -1,5 +1,5 @@
 /* WDDM 2.9 miniport and the first bounded RPC exchange. */
-#include <ntddk.h>
+#include <ntifs.h>
 #include <dispmprt.h>
 #include "osvgpu/escape.h"
 #include "osvgpu/umd_protocol.h"
@@ -44,6 +44,7 @@ static volatile LONG osvgpu_wddm_query_interface_sequence;
 static volatile LONG osvgpu_wddm_display_commit_count;
 static volatile LONG osvgpu_wddm_source_address_count;
 static volatile LONG osvgpu_wddm_adapter_trace_sequence;
+static DECLSPEC_ALIGN(8) volatile LONG64 osvgpu_wddm_identity_start_sequence;
 static volatile LONG osvgpu_wddm_source_visibility_count;
 static volatile LONG osvgpu_wddm_update_active_path_count;
 static volatile LONG osvgpu_wddm_recommend_functional_vidpn_count;
@@ -134,6 +135,9 @@ typedef struct {
 typedef struct osvgpu_wddm_adapter {
     PDEVICE_OBJECT physical_device;
     ULONG source_address_trace_id;
+    ULONG source_identity_chars; /* Immutable after AddDevice. */
+    WCHAR source_identity_instance[200]; /* MAX_DEVICE_ID_LEN, including NUL. */
+    DECLSPEC_ALIGN(8) volatile LONG64 source_identity_start;
     DXGKRNL_INTERFACE dxgk;
     PVOID bar0;
     ULONG bar0_length;
@@ -2763,6 +2767,42 @@ static VOID osvgpu_wddm_record_vsync(osvgpu_wddm_adapter *adapter)
     osvgpu_wddm_record_qword(L"VsyncCallbackRanTrace", adapter->vsync_callback_ran);
 }
 
+/* DEVPKEY_Device_InstanceId from devpkey.h. No registry-path parsing. */
+static const DEVPROPKEY osvgpu_instance_key = {
+    {0x78c34fc8, 0x104a, 0x4aca, {0x9e, 0xa4, 0x52, 0x4d, 0x52, 0x99, 0x6e, 0x57}}, 256
+};
+
+static void osvgpu_wddm_cache_source_identity(osvgpu_wddm_adapter *adapter)
+{
+    ULONG bytes = 0;
+    DEVPROPTYPE type = 0;
+    WCHAR *id = adapter->source_identity_instance;
+    if (KeGetCurrentIrql() != PASSIVE_LEVEL || !PsIsSystemThread(PsGetCurrentThread()))
+        return;
+    const NTSTATUS status = IoGetDevicePropertyData(adapter->physical_device,
+        &osvgpu_instance_key, LOCALE_NEUTRAL, 0, sizeof(adapter->source_identity_instance),
+        id, &bytes, &type);
+    if (!NT_SUCCESS(status) || type != DEVPROP_TYPE_STRING ||
+        bytes < 6 * sizeof(*id) || bytes > sizeof(adapter->source_identity_instance) ||
+        bytes % sizeof(*id))
+        return;
+    const ULONG chars = bytes / sizeof(*id) - 1;
+    if (id[0] != L'P' || id[1] != L'C' || id[2] != L'I' || id[3] != L'\\' || id[chars])
+        return;
+    for (ULONG i = 0; i < chars; ++i)
+        if (id[i] < 0x21 || id[i] > 0x7e)
+            return;
+    adapter->source_identity_chars = chars;
+}
+
+static void osvgpu_wddm_open_source_identity(osvgpu_wddm_adapter *adapter,
+                                             PDEVICE_OBJECT pdo)
+{
+    if (pdo == adapter->physical_device && adapter->source_identity_chars != 0)
+        InterlockedExchange64(&adapter->source_identity_start,
+            InterlockedIncrement64(&osvgpu_wddm_identity_start_sequence));
+}
+
 static NTSTATUS NTAPI osvgpu_wddm_add_device(
     PDEVICE_OBJECT physical_device,
     PVOID *miniport_context)
@@ -2809,9 +2849,22 @@ static NTSTATUS NTAPI osvgpu_wddm_add_device(
     }
     adapter->source_address_trace_id =
         (ULONG)InterlockedIncrement(&osvgpu_wddm_adapter_trace_sequence);
+    osvgpu_wddm_cache_source_identity(adapter);
     *miniport_context = adapter;
     osvgpu_wddm_record_qword(L"AddDeviceStatusTrace", STATUS_SUCCESS);
     return STATUS_SUCCESS;
+}
+
+static void osvgpu_wddm_open_graphics_admission(osvgpu_wddm_adapter *adapter,
+                                                PDEVICE_OBJECT pdo)
+{
+    KIRQL irql;
+    KeAcquireSpinLock(&adapter->graphics_submit_lock, &irql);
+    RtlZeroMemory(&adapter->graphics_publication, sizeof(adapter->graphics_publication));
+    adapter->graphics_stop_publication_valid = FALSE;
+    osvgpu_wddm_open_source_identity(adapter, pdo);
+    adapter->graphics_accepting_submissions = TRUE;
+    KeReleaseSpinLock(&adapter->graphics_submit_lock, irql);
 }
 
 static NTSTATUS NTAPI osvgpu_wddm_start_device(
@@ -2844,6 +2897,7 @@ static NTSTATUS NTAPI osvgpu_wddm_start_device(
         osvgpu_wddm_record_start_trace(1, STATUS_INVALID_PARAMETER);
         return STATUS_INVALID_PARAMETER;
     }
+    InterlockedExchange64(&adapter->source_identity_start, 0);
     if (start_info == NULL || dxgk_interface == NULL ||
         dxgk_interface->DxgkCbGetDeviceInformation == NULL) {
         osvgpu_wddm_record_start_phase(1, STATUS_INVALID_PARAMETER);
@@ -3029,12 +3083,7 @@ static NTSTATUS NTAPI osvgpu_wddm_start_device(
     osvgpu_wddm_record_qword(L"StartDeviceChildCountTrace",
                              *number_of_children);
     osvgpu_wddm_record_start_trace(0, STATUS_SUCCESS);
-    KIRQL irql;
-    KeAcquireSpinLock(&adapter->graphics_submit_lock, &irql);
-    RtlZeroMemory(&adapter->graphics_publication, sizeof(adapter->graphics_publication));
-    adapter->graphics_stop_publication_valid = FALSE;
-    adapter->graphics_accepting_submissions = TRUE;
-    KeReleaseSpinLock(&adapter->graphics_submit_lock, irql);
+    osvgpu_wddm_open_graphics_admission(adapter, device_info.PhysicalDeviceObject);
     return STATUS_SUCCESS;
 }
 
@@ -3044,6 +3093,7 @@ static VOID osvgpu_wddm_stop_graphics_completion(osvgpu_wddm_adapter *adapter)
 {
     KIRQL old_irql;
     KeAcquireSpinLock(&adapter->graphics_submit_lock, &old_irql);
+    InterlockedExchange64(&adapter->source_identity_start, 0);
     adapter->graphics_accepting_submissions = FALSE;
     if (!adapter->graphics_stop_publication_valid) {
         adapter->graphics_stop_publication = adapter->graphics_publication;
@@ -3086,6 +3136,8 @@ static NTSTATUS NTAPI osvgpu_wddm_stop_device(PVOID miniport_context)
             L"StopDeviceTime100nsTrace", STATUS_INVALID_PARAMETER);
         return STATUS_INVALID_PARAMETER;
     }
+    /* Stop source-identity observations before waiting on the VSync path. */
+    InterlockedExchange64(&adapter->source_identity_start, 0);
     osvgpu_wddm_stop_vsync(adapter);
     osvgpu_wddm_stop_graphics_completion(adapter);
     KeFlushQueuedDpcs();
@@ -3107,6 +3159,8 @@ static NTSTATUS NTAPI osvgpu_wddm_remove_device(PVOID miniport_context)
             L"RemoveDeviceTime100nsTrace", STATUS_INVALID_PARAMETER);
         return STATUS_INVALID_PARAMETER;
     }
+    /* Stop source-identity observations before waiting on the VSync path. */
+    InterlockedExchange64(&adapter->source_identity_start, 0);
     osvgpu_wddm_stop_vsync(adapter);
     osvgpu_wddm_stop_graphics_completion(adapter);
     KeFlushQueuedDpcs();
@@ -4407,6 +4461,20 @@ C_ASSERT(sizeof(osvgpu_wddm_source_address_event) == 72);
 static const GUID osvgpu_wddm_source_address_event_guid =
     {0x5372758d, 0x56ef, 0x4097, {0x96, 0x52, 0xe8, 0xc0, 0xef, 0x60, 0x8a, 0x1d}};
 
+/* Companion to the unchanged v1 request. Scopes the PDO association
+ * to one successful Start and one observed callback, not a frame. */
+typedef struct osvgpu_wddm_source_identity_event {
+    LONGLONG begin_qpc;
+    ULONGLONG start_id;
+    ULONG sequence, adapter_id, source_id, instance_chars;
+    WCHAR instance[200];
+} osvgpu_wddm_source_identity_event;
+
+C_ASSERT(sizeof(osvgpu_wddm_source_identity_event) == 432);
+
+static const GUID osvgpu_wddm_source_identity_event_guid =
+    {0xc5279118, 0x4dfa, 0x42f1, {0x9e, 0x47, 0xfa, 0x6e, 0x12, 0x4b, 0xeb, 0xd0}};
+
 static NTSTATUS APIENTRY osvgpu_wddm_set_vidpn_source_address(
     IN_CONST_HANDLE adapter_handle,
     IN_CONST_PDXGKARG_SETVIDPNSOURCEADDRESS args)
@@ -4418,6 +4486,7 @@ static NTSTATUS APIENTRY osvgpu_wddm_set_vidpn_source_address(
         args != NULL ? (osvgpu_wddm_allocation *)args->hAllocation : NULL;
 
     DXGKCB_LOG_ETW_EVENT log = NULL;
+    LONG64 identity_start = 0;
     osvgpu_wddm_source_address_event event;
     /* Legacy source-address calls are PASSIVE_LEVEL. Keep new telemetry
      * disabled at elevated IRQL, including any future MMIO flip route. */
@@ -4425,6 +4494,7 @@ static NTSTATUS APIENTRY osvgpu_wddm_set_vidpn_source_address(
         KeGetCurrentIrql() == PASSIVE_LEVEL)
         log = adapter->dxgk.DxgkCbLogEtwEvent;
     if (log != NULL) {
+        identity_start = InterlockedCompareExchange64(&adapter->source_identity_start, 0, 0);
         event = (osvgpu_wddm_source_address_event){
             .begin_qpc = KeQueryPerformanceCounter(NULL).QuadPart,
             .sequence = (ULONG)sequence,
@@ -4491,6 +4561,17 @@ done:
         event.status = (ULONG)status;
         event.end_qpc = KeQueryPerformanceCounter(NULL).QuadPart;
         log(&osvgpu_wddm_source_address_event_guid, 1, sizeof(event), &event);
+        if (args != NULL && identity_start != 0 &&
+            identity_start == InterlockedCompareExchange64(&adapter->source_identity_start, 0, 0)) {
+            osvgpu_wddm_source_identity_event identity = {
+                .begin_qpc = event.begin_qpc, .start_id = (ULONGLONG)identity_start,
+                .sequence = event.sequence, .adapter_id = event.adapter_id,
+                .source_id = event.source_id, .instance_chars = adapter->source_identity_chars,
+            };
+            RtlCopyMemory(identity.instance, adapter->source_identity_instance,
+                          identity.instance_chars * sizeof(WCHAR));
+            log(&osvgpu_wddm_source_identity_event_guid, 1, sizeof(identity), &identity);
+        }
     }
     return status;
 }

@@ -23,7 +23,11 @@ int __cdecl puts(const char *);
 
 /* Keep the null message-page check in the extracted CreateAllocation. */
 typedef struct {
+    PDEVICE_OBJECT physical_device;
     ULONG source_address_trace_id;
+    ULONG source_identity_chars;
+    WCHAR source_identity_instance[200];
+    DECLSPEC_ALIGN(8) volatile LONG64 source_identity_start;
     LIST_ENTRY allocations;
     FAST_MUTEX escape_mutex;
     KSPIN_LOCK vsync_lock;
@@ -66,6 +70,7 @@ static DECLSPEC_ALIGN(8) volatile LONG64 osvgpu_wddm_allocation_trace_sequence;
 #define PsGetCurrentThreadId() ((HANDLE)(ULONG_PTR)23)
 static volatile LONG osvgpu_wddm_qai_sequence;
 static volatile LONG osvgpu_wddm_source_address_count;
+static DECLSPEC_ALIGN(8) volatile LONG64 osvgpu_wddm_identity_start_sequence;
 static unsigned setup_calls, owned_calls, external_calls, published;
 static ULONG setup_status;
 static ULONGLONG present_status_trace;
@@ -223,6 +228,24 @@ static void free_owned_mdl(PMDL mdl);
 static KIRQL test_irql;
 #undef KeGetCurrentIrql
 #define KeGetCurrentIrql() (test_irql)
+
+static BOOLEAN identity_system_thread;
+static unsigned identity_queries;
+static const WCHAR identity_fixture_pnp[] = L"PCI\\VEN_10DE&DEV_26B1\\EXACT_INSTANCE";
+static ULONG identity_property_bytes;
+static NTSTATUS mock_instance_property(PDEVICE_OBJECT pdo, const DEVPROPKEY *key,
+    LCID locale, ULONG flags, ULONG size, PVOID buffer, PULONG bytes, DEVPROPTYPE *type)
+{
+    CHECK(pdo && key->fmtid.Data1 == 0x78c34fc8 && key->pid == 256 &&
+          locale == LOCALE_NEUTRAL && !flags && size == 400);
+    ++identity_queries;
+    memcpy(buffer, identity_fixture_pnp, sizeof(identity_fixture_pnp));
+    *type = DEVPROP_TYPE_STRING;
+    *bytes = identity_property_bytes;
+    return STATUS_SUCCESS;
+}
+#define PsIsSystemThread(thread) (identity_system_thread)
+#define IoGetDevicePropertyData mock_instance_property
 
 #include "present_callbacks.inc"
 
@@ -964,6 +987,71 @@ static void check_source_address_trace(osvgpu_wddm_allocation *primary)
           !osvgpu_wddm_primary_allocation(&adapter.primary_binding));
     adapter.dxgk.DxgkCbLogEtwEvent = NULL;
     CHECK(call(&adapter, &args) == STATUS_SUCCESS && address_events == 5);
+    osvgpu_wddm_control_etw_logging(FALSE, 0, 4);
+}
+
+static unsigned identity_records;
+static BOOLEAN interrupt_identity;
+static osvgpu_wddm_adapter *identity_adapter;
+static osvgpu_wddm_source_identity_event identity_record;
+
+static VOID APIENTRY capture_source_identity(const GUID *guid, UCHAR type,
+    USHORT bytes, PVOID data)
+{
+    if (!memcmp(guid, &osvgpu_wddm_source_address_event_guid, sizeof(*guid))) {
+        capture_source_address(guid, type, bytes, data);
+        if (interrupt_identity)
+            InterlockedExchange64(&identity_adapter->source_identity_start, 0);
+        return;
+    }
+    CHECK(!memcmp(guid, &osvgpu_wddm_source_identity_event_guid, sizeof(*guid)));
+    CHECK(type == 1 && bytes == sizeof(identity_record) && !vsync_lock_depth);
+    RtlCopyMemory(&identity_record, data, bytes);
+    CHECK(identity_record.begin_qpc == address_event.begin_qpc &&
+          identity_record.sequence == address_event.sequence &&
+          identity_record.source_id == address_event.source_id);
+    CHECK(identity_record.adapter_id == 42 && identity_record.instance_chars > 4 &&
+          !identity_record.instance[identity_record.instance_chars]);
+    ++identity_records;
+    printf("SOURCE-IDENTITY-V1 %lld ", address_event.end_qpc);
+    for (USHORT i = 0; i < bytes; ++i)
+        printf("%02x", ((const UCHAR *)data)[i]);
+    puts("");
+}
+
+static void check_source_identity(void)
+{
+    osvgpu_wddm_adapter target = {.source_address_trace_id = 42};
+    target.physical_device = (PDEVICE_OBJECT)&target;
+    identity_adapter = &target;
+    DXGKARG_SETVIDPNSOURCEADDRESS args = {0};
+    target.dxgk.DxgkCbLogEtwEvent = capture_source_identity;
+    osvgpu_wddm_cache_source_identity(&target);
+    CHECK(!target.source_identity_chars && !identity_queries);
+    identity_system_thread = TRUE;
+    identity_property_bytes = sizeof(identity_fixture_pnp) - sizeof(WCHAR);
+    osvgpu_wddm_cache_source_identity(&target);
+    CHECK(!target.source_identity_chars && identity_queries == 1);
+    identity_property_bytes = sizeof(identity_fixture_pnp);
+    osvgpu_wddm_cache_source_identity(&target);
+    CHECK(target.source_identity_chars == RTL_NUMBER_OF(identity_fixture_pnp) - 1 &&
+          identity_queries == 2);
+    osvgpu_wddm_control_etw_logging(TRUE, 0, 4);
+
+    osvgpu_wddm_open_source_identity(&target, (PDEVICE_OBJECT)&args);
+    CHECK(osvgpu_wddm_set_vidpn_source_address(&target, &args) == STATUS_SUCCESS && !identity_records);
+    osvgpu_wddm_open_source_identity(&target, target.physical_device);
+    CHECK(osvgpu_wddm_set_vidpn_source_address(&target, &args) == STATUS_SUCCESS && identity_records == 1);
+    const ULONGLONG first = identity_record.start_id;
+    CHECK(first && !wcscmp(identity_record.instance, identity_fixture_pnp));
+
+    interrupt_identity = TRUE;
+    CHECK(osvgpu_wddm_set_vidpn_source_address(&target, &args) == STATUS_SUCCESS && identity_records == 1);
+    interrupt_identity = FALSE;
+    CHECK(osvgpu_wddm_set_vidpn_source_address(&target, &args) == STATUS_SUCCESS && identity_records == 1);
+    osvgpu_wddm_open_source_identity(&target, target.physical_device);
+    CHECK(osvgpu_wddm_set_vidpn_source_address(&target, &args) == STATUS_SUCCESS && identity_records == 2);
+    CHECK(first != identity_record.start_id && !wcscmp(identity_record.instance, identity_fixture_pnp));
     osvgpu_wddm_control_etw_logging(FALSE, 0, 4);
 }
 
@@ -1714,6 +1802,7 @@ void mainCRTStartup(void)
     check_flip_present(&context);
     check_source_address(&adapter, tight, aligned);
     check_source_address_trace(tight);
+    check_source_identity();
     setup_status = STATUS_DEVICE_NOT_READY;
     present(&context, aligned, tight, STATUS_INVALID_PARAMETER);
     present(&context, tight, aligned, STATUS_INVALID_PARAMETER);
