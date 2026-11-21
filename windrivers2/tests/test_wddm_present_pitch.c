@@ -216,6 +216,8 @@ static void free_owned_mdl(PMDL mdl);
 
 #include "present_callbacks.inc"
 
+static osvgpu_present_route_v1 route_event;
+static unsigned route_events;
 static osvgpu_wddm_present_event present_event;
 static unsigned present_events;
 static unsigned present_rejections;
@@ -224,6 +226,20 @@ static osvgpu_wddm_present_rejection present_rejection;
 static VOID APIENTRY capture_present_event(const GUID *guid, UCHAR type,
     USHORT bytes, PVOID data)
 {
+    if (!memcmp(guid, &osvgpu_present_route_guid, sizeof(*guid))) {
+        CHECK(type == 1 && bytes == sizeof(route_event));
+        memcpy(&route_event, data, bytes);
+        CHECK(route_event.version == 1 && route_event.bytes == bytes);
+        CHECK(route_event.begin_qpc < route_event.end_qpc);
+        CHECK(route_event.pid == 17 && route_event.tid == 23);
+        CHECK(route_event.sequence == (ULONG)osvgpu_wddm_present_call_count);
+        ++route_events;
+        printf("PRESENT-ROUTE-V1 %lld ", route_event.end_qpc);
+        for (USHORT i = 0; i < bytes; ++i)
+            printf("%02x", ((const UCHAR *)data)[i]);
+        puts("");
+        return;
+    }
     if (!memcmp(guid, &osvgpu_wddm_present_rejection_guid, sizeof(*guid))) {
         CHECK(type == 1 && bytes == sizeof(present_rejection));
         memcpy(&present_rejection, data, bytes);
@@ -558,30 +574,75 @@ static void check_partial_present(osvgpu_wddm_context *context)
 static void check_flip_present(osvgpu_wddm_context *context)
 {
     PDXGKDDI_PRESENT present_cb = osvgpu_wddm_present;
-    ULONG dma = 0;
-    DXGK_ALLOCATIONLIST allocations[DXGK_PRESENT_DESTINATION_INDEX + 1] = {0};
+    osvgpu_wddm_adapter *adapter = context->device->adapter;
+    const DXGKCB_LOG_ETW_EVENT saved_sink = adapter->dxgk.DxgkCbLogEtwEvent;
+    /* Unreadable but nonnull operands. The rejected branches must never
+     * inspect their contents or write a DMA cursor. */
     DXGKARG_PRESENT args = {
-        .pDmaBuffer = &dma, .DmaSize = sizeof(dma),
-        .pDmaBufferPrivateData = &private_data, .DmaBufferPrivateDataSize = sizeof(private_data),
-        .pAllocationList = allocations, .NumSrcAllocations = 1,
+        .pDmaBuffer = (PVOID)(ULONG_PTR)1, .DmaSize = sizeof(ULONG),
+        .pDmaBufferPrivateData = (PVOID)(ULONG_PTR)1,
+        .DmaBufferPrivateDataSize = sizeof(private_data),
+        .pAllocationList = (PVOID)(ULONG_PTR)1,
+        .NumSrcAllocations = 1,
     };
     const DXGK_PRESENTFLAGS flags[] = {
         {.Flip = 1}, {.Flip = 1, .FlipWithNoWait = 1},
         {.RedirectedFlip = 1}, {.FlipWithMultiPlaneOverlay = 1},
     };
-    const unsigned old_setup = setup_calls;
-    RtlZeroMemory(&private_data, sizeof(private_data));
+    const unsigned old_setup = setup_calls, old_events = present_events;
+    const unsigned old_routes = route_events, old_rejections = present_rejections;
+    unsigned expected_routes = old_routes, expected_events = old_events;
+    adapter->dxgk.DxgkCbLogEtwEvent = capture_present_event;
+    args.Flags = flags[0];
+    CHECK(present_cb(context, &args) == STATUS_NOT_SUPPORTED);
+    CHECK(route_events == old_routes && present_events == old_events);
+
+    osvgpu_wddm_control_etw_logging(TRUE, 0, 4);
+    CHECK(present_cb(NULL, &args) == STATUS_INVALID_PARAMETER);
+    CHECK(present_cb(context, NULL) == STATUS_INVALID_PARAMETER);
+    CHECK(route_events == old_routes && present_events == old_events);
+    adapter->dxgk.DxgkCbLogEtwEvent = NULL;
+    CHECK(present_cb(context, &args) == STATUS_NOT_SUPPORTED);
+    CHECK(route_events == old_routes && present_events == old_events);
+    adapter->dxgk.DxgkCbLogEtwEvent = capture_present_event;
+
     for (unsigned i = 0; i < RTL_NUMBER_OF(flags); ++i) {
         args.Flags = flags[i];
+        args.pDmaBuffer = (PVOID)(ULONG_PTR)1;
         CHECK(present_cb(context, &args) == STATUS_NOT_SUPPORTED);
-        CHECK(args.pDmaBuffer == &dma && !args.MultipassOffset && !private_data.dma_bytes);
-        printf("Present Flags=%#x => STATUS_NOT_SUPPORTED\n", args.Flags.Value);
+        CHECK(route_events == ++expected_routes && present_events == ++expected_events);
+        CHECK(route_event.flags == flags[i].Value && !route_event.guard_mask &&
+              route_event.path == OSVGPU_ROUTE_FLIP_FLAGS && route_event.status == (ULONG)STATUS_NOT_SUPPORTED);
+        CHECK(present_event.sequence == route_event.sequence && present_event.flags == route_event.flags &&
+              present_event.status == route_event.status && present_event.begin_qpc >= route_event.begin_qpc &&
+              present_event.end_qpc <= route_event.end_qpc &&
+              !present_event.src.gpu_va && !present_event.dst.gpu_va);
+        CHECK(args.pDmaBuffer == (PVOID)(ULONG_PTR)1 && !args.MultipassOffset);
+
+        args.pDmaBuffer = NULL;
+        CHECK(present_cb(context, &args) == STATUS_INVALID_PARAMETER);
+        CHECK(route_events == ++expected_routes && present_events == expected_events);
+        CHECK(route_event.flags == flags[i].Value && route_event.guard_mask == OSVGPU_ROUTE_NO_DMA &&
+              route_event.path == OSVGPU_ROUTE_ENTRY_GUARD && route_event.status == (ULONG)STATUS_INVALID_PARAMETER);
+        CHECK(present_status_trace == (ULONG)STATUS_INVALID_PARAMETER &&
+              args.pDmaBuffer == NULL && !args.MultipassOffset);
     }
-    args.pDmaBuffer = NULL;
-    args.Flags = flags[0];
+
+    args.pAllocationList = NULL;
+    args.pDmaBufferPrivateData = NULL;
+    args.DmaBufferPrivateDataSize = 0;
     CHECK(present_cb(context, &args) == STATUS_INVALID_PARAMETER);
-    CHECK(present_status_trace == (ULONG)STATUS_INVALID_PARAMETER);
-    CHECK(setup_calls == old_setup && !dma);
+    CHECK(route_events == ++expected_routes && route_event.guard_mask == 15);
+    args.pDmaBuffer = (PVOID)(ULONG_PTR)1;
+    CHECK(present_cb(context, &args) == STATUS_INVALID_PARAMETER);
+    CHECK(route_events == ++expected_routes && route_event.guard_mask == 14);
+    args.Flags = (DXGK_PRESENTFLAGS){.Blt = 1};
+    CHECK(present_cb(context, &args) == STATUS_INVALID_PARAMETER);
+    CHECK(route_events == expected_routes && present_events == expected_events);
+    CHECK(present_rejections == old_rejections && setup_calls == old_setup);
+    osvgpu_wddm_control_etw_logging(FALSE, 0, 4);
+    adapter->dxgk.DxgkCbLogEtwEvent = saved_sink;
+    puts("Present route rejection controls passed");
 }
 
 static void check_flip_caps(osvgpu_wddm_adapter *adapter)

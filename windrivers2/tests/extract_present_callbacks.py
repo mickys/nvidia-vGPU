@@ -28,6 +28,9 @@ print(re.search(r"^static const GUID osvgpu_wddm_present_event_guid\s*=\s*[^;]+;
 print(re.search(r"^static const GUID osvgpu_wddm_allocation_event_guid\s*=\s*[^;]+;", source, re.M)[0])
 print(re.search(r"^static const GUID osvgpu_wddm_present_rejection_guid\s*=\s*[^;]+;", source, re.M)[0])
 print(re.search(r"^enum osvgpu_wddm_present_rejection_reason \{.*?^\};", source, re.M | re.S)[0])
+route_layout_start = source.index("/* Versioned Present route rejection event.")
+route_layout_end = source.index("/* Present generates GPU 2D DMA.", route_layout_start)
+print(source[route_layout_start:route_layout_end])
 for name in (
     "query_adapter_info", "get_standard_allocation_driver_data", "release_allocation_backing",
     "begin_allocation_trace", "emit_allocation_trace",

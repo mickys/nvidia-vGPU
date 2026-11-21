@@ -7359,6 +7359,30 @@ static ULONG osvgpu_wddm_present_kind(const osvgpu_wddm_allocation *allocation)
     return allocation->is_primary ? 3u : allocation->is_standard ? 2u : 1u;
 }
 
+/* Versioned Present route rejection event. Contains no operand pointers. */
+typedef struct osvgpu_present_route_v1 {
+    ULONGLONG begin_qpc, end_qpc;
+    ULONG sequence, flags, status, pid, tid, guard_mask;
+    USHORT version, bytes;
+    ULONG path;
+} osvgpu_present_route_v1;
+
+C_ASSERT(sizeof(osvgpu_present_route_v1) == 48);
+C_ASSERT(FIELD_OFFSET(osvgpu_present_route_v1, version) == 40);
+C_ASSERT(FIELD_OFFSET(osvgpu_present_route_v1, path) == 44);
+
+static const GUID osvgpu_present_route_guid =
+    {0xb3bec531, 0x8a9d, 0x44d1, {0x8b, 0x2f, 0x5c, 0x70, 0xc9, 0x52, 0x03, 0x69}};
+
+enum {
+    OSVGPU_ROUTE_NO_DMA = 1,
+    OSVGPU_ROUTE_NO_LIST = 2,
+    OSVGPU_ROUTE_NO_PRIVATE = 4,
+    OSVGPU_ROUTE_SHORT_PRIVATE = 8,
+    OSVGPU_ROUTE_ENTRY_GUARD = 1,
+    OSVGPU_ROUTE_FLIP_FLAGS = 2
+};
+
 /* Present generates GPU 2D DMA. Execution and fence retirement happen on
  * the same ordered queue as Render; never copy pixels in this callback. */
 static NTSTATUS APIENTRY osvgpu_wddm_present(
@@ -7374,15 +7398,46 @@ static NTSTATUS APIENTRY osvgpu_wddm_present(
     NTSTATUS status = STATUS_INVALID_PARAMETER;
     DXGKCB_LOG_ETW_EVENT log_present = NULL;
     osvgpu_wddm_present_event event;
+    DXGKCB_LOG_ETW_EVENT log_route = NULL;
+    osvgpu_present_route_v1 route;
     ULONG reason = 0;
     LONG encoder_result = 0;
     const RECT *bad_rect = NULL;
     ULONG sequence = InterlockedIncrement(&osvgpu_wddm_present_call_count);
     if (context == NULL || context->magic != OSVGPU_WDDM_CONTEXT_MAGIC ||
         context->device == NULL || context->device->magic != OSVGPU_WDDM_DEVICE_MAGIC ||
-        args == NULL || args->pAllocationList == NULL || args->pDmaBuffer == NULL ||
+        args == NULL) goto done;
+    /* Context/device and the OS-owned top-level args have passed the same
+     * guards as the original. Inspect only scalar fields/pointer presence.
+     * In particular, no allocation-list element or DMA storage is read. */
+    if (ReadAcquire(&osvgpu_wddm_informational_etw_enabled) &&
+        (args->Flags.Flip || args->Flags.RedirectedFlip ||
+         args->Flags.FlipWithMultiPlaneOverlay)) {
+        osvgpu_wddm_adapter *route_adapter = context->device->adapter;
+        if (route_adapter != NULL)
+            log_route = route_adapter->dxgk.DxgkCbLogEtwEvent;
+        if (log_route) {
+            route = (osvgpu_present_route_v1){0};
+            route.begin_qpc = KeQueryPerformanceCounter(NULL).QuadPart;
+            route.sequence = sequence;
+            route.flags = args->Flags.Value;
+            route.version = 1;
+            route.bytes = sizeof(route);
+            route.pid = (ULONG)(ULONG_PTR)PsGetCurrentProcessId();
+            route.tid = (ULONG)(ULONG_PTR)PsGetCurrentThreadId();
+            if (args->pDmaBuffer == NULL) route.guard_mask |= OSVGPU_ROUTE_NO_DMA;
+            if (args->pAllocationList == NULL) route.guard_mask |= OSVGPU_ROUTE_NO_LIST;
+            if (args->pDmaBufferPrivateData == NULL) route.guard_mask |= OSVGPU_ROUTE_NO_PRIVATE;
+            if (args->DmaBufferPrivateDataSize < sizeof(*private_data))
+                route.guard_mask |= OSVGPU_ROUTE_SHORT_PRIVATE;
+        }
+    }
+    if (args->pAllocationList == NULL || args->pDmaBuffer == NULL ||
         args->pDmaBufferPrivateData == NULL ||
-        args->DmaBufferPrivateDataSize < sizeof(*private_data)) goto done;
+        args->DmaBufferPrivateDataSize < sizeof(*private_data)) {
+        if (log_route) route.path = OSVGPU_ROUTE_ENTRY_GUARD;
+        goto done;
+    }
     adapter = context->device->adapter;
     if (adapter == NULL) goto done;
     if (ReadAcquire(&osvgpu_wddm_informational_etw_enabled)) {
@@ -7408,7 +7463,11 @@ static NTSTATUS APIENTRY osvgpu_wddm_present(
         args->Flags.LinearToSrgb || args->Flags.FlipStereo ||
         args->Flags.FlipStereoTemporaryMono || args->Flags.FlipStereoPreferRight ||
         args->Flags.BltStereoUseRight || args->Flags.FlipWithMultiPlaneOverlay ||
-        args->Flags.RedirectedFlip) { status = STATUS_NOT_SUPPORTED; goto done; }
+        args->Flags.RedirectedFlip) {
+        status = STATUS_NOT_SUPPORTED;
+        if (log_route) route.path = OSVGPU_ROUTE_FLIP_FLAGS;
+        goto done;
+    }
     source = args->pAllocationList[DXGK_PRESENT_SOURCE_INDEX].hDeviceSpecificAllocation;
     destination = args->pAllocationList[DXGK_PRESENT_DESTINATION_INDEX].hDeviceSpecificAllocation;
     if (!osvgpu_wddm_copy_surface(destination, &dst) || dst.tiled) {
@@ -7544,6 +7603,11 @@ done:
             };
             log_present(&osvgpu_wddm_present_rejection_guid, 1, sizeof(rejection), &rejection);
         }
+    }
+    if (log_route && route.path) {
+        route.end_qpc = KeQueryPerformanceCounter(NULL).QuadPart;
+        route.status = (ULONG)status;
+        log_route(&osvgpu_present_route_guid, 1, sizeof(route), &route);
     }
     return status;
 }

@@ -11,6 +11,7 @@ MARKER = re.compile(
     r"Tutorial07 Present phase=(\d+) pid=(\d+) tid=(\d+) qpc=(\d+),(\d+) valid=([01])"
 )
 KMD = struct.Struct("<qq8I12iQ6IQ6I")
+ROUTE_V1 = struct.Struct("<QQ6I2HI")
 OPERAND = "width height pitch format layout".split()
 
 
@@ -66,10 +67,30 @@ def decode_kmd(payload):
     return result
 
 
+def decode_route_v1(payload):
+    begin, end, seq, flags, status, pid, tid, guard, version, size, path = ROUTE_V1.unpack(bytes.fromhex(payload))
+    if version != 1 or size != ROUTE_V1.size or not flags & 0x3004 or guard & ~15:
+        raise ValueError("unsupported Present route schema or flags")
+    if path == 1 and guard and status == 0xc000000d:
+        route = "entry guard"
+    elif path == 2 and not guard and status == 0xc00000bb:
+        route = "unsupported flip flags"
+    else:
+        raise ValueError("inconsistent Present route path, guard or status")
+    return dict(qpc=[begin, end], sequence=seq, flags=flags, status=status, pid=pid, tid=tid,
+                guard_mask=guard, dma_null=bool(guard & 1), path=route, version=version)
+
+
 def read_events(lines):
     events = []
     for number, line in enumerate(lines, 1):
-        if line.startswith(("PRESENT-UMD ", "PRESENT-KMD ")):
+        if line.startswith("PRESENT-ROUTE-V1 "):
+            _, tick, payload = line.split(maxsplit=2)
+            event = decode_route_v1(payload)
+            if not 0 < event["qpc"][0] <= event["qpc"][1] <= int(tick):
+                raise ValueError(f"invalid route clock at line {number}")
+            events.append(dict(kind="ROUTE", event_qpc=int(tick), line=number, **event))
+        elif line.startswith(("PRESENT-UMD ", "PRESENT-KMD ")):
             kind, pid, tid, tick, payload = line.split(maxsplit=4)
             kind = kind.removeprefix("PRESENT-")
             event = (decode_umd if kind == "UMD" else decode_kmd)(payload)
@@ -130,7 +151,7 @@ def fixture(umd_lines, kmd_lines, requests, events):
         if (any(e["src"]["pitch"] != 768 for e in umd) or
                 [e["dst_rect"] for e in umd[:2]] != [[0, 0, width, 192], [0, 0, width - 1, 192]]):
             raise ValueError(f"unexpected UMD geometry for width {width}")
-        kernel = [e for e in events if e["src"]["width"] == width
+        kernel = [e for e in events if e["kind"] == "KMD" and e["src"]["width"] == width
                   and e["src"]["height"] == 192 and e["flags"] == 1]
         observed = {(e["src"]["pitch"], e["dst"]["pitch"], e["status"], e["emitted"])
                     for e in kernel if e["src_rect"] == [0, 0, width, 192]

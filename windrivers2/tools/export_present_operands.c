@@ -12,6 +12,8 @@ static const GUID umd =
     {0x922f7743, 0xa85b, 0x4eb7, {0x8e, 0xed, 0x91, 0x86, 0x18, 0xc4, 0x60, 0x65}};
 static const GUID kmd =
     {0x0d2ea40c, 0x525e, 0x4c64, {0xbd, 0x06, 0x36, 0xe9, 0x11, 0x26, 0x65, 0x9c}};
+static const GUID route =
+    {0xb3bec531, 0x8a9d, 0x44d1, {0x8b, 0x2f, 0x5c, 0x70, 0xc9, 0x52, 0x03, 0x69}};
 static ULONG buffer_loss;
 static int malformed;
 
@@ -26,7 +28,17 @@ static void WINAPI event(EVENT_RECORD *record)
 {
     const EVENT_HEADER *h = &record->EventHeader;
     const unsigned char *bytes = record->UserData;
-    if (!memcmp(&h->ProviderId, &umd, sizeof(umd))) {
+    if (!memcmp(&h->ProviderId, &route, sizeof(route))) {
+        if (!(h->Flags & EVENT_HEADER_FLAG_CLASSIC_HEADER) ||
+            h->EventDescriptor.Opcode != 1 || record->UserDataLength != 48) {
+            malformed = 1;
+            return;
+        }
+        printf("PRESENT-ROUTE-V1 %lld ", h->TimeStamp.QuadPart);
+        for (unsigned i = 0; i < record->UserDataLength; ++i)
+            printf("%02x", bytes[i]);
+        puts("");
+    } else if (!memcmp(&h->ProviderId, &umd, sizeof(umd))) {
         const WCHAR *line = record->UserData;
         unsigned count = record->UserDataLength / sizeof(*line);
         if (!(h->Flags & EVENT_HEADER_FLAG_STRING_ONLY) ||
