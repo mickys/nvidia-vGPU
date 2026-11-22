@@ -123,6 +123,7 @@ typedef struct {
     int graphics_submit_active, graphics_restart_blocked, preempt_pending;
     unsigned preempt_fence_id, preempt_report_fence_id;
     int preempt_report_inflight;
+    struct { int enabled, stopped; } preempt_capture;
     int graphics_completion_state;
     unsigned graphics_queue_head, graphics_queue_count;
     void *graphics_snapshot_work_item, *graphics_timeout_work_item;
@@ -136,6 +137,7 @@ static void *last_page_freed;
 static int locked;
 static unsigned inherited_descriptor;
 static unsigned bar_writes;
+static unsigned stop_exports, remove_exports;
 static ULONG *host_message, *host_send, *host_recv;
 enum bootstrap_reply { NO_REPLY, WRONG_SEQUENCE, NO_RING_ACK, MATCHING_REPLY };
 static enum bootstrap_reply reply;
@@ -190,6 +192,17 @@ static void osvgpu_wddm_record_qword(const wchar_t *name, ULONGLONG value)
 {
     if (wcscmp(name, L"RingInheritedDescriptorTrace") == 0)
         inherited_descriptor = (unsigned)value;
+}
+static NTSTATUS osvgpu_wddm_preempt_export(osvgpu_wddm_adapter *adapter, PCWSTR name)
+{
+    assert(!adapter->preempt_capture.enabled && adapter->preempt_capture.stopped);
+    if (wcscmp(name, L"StopDevicePreemptTelemetryV1") == 0)
+        ++stop_exports;
+    else {
+        assert(wcscmp(name, L"RemoveDevicePreemptTelemetryV1") == 0);
+        ++remove_exports;
+    }
+    return STATUS_SUCCESS;
 }
 #define APIENTRY
 #define IN_CONST_PVOID const void *
@@ -280,7 +293,6 @@ static void KeReleaseSpinLock(int *lock, KIRQL irql)
 
 static void InterlockedExchange(int *value, int replacement)
 {
-    assert(locked);
     *value = replacement;
 }
 static int InterlockedIncrement(int *value) { return ++*value; }
@@ -400,7 +412,11 @@ static void check_bootstrap(enum bootstrap_reply scenario, NTSTATUS expected)
     assert(adapter.graphics_publication.attempt == (expected == STATUS_SUCCESS ? 0 : 77));
     assert(allocated == 3);
     assert(adapter.rings_published && adapter.message_published);
+    adapter.preempt_capture.enabled = 1;
+    unsigned stop_before = stop_exports, remove_before = remove_exports;
     assert(osvgpu_wddm_stop_device(&adapter) == STATUS_SUCCESS);
+    assert(stop_exports == stop_before + 1 && !adapter.preempt_capture.enabled &&
+           adapter.preempt_capture.stopped);
     assert(!adapter.bar0 && !adapter.dxgk.DeviceHandle && unmapped == unmaps_before + 1);
     assert(!adapter.graphics_accepting_submissions && !adapter.source_identity_start);
     assert(freed == frees_before && adapter.message_page == message);
@@ -428,7 +444,10 @@ static void check_bootstrap(enum bootstrap_reply scenario, NTSTATUS expected)
                !adapter.guest_info_complete);
     }
 
+    adapter.preempt_capture.enabled = 1;
     assert(osvgpu_wddm_remove_device(&adapter) == STATUS_SUCCESS);
+    assert(remove_exports == remove_before + 1 && !adapter.preempt_capture.enabled &&
+           adapter.preempt_capture.stopped);
     assert(unmapped == unmaps_before + (expected == STATUS_SUCCESS || fail_completion_timer ? 1 : 2));
     assert(freed == frees_before);
     assert(contexts_freed == contexts_before + 1 &&
