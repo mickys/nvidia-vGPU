@@ -2,8 +2,12 @@
 # SPDX-License-Identifier: MIT
 """Focused replay of the raw allocation v2 descriptor and open/close pairing."""
 import importlib.util
+import json
 from pathlib import Path
 import struct
+import subprocess
+import sys
+import tempfile
 import unittest
 
 
@@ -26,6 +30,26 @@ def legacy_record(call=1, reserved=0):
 
 
 class AllocationReplay(unittest.TestCase):
+    def test_cli_decodes_bom_inputs_and_rejects_bad_or_incomplete_exports(self):
+        marker = "Tutorial07 Present phase=1 pid=101 tid=202 qpc=1,200 valid=1\n"
+        complete = record(1, 2, 31, 41) + "\nETL complete=1 qpc_hz=100 events_lost=0 buffers_lost=0\n"
+        with tempfile.TemporaryDirectory() as directory:
+            markers, records = (Path(directory) / name for name in ("markers", "records"))
+            for encoding in ("utf-16", "utf-8-sig"):
+                markers.write_bytes(marker.encode(encoding))
+                records.write_bytes(complete.encode(encoding))
+                result = subprocess.run([sys.executable, str(tool), str(markers), str(records)],
+                                        capture_output=True, text=True, check=False)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(json.loads(result.stdout)["allocation_lifetimes"]["calls"][0]
+                                 ["accepted"], False)
+            for content in (complete.replace("complete=1", "complete=0").encode("utf-16"),
+                            complete.encode("utf-16")[:-1], b"\xef\xbb\xbf\xff"):
+                records.write_bytes(content)
+                result = subprocess.run([sys.executable, str(tool), str(markers), str(records)],
+                                        capture_output=True, text=True, check=False)
+                self.assertEqual(result.returncode, 2)
+
     def test_historical_v1_is_unscoped_and_excluded_from_ledger(self):
         events = module.read_events([legacy_record(), record(2, 2, 31, 41),
                                      record(2, 3, device=41)])

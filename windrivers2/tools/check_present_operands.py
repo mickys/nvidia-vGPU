@@ -326,8 +326,15 @@ def main():
     try:
         if any(path.stat().st_size > 32 * 1024 * 1024 for path in (args.markers, args.records)):
             raise ValueError("input exceeds 32 MiB")
-        marker_lines = args.markers.read_text().splitlines()
-        lines = args.records.read_text().splitlines()
+        def input_lines(path):
+            raw = path.read_bytes()
+            if len(raw) > 32 * 1024 * 1024:
+                raise ValueError("input exceeds 32 MiB")
+            encoding = "utf-16" if raw.startswith((b"\xff\xfe", b"\xfe\xff")) else "utf-8-sig"
+            return raw.decode(encoding, errors="strict").splitlines()
+
+        marker_lines = input_lines(args.markers)
+        lines = input_lines(args.records)
         markers = [list(map(int, MARKER.fullmatch(line).groups())) for line in marker_lines
                    if line.startswith("Tutorial07 Present phase=")]
         if not markers:
