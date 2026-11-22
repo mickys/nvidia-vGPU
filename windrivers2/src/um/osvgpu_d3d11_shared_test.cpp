@@ -80,12 +80,22 @@ static bool finish_with_event(ID3D11DeviceContext *context, ID3D11Query *query,
 {
     printf("%s End(event)\n", role);
     context->End(query);
+    printf("%s End(event) returned\n", role);
+    printf("%s Flush(event)\n", role);
     context->Flush();
+    printf("%s Flush(event) returned\n", role);
     const ULONGLONG deadline = GetTickCount64() + 5000;
+    bool first_poll = true;
     do {
         BOOL complete = FALSE;
+        if (first_poll) printf("%s GetData(event) first poll\n", role);
         const HRESULT status = context->GetData(query, &complete, sizeof(complete),
             D3D11_ASYNC_GETDATA_DONOTFLUSH);
+        if (first_poll) {
+            printf("%s GetData(event) first poll returned 0x%08lx\n", role,
+                static_cast<unsigned long>(status));
+            first_poll = false;
+        }
         if (status != S_FALSE)
             return check("GetData(event)", status) && complete;
         Sleep(1);
@@ -308,9 +318,12 @@ static bool run(AdapterMode mode, bool use_event)
     ComPtr<ID3D11Query> query;
     if (use_event) {
         const D3D11_QUERY_DESC query_desc = {D3D11_QUERY_EVENT, 0};
+        puts("Producer CreateQuery(event) begin");
         CHECK(producer->CreateQuery(&query_desc, &query));
         constexpr FLOAT first_clear[] = {1, 0, 0, 1};
+        puts("Producer first ClearRenderTargetView begin");
         producer_context->ClearRenderTargetView(target.Get(), first_clear);
+        puts("Producer first ClearRenderTargetView returned");
         if (!finish_with_event(producer_context.Get(), query.Get()))
             return false;
     }
