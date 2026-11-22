@@ -438,6 +438,45 @@ int osvgpu_encode_free_object(uint8_t *dst, size_t dst_bytes,
     return OSVGPU_OK;
 }
 
+int osvgpu_encode_set_surface_properties(uint8_t *dst, size_t dst_bytes,
+    const osvgpu_surface_properties *surface, uint32_t sequence)
+{
+    if (dst == NULL || surface == NULL || surface->h_client == 0 ||
+        surface->is_primary > 1)
+        return OSVGPU_ERR_ARGUMENT;
+    if (dst_bytes < OSVGPU_SET_SURFACE_MESSAGE)
+        return OSVGPU_ERR_RANGE;
+
+    const uint32_t fields[] = {
+        surface->h_client, surface->head_index, surface->is_primary,
+        surface->framebuffer_offset, surface->surface_type, surface->block_height,
+        surface->encoded_pitch, surface->format, surface->width, surface->height,
+        surface->rect_x, surface->rect_y, surface->rect_width, surface->rect_height,
+        surface->size, surface->kind, surface->h_resource_device,
+        surface->h_resource, surface->effective_fb_page_size,
+    };
+    osvgpu_header_write(dst, OSVGPU_FN_SET_SURFACE_PROPERTIES,
+                        OSVGPU_SET_SURFACE_MESSAGE, sequence);
+    for (size_t i = 0; i < sizeof(fields) / sizeof(fields[0]); ++i)
+        put_u32(dst + OSVGPU_RPC_HEADER_BYTES + 4 * i, fields[i]);
+    return OSVGPU_OK;
+}
+
+int osvgpu_encode_cleanup_surface(uint8_t *dst, size_t dst_bytes,
+    uint32_t head_index, uint32_t blanking_enabled, uint32_t sequence)
+{
+    if (dst == NULL || blanking_enabled > 1)
+        return OSVGPU_ERR_ARGUMENT;
+    if (dst_bytes < OSVGPU_CLEANUP_SURFACE_MESSAGE)
+        return OSVGPU_ERR_RANGE;
+
+    osvgpu_header_write(dst, OSVGPU_FN_CLEANUP_SURFACE,
+                        OSVGPU_CLEANUP_SURFACE_MESSAGE, sequence);
+    put_u32(dst + OSVGPU_RPC_HEADER_BYTES, head_index);
+    put_u32(dst + OSVGPU_RPC_HEADER_BYTES + 4, blanking_enabled);
+    return OSVGPU_OK;
+}
+
 static int ce_push_pfn_taken(uint32_t pfn)
 {
     return pfn == 0x27fc4cu || pfn == 0x27fc4bu || pfn == 0x27fc4au ||

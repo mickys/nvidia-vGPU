@@ -2990,6 +2990,8 @@
 #define OSVGPU_FN_MAP_MEMORY_DMA 14u
 #define OSVGPU_FN_ALLOC_SUBDEVICE 19u
 #define OSVGPU_FN_ALLOC_SHARE_DEVICE 32u
+#define OSVGPU_FN_SET_SURFACE_PROPERTIES 45u
+#define OSVGPU_FN_CLEANUP_SURFACE 46u
 #define OSVGPU_FN_GET_STATIC_INFO 51u
 #define OSVGPU_FN_ALLOC_VIRTMEM 52u
 #define OSVGPU_FN_SET_PAGE_DIRECTORY 54u
@@ -3009,6 +3011,38 @@ typedef struct osvgpu_free_object {
 int osvgpu_encode_free_object(uint8_t *dst, size_t dst_bytes,
                               const osvgpu_free_object *object,
                               uint32_t sequence);
+
+/* Legacy surface RPC v07_07 and cleanup v03_00. These encode the wire
+ * fields only. The caller must establish host backing and ownership. */
+#define OSVGPU_SET_SURFACE_MESSAGE (OSVGPU_RPC_HEADER_BYTES + 0x4cu)
+#define OSVGPU_CLEANUP_SURFACE_MESSAGE (OSVGPU_RPC_HEADER_BYTES + 0x08u)
+
+typedef struct osvgpu_surface_properties {
+    uint32_t h_client;
+    uint32_t head_index;
+    uint32_t is_primary;
+    uint32_t framebuffer_offset;
+    uint32_t surface_type;
+    uint32_t block_height;
+    uint32_t encoded_pitch;
+    uint32_t format;
+    uint32_t width;
+    uint32_t height;
+    uint32_t rect_x;
+    uint32_t rect_y;
+    uint32_t rect_width;
+    uint32_t rect_height;
+    uint32_t size;
+    uint32_t kind;
+    uint32_t h_resource_device;
+    uint32_t h_resource;
+    uint32_t effective_fb_page_size;
+} osvgpu_surface_properties;
+
+int osvgpu_encode_set_surface_properties(uint8_t *dst, size_t dst_bytes,
+    const osvgpu_surface_properties *surface, uint32_t sequence);
+int osvgpu_encode_cleanup_surface(uint8_t *dst, size_t dst_bytes,
+    uint32_t head_index, uint32_t blanking_enabled, uint32_t sequence);
 
 #define OSVGPU_STORE_BAR0 1
 #define OSVGPU_STORE_RING 2

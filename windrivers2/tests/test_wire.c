@@ -8605,9 +8605,60 @@ static void test_twod_present(void)
         4, 0x3456), OSVGPU_ERR_RANGE);
 }
 
+static void test_surface_rpcs(void)
+{
+    uint8_t msg[0x70];
+    const uint8_t expected_set[] = {
+        0,0,0,3, 0x56,0x52,0x50,0x43, 0x6c,0,0,0, 45,0,0,0,
+        0xff,0xff,0xff,0xff, 0xff,0xff,0xff,0xff, 0x78,0x56,0x34,0x12, 0,0,0,0,
+        0x04,0x03,0x02,0x01, 2,0,0,0, 1,0,0,0, 4,0,0,0,
+        5,0,0,0, 6,0,0,0, 7,0,0,0, 8,0,0,0,
+        9,0,0,0, 10,0,0,0, 11,0,0,0, 12,0,0,0,
+        13,0,0,0, 14,0,0,0, 15,0,0,0, 16,0,0,0,
+        17,0,0,0, 18,0,0,0, 19,0,0,0,
+    };
+    const uint8_t expected_cleanup[] = {
+        0,0,0,3, 0x56,0x52,0x50,0x43, 0x28,0,0,0, 46,0,0,0,
+        0xff,0xff,0xff,0xff, 0xff,0xff,0xff,0xff, 0x78,0x56,0x34,0x12, 0,0,0,0,
+        0x04,0x03,0x02,0x01, 1,0,0,0,
+    };
+    osvgpu_surface_properties surface = {
+        .h_client = 0x01020304, .head_index = 2, .is_primary = 1,
+        .framebuffer_offset = 4, .surface_type = 5, .block_height = 6,
+        .encoded_pitch = 7, .format = 8, .width = 9, .height = 10,
+        .rect_x = 11, .rect_y = 12, .rect_width = 13, .rect_height = 14,
+        .size = 15, .kind = 16, .h_resource_device = 17, .h_resource = 18,
+        .effective_fb_page_size = 19,
+    };
+    memset(msg, 0xa5, sizeof(msg));
+    expect_int("set surface short", osvgpu_encode_set_surface_properties(
+        msg, sizeof(expected_set) - 1, &surface, 0), OSVGPU_ERR_RANGE);
+    surface.is_primary = 2;
+    expect_int("set surface invalid primary", osvgpu_encode_set_surface_properties(
+        msg, sizeof(msg), &surface, 0), OSVGPU_ERR_ARGUMENT);
+    expect_int("cleanup short", osvgpu_encode_cleanup_surface(
+        msg, sizeof(expected_cleanup) - 1, 0, 1, 0), OSVGPU_ERR_RANGE);
+    expect_int("cleanup invalid blanking", osvgpu_encode_cleanup_surface(
+        msg, sizeof(msg), 0, 2, 0), OSVGPU_ERR_ARGUMENT);
+    for (size_t i = 0; i < sizeof(msg); ++i)
+        expect_u32("surface rejection leaves buffer untouched", msg[i], 0xa5);
+
+    surface.is_primary = 1;
+    expect_int("set surface", osvgpu_encode_set_surface_properties(
+        msg, sizeof(msg), &surface, 0x12345678), OSVGPU_OK);
+    expect_int("set surface exact bytes", memcmp(msg, expected_set, sizeof(expected_set)), 0);
+    expect_u32("set surface end", msg[sizeof(expected_set)], 0xa5);
+    memset(msg, 0xa5, sizeof(msg));
+    expect_int("cleanup", osvgpu_encode_cleanup_surface(
+        msg, sizeof(msg), 0x01020304, 1, 0x12345678), OSVGPU_OK);
+    expect_int("cleanup exact bytes", memcmp(msg, expected_cleanup, sizeof(expected_cleanup)), 0);
+    expect_u32("cleanup end", msg[sizeof(expected_cleanup)], 0xa5);
+}
+
 int main(void)
 {
     test_admit();
+    test_surface_rpcs();
     test_ring_vector();
     test_guest_info();
     test_alloc_root();
