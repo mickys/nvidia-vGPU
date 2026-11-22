@@ -342,6 +342,7 @@ typedef struct osvgpu_wddm_dma_private {
             ULONGLONG generation;
             ULONGLONG host_va;
             ULONG dma[OSVGPU_NV9097_CLEAR_DWORDS];
+            ULONG patch_confirmed;
         } clear_reference;
     };
 #else
@@ -362,6 +363,7 @@ typedef struct osvgpu_wddm_process {
 #if OSVGPU_EXPERIMENTAL_CLEAR_REFERENCE
 #define OSVGPU_WDDM_CLEAR_REFERENCE_KIND 2u
 #define OSVGPU_WDDM_CLEAR_PATCH_ID 1u
+#define OSVGPU_WDDM_CLEAR_PATCH_CONFIRMED 0x43503643u
 
 static BOOLEAN osvgpu_wddm_clear_reference_shape(
     const osvgpu_wddm_allocation *a)
@@ -7012,6 +7014,7 @@ static NTSTATUS APIENTRY osvgpu_wddm_render_clear_only(
          * bytes in the private record, independent of DMA kernel mappings. */
         RtlCopyMemory(dma_private->clear_reference.dma, push,
                       sizeof(dma_private->clear_reference.dma));
+        dma_private->clear_reference.patch_confirmed = 0;
         dma_private->dma_buffer = NULL;
         *args->pPatchLocationListOut++ = (D3DDDI_PATCHLOCATIONLIST){
             .AllocationIndex = 0,
@@ -8010,10 +8013,19 @@ static NTSTATUS APIENTRY osvgpu_wddm_patch_dma_buffer(
     osvgpu_wddm_adapter *adapter = (osvgpu_wddm_adapter *)adapter_handle;
     ULONG i;
 
-    if (adapter == NULL)
+    if (adapter == NULL || args == NULL)
         return STATUS_INVALID_PARAMETER;
-    if (args == NULL ||
-        args->PatchLocationListSubmissionStart > args->PatchLocationListSize ||
+#if OSVGPU_EXPERIMENTAL_CLEAR_REFERENCE
+    osvgpu_wddm_dma_private *data = args->pDmaBufferPrivateData;
+    const BOOLEAN clear_reference =
+        data && args->DmaBufferPrivateDataSize >= sizeof(*data) &&
+        data->magic == OSVGPU_WDDM_DMA_PRIVATE_MAGIC && data->size == sizeof(*data) &&
+        data->reserved == OSVGPU_WDDM_CLEAR_REFERENCE_KIND;
+    /* Invalidate a recognized record before any retry validation can return. */
+    if (clear_reference)
+        data->clear_reference.patch_confirmed = 0;
+#endif
+    if (args->PatchLocationListSubmissionStart > args->PatchLocationListSize ||
         args->PatchLocationListSubmissionLength >
             args->PatchLocationListSize -
                 args->PatchLocationListSubmissionStart ||
@@ -8027,10 +8039,7 @@ static NTSTATUS APIENTRY osvgpu_wddm_patch_dma_buffer(
               args->pAllocationList == NULL)))
         return STATUS_INVALID_PARAMETER;
 #if OSVGPU_EXPERIMENTAL_CLEAR_REFERENCE
-    const osvgpu_wddm_dma_private *data = args->pDmaBufferPrivateData;
-    if (data && args->DmaBufferPrivateDataSize >= sizeof(*data) &&
-        data->magic == OSVGPU_WDDM_DMA_PRIVATE_MAGIC && data->size == sizeof(*data) &&
-        data->reserved == OSVGPU_WDDM_CLEAR_REFERENCE_KIND) {
+    if (clear_reference) {
         const UINT start = args->DmaBufferSubmissionStartOffset;
         const UINT private_end = args->DmaBufferPrivateDataSubmissionEndOffset;
         if (args->Flags.Paging || args->PatchLocationListSubmissionLength != 1 ||
@@ -8056,7 +8065,10 @@ static NTSTATUS APIENTRY osvgpu_wddm_patch_dma_buffer(
         const osvgpu_wddm_allocation *a = osvgpu_wddm_clear_reference_lookup(adapter, data);
         const BOOLEAN valid = a && ref->hDeviceSpecificAllocation == a;
         KeReleaseSpinLock(&adapter->graphics_submit_lock, irql);
-        /* VidMm placement has no bearing on this fixed host VA. */
+        /* VidMm placement has no bearing on this fixed host VA. Record that
+         * this exact private record passed the real Patch callback. */
+        if (valid)
+            data->clear_reference.patch_confirmed = OSVGPU_WDDM_CLEAR_PATCH_CONFIRMED;
         return valid ? STATUS_SUCCESS : STATUS_INVALID_PARAMETER;
     }
 #endif
@@ -8330,7 +8342,9 @@ static NTSTATUS APIENTRY osvgpu_wddm_submit_command(
 
 #if OSVGPU_EXPERIMENTAL_CLEAR_REFERENCE
     if (dma_private->reserved == OSVGPU_WDDM_CLEAR_REFERENCE_KIND &&
-        !osvgpu_wddm_clear_reference_lookup(adapter, dma_private)) {
+        (dma_private->clear_reference.patch_confirmed !=
+             OSVGPU_WDDM_CLEAR_PATCH_CONFIRMED ||
+         !osvgpu_wddm_clear_reference_lookup(adapter, dma_private))) {
         KeReleaseSpinLock(&adapter->graphics_submit_lock, old_irql);
         return osvgpu_wddm_submit_rejected(adapter, args, 3);
     }
