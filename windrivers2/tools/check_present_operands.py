@@ -13,6 +13,7 @@ MARKER = re.compile(
 KMD = struct.Struct("<qq8I12iQ6IQ6I")
 ROUTE_V1 = struct.Struct("<QQ6I2HI")
 SOURCE_ADDRESS_V1 = struct.Struct("<qqQ12I")
+ALLOCATION_V2 = struct.Struct("<3Q12I")
 OPERAND = "width height pitch format layout".split()
 
 
@@ -113,10 +114,71 @@ def decode_source_identity_v1(payload, tick):
                 sequence=sequence, adapter_id=adapter_id, source_id=source_id, instance=instance)
 
 
+def decode_allocation_v2(payload, tick):
+    values = ALLOCATION_V2.unpack(bytes.fromhex(payload))
+    fields = ("call_id device_id allocation_id version operation pid tid status count index "
+              "input_flags allocation_flags backing_class private_bytes adapter_id").split()
+    event = dict(zip(fields, values, strict=True))
+    if (event["version"] != 2 or event["operation"] not in range(1, 6)
+            or not event["call_id"] or not event["adapter_id"] or tick <= 0
+            or event["backing_class"] not in (0, 1, 2)
+            or (event["allocation_id"] == 0) != (event["backing_class"] == 0)
+            or (event["count"] and event["index"] > event["count"])):
+        raise ValueError("invalid allocation v2 record")
+    return dict(kind="ALLOCATION", event_qpc=tick, **event)
+
+
+def allocation_lifetimes(events):
+    """Admit only unambiguous successful opens; no VA or consumer identity is inferred."""
+    groups = {}
+    for event in events:
+        if event["kind"] == "ALLOCATION":
+            groups.setdefault((event["adapter_id"], event["call_id"]), []).append(event)
+    live, seen = {}, set()
+    evidence = []
+    for key, rows in sorted(groups.items(), key=lambda item: item[1][0]["line"]):
+        operations = {row["operation"] for row in rows}
+        result_op = 3 if 2 in operations else 5 if 4 in operations else 1
+        results = [row for row in rows if row["operation"] == result_op]
+        entries = [row for row in rows if row["operation"] in (2, 4)]
+        valid = (len(results) == 1 and rows[-1] is results[0]
+                 and (result_op != 1 or len(rows) == 1)
+                 and (result_op == 1 or bool(entries))
+                 and all(row["pid"] == rows[0]["pid"] and row["tid"] == rows[0]["tid"]
+                         and row["device_id"] == rows[0]["device_id"] for row in rows)
+                 and (result_op == 1 or len(entries) == results[0]["count"]
+                      and {row["index"] for row in entries} == set(range(len(entries)))))
+        identities = [(key[0], row["allocation_id"], row["device_id"]) for row in entries]
+        valid = (valid and operations == ({1} if result_op == 1 else {result_op - 1, result_op})
+                 and len(set(identities)) == len(identities)
+                 and all(all(identity) for identity in identities))
+        if result_op == 3 and any(identity in seen for identity in identities):
+            valid = False
+        if result_op == 5 and any(identity not in live for identity in identities):
+            valid = False
+        if valid and results[0]["status"] == 0:
+            for row, identity in zip(entries, identities):
+                if result_op == 3:
+                    live[identity] = row["line"]
+                    seen.add(identity)
+                elif result_op == 5:
+                    del live[identity]
+        evidence.append(dict(adapter_id=key[0], call_id=key[1], operation=result_op,
+                             accepted=valid and results[0]["status"] == 0 if results else False,
+                             lines=[row["line"] for row in rows]))
+    return dict(calls=evidence, live_open_identities=[
+        dict(adapter_id=a, allocation_id=b, device_id=c, open_line=line)
+        for (a, b, c), line in sorted(live.items())],
+        present_join="inconclusive: allocation v2 has no Present GPU VA or UMD allocation-handle identity")
+
+
 def read_events(lines):
     events = []
     for number, line in enumerate(lines, 1):
-        if line.startswith("SOURCE-IDENTITY-V1 "):
+        if line.startswith("ALLOCATION-V2 "):
+            _, tick, payload = line.split(maxsplit=2)
+            events.append(dict(line=number, **decode_allocation_v2(payload, int(tick))))
+        elif line.startswith("SOURCE-IDENTITY-V1 "):
             _, tick, payload = line.split(maxsplit=2)
             events.append(dict(line=number, **decode_source_identity_v1(payload, int(tick))))
         elif line.startswith("SOURCE-ADDRESS-V1 "):
@@ -180,7 +242,7 @@ def match(markers, events):
             raise ValueError(f"overlapping Present markers on PID/TID {pid}/{tid}")
 
         def inside(event, span):
-            if event["kind"] == "SOURCE_IDENTITY":
+            if event["kind"] in ("SOURCE_IDENTITY", "ALLOCATION"):
                 return False
             return ((event["pid"], event["tid"]) == (pid, tid)
                     and span[0] <= event["qpc"][0] <= event["qpc"][1] <= span[1])
@@ -262,6 +324,7 @@ def main():
             windowed = {event["line"] for request in requests for event in request["records"]}
             report = dict(status="candidates only; allocation lifetime and request identity require evidence",
                           requests=requests, source_identity_pairs=source_identity_pairs(events),
+                          allocation_lifetimes=allocation_lifetimes(events),
                           outside_request_windows=[
                               event for event in events if event["line"] not in windowed])
     except (OSError, ValueError, AttributeError, struct.error) as error:
