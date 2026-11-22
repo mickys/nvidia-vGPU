@@ -31,11 +31,47 @@ param(
 
     # Require the exact display instance to register this verified WGL ICD.
     [Parameter(ParameterSetName='Package')]
-    [switch]$RequireRegisteredWgl
+    [switch]$RequireRegisteredWgl,
+
+    # Add same-handle NT path and SHA-256 receipts for the WDDM Firefox DLLs.
+    [Parameter(ParameterSetName='Package')]
+    [switch]$IncludeStoreNtPaths
 )
 
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
+
+function Get-OpenFileNtReceipt([string]$Path) {
+    if (-not ('StoreNtPath' -as [type])) {
+        Add-Type -TypeDefinition @'
+using System;
+using System.ComponentModel;
+using System.IO;
+using System.Runtime.InteropServices;
+using System.Security.Cryptography;
+using System.Text;
+using Microsoft.Win32.SafeHandles;
+public static class StoreNtPath {
+    private const uint VOLUME_NAME_NT = 2;
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern uint GetFinalPathNameByHandleW(SafeFileHandle handle, StringBuilder path, uint length, uint flags);
+    public static string[] Read(string path) {
+        using (var file = new FileStream(path, FileMode.Open, FileAccess.Read,
+                                         FileShare.ReadWrite | FileShare.Delete)) {
+            var buffer = new StringBuilder(32768);
+            uint length = GetFinalPathNameByHandleW(file.SafeFileHandle, buffer, (uint)buffer.Capacity, VOLUME_NAME_NT);
+            if (length == 0) throw new Win32Exception(Marshal.GetLastWin32Error());
+            if (length >= buffer.Capacity) throw new IOException("NT path exceeds receipt buffer");
+            using (var sha = SHA256.Create()) {
+                return new [] { buffer.ToString(), BitConverter.ToString(sha.ComputeHash(file)).Replace("-", "") };
+            }
+        }
+    }
+}
+'@
+    }
+    [StoreNtPath]::Read($Path)
+}
 
 function Confirm-RegisteredWgl([string]$ExpectedIcd) {
     $properties = @(Get-PnpDeviceProperty -InstanceId $InstanceId -KeyName DEVPKEY_Device_Driver)
@@ -96,9 +132,20 @@ function Confirm-StorePackage {
     if ($RequireRegisteredWgl -and $icdName -notin $payload) {
         throw "Missing expected ICD payload in $mediaInf"
     }
+    $firefoxDlls = @('osvgpu-wddm-umd.dll', 'osvgpu-shader-compiler.dll')
+    if ($IncludeStoreNtPaths -and ($Package -ne 'wddm' -or
+        @($firefoxDlls | Where-Object { $_ -notin $payload }).Count)) {
+        throw '-IncludeStoreNtPaths requires both Firefox DLLs in the WDDM package'
+    }
     foreach ($name in (@($infName, $catName) + $payload)) {
         $expected = (Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path $VerifiedPackageDirectory $name)).Hash
-        $actual = (Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path $storeDirectory $name)).Hash
+        if ($IncludeStoreNtPaths -and $name -in $firefoxDlls) {
+            $receipt = Get-OpenFileNtReceipt (Join-Path $storeDirectory $name)
+            $actual = $receipt[1]
+            "StoreNtPathFile=$name NtPath=$($receipt[0]) SHA256=$actual"
+        } else {
+            $actual = (Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path $storeDirectory $name)).Hash
+        }
         "PackageFile=$name SHA256=$actual ExpectedSHA256=$expected"
         if ($actual -ne $expected) { throw "Hash mismatch for $PublishedInf $name" }
     }
