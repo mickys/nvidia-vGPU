@@ -14,7 +14,7 @@
  /*
   *
   *  Draw a gear wheel.  You'll probably want to call this function when
-@@ -263,19 +256,31 @@
+@@ -263,19 +256,32 @@
  }
 
 
@@ -29,6 +29,7 @@
 +}
 +
 +#define CHECK(call) do { call; check_gl(#call); } while (0)
++#include "wgl-identity.inc"
 +
  /* new window size or exposure */
  static void
@@ -53,7 +54,7 @@
  }
 
 
-@@ -287,11 +292,11 @@
+@@ -287,11 +293,11 @@
     static GLfloat green[4] = { 0.0, 0.8, 0.2, 1.0 };
     static GLfloat blue[4] = { 0.2, 0.2, 1.0, 1.0 };
 
@@ -70,7 +71,7 @@
     if (use_srgb) {
        glEnable(GL_FRAMEBUFFER_SRGB);
     }
-@@ -327,7 +332,8 @@
+@@ -327,7 +333,8 @@
        PostQuitMessage(0);
        return 0;
     case WM_SIZE:
@@ -80,7 +81,7 @@
        return 0;
     case WM_KEYDOWN:
        if (wParam == VK_LEFT)
-@@ -394,7 +400,7 @@
+@@ -394,7 +401,7 @@
     wc.lpszClassName = name;
     if (!RegisterClass(&wc)) {
        printf("failed to register class\n");
@@ -89,7 +90,7 @@
     }
 
     dwExStyle = WS_EX_APPWINDOW | WS_EX_WINDOWEDGE;
-@@ -408,17 +414,51 @@
+@@ -408,17 +415,52 @@
                                 winrect.bottom - winrect.top,
                                 NULL, NULL, hInst, NULL))) {
        printf("failed to create window\n");
@@ -145,12 +146,13 @@
 +      printf("Module %s=%s\n", modules[i], len && len < sizeof(path) ? path : "(absent)");
 +   }
 +   printf("ContextRenderer=%s\n", glGetString(GL_RENDERER));
++   native_identity(!!(selected.dwFlags & PFD_GENERIC_FORMAT));
 +   if (!(selected.dwFlags & PFD_GENERIC_FORMAT) && !GetModuleHandleA("osvgpu-gl-icd.dll"))
 +      exit(15);
 
     if (use_srgb) {
        /* We can't query/use extension functions until after we've
-@@ -449,7 +489,7 @@
+@@ -449,7 +491,7 @@
        if (!wglChoosePixelFormatARB_func(hDC, int_attribs, float_attribs, 1,
                                          &pixelFormat, &numFormats)) {
           printf("wglChoosePixelFormatARB failed\n");
@@ -159,7 +161,7 @@
        }
        assert(numFormats > 0);
        printf("Chose sRGB pixel format %d (0x%x)\n", pixelFormat, pixelFormat);
-@@ -470,24 +510,24 @@
+@@ -470,24 +512,24 @@
                                    winrect.bottom - winrect.top,
                                    NULL, NULL, hInst, NULL))) {
           printf("failed to create window\n");
@@ -189,7 +191,7 @@
        }
     }
 
-@@ -497,36 +537,7 @@
+@@ -497,36 +539,7 @@
  }
 
 
@@ -227,7 +229,7 @@
 
 
  int
-@@ -535,12 +546,17 @@
+@@ -535,12 +548,17 @@
     int i;
     GLboolean printInfo = GL_FALSE;
 
@@ -245,7 +247,7 @@
        else if (strcmp(argv[i], "-h") == 0) {
           usage();
        }
-@@ -553,8 +569,10 @@
+@@ -553,8 +571,10 @@
        }
     }
 
@@ -256,7 +258,7 @@
 
     if (printInfo) {
        printf("GL_RENDERER   = %s\n", (char *) glGetString(GL_RENDERER));
-@@ -563,14 +581,19 @@
+@@ -563,14 +583,19 @@
        printf("GL_EXTENSIONS = %s\n", (char *) glGetString(GL_EXTENSIONS));
     }
 

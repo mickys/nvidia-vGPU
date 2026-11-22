@@ -6476,6 +6476,12 @@ const char *WINAPI wgl_extensions_ext()
 }
 
 #define ICD extern "C" __declspec(dllexport)
+/* Diagnostic address source: the OpenGL 1.1 client dispatch table returned
+ * to opengl32 by DrvSetContext, rather than opengl32's import trampoline. */
+ICD PROC APIENTRY OsvgpuRendererDispatchAddress()
+{
+    return dispatch().slots[OSVGPU_GL_GET_STRING];
+}
 
 ICD LONG APIENTRY DrvDescribePixelFormat(HDC, LONG index, ULONG bytes,
                                          PIXELFORMATDESCRIPTOR *out)
