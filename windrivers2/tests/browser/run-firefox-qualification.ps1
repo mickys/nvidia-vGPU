@@ -425,6 +425,20 @@ try {
                 parent = $gpu[0].ParentProcessId }
         } | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $receiptPath -Encoding UTF8
     }
+    $moduleReceiptHash = $null
+    $moduleReceiptStatus = 'worker-absent-or-ambiguous'
+    if ($gpu.Count -eq 1) {
+        $moduleReceipt = Join-Path $out 'module-receipt.json'
+        try {
+            & (Join-Path $PSScriptRoot '..\..\tools\capture-firefox-module-receipt.ps1') `
+                -ProcessId $gpu[0].ProcessId -OutputPath $moduleReceipt
+            $moduleReceiptHash = (Get-FileHash -LiteralPath $moduleReceipt -Algorithm SHA256).Hash.ToLowerInvariant()
+            $moduleReceiptStatus = 'captured'
+        } catch {
+            $moduleReceiptStatus = 'collection-failed'
+            $_.Exception.Message | Set-Content -LiteralPath (Join-Path $out 'module-receipt-error.txt') -Encoding UTF8
+        }
+    }
     # Collect the browser result even when the browser has no unique GPU child.
     $job = Start-Job -ArgumentList $out -ScriptBlock {
         param($directory)
@@ -473,6 +487,8 @@ try {
         ownerCreatedUtc = $browser.StartTime.ToUniversalTime().ToString('o')
         device = $device
         dpiAwareness = $dpiAwareness
+        moduleReceiptStatus = $moduleReceiptStatus
+        moduleReceiptSha256 = $moduleReceiptHash
     } | ConvertTo-Json | Set-Content "$out\capture-run.json" -Encoding UTF8
     $invoke.Invoke()
     $firstDeadline = [DateTime]::UtcNow.AddSeconds(8)

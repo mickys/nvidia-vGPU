@@ -164,6 +164,26 @@ A blocked WebGL context retains its failure in `workload.json`. A passed
 page and a successful capture still require the strict join and the renderer,
 readback and visible-canvas checks before claiming hardware WebGL.
 
+For a strict offline module join, retain the complete `capture-browser-etw.ps1`
+directory (`kernel.etl`, `ci.evtx`, both XML exports, `capture.json`,
+`launch.json`, and `launch-receipt.json`). Generate `modules.json` with
+`ingest-browser-etw.py` from that directory. Supply `--trace-capture` with
+that directory, `--module-bundle` with `modules.json`, `--module-receipt`
+with the runner's `module-receipt.json`, `--expected-luid` with the hardware
+LUID, and `--package-pin` with a separate trusted JSON artifact:
+
+```json
+{"source":"trusted-package-pin-v1","modules":{"osvgpu-wddm-umd.dll":{"path":"\\\\Device\\\\HarddiskVolume3\\\\Driver\\\\osvgpu-wddm-umd.dll","sha256":"<64 lowercase hex digits>"},"osvgpu-shader-compiler.dll":{"path":"\\\\Device\\\\HarddiskVolume3\\\\Driver\\\\osvgpu-shader-compiler.dll","sha256":"<64 lowercase hex digits>"}}}
+```
+
+Authenticate and retain that pin through the signing or package-delivery
+channel before capture. The checker compares it with regenerated trace records
+and the independent live-process receipt. A capture-directory edit cannot
+change the expected module identity. A successful offline join establishes
+consistency of these trusted inputs; it does not prove native execution or
+loaded-memory bytes. Keep the native process, image and policy evidence for
+those claims.
+
 ## Rebuild the Windows shader compiler
 
 The standalone build uses Mesa 26.3.0
@@ -407,3 +427,22 @@ serialized exports agree. It does not establish module admission, adapter
 selection, signed image identity, or WebGL success. Missing birth or CI
 brackets leave the result incomplete. Keep the raw ETL and EVTX for independent
 review; XML alone cannot authenticate its own origin.
+
+For a strict offline Firefox engine and module join, first produce the
+normalized module bundle with `ingest-browser-etw.py` from the verified raw
+capture, then pass it to `check_firefox_gpu_activity.py` with
+`--module-bundle bundle.json --module-receipt module-receipt.json --expected-luid HIGH:LOW` alongside its usual
+desktop, process, engine, and capture arguments. This mode requires positive
+engine activity only on the selected NVIDIA adapter, a matching traced GPU
+worker birth, and a live API module observation for the expected UMD and shader compiler
+in that worker before the workload. The normal runner saves `module-receipt.json`
+from `GetProcessTimes`, `QueryFullProcessImageName`, `EnumProcessModulesEx`,
+`GetModuleInformation`, and `GetModuleFileNameEx`, plus separate Authenticode
+status and installed-file SHA-256. The capture-run digest binds that receipt
+to the runner output. The offline join checks the process birth, exact NT
+module path and base against ETW, and installed-file hashes against the
+expected inventory. A file hash does not measure mapped memory bytes.
+The expected inventory and receipt need independent review against trusted
+installation media; editing both files can fabricate a portable replay.
+Rejections are evidence failures; a portable replay does not qualify a
+native browser run.

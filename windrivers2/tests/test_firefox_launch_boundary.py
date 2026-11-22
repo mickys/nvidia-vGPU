@@ -84,6 +84,10 @@ class Boundary(unittest.TestCase):
         result = subprocess.run(command, capture_output=True, text=True)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn('evidence=launch_boundary', result.stdout)
+        incomplete = subprocess.run(command + ['--require-native-receipt'],
+                                    capture_output=True, text=True)
+        self.assertEqual(incomplete.returncode, 1)
+        self.assertIn('independent launch receipt required', incomplete.stderr)
         for path in (*raw_files.values(), kernel_path, ci_path):
             original = path.read_bytes()
             path.write_bytes(original + b'x')

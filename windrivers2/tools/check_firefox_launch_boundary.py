@@ -113,32 +113,42 @@ def check(capture, journal, kernel_lines, ci_lines, raw_digests=None):
             'boot': journal['boot'], 'ci_records': len(ids)}
 
 
+def verify_launch_files(capture_path, journal_path, kernel_path, ci_path, *, require_native_receipt=False):
+    """Validate the raw capture, XML digests, launch identity, and CI brackets."""
+    capture = json.loads(capture_path.read_text(encoding='utf-8-sig'))
+    verify_raw(capture_path.parent, capture)
+    journal = json.loads(journal_path.read_text(encoding='utf-8-sig'))
+    if require_native_receipt:
+        require('receipt_sha256' in journal, 'independent launch receipt required')
+    if 'receipt_sha256' in journal:
+        receipt_path = journal_path.parent / 'launch-receipt.json'
+        receipt_bytes = receipt_path.read_bytes()
+        require(hashlib.sha256(receipt_bytes).hexdigest() == journal['receipt_sha256'],
+                'launch receipt digest mismatch')
+        receipt = json.loads(receipt_bytes.decode('utf-8-sig'))
+        require(receipt['source'] == 'Win32_Process snapshot before workload' and
+                receipt['root']['session'] == receipt['worker']['session'] == journal['session'] and
+                receipt['worker']['parent'] == receipt['root']['pid'] and
+                all(receipt[role][key] == journal[role][key]
+                    for role in ('root', 'worker') for key in ('pid', 'create_time', 'image')),
+                'launch receipt disagrees with journal')
+    kernel = verified_text(kernel_path.parent, kernel_path.name, capture['kernel_sha256'])
+    ci = verified_text(ci_path.parent, ci_path.name, capture['ci_sha256'])
+    result = check(capture, journal,
+                   kernel, ci, {name: capture[name + '_sha256'].lower()
+                                for name in ('kernel', 'ci')})
+    return capture, journal, result
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ('capture', 'journal', 'kernel', 'ci'):
         parser.add_argument('--' + name, type=Path, required=True)
+    parser.add_argument('--require-native-receipt', action='store_true')
     args = parser.parse_args()
     try:
-        capture = json.loads(args.capture.read_text(encoding='utf-8-sig'))
-        verify_raw(args.capture.parent, capture)
-        journal = json.loads(args.journal.read_text(encoding='utf-8-sig'))
-        if 'receipt_sha256' in journal:
-            receipt_path = args.journal.parent / 'launch-receipt.json'
-            receipt_bytes = receipt_path.read_bytes()
-            require(hashlib.sha256(receipt_bytes).hexdigest() == journal['receipt_sha256'],
-                    'launch receipt digest mismatch')
-            receipt = json.loads(receipt_bytes.decode('utf-8-sig'))
-            require(receipt['source'] == 'Win32_Process snapshot before workload' and
-                    receipt['root']['session'] == receipt['worker']['session'] == journal['session'] and
-                    receipt['worker']['parent'] == receipt['root']['pid'] and
-                    all(receipt[role][key] == journal[role][key]
-                        for role in ('root', 'worker') for key in ('pid', 'create_time', 'image')),
-                    'launch receipt disagrees with journal')
-        kernel = verified_text(args.kernel.parent, args.kernel.name, capture['kernel_sha256'])
-        ci = verified_text(args.ci.parent, args.ci.name, capture['ci_sha256'])
-        result = check(capture, journal,
-                       kernel, ci, {name: capture[name + '_sha256'].lower()
-                                    for name in ('kernel', 'ci')})
+        _, _, result = verify_launch_files(args.capture, args.journal, args.kernel, args.ci,
+                                           require_native_receipt=args.require_native_receipt)
     except (ValueError, KeyError, OSError, TypeError, AttributeError, ET.ParseError) as error:
         parser.exit(1, f'evidence=incomplete: {error}\n')
     print(json.dumps(result, sort_keys=True))
