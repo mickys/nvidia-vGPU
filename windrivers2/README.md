@@ -75,6 +75,37 @@ for the limits of these records.
 Run the regression checks on Windows with
 `powershell.exe -NoProfile -NonInteractive -File .\windrivers2\tests\test_capture_wddm_pnp.ps1`.
 
+## Opt-in native browser ETW collector
+
+The PowerShell `tools/capture-browser-etw.ps1` remains the default capture path.
+To build the standalone native collector on the host, use a fresh run directory
+under workspace `tmp/runs/` and keep all temporary files there:
+
+```sh
+export TMPDIR=/root/.t3/worktrees/vgpu-drivers/tmp/runs/G03/my-capture-build
+export TMP="$TMPDIR" TEMP="$TMPDIR"
+mkdir -p "$TMPDIR"
+make -C windrivers2 native-etw-collector \
+  NATIVE_ETW_RUN_DIR="$TMPDIR" NATIVE_ETW_OUTPUT="$TMPDIR/native-collector.exe"
+```
+
+The build requires x86_64 MinGW GCC and Windows import libraries for
+Advapi32, Wevtapi, Ole32, and Bcrypt. Run the executable from an elevated
+Windows console with Code Integrity Operational enabled:
+
+```text
+native-collector.exe --output NEW_DIRECTORY browser-etl-loss.exe [--duration-seconds N]
+```
+
+Without a duration, launch and close the browser from the interactive session,
+then press Enter in the collector console (30-minute limit). The output
+is a new directory containing session and stop identity receipts, ETL loss
+counters, UTC/QPC clock evidence, and, only on complete capture, ETL and CI
+exports plus final `capture.json`. Exit 0 requires an owned logger stop,
+loss-free ETL, and Code Integrity bookmarks spanning the capture. A missing
+post bookmark leaves partial evidence (`etl-evidence.json` and `clock.json`)
+and exits 1; do not treat that as CI continuity qualification.
+
 ## Earlier qualification
 
 Test-signed build .324 reached Code 0 on G04 with the experimental WDDM KMD

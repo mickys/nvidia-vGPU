@@ -2,7 +2,7 @@ CC ?= gcc
 CFLAGS ?= -std=c11 -Wall -Wextra -Werror -Iinclude
 BUILD := build
 
-.PHONY: test test-umd win wddm-check wddm wddm-package wddm-release wgl-extension-package verify-package-certs wddm-status wddm-umd-probe clean FORCE
+.PHONY: native-etw-collector test test-umd win wddm-check wddm wddm-package wddm-release wgl-extension-package verify-package-certs wddm-status wddm-umd-probe clean FORCE
 
 FORCE:
 
@@ -50,6 +50,23 @@ $(BUILD)/test_ioctl_access: tests/test_ioctl_access.c include/osvgpu/ioctl.h
 	$(CC) $(CFLAGS) -o $@ tests/test_ioctl_access.c
 
 WINCC := x86_64-w64-mingw32-gcc
+# Opt-in host build. Keep the binary and compiler temporaries in one run directory.
+native-etw-collector:
+	@set -eu; \
+	case "$(NATIVE_ETW_RUN_DIR)" in /*) ;; *) echo "Set absolute NATIVE_ETW_RUN_DIR" >&2; exit 2;; esac; \
+	case "$(NATIVE_ETW_OUTPUT)" in /*) ;; *) echo "Set absolute NATIVE_ETW_OUTPUT" >&2; exit 2;; esac; \
+	run_dir=$$(realpath -e -- "$(NATIVE_ETW_RUN_DIR)"); \
+	case "$$run_dir" in /root/.t3/worktrees/vgpu-drivers/tmp/runs/*) ;; *) echo "Run directory must be under workspace tmp/runs" >&2; exit 2;; esac; \
+	output=$$(realpath -m -- "$(NATIVE_ETW_OUTPUT)"); \
+	case "$$output" in "$$run_dir"/*) ;; *) echo "Output must be inside NATIVE_ETW_RUN_DIR" >&2; exit 2;; esac; \
+	test -d "$$(dirname -- "$$output")" || { echo "Output directory does not exist" >&2; exit 2; }; \
+	for temp_dir in "$(TMPDIR)" "$(TMP)" "$(TEMP)"; do \
+		case "$$temp_dir" in /*) ;; *) echo "Set absolute TMPDIR, TMP, and TEMP" >&2; exit 2;; esac; \
+		resolved=$$(realpath -e -- "$$temp_dir"); \
+		case "$$resolved" in "$$run_dir"|"$$run_dir"/*) ;; *) echo "Temp paths must be inside NATIVE_ETW_RUN_DIR" >&2; exit 2;; esac; \
+	done; \
+	$(WINCC) -std=c11 -Wall -Wextra -Werror -municode -o "$$output" tools/native-collector.c -ladvapi32 -lwevtapi -lole32 -lbcrypt
+
 WINCXX := x86_64-w64-mingw32-g++
 WINCFLAGS := -std=c11 -Wall -Wextra -Werror -Iinclude -I/usr/x86_64-w64-mingw32/include/ddk -ffreestanding -fno-stack-protector -fno-builtin -mno-stack-arg-probe
 
