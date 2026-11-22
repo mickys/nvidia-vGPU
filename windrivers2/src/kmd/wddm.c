@@ -1537,6 +1537,54 @@ static NTSTATUS osvgpu_wddm_setup_objects(osvgpu_wddm_adapter *adapter)
                                       sizeof(capture));
         }
 #endif
+#if OSVGPU_DIAGNOSTIC_FN80_PROFILE && !OSVGPU_DIAGNOSTIC_FN51_FRAMEBUFFER
+#error Fn80 profile diagnostic requires the same-attempt Fn51 capture
+#endif
+#if OSVGPU_DIAGNOSTIC_FN80_PROFILE
+        /* Read-only profile query, after Fn51 has been captured and acknowledged.
+         * A host rejection is diagnostic; a poisoned transport still blocks Start. */
+        {
+            struct {
+                ULONG version;
+                ULONG start_attempt;
+                ULONGLONG time_100ns;
+                ULONG exchange_status;
+                ULONG transport_poisoned;
+                UCHAR header[OSVGPU_RPC_HEADER_BYTES];
+                UCHAR payload[8 + OSVGPU_FB_PROFILE_BYTES];
+            } capture = {0};
+            LARGE_INTEGER now;
+            const ULONG sequence = 0x80000005u;
+
+            capture.version = 1;
+            capture.start_attempt = (ULONG)InterlockedCompareExchange(
+                &osvgpu_wddm_start_attempt_id, 0, 0);
+            if (osvgpu_encode_fb_profile_query(adapter->message_page, PAGE_SIZE,
+                                               sequence) != OSVGPU_OK)
+                return STATUS_DATA_ERROR;
+            KeMemoryBarrier();
+            status = osvgpu_wddm_rpc_exchange(adapter,
+                OSVGPU_FN_GET_CONSOLIDATED_STATIC_INFO,
+                OSVGPU_FB_PROFILE_MESSAGE, sequence);
+            KeQuerySystemTimePrecise(&now);
+            capture.time_100ns = (ULONGLONG)now.QuadPart;
+            capture.exchange_status = (ULONG)status;
+            capture.transport_poisoned = adapter->rpc_poisoned != FALSE;
+            if (NT_SUCCESS(status)) {
+                /* rpc_exchange matched version, signature, length, function,
+                 * sequence and result before acknowledging the reply. */
+                RtlCopyMemory(capture.header, adapter->message_page,
+                              sizeof(capture.header));
+                RtlCopyMemory(capture.payload,
+                              (PUCHAR)adapter->message_page + OSVGPU_RPC_HEADER_BYTES,
+                              sizeof(capture.payload));
+            }
+            osvgpu_wddm_record_binary(L"Fn80FramebufferProfileReplyTrace",
+                                      &capture, sizeof(capture));
+            if (adapter->rpc_poisoned)
+                return status;
+        }
+#endif
         adapter->object_stage = 4;
     }
     return STATUS_SUCCESS;
