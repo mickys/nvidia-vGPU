@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Focused synthetic receipt controls for the Fn51/Fn80 pair validator."""
+import hashlib
 import importlib.util
 import struct
 import unittest
@@ -43,6 +44,21 @@ class PairTest(unittest.TestCase):
         a, b = receipt()
         struct.pack_into('<Q', b, 64, 9000 << 20)
         with self.assertRaises(ValueError): pair.validate(a, b)
+
+    def test_boot_scope_rejects_stale_fn51_even_with_matching_attempt(self):
+        a, b = receipt()
+        scope = dict(boot_id_before='boot-b', boot_id_after='boot-b',
+                     boot_time_100ns=90, start_floor_100ns=95, capture_end_100ns=110,
+                     expected_sys_sha256='b' * 64, loaded_sys_sha256='b' * 64,
+                     loaded_sys_path=r'C:\Windows\driver.sys', selected_oem_inf='oem42.inf',
+                     device_problem_code=0, fn51_sha256=hashlib.sha256(a).hexdigest(),
+                     fn80_sha256=hashlib.sha256(b).hexdigest())
+        self.assertTrue(pair.validate_capture(a, b, scope)['paired'])
+        struct.pack_into('<Q', a, 8, 89)
+        scope['fn51_sha256'] = hashlib.sha256(a).hexdigest()
+        self.assertTrue(pair.validate(a, b)['paired'])
+        with self.assertRaisesRegex(ValueError, 'outside the observed boot'):
+            pair.validate_capture(a, b, scope)
 
     def test_failure_and_poison_are_unpaired(self):
         a, b = receipt()

@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Validate raw Fn51/Fn80 REG_BINARY values from one StartDevice attempt."""
 import argparse
+import hashlib
 import json
 import struct
 from pathlib import Path
@@ -52,12 +53,50 @@ def validate(fn51, fn80):
     return outcome
 
 
+def validate_capture(fn51, fn80, scope):
+    """Check supplied scope values for inconsistency without authenticating receipts."""
+    for name, data in (('fn51', fn51), ('fn80', fn80)):
+        if scope[name + '_sha256'].lower() != hashlib.sha256(data).hexdigest():
+            raise ValueError(f'{name} capture digest mismatch')
+    if not scope['boot_id_before'] or scope['boot_id_before'] != scope['boot_id_after']:
+        raise ValueError('boot changed during the trial')
+    if not (scope['expected_sys_sha256'].lower() == scope['loaded_sys_sha256'].lower() and
+            len(scope['expected_sys_sha256']) == 64 and
+            all(c in '0123456789abcdef' for c in scope['expected_sys_sha256'].lower())):
+        raise ValueError('loaded SYS digest mismatch')
+    if (not scope['loaded_sys_path'] or not scope['selected_oem_inf'] or
+            type(scope['device_problem_code']) is not int):
+        raise ValueError('missing device or driver identity')
+    outcome = validate(fn51, fn80)
+    boot_time, start_floor, capture_end = (
+        scope[name] for name in ('boot_time_100ns', 'start_floor_100ns', 'capture_end_100ns'))
+    if any(type(value) is not int or not 0 < value <= U64_MAX
+           for value in (boot_time, start_floor, capture_end)):
+        raise ValueError('invalid capture window')
+    if not (max(boot_time, start_floor) <=
+            outcome['fn51_time_100ns'] <= outcome['fn80_time_100ns'] <=
+            capture_end):
+        raise ValueError('reply outside the observed boot and Start window')
+    return outcome
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('fn51', type=Path, help='raw Fn51FramebufferReplyTrace REG_BINARY')
     parser.add_argument('fn80', type=Path, help='raw Fn80FramebufferProfileReplyTrace REG_BINARY')
+    parser.add_argument('--scope', type=Path, help='capture scope from independent boot and driver receipts')
     args = parser.parse_args()
-    print(json.dumps(validate(args.fn51.read_bytes(), args.fn80.read_bytes()), indent=2))
+    try:
+        fn51, fn80 = args.fn51.read_bytes(), args.fn80.read_bytes()
+        if args.scope:
+            scope = json.loads(args.scope.read_text(encoding='utf-8-sig'))
+            outcome = validate_capture(fn51, fn80, scope)
+        else:
+            outcome = validate(fn51, fn80)
+        outcome['evidence'] = 'offline_receipt_consistency' if args.scope else 'offline_wire_check'
+    except (ValueError, KeyError, OSError, TypeError, AttributeError) as error:
+        parser.exit(1, f'inconclusive capture: {error}\n')
+    print(json.dumps(outcome, indent=2))
 
 
 if __name__ == '__main__':
