@@ -451,7 +451,7 @@ static void check_vidpn_timing(void)
     PDXGKDDI_SETVIDPNSOURCEVISIBILITY visibility = osvgpu_wddm_set_vidpn_source_visibility;
     PDXGKDDI_SETVIDPNSOURCEADDRESS bind = osvgpu_wddm_set_vidpn_source_address;
     DXGKARG_SETVIDPNSOURCEVISIBILITY visible = { .Visible = TRUE };
-    DXGKARG_SETVIDPNSOURCEADDRESS address = {0};
+    DXGKARG_SETVIDPNSOURCEADDRESS address = {.PrimarySegment = OSVGPU_APERTURE_SEGMENT_ID};
     DXGKARG_COMMITVIDPN power = functional;
     DXGKARG_GETSCANLINE scanline = {0};
     osvgpu_wddm_allocation primary = {0};
@@ -640,7 +640,7 @@ static void check_vsync(void)
     PDXGKDDI_SETVIDPNSOURCEADDRESS bind = osvgpu_wddm_set_vidpn_source_address;
     PDXGKDDI_COMMITVIDPN commit = osvgpu_wddm_commit_vidpn;
     DXGKARG_GETSCANLINE scanline = {0};
-    DXGKARG_SETVIDPNSOURCEADDRESS address = {0};
+    DXGKARG_SETVIDPNSOURCEADDRESS address = {.PrimarySegment = OSVGPU_APERTURE_SEGMENT_ID};
     DXGKARG_COMMITVIDPN empty = {0};
     osvgpu_wddm_allocation first = {0}, second = {0};
 
@@ -889,6 +889,7 @@ static void check_primary_interleave(void)
     b.backing_system_address = &b;
     DXGKARG_SETVIDPNSOURCEADDRESS mode = {
         .hAllocation = &a, .PrimaryAddress.QuadPart = 0x1000,
+        .PrimarySegment = OSVGPU_APERTURE_SEGMENT_ID,
     };
     CHECK(osvgpu_wddm_set_vidpn_source_address(&adapter, &mode) == STATUS_SUCCESS);
     concurrent_adapter = &adapter;
