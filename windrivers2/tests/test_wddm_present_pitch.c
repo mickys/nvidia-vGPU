@@ -882,6 +882,14 @@ static void check_source_address(osvgpu_wddm_adapter *adapter,
     CHECK(osvgpu_wddm_primary_offset(&adapter->primary_binding) == mode_address);
     CHECK(osvgpu_wddm_primary_allocation(&adapter->primary_binding) == primary);
 
+    args.PrimarySegment = OSVGPU_APERTURE_SEGMENT_ID + 1;
+    args.PrimaryAddress.QuadPart = 0x3000;
+    args.hAllocation = other;
+    CHECK(callback(adapter, &args) == STATUS_INVALID_PARAMETER);
+    CHECK(osvgpu_wddm_primary_offset(&adapter->primary_binding) == mode_address);
+    CHECK(osvgpu_wddm_primary_allocation(&adapter->primary_binding) == primary);
+    args.PrimarySegment = OSVGPU_APERTURE_SEGMENT_ID;
+
     args.PrimaryAddress.QuadPart = 0x2000;
     args.hAllocation = other;
     args.Flags.Value = 0;

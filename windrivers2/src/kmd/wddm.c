@@ -4637,6 +4637,7 @@ static NTSTATUS APIENTRY osvgpu_wddm_set_vidpn_source_address(
     }
     if (allocation != NULL &&
         (allocation->magic != OSVGPU_WDDM_ALLOCATION_MAGIC ||
+         args->PrimarySegment != OSVGPU_APERTURE_SEGMENT_ID ||
          allocation->desc.format != OSVGPU_ESCAPE_FORMAT_B8G8R8A8_UNORM ||
          allocation->backing_system_address == NULL)) {
         status = STATUS_INVALID_PARAMETER;
