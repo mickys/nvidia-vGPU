@@ -148,10 +148,20 @@ def live_start(starts, stops, tick, field, value):
     if not changes or any(qpc == tick for qpc, _, _ in changes):
         return None
     changes.sort(key=lambda entry: entry[0])
-    if len(changes) > 1 and (changes[-2][0] == changes[-1][0] or
-                             changes[-2][1] == changes[-1][1]):
-        return None
-    return changes[-1][2] if changes[-1][1] == 0 else None
+    live = None
+    previous_tick = None
+    for qpc, kind, row in changes:
+        if qpc == previous_tick:
+            return None
+        if kind == 0:
+            # A handle-only stop cannot identify which overlapping lifetime ended.
+            if live is not None:
+                return None
+            live = row
+        else:
+            live = None
+        previous_tick = qpc
+    return live
 
 
 def correlate(events, trace, begin, end, pid, tid, present):
