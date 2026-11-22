@@ -6002,7 +6002,7 @@ typedef struct osvgpu_wddm_allocation_event {
     ULONGLONG call_id, device_id, allocation_id;
     ULONG version, operation, pid, tid, status, count, index;
     ULONG input_flags, allocation_flags, backing_class, private_bytes;
-    ULONG reserved;
+    ULONG adapter_id;
 } osvgpu_wddm_allocation_event;
 
 C_ASSERT(sizeof(osvgpu_wddm_allocation_event) == 72);
@@ -6013,7 +6013,8 @@ static const GUID osvgpu_wddm_allocation_event_guid =
 static ULONGLONG osvgpu_wddm_begin_allocation_trace(
     const osvgpu_wddm_adapter *adapter)
 {
-    if (!adapter || !ReadAcquire(&osvgpu_wddm_informational_etw_enabled) ||
+    if (!adapter || KeGetCurrentIrql() != PASSIVE_LEVEL ||
+        !ReadAcquire(&osvgpu_wddm_informational_etw_enabled) ||
         !adapter->dxgk.DxgkCbLogEtwEvent)
         return 0;
     return InterlockedIncrement64(&osvgpu_wddm_allocation_trace_sequence);
@@ -6028,7 +6029,8 @@ static void osvgpu_wddm_emit_allocation_trace(const osvgpu_wddm_adapter *adapter
         return;
     osvgpu_wddm_allocation_event event = {
         .call_id = call_id, .device_id = device ? device->trace_id : 0,
-        .version = 1, .operation = operation,
+        .version = 2, .operation = operation,
+        .adapter_id = adapter->source_address_trace_id,
         .pid = (ULONG)(ULONG_PTR)PsGetCurrentProcessId(),
         .tid = (ULONG)(ULONG_PTR)PsGetCurrentThreadId(),
         .status = (ULONG)status, .count = count, .index = index,

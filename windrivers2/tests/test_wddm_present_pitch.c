@@ -1249,8 +1249,8 @@ static VOID APIENTRY capture_allocation_event(const GUID *guid, UCHAR type,
     CHECK(type == 1 && bytes == sizeof(allocation_events[0]));
     CHECK(allocation_event_count < RTL_NUMBER_OF(allocation_events));
     osvgpu_wddm_allocation_event event = *(const osvgpu_wddm_allocation_event *)data;
-    CHECK(event.version == 1 && event.call_id && event.pid == 17 &&
-        event.tid == 23 && !event.reserved);
+    CHECK(event.version == 2 && event.call_id && event.pid == 17 &&
+        event.tid == 23 && event.adapter_id == 77);
     allocation_events[allocation_event_count++] = event;
 }
 
@@ -1259,6 +1259,7 @@ static void check_shared_lifetime(int producer_first, ULONG shared_format)
     ULONG message[8] = {0}, send[4] = {0};
     osvgpu_wddm_adapter adapter = {.message_page = message, .send_page = send};
     InitializeListHead(&adapter.allocations);
+    adapter.source_address_trace_id = 77;
 #if OSVGPU_EXPERIMENTAL_CLEAR_REFERENCE
     InitializeListHead(&adapter.clear_reference_allocations);
 #endif
