@@ -87,6 +87,13 @@
 #define OSVGPU_STATIC_INFO_PAYLOAD 0xf60u
 #define OSVGPU_STATIC_INFO_MESSAGE (OSVGPU_RPC_HEADER_BYTES + OSVGPU_STATIC_INFO_PAYLOAD)
 
+/* Function 80, VGX 0x23.05. Read the two framebuffer profile qwords
+ * from the consolidated static-info blob. The reply starts after the
+ * request's offset and byte count. */
+#define OSVGPU_FB_PROFILE_OFFSET 0x1458u
+#define OSVGPU_FB_PROFILE_BYTES 0x10u
+#define OSVGPU_FB_PROFILE_MESSAGE (OSVGPU_RPC_HEADER_BYTES + 8u + OSVGPU_FB_PROFILE_BYTES)
+
 /* Function 4. The live handler at file 0xe3590 accepts only length 0x58.
  * The first page number is the qword at message offset 0x58, past that
  * length and inside the 0x1000-byte copy the dispatcher makes for
@@ -2996,6 +3003,7 @@
 #define OSVGPU_FN_ALLOC_VIRTMEM 52u
 #define OSVGPU_FN_SET_PAGE_DIRECTORY 54u
 #define OSVGPU_FN_SET_GUEST_SYSTEM_INFO_EXT 64u
+#define OSVGPU_FN_GET_CONSOLIDATED_STATIC_INFO 80u
 #define OSVGPU_FN_CTRL_GPFIFO_SCHEDULE 97u
 #define OSVGPU_FN_CTRL_GET_WORK_SUBMIT_TOKEN 186u
 
@@ -3122,6 +3130,7 @@ int osvgpu_encode_subdevice(uint8_t *dst, size_t dst_bytes,
                             const osvgpu_subdevice *sub, uint32_t sequence);
 
 int osvgpu_encode_static_info(uint8_t *dst, size_t dst_bytes, uint32_t sequence);
+int osvgpu_encode_fb_profile_query(uint8_t *dst, size_t dst_bytes, uint32_t sequence);
 
 typedef struct osvgpu_alloc_memory {
     uint32_t h_client;

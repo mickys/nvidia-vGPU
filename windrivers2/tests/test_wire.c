@@ -280,6 +280,31 @@ static void test_static_info(void)
                OSVGPU_ERR_ARGUMENT);
 }
 
+static void test_fb_profile_query(void)
+{
+    static const uint8_t expected[0x38] = {
+        0x00, 0x00, 0x00, 0x03, 0x56, 0x52, 0x50, 0x43,
+        0x38, 0x00, 0x00, 0x00, 0x50, 0x00, 0x00, 0x00,
+        0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+        0x78, 0x56, 0x34, 0x12, 0x00, 0x00, 0x00, 0x00,
+        0x58, 0x14, 0x00, 0x00, 0x10, 0x00, 0x00, 0x00,
+    };
+    uint8_t msg[sizeof expected + 1];
+    size_t i;
+
+    memset(msg, 0xa5, sizeof msg);
+    expect_int("short fb profile", osvgpu_encode_fb_profile_query(
+                   msg, sizeof expected - 1, 0x12345678u), OSVGPU_ERR_RANGE);
+    for (i = 0; i < sizeof msg; i++)
+        expect_u32("short fb profile unchanged", msg[i], 0xa5u);
+    expect_int("null fb profile", osvgpu_encode_fb_profile_query(
+                   NULL, sizeof msg, 0x12345678u), OSVGPU_ERR_ARGUMENT);
+    expect_int("encode fb profile", osvgpu_encode_fb_profile_query(
+                   msg, sizeof msg, 0x12345678u), OSVGPU_OK);
+    expect_int("fb profile message bytes", memcmp(msg, expected, sizeof expected), 0);
+    expect_u32("fb profile tail unchanged", msg[sizeof expected], 0xa5u);
+}
+
 static void fill_memory(osvgpu_alloc_memory *mem)
 {
     mem->h_client = 0xc1d00001u;
@@ -8665,6 +8690,7 @@ int main(void)
     test_share_device();
     test_subdevice();
     test_static_info();
+    test_fb_profile_query();
     test_alloc_memory();
     test_alloc_memory_indirect();
     test_alloc_memory_depth_kinds();
