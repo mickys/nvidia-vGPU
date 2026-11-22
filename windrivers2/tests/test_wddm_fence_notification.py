@@ -117,6 +117,7 @@ static int completion_before_fault;
 static UINT preempted_fence, preempt_completed_fence;
 static void (*before_sync)(void);
 static osvgpu_wddm_adapter *preempt_race_adapter;
+static osvgpu_wddm_adapter *stop_race_adapter;
 
 static void notify(PVOID device, DXGKARGCB_NOTIFY_INTERRUPT_DATA *data)
 {
@@ -264,6 +265,55 @@ static NTSTATUS osvgpu_wddm_notify_completed_fence(osvgpu_wddm_adapter *, UINT *
 """
 
 REPLAY = r"""
+static void *stop_on_passive_thread(void *unused)
+{
+    (void)unused;
+    osvgpu_wddm_stop_graphics_completion(stop_race_adapter);
+    return NULL;
+}
+
+static void stop_during_head_report(void)
+{
+    pthread_t stop_thread;
+    assert(!pthread_create(&stop_thread, NULL, stop_on_passive_thread, NULL));
+    assert(!pthread_join(stop_thread, NULL));
+}
+
+static void stop_head_successor_race(osvgpu_wddm_adapter *adapter)
+{
+    const LONG64 identity = (2LL << 48) | (196LL << 32) | 7;
+    PEX_TIMER timer = adapter->graphics_completion_timer;
+    adapter->graphics_last_published_packet = identity;
+    adapter->graphics_publication = (osvgpu_wddm_publication){
+        .attempt = 17, .state = OSVGPU_PUBLICATION_POSTED,
+        .fence = 7, .expected_gpget = 3,
+    };
+    adapter->graphics_queue_count = 2;
+    adapter->graphics_queue[0].fence_id = 7;
+    adapter->graphics_queue[1].fence_id = 9;
+    stop_race_adapter = adapter;
+    before_sync = stop_during_head_report;
+    irql = 2;
+    osvgpu_wddm_graphics_completion_timer(timer, adapter);
+    irql = 0;
+    assert(!before_sync && timer_deleted == 1);
+    assert(!adapter->graphics_accepting_submissions && !adapter->graphics_completion_timer);
+    assert(adapter->graphics_stop_publication_valid &&
+           adapter->graphics_stop_publication.attempt == 17 &&
+           adapter->graphics_stop_publication.matched);
+    assert(adapter->graphics_stop_queue_count == 2 &&
+           adapter->graphics_stop_queue_fences[0] == 7 &&
+           adapter->graphics_stop_queue_fences[1] == 9);
+    assert(!adapter->graphics_queue_count && !next_start_calls &&
+           adapter->graphics_last_published_packet == identity &&
+           adapter->graphics_last_reported_fence_id <= 7);
+    adapter->graphics_publication.attempt = 18;
+    osvgpu_wddm_stop_graphics_completion(adapter);
+    assert(adapter->graphics_stop_publication.attempt == 17 &&
+           adapter->graphics_stop_queue_count == 2 && timer_deleted == 1);
+    puts("Stop during accepted head report preserves first publication and blocks successor");
+}
+
 static void *tick(void *context)
 {
     osvgpu_wddm_adapter *adapter = context;
@@ -744,6 +794,10 @@ int main(int argc, char **argv)
     };
     QUERY_FENCE query = {0};
     pthread_t timer;
+    if (argc > 1 && !strcmp(argv[1], "stop-head-successor-race")) {
+        stop_head_successor_race(&adapter);
+        return 0;
+    }
     if (argc > 1 && !strncmp(argv[1], "combined-", 9)) {
         combined(&adapter, push, &get, argv[1]);
         return 0;
@@ -923,6 +977,7 @@ if __name__ == "__main__":
         for mode in ("query-before-final-return", "query-after-final-return"):
             subprocess.run([binary, mode], check=True)
         subprocess.run([binary, "stale-generation"], check=True)
+        subprocess.run([binary, "stop-head-successor-race"], check=True)
         for mode in ("detached-success", "detached-sync-error", "detached-no-callback",
                      "detached-no-dpc", "deferred-preempt", "stop-preempt", "idle-preempt", "combined-normal",
                      "combined-overlap", "combined-stop-dma", "combined-stop-preempt",
