@@ -1,0 +1,22 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
+"""Extract current WDDM callback bodies for the opt-in C6 replay."""
+from pathlib import Path
+import re
+import sys
+
+source = Path(sys.argv[1]).read_text()
+for name in (
+    "osvgpu_wddm_describe_allocation", "osvgpu_wddm_rg32_render_slice",
+    "osvgpu_wddm_render_clear_only", "osvgpu_wddm_emit_draw",
+    "osvgpu_wddm_draw_write_access", "osvgpu_wddm_mrt_write_access",
+    "osvgpu_wddm_draw_render_slice", "osvgpu_wddm_render_draw",
+    "osvgpu_wddm_bc1_draw_allocation", "osvgpu_wddm_bc3_srgb_draw_allowed", "osvgpu_wddm_render_textured_private",
+    "osvgpu_wddm_render_textured_draw", "osvgpu_wddm_render_clear",
+    "osvgpu_wddm_patch_dma_buffer",
+):
+    match = re.search(r"^static [^\n]*\b" + name + r"\([^;]+?\n\{", source, re.M)
+    if not match:
+        assert name in ("osvgpu_wddm_rg32_render_slice", "osvgpu_wddm_draw_render_slice")
+        continue
+    print(source[match.start():source.index("\n}", match.end()) + 2])

@@ -174,6 +174,34 @@ $(BUILD)/test_wddm_present_pitch.exe: tests/test_wddm_present_pitch.c $(BUILD)/p
 	  $(BUILD)/test_wddm_present_pitch.obj $(BUILD)/wire-wddm.obj $(WIN_KERNEL32_IMPORT) \
 	  /usr/x86_64-w64-mingw32/lib/libmsvcrt.a
 
+# Offline, opt-in C6 replay using the current Render, Patch, and Submit bodies.
+.PHONY: test-wddm-c6-callbacks
+test-wddm-c6-callbacks: $(BUILD)/test_wddm_c6_callbacks.exe
+	$(WINDOWS_TEST_RUNNER) "$<"
+
+$(BUILD)/c6-types.inc: tests/extract_c6_types.py src/kmd/wddm.c
+	mkdir -p $(BUILD)
+	python3 $^ > $@
+
+$(BUILD)/c6-render.inc: tests/extract_c6_render.py src/kmd/wddm.c
+	mkdir -p $(BUILD)
+	python3 $^ > $@
+
+$(BUILD)/c6-queue.inc: tests/extract_c6_queue.py src/kmd/wddm.c
+	mkdir -p $(BUILD)
+	python3 $^ > $@
+
+# Force the opt-in branch even when the normal SYS configuration leaves it off.
+C6_WDDM_CFLAGS = $(WDDM_CFLAGS) -UOSVGPU_EXPERIMENTAL_CLEAR_REFERENCE -DOSVGPU_EXPERIMENTAL_CLEAR_REFERENCE=1 -DOSVGPU_OFFLINE_PROGRAM_CALLBACK_CHECK
+$(BUILD)/test_wddm_c6_callbacks.exe: tests/test_wddm_c6_callbacks.c $(BUILD)/c6-types.inc $(BUILD)/c6-render.inc $(BUILD)/c6-queue.inc src/shader.c src/wire.c src/draw.c include/osvgpu/draw.h include/osvgpu/texture.h
+	$(CLANG) $(C6_WDDM_CFLAGS) -O2 -mno-stack-arg-probe -I$(BUILD) -Isrc/kmd -c -o $(BUILD)/c6-callbacks.obj $<
+	$(CLANG) $(C6_WDDM_CFLAGS) -O2 -mno-stack-arg-probe -c -o $(BUILD)/c6-shader.obj src/shader.c
+	$(CLANG) $(C6_WDDM_CFLAGS) -O2 -mno-stack-arg-probe -c -o $(BUILD)/c6-wire.obj src/wire.c
+	$(CLANG) $(C6_WDDM_CFLAGS) -O2 -mno-stack-arg-probe -c -o $(BUILD)/c6-draw.obj src/draw.c
+	$(LLD_LINK) /entry:mainCRTStartup /subsystem:console /nodefaultlib /out:$@ \
+	  $(BUILD)/c6-callbacks.obj $(BUILD)/c6-shader.obj $(BUILD)/c6-wire.obj $(BUILD)/c6-draw.obj \
+	  $(WIN_KERNEL32_IMPORT) /usr/x86_64-w64-mingw32/lib/libmsvcrt.a
+
 # Link a real WDDM miniport image. The WDK display support library requires
 # BufferOverflowK.lib for its compiler security-cookie helpers.
 wddm: $(WDDM_OUTPUTS)

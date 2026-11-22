@@ -1,0 +1,5 @@
+# Opt-in C6 callback replay
+
+Run `make test-wddm-c6-callbacks` with `BUILD`, `SDK_SHARED`, `WDK_SHARED`, `WDK_KM`, and `WINDOWS_TEST_RUNNER` set for your environment. The target uses the current `src/kmd/wddm.c` callback bodies and forces the opt-in clear branch. Provide a private Wine runner and resource limits in the external run recipe. The clear command and descriptor are a 124-byte source array derived from the retained C6 replay fixture.
+
+The replay asserts exact 440-byte rendered DMA, its embedded host VA and generation, one mandatory Patch record, repeated Patch under changing VidMm placement, nonzero DMA start with an alternate CPU alias, invalidation after malformed Patch and a changed DMA byte, skipped Patch rejection, stale generation rejection, rebased Render after registration of a new generation and host VA, exact submitted push bytes, and modeled fence completion. It is an offline WDK callback fixture. It does not establish native VidSch rebasing, residency, or retirement lifetime.
