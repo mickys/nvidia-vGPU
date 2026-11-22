@@ -8506,6 +8506,10 @@ static NTSTATUS APIENTRY osvgpu_wddm_preempt_command(
         args->EngineOrdinal != 0 || args->Flags.Value != 0)
         return STATUS_INVALID_PARAMETER;
     KeAcquireSpinLock(&adapter->graphics_submit_lock, &old_irql);
+    if (!adapter->graphics_accepting_submissions) {
+        KeReleaseSpinLock(&adapter->graphics_submit_lock, old_irql);
+        return STATUS_DEVICE_NOT_READY;
+    }
     adapter->preempt_pending = TRUE;
     adapter->preempt_fence_id = args->PreemptionFenceId;
     InterlockedIncrement(&adapter->preempt_requests);

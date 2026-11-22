@@ -738,6 +738,7 @@ int main(int argc, char **argv)
         .graphics_push_page = push, .graphics_userd_page = &get,
         .graphics_submit_expected_gpget = 3, .graphics_queue_count = 1,
         .graphics_submit_lock = PTHREAD_MUTEX_INITIALIZER,
+        .graphics_accepting_submissions = TRUE,
     };
     QUERY_FENCE query = {0};
     pthread_t timer;
@@ -767,12 +768,10 @@ int main(int argc, char **argv)
         skip_sync = !strcmp(argv[1], "detached-no-callback");
         if (!strcmp(argv[1], "detached-no-dpc"))
             adapter.dxgk.DxgkCbQueueDpc = NULL;
-        const int success = !strcmp(argv[1], "detached-success");
         NTSTATUS status = osvgpu_wddm_preempt_command(&adapter, &request);
-        assert(status == (success ? STATUS_SUCCESS : STATUS_UNSUCCESSFUL));
-        assert(adapter.preempt_requests == 1 && adapter.preempt_pending == !success);
-        assert(interrupts == success && requests == success);
-        assert(preempted_fence == (success ? 20u : 0u));
+        assert(status == STATUS_DEVICE_NOT_READY);
+        assert(!adapter.preempt_requests && !adapter.preempt_pending);
+        assert(!interrupts && !requests && !preempted_fence);
         assert(!preempt_rearms && !timer_rearms && !next_start_calls);
         return 0;
     }
