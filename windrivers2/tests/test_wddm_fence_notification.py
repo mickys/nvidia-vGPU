@@ -769,7 +769,7 @@ int main(int argc, char **argv)
         if (!strcmp(argv[1], "detached-no-dpc"))
             adapter.dxgk.DxgkCbQueueDpc = NULL;
         NTSTATUS status = osvgpu_wddm_preempt_command(&adapter, &request);
-        assert(status == STATUS_DEVICE_NOT_READY);
+        assert(status == STATUS_SUCCESS);
         assert(!adapter.preempt_requests && !adapter.preempt_pending);
         assert(!interrupts && !requests && !preempted_fence);
         assert(!preempt_rearms && !timer_rearms && !next_start_calls);

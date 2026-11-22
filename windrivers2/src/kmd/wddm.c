@@ -8508,7 +8508,8 @@ static NTSTATUS APIENTRY osvgpu_wddm_preempt_command(
     KeAcquireSpinLock(&adapter->graphics_submit_lock, &old_irql);
     if (!adapter->graphics_accepting_submissions) {
         KeReleaseSpinLock(&adapter->graphics_submit_lock, old_irql);
-        return STATUS_DEVICE_NOT_READY;
+        /* Stop closed this queue. An error return would bugcheck the scheduler. */
+        return STATUS_SUCCESS;
     }
     adapter->preempt_pending = TRUE;
     adapter->preempt_fence_id = args->PreemptionFenceId;
