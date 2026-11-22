@@ -52,6 +52,7 @@ GL(error, GLenum, (void), (), GET_ERROR)
 GL(new_list, void, (GLuint id, GLenum mode), (id,mode), NEW_LIST)
 GL(end_list, void, (void), (), END_LIST)
 GL(call_list, void, (GLuint id), (id), CALL_LIST)
+GL(is_list, GLboolean, (GLuint id), (id), IS_LIST)
 GL(delete_lists, void, (GLuint id, GLsizei count), (id,count), DELETE_LISTS)
 GL(gen, void, (GLsizei n, GLuint *ids), (n, ids), GEN_TEXTURES)
 GL(remove_names, void, (GLsizei n, const GLuint *ids), (n, ids), DELETE_TEXTURES)
@@ -673,7 +674,8 @@ int main(int argc, char **argv)
     }
 
     Handle a = DrvCreateContext(dc), b = DrvCreateContext(dc), c = DrvCreateContext(dc);
-    CHECK(a && b && c);
+    Handle d = DrvCreateContext(dc);
+    CHECK(a && b && c && d);
 #define SELECT(ctx) do { table = DrvSetContext(dc, ctx, NULL); CHECK(table && table->count == 336); } while (0)
 
     SELECT(a);
@@ -774,6 +776,29 @@ int main(int argc, char **argv)
     }
 
     CHECK(DrvShareLists(a, b));
+    SELECT(d);
+    CHECK(!is_list(71));
+    new_list(71, GL_COMPILE);
+    enable(GL_TEXTURE_2D);
+    end_list();
+    expect_error(GL_NO_ERROR);
+    CHECK(is_list(71) && !enabled(GL_TEXTURE_2D));
+    CHECK(!DrvShareLists(a, d) && GetLastError() == ERROR_INVALID_OPERATION);
+    CHECK(is_list(71) && !is_texture(id));
+    call_list(71);
+    CHECK(enabled(GL_TEXTURE_2D));
+    expect_binding(0);
+    delete_lists(71, 1);
+    expect_error(GL_NO_ERROR);
+    CHECK(!is_list(71));
+    disable(GL_TEXTURE_2D);
+    CHECK(DrvShareLists(a, d));
+    CHECK(is_list(71) && !enabled(GL_TEXTURE_2D) && is_texture(id));
+    call_list(71);
+    expect_binding(id);
+    CHECK(!enabled(GL_TEXTURE_2D));
+    expect_error(GL_NO_ERROR);
+    puts("PASS destination-only display list refusal, deletion, and source identity");
     SELECT(b);
     expect_binding(0);
     CHECK(is_texture(id) && !enabled(GL_TEXTURE_2D));
@@ -832,7 +857,8 @@ int main(int argc, char **argv)
     remove_names(1, &id);
     expect_binding(0);
     CHECK(!is_texture(id));
-    CHECK(DrvReleaseContext(b) && DrvDeleteContext(b) && DrvDeleteContext(c));
+    CHECK(DrvReleaseContext(b) && DrvDeleteContext(b) && DrvDeleteContext(c) &&
+          DrvDeleteContext(d));
     ReleaseDC(window, dc);
     DestroyWindow(window);
     FreeLibrary(dll);
