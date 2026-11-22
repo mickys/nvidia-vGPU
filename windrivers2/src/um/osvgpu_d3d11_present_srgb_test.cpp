@@ -27,7 +27,10 @@ static bool check(const char *step, HRESULT hr)
 #define CHECK_PHASE(frame, phase, call) do { \
     HRESULT phase_status; \
     PHASE_CALL(frame, phase, call, phase_status); \
-    if (!check(#call, phase_status)) return false; \
+    if (!phases.record(frame, phase "_report", "begin")) return false; \
+    const bool reported = check(#call, phase_status); \
+    if (!phases.record(frame, phase "_report", "end", phase_status)) return false; \
+    if (!reported) return false; \
 } while (0)
 
 #define CHECK(call) do { if (!check(#call, (call))) return false; } while (0)
@@ -279,7 +282,10 @@ static bool run(HWND window, int size, bool warp, bool bgra, bool srgb, const ch
         warp ? D3D_DRIVER_TYPE_WARP : D3D_DRIVER_TYPE_UNKNOWN, nullptr,
         D3D11_CREATE_DEVICE_BGRA_SUPPORT, &level, 1, D3D11_SDK_VERSION,
         &device, nullptr, &context));
-    if (!osvgpu_test_adapter_identity(device.Get(), adapter.Get())) return false;
+    if (!phases.record(0, "device_create_result", "begin")) return false;
+    const bool created_identity = osvgpu_test_adapter_identity(device.Get(), adapter.Get(), true, &phases);
+    if (!phases.record(0, "device_create_result", "end", created_identity ? S_OK : E_FAIL)) return false;
+    if (!created_identity) return false;
 
     const bool composition = !strcmp(mode, "composition");
     const bool discard = !strcmp(mode, "hwnd-discard");
