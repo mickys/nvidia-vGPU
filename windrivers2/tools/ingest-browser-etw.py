@@ -3,7 +3,7 @@
 
 import argparse
 from collections import defaultdict
-from datetime import datetime
+from datetime import datetime, timezone
 import hashlib
 import json
 from pathlib import Path, PureWindowsPath
@@ -15,6 +15,79 @@ from browser_capture_artifacts import verified_text, verify_raw
 EVENT = "{http://schemas.microsoft.com/win/2004/08/events/event}"
 PROVIDER = "22fb2cd6-0e7b-422b-a0c7-2fad1fd0e716"
 IDS = {1, 2, 5, 6}
+
+
+def utc_filetime(text):
+    """Parse the production Get-WinEvent UTC spelling at 100 ns precision."""
+    match = re.fullmatch(r"(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)(?:\.(\d{1,7}))?Z", text)
+    if not match:
+        raise ValueError(f"unsupported native header UTC timestamp: {text!r}")
+    instant = datetime.fromisoformat(match[1]).replace(tzinfo=timezone.utc)
+    delta = instant - datetime(1601, 1, 1, tzinfo=timezone.utc)
+    ticks = (delta.days * 86400 + delta.seconds) * 10_000_000
+    return ticks + int((match[2] or "").ljust(7, "0"))
+
+
+def verify_header_identity(xml_lines, native_lines):
+    """Bind scoped XML event headers to independent ProcessTrace headers only."""
+    summary_fields = {"type", "events_lost", "buffers_lost", "buffers_written", "provider_records"}
+    record_fields = {"type", "provider", "event_id", "version", "opcode", "time_filetime",
+                     "header_pid", "header_tid", "payload_length", "payload_fnv1a64"}
+    xml_keys = []
+    for number, line in enumerate(xml_lines, 1):
+        system = ET.fromstring(line).find(EVENT + "System")
+        if system is None:
+            raise ValueError(f"missing XML System on line {number}")
+        provider = system.find(EVENT + "Provider")
+        if provider is None:
+            raise ValueError(f"missing XML Provider on line {number}")
+        guid = provider.get("Guid", "").strip("{}").lower()
+        event_id = int(system.findtext(EVENT + "EventID"))
+        if guid != PROVIDER or event_id not in IDS:
+            continue
+        execution = system.find(EVENT + "Execution")
+        created = system.find(EVENT + "TimeCreated")
+        if execution is None or created is None:
+            raise ValueError(f"missing scoped XML header on line {number}")
+        xml_keys.append((guid, event_id, int(system.findtext(EVENT + "Version")),
+                         int(system.findtext(EVENT + "Opcode")),
+                         utc_filetime(created.attrib["SystemTime"]),
+                         int(execution.attrib["ProcessID"]), int(execution.attrib["ThreadID"])))
+    native_keys = []
+    summary = None
+    for number, line in enumerate(native_lines, 1):
+        row = json.loads(line)
+        if not isinstance(row, dict):
+            raise ValueError(f"expected native object on line {number}")
+        if row.get("type") == "etl_summary":
+            if set(row) != summary_fields or any(
+                    type(row[field]) is not int or row[field] < 0 for field in summary_fields - {"type"}):
+                raise ValueError(f"invalid native summary schema on line {number}")
+            if summary is not None or number != len(native_lines):
+                raise ValueError("duplicate or nonterminal native summary")
+            summary = row
+            continue
+        if row.get("type") != "kernel_process_record":
+            raise ValueError(f"unexpected native record on line {number}")
+        if (set(row) != record_fields or type(row["payload_length"]) is not int
+                or not 0 <= row["payload_length"] <= 0xffff
+                or not isinstance(row["payload_fnv1a64"], str)
+                or not re.fullmatch(r"[0-9a-f]{16}", row["payload_fnv1a64"])):
+            raise ValueError(f"invalid native record schema on line {number}")
+        key = (row["provider"], row["event_id"], row["version"], row["opcode"],
+               row["time_filetime"], row["header_pid"], row["header_tid"])
+        if key[0] != PROVIDER or key[1] not in IDS or any(type(x) is not int for x in key[1:]):
+            raise ValueError(f"foreign or invalid native header on line {number}")
+        native_keys.append(key)
+    if (not native_keys or summary is None or summary.get("provider_records") != len(native_keys)
+            or summary.get("events_lost") != 0 or summary.get("buffers_lost") != 0
+            or summary.get("buffers_written", 0) <= 0):
+        raise ValueError("incomplete native header replay")
+    if len(xml_keys) != len(set(xml_keys)) or len(native_keys) != len(set(native_keys)):
+        raise ValueError("duplicate scoped header identity")
+    if set(xml_keys) != set(native_keys):
+        raise ValueError("XML and native header identities disagree")
+    return len(native_keys)
 
 
 def timestamp(text):
@@ -91,7 +164,11 @@ def process_exit(stop):
     return result
 
 
-def ingest(metadata, lines, ci_lines, expected, root_pid, browser_image, session):
+def ingest(metadata, lines, ci_lines, expected, root_pid, browser_image, session,
+           native_records=None):
+    if native_records is not None:
+        if verify_header_identity(lines, native_records) != metadata["provider_records"]:
+            raise ValueError("native header count disagrees with capture")
     start, end = timestamp(metadata["start"]), timestamp(metadata["end"])
     browser_image = nt_path(browser_image).translate(ASCII_PATH_CASE)
     if (start >= end or timestamp(metadata["boot"]) > start or
@@ -258,6 +335,8 @@ def main():
     parser.add_argument("--root-pid", type=int, required=True)
     parser.add_argument("--image", required=True, help="full NT device path to browser executable")
     parser.add_argument("--session", type=int, required=True)
+    parser.add_argument("--native-records", type=Path, help="opt-in ProcessTrace JSONL header replay")
+    parser.add_argument("--native-sha256", help="required SHA-256 of the opt-in native JSONL")
     args = parser.parse_args()
     try:
         metadata = json.loads((args.capture / "capture.json").read_text(encoding="utf-8-sig"))
@@ -265,8 +344,16 @@ def main():
         kernel = verified_text(args.capture, "kernel.xml.txt", metadata["kernel_sha256"])
         ci = verified_text(args.capture, "ci.xml.txt", metadata["ci_sha256"])
         expected = json.loads(args.expected.read_text(encoding="utf-8-sig"))
+        if (args.native_records is None) != (args.native_sha256 is None):
+            raise ValueError("native records and SHA-256 must be supplied together")
+        native = None
+        if args.native_records is not None:
+            raw = args.native_records.read_bytes()
+            if hashlib.sha256(raw).hexdigest() != args.native_sha256.lower():
+                raise ValueError("native record digest mismatch")
+            native = raw.decode("utf-8-sig").splitlines()
         print(json.dumps(ingest(metadata, kernel, ci, expected, args.root_pid,
-                                args.image, args.session), indent=2))
+                                args.image, args.session, native), indent=2))
     except (OSError, ValueError, KeyError, TypeError, AttributeError, ET.ParseError) as error:
         parser.exit(2, f"incomplete trace evidence: {error}\n")
 
