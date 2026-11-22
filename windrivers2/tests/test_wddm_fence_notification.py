@@ -69,6 +69,8 @@ typedef struct {
     int graphics_submit_active, graphics_queued_fault_fence;
     int preempt_pending, preempt_report_inflight, preempt_reports, preempt_notify_status;
     UINT preempt_fence_id, preempt_report_fence_id;
+    uint64_t preempt_generation;
+    struct { int64_t next_call_id; int overflow, enabled; } preempt_capture;
     int preempt_requests;
     int graphics_queued_fault_status, graphics_queued_fault_notify;
     PEX_TIMER graphics_completion_timer;
@@ -108,6 +110,24 @@ typedef struct {
 #define InterlockedCompareExchange(field, value, expected) __atomic_load_n(field, __ATOMIC_SEQ_CST)
 #define InterlockedCompareExchange64 InterlockedCompareExchange
 #define InterlockedIncrement(field) __atomic_add_fetch(field, 1, __ATOMIC_SEQ_CST)
+#define InterlockedIncrement64 InterlockedIncrement
+#define OSVGPU_PRE_ACCEPT 1
+#define OSVGPU_PRE_SELECT 2
+#define OSVGPU_PRE_SYNC_RETURN 3
+#define OSVGPU_PRE_DMA_SAMPLE 4
+#define OSVGPU_PRE_DMA_NOTIFY_BEFORE 5
+#define OSVGPU_PRE_DMA_NOTIFY_AFTER 6
+#define OSVGPU_PRE_DMA_QUEUE_DPC 7
+#define OSVGPU_PRE_NOTIFY_BEFORE 8
+#define OSVGPU_PRE_NOTIFY_AFTER 9
+#define OSVGPU_PRE_QUEUE_DPC 10
+#define OSVGPU_PRE_DPC_ENTRY 11
+#define OSVGPU_PRE_DPC_MISSING 12
+#define OSVGPU_PRE_NOTIFY_DPC_BEFORE 13
+#define OSVGPU_PRE_NOTIFY_DPC_AFTER 14
+static void osvgpu_wddm_preempt_event(osvgpu_wddm_adapter *a, unsigned e,
+    uint64_t g, UINT f, uint64_t c, unsigned s, uint64_t id)
+{ (void)a; (void)e; (void)g; (void)f; (void)c; (void)s; (void)id; }
 #define RtlZeroMemory(address, size) memset(address, 0, size)
 #define osvgpu_wddm_record_qword(name, value) ((void)(value))
 static void KeQuerySystemTimePrecise(LARGE_INTEGER *time) { time->QuadPart = 1; }

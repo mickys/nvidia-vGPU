@@ -8,6 +8,39 @@
 #include "osvgpu/texture.h"
 
 #define OSVGPU_WDDM_TAG '2gvO'
+#define OSVGPU_PREEMPT_RECORDS 256u
+/* Version 1 is a pointer-free, append-only snapshot. state: empty, writing,
+ * published, reader-pinned. No slot is ever reused during an adapter life. */
+typedef struct {
+    volatile LONG state;
+    ULONG event;
+    ULONGLONG sequence;
+    ULONGLONG time_ticks;
+    ULONGLONG call_id;
+    ULONGLONG request_generation;
+    ULONGLONG completed_fence;
+    ULONG request_fence;
+    ULONG status;
+    ULONG irql;
+    ULONG reserved;
+} osvgpu_preempt_record;
+
+typedef struct {
+    ULONG version, record_count;
+    ULONGLONG instance_id;
+    volatile LONG next_index, enabled, stopped, lost;
+    volatile LONG overflow, inflight;
+    DECLSPEC_ALIGN(8) volatile LONG64 next_call_id;
+    osvgpu_preempt_record records[OSVGPU_PREEMPT_RECORDS];
+} osvgpu_preempt_capture;
+
+enum { OSVGPU_PRE_ACCEPT = 1, OSVGPU_PRE_SELECT,
+    OSVGPU_PRE_SYNC_RETURN, OSVGPU_PRE_DMA_SAMPLE,
+    OSVGPU_PRE_DMA_NOTIFY_BEFORE, OSVGPU_PRE_DMA_NOTIFY_AFTER,
+    OSVGPU_PRE_DMA_QUEUE_DPC, OSVGPU_PRE_NOTIFY_BEFORE,
+    OSVGPU_PRE_NOTIFY_AFTER, OSVGPU_PRE_QUEUE_DPC,
+    OSVGPU_PRE_DPC_ENTRY, OSVGPU_PRE_DPC_MISSING,
+    OSVGPU_PRE_NOTIFY_DPC_BEFORE, OSVGPU_PRE_NOTIFY_DPC_AFTER };
 #define OSVGPU_WDDM_DEVICE_TAG 'dvgO'
 #define OSVGPU_WDDM_CONTEXT_TAG 'cvgO'
 #define OSVGPU_WDDM_RESOURCE_TAG 'rvgO'
@@ -154,6 +187,7 @@ typedef struct {
 #include "osvgpu_wddm_primary.inc"
 
 typedef struct osvgpu_wddm_adapter {
+    osvgpu_preempt_capture preempt_capture;
     PDEVICE_OBJECT physical_device;
     ULONG source_address_trace_id;
     ULONG source_identity_chars; /* Immutable after AddDevice. */
@@ -204,6 +238,7 @@ typedef struct osvgpu_wddm_adapter {
     ULONG graphics_queue_high_water;
     BOOLEAN preempt_pending;
     UINT preempt_fence_id;
+    ULONGLONG preempt_generation;
     volatile LONG preempt_requests, preempt_reports;
     volatile LONG preempt_notify_status;
     volatile LONG preempt_report_inflight;
@@ -282,6 +317,44 @@ typedef struct osvgpu_wddm_adapter {
     volatile LONG aperture_map_calls;
     volatile LONG aperture_unmap_calls;
 } osvgpu_wddm_adapter;
+
+/* Interlocked operations supply the release/acquire barriers. A contended
+ * reservation is lost immediately, including at DIRQL. Published slots are
+ * immutable, so passive export cannot observe a torn payload. */
+static VOID osvgpu_wddm_preempt_event(osvgpu_wddm_adapter *adapter,
+    ULONG event, ULONGLONG generation, UINT fence, ULONGLONG completed,
+    ULONG status, ULONGLONG call_id)
+{
+    osvgpu_preempt_capture *capture = &adapter->preempt_capture;
+    osvgpu_preempt_record *record;
+    LONG index, previous;
+    if (InterlockedCompareExchange(&capture->enabled, 0, 0) == 0)
+        return;
+    index = InterlockedCompareExchange(&capture->next_index, 0, 0);
+    /* A single failed CAS is deliberate: never spin behind a writer at DIRQL. */
+    if (index < 0 || index >= (LONG)OSVGPU_PREEMPT_RECORDS) {
+        InterlockedExchange(&capture->overflow, 1);
+        InterlockedExchange(&capture->enabled, 0);
+        return;
+    }
+    previous = InterlockedCompareExchange(&capture->next_index, index + 1, index);
+    if (previous != index) {
+        InterlockedExchange(&capture->lost, 1);
+        return;
+    }
+    record = &capture->records[index];
+    InterlockedExchange(&record->state, 1);
+    record->event = event;
+    record->sequence = (ULONGLONG)index + 1;
+    record->time_ticks = KeQueryPerformanceCounter(NULL).QuadPart;
+    record->call_id = call_id;
+    record->request_generation = generation;
+    record->completed_fence = completed;
+    record->request_fence = fence;
+    record->status = status;
+    record->irql = KeGetCurrentIrql();
+    InterlockedExchange(&record->state, 2);
+}
 
 static VOID osvgpu_wddm_graphics_completion_timer(PEX_TIMER timer, PVOID context);
 static NTSTATUS osvgpu_wddm_notify_completed_fence(
@@ -708,6 +781,81 @@ static void osvgpu_wddm_record_binary(PWSTR value, const void *data,
     (void)ZwSetValueKey(key, &value_name, 0, REG_BINARY, (PVOID)data,
                         data_bytes);
     ZwClose(key);
+}
+
+static BOOLEAN osvgpu_wddm_preempt_opt_in(void)
+{
+    UNICODE_STRING path = RTL_CONSTANT_STRING(
+        L"\\Registry\\Machine\\System\\CurrentControlSet\\Services\\osvgpu-wddm\\Parameters");
+    UNICODE_STRING name = RTL_CONSTANT_STRING(L"PreemptTelemetryEnable");
+    OBJECT_ATTRIBUTES attributes;
+    UCHAR buffer[sizeof(KEY_VALUE_PARTIAL_INFORMATION) + sizeof(ULONG)] = {0};
+    PKEY_VALUE_PARTIAL_INFORMATION value = (PKEY_VALUE_PARTIAL_INFORMATION)buffer;
+    ULONG bytes;
+    HANDLE key;
+    NTSTATUS status;
+    if (KeGetCurrentIrql() != PASSIVE_LEVEL)
+        return FALSE;
+    InitializeObjectAttributes(&attributes, &path,
+        OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, NULL, NULL);
+    status = ZwOpenKey(&key, KEY_QUERY_VALUE, &attributes);
+    if (!NT_SUCCESS(status))
+        return FALSE;
+    status = ZwQueryValueKey(key, &name, KeyValuePartialInformation,
+        value, sizeof(buffer), &bytes);
+    ZwClose(key);
+    return NT_SUCCESS(status) && value->Type == REG_DWORD &&
+        value->DataLength == sizeof(ULONG) &&
+        *(UNALIGNED ULONG *)value->Data == 1;
+}
+
+static NTSTATUS osvgpu_wddm_preempt_export(osvgpu_wddm_adapter *adapter,
+    PCWSTR value_name)
+{
+    UNICODE_STRING path = RTL_CONSTANT_STRING(
+        L"\\Registry\\Machine\\System\\CurrentControlSet\\Services\\osvgpu-wddm\\Parameters");
+    UNICODE_STRING name;
+    OBJECT_ATTRIBUTES attributes;
+    osvgpu_preempt_capture *snapshot, *source = &adapter->preempt_capture;
+    HANDLE key;
+    NTSTATUS status;
+    ULONG i;
+    if (KeGetCurrentIrql() != PASSIVE_LEVEL)
+        return STATUS_INVALID_DEVICE_STATE;
+    if (source->version == 0)
+        return STATUS_NOT_SUPPORTED;
+    snapshot = ExAllocatePool2(POOL_FLAG_PAGED, sizeof(*snapshot), OSVGPU_WDDM_TAG);
+    if (snapshot == NULL)
+        return STATUS_INSUFFICIENT_RESOURCES;
+    RtlZeroMemory(snapshot, sizeof(*snapshot));
+    snapshot->version = source->version;
+    snapshot->record_count = OSVGPU_PREEMPT_RECORDS;
+    snapshot->instance_id = source->instance_id;
+    snapshot->next_index = InterlockedCompareExchange(&source->next_index, 0, 0);
+    snapshot->enabled = InterlockedCompareExchange(&source->enabled, 0, 0);
+    snapshot->stopped = InterlockedCompareExchange(&source->stopped, 0, 0);
+    snapshot->lost = InterlockedCompareExchange(&source->lost, 0, 0);
+    snapshot->overflow = InterlockedCompareExchange(&source->overflow, 0, 0);
+    for (i = 0; i < OSVGPU_PREEMPT_RECORDS; ++i) {
+        osvgpu_preempt_record *record = &source->records[i];
+        if (InterlockedCompareExchange(&record->state, 0, 0) == 2) {
+            RtlCopyMemory(&snapshot->records[i], record, sizeof(*record));
+        } else if (i < (ULONG)snapshot->next_index) {
+            snapshot->inflight = 1;
+        }
+    }
+    RtlInitUnicodeString(&name, value_name);
+    InitializeObjectAttributes(&attributes, &path,
+        OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, NULL, NULL);
+    status = ZwCreateKey(&key, KEY_SET_VALUE, &attributes, 0, NULL,
+        REG_OPTION_NON_VOLATILE, NULL);
+    if (NT_SUCCESS(status)) {
+        status = ZwSetValueKey(key, &name, 0, REG_BINARY, snapshot,
+            sizeof(*snapshot));
+        ZwClose(key);
+    }
+    ExFreePoolWithTag(snapshot, OSVGPU_WDDM_TAG);
+    return status;
 }
 
 static VOID osvgpu_wddm_graphics_snapshot_worker(
@@ -2963,6 +3111,13 @@ static NTSTATUS NTAPI osvgpu_wddm_add_device(
     }
     adapter->source_address_trace_id =
         (ULONG)InterlockedIncrement(&osvgpu_wddm_adapter_trace_sequence);
+    if (osvgpu_wddm_preempt_opt_in()) {
+        adapter->preempt_capture.version = 1;
+        adapter->preempt_capture.record_count = OSVGPU_PREEMPT_RECORDS;
+        adapter->preempt_capture.instance_id = KeQueryPerformanceCounter(NULL).QuadPart ^
+            ((ULONGLONG)adapter->source_address_trace_id << 32);
+        InterlockedExchange(&adapter->preempt_capture.enabled, 1);
+    }
     osvgpu_wddm_cache_source_identity(adapter);
     *miniport_context = adapter;
     osvgpu_wddm_record_qword(L"AddDeviceStatusTrace", STATUS_SUCCESS);
@@ -3272,17 +3427,24 @@ static void osvgpu_wddm_record_teardown_status(PCWSTR status_name,
 static NTSTATUS NTAPI osvgpu_wddm_stop_device(PVOID miniport_context)
 {
     osvgpu_wddm_adapter *adapter = miniport_context;
+    NTSTATUS export_status;
     if (adapter == NULL) {
         osvgpu_wddm_record_teardown_status(L"StopDeviceStatusTrace",
             L"StopDeviceTime100nsTrace", STATUS_INVALID_PARAMETER);
         return STATUS_INVALID_PARAMETER;
     }
     /* Stop source-identity observations before waiting on the VSync path. */
+    InterlockedExchange(&adapter->preempt_capture.enabled, 0);
+    InterlockedExchange(&adapter->preempt_capture.stopped, 1);
     InterlockedExchange64(&adapter->source_identity_start, 0);
     osvgpu_wddm_stop_vsync(adapter);
     osvgpu_wddm_stop_graphics_completion(adapter);
     KeFlushQueuedDpcs();
     osvgpu_wddm_wait_graphics_snapshot_workers(adapter);
+    export_status = osvgpu_wddm_preempt_export(adapter,
+        L"StopDevicePreemptTelemetryV1");
+    osvgpu_wddm_record_qword(L"StopDevicePreemptTelemetryStatus",
+        (ULONG)export_status);
     osvgpu_wddm_record_binary(L"StopDevicePreemptReceiptTrace",
         &adapter->graphics_stop_preempt_receipt,
         sizeof(adapter->graphics_stop_preempt_receipt));
@@ -3298,17 +3460,24 @@ static NTSTATUS NTAPI osvgpu_wddm_stop_device(PVOID miniport_context)
 static NTSTATUS NTAPI osvgpu_wddm_remove_device(PVOID miniport_context)
 {
     osvgpu_wddm_adapter *adapter = miniport_context;
+    NTSTATUS export_status;
     if (adapter == NULL) {
         osvgpu_wddm_record_teardown_status(L"RemoveDeviceStatusTrace",
             L"RemoveDeviceTime100nsTrace", STATUS_INVALID_PARAMETER);
         return STATUS_INVALID_PARAMETER;
     }
     /* Stop source-identity observations before waiting on the VSync path. */
+    InterlockedExchange(&adapter->preempt_capture.enabled, 0);
+    InterlockedExchange(&adapter->preempt_capture.stopped, 1);
     InterlockedExchange64(&adapter->source_identity_start, 0);
     osvgpu_wddm_stop_vsync(adapter);
     osvgpu_wddm_stop_graphics_completion(adapter);
     KeFlushQueuedDpcs();
     osvgpu_wddm_wait_graphics_snapshot_workers(adapter);
+    export_status = osvgpu_wddm_preempt_export(adapter,
+        L"RemoveDevicePreemptTelemetryV1");
+    osvgpu_wddm_record_qword(L"RemoveDevicePreemptTelemetryStatus",
+        (ULONG)export_status);
     osvgpu_wddm_unmap_bar(adapter);
     /* Host-visible pages require a separate host retirement guarantee. */
     osvgpu_wddm_free_unpublished(adapter);
@@ -3932,10 +4101,17 @@ static VOID APIENTRY osvgpu_wddm_dpc(IN_CONST_PVOID miniport_context)
 {
     osvgpu_wddm_adapter *adapter =
         (osvgpu_wddm_adapter *)miniport_context;
-    if (adapter == NULL || adapter->dxgk.DxgkCbNotifyDpc == NULL)
+    if (adapter == NULL)
         return;
+    osvgpu_wddm_preempt_event(adapter, OSVGPU_PRE_DPC_ENTRY, 0, 0, 0, 0, 0);
+    if (adapter->dxgk.DxgkCbNotifyDpc == NULL) {
+        osvgpu_wddm_preempt_event(adapter, OSVGPU_PRE_DPC_MISSING, 0, 0, 0, 0, 0);
+        return;
+    }
     InterlockedIncrement(&adapter->graphics_dpc_notify_count);
+    osvgpu_wddm_preempt_event(adapter, OSVGPU_PRE_NOTIFY_DPC_BEFORE, 0, 0, 0, 0, 0);
     adapter->dxgk.DxgkCbNotifyDpc(adapter->dxgk.DeviceHandle);
+    osvgpu_wddm_preempt_event(adapter, OSVGPU_PRE_NOTIFY_DPC_AFTER, 0, 0, 0, 0, 0);
 }
 
 static NTSTATUS APIENTRY osvgpu_wddm_query_child_relations(
@@ -8649,7 +8825,15 @@ static NTSTATUS APIENTRY osvgpu_wddm_preempt_command(
     }
     adapter->preempt_pending = TRUE;
     adapter->preempt_fence_id = args->PreemptionFenceId;
+    if (adapter->preempt_generation == ~(ULONGLONG)0) {
+        InterlockedExchange(&adapter->preempt_capture.overflow, 1);
+        InterlockedExchange(&adapter->preempt_capture.enabled, 0);
+    } else {
+        ++adapter->preempt_generation;
+    }
     InterlockedIncrement(&adapter->preempt_requests);
+    osvgpu_wddm_preempt_event(adapter, OSVGPU_PRE_ACCEPT,
+        adapter->preempt_generation, args->PreemptionFenceId, 0, 0, 0);
     KeReleaseSpinLock(&adapter->graphics_submit_lock, old_irql);
     osvgpu_wddm_queue_graphics_snapshot(adapter);
     return osvgpu_wddm_finish_preemption(adapter);
@@ -8837,6 +9021,8 @@ static BOOLEAN osvgpu_wddm_report_completed_fence(PVOID context)
     osvgpu_wddm_fence_report_context *report = context;
     DXGKARGCB_NOTIFY_INTERRUPT_DATA interrupt_data;
     osvgpu_wddm_adapter *adapter;
+    ULONGLONG call_id;
+    BOOLEAN queued;
 
     if (report == NULL || report->adapter == NULL)
         return FALSE;
@@ -8849,6 +9035,8 @@ static BOOLEAN osvgpu_wddm_report_completed_fence(PVOID context)
      * already have been superseded by another notification. */
     report->fence_id = (UINT)InterlockedCompareExchange64(
         &adapter->graphics_completed_fence_id, 0, 0);
+    osvgpu_wddm_preempt_event(adapter, OSVGPU_PRE_DMA_SAMPLE, 0, 0,
+        report->fence_id, 0, 0);
     if (report->fence_id == 0 || (UINT)InterlockedCompareExchange64(
             &adapter->graphics_last_reported_fence_id, 0, 0) == report->fence_id)
         return TRUE;
@@ -8857,20 +9045,29 @@ static BOOLEAN osvgpu_wddm_report_completed_fence(PVOID context)
     interrupt_data.DmaCompleted.SubmissionFenceId = report->fence_id;
     interrupt_data.DmaCompleted.NodeOrdinal = 0;
     interrupt_data.DmaCompleted.EngineOrdinal = 0;
+    call_id = (ULONGLONG)InterlockedIncrement64(
+        &adapter->preempt_capture.next_call_id);
+    osvgpu_wddm_preempt_event(adapter, OSVGPU_PRE_DMA_NOTIFY_BEFORE,
+        0, 0, report->fence_id, 0, call_id);
     adapter->dxgk.DxgkCbNotifyInterrupt(adapter->dxgk.DeviceHandle,
                                         &interrupt_data);
+    osvgpu_wddm_preempt_event(adapter, OSVGPU_PRE_DMA_NOTIFY_AFTER,
+        0, 0, report->fence_id, 0, call_id);
     InterlockedExchange64(&adapter->graphics_last_reported_fence_id,
                           (LONG64)report->fence_id);
     /* Pair the notification with its DPC even when QueryCurrentFence wins.
      * FALSE means dxgkrnl already has a DPC queued for this adapter. */
-    InterlockedExchange(&adapter->graphics_dpc_queue_status,
-        adapter->dxgk.DxgkCbQueueDpc(adapter->dxgk.DeviceHandle));
+    queued = adapter->dxgk.DxgkCbQueueDpc(adapter->dxgk.DeviceHandle);
+    InterlockedExchange(&adapter->graphics_dpc_queue_status, queued);
+    osvgpu_wddm_preempt_event(adapter, OSVGPU_PRE_DMA_QUEUE_DPC,
+        0, 0, report->fence_id, queued, call_id);
     return TRUE;
 }
 
 typedef struct osvgpu_wddm_preempt_report_context {
     osvgpu_wddm_adapter *adapter;
     UINT fence_id;
+    ULONGLONG generation;
 } osvgpu_wddm_preempt_report_context;
 
 static BOOLEAN osvgpu_wddm_report_preemption(PVOID context)
@@ -8879,6 +9076,8 @@ static BOOLEAN osvgpu_wddm_report_preemption(PVOID context)
     osvgpu_wddm_fence_report_context completed;
     DXGKARGCB_NOTIFY_INTERRUPT_DATA data = {0};
     osvgpu_wddm_adapter *adapter = report->adapter;
+    ULONGLONG call_id;
+    BOOLEAN queued;
     /* Select and publish the completed DMA fence inside the same
      * interrupt serialization as the preemption notification. A query
      * can publish a newer fence after we select the preemption request. */
@@ -8891,9 +9090,17 @@ static BOOLEAN osvgpu_wddm_report_preemption(PVOID context)
     data.DmaPreempted.LastCompletedFenceId = completed.fence_id;
     data.DmaPreempted.NodeOrdinal = 0;
     data.DmaPreempted.EngineOrdinal = 0;
+    call_id = (ULONGLONG)InterlockedIncrement64(
+        &adapter->preempt_capture.next_call_id);
+    osvgpu_wddm_preempt_event(adapter, OSVGPU_PRE_NOTIFY_BEFORE,
+        report->generation, report->fence_id, completed.fence_id, 0, call_id);
     adapter->dxgk.DxgkCbNotifyInterrupt(adapter->dxgk.DeviceHandle, &data);
+    osvgpu_wddm_preempt_event(adapter, OSVGPU_PRE_NOTIFY_AFTER,
+        report->generation, report->fence_id, completed.fence_id, 0, call_id);
     InterlockedIncrement(&adapter->preempt_reports);
-    (void)adapter->dxgk.DxgkCbQueueDpc(adapter->dxgk.DeviceHandle);
+    queued = adapter->dxgk.DxgkCbQueueDpc(adapter->dxgk.DeviceHandle);
+    osvgpu_wddm_preempt_event(adapter, OSVGPU_PRE_QUEUE_DPC,
+        report->generation, report->fence_id, completed.fence_id, queued, call_id);
     return TRUE;
 }
 
@@ -8918,8 +9125,11 @@ static NTSTATUS osvgpu_wddm_finish_preemption(osvgpu_wddm_adapter *adapter)
     InterlockedExchange(&adapter->preempt_report_inflight, 1);
     report.adapter = adapter;
     report.fence_id = adapter->preempt_fence_id;
+    report.generation = adapter->preempt_generation;
     adapter->preempt_report_fence_id = report.fence_id;
     KeReleaseSpinLock(&adapter->graphics_submit_lock, old_irql);
+    osvgpu_wddm_preempt_event(adapter, OSVGPU_PRE_SELECT,
+        report.generation, report.fence_id, 0, 0, 0);
     if (adapter->dxgk.DxgkCbSynchronizeExecution == NULL ||
         adapter->dxgk.DxgkCbNotifyInterrupt == NULL) {
         status = STATUS_DEVICE_NOT_READY;
@@ -8930,6 +9140,8 @@ static NTSTATUS osvgpu_wddm_finish_preemption(osvgpu_wddm_adapter *adapter)
         if (NT_SUCCESS(status) && !callback_ran)
             status = STATUS_UNSUCCESSFUL;
     }
+    osvgpu_wddm_preempt_event(adapter, OSVGPU_PRE_SYNC_RETURN,
+        report.generation, report.fence_id, 0, (ULONG)status, 0);
     InterlockedExchange(&adapter->preempt_notify_status, status);
     KeAcquireSpinLock(&adapter->graphics_submit_lock, &old_irql);
     if (NT_SUCCESS(status) && adapter->preempt_fence_id == report.fence_id)
