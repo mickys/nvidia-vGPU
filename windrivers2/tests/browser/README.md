@@ -375,6 +375,18 @@ The two checkpoint markers have 78,400 nominal position pairs. Different launche
 ### Firefox retained launch boundary
 
 Save a launch journal independently of `capture-browser-etw.ps1` output. The
+journal can now be produced during normal native collection: pass the same
+new trace directory to `capture-browser-etw.ps1 -LaunchReceiptDirectory` and
+`run-firefox-qualification.ps1 -LaunchReceiptDirectory`. The interactive
+runner writes `launch-receipt.json` from its pre-workload Win32_Process
+snapshot, including FILETIME process births. The trace collector copies that
+receipt and records Code Integrity event bookmarks before and after the
+launch. It writes `launch.json` only when a later CI event exists; otherwise
+retain the capture as incomplete. Keep both files with the four raw and
+exported capture artifacts. The checker verifies the receipt digest and
+contents against the journal.
+
+For manual journals, the
 journal JSON needs `computer`, `boot`, `start`, `end`, `logger`, `session`,
 `root` and `worker` objects (`pid`, `create_time`, full NT `image`), plus
 `ci_before` and `ci_after` objects (`record`, `utc`). Record the process

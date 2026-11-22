@@ -9,6 +9,7 @@ import argparse
 from datetime import datetime
 import hashlib
 import json
+import re
 from pathlib import Path
 import xml.etree.ElementTree as ET
 
@@ -27,6 +28,20 @@ def utc(value):
     stamp = datetime.fromisoformat(value)
     require(stamp.utcoffset() is not None, 'timestamp lacks UTC offset')
     return stamp
+
+
+def birth_filetime(value):
+    """Normalize Kernel-Process XML without truncating its seventh UTC digit."""
+    if isinstance(value, str) and re.fullmatch(r'[1-9][0-9]{0,18}', value):
+        return int(value)
+    match = re.fullmatch(r'([0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2})'
+                         r'(?:\.([0-9]{1,7}))?Z', value or '')
+    require(match is not None, 'unsupported process CreateTime format')
+    delta = datetime.fromisoformat(match[1]) - datetime(1601, 1, 1)
+    ticks = (delta.days * 86400 + delta.seconds) * 10_000_000
+    ticks += int((match[2] or '').ljust(7, '0'))
+    require(ticks > 0, 'invalid process CreateTime')
+    return ticks
 
 
 def lines(path):
@@ -61,18 +76,18 @@ def check(capture, journal, kernel_lines, ci_lines, raw_digests=None):
         require(len(fields) == len(event.findall(NS + 'EventData/' + NS + 'Data')),
                 'duplicate process field')
         if start <= when <= end:
-            key = (fields.get('ProcessID'), fields.get('CreateTime'))
+            key = (fields.get('ProcessID'), birth_filetime(fields.get('CreateTime')))
             require(key not in starts, 'duplicate process birth')
             starts[key] = fields
     for role in ('root', 'worker'):
         item = journal[role]
-        key = (str(item['pid']), item['create_time'])
+        key = (str(item['pid']), birth_filetime(item['create_time']))
         require(key in starts, f'{role} birth absent from raw ETL')
         require(starts[key].get('ImageName', '').casefold() == item['image'].casefold(),
                 f'{role} image mismatch')
         require(starts[key].get('SessionID') == str(journal['session']),
                 f'{role} session mismatch')
-    require(starts[(str(journal['worker']['pid']), journal['worker']['create_time'])]
+    require(starts[(str(journal['worker']['pid']), birth_filetime(journal['worker']['create_time']))]
             .get('ParentProcessID') == str(journal['root']['pid']), 'worker parent mismatch')
     ids = []
     for line in ci_lines:
@@ -88,7 +103,7 @@ def check(capture, journal, kernel_lines, ci_lines, raw_digests=None):
     before, after = journal['ci_before'], journal['ci_after']
     require(ids and (before['record'], utc(before['utc'])) in ids and
             (after['record'], utc(after['utc'])) in ids, 'missing CI brackets')
-    require(utc(before['utc']) <= start < end <= utc(after['utc']) and
+    require(utc(journal['boot']) <= utc(before['utc']) <= start < end <= utc(after['utc']) and
             before['record'] < after['record'] and
             ids == sorted(ids) and len({i for i, _ in ids}) == len(ids),
             'invalid CI continuity')
@@ -106,9 +121,22 @@ def main():
     try:
         capture = json.loads(args.capture.read_text(encoding='utf-8-sig'))
         verify_raw(args.capture.parent, capture)
+        journal = json.loads(args.journal.read_text(encoding='utf-8-sig'))
+        if 'receipt_sha256' in journal:
+            receipt_path = args.journal.parent / 'launch-receipt.json'
+            receipt_bytes = receipt_path.read_bytes()
+            require(hashlib.sha256(receipt_bytes).hexdigest() == journal['receipt_sha256'],
+                    'launch receipt digest mismatch')
+            receipt = json.loads(receipt_bytes.decode('utf-8-sig'))
+            require(receipt['source'] == 'Win32_Process snapshot before workload' and
+                    receipt['root']['session'] == receipt['worker']['session'] == journal['session'] and
+                    receipt['worker']['parent'] == receipt['root']['pid'] and
+                    all(receipt[role][key] == journal[role][key]
+                        for role in ('root', 'worker') for key in ('pid', 'create_time', 'image')),
+                    'launch receipt disagrees with journal')
         kernel = verified_text(args.kernel.parent, args.kernel.name, capture['kernel_sha256'])
         ci = verified_text(args.ci.parent, args.ci.name, capture['ci_sha256'])
-        result = check(capture, json.loads(args.journal.read_text(encoding='utf-8-sig')),
+        result = check(capture, journal,
                        kernel, ci, {name: capture[name + '_sha256'].lower()
                                     for name in ('kernel', 'ci')})
     except (ValueError, KeyError, OSError, TypeError, AttributeError, ET.ParseError) as error:

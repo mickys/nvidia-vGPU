@@ -3,7 +3,8 @@
 [CmdletBinding()]
 param(
     [Parameter(Mandatory)][string]$OutputDirectory,
-    [Parameter(Mandatory)][string]$LossReader
+    [Parameter(Mandatory)][string]$LossReader,
+    [string]$LaunchReceiptDirectory
 )
 $ErrorActionPreference = 'Stop'
 $reader = (Get-Item -LiteralPath $LossReader).FullName
@@ -15,6 +16,14 @@ $ci = Join-Path $out 'ci.xml.txt'
 $ciEvtx = Join-Path $out 'ci.evtx'
 $session = 'OSVGPU-browser-' + [Guid]::NewGuid().ToString('N')
 $boot = (Get-CimInstance Win32_OperatingSystem).LastBootUpTime.ToUniversalTime()
+$channel = 'Microsoft-Windows-CodeIntegrity/Operational'
+$log = Get-WinEvent -ListLog $channel
+if (!$log.IsEnabled) { throw "Disabled event channel: $channel" }
+function Get-CiBookmark {
+    $event = Get-WinEvent -LogName $channel -MaxEvents 1 -ErrorAction Stop
+    return [ordered]@{ record = [long]$event.RecordId; utc = $event.TimeCreated.ToUniversalTime().ToString('o') }
+}
+$ciBefore = if ($LaunchReceiptDirectory) { Get-CiBookmark }
 "ETL=$etl KernelXML=$kernel CodeIntegrityXML=$ci"
 $startLog = Join-Path $out 'start.txt'
 $stopLog = Join-Path $out 'stop.txt'
@@ -29,6 +38,22 @@ try {
 } finally {
     & logman.exe stop $session -ets > $stopLog
     if ($LASTEXITCODE -ne 0) { throw "ETW stop failed. See $stopLog" }
+}
+$ciAfter = $null
+$ciBeforeOnBoot = $ciBefore -and
+    ([datetime]$ciBefore.utc).ToUniversalTime() -ge $boot -and
+    ([datetime]$ciBefore.utc).ToUniversalTime() -le $start
+if ($ciBeforeOnBoot) {
+    for ($attempt = 0; $attempt -lt 30; $attempt++) {
+        $candidate = Get-CiBookmark
+        $candidateTime = ([datetime]$candidate.utc).ToUniversalTime()
+        if ($candidate.record -gt $ciBefore.record -and
+            $candidateTime -ge $end -and $candidateTime -le [datetime]::UtcNow) {
+            $ciAfter = $candidate
+            break
+        }
+        Start-Sleep -Seconds 1
+    }
 }
 
 $file = Get-Item -LiteralPath $etl
@@ -56,12 +81,12 @@ function Write-Events($filename, [scriptblock]$query, [switch]$AllowEmpty) {
     $count
 }
 $kernelCount = Write-Events $kernel { Get-WinEvent -Path $etl -Oldest }
-$channel = 'Microsoft-Windows-CodeIntegrity/Operational'
-$log = Get-WinEvent -ListLog $channel
-if (!$log.IsEnabled) { throw "Disabled event channel: $channel" }
 $ciWindowStart = $start.AddSeconds(-30)
 $ciWindowEnd = $end.AddSeconds(30)
 $xpath = "*[System[TimeCreated[@SystemTime >= '$($ciWindowStart.ToString('o'))' and @SystemTime <= '$($ciWindowEnd.ToString('o'))']]]"
+if ($LaunchReceiptDirectory -and $ciAfter) {
+    $xpath = "*[System[EventRecordID >= $($ciBefore.record) and EventRecordID <= $($ciAfter.record)]]"
+}
 & wevtutil.exe epl $channel $ciEvtx /q:$xpath /ow:false
 if ($LASTEXITCODE -ne 0) { throw 'Code Integrity EVTX export failed' }
 $ciCount = Write-Events $ci { Get-WinEvent -Path $ciEvtx -Oldest } -AllowEmpty
@@ -82,4 +107,25 @@ if ((Get-CimInstance Win32_OperatingSystem).LastBootUpTime.ToUniversalTime() -ne
 } | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $out 'capture.json') -Encoding UTF8
 if ($file.Length -ge (127MB) -or $counters.events_lost -ne 0 -or $counters.buffers_lost -ne 0) {
     throw 'Trace may be truncated or lost events. Preserve the capture for diagnosis.'
+}
+if ($LaunchReceiptDirectory) {
+    if (!$ciBeforeOnBoot) { throw 'No pre-launch CI bookmark on this boot; capture retained without a journal' }
+    if (!$ciAfter) { throw 'No CI event after launch; capture retained without a complete journal' }
+    $receiptPath = Join-Path (Get-Item -LiteralPath $LaunchReceiptDirectory).FullName 'launch-receipt.json'
+    $receipt = Get-Content -LiteralPath $receiptPath -Raw | ConvertFrom-Json
+    Copy-Item -LiteralPath $receiptPath -Destination (Join-Path $out 'launch-receipt.json') -ErrorAction Stop
+    if ($receipt.source -cne 'Win32_Process snapshot before workload' -or
+        $receipt.root.session -ne $receipt.worker.session -or
+        $receipt.worker.parent -ne $receipt.root.pid -or
+        [datetime]$receipt.observed_utc -lt $start -or
+        [datetime]$receipt.observed_utc -gt $end) { throw 'Invalid independent launch receipt' }
+    [ordered]@{
+        computer = $env:COMPUTERNAME; boot = $boot.ToString('o')
+        start = $start.ToString('o'); end = $end.ToString('o')
+        logger = $session; session = $receipt.root.session
+        root = [ordered]@{ pid = $receipt.root.pid; create_time = $receipt.root.create_time; image = $receipt.root.image }
+        worker = [ordered]@{ pid = $receipt.worker.pid; create_time = $receipt.worker.create_time; image = $receipt.worker.image }
+        ci_before = $ciBefore; ci_after = $ciAfter
+        receipt_sha256 = (Get-FileHash -LiteralPath (Join-Path $out 'launch-receipt.json') -Algorithm SHA256).Hash.ToLowerInvariant()
+    } | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath (Join-Path $out 'launch.json') -Encoding UTF8
 }

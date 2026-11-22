@@ -4,6 +4,7 @@ param(
     [Parameter(Mandatory)][string]$Firefox,
     [Parameter(Mandatory)][string]$DesktopCollector,
     [Parameter(Mandatory)][string]$OutputDirectory,
+    [string]$LaunchReceiptDirectory,
     [ValidateSet(1, 2)][int]$WebGL = 2,
     [ValidateRange(0, 600)][int]$ObserveExitSeconds = 0
 )
@@ -24,7 +25,10 @@ Add-Type -AssemblyName System.Windows.Forms,System.Drawing,UIAutomationClient,UI
 Add-Type @'
 using System;
 using System.Runtime.InteropServices;
+using System.Text;
 public static class FirefoxQualificationDesktop {
+    [DllImport("kernel32.dll", CharSet=CharSet.Unicode, SetLastError=true)]
+    public static extern uint QueryDosDevice(string name, StringBuilder target, int capacity);
     [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
     [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
     [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr hwnd, out uint pid);
@@ -36,6 +40,14 @@ public static class FirefoxQualificationDesktop {
     [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr hwnd, out Rect rect);
 }
 '@
+function Get-NtImage($dosPath) {
+    $drive = [IO.Path]::GetPathRoot($dosPath).TrimEnd('\')
+    $target = [Text.StringBuilder]::new(32768)
+    if ([FirefoxQualificationDesktop]::QueryDosDevice($drive, $target, $target.Capacity) -eq 0) {
+        throw "Cannot resolve NT image path: $dosPath"
+    }
+    return $target.ToString().Split([char]0)[0] + $dosPath.Substring($drive.Length)
+}
 [void][FirefoxQualificationDesktop]::SetProcessDPIAware()
 $dpiAwareness = [FirefoxQualificationDesktop]::DpiAwareness()
 if ($dpiAwareness -notin 1, 2) { throw 'Desktop capture requires a DPI-aware runner' }
@@ -385,6 +397,34 @@ try {
         $_.ParentProcessId -eq $browser.Id -and $_.ExecutablePath -eq $fox -and
         $_.CommandLine -match '(?:^|\s)-contentproc\s' -and $_.CommandLine -match '\s+gpu$'
     })
+    if ($LaunchReceiptDirectory) {
+        if ($gpu.Count -ne 1) { throw 'Launch receipt requires one GPU worker' }
+        $rootEntry = @($snapshot | Where-Object { $_.ProcessId -eq $browser.Id })
+        if ($rootEntry.Count -ne 1) { throw 'Launch receipt root is ambiguous' }
+        $births = @{}
+        foreach ($entry in @($rootEntry[0], $gpu[0])) {
+            $process = Get-Process -Id $entry.ProcessId -ErrorAction Stop
+            $birth = $process.StartTime.ToUniversalTime().ToFileTimeUtc()
+            $cimBirth = $entry.CreationDate.ToUniversalTime().ToFileTimeUtc()
+            if ([Math]::Abs($birth - $cimBirth) -ge 10 -or $process.SessionId -ne $entry.SessionId) {
+                throw 'Process identity changed after Win32_Process snapshot'
+            }
+            $births[$entry.ProcessId] = $birth.ToString([Globalization.CultureInfo]::InvariantCulture)
+        }
+        $receiptPath = Join-Path (Get-Item -LiteralPath $LaunchReceiptDirectory).FullName 'launch-receipt.json'
+        if (Test-Path -LiteralPath $receiptPath) { throw 'Launch receipt already exists' }
+        [ordered]@{
+            source = 'Win32_Process snapshot before workload'
+            observed_utc = [DateTime]::UtcNow.ToString('o')
+            root = [ordered]@{ pid = $rootEntry[0].ProcessId
+                create_time = $births[$rootEntry[0].ProcessId]
+                image = (Get-NtImage $rootEntry[0].ExecutablePath); session = $rootEntry[0].SessionId }
+            worker = [ordered]@{ pid = $gpu[0].ProcessId
+                create_time = $births[$gpu[0].ProcessId]
+                image = (Get-NtImage $gpu[0].ExecutablePath); session = $gpu[0].SessionId
+                parent = $gpu[0].ParentProcessId }
+        } | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $receiptPath -Encoding UTF8
+    }
     # Collect the browser result even when the browser has no unique GPU child.
     $job = Start-Job -ArgumentList $out -ScriptBlock {
         param($directory)
