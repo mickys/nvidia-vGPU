@@ -33,11 +33,37 @@ def fixture(source):
 #define PASSED_ENTRY_GUARDS 0u
 typedef unsigned int ULONG;
 typedef unsigned int NTSTATUS;
-typedef struct { int magic; void *adapter; } Device;
+typedef int LONG;
+typedef struct { int unused; } RECT;
+typedef unsigned long long ULONGLONG;
+typedef unsigned long ULONG_PTR;
+typedef void (*DXGKCB_LOG_ETW_EVENT)(void);
+typedef struct { struct { DXGKCB_LOG_ETW_EVENT DxgkCbLogEtwEvent; } dxgk; } osvgpu_wddm_adapter;
+typedef struct { int magic; osvgpu_wddm_adapter *adapter; } Device;
 typedef struct { int magic; Device *device; } Context;
+typedef struct { long long QuadPart; } Counter;
+typedef struct { long long begin_qpc; unsigned int first; } osvgpu_wddm_present_event;
+typedef struct {
+    ULONGLONG begin_qpc, end_qpc;
+    ULONG sequence, flags, status, pid, tid, guard_mask;
+    unsigned short version, bytes;
+    ULONG path;
+} osvgpu_present_route_v1;
+enum {
+    OSVGPU_ROUTE_NO_DMA = 1, OSVGPU_ROUTE_NO_LIST = 2,
+    OSVGPU_ROUTE_NO_PRIVATE = 4, OSVGPU_ROUTE_SHORT_PRIVATE = 8,
+    OSVGPU_ROUTE_ENTRY_GUARD = 1, OSVGPU_ROUTE_FLIP_FLAGS = 2
+};
+static int osvgpu_wddm_informational_etw_enabled;
+#define ReadAcquire(value) (*(value))
+#define KeQueryPerformanceCounter(ignored) ((Counter){0})
+#define PsGetCurrentProcessId() ((void *)0)
+#define PsGetCurrentThreadId() ((void *)0)
+#define RtlZeroMemory(pointer, bytes) __builtin_memset((pointer), 0, (bytes))
 typedef struct {
     void *pDmaBuffer, *pAllocationList, *pDmaBufferPrivateData;
     unsigned int DmaBufferPrivateDataSize, NumSrcAllocations, NumDstAllocations;
+    unsigned int MultipassOffset;
     struct {
         unsigned int Value;
         int Blt, ColorFill, Flip, Rotate, SrcColorKey, DstColorKey, LinearToSrgb,
@@ -54,9 +80,13 @@ static ULONG osvgpu_wddm_present_call_count;
 
 static NTSTATUS present_entry(Context *context, Present *args)
 {
-    void *adapter;
+    osvgpu_wddm_adapter *adapter;
     int *private_data;
 """ + guards + r"""
+    (void)event;
+    (void)reason;
+    (void)encoder_result;
+    (void)bad_rect;
     return PASSED_ENTRY_GUARDS;
 done:
     return status;
@@ -65,7 +95,8 @@ done:
 int main(void)
 {
     int backing;
-    Device device = {OSVGPU_WDDM_DEVICE_MAGIC, &backing};
+    osvgpu_wddm_adapter adapter = {0};
+    Device device = {OSVGPU_WDDM_DEVICE_MAGIC, &adapter};
     Context context = {OSVGPU_WDDM_CONTEXT_MAGIC, &device};
     Present request = {0};
     request.pAllocationList = request.pDmaBufferPrivateData = &backing;
@@ -103,7 +134,9 @@ int main(void)
     const unsigned pitch_shift = """ + alignment_shift + r""";
     printf("private features=%#x blit pitch shift=%u (encoder alignment=%u bytes)\n",
            features, pitch_shift, OSVGPU_TWOD_PITCH_ALIGNMENT);
-    if (features != (OSVGPU_UMD_FEATURE_COPY_PAGE | OSVGPU_UMD_FEATURE_GRAPHICS_CLEAR) ||
+    const unsigned required_features =
+        OSVGPU_UMD_FEATURE_COPY_PAGE | OSVGPU_UMD_FEATURE_GRAPHICS_CLEAR;
+    if ((features & required_features) != required_features ||
         pitch_shift >= 16 || (1u << pitch_shift) != OSVGPU_TWOD_PITCH_ALIGNMENT)
         return 5;
     return 0;
