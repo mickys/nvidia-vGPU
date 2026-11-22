@@ -70,8 +70,11 @@ static NTSTATUS osvgpu_wddm_mode_result(ULONG tag, NTSTATUS status)
 
 static void osvgpu_wddm_record_qword(PCWSTR name, ULONGLONG value)
 {
-    UNREFERENCED_PARAMETER(name);
-    UNREFERENCED_PARAMETER(value);
+    if (!wcscmp(name, L"StopDevicePreemptTelemetryStatus") ||
+        !wcscmp(name, L"RemoveDevicePreemptTelemetryStatus")) {
+        CHECK(value == STATUS_SUCCESS);
+        CHECK(!lock_depth);
+    }
 }
 
 static unsigned stop_preempt_records;
@@ -168,6 +171,25 @@ static void osvgpu_wddm_record_binary(PWSTR name, const void *data, ULONG bytes)
 
 static osvgpu_wddm_adapter adapter;
 static ULONG timers, flushes, waits, unmaps, pages, items, contexts;
+static unsigned stop_exports, remove_exports;
+static unsigned stop_exports_base;
+static NTSTATUS osvgpu_wddm_preempt_export(osvgpu_wddm_adapter *target, PCWSTR name)
+{
+    CHECK(target == &adapter);
+    CHECK(!target->preempt_capture.enabled && target->preempt_capture.stopped);
+    CHECK(!lock_depth && waits == 2);
+    if (!wcscmp(name, L"StopDevicePreemptTelemetryV1")) {
+        CHECK(flushes == (stop_exports == stop_exports_base ? 1u : 2u));
+        CHECK(unmaps == (stop_exports == stop_exports_base ? 0u : 1u));
+        ++stop_exports;
+    } else {
+        CHECK(!wcscmp(name, L"RemoveDevicePreemptTelemetryV1"));
+        CHECK(flushes == (stop_exports == stop_exports_base ? 1u : 3u));
+        CHECK(unmaps == (stop_exports == stop_exports_base ? 0u : 1u));
+        ++remove_exports;
+    }
+    return STATUS_SUCCESS;
+}
 static char vsync, completion, bar, send, recv, message, push, userd, gpfifo;
 static char snapshot, timeout;
 static ULONG64 clock_ticks;
@@ -775,7 +797,10 @@ static void check_stop(BOOLEAN post, BOOLEAN remove_without_stop)
     PDXGKDDI_STOP_DEVICE_AND_RELEASE_POST_DISPLAY_OWNERSHIP release_post =
         osvgpu_wddm_stop_and_release_post_display;
     DXGK_DISPLAY_INFORMATION info;
+    const unsigned stop_exports_before = stop_exports;
+    const unsigned remove_exports_before = remove_exports;
 
+    stop_exports_base = stop_exports_before;
     RtlZeroMemory(&adapter, sizeof(adapter));
     timers = flushes = waits = unmaps = pages = items = contexts = 0;
     adapter.dxgk.DeviceHandle = &adapter;
@@ -846,6 +871,7 @@ static void check_stop(BOOLEAN post, BOOLEAN remove_without_stop)
         /* Model the documented fallback after a failed POST release. */
         CHECK(stop(&adapter) == STATUS_SUCCESS);
         CHECK(stop_preempt_records == 1);
+        CHECK(stop_exports == stop_exports_before + 1);
         CHECK(timers == 2 && flushes == 1 && waits == 2 && unmaps == 1);
         CHECK(!items && !contexts && !adapter.dxgk.DeviceHandle);
         CHECK(adapter.graphics_stop_publication_valid);
@@ -853,9 +879,12 @@ static void check_stop(BOOLEAN post, BOOLEAN remove_without_stop)
         adapter.graphics_publication.gpget = 7;
         CHECK(stop(&adapter) == STATUS_SUCCESS);
         CHECK(stop_preempt_records == 2);
+        CHECK(stop_exports == stop_exports_before + 2);
         CHECK(timers == 2 && flushes == 2 && waits == 2 && unmaps == 1);
     }
     CHECK(remove(&adapter) == STATUS_SUCCESS);
+    CHECK(stop_exports == stop_exports_before + (remove_without_stop ? 0u : 2u));
+    CHECK(remove_exports == remove_exports_before + 1);
     CHECK(stop_preempt_records == (remove_without_stop ? 0u : 2u));
     CHECK(timers == 2 && waits == 2 && unmaps == 1);
     CHECK(flushes == (remove_without_stop ? 1u : 3u));

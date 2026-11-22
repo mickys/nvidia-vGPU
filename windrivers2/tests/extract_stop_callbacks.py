@@ -7,6 +7,8 @@ import sys
 
 
 source = Path(sys.argv[1]).read_text()
+start = source.index("#define OSVGPU_PREEMPT_RECORDS ")
+print(source[start:source.index("enum { OSVGPU_PRE_ACCEPT", start)])
 start = source.index("#define OSVGPU_VSYNC_PERIOD_100NS ")
 print(source[start:source.index("#define OSVGPU_DXGK_DRIVERCAPS", start)])
 start = source.index("#define OSVGPU_WDDM_ALLOCATION_MAGIC ")
@@ -19,6 +21,7 @@ start = source.index("#define OSVGPU_WDDM_SUBMIT_QUEUE_SIZE ")
 end = source.index("} osvgpu_wddm_adapter;", start)
 print(source[start:end + len("} osvgpu_wddm_adapter;")].replace(
     '#include "osvgpu_wddm_primary.inc"', ""))
+print("static NTSTATUS osvgpu_wddm_preempt_export(osvgpu_wddm_adapter *, PCWSTR);")
 
 start = source.index("typedef struct osvgpu_wddm_resource {")
 print(source[start:source.index("typedef struct osvgpu_wddm_allocation {", start)])
