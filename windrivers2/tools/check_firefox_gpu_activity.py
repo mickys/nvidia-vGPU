@@ -4,6 +4,7 @@
 import argparse
 import csv
 from datetime import datetime, timedelta
+import json
 import math
 from pathlib import Path
 import re
@@ -116,6 +117,11 @@ def check(args):
     ]
     (before, prior), (after, later) = snapshots
     require(prior == later, "Firefox process identity changed (restart or PID reuse)")
+    capture = json.loads(args.capture_run.read_text(encoding="utf-8-sig"))
+    require(str(capture["ownerPid"]) == args.root, "capture owner PID mismatch")
+    # CIM rounds creation to microseconds; Get-Process records finer ticks.
+    require(abs(utc(capture["ownerCreatedUtc"]) - utc(prior[0][0]))
+            < timedelta(microseconds=1), "capture owner birth mismatch")
     require(desktop_before <= before <= start < end <= after <= desktop_after,
             "process and desktop captures do not bracket the workload")
 
@@ -144,7 +150,7 @@ def check(args):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    for name in ("desktop-before", "desktop-after", "process-before", "process-after", "engines"):
+    for name in ("desktop-before", "desktop-after", "process-before", "process-after", "engines", "capture-run"):
         parser.add_argument("--" + name, type=Path, required=True)
     for name in ("start", "end", "root", "worker", "executable", "profile"):
         parser.add_argument("--" + name, required=True)

@@ -1,5 +1,7 @@
 import csv
+import json
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
 from types import SimpleNamespace
@@ -20,7 +22,7 @@ class FirefoxActivityTest(unittest.TestCase):
         directory = Path(temp.name)
         self.args = SimpleNamespace(
             **{name: directory / name for name in (
-                "desktop_before", "desktop_after", "process_before", "process_after", "engines"
+                "desktop_before", "desktop_after", "process_before", "process_after", "engines", "capture_run"
             )},
             root="4824", worker="2536", role="gpu", start=stamp(10), end=stamp(20),
             profile=r"C:\test\profile", executable=r"C:\test\firefox.exe",
@@ -31,6 +33,22 @@ class FirefoxActivityTest(unittest.TestCase):
         self.processes(self.args.process_after, 23)
         self.engines(((9, "70e6", 0, 4), (10, "70e6", 0, 0), (11, "70e6", 0, 3),
                       (12, "71d9", 0, 0), (13, "71d9", 0, 2)))
+        self.capture()
+
+    def capture(self, owner="4824", created=None):
+        self.args.capture_run.write_text(json.dumps({
+            "ownerPid": int(owner), "ownerCreatedUtc": created or stamp(0),
+        }))
+
+    def validator(self):
+        script = Path(__file__).resolve().parents[1] / "tools/check_firefox_gpu_activity.py"
+        command = [sys.executable, str(script)]
+        for name in ("desktop_before", "desktop_after", "process_before", "process_after",
+                     "engines", "capture_run"):
+            command += ["--" + name.replace("_", "-"), str(getattr(self.args, name))]
+        for name in ("start", "end", "root", "worker", "role", "executable", "profile"):
+            command += ["--" + name, getattr(self.args, name)]
+        return subprocess.run(command, capture_output=True, text=True)
 
     def desktop(self, path, begin, end, source=0):
         inventory = (
@@ -95,6 +113,23 @@ class FirefoxActivityTest(unittest.TestCase):
         self.engines(((10, "0001", 0, 0), (11, "0001", 0, 1)))
         with self.assertRaisesRegex(ValueError, "absent from DXGI inventory"):
             check(self.args)
+
+    def test_cli_rejects_capture_owner_pid_reuse(self):
+        self.capture(owner="9999")
+        result = self.validator()
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("capture owner PID mismatch", result.stderr)
+
+    def test_cli_rejects_capture_owner_birth_mismatch(self):
+        self.capture(created=stamp(1))
+        result = self.validator()
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("capture owner birth mismatch", result.stderr)
+
+    def test_cli_accepts_matching_capture_birth(self):
+        result = self.validator()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("evidence=process_engine_activity", result.stdout)
 
 
 if __name__ == "__main__":

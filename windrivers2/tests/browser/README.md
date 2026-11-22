@@ -155,7 +155,8 @@ $j = Get-Content "$out\join.json" -Raw | ConvertFrom-Json
 python tools/check_firefox_gpu_activity.py `
     --desktop-before "$out\desktop-before.log" --desktop-after "$out\desktop-after.log" `
     --process-before "$out\process-before.csv" --process-after "$out\process-after.csv" `
-    --engines "$out\engines.csv" --start $j.startUtc --end $j.endUtc `
+    --engines "$out\engines.csv" --capture-run "$out\capture-run.json" `
+    --start $j.startUtc --end $j.endUtc `
     --root $j.root --worker $j.worker --role $j.role --executable $j.executable --profile $j.profile
 ```
 
