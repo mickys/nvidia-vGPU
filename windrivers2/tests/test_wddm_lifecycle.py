@@ -42,6 +42,11 @@ typedef uint64_t ULONGLONG;
 typedef int BOOLEAN;
 /* PUBLICATION_TYPES */
 typedef struct { int64_t QuadPart; } LARGE_INTEGER;
+typedef struct {
+    ULONG version, pending, fence, report_inflight, report_fence, reserved;
+    ULONGLONG capture_time_100ns, publication_attempt;
+    ULONG publication_state, publication_fence, queue_depth;
+} osvgpu_wddm_stop_preempt_receipt;
 typedef LARGE_INTEGER PHYSICAL_ADDRESS;
 typedef struct { int unused; } DXGK_START_INFO, *PDXGK_START_INFO;
 typedef struct {
@@ -107,6 +112,7 @@ typedef struct {
     int graphics_submit_lock, graphics_accepting_submissions;
     osvgpu_wddm_publication graphics_publication, graphics_stop_publication;
     BOOLEAN graphics_stop_publication_valid;
+    osvgpu_wddm_stop_preempt_receipt graphics_stop_preempt_receipt;
     ULONG graphics_stop_queue_count;
     unsigned graphics_stop_queue_fences[128];
     struct { unsigned fence_id; } graphics_queue[128];
@@ -115,6 +121,8 @@ typedef struct {
     PDEVICE_OBJECT physical_device;
     PEX_TIMER graphics_completion_timer;
     int graphics_submit_active, graphics_restart_blocked, preempt_pending;
+    unsigned preempt_fence_id, preempt_report_fence_id;
+    int preempt_report_inflight;
     int graphics_completion_state;
     unsigned graphics_queue_head, graphics_queue_count;
     void *graphics_snapshot_work_item, *graphics_timeout_work_item;
@@ -173,6 +181,10 @@ static NTSTATUS KeDelayExecutionThread(int mode, int alertable,
 static void KeQuerySystemTimePrecise(LARGE_INTEGER *time)
 {
     time->QuadPart = 1;
+}
+static void osvgpu_wddm_record_binary(const wchar_t *name, const void *data, ULONG bytes)
+{
+    (void)name; (void)data; (void)bytes;
 }
 static void osvgpu_wddm_record_qword(const wchar_t *name, ULONGLONG value)
 {
@@ -609,6 +621,9 @@ int main(void)
     adapter.graphics_queue[3].fence_id = 41;
     adapter.graphics_queue[4].fence_id = 42;
     adapter.preempt_pending = TRUE;
+    adapter.preempt_fence_id = 91;
+    adapter.preempt_report_inflight = 1;
+    adapter.preempt_report_fence_id = 90;
     osvgpu_wddm_stop_graphics_completion(&adapter);
     assert(deleted == 2 && !adapter.graphics_completion_timer &&
            !adapter.graphics_submit_active && adapter.graphics_restart_blocked &&
@@ -616,11 +631,20 @@ int main(void)
            !adapter.preempt_pending && adapter.graphics_stop_queue_count == 2 &&
            adapter.graphics_stop_queue_fences[0] == 41 &&
            adapter.graphics_stop_queue_fences[1] == 42);
+    assert(adapter.graphics_stop_preempt_receipt.version == 1 &&
+           adapter.graphics_stop_preempt_receipt.pending == 1 &&
+           adapter.graphics_stop_preempt_receipt.fence == 91 &&
+           adapter.graphics_stop_preempt_receipt.report_inflight == 1 &&
+           adapter.graphics_stop_preempt_receipt.report_fence == 90 &&
+           adapter.graphics_stop_preempt_receipt.capture_time_100ns == 1 &&
+           adapter.graphics_stop_preempt_receipt.queue_depth == 2);
     osvgpu_wddm_stop_graphics_completion(&adapter);
     assert(deleted == 2 && adapter.graphics_restart_blocked &&
            adapter.graphics_stop_queue_count == 2 &&
            adapter.graphics_stop_queue_fences[0] == 41 &&
-           adapter.graphics_stop_queue_fences[1] == 42);
+           adapter.graphics_stop_queue_fences[1] == 42 &&
+           adapter.graphics_stop_preempt_receipt.fence == 91 &&
+           adapter.graphics_stop_preempt_receipt.report_fence == 90);
 
     check_stopped_queued_fault();
     check_one_stale_descriptor(OSVGPU_RPC_SEND_LO);

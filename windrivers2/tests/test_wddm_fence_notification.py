@@ -23,6 +23,12 @@ typedef unsigned UINT, ULONG;
 typedef uint64_t ULONGLONG;
 typedef int64_t LONG64;
 typedef int BOOLEAN, NTSTATUS, LONG, KIRQL;
+typedef struct { int64_t QuadPart; } LARGE_INTEGER;
+typedef struct {
+    ULONG version, pending, fence, report_inflight, report_fence, reserved;
+    ULONGLONG capture_time_100ns, publication_attempt;
+    ULONG publication_state, publication_fence, queue_depth;
+} osvgpu_wddm_stop_preempt_receipt;
 /* PUBLICATION_TYPES */
 typedef unsigned char *PUCHAR;
 typedef void VOID, *PEX_TIMER;
@@ -62,7 +68,7 @@ typedef struct {
     int graphics_submit_expected_gpget, graphics_dpc_notify_count;
     int graphics_submit_active, graphics_queued_fault_fence;
     int preempt_pending, preempt_report_inflight, preempt_reports, preempt_notify_status;
-    UINT preempt_fence_id;
+    UINT preempt_fence_id, preempt_report_fence_id;
     int preempt_requests;
     int graphics_queued_fault_status, graphics_queued_fault_notify;
     PEX_TIMER graphics_completion_timer;
@@ -71,6 +77,7 @@ typedef struct {
     int graphics_restart_blocked, graphics_accepting_submissions;
     osvgpu_wddm_publication graphics_publication, graphics_stop_publication;
     BOOLEAN graphics_stop_publication_valid;
+    osvgpu_wddm_stop_preempt_receipt graphics_stop_preempt_receipt;
     ULONG graphics_stop_queue_count;
     UINT graphics_stop_queue_fences[2];
     int64_t source_identity_start;
@@ -103,6 +110,7 @@ typedef struct {
 #define InterlockedIncrement(field) __atomic_add_fetch(field, 1, __ATOMIC_SEQ_CST)
 #define RtlZeroMemory(address, size) memset(address, 0, size)
 #define osvgpu_wddm_record_qword(name, value) ((void)(value))
+static void KeQuerySystemTimePrecise(LARGE_INTEGER *time) { time->QuadPart = 1; }
 
 static pthread_mutex_t irq_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_barrier_t timer_waiting, resume_timer;

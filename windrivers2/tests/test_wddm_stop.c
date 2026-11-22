@@ -74,6 +74,9 @@ static void osvgpu_wddm_record_qword(PCWSTR name, ULONGLONG value)
     UNREFERENCED_PARAMETER(value);
 }
 
+static unsigned stop_preempt_records;
+static void osvgpu_wddm_record_binary(PWSTR name, const void *data, ULONG bytes);
+
 static unsigned restart_records;
 static ULONG restart_status, restart_target;
 
@@ -145,6 +148,23 @@ static LARGE_INTEGER source_address_clock(PLARGE_INTEGER frequency)
 #define PsGetCurrentThreadId() ((HANDLE)(ULONG_PTR)23)
 #include "stop_callbacks.inc"
 #include "../src/kmd/osvgpu_wddm_mpo.inc"
+
+static osvgpu_wddm_stop_preempt_receipt stop_preempt_record;
+static void osvgpu_wddm_record_binary(PWSTR name, const void *data, ULONG bytes)
+{
+    CHECK(!wcscmp(name, L"StopDevicePreemptReceiptTrace"));
+    CHECK(!lock_depth && bytes == sizeof(stop_preempt_record));
+    RtlCopyMemory(&stop_preempt_record, data, bytes);
+    CHECK(stop_preempt_record.version == 1 && stop_preempt_record.pending == 1 &&
+          stop_preempt_record.fence == 91 && stop_preempt_record.report_inflight == 1 &&
+          stop_preempt_record.report_fence == 90 &&
+          stop_preempt_record.capture_time_100ns == 1 &&
+          stop_preempt_record.publication_attempt == 17 &&
+          stop_preempt_record.publication_state == OSVGPU_PUBLICATION_POSTED &&
+          stop_preempt_record.publication_fence == 7 &&
+          stop_preempt_record.queue_depth == 2 && !stop_preempt_record.reserved);
+    ++stop_preempt_records;
+}
 
 static osvgpu_wddm_adapter adapter;
 static ULONG timers, flushes, waits, unmaps, pages, items, contexts;
@@ -769,6 +789,10 @@ static void check_stop(BOOLEAN post, BOOLEAN remove_without_stop)
     adapter.source_identity_start = 3;
     adapter.graphics_submit_active = 1;
     adapter.preempt_pending = TRUE;
+    adapter.preempt_fence_id = 91;
+    adapter.preempt_report_inflight = 1;
+    adapter.preempt_report_fence_id = 90;
+    stop_preempt_records = 0;
     /* Model a published, unretired head without a doorbell or timeout. */
     adapter.graphics_queue_count = 1;
     adapter.graphics_publication = (osvgpu_wddm_publication){
@@ -821,15 +845,18 @@ static void check_stop(BOOLEAN post, BOOLEAN remove_without_stop)
     if (!remove_without_stop) {
         /* Model the documented fallback after a failed POST release. */
         CHECK(stop(&adapter) == STATUS_SUCCESS);
+        CHECK(stop_preempt_records == 1);
         CHECK(timers == 2 && flushes == 1 && waits == 2 && unmaps == 1);
         CHECK(!items && !contexts && !adapter.dxgk.DeviceHandle);
         CHECK(adapter.graphics_stop_publication_valid);
         /* A second Stop and Remove must not replace the first snapshot. */
         adapter.graphics_publication.gpget = 7;
         CHECK(stop(&adapter) == STATUS_SUCCESS);
+        CHECK(stop_preempt_records == 2);
         CHECK(timers == 2 && flushes == 2 && waits == 2 && unmaps == 1);
     }
     CHECK(remove(&adapter) == STATUS_SUCCESS);
+    CHECK(stop_preempt_records == (remove_without_stop ? 0u : 2u));
     CHECK(timers == 2 && waits == 2 && unmaps == 1);
     CHECK(flushes == (remove_without_stop ? 1u : 3u));
     CHECK(pages == (post ? 0u : 1u) && items == 2 && contexts == 1);

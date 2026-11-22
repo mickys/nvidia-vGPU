@@ -130,6 +130,27 @@ typedef struct {
     ULONG last_submit_status;
 } osvgpu_wddm_timeout_snapshot;
 
+/* StopDevicePreemptReceiptTrace is separate from the dump callback ABI.
+ * "fence" is the pending request at first Stop; "report_fence" is the
+ * selected notification already outside the lock when report_inflight=1.
+ * Neither field proves scheduler settlement or host retirement. The capture
+ * time distinguishes this first snapshot from persistent values left by an
+ * earlier Stop. Correlate it with StopDeviceStatusTrace and the later
+ * StopDeviceTime100nsTrace; registry writes are not atomic as a group. */
+typedef struct {
+    ULONG version;
+    ULONG pending;
+    ULONG fence;
+    ULONG report_inflight;
+    ULONG report_fence;
+    ULONG reserved;
+    ULONGLONG capture_time_100ns;
+    ULONGLONG publication_attempt;
+    ULONG publication_state;
+    ULONG publication_fence;
+    ULONG queue_depth;
+} osvgpu_wddm_stop_preempt_receipt;
+
 #include "osvgpu_wddm_primary.inc"
 
 typedef struct osvgpu_wddm_adapter {
@@ -186,6 +207,7 @@ typedef struct osvgpu_wddm_adapter {
     volatile LONG preempt_requests, preempt_reports;
     volatile LONG preempt_notify_status;
     volatile LONG preempt_report_inflight;
+    UINT preempt_report_fence_id; /* selected under graphics_submit_lock */
     osvgpu_wddm_submit_packet graphics_queue[OSVGPU_WDDM_SUBMIT_QUEUE_SIZE];
     volatile LONG64 graphics_completed_fence_id;
     volatile LONG64 graphics_pending_fence_id;
@@ -208,6 +230,7 @@ typedef struct osvgpu_wddm_adapter {
     osvgpu_wddm_publication graphics_publication;
     osvgpu_wddm_publication graphics_stop_publication;
     BOOLEAN graphics_stop_publication_valid;
+    osvgpu_wddm_stop_preempt_receipt graphics_stop_preempt_receipt;
     ULONG graphics_stop_queue_count;
     UINT graphics_stop_queue_fences[OSVGPU_WDDM_SUBMIT_QUEUE_SIZE];
     volatile LONG graphics_snapshot_work_queued;
@@ -3188,8 +3211,30 @@ static VOID osvgpu_wddm_stop_graphics_completion(osvgpu_wddm_adapter *adapter)
     adapter->graphics_accepting_submissions = FALSE;
     if (!adapter->graphics_stop_publication_valid) {
         ULONG i;
+        LARGE_INTEGER capture_time;
+        KeQuerySystemTimePrecise(&capture_time);
         adapter->graphics_stop_publication = adapter->graphics_publication;
         adapter->graphics_stop_queue_count = adapter->graphics_queue_count;
+        RtlZeroMemory(&adapter->graphics_stop_preempt_receipt,
+            sizeof(adapter->graphics_stop_preempt_receipt));
+        adapter->graphics_stop_preempt_receipt.version = 1;
+        adapter->graphics_stop_preempt_receipt.pending = adapter->preempt_pending;
+        adapter->graphics_stop_preempt_receipt.fence = adapter->preempt_pending ?
+            adapter->preempt_fence_id : 0;
+        adapter->graphics_stop_preempt_receipt.report_inflight =
+            (ULONG)InterlockedCompareExchange(&adapter->preempt_report_inflight, 0, 0);
+        adapter->graphics_stop_preempt_receipt.report_fence =
+            adapter->graphics_stop_preempt_receipt.report_inflight ?
+            adapter->preempt_report_fence_id : 0;
+        adapter->graphics_stop_preempt_receipt.capture_time_100ns =
+            (ULONGLONG)capture_time.QuadPart;
+        adapter->graphics_stop_preempt_receipt.publication_attempt =
+            adapter->graphics_publication.attempt;
+        adapter->graphics_stop_preempt_receipt.publication_state =
+            adapter->graphics_publication.state;
+        adapter->graphics_stop_preempt_receipt.publication_fence =
+            adapter->graphics_publication.fence;
+        adapter->graphics_stop_preempt_receipt.queue_depth = adapter->graphics_queue_count;
         for (i = 0; i < adapter->graphics_queue_count; ++i)
             adapter->graphics_stop_queue_fences[i] = adapter->graphics_queue[
                 (adapter->graphics_queue_head + i) % OSVGPU_WDDM_SUBMIT_QUEUE_SIZE].fence_id;
@@ -3238,6 +3283,9 @@ static NTSTATUS NTAPI osvgpu_wddm_stop_device(PVOID miniport_context)
     osvgpu_wddm_stop_graphics_completion(adapter);
     KeFlushQueuedDpcs();
     osvgpu_wddm_wait_graphics_snapshot_workers(adapter);
+    osvgpu_wddm_record_binary(L"StopDevicePreemptReceiptTrace",
+        &adapter->graphics_stop_preempt_receipt,
+        sizeof(adapter->graphics_stop_preempt_receipt));
     osvgpu_wddm_unmap_bar(adapter);
     /* Host-visible pages require a separate host retirement guarantee. */
     osvgpu_wddm_free_unpublished(adapter);
@@ -8868,6 +8916,7 @@ static NTSTATUS osvgpu_wddm_finish_preemption(osvgpu_wddm_adapter *adapter)
     InterlockedExchange(&adapter->preempt_report_inflight, 1);
     report.adapter = adapter;
     report.fence_id = adapter->preempt_fence_id;
+    adapter->preempt_report_fence_id = report.fence_id;
     KeReleaseSpinLock(&adapter->graphics_submit_lock, old_irql);
     if (adapter->dxgk.DxgkCbSynchronizeExecution == NULL ||
         adapter->dxgk.DxgkCbNotifyInterrupt == NULL) {
@@ -8884,6 +8933,7 @@ static NTSTATUS osvgpu_wddm_finish_preemption(osvgpu_wddm_adapter *adapter)
     if (NT_SUCCESS(status) && adapter->preempt_fence_id == report.fence_id)
         adapter->preempt_pending = FALSE;
     InterlockedExchange(&adapter->preempt_report_inflight, 0);
+    adapter->preempt_report_fence_id = 0;
     if (adapter->graphics_completion_timer != NULL && adapter->preempt_pending) {
         /* DMA (including a parked head) retains its timer ownership.
          * Retry only at idle, without replacing a live DMA arm. */
