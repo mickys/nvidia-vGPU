@@ -8,6 +8,8 @@ import sys
 import tempfile
 import unittest
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
+
 spec = importlib.util.spec_from_file_location('boundary', Path(__file__).resolve().parents[1] / 'tools/check_firefox_launch_boundary.py')
 boundary = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(boundary)
@@ -64,16 +66,28 @@ class Boundary(unittest.TestCase):
         ci_path = self.path / 'ci.xml.txt'
         for name, path in (('kernel', kernel_path), ('ci', ci_path)):
             self.capture[name + '_sha256'] = hashlib.sha256(path.read_bytes()).hexdigest()
+        raw_files = {'etl': self.path / 'kernel.etl', 'ci_evtx': self.path / 'ci.evtx'}
+        for name, path in raw_files.items():
+            path.write_bytes(name.encode())
+            self.capture[name + '_sha256'] = hashlib.sha256(path.read_bytes()).hexdigest()
         capture_path = self.path / 'capture.json'
         journal_path = self.path / 'journal.json'
         capture_path.write_text(json.dumps(self.capture), encoding='utf-8-sig')
         journal_path.write_text(json.dumps(self.journal), encoding='utf-8-sig')
-        result = subprocess.run(
-            [sys.executable, spec.origin, '--capture', str(capture_path),
+        command = [sys.executable, spec.origin, '--capture', str(capture_path),
              '--journal', str(journal_path), '--kernel', str(kernel_path),
-             '--ci', str(ci_path)], capture_output=True, text=True)
+             '--ci', str(ci_path)]
+        result = subprocess.run(command, capture_output=True, text=True)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn('evidence=launch_boundary', result.stdout)
+        for path in (*raw_files.values(), kernel_path, ci_path):
+            original = path.read_bytes()
+            path.write_bytes(original + b'x')
+            result = subprocess.run(command, capture_output=True, text=True)
+            self.assertEqual(result.returncode, 1, path.name)
+            self.assertIn(f'{path.name} hash mismatch', result.stderr)
+            self.assertNotIn('evidence=launch_boundary', result.stdout)
+            path.write_bytes(original)
 
     def test_rejects_foreign_logger_and_boot(self):
         for field, value in (('logger', 'other'), ('boot', '2026-11-18T16:59:00Z')):

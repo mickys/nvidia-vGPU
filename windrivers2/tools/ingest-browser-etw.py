@@ -10,6 +10,8 @@ from pathlib import Path, PureWindowsPath
 import re
 import xml.etree.ElementTree as ET
 
+from browser_capture_artifacts import verified_text, verify_raw
+
 EVENT = "{http://schemas.microsoft.com/win/2004/08/events/event}"
 PROVIDER = "22fb2cd6-0e7b-422b-a0c7-2fad1fd0e716"
 IDS = {1, 2, 5, 6}
@@ -259,8 +261,9 @@ def main():
     args = parser.parse_args()
     try:
         metadata = json.loads((args.capture / "capture.json").read_text(encoding="utf-8-sig"))
-        kernel = (args.capture / "kernel.xml.txt").read_text(encoding="utf-8-sig").splitlines()
-        ci = (args.capture / "ci.xml.txt").read_text(encoding="utf-8-sig").splitlines()
+        verify_raw(args.capture, metadata)
+        kernel = verified_text(args.capture, "kernel.xml.txt", metadata["kernel_sha256"])
+        ci = verified_text(args.capture, "ci.xml.txt", metadata["ci_sha256"])
         expected = json.loads(args.expected.read_text(encoding="utf-8-sig"))
         print(json.dumps(ingest(metadata, kernel, ci, expected, args.root_pid,
                                 args.image, args.session), indent=2))

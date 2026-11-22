@@ -12,6 +12,8 @@ import json
 from pathlib import Path
 import xml.etree.ElementTree as ET
 
+from browser_capture_artifacts import verified_text, verify_raw
+
 NS = '{http://schemas.microsoft.com/win/2004/08/events/event}'
 KERNEL = '22fb2cd6-0e7b-422b-a0c7-2fad1fd0e716'
 
@@ -102,12 +104,14 @@ def main():
         parser.add_argument('--' + name, type=Path, required=True)
     args = parser.parse_args()
     try:
-        result = check(json.loads(args.capture.read_text(encoding='utf-8-sig')),
-                       json.loads(args.journal.read_text(encoding='utf-8-sig')),
-                       lines(args.kernel), lines(args.ci),
-                       {name: hashlib.sha256(getattr(args, name).read_bytes()).hexdigest()
-                        for name in ('kernel', 'ci')})
-    except (ValueError, KeyError, OSError, TypeError, AttributeError) as error:
+        capture = json.loads(args.capture.read_text(encoding='utf-8-sig'))
+        verify_raw(args.capture.parent, capture)
+        kernel = verified_text(args.kernel.parent, args.kernel.name, capture['kernel_sha256'])
+        ci = verified_text(args.ci.parent, args.ci.name, capture['ci_sha256'])
+        result = check(capture, json.loads(args.journal.read_text(encoding='utf-8-sig')),
+                       kernel, ci, {name: capture[name + '_sha256'].lower()
+                                    for name in ('kernel', 'ci')})
+    except (ValueError, KeyError, OSError, TypeError, AttributeError, ET.ParseError) as error:
         parser.exit(1, f'evidence=incomplete: {error}\n')
     print(json.dumps(result, sort_keys=True))
     print('evidence=launch_boundary')

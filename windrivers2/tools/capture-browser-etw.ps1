@@ -12,6 +12,7 @@ $out = (New-Item -ItemType Directory -Path $OutputDirectory).FullName
 $etl = Join-Path $out 'kernel.etl'
 $kernel = Join-Path $out 'kernel.xml.txt'
 $ci = Join-Path $out 'ci.xml.txt'
+$ciEvtx = Join-Path $out 'ci.evtx'
 $session = 'OSVGPU-browser-' + [Guid]::NewGuid().ToString('N')
 $boot = (Get-CimInstance Win32_OperatingSystem).LastBootUpTime.ToUniversalTime()
 "ETL=$etl KernelXML=$kernel CodeIntegrityXML=$ci"
@@ -61,7 +62,9 @@ if (!$log.IsEnabled) { throw "Disabled event channel: $channel" }
 $ciWindowStart = $start.AddSeconds(-30)
 $ciWindowEnd = $end.AddSeconds(30)
 $xpath = "*[System[TimeCreated[@SystemTime >= '$($ciWindowStart.ToString('o'))' and @SystemTime <= '$($ciWindowEnd.ToString('o'))']]]"
-$ciCount = Write-Events $ci { Get-WinEvent -LogName $channel -FilterXPath $xpath -Oldest } -AllowEmpty
+& wevtutil.exe epl $channel $ciEvtx /q:$xpath /ow:false
+if ($LASTEXITCODE -ne 0) { throw 'Code Integrity EVTX export failed' }
+$ciCount = Write-Events $ci { Get-WinEvent -Path $ciEvtx -Oldest } -AllowEmpty
 if ((Get-CimInstance Win32_OperatingSystem).LastBootUpTime.ToUniversalTime() -ne $boot) {
     throw 'Boot changed during capture'
 }
@@ -72,6 +75,8 @@ if ((Get-CimInstance Win32_OperatingSystem).LastBootUpTime.ToUniversalTime() -ne
     buffers_written=$counters.buffers_written; provider_records=$counters.provider_records
     size_limited=($file.Length -ge (127MB))
     kernel_records=$kernelCount; ci_records=$ciCount; ci_xpath=$xpath
+    etl_sha256=(Get-FileHash -LiteralPath $etl -Algorithm SHA256).Hash.ToLowerInvariant()
+    ci_evtx_sha256=(Get-FileHash -LiteralPath $ciEvtx -Algorithm SHA256).Hash.ToLowerInvariant()
     kernel_sha256=(Get-FileHash -LiteralPath $kernel -Algorithm SHA256).Hash.ToLowerInvariant()
     ci_sha256=(Get-FileHash -LiteralPath $ci -Algorithm SHA256).Hash.ToLowerInvariant()
 } | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $out 'capture.json') -Encoding UTF8

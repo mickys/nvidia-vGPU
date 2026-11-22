@@ -386,6 +386,10 @@ IDs on both sides of the interval (the capture exports a 30-second CI margin). P
 python tools/check_firefox_launch_boundary.py --capture capture.json --journal launch.json --kernel kernel.xml.txt --ci ci.xml.txt
 ```
 
+Keep `kernel.etl` and `ci.evtx` beside `capture.json`. Both evidence tools verify
+the raw capture files and the XML exports against the capture manifest.
+
+
 `evidence=launch_boundary` means only that this recorded scope and the
 serialized exports agree. It does not establish module admission, adapter
 selection, signed image identity, or WebGL success. Missing birth or CI

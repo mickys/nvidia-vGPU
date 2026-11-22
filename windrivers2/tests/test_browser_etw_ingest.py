@@ -1,8 +1,16 @@
 """Controls for Kernel-Process XML ingestion; records here are synthetic."""
 
+import hashlib
 import importlib.util
+import json
+import os
+import subprocess
+import sys
+import tempfile
 from pathlib import Path
 import unittest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
 
 spec = importlib.util.spec_from_file_location(
     "ingest_browser_etw", Path(__file__).resolve().parents[1] / "tools/ingest-browser-etw.py")
@@ -158,6 +166,42 @@ class Ingest(unittest.TestCase):
         self.assertFalse(report["loads"])
         self.assertEqual([e["kind"] for e in report["unattributed_kernel_records"]],
                          ["missing-stop", "unattributed-image", "unattributed-image"])
+
+    def test_raw_substitution_and_counter_mismatch_fail_closed(self):
+        # Exercise the ordinary CLI with Windows PowerShell UTF-8 BOM and CRLF.
+        with tempfile.TemporaryDirectory(dir=os.environ.get("TMPDIR")) as directory:
+            capture = Path(directory)
+            files = {"kernel.etl": b"etl fixture", "ci.evtx": b"evtx fixture",
+                     "kernel.xml.txt": ("\ufeff" + "\r\n".join(self.root) + "\r\n").encode("utf-8"),
+                     "ci.xml.txt": b"\xef\xbb\xbf"}
+            for name, data in files.items():
+                (capture / name).write_bytes(data)
+            meta = dict(self.meta, kernel_records=2, provider_records=2,
+                        etl_sha256=hashlib.sha256(files["kernel.etl"]).hexdigest(),
+                        ci_evtx_sha256=hashlib.sha256(files["ci.evtx"]).hexdigest(),
+                        kernel_sha256=hashlib.sha256(files["kernel.xml.txt"]).hexdigest(),
+                        ci_sha256=hashlib.sha256(files["ci.xml.txt"]).hexdigest())
+            (capture / "capture.json").write_text(json.dumps(meta))
+            expected = capture / "expected.json"
+            expected.write_text(json.dumps({"osvgpu-wddm-umd.dll": {}}))
+            command = [sys.executable, str(Path(__file__).resolve().parents[1] / "tools/ingest-browser-etw.py"),
+                       str(capture), str(expected), "--root-pid", "10", "--image", IMAGE,
+                       "--session", "1"]
+            def run():
+                return subprocess.run(command, capture_output=True, text=True)
+            self.assertEqual(run().returncode, 0)
+            for name in files:
+                original = (capture / name).read_bytes()
+                (capture / name).write_bytes(original + b"x")
+                result = run()
+                self.assertEqual(result.returncode, 2, name)
+                self.assertIn("hash mismatch", result.stderr)
+                (capture / name).write_bytes(original)
+            meta["provider_records"] = 3
+            (capture / "capture.json").write_text(json.dumps(meta))
+            result = run()
+            self.assertEqual(result.returncode, 2)
+            self.assertIn("counts disagree", result.stderr)
 
     def test_lost_trace_fails_closed(self):
         self.meta["events_lost"] = 4
