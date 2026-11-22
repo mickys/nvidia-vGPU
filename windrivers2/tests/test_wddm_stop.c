@@ -758,6 +758,8 @@ static void check_stop(BOOLEAN post, BOOLEAN remove_without_stop)
         .expected_gpget = 8, .semaphore = 0, .gpget = 6, .sampled = TRUE,
     };
     adapter.graphics_queue[0].fence_id = 7;
+    adapter.graphics_queue[1].fence_id = 8;
+    adapter.graphics_queue_count = 2;
     adapter.graphics_pending_fence_id = 7;
     adapter.graphics_completed_fence_id = 6;
     adapter.graphics_last_published_packet = 70;
@@ -824,6 +826,9 @@ static void check_stop(BOOLEAN post, BOOLEAN remove_without_stop)
     CHECK(adapter.graphics_push_page == &push && adapter.graphics_userd_page == &userd &&
           adapter.graphics_gpfifo_page == &gpfifo);
     CHECK(adapter.graphics_stop_publication_valid &&
+          adapter.graphics_stop_queue_count == 2 &&
+          adapter.graphics_stop_queue_fences[0] == 7 &&
+          adapter.graphics_stop_queue_fences[1] == 8 &&
           adapter.graphics_stop_publication.attempt == 17 &&
           adapter.graphics_stop_publication.state == OSVGPU_PUBLICATION_POSTED &&
           adapter.graphics_stop_publication.fence == 7 &&

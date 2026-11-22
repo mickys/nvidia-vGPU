@@ -208,6 +208,8 @@ typedef struct osvgpu_wddm_adapter {
     osvgpu_wddm_publication graphics_publication;
     osvgpu_wddm_publication graphics_stop_publication;
     BOOLEAN graphics_stop_publication_valid;
+    ULONG graphics_stop_queue_count;
+    UINT graphics_stop_queue_fences[OSVGPU_WDDM_SUBMIT_QUEUE_SIZE];
     volatile LONG graphics_snapshot_work_queued;
     volatile LONG graphics_completion_success_count;
     volatile LONG graphics_completion_timeout_count;
@@ -3182,7 +3184,12 @@ static VOID osvgpu_wddm_stop_graphics_completion(osvgpu_wddm_adapter *adapter)
     InterlockedExchange64(&adapter->source_identity_start, 0);
     adapter->graphics_accepting_submissions = FALSE;
     if (!adapter->graphics_stop_publication_valid) {
+        ULONG i;
         adapter->graphics_stop_publication = adapter->graphics_publication;
+        adapter->graphics_stop_queue_count = adapter->graphics_queue_count;
+        for (i = 0; i < adapter->graphics_queue_count; ++i)
+            adapter->graphics_stop_queue_fences[i] = adapter->graphics_queue[
+                (adapter->graphics_queue_head + i) % OSVGPU_WDDM_SUBMIT_QUEUE_SIZE].fence_id;
         adapter->graphics_stop_publication_valid = TRUE;
     }
     PEX_TIMER timer = adapter->graphics_completion_timer;

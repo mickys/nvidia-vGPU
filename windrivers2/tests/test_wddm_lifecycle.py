@@ -78,6 +78,7 @@ typedef struct {
 #define STATUS_NOT_SUPPORTED ((NTSTATUS)0xc00000bbu)
 #define STATUS_DEVICE_DOES_NOT_EXIST ((NTSTATUS)0xc00000c0u)
 #define OSVGPU_WDDM_TAG 1
+#define OSVGPU_WDDM_SUBMIT_QUEUE_SIZE 128u
 #define STATUS_ALERTED 0x101
 #define STATUS_PENDING 0x103
 #define STATUS_DEVICE_BUSY ((NTSTATUS)0x80000011u)
@@ -106,6 +107,9 @@ typedef struct {
     int graphics_submit_lock, graphics_accepting_submissions;
     osvgpu_wddm_publication graphics_publication, graphics_stop_publication;
     BOOLEAN graphics_stop_publication_valid;
+    ULONG graphics_stop_queue_count;
+    unsigned graphics_stop_queue_fences[128];
+    struct { unsigned fence_id; } graphics_queue[128];
     int64_t source_identity_start;
     ULONG source_identity_chars;
     PDEVICE_OBJECT physical_device;
@@ -596,18 +600,27 @@ int main(void)
     adapter.graphics_completion_timer = &timer;
     osvgpu_wddm_stop_graphics_completion(&adapter);
     assert(deleted == 1 && !adapter.graphics_restart_blocked);
+    /* A new StartDevice epoch opens a fresh Stop snapshot. */
+    adapter.graphics_stop_publication_valid = FALSE;
     adapter.graphics_completion_timer = &timer;
     adapter.graphics_submit_active = 1;
     adapter.graphics_queue_head = 3;
     adapter.graphics_queue_count = 2;
+    adapter.graphics_queue[3].fence_id = 41;
+    adapter.graphics_queue[4].fence_id = 42;
     adapter.preempt_pending = TRUE;
     osvgpu_wddm_stop_graphics_completion(&adapter);
     assert(deleted == 2 && !adapter.graphics_completion_timer &&
            !adapter.graphics_submit_active && adapter.graphics_restart_blocked &&
            !adapter.graphics_queue_head && !adapter.graphics_queue_count &&
-           !adapter.preempt_pending);
+           !adapter.preempt_pending && adapter.graphics_stop_queue_count == 2 &&
+           adapter.graphics_stop_queue_fences[0] == 41 &&
+           adapter.graphics_stop_queue_fences[1] == 42);
     osvgpu_wddm_stop_graphics_completion(&adapter);
-    assert(deleted == 2 && adapter.graphics_restart_blocked);
+    assert(deleted == 2 && adapter.graphics_restart_blocked &&
+           adapter.graphics_stop_queue_count == 2 &&
+           adapter.graphics_stop_queue_fences[0] == 41 &&
+           adapter.graphics_stop_queue_fences[1] == 42);
 
     check_stopped_queued_fault();
     check_one_stale_descriptor(OSVGPU_RPC_SEND_LO);
