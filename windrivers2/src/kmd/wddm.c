@@ -1499,6 +1499,44 @@ static NTSTATUS osvgpu_wddm_setup_objects(osvgpu_wddm_adapter *adapter)
                                           OSVGPU_STATIC_INFO_MESSAGE, 5);
         if (!NT_SUCCESS(status))
             return status;
+#if OSVGPU_DIAGNOSTIC_FN51_FRAMEBUFFER
+        /* The exchange validated the reply and drained its receive entry.
+         * StartDevice is exclusive until the message page is reused. */
+        {
+            struct {
+                ULONG version;
+                ULONG start_attempt;
+                ULONGLONG time_100ns;
+                UCHAR header[OSVGPU_RPC_HEADER_BYTES];
+                UCHAR fields[16];
+                UCHAR region_count[4];
+                UCHAR reserved[4];
+                UCHAR region_rows[16 * 0x30];
+            } capture = {0};
+            _Static_assert(sizeof(capture) == 840, "Fn51 capture layout");
+            _Static_assert(OSVGPU_RPC_HEADER_BYTES + 0x910u + sizeof(capture.region_rows)
+                          <= OSVGPU_STATIC_INFO_MESSAGE, "Fn51 capture bounds");
+            LARGE_INTEGER now;
+            const UCHAR *reply = adapter->message_page;
+
+            KeQuerySystemTimePrecise(&now);
+            capture.version = 2;
+            capture.start_attempt = (ULONG)InterlockedCompareExchange(
+                &osvgpu_wddm_start_attempt_id, 0, 0);
+            capture.time_100ns = (ULONGLONG)now.QuadPart;
+            RtlCopyMemory(capture.header, reply, sizeof(capture.header));
+            /* Two opaque, framebuffer-derived fields, not an allocation receipt. */
+            RtlCopyMemory(capture.fields, reply + OSVGPU_RPC_HEADER_BYTES + 0x8e8u,
+                          sizeof(capture.fields));
+            /* Retain raw rows. The count and heap ownership are unqualified. */
+            RtlCopyMemory(capture.region_count, reply + OSVGPU_RPC_HEADER_BYTES + 0x908u,
+                          sizeof(capture.region_count));
+            RtlCopyMemory(capture.region_rows, reply + OSVGPU_RPC_HEADER_BYTES + 0x910u,
+                          sizeof(capture.region_rows));
+            osvgpu_wddm_record_binary(L"Fn51FramebufferReplyTrace", &capture,
+                                      sizeof(capture));
+        }
+#endif
         adapter->object_stage = 4;
     }
     return STATUS_SUCCESS;
