@@ -8,6 +8,18 @@ x86_64-w64-mingw32-gcc -std=c11 -Wall -Wextra -Werror -municode \
   tools/browser-etl-loss.c -ladvapi32 -o /path/to/browser-etl-loss.exe
 ```
 
+The optional `--records trace.etl` mode emits one JSON line per Kernel-Process
+process or image event (IDs 1, 2, 5, 6), followed by a typed loss summary.
+The tool exits nonzero on write failure or when the trace contains more than
+100,000 selected records. Discard partial output from a failed invocation.
+Each line reports the provider GUID, descriptor ID/version/opcode, converted
+FILETIME event timestamp, event-header PID/TID, raw payload length, and an
+FNV-1a 64-bit digest of the exact user payload bytes. The header PID may differ
+from the process PID in the payload. This is independent of the retained XML,
+but it does not decode the payload, verify TDH layouts, establish process
+lifetimes, or prove CI continuity. Default invocation preserves the original
+summary JSON shape.
+
 In an authorized interactive Windows run, start the collector from a separate
 elevated PowerShell terminal. It uses the existing logman private-session
 pattern with the Kernel-Process process and image keywords (0x10 and 0x40).
