@@ -19,7 +19,31 @@ def record(call, operation, allocation=0, device=0, adapter=7, index=0, count=1)
     return "ALLOCATION-V2 100 " + struct.pack("<3Q12I", *values).hex()
 
 
+def legacy_record(call=1, reserved=0):
+    # pre-716b66e KMD: same GUID and 72-byte layout; final word was reserved.
+    values = (call, 41, 31, 1, 2, 101, 202, 0, 1, 0, 0, 0, 1, 0, reserved)
+    return "ALLOCATION-V1 100 " + struct.pack("<3Q12I", *values).hex()
+
+
 class AllocationReplay(unittest.TestCase):
+    def test_historical_v1_is_unscoped_and_excluded_from_ledger(self):
+        events = module.read_events([legacy_record(), record(2, 2, 31, 41),
+                                     record(2, 3, device=41)])
+        self.assertEqual(events[0]["scope"], "unscoped")
+        self.assertIn("inconclusive", events[0]["outcome"])
+        ledger = module.allocation_lifetimes(events)
+        self.assertEqual([row["call_id"] for row in ledger["calls"]], [2])
+        self.assertEqual(ledger["live_open_identities"][0]["adapter_id"], 7)
+
+    def test_version_discrimination_fails_closed(self):
+        for line in (legacy_record(reserved=7),
+                     legacy_record().replace("ALLOCATION-V1", "ALLOCATION-V2"),
+                     record(1, 2).replace("ALLOCATION-V2", "ALLOCATION-V1"),
+                     legacy_record().replace("ALLOCATION-V1", "ALLOCATION-V3")):
+            with self.subTest(line=line):
+                with self.assertRaises(ValueError):
+                    module.read_events([line])
+
     def test_open_close_and_adapter_scope(self):
         lines = [record(1, 2, 31, 41), record(1, 3, device=41),
                  record(2, 2, 31, 41, adapter=8), record(2, 3, device=41, adapter=8),

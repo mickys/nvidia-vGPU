@@ -43,7 +43,16 @@ static void WINAPI event(EVENT_RECORD *record)
             malformed = 1;
             return;
         }
-        printf("%s %lld ", is_allocation ? "ALLOCATION-V2" : is_source_identity ? "SOURCE-IDENTITY-V1" :
+        unsigned allocation_version = 0;
+        if (is_allocation) {
+            /* The GUID and payload length are shared by both wire versions. */
+            memcpy(&allocation_version, bytes + 24, sizeof(allocation_version));
+            if (allocation_version != 1 && allocation_version != 2) {
+                malformed = 1;
+                return;
+            }
+        }
+        printf("%s %lld ", is_allocation ? (allocation_version == 1 ? "ALLOCATION-V1" : "ALLOCATION-V2") : is_source_identity ? "SOURCE-IDENTITY-V1" :
                is_source_address ? "SOURCE-ADDRESS-V1" : "PRESENT-ROUTE-V1",
                h->TimeStamp.QuadPart);
         for (unsigned i = 0; i < record->UserDataLength; ++i)

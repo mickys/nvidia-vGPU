@@ -128,6 +128,21 @@ def decode_allocation_v2(payload, tick):
     return dict(kind="ALLOCATION", event_qpc=tick, **event)
 
 
+def decode_allocation_v1(payload, tick):
+    values = ALLOCATION_V2.unpack(bytes.fromhex(payload))
+    fields = ("call_id device_id allocation_id version operation pid tid status count index "
+              "input_flags allocation_flags backing_class private_bytes reserved").split()
+    event = dict(zip(fields, values, strict=True))
+    if (event["version"] != 1 or event["reserved"] != 0 or not event["call_id"]
+            or event["operation"] not in range(1, 6) or tick <= 0
+            or event["backing_class"] not in (0, 1, 2)
+            or (event["allocation_id"] == 0) != (event["backing_class"] == 0)
+            or (event["count"] and event["index"] > event["count"])):
+        raise ValueError("invalid allocation v1 record")
+    return dict(kind="ALLOCATION_V1", event_qpc=tick, scope="unscoped",
+                outcome="inconclusive: allocation v1 has no adapter identity", **event)
+
+
 def allocation_lifetimes(events):
     """Admit only unambiguous successful opens; no VA or consumer identity is inferred."""
     groups = {}
@@ -175,9 +190,14 @@ def allocation_lifetimes(events):
 def read_events(lines):
     events = []
     for number, line in enumerate(lines, 1):
-        if line.startswith("ALLOCATION-V2 "):
+        if line.startswith("ALLOCATION-V1 "):
+            _, tick, payload = line.split(maxsplit=2)
+            events.append(dict(line=number, **decode_allocation_v1(payload, int(tick))))
+        elif line.startswith("ALLOCATION-V2 "):
             _, tick, payload = line.split(maxsplit=2)
             events.append(dict(line=number, **decode_allocation_v2(payload, int(tick))))
+        elif line.startswith("ALLOCATION-V"):
+            raise ValueError(f"unsupported allocation version at line {number}")
         elif line.startswith("SOURCE-IDENTITY-V1 "):
             _, tick, payload = line.split(maxsplit=2)
             events.append(dict(line=number, **decode_source_identity_v1(payload, int(tick))))
@@ -242,7 +262,7 @@ def match(markers, events):
             raise ValueError(f"overlapping Present markers on PID/TID {pid}/{tid}")
 
         def inside(event, span):
-            if event["kind"] in ("SOURCE_IDENTITY", "ALLOCATION"):
+            if event["kind"] in ("SOURCE_IDENTITY", "ALLOCATION", "ALLOCATION_V1"):
                 return False
             return ((event["pid"], event["tid"]) == (pid, tid)
                     and span[0] <= event["qpc"][0] <= event["qpc"][1] <= span[1])
@@ -325,6 +345,8 @@ def main():
             report = dict(status="candidates only; allocation lifetime and request identity require evidence",
                           requests=requests, source_identity_pairs=source_identity_pairs(events),
                           allocation_lifetimes=allocation_lifetimes(events),
+                          legacy_allocations=[event for event in events
+                                              if event["kind"] == "ALLOCATION_V1"],
                           outside_request_windows=[
                               event for event in events if event["line"] not in windowed])
     except (OSError, ValueError, AttributeError, struct.error) as error:
