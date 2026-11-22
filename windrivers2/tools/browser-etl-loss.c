@@ -2,6 +2,10 @@
 #include <windows.h>
 #include <evntrace.h>
 #include <evntcons.h>
+#include <tdh.h>
+#include <stdlib.h>
+#include <limits.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
@@ -15,6 +19,7 @@ enum { MAX_RECORDS = 100000 };
 typedef struct {
     unsigned count;
     int records;
+    int payload;
     const char *record_error;
 } reader_state;
 
@@ -30,6 +35,91 @@ static uint64_t payload_hash(const void *data, USHORT length)
     return hash;
 }
 
+enum { MAX_SCHEMA = 65536, MAX_PROPERTY = 4096,
+       TDH_INTYPE_UNICODESTRING = 1, TDH_INTYPE_UINT32 = 8,
+       TDH_INTYPE_FILETIME = 17, TDH_OUTTYPE_PID = 20,
+       TDH_OUTTYPE_DATETIME = 2, TDH_OUTTYPE_STRING = 1 };
+static int property_info(PTRACE_EVENT_INFO info, ULONG bytes, const wchar_t *name,
+                         USHORT type, USHORT out_type)
+{
+    if (info->PropertyCount > 256 || info->TopLevelPropertyCount > info->PropertyCount ||
+        (size_t)info->PropertyCount > (bytes - offsetof(TRACE_EVENT_INFO, EventPropertyInfoArray)) /
+                                      sizeof(EVENT_PROPERTY_INFO)) return 0;
+    int found = 0;
+    for (ULONG i = 0; i < info->TopLevelPropertyCount; ++i) {
+        EVENT_PROPERTY_INFO *p = &info->EventPropertyInfoArray[i];
+        if (p->NameOffset >= bytes || (p->NameOffset & 1) ||
+            bytes - p->NameOffset < sizeof(wchar_t)) return 0;
+        const wchar_t *n = (const wchar_t *)((const BYTE *)info + p->NameOffset);
+        size_t limit = (bytes - p->NameOffset) / sizeof(wchar_t);
+        if (!wmemchr(n, 0, limit)) return 0;
+        if (wcscmp(n, name) == 0) {
+            if (p->Flags != 0 || p->nonStructType.InType != type ||
+                p->nonStructType.OutType != out_type || found) return 0;
+            found = 1;
+        }
+    }
+    return found;
+}
+static ULONG get_bounded(PEVENT_RECORD rec, const wchar_t *name, BYTE *out,
+                         ULONG *length)
+{
+    PROPERTY_DATA_DESCRIPTOR d = {(ULONGLONG)(ULONG_PTR)name, ULONG_MAX, 0};
+    ULONG n = 0;
+    ULONG st = TdhGetPropertySize(rec, 0, NULL, 1, &d, &n);
+    if (st != ERROR_SUCCESS) return st;
+    if (!n || n > MAX_PROPERTY) return ERROR_BAD_LENGTH;
+    st = TdhGetProperty(rec, 0, NULL, 1, &d, n, out);
+    if (st == ERROR_SUCCESS) *length = n;
+    return st;
+}
+static void emit_tdh(PEVENT_RECORD rec)
+{
+    BYTE schema[MAX_SCHEMA], value[MAX_PROPERTY];
+    ULONG size = sizeof(schema), n = 0, st;
+    unsigned id = rec->EventHeader.EventDescriptor.Id;
+    unsigned ver = rec->EventHeader.EventDescriptor.Version;
+    st = TdhGetEventInformation(rec, 0, NULL, (PTRACE_EVENT_INFO)schema, &size);
+    printf(",\"tdh_status\":%lu,\"schema_size\":%lu,\"schema_version\":%u",
+           st, size, ver);
+    if (st != ERROR_SUCCESS) return;
+    if (size > MAX_SCHEMA || size < offsetof(TRACE_EVENT_INFO, EventPropertyInfoArray)) {
+        fputs(",\"schema_status\":\"invalid_size\"", stdout); return;
+    }
+    PTRACE_EVENT_INFO info = (PTRACE_EVENT_INFO)schema;
+    if (info->EventDescriptor.Id != id || info->EventDescriptor.Version != ver ||
+        !((id == 1 && ver == 4) || (id == 2 && ver == 2) ||
+          ((id == 5 || id == 6) && ver == 0))) {
+        fputs(",\"schema_status\":\"unsupported_version\"", stdout); return;
+    }
+    if (!property_info(info,size,L"ProcessID",TDH_INTYPE_UINT32,TDH_OUTTYPE_PID) ||
+        ((id==1 || id==2) ? !property_info(info,size,L"CreateTime",TDH_INTYPE_FILETIME,TDH_OUTTYPE_DATETIME) :
+                             !property_info(info,size,L"ImageName",TDH_INTYPE_UNICODESTRING,TDH_OUTTYPE_STRING))) {
+        fputs(",\"schema_status\":\"required_property_mismatch\"", stdout); return;
+    }
+    fputs(",\"schema_status\":\"ok\"",stdout);
+    st = get_bounded(rec,L"ProcessID",value,&n);
+    printf(",\"pid_status\":%lu",st);
+    if (st==ERROR_SUCCESS && n==4) {
+        DWORD pid; memcpy(&pid,value,4); printf(",\"decoded_pid\":%lu",pid);
+    } else if(st==ERROR_SUCCESS) fputs(",\"pid_size_mismatch\":true",stdout);
+    if (id==1 || id==2) {
+        st=get_bounded(rec,L"CreateTime",value,&n);
+        printf(",\"birth_status\":%lu",st);
+        if(st==ERROR_SUCCESS && n==8) {
+            ULONGLONG birth; memcpy(&birth,value,8);
+            printf(",\"decoded_birth\":%llu",(unsigned long long)birth);
+        } else if(st==ERROR_SUCCESS) fputs(",\"birth_size_mismatch\":true",stdout);
+    } else {
+        st=get_bounded(rec,L"ImageName",value,&n);
+        printf(",\"image_status\":%lu,\"image_bytes\":%lu",st,n);
+        if(st==ERROR_SUCCESS && n>=2 && !(n&1) && value[n-1]==0 && value[n-2]==0) {
+            fputs(",\"image_utf16le_hex\":\"",stdout);
+            for(ULONG i=0;i<n-2;++i) printf("%02x",value[i]);
+            fputc('"',stdout);
+        } else if(st==ERROR_SUCCESS) fputs(",\"image_size_mismatch\":true",stdout);
+    }
+}
 static void WINAPI count_record(PEVENT_RECORD record)
 {
     reader_state *state = record->UserContext;
@@ -53,12 +143,14 @@ static void WINAPI count_record(PEVENT_RECORD record)
     if (printf("{\"type\":\"kernel_process_record\",\"provider\":\"22fb2cd6-0e7b-422b-a0c7-2fad1fd0e716\","
            "\"event_id\":%u,\"version\":%u,\"opcode\":%u,\"time_filetime\":%llu,"
            "\"header_pid\":%lu,\"header_tid\":%lu,\"payload_length\":%u,"
-           "\"payload_fnv1a64\":\"%016llx\"}\n",
+           "\"payload_fnv1a64\":\"%016llx\"",
            id, header->EventDescriptor.Version, header->EventDescriptor.Opcode,
            (unsigned long long)header->TimeStamp.QuadPart,
            header->ProcessId, header->ThreadId, record->UserDataLength,
            (unsigned long long)payload_hash(record->UserData, record->UserDataLength)) < 0)
         state->record_error = "Kernel-Process record output failed";
+    if (state->payload) emit_tdh(record);
+    if (fputs("}\n", stdout) == EOF) state->record_error = "Kernel-Process record output failed";
 }
 
 int wmain(int argc, wchar_t **argv)
@@ -70,8 +162,11 @@ int wmain(int argc, wchar_t **argv)
     } else if (argc == 3 && wcscmp(argv[1], L"--records") == 0) {
         state.records = 1;
         path = argv[2];
+    } else if (argc == 3 && wcscmp(argv[1], L"--payload-records") == 0) {
+        state.records = state.payload = 1;
+        path = argv[2];
     } else {
-        fwprintf(stderr, L"usage: browser-etl-loss.exe [--records] trace.etl\n");
+        fwprintf(stderr, L"usage: browser-etl-loss.exe [--records|--payload-records] trace.etl\n");
         return 2;
     }
 

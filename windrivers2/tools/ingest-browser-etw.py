@@ -90,6 +90,90 @@ def verify_header_identity(xml_lines, native_lines):
     return len(native_keys)
 
 
+
+def verify_payload_identity(xml_lines, native_lines):
+    if not native_lines:
+        raise ValueError("empty native payload replay")
+    """Require a bijection of scoped XML headers and bounded TDH values."""
+    header_fields = {"type", "provider", "event_id", "version", "opcode", "time_filetime",
+                     "header_pid", "header_tid", "payload_length", "payload_fnv1a64"}
+    summary_fields = {"type", "events_lost", "buffers_lost", "buffers_written", "provider_records"}
+    common = {"tdh_status", "schema_size", "schema_version", "schema_status",
+              "pid_status", "decoded_pid"}
+    records = []
+    for number, line in enumerate(native_lines, 1):
+        row = json.loads(line)
+        if row.get("type") == "etl_summary":
+            if set(row) != summary_fields or number != len(native_lines):
+                raise ValueError("invalid payload summary")
+            continue
+        event_id = row.get("event_id")
+        extra = {"birth_status", "decoded_birth"} if event_id in (1, 2) else {
+            "image_status", "image_bytes", "image_utf16le_hex"}
+        if set(row) != header_fields | common | extra or any(
+                type(row[field]) is not int or row[field] < 0 for field in
+                ("tdh_status", "schema_size", "schema_version", "pid_status", "decoded_pid")):
+            raise ValueError(f"invalid TDH payload schema on line {number}")
+        if (row["tdh_status"] != 0 or row["schema_status"] != "ok" or
+                row["schema_version"] != row["version"] or row["pid_status"] != 0 or
+                row["schema_size"] > 65536 or row["decoded_pid"] > 0xffffffff or
+                (event_id, row["version"]) not in {(1, 4), (2, 2), (5, 0), (6, 0)}):
+            raise ValueError(f"unsupported TDH payload on line {number}")
+        if event_id in (1, 2):
+            if (row["birth_status"] != 0 or type(row["decoded_birth"]) is not int or
+                    not 0 <= row["decoded_birth"] < 2**64):
+                raise ValueError(f"invalid TDH birth on line {number}")
+        else:
+            raw = row["image_utf16le_hex"]
+            if (row["image_status"] != 0 or type(row["image_bytes"]) is not int or
+                    not isinstance(raw, str) or not re.fullmatch(r"(?:[0-9a-f]{4})*", raw) or
+                    row["image_bytes"] != len(raw) // 2 + 2 or row["image_bytes"] > 4096):
+                raise ValueError(f"invalid TDH image on line {number}")
+            try:
+                row["image_value"] = bytes.fromhex(raw).decode("utf-16le")
+            except UnicodeError as error:
+                raise ValueError(f"invalid TDH UTF-16 on line {number}") from error
+            if not row["image_value"] or "\0" in row["image_value"]:
+                raise ValueError(f"invalid TDH image on line {number}")
+        records.append(row)
+    projected = [json.dumps({k: v for k, v in row.items() if k in header_fields}) for row in records]
+    projected.append(native_lines[-1])
+    count = verify_header_identity(xml_lines, projected)
+    by_key = {(r["provider"], r["event_id"], r["version"], r["opcode"],
+               r["time_filetime"], r["header_pid"], r["header_tid"]): r for r in records}
+    matched = 0
+    for number, line in enumerate(xml_lines, 1):
+        event = ET.fromstring(line)
+        system = event.find(EVENT + "System")
+        if system.find(EVENT + "Provider").get("Guid", "").strip("{}").lower() != PROVIDER:
+            continue
+        event_id = int(system.findtext(EVENT + "EventID"))
+        if event_id not in IDS:
+            continue
+        execution = system.find(EVENT + "Execution")
+        key = (PROVIDER, event_id, int(system.findtext(EVENT + "Version")),
+               int(system.findtext(EVENT + "Opcode")),
+               utc_filetime(system.find(EVENT + "TimeCreated").get("SystemTime")),
+               int(execution.get("ProcessID")), int(execution.get("ThreadID")))
+        row = by_key[key]
+        fields = {}
+        for entry in event.findall(f"{EVENT}EventData/{EVENT}Data"):
+            name = entry.get("Name")
+            if name in fields:
+                raise ValueError(f"duplicate XML payload field on line {number}")
+            fields[name] = entry.text
+        if fields.get("ProcessID") != str(row["decoded_pid"]):
+            raise ValueError(f"TDH PID mismatch on line {number}")
+        if event_id in (1, 2):
+            if not fields.get("CreateTime") or utc_filetime(fields["CreateTime"]) != row["decoded_birth"]:
+                raise ValueError(f"TDH birth mismatch on line {number}")
+        elif fields.get("ImageName") != row["image_value"]:
+            raise ValueError(f"TDH image mismatch on line {number}")
+        matched += 1
+    if matched != count:
+        raise ValueError("incomplete TDH payload replay")
+    return count
+
 def timestamp(text):
     stamp = datetime.fromisoformat(text)
     if stamp.utcoffset() is None:
@@ -165,9 +249,10 @@ def process_exit(stop):
 
 
 def ingest(metadata, lines, ci_lines, expected, root_pid, browser_image, session,
-           native_records=None):
+           native_records=None, payload_records=False):
     if native_records is not None:
-        if verify_header_identity(lines, native_records) != metadata["provider_records"]:
+        if (verify_payload_identity(lines, native_records) if payload_records else
+                verify_header_identity(lines, native_records)) != metadata["provider_records"]:
             raise ValueError("native header count disagrees with capture")
     start, end = timestamp(metadata["start"]), timestamp(metadata["end"])
     browser_image = nt_path(browser_image).translate(ASCII_PATH_CASE)
@@ -336,6 +421,7 @@ def main():
     parser.add_argument("--image", required=True, help="full NT device path to browser executable")
     parser.add_argument("--session", type=int, required=True)
     parser.add_argument("--native-records", type=Path, help="opt-in ProcessTrace JSONL header replay")
+    parser.add_argument("--native-payload", action="store_true", help="require TDH payload equality")
     parser.add_argument("--native-sha256", help="required SHA-256 of the opt-in native JSONL")
     args = parser.parse_args()
     try:
@@ -346,6 +432,8 @@ def main():
         expected = json.loads(args.expected.read_text(encoding="utf-8-sig"))
         if (args.native_records is None) != (args.native_sha256 is None):
             raise ValueError("native records and SHA-256 must be supplied together")
+        if args.native_payload and args.native_records is None:
+            raise ValueError("payload mode requires native records")
         native = None
         if args.native_records is not None:
             raw = args.native_records.read_bytes()
@@ -353,7 +441,7 @@ def main():
                 raise ValueError("native record digest mismatch")
             native = raw.decode("utf-8-sig").splitlines()
         print(json.dumps(ingest(metadata, kernel, ci, expected, args.root_pid,
-                                args.image, args.session, native), indent=2))
+                                args.image, args.session, native, args.native_payload), indent=2))
     except (OSError, ValueError, KeyError, TypeError, AttributeError, ET.ParseError) as error:
         parser.exit(2, f"incomplete trace evidence: {error}\n")
 

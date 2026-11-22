@@ -203,6 +203,35 @@ class Ingest(unittest.TestCase):
             self.assertEqual(result.returncode, 2)
             self.assertIn("counts disagree", result.stderr)
 
+    def test_opt_in_tdh_payload_identity(self):
+        with self.assertRaisesRegex(ValueError, "empty native payload replay"):
+            trace.verify_payload_identity([], [])
+        utc = "2026-11-19T17:00:01Z"
+        line = start(10, 1, 8, utc).replace("<Version>2</Version>", "<Version>4</Version>").replace(
+            '<Execution ProcessID="999"/>', '<Opcode>0</Opcode><Execution ProcessID="999" ThreadID="7"/>')
+        fields = {"type": "kernel_process_record", "provider": trace.PROVIDER,
+                  "event_id": 1, "version": 4, "opcode": 0,
+                  "time_filetime": trace.utc_filetime(utc), "header_pid": 999,
+                  "header_tid": 7, "payload_length": 42,
+                  "payload_fnv1a64": "0123456789abcdef", "tdh_status": 0,
+                  "schema_size": 1024, "schema_version": 4, "schema_status": "ok",
+                  "pid_status": 0, "decoded_pid": 10, "birth_status": 0,
+                  "decoded_birth": trace.utc_filetime(utc)}
+        summary = {"type": "etl_summary", "events_lost": 0, "buffers_lost": 0,
+                   "buffers_written": 1, "provider_records": 1}
+        def check(row, xml_line=line):
+            return trace.verify_payload_identity([xml_line], [json.dumps(row), json.dumps(summary)])
+        self.assertEqual(check(fields), 1)
+        for change in ({"decoded_pid": 11}, {"decoded_birth": 1},
+                       {"schema_status": "unsupported_version"}, {"pid_status": 1},
+                       {"schema_version": 2}):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                check(dict(fields, **change))
+        with self.assertRaises(ValueError):
+            check(fields, line.replace('Name="ProcessID">10<', 'Name="ProcessID">11<'))
+        with self.assertRaises(ValueError):
+            trace.verify_payload_identity([line, line], [json.dumps(fields), json.dumps(summary)])
+
     def test_lost_trace_fails_closed(self):
         self.meta["events_lost"] = 4
         with self.assertRaisesRegex(ValueError, "lost"):
