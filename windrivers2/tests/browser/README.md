@@ -371,3 +371,23 @@ observed quad and moving marker top row, which can include a clipped marker,
 without granting a runner-qualified visible pass.
 
 The two checkpoint markers have 78,400 nominal position pairs. Different launches can produce the same pair, and the one-physical-pixel raster tolerance can make neighboring positions pass with the same screenshots. Use the recorded launch ID, process lifetime, and capture timestamps to correlate a screenshot with its run.
+
+### Firefox retained launch boundary
+
+Save a launch journal independently of `capture-browser-etw.ps1` output. The
+journal JSON needs `computer`, `boot`, `start`, `end`, `logger`, `session`,
+`root` and `worker` objects (`pid`, `create_time`, full NT `image`), plus
+`ci_before` and `ci_after` objects (`record`, `utc`). Record the process
+creation keys from an independent process-start observation and the CI record
+IDs on both sides of the interval (the capture exports a 30-second CI margin). Preserve the original journal beside
+`kernel.etl`, `kernel.xml.txt`, `ci.xml.txt`, and `capture.json`. Run:
+
+```text
+python tools/check_firefox_launch_boundary.py --capture capture.json --journal launch.json --kernel kernel.xml.txt --ci ci.xml.txt
+```
+
+`evidence=launch_boundary` means only that this recorded scope and the
+serialized exports agree. It does not establish module admission, adapter
+selection, signed image identity, or WebGL success. Missing birth or CI
+brackets leave the result incomplete. Keep the raw ETL and EVTX for independent
+review; XML alone cannot authenticate its own origin.

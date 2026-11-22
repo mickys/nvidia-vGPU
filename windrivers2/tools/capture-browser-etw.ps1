@@ -58,18 +58,22 @@ $kernelCount = Write-Events $kernel { Get-WinEvent -Path $etl -Oldest }
 $channel = 'Microsoft-Windows-CodeIntegrity/Operational'
 $log = Get-WinEvent -ListLog $channel
 if (!$log.IsEnabled) { throw "Disabled event channel: $channel" }
-$xpath = "*[System[TimeCreated[@SystemTime >= '$($start.ToString('o'))' and @SystemTime <= '$($end.ToString('o'))']]]"
+$ciWindowStart = $start.AddSeconds(-30)
+$ciWindowEnd = $end.AddSeconds(30)
+$xpath = "*[System[TimeCreated[@SystemTime >= '$($ciWindowStart.ToString('o'))' and @SystemTime <= '$($ciWindowEnd.ToString('o'))']]]"
 $ciCount = Write-Events $ci { Get-WinEvent -LogName $channel -FilterXPath $xpath -Oldest } -AllowEmpty
 if ((Get-CimInstance Win32_OperatingSystem).LastBootUpTime.ToUniversalTime() -ne $boot) {
     throw 'Boot changed during capture'
 }
 [ordered]@{
-    computer=$env:COMPUTERNAME; boot=$boot.ToString('o')
+    computer=$env:COMPUTERNAME; boot=$boot.ToString('o'); logger=$session
     start=$start.ToString('o'); end=$end.ToString('o')
     events_lost=$counters.events_lost; buffers_lost=$counters.buffers_lost
     buffers_written=$counters.buffers_written; provider_records=$counters.provider_records
     size_limited=($file.Length -ge (127MB))
     kernel_records=$kernelCount; ci_records=$ciCount; ci_xpath=$xpath
+    kernel_sha256=(Get-FileHash -LiteralPath $kernel -Algorithm SHA256).Hash.ToLowerInvariant()
+    ci_sha256=(Get-FileHash -LiteralPath $ci -Algorithm SHA256).Hash.ToLowerInvariant()
 } | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $out 'capture.json') -Encoding UTF8
 if ($file.Length -ge (127MB) -or $counters.events_lost -ne 0 -or $counters.buffers_lost -ne 0) {
     throw 'Trace may be truncated or lost events. Preserve the capture for diagnosis.'
