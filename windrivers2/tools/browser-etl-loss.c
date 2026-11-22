@@ -20,6 +20,7 @@ typedef struct {
     unsigned count;
     int records;
     int payload;
+    int raw_qpc;
     const char *record_error;
 } reader_state;
 
@@ -141,11 +142,20 @@ static void WINAPI count_record(PEVENT_RECORD record)
     ++state->count;
     /* ProcessTrace converts the timestamp to FILETIME unless RAW_TIMESTAMP is set. */
     if (printf("{\"type\":\"kernel_process_record\",\"provider\":\"22fb2cd6-0e7b-422b-a0c7-2fad1fd0e716\","
-           "\"event_id\":%u,\"version\":%u,\"opcode\":%u,\"time_filetime\":%llu,"
-           "\"header_pid\":%lu,\"header_tid\":%lu,\"payload_length\":%u,"
+           "\"event_id\":%u,\"version\":%u,\"opcode\":%u,",
+           id, header->EventDescriptor.Version, header->EventDescriptor.Opcode) < 0)
+        state->record_error = "Kernel-Process record output failed";
+    if (state->raw_qpc &&
+        /* Ordinal is the one-based order of selected events in this ETL. */
+        printf("\"record_ordinal\":%u,\"time_qpc\":%llu,",
+               state->count, (unsigned long long)header->TimeStamp.QuadPart) < 0)
+        state->record_error = "Kernel-Process record output failed";
+    if (!state->raw_qpc &&
+        printf("\"time_filetime\":%llu,",
+               (unsigned long long)header->TimeStamp.QuadPart) < 0)
+        state->record_error = "Kernel-Process record output failed";
+    if (printf("\"header_pid\":%lu,\"header_tid\":%lu,\"payload_length\":%u,"
            "\"payload_fnv1a64\":\"%016llx\"",
-           id, header->EventDescriptor.Version, header->EventDescriptor.Opcode,
-           (unsigned long long)header->TimeStamp.QuadPart,
            header->ProcessId, header->ThreadId, record->UserDataLength,
            (unsigned long long)payload_hash(record->UserData, record->UserDataLength)) < 0)
         state->record_error = "Kernel-Process record output failed";
@@ -165,20 +175,42 @@ int wmain(int argc, wchar_t **argv)
     } else if (argc == 3 && wcscmp(argv[1], L"--payload-records") == 0) {
         state.records = state.payload = 1;
         path = argv[2];
+    } else if (argc == 3 && wcscmp(argv[1], L"--raw-qpc-records") == 0) {
+        state.records = state.raw_qpc = 1;
+        path = argv[2];
     } else {
-        fwprintf(stderr, L"usage: browser-etl-loss.exe [--records|--payload-records] trace.etl\n");
+        fwprintf(stderr, L"usage: browser-etl-loss.exe [--records|--payload-records|--raw-qpc-records] trace.etl\n");
         return 2;
     }
 
     EVENT_TRACE_LOGFILEW log = {0};
     log.LogFileName = (LPWSTR)path;
-    log.ProcessTraceMode = PROCESS_TRACE_MODE_EVENT_RECORD;
+    log.ProcessTraceMode = PROCESS_TRACE_MODE_EVENT_RECORD |
+        (state.raw_qpc ? PROCESS_TRACE_MODE_RAW_TIMESTAMP : 0);
     log.Context = &state;
     log.EventRecordCallback = count_record;
     TRACEHANDLE trace = OpenTraceW(&log);
     if (trace == INVALID_PROCESSTRACE_HANDLE) {
         fprintf(stderr, "OpenTraceW failed: %lu\n", GetLastError());
         return 1;
+    }
+    if (state.raw_qpc) {
+        if (log.LogfileHeader.ReservedFlags != 1 ||
+            log.LogfileHeader.PerfFreq.QuadPart <= 0) {
+            fprintf(stderr, "raw QPC requires clock type 1 and positive frequency (type %lu, frequency %lld)\n",
+                    log.LogfileHeader.ReservedFlags,
+                    (long long)log.LogfileHeader.PerfFreq.QuadPart);
+            CloseTrace(trace);
+            return 1;
+        }
+        if (printf("{\"type\":\"etl_clock\",\"clock\":\"qpc\",\"clock_type\":%lu,"
+                   "\"qpc_frequency_hz\":%llu}\n",
+                   log.LogfileHeader.ReservedFlags,
+                   (unsigned long long)log.LogfileHeader.PerfFreq.QuadPart) < 0) {
+            CloseTrace(trace);
+            fputs("ETL output failed\n", stderr);
+            return 1;
+        }
     }
     ULONG status = ProcessTrace(&trace, 1, NULL, NULL);
     ULONG closed = CloseTrace(trace);
