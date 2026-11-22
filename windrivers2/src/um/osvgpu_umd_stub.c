@@ -697,6 +697,7 @@ static HRESULT osvgpu_submit_pending_render(osvgpu_umd_device *device)
 
 typedef struct osvgpu_umd_event_query {
     HANDLE completion;
+    BOOL failed;
 } osvgpu_umd_event_query;
 
 static void osvgpu_report_query_status(osvgpu_umd_device *device, HRESULT status)
@@ -722,8 +723,10 @@ static void APIENTRY osvgpu_create_query(D3D10DDI_HDEVICE handle,
     osvgpu_umd_device *device = osvgpu_device_from_handle(handle);
     osvgpu_umd_event_query *event = query.pDrvPrivate;
     (void)runtime;
-    if (event)
+    if (event) {
         event->completion = NULL;
+        event->failed = FALSE;
+    }
     if (device == NULL)
         return;
     if (event == NULL || args == NULL || args->Query != D3D10DDI_QUERY_EVENT ||
@@ -758,6 +761,10 @@ static void APIENTRY osvgpu_query_end(D3D10DDI_HDEVICE handle, D3D10DDI_HQUERY q
     D3DDDICB_SIGNALSYNCHRONIZATIONOBJECT2 signal = {0};
     if (device == NULL || event == NULL)
         return;
+    /* This End starts a new generation, even if submission fails. */
+    HANDLE prior_completion = event->completion;
+    event->completion = NULL;
+    event->failed = TRUE;
     HRESULT status = osvgpu_submit_pending_render(device);
     if (SUCCEEDED(status) && device->context_created) {
         /* Use a new event on each End so an earlier signal cannot satisfy it. */
@@ -768,15 +775,18 @@ static void APIENTRY osvgpu_query_end(D3D10DDI_HDEVICE handle, D3D10DDI_HQUERY q
             status = device->callbacks->pfnSignalSynchronizationObject2Cb(
                 device->runtime_device.handle, &signal);
             if (SUCCEEDED(status)) {
-                if (event->completion)
-                    CloseHandle(event->completion);
                 event->completion = signal.CpuEventHandle;
+                event->failed = FALSE;
+                if (prior_completion)
+                    CloseHandle(prior_completion);
                 osvgpu_report_query_status(device, S_OK);
                 return;
             }
             CloseHandle(signal.CpuEventHandle);
         }
     }
+    if (prior_completion)
+        CloseHandle(prior_completion);
     osvgpu_report_query_status(device, D3DDDIERR_DEVICEREMOVED);
 }
 
@@ -786,6 +796,10 @@ static void APIENTRY osvgpu_query_get_data(D3D10DDI_HDEVICE handle,
     osvgpu_umd_event_query *event = query.pDrvPrivate;
     osvgpu_umd_device *device = osvgpu_device_from_handle(handle);
     (void)flags; /* End has already submitted the work and its completion event. */
+    if (event && event->failed) {
+        osvgpu_report_query_status(device, D3DDDIERR_DEVICEREMOVED);
+        return;
+    }
     DWORD wait = event && event->completion ?
         WaitForSingleObject(event->completion, 0) : WAIT_TIMEOUT;
     if (wait == WAIT_OBJECT_0) {

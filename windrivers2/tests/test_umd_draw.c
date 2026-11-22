@@ -741,6 +741,7 @@ static void APIENTRY present_error_test(D3D10DDI_HRTCORELAYER core, HRESULT erro
     (void)core;present_allocation_error=error;
 }
 static HANDLE query_completion;
+static BOOL fail_query_completion;
 
 static HRESULT APIENTRY enqueue_query_completion(HANDLE device,
     const D3DDDICB_SIGNALSYNCHRONIZATIONOBJECT2 *signal)
@@ -748,6 +749,8 @@ static HRESULT APIENTRY enqueue_query_completion(HANDLE device,
     (void)device;
     assert(signal->hContext == (HANDLE)1 && signal->ObjectCount == 0);
     assert(signal->Flags.EnqueueCpuEvent && !signal->Flags.SignalAtSubmission);
+    if (fail_query_completion)
+        return E_FAIL;
     query_completion = signal->CpuEventHandle;
     return S_OK;
 }
@@ -765,7 +768,7 @@ static void test_event_query(void)
     device.context_created = TRUE;
     device.context = (HANDLE)1;
     D3D10DDI_HDEVICE handle = {&device};
-    osvgpu_umd_event_query storage = {(HANDLE)1};
+    osvgpu_umd_event_query storage = {(HANDLE)1, FALSE};
     D3D10DDI_HQUERY query = {&storage};
     D3D10DDI_HRTQUERY runtime = {0};
     D3D10DDIARG_CREATEQUERY args = {D3D10DDI_QUERY_OCCLUSION, 0};
@@ -787,6 +790,22 @@ static void test_event_query(void)
         osvgpu_query_get_data(handle, query, &complete, sizeof(complete), 0);
         assert(complete && device.last_error == S_OK);
     }
+    /* A failed End must not reuse the signaled event from the prior End. */
+    fail_query_completion = TRUE;
+    osvgpu_query_end(handle, query);
+    assert(storage.completion == NULL && storage.failed);
+    assert(device.last_error == D3DDDIERR_DEVICEREMOVED);
+    BOOL complete = FALSE;
+    osvgpu_query_get_data(handle, query, &complete, sizeof(complete), 0);
+    assert(!complete && device.last_error == D3DDDIERR_DEVICEREMOVED);
+    fail_query_completion = FALSE;
+    osvgpu_query_end(handle, query);
+    assert(storage.completion == query_completion && !storage.failed);
+    osvgpu_query_get_data(handle, query, &complete, sizeof(complete), 0);
+    assert(!complete && device.last_error == DXGI_DDI_ERR_WASSTILLDRAWING);
+    assert(SetEvent(query_completion));
+    osvgpu_query_get_data(handle, query, &complete, sizeof(complete), 0);
+    assert(complete && device.last_error == S_OK);
     osvgpu_destroy_query(handle, query);
 }
 
