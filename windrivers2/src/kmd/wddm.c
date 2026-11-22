@@ -2775,7 +2775,8 @@ static BOOLEAN osvgpu_wddm_report_vsync(PVOID context)
     interrupt_data.InterruptType = DXGK_INTERRUPT_CRTC_VSYNC;
     interrupt_data.CrtcVsync.VidPnTargetId = 0;
     interrupt_data.CrtcVsync.PhysicalAddress.QuadPart =
-        osvgpu_wddm_primary_offset(&adapter->primary_binding);
+        adapter->display_source_visible ?
+            osvgpu_wddm_primary_offset(&adapter->primary_binding) : 0;
     adapter->dxgk.DxgkCbNotifyInterrupt(adapter->dxgk.DeviceHandle,
                                         &interrupt_data);
     InterlockedIncrement(&adapter->vsync_report_count);
@@ -4693,7 +4694,10 @@ static NTSTATUS APIENTRY osvgpu_wddm_set_vidpn_source_visibility(
         status = STATUS_INVALID_PARAMETER;
         goto done;
     }
+    KIRQL old_irql;
+    KeAcquireSpinLock(&adapter->vsync_lock, &old_irql);
     adapter->display_source_visible = args->Visible;
+    KeReleaseSpinLock(&adapter->vsync_lock, old_irql);
 done:
     osvgpu_wddm_record_qword(L"SetVidPnSourceVisibilityStatusTrace", status);
     return osvgpu_wddm_mode_result(8, status);

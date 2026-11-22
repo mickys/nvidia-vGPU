@@ -55,6 +55,7 @@ static NTSTATUS APIENTRY synchronize(HANDLE, PKSYNCHRONIZE_ROUTINE, PVOID, ULONG
 static VOID APIENTRY notify_interrupt(HANDLE, DXGKARGCB_NOTIFY_INTERRUPT_DATA *);
 static BOOLEAN APIENTRY queue_dpc(HANDLE);
 static unsigned lock_depth;
+static unsigned lock_acquires;
 static volatile LONG osvgpu_wddm_scanline_call_count;
 static volatile LONG osvgpu_wddm_control_interrupt_call_count;
 static volatile LONG osvgpu_wddm_source_address_count;
@@ -114,6 +115,7 @@ static void osvgpu_wddm_record_descriptor(ULONG sequence, PCWSTR name,
 static void check_lock_acquire(void)
 {
     CHECK(lock_depth++ == 0);
+    ++lock_acquires;
 }
 
 #define ExSetTimer set_timer
@@ -502,10 +504,16 @@ static void check_vidpn_timing(void)
     CHECK(bind(&adapter, &address) == STATUS_SUCCESS);
     CHECK(visibility(&adapter, &visible) == STATUS_SUCCESS);
     visible.Visible = FALSE;
+    const unsigned before_hide = lock_acquires;
     CHECK(visibility(&adapter, &visible) == STATUS_SUCCESS);
+    CHECK(lock_acquires == before_hide + 1 && !lock_depth);
     CHECK(!adapter.display_source_visible);
     osvgpu_wddm_vsync_timer((PEX_TIMER)&vsync, &adapter);
-    CHECK(reports == 1 && reported_address == 0x1234000);
+    CHECK(reports == 1 && reported_address == 0);
+    CHECK(osvgpu_wddm_primary_allocation(&adapter.primary_binding) == &primary &&
+          osvgpu_wddm_primary_offset(&adapter.primary_binding) == 0x1234000);
+    visible.Visible = TRUE;
+    CHECK(visibility(&adapter, &visible) == STATUS_SUCCESS);
 
     signal->TotalSize.cy++;
     CHECK(commit(&adapter, &functional) == STATUS_NOT_SUPPORTED);
@@ -531,6 +539,8 @@ static void check_vidpn_timing(void)
     power.Flags.PathPoweredOff = TRUE;
     CHECK(commit(&adapter, &power) == STATUS_SUCCESS);
     CHECK(!vidpn_refs && cancels == 1 && !adapter.display_mode_active);
+    CHECK(osvgpu_wddm_primary_allocation(&adapter.primary_binding) == &primary &&
+          osvgpu_wddm_primary_offset(&adapter.primary_binding) == 0x1234000);
     CHECK(scan(&adapter, &scanline) == STATUS_DEVICE_NOT_READY);
     clock_ticks += period;
     osvgpu_wddm_vsync_timer((PEX_TIMER)&vsync, &adapter);
@@ -538,6 +548,8 @@ static void check_vidpn_timing(void)
     power.Flags.PathPoweredOff = FALSE;
     CHECK(commit(&adapter, &power) == STATUS_SUCCESS);
     CHECK(!vidpn_refs && period == 166667 && arms == 3);
+    CHECK(osvgpu_wddm_primary_allocation(&adapter.primary_binding) == &primary &&
+          osvgpu_wddm_primary_offset(&adapter.primary_binding) == 0x1234000);
     clock_ticks += -due;
     osvgpu_wddm_vsync_timer((PEX_TIMER)&vsync, &adapter);
     CHECK(reports == 4 && reported_address == 0x1234000);
@@ -610,6 +622,8 @@ static void check_vidpn_timing(void)
     address.hAllocation = &replacement;
     address.PrimaryAddress.QuadPart = 0x1345000;
     CHECK(bind(&adapter, &address) == STATUS_SUCCESS);
+    visible.Visible = TRUE;
+    CHECK(visibility(&adapter, &visible) == STATUS_SUCCESS);
     clock_ticks += period;
     osvgpu_wddm_vsync_timer((PEX_TIMER)&vsync, &adapter);
     CHECK(reported_address == 0x1345000);
@@ -670,6 +684,8 @@ static void check_vsync(void)
     first.desc.format = second.desc.format = OSVGPU_ESCAPE_FORMAT_B8G8R8A8_UNORM;
     first.backing_system_address = &first;
     second.backing_system_address = &second;
+    DXGKARG_SETVIDPNSOURCEVISIBILITY visible = {.Visible = TRUE};
+    CHECK(osvgpu_wddm_set_vidpn_source_visibility(&adapter, &visible) == STATUS_SUCCESS);
     address.hAllocation = &first;
     address.PrimaryAddress.QuadPart = 0x1234000;
     CHECK(bind(&adapter, &address) == STATUS_SUCCESS);
@@ -891,6 +907,8 @@ static void check_primary_interleave(void)
         .hAllocation = &a, .PrimaryAddress.QuadPart = 0x1000,
         .PrimarySegment = OSVGPU_APERTURE_SEGMENT_ID,
     };
+    DXGKARG_SETVIDPNSOURCEVISIBILITY visible = {.Visible = TRUE};
+    CHECK(osvgpu_wddm_set_vidpn_source_visibility(&adapter, &visible) == STATUS_SUCCESS);
     CHECK(osvgpu_wddm_set_vidpn_source_address(&adapter, &mode) == STATUS_SUCCESS);
     concurrent_adapter = &adapter;
     adapter.dxgk.DeviceHandle = &adapter;
