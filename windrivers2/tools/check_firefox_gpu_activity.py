@@ -133,6 +133,10 @@ def joined_modules(bundle_path, receipt_path, receipt_digest, args, prior, sessi
             set(pins.get("modules", {})) == {"osvgpu-wddm-umd.dll", "osvgpu-shader-compiler.dll"},
             "invalid external package pin")
     expected = pins["modules"]
+    native = None
+    if "native_payload_sha256" in metadata:
+        from browser_capture_artifacts import verified_text as verified_native
+        native = verified_native(trace, "native-payload.jsonl", metadata["native_payload_sha256"])
     for name, pin in expected.items():
         require(isinstance(pin.get("path"), str) and
                 re.fullmatch(r"[0-9a-f]{64}", pin.get("sha256", "")) and
@@ -140,7 +144,8 @@ def joined_modules(bundle_path, receipt_path, receipt_digest, args, prior, sessi
     regenerated = ingest_module.ingest(
         metadata, verified_text(trace, "kernel.xml.txt", metadata["kernel_sha256"]),
         verified_text(trace, "ci.xml.txt", metadata["ci_sha256"]), expected,
-        int(args.root), journal["root"]["image"], int(session))
+        int(args.root), journal["root"]["image"], int(session), native,
+        payload_records=native is not None)
     for field in ("computer", "boot", "start", "end", "processes", "loads", "unloads"):
         require(bundle.get(field) == regenerated.get(field),
                 f"normalized module {field} disagrees with verified trace")

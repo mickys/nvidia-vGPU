@@ -406,6 +406,10 @@ retain the capture as incomplete. Keep both files with the four raw and
 exported capture artifacts. The checker verifies the receipt digest and
 contents against the journal.
 
+For optional independent TDH evidence, also pass `-NativePayload` to the
+collector. The Firefox module join verifies its manifest-bound JSONL against
+the exported XML one event at a time; retain the JSONL with the raw ETL.
+
 For manual journals, the
 journal JSON needs `computer`, `boot`, `start`, `end`, `logger`, `session`,
 `root` and `worker` objects (`pid`, `create_time`, full NT `image`), plus

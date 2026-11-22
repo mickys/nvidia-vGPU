@@ -420,7 +420,7 @@ def main():
     parser.add_argument("--root-pid", type=int, required=True)
     parser.add_argument("--image", required=True, help="full NT device path to browser executable")
     parser.add_argument("--session", type=int, required=True)
-    parser.add_argument("--native-records", type=Path, help="opt-in ProcessTrace JSONL header replay")
+    parser.add_argument("--native-records", type=Path, help="opt-in ProcessTrace JSONL replay")
     parser.add_argument("--native-payload", action="store_true", help="require TDH payload equality")
     parser.add_argument("--native-sha256", help="required SHA-256 of the opt-in native JSONL")
     args = parser.parse_args()
@@ -439,6 +439,10 @@ def main():
             raw = args.native_records.read_bytes()
             if hashlib.sha256(raw).hexdigest() != args.native_sha256.lower():
                 raise ValueError("native record digest mismatch")
+            if args.native_payload and (args.native_records.resolve() !=
+                                        (args.capture / "native-payload.jsonl").resolve() or
+                                        metadata.get("native_payload_sha256") != args.native_sha256.lower()):
+                raise ValueError("native payload is not bound to capture manifest")
             native = raw.decode("utf-8-sig").splitlines()
         print(json.dumps(ingest(metadata, kernel, ci, expected, args.root_pid,
                                 args.image, args.session, native, args.native_payload), indent=2))

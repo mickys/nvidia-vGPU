@@ -5,13 +5,18 @@ loss/count reader with the Windows SDK (link Advapi32.lib) or MinGW:
 
 ```bash
 x86_64-w64-mingw32-gcc -std=c11 -Wall -Wextra -Werror -municode \
-  tools/browser-etl-loss.c -ladvapi32 -o /path/to/browser-etl-loss.exe
+  tools/browser-etl-loss.c -ladvapi32 -ltdh -o /path/to/browser-etl-loss.exe
 ```
 
 The optional `--records trace.etl` mode emits one JSON line per Kernel-Process
 process or image event (IDs 1, 2, 5, 6), followed by a typed loss summary.
 The tool exits nonzero on write failure or when the trace contains more than
 100,000 selected records. Discard partial output from a failed invocation.
+For TDH evidence, pass `-NativePayload` to `capture-browser-etw.ps1`. It retains
+`native-payload.jsonl` from the same finalized ETL and records its SHA-256 in
+`capture.json`. Pass that file to ingestion with `--native-records`,
+`--native-sha256` (the manifest digest), and `--native-payload`. A missing or
+failed replay leaves the optional evidence inconclusive.
 Each line reports the provider GUID, descriptor ID/version/opcode, converted
 FILETIME event timestamp, event-header PID/TID, raw payload length, and an
 FNV-1a 64-bit digest of the exact user payload bytes. The header PID may differ

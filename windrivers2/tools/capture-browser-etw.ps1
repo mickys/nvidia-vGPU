@@ -4,7 +4,8 @@
 param(
     [Parameter(Mandatory)][string]$OutputDirectory,
     [Parameter(Mandatory)][string]$LossReader,
-    [string]$LaunchReceiptDirectory
+    [string]$LaunchReceiptDirectory,
+    [switch]$NativePayload
 )
 $ErrorActionPreference = 'Stop'
 $reader = (Get-Item -LiteralPath $LossReader).FullName
@@ -60,6 +61,34 @@ $file = Get-Item -LiteralPath $etl
 $loss = & $reader $etl
 if ($LASTEXITCODE -ne 0) { throw 'Could not read finalized ETL loss counters' }
 $counters = $loss | ConvertFrom-Json
+if ($NativePayload) {
+    $native = Join-Path $out 'native-payload.jsonl'
+    $processInfo = [Diagnostics.ProcessStartInfo]::new()
+    $processInfo.FileName = $reader
+    $processInfo.Arguments = '--payload-records "' + $etl + '"'
+    $processInfo.UseShellExecute = $false
+    $processInfo.RedirectStandardOutput = $true
+    $processInfo.RedirectStandardError = $true
+    $process = [Diagnostics.Process]::Start($processInfo)
+    try {
+        $stream = [IO.File]::Create($native)
+        try { $process.StandardOutput.BaseStream.CopyTo($stream) } finally { $stream.Dispose() }
+        $errorText = $process.StandardError.ReadToEnd()
+        $process.WaitForExit()
+        if ($process.ExitCode -ne 0) { throw "Native TDH replay failed: $errorText" }
+    } finally { $process.Dispose() }
+    $nativeLines = @(Get-Content -LiteralPath $native)
+    if ($nativeLines.Count -lt 2) { throw 'Native TDH replay is incomplete' }
+    $nativeSummary = $nativeLines[-1] | ConvertFrom-Json
+    if ($nativeSummary.type -cne 'etl_summary' -or
+        $nativeSummary.provider_records -ne $counters.provider_records -or
+        $nativeSummary.events_lost -ne $counters.events_lost -or
+        $nativeSummary.buffers_lost -ne $counters.buffers_lost -or
+        $nativeSummary.buffers_written -ne $counters.buffers_written -or
+        $nativeLines.Count -ne ($counters.provider_records + 1)) {
+        throw 'Native TDH replay disagrees with finalized ETL counters'
+    }
+}
 $encoding = [Text.UTF8Encoding]::new($false)
 function Write-Events($filename, [scriptblock]$query, [switch]$AllowEmpty) {
     $writer = [IO.StreamWriter]::new($filename, $false, $encoding)
@@ -93,7 +122,7 @@ $ciCount = Write-Events $ci { Get-WinEvent -Path $ciEvtx -Oldest } -AllowEmpty
 if ((Get-CimInstance Win32_OperatingSystem).LastBootUpTime.ToUniversalTime() -ne $boot) {
     throw 'Boot changed during capture'
 }
-[ordered]@{
+$manifest = [ordered]@{
     computer=$env:COMPUTERNAME; boot=$boot.ToString('o'); logger=$session
     start=$start.ToString('o'); end=$end.ToString('o')
     events_lost=$counters.events_lost; buffers_lost=$counters.buffers_lost
@@ -104,7 +133,11 @@ if ((Get-CimInstance Win32_OperatingSystem).LastBootUpTime.ToUniversalTime() -ne
     ci_evtx_sha256=(Get-FileHash -LiteralPath $ciEvtx -Algorithm SHA256).Hash.ToLowerInvariant()
     kernel_sha256=(Get-FileHash -LiteralPath $kernel -Algorithm SHA256).Hash.ToLowerInvariant()
     ci_sha256=(Get-FileHash -LiteralPath $ci -Algorithm SHA256).Hash.ToLowerInvariant()
-} | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $out 'capture.json') -Encoding UTF8
+}
+if ($NativePayload) {
+    $manifest['native_payload_sha256'] = (Get-FileHash -LiteralPath $native -Algorithm SHA256).Hash.ToLowerInvariant()
+}
+$manifest | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $out 'capture.json') -Encoding UTF8
 if ($file.Length -ge (127MB) -or $counters.events_lost -ne 0 -or $counters.buffers_lost -ne 0) {
     throw 'Trace may be truncated or lost events. Preserve the capture for diagnosis.'
 }
