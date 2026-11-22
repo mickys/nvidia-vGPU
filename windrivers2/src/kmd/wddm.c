@@ -4878,17 +4878,22 @@ static NTSTATUS APIENTRY osvgpu_wddm_set_vidpn_source_address(
         status = STATUS_INVALID_PARAMETER;
         goto done;
     }
-    /* PrimaryAddress is a segment-relative PHYSICAL_ADDRESS. Require the
-     * complete allocation to fit the aperture advertised to VidMm before
-     * converting its signed QuadPart to the cached unsigned offset. */
-    if (allocation != NULL &&
-        (args->PrimaryAddress.QuadPart < 0 ||
-         (ULONGLONG)args->PrimaryAddress.QuadPart >= OSVGPU_APERTURE_SIZE ||
-         allocation->desc.allocation_bytes == 0 ||
-         allocation->desc.allocation_bytes > OSVGPU_APERTURE_SIZE -
-             (ULONGLONG)args->PrimaryAddress.QuadPart)) {
-        status = STATUS_INVALID_PARAMETER;
-        goto done;
+    /* DxgKrnl passes PrimaryAddress with the aperture segment's advertised
+     * BaseAddress included (observed natively: 0xC0004000 for an offset of
+     * 0x4000). Accept that form and the bare segment offset, and require the
+     * complete allocation to fit the aperture advertised to VidMm. The
+     * address is cached and reported back at vblank exactly as given. */
+    if (allocation != NULL) {
+        ULONGLONG offset = (ULONGLONG)args->PrimaryAddress.QuadPart;
+        if (args->PrimaryAddress.QuadPart >= (LONGLONG)OSVGPU_APERTURE_BASE)
+            offset -= OSVGPU_APERTURE_BASE;
+        if (args->PrimaryAddress.QuadPart < 0 ||
+            offset >= OSVGPU_APERTURE_SIZE ||
+            allocation->desc.allocation_bytes == 0 ||
+            allocation->desc.allocation_bytes > OSVGPU_APERTURE_SIZE - offset) {
+            status = STATUS_INVALID_PARAMETER;
+            goto done;
+        }
     }
     /* A mode set has no contributing contexts; anything else is an MMIO
      * flip, which DxgKrnl delivers at DIRQL. Arm the lock-free latch: the

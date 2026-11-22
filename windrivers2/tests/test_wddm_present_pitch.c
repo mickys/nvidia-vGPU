@@ -938,6 +938,21 @@ static void check_source_address(osvgpu_wddm_adapter *adapter,
     CHECK(callback(adapter, &args) == STATUS_INVALID_PARAMETER);
     CHECK(osvgpu_wddm_primary_offset(&adapter->primary_binding) == mode_address);
     CHECK(osvgpu_wddm_primary_allocation(&adapter->primary_binding) == primary);
+    /* DxgKrnl includes the aperture segment base in PrimaryAddress. */
+    args.PrimaryAddress.QuadPart = (LONGLONG)(OSVGPU_APERTURE_BASE + OSVGPU_APERTURE_SIZE);
+    CHECK(callback(adapter, &args) == STATUS_INVALID_PARAMETER);
+    args.PrimaryAddress.QuadPart = (LONGLONG)(OSVGPU_APERTURE_BASE +
+        OSVGPU_APERTURE_SIZE - primary->desc.allocation_bytes + 1);
+    CHECK(callback(adapter, &args) == STATUS_INVALID_PARAMETER);
+    CHECK(osvgpu_wddm_primary_offset(&adapter->primary_binding) == mode_address);
+    args.hAllocation = primary;
+    args.PrimaryAddress.QuadPart = (LONGLONG)(OSVGPU_APERTURE_BASE + 0x4000);
+    CHECK(callback(adapter, &args) == STATUS_SUCCESS);
+    CHECK(osvgpu_wddm_primary_offset(&adapter->primary_binding) == OSVGPU_APERTURE_BASE + 0x4000);
+    CHECK(osvgpu_wddm_primary_allocation(&adapter->primary_binding) == primary);
+    args.PrimaryAddress.QuadPart = (LONGLONG)mode_address;
+    CHECK(callback(adapter, &args) == STATUS_SUCCESS);
+    CHECK(osvgpu_wddm_primary_offset(&adapter->primary_binding) == mode_address);
 
     args.PrimaryAddress.QuadPart = 0x2000;
     args.hAllocation = other;

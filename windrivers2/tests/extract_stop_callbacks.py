@@ -17,6 +17,8 @@ start = source.index("#define OSVGPU_APERTURE_SEGMENT_ID ")
 print(source[start:source.index("\n", start)])
 start = source.index("#define OSVGPU_APERTURE_SIZE ")
 print(source[start:source.index("\n", start)])
+start = source.index("#define OSVGPU_APERTURE_BASE ")
+print(source[start:source.index("\n", start)])
 start = source.index("#define OSVGPU_WDDM_SUBMIT_QUEUE_SIZE ")
 end = source.index("} osvgpu_wddm_adapter;", start)
 print(source[start:end + len("} osvgpu_wddm_adapter;")].replace(
