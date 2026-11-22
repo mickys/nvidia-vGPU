@@ -498,6 +498,7 @@ static void check_vidpn_timing(void)
 
     primary.magic = OSVGPU_WDDM_ALLOCATION_MAGIC;
     primary.desc.format = OSVGPU_ESCAPE_FORMAT_B8G8R8A8_UNORM;
+    primary.desc.allocation_bytes = PAGE_SIZE;
     primary.backing_system_address = &primary;
     address.hAllocation = &primary;
     address.PrimaryAddress.QuadPart = 0x1234000;
@@ -682,6 +683,7 @@ static void check_vsync(void)
     /* Exercise source-address rebind on the committed path. */
     first.magic = second.magic = OSVGPU_WDDM_ALLOCATION_MAGIC;
     first.desc.format = second.desc.format = OSVGPU_ESCAPE_FORMAT_B8G8R8A8_UNORM;
+    first.desc.allocation_bytes = second.desc.allocation_bytes = PAGE_SIZE;
     first.backing_system_address = &first;
     second.backing_system_address = &second;
     DXGKARG_SETVIDPNSOURCEVISIBILITY visible = {.Visible = TRUE};
@@ -696,10 +698,10 @@ static void check_vsync(void)
     adapter.dxgk.DxgkCbLogEtwEvent = capture_source_address;
     osvgpu_wddm_informational_etw_enabled = 1;
     address.hAllocation = &second;
-    address.PrimaryAddress.QuadPart = 0x9876000;
+    address.PrimaryAddress.QuadPart = 0x987000;
     CHECK(bind(&adapter, &address) == STATUS_SUCCESS);
     CHECK(source_address_events == 1 && source_address_event.status == STATUS_SUCCESS &&
-          source_address_event.requested_address == 0x9876000);
+          source_address_event.requested_address == 0x987000);
     address.VidPnSourceId = 1;
     address.PrimaryAddress.QuadPart = 0xabcdef000LL;
     CHECK(bind(&adapter, &address) == STATUS_INVALID_PARAMETER);
@@ -713,7 +715,7 @@ static void check_vsync(void)
     clock_ticks += 3 * period;
     osvgpu_wddm_vsync_timer((PEX_TIMER)&vsync, &adapter);
     osvgpu_wddm_vsync_timer((PEX_TIMER)&vsync, &adapter);
-    CHECK(reports == 2 && dpc_requests == 2 && reported_address == 0x9876000);
+    CHECK(reports == 2 && dpc_requests == 2 && reported_address == 0x987000);
 
     CHECK(control(&adapter, DXGK_INTERRUPT_CRTC_VSYNC, FALSE) == STATUS_SUCCESS);
     osvgpu_wddm_vsync_timer((PEX_TIMER)&vsync, &adapter);
@@ -899,7 +901,8 @@ static void check_primary_interleave(void)
 {
     static osvgpu_wddm_adapter adapter;
     osvgpu_wddm_allocation a = {.magic = OSVGPU_WDDM_ALLOCATION_MAGIC,
-        .desc.format = OSVGPU_ESCAPE_FORMAT_B8G8R8A8_UNORM};
+        .desc.format = OSVGPU_ESCAPE_FORMAT_B8G8R8A8_UNORM,
+        .desc.allocation_bytes = PAGE_SIZE};
     osvgpu_wddm_allocation b = a;
     a.backing_system_address = &a;
     b.backing_system_address = &b;
