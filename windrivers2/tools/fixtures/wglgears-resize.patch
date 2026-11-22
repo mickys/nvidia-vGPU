@@ -258,7 +258,7 @@
 
     if (printInfo) {
        printf("GL_RENDERER   = %s\n", (char *) glGetString(GL_RENDERER));
-@@ -563,14 +583,19 @@
+@@ -563,14 +583,22 @@
        printf("GL_EXTENSIONS = %s\n", (char *) glGetString(GL_EXTENSIONS));
     }
 
@@ -271,8 +271,13 @@
 
     /* cleanup */
 +   phase("cleanup.begin", 0);
-    wglMakeCurrent (NULL, NULL);
-    wglDeleteContext (hRC);
+-   wglMakeCurrent (NULL, NULL);
+-   wglDeleteContext (hRC);
++   if (!wglMakeCurrent(NULL, NULL))
++      identity_fail("context-unbind");
++   if (!wglDeleteContext(hRC))
++      identity_fail("context-delete");
++   identity_finish();
     ReleaseDC (hWnd, hDC);
 
 +   phase("cleanup.end", 0);
