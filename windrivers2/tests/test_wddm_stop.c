@@ -551,12 +551,45 @@ static void check_vidpn_timing(void)
     CHECK(visibility(&adapter, &visible) == STATUS_SUCCESS);
     CHECK(lock_acquires == before_hide + 1 && !lock_depth);
     CHECK(!adapter.display_source_visible);
+    /* A hidden source still reports the address it would scan. */
     osvgpu_wddm_vsync_timer((PEX_TIMER)&vsync, &adapter);
-    CHECK(reports == 1 && reported_address == 0);
+    CHECK(reports == 1 && reported_address == 0x1234000);
     CHECK(osvgpu_wddm_primary_allocation(&adapter.primary_binding) == &primary &&
           osvgpu_wddm_primary_offset(&adapter.primary_binding) == 0x1234000);
     visible.Visible = TRUE;
     CHECK(visibility(&adapter, &visible) == STATUS_SUCCESS);
+
+    /* MMIO flip: the armed address is scanned and reported from the next
+     * vblank, not before, and the arm takes no lock. */
+    static osvgpu_wddm_allocation flipped;
+    flipped = primary;
+    static DXGKARG_SETVIDPNSOURCEADDRESS flip;
+    flip = address;
+    const unsigned before_flip = lock_acquires;
+    flip.hAllocation = &flipped;
+    flip.PrimaryAddress.QuadPart = 0x2345000;
+    flip.ContextCount = 1;
+    flip.Flags.Value = 0;
+    flip.Flags.FlipOnNextVSync = 1;
+    CHECK(bind(&adapter, &flip) == STATUS_SUCCESS);
+    CHECK(lock_acquires == before_flip && adapter.flip_arm_count == 1);
+    CHECK(osvgpu_wddm_primary_allocation(&adapter.primary_binding) == &primary &&
+          osvgpu_wddm_primary_offset(&adapter.primary_binding) == 0x1234000);
+    clock_ticks += period;
+    osvgpu_wddm_vsync_timer((PEX_TIMER)&vsync, &adapter);
+    CHECK(reports == 2 && reported_address == 0x2345000);
+    CHECK(adapter.flip_latch_count == 1 &&
+          osvgpu_wddm_primary_allocation(&adapter.primary_binding) == &flipped);
+    /* Flip back; an immediate flip is scanned without waiting. */
+    flip.hAllocation = &primary;
+    flip.PrimaryAddress.QuadPart = 0x1234000;
+    flip.Flags.Value = 0;
+    flip.Flags.FlipImmediate = 1;
+    const unsigned before_immediate = lock_acquires;
+    CHECK(bind(&adapter, &flip) == STATUS_SUCCESS);
+    CHECK(lock_acquires == before_immediate && adapter.flip_latch_count == 1);
+    CHECK(osvgpu_wddm_primary_allocation(&adapter.primary_binding) == &primary &&
+          osvgpu_wddm_primary_offset(&adapter.primary_binding) == 0x1234000);
 
     signal->TotalSize.cy++;
     CHECK(commit(&adapter, &functional) == STATUS_NOT_SUPPORTED);
@@ -565,18 +598,18 @@ static void check_vidpn_timing(void)
           osvgpu_wddm_primary_allocation(&adapter.primary_binding) == &primary);
     clock_ticks += period;
     osvgpu_wddm_vsync_timer((PEX_TIMER)&vsync, &adapter);
-    CHECK(reports == 2 && reported_address == 0x1234000);
+    CHECK(reports == 3 && reported_address == 0x1234000);
 
     *signal = nominal;
     CHECK(commit(&adapter, &functional) == STATUS_SUCCESS);
     CHECK(!vidpn_refs && period == 166667 && arms == 2 && due < 0);
     osvgpu_wddm_vsync_timer((PEX_TIMER)&vsync, &adapter);
-    CHECK(reports == 2);
+    CHECK(reports == 3);
     clock_ticks += -due;
     CHECK(scan(&adapter, &scanline) == STATUS_SUCCESS);
     CHECK(scanline.InVerticalBlank && scanline.ScanLine == 600);
     osvgpu_wddm_vsync_timer((PEX_TIMER)&vsync, &adapter);
-    CHECK(reports == 3);
+    CHECK(reports == 4);
 
     power.Flags.PathPowerTransition = TRUE;
     power.Flags.PathPoweredOff = TRUE;
@@ -587,7 +620,7 @@ static void check_vidpn_timing(void)
     CHECK(scan(&adapter, &scanline) == STATUS_DEVICE_NOT_READY);
     clock_ticks += period;
     osvgpu_wddm_vsync_timer((PEX_TIMER)&vsync, &adapter);
-    CHECK(reports == 3);
+    CHECK(reports == 4);
     power.Flags.PathPoweredOff = FALSE;
     CHECK(commit(&adapter, &power) == STATUS_SUCCESS);
     CHECK(!vidpn_refs && period == 166667 && arms == 3);
@@ -595,7 +628,7 @@ static void check_vidpn_timing(void)
           osvgpu_wddm_primary_offset(&adapter.primary_binding) == 0x1234000);
     clock_ticks += -due;
     osvgpu_wddm_vsync_timer((PEX_TIMER)&vsync, &adapter);
-    CHECK(reports == 4 && reported_address == 0x1234000);
+    CHECK(reports == 5 && reported_address == 0x1234000);
 
     visible.Visible = TRUE;
     CHECK(visibility(&adapter, &visible) == STATUS_SUCCESS);
@@ -607,7 +640,7 @@ static void check_vidpn_timing(void)
     CHECK(scan(&adapter, &scanline) == STATUS_DEVICE_NOT_READY);
     clock_ticks += period;
     osvgpu_wddm_vsync_timer((PEX_TIMER)&vsync, &adapter);
-    CHECK(reports == 4 && dpc_requests == 4);
+    CHECK(reports == 5 && dpc_requests == 5);
 
     num_paths = 1;
     *signal = edid_signal;
@@ -615,7 +648,7 @@ static void check_vidpn_timing(void)
     CHECK(!vidpn_refs && period == 165792 && arms == 4);
     clock_ticks += -due;
     osvgpu_wddm_vsync_timer((PEX_TIMER)&vsync, &adapter);
-    CHECK(reports == 5 && dpc_requests == 5 && reported_address == 0);
+    CHECK(reports == 6 && dpc_requests == 6 && reported_address == 0);
     CHECK(!adapter.display_source_visible && !osvgpu_wddm_primary_allocation(&adapter.primary_binding));
 
     signal->VSyncFreq.Numerator = 62500;

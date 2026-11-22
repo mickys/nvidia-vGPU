@@ -42,6 +42,9 @@ typedef struct {
     ULONG *message_page, *send_page;
     BOOLEAN rpc_poisoned;
     osvgpu_wddm_primary_binding primary_binding;
+    osvgpu_wddm_flip_latch flip_latch;
+    volatile LONG vsync_enabled, display_mode_active;
+    volatile LONG flip_arm_count, flip_latch_count;
 } osvgpu_wddm_adapter;
 
 typedef struct osvgpu_wddm_allocation osvgpu_wddm_allocation;
@@ -55,7 +58,8 @@ static volatile LONG osvgpu_wddm_standard_allocation_call_count;
 static volatile LONG osvgpu_wddm_create_allocation_call_count;
 static volatile LONG osvgpu_wddm_open_allocation_call_count;
 static volatile LONG osvgpu_wddm_destroy_allocation_call_count;
-static LONG osvgpu_wddm_mpo3_calls, osvgpu_wddm_mpo3_disables;
+static LONG osvgpu_wddm_mpo3_calls, osvgpu_wddm_mpo3_disables,
+    osvgpu_wddm_mpo3_enabled_rejections;
 static unsigned acquired, released, unlocked, mdl_frees, allocation_frees, resource_frees;
 static osvgpu_wddm_allocation *retiring;
 static unsigned owned_unmaps, owned_page_frees, owned_mdl_frees;
@@ -654,6 +658,36 @@ static void check_flip_present(osvgpu_wddm_context *context)
         CHECK(args.pDmaBuffer == (PVOID)(ULONG_PTR)1 && !args.MultipassOffset);
 
         args.pDmaBuffer = NULL;
+        if (flags[i].Flip) {
+            /* MMIO flip: no DMA. Only the named source is validated; a
+             * no-op flip names none. Nothing is written. */
+            osvgpu_wddm_allocation good = {
+                .magic = OSVGPU_WDDM_ALLOCATION_MAGIC,
+                .desc.format = OSVGPU_ESCAPE_FORMAT_B8G8R8A8_UNORM,
+                .backing_system_address = &good,
+            };
+            osvgpu_wddm_allocation bad = good;
+            DXGK_ALLOCATIONLIST list[DXGK_PRESENT_SOURCE_INDEX + 1] = {0};
+            const NTSTATUS expected_status[] = {
+                STATUS_SUCCESS, STATUS_INVALID_HANDLE, STATUS_SUCCESS,
+            };
+            bad.backing_system_address = NULL;
+            args.pAllocationList = list;
+            for (unsigned source = 0; source < 3; ++source) {
+                list[DXGK_PRESENT_SOURCE_INDEX].hDeviceSpecificAllocation =
+                    source == 0 ? &good : source == 1 ? &bad : NULL;
+                CHECK(present_cb(context, &args) == expected_status[source]);
+                CHECK(route_events == ++expected_routes && present_events == expected_events);
+                CHECK(route_event.flags == flags[i].Value &&
+                      route_event.guard_mask == OSVGPU_ROUTE_NO_DMA &&
+                      route_event.path == OSVGPU_ROUTE_MMIO_FLIP &&
+                      route_event.status == (ULONG)expected_status[source]);
+                CHECK(present_status_trace == (ULONG)expected_status[source] &&
+                      args.pDmaBuffer == NULL && !args.MultipassOffset);
+            }
+            args.pAllocationList = (PVOID)(ULONG_PTR)1;
+            continue;
+        }
         CHECK(present_cb(context, &args) == STATUS_INVALID_PARAMETER);
         CHECK(route_events == ++expected_routes && present_events == expected_events);
         CHECK(route_event.flags == flags[i].Value && route_event.guard_mask == OSVGPU_ROUTE_NO_DMA &&
@@ -696,7 +730,8 @@ static void check_flip_caps(osvgpu_wddm_adapter *adapter)
         query.OutputDataSize = sizes[i];
         CHECK(query_caps(adapter, &query) == STATUS_SUCCESS);
         CHECK(caps.WDDMVersion == DXGKDDI_WDDMv2_9);
-        CHECK(caps.FlipCaps.Value == 0 && !caps.MaxQueuedFlipOnVSync);
+        const DXGK_FLIPCAPS mmio_flip = {.FlipOnVSyncMmIo = 1};
+        CHECK(caps.FlipCaps.Value == mmio_flip.Value && !caps.MaxQueuedFlipOnVSync);
         CHECK(!caps.SupportDirectFlip && !caps.SupportMultiPlaneOverlay && !caps.MaxOverlays);
         CHECK(caps.PresentationCaps.Value == expected.Value);
         CHECK(caps.MemoryManagementCaps.SectionBackedPrimary);
@@ -907,13 +942,52 @@ static void check_source_address(osvgpu_wddm_adapter *adapter,
     args.PrimaryAddress.QuadPart = 0x2000;
     args.hAllocation = other;
     args.Flags.Value = 0;
+    /* A flip with the raster clock running waits for its vblank; the
+     * mode-set binding is still scanned. A mode set then supersedes it. */
+    const LONG saved_enabled = adapter->vsync_enabled;
+    const LONG saved_active = adapter->display_mode_active;
+    adapter->vsync_enabled = adapter->display_mode_active = 1;
     args.ContextCount = 1;
-    CHECK(callback(adapter, &args) == STATUS_NOT_SUPPORTED);
+    CHECK(callback(adapter, &args) == STATUS_SUCCESS);
+    CHECK(adapter->flip_latch.armed == 1);
     CHECK(osvgpu_wddm_primary_offset(&adapter->primary_binding) == mode_address);
     CHECK(osvgpu_wddm_primary_allocation(&adapter->primary_binding) == primary);
-
     args.ContextCount = 0;
-    for (unsigned i = 0; i < RTL_NUMBER_OF(flip_flags); ++i) {
+    args.Flags.FlipOnNextVSync = 1;
+    CHECK(callback(adapter, &args) == STATUS_SUCCESS);
+    CHECK(adapter->flip_latch.armed == 1);
+    CHECK(osvgpu_wddm_primary_allocation(&adapter->primary_binding) == primary);
+    /* An invalid flip target changes neither binding. */
+    args.PrimaryAddress.QuadPart = -1;
+    CHECK(callback(adapter, &args) == STATUS_INVALID_PARAMETER);
+    CHECK(osvgpu_wddm_primary_allocation(&adapter->flip_latch.pending) == other &&
+          osvgpu_wddm_primary_offset(&adapter->flip_latch.pending) == 0x2000);
+    args.PrimaryAddress.QuadPart = 0x2000;
+    args.Flags.Value = 0;
+    args.Flags.FlipImmediate = 1;
+    CHECK(callback(adapter, &args) == STATUS_SUCCESS);
+    CHECK(adapter->flip_latch.armed == 0);
+    CHECK(osvgpu_wddm_primary_offset(&adapter->primary_binding) == 0x2000);
+    CHECK(osvgpu_wddm_primary_allocation(&adapter->primary_binding) == other);
+    /* With the clock stopped no vblank will come: the flip is immediate. */
+    adapter->vsync_enabled = 0;
+    args.Flags.Value = 0;
+    args.Flags.FlipOnNextVSync = 1;
+    args.hAllocation = primary;
+    args.PrimaryAddress.QuadPart = mode_address;
+    CHECK(callback(adapter, &args) == STATUS_SUCCESS);
+    CHECK(adapter->flip_latch.armed == 0);
+    CHECK(osvgpu_wddm_primary_offset(&adapter->primary_binding) == mode_address);
+    CHECK(osvgpu_wddm_primary_allocation(&adapter->primary_binding) == primary);
+    adapter->vsync_enabled = 1;
+    args.hAllocation = other;
+    args.PrimaryAddress.QuadPart = 0x2000;
+    CHECK(callback(adapter, &args) == STATUS_SUCCESS);
+    CHECK(adapter->flip_latch.armed == 1);
+    adapter->vsync_enabled = saved_enabled;
+    adapter->display_mode_active = saved_active;
+
+    for (unsigned i = 2; i < RTL_NUMBER_OF(flip_flags); ++i) {
         args.Flags = flip_flags[i];
         CHECK(callback(adapter, &args) == STATUS_NOT_SUPPORTED);
         CHECK(osvgpu_wddm_primary_offset(&adapter->primary_binding) == mode_address);
@@ -924,13 +998,15 @@ static void check_source_address(osvgpu_wddm_adapter *adapter,
     args.hAllocation = NULL;
     args.PrimaryAddress.QuadPart = (LONGLONG)mode_address;
     CHECK(callback(adapter, &args) == STATUS_SUCCESS);
+    CHECK(adapter->flip_latch.armed == 0 &&
+          osvgpu_wddm_primary_allocation(&adapter->flip_latch.pending) == NULL);
     CHECK(osvgpu_wddm_primary_offset(&adapter->primary_binding) == mode_address);
     CHECK(osvgpu_wddm_primary_allocation(&adapter->primary_binding) == NULL);
     args.PrimaryAddress.QuadPart = 0;
     CHECK(callback(adapter, &args) == STATUS_SUCCESS);
     CHECK(osvgpu_wddm_primary_offset(&adapter->primary_binding) == 0);
     CHECK(osvgpu_wddm_primary_allocation(&adapter->primary_binding) == NULL);
-    printf("source address: mode set and clear pass, rejected flips preserve state\n");
+    printf("source address: mode set and clear pass, flips latch, unsupported flips preserve state\n");
 }
 
 static osvgpu_wddm_source_address_event address_event;
@@ -978,6 +1054,7 @@ static void check_source_address_trace(osvgpu_wddm_allocation *primary)
 
     args.Flags.Value = 0;
     args.Flags.FlipOnNextVSync = 1;
+    args.Flags.FlipStereo = 1; /* not advertised */
     args.PrimarySegment = 77;
     args.PrimaryAddress.QuadPart = 0x9876543210LL;
     /* This rejected request must never dereference the allocation. */

@@ -302,6 +302,7 @@ typedef struct osvgpu_wddm_adapter {
     FAST_MUTEX rpc_mutex;
     FAST_MUTEX escape_mutex;
     osvgpu_wddm_primary_binding primary_binding;
+    osvgpu_wddm_flip_latch flip_latch;
     volatile BOOLEAN display_source_visible;
     volatile LONG display_mode_active;
     ULONG display_frame_period;
@@ -310,6 +311,8 @@ typedef struct osvgpu_wddm_adapter {
     volatile LONG vsync_enabled;
     ULONGLONG vsync_next_report;
     volatile LONG vsync_report_count;
+    volatile LONG flip_latch_count;
+    volatile LONG flip_arm_count;
     volatile LONG vsync_notify_status;
     volatile LONG vsync_callback_ran;
     KSPIN_LOCK aperture_lock;
@@ -2934,8 +2937,10 @@ static NTSTATUS osvgpu_wddm_run_copy(osvgpu_wddm_adapter *adapter,
     return STATUS_IO_TIMEOUT;
 }
 
-/* This virtual output has a software raster clock. Report its vblank at
- * the adapter's synchronization level using the mode-set address. */
+/* This virtual output has a software raster clock. At its vblank, latch
+ * any armed flip and report the address now scanned, at the adapter's
+ * synchronization level. The OS expects that address even while the source
+ * is not visible. */
 static BOOLEAN osvgpu_wddm_report_vsync(PVOID context)
 {
     osvgpu_wddm_adapter *adapter = context;
@@ -2945,9 +2950,11 @@ static BOOLEAN osvgpu_wddm_report_vsync(PVOID context)
     RtlZeroMemory(&interrupt_data, sizeof(interrupt_data));
     interrupt_data.InterruptType = DXGK_INTERRUPT_CRTC_VSYNC;
     interrupt_data.CrtcVsync.VidPnTargetId = 0;
+    if (osvgpu_wddm_flip_latch_vblank(&adapter->flip_latch,
+                                      &adapter->primary_binding))
+        InterlockedIncrement(&adapter->flip_latch_count);
     interrupt_data.CrtcVsync.PhysicalAddress.QuadPart =
-        adapter->display_source_visible ?
-            osvgpu_wddm_primary_offset(&adapter->primary_binding) : 0;
+        osvgpu_wddm_primary_offset(&adapter->primary_binding);
     adapter->dxgk.DxgkCbNotifyInterrupt(adapter->dxgk.DeviceHandle,
                                         &interrupt_data);
     InterlockedIncrement(&adapter->vsync_report_count);
@@ -3013,6 +3020,7 @@ static VOID osvgpu_wddm_stop_vsync(osvgpu_wddm_adapter *adapter)
     adapter->display_mode_active = 0;
     adapter->display_frame_period = 0;
     adapter->display_source_visible = FALSE;
+    osvgpu_wddm_flip_cancel(&adapter->flip_latch);
     osvgpu_wddm_primary_publish(&adapter->primary_binding, NULL, 0);
     timer = adapter->vsync_timer;
     adapter->vsync_timer = NULL;
@@ -3027,6 +3035,8 @@ static VOID osvgpu_wddm_record_vsync(osvgpu_wddm_adapter *adapter)
     osvgpu_wddm_record_qword(L"VsyncReportCountTrace", adapter->vsync_report_count);
     osvgpu_wddm_record_qword(L"VsyncNotifyStatusTrace", (ULONG)adapter->vsync_notify_status);
     osvgpu_wddm_record_qword(L"VsyncCallbackRanTrace", adapter->vsync_callback_ran);
+    osvgpu_wddm_record_qword(L"FlipArmCountTrace", adapter->flip_arm_count);
+    osvgpu_wddm_record_qword(L"FlipLatchCountTrace", adapter->flip_latch_count);
 }
 
 /* DEVPKEY_Device_InstanceId from devpkey.h. No registry-path parsing. */
@@ -4039,8 +4049,10 @@ static NTSTATUS APIENTRY osvgpu_wddm_query_adapter_info(
     caps->MemoryManagementCaps.SectionBackedPrimary = TRUE;
     caps->MemoryManagementCaps.VirtualAddressingSupported = FALSE;
     caps->MemoryManagementCaps.GpuMmuSupported = FALSE;
-    /* MMIO flip-on-VSync requires Present to accept a null DMA buffer. */
-    caps->FlipCaps.FlipOnVSyncMmIo = FALSE;
+    /* MMIO flip-on-VSync: Present accepts the null-DMA flip, the DIRQL
+     * source-address call arms it, and the raster clock latches and
+     * reports it at vblank. */
+    caps->FlipCaps.FlipOnVSyncMmIo = TRUE;
     caps->PresentationCaps.AlignmentShift = OSVGPU_TWOD_PITCH_SHIFT;
     caps->PresentationCaps.SupportSoftwareDeviceBitmaps = TRUE;
     /* Preemption drains bounded DMA buffers; mid-buffer preemption and
@@ -4851,10 +4863,8 @@ static NTSTATUS APIENTRY osvgpu_wddm_set_vidpn_source_address(
         status = STATUS_INVALID_PARAMETER;
         goto done;
     }
-    /* A mode set has no contributing contexts. Keep flip requests out of
-     * the mode-set state until a scanout backend can latch and retire them. */
-    if (args->ContextCount != 0 || args->Flags.FlipImmediate ||
-        args->Flags.FlipOnNextVSync || args->Flags.FlipStereo ||
+    /* Stereo, independent and move flips are not advertised. */
+    if (args->Flags.FlipStereo ||
         args->Flags.FlipStereoTemporaryMono || args->Flags.FlipStereoPreferRight ||
         args->Flags.IndependentFlipExclusive || args->Flags.MoveFlip) {
         status = STATUS_NOT_SUPPORTED;
@@ -4880,10 +4890,25 @@ static NTSTATUS APIENTRY osvgpu_wddm_set_vidpn_source_address(
         status = STATUS_INVALID_PARAMETER;
         goto done;
     }
-    /* Only the PASSIVE_LEVEL mode-set path reaches publication. Use the
+    /* A mode set has no contributing contexts; anything else is an MMIO
+     * flip, which DxgKrnl delivers at DIRQL. Arm the lock-free latch: the
+     * raster clock scans the new address from its next vblank and reports
+     * it there. With the clock stopped no vblank will come, so the flip
+     * takes effect at once, as an immediate flip does. */
+    if (args->ContextCount != 0 || args->Flags.FlipImmediate ||
+        args->Flags.FlipOnNextVSync || KeGetCurrentIrql() > DISPATCH_LEVEL) {
+        osvgpu_wddm_flip_arm(&adapter->flip_latch, &adapter->primary_binding,
+            allocation, (ULONGLONG)args->PrimaryAddress.QuadPart,
+            args->Flags.FlipImmediate || !adapter->vsync_enabled ||
+                !adapter->display_mode_active);
+        InterlockedIncrement(&adapter->flip_arm_count);
+        goto done;
+    }
+    /* The PASSIVE_LEVEL mode-set path supersedes an unlatched flip. Use the
      * same lock as the software vblank reporter and allocation retirement. */
     KIRQL old_irql;
     KeAcquireSpinLock(&adapter->vsync_lock, &old_irql);
+    osvgpu_wddm_flip_cancel(&adapter->flip_latch);
     osvgpu_wddm_primary_publish(&adapter->primary_binding, allocation,
         (ULONGLONG)args->PrimaryAddress.QuadPart);
     KeReleaseSpinLock(&adapter->vsync_lock, old_irql);
@@ -5048,6 +5073,7 @@ static NTSTATUS APIENTRY osvgpu_wddm_commit_vidpn(
     was_active = adapter->display_mode_active;
     previous_period = adapter->display_frame_period;
     adapter->display_frame_period = frame_period;
+    osvgpu_wddm_flip_cancel(&adapter->flip_latch);
     if (path_count == 0) {
         adapter->display_mode_active = 0;
         adapter->display_source_visible = FALSE;
@@ -6667,6 +6693,8 @@ static NTSTATUS APIENTRY osvgpu_wddm_destroy_allocation(
     /* Persist interrupt-safe MPO counters here, outside the flip callback. */
     osvgpu_wddm_record_qword(L"Mpo3CallCountTrace", osvgpu_wddm_mpo3_calls);
     osvgpu_wddm_record_qword(L"Mpo3DisableCountTrace", osvgpu_wddm_mpo3_disables);
+    osvgpu_wddm_record_qword(L"Mpo3EnabledRejectionCountTrace",
+                             osvgpu_wddm_mpo3_enabled_rejections);
     osvgpu_wddm_record_qword(L"AllocationCallbackSequenceDestroyTrace",
         (ULONG)InterlockedIncrement(&osvgpu_wddm_allocation_callback_sequence));
     osvgpu_wddm_record_qword(L"DestroyAllocationCallCountTrace",
@@ -6694,6 +6722,7 @@ static NTSTATUS APIENTRY osvgpu_wddm_destroy_allocation(
             (osvgpu_wddm_allocation *)args->pAllocationList[i];
         KIRQL old_irql;
         KeAcquireSpinLock(&adapter->vsync_lock, &old_irql);
+        osvgpu_wddm_flip_retire(&adapter->flip_latch, allocation);
         osvgpu_wddm_primary_retire(&adapter->primary_binding, allocation);
         KeReleaseSpinLock(&adapter->vsync_lock, old_irql);
 #if OSVGPU_EXPERIMENTAL_CLEAR_REFERENCE
@@ -8017,11 +8046,31 @@ enum {
     OSVGPU_ROUTE_NO_PRIVATE = 4,
     OSVGPU_ROUTE_SHORT_PRIVATE = 8,
     OSVGPU_ROUTE_ENTRY_GUARD = 1,
-    OSVGPU_ROUTE_FLIP_FLAGS = 2
+    OSVGPU_ROUTE_FLIP_FLAGS = 2,
+    OSVGPU_ROUTE_MMIO_FLIP = 3
 };
 
 /* Present generates GPU 2D DMA. Execution and fence retirement happen on
  * the same ordered queue as Render; never copy pixels in this callback. */
+/* An MMIO flip carries no DMA buffer: DxgkDdiSetVidPnSourceAddress performs
+ * it. Present only validates the surface that call will scan. A no-op flip
+ * names no source. */
+static NTSTATUS osvgpu_wddm_present_mmio_flip(const DXGKARG_PRESENT *args)
+{
+    const osvgpu_wddm_allocation *source;
+
+    if (args->pAllocationList == NULL || args->NumSrcAllocations == 0)
+        return STATUS_SUCCESS;
+    source = args->pAllocationList[DXGK_PRESENT_SOURCE_INDEX].hDeviceSpecificAllocation;
+    if (source == NULL)
+        return STATUS_SUCCESS;
+    if (source->magic != OSVGPU_WDDM_ALLOCATION_MAGIC ||
+        source->desc.format != OSVGPU_ESCAPE_FORMAT_B8G8R8A8_UNORM ||
+        source->backing_system_address == NULL)
+        return STATUS_INVALID_HANDLE;
+    return STATUS_SUCCESS;
+}
+
 static NTSTATUS APIENTRY osvgpu_wddm_present(
     HANDLE context_handle, INOUT_PDXGKARG_PRESENT args)
 {
@@ -8068,6 +8117,14 @@ static NTSTATUS APIENTRY osvgpu_wddm_present(
             if (args->DmaBufferPrivateDataSize < sizeof(*private_data))
                 route.guard_mask |= OSVGPU_ROUTE_SHORT_PRIVATE;
         }
+    }
+    if (args->pDmaBuffer == NULL && args->Flags.Flip && !args->Flags.Blt &&
+        !args->Flags.ColorFill && !args->Flags.FlipStereo &&
+        !args->Flags.FlipStereoTemporaryMono && !args->Flags.FlipStereoPreferRight &&
+        !args->Flags.FlipWithMultiPlaneOverlay && !args->Flags.RedirectedFlip) {
+        status = osvgpu_wddm_present_mmio_flip(args);
+        if (log_route) route.path = OSVGPU_ROUTE_MMIO_FLIP;
+        goto done;
     }
     if (args->pAllocationList == NULL || args->pDmaBuffer == NULL ||
         args->pDmaBufferPrivateData == NULL ||

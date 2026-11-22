@@ -52,7 +52,8 @@ typedef struct {
 enum {
     OSVGPU_ROUTE_NO_DMA = 1, OSVGPU_ROUTE_NO_LIST = 2,
     OSVGPU_ROUTE_NO_PRIVATE = 4, OSVGPU_ROUTE_SHORT_PRIVATE = 8,
-    OSVGPU_ROUTE_ENTRY_GUARD = 1, OSVGPU_ROUTE_FLIP_FLAGS = 2
+    OSVGPU_ROUTE_ENTRY_GUARD = 1, OSVGPU_ROUTE_FLIP_FLAGS = 2,
+    OSVGPU_ROUTE_MMIO_FLIP = 3
 };
 static int osvgpu_wddm_informational_etw_enabled;
 #define ReadAcquire(value) (*(value))
@@ -75,6 +76,8 @@ typedef struct {
 #define OSVGPU_WDDM_DEVICE_MAGIC 2
 #define InterlockedIncrement(counter) (++*(counter))
 #define osvgpu_wddm_record_qword(name, value) ((void)(value))
+/* The source check needs real allocations; the entry routing is under test. */
+#define osvgpu_wddm_present_mmio_flip(args) PASSED_ENTRY_GUARDS
 
 static ULONG osvgpu_wddm_present_call_count;
 
@@ -126,9 +129,9 @@ int main(void)
         return 3;
     if (advertised && mmio != PASSED_ENTRY_GUARDS)
         return 1;
-    if (!advertised && (mmio != STATUS_INVALID_PARAMETER ||
-                        dma_flip != STATUS_NOT_SUPPORTED ||
-                        redirected_flip != STATUS_NOT_SUPPORTED))
+    /* Only the null-DMA MMIO flip is supported, whatever is advertised. */
+    if (dma_flip != STATUS_NOT_SUPPORTED ||
+        redirected_flip != STATUS_NOT_SUPPORTED)
         return 4;
     const unsigned features = """ + features + r""";
     const unsigned pitch_shift = """ + alignment_shift + r""";
@@ -148,8 +151,6 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("source", type=Path, nargs="?",
                         default=Path(__file__).resolve().parents[1] / "src/kmd/wddm.c")
-    parser.add_argument("--expect-known-gap", action="store_true",
-                        help="require reproduction of advertised MMIO flip rejection")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory() as directory:
         test = Path(directory) / "present"
@@ -160,8 +161,6 @@ def main():
             input=fixture(args.source.read_text()), text=True, check=True,
         )
         status = subprocess.run([test]).returncode
-    if args.expect_known_gap:
-        return 0 if status == 1 else 1
     return status
 
 
