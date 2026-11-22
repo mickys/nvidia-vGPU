@@ -31,6 +31,7 @@ typedef struct {
     LIST_ENTRY allocations;
     FAST_MUTEX escape_mutex;
     KSPIN_LOCK vsync_lock;
+    volatile BOOLEAN display_source_visible;
 #if OSVGPU_EXPERIMENTAL_CLEAR_REFERENCE
     KSPIN_LOCK graphics_submit_lock;
     LIST_ENTRY clear_reference_allocations;
@@ -890,6 +891,19 @@ static void check_source_address(osvgpu_wddm_adapter *adapter,
     CHECK(osvgpu_wddm_primary_allocation(&adapter->primary_binding) == primary);
     args.PrimarySegment = OSVGPU_APERTURE_SEGMENT_ID;
 
+    args.PrimaryAddress.QuadPart = -1;
+    CHECK(callback(adapter, &args) == STATUS_INVALID_PARAMETER);
+    CHECK(osvgpu_wddm_primary_offset(&adapter->primary_binding) == mode_address);
+    CHECK(osvgpu_wddm_primary_allocation(&adapter->primary_binding) == primary);
+    args.PrimaryAddress.QuadPart = OSVGPU_APERTURE_SIZE;
+    CHECK(callback(adapter, &args) == STATUS_INVALID_PARAMETER);
+    CHECK(osvgpu_wddm_primary_offset(&adapter->primary_binding) == mode_address);
+    CHECK(osvgpu_wddm_primary_allocation(&adapter->primary_binding) == primary);
+    args.PrimaryAddress.QuadPart = OSVGPU_APERTURE_SIZE - primary->desc.allocation_bytes + 1;
+    CHECK(callback(adapter, &args) == STATUS_INVALID_PARAMETER);
+    CHECK(osvgpu_wddm_primary_offset(&adapter->primary_binding) == mode_address);
+    CHECK(osvgpu_wddm_primary_allocation(&adapter->primary_binding) == primary);
+
     args.PrimaryAddress.QuadPart = 0x2000;
     args.hAllocation = other;
     args.Flags.Value = 0;
@@ -908,6 +922,10 @@ static void check_source_address(osvgpu_wddm_adapter *adapter,
 
     args.Flags.Value = 0;
     args.hAllocation = NULL;
+    args.PrimaryAddress.QuadPart = (LONGLONG)mode_address;
+    CHECK(callback(adapter, &args) == STATUS_SUCCESS);
+    CHECK(osvgpu_wddm_primary_offset(&adapter->primary_binding) == mode_address);
+    CHECK(osvgpu_wddm_primary_allocation(&adapter->primary_binding) == NULL);
     args.PrimaryAddress.QuadPart = 0;
     CHECK(callback(adapter, &args) == STATUS_SUCCESS);
     CHECK(osvgpu_wddm_primary_offset(&adapter->primary_binding) == 0);
@@ -941,7 +959,7 @@ static void check_source_address_trace(osvgpu_wddm_allocation *primary)
     osvgpu_wddm_adapter adapter = {.source_address_trace_id = 42};
     DXGKARG_SETVIDPNSOURCEADDRESS args = {
         .PrimarySegment = OSVGPU_APERTURE_SEGMENT_ID,
-        .PrimaryAddress.QuadPart = 0x123456789abLL,
+        .PrimaryAddress.QuadPart = 0x1000LL,
         .hAllocation = primary,
         .Flags.ModeChange = 1,
     };
@@ -970,7 +988,7 @@ static void check_source_address_trace(osvgpu_wddm_allocation *primary)
           address_event.requested_address == (ULONGLONG)args.PrimaryAddress.QuadPart &&
           address_event.segment == 77 && address_event.flags == args.Flags.Value &&
           address_event.presence == 3 && address_event.context_count == 1);
-    CHECK(osvgpu_wddm_primary_offset(&adapter.primary_binding) == 0x123456789abULL &&
+    CHECK(osvgpu_wddm_primary_offset(&adapter.primary_binding) == 0x1000ULL &&
           osvgpu_wddm_primary_allocation(&adapter.primary_binding) == primary);
 
     args.VidPnSourceId = 9;
@@ -1579,6 +1597,8 @@ static void check_primary_rebind(osvgpu_wddm_device *device,
         .Flags.ModeChange = 1,
     };
     testing_rebind = TRUE;
+    const BOOLEAN saved_visibility = adapter->display_source_visible;
+    adapter->display_source_visible = TRUE;
     const DXGKRNL_INTERFACE saved = adapter->dxgk;
     adapter->dxgk.DeviceHandle = adapter;
     adapter->dxgk.DxgkCbNotifyInterrupt = notify_primary_vsync;
@@ -1690,6 +1710,7 @@ static void check_primary_rebind(osvgpu_wddm_device *device,
     CHECK(!previous->magic && !previous->backing_mdl && !previous->backing_system_address);
     CHECK(owned_unmaps == owned_page_frees && owned_page_frees == owned_mdl_frees);
     adapter->dxgk = saved;
+    adapter->display_source_visible = saved_visibility;
     testing_rebind = FALSE;
     printf("Standard primary %lux%lu, %u bindings: pixels, alias reopen and owned retirement pass\n",
         widths[0], height, count);

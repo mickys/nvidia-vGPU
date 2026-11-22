@@ -4644,6 +4644,18 @@ static NTSTATUS APIENTRY osvgpu_wddm_set_vidpn_source_address(
         status = STATUS_INVALID_PARAMETER;
         goto done;
     }
+    /* PrimaryAddress is a segment-relative PHYSICAL_ADDRESS. Require the
+     * complete allocation to fit the aperture advertised to VidMm before
+     * converting its signed QuadPart to the cached unsigned offset. */
+    if (allocation != NULL &&
+        (args->PrimaryAddress.QuadPart < 0 ||
+         (ULONGLONG)args->PrimaryAddress.QuadPart >= OSVGPU_APERTURE_SIZE ||
+         allocation->desc.allocation_bytes == 0 ||
+         allocation->desc.allocation_bytes > OSVGPU_APERTURE_SIZE -
+             (ULONGLONG)args->PrimaryAddress.QuadPart)) {
+        status = STATUS_INVALID_PARAMETER;
+        goto done;
+    }
     /* Only the PASSIVE_LEVEL mode-set path reaches publication. Use the
      * same lock as the software vblank reporter and allocation retirement. */
     KIRQL old_irql;
