@@ -15,8 +15,12 @@ static int fail(const char *operation, HRESULT status)
     return 1;
 }
 
+static bool quiet_marks;
+
 static void mark(const char *step)
 {
+    if (quiet_marks)
+        return;
     HANDLE file = CreateFileA("C:\\ProgramData\\osvgpu\\d3d10-probe.log",
         FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
         OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
@@ -29,8 +33,21 @@ static void mark(const char *step)
     }
 }
 
-int wmain()
+int wmain(int argc, wchar_t **argv)
 {
+    /* Optional load mode: <width> <height> <frames>. Every frame clears
+     * twice and copies to staging; the first and last are read back. */
+    const UINT load_width = argc == 4 ? static_cast<UINT>(_wtoi(argv[1])) : 0;
+    const UINT load_height = argc == 4 ? static_cast<UINT>(_wtoi(argv[2])) : 0;
+    const UINT load_frames = argc == 4 ? static_cast<UINT>(_wtoi(argv[3])) : 0;
+    const bool load = load_width != 0 && load_height != 0 && load_frames != 0;
+    const UINT frames = load ? load_frames : OSVGPU_CLEAR_TEST_FRAMES;
+    LARGE_INTEGER frequency = {}, begin = {}, end = {};
+    quiet_marks = load;
+    if (argc != 1 && !load) {
+        fprintf(stderr, "Usage: d3d10-clear-test [<width> <height> <frames>]\n");
+        return 2;
+    }
     setvbuf(stdout, nullptr, _IONBF, 0);
     setvbuf(stderr, nullptr, _IONBF, 0);
     IDXGIFactory *factory = nullptr;
@@ -136,8 +153,8 @@ int wmain()
         goto cleanup;
     }
 
-    desc.Width = 64;
-    desc.Height = 32;
+    desc.Width = load ? load_width : 64;
+    desc.Height = load ? load_height : 32;
     desc.MipLevels = 1;
     desc.ArraySize = 1;
     desc.Format = target_format;
@@ -170,23 +187,28 @@ int wmain()
         goto cleanup;
     }
 
-    for (UINT frame = 0; frame < OSVGPU_CLEAR_TEST_FRAMES; ++frame) {
+    QueryPerformanceFrequency(&frequency);
+    QueryPerformanceCounter(&begin);
+    for (UINT frame = 0; frame < frames; ++frame) {
         bad_pixels = 0;
         clear_color[0] = (frame & 1) ? 0.0f : 1.0f;
         clear_color[1] = (frame & 1) ? 1.0f : 0.0f;
         expected = (frame & 1) ? 0xff00ff00u :
             (target_format == DXGI_FORMAT_R8G8B8A8_UNORM ? 0xff0000ffu : 0xffff0000u);
-        if (OSVGPU_CLEAR_TEST_FRAMES > 1) {
+        if (frames > 1) {
             const FLOAT overwritten[4] = {0,0,1,1};
             device->ClearRenderTargetView(view, overwritten);
         }
-        printf("Frame=%u Clears=%u\n", frame, OSVGPU_CLEAR_TEST_FRAMES > 1 ? 2u : 1u);
+        if (!load)
+            printf("Frame=%u Clears=%u\n", frame, frames > 1 ? 2u : 1u);
         device->ClearRenderTargetView(view, clear_color);
         mark("clear-returned");
         device->CopyResource(staging, render_target);
         mark("copy-returned");
         device->Flush();
         mark("flush-returned");
+        if (load && frame != 0 && frame + 1 != frames)
+            continue;
 
         status = staging->Map(0, D3D10_MAP_READ, 0, &mapped);
         mark("map-returned");
@@ -221,6 +243,14 @@ int wmain()
         printf("PASS: D3D10 ClearRenderTargetView -> vGPU clear -> "
                "CopyResource -> Map; %u pixels equal 0x%08x in format %u\n",
                desc.Width * desc.Height, expected, (UINT)target_format);
+    }
+    QueryPerformanceCounter(&end);
+    if (load && frequency.QuadPart > 0) {
+        const double seconds = static_cast<double>(end.QuadPart - begin.QuadPart) /
+            static_cast<double>(frequency.QuadPart);
+        printf("LOAD: %ux%u frames=%u seconds=%.3f fps=%.1f megapixels_per_second=%.1f\n",
+               desc.Width, desc.Height, frames, seconds, frames / seconds,
+               2.0 * desc.Width * desc.Height * frames / seconds / 1e6);
     }
     result = 0;
 
