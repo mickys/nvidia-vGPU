@@ -1101,6 +1101,69 @@ static BOOL check_swap(HDC dc, const char *stage, unsigned frame)
     return TRUE;
 }
 
+static BOOL check_solid_swap_pixels(HWND wnd, HDC dc)
+{
+    static const GLubyte colors[][4] = {{255, 0, 0, 255}, {0, 255, 0, 255}};
+    static const POINT samples[] = {{8, 4}, {16, 8}, {24, 12}};
+    GLubyte pixels[height][width][4];
+    HDC screen = GetDC(NULL);
+    if (!screen)
+        return win32_failure("GetDC(desktop)", GetLastError());
+    BOOL passed = FALSE;
+    for (unsigned frame = 0; frame < ARRAYSIZE(colors); ++frame) {
+        MSG message;
+        while (PeekMessageW(&message, NULL, 0, 0, PM_REMOVE)) {
+            if (message.message == WM_QUIT)
+                goto done;
+            TranslateMessage(&message);
+            DispatchMessageW(&message);
+        }
+        glViewport(0, 0, width, height);
+        glClearColor(colors[frame][0] / 255.0f, colors[frame][1] / 255.0f,
+                     colors[frame][2] / 255.0f, 1.0f);
+        glClear(GL_COLOR_BUFFER_BIT);
+        glReadPixels(0, 0, width, height, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
+        if (glGetError() != GL_NO_ERROR) {
+            fprintf(stderr, "Solid frame %u GPU readback error\n", frame);
+            goto done;
+        }
+        for (unsigned y = 0; y < height; ++y)
+            for (unsigned x = 0; x < width; ++x)
+                if (memcmp(pixels[y][x], colors[frame], 4)) {
+                    fprintf(stderr, "Solid frame %u GPU mismatch at %u,%u\n", frame, x, y);
+                    goto done;
+                }
+        if (!check_swap(dc, "Solid", frame))
+            goto done;
+        BOOL visible = FALSE;
+        for (unsigned attempt = 0; attempt < 40 && !visible; ++attempt) {
+            visible = TRUE;
+            for (unsigned i = 0; i < ARRAYSIZE(samples); ++i) {
+                POINT point = samples[i];
+                if (!ClientToScreen(wnd, &point) || WindowFromPoint(point) != wnd) {
+                    fprintf(stderr, "Solid frame %u sample %u occluded or outside owned client\n", frame, i);
+                    goto done;
+                }
+                const COLORREF pixel = GetPixel(screen, point.x, point.y);
+                if (pixel != RGB(colors[frame][0], colors[frame][1], colors[frame][2]))
+                    visible = FALSE;
+            }
+            if (!visible)
+                Sleep(25);
+        }
+        if (!visible) {
+            fprintf(stderr, "Solid frame %u desktop pixels did not match\n", frame);
+            goto done;
+        }
+        printf("SolidFrame=%u GPUExact=%u SwapBuffers=1 OwnedDesktopPixels=%u\n",
+               frame, width * height, (unsigned)ARRAYSIZE(samples));
+    }
+    passed = TRUE;
+done:
+    ReleaseDC(NULL, screen);
+    return passed;
+}
+
 static BOOL check_depth_present(HWND wnd, HDC dc)
 {
     const GLubyte green[4] = {0, 255, 0, 255}, red[4] = {255, 0, 0, 255};
@@ -1209,6 +1272,7 @@ int main(int argc, char **argv)
 {
     const BOOL generic = argc == 2 && strcmp(argv[1], "--generic") == 0;
     const BOOL share_lists = argc == 2 && strcmp(argv[1], "--share-lists") == 0;
+    const BOOL solid_swap_pixels = argc == 2 && strcmp(argv[1], "--solid-swap-pixels") == 0;
     const BOOL depth = argc > 1 && strcmp(argv[1], "--choose-depth") == 0;
     const BOOL gdi = depth || (argc > 1 && strcmp(argv[1], "--choose") == 0);
     const int first = gdi ? 2 : 1;
@@ -1219,8 +1283,8 @@ int main(int argc, char **argv)
         if (*end || !count || count > 10000)
             return 2;
         frames = (unsigned)count;
-    } else if (argc != first && !generic && !share_lists) {
-        fprintf(stderr, "Usage: %s [--generic | --share-lists | [--choose | --choose-depth] [--frames count]]\n", argv[0]);
+    } else if (argc != first && !generic && !share_lists && !solid_swap_pixels) {
+        fprintf(stderr, "Usage: %s [--generic | --share-lists | --solid-swap-pixels | [--choose | --choose-depth] [--frames count]]\n", argv[0]);
         return 2;
     }
     setvbuf(stdout, NULL, _IONBF, 0);
@@ -1298,6 +1362,10 @@ int main(int argc, char **argv)
         goto done;
     if (share_lists) {
         result = check_shared_lists(dc, &rc) ? 0 : 1;
+        goto done;
+    }
+    if (solid_swap_pixels) {
+        result = check_solid_swap_pixels(wnd, dc) ? 0 : 1;
         goto done;
     }
     const DWORD required = PFD_DRAW_TO_WINDOW | PFD_SUPPORT_OPENGL | PFD_DOUBLEBUFFER;
