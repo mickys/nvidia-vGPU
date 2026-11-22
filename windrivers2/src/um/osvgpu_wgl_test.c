@@ -9,6 +9,38 @@
 
 enum { width = 32, height = 16 };
 
+static BOOL resize_callback_armed;
+static BOOL resize_callback_seen;
+static BOOL resize_callback_passed;
+
+static LRESULT CALLBACK fixture_wndproc(HWND wnd, UINT message, WPARAM wp, LPARAM lp)
+{
+    if (message == WM_SIZE && resize_callback_armed) {
+        RECT client = {0};
+        GLint before[4] = {0};
+        GLubyte pixel[4] = {0};
+        const GLubyte expected[4] = {0, 255, 0, 255};
+        resize_callback_seen = TRUE;
+        glGetIntegerv(GL_VIEWPORT, before);
+        if (GetClientRect(wnd, &client) && before[2] == width &&
+            before[3] == height && client.right == width * 2 &&
+            client.bottom == height * 2 && LOWORD(lp) == width * 2 &&
+            HIWORD(lp) == height * 2) {
+            glViewport(0, 0, client.right, client.bottom);
+            glClearColor(0, 1, 0, 1);
+            glClear(GL_COLOR_BUFFER_BIT);
+            glReadPixels(client.right - 1, client.bottom - 1, 1, 1,
+                         GL_RGBA, GL_UNSIGNED_BYTE, pixel);
+            resize_callback_passed = glGetError() == GL_NO_ERROR &&
+                                     memcmp(pixel, expected, sizeof(pixel)) == 0;
+        }
+        printf("ResizeCallback Old=%dx%d New=%ldx%ld Pixel=%02x%02x%02x%02x Passed=%d\n",
+               before[2], before[3], client.right, client.bottom,
+               pixel[0], pixel[1], pixel[2], pixel[3], resize_callback_passed);
+    }
+    return DefWindowProcW(wnd, message, wp, lp);
+}
+
 static BOOL win32_failure(const char *operation, DWORD error)
 {
     fprintf(stderr, "%s failed, Win32 error=%lu (%#lx)\n", operation, error, error);
@@ -337,19 +369,38 @@ static BOOL check_resize(HWND wnd)
 {
     const GLubyte red[4] = {255, 0, 0, 255};
     GLubyte pixel[4] = {};
+    RECT client = {0};
+    if (!GetClientRect(wnd, &client) || client.right != width || client.bottom != height)
+        return FALSE;
+    glViewport(0, 0, width, height);
+    glClearColor(1, 0, 0, 1);
+    glClear(GL_COLOR_BUFFER_BIT);
+    glReadPixels(width - 1, height - 1, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, pixel);
+    if (glGetError() != GL_NO_ERROR || memcmp(pixel, red, sizeof(pixel)))
+        return FALSE;
+    resize_callback_seen = FALSE;
+    resize_callback_passed = FALSE;
+    resize_callback_armed = TRUE;
     if (!SetWindowPos(wnd, NULL, 0, 0, width * 2, height * 2,
                       SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE))
         return FALSE;
-    glClearColor(1, 0, 0, 1);
-    glClear(GL_COLOR_BUFFER_BIT);
+    resize_callback_armed = FALSE;
+    if (!resize_callback_seen || !resize_callback_passed) {
+        fputs("Resize callback readback failed\n", stderr);
+        return FALSE;
+    }
     glReadPixels(width * 2 - 1, height * 2 - 1, 1, 1,
                  GL_RGBA, GL_UNSIGNED_BYTE, pixel);
-    if (glGetError() != GL_NO_ERROR || memcmp(pixel, red, sizeof(pixel))) {
+    const GLubyte green[4] = {0, 255, 0, 255};
+    if (glGetError() != GL_NO_ERROR || memcmp(pixel, green, sizeof(pixel))) {
         fputs("Resized framebuffer readback failed\n", stderr);
         return FALSE;
     }
-    return SetWindowPos(wnd, NULL, 0, 0, width, height,
-                        SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+    if (!SetWindowPos(wnd, NULL, 0, 0, width, height,
+                      SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE))
+        return FALSE;
+    glViewport(0, 0, width, height);
+    return glGetError() == GL_NO_ERROR;
 }
 
 static BOOL check_triangle(const GLubyte color[4])
@@ -1162,7 +1213,7 @@ int main(int argc, char **argv)
     }
     setvbuf(stdout, NULL, _IONBF, 0);
     const HINSTANCE instance = GetModuleHandleW(NULL);
-    const WNDCLASSW wc = {.style = CS_OWNDC, .lpfnWndProc = DefWindowProcW,
+    const WNDCLASSW wc = {.style = CS_OWNDC, .lpfnWndProc = fixture_wndproc,
                           .hInstance = instance, .lpszClassName = L"OSVGPU WGL fixture"};
     if (!RegisterClassW(&wc)) {
         win32_failure("RegisterClassW", GetLastError());
