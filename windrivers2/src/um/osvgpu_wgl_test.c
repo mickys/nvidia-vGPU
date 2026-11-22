@@ -666,6 +666,8 @@ static BOOL check_display_lists(void)
 
 static BOOL check_shared_lists(HDC dc, HGLRC *source)
 {
+    const GLubyte red[4] = {255, 0, 0, 255};
+    const GLubyte green[4] = {0, 255, 0, 255};
     BOOL passed = FALSE;
     DWORD error;
     HGLRC dest = NULL;
@@ -675,6 +677,8 @@ static BOOL check_shared_lists(HDC dc, HGLRC *source)
         goto done;
     glNewList(list, GL_COMPILE);
     glShadeModel(GL_FLAT);
+    glClearColor(1, 0, 0, 1);
+    glClear(GL_COLOR_BUFFER_BIT);
     glEndList();
     if (!glIsList(list) || glGetError() != GL_NO_ERROR)
         goto done;
@@ -725,6 +729,8 @@ static BOOL check_shared_lists(HDC dc, HGLRC *source)
         goto done;
     glNewList(other, GL_COMPILE);
     glShadeModel(GL_SMOOTH);
+    glClearColor(0, 1, 0, 1);
+    glClear(GL_COLOR_BUFFER_BIT);
     glEndList();
     if (!wglMakeCurrent(dc, *source) || !glIsList(other))
         goto done;
@@ -742,7 +748,11 @@ static BOOL check_shared_lists(HDC dc, HGLRC *source)
     glCallList(other);
     glCallList(list);
     glGetIntegerv(GL_SHADE_MODEL, &shade);
-    if (shade != GL_FLAT || glGetError() != GL_NO_ERROR)
+    if (shade != GL_FLAT || glGetError() != GL_NO_ERROR ||
+        !check_pixel("Shared source list after creator deletion", 8, 8, red))
+        goto done;
+    glCallList(other);
+    if (!check_pixel("Shared destination list after creator deletion", 8, 8, green))
         goto done;
     glDeleteLists(list, 1);
     if (glIsList(list) || !glIsList(other) || glGetError() != GL_NO_ERROR)
