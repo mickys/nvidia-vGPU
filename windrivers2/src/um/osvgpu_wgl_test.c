@@ -746,7 +746,11 @@ static BOOL check_shared_lists(HDC dc, HGLRC *source)
     glShadeModel(GL_SMOOTH);
     glEndList();
     SetLastError(ERROR_SUCCESS);
-    if (wglShareLists(*source, dest) || GetLastError() == ERROR_SUCCESS)
+    const BOOL rejected_share = !wglShareLists(*source, dest);
+    const DWORD share_error = GetLastError();
+    printf("Populated destination share rejected=%d Win32Error=%lu\n",
+           rejected_share, share_error);
+    if (!rejected_share)
         goto done;
     GLint shade = 0;
     glShadeModel(GL_FLAT);
