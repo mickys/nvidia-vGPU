@@ -518,6 +518,13 @@ $(BUILD)/osvgpu-d3d11-srgb-test.exe: src/um/osvgpu_d3d11_srgb_test.cpp src/um/os
 	$(WINCXX) -std=c++17 -Wall -Wextra -Werror -fno-exceptions -fno-rtti \
 	  -static -o $@ $< -ld3d11 -ldxgi -ld3dcompiler
 
+# One API per invocation on the OSVGPU adapter: d3d9, d3d10, d3d11, d3d12, opengl.
+$(BUILD)/osvgpu-api-probe.exe: src/um/osvgpu_api_probe.cpp
+	mkdir -p $(BUILD)
+	$(CLANGXX) --target=x86_64-w64-windows-gnu -std=c++17 -Wall -Wextra -Werror \
+	  -fno-exceptions -fno-rtti -nostdlib++ -municode -o $@ $< \
+	  -ld3d9 -ld3d10 -ld3d11 -ldxgi -lopengl32 -lgdi32 -luser32
+
 $(BUILD)/osvgpu-d3d11-clear-test.exe: src/um/osvgpu_d3d11_clear_test.cpp src/um/osvgpu_test_adapter.hpp
 	mkdir -p $(BUILD)
 	$(CLANGXX) --target=x86_64-w64-windows-gnu -std=c++17 -Wall -Wextra -Werror \
