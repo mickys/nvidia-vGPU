@@ -91,25 +91,43 @@ HWND make_window(const RECT &desktop)
     return window;
 }
 
-int probe_d3d9(const RECT &desktop)
+int probe_d3d9(const RECT &desktop, const wchar_t *output)
 {
     static char detail[256];
     IDirect3D9 *d3d = Direct3DCreate9(D3D_SDK_VERSION);
     if (d3d == nullptr)
         return verdict("d3d9", false, "Direct3DCreate9 returned null");
+    MONITORINFOEXW monitor = {};
+    monitor.cbSize = sizeof(monitor);
     UINT ordinal = UINT_MAX;
+    bool ambiguous = false;
     for (UINT index = 0; index < d3d->GetAdapterCount(); ++index) {
         D3DADAPTER_IDENTIFIER9 id = {};
         if (SUCCEEDED(d3d->GetAdapterIdentifier(index, 0, &id))) {
             printf("D3D9Adapter[%u]=\"%s\" Driver=%s Vendor=0x%lx Device=0x%lx\n", index,
                    id.Description, id.Driver, id.VendorId, id.DeviceId);
-            if (id.VendorId == vendor_id && id.DeviceId == device_id)
+            const HMONITOR handle = d3d->GetAdapterMonitor(index);
+            if (id.VendorId == vendor_id && id.DeviceId == device_id &&
+                output[0] != 0 && handle != nullptr && GetMonitorInfoW(handle, &monitor) &&
+                _wcsicmp(monitor.szDevice, output) == 0) {
+                ambiguous |= ordinal != UINT_MAX;
                 ordinal = index;
+            }
         }
     }
-    if (ordinal == UINT_MAX)
-        return verdict("d3d9", false, "adapter not enumerated by Direct3D 9");
+    if (ordinal == UINT_MAX || ambiguous) {
+        d3d->Release();
+        return verdict("d3d9", false, "no unique Direct3D 9 adapter for the OSVGPU display");
+    }
+    D3DCAPS9 caps = {};
+    const HRESULT caps_status = d3d->GetDeviceCaps(ordinal, D3DDEVTYPE_HAL, &caps);
+    printf("D3D9SelectedOrdinal=%u Output=%ls GetDeviceCaps(HAL)=0x%08lx DevCaps=0x%08lx\n",
+           ordinal, output, static_cast<unsigned long>(caps_status), caps.DevCaps);
     HWND window = make_window(desktop);
+    if (window == nullptr) {
+        d3d->Release();
+        return verdict("d3d9", false, "no probe window");
+    }
     D3DPRESENT_PARAMETERS pp = {};
     pp.Windowed = TRUE;
     pp.SwapEffect = D3DSWAPEFFECT_DISCARD;
@@ -120,12 +138,13 @@ int probe_d3d9(const RECT &desktop)
     IDirect3DDevice9 *device = nullptr;
     HRESULT status = d3d->CreateDevice(ordinal, D3DDEVTYPE_HAL, window,
         D3DCREATE_HARDWARE_VERTEXPROCESSING, &pp, &device);
-    if (FAILED(status))
-        status = d3d->CreateDevice(ordinal, D3DDEVTYPE_HAL, window,
-            D3DCREATE_SOFTWARE_VERTEXPROCESSING, &pp, &device);
     if (FAILED(status)) {
-        snprintf(detail, sizeof(detail), "CreateDevice(HAL)=0x%08lx", static_cast<unsigned long>(status));
-        return verdict("d3d9", false, detail);
+        snprintf(detail, sizeof(detail), "CreateDevice(HAL, hardware VP)=0x%08lx",
+                 static_cast<unsigned long>(status));
+        const int result = verdict("d3d9", false, detail);
+        DestroyWindow(window);
+        d3d->Release();
+        return result;
     }
     IDirect3DSurface9 *target = nullptr, *copy = nullptr;
     D3DLOCKED_RECT lock = {};
@@ -153,7 +172,16 @@ int probe_d3d9(const RECT &desktop)
     HRESULT presented = device->Present(nullptr, nullptr, nullptr, nullptr);
     snprintf(detail, sizeof(detail), "clear/readback=0x%08lx bad=%u present=0x%08lx",
              static_cast<unsigned long>(status), bad, static_cast<unsigned long>(presented));
-    return verdict("d3d9", SUCCEEDED(status) && bad == 0 && SUCCEEDED(presented), detail);
+    const bool native = GetModuleHandleW(L"osvgpu-wddm-umd.dll") != nullptr &&
+        GetModuleHandleW(L"d3d9on12.dll") == nullptr;
+    const int result = verdict("d3d9", native && SUCCEEDED(status) && bad == 0 &&
+                               SUCCEEDED(presented), detail);
+    if (copy != nullptr) copy->Release();
+    if (target != nullptr) target->Release();
+    device->Release();
+    DestroyWindow(window);
+    d3d->Release();
+    return result;
 }
 
 int probe_d3d10(IDXGIAdapter *adapter)
@@ -406,7 +434,7 @@ int wmain(int argc, wchar_t **argv)
         printf("API=%ls Result=FAIL OSVGPU adapter not found\n", argv[1]);
         return 1;
     }
-    if (wcscmp(argv[1], L"d3d9") == 0) return probe_d3d9(desktop);
+    if (wcscmp(argv[1], L"d3d9") == 0) return probe_d3d9(desktop, output);
     if (wcscmp(argv[1], L"d3d10") == 0) return probe_d3d10(adapter);
     if (wcscmp(argv[1], L"d3d11") == 0) return probe_d3d11(adapter, false);
     if (wcscmp(argv[1], L"d3d11-fl11") == 0) return probe_d3d11(adapter, true);

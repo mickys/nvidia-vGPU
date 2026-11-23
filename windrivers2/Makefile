@@ -396,15 +396,15 @@ $(BUILD)/umd-trace.config: FORCE
 
 # MinGW hashes the output path when auto-selecting a DLL base. Use its
 # default DLL base while retaining ASLR and base relocations.
-$(BUILD)/osvgpu-wddm-umd.dll: src/um/osvgpu_umd_stub.c include/osvgpu/texture.h include/osvgpu/escape.h include/osvgpu/mip_layout.h src/um/osvgpu_umd_shader.inc src/um/osvgpu_umd_pipeline.inc src/um/osvgpu_umd_states.inc src/um/osvgpu_umd_draw.inc src/um/osvgpu_umd_copy.inc src/um/osvgpu_umd_mip.inc include/osvgpu/draw.h src/shader.c include/osvgpu/shader.h include/osvgpu/compiler.h $(BUILD)/umd-version.obj include/osvgpu/umd_protocol.h include/osvgpu/wire.h include/dxmini.h Makefile $(BUILD)/umd-trace.config
-	test -f "$(WDK_UM)/d3d10umddi.h" -a -f "$(SDK_UM)/dxgiddi.h"
+$(BUILD)/osvgpu-wddm-umd.dll: src/um/osvgpu_umd_stub.c src/um/osvgpu_umd_d3d9.c include/osvgpu/texture.h include/osvgpu/escape.h include/osvgpu/mip_layout.h src/um/osvgpu_umd_shader.inc src/um/osvgpu_umd_pipeline.inc src/um/osvgpu_umd_states.inc src/um/osvgpu_umd_draw.inc src/um/osvgpu_umd_copy.inc src/um/osvgpu_umd_mip.inc include/osvgpu/draw.h src/shader.c include/osvgpu/shader.h include/osvgpu/compiler.h $(BUILD)/umd-version.obj include/osvgpu/umd_protocol.h include/osvgpu/wire.h include/dxmini.h Makefile $(BUILD)/umd-trace.config
+	test -f "$(WDK_UM)/d3dumddi.h" -a -f "$(WDK_UM)/d3d10umddi.h" -a -f "$(SDK_UM)/dxgiddi.h"
 	mkdir -p $(BUILD)
 	$(WINCC) -std=c11 -Wall -Wextra -Werror -Iinclude \
 	  -DD3D_UMD_INTERFACE_VERSION=$(strip $(OSVGPU_D3D_UMD_INTERFACE_VERSION)) \
 	  $(call feature_defines,$(UMD_FEATURE_SWITCHES)) \
 	  -idirafter "$(WDK_UM)" -idirafter "$(SDK_UM)" \
 	  -idirafter "$(WDK_SHARED)" -idirafter "$(SDK_SHARED)" \
-	  -shared -Wl,--disable-auto-image-base -o $@ $< src/shader.c $(BUILD)/umd-version.obj -ladvapi32
+	  -shared -Wl,--disable-auto-image-base -o $@ $< src/um/osvgpu_umd_d3d9.c src/shader.c $(BUILD)/umd-version.obj -ladvapi32
 
 $(BUILD)/osvgpu-install-wddm.exe: src/um/install_wddm.c
 	mkdir -p $(BUILD)
