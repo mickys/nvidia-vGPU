@@ -525,7 +525,7 @@ $(BUILD)/osvgpu-d3d11-srgb-test.exe: src/um/osvgpu_d3d11_srgb_test.cpp src/um/os
 OSVGPU_NVENC_REFERENCE ?=
 OSVGPU_NVENC_VENDOR ?=
 OSVGPU_NVENC_REFERENCE_SOURCES = enc.c h264hdr.c hevchdr.c av1hdr.c av1probs.c
-$(BUILD)/osvgpu-nvenc-test.exe: src/um/osvgpu_nvenc_test.c src/um/nvenc/osvgpu_nvenc_backend.c src/um/nvenc/osvgpu_nvenc_blocklinear.c src/um/nvenc/compat/IOKit/IOKitLib.h include/osvgpu/escape.h include/osvgpu/umd_protocol.h
+$(BUILD)/osvgpu-nvenc-test.exe: src/um/osvgpu_nvenc_test.c src/um/nvenc/osvgpu_nvenc_backend.c src/um/nvenc/osvgpu_nvenc_blocklinear.c src/um/nvenc/osvgpu_h264_verify.c src/um/nvenc/osvgpu_h264_verify.h src/um/nvenc/compat/IOKit/IOKitLib.h include/osvgpu/escape.h include/osvgpu/umd_protocol.h
 	test -f "$(OSVGPU_NVENC_REFERENCE)/src/enc.c" -a -f "$(OSVGPU_NVENC_VENDOR)/open-gpu-doc/classes/video/nvenc_drv.h"
 	mkdir -p $(BUILD)
 	$(WINCC) -std=gnu11 -O2 -Wall -Wno-unused-function -Iinclude -Isrc/um/nvenc/compat \
@@ -535,7 +535,9 @@ $(BUILD)/osvgpu-nvenc-test.exe: src/um/osvgpu_nvenc_test.c src/um/nvenc/osvgpu_n
 	  -I"$(OSVGPU_NVENC_VENDOR)/open-gpu-doc/classes/video" \
 	  -idirafter "$(SDK_SHARED)" -idirafter "$(WDK_SHARED)" \
 	  -o $@ src/um/osvgpu_nvenc_test.c src/um/nvenc/osvgpu_nvenc_backend.c src/um/nvenc/osvgpu_nvenc_blocklinear.c \
-	  $(addprefix "$(OSVGPU_NVENC_REFERENCE)/src/",$(OSVGPU_NVENC_REFERENCE_SOURCES)) -static -lm
+	  src/um/nvenc/osvgpu_h264_verify.c -Isrc/um \
+	  $(addprefix "$(OSVGPU_NVENC_REFERENCE)/src/",$(OSVGPU_NVENC_REFERENCE_SOURCES)) \
+	  -static -lm -lmfplat -lmfuuid -lole32 -luuid
 
 # One API per invocation on the OSVGPU adapter: d3d9, d3d10, d3d11, d3d12, opengl.
 $(BUILD)/osvgpu-api-probe.exe: src/um/osvgpu_api_probe.cpp

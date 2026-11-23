@@ -2,8 +2,11 @@
  * NVENC engine through the OSVGPU miniport, using the mickys/nvenc encoder
  * sources on the Windows backend.
  *   osvgpu-nvenc-test [-v] W H QP FRAMES out.h264
- * Writes an Annex B stream: SPS + PPS, then the slice NALs of each frame. */
+ * Writes an Annex B stream: SPS + PPS, then the slice NALs of each frame,
+ * then decodes it with the Windows H.264 decoder and reports the luma PSNR
+ * of every frame against its source. */
 #include "enc.h"
+#include "nvenc/osvgpu_h264_verify.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -36,6 +39,10 @@ int main(int argc, char **argv)
     const int frames = atoi(argv[ai + 3]), CH = (H + 1) / 2;
     uint8_t *y = malloc((size_t)W * H), *uv = malloc((size_t)W * CH);
     uint8_t hdr[256];
+    uint8_t *stream = NULL, *luma = NULL;
+    size_t *frame_end = NULL, capacity = 0;
+    double worst = 0;
+    int decoded = 0;
     size_t total = 0;
     double ms = 0;
     int failed = 0;
@@ -59,6 +66,13 @@ int main(int argc, char **argv)
     }
     total = enc_headers(&e, hdr);
     fwrite(hdr, 1, total, f);
+    capacity = total + (size_t)frames * ((size_t)W * H * 3 / 2 + 4096);
+    stream = malloc(capacity);
+    luma = malloc((size_t)frames * W * H);
+    frame_end = calloc((size_t)frames, sizeof *frame_end);
+    if (stream == NULL || luma == NULL || frame_end == NULL)
+        return 2;
+    memcpy(stream, hdr, total);
     for (int t = 0; t < frames && !failed; t++) {
         EncFrame fr;
         pattern(y, uv, W, H, t);
@@ -75,12 +89,28 @@ int main(int argc, char **argv)
             printf("  first bytes %02x %02x %02x %02x %02x, %zu bytes\n", fr.data[0], fr.data[1],
                    fr.data[2], fr.data[3], fr.data[4], fr.size);
         fwrite(fr.data, 1, fr.size, f);
+        if (total + fr.size > capacity) {
+            failed = 1;
+            break;
+        }
+        memcpy(stream + total, fr.data, fr.size);
+        memcpy(luma + (size_t)t * W * H, y, (size_t)W * H);
         total += fr.size;
+        frame_end[t] = total;
         ms += fr.ms;
     }
     fclose(f);
     enc_close(&e);
     printf("NVENC=%s %dx%d QP %d frames %d bytes %zu avg_ms %.2f\n", failed ? "FAIL" : "PASS",
            W, H, QP, frames, total, frames ? ms / frames : 0.0);
+    if (!failed) {
+        decoded = osvgpu_h264_verify(stream, frame_end, frames, luma, W, H, &worst);
+        /* Constant QP 28 on this pattern decodes well above 30 dB when the
+         * stream and the input layout are right, and near 10 dB when not. */
+        printf("DECODE=%s frames %d of %d worst_luma_psnr %.2f dB\n",
+               decoded == frames && worst >= 30.0 ? "PASS" : "FAIL", decoded, frames, worst);
+        if (decoded != frames || worst < 30.0)
+            failed = 1;
+    }
     return failed;
 }
