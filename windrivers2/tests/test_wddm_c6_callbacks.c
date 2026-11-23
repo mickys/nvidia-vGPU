@@ -3,61 +3,14 @@
 #include <ntddk.h>
 #include <dispmprt.h>
 #include "osvgpu/draw.h"
+#include "osvgpu/escape.h"
 #include "osvgpu/wire.h"
 #include "osvgpu/texture.h"
 
 __declspec(dllimport) void __stdcall ExitProcess(unsigned int);
 int __cdecl printf(const char *, ...);
 #define CHECK(x) do { if (!(x)) { printf("line %d: %s\n", __LINE__, #x); ExitProcess(1); } } while (0)
-typedef enum osvgpu_wddm_publication_state {
-    OSVGPU_PUBLICATION_NOT_ATTEMPTED,
-    OSVGPU_PUBLICATION_UNCERTAIN,
-    OSVGPU_PUBLICATION_POSTED
-} osvgpu_wddm_publication_state;
-typedef struct osvgpu_wddm_publication {
-    ULONGLONG attempt;
-    osvgpu_wddm_publication_state state;
-    ULONG fence, expected_gpget;
-    ULONG semaphore, gpget;
-    BOOLEAN sampled, matched;
-} osvgpu_wddm_publication;
-typedef struct osvgpu_wddm_adapter osvgpu_wddm_adapter;
 #include "c6-types.inc"
-struct osvgpu_wddm_adapter {
-    DECLSPEC_ALIGN(8) volatile LONG64 source_identity_start;
-    BOOLEAN graphics_accepting_submissions;
-    osvgpu_wddm_publication graphics_publication, graphics_stop_publication;
-    BOOLEAN graphics_stop_publication_valid;
-    ULONG graphics_stop_queue_count;
-    UINT graphics_stop_queue_fences[OSVGPU_WDDM_SUBMIT_QUEUE_SIZE];
-    KSPIN_LOCK graphics_submit_lock;
-    LIST_ENTRY clear_reference_allocations;
-    ULONGLONG clear_reference_sequence;
-    osvgpu_wddm_completion_state graphics_completion_state;
-    ULONGLONG graphics_completion_generation;
-    FAST_MUTEX escape_mutex;
-    osvgpu_wddm_submit_packet graphics_queue[OSVGPU_WDDM_SUBMIT_QUEUE_SIZE];
-    ULONG graphics_queue_head, graphics_queue_count, graphics_queue_high_water;
-    LONG graphics_submit_active, graphics_last_submit_dwords, graphics_last_submit_status;
-    LONG graphics_submit_expected_gpget, graphics_submit_poll_count;
-    LONG graphics_completion_last_semaphore, graphics_completion_last_gpget;
-    LONG graphics_completion_success_count, graphics_completion_timeout_count;
-    LONG graphics_queued_fault_fence, graphics_queued_fault_status, graphics_queued_fault_notify;
-    LONG graphics_dpc_queue_status, graphics_submit_count, submit_first_reject_stage;
-    LONG64 graphics_last_submit_gpu_va, graphics_completed_fence_id, graphics_pending_fence_id;
-    LONG64 graphics_last_accepted_packet, graphics_last_published_packet, graphics_last_completed_packet;
-    LONG64 graphics_last_reported_fence_id;
-    LONG graphics_fence_notify_status, graphics_fence_notify_result;
-    ULONG submit_reject_flags, submit_reject_start, submit_reject_end, submit_reject_private_size;
-    BOOLEAN preempt_pending, graphics_restart_blocked;
-    PEX_TIMER graphics_completion_timer;
-    PVOID graphics_userd_page, graphics_gpfifo_page, graphics_push_page, bar0;
-    ULONGLONG graphics_push_gpu_va;
-    ULONG graphics_work_token;
-    osvgpu_wddm_allocation *texture_backing;
-    NTSTATUS texture_backing_status;
-    DXGKRNL_INTERFACE dxgk;
-};
 
 static UINT locks, allocations, frees, doorbells, deletions, notifications, rearms;
 static BOOLEAN fail_notify;
@@ -85,8 +38,25 @@ static void *allocate_pool(SIZE_T bytes)
 #define ExDeleteTimer(timer,cancel,wait,params) (++deletions, TRUE)
 #undef WRITE_REGISTER_ULONG
 static void doorbell(void);
-static void doorbell(void);
 #define WRITE_REGISTER_ULONG(reg,value) do { CHECK(locks && value); doorbell(); } while (0)
+/* Kernel clocks and IRQL are supplied by the CPU-only harness. */
+static LARGE_INTEGER query_performance_counter(PLARGE_INTEGER frequency)
+{
+    CHECK(!frequency);
+    return (LARGE_INTEGER){.QuadPart = 1};
+}
+
+static void query_system_time(PLARGE_INTEGER time)
+{
+    CHECK(locks == 1);
+    time->QuadPart = 2;
+}
+
+#define KeQueryPerformanceCounter query_performance_counter
+#define KeQuerySystemTimePrecise query_system_time
+#undef KeGetCurrentIrql
+#define KeGetCurrentIrql() (locks ? DISPATCH_LEVEL : PASSIVE_LEVEL)
+
 static void osvgpu_wddm_record_qword(PCWSTR name,ULONGLONG value)
 { UNREFERENCED_PARAMETER(name); UNREFERENCED_PARAMETER(value); }
 static void osvgpu_wddm_queue_graphics_snapshot(osvgpu_wddm_adapter *adapter)
