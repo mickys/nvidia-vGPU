@@ -226,6 +226,8 @@ typedef struct osvgpu_wddm_adapter {
     ULONG nvenc_stage;
     ULONG nvenc_work_token;
     BOOLEAN nvenc_probe_passed;
+    /* GPU-mapped encoder buffers handed out through the NVENC escapes. */
+    struct osvgpu_wddm_allocation *nvenc_buffers[OSVGPU_ESCAPE_NVENC_BUFFERS];
     ULONG ce_work_token;
     BOOLEAN copy_complete;
     ULONG graphics_stage;
@@ -5921,6 +5923,214 @@ static VOID APIENTRY osvgpu_wddm_control_etw_logging(
                         enable && (level == 0 || level >= 4));
 }
 
+static NTSTATUS osvgpu_wddm_allocate_gpu_backing(
+    osvgpu_wddm_adapter *adapter, osvgpu_wddm_allocation *allocation);
+static NTSTATUS osvgpu_wddm_free_gpu_backing(
+    osvgpu_wddm_adapter *adapter, osvgpu_wddm_allocation *allocation);
+static VOID osvgpu_wddm_release_allocation_backing(
+    osvgpu_wddm_allocation *allocation);
+
+/* Free one encoder buffer. Pages stay allocated when the host did not
+ * confirm the unmap, because the GPU may still address them. */
+static NTSTATUS osvgpu_wddm_nvenc_free_buffer(osvgpu_wddm_adapter *adapter, ULONG index)
+{
+    osvgpu_wddm_allocation *buffer = adapter->nvenc_buffers[index];
+    NTSTATUS status;
+
+    if (buffer == NULL)
+        return STATUS_SUCCESS;
+    status = osvgpu_wddm_free_gpu_backing(adapter, buffer);
+    if (!NT_SUCCESS(status))
+        return status;
+    adapter->nvenc_buffers[index] = NULL;
+    osvgpu_wddm_release_allocation_backing(buffer);
+    ExFreePoolWithTag(buffer, OSVGPU_WDDM_ALLOCATION_TAG);
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS osvgpu_wddm_nvenc_alloc_buffer(osvgpu_wddm_adapter *adapter,
+    ULONG bytes, ULONG *index_out, ULONGLONG *gpu_va)
+{
+    PHYSICAL_ADDRESS low = {0}, high, skip = {0};
+    osvgpu_wddm_allocation *buffer;
+    SIZE_T rounded = ((SIZE_T)bytes + PAGE_SIZE - 1) & ~((SIZE_T)PAGE_SIZE - 1);
+    ULONG index;
+    NTSTATUS status;
+
+    if (bytes == 0 || bytes > OSVGPU_ESCAPE_NVENC_MAX_BUFFER_BYTES)
+        return STATUS_INVALID_PARAMETER;
+    for (index = 0; index < OSVGPU_ESCAPE_NVENC_BUFFERS; ++index)
+        if (adapter->nvenc_buffers[index] == NULL)
+            break;
+    if (index == OSVGPU_ESCAPE_NVENC_BUFFERS)
+        return STATUS_INSUFFICIENT_RESOURCES;
+    buffer = ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*buffer), OSVGPU_WDDM_ALLOCATION_TAG);
+    if (buffer == NULL)
+        return STATUS_INSUFFICIENT_RESOURCES;
+    RtlZeroMemory(buffer, sizeof(*buffer));
+    high.QuadPart = MAXLONGLONG;
+    buffer->backing_mdl = MmAllocatePagesForMdl(low, high, skip, rounded);
+    buffer->owns_backing_pages = TRUE;
+    if (buffer->backing_mdl == NULL || MmGetMdlByteCount(buffer->backing_mdl) < rounded) {
+        osvgpu_wddm_release_allocation_backing(buffer);
+        ExFreePoolWithTag(buffer, OSVGPU_WDDM_ALLOCATION_TAG);
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+    __try {
+        buffer->backing_system_address = MmMapLockedPagesSpecifyCache(
+            buffer->backing_mdl, KernelMode, MmCached, NULL, FALSE, NormalPagePriority);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        buffer->backing_system_address = NULL;
+    }
+    if (buffer->backing_system_address == NULL) {
+        osvgpu_wddm_release_allocation_backing(buffer);
+        ExFreePoolWithTag(buffer, OSVGPU_WDDM_ALLOCATION_TAG);
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+    RtlZeroMemory(buffer->backing_system_address, rounded);
+    buffer->magic = OSVGPU_WDDM_ALLOCATION_MAGIC;
+    buffer->page_count = (ULONG)(rounded / PAGE_SIZE);
+    buffer->desc.allocation_bytes = rounded;
+    status = osvgpu_wddm_allocate_gpu_backing(adapter, buffer);
+    if (!NT_SUCCESS(status)) {
+        /* Only release the pages when the host holds no mapping of them. */
+        if (NT_SUCCESS(osvgpu_wddm_free_gpu_backing(adapter, buffer))) {
+            osvgpu_wddm_release_allocation_backing(buffer);
+            ExFreePoolWithTag(buffer, OSVGPU_WDDM_ALLOCATION_TAG);
+        }
+        return status;
+    }
+    adapter->nvenc_buffers[index] = buffer;
+    *index_out = index;
+    *gpu_va = buffer->gpu_virtual_address;
+    return STATUS_SUCCESS;
+}
+
+/* Copy one method segment to the channel's push page and ring the doorbell.
+ * The single push page is reused, so the previous segment must have drained. */
+static NTSTATUS osvgpu_wddm_nvenc_submit(osvgpu_wddm_adapter *adapter,
+    const uint32_t *dwords, ULONG count, ULONG *gp_get_out)
+{
+    uint32_t gp[2];
+    uint32_t next_put;
+    ULONG gp_get = 0, gp_put, attempt;
+
+    if (adapter->nvenc_stage != 10 || adapter->bar0 == NULL ||
+        adapter->nvenc_userd_page == NULL || adapter->nvenc_gpfifo_page == NULL ||
+        adapter->nvenc_push_page == NULL)
+        return STATUS_DEVICE_NOT_READY;
+    if (count == 0 || count > OSVGPU_ESCAPE_NVENC_MAX_SUBMIT_DWORDS)
+        return STATUS_INVALID_PARAMETER;
+    gp_put = *(volatile ULONG *)((PUCHAR)adapter->nvenc_userd_page + OSVGPU_USERD_GPPUT_OFF);
+    for (attempt = 0; attempt < 300; ++attempt) {
+        LARGE_INTEGER delay;
+        gp_get = *(volatile ULONG *)((PUCHAR)adapter->nvenc_userd_page + OSVGPU_USERD_GPGET_OFF);
+        if (gp_get == gp_put)
+            break;
+        delay.QuadPart = -10000LL;
+        (void)KeDelayExecutionThread(KernelMode, FALSE, &delay);
+    }
+    if (gp_get != gp_put || osvgpu_gpfifo_ring_reserve(gp_put, gp_get,
+            OSVGPU_CHANNEL_ENTRIES, 1, &next_put) != OSVGPU_OK)
+        return STATUS_DEVICE_BUSY;
+    if (osvgpu_encode_gpfifo_entry(adapter->nvenc_push_gpu_va, count, gp) != OSVGPU_OK)
+        return STATUS_DATA_ERROR;
+    RtlCopyMemory(adapter->nvenc_push_page, dwords, (SIZE_T)count * sizeof(uint32_t));
+    RtlCopyMemory((PUCHAR)adapter->nvenc_gpfifo_page + (SIZE_T)gp_put * sizeof(gp),
+                  gp, sizeof(gp));
+    KeMemoryBarrier();
+    *(volatile ULONG *)((PUCHAR)adapter->nvenc_userd_page + OSVGPU_USERD_GPPUT_OFF) = next_put;
+    KeMemoryBarrier();
+    WRITE_REGISTER_ULONG((PULONG)((PUCHAR)adapter->bar0 + OSVGPU_USERMODE_DOORBELL),
+                         adapter->nvenc_work_token);
+    *gp_get_out = *(volatile ULONG *)((PUCHAR)adapter->nvenc_userd_page + OSVGPU_USERD_GPGET_OFF);
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS osvgpu_wddm_nvenc_escape(osvgpu_wddm_adapter *adapter,
+    IN_CONST_PDXGKARG_ESCAPE escape)
+{
+    osvgpu_escape_nvenc *request = (osvgpu_escape_nvenc *)escape->pPrivateDriverData;
+    const SIZE_T size = escape->PrivateDriverDataSize;
+    PUCHAR data = (PUCHAR)(request + 1);
+    osvgpu_wddm_allocation *buffer = NULL;
+    NTSTATUS status = STATUS_INVALID_PARAMETER;
+    ULONG index;
+
+    if (size < sizeof(*request))
+        return STATUS_INVALID_PARAMETER;
+    if (adapter->rpc_poisoned)
+        return STATUS_DEVICE_PROTOCOL_ERROR;
+    ExAcquireFastMutex(&adapter->escape_mutex);
+    if (request->operation == OSVGPU_ESCAPE_NVENC_WRITE ||
+        request->operation == OSVGPU_ESCAPE_NVENC_READ) {
+        if (request->buffer < OSVGPU_ESCAPE_NVENC_BUFFERS)
+            buffer = adapter->nvenc_buffers[request->buffer];
+        if (buffer == NULL || request->count == 0 ||
+            request->count > OSVGPU_ESCAPE_NVENC_MAX_IO_BYTES ||
+            size != sizeof(*request) + (SIZE_T)request->count ||
+            request->offset > buffer->desc.allocation_bytes ||
+            request->count > buffer->desc.allocation_bytes - request->offset)
+            goto done;
+    }
+    switch (request->operation) {
+    case OSVGPU_ESCAPE_NVENC_INFO:
+        if (size != sizeof(*request))
+            break;
+        request->value = adapter->nvenc_stage == 10 && adapter->nvenc_probe_passed ?
+            OSVGPU_NVC9B7_VIDEO_ENCODER : 0;
+        request->count = adapter->nvenc_stage;
+        request->offset = OSVGPU_ESCAPE_NVENC_BUFFERS;
+        status = STATUS_SUCCESS;
+        break;
+    case OSVGPU_ESCAPE_NVENC_ALLOC:
+        if (size != sizeof(*request))
+            break;
+        if (adapter->nvenc_stage != 10) {
+            status = STATUS_DEVICE_NOT_READY;
+            break;
+        }
+        status = osvgpu_wddm_nvenc_alloc_buffer(adapter, request->count,
+            &request->buffer, &request->offset);
+        break;
+    case OSVGPU_ESCAPE_NVENC_WRITE:
+        RtlCopyMemory((PUCHAR)buffer->backing_system_address + request->offset,
+                      data, request->count);
+        status = STATUS_SUCCESS;
+        break;
+    case OSVGPU_ESCAPE_NVENC_READ:
+        RtlCopyMemory(data, (PUCHAR)buffer->backing_system_address + request->offset,
+                      request->count);
+        status = STATUS_SUCCESS;
+        break;
+    case OSVGPU_ESCAPE_NVENC_SUBMIT:
+        if (request->count == 0 || request->count > OSVGPU_ESCAPE_NVENC_MAX_SUBMIT_DWORDS ||
+            size != sizeof(*request) + (SIZE_T)request->count * sizeof(uint32_t))
+            break;
+        status = osvgpu_wddm_nvenc_submit(adapter, (const uint32_t *)data,
+            request->count, &request->value);
+        break;
+    case OSVGPU_ESCAPE_NVENC_RESET:
+        if (size != sizeof(*request))
+            break;
+        status = STATUS_SUCCESS;
+        for (index = 0; index < OSVGPU_ESCAPE_NVENC_BUFFERS; ++index) {
+            NTSTATUS freed = osvgpu_wddm_nvenc_free_buffer(adapter, index);
+            if (!NT_SUCCESS(freed))
+                status = freed;
+        }
+        break;
+    default:
+        break;
+    }
+done:
+    request->status = (uint32_t)status;
+    ExReleaseFastMutex(&adapter->escape_mutex);
+    osvgpu_wddm_record_qword(L"NvencEscapeLastTrace",
+        ((ULONGLONG)request->operation << 32) | (ULONG)status);
+    return status;
+}
+
 static NTSTATUS APIENTRY osvgpu_wddm_escape(
     IN_CONST_HANDLE adapter_handle, IN_CONST_PDXGKARG_ESCAPE escape)
 {
@@ -5946,6 +6156,8 @@ static NTSTATUS APIENTRY osvgpu_wddm_escape(
         packet16->version != OSVGPU_ESCAPE_VERSION)
         return STATUS_INVALID_PARAMETER;
     operation = packet16->operation;
+    if (operation >= OSVGPU_ESCAPE_NVENC_INFO && operation <= OSVGPU_ESCAPE_NVENC_RESET)
+        return osvgpu_wddm_nvenc_escape(adapter, escape);
     if (operation == OSVGPU_ESCAPE_COPY16) {
         if (escape->PrivateDriverDataSize != sizeof(*packet16))
             return STATUS_INVALID_PARAMETER;

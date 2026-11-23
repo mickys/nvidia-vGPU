@@ -518,6 +518,25 @@ $(BUILD)/osvgpu-d3d11-srgb-test.exe: src/um/osvgpu_d3d11_srgb_test.cpp src/um/os
 	$(WINCXX) -std=c++17 -Wall -Wextra -Werror -fno-exceptions -fno-rtti \
 	  -static -o $@ $< -ld3d11 -ldxgi -ld3dcompiler
 
+# H.264 on the vGPU's NVENC engine: the mickys/nvenc encoder sources on the
+# OSVGPU escape backend. OSVGPU_NVENC_REFERENCE is a checkout of that
+# repository; OSVGPU_NVENC_VENDOR holds the NVIDIA public headers it pins
+# (open-gpu-kernel-modules and open-gpu-doc), as its scripts/fetch-vendor.sh does.
+OSVGPU_NVENC_REFERENCE ?=
+OSVGPU_NVENC_VENDOR ?=
+OSVGPU_NVENC_REFERENCE_SOURCES = enc.c h264hdr.c hevchdr.c av1hdr.c av1probs.c
+$(BUILD)/osvgpu-nvenc-test.exe: src/um/osvgpu_nvenc_test.c src/um/nvenc/osvgpu_nvenc_backend.c src/um/nvenc/osvgpu_nvenc_blocklinear.c src/um/nvenc/compat/IOKit/IOKitLib.h include/osvgpu/escape.h include/osvgpu/umd_protocol.h
+	test -f "$(OSVGPU_NVENC_REFERENCE)/src/enc.c" -a -f "$(OSVGPU_NVENC_VENDOR)/open-gpu-doc/classes/video/nvenc_drv.h"
+	mkdir -p $(BUILD)
+	$(WINCC) -std=gnu11 -O2 -Wall -Wno-unused-function -Iinclude -Isrc/um/nvenc/compat \
+	  -I"$(OSVGPU_NVENC_REFERENCE)/src" \
+	  -I"$(OSVGPU_NVENC_VENDOR)/open-gpu-kernel-modules/src/common/sdk/nvidia/inc" \
+	  -I"$(OSVGPU_NVENC_VENDOR)/open-gpu-kernel-modules/src/nvidia/arch/nvalloc/unix/include" \
+	  -I"$(OSVGPU_NVENC_VENDOR)/open-gpu-doc/classes/video" \
+	  -idirafter "$(SDK_SHARED)" -idirafter "$(WDK_SHARED)" \
+	  -o $@ src/um/osvgpu_nvenc_test.c src/um/nvenc/osvgpu_nvenc_backend.c src/um/nvenc/osvgpu_nvenc_blocklinear.c \
+	  $(addprefix "$(OSVGPU_NVENC_REFERENCE)/src/",$(OSVGPU_NVENC_REFERENCE_SOURCES)) -static -lm
+
 # One API per invocation on the OSVGPU adapter: d3d9, d3d10, d3d11, d3d12, opengl.
 $(BUILD)/osvgpu-api-probe.exe: src/um/osvgpu_api_probe.cpp
 	mkdir -p $(BUILD)

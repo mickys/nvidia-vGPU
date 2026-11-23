@@ -85,6 +85,33 @@ static inline uint32_t osvgpu_color_target_format(uint32_t format)
     }
 }
 
+/* Video encoder channel. The miniport owns the NVENC0 channel and GPU-mapped
+ * system-memory buffers; user mode fills them and submits method segments.
+ * Every request starts with osvgpu_escape_nvenc; WRITE and SUBMIT carry
+ * `count` bytes or dwords of data after it, READ returns `count` bytes. */
+#define OSVGPU_ESCAPE_NVENC_INFO 5u    /* out: value = encoder class, count = setup stage, offset = buffer slots */
+#define OSVGPU_ESCAPE_NVENC_ALLOC 6u   /* in: count = bytes; out: buffer, offset = GPU VA */
+#define OSVGPU_ESCAPE_NVENC_WRITE 7u   /* in: buffer, offset, count bytes, data */
+#define OSVGPU_ESCAPE_NVENC_READ 8u    /* in: buffer, offset, count bytes; out: data */
+#define OSVGPU_ESCAPE_NVENC_SUBMIT 9u  /* in: count dwords, data; out: value = GPGET after submit */
+#define OSVGPU_ESCAPE_NVENC_RESET 10u  /* release every buffer */
+#define OSVGPU_ESCAPE_NVENC_BUFFERS 32u
+#define OSVGPU_ESCAPE_NVENC_MAX_BUFFER_BYTES (16u * 1024u * 1024u)
+#define OSVGPU_ESCAPE_NVENC_MAX_IO_BYTES (4u * 1024u * 1024u)
+#define OSVGPU_ESCAPE_NVENC_MAX_SUBMIT_DWORDS 1000u
+
+typedef struct osvgpu_escape_nvenc {
+    uint32_t magic;
+    uint32_t version;
+    uint32_t operation;
+    uint32_t status;
+    uint32_t buffer;
+    uint32_t count;
+    uint64_t offset;
+    uint32_t value;
+    uint32_t reserved;
+} osvgpu_escape_nvenc;
+
 typedef struct osvgpu_escape_packet {
     uint32_t magic;
     uint32_t version;
@@ -119,9 +146,11 @@ typedef struct osvgpu_escape_page_packet {
 
 #if defined(__cplusplus)
 static_assert(sizeof(osvgpu_escape_packet) == 32, "escape packet ABI");
+static_assert(sizeof(osvgpu_escape_nvenc) == 40, "nvenc escape ABI");
 static_assert(sizeof(osvgpu_escape_page_packet) == 4112, "page escape packet ABI");
 #else
 _Static_assert(sizeof(osvgpu_escape_packet) == 32, "escape packet ABI");
+_Static_assert(sizeof(osvgpu_escape_nvenc) == 40, "nvenc escape ABI");
 _Static_assert(sizeof(osvgpu_escape_graphics_clear) == 56,
                "graphics clear escape ABI");
 _Static_assert(sizeof(osvgpu_escape_page_packet) == 4112, "page escape packet ABI");
