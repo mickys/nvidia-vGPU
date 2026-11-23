@@ -1,0 +1,85 @@
+/* D3D12 adapter discovery and version negotiation. */
+struct adapter12 {
+    struct adapter12 *next;
+    UINT_PTR id;
+};
+
+static SRWLOCK adapter_lock = SRWLOCK_INIT;
+static struct adapter12 *adapters;
+static UINT_PTR last_adapter_id;
+
+static HRESULT APIENTRY osvgpu_d3d12_close_adapter(D3D12DDI_HADAPTER handle)
+{
+    AcquireSRWLockExclusive(&adapter_lock);
+    struct adapter12 **entry = &adapters;
+    while (*entry && (*entry)->id != (UINT_PTR)handle.pDrvPrivate)
+        entry = &(*entry)->next;
+    struct adapter12 *adapter = *entry;
+    if (adapter)
+        *entry = adapter->next;
+    ReleaseSRWLockExclusive(&adapter_lock);
+
+    if (!adapter)
+        return E_INVALIDARG;
+    HeapFree(GetProcessHeap(), 0, adapter);
+    return S_OK;
+}
+
+static HRESULT APIENTRY osvgpu_d3d12_get_supported_versions(
+    D3D12DDI_HADAPTER handle, UINT32 *entries, UINT64 *versions)
+{
+    if (!entries)
+        return E_INVALIDARG;
+    *entries = 0;
+    (void)versions;
+
+    AcquireSRWLockShared(&adapter_lock);
+    const struct adapter12 *adapter = adapters;
+    while (adapter && adapter->id != (UINT_PTR)handle.pDrvPrivate)
+        adapter = adapter->next;
+    const HRESULT result = adapter ? S_OK : E_INVALIDARG;
+    ReleaseSRWLockShared(&adapter_lock);
+
+    /* A WDK version token describes a device DDI. The adapter alone
+     * cannot satisfy one, so both count and fill calls return zero. */
+    return result;
+}
+
+__declspec(dllexport) HRESULT APIENTRY OpenAdapter12(D3D12DDIARG_OPENADAPTER *args)
+{
+    static const D3D12DDI_ADAPTERFUNCS funcs = {
+        .pfnCloseAdapter = osvgpu_d3d12_close_adapter,
+        .pfnGetSupportedVersions = osvgpu_d3d12_get_supported_versions,
+    };
+
+    if (!args)
+        return E_INVALIDARG;
+    args->hAdapter.pDrvPrivate = NULL;
+    if (!args->pAdapterFuncs)
+        return E_INVALIDARG;
+    *args->pAdapterFuncs = (D3D12DDI_ADAPTERFUNCS){0};
+    if (!args->hRTAdapter.handle || !args->pAdapterCallbacks)
+        return E_INVALIDARG;
+
+    struct adapter12 *adapter = HeapAlloc(GetProcessHeap(), 0, sizeof(*adapter));
+    if (!adapter)
+        return E_OUTOFMEMORY;
+
+    AcquireSRWLockExclusive(&adapter_lock);
+    /* Never recycle a token during this DLL lifetime. A closed handle
+     * must stay invalid even when the heap reuses its allocation. */
+    if (last_adapter_id == ~(UINT_PTR)0) {
+        ReleaseSRWLockExclusive(&adapter_lock);
+        HeapFree(GetProcessHeap(), 0, adapter);
+        return E_OUTOFMEMORY;
+    }
+    const UINT_PTR id = ++last_adapter_id;
+    adapter->id = id;
+    adapter->next = adapters;
+    adapters = adapter;
+    ReleaseSRWLockExclusive(&adapter_lock);
+
+    args->hAdapter.pDrvPrivate = (void *)id;
+    *args->pAdapterFuncs = funcs;
+    return S_OK;
+}

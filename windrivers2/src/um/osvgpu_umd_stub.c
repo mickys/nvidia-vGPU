@@ -12,7 +12,7 @@
 #include <windows.h>
 #include <evntprov.h>
 #include <wchar.h>
-#include <d3d10umddi.h>
+#include <d3d12umddi.h>
 #include <string.h>
 #include <math.h>
 
@@ -3741,3 +3741,5 @@ __declspec(dllexport) HRESULT APIENTRY OpenAdapter10_2(
     *args->pAdapterFuncs_2 = funcs;
     return S_OK;
 }
+
+#include "osvgpu_umd_d3d12.inc"

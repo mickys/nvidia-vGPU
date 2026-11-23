@@ -7,7 +7,7 @@ import subprocess
 from pathlib import Path
 
 EXPORTS = {
-    "UMD": {"OpenAdapter", "OpenAdapter10", "OpenAdapter10_2"},
+    "UMD": {"OpenAdapter", "OpenAdapter10", "OpenAdapter10_2", "OpenAdapter12"},
     "ICD": {
         "DrvCopyContext", "DrvCreateContext", "DrvCreateLayerContext",
         "DrvDeleteContext", "DrvDescribeLayerPlane", "DrvDescribePixelFormat",
