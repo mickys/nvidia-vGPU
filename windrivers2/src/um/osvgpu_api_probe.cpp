@@ -10,6 +10,8 @@
 #include <dxgi.h>
 #include <GL/gl.h>
 #include <stdio.h>
+#include <stdint.h>
+#include <wchar.h>
 #include <string.h>
 
 namespace {
@@ -301,22 +303,256 @@ int probe_d3d11(IDXGIAdapter *adapter, bool require_fl11)
                    (!require_fl11 || level == D3D_FEATURE_LEVEL_11_0), detail);
 }
 
+
+#if !defined(_M_X64) && !defined(__x86_64__)
+#error The API probe uses the native AMD64 UMD registration.
+#endif
+
+// Match the d3dkmthk.h user-mode ABI without requiring the SDK headers
+// for this MinGW target.
+constexpr ULONG KMTQAITYPE_UMDRIVERNAME = 1;
+constexpr ULONG KMTUMDVERSION_DX12 = 3;
+struct kmt_open_adapter { LUID luid; ULONG adapter; };
+struct kmt_close_adapter { ULONG adapter; };
+struct kmt_query_adapter { ULONG adapter; ULONG type; void *data; ULONG size; };
+struct kmt_umd_filename { ULONG version; WCHAR path[MAX_PATH]; };
+
+template<typename Fn>
+Fn system_export(HMODULE module, const char *name)
+{
+    return reinterpret_cast<Fn>(reinterpret_cast<void *>(GetProcAddress(module, name)));
+}
+
+enum class export_result { present, absent, forwarded, wrong_machine, invalid_image };
+
+struct pe_file {
+    const BYTE *bytes;
+    size_t size;
+
+    template<typename T>
+    bool read(size_t offset, T &value) const
+    {
+        if (offset > size || sizeof(value) > size - offset)
+            return false;
+        memcpy(&value, bytes + offset, sizeof(value));
+        return true;
+    }
+
+    // Translate only ranges backed by actual file bytes.
+    bool locate(size_t sections, WORD count, DWORD rva, size_t length, size_t &offset,
+                size_t *available = nullptr) const
+    {
+        for (WORD i = 0; i < count; ++i) {
+            IMAGE_SECTION_HEADER section = {};
+            if (!read(sections + i * sizeof(section), section))
+                return false;
+            if (rva < section.VirtualAddress)
+                continue;
+            const DWORD delta = rva - section.VirtualAddress;
+            if (delta >= section.SizeOfRawData)
+                continue;
+            if (length > section.SizeOfRawData - delta)
+                return false;
+            offset = static_cast<size_t>(section.PointerToRawData) + delta;
+            if (offset > size || length > size - offset)
+                return false;
+            if (available)
+                *available = (size - offset < section.SizeOfRawData - delta)
+                    ? size - offset : section.SizeOfRawData - delta;
+            return true;
+        }
+        return false;
+    }
+};
+
+export_result find_open_adapter12(const pe_file &file)
+{
+    IMAGE_DOS_HEADER dos = {};
+    DWORD signature = 0;
+    IMAGE_FILE_HEADER header = {};
+    if (!file.read(0, dos) || dos.e_magic != IMAGE_DOS_SIGNATURE || dos.e_lfanew < 0)
+        return export_result::invalid_image;
+    const size_t nt = dos.e_lfanew;
+    if (!file.read(nt, signature) || signature != IMAGE_NT_SIGNATURE ||
+        !file.read(nt + sizeof(signature), header))
+        return export_result::invalid_image;
+    if (header.Machine != IMAGE_FILE_MACHINE_AMD64)
+        return export_result::wrong_machine;
+    IMAGE_OPTIONAL_HEADER64 optional = {};
+    const size_t optional_offset = nt + sizeof(signature) + sizeof(header);
+    if (!(header.Characteristics & IMAGE_FILE_DLL) ||
+        header.SizeOfOptionalHeader < sizeof(optional) ||
+        !file.read(optional_offset, optional) || optional.Magic != IMAGE_NT_OPTIONAL_HDR64_MAGIC)
+        return export_result::invalid_image;
+    if (optional.NumberOfRvaAndSizes == 0)
+        return export_result::absent;
+    const auto directory = optional.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT];
+    if (directory.VirtualAddress == 0 && directory.Size == 0)
+        return export_result::absent;
+    const size_t sections = optional_offset + header.SizeOfOptionalHeader;
+    const auto locate = [&](DWORD rva, size_t length, size_t &offset) {
+        return file.locate(sections, header.NumberOfSections, rva, length, offset);
+    };
+    IMAGE_EXPORT_DIRECTORY exports = {};
+    size_t table = 0, names = 0, ordinals = 0, functions = 0;
+    if (directory.Size < sizeof(exports) || !locate(directory.VirtualAddress, directory.Size, table) ||
+        !file.read(table, exports))
+        return export_result::invalid_image;
+    if (exports.NumberOfNames == 0)
+        return export_result::absent;
+    if (!locate(exports.AddressOfNames, sizeof(DWORD) * exports.NumberOfNames, names) ||
+        !locate(exports.AddressOfNameOrdinals, sizeof(WORD) * exports.NumberOfNames, ordinals) ||
+        !locate(exports.AddressOfFunctions, sizeof(DWORD) * exports.NumberOfFunctions, functions))
+        return export_result::invalid_image;
+    for (DWORD i = 0; i < exports.NumberOfNames; ++i) {
+        DWORD name_rva = 0;
+        size_t name = 0;
+        constexpr char target[] = "OpenAdapter12";
+        size_t available = 0;
+        if (!file.read(names + sizeof(DWORD) * i, name_rva) ||
+            !file.locate(sections, header.NumberOfSections, name_rva, 1, name, &available))
+            return export_result::invalid_image;
+        const BYTE *start = file.bytes + name;
+        const auto *end = static_cast<const BYTE *>(memchr(start, 0, available));
+        if (!end || end == start)
+            return export_result::invalid_image;
+        if (static_cast<size_t>(end - start) != sizeof(target) - 1 ||
+            memcmp(start, target, sizeof(target) - 1) != 0)
+            continue;
+        WORD ordinal = 0;
+        DWORD entry = 0;
+        if (!file.read(ordinals + sizeof(WORD) * i, ordinal) ||
+            ordinal >= exports.NumberOfFunctions ||
+            !file.read(functions + sizeof(DWORD) * ordinal, entry) || !entry)
+            return export_result::invalid_image;
+        if (entry >= directory.VirtualAddress && entry - directory.VirtualAddress < directory.Size) {
+            const DWORD delta = entry - directory.VirtualAddress;
+            const BYTE *start = file.bytes + table + delta;
+            if (!*start || !memchr(start, 0, directory.Size - delta))
+                return export_result::invalid_image;
+            return export_result::forwarded;
+        }
+        size_t entry_offset = 0;
+        return locate(entry, 1, entry_offset) ? export_result::present : export_result::invalid_image;
+    }
+    return export_result::absent;
+}
+
+void inspect_dx12_umd(const wchar_t *path)
+{
+    // Accept a fully qualified local drive path only. Never search by leaf
+    // name or load the driver, its dependencies, or any forwarded export.
+    if (!((path[0] >= L'A' && path[0] <= L'Z') || (path[0] >= L'a' && path[0] <= L'z')) ||
+        path[1] != L':' || path[2] != L'\\') {
+        printf("D3D12Package OpenAdapter12=not-inspected reason=unsupported-path\n");
+        return;
+    }
+    const wchar_t root[] = {path[0], L':', L'\\', 0};
+    if (GetDriveTypeW(root) != DRIVE_FIXED) {
+        printf("D3D12Package OpenAdapter12=not-inspected reason=non-fixed-drive\n");
+        return;
+    }
+    HANDLE file = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+                              FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE) {
+        printf("D3D12Package OpenAdapter12=not-inspected CreateFileWError=%lu\n", GetLastError());
+        return;
+    }
+    LARGE_INTEGER size = {};
+    if (!GetFileSizeEx(file, &size) || size.QuadPart <= 0 || size.QuadPart > UINT32_MAX) {
+        printf("D3D12Package OpenAdapter12=not-inspected reason=unusable-file-size\n");
+        CloseHandle(file);
+        return;
+    }
+    HANDLE mapping = CreateFileMappingW(file, nullptr, PAGE_READONLY, 0, 0, nullptr);
+    const auto *bytes = mapping ? static_cast<const BYTE *>(
+        MapViewOfFile(mapping, FILE_MAP_READ, 0, 0, 0)) : nullptr;
+    if (bytes) {
+        static const char *const labels[] = {"present", "absent", "forwarded", "wrong-machine", "invalid-image"};
+        const auto result = find_open_adapter12({bytes, static_cast<size_t>(size.QuadPart)});
+        printf("D3D12Package OpenAdapter12=%s ExpectedMachine=AMD64\n", labels[static_cast<unsigned>(result)]);
+        UnmapViewOfFile(bytes);
+    } else {
+        printf("D3D12Package OpenAdapter12=not-inspected MappingError=%lu\n", GetLastError());
+    }
+    if (mapping)
+        CloseHandle(mapping);
+    CloseHandle(file);
+}
+
+void discover_dx12_umd(const LUID &luid)
+{
+    printf("D3D12Package LUID=%08lx:%08lx\n",
+           static_cast<unsigned long>(luid.HighPart), luid.LowPart);
+    HMODULE gdi = GetModuleHandleW(L"gdi32.dll");
+    const auto open = system_export<LONG (WINAPI *)(kmt_open_adapter *)>(gdi, "D3DKMTOpenAdapterFromLuid");
+    const auto query = system_export<LONG (WINAPI *)(const kmt_query_adapter *)>(gdi, "D3DKMTQueryAdapterInfo");
+    const auto close = system_export<LONG (WINAPI *)(const kmt_close_adapter *)>(gdi, "D3DKMTCloseAdapter");
+    if (!open || !query || !close) {
+        printf("D3D12Package reason=missing-D3DKMT-export\n");
+        return;
+    }
+    kmt_open_adapter opened = {luid, 0};
+    const LONG open_status = open(&opened);
+    printf("D3D12Package D3DKMTOpenAdapterFromLuid=0x%08lx\n", static_cast<unsigned long>(open_status));
+    if (open_status < 0)
+        return;
+    kmt_umd_filename name = {KMTUMDVERSION_DX12, {}};
+    const kmt_query_adapter args = {opened.adapter, KMTQAITYPE_UMDRIVERNAME, &name, sizeof(name)};
+    const LONG status = query(&args);
+    const kmt_close_adapter closing = {opened.adapter};
+    const LONG close_status = close(&closing);
+    printf("D3D12Package D3DKMTQueryAdapterInfo(UMDRIVERNAME,DX12)=0x%08lx D3DKMTCloseAdapter=0x%08lx\n",
+           static_cast<unsigned long>(status), static_cast<unsigned long>(close_status));
+    if (status < 0)
+        return;
+    if (!wmemchr(name.path, L'\0', MAX_PATH)) {
+        printf("D3D12Package reason=unterminated-path\n");
+        return;
+    }
+    char utf8_path[MAX_PATH * 3] = {};
+    if (!WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, name.path, -1,
+                             utf8_path, sizeof(utf8_path), nullptr, nullptr)) {
+        printf("D3D12Package reason=invalid-UTF16-path error=%lu\n", GetLastError());
+        return;
+    }
+    printf("D3D12Package Path=\"%s\"\n", utf8_path);
+    if (!name.path[0]) {
+        printf("D3D12Package OpenAdapter12=not-inspected reason=empty-path\n");
+        return;
+    }
+    inspect_dx12_umd(name.path);
+}
+
 int probe_d3d12(IDXGIAdapter *adapter)
 {
     static char detail[256];
-    HMODULE library = LoadLibraryW(L"d3d12.dll");
+    DXGI_ADAPTER_DESC desc = {};
+    const HRESULT desc_status = adapter->GetDesc(&desc);
+    if (SUCCEEDED(desc_status))
+        discover_dx12_umd(desc.AdapterLuid);
+    else
+        printf("D3D12Package GetDesc=0x%08lx\n", static_cast<unsigned long>(desc_status));
+    HMODULE library = LoadLibraryExW(L"d3d12.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
     if (library == nullptr)
         return verdict("d3d12", false, "d3d12.dll unavailable");
     typedef HRESULT (WINAPI *create_fn)(IUnknown *, D3D_FEATURE_LEVEL, REFIID, void **);
     create_fn create = reinterpret_cast<create_fn>(
         reinterpret_cast<void *>(GetProcAddress(library, "D3D12CreateDevice")));
-    if (create == nullptr)
+    if (create == nullptr) {
+        FreeLibrary(library);
         return verdict("d3d12", false, "D3D12CreateDevice export missing");
+    }
     ID3D12Device *device = nullptr;
     HRESULT status = create(adapter, D3D_FEATURE_LEVEL_11_0, __uuidof(ID3D12Device),
                             reinterpret_cast<void **>(&device));
+    printf("D3D12Runtime OpenAdapter12Entry=unobserved\n");
     snprintf(detail, sizeof(detail), "D3D12CreateDevice(11_0)=0x%08lx", static_cast<unsigned long>(status));
-    return verdict("d3d12", SUCCEEDED(status), detail);
+    const int result = verdict("d3d12", SUCCEEDED(status), detail);
+    if (device)
+        device->Release();
+    FreeLibrary(library);
+    return result;
 }
 
 // opengl32 selects its installable client driver from the primary display.
