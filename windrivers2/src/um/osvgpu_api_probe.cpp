@@ -205,7 +205,7 @@ int probe_d3d10(IDXGIAdapter *adapter)
     return verdict("d3d10", SUCCEEDED(status) && bad == 0, detail);
 }
 
-int probe_d3d11(IDXGIAdapter *adapter)
+int probe_d3d11(IDXGIAdapter *adapter, bool require_fl11)
 {
     static char detail[256];
     const D3D_FEATURE_LEVEL levels[] = {
@@ -216,14 +216,20 @@ int probe_d3d11(IDXGIAdapter *adapter)
     ID3D11DeviceContext *context = nullptr;
     D3D_FEATURE_LEVEL level = static_cast<D3D_FEATURE_LEVEL>(0);
     HRESULT status = E_FAIL;
-    // Older runtimes reject a list that starts with 11_1; retry without it.
-    for (UINT skip = 0; skip < 2 && FAILED(status); ++skip)
-        status = D3D11CreateDevice(adapter, D3D_DRIVER_TYPE_UNKNOWN, nullptr, 0, levels + skip,
-            static_cast<UINT>(sizeof(levels) / sizeof(levels[0])) - skip, D3D11_SDK_VERSION,
-            &device, &level, &context);
+    if (require_fl11) {
+        const D3D_FEATURE_LEVEL required = D3D_FEATURE_LEVEL_11_0;
+        status = D3D11CreateDevice(adapter, D3D_DRIVER_TYPE_UNKNOWN, nullptr, 0,
+            &required, 1, D3D11_SDK_VERSION, &device, &level, &context);
+    } else {
+        // Older runtimes reject a list that starts with 11_1; retry without it.
+        for (UINT skip = 0; skip < 2 && FAILED(status); ++skip)
+            status = D3D11CreateDevice(adapter, D3D_DRIVER_TYPE_UNKNOWN, nullptr, 0, levels + skip,
+                static_cast<UINT>(sizeof(levels) / sizeof(levels[0])) - skip, D3D11_SDK_VERSION,
+                &device, &level, &context);
+    }
     if (FAILED(status)) {
         snprintf(detail, sizeof(detail), "D3D11CreateDevice=0x%08lx", static_cast<unsigned long>(status));
-        return verdict("d3d11", false, detail);
+        return verdict(require_fl11 ? "d3d11-fl11" : "d3d11", false, detail);
     }
     D3D11_TEXTURE2D_DESC desc = {};
     desc.Width = desc.Height = extent;
@@ -262,7 +268,9 @@ int probe_d3d11(IDXGIAdapter *adapter)
     }
     snprintf(detail, sizeof(detail), "feature_level=0x%04x clear/readback=0x%08lx bad=%u",
              static_cast<unsigned>(level), static_cast<unsigned long>(status), bad);
-    return verdict("d3d11", SUCCEEDED(status) && bad == 0, detail);
+    return verdict(require_fl11 ? "d3d11-fl11" : "d3d11",
+                   SUCCEEDED(status) && bad == 0 &&
+                   (!require_fl11 || level == D3D_FEATURE_LEVEL_11_0), detail);
 }
 
 int probe_d3d12(IDXGIAdapter *adapter)
@@ -388,7 +396,7 @@ int wmain(int argc, wchar_t **argv)
     setvbuf(stdout, nullptr, _IONBF, 0);
     setvbuf(stderr, nullptr, _IONBF, 0);
     if (argc != 2) {
-        fprintf(stderr, "Usage: osvgpu-api-probe d3d9|d3d10|d3d11|d3d12|opengl|primary\n");
+        fprintf(stderr, "Usage: osvgpu-api-probe d3d9|d3d10|d3d11|d3d11-fl11|d3d12|opengl|primary\n");
         return 2;
     }
     IDXGIAdapter *adapter = nullptr;
@@ -400,7 +408,8 @@ int wmain(int argc, wchar_t **argv)
     }
     if (wcscmp(argv[1], L"d3d9") == 0) return probe_d3d9(desktop);
     if (wcscmp(argv[1], L"d3d10") == 0) return probe_d3d10(adapter);
-    if (wcscmp(argv[1], L"d3d11") == 0) return probe_d3d11(adapter);
+    if (wcscmp(argv[1], L"d3d11") == 0) return probe_d3d11(adapter, false);
+    if (wcscmp(argv[1], L"d3d11-fl11") == 0) return probe_d3d11(adapter, true);
     if (wcscmp(argv[1], L"d3d12") == 0) return probe_d3d12(adapter);
     if (wcscmp(argv[1], L"opengl") == 0) return probe_gl(desktop);
     if (wcscmp(argv[1], L"primary") == 0) return make_primary(output);

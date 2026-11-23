@@ -6,8 +6,8 @@
 #define OSVGPU_SHADER_PIXEL 0u
 #define OSVGPU_SHADER_VERTEX 1u
 #define OSVGPU_SHADER_GEOMETRY 2u
-/* Validate instruction framing of a SM4.0 tokenized program. This does not
- * validate operands or imply that an opcode has a native-code lowering. */
+/* Validate framing for SM4.x VS/PS/GS and SM5.0 VS/PS token streams.
+ * Operand validation and native-code support are compiler concerns. */
 int osvgpu_shader_validate(const uint32_t *code, size_t available_dwords,
     uint32_t *stage, uint32_t *dwords);
 #define OSVGPU_SHADER_HEADER_BYTES 128u

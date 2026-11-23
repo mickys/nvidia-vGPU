@@ -1,4 +1,4 @@
-/* MIT. In-process SM4 adapter and native compiler boundary. */
+/* MIT. In-process DXBC adapter and native compiler boundary. */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -42,6 +42,67 @@ static int fail(char *error, uint32_t bytes, int status, const char *message)
 {
     if (error && bytes) snprintf(error, bytes, "%s", message);
     return status;
+}
+
+/* Start with resource-free, straight-line VS/PS shaders. These opcodes
+ * use the existing float and register I/O lowering. Keep independent SM5
+ * resource, precision, flow-control and stage contracts out of this path. */
+static bool sm50_supported(const struct osvgpu_compile_request *in)
+{
+    for (uint32_t offset = 2; offset < in->dwords;) {
+        const uint32_t token = in->code[offset];
+        const uint32_t opcode = token & 0x7ffu;
+        /* Bits 11..23 are opcode-specific. Only input interpolation and
+         * the validated global flags below use them in this subset. */
+        uint32_t allowed_controls = 0;
+        if (opcode == 0x62 || opcode == 0x64)
+            allowed_controls = 0x7800u;
+        else if (opcode == 0x6a)
+            allowed_controls = 0x0800u;
+        if (token & (0x80fff800u & ~allowed_controls))
+            return false;
+        switch (opcode) {
+        case 0x00: /* add */
+        case 0x0f: /* dp2 */
+        case 0x10: /* dp3 */
+        case 0x11: /* dp4 */
+        case 0x32: /* mad */
+        case 0x33: /* min */
+        case 0x34: /* max */
+        case 0x36: /* mov */
+        case 0x38: /* mul */
+        case 0x3e: /* ret */
+        case 0x68: /* dcl_temps */
+            break;
+        case 0x5f: /* dcl_input */
+        case 0x61: /* dcl_input_siv */
+        case 0x62: /* dcl_input_ps */
+        case 0x64: /* dcl_input_ps_siv */
+        case 0x65: /* dcl_output */
+        case 0x67: /* dcl_output_siv */
+            /* Ordinary v# and o# registers only. In particular, coverage
+             * and depth variants use special operand encodings. */
+            if (((token >> 24) & 0x7fu) < 3 ||
+                ((in->code[offset + 1] >> 12) & 0xffu) !=
+                    ((token & 0x7ffu) >= 0x65 ? 2u : 1u))
+                return false;
+            break;
+        case 0x6a: /* dcl_globalFlags: only refactoringAllowed */
+            if (token != 0x0100086au)
+                return false;
+            break;
+        default:
+            return false;
+        }
+        offset += (token >> 24) & 0x7fu;
+    }
+    for (uint32_t i = 0; i < in->input_count; ++i)
+        if (in->inputs[i].system_value > 1u)
+            return false;
+    for (uint32_t i = 0; i < in->output_count; ++i)
+        if (in->outputs[i].system_value > 1u)
+            return false;
+    return true;
 }
 
 /* SM89's pixel header has 32 generic input vectors. */
@@ -270,6 +331,10 @@ static int osvgpu_compile(const struct osvgpu_compile_request *in,
         count != in->dwords || stage != in->stage)
         return fail(error, error_bytes, OSVGPU_COMPILE_INVALID, "Invalid compiler request or output ownership");
     memset(out, 0, sizeof(*out)); out->size = sizeof(*out); out->abi = OSVGPU_COMPILER_ABI;
+    const bool sm50 = (in->code[0] & 0xffffu) == 0x50u;
+    if (sm50 && !sm50_supported(in))
+        return fail(error, error_bytes, OSVGPU_COMPILE_UNSUPPORTED,
+            "Shader is outside the supported SM5.0 vertex/pixel subset");
     struct pixel_interpolation pixel_modes = {0};
     if (stage == OSVGPU_SHADER_PIXEL) {
         const char *reason = read_pixel_interpolation(in, &pixel_modes);
@@ -293,7 +358,7 @@ static int osvgpu_compile(const struct osvgpu_compile_request *in,
     status = signature_blob(in->outputs, in->output_count, stage, 1, &output_sig);
     if (status) goto done;
     const struct vkd3d_shader_dxbc_section_desc sections[] = {
-        {0x52444853u, {in->code, count * 4u}}, /* SHDR */
+        {sm50 ? 0x58454853u : 0x52444853u, {in->code, count * 4u}}, /* SHEX / SHDR */
         {0x4e475349u, input_sig}, {0x4e47534fu, output_sig},
     };
     status = vkd3d_shader_serialize_dxbc(3, sections, &dxbc, &messages);

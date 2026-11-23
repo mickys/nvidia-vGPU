@@ -29,6 +29,17 @@ int main(void)
     bad[0] = 0x42;
     assert(osvgpu_shader_validate(bad, 3, &stage, &count));
     bad[0] = 0x50;
+    assert(!osvgpu_shader_validate(bad, 3, &stage, &count));
+    assert(stage == OSVGPU_SHADER_PIXEL && count == 3);
+    bad[0] = 0x10050;
+    assert(!osvgpu_shader_validate(bad, 3, &stage, &count));
+    assert(stage == OSVGPU_SHADER_VERTEX && count == 3);
+    assert(osvgpu_shader_validate(bad, 2, &stage, &count));
+    for (uint32_t type = 2; type <= 5; ++type) {
+        bad[0] = (type << 16) | 0x50;
+        assert(osvgpu_shader_validate(bad, 3, &stage, &count));
+    }
+    bad[0] = 0x51;
     assert(osvgpu_shader_validate(bad, 3, &stage, &count));
     uint32_t sph[32]; unsigned char code[112], image[8192];
     size_t size, used;

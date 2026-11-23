@@ -1,4 +1,4 @@
-/* MIT. CPU-only DLL ABI/owned-SM4 adapter probe. */
+/* MIT. CPU-only DLL ABI/owned-DXBC adapter probe. */
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <stdint.h>
@@ -73,7 +73,7 @@ int main(int argc,char **argv)
         uint32_t tag=word(blob+offset),size=word(blob+offset+4);
         if(size>(uint32_t)bytes-offset-8)return 1;
         const unsigned char *data=blob+offset+8;
-        if(tag==0x52444853u){if(size<12 || size%4)return 1;req.code=(const uint32_t*)data;req.dwords=size/4;req.stage=word(data)>>16;}
+        if(tag==0x52444853u || tag==0x58454853u){if(size<12 || size%4)return 1;req.code=(const uint32_t*)data;req.dwords=size/4;req.stage=word(data)>>16;}
         if(tag==0x4e475349u || tag==0x4e47534fu){
             if(size<8)return 1;
             uint32_t count=word(data);
