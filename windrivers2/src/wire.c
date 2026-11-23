@@ -6660,3 +6660,174 @@ int osvgpu_encode_twod_rect(const osvgpu_twod_surface *source,
     *written = n;
     return OSVGPU_OK;
 }
+
+int osvgpu_encode_alloc_nvenc_tsg(uint8_t *dst, size_t dst_bytes,
+                                  const osvgpu_alloc_tsg *tsg, uint32_t sequence)
+{
+    uint8_t *payload;
+
+    if (dst == NULL || tsg == NULL)
+        return OSVGPU_ERR_ARGUMENT;
+    if (tsg->h_client != 0xc1d00001u || tsg->h_parent != 0xc1d10001u ||
+        tsg->h_object != OSVGPU_NVENC_TSG_H_OBJECT ||
+        tsg->h_class != OSVGPU_KEPLER_CHANNEL_GROUP_A ||
+        tsg->h_vaspace != OSVGPU_VAS_H_OBJECT)
+        return OSVGPU_ERR_FORMAT;
+    if (tsg->h_object_error != 0)
+        return OSVGPU_ERR_RANGE;
+    if (dst_bytes < OSVGPU_ALLOC_OBJECT_MESSAGE)
+        return OSVGPU_ERR_RANGE;
+    memset(dst, 0, OSVGPU_ALLOC_OBJECT_MESSAGE);
+    osvgpu_header_write(dst, OSVGPU_FN_ALLOC_OBJECT,
+                        OSVGPU_ALLOC_OBJECT_MESSAGE, sequence);
+    payload = dst + OSVGPU_RPC_HEADER_BYTES;
+    put_u32(payload + 0x00, tsg->h_client);
+    put_u32(payload + 0x04, tsg->h_parent);
+    put_u32(payload + 0x08, tsg->h_object);
+    put_u32(payload + 0x0c, tsg->h_class);
+    put_u32(payload + 0x10, OSVGPU_TSG_PARAM_LEN);
+    put_u32(payload + 0x18, tsg->h_object_error);
+    put_u32(payload + 0x1c, tsg->h_vaspace);
+    put_u32(payload + 0x20, OSVGPU_ENGINE_TYPE_NVENC0);
+    return OSVGPU_OK;
+}
+
+int osvgpu_encode_alloc_nvenc_channel(uint8_t *dst, size_t dst_bytes,
+                                      const osvgpu_alloc_channel *channel,
+                                      uint32_t sequence)
+{
+    uint8_t *payload;
+
+    if (dst == NULL || channel == NULL)
+        return OSVGPU_ERR_ARGUMENT;
+    if (channel->h_client != 0xc1d00001u ||
+        channel->h_parent != OSVGPU_NVENC_TSG_H_OBJECT ||
+        channel->h_object != OSVGPU_NVENC_CHANNEL_H_OBJECT ||
+        channel->h_class != OSVGPU_AMPERE_CHANNEL_GPFIFO_A ||
+        channel->h_object_error != OSVGPU_NOTIFIER_H_CTX ||
+        channel->h_context_share != 0 ||
+        channel->h_userd != OSVGPU_NVENC_USERD_H_MEMORY ||
+        channel->engine_type != OSVGPU_ENGINE_TYPE_NVENC0)
+        return OSVGPU_ERR_FORMAT;
+    if (channel->gp_fifo_offset == 0 ||
+        (channel->gp_fifo_offset & (OSVGPU_PAGE_BYTES - 1u)) != 0 ||
+        channel->gp_fifo_entries != OSVGPU_CHANNEL_ENTRIES ||
+        channel->flags != OSVGPU_CHANNEL_FLAGS)
+        return OSVGPU_ERR_RANGE;
+    if (dst_bytes < OSVGPU_CHANNEL_MESSAGE)
+        return OSVGPU_ERR_RANGE;
+    memset(dst, 0, OSVGPU_CHANNEL_MESSAGE);
+    osvgpu_header_write(dst, OSVGPU_FN_ALLOC_CHANNEL_DMA,
+                        OSVGPU_CHANNEL_MESSAGE, sequence);
+    payload = dst + OSVGPU_RPC_HEADER_BYTES;
+    put_u32(payload + 0x00, channel->h_client);
+    put_u32(payload + 0x04, channel->h_parent);
+    put_u32(payload + 0x08, channel->h_object);
+    put_u32(payload + 0x0c, channel->h_class);
+    put_u32(payload + 0x18, channel->h_object_error);
+    put_u64(payload + 0x20, channel->gp_fifo_offset);
+    put_u32(payload + 0x28, channel->gp_fifo_entries);
+    put_u32(payload + 0x2c, channel->flags);
+    put_u32(payload + 0x30, channel->h_context_share);
+    put_u32(payload + 0x38, channel->h_userd);
+    put_u32(payload + 0x48, channel->engine_type);
+    return OSVGPU_OK;
+}
+
+int osvgpu_encode_nvenc_schedule(uint8_t *dst, size_t dst_bytes,
+                                 const osvgpu_schedule *sched, uint32_t sequence)
+{
+    uint8_t *payload;
+
+    if (dst == NULL || sched == NULL)
+        return OSVGPU_ERR_ARGUMENT;
+    if (sched->h_client != 0xc1d00001u ||
+        sched->h_object != OSVGPU_NVENC_CHANNEL_H_OBJECT ||
+        sched->cmd != OSVGPU_CTRL_CMD_GPFIFO_SCHEDULE || sched->b_enable > 1u)
+        return OSVGPU_ERR_FORMAT;
+    if (dst_bytes < OSVGPU_SCHEDULE_MESSAGE)
+        return OSVGPU_ERR_RANGE;
+    memset(dst, 0, OSVGPU_SCHEDULE_MESSAGE);
+    osvgpu_header_write(dst, OSVGPU_FN_CTRL_GPFIFO_SCHEDULE,
+                        OSVGPU_SCHEDULE_MESSAGE, sequence);
+    payload = dst + OSVGPU_RPC_HEADER_BYTES;
+    put_u32(payload + 0x00, sched->h_client);
+    put_u32(payload + 0x04, sched->h_object);
+    put_u32(payload + 0x08, sched->cmd);
+    payload[0x0c] = (uint8_t)sched->b_enable;
+    return OSVGPU_OK;
+}
+
+int osvgpu_encode_nvenc_work_token(uint8_t *dst, size_t dst_bytes,
+                                   const osvgpu_work_token *token, uint32_t sequence)
+{
+    uint8_t *payload;
+
+    if (dst == NULL || token == NULL)
+        return OSVGPU_ERR_ARGUMENT;
+    if (token->h_client != 0xc1d00001u ||
+        token->h_object != OSVGPU_NVENC_CHANNEL_H_OBJECT)
+        return OSVGPU_ERR_FORMAT;
+    if (dst_bytes < OSVGPU_TOKEN_MESSAGE)
+        return OSVGPU_ERR_RANGE;
+    memset(dst, 0, OSVGPU_TOKEN_MESSAGE);
+    osvgpu_header_write(dst, OSVGPU_FN_CTRL_GET_WORK_SUBMIT_TOKEN,
+                        OSVGPU_TOKEN_MESSAGE, sequence);
+    payload = dst + OSVGPU_RPC_HEADER_BYTES;
+    put_u32(payload + 0x00, token->h_client);
+    put_u32(payload + 0x04, token->h_object);
+    return OSVGPU_OK;
+}
+
+int osvgpu_encode_alloc_nvenc(uint8_t *dst, size_t dst_bytes,
+                              const osvgpu_alloc_nvenc *nvenc, uint32_t sequence)
+{
+    uint8_t *payload;
+
+    if (dst == NULL || nvenc == NULL)
+        return OSVGPU_ERR_ARGUMENT;
+    if (nvenc->h_client != 0xc1d00001u ||
+        nvenc->h_parent != OSVGPU_NVENC_CHANNEL_H_OBJECT ||
+        nvenc->h_object != OSVGPU_NVENC_H_OBJECT ||
+        nvenc->h_class != OSVGPU_NVC9B7_VIDEO_ENCODER ||
+        nvenc->size != OSVGPU_NVENC_PARAM_LEN ||
+        nvenc->prohibit_multiple_instances > 1u || nvenc->engine_instance != 0)
+        return OSVGPU_ERR_FORMAT;
+    if (dst_bytes < OSVGPU_ALLOC_OBJECT_MESSAGE)
+        return OSVGPU_ERR_RANGE;
+    memset(dst, 0, OSVGPU_ALLOC_OBJECT_MESSAGE);
+    osvgpu_header_write(dst, OSVGPU_FN_ALLOC_OBJECT,
+                        OSVGPU_ALLOC_OBJECT_MESSAGE, sequence);
+    payload = dst + OSVGPU_RPC_HEADER_BYTES;
+    put_u32(payload + 0x00, nvenc->h_client);
+    put_u32(payload + 0x04, nvenc->h_parent);
+    put_u32(payload + 0x08, nvenc->h_object);
+    put_u32(payload + 0x0c, nvenc->h_class);
+    put_u32(payload + 0x10, OSVGPU_NVENC_PARAM_LEN);
+    put_u32(payload + 0x18, nvenc->size);
+    put_u32(payload + 0x1c, nvenc->prohibit_multiple_instances);
+    put_u32(payload + 0x20, nvenc->engine_instance);
+    return OSVGPU_OK;
+}
+
+int osvgpu_encode_nvenc_probe(uint32_t push[OSVGPU_NVENC_PROBE_DWORDS],
+                              uint32_t gp[2], uint64_t push_gpu_va)
+{
+    if (push == NULL || gp == NULL)
+        return OSVGPU_ERR_ARGUMENT;
+    if (push_gpu_va == 0 || (push_gpu_va & (OSVGPU_PAGE_BYTES - 1u)) != 0)
+        return OSVGPU_ERR_RANGE;
+    push[0] = OSVGPU_HOST_SEMA_HDR;
+    push[1] = (uint32_t)(push_gpu_va >> 32);
+    push[2] = (uint32_t)push_gpu_va + OSVGPU_NVENC_PROBE_SEMA0_OFF;
+    push[3] = OSVGPU_NVENC_PROBE_SEMA0;
+    push[4] = OSVGPU_HOST_SEMA_D;
+    push[5] = OSVGPU_NVENC_SET_OBJECT_HDR;
+    push[6] = OSVGPU_NVC9B7_VIDEO_ENCODER;
+    push[7] = OSVGPU_HOST_SEMA_HDR;
+    push[8] = (uint32_t)(push_gpu_va >> 32);
+    push[9] = (uint32_t)push_gpu_va + OSVGPU_NVENC_PROBE_SEMA1_OFF;
+    push[10] = OSVGPU_NVENC_PROBE_SEMA1;
+    push[11] = OSVGPU_HOST_SEMA_D;
+    return osvgpu_encode_gpfifo_entry(push_gpu_va, OSVGPU_NVENC_PROBE_DWORDS, gp);
+}

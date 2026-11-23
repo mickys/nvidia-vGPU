@@ -331,6 +331,18 @@ static NTSTATUS osvgpu_wddm_setup_ce_channel(osvgpu_wddm_adapter *adapter)
     assert(adapter->bar0 && setup_stages++ == 2);
     return STATUS_SUCCESS;
 }
+static NTSTATUS osvgpu_wddm_setup_nvenc_channel(osvgpu_wddm_adapter *adapter)
+{
+    (void)adapter;
+    return STATUS_DEVICE_NOT_READY;
+}
+
+static NTSTATUS osvgpu_wddm_probe_nvenc_channel(osvgpu_wddm_adapter *adapter)
+{
+    (void)adapter;
+    return STATUS_DEVICE_NOT_READY;
+}
+
 static NTSTATUS osvgpu_wddm_run_copy(osvgpu_wddm_adapter *adapter,
                                    const ULONG *expected, ULONG *actual, size_t bytes)
 {

@@ -2512,6 +2512,37 @@
 #define OSVGPU_ENGINE_TYPE_COPY0 9u
 #define OSVGPU_CE_TSG_H_OBJECT 0xc1d70002u
 
+/* Third channel group, engine type NVENC0. The plugin's class classifier
+ * (file 0x90a28) returns 0x1b plus the engine instance for the video
+ * encoder classes, the same way it returns 9 plus the instance for copy.
+ * NV2080_ENGINE_TYPE_NVENC0 is 0x1b in the R535 headers. */
+#define OSVGPU_ENGINE_TYPE_NVENC0 0x1bu
+#define OSVGPU_NVENC_TSG_H_OBJECT 0xc1d70003u
+#define OSVGPU_NVENC_CHANNEL_H_OBJECT 0xc1d50003u
+#define OSVGPU_NVENC_USERD_H_MEMORY 0xc1e30001u
+#define OSVGPU_NVENC_GPFIFO_H_MEMORY 0xc1e30002u
+#define OSVGPU_NVENC_PUSH_H_MEMORY 0xc1e30003u
+#define OSVGPU_NVENC_GPFIFO_VIRT_H_MEMORY 0xc1e90001u
+#define OSVGPU_NVENC_PUSH_VIRT_H_MEMORY 0xc1e90002u
+
+/* Function 9 ALLOC_OBJECT, class NVC9B7_VIDEO_ENCODER, on the NVENC0
+ * channel. The copier at file 0x786d0 rewrites 0xc9b7 to 0xd0b7 and the
+ * arm at file 0x77828 asks for 0xc bytes and copies three dwords
+ * unchanged: NV_MSENC_ALLOCATION_PARAMETERS size,
+ * prohibitMultipleInstances and engineInstance. */
+#define OSVGPU_NVC9B7_VIDEO_ENCODER 0xc9b7u
+#define OSVGPU_NVENC_H_OBJECT 0xc1df0001u
+#define OSVGPU_NVENC_PARAM_LEN 0xcu
+/* Probe on the NVENC0 channel: a host semaphore release, SET_OBJECT of
+ * the encoder class on subchannel 4, then a second release. Both markers
+ * land in the push page, clear of the methods at byte 0. */
+#define OSVGPU_NVENC_PROBE_DWORDS 12u
+#define OSVGPU_NVENC_PROBE_SEMA0_OFF 0x100u
+#define OSVGPU_NVENC_PROBE_SEMA1_OFF 0x104u
+#define OSVGPU_NVENC_PROBE_SEMA0 0x4e564531u
+#define OSVGPU_NVENC_PROBE_SEMA1 0x4e564532u
+#define OSVGPU_NVENC_SET_OBJECT_HDR 0x20018000u
+
 /* Function 9 ALLOC_OBJECT, class FERMI_CONTEXT_SHARE_A. Same 0x70
  * envelope. _nv009217vgpu reaches file 0x77ae0 for class 0x9067.
  * That copy allocates 0xc bytes and writes guest param +0, +4, and +8
@@ -4022,6 +4053,31 @@ typedef struct osvgpu_alloc_tsg {
 
 int osvgpu_encode_alloc_tsg(uint8_t *dst, size_t dst_bytes,
                             const osvgpu_alloc_tsg *tsg, uint32_t sequence);
+
+/* NVENC0 channel group, channel, controls, encoder object and probe. */
+typedef struct osvgpu_alloc_nvenc {
+    uint32_t h_client;
+    uint32_t h_parent;
+    uint32_t h_object;
+    uint32_t h_class;
+    uint32_t size;
+    uint32_t prohibit_multiple_instances;
+    uint32_t engine_instance;
+} osvgpu_alloc_nvenc;
+
+int osvgpu_encode_alloc_nvenc_tsg(uint8_t *dst, size_t dst_bytes,
+                                  const osvgpu_alloc_tsg *tsg, uint32_t sequence);
+int osvgpu_encode_alloc_nvenc_channel(uint8_t *dst, size_t dst_bytes,
+                                      const osvgpu_alloc_channel *channel,
+                                      uint32_t sequence);
+int osvgpu_encode_nvenc_schedule(uint8_t *dst, size_t dst_bytes,
+                                 const osvgpu_schedule *sched, uint32_t sequence);
+int osvgpu_encode_nvenc_work_token(uint8_t *dst, size_t dst_bytes,
+                                   const osvgpu_work_token *token, uint32_t sequence);
+int osvgpu_encode_alloc_nvenc(uint8_t *dst, size_t dst_bytes,
+                              const osvgpu_alloc_nvenc *nvenc, uint32_t sequence);
+int osvgpu_encode_nvenc_probe(uint32_t push[OSVGPU_NVENC_PROBE_DWORDS],
+                              uint32_t gp[2], uint64_t push_gpu_va);
 
 /* Second channel group, engine type COPY0. Same 0x70 envelope and the
  * same 0xc parameter block as the graphics group. The object handle

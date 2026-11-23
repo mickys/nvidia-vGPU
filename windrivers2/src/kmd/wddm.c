@@ -217,6 +217,15 @@ typedef struct osvgpu_wddm_adapter {
     ULONG object_stage;
     ULONG memory_stage;
     ULONG ce_stage;
+    /* NVENC0 channel: group, GPFIFO channel and the video encoder object. */
+    PVOID nvenc_userd_page;
+    PVOID nvenc_gpfifo_page;
+    PVOID nvenc_push_page;
+    ULONGLONG nvenc_gpfifo_gpu_va;
+    ULONGLONG nvenc_push_gpu_va;
+    ULONG nvenc_stage;
+    ULONG nvenc_work_token;
+    BOOLEAN nvenc_probe_passed;
     ULONG ce_work_token;
     BOOLEAN copy_complete;
     ULONG graphics_stage;
@@ -2850,6 +2859,199 @@ static NTSTATUS osvgpu_wddm_setup_ce_channel(osvgpu_wddm_adapter *adapter)
     return STATUS_SUCCESS;
 }
 
+/* Bring up a channel on the NVENC0 engine and allocate the video encoder
+ * class on it, in the same order as the COPY0 channel. A host refusal
+ * leaves the stage where it stopped and is not fatal to device start. */
+static NTSTATUS osvgpu_wddm_setup_nvenc_channel(osvgpu_wddm_adapter *adapter)
+{
+    osvgpu_alloc_tsg tsg = {0};
+    osvgpu_alloc_channel channel = {0};
+    osvgpu_schedule schedule = {0};
+    osvgpu_work_token token = {0};
+    osvgpu_alloc_nvenc nvenc = {0};
+    ULONG sequence;
+    NTSTATUS status = STATUS_SUCCESS;
+
+    if (adapter == NULL || adapter->rpc_poisoned || adapter->message_page == NULL)
+        return STATUS_DEVICE_NOT_READY;
+#define OSVGPU_NVENC_STEP(function, message_bytes) \
+    do { \
+        KeMemoryBarrier(); \
+        status = osvgpu_wddm_rpc_exchange(adapter, function, message_bytes, sequence); \
+        if (!NT_SUCCESS(status)) goto nvenc_done; \
+    } while (0)
+#define OSVGPU_NVENC_ENCODE(expression) \
+    do { \
+        if ((expression) != OSVGPU_OK) { status = STATUS_DATA_ERROR; goto nvenc_done; } \
+    } while (0)
+
+    if (adapter->nvenc_stage == 0) {
+        tsg.h_client = 0xc1d00001u;
+        tsg.h_parent = 0xc1d10001u;
+        tsg.h_object = OSVGPU_NVENC_TSG_H_OBJECT;
+        tsg.h_class = OSVGPU_KEPLER_CHANNEL_GROUP_A;
+        tsg.h_vaspace = OSVGPU_VAS_H_OBJECT;
+        sequence = osvgpu_wddm_next_rpc_sequence(adapter);
+        OSVGPU_NVENC_ENCODE(osvgpu_encode_alloc_nvenc_tsg(
+            adapter->message_page, PAGE_SIZE, &tsg, sequence));
+        OSVGPU_NVENC_STEP(OSVGPU_FN_ALLOC_OBJECT, OSVGPU_ALLOC_OBJECT_MESSAGE);
+        adapter->nvenc_stage = 1;
+    }
+    if (adapter->nvenc_stage == 1) {
+        sequence = osvgpu_wddm_next_rpc_sequence(adapter);
+        status = osvgpu_wddm_alloc_system_page(adapter, &adapter->nvenc_userd_page,
+            OSVGPU_NVENC_USERD_H_MEMORY, sequence);
+        if (!NT_SUCCESS(status)) goto nvenc_done;
+        adapter->nvenc_stage = 2;
+    }
+    if (adapter->nvenc_stage == 2) {
+        sequence = osvgpu_wddm_next_rpc_sequence(adapter);
+        status = osvgpu_wddm_alloc_system_page(adapter, &adapter->nvenc_gpfifo_page,
+            OSVGPU_NVENC_GPFIFO_H_MEMORY, sequence);
+        if (!NT_SUCCESS(status)) goto nvenc_done;
+        adapter->nvenc_stage = 3;
+    }
+    if (adapter->nvenc_stage == 3) {
+        status = osvgpu_wddm_map_dynamic_system_page(adapter,
+            OSVGPU_NVENC_GPFIFO_H_MEMORY, OSVGPU_NVENC_GPFIFO_VIRT_H_MEMORY,
+            &adapter->nvenc_gpfifo_gpu_va);
+        if (!NT_SUCCESS(status)) goto nvenc_done;
+        adapter->nvenc_stage = 4;
+    }
+    if (adapter->nvenc_stage == 4) {
+        sequence = osvgpu_wddm_next_rpc_sequence(adapter);
+        status = osvgpu_wddm_alloc_system_page(adapter, &adapter->nvenc_push_page,
+            OSVGPU_NVENC_PUSH_H_MEMORY, sequence);
+        if (!NT_SUCCESS(status)) goto nvenc_done;
+        adapter->nvenc_stage = 5;
+    }
+    if (adapter->nvenc_stage == 5) {
+        status = osvgpu_wddm_map_dynamic_system_page(adapter,
+            OSVGPU_NVENC_PUSH_H_MEMORY, OSVGPU_NVENC_PUSH_VIRT_H_MEMORY,
+            &adapter->nvenc_push_gpu_va);
+        if (!NT_SUCCESS(status)) goto nvenc_done;
+        adapter->nvenc_stage = 6;
+    }
+    if (adapter->nvenc_stage == 6) {
+        channel.h_client = 0xc1d00001u;
+        channel.h_parent = OSVGPU_NVENC_TSG_H_OBJECT;
+        channel.h_object = OSVGPU_NVENC_CHANNEL_H_OBJECT;
+        channel.h_class = OSVGPU_AMPERE_CHANNEL_GPFIFO_A;
+        channel.h_object_error = OSVGPU_NOTIFIER_H_CTX;
+        channel.gp_fifo_offset = adapter->nvenc_gpfifo_gpu_va;
+        channel.gp_fifo_entries = OSVGPU_CHANNEL_ENTRIES;
+        channel.flags = OSVGPU_CHANNEL_FLAGS;
+        channel.h_userd = OSVGPU_NVENC_USERD_H_MEMORY;
+        channel.engine_type = OSVGPU_ENGINE_TYPE_NVENC0;
+        sequence = osvgpu_wddm_next_rpc_sequence(adapter);
+        OSVGPU_NVENC_ENCODE(osvgpu_encode_alloc_nvenc_channel(
+            adapter->message_page, PAGE_SIZE, &channel, sequence));
+        OSVGPU_NVENC_STEP(OSVGPU_FN_ALLOC_CHANNEL_DMA, OSVGPU_CHANNEL_MESSAGE);
+        adapter->nvenc_stage = 7;
+    }
+    if (adapter->nvenc_stage == 7) {
+        schedule.h_client = 0xc1d00001u;
+        schedule.h_object = OSVGPU_NVENC_CHANNEL_H_OBJECT;
+        schedule.cmd = OSVGPU_CTRL_CMD_GPFIFO_SCHEDULE;
+        schedule.b_enable = 1;
+        sequence = osvgpu_wddm_next_rpc_sequence(adapter);
+        OSVGPU_NVENC_ENCODE(osvgpu_encode_nvenc_schedule(
+            adapter->message_page, PAGE_SIZE, &schedule, sequence));
+        OSVGPU_NVENC_STEP(OSVGPU_FN_CTRL_GPFIFO_SCHEDULE, OSVGPU_SCHEDULE_MESSAGE);
+        adapter->nvenc_stage = 8;
+    }
+    if (adapter->nvenc_stage == 8) {
+        token.h_client = 0xc1d00001u;
+        token.h_object = OSVGPU_NVENC_CHANNEL_H_OBJECT;
+        sequence = osvgpu_wddm_next_rpc_sequence(adapter);
+        OSVGPU_NVENC_ENCODE(osvgpu_encode_nvenc_work_token(
+            adapter->message_page, PAGE_SIZE, &token, sequence));
+        OSVGPU_NVENC_STEP(OSVGPU_FN_CTRL_GET_WORK_SUBMIT_TOKEN, OSVGPU_TOKEN_MESSAGE);
+        adapter->nvenc_work_token = *(volatile ULONG *)
+            ((PUCHAR)adapter->message_page + 0x28);
+        /* The token carries the runlist in its upper bits (0x40021 on
+         * NVENC0), unlike the small COPY0 token. Only zero is invalid. */
+        if (adapter->nvenc_work_token == 0) {
+            status = STATUS_DEVICE_PROTOCOL_ERROR;
+            goto nvenc_done;
+        }
+        adapter->nvenc_stage = 9;
+    }
+    if (adapter->nvenc_stage == 9) {
+        nvenc.h_client = 0xc1d00001u;
+        nvenc.h_parent = OSVGPU_NVENC_CHANNEL_H_OBJECT;
+        nvenc.h_object = OSVGPU_NVENC_H_OBJECT;
+        nvenc.h_class = OSVGPU_NVC9B7_VIDEO_ENCODER;
+        nvenc.size = OSVGPU_NVENC_PARAM_LEN;
+        sequence = osvgpu_wddm_next_rpc_sequence(adapter);
+        OSVGPU_NVENC_ENCODE(osvgpu_encode_alloc_nvenc(
+            adapter->message_page, PAGE_SIZE, &nvenc, sequence));
+        OSVGPU_NVENC_STEP(OSVGPU_FN_ALLOC_OBJECT, OSVGPU_ALLOC_OBJECT_MESSAGE);
+        adapter->nvenc_stage = 10;
+    }
+nvenc_done:
+#undef OSVGPU_NVENC_STEP
+#undef OSVGPU_NVENC_ENCODE
+    osvgpu_wddm_record_qword(L"NvencSetupStageTrace", adapter->nvenc_stage);
+    osvgpu_wddm_record_qword(L"NvencSetupStatusTrace", (ULONG)status);
+    osvgpu_wddm_record_qword(L"NvencSetupHostResultTrace",
+        *(volatile ULONG *)((PUCHAR)adapter->message_page + 16));
+    osvgpu_wddm_record_qword(L"NvencWorkTokenTrace", adapter->nvenc_work_token);
+    osvgpu_wddm_record_qword(L"NvencGpfifoGpuVaTrace", adapter->nvenc_gpfifo_gpu_va);
+    osvgpu_wddm_record_qword(L"NvencPushGpuVaTrace", adapter->nvenc_push_gpu_va);
+    return status;
+}
+
+/* Prove the NVENC0 channel executes: two host semaphore releases around a
+ * SET_OBJECT of the encoder class must both land in the push page. */
+static NTSTATUS osvgpu_wddm_probe_nvenc_channel(osvgpu_wddm_adapter *adapter)
+{
+    uint32_t push[OSVGPU_NVENC_PROBE_DWORDS];
+    uint32_t gp[2];
+    ULONG gp_get, gp_put, first = 0, second = 0, attempt;
+    uint32_t next_put;
+    NTSTATUS status = STATUS_IO_TIMEOUT;
+
+    if (adapter->nvenc_stage != 10 || adapter->bar0 == NULL ||
+        adapter->nvenc_userd_page == NULL || adapter->nvenc_gpfifo_page == NULL ||
+        adapter->nvenc_push_page == NULL)
+        return STATUS_DEVICE_NOT_READY;
+    gp_get = *(volatile ULONG *)((PUCHAR)adapter->nvenc_userd_page + OSVGPU_USERD_GPGET_OFF);
+    gp_put = *(volatile ULONG *)((PUCHAR)adapter->nvenc_userd_page + OSVGPU_USERD_GPPUT_OFF);
+    if (gp_get != gp_put || osvgpu_gpfifo_ring_reserve(gp_put, gp_get,
+            OSVGPU_CHANNEL_ENTRIES, 1, &next_put) != OSVGPU_OK)
+        return STATUS_DEVICE_BUSY;
+    if (osvgpu_encode_nvenc_probe(push, gp, adapter->nvenc_push_gpu_va) != OSVGPU_OK)
+        return STATUS_DATA_ERROR;
+    RtlZeroMemory(adapter->nvenc_push_page, PAGE_SIZE);
+    RtlCopyMemory(adapter->nvenc_push_page, push, sizeof(push));
+    RtlCopyMemory((PUCHAR)adapter->nvenc_gpfifo_page + (SIZE_T)gp_put * sizeof(gp),
+                  gp, sizeof(gp));
+    KeMemoryBarrier();
+    *(volatile ULONG *)((PUCHAR)adapter->nvenc_userd_page + OSVGPU_USERD_GPPUT_OFF) = next_put;
+    KeMemoryBarrier();
+    WRITE_REGISTER_ULONG((PULONG)((PUCHAR)adapter->bar0 + OSVGPU_USERMODE_DOORBELL),
+                         adapter->nvenc_work_token);
+    for (attempt = 0; attempt < 200; ++attempt) {
+        LARGE_INTEGER delay;
+        delay.QuadPart = -100000LL;
+        (void)KeDelayExecutionThread(KernelMode, FALSE, &delay);
+        KeMemoryBarrier();
+        first = *(volatile ULONG *)((PUCHAR)adapter->nvenc_push_page + OSVGPU_NVENC_PROBE_SEMA0_OFF);
+        second = *(volatile ULONG *)((PUCHAR)adapter->nvenc_push_page + OSVGPU_NVENC_PROBE_SEMA1_OFF);
+        if (first == OSVGPU_NVENC_PROBE_SEMA0 && second == OSVGPU_NVENC_PROBE_SEMA1) {
+            status = STATUS_SUCCESS;
+            break;
+        }
+    }
+    adapter->nvenc_probe_passed = NT_SUCCESS(status);
+    osvgpu_wddm_record_qword(L"NvencProbeMarkersTrace", ((ULONGLONG)second << 32) | first);
+    osvgpu_wddm_record_qword(L"NvencProbeGpGetTrace",
+        *(volatile ULONG *)((PUCHAR)adapter->nvenc_userd_page + OSVGPU_USERD_GPGET_OFF));
+    osvgpu_wddm_record_qword(L"NvencProbeStatusTrace", (ULONG)status);
+    return status;
+}
+
 static NTSTATUS osvgpu_wddm_run_copy(osvgpu_wddm_adapter *adapter,
                                      const VOID *expected, VOID *actual_output,
                                      ULONG bytes)
@@ -3333,6 +3535,9 @@ static NTSTATUS NTAPI osvgpu_wddm_start_device(
         osvgpu_wddm_record_start_trace(15, status);
         return status;
     }
+    /* The encoder channel is optional: record how far it got and continue. */
+    if (NT_SUCCESS(osvgpu_wddm_setup_nvenc_channel(adapter)))
+        (void)osvgpu_wddm_probe_nvenc_channel(adapter);
 
     /* One software-presented target is exposed. The source mode remains
      * intentionally bounded to 800x600x32 so its shared primary fits in the

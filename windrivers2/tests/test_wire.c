@@ -8953,6 +8953,36 @@ int main(void)
     test_alloc_tsg();
     test_alloc_ctxshare();
     test_program();
+    {
+        uint8_t nv_msg[OSVGPU_CHANNEL_MESSAGE + 8];
+        uint32_t nv_push[OSVGPU_NVENC_PROBE_DWORDS], nv_gp[2], word;
+        osvgpu_alloc_tsg nv_tsg = {0xc1d00001u, 0xc1d10001u, OSVGPU_NVENC_TSG_H_OBJECT,
+            OSVGPU_KEPLER_CHANNEL_GROUP_A, 0, OSVGPU_VAS_H_OBJECT};
+        osvgpu_alloc_nvenc nv = {0xc1d00001u, OSVGPU_NVENC_CHANNEL_H_OBJECT,
+            OSVGPU_NVENC_H_OBJECT, OSVGPU_NVC9B7_VIDEO_ENCODER, OSVGPU_NVENC_PARAM_LEN, 0, 0};
+        expect_int("encode nvenc tsg", osvgpu_encode_alloc_nvenc_tsg(
+            nv_msg, sizeof nv_msg, &nv_tsg, 77), OSVGPU_OK);
+        memcpy(&word, nv_msg + OSVGPU_RPC_HEADER_BYTES + 0x20, 4);
+        expect_int("nvenc tsg engine type", (int)word, 0x1b);
+        nv_tsg.h_object = OSVGPU_CE_TSG_H_OBJECT;
+        expect_int("nvenc tsg rejects the copy group", osvgpu_encode_alloc_nvenc_tsg(
+            nv_msg, sizeof nv_msg, &nv_tsg, 77), OSVGPU_ERR_FORMAT);
+        expect_int("encode nvenc object", osvgpu_encode_alloc_nvenc(
+            nv_msg, sizeof nv_msg, &nv, 78), OSVGPU_OK);
+        memcpy(&word, nv_msg + OSVGPU_RPC_HEADER_BYTES + 0x0c, 4);
+        expect_int("nvenc class", (int)word, 0xc9b7);
+        memcpy(&word, nv_msg + OSVGPU_RPC_HEADER_BYTES + 0x18, 4);
+        expect_int("nvenc param size", (int)word, 0xc);
+        nv.engine_instance = 1;
+        expect_int("nvenc rejects another instance", osvgpu_encode_alloc_nvenc(
+            nv_msg, sizeof nv_msg, &nv, 78), OSVGPU_ERR_FORMAT);
+        expect_int("encode nvenc probe", osvgpu_encode_nvenc_probe(
+            nv_push, nv_gp, 0x100700000ull), OSVGPU_OK);
+        expect_int("nvenc probe first marker address", (int)nv_push[2], 0x00700100);
+        expect_int("nvenc probe set object", (int)nv_push[6], 0xc9b7);
+        expect_int("nvenc probe unaligned", osvgpu_encode_nvenc_probe(
+            nv_push, nv_gp, 0x100700010ull), OSVGPU_ERR_RANGE);
+    }
     if (g_failed) {
         fprintf(stderr, "%d failed\n", g_failed);
         return 1;
