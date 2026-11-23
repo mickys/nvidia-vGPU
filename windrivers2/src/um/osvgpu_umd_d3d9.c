@@ -5,9 +5,10 @@
 #include <d3dumddi.h>
 #include <string.h>
 #include "osvgpu/umd_protocol.h"
+#include "osvgpu_umd_d3d9_context.h"
 
-/* Miniport features qualify the adapter. D3D9 has no surface or rendering
- * DDIs yet, so it exposes an empty FORMATOP list and no rendering caps. */
+/* System-memory transfers do not provide any native texture, display,
+ * or rendering format operations. */
 static const UINT osvgpu_d3d9_format_count = 0;
 static const D3DCAPS9 osvgpu_d3d9_caps = {
     .DeviceType = D3DDEVTYPE_HAL,
@@ -53,7 +54,7 @@ static HRESULT APIENTRY osvgpu_d3d9_create_device(
 {
     if (adapter == NULL || args == NULL)
         return E_INVALIDARG;
-    return D3DERR_NOTAVAILABLE;
+    return osvgpu_d3d9_create_device_state(args);
 }
 
 static HRESULT APIENTRY osvgpu_d3d9_close_adapter(HANDLE adapter)

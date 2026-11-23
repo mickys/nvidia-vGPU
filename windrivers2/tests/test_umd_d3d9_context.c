@@ -1,0 +1,316 @@
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#include <d3d9.h>
+#include <stdio.h>
+#include <string.h>
+#include <d3dumddi.h>
+#include "osvgpu/umd_protocol.h"
+
+#define CHECK(test) do { \
+    if (!(test)) { \
+        fprintf(stderr, "line %d: %s failed\n", __LINE__, #test); \
+        return 1; \
+    } \
+} while (0)
+
+static int runtime_device;
+static int runtime_context;
+static unsigned creates, destroys;
+static HRESULT create_status, destroy_status;
+static BOOL omit_context;
+static BOOL unexpected_callback;
+
+static HRESULT APIENTRY create_context(HANDLE device, D3DDDICB_CREATECONTEXT *args)
+{
+    ++creates;
+    if (device != &runtime_device || args->NodeOrdinal != 0 ||
+        args->EngineAffinity != 0 || args->Flags.Value != 0 ||
+        args->pPrivateDriverData != NULL || args->PrivateDriverDataSize != 0 ||
+        args->hContext != NULL) {
+        unexpected_callback = TRUE;
+        return E_UNEXPECTED;
+    }
+    if (!omit_context)
+        args->hContext = &runtime_context;
+    return create_status;
+}
+
+static HRESULT APIENTRY destroy_context(
+    HANDLE device, const D3DDDICB_DESTROYCONTEXT *args)
+{
+    ++destroys;
+    if (device != &runtime_device || args->hContext != &runtime_context) {
+        unexpected_callback = TRUE;
+        return E_UNEXPECTED;
+    }
+    return destroy_status;
+}
+
+static HRESULT APIENTRY query_info(HANDLE adapter, const D3DDDICB_QUERYADAPTERINFO *query)
+{
+    const osvgpu_umd_adapter_info info = {
+        .magic = OSVGPU_UMD_ADAPTER_INFO_MAGIC,
+        .version = OSVGPU_UMD_ADAPTER_INFO_VERSION,
+        .size = sizeof(info), .device_id = 0x26b1,
+        .features = OSVGPU_UMD_FEATURE_GRAPHICS_CLEAR,
+    };
+    if (adapter != &runtime_device || query->PrivateDriverDataSize != sizeof(info))
+        return E_INVALIDARG;
+    memcpy(query->pPrivateDriverData, &info, sizeof(info));
+    return S_OK;
+}
+
+static int check_resources(HANDLE device, const D3DDDI_DEVICEFUNCS *funcs)
+{
+    BYTE source[48], dest[64];
+    memset(source, 0x42, sizeof(source));
+    memset(dest, 0xa5, sizeof(dest));
+    D3DDDI_SURFACEINFO src_data = {
+        .Width = 2, .Height = 2, .Depth = 2, .pSysMem = source,
+        .SysMemPitch = 12, .SysMemSlicePitch = 24,
+    };
+    D3DDDI_SURFACEINFO dst_data = {
+        .Width = 2, .Height = 2, .Depth = 2, .pSysMem = dest,
+        .SysMemPitch = 16, .SysMemSlicePitch = 32,
+    };
+    D3DDDIARG_CREATERESOURCE src = {
+        .hResource = &src_data, .Pool = D3DDDIPOOL_SYSTEMMEM,
+        .Format = D3DDDIFMT_A8R8G8B8, .pSurfList = &src_data, .SurfCount = 1,
+    };
+    D3DDDIARG_CREATERESOURCE dst = src;
+    dst.pSurfList = &dst_data;
+    dst.hResource = &dst_data;
+    src.Flags.RenderTarget = 1;
+    CHECK(funcs->pfnCreateResource(device, &src) == D3DERR_NOTAVAILABLE);
+    CHECK(src.hResource == &src_data);
+    src.Flags.RenderTarget = 0;
+    CHECK(funcs->pfnCreateResource(device, &src) == S_OK);
+    CHECK(funcs->pfnCreateResource(device, &dst) == S_OK);
+    CHECK(src.hResource != &src_data && dst.hResource != &dst_data);
+
+    D3DDDIARG_LOCK lock = {
+        .hResource = src.hResource, .Flags.AreaValid = 1,
+        .Area = {1, 1, 2, 2},
+    };
+    D3DDDIARG_UNLOCK unlock = {.hResource = src.hResource};
+    CHECK(funcs->pfnLock(device, &lock) == S_OK);
+    CHECK(lock.pSurfData == source + 16 && lock.Pitch == 12 && lock.SlicePitch == 24);
+    CHECK(funcs->pfnLock(device, &lock) == E_INVALIDARG);
+    CHECK(funcs->pfnUnlock(device, &unlock) == S_OK);
+    CHECK(funcs->pfnUnlock(device, &unlock) == E_INVALIDARG);
+    D3DDDIARG_BLT blt = {
+        .hSrcResource = src.hResource, .hDstResource = dst.hResource,
+        .SrcRect = {0, 0, 2, 2}, .DstRect = {0, 0, 2, 2},
+    };
+    CHECK(funcs->pfnBlt(device, &blt) == S_OK);
+    CHECK(dest[0] == 0x42 && dest[7] == 0x42 && dest[8] == 0xa5);
+    CHECK(dest[16] == 0x42 && dest[23] == 0x42 && dest[24] == 0xa5);
+#if D3D_UMD_INTERFACE_VERSION >= D3D_UMD_INTERFACE_VERSION_WIN8
+    D3DDDIARG_TEXBLT1 tex = {
+        .hSrcResource = src.hResource, .hDstResource = dst.hResource,
+        .SrcRect = {0, 0, 1, 1}, .DstPoint = {1, 1},
+    };
+    const UINT flags[] = {0, D3DDDI_COPY_NO_OVERWRITE, D3DDDI_COPY_DISCARD};
+    for (UINT i = 0; i < sizeof(flags) / sizeof(flags[0]); ++i) {
+        tex.CopyFlags = flags[i];
+        memset(dest, 0xa5, sizeof(dest));
+        CHECK(funcs->pfnTexBlt1(device, &tex) == S_OK);
+        CHECK(dest[19] == 0xa5 && dest[20] == 0x42 && dest[23] == 0x42 && dest[24] == 0xa5);
+    }
+    tex.CopyFlags = 0x80;
+    CHECK(funcs->pfnTexBlt1(device, &tex) == D3DERR_NOTAVAILABLE);
+    tex.CopyFlags = 0;
+    tex.hSrcResource = dst.hResource;
+    tex.SrcRect = (RECT){0, 0, 1, 2};
+    tex.DstPoint = (POINT){1, 0};
+    memset(dest, 0xa5, sizeof(dest));
+    memset(dest, 1, 4);
+    memset(dest + 16, 2, 4);
+    BYTE expected[sizeof(dest)];
+    memcpy(expected, dest, sizeof(dest));
+    memset(expected + 4, 1, 4);
+    memset(expected + 20, 2, 4);
+    CHECK(funcs->pfnTexBlt1(device, &tex) == S_OK && !memcmp(dest, expected, sizeof(dest)));
+    tex.SrcRect = (RECT){0, 0, 2, 1};
+    tex.DstPoint = (POINT){0, 1};
+    memcpy(expected + 16, expected, 8);
+    CHECK(funcs->pfnTexBlt1(device, &tex) == S_OK && !memcmp(dest, expected, sizeof(dest)));
+    tex.SrcRect = (RECT){0, 0, 2, 2};
+    tex.DstPoint = (POINT){0, 0};
+    CHECK(funcs->pfnTexBlt1(device, &tex) == S_OK && !memcmp(dest, expected, sizeof(dest)));
+    tex.DstPoint.x = 2;
+    CHECK(funcs->pfnTexBlt1(device, &tex) == E_INVALIDARG);
+    D3DDDI_SURFACEINFO tall_data = dst_data;
+    tall_data.Height = 3;
+    tall_data.Depth = 1;
+    tall_data.SysMemSlicePitch = 48;
+    D3DDDIARG_CREATERESOURCE tall = dst;
+    tall.hResource = &tall_data;
+    tall.pSurfList = &tall_data;
+    CHECK(funcs->pfnCreateResource(device, &tall) == S_OK);
+    for (UINT byte = 0; byte < sizeof(dest); ++byte)
+        dest[byte] = (BYTE)byte;
+    memcpy(expected, dest, sizeof(dest));
+    memcpy(expected + 16, dest, 8);
+    memcpy(expected + 32, dest + 16, 8);
+    tex.hSrcResource = tex.hDstResource = tall.hResource;
+    tex.SrcRect = (RECT){0, 0, 2, 2};
+    tex.DstPoint = (POINT){0, 1};
+    CHECK(funcs->pfnTexBlt1(device, &tex) == S_OK);
+    CHECK(!memcmp(dest, expected, sizeof(dest)));
+    CHECK(funcs->pfnDestroyResource(device, tall.hResource) == S_OK);
+#endif
+    CHECK(funcs->pfnDestroyResource(device, src.hResource) == S_OK);
+    CHECK(funcs->pfnDestroyResource(device, src.hResource) == E_INVALIDARG);
+    CHECK(funcs->pfnDestroyResource(device, dst.hResource) == S_OK);
+#if D3D_UMD_INTERFACE_VERSION >= D3D_UMD_INTERFACE_VERSION_WIN8
+    D3DDDIARG_CREATERESOURCE2 src2 = {
+        .hResource = &src_data, .Pool = D3DDDIPOOL_SYSTEMMEM, .Format = D3DDDIFMT_A8R8G8B8,
+        .pSurfList = &src_data, .SurfCount = 1, .Flags.CaptureBuffer = 1,
+    };
+    CHECK(funcs->pfnCreateResource2(device, &src2) == E_INVALIDARG && src2.hResource == &src_data);
+    src2.Flags.CaptureBuffer = 0;
+    src2.Flags.Volume = 1;
+    D3DDDIARG_CREATERESOURCE2 dst2 = src2;
+    dst2.pSurfList = &dst_data;
+    dst2.hResource = &dst_data;
+    CHECK(funcs->pfnCreateResource2(device, &src2) == S_OK);
+    CHECK(funcs->pfnCreateResource2(device, &dst2) == S_OK);
+    D3DDDIARG_VOLUMEBLT1 vol = {
+        .hSrcResource = src2.hResource, .hDstResource = dst2.hResource,
+        .DstZ = 1, .SrcBox = {.Right = 2, .Bottom = 2, .Back = 1},
+    };
+    for (UINT i = 0; i < sizeof(flags) / sizeof(flags[0]); ++i) {
+        vol.CopyFlags = flags[i];
+        memset(dest, 0xa5, sizeof(dest));
+        CHECK(funcs->pfnVolBlt1(device, &vol) == S_OK);
+        CHECK(dest[31] == 0xa5 && dest[32] == 0x42 && dest[48] == 0x42 && dest[56] == 0xa5);
+    }
+    vol.CopyFlags = 0x80;
+    CHECK(funcs->pfnVolBlt1(device, &vol) == D3DERR_NOTAVAILABLE);
+    vol.CopyFlags = 0;
+    CHECK(funcs->pfnDestroyResource(device, src2.hResource) == S_OK);
+    CHECK(funcs->pfnDestroyResource(device, dst2.hResource) == S_OK);
+
+    src2.hResource = &src_data;
+    src2.Flags.Value = 0;
+    src2.Flags.VertexBuffer = 1;
+    src2.Format = D3DDDIFMT_VERTEXDATA;
+    dst2 = src2;
+    dst2.pSurfList = &dst_data;
+    dst2.hResource = &dst_data;
+    src_data.Width = sizeof(source);
+    dst_data.Width = sizeof(dest);
+    CHECK(funcs->pfnCreateResource2(device, &src2) == S_OK);
+    CHECK(funcs->pfnCreateResource2(device, &dst2) == S_OK);
+    D3DDDIARG_BUFFERBLT1 buf = {
+        .hSrcResource = src2.hResource, .hDstResource = dst2.hResource,
+        .Offset = 7, .SrcRange = {.Offset = 3, .Size = 9},
+    };
+    for (UINT i = 0; i < sizeof(flags) / sizeof(flags[0]); ++i) {
+        buf.CopyFlags = flags[i];
+        memset(dest, 0xa5, sizeof(dest));
+        CHECK(funcs->pfnBufBlt1(device, &buf) == S_OK);
+        CHECK(dest[6] == 0xa5 && dest[7] == 0x42 && dest[15] == 0x42 && dest[16] == 0xa5);
+    }
+    buf.CopyFlags = 0x80;
+    CHECK(funcs->pfnBufBlt1(device, &buf) == D3DERR_NOTAVAILABLE);
+    buf.CopyFlags = 0;
+    CHECK(funcs->pfnDestroyResource(device, src2.hResource) == S_OK);
+    CHECK(funcs->pfnDestroyResource(device, dst2.hResource) == S_OK);
+#endif
+    CHECK(funcs->pfnFlush(device) == S_OK);
+    return 0;
+}
+
+int main(void)
+{
+    HMODULE dll = LoadLibraryW(L"osvgpu-wddm-umd.dll");
+    CHECK(dll != NULL);
+    FARPROC proc = GetProcAddress(dll, "OpenAdapter");
+    PFND3DDDI_OPENADAPTER open;
+    CHECK(proc != NULL);
+    _Static_assert(sizeof(open) == sizeof(proc), "export pointer ABI");
+    memcpy(&open, &proc, sizeof(open));
+
+    D3DDDI_ADAPTERCALLBACKS adapter_callbacks = {.pfnQueryAdapterInfoCb = query_info};
+    D3DDDI_ADAPTERFUNCS adapter_funcs = {0};
+    D3DDDIARG_OPENADAPTER adapter = {
+        .hAdapter = &runtime_device, .Interface = 9,
+        .pAdapterCallbacks = &adapter_callbacks, .pAdapterFuncs = &adapter_funcs,
+    };
+    CHECK(open(&adapter) == S_OK);
+    CHECK(adapter.DriverVersion == D3D_UMD_INTERFACE_VERSION);
+
+    D3DDDI_DEVICECALLBACKS callbacks = {.pfnCreateContextCb = create_context};
+    D3DDDI_DEVICEFUNCS funcs;
+    unsigned char original_funcs[sizeof(funcs)];
+    D3DDDIARG_CREATEDEVICE args = {
+        .hDevice = &runtime_device, .Interface = 9,
+        .pCallbacks = &callbacks, .pDeviceFuncs = &funcs,
+    };
+    D3DDDIARG_CREATEDEVICE original;
+    memcpy(&original, &args, sizeof(args));
+    memset(&funcs, 0xa5, sizeof(funcs));
+    memcpy(original_funcs, &funcs, sizeof(funcs));
+
+    CHECK(adapter_funcs.pfnCreateDevice(adapter.hAdapter, &args) == E_INVALIDARG);
+    CHECK(creates == 0 && destroys == 0);
+    callbacks.pfnDestroyContextCb = destroy_context;
+    args.Interface = 8;
+    CHECK(adapter_funcs.pfnCreateDevice(adapter.hAdapter, &args) == D3DERR_NOTAVAILABLE);
+    CHECK(creates == 0 && destroys == 0);
+    args.Interface = 9;
+    create_status = E_ACCESSDENIED;
+    CHECK(adapter_funcs.pfnCreateDevice(adapter.hAdapter, &args) == E_ACCESSDENIED);
+    CHECK(creates == 1 && destroys == 0);
+    create_status = S_OK;
+    omit_context = TRUE;
+    CHECK(adapter_funcs.pfnCreateDevice(adapter.hAdapter, &args) == E_FAIL);
+    CHECK(creates == 2 && destroys == 0);
+    CHECK(!memcmp(&args, &original, sizeof(args)));
+    CHECK(!memcmp(&funcs, original_funcs, sizeof(funcs)));
+
+    omit_context = FALSE;
+    CHECK(adapter_funcs.pfnCreateDevice(adapter.hAdapter, &args) == S_OK);
+    CHECK(creates == 3 && args.hDevice && args.hDevice != &runtime_device);
+    original.hDevice = args.hDevice;
+    CHECK(!memcmp(&args, &original, sizeof(args)));
+    CHECK(funcs.pfnDestroyDevice && funcs.pfnCreateResource && funcs.pfnDestroyResource &&
+          funcs.pfnLock && funcs.pfnUnlock && funcs.pfnBlt && funcs.pfnFlush);
+#if D3D_UMD_INTERFACE_VERSION >= D3D_UMD_INTERFACE_VERSION_WIN8
+    CHECK(funcs.pfnCreateResource2 && funcs.pfnTexBlt1 && funcs.pfnVolBlt1 && funcs.pfnBufBlt1);
+#endif
+#if D3D_UMD_INTERFACE_VERSION >= D3D_UMD_INTERFACE_VERSION_WDDM1_3
+    CHECK(!funcs.pfnFlush1 && !funcs.pfnCheckCounter && !funcs.pfnCheckCounterInfo &&
+          !funcs.pfnPresent1 && !funcs.pfnUpdateSubresourceUP &&
+          !funcs.pfnSetMarker && !funcs.pfnSetMarkerMode);
+#endif
+#if D3D_UMD_INTERFACE_VERSION >= D3D_UMD_INTERFACE_VERSION_WDDM2_0
+    D3DDDIARG_TRIMRESIDENCYSET trim = {.NumBytesToTrim = 4096};
+    CHECK(funcs.pfnTrimResidencySet && funcs.pfnTrimResidencySet(args.hDevice, &trim) == S_OK);
+#endif
+    CHECK(check_resources(args.hDevice, &funcs) == 0);
+    callbacks.pfnDestroyContextCb = NULL;
+    CHECK(funcs.pfnDestroyDevice(args.hDevice) == S_OK && destroys == 1);
+
+    callbacks.pfnDestroyContextCb = destroy_context;
+    args.hDevice = &runtime_device;
+    CHECK(adapter_funcs.pfnCreateDevice(adapter.hAdapter, &args) == S_OK && creates == 4);
+    UINT pixel = 0x12345678;
+    D3DDDI_SURFACEINFO surface = {.Width = 1, .Height = 1, .pSysMem = &pixel, .SysMemPitch = 4};
+    D3DDDIARG_CREATERESOURCE live = {
+        .hResource = &surface, .Pool = D3DDDIPOOL_SYSTEMMEM,
+        .Format = D3DDDIFMT_X8R8G8B8, .pSurfList = &surface, .SurfCount = 1,
+    };
+    CHECK(funcs.pfnCreateResource(args.hDevice, &live) == S_OK);
+    destroy_status = E_ACCESSDENIED;
+    CHECK(funcs.pfnDestroyDevice(args.hDevice) == E_ACCESSDENIED && destroys == 2);
+    CHECK(funcs.pfnDestroyDevice(NULL) == E_INVALIDARG && destroys == 2);
+    CHECK(pixel == 0x12345678);
+    CHECK(!unexpected_callback);
+    CHECK(adapter_funcs.pfnCloseAdapter(adapter.hAdapter) == S_OK);
+    CHECK(FreeLibrary(dll));
+    puts("D3D9 exported device lifecycle, callback failures, and CPU resource transfers passed");
+    return 0;
+}

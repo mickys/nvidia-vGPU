@@ -109,7 +109,7 @@ int main(void)
     D3DDDI_ADAPTERCALLBACKS callbacks = {0};
     D3DDDI_ADAPTERFUNCS funcs = {0};
     D3DDDIARG_OPENADAPTER args = {
-        .hAdapter = runtime_handle,
+        .hAdapter = runtime_handle, .Interface = 9,
         .pAdapterCallbacks = &callbacks,
         .pAdapterFuncs = &funcs,
     };
@@ -135,11 +135,6 @@ int main(void)
     CHECK(funcs.pfnGetCaps && funcs.pfnCreateDevice && funcs.pfnCloseAdapter);
 
     CHECK(check_caps(args.hAdapter, funcs.pfnGetCaps) == 0);
-    D3DDDI_DEVICEFUNCS device_funcs = {0};
-    D3DDDI_DEVICEFUNCS empty_funcs = {0};
-    D3DDDIARG_CREATEDEVICE device = {.hDevice = runtime_handle, .pDeviceFuncs = &device_funcs};
-    CHECK(funcs.pfnCreateDevice(args.hAdapter, &device) == D3DERR_NOTAVAILABLE);
-    CHECK(device.hDevice == runtime_handle && !memcmp(&device_funcs, &empty_funcs, sizeof(device_funcs)));
     CHECK(funcs.pfnCloseAdapter(args.hAdapter) == S_OK);
     info.features = UINT32_MAX;
     args.hAdapter = runtime_handle;
@@ -147,6 +142,6 @@ int main(void)
     CHECK(check_caps(args.hAdapter, funcs.pfnGetCaps) == 0);
     CHECK(funcs.pfnCloseAdapter(args.hAdapter) == S_OK);
     CHECK(FreeLibrary(dll));
-    puts("D3D9 OpenAdapter, format and caps negotiation, and CreateDevice rejection passed");
+    puts("D3D9 OpenAdapter, format and caps negotiation passed");
     return 0;
 }
