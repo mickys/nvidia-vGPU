@@ -5,10 +5,15 @@
 #include <stdint.h>
 #include <string.h>
 #include "osvgpu_umd_d3d9_context.h"
+#include "osvgpu/umd_protocol.h"
+#include "osvgpu/wire.h"
 
 typedef struct osvgpu_d3d9_resource {
     struct osvgpu_d3d9_resource *next;
     BYTE *pixels;
+    HANDLE runtime_resource;
+    D3DKMT_HANDLE allocation;
+    void *backing;
     UINT width, height, depth;
     UINT pitch, slice_pitch, bytes_per_element;
     D3DDDIFORMAT format;
@@ -18,6 +23,8 @@ typedef struct osvgpu_d3d9_resource {
 typedef struct osvgpu_d3d9_device {
     HANDLE runtime_device;
     HANDLE context;
+    PFND3DDDI_ALLOCATECB allocate;
+    PFND3DDDI_DEALLOCATECB deallocate;
     PFND3DDDI_DESTROYCONTEXTCB destroy_context;
     osvgpu_d3d9_resource *resources;
 } osvgpu_d3d9_device;
@@ -39,12 +46,29 @@ static osvgpu_d3d9_resource *find_resource(HANDLE device, HANDLE handle)
     return slot ? *slot : NULL;
 }
 
-static HRESULT APIENTRY destroy_resource(HANDLE device, HANDLE handle)
+static HRESULT release_backing(osvgpu_d3d9_device *device, osvgpu_d3d9_resource *resource)
 {
-    osvgpu_d3d9_resource **slot = resource_slot(device, handle);
+    if (resource->backing == NULL)
+        return S_OK;
+    const D3DDDICB_DEALLOCATE deallocate = {.hResource = resource->runtime_resource};
+    HRESULT status = device->deallocate(device->runtime_device, &deallocate);
+    if (SUCCEEDED(status)) {
+        VirtualFree(resource->backing, 0, MEM_RELEASE);
+        resource->backing = NULL;
+    }
+    return status;
+}
+
+static HRESULT APIENTRY destroy_resource(HANDLE handle, HANDLE resource_handle)
+{
+    osvgpu_d3d9_device *device = handle;
+    osvgpu_d3d9_resource **slot = resource_slot(device, resource_handle);
     if (slot == NULL)
         return E_INVALIDARG;
     osvgpu_d3d9_resource *resource = *slot;
+    HRESULT status = release_backing(device, resource);
+    if (FAILED(status))
+        return status;
     *slot = resource->next;
     HeapFree(GetProcessHeap(), 0, resource);
     return S_OK;
@@ -56,15 +80,99 @@ static HRESULT APIENTRY destroy_device(HANDLE handle)
     if (device == NULL)
         return E_INVALIDARG;
 
-    while (device->resources)
-        destroy_resource(device, device->resources);
+    HRESULT status = S_OK;
+    while (device->resources) {
+        osvgpu_d3d9_resource *resource = device->resources;
+        HRESULT result = release_backing(device, resource);
+        if (SUCCEEDED(status) && FAILED(result))
+            status = result;
+        /* On terminal teardown, backing still owned by the kernel must stay pinned. */
+        device->resources = resource->next;
+        HeapFree(GetProcessHeap(), 0, resource);
+    }
 
     D3DDDICB_DESTROYCONTEXT destroy = {.hContext = device->context};
-    HRESULT status = device->destroy_context(device->runtime_device, &destroy);
-    /* DestroyDevice is terminal. Context reclamation after a callback
-     * failure belongs to teardown of the runtime's kernel device. */
+    HRESULT result = device->destroy_context(device->runtime_device, &destroy);
     HeapFree(GetProcessHeap(), 0, device);
-    return status;
+    return FAILED(status) ? status : result;
+}
+
+static HRESULT create_render_target(osvgpu_d3d9_device *device, D3DDDIARG_CREATERESOURCE *args)
+{
+    const D3DDDI_RESOURCEFLAGS supported = {.RenderTarget = 1, .NotLockable = 1};
+    const D3DDDI_SURFACEINFO *surface = args->pSurfList;
+    if (args->Pool != D3DDDIPOOL_VIDEOMEMORY || args->Format != D3DDDIFMT_X8R8G8B8 ||
+        args->Flags.Value != supported.Value || !device->allocate || !device->deallocate)
+        return D3DERR_NOTAVAILABLE;
+    if (surface->pSysMem || surface->Depth > 1 || !surface->Width || !surface->Height ||
+        surface->Width > OSVGPU_UMD_MAX_TEXTURE_DIMENSION ||
+        surface->Height > OSVGPU_UMD_MAX_TEXTURE_DIMENSION)
+        return E_INVALIDARG;
+
+    const UINT pitch = (surface->Width * 4u + OSVGPU_UMD_ROW_ALIGNMENT - 1u) &
+        ~(OSVGPU_UMD_ROW_ALIGNMENT - 1u);
+    const UINT bytes = (pitch * surface->Height + OSVGPU_PAGE_BYTES - 1u) &
+        ~(OSVGPU_PAGE_BYTES - 1u);
+    if (bytes > OSVGPU_RESOURCE_MAX_BYTES)
+        return E_OUTOFMEMORY;
+
+    osvgpu_d3d9_resource *resource = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*resource));
+    if (!resource)
+        return E_OUTOFMEMORY;
+    resource->backing = VirtualAlloc(NULL, bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    if (!resource->backing) {
+        HeapFree(GetProcessHeap(), 0, resource);
+        return E_OUTOFMEMORY;
+    }
+    resource->runtime_resource = args->hResource;
+    osvgpu_umd_resource_desc desc = {
+        .magic = OSVGPU_UMD_RESOURCE_MAGIC, .version = OSVGPU_UMD_RESOURCE_VERSION,
+        .size = sizeof(desc), .width = surface->Width, .height = surface->Height,
+        .pitch = pitch, .format = OSVGPU_DXGI_FORMAT_BGRX8_UNORM, .allocation_bytes = bytes,
+        .user_address = (UINT64)(ULONG_PTR)resource->backing,
+    };
+#if D3D_UMD_INTERFACE_VERSION >= D3D_UMD_INTERFACE_VERSION_WIN7
+    D3DDDI_ALLOCATIONINFO2 info = {0};
+    D3DDDICB_ALLOCATE allocate = {
+        .hResource = resource->runtime_resource, .NumAllocations = 1, .pAllocationInfo2 = &info,
+    };
+#else
+    D3DDDI_ALLOCATIONINFO info = {0};
+    D3DDDICB_ALLOCATE allocate = {
+        .hResource = resource->runtime_resource, .NumAllocations = 1, .pAllocationInfo = &info,
+    };
+#endif
+    info.pSystemMem = resource->backing;
+    info.pPrivateDriverData = &desc;
+    info.PrivateDriverDataSize = sizeof(desc);
+    HRESULT status = device->allocate(device->runtime_device, &allocate);
+    if (FAILED(status)) {
+        VirtualFree(resource->backing, 0, MEM_RELEASE);
+        HeapFree(GetProcessHeap(), 0, resource);
+        return status;
+    }
+    if (!info.hAllocation) {
+        /*
+         * Roll back while the runtime resource token is valid. If rollback
+         * fails, keep the pages committed for the kernel's remaining access.
+         */
+        release_backing(device, resource);
+        HeapFree(GetProcessHeap(), 0, resource);
+        return E_FAIL;
+    }
+
+    resource->allocation = info.hAllocation;
+    resource->width = desc.width;
+    resource->height = desc.height;
+    resource->depth = 1;
+    resource->pitch = desc.pitch;
+    resource->slice_pitch = pitch * surface->Height;
+    resource->bytes_per_element = 4;
+    resource->format = args->Format;
+    resource->next = device->resources;
+    device->resources = resource;
+    args->hResource = resource;
+    return S_OK;
 }
 
 static HRESULT APIENTRY create_resource(HANDLE handle, D3DDDIARG_CREATERESOURCE *args)
@@ -77,10 +185,15 @@ static HRESULT APIENTRY create_resource(HANDLE handle, D3DDDIARG_CREATERESOURCE 
     if (device == NULL || args == NULL || args->hResource == NULL ||
         args->pSurfList == NULL || args->Flags.CaptureBuffer)
         return E_INVALIDARG;
-    if (args->Pool != D3DDDIPOOL_SYSTEMMEM || args->SurfCount != 1 ||
+    if (args->SurfCount != 1 ||
         args->MipLevels > 1 || args->MultisampleType != D3DDDIMULTISAMPLE_NONE ||
-        args->MultisampleQuality || (args->Flags.Value & ~supported.Value) ||
+        args->MultisampleQuality ||
         (args->Rotation && args->Rotation != D3DDDI_ROTATION_IDENTITY))
+        return D3DERR_NOTAVAILABLE;
+
+    if (args->Flags.RenderTarget)
+        return create_render_target(device, args);
+    if (args->Pool != D3DDDIPOOL_SYSTEMMEM || (args->Flags.Value & ~supported.Value))
         return D3DERR_NOTAVAILABLE;
 
     const BOOL buffer = args->Flags.VertexBuffer || args->Flags.IndexBuffer;
@@ -187,6 +300,8 @@ static HRESULT APIENTRY lock_resource(HANDLE device, D3DDDIARG_LOCK *args)
         args->Flags.RangeValid + args->Flags.AreaValid + args->Flags.BoxValid > 1)
         return E_INVALIDARG;
 
+    if (!resource->pixels)
+        return D3DERR_NOTAVAILABLE;
     BYTE *data = resource->pixels;
     if (args->Flags.RangeValid) {
         if (!resource->buffer || !region_fits(args->Range.Offset, args->Range.Size, resource->width))
@@ -231,6 +346,8 @@ static HRESULT copy_box(HANDLE device, HANDLE dst_handle, HANDLE src_handle,
         !region_fits(y, height, dst->height) || !region_fits(z, depth, dst->depth))
         return E_INVALIDARG;
 
+    if (!dst->pixels || !src->pixels)
+        return D3DERR_NOTAVAILABLE;
     const BYTE *first_src = pixel_at(src, box->Left, box->Top, box->Front);
     BYTE *first_dst = pixel_at(dst, x, y, z);
     const UINT row_bytes = width * src->bytes_per_element;
@@ -330,7 +447,7 @@ static HRESULT APIENTRY flush(HANDLE device)
 #if D3D_UMD_INTERFACE_VERSION >= D3D_UMD_INTERFACE_VERSION_WDDM2_0
 static HRESULT APIENTRY trim_residency_set(HANDLE device, D3DDDIARG_TRIMRESIDENCYSET *args)
 {
-    /* Borrowed system-memory backing never enters the GPU residency set. */
+    /* No resources have been made resident for GPU commands yet. */
     return device && args ? S_OK : E_INVALIDARG;
 }
 #endif
@@ -363,6 +480,8 @@ HRESULT osvgpu_d3d9_create_device_state(D3DDDIARG_CREATEDEVICE *args)
         return E_OUTOFMEMORY;
 
     device->runtime_device = args->hDevice;
+    device->allocate = args->pCallbacks->pfnAllocateCb;
+    device->deallocate = args->pCallbacks->pfnDeallocateCb;
     device->destroy_context = args->pCallbacks->pfnDestroyContextCb;
 
     HRESULT status = args->pCallbacks->pfnCreateContextCb(device->runtime_device, &create);

@@ -20,6 +20,125 @@ static HRESULT create_status, destroy_status;
 static BOOL omit_context;
 static BOOL unexpected_callback;
 
+static int runtime_target;
+static unsigned allocations, deallocations;
+static HRESULT allocate_status, deallocate_status;
+static BOOL omit_allocation;
+static const void *target_backing;
+static const void *failed_target_backing;
+
+static BOOL address_committed(const void *address)
+{
+    MEMORY_BASIC_INFORMATION info;
+    return VirtualQuery(address, &info, sizeof(info)) && info.State == MEM_COMMIT;
+}
+
+static BOOL backing_committed(void)
+{
+    return address_committed(target_backing);
+}
+
+static HRESULT APIENTRY allocate_target(HANDLE device, D3DDDICB_ALLOCATE *args)
+{
+    ++allocations;
+#if D3D_UMD_INTERFACE_VERSION >= D3D_UMD_INTERFACE_VERSION_WIN7
+    D3DDDI_ALLOCATIONINFO2 *info = args->pAllocationInfo2;
+#else
+    D3DDDI_ALLOCATIONINFO *info = args->pAllocationInfo;
+#endif
+    if (device != &runtime_device || args->hResource != &runtime_target ||
+        args->NumAllocations != 1 || !info || !info->pSystemMem ||
+        !info->pPrivateDriverData || info->PrivateDriverDataSize != sizeof(osvgpu_umd_resource_desc))
+        return E_UNEXPECTED;
+    const osvgpu_umd_resource_desc *desc = info->pPrivateDriverData;
+    target_backing = info->pSystemMem;
+    if (desc->magic != OSVGPU_UMD_RESOURCE_MAGIC || desc->version != OSVGPU_UMD_RESOURCE_VERSION ||
+        desc->size != sizeof(*desc) || desc->flags || desc->width != 65 || desc->height != 9 ||
+        desc->pitch != 512 || desc->allocation_bytes != 8192 ||
+        desc->format != OSVGPU_DXGI_FORMAT_BGRX8_UNORM ||
+        desc->user_address != (UINT64)(ULONG_PTR)target_backing || !backing_committed())
+        return E_UNEXPECTED;
+    if (FAILED(allocate_status))
+        return allocate_status;
+    args->hKMResource = 1;
+    if (!omit_allocation)
+        info->hAllocation = 2;
+    return S_OK;
+}
+
+static HRESULT APIENTRY deallocate_target(HANDLE device, const D3DDDICB_DEALLOCATE *args)
+{
+    ++deallocations;
+    if (device != &runtime_device || args->hResource != &runtime_target || args->NumAllocations ||
+        args->HandleList || !backing_committed())
+        return E_UNEXPECTED;
+    return deallocate_status;
+}
+
+static int check_render_target(HANDLE device, const D3DDDI_DEVICEFUNCS *funcs)
+{
+    const D3DDDI_SURFACEINFO surface = {.Width = 65, .Height = 9};
+    D3DDDIARG_CREATERESOURCE target = {
+        .hResource = &runtime_target, .Pool = D3DDDIPOOL_VIDEOMEMORY,
+        .Format = D3DDDIFMT_X8R8G8B8, .pSurfList = &surface, .SurfCount = 1,
+        .Flags.RenderTarget = 1,
+        .Flags.NotLockable = 1,
+    };
+    target.Flags.NotLockable = 0;
+    CHECK(funcs->pfnCreateResource(device, &target) == D3DERR_NOTAVAILABLE);
+    CHECK(target.hResource == &runtime_target && allocations == 0);
+    target.Flags.NotLockable = 1;
+    allocate_status = E_OUTOFMEMORY;
+    CHECK(funcs->pfnCreateResource(device, &target) == E_OUTOFMEMORY);
+    CHECK(target.hResource == &runtime_target && allocations == 1 && deallocations == 0);
+    CHECK(target_backing && !backing_committed());
+    allocate_status = S_OK;
+    omit_allocation = TRUE;
+    CHECK(funcs->pfnCreateResource(device, &target) == E_FAIL);
+    CHECK(target.hResource == &runtime_target && allocations == 2 && deallocations == 1);
+    CHECK(!backing_committed());
+
+    deallocate_status = E_ACCESSDENIED;
+    CHECK(funcs->pfnCreateResource(device, &target) == E_FAIL);
+    CHECK(target.hResource == &runtime_target && allocations == 3 && deallocations == 2);
+    CHECK(backing_committed());
+    failed_target_backing = target_backing;
+    deallocate_status = S_OK;
+
+    omit_allocation = FALSE;
+    CHECK(funcs->pfnCreateResource(device, &target) == S_OK);
+    CHECK(target.hResource != &runtime_target && allocations == 4 && backing_committed());
+    D3DDDIARG_LOCK lock = {.hResource = target.hResource};
+    CHECK(funcs->pfnLock(device, &lock) == D3DERR_NOTAVAILABLE && !lock.pSurfData);
+    D3DDDIARG_BLT blt = {
+        .hSrcResource = target.hResource, .hDstResource = target.hResource,
+        .SrcRect = {0, 0, 1, 1}, .DstRect = {0, 0, 1, 1},
+    };
+    CHECK(funcs->pfnBlt(device, &blt) == D3DERR_NOTAVAILABLE);
+    deallocate_status = E_ACCESSDENIED;
+    CHECK(funcs->pfnDestroyResource(device, target.hResource) == E_ACCESSDENIED);
+    CHECK(deallocations == 3 && backing_committed());
+    deallocate_status = S_OK;
+    CHECK(funcs->pfnDestroyResource(device, target.hResource) == S_OK);
+    CHECK(funcs->pfnDestroyResource(device, target.hResource) == E_INVALIDARG);
+    CHECK(deallocations == 4 && !backing_committed());
+
+#if D3D_UMD_INTERFACE_VERSION >= D3D_UMD_INTERFACE_VERSION_WIN8
+    D3DDDIARG_CREATERESOURCE2 live = {
+        .hResource = &runtime_target, .Pool = D3DDDIPOOL_VIDEOMEMORY,
+        .Format = D3DDDIFMT_X8R8G8B8, .pSurfList = &surface, .SurfCount = 1,
+        .Flags.RenderTarget = 1,
+        .Flags.NotLockable = 1,
+    };
+    CHECK(funcs->pfnCreateResource2(device, &live) == S_OK && live.hResource != &runtime_target);
+#else
+    target.hResource = &runtime_target;
+    CHECK(funcs->pfnCreateResource(device, &target) == S_OK);
+#endif
+    CHECK(allocations == 5 && backing_committed());
+    return 0;
+}
+
 static HRESULT APIENTRY create_context(HANDLE device, D3DDDICB_CREATECONTEXT *args)
 {
     ++creates;
@@ -39,6 +158,8 @@ static HRESULT APIENTRY destroy_context(
     HANDLE device, const D3DDDICB_DESTROYCONTEXT *args)
 {
     ++destroys;
+    if (target_backing && backing_committed())
+        unexpected_callback = TRUE;
     if (device != &runtime_device || args->hContext != &runtime_context) {
         unexpected_callback = TRUE;
         return E_UNEXPECTED;
@@ -295,6 +416,8 @@ int main(void)
     CHECK(funcs.pfnDestroyDevice(args.hDevice) == S_OK && destroys == 1);
 
     callbacks.pfnDestroyContextCb = destroy_context;
+    callbacks.pfnAllocateCb = allocate_target;
+    callbacks.pfnDeallocateCb = deallocate_target;
     args.hDevice = &runtime_device;
     CHECK(adapter_funcs.pfnCreateDevice(adapter.hAdapter, &args) == S_OK && creates == 4);
     UINT pixel = 0x12345678;
@@ -304,13 +427,17 @@ int main(void)
         .Format = D3DDDIFMT_X8R8G8B8, .pSurfList = &surface, .SurfCount = 1,
     };
     CHECK(funcs.pfnCreateResource(args.hDevice, &live) == S_OK);
+    CHECK(check_render_target(args.hDevice, &funcs) == 0);
     destroy_status = E_ACCESSDENIED;
     CHECK(funcs.pfnDestroyDevice(args.hDevice) == E_ACCESSDENIED && destroys == 2);
     CHECK(funcs.pfnDestroyDevice(NULL) == E_INVALIDARG && destroys == 2);
+    CHECK(deallocations == 5 && !backing_committed());
+    CHECK(address_committed(failed_target_backing));
+    CHECK(VirtualFree((void *)failed_target_backing, 0, MEM_RELEASE));
     CHECK(pixel == 0x12345678);
     CHECK(!unexpected_callback);
     CHECK(adapter_funcs.pfnCloseAdapter(adapter.hAdapter) == S_OK);
     CHECK(FreeLibrary(dll));
-    puts("D3D9 exported device lifecycle, callback failures, and CPU resource transfers passed");
+    puts("D3D9 exported device lifecycle, callback failures, CPU resource transfers, and render-target allocation lifetime passed");
     return 0;
 }
