@@ -1844,7 +1844,17 @@ int osvgpu_encode_c997_linear_color_clear(
     size_t capacity, size_t *written)
 {
     if (written) *written = 0;
-    if (!gpu_va || osvgpu_color_texel_bytes(format) != 4 || osvgpu_bgrx8_format(format))
+    if (!gpu_va || osvgpu_color_texel_bytes(format) != 4)
+        return OSVGPU_ERR_RANGE;
+    if (format == OSVGPU_DXGI_FORMAT_BGRX8_UNORM) {
+        if (!rgba)
+            return OSVGPU_ERR_ARGUMENT;
+        /* Use the BGRA byte layout and write the unused X byte as opaque. */
+        const uint32_t opaque[4] = {rgba[0], rgba[1], rgba[2], 0x3f800000u};
+        return osvgpu_encode_nv9097_clear_b8g8r8a8(gpu_va, pitch, width, height,
+            opaque, push, capacity, written);
+    }
+    if (osvgpu_bgrx8_format(format))
         return OSVGPU_ERR_RANGE;
     return osvgpu_encode_nv9097_clear_format(gpu_va, pitch, width, height,
         osvgpu_color_target_format(format), 4, 0, 0, height, rgba, push, capacity, written);

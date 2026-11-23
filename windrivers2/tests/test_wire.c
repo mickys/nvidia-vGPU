@@ -8202,6 +8202,24 @@ static void test_rgb10a2_clear_encoder(void)
         0x1000, 128, 32, 16, 23u, rgba, push, capacity, &written), OSVGPU_ERR_RANGE);
 }
 
+static void test_bgrx8_clear_encoder(void)
+{
+    uint32_t push[OSVGPU_NV9097_CLEAR_DWORDS];
+    const uint32_t rgba[4] = {0x3e800000u, 0x3e000000u, 0x3f400000u, 0};
+    const size_t capacity = OSVGPU_NV9097_CLEAR_DWORDS;
+    size_t written;
+
+    expect_int("BGRX8 linear clear", osvgpu_encode_c997_linear_color_clear(
+        0x1000, 512, 65, 9, OSVGPU_DXGI_FORMAT_BGRX8_UNORM, rgba, push, capacity, &written),
+        OSVGPU_OK);
+    expect_u32("BGRX8 linear dwords", written, capacity);
+    expect_u32("BGRX8 BGRA format", push[61], 0xcfu);
+    expect_u32("BGRX8 pitch layout", push[62], 0x1000u);
+    for (unsigned i = 0; i < 3; ++i)
+        expect_u32("BGRX8 float clear component", push[94 + i], rgba[i]);
+    expect_u32("BGRX8 opaque X byte", push[97], 0x3f800000u);
+}
+
 static void test_rgba8_4x_clear_encoder(void)
 {
     uint32_t push[OSVGPU_NV9097_CLEAR_DWORDS];
@@ -8937,6 +8955,7 @@ int main(void)
     test_gpfifo_ring_reserve();
     test_nv9097_clear_encoder();
     test_rgb10a2_clear_encoder();
+    test_bgrx8_clear_encoder();
     test_rgba8_4x_clear_encoder();
     test_nv9097_report_semaphore();
     test_nv9097_class_probe();

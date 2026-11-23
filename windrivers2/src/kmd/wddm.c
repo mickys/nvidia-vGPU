@@ -7575,13 +7575,14 @@ static NTSTATUS APIENTRY osvgpu_wddm_render_clear_only(
         return STATUS_INVALID_PARAMETER;
     }
     BOOLEAN depth = command.operation == OSVGPU_WDDM_COMMAND_CLEAR_DEPTH;
+    BOOLEAN bgrx = command.format == OSVGPU_DXGI_FORMAT_BGRX8_UNORM;
     ULONG texel_bytes = depth ? osvgpu_depth_sample_bytes(command.format) :
         osvgpu_color_texel_bytes(command.format);
     if (command.magic != OSVGPU_WDDM_COMMAND_MAGIC ||
         command.version != OSVGPU_WDDM_COMMAND_VERSION ||
         command.size != sizeof(command) ||
-        (!depth && (command.operation != OSVGPU_WDDM_COMMAND_CLEAR_TARGET ||
-                    osvgpu_bgrx8_format(command.format))) ||
+        (!depth && command.operation != OSVGPU_WDDM_COMMAND_CLEAR_TARGET) ||
+        (osvgpu_bgrx8_format(command.format) && (!bgrx || command.reserved)) ||
         command.allocation_index != 0 || (depth && command.reserved) ||
         command.width == 0 || command.height == 0 ||
         command.width > 0xffffu || command.height > 0xffffu ||
@@ -7602,6 +7603,7 @@ static NTSTATUS APIENTRY osvgpu_wddm_render_clear_only(
         allocation->desc.height != command.height ||
         allocation->desc.pitch != command.pitch ||
         allocation->desc.format != command.format ||
+        (bgrx && (allocation->is_standard || allocation->desc.flags)) ||
         (depth && allocation->desc.flags != OSVGPU_UMD_RESOURCE_DEPTH &&
          allocation->desc.flags != OSVGPU_UMD_RESOURCE_D24S8_4X) ||
         allocation->desc.allocation_bytes <

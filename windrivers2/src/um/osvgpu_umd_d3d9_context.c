@@ -23,10 +23,16 @@ typedef struct osvgpu_d3d9_resource {
 typedef struct osvgpu_d3d9_device {
     HANDLE runtime_device;
     HANDLE context;
+    void *command_buffer;
+    UINT command_buffer_size;
+    D3DDDI_ALLOCATIONLIST *allocation_list;
+    UINT allocation_list_size;
+    PFND3DDDI_RENDERCB render;
     PFND3DDDI_ALLOCATECB allocate;
     PFND3DDDI_DEALLOCATECB deallocate;
     PFND3DDDI_DESTROYCONTEXTCB destroy_context;
     osvgpu_d3d9_resource *resources;
+    osvgpu_d3d9_resource *render_target;
 } osvgpu_d3d9_device;
 
 static osvgpu_d3d9_resource **resource_slot(osvgpu_d3d9_device *device, HANDLE handle)
@@ -69,6 +75,8 @@ static HRESULT APIENTRY destroy_resource(HANDLE handle, HANDLE resource_handle)
     HRESULT status = release_backing(device, resource);
     if (FAILED(status))
         return status;
+    if (device->render_target == resource)
+        device->render_target = NULL;
     *slot = resource->next;
     HeapFree(GetProcessHeap(), 0, resource);
     return S_OK;
@@ -438,16 +446,83 @@ static HRESULT APIENTRY buf_blt1(HANDLE device, const D3DDDIARG_BUFFERBLT1 *args
 }
 #endif
 
+static HRESULT APIENTRY set_render_target(HANDLE handle, const D3DDDIARG_SETRENDERTARGET *args)
+{
+    osvgpu_d3d9_device *device = handle;
+    if (!device || !args || args->RenderTargetIndex || args->SubResourceIndex)
+        return E_INVALIDARG;
+
+    osvgpu_d3d9_resource *target = find_resource(device, args->hRenderTarget);
+    if (args->hRenderTarget && (!target || !target->allocation))
+        return E_INVALIDARG;
+    device->render_target = target;
+    return S_OK;
+}
+
+static HRESULT APIENTRY clear_target(HANDLE handle, const D3DDDIARG_CLEAR *args,
+                                     UINT rect_count, const RECT *rects)
+{
+    osvgpu_d3d9_device *device = handle;
+    if (!device || !args || (rect_count && !rects))
+        return E_INVALIDARG;
+
+    const osvgpu_d3d9_resource *target = device->render_target;
+    if (!target)
+        return E_INVALIDARG;
+    if (args->Flags != D3DCLEAR_TARGET || rect_count > 1 ||
+        (rect_count && (rects[0].left || rects[0].top ||
+                        rects[0].right != (LONG)target->width ||
+                        rects[0].bottom != (LONG)target->height)))
+        return D3DERR_NOTAVAILABLE;
+
+    osvgpu_wddm_command command = {
+        .magic = OSVGPU_WDDM_COMMAND_MAGIC, .version = OSVGPU_WDDM_COMMAND_VERSION,
+        .size = sizeof(command), .operation = OSVGPU_WDDM_COMMAND_CLEAR_TARGET,
+        .width = target->width, .height = target->height, .pitch = target->pitch,
+        .format = OSVGPU_DXGI_FORMAT_BGRX8_UNORM,
+    };
+    if (!device->render || !device->command_buffer ||
+        device->command_buffer_size < sizeof(command) ||
+        !device->allocation_list || !device->allocation_list_size)
+        return D3DERR_NOTAVAILABLE;
+
+    const FLOAT rgba[4] = {
+        ((args->FillColor >> 16) & 0xffu) / 255.0f,
+        ((args->FillColor >> 8) & 0xffu) / 255.0f,
+        (args->FillColor & 0xffu) / 255.0f,
+        1.0f,
+    };
+    memcpy(command.rgba, rgba, sizeof(rgba));
+    const D3DDDI_ALLOCATIONLIST allocation = {
+        .hAllocation = target->allocation, .WriteOperation = TRUE,
+    };
+    memcpy(device->command_buffer, &command, sizeof(command));
+    device->allocation_list[0] = allocation;
+
+    D3DDDICB_RENDER render = {
+        .CommandLength = sizeof(command), .NumAllocations = 1, .hContext = device->context,
+    };
+    HRESULT status = device->render(device->runtime_device, &render);
+    if (FAILED(status))
+        return status;
+
+    device->command_buffer = render.pNewCommandBuffer;
+    device->command_buffer_size = render.NewCommandBufferSize;
+    device->allocation_list = render.pNewAllocationList;
+    device->allocation_list_size = render.NewAllocationListSize;
+    return status;
+}
+
 static HRESULT APIENTRY flush(HANDLE device)
 {
-    /* All supported transfers complete synchronously on the CPU. */
+    /* CPU transfers complete inline and clears are submitted immediately. */
     return device ? S_OK : E_INVALIDARG;
 }
 
 #if D3D_UMD_INTERFACE_VERSION >= D3D_UMD_INTERFACE_VERSION_WDDM2_0
 static HRESULT APIENTRY trim_residency_set(HANDLE device, D3DDDIARG_TRIMRESIDENCYSET *args)
 {
-    /* No resources have been made resident for GPU commands yet. */
+    /* The runtime manages residency for allocation-list submissions. */
     return device && args ? S_OK : E_INVALIDARG;
 }
 #endif
@@ -456,6 +531,7 @@ HRESULT osvgpu_d3d9_create_device_state(D3DDDIARG_CREATEDEVICE *args)
 {
     static const D3DDDI_DEVICEFUNCS funcs = {
         .pfnDestroyDevice = destroy_device,
+        .pfnSetRenderTarget = set_render_target, .pfnClear = clear_target,
         .pfnCreateResource = create_resource, .pfnDestroyResource = destroy_resource,
         .pfnLock = lock_resource, .pfnUnlock = unlock_resource, .pfnBlt = blt, .pfnFlush = flush,
 #if D3D_UMD_INTERFACE_VERSION >= D3D_UMD_INTERFACE_VERSION_WIN8
@@ -491,6 +567,11 @@ HRESULT osvgpu_d3d9_create_device_state(D3DDDIARG_CREATEDEVICE *args)
     }
 
     device->context = create.hContext;
+    device->render = args->pCallbacks->pfnRenderCb;
+    device->command_buffer = create.pCommandBuffer;
+    device->command_buffer_size = create.CommandBufferSize;
+    device->allocation_list = create.pAllocationList;
+    device->allocation_list_size = create.AllocationListSize;
     *args->pDeviceFuncs = funcs;
     args->hDevice = device;
     return S_OK;

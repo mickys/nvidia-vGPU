@@ -26,6 +26,45 @@ static HRESULT allocate_status, deallocate_status;
 static BOOL omit_allocation;
 static const void *target_backing;
 static const void *failed_target_backing;
+static osvgpu_wddm_command commands[2];
+static D3DDDI_ALLOCATIONLIST lists[2];
+static unsigned renders, buffer_index;
+static HRESULT render_status;
+static UINT initial_command_size = sizeof(commands[0]), initial_list_size = 1;
+static BOOL omit_command_buffer, omit_allocation_list, short_replacement;
+static BOOL zero_next_command, zero_next_list;
+
+static HRESULT APIENTRY render_target(HANDLE device, D3DDDICB_RENDER *args)
+{
+    ++renders;
+    const osvgpu_wddm_command *command = &commands[buffer_index];
+    const D3DDDI_ALLOCATIONLIST *list = &lists[buffer_index];
+    const FLOAT expected[] = {0x12 / 255.0f, 0x78 / 255.0f, 0xe4 / 255.0f, 1.0f};
+    if (device != &runtime_device || args->hContext != &runtime_context ||
+        args->CommandOffset || args->CommandLength != sizeof(*command) ||
+        args->NumAllocations != 1 || args->NumPatchLocations ||
+        args->Flags.Value || args->BroadcastContextCount ||
+        command->magic != OSVGPU_WDDM_COMMAND_MAGIC ||
+        command->version != OSVGPU_WDDM_COMMAND_VERSION ||
+        command->size != sizeof(*command) || command->operation != OSVGPU_WDDM_COMMAND_CLEAR_TARGET ||
+        command->allocation_index || command->reserved || command->width != 65 ||
+        command->height != 9 || command->pitch != 512 ||
+        command->format != OSVGPU_DXGI_FORMAT_BGRX8_UNORM ||
+        memcmp(command->rgba, expected, sizeof(expected)) ||
+        list->hAllocation != 2 || list->Value != 1) {
+        unexpected_callback = TRUE;
+        return E_UNEXPECTED;
+    }
+
+    /* Even a failing callback can write output fields. */
+    args->pNewCommandBuffer = zero_next_command ? NULL : &commands[1];
+    args->NewCommandBufferSize = zero_next_command ? 0 : short_replacement ? 1 : sizeof(commands[1]);
+    args->pNewAllocationList = zero_next_list ? NULL : &lists[1];
+    args->NewAllocationListSize = zero_next_list ? 0 : 1;
+    if (SUCCEEDED(render_status))
+        buffer_index = 1;
+    return render_status;
+}
 
 static BOOL address_committed(const void *address)
 {
@@ -75,7 +114,7 @@ static HRESULT APIENTRY deallocate_target(HANDLE device, const D3DDDICB_DEALLOCA
     return deallocate_status;
 }
 
-static int check_render_target(HANDLE device, const D3DDDI_DEVICEFUNCS *funcs)
+static int check_render_target(HANDLE device, const D3DDDI_DEVICEFUNCS *funcs, HANDLE cpu_resource)
 {
     const D3DDDI_SURFACEINFO surface = {.Width = 65, .Height = 9};
     D3DDDIARG_CREATERESOURCE target = {
@@ -108,6 +147,39 @@ static int check_render_target(HANDLE device, const D3DDDI_DEVICEFUNCS *funcs)
     omit_allocation = FALSE;
     CHECK(funcs->pfnCreateResource(device, &target) == S_OK);
     CHECK(target.hResource != &runtime_target && allocations == 4 && backing_committed());
+    D3DDDIARG_SETRENDERTARGET bind = {.hRenderTarget = target.hResource};
+    D3DDDIARG_CLEAR clear = {.Flags = D3DCLEAR_TARGET, .FillColor = 0x341278e4};
+    const RECT whole = {0, 0, 65, 9};
+    const RECT partial = {0, 0, 64, 9};
+    CHECK(funcs->pfnClear(device, &clear, 0, NULL) == E_INVALIDARG);
+    CHECK(funcs->pfnSetRenderTarget(device, &bind) == S_OK);
+    bind.SubResourceIndex = 1;
+    CHECK(funcs->pfnSetRenderTarget(device, &bind) == E_INVALIDARG);
+    bind.SubResourceIndex = 0;
+    bind.RenderTargetIndex = 1;
+    CHECK(funcs->pfnSetRenderTarget(device, &bind) == E_INVALIDARG);
+    bind.RenderTargetIndex = 0;
+    bind.hRenderTarget = cpu_resource;
+    CHECK(funcs->pfnSetRenderTarget(device, &bind) == E_INVALIDARG);
+    bind.hRenderTarget = &runtime_target;
+    CHECK(funcs->pfnSetRenderTarget(device, &bind) == E_INVALIDARG);
+    CHECK(funcs->pfnClear(device, NULL, 0, NULL) == E_INVALIDARG);
+    CHECK(funcs->pfnClear(device, &clear, 1, NULL) == E_INVALIDARG);
+    CHECK(funcs->pfnClear(device, &clear, 1, &partial) == D3DERR_NOTAVAILABLE);
+    clear.Flags |= D3DCLEAR_ZBUFFER;
+    CHECK(funcs->pfnClear(device, &clear, 0, NULL) == D3DERR_NOTAVAILABLE);
+    clear.Flags = D3DCLEAR_TARGET;
+    CHECK(renders == 0);
+    render_status = E_ACCESSDENIED;
+    CHECK(funcs->pfnClear(device, &clear, 0, NULL) == E_ACCESSDENIED && renders == 1);
+    render_status = S_OK;
+    CHECK(funcs->pfnClear(device, &clear, 1, &whole) == S_OK && renders == 2);
+    CHECK(funcs->pfnClear(device, &clear, 0, NULL) == S_OK && renders == 3);
+    bind.hRenderTarget = NULL;
+    CHECK(funcs->pfnSetRenderTarget(device, &bind) == S_OK);
+    CHECK(funcs->pfnClear(device, &clear, 0, NULL) == E_INVALIDARG && renders == 3);
+    bind.hRenderTarget = target.hResource;
+    CHECK(funcs->pfnSetRenderTarget(device, &bind) == S_OK);
     D3DDDIARG_LOCK lock = {.hResource = target.hResource};
     CHECK(funcs->pfnLock(device, &lock) == D3DERR_NOTAVAILABLE && !lock.pSurfData);
     D3DDDIARG_BLT blt = {
@@ -119,7 +191,13 @@ static int check_render_target(HANDLE device, const D3DDDI_DEVICEFUNCS *funcs)
     CHECK(funcs->pfnDestroyResource(device, target.hResource) == E_ACCESSDENIED);
     CHECK(deallocations == 3 && backing_committed());
     deallocate_status = S_OK;
+    CHECK(funcs->pfnClear(device, &clear, 0, NULL) == S_OK && renders == 4);
+    short_replacement = TRUE;
+    CHECK(funcs->pfnClear(device, &clear, 0, NULL) == S_OK && renders == 5);
+    CHECK(funcs->pfnClear(device, &clear, 0, NULL) == D3DERR_NOTAVAILABLE && renders == 5);
     CHECK(funcs->pfnDestroyResource(device, target.hResource) == S_OK);
+    CHECK(funcs->pfnClear(device, &clear, 0, NULL) == E_INVALIDARG && renders == 5);
+    CHECK(funcs->pfnSetRenderTarget(device, &bind) == E_INVALIDARG);
     CHECK(funcs->pfnDestroyResource(device, target.hResource) == E_INVALIDARG);
     CHECK(deallocations == 4 && !backing_committed());
 
@@ -151,6 +229,11 @@ static HRESULT APIENTRY create_context(HANDLE device, D3DDDICB_CREATECONTEXT *ar
     }
     if (!omit_context)
         args->hContext = &runtime_context;
+    args->pCommandBuffer = omit_command_buffer ? NULL : commands;
+    args->CommandBufferSize = initial_command_size;
+    args->pAllocationList = omit_allocation_list ? NULL : lists;
+    args->AllocationListSize = initial_list_size;
+    buffer_index = 0;
     return create_status;
 }
 
@@ -416,6 +499,7 @@ int main(void)
     CHECK(funcs.pfnDestroyDevice(args.hDevice) == S_OK && destroys == 1);
 
     callbacks.pfnDestroyContextCb = destroy_context;
+    callbacks.pfnRenderCb = render_target;
     callbacks.pfnAllocateCb = allocate_target;
     callbacks.pfnDeallocateCb = deallocate_target;
     args.hDevice = &runtime_device;
@@ -427,7 +511,10 @@ int main(void)
         .Format = D3DDDIFMT_X8R8G8B8, .pSurfList = &surface, .SurfCount = 1,
     };
     CHECK(funcs.pfnCreateResource(args.hDevice, &live) == S_OK);
-    CHECK(check_render_target(args.hDevice, &funcs) == 0);
+    CHECK(funcs.pfnSetRenderTarget && funcs.pfnClear);
+    /* The device retains the callback given at creation. */
+    callbacks.pfnRenderCb = NULL;
+    CHECK(check_render_target(args.hDevice, &funcs, live.hResource) == 0);
     destroy_status = E_ACCESSDENIED;
     CHECK(funcs.pfnDestroyDevice(args.hDevice) == E_ACCESSDENIED && destroys == 2);
     CHECK(funcs.pfnDestroyDevice(NULL) == E_INVALIDARG && destroys == 2);
@@ -435,9 +522,39 @@ int main(void)
     CHECK(address_committed(failed_target_backing));
     CHECK(VirtualFree((void *)failed_target_backing, 0, MEM_RELEASE));
     CHECK(pixel == 0x12345678);
+
+    const D3DDDI_SURFACEINFO gpu_surface = {.Width = 65, .Height = 9};
+    const D3DDDIARG_CLEAR clear = {.Flags = D3DCLEAR_TARGET, .FillColor = 0x341278e4};
+    destroy_status = S_OK;
+    short_replacement = FALSE;
+    for (unsigned i = 0; i < 7; ++i) {
+        callbacks.pfnRenderCb = i ? render_target : NULL;
+        initial_command_size = i == 1 ? 1 : sizeof(commands[0]);
+        initial_list_size = i == 2 ? 0 : 1;
+        omit_command_buffer = i == 3;
+        omit_allocation_list = i == 4;
+        zero_next_command = i == 5;
+        zero_next_list = i == 6;
+        args.hDevice = &runtime_device;
+        CHECK(adapter_funcs.pfnCreateDevice(adapter.hAdapter, &args) == S_OK);
+        D3DDDIARG_CREATERESOURCE target = {
+            .hResource = &runtime_target, .Pool = D3DDDIPOOL_VIDEOMEMORY,
+            .Format = D3DDDIFMT_X8R8G8B8, .pSurfList = &gpu_surface, .SurfCount = 1,
+            .Flags = {.RenderTarget = 1, .NotLockable = 1},
+        };
+        CHECK(funcs.pfnCreateResource(args.hDevice, &target) == S_OK);
+        D3DDDIARG_SETRENDERTARGET bind = {.hRenderTarget = target.hResource};
+        CHECK(funcs.pfnSetRenderTarget(args.hDevice, &bind) == S_OK);
+        if (zero_next_command || zero_next_list)
+            CHECK(funcs.pfnClear(args.hDevice, &clear, 0, NULL) == S_OK);
+        const unsigned submitted = renders;
+        CHECK(funcs.pfnClear(args.hDevice, &clear, 0, NULL) == D3DERR_NOTAVAILABLE);
+        CHECK(renders == submitted);
+        CHECK(funcs.pfnDestroyDevice(args.hDevice) == S_OK);
+    }
     CHECK(!unexpected_callback);
     CHECK(adapter_funcs.pfnCloseAdapter(adapter.hAdapter) == S_OK);
     CHECK(FreeLibrary(dll));
-    puts("D3D9 exported device lifecycle, callback failures, CPU resource transfers, and render-target allocation lifetime passed");
+    puts("D3D9 exported device lifecycle, callback failures, CPU resource transfers, render-target lifetime, and clear submission passed");
     return 0;
 }
