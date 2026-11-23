@@ -46,11 +46,19 @@ static int fail(char *error, uint32_t bytes, int status, const char *message)
 
 /* FXC describes the Texture2D dimension and float4 return type in two
  * extended sample tokens. Only ordinary, directly indexed operands are
- * admitted to the existing implicit-LOD pixel texture lowering. */
-static bool sm50_sample_supported(const uint32_t *insn, uint32_t length)
+ * admitted to the existing pixel texture lowering. */
+static bool sm50_sample_supported(const uint32_t *insn, uint32_t length, bool explicit_lod)
 {
-    if (length != 11 || insn[1] != 0x800000c2u || insn[2] != 0x00155543u)
+    if (length != (explicit_lod ? 13u : 11u) || insn[1] != 0x800000c2u || insn[2] != 0x00155543u)
         return false;
+
+    if (explicit_lod) {
+        const uint32_t lod = insn[11];
+        /* Scalar immediate or an unmodified component of a direct r#/v#. */
+        if (lod != 0x00004001u &&
+            (lod & ~0x00001030u) != 0x0010000au)
+            return false;
+    }
 
     const uint32_t dst = insn[3], coord = insn[5], resource = insn[7];
     const uint32_t dst_type = (dst >> 12) & 0xffu;
@@ -81,7 +89,7 @@ static bool sm50_supported(const struct osvgpu_compile_request *in)
             allowed_controls = 0x0800u;
         else if (opcode == 0x58) /* dcl_resource dimension */
             allowed_controls = 0xf800u;
-        else if (opcode == 0x45) /* sample extension chain */
+        else if (opcode == 0x45 || opcode == 0x48) /* sample extension chain */
             allowed_controls = 0x80000000u;
         if (token & (0x80fff800u & ~allowed_controls))
             return false;
@@ -99,8 +107,9 @@ static bool sm50_supported(const struct osvgpu_compile_request *in)
         case 0x68: /* dcl_temps */
             break;
         case 0x45: /* sample */
+        case 0x48: /* sample_l */
             if (!bound_pixel_textures || !(token & 0x80000000u) ||
-                !sm50_sample_supported(insn, length))
+                !sm50_sample_supported(insn, length, opcode == 0x48))
                 return false;
             break;
         case 0x58: /* dcl_resource: Texture2D<float4> */
