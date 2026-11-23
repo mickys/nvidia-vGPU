@@ -18,7 +18,7 @@ Keep the combined resource use of all project jobs within 50% of the machine. Ap
 - Before each run, record available disk space and the size of `tmp/`. Stop if the run exceeds 10 GiB or available space falls below 100 GiB, unless the user reviews a different limit first.
 - Cleanup may remove only the exact run directory created for that run. Do not use broad globs, filesystem-wide deletion, shared-directory cleanup, hard-link deduplication, or mass worktree removal.
 - Before a reset or cleanup, show the user the exact target, `git status`, and the `git clean -ndx` preview. Wait for review before running the destructive command.
-- Before committing, moving the repository, changing system services or resource controls, or touching a guest, describe the exact operation and wait for user review.
+- Before moving the repository, changing system services or resource controls, or touching a guest, describe the exact operation and wait for user review.
 - Give delegated tasks these paths and limits explicitly. Do not start delegated work until its reusable lane checkout and run directory are identified.
 
 ## Lane checkout and patch handoff
