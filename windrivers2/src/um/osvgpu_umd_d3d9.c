@@ -3,16 +3,49 @@
 #include <windows.h>
 #include <d3d9.h>
 #include <d3dumddi.h>
+#include <string.h>
 #include "osvgpu/umd_protocol.h"
 
+/* Miniport features qualify the adapter. D3D9 has no surface or rendering
+ * DDIs yet, so it exposes an empty FORMATOP list and no rendering caps. */
+static const UINT osvgpu_d3d9_format_count = 0;
+static const D3DCAPS9 osvgpu_d3d9_caps = {
+    .DeviceType = D3DDEVTYPE_HAL,
+};
 
 static HRESULT APIENTRY osvgpu_d3d9_get_caps(
     HANDLE adapter, const D3DDDIARG_GETCAPS *args)
 {
+    const void *data;
+    UINT size;
+
     if (adapter == NULL || args == NULL)
         return E_INVALIDARG;
-    /* Format and device caps depend on the D3D9 resource and pipeline DDIs. */
-    return D3DERR_NOTAVAILABLE;
+
+    switch (args->Type) {
+    case D3DDDICAPS_GETFORMATCOUNT:
+        data = &osvgpu_d3d9_format_count;
+        size = sizeof(osvgpu_d3d9_format_count);
+        break;
+    case D3DDDICAPS_GETFORMATDATA:
+        /* The empty array needs no output buffer. */
+        data = NULL;
+        size = osvgpu_d3d9_format_count * sizeof(FORMATOP);
+        break;
+    case D3DDDICAPS_GETD3D9CAPS:
+        data = &osvgpu_d3d9_caps;
+        size = sizeof(osvgpu_d3d9_caps);
+        break;
+    default:
+        return D3DERR_NOTAVAILABLE;
+    }
+
+    if (args->pInfo != NULL || args->DataSize < size ||
+        (args->DataSize != 0 && args->pData == NULL))
+        return E_INVALIDARG;
+    if (size != 0)
+        memcpy(args->pData, data, size);
+    return S_OK;
 }
 
 static HRESULT APIENTRY osvgpu_d3d9_create_device(

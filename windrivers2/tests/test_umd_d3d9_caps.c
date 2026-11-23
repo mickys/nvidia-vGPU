@@ -1,0 +1,152 @@
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#include <d3d9.h>
+#include <d3dumddi.h>
+#include <stdio.h>
+#include <string.h>
+#include "osvgpu/umd_protocol.h"
+
+#define CHECK(condition) do { \
+    if (!(condition)) { fprintf(stderr, "line %d: %s\n", __LINE__, #condition); return 1; } \
+} while (0)
+
+static HANDLE runtime_handle = (HANDLE)(UINT_PTR)42;
+static HRESULT query_result = S_OK;
+static unsigned queries;
+static osvgpu_umd_adapter_info info = {
+    .magic = OSVGPU_UMD_ADAPTER_INFO_MAGIC,
+    .version = OSVGPU_UMD_ADAPTER_INFO_VERSION,
+    .size = sizeof(info),
+    .device_id = 0x26b1,
+    .features = OSVGPU_UMD_FEATURE_GRAPHICS_CLEAR,
+};
+
+static HRESULT APIENTRY query_info(HANDLE handle, const D3DDDICB_QUERYADAPTERINFO *query)
+{
+    if (handle != runtime_handle || query->PrivateDriverDataSize != sizeof(info) ||
+        query->pPrivateDriverData == NULL)
+        return E_INVALIDARG;
+    ++queries;
+    if (SUCCEEDED(query_result))
+        memcpy(query->pPrivateDriverData, &info, sizeof(info));
+    return query_result;
+}
+
+static int check_caps(HANDLE adapter, PFND3DDDI_GETCAPS get_caps)
+{
+    BYTE output[sizeof(D3DCAPS9) + sizeof(UINT)];
+    BYTE expected[sizeof(output)];
+    UINT count;
+    const D3DCAPS9 implemented = {.DeviceType = D3DDEVTYPE_HAL};
+    D3DDDIARG_GETCAPS caps = {
+        .Type = D3DDDICAPS_GETFORMATCOUNT,
+        .pData = output,
+        .DataSize = sizeof(UINT),
+    };
+
+    memset(output, 0xa5, sizeof(output));
+    memset(expected, 0xa5, sizeof(expected));
+    CHECK(get_caps(NULL, &caps) == E_INVALIDARG);
+    CHECK(get_caps(adapter, NULL) == E_INVALIDARG);
+    caps.DataSize = sizeof(UINT) - 1;
+    CHECK(get_caps(adapter, &caps) == E_INVALIDARG);
+    CHECK(!memcmp(output, expected, sizeof(output)));
+    caps.DataSize = sizeof(UINT);
+    CHECK(get_caps(adapter, &caps) == S_OK);
+    memcpy(&count, output, sizeof(count));
+    CHECK(count == 0);
+    CHECK(!memcmp(output + sizeof(count), expected + sizeof(count),
+                  sizeof(output) - sizeof(count)));
+
+    caps.Type = D3DDDICAPS_GETFORMATDATA;
+    caps.pData = NULL;
+    caps.DataSize = count * sizeof(FORMATOP);
+    CHECK(get_caps(adapter, &caps) == S_OK);
+    caps.DataSize = sizeof(FORMATOP);
+    CHECK(get_caps(adapter, &caps) == E_INVALIDARG);
+    memset(output, 0xa5, sizeof(output));
+    caps.pData = output;
+    CHECK(get_caps(adapter, &caps) == S_OK);
+    CHECK(!memcmp(output, expected, sizeof(output)));
+
+    caps.Type = D3DDDICAPS_GETD3D9CAPS;
+    caps.DataSize = sizeof(D3DCAPS9) - 1;
+    CHECK(get_caps(adapter, &caps) == E_INVALIDARG);
+    caps.DataSize = sizeof(D3DCAPS9);
+    caps.pInfo = &count;
+    CHECK(get_caps(adapter, &caps) == E_INVALIDARG);
+    caps.pInfo = NULL;
+    caps.pData = NULL;
+    CHECK(get_caps(adapter, &caps) == E_INVALIDARG);
+    caps.pData = output;
+    caps.Type = D3DDDICAPS_GETMULTISAMPLEQUALITYLEVELS;
+    CHECK(get_caps(adapter, &caps) == D3DERR_NOTAVAILABLE);
+    CHECK(!memcmp(output, expected, sizeof(output)));
+
+    caps.Type = D3DDDICAPS_GETD3D9CAPS;
+    CHECK(get_caps(adapter, &caps) == S_OK);
+    memcpy(expected, &implemented, sizeof(implemented));
+    CHECK(!memcmp(output, expected, sizeof(output)));
+    memset(output, 0xa5, sizeof(output));
+    caps.DataSize = sizeof(output);
+    CHECK(get_caps(adapter, &caps) == S_OK);
+    CHECK(!memcmp(output, expected, sizeof(output)));
+    return 0;
+}
+
+int main(void)
+{
+    HMODULE dll = LoadLibraryW(L"osvgpu-wddm-umd.dll");
+    CHECK(dll != NULL);
+    CHECK(GetProcAddress(dll, "OpenAdapter10"));
+    CHECK(GetProcAddress(dll, "OpenAdapter10_2"));
+    FARPROC proc = GetProcAddress(dll, "OpenAdapter");
+    PFND3DDDI_OPENADAPTER open;
+    CHECK(proc != NULL);
+    _Static_assert(sizeof(open) == sizeof(proc), "export pointer ABI");
+    memcpy(&open, &proc, sizeof(open));
+
+    D3DDDI_ADAPTERCALLBACKS callbacks = {0};
+    D3DDDI_ADAPTERFUNCS funcs = {0};
+    D3DDDIARG_OPENADAPTER args = {
+        .hAdapter = runtime_handle,
+        .pAdapterCallbacks = &callbacks,
+        .pAdapterFuncs = &funcs,
+    };
+    CHECK(open(NULL) == E_INVALIDARG);
+    CHECK(open(&args) == E_INVALIDARG && queries == 0);
+    callbacks.pfnQueryAdapterInfoCb = query_info;
+
+    query_result = E_ACCESSDENIED;
+    CHECK(open(&args) == E_ACCESSDENIED && queries == 1);
+    query_result = S_OK;
+    info.device_id = 0;
+    CHECK(open(&args) == D3DERR_NOTAVAILABLE && queries == 2);
+    info.device_id = 0x26b1;
+    info.features = 0;
+    CHECK(open(&args) == D3DERR_NOTAVAILABLE && queries == 3);
+    info.features = OSVGPU_UMD_FEATURE_GRAPHICS_CLEAR;
+    CHECK(args.hAdapter == runtime_handle && args.DriverVersion == 0 &&
+          !funcs.pfnGetCaps && !funcs.pfnCreateDevice && !funcs.pfnCloseAdapter);
+
+    CHECK(open(&args) == S_OK && queries == 4);
+    CHECK(args.hAdapter && args.hAdapter != runtime_handle);
+    CHECK(args.DriverVersion == D3D_UMD_INTERFACE_VERSION);
+    CHECK(funcs.pfnGetCaps && funcs.pfnCreateDevice && funcs.pfnCloseAdapter);
+
+    CHECK(check_caps(args.hAdapter, funcs.pfnGetCaps) == 0);
+    D3DDDI_DEVICEFUNCS device_funcs = {0};
+    D3DDDI_DEVICEFUNCS empty_funcs = {0};
+    D3DDDIARG_CREATEDEVICE device = {.hDevice = runtime_handle, .pDeviceFuncs = &device_funcs};
+    CHECK(funcs.pfnCreateDevice(args.hAdapter, &device) == D3DERR_NOTAVAILABLE);
+    CHECK(device.hDevice == runtime_handle && !memcmp(&device_funcs, &empty_funcs, sizeof(device_funcs)));
+    CHECK(funcs.pfnCloseAdapter(args.hAdapter) == S_OK);
+    info.features = UINT32_MAX;
+    args.hAdapter = runtime_handle;
+    CHECK(open(&args) == S_OK && queries == 5);
+    CHECK(check_caps(args.hAdapter, funcs.pfnGetCaps) == 0);
+    CHECK(funcs.pfnCloseAdapter(args.hAdapter) == S_OK);
+    CHECK(FreeLibrary(dll));
+    puts("D3D9 OpenAdapter, format and caps negotiation, and CreateDevice rejection passed");
+    return 0;
+}

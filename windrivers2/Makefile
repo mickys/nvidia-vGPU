@@ -602,6 +602,14 @@ $(BUILD)/test_umd_shader_ownership.exe $(BUILD)/test_umd_shader_ownership_geomet
 	  -idirafter "$(WDK_SHARED)" -idirafter "$(SDK_SHARED)" \
 	  $(SHADER_GEOMETRY_FLAGS) -o $@ $< src/shader.c src/draw.c src/wire.c -ladvapi32
 
+# Test the exported D3D9 entry point with mocked runtime adapter callbacks.
+$(BUILD)/test_umd_d3d9_caps.exe: tests/test_umd_d3d9_caps.c include/osvgpu/umd_protocol.h $(BUILD)/osvgpu-wddm-umd.dll
+	$(WINCC) -std=c11 -Wall -Wextra -Werror -Iinclude \
+	  -DD3D_UMD_INTERFACE_VERSION=$(strip $(OSVGPU_D3D_UMD_INTERFACE_VERSION)) \
+	  -idirafter "$(WDK_UM)" -idirafter "$(SDK_UM)" \
+	  -idirafter "$(WDK_SHARED)" -idirafter "$(SDK_SHARED)" \
+	  -o $@ $<
+
 # CPU-only executable exercising actual UMD callbacks with a mocked RenderCb.
 $(BUILD)/test_umd_draw.exe: tests/test_umd_draw.c tests/test_umd_geometry.inc tests/test_umd_msaa.inc src/um/osvgpu_rgba8_4x_shader.h tests/test_umd_copy.inc tests/test_umd_staging_subresources.inc tests/test_umd_array_sample.inc tests/array_sample_pattern.h tests/staging_mip_copy_pattern.h tests/test_umd_mip.inc tests/test_umd_blend.inc tests/test_umd_hazard.inc include/osvgpu/texture.h src/draw.c src/wire.c $(BUILD)/osvgpu-wddm-umd.dll
 	$(WINCC) -std=c11 -Wall -Wextra -Werror -Iinclude \
