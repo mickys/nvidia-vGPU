@@ -25,6 +25,7 @@ int main(int argc,char **argv)
     uint32_t expected_cb=0,expected_srv=0,expected_sampler=0;
     int bound_cb=0,frontend_failure=0,tutorial07=0,geometry=0;
     int array_sample=0, array_reject=0;
+    const int reject_bound_texture = argc==6 && !strcmp(argv[5],"--expect-bound-texture-unsupported");
     if(argc==6 && !strncmp(argv[5],"--cb-mask=",10)){
         char *end;unsigned long mask=strtoul(argv[5]+10,&end,0);
         if(*end || end==argv[5]+10 || mask>0x3fff)return 2;
@@ -46,7 +47,7 @@ int main(int argc,char **argv)
         expected_cb=7;tutorial07=1;
     }else if(argc==6 && !strcmp(argv[5],"--geometry")){
         geometry=1;
-    }else if(argc==6 && strcmp(argv[5],"--expect-unsupported"))return 2;
+    }else if(argc==6 && !reject_bound_texture && strcmp(argv[5],"--expect-unsupported"))return 2;
     char dll_path[32768]; DWORD length=GetFullPathNameA(argv[1],sizeof(dll_path),dll_path,NULL);
     if(!length || length>=sizeof(dll_path))return 2;
     HMODULE module=LoadLibraryExA(dll_path,NULL,LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR|LOAD_LIBRARY_SEARCH_SYSTEM32);
@@ -87,7 +88,7 @@ int main(int argc,char **argv)
         }
     }
     if(bound_cb)req.flags=OSVGPU_COMPILE_BOUND_CBUFS;
-    if(expected_srv)req.flags|=OSVGPU_COMPILE_BOUND_TEXTURES;
+    if(expected_srv || reject_bound_texture)req.flags|=OSVGPU_COMPILE_BOUND_TEXTURES;
     if(array_sample || array_reject)req.flags|=OSVGPU_COMPILE_BOUND_TEXTURES;
     if(array_sample)req.flags|=OSVGPU_COMPILE_ARRAY_SAMPLE;
     if(tutorial07){
@@ -99,6 +100,15 @@ int main(int argc,char **argv)
     struct osvgpu_compiled_program out={.size=sizeof(out),.abi=OSVGPU_COMPILER_ABI};char error[1024]={0};
     int status=compile(&req,&out,error,sizeof(error));
     printf("CompileStatus=%d Error=%s\n",status,error);
+    if(reject_bound_texture){
+        struct osvgpu_compiled_program empty;
+        memset(&empty,0,sizeof(empty));
+        empty.size=sizeof(empty);empty.abi=OSVGPU_COMPILER_ABI;
+        int valid=status==OSVGPU_COMPILE_UNSUPPORTED && error[0] &&
+            !memcmp(&out,&empty,sizeof(out));
+        release(&out);free(blob);FreeLibrary(module);
+        return valid ? 0 : 1;
+    }
     if(array_reject){
         int valid=status==OSVGPU_COMPILE_UNSUPPORTED && !out.code && !out.code_bytes && error[0];
         release(&out);free(blob);FreeLibrary(module);

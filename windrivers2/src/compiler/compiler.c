@@ -44,21 +44,45 @@ static int fail(char *error, uint32_t bytes, int status, const char *message)
     return status;
 }
 
-/* Start with resource-free, straight-line VS/PS shaders. These opcodes
- * use the existing float and register I/O lowering. Keep independent SM5
- * resource, precision, flow-control and stage contracts out of this path. */
+/* FXC describes the Texture2D dimension and float4 return type in two
+ * extended sample tokens. Only ordinary, directly indexed operands are
+ * admitted to the existing implicit-LOD pixel texture lowering. */
+static bool sm50_sample_supported(const uint32_t *insn, uint32_t length)
+{
+    if (length != 11 || insn[1] != 0x800000c2u || insn[2] != 0x00155543u)
+        return false;
+
+    const uint32_t dst = insn[3], coord = insn[5], resource = insn[7];
+    const uint32_t dst_type = (dst >> 12) & 0xffu;
+    const uint32_t coord_type = (coord >> 12) & 0xffu;
+    return (dst & ~0xff0f0u) == 0x00100002u && (dst & 0xf0u) &&
+           (dst_type == 0 || dst_type == 2) &&
+           (coord & ~0xffff0u) == 0x00100006u && coord_type <= 1 &&
+           (resource & ~0xff0u) == 0x00107006u && insn[8] < 128 &&
+           insn[9] == 0x00106000u && insn[10] < 16;
+}
+
+/* Straight-line VS/PS arithmetic and bound float Texture2D pixel samples. */
 static bool sm50_supported(const struct osvgpu_compile_request *in)
 {
+    const bool bound_pixel_textures = in->stage == OSVGPU_SHADER_PIXEL &&
+        (in->flags & OSVGPU_COMPILE_BOUND_TEXTURES);
     for (uint32_t offset = 2; offset < in->dwords;) {
-        const uint32_t token = in->code[offset];
+        const uint32_t *insn = in->code + offset;
+        const uint32_t token = insn[0];
+        const uint32_t length = (token >> 24) & 0x7fu;
         const uint32_t opcode = token & 0x7ffu;
-        /* Bits 11..23 are opcode-specific. Only input interpolation and
-         * the validated global flags below use them in this subset. */
+        /* Opcode-specific controls are checked here and, where required,
+         * matched against the supported value in the declaration. */
         uint32_t allowed_controls = 0;
         if (opcode == 0x62 || opcode == 0x64)
             allowed_controls = 0x7800u;
         else if (opcode == 0x6a)
             allowed_controls = 0x0800u;
+        else if (opcode == 0x58) /* dcl_resource dimension */
+            allowed_controls = 0xf800u;
+        else if (opcode == 0x45) /* sample extension chain */
+            allowed_controls = 0x80000000u;
         if (token & (0x80fff800u & ~allowed_controls))
             return false;
         switch (opcode) {
@@ -74,6 +98,21 @@ static bool sm50_supported(const struct osvgpu_compile_request *in)
         case 0x3e: /* ret */
         case 0x68: /* dcl_temps */
             break;
+        case 0x45: /* sample */
+            if (!bound_pixel_textures || !(token & 0x80000000u) ||
+                !sm50_sample_supported(insn, length))
+                return false;
+            break;
+        case 0x58: /* dcl_resource: Texture2D<float4> */
+            if (!bound_pixel_textures || token != 0x04001858u ||
+                insn[1] != 0x00107000u || insn[2] >= 128 || insn[3] != 0x5555u)
+                return false;
+            break;
+        case 0x5a: /* dcl_sampler: default mode */
+            if (!bound_pixel_textures || token != 0x0300005au ||
+                insn[1] != 0x00106000u || insn[2] >= 16)
+                return false;
+            break;
         case 0x5f: /* dcl_input */
         case 0x61: /* dcl_input_siv */
         case 0x62: /* dcl_input_ps */
@@ -82,7 +121,7 @@ static bool sm50_supported(const struct osvgpu_compile_request *in)
         case 0x67: /* dcl_output_siv */
             /* Ordinary v# and o# registers only. In particular, coverage
              * and depth variants use special operand encodings. */
-            if (((token >> 24) & 0x7fu) < 3 ||
+            if (length < 3 ||
                 ((in->code[offset + 1] >> 12) & 0xffu) !=
                     ((token & 0x7ffu) >= 0x65 ? 2u : 1u))
                 return false;
@@ -94,7 +133,7 @@ static bool sm50_supported(const struct osvgpu_compile_request *in)
         default:
             return false;
         }
-        offset += (token >> 24) & 0x7fu;
+        offset += length;
     }
     for (uint32_t i = 0; i < in->input_count; ++i)
         if (in->inputs[i].system_value > 1u)
