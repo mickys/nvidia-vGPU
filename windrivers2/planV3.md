@@ -40,6 +40,9 @@ Goal: the driver works for real applications. Side investigations that do not mo
 1. **OpenGL.** Bind the WGL extension on the integrated base and get the hardware ICD selected.
 2. **Direct3D 9, 10, 11, 12.** D3D10 and D3D11 at feature level 10_1 pass. D3D9 needs a D3D9 user-mode entry point. D3D12 needs a D3D12 user-mode driver and GPU virtual addressing in the miniport.
 3. **Sunshine + Moonlight.** Install the Sunshine host in the guest, find what it needs from the adapter for hardware encoding (NVENC through the vGPU), and add that support to the driver. Verify with a Moonlight client session.
+4. **Vulkan on Windows.** Track the Vulkan installable client driver (ICD), loader registration, SPIR-V compilation, memory allocation, queue submission and synchronization. The first hardware test selects the OSVGPU physical device by adapter LUID, renders an offscreen image and checks its pixels. Then exercise a Win32 surface and swapchain on the OSVGPU output.
+
+For application coverage, include 32-bit D3D9 clients and D3D9Ex, modern OpenGL contexts through WGL, and hardware video decode through DXVA/D3D11 Video alongside the encoder work. WebGL and WebGPU are downstream browser checks once a suitable graphics backend passes. Track OpenCL or CUDA separately if compute applications become a target.
 
 Working rules: take forward-moving steps without an approval round, report progress about once a minute, and keep every guest change inside a private G03 child clone with rollback to `.330`.
 
