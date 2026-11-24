@@ -3936,7 +3936,9 @@ static void APIENTRY osvgpu_check_format_support(
     if (device && format == DXGI_FORMAT_BC1_UNORM_SRGB &&
         osvgpu_bc1_srgb_sample_capable(device))
         *support = D3D10_DDI_FORMAT_SUPPORT_SHADER_SAMPLE;
-    if (device && device->qualify_rgba8_4x && format == DXGI_FORMAT_R8G8B8A8_UNORM)
+    if (device && device->qualify_rgba8_4x &&
+        (format == DXGI_FORMAT_R8G8B8A8_UNORM ||
+         format == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB))
         *support |= D3D10_DDI_FORMAT_SUPPORT_MULTISAMPLE_RENDERTARGET;
 }
 
@@ -3955,7 +3957,11 @@ static void APIENTRY osvgpu_check_multisample(
          osvgpu_depth_sample_bytes(format) ||
          (format == DXGI_FORMAT_BC1_UNORM_SRGB && osvgpu_bc1_srgb_sample_capable(device))))
         *quality_levels = 1;
-    if (sample_count == 4 && device->qualify_rgba8_4x && format == DXGI_FORMAT_R8G8B8A8_UNORM)
+    if (sample_count == 4 && format == DXGI_FORMAT_D24_UNORM_S8_UINT)
+        *quality_levels = 1;
+    if (sample_count == 4 && device->qualify_rgba8_4x &&
+        (format == DXGI_FORMAT_R8G8B8A8_UNORM ||
+         format == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB))
         *quality_levels = 1;
 }
 

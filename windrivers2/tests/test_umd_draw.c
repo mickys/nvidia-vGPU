@@ -3648,13 +3648,40 @@ int main(int argc, char **argv)
     unsigned char command[sizeof(struct osvgpu_wddm_textured_mrt_draw)];
     D3DDDI_ALLOCATIONLIST refs[OSVGPU_DRAW_MAX_ALLOCATIONS];
     device.magic=OSVGPU_UMD_DEVICE_HANDLE_MAGIC;device.context_created=TRUE;device.context=(HANDLE)1;
+    UINT quality;
+    D3D10DDI_DEVICEFUNCS query_table={0};
+#define OSVGPU_DDI_COMMON(slot, callback) query_table.slot=callback;
+#define OSVGPU_DDI_QUALIFIED(slot, callback)
+#define OSVGPU_DDI_10_1(slot, callback)
+#include "../src/um/osvgpu_umd_device_slots.inc"
+#undef OSVGPU_DDI_10_1
+#undef OSVGPU_DDI_QUALIFIED
+#undef OSVGPU_DDI_COMMON
+    assert(query_table.pfnCheckMultisampleQualityLevels);
+    assert(query_table.pfnCheckFormatSupport);
+    UINT support;
+    query_table.pfnCheckFormatSupport(h, DXGI_FORMAT_D24_UNORM_S8_UINT, &support);
+    assert(!(support & (D3D10_DDI_FORMAT_SUPPORT_RENDERTARGET | D3D10_DDI_FORMAT_SUPPORT_MULTISAMPLE_LOAD)));
+    query_table.pfnCheckFormatSupport(h, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, &support);
+    assert(!(support & D3D10_DDI_FORMAT_SUPPORT_MULTISAMPLE_RENDERTARGET));
+    query_table.pfnCheckMultisampleQualityLevels(h,DXGI_FORMAT_D24_UNORM_S8_UINT,4,&quality);
+    assert(quality==1);
+    query_table.pfnCheckMultisampleQualityLevels(h,DXGI_FORMAT_D32_FLOAT,4,&quality);
+    assert(quality==0);
+    query_table.pfnCheckMultisampleQualityLevels(h,DXGI_FORMAT_R8G8B8A8_UNORM_SRGB,4,&quality);
+    assert(quality==0);
+    device.qualify_rgba8_4x=TRUE;
+    query_table.pfnCheckMultisampleQualityLevels(h,DXGI_FORMAT_R8G8B8A8_UNORM_SRGB,4,&quality);
+    assert(quality==1);
+    query_table.pfnCheckFormatSupport(h, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, &support);
+    assert(support & D3D10_DDI_FORMAT_SUPPORT_MULTISAMPLE_RENDERTARGET);
+    device.qualify_rgba8_4x=FALSE;
     const DXGI_FORMAT single_sample_formats[]={
         DXGI_FORMAT_R8G8B8A8_UNORM,DXGI_FORMAT_B8G8R8A8_UNORM,
         DXGI_FORMAT_R10G10B10A2_UNORM,
         DXGI_FORMAT_D16_UNORM,DXGI_FORMAT_D24_UNORM_S8_UINT,
         DXGI_FORMAT_D32_FLOAT,DXGI_FORMAT_D32_FLOAT_S8X24_UINT
     };
-    UINT quality;
     for(size_t i=0;i<sizeof(single_sample_formats)/sizeof(single_sample_formats[0]);i++){
         osvgpu_check_multisample(h,single_sample_formats[i],1,&quality);
         assert(quality==1);
