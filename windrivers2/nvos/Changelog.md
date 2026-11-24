@@ -1,5 +1,20 @@
 # Changelog
 
+## OpenGL · Six user clip planes
+
+Commit timestamp: 2026-11-24T22:56:24+02:00 · `0774434`
+
+Direct ICD Wine replay passed six independent eye-space clip planes, transformed equations, enable and attribute restores, display-list equation copy, and CPU clipping of an exact triangle to area 0.5. Invalid seventh plane and a rejected line segment were checked. This is CPU boundary and direct ICD evidence; guest raster pixels remain unverified.
+
+Affected catalog rows:
+
+- [OpenGL · glClipPlane](https://nowlive.ro/nvos/#row=OpenGL/glClipPlane)
+- [OpenGL · glGetClipPlane](https://nowlive.ro/nvos/#row=OpenGL/glGetClipPlane)
+- [OpenGL · glEnable](https://nowlive.ro/nvos/#row=OpenGL/glEnable)
+- [OpenGL · glDisable](https://nowlive.ro/nvos/#row=OpenGL/glDisable)
+- [OpenGL · glIsEnabled](https://nowlive.ro/nvos/#row=OpenGL/glIsEnabled)
+- [OpenGL · GL_MAX_CLIP_PLANES](https://nowlive.ro/nvos/#row=OpenGL/GL_MAX_CLIP_PLANES)
+
 ## OpenCL · Windows vendor discovery fixture
 
 Commit timestamp: 2026-11-24T22:41:02+02:00 · `ed9e212`
