@@ -3023,6 +3023,13 @@ static void test_d3d11_resource_slots(D3D10DDI_HDEVICE handle,
     assert(table.pfnCalcPrivateUnorderedAccessViewSize(handle, &float_view) == sizeof(state));
     float_view.Buffer.NumElements = 4;
     assert(table.pfnCalcPrivateUnorderedAccessViewSize(handle, &float_view) == (SIZE_T)-1);
+    D3D11DDIARG_CREATEUNORDEREDACCESSVIEW uint_view = uav;
+    uint_view.Format = DXGI_FORMAT_R32_UINT;
+    uint_view.Buffer.FirstElement = 8;
+    uint_view.Buffer.NumElements = 4;
+    assert(table.pfnCalcPrivateUnorderedAccessViewSize(handle, &uint_view) == sizeof(state));
+    uint_view.Buffer.FirstElement = 13;
+    assert(table.pfnCalcPrivateUnorderedAccessViewSize(handle, &uint_view) == (SIZE_T)-1);
     D3D11DDIARG_CREATEUNORDEREDACCESSVIEW invalid[] = {
         {.hDrvResource = out, .Format = DXGI_FORMAT_R8_UINT,
          .ResourceDimension = D3D10DDIRESOURCE_BUFFER,

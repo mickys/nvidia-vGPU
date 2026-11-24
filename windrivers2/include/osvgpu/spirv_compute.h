@@ -65,4 +65,32 @@ static inline int osvgpu_prepare_spirv_compute_cb0(
         cb0[i] = (uint8_t)(storage->gpu_va >> (8 * i));
     return 0;
 }
+
+/* Resolve a typed UAV window before preparing the shader's storage base.
+ * The compiled member offset is relative to this view, not the allocation. */
+static inline int osvgpu_prepare_spirv_compute_uav_cb0(
+    const struct osvgpu_spirv_compute *compute,
+    const struct osvgpu_compute_mapping *code,
+    const struct osvgpu_compute_mapping *allocation,
+    uint64_t allocation_identity, uint32_t first_element,
+    uint32_t element_count, uint32_t element_bytes, uint8_t cb0[8])
+{
+    if (!compute || !allocation || !element_count || !element_bytes)
+        return OSVGPU_ERR_ARGUMENT;
+    if (!allocation->gpu_va ||
+        allocation->gpu_va >= OSVGPU_GPFIFO_GPU_VA_LIMIT ||
+        allocation->bytes > OSVGPU_GPFIFO_GPU_VA_LIMIT - allocation->gpu_va)
+        return OSVGPU_ERR_RANGE;
+    uint64_t first = (uint64_t)first_element * element_bytes;
+    uint64_t bytes = (uint64_t)element_count * element_bytes;
+    if (first >= allocation->bytes || bytes > allocation->bytes - first ||
+        allocation->gpu_va > UINT64_MAX - first ||
+        compute->storage_min_bytes > bytes)
+        return OSVGPU_ERR_RANGE;
+    struct osvgpu_compute_mapping view = *allocation;
+    view.gpu_va += first;
+    view.bytes = bytes;
+    return osvgpu_prepare_spirv_compute_cb0(compute, code, &view,
+        allocation_identity, cb0);
+}
 #endif

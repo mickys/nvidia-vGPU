@@ -529,7 +529,8 @@ static SIZE_T APIENTRY osvgpu_calc_uav_11(D3D10DDI_HDEVICE handle,
         resource->desc.flags != OSVGPU_UMD_RESOURCE_BUFFER ||
         !(resource->bind_flags & D3D11_DDI_BIND_UNORDERED_ACCESS))
         return (SIZE_T)-1;
-    UINT element_bytes = osvgpu_buffer_format_bytes(args->Format);
+    UINT element_bytes = args->Format == DXGI_FORMAT_R32_UINT ? 4u :
+        osvgpu_buffer_format_bytes(args->Format);
     UINT64 end = ((UINT64)args->Buffer.FirstElement + args->Buffer.NumElements) * element_bytes;
     return element_bytes && end <= resource->desc.width &&
         end <= resource->desc.allocation_bytes ? sizeof(osvgpu_umd_uav) : (SIZE_T)-1;
