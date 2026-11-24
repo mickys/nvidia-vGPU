@@ -130,6 +130,26 @@
       "api": "OpenCL",
       "name": "clCreateContextFromType",
       "description": "Create Context From Type · CL_VERSION_1_0 (properties, device_type, pfn_notify, user_data, errcode_ret) Project evidence: Direct Linux vendor, pinned public loader, and direct Windows vendor fixtures passed property ordering, duplicate sync/platform rejection, invalid type, callback data, invalid platform and no-device results. No context or compute device was created."
+    },
+    {
+      "api": "Direct3D 11",
+      "name": "ID3D11Device::CreateBuffer",
+      "description": "Create Buffer on ID3D11Device. Project evidence: Private WDK-typed DDI replay admitted legal D3D11 UAV-bound buffers and ordinary constant buffers; rejected D3D10 UAV-only and D3D11 CONSTANT_BUFFER|UNORDERED_ACCESS. Public COM device creation remains unassessed."
+    },
+    {
+      "api": "Direct3D 11",
+      "name": "ID3D11Device::CreateUnorderedAccessView",
+      "description": "Create Unordered Access View on ID3D11Device. Project evidence: Private WDK-typed DDI replay validated bounded buffer UAV view ownership, ranges, device ownership, invalidation and destruction. Public COM CreateUnorderedAccessView remains unassessed."
+    },
+    {
+      "api": "Direct3D 11",
+      "name": "ID3D11DeviceContext::CSSetUnorderedAccessViews",
+      "description": "CSSet Unordered Access Views on ID3D11DeviceContext. Project evidence: Private UAV resource/view creation does not implement or qualify CSSetUnorderedAccessViews; this public row awaits a separate binding implementation."
+    },
+    {
+      "api": "Direct3D 11",
+      "name": "ID3D11DeviceContext::Dispatch",
+      "description": "Dispatch on ID3D11DeviceContext. Project evidence: Private UAV resource/view creation does not implement or qualify Dispatch; compute execution remains unassessed."
     }
   ]
 }

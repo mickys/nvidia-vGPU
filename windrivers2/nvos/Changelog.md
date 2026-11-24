@@ -1,5 +1,18 @@
 # Changelog
 
+## Direct3D 11 · Bounded private UAV resource and view creation
+
+Commit timestamp: 2026-11-24T23:22:04+02:00 · `10b1a2b`
+
+Loaded WDK-typed DDI replay admitted legal UAV-bound buffers and bounded views, preserving ownership and rejection behavior. D3D10 UAV-only and D3D11 constant-buffer plus UAV combinations were rejected. This is private DDI evidence; public COM CreateBuffer/CreateUnorderedAccessView, CSSetUnorderedAccessViews, Dispatch and native GPU writes remain unqualified.
+
+Affected catalog rows:
+
+- [Direct3D 11 · ID3D11Device::CreateBuffer](https://nowlive.ro/nvos/#row=Direct3D%2011/ID3D11Device%3A%3ACreateBuffer)
+- [Direct3D 11 · ID3D11Device::CreateUnorderedAccessView](https://nowlive.ro/nvos/#row=Direct3D%2011/ID3D11Device%3A%3ACreateUnorderedAccessView)
+- [Direct3D 11 · ID3D11DeviceContext::CSSetUnorderedAccessViews](https://nowlive.ro/nvos/#row=Direct3D%2011/ID3D11DeviceContext%3A%3ACSSetUnorderedAccessViews)
+- [Direct3D 11 · ID3D11DeviceContext::Dispatch](https://nowlive.ro/nvos/#row=Direct3D%2011/ID3D11DeviceContext%3A%3ADispatch)
+
 ## OpenCL · Corrected context-from-type validation
 
 Commit timestamp: 2026-11-24T23:19:17+02:00 · `c40fb8d`
