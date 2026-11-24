@@ -3,9 +3,9 @@ r"""QGA helper for the windrivers Windows pool guests on host `edi`.
 
 Subcommands:
   identity <domain> <domain-uuid> <mdev-uuid>  verify live attachment and print disk chain
-  push <domain> <local-dir>              copy every file in local-dir to C:\ProgramData\osvgpu
+  push <domain> <local-dir>              copy staged media or flat files to C:\ProgramData\osvgpu
   pull <domain> <remote-file> <local-file> copy one file from the guest via QGA
-  install <domain>                       run osvgpu-install-wddm.exe against the pushed INF
+  install <domain> [matched-dir]         verify matched media, then run the installer
   device-id <domain>                     print the vGPU PnP instance ID
   restart-device <domain>                pnputil /restart-device on the vGPU
   exec <domain> <path> [args...]         run a guest command, print exit code + output
@@ -30,9 +30,10 @@ import sys
 import time
 import xml.etree.ElementTree as ET
 
-from check_wddm_media import check_media
+from check_wddm_media import MANIFEST, check_media, required_files, verify_manifest
 
 HOST = "edi"
+POWERSHELL = r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe"
 REMOTE_DIR = r"C:\ProgramData\osvgpu"
 TRACE_KEY = r"HKLM\SYSTEM\CurrentControlSet\Services\osvgpu-wddm\Parameters"
 VGPU_INSTANCE_PREFIX = "PCI\\VEN_10DE&DEV_26B1&SUBSYS_170E10DE&"
@@ -138,26 +139,66 @@ def pull_file(domain, remote_path, local_path):
 
 def cmd_push(domain, local_dir):
     directory = Path(local_dir)
-    files = sorted(path for path in directory.iterdir() if path.is_file())
     inf = directory / "osvgpu-wddm.inf"
+    hashes = {}
+    matched = any(path.name.lower() in (MANIFEST.lower(), "wow64")
+                  for path in directory.iterdir())
+    if matched and (not inf.is_file() or inf.is_symlink()):
+        raise RuntimeError(f"{inf}: matched media requires a regular osvgpu-wddm.inf")
     if inf.is_file():
         try:
-            check_media(inf)
+            required = required_files(inf)
+            if matched or any("/" in name for name in required):
+                hashes = verify_manifest(inf, required)
+            else:
+                check_media(inf)
         except (OSError, ValueError) as error:
             raise RuntimeError(f"{inf}: {error}") from error
+    files = sorted(hashes) if hashes else sorted(
+        path.name for path in directory.iterdir() if path.is_file()
+    )
 
-    rc, _, err = guest_exec(domain,
-               "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe",
-               ["-NoProfile", "-NonInteractive", "-Command",
-                f"New-Item -ItemType Directory -Force -Path '{REMOTE_DIR}' | Out-Null"])
+    folders = [REMOTE_DIR]
+    if any(name.startswith("wow64/") for name in hashes):
+        folders.append(REMOTE_DIR + r"\wow64")
+    paths = ", ".join(f"'{path}'" for path in folders)
+    rc, _, err = guest_exec(domain, POWERSHELL, [
+        "-NoProfile", "-NonInteractive", "-Command",
+        f"$ErrorActionPreference = 'Stop'; New-Item -ItemType Directory -Force -Path {paths} | Out-Null",
+    ])
     if rc != 0:
         raise RuntimeError(f"guest staging directory creation failed rc={rc}: {err}")
-    for path in files:
-        n = push_file(domain, path, REMOTE_DIR + "\\" + path.name)
-        print(f"pushed {path.name} ({n} bytes)")
+    for name in files:
+        remote = REMOTE_DIR + "\\" + name.replace("/", "\\")
+        n = push_file(domain, directory / name, remote)
+        print(f"pushed {name} ({n} bytes)")
+    if hashes:
+        verify_received_media(domain, hashes)
 
 
-def cmd_install(domain):
+def verify_received_media(domain, hashes):
+    expected = json.dumps(hashes)
+    script = (
+        "$ErrorActionPreference = 'Stop'; "
+        f"$expected = '{expected}' | ConvertFrom-Json; "
+        "foreach ($member in $expected.PSObject.Properties) { "
+        f"$path = Join-Path '{REMOTE_DIR}' ($member.Name.Replace('/', '\\')); "
+        "if ((Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash -ne $member.Value) "
+        "{ throw \"SHA-256 mismatch: $path\" } }"
+    )
+    rc, _, err = guest_exec(domain, POWERSHELL, ["-NoProfile", "-NonInteractive", "-Command", script])
+    if rc != 0:
+        raise RuntimeError(f"guest staging verification failed rc={rc}: {err}")
+
+
+
+def cmd_install(domain, matched_dir=None):
+    if matched_dir is not None:
+        inf = Path(matched_dir) / "osvgpu-wddm.inf"
+        hashes = verify_manifest(inf, required_files(inf))
+        if "osvgpu-install-wddm.exe" not in hashes:
+            raise ValueError("matched media must include the pinned installer")
+        verify_received_media(domain, hashes)
     rc, out, err = guest_exec(domain, REMOTE_DIR + "\\osvgpu-install-wddm.exe",
                               [REMOTE_DIR + "\\osvgpu-wddm.inf"], timeout=180)
     return report_exec((rc, out, err))
@@ -274,7 +315,7 @@ def main():
     cmd, domain = sys.argv[1], sys.argv[2]
     status = {"identity": lambda: cmd_identity(domain, sys.argv[3], sys.argv[4]),
      "push": lambda: cmd_push(domain, sys.argv[3]),
-     "install": lambda: cmd_install(domain),
+     "install": lambda: cmd_install(domain, *sys.argv[3:]),
      "device-id": lambda: cmd_device_id(domain),
      "restart-device": lambda: cmd_restart_device(domain),
      "traces": lambda: cmd_traces(domain),
