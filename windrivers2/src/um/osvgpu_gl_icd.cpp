@@ -4148,6 +4148,35 @@ void APIENTRY vertex2i(GLint x, GLint y)
     vertex2f(static_cast<GLfloat>(x), static_cast<GLfloat>(y));
 }
 
+void APIENTRY vertex3i(GLint x, GLint y, GLint z)
+{
+    vertex4f(static_cast<GLfloat>(x), static_cast<GLfloat>(y),
+             static_cast<GLfloat>(z), 1.0f);
+}
+
+void APIENTRY vertex4i(GLint x, GLint y, GLint z, GLint w)
+{
+    vertex4f(static_cast<GLfloat>(x), static_cast<GLfloat>(y),
+             static_cast<GLfloat>(z), static_cast<GLfloat>(w));
+}
+
+void APIENTRY vertex2s(GLshort x, GLshort y)
+{
+    vertex2f(static_cast<GLfloat>(x), static_cast<GLfloat>(y));
+}
+
+void APIENTRY vertex3s(GLshort x, GLshort y, GLshort z)
+{
+    vertex3f(static_cast<GLfloat>(x), static_cast<GLfloat>(y),
+             static_cast<GLfloat>(z));
+}
+
+void APIENTRY vertex4s(GLshort x, GLshort y, GLshort z, GLshort w)
+{
+    vertex4f(static_cast<GLfloat>(x), static_cast<GLfloat>(y),
+             static_cast<GLfloat>(z), static_cast<GLfloat>(w));
+}
+
 void APIENTRY vertex2d(GLdouble x, GLdouble y)
 {
     vertex2f(static_cast<GLfloat>(x), static_cast<GLfloat>(y));
@@ -6611,6 +6640,11 @@ const osvgpu_gl_dispatch &dispatch()
         entries.slots[OSVGPU_GL_VERTEX2DV] =
             surface_guarded_proc<vertex_vector<GLdouble, 2>>();
         entries.slots[OSVGPU_GL_VERTEX2I] = surface_guarded_proc<vertex2i>();
+        entries.slots[OSVGPU_GL_VERTEX2IV] =
+            surface_guarded_proc<vertex_vector<GLint, 2>>();
+        entries.slots[OSVGPU_GL_VERTEX2S] = surface_guarded_proc<vertex2s>();
+        entries.slots[OSVGPU_GL_VERTEX2SV] =
+            surface_guarded_proc<vertex_vector<GLshort, 2>>();
         entries.slots[OSVGPU_GL_VERTEX2F] = surface_guarded_proc<vertex2f>();
         entries.slots[OSVGPU_GL_VERTEX2FV] =
             surface_guarded_proc<vertex_vector<GLfloat, 2>>();
@@ -6620,12 +6654,24 @@ const osvgpu_gl_dispatch &dispatch()
         entries.slots[OSVGPU_GL_VERTEX3F] = surface_guarded_proc<vertex3f>();
         entries.slots[OSVGPU_GL_VERTEX3FV] =
             surface_guarded_proc<vertex_vector<GLfloat, 3>>();
+        entries.slots[OSVGPU_GL_VERTEX3I] = surface_guarded_proc<vertex3i>();
+        entries.slots[OSVGPU_GL_VERTEX3IV] =
+            surface_guarded_proc<vertex_vector<GLint, 3>>();
+        entries.slots[OSVGPU_GL_VERTEX3S] = surface_guarded_proc<vertex3s>();
+        entries.slots[OSVGPU_GL_VERTEX3SV] =
+            surface_guarded_proc<vertex_vector<GLshort, 3>>();
         entries.slots[OSVGPU_GL_VERTEX4D] = surface_guarded_proc<vertex4d>();
         entries.slots[OSVGPU_GL_VERTEX4DV] =
             surface_guarded_proc<vertex_vector<GLdouble, 4>>();
         entries.slots[OSVGPU_GL_VERTEX4F] = surface_guarded_proc<vertex4f>();
         entries.slots[OSVGPU_GL_VERTEX4FV] =
             surface_guarded_proc<vertex_vector<GLfloat, 4>>();
+        entries.slots[OSVGPU_GL_VERTEX4I] = surface_guarded_proc<vertex4i>();
+        entries.slots[OSVGPU_GL_VERTEX4IV] =
+            surface_guarded_proc<vertex_vector<GLint, 4>>();
+        entries.slots[OSVGPU_GL_VERTEX4S] = surface_guarded_proc<vertex4s>();
+        entries.slots[OSVGPU_GL_VERTEX4SV] =
+            surface_guarded_proc<vertex_vector<GLshort, 4>>();
         entries.slots[OSVGPU_GL_CLEAR] = surface_guarded_proc<clear>();
         entries.slots[OSVGPU_GL_CLEAR_INDEX] = surface_guarded_proc<clear_index>();
         entries.slots[OSVGPU_GL_CLEAR_COLOR] = surface_guarded_proc<clear_color>();
