@@ -199,7 +199,17 @@ static inline NTSTATUS osvgpu_submit_probe_copy(osvgpu_wddm_probe_state &state,
     render.hContext = state.context;
     render.CommandLength = sizeof(copy);
     render.AllocationCount = 2;
+    render.NewCommandBufferSize = sizeof(copy);
+    render.NewAllocationListSize = 2;
     NTSTATUS status = calls.render(&render);
+    if (status == STATUS_SUCCESS) {
+        /* These are in/out fields. The old views belong to the submitted
+         * work even if signaling or readback subsequently fails. */
+        state.command_buffer = render.pNewCommandBuffer;
+        state.command_buffer_bytes = render.NewCommandBufferSize;
+        state.allocation_list = render.pNewAllocationList;
+        state.allocation_list_size = render.NewAllocationListSize;
+    }
     if (status == STATUS_SUCCESS) {
         D3DKMT_SIGNALSYNCHRONIZATIONOBJECTFROMGPU2 signal{};
         signal.BroadcastContextCount = 1;

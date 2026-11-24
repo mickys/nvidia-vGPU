@@ -25,7 +25,26 @@ static bool fail_cleanup;
 static bool disable_copy, short_context, bad_readback, skip_signal, busy_destination;
 static osvgpu_wddm_buffer_copy command;
 static D3DDDI_ALLOCATIONLIST refs[2];
+static osvgpu_wddm_buffer_copy command_next, command_final;
+static D3DDDI_ALLOCATIONLIST refs_next[2], refs_final[2];
+static osvgpu_wddm_buffer_copy *active_command = &command;
+static D3DDDI_ALLOCATIONLIST *active_refs = refs;
+static UINT render_round;
+static bool short_next_buffers;
 static unsigned char cpu_mapping[osvgpu_probe_buffer_bytes];
+struct device_allocator_state { UINT allocated, freed; };
+static VKAPI_ATTR void *VKAPI_CALL device_allocate(void *context, size_t bytes,
+    size_t alignment, VkSystemAllocationScope scope)
+{
+    assert(scope == VK_SYSTEM_ALLOCATION_SCOPE_DEVICE && alignment <= alignof(void *));
+    ++static_cast<device_allocator_state *>(context)->allocated;
+    return std::malloc(bytes);
+}
+static VKAPI_ATTR void VKAPI_CALL device_free(void *context, void *memory)
+{
+    ++static_cast<device_allocator_state *>(context)->freed;
+    std::free(memory);
+}
 
 static NTSTATUS APIENTRY open_adapter(const D3DKMT_OPENADAPTERFROMLUID *args)
 {
@@ -71,6 +90,9 @@ static NTSTATUS APIENTRY create_context(D3DKMT_CREATECONTEXT *args)
     assert(!args->pPrivateDriverData && !args->PrivateDriverDataSize);
     if (missing_handle != 'C')
         args->hContext = 33;
+    active_command = &command;
+    active_refs = refs;
+    render_round = 0;
     args->pCommandBuffer = &command;
     args->CommandBufferSize = short_context ? sizeof(command) - 1 : sizeof(command);
     args->pAllocationList = refs;
@@ -162,15 +184,30 @@ static NTSTATUS APIENTRY render(D3DKMT_RENDER *args)
     const D3DKMT_RENDERFLAGS flags{};
     assert(!std::memcmp(&args->Flags, &flags, sizeof(flags)));
     assert(!args->CommandOffset && args->CommandLength == sizeof(command));
-    assert(command.magic == OSVGPU_WDDM_COMMAND_MAGIC && command.version == OSVGPU_WDDM_COMMAND_VERSION);
-    assert(command.size == sizeof(command) && command.operation == OSVGPU_WDDM_COMMAND_COPY_BUFFER);
-    assert(!command.source_offset && !command.destination_offset && command.bytes == sizeof(cpu_mapping));
-    assert(refs[0].hAllocation == 44 && !refs[0].Value);
-    assert(refs[1].hAllocation == 45 && refs[1].Value == 1);
+    assert(args->NewCommandBufferSize == sizeof(command) && args->NewAllocationListSize == 2);
+    assert(active_command->magic == OSVGPU_WDDM_COMMAND_MAGIC &&
+        active_command->version == OSVGPU_WDDM_COMMAND_VERSION);
+    assert(active_command->size == sizeof(command) && active_command->operation == OSVGPU_WDDM_COMMAND_COPY_BUFFER);
+    assert(!active_command->source_offset && !active_command->destination_offset &&
+        active_command->bytes == sizeof(cpu_mapping));
+    assert(active_refs[0].hAllocation == 44 && !active_refs[0].Value);
+    assert(active_refs[1].hAllocation == 45 && active_refs[1].Value == 1);
     check_backing(0, MEM_COMMIT);
     check_backing(1, MEM_COMMIT);
     assert(std::memcmp(backing_pages[0], backing_pages[1], sizeof(cpu_mapping)) != 0);
-    return fail == 'R' ? STATUS_ACCESS_DENIED : STATUS_SUCCESS;
+    if (fail == 'R') return STATUS_ACCESS_DENIED;
+    if (!render_round++) {
+        args->pNewCommandBuffer = &command_next;
+        args->pNewAllocationList = refs_next;
+    } else {
+        args->pNewCommandBuffer = &command_final;
+        args->pNewAllocationList = refs_final;
+    }
+    args->NewCommandBufferSize = short_next_buffers ? sizeof(command) - 1 : sizeof(command);
+    args->NewAllocationListSize = short_next_buffers ? 1 : 2;
+    active_command = static_cast<osvgpu_wddm_buffer_copy *>(args->pNewCommandBuffer);
+    active_refs = args->pNewAllocationList;
+    return STATUS_SUCCESS;
 }
 
 static NTSTATUS APIENTRY signal(const D3DKMT_SIGNALSYNCHRONIZATIONOBJECTFROMGPU2 *args)
@@ -273,6 +310,55 @@ int main()
         trace == "AQa");
     disable_copy = false;
 
+    const auto open_populated_queue = [&] {
+        trace.clear();
+        assert(osvgpu_open_wddm_transfer_queue(luid, queue, queue_context,
+            fixture_wddm_calls) == STATUS_SUCCESS && trace == "AQDC");
+        for (UINT i = 0; i < 2; ++i) {
+            auto &buffer = queue.buffers[i];
+            buffer.backing = VirtualAlloc(nullptr, osvgpu_probe_buffer_bytes,
+                MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+            assert(buffer.backing);
+            auto *bytes = static_cast<unsigned char *>(buffer.backing);
+            for (UINT j = 0; j < osvgpu_probe_buffer_bytes; ++j)
+                bytes[j] = i ? static_cast<unsigned char>(~osvgpu_probe_pattern(j)) :
+                    osvgpu_probe_pattern(j);
+            assert(osvgpu_create_probe_buffer(queue.device, buffer.backing,
+                buffer.allocation, buffer.owned, fixture_wddm_calls) == STATUS_SUCCESS);
+        }
+        assert(trace == "AQDCST");
+    };
+    open_populated_queue();
+    fail = 'F';
+    assert(osvgpu_submit_probe_copy(queue, fixture_wddm_calls) == STATUS_NOT_SUPPORTED);
+    assert(queue.command_buffer == &command_next && queue.allocation_list == refs_next &&
+        queue.command_buffer_bytes == sizeof(command) && queue.allocation_list_size == 2);
+    const auto first_command = command;
+    D3DDDI_ALLOCATIONLIST first_refs[2];
+    std::memcpy(first_refs, refs, sizeof(first_refs));
+    fail = 0;
+    assert(osvgpu_submit_probe_copy(queue, fixture_wddm_calls) == STATUS_SUCCESS);
+    assert(queue.command_buffer == &command_final && queue.allocation_list == refs_final &&
+        !std::memcmp(&first_command, &command, sizeof(command)) &&
+        !std::memcmp(first_refs, refs, sizeof(refs)));
+    assert(osvgpu_cleanup_wddm_probe(queue, fixture_wddm_calls) == STATUS_SUCCESS &&
+        !queue.pending());
+
+    open_populated_queue();
+    short_next_buffers = true;
+    fail = 'F';
+    assert(osvgpu_submit_probe_copy(queue, fixture_wddm_calls) == STATUS_NOT_SUPPORTED);
+    assert(queue.command_buffer == &command_next && queue.allocation_list == refs_next &&
+        queue.command_buffer_bytes == sizeof(command) - 1 && queue.allocation_list_size == 1);
+    const auto short_trace = trace;
+    const auto short_command = command_next;
+    assert(osvgpu_submit_probe_copy(queue, fixture_wddm_calls) == STATUS_NOT_SUPPORTED &&
+        trace == short_trace && !std::memcmp(&short_command, &command_next, sizeof(command_next)));
+    fail = 0;
+    short_next_buffers = false;
+    assert(osvgpu_cleanup_wddm_probe(queue, fixture_wddm_calls) == STATUS_SUCCESS &&
+        !queue.pending());
+
     const HMODULE module = GetModuleHandleW(nullptr);
     const auto probe = reinterpret_cast<NTSTATUS (WINAPI *)(VkInstance, LUID)>(
         reinterpret_cast<void *>(GetProcAddress(module, "osvgpu_vulkan_probe_wddm")));
@@ -286,6 +372,120 @@ int main()
     assert(create && create(&create_info, nullptr, &instance) == VK_SUCCESS);
     const auto destroy = reinterpret_cast<PFN_vkDestroyInstance>(gipa(instance, "vkDestroyInstance"));
     assert(destroy);
+    const auto adapter_devices = reinterpret_cast<VkResult (VKAPI_PTR *)(
+        VkInstance, LUID, uint32_t *, VkPhysicalDevice *)>(
+        gipa(nullptr, "vk_icdEnumerateAdapterPhysicalDevices"));
+    const auto enumerate = reinterpret_cast<PFN_vkEnumeratePhysicalDevices>(
+        gipa(instance, "vkEnumeratePhysicalDevices"));
+    const auto create_device_api = reinterpret_cast<PFN_vkCreateDevice>(
+        gipa(instance, "vkCreateDevice"));
+    const auto gdpa = reinterpret_cast<PFN_vkGetDeviceProcAddr>(
+        gipa(instance, "vkGetDeviceProcAddr"));
+    assert(adapter_devices && enumerate && create_device_api && gdpa);
+    uint32_t physical_count = 7;
+    assert(enumerate(instance, &physical_count, nullptr) == VK_SUCCESS && !physical_count);
+    const LUID wrong_luid{luid.LowPart + 1, luid.HighPart};
+    assert(adapter_devices(instance, wrong_luid, &physical_count, nullptr) == VK_SUCCESS &&
+        !physical_count);
+    disable_copy = true;
+    assert(adapter_devices(instance, luid, &physical_count, nullptr) == VK_SUCCESS &&
+        !physical_count);
+    disable_copy = false;
+    assert(adapter_devices(instance, luid, &physical_count, nullptr) == VK_SUCCESS &&
+        physical_count == 1);
+    VkPhysicalDevice physical{};
+    physical_count = 1;
+    assert(adapter_devices(instance, luid, &physical_count, &physical) == VK_SUCCESS &&
+        physical_count == 1 && physical && valid_loader_magic_value(physical));
+    const auto families = reinterpret_cast<PFN_vkGetPhysicalDeviceQueueFamilyProperties>(
+        gipa(instance, "vkGetPhysicalDeviceQueueFamilyProperties"));
+    VkQueueFamilyProperties family{};
+    uint32_t family_count = 1;
+    families(physical, &family_count, &family);
+    assert(family_count == 1 && family.queueFlags == VK_QUEUE_TRANSFER_BIT &&
+        family.queueCount == 1);
+    const float priority = 1.0f;
+    VkDeviceQueueCreateInfo queue_info{};
+    queue_info.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
+    queue_info.queueCount = 1;
+    queue_info.pQueuePriorities = &priority;
+    VkDeviceCreateInfo device_info{};
+    device_info.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
+    device_info.queueCreateInfoCount = 1;
+    device_info.pQueueCreateInfos = &queue_info;
+    VkDevice vk_device{};
+    queue_info.queueFamilyIndex = 1;
+    assert(create_device_api(physical, &device_info, nullptr, &vk_device) ==
+        VK_ERROR_INITIALIZATION_FAILED && !vk_device);
+    queue_info.queueFamilyIndex = 0;
+    queue_info.queueCount = 2;
+    assert(create_device_api(physical, &device_info, nullptr, &vk_device) ==
+        VK_ERROR_INITIALIZATION_FAILED && !vk_device);
+    queue_info.queueCount = 1;
+    device_allocator_state device_memory{};
+    VkAllocationCallbacks device_callbacks{};
+    device_callbacks.pUserData = &device_memory;
+    device_callbacks.pfnAllocation = device_allocate;
+    device_callbacks.pfnFree = device_free;
+    trace.clear();
+    assert(create_device_api(physical, &device_info, &device_callbacks, &vk_device) == VK_SUCCESS &&
+        vk_device && trace == "AQDC" && valid_loader_magic_value(vk_device));
+    const auto get_queue = reinterpret_cast<PFN_vkGetDeviceQueue>(gdpa(vk_device, "vkGetDeviceQueue"));
+    const auto get_queue2 = reinterpret_cast<PFN_vkGetDeviceQueue2>(gdpa(vk_device, "vkGetDeviceQueue2"));
+    const auto destroy_device_api = reinterpret_cast<PFN_vkDestroyDevice>(
+        gdpa(vk_device, "vkDestroyDevice"));
+    assert(get_queue && get_queue2 && destroy_device_api &&
+        !gdpa(vk_device, "vkQueueSubmit"));
+    VkQueue vk_queue{};
+    get_queue(vk_device, 0, 0, &vk_queue);
+    assert(vk_queue && valid_loader_magic_value(vk_queue));
+    VkQueue again{};
+    get_queue(vk_device, 0, 0, &again);
+    assert(again == vk_queue);
+    get_queue(vk_device, 1, 0, &again); assert(!again);
+    get_queue(vk_device, 0, 1, &again); assert(!again);
+    VkDeviceQueueInfo2 queue_info2{};
+    queue_info2.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_INFO_2;
+    get_queue2(vk_device, &queue_info2, &again); assert(again == vk_queue);
+    queue_info2.queueIndex = 1;
+    get_queue2(vk_device, &queue_info2, &again); assert(!again);
+    VkDevice sibling{};
+    assert(create_device_api(physical, &device_info, &device_callbacks, &sibling) == VK_SUCCESS &&
+        sibling && sibling != vk_device && device_memory.allocated == 2);
+    VkQueue sibling_queue{};
+    get_queue(sibling, 0, 0, &sibling_queue);
+    assert(sibling_queue && sibling_queue != vk_queue);
+    fail = 'c';
+    destroy_device_api(vk_device, nullptr);
+    assert(device_memory.freed == 1 && trace == "AQDCAQDCc");
+    fail = 0;
+    trace.clear();
+    VkDevice successor{};
+    assert(create_device_api(physical, &device_info, &device_callbacks, &successor) == VK_SUCCESS &&
+        successor && trace == "cdaAQDC" && device_memory.allocated == 3 &&
+        device_memory.freed == 1);
+    get_queue(sibling, 0, 0, &again);
+    assert(again == sibling_queue);
+    destroy_device_api(successor, nullptr);
+    destroy_device_api(sibling, nullptr);
+    assert(device_memory.freed == 3 && trace == "cdaAQDCcdacda");
+
+    short_context = true;
+    fail = 'c';
+    trace.clear();
+    VkDevice rejected{};
+    assert(create_device_api(physical, &device_info, &device_callbacks, &rejected) ==
+        VK_ERROR_INITIALIZATION_FAILED && !rejected && trace == "AQDCc" &&
+        device_memory.allocated == 4 && device_memory.freed == 4);
+    short_context = false;
+    fail = 0;
+    trace.clear();
+    VkDevice recovered{};
+    assert(create_device_api(physical, &device_info, &device_callbacks, &recovered) == VK_SUCCESS &&
+        recovered && trace == "cdaAQDC");
+    destroy_device_api(recovered, nullptr);
+    assert(device_memory.allocated == 5 && device_memory.freed == 5 &&
+        trace == "cdaAQDCcda");
     const LUID other_luid{luid.LowPart, luid.HighPart + 1};
     const auto run = [&](NTSTATUS expected, const char *order) {
         trace.clear();

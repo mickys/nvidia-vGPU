@@ -22,14 +22,103 @@
 #include <cstring>
 #include <new>
 
+struct VkInstance_T;
+struct VkPhysicalDevice_T {
+    VK_LOADER_DATA loader;
+    VkInstance_T *instance;
+#ifdef _WIN32
+    LUID luid;
+#endif
+};
+
 struct VkInstance_T {
     VK_LOADER_DATA loader;
     VkAllocationCallbacks allocator;
     bool properties2_enabled;
+    VkPhysicalDevice_T controlled_physical;
 #ifdef _WIN32
     IDXGIFactory1 *factory;
 #endif
 };
+
+#ifdef _WIN32
+struct VkDevice_T;
+struct VkQueue_T {
+    VK_LOADER_DATA loader;
+    VkDevice_T *owner;
+    uint32_t family, index;
+};
+struct osvgpu_transfer_owner {
+    osvgpu_wddm_probe_state backend;
+    osvgpu_transfer_owner *next;
+};
+struct VkDevice_T {
+    VK_LOADER_DATA loader;
+    VkPhysicalDevice physical;
+    VkAllocationCallbacks allocator;
+    osvgpu_transfer_owner *transfer;
+    VkQueue_T queue;
+};
+
+#ifdef OSVGPU_WDDM_FIXTURE
+extern bool fixture_wddm_candidate(LUID);
+extern const osvgpu_wddm_calls fixture_wddm_calls;
+#endif
+static const osvgpu_wddm_calls &transfer_calls()
+{
+#ifdef OSVGPU_WDDM_FIXTURE
+    return fixture_wddm_calls;
+#else
+    static const osvgpu_wddm_calls calls{
+        D3DKMTOpenAdapterFromLuid, D3DKMTQueryAdapterInfo, D3DKMTCreateDevice,
+        D3DKMTCreateContext, D3DKMTCreateAllocation, D3DKMTDestroyAllocation2,
+        D3DKMTDestroyContext, D3DKMTDestroyDevice, D3DKMTCloseAdapter,
+        D3DKMTRender, D3DKMTSignalSynchronizationObjectFromGpu2, D3DKMTLock, D3DKMTUnlock
+    };
+    return calls;
+#endif
+}
+
+static SRWLOCK pending_transfer_lock = SRWLOCK_INIT;
+static osvgpu_transfer_owner *pending_transfers;
+
+static void retry_pending_transfers()
+{
+    AcquireSRWLockExclusive(&pending_transfer_lock);
+    auto **link = &pending_transfers;
+    while (*link) {
+        auto *owner = *link;
+        osvgpu_cleanup_wddm_probe(owner->backend, transfer_calls());
+        if (owner->backend.pending()) {
+            link = &owner->next;
+        } else {
+            *link = owner->next;
+            std::free(owner);
+        }
+    }
+    ReleaseSRWLockExclusive(&pending_transfer_lock);
+}
+
+static void retire_transfer(osvgpu_transfer_owner *owner)
+{
+    if (!owner) return;
+    osvgpu_cleanup_wddm_probe(owner->backend, transfer_calls());
+    if (!owner->backend.pending()) {
+        std::free(owner);
+        return;
+    }
+    // A failed teardown survives the Vulkan handle and its caller allocator.
+    // Pin the ICD so a later valid entry can retry the KMT handles.
+    HMODULE module{};
+    GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+        GET_MODULE_HANDLE_EX_FLAG_PIN,
+        reinterpret_cast<LPCWSTR>(&pending_transfer_lock), &module);
+    AcquireSRWLockExclusive(&pending_transfer_lock);
+    owner->next = pending_transfers;
+    pending_transfers = owner;
+    ReleaseSRWLockExclusive(&pending_transfer_lock);
+}
+#endif
 
 // Interface 6 introduces the Windows LUID callback. Interface 7 also
 // permits discovery of the loader ABI functions through ICD GIPA.
@@ -111,6 +200,8 @@ static VKAPI_ATTR VkResult VKAPI_CALL create_instance(
 
     auto *instance = new (storage) VkInstance_T{};
     set_loader_magic_value(instance);
+    set_loader_magic_value(&instance->controlled_physical);
+    instance->controlled_physical.instance = instance;
     instance->properties2_enabled = properties2_enabled;
     if (allocator)
         instance->allocator = *allocator;
@@ -149,6 +240,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL enumerate_physical_devices(
 // Match the same adapter identity as the WGL ICD, including the exact LUID
 // supplied by the loader. Only a future execution-capable backend may publish
 // a physical device for a candidate.
+#ifndef OSVGPU_WDDM_FIXTURE
 static IDXGIAdapter1 *find_wddm_candidate(IDXGIFactory1 *factory, LUID luid)
 {
     if (!factory)
@@ -162,6 +254,7 @@ static IDXGIAdapter1 *find_wddm_candidate(IDXGIFactory1 *factory, LUID luid)
     }
     return nullptr;
 }
+#endif
 
 // Keep pending cleanup independent of the Vulkan instance used to start it.
 static SRWLOCK wddm_probe_lock = SRWLOCK_INIT;
@@ -219,9 +312,28 @@ extern "C" ICD_EXPORT VKAPI_ATTR VkResult VKAPI_CALL
 vk_icdEnumerateAdapterPhysicalDevices(VkInstance instance, LUID luid,
                                      uint32_t *count, VkPhysicalDevice *devices)
 {
+    if (!instance || !count) return VK_ERROR_INITIALIZATION_FAILED;
+#ifdef OSVGPU_WDDM_FIXTURE
+    if (!fixture_wddm_candidate(luid)) { *count = 0; return VK_SUCCESS; }
+    // The controlled adapter becomes visible only after the exact transfer
+    // backend has submitted and read back a copy through the KMT queue.
+    osvgpu_wddm_probe_state probe{};
+    if (osvgpu_probe_wddm_queue(luid, probe, transfer_calls()) != STATUS_SUCCESS) {
+        *count = 0;
+        return VK_SUCCESS;
+    }
+    instance->controlled_physical.luid = luid;
+    if (!devices) { *count = 1; return VK_SUCCESS; }
+    if (!*count) return VK_INCOMPLETE;
+    devices[0] = &instance->controlled_physical;
+    *count = 1;
+    return VK_SUCCESS;
+#else
+    (void)devices;
     if (auto *candidate = find_wddm_candidate(instance->factory, luid))
         candidate->Release();
     return enumerate_physical_devices(instance, count, devices);
+#endif
 }
 #endif
 
@@ -252,8 +364,22 @@ static VKAPI_ATTR VkResult VKAPI_CALL get_image_format_properties(
 }
 
 static VKAPI_ATTR void VKAPI_CALL get_queue_family_properties(
-    VkPhysicalDevice, uint32_t *count, VkQueueFamilyProperties *)
+    VkPhysicalDevice physical, uint32_t *count, VkQueueFamilyProperties *out)
 {
+#if defined(_WIN32) && defined(OSVGPU_WDDM_FIXTURE)
+    if (physical && physical == &physical->instance->controlled_physical) {
+        if (!out) { *count = 1; return; }
+        if (!*count) return;
+        out[0] = {};
+        out[0].queueFlags = VK_QUEUE_TRANSFER_BIT;
+        out[0].queueCount = 1;
+        out[0].minImageTransferGranularity = {1, 1, 1};
+        *count = 1;
+        return;
+    }
+#else
+    (void)physical; (void)out;
+#endif
     *count = 0;
 }
 
@@ -282,10 +408,85 @@ static VKAPI_ATTR VkResult VKAPI_CALL enumerate_device_layers(
     return enumerate_instance_layers(count, nullptr);
 }
 
-static VKAPI_ATTR VkResult VKAPI_CALL create_device(
-    VkPhysicalDevice, const VkDeviceCreateInfo *, const VkAllocationCallbacks *, VkDevice *out)
+#ifdef _WIN32
+static VKAPI_ATTR void VKAPI_CALL get_device_queue(VkDevice device,
+    uint32_t family, uint32_t index, VkQueue *out)
 {
+    if (!out) return;
+    *out = device && family == 0 && index == 0 ? &device->queue : VK_NULL_HANDLE;
+}
+
+static VKAPI_ATTR void VKAPI_CALL get_device_queue2(VkDevice device,
+    const VkDeviceQueueInfo2 *info, VkQueue *out)
+{
+    if (!out) return;
     *out = VK_NULL_HANDLE;
+    if (info && info->sType == VK_STRUCTURE_TYPE_DEVICE_QUEUE_INFO_2 &&
+        !info->pNext && !info->flags)
+        get_device_queue(device, info->queueFamilyIndex, info->queueIndex, out);
+}
+
+static VKAPI_ATTR void VKAPI_CALL destroy_device(VkDevice device,
+    const VkAllocationCallbacks *)
+{
+    if (!device) return;
+    retire_transfer(device->transfer);
+    const VkAllocationCallbacks allocator = device->allocator;
+    device->~VkDevice_T();
+    if (allocator.pfnFree) allocator.pfnFree(allocator.pUserData, device);
+    else std::free(device);
+}
+#endif
+
+static VKAPI_ATTR VkResult VKAPI_CALL create_device(
+    VkPhysicalDevice physical, const VkDeviceCreateInfo *info,
+    const VkAllocationCallbacks *allocator, VkDevice *out)
+{
+    if (!out) return VK_ERROR_INITIALIZATION_FAILED;
+    *out = VK_NULL_HANDLE;
+#ifdef _WIN32
+    if (!physical || !physical->instance ||
+        physical != &physical->instance->controlled_physical ||
+        !info || info->sType != VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO || info->pNext ||
+        info->flags || info->enabledLayerCount || info->enabledExtensionCount ||
+        info->queueCreateInfoCount != 1 || !info->pQueueCreateInfos)
+        return VK_ERROR_INITIALIZATION_FAILED;
+    const VkDeviceQueueCreateInfo &q = info->pQueueCreateInfos[0];
+    if (q.sType != VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO || q.pNext || q.flags ||
+        q.queueFamilyIndex || q.queueCount != 1 || !q.pQueuePriorities ||
+        !(q.pQueuePriorities[0] >= 0.0f && q.pQueuePriorities[0] <= 1.0f))
+        return VK_ERROR_INITIALIZATION_FAILED;
+    const VkPhysicalDeviceFeatures none{};
+    if (info->pEnabledFeatures && std::memcmp(info->pEnabledFeatures, &none, sizeof(none)))
+        return VK_ERROR_FEATURE_NOT_PRESENT;
+    if (allocator && (!allocator->pfnAllocation || !allocator->pfnFree))
+        return VK_ERROR_INITIALIZATION_FAILED;
+    retry_pending_transfers();
+    auto *transfer = static_cast<osvgpu_transfer_owner *>(std::calloc(1, sizeof(osvgpu_transfer_owner)));
+    if (!transfer) return VK_ERROR_OUT_OF_HOST_MEMORY;
+    void *storage = allocator ? allocator->pfnAllocation(allocator->pUserData,
+        sizeof(VkDevice_T), alignof(VkDevice_T), VK_SYSTEM_ALLOCATION_SCOPE_DEVICE) :
+        std::malloc(sizeof(VkDevice_T));
+    if (!storage) { std::free(transfer); return VK_ERROR_OUT_OF_HOST_MEMORY; }
+    auto *device = new (storage) VkDevice_T{};
+    set_loader_magic_value(device);
+    set_loader_magic_value(&device->queue);
+    device->physical = physical;
+    device->transfer = transfer;
+    device->queue.owner = device;
+    if (allocator) device->allocator = *allocator;
+    D3DKMT_CREATECONTEXT context{};
+    const NTSTATUS status = osvgpu_open_wddm_transfer_queue(physical->luid,
+        transfer->backend, context, transfer_calls());
+    if (status != STATUS_SUCCESS) {
+        destroy_device(device, allocator);
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    *out = device;
+#else
+    (void)physical; (void)info; (void)allocator;
+#endif
+    if (*out) return VK_SUCCESS;
     return VK_ERROR_INITIALIZATION_FAILED;
 }
 
@@ -348,8 +549,20 @@ static VKAPI_ATTR void VKAPI_CALL get_sparse_image_format_properties2(
     *count = written;
 }
 
-static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL get_device_proc_addr(VkDevice, const char *)
+static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL get_device_proc_addr(
+    VkDevice device, const char *name)
 {
+#ifdef _WIN32
+    if (!device || !name) return nullptr;
+    if (!std::strcmp(name, "vkDestroyDevice"))
+        return reinterpret_cast<PFN_vkVoidFunction>(destroy_device);
+    if (!std::strcmp(name, "vkGetDeviceQueue"))
+        return reinterpret_cast<PFN_vkVoidFunction>(get_device_queue);
+    if (!std::strcmp(name, "vkGetDeviceQueue2"))
+        return reinterpret_cast<PFN_vkVoidFunction>(get_device_queue2);
+#else
+    (void)device; (void)name;
+#endif
     return nullptr;
 }
 
