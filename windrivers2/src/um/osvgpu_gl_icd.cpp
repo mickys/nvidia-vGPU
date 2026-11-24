@@ -4691,6 +4691,37 @@ void APIENTRY rect_i(GLint x1, GLint y1, GLint x2, GLint y2)
               static_cast<GLfloat>(x2), static_cast<GLfloat>(y2));
 }
 
+void APIENTRY rect_d(GLdouble x1, GLdouble y1, GLdouble x2, GLdouble y2)
+{
+    rectangle(static_cast<GLfloat>(x1), static_cast<GLfloat>(y1),
+              static_cast<GLfloat>(x2), static_cast<GLfloat>(y2));
+}
+
+void APIENTRY rect_s(GLshort x1, GLshort y1, GLshort x2, GLshort y2)
+{
+    rect_i(x1, y1, x2, y2);
+}
+
+void APIENTRY rect_dv(const GLdouble *a, const GLdouble *b)
+{
+    rect_d(a[0], a[1], b[0], b[1]);
+}
+
+void APIENTRY rect_fv(const GLfloat *a, const GLfloat *b)
+{
+    rectangle(a[0], a[1], b[0], b[1]);
+}
+
+void APIENTRY rect_iv(const GLint *a, const GLint *b)
+{
+    rect_i(a[0], a[1], b[0], b[1]);
+}
+
+void APIENTRY rect_sv(const GLshort *a, const GLshort *b)
+{
+    rect_s(a[0], a[1], b[0], b[1]);
+}
+
 void APIENTRY clear_index(GLfloat value)
 {
     if (outside_primitive() && !record_list_command({ListOp::clear_index, 0, 0, {value}}))
@@ -6097,8 +6128,14 @@ const osvgpu_gl_dispatch &dispatch()
         entries.slots[OSVGPU_GL_POLYGON_STIPPLE] = surface_guarded_proc<polygon_stipple>();
         entries.slots[OSVGPU_GL_GET_POLYGON_STIPPLE] = surface_guarded_proc<get_polygon_stipple>();
         entries.slots[OSVGPU_GL_BITMAP] = surface_guarded_proc<bitmap>();
+        entries.slots[OSVGPU_GL_RECTD] = surface_guarded_proc<rect_d>();
+        entries.slots[OSVGPU_GL_RECTDV] = surface_guarded_proc<rect_dv>();
         entries.slots[OSVGPU_GL_RECTF] = surface_guarded_proc<rectangle>();
+        entries.slots[OSVGPU_GL_RECTFV] = surface_guarded_proc<rect_fv>();
         entries.slots[OSVGPU_GL_RECTI] = surface_guarded_proc<rect_i>();
+        entries.slots[OSVGPU_GL_RECTIV] = surface_guarded_proc<rect_iv>();
+        entries.slots[OSVGPU_GL_RECTS] = surface_guarded_proc<rect_s>();
+        entries.slots[OSVGPU_GL_RECTSV] = surface_guarded_proc<rect_sv>();
         entries.slots[OSVGPU_GL_RASTER_POS2F] = surface_guarded_proc<raster_pos2f>();
         entries.slots[OSVGPU_GL_RASTER_POS2I] = surface_guarded_proc<raster_pos2i>();
         entries.slots[OSVGPU_GL_RASTER_POS3I] = surface_guarded_proc<raster_pos3i>();

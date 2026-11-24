@@ -82,6 +82,12 @@ GL(coord, void, (GLfloat s, GLfloat t), (s,t), TEX_COORD2F)
 GL(vertex, void, (GLfloat x, GLfloat y), (x,y), VERTEX2F)
 GL(read_pixel, void, (GLint x, GLint y, GLsizei w, GLsizei h, GLenum f, GLenum t, void *p),
    (x,y,w,h,f,t,p), READ_PIXELS)
+GL(rect_d, void, (GLdouble x, GLdouble y, GLdouble xx, GLdouble yy), (x,y,xx,yy), RECTD)
+GL(rect_dv, void, (const GLdouble *a, const GLdouble *b), (a,b), RECTDV)
+GL(rect_fv, void, (const GLfloat *a, const GLfloat *b), (a,b), RECTFV)
+GL(rect_iv, void, (const GLint *a, const GLint *b), (a,b), RECTIV)
+GL(rect_s, void, (GLshort x, GLshort y, GLshort xx, GLshort yy), (x,y,xx,yy), RECTS)
+GL(rect_sv, void, (const GLshort *a, const GLshort *b), (a,b), RECTSV)
 
 static void expect_error(GLenum expected)
 {
@@ -164,6 +170,96 @@ static const GLubyte atlas_encoded[4][4] = {
     {137, 0, 0, 96}, {0, 0, 188, 192}, {0, 255, 0, 64}, {225, 225, 99, 255}
 };
 static const GLubyte white[4] = {255, 255, 255, 255};
+static const GLubyte black[4] = {0, 0, 0, 0};
+
+static void rectangle_state(void)
+{
+    const unsigned slots[] = {OSVGPU_GL_RECTD, OSVGPU_GL_RECTDV, OSVGPU_GL_RECTFV,
+                              OSVGPU_GL_RECTIV, OSVGPU_GL_RECTS, OSVGPU_GL_RECTSV};
+    for (unsigned i = 0; i < sizeof(slots)/sizeof(slots[0]); ++i)
+        CHECK(table->slots[slots[i]] && table->slots[slots[i]] != table->slots[OSVGPU_GL_RECTD - 1]);
+    const GLdouble d[2] = {0, 0};
+    const GLfloat f[2] = {0, 0};
+    const GLint iv[2] = {0, 0};
+    const GLshort s[2] = {0, 0};
+    new_list(93, GL_COMPILE);
+    rect_d(0, 0, 1, 1);
+    rect_dv(d, d);
+    rect_fv(f, f);
+    rect_iv(iv, iv);
+    rect_s(0, 0, 1, 1);
+    rect_sv(s, s);
+    end_list();
+    expect_error(GL_NO_ERROR);
+    begin(GL_POINTS);
+    rect_d(0, 0, 1, 1);
+    expect_error(GL_INVALID_OPERATION);
+    rect_dv(d, d);
+    expect_error(GL_INVALID_OPERATION);
+    rect_fv(f, f);
+    expect_error(GL_INVALID_OPERATION);
+    rect_iv(iv, iv);
+    expect_error(GL_INVALID_OPERATION);
+    rect_s(0, 0, 1, 1);
+    expect_error(GL_INVALID_OPERATION);
+    rect_sv(s, s);
+    expect_error(GL_INVALID_OPERATION);
+    end();
+    expect_error(GL_NO_ERROR);
+}
+
+static void rectangles(void)
+{
+    const GLdouble d0[2] = {-0.75, -0.75}, d1[2] = {-0.25, -0.25};
+    const GLfloat f0[2] = {0.25f, -0.75f}, f1[2] = {0.75f, -0.25f};
+    const GLint i0[2] = {1, 1}, i1[2] = {0, 0};
+    const GLshort s0[2] = {-1, 1}, s1[2] = {0, 0};
+    viewport(0, 0, 64, 64);
+    clear_color(0, 0, 0, 0);
+    clear(GL_COLOR_BUFFER_BIT);
+    color(1, 1, 1, 1);
+    rect_dv(d0, d1);
+    rect_fv(f0, f1);
+    rect_iv(i0, i1);
+    rect_sv(s0, s1);
+    expect_error(GL_NO_ERROR);
+    pixel("rectdv", 12, 12, white, 0);
+    pixel("rectfv", 44, 12, white, 0);
+    pixel("rectiv reverse", 48, 48, white, 0);
+    pixel("rectsv reverse", 16, 48, white, 0);
+    pixel("rect gap", 32, 32, black, 0);
+
+    clear(GL_COLOR_BUFFER_BIT);
+    new_list(91, GL_COMPILE);
+    rect_dv(d0, d1);
+    end_list();
+    expect_error(GL_NO_ERROR);
+    /* The command must own its coordinates after the caller changes them. */
+    GLdouble mutable_a[2] = {-0.75, -0.75}, mutable_b[2] = {-0.25, -0.25};
+    new_list(92, GL_COMPILE);
+    rect_dv(mutable_a, mutable_b);
+    end_list();
+    mutable_a[0] = mutable_a[1] = 0.5;
+    mutable_b[0] = mutable_b[1] = 1.0;
+    call_list(92);
+    expect_error(GL_NO_ERROR);
+    pixel("list copied", 12, 12, white, 0);
+    pixel("list not aliased", 56, 56, black, 0);
+
+    begin(GL_POINTS);
+    rect_d(-0.5, -0.5, 0.5, 0.5);
+    expect_error(GL_INVALID_OPERATION);
+    rect_s(-1, -1, 1, 1);
+    expect_error(GL_INVALID_OPERATION);
+    rect_fv(f0, f1);
+    expect_error(GL_INVALID_OPERATION);
+    rect_iv(i0, i1);
+    expect_error(GL_INVALID_OPERATION);
+    rect_sv(s0, s1);
+    expect_error(GL_INVALID_OPERATION);
+    end();
+    expect_error(GL_NO_ERROR);
+}
 static const GLubyte replacement[4] = {19, 53, 211, 113};
 static const GLubyte isolated[4] = {178, 42, 39, 81};
 static const GLubyte padded[16] = {19, 53, 211, 113, 253, 253, 253, 253, 178, 42, 39, 81};
@@ -608,9 +704,11 @@ int main(int argc, char **argv)
     const BOOL reference_uploads = argc == 2 && !strcmp(argv[1], "--wgl-reference-list-uploads");
     const BOOL reference = reference_uploads || (argc == 2 && !strcmp(argv[1], "--wgl-reference"));
     CHECK(reference || argc == 3 || argc == 4);
+    const BOOL rectangle_state_test = !reference && argc == 4 && !strcmp(argv[3], "--rectangle-state");
+    const BOOL rectangle_test = !reference && argc == 4 && !strcmp(argv[3], "--rectangles");
     const BOOL lifetime = !reference && argc == 4 && !strcmp(argv[3], "--shared-lifetime");
     const BOOL list_uploads = !reference && argc == 4 && !strcmp(argv[3], "--list-uploads");
-    CHECK(argc != 4 || lifetime || list_uploads);
+    CHECK(argc != 4 || lifetime || list_uploads || rectangle_test || rectangle_state_test);
     const BOOL pixels = reference || !strcmp(argv[2], "--pixels");
     CHECK(pixels || !strcmp(argv[2], "--state"));
 
@@ -679,6 +777,18 @@ int main(int argc, char **argv)
 #define SELECT(ctx) do { table = DrvSetContext(dc, ctx, NULL); CHECK(table && table->count == 336); } while (0)
 
     SELECT(a);
+    if (rectangle_test || rectangle_state_test) {
+        if (rectangle_test) rectangles();
+        else rectangle_state();
+        CHECK(DrvReleaseContext(a));
+        CHECK(DrvDeleteContext(a) && DrvDeleteContext(b) &&
+              DrvDeleteContext(c) && DrvDeleteContext(d));
+        ReleaseDC(window, dc);
+        DestroyWindow(window);
+        FreeLibrary(dll);
+        puts(rectangle_test ? "PASS rectangle dispatch" : "PASS rectangle state dispatch");
+        return 0;
+    }
     CHECK(!enabled(GL_TEXTURE_2D));
     expect_binding(0);
     mip_chain(pixels, format == 4);
