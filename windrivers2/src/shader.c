@@ -11,7 +11,7 @@ int osvgpu_shader_validate(const uint32_t *code, size_t available_dwords,
     version = code[0] & 0xffffu;
     if (type > OSVGPU_SHADER_GEOMETRY ||
         (version != 0x40u && version != 0x41u &&
-         (version != 0x50u || type == OSVGPU_SHADER_GEOMETRY)))
+         version != 0x50u))
         return -1;
     count = code[1];
     if (count < 3 || count > OSVGPU_SHADER_MAX_DWORDS || count > available_dwords)

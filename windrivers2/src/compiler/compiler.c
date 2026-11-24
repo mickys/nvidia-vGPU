@@ -267,15 +267,25 @@ static bool restore_pixel_centroid(nir_shader *nir, const struct pixel_interpola
     return true;
 }
 
-/* Admit only the resource-free SM4 triangle passthrough form until the
- * bridge validates more GS operands and provides their runtime contracts.
- * Match complete DXBC instructions, including operand encodings. Token
- * framing has already been validated by osvgpu_shader_validate(). */
-static bool geometry_passthrough(const struct osvgpu_compile_request *in)
+/* Match the resource-free FXC triangle passthrough instructions, including
+ * operand encodings and declaration controls. The SM5 profile has exactly
+ * one rasterization stream (m0). The ABI signature describes register masks
+ * only, so the token stream must establish the output stream assignment.
+ * Token framing has already been validated by osvgpu_shader_validate(). */
+static bool geometry_passthrough(const struct osvgpu_compile_request *in, bool sm50)
 {
-    static const uint32_t declarations[] = {
+    static const uint32_t sm4_declarations[] = {
         0x05000061, 0x002010f2, 3, 0, 1, /* dcl_input_siv v[3][0].xyzw, position */
         0x0100185d,                      /* dcl_inputprimitive triangle */
+        0x0100285c,                      /* dcl_outputtopology trianglestrip */
+        0x04000067, 0x001020f2, 0, 1,    /* dcl_output_siv o0.xyzw, position */
+        0x0200005e, 3,                   /* dcl_maxout 3 */
+    };
+    static const uint32_t sm5_declarations[] = {
+        0x0100086a,                      /* dcl_globalFlags refactoringAllowed */
+        0x05000061, 0x002010f2, 3, 0, 1, /* dcl_input_siv v[3][0].xyzw, position */
+        0x0100185d,                      /* dcl_inputprimitive triangle */
+        0x0300008f, 0x00110000, 0,       /* dcl_stream m0 */
         0x0100285c,                      /* dcl_outputtopology trianglestrip */
         0x04000067, 0x001020f2, 0, 1,    /* dcl_output_siv o0.xyzw, position */
         0x0200005e, 3,                   /* dcl_maxout 3 */
@@ -283,25 +293,35 @@ static bool geometry_passthrough(const struct osvgpu_compile_request *in)
     static const uint32_t move[] = {
         0x06000036, 0x001020f2, 0, 0x00201e46, /* mov o0.xyzw, v[vertex][0].xyzw */
     };
-    const uint32_t body = 2 + sizeof(declarations) / sizeof(*declarations);
-    const uint32_t ret = body + 3 * 7;
-    if ((in->code[0] & 0xffffu) != 0x40 ||
-        (in->dwords != ret + 1 && in->dwords != ret + 2) ||
+    static const uint32_t emit_stream[] = {0x03000075, 0x00110000, 0};
+    static const uint32_t cut_stream[] = {0x03000076, 0x00110000, 0};
+    const uint32_t *declarations = sm50 ? sm5_declarations : sm4_declarations;
+    const size_t decl_bytes = sm50 ? sizeof(sm5_declarations) : sizeof(sm4_declarations);
+    const uint32_t stream_dwords = sm50 ? 3 : 1;
+    const uint32_t body = 2 + decl_bytes / sizeof(*declarations);
+    const uint32_t stride = 6 + stream_dwords;
+    const uint32_t cut = body + 3 * stride;
+    if ((!sm50 && (in->code[0] & 0xffffu) != 0x40) ||
+        (in->dwords != cut + 1 && in->dwords != cut + stream_dwords + 1) ||
         in->input_count != 1 || in->output_count != 1 ||
         in->inputs[0].system_value != 1 || in->outputs[0].system_value != 1 ||
         in->inputs[0].reg != 0 || in->outputs[0].reg != 0 ||
         in->inputs[0].mask != 15 || in->outputs[0].mask != 15 ||
-        memcmp(in->code + 2, declarations, sizeof(declarations)))
+        memcmp(in->code + 2, declarations, decl_bytes))
         return false;
 
     for (uint32_t i = 0; i < 3; ++i) {
-        const uint32_t *instruction = in->code + body + i * 7;
+        const uint32_t *instruction = in->code + body + i * stride;
         if (memcmp(instruction, move, sizeof(move)) ||
-            instruction[4] >= 3 || instruction[5] != 0 ||
-            instruction[6] != 0x01000013) /* emit */
+            (sm50 ? instruction[4] != i : instruction[4] >= 3) ||
+            instruction[5] != 0 ||
+            (sm50 ? memcmp(instruction + 6, emit_stream, sizeof(emit_stream))
+                  : instruction[6] != 0x01000013)) /* emit */
             return false;
     }
-    if (in->dwords == ret + 2 && in->code[ret] != 0x01000009) /* cut */
+    if (in->dwords != cut + 1 &&
+        (sm50 ? memcmp(in->code + cut, cut_stream, sizeof(cut_stream))
+              : in->code[cut] != 0x01000009)) /* cut */
         return false;
     return in->code[in->dwords - 1] == 0x0100003e; /* ret */
 }
@@ -405,7 +425,8 @@ static int osvgpu_compile(const struct osvgpu_compile_request *in,
         return fail(error, error_bytes, OSVGPU_COMPILE_INVALID, "Invalid compiler request or output ownership");
     memset(out, 0, sizeof(*out)); out->size = sizeof(*out); out->abi = OSVGPU_COMPILER_ABI;
     const bool sm50 = (in->code[0] & 0xffffu) == 0x50u;
-    if (sm50 && !sm50_supported(in))
+    const bool geometry = stage == OSVGPU_SHADER_GEOMETRY;
+    if (sm50 && !geometry && !sm50_supported(in))
         return fail(error, error_bytes, OSVGPU_COMPILE_UNSUPPORTED,
             "Shader is outside the supported SM5.0 vertex/pixel subset");
     struct pixel_interpolation pixel_modes = {0};
@@ -414,11 +435,10 @@ static int osvgpu_compile(const struct osvgpu_compile_request *in,
         if (reason)
             return fail(error, error_bytes, OSVGPU_COMPILE_UNSUPPORTED, reason);
     }
-    const bool geometry = stage == OSVGPU_SHADER_GEOMETRY;
-    const bool leaf = geometry && geometry_leaf_lighting(in);
-    if (geometry && !leaf && !geometry_passthrough(in))
+    const bool leaf = geometry && !sm50 && geometry_leaf_lighting(in);
+    if (geometry && !leaf && !geometry_passthrough(in, sm50))
         return fail(error, error_bytes, OSVGPU_COMPILE_UNSUPPORTED,
-            "Geometry shader is outside the supported SM4 triangle profiles");
+            "Geometry shader is outside the supported triangle profiles");
     struct vkd3d_shader_code input_sig = {0}, output_sig = {0}, dxbc = {0}, spirv = {0};
     struct nak_compiler *nak = NULL;
     nir_shader *nir = NULL;

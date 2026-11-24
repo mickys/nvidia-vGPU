@@ -75,14 +75,20 @@ int main(int argc,char **argv)
         if(size>(uint32_t)bytes-offset-8)return 1;
         const unsigned char *data=blob+offset+8;
         if(tag==0x52444853u || tag==0x58454853u){if(size<12 || size%4)return 1;req.code=(const uint32_t*)data;req.dwords=size/4;req.stage=word(data)>>16;}
-        if(tag==0x4e475349u || tag==0x4e47534fu){
+        const int stream_signature = tag==0x3547534fu; /* OSG5 */
+        if(tag==0x4e475349u || tag==0x4e47534fu || stream_signature){
             if(size<8)return 1;
             uint32_t count=word(data);
-            if(count>128 || count>(size-8)/24)return 1;
+            const uint32_t stride = stream_signature ? 28 : 24;
+            if(count>128 || count>(size-8)/stride)return 1;
             struct osvgpu_compiler_signature *sig=tag==0x4e475349u?inputs:outputs;
             if(tag==0x4e475349u)req.input_count=count;else req.output_count=count;
             for(uint32_t j=0;j<count;j++){
-                const unsigned char *entry=data+8+j*24;
+                const unsigned char *entry=data+8+j*stride;
+                if(stream_signature){
+                    if(word(entry)!=0)return 1;
+                    entry+=4;
+                }
                 sig[j]=(struct osvgpu_compiler_signature){word(entry+8),word(entry+16),word(entry+20)&15};
             }
         }
