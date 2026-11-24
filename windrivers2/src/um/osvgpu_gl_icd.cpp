@@ -2086,7 +2086,7 @@ const GLubyte *APIENTRY get_string(GLenum name)
     case GL_VENDOR: return reinterpret_cast<const GLubyte *>("Open Source vGPU Project");
     case GL_RENDERER: return reinterpret_cast<const GLubyte *>("OSVGPU hardware ICD (D3D11 triangle)");
     case GL_VERSION: return reinterpret_cast<const GLubyte *>("1.1 OSVGPU triangle prototype");
-    case GL_EXTENSIONS: return reinterpret_cast<const GLubyte *>("GL_EXT_framebuffer_sRGB GL_EXT_fog_coord");
+    case GL_EXTENSIONS: return reinterpret_cast<const GLubyte *>("GL_EXT_framebuffer_sRGB GL_EXT_fog_coord GL_EXT_SWAP_CONTROL");
     default:
         set_error(GL_INVALID_ENUM);
         return nullptr;
@@ -6513,7 +6513,8 @@ BOOL WINAPI choose_pixel_format(HDC dc, const int *integers, const FLOAT *floats
 
 constexpr char wgl_extension_string[] =
     "WGL_ARB_extensions_string WGL_ARB_pixel_format WGL_ARB_framebuffer_sRGB "
-    "WGL_EXT_extensions_string WGL_EXT_pixel_format WGL_EXT_framebuffer_sRGB";
+    "WGL_EXT_extensions_string WGL_EXT_pixel_format WGL_EXT_framebuffer_sRGB "
+    "WGL_EXT_swap_control";
 
 const char *WINAPI wgl_extensions(HDC dc)
 {
@@ -6523,6 +6524,38 @@ const char *WINAPI wgl_extensions(HDC dc)
 const char *WINAPI wgl_extensions_ext()
 {
     return current ? wgl_extensions(current->dc) : nullptr;
+}
+
+constexpr wchar_t interval_property[] = L"OSVGPU.WGL.SwapInterval";
+UINT window_swap_interval(HWND window)
+{
+    const auto encoded = reinterpret_cast<UINT_PTR>(GetPropW(window, interval_property));
+    return encoded >= 1 && encoded <= 5 ? static_cast<UINT>(encoded - 1) : 1;
+}
+
+BOOL WINAPI wgl_swap_interval(int interval)
+{
+    if (interval < 0) {
+        SetLastError(ERROR_INVALID_DATA);
+        return FALSE;
+    }
+    if (!current || !current->drawable) {
+        SetLastError(ERROR_DC_NOT_FOUND);
+        return FALSE;
+    }
+    BackendLock lock(current->backend, current->drawable, current->handle);
+    const UINT_PTR encoded = static_cast<UINT_PTR>(interval > 4 ? 4 : interval) + 1;
+    return SetPropW(current->drawable->window, interval_property, reinterpret_cast<HANDLE>(encoded));
+}
+
+int WINAPI wgl_get_swap_interval()
+{
+    if (!current || !current->drawable) {
+        SetLastError(ERROR_DC_NOT_FOUND);
+        return 0;
+    }
+    BackendLock lock(current->backend, current->drawable, current->handle);
+    return static_cast<int>(window_swap_interval(current->drawable->window));
 }
 }
 
@@ -6749,6 +6782,10 @@ ICD PROC APIENTRY DrvGetProcAddress(LPCSTR name)
         return reinterpret_cast<PROC>(wgl_extensions);
     if (!strcmp(name, "wglGetExtensionsStringEXT"))
         return reinterpret_cast<PROC>(wgl_extensions_ext);
+    if (!strcmp(name, "wglSwapIntervalEXT"))
+        return reinterpret_cast<PROC>(wgl_swap_interval);
+    if (!strcmp(name, "wglGetSwapIntervalEXT"))
+        return reinterpret_cast<PROC>(wgl_get_swap_interval);
     if (!strcmp(name, "wglChoosePixelFormatARB") || !strcmp(name, "wglChoosePixelFormatEXT"))
         return reinterpret_cast<PROC>(choose_pixel_format);
     if (!strcmp(name, "wglGetPixelFormatAttribivARB") || !strcmp(name, "wglGetPixelFormatAttribivEXT"))
@@ -6797,6 +6834,7 @@ ICD BOOL APIENTRY DrvSwapBuffers(HDC dc)
     auto *backend = context->backend;
     auto *drawable = context->drawable;
     IDXGISwapChain *swap = nullptr;
+    UINT swap_interval = 1;
     DWORD status;
     {
         BackendLock backing(backend, drawable, context->handle);
@@ -6808,11 +6846,12 @@ ICD BOOL APIENTRY DrvSwapBuffers(HDC dc)
             drawable->immediate->Flush();
             drawable->presenting = true;
             swap = drawable->swap;
+            swap_interval = window_swap_interval(drawable->window);
             swap->AddRef();
         }
     }
     if (swap) {
-        status = static_cast<DWORD>(swap->Present(1, 0));
+        status = static_cast<DWORD>(swap->Present(swap_interval, 0));
         swap->Release();
     }
 

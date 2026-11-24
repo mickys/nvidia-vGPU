@@ -202,7 +202,8 @@ int main(int argc, char **argv)
     setvbuf(stdout, NULL, _IONBF, 0);
     const BOOL metadata_only = argc == 2 && !strcmp(argv[1], "--metadata");
     const BOOL submit_only = argc == 2 && !strcmp(argv[1], "--submit-only");
-    CHECK(argc == 1 || metadata_only || submit_only);
+    const BOOL state_only = argc == 2 && !strcmp(argv[1], "--state-only");
+    CHECK(argc == 1 || metadata_only || submit_only || state_only);
     HMODULE dll = LoadLibraryW(L".\\osvgpu-gl-icd.dll");
     CHECK(dll);
     LOAD(Lookup, DrvGetProcAddress);
@@ -218,6 +219,11 @@ int main(int argc, char **argv)
     PFNWGLGETPIXELFORMATATTRIBFVARBPROC query_f = (void *)DrvGetProcAddress("wglGetPixelFormatAttribfvARB");
     PFNWGLGETEXTENSIONSSTRINGARBPROC extensions = (void *)DrvGetProcAddress("wglGetExtensionsStringARB");
     PFNWGLGETEXTENSIONSSTRINGEXTPROC extensions_ext = (void *)DrvGetProcAddress("wglGetExtensionsStringEXT");
+    PFNWGLSWAPINTERVALEXTPROC set_interval = (void *)DrvGetProcAddress("wglSwapIntervalEXT");
+    PFNWGLGETSWAPINTERVALEXTPROC get_interval = (void *)DrvGetProcAddress("wglGetSwapIntervalEXT");
+    CHECK(set_interval && get_interval);
+    SetLastError(0);
+    CHECK(!set_interval(0) && GetLastError() == ERROR_DC_NOT_FOUND);
     CHECK(choose && query_i && query_f && extensions && extensions_ext);
     CHECK(DrvGetProcAddress("wglChoosePixelFormatEXT") == (void *)choose);
     CHECK(DrvGetProcAddress("wglGetPixelFormatAttribivEXT") == (void *)query_i);
@@ -297,6 +303,44 @@ int main(int argc, char **argv)
         const osvgpu_gl_dispatch *table = DrvSetContext(dc, context, NULL);
         CHECK(table);
         CHECK(extensions_ext() && !strcmp(extensions_ext(), ext));
+        CHECK(strstr(ext, "WGL_EXT_swap_control"));
+        SLOT(get_string, const GLubyte *, (GLenum), OSVGPU_GL_GET_STRING);
+        const char *gl_ext = (const char *)get_string(GL_EXTENSIONS);
+        CHECK(gl_ext && strstr(gl_ext, "GL_EXT_SWAP_CONTROL"));
+        CHECK(get_interval() == 1); /* A fresh drawable has its own default. */
+        CHECK(set_interval(index & 1 ? 0 : 2));
+        if (index == 1) {
+            HWND other = CreateWindowW(cls.lpszClassName, cls.lpszClassName,
+                                       WS_POPUP | WS_VISIBLE, 40, 0, 32, 32,
+                                       NULL, NULL, cls.hInstance, NULL);
+            CHECK(other);
+            HDC other_dc = GetDC(other);
+            CHECK(other_dc);
+            CHECK(SetPixelFormat(other_dc, index, &pfd));
+            osvgpu_gl_context_handle other_context = DrvCreateContext(other_dc);
+            CHECK(other_context);
+            CHECK(DrvReleaseContext(context));
+            CHECK(DrvSetContext(other_dc, other_context, NULL));
+            CHECK(get_interval() == 1 && set_interval(3) && get_interval() == 3);
+            CHECK(DrvReleaseContext(other_context));
+            CHECK(DrvSetContext(dc, context, NULL));
+            CHECK(get_interval() == 0);
+            CHECK(DrvDeleteContext(other_context));
+            ReleaseDC(other, other_dc);
+            DestroyWindow(other);
+        }
+        CHECK(get_interval() == (index & 1 ? 0 : 2));
+        SetLastError(0);
+        CHECK(!set_interval(-1) && GetLastError() == ERROR_INVALID_DATA);
+        CHECK(get_interval() == (index & 1 ? 0 : 2));
+        CHECK(set_interval(99) && get_interval() == 4);
+        CHECK(set_interval(index & 1 ? 0 : 2));
+        if (state_only) {
+            CHECK(DrvReleaseContext(context) && DrvDeleteContext(context));
+            ReleaseDC(window, dc);
+            DestroyWindow(window);
+            continue;
+        }
         SLOT(enable, void, (GLenum), OSVGPU_GL_ENABLE);
         SLOT(get_integer, void, (GLenum, GLint *), OSVGPU_GL_GET_INTEGERV);
         SLOT(get_error, GLenum, (void), OSVGPU_GL_GET_ERROR);
