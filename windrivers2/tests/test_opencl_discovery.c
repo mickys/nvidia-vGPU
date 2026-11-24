@@ -12,6 +12,8 @@ typedef cl_int (*platform_ids_fn)(cl_uint, cl_platform_id *, cl_uint *);
 typedef cl_int (*platform_info_fn)(cl_platform_id, cl_platform_info, size_t, void *, size_t *);
 typedef cl_int (*device_ids_fn)(cl_platform_id, cl_device_type, cl_uint, cl_device_id *, cl_uint *);
 typedef void *(*extension_fn)(const char *);
+typedef void *(*platform_extension_fn)(cl_platform_id, const char *);
+typedef cl_int (*device_info_fn)(cl_device_id, cl_device_info, size_t, void *, size_t *);
 
 int main(int argc, char **argv)
 {
@@ -42,13 +44,26 @@ int main(int argc, char **argv)
     CHECK(strcmp(text, "OSVGPU") == 0);
     CHECK(info(platform, CL_PLATFORM_NAME, sizeof(text), text, &size) == CL_SUCCESS);
     CHECK(strcmp(text, "OSvGPU discovery") == 0);
+    CHECK(info(platform, CL_PLATFORM_PROFILE, sizeof(text), text, &size) == CL_SUCCESS);
+    CHECK(strcmp(text, "FULL_PROFILE") == 0);
+    CHECK(info(platform, CL_PLATFORM_VERSION, sizeof(text), text, &size) == CL_SUCCESS);
+    CHECK(strcmp(text, "OpenCL 1.2 OSvGPU discovery") == 0);
     count = 42;
     CHECK(devices(platform, CL_DEVICE_TYPE_ALL, 0, NULL, &count) == CL_DEVICE_NOT_FOUND);
     CHECK(count == 0);
     if (strcmp(argv[2], "direct") == 0) {
         platform_ids_fn icd_ids = (platform_ids_fn)dlsym(library, "clIcdGetPlatformIDsKHR");
         extension_fn extension = (extension_fn)dlsym(library, "clGetExtensionFunctionAddress");
-        CHECK(icd_ids && extension && extension("clIcdGetPlatformIDsKHR") == (void *)icd_ids);
+        platform_extension_fn platform_extension = (platform_extension_fn)dlsym(
+            library, "clGetExtensionFunctionAddressForPlatform");
+        device_info_fn device_info = (device_info_fn)dlsym(library, "clGetDeviceInfo");
+        CHECK(icd_ids && extension && platform_extension && device_info);
+        CHECK(extension("clIcdGetPlatformIDsKHR") == (void *)icd_ids);
+        CHECK(platform_extension(platform, "clIcdGetPlatformIDsKHR") == (void *)icd_ids);
+        CHECK(platform_extension(NULL, "clIcdGetPlatformIDsKHR") == NULL);
+        CHECK(platform_extension(platform, "unknown_extension") == NULL);
+        CHECK(extension("unknown_extension") == NULL);
+        CHECK(device_info(NULL, CL_DEVICE_NAME, sizeof(text), text, &size) == CL_INVALID_DEVICE);
         CHECK(ids(0, &platform, &count) == CL_INVALID_VALUE);
         CHECK(ids(0, NULL, NULL) == CL_INVALID_VALUE);
         CHECK(info(NULL, CL_PLATFORM_NAME, sizeof(text), text, &size) == CL_INVALID_PLATFORM);

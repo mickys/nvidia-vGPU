@@ -853,3 +853,44 @@ $(BUILD)/osvgpu-vulkan-copy-probe.exe: src/um/osvgpu_vulkan_copy_probe.cpp src/u
 	$(WINCXX) -std=c++17 -Wall -Wextra -Werror -O2 -Iinclude -idirafter "$(SDK_SHARED)" \
 	  -idirafter "$(VULKAN_HEADERS)" -municode -static -Wl,--no-insert-timestamp \
 	  -o "$@" "$<" -ldxgi -ldxguid -lgdi32 -lsetupapi -lpsapi -lbcrypt -ladvapi32
+
+# Opt-in OpenCL ICD discovery build. Supply private extracted Khronos headers and loader.
+OPENCL_CC ?= cc
+OPENCL_WINCC ?= x86_64-w64-mingw32-gcc
+OPENCL_HEADERS ?=
+OPENCL_LOADER ?=
+OPENCL_RUN_DIR ?=
+OPENCL_FLAGS := -std=c11 -Wall -Wextra -Werror -Wno-deprecated-declarations
+
+.PHONY: opencl-discovery-preflight opencl-discovery-linux opencl-discovery-windows opencl-discovery-test
+opencl-discovery-preflight:
+	@set -eu; \
+	test -n "$(OPENCL_RUN_DIR)" && test -n "$(OPENCL_HEADERS)" && test -n "$(OPENCL_LOADER)"; \
+	case "$(OPENCL_RUN_DIR):$(BUILD)" in /*:/*) ;; *) echo 'Set absolute OPENCL_RUN_DIR and BUILD' >&2; exit 2;; esac; \
+	run=$$(realpath -e -- "$(OPENCL_RUN_DIR)"); \
+	build=$$(realpath -m -- "$(BUILD)"); \
+	case "$$build" in "$$run"/*) ;; *) echo 'BUILD must resolve inside OPENCL_RUN_DIR' >&2; exit 2;; esac; \
+	for path in "$(TMPDIR)" "$(TMP)" "$(TEMP)"; do \
+	  test -n "$$path"; resolved=$$(realpath -e -- "$$path"); \
+	  case "$$resolved" in "$$run"/*) ;; *) echo 'TMPDIR, TMP, TEMP must resolve inside OPENCL_RUN_DIR' >&2; exit 2;; esac; \
+	done; \
+	headers=$$(realpath -e -- "$(OPENCL_HEADERS)"); \
+	loader=$$(realpath -e -- "$(OPENCL_LOADER)"); \
+	test -f "$$headers/CL/cl.h" && test -f "$$headers/CL/cl_icd.h" && test -f "$$loader"; \
+	printf 'OpenCL outputs: %s\n' "$$build/libosvgpu-opencl.so" "$$build/osvgpu-opencl.dll" "$$build/test_opencl_discovery" "$$build/vendors/osvgpu.icd" "$$run/logs"
+
+opencl-discovery-linux: opencl-discovery-preflight
+	mkdir -p "$(BUILD)"
+	$(OPENCL_CC) $(OPENCL_FLAGS) -fPIC -fvisibility=hidden -shared -I "$(OPENCL_HEADERS)" -o "$(BUILD)/libosvgpu-opencl.so" src/um/osvgpu_opencl_icd.c
+	$(OPENCL_CC) $(OPENCL_FLAGS) -I "$(OPENCL_HEADERS)" -o "$(BUILD)/test_opencl_discovery" tests/test_opencl_discovery.c -ldl
+
+opencl-discovery-windows: opencl-discovery-preflight
+	mkdir -p "$(BUILD)"
+	$(OPENCL_WINCC) $(OPENCL_FLAGS) -shared -I "$(OPENCL_HEADERS)" -o "$(BUILD)/osvgpu-opencl.dll" src/um/osvgpu_opencl_icd.c
+
+opencl-discovery-test: opencl-discovery-linux
+	mkdir -p "$(BUILD)/empty-vendors" "$(BUILD)/vendors" "$(OPENCL_RUN_DIR)/logs"
+	printf '%s\n' "$(BUILD)/libosvgpu-opencl.so" > "$(BUILD)/vendors/osvgpu.icd"
+	"$(BUILD)/test_opencl_discovery" "$(BUILD)/libosvgpu-opencl.so" direct > "$(OPENCL_RUN_DIR)/logs/direct.log" 2>&1
+	OCL_ICD_VENDORS="$(BUILD)/empty-vendors" "$(BUILD)/test_opencl_discovery" "$(OPENCL_LOADER)" empty > "$(OPENCL_RUN_DIR)/logs/public-empty.log" 2>&1
+	OCL_ICD_VENDORS="$(BUILD)/vendors" "$(BUILD)/test_opencl_discovery" "$(OPENCL_LOADER)" vendor > "$(OPENCL_RUN_DIR)/logs/public-vendor.log" 2>&1
