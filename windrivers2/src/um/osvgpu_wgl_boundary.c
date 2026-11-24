@@ -36,6 +36,45 @@ struct close_adapter {
     UINT adapter;
 };
 
+/* D3DKMT_QUERYADAPTERINFO and D3DKMT_OPENGLINFO from d3dkmthk.h. */
+enum { KMTQAITYPE_UMOPENGLINFO = 2 };
+
+struct query_adapter_info {
+    UINT adapter;
+    UINT type;
+    void *data;
+    UINT size;
+};
+
+struct opengl_info {
+    WCHAR path[MAX_PATH];
+    ULONG version;
+    ULONG flags;
+};
+
+static void report_opengl_info(const char *label, HMODULE gdi, UINT adapter)
+{
+    LONG (WINAPI *query)(const struct query_adapter_info *) = NULL;
+    const FARPROC proc = GetProcAddress(gdi, "D3DKMTQueryAdapterInfo");
+    memcpy(&query, &proc, sizeof(query));
+    if (!query) {
+        printf("%s UMOPENGLINFO unavailable\n", label);
+        return;
+    }
+
+    struct opengl_info info = {0};
+    const struct query_adapter_info request = {
+        .adapter = adapter, .type = KMTQAITYPE_UMOPENGLINFO,
+        .data = &info, .size = sizeof(info),
+    };
+    const LONG status = query(&request);
+    printf("%s UMOPENGLINFO=0x%08lx", label, (unsigned long)status);
+    if (status >= 0)
+        printf(" ICDPath=%.*ls Version=%lu Flags=0x%08lx", MAX_PATH, info.path,
+               info.version, info.flags);
+    putchar('\n');
+}
+
 static void report_adapter(const char *label, HDC dc)
 {
     const HMODULE gdi = GetModuleHandleW(L"gdi32.dll");
@@ -54,9 +93,12 @@ static void report_adapter(const char *label, HDC dc)
     printf("%s OpenAdapterFromHdc=0x%08lx", label, (unsigned long)status);
     if (status >= 0) {
         const struct close_adapter handle = {.adapter = query.adapter};
-        printf(" LUID=%08lx:%08lx Source=%u Close=0x%08lx",
-               (unsigned long)query.luid.HighPart, query.luid.LowPart, query.source,
-               (unsigned long)close(&handle));
+        printf(" LUID=%08lx:%08lx Source=%u",
+               (unsigned long)query.luid.HighPart, query.luid.LowPart, query.source);
+        putchar('\n');
+        report_opengl_info(label, gdi, query.adapter);
+        printf("%s CloseAdapter=0x%08lx\n", label, (unsigned long)close(&handle));
+        return;
     }
     putchar('\n');
 }
@@ -69,6 +111,32 @@ static bool generic(const PIXELFORMATDESCRIPTOR *pfd)
 static bool accelerated(const PIXELFORMATDESCRIPTOR *pfd)
 {
     return (pfd->dwFlags & PFD_GENERIC_ACCELERATED) != 0;
+}
+
+/* Enumerate only. A display DC has no window on which to set a pixel format. */
+static int probe_formats(HDC dc, const char *label)
+{
+    printf("%s DescribeBegin ICDLoaded=%d\n", label,
+           GetModuleHandleW(L"osvgpu-gl-icd.dll") != NULL);
+    PIXELFORMATDESCRIPTOR pfd = {0};
+    SetLastError(0);
+    const int count = DescribePixelFormat(dc, 1, sizeof(pfd), &pfd);
+    const DWORD error = GetLastError();
+    printf("%s DescribeEnd FormatCount=%d Error=%lu ICDLoaded=%d\n", label,
+           count, error, GetModuleHandleW(L"osvgpu-gl-icd.dll") != NULL);
+    unsigned icd_formats = 0;
+    for (int i = 1; i <= count; ++i) {
+        SetLastError(0);
+        if (!DescribePixelFormat(dc, i, sizeof(pfd), &pfd)) {
+            printf("%s Format=%d DescribeError=%lu\n", label, i, GetLastError());
+            return 1;
+        }
+        printf("%s Format=%d Flags=0x%08lx\n", label, i, pfd.dwFlags);
+        if (!generic(&pfd) && !accelerated(&pfd) && (pfd.dwFlags & PFD_SUPPORT_OPENGL))
+            ++icd_formats;
+    }
+    printf("%s NonGenericOpenGLFormats=%u\n", label, icd_formats);
+    return icd_formats > 0 ? 0 : 1;
 }
 
 static int probe(HWND window, HDC dc, enum wgl_choice choice)
@@ -167,14 +235,16 @@ static int probe(HWND window, HDC dc, enum wgl_choice choice)
 int wmain(int argc, WCHAR **argv)
 {
     enum wgl_choice choice;
-    if (argc == 3 && wcscmp(argv[2], L"--choose") == 0)
+    const bool display_formats = argc == 3 && wcscmp(argv[2], L"--display-formats") == 0;
+    const bool window_formats = argc == 3 && wcscmp(argv[2], L"--window-formats") == 0;
+    if (display_formats || window_formats || (argc == 3 && wcscmp(argv[2], L"--choose") == 0))
         choice = WGL_CHOOSE;
     else if (argc == 3 && wcscmp(argv[2], L"--icd") == 0)
         choice = WGL_ICD;
     else if (argc == 3 && wcscmp(argv[2], L"--generic") == 0)
         choice = WGL_SOFTWARE;
     else {
-        fwprintf(stderr, L"Usage: %ls \\\\.\\DISPLAYn --choose|--icd|--generic\n", argv[0]);
+        fwprintf(stderr, L"Usage: %ls \\\\.\\DISPLAYn --choose|--icd|--generic|--display-formats|--window-formats\n", argv[0]);
         return 2;
     }
     setvbuf(stdout, NULL, _IONBF, 0);
@@ -182,6 +252,19 @@ int wmain(int argc, WCHAR **argv)
     if (!EnumDisplayMonitors(NULL, NULL, find_output, (LPARAM)&output) || !output.info.cbSize) {
         fprintf(stderr, "No active monitor for %ls\n", argv[1]);
         return 1;
+    }
+    if (display_formats) {
+        const HDC named = CreateDCW(L"DISPLAY", output.info.szDevice, NULL, NULL);
+        if (!named) {
+            printf("CreateDC error=%lu\n", GetLastError());
+            return 1;
+        }
+        printf("NamedDisplay=%ls Primary=%d\n", output.info.szDevice,
+               !!(output.info.dwFlags & MONITORINFOF_PRIMARY));
+        const int result = probe_formats(named, "NamedDisplayDC");
+        report_adapter("NamedDisplayDC", named);
+        DeleteDC(named);
+        return result;
     }
     const RECT rect = output.info.rcMonitor;
     const WNDCLASSW wc = {.style = CS_OWNDC, .lpfnWndProc = DefWindowProcW,
@@ -207,13 +290,20 @@ int wmain(int argc, WCHAR **argv)
     }
     printf("WindowDisplay=%ls Primary=%d Origin=%ld,%ld\n", actual.szDevice,
            !!(actual.dwFlags & MONITORINFOF_PRIMARY), actual.rcMonitor.left, actual.rcMonitor.top);
-    HDC named = CreateDCW(actual.szDevice, NULL, NULL, NULL);
-    report_adapter("NamedDisplayDC", named);
-    if (named)
-        DeleteDC(named);
+    if (!window_formats) {
+        HDC named = CreateDCW(actual.szDevice, NULL, NULL, NULL);
+        report_adapter("NamedDisplayDC", named);
+        if (named)
+            DeleteDC(named);
+    }
     HDC dc = GetDC(window);
     if (dc) {
-        result = probe(window, dc, choice);
+        if (window_formats) {
+            result = probe_formats(dc, "WindowDC");
+            report_adapter("WindowDC", dc);
+        } else {
+            result = probe(window, dc, choice);
+        }
         ReleaseDC(window, dc);
     } else {
         printf("GetDC error=%lu\n", GetLastError());
