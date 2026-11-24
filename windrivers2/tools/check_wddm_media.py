@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
-"""Check the flat amd64 OSVGPU driver package before creating install media."""
+"""Check the amd64 OSVGPU driver package before creating install media."""
 
 import argparse
 from pathlib import Path
 
 
 def required_files(inf):
-    """The OSVGPU INF lists all flat payload files in SourceDisksFiles."""
+    """The OSVGPU INF lists its payload files in SourceDisksFiles."""
     section = ""
     required = {inf.name}
     source_count = 0
@@ -20,16 +20,23 @@ def required_files(inf):
         if not separator:
             continue
         if section == "sourcedisksfiles":
-            required.add(key.strip().strip('"'))
+            name = key.strip().strip('"')
+            fields = value.split(',')
+            subdir = fields[1].strip().strip('"') if len(fields) > 1 else ''
+            if not name or name in ('.', '..') or '/' in name or "\\" in name:
+                raise ValueError("invalid INF source filename")
+            if subdir and subdir != "wow64":
+                raise ValueError("unexpected INF source subdirectory")
+            required.add(f"{subdir}/{name}" if subdir else name)
             source_count += 1
         elif section == "version" and key.strip().lower() in ("catalogfile", "catalogfile.ntamd64"):
             if catalog is None or key.strip().lower().endswith(".ntamd64"):
                 catalog = value.strip().strip('"')
     if not source_count or not catalog:
         raise ValueError("INF must declare SourceDisksFiles and a catalog")
+    if not catalog or catalog in (".", "..") or "/" in catalog or "\\" in catalog:
+        raise ValueError("invalid INF catalog filename")
     required.add(catalog)
-    if any(not name or name in (".", "..") or "/" in name or "\\" in name for name in required):
-        raise ValueError("OSVGPU media must use flat source file names")
     return required
 
 
