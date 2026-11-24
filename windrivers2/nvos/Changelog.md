@@ -1,5 +1,16 @@
 # Changelog
 
+## Vulkan · Private transfer queue lifetime
+
+Commit timestamp: 2026-11-24T23:01:34+02:00 · `756fab1`
+
+Private WDDM replay passed retained command-buffer and allocation-list views while the KMT context lived, preserved them after failed teardown, and cleared them after terminal teardown. Direct ICD replay passed; public physical-device enumeration remains zero and vkCreateDevice remains blocked. No native GPU execution is claimed.
+
+Affected catalog rows:
+
+- [Vulkan · Guarded WDDM transfer queue opener](https://nowlive.ro/nvos/#row=Vulkan/Guarded%20WDDM%20transfer%20queue%20opener)
+- [Vulkan · vkCreateDevice](https://nowlive.ro/nvos/#row=Vulkan/vkCreateDevice)
+
 ## Vulkan · Allocation-list boundary fixture
 
 Commit timestamp: 2026-11-24T22:58:48+02:00 · `8a596fa`
