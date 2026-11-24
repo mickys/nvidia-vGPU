@@ -1,5 +1,17 @@
 # Changelog
 
+## OpenGL · Bounded material integer query
+
+Commit timestamp: 2026-11-24T22:33:05+02:00 · `948e6ae`
+
+Private loaded-ICD replay passed glGetMaterialiv ordinal 270, signed endpoints and interior color values, shared validation with glGetMaterialfv, and a valid query while an earlier error remained pending. This is direct ICD dispatch evidence; public guest pixels remain unverified.
+
+Affected catalog rows:
+
+- [OpenGL · glGetMaterialiv](https://nowlive.ro/nvos/#row=OpenGL/glGetMaterialiv)
+- [OpenGL · glGetMaterialfv](https://nowlive.ro/nvos/#row=OpenGL/glGetMaterialfv)
+- [OpenGL · glMaterialfv](https://nowlive.ro/nvos/#row=OpenGL/glMaterialfv)
+
 ## Vulkan · Guarded WDDM transfer queue opener
 
 Commit timestamp: 2026-11-24T22:14:56+02:00 · `705bb31`
