@@ -60,7 +60,7 @@ struct Matrix {
     GLfloat values[16];
 };
 constexpr Matrix identity_matrix = {{1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1}};
-constexpr UINT modelview_depth = 32, projection_depth = 2;
+constexpr UINT modelview_depth = 32, projection_depth = 2, texture_depth = 2;
 
 struct MatrixStack {
     Matrix top = identity_matrix;
@@ -180,7 +180,7 @@ struct Material {
 struct ArrayVertex {
     GLfloat position[4];
     GLfloat color[4];
-    GLfloat uv[2];
+    GLfloat uv[4];
     GLfloat fog_coord;
     Vec3 normal;
 };
@@ -188,7 +188,7 @@ struct ArrayVertex {
 struct Vertex {
     GLfloat position[4];
     GLfloat color[4];
-    GLfloat uv[2];
+    GLfloat uv[4];
     GLfloat fog_coord;
     GLfloat back_color[4];
 };
@@ -308,7 +308,7 @@ using StipplePattern = std::array<GLuint, 32>;
 enum class ListOp { front_face, depth_range, polygon_offset, polygon_mode, edge_flag, polygon_stipple, begin, end, vertex, rectangle, raster_position, bitmap, translate, normal, color, material, shade, call, enable, disable, alpha_func, blend_func,
                     tex_coord, bind_texture, tex_env, texture_upload, array_draw, fog, hint,
                     fog_coord, push_attrib, pop_attrib, color_material, light_model, clip_plane, tex_gen_mode,
-                    clear, clear_index, clear_color, clear_depth, clear_stencil, depth_mask, stencil_mask, scissor, stencil_func, stencil_op, color_mask, draw_buffer, read_buffer, scale, push_matrix, pop_matrix };
+                    clear, clear_index, clear_color, clear_depth, clear_stencil, depth_mask, stencil_mask, scissor, stencil_func, stencil_op, color_mask, draw_buffer, read_buffer, scale, push_matrix, pop_matrix, matrix_mode, load_identity, load_matrix, mult_matrix };
 
 struct PixelStoreState {
     GLint alignment = 4, row_length = 0, skip_rows = 0, skip_pixels = 0;
@@ -429,7 +429,7 @@ struct ClientArrays {
     ArrayVertex read(size_t index) const
     {
         ArrayVertex value = {};
-        value.position[3] = value.color[3] = 1;
+        value.position[3] = value.color[3] = value.uv[3] = 1;
         if (enabled & array_vertex)
             vertex.read(index, value.position);
         if (enabled & array_color)
@@ -466,7 +466,7 @@ constexpr GLenum saved_enables[] = {GL_TEXTURE_2D, GL_DEPTH_TEST, GL_FRAMEBUFFER
 struct RasterPosition {
     GLfloat window[4] = {0, 0, 0, 1};
     GLfloat color[4] = {1, 1, 1, 1};
-    GLfloat uv[2] = {};
+    GLfloat uv[4] = {0, 0, 0, 1};
     GLfloat fog_coord = 0;
     bool valid = true;
 };
@@ -529,7 +529,7 @@ struct ServerAttrib {
     TexGen texgen[2];
     FogState fog;
     bool fog_enabled, enables[ARRAYSIZE(saved_enables)], lights[light_count];
-    GLfloat fog_index, fog_coord, color[4], uv[2];
+    GLfloat fog_index, fog_coord, color[4], uv[4];
     Vec3 normal;
     RasterPosition raster_position;
     bool lighting, color_material, two_sided, local_viewer, clip_plane_enabled;
@@ -569,6 +569,7 @@ struct ListCommand {
     unsigned array_attributes = 0;
     GLdouble plane[4] = {};
     std::unique_ptr<GLubyte[]> bitmap = {};
+    Matrix matrix = identity_matrix;
 };
 
 struct DisplayList {
@@ -976,7 +977,7 @@ struct Context {
     GLenum texture_env = GL_MODULATE;
     TexGen texgen[2];
     Texture default_texture, *bound_texture = nullptr;
-    GLfloat uv[2] = {};
+    GLfloat uv[4] = {0, 0, 0, 1};
     PixelStoreState pack, unpack;
     // Client-owned storage, read only during array draws.
     ClientArrays arrays;
@@ -1110,7 +1111,7 @@ struct Context {
     GLenum primitive = GL_TRIANGLES;
     UINT strip_parity = 0;
     GLenum matrix_mode = GL_MODELVIEW;
-    MatrixStack modelview{}, projection{};
+    MatrixStack modelview{}, projection{}, texture_matrix{};
     Matrix clip_transform = identity_matrix;
     GLdouble eye_plane[4] = {}, object_plane[4] = {};
     GLdouble clip_distances[max_vertices];
@@ -1380,9 +1381,9 @@ struct Context {
         const auto compile = reinterpret_cast<decltype(&D3DCompile)>(
             GetProcAddress(compiler, "D3DCompile"));
         const char source[] =
-            "struct V { float4 p : SV_Position; float4 c : COLOR; float2 uv : TEXCOORD0;"
+            "struct V { float4 p : SV_Position; float4 c : COLOR; float4 uv : TEXCOORD0;"
             " float fogCoord : TEXCOORD1; float4 back : COLOR1; };"
-            "V vs(float4 p : POSITION, float4 c : COLOR, float2 uv : TEXCOORD0,"
+            "V vs(float4 p : POSITION, float4 c : COLOR, float4 uv : TEXCOORD0,"
             " float fogCoord : TEXCOORD1, float4 back : COLOR1) {"
             " V o; o.p = p; o.c = c; o.uv = uv; o.fogCoord = fogCoord; o.back = back; return o; }"
             "cbuffer Fragment : register(b0) { float4 fogColor; float scale, offset, density, mode;"
@@ -1426,14 +1427,14 @@ struct Context {
             " return shade(PRIMARY, i.fogCoord, i.p.xy); }"
             "Texture2D image : register(t0); SamplerState pointOrLinear : register(s0);"
             "float4 sample_ps(V i FACING) : SV_Target {"
-            " return shade(PRIMARY * image.Sample(pointOrLinear, i.uv), i.fogCoord, i.p.xy); }"
+            " return shade(PRIMARY * image.Sample(pointOrLinear, i.uv.xy / i.uv.w), i.fogCoord, i.p.xy); }"
             "float4 decal_ps(V i FACING) : SV_Target {"
-            " float4 c = PRIMARY; float4 texel = image.Sample(pointOrLinear, i.uv);"
+            " float4 c = PRIMARY; float4 texel = image.Sample(pointOrLinear, i.uv.xy / i.uv.w);"
             " return shade(float4(lerp(c.rgb, texel.rgb, texel.a), c.a), i.fogCoord, i.p.xy); }"
             "float4 replace_rgba_ps(V i FACING) : SV_Target {"
-            " return shade(image.Sample(pointOrLinear, i.uv), i.fogCoord, i.p.xy); }"
+            " return shade(image.Sample(pointOrLinear, i.uv.xy / i.uv.w), i.fogCoord, i.p.xy); }"
             "float4 replace_rgb_ps(V i FACING) : SV_Target {"
-            " return shade(float4(image.Sample(pointOrLinear, i.uv).rgb, PRIMARY.a), i.fogCoord, i.p.xy); }";
+            " return shade(float4(image.Sample(pointOrLinear, i.uv.xy / i.uv.w).rgb, PRIMARY.a), i.fogCoord, i.p.xy); }";
         if (shader) {
             const char *entries[] = {"ps", "sample_ps", "decal_ps", "replace_rgba_ps", "replace_rgb_ps"};
             const D3D_SHADER_MACRO macros[] = {
@@ -1455,8 +1456,8 @@ struct Context {
         const D3D11_INPUT_ELEMENT_DESC elements[] = {
             {"POSITION", 0, DXGI_FORMAT_R32G32B32A32_FLOAT, 0, 0, D3D11_INPUT_PER_VERTEX_DATA, 0},
             {"COLOR", 0, DXGI_FORMAT_R32G32B32A32_FLOAT, 0, 16, D3D11_INPUT_PER_VERTEX_DATA, 0},
-            {"TEXCOORD", 0, DXGI_FORMAT_R32G32_FLOAT, 0, 32, D3D11_INPUT_PER_VERTEX_DATA, 0},
-            {"TEXCOORD", 1, DXGI_FORMAT_R32_FLOAT, 0, 40, D3D11_INPUT_PER_VERTEX_DATA, 0},
+            {"TEXCOORD", 0, DXGI_FORMAT_R32G32B32A32_FLOAT, 0, 32, D3D11_INPUT_PER_VERTEX_DATA, 0},
+            {"TEXCOORD", 1, DXGI_FORMAT_R32_FLOAT, 0, offsetof(Vertex, fog_coord), D3D11_INPUT_PER_VERTEX_DATA, 0},
             {"COLOR", 1, DXGI_FORMAT_R32G32B32A32_FLOAT, 0, offsetof(Vertex, back_color), D3D11_INPUT_PER_VERTEX_DATA, 0},
         };
         ID3DBlob *vertex = nullptr;
@@ -2187,7 +2188,7 @@ void APIENTRY get_state(GLenum name, Scalar *values)
     case GL_UNPACK_SKIP_ROWS: store(0, current->unpack.skip_rows); break;
     case GL_UNPACK_SKIP_PIXELS: store(0, current->unpack.skip_pixels); break;
     case GL_CURRENT_TEXTURE_COORDS:
-        store(0, current->uv[0]); store(1, current->uv[1]); store(2, 0); store(3, 1);
+        store(0, current->uv[0]); store(1, current->uv[1]); store(2, current->uv[2]); store(3, current->uv[3]);
         break;
     case GL_FOG_MODE: store(0, current->fog.mode); break;
     case GL_FOG_START: store_rounded_scalar(current->fog.start); break;
@@ -2294,10 +2295,12 @@ void APIENTRY get_state(GLenum name, Scalar *values)
         store(1, max_viewport);
         break;
     case GL_MODELVIEW_MATRIX:
-    case GL_PROJECTION_MATRIX: {
+    case GL_PROJECTION_MATRIX:
+    case GL_TEXTURE_MATRIX: {
         if constexpr (!std::is_same_v<Scalar, GLint>) {
             const Matrix &matrix = name == GL_MODELVIEW_MATRIX ?
-                current->modelview.top : current->projection.top;
+                current->modelview.top : name == GL_PROJECTION_MATRIX ?
+                current->projection.top : current->texture_matrix.top;
             for (unsigned i = 0; i < 16; ++i)
                 store(i, matrix.values[i]);
         } else {
@@ -2337,11 +2340,17 @@ void APIENTRY get_state(GLenum name, Scalar *values)
     case GL_PROJECTION_STACK_DEPTH:
         store(0, current->projection.depth);
         break;
+    case GL_TEXTURE_STACK_DEPTH:
+        store(0, current->texture_matrix.depth);
+        break;
     case GL_MAX_MODELVIEW_STACK_DEPTH:
         store(0, modelview_depth);
         break;
     case GL_MAX_PROJECTION_STACK_DEPTH:
         store(0, projection_depth);
+        break;
+    case GL_MAX_TEXTURE_STACK_DEPTH:
+        store(0, texture_depth);
         break;
     case GL_RED_BITS:
     case GL_GREEN_BITS:
@@ -2832,7 +2841,8 @@ MatrixStack *matrix_stack_for_update()
 {
     if (!outside_primitive())
         return nullptr;
-    return current->matrix_mode == GL_PROJECTION ? &current->projection : &current->modelview;
+    return current->matrix_mode == GL_PROJECTION ? &current->projection :
+        current->matrix_mode == GL_TEXTURE ? &current->texture_matrix : &current->modelview;
 }
 
 Matrix *matrix_for_update()
@@ -2845,17 +2855,20 @@ void APIENTRY matrix_mode(GLenum mode)
 {
     if (!matrix_for_update())
         return;
-    if (mode != GL_MODELVIEW && mode != GL_PROJECTION) {
+    if (mode != GL_MODELVIEW && mode != GL_PROJECTION && mode != GL_TEXTURE) {
         set_error(GL_INVALID_ENUM);
         return;
     }
-    current->matrix_mode = mode;
+    if (!record_list_command({ListOp::matrix_mode, mode}))
+        current->matrix_mode = mode;
 }
 
 void APIENTRY load_identity()
 {
-    if (auto *matrix = matrix_for_update())
-        *matrix = identity_matrix;
+    if (auto *matrix = matrix_for_update()) {
+        if (!record_list_command({ListOp::load_identity}))
+            *matrix = identity_matrix;
+    }
 }
 
 template<typename Scalar>
@@ -2866,8 +2879,13 @@ void APIENTRY load_matrix(const Scalar *values)
             set_error(GL_INVALID_VALUE);
             return;
         }
+        Matrix incoming;
         for (unsigned i = 0; i < 16; ++i)
-            matrix->values[i] = static_cast<GLfloat>(values[i]);
+            incoming.values[i] = static_cast<GLfloat>(values[i]);
+        ListCommand command{ListOp::load_matrix};
+        command.matrix = incoming;
+        if (!record_list_command(std::move(command)))
+            *matrix = incoming;
     }
 }
 
@@ -2882,7 +2900,10 @@ void APIENTRY mult_matrix(const Scalar *values)
         Matrix right;
         for (unsigned i = 0; i < 16; ++i)
             right.values[i] = static_cast<GLfloat>(values[i]);
-        *matrix = multiply(*matrix, right);
+        ListCommand command{ListOp::mult_matrix};
+        command.matrix = right;
+        if (!record_list_command(std::move(command)))
+            *matrix = multiply(*matrix, right);
     }
 }
 
@@ -2941,6 +2962,9 @@ void raster_position(GLdouble x, GLdouble y, GLdouble z, GLdouble homogeneous_w)
             raster.color[i] = clamp_color(current->vertex_color[i]);
     memcpy(raster.uv, current->uv, sizeof(raster.uv));
     generate_texture_coordinates(input, raster.uv);
+    GLfloat transformed_uv[4];
+    transform(current->texture_matrix.top, raster.uv, transformed_uv);
+    memcpy(raster.uv, transformed_uv, sizeof(raster.uv));
     raster.fog_coord = current->fog.source == GL_FOG_COORDINATE_EXT ? current->fog_coord : eye[2];
 }
 
@@ -3034,7 +3058,7 @@ void APIENTRY ortho(GLdouble left, GLdouble right, GLdouble bottom, GLdouble top
     transform.values[12] = static_cast<GLfloat>(-(right + left) / (right - left));
     transform.values[13] = static_cast<GLfloat>(-(top + bottom) / (top - bottom));
     transform.values[14] = static_cast<GLfloat>(-(far_z + near_z) / (far_z - near_z));
-    *matrix = multiply(*matrix, transform);
+    mult_matrix(transform.values);
 }
 
 void APIENTRY frustum(GLdouble left, GLdouble right, GLdouble bottom, GLdouble top,
@@ -3055,7 +3079,7 @@ void APIENTRY frustum(GLdouble left, GLdouble right, GLdouble bottom, GLdouble t
     transform.values[10] = static_cast<GLfloat>(-(far_z + near_z) / (far_z - near_z));
     transform.values[11] = -1;
     transform.values[14] = static_cast<GLfloat>(-2 * far_z * near_z / (far_z - near_z));
-    *matrix = multiply(*matrix, transform);
+    mult_matrix(transform.values);
 }
 
 template<typename Scalar>
@@ -3078,7 +3102,7 @@ void APIENTRY rotate(Scalar angle, Scalar x, Scalar y, Scalar z)
         static_cast<GLfloat>(t*u*w+s*v), static_cast<GLfloat>(t*v*w-s*u), static_cast<GLfloat>(t*w*w+c), 0,
         0, 0, 0, 1
     }};
-    *matrix = multiply(*matrix, transform);
+    mult_matrix(transform.values);
 }
 
 template<typename Scalar>
@@ -3122,7 +3146,8 @@ void APIENTRY push_matrix()
     auto *stack = matrix_stack_for_update();
     if (!stack || record_list_command({ListOp::push_matrix}))
         return;
-    const UINT limit = current->matrix_mode == GL_PROJECTION ? projection_depth : modelview_depth;
+    const UINT limit = current->matrix_mode == GL_PROJECTION ? projection_depth :
+        current->matrix_mode == GL_TEXTURE ? texture_depth : modelview_depth;
     if (stack->depth == limit) {
         set_error(GL_STACK_OVERFLOW);
         return;
@@ -3315,21 +3340,110 @@ void APIENTRY fog_coord_vector(const Scalar *coordinate)
         fog_coord_scalar(*coordinate);
 }
 
-void APIENTRY tex_coord2f(GLfloat s, GLfloat t)
+void APIENTRY tex_coord4f(GLfloat s, GLfloat t, GLfloat r, GLfloat q)
 {
-    if (record_list_command({ListOp::tex_coord, 0, 0, {s, t}}))
+    if (record_list_command({ListOp::tex_coord, 0, 0, {s, t, r, q}}))
         return;
     current->uv[0] = s;
     current->uv[1] = t;
+    current->uv[2] = r;
+    current->uv[3] = q;
 }
 
-void APIENTRY tex_coord2fv(const GLfloat *uv)
+void APIENTRY tex_coord1d(GLdouble s) { tex_coord4f(s, 0, 0, 1); }
+void APIENTRY tex_coord1dv(const GLdouble *v)
 {
-    if (!uv) {
-        set_error(GL_INVALID_VALUE);
-        return;
-    }
-    tex_coord2f(uv[0], uv[1]);
+    if (!v) { set_error(GL_INVALID_VALUE); return; }
+    tex_coord1d(v[0]);
+}
+void APIENTRY tex_coord1f(GLfloat s) { tex_coord4f(s, 0, 0, 1); }
+void APIENTRY tex_coord1fv(const GLfloat *v)
+{
+    if (!v) { set_error(GL_INVALID_VALUE); return; }
+    tex_coord1f(v[0]);
+}
+void APIENTRY tex_coord1i(GLint s) { tex_coord4f(s, 0, 0, 1); }
+void APIENTRY tex_coord1iv(const GLint *v)
+{
+    if (!v) { set_error(GL_INVALID_VALUE); return; }
+    tex_coord1i(v[0]);
+}
+void APIENTRY tex_coord1s(GLshort s) { tex_coord4f(s, 0, 0, 1); }
+void APIENTRY tex_coord1sv(const GLshort *v)
+{
+    if (!v) { set_error(GL_INVALID_VALUE); return; }
+    tex_coord1s(v[0]);
+}
+void APIENTRY tex_coord2d(GLdouble s, GLdouble t) { tex_coord4f(s, t, 0, 1); }
+void APIENTRY tex_coord2dv(const GLdouble *v)
+{
+    if (!v) { set_error(GL_INVALID_VALUE); return; }
+    tex_coord2d(v[0], v[1]);
+}
+void APIENTRY tex_coord2f(GLfloat s, GLfloat t) { tex_coord4f(s, t, 0, 1); }
+void APIENTRY tex_coord2fv(const GLfloat *v)
+{
+    if (!v) { set_error(GL_INVALID_VALUE); return; }
+    tex_coord2f(v[0], v[1]);
+}
+void APIENTRY tex_coord2i(GLint s, GLint t) { tex_coord4f(s, t, 0, 1); }
+void APIENTRY tex_coord2iv(const GLint *v)
+{
+    if (!v) { set_error(GL_INVALID_VALUE); return; }
+    tex_coord2i(v[0], v[1]);
+}
+void APIENTRY tex_coord2s(GLshort s, GLshort t) { tex_coord4f(s, t, 0, 1); }
+void APIENTRY tex_coord2sv(const GLshort *v)
+{
+    if (!v) { set_error(GL_INVALID_VALUE); return; }
+    tex_coord2s(v[0], v[1]);
+}
+void APIENTRY tex_coord3d(GLdouble s, GLdouble t, GLdouble r) { tex_coord4f(s, t, r, 1); }
+void APIENTRY tex_coord3dv(const GLdouble *v)
+{
+    if (!v) { set_error(GL_INVALID_VALUE); return; }
+    tex_coord3d(v[0], v[1], v[2]);
+}
+void APIENTRY tex_coord3f(GLfloat s, GLfloat t, GLfloat r) { tex_coord4f(s, t, r, 1); }
+void APIENTRY tex_coord3fv(const GLfloat *v)
+{
+    if (!v) { set_error(GL_INVALID_VALUE); return; }
+    tex_coord3f(v[0], v[1], v[2]);
+}
+void APIENTRY tex_coord3i(GLint s, GLint t, GLint r) { tex_coord4f(s, t, r, 1); }
+void APIENTRY tex_coord3iv(const GLint *v)
+{
+    if (!v) { set_error(GL_INVALID_VALUE); return; }
+    tex_coord3i(v[0], v[1], v[2]);
+}
+void APIENTRY tex_coord3s(GLshort s, GLshort t, GLshort r) { tex_coord4f(s, t, r, 1); }
+void APIENTRY tex_coord3sv(const GLshort *v)
+{
+    if (!v) { set_error(GL_INVALID_VALUE); return; }
+    tex_coord3s(v[0], v[1], v[2]);
+}
+void APIENTRY tex_coord4d(GLdouble s, GLdouble t, GLdouble r, GLdouble q) { tex_coord4f(s, t, r, q); }
+void APIENTRY tex_coord4dv(const GLdouble *v)
+{
+    if (!v) { set_error(GL_INVALID_VALUE); return; }
+    tex_coord4d(v[0], v[1], v[2], v[3]);
+}
+void APIENTRY tex_coord4fv(const GLfloat *v)
+{
+    if (!v) { set_error(GL_INVALID_VALUE); return; }
+    tex_coord4f(v[0], v[1], v[2], v[3]);
+}
+void APIENTRY tex_coord4i(GLint s, GLint t, GLint r, GLint q) { tex_coord4f(s, t, r, q); }
+void APIENTRY tex_coord4iv(const GLint *v)
+{
+    if (!v) { set_error(GL_INVALID_VALUE); return; }
+    tex_coord4i(v[0], v[1], v[2], v[3]);
+}
+void APIENTRY tex_coord4s(GLshort s, GLshort t, GLshort r, GLshort q) { tex_coord4f(s, t, r, q); }
+void APIENTRY tex_coord4sv(const GLshort *v)
+{
+    if (!v) { set_error(GL_INVALID_VALUE); return; }
+    tex_coord4s(v[0], v[1], v[2], v[3]);
 }
 
 // The caller holds texture_lock and only inserts through the returned link.
@@ -3921,6 +4035,9 @@ void emit_vertex(GLfloat x, GLfloat y, GLfloat z, GLfloat w)
     memcpy(vertex.uv, current->uv, sizeof(vertex.uv));
     const GLfloat input[] = {x, y, z, w};
     generate_texture_coordinates(input, vertex.uv);
+    GLfloat transformed_uv[4];
+    transform(current->texture_matrix.top, vertex.uv, transformed_uv);
+    memcpy(vertex.uv, transformed_uv, sizeof(vertex.uv));
     transform(current->clip_transform, input, vertex.position);
     if (current->clip_plane_enabled) {
         GLdouble distance = 0;
@@ -4109,7 +4226,7 @@ Vertex intersect_plane(const Vertex &a, const Vertex &b, GLdouble da, GLdouble d
         result.color[i] = interpolate(a.color[i], b.color[i]);
         result.back_color[i] = interpolate(a.back_color[i], b.back_color[i]);
     }
-    for (unsigned i = 0; i < 2; ++i)
+    for (unsigned i = 0; i < 4; ++i)
         result.uv[i] = interpolate(a.uv[i], b.uv[i]);
     result.fog_coord = interpolate(a.fog_coord, b.fog_coord);
     return result;
@@ -5636,7 +5753,7 @@ void submit_array_draw(GLenum mode, GLsizei count, unsigned attributes, Fetch fe
     // The current value after an enabled array draw is unspecified. Preserve the incoming value.
     const GLfloat saved_fog_coord = current->fog_coord;
     const Vec3 saved_normal = current->normal;
-    GLfloat saved_uv[2], saved_color[4];
+    GLfloat saved_uv[4], saved_color[4];
     memcpy(saved_uv, current->uv, sizeof(saved_uv));
     memcpy(saved_color, current->vertex_color, sizeof(saved_color));
     // Keep single-batch draws intact, including strips at the original limit.
@@ -5863,6 +5980,10 @@ void replay_list(GLuint name)
         case ListOp::polygon_mode: polygon_mode(command.first, command.second); break;
         case ListOp::edge_flag: edge_flag(static_cast<GLboolean>(command.first)); break;
         case ListOp::scale: scale(v[0], v[1], v[2]); break;
+        case ListOp::matrix_mode: matrix_mode(command.first); break;
+        case ListOp::load_identity: load_identity(); break;
+        case ListOp::load_matrix: load_matrix(command.matrix.values); break;
+        case ListOp::mult_matrix: mult_matrix(command.matrix.values); break;
         case ListOp::push_matrix: push_matrix(); break;
         case ListOp::pop_matrix: pop_matrix(); break;
         case ListOp::begin: begin(command.first); break;
@@ -5917,7 +6038,7 @@ void replay_list(GLuint name)
             break;
         case ListOp::alpha_func: alpha_func(command.first, v[0]); break;
         case ListOp::blend_func: blend_func(command.first, command.second); break;
-        case ListOp::tex_coord: tex_coord2f(v[0], v[1]); break;
+        case ListOp::tex_coord: tex_coord4f(v[0], v[1], v[2], v[3]); break;
         case ListOp::bind_texture: bind_texture(command.first, command.second); break;
         case ListOp::tex_env: tex_env_i(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, command.first); break;
         case ListOp::texture_upload:
@@ -6042,9 +6163,8 @@ void APIENTRY array_pointer(GLint size, GLenum type, GLsizei stride, const GLvoi
         set_error(GL_INVALID_ENUM);
         return;
     }
-    if ((type != GL_FLOAT && !(Attribute == array_vertex && type == GL_INT) &&
-         !(Attribute == array_color && type == GL_UNSIGNED_BYTE)) ||
-        (Attribute == array_texcoord && size != 2)) {
+    if (type != GL_FLOAT && !(Attribute == array_vertex && type == GL_INT) &&
+        !(Attribute == array_color && type == GL_UNSIGNED_BYTE)) {
         set_error(GL_INVALID_OPERATION);
         return;
     }
@@ -6116,7 +6236,7 @@ void APIENTRY array_element(GLint index)
     if (arrays.enabled & array_color)
         color4f(value.color[0], value.color[1], value.color[2], value.color[3]);
     if (arrays.enabled & array_texcoord)
-        tex_coord2f(value.uv[0], value.uv[1]);
+        tex_coord4f(value.uv[0], value.uv[1], value.uv[2], value.uv[3]);
     if (arrays.enabled & array_fog)
         fog_coord_scalar(value.fog_coord);
     if (arrays.enabled & array_normal)
@@ -6353,6 +6473,36 @@ const osvgpu_gl_dispatch &dispatch()
         entries.slots[OSVGPU_GL_RASTER_POS4IV] = surface_guarded_proc<raster_pos4iv>();
         entries.slots[OSVGPU_GL_RASTER_POS4S] = surface_guarded_proc<raster_pos4s>();
         entries.slots[OSVGPU_GL_RASTER_POS4SV] = surface_guarded_proc<raster_pos4sv>();
+        entries.slots[OSVGPU_GL_TEX_COORD1D] = surface_guarded_proc<tex_coord1d>();
+        entries.slots[OSVGPU_GL_TEX_COORD1DV] = surface_guarded_proc<tex_coord1dv>();
+        entries.slots[OSVGPU_GL_TEX_COORD1F] = surface_guarded_proc<tex_coord1f>();
+        entries.slots[OSVGPU_GL_TEX_COORD1FV] = surface_guarded_proc<tex_coord1fv>();
+        entries.slots[OSVGPU_GL_TEX_COORD1I] = surface_guarded_proc<tex_coord1i>();
+        entries.slots[OSVGPU_GL_TEX_COORD1IV] = surface_guarded_proc<tex_coord1iv>();
+        entries.slots[OSVGPU_GL_TEX_COORD1S] = surface_guarded_proc<tex_coord1s>();
+        entries.slots[OSVGPU_GL_TEX_COORD1SV] = surface_guarded_proc<tex_coord1sv>();
+        entries.slots[OSVGPU_GL_TEX_COORD2D] = surface_guarded_proc<tex_coord2d>();
+        entries.slots[OSVGPU_GL_TEX_COORD2DV] = surface_guarded_proc<tex_coord2dv>();
+        entries.slots[OSVGPU_GL_TEX_COORD2I] = surface_guarded_proc<tex_coord2i>();
+        entries.slots[OSVGPU_GL_TEX_COORD2IV] = surface_guarded_proc<tex_coord2iv>();
+        entries.slots[OSVGPU_GL_TEX_COORD2S] = surface_guarded_proc<tex_coord2s>();
+        entries.slots[OSVGPU_GL_TEX_COORD2SV] = surface_guarded_proc<tex_coord2sv>();
+        entries.slots[OSVGPU_GL_TEX_COORD3D] = surface_guarded_proc<tex_coord3d>();
+        entries.slots[OSVGPU_GL_TEX_COORD3DV] = surface_guarded_proc<tex_coord3dv>();
+        entries.slots[OSVGPU_GL_TEX_COORD3F] = surface_guarded_proc<tex_coord3f>();
+        entries.slots[OSVGPU_GL_TEX_COORD3FV] = surface_guarded_proc<tex_coord3fv>();
+        entries.slots[OSVGPU_GL_TEX_COORD3I] = surface_guarded_proc<tex_coord3i>();
+        entries.slots[OSVGPU_GL_TEX_COORD3IV] = surface_guarded_proc<tex_coord3iv>();
+        entries.slots[OSVGPU_GL_TEX_COORD3S] = surface_guarded_proc<tex_coord3s>();
+        entries.slots[OSVGPU_GL_TEX_COORD3SV] = surface_guarded_proc<tex_coord3sv>();
+        entries.slots[OSVGPU_GL_TEX_COORD4D] = surface_guarded_proc<tex_coord4d>();
+        entries.slots[OSVGPU_GL_TEX_COORD4DV] = surface_guarded_proc<tex_coord4dv>();
+        entries.slots[OSVGPU_GL_TEX_COORD4F] = surface_guarded_proc<tex_coord4f>();
+        entries.slots[OSVGPU_GL_TEX_COORD4FV] = surface_guarded_proc<tex_coord4fv>();
+        entries.slots[OSVGPU_GL_TEX_COORD4I] = surface_guarded_proc<tex_coord4i>();
+        entries.slots[OSVGPU_GL_TEX_COORD4IV] = surface_guarded_proc<tex_coord4iv>();
+        entries.slots[OSVGPU_GL_TEX_COORD4S] = surface_guarded_proc<tex_coord4s>();
+        entries.slots[OSVGPU_GL_TEX_COORD4SV] = surface_guarded_proc<tex_coord4sv>();
         entries.slots[OSVGPU_GL_TEX_COORD2F] = surface_guarded_proc<tex_coord2f>();
         entries.slots[OSVGPU_GL_TEX_COORD2FV] = surface_guarded_proc<tex_coord2fv>();
         entries.slots[OSVGPU_GL_TEX_PARAMETER_F] = surface_guarded_proc<tex_parameter_f>();

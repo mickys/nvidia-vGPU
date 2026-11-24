@@ -67,6 +67,7 @@ GL(enabled, GLboolean, (GLenum cap), (cap), IS_ENABLED)
 GL(enable, void, (GLenum cap), (cap), ENABLE)
 GL(disable, void, (GLenum cap), (cap), DISABLE)
 GL(get_int, void, (GLenum name, GLint *out), (name, out), GET_INTEGERV)
+GL(get_float, void, (GLenum name, GLfloat *out), (name, out), GET_FLOATV)
 GL(param, void, (GLenum target, GLenum name, GLint val), (target, name, val), TEX_PARAMETER_I)
 GL(param_f, void, (GLenum target, GLenum name, GLfloat val), (target, name, val), TEX_PARAMETER_F)
 GL(env_f, void, (GLenum target, GLenum name, GLfloat val), (target, name, val), TEX_ENV_F)
@@ -84,6 +85,10 @@ GL(color, void, (GLfloat r, GLfloat g, GLfloat b, GLfloat a), (r,g,b,a), COLOR4F
 GL(begin, void, (GLenum mode), (mode), BEGIN)
 GL(end, void, (void), (), END)
 GL(coord, void, (GLfloat s, GLfloat t), (s,t), TEX_COORD2F)
+GL(coord4, void, (GLfloat s, GLfloat t, GLfloat r, GLfloat q), (s,t,r,q), TEX_COORD4F)
+GL(matrix_mode, void, (GLenum mode), (mode), MATRIX_MODE)
+GL(load_matrix, void, (const GLfloat *matrix), (matrix), LOAD_MATRIXF)
+GL(load_identity, void, (void), (), LOAD_IDENTITY)
 GL(vertex, void, (GLfloat x, GLfloat y), (x,y), VERTEX2F)
 GL(read_pixel, void, (GLint x, GLint y, GLsizei w, GLsizei h, GLenum f, GLenum t, void *p),
    (x,y,w,h,f,t,p), READ_PIXELS)
@@ -230,6 +235,159 @@ static const GLubyte atlas[4][4] = {
 static const GLubyte atlas_encoded[4][4] = {
     {137, 0, 0, 96}, {0, 0, 188, 192}, {0, 255, 0, 64}, {225, 225, 99, 255}
 };
+
+static void exact_texcoord_slots(void)
+{
+    const GLdouble d[4] = {2, 4, 6, 8};
+    const GLfloat f[4] = {2, 4, 6, 8};
+    const GLint i[4] = {2, 4, 6, 8};
+    const GLshort h[4] = {2, 4, 6, 8};
+    GLfloat actual[4];
+    ((void (APIENTRY *)(GLdouble))(void *)table->slots[94])(d[0]);
+    get_float(GL_CURRENT_TEXTURE_COORDS, actual);
+    CHECK(actual[0] == 2 && actual[1] == 0 && actual[2] == 0 && actual[3] == 1);
+    ((void (APIENTRY *)(const GLdouble *))(void *)table->slots[95])(d);
+    get_float(GL_CURRENT_TEXTURE_COORDS, actual);
+    CHECK(actual[0] == 2 && actual[1] == 0 && actual[2] == 0 && actual[3] == 1);
+    ((void (APIENTRY *)(GLfloat))(void *)table->slots[96])(f[0]);
+    get_float(GL_CURRENT_TEXTURE_COORDS, actual);
+    CHECK(actual[0] == 2 && actual[1] == 0 && actual[2] == 0 && actual[3] == 1);
+    ((void (APIENTRY *)(const GLfloat *))(void *)table->slots[97])(f);
+    get_float(GL_CURRENT_TEXTURE_COORDS, actual);
+    CHECK(actual[0] == 2 && actual[1] == 0 && actual[2] == 0 && actual[3] == 1);
+    ((void (APIENTRY *)(GLint))(void *)table->slots[98])(i[0]);
+    get_float(GL_CURRENT_TEXTURE_COORDS, actual);
+    CHECK(actual[0] == 2 && actual[1] == 0 && actual[2] == 0 && actual[3] == 1);
+    ((void (APIENTRY *)(const GLint *))(void *)table->slots[99])(i);
+    get_float(GL_CURRENT_TEXTURE_COORDS, actual);
+    CHECK(actual[0] == 2 && actual[1] == 0 && actual[2] == 0 && actual[3] == 1);
+    ((void (APIENTRY *)(GLshort))(void *)table->slots[100])(h[0]);
+    get_float(GL_CURRENT_TEXTURE_COORDS, actual);
+    CHECK(actual[0] == 2 && actual[1] == 0 && actual[2] == 0 && actual[3] == 1);
+    ((void (APIENTRY *)(const GLshort *))(void *)table->slots[101])(h);
+    get_float(GL_CURRENT_TEXTURE_COORDS, actual);
+    CHECK(actual[0] == 2 && actual[1] == 0 && actual[2] == 0 && actual[3] == 1);
+    ((void (APIENTRY *)(GLdouble, GLdouble))(void *)table->slots[102])(d[0], d[1]);
+    get_float(GL_CURRENT_TEXTURE_COORDS, actual);
+    CHECK(actual[0] == 2 && actual[1] == 4 && actual[2] == 0 && actual[3] == 1);
+    ((void (APIENTRY *)(const GLdouble *))(void *)table->slots[103])(d);
+    get_float(GL_CURRENT_TEXTURE_COORDS, actual);
+    CHECK(actual[0] == 2 && actual[1] == 4 && actual[2] == 0 && actual[3] == 1);
+    ((void (APIENTRY *)(GLfloat, GLfloat))(void *)table->slots[104])(f[0], f[1]);
+    get_float(GL_CURRENT_TEXTURE_COORDS, actual);
+    CHECK(actual[0] == 2 && actual[1] == 4 && actual[2] == 0 && actual[3] == 1);
+    ((void (APIENTRY *)(const GLfloat *))(void *)table->slots[105])(f);
+    get_float(GL_CURRENT_TEXTURE_COORDS, actual);
+    CHECK(actual[0] == 2 && actual[1] == 4 && actual[2] == 0 && actual[3] == 1);
+    ((void (APIENTRY *)(GLint, GLint))(void *)table->slots[106])(i[0], i[1]);
+    get_float(GL_CURRENT_TEXTURE_COORDS, actual);
+    CHECK(actual[0] == 2 && actual[1] == 4 && actual[2] == 0 && actual[3] == 1);
+    ((void (APIENTRY *)(const GLint *))(void *)table->slots[107])(i);
+    get_float(GL_CURRENT_TEXTURE_COORDS, actual);
+    CHECK(actual[0] == 2 && actual[1] == 4 && actual[2] == 0 && actual[3] == 1);
+    ((void (APIENTRY *)(GLshort, GLshort))(void *)table->slots[108])(h[0], h[1]);
+    get_float(GL_CURRENT_TEXTURE_COORDS, actual);
+    CHECK(actual[0] == 2 && actual[1] == 4 && actual[2] == 0 && actual[3] == 1);
+    ((void (APIENTRY *)(const GLshort *))(void *)table->slots[109])(h);
+    get_float(GL_CURRENT_TEXTURE_COORDS, actual);
+    CHECK(actual[0] == 2 && actual[1] == 4 && actual[2] == 0 && actual[3] == 1);
+    ((void (APIENTRY *)(GLdouble, GLdouble, GLdouble))(void *)table->slots[110])(d[0], d[1], d[2]);
+    get_float(GL_CURRENT_TEXTURE_COORDS, actual);
+    CHECK(actual[0] == 2 && actual[1] == 4 && actual[2] == 6 && actual[3] == 1);
+    ((void (APIENTRY *)(const GLdouble *))(void *)table->slots[111])(d);
+    get_float(GL_CURRENT_TEXTURE_COORDS, actual);
+    CHECK(actual[0] == 2 && actual[1] == 4 && actual[2] == 6 && actual[3] == 1);
+    ((void (APIENTRY *)(GLfloat, GLfloat, GLfloat))(void *)table->slots[112])(f[0], f[1], f[2]);
+    get_float(GL_CURRENT_TEXTURE_COORDS, actual);
+    CHECK(actual[0] == 2 && actual[1] == 4 && actual[2] == 6 && actual[3] == 1);
+    ((void (APIENTRY *)(const GLfloat *))(void *)table->slots[113])(f);
+    get_float(GL_CURRENT_TEXTURE_COORDS, actual);
+    CHECK(actual[0] == 2 && actual[1] == 4 && actual[2] == 6 && actual[3] == 1);
+    ((void (APIENTRY *)(GLint, GLint, GLint))(void *)table->slots[114])(i[0], i[1], i[2]);
+    get_float(GL_CURRENT_TEXTURE_COORDS, actual);
+    CHECK(actual[0] == 2 && actual[1] == 4 && actual[2] == 6 && actual[3] == 1);
+    ((void (APIENTRY *)(const GLint *))(void *)table->slots[115])(i);
+    get_float(GL_CURRENT_TEXTURE_COORDS, actual);
+    CHECK(actual[0] == 2 && actual[1] == 4 && actual[2] == 6 && actual[3] == 1);
+    ((void (APIENTRY *)(GLshort, GLshort, GLshort))(void *)table->slots[116])(h[0], h[1], h[2]);
+    get_float(GL_CURRENT_TEXTURE_COORDS, actual);
+    CHECK(actual[0] == 2 && actual[1] == 4 && actual[2] == 6 && actual[3] == 1);
+    ((void (APIENTRY *)(const GLshort *))(void *)table->slots[117])(h);
+    get_float(GL_CURRENT_TEXTURE_COORDS, actual);
+    CHECK(actual[0] == 2 && actual[1] == 4 && actual[2] == 6 && actual[3] == 1);
+    ((void (APIENTRY *)(GLdouble, GLdouble, GLdouble, GLdouble))(void *)table->slots[118])(d[0], d[1], d[2], d[3]);
+    get_float(GL_CURRENT_TEXTURE_COORDS, actual);
+    CHECK(actual[0] == 2 && actual[1] == 4 && actual[2] == 6 && actual[3] == 8);
+    ((void (APIENTRY *)(const GLdouble *))(void *)table->slots[119])(d);
+    get_float(GL_CURRENT_TEXTURE_COORDS, actual);
+    CHECK(actual[0] == 2 && actual[1] == 4 && actual[2] == 6 && actual[3] == 8);
+    ((void (APIENTRY *)(GLfloat, GLfloat, GLfloat, GLfloat))(void *)table->slots[120])(f[0], f[1], f[2], f[3]);
+    get_float(GL_CURRENT_TEXTURE_COORDS, actual);
+    CHECK(actual[0] == 2 && actual[1] == 4 && actual[2] == 6 && actual[3] == 8);
+    ((void (APIENTRY *)(const GLfloat *))(void *)table->slots[121])(f);
+    get_float(GL_CURRENT_TEXTURE_COORDS, actual);
+    CHECK(actual[0] == 2 && actual[1] == 4 && actual[2] == 6 && actual[3] == 8);
+    ((void (APIENTRY *)(GLint, GLint, GLint, GLint))(void *)table->slots[122])(i[0], i[1], i[2], i[3]);
+    get_float(GL_CURRENT_TEXTURE_COORDS, actual);
+    CHECK(actual[0] == 2 && actual[1] == 4 && actual[2] == 6 && actual[3] == 8);
+    ((void (APIENTRY *)(const GLint *))(void *)table->slots[123])(i);
+    get_float(GL_CURRENT_TEXTURE_COORDS, actual);
+    CHECK(actual[0] == 2 && actual[1] == 4 && actual[2] == 6 && actual[3] == 8);
+    ((void (APIENTRY *)(GLshort, GLshort, GLshort, GLshort))(void *)table->slots[124])(h[0], h[1], h[2], h[3]);
+    get_float(GL_CURRENT_TEXTURE_COORDS, actual);
+    CHECK(actual[0] == 2 && actual[1] == 4 && actual[2] == 6 && actual[3] == 8);
+    ((void (APIENTRY *)(const GLshort *))(void *)table->slots[125])(h);
+    get_float(GL_CURRENT_TEXTURE_COORDS, actual);
+    CHECK(actual[0] == 2 && actual[1] == 4 && actual[2] == 6 && actual[3] == 8);
+    expect_error(GL_NO_ERROR);
+}
+
+static void projective_cases(BOOL pixels)
+{
+    for (unsigned slot = OSVGPU_GL_TEX_COORD1D; slot <= OSVGPU_GL_TEX_COORD4SV; ++slot)
+        CHECK(table->slots[slot] != NULL);
+    CHECK(OSVGPU_GL_VERTEX2D == 126 && OSVGPU_GL_VERTEX2DV == 127);
+    expect_error(GL_NO_ERROR);
+    if (!pixels)
+        return;
+    clear_color(0, 0, 0, 0);
+    color(1, 1, 1, 1);
+    viewport(0, 0, 64, 64);
+    matrix_mode(GL_TEXTURE);
+    load_identity();
+    /* Interpolate homogeneous S and Q, then divide in the fragment shader. */
+    clear(GL_COLOR_BUFFER_BIT);
+    begin(GL_QUADS);
+    coord4(0, .25f, 0, 1); vertex(-1, -1);
+    coord4(2, .75f, 0, 3); vertex(1, -1);
+    coord4(2, 2.25f, 0, 3); vertex(1, 1);
+    coord4(0, .75f, 0, 1); vertex(-1, 1);
+    end();
+    pixel("projective interpolate then divide left", 24, 16, atlas[0], 1);
+    pixel("projective interpolate then divide right", 40, 16, atlas[1], 1);
+    /* A texture matrix that changes Q must affect sampling. */
+    const GLfloat q_matrix[16] = {1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,2};
+    load_matrix(q_matrix);
+    quad(FALSE, 1);
+    pixel("texture matrix Q", 48, 16, atlas[0], 1);
+    load_identity();
+    /* Compiled coordinates must retain Q and replay under the caller's matrix. */
+    new_list(91, GL_COMPILE);
+    begin(GL_QUADS);
+    coord4(0, 0, 0, 1); vertex(-1, -1);
+    coord4(2, 0, 0, 3); vertex(1, -1);
+    coord4(2, 2, 0, 3); vertex(1, 1);
+    coord4(0, 1, 0, 1); vertex(-1, 1);
+    end();
+    end_list();
+    clear(GL_COLOR_BUFFER_BIT);
+    call_list(91);
+    pixel("compiled projective Q", 40, 16, atlas[1], 1);
+    delete_lists(91, 1);
+    matrix_mode(GL_MODELVIEW);
+    expect_error(GL_NO_ERROR);
+}
+
 static const GLubyte white[4] = {255, 255, 255, 255};
 static const GLubyte black[4] = {0, 0, 0, 0};
 
@@ -989,6 +1147,8 @@ int main(int argc, char **argv)
         puts(lighting_test ? "PASS lighting dispatch" : rectangle_test ? "PASS rectangle dispatch" : "PASS rectangle state dispatch");
         return 0;
     }
+    exact_texcoord_slots();
+    projective_cases(FALSE);
     CHECK(!enabled(GL_TEXTURE_2D));
     expect_binding(0);
     mip_chain(pixels, format == 4);
@@ -1009,6 +1169,7 @@ int main(int argc, char **argv)
     }
     filters(GL_NEAREST);
     enable(GL_TEXTURE_2D);
+    projective_cases(pixels);
     new_list(72, GL_COMPILE);
     env_f(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_DECAL);
     end_list();
