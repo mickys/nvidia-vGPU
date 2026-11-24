@@ -917,6 +917,105 @@ static void reference_lifetime(HDC dc, BOOL uploads)
     FreeLibrary(dll);
 }
 
+static void six_clip_planes(HMODULE dll)
+{
+    void (APIENTRY *set_plane)(GLenum, const GLdouble *) = (void *)table->slots[150];
+    void (APIENTRY *get_plane)(GLenum, GLdouble *) = (void *)table->slots[259];
+    void (APIENTRY *matrix_mode)(GLenum) = (void *)table->slots[293];
+    void (APIENTRY *push_matrix)(void) = (void *)table->slots[298];
+    void (APIENTRY *pop_matrix)(void) = (void *)table->slots[297];
+    void (APIENTRY *translate)(GLfloat,GLfloat,GLfloat) = (void *)table->slots[304];
+    BOOL (APIENTRY *probe)(const GLfloat *, GLfloat *, UINT, UINT *, GLdouble *) =
+        (void *)GetProcAddress(dll, "OsvgpuClipBoundaryProbe");
+    CHECK(set_plane && get_plane && matrix_mode && push_matrix && pop_matrix && translate && probe);
+    GLint maximum = 0;
+    get_int(GL_MAX_CLIP_PLANES, &maximum);
+    CHECK(maximum == 6);
+    for (unsigned i = 0; i < 6; ++i) {
+        const GLdouble equation[4] = {1.0 + i, 0, 0, (GLdouble)i};
+        GLdouble returned[4] = {};
+        set_plane(GL_CLIP_PLANE0 + i, equation);
+        get_plane(GL_CLIP_PLANE0 + i, returned);
+        CHECK(returned[0] == equation[0] && returned[3] == equation[3]);
+        enable(GL_CLIP_PLANE0 + i);
+        CHECK(enabled(GL_CLIP_PLANE0 + i));
+    }
+    expect_error(GL_NO_ERROR);
+    set_plane(GL_CLIP_PLANE0 + 6, (const GLdouble[]){1,0,0,0});
+    expect_error(GL_INVALID_ENUM);
+    get_plane(GL_CLIP_PLANE0 + 6, (GLdouble[4]){});
+    expect_error(GL_INVALID_ENUM);
+    enable(GL_CLIP_PLANE0 + 6);
+    expect_error(GL_INVALID_ENUM);
+    for (unsigned i = 0; i < 6; ++i)
+        disable(GL_CLIP_PLANE0 + i);
+    set_plane(GL_CLIP_PLANE0, (const GLdouble[]){1,0,0,0});
+    set_plane(GL_CLIP_PLANE1, (const GLdouble[]){0,1,0,0});
+    enable(GL_CLIP_PLANE0);
+    enable(GL_CLIP_PLANE1);
+    const GLfloat triangle[9] = {-1,-1,0, 1,-1,2, 0,1,4};
+    const GLfloat expected[9] = {0,0,2.5f, .5f,0,3, 0,1,4};
+    GLfloat output[27] = {};
+    UINT count = 0;
+    GLdouble area = 0;
+    CHECK(probe(triangle, output, 9, &count, &area));
+    printf("clip count=%u area=%g v0=(%g,%g,%g) v1=(%g,%g,%g) v2=(%g,%g,%g)\n", count, area,
+           output[0],output[1],output[2],output[3],output[4],output[5],output[6],output[7],output[8]);
+    CHECK(count == 3 && area / 2 == .25);
+    for (unsigned i = 0; i < 9; ++i)
+        CHECK(output[i] == expected[i]);
+    BOOL (APIENTRY *segment_probe)(const GLfloat *, GLfloat *, UINT *) =
+        (void *)GetProcAddress(dll, "OsvgpuClipSegmentProbe");
+    CHECK(segment_probe);
+    const GLfloat rejected_segment[6] = {-2,1,0, 1,-1,0};
+    count = 77;
+    CHECK(segment_probe(rejected_segment, output, &count));
+    CHECK(count == 0);
+    matrix_mode(GL_MODELVIEW);
+    push_matrix();
+    translate(2,0,0);
+    set_plane(GL_CLIP_PLANE2, (const GLdouble[]){1,0,0,0});
+    GLdouble transformed[4] = {};
+    get_plane(GL_CLIP_PLANE2, transformed);
+    CHECK(transformed[0] == 1 && transformed[3] == -2);
+    pop_matrix();
+    push_attrib(GL_TRANSFORM_BIT | GL_ENABLE_BIT);
+    disable(GL_CLIP_PLANE1);
+    set_plane(GL_CLIP_PLANE2, (const GLdouble[]){0,0,1,3});
+    enable(GL_CLIP_PLANE2);
+    pop_attrib();
+    CHECK(enabled(GL_CLIP_PLANE1) && !enabled(GL_CLIP_PLANE2));
+    get_plane(GL_CLIP_PLANE2, transformed);
+    CHECK(transformed[0] == 1 && transformed[3] == -2);
+    /* GL_ENABLE_BIT restores enables, but leaves a later equation intact. */
+    push_attrib(GL_ENABLE_BIT);
+    disable(GL_CLIP_PLANE0);
+    set_plane(GL_CLIP_PLANE2, (const GLdouble[]){0,0,1,7});
+    enable(GL_CLIP_PLANE2);
+    pop_attrib();
+    CHECK(enabled(GL_CLIP_PLANE0) && !enabled(GL_CLIP_PLANE2));
+    get_plane(GL_CLIP_PLANE2, transformed);
+    CHECK(transformed[2] == 1 && transformed[3] == 7);
+    /* GL_TRANSFORM_BIT restores both the equation and plane enable. */
+    push_attrib(GL_TRANSFORM_BIT);
+    set_plane(GL_CLIP_PLANE2, (const GLdouble[]){0,1,0,11});
+    enable(GL_CLIP_PLANE2);
+    pop_attrib();
+    CHECK(!enabled(GL_CLIP_PLANE2));
+    get_plane(GL_CLIP_PLANE2, transformed);
+    CHECK(transformed[2] == 1 && transformed[3] == 7);
+    GLdouble copied[4] = {0,0,1,5};
+    new_list(94, GL_COMPILE);
+    set_plane(GL_CLIP_PLANE4, copied);
+    enable(GL_CLIP_PLANE4);
+    end_list();
+    copied[3] = 9;
+    call_list(94);
+    get_plane(GL_CLIP_PLANE4, transformed);
+    CHECK(transformed[2] == 1 && transformed[3] == 5 && enabled(GL_CLIP_PLANE4));
+    expect_error(GL_NO_ERROR);
+}
+
 static void lighting_dispatch(void)
 {
     /* Windows ICD ordinals, independent of the driver's enum. */
@@ -1045,13 +1144,14 @@ int main(int argc, char **argv)
     const BOOL reference_uploads = argc == 2 && !strcmp(argv[1], "--wgl-reference-list-uploads");
     const BOOL reference = reference_uploads || (argc == 2 && !strcmp(argv[1], "--wgl-reference"));
     CHECK(reference || argc == 3 || argc == 4);
+    const BOOL clip_test = !reference && argc == 4 && !strcmp(argv[3], "--clip-planes");
     const BOOL lighting_test = !reference && argc == 4 && !strcmp(argv[3], "--lighting");
     const BOOL texture_level_test = !reference && argc == 4 && !strcmp(argv[3], "--texture-level");
     const BOOL rectangle_state_test = !reference && argc == 4 && !strcmp(argv[3], "--rectangle-state");
     const BOOL rectangle_test = !reference && argc == 4 && !strcmp(argv[3], "--rectangles");
     const BOOL lifetime = !reference && argc == 4 && !strcmp(argv[3], "--shared-lifetime");
     const BOOL list_uploads = !reference && argc == 4 && !strcmp(argv[3], "--list-uploads");
-    CHECK(argc != 4 || lifetime || list_uploads || rectangle_test || rectangle_state_test || lighting_test || texture_level_test);
+    CHECK(argc != 4 || lifetime || list_uploads || rectangle_test || rectangle_state_test || lighting_test || texture_level_test || clip_test);
     const BOOL pixels = reference || !strcmp(argv[2], "--pixels");
     CHECK(pixels || !strcmp(argv[2], "--state"));
 
@@ -1134,7 +1234,8 @@ int main(int argc, char **argv)
 #define SELECT(ctx) do { table = DrvSetContext(dc, ctx, NULL); CHECK(table && table->count == 336); } while (0)
 
     SELECT(a);
-    if (rectangle_test || rectangle_state_test || lighting_test) {
+    if (rectangle_test || rectangle_state_test || lighting_test || clip_test) {
+        if (clip_test) six_clip_planes(dll);
         if (lighting_test) lighting_dispatch();
         if (rectangle_test) rectangles();
         else rectangle_state();
@@ -1144,7 +1245,7 @@ int main(int argc, char **argv)
         ReleaseDC(window, dc);
         DestroyWindow(window);
         FreeLibrary(dll);
-        puts(lighting_test ? "PASS lighting dispatch" : rectangle_test ? "PASS rectangle dispatch" : "PASS rectangle state dispatch");
+        puts(clip_test ? "PASS six clip planes" : lighting_test ? "PASS lighting dispatch" : rectangle_test ? "PASS rectangle dispatch" : "PASS rectangle state dispatch");
         return 0;
     }
     exact_texcoord_slots();

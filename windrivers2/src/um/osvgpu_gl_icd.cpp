@@ -159,6 +159,7 @@ void transform_plane(const Matrix &matrix, const GLdouble *equation, GLdouble *e
 }
 
 constexpr unsigned light_count = 8;
+constexpr unsigned user_clip_planes = 6;
 
 struct Light {
     bool enabled = false;
@@ -191,11 +192,11 @@ struct Vertex {
     GLfloat uv[4];
     GLfloat fog_coord;
     GLfloat back_color[4];
+    GLdouble user_distance[user_clip_planes];
 };
 
 struct BoundaryVertex {
     Vertex vertex;
-    GLdouble user_distance;
     bool edge;
 };
 
@@ -459,7 +460,8 @@ struct TexGen {
 
 constexpr unsigned max_attrib_depth = 16;
 constexpr GLenum saved_enables[] = {GL_TEXTURE_2D, GL_DEPTH_TEST, GL_FRAMEBUFFER_SRGB,
-    GL_BLEND, GL_ALPHA_TEST, GL_FOG, GL_LIGHTING, GL_NORMALIZE, GL_CULL_FACE, GL_COLOR_MATERIAL, GL_CLIP_PLANE0,
+    GL_BLEND, GL_ALPHA_TEST, GL_FOG, GL_LIGHTING, GL_NORMALIZE, GL_CULL_FACE, GL_COLOR_MATERIAL, GL_CLIP_PLANE0, GL_CLIP_PLANE1, GL_CLIP_PLANE2,
+    GL_CLIP_PLANE3, GL_CLIP_PLANE4, GL_CLIP_PLANE5,
     GL_TEXTURE_GEN_S, GL_TEXTURE_GEN_T, GL_SCISSOR_TEST, GL_STENCIL_TEST, GL_POLYGON_STIPPLE,
     GL_POLYGON_OFFSET_FILL};
 
@@ -532,9 +534,10 @@ struct ServerAttrib {
     GLfloat fog_index, fog_coord, color[4], uv[4];
     Vec3 normal;
     RasterPosition raster_position;
-    bool lighting, color_material, two_sided, local_viewer, clip_plane_enabled;
+    bool lighting, color_material, two_sided, local_viewer;
+    bool clip_plane_enabled[user_clip_planes];
     GLfloat scene_ambient[4];
-    GLdouble eye_plane[4];
+    GLdouble eye_plane[user_clip_planes][4];
     GLenum shade, color_material_face, color_material_mode;
     Light light_state[light_count];
     Material front_material, back_material;
@@ -1038,8 +1041,9 @@ struct Context {
         case GL_NORMALIZE: return &normalize;
         case GL_CULL_FACE: return &cull;
         case GL_STENCIL_TEST: return &stencil.enabled;
-        case GL_CLIP_PLANE0: return &clip_plane_enabled;
         default:
+            if (cap >= GL_CLIP_PLANE0 && cap < GL_CLIP_PLANE0 + user_clip_planes)
+                return &clip_plane_enabled[cap - GL_CLIP_PLANE0];
             return cap >= GL_LIGHT0 && cap < GL_LIGHT0 + light_count ?
                 &lights[cap - GL_LIGHT0].enabled : nullptr;
         }
@@ -1106,16 +1110,14 @@ struct Context {
     size_t polygon_count = 0, polygon_capacity = 0;
     UINT vertex_count = 0;
     Vertex loop_start = {};
-    GLdouble loop_start_distance = 0;
     bool draw_failed = false;
     GLenum primitive = GL_TRIANGLES;
     UINT strip_parity = 0;
     GLenum matrix_mode = GL_MODELVIEW;
     MatrixStack modelview{}, projection{}, texture_matrix{};
     Matrix clip_transform = identity_matrix;
-    GLdouble eye_plane[4] = {}, object_plane[4] = {};
-    GLdouble clip_distances[max_vertices];
-    bool clip_plane_enabled = false;
+    GLdouble eye_plane[user_clip_planes][4] = {}, object_plane[user_clip_planes][4] = {};
+    bool clip_plane_enabled[user_clip_planes] = {};
     GLfloat vertex_color[4] = {1, 1, 1, 1};
     bool drawing = false;
     GLfloat color[4] = {};
@@ -2175,7 +2177,7 @@ void APIENTRY get_state(GLenum name, Scalar *values)
     // The FL10_0 rasterizer uses this many fractional bits for screen-space vertex positions.
     case GL_SUBPIXEL_BITS: store(0, D3D10_SUBPIXEL_FRACTIONAL_BIT_COUNT); break;
     case GL_MAX_TEXTURE_SIZE: store(0, max_texture_size); break;
-    case GL_MAX_CLIP_PLANES: store(0, 1); break;
+    case GL_MAX_CLIP_PLANES: store(0, user_clip_planes); break;
     case GL_TEXTURE_BINDING_2D:
         store(0, current->texture().name);
         break;
@@ -2957,11 +2959,18 @@ void raster_position(GLdouble x, GLdouble y, GLdouble z, GLdouble homogeneous_w)
     const GLdouble w = clip[3];
     raster.valid = w > 0 &&
         std::abs(clip[0]) <= w && std::abs(clip[1]) <= w && std::abs(clip[2]) <= w;
-    if (raster.valid && current->clip_plane_enabled) {
-        GLdouble distance = 0;
-        for (unsigned i = 0; i < 4; ++i)
-            distance += current->eye_plane[i] * eye[i];
-        raster.valid = distance >= 0;
+    if (raster.valid) {
+        for (unsigned plane = 0; plane < user_clip_planes; ++plane) {
+            if (!current->clip_plane_enabled[plane])
+                continue;
+            GLdouble distance = 0;
+            for (unsigned i = 0; i < 4; ++i)
+                distance += current->eye_plane[plane][i] * eye[i];
+            if (distance < 0) {
+                raster.valid = false;
+                break;
+            }
+        }
     }
     if (!raster.valid)
         return;
@@ -3198,7 +3207,7 @@ void APIENTRY clip_plane(GLenum plane, const GLdouble *equation)
 {
     if (!outside_primitive())
         return;
-    if (plane != GL_CLIP_PLANE0) {
+    if (plane < GL_CLIP_PLANE0 || plane >= GL_CLIP_PLANE0 + user_clip_planes) {
         set_error(GL_INVALID_ENUM);
         return;
     }
@@ -3212,14 +3221,14 @@ void APIENTRY clip_plane(GLenum plane, const GLdouble *equation)
         if (record_list_command(std::move(command)))
             return;
     }
-    transform_plane(current->modelview.top, equation, current->eye_plane);
+    transform_plane(current->modelview.top, equation, current->eye_plane[plane - GL_CLIP_PLANE0]);
 }
 
 void APIENTRY get_clip_plane(GLenum plane, GLdouble *equation)
 {
     if (!outside_primitive())
         return;
-    if (plane != GL_CLIP_PLANE0) {
+    if (plane < GL_CLIP_PLANE0 || plane >= GL_CLIP_PLANE0 + user_clip_planes) {
         set_error(GL_INVALID_ENUM);
         return;
     }
@@ -3227,7 +3236,7 @@ void APIENTRY get_clip_plane(GLenum plane, GLdouble *equation)
         set_error(GL_INVALID_VALUE);
         return;
     }
-    std::copy_n(current->eye_plane, 4, equation);
+    std::copy_n(current->eye_plane[plane - GL_CLIP_PLANE0], 4, equation);
 }
 
 void begin_draw(GLenum mode)
@@ -3236,13 +3245,16 @@ void begin_draw(GLenum mode)
     current->primitive = mode;
     current->strip_parity = 0;
     current->clip_transform = multiply(current->projection.top, current->modelview.top);
-    if (current->clip_plane_enabled) {
-        // Move the fixed eye-space plane into this draw's object coordinates.
-        const auto &matrix = current->modelview.top.values;
+    // Move each enabled eye-space plane into this draw's object coordinates.
+    const auto &matrix = current->modelview.top.values;
+    for (unsigned plane = 0; plane < user_clip_planes; ++plane) {
+        if (!current->clip_plane_enabled[plane])
+            continue;
         for (unsigned col = 0; col < 4; ++col) {
-            current->object_plane[col] = 0;
+            current->object_plane[plane][col] = 0;
             for (unsigned row = 0; row < 4; ++row)
-                current->object_plane[col] += matrix[col * 4 + row] * current->eye_plane[row];
+                current->object_plane[plane][col] +=
+                    matrix[col * 4 + row] * current->eye_plane[plane][row];
         }
     }
     current->vertex_count = 0;
@@ -3905,7 +3917,7 @@ void APIENTRY tex_sub_image2d(GLenum target, GLint level, GLint x, GLint y,
     submit_texture_upload({level, x, y, width, height, GL_NONE, GL_NONE, {}}, format, pixels);
 }
 
-constexpr UINT polygon_clip_planes = 7;
+constexpr UINT polygon_clip_planes = user_clip_planes + 6;
 
 bool polygon_outline(GLenum primitive)
 {
@@ -4055,8 +4067,6 @@ void emit_vertex(GLfloat x, GLfloat y, GLfloat z, GLfloat w)
         ++current->vertex_count;
     auto &vertex = entry ? entry->vertex : current->vertices[index];
     (entry ? entry->edge : current->edges[index]) = current->edge;
-    if (entry)
-        entry->user_distance = 0;
     memcpy(vertex.uv, current->uv, sizeof(vertex.uv));
     const GLfloat input[] = {x, y, z, w};
     generate_texture_coordinates(input, vertex.uv);
@@ -4064,11 +4074,12 @@ void emit_vertex(GLfloat x, GLfloat y, GLfloat z, GLfloat w)
     transform(current->texture_matrix.top, vertex.uv, transformed_uv);
     memcpy(vertex.uv, transformed_uv, sizeof(vertex.uv));
     transform(current->clip_transform, input, vertex.position);
-    if (current->clip_plane_enabled) {
+    for (unsigned plane = 0; plane < user_clip_planes; ++plane) {
         GLdouble distance = 0;
-        for (unsigned i = 0; i < 4; ++i)
-            distance += current->object_plane[i] * input[i];
-        (entry ? entry->user_distance : current->clip_distances[index]) = distance;
+        if (current->clip_plane_enabled[plane])
+            for (unsigned i = 0; i < 4; ++i)
+                distance += current->object_plane[plane][i] * input[i];
+        vertex.user_distance[plane] = distance;
     }
     if (current->fog.source == GL_FOG_COORDINATE_EXT) {
         vertex.fog_coord = current->fog_coord;
@@ -4090,8 +4101,6 @@ void emit_vertex(GLfloat x, GLfloat y, GLfloat z, GLfloat w)
         memcpy(vertex.back_color, vertex.color, sizeof(vertex.back_color));
     if (current->primitive == GL_LINE_LOOP && !index) {
         current->loop_start = vertex;
-        if (current->clip_plane_enabled)
-            current->loop_start_distance = current->clip_distances[0];
     }
 }
 
@@ -4110,8 +4119,6 @@ bool continue_primitive()
     const auto retain = [](UINT target, UINT source) {
         current->vertices[target] = current->vertices[source];
         current->edges[target] = current->edges[source];
-        if (current->clip_plane_enabled)
-            current->clip_distances[target] = current->clip_distances[source];
     };
     switch (current->primitive) {
     case GL_LINE_STRIP:
@@ -4283,24 +4290,29 @@ Vertex intersect_plane(const Vertex &a, const Vertex &b, GLdouble da, GLdouble d
     for (unsigned i = 0; i < 4; ++i)
         result.uv[i] = interpolate(a.uv[i], b.uv[i]);
     result.fog_coord = interpolate(a.fog_coord, b.fog_coord);
+    for (unsigned plane = 0; plane < user_clip_planes; ++plane)
+        result.user_distance[plane] = weight_a * a.user_distance[plane] +
+                                      weight_b * b.user_distance[plane];
     return result;
 }
 
 GLdouble boundary_distance(const BoundaryVertex &v, UINT plane)
 {
     const auto *p = v.vertex.position;
-    switch (plane) {
-    case 0: return v.user_distance;
-    case 1: return double(p[3]) + p[0];
-    case 2: return double(p[3]) - p[0];
-    case 3: return double(p[3]) + p[1];
-    case 4: return double(p[3]) - p[1];
-    case 5: return double(p[3]) + p[2];
+    if (plane < user_clip_planes)
+        return v.vertex.user_distance[plane];
+    switch (plane - user_clip_planes) {
+    case 0: return double(p[3]) + p[0];
+    case 1: return double(p[3]) - p[0];
+    case 2: return double(p[3]) + p[1];
+    case 3: return double(p[3]) - p[1];
+    case 4: return double(p[3]) + p[2];
     default: return double(p[3]) - p[2];
     }
 }
 
-constexpr UINT near_clip_plane = 5, far_clip_plane = 6;
+constexpr UINT near_clip_plane = user_clip_planes + 4;
+constexpr UINT far_clip_plane = user_clip_planes + 5;
 
 Vertex boundary_intersection(const BoundaryVertex &a, const BoundaryVertex &b,
                              double da, double db, UINT plane)
@@ -4313,10 +4325,30 @@ Vertex boundary_intersection(const BoundaryVertex &a, const BoundaryVertex &b,
     return vertex;
 }
 
+bool clip_segment(BoundaryVertex *vertices, UINT count, bool user_clip, bool depth_clip)
+{
+    for (UINT plane = user_clip ? 0 : near_clip_plane; plane <= far_clip_plane; ++plane) {
+        if (plane < user_clip_planes && !current->clip_plane_enabled[plane])
+            continue;
+        if (plane >= user_clip_planes && !depth_clip)
+            break;
+        auto &a = vertices[0];
+        auto &b = vertices[count - 1];
+        const double da = boundary_distance(a, plane), db = boundary_distance(b, plane);
+        if (da < 0 && db < 0)
+            return false;
+        if (da < 0 || db < 0)
+            (da < 0 ? a : b).vertex = boundary_intersection(a, b, da, db, plane);
+    }
+    return true;
+}
+
 bool clip_boundary(BoundaryVertex *&in, BoundaryVertex *&out, size_t &size,
                    size_t capacity, UINT first_plane, UINT end_plane)
 {
     for (UINT plane = first_plane; plane < end_plane && size; ++plane) {
+        if (plane < user_clip_planes && !current->clip_plane_enabled[plane])
+            continue;
         size_t next_size = 0;
         for (size_t j = 0; j < size; ++j) {
             const auto &a = in[j ? j - 1 : size - 1];
@@ -4328,7 +4360,7 @@ bool clip_boundary(BoundaryVertex *&in, BoundaryVertex *&out, size_t &size,
                     set_error(GL_INVALID_OPERATION);
                     return false;
                 }
-                out[next_size++] = {boundary_intersection(a, b, da, db, plane), 0,
+                out[next_size++] = {boundary_intersection(a, b, da, db, plane),
                                     da > 0 || a.edge};
             }
             if (db >= 0) {
@@ -4347,6 +4379,72 @@ bool clip_boundary(BoundaryVertex *&in, BoundaryVertex *&out, size_t &size,
     }
     return true;
 }
+
+double boundary_area(const BoundaryVertex *in, size_t size);
+
+#ifdef OSVGPU_GL_CLIP_PROBE
+bool clip_segment_probe(const GLfloat *pairs, GLfloat *output, UINT *count)
+{
+    if (!current || !pairs || !output || !count)
+        return false;
+    BoundaryVertex segment[2] = {};
+    for (unsigned vertex = 0; vertex < 2; ++vertex) {
+        auto &value = segment[vertex].vertex;
+        value.position[0] = pairs[3 * vertex];
+        value.position[1] = pairs[3 * vertex + 1];
+        value.position[3] = 1;
+        value.uv[0] = pairs[3 * vertex + 2];
+        for (unsigned plane = 0; plane < user_clip_planes; ++plane)
+            if (current->clip_plane_enabled[plane])
+                for (unsigned component = 0; component < 4; ++component)
+                    value.user_distance[plane] += current->eye_plane[plane][component] *
+                        value.position[component];
+    }
+    const bool visible = clip_segment(segment, 2, true, false);
+    *count = visible ? 2 : 0;
+    if (visible)
+        for (unsigned vertex = 0; vertex < 2; ++vertex) {
+            output[3 * vertex] = segment[vertex].vertex.position[0];
+            output[3 * vertex + 1] = segment[vertex].vertex.position[1];
+            output[3 * vertex + 2] = segment[vertex].vertex.uv[0];
+        }
+    return true;
+}
+
+bool clip_probe(const GLfloat *triples, GLfloat *output, UINT capacity,
+                UINT *count, GLdouble *area)
+{
+    if (!current || !triples || !output || !count || !area || capacity < 3)
+        return false;
+    constexpr size_t buffer_size = 3 + user_clip_planes;
+    BoundaryVertex first[buffer_size] = {}, second[buffer_size] = {};
+    for (unsigned vertex = 0; vertex < 3; ++vertex) {
+        auto &value = first[vertex].vertex;
+        value.position[0] = triples[3 * vertex];
+        value.position[1] = triples[3 * vertex + 1];
+        value.position[3] = 1;
+        value.uv[0] = triples[3 * vertex + 2];
+        for (unsigned plane = 0; plane < user_clip_planes; ++plane)
+            if (current->clip_plane_enabled[plane])
+                for (unsigned component = 0; component < 4; ++component)
+                    value.user_distance[plane] += current->eye_plane[plane][component] *
+                        value.position[component];
+    }
+    auto *in = first;
+    auto *out = second;
+    size_t size = 3;
+    if (!clip_boundary(in, out, size, buffer_size, 0, user_clip_planes) || size > capacity)
+        return false;
+    *count = static_cast<UINT>(size);
+    *area = boundary_area(in, size);
+    for (unsigned vertex = 0; vertex < size; ++vertex) {
+        output[3 * vertex] = in[vertex].vertex.position[0];
+        output[3 * vertex + 1] = in[vertex].vertex.position[1];
+        output[3 * vertex + 2] = in[vertex].vertex.uv[0];
+    }
+    return true;
+}
+#endif
 
 double boundary_area(const BoundaryVertex *in, size_t size)
 {
@@ -4373,7 +4471,8 @@ bool emit_polygon_boundaries(GLenum primitive, GLenum mode, Emit emit)
     const UINT count = current->vertex_count;
     constexpr UINT capacity = 4 + polygon_clip_planes;
     BoundaryVertex first[capacity], second[capacity];
-    const bool user_clip = current->clip_plane_enabled;
+    const bool user_clip = std::any_of(std::begin(current->clip_plane_enabled),
+        std::end(current->clip_plane_enabled), [](bool enabled) { return enabled; });
     const UINT group = primitive == GL_QUADS || primitive == GL_QUAD_STRIP ? 4 : 3;
     const UINT step = primitive == GL_QUAD_STRIP ? 2 :
         primitive == GL_TRIANGLE_STRIP || primitive == GL_TRIANGLE_FAN ? 1 : group;
@@ -4388,13 +4487,12 @@ bool emit_polygon_boundaries(GLenum primitive, GLenum mode, Emit emit)
                 index = 0;
             else if (primitive == GL_QUAD_STRIP && j >= 2)
                 index = i + (j ^ 1);
-            first[j] = {current->vertices[index], user_clip ? current->clip_distances[index] : 0,
-                        implicit_edges || current->edges[index]};
+            first[j] = {current->vertices[index], implicit_edges || current->edges[index]};
         }
         auto *in = first;
         auto *out = second;
         size_t size = group;
-        if (!clip_boundary(in, out, size, capacity, user_clip ? 0 : 1, polygon_clip_planes))
+        if (!clip_boundary(in, out, size, capacity, user_clip ? 0 : user_clip_planes, polygon_clip_planes))
             return false;
         if (size < (mode == GL_LINE ? 2u : 1u))
             continue;
@@ -4442,7 +4540,8 @@ bool submit_vertex_pass(DrawKind kind, GLenum mode, GLenum culled_face, bool ass
     const GLenum primitive = bitmap ? GL_POINTS : current->primitive == GL_LINE_LOOP ?
         GL_LINE_STRIP : current->primitive;
     const bool flat = current->shade == GL_FLAT;
-    const bool user_clip = !bitmap && current->clip_plane_enabled;
+    const bool user_clip = !bitmap && std::any_of(std::begin(current->clip_plane_enabled),
+        std::end(current->clip_plane_enabled), [](bool enabled) { return enabled; });
     const bool polygons = primitive >= GL_TRIANGLES;
     const bool outline = mode != GL_FILL;
     const auto *source = current->vertices;
@@ -4594,7 +4693,7 @@ bool submit_vertex_pass(DrawKind kind, GLenum mode, GLenum culled_face, bool ass
     // Classify and interpolate in the original OpenGL clip volume so an
     // outside endpoint cannot round onto a D3D plane before clipping.
     const UINT vertices_per_primitive = polygons ? 3 : primitive == GL_POINTS ? 1 : 2;
-    constexpr UINT clip_capacity = 6;
+    constexpr UINT clip_capacity = 3 + polygon_clip_planes;
     BoundaryVertex input[clip_capacity], output[clip_capacity];
     UINT num_pending = 0;
     bool clip_ok = true;
@@ -4605,23 +4704,13 @@ bool submit_vertex_pass(DrawKind kind, GLenum mode, GLenum culled_face, bool ass
         }
         if (!clip_ok)
             return;
-        input[num_pending++] = {source[index], user_clip ? current->clip_distances[index] : 0, true};
+        input[num_pending++] = {source[index], true};
         if (num_pending != vertices_per_primitive)
             return;
         num_pending = 0;
         if (vertices_per_primitive < 3) {
-            for (UINT plane = user_clip ? 0 : near_clip_plane; plane <= far_clip_plane;
-                 plane = plane == 0 ? near_clip_plane : plane + 1) {
-                if (plane != 0 && !depth_clip)
-                    break;
-                auto &a = input[0];
-                auto &b = input[vertices_per_primitive - 1];
-                const double da = boundary_distance(a, plane), db = boundary_distance(b, plane);
-                if (da < 0 && db < 0)
-                    return;
-                if (da < 0 || db < 0)
-                    (da < 0 ? a : b).vertex = boundary_intersection(a, b, da, db, plane);
-            }
+            if (!clip_segment(input, vertices_per_primitive, user_clip, depth_clip))
+                return;
             for (UINT i = 0; i < vertices_per_primitive; ++i)
                 write(input[i].vertex, provoking);
             return;
@@ -4630,7 +4719,7 @@ bool submit_vertex_pass(DrawKind kind, GLenum mode, GLenum culled_face, bool ass
         auto *in = input;
         auto *out = output;
         size_t size = 3;
-        clip_ok = (!user_clip || clip_boundary(in, out, size, clip_capacity, 0, 1)) &&
+        clip_ok = (!user_clip || clip_boundary(in, out, size, clip_capacity, 0, user_clip_planes)) &&
             (!depth_clip || clip_boundary(in, out, size, clip_capacity, near_clip_plane, far_clip_plane + 1));
         if (!clip_ok)
             return;
@@ -4778,8 +4867,9 @@ bool submit_polygon(const BoundaryVertex *polygon, size_t count)
     auto *out = in + capacity;
     std::copy_n(polygon, count, in);
     size_t size = count;
-    const bool clipped = current->clip_plane_enabled;
-    if (!clip_boundary(in, out, size, capacity, clipped ? 0 : 1, polygon_clip_planes))
+    const bool clipped = std::any_of(std::begin(current->clip_plane_enabled),
+        std::end(current->clip_plane_enabled), [](bool enabled) { return enabled; });
+    if (!clip_boundary(in, out, size, capacity, clipped ? 0 : user_clip_planes, polygon_clip_planes))
         return false;
     const double area = boundary_area(in, size);
     if (!size || !std::isfinite(area))
@@ -4796,12 +4886,10 @@ bool submit_polygon(const BoundaryVertex *polygon, size_t count)
         // anchor retains the provoking attributes and user clip distance.
         constexpr UINT limit = max_vertices / 3 + 2;
         current->vertices[0] = polygon[0].vertex;
-        current->clip_distances[0] = polygon[0].user_distance;
         for (size_t first = 1; first + 1 < count;) {
             const UINT rim = static_cast<UINT>(std::min(count - first, size_t(limit - 1)));
             for (UINT i = 0; i < rim; ++i) {
                 current->vertices[i + 1] = polygon[first + i].vertex;
-                current->clip_distances[i + 1] = polygon[first + i].user_distance;
             }
             current->vertex_count = rim + 1;
             if (!submit_vertex_pass(DrawKind::primitive, GL_FILL, GL_NONE))
@@ -5015,8 +5103,6 @@ void end_draw(DrawKind kind = DrawKind::primitive)
         // The loop limit reserves space for the closing vertex.
         const UINT last = current->vertex_count++;
         current->vertices[last] = current->loop_start;
-        if (current->clip_plane_enabled)
-            current->clip_distances[last] = current->loop_start_distance;
     }
     submit_vertex_batch(kind);
 }
@@ -5115,7 +5201,8 @@ void APIENTRY set_capability(GLenum capability)
          capability == GL_STENCIL_TEST || capability == GL_TEXTURE_2D || capability == GL_FOG ||
          capability == GL_COLOR_MATERIAL || capability == GL_POLYGON_STIPPLE ||
          capability == GL_POLYGON_OFFSET_FILL ||
-         capability == GL_CLIP_PLANE0 || capability == GL_TEXTURE_GEN_S ||
+         (capability >= GL_CLIP_PLANE0 && capability < GL_CLIP_PLANE0 + user_clip_planes) ||
+         capability == GL_TEXTURE_GEN_S ||
          capability == GL_TEXTURE_GEN_T || capability == GL_SCISSOR_TEST) &&
         record_list_command({enabled ? ListOp::enable : ListOp::disable, capability}))
         return;
@@ -5880,8 +5967,9 @@ void APIENTRY push_attrib(GLbitfield mask)
     if (mask & GL_TEXTURE_BIT)
         std::copy_n(current->texgen, 2, saved.texgen);
     if (mask & GL_TRANSFORM_BIT) {
-        std::copy_n(current->eye_plane, 4, saved.eye_plane);
-        saved.clip_plane_enabled = current->clip_plane_enabled;
+        memcpy(saved.eye_plane, current->eye_plane, sizeof(saved.eye_plane));
+        memcpy(saved.clip_plane_enabled, current->clip_plane_enabled,
+               sizeof(saved.clip_plane_enabled));
     }
     if (mask & GL_CURRENT_BIT) {
         saved.edge = current->edge;
@@ -5961,8 +6049,9 @@ void APIENTRY pop_attrib()
     if (saved.mask & GL_TEXTURE_BIT)
         std::copy_n(saved.texgen, 2, current->texgen);
     if (saved.mask & GL_TRANSFORM_BIT) {
-        std::copy_n(saved.eye_plane, 4, current->eye_plane);
-        current->clip_plane_enabled = saved.clip_plane_enabled;
+        memcpy(current->eye_plane, saved.eye_plane, sizeof(saved.eye_plane));
+        memcpy(current->clip_plane_enabled, saved.clip_plane_enabled,
+               sizeof(saved.clip_plane_enabled));
     }
     if (saved.mask & GL_CURRENT_BIT) {
         current->edge = saved.edge;
@@ -7015,6 +7104,17 @@ int WINAPI wgl_get_swap_interval()
 }
 
 #define ICD extern "C" __declspec(dllexport)
+#ifdef OSVGPU_GL_CLIP_PROBE
+ICD BOOL APIENTRY OsvgpuClipBoundaryProbe(const GLfloat *triples, GLfloat *output,
+                                           UINT capacity, UINT *count, GLdouble *area)
+{
+    return clip_probe(triples, output, capacity, count, area);
+}
+ICD BOOL APIENTRY OsvgpuClipSegmentProbe(const GLfloat *pairs, GLfloat *output, UINT *count)
+{
+    return clip_segment_probe(pairs, output, count);
+}
+#endif
 /* Diagnostic address source: the OpenGL 1.1 client dispatch table returned
  * to opengl32 by DrvSetContext, rather than opengl32's import trampoline. */
 ICD PROC APIENTRY OsvgpuRendererDispatchAddress()
