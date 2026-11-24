@@ -139,6 +139,14 @@ done:
     return NULL;
 }
 
+/* OpenCL 1.2 platform-scoped compiler-resource hint. This discovery-only
+ * vendor allocates no compiler resources, so repeated valid calls are no-ops. */
+OSVGPU_EXPORT CL_API_ENTRY cl_int CL_API_CALL clUnloadPlatformCompiler(
+    cl_platform_id platform)
+{
+    return platform == &osvgpu_platform ? CL_SUCCESS : CL_INVALID_PLATFORM;
+}
+
 OSVGPU_EXPORT CL_API_ENTRY void *CL_API_CALL clGetExtensionFunctionAddress(const char *name)
 {
     if (name && strcmp(name, "clIcdGetPlatformIDsKHR") == 0)
@@ -158,6 +166,7 @@ static const struct _cl_icd_dispatch osvgpu_dispatch = {
     .clGetDeviceIDs = clGetDeviceIDs,
     .clGetDeviceInfo = clGetDeviceInfo,
     .clCreateContextFromType = clCreateContextFromType,
+    .clUnloadPlatformCompiler = clUnloadPlatformCompiler,
     .clGetExtensionFunctionAddress = clGetExtensionFunctionAddress,
     .clGetExtensionFunctionAddressForPlatform = clGetExtensionFunctionAddressForPlatform,
 };

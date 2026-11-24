@@ -862,7 +862,7 @@ OPENCL_LOADER ?=
 OPENCL_RUN_DIR ?=
 OPENCL_FLAGS := -std=c11 -Wall -Wextra -Werror -Wno-deprecated-declarations
 
-.PHONY: opencl-discovery-preflight opencl-discovery-linux opencl-discovery-windows opencl-discovery-test
+.PHONY: opencl-discovery-preflight opencl-discovery-linux opencl-discovery-windows opencl-discovery-test opencl-unload-linux opencl-unload-windows
 opencl-discovery-preflight:
 	@set -eu; \
 	test -n "$(OPENCL_RUN_DIR)" && test -n "$(OPENCL_HEADERS)" && test -n "$(OPENCL_LOADER)"; \
@@ -894,3 +894,15 @@ opencl-discovery-test: opencl-discovery-linux
 	"$(BUILD)/test_opencl_discovery" "$(BUILD)/libosvgpu-opencl.so" direct > "$(OPENCL_RUN_DIR)/logs/direct.log" 2>&1
 	OCL_ICD_VENDORS="$(BUILD)/empty-vendors" "$(BUILD)/test_opencl_discovery" "$(OPENCL_LOADER)" empty > "$(OPENCL_RUN_DIR)/logs/public-empty.log" 2>&1
 	OCL_ICD_VENDORS="$(BUILD)/vendors" "$(BUILD)/test_opencl_discovery" "$(OPENCL_LOADER)" vendor > "$(OPENCL_RUN_DIR)/logs/public-vendor.log" 2>&1
+
+# Platform compiler hint: public Linux loader and direct Windows DLL fixtures.
+# The Windows executable is replayed with a private Wine prefix by the caller.
+opencl-unload-linux: opencl-discovery-linux
+	$(OPENCL_CC) $(OPENCL_FLAGS) -I "$(OPENCL_HEADERS)" -o "$(BUILD)/test_opencl_unload_compiler" tests/test_opencl_unload_compiler.c -ldl
+	mkdir -p "$(BUILD)/vendors" "$(OPENCL_RUN_DIR)/logs"
+	printf '%s\n' "$(BUILD)/libosvgpu-opencl.so" > "$(BUILD)/vendors/osvgpu.icd"
+	"$(BUILD)/test_opencl_unload_compiler" "$(BUILD)/libosvgpu-opencl.so" direct > "$(OPENCL_RUN_DIR)/logs/unload-direct.log" 2>&1
+	OCL_ICD_VENDORS="$(BUILD)/vendors" "$(BUILD)/test_opencl_unload_compiler" "$(OPENCL_LOADER)" loader > "$(OPENCL_RUN_DIR)/logs/unload-loader.log" 2>&1
+
+opencl-unload-windows: opencl-discovery-windows
+	$(OPENCL_WINCC) $(OPENCL_FLAGS) -I "$(OPENCL_HEADERS)" -o "$(BUILD)/test_opencl_unload_compiler_win.exe" tests/test_opencl_unload_compiler_win.c
