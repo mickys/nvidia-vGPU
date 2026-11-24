@@ -1,6 +1,7 @@
 #include "osvgpu/escape.h"
 #include "osvgpu/mip_layout.h"
 #include "osvgpu/wire.h"
+#include "osvgpu_tessellation_draw.h"
 
 #include <string.h>
 
@@ -1655,11 +1656,11 @@ static int osvgpu_nv9097_emit_one_increment(uint32_t *push, size_t capacity,
     return OSVGPU_OK;
 }
 
-int osvgpu_encode_c997_program(uint64_t header_gpu_va, uint32_t stage,
+int osvgpu_encode_c997_graphics_program(uint64_t header_gpu_va, uint32_t type,
     uint32_t gprs, uint32_t code_bytes, uint32_t *push, size_t capacity,
     size_t *written_dwords)
 {
-    uint32_t type, prefetch;
+    uint32_t prefetch;
     uint32_t enable, address[3], registers[2];
     uint64_t image_bytes = UINT64_C(128) + code_bytes;
     size_t cursor = 2;
@@ -1667,15 +1668,11 @@ int osvgpu_encode_c997_program(uint64_t header_gpu_va, uint32_t stage,
     if (!written_dwords) return OSVGPU_ERR_ARGUMENT;
     *written_dwords = 0;
     if (!push) return OSVGPU_ERR_ARGUMENT;
-    if (stage > 2 || !gprs || gprs > 255 || !code_bytes || code_bytes % 16 ||
+    if (type < 1 || type > 5 || !gprs || gprs > 255 || !code_bytes || code_bytes % 16 ||
         !header_gpu_va || header_gpu_va >= OSVGPU_GPFIFO_GPU_VA_LIMIT ||
         header_gpu_va % 128 || image_bytes > OSVGPU_GPFIFO_GPU_VA_LIMIT - header_gpu_va ||
         capacity < OSVGPU_C997_PROGRAM_DWORDS)
         return OSVGPU_ERR_RANGE;
-    /* D3D stage ordinals map to C997 pipeline types and CB binding groups. */
-    static const uint32_t types[] = {5, 1, 4};
-    static const uint32_t groups[] = {4, 0, 3};
-    type = types[stage];
     prefetch = (uint32_t)((image_bytes + 255u) / 256u);
     if (prefetch > 127) prefetch = 127;
     enable = 1u | (type << 4);
@@ -1683,7 +1680,7 @@ int osvgpu_encode_c997_program(uint64_t header_gpu_va, uint32_t stage,
     address[1] = (uint32_t)header_gpu_va;
     address[2] = prefetch;
     registers[0] = gprs;
-    registers[1] = groups[stage];
+    registers[1] = type - 1;
     push[0] = 0x20010000u; push[1] = OSVGPU_ADA_A;
     status = osvgpu_nv9097_emit_method(push, capacity, &cursor,
         0x2000u + type * 64u, &enable, 1);
@@ -1696,6 +1693,17 @@ int osvgpu_encode_c997_program(uint64_t header_gpu_va, uint32_t stage,
     if (status) return status;
     *written_dwords = cursor;
     return OSVGPU_OK;
+}
+
+int osvgpu_encode_c997_program(uint64_t header_gpu_va, uint32_t stage,
+    uint32_t gprs, uint32_t code_bytes, uint32_t *push, size_t capacity,
+    size_t *written_dwords)
+{
+    /* Pixel, vertex, geometry. Preserve the public encoder's stage set. */
+    static const uint32_t types[] = {5, 1, 4};
+    return osvgpu_encode_c997_graphics_program(header_gpu_va,
+        stage < sizeof(types) / sizeof(types[0]) ? types[stage] : 0,
+        gprs, code_bytes, push, capacity, written_dwords);
 }
 
 static int osvgpu_encode_nv9097_clear_format(

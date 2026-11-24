@@ -4,6 +4,7 @@
 #include "osvgpu/shader.h"
 #include "osvgpu/spirv_graphics.h"
 #include "osvgpu/mip_layout.h"
+#include "osvgpu_tessellation_draw.h"
 
 static int reject(uint32_t *reason,uint32_t stage,int status)
 { if(reason)*reason=stage; return status; }
@@ -717,12 +718,42 @@ static struct osvgpu_draw_index legacy_index(const struct osvgpu_wddm_indexed_dr
         packet->index_format,packet->base_vertex};
 }
 
+struct tessellation_state {
+    const struct osvgpu_tessellation_pair *pair;
+    uint32_t hull, domain;
+};
+
+static int encode_tessellation_state(const struct tessellation_state *tess,
+    const struct osvgpu_draw_allocation *alloc, uint32_t *push, size_t capacity,
+    size_t *cursor)
+{
+    /* NVIDIA C997 SET_TESSELLATION_PARAMETERS and SET_PATCH.
+     * NVK's triangle/integer/default-origin CW combination is 0x201. */
+    const uint32_t parameters = 1u | (2u << 8), patch_size = 3;
+    vertex_method(push, cursor, 0x0320, &parameters, 1);
+    vertex_method(push, cursor, 0x0dcc, &patch_size, 1);
+    const struct osvgpu_compiled_program *stages[] = {&tess->pair->hull, &tess->pair->domain};
+    const uint32_t refs[] = {tess->hull, tess->domain};
+    for (uint32_t i = 0; i < 2; ++i) {
+        /* Resource-free shaders, with NVK's TCS/TES CB groups 1 and 2. */
+        for (uint32_t slot = 0; slot < OSVGPU_DRAW_CBUF_SLOTS; ++slot)
+            push[(*cursor)++] = 0x80000000u | (slot << 20) | ((0x2410u + (i + 1) * 32u) >> 2);
+        size_t words;
+        int status = osvgpu_encode_c997_graphics_program(alloc[refs[i]].gpu_va, i + 2,
+            stages[i]->gprs, stages[i]->code_bytes, push + *cursor, capacity - *cursor, &words);
+        if (status) return OSVGPU_DRAW_INVALID;
+        *cursor += words;
+    }
+    return 0;
+}
+
 static int osvgpu_encode_c997_draw_internal(const struct osvgpu_wddm_draw *d,
     const struct osvgpu_draw_allocation *alloc,size_t allocation_count,
     uint32_t *push,size_t capacity,size_t *written,const uint32_t *pool_bind,
     const struct osvgpu_draw_index *indexed, uint32_t index_first, uint32_t index_count,
     const uint32_t *mrt_state,size_t mrt_words,
-    const struct osvgpu_wddm_geometry_draw *geometry, int positive_y)
+    const struct osvgpu_wddm_geometry_draw *geometry,
+    const struct tessellation_state *tess, int positive_y)
 {
     size_t n=0,part=0;uint32_t v[2];
     if(written)*written=0;
@@ -809,6 +840,7 @@ static int osvgpu_encode_c997_draw_internal(const struct osvgpu_wddm_draw *d,
     const int alpha_coverage = !!(d->flags & OSVGPU_DRAW_ALPHA_COVERAGE);
     if (alpha_coverage) tail += 8u;
     if (geometry) tail += OSVGPU_C997_PROGRAM_DWORDS + 2u + OSVGPU_DRAW_CBUF_SLOTS;
+    if (tess) tail += 4u + 2u * (OSVGPU_C997_PROGRAM_DWORDS + OSVGPU_DRAW_CBUF_SLOTS);
     tail+=d->blend.enable?15u:0u;
     tail+=bias_enabled?7u:0u;
     tail+=d->topology==1?5u:0u;
@@ -878,6 +910,10 @@ static int osvgpu_encode_c997_draw_internal(const struct osvgpu_wddm_draw *d,
     }
     osvgpu_encode_c997_program(alloc[d->vs].gpu_va,1,d->vs_gprs,d->vs_bytes,
         push+n,capacity-n,&part);n+=part;
+    if (tess) {
+        status = encode_tessellation_state(tess, alloc, push, capacity, &n);
+        if (status) return status;
+    }
     if (geometry) {
         /* Group 3 belongs to GS. Explicitly unbind every D3D CB slot
          * before enabling the resource-free shader on the shared channel. */
@@ -916,7 +952,7 @@ static int osvgpu_encode_c997_draw_internal(const struct osvgpu_wddm_draw *d,
         vertex_method(push, &n, 0x153c, &enable, 1);
     }
     static const uint32_t topology[6]={0,0,1,3,4,5};
-    v[0]=topology[d->topology]|(1u<<9);v[1]=d->instances;
+    v[0]=(tess ? 0xeu : topology[d->topology]) | (1u<<9);v[1]=d->instances;
     vertex_method(push,&n,0x0260,v,2); /* first primitive and instance, hardware iteration */
     if(indexed){
         const struct osvgpu_draw_allocation *ib=&alloc[indexed->allocation];
@@ -952,7 +988,7 @@ static int osvgpu_encode_c997_draw_internal(const struct osvgpu_wddm_draw *d,
 int osvgpu_encode_c997_draw(const struct osvgpu_wddm_draw *d,
     const struct osvgpu_draw_allocation *a,size_t count,
     uint32_t *push,size_t capacity,size_t *written)
-{return osvgpu_encode_c997_draw_internal(d,a,count,push,capacity,written,NULL,NULL,0,0,NULL,0,NULL,0);}
+{return osvgpu_encode_c997_draw_internal(d,a,count,push,capacity,written,NULL,NULL,0,0,NULL,0,NULL,NULL,0);}
 
 static int osvgpu_encode_c997_spirv_draw_internal(const struct osvgpu_spirv_graphics *pipeline,
     const struct osvgpu_spirv_draw *state, const struct osvgpu_draw_allocation *alloc,
@@ -1018,7 +1054,7 @@ static int osvgpu_encode_c997_spirv_draw_internal(const struct osvgpu_spirv_grap
         }
     }
     return osvgpu_encode_c997_draw_internal(&draw, alloc, allocation_count,
-        push, capacity, written, NULL, NULL, 0, 0, NULL, 0, NULL, 1);
+        push, capacity, written, NULL, NULL, 0, 0, NULL, 0, NULL, NULL, 1);
 }
 
 int osvgpu_encode_c997_spirv_draw(const struct osvgpu_spirv_graphics *pipeline,
@@ -1127,7 +1163,78 @@ int osvgpu_encode_c997_geometry_draw(const struct osvgpu_wddm_geometry_draw *pac
     if (!program(&alloc[packet->gs], packet->gs_bytes, packet->gs_gprs))
         return OSVGPU_DRAW_INVALID;
     return osvgpu_encode_c997_draw_internal(&base, alloc, count, push, capacity, written,
-        NULL, NULL, 0, 0, NULL, 0, packet,0);
+        NULL, NULL, 0, 0, NULL, 0, packet,NULL,0);
+}
+
+static int tessellation_program(const struct osvgpu_compiled_program *p,
+    uint32_t stage, uint32_t type, const struct osvgpu_draw_allocation *a)
+{
+    /* NAK emits SPHV4 VTG on SM89. Require no global stores, stream out,
+     * local storage, or use of the reserved former CRS field. */
+    if (p->size != sizeof(*p) || p->abi != OSVGPU_COMPILER_ABI || p->stage != stage ||
+        p->sm != 89 || !p->code || p->local_bytes || p->cb_mask || p->sampler_mask ||
+        !zero(p->srv_mask, sizeof(p->srv_mask)) || !zero(p->buffer_mask, sizeof(p->buffer_mask)) ||
+        (p->sph[0] & 0x3ffu) != ((4u << 5) | 1u) ||
+        ((p->sph[0] >> 10) & 15u) != type || (p->sph[0] & 0xf0010000u) ||
+        ((p->sph[1] | p->sph[2] | p->sph[3]) & 0xffffffu))
+        return 0;
+    return program(a, p->code_bytes, p->gprs) &&
+        a->width == (uint64_t)OSVGPU_SHADER_HEADER_BYTES + p->code_bytes;
+}
+
+int osvgpu_encode_c997_tessellation_draw(const struct osvgpu_wddm_draw *draw,
+    const struct osvgpu_tessellation_pair *pair, uint32_t hull, uint32_t domain,
+    const struct osvgpu_draw_allocation *alloc, size_t count, uint64_t write_mask,
+    uint32_t *push, size_t capacity, size_t *written)
+{
+    if (!written) return OSVGPU_DRAW_INVALID;
+    *written = 0;
+    if (!draw || !pair || !alloc || !push || count != 6 || hull >= count || domain >= count)
+        return OSVGPU_DRAW_INVALID;
+    if (draw->topology != OSVGPU_TESS_PATCH_LIST_3 || draw->first || draw->count != 3 ||
+        draw->instances != 1 || draw->first_instance || draw->depth_control ||
+        draw->cb_mask[0] || draw->cb_mask[1] || draw->blend.enable || draw->blend.write_mask != 15 ||
+        (draw->flags & ~OSVGPU_DRAW_SCISSOR) ||
+        draw->format != OSVGPU_ESCAPE_FORMAT_R8G8B8A8_UNORM ||
+        draw->buffer_count != 1 || draw->attribute_count != 1 ||
+        draw->buffers[0].stride != 16 || draw->buffers[0].offset ||
+        draw->attributes[0].reg || draw->attributes[0].slot || draw->attributes[0].offset ||
+        draw->attributes[0].format != 2 || draw->attributes[0].per_instance)
+        return OSVGPU_DRAW_UNSUPPORTED;
+
+    /* Use the ordinary triangle raster and vertex-fetch validation. Only the
+     * final draw-control topology is replaced with PATCH. */
+    struct osvgpu_wddm_draw base = *draw;
+    base.topology = 4;
+    int status = osvgpu_draw_validate(&base, alloc, count, NULL);
+    if (status) return status;
+    if (alloc[base.target].flags || write_mask != (UINT64_C(1) << base.target))
+        return OSVGPU_DRAW_INVALID;
+
+    /* These DXBC declarations and SPH fields describe the compiler's
+     * POSITION0 passthrough with three edge factors and one inside factor. */
+    if (pair->input_control_points != 3 || pair->output_control_points != 3 ||
+        pair->control_point_register || pair->control_point_mask != 15 ||
+        pair->outer_factor_count != 3 || pair->inner_factor_count != 1 ||
+        pair->tessellator_domain != 2 || pair->partitioning != 1 || pair->output_primitive != 3 ||
+        pair->hull.sph[1] >> 24 != 6 || pair->hull.sph[2] >> 24 != 3 ||
+        !tessellation_program(&pair->hull, OSVGPU_TESS_HULL, 2, &alloc[hull]) ||
+        !tessellation_program(&pair->domain, OSVGPU_TESS_DOMAIN, 3, &alloc[domain]))
+        return OSVGPU_DRAW_INVALID;
+
+    const uint32_t refs[] = {base.target, base.vs, base.ps, base.buffers[0].allocation, hull, domain};
+    for (size_t i = 0; i < count; ++i) {
+        if (refs[i] >= count || !mapped(&alloc[refs[i]])) return OSVGPU_DRAW_INVALID;
+        const struct osvgpu_draw_allocation *a = &alloc[refs[i]];
+        for (size_t j = 0; j < i; ++j) {
+            const struct osvgpu_draw_allocation *b = &alloc[refs[j]];
+            if (a->gpu_va < b->gpu_va + b->bytes && b->gpu_va < a->gpu_va + a->bytes)
+                return OSVGPU_DRAW_INVALID;
+        }
+    }
+    const struct tessellation_state tess = {pair, hull, domain};
+    return osvgpu_encode_c997_draw_internal(&base, alloc, count, push, capacity, written,
+        NULL, NULL, 0, 0, NULL, 0, NULL, &tess, 0);
 }
 
 #define MRT_STATE_DWORDS (8+15*OSVGPU_DRAW_COLOR_TARGETS+1+OSVGPU_DRAW_COLOR_TARGETS+ \
@@ -1218,7 +1325,7 @@ static int encode_mrt_draw(const struct osvgpu_wddm_mrt_draw *packet,
     int status=build_mrt_state(packet,index,alloc,allocation_count,&base,state,&words,NULL);
     if(status)return status;
     return osvgpu_encode_c997_draw_internal(&base,alloc,allocation_count,
-        push,capacity,written,NULL,index,packet->draw.first,packet->draw.count,state,words,NULL,0);
+        push,capacity,written,NULL,index,packet->draw.first,packet->draw.count,state,words,NULL,NULL,0);
 }
 
 static int textured_mrt_state(const struct osvgpu_wddm_textured_mrt_draw *packet,
@@ -1270,7 +1377,7 @@ int osvgpu_textured_mrt_draw_prepare(const struct osvgpu_wddm_textured_mrt_draw 
     const struct osvgpu_wddm_draw *draw=&packet->draw.mrt.draw;
     const struct osvgpu_draw_index *index=&packet->draw.index;
     status=osvgpu_encode_c997_draw_internal(&base,alloc,count,push,capacity,written,bind,
-        index->format?index:NULL,draw->first,draw->count,state,words,NULL,0);
+        index->format?index:NULL,draw->first,draw->count,state,words,NULL,NULL,0);
     if(status)return status;
     return osvgpu_texture_pools_build(&packet->textures,alloc,count,base.target,pools);
 }
@@ -1303,7 +1410,7 @@ int osvgpu_encode_c997_textured_draw(const struct osvgpu_wddm_draw *d,
     if(written)*written=0;
     if(!d || osvgpu_textures_validate(t,a,count,d->target) ||
        osvgpu_texture_pool_bind(pool_va,bind,14))return OSVGPU_DRAW_INVALID;
-    return osvgpu_encode_c997_draw_internal(d,a,count,push,capacity,written,bind,NULL,0,0,NULL,0,NULL,0);
+    return osvgpu_encode_c997_draw_internal(d,a,count,push,capacity,written,bind,NULL,0,0,NULL,0,NULL,NULL,0);
 }
 
 int osvgpu_textured_draw_validate(const struct osvgpu_wddm_textured_draw *packet,
@@ -1338,7 +1445,7 @@ int osvgpu_textured_draw_prepare(const struct osvgpu_wddm_textured_draw *packet,
     if(osvgpu_texture_pool_bind(pool_va,bind,14))return reject(reason,11,OSVGPU_DRAW_INVALID);
     struct osvgpu_wddm_draw base=packet->draw;
     base.size=sizeof(base);base.operation=OSVGPU_WDDM_COMMAND_DRAW;
-    status=osvgpu_encode_c997_draw_internal(&base,a,count,push,capacity,written,bind,NULL,0,0,NULL,0,NULL,0);
+    status=osvgpu_encode_c997_draw_internal(&base,a,count,push,capacity,written,bind,NULL,0,0,NULL,0,NULL,NULL,0);
     if(status)return status;
     /* All pool constraints were checked above; immutable inputs guarantee this succeeds. */
     return osvgpu_texture_pools_build(&packet->textures,a,count,base.target,pools);
@@ -1382,7 +1489,7 @@ int osvgpu_indexed_draw_prepare(const struct osvgpu_wddm_indexed_draw *packet,
     base.size=sizeof(base);base.operation=OSVGPU_WDDM_COMMAND_DRAW;base.first=0;base.count=1;
     const struct osvgpu_draw_index index=legacy_index(packet);
     status=osvgpu_encode_c997_draw_internal(&base,a,count,push,capacity,written,bind,&index,
-        packet->draw.first,packet->draw.count,NULL,0,NULL,0);
+        packet->draw.first,packet->draw.count,NULL,0,NULL,NULL,0);
     if(status)return status;
     return osvgpu_texture_pools_build(&packet->textures,a,count,base.target,pools);
 }

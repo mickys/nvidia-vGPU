@@ -1,6 +1,7 @@
 CC ?= gcc
 CFLAGS ?= -std=c11 -Wall -Wextra -Werror -Iinclude
 BUILD := build
+DRAW_INTERNAL_HEADERS := src/osvgpu_tessellation_draw.h src/compiler/osvgpu_tessellation.h include/osvgpu/compiler.h
 
 .PHONY: native-etw-collector test test-umd win wddm-check wddm wddm-package wddm-release wgl-extension-package verify-package-certs wddm-status wddm-umd-probe clean FORCE
 
@@ -33,11 +34,11 @@ $(BUILD)/test_mip_layout: tests/test_mip_layout.c include/osvgpu/mip_layout.h in
 	mkdir -p $(BUILD)
 	$(CC) $(CFLAGS) -o $@ $<
 
-$(BUILD)/test_wire: src/wire.c tests/test_wire.c include/osvgpu/wire.h include/osvgpu/mip_layout.h include/osvgpu/escape.h
+$(BUILD)/test_wire: src/wire.c tests/test_wire.c include/osvgpu/wire.h include/osvgpu/mip_layout.h include/osvgpu/escape.h $(DRAW_INTERNAL_HEADERS)
 	mkdir -p $(BUILD)
 	$(CC) $(CFLAGS) -o $@ src/wire.c tests/test_wire.c
 
-$(BUILD)/test_draw: include/osvgpu/texture.h include/osvgpu/escape.h include/osvgpu/mip_layout.h src/draw.c src/wire.c tests/test_draw.c include/osvgpu/shader.h include/osvgpu/draw.h include/osvgpu/umd_protocol.h include/osvgpu/wire.h include/osvgpu/spirv_graphics.h include/osvgpu/compiler.h
+$(BUILD)/test_draw: include/osvgpu/texture.h include/osvgpu/escape.h include/osvgpu/mip_layout.h src/draw.c src/wire.c tests/test_draw.c include/osvgpu/shader.h include/osvgpu/draw.h include/osvgpu/umd_protocol.h include/osvgpu/wire.h include/osvgpu/spirv_graphics.h include/osvgpu/compiler.h $(DRAW_INTERNAL_HEADERS)
 	mkdir -p $(BUILD)
 	$(CC) $(CFLAGS) -o $@ src/draw.c src/wire.c tests/test_draw.c
 
@@ -214,7 +215,7 @@ $(BUILD)/c6-queue.inc: tests/extract_c6_queue.py src/kmd/wddm.c
 
 # Force the opt-in branch even when the normal SYS configuration leaves it off.
 C6_WDDM_CFLAGS = $(WDDM_CFLAGS) -UOSVGPU_EXPERIMENTAL_CLEAR_REFERENCE -DOSVGPU_EXPERIMENTAL_CLEAR_REFERENCE=1 -DOSVGPU_OFFLINE_PROGRAM_CALLBACK_CHECK
-$(BUILD)/test_wddm_c6_callbacks.exe: tests/test_wddm_c6_callbacks.c $(BUILD)/c6-types.inc $(BUILD)/c6-render.inc $(BUILD)/c6-queue.inc src/shader.c src/wire.c src/draw.c include/osvgpu/draw.h include/osvgpu/texture.h include/osvgpu/escape.h src/kmd/osvgpu_wddm_primary.inc $(BUILD)/kmd-symbols.config include/osvgpu/spirv_graphics.h include/osvgpu/compiler.h
+$(BUILD)/test_wddm_c6_callbacks.exe: tests/test_wddm_c6_callbacks.c $(BUILD)/c6-types.inc $(BUILD)/c6-render.inc $(BUILD)/c6-queue.inc src/shader.c src/wire.c src/draw.c include/osvgpu/draw.h include/osvgpu/texture.h include/osvgpu/escape.h src/kmd/osvgpu_wddm_primary.inc $(BUILD)/kmd-symbols.config include/osvgpu/spirv_graphics.h include/osvgpu/compiler.h $(DRAW_INTERNAL_HEADERS)
 	$(CLANG) $(C6_WDDM_CFLAGS) -O2 -mno-stack-arg-probe -I$(BUILD) -Isrc/kmd -c -o $(BUILD)/c6-callbacks.obj $<
 	$(CLANG) $(C6_WDDM_CFLAGS) -O2 -mno-stack-arg-probe -c -o $(BUILD)/c6-shader.obj src/shader.c
 	$(CLANG) $(C6_WDDM_CFLAGS) -O2 -mno-stack-arg-probe -c -o $(BUILD)/c6-wire.obj src/wire.c
@@ -257,13 +258,13 @@ $(BUILD)/wddm.obj: src/kmd/wddm.c src/kmd/osvgpu_wddm_mpo.inc include/osvgpu/tex
 	mkdir -p $(BUILD)
 	$(CLANG) $(WDDM_CFLAGS) $(WDDM_DEBUG_CFLAGS) -c -o $@ $<
 
-$(BUILD)/draw-wddm.obj: src/draw.c include/osvgpu/shader.h include/osvgpu/texture.h include/osvgpu/escape.h include/osvgpu/mip_layout.h include/osvgpu/draw.h include/osvgpu/umd_protocol.h include/osvgpu/wire.h $(BUILD)/kmd-symbols.config include/osvgpu/spirv_graphics.h include/osvgpu/compiler.h
+$(BUILD)/draw-wddm.obj: src/draw.c include/osvgpu/shader.h include/osvgpu/texture.h include/osvgpu/escape.h include/osvgpu/mip_layout.h include/osvgpu/draw.h include/osvgpu/umd_protocol.h include/osvgpu/wire.h $(BUILD)/kmd-symbols.config include/osvgpu/spirv_graphics.h include/osvgpu/compiler.h $(DRAW_INTERNAL_HEADERS)
 	$(CLANG) $(WDDM_CFLAGS) $(WDDM_DEBUG_CFLAGS) -c -o $@ $<
 
-$(BUILD)/wire-wddm.obj: src/wire.c include/osvgpu/wire.h include/osvgpu/mip_layout.h include/osvgpu/escape.h $(BUILD)/kmd-symbols.config
+$(BUILD)/wire-wddm.obj: src/wire.c include/osvgpu/wire.h include/osvgpu/mip_layout.h include/osvgpu/escape.h $(BUILD)/kmd-symbols.config $(DRAW_INTERNAL_HEADERS)
 	$(CLANG) $(WDDM_CFLAGS) $(WDDM_DEBUG_CFLAGS) -c -o $@ $<
 
-$(BUILD)/osvgpu.sys: src/kmd/osvgpu.c src/kmd/kmem.c src/wire.c include/osvgpu/wire.h include/osvgpu/ioctl.h
+$(BUILD)/osvgpu.sys: src/kmd/osvgpu.c src/kmd/kmem.c src/wire.c include/osvgpu/wire.h include/osvgpu/ioctl.h $(DRAW_INTERNAL_HEADERS)
 	mkdir -p $(BUILD)
 	$(WINCC) -shared -Wl,--subsystem,native -Wl,-e,DriverEntry -nostartfiles -nostdlib \
 	  $(WINCFLAGS) -o $@ src/kmd/osvgpu.c src/kmd/kmem.c src/wire.c -lntoskrnl -lhal
@@ -598,7 +599,7 @@ SHADER_OWNERSHIP_HEADERS := include/dxmini.h \
   $(addprefix src/um/osvgpu_umd_,copy.inc d3d12.inc draw.inc mip.inc pipeline.inc shader.inc states.inc)
 
 $(BUILD)/test_umd_shader_ownership_geometry.exe: SHADER_GEOMETRY_FLAGS = -DOSVGPU_INTERNAL_GEOMETRY_DRAW=1
-$(BUILD)/test_umd_shader_ownership.exe $(BUILD)/test_umd_shader_ownership_geometry.exe: tests/test_umd_shader_ownership.c $(SHADER_OWNERSHIP_HEADERS) src/um/osvgpu_umd_stub.c src/um/osvgpu_umd_device_slots.inc src/shader.c src/draw.c src/wire.c Makefile include/osvgpu/spirv_graphics.h include/osvgpu/compiler.h
+$(BUILD)/test_umd_shader_ownership.exe $(BUILD)/test_umd_shader_ownership_geometry.exe: tests/test_umd_shader_ownership.c $(SHADER_OWNERSHIP_HEADERS) src/um/osvgpu_umd_stub.c src/um/osvgpu_umd_device_slots.inc src/shader.c src/draw.c src/wire.c Makefile include/osvgpu/spirv_graphics.h include/osvgpu/compiler.h $(DRAW_INTERNAL_HEADERS)
 	mkdir -p $(BUILD)
 	$(WINCC) -std=c11 -Wall -Wextra -Werror -Iinclude \
 	  -DD3D_UMD_INTERFACE_VERSION=$(OSVGPU_D3D_UMD_INTERFACE_VERSION) \
@@ -630,7 +631,7 @@ $(BUILD)/test_umd_d3d9_context.exe: tests/test_umd_d3d9_context.c include/osvgpu
 	  -o $@ $<
 
 # CPU-only executable exercising actual UMD callbacks with a mocked RenderCb.
-$(BUILD)/test_umd_draw.exe: tests/test_umd_draw.c src/um/osvgpu_umd_stub.c src/um/osvgpu_umd_device_slots.inc src/um/osvgpu_umd_d3d12.inc tests/test_umd_geometry.inc tests/test_umd_msaa.inc src/um/osvgpu_rgba8_4x_shader.h tests/test_umd_copy.inc tests/test_umd_staging_subresources.inc tests/test_umd_array_sample.inc tests/array_sample_pattern.h tests/staging_mip_copy_pattern.h tests/test_umd_mip.inc tests/test_umd_blend.inc tests/test_umd_hazard.inc include/osvgpu/texture.h src/draw.c src/wire.c $(BUILD)/osvgpu-wddm-umd.dll include/osvgpu/spirv_graphics.h include/osvgpu/compiler.h
+$(BUILD)/test_umd_draw.exe: tests/test_umd_draw.c src/um/osvgpu_umd_stub.c src/um/osvgpu_umd_device_slots.inc src/um/osvgpu_umd_d3d12.inc tests/test_umd_geometry.inc tests/test_umd_msaa.inc src/um/osvgpu_rgba8_4x_shader.h tests/test_umd_copy.inc tests/test_umd_staging_subresources.inc tests/test_umd_array_sample.inc tests/array_sample_pattern.h tests/staging_mip_copy_pattern.h tests/test_umd_mip.inc tests/test_umd_blend.inc tests/test_umd_hazard.inc include/osvgpu/texture.h src/draw.c src/wire.c $(BUILD)/osvgpu-wddm-umd.dll include/osvgpu/spirv_graphics.h include/osvgpu/compiler.h $(DRAW_INTERNAL_HEADERS)
 	$(WINCC) -std=c11 -Wall -Wextra -Werror -Iinclude \
 	  -DD3D_UMD_INTERFACE_VERSION=$(OSVGPU_D3D_UMD_INTERFACE_VERSION) \
 	  -DOSVGPU_ENABLE_D3D10_CLEAR=1 -DOSVGPU_INTERNAL_RGBA8_4X=1 -DOSVGPU_DDI_TRACE=0 \
@@ -755,7 +756,7 @@ $(BUILD)/osvgpu-desktop-paint.exe: src/um/osvgpu_desktop_paint.c
 	$(WINCC) -std=c11 -Wall -Wextra -Werror -municode -o $@ $< -luser32 -lgdi32
 
 # Production SPIR-V UMD callbacks, with runtime callback doubles.
-$(BUILD)/test_umd_spirv.exe: tests/test_umd_spirv.c include/osvgpu/spirv_graphics.h include/osvgpu/umd_protocol.h src/draw.c src/wire.c src/shader.c $(BUILD)/osvgpu-wddm-umd.dll
+$(BUILD)/test_umd_spirv.exe: tests/test_umd_spirv.c include/osvgpu/spirv_graphics.h include/osvgpu/umd_protocol.h src/draw.c src/wire.c src/shader.c $(BUILD)/osvgpu-wddm-umd.dll $(DRAW_INTERNAL_HEADERS)
 	mkdir -p $(BUILD)
 	$(WINCC) -std=c11 -Wall -Wextra -Werror -Iinclude \
 	  -DD3D_UMD_INTERFACE_VERSION=$(OSVGPU_D3D_UMD_INTERFACE_VERSION) \

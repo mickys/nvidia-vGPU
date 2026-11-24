@@ -7,6 +7,9 @@
 #include <windows.h>
 #include "vkd3d_shader.h"
 #include "osvgpu_tessellation.h"
+#ifdef OSVGPU_TESSELLATION_DRAW_REPLAY
+#include "tessellation-draw.inc"
+#endif
 
 typedef int (*compile_pair_fn)(const void *, size_t, const void *, size_t,
     struct osvgpu_tessellation_pair *, char *, uint32_t);
@@ -120,6 +123,10 @@ int main(void)
     struct osvgpu_tessellation_pair first = compile(fn, hs, ds, 0);
     struct osvgpu_tessellation_pair repeat = compile(fn, hs, ds, 0);
     struct osvgpu_tessellation_pair changed = compile(fn, hs_variant, ds, 0);
+#ifdef OSVGPU_TESSELLATION_DRAW_REPLAY
+    check_tessellation_draw(&first);
+    check_tessellation_draw(&changed);
+#endif
     same_program(&first.hull, &repeat.hull);
     same_program(&first.domain, &repeat.domain);
     same_program(&first.domain, &changed.domain);
