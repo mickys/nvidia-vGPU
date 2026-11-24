@@ -114,6 +114,93 @@ static HRESULT APIENTRY deallocate_target(HANDLE device, const D3DDDICB_DEALLOCA
     return deallocate_status;
 }
 
+static unsigned read_locks, read_unlocks;
+static HRESULT read_lock_status, read_unlock_status;
+static BOOL read_null_mapping;
+
+static HRESULT APIENTRY lock_readback(HANDLE device, D3DDDICB_LOCK *args)
+{
+    ++read_locks;
+    if (device != &runtime_device || args->hAllocation != 2 ||
+        !args->Flags.LockEntire || !args->Flags.ReadOnly || args->Flags.WriteOnly)
+        return E_UNEXPECTED;
+    if (FAILED(read_lock_status))
+        return read_lock_status;
+    args->pData = read_null_mapping ? NULL : (void *)target_backing;
+    return S_OK;
+}
+
+static HRESULT APIENTRY unlock_readback(HANDLE device, const D3DDDICB_UNLOCK *args)
+{
+    ++read_unlocks;
+    if (device != &runtime_device || args->NumAllocations != 1 ||
+        !args->phAllocations || args->phAllocations[0] != 2)
+        return E_UNEXPECTED;
+    return read_unlock_status;
+}
+
+static int check_readback(HANDLE device, const D3DDDI_DEVICEFUNCS *funcs)
+{
+    BYTE pixels[9 * 272];
+    memset(pixels, 0xa5, sizeof(pixels));
+    const D3DDDI_SURFACEINFO gpu_surface = {.Width = 65, .Height = 9};
+    D3DDDIARG_CREATERESOURCE gpu = {
+        .hResource = &runtime_target, .Pool = D3DDDIPOOL_VIDEOMEMORY,
+        .Format = D3DDDIFMT_X8R8G8B8, .pSurfList = &gpu_surface, .SurfCount = 1,
+        .Flags = {.RenderTarget = 1, .NotLockable = 1},
+    };
+    CHECK(funcs->pfnCreateResource(device, &gpu) == S_OK);
+    D3DDDI_SURFACEINFO cpu_surface = {
+        .Width = 65, .Height = 9, .pSysMem = pixels, .SysMemPitch = 272,
+    };
+    D3DDDIARG_CREATERESOURCE cpu = {
+        .hResource = &cpu_surface, .Pool = D3DDDIPOOL_SYSTEMMEM,
+        .Format = D3DDDIFMT_X8R8G8B8, .pSurfList = &cpu_surface, .SurfCount = 1,
+    };
+    CHECK(funcs->pfnCreateResource(device, &cpu) == S_OK);
+    for (UINT row = 0; row < 9; ++row)
+        for (UINT col = 0; col < 65; ++col)
+            ((UINT *)((BYTE *)target_backing + row * 512))[col] = 0x12000000u | row * 256u | col;
+    D3DDDIARG_BLT blt = {
+        .hSrcResource = gpu.hResource, .hDstResource = cpu.hResource,
+        .SrcRect = {0, 0, 65, 9}, .DstRect = {0, 0, 65, 9},
+    };
+    CHECK(funcs->pfnBlt(device, &blt) == S_OK && read_locks == 1 && read_unlocks == 1);
+    for (UINT row = 0; row < 9; ++row) {
+        for (UINT col = 0; col < 65; ++col)
+            CHECK(((UINT *)(pixels + row * 272))[col] == (0x12000000u | row * 256u | col));
+        for (UINT pad = 260; pad < 272; ++pad)
+            CHECK(pixels[row * 272 + pad] == 0xa5);
+    }
+    blt.SrcRect = (RECT){63, 7, 65, 9};
+    blt.DstRect = (RECT){1, 1, 3, 3};
+    CHECK(funcs->pfnBlt(device, &blt) == S_OK &&
+        ((UINT *)(pixels + 272))[1] == (0x12000000u | 7 * 256u | 63));
+    D3DDDIARG_LOCK cpu_lock = {.hResource = cpu.hResource};
+    D3DDDIARG_UNLOCK cpu_unlock = {.hResource = cpu.hResource};
+    CHECK(funcs->pfnLock(device, &cpu_lock) == S_OK);
+    CHECK(funcs->pfnBlt(device, &blt) == E_INVALIDARG);
+    CHECK(funcs->pfnUnlock(device, &cpu_unlock) == S_OK);
+    const unsigned prior_locks = read_locks, prior_unlocks = read_unlocks;
+    blt.SrcRect.right = 66;
+    CHECK(funcs->pfnBlt(device, &blt) != S_OK && read_locks == prior_locks);
+    blt.SrcRect.right = 65;
+    read_lock_status = E_ACCESSDENIED;
+    CHECK(funcs->pfnBlt(device, &blt) == E_ACCESSDENIED &&
+        read_locks == prior_locks + 1 && read_unlocks == prior_unlocks);
+    read_lock_status = S_OK;
+    read_null_mapping = TRUE;
+    CHECK(funcs->pfnBlt(device, &blt) == E_FAIL && read_unlocks == prior_unlocks + 1);
+    read_null_mapping = FALSE;
+    read_unlock_status = E_ACCESSDENIED;
+    CHECK(funcs->pfnBlt(device, &blt) == E_ACCESSDENIED && read_unlocks == prior_unlocks + 2);
+    read_unlock_status = S_OK;
+    CHECK(funcs->pfnDestroyResource(device, cpu.hResource) == S_OK);
+    CHECK(funcs->pfnDestroyResource(device, gpu.hResource) == S_OK);
+    CHECK(funcs->pfnBlt(device, &blt) == E_INVALIDARG && read_locks == prior_locks + 3);
+    return 0;
+}
+
 static int check_render_target(HANDLE device, const D3DDDI_DEVICEFUNCS *funcs, HANDLE cpu_resource)
 {
     const D3DDDI_SURFACEINFO surface = {.Width = 65, .Height = 9};
@@ -595,6 +682,12 @@ int main(void)
         CHECK(renders == submitted);
         CHECK(funcs.pfnDestroyDevice(args.hDevice) == S_OK);
     }
+    callbacks.pfnLockCb = lock_readback;
+    callbacks.pfnUnlockCb = unlock_readback;
+    args.hDevice = &runtime_device;
+    CHECK(adapter_funcs.pfnCreateDevice(adapter.hAdapter, &args) == S_OK);
+    CHECK(check_readback(args.hDevice, &funcs) == 0);
+    CHECK(funcs.pfnDestroyDevice(args.hDevice) == S_OK);
     CHECK(!unexpected_callback);
     CHECK(adapter_funcs.pfnCloseAdapter(adapter.hAdapter) == S_OK);
     CHECK(FreeLibrary(dll));

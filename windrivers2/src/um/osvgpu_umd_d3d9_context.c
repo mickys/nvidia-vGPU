@@ -28,6 +28,8 @@ typedef struct osvgpu_d3d9_device {
     D3DDDI_ALLOCATIONLIST *allocation_list;
     UINT allocation_list_size;
     PFND3DDDI_RENDERCB render;
+    PFND3DDDI_LOCKCB lock_allocation;
+    PFND3DDDI_UNLOCKCB unlock_allocation;
     PFND3DDDI_ALLOCATECB allocate;
     PFND3DDDI_DEALLOCATECB deallocate;
     PFND3DDDI_DESTROYCONTEXTCB destroy_context;
@@ -354,6 +356,34 @@ static HRESULT copy_box(HANDLE device, HANDLE dst_handle, HANDLE src_handle,
         !region_fits(y, height, dst->height) || !region_fits(z, depth, dst->depth))
         return E_INVALIDARG;
 
+    if (!src->pixels && src->allocation && dst->pixels && !dst->allocation &&
+        !volume && src->format == D3DDDIFMT_X8R8G8B8) {
+        osvgpu_d3d9_device *state = device;
+        if (!state->lock_allocation || !state->unlock_allocation)
+            return D3DERR_NOTAVAILABLE;
+        D3DDDICB_LOCK lock = {0};
+        lock.hAllocation = src->allocation;
+        lock.Flags.LockEntire = TRUE;
+        lock.Flags.ReadOnly = TRUE;
+        HRESULT status = state->lock_allocation(state->runtime_device, &lock);
+        if (FAILED(status))
+            return status;
+        if (!lock.pData) {
+            status = E_FAIL;
+        } else {
+            const UINT row_bytes = width * 4u;
+            for (UINT row = 0; row < height; ++row)
+                memcpy(pixel_at(dst, x, y + row, 0),
+                    (const BYTE *)lock.pData + (SIZE_T)(box->Top + row) * src->pitch +
+                        (SIZE_T)box->Left * 4u, row_bytes);
+            status = S_OK;
+        }
+        D3DDDICB_UNLOCK unlock = {0};
+        unlock.NumAllocations = 1;
+        unlock.phAllocations = &lock.hAllocation;
+        HRESULT released = state->unlock_allocation(state->runtime_device, &unlock);
+        return FAILED(status) ? status : released;
+    }
     if (!dst->pixels || !src->pixels)
         return D3DERR_NOTAVAILABLE;
     const BYTE *first_src = pixel_at(src, box->Left, box->Top, box->Front);
@@ -630,6 +660,8 @@ HRESULT osvgpu_d3d9_create_device_state(D3DDDIARG_CREATEDEVICE *args)
 
     device->context = create.hContext;
     device->render = args->pCallbacks->pfnRenderCb;
+    device->lock_allocation = args->pCallbacks->pfnLockCb;
+    device->unlock_allocation = args->pCallbacks->pfnUnlockCb;
     device->command_buffer = create.pCommandBuffer;
     device->command_buffer_size = create.CommandBufferSize;
     device->allocation_list = create.pAllocationList;
