@@ -1780,10 +1780,8 @@ static void test_internal_rgba8_4x(PFND3D10DDI_OPENADAPTER open_adapter, BOOL en
     };
     struct staging_busy_runtime core_runtime = {0};
     const D3D10DDI_CORELAYER_DEVICECALLBACKS core = {.pfnSetErrorCb = staging_busy_error};
-    if (subresources) {
-        create.hRTCoreLayer.handle = &core_runtime;
-        create.pUMCallbacks = &core;
-    }
+    create.hRTCoreLayer.handle = &core_runtime;
+    create.pUMCallbacks = &core;
     if (use_10_1) create.p10_1DeviceFuncs = &funcs_10_1;
     const SIZE_T device_size = adapter_funcs.pfnCalcPrivateDeviceSize(open.hAdapter, NULL);
     const SIZE_T common_size = offsetof(osvgpu_umd_device, last_error) + sizeof(device.last_error);

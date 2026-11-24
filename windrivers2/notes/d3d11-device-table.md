@@ -16,11 +16,11 @@ admits the configured 10.x variants and rejects 11.0 before initializing
 driver storage or writing the device table. Pipeline support reports 10.1
 with the 10.1 toggle and 10.0 otherwise. Shader and threading caps are zero.
 
-The live 10.x table builders use `osvgpu_umd_device_slots.inc` for 89
+The live 10.x table builders use `osvgpu_umd_device_slots.inc` for 91
 assignments whose WDK callback types also match 11.0. This includes
 the 10.1 blend-state size and create callbacks and the two resource
 conversion callbacks. Resolve retains its private RGBA8 4x gate, so the
-default DLL provides 88 of these callbacks. The ABI fixture reads the
+default DLL provides 90 of these callbacks. The ABI fixture reads the
 real 10.1 table from the production DLL, checks member types, and assigns
 them by name into the WDK 11.0 structure. It invokes format support,
 blend sizing and device teardown through that structure. It also verifies
@@ -66,12 +66,38 @@ handle. Initial counts apply only to supported counter or append UAVs.
 A rejected call reports a device error and preserves the attachments
 and draw state. The 11.0 slot is exercised through the private fixture.
 
+The WDK 10.0.26100.0 device tables for 10.0, 10.1, 11.0, 11.1 and
+later WDDM variants retain the typed `pfnDynamicResourceMapDiscard` and
+`pfnDynamicResourceUnmap` pair. Microsoft documents that the runtime can
+use this pair for shader-resource buffers as well as dynamic textures.
+The resource validators currently admit CPU-write dynamic buffers.
+Dynamic textures, raw buffers and structured buffers remain outside
+the supported resource set.
+
+The pair is installed in the live 10.x tables and projected into the 11.0
+ABI fixture through the same slot list. CreateDevice requires a core-layer
+SetErrorCb before publishing the table because the void Map and Unmap
+callbacks report failures through it. The pair accepts WRITE_DISCARD on
+subresource zero. The UMD submits pending work, then takes a whole-allocation
+write lock with both GPU synchronization bypass flags clear. VidMm orders
+reuse after existing allocation references, including GPU reads. The
+allocation and its backing retain their identity. The driver requests
+neither renaming nor preservation of old contents. An optional nonblocking
+lock reports the DDI busy result without publishing a pointer. A failed
+unlock after a successful lock leaves ownership recorded for resource
+destruction. Wine fixtures model the runtime callbacks and verify flags,
+ordering and error paths. Native VidMm fence behavior and runtime dispatch
+still require Windows qualification.
+
+[ResourceMap](https://learn.microsoft.com/windows-hardware/drivers/ddi/d3d10umddi/nc-d3d10umddi-pfnd3d10ddi_resourcemap)
+and [Lock flags](https://learn.microsoft.com/windows-hardware/drivers/ddi/d3dukmdt/ns-d3dukmdt-_d3dddicb_lockflags).
+
 ## Unresolved slots
 
 | Group | Work for the 11.0 table |
 | --- | --- |
 | Changed legacy signatures | Typed relocation. |
-| Legacy gaps | Dynamic resource discard map/unmap, DrawAuto and SetTextFilterSize. Audit runtime reachability and feature requirements before assigning any existing handler. |
+| Legacy gaps | DrawAuto and SetTextFilterSize. Audit runtime reachability and feature requirements before assigning any existing handler. |
 | Stream output and indirect draw | GS-with-stream-output size/create and both indirect draw callbacks. DrawAuto also needs stream-output counts. |
 | Tessellation and shader interfaces | HS and DS create and binding, tessellation shader sizing, and shader-with-interfaces callbacks for PS, VS, GS, HS, DS and CS. |
 | Compute and UAVs | CS creation and binding, UAV size/create/destroy, integer and float clear, CS UAV binding, direct and indirect dispatch, and structure-count copy. Active OM UAV binds also need support. |

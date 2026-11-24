@@ -1491,6 +1491,7 @@ static void test_shared_lifetime(BOOL producer_first, DXGI_FORMAT format,
         .pfnEscapeCb = unexpected_msaa_escape, .pfnRenderCb = unexpected_shared_render,
         .pfnWaitForSynchronizationObjectFromCpuCb = unexpected_msaa_wait,
     };
+    const D3D10DDI_CORELAYER_DEVICECALLBACKS core = {.pfnSetErrorCb = present_error_test};
     osvgpu_umd_device devices[2];
     D3D10DDI_HDEVICE handles[2] = {{&devices[0]}, {&devices[1]}};
     D3D10DDI_DEVICEFUNCS funcs[2];
@@ -1506,6 +1507,7 @@ static void test_shared_lifetime(BOOL producer_first, DXGI_FORMAT format,
         D3D10DDIARG_CREATEDEVICE create_device = {
             .hRTDevice = {&bindings[i]}, .Interface = adapter.Interface,
             .hDrvDevice = handles[i], .pKTCallbacks = &callbacks, .pDeviceFuncs = &funcs[i],
+            .pUMCallbacks = &core,
         };
         assert(adapter_funcs.pfnCreateDevice(adapter.hAdapter, &create_device) == S_OK);
     }
@@ -2562,7 +2564,7 @@ static void test_d3d11_shared_slots(const D3D10_1DDI_DEVICEFUNCS *source,
 #undef OSVGPU_DDI_QUALIFIED
 #undef OSVGPU_DDI_10_1
 #undef OSVGPU_DDI_COMMON
-    assert(slots == 88 && !table.pfnResourceResolveSubresource);
+    assert(slots == 90 && !table.pfnResourceResolveSubresource);
     UINT support = 0;
     table.pfnCheckFormatSupport(device, DXGI_FORMAT_R8G8B8A8_UNORM, &support);
     assert(support & D3D10_DDI_FORMAT_SUPPORT_SHADER_SAMPLE);
@@ -2604,6 +2606,179 @@ static void APIENTRY error_resource11(D3D10DDI_HRTCORELAYER core, HRESULT status
     (void)core;
     ++resource11_errors;
     resource11_error = status;
+}
+
+static osvgpu_umd_resource *discard_buffer;
+static BOOL discard_gpu_busy, discard_null_data;
+static HRESULT discard_render_result, discard_lock_result, discard_unlock_result;
+static UINT discard_renders, discard_locks, discard_unlocks;
+
+static HRESULT APIENTRY render_discard(HANDLE device, D3DDDICB_RENDER *render)
+{
+    assert(device == (HANDLE)2 && render->hContext == (HANDLE)3);
+    assert(render->NumAllocations == 1 && render->CommandLength == sizeof(UINT));
+    ++discard_renders;
+    if (SUCCEEDED(discard_render_result))
+        discard_gpu_busy = TRUE;
+    return discard_render_result;
+}
+
+static HRESULT APIENTRY lock_discard(HANDLE device, D3DDDICB_LOCK *lock)
+{
+    assert(device == (HANDLE)2 && lock->hAllocation == discard_buffer->allocation);
+    assert(lock->Flags.LockEntire && lock->Flags.WriteOnly && !lock->Flags.ReadOnly);
+    assert(!lock->Flags.Discard && !lock->Flags.IgnoreSync && !lock->Flags.IgnoreReadSync);
+    assert(!lock->Flags.NoExistingReference);
+    ++discard_locks;
+    if (FAILED(discard_lock_result))
+        return discard_lock_result;
+    if (discard_gpu_busy && lock->Flags.DonotWait)
+        return D3DDDIERR_WASSTILLDRAWING;
+    /* Model VidMm completing the read before returning a writable pointer. */
+    assert(*(BYTE *)discard_buffer->pixels == 0x4a);
+    discard_gpu_busy = FALSE;
+    if (!discard_null_data)
+        lock->pData = discard_buffer->pixels;
+    return S_OK;
+}
+
+static HRESULT APIENTRY unlock_discard(HANDLE device, const D3DDDICB_UNLOCK *unlock)
+{
+    assert(device == (HANDLE)2 && unlock->NumAllocations == 1);
+    assert(*unlock->phAllocations == discard_buffer->allocation);
+    assert(resource11_frees == 0);
+    ++discard_unlocks;
+    return discard_unlock_result;
+}
+
+static void APIENTRY error_discard(D3D10DDI_HRTCORELAYER core, HRESULT status)
+{
+    assert(core.handle == &discard_buffer);
+    error_resource11(core, status);
+}
+
+static void test_dynamic_discard(D3D10DDI_HADAPTER adapter,
+    PFND3D10DDI_CREATEDEVICE create_device, D3D10DDIARG_CREATEDEVICE create, BOOL use_10_1)
+{
+    D3DDDI_DEVICECALLBACKS callbacks = *create.pKTCallbacks;
+    callbacks.pfnAllocateCb = allocate_resource11;
+    callbacks.pfnDeallocateCb = free_resource11;
+    callbacks.pfnRenderCb = render_discard;
+    callbacks.pfnLockCb = lock_discard;
+    callbacks.pfnUnlockCb = unlock_discard;
+    const D3D10DDI_CORELAYER_DEVICECALLBACKS core = {.pfnSetErrorCb = error_discard};
+    create.pKTCallbacks = &callbacks;
+    create.DXGIBaseDDI = (DXGI_DDI_BASE_ARGS){0};
+    create.pUMCallbacks = &core;
+    create.hRTCoreLayer.handle = &discard_buffer;
+    assert(create_device(adapter, &create) == S_OK);
+
+    D3D10DDI_HDEVICE handle = create.hDrvDevice;
+    osvgpu_umd_device *device = osvgpu_device_from_handle(handle);
+    PFND3D10DDI_RESOURCEMAP map = use_10_1 ? create.p10_1DeviceFuncs->pfnDynamicResourceMapDiscard :
+        create.pDeviceFuncs->pfnDynamicResourceMapDiscard;
+    PFND3D10DDI_RESOURCEUNMAP unmap = use_10_1 ? create.p10_1DeviceFuncs->pfnDynamicResourceUnmap :
+        create.pDeviceFuncs->pfnDynamicResourceUnmap;
+    PFND3D10DDI_DESTROYRESOURCE destroy = use_10_1 ? create.p10_1DeviceFuncs->pfnDestroyResource :
+        create.pDeviceFuncs->pfnDestroyResource;
+    assert(device && map && unmap && destroy);
+    D3D11DDI_DEVICEFUNCS resource_table = {0};
+    osvgpu_set_resource_callbacks_11(&resource_table);
+    D3D10DDI_MIPINFO mip = {64, 1, 1, 64, 1, 1};
+    D3D11DDIARG_CREATERESOURCE desc = {
+        .pMipInfoList = &mip, .ResourceDimension = D3D10DDIRESOURCE_BUFFER,
+        .Usage = D3D10_DDI_USAGE_DYNAMIC, .BindFlags = D3D10_DDI_BIND_SHADER_RESOURCE,
+        .MapFlags = D3D10_DDI_CPU_ACCESS_WRITE, .MipLevels = 1, .ArraySize = 1,
+        .SampleDesc = {1, 0},
+    };
+    osvgpu_umd_resource resource;
+    const D3D10DDI_HRESOURCE buffer = {&resource};
+    resource11_allocs = resource11_frees = resource11_errors = 0;
+    resource11_allocate_result = S_OK;
+    discard_renders = discard_locks = discard_unlocks = 0;
+    discard_gpu_busy = discard_null_data = FALSE;
+    discard_lock_result = S_OK;
+    discard_buffer = &resource;
+    assert(resource_table.pfnCalcPrivateResourceSize(handle, &desc) == sizeof(resource));
+    resource_table.pfnCreateResource(handle, &desc, buffer, (D3D10DDI_HRTRESOURCE){(HANDLE)21});
+    assert(resource11_allocs == 1 && resource11_errors == 0 && resource.allocation == 602);
+    *(BYTE *)resource.pixels = 0x4a;
+    D3D10DDI_MAPPED_SUBRESOURCE mapped = {resource.pixels, 1, 1};
+    map(handle, buffer, 1, D3D10_DDI_MAP_WRITE_DISCARD, 0, &mapped);
+    assert(!mapped.pData && !mapped.RowPitch && !mapped.DepthPitch && discard_locks == 0);
+    assert(resource11_errors == 1 && resource11_error == D3DDDIERR_DEVICEREMOVED);
+    map(handle, buffer, 0, D3D10_DDI_MAP_WRITE_NOOVERWRITE, 0, &mapped);
+    assert(!mapped.pData && resource11_errors == 2 && discard_locks == 0);
+
+    device->allocation_list[0].hAllocation = resource.allocation;
+    device->pending_command_bytes = sizeof(UINT);
+    device->pending_allocations = 1;
+    device->render_pending = TRUE;
+    discard_render_result = E_FAIL;
+    map(handle, buffer, 0, D3D10_DDI_MAP_WRITE_DISCARD, 0, &mapped);
+    assert(!mapped.pData && resource11_error == D3DDDIERR_DEVICEREMOVED);
+    assert(discard_renders == 1 && !discard_locks && device->render_pending);
+    discard_render_result = S_OK;
+    const UINT before_busy = resource11_errors;
+    map(handle, buffer, 0, D3D10_DDI_MAP_WRITE_DISCARD, D3D10_DDI_MAP_FLAG_DONOTWAIT, &mapped);
+    assert(!mapped.pData && !mapped.RowPitch && !mapped.DepthPitch &&
+        resource11_errors == before_busy + 1 && resource11_error == DXGI_DDI_ERR_WASSTILLDRAWING);
+    assert(discard_renders == 2 && discard_locks == 1 && !device->render_pending && discard_gpu_busy);
+    assert(!resource.mapped && *(BYTE *)resource.pixels == 0x4a);
+    unmap(handle, buffer, 0);
+    assert(!discard_unlocks);
+
+    map(handle, buffer, 0, D3D10_DDI_MAP_WRITE_DISCARD, 0, &mapped);
+    assert(mapped.pData == resource.pixels && mapped.RowPitch == resource.desc.pitch &&
+        mapped.DepthPitch == resource.desc.allocation_bytes);
+    assert(!discard_gpu_busy && discard_locks == 2 && resource.allocation == 602);
+    *(BYTE *)mapped.pData = 0x73;
+    map(handle, buffer, 0, D3D10_DDI_MAP_WRITE_DISCARD, 0, &mapped);
+    assert(!mapped.pData && discard_locks == 2 && resource.mapped);
+    discard_unlock_result = S_OK;
+    unmap(handle, buffer, 0);
+    assert(discard_unlocks == 1 && !resource.mapped && *(BYTE *)resource.pixels == 0x73);
+
+    *(BYTE *)resource.pixels = 0x4a;
+    map(handle, buffer, 0, D3D10_DDI_MAP_WRITE_DISCARD, 0, &mapped);
+    assert(mapped.pData && discard_locks == 3);
+    discard_unlock_result = E_FAIL;
+    const UINT errors = resource11_errors;
+    unmap(handle, buffer, 0);
+    assert(discard_unlocks == 2 && resource.mapped && resource11_errors == errors + 1 &&
+        resource11_error == D3DDDIERR_DEVICEREMOVED);
+    discard_unlock_result = S_OK;
+    destroy(handle, buffer);
+    assert(discard_unlocks == 3 && resource11_frees == 1);
+
+    /* A success with no pointer still owes an unlock, even if cleanup fails. */
+    resource11_frees = 0;
+    resource_table.pfnCreateResource(handle, &desc, buffer, (D3D10DDI_HRTRESOURCE){(HANDLE)21});
+    *(BYTE *)resource.pixels = 0x4a;
+    discard_null_data = TRUE;
+    discard_unlock_result = E_FAIL;
+    map(handle, buffer, 0, D3D10_DDI_MAP_WRITE_DISCARD, 0, &mapped);
+    assert(!mapped.pData && discard_locks == 4 && discard_unlocks == 4 &&
+        resource11_error == D3DDDIERR_DEVICEREMOVED);
+    map(handle, buffer, 0, D3D10_DDI_MAP_WRITE_DISCARD, 0, &mapped);
+    assert(!mapped.pData && discard_locks == 4);
+    discard_unlock_result = S_OK;
+    destroy(handle, buffer);
+    assert(discard_unlocks == 5 && resource11_frees == 1);
+
+    resource11_frees = 0;
+    resource_table.pfnCreateResource(handle, &desc, buffer, (D3D10DDI_HRTRESOURCE){(HANDLE)21});
+    discard_null_data = FALSE;
+    discard_lock_result = E_FAIL;
+    map(handle, buffer, 0, D3D10_DDI_MAP_WRITE_DISCARD, 0, &mapped);
+    assert(!mapped.pData && !resource.mapped && !resource.dynamic_discard_locked &&
+        discard_locks == 5 && discard_unlocks == 5 && resource11_error == D3DDDIERR_DEVICEREMOVED);
+    destroy(handle, buffer);
+    assert(discard_unlocks == 5 && resource11_frees == 1);
+    if (use_10_1)
+        create.p10_1DeviceFuncs->pfnDestroyDevice(handle);
+    else
+        create.pDeviceFuncs->pfnDestroyDevice(handle);
 }
 
 static void test_d3d11_resource_slots(D3D10DDI_HDEVICE handle,
@@ -3257,6 +3432,9 @@ static void test_dxgi_flip_table(PFND3D10DDI_OPENADAPTER open_adapter)
     assert(adapter_funcs.pfnCreateDevice(open.hAdapter, &rejected) == DXGI_ERROR_UNSUPPORTED);
     assert(!memcmp(&rejected_table, sentinel, sizeof(rejected_table)));
     assert(!rejected_device.magic);
+    const D3D10DDI_CORELAYER_DEVICECALLBACKS core = {.pfnSetErrorCb = error_resource11};
+    const D3D10DDI_CORELAYER_DEVICECALLBACKS empty_core = {0};
+    const D3D10DDI_CORELAYER_DEVICECALLBACKS *const missing_core[] = {NULL, &empty_core};
     DXGI_DDI_BASE_CALLBACKS dxgi_callbacks = {.pfnPresentCb = table_present_cb};
     const UINT runtime_versions[] = {VISTA_GOLD_PRODUCT_VER,
         VISTA_GOLD_PRODUCT_VER | DXGI_RESOLVE_SHARED_RESOURCE};
@@ -3279,6 +3457,28 @@ static void test_dxgi_flip_table(PFND3D10DDI_OPENADAPTER open_adapter)
                 create.p10_1DeviceFuncs = &funcs_10_1;
             assert(!IS_DXGI1_2_BASE_FUNCTIONS(create.Interface, create.Version));
             assert(!IS_DXGI1_3_BASE_FUNCTIONS(create.Interface, create.Version));
+            if (j == 0) {
+                unsigned char device_sentinel[sizeof(device)];
+                unsigned char funcs_sentinel[sizeof(funcs_10_1)];
+                unsigned char dxgi_sentinel[sizeof(dxgi)];
+                const size_t funcs_size = use_10_1 ? sizeof(funcs_10_1) : sizeof(funcs);
+                memset(device_sentinel, 0xa5, sizeof(device_sentinel));
+                memset(funcs_sentinel, 0xa5, sizeof(funcs_sentinel));
+                memset(dxgi_sentinel, 0xa5, sizeof(dxgi_sentinel));
+                memcpy(&device, device_sentinel, sizeof(device));
+                memcpy(create.pDeviceFuncs, funcs_sentinel, funcs_size);
+                memcpy(&dxgi, dxgi_sentinel, sizeof(dxgi));
+                for (UINT k = 0; k < ARRAYSIZE(missing_core); ++k) {
+                    create.pUMCallbacks = missing_core[k];
+                    assert(adapter_funcs.pfnCreateDevice(open.hAdapter, &create) == DXGI_ERROR_UNSUPPORTED);
+                    assert(!memcmp(&device, device_sentinel, sizeof(device)));
+                    assert(!memcmp(create.pDeviceFuncs, funcs_sentinel, funcs_size));
+                    assert(!memcmp(&dxgi, dxgi_sentinel, sizeof(dxgi)));
+                }
+                test_dynamic_discard(open.hAdapter, adapter_funcs.pfnCreateDevice, create, use_10_1);
+                memset(&dxgi, 0, sizeof(dxgi));
+            }
+            create.pUMCallbacks = &core;
             assert(adapter_funcs.pfnCreateDevice(open.hAdapter, &create) == S_OK);
             assert(dxgi.pfnPresent && dxgi.pfnBlt && dxgi.pfnGetGammaCaps &&
                    dxgi.pfnSetDisplayMode && dxgi.pfnSetResourcePriority &&
@@ -3320,6 +3520,8 @@ static void test_dxgi_flip_table(PFND3D10DDI_OPENADAPTER open_adapter)
         }
     }
     assert(adapter_funcs.pfnCloseAdapter(open.hAdapter) == S_OK);
+    puts("CreateDevice rejected missing SetErrorCb and preserved all output buffers");
+    puts("Published dynamic discard slots passed submit, busy, lock ownership and teardown checks");
     puts("WDK 11.0 OM slot accepts null UAVs and preserves bindings on rejection");
     puts("WDK 11.0 DSV slots match live 10.x D24S8 views and preserve output on rejection");
     puts("WDK 11.0 SRV slots match live 10.x views and preserve output on rejection");

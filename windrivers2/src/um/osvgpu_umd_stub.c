@@ -291,6 +291,7 @@ struct osvgpu_umd_resource {
     BOOL auto_mips;
     BOOL allocated;
     UINT mapped; /* Bit per mapped subresource. */
+    BOOL dynamic_discard_locked;
     UINT linear_mip_count;
     UINT linear_array_size;
     void *staging_map_base;
@@ -383,6 +384,11 @@ static void APIENTRY osvgpu_resource_map(
     D3D10DDI_MAPPED_SUBRESOURCE *);
 static BOOL APIENTRY osvgpu_resource_is_staging_busy(
     D3D10DDI_HDEVICE, D3D10DDI_HRESOURCE);
+static void APIENTRY osvgpu_dynamic_resource_map_discard(
+    D3D10DDI_HDEVICE, D3D10DDI_HRESOURCE, UINT, D3D10_DDI_MAP, UINT,
+    D3D10DDI_MAPPED_SUBRESOURCE *);
+static void APIENTRY osvgpu_dynamic_resource_unmap(
+    D3D10DDI_HDEVICE, D3D10DDI_HRESOURCE, UINT);
 static void APIENTRY osvgpu_resource_unmap(
     D3D10DDI_HDEVICE, D3D10DDI_HRESOURCE, UINT);
 static void APIENTRY osvgpu_check_format_support(
@@ -1760,6 +1766,9 @@ static HRESULT APIENTRY osvgpu_create_device(
             missing |= args->pKTCallbacks->pfnEvictCb == NULL ? 2048u : 0;
             missing |= args->pKTCallbacks->pfnWaitForSynchronizationObjectFromCpuCb == NULL ? 4096u : 0;
         }
+        if (osvgpu_supports_device_interface(args->Interface) &&
+            (args->pUMCallbacks == NULL || args->pUMCallbacks->pfnSetErrorCb == NULL))
+            missing |= 8192u;
         osvgpu_trace_status("CreateDevice missing callback mask", (HRESULT)missing);
     }
 #endif
@@ -1779,6 +1788,7 @@ static HRESULT APIENTRY osvgpu_create_device(
         args->pKTCallbacks->pfnMakeResidentCb == NULL ||
         args->pKTCallbacks->pfnEvictCb == NULL ||
         args->pKTCallbacks->pfnWaitForSynchronizationObjectFromCpuCb == NULL ||
+        args->pUMCallbacks == NULL || args->pUMCallbacks->pfnSetErrorCb == NULL ||
         args->hDrvDevice.pDrvPrivate == NULL || args->pDeviceFuncs == NULL)
         return DXGI_ERROR_UNSUPPORTED;
 #if OSVGPU_DDI_TRACE
@@ -2872,7 +2882,7 @@ static void osvgpu_report_resource_error(osvgpu_umd_device *device, HRESULT stat
 {
     device->last_error = status;
 #if OSVGPU_DDI_TRACE
-    osvgpu_trace_status("CreateResource failed", status);
+    osvgpu_trace_status("Resource callback failed", status);
 #endif
     if (device->core_callbacks && device->core_callbacks->pfnSetErrorCb)
         device->core_callbacks->pfnSetErrorCb(device->runtime_core, status);
@@ -3119,7 +3129,7 @@ static void APIENTRY osvgpu_destroy_resource(
     if (device == NULL || resource == NULL || resource->device != device)
         return;
     osvgpu_cancel_render_for_allocation(device, resource->allocation);
-    if (resource->mapped) {
+    if (resource->mapped || resource->dynamic_discard_locked) {
         D3DDDICB_UNLOCK unlock = {0};
         unlock.NumAllocations = 1;
         unlock.phAllocations = &resource->map_allocation;
@@ -3636,10 +3646,10 @@ critical_error:
     return TRUE;
 }
 
-static void APIENTRY osvgpu_resource_map(
+static void osvgpu_map_resource(
     D3D10DDI_HDEVICE device_handle, D3D10DDI_HRESOURCE resource_handle,
     UINT subresource, D3D10_DDI_MAP map_type, UINT flags,
-    D3D10DDI_MAPPED_SUBRESOURCE *mapped)
+    D3D10DDI_MAPPED_SUBRESOURCE *mapped, BOOL dynamic_discard)
 {
     osvgpu_umd_device *device = osvgpu_device_from_handle(device_handle);
     osvgpu_umd_resource *resource = osvgpu_resource_from_handle(resource_handle);
@@ -3649,7 +3659,11 @@ static void APIENTRY osvgpu_resource_map(
     BOOL writes = map_type != D3D10_DDI_MAP_READ;
     if (!mapped || !device) return;
     memset(mapped, 0, sizeof(*mapped));
-    if (!resource || resource->device != device ||
+    if (dynamic_discard && (subresource != 0 || map_type != D3D10_DDI_MAP_WRITE_DISCARD ||
+        !resource || resource->usage != D3D10_DDI_USAGE_DYNAMIC ||
+        resource->desc.flags != OSVGPU_UMD_RESOURCE_BUFFER))
+        goto failed;
+    if (!resource || resource->device != device || resource->dynamic_discard_locked ||
         subresource >= max(1u, osvgpu_linear_subresource_count(resource)) ||
         !resource->allocated || (resource->mapped & (1u << subresource)) ||
         (flags & ~D3D10_DDI_MAP_FLAG_DONOTWAIT)) goto failed;
@@ -3683,7 +3697,9 @@ static void APIENTRY osvgpu_resource_map(
     lock.Flags.WriteOnly = resource->linear_mip_count ?
         !(resource->map_flags & D3D10_DDI_CPU_ACCESS_READ) : writes && !reads;
     lock.Flags.DonotWait = (flags & D3D10_DDI_MAP_FLAG_DONOTWAIT) != 0;
-    /* DISCARD does not rename: the runtime lock orders reuse after GPU work. */
+    /* Submit preceding GPU references before taking the synchronized CPU lock.
+     * Discard permits undefined old contents. Keep the same allocation and
+     * wait for its GPU readers instead of requesting a rename. */
     status = device->callbacks->pfnLockCb(device->runtime_device.handle, &lock);
 #if OSVGPU_DDI_TRACE
     osvgpu_trace_status("ResourceMap flags", flags);
@@ -3695,15 +3711,20 @@ static void APIENTRY osvgpu_resource_map(
         (flags & D3D10_DDI_MAP_FLAG_DONOTWAIT))
         status = DXGI_DDI_ERR_WASSTILLDRAWING;
     if (FAILED(status)) goto failed;
-    if (!lock.pData) {
+    if (!lock.pData || (dynamic_discard && lock.hAllocation != resource->allocation)) {
         D3DDDICB_UNLOCK unlock = {0};
         unlock.NumAllocations = 1; unlock.phAllocations = &lock.hAllocation;
         status = device->callbacks->pfnUnlockCb(device->runtime_device.handle, &unlock);
-        if (SUCCEEDED(status)) status = E_FAIL;
+        if (dynamic_discard && FAILED(status)) {
+            resource->map_allocation = lock.hAllocation;
+            resource->dynamic_discard_locked = TRUE;
+        }
+        if (dynamic_discard || SUCCEEDED(status)) status = E_FAIL;
         goto failed;
     }
     resource->map_allocation = lock.hAllocation;
     resource->staging_map_base = lock.pData;
+    resource->dynamic_discard_locked = dynamic_discard;
 mapped_level:
     resource->mapped |= 1u << subresource;
     if (resource->linear_mip_count) {
@@ -3718,9 +3739,47 @@ mapped_level:
     device->last_error = S_OK;
     return;
 failed:
+    if (dynamic_discard && (status != DXGI_DDI_ERR_WASSTILLDRAWING ||
+        !(flags & D3D10_DDI_MAP_FLAG_DONOTWAIT)))
+        status = D3DDDIERR_DEVICEREMOVED;
     device->last_error = status;
     if (device->core_callbacks && device->core_callbacks->pfnSetErrorCb)
         device->core_callbacks->pfnSetErrorCb(device->runtime_core, status);
+}
+
+static void APIENTRY osvgpu_resource_map(
+    D3D10DDI_HDEVICE device, D3D10DDI_HRESOURCE resource, UINT subresource,
+    D3D10_DDI_MAP map_type, UINT flags, D3D10DDI_MAPPED_SUBRESOURCE *mapped)
+{
+    osvgpu_map_resource(device, resource, subresource, map_type, flags, mapped, FALSE);
+}
+
+static void APIENTRY osvgpu_dynamic_resource_map_discard(
+    D3D10DDI_HDEVICE device, D3D10DDI_HRESOURCE resource, UINT subresource,
+    D3D10_DDI_MAP map_type, UINT flags, D3D10DDI_MAPPED_SUBRESOURCE *mapped)
+{
+    osvgpu_map_resource(device, resource, subresource, map_type, flags, mapped, TRUE);
+}
+
+static void APIENTRY osvgpu_dynamic_resource_unmap(
+    D3D10DDI_HDEVICE device_handle, D3D10DDI_HRESOURCE resource_handle, UINT subresource)
+{
+    osvgpu_umd_device *device = osvgpu_device_from_handle(device_handle);
+    osvgpu_umd_resource *resource = osvgpu_resource_from_handle(resource_handle);
+    if (!device || !resource || resource->device != device ||
+        subresource != 0 || !resource->dynamic_discard_locked || !resource->mapped)
+        return;
+    const D3DDDICB_UNLOCK unlock = {1, &resource->map_allocation};
+    if (FAILED(device->callbacks->pfnUnlockCb(device->runtime_device.handle, &unlock))) {
+        /* The runtime may switch directly to destruction after device loss. */
+        osvgpu_report_resource_error(device, D3DDDIERR_DEVICEREMOVED);
+        return;
+    }
+    resource->mapped = 0;
+    resource->dynamic_discard_locked = FALSE;
+    resource->staging_map_base = NULL;
+    resource->map_allocation = 0;
+    device->last_error = S_OK;
 }
 
 static void APIENTRY osvgpu_resource_unmap(
@@ -3734,6 +3793,7 @@ static void APIENTRY osvgpu_resource_unmap(
     D3DKMT_HANDLE allocation;
     HRESULT status;
     if (device == NULL || resource == NULL || resource->device != device ||
+        resource->dynamic_discard_locked ||
         subresource >= max(1u, osvgpu_linear_subresource_count(resource)) ||
         !(resource->mapped & (1u << subresource)))
         return;
