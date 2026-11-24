@@ -2610,13 +2610,13 @@ void APIENTRY materialf(GLenum face, GLenum pname, GLfloat value)
         set_error(GL_INVALID_ENUM);
 }
 
-void APIENTRY get_materialfv(GLenum face, GLenum pname, GLfloat *value)
+const GLfloat *material_query_parameter(GLenum face, GLenum pname, const void *value)
 {
     if (!outside_primitive())
-        return;
+        return nullptr;
     if (face != GL_FRONT && face != GL_BACK) {
         set_error(GL_INVALID_ENUM);
-        return;
+        return nullptr;
     }
     const auto &material = face == GL_FRONT ? current->front_material : current->back_material;
     const GLfloat *stored;
@@ -2626,12 +2626,37 @@ void APIENTRY get_materialfv(GLenum face, GLenum pname, GLfloat *value)
     case GL_SPECULAR: stored = material.specular; break;
     case GL_EMISSION: stored = material.emission; break;
     case GL_SHININESS: stored = &material.shininess; break;
-    default: set_error(GL_INVALID_ENUM); return;
+    default: set_error(GL_INVALID_ENUM); return nullptr;
     }
-    if (value)
-        memcpy(value, stored, (pname == GL_SHININESS ? 1 : 4) * sizeof(*value));
-    else
+    if (!value) {
         set_error(GL_INVALID_VALUE);
+        return nullptr;
+    }
+    return stored;
+}
+
+void APIENTRY get_materialfv(GLenum face, GLenum pname, GLfloat *value)
+{
+    if (const auto *stored = material_query_parameter(face, pname, value))
+        memcpy(value, stored, (pname == GL_SHININESS ? 1 : 4) * sizeof(*value));
+}
+
+void APIENTRY get_materialiv(GLenum face, GLenum pname, GLint *value)
+{
+    const auto *stored = material_query_parameter(face, pname, value);
+    if (!stored)
+        return;
+    const unsigned count = pname == GL_SHININESS ? 1 : 4;
+    for (unsigned i = 0; i < count; ++i) {
+        if (pname == GL_SHININESS) {
+            value[i] = static_cast<GLint>(std::lround(stored[i]));
+        } else {
+            const double bounded = std::clamp(static_cast<double>(stored[i]), -1.0, 1.0);
+            // GL signed color conversion: round(((2^32 - 1) * f - 1) / 2).
+            value[i] = std::isnan(bounded) ? 0 :
+                static_cast<GLint>(std::llround((4294967295.0 * bounded - 1.0) / 2.0));
+        }
+    }
 }
 
 template<typename Scalar>
@@ -6707,6 +6732,7 @@ const osvgpu_gl_dispatch &dispatch()
         entries.slots[OSVGPU_GL_GET_INTEGERV] = surface_guarded_proc<get_state<GLint>>();
         entries.slots[OSVGPU_GL_GET_LIGHTFV] = surface_guarded_proc<get_lightfv>();
         entries.slots[OSVGPU_GL_GET_MATERIALFV] = surface_guarded_proc<get_materialfv>();
+        entries.slots[OSVGPU_GL_GET_MATERIALIV] = surface_guarded_proc<get_materialiv>();
         entries.slots[OSVGPU_GL_GET_STRING] = surface_guarded_proc<get_string>();
         entries.slots[OSVGPU_GL_DEPTH_RANGE] = surface_guarded_proc<depth_range>();
         entries.slots[OSVGPU_GL_FRUSTUM] = surface_guarded_proc<frustum>();
