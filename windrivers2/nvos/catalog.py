@@ -306,6 +306,15 @@ for name in ('glTexImage2D','glGetTexLevelParameteriv','glGetTexLevelParameterfv
     row=catalog['OpenGL']['rows'][name]
     row[1]='Direct ICD replay passed texture level and proxy dimension, format and component-size queries with error controls; public WGL routing and native texture pixels remain unverified.'
     row[5:]=['Direct ICD state replay','./evidence.html#accepted-patches']
+# All 32 TexCoord dispatch slots were checked with distinct state values.
+checkpoint('OpenGL','32 TexCoord slots direct ICD state replay','Direct ICD replay passed all 32 scalar and vector TexCoord slots 94–125 with distinct values; an omitted-dispatch control failed as expected. State only; no public WGL route or native projective pixels are qualified.','Offline pass')
+row=catalog['OpenGL']['rows']['32 TexCoord slots direct ICD state replay']
+row[5:]=['Direct ICD state replay','./evidence.html#accepted-patches']
+for dimension in range(1,5):
+    for suffix in ('d','dv','f','fv','i','iv','s','sv'):
+        row=catalog['OpenGL']['rows'][f'glTexCoord{dimension}{suffix}']
+        row[1]='Direct ICD replay passed this TexCoord scalar or vector state setter with distinct slot values and an omitted-dispatch control; public WGL routing and native pixels remain unverified.'
+        row[5:]=['Direct ICD state replay','./evidence.html#accepted-patches']
 for data in catalog.values():data['rows']=list(data['rows'].values())
 destination.write_text(json.dumps(dict(sorted(catalog.items())),ensure_ascii=False,separators=(',',':')))
 print({api:len(data['rows']) for api,data in catalog.items()})

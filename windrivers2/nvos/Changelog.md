@@ -1,5 +1,47 @@
 # Changelog
 
+## OpenGL · 32 TexCoord dispatch slots
+
+Commit timestamp: 2026-11-24T19:35:43+02:00 · `bee4c6c`
+
+The integrated ICD and distinct-value private Wine fixture passed scalar and vector TexCoord slots 94–125. An omitted slot 107 dispatch failed the expected negative control. This establishes direct ICD state, not public WGL routing or native projective pixels.
+
+Affected catalog rows:
+
+- [OpenGL · 32 TexCoord slots direct ICD state replay](https://nowlive.ro/nvos/#row=OpenGL/32%20TexCoord%20slots%20direct%20ICD%20state%20replay)
+- [OpenGL · glTexCoord1d](https://nowlive.ro/nvos/#row=OpenGL/glTexCoord1d)
+- [OpenGL · glTexCoord1dv](https://nowlive.ro/nvos/#row=OpenGL/glTexCoord1dv)
+- [OpenGL · glTexCoord1f](https://nowlive.ro/nvos/#row=OpenGL/glTexCoord1f)
+- [OpenGL · glTexCoord1fv](https://nowlive.ro/nvos/#row=OpenGL/glTexCoord1fv)
+- [OpenGL · glTexCoord1i](https://nowlive.ro/nvos/#row=OpenGL/glTexCoord1i)
+- [OpenGL · glTexCoord1iv](https://nowlive.ro/nvos/#row=OpenGL/glTexCoord1iv)
+- [OpenGL · glTexCoord1s](https://nowlive.ro/nvos/#row=OpenGL/glTexCoord1s)
+- [OpenGL · glTexCoord1sv](https://nowlive.ro/nvos/#row=OpenGL/glTexCoord1sv)
+- [OpenGL · glTexCoord2d](https://nowlive.ro/nvos/#row=OpenGL/glTexCoord2d)
+- [OpenGL · glTexCoord2dv](https://nowlive.ro/nvos/#row=OpenGL/glTexCoord2dv)
+- [OpenGL · glTexCoord2f](https://nowlive.ro/nvos/#row=OpenGL/glTexCoord2f)
+- [OpenGL · glTexCoord2fv](https://nowlive.ro/nvos/#row=OpenGL/glTexCoord2fv)
+- [OpenGL · glTexCoord2i](https://nowlive.ro/nvos/#row=OpenGL/glTexCoord2i)
+- [OpenGL · glTexCoord2iv](https://nowlive.ro/nvos/#row=OpenGL/glTexCoord2iv)
+- [OpenGL · glTexCoord2s](https://nowlive.ro/nvos/#row=OpenGL/glTexCoord2s)
+- [OpenGL · glTexCoord2sv](https://nowlive.ro/nvos/#row=OpenGL/glTexCoord2sv)
+- [OpenGL · glTexCoord3d](https://nowlive.ro/nvos/#row=OpenGL/glTexCoord3d)
+- [OpenGL · glTexCoord3dv](https://nowlive.ro/nvos/#row=OpenGL/glTexCoord3dv)
+- [OpenGL · glTexCoord3f](https://nowlive.ro/nvos/#row=OpenGL/glTexCoord3f)
+- [OpenGL · glTexCoord3fv](https://nowlive.ro/nvos/#row=OpenGL/glTexCoord3fv)
+- [OpenGL · glTexCoord3i](https://nowlive.ro/nvos/#row=OpenGL/glTexCoord3i)
+- [OpenGL · glTexCoord3iv](https://nowlive.ro/nvos/#row=OpenGL/glTexCoord3iv)
+- [OpenGL · glTexCoord3s](https://nowlive.ro/nvos/#row=OpenGL/glTexCoord3s)
+- [OpenGL · glTexCoord3sv](https://nowlive.ro/nvos/#row=OpenGL/glTexCoord3sv)
+- [OpenGL · glTexCoord4d](https://nowlive.ro/nvos/#row=OpenGL/glTexCoord4d)
+- [OpenGL · glTexCoord4dv](https://nowlive.ro/nvos/#row=OpenGL/glTexCoord4dv)
+- [OpenGL · glTexCoord4f](https://nowlive.ro/nvos/#row=OpenGL/glTexCoord4f)
+- [OpenGL · glTexCoord4fv](https://nowlive.ro/nvos/#row=OpenGL/glTexCoord4fv)
+- [OpenGL · glTexCoord4i](https://nowlive.ro/nvos/#row=OpenGL/glTexCoord4i)
+- [OpenGL · glTexCoord4iv](https://nowlive.ro/nvos/#row=OpenGL/glTexCoord4iv)
+- [OpenGL · glTexCoord4s](https://nowlive.ro/nvos/#row=OpenGL/glTexCoord4s)
+- [OpenGL · glTexCoord4sv](https://nowlive.ro/nvos/#row=OpenGL/glTexCoord4sv)
+
 ## OpenGL · Texture level and proxy queries
 
 Commit timestamp: 2026-11-24T19:10:07+02:00 · `1116bc7`
