@@ -7,7 +7,8 @@ DRAW_INTERNAL_HEADERS := src/osvgpu_tessellation_draw.h src/compiler/osvgpu_tess
 
 FORCE:
 
-test: $(BUILD)/test_mip_layout $(BUILD)/test_texture $(BUILD)/test_wire $(BUILD)/test_ioctl_access $(BUILD)/test_shader $(BUILD)/test_draw $(BUILD)/test_wddm_program_callbacks
+test: $(BUILD)/test_video_layout $(BUILD)/test_mip_layout $(BUILD)/test_texture $(BUILD)/test_wire $(BUILD)/test_ioctl_access $(BUILD)/test_shader $(BUILD)/test_draw $(BUILD)/test_wddm_program_callbacks
+	$(BUILD)/test_video_layout
 	$(BUILD)/test_mip_layout
 	$(BUILD)/test_texture
 	$(BUILD)/test_wire
@@ -29,6 +30,10 @@ $(BUILD)/test_wddm_program_callbacks: tests/test_wddm_program_callbacks.c src/km
 WINDOWS_TEST_RUNNER ?= wine
 test-umd: $(BUILD)/test_umd_draw.exe
 	$(WINDOWS_TEST_RUNNER) $(BUILD)/test_umd_draw.exe
+
+$(BUILD)/test_video_layout: tests/test_video_layout.c include/osvgpu/video_layout.h
+	mkdir -p $(BUILD)
+	$(CC) $(CFLAGS) -o $@ $<
 
 $(BUILD)/test_mip_layout: tests/test_mip_layout.c include/osvgpu/mip_layout.h include/osvgpu/escape.h include/osvgpu/umd_protocol.h include/osvgpu/wire.h
 	mkdir -p $(BUILD)
@@ -560,7 +565,7 @@ $(BUILD)/osvgpu-d3d11-srgb-test.exe: src/um/osvgpu_d3d11_srgb_test.cpp src/um/os
 OSVGPU_NVENC_REFERENCE ?=
 OSVGPU_NVENC_VENDOR ?=
 OSVGPU_NVENC_REFERENCE_SOURCES = enc.c h264hdr.c hevchdr.c av1hdr.c av1probs.c
-$(BUILD)/osvgpu-nvenc-test.exe: src/um/osvgpu_nvenc_test.c src/um/nvenc/osvgpu_nvenc_backend.c src/um/nvenc/osvgpu_nvenc_blocklinear.c src/um/nvenc/osvgpu_h264_verify.c src/um/nvenc/osvgpu_h264_verify.h src/um/nvenc/compat/IOKit/IOKitLib.h include/osvgpu/escape.h include/osvgpu/umd_protocol.h
+$(BUILD)/osvgpu-nvenc-test.exe: include/osvgpu/video_layout.h src/um/osvgpu_nvenc_test.c src/um/nvenc/osvgpu_nvenc_backend.c src/um/nvenc/osvgpu_nvenc_blocklinear.c src/um/nvenc/osvgpu_h264_verify.c src/um/nvenc/osvgpu_h264_verify.h src/um/nvenc/compat/IOKit/IOKitLib.h include/osvgpu/escape.h include/osvgpu/umd_protocol.h
 	test -f "$(OSVGPU_NVENC_REFERENCE)/src/enc.c" -a -f "$(OSVGPU_NVENC_VENDOR)/open-gpu-doc/classes/video/nvenc_drv.h"
 	mkdir -p $(BUILD)
 	$(WINCC) -std=gnu11 -O2 -Wall -Wno-unused-function -Iinclude -Isrc/um/nvenc/compat \

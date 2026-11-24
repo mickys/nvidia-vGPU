@@ -6,6 +6,7 @@
  * then decodes it with the Windows H.264 decoder and reports the luma PSNR
  * of every frame against its source. */
 #include "enc.h"
+#include "osvgpu/video_layout.h"
 #include "nvenc/osvgpu_h264_verify.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -36,8 +37,15 @@ int main(int argc, char **argv)
         return 2;
     }
     const int W = atoi(argv[ai]), H = atoi(argv[ai + 1]), QP = atoi(argv[ai + 2]);
-    const int frames = atoi(argv[ai + 3]), CH = (H + 1) / 2;
-    uint8_t *y = malloc((size_t)W * H), *uv = malloc((size_t)W * CH);
+    const int frames = atoi(argv[ai + 3]);
+    struct osvgpu_video_layout layout;
+    if (W < 64 || H < 64 || frames < 1 ||
+        !osvgpu_video_layout_init(&layout, OSVGPU_VIDEO_NV12, W, H, 0))
+        return 2;
+    uint8_t *surface = malloc(layout.size);
+    if (surface == NULL)
+        return 2;
+    uint8_t *y = surface, *uv = surface + layout.chroma_offset;
     uint8_t hdr[256];
     uint8_t *stream = NULL, *luma = NULL;
     size_t *frame_end = NULL, capacity = 0;
@@ -53,14 +61,14 @@ int main(int argc, char **argv)
 
     setvbuf(stdout, NULL, _IONBF, 0);
     setvbuf(stderr, NULL, _IONBF, 0);
-    if (y == NULL || uv == NULL || W < 64 || H < 64 || frames < 1)
-        return 2;
     if (enc_open(&e, &cfg)) {
+        free(surface);
         printf("NVENC=FAIL enc_open\n");
         return 1;
     }
     f = fopen(argv[ai + 4], "wb");
     if (f == NULL) {
+        free(surface);
         enc_close(&e);
         return 2;
     }
@@ -70,13 +78,20 @@ int main(int argc, char **argv)
     stream = malloc(capacity);
     luma = malloc((size_t)frames * W * H);
     frame_end = calloc((size_t)frames, sizeof *frame_end);
-    if (stream == NULL || luma == NULL || frame_end == NULL)
+    if (stream == NULL || luma == NULL || frame_end == NULL) {
+        free(surface);
+        free(stream);
+        free(luma);
+        free(frame_end);
+        fclose(f);
+        enc_close(&e);
         return 2;
+    }
     memcpy(stream, hdr, total);
     for (int t = 0; t < frames && !failed; t++) {
         EncFrame fr;
         pattern(y, uv, W, H, t);
-        enc_load_nv12(&e, y, W, uv, W);
+        enc_load_nv12(&e, y, layout.row_pitch, uv, layout.row_pitch);
         const int rc = enc_encode(&e, t == 0, &fr);
         printf("frame %d: %s %s, %.2f ms, %u bits, ucode error %u, avgQP %u, intra MBs %u, inter MBs %u\n",
                t, fr.idr ? "IDR" : "P", rc ? "FAILED" : "ok", fr.ms, fr.bits, fr.ucode_error,
@@ -99,6 +114,7 @@ int main(int argc, char **argv)
         frame_end[t] = total;
         ms += fr.ms;
     }
+    free(surface);
     fclose(f);
     enc_close(&e);
     printf("NVENC=%s %dx%d QP %d frames %d bytes %zu avg_ms %.2f\n", failed ? "FAIL" : "PASS",
@@ -112,5 +128,8 @@ int main(int argc, char **argv)
         if (decoded != frames || worst < 30.0)
             failed = 1;
     }
+    free(stream);
+    free(luma);
+    free(frame_end);
     return failed;
 }
