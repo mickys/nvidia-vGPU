@@ -98,6 +98,47 @@ OSVGPU_EXPORT CL_API_ENTRY cl_int CL_API_CALL clGetDeviceInfo(
     return CL_INVALID_DEVICE;
 }
 
+OSVGPU_EXPORT CL_API_ENTRY cl_context CL_API_CALL clCreateContextFromType(
+    const cl_context_properties *properties, cl_device_type device_type,
+    void (CL_CALLBACK *pfn_notify)(const char *, const void *, size_t, void *),
+    void *user_data, cl_int *errcode_ret)
+{
+    const cl_device_type valid = CL_DEVICE_TYPE_DEFAULT | CL_DEVICE_TYPE_CPU |
+        CL_DEVICE_TYPE_GPU | CL_DEVICE_TYPE_ACCELERATOR | CL_DEVICE_TYPE_CUSTOM;
+    cl_int error = CL_DEVICE_NOT_FOUND;
+    int seen_platform = 0, seen_sync = 0;
+
+    if (properties) {
+        for (const cl_context_properties *property = properties; *property; property += 2) {
+            if (*property == CL_CONTEXT_PLATFORM && !seen_platform) {
+                seen_platform = 1;
+                if ((cl_platform_id)(uintptr_t)property[1] != &osvgpu_platform) {
+                    error = CL_INVALID_PLATFORM;
+                    goto done;
+                }
+            } else if (*property == CL_CONTEXT_INTEROP_USER_SYNC && !seen_sync) {
+                seen_sync = 1;
+                if (property[1] != CL_TRUE && property[1] != CL_FALSE) {
+                    error = CL_INVALID_PROPERTY;
+                    goto done;
+                }
+            } else {
+                error = CL_INVALID_PROPERTY;
+                goto done;
+            }
+        }
+    }
+    if (!device_type || (device_type != CL_DEVICE_TYPE_ALL && (device_type & ~valid)))
+        error = CL_INVALID_DEVICE_TYPE;
+    else if (user_data && !pfn_notify)
+        error = CL_INVALID_VALUE;
+
+done:
+    if (errcode_ret)
+        *errcode_ret = error;
+    return NULL;
+}
+
 OSVGPU_EXPORT CL_API_ENTRY void *CL_API_CALL clGetExtensionFunctionAddress(const char *name)
 {
     if (name && strcmp(name, "clIcdGetPlatformIDsKHR") == 0)
@@ -116,6 +157,7 @@ static const struct _cl_icd_dispatch osvgpu_dispatch = {
     .clGetPlatformInfo = clGetPlatformInfo,
     .clGetDeviceIDs = clGetDeviceIDs,
     .clGetDeviceInfo = clGetDeviceInfo,
+    .clCreateContextFromType = clCreateContextFromType,
     .clGetExtensionFunctionAddress = clGetExtensionFunctionAddress,
     .clGetExtensionFunctionAddressForPlatform = clGetExtensionFunctionAddressForPlatform,
 };
