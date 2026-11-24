@@ -20,6 +20,7 @@ static char fail;
 static char invalid_teardown;
 static char missing_handle;
 static bool wrong_identity;
+static UINT allocation_slots = 2;
 static bool fail_cleanup;
 static bool disable_copy, short_context, bad_readback, skip_signal, busy_destination;
 static osvgpu_wddm_buffer_copy command;
@@ -73,7 +74,7 @@ static NTSTATUS APIENTRY create_context(D3DKMT_CREATECONTEXT *args)
     args->pCommandBuffer = &command;
     args->CommandBufferSize = short_context ? sizeof(command) - 1 : sizeof(command);
     args->pAllocationList = refs;
-    args->AllocationListSize = 2;
+    args->AllocationListSize = allocation_slots;
     return fail == 'C' ? STATUS_ACCESS_DENIED : STATUS_SUCCESS;
 }
 
@@ -290,6 +291,12 @@ int main()
     short_context = true;
     run(STATUS_NOT_SUPPORTED, "AQDCcda");
     short_context = false;
+    for (UINT slots : {0u, 1u}) {
+        allocation_slots = slots;
+        run(STATUS_NOT_SUPPORTED, "AQDCcda");
+    }
+    allocation_slots = 2;
+    run(STATUS_SUCCESS, "AQDCSTRFLUtscda");
     fail = 'R';
     run(STATUS_ACCESS_DENIED, "AQDCSTRtscda");
     fail = 'F';
