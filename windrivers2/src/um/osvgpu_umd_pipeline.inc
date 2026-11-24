@@ -308,7 +308,7 @@ static BOOL osvgpu_bc1_srgb_srv_supported(const osvgpu_umd_resource *r,
 
 /* Intrusive ownership keeps unbound views safe across resource destruction. */
 static SIZE_T osvgpu_calc_srv_impl(D3D10DDI_HDEVICE h,
-    CONST D3D10DDIARG_CREATESHADERRESOURCEVIEW *a)
+    CONST D3D10DDIARG_CREATESHADERRESOURCEVIEW *a, BOOL require_array_backing)
 {
     osvgpu_umd_device *d=osvgpu_device_from_handle(h);
     if(!d || !a)return (SIZE_T)-1;
@@ -344,14 +344,16 @@ static SIZE_T osvgpu_calc_srv_impl(D3D10DDI_HDEVICE h,
             a->TexCube.MipLevels <= layout.count - a->TexCube.MostDetailedMip ?
             sizeof(osvgpu_umd_srv) : (SIZE_T)-1;
     }
-    if (r->linear_mip_count || (r->desc.flags & OSVGPU_UMD_RESOURCE_TILED_ARRAY))
-        return osvgpu_array_srv_status(r, a) != E_INVALIDARG ?
+    if (r->linear_mip_count || (r->desc.flags & OSVGPU_UMD_RESOURCE_TILED_ARRAY)) {
+        HRESULT status = osvgpu_array_srv_status(r, a);
+        return (require_array_backing ? SUCCEEDED(status) : status != E_INVALIDARG) ?
             sizeof(osvgpu_umd_srv) : (SIZE_T)-1;
+    }
     if(r->desc.flags==OSVGPU_UMD_RESOURCE_BUFFER){
+        if(a->ResourceDimension!=D3D10DDIRESOURCE_BUFFER)return (SIZE_T)-1;
         UINT element_bytes=osvgpu_buffer_format_bytes(a->Format);
         UINT64 end=((UINT64)a->Buffer.FirstElement+a->Buffer.NumElements)*element_bytes;
-        if(a->ResourceDimension!=D3D10DDIRESOURCE_BUFFER ||
-           !element_bytes || !a->Buffer.NumElements ||
+        if(!element_bytes || !a->Buffer.NumElements ||
            end>r->desc.width || end>r->desc.allocation_bytes)return (SIZE_T)-1;
         return sizeof(osvgpu_umd_srv);
     }
@@ -374,7 +376,7 @@ static SIZE_T osvgpu_calc_srv_impl(D3D10DDI_HDEVICE h,
 static SIZE_T APIENTRY osvgpu_calc_srv(D3D10DDI_HDEVICE h,
     CONST D3D10DDIARG_CREATESHADERRESOURCEVIEW *a)
 {
-    SIZE_T size=osvgpu_calc_srv_impl(h,a);
+    SIZE_T size=osvgpu_calc_srv_impl(h,a,FALSE);
 #if OSVGPU_DDI_TRACE
     if(size==(SIZE_T)-1 && a){
         osvgpu_trace_status("Rejected SRV dimension",a->ResourceDimension);
@@ -451,6 +453,69 @@ static void APIENTRY osvgpu_create_srv(D3D10DDI_HDEVICE h,
     }
     v->next=d->srv_list;d->srv_list=v;
 }
+/* Project only the active 11.0 union member onto the supported 10.x layouts. */
+static BOOL osvgpu_translate_srv_11(const D3D11DDIARG_CREATESHADERRESOURCEVIEW *src,
+    D3D10DDIARG_CREATESHADERRESOURCEVIEW *dst)
+{
+    if (!src)
+        return FALSE;
+    *dst = (D3D10DDIARG_CREATESHADERRESOURCEVIEW){
+        .hDrvResource = src->hDrvResource,
+        .Format = src->Format,
+        .ResourceDimension = src->ResourceDimension,
+    };
+    switch (src->ResourceDimension) {
+    case D3D10DDIRESOURCE_BUFFER:
+        dst->Buffer = src->Buffer;
+        return TRUE;
+    case D3D10DDIRESOURCE_TEXTURE1D:
+        dst->Tex1D = src->Tex1D;
+        return TRUE;
+    case D3D10DDIRESOURCE_TEXTURE2D:
+        dst->Tex2D = src->Tex2D;
+        return TRUE;
+    case D3D10DDIRESOURCE_TEXTURECUBE:
+        if (src->TexCube.First2DArrayFace || src->TexCube.NumCubes != 1)
+            return FALSE;
+        dst->TexCube.MostDetailedMip = src->TexCube.MostDetailedMip;
+        dst->TexCube.MipLevels = src->TexCube.MipLevels;
+        return TRUE;
+    default:
+        return FALSE;
+    }
+}
+
+static SIZE_T APIENTRY osvgpu_calc_srv_11(D3D10DDI_HDEVICE handle,
+    const D3D11DDIARG_CREATESHADERRESOURCEVIEW *args)
+{
+    D3D10DDIARG_CREATESHADERRESOURCEVIEW desc;
+    return osvgpu_translate_srv_11(args, &desc) ?
+        osvgpu_calc_srv_impl(handle, &desc, TRUE) : (SIZE_T)-1;
+}
+
+static void APIENTRY osvgpu_create_srv_11(D3D10DDI_HDEVICE handle,
+    const D3D11DDIARG_CREATESHADERRESOURCEVIEW *args,
+    D3D10DDI_HSHADERRESOURCEVIEW view, D3D10DDI_HRTSHADERRESOURCEVIEW runtime)
+{
+    D3D10DDIARG_CREATESHADERRESOURCEVIEW desc;
+    osvgpu_umd_device *device = osvgpu_device_from_handle(handle);
+    if (!device)
+        return;
+    if (!view.pDrvPrivate || !osvgpu_translate_srv_11(args, &desc) ||
+        osvgpu_calc_srv_impl(handle, &desc, TRUE) == (SIZE_T)-1) {
+        osvgpu_shader_error_at(device, E_INVALIDARG, __FILE__, __LINE__);
+        return;
+    }
+    osvgpu_create_srv(handle, &desc, view, runtime);
+}
+
+/* Used by the ABI fixture until the rest of the 11.0 table is ready. */
+static inline void osvgpu_set_srv_callbacks_11(D3D11DDI_DEVICEFUNCS *funcs)
+{
+    funcs->pfnCalcPrivateShaderResourceViewSize = osvgpu_calc_srv_11;
+    funcs->pfnCreateShaderResourceView = osvgpu_create_srv_11;
+}
+
 static void APIENTRY osvgpu_destroy_srv(D3D10DDI_HDEVICE h,D3D10DDI_HSHADERRESOURCEVIEW handle)
 {
     osvgpu_umd_device *d=osvgpu_device_from_handle(h);

@@ -2756,6 +2756,207 @@ static void test_d3d11_resource_slots(D3D10DDI_HDEVICE handle,
     device->last_error = S_OK;
 }
 
+_Static_assert(offsetof(D3D11DDI_DEVICEFUNCS, pfnCalcPrivateShaderResourceViewSize) ==
+    61 * sizeof(void *) &&
+    offsetof(D3D11DDI_DEVICEFUNCS, pfnCreateShaderResourceView) == 62 * sizeof(void *),
+    "WDK 11.0 SRV callback slots");
+_Static_assert(sizeof(D3D11DDIARG_CREATESHADERRESOURCEVIEW) == sizeof(void *) + 24 &&
+    offsetof(D3D11DDIARG_CREATESHADERRESOURCEVIEW, hDrvResource) == 0 &&
+    offsetof(D3D11DDIARG_CREATESHADERRESOURCEVIEW, Format) == sizeof(void *) &&
+    offsetof(D3D11DDIARG_CREATESHADERRESOURCEVIEW, ResourceDimension) == sizeof(void *) + 4 &&
+    offsetof(D3D11DDIARG_CREATESHADERRESOURCEVIEW, Buffer) == sizeof(void *) + 8 &&
+    offsetof(D3D11DDIARG_CREATESHADERRESOURCEVIEW, BufferEx.Flags) == sizeof(void *) + 16 &&
+    offsetof(D3D11DDIARG_CREATESHADERRESOURCEVIEW, Tex2D.FirstArraySlice) == sizeof(void *) + 12 &&
+    offsetof(D3D11DDIARG_CREATESHADERRESOURCEVIEW, TexCube.First2DArrayFace) == sizeof(void *) + 16 &&
+    offsetof(D3D11DDIARG_CREATESHADERRESOURCEVIEW, TexCube.NumCubes) == sizeof(void *) + 20,
+    "WDK 11.0 SRV descriptor layout");
+_Static_assert(D3D10DDIRESOURCE_BUFFER == 1 && D3D10DDIRESOURCE_TEXTURE1D == 2 &&
+    D3D10DDIRESOURCE_TEXTURE2D == 3 && D3D10DDIRESOURCE_TEXTURE3D == 4 &&
+    D3D10DDIRESOURCE_TEXTURECUBE == 5 && D3D11DDIRESOURCE_BUFFEREX == 6 &&
+    D3D11_DDI_BUFFEREX_SRV_FLAG_RAW == 1, "WDK 11.0 SRV union discriminants");
+
+static void test_d3d11_srv_slots(D3D10DDI_HDEVICE handle,
+    const D3D10DDI_DEVICEFUNCS *funcs10, const D3D10_1DDI_DEVICEFUNCS *funcs101)
+{
+    D3D11DDI_DEVICEFUNCS table = {0};
+    osvgpu_set_srv_callbacks_11(&table);
+    table.pfnDestroyShaderResourceView = funcs101 ?
+        funcs101->pfnDestroyShaderResourceView : funcs10->pfnDestroyShaderResourceView;
+    osvgpu_umd_device *device = osvgpu_device_from_handle(handle);
+    const D3D10DDI_CORELAYER_DEVICECALLBACKS *saved_core = device->core_callbacks;
+    const D3D10DDI_CORELAYER_DEVICECALLBACKS core = {.pfnSetErrorCb = error_resource11};
+    device->core_callbacks = &core;
+    resource11_errors = 0;
+
+    osvgpu_umd_resource texture = {
+        .magic = OSVGPU_UMD_RESOURCE_HANDLE_MAGIC, .device = device, .allocated = TRUE,
+        .bind_flags = D3D10_DDI_BIND_SHADER_RESOURCE, .format = DXGI_FORMAT_R8G8B8A8_UNORM,
+        .desc = {.format = DXGI_FORMAT_R8G8B8A8_UNORM},
+    };
+    osvgpu_umd_resource texture1d = texture;
+    texture1d.texture_1d = TRUE;
+    osvgpu_umd_resource buffer = texture;
+    buffer.format = DXGI_FORMAT_UNKNOWN;
+    buffer.desc = (osvgpu_umd_resource_desc){
+        .flags = OSVGPU_UMD_RESOURCE_BUFFER, .width = 64, .allocation_bytes = 4096,
+    };
+    osvgpu_umd_resource cube = texture;
+    cube.format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+    struct osvgpu_mip_layout layout;
+    UINT bytes;
+    assert(!osvgpu_color_array_layout_make(cube.format, 8, 8, 4, 6, &layout, &bytes));
+    cube.desc = (osvgpu_umd_resource_desc){
+        .magic = OSVGPU_UMD_RESOURCE_MAGIC, .size = sizeof(cube.desc),
+        .version = OSVGPU_UMD_RESOURCE_TILED_ARRAY_VERSION, .format = cube.format,
+        .flags = OSVGPU_UMD_RESOURCE_TILED_ARRAY | OSVGPU_UMD_RESOURCE_TILED_MIPS |
+            (4u << OSVGPU_UMD_RESOURCE_MIP_SHIFT) | (6u << OSVGPU_UMD_RESOURCE_LAYER_SHIFT),
+        .width = 8, .height = 8, .pitch = layout.levels[0].row_bytes, .allocation_bytes = bytes,
+    };
+    const UINT saved_features = device->adapter->adapter_info.features;
+    device->adapter->adapter_info.features |= OSVGPU_UMD_FEATURE_FP16_CUBE_STORAGE;
+
+    const D3D11DDIARG_CREATESHADERRESOURCEVIEW valid[] = {
+        {{&texture}, texture.format, D3D10DDIRESOURCE_TEXTURE2D, {.Tex2D = {0, 0, 1, 1}}},
+        {{&texture1d}, texture1d.format, D3D10DDIRESOURCE_TEXTURE1D, {.Tex1D = {0, 0, 1, 1}}},
+        {{&buffer}, DXGI_FORMAT_R32G32B32A32_FLOAT, D3D10DDIRESOURCE_BUFFER,
+            {.Buffer = {.FirstElement = 1, .NumElements = 3}}},
+        {{&cube}, cube.format, D3D10DDIRESOURCE_TEXTURECUBE, {.TexCube = {1, 3, 0, 1}}},
+    };
+    const D3D10DDIARG_CREATESHADERRESOURCEVIEW legacy[] = {
+        {{&texture}, texture.format, D3D10DDIRESOURCE_TEXTURE2D, {.Tex2D = {0, 0, 1, 1}}},
+        {{&texture1d}, texture1d.format, D3D10DDIRESOURCE_TEXTURE1D, {.Tex1D = {0, 0, 1, 1}}},
+        {{&buffer}, DXGI_FORMAT_R32G32B32A32_FLOAT, D3D10DDIRESOURCE_BUFFER,
+            {.Buffer = {.FirstElement = 1, .NumElements = 3}}},
+        {{&cube}, cube.format, D3D10DDIRESOURCE_TEXTURECUBE, {.TexCube = {1, 3}}},
+    };
+    SYSTEM_INFO system;
+    GetSystemInfo(&system);
+    BYTE *pages = VirtualAlloc(NULL, (SIZE_T)system.dwPageSize * 2,
+        MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    assert(pages);
+    DWORD old_protection;
+    assert(VirtualProtect(pages + system.dwPageSize, system.dwPageSize,
+        PAGE_NOACCESS, &old_protection));
+    const SIZE_T descriptor_bytes = sizeof(void *) + 24;
+    D3D11DDIARG_CREATESHADERRESOURCEVIEW *desc =
+        (void *)(pages + system.dwPageSize - descriptor_bytes);
+    struct {
+        UINT64 before;
+        osvgpu_umd_srv view;
+        UINT64 after;
+    } output = {.before = 0x1122334455667788ull, .after = 0x8877665544332211ull};
+    const D3D10DDI_HSHADERRESOURCEVIEW view = {&output.view};
+    const D3D10DDI_HRTSHADERRESOURCEVIEW runtime = {0};
+    osvgpu_umd_srv control;
+    const D3D10DDI_HSHADERRESOURCEVIEW control_handle = {&control};
+    osvgpu_umd_srv *const original_head = device->srv_list;
+
+    for (UINT i = 0; i < ARRAYSIZE(valid); ++i) {
+        memcpy(desc, &valid[i], descriptor_bytes);
+        assert(table.pfnCalcPrivateShaderResourceViewSize(handle, desc) == sizeof(output.view));
+        assert(device->srv_list == original_head && !resource11_errors);
+        table.pfnCreateShaderResourceView(handle, desc, view, runtime);
+        assert(device->srv_list == &output.view && output.view.next == original_head);
+        assert(!memcmp(desc, &valid[i], descriptor_bytes));
+        table.pfnDestroyShaderResourceView(handle, view);
+        assert(device->srv_list == original_head);
+
+        if (funcs101) {
+            D3D10_1DDIARG_CREATESHADERRESOURCEVIEW control_desc;
+            memcpy(&control_desc, &valid[i], sizeof(control_desc));
+            assert(funcs101->pfnCalcPrivateShaderResourceViewSize(handle, &control_desc) ==
+                sizeof(control));
+            funcs101->pfnCreateShaderResourceView(handle, &control_desc, control_handle, runtime);
+        } else {
+            assert(funcs10->pfnCalcPrivateShaderResourceViewSize(handle, &legacy[i]) ==
+                sizeof(control));
+            funcs10->pfnCreateShaderResourceView(handle, &legacy[i], control_handle, runtime);
+        }
+        assert(device->srv_list == &control && !resource11_errors);
+        table.pfnCreateShaderResourceView(handle, desc, view, runtime);
+        assert(device->srv_list == &output.view && output.view.next == &control);
+        assert(output.view.resource == control.resource && output.view.device == control.device &&
+            output.view.dimension == control.dimension && output.view.format == control.format &&
+            output.view.first_mip == control.first_mip && output.view.mip_count == control.mip_count &&
+            output.view.first_layer == control.first_layer && output.view.layer_count == control.layer_count &&
+            output.view.first_element == control.first_element && output.view.element_count == control.element_count);
+        table.pfnDestroyShaderResourceView(handle, view);
+        table.pfnDestroyShaderResourceView(handle, control_handle);
+        assert(device->srv_list == original_head);
+    }
+
+    osvgpu_umd_resource unbound = texture, unallocated = texture, foreign = texture;
+    osvgpu_umd_resource linear_array = texture;
+    linear_array.linear_mip_count = 1;
+    linear_array.linear_array_size = 2;
+    unbound.bind_flags = 0;
+    unallocated.allocated = FALSE;
+    foreign.device = NULL;
+    D3D11DDIARG_CREATESHADERRESOURCEVIEW bad[] = {
+        valid[0], valid[0], valid[0], valid[0], valid[0], valid[0], valid[0], valid[0],
+        valid[1], valid[2], valid[2], valid[2], valid[2], valid[3], valid[3], valid[3],
+        valid[0], valid[0], valid[0], valid[0], valid[2],
+    };
+    bad[0].hDrvResource.pDrvPrivate = NULL;
+    bad[1].hDrvResource.pDrvPrivate = &unbound;
+    bad[2].hDrvResource.pDrvPrivate = &unallocated;
+    bad[3].hDrvResource.pDrvPrivate = &foreign;
+    bad[4].Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+    bad[5].Tex2D.FirstArraySlice = 1;
+    bad[6].Tex2D.MipLevels = 0;
+    bad[7].Tex2D.MostDetailedMip = UINT_MAX;
+    bad[8].Tex1D.ArraySize = 2;
+    bad[9].Buffer.NumElements = 4;
+    bad[10].Buffer.FirstElement = UINT_MAX;
+    bad[11].Format = DXGI_FORMAT_UNKNOWN;
+    bad[12].ResourceDimension = D3D11DDIRESOURCE_BUFFEREX;
+    bad[12].BufferEx.Flags = D3D11_DDI_BUFFEREX_SRV_FLAG_RAW;
+    bad[13].TexCube.First2DArrayFace = 6;
+    bad[14].TexCube.NumCubes = 2;
+    bad[15].TexCube.MipLevels = 4;
+    bad[16].ResourceDimension = D3D10DDIRESOURCE_TEXTURE3D;
+    bad[17].ResourceDimension = (D3D10DDIRESOURCE_TYPE)0;
+    bad[18].hDrvResource.pDrvPrivate = &buffer;
+    bad[19].hDrvResource.pDrvPrivate = &linear_array;
+    bad[20].ResourceDimension = D3D11DDIRESOURCE_BUFFEREX;
+    if (funcs101) {
+        const D3D10_1DDIARG_CREATESHADERRESOURCEVIEW control_desc = {
+            .hDrvResource = {&linear_array}, .Format = linear_array.format,
+            .ResourceDimension = D3D10DDIRESOURCE_TEXTURE2D, .Tex2D = {0, 0, 1, 1},
+        };
+        assert(funcs101->pfnCalcPrivateShaderResourceViewSize(handle, &control_desc) ==
+            sizeof(control));
+    } else {
+        D3D10DDIARG_CREATESHADERRESOURCEVIEW control_desc = legacy[0];
+        control_desc.hDrvResource.pDrvPrivate = &linear_array;
+        assert(funcs10->pfnCalcPrivateShaderResourceViewSize(handle, &control_desc) ==
+            sizeof(control));
+    }
+    BYTE sentinel[sizeof(output.view)];
+    memset(sentinel, 0xa5, sizeof(sentinel));
+    memcpy(&output.view, sentinel, sizeof(sentinel));
+    for (UINT i = 0; i <= ARRAYSIZE(bad); ++i) {
+        const D3D11DDIARG_CREATESHADERRESOURCEVIEW *invalid = NULL;
+        if (i < ARRAYSIZE(bad)) {
+            memcpy(desc, &bad[i], descriptor_bytes);
+            invalid = desc;
+        }
+        assert(table.pfnCalcPrivateShaderResourceViewSize(handle, invalid) == (SIZE_T)-1);
+        assert(resource11_errors == i && device->last_error == (i ? E_INVALIDARG : S_OK));
+        table.pfnCreateShaderResourceView(handle, invalid, view, runtime);
+        assert(resource11_errors == i + 1 && resource11_error == E_INVALIDARG);
+        assert(device->srv_list == original_head && !memcmp(&output.view, sentinel, sizeof(sentinel)));
+        assert(!invalid || !memcmp(desc, &bad[i], descriptor_bytes));
+    }
+    table.pfnCreateShaderResourceView(handle, &valid[0], (D3D10DDI_HSHADERRESOURCEVIEW){0}, runtime);
+    assert(resource11_errors == ARRAYSIZE(bad) + 2 && resource11_error == E_INVALIDARG);
+    assert(output.before == 0x1122334455667788ull && output.after == 0x8877665544332211ull);
+    assert(VirtualFree(pages, 0, MEM_RELEASE));
+    device->adapter->adapter_info.features = saved_features;
+    device->core_callbacks = saved_core;
+    device->last_error = S_OK;
+}
+
 static void test_dxgi_flip_table(PFND3D10DDI_OPENADAPTER open_adapter)
 {
     const D3DDDI_ADAPTERCALLBACKS adapter_callbacks = {.pfnQueryAdapterInfoCb = query_msaa};
@@ -2853,11 +3054,13 @@ static void test_dxgi_flip_table(PFND3D10DDI_OPENADAPTER open_adapter)
                 .pDXGIContext = &table_presents, .Flags.Flip = 1,
             };
             assert(dxgi.pfnPresent(&present) == S_OK && table_presents == i * 2 + j + 1);
-            if (j == 0)
+            if (j == 0) {
+                test_d3d11_srv_slots(create.hDrvDevice, &funcs, use_10_1 ? &funcs_10_1 : NULL);
                 test_d3d11_resource_slots(create.hDrvDevice,
                     use_10_1 ? funcs_10_1.pfnCalcPrivateResourceSize : funcs.pfnCalcPrivateResourceSize,
                     use_10_1 ? funcs_10_1.pfnCreateResource : funcs.pfnCreateResource,
                     use_10_1 ? funcs_10_1.pfnDestroyResource : funcs.pfnDestroyResource);
+            }
 #if OSVGPU_EXPERIMENTAL_D3D10_1
             if (use_10_1)
                 test_d3d11_shared_slots(&funcs_10_1, create.hDrvDevice);
@@ -2869,6 +3072,7 @@ static void test_dxgi_flip_table(PFND3D10DDI_OPENADAPTER open_adapter)
         }
     }
     assert(adapter_funcs.pfnCloseAdapter(open.hAdapter) == S_OK);
+    puts("WDK 11.0 SRV slots match live 10.x views and preserve output on rejection");
     puts("WDK 11.0 resource slots match live 10.x initialization and reject unsupported descriptors");
 }
 
