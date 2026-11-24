@@ -1,5 +1,20 @@
 # Changelog
 
+## OpenGL · Directional spotlight cone correction
+
+Commit timestamp: 2026-11-24T23:49:08+02:00 · `3631ac4`
+
+Integrated GL ICD and private Wine lighting replay passed directional spotlight cutoff and transformed direction at two raster positions, with positional spotlight, signed getter, display-list, clip-plane and material regressions passing. This is local ICD raster and state evidence; public native Windows pixels remain unqualified.
+
+Affected catalog rows:
+
+- [OpenGL · glLightf](https://nowlive.ro/nvos/#row=OpenGL/glLightf)
+- [OpenGL · glLightfv](https://nowlive.ro/nvos/#row=OpenGL/glLightfv)
+- [OpenGL · glLighti](https://nowlive.ro/nvos/#row=OpenGL/glLighti)
+- [OpenGL · glLightiv](https://nowlive.ro/nvos/#row=OpenGL/glLightiv)
+- [OpenGL · glGetLightfv](https://nowlive.ro/nvos/#row=OpenGL/glGetLightfv)
+- [OpenGL · glGetLightiv](https://nowlive.ro/nvos/#row=OpenGL/glGetLightiv)
+
 ## Direct3D 11 · Bounded private compute packet preparation
 
 Commit timestamp: 2026-11-24T23:39:37+02:00 · `963618e`

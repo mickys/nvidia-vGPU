@@ -165,6 +165,36 @@
       "api": "Direct3D 11",
       "name": "ID3D11DeviceContext::CSSetShader",
       "description": "CSSet Shader on ID3D11DeviceContext. Project evidence: Private opt-in typed D3D11 callback replay bound a same-device compute program and rejected invalid ownership. Public COM binding remains unassessed."
+    },
+    {
+      "api": "OpenGL",
+      "name": "glLightf",
+      "description": "Lightf · GL_VERSION_1_0 (light, pname, param) Project evidence: Private Wine replay passed directional and positional spotlight cutoff/exponent controls, transformed direction and rendered RGB checks; public native pixels remain unqualified."
+    },
+    {
+      "api": "OpenGL",
+      "name": "glLightfv",
+      "description": "Lightfv · GL_VERSION_1_0 (light, pname, params) Project evidence: Private Wine replay passed directional and positional spotlight cutoff/exponent controls, transformed direction and rendered RGB checks; public native pixels remain unqualified."
+    },
+    {
+      "api": "OpenGL",
+      "name": "glLighti",
+      "description": "Integrated production ICD and private Wine state replay passed glLighti/glLightiv implemented parameter dispatch and error controls; local viewer and native pixels remain unverified. Project evidence: Private Wine replay passed directional and positional spotlight cutoff/exponent controls, transformed direction and rendered RGB checks; public native pixels remain unqualified."
+    },
+    {
+      "api": "OpenGL",
+      "name": "glLightiv",
+      "description": "Integrated production ICD and private Wine state replay passed glLighti/glLightiv implemented parameter dispatch and error controls; local viewer and native pixels remain unverified. Project evidence: Private Wine replay passed directional and positional spotlight cutoff/exponent controls, transformed direction and rendered RGB checks; public native pixels remain unqualified."
+    },
+    {
+      "api": "OpenGL",
+      "name": "glGetLightfv",
+      "description": "Get Lightfv · GL_VERSION_1_0 (light, pname, params) Project evidence: Private Wine replay passed transformed spotlight direction and signed getter controls; public native pixels remain unqualified."
+    },
+    {
+      "api": "OpenGL",
+      "name": "glGetLightiv",
+      "description": "Get Lightiv · GL_VERSION_1_0 (light, pname, params) Project evidence: Private Wine replay passed transformed spotlight direction and signed getter controls; public native pixels remain unqualified."
     }
   ]
 }
