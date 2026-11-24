@@ -405,10 +405,12 @@ OSVGPU_COMPILER_API void osvgpu_compiler_free(struct osvgpu_compiled_program *ou
     out->size = sizeof(*out); out->abi = OSVGPU_COMPILER_ABI;
 }
 
+#include "osvgpu_compute_lower.inc"
+
 static int compile_native(const uint32_t *words, size_t word_count, const char *entry,
     uint32_t stage, uint32_t flags, bool leaf, const struct pixel_interpolation *pixel_modes,
     struct osvgpu_compiled_program *out, uint32_t *array_mask, uint32_t *cube_mask,
-    const char **lowering_error)
+    const char **lowering_error, struct osvgpu_spirv_compute *compute)
 {
     const bool geometry = stage == OSVGPU_SHADER_GEOMETRY;
     nir_shader *nir = NULL;
@@ -427,7 +429,7 @@ static int compile_native(const uint32_t *words, size_t word_count, const char *
         .shared_addr_format = nir_address_format_32bit_offset,
     };
     nir = spirv_to_nir(words, word_count, NULL,
-        geometry ? MESA_SHADER_GEOMETRY :
+        compute ? MESA_SHADER_COMPUTE : geometry ? MESA_SHADER_GEOMETRY :
         stage == OSVGPU_SHADER_VERTEX ? MESA_SHADER_VERTEX : MESA_SHADER_FRAGMENT,
         entry, &options, nak_nir_options(nak));
     if (!nir) { status = OSVGPU_COMPILE_FAILED; goto native_done; }
@@ -445,12 +447,20 @@ static int compile_native(const uint32_t *words, size_t word_count, const char *
     /* Resource descriptors need real driver lowering, not a zero binding. */
     nir_foreach_variable_with_modes(var, nir,
         nir_var_uniform | nir_var_mem_ubo | nir_var_mem_ssbo | nir_var_image) {
+        if(compute && var->data.mode==nir_var_mem_ssbo)continue;
         if(var->data.mode==nir_var_mem_ubo && (flags&OSVGPU_COMPILE_BOUND_CBUFS))continue;
         if(var->data.mode==nir_var_uniform && (flags&OSVGPU_COMPILE_BOUND_TEXTURES))continue;
         status = OSVGPU_COMPILE_UNSUPPORTED; goto native_done;
     }
     nak_preprocess_nir(nir, nak);
     uint32_t cb_mask=0;
+    if (compute) {
+        if (!osvgpu_lower_compute_storage(nir, compute)) {
+            *lowering_error = "Could not lower the validated compute storage store";
+            status = OSVGPU_COMPILE_UNSUPPORTED; goto native_done;
+        }
+        cb_mask = 1u << compute->address_cb;
+    }
     if((flags&OSVGPU_COMPILE_BOUND_CBUFS) && !osvgpu_lower_ubos(nir,&cb_mask)){
         status=OSVGPU_COMPILE_UNSUPPORTED;goto native_done;
     }
@@ -493,10 +503,25 @@ static int compile_native(const uint32_t *words, size_t word_count, const char *
         status = OSVGPU_COMPILE_UNSUPPORTED;
         goto native_done;
     }
+    if (compute) {
+        const struct nak_shader_info *info = &binary->info;
+        if (info->stage != MESA_SHADER_COMPUTE || info->sm != 89 ||
+            info->cs.local_size[0] != 1 || info->cs.local_size[1] != 1 ||
+            info->cs.local_size[2] != 1 || info->cs.smem_size ||
+            info->crs_size || info->slm_size || info->num_control_barriers) {
+            *lowering_error = "Native compute metadata is outside the supported dispatch profile";
+            status = OSVGPU_COMPILE_UNSUPPORTED; goto native_done;
+        }
+        for (unsigned i = 0; i < 3; ++i)
+            compute->local_size[i] = info->cs.local_size[i];
+        compute->shared_bytes = info->cs.smem_size;
+        compute->call_stack_bytes_per_warp = info->crs_size;
+        compute->control_barriers = info->num_control_barriers;
+    }
     out->code = malloc(binary->code_size);
     if (!out->code) { status = OSVGPU_COMPILE_NOMEM; goto native_done; }
     memcpy(out->code, binary->code, binary->code_size);
-    memcpy(out->sph, binary->info.hdr, sizeof(out->sph));
+    if (!compute) memcpy(out->sph, binary->info.hdr, sizeof(out->sph));
     out->stage = stage; out->sm = 89; out->code_bytes = binary->code_size;
     out->gprs = binary->info.num_gprs; out->local_bytes = binary->info.slm_size; out->cb_mask=cb_mask;
     memcpy(out->srv_mask,textures.resources,sizeof(out->srv_mask));
@@ -514,6 +539,7 @@ native_done:
 }
 
 #include "osvgpu_spirv.inc"
+#include "osvgpu_spirv_compute.inc"
 
 static int osvgpu_compile(const struct osvgpu_compile_request *in,
     struct osvgpu_compiled_program *out, char *error, uint32_t error_bytes, uint32_t *array_mask, uint32_t *cube_mask)
@@ -599,7 +625,7 @@ static int osvgpu_compile(const struct osvgpu_compile_request *in,
     if (status < 0) { status = OSVGPU_COMPILE_FAILED; goto done; }
     spirv_owned = 1;
     status = compile_native(spirv.code, spirv.size / 4, "main", stage, in->flags,
-        leaf, &pixel_modes, out, array_mask, cube_mask, &lowering_error);
+        leaf, &pixel_modes, out, array_mask, cube_mask, &lowering_error, NULL);
 done:
     if (status) fail(error, error_bytes, status, lowering_error ? lowering_error :
         messages ? messages : "Shader lowering unsupported or compilation failed");

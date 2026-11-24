@@ -47,6 +47,7 @@ struct osvgpu_compile_request {
 #define OSVGPU_SPIRV_ABI 1u
 #define OSVGPU_SPIRV_VERTEX 0u
 #define OSVGPU_SPIRV_FRAGMENT 4u
+#define OSVGPU_SPIRV_COMPUTE 5u
 struct osvgpu_spirv_request {
     uint32_t size, abi, stage, sm, dwords, entry_bytes;
     const uint32_t *code;
@@ -66,6 +67,18 @@ struct osvgpu_compiled_program {
 struct osvgpu_spirv_graphics {
     struct osvgpu_compiled_program vertex, fragment;
     uint32_t vertex_inputs, vertex_outputs, fragment_inputs;
+};
+/* Private compute result. Initialize program.size/abi and zero the rest.
+ * The dispatcher must validate a writable GPU mapping of at least
+ * storage_min_bytes, with a 4-byte-aligned base and no address overflow.
+ * Bind its little-endian 64-bit base at address_cb:address_cb_offset and
+ * dispatch exactly dispatch_groups. Program code has no graphics header. */
+struct osvgpu_spirv_compute {
+    struct osvgpu_compiled_program program;
+    uint32_t local_size[3], dispatch_groups[3];
+    uint32_t storage_set, storage_binding, storage_offset, storage_min_bytes;
+    uint32_t address_cb, address_cb_offset;
+    uint32_t shared_bytes, call_stack_bytes_per_warp, control_barriers;
 };
 typedef int (*osvgpu_compiler_compile_fn)(const struct osvgpu_compile_request *,
     struct osvgpu_compiled_program *, char *, uint32_t);
@@ -106,6 +119,11 @@ OSVGPU_COMPILER_API int osvgpu_compiler_compile_spirv(const struct osvgpu_spirv_
 OSVGPU_COMPILER_API int osvgpu_compiler_compile_spirv_graphics(
     const struct osvgpu_spirv_request *vertex, const struct osvgpu_spirv_request *fragment,
     struct osvgpu_spirv_graphics *, char *, uint32_t);
+/* Compile a single-invocation SPIR-V 1.0 shader with one scalar uint32
+ * storage-buffer store. Uses the existing program ownership contract. */
+OSVGPU_COMPILER_API int osvgpu_compiler_compile_spirv_compute(
+    const struct osvgpu_spirv_request *, struct osvgpu_spirv_compute *,
+    char *, uint32_t);
 OSVGPU_COMPILER_API void osvgpu_compiler_free(struct osvgpu_compiled_program *);
 #ifdef __cplusplus
 }

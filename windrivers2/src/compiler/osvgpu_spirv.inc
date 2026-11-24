@@ -330,7 +330,7 @@ static int compile_spirv_stage(const struct osvgpu_spirv_request *in,
     const uint32_t stage = in->stage == OSVGPU_SPIRV_VERTEX ? OSVGPU_SHADER_VERTEX : OSVGPU_SHADER_PIXEL;
     const char *reason = NULL;
     status = compile_native(in->code, in->dwords, name, stage, 0, false, NULL,
-        out, NULL, NULL, &reason);
+        out, NULL, NULL, &reason, NULL);
     if (status)
         return fail(error, error_bytes, status, reason ? reason : "SPIR-V native compilation failed");
     if (out->local_bytes) {

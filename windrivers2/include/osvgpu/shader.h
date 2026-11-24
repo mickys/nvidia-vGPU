@@ -6,6 +6,7 @@
 #define OSVGPU_SHADER_PIXEL 0u
 #define OSVGPU_SHADER_VERTEX 1u
 #define OSVGPU_SHADER_GEOMETRY 2u
+#define OSVGPU_SHADER_COMPUTE 3u
 /* Validate framing for SM4.x VS/PS/GS and SM5.0 VS/PS token streams.
  * Operand validation and native-code support are compiler concerns. */
 int osvgpu_shader_validate(const uint32_t *code, size_t available_dwords,

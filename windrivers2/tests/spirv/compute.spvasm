@@ -1,0 +1,29 @@
+; SPDX-License-Identifier: MIT
+; CPU reference: (13 + 7) * 3 = 60 at byte offset 12.
+               OpCapability Shader
+               OpMemoryModel Logical GLSL450
+               OpEntryPoint GLCompute %main "writeResult"
+               OpExecutionMode %main LocalSize 1 1 1
+               OpDecorate %block BufferBlock
+               OpMemberDecorate %block 0 Offset 12
+               OpDecorate %storage DescriptorSet 0
+               OpDecorate %storage Binding 0
+       %void = OpTypeVoid
+         %fn = OpTypeFunction %void
+       %uint = OpTypeInt 32 0
+      %block = OpTypeStruct %uint
+  %block_ptr = OpTypePointer Uniform %block
+   %uint_ptr = OpTypePointer Uniform %uint
+    %storage = OpVariable %block_ptr Uniform
+       %zero = OpConstant %uint 0
+      %three = OpConstant %uint 3
+      %seven = OpConstant %uint 7
+   %thirteen = OpConstant %uint 13
+       %main = OpFunction %void None %fn
+      %label = OpLabel
+        %sum = OpIAdd %uint %thirteen %seven
+      %value = OpIMul %uint %sum %three
+    %address = OpAccessChain %uint_ptr %storage %zero
+               OpStore %address %value
+               OpReturn
+               OpFunctionEnd
