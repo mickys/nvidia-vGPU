@@ -185,6 +185,11 @@ for api,name,detail in [
     row=catalog[api]['rows'][name]
     row[1:3]=[detail,'Native pass']
     row[5:]=['G03 window probe','./evidence.html#angle']
+# GL rectangle dispatch is replayed through the production ICD; pixels remain unverified.
+for name in ('glRectd','glRectdv','glRectfv','glRectiv','glRects','glRectsv'):
+    row=catalog['OpenGL']['rows'][name]
+    row[1:3]=['Production ICD dispatch and rectangle state passed under Wine; native rendered pixels remain unverified.','Offline pass']
+    row[5:]=['Integrated Wine state replay','./evidence.html#accepted-patches']
 add('EGL','Window-owned desktop pixels','After four swaps on G03 .344, all four sampled desktop colors matched on every frame. The two WARP controls each retained the previous colors on frame two.','Runtime dependent','Windows qualification','G03 window probe','./evidence.html#angle','Native pass')
 add('WebGL 2','Brave .344 hardware context trial','Sandboxed Brave selected NVIDIA ANGLE D3D11 and failed context creation. The separate WARP run passed twelve framebuffer readback samples.','Runtime dependent','Browser runtime','G03 browser probe','./evidence.html#angle','Blocked')
 for data in catalog.values():data['rows']=list(data['rows'].values())
