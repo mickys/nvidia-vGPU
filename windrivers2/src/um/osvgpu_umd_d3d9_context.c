@@ -499,22 +499,9 @@ static HRESULT APIENTRY set_render_target(HANDLE handle, const D3DDDIARG_SETREND
     return S_OK;
 }
 
-static HRESULT APIENTRY clear_target(HANDLE handle, const D3DDDIARG_CLEAR *args,
-                                     UINT rect_count, const RECT *rects)
+static HRESULT submit_color_clear(osvgpu_d3d9_device *device,
+                                  const osvgpu_d3d9_resource *target, D3DCOLOR color)
 {
-    osvgpu_d3d9_device *device = handle;
-    if (!device || !args || (rect_count && !rects))
-        return E_INVALIDARG;
-
-    const osvgpu_d3d9_resource *target = device->render_target;
-    if (!target)
-        return E_INVALIDARG;
-    if (args->Flags != D3DCLEAR_TARGET || rect_count > 1 ||
-        (rect_count && (rects[0].left || rects[0].top ||
-                        rects[0].right != (LONG)target->width ||
-                        rects[0].bottom != (LONG)target->height)))
-        return D3DERR_NOTAVAILABLE;
-
     osvgpu_wddm_command command = {
         .magic = OSVGPU_WDDM_COMMAND_MAGIC, .version = OSVGPU_WDDM_COMMAND_VERSION,
         .size = sizeof(command), .operation = OSVGPU_WDDM_COMMAND_CLEAR_TARGET,
@@ -527,9 +514,9 @@ static HRESULT APIENTRY clear_target(HANDLE handle, const D3DDDIARG_CLEAR *args,
         return D3DERR_NOTAVAILABLE;
 
     const FLOAT rgba[4] = {
-        ((args->FillColor >> 16) & 0xffu) / 255.0f,
-        ((args->FillColor >> 8) & 0xffu) / 255.0f,
-        (args->FillColor & 0xffu) / 255.0f,
+        ((color >> 16) & 0xffu) / 255.0f,
+        ((color >> 8) & 0xffu) / 255.0f,
+        (color & 0xffu) / 255.0f,
         1.0f,
     };
     memcpy(command.rgba, rgba, sizeof(rgba));
@@ -553,6 +540,40 @@ static HRESULT APIENTRY clear_target(HANDLE handle, const D3DDDIARG_CLEAR *args,
     return status;
 }
 
+static HRESULT APIENTRY clear_target(HANDLE handle, const D3DDDIARG_CLEAR *args,
+                                     UINT rect_count, const RECT *rects)
+{
+    osvgpu_d3d9_device *device = handle;
+    if (!device || !args || (rect_count && !rects)) return E_INVALIDARG;
+    const osvgpu_d3d9_resource *target = device->render_target;
+    if (!target) return E_INVALIDARG;
+    if (args->Flags != D3DCLEAR_TARGET || rect_count > 1 ||
+        (rect_count && (rects[0].left || rects[0].top ||
+                        rects[0].right != (LONG)target->width ||
+                        rects[0].bottom != (LONG)target->height)))
+        return D3DERR_NOTAVAILABLE;
+    return submit_color_clear(device, target, args->FillColor);
+}
+
+static HRESULT APIENTRY color_fill(HANDLE handle, const D3DDDIARG_COLORFILL *args)
+{
+    osvgpu_d3d9_device *device = handle;
+    if (!device || !args || !args->hResource) return E_INVALIDARG;
+    const osvgpu_d3d9_resource *target = find_resource(device, args->hResource);
+    if (!target || !target->allocation) return E_INVALIDARG;
+    if (args->SubResourceIndex || args->Flags.Value ||
+        target->format != D3DDDIFMT_X8R8G8B8) return D3DERR_NOTAVAILABLE;
+    if (args->DstRect.left < 0 || args->DstRect.top < 0 ||
+        args->DstRect.right <= args->DstRect.left ||
+        args->DstRect.bottom <= args->DstRect.top ||
+        args->DstRect.right > (LONG)target->width ||
+        args->DstRect.bottom > (LONG)target->height) return E_INVALIDARG;
+    if (args->DstRect.left || args->DstRect.top ||
+        args->DstRect.right != (LONG)target->width ||
+        args->DstRect.bottom != (LONG)target->height) return D3DERR_NOTAVAILABLE;
+    return submit_color_clear(device, target, args->Color);
+}
+
 static HRESULT APIENTRY flush(HANDLE device)
 {
     /* CPU transfers complete inline and clears are submitted immediately. */
@@ -572,6 +593,7 @@ HRESULT osvgpu_d3d9_create_device_state(D3DDDIARG_CREATEDEVICE *args)
     static const D3DDDI_DEVICEFUNCS funcs = {
         .pfnDestroyDevice = destroy_device,
         .pfnSetRenderTarget = set_render_target, .pfnClear = clear_target,
+        .pfnColorFill = color_fill,
         .pfnCreateResource = create_resource, .pfnDestroyResource = destroy_resource,
         .pfnLock = lock_resource, .pfnUnlock = unlock_resource, .pfnBlt = blt, .pfnFlush = flush,
 #if D3D_UMD_INTERFACE_VERSION >= D3D_UMD_INTERFACE_VERSION_WIN8

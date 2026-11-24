@@ -178,6 +178,20 @@ static int check_render_target(HANDLE device, const D3DDDI_DEVICEFUNCS *funcs, H
     bind.hRenderTarget = NULL;
     CHECK(funcs->pfnSetRenderTarget(device, &bind) == S_OK);
     CHECK(funcs->pfnClear(device, &clear, 0, NULL) == E_INVALIDARG && renders == 3);
+    D3DDDIARG_COLORFILL fill = {
+        .hResource = target.hResource, .DstRect = {0, 0, 65, 9}, .Color = 0x341278e4,
+    };
+    CHECK(funcs->pfnColorFill(device, NULL) == E_INVALIDARG);
+    fill.DstRect.right = 64;
+    CHECK(funcs->pfnColorFill(device, &fill) == D3DERR_NOTAVAILABLE && renders == 3);
+    fill.DstRect.right = 66;
+    CHECK(funcs->pfnColorFill(device, &fill) == E_INVALIDARG && renders == 3);
+    fill.DstRect.right = 65;
+    fill.SubResourceIndex = 1;
+    CHECK(funcs->pfnColorFill(device, &fill) == D3DERR_NOTAVAILABLE && renders == 3);
+    fill.SubResourceIndex = 0;
+    CHECK(funcs->pfnColorFill(device, &fill) == S_OK && renders == 4);
+    CHECK(funcs->pfnClear(device, &clear, 0, NULL) == E_INVALIDARG && renders == 4);
     bind.hRenderTarget = target.hResource;
     CHECK(funcs->pfnSetRenderTarget(device, &bind) == S_OK);
     D3DDDIARG_LOCK lock = {.hResource = target.hResource};
@@ -191,12 +205,12 @@ static int check_render_target(HANDLE device, const D3DDDI_DEVICEFUNCS *funcs, H
     CHECK(funcs->pfnDestroyResource(device, target.hResource) == E_ACCESSDENIED);
     CHECK(deallocations == 3 && backing_committed());
     deallocate_status = S_OK;
-    CHECK(funcs->pfnClear(device, &clear, 0, NULL) == S_OK && renders == 4);
-    short_replacement = TRUE;
     CHECK(funcs->pfnClear(device, &clear, 0, NULL) == S_OK && renders == 5);
-    CHECK(funcs->pfnClear(device, &clear, 0, NULL) == D3DERR_NOTAVAILABLE && renders == 5);
+    short_replacement = TRUE;
+    CHECK(funcs->pfnClear(device, &clear, 0, NULL) == S_OK && renders == 6);
+    CHECK(funcs->pfnClear(device, &clear, 0, NULL) == D3DERR_NOTAVAILABLE && renders == 6);
     CHECK(funcs->pfnDestroyResource(device, target.hResource) == S_OK);
-    CHECK(funcs->pfnClear(device, &clear, 0, NULL) == E_INVALIDARG && renders == 5);
+    CHECK(funcs->pfnClear(device, &clear, 0, NULL) == E_INVALIDARG && renders == 6);
     CHECK(funcs->pfnSetRenderTarget(device, &bind) == E_INVALIDARG);
     CHECK(funcs->pfnDestroyResource(device, target.hResource) == E_INVALIDARG);
     CHECK(deallocations == 4 && !backing_committed());
@@ -540,7 +554,7 @@ int main(void)
         .Format = D3DDDIFMT_X8R8G8B8, .pSurfList = &surface, .SurfCount = 1,
     };
     CHECK(funcs.pfnCreateResource(args.hDevice, &live) == S_OK);
-    CHECK(funcs.pfnSetRenderTarget && funcs.pfnClear);
+    CHECK(funcs.pfnSetRenderTarget && funcs.pfnClear && funcs.pfnColorFill);
     /* The device retains the callback given at creation. */
     callbacks.pfnRenderCb = NULL;
     CHECK(check_render_target(args.hDevice, &funcs, live.hResource) == 0);
