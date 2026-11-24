@@ -304,6 +304,142 @@ int probe_d3d11(IDXGIAdapter *adapter, bool require_fl11)
 }
 
 
+template<typename T>
+struct staging_probe_com {
+    T *ptr = nullptr;
+    ~staging_probe_com() { if (ptr) ptr->Release(); }
+};
+
+bool staging_boundary(ID3D11Device *device, const char *stage, HRESULT status)
+{
+    const HRESULT removed = device->GetDeviceRemovedReason();
+    printf("Stage=%s HRESULT=0x%08lx RemovedReason=0x%08lx\n", stage,
+           static_cast<unsigned long>(status), static_cast<unsigned long>(removed));
+    return status == S_OK && removed == S_OK;
+}
+
+bool staging_fence(ID3D11Device *device, ID3D11DeviceContext *context,
+                   ID3D11Query *query, const char *submitted, const char *completed)
+{
+    context->End(query);
+    context->Flush();
+    if (!staging_boundary(device, submitted, S_OK))
+        return false;
+    const ULONGLONG start = GetTickCount64();
+    BOOL done = FALSE;
+    HRESULT status;
+    while ((status = context->GetData(query, &done, sizeof(done),
+                                      D3D11_ASYNC_GETDATA_DONOTFLUSH)) == S_FALSE) {
+        if (FAILED(device->GetDeviceRemovedReason()))
+            break;
+        if (GetTickCount64() - start >= 10000) {
+            status = HRESULT_FROM_WIN32(WAIT_TIMEOUT);
+            break;
+        }
+        Sleep(1);
+    }
+    if (status == S_OK && !done)
+        status = E_FAIL;
+    return staging_boundary(device, completed, status);
+}
+
+int probe_d3d11_staging(IDXGIAdapter *adapter, UINT width, UINT height, bool map_only)
+{
+    printf("Width=%u Height=%u Mode=%s Format=RGBA8\n", width, height,
+           map_only ? "map-only" : "clear-copy");
+    staging_probe_com<ID3D11Device> device;
+    staging_probe_com<ID3D11DeviceContext> context;
+    const D3D_FEATURE_LEVEL required = D3D_FEATURE_LEVEL_10_1;
+    D3D_FEATURE_LEVEL actual = {};
+    HRESULT status = D3D11CreateDevice(adapter, D3D_DRIVER_TYPE_UNKNOWN, nullptr, 0,
+        &required, 1, D3D11_SDK_VERSION, &device.ptr, &actual, &context.ptr);
+    printf("Stage=CreateDevice HRESULT=0x%08lx FeatureLevel=0x%04x\n",
+           static_cast<unsigned long>(status), static_cast<unsigned>(actual));
+    if (FAILED(status))
+        return 1;
+
+    D3D11_TEXTURE2D_DESC desc = {};
+    desc.Width = width;
+    desc.Height = height;
+    desc.MipLevels = desc.ArraySize = 1;
+    desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    desc.SampleDesc.Count = 1;
+    staging_probe_com<ID3D11Texture2D> target, staging;
+    staging_probe_com<ID3D11RenderTargetView> view;
+    staging_probe_com<ID3D11Query> query;
+    if (!map_only) {
+        desc.BindFlags = D3D11_BIND_RENDER_TARGET;
+        status = device.ptr->CreateTexture2D(&desc, nullptr, &target.ptr);
+        if (!staging_boundary(device.ptr, "CreateTarget", status))
+            return 1;
+        status = device.ptr->CreateRenderTargetView(target.ptr, nullptr, &view.ptr);
+        if (!staging_boundary(device.ptr, "CreateView", status))
+            return 1;
+    }
+
+    desc.Usage = D3D11_USAGE_STAGING;
+    desc.BindFlags = 0;
+    desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+    status = device.ptr->CreateTexture2D(&desc, nullptr, &staging.ptr);
+    if (!staging_boundary(device.ptr, "CreateStaging", status))
+        return 1;
+
+    if (!map_only) {
+        const D3D11_QUERY_DESC event = {D3D11_QUERY_EVENT, 0};
+        status = device.ptr->CreateQuery(&event, &query.ptr);
+        if (!staging_boundary(device.ptr, "CreateEventQuery", status))
+            return 1;
+        const FLOAT green[4] = {0, 1, 0, 1};
+        context.ptr->ClearRenderTargetView(view.ptr, green);
+        if (!staging_boundary(device.ptr, "ClearReturned", S_OK) ||
+            !staging_fence(device.ptr, context.ptr, query.ptr, "ClearFlushed", "ClearFence"))
+            return 1;
+        context.ptr->CopyResource(staging.ptr, target.ptr);
+        if (!staging_boundary(device.ptr, "CopyReturned", S_OK) ||
+            !staging_fence(device.ptr, context.ptr, query.ptr, "CopyFlushed", "CopyFence"))
+            return 1;
+    }
+
+    D3D11_MAPPED_SUBRESOURCE map = {};
+    status = context.ptr->Map(staging.ptr, 0, D3D11_MAP_READ, 0, &map);
+    const bool mapped = staging_boundary(device.ptr, "Map", status);
+    if (FAILED(status))
+        return 1;
+    printf("RowPitch=%u DepthPitch=%u\n", map.RowPitch, map.DepthPitch);
+    const bool valid = mapped && map.pData && map.RowPitch >= width * sizeof(UINT);
+    UINT bad = 0;
+    if (valid && !map_only) {
+        for (UINT y = 0; y < height; ++y) {
+            const BYTE *row = static_cast<const BYTE *>(map.pData) +
+                static_cast<size_t>(y) * map.RowPitch;
+            for (UINT x = 0; x < width; ++x) {
+                UINT pixel;
+                memcpy(&pixel, row + x * sizeof(pixel), sizeof(pixel));
+                bad += pixel != 0xff00ff00u;
+            }
+        }
+    }
+    context.ptr->Unmap(staging.ptr, 0);
+    const bool unmapped = staging_boundary(device.ptr, "UnmapReturned", S_OK);
+    printf("BadPixels=%u\n", bad);
+    return verdict("d3d11-staging", valid && unmapped && !bad,
+                   map_only ? "staging allocation and map" : "clear, copy and full readback");
+}
+
+bool staging_extent(const wchar_t *text, UINT &value)
+{
+    value = 0;
+    for (const wchar_t *digit = text; *digit; ++digit) {
+        if (*digit < L'0' || *digit > L'9')
+            return false;
+        value = value * 10u + static_cast<UINT>(*digit - L'0');
+        if (value > 8192)
+            return false;
+    }
+    return value != 0;
+}
+
+
 #if !defined(_M_X64) && !defined(__x86_64__)
 #error The API probe uses the native AMD64 UMD registration.
 #endif
@@ -659,7 +795,12 @@ int wmain(int argc, wchar_t **argv)
 {
     setvbuf(stdout, nullptr, _IONBF, 0);
     setvbuf(stderr, nullptr, _IONBF, 0);
-    if (argc != 2) {
+    const bool staging_mode = argc >= 2 && wcscmp(argv[1], L"d3d11-staging") == 0;
+    UINT width = 0, height = 0;
+    if (staging_mode ? ((argc != 4 && argc != 5) ||
+        !staging_extent(argv[2], width) || !staging_extent(argv[3], height) ||
+        (argc == 5 && wcscmp(argv[4], L"map-only") != 0)) : argc != 2) {
+        fprintf(stderr, "Usage: osvgpu-api-probe d3d11-staging WIDTH HEIGHT [map-only]\n");
         fprintf(stderr, "Usage: osvgpu-api-probe d3d9|d3d10|d3d11|d3d11-fl11|d3d12|opengl|primary\n");
         return 2;
     }
@@ -670,6 +811,7 @@ int wmain(int argc, wchar_t **argv)
         printf("API=%ls Result=FAIL OSVGPU adapter not found\n", argv[1]);
         return 1;
     }
+    if (staging_mode) return probe_d3d11_staging(adapter, width, height, argc == 5);
     if (wcscmp(argv[1], L"d3d9") == 0) return probe_d3d9(desktop, output);
     if (wcscmp(argv[1], L"d3d10") == 0) return probe_d3d10(adapter);
     if (wcscmp(argv[1], L"d3d11") == 0) return probe_d3d11(adapter, false);
