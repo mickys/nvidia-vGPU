@@ -2573,6 +2573,189 @@ static void test_d3d11_shared_slots(const D3D10_1DDI_DEVICEFUNCS *source,
 }
 #endif
 
+static unsigned resource11_allocs, resource11_frees, resource11_errors;
+static HRESULT resource11_allocate_result, resource11_error;
+
+static HRESULT APIENTRY allocate_resource11(HANDLE handle, D3DDDICB_ALLOCATE *allocate)
+{
+    assert(handle == (HANDLE)2 && allocate->hResource == (HANDLE)21);
+    assert(allocate->NumAllocations == 1);
+    D3DDDI_ALLOCATIONINFO2 *info = allocate->pAllocationInfo2;
+    const osvgpu_umd_resource_desc *desc = info->pPrivateDriverData;
+    assert(!info->Flags.Primary && info->PrivateDriverDataSize == sizeof(*desc));
+    assert(info->pSystemMem && desc->user_address == (ULONG_PTR)info->pSystemMem);
+    ++resource11_allocs;
+    if (FAILED(resource11_allocate_result))
+        return resource11_allocate_result;
+    info->hAllocation = 602;
+    allocate->hKMResource = 601;
+    return S_OK;
+}
+
+static HRESULT APIENTRY free_resource11(HANDLE handle, const D3DDDICB_DEALLOCATE *deallocate)
+{
+    assert(handle == (HANDLE)2 && deallocate->hResource == (HANDLE)21);
+    ++resource11_frees;
+    return S_OK;
+}
+
+static void APIENTRY error_resource11(D3D10DDI_HRTCORELAYER core, HRESULT status)
+{
+    (void)core;
+    ++resource11_errors;
+    resource11_error = status;
+}
+
+static void test_d3d11_resource_slots(D3D10DDI_HDEVICE handle,
+    PFND3D10DDI_CALCPRIVATERESOURCESIZE size10, PFND3D10DDI_CREATERESOURCE create10,
+    PFND3D10DDI_DESTROYRESOURCE destroy)
+{
+    D3D11DDI_DEVICEFUNCS table = {0};
+    osvgpu_set_resource_callbacks_11(&table);
+    table.pfnDestroyResource = destroy;
+    osvgpu_umd_device *device = osvgpu_device_from_handle(handle);
+    const D3DDDI_DEVICECALLBACKS *saved_callbacks = device->callbacks;
+    const D3D10DDI_CORELAYER_DEVICECALLBACKS *saved_core = device->core_callbacks;
+    D3DDDI_DEVICECALLBACKS callbacks = *saved_callbacks;
+    callbacks.pfnAllocateCb = allocate_resource11;
+    callbacks.pfnDeallocateCb = free_resource11;
+    const D3D10DDI_CORELAYER_DEVICECALLBACKS core = {.pfnSetErrorCb = error_resource11};
+    device->callbacks = &callbacks;
+    device->core_callbacks = &core;
+    resource11_allocs = resource11_frees = resource11_errors = 0;
+    resource11_allocate_result = S_OK;
+
+    D3D10DDI_MIPINFO mip = {7, 3, 1, 7, 3, 1};
+    BYTE pixels[3][32];
+    for (UINT row = 0; row < ARRAYSIZE(pixels); ++row)
+        memset(pixels[row], 0x31 + row, sizeof(pixels[row]));
+    const D3D10_DDIARG_SUBRESOURCE_UP initial = {pixels, sizeof(pixels[0]), sizeof(pixels)};
+    DXGI_DDI_PRIMARY_DESC primary = {.Flags = DXGI_DDI_PRIMARY_OPTIONAL, .DriverFlags = 0x80};
+    D3D11DDIARG_CREATERESOURCE desc = {
+        .pMipInfoList = &mip, .pInitialDataUP = &initial,
+        .ResourceDimension = D3D10DDIRESOURCE_TEXTURE2D,
+        .BindFlags = D3D10_DDI_BIND_RENDER_TARGET | D3D10_DDI_BIND_PRESENT,
+        .Format = DXGI_FORMAT_R8G8B8A8_UNORM, .SampleDesc = {1, 0},
+        .MipLevels = 1, .ArraySize = 1, .pPrimaryDesc = &primary,
+    };
+    DXGI_DDI_PRIMARY_DESC primary10 = primary;
+    const D3D10DDIARG_CREATERESOURCE legacy = {
+        .pMipInfoList = &mip, .pInitialDataUP = &initial,
+        .ResourceDimension = D3D10DDIRESOURCE_TEXTURE2D,
+        .BindFlags = D3D10_DDI_BIND_RENDER_TARGET | D3D10_DDI_BIND_PRESENT,
+        .Format = DXGI_FORMAT_R8G8B8A8_UNORM, .SampleDesc = {1, 0},
+        .MipLevels = 1, .ArraySize = 1, .pPrimaryDesc = &primary10,
+    };
+    const D3D10DDI_HRTRESOURCE runtime = {(HANDLE)21};
+    struct {
+        UINT64 before;
+        osvgpu_umd_resource resource;
+        UINT64 after;
+    } guarded = {.before = 0x1122334455667788ull, .after = 0x8877665544332211ull};
+    const D3D10DDI_HRESOURCE out = {&guarded.resource};
+    osvgpu_umd_resource control;
+    const D3D10DDI_HRESOURCE out10 = {&control};
+    SYSTEM_INFO system;
+    GetSystemInfo(&system);
+    const SIZE_T prefix_bytes = offsetof(D3D11DDIARG_CREATERESOURCE, ByteStride) + sizeof(UINT);
+    const SIZE_T descriptor_bytes = (prefix_bytes + sizeof(void *) - 1) & ~(sizeof(void *) - 1);
+    assert(descriptor_bytes <= system.dwPageSize);
+    BYTE *pages = VirtualAlloc(NULL, (SIZE_T)system.dwPageSize * 2,
+        MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    assert(pages);
+    DWORD previous_protection;
+    assert(VirtualProtect(pages + system.dwPageSize, system.dwPageSize,
+        PAGE_NOACCESS, &previous_protection));
+    BYTE *descriptor = pages + system.dwPageSize - descriptor_bytes;
+    memset(descriptor, 0xa5, descriptor_bytes);
+    memcpy(descriptor, &desc, prefix_bytes);
+    const D3D11DDIARG_CREATERESOURCE *version11 = (const void *)descriptor;
+    assert(table.pfnCalcPrivateResourceSize(handle, version11) == sizeof(guarded.resource));
+    assert(size10(handle, &legacy) == sizeof(control));
+    assert(primary.DriverFlags == 0x80 && !resource11_allocs && !resource11_errors);
+    table.pfnCreateResource(handle, version11, out, runtime);
+    assert(VirtualFree(pages, 0, MEM_RELEASE));
+    create10(handle, &legacy, out10, runtime);
+    assert(resource11_allocs == 2 && !resource11_errors);
+    assert(primary.DriverFlags == (0x80 | DXGI_DDI_PRIMARY_DRIVER_FLAG_NO_SCANOUT) &&
+        primary.DriverFlags == primary10.DriverFlags);
+    const osvgpu_umd_resource *created = &guarded.resource;
+    assert(created->allocated && created->allocation == 602 && created->kernel_resource == 601);
+    assert(created->device == device && created->runtime_resource.handle == runtime.handle);
+    assert(created->desc.width == 7 && created->desc.height == 3 &&
+        created->desc.pitch == control.desc.pitch &&
+        created->desc.allocation_bytes == control.desc.allocation_bytes);
+    assert(!memcmp(created->pixels, control.pixels, control.desc.allocation_bytes));
+    for (UINT row = 0; row < ARRAYSIZE(pixels); ++row)
+        assert(!memcmp((BYTE *)created->pixels + row * created->desc.pitch, pixels[row], 7 * 4));
+    table.pfnDestroyResource(handle, out);
+    destroy(handle, out10);
+    assert(resource11_frees == 2);
+
+    const D3D10DDI_MIPINFO buffer_mip = {16, 1, 1, 16, 1, 1};
+    const D3D11DDIARG_CREATERESOURCE buffer = {
+        .pMipInfoList = &buffer_mip, .pInitialDataUP = &initial,
+        .ResourceDimension = D3D10DDIRESOURCE_BUFFER,
+        .BindFlags = D3D10_DDI_BIND_VERTEX_BUFFER, .MipLevels = 1, .ArraySize = 1,
+    };
+    assert(table.pfnCalcPrivateResourceSize(handle, &buffer) == sizeof(guarded.resource));
+    table.pfnCreateResource(handle, &buffer, out, runtime);
+    assert(created->allocated && created->desc.flags == OSVGPU_UMD_RESOURCE_BUFFER &&
+        !memcmp(created->pixels, pixels, buffer_mip.TexelWidth));
+    table.pfnDestroyResource(handle, out);
+    assert(resource11_allocs == 3 && resource11_frees == 3 && !resource11_errors);
+
+    const D3D10DDI_MIPINFO padded = {7, 3, 1, 16, 3, 1};
+    const D3D10DDI_MIPINFO large = {8192, 8192, 1, 8192, 8192, 1};
+    D3D11DDIARG_CREATERESOURCE bad[11];
+    for (UINT i = 0; i < ARRAYSIZE(bad); ++i)
+        bad[i] = desc;
+    bad[0].ByteStride = 4;
+    bad[1].BindFlags |= D3D11_DDI_BIND_UNORDERED_ACCESS;
+    bad[2].MiscFlags = D3D11_DDI_RESOURCE_MISC_BUFFER_ALLOW_RAW_VIEWS;
+    bad[3].MiscFlags = D3D11_DDI_RESOURCE_MISC_BUFFER_STRUCTURED;
+    bad[4].MiscFlags = D3D11_DDI_RESOURCE_MISC_DRAWINDIRECT_ARGS;
+    bad[5].MiscFlags = D3D11_DDI_RESOURCE_MISC_RESOURCE_CLAMP;
+    bad[6].Format = DXGI_FORMAT_BC7_UNORM;
+    bad[7].ResourceDimension = D3D10DDIRESOURCE_TEXTURE3D;
+    bad[8].pMipInfoList = &padded;
+    bad[9].SampleDesc.Quality = 1;
+    bad[10].pMipInfoList = &large;
+    bad[10].pInitialDataUP = NULL;
+    D3D10DDIARG_CREATERESOURCE large10 = legacy;
+    large10.pMipInfoList = &large;
+    large10.pInitialDataUP = NULL;
+    assert(size10(handle, &large10) == sizeof(control));
+
+    BYTE sentinel[sizeof(guarded.resource)];
+    memset(sentinel, 0xa5, sizeof(sentinel));
+    primary.DriverFlags = 0x80;
+    for (UINT i = 0; i <= ARRAYSIZE(bad); ++i) {
+        const D3D11DDIARG_CREATERESOURCE *invalid = i < ARRAYSIZE(bad) ? &bad[i] : NULL;
+        memcpy(&guarded.resource, sentinel, sizeof(sentinel));
+        assert(table.pfnCalcPrivateResourceSize(handle, invalid) == (SIZE_T)-1);
+        assert(resource11_errors == i && device->last_error == (i ? resource11_error : S_OK));
+        table.pfnCreateResource(handle, invalid, out, runtime);
+        assert(resource11_errors == i + 1 &&
+            resource11_error == (i == 10 ? E_OUTOFMEMORY : E_INVALIDARG));
+        assert(!memcmp(&guarded.resource, sentinel, sizeof(sentinel)));
+        assert(primary.DriverFlags == 0x80 && resource11_allocs == 3 && resource11_frees == 3);
+    }
+
+    resource11_allocate_result = E_FAIL;
+    table.pfnCreateResource(handle, &desc, out, runtime);
+    assert(resource11_allocs == 4 && resource11_errors == ARRAYSIZE(bad) + 2 &&
+        resource11_error == E_FAIL && device->last_error == E_FAIL);
+    assert(primary.DriverFlags == 0x80 && !created->magic && !created->allocated && !created->pixels);
+    table.pfnDestroyResource(handle, out);
+    assert(resource11_frees == 3);
+    assert(guarded.before == 0x1122334455667788ull && guarded.after == 0x8877665544332211ull);
+
+    device->callbacks = saved_callbacks;
+    device->core_callbacks = saved_core;
+    device->last_error = S_OK;
+}
+
 static void test_dxgi_flip_table(PFND3D10DDI_OPENADAPTER open_adapter)
 {
     const D3DDDI_ADAPTERCALLBACKS adapter_callbacks = {.pfnQueryAdapterInfoCb = query_msaa};
@@ -2670,6 +2853,11 @@ static void test_dxgi_flip_table(PFND3D10DDI_OPENADAPTER open_adapter)
                 .pDXGIContext = &table_presents, .Flags.Flip = 1,
             };
             assert(dxgi.pfnPresent(&present) == S_OK && table_presents == i * 2 + j + 1);
+            if (j == 0)
+                test_d3d11_resource_slots(create.hDrvDevice,
+                    use_10_1 ? funcs_10_1.pfnCalcPrivateResourceSize : funcs.pfnCalcPrivateResourceSize,
+                    use_10_1 ? funcs_10_1.pfnCreateResource : funcs.pfnCreateResource,
+                    use_10_1 ? funcs_10_1.pfnDestroyResource : funcs.pfnDestroyResource);
 #if OSVGPU_EXPERIMENTAL_D3D10_1
             if (use_10_1)
                 test_d3d11_shared_slots(&funcs_10_1, create.hDrvDevice);
@@ -2681,6 +2869,7 @@ static void test_dxgi_flip_table(PFND3D10DDI_OPENADAPTER open_adapter)
         }
     }
     assert(adapter_funcs.pfnCloseAdapter(open.hAdapter) == S_OK);
+    puts("WDK 11.0 resource slots match live 10.x initialization and reject unsupported descriptors");
 }
 
 int main(int argc, char **argv)

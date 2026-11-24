@@ -2489,15 +2489,13 @@ static int osvgpu_upload_tiled_bc(const struct osvgpu_mip_layout *layout, UINT b
     return 0;
 }
 
-static void APIENTRY osvgpu_create_resource(
-    D3D10DDI_HDEVICE device_handle,
-    CONST D3D10DDIARG_CREATERESOURCE *args,
-    D3D10DDI_HRESOURCE resource_handle,
-    D3D10DDI_HRTRESOURCE runtime_resource)
+/* Size queries run the same layout preparation without allocating backing. */
+static HRESULT osvgpu_prepare_or_create_resource(osvgpu_umd_device *device,
+    const D3D10DDIARG_CREATERESOURCE *args, osvgpu_umd_resource *output,
+    D3D10DDI_HRTRESOURCE runtime_resource, BOOL strict_layout)
 {
-    osvgpu_umd_device *device = osvgpu_device_from_handle(device_handle);
-    osvgpu_umd_resource *resource =
-        (osvgpu_umd_resource *)resource_handle.pDrvPrivate;
+    osvgpu_umd_resource prepared;
+    osvgpu_umd_resource *resource = strict_layout ? &prepared : output;
     D3DDDICB_ALLOCATE allocate;
     D3DDDI_ALLOCATIONINFO2 allocation_info;
     osvgpu_umd_standard_desc primary_desc;
@@ -2506,20 +2504,6 @@ static void APIENTRY osvgpu_create_resource(
     SIZE_T pitch;
     SIZE_T allocation_bytes;
     HRESULT status;
-
-#if OSVGPU_DDI_TRACE
-    osvgpu_trace_ddi("CreateResource called\r\n",
-                     sizeof("CreateResource called\r\n") - 1);
-#endif
-
-    if (device == NULL || args == NULL || resource == NULL ||
-        osvgpu_calc_private_resource_size(device_handle, args) == (SIZE_T)-1) {
-#if OSVGPU_DDI_TRACE
-        osvgpu_trace_ddi("CreateResource rejected input\r\n",
-                         sizeof("CreateResource rejected input\r\n") - 1);
-#endif
-        return;
-    }
 
     memset(resource, 0, sizeof(*resource));
     resource->magic = OSVGPU_UMD_RESOURCE_HANDLE_MAGIC;
@@ -2684,6 +2668,12 @@ static void APIENTRY osvgpu_create_resource(
     resource->pitch_origin = OSVGPU_PITCH_CREATE;
     resource->desc.pitch = (UINT)pitch;
     resource->desc.allocation_bytes = (UINT)allocation_bytes;
+    if (!output)
+        return S_OK;
+    if (strict_layout) {
+        *output = *resource;
+        resource = output;
+    }
     mandatory_primary = args->pPrimaryDesc != NULL &&
         !(args->pPrimaryDesc->Flags & DXGI_DDI_PRIMARY_OPTIONAL);
     memset(&allocate, 0, sizeof(allocate));
@@ -2799,17 +2789,168 @@ allocate_backing:
     resource->kernel_resource = allocate.hKMResource;
     resource->allocation = allocation_info.hAllocation;
     resource->allocated = TRUE;
-    return;
+    return S_OK;
 failed:
     if (resource->pixels != NULL)
         VirtualFree(resource->pixels, 0, MEM_RELEASE);
     resource->pixels = NULL;
+    if (strict_layout && resource == output)
+        memset(resource, 0, sizeof(*resource));
+    return status;
+}
+
+static void osvgpu_report_resource_error(osvgpu_umd_device *device, HRESULT status)
+{
     device->last_error = status;
 #if OSVGPU_DDI_TRACE
     osvgpu_trace_status("CreateResource failed", status);
 #endif
-    if (device->core_callbacks != NULL && device->core_callbacks->pfnSetErrorCb != NULL)
+    if (device->core_callbacks && device->core_callbacks->pfnSetErrorCb)
         device->core_callbacks->pfnSetErrorCb(device->runtime_core, status);
+}
+
+static void APIENTRY osvgpu_create_resource(D3D10DDI_HDEVICE device_handle,
+    const D3D10DDIARG_CREATERESOURCE *args, D3D10DDI_HRESOURCE resource_handle,
+    D3D10DDI_HRTRESOURCE runtime_resource)
+{
+    osvgpu_umd_device *device = osvgpu_device_from_handle(device_handle);
+#if OSVGPU_DDI_TRACE
+    osvgpu_trace_ddi("CreateResource called\r\n",
+                     sizeof("CreateResource called\r\n") - 1);
+#endif
+    if (!resource_handle.pDrvPrivate ||
+        osvgpu_calc_private_resource_size(device_handle, args) == (SIZE_T)-1) {
+#if OSVGPU_DDI_TRACE
+        osvgpu_trace_ddi("CreateResource rejected input\r\n",
+                         sizeof("CreateResource rejected input\r\n") - 1);
+#endif
+        return;
+    }
+    HRESULT status = osvgpu_prepare_or_create_resource(device, args,
+        resource_handle.pDrvPrivate, runtime_resource, FALSE);
+    if (FAILED(status))
+        osvgpu_report_resource_error(device, status);
+}
+
+static BOOL osvgpu_translate_resource_11(const D3D11DDIARG_CREATERESOURCE *args,
+    D3D10DDIARG_CREATERESOURCE *legacy)
+{
+    const UINT misc = D3D10_DDI_RESOURCE_AUTO_GEN_MIP_MAP |
+        D3D10_DDI_RESOURCE_MISC_SHARED | D3D10_DDI_RESOURCE_MISC_DISCARD_ON_PRESENT;
+    if (!args || args->ByteStride ||
+        (args->BindFlags & ~(D3D10_DDI_BIND_MASK & ~D3D10_DDI_BIND_STREAM_OUTPUT)) ||
+        (args->MapFlags & ~D3D10_DDI_CPU_ACCESS_MASK) || (args->MiscFlags & ~misc) ||
+        !args->pMipInfoList || !args->MipLevels || args->MipLevels > OSVGPU_MAX_MIP_LEVELS ||
+        !args->ArraySize)
+        return FALSE;
+
+    const BOOL buffer = args->ResourceDimension == D3D10DDIRESOURCE_BUFFER;
+    switch (args->ResourceDimension) {
+    case D3D10DDIRESOURCE_BUFFER:
+        if (args->MipLevels != 1 || args->ArraySize != 1 || args->pPrimaryDesc ||
+            (args->pInitialDataUP && !args->pInitialDataUP[0].pSysMem))
+            return FALSE;
+        break;
+    case D3D10DDIRESOURCE_TEXTURE1D:
+    case D3D10DDIRESOURCE_TEXTURE2D:
+    case D3D10DDIRESOURCE_TEXTURECUBE:
+        if (!args->SampleDesc.Count)
+            return FALSE;
+        break;
+    default:
+        return FALSE;
+    }
+
+    if ((args->Usage == D3D10_DDI_USAGE_DEFAULT && args->MapFlags) ||
+        ((args->MiscFlags & D3D10_DDI_RESOURCE_AUTO_GEN_MIP_MAP) &&
+         (args->Usage != D3D10_DDI_USAGE_DEFAULT ||
+          args->BindFlags != (D3D10_DDI_BIND_SHADER_RESOURCE | D3D10_DDI_BIND_RENDER_TARGET) ||
+          args->MiscFlags != D3D10_DDI_RESOURCE_AUTO_GEN_MIP_MAP)) ||
+        ((args->MiscFlags & D3D10_DDI_RESOURCE_MISC_SHARED) &&
+         (args->Usage != D3D10_DDI_USAGE_DEFAULT || args->pPrimaryDesc ||
+          args->SampleDesc.Count != 1 || args->MipLevels != 1 || args->ArraySize != 1)) ||
+        ((args->MiscFlags & D3D10_DDI_RESOURCE_MISC_DISCARD_ON_PRESENT) &&
+         !(args->BindFlags & D3D10_DDI_BIND_PRESENT)) ||
+        (args->pPrimaryDesc &&
+         (args->pPrimaryDesc->Flags & ~(DXGI_DDI_PRIMARY_OPTIONAL | DXGI_DDI_PRIMARY_NONPREROTATED))))
+        return FALSE;
+
+    const BOOL bc = osvgpu_bc_block_bytes(args->Format) != 0;
+    UINT width = args->pMipInfoList[0].TexelWidth;
+    UINT height = args->pMipInfoList[0].TexelHeight;
+    if (!width || !height || (!buffer &&
+        (width > OSVGPU_UMD_MAX_TEXTURE_DIMENSION || height > OSVGPU_UMD_MAX_TEXTURE_DIMENSION)) ||
+        ((buffer || args->ResourceDimension == D3D10DDIRESOURCE_TEXTURE1D) && height != 1))
+        return FALSE;
+
+    for (UINT i = 0; i < args->MipLevels; ++i) {
+        const D3D10DDI_MIPINFO *mip = &args->pMipInfoList[i];
+        if (mip->TexelWidth != width || mip->TexelHeight != height || mip->TexelDepth != 1 ||
+            mip->PhysicalDepth != 1 ||
+            (mip->PhysicalWidth != width && (!bc || mip->PhysicalWidth != ((width + 3u) & ~3u))) ||
+            (mip->PhysicalHeight != height && (!bc || mip->PhysicalHeight != ((height + 3u) & ~3u))) ||
+            (i + 1 < args->MipLevels && width == 1 && height == 1))
+            return FALSE;
+        if (width > 1)
+            width >>= 1;
+        if (height > 1)
+            height >>= 1;
+    }
+
+    *legacy = (D3D10DDIARG_CREATERESOURCE){
+        .pMipInfoList = args->pMipInfoList,
+        .pInitialDataUP = args->pInitialDataUP,
+        .ResourceDimension = args->ResourceDimension,
+        .Usage = args->Usage,
+        .BindFlags = args->BindFlags,
+        .MapFlags = args->MapFlags,
+        .MiscFlags = args->MiscFlags,
+        .Format = args->Format,
+        .SampleDesc = args->SampleDesc,
+        .MipLevels = args->MipLevels,
+        .ArraySize = args->ArraySize,
+        .pPrimaryDesc = args->pPrimaryDesc,
+    };
+    return TRUE;
+}
+
+static HRESULT osvgpu_resource_11(D3D10DDI_HDEVICE handle,
+    const D3D11DDIARG_CREATERESOURCE *args, osvgpu_umd_resource *output,
+    D3D10DDI_HRTRESOURCE runtime)
+{
+    D3D10DDIARG_CREATERESOURCE legacy;
+    if (!osvgpu_translate_resource_11(args, &legacy) ||
+        osvgpu_calc_private_resource_size(handle, &legacy) == (SIZE_T)-1)
+        return E_INVALIDARG;
+    return osvgpu_prepare_or_create_resource(osvgpu_device_from_handle(handle),
+        &legacy, output, runtime, TRUE);
+}
+
+static SIZE_T APIENTRY osvgpu_calc_private_resource_size_11(D3D10DDI_HDEVICE handle,
+    const D3D11DDIARG_CREATERESOURCE *args)
+{
+    return SUCCEEDED(osvgpu_resource_11(handle, args, NULL, (D3D10DDI_HRTRESOURCE){0})) ?
+        sizeof(osvgpu_umd_resource) : (SIZE_T)-1;
+}
+
+static void APIENTRY osvgpu_create_resource_11(D3D10DDI_HDEVICE handle,
+    const D3D11DDIARG_CREATERESOURCE *args, D3D10DDI_HRESOURCE resource,
+    D3D10DDI_HRTRESOURCE runtime)
+{
+    osvgpu_umd_device *device = osvgpu_device_from_handle(handle);
+    if (!device)
+        return;
+    HRESULT status = resource.pDrvPrivate ?
+        osvgpu_resource_11(handle, args, resource.pDrvPrivate, runtime) : E_INVALIDARG;
+    if (FAILED(status))
+        osvgpu_report_resource_error(device, status);
+}
+
+/* Used by the ABI fixture until the rest of the 11.0 table is ready. */
+static inline void osvgpu_set_resource_callbacks_11(D3D11DDI_DEVICEFUNCS *funcs)
+{
+    funcs->pfnCalcPrivateResourceSize = osvgpu_calc_private_resource_size_11;
+    funcs->pfnCreateResource = osvgpu_create_resource_11;
 }
 
 static SIZE_T APIENTRY osvgpu_calc_private_opened_resource_size(

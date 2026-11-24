@@ -29,11 +29,21 @@ The projection verifies ABI reuse. Each reused callback still needs
 qualification for any new resource types, stages and feature limits it
 will receive at 11.0.
 
+The typed 11.0 resource size and create callbacks project equivalent
+descriptors into the existing 10.x validator and backing path. Both check
+the backing layout and allocation limit before allocation. The 11.0 pair
+rejects structured and raw buffers, indirect-argument and UAV resources,
+explicit layouts, decoder buffers, and unsupported dimensions and
+formats. Rejected descriptors leave private storage and primary driver
+flags untouched. Backing failures report the runtime error and clear the
+11.0 private object. The fixture binds the pair into the WDK 11.0 table
+and compares initialization with the live 10.0 and 10.1 callbacks.
+
 ## Unresolved slots
 
 | Group | Work for the 11.0 table |
 | --- | --- |
-| Changed legacy signatures | Typed relocation, resource size/create, SRV size/create, DSV size/create and render-target binding with the 11.0 UAV arguments. Handle 11.0 descriptor and binding semantics at each boundary. |
+| Changed legacy signatures | Typed relocation, SRV size/create, DSV size/create and render-target binding with the 11.0 UAV arguments. Handle 11.0 descriptor and binding semantics at each boundary. |
 | Legacy gaps | Dynamic resource discard map/unmap, DrawAuto and SetTextFilterSize. Audit runtime reachability and feature requirements before assigning any existing handler. |
 | Stream output and indirect draw | GS-with-stream-output size/create and both indirect draw callbacks. DrawAuto also needs stream-output counts. |
 | Tessellation and shader interfaces | HS and DS create and binding, tessellation shader sizing, and shader-with-interfaces callbacks for PS, VS, GS, HS, DS and CS. |
