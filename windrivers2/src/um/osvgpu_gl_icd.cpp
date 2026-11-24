@@ -2591,8 +2591,16 @@ void APIENTRY get_materialfv(GLenum face, GLenum pname, GLfloat *value)
 template<typename Scalar>
 void APIENTRY normal3(Scalar x, Scalar y, Scalar z)
 {
-    const GLfloat nx = static_cast<GLfloat>(x), ny = static_cast<GLfloat>(y),
-        nz = static_cast<GLfloat>(z);
+    const auto convert = [](Scalar value) -> GLfloat {
+        if constexpr (std::is_integral_v<Scalar>) {
+            // OpenGL 1.1 Table 2.6 specifies an affine conversion for signed normals.
+            return static_cast<GLfloat>((2.0 * value + 1.0) /
+                (2.0 * std::numeric_limits<Scalar>::max() + 1.0));
+        } else {
+            return static_cast<GLfloat>(value);
+        }
+    };
+    const GLfloat nx = convert(x), ny = convert(y), nz = convert(z);
     if (!record_list_command({ListOp::normal, 0, 0, {nx, ny, nz}}))
         current->normal = {nx, ny, nz};
 }
@@ -6184,10 +6192,16 @@ const osvgpu_gl_dispatch &dispatch()
         entries.slots[OSVGPU_GL_COLOR4F] = surface_guarded_proc<color4f>();
         entries.slots[OSVGPU_GL_COLOR4FV] = surface_guarded_proc<color4fv>();
         entries.slots[OSVGPU_GL_COLOR4UB] = surface_guarded_proc<color4ub>();
+        entries.slots[OSVGPU_GL_NORMAL3B] = surface_guarded_proc<normal3<GLbyte>>();
+        entries.slots[OSVGPU_GL_NORMAL3BV] = surface_guarded_proc<normal3v<GLbyte>>();
         entries.slots[OSVGPU_GL_NORMAL3D] = surface_guarded_proc<normal3<GLdouble>>();
         entries.slots[OSVGPU_GL_NORMAL3DV] = surface_guarded_proc<normal3v<GLdouble>>();
         entries.slots[OSVGPU_GL_NORMAL3F] = surface_guarded_proc<normal3<GLfloat>>();
         entries.slots[OSVGPU_GL_NORMAL3FV] = surface_guarded_proc<normal3v<GLfloat>>();
+        entries.slots[OSVGPU_GL_NORMAL3I] = surface_guarded_proc<normal3<GLint>>();
+        entries.slots[OSVGPU_GL_NORMAL3IV] = surface_guarded_proc<normal3v<GLint>>();
+        entries.slots[OSVGPU_GL_NORMAL3S] = surface_guarded_proc<normal3<GLshort>>();
+        entries.slots[OSVGPU_GL_NORMAL3SV] = surface_guarded_proc<normal3v<GLshort>>();
         entries.slots[OSVGPU_GL_PUSH_ATTRIB] = surface_guarded_proc<push_attrib>();
         entries.slots[OSVGPU_GL_POP_ATTRIB] = surface_guarded_proc<pop_attrib>();
         entries.slots[OSVGPU_GL_ARRAY_ELEMENT] = surface_guarded_proc<array_element>();

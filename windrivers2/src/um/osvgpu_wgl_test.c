@@ -3,6 +3,7 @@
 #include <GL/gl.h>
 #include <stdio.h>
 #include <math.h>
+#include <limits.h>
 #include <stdlib.h>
 #include <string.h>
 #include <wchar.h>
@@ -226,6 +227,46 @@ static BOOL check_initial_state(BOOL with_depth)
         boolean_depth == (with_depth ? GL_TRUE : GL_FALSE) &&
         boolean_viewport[0] == GL_FALSE && boolean_viewport[1] == GL_FALSE &&
         boolean_viewport[2] == GL_TRUE && boolean_viewport[3] == GL_TRUE;
+}
+
+static BOOL check_normal_dispatch(void)
+{
+    GLfloat actual[3];
+#define CHECK_NORMAL(x, y, z) do { \
+    glGetFloatv(GL_CURRENT_NORMAL, actual); \
+    if (glGetError() != GL_NO_ERROR || actual[0] != (GLfloat)(x) || \
+        actual[1] != (GLfloat)(y) || actual[2] != (GLfloat)(z)) \
+        return FALSE; \
+} while (0)
+    const GLbyte b[3] = {-128, 0, 127};
+    GLshort s[3] = {-32768, 0, 32767};
+    const GLint i[3] = {INT_MIN, 0, INT_MAX};
+    const GLdouble d[3] = {-0.25, 0.5, 1};
+    const GLfloat f[3] = {0.25f, -0.5f, 1};
+    glNormal3b(b[0], b[1], b[2]); CHECK_NORMAL(-1, 1.0 / 255, 1);
+    glNormal3bv(b); CHECK_NORMAL(-1, 1.0 / 255, 1);
+    glNormal3s(s[0], s[1], s[2]); CHECK_NORMAL(-1, 1.0 / 65535, 1);
+    glNormal3sv(s); CHECK_NORMAL(-1, 1.0 / 65535, 1);
+    glNormal3i(i[0], i[1], i[2]); CHECK_NORMAL(-1, 1.0 / 4294967295, 1);
+    glNormal3iv(i); CHECK_NORMAL(-1, 1.0 / 4294967295, 1);
+    glNormal3b(64, -64, 1); CHECK_NORMAL(129.0 / 255, -127.0 / 255, 3.0 / 255);
+    glNormal3s(16384, -16384, 1); CHECK_NORMAL(32769.0 / 65535, -32767.0 / 65535, 3.0 / 65535);
+    glNormal3i(1073741824, -1073741824, 1); CHECK_NORMAL(2147483649.0 / 4294967295, -2147483647.0 / 4294967295, 3.0 / 4294967295);
+    glNormal3d(d[0], d[1], d[2]); CHECK_NORMAL(-0.25f, 0.5f, 1);
+    glNormal3dv(d); CHECK_NORMAL(-0.25f, 0.5f, 1);
+    glNormal3f(f[0], f[1], f[2]); CHECK_NORMAL(0.25f, -0.5f, 1);
+    glNormal3fv(f); CHECK_NORMAL(0.25f, -0.5f, 1);
+    glNewList(103, GL_COMPILE);
+    glNormal3sv(s);
+    glEndList();
+    s[0] = s[1] = s[2] = 0;
+    glNormal3f(0, 0, 1);
+    CHECK_NORMAL(0, 0, 1);
+    glCallList(103);
+    CHECK_NORMAL(-1, 1.0 / 65535, 1);
+    glDeleteLists(103, 1);
+    return glGetError() == GL_NO_ERROR;
+#undef CHECK_NORMAL
 }
 
 static BOOL check_color_state(void)
@@ -1273,6 +1314,7 @@ int main(int argc, char **argv)
     const BOOL generic = argc == 2 && strcmp(argv[1], "--generic") == 0;
     const BOOL share_lists = argc == 2 && strcmp(argv[1], "--share-lists") == 0;
     const BOOL solid_swap_pixels = argc == 2 && strcmp(argv[1], "--solid-swap-pixels") == 0;
+    const BOOL normal_state = argc == 2 && strcmp(argv[1], "--normal-state") == 0;
     const BOOL depth = argc > 1 && strcmp(argv[1], "--choose-depth") == 0;
     const BOOL gdi = depth || (argc > 1 && strcmp(argv[1], "--choose") == 0);
     const int first = gdi ? 2 : 1;
@@ -1283,8 +1325,8 @@ int main(int argc, char **argv)
         if (*end || !count || count > 10000)
             return 2;
         frames = (unsigned)count;
-    } else if (argc != first && !generic && !share_lists && !solid_swap_pixels) {
-        fprintf(stderr, "Usage: %s [--generic | --share-lists | --solid-swap-pixels | [--choose | --choose-depth] [--frames count]]\n", argv[0]);
+    } else if (argc != first && !generic && !share_lists && !solid_swap_pixels && !normal_state) {
+        fprintf(stderr, "Usage: %s [--generic | --share-lists | --solid-swap-pixels | --normal-state | [--choose | --choose-depth] [--frames count]]\n", argv[0]);
         return 2;
     }
     setvbuf(stdout, NULL, _IONBF, 0);
@@ -1362,6 +1404,10 @@ int main(int argc, char **argv)
         goto done;
     if (share_lists) {
         result = check_shared_lists(dc, &rc) ? 0 : 1;
+        goto done;
+    }
+    if (normal_state) {
+        result = check_normal_dispatch() ? 0 : 1;
         goto done;
     }
     if (solid_swap_pixels) {
