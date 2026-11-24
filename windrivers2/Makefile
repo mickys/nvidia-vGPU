@@ -400,7 +400,7 @@ $(BUILD)/umd-trace.config: FORCE
 
 # MinGW hashes the output path when auto-selecting a DLL base. Use its
 # default DLL base while retaining ASLR and base relocations.
-$(BUILD)/osvgpu-wddm-umd.dll: src/um/osvgpu_umd_stub.c src/um/osvgpu_umd_d3d12.inc src/um/osvgpu_umd_d3d9.c src/um/osvgpu_umd_d3d9_context.c src/um/osvgpu_umd_d3d9_context.h include/osvgpu/texture.h include/osvgpu/escape.h include/osvgpu/mip_layout.h src/um/osvgpu_umd_shader.inc src/um/osvgpu_umd_pipeline.inc src/um/osvgpu_umd_states.inc src/um/osvgpu_umd_draw.inc src/um/osvgpu_umd_spirv.inc include/osvgpu/spirv_graphics.h src/um/osvgpu_umd_copy.inc src/um/osvgpu_umd_mip.inc include/osvgpu/draw.h src/shader.c include/osvgpu/shader.h include/osvgpu/compiler.h $(BUILD)/umd-version.obj include/osvgpu/umd_protocol.h include/osvgpu/wire.h include/dxmini.h Makefile $(BUILD)/umd-trace.config
+$(BUILD)/osvgpu-wddm-umd.dll: src/um/osvgpu_umd_stub.c src/um/osvgpu_umd_device_slots.inc src/um/osvgpu_umd_d3d12.inc src/um/osvgpu_umd_d3d9.c src/um/osvgpu_umd_d3d9_context.c src/um/osvgpu_umd_d3d9_context.h include/osvgpu/texture.h include/osvgpu/escape.h include/osvgpu/mip_layout.h src/um/osvgpu_umd_shader.inc src/um/osvgpu_umd_pipeline.inc src/um/osvgpu_umd_states.inc src/um/osvgpu_umd_draw.inc src/um/osvgpu_umd_spirv.inc include/osvgpu/spirv_graphics.h src/um/osvgpu_umd_copy.inc src/um/osvgpu_umd_mip.inc include/osvgpu/draw.h src/shader.c include/osvgpu/shader.h include/osvgpu/compiler.h $(BUILD)/umd-version.obj include/osvgpu/umd_protocol.h include/osvgpu/wire.h include/dxmini.h Makefile $(BUILD)/umd-trace.config
 	test -f "$(WDK_UM)/d3dumddi.h" -a -f "$(WDK_UM)/d3d10umddi.h" -a -f "$(WDK_UM)/d3d12umddi.h" -a -f "$(SDK_UM)/dxgiddi.h"
 	mkdir -p $(BUILD)
 	$(WINCC) -std=c11 -Wall -Wextra -Werror -Iinclude \
@@ -598,7 +598,7 @@ SHADER_OWNERSHIP_HEADERS := include/dxmini.h \
   $(addprefix src/um/osvgpu_umd_,copy.inc d3d12.inc draw.inc mip.inc pipeline.inc shader.inc states.inc)
 
 $(BUILD)/test_umd_shader_ownership_geometry.exe: SHADER_GEOMETRY_FLAGS = -DOSVGPU_INTERNAL_GEOMETRY_DRAW=1
-$(BUILD)/test_umd_shader_ownership.exe $(BUILD)/test_umd_shader_ownership_geometry.exe: tests/test_umd_shader_ownership.c $(SHADER_OWNERSHIP_HEADERS) src/um/osvgpu_umd_stub.c src/shader.c src/draw.c src/wire.c Makefile include/osvgpu/spirv_graphics.h include/osvgpu/compiler.h
+$(BUILD)/test_umd_shader_ownership.exe $(BUILD)/test_umd_shader_ownership_geometry.exe: tests/test_umd_shader_ownership.c $(SHADER_OWNERSHIP_HEADERS) src/um/osvgpu_umd_stub.c src/um/osvgpu_umd_device_slots.inc src/shader.c src/draw.c src/wire.c Makefile include/osvgpu/spirv_graphics.h include/osvgpu/compiler.h
 	mkdir -p $(BUILD)
 	$(WINCC) -std=c11 -Wall -Wextra -Werror -Iinclude \
 	  -DD3D_UMD_INTERFACE_VERSION=$(OSVGPU_D3D_UMD_INTERFACE_VERSION) \
@@ -630,7 +630,7 @@ $(BUILD)/test_umd_d3d9_context.exe: tests/test_umd_d3d9_context.c include/osvgpu
 	  -o $@ $<
 
 # CPU-only executable exercising actual UMD callbacks with a mocked RenderCb.
-$(BUILD)/test_umd_draw.exe: tests/test_umd_draw.c src/um/osvgpu_umd_stub.c src/um/osvgpu_umd_d3d12.inc tests/test_umd_geometry.inc tests/test_umd_msaa.inc src/um/osvgpu_rgba8_4x_shader.h tests/test_umd_copy.inc tests/test_umd_staging_subresources.inc tests/test_umd_array_sample.inc tests/array_sample_pattern.h tests/staging_mip_copy_pattern.h tests/test_umd_mip.inc tests/test_umd_blend.inc tests/test_umd_hazard.inc include/osvgpu/texture.h src/draw.c src/wire.c $(BUILD)/osvgpu-wddm-umd.dll include/osvgpu/spirv_graphics.h include/osvgpu/compiler.h
+$(BUILD)/test_umd_draw.exe: tests/test_umd_draw.c src/um/osvgpu_umd_stub.c src/um/osvgpu_umd_device_slots.inc src/um/osvgpu_umd_d3d12.inc tests/test_umd_geometry.inc tests/test_umd_msaa.inc src/um/osvgpu_rgba8_4x_shader.h tests/test_umd_copy.inc tests/test_umd_staging_subresources.inc tests/test_umd_array_sample.inc tests/array_sample_pattern.h tests/staging_mip_copy_pattern.h tests/test_umd_mip.inc tests/test_umd_blend.inc tests/test_umd_hazard.inc include/osvgpu/texture.h src/draw.c src/wire.c $(BUILD)/osvgpu-wddm-umd.dll include/osvgpu/spirv_graphics.h include/osvgpu/compiler.h
 	$(WINCC) -std=c11 -Wall -Wextra -Werror -Iinclude \
 	  -DD3D_UMD_INTERFACE_VERSION=$(OSVGPU_D3D_UMD_INTERFACE_VERSION) \
 	  -DOSVGPU_ENABLE_D3D10_CLEAR=1 -DOSVGPU_INTERNAL_RGBA8_4X=1 -DOSVGPU_DDI_TRACE=0 \

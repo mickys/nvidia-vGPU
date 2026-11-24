@@ -1,0 +1,47 @@
+# D3D11.0 device table
+
+The WDK 10.0.26100.0 header `um/d3d10umddi.h` associates interface
+`D3D11_0_DDI_INTERFACE_VERSION` (0x000b000a) with
+`D3D10DDIARG_CREATEDEVICE.p11DeviceFuncs` and `D3D11DDI_DEVICEFUNCS`.
+The non-PSGP table has 150 slots. The four recycle callbacks at slots
+146–149 (zero-based) were added in build 2. A future table writer must
+bound writes by the negotiated build if it also supports an earlier build.
+
+`OpenAdapter10_2` exposes version enumeration and caps and uses the
+same device creation gate as `OpenAdapter10`. With D3D10 graphics enabled,
+the default build offers Win7 and Vista 10.1 followed by Win7 and Vista
+10.0. Disabling 10.1 leaves the two 10.0 entries. Disabling D3D10 graphics
+makes enumeration return zero entries. The device-create interface gate
+admits the configured 10.x variants and rejects 11.0 before initializing
+driver storage or writing the device table. Pipeline support reports 10.1
+with the 10.1 toggle and 10.0 otherwise. Shader and threading caps are zero.
+
+The live 10.x table builders use `osvgpu_umd_device_slots.inc` for 89
+assignments whose WDK callback types also match 11.0. This includes
+the 10.1 blend-state size and create callbacks and the two resource
+conversion callbacks. Resolve retains its private RGBA8 4x gate, so the
+default DLL provides 88 of these callbacks. The ABI fixture reads the
+real 10.1 table from the production DLL, checks member types, and assigns
+them by name into the WDK 11.0 structure. It invokes format support,
+blend sizing and device teardown through that structure. It also verifies
+the public version list, pipeline cap and 11.0 creation rejection.
+The projection verifies ABI reuse. Each reused callback still needs
+qualification for any new resource types, stages and feature limits it
+will receive at 11.0.
+
+## Unresolved slots
+
+| Group | Work for the 11.0 table |
+| --- | --- |
+| Changed legacy signatures | Typed relocation, resource size/create, SRV size/create, DSV size/create and render-target binding with the 11.0 UAV arguments. Handle 11.0 descriptor and binding semantics at each boundary. |
+| Legacy gaps | Dynamic resource discard map/unmap, DrawAuto and SetTextFilterSize. Audit runtime reachability and feature requirements before assigning any existing handler. |
+| Stream output and indirect draw | GS-with-stream-output size/create and both indirect draw callbacks. DrawAuto also needs stream-output counts. |
+| Tessellation and shader interfaces | HS and DS create and binding, tessellation shader sizing, and shader-with-interfaces callbacks for PS, VS, GS, HS, DS and CS. |
+| Compute and UAVs | CS creation and binding, UAV size/create/destroy, integer and float clear, CS UAV binding, direct and indirect dispatch, and structure-count copy. OM UAV binding is part of the changed render-target callback. |
+| Resource LOD | SetResourceMinLOD and its effect on sampling. |
+| Deferred contexts and command lists | Nine slots gated on command-list caps, including execution, handle and storage sizing, create, abandon and destroy. Four additional recycle slots are gated on build-2 command-list caps. |
+| PSGP | ResetPrimitiveID and SetVertexPipelineOutput belong to the conditional rasterization-only layout. |
+
+Public 11.0 admission also needs matching runtime callback and DXGI
+contracts, validated shader and resource semantics, and an end-to-end
+feature-level gate as specified in PLAN4.

@@ -1640,10 +1640,13 @@ static void osvgpu_init_10_1_table(D3D10_1DDI_DEVICEFUNCS *functions,
     functions->pfnRelocateDeviceFuncs = osvgpu_relocate_10_1;
     functions->pfnCalcPrivateShaderResourceViewSize = osvgpu_calc_srv_10_1;
     functions->pfnCreateShaderResourceView = osvgpu_create_srv_10_1;
-    functions->pfnCalcPrivateBlendStateSize = osvgpu_calc_private_blend_10_1_state_size;
-    functions->pfnCreateBlendState = osvgpu_create_blend_10_1_state;
-    functions->pfnResourceConvert = osvgpu_copy_resource;
-    functions->pfnResourceConvertRegion = osvgpu_copy_region;
+#define OSVGPU_DDI_COMMON(slot, callback)
+#define OSVGPU_DDI_QUALIFIED(slot, callback)
+#define OSVGPU_DDI_10_1(slot, callback) functions->slot = callback;
+#include "osvgpu_umd_device_slots.inc"
+#undef OSVGPU_DDI_10_1
+#undef OSVGPU_DDI_QUALIFIED
+#undef OSVGPU_DDI_COMMON
 }
 #endif
 
@@ -1781,74 +1784,24 @@ static HRESULT APIENTRY osvgpu_create_device(
     if (use_10_1) funcs = &common;
 #endif
     memset(funcs, 0, sizeof(*funcs));
+#define OSVGPU_DDI_COMMON(slot, callback) funcs->slot = callback;
+#define OSVGPU_DDI_QUALIFIED(slot, callback) \
+    if (device->qualify_rgba8_4x) funcs->slot = callback;
+#define OSVGPU_DDI_10_1(slot, callback)
+#include "osvgpu_umd_device_slots.inc"
+#undef OSVGPU_DDI_10_1
+#undef OSVGPU_DDI_QUALIFIED
+#undef OSVGPU_DDI_COMMON
     funcs->pfnCalcPrivateResourceSize = osvgpu_calc_private_resource_size;
-    funcs->pfnCalcPrivateOpenedResourceSize =
-        osvgpu_calc_private_opened_resource_size;
-    funcs->pfnCalcPrivateElementLayoutSize = osvgpu_calc_layout;
-    funcs->pfnCreateElementLayout = osvgpu_create_layout;
-    funcs->pfnDestroyElementLayout = osvgpu_destroy_layout;
-    funcs->pfnIaSetInputLayout = osvgpu_bind_layout;
-    funcs->pfnIaSetVertexBuffers = osvgpu_vertex_buffers;
-    funcs->pfnIaSetIndexBuffer = osvgpu_index_buffer;
-    funcs->pfnIaSetTopology = osvgpu_topology;
-    funcs->pfnVsSetConstantBuffers = osvgpu_vs_cbufs;
-    funcs->pfnPsSetConstantBuffers = osvgpu_ps_cbufs;
-    funcs->pfnGsSetConstantBuffers = osvgpu_gs_cbufs;
-    funcs->pfnSoSetTargets = osvgpu_so_targets;
-    funcs->pfnSetPredication = osvgpu_set_predication;
     funcs->pfnCalcPrivateShaderResourceViewSize = osvgpu_calc_srv;
     funcs->pfnCreateShaderResourceView = osvgpu_create_srv;
-    funcs->pfnGenMips = osvgpu_gen_mips;
-    funcs->pfnDestroyShaderResourceView = osvgpu_destroy_srv;
-    funcs->pfnVsSetShaderResources = osvgpu_vs_resources;
-    funcs->pfnPsSetShaderResources = osvgpu_set_resources;
-    funcs->pfnGsSetShaderResources = osvgpu_gs_resources;
-    funcs->pfnShaderResourceViewReadAfterWriteHazard = osvgpu_srv_read_after_write;
-    funcs->pfnResourceReadAfterWriteHazard = osvgpu_resource_read_after_write;
-    funcs->pfnDraw = osvgpu_draw;
-    funcs->pfnDrawIndexed = osvgpu_draw_indexed;
-    funcs->pfnDrawIndexedInstanced = osvgpu_draw_indexed_instanced;
-    funcs->pfnDrawInstanced = osvgpu_draw_instanced;
-    funcs->pfnSetViewports = osvgpu_viewports;
-    funcs->pfnSetScissorRects = osvgpu_scissors;
-    funcs->pfnCalcPrivateShaderSize = osvgpu_calc_shader_size;
-    funcs->pfnCreateVertexShader = osvgpu_create_vs;
-    funcs->pfnCreatePixelShader = osvgpu_create_ps;
-    funcs->pfnCreateGeometryShader = osvgpu_create_gs;
-    funcs->pfnDestroyShader = osvgpu_destroy_shader;
-    funcs->pfnVsSetShader = osvgpu_bind_vs;
-    funcs->pfnPsSetShader = osvgpu_bind_ps;
-    funcs->pfnGsSetShader = osvgpu_bind_gs;
     funcs->pfnCreateResource = osvgpu_create_resource;
-    funcs->pfnOpenResource = osvgpu_open_resource;
-    funcs->pfnDestroyResource = osvgpu_destroy_resource;
-    funcs->pfnCalcPrivateRenderTargetViewSize = osvgpu_calc_private_rtv_size;
-    funcs->pfnCreateRenderTargetView = osvgpu_create_rtv;
-    funcs->pfnDestroyRenderTargetView = osvgpu_destroy_rtv;
     funcs->pfnCalcPrivateDepthStencilViewSize = osvgpu_calc_dsv;
     funcs->pfnCreateDepthStencilView = osvgpu_create_dsv;
-    funcs->pfnDestroyDepthStencilView = osvgpu_destroy_dsv;
-    funcs->pfnClearDepthStencilView = osvgpu_clear_dsv;
-    funcs->pfnClearRenderTargetView = osvgpu_clear_rtv;
     funcs->pfnSetRenderTargets = osvgpu_set_render_targets;
     funcs->pfnCalcPrivateBlendStateSize =
         osvgpu_calc_private_blend_state_size;
     funcs->pfnCreateBlendState = osvgpu_create_blend_state;
-    funcs->pfnDestroyBlendState = osvgpu_destroy_blend_10_1_state;
-    funcs->pfnCalcPrivateDepthStencilStateSize =
-        osvgpu_calc_private_depth_state_size;
-    funcs->pfnCreateDepthStencilState = osvgpu_create_depth_state;
-    funcs->pfnDestroyDepthStencilState = osvgpu_destroy_depth_state;
-    funcs->pfnCalcPrivateRasterizerStateSize =
-        osvgpu_calc_private_rasterizer_state_size;
-    funcs->pfnCreateRasterizerState = osvgpu_create_rasterizer_state;
-    funcs->pfnDestroyRasterizerState = osvgpu_destroy_rasterizer_state;
-    funcs->pfnCalcPrivateSamplerSize = osvgpu_calc_private_sampler_size;
-    funcs->pfnCreateSampler = osvgpu_create_sampler;
-    funcs->pfnDestroySampler = osvgpu_destroy_sampler;
-    funcs->pfnPsSetSamplers = osvgpu_set_samplers;
-    funcs->pfnVsSetSamplers = osvgpu_vs_samplers;
-    funcs->pfnGsSetSamplers = osvgpu_gs_samplers;
 #if OSVGPU_DDI_TRACE
     if (funcs->pfnCalcPrivateSamplerSize != NULL &&
         funcs->pfnCreateSampler != NULL && funcs->pfnDestroySampler != NULL)
@@ -1858,43 +1811,11 @@ static HRESULT APIENTRY osvgpu_create_device(
         osvgpu_trace_ddi("Sampler table missing\r\n",
                          sizeof("Sampler table missing\r\n") - 1);
 #endif
-    funcs->pfnSetBlendState = osvgpu_set_blend_state;
-    funcs->pfnSetDepthStencilState = osvgpu_set_depth_state;
-    funcs->pfnSetRasterizerState = osvgpu_set_rasterizer_state;
-    funcs->pfnResourceUpdateSubresourceUP = osvgpu_update_buffer;
-    funcs->pfnDefaultConstantBufferUpdateSubresourceUP = osvgpu_update_buffer;
-    if (device->qualify_rgba8_4x)
-        funcs->pfnResourceResolveSubresource = osvgpu_resolve_subresource;
-    funcs->pfnResourceCopy = osvgpu_copy_resource;
-    funcs->pfnResourceCopyRegion = osvgpu_copy_region;
-    funcs->pfnResourceMap = osvgpu_resource_map;
-    funcs->pfnResourceUnmap = osvgpu_resource_unmap;
-    funcs->pfnDynamicIABufferMapNoOverwrite = osvgpu_resource_map;
-    funcs->pfnDynamicIABufferMapDiscard = osvgpu_resource_map;
-    funcs->pfnDynamicIABufferUnmap = osvgpu_resource_unmap;
-    funcs->pfnDynamicConstantBufferMapDiscard = osvgpu_resource_map;
-    funcs->pfnDynamicConstantBufferUnmap = osvgpu_resource_unmap;
-    /* D3D10 dispatches staging maps through their dedicated callbacks. */
-    funcs->pfnStagingResourceMap = osvgpu_resource_map;
-    funcs->pfnStagingResourceUnmap = osvgpu_resource_unmap;
-    funcs->pfnResourceIsStagingBusy = osvgpu_resource_is_staging_busy;
-    funcs->pfnCheckFormatSupport = osvgpu_check_format_support;
 #if OSVGPU_DDI_TRACE
     osvgpu_trace_ddi("Resource and format callbacks populated\r\n",
         sizeof("Resource and format callbacks populated\r\n") - 1);
 #endif
-    funcs->pfnCheckMultisampleQualityLevels = osvgpu_check_multisample;
-    funcs->pfnCheckCounterInfo = osvgpu_check_counter_info;
-    funcs->pfnCheckCounter = osvgpu_check_counter;
-    funcs->pfnCalcPrivateQuerySize = osvgpu_calc_private_query_size;
-    funcs->pfnCreateQuery = osvgpu_create_query;
-    funcs->pfnDestroyQuery = osvgpu_destroy_query;
-    funcs->pfnQueryBegin = osvgpu_query_begin;
-    funcs->pfnQueryEnd = osvgpu_query_end;
-    funcs->pfnQueryGetData = osvgpu_query_get_data;
-    funcs->pfnFlush = osvgpu_flush;
     funcs->pfnRelocateDeviceFuncs = osvgpu_relocate_device_funcs;
-    funcs->pfnDestroyDevice = osvgpu_destroy_device;
 #if OSVGPU_EXPERIMENTAL_D3D10_1
     if (use_10_1) osvgpu_init_10_1_table(args->p10_1DeviceFuncs,&common);
 #endif

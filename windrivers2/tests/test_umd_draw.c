@@ -2534,6 +2534,45 @@ static HRESULT APIENTRY table_present_cb(HANDLE device, DXGIDDICB_PRESENT *args)
     return S_OK;
 }
 
+#if OSVGPU_EXPERIMENTAL_D3D10_1
+static void test_d3d11_shared_slots(const D3D10_1DDI_DEVICEFUNCS *source,
+    D3D10DDI_HDEVICE device)
+{
+    /* These checks target the non-PSGP WDK 11.0 build-2 table. */
+    _Static_assert(D3D11_0_DDI_INTERFACE_VERSION == 0x000b000a, "11.0 interface");
+    _Static_assert(D3D11_0_DDI_BUILD_VERSION == 2, "11.0 build");
+    _Static_assert(sizeof(D3D11DDI_DEVICEFUNCS) == 150 * sizeof(void *), "11.0 table");
+    _Static_assert(offsetof(D3D11DDI_DEVICEFUNCS, pfnRecycleCommandList) ==
+        146 * sizeof(void *), "11.0 build-2 tail");
+    D3D11DDI_DEVICEFUNCS table = {0};
+    unsigned slots = 0;
+#define OSVGPU_DDI_COMMON(slot, callback) \
+    _Static_assert(__builtin_types_compatible_p(__typeof__(table.slot), \
+        __typeof__(source->slot)), #slot " ABI"); \
+    assert(source->slot); \
+    table.slot = source->slot; \
+    ++slots;
+#define OSVGPU_DDI_10_1(slot, callback) OSVGPU_DDI_COMMON(slot, callback)
+#define OSVGPU_DDI_QUALIFIED(slot, callback) \
+    _Static_assert(__builtin_types_compatible_p(__typeof__(table.slot), \
+        __typeof__(source->slot)), #slot " ABI"); \
+    assert(!source->slot); \
+    table.slot = source->slot;
+#include "../src/um/osvgpu_umd_device_slots.inc"
+#undef OSVGPU_DDI_QUALIFIED
+#undef OSVGPU_DDI_10_1
+#undef OSVGPU_DDI_COMMON
+    assert(slots == 88 && !table.pfnResourceResolveSubresource);
+    UINT support = 0;
+    table.pfnCheckFormatSupport(device, DXGI_FORMAT_R8G8B8A8_UNORM, &support);
+    assert(support & D3D10_DDI_FORMAT_SUPPORT_SHADER_SAMPLE);
+    assert(table.pfnCalcPrivateBlendStateSize(device, &(D3D10_1_DDI_BLEND_DESC){0}) ==
+        sizeof(osvgpu_umd_blend));
+    table.pfnDestroyDevice(device);
+    printf("WDK 11.0 build-2 shared slots=%u; qualified resolve disabled\n", slots);
+}
+#endif
+
 static void test_dxgi_flip_table(PFND3D10DDI_OPENADAPTER open_adapter)
 {
     const D3DDDI_ADAPTERCALLBACKS adapter_callbacks = {.pfnQueryAdapterInfoCb = query_msaa};
@@ -2577,6 +2616,20 @@ static void test_dxgi_flip_table(PFND3D10DDI_OPENADAPTER open_adapter)
         .pfnEscapeCb = unexpected_msaa_escape,
         .pfnWaitForSynchronizationObjectFromCpuCb = unexpected_msaa_wait,
     };
+    D3D11DDI_DEVICEFUNCS rejected_table;
+    unsigned char sentinel[sizeof(rejected_table)];
+    memset(sentinel, 0xa5, sizeof(sentinel));
+    memcpy(&rejected_table, sentinel, sizeof(rejected_table));
+    osvgpu_umd_device rejected_device = {0};
+    D3D10DDIARG_CREATEDEVICE rejected = {
+        .Interface = D3D11_0_DDI_INTERFACE_VERSION,
+        .Version = (UINT)D3D11_0_DDI_SUPPORTED | VISTA_GOLD_PRODUCT_VER,
+        .hRTDevice = {(HANDLE)2}, .hDrvDevice = {&rejected_device},
+        .pKTCallbacks = &callbacks, .p11DeviceFuncs = &rejected_table,
+    };
+    assert(adapter_funcs.pfnCreateDevice(open.hAdapter, &rejected) == DXGI_ERROR_UNSUPPORTED);
+    assert(!memcmp(&rejected_table, sentinel, sizeof(rejected_table)));
+    assert(!rejected_device.magic);
     DXGI_DDI_BASE_CALLBACKS dxgi_callbacks = {.pfnPresentCb = table_present_cb};
     const UINT runtime_versions[] = {VISTA_GOLD_PRODUCT_VER,
         VISTA_GOLD_PRODUCT_VER | DXGI_RESOLVE_SHARED_RESOURCE};
@@ -2617,7 +2670,12 @@ static void test_dxgi_flip_table(PFND3D10DDI_OPENADAPTER open_adapter)
                 .pDXGIContext = &table_presents, .Flags.Flip = 1,
             };
             assert(dxgi.pfnPresent(&present) == S_OK && table_presents == i * 2 + j + 1);
-            (use_10_1 ? funcs_10_1.pfnDestroyDevice : funcs.pfnDestroyDevice)(create.hDrvDevice);
+#if OSVGPU_EXPERIMENTAL_D3D10_1
+            if (use_10_1)
+                test_d3d11_shared_slots(&funcs_10_1, create.hDrvDevice);
+            else
+#endif
+                funcs.pfnDestroyDevice(create.hDrvDevice);
             printf("DXGI interface=%#x version=%#x resolve=%u PresentCb dest=0\n",
                 create.Interface, create.Version, !!dxgi.pfnResolveSharedResource);
         }
