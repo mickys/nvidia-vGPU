@@ -1,5 +1,18 @@
 # Changelog
 
+## OpenGL · Texture level and proxy queries
+
+Commit timestamp: 2026-11-24T19:10:07+02:00 · `1116bc7`
+
+Direct ICD Wine replay passed defined and undefined texture levels, proxy success and failure, integer and float level queries, and error cases. Public WGL routing and native texture pixels remain unqualified.
+
+Affected catalog rows:
+
+- [OpenGL · Texture level and proxy query direct ICD replay](https://nowlive.ro/nvos/#row=OpenGL/Texture%20level%20and%20proxy%20query%20direct%20ICD%20replay)
+- [OpenGL · glTexImage2D](https://nowlive.ro/nvos/#row=OpenGL/glTexImage2D)
+- [OpenGL · glGetTexLevelParameteriv](https://nowlive.ro/nvos/#row=OpenGL/glGetTexLevelParameteriv)
+- [OpenGL · glGetTexLevelParameterfv](https://nowlive.ro/nvos/#row=OpenGL/glGetTexLevelParameterfv)
+
 ## OpenGL · Current raster color state queries
 
 Commit timestamp: 2026-11-24T19:06:47+02:00 · `625102d`

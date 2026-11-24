@@ -298,6 +298,14 @@ for name in ('glGetFloatv','glGetDoublev','glGetBooleanv','glGetIntegerv'):
     row=catalog['OpenGL']['rows'][name]
     row[1]='Direct ICD replay returned GL_CURRENT_RASTER_COLOR from stored raster position color in float, double, boolean and normalized integer forms; public WGL routing and native pixels remain unverified.'
     row[5:]=['Direct ICD state replay','./evidence.html#accepted-patches']
+# Texture-level and proxy results were checked through direct ICD state replay.
+checkpoint('OpenGL','Texture level and proxy query direct ICD replay','Direct ICD fixture passed defined and undefined texture levels, proxy success and failure, integer and float dimensions and component-size queries, and invalid input errors. Native texture pixels are unverified.','Offline pass')
+row=catalog['OpenGL']['rows']['Texture level and proxy query direct ICD replay']
+row[5:]=['Direct ICD state replay','./evidence.html#accepted-patches']
+for name in ('glTexImage2D','glGetTexLevelParameteriv','glGetTexLevelParameterfv'):
+    row=catalog['OpenGL']['rows'][name]
+    row[1]='Direct ICD replay passed texture level and proxy dimension, format and component-size queries with error controls; public WGL routing and native texture pixels remain unverified.'
+    row[5:]=['Direct ICD state replay','./evidence.html#accepted-patches']
 for data in catalog.values():data['rows']=list(data['rows'].values())
 destination.write_text(json.dumps(dict(sorted(catalog.items())),ensure_ascii=False,separators=(',',':')))
 print({api:len(data['rows']) for api,data in catalog.items()})
