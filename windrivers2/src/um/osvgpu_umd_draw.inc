@@ -389,8 +389,12 @@ static BOOL osvgpu_geometry_linkage(const osvgpu_umd_shader *vs,
 }
 #endif
 
-static HRESULT osvgpu_build_draw_internal(osvgpu_umd_device *device,UINT count,UINT first,
-    BOOL indexed,INT base_vertex,UINT instances,UINT first_instance)
+typedef HRESULT (*osvgpu_encode_prepared_draw_fn)(void *, struct osvgpu_wddm_draw *,
+    osvgpu_umd_resource *const *, UINT);
+
+static HRESULT osvgpu_prepare_draw(osvgpu_umd_device *device,UINT count,UINT first,
+    BOOL indexed,INT base_vertex,UINT instances,UINT first_instance,
+    osvgpu_encode_prepared_draw_fn encode, void *opaque)
 {
     if (device->depth_4x_bind_rejected) return OSVGPU_DRAW_REJECTION();
     const osvgpu_umd_rtv *view = device->render_targets[0];
@@ -773,6 +777,8 @@ static HRESULT osvgpu_build_draw_internal(osvgpu_umd_device *device,UINT count,U
         resources[command.target] = backing;
         command.pitch = backing->desc.pitch;
     }
+    if (encode && (gs || indexed || mrt || textured_active || backing || depth_only))
+        return OSVGPU_DRAW_REJECTION();
     UINT packet_bytes;
 #if OSVGPU_INTERNAL_GEOMETRY_DRAW
     UINT geometry_ref = OSVGPU_DRAW_UNBOUND;
@@ -786,11 +792,12 @@ static HRESULT osvgpu_build_draw_internal(osvgpu_umd_device *device,UINT count,U
     if(mrt)packet_bytes=textured_active?sizeof(struct osvgpu_wddm_textured_mrt_draw):
         indexed?sizeof(indexed_mrt_packet):sizeof(*mrt_packet);
     else packet_bytes=indexed?sizeof(struct osvgpu_wddm_indexed_draw):textured_active?sizeof(textured):sizeof(command);
-    if(!device->command_buffer || device->command_buffer_size<packet_bytes ||
-        !device->allocation_list || device->allocation_list_size<references)return OSVGPU_DRAW_REJECTION();
+    if(!encode && (!device->command_buffer || device->command_buffer_size<packet_bytes ||
+        !device->allocation_list || device->allocation_list_size<references))return OSVGPU_DRAW_REJECTION();
     for(UINT i=0;i<references;i++){
         status=osvgpu_make_resource_resident(resources[i]);if(FAILED(status))return status;
     }
+    if (encode) return encode(opaque, &command, resources, references);
     memset(device->allocation_list,0,references*sizeof(device->allocation_list[0]));
     for(UINT i=0;i<references;i++){
         device->allocation_list[i].hAllocation=resources[i]->allocation;
@@ -893,6 +900,16 @@ static HRESULT osvgpu_build_draw_internal(osvgpu_umd_device *device,UINT count,U
     return status;
 }
 #undef OSVGPU_DRAW_REJECTION
+static HRESULT osvgpu_build_draw_internal(osvgpu_umd_device *device,UINT count,UINT first,
+    BOOL indexed,INT base_vertex,UINT instances,UINT first_instance)
+{
+    return osvgpu_prepare_draw(device, count, first, indexed, base_vertex,
+        instances, first_instance, NULL, NULL);
+}
+
+#ifdef OSVGPU_TEST_PRIVATE_TESSELLATION
+#include "osvgpu_umd_tessellation.inc"
+#endif
 static HRESULT osvgpu_build_draw(osvgpu_umd_device *device,UINT count,UINT first)
 {return osvgpu_build_draw_internal(device,count,first,FALSE,0,1,0);}
 static void APIENTRY osvgpu_draw_indexed(D3D10DDI_HDEVICE handle,UINT count,UINT first,INT base_vertex)

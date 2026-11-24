@@ -607,6 +607,15 @@ $(BUILD)/test_umd_shader_ownership.exe $(BUILD)/test_umd_shader_ownership_geomet
 	  -idirafter "$(WDK_SHARED)" -idirafter "$(SDK_SHARED)" \
 	  $(SHADER_GEOMETRY_FLAGS) -o $@ $< src/shader.c src/draw.c src/wire.c -ladvapi32
 
+# CPU-only private tessellation replay with the real UMD shader/draw paths.
+$(BUILD)/test_umd_tessellation.exe: tests/test_umd_tessellation.c $(SHADER_OWNERSHIP_HEADERS) src/um/osvgpu_umd_tessellation.inc src/um/osvgpu_umd_stub.c src/um/osvgpu_umd_device_slots.inc src/shader.c src/draw.c src/wire.c Makefile include/osvgpu/spirv_graphics.h $(DRAW_INTERNAL_HEADERS)
+	mkdir -p $(BUILD)
+	$(WINCC) -std=c11 -Wall -Wextra -Werror -Iinclude \
+	  -DD3D_UMD_INTERFACE_VERSION=$(OSVGPU_D3D_UMD_INTERFACE_VERSION) \
+	  -idirafter "$(WDK_UM)" -idirafter "$(SDK_UM)" \
+	  -idirafter "$(WDK_SHARED)" -idirafter "$(SDK_SHARED)" \
+	  -o $@ $< src/shader.c src/draw.c src/wire.c -ladvapi32
+
 # Test the WDK adapter ABI through the production DLL export.
 $(BUILD)/test_umd_d3d12_adapter.exe: tests/test_umd_d3d12_adapter.c $(BUILD)/osvgpu-wddm-umd.dll
 	$(WINCC) -std=c11 -Wall -Wextra -Werror \

@@ -32,3 +32,13 @@ float4 domain(Factors factors, float3 uvw : SV_DomainLocation,
 {
     return patch[0].position * uvw.x + patch[1].position * uvw.y + patch[2].position * uvw.z;
 }
+
+Point vertex(Point input)
+{
+    return input;
+}
+
+float4 pixel() : SV_Target
+{
+    return float4(0.125, 0.5, 0.75, 1.0);
+}
