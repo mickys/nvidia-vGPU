@@ -282,6 +282,14 @@ for name in ('ID3D11DeviceContext::DrawIndexedInstancedIndirect','ID3D11DeviceCo
     row=catalog['Direct3D 11']['rows'][name]
     row[1]='Production UMD fixture passed CPU indirect argument decode and packet-equivalent instanced draw callbacks using a synchronized runtime lock on an unbound default buffer; public D3D11 remains gated and native pixels are unverified.'
     row[5:]=['Integrated UMD offline replay','./evidence.html#accepted-patches']
+# Alpha-bearing D3D9 render target fill and readback passed offline fixtures.
+checkpoint('Direct3D 9','D3D9 DDI A8R8G8B8 render target fill and readback','Production DDI fixture passed alpha-bearing full clear, partial ColorFill, matched readback and row padding; KMD C6 color-word fixture passed in independent review. Native GPU or guest pixels remain unqualified.','Offline pass')
+row=catalog['Direct3D 9']['rows']['D3D9 DDI A8R8G8B8 render target fill and readback']
+row[5:]=['Integrated DDI and C6 offline replay','./evidence.html#accepted-patches']
+for name in ('IDirect3DDevice9::Clear','IDirect3DDevice9::ColorFill','IDirect3DDevice9::GetRenderTargetData'):
+    row=catalog['Direct3D 9']['rows'][name]
+    row[1]='Production DDI fixture passed A8R8G8B8 full clear, partial ColorFill and matched readback with alpha preserved; public method and native GPU pixels remain unverified.'
+    row[5:]=['Integrated DDI offline replay','./evidence.html#accepted-patches']
 for data in catalog.values():data['rows']=list(data['rows'].values())
 destination.write_text(json.dumps(dict(sorted(catalog.items())),ensure_ascii=False,separators=(',',':')))
 print({api:len(data['rows']) for api,data in catalog.items()})

@@ -1,5 +1,18 @@
 # Changelog
 
+## Direct3D 9 · A8 render target fill and readback
+
+Commit timestamp: 2026-11-24T19:01:55+02:00 · `0feda87`
+
+Production UMD and private Wine DDI/caps fixtures passed alpha-bearing full clear, partial ColorFill, matched readback and padding. Independent C6 fixture confirmed the alpha color word. Native GPU pixels and public guest execution remain unqualified.
+
+Affected catalog rows:
+
+- [Direct3D 9 · D3D9 DDI A8R8G8B8 render target fill and readback](https://nowlive.ro/nvos/#row=Direct3D%209/D3D9%20DDI%20A8R8G8B8%20render%20target%20fill%20and%20readback)
+- [Direct3D 9 · IDirect3DDevice9::Clear](https://nowlive.ro/nvos/#row=Direct3D%209/IDirect3DDevice9%3A%3AClear)
+- [Direct3D 9 · IDirect3DDevice9::ColorFill](https://nowlive.ro/nvos/#row=Direct3D%209/IDirect3DDevice9%3A%3AColorFill)
+- [Direct3D 9 · IDirect3DDevice9::GetRenderTargetData](https://nowlive.ro/nvos/#row=Direct3D%209/IDirect3DDevice9%3A%3AGetRenderTargetData)
+
 ## Direct3D 11 · CPU indirect instanced draws
 
 Commit timestamp: 2026-11-24T18:56:52+02:00 · `1788a92`
