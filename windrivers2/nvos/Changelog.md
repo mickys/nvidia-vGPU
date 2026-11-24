@@ -218,21 +218,6 @@ Affected catalog rows:
 - [OpenGL · glNormal3s](https://nowlive.ro/nvos/#row=OpenGL/glNormal3s)
 - [OpenGL · glNormal3sv](https://nowlive.ro/nvos/#row=OpenGL/glNormal3sv)
 
-## OpenGL · Signed normal dispatch
-
-Commit timestamp: 2026-11-24T17:24:57+02:00 · `2fc9baf`
-
-- Integrated signed OpenGL normal dispatch and affine conversion in `2fc9baf`. Direct `DrvSetContext` Wine replay passed exact rounded-float state and display-list checks for `glNormal3b/bv/i/iv/s/sv`. Updated six OpenGL catalog rows to Offline pass. Public WGL and native rendered pixels remain unqualified.
-
-Affected catalog rows:
-
-- [OpenGL · glNormal3b](https://nowlive.ro/nvos/#row=OpenGL/glNormal3b)
-- [OpenGL · glNormal3bv](https://nowlive.ro/nvos/#row=OpenGL/glNormal3bv)
-- [OpenGL · glNormal3i](https://nowlive.ro/nvos/#row=OpenGL/glNormal3i)
-- [OpenGL · glNormal3iv](https://nowlive.ro/nvos/#row=OpenGL/glNormal3iv)
-- [OpenGL · glNormal3s](https://nowlive.ro/nvos/#row=OpenGL/glNormal3s)
-- [OpenGL · glNormal3sv](https://nowlive.ro/nvos/#row=OpenGL/glNormal3sv)
-
 ## Direct3D 9 · Full-target ColorFill DDI
 
 Commit timestamp: 2026-11-24T17:13:09+02:00 · `c460cbe`

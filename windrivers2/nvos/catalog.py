@@ -266,6 +266,17 @@ for name in ('WGL_EXT_swap_control','wglSwapIntervalEXT','wglGetSwapIntervalEXT'
     row[5:]=['Integrated production ICD replay','./evidence.html#accepted-patches']
 add('EGL','Window-owned desktop pixels','After four swaps on G03 .344, all four sampled desktop colors matched on every frame. The two WARP controls each retained the previous colors on frame two.','Runtime dependent','Windows qualification','G03 window probe','./evidence.html#angle','Native pass')
 add('WebGL 2','Brave .344 hardware context trial','Sandboxed Brave selected NVIDIA ANGLE D3D11 and failed context creation. The separate WARP run passed twelve framebuffer readback samples.','Runtime dependent','Browser runtime','G03 browser probe','./evidence.html#angle','Blocked')
+# Vulkan properties2: direct null-handle ICD dispatch and public loader discovery only.
+row=catalog['Vulkan']['rows']['VK_KHR_get_physical_device_properties2']
+row[1]='Extension enumeration and instance opt-in passed direct ICD and public loader replay; the ICD advertises zero physical devices.'
+row[5:]=['Public loader instance discovery','./evidence.html#accepted-patches']
+for name in ('vkGetPhysicalDeviceFeatures2KHR','vkGetPhysicalDeviceProperties2KHR','vkGetPhysicalDeviceFormatProperties2KHR','vkGetPhysicalDeviceImageFormatProperties2KHR','vkGetPhysicalDeviceQueueFamilyProperties2KHR','vkGetPhysicalDeviceMemoryProperties2KHR','vkGetPhysicalDeviceSparseImageFormatProperties2KHR'):
+    row=catalog['Vulkan']['rows'][name]
+    row[1]='Direct ICD replay exercised this gated command with VK_NULL_HANDLE through the zero-device helper; no physical-device result or guest behavior is qualified.'
+    row[5:]=['Direct ICD zero-device replay','./evidence.html#accepted-patches']
+row=catalog['Direct3D 10']['rows']['ID3D10Device::CheckFormatSupport']
+row[1]='Production DDI replay corrected D24S8 and gated sRGB format-support flags at efa49d3; public API call and rendered MSAA pixels remain unverified.'
+row[5:]=['Integrated WDK replay','./evidence.html#accepted-patches']
 for data in catalog.values():data['rows']=list(data['rows'].values())
 destination.write_text(json.dumps(dict(sorted(catalog.items())),ensure_ascii=False,separators=(',',':')))
 print({api:len(data['rows']) for api,data in catalog.items()})
