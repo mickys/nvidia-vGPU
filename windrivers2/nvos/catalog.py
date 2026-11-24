@@ -232,6 +232,9 @@ row[5:]=['Integrated production DDI replay','./evidence.html#accepted-patches']
 checkpoint('Direct3D 9','X8R8G8B8 render target DDI readback','Production DDI replay passed full and offset rectangles, pitch, lock and unlock errors; native pixels remain unverified.','Offline pass')
 row=catalog['Direct3D 9']['rows']['X8R8G8B8 render target DDI readback']
 row[5:]=['Integrated production DDI replay','./evidence.html#accepted-patches']
+checkpoint('Direct3D 9','ColorFill public pixel probe tooling','Host pixel oracle passed and amd64 public probe compiled; no matched Windows guest result or native pixels.','Offline pass')
+row=catalog['Direct3D 9']['rows']['ColorFill public pixel probe tooling']
+row[5:]=['Approved host oracle and cross-build','./evidence.html#accepted-patches']
 # WGL window-owned interval state passed a direct ICD replay; timing remains unmeasured.
 for name in ('WGL_EXT_swap_control','wglSwapIntervalEXT','wglGetSwapIntervalEXT'):
     row=catalog['WGL']['rows'][name]
