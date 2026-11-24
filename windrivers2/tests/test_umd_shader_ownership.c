@@ -49,6 +49,7 @@ static void check_private(const osvgpu_umd_shader *shader, UINT image_index)
     assert(!memcmp(shader->signatures.pOutputSignature, image->outputs,
                    image->output_count * sizeof(image->outputs[0])));
     assert(shader->program.code_bytes == image->code_bytes && shader->program.gprs == 24);
+    assert(shader->program.stage == shader->stage && shader->program.sm == 89);
     assert(!memcmp(shader->program.sph, image->sph, sizeof(image->sph)));
     assert(!memcmp(shader->program.code, image->code, image->code_bytes));
 }
@@ -217,10 +218,10 @@ static size_t read_file(const char *path, void *data, size_t capacity)
     return bytes;
 }
 
-static void load_archive(struct archive *image, char **paths)
+static void load_dxbc(struct archive *image, const char *path)
 {
     UINT dxbc[1024];
-    size_t bytes = read_file(paths[0], dxbc, sizeof(dxbc));
+    size_t bytes = read_file(path, dxbc, sizeof(dxbc));
     assert(bytes >= 32 && dxbc[0] == 0x43425844 && dxbc[6] == bytes);
     assert(dxbc[7] <= (bytes - 32) / 4);
     for (UINT i = 0; i < dxbc[7]; ++i) {
@@ -228,22 +229,31 @@ static void load_archive(struct archive *image, char **paths)
         assert(!(offset % 4) && offset <= bytes - 8);
         const UINT *chunk = dxbc + offset / 4;
         assert(chunk[1] <= bytes - offset - 8);
-        if (chunk[0] == 0x52444853) { /* SHDR */
+        if (chunk[0] == 0x52444853 || chunk[0] == 0x58454853) { /* SHDR / SHEX */
             assert(chunk[1] >= 8 && !(chunk[1] % 4) && chunk[3] == chunk[1] / 4);
             image->dwords = chunk[3];
             memcpy(image->tokens, chunk + 2, chunk[1]);
-        } else if (chunk[0] == 0x4e475349 || chunk[0] == 0x4e47534f) { /* ISGN / OSGN */
+        } else if (chunk[0] == 0x4e475349 || chunk[0] == 0x4e47534f ||
+                   chunk[0] == 0x3547534f) { /* ISGN / OSGN / OSG5 */
+            BOOL has_stream = chunk[0] == 0x3547534f;
+            UINT stride = has_stream ? 7 : 6;
             BOOL input = chunk[0] == 0x4e475349;
-            assert(chunk[1] >= 8 && chunk[2] <= 128 && chunk[2] <= (chunk[1] - 8) / 24);
+            assert(chunk[1] >= 8 && chunk[2] <= 128 && chunk[2] <= (chunk[1] - 8) / (stride * 4));
             D3D10DDIARG_SIGNATURE_ENTRY *entries = input ? image->inputs : image->outputs;
             for (UINT j = 0; j < chunk[2]; ++j) {
-                const UINT *entry = chunk + 4 + 6 * j;
+                const UINT *entry = chunk + 4 + stride * j;
+                if (has_stream) assert(*entry++ == 0);
                 entries[j] = (D3D10DDIARG_SIGNATURE_ENTRY){entry[2], entry[4], entry[5] & 15};
             }
             *(input ? &image->input_count : &image->output_count) = chunk[2];
         }
     }
     assert(image->dwords);
+}
+
+static void load_archive(struct archive *image, char **paths)
+{
+    load_dxbc(image, paths[0]);
     assert(read_file(paths[1], image->sph, sizeof(image->sph)) == sizeof(image->sph));
     image->code_bytes = read_file(paths[2], image->code, sizeof(image->code));
 }
@@ -333,10 +343,14 @@ static HRESULT APIENTRY render(HANDLE device, D3DDDICB_RENDER *args)
     assert(device);
 #if OSVGPU_INTERNAL_GEOMETRY_DRAW
     if (bound_uploads[OSVGPU_SHADER_GEOMETRY]) {
+        assert(command->size == sizeof(packet));
         assert(args->CommandLength == sizeof(packet) && args->NumAllocations == 5);
         assert(command->operation == OSVGPU_WDDM_COMMAND_GEOMETRY_DRAW);
         assert(packet.gs < args->NumAllocations);
         assert(refs[packet.gs].hAllocation == bound_uploads[OSVGPU_SHADER_GEOMETRY]);
+        UINT gs_slot = refs[packet.gs].hAllocation - FIRST_UPLOAD_HANDLE;
+        assert(gs_slot < ARRAYSIZE(uploads) && uploads[gs_slot].residency_reference);
+        assert(uploads[gs_slot].callback_owned && !refs[packet.gs].WriteOperation);
         assert(packet.gs_bytes == images[OSVGPU_SHADER_GEOMETRY].code_bytes && packet.gs_gprs == 24);
     } else
 #endif
@@ -526,11 +540,15 @@ static void retry_shader_replacement(D3D10DDI_DEVICEFUNCS *funcs, D3D10DDI_HDEVI
 
 int main(int argc, char **argv)
 {
-    assert(argc == 10); /* pixel, vertex, geometry, each DXBC / SPH / code */
+    /* Pixel, vertex and geometry DXBC / SPH / code, then optional rejected SM5 GS. */
+    assert(argc == 10 || argc == 11);
+    const BOOL sm5 = argc == 11;
+    assert(!sm5 || OSVGPU_INTERNAL_GEOMETRY_DRAW);
     for (UINT i = 0; i < REPLACEMENT_PIXEL; ++i) {
         load_archive(&images[i], argv + 1 + 3 * i);
         assert(images[i].tokens[0] >> 16 == i);
     }
+    if (sm5) assert(images[OSVGPU_SHADER_GEOMETRY].tokens[0] == 0x00020050);
     /* Change the archived constant-color PS green immediate, preserving stage I/O. */
     images[REPLACEMENT_PIXEL] = images[OSVGPU_SHADER_PIXEL];
     struct archive *replacement = &images[REPLACEMENT_PIXEL];
@@ -619,6 +637,23 @@ int main(int argc, char **argv)
     funcs.pfnGsSetShader(handle, gs);
     bound_uploads[OSVGPU_SHADER_GEOMETRY] = ((osvgpu_umd_shader *)gs.pDrvPrivate)->program_resource.allocation;
     gs = replace_bound_shader(&funcs, handle, OSVGPU_SHADER_GEOMETRY, gs);
+    if (sm5) {
+        struct archive rejected = {0};
+        load_dxbc(&rejected, argv[10]);
+        assert(rejected.tokens[0] == 0x00020050);
+        struct archive admitted = images[OSVGPU_SHADER_GEOMETRY];
+        images[OSVGPU_SHADER_GEOMETRY] = rejected;
+        osvgpu_umd_shader *head = device.shader_list;
+        UINT old_allocates = allocates, old_frees = frees;
+        create_image(&funcs, handle, OSVGPU_SHADER_GEOMETRY, D3DDDIERR_DEVICEREMOVED);
+        images[OSVGPU_SHADER_GEOMETRY] = admitted;
+        assert(device.shader_list == head && device.shaders[OSVGPU_SHADER_GEOMETRY] == gs.pDrvPrivate);
+        assert(allocates == old_allocates && frees == old_frees);
+        UINT old_renders = renders;
+        funcs.pfnDraw(handle, 3, 0);
+        assert(renders == old_renders + 1 && errors == 5);
+        puts("PASS: rejected SM5 GS create preserves the original binding and submission");
+    }
     device.qualify_geometry_draw = FALSE;
 #else
     vs = replace_bound_shader(&funcs, handle, OSVGPU_SHADER_VERTEX, vs);
@@ -626,8 +661,9 @@ int main(int argc, char **argv)
     funcs.pfnGsSetShader(handle, gs);
 #endif
     UINT old_renders = renders;
+    UINT old_errors = errors;
     funcs.pfnDraw(handle, 3, 0);
-    assert(renders == old_renders && errors == 5 && last_error == D3DDDIERR_DEVICEREMOVED);
+    assert(renders == old_renders && errors == old_errors + 1 && last_error == D3DDDIERR_DEVICEREMOVED);
 
     const void *gs_backing = shader_backing(gs);
     teardown_backings[0] = shader_backing(vs);
@@ -641,6 +677,10 @@ int main(int argc, char **argv)
     check_live_image(ps.pDrvPrivate);
     check_released(gs_backing);
     free(gs.pDrvPrivate);
+    bound_uploads[OSVGPU_SHADER_GEOMETRY] = 0;
+    old_renders = renders;
+    funcs.pfnDraw(handle, 3, 0);
+    assert(renders == old_renders + 1 && errors == old_errors + 1);
 
     /* Device destruction also handles shaders whose runtime storage is live. */
     funcs.pfnDestroyDevice(handle);
@@ -657,7 +697,8 @@ int main(int argc, char **argv)
     free(vs.pDrvPrivate);
     free(ps.pDrvPrivate);
 #if OSVGPU_INTERNAL_GEOMETRY_DRAW
-    puts("PASS: gated GS replacement, draw references, gate rejection and cleanup");
+    printf("PASS: gated %s replacement, draw references, gate rejection and cleanup\n",
+           sm5 ? "gs_5_0" : "GS");
 #else
     puts("PASS: public VS/PS replacement, draw references, GS rejection and cleanup");
 #endif
@@ -671,9 +712,10 @@ int main(int argc, char **argv)
 #if OSVGPU_INTERNAL_GEOMETRY_DRAW
     device.qualify_geometry_draw = TRUE;
 #endif
+    old_errors = errors;
     fail_wait = TRUE;
     create_image(&funcs, handle, OSVGPU_SHADER_GEOMETRY, D3DDDIERR_DEVICEREMOVED);
-    assert(errors == 6 && !device.shader_list && !device.shaders[OSVGPU_SHADER_GEOMETRY]);
+    assert(errors == old_errors + 1 && !device.shader_list && !device.shaders[OSVGPU_SHADER_GEOMETRY]);
     assert(waits == 1 && allocates == 9 + replacements && evicts == 6 + replacements);
     assert(make_residents == 8 + replacements && deallocates == make_residents && frees == allocates);
     teardown_backings[0] = last_deallocated_backing;
