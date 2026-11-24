@@ -1769,6 +1769,41 @@ static void osvgpu_init_10_1_table(D3D10_1DDI_DEVICEFUNCS *functions,
 }
 #endif
 
+static inline void osvgpu_set_resource_callbacks_11(D3D11DDI_DEVICEFUNCS *funcs);
+static inline void osvgpu_set_om_callbacks_11(D3D11DDI_DEVICEFUNCS *funcs);
+
+/* The runtime supplies a D3D11 table only for a negotiated 11.0 interface.
+ * Keep this builder separate from the public 10.x admission gate until all
+ * required 11.0 callbacks and feature semantics have been qualified. */
+static void APIENTRY osvgpu_relocate_11(D3D10DDI_HDEVICE handle,
+    D3D11DDI_DEVICEFUNCS *functions)
+{
+    osvgpu_umd_device *device = osvgpu_device_from_handle(handle);
+    if (device != NULL && functions != NULL)
+        device->device_functions = (D3D10DDI_DEVICEFUNCS *)functions;
+}
+
+static void __attribute__((used)) osvgpu_init_11_table(D3D11DDI_DEVICEFUNCS *functions,
+    const osvgpu_umd_device *device)
+{
+    memset(functions, 0, sizeof(*functions));
+#define OSVGPU_DDI_COMMON(slot, callback) functions->slot = callback;
+#define OSVGPU_DDI_QUALIFIED(slot, callback) \
+    if (device != NULL && device->qualify_rgba8_4x) functions->slot = callback;
+#define OSVGPU_DDI_10_1(slot, callback) functions->slot = callback;
+#include "osvgpu_umd_device_slots.inc"
+#undef OSVGPU_DDI_10_1
+#undef OSVGPU_DDI_QUALIFIED
+#undef OSVGPU_DDI_COMMON
+    functions->pfnRelocateDeviceFuncs = osvgpu_relocate_11;
+    functions->pfnCalcPrivateBlendStateSize = osvgpu_calc_private_blend_10_1_state_size;
+    functions->pfnCreateBlendState = osvgpu_create_blend_10_1_state;
+    osvgpu_set_srv_callbacks_11(functions);
+    osvgpu_set_dsv_callbacks_11(functions);
+    osvgpu_set_resource_callbacks_11(functions);
+    osvgpu_set_om_callbacks_11(functions);
+}
+
 static BOOL osvgpu_supports_device_interface(UINT interface_version)
 {
 #if OSVGPU_EXPERIMENTAL_D3D10_1

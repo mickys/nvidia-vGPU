@@ -2575,6 +2575,50 @@ static void test_d3d11_shared_slots(const D3D10_1DDI_DEVICEFUNCS *source,
 }
 #endif
 
+static void test_d3d11_constructed_table(void)
+{
+    struct { unsigned char before[32]; D3D11DDI_DEVICEFUNCS funcs;
+        unsigned char after[32]; } guarded;
+    osvgpu_umd_device device = {0}, other = {0};
+    D3D10DDI_HDEVICE handle = {&device}, wrong = {&other};
+    memset(&guarded, 0xa5, sizeof(guarded));
+    device.magic = other.magic = OSVGPU_UMD_DEVICE_HANDLE_MAGIC;
+    osvgpu_init_11_table(&guarded.funcs, &device);
+    for (size_t i = 0; i < sizeof(guarded.before); ++i)
+        assert(guarded.before[i] == 0xa5 && guarded.after[i] == 0xa5);
+    assert(guarded.funcs.pfnRelocateDeviceFuncs == osvgpu_relocate_11);
+    assert(guarded.funcs.pfnCalcPrivateResourceSize == osvgpu_calc_private_resource_size_11);
+    assert(guarded.funcs.pfnCreateResource == osvgpu_create_resource_11);
+    assert(guarded.funcs.pfnCalcPrivateShaderResourceViewSize == osvgpu_calc_srv_11);
+    assert(guarded.funcs.pfnCreateShaderResourceView == osvgpu_create_srv_11);
+    assert(guarded.funcs.pfnCalcPrivateDepthStencilViewSize == osvgpu_calc_dsv_11);
+    assert(guarded.funcs.pfnCreateDepthStencilView == osvgpu_create_dsv_11);
+    assert(guarded.funcs.pfnSetRenderTargets == osvgpu_set_render_targets_11);
+    assert(guarded.funcs.pfnSetResourceMinLOD == osvgpu_set_resource_min_lod);
+    assert(!guarded.funcs.pfnDispatch && !guarded.funcs.pfnCreateUnorderedAccessView);
+    size_t installed = 0;
+    uintptr_t slots[150];
+    _Static_assert(sizeof(slots) == sizeof(guarded.funcs), "slot extent");
+    memcpy(slots, &guarded.funcs, sizeof(slots));
+    for (size_t i = 0; i < 150; ++i) installed += slots[i] != 0;
+    assert(installed == 99);
+    for (size_t i = 146; i < 150; ++i) assert(slots[i] == 0);
+    printf("Constructed 11.0 table: %zu/150 callbacks; build-2 recycle tail empty\n", installed);
+    UINT support = 0;
+    guarded.funcs.pfnCheckFormatSupport(handle, DXGI_FORMAT_R8G8B8A8_UNORM, &support);
+    assert(support & D3D10_DDI_FORMAT_SUPPORT_SHADER_SAMPLE);
+    assert(guarded.funcs.pfnCalcPrivateBlendStateSize(handle,
+        &(D3D10_1_DDI_BLEND_DESC){0}) == sizeof(osvgpu_umd_blend));
+    guarded.funcs.pfnRelocateDeviceFuncs(handle, &guarded.funcs);
+    assert(device.device_functions == (D3D10DDI_DEVICEFUNCS *)&guarded.funcs);
+    device.device_functions = NULL;
+    guarded.funcs.pfnRelocateDeviceFuncs(wrong, &guarded.funcs);
+    assert(device.device_functions == NULL);
+    guarded.funcs.pfnRelocateDeviceFuncs(handle, NULL);
+    assert(device.device_functions == NULL);
+    puts("PASS constructed D3D11 table bounds, typed slots, callbacks and relocation");
+}
+
 static unsigned resource11_allocs, resource11_frees, resource11_errors;
 static HRESULT resource11_allocate_result, resource11_error;
 
@@ -3618,6 +3662,7 @@ int main(int argc, char **argv)
     test_resource_copies();
     test_copy_only_textures();
     test_mip_resource_creation();
+    test_d3d11_constructed_table();
     test_d3d11_min_lod();
     test_rg32_blur_prerequisite();
     test_rg32_cascade_storage();
