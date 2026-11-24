@@ -243,6 +243,9 @@ row[5:]=['Integrated production DDI replay','./evidence.html#accepted-patches']
 checkpoint('Direct3D 9','X8R8G8B8 render target DDI readback','Production DDI replay passed full and offset rectangles, pitch, lock and unlock errors; native pixels remain unverified.','Offline pass')
 row=catalog['Direct3D 9']['rows']['X8R8G8B8 render target DDI readback']
 row[5:]=['Integrated production DDI replay','./evidence.html#accepted-patches']
+checkpoint('Direct3D 9','ColorFill A8 host pixel oracle','Native host A8 oracle passed full 32-bit alpha comparisons and corruption controls; no driver A8 or guest pixel qualification.','Offline pass')
+row=catalog['Direct3D 9']['rows']['ColorFill A8 host pixel oracle']
+row[5:]=['Native host oracle only','./evidence.html#accepted-patches']
 checkpoint('Direct3D 9','ColorFill public pixel probe tooling','Host pixel oracle passed and amd64 public probe compiled; no matched Windows guest result or native pixels.','Offline pass')
 row=catalog['Direct3D 9']['rows']['ColorFill public pixel probe tooling']
 row[5:]=['Approved host oracle and cross-build','./evidence.html#accepted-patches']

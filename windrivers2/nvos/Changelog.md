@@ -2,6 +2,8 @@
 
 ## 2026-11-24
 
+- Integrated A8 ColorFill host oracle in `0501a68` (`53572c8ebed23739161c4beb7b2f9eb96bf46987e12be91a2688433b39f48dc3`). Native host build and 32-bit alpha corruption checks passed. This is tooling evidence; driver A8 and guest pixels remain unqualified.
+
 - Integrated OpenGL integer lighting dispatch in `ed28038` (`abf5d732013caf0b906bc49ed4249d19aec47c38e0a80f27d599e619716580be`). Production ICD and private Wine `--lighting` state replay passed for implemented pnames and error controls. Local viewer and native pixels remain unverified.
 
 - Integrated approved OpenGL raster position slots 62–85 in `91ac70f` (`a19bb8d83086fd321cf6c0a5cb10946a09f380dbcb24744b1866c991e8b07430`). Production ICD built on the combined source; approved private Wine state replay covered scalar/vector conversion and display-list capture. Native rendered pixels remain unverified.
