@@ -25,6 +25,11 @@ int main()
     bytes[static_cast<size_t>(top) * pitch + left * 4] ^= 1;
     if (!valid() || check(bytes.data(), width * 4 - 4, r) || check(bytes.data(), -pitch, r) ||
         check(bytes.data(), pitch + 1, r) || check(nullptr, pitch, r)) return 4;
+    if (!check(bytes.data(), pitch, r, true) || r.bad != 0) return 5;
+    bytes[static_cast<size_t>(top) * pitch + left * 4 + 3] ^= 1;
+    bytes[static_cast<size_t>(top) * pitch + (left - 1) * 4 + 3] ^= 1;
+    if (!check(bytes.data(), pitch, r, true) || r.bad != 2 || !valid()) return 6;
+    puts("A8R8G8B8 detects both alpha errors, X8R8G8B8 ignores both: PASS");
     puts("padded pitch, adjacent/interior corruption, and invalid pitches: PASS");
     return 0;
 }
