@@ -579,8 +579,8 @@ $(BUILD)/osvgpu-nvenc-test.exe: include/osvgpu/video_layout.h src/um/osvgpu_nven
 	  $(addprefix "$(OSVGPU_NVENC_REFERENCE)/src/",$(OSVGPU_NVENC_REFERENCE_SOURCES)) \
 	  -static -lm -lmfplat -lmfuuid -lole32 -luuid
 
-# One API per invocation on the OSVGPU adapter: d3d9, d3d10, d3d11, d3d12, opengl.
-$(BUILD)/osvgpu-api-probe.exe: src/um/osvgpu_api_probe.cpp
+# One API per invocation on the OSVGPU adapter: d3d9, d3d9-colorfill, d3d10, d3d11, d3d12, opengl.
+$(BUILD)/osvgpu-api-probe.exe: src/um/osvgpu_api_probe.cpp src/um/osvgpu_d3d9_colorfill_pixels.hpp
 	mkdir -p $(BUILD)
 	$(CLANGXX) --target=x86_64-w64-windows-gnu -std=c++17 -Wall -Wextra -Werror \
 	  -fno-exceptions -fno-rtti -nostdlib++ -municode -o $@ $< \

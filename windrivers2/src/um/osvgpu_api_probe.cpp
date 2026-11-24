@@ -15,6 +15,9 @@
 #include <stdint.h>
 #include <wchar.h>
 #include <string.h>
+#ifndef OSVGPU_WOW64_PROBE
+#include "osvgpu_d3d9_colorfill_pixels.hpp"
+#endif
 
 #ifdef OSVGPU_WOW64_PROBE
 #include "osvgpu_module_identity.hpp"
@@ -261,6 +264,101 @@ int probe_d3d9(const RECT &desktop, const wchar_t *output
     return result;
 #endif
 }
+
+#ifndef OSVGPU_WOW64_PROBE
+int probe_d3d9_colorfill(const RECT &desktop, const wchar_t *output)
+{
+    const char *api = "d3d9-colorfill";
+    IDirect3D9 *d3d = Direct3DCreate9(D3D_SDK_VERSION);
+    if (!d3d) return verdict(api, false, "Direct3DCreate9 returned null");
+    UINT ordinal = UINT_MAX;
+    bool ambiguous = false;
+    for (UINT index = 0; index < d3d->GetAdapterCount(); ++index) {
+        D3DADAPTER_IDENTIFIER9 id = {};
+        if (FAILED(d3d->GetAdapterIdentifier(index, 0, &id))) continue;
+        MONITORINFOEXW monitor = {};
+        monitor.cbSize = sizeof(monitor);
+        HMONITOR handle = d3d->GetAdapterMonitor(index);
+        if (id.VendorId == vendor_id && id.DeviceId == device_id && output[0] &&
+            handle && GetMonitorInfoW(handle, &monitor) &&
+            _wcsicmp(monitor.szDevice, output) == 0) {
+            ambiguous |= ordinal != UINT_MAX;
+            ordinal = index;
+        }
+    }
+    if (ordinal == UINT_MAX || ambiguous) {
+        d3d->Release();
+        return verdict(api, false, "no unique Direct3D 9 adapter for the OSVGPU display");
+    }
+    HWND window = make_window(desktop);
+    if (!window) { d3d->Release(); return verdict(api, false, "no probe window"); }
+    D3DPRESENT_PARAMETERS pp = {};
+    pp.Windowed = TRUE;
+    pp.SwapEffect = D3DSWAPEFFECT_DISCARD;
+    pp.BackBufferFormat = D3DFMT_X8R8G8B8;
+    pp.BackBufferWidth = extent;
+    pp.BackBufferHeight = extent;
+    pp.hDeviceWindow = window;
+    IDirect3DDevice9 *device = nullptr;
+    IDirect3DSurface9 *target = nullptr, *copy = nullptr;
+    HRESULT create = d3d->CreateDevice(ordinal, D3DDEVTYPE_HAL, window,
+        D3DCREATE_HARDWARE_VERTEXPROCESSING, &pp, &device);
+    HRESULT surface = E_FAIL, fill_background = E_FAIL, fill_foreground = E_FAIL;
+    HRESULT copy_create = E_FAIL, readback = E_FAIL, lock_status = E_FAIL, unlock_status = E_FAIL;
+    osvgpu_colorfill::Result pixels = {};
+    bool pitch_ok = false;
+    if (SUCCEEDED(create) && device) {
+        surface = device->CreateRenderTarget(extent, extent, D3DFMT_X8R8G8B8,
+            D3DMULTISAMPLE_NONE, 0, FALSE, &target, nullptr);
+        if (SUCCEEDED(surface) && target) {
+            const RECT interior = {static_cast<LONG>(osvgpu_colorfill::left),
+                static_cast<LONG>(osvgpu_colorfill::top),
+                static_cast<LONG>(osvgpu_colorfill::right),
+                static_cast<LONG>(osvgpu_colorfill::bottom)};
+            fill_background = device->ColorFill(target, nullptr, osvgpu_colorfill::background);
+            if (SUCCEEDED(fill_background))
+                fill_foreground = device->ColorFill(target, &interior, osvgpu_colorfill::foreground);
+            if (SUCCEEDED(fill_foreground))
+                copy_create = device->CreateOffscreenPlainSurface(extent, extent,
+                    D3DFMT_X8R8G8B8, D3DPOOL_SYSTEMMEM, &copy, nullptr);
+            if (SUCCEEDED(copy_create) && copy)
+                readback = device->GetRenderTargetData(target, copy);
+            if (SUCCEEDED(readback)) {
+                D3DLOCKED_RECT locked = {};
+                lock_status = copy->LockRect(&locked, nullptr, D3DLOCK_READONLY);
+                if (SUCCEEDED(lock_status)) {
+                    pitch_ok = osvgpu_colorfill::check(locked.pBits, locked.Pitch, pixels);
+                    unlock_status = copy->UnlockRect();
+                }
+            }
+        }
+    }
+    const bool native = GetModuleHandleW(L"osvgpu-wddm-umd.dll") != nullptr &&
+        GetModuleHandleW(L"d3d9on12.dll") == nullptr &&
+        GetModuleHandleW(L"d3d10warp.dll") == nullptr;
+    char detail[512];
+    snprintf(detail, sizeof(detail),
+        "ordinal=%u native=%u create=0x%08lx target=0x%08lx fill_bg=0x%08lx fill_fg=0x%08lx systemmem=0x%08lx readback=0x%08lx lock=0x%08lx unlock=0x%08lx pitch_ok=%u inside=%u outside=%u bad=%u",
+        ordinal, native, static_cast<unsigned long>(create), static_cast<unsigned long>(surface),
+        static_cast<unsigned long>(fill_background), static_cast<unsigned long>(fill_foreground),
+        static_cast<unsigned long>(copy_create), static_cast<unsigned long>(readback),
+        static_cast<unsigned long>(lock_status), static_cast<unsigned long>(unlock_status),
+        pitch_ok, pixels.inside, pixels.outside, pixels.bad);
+    const bool pass = native && SUCCEEDED(create) && device && SUCCEEDED(surface) && target &&
+        SUCCEEDED(fill_background) && SUCCEEDED(fill_foreground) && SUCCEEDED(copy_create) && copy &&
+        SUCCEEDED(readback) && SUCCEEDED(lock_status) && SUCCEEDED(unlock_status) && pitch_ok &&
+        pixels.inside == (osvgpu_colorfill::right - osvgpu_colorfill::left) *
+                         (osvgpu_colorfill::bottom - osvgpu_colorfill::top) &&
+        pixels.inside + pixels.outside == extent * extent && pixels.bad == 0;
+    const int result = verdict(api, pass, detail);
+    if (copy) copy->Release();
+    if (target) target->Release();
+    if (device) device->Release();
+    DestroyWindow(window);
+    d3d->Release();
+    return result;
+}
+#endif
 
 HRESULT create_d3d10_hardware_device(IDXGIAdapter *adapter, ID3D10Device **device)
 {
@@ -887,7 +985,7 @@ int wmain(int argc, wchar_t **argv)
         !staging_extent(argv[2], width) || !staging_extent(argv[3], height) ||
         (argc == 5 && wcscmp(argv[4], L"map-only") != 0)) : argc != 2) {
         fprintf(stderr, "Usage: osvgpu-api-probe d3d11-staging WIDTH HEIGHT [map-only]\n");
-        fprintf(stderr, "Usage: osvgpu-api-probe d3d9|d3d10|d3d11|d3d11-fl11|d3d12|opengl|primary\n");
+        fprintf(stderr, "Usage: osvgpu-api-probe d3d9|d3d9-colorfill|d3d10|d3d11|d3d11-fl11|d3d12|opengl|primary\n");
         return 2;
     }
     IDXGIAdapter *adapter = nullptr;
@@ -899,6 +997,7 @@ int wmain(int argc, wchar_t **argv)
     }
     if (staging_mode) return probe_d3d11_staging(adapter, width, height, argc == 5);
     if (wcscmp(argv[1], L"d3d9") == 0) return probe_d3d9(desktop, output);
+    if (wcscmp(argv[1], L"d3d9-colorfill") == 0) return probe_d3d9_colorfill(desktop, output);
     if (wcscmp(argv[1], L"d3d10") == 0) return probe_d3d10(adapter);
     if (wcscmp(argv[1], L"d3d11") == 0) return probe_d3d11(adapter, false);
     if (wcscmp(argv[1], L"d3d11-fl11") == 0) return probe_d3d11(adapter, true);
