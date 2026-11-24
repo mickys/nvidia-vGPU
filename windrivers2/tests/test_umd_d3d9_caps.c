@@ -54,21 +54,33 @@ static int check_caps(HANDLE adapter, PFND3DDDI_GETCAPS get_caps)
     caps.DataSize = sizeof(UINT);
     CHECK(get_caps(adapter, &caps) == S_OK);
     memcpy(&count, output, sizeof(count));
-    CHECK(count == 0);
+    CHECK(count == 2);
     CHECK(!memcmp(output + sizeof(count), expected + sizeof(count),
                   sizeof(output) - sizeof(count)));
 
     caps.Type = D3DDDICAPS_GETFORMATDATA;
     caps.pData = NULL;
     caps.DataSize = count * sizeof(FORMATOP);
-    CHECK(get_caps(adapter, &caps) == S_OK);
+    CHECK(get_caps(adapter, &caps) == E_INVALIDARG);
     caps.DataSize = sizeof(FORMATOP);
     CHECK(get_caps(adapter, &caps) == E_INVALIDARG);
     memset(output, 0xa5, sizeof(output));
     caps.pData = output;
+    caps.DataSize = count * sizeof(FORMATOP);
     CHECK(get_caps(adapter, &caps) == S_OK);
-    CHECK(!memcmp(output, expected, sizeof(output)));
+    FORMATOP formats[2];
+    memcpy(formats, output, sizeof(formats));
+    CHECK(formats[0].Format == D3DDDIFMT_X8R8G8B8 &&
+          formats[1].Format == D3DDDIFMT_A8R8G8B8);
+    for (UINT i = 0; i < count; ++i)
+        CHECK(formats[i].Operations == FORMATOP_OFFSCREEN_RENDERTARGET &&
+              !formats[i].FlipMsTypes && !formats[i].BltMsTypes &&
+              !formats[i].PrivateFormatBitCount);
+    CHECK(!memcmp(output + sizeof(formats), expected + sizeof(formats),
+                  sizeof(output) - sizeof(formats)));
 
+    memset(output, 0xa5, sizeof(output));
+    memset(expected, 0xa5, sizeof(expected));
     caps.Type = D3DDDICAPS_GETD3D9CAPS;
     caps.DataSize = sizeof(D3DCAPS9) - 1;
     CHECK(get_caps(adapter, &caps) == E_INVALIDARG);

@@ -111,7 +111,8 @@ static HRESULT create_render_target(osvgpu_d3d9_device *device, D3DDDIARG_CREATE
 {
     const D3DDDI_RESOURCEFLAGS supported = {.RenderTarget = 1, .NotLockable = 1};
     const D3DDDI_SURFACEINFO *surface = args->pSurfList;
-    if (args->Pool != D3DDDIPOOL_VIDEOMEMORY || args->Format != D3DDDIFMT_X8R8G8B8 ||
+    if (args->Pool != D3DDDIPOOL_VIDEOMEMORY || (args->Format != D3DDDIFMT_X8R8G8B8 &&
+        args->Format != D3DDDIFMT_A8R8G8B8) ||
         args->Flags.Value != supported.Value || !device->allocate || !device->deallocate)
         return D3DERR_NOTAVAILABLE;
     if (surface->pSysMem || surface->Depth > 1 || !surface->Width || !surface->Height ||
@@ -138,7 +139,9 @@ static HRESULT create_render_target(osvgpu_d3d9_device *device, D3DDDIARG_CREATE
     osvgpu_umd_resource_desc desc = {
         .magic = OSVGPU_UMD_RESOURCE_MAGIC, .version = OSVGPU_UMD_RESOURCE_VERSION,
         .size = sizeof(desc), .width = surface->Width, .height = surface->Height,
-        .pitch = pitch, .format = OSVGPU_DXGI_FORMAT_BGRX8_UNORM, .allocation_bytes = bytes,
+        .pitch = pitch, .format = args->Format == D3DDDIFMT_A8R8G8B8 ?
+            OSVGPU_ESCAPE_FORMAT_B8G8R8A8_UNORM : OSVGPU_DXGI_FORMAT_BGRX8_UNORM,
+        .allocation_bytes = bytes,
         .user_address = (UINT64)(ULONG_PTR)resource->backing,
     };
 #if D3D_UMD_INTERFACE_VERSION >= D3D_UMD_INTERFACE_VERSION_WIN7
@@ -357,7 +360,8 @@ static HRESULT copy_box(HANDLE device, HANDLE dst_handle, HANDLE src_handle,
         return E_INVALIDARG;
 
     if (!src->pixels && src->allocation && dst->pixels && !dst->allocation &&
-        !volume && src->format == D3DDDIFMT_X8R8G8B8) {
+        !volume && (src->format == D3DDDIFMT_X8R8G8B8 ||
+                    src->format == D3DDDIFMT_A8R8G8B8)) {
         osvgpu_d3d9_device *state = device;
         if (!state->lock_allocation || !state->unlock_allocation)
             return D3DERR_NOTAVAILABLE;
@@ -536,7 +540,8 @@ static HRESULT submit_color_clear(osvgpu_d3d9_device *device,
         .magic = OSVGPU_WDDM_COMMAND_MAGIC, .version = OSVGPU_WDDM_COMMAND_VERSION,
         .size = sizeof(command), .operation = OSVGPU_WDDM_COMMAND_CLEAR_TARGET,
         .width = target->width, .height = target->height, .pitch = target->pitch,
-        .format = OSVGPU_DXGI_FORMAT_BGRX8_UNORM,
+        .format = target->format == D3DDDIFMT_A8R8G8B8 ?
+            OSVGPU_ESCAPE_FORMAT_B8G8R8A8_UNORM : OSVGPU_DXGI_FORMAT_BGRX8_UNORM,
     };
     if (!device->render || !device->command_buffer ||
         device->command_buffer_size < sizeof(command) ||
@@ -547,7 +552,7 @@ static HRESULT submit_color_clear(osvgpu_d3d9_device *device,
         ((color >> 16) & 0xffu) / 255.0f,
         ((color >> 8) & 0xffu) / 255.0f,
         (color & 0xffu) / 255.0f,
-        1.0f,
+        target->format == D3DDDIFMT_A8R8G8B8 ? ((color >> 24) & 0xffu) / 255.0f : 1.0f,
     };
     memcpy(command.rgba, rgba, sizeof(rgba));
     const D3DDDI_ALLOCATIONLIST allocation = {
@@ -592,7 +597,8 @@ static HRESULT APIENTRY color_fill(HANDLE handle, const D3DDDIARG_COLORFILL *arg
     const osvgpu_d3d9_resource *target = find_resource(device, args->hResource);
     if (!target || !target->allocation) return E_INVALIDARG;
     if (args->SubResourceIndex || args->Flags.Value ||
-        target->format != D3DDDIFMT_X8R8G8B8) return D3DERR_NOTAVAILABLE;
+        (target->format != D3DDDIFMT_X8R8G8B8 &&
+         target->format != D3DDDIFMT_A8R8G8B8)) return D3DERR_NOTAVAILABLE;
     if (args->DstRect.left < 0 || args->DstRect.top < 0 ||
         args->DstRect.right <= args->DstRect.left ||
         args->DstRect.bottom <= args->DstRect.top ||
@@ -606,7 +612,8 @@ static HRESULT APIENTRY color_fill(HANDLE handle, const D3DDDIARG_COLORFILL *arg
             .size = sizeof(command), .operation = OSVGPU_WDDM_COMMAND_FILL_RECT,
             .left = args->DstRect.left, .top = args->DstRect.top,
             .right = args->DstRect.right, .bottom = args->DstRect.bottom,
-            .color = args->Color | 0xff000000u,
+            .color = target->format == D3DDDIFMT_A8R8G8B8 ?
+                args->Color : args->Color | 0xff000000u,
         };
         if (!device->render || !device->command_buffer ||
             device->command_buffer_size < sizeof(command) ||

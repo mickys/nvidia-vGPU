@@ -33,6 +33,7 @@ static HRESULT render_status;
 static UINT initial_command_size = sizeof(commands[0]), initial_list_size = 1;
 static BOOL omit_command_buffer, omit_allocation_list, short_replacement;
 static BOOL zero_next_command, zero_next_list;
+static BOOL alpha_mode;
 
 static HRESULT APIENTRY render_target(HANDLE device, D3DDDICB_RENDER *args)
 {
@@ -41,6 +42,34 @@ static HRESULT APIENTRY render_target(HANDLE device, D3DDDICB_RENDER *args)
     const osvgpu_wddm_rect_fill *rect = (const osvgpu_wddm_rect_fill *)command;
     const D3DDDI_ALLOCATIONLIST *list = &lists[buffer_index];
     const FLOAT expected[] = {0x12 / 255.0f, 0x78 / 255.0f, 0xe4 / 255.0f, 1.0f};
+    if (alpha_mode) {
+        const BOOL partial = rect->operation == OSVGPU_WDDM_COMMAND_FILL_RECT;
+        const UINT color = partial ? 0x7bde2468u : 0x2913579bu;
+        const FLOAT rgba[] = {0x13 / 255.0f, 0x57 / 255.0f,
+                              0x9b / 255.0f, 0x29 / 255.0f};
+        if (device != &runtime_device || args->hContext != &runtime_context ||
+            args->NumAllocations != 1 || list->hAllocation != 2 || list->Value != 1 ||
+            (partial ? (args->CommandLength != sizeof(*rect) ||
+                        rect->left != 1 || rect->top != 2 || rect->right != 5 ||
+                        rect->bottom != 6 || rect->color != color) :
+                       (args->CommandLength != sizeof(*command) ||
+                        command->format != OSVGPU_ESCAPE_FORMAT_B8G8R8A8_UNORM ||
+                        memcmp(command->rgba, rgba, sizeof(rgba))))) {
+            unexpected_callback = TRUE;
+            return E_UNEXPECTED;
+        }
+        if (SUCCEEDED(render_status)) {
+            for (UINT y = partial ? 2 : 0; y < (partial ? 6u : 9u); ++y)
+                for (UINT x = partial ? 1 : 0; x < (partial ? 5u : 65u); ++x)
+                    ((UINT *)((BYTE *)target_backing + y * 512))[x] = color;
+        }
+        args->pNewCommandBuffer = &commands[1];
+        args->NewCommandBufferSize = sizeof(commands[1]);
+        args->pNewAllocationList = &lists[1];
+        args->NewAllocationListSize = 1;
+        if (SUCCEEDED(render_status)) buffer_index = 1;
+        return render_status;
+    }
     if (device != &runtime_device || args->hContext != &runtime_context ||
         (rect->operation == OSVGPU_WDDM_COMMAND_FILL_RECT &&
          (args->CommandLength != sizeof(*rect) || rect->left != 0 || rect->top != 0 ||
@@ -103,7 +132,8 @@ static HRESULT APIENTRY allocate_target(HANDLE device, D3DDDICB_ALLOCATE *args)
     if (desc->magic != OSVGPU_UMD_RESOURCE_MAGIC || desc->version != OSVGPU_UMD_RESOURCE_VERSION ||
         desc->size != sizeof(*desc) || desc->flags || desc->width != 65 || desc->height != 9 ||
         desc->pitch != 512 || desc->allocation_bytes != 8192 ||
-        desc->format != OSVGPU_DXGI_FORMAT_BGRX8_UNORM ||
+        desc->format != (alpha_mode ? OSVGPU_ESCAPE_FORMAT_B8G8R8A8_UNORM :
+                         OSVGPU_DXGI_FORMAT_BGRX8_UNORM) ||
         desc->user_address != (UINT64)(ULONG_PTR)target_backing || !backing_committed())
         return E_UNEXPECTED;
     if (FAILED(allocate_status))
@@ -146,6 +176,57 @@ static HRESULT APIENTRY unlock_readback(HANDLE device, const D3DDDICB_UNLOCK *ar
         !args->phAllocations || args->phAllocations[0] != 2)
         return E_UNEXPECTED;
     return read_unlock_status;
+}
+
+static int check_alpha_fill(HANDLE device, const D3DDDI_DEVICEFUNCS *funcs)
+{
+    BYTE pixels[9 * 272];
+    memset(pixels, 0xa5, sizeof(pixels));
+    D3DDDI_SURFACEINFO gpu_surface = {.Width = 65, .Height = 9};
+    D3DDDIARG_CREATERESOURCE gpu = {
+        .hResource = &runtime_target, .Pool = D3DDDIPOOL_VIDEOMEMORY,
+        .Format = D3DDDIFMT_A8R8G8B8, .pSurfList = &gpu_surface, .SurfCount = 1,
+        .Flags = {.RenderTarget = 1, .NotLockable = 1},
+    };
+    alpha_mode = TRUE;
+    gpu.Format = D3DDDIFMT_R5G6B5;
+    CHECK(funcs->pfnCreateResource(device, &gpu) == D3DERR_NOTAVAILABLE);
+    gpu.Format = D3DDDIFMT_A8R8G8B8;
+    CHECK(funcs->pfnCreateResource(device, &gpu) == S_OK);
+    D3DDDIARG_SETRENDERTARGET bind = {.hRenderTarget = gpu.hResource};
+    CHECK(funcs->pfnSetRenderTarget(device, &bind) == S_OK);
+    D3DDDIARG_CLEAR clear = {.Flags = D3DCLEAR_TARGET, .FillColor = 0x2913579bu};
+    CHECK(funcs->pfnClear(device, &clear, 0, NULL) == S_OK);
+    D3DDDIARG_COLORFILL fill = {
+        .hResource = gpu.hResource, .DstRect = {1, 2, 5, 6}, .Color = 0x7bde2468u,
+    };
+    CHECK(funcs->pfnColorFill(device, &fill) == S_OK);
+    D3DDDI_SURFACEINFO cpu_surface = {
+        .Width = 65, .Height = 9, .pSysMem = pixels, .SysMemPitch = 272,
+    };
+    D3DDDIARG_CREATERESOURCE cpu = {
+        .hResource = &cpu_surface, .Pool = D3DDDIPOOL_SYSTEMMEM,
+        .Format = D3DDDIFMT_A8R8G8B8, .pSurfList = &cpu_surface, .SurfCount = 1,
+    };
+    CHECK(funcs->pfnCreateResource(device, &cpu) == S_OK);
+    D3DDDIARG_BLT blt = {
+        .hSrcResource = gpu.hResource, .hDstResource = cpu.hResource,
+        .SrcRect = {0, 0, 65, 9}, .DstRect = {0, 0, 65, 9},
+    };
+    const unsigned prior_locks = read_locks, prior_unlocks = read_unlocks;
+    CHECK(funcs->pfnBlt(device, &blt) == S_OK &&
+          read_locks == prior_locks + 1 && read_unlocks == prior_unlocks + 1);
+    for (UINT y = 0; y < 9; ++y) {
+        for (UINT x = 0; x < 65; ++x)
+            CHECK(((UINT *)(pixels + y * 272))[x] ==
+                  (x >= 1 && x < 5 && y >= 2 && y < 6 ? 0x7bde2468u : 0x2913579bu));
+        for (UINT pad = 260; pad < 272; ++pad)
+            CHECK(pixels[y * 272 + pad] == 0xa5);
+    }
+    CHECK(funcs->pfnDestroyResource(device, cpu.hResource) == S_OK);
+    CHECK(funcs->pfnDestroyResource(device, gpu.hResource) == S_OK);
+    alpha_mode = FALSE;
+    return 0;
 }
 
 static int check_readback(HANDLE device, const D3DDDI_DEVICEFUNCS *funcs)
@@ -707,6 +788,7 @@ int main(void)
     args.hDevice = &runtime_device;
     CHECK(adapter_funcs.pfnCreateDevice(adapter.hAdapter, &args) == S_OK);
     CHECK(check_readback(args.hDevice, &funcs) == 0);
+    CHECK(check_alpha_fill(args.hDevice, &funcs) == 0);
     CHECK(funcs.pfnDestroyDevice(args.hDevice) == S_OK);
     CHECK(!unexpected_callback);
     CHECK(adapter_funcs.pfnCloseAdapter(adapter.hAdapter) == S_OK);

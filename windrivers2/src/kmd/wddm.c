@@ -8314,7 +8314,8 @@ static BOOLEAN osvgpu_wddm_twod_surface(const osvgpu_wddm_allocation *allocation
     if (!allocation || allocation->magic != OSVGPU_WDDM_ALLOCATION_MAGIC ||
         !allocation->backing_mdl || !allocation->gpu_virtual_address ||
         !allocation->desc.allocation_bytes ||
-        (bgrx_fill ? allocation->desc.format != OSVGPU_DXGI_FORMAT_BGRX8_UNORM :
+        (bgrx_fill ? (allocation->desc.format != OSVGPU_DXGI_FORMAT_BGRX8_UNORM &&
+            allocation->desc.format != OSVGPU_ESCAPE_FORMAT_B8G8R8A8_UNORM) :
             !OSVGPU_ESCAPE_FORMAT_IS_RGBA8(allocation->desc.format)) ||
         (allocation->desc.flags && allocation->desc.flags != tiled))
         return FALSE;

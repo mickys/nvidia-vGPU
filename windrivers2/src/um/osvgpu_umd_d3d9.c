@@ -7,9 +7,13 @@
 #include "osvgpu/umd_protocol.h"
 #include "osvgpu_umd_d3d9_context.h"
 
-/* System-memory transfers do not provide any native texture, display,
- * or rendering format operations. */
-static const UINT osvgpu_d3d9_format_count = 0;
+/* Only these offscreen render targets have GPU allocation and fill support. */
+static const FORMATOP osvgpu_d3d9_formats[] = {
+    {.Format = D3DDDIFMT_X8R8G8B8, .Operations = FORMATOP_OFFSCREEN_RENDERTARGET},
+    {.Format = D3DDDIFMT_A8R8G8B8, .Operations = FORMATOP_OFFSCREEN_RENDERTARGET},
+};
+static const UINT osvgpu_d3d9_format_count =
+    sizeof(osvgpu_d3d9_formats) / sizeof(osvgpu_d3d9_formats[0]);
 static const D3DCAPS9 osvgpu_d3d9_caps = {
     .DeviceType = D3DDEVTYPE_HAL,
 };
@@ -29,8 +33,7 @@ static HRESULT APIENTRY osvgpu_d3d9_get_caps(
         size = sizeof(osvgpu_d3d9_format_count);
         break;
     case D3DDDICAPS_GETFORMATDATA:
-        /* The empty array needs no output buffer. */
-        data = NULL;
+        data = osvgpu_d3d9_formats;
         size = osvgpu_d3d9_format_count * sizeof(FORMATOP);
         break;
     case D3DDDICAPS_GETD3D9CAPS:

@@ -639,8 +639,16 @@ static void rectangle_fill(void)
     check_render_failure(&args, STATUS_INVALID_PARAMETER);
     ref.WriteOperation = 1;
     allocation.desc.format = OSVGPU_ESCAPE_FORMAT_B8G8R8A8_UNORM;
-    check_render_failure(&args, STATUS_INVALID_PARAMETER);
+    fill.color = 0x7b123456u;
+    CHECK(osvgpu_wddm_render_clear(&context, &args) == STATUS_SUCCESS);
+    CHECK(p->private.dma_bytes == OSVGPU_TWOD_FILL_DWORDS * sizeof(ULONG));
+    BOOL found_alpha_color = FALSE;
+    for (UINT i = 0; i < OSVGPU_TWOD_FILL_DWORDS; ++i)
+        if (p->dma[i] == 0x7b123456u) found_alpha_color = TRUE;
+    CHECK(found_alpha_color);
+    args.pDmaBuffer = p->dma;
     allocation.desc.format = OSVGPU_DXGI_FORMAT_BGRX8_UNORM;
+    fill.color = 0xff123456u;
     CHECK(osvgpu_wddm_render_clear(&context, &args) == STATUS_SUCCESS);
     CHECK(p->private.dma_bytes == OSVGPU_TWOD_FILL_DWORDS * sizeof(ULONG));
     CHECK(args.pDmaBuffer == (BYTE *)p->dma + p->private.dma_bytes);
