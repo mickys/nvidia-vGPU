@@ -58,15 +58,23 @@ and clear lack per-view write protection. Failed creation preserves private
 storage and the view list. The fixture checks the guarded WDK ABI and compares
 view initialization and destruction with the live 10.x D24S8 callbacks.
 
+The typed 11.0 `pfnSetRenderTargets` occupies slot 30 of the WDK table.
+The callback shares the 10.x RTV/DSV binding checks and accepts empty
+UAV updates and arrays of null UAV handles. It validates the UAV span
+and update hint against the WDK bounds and examines every supplied
+handle. Initial counts apply only to supported counter or append UAVs.
+A rejected call reports a device error and preserves the attachments
+and draw state. The 11.0 slot is exercised through the private fixture.
+
 ## Unresolved slots
 
 | Group | Work for the 11.0 table |
 | --- | --- |
-| Changed legacy signatures | Typed relocation and render-target binding with the 11.0 UAV arguments. Handle 11.0 descriptor and binding semantics at each boundary. |
+| Changed legacy signatures | Typed relocation. |
 | Legacy gaps | Dynamic resource discard map/unmap, DrawAuto and SetTextFilterSize. Audit runtime reachability and feature requirements before assigning any existing handler. |
 | Stream output and indirect draw | GS-with-stream-output size/create and both indirect draw callbacks. DrawAuto also needs stream-output counts. |
 | Tessellation and shader interfaces | HS and DS create and binding, tessellation shader sizing, and shader-with-interfaces callbacks for PS, VS, GS, HS, DS and CS. |
-| Compute and UAVs | CS creation and binding, UAV size/create/destroy, integer and float clear, CS UAV binding, direct and indirect dispatch, and structure-count copy. OM UAV binding is part of the changed render-target callback. |
+| Compute and UAVs | CS creation and binding, UAV size/create/destroy, integer and float clear, CS UAV binding, direct and indirect dispatch, and structure-count copy. Active OM UAV binds also need support. |
 | Resource LOD | SetResourceMinLOD and its effect on sampling. |
 | Deferred contexts and command lists | Nine slots gated on command-list caps, including execution, handle and storage sizing, create, abandon and destroy. Four additional recycle slots are gated on build-2 command-list caps. |
 | PSGP | ResetPrimitiveID and SetVertexPipelineOutput belong to the conditional rasterization-only layout. |

@@ -3397,11 +3397,10 @@ static void APIENTRY osvgpu_clear_rtv(
     device->last_error = status;
 }
 
-static void APIENTRY osvgpu_set_render_targets(
-    D3D10DDI_HDEVICE handle, CONST D3D10DDI_HRENDERTARGETVIEW *views,
-    UINT count, UINT clear, D3D10DDI_HDEPTHSTENCILVIEW depth)
+static void osvgpu_bind_render_targets(osvgpu_umd_device *device,
+    CONST D3D10DDI_HRENDERTARGETVIEW *views, UINT count, UINT clear,
+    D3D10DDI_HDEPTHSTENCILVIEW depth, BOOL legacy)
 {
-    osvgpu_umd_device *device = osvgpu_device_from_handle(handle);
     osvgpu_umd_rtv *resolved[8];
     BOOL msaa = FALSE, depth_msaa = FALSE;
     if (!device) return;
@@ -3410,6 +3409,8 @@ static void APIENTRY osvgpu_set_render_targets(
         for (depth_view = device->depth_views; depth_view; depth_view = depth_view->next)
             if (depth_view == depth.pDrvPrivate) break;
         if (!depth_view || !depth_view->resource) goto rejected;
+        if (!legacy && (!depth_view->resource->allocated || depth_view->resource->device != device))
+            goto rejected;
         depth_msaa = depth_view->resource->desc.flags == OSVGPU_UMD_RESOURCE_D24S8_4X;
     }
     if (count > 8 || clear > 8-count || (count && !views)) goto rejected;
@@ -3451,11 +3452,55 @@ static void APIENTRY osvgpu_set_render_targets(
 rejected:
     /* A rejected paired bind leaves the old attachments intact. Suppress
      * drawing against them until the runtime binds a supported set. */
-    if (depth.pDrvPrivate ||
+    if (legacy && (depth.pDrvPrivate ||
         (device->depth_view && device->depth_view->resource &&
-         device->depth_view->resource->desc.flags == OSVGPU_UMD_RESOURCE_D24S8_4X))
+         device->depth_view->resource->desc.flags == OSVGPU_UMD_RESOURCE_D24S8_4X)))
         device->depth_4x_bind_rejected = TRUE;
     osvgpu_shader_error(device);
+}
+
+
+static void APIENTRY osvgpu_set_render_targets(
+    D3D10DDI_HDEVICE handle, CONST D3D10DDI_HRENDERTARGETVIEW *views,
+    UINT count, UINT clear, D3D10DDI_HDEPTHSTENCILVIEW depth)
+{
+    osvgpu_bind_render_targets(osvgpu_device_from_handle(handle), views, count, clear, depth, TRUE);
+}
+
+/* The WDK uses the 64-slot D3D11.1 DDI bound for this shared ABI. */
+enum { OSVGPU_OM_DDI_UAV_SLOT_COUNT = 64 };
+
+static void APIENTRY osvgpu_set_render_targets_11(
+    D3D10DDI_HDEVICE handle, CONST D3D10DDI_HRENDERTARGETVIEW *views,
+    UINT count, UINT clear, D3D10DDI_HDEPTHSTENCILVIEW depth,
+    CONST D3D11DDI_HUNORDEREDACCESSVIEW *uavs, CONST UINT *initial_counts,
+    UINT uav_start, UINT uav_count, UINT range_start, UINT range_size)
+{
+    osvgpu_umd_device *device = osvgpu_device_from_handle(handle);
+    if (!device) return;
+
+    /* Only append/counter UAV binds consume initial counts. The update range
+     * is a hint, so inspect the full binding array even when the hint is empty. */
+    (void)initial_counts;
+    if (uav_start >= OSVGPU_OM_DDI_UAV_SLOT_COUNT ||
+        uav_count > OSVGPU_OM_DDI_UAV_SLOT_COUNT - uav_start ||
+        range_start >= OSVGPU_OM_DDI_UAV_SLOT_COUNT ||
+        range_size > OSVGPU_OM_DDI_UAV_SLOT_COUNT - range_start ||
+        uav_start < count || (uav_count && !uavs))
+        goto rejected;
+    for (UINT i = 0; i < uav_count; ++i)
+        if (uavs[i].pDrvPrivate) goto rejected;
+
+    osvgpu_bind_render_targets(device, views, count, clear, depth, FALSE);
+    return;
+
+rejected:
+    osvgpu_shader_error(device);
+}
+
+static inline void osvgpu_set_om_callbacks_11(D3D11DDI_DEVICEFUNCS *funcs)
+{
+    funcs->pfnSetRenderTargets = osvgpu_set_render_targets_11;
 }
 
 #include "osvgpu_umd_mip.inc"

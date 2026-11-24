@@ -2976,6 +2976,77 @@ _Static_assert(D3D11_DDI_CREATE_DSV_READ_ONLY_DEPTH == 1 &&
     D3D11_DDI_CREATE_DSV_READ_ONLY_STENCIL == 2 && D3D11_DDI_CREATE_DSV_FLAG_MASK == 3,
     "WDK 11.0 DSV flag values");
 
+_Static_assert(offsetof(D3D11DDI_DEVICEFUNCS, pfnSetRenderTargets) == 30 * sizeof(void *),
+    "WDK 11.0 OM callback slot");
+_Static_assert(__builtin_types_compatible_p(__typeof__(&osvgpu_set_render_targets_11),
+    PFND3D11DDI_SETRENDERTARGETS), "WDK 11.0 OM callback signature");
+
+static void test_d3d11_om_slot(PFND3D10DDI_SETRENDERTARGETS legacy)
+{
+    D3D11DDI_DEVICEFUNCS table = {0};
+    osvgpu_set_om_callbacks_11(&table);
+    const D3D10DDI_CORELAYER_DEVICECALLBACKS core = {.pfnSetErrorCb = error_resource11};
+    osvgpu_umd_device device = {.magic = OSVGPU_UMD_DEVICE_HANDLE_MAGIC, .core_callbacks = &core};
+    D3D10DDI_HDEVICE handle = {&device};
+    osvgpu_umd_resource backing = {.device = &device, .allocated = TRUE};
+    osvgpu_umd_rtv color = {.magic = OSVGPU_UMD_VIEW_HANDLE_MAGIC, .resource = &backing};
+    osvgpu_umd_dsv depth = {.resource = &backing};
+    device.rtv_list = &color;
+    device.depth_views = &depth;
+    const D3D10DDI_HRENDERTARGETVIEW views[2] = {{&color}, {&color}};
+    const D3D10DDI_HDEPTHSTENCILVIEW dsv = {&depth}, no_depth = {0};
+    D3D11DDI_HUNORDEREDACCESSVIEW uavs[2] = {{0}, {0}};
+    const UINT initial_counts[2] = {0, 7};
+
+    resource11_errors = 0;
+    legacy(handle, views, 2, 0, dsv);
+    assert(device.render_target_count == 2 && device.render_targets[1] == &color);
+    table.pfnSetRenderTargets(handle, views, 1, 1, no_depth, NULL, NULL, 0, 0, 0, 0);
+    assert(resource11_errors == 1 && resource11_error == D3DDDIERR_DEVICEREMOVED);
+    assert(device.render_target_count == 2 && device.render_targets[0] == &color &&
+        device.render_targets[1] == &color && device.depth_view == &depth &&
+        !device.depth_4x_bind_rejected);
+    resource11_errors = 0;
+    table.pfnSetRenderTargets(handle, views, 1, 1, dsv, NULL, NULL, 1, 0, 0, 0);
+    assert(device.render_target_count == 1 && device.render_targets[0] == &color &&
+        !device.render_targets[1] && device.depth_view == &depth);
+    table.pfnSetRenderTargets(handle, views, 1, 0, dsv, uavs, initial_counts, 1, 2, 0, 3);
+    assert(!resource11_errors);
+
+    struct {
+        const D3D10DDI_HRENDERTARGETVIEW *views;
+        UINT count, clear;
+        D3D10DDI_HDEPTHSTENCILVIEW depth;
+        const D3D11DDI_HUNORDEREDACCESSVIEW *uavs;
+        UINT start, num, range, size;
+    } rejected[] = {
+        {NULL, 0, 1, no_depth, uavs, 0, 2, 0, 0},
+        {NULL, 0, 1, no_depth, NULL, 0, 1, 0, 1},
+        {NULL, 0, 1, no_depth, uavs, UINT_MAX, 1, 0, 0},
+        {NULL, 0, 1, no_depth, uavs, OSVGPU_OM_DDI_UAV_SLOT_COUNT - 1, 2, 0, 0},
+        {NULL, 0, 1, no_depth, NULL, 0, 0, UINT_MAX, 0},
+        {NULL, 0, 1, no_depth, NULL, 0, 0, 1, UINT_MAX},
+        {views, 1, 1, no_depth, uavs, 0, 1, 0, 1},
+        {views, 9, 0, no_depth, NULL, 9, 0, 0, 0},
+        {views, 1, 8, no_depth, NULL, 1, 0, 0, 0},
+        {NULL, 1, 0, no_depth, NULL, 1, 0, 0, 0},
+        {&(D3D10DDI_HRENDERTARGETVIEW){&depth}, 1, 0, dsv, NULL, 1, 0, 0, 0},
+        {NULL, 0, 1, {&color}, NULL, 0, 0, 0, 0},
+    };
+    uavs[1].pDrvPrivate = &depth;
+    for (UINT i = 0; i < ARRAYSIZE(rejected); ++i) {
+        table.pfnSetRenderTargets(handle, rejected[i].views, rejected[i].count,
+            rejected[i].clear, rejected[i].depth, rejected[i].uavs, initial_counts,
+            rejected[i].start, rejected[i].num, rejected[i].range, rejected[i].size);
+        assert(resource11_errors == i + 1 && resource11_error == D3DDDIERR_DEVICEREMOVED);
+        assert(device.render_target_count == 1 && device.render_targets[0] == &color &&
+            !device.render_targets[1] && device.depth_view == &depth && !device.depth_4x_bind_rejected);
+    }
+    table.pfnSetRenderTargets(handle, NULL, 0, 1, no_depth, NULL, NULL, 0, 0, 0, 1);
+    assert(!device.render_target_count && !device.render_targets[0] && !device.depth_view);
+    assert(resource11_errors == ARRAYSIZE(rejected));
+}
+
 static void test_d3d11_dsv_slots(D3D10DDI_HDEVICE handle,
     PFND3D10DDI_CALCPRIVATEDEPTHSTENCILVIEWSIZE legacy_size,
     PFND3D10DDI_CREATEDEPTHSTENCILVIEW legacy_create,
@@ -3227,6 +3298,7 @@ static void test_dxgi_flip_table(PFND3D10DDI_OPENADAPTER open_adapter)
             };
             assert(dxgi.pfnPresent(&present) == S_OK && table_presents == i * 2 + j + 1);
             if (j == 0) {
+                test_d3d11_om_slot(use_10_1 ? funcs_10_1.pfnSetRenderTargets : funcs.pfnSetRenderTargets);
                 test_d3d11_dsv_slots(create.hDrvDevice,
                     use_10_1 ? funcs_10_1.pfnCalcPrivateDepthStencilViewSize : funcs.pfnCalcPrivateDepthStencilViewSize,
                     use_10_1 ? funcs_10_1.pfnCreateDepthStencilView : funcs.pfnCreateDepthStencilView,
@@ -3248,6 +3320,7 @@ static void test_dxgi_flip_table(PFND3D10DDI_OPENADAPTER open_adapter)
         }
     }
     assert(adapter_funcs.pfnCloseAdapter(open.hAdapter) == S_OK);
+    puts("WDK 11.0 OM slot accepts null UAVs and preserves bindings on rejection");
     puts("WDK 11.0 DSV slots match live 10.x D24S8 views and preserve output on rejection");
     puts("WDK 11.0 SRV slots match live 10.x views and preserve output on rejection");
     puts("WDK 11.0 resource slots match live 10.x initialization and reject unsupported descriptors");
