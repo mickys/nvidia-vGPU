@@ -696,6 +696,10 @@ $(BUILD)/osvgpu-wgl-test.exe: src/um/osvgpu_wgl_test.c
 	mkdir -p $(BUILD)
 	$(WINCC) -std=c11 -Wall -Wextra -Werror -o $@ $< -lopengl32 -lgdi32
 
+$(BUILD)/osvgpu-wgl-boundary.exe: src/um/osvgpu_wgl_boundary.c src/um/osvgpu_wgl_boundary.h
+	mkdir -p $(BUILD)
+	$(WINCC) -std=c11 -Wall -Wextra -Werror -municode -o $@ $< -lopengl32 -lgdi32
+
 # Keep WGL files and registration in a separate extension package.
 OSVGPU_WGL_PACKAGE_DIR ?= out/osvgpu-wgl
 
