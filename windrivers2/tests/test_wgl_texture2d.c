@@ -1,3 +1,4 @@
+#include <math.h>
 /* Direct loaded-ICD control, with a public WGL reference for the lifetime case. */
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
@@ -716,6 +717,25 @@ static void lighting_dispatch(void)
     GLfloat state[4] = {};
     GLfloat ambient[4] = {0.2f,0.4f,0.6f,0.8f};
     GLint integer_ambient[4] = {INT_MAX,0,INT_MIN,INT_MAX};
+    void (APIENTRY *material)(GLenum, GLenum, const GLfloat *) = (void *)table->slots[170];
+    void (APIENTRY *raster)(GLfloat, GLfloat, GLfloat) = (void *)table->slots[72];
+    const GLfloat black[4] = {0, 0, 0, 1}, white[4] = {1, 1, 1, 1};
+    push_attrib(GL_LIGHTING_BIT | GL_ENABLE_BIT);
+    model_fv(GL_LIGHT_MODEL_AMBIENT, black);
+    light_fv(GL_LIGHT0, GL_DIFFUSE, black);
+    material(GL_FRONT_AND_BACK, GL_SPECULAR, white);
+    material(GL_FRONT_AND_BACK, GL_SHININESS, (const GLfloat[]){2});
+    enable(GL_LIGHTING);
+    enable(GL_LIGHT0);
+    for (int local = 0; local <= 1; ++local) {
+        model_i(GL_LIGHT_MODEL_LOCAL_VIEWER, local);
+        raster(0.5f, 0, 0);
+        get_float(GL_CURRENT_RASTER_COLOR, state);
+        CHECK(error() == GL_NO_ERROR);
+        for (int i = 0; i < 3; ++i)
+            CHECK(fabs(state[i] - (local ? 0.5f : 1.0f)) < 0.0001);
+    }
+    pop_attrib();
     CHECK(light_i && light_iv && model_f && model_fv && model_i && model_iv);
     get_float(GL_LIGHT_MODEL_LOCAL_VIEWER, state);
     CHECK(state[0] == 0);

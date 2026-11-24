@@ -2233,9 +2233,11 @@ void APIENTRY get_state(GLenum name, Scalar *values)
     case GL_MAX_LIGHTS: store(0, light_count); break;
     case GL_LIGHT_MODEL_TWO_SIDE: store(0, current->two_sided); break;
     case GL_LIGHT_MODEL_LOCAL_VIEWER: store(0, current->local_viewer); break;
+    case GL_CURRENT_RASTER_COLOR:
     case GL_LIGHT_MODEL_AMBIENT:
         for (unsigned i = 0; i < 4; ++i) {
-            const auto value = current->scene_ambient[i];
+            const auto value = name == GL_CURRENT_RASTER_COLOR
+                ? current->raster_position.color[i] : current->scene_ambient[i];
             if constexpr (std::is_same_v<Scalar, GLint>) {
                 const auto bounded = std::clamp(static_cast<double>(value), -1.0, 1.0);
                 store(i, std::isnan(bounded) ? 0.0 : bounded * INT_MAX);
