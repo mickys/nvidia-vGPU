@@ -1,5 +1,16 @@
 # Changelog
 
+## Vulkan · Allocation-list boundary fixture
+
+Commit timestamp: 2026-11-24T22:58:48+02:00 · `8a596fa`
+
+Private Wine WDDM fixture passed invalid allocation-list counts zero and one, valid count two recovery, ordered CPU readback and teardown. This tests a guarded private queue prerequisite; public vkCreateDevice remains blocked, and no physical device or native GPU execution was shown.
+
+Affected catalog rows:
+
+- [Vulkan · Guarded WDDM transfer queue opener](https://nowlive.ro/nvos/#row=Vulkan/Guarded%20WDDM%20transfer%20queue%20opener)
+- [Vulkan · vkCreateDevice](https://nowlive.ro/nvos/#row=Vulkan/vkCreateDevice)
+
 ## OpenGL · Six user clip planes
 
 Commit timestamp: 2026-11-24T22:56:24+02:00 · `0774434`
