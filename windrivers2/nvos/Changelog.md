@@ -1,5 +1,39 @@
 # Changelog
 
+## OpenGL · 24 stored vertex dispatch values
+
+Commit timestamp: 2026-11-24T19:58:03+02:00 · `f1971fd`
+
+A source-included production ICD fixture passed stored coordinates and default components for literal vertex ordinals 126–149; all 12 vector forms passed display-list source-copy replay. Public loaded-ICD dispatch pixels remain unverified.
+
+Affected catalog rows:
+
+- [OpenGL · 24 vertex slots stored-coordinate replay](https://nowlive.ro/nvos/#row=OpenGL/24%20vertex%20slots%20stored-coordinate%20replay)
+- [OpenGL · glVertex2d](https://nowlive.ro/nvos/#row=OpenGL/glVertex2d)
+- [OpenGL · glVertex2dv](https://nowlive.ro/nvos/#row=OpenGL/glVertex2dv)
+- [OpenGL · glVertex2f](https://nowlive.ro/nvos/#row=OpenGL/glVertex2f)
+- [OpenGL · glVertex2fv](https://nowlive.ro/nvos/#row=OpenGL/glVertex2fv)
+- [OpenGL · glVertex2i](https://nowlive.ro/nvos/#row=OpenGL/glVertex2i)
+- [OpenGL · glVertex2iv](https://nowlive.ro/nvos/#row=OpenGL/glVertex2iv)
+- [OpenGL · glVertex2s](https://nowlive.ro/nvos/#row=OpenGL/glVertex2s)
+- [OpenGL · glVertex2sv](https://nowlive.ro/nvos/#row=OpenGL/glVertex2sv)
+- [OpenGL · glVertex3d](https://nowlive.ro/nvos/#row=OpenGL/glVertex3d)
+- [OpenGL · glVertex3dv](https://nowlive.ro/nvos/#row=OpenGL/glVertex3dv)
+- [OpenGL · glVertex3f](https://nowlive.ro/nvos/#row=OpenGL/glVertex3f)
+- [OpenGL · glVertex3fv](https://nowlive.ro/nvos/#row=OpenGL/glVertex3fv)
+- [OpenGL · glVertex3i](https://nowlive.ro/nvos/#row=OpenGL/glVertex3i)
+- [OpenGL · glVertex3iv](https://nowlive.ro/nvos/#row=OpenGL/glVertex3iv)
+- [OpenGL · glVertex3s](https://nowlive.ro/nvos/#row=OpenGL/glVertex3s)
+- [OpenGL · glVertex3sv](https://nowlive.ro/nvos/#row=OpenGL/glVertex3sv)
+- [OpenGL · glVertex4d](https://nowlive.ro/nvos/#row=OpenGL/glVertex4d)
+- [OpenGL · glVertex4dv](https://nowlive.ro/nvos/#row=OpenGL/glVertex4dv)
+- [OpenGL · glVertex4f](https://nowlive.ro/nvos/#row=OpenGL/glVertex4f)
+- [OpenGL · glVertex4fv](https://nowlive.ro/nvos/#row=OpenGL/glVertex4fv)
+- [OpenGL · glVertex4i](https://nowlive.ro/nvos/#row=OpenGL/glVertex4i)
+- [OpenGL · glVertex4iv](https://nowlive.ro/nvos/#row=OpenGL/glVertex4iv)
+- [OpenGL · glVertex4s](https://nowlive.ro/nvos/#row=OpenGL/glVertex4s)
+- [OpenGL · glVertex4sv](https://nowlive.ro/nvos/#row=OpenGL/glVertex4sv)
+
 ## OpenGL · 32 TexCoord dispatch slots
 
 Commit timestamp: 2026-11-24T19:35:43+02:00 · `bee4c6c`

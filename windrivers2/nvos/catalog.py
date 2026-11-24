@@ -315,6 +315,15 @@ for dimension in range(1,5):
         row=catalog['OpenGL']['rows'][f'glTexCoord{dimension}{suffix}']
         row[1]='Direct ICD replay passed this TexCoord scalar or vector state setter with distinct slot values and an omitted-dispatch control; public WGL routing and native pixels remain unverified.'
         row[5:]=['Direct ICD state replay','./evidence.html#accepted-patches']
+# Source-included ICD fixture checked stored vertex values before backend use.
+checkpoint('OpenGL','24 vertex slots stored-coordinate replay','Source-included production ICD fixture passed 24 literal vertex ordinals 126–149 and checked stored coordinates, defaults and 12 vector display-list replays. Public loaded-ICD dispatch pixels remain unverified.','Offline pass')
+row=catalog['OpenGL']['rows']['24 vertex slots stored-coordinate replay']
+row[5:]=['Source-included ICD state replay','./evidence.html#accepted-patches']
+for dimension in range(2,5):
+    for suffix in ('d','dv','f','fv','i','iv','s','sv'):
+        row=catalog['OpenGL']['rows'][f'glVertex{dimension}{suffix}']
+        row[1]='Source-included production ICD fixture passed stored coordinates and defaults for this literal vertex slot; vector forms also passed display-list source-copy replay. Loaded ICD public pixels remain unverified.'
+        row[5:]=['Source-included ICD state replay','./evidence.html#accepted-patches']
 for data in catalog.values():data['rows']=list(data['rows'].values())
 destination.write_text(json.dumps(dict(sorted(catalog.items())),ensure_ascii=False,separators=(',',':')))
 print({api:len(data['rows']) for api,data in catalog.items()})
