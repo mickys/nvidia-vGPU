@@ -764,11 +764,11 @@ VULKAN_HEADERS ?= /usr/include
 .PHONY: vulkan-icd
 vulkan-icd: $(BUILD)/osvgpu-vulkan-icd.dll $(BUILD)/osvgpu-vulkan-x64.json
 
-$(BUILD)/osvgpu-vulkan-icd.dll: src/um/osvgpu_vulkan_icd.cpp Makefile
+$(BUILD)/osvgpu-vulkan-icd.dll: src/um/osvgpu_vulkan_icd.cpp src/um/osvgpu_vulkan_wddm.hpp include/osvgpu/umd_protocol.h Makefile
 	mkdir -p "$(BUILD)"
 	$(WINCXX) -std=c++17 -Wall -Wextra -Werror -O2 -fno-exceptions -fno-rtti \
-	  -idirafter "$(VULKAN_HEADERS)" -shared -static-libgcc -static-libstdc++ \
-	  -Wl,--no-insert-timestamp -o "$@" "$<" -ldxgi -ldxguid
+	  -Iinclude -idirafter "$(SDK_SHARED)" -idirafter "$(VULKAN_HEADERS)" -shared -static-libgcc -static-libstdc++ \
+	  -Wl,--no-insert-timestamp -o "$@" "$<" -ldxgi -ldxguid -lgdi32
 
 $(BUILD)/osvgpu-vulkan-x64.json: src/um/osvgpu-vulkan-x64.json
 	mkdir -p "$(BUILD)"
@@ -778,3 +778,9 @@ $(BUILD)/test_vulkan_icd.exe: tests/test_vulkan_icd.cpp Makefile
 	mkdir -p "$(BUILD)"
 	$(WINCXX) -std=c++17 -Wall -Wextra -Werror -O2 -idirafter "$(VULKAN_HEADERS)" \
 	  -static-libgcc -static-libstdc++ -Wl,--no-insert-timestamp -o "$@" "$<"
+
+$(BUILD)/test_vulkan_wddm.exe: tests/test_vulkan_wddm.cpp src/um/osvgpu_vulkan_icd.cpp src/um/osvgpu_vulkan_wddm.hpp include/osvgpu/umd_protocol.h Makefile
+	mkdir -p "$(BUILD)"
+	$(WINCXX) -std=c++17 -Wall -Wextra -Werror -O2 -Iinclude -idirafter "$(SDK_SHARED)" \
+	  -idirafter "$(VULKAN_HEADERS)" -DOSVGPU_WDDM_FIXTURE -static -Wl,--no-insert-timestamp \
+	  -o "$@" "$<" src/um/osvgpu_vulkan_icd.cpp -ldxgi -ldxguid

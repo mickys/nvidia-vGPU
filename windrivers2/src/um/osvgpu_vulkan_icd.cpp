@@ -2,8 +2,12 @@
 #define VK_NO_PROTOTYPES
 #ifdef _WIN32
 #define VK_USE_PLATFORM_WIN32_KHR
+#define WIN32_NO_STATUS
 #include <dxgi1_2.h>
-#include <cwchar>
+#undef WIN32_NO_STATUS
+#include <winternl.h>
+#include <ntstatus.h>
+#include "osvgpu_vulkan_wddm.hpp"
 #define ICD_EXPORT __declspec(dllexport)
 #if !defined(__x86_64__) && !defined(_M_X64)
 #error "The Windows ICD is x64 only"
@@ -135,15 +139,60 @@ static IDXGIAdapter1 *find_wddm_candidate(IDXGIFactory1 *factory, LUID luid)
     IDXGIAdapter1 *adapter = nullptr;
     for (UINT i = 0; factory->EnumAdapters1(i, &adapter) == S_OK; ++i) {
         DXGI_ADAPTER_DESC1 desc{};
-        if (SUCCEEDED(adapter->GetDesc1(&desc)) &&
-            desc.AdapterLuid.LowPart == luid.LowPart && desc.AdapterLuid.HighPart == luid.HighPart &&
-            desc.VendorId == 0x10de && desc.DeviceId == 0x26b1 && desc.SubSysId == 0x170e10de &&
-            !(desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) &&
-            std::wcsstr(desc.Description, L"Open Source vGPU"))
+        if (SUCCEEDED(adapter->GetDesc1(&desc)) && osvgpu_wddm_candidate(desc, luid))
             return adapter;
         adapter->Release();
     }
     return nullptr;
+}
+
+// Keep pending cleanup independent of the Vulkan instance used to start it.
+static SRWLOCK wddm_probe_lock = SRWLOCK_INIT;
+static osvgpu_wddm_probe_state wddm_probe_state{};
+
+#ifdef OSVGPU_WDDM_FIXTURE
+extern bool fixture_wddm_candidate(LUID);
+extern const osvgpu_wddm_calls fixture_wddm_calls;
+#endif
+
+// Private qualification entry. It is deliberately outside Vulkan dispatch.
+extern "C" ICD_EXPORT NTSTATUS WINAPI osvgpu_vulkan_probe_wddm(VkInstance instance, LUID luid)
+{
+    if (!instance)
+        return STATUS_INVALID_PARAMETER;
+#ifdef OSVGPU_WDDM_FIXTURE
+    const auto &calls = fixture_wddm_calls;
+#else
+    const osvgpu_wddm_calls calls{
+        D3DKMTOpenAdapterFromLuid, D3DKMTQueryAdapterInfo, D3DKMTCreateDevice,
+        D3DKMTCreateContext, D3DKMTCreateAllocation, D3DKMTDestroyAllocation2,
+        D3DKMTDestroyContext, D3DKMTDestroyDevice, D3DKMTCloseAdapter
+    };
+#endif
+    AcquireSRWLockExclusive(&wddm_probe_lock);
+    NTSTATUS status = STATUS_NOT_SUPPORTED;
+    if (wddm_probe_state.pending()) {
+        status = osvgpu_cleanup_wddm_probe(wddm_probe_state, calls);
+    } else {
+#ifdef OSVGPU_WDDM_FIXTURE
+        if (fixture_wddm_candidate(luid))
+            status = osvgpu_probe_wddm_queue(luid, wddm_probe_state, calls);
+#else
+        if (auto *candidate = find_wddm_candidate(instance->factory, luid)) {
+            // A failed teardown can outlive all instances and caller DLL references.
+            HMODULE module{};
+            if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                                  GET_MODULE_HANDLE_EX_FLAG_PIN,
+                                  reinterpret_cast<LPCWSTR>(&wddm_probe_state), &module))
+                status = osvgpu_probe_wddm_queue(luid, wddm_probe_state, calls);
+            else
+                status = STATUS_UNSUCCESSFUL;
+            candidate->Release();
+        }
+#endif
+    }
+    ReleaseSRWLockExclusive(&wddm_probe_lock);
+    return status;
 }
 
 extern "C" ICD_EXPORT VKAPI_ATTR VkResult VKAPI_CALL

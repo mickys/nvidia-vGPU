@@ -202,6 +202,12 @@ int main(int argc, char **argv)
         uint32_t adapter_count = 1;
         VkPhysicalDevice adapter_device = reinterpret_cast<VkPhysicalDevice>(1);
         CHECK(enumerate_adapter(instance, LUID{}, &adapter_count, &adapter_device) == VK_SUCCESS);
+        const auto probe_wddm = reinterpret_cast<LONG (WINAPI *)(VkInstance, LUID)>(
+            symbol("osvgpu_vulkan_probe_wddm"));
+        CHECK(probe_wddm);
+        CHECK(!gipa(instance, "osvgpu_vulkan_probe_wddm"));
+        CHECK(probe_wddm(VK_NULL_HANDLE, LUID{}) == static_cast<LONG>(0xc000000du));
+        CHECK(probe_wddm(instance, LUID{}) == static_cast<LONG>(0xc00000bbu));
         CHECK(adapter_count == 0 && adapter_device == reinterpret_cast<VkPhysicalDevice>(1));
 #endif
     }
