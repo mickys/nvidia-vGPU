@@ -231,7 +231,10 @@ static inline NTSTATUS osvgpu_submit_probe_copy(const D3DKMT_CREATECONTEXT &cont
     return STATUS_SUCCESS;
 }
 
-static inline NTSTATUS osvgpu_probe_wddm_queue(LUID luid, osvgpu_wddm_probe_state &state,
+// Open the real KMT queue required by a transfer backend. The caller owns
+// cleanup of every handle retained in state, including on failure.
+static inline NTSTATUS osvgpu_open_wddm_transfer_queue(LUID luid,
+    osvgpu_wddm_probe_state &state, D3DKMT_CREATECONTEXT &context,
     const osvgpu_wddm_calls &calls)
 {
     D3DKMT_OPENADAPTERFROMLUID adapter{};
@@ -250,33 +253,44 @@ static inline NTSTATUS osvgpu_probe_wddm_queue(LUID luid, osvgpu_wddm_probe_stat
     query.pPrivateDriverData = &info;
     query.PrivateDriverDataSize = sizeof(info);
     status = calls.query_adapter(&query);
-    if (status >= 0 && (info.magic != OSVGPU_UMD_ADAPTER_INFO_MAGIC ||
-                        info.version != OSVGPU_UMD_ADAPTER_INFO_VERSION ||
-                        info.size != sizeof(info) || info.device_id != 0x26b1))
-        status = STATUS_NOT_SUPPORTED;
+    if (status < 0)
+        return status;
+    if (info.magic != OSVGPU_UMD_ADAPTER_INFO_MAGIC ||
+        info.version != OSVGPU_UMD_ADAPTER_INFO_VERSION ||
+        info.size != sizeof(info) || info.device_id != 0x26b1 ||
+        !(info.features & OSVGPU_UMD_FEATURE_VULKAN_BUFFER_COPY))
+        return STATUS_NOT_SUPPORTED;
 
-    if (status >= 0) {
-        D3DKMT_CREATEDEVICE device{};
-        device.hAdapter = state.adapter;
-        status = calls.create_device(&device);
-        if (status >= 0) {
-            state.device = device.hDevice;
-            if (!state.device)
-                status = STATUS_INVALID_HANDLE;
-        }
-    }
+    D3DKMT_CREATEDEVICE device{};
+    device.hAdapter = state.adapter;
+    status = calls.create_device(&device);
+    if (status < 0)
+        return status;
+    state.device = device.hDevice;
+    if (!state.device)
+        return STATUS_INVALID_HANDLE;
+
+    context = {};
+    context.hDevice = state.device;
+    context.ClientHint = D3DKMT_CLIENTHINT_VULKAN;
+    // Node zero uses the miniport allocation-list render path.
+    status = calls.create_context(&context);
+    if (status < 0)
+        return status;
+    state.context = context.hContext;
+    if (!state.context)
+        return STATUS_INVALID_HANDLE;
+    if (!context.pCommandBuffer || context.CommandBufferSize < sizeof(osvgpu_wddm_buffer_copy) ||
+        !context.pAllocationList || context.AllocationListSize < 2)
+        return STATUS_NOT_SUPPORTED;
+    return STATUS_SUCCESS;
+}
+
+static inline NTSTATUS osvgpu_probe_wddm_queue(LUID luid, osvgpu_wddm_probe_state &state,
+    const osvgpu_wddm_calls &calls)
+{
     D3DKMT_CREATECONTEXT context{};
-    if (status >= 0) {
-        context.hDevice = state.device;
-        context.ClientHint = D3DKMT_CLIENTHINT_VULKAN;
-        // Node zero uses the miniport's allocation-list render path.
-        status = calls.create_context(&context);
-        if (status >= 0) {
-            state.context = context.hContext;
-            if (!state.context)
-                status = STATUS_INVALID_HANDLE;
-        }
-    }
+    NTSTATUS status = osvgpu_open_wddm_transfer_queue(luid, state, context, calls);
     for (UINT i = 0; i < 2; ++i) {
         auto &buffer = state.buffers[i];
         if (status < 0)
@@ -293,8 +307,7 @@ static inline NTSTATUS osvgpu_probe_wddm_queue(LUID luid, osvgpu_wddm_probe_stat
     }
 
     if (status == STATUS_SUCCESS)
-        status = (info.features & OSVGPU_UMD_FEATURE_VULKAN_BUFFER_COPY)
-            ? osvgpu_submit_probe_copy(context, state, calls) : STATUS_NOT_SUPPORTED;
+        status = osvgpu_submit_probe_copy(context, state, calls);
     const NTSTATUS cleanup = osvgpu_cleanup_wddm_probe(state, calls);
     if (status == STATUS_SUCCESS)
         status = cleanup;

@@ -239,6 +239,24 @@ int main()
     desc.Description[0] = L'X';
     assert(!osvgpu_wddm_candidate(desc, luid));
 
+    // Exercise queue opening independently of the private copy probe.
+    osvgpu_wddm_probe_state queue{};
+    D3DKMT_CREATECONTEXT queue_context{};
+    trace.clear();
+    assert(osvgpu_open_wddm_transfer_queue(luid, queue, queue_context,
+        fixture_wddm_calls) == STATUS_SUCCESS && trace == "AQDC");
+    assert(queue.adapter == 11 && queue.device == 22 && queue.context == 33);
+    assert(queue_context.pCommandBuffer == &command && queue_context.pAllocationList == refs);
+    assert(osvgpu_cleanup_wddm_probe(queue, fixture_wddm_calls) == STATUS_SUCCESS &&
+        trace == "AQDCcda");
+    disable_copy = true;
+    trace.clear();
+    assert(osvgpu_open_wddm_transfer_queue(luid, queue, queue_context,
+        fixture_wddm_calls) == STATUS_NOT_SUPPORTED && trace == "AQ");
+    assert(osvgpu_cleanup_wddm_probe(queue, fixture_wddm_calls) == STATUS_SUCCESS &&
+        trace == "AQa");
+    disable_copy = false;
+
     const HMODULE module = GetModuleHandleW(nullptr);
     const auto probe = reinterpret_cast<NTSTATUS (WINAPI *)(VkInstance, LUID)>(
         reinterpret_cast<void *>(GetProcAddress(module, "osvgpu_vulkan_probe_wddm")));
@@ -267,10 +285,10 @@ int main()
     check_backing(0, MEM_FREE);
     check_backing(1, MEM_FREE);
     disable_copy = true;
-    run(STATUS_NOT_SUPPORTED, "AQDCSTtscda");
+    run(STATUS_NOT_SUPPORTED, "AQa");
     disable_copy = false;
     short_context = true;
-    run(STATUS_NOT_SUPPORTED, "AQDCSTtscda");
+    run(STATUS_NOT_SUPPORTED, "AQDCcda");
     short_context = false;
     fail = 'R';
     run(STATUS_ACCESS_DENIED, "AQDCSTRtscda");

@@ -47,6 +47,21 @@ with an offscreen execution/readback test before advertising the device.
 
 [Khronos loader and driver interface documentation](https://github.com/KhronosGroup/Vulkan-Loader/blob/main/docs/LoaderDriverInterface.md)
 
+## Transfer queue backend step
+
+`osvgpu_open_wddm_transfer_queue` is a reusable private backend operation. It
+opens the selected LUID, verifies the miniport identity and buffer-copy feature,
+creates a KMT device and a Vulkan-hint context on node zero, and requires a
+command buffer and two allocation-list slots. The controlled KMT fixture tests
+success, feature rejection, short context buffers, and cleanup; the existing
+private probe then submits and reads back a copy through that queue. This is
+queue infrastructure, not a public `VkDevice`.
+
+Public physical-device enumeration remains empty. Publishing a device depends
+on persistent queue and memory ownership, Vulkan command and synchronization
+semantics, accurate queue/memory/format/limit queries, and loader-level execution
+qualification. `vkCreateDevice` continues to fail while those contracts are absent.
+
 ## Private WDDM queue probe
 
 The shipped DLL exports `osvgpu_vulkan_probe_wddm(VkInstance, LUID)` with
