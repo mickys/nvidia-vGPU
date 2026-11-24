@@ -248,8 +248,23 @@ int main()
         fixture_wddm_calls) == STATUS_SUCCESS && trace == "AQDC");
     assert(queue.adapter == 11 && queue.device == 22 && queue.context == 33);
     assert(queue_context.pCommandBuffer == &command && queue_context.pAllocationList == refs);
+    assert(queue.command_buffer == &command && queue.command_buffer_bytes == sizeof(command) &&
+        queue.allocation_list == refs && queue.allocation_list_size == 2);
     assert(osvgpu_cleanup_wddm_probe(queue, fixture_wddm_calls) == STATUS_SUCCESS &&
         trace == "AQDCcda");
+    assert(!queue.pending() && !queue.command_buffer && !queue.allocation_list &&
+        !queue.command_buffer_bytes && !queue.allocation_list_size);
+    trace.clear();
+    assert(osvgpu_open_wddm_transfer_queue(luid, queue, queue_context,
+        fixture_wddm_calls) == STATUS_SUCCESS && trace == "AQDC");
+    fail = 'c';
+    assert(osvgpu_cleanup_wddm_probe(queue, fixture_wddm_calls) == STATUS_ACCESS_DENIED &&
+        trace == "AQDCc" && queue.pending() && queue.context == 33 &&
+        queue.command_buffer == &command && queue.allocation_list == refs);
+    fail = 0;
+    assert(osvgpu_cleanup_wddm_probe(queue, fixture_wddm_calls) == STATUS_SUCCESS &&
+        trace == "AQDCccda" && !queue.pending() && !queue.command_buffer &&
+        !queue.allocation_list);
     disable_copy = true;
     trace.clear();
     assert(osvgpu_open_wddm_transfer_queue(luid, queue, queue_context,

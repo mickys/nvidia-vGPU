@@ -80,11 +80,15 @@ struct osvgpu_wddm_probe_state {
     D3DKMT_HANDLE adapter;
     D3DKMT_HANDLE device;
     D3DKMT_HANDLE context;
+    void *command_buffer;
+    UINT command_buffer_bytes;
+    D3DDDI_ALLOCATIONLIST *allocation_list;
+    UINT allocation_list_size;
     bool destination_locked;
 
     bool pending() const
     {
-        return adapter || buffers[0].backing || buffers[1].backing;
+        return adapter || device || context || buffers[0].backing || buffers[1].backing;
     }
 };
 
@@ -135,8 +139,13 @@ static inline NTSTATUS osvgpu_cleanup_wddm_probe(osvgpu_wddm_probe_state &state,
         const D3DKMT_DESTROYCONTEXT destroy{state.context};
         const NTSTATUS cleanup = calls.destroy_context(&destroy);
         osvgpu_record_cleanup(status, cleanup);
-        if (cleanup == STATUS_SUCCESS || cleanup == STATUS_INVALID_HANDLE)
+        if (cleanup == STATUS_SUCCESS || cleanup == STATUS_INVALID_HANDLE) {
             state.context = 0;
+            state.command_buffer = nullptr;
+            state.command_buffer_bytes = 0;
+            state.allocation_list = nullptr;
+            state.allocation_list_size = 0;
+        }
     }
     // Preserve the parent handles needed to retry live children.
     if (state.device && !state.context && !state.buffers[0].owned && !state.buffers[1].owned) {
@@ -163,15 +172,15 @@ static inline unsigned char osvgpu_probe_pattern(UINT index)
     return static_cast<unsigned char>(index ^ (index >> 4) ^ (index >> 8));
 }
 
-static inline NTSTATUS osvgpu_submit_probe_copy(const D3DKMT_CREATECONTEXT &context,
-    osvgpu_wddm_probe_state &state, const osvgpu_wddm_calls &calls)
+static inline NTSTATUS osvgpu_submit_probe_copy(osvgpu_wddm_probe_state &state,
+    const osvgpu_wddm_calls &calls)
 {
     const osvgpu_wddm_buffer_copy copy{
         OSVGPU_WDDM_COMMAND_MAGIC, OSVGPU_WDDM_COMMAND_VERSION, sizeof(copy),
         OSVGPU_WDDM_COMMAND_COPY_BUFFER, 0, 0, osvgpu_probe_buffer_bytes
     };
-    if (!context.pCommandBuffer || context.CommandBufferSize < sizeof(copy) ||
-        !context.pAllocationList || context.AllocationListSize < 2)
+    if (!state.context || !state.command_buffer || state.command_buffer_bytes < sizeof(copy) ||
+        !state.allocation_list || state.allocation_list_size < 2)
         return STATUS_NOT_SUPPORTED;
     if (state.buffers[0].allocation == state.buffers[1].allocation)
         return STATUS_INVALID_HANDLE;
@@ -179,9 +188,9 @@ static inline NTSTATUS osvgpu_submit_probe_copy(const D3DKMT_CREATECONTEXT &cont
     HANDLE event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
     if (!event)
         return STATUS_UNSUCCESSFUL;
-    std::memcpy(context.pCommandBuffer, &copy, sizeof(copy));
+    std::memcpy(state.command_buffer, &copy, sizeof(copy));
     for (UINT i = 0; i < 2; ++i) {
-        auto &ref = context.pAllocationList[i];
+        auto &ref = state.allocation_list[i];
         ref = {};
         ref.hAllocation = state.buffers[i].allocation;
         ref.WriteOperation = i == 1;
@@ -283,6 +292,10 @@ static inline NTSTATUS osvgpu_open_wddm_transfer_queue(LUID luid,
     if (!context.pCommandBuffer || context.CommandBufferSize < sizeof(osvgpu_wddm_buffer_copy) ||
         !context.pAllocationList || context.AllocationListSize < 2)
         return STATUS_NOT_SUPPORTED;
+    state.command_buffer = context.pCommandBuffer;
+    state.command_buffer_bytes = context.CommandBufferSize;
+    state.allocation_list = context.pAllocationList;
+    state.allocation_list_size = context.AllocationListSize;
     return STATUS_SUCCESS;
 }
 
@@ -307,7 +320,7 @@ static inline NTSTATUS osvgpu_probe_wddm_queue(LUID luid, osvgpu_wddm_probe_stat
     }
 
     if (status == STATUS_SUCCESS)
-        status = osvgpu_submit_probe_copy(context, state, calls);
+        status = osvgpu_submit_probe_copy(state, calls);
     const NTSTATUS cleanup = osvgpu_cleanup_wddm_probe(state, calls);
     if (status == STATUS_SUCCESS)
         status = cleanup;
