@@ -1,5 +1,22 @@
 # Changelog
 
+## Vulkan · Physical-device properties2 ICD dispatch
+
+Commit timestamp: 2026-11-24T18:48:13+02:00 · `3690646`
+
+The ICD exposes VK_KHR_get_physical_device_properties2 and seven gated KHR physical-device commands. Direct ICD replay exercised all seven commands with VK_NULL_HANDLE through zero-device helper dispatch. Public loader replay verified instance creation and extension discovery, then returned the expected zero-device initialization failure. The Windows x64 ICD and test built, and private Wine direct replay passed. No physical-device result or guest behavior is claimed.
+
+Affected catalog rows:
+
+- [Vulkan · VK_KHR_get_physical_device_properties2](https://nowlive.ro/nvos/#row=Vulkan/VK_KHR_get_physical_device_properties2)
+- [Vulkan · vkGetPhysicalDeviceFeatures2KHR](https://nowlive.ro/nvos/#row=Vulkan/vkGetPhysicalDeviceFeatures2KHR)
+- [Vulkan · vkGetPhysicalDeviceProperties2KHR](https://nowlive.ro/nvos/#row=Vulkan/vkGetPhysicalDeviceProperties2KHR)
+- [Vulkan · vkGetPhysicalDeviceFormatProperties2KHR](https://nowlive.ro/nvos/#row=Vulkan/vkGetPhysicalDeviceFormatProperties2KHR)
+- [Vulkan · vkGetPhysicalDeviceImageFormatProperties2KHR](https://nowlive.ro/nvos/#row=Vulkan/vkGetPhysicalDeviceImageFormatProperties2KHR)
+- [Vulkan · vkGetPhysicalDeviceQueueFamilyProperties2KHR](https://nowlive.ro/nvos/#row=Vulkan/vkGetPhysicalDeviceQueueFamilyProperties2KHR)
+- [Vulkan · vkGetPhysicalDeviceMemoryProperties2KHR](https://nowlive.ro/nvos/#row=Vulkan/vkGetPhysicalDeviceMemoryProperties2KHR)
+- [Vulkan · vkGetPhysicalDeviceSparseImageFormatProperties2KHR](https://nowlive.ro/nvos/#row=Vulkan/vkGetPhysicalDeviceSparseImageFormatProperties2KHR)
+
 ## Direct3D 11 · Callback table prerequisite
 
 Commit timestamp: 2026-11-24T18:15:33+02:00 · `ac16880`
