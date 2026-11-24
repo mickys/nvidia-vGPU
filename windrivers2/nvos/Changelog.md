@@ -1,5 +1,16 @@
 # Changelog
 
+## OpenCL · Corrected context-from-type validation
+
+Commit timestamp: 2026-11-24T23:19:17+02:00 · `c40fb8d`
+
+Direct Linux vendor, pinned public loader, and direct Windows vendor fixtures passed property ordering, duplicate sync/platform rejection, invalid type, callback data, invalid platform and no-device controls. Each valid request returned CL_DEVICE_NOT_FOUND; no context, compute device, queue or kernel was created.
+
+Affected catalog rows:
+
+- [OpenCL · clCreateContextFromType](https://nowlive.ro/nvos/#row=OpenCL/clCreateContextFromType)
+- [OpenCL · Platform discovery and zero-device contract](https://nowlive.ro/nvos/#row=OpenCL/Platform%20discovery%20and%20zero-device%20contract)
+
 ## Vulkan · Controlled typed device and queue ownership
 
 Commit timestamp: 2026-11-24T23:09:46+02:00 · `1a42fca`

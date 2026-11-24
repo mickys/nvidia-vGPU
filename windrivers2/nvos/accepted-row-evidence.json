@@ -39,7 +39,7 @@
     {
       "api": "OpenCL",
       "name": "Platform discovery and zero-device contract",
-      "description": "Public Linux loader replay discovered one OSVGPU platform, read its metadata and returned CL_DEVICE_NOT_FOUND with zero devices; direct vendor lookup returned the expected ICD extension address. No compute context, queue or kernel is qualified. Project evidence: Portable private replay confirmed direct ICD metadata and public loader absent-vendor and one-platform/zero-device behavior; no compute device. Project evidence: Private Wine direct vendor DLL replay passed one platform and zero GPU devices; Windows public-loader registration was not tested."
+      "description": "Public Linux loader replay discovered one OSVGPU platform, read its metadata and returned CL_DEVICE_NOT_FOUND with zero devices; direct vendor lookup returned the expected ICD extension address. No compute context, queue or kernel is qualified. Project evidence: Portable private replay confirmed direct ICD metadata and public loader absent-vendor and one-platform/zero-device behavior; no compute device. Project evidence: Private Wine direct vendor DLL replay passed one platform and zero GPU devices; Windows public-loader registration was not tested. Project evidence: Context-from-type validation passed through direct vendor and public Linux loader paths and direct Windows vendor DLL; each returned no device. No compute context was created."
     },
     {
       "api": "OpenGL",
@@ -125,6 +125,11 @@
       "api": "Vulkan",
       "name": "vkQueueSubmit",
       "description": "Queue Submit · VK_BASE_VERSION_1_0 (queue, submitCount, pSubmits, fence) The ICD exposes zero physical devices. Project evidence: Controlled typed queue has no vkQueueSubmit dispatch; native GPU execution remains unqualified."
+    },
+    {
+      "api": "OpenCL",
+      "name": "clCreateContextFromType",
+      "description": "Create Context From Type · CL_VERSION_1_0 (properties, device_type, pfn_notify, user_data, errcode_ret) Project evidence: Direct Linux vendor, pinned public loader, and direct Windows vendor fixtures passed property ordering, duplicate sync/platform rejection, invalid type, callback data, invalid platform and no-device results. No context or compute device was created."
     }
   ]
 }
