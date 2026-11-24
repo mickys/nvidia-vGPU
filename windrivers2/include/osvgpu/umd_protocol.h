@@ -53,6 +53,7 @@
 /* Private PLAN4 geometry packet and regular GPU-backed program allocations. */
 #define OSVGPU_UMD_FEATURE_GEOMETRY_DRAW 0x20000000u
 #define OSVGPU_UMD_FEATURE_SPIRV_SUBMIT 0x40000000u
+#define OSVGPU_UMD_FEATURE_VULKAN_BUFFER_COPY 0x80000000u
 #ifndef OSVGPU_INTERNAL_SPIRV_SUBMIT
 #define OSVGPU_INTERNAL_SPIRV_SUBMIT 0
 #endif
@@ -174,6 +175,13 @@ static inline uint32_t osvgpu_umd_layer_count(uint32_t flags)
 #define OSVGPU_WDDM_COMMAND_CLEAR_TARGET 1u
 #define OSVGPU_WDDM_COMMAND_CLEAR_DEPTH 11u
 #define OSVGPU_WDDM_COMMAND_COPY_COLOR 12u
+#define OSVGPU_WDDM_COMMAND_COPY_BUFFER 18u
+#define OSVGPU_VULKAN_COPY_PAGE_BYTES 4096u
+
+typedef struct osvgpu_wddm_buffer_copy {
+    uint32_t magic, version, size, operation;
+    uint32_t source_offset, destination_offset, bytes;
+} osvgpu_wddm_buffer_copy;
 typedef struct osvgpu_wddm_color_copy {
     uint32_t magic, version, size, operation;
     uint32_t source_x, source_y, destination_x, destination_y, width, height;

@@ -3,6 +3,7 @@
 
 #include <d3dkmthk.h>
 #include <cwchar>
+#include <cstring>
 
 #include "osvgpu/umd_protocol.h"
 
@@ -16,6 +17,10 @@ struct osvgpu_wddm_calls {
     decltype(&D3DKMTDestroyContext) destroy_context;
     decltype(&D3DKMTDestroyDevice) destroy_device;
     decltype(&D3DKMTCloseAdapter) close_adapter;
+    decltype(&D3DKMTRender) render;
+    decltype(&D3DKMTSignalSynchronizationObjectFromGpu2) signal;
+    decltype(&D3DKMTLock) lock;
+    decltype(&D3DKMTUnlock) unlock;
 };
 
 static inline bool osvgpu_wddm_candidate(const DXGI_ADAPTER_DESC1 &desc, LUID luid)
@@ -27,7 +32,7 @@ static inline bool osvgpu_wddm_candidate(const DXGI_ADAPTER_DESC1 &desc, LUID lu
            std::wcsstr(desc.Description, L"Open Source vGPU");
 }
 
-static constexpr UINT osvgpu_probe_buffer_bytes = 4096;
+static constexpr UINT osvgpu_probe_buffer_bytes = OSVGPU_VULKAN_COPY_PAGE_BYTES;
 
 static inline NTSTATUS osvgpu_create_probe_buffer(D3DKMT_HANDLE device, void *backing,
     D3DKMT_HANDLE &handle, bool &owned, const osvgpu_wddm_calls &calls)
@@ -75,6 +80,7 @@ struct osvgpu_wddm_probe_state {
     D3DKMT_HANDLE adapter;
     D3DKMT_HANDLE device;
     D3DKMT_HANDLE context;
+    bool destination_locked;
 
     bool pending() const
     {
@@ -86,6 +92,13 @@ static inline NTSTATUS osvgpu_cleanup_wddm_probe(osvgpu_wddm_probe_state &state,
     const osvgpu_wddm_calls &calls)
 {
     NTSTATUS status = STATUS_SUCCESS;
+    if (state.destination_locked) {
+        const D3DKMT_UNLOCK unlock{state.device, 1, &state.buffers[1].allocation};
+        status = calls.unlock(&unlock);
+        if (status != STATUS_SUCCESS)
+            return status;
+        state.destination_locked = false;
+    }
     for (UINT i = 2; i > 0; --i) {
         auto &buffer = state.buffers[i - 1];
         if (buffer.owned) {
@@ -145,6 +158,79 @@ static inline NTSTATUS osvgpu_cleanup_wddm_probe(osvgpu_wddm_probe_state &state,
     return status;
 }
 
+static inline unsigned char osvgpu_probe_pattern(UINT index)
+{
+    return static_cast<unsigned char>(index ^ (index >> 4) ^ (index >> 8));
+}
+
+static inline NTSTATUS osvgpu_submit_probe_copy(const D3DKMT_CREATECONTEXT &context,
+    osvgpu_wddm_probe_state &state, const osvgpu_wddm_calls &calls)
+{
+    const osvgpu_wddm_buffer_copy copy{
+        OSVGPU_WDDM_COMMAND_MAGIC, OSVGPU_WDDM_COMMAND_VERSION, sizeof(copy),
+        OSVGPU_WDDM_COMMAND_COPY_BUFFER, 0, 0, osvgpu_probe_buffer_bytes
+    };
+    if (!context.pCommandBuffer || context.CommandBufferSize < sizeof(copy) ||
+        !context.pAllocationList || context.AllocationListSize < 2)
+        return STATUS_NOT_SUPPORTED;
+    if (state.buffers[0].allocation == state.buffers[1].allocation)
+        return STATUS_INVALID_HANDLE;
+
+    HANDLE event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    if (!event)
+        return STATUS_UNSUCCESSFUL;
+    std::memcpy(context.pCommandBuffer, &copy, sizeof(copy));
+    for (UINT i = 0; i < 2; ++i) {
+        auto &ref = context.pAllocationList[i];
+        ref = {};
+        ref.hAllocation = state.buffers[i].allocation;
+        ref.WriteOperation = i == 1;
+    }
+    D3DKMT_RENDER render{};
+    render.hContext = state.context;
+    render.CommandLength = sizeof(copy);
+    render.AllocationCount = 2;
+    NTSTATUS status = calls.render(&render);
+    if (status == STATUS_SUCCESS) {
+        D3DKMT_SIGNALSYNCHRONIZATIONOBJECTFROMGPU2 signal{};
+        signal.BroadcastContextCount = 1;
+        signal.BroadcastContextArray = &state.context;
+        signal.Flags.EnqueueCpuEvent = 1;
+        signal.CpuEventHandle = event;
+        status = calls.signal(&signal);
+    }
+    if (status == STATUS_SUCCESS) {
+        const DWORD wait = WaitForSingleObject(event, 2000);
+        if (wait != WAIT_OBJECT_0)
+            status = wait == WAIT_TIMEOUT ? STATUS_IO_TIMEOUT : STATUS_UNSUCCESSFUL;
+    }
+    CloseHandle(event);
+    if (status != STATUS_SUCCESS)
+        return status;
+
+    // The event proves queue ordering. The lock supplies the CPU-visible mapping.
+    auto &destination = state.buffers[1];
+    D3DKMT_LOCK lock{};
+    lock.hDevice = state.device;
+    lock.hAllocation = destination.allocation;
+    lock.Flags.ReadOnly = 1;
+    lock.Flags.LockEntire = 1;
+    status = calls.lock(&lock);
+    if (status != STATUS_SUCCESS)
+        return status;
+    state.destination_locked = true;
+    if (lock.hAllocation)
+        destination.allocation = lock.hAllocation;
+    if (!lock.pData || !lock.hAllocation)
+        return STATUS_INVALID_HANDLE;
+
+    const auto *bytes = static_cast<const unsigned char *>(lock.pData);
+    for (UINT i = 0; i < osvgpu_probe_buffer_bytes; ++i)
+        if (bytes[i] != osvgpu_probe_pattern(i))
+            return STATUS_DATA_ERROR;
+    return STATUS_SUCCESS;
+}
+
 static inline NTSTATUS osvgpu_probe_wddm_queue(LUID luid, osvgpu_wddm_probe_state &state,
     const osvgpu_wddm_calls &calls)
 {
@@ -179,8 +265,8 @@ static inline NTSTATUS osvgpu_probe_wddm_queue(LUID luid, osvgpu_wddm_probe_stat
                 status = STATUS_INVALID_HANDLE;
         }
     }
+    D3DKMT_CREATECONTEXT context{};
     if (status >= 0) {
-        D3DKMT_CREATECONTEXT context{};
         context.hDevice = state.device;
         context.ClientHint = D3DKMT_CLIENTHINT_VULKAN;
         // Node zero uses the miniport's allocation-list render path.
@@ -191,15 +277,26 @@ static inline NTSTATUS osvgpu_probe_wddm_queue(LUID luid, osvgpu_wddm_probe_stat
                 status = STATUS_INVALID_HANDLE;
         }
     }
-    for (auto &buffer : state.buffers) {
+    for (UINT i = 0; i < 2; ++i) {
+        auto &buffer = state.buffers[i];
         if (status < 0)
             break;
         buffer.backing = VirtualAlloc(nullptr, osvgpu_probe_buffer_bytes,
             MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+        if (buffer.backing) {
+            auto *bytes = static_cast<unsigned char *>(buffer.backing);
+            for (UINT j = 0; j < osvgpu_probe_buffer_bytes; ++j)
+                bytes[j] = i == 0 ? osvgpu_probe_pattern(j) : ~osvgpu_probe_pattern(j);
+        }
         status = buffer.backing ? osvgpu_create_probe_buffer(state.device, buffer.backing,
             buffer.allocation, buffer.owned, calls) : STATUS_NO_MEMORY;
     }
 
-    osvgpu_record_cleanup(status, osvgpu_cleanup_wddm_probe(state, calls));
+    if (status == STATUS_SUCCESS)
+        status = (info.features & OSVGPU_UMD_FEATURE_VULKAN_BUFFER_COPY)
+            ? osvgpu_submit_probe_copy(context, state, calls) : STATUS_NOT_SUPPORTED;
+    const NTSTATUS cleanup = osvgpu_cleanup_wddm_probe(state, calls);
+    if (status == STATUS_SUCCESS)
+        status = cleanup;
     return status;
 }

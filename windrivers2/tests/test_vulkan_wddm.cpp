@@ -21,6 +21,10 @@ static char invalid_teardown;
 static char missing_handle;
 static bool wrong_identity;
 static bool fail_cleanup;
+static bool disable_copy, short_context, bad_readback, skip_signal, busy_destination;
+static osvgpu_wddm_buffer_copy command;
+static D3DDDI_ALLOCATIONLIST refs[2];
+static unsigned char cpu_mapping[osvgpu_probe_buffer_bytes];
 
 static NTSTATUS APIENTRY open_adapter(const D3DKMT_OPENADAPTERFROMLUID *args)
 {
@@ -43,6 +47,7 @@ static NTSTATUS APIENTRY query_adapter(const D3DKMT_QUERYADAPTERINFO *args)
     info->version = OSVGPU_UMD_ADAPTER_INFO_VERSION;
     info->size = sizeof(*info);
     info->device_id = 0x26b1;
+    info->features = disable_copy ? 0 : OSVGPU_UMD_FEATURE_VULKAN_BUFFER_COPY;
     return fail == 'Q' ? STATUS_ACCESS_DENIED : STATUS_SUCCESS;
 }
 
@@ -65,6 +70,10 @@ static NTSTATUS APIENTRY create_context(D3DKMT_CREATECONTEXT *args)
     assert(!args->pPrivateDriverData && !args->PrivateDriverDataSize);
     if (missing_handle != 'C')
         args->hContext = 33;
+    args->pCommandBuffer = &command;
+    args->CommandBufferSize = short_context ? sizeof(command) - 1 : sizeof(command);
+    args->pAllocationList = refs;
+    args->AllocationListSize = 2;
     return fail == 'C' ? STATUS_ACCESS_DENIED : STATUS_SUCCESS;
 }
 
@@ -115,7 +124,7 @@ static NTSTATUS APIENTRY destroy_allocation(const D3DKMT_DESTROYALLOCATION2 *arg
     check_backing(allocation == 45, MEM_COMMIT);
     if (invalid_teardown == step)
         return STATUS_INVALID_HANDLE;
-    return fail == step ? STATUS_DEVICE_BUSY : STATUS_SUCCESS;
+    return fail == step || (allocation == 45 && busy_destination) ? STATUS_DEVICE_BUSY : STATUS_SUCCESS;
 }
 
 static NTSTATUS APIENTRY destroy_context(const D3DKMT_DESTROYCONTEXT *args)
@@ -145,9 +154,65 @@ static NTSTATUS APIENTRY close_adapter(const D3DKMT_CLOSEADAPTER *args)
     return fail == 'a' || fail_cleanup ? STATUS_DEVICE_BUSY : STATUS_SUCCESS;
 }
 
+static NTSTATUS APIENTRY render(D3DKMT_RENDER *args)
+{
+    trace += 'R';
+    assert(args->hContext == 33 && args->AllocationCount == 2 && !args->PatchLocationCount);
+    const D3DKMT_RENDERFLAGS flags{};
+    assert(!std::memcmp(&args->Flags, &flags, sizeof(flags)));
+    assert(!args->CommandOffset && args->CommandLength == sizeof(command));
+    assert(command.magic == OSVGPU_WDDM_COMMAND_MAGIC && command.version == OSVGPU_WDDM_COMMAND_VERSION);
+    assert(command.size == sizeof(command) && command.operation == OSVGPU_WDDM_COMMAND_COPY_BUFFER);
+    assert(!command.source_offset && !command.destination_offset && command.bytes == sizeof(cpu_mapping));
+    assert(refs[0].hAllocation == 44 && !refs[0].Value);
+    assert(refs[1].hAllocation == 45 && refs[1].Value == 1);
+    check_backing(0, MEM_COMMIT);
+    check_backing(1, MEM_COMMIT);
+    assert(std::memcmp(backing_pages[0], backing_pages[1], sizeof(cpu_mapping)) != 0);
+    return fail == 'R' ? STATUS_ACCESS_DENIED : STATUS_SUCCESS;
+}
+
+static NTSTATUS APIENTRY signal(const D3DKMT_SIGNALSYNCHRONIZATIONOBJECTFROMGPU2 *args)
+{
+    trace += 'F';
+    assert(!args->ObjectCount && !args->ObjectHandleArray && args->BroadcastContextCount == 1);
+    assert(args->BroadcastContextArray && *args->BroadcastContextArray == 33);
+    assert(args->Flags.EnqueueCpuEvent && !args->Flags.SignalAtSubmission && args->CpuEventHandle);
+    if (fail == 'F')
+        return STATUS_NOT_SUPPORTED;
+    assert(WaitForSingleObject(args->CpuEventHandle, 0) == WAIT_TIMEOUT);
+    if (!skip_signal)
+        assert(SetEvent(args->CpuEventHandle));
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS APIENTRY lock(D3DKMT_LOCK *args)
+{
+    trace += 'L';
+    assert(args->hDevice == 22 && args->hAllocation == 45);
+    assert(args->Flags.ReadOnly && args->Flags.LockEntire && !args->Flags.IgnoreSync);
+    if (fail == 'L')
+        return STATUS_ACCESS_DENIED;
+    // Model a separate CPU mapping. The allocation backing itself remains poisoned.
+    std::memcpy(cpu_mapping, backing_pages[0], sizeof(cpu_mapping));
+    if (bad_readback)
+        cpu_mapping[3072] ^= 1;
+    args->pData = cpu_mapping;
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS APIENTRY unlock(const D3DKMT_UNLOCK *args)
+{
+    trace += 'U';
+    assert(args->hDevice == 22 && args->NumAllocations == 1 && *args->phAllocations == 45);
+    check_backing(0, MEM_COMMIT);
+    check_backing(1, MEM_COMMIT);
+    return fail == 'U' ? STATUS_DEVICE_BUSY : STATUS_SUCCESS;
+}
+
 extern const osvgpu_wddm_calls fixture_wddm_calls{open_adapter, query_adapter, create_device,
     create_context, create_allocation, destroy_allocation,
-    destroy_context, destroy_device, close_adapter};
+    destroy_context, destroy_device, close_adapter, render, signal, lock, unlock};
 
 bool fixture_wddm_candidate(LUID candidate)
 {
@@ -198,9 +263,44 @@ int main()
         assert(probe(instance, other_luid) == expected && trace == order);
     };
 
-    run(STATUS_SUCCESS, "AQDCSTtscda");
+    run(STATUS_SUCCESS, "AQDCSTRFLUtscda");
     check_backing(0, MEM_FREE);
     check_backing(1, MEM_FREE);
+    disable_copy = true;
+    run(STATUS_NOT_SUPPORTED, "AQDCSTtscda");
+    disable_copy = false;
+    short_context = true;
+    run(STATUS_NOT_SUPPORTED, "AQDCSTtscda");
+    short_context = false;
+    fail = 'R';
+    run(STATUS_ACCESS_DENIED, "AQDCSTRtscda");
+    fail = 'F';
+    run(STATUS_NOT_SUPPORTED, "AQDCSTRFtscda");
+    fail = 0;
+    skip_signal = true;
+    busy_destination = true;
+    run(STATUS_IO_TIMEOUT, "AQDCSTRFtsc");
+    check_backing(0, MEM_FREE);
+    check_backing(1, MEM_COMMIT);
+    busy_destination = false;
+    retry(STATUS_RETRY, "tda");
+    check_backing(1, MEM_FREE);
+    skip_signal = false;
+    fail = 'L';
+    run(STATUS_ACCESS_DENIED, "AQDCSTRFLtscda");
+    bad_readback = true;
+    fail = 'U';
+    run(STATUS_DATA_ERROR, "AQDCSTRFLU");
+    check_backing(0, MEM_COMMIT);
+    check_backing(1, MEM_COMMIT);
+    destroy(instance, nullptr);
+    assert(create(&create_info, nullptr, &instance) == VK_SUCCESS);
+    retry(STATUS_DEVICE_BUSY, "U");
+    fail = 0;
+    retry(STATUS_RETRY, "Utscda");
+    check_backing(0, MEM_FREE);
+    check_backing(1, MEM_FREE);
+    bad_readback = false;
     fail = 'A';
     run(STATUS_ACCESS_DENIED, "A");
     fail = 'Q';
@@ -220,7 +320,7 @@ int main()
     // Fail allocation, device and adapter teardown as each becomes eligible.
     fail = 't';
     fail_cleanup = true;
-    run(STATUS_DEVICE_BUSY, "AQDCSTtsc");
+    run(STATUS_DEVICE_BUSY, "AQDCSTRFLUtsc");
     check_backing(0, MEM_FREE);
     check_backing(1, MEM_COMMIT);
     destroy(instance, nullptr);
@@ -234,15 +334,15 @@ int main()
     fail = 'a';
     retry(STATUS_DEVICE_BUSY, "da");
     fail = 0;
-    retry(STATUS_SUCCESS, "a");
+    retry(STATUS_RETRY, "a");
     retry(STATUS_NOT_SUPPORTED, "");
 
     fail = 'c';
-    run(STATUS_ACCESS_DENIED, "AQDCSTtsc");
+    run(STATUS_ACCESS_DENIED, "AQDCSTRFLUtsc");
     check_backing(0, MEM_FREE);
     check_backing(1, MEM_FREE);
     fail = 0;
-    retry(STATUS_SUCCESS, "cda");
+    retry(STATUS_RETRY, "cda");
     wrong_identity = true;
     run(STATUS_NOT_SUPPORTED, "AQa");
     wrong_identity = false;
@@ -257,7 +357,7 @@ int main()
     // A terminal result retires its token and allows independent work on the next call.
     for (const char step : std::string("tscda")) {
         invalid_teardown = step;
-        run(STATUS_INVALID_HANDLE, "AQDCSTtscda");
+        run(STATUS_INVALID_HANDLE, "AQDCSTRFLUtscda");
         const bool retained_first = step == 's';
         const bool retained_second = step == 't';
         const void *retained = backing_pages[retained_second];
@@ -267,7 +367,7 @@ int main()
         assert(create(&create_info, nullptr, &instance) == VK_SUCCESS);
         retry(STATUS_NOT_SUPPORTED, "");
         invalid_teardown = 0;
-        run(STATUS_SUCCESS, "AQDCSTtscda");
+        run(STATUS_SUCCESS, "AQDCSTRFLUtscda");
         if (retained_first || retained_second) {
             assert(backing_pages[0] != retained && backing_pages[1] != retained);
             MEMORY_BASIC_INFORMATION memory{};
@@ -279,7 +379,7 @@ int main()
     invalid_teardown = 't';
     fail = 's';
     fail_cleanup = true;
-    run(STATUS_INVALID_HANDLE, "AQDCSTtsc");
+    run(STATUS_INVALID_HANDLE, "AQDCSTRFLUtsc");
     check_backing(0, MEM_COMMIT);
     check_backing(1, MEM_COMMIT);
     retry(STATUS_DEVICE_BUSY, "s");
@@ -299,7 +399,7 @@ int main()
     retry(STATUS_NOT_SUPPORTED, "");
     missing_handle = 0;
     invalid_teardown = 0;
-    run(STATUS_SUCCESS, "AQDCSTtscda");
+    run(STATUS_SUCCESS, "AQDCSTRFLUtscda");
     destroy(instance, nullptr);
-    std::puts("WDDM probe ABI, terminal teardown, backing quarantine and retry recovery passed");
+    std::puts("WDDM probe render, ordered CPU readback, terminal teardown and retry recovery passed");
 }

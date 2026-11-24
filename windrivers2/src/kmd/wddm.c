@@ -436,9 +436,8 @@ typedef osvgpu_umd_standard_desc osvgpu_wddm_primary_desc;
 
 C_ASSERT(sizeof(osvgpu_wddm_primary_desc) == 40);
 
-/* DxgKrnl owns the DMA buffer through Render and SubmitCommand. Keep its
- * kernel mapping in the associated private data so SubmitCommand can copy the
- * patched stream into the NVIDIA worker's host-mapped pushbuffer. */
+/* SubmitCommand receives the private data associated with this DMA buffer.
+ * The Vulkan copy owns its encoded words here across callbacks. */
 typedef struct osvgpu_wddm_dma_private {
     ULONG magic;
     ULONG size;
@@ -446,19 +445,18 @@ typedef struct osvgpu_wddm_dma_private {
     ULONG dma_bytes;
     ULONG reserved;
     ULONG has_textures;
-#if OSVGPU_EXPERIMENTAL_CLEAR_REFERENCE
     union {
         struct osvgpu_texture_pools textures;
+        ULONG buffer_copy_dma[OSVGPU_TWOD_COPY_DWORDS];
+#if OSVGPU_EXPERIMENTAL_CLEAR_REFERENCE
         struct {
             ULONGLONG generation;
             ULONGLONG host_va;
             ULONG dma[OSVGPU_NV9097_CLEAR_DWORDS];
             ULONG patch_confirmed;
         } clear_reference;
-    };
-#else
-    struct osvgpu_texture_pools textures;
 #endif
+    };
 } osvgpu_wddm_dma_private;
 
 C_ASSERT(sizeof(osvgpu_wddm_dma_private) == 9248);
@@ -470,6 +468,7 @@ typedef struct osvgpu_wddm_process {
 
 #define OSVGPU_WDDM_RESOURCE_MAGIC 0x5256474fu
 #define OSVGPU_WDDM_ALLOCATION_MAGIC 0x4156474fu
+#define OSVGPU_WDDM_BUFFER_COPY_KIND 3u
 
 #if OSVGPU_EXPERIMENTAL_CLEAR_REFERENCE
 #define OSVGPU_WDDM_CLEAR_REFERENCE_KIND 2u
@@ -3764,6 +3763,8 @@ static NTSTATUS APIENTRY osvgpu_wddm_query_adapter_info(
                          OSVGPU_UMD_FEATURE_PITCH_2D_ANISO_16 |
                          OSVGPU_UMD_FEATURE_TEXTURE_2D_ANISO |
                          OSVGPU_UMD_FEATURE_RG32_FLOAT;
+        if (OSVGPU_INTERNAL_VULKAN_BUFFER_COPY)
+            info->features |= OSVGPU_UMD_FEATURE_VULKAN_BUFFER_COPY;
         if (OSVGPU_INTERNAL_SPIRV_SUBMIT)
             info->features |= OSVGPU_UMD_FEATURE_SPIRV_SUBMIT;
         if (OSVGPU_INTERNAL_GEOMETRY_DRAW)
@@ -8326,42 +8327,80 @@ static BOOLEAN osvgpu_wddm_copy_surface(const osvgpu_wddm_allocation *allocation
     return TRUE;
 }
 
-static NTSTATUS osvgpu_wddm_render_color_copy(HANDLE context_handle,
-    INOUT_PDXGKARG_RENDER args)
+static BOOLEAN osvgpu_wddm_buffer_surface(const osvgpu_wddm_allocation *allocation,
+    osvgpu_twod_surface *surface)
+{
+    if (!allocation || allocation->magic != OSVGPU_WDDM_ALLOCATION_MAGIC ||
+        allocation->is_primary || allocation->is_standard || !allocation->backing_mdl ||
+        allocation->desc.flags != OSVGPU_UMD_RESOURCE_BUFFER ||
+        allocation->desc.allocation_bytes != OSVGPU_VULKAN_COPY_PAGE_BYTES ||
+        MmGetMdlByteCount(allocation->backing_mdl) != OSVGPU_VULKAN_COPY_PAGE_BYTES)
+        return FALSE;
+    *surface = (osvgpu_twod_surface){
+        .gpu_va = allocation->gpu_virtual_address,
+        .pitch = OSVGPU_VULKAN_COPY_PAGE_BYTES,
+        .width = OSVGPU_VULKAN_COPY_PAGE_BYTES / 4u,
+        .height = 1, .rgba_order = 1,
+        .backing_bytes = OSVGPU_VULKAN_COPY_PAGE_BYTES,
+    };
+    return TRUE;
+}
+
+static NTSTATUS osvgpu_wddm_render_copy(HANDLE context_handle,
+    INOUT_PDXGKARG_RENDER args, BOOLEAN buffer_copy)
 {
     osvgpu_wddm_context *context = context_handle;
     osvgpu_wddm_color_copy command;
+    osvgpu_wddm_buffer_copy buffer;
     osvgpu_wddm_dma_private *private_data;
     osvgpu_twod_surface src, dst;
-    uint32_t push[OSVGPU_TWOD_RECT_DWORDS];
+    uint32_t push[OSVGPU_TWOD_COPY_DWORDS];
     size_t words;
 
     if (!context || context->magic != OSVGPU_WDDM_CONTEXT_MAGIC ||
         !context->device || context->device->magic != OSVGPU_WDDM_DEVICE_MAGIC ||
-        !context->device->adapter || args->CommandLength != sizeof(command) ||
-        !args->pDmaBuffer || !args->pDmaBufferPrivateData ||
+        !context->device->adapter ||
+        args->CommandLength != (buffer_copy ? sizeof(buffer) : sizeof(command)) ||
+        (buffer_copy && args->MultipassOffset) || !args->pDmaBuffer || !args->pDmaBufferPrivateData ||
         args->DmaBufferPrivateDataSize < sizeof(*private_data) ||
         !args->pAllocationList || args->AllocationListSize != 2 ||
         args->pAllocationList[0].WriteOperation || !args->pAllocationList[1].WriteOperation)
         return STATUS_INVALID_PARAMETER;
 
+    const osvgpu_wddm_allocation *source = args->pAllocationList[0].hDeviceSpecificAllocation;
+    const osvgpu_wddm_allocation *destination = args->pAllocationList[1].hDeviceSpecificAllocation;
     __try {
-        RtlCopyMemory(&command, args->pCommand, sizeof(command));
+        if (buffer_copy)
+            RtlCopyMemory(&buffer, args->pCommand, sizeof(buffer));
+        else
+            RtlCopyMemory(&command, args->pCommand, sizeof(command));
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         return STATUS_INVALID_PARAMETER;
     }
-    if (command.magic != OSVGPU_WDDM_COMMAND_MAGIC ||
-        command.version != OSVGPU_WDDM_COMMAND_VERSION ||
-        command.size != sizeof(command) ||
-        command.operation != OSVGPU_WDDM_COMMAND_COPY_COLOR)
-        return STATUS_INVALID_PARAMETER;
-
-    if (!osvgpu_wddm_copy_surface((osvgpu_wddm_allocation *)
-            args->pAllocationList[0].hDeviceSpecificAllocation, &src) ||
-        !osvgpu_wddm_copy_surface((osvgpu_wddm_allocation *)
-            args->pAllocationList[1].hDeviceSpecificAllocation, &dst) ||
-        src.gpu_va == dst.gpu_va || src.rgba_order != dst.rgba_order ||
-        src.tiled == dst.tiled ||
+    if (buffer_copy) {
+        // Treat each aligned group of four bytes as one RGBA texel for SRCCOPY.
+        if (buffer.magic != OSVGPU_WDDM_COMMAND_MAGIC ||
+            buffer.version != OSVGPU_WDDM_COMMAND_VERSION ||
+            buffer.size != sizeof(buffer) || buffer.operation != OSVGPU_WDDM_COMMAND_COPY_BUFFER ||
+            ((buffer.source_offset | buffer.destination_offset | buffer.bytes) & 3u) ||
+            !osvgpu_wddm_buffer_surface(source, &src) ||
+            !osvgpu_wddm_buffer_surface(destination, &dst))
+            return STATUS_INVALID_PARAMETER;
+        command.source_x = buffer.source_offset / 4u;
+        command.destination_x = buffer.destination_offset / 4u;
+        command.source_y = command.destination_y = 0;
+        command.width = buffer.bytes / 4u;
+        command.height = 1;
+    } else {
+        if (command.magic != OSVGPU_WDDM_COMMAND_MAGIC ||
+            command.version != OSVGPU_WDDM_COMMAND_VERSION ||
+            command.size != sizeof(command) || command.operation != OSVGPU_WDDM_COMMAND_COPY_COLOR ||
+            !osvgpu_wddm_copy_surface(source, &src) ||
+            !osvgpu_wddm_copy_surface(destination, &dst) ||
+            src.rgba_order != dst.rgba_order || src.tiled == dst.tiled)
+            return STATUS_INVALID_PARAMETER;
+    }
+    if (src.gpu_va == dst.gpu_va ||
         osvgpu_encode_twod_rect(&src, &dst, command.source_x, command.source_y,
             command.destination_x, command.destination_y, command.width,
             command.height, 0, push, RTL_NUMBER_OF(push), &words) != OSVGPU_OK)
@@ -8375,10 +8414,12 @@ static NTSTATUS osvgpu_wddm_render_color_copy(HANDLE context_handle,
     private_data = args->pDmaBufferPrivateData;
     private_data->magic = OSVGPU_WDDM_DMA_PRIVATE_MAGIC;
     private_data->size = sizeof(*private_data);
-    private_data->dma_buffer = args->pDmaBuffer;
+    private_data->dma_buffer = buffer_copy ? NULL : args->pDmaBuffer;
     private_data->dma_bytes = (ULONG)(words * sizeof(ULONG));
-    private_data->reserved = 0;
+    private_data->reserved = buffer_copy ? OSVGPU_WDDM_BUFFER_COPY_KIND : 0;
     private_data->has_textures = 0;
+    if (buffer_copy)
+        RtlCopyMemory(private_data->buffer_copy_dma, push, private_data->dma_bytes);
     RtlCopyMemory(args->pDmaBuffer, push, private_data->dma_bytes);
     args->pDmaBuffer = (PUCHAR)args->pDmaBuffer + private_data->dma_bytes;
     osvgpu_wddm_record_qword(L"WddmColorCopyDmaBytesTrace", private_data->dma_bytes);
@@ -8476,8 +8517,10 @@ static NTSTATUS APIENTRY osvgpu_wddm_render_clear(
     if (header[3] == OSVGPU_WDDM_COMMAND_SPIRV_DRAW)
         return osvgpu_wddm_render_spirv(context_handle, args);
 #endif
+    if (OSVGPU_INTERNAL_VULKAN_BUFFER_COPY && header[3] == OSVGPU_WDDM_COMMAND_COPY_BUFFER)
+        return osvgpu_wddm_render_copy(context_handle, args, TRUE);
     if (header[3] == OSVGPU_WDDM_COMMAND_COPY_COLOR)
-        return osvgpu_wddm_render_color_copy(context_handle, args);
+        return osvgpu_wddm_render_copy(context_handle, args, FALSE);
     if (header[3] == OSVGPU_WDDM_COMMAND_DRAW ||
         header[3] == OSVGPU_WDDM_COMMAND_MRT_DRAW ||
         header[3] == OSVGPU_WDDM_COMMAND_INDEXED_MRT_DRAW ||
@@ -9131,12 +9174,14 @@ static NTSTATUS APIENTRY osvgpu_wddm_submit_command(
         return STATUS_DEVICE_NOT_READY;
     }
     dma_private = (osvgpu_wddm_dma_private *)args->pDmaBufferPrivateData;
+    const BOOLEAN buffer_copy = OSVGPU_INTERNAL_VULKAN_BUFFER_COPY &&
+        dma_private->reserved == OSVGPU_WDDM_BUFFER_COPY_KIND;
     if (dma_private->magic != OSVGPU_WDDM_DMA_PRIVATE_MAGIC ||
         dma_private->size != sizeof(*dma_private) ||
 #if OSVGPU_EXPERIMENTAL_CLEAR_REFERENCE
-        dma_private->reserved > OSVGPU_WDDM_CLEAR_REFERENCE_KIND ||
+        (!buffer_copy && dma_private->reserved > OSVGPU_WDDM_CLEAR_REFERENCE_KIND) ||
 #else
-        dma_private->reserved > 1 ||
+        (!buffer_copy && dma_private->reserved > 1) ||
 #endif
         dma_private->has_textures > 1 ||
         (dma_private->has_textures && (dma_private->reserved || !adapter->texture_backing ||
@@ -9153,6 +9198,19 @@ static NTSTATUS APIENTRY osvgpu_wddm_submit_command(
     }
 
     const void *dma = dma_private->dma_buffer;
+    if (buffer_copy) {
+        const UINT copy_end = FIELD_OFFSET(osvgpu_wddm_dma_private, buffer_copy_dma) +
+            sizeof(dma_private->buffer_copy_dma);
+        if (args->DmaBufferSubmissionStartOffset != 0 ||
+            args->DmaBufferPrivateDataSubmissionStartOffset != 0 ||
+            args->DmaBufferPrivateDataSubmissionEndOffset < copy_end ||
+            args->DmaBufferPrivateDataSubmissionEndOffset > args->DmaBufferPrivateDataSize ||
+            dma_private->dma_bytes != sizeof(dma_private->buffer_copy_dma)) {
+            KeReleaseSpinLock(&adapter->graphics_submit_lock, old_irql);
+            return osvgpu_wddm_submit_rejected(adapter, args, 3);
+        }
+        dma = dma_private->buffer_copy_dma;
+    } else
 #if OSVGPU_EXPERIMENTAL_CLEAR_REFERENCE
     if (dma_private->reserved == OSVGPU_WDDM_CLEAR_REFERENCE_KIND) {
         if (args->DmaBufferPrivateDataSubmissionStartOffset != 0 ||

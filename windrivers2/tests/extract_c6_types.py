@@ -13,7 +13,7 @@ end = s.index("} osvgpu_wddm_adapter;", start) + len("} osvgpu_wddm_adapter;")
 print(s[start:end])
 print("typedef struct osvgpu_wddm_context osvgpu_wddm_context;")
 print("typedef struct osvgpu_wddm_resource osvgpu_wddm_resource;")
-for name in ("ALLOCATION_MAGIC", "CONTEXT_TAG", "DEVICE_MAGIC", "CONTEXT_MAGIC", "DMA_PRIVATE_MAGIC"):
+for name in ("ALLOCATION_MAGIC", "CONTEXT_TAG", "DEVICE_MAGIC", "CONTEXT_MAGIC", "DMA_PRIVATE_MAGIC", "BUFFER_COPY_KIND"):
     print(re.search(rf"^#define OSVGPU_WDDM_{name} .+$", s, re.M)[0])
 for name in ("allocation", "dma_private", "device", "context", "fault_report",
              "completion_markers", "fence_report_context"):

@@ -89,14 +89,39 @@ unmatched LUID.
 
 [Synchronous allocation destruction flags](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/d3dukmdt/ns-d3dukmdt-_d3dddicb_destroyallocation2flags)
 
-The miniport already registers the allocation-list Render and SubmitCommand
-DDIs. Its private COPY_COLOR packet accepts RGBA8 surfaces with different
-tiling layouts. The synchronous COPY_PAGE escape owns its staging and
-completion inside the miniport. For a Vulkan buffer copy, the next gate
-is a bounded buffer-copy Render packet with distinct source/destination
-allocation-list entries, byte offsets and length validated against the
-owned backing extents. Submit through `D3DKMTRender` on this context. Qualify returned command and allocation
-list availability, KMD DMA dispatch, a queued completion signal followed
-by a CPU fence wait, and mapped destination readback. Keep both
-allocations alive until completion, and verify failure and device
-teardown on the native adapter before publishing a Vulkan device.
+The private copy probe requires a miniport built with
+`OSVGPU_INTERNAL_VULKAN_BUFFER_COPY=1` and the matching adapter feature bit.
+The switch defaults to zero. The selected LUID's node-zero context must
+return writable command and allocation lists. The probe submits one 4096-byte
+copy through `D3DKMTRender`, with the source as a read reference and the
+destination as a write reference. The miniport checks both kernel allocation
+references, their pinned extents and the aligned byte ranges, then uses the
+existing 2D SRCCOPY encoder with pitch-linear RGBA8 storage and the existing
+graphics DMA queue. The kernel derives the host virtual addresses from the
+allocations. The scheduler references retain the allocations and require no
+relocation of these host addresses.
+
+The graphics queue retires the DMA fence only after both its hardware
+semaphore and GPGET are visible. The probe requests an ordered CPU event
+with `D3DKMTSignalSynchronizationObjectFromGpu2` on the copy context and leaves
+`SignalAtSubmission` clear. It waits up to two seconds for the event, then
+locks the destination allocation for synchronized CPU read access and compares
+the bytes from the mapping returned by KMT. Any failure before the lock skips
+comparison. Cleanup uses synchronous allocation destruction and retains live
+handles and backing on retryable errors. A call that only completes pending
+cleanup returns `STATUS_RETRY`.
+
+The ICD callback replay checks the real export and models event signaling and
+mapped readback. The C6 replay exercises the miniport's Render and Submit
+bodies with modeled hardware fence completion. Native qualification still
+requires confirming that DxgKrnl supplies usable legacy lists on the Vulkan
+context, hands SubmitCommand the supported zero-start DMA mapping, processes
+the queued event after retirement, and exposes the same host-written bytes
+through the destination lock. The same-format linear SRCCOPY must preserve
+every byte on the native engine. The private probe propagates the actual KMT
+status if submission, signaling, or mapping is unavailable. The public Vulkan
+device count remains zero.
+
+[Queued CPU event flags](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/d3dukmdt/ns-d3dukmdt-_d3dddicb_signalflags)
+[GPU queue signal](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/d3dkmthk/nf-d3dkmthk-d3dkmtsignalsynchronizationobjectfromgpu2)
+[Destination allocation lock](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/d3dkmthk/nf-d3dkmthk-d3dkmtlock)

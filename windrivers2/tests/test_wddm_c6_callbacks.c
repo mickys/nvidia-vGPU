@@ -109,12 +109,9 @@ static void osvgpu_wddm_record_binary(PCWSTR name, const void *data, SIZE_T byte
 { (void)name; (void)data; (void)bytes; }
 static NTSTATUS osvgpu_wddm_mode_result(UINT op, NTSTATUS status)
 { (void)op; return status; }
+static NTSTATUS twod_status;
 static NTSTATUS osvgpu_wddm_setup_twod(osvgpu_wddm_adapter *a)
-{ (void)a; return STATUS_NOT_SUPPORTED; }
-static BOOLEAN osvgpu_wddm_copy_surface(const osvgpu_wddm_allocation *a, osvgpu_twod_surface *s)
-{ (void)a; (void)s; return FALSE; }
-static NTSTATUS osvgpu_wddm_render_color_copy(HANDLE h, INOUT_PDXGKARG_RENDER args)
-{ (void)h; (void)args; return STATUS_NOT_SUPPORTED; }
+{ CHECK(a && !locks); return twod_status; }
 #define __try
 #define __except(x) if (0)
 #undef PsGetCurrentProcessId
@@ -413,7 +410,8 @@ static void ordinary(void)
 static void check_render_failure(DXGKARG_RENDER *args, NTSTATUS expected)
 {
     const DXGKARG_RENDER before = *args;
-    struct test_submission *p = &packets[1];
+    struct test_submission *p = CONTAINING_RECORD(args->pDmaBufferPrivateData,
+        struct test_submission, private);
     memset(p->dma, 0xa5, sizeof(p->dma));
     memset(&p->private, 0x5a, sizeof(p->private));
     memset(sites, 0x3c, sizeof(sites));
@@ -623,6 +621,133 @@ static void spirv_draw(void)
     CHECK(allocations == frees);
 }
 
+static void vulkan_buffer_copy(void)
+{
+    struct test_submission *p = &packets[published];
+    const UINT previous_fence = notified_fence;
+    osvgpu_wddm_buffer_copy copy = {
+        OSVGPU_WDDM_COMMAND_MAGIC, OSVGPU_WDDM_COMMAND_VERSION, sizeof(copy),
+        OSVGPU_WDDM_COMMAND_COPY_BUFFER, 64, 128, 256,
+    };
+    MDL pages[2] = {{.ByteCount = OSVGPU_VULKAN_COPY_PAGE_BYTES},
+                    {.ByteCount = OSVGPU_VULKAN_COPY_PAGE_BYTES}};
+    osvgpu_wddm_allocation buffers[2] = {
+        {.magic = OSVGPU_WDDM_ALLOCATION_MAGIC, .backing_mdl = &pages[0],
+         .gpu_virtual_address = 0x3200000000ull,
+         .desc = {.flags = OSVGPU_UMD_RESOURCE_BUFFER, .allocation_bytes = OSVGPU_VULKAN_COPY_PAGE_BYTES}},
+        {.magic = OSVGPU_WDDM_ALLOCATION_MAGIC, .backing_mdl = &pages[1],
+         .gpu_virtual_address = 0x3300000000ull,
+         .desc = {.flags = OSVGPU_UMD_RESOURCE_BUFFER, .allocation_bytes = OSVGPU_VULKAN_COPY_PAGE_BYTES}},
+    };
+    DXGK_ALLOCATIONLIST list[2] = {{.hDeviceSpecificAllocation = &buffers[0]},
+        {.hDeviceSpecificAllocation = &buffers[1], .WriteOperation = 1}};
+    DXGKARG_RENDER args = {
+        .pCommand = &copy, .CommandLength = sizeof(copy),
+        .pDmaBuffer = p->dma, .DmaSize = sizeof(p->dma),
+        .pDmaBufferPrivateData = &p->private, .DmaBufferPrivateDataSize = sizeof(p->private),
+        .pAllocationList = list, .AllocationListSize = 2,
+        .pPatchLocationListOut = sites, .PatchLocationListOutSize = RTL_NUMBER_OF(sites),
+    };
+    memset(p, 0, sizeof(*p));
+    if (!OSVGPU_INTERNAL_VULKAN_BUFFER_COPY) {
+        check_render_failure(&args, STATUS_INVALID_PARAMETER);
+        printf("Vulkan copy offline: default gate rejected the packet\n");
+        return;
+    }
+
+    list[0].WriteOperation = 1;
+    check_render_failure(&args, STATUS_INVALID_PARAMETER);
+    list[0].WriteOperation = 0;
+    list[1].WriteOperation = 0;
+    check_render_failure(&args, STATUS_INVALID_PARAMETER);
+    list[1].WriteOperation = 1;
+    list[1].hDeviceSpecificAllocation = &buffers[0];
+    check_render_failure(&args, STATUS_INVALID_PARAMETER);
+    list[1].hDeviceSpecificAllocation = &buffers[1];
+    --pages[1].ByteCount;
+    check_render_failure(&args, STATUS_INVALID_PARAMETER);
+    ++pages[1].ByteCount;
+    ++copy.bytes;
+    check_render_failure(&args, STATUS_INVALID_PARAMETER);
+    --copy.bytes;
+    copy.destination_offset = OSVGPU_VULKAN_COPY_PAGE_BYTES - 4;
+    check_render_failure(&args, STATUS_INVALID_PARAMETER);
+    copy.destination_offset = 128;
+    args.MultipassOffset = 1;
+    check_render_failure(&args, STATUS_INVALID_PARAMETER);
+    args.MultipassOffset = 0;
+    --args.DmaBufferPrivateDataSize;
+    check_render_failure(&args, STATUS_INVALID_PARAMETER);
+    ++args.DmaBufferPrivateDataSize;
+    args.DmaSize = 4;
+    check_render_failure(&args, STATUS_GRAPHICS_INSUFFICIENT_DMA_BUFFER);
+    args.DmaSize = sizeof(p->dma);
+    twod_status = STATUS_DEVICE_NOT_READY;
+    check_render_failure(&args, twod_status);
+    twod_status = STATUS_SUCCESS;
+
+    const osvgpu_twod_surface source = { .gpu_va = buffers[0].gpu_virtual_address,
+        .pitch = OSVGPU_VULKAN_COPY_PAGE_BYTES, .width = OSVGPU_VULKAN_COPY_PAGE_BYTES / 4,
+        .height = 1, .rgba_order = 1, .backing_bytes = OSVGPU_VULKAN_COPY_PAGE_BYTES };
+    osvgpu_twod_surface destination = source;
+    destination.gpu_va = buffers[1].gpu_virtual_address;
+    size_t words;
+    CHECK(osvgpu_encode_twod_rect(&source, &destination, 16, 0, 32, 0, 64, 1, 0,
+        p->expected, RTL_NUMBER_OF(p->expected), &words) == OSVGPU_OK);
+    p->bytes = (ULONG)(words * sizeof(ULONG));
+    args.DmaSize = p->bytes;
+    CHECK(osvgpu_wddm_render_clear(&context, &args) == STATUS_SUCCESS);
+    CHECK(args.pDmaBuffer == p->dma + words && p->private.dma_bytes == p->bytes &&
+        !memcmp(p->dma, p->expected, p->bytes) && !p->private.dma_buffer &&
+        args.pDmaBufferPrivateData == &p->private &&
+        args.DmaBufferPrivateDataSize == sizeof(p->private) &&
+        args.DmaSize == p->bytes && !args.MultipassOffset &&
+        args.pPatchLocationListOut == sites && !memcmp(sites, sentinel, sizeof(sites)) &&
+        p->dma[words] == 0xa5a5a5a5);
+
+    memset(p->dma, 0x6b, sizeof(p->dma));
+
+    DXGKARG_SUBMITCOMMAND submit = {
+        .hContext = &context, .DmaBufferSize = p->bytes, .DmaBufferSubmissionEndOffset = p->bytes,
+        .pDmaBufferPrivateData = &p->private, .DmaBufferPrivateDataSize = sizeof(p->private),
+        .DmaBufferPrivateDataSubmissionEndOffset = sizeof(p->private), .SubmissionFenceId = 57,
+    };
+    const UINT copy_end = FIELD_OFFSET(osvgpu_wddm_dma_private, buffer_copy_dma) +
+        sizeof(p->private.buffer_copy_dma);
+    submit.DmaBufferPrivateDataSubmissionEndOffset = copy_end - 1;
+    CHECK(osvgpu_wddm_submit_command(&adapter, &submit) == STATUS_INVALID_PARAMETER);
+    submit.DmaBufferPrivateDataSubmissionEndOffset = sizeof(p->private) + 1;
+    CHECK(osvgpu_wddm_submit_command(&adapter, &submit) == STATUS_INVALID_PARAMETER);
+    submit.DmaBufferPrivateDataSubmissionEndOffset = copy_end;
+    submit.DmaBufferPrivateDataSubmissionStartOffset = sizeof(ULONG);
+    CHECK(osvgpu_wddm_submit_command(&adapter, &submit) == STATUS_INVALID_PARAMETER);
+    submit.DmaBufferPrivateDataSubmissionStartOffset = 0;
+    submit.DmaBufferSubmissionStartOffset = sizeof(ULONG);
+    submit.DmaBufferSubmissionEndOffset += sizeof(ULONG);
+    submit.DmaBufferSize += sizeof(ULONG);
+    CHECK(osvgpu_wddm_submit_command(&adapter, &submit) == STATUS_INVALID_PARAMETER);
+    submit.DmaBufferSubmissionStartOffset = 0;
+    submit.DmaBufferSubmissionEndOffset = p->bytes - sizeof(ULONG);
+    p->private.dma_bytes = submit.DmaBufferSubmissionEndOffset;
+    CHECK(osvgpu_wddm_submit_command(&adapter, &submit) == STATUS_INVALID_PARAMETER);
+    p->private.dma_bytes = submit.DmaBufferSubmissionEndOffset = p->bytes;
+    submit.DmaBufferSize = p->bytes;
+    CHECK(!adapter.graphics_queue_count && notified_fence == previous_fence);
+
+    adapter.graphics_accepting_submissions = FALSE;
+    CHECK(osvgpu_wddm_submit_command(&adapter, &submit) == STATUS_DEVICE_NOT_READY);
+    CHECK(!adapter.graphics_queue_count && notified_fence == previous_fence);
+    adapter.graphics_accepting_submissions = TRUE;
+    CHECK(osvgpu_wddm_submit_command(&adapter, &submit) == STATUS_SUCCESS);
+    CHECK(adapter.graphics_queue_count == 1 && notified_fence == previous_fence);
+    *gpget = *gpput;
+    osvgpu_wddm_graphics_completion_timer(timer, &adapter);
+    CHECK(adapter.graphics_queue_count == 1 && notified_fence == previous_fence);
+    complete();
+    CHECK(!adapter.graphics_queue_count && notified_fence == 57 && !faulted_fence);
+    printf("Vulkan copy offline: %lu DMA bytes, overwritten Render DMA, submission ranges and scheduler fence 57 passed\n", p->bytes);
+}
+
 void mainCRTStartup(void)
 {
     adapter.dxgk.DxgkCbSynchronizeExecution=synchronize;
@@ -641,5 +766,6 @@ void mainCRTStartup(void)
     ordinary();
     geometry_draw();
     spirv_draw();
+    vulkan_buffer_copy();
     ExitProcess(0);
 }

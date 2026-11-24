@@ -166,13 +166,16 @@ extern "C" ICD_EXPORT NTSTATUS WINAPI osvgpu_vulkan_probe_wddm(VkInstance instan
     const osvgpu_wddm_calls calls{
         D3DKMTOpenAdapterFromLuid, D3DKMTQueryAdapterInfo, D3DKMTCreateDevice,
         D3DKMTCreateContext, D3DKMTCreateAllocation, D3DKMTDestroyAllocation2,
-        D3DKMTDestroyContext, D3DKMTDestroyDevice, D3DKMTCloseAdapter
+        D3DKMTDestroyContext, D3DKMTDestroyDevice, D3DKMTCloseAdapter,
+        D3DKMTRender, D3DKMTSignalSynchronizationObjectFromGpu2, D3DKMTLock, D3DKMTUnlock
     };
 #endif
     AcquireSRWLockExclusive(&wddm_probe_lock);
     NTSTATUS status = STATUS_NOT_SUPPORTED;
     if (wddm_probe_state.pending()) {
         status = osvgpu_cleanup_wddm_probe(wddm_probe_state, calls);
+        if (status == STATUS_SUCCESS)
+            status = STATUS_RETRY;
     } else {
 #ifdef OSVGPU_WDDM_FIXTURE
         if (fixture_wddm_candidate(luid))
