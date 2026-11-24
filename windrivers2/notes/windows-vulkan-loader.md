@@ -125,3 +125,55 @@ device count remains zero.
 [Queued CPU event flags](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/d3dukmdt/ns-d3dukmdt-_d3dddicb_signalflags)
 [GPU queue signal](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/d3dkmthk/nf-d3dkmthk-d3dkmtsignalsynchronizationobjectfromgpu2)
 [Destination allocation lock](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/d3dkmthk/nf-d3dkmthk-d3dkmtlock)
+
+## Native private copy qualification
+
+Build the x64 runner and ICD together from the same source revision.
+
+```sh
+make BUILD=<absolute-output-directory> SDK_SHARED=<sdk-shared-directory> \
+  vulkan-icd vulkan-copy-probe
+```
+
+Build the matching WDDM package with `OSVGPU_INTERNAL_VULKAN_BUFFER_COPY=1`.
+Native Windows needs the package's `osvgpu-wddm.cat` trusted under the target's
+kernel driver policy, covering the exact INF and final package payload. Take
+the SHA-256 values from the verified release manifest after signing and
+packaging. Record the source revision, gate setting, and the runner, ICD, INF,
+catalog and miniport digests. The private runner loads the ICD directly and
+requires no Vulkan loader registration.
+
+On the authorized Windows system, bind the verified package to the intended
+display PnP instance and reboot into that binding. Capture the boot time, PnP
+instance and published INF binding, verify the Driver Store payload and catalog,
+and record the exact DXGI adapter LUID from this boot. Use the absolute miniport
+path from the bound service and the SHA-256 of the final miniport payload.
+Keep the binding and files unchanged from boot through the probe. The runtime
+path and file digest attest the resolved on-disk image associated with the
+loaded kernel module. The reboot and package receipts establish which bytes
+were supplied at load time.
+
+Run once from a fresh elevated x64 process with SeDebugPrivilege available.
+`HIGH:LOW` consists of exactly eight hexadecimal digits per LUID half.
+
+```powershell
+& $runner $adapterLuid $absoluteIcdPath $expectedIcdSha256 `
+    $absoluteMiniportPath $expectedMiniportSha256
+$probeExit = $LASTEXITCODE
+```
+
+Save stdout, stderr and `$probeExit` with the boot and package receipts. The
+runner checks both LUID halves and the DXGI hardware identity, maps the LUID
+to its display device service, resolves the configured and uniquely loaded
+miniport path, and checks the private miniport record and copy feature bit
+on that LUID. It holds both image files open without write or delete sharing,
+verifies both hashes and checks that the loaded ICD owns the dispatch
+functions and the private export.
+
+A native pass requires exit zero and
+`PrivateCopy NTSTATUS=0x00000000 VerifiedReadbackBytes=4096` after the native
+identity receipts. That export status means the ordered CPU event arrived,
+all bytes matched through the synchronized KMT mapping, and teardown
+succeeded. Every other status fails qualification, including `STATUS_RETRY`.
+Offline runs using injected adapter identity and KMT callbacks identify
+themselves as `Execution=offline-fixture`.

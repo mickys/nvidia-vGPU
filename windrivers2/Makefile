@@ -785,3 +785,12 @@ $(BUILD)/test_vulkan_wddm.exe: tests/test_vulkan_wddm.cpp src/um/osvgpu_vulkan_i
 	$(WINCXX) -std=c++17 -Wall -Wextra -Werror -O2 -Iinclude -idirafter "$(SDK_SHARED)" \
 	  -idirafter "$(VULKAN_HEADERS)" -DOSVGPU_WDDM_FIXTURE -static -Wl,--no-insert-timestamp \
 	  -o "$@" "$<" src/um/osvgpu_vulkan_icd.cpp -ldxgi -ldxguid
+
+.PHONY: vulkan-copy-probe
+vulkan-copy-probe: $(BUILD)/osvgpu-vulkan-copy-probe.exe
+
+$(BUILD)/osvgpu-vulkan-copy-probe.exe: src/um/osvgpu_vulkan_copy_probe.cpp src/um/osvgpu_vulkan_wddm.hpp include/osvgpu/umd_protocol.h Makefile
+	mkdir -p "$(BUILD)"
+	$(WINCXX) -std=c++17 -Wall -Wextra -Werror -O2 -Iinclude -idirafter "$(SDK_SHARED)" \
+	  -idirafter "$(VULKAN_HEADERS)" -municode -static -Wl,--no-insert-timestamp \
+	  -o "$@" "$<" -ldxgi -ldxguid -lgdi32 -lsetupapi -lpsapi -lbcrypt -ladvapi32
