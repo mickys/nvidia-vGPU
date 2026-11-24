@@ -45,6 +45,25 @@ static BOOL osvgpu_tessellation_linkage(const osvgpu_umd_shader *vs, const osvgp
     return TRUE;
 }
 
+/* Compare the upload with trusted compiler output after resolving mappings.
+ * This is a CPU replay check, not a guarantee that user-backed pages stay
+ * immutable once a scheduler accepts a command. */
+static BOOL osvgpu_tessellation_image_matches(const osvgpu_umd_resource *r,
+    const struct osvgpu_compiled_program *program)
+{
+    size_t allocation_bytes;
+    if (!r->pixels || !program->code ||
+        osvgpu_shader_image_size(program->code_bytes, r->desc.allocation_bytes,
+            &allocation_bytes) ||
+        r->desc.width != OSVGPU_SHADER_HEADER_BYTES + (size_t)program->code_bytes ||
+        r->desc.pitch != r->desc.width)
+        return FALSE;
+
+    const BYTE *image = r->pixels;
+    return !memcmp(image, program->sph, OSVGPU_SHADER_HEADER_BYTES) &&
+        !memcmp(image + OSVGPU_SHADER_HEADER_BYTES, program->code, program->code_bytes);
+}
+
 static HRESULT osvgpu_encode_prepared_tessellation(void *opaque, struct osvgpu_wddm_draw *draw,
     osvgpu_umd_resource *const *resources, UINT count)
 {
@@ -70,6 +89,19 @@ static HRESULT osvgpu_encode_prepared_tessellation(void *opaque, struct osvgpu_w
         allocations[i].pitch = desc->pitch;
         allocations[i].format = desc->format;
     }
+    const osvgpu_umd_device *device = state->hull->device;
+    const osvgpu_umd_shader *vs = device->shaders[OSVGPU_SHADER_VERTEX];
+    const osvgpu_umd_shader *ps = device->shaders[OSVGPU_SHADER_PIXEL];
+    if (draw->vs >= count || draw->ps >= count ||
+        refs[draw->vs] != &vs->program_resource || refs[draw->ps] != &ps->program_resource ||
+        draw->vs_bytes != vs->program.code_bytes || draw->ps_bytes != ps->program.code_bytes ||
+        draw->vs_gprs != vs->program.gprs || draw->ps_gprs != ps->program.gprs ||
+        !osvgpu_tessellation_image_matches(refs[draw->vs], &vs->program) ||
+        !osvgpu_tessellation_image_matches(refs[draw->ps], &ps->program) ||
+        !osvgpu_tessellation_image_matches(state->hull, &state->pair->hull) ||
+        !osvgpu_tessellation_image_matches(state->domain, &state->pair->domain))
+        return E_INVALIDARG;
+
     draw->topology = OSVGPU_TESS_PATCH_LIST_3;
     return osvgpu_encode_c997_tessellation_draw(draw, state->pair, 4, 5,
         allocations, ARRAYSIZE(allocations), UINT64_C(1) << draw->target,

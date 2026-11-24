@@ -11,10 +11,10 @@ struct allocation {
 };
 
 struct replay {
-    struct allocation allocations[10];
+    struct allocation allocations[12];
     UINT next, evicts, frees, resolved;
     UINT fail_residency;
-    BOOL alias_mapping;
+    BOOL alias_mapping, corrupt_domain;
     const struct osvgpu_compiled_program *vertex, *pixel;
     const BYTE *expected[2];
     size_t expected_bytes[2];
@@ -93,6 +93,8 @@ static HRESULT resolve(void *runtime, D3DKMT_HANDLE handle, uint64_t *va)
         UINT stage = (i - 4) % 2;
         assert(a->desc.width == f->expected_bytes[stage]);
         assert(!memcmp(a->image, f->expected[stage], a->desc.width));
+        if (stage == 1 && f->corrupt_domain)
+            ((BYTE *)a->image)[a->desc.width - 1] ^= 1;
     }
     ++f->resolved;
     *va = address(f->alias_mapping && i >= 4 ? 2 : i);
@@ -270,18 +272,24 @@ int main(void)
     assert(REPLAY() == E_INVALIDARG && !written && f.resolved == 12 && f.frees == 4);
     f.fail_residency = 9;
     assert(REPLAY() == E_OUTOFMEMORY && !written && f.resolved == 12 && f.frees == 6 && f.evicts == 5);
+    f.alias_mapping = FALSE;
+    f.corrupt_domain = TRUE;
+    memset(push, 0xa5, sizeof(push));
+    assert(REPLAY() == E_INVALIDARG && !written && f.resolved == 18 &&
+        f.frees == 8 && f.evicts == 7);
+    for (size_t i = 0; i < ARRAYSIZE(push); ++i) assert(push[i] == 0xa5a5a5a5u);
 #undef REPLAY
     osvgpu_destroy_shader(h, ps);
     osvgpu_destroy_shader(h, vs);
     osvgpu_destroy_shader_compiler(&device);
     free(ps.pDrvPrivate);
     free(vs.pDrvPrivate);
-    assert(!device.shader_list && f.evicts == 7 && f.frees == 8);
+    assert(!device.shader_list && f.evicts == 9 && f.frees == 10);
     for (UINT i = 2; i < f.next; ++i) {
         MEMORY_BASIC_INFORMATION region;
         assert(!f.allocations[i].allocated && !f.allocations[i].resident);
         assert(VirtualQuery(f.allocations[i].image, &region, sizeof(region)) && region.State == MEM_FREE);
     }
-    puts("Rejected invalid linkage, aliasing and DS residency failure; retired all shader backing");
+    puts("Rejected invalid linkage, aliasing, DS residency failure and modified shader code; retired all shader backing");
     return 0;
 }

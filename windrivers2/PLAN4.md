@@ -48,3 +48,25 @@ For each release claim, record source revision, INF and loaded KMD/UMD identitie
 At each stable version, run the matching D3D functional/HLK tests or Khronos CTS/dEQP coverage, plus representative applications. Exercise installation, update, rollback, x86/x64 loader discovery, shader compilation failure, memory pressure, concurrent contexts, TDR recovery and repeated create/destroy. Measure frame correctness and pacing, CPU use, memory growth and video throughput at the declared resolutions. Use the corresponding program’s submission requirements before claiming certification or Khronos conformance.
 
 **Completion criterion.** Publish a versioned support matrix in which every targeted API, shader stage/model, format class and optional tier has a native pass receipt, an observed failure with a next action, or a documented hardware/profile limitation. A release advertises only the passing set. Open failures remain on the implementation backlog.
+
+### Private tessellation scheduler prerequisite
+
+The six-allocation CPU replay checks the four resident shader images against the
+compiler outputs before emitting C997 commands. Production submission requires
+a KMD-verifiable shader registration that binds validated stage, linkage, SPH,
+instruction bytes and GPR count to an immutable allocation generation owned by
+the submitting device. The current UMD uploads use ordinary user-backed buffer
+descriptors. Comparing their contents during Render or Patch would leave a window
+for changes before the GPU fetches them. The offline program callback only
+copies a CPU image and provides no GPU mapping for that copy.
+
+A production path also needs a lifetime contract for the six allocation
+generations. Render must validate the five read references and the target write
+reference. Patch must re-resolve those same generations and invalidate earlier
+confirmation on a failed retry. The scheduler must copy the resulting stream
+into queue-owned bytes and retain shader and data backing through observed host
+retirement. That contract must cover abandoned Render/Patch records, preemption,
+failed start, and teardown. Copying the DMA words alone preserves the embedded
+addresses but does not retain the pages they address. The CPU replay currently
+releases temporary hull and domain backing before it returns. Public FL11 remains
+disabled.
