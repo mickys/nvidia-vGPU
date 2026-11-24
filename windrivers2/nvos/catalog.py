@@ -277,6 +277,11 @@ for name in ('vkGetPhysicalDeviceFeatures2KHR','vkGetPhysicalDeviceProperties2KH
 row=catalog['Direct3D 10']['rows']['ID3D10Device::CheckFormatSupport']
 row[1]='Production DDI replay corrected D24S8 and gated sRGB format-support flags at efa49d3; public API call and rendered MSAA pixels remain unverified.'
 row[5:]=['Integrated WDK replay','./evidence.html#accepted-patches']
+# D3D11 indirect argument records are decoded through a synchronized CPU lock.
+for name in ('ID3D11DeviceContext::DrawIndexedInstancedIndirect','ID3D11DeviceContext::DrawInstancedIndirect'):
+    row=catalog['Direct3D 11']['rows'][name]
+    row[1]='Production UMD fixture passed CPU indirect argument decode and packet-equivalent instanced draw callbacks using a synchronized runtime lock on an unbound default buffer; public D3D11 remains gated and native pixels are unverified.'
+    row[5:]=['Integrated UMD offline replay','./evidence.html#accepted-patches']
 for data in catalog.values():data['rows']=list(data['rows'].values())
 destination.write_text(json.dumps(dict(sorted(catalog.items())),ensure_ascii=False,separators=(',',':')))
 print({api:len(data['rows']) for api,data in catalog.items()})

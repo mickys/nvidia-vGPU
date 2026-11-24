@@ -1,5 +1,16 @@
 # Changelog
 
+## Direct3D 11 · CPU indirect instanced draws
+
+Commit timestamp: 2026-11-24T18:56:52+02:00 · `1788a92`
+
+Production UMD replay matched complete direct and indirect draw packets after synchronized CPU lock and decode of unbound default-buffer argument records. Invalid records and zero counts were checked. Public D3D11 is still gated; native GPU execute-indirect and guest pixels are unqualified.
+
+Affected catalog rows:
+
+- [Direct3D 11 · ID3D11DeviceContext::DrawIndexedInstancedIndirect](https://nowlive.ro/nvos/#row=Direct3D%2011/ID3D11DeviceContext%3A%3ADrawIndexedInstancedIndirect)
+- [Direct3D 11 · ID3D11DeviceContext::DrawInstancedIndirect](https://nowlive.ro/nvos/#row=Direct3D%2011/ID3D11DeviceContext%3A%3ADrawInstancedIndirect)
+
 ## Vulkan · Physical-device properties2 ICD dispatch
 
 Commit timestamp: 2026-11-24T18:48:13+02:00 · `3690646`
