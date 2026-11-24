@@ -406,6 +406,72 @@ OSVGPU_COMPILER_API void osvgpu_compiler_free(struct osvgpu_compiled_program *ou
 }
 
 #include "osvgpu_compute_lower.inc"
+#include "osvgpu_tessellation.h"
+
+static bool tessellation_nir_io(const nir_shader *nir, bool hull)
+{
+    unsigned inputs = 0, outputs = 0, patch_slots = 0;
+    nir_foreach_variable_with_modes(var, nir, nir_var_shader_in | nir_var_shader_out) {
+        const bool input = var->data.mode == nir_var_shader_in;
+        const glsl_type *type = var->type;
+        if (var->data.location_frac) return false;
+        if (var->data.patch) {
+            if (!hull || input || !var->data.compact) return false;
+            const bool outer = var->data.location == VARYING_SLOT_TESS_LEVEL_OUTER;
+            if ((!outer && var->data.location != VARYING_SLOT_TESS_LEVEL_INNER) ||
+                glsl_array_size(type) != (outer ? 4 : 2) ||
+                glsl_get_array_element(type) != glsl_float_type() ||
+                (patch_slots & (outer ? 1 : 2)))
+                return false;
+            patch_slots |= outer ? 1 : 2;
+            continue;
+        }
+        if (var->data.location != (input || hull ? VARYING_SLOT_VAR0 : VARYING_SLOT_POS))
+            return false;
+        if (input || hull) {
+            if (glsl_array_size(type) != 3) return false;
+            type = glsl_get_array_element(type);
+        }
+        if (type != glsl_vec4_type()) return false;
+        if (input) ++inputs;
+        else ++outputs;
+    }
+    return inputs == 1 && outputs == 1 && patch_slots == (hull ? 3 : 0);
+}
+
+static bool tessellation_guard_patch_stores(nir_shader *nir)
+{
+    nir_function_impl *impl = nir_shader_get_entrypoint(nir);
+    nir_instr *stores[4];
+    unsigned count = 0;
+    nir_foreach_block(block, impl) {
+        nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic) continue;
+            nir_intrinsic_instr *intrin = nir_instr_as_intrinsic(instr);
+            if (intrin->intrinsic != nir_intrinsic_store_deref) continue;
+            const nir_variable *var = nir_intrinsic_get_var(intrin, 0);
+            if (!var || var->data.mode != nir_var_shader_out || !var->data.patch) continue;
+            if (count == ARRAY_SIZE(stores)) return false;
+            stores[count++] = instr;
+        }
+    }
+    if (count != ARRAY_SIZE(stores)) return false;
+
+    /* vkd3d inlines the constant fork phases into every control invocation.
+     * Per-patch slots have one writer. The per-vertex copy stays unconditional. */
+    nir_builder b = nir_builder_create(impl);
+    b.cursor = nir_before_instr(stores[0]);
+    nir_def *first = nir_ieq_imm(&b, nir_load_invocation_id(&b), 0);
+    for (unsigned i = 0; i < count; ++i) {
+        b.cursor = nir_before_instr(stores[i]);
+        nir_if *branch = nir_push_if(&b, first);
+        nir_instr_move(b.cursor, stores[i]);
+        nir_pop_if(&b, branch);
+    }
+    nir_metadata_invalidate(nir);
+    nir_validate_shader(nir, "tessellation patch writers");
+    return true;
+}
 
 static int compile_native(const uint32_t *words, size_t word_count, const char *entry,
     uint32_t stage, uint32_t flags, bool leaf, const struct pixel_interpolation *pixel_modes,
@@ -413,6 +479,8 @@ static int compile_native(const uint32_t *words, size_t word_count, const char *
     const char **lowering_error, struct osvgpu_spirv_compute *compute)
 {
     const bool geometry = stage == OSVGPU_SHADER_GEOMETRY;
+    const bool hull = stage == OSVGPU_TESS_HULL;
+    const bool domain = stage == OSVGPU_TESS_DOMAIN;
     nir_shader *nir = NULL;
     struct nak_shader_bin *binary = NULL;
     int status;
@@ -430,9 +498,28 @@ static int compile_native(const uint32_t *words, size_t word_count, const char *
     };
     nir = spirv_to_nir(words, word_count, NULL,
         compute ? MESA_SHADER_COMPUTE : geometry ? MESA_SHADER_GEOMETRY :
+        hull ? MESA_SHADER_TESS_CTRL : domain ? MESA_SHADER_TESS_EVAL :
         stage == OSVGPU_SHADER_VERTEX ? MESA_SHADER_VERTEX : MESA_SHADER_FRAGMENT,
         entry, &options, nak_nir_options(nak));
     if (!nir) { status = OSVGPU_COMPILE_FAILED; goto native_done; }
+    if (hull || domain) {
+        if (!tessellation_nir_io(nir, hull) ||
+            nir->info.tess._primitive_mode != TESS_PRIMITIVE_TRIANGLES ||
+            nir->info.tess.point_mode || nir->info.tess.ccw ||
+            (hull && (nir->info.tess.tcs_vertices_out != 3 ||
+                      nir->info.tess.spacing != TESS_SPACING_EQUAL)) ||
+            (domain && nir->info.tess.spacing != TESS_SPACING_EQUAL &&
+                       nir->info.tess.spacing != TESS_SPACING_UNSPECIFIED)) {
+            *lowering_error = "Unexpected NIR tessellation linkage or execution modes";
+            status = OSVGPU_COMPILE_UNSUPPORTED; goto native_done;
+        }
+        /* The validated hull owns the partitioning and output count. This
+         * supplies the linked state that a Vulkan driver normally merges. */
+        if (domain) {
+            nir->info.tess.spacing = TESS_SPACING_EQUAL;
+            nir->info.tess.tcs_vertices_out = 3;
+        }
+    }
     if (pixel_modes && pixel_modes->has_centroid && !restore_pixel_centroid(nir, pixel_modes)) {
         *lowering_error = "Could not map noperspective centroid to a generic pixel input";
         status = OSVGPU_COMPILE_UNSUPPORTED; goto native_done;
@@ -444,6 +531,10 @@ static int compile_native(const uint32_t *words, size_t word_count, const char *
     nir_inline_functions(nir);
     nir_remove_non_cmat_call_entrypoints(nir);
     nir_lower_variable_initializers(nir, ~0);
+    if (hull && !tessellation_guard_patch_stores(nir)) {
+        *lowering_error = "Unexpected hull patch stores";
+        status = OSVGPU_COMPILE_UNSUPPORTED; goto native_done;
+    }
     /* Resource descriptors need real driver lowering, not a zero binding. */
     nir_foreach_variable_with_modes(var, nir,
         nir_var_uniform | nir_var_mem_ubo | nir_var_mem_ssbo | nir_var_image) {
@@ -497,6 +588,19 @@ static int compile_native(const uint32_t *words, size_t word_count, const char *
     if (!binary || !binary->code_size || binary->code_size % 16) {
         status = OSVGPU_COMPILE_FAILED; goto native_done;
     }
+    /* SM89 SPH encodes shader type, patch slot count and hull threads. */
+    if ((hull || domain) &&
+        (binary->info.stage != (hull ? MESA_SHADER_TESS_CTRL : MESA_SHADER_TESS_EVAL) ||
+         binary->info.sm != 89 || binary->info.slm_size || binary->info.crs_size ||
+         binary->info.ts.spacing != NAK_TS_SPACING_INTEGER ||
+         binary->info.ts.point_mode || binary->info.ts.ccw ||
+         (domain && binary->info.ts.domain != NAK_TS_DOMAIN_TRIANGLE) ||
+         ((binary->info.hdr[0] >> 10) & 15) != (hull ? 2 : 3) ||
+         (hull && ((binary->info.hdr[1] >> 24) != 6 ||
+                   (binary->info.hdr[2] >> 24) != 3)))) {
+        *lowering_error = "Unexpected native tessellation metadata";
+        status = OSVGPU_COMPILE_UNSUPPORTED; goto native_done;
+    }
     if (leaf && (cb_mask != 1 || binary->info.slm_size || textures.samplers ||
                  memcmp(textures.resources, (const uint32_t[4]){0}, sizeof(textures.resources)))) {
         *lowering_error = "Leaf geometry shader requires CB0 with no textures or local memory";
@@ -538,6 +642,7 @@ native_done:
     return status;
 }
 
+#include "osvgpu_tessellation.inc"
 #include "osvgpu_spirv.inc"
 #include "osvgpu_spirv_compute.inc"
 
