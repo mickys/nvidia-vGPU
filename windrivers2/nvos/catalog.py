@@ -202,6 +202,9 @@ row[5:]=['Integrated production DDI replay','./evidence.html#accepted-patches']
 checkpoint('Direct3D 9','D3D9 DDI pfnColorFill (full X8R8G8B8 target)','Production DDI full-target fill and clear submission passed under Wine with mocked runtime callbacks; partial rectangles and native pixels remain unverified.','Offline pass')
 row=catalog['Direct3D 9']['rows']['D3D9 DDI pfnColorFill (full X8R8G8B8 target)']
 row[5:]=['Integrated production DLL replay','./evidence.html#accepted-patches']
+checkpoint('Direct3D 10','Typed copy compatibility replay','Published DDI fixture passed 24 typed full and boxed copies and rejected 24 cross-family copies; no new production format admission.','Offline pass')
+row=catalog['Direct3D 10']['rows']['Typed copy compatibility replay']
+row[5:]=['Integrated production UMD fixture','./evidence.html#accepted-patches']
 # WGL window-owned interval state passed a direct ICD replay; timing remains unmeasured.
 for name in ('WGL_EXT_swap_control','wglSwapIntervalEXT','wglGetSwapIntervalEXT'):
     row=catalog['WGL']['rows'][name]
