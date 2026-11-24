@@ -44,20 +44,44 @@ static int fail(char *error, uint32_t bytes, int status, const char *message)
     return status;
 }
 
+static uint32_t sm50_gradient_operand_length(const uint32_t *operand, uint32_t remaining)
+{
+    if (!remaining)
+        return 0;
+    /* FXC encodes float2 constants as four immediate words. Direct r#/v#
+     * sources use a four-component swizzle, of which XY are consumed. */
+    if (operand[0] == 0x00004002u)
+        return remaining >= 5 ? 5 : 0;
+    if ((operand[0] & ~0x00001ff0u) == 0x00100006u)
+        return remaining >= 2 ? 2 : 0;
+    return 0;
+}
+
 /* FXC describes the Texture2D dimension and float4 return type in two
  * extended sample tokens. Only ordinary, directly indexed operands are
  * admitted to the existing pixel texture lowering. */
-static bool sm50_sample_supported(const uint32_t *insn, uint32_t length, bool explicit_lod)
+static bool sm50_sample_supported(const uint32_t *insn, uint32_t length, uint32_t opcode)
 {
-    if (length != (explicit_lod ? 13u : 11u) || insn[1] != 0x800000c2u || insn[2] != 0x00155543u)
+    if (length < 11 || insn[1] != 0x800000c2u || insn[2] != 0x00155543u)
         return false;
 
-    if (explicit_lod) {
+    if (opcode == 0x49) { /* sample_d: two independently encoded operands */
+        const uint32_t ddx = sm50_gradient_operand_length(insn + 11, length - 11);
+        if (!ddx)
+            return false;
+        const uint32_t ddy = sm50_gradient_operand_length(insn + 11 + ddx, length - 11 - ddx);
+        if (!ddy || length != 11 + ddx + ddy)
+            return false;
+    } else if (opcode == 0x48) {
+        if (length != 13)
+            return false;
         const uint32_t lod = insn[11];
         /* Scalar immediate or an unmodified component of a direct r#/v#. */
         if (lod != 0x00004001u &&
             (lod & ~0x00001030u) != 0x0010000au)
             return false;
+    } else if (length != 11) {
+        return false;
     }
 
     const uint32_t dst = insn[3], coord = insn[5], resource = insn[7];
@@ -89,7 +113,7 @@ static bool sm50_supported(const struct osvgpu_compile_request *in)
             allowed_controls = 0x0800u;
         else if (opcode == 0x58) /* dcl_resource dimension */
             allowed_controls = 0xf800u;
-        else if (opcode == 0x45 || opcode == 0x48) /* sample extension chain */
+        else if (opcode == 0x45 || opcode == 0x48 || opcode == 0x49) /* sample extension chain */
             allowed_controls = 0x80000000u;
         if (token & (0x80fff800u & ~allowed_controls))
             return false;
@@ -108,8 +132,9 @@ static bool sm50_supported(const struct osvgpu_compile_request *in)
             break;
         case 0x45: /* sample */
         case 0x48: /* sample_l */
+        case 0x49: /* sample_d */
             if (!bound_pixel_textures || !(token & 0x80000000u) ||
-                !sm50_sample_supported(insn, length, opcode == 0x48))
+                !sm50_sample_supported(insn, length, opcode))
                 return false;
             break;
         case 0x58: /* dcl_resource: Texture2D<float4> */

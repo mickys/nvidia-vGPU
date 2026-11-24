@@ -38,7 +38,7 @@ float4 ps_bias(VertexOutput v) : SV_Target0
 
 float4 ps_grad(VertexOutput v) : SV_Target0
 {
-    return image.SampleGrad(filtering, v.uv, float2(0.25, 0), float2(0, 0.25));
+    return image.SampleGrad(filtering, v.uv, float2(0.125, 0.25), float2(0.5, 0.75));
 }
 
 float4 ps_load(int3 position : TEXCOORD0) : SV_Target0
@@ -63,4 +63,29 @@ float4 ps_cmp(VertexOutput v) : SV_Target0
 float4 ps_lod_zero(VertexOutput v) : SV_Target0
 {
     return image.SampleLevel(filtering, v.uv, 0.0);
+}
+
+float4 ps_grad_input(float2 uv : TEXCOORD0, float4 gradients : TEXCOORD1) : SV_Target0
+{
+    return image.SampleGrad(filtering, uv, gradients.yx, gradients.wz);
+}
+
+float4 ps_grad_mixed(float2 uv : TEXCOORD0, float2 dx : TEXCOORD1) : SV_Target0
+{
+    return image.SampleGrad(filtering, uv, dx * 2.0, float2(0.5, 0.75));
+}
+
+float4 ps_grad_mixed_reverse(float2 uv : TEXCOORD0, float2 dy : TEXCOORD1) : SV_Target0
+{
+    return image.SampleGrad(filtering, uv, float2(0.125, 0.25), dy);
+}
+
+float4 ps_grad_offset(VertexOutput v) : SV_Target0
+{
+    return image.SampleGrad(filtering, v.uv, float2(0.125, 0.25), float2(0.5, 0.75), int2(1, 0));
+}
+
+float4 ps_grad_array(float3 uv_layer : TEXCOORD0) : SV_Target0
+{
+    return array_image.SampleGrad(filtering, uv_layer, float2(0.125, 0.25), float2(0.5, 0.75));
 }
