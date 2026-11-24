@@ -197,11 +197,14 @@ for name in ('glNormal3b','glNormal3bv','glNormal3i','glNormal3iv','glNormal3s',
     row[5:]=['Integrated Wine state replay','./evidence.html#accepted-patches']
 # Full-target DDI replay does not qualify the public ColorFill call or partial rectangles.
 row=catalog['Direct3D 9']['rows']['IDirect3DDevice9::ColorFill']
-row[1]='Full-target X8R8G8B8 pfnColorFill production DDI passed at c460cbe; public API native pixels and partial rectangles remain unverified.'
+row[1]='Partial X8R8G8B8 DDI and KMD rectangle fill passed offline at 343a9cd; public API native pixels remain unverified.'
 row[5:]=['Integrated production DDI replay','./evidence.html#accepted-patches']
 checkpoint('Direct3D 9','D3D9 DDI pfnColorFill (full X8R8G8B8 target)','Production DDI full-target fill and clear submission passed under Wine with mocked runtime callbacks; partial rectangles and native pixels remain unverified.','Offline pass')
 row=catalog['Direct3D 9']['rows']['D3D9 DDI pfnColorFill (full X8R8G8B8 target)']
 row[5:]=['Integrated production DLL replay','./evidence.html#accepted-patches']
+checkpoint('Direct3D 9','D3D9 DDI pfnColorFill (partial X8R8G8B8 rectangle)','Integrated KMD, UMD, C6 callback, packet, and exported D3D9 DDI offline replay passed partial rectangle fill and readback coexistence; native pixels remain unverified.','Offline pass')
+row=catalog['Direct3D 9']['rows']['D3D9 DDI pfnColorFill (partial X8R8G8B8 rectangle)']
+row[5:]=['Integrated offline replay','./evidence.html#accepted-patches']
 checkpoint('Direct3D 10','Typed copy compatibility replay','Published DDI fixture passed 24 typed full and boxed copies and rejected 24 cross-family copies; no new production format admission.','Offline pass')
 row=catalog['Direct3D 10']['rows']['Typed copy compatibility replay']
 row[5:]=['Integrated production UMD fixture','./evidence.html#accepted-patches']
