@@ -1,5 +1,19 @@
 # Changelog
 
+## OpenGL · Current raster color state queries
+
+Commit timestamp: 2026-11-24T19:06:47+02:00 · `625102d`
+
+Direct ICD DrvSetContext replay passed current raster color retrieval through float, double, boolean and normalized integer getters under local-viewer controls. The result is current raster-position state; public WGL routing and native pixels remain unqualified.
+
+Affected catalog rows:
+
+- [OpenGL · GL_CURRENT_RASTER_COLOR direct ICD state query](https://nowlive.ro/nvos/#row=OpenGL/GL_CURRENT_RASTER_COLOR%20direct%20ICD%20state%20query)
+- [OpenGL · glGetFloatv](https://nowlive.ro/nvos/#row=OpenGL/glGetFloatv)
+- [OpenGL · glGetDoublev](https://nowlive.ro/nvos/#row=OpenGL/glGetDoublev)
+- [OpenGL · glGetBooleanv](https://nowlive.ro/nvos/#row=OpenGL/glGetBooleanv)
+- [OpenGL · glGetIntegerv](https://nowlive.ro/nvos/#row=OpenGL/glGetIntegerv)
+
 ## Direct3D 9 · A8 render target fill and readback
 
 Commit timestamp: 2026-11-24T19:01:55+02:00 · `0feda87`

@@ -290,6 +290,14 @@ for name in ('IDirect3DDevice9::Clear','IDirect3DDevice9::ColorFill','IDirect3DD
     row=catalog['Direct3D 9']['rows'][name]
     row[1]='Production DDI fixture passed A8R8G8B8 full clear, partial ColorFill and matched readback with alpha preserved; public method and native GPU pixels remain unverified.'
     row[5:]=['Integrated DDI offline replay','./evidence.html#accepted-patches']
+# Current raster color is read from raster-position state by direct ICD getters.
+checkpoint('OpenGL','GL_CURRENT_RASTER_COLOR direct ICD state query','Direct DrvSetContext ICD replay returned current raster_position.color through float, double, boolean and integer getters for local-viewer state. No public WGL route or native pixels are qualified.','Offline pass')
+row=catalog['OpenGL']['rows']['GL_CURRENT_RASTER_COLOR direct ICD state query']
+row[5:]=['Direct ICD state replay','./evidence.html#accepted-patches']
+for name in ('glGetFloatv','glGetDoublev','glGetBooleanv','glGetIntegerv'):
+    row=catalog['OpenGL']['rows'][name]
+    row[1]='Direct ICD replay returned GL_CURRENT_RASTER_COLOR from stored raster position color in float, double, boolean and normalized integer forms; public WGL routing and native pixels remain unverified.'
+    row[5:]=['Direct ICD state replay','./evidence.html#accepted-patches']
 for data in catalog.values():data['rows']=list(data['rows'].values())
 destination.write_text(json.dumps(dict(sorted(catalog.items())),ensure_ascii=False,separators=(',',':')))
 print({api:len(data['rows']) for api,data in catalog.items()})
