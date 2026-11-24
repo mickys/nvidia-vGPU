@@ -50,6 +50,8 @@ static void destroy_context(const struct contexts *ctx, unsigned index)
 }
 
 GL(error, GLenum, (void), (), GET_ERROR)
+GL(level_i, void, (GLenum t, GLint l, GLenum p, GLint *v), (t,l,p,v), GET_TEX_LEVEL_PARAMETER_IV)
+GL(level_f, void, (GLenum t, GLint l, GLenum p, GLfloat *v), (t,l,p,v), GET_TEX_LEVEL_PARAMETER_FV)
 GL(new_list, void, (GLuint id, GLenum mode), (id,mode), NEW_LIST)
 GL(end_list, void, (void), (), END_LIST)
 GL(push_attrib, void, (GLbitfield bits), (bits), PUSH_ATTRIB)
@@ -91,6 +93,62 @@ GL(rect_fv, void, (const GLfloat *a, const GLfloat *b), (a,b), RECTFV)
 GL(rect_iv, void, (const GLint *a, const GLint *b), (a,b), RECTIV)
 GL(rect_s, void, (GLshort x, GLshort y, GLshort xx, GLshort yy), (x,y,xx,yy), RECTS)
 GL(rect_sv, void, (const GLshort *a, const GLshort *b), (a,b), RECTSV)
+
+static void texture_level_queries(void)
+{
+    const GLenum names[] = {GL_TEXTURE_WIDTH, GL_TEXTURE_HEIGHT, GL_TEXTURE_INTERNAL_FORMAT,
+        GL_TEXTURE_BORDER, GL_TEXTURE_RED_SIZE, GL_TEXTURE_GREEN_SIZE,
+        GL_TEXTURE_BLUE_SIZE, GL_TEXTURE_ALPHA_SIZE, GL_TEXTURE_LUMINANCE_SIZE, GL_TEXTURE_INTENSITY_SIZE};
+    const GLint undefined[] = {0, 0, 1, 0, 0, 0, 0, 0, 0, 0};
+    const GLint rgb8[] = {4, 2, GL_RGB8, 0, 8, 8, 8, 0, 0, 0};
+    const GLint rgba8[] = {2, 4, GL_RGBA8, 0, 8, 8, 8, 8, 0, 0};
+    const GLint rgb[] = {8, 4, GL_RGB, 0, 8, 8, 8, 0, 0, 0};
+    const GLint rgba[] = {4, 8, GL_RGBA, 0, 8, 8, 8, 8, 0, 0};
+    const GLint failed_proxy[sizeof(names)/sizeof(names[0])] = {0};
+    for (unsigned pass = 0; pass < 7; ++pass) {
+        GLenum target = pass >= 3 ? GL_PROXY_TEXTURE_2D : GL_TEXTURE_2D;
+        GLint level = pass == 1 ? 1 : 0;
+        const GLint *expected = pass == 0 ? undefined : pass == 1 ? rgb8 :
+            pass == 2 ? rgba8 : pass == 3 ? rgb : pass == 4 ? rgba :
+            pass == 5 ? rgba8 : failed_proxy;
+        if (pass == 1)
+            image(target, level, GL_RGB8, 4, 2, 0, GL_RGB, GL_UNSIGNED_BYTE, NULL);
+        if (pass == 2)
+            image(target, level, GL_RGBA8, 2, 4, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+        if (pass == 3)
+            image(target, level, GL_RGB, 8, 4, 0, GL_RGB, GL_UNSIGNED_BYTE, NULL);
+        if (pass == 4)
+            image(target, level, GL_RGBA, 4, 8, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+        if (pass == 5)
+            image(target, level, GL_RGBA8, 2, 4, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+        if (pass == 6)
+            image(target, level, GL_RGBA8, 2048, 2048, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+        for (unsigned i = 0; i < sizeof(names)/sizeof(names[0]); ++i) {
+            GLint iv = -77; GLfloat fv = -77;
+            level_i(target, level, names[i], &iv);
+            level_f(target, level, names[i], &fv);
+            if (iv != expected[i] || fv != (GLfloat)expected[i])
+                fprintf(stderr, "pass %u pname 0x%x: %d %g expected %d\n",
+                        pass, names[i], iv, fv, expected[i]);
+            CHECK(iv == expected[i] && fv == (GLfloat)expected[i]);
+            CHECK(error() == GL_NO_ERROR);
+        }
+    }
+    GLint iv = -77; GLfloat fv = -77;
+    level_i(GL_TEXTURE_2D, -1, GL_TEXTURE_WIDTH, &iv);
+    CHECK(error() == GL_INVALID_VALUE && iv == -77);
+    level_f(GL_TEXTURE_2D, 11, GL_TEXTURE_WIDTH, &fv);
+    CHECK(error() == GL_INVALID_VALUE && fv == -77);
+    level_i(GL_TEXTURE_1D, 0, GL_TEXTURE_WIDTH, &iv);
+    CHECK(error() == GL_INVALID_ENUM && iv == -77);
+    level_f(GL_TEXTURE_2D, 0, GL_TEXTURE_MIN_FILTER, &fv);
+    CHECK(error() == GL_INVALID_ENUM && fv == -77);
+    begin(GL_TRIANGLES);
+    level_i(GL_TEXTURE_2D, 0, GL_TEXTURE_WIDTH, &iv);
+    CHECK(error() == GL_INVALID_OPERATION && iv == -77);
+    end();
+    CHECK(error() == GL_NO_ERROR);
+}
 
 static void expect_error(GLenum expected)
 {
@@ -830,11 +888,12 @@ int main(int argc, char **argv)
     const BOOL reference = reference_uploads || (argc == 2 && !strcmp(argv[1], "--wgl-reference"));
     CHECK(reference || argc == 3 || argc == 4);
     const BOOL lighting_test = !reference && argc == 4 && !strcmp(argv[3], "--lighting");
+    const BOOL texture_level_test = !reference && argc == 4 && !strcmp(argv[3], "--texture-level");
     const BOOL rectangle_state_test = !reference && argc == 4 && !strcmp(argv[3], "--rectangle-state");
     const BOOL rectangle_test = !reference && argc == 4 && !strcmp(argv[3], "--rectangles");
     const BOOL lifetime = !reference && argc == 4 && !strcmp(argv[3], "--shared-lifetime");
     const BOOL list_uploads = !reference && argc == 4 && !strcmp(argv[3], "--list-uploads");
-    CHECK(argc != 4 || lifetime || list_uploads || rectangle_test || rectangle_state_test || lighting_test);
+    CHECK(argc != 4 || lifetime || list_uploads || rectangle_test || rectangle_state_test || lighting_test || texture_level_test);
     const BOOL pixels = reference || !strcmp(argv[2], "--pixels");
     CHECK(pixels || !strcmp(argv[2], "--state"));
 
@@ -894,6 +953,20 @@ int main(int argc, char **argv)
         DestroyWindow(window);
         FreeLibrary(dll);
         printf("PASS format=%d %s %s\n", format, argv[2], argv[3]);
+        return 0;
+    }
+
+    if (texture_level_test) {
+        Handle context = DrvCreateContext(dc);
+        CHECK(context);
+        table = DrvSetContext(dc, context, NULL);
+        CHECK(table && table->count == 336);
+        texture_level_queries();
+        CHECK(DrvReleaseContext(context) && DrvDeleteContext(context));
+        ReleaseDC(window, dc);
+        DestroyWindow(window);
+        FreeLibrary(dll);
+        puts("PASS texture level queries");
         return 0;
     }
 

@@ -332,6 +332,7 @@ struct TextureUpload {
     GLint level, x, y;
     GLsizei width, height;
     GLenum internal_format; // GL_NONE denotes a subimage update.
+    GLenum requested_format;
     std::unique_ptr<GLubyte[]> pixels;
 };
 enum ArrayAttribute : unsigned { array_vertex = 1, array_color = 2, array_texcoord = 4, array_fog = 8,
@@ -591,11 +592,13 @@ struct DisplayList {
 
 struct TextureExtent {
     GLsizei width = 0, height = 0;
+    GLenum format = 1;
 };
 
 struct TextureLevel {
     UINT width = 0, height = 0;
-    GLenum format = GL_RGBA;
+    GLenum format = 1; // Storage layout used by uploads and sampling.
+    GLenum requested_format = 1; // Original TexImage2D internal format.
     GLubyte *rgba = nullptr;
 
     ~TextureLevel() { delete[] rgba; }
@@ -3577,6 +3580,7 @@ void apply_texture_upload(const TextureUpload &upload, GLenum format, const GLvo
         destination.width = width;
         destination.height = height;
         destination.format = internal_format;
+        destination.requested_format = upload.requested_format;
         image.revision = InterlockedIncrement64(&image_revision);
         return;
     }
@@ -3672,38 +3676,66 @@ void APIENTRY tex_image2d(GLenum target, GLint level, GLint internal_format,
     const bool fits = width > 0 && height > 0 && width <= limit && height <= limit;
     // A proxy probe is immediate and only updates per-context metadata.
     if (target == GL_PROXY_TEXTURE_2D) {
-        current->proxy_texture[level] = fits ? TextureExtent{width, height} : TextureExtent{};
+        current->proxy_texture[level] = fits ? TextureExtent{width, height, GLenum(internal_format)} : TextureExtent{0, 0, 0};
         return;
     }
     if (!fits) {
         set_error(GL_INVALID_VALUE);
         return;
     }
-    submit_texture_upload({level, 0, 0, width, height, GLenum(rgb ? GL_RGB : GL_RGBA), {}},
+    submit_texture_upload({level, 0, 0, width, height, GLenum(rgb ? GL_RGB : GL_RGBA),
+                           GLenum(internal_format), {}},
                           format, pixels);
 }
 
-void APIENTRY get_tex_level_parameter_iv(GLenum target, GLint level, GLenum name, GLint *value)
+bool tex_level_parameter(GLenum target, GLint level, GLenum name, GLint &result)
 {
     if (!outside_primitive())
-        return;
-    if ((target != GL_TEXTURE_2D && target != GL_PROXY_TEXTURE_2D) ||
-        (name != GL_TEXTURE_WIDTH && name != GL_TEXTURE_HEIGHT)) {
+        return false;
+    if (target != GL_TEXTURE_2D && target != GL_PROXY_TEXTURE_2D) {
         set_error(GL_INVALID_ENUM);
-        return;
+        return false;
     }
     if (level < 0 || level >= static_cast<GLint>(max_texture_levels)) {
         set_error(GL_INVALID_VALUE);
-        return;
+        return false;
     }
+    switch (name) {
+    case GL_TEXTURE_WIDTH: case GL_TEXTURE_HEIGHT: case GL_TEXTURE_INTERNAL_FORMAT:
+    case GL_TEXTURE_BORDER: case GL_TEXTURE_RED_SIZE: case GL_TEXTURE_GREEN_SIZE:
+    case GL_TEXTURE_LUMINANCE_SIZE: case GL_TEXTURE_INTENSITY_SIZE:
+    case GL_TEXTURE_BLUE_SIZE: case GL_TEXTURE_ALPHA_SIZE:
+        break;
+    default:
+        set_error(GL_INVALID_ENUM);
+        return false;
+    }
+    TextureExtent extent;
     if (target == GL_PROXY_TEXTURE_2D) {
-        const auto &extent = current->proxy_texture[level];
-        *value = name == GL_TEXTURE_WIDTH ? extent.width : extent.height;
-        return;
+        extent = current->proxy_texture[level];
+    } else {
+        ListLock<false> lock(current->list_space->texture_lock);
+        const auto &image = current->texture().levels[level];
+        extent = {static_cast<GLsizei>(image.width), static_cast<GLsizei>(image.height), image.requested_format};
     }
-    ListLock<false> lock(current->list_space->texture_lock);
-    const auto &image = current->texture().levels[level];
-    *value = name == GL_TEXTURE_WIDTH ? image.width : image.height;
+    switch (name) {
+    case GL_TEXTURE_WIDTH: result = extent.width; break;
+    case GL_TEXTURE_HEIGHT: result = extent.height; break;
+    case GL_TEXTURE_INTERNAL_FORMAT: result = extent.format; break;
+    case GL_TEXTURE_BORDER: case GL_TEXTURE_LUMINANCE_SIZE: case GL_TEXTURE_INTENSITY_SIZE:
+        result = 0; break;
+    case GL_TEXTURE_ALPHA_SIZE: result = extent.width && (extent.format == GL_RGBA || extent.format == GL_RGBA8 || extent.format == 4) ? 8 : 0; break;
+    default: result = extent.width ? 8 : 0; break;
+    }
+    return true;
+}
+
+template<typename T>
+void APIENTRY get_tex_level_parameter(GLenum target, GLint level, GLenum name, T *value)
+{
+    GLint result;
+    if (tex_level_parameter(target, level, name, result))
+        *value = static_cast<T>(result);
 }
 
 void APIENTRY tex_sub_image2d(GLenum target, GLint level, GLint x, GLint y,
@@ -3731,7 +3763,7 @@ void APIENTRY tex_sub_image2d(GLenum target, GLint level, GLint x, GLint y,
             return;
         }
     }
-    submit_texture_upload({level, x, y, width, height, GL_NONE, {}}, format, pixels);
+    submit_texture_upload({level, x, y, width, height, GL_NONE, GL_NONE, {}}, format, pixels);
 }
 
 constexpr UINT polygon_clip_planes = 7;
@@ -6474,7 +6506,8 @@ const osvgpu_gl_dispatch &dispatch()
         entries.slots[OSVGPU_GL_GET_BOOLEANV] = surface_guarded_proc<get_state<GLboolean>>();
         entries.slots[OSVGPU_GL_GET_DOUBLEV] = surface_guarded_proc<get_state<GLdouble>>();
         entries.slots[OSVGPU_GL_GET_FLOATV] = surface_guarded_proc<get_state<GLfloat>>();
-        entries.slots[OSVGPU_GL_GET_TEX_LEVEL_PARAMETER_IV] = surface_guarded_proc<get_tex_level_parameter_iv>();
+        entries.slots[OSVGPU_GL_GET_TEX_LEVEL_PARAMETER_FV] = surface_guarded_proc<get_tex_level_parameter<GLfloat>>();
+        entries.slots[OSVGPU_GL_GET_TEX_LEVEL_PARAMETER_IV] = surface_guarded_proc<get_tex_level_parameter<GLint>>();
         entries.slots[OSVGPU_GL_GET_INTEGERV] = surface_guarded_proc<get_state<GLint>>();
         entries.slots[OSVGPU_GL_GET_LIGHTFV] = surface_guarded_proc<get_lightfv>();
         entries.slots[OSVGPU_GL_GET_MATERIALFV] = surface_guarded_proc<get_materialfv>();
