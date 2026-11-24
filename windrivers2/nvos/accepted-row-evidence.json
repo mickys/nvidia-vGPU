@@ -139,7 +139,7 @@
     {
       "api": "Direct3D 11",
       "name": "ID3D11Device::CreateUnorderedAccessView",
-      "description": "Create Unordered Access View on ID3D11Device. Project evidence: Private WDK-typed DDI replay validated bounded buffer UAV view ownership, ranges, device ownership, invalidation and destruction. Public COM CreateUnorderedAccessView remains unassessed."
+      "description": "Create Unordered Access View on ID3D11Device. Project evidence: Private WDK-typed DDI replay validated bounded buffer UAV view ownership, ranges, device ownership, invalidation and destruction. Public COM CreateUnorderedAccessView remains unassessed. Project evidence: Offline compute mapping fixture checked a bounded typed UAV view base and range; this does not qualify public COM view creation or a GPU write."
     },
     {
       "api": "Direct3D 11",
@@ -150,6 +150,16 @@
       "api": "Direct3D 11",
       "name": "ID3D11DeviceContext::Dispatch",
       "description": "Dispatch on ID3D11DeviceContext. Project evidence: Private UAV resource/view creation does not implement or qualify Dispatch; compute execution remains unassessed."
+    },
+    {
+      "api": "DirectCompute",
+      "name": "Typed UAV",
+      "description": "Typed UAV capability on the selected Windows adapter. Native compute dispatch is pending. Project evidence: Offline CB0 mapping fixture checked zero original VA, full original allocation extent below 40-bit limit, 64-bit width arithmetic, nonzero view offset, short view rejection, high address word and unchanged output on failure. No GPU write."
+    },
+    {
+      "api": "DirectCompute",
+      "name": "Native dispatch",
+      "description": "Host compute-object allocation and binding remain unqualified. Project evidence: UAV CB0 mapping passed offline validation only; native compute dispatch and GPU writes remain blocked."
     }
   ]
 }

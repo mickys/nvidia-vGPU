@@ -1,5 +1,17 @@
 # Changelog
 
+## DirectCompute · Bounded UAV CB0 mapping
+
+Commit timestamp: 2026-11-24T23:24:53+02:00 · `3cf8d7c`
+
+Offline fixture passed typed UAV view base, original allocation extent, 40-bit address, 64-bit width, offset, short-view, mapped-byte and unchanged-output guards. Private UMD replays passed. This prepares compute mapping only; public D3D11 UAV creation and native Dispatch/GPU writes remain unqualified.
+
+Affected catalog rows:
+
+- [DirectCompute · Typed UAV](https://nowlive.ro/nvos/#row=DirectCompute/Typed%20UAV)
+- [DirectCompute · Native dispatch](https://nowlive.ro/nvos/#row=DirectCompute/Native%20dispatch)
+- [Direct3D 11 · ID3D11Device::CreateUnorderedAccessView](https://nowlive.ro/nvos/#row=Direct3D%2011/ID3D11Device%3A%3ACreateUnorderedAccessView)
+
 ## Direct3D 11 · Bounded private UAV resource and view creation
 
 Commit timestamp: 2026-11-24T23:22:04+02:00 · `10b1a2b`
