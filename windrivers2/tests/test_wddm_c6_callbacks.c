@@ -408,6 +408,134 @@ static void ordinary(void)
         OSVGPU_EXPERIMENTAL_CLEAR_REFERENCE, OSVGPU_EXPERIMENTAL_CLEAR_REFERENCE);
 }
 
+/* Exercise the same Render entry assigned to DxgkDdiRender by DriverEntry. */
+static void check_render_failure(DXGKARG_RENDER *args, NTSTATUS expected)
+{
+    const DXGKARG_RENDER before = *args;
+    struct test_submission *p = &packets[1];
+    memset(p->dma, 0xa5, sizeof(p->dma));
+    memset(&p->private, 0x5a, sizeof(p->private));
+    memset(sites, 0x3c, sizeof(sites));
+    memcpy(sentinel, sites, sizeof(sites));
+    CHECK(osvgpu_wddm_render_clear(&context, args) == expected);
+    CHECK(args->pCommand == before.pCommand && args->CommandLength == before.CommandLength &&
+        args->pDmaBuffer == before.pDmaBuffer && args->DmaSize == before.DmaSize &&
+        args->pDmaBufferPrivateData == before.pDmaBufferPrivateData &&
+        args->DmaBufferPrivateDataSize == before.DmaBufferPrivateDataSize &&
+        args->MultipassOffset == before.MultipassOffset &&
+        args->pPatchLocationListOut == before.pPatchLocationListOut &&
+        args->PatchLocationListOutSize == before.PatchLocationListOutSize);
+    for (size_t i = 0; i < RTL_NUMBER_OF(p->dma); ++i)
+        CHECK(p->dma[i] == 0xa5a5a5a5);
+    for (size_t i = 0; i < sizeof(p->private); ++i)
+        CHECK(((const UCHAR *)&p->private)[i] == 0x5a);
+    CHECK(!memcmp(sites, sentinel, sizeof(sites)));
+}
+
+static void geometry_draw(void)
+{
+    struct osvgpu_wddm_geometry_draw packet = {
+        .draw = {
+            .magic = OSVGPU_WDDM_COMMAND_MAGIC, .version = OSVGPU_WDDM_COMMAND_VERSION,
+            .size = sizeof(packet), .operation = OSVGPU_WDDM_COMMAND_GEOMETRY_DRAW,
+            .width = 32, .height = 16, .pitch = 128, .format = 28,
+            .vs = 1, .ps = 2, .vs_bytes = 80, .ps_bytes = 112, .vs_gprs = 8, .ps_gprs = 8,
+            .topology = 4, .count = 3, .instances = 1, .blend = {.write_mask = 15},
+            .viewport_scale = {0x41800000, 0xc1000000, 0x3f800000},
+            .viewport_offset = {0x41800000, 0x41000000}, .depth_max = 0x3f800000,
+            .buffer_count = 1, .attribute_count = 1,
+            .buffers = {{3, 0, 16, 0}}, .attributes = {{0, 0, 0, 2, 0, 0}},
+        },
+        .gs = 4, .gs_bytes = 304, .gs_gprs = 8,
+    };
+    for (UINT i = 0; i < 5; ++i) {
+        backing[i].magic = OSVGPU_WDDM_ALLOCATION_MAGIC;
+        backing[i].backing_mdl = &mdls[i];
+        backing[i].gpu_virtual_address = 0x130010000ULL + i * 4096;
+        backing[i].desc.allocation_bytes = mdls[i].ByteCount = 4096;
+        backing[i].desc.flags = i ? OSVGPU_UMD_RESOURCE_BUFFER : 0;
+        backing[i].desc.width = i ? 128 + (i == 4 ? packet.gs_bytes : 256) : 32;
+        backing[i].desc.height = i ? 1 : 16;
+        backing[i].desc.pitch = i ? backing[i].desc.width : 128;
+        backing[i].desc.format = i ? 0 : 28;
+        refs[i].hDeviceSpecificAllocation = &backing[i];
+        refs[i].WriteOperation = i == 0;
+        views[i] = (struct osvgpu_draw_allocation){
+            backing[i].gpu_virtual_address, backing[i].desc.allocation_bytes,
+            backing[i].desc.flags, backing[i].desc.width, backing[i].desc.height,
+            backing[i].desc.pitch, backing[i].desc.format,
+        };
+    }
+    struct test_submission *p = &packets[1];
+    DXGKARG_RENDER args = {
+        .pCommand = &packet, .CommandLength = sizeof(packet),
+        .pDmaBuffer = p->dma, .DmaSize = sizeof(p->dma),
+        .pDmaBufferPrivateData = &p->private, .DmaBufferPrivateDataSize = sizeof(p->private),
+        .pAllocationList = refs, .AllocationListSize = 5,
+        .pPatchLocationListOut = sites, .PatchLocationListOutSize = RTL_NUMBER_OF(sites),
+    };
+    struct osvgpu_wddm_draw plain = packet.draw;
+    plain.operation = OSVGPU_WDDM_COMMAND_DRAW;
+    plain.size = sizeof(plain);
+    size_t plain_words;
+    CHECK(!osvgpu_encode_c997_draw(&plain, views, 4, p->expected,
+        RTL_NUMBER_OF(p->expected), &plain_words));
+    args.pCommand = &plain;
+    args.CommandLength = sizeof(plain);
+    args.AllocationListSize = 4;
+    CHECK(osvgpu_wddm_render_clear(&context, &args) == STATUS_SUCCESS);
+    CHECK(p->private.dma_bytes == plain_words * 4 && !memcmp(p->dma, p->expected, plain_words * 4));
+    printf("ordinary draw: %zu DMA bytes matched\n", plain_words * 4);
+    args.pCommand = &packet;
+    args.CommandLength = sizeof(packet);
+    args.AllocationListSize = 5;
+    args.pDmaBuffer = p->dma;
+#if OSVGPU_INTERNAL_GEOMETRY_DRAW
+    size_t words;
+    CHECK(!osvgpu_encode_c997_geometry_draw(&packet, sizeof(packet), views, 5, 1,
+        p->expected, RTL_NUMBER_OF(p->expected), &words));
+    CHECK(words > plain_words);
+    args.CommandLength--;
+    check_render_failure(&args, STATUS_INVALID_PARAMETER);
+    args.CommandLength++;
+    packet.draw.size--;
+    check_render_failure(&args, STATUS_INVALID_PARAMETER);
+    packet.draw.size++;
+    args.AllocationListSize--;
+    check_render_failure(&args, STATUS_INVALID_PARAMETER);
+    args.AllocationListSize++;
+    packet.gs = 5;
+    check_render_failure(&args, STATUS_INVALID_PARAMETER);
+    packet.gs = 4;
+    backing[4].desc.width -= 16;
+    check_render_failure(&args, STATUS_INVALID_PARAMETER);
+    backing[4].desc.width += 16;
+    refs[4].WriteOperation = 1;
+    check_render_failure(&args, STATUS_INVALID_PARAMETER);
+    refs[4].WriteOperation = 0;
+    backing[4].gpu_virtual_address = backing[1].gpu_virtual_address;
+    check_render_failure(&args, STATUS_INVALID_PARAMETER);
+    backing[4].gpu_virtual_address = views[4].gpu_va;
+    args.DmaSize = words * 4 - 1;
+    check_render_failure(&args, STATUS_GRAPHICS_INSUFFICIENT_DMA_BUFFER);
+    args.DmaSize++;
+    CHECK(osvgpu_wddm_render_clear(&context, &args) == STATUS_SUCCESS);
+    CHECK(p->private.magic == OSVGPU_WDDM_DMA_PRIVATE_MAGIC &&
+        p->private.size == sizeof(p->private) && p->private.dma_buffer == p->dma &&
+        p->private.dma_bytes == words * 4 && !p->private.has_textures && !p->private.reserved);
+    CHECK(!memcmp(p->dma, p->expected, words * 4) && p->dma[words] == 0xa5a5a5a5);
+    CHECK(args.pDmaBuffer == p->dma + words && args.pCommand == &packet &&
+        !args.MultipassOffset && args.pDmaBufferPrivateData == &p->private &&
+        args.pPatchLocationListOut == sites && !memcmp(sites, sentinel, sizeof(sites)));
+    printf("geometry draw: %zu DMA bytes matched; packet length, reference count, GS index, "
+        "shader span, write role, alias and DMA capacity rejections preserved cursors\n", words * 4);
+#else
+    check_render_failure(&args, STATUS_INVALID_PARAMETER);
+    printf("geometry draw: default gate rejected packet and preserved cursors\n");
+#endif
+    CHECK(allocations == frees);
+}
+
 void mainCRTStartup(void)
 {
     adapter.dxgk.DxgkCbSynchronizeExecution=synchronize;
@@ -424,5 +552,6 @@ void mainCRTStartup(void)
     adapter.bar0=(void *)1;
     InitializeListHead(&adapter.clear_reference_allocations);
     ordinary();
+    geometry_draw();
     ExitProcess(0);
 }
