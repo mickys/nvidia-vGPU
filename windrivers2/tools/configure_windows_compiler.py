@@ -17,11 +17,20 @@ parser.add_argument('--rustc', type=Path, default=Path.home() /
 parser.add_argument('--standalone', type=Path, nargs=4,
                     metavar=('BUILD_ROOT', 'MESA_REPO', 'VKD3D_REPO', 'VKD3D_DLL'),
                     help='configure NAK and the project bridge without the Vulkan driver')
+parser.add_argument('--arch', choices=('amd64', 'x86'), default='amd64',
+                    help='target architecture for the standalone compiler')
 args = parser.parse_args()
+if args.arch == 'x86' and not args.standalone:
+    parser.error('--arch x86 requires --standalone')
+mingw, rust_target, cpu, pe_format = (
+    ('i686-w64-mingw32', 'i686-pc-windows-gnu', 'x86', 'pei-i386')
+    if args.arch == 'x86' else
+    ('x86_64-w64-mingw32', 'x86_64-pc-windows-gnu', 'x86_64', 'pei-x86-64')
+)
 rustc = args.rustc.resolve()
 if not rustc.is_file():
-    raise SystemExit('Provide a Rust compiler with x86_64-pc-windows-gnu installed')
-for tool in ['x86_64-w64-mingw32-gcc-posix', 'x86_64-w64-mingw32-g++-posix']:
+    raise SystemExit(f'Provide a Rust compiler with {rust_target} installed')
+for tool in (f'{mingw}-gcc-posix', f'{mingw}-g++-posix'):
     if not shutil.which(tool):
         raise SystemExit('Missing cross compiler: ' + tool)
 build_root = args.standalone[0].resolve() if args.standalone else root / 'build'
@@ -39,19 +48,19 @@ def quote(value):
 def configure_standalone(mesa, vkd3d, dll):
     frontend = build_root / 'frontend'
     frontend.mkdir(exist_ok=True)
-    exports = subprocess.check_output(['x86_64-w64-mingw32-objdump', '-p', dll],
+    exports = subprocess.check_output([f'{mingw}-objdump', '-p', dll],
                                       text=True)
     names = sorted(set(re.findall(r'^[ \t]*\[[^\n]*[ \t](vkd3d_shader_\w+)[ \t]*$',
                                   exports, re.MULTILINE)))
     required = {'vkd3d_shader_compile', 'vkd3d_shader_serialize_dxbc',
                 'vkd3d_shader_free_messages', 'vkd3d_shader_free_shader_code'}
-    if 'file format pei-x86-64' not in exports or not required.issubset(names):
-        raise SystemExit('The vkd3d frontend lacks the required amd64 exports')
+    if f'file format {pe_format}' not in exports or not required.issubset(names):
+        raise SystemExit(f'The vkd3d frontend lacks the required {args.arch} exports')
     definition = frontend / 'vkd3d-shader.def'
     definition.write_text('LIBRARY libvkd3d-shader-1.dll\nEXPORTS\n' +
                           '\n'.join(names) + '\n')
     # dlltool derives archive member and internal symbol names from -l.
-    subprocess.run(['x86_64-w64-mingw32-dlltool', '--deterministic-libraries',
+    subprocess.run([f'{mingw}-dlltool', '--deterministic-libraries',
                     '-t', 'vkd3d', '-d', definition.name, '-l', 'libvkd3d-shader.dll.a'],
                    cwd=frontend, check=True)
 
@@ -110,18 +119,18 @@ def machine_list(values):
 
 
 cross = config / 'windows.ini'
-cross.write_text("""[binaries]
-c = 'x86_64-w64-mingw32-gcc-posix'
-cpp = 'x86_64-w64-mingw32-g++-posix'
-ar = 'x86_64-w64-mingw32-ar'
-strip = 'x86_64-w64-mingw32-strip'
-windres = 'x86_64-w64-mingw32-windres'
+cross.write_text(f"""[binaries]
+c = '{mingw}-gcc-posix'
+cpp = '{mingw}-g++-posix'
+ar = '{mingw}-ar'
+strip = '{mingw}-strip'
+windres = '{mingw}-windres'
 pkg-config = 'pkg-config'
-""" + 'rust = [' + quote(rustc) + ", '--target=x86_64-pc-windows-gnu']\n" + """
+""" + 'rust = [' + quote(rustc) + f", '--target={rust_target}']\n" + f"""
 [host_machine]
 system = 'windows'
-cpu_family = 'x86_64'
-cpu = 'x86_64'
+cpu_family = '{cpu}'
+cpu = '{cpu}'
 endian = 'little'
 
 [properties]
