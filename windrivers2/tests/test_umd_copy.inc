@@ -39,6 +39,22 @@ static void copy_reset(void)
     for(unsigned i=0;i<sizeof(copy_src);i++)copy_src[i]=(BYTE)i;
     memset(copy_dst,0xa5,sizeof(copy_dst));
 }
+static BYTE copy_command[4096];
+static D3DDDI_ALLOCATIONLIST copy_allocations[8];
+static D3DDDI_PATCHLOCATIONLIST copy_patches[8];
+static UINT64 copy_fence;
+static HRESULT APIENTRY copy_create_context(HANDLE h,D3DDDICB_CREATECONTEXT *a)
+{ (void)h; a->hContext=(HANDLE)1; a->pCommandBuffer=copy_command; a->CommandBufferSize=sizeof(copy_command); a->pAllocationList=copy_allocations; a->AllocationListSize=ARRAYSIZE(copy_allocations); a->pPatchLocationList=copy_patches; a->PatchLocationListSize=ARRAYSIZE(copy_patches); return S_OK; }
+static HRESULT APIENTRY copy_destroy_context(HANDLE h,const D3DDDICB_DESTROYCONTEXT *a)
+{ (void)h; (void)a; return S_OK; }
+static HRESULT APIENTRY copy_create_queue(HANDLE h,D3DDDICB_CREATEPAGINGQUEUE *a)
+{ (void)h; a->hPagingQueue=1; a->hSyncObject=2; a->FenceValueCPUVirtualAddress=&copy_fence; return S_OK; }
+static HRESULT APIENTRY copy_destroy_queue(HANDLE h,const D3DDDI_DESTROYPAGINGQUEUE *a)
+{ (void)h; (void)a; return S_OK; }
+static HRESULT APIENTRY copy_unused_callback(HANDLE h,void *a)
+{ (void)h; (void)a; assert(!"unexpected callback"); return E_FAIL; }
+static void APIENTRY copy_set_error(D3D10DDI_HRTCORELAYER h,HRESULT error)
+{ (void)h; (void)error; }
 static void test_resource_copies(void)
 {
     osvgpu_umd_device d={0};D3D10DDI_HDEVICE h={&d};
@@ -84,6 +100,77 @@ static void test_resource_copies(void)
     assert(d.last_error==S_OK && copy_locks==2 && copy_unlocks==1);
     assert(!memcmp(copy_dst+8,&packed,sizeof(packed)));
     assert(copy_dst[7]==0xa5 && copy_dst[16]==0xa5);
+    osvgpu_umd_adapter adapter={0};
+    osvgpu_umd_device published_device;
+    D3D10DDI_DEVICEFUNCS published_table={0};
+    D3D10DDI_CORELAYER_DEVICECALLBACKS published_core={0};
+    D3DDDI_DEVICECALLBACKS callbacks={0};
+    published_core.pfnSetErrorCb=copy_set_error;
+    callbacks.pfnAllocateCb=(void *)copy_unused_callback;
+    callbacks.pfnDeallocateCb=(void *)copy_unused_callback;
+    callbacks.pfnEscapeCb=(void *)copy_unused_callback;
+    callbacks.pfnRenderCb=copy_test_render;
+    callbacks.pfnLockCb=copy_test_lock;
+    callbacks.pfnUnlockCb=copy_test_unlock;
+    callbacks.pfnCreateContextCb=copy_create_context;
+    callbacks.pfnDestroyContextCb=copy_destroy_context;
+    callbacks.pfnCreatePagingQueueCb=copy_create_queue;
+    callbacks.pfnDestroyPagingQueueCb=copy_destroy_queue;
+    callbacks.pfnMakeResidentCb=(void *)copy_unused_callback;
+    callbacks.pfnEvictCb=(void *)copy_unused_callback;
+    callbacks.pfnWaitForSynchronizationObjectFromCpuCb=(void *)copy_unused_callback;
+    D3D10DDIARG_CREATEDEVICE create={0};
+    create.hDrvDevice.pDrvPrivate=&published_device;
+    create.hRTDevice.handle=(HANDLE)1;
+    create.Interface=D3D10_0_7_DDI_INTERFACE_VERSION;
+    create.pKTCallbacks=&callbacks;
+    create.pUMCallbacks=&published_core;
+    create.pDeviceFuncs=&published_table;
+    D3D10DDI_HADAPTER ah={&adapter};
+    assert(osvgpu_create_device(ah,&create)==S_OK);
+    const D3D10DDI_DEVICEFUNCS *published=&published_table;
+    D3D10DDI_HDEVICE published_handle={&published_device};
+    src.device=dst.device=&published_device;
+    assert(published->pfnResourceCopy && published->pfnResourceCopyRegion);
+    const DXGI_FORMAT rgba[]={DXGI_FORMAT_R8G8B8A8_UNORM,DXGI_FORMAT_R8G8B8A8_UNORM_SRGB};
+    const DXGI_FORMAT bgra[]={DXGI_FORMAT_B8G8R8A8_UNORM,DXGI_FORMAT_B8G8R8A8_UNORM_SRGB};
+    const DXGI_FORMAT *families[]={rgba,bgra};
+    const D3D10_DDI_BOX color_box={1,1,0,3,3,1};
+    for(unsigned family=0;family<2;family++)for(unsigned direction=0;direction<2;direction++)
+    for(unsigned usage=0;usage<3;usage++)for(unsigned boxed=0;boxed<2;boxed++){
+        src.format=families[family][direction];
+        dst.format=families[family][1-direction];
+        src.desc.format=osvgpu_rgba8_storage_format(src.format);
+        dst.desc.format=osvgpu_rgba8_storage_format(dst.format);
+        assert(src.desc.format==dst.desc.format);
+        src.usage=usage==1?D3D10_DDI_USAGE_STAGING:D3D10_DDI_USAGE_DEFAULT;
+        dst.usage=usage==0?D3D10_DDI_USAGE_STAGING:D3D10_DDI_USAGE_DEFAULT;
+        copy_reset();
+        if(boxed)published->pfnResourceCopyRegion(published_handle,dh,0,2,0,0,sh,0,&color_box);
+        else published->pfnResourceCopy(published_handle,dh,sh);
+        if(published_device.last_error!=S_OK || copy_locks!=2 || copy_unlocks!=1 || copy_outstanding)
+            fprintf(stderr,"copy family=%u direction=%u usage=%u boxed=%u hr=%lx locks=%u unlocks=%u outstanding=%u\n",family,direction,usage,boxed,(unsigned long)published_device.last_error,copy_locks,copy_unlocks,copy_outstanding);
+        assert(published_device.last_error==S_OK && copy_locks==2 && copy_unlocks==1 && !copy_outstanding);
+        for(unsigned i=0;i<sizeof(copy_dst);i++){
+            unsigned row=i/40,col=i%40;
+            BYTE expected=0xa5;
+            if(boxed && row<2 && col>=8 && col<16)
+                expected=copy_src[(row+1)*32+col-4];
+            if(!boxed && row<3 && col<16)
+                expected=copy_src[row*32+col];
+            assert(copy_dst[i]==expected);
+        }
+        dst.format=families[1-family][1-direction];
+        dst.desc.format=osvgpu_rgba8_storage_format(dst.format);
+        assert(src.desc.format!=dst.desc.format);
+        copy_reset();
+        if(boxed)published->pfnResourceCopyRegion(published_handle,dh,0,2,0,0,sh,0,&color_box);
+        else published->pfnResourceCopy(published_handle,dh,sh);
+        assert(published_device.last_error==E_INVALIDARG && !copy_locks && !copy_unlocks);
+    }
+    src.device=dst.device=&d;
+    src.usage=D3D10_DDI_USAGE_STAGING;
+    dst.usage=D3D10_DDI_USAGE_DEFAULT;
     src.desc.format=dst.desc.format=DXGI_FORMAT_B8G8R8A8_UNORM;
     BYTE command[4];D3DDDI_ALLOCATIONLIST refs[1];
     d.context_created=TRUE;d.context=(HANDLE)1;d.command_buffer=command;d.command_buffer_size=4;
@@ -417,6 +504,9 @@ static void test_copy_only_textures(void)
         osvgpu_create_resource(h, &desc, staging, (D3D10DDI_HRTRESOURCE){(HANDLE)3});
         assert(runtime.allocations == 3 && resources[0].format == formats[f] &&
                resources[1].format == formats[f] && !resources[1].bind_flags);
+        for (UINT i = 0; i < 3; ++i)
+            assert(resources[i].format == formats[f] &&
+                   resources[i].desc.format == osvgpu_rgba8_storage_format(formats[f]));
         const DXGI_FORMAT view_format = f == 2 || f == 5 ?
             osvgpu_rgba8_storage_format(formats[f]) : formats[f];
         const D3D10DDIARG_CREATERENDERTARGETVIEW ra = {
