@@ -134,7 +134,7 @@
     {
       "api": "Direct3D 11",
       "name": "ID3D11Device::CreateBuffer",
-      "description": "Create Buffer on ID3D11Device. Project evidence: Private WDK-typed DDI replay admitted legal D3D11 UAV-bound buffers and ordinary constant buffers; rejected D3D10 UAV-only and D3D11 CONSTANT_BUFFER|UNORDERED_ACCESS. Public COM device creation remains unassessed."
+      "description": "Private WDK-typed DDI replay admitted legal D3D11 UAV-bound and ordinary constant buffers. Loaded WDK 11.0 UMD fixture admitted VB|SO binding and rejected SO-only, index and UAV combinations with output guards. Public COM device creation, stream capture and GPU writes remain unqualified."
     },
     {
       "api": "Direct3D 11",
@@ -195,6 +195,16 @@
       "api": "OpenGL",
       "name": "glGetLightiv",
       "description": "Get Lightiv · GL_VERSION_1_0 (light, pname, params) Project evidence: Private Wine replay passed transformed spotlight direction and signed getter controls; public native pixels remain unqualified."
+    },
+    {
+      "api": "OpenCL",
+      "name": "clUnloadPlatformCompiler",
+      "description": "Direct vendor Linux and Windows fixtures called clUnloadPlatformCompiler twice on a valid platform, rejected null and forged platforms, and preserved the no-device context result. The real Linux loader dispatched valid unload. This covers no-device unload only; device/compiler resources and GPU execution remain unqualified."
+    },
+    {
+      "api": "Direct3D 10",
+      "name": "Stream output binding",
+      "description": "Loaded WDK 11.0 UMD fixture admitted VB|SO buffer binding and rejected SO-only, index and UAV combinations, invalid offsets and unsupported UAV descriptors while preserving output and bindings. Four SO admission markers were observed. Active stream capture and GPU writes remain unqualified."
     }
   ]
 }

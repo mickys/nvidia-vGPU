@@ -1,5 +1,19 @@
 # Changelog
 
+## OpenCL · No-device compiler unload and Direct3D 11 · Stream-output admission
+
+Commit timestamp: 2026-11-25T00:59:10+02:00 · `349a19d`; 2026-11-25T01:01:13+02:00 · `a7c36c5`
+
+Reviewed OpenCL patch `38f11d497d74880e5a34391728e367c3985750f687390c1f64f433159064dbe1` passed current-head Werror Linux and MinGW builds, direct and real Linux loader unload, discovery controls, and a private Wine Windows fixture that printed the repeated valid unload, invalid-platform and no-device context result. Device/compiler resources and GPU execution remain unqualified.
+
+Reviewed SO01 patch `5bd4aa847857dd021f70f8c22ea8bf3c2c1468e9e0086d0b90a31fd77e7a073c` passed a current-head Werror MinGW build and loaded WDK 11.0 UMD fixture. The fixture printed resource and UAV rejection guards and emitted four VB|SO admission markers. This covers binding admission only; active stream capture, GPU writes and public COM behavior remain unqualified.
+
+Affected catalog rows:
+
+- [OpenCL · clUnloadPlatformCompiler](https://nowlive.ro/nvos/#row=OpenCL/clUnloadPlatformCompiler)
+- [Direct3D 10 · Stream output binding](https://nowlive.ro/nvos/#row=Direct3D%2010/Stream%20output%20binding)
+- [Direct3D 11 · ID3D11Device::CreateBuffer](https://nowlive.ro/nvos/#row=Direct3D%2011/ID3D11Device%3A%3ACreateBuffer)
+
 ## OpenGL · Directional spotlight cone correction
 
 Commit timestamp: 2026-11-24T23:49:08+02:00 · `3631ac4`

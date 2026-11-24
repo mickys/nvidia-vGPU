@@ -337,6 +337,10 @@ for name,description,status,label in (
     row=catalog['OpenCL']['rows'][name]
     row[1:3]=[description,status]
     row[5:]=[label,'./evidence.html#accepted-patches']
+# Direct no-device OpenCL unload and loader dispatch passed on Linux and Windows.
+row=catalog['OpenCL']['rows']['clUnloadPlatformCompiler']
+row[2]='Offline pass'
+row[5:]=['Direct vendor and Linux loader replay','./evidence.html#accepted-patches']
 # Private WDDM transfer queue admission is a Vulkan prerequisite, not a public device.
 checkpoint('Vulkan','Guarded WDDM transfer queue opener','Private WDDM fixture passed exact adapter identity and buffer-copy gates, command/allocation capacity, ordered CPU readback, teardown and retry. Public Vulkan physical-device enumeration remains zero.','Offline pass')
 row=catalog['Vulkan']['rows']['Guarded WDDM transfer queue opener']
