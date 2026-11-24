@@ -285,6 +285,7 @@ struct osvgpu_umd_resource {
     UINT bind_flags;
     UINT map_flags;
     UINT misc_flags;
+    FLOAT resource_min_lod;
     UINT format;
     BOOL texture_1d;
     BOOL presentable;
@@ -2914,13 +2915,23 @@ static void APIENTRY osvgpu_create_resource(D3D10DDI_HDEVICE device_handle,
 static BOOL osvgpu_translate_resource_11(const D3D11DDIARG_CREATERESOURCE *args,
     D3D10DDIARG_CREATERESOURCE *legacy)
 {
+    const UINT clamp = D3D11_DDI_RESOURCE_MISC_RESOURCE_CLAMP;
     const UINT misc = D3D10_DDI_RESOURCE_AUTO_GEN_MIP_MAP |
-        D3D10_DDI_RESOURCE_MISC_SHARED | D3D10_DDI_RESOURCE_MISC_DISCARD_ON_PRESENT;
+        D3D10_DDI_RESOURCE_MISC_SHARED | D3D10_DDI_RESOURCE_MISC_DISCARD_ON_PRESENT | clamp;
     if (!args || args->ByteStride ||
         (args->BindFlags & ~(D3D10_DDI_BIND_MASK & ~D3D10_DDI_BIND_STREAM_OUTPUT)) ||
         (args->MapFlags & ~D3D10_DDI_CPU_ACCESS_MASK) || (args->MiscFlags & ~misc) ||
         !args->pMipInfoList || !args->MipLevels || args->MipLevels > OSVGPU_MAX_MIP_LEVELS ||
         !args->ArraySize)
+        return FALSE;
+
+    /* Keep the legacy backing path independent of the D3D11-only flag. */
+    if ((args->MiscFlags & clamp) &&
+        (args->MiscFlags != clamp || args->ResourceDimension != D3D10DDIRESOURCE_TEXTURE2D ||
+         (args->Usage != D3D10_DDI_USAGE_DEFAULT && args->Usage != D3D10_DDI_USAGE_IMMUTABLE) ||
+         args->BindFlags != D3D10_DDI_BIND_SHADER_RESOURCE ||
+         args->ArraySize != 1 || args->SampleDesc.Count != 1 || args->pPrimaryDesc ||
+         !OSVGPU_ESCAPE_FORMAT_IS_RGBA8(osvgpu_rgba8_storage_format(args->Format))))
         return FALSE;
 
     const BOOL buffer = args->ResourceDimension == D3D10DDIRESOURCE_BUFFER;
@@ -2983,7 +2994,7 @@ static BOOL osvgpu_translate_resource_11(const D3D11DDIARG_CREATERESOURCE *args,
         .Usage = args->Usage,
         .BindFlags = args->BindFlags,
         .MapFlags = args->MapFlags,
-        .MiscFlags = args->MiscFlags,
+        .MiscFlags = args->MiscFlags & ~clamp,
         .Format = args->Format,
         .SampleDesc = args->SampleDesc,
         .MipLevels = args->MipLevels,
@@ -3001,8 +3012,11 @@ static HRESULT osvgpu_resource_11(D3D10DDI_HDEVICE handle,
     if (!osvgpu_translate_resource_11(args, &legacy) ||
         osvgpu_calc_private_resource_size(handle, &legacy) == (SIZE_T)-1)
         return E_INVALIDARG;
-    return osvgpu_prepare_or_create_resource(osvgpu_device_from_handle(handle),
+    HRESULT status = osvgpu_prepare_or_create_resource(osvgpu_device_from_handle(handle),
         &legacy, output, runtime, TRUE);
+    if (SUCCEEDED(status) && output)
+        output->misc_flags = args->MiscFlags;
+    return status;
 }
 
 static SIZE_T APIENTRY osvgpu_calc_private_resource_size_11(D3D10DDI_HDEVICE handle,
@@ -3025,11 +3039,27 @@ static void APIENTRY osvgpu_create_resource_11(D3D10DDI_HDEVICE handle,
         osvgpu_report_resource_error(device, status);
 }
 
+static void APIENTRY osvgpu_set_resource_min_lod(D3D10DDI_HDEVICE handle,
+    D3D10DDI_HRESOURCE resource_handle, FLOAT min_lod)
+{
+    osvgpu_umd_device *device = osvgpu_device_from_handle(handle);
+    if (!device)
+        return;
+    osvgpu_umd_resource *resource = osvgpu_resource_from_handle(resource_handle);
+    if (!resource || resource->device != device || !resource->allocated ||
+        !(resource->misc_flags & D3D11_DDI_RESOURCE_MISC_RESOURCE_CLAMP) || isnan(min_lod)) {
+        osvgpu_report_resource_error(device, E_INVALIDARG);
+        return;
+    }
+    resource->resource_min_lod = min_lod > 0.0f ? min_lod : 0.0f;
+}
+
 /* Used by the ABI fixture until the rest of the 11.0 table is ready. */
 static inline void osvgpu_set_resource_callbacks_11(D3D11DDI_DEVICEFUNCS *funcs)
 {
     funcs->pfnCalcPrivateResourceSize = osvgpu_calc_private_resource_size_11;
     funcs->pfnCreateResource = osvgpu_create_resource_11;
+    funcs->pfnSetResourceMinLOD = osvgpu_set_resource_min_lod;
 }
 
 static SIZE_T APIENTRY osvgpu_calc_private_opened_resource_size(

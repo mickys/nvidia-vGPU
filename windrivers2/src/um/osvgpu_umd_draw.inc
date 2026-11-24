@@ -31,6 +31,8 @@ static HRESULT osvgpu_draw_textures(osvgpu_umd_device *device,
         if(p->sampler_mask&~0xffffu)return DXGI_ERROR_UNSUPPORTED;
         BOOL array_sample = FALSE, bc1_aniso = FALSE, rg32_blur = FALSE, bgra_array = FALSE, scene_array = FALSE;
         UINT views = 0, pitch_rgba8_views = 0, mip_rgba8_views = 0;
+        UINT resource_min_lod = 0;
+        BOOL clamp_active = FALSE;
         for(UINT slot=0;slot<128;slot++){
             if(!(p->srv_mask[slot/32]&(1u<<(slot%32))))continue;
             *active=TRUE;
@@ -166,6 +168,21 @@ static HRESULT osvgpu_draw_textures(osvgpu_umd_device *device,
                     view->count = v->mip_count;
                 }
             }
+            if (r->resource_min_lod > (FLOAT)v->first_mip) {
+                /* Only the admitted SM5 pixel sampling subset has no other
+                 * SRV operations that would need their own clamp handling. */
+                if (stage != 1 || !shader->dwords || shader->code[0] != 0x50u ||
+                    !(r->desc.flags & OSVGPU_UMD_RESOURCE_TILED_MIPS) ||
+                    !v->mip_count || r->resource_min_lod > (FLOAT)(v->first_mip + v->mip_count - 1))
+                    return DXGI_ERROR_UNSUPPORTED;
+                clamp_active = TRUE;
+                const double relative = (double)r->resource_min_lod - v->first_mip;
+                resource_min_lod = (UINT)(relative * 256.0 + 0.5);
+                /* Require a unique SRV/sampler pairing even if rounding
+                 * moves the resource clamp to zero. */
+                if (!p->sampler_mask || (p->sampler_mask & (p->sampler_mask - 1)))
+                    return DXGI_ERROR_UNSUPPORTED;
+            }
             ++views;
             if (osvgpu_aniso_rgba8_view(r->desc.format, textures->views[stage][slot].format)) {
                 if (!r->desc.flags)
@@ -177,6 +194,8 @@ static HRESULT osvgpu_draw_textures(osvgpu_umd_device *device,
             if(index==OSVGPU_DRAW_UNBOUND)return DXGI_ERROR_UNSUPPORTED;
             textures->allocations[stage][slot]=index;
         }
+        if (clamp_active && views != 1)
+            return DXGI_ERROR_UNSUPPORTED;
         BOOL scene_sampler = FALSE;
         for(UINT slot=0;slot<16;slot++){
             if(!(p->sampler_mask&(1u<<slot)))continue;
@@ -195,6 +214,15 @@ static HRESULT osvgpu_draw_textures(osvgpu_umd_device *device,
             if (!sampler || sampler->device != device || !sampler->packet_supported)
                 return DXGI_ERROR_UNSUPPORTED;
             struct osvgpu_texture_sampler packet = sampler->packet;
+            if (clamp_active) {
+                if (packet.mip_filter != 1 && packet.mip_filter != 2)
+                    return DXGI_ERROR_UNSUPPORTED;
+                /* The resource clamp is applied after the sampler interval. */
+                if (packet.min_lod < resource_min_lod)
+                    packet.min_lod = resource_min_lod;
+                if (packet.max_lod < packet.min_lod)
+                    packet.max_lod = packet.min_lod;
+            }
             if (packet.mip_filter == OSVGPU_SAMPLER_SCENE_SHADOW) {
                 if (stage != 1 || slot != 5 || !scene_array || !shader->scene_pairs ||
                     !(p->srv_mask[0] & (1u << 5)) ||

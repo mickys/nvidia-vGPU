@@ -3618,6 +3618,7 @@ int main(int argc, char **argv)
     test_resource_copies();
     test_copy_only_textures();
     test_mip_resource_creation();
+    test_d3d11_min_lod();
     test_rg32_blur_prerequisite();
     test_rg32_cascade_storage();
     test_tiled_color_creation();

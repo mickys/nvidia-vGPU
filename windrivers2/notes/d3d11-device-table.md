@@ -92,6 +92,27 @@ still require Windows qualification.
 [ResourceMap](https://learn.microsoft.com/windows-hardware/drivers/ddi/d3d10umddi/nc-d3d10umddi-pfnd3d10ddi_resourcemap)
 and [Lock flags](https://learn.microsoft.com/windows-hardware/drivers/ddi/d3dukmdt/ns-d3dukmdt-_d3dddicb_lockflags).
 
+## Resource minimum LOD
+
+The internal 11.0 resource table wires slot 144, SetResourceMinLOD.
+The creation pair accepts RESOURCE_CLAMP for single-layer, single-sample
+RGBA8/BGRA8 shader-only 2D textures on the existing backing path. The
+callback stores the resource-relative value. A draw with one PS 5.0
+Texture2D SRV and one ordinary point/linear mip sampler can encode a
+nonempty view-relative clamp in the existing sampler descriptor. Subtract
+MostDetailedMip before encoding. If the resource bound exceeds the sampler's
+maximum, raise both encoded bounds to the resource bound. The draw-local
+packet preserves the bound sampler and the view's image descriptor.
+
+The packet path rejects an empty view rather than reading its last mip.
+The existing packet has no way to encode the required format-aware
+out-of-bounds result. Other shader operations and shared sampler bindings
+need access-specific clamp handling. Native pixel readback still needs
+to verify explicit TEX levels (including LOD zero), gradients, and
+clamps on nonzero-first-mip views. Public FL11 remains disabled.
+
+[D3D11 functional specification §5.8](https://microsoft.github.io/DirectX-Specs/d3d/archive/D3D11_3_FunctionalSpec.htm#58-per-resource-mipmap-clamping)
+
 ## Unresolved slots
 
 | Group | Work for the 11.0 table |
@@ -101,7 +122,7 @@ and [Lock flags](https://learn.microsoft.com/windows-hardware/drivers/ddi/d3dukm
 | Stream output and indirect draw | GS-with-stream-output size/create and both indirect draw callbacks. DrawAuto also needs stream-output counts. |
 | Tessellation and shader interfaces | HS and DS create and binding, tessellation shader sizing, and shader-with-interfaces callbacks for PS, VS, GS, HS, DS and CS. |
 | Compute and UAVs | CS creation and binding, UAV size/create/destroy, integer and float clear, CS UAV binding, direct and indirect dispatch, and structure-count copy. Active OM UAV binds also need support. |
-| Resource LOD | SetResourceMinLOD and its effect on sampling. |
+| Resource LOD | Empty-view shader results, per-instruction SRV access and SRV/sampler pairing, plus native TEX qualification. |
 | Deferred contexts and command lists | Nine slots gated on command-list caps, including execution, handle and storage sizing, create, abandon and destroy. Four additional recycle slots are gated on build-2 command-list caps. |
 | PSGP | ResetPrimitiveID and SetVertexPipelineOutput belong to the conditional rasterization-only layout. |
 

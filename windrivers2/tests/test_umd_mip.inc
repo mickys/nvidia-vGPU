@@ -113,6 +113,143 @@ static void test_mip_resource_creation(void)
     args.BindFlags|=D3D10_DDI_BIND_RENDER_TARGET;assert(osvgpu_calc_private_resource_size(dh,&args)==(SIZE_T)-1);
 }
 
+static void test_d3d11_min_lod(void)
+{
+    _Static_assert(offsetof(D3D11DDI_DEVICEFUNCS, pfnSetResourceMinLOD) ==
+        144 * sizeof(void *), "WDK 11.0 SetResourceMinLOD slot");
+    D3D11DDI_DEVICEFUNCS table = {0};
+    osvgpu_set_resource_callbacks_11(&table);
+    osvgpu_set_srv_callbacks_11(&table);
+    D3DDDI_DEVICECALLBACKS callbacks = {.pfnAllocateCb = mip_allocate_test};
+    osvgpu_umd_device device = {.magic = OSVGPU_UMD_DEVICE_HANDLE_MAGIC, .callbacks = &callbacks};
+    const D3D10DDI_HDEVICE handle = {&device};
+    const D3D10DDI_MIPINFO mips[] = {
+        {4, 2, 1, 4, 2, 1}, {2, 1, 1, 2, 1, 1}, {1, 1, 1, 1, 1, 1},
+    };
+    UINT pixels[3][2][4];
+    D3D10_DDIARG_SUBRESOURCE_UP initial[3];
+    for (UINT mip = 0; mip < ARRAYSIZE(mips); ++mip) {
+        initial[mip] = (D3D10_DDIARG_SUBRESOURCE_UP){pixels[mip], sizeof(pixels[mip][0]), 0};
+        for (UINT y = 0; y < 2; ++y)
+            for (UINT x = 0; x < 4; ++x)
+                pixels[mip][y][x] = 0xff000000u | (mip << 16) | (y << 8) | x;
+    }
+    const D3D11DDIARG_CREATERESOURCE desc = {
+        .pMipInfoList = mips, .pInitialDataUP = initial,
+        .ResourceDimension = D3D10DDIRESOURCE_TEXTURE2D,
+        .BindFlags = D3D10_DDI_BIND_SHADER_RESOURCE,
+        .MiscFlags = D3D11_DDI_RESOURCE_MISC_RESOURCE_CLAMP,
+        .Format = DXGI_FORMAT_B8G8R8A8_UNORM, .MipLevels = ARRAYSIZE(mips),
+        .ArraySize = 1, .SampleDesc = {1, 0},
+    };
+    osvgpu_umd_resource resource, target = {.allocation = 992};
+    const D3D10DDI_HRESOURCE texture = {&resource};
+    assert(table.pfnCalcPrivateResourceSize(handle, &desc) == sizeof(resource));
+    table.pfnCreateResource(handle, &desc, texture, (D3D10DDI_HRTRESOURCE){0});
+    assert(resource.allocated && resource.misc_flags == desc.MiscFlags && !resource.resource_min_lod);
+
+    D3D11DDIARG_CREATESHADERRESOURCEVIEW view = {
+        .hDrvResource = texture, .Format = desc.Format,
+        .ResourceDimension = desc.ResourceDimension,
+        .Tex2D = {.MostDetailedMip = 1, .MipLevels = 2, .ArraySize = 1},
+    };
+    osvgpu_umd_srv narrow = {0}, full = {0};
+    const D3D10DDI_HSHADERRESOURCEVIEW narrow_handle = {&narrow}, full_handle = {&full};
+    assert(table.pfnCalcPrivateShaderResourceViewSize(handle, &view) == sizeof(narrow));
+    table.pfnCreateShaderResourceView(handle, &view, narrow_handle, (D3D10DDI_HRTSHADERRESOURCEVIEW){0});
+    view.Tex2D.MostDetailedMip = 0;
+    view.Tex2D.MipLevels = 3;
+    table.pfnCreateShaderResourceView(handle, &view, full_handle, (D3D10DDI_HRTSHADERRESOURCEVIEW){0});
+    assert(narrow.resource == &resource && full.resource == &resource);
+
+    osvgpu_umd_shader *shader = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*shader) + sizeof(UINT));
+    assert(shader);
+    shader->dwords = 1;
+    shader->code[0] = 0x50; /* Model the accepted PS 5.0 compiler metadata. */
+    shader->program.srv_mask[0] = 1u << 3;
+    shader->program.sampler_mask = 1u << 5;
+    device.shaders[0] = shader;
+    D3D10_DDI_SAMPLER_DESC sampler_desc = {
+        .Filter = D3D10_DDI_FILTER_MIN_MAG_MIP_LINEAR,
+        .AddressU = D3D10_DDI_TEXTURE_ADDRESS_CLAMP,
+        .AddressV = D3D10_DDI_TEXTURE_ADDRESS_CLAMP,
+        .AddressW = D3D10_DDI_TEXTURE_ADDRESS_CLAMP,
+        .MinLOD = 0.125f, .MaxLOD = 0.375f, .MipLODBias = -0.25f,
+    };
+    osvgpu_umd_sampler sampler = {0};
+    const D3D10DDI_HSAMPLER sampler_handle = {&sampler};
+    osvgpu_create_sampler(handle, &sampler_desc, sampler_handle, (D3D10DDI_HRTSAMPLER){0});
+    osvgpu_set_samplers(handle, 5, 1, &sampler_handle);
+
+    const struct osvgpu_draw_allocation allocations[] = {
+        {.gpu_va = 0x100000, .bytes = resource.desc.allocation_bytes, .flags = resource.desc.flags,
+         .width = resource.desc.width, .height = resource.desc.height,
+         .pitch = resource.desc.pitch, .format = resource.desc.format},
+        {.gpu_va = 0x200000, .bytes = 4096},
+    };
+    const struct {
+        FLOAT clamp;
+        BOOL full_view;
+        UINT min, max;
+        HRESULT status;
+    } cases[] = {
+        {0, FALSE, 32, 96, S_OK},
+        {0.75f, FALSE, 32, 96, S_OK},
+        {1.25f, FALSE, 64, 96, S_OK},
+        {1.5f, FALSE, 128, 128, S_OK},
+        {1.5f, TRUE, 384, 384, S_OK},
+        {2.0f, FALSE, 256, 256, S_OK},
+        {0x1.000002p+1f, FALSE, 0, 0, DXGI_ERROR_UNSUPPORTED},
+        {8.0f, TRUE, 0, 0, DXGI_ERROR_UNSUPPORTED},
+        {0, FALSE, 32, 96, S_OK},
+    };
+    for (UINT i = 0; i < ARRAYSIZE(cases); ++i) {
+        const BOOL full_view = cases[i].full_view;
+        osvgpu_set_resources(handle, 3, 1, full_view ? &full_handle : &narrow_handle);
+        table.pfnSetResourceMinLOD(handle, texture, cases[i].clamp);
+        assert(resource.resource_min_lod == cases[i].clamp && device.last_error == S_OK);
+        struct osvgpu_draw_textures textures;
+        osvgpu_umd_resource *refs[OSVGPU_DRAW_MAX_ALLOCATIONS];
+        UINT count = 0;
+        BOOL active = FALSE;
+        const HRESULT status = osvgpu_draw_textures(&device, &textures, refs, &count, &target, 0, &active);
+        assert(status == cases[i].status);
+        if (SUCCEEDED(status)) {
+            struct osvgpu_texture_pools pools;
+            assert(active && count == 1 && refs[0] == &resource);
+            assert(!osvgpu_texture_pools_build(&textures, allocations, ARRAYSIZE(allocations), 1, &pools));
+            assert(pools.textures[128 + 3][7] == (full_view ? 0x20u : 0x21u));
+            assert(pools.samplers[16 + 5][2] == (cases[i].min | (cases[i].max << 12)));
+            assert((pools.samplers[16 + 5][1] >> 12) == (0x1fffu & (UINT)-64));
+        }
+        assert(sampler.packet.min_lod == 32 && sampler.packet.max_lod == 96);
+    }
+    table.pfnSetResourceMinLOD(handle, texture, 1.5f);
+    struct osvgpu_draw_textures textures;
+    osvgpu_umd_resource *refs[OSVGPU_DRAW_MAX_ALLOCATIONS];
+    UINT count = 0;
+    BOOL active = FALSE;
+    shader->program.sampler_mask |= 1u << 6;
+    assert(osvgpu_draw_textures(&device, &textures, refs, &count, &target, 0, &active) == DXGI_ERROR_UNSUPPORTED);
+    shader->program.sampler_mask = 1u << 5;
+    shader->code[0] = 0x40;
+    assert(osvgpu_draw_textures(&device, &textures, refs, &count, &target, 0, &active) == DXGI_ERROR_UNSUPPORTED);
+    table.pfnSetResourceMinLOD(handle, texture, NAN);
+    assert(resource.resource_min_lod == 1.5f && device.last_error == E_INVALIDARG);
+    device.last_error = S_OK;
+    table.pfnSetResourceMinLOD(handle, texture, -1.0f);
+    assert(!resource.resource_min_lod && device.last_error == S_OK);
+    resource.misc_flags = 0;
+    table.pfnSetResourceMinLOD(handle, texture, 1.0f);
+    assert(!resource.resource_min_lod && device.last_error == E_INVALIDARG);
+
+    osvgpu_destroy_srv(handle, full_handle);
+    osvgpu_destroy_srv(handle, narrow_handle);
+    HeapFree(GetProcessHeap(), 0, shader);
+    VirtualFree(resource.pixels, 0, MEM_RELEASE);
+    puts("D3D11MinLOD=resource/view bounds, immutable sampler, TIC/TSC and rejection passed");
+}
+
 static HRESULT APIENTRY tiled_color_allocate_test(HANDLE h, D3DDDICB_ALLOCATE *args)
 {
     (void)h;
