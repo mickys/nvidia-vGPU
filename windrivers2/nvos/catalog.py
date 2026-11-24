@@ -205,6 +205,9 @@ row[5:]=['Integrated production DLL replay','./evidence.html#accepted-patches']
 checkpoint('Direct3D 10','Typed copy compatibility replay','Published DDI fixture passed 24 typed full and boxed copies and rejected 24 cross-family copies; no new production format admission.','Offline pass')
 row=catalog['Direct3D 10']['rows']['Typed copy compatibility replay']
 row[5:]=['Integrated production UMD fixture','./evidence.html#accepted-patches']
+checkpoint('Direct3D 10','D24 4x MSAA quality query','Production UMD and fixture passed D24 4x quality and guarded SRGB color query under Wine; rendered MSAA pixels remain unverified.','Offline pass')
+row=catalog['Direct3D 10']['rows']['D24 4x MSAA quality query']
+row[5:]=['Integrated WDK replay','./evidence.html#accepted-patches']
 # WGL window-owned interval state passed a direct ICD replay; timing remains unmeasured.
 for name in ('WGL_EXT_swap_control','wglSwapIntervalEXT','wglGetSwapIntervalEXT'):
     row=catalog['WGL']['rows'][name]
