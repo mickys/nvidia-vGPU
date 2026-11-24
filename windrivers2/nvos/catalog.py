@@ -208,6 +208,12 @@ row[5:]=['Integrated production UMD fixture','./evidence.html#accepted-patches']
 checkpoint('Direct3D 10','D24 4x MSAA quality query','Production UMD and fixture passed D24 4x quality and guarded SRGB color query under Wine; rendered MSAA pixels remain unverified.','Offline pass')
 row=catalog['Direct3D 10']['rows']['D24 4x MSAA quality query']
 row[5:]=['Integrated WDK replay','./evidence.html#accepted-patches']
+# Core Color3 and Color4 scalar/vector state passed direct production ICD replay.
+for family in ('3','4'):
+    for suffix in ('b','bv','d','dv','f','fv','i','iv','s','sv','ub','ubv','ui','uiv','us','usv'):
+        row=catalog['OpenGL']['rows']['glColor'+family+suffix]
+        row[1:3]=['Production ICD direct state replay passed scalar/vector conversion and display-list copy; native rendered pixels remain unverified.','Offline pass']
+        row[5:]=['Integrated production ICD replay','./evidence.html#accepted-patches']
 # WGL window-owned interval state passed a direct ICD replay; timing remains unmeasured.
 for name in ('WGL_EXT_swap_control','wglSwapIntervalEXT','wglGetSwapIntervalEXT'):
     row=catalog['WGL']['rows'][name]
