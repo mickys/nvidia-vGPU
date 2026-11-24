@@ -235,6 +235,14 @@ typedef struct osvgpu_umd_device {
     BOOL qualify_geometry_draw;
     BOOL geometry_receipts;
 #endif
+#if OSVGPU_INTERNAL_SPIRV_SUBMIT
+    BOOL qualify_spirv;
+    UINT64 spirv_device_id;
+    UINT64 spirv_receipt_thread;
+    BOOL spirv_receipt_ambiguous;
+    struct osvgpu_umd_device *spirv_receipt_next;
+    osvgpu_umd_shader *spirv_programs;
+#endif
 } osvgpu_umd_device;
 
 struct osvgpu_umd_srv {
@@ -1513,6 +1521,9 @@ static void osvgpu_record_qualified_draw(osvgpu_umd_device *device, BOOL used_gs
 }
 #endif
 
+#if OSVGPU_INTERNAL_SPIRV_SUBMIT
+#include "osvgpu_umd_spirv.inc"
+#endif
 #include "osvgpu_umd_draw.inc"
 
 static SIZE_T APIENTRY osvgpu_calc_dsv(D3D10DDI_HDEVICE handle,
@@ -1716,6 +1727,13 @@ static HRESULT APIENTRY osvgpu_create_device(
     device->qualify_rgba8_4x = GetEnvironmentVariableW(
         L"OSVGPU_RGBA8_4X_QUALIFY", qualify, ARRAYSIZE(qualify)) == 1 && qualify[0] == L'1';
 #endif
+#if OSVGPU_INTERNAL_SPIRV_SUBMIT
+    WCHAR spirv_qualify[2];
+    device->qualify_spirv =
+        (adapter->adapter_info.features & OSVGPU_UMD_FEATURE_SPIRV_SUBMIT) &&
+        GetEnvironmentVariableW(L"OSVGPU_SPIRV_DRAW_QUALIFY",
+            spirv_qualify, ARRAYSIZE(spirv_qualify)) == 1 && spirv_qualify[0] == L'1';
+#endif
 #if OSVGPU_INTERNAL_GEOMETRY_DRAW
     WCHAR geometry_qualify[2];
     device->qualify_geometry_draw =
@@ -1892,6 +1910,10 @@ static HRESULT APIENTRY osvgpu_create_device(
         if (IS_DXGI1_1_BASE_FUNCTIONS(args->Interface, args->Version))
             args->DXGIBaseDDI.pDXGIDDIBaseFunctions2->pfnResolveSharedResource = osvgpu_dxgi_resolve;
     }
+#if OSVGPU_INTERNAL_SPIRV_SUBMIT
+    if (device->qualify_spirv && device->context_created)
+        osvgpu_record_spirv_device(device);
+#endif
 #if OSVGPU_INTERNAL_GEOMETRY_DRAW
     if (device->geometry_receipts) {
         AcquireSRWLockExclusive(&osvgpu_geometry_receipt_lock);
@@ -2629,6 +2651,15 @@ static void APIENTRY osvgpu_create_resource(
         !(args->BindFlags & ~(D3D10_DDI_BIND_RENDER_TARGET | D3D10_DDI_BIND_SHADER_RESOURCE)) &&
         !args->pPrimaryDesc &&
         !(args->MiscFlags & ~D3D10_DDI_RESOURCE_AUTO_GEN_MIP_MAP);
+#if OSVGPU_INTERNAL_SPIRV_SUBMIT
+    /* The private packet requires a pitch-linear offscreen attachment. */
+    if (device->qualify_spirv && tiled_color &&
+        args->BindFlags == D3D10_DDI_BIND_RENDER_TARGET && !args->MiscFlags &&
+        args->MipLevels == 1 && args->ArraySize == 1 && args->SampleDesc.Count == 1 &&
+        args->Format == DXGI_FORMAT_R8G8B8A8_UNORM &&
+        resource->desc.width == 32 && resource->desc.height == 24)
+        tiled_color = FALSE;
+#endif
     const BOOL bc3 = args->Format == DXGI_FORMAT_BC3_UNORM;
     const UINT block_bytes = osvgpu_bc_block_bytes(args->Format);
     const UINT linear_storage = block_bytes == OSVGPU_BC1_BLOCK_BYTES ?
@@ -3760,6 +3791,10 @@ static void APIENTRY osvgpu_destroy_device(D3D10DDI_HDEVICE device_handle)
             osvgpu_release_internal_buffer(device->zero_cbuf);
             HeapFree(GetProcessHeap(),0,device->zero_cbuf);device->zero_cbuf=NULL;
         }
+#if OSVGPU_INTERNAL_SPIRV_SUBMIT
+        osvgpu_forget_spirv_device(device);
+        osvgpu_release_spirv_programs(device);
+#endif
         osvgpu_destroy_shader_compiler(device);
         osvgpu_destroy_paging_queue(device);
         osvgpu_destroy_context(device);

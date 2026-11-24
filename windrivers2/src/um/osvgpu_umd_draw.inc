@@ -881,6 +881,9 @@ static void APIENTRY osvgpu_draw(D3D10DDI_HDEVICE handle,UINT count,UINT first)
 {
     osvgpu_umd_device *device=osvgpu_device_from_handle(handle);
     if(!device || !count)return;
+#if OSVGPU_INTERNAL_SPIRV_SUBMIT
+    if (osvgpu_dispatch_spirv_draw(device, count, first)) return;
+#endif
     HRESULT status=osvgpu_build_draw(device,count,first);
 #if OSVGPU_DDI_TRACE
     osvgpu_trace_status("Draw submit",status);

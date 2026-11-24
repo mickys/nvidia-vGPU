@@ -48,20 +48,51 @@ allocation-list lifetime and requires the caller to keep all allocations
 and the context alive and resident through fence retirement. The offline
 callback harness covers Render through mocked semaphore and fence completion.
 
-Native execution is deferred. The standalone D3DKMT clear probe deliberately
-uses the synchronous private escape because it has no validated D3DKMTRender
-context for the miniport's NVIDIA-managed address model. The existing
-production shader upload, RenderCb submission and staging map instead
-belong to a D3D runtime-created UMD device. No standalone Vulkan device
-supplies those callbacks today. A native caller needs either a validated
-D3DKMT context and completion wait for these allocations, or a private path
-within that D3D device to upload the linked pair and vertex data, retain
-them across completion, and finish staging readback. A raw clear escape
-cannot establish scheduler lifetime or prove that the following draw ran.
+## D3D10 runtime qualification caller
 
-The pixel reference executable additionally accepts
-`--staging-rgba8 FILE` for tightly packed 32-by-24 RGBA8 bytes. A future
-native caller can export the mapped rows after fence completion, removing
-any row padding. This mode checks the same four coordinates as the
-reference ICD. The capture must carry native adapter, context and
-completion evidence independently of the byte comparison.
+Build both the miniport and the UMD with
+`OSVGPU_INTERNAL_SPIRV_SUBMIT=1`. The miniport reports the private scheduler
+capability to the UMD. The probe opts in before creating its D3D10 device.
+The UMD allocates a pitch-linear target for the exact 32-by-24 offscreen
+fixture and accepts a single private Draw on that runtime device. The
+probe consumes the unique CreateDevice receipt and uses its device generation
+to arm the linked SPIR-V requests for the synchronous Draw callback on the
+calling thread. Only that live DDI device can consume the request. The probe
+checks that the returned draw receipt carries the same generation before
+starting readback.
+
+The runtime creates the immutable vertex buffer, render target and staging
+texture. The UMD compiles the pair with the installed sibling compiler,
+packs the shader images into two driver-owned allocations, and waits for
+paging residency. It submits the packet with the four runtime allocation
+references on the device's existing context through RenderCb. The UMD
+retains the shader allocations until device teardown, including after an
+ambiguous RenderCb failure. The probe keeps the context, vertex buffer and
+render target alive through staging readback.
+
+For native qualification use the SPIR-V fixtures from
+`tests/spirv/{vertex,fragment}.spvasm` and the passthrough VS and
+constant-color PS DXBC fixtures used by the geometry probe. The DXBC pair
+provides valid fixed-function bindings for D3D10 Draw. The private submission
+uses the separately compiled SPIR-V programs.
+
+```text
+osvgpu-d3d10-geometry-probe.exe --spirv vertex.spv fragment.spv UMD-SHA256 COMPILER-SHA256 vs_main.dxbc ps_main.dxbc staging.rgba
+pixels --staging-rgba8 staging.rgba
+```
+
+The probe requires a unique 10de:26b1 adapter, checks the created device
+against its LUID and verifies that the loaded DX10 UMD is the registered
+file with the specified SHA-256. It verifies the sibling compiler by path,
+file identity and SHA-256 as well. Pair these logs with the target's deployed
+miniport identity. The probe unbinds the render target, calls CopyResource
+and maps the staging texture for read. The UMD's blocking LockCb on the
+linear source orders the copy after the GPU write. A blocking staging map
+provides the rows, which the probe exports without pitch padding.
+
+The production DLL callback replay runs the actual paired compiler and
+checks descriptor/backing upload, paging waits, reference roles, packet
+encoding, failure cleanup, and blocking copy/map ordering using runtime
+callback doubles. The miniport replay covers its scheduler submission and
+fence. Native Ada execution, real DxgKrnl synchronization and coherent
+target contents require a hardware capture and comparison.

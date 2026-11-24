@@ -360,9 +360,12 @@ static int self_test()
     return 0;
 }
 
+#include "osvgpu_d3d10_spirv_probe.inc"
+
 int wmain(int argc, wchar_t **argv)
 {
     setvbuf(stdout, nullptr, _IONBF, 0);
+    if (argc > 1 && !wcscmp(argv[1], L"--spirv")) return spirv_probe(argc, argv);
     if (argc == 2 && !wcscmp(argv[1], L"--self-test")) return self_test();
     if (argc == 5 && !wcscmp(argv[1], L"--identity-test")) return identity_test(argv[2], argv[3], argv[4]);
     const bool warp = argc == 6 && !wcscmp(argv[1], L"--warp");

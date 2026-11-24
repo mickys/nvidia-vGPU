@@ -133,6 +133,7 @@ override SYS_FEATURE_SWITCHES := \
 	OSVGPU_INTERNAL_TILED_RGBA32_1D \
 	OSVGPU_INTERNAL_BGRA_SRGB_ARRAY OSVGPU_INTERNAL_BGRA_SRGB_ARRAY_SAMPLE
 override UMD_FEATURE_SWITCHES := \
+	OSVGPU_INTERNAL_SPIRV_SUBMIT \
 	OSVGPU_ENABLE_D3D10_CLEAR OSVGPU_INTERNAL_RGBA8_4X \
 	OSVGPU_INTERNAL_BC3_SAMPLE OSVGPU_INTERNAL_BC3_SRGB_DRAW OSVGPU_INTERNAL_GEOMETRY_DRAW \
 	OSVGPU_INTERNAL_BC3_MIP_SAMPLE OSVGPU_INTERNAL_BC3_SRGB_SRV \
@@ -398,7 +399,7 @@ $(BUILD)/umd-trace.config: FORCE
 
 # MinGW hashes the output path when auto-selecting a DLL base. Use its
 # default DLL base while retaining ASLR and base relocations.
-$(BUILD)/osvgpu-wddm-umd.dll: src/um/osvgpu_umd_stub.c src/um/osvgpu_umd_d3d12.inc src/um/osvgpu_umd_d3d9.c src/um/osvgpu_umd_d3d9_context.c src/um/osvgpu_umd_d3d9_context.h include/osvgpu/texture.h include/osvgpu/escape.h include/osvgpu/mip_layout.h src/um/osvgpu_umd_shader.inc src/um/osvgpu_umd_pipeline.inc src/um/osvgpu_umd_states.inc src/um/osvgpu_umd_draw.inc src/um/osvgpu_umd_copy.inc src/um/osvgpu_umd_mip.inc include/osvgpu/draw.h src/shader.c include/osvgpu/shader.h include/osvgpu/compiler.h $(BUILD)/umd-version.obj include/osvgpu/umd_protocol.h include/osvgpu/wire.h include/dxmini.h Makefile $(BUILD)/umd-trace.config
+$(BUILD)/osvgpu-wddm-umd.dll: src/um/osvgpu_umd_stub.c src/um/osvgpu_umd_d3d12.inc src/um/osvgpu_umd_d3d9.c src/um/osvgpu_umd_d3d9_context.c src/um/osvgpu_umd_d3d9_context.h include/osvgpu/texture.h include/osvgpu/escape.h include/osvgpu/mip_layout.h src/um/osvgpu_umd_shader.inc src/um/osvgpu_umd_pipeline.inc src/um/osvgpu_umd_states.inc src/um/osvgpu_umd_draw.inc src/um/osvgpu_umd_spirv.inc include/osvgpu/spirv_graphics.h src/um/osvgpu_umd_copy.inc src/um/osvgpu_umd_mip.inc include/osvgpu/draw.h src/shader.c include/osvgpu/shader.h include/osvgpu/compiler.h $(BUILD)/umd-version.obj include/osvgpu/umd_protocol.h include/osvgpu/wire.h include/dxmini.h Makefile $(BUILD)/umd-trace.config
 	test -f "$(WDK_UM)/d3dumddi.h" -a -f "$(WDK_UM)/d3d10umddi.h" -a -f "$(WDK_UM)/d3d12umddi.h" -a -f "$(SDK_UM)/dxgiddi.h"
 	mkdir -p $(BUILD)
 	$(WINCC) -std=c11 -Wall -Wextra -Werror -Iinclude \
@@ -642,10 +643,10 @@ $(BUILD)/osvgpu-d3d10-draw-test.exe: src/um/osvgpu_d3d10_draw_test.cpp
 	$(CLANGXX) --target=x86_64-w64-windows-gnu -std=c++17 -Wall -Wextra -Werror \
 	  -fno-exceptions -fno-rtti -nostdlib++ -municode -o $@ $< -ld3d10 -ldxgi
 
-$(BUILD)/osvgpu-d3d10-geometry-probe.exe: src/um/osvgpu_d3d10_geometry_probe.cpp src/um/osvgpu_test_adapter.hpp src/um/osvgpu_test_phase_log.hpp
+$(BUILD)/osvgpu-d3d10-geometry-probe.exe: src/um/osvgpu_d3d10_geometry_probe.cpp src/um/osvgpu_d3d10_spirv_probe.inc include/osvgpu/compiler.h src/um/osvgpu_test_adapter.hpp src/um/osvgpu_test_phase_log.hpp
 	mkdir -p $(BUILD)
 	$(CLANGXX) --target=x86_64-w64-windows-gnu -std=c++17 -Wall -Wextra -Werror \
-	  -fno-exceptions -fno-rtti -nostdlib++ -municode -o $@ $< -ld3d10 -ldxgi -lbcrypt
+	  -Iinclude -fno-exceptions -fno-rtti -nostdlib++ -municode -o $@ $< -ld3d10 -ldxgi -lbcrypt
 
 $(BUILD)/osvgpu-d3d10-raster-test.exe: src/um/osvgpu_d3d10_draw_test.cpp
 	mkdir -p $(BUILD)
@@ -747,3 +748,12 @@ desktop-paint: $(BUILD)/osvgpu-desktop-paint.exe
 $(BUILD)/osvgpu-desktop-paint.exe: src/um/osvgpu_desktop_paint.c
 	@mkdir -p $(dir $@)
 	$(WINCC) -std=c11 -Wall -Wextra -Werror -municode -o $@ $< -luser32 -lgdi32
+
+# Production SPIR-V UMD callbacks, with runtime callback doubles.
+$(BUILD)/test_umd_spirv.exe: tests/test_umd_spirv.c include/osvgpu/spirv_graphics.h include/osvgpu/umd_protocol.h src/draw.c src/wire.c src/shader.c $(BUILD)/osvgpu-wddm-umd.dll
+	mkdir -p $(BUILD)
+	$(WINCC) -std=c11 -Wall -Wextra -Werror -Iinclude \
+	  -DD3D_UMD_INTERFACE_VERSION=$(OSVGPU_D3D_UMD_INTERFACE_VERSION) \
+	  -idirafter "$(WDK_UM)" -idirafter "$(SDK_UM)" \
+	  -idirafter "$(WDK_SHARED)" -idirafter "$(SDK_SHARED)" \
+	  -o $@ $< src/draw.c src/wire.c src/shader.c
