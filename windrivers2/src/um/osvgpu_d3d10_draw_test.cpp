@@ -700,7 +700,8 @@ int wmain(int argc,wchar_t **argv)
 {
     setvbuf(stdout,nullptr,_IONBF,0);
     const bool warp=argc==4 && wcscmp(argv[3],L"--warp")==0;
-    if(argc!=3 && !warp){fprintf(stderr,"usage: draw-test colour.vs.dxbc colour.ps.dxbc [--warp]\n");return 2;}
+    const bool scissor=argc==4 && wcscmp(argv[3],L"--scissor")==0;
+    if(argc!=3 && !warp && !scissor){fprintf(stderr,"usage: draw-test colour.vs.dxbc colour.ps.dxbc [--warp]\n");return 2;}
     UINT vs_bytes=0,ps_bytes=0;void *vs_code=load(argv[1],&vs_bytes),*ps_code=load(argv[2],&ps_bytes);
     if(!vs_code || !ps_code)return 2;
     IDXGIFactory *factory=nullptr;IDXGIAdapter *adapter=nullptr;
@@ -731,7 +732,7 @@ int wmain(int argc,wchar_t **argv)
     bd.BindFlags=D3D10_BIND_VERTEX_BUFFER;D3D10_SUBRESOURCE_DATA initial={vertices,0,0};
     ID3D10Buffer *buffer=nullptr;CHECK(device->CreateBuffer(&bd,&initial,&buffer));
     ID3D10Texture2D *target=nullptr,*staging=nullptr;ID3D10RenderTargetView *rtv=nullptr;
-    D3D10_TEXTURE2D_DESC td={};td.Width=64;td.Height=32;td.MipLevels=td.ArraySize=1;
+    D3D10_TEXTURE2D_DESC td={};td.Width=64;td.Height=scissor?64:32;td.MipLevels=td.ArraySize=1;
     td.Format=DXGI_FORMAT_R8G8B8A8_UNORM;td.SampleDesc.Count=1;
     td.Usage=D3D10_USAGE_DEFAULT;td.BindFlags=D3D10_BIND_RENDER_TARGET;
     CHECK(device->CreateTexture2D(&td,nullptr,&target));
@@ -744,7 +745,7 @@ int wmain(int argc,wchar_t **argv)
     D3D10_RASTERIZER_DESC rd={};rd.FillMode=D3D10_FILL_SOLID;rd.CullMode=D3D10_CULL_NONE;
     rd.DepthClipEnable=TRUE;ID3D10RasterizerState *raster=nullptr;
     CHECK(device->CreateRasterizerState(&rd,&raster));
-    D3D10_VIEWPORT viewport={0,0,64,32,0,1};UINT stride=32,offset=0;
+    D3D10_VIEWPORT viewport={0,0,64,scissor?64u:32u,0,1};UINT stride=32,offset=0;
     // Exercise the empty stream-output reset used during pipeline restoration.
     device->SetPredication(nullptr,FALSE);
     device->SOSetTargets(0,nullptr,nullptr);
@@ -780,6 +781,32 @@ int wmain(int argc,wchar_t **argv)
     if(factory)factory->Release();HeapFree(GetProcessHeap(),0,vs_code);HeapFree(GetProcessHeap(),0,ps_code);
     return matrix_result;
 #else
+    if(scissor){
+        const D3D10_RECT rect={12,10,44,38};
+        D3D10_RASTERIZER_DESC scoped=rd;scoped.ScissorEnable=TRUE;
+        ID3D10RasterizerState *state=nullptr;
+        CHECK(device->CreateRasterizerState(&scoped,&state));
+        device->RSSetState(state);device->RSSetScissorRects(1,&rect);
+        const FLOAT blue[4]={0,0,1,1};device->ClearRenderTargetView(rtv,blue);
+        device->Draw(3,0);CHECK(device->GetDeviceRemovedReason());
+        device->CopyResource(staging,target);device->Flush();
+        D3D10_MAPPED_TEXTURE2D mapped={};CHECK(staging->Map(0,D3D10_MAP_READ,0,&mapped));
+        unsigned errors=0,inside_count=0,outside_count=0;
+        for(UINT y=0;y<64;++y)for(UINT x=0;x<64;++x){
+            const uint32_t pixel=((const uint32_t *)((const BYTE *)mapped.pData+y*mapped.RowPitch))[x];
+            const bool inside=x>=12 && x<44 && y>=10 && y<38;
+            const uint32_t expected=inside?0xff0000ffu:0xffff0000u;
+            inside_count+=inside;outside_count+=!inside;
+            if(pixel!=expected){if(errors<8)printf("Scissor mismatch x=%u y=%u got=%08x expected=%08x\n",x,y,pixel,expected);++errors;}
+        }
+        staging->Unmap(0);
+        printf("Scissor64 inside=%u outside=%u errors=%u row_pitch=%u\n",inside_count,outside_count,errors,mapped.RowPitch);
+        state->Release();raster->Release();depth->Release();staging->Release();rtv->Release();target->Release();
+        buffer->Release();layout->Release();ps->Release();vs->Release();device->Release();
+        if(adapter)adapter->Release();if(factory)factory->Release();
+        HeapFree(GetProcessHeap(),0,vs_code);HeapFree(GetProcessHeap(),0,ps_code);
+        return errors?1:0;
+    }
     const FLOAT blue[4]={0,0,1,1};device->ClearRenderTargetView(rtv,blue);
     puts("Draw begin");device->Draw(3,0);puts("Draw returned");
     CHECK(device->GetDeviceRemovedReason());
