@@ -309,6 +309,35 @@ static int check_resources(HANDLE device, const D3DDDI_DEVICEFUNCS *funcs)
     CHECK(funcs->pfnBlt(device, &blt) == S_OK);
     CHECK(dest[0] == 0x42 && dest[7] == 0x42 && dest[8] == 0xa5);
     CHECK(dest[16] == 0x42 && dest[23] == 0x42 && dest[24] == 0xa5);
+    BYTE scaled[4 * 4 * 4] = {0};
+    D3DDDI_SURFACEINFO scaled_data = {
+        .Width = 4, .Height = 4, .pSysMem = scaled,
+        .SysMemPitch = 16,
+    };
+    D3DDDIARG_CREATERESOURCE scaled_resource = dst;
+    scaled_resource.hResource = &scaled_data;
+    scaled_resource.pSurfList = &scaled_data;
+    CHECK(funcs->pfnCreateResource(device, &scaled_resource) == S_OK);
+    memset(source, 0, sizeof(source));
+    source[0] = 1; source[4] = 2; source[12] = 3; source[16] = 4;
+    blt.hDstResource = scaled_resource.hResource;
+    blt.DstRect = (RECT){0, 0, 4, 4};
+    CHECK(funcs->pfnBlt(device, &blt) == S_OK);
+    for (UINT y = 0; y < 4; ++y)
+        for (UINT x = 0; x < 4; ++x)
+            CHECK(scaled[y * 16 + x * 4] == 1 + x / 2 + 2 * (y / 2));
+    blt.SrcRect = (RECT){-1, 0, 2, 2};
+    CHECK(funcs->pfnBlt(device, &blt) == E_INVALIDARG);
+    blt.SrcRect = (RECT){0, 0, 2, 2};
+    blt.DstRect = (RECT){0, 0, 5, 4};
+    CHECK(funcs->pfnBlt(device, &blt) == E_INVALIDARG);
+    blt.DstRect = (RECT){0, 0, 4, 4};
+    blt.hSrcResource = scaled_resource.hResource;
+    blt.SrcRect = (RECT){0, 0, 2, 2};
+    CHECK(funcs->pfnBlt(device, &blt) == S_OK);
+    CHECK(scaled[0] == 1 && scaled[12] == 1 && scaled[48] == 1 && scaled[60] == 1);
+    CHECK(funcs->pfnDestroyResource(device, scaled_resource.hResource) == S_OK);
+    memset(source, 0x42, sizeof(source));
 #if D3D_UMD_INTERFACE_VERSION >= D3D_UMD_INTERFACE_VERSION_WIN8
     D3DDDIARG_TEXBLT1 tex = {
         .hSrcResource = src.hResource, .hDstResource = dst.hResource,

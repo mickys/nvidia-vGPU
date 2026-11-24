@@ -394,10 +394,50 @@ static HRESULT APIENTRY blt(HANDLE device, const D3DDDIARG_BLT *args)
         return E_INVALIDARG;
     const D3DDDIBOX box = rect_box(&args->SrcRect);
     const D3DDDIBOX dst = rect_box(&args->DstRect);
-    if (args->Flags.Value || dst.Right - dst.Left != box.Right - box.Left ||
-        dst.Bottom - dst.Top != box.Bottom - box.Top)
+    if (args->Flags.Value)
         return D3DERR_NOTAVAILABLE;
-    return copy_box(device, args->hDstResource, args->hSrcResource, dst.Left, dst.Top, 0, &box, FALSE);
+    if (args->SrcRect.left < 0 || args->SrcRect.top < 0 ||
+        args->DstRect.left < 0 || args->DstRect.top < 0 ||
+        args->SrcRect.right <= args->SrcRect.left ||
+        args->SrcRect.bottom <= args->SrcRect.top ||
+        args->DstRect.right <= args->DstRect.left ||
+        args->DstRect.bottom <= args->DstRect.top)
+        return E_INVALIDARG;
+    const UINT src_width = box.Right - box.Left, src_height = box.Bottom - box.Top;
+    const UINT dst_width = dst.Right - dst.Left, dst_height = dst.Bottom - dst.Top;
+    if (src_width == dst_width && src_height == dst_height)
+        return copy_box(device, args->hDstResource, args->hSrcResource,
+                        dst.Left, dst.Top, 0, &box, FALSE);
+
+    const osvgpu_d3d9_resource *src = find_resource(device, args->hSrcResource);
+    osvgpu_d3d9_resource *target = find_resource(device, args->hDstResource);
+    if (!src || !target || src->locked || target->locked ||
+        src->buffer || target->buffer || src->volume || target->volume ||
+        src->format != target->format || !box_fits(src, &box) || !box_fits(target, &dst))
+        return E_INVALIDARG;
+    if (!src->pixels || !target->pixels)
+        return D3DERR_NOTAVAILABLE;
+
+    /* A snapshot also handles an overlapping blit within one surface. */
+    const SIZE_T row_bytes = (SIZE_T)src_width * src->bytes_per_element;
+    if (row_bytes > (SIZE_T)-1 / src_height)
+        return E_OUTOFMEMORY;
+    BYTE *snapshot = HeapAlloc(GetProcessHeap(), 0, row_bytes * src_height);
+    if (!snapshot)
+        return E_OUTOFMEMORY;
+    for (UINT y = 0; y < src_height; ++y)
+        memcpy(snapshot + y * row_bytes, pixel_at(src, box.Left, box.Top + y, 0), row_bytes);
+    for (UINT y = 0; y < dst_height; ++y) {
+        const UINT sy = (UINT)((UINT64)y * src_height / dst_height);
+        for (UINT x = 0; x < dst_width; ++x) {
+            const UINT sx = (UINT)((UINT64)x * src_width / dst_width);
+            memcpy(pixel_at(target, dst.Left + x, dst.Top + y, 0),
+                   snapshot + sy * row_bytes + sx * src->bytes_per_element,
+                   src->bytes_per_element);
+        }
+    }
+    HeapFree(GetProcessHeap(), 0, snapshot);
+    return S_OK;
 }
 
 #if D3D_UMD_INTERFACE_VERSION >= D3D_UMD_INTERFACE_VERSION_WIN8
