@@ -2,6 +2,8 @@
 
 ## 2026-11-24
 
+- Integrated D3D11 callback table construction in `ac16880` (`4a1138bbe84139f20bb1f69270335048b5ff632b398b1c6aa0a054c5bf396de8`). Enabled shipping UMD and private Wine fixture passed slot, guard, relocation, and device-create checks. Public FL11 admission remains unavailable.
+
 - Integrated OpenGL local viewer lighting state in `844f5ff` (`58d79a7b4b1ffa91a20be35792322c403ccdb4c10270c7287326cadffe0e3cbd`). Integrated ICD, fixture, and private Wine state replay passed. Review approved the source math within the implemented range; numeric pixel output remains unqualified.
 
 - Integrated A8 ColorFill host oracle in `0501a68` (`53572c8ebed23739161c4beb7b2f9eb96bf46987e12be91a2688433b39f48dc3`). Native host build and 32-bit alpha corruption checks passed. This is tooling evidence; driver A8 and guest pixels remain unqualified.

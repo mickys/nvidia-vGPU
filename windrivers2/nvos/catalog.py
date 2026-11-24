@@ -217,6 +217,9 @@ row[5:]=['Integrated production DLL replay','./evidence.html#accepted-patches']
 checkpoint('Direct3D 9','D3D9 DDI pfnColorFill (partial X8R8G8B8 rectangle)','Integrated KMD, UMD, C6 callback, packet, and exported D3D9 DDI offline replay passed partial rectangle fill and readback coexistence; native pixels remain unverified.','Offline pass')
 row=catalog['Direct3D 9']['rows']['D3D9 DDI pfnColorFill (partial X8R8G8B8 rectangle)']
 row[5:]=['Integrated offline replay','./evidence.html#accepted-patches']
+checkpoint('Direct3D 11','D3D11 callback table construction prerequisite','Enabled shipping UMD fixture passed D3D11 callback table slot, guard, relocation and device-create controls offline; public FL11 admission remains unavailable.','Offline pass')
+row=catalog['Direct3D 11']['rows']['D3D11 callback table construction prerequisite']
+row[5:]=['Integrated UMD fixture','./evidence.html#accepted-patches']
 checkpoint('Direct3D 10','Typed copy compatibility replay','Published DDI fixture passed 24 typed full and boxed copies and rejected 24 cross-family copies; no new production format admission.','Offline pass')
 row=catalog['Direct3D 10']['rows']['Typed copy compatibility replay']
 row[5:]=['Integrated production UMD fixture','./evidence.html#accepted-patches']
