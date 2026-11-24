@@ -28,6 +28,23 @@ static BOOL expect_indexed;
 static UINT indexed_submitted,expected_index_format;
 static INT expected_base_vertex;
 static osvgpu_umd_device *test_device;
+static BYTE indirect_bytes[64];
+static unsigned indirect_locks, indirect_unlocks;
+static HRESULT APIENTRY lock_indirect(HANDLE handle, D3DDDICB_LOCK *lock)
+{
+    (void)handle;
+    assert(lock->hAllocation == 112 && lock->Flags.ReadOnly);
+    lock->pData = indirect_bytes;
+    ++indirect_locks;
+    return S_OK;
+}
+static HRESULT APIENTRY unlock_indirect(HANDLE handle, const D3DDDICB_UNLOCK *unlock)
+{
+    (void)handle;
+    assert(unlock->NumAllocations == 1 && *unlock->phAllocations == 112);
+    ++indirect_unlocks;
+    return S_OK;
+}
 static HRESULT APIENTRY capture_render(HANDLE handle,D3DDDICB_RENDER *render)
 {
     (void)handle;
@@ -2595,13 +2612,15 @@ static void test_d3d11_constructed_table(void)
     assert(guarded.funcs.pfnCreateDepthStencilView == osvgpu_create_dsv_11);
     assert(guarded.funcs.pfnSetRenderTargets == osvgpu_set_render_targets_11);
     assert(guarded.funcs.pfnSetResourceMinLOD == osvgpu_set_resource_min_lod);
+    assert(guarded.funcs.pfnDrawInstancedIndirect == osvgpu_draw_instanced_indirect);
+    assert(guarded.funcs.pfnDrawIndexedInstancedIndirect == osvgpu_draw_indexed_instanced_indirect);
     assert(!guarded.funcs.pfnDispatch && !guarded.funcs.pfnCreateUnorderedAccessView);
     size_t installed = 0;
     uintptr_t slots[150];
     _Static_assert(sizeof(slots) == sizeof(guarded.funcs), "slot extent");
     memcpy(slots, &guarded.funcs, sizeof(slots));
     for (size_t i = 0; i < 150; ++i) installed += slots[i] != 0;
-    assert(installed == 99);
+    assert(installed == 101);
     for (size_t i = 146; i < 150; ++i) assert(slots[i] == 0);
     printf("Constructed 11.0 table: %zu/150 callbacks; build-2 recycle tail empty\n", installed);
     UINT support = 0;
@@ -2739,6 +2758,23 @@ static void test_dynamic_discard(D3D10DDI_HADAPTER adapter,
     const D3D10DDI_HRESOURCE buffer = {&resource};
     resource11_allocs = resource11_frees = resource11_errors = 0;
     resource11_allocate_result = S_OK;
+
+    D3D10DDI_MIPINFO indirect_mip = {64, 1, 1, 64, 1, 1};
+    D3D11DDIARG_CREATERESOURCE indirect_desc = {
+        .pMipInfoList = &indirect_mip, .ResourceDimension = D3D10DDIRESOURCE_BUFFER,
+        .Usage = D3D10_DDI_USAGE_DEFAULT, .Format = DXGI_FORMAT_UNKNOWN,
+        .MiscFlags = D3D11_DDI_RESOURCE_MISC_DRAWINDIRECT_ARGS,
+        .SampleDesc = {1, 0}, .MipLevels = 1, .ArraySize = 1,
+    };
+    assert(resource_table.pfnCalcPrivateResourceSize(handle, &indirect_desc) == sizeof(osvgpu_umd_resource));
+    indirect_desc.ResourceDimension = D3D10DDIRESOURCE_TEXTURE2D;
+    assert(resource_table.pfnCalcPrivateResourceSize(handle, &indirect_desc) == (SIZE_T)-1);
+    indirect_desc.ResourceDimension = D3D10DDIRESOURCE_BUFFER;
+    indirect_desc.MiscFlags |= D3D10_DDI_RESOURCE_MISC_SHARED;
+    assert(resource_table.pfnCalcPrivateResourceSize(handle, &indirect_desc) == (SIZE_T)-1);
+    indirect_desc.MiscFlags = D3D11_DDI_RESOURCE_MISC_DRAWINDIRECT_ARGS;
+    indirect_desc.BindFlags = D3D10_DDI_BIND_VERTEX_BUFFER;
+    assert(resource_table.pfnCalcPrivateResourceSize(handle, &indirect_desc) == (SIZE_T)-1);
     discard_renders = discard_locks = discard_unlocks = 0;
     discard_gpu_busy = discard_null_data = FALSE;
     discard_lock_result = S_OK;
@@ -3985,6 +4021,63 @@ int main(int argc, char **argv)
     assert(submitted==2 && device.last_error==S_OK);
     osvgpu_draw_instanced(h,3,1,2,1);
     assert(submitted==3 && device.last_error==S_OK);
+    /* The indirect callbacks decode the synchronized runtime allocation and
+     * submit the same packet as the direct entrypoints. */
+    callbacks.pfnLockCb = lock_indirect;
+    callbacks.pfnUnlockCb = unlock_indirect;
+    osvgpu_umd_resource arguments = {0};
+    arguments.magic = OSVGPU_UMD_RESOURCE_HANDLE_MAGIC;
+    arguments.device = &device;
+    arguments.allocated = TRUE;
+    arguments.allocation = 112;
+    arguments.desc.flags = OSVGPU_UMD_RESOURCE_BUFFER;
+    arguments.desc.width = sizeof(indirect_bytes);
+    arguments.usage = D3D10_DDI_USAGE_DEFAULT;
+    arguments.misc_flags = D3D11_DDI_RESOURCE_MISC_DRAWINDIRECT_ARGS;
+    D3D10DDI_HRESOURCE indirect_handle = {&arguments};
+    UINT plain_args[4] = {3, 1, 2, 1};
+    memset(indirect_bytes, 0xa5, sizeof(indirect_bytes));
+    memcpy(indirect_bytes + 8, plain_args, sizeof(plain_args));
+    BYTE direct_packet[sizeof(command)];
+    osvgpu_draw_instanced(h, 3, 1, 2, 1);
+    memcpy(direct_packet, command, sizeof(command));
+    unsigned before = submitted;
+    osvgpu_draw_instanced_indirect(h, indirect_handle, 8);
+    assert(submitted == before + 1 && indirect_locks == 1 && indirect_unlocks == 1);
+    assert(!memcmp(direct_packet, command, sizeof(command)));
+    UINT indexed_args[5] = {3, 1, 2, (UINT)-3, 1};
+    memcpy(indirect_bytes + 12, indexed_args, sizeof(indexed_args));
+    expected_base_vertex = -3;
+    expected_index_format = DXGI_FORMAT_R16_UINT;
+    osvgpu_index_buffer(h,index_handle,DXGI_FORMAT_R16_UINT,4);
+    expect_indexed = TRUE;
+    osvgpu_draw_indexed_instanced(h, 3, 1, 2, -3, 1);
+    memcpy(direct_packet, command, sizeof(command));
+    unsigned indexed_before = indexed_submitted;
+    osvgpu_draw_indexed_instanced_indirect(h, indirect_handle, 12);
+    assert(indexed_submitted == indexed_before + 1 && indirect_locks == 2 && indirect_unlocks == 2);
+    assert(!memcmp(direct_packet, command, sizeof(command)));
+    /* A zero count or zero instance count reads only its own argument record
+     * and submits nothing; offsets and foreign handles fail before locking. */
+    indexed_args[0] = 0;
+    memcpy(indirect_bytes + 12, indexed_args, sizeof(indexed_args));
+    osvgpu_draw_indexed_instanced_indirect(h, indirect_handle, 12);
+    assert(indexed_submitted == indexed_before + 1 && indirect_locks == 3);
+    plain_args[1] = 0;
+    memcpy(indirect_bytes + 8, plain_args, sizeof(plain_args));
+    osvgpu_draw_instanced_indirect(h, indirect_handle, 8);
+    assert(indirect_locks == 4 && submitted == before + 1);
+    arguments.device = NULL;
+    osvgpu_draw_instanced_indirect(h, indirect_handle, 8);
+    assert(FAILED(device.last_error) && indirect_locks == 4);
+    arguments.device = &device; device.last_error = S_OK;
+    osvgpu_draw_instanced_indirect(h, indirect_handle, 1);
+    assert(FAILED(device.last_error) && indirect_locks == 4);
+    device.last_error = S_OK;
+    osvgpu_draw_indexed_instanced_indirect(h, indirect_handle, 48);
+    assert(FAILED(device.last_error) && indirect_locks == 4);
+    callbacks.pfnLockCb = NULL;
+    callbacks.pfnUnlockCb = NULL;
     device.last_error=S_OK;submitted=1;indexed_submitted=2;expect_indexed=TRUE;
     assert(osvgpu_build_draw_internal(&device,UINT_MAX,2,TRUE,0,1,0)==DXGI_ERROR_UNSUPPORTED);
     assert(indexed_submitted==2);

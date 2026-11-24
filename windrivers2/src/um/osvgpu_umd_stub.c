@@ -1802,6 +1802,8 @@ static void __attribute__((used)) osvgpu_init_11_table(D3D11DDI_DEVICEFUNCS *fun
     osvgpu_set_dsv_callbacks_11(functions);
     osvgpu_set_resource_callbacks_11(functions);
     osvgpu_set_om_callbacks_11(functions);
+    functions->pfnDrawInstancedIndirect = osvgpu_draw_instanced_indirect;
+    functions->pfnDrawIndexedInstancedIndirect = osvgpu_draw_indexed_instanced_indirect;
 }
 
 static BOOL osvgpu_supports_device_interface(UINT interface_version)
@@ -3012,7 +3014,8 @@ static BOOL osvgpu_translate_resource_11(const D3D11DDIARG_CREATERESOURCE *args,
 {
     const UINT clamp = D3D11_DDI_RESOURCE_MISC_RESOURCE_CLAMP;
     const UINT misc = D3D10_DDI_RESOURCE_AUTO_GEN_MIP_MAP |
-        D3D10_DDI_RESOURCE_MISC_SHARED | D3D10_DDI_RESOURCE_MISC_DISCARD_ON_PRESENT | clamp;
+        D3D10_DDI_RESOURCE_MISC_SHARED | D3D10_DDI_RESOURCE_MISC_DISCARD_ON_PRESENT |
+        D3D11_DDI_RESOURCE_MISC_DRAWINDIRECT_ARGS | clamp;
     if (!args || args->ByteStride ||
         (args->BindFlags & ~(D3D10_DDI_BIND_MASK & ~D3D10_DDI_BIND_STREAM_OUTPUT)) ||
         (args->MapFlags & ~D3D10_DDI_CPU_ACCESS_MASK) || (args->MiscFlags & ~misc) ||
@@ -3030,6 +3033,11 @@ static BOOL osvgpu_translate_resource_11(const D3D11DDIARG_CREATERESOURCE *args,
         return FALSE;
 
     const BOOL buffer = args->ResourceDimension == D3D10DDIRESOURCE_BUFFER;
+    if (args->MiscFlags & D3D11_DDI_RESOURCE_MISC_DRAWINDIRECT_ARGS) {
+        if (!buffer || args->MiscFlags != D3D11_DDI_RESOURCE_MISC_DRAWINDIRECT_ARGS ||
+            args->Usage != D3D10_DDI_USAGE_DEFAULT || args->BindFlags || args->MapFlags)
+            return FALSE;
+    }
     switch (args->ResourceDimension) {
     case D3D10DDIRESOURCE_BUFFER:
         if (args->MipLevels != 1 || args->ArraySize != 1 || args->pPrimaryDesc ||
@@ -3089,7 +3097,7 @@ static BOOL osvgpu_translate_resource_11(const D3D11DDIARG_CREATERESOURCE *args,
         .Usage = args->Usage,
         .BindFlags = args->BindFlags,
         .MapFlags = args->MapFlags,
-        .MiscFlags = args->MiscFlags & ~clamp,
+        .MiscFlags = args->MiscFlags & ~(clamp | D3D11_DDI_RESOURCE_MISC_DRAWINDIRECT_ARGS),
         .Format = args->Format,
         .SampleDesc = args->SampleDesc,
         .MipLevels = args->MipLevels,

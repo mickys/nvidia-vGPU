@@ -967,3 +967,61 @@ static void APIENTRY osvgpu_draw_indexed_instanced(D3D10DDI_HDEVICE handle,
 static void APIENTRY osvgpu_draw_instanced(D3D10DDI_HDEVICE handle,
     UINT count,UINT instances,UINT first,UINT first_instance)
 {osvgpu_draw_instances(handle,count,instances,first,0,first_instance,FALSE);}
+
+/* Read the runtime allocation after earlier GPU writes have completed. The
+ * private CPU shadow is not authoritative for a GPU-produced argument buffer. */
+static HRESULT osvgpu_read_indirect_args(osvgpu_umd_device *device,
+    D3D10DDI_HRESOURCE handle, UINT offset, void *out, UINT bytes)
+{
+    osvgpu_umd_resource *resource = osvgpu_resource_from_handle(handle);
+    if (!device || !resource || resource->device != device || !resource->allocated ||
+        !resource->allocation || resource->mapped ||
+        resource->desc.flags != OSVGPU_UMD_RESOURCE_BUFFER ||
+        resource->usage != D3D10_DDI_USAGE_DEFAULT ||
+        resource->misc_flags != D3D11_DDI_RESOURCE_MISC_DRAWINDIRECT_ARGS ||
+        (offset & 3u) || offset > resource->desc.width ||
+        bytes > resource->desc.width - offset || !device->callbacks ||
+        !device->callbacks->pfnLockCb || !device->callbacks->pfnUnlockCb)
+        return E_INVALIDARG;
+    HRESULT status = osvgpu_submit_pending_render(device);
+    if (FAILED(status)) return status;
+    D3DDDICB_LOCK lock = {0};
+    lock.hAllocation = resource->allocation;
+    lock.Flags.LockEntire = TRUE;
+    lock.Flags.ReadOnly = TRUE;
+    status = device->callbacks->pfnLockCb(device->runtime_device.handle, &lock);
+    if (FAILED(status)) return status;
+    if (lock.pData) memcpy(out, (const BYTE *)lock.pData + offset, bytes);
+    else status = E_FAIL;
+    D3DDDICB_UNLOCK unlock = {0};
+    unlock.NumAllocations = 1;
+    unlock.phAllocations = &lock.hAllocation;
+    HRESULT unlock_status = device->callbacks->pfnUnlockCb(device->runtime_device.handle, &unlock);
+    if (SUCCEEDED(status)) status = unlock_status;
+    return status;
+}
+
+static void osvgpu_draw_indirect(D3D10DDI_HDEVICE handle,
+    D3D10DDI_HRESOURCE arguments, UINT offset, BOOL indexed)
+{
+    osvgpu_umd_device *device = osvgpu_device_from_handle(handle);
+    if (!device) return;
+    UINT words[5] = {0};
+    HRESULT status = osvgpu_read_indirect_args(device, arguments, offset, words,
+        indexed ? 20u : 16u);
+    if (FAILED(status)) {
+        osvgpu_shader_error_at(device, status, __FILE__, __LINE__);
+        return;
+    }
+    if (indexed)
+        osvgpu_draw_indexed_instanced(handle, words[0], words[1], words[2],
+            (INT)words[3], words[4]);
+    else
+        osvgpu_draw_instanced(handle, words[0], words[1], words[2], words[3]);
+}
+static void APIENTRY osvgpu_draw_indexed_instanced_indirect(D3D10DDI_HDEVICE handle,
+    D3D10DDI_HRESOURCE arguments, UINT offset)
+{ osvgpu_draw_indirect(handle, arguments, offset, TRUE); }
+static void APIENTRY osvgpu_draw_instanced_indirect(D3D10DDI_HDEVICE handle,
+    D3D10DDI_HRESOURCE arguments, UINT offset)
+{ osvgpu_draw_indirect(handle, arguments, offset, FALSE); }
