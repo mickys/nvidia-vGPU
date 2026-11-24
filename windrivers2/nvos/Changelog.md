@@ -1,5 +1,22 @@
 # Changelog
 
+## OpenCL · Portable discovery qualification tests
+
+Commit timestamp: 2026-11-24T22:36:20+02:00 · `2928c94`
+
+Relocated private Linux and Windows builds passed with -Werror. Direct ICD replay checked platform metadata, invalid platform and device arguments, unknown extensions and ICD pointer equality; the public Linux loader returned -1001 with no vendor and found one platform with zero devices with the vendor file. The returned extension pointer was compared, not invoked; no compute device or kernel execution is qualified.
+
+Affected catalog rows:
+
+- [OpenCL · Platform discovery and zero-device contract](https://nowlive.ro/nvos/#row=OpenCL/Platform%20discovery%20and%20zero-device%20contract)
+- [OpenCL · clGetPlatformIDs](https://nowlive.ro/nvos/#row=OpenCL/clGetPlatformIDs)
+- [OpenCL · clGetPlatformInfo](https://nowlive.ro/nvos/#row=OpenCL/clGetPlatformInfo)
+- [OpenCL · clGetDeviceIDs](https://nowlive.ro/nvos/#row=OpenCL/clGetDeviceIDs)
+- [OpenCL · clGetDeviceInfo](https://nowlive.ro/nvos/#row=OpenCL/clGetDeviceInfo)
+- [OpenCL · clGetExtensionFunctionAddressForPlatform](https://nowlive.ro/nvos/#row=OpenCL/clGetExtensionFunctionAddressForPlatform)
+- [OpenCL · clGetExtensionFunctionAddress](https://nowlive.ro/nvos/#row=OpenCL/clGetExtensionFunctionAddress)
+- [OpenCL · clIcdGetPlatformIDsKHR](https://nowlive.ro/nvos/#row=OpenCL/clIcdGetPlatformIDsKHR)
+
 ## OpenGL · Bounded material integer query
 
 Commit timestamp: 2026-11-24T22:33:05+02:00 · `948e6ae`
