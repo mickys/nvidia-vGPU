@@ -33,8 +33,10 @@ a shared object and substitutes an ELF library path in the manifest.
 DXGI enumerates WDDM adapter candidates for the loader's LUID-specific
 callback. Candidates must match both LUID halves and the OSVGPU PCI
 identity, exclude software adapters, and carry the OSVGPU description.
-Both Vulkan enumeration paths return zero devices even on a matching
-adapter. The ICD advertises zero instance/device extensions and layers.
+Both ordinary Vulkan enumeration paths return zero devices even on a matching
+adapter. The ICD advertises VK_KHR_get_physical_device_properties2 as an
+instance extension and no instance layers; this metadata does not expose a
+physical device.
 
 Before exposing a physical device, implement and qualify the Vulkan 1.0
 device and queue contract on the selected WDDM LUID. The first execution
@@ -54,13 +56,21 @@ opens the selected LUID, verifies the miniport identity and buffer-copy feature,
 creates a KMT device and a Vulkan-hint context on node zero, and requires a
 command buffer and two allocation-list slots. The controlled KMT fixture tests
 success, feature rejection, short context buffers, and cleanup; the existing
-private probe then submits and reads back a copy through that queue. This is
-queue infrastructure, not a public `VkDevice`.
+private probe then submits and reads back a copy through that queue. The typed
+controlled physical-device handle now admits one transfer queue on that private
+path. It retains command/allocation views through context lifetime, copies the
+caller allocator, and frees each caller device allocation once, including a
+partial-create failure. No ordinary public enumeration exposes this handle.
 
-Public physical-device enumeration remains empty. Publishing a device depends
-on persistent queue and memory ownership, Vulkan command and synchronization
-semantics, accurate queue/memory/format/limit queries, and loader-level execution
-qualification. `vkCreateDevice` continues to fail while those contracts are absent.
+Public physical-device enumeration remains empty. The controlled typed path
+permits `vkCreateDevice`, `vkDestroyDevice`, `vkGetDeviceQueue` and
+`vkGetDeviceQueue2` for one private transfer queue after adapter qualification;
+`vkGetDeviceProcAddr` exposes the destroy and queue getters, not `vkQueueSubmit`.
+A failed teardown is retried on a later valid create; without another create,
+pending KMT state remains until process exit. Module-pin failure was not tested,
+so unload safety in that failure case is unverified. Public device admission and
+native GPU execution still need Vulkan command and synchronization semantics,
+accurate queue/memory/format/limit queries, and loader-level execution evidence.
 
 ## Private WDDM queue probe
 

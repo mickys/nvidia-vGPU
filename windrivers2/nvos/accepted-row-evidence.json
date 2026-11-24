@@ -89,12 +89,42 @@
     {
       "api": "Vulkan",
       "name": "vkCreateDevice",
-      "description": "A guarded private transfer queue opener passed offline, but public vkCreateDevice remains unsupported without qualified device ownership, memory, command and synchronization contracts. Project evidence: Allocation-list boundary replay covers a private WDDM queue prerequisite only; public vkCreateDevice remains blocked. Project evidence: Private transfer queue lifetime replay does not admit a public VkDevice; public vkCreateDevice remains blocked."
+      "description": "A guarded private transfer queue opener passed offline, but public vkCreateDevice remains unsupported without qualified device ownership, memory, command and synchronization contracts. Project evidence: Allocation-list boundary replay covers a private WDDM queue prerequisite only; public vkCreateDevice remains blocked. Project evidence: Private transfer queue lifetime replay does not admit a public VkDevice; public vkCreateDevice remains blocked. Project evidence: Controlled typed Windows fixture admitted one transfer queue only through a private physical-device handle after WDDM copy probe; ordinary public enumeration remains zero, so public VkDevice admission is unqualified."
     },
     {
       "api": "Vulkan",
       "name": "Guarded WDDM transfer queue opener",
-      "description": "Private WDDM fixture passed exact adapter identity and buffer-copy gates, command/allocation capacity, ordered CPU readback, teardown and retry. Public Vulkan physical-device enumeration remains zero. Project evidence: Private WDDM fixture rejected allocation-list sizes zero and one before submission, then accepted a valid two-slot recovery; no public device admission. Project evidence: Private WDDM replay retained command and allocation-list views across failed context teardown and cleared them at terminal teardown; no public device admission."
+      "description": "Private WDDM fixture passed exact adapter identity and buffer-copy gates, command/allocation capacity, ordered CPU readback, teardown and retry. Public Vulkan physical-device enumeration remains zero. Project evidence: Private WDDM fixture rejected allocation-list sizes zero and one before submission, then accepted a valid two-slot recovery; no public device admission. Project evidence: Private WDDM replay retained command and allocation-list views across failed context teardown and cleared them at terminal teardown; no public device admission. Project evidence: Controlled typed WDDM fixture passed distinct simultaneous devices, one stable transfer queue each, caller allocator ownership through partial failure and teardown retry, and rotated backend views after Render. Public enumeration stays zero; module-pin failure untested."
+    },
+    {
+      "api": "Vulkan",
+      "name": "vkEnumeratePhysicalDevices",
+      "description": "A guarded private transfer queue opener passed offline; the production ICD still enumerates zero physical devices, so no public physical-device result is qualified. Project evidence: Ordinary direct ICD enumeration remains zero after controlled typed device/queue replay; no public physical device is advertised."
+    },
+    {
+      "api": "Vulkan",
+      "name": "vkDestroyDevice",
+      "description": "Destroy Device · VK_BASE_VERSION_1_0 (device, pAllocator) Project evidence: Controlled typed Windows fixture freed each caller device allocation once and retried pending backend cleanup on a later valid create; module-pin failure untested."
+    },
+    {
+      "api": "Vulkan",
+      "name": "vkGetDeviceQueue",
+      "description": "Get Device Queue · VK_BASE_VERSION_1_0 (device, queueFamilyIndex, queueIndex, pQueue) Project evidence: Controlled typed Windows fixture returned the stable single queue for family/index zero and rejected invalid family/index; no public enumerated device."
+    },
+    {
+      "api": "Vulkan",
+      "name": "vkGetDeviceQueue2",
+      "description": "Get Device Queue2 · VK_BASE_VERSION_1_1 (device, pQueueInfo, pQueue) Project evidence: Controlled typed Windows fixture returned the stable single queue for valid VkDeviceQueueInfo2 and rejected invalid family/index/count; no public enumerated device."
+    },
+    {
+      "api": "Vulkan",
+      "name": "vkGetDeviceProcAddr",
+      "description": "Get Device Proc Addr · VK_BASE_VERSION_1_0 (device, pName) Project evidence: Controlled typed Windows fixture exposed destroy and queue getter addresses but not vkQueueSubmit; public device execution remains unqualified."
+    },
+    {
+      "api": "Vulkan",
+      "name": "vkQueueSubmit",
+      "description": "Queue Submit · VK_BASE_VERSION_1_0 (queue, submitCount, pSubmits, fence) The ICD exposes zero physical devices. Project evidence: Controlled typed queue has no vkQueueSubmit dispatch; native GPU execution remains unqualified."
     }
   ]
 }

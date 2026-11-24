@@ -1,5 +1,22 @@
 # Changelog
 
+## Vulkan · Controlled typed device and queue ownership
+
+Commit timestamp: 2026-11-24T23:09:46+02:00 · `1a42fca`
+
+Private Windows WDDM fixture passed controlled device creation, one stable transfer queue, distinct simultaneous devices, caller allocator lifetime, failed teardown retry and partial-create cleanup. Direct ICD replay passed and ordinary physical-device enumeration remains zero. vkGetDeviceProcAddr exposes destroy and queue getters, not vkQueueSubmit; module-pin failure and native GPU execution remain unverified.
+
+Affected catalog rows:
+
+- [Vulkan · Guarded WDDM transfer queue opener](https://nowlive.ro/nvos/#row=Vulkan/Guarded%20WDDM%20transfer%20queue%20opener)
+- [Vulkan · vkEnumeratePhysicalDevices](https://nowlive.ro/nvos/#row=Vulkan/vkEnumeratePhysicalDevices)
+- [Vulkan · vkCreateDevice](https://nowlive.ro/nvos/#row=Vulkan/vkCreateDevice)
+- [Vulkan · vkDestroyDevice](https://nowlive.ro/nvos/#row=Vulkan/vkDestroyDevice)
+- [Vulkan · vkGetDeviceQueue](https://nowlive.ro/nvos/#row=Vulkan/vkGetDeviceQueue)
+- [Vulkan · vkGetDeviceQueue2](https://nowlive.ro/nvos/#row=Vulkan/vkGetDeviceQueue2)
+- [Vulkan · vkGetDeviceProcAddr](https://nowlive.ro/nvos/#row=Vulkan/vkGetDeviceProcAddr)
+- [Vulkan · vkQueueSubmit](https://nowlive.ro/nvos/#row=Vulkan/vkQueueSubmit)
+
 ## Vulkan · Private transfer queue lifetime
 
 Commit timestamp: 2026-11-24T23:01:34+02:00 · `756fab1`
