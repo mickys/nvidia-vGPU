@@ -3144,6 +3144,46 @@ void APIENTRY color3ub(GLubyte r, GLubyte g, GLubyte b)
     color4ub(r, g, b, 255);
 }
 
+template<typename T>
+GLfloat color_component(T value)
+{
+    if constexpr (std::is_floating_point_v<T>)
+        return static_cast<GLfloat>(value);
+    else if constexpr (std::is_signed_v<T>) {
+        constexpr double maximum = static_cast<double>(std::numeric_limits<T>::max());
+        return static_cast<GLfloat>((static_cast<double>(value) + 0.5) / (maximum + 0.5));
+    } else
+        return static_cast<GLfloat>(static_cast<double>(value) /
+                                     static_cast<double>(std::numeric_limits<T>::max()));
+}
+
+template<typename T, unsigned N>
+void color_values(const T *v)
+{
+    color4f(color_component(v[0]), color_component(v[1]),
+            color_component(v[2]), N == 4 ? color_component(v[N - 1]) : 1.0f);
+}
+
+template<typename T, unsigned N>
+void APIENTRY color_scalar(T r, T g, T b, T a)
+{
+    const T values[] = {r, g, b, a};
+    color_values<T, N>(values);
+}
+
+template<typename T>
+void APIENTRY color3_scalar(T r, T g, T b)
+{
+    const T values[] = {r, g, b};
+    color_values<T, 3>(values);
+}
+
+template<typename T, unsigned N>
+void APIENTRY color_vector(const T *v)
+{
+    color_values<T, N>(v);
+}
+
 template<typename Scalar>
 void APIENTRY fog_coord_scalar(Scalar coordinate)
 {
@@ -6175,6 +6215,31 @@ const osvgpu_gl_dispatch &dispatch()
         entries.slots[OSVGPU_GL_DELETE_LISTS] = surface_guarded_proc<delete_lists>();
         entries.slots[OSVGPU_GL_GEN_LISTS] = surface_guarded_proc<gen_lists>();
         entries.slots[OSVGPU_GL_IS_LIST] = surface_guarded_proc<is_list>();
+        entries.slots[OSVGPU_GL_COLOR3B] = surface_guarded_proc<color3_scalar<GLbyte>>();
+        entries.slots[OSVGPU_GL_COLOR3BV] = surface_guarded_proc<color_vector<GLbyte, 3>>();
+        entries.slots[OSVGPU_GL_COLOR4B] = surface_guarded_proc<color_scalar<GLbyte, 4>>();
+        entries.slots[OSVGPU_GL_COLOR4BV] = surface_guarded_proc<color_vector<GLbyte, 4>>();
+        entries.slots[OSVGPU_GL_COLOR3D] = surface_guarded_proc<color3_scalar<GLdouble>>();
+        entries.slots[OSVGPU_GL_COLOR3DV] = surface_guarded_proc<color_vector<GLdouble, 3>>();
+        entries.slots[OSVGPU_GL_COLOR4D] = surface_guarded_proc<color_scalar<GLdouble, 4>>();
+        entries.slots[OSVGPU_GL_COLOR4DV] = surface_guarded_proc<color_vector<GLdouble, 4>>();
+        entries.slots[OSVGPU_GL_COLOR3I] = surface_guarded_proc<color3_scalar<GLint>>();
+        entries.slots[OSVGPU_GL_COLOR3IV] = surface_guarded_proc<color_vector<GLint, 3>>();
+        entries.slots[OSVGPU_GL_COLOR4I] = surface_guarded_proc<color_scalar<GLint, 4>>();
+        entries.slots[OSVGPU_GL_COLOR4IV] = surface_guarded_proc<color_vector<GLint, 4>>();
+        entries.slots[OSVGPU_GL_COLOR3S] = surface_guarded_proc<color3_scalar<GLshort>>();
+        entries.slots[OSVGPU_GL_COLOR3SV] = surface_guarded_proc<color_vector<GLshort, 3>>();
+        entries.slots[OSVGPU_GL_COLOR4S] = surface_guarded_proc<color_scalar<GLshort, 4>>();
+        entries.slots[OSVGPU_GL_COLOR4SV] = surface_guarded_proc<color_vector<GLshort, 4>>();
+        entries.slots[OSVGPU_GL_COLOR3UBV] = surface_guarded_proc<color_vector<GLubyte, 3>>();
+        entries.slots[OSVGPU_GL_COLOR3UI] = surface_guarded_proc<color3_scalar<GLuint>>();
+        entries.slots[OSVGPU_GL_COLOR3UIV] = surface_guarded_proc<color_vector<GLuint, 3>>();
+        entries.slots[OSVGPU_GL_COLOR4UI] = surface_guarded_proc<color_scalar<GLuint, 4>>();
+        entries.slots[OSVGPU_GL_COLOR4UIV] = surface_guarded_proc<color_vector<GLuint, 4>>();
+        entries.slots[OSVGPU_GL_COLOR3US] = surface_guarded_proc<color3_scalar<GLushort>>();
+        entries.slots[OSVGPU_GL_COLOR3USV] = surface_guarded_proc<color_vector<GLushort, 3>>();
+        entries.slots[OSVGPU_GL_COLOR4US] = surface_guarded_proc<color_scalar<GLushort, 4>>();
+        entries.slots[OSVGPU_GL_COLOR4USV] = surface_guarded_proc<color_vector<GLushort, 4>>();
         entries.slots[OSVGPU_GL_COLOR3FV] = surface_guarded_proc<color3fv>();
         entries.slots[OSVGPU_GL_COLOR4UBV] = surface_guarded_proc<color4ubv>();
         entries.slots[OSVGPU_GL_COLOR_POINTER] = surface_guarded_proc<array_pointer<array_color>>();
