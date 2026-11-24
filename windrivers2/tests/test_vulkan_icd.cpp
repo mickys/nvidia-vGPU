@@ -154,8 +154,16 @@ int main(int argc, char **argv)
                                 "vkEnumerateInstanceLayerProperties");
         CHECK(version && extensions && layers);
         CHECK(version(&value) == VK_SUCCESS && value == VK_API_VERSION_1_0);
-        CHECK(extensions(nullptr, &value, nullptr) == VK_SUCCESS && value == 0);
+        CHECK(extensions(nullptr, &value, nullptr) == VK_SUCCESS && value == 1);
         CHECK(extensions("missing", &value, nullptr) == VK_ERROR_LAYER_NOT_PRESENT);
+        VkExtensionProperties extension{};
+        value = 0;
+        CHECK(extensions(nullptr, &value, &extension) == VK_INCOMPLETE && value == 0);
+        value = 1;
+        CHECK(extensions(nullptr, &value, &extension) == VK_SUCCESS && value == 1);
+        CHECK(std::strcmp(extension.extensionName,
+                          VK_KHR_GET_PHYSICAL_DEVICE_PROPERTIES_2_EXTENSION_NAME) == 0);
+        CHECK(extension.specVersion == VK_KHR_GET_PHYSICAL_DEVICE_PROPERTIES_2_SPEC_VERSION);
         value = 1;
         CHECK(layers(&value, nullptr) == VK_SUCCESS && value == 0);
         for (uint32_t version_request : {
@@ -190,9 +198,11 @@ int main(int argc, char **argv)
     if (direct) {
         CHECK(!gipa(instance, "vkCreateWin32SurfaceKHR"));
         CHECK(!gipa(instance, "vkGetPhysicalDeviceProperties2"));
+        CHECK(!gipa(instance, "vkGetPhysicalDeviceProperties2KHR"));
         const auto pdpa = GET(vk_icdGetPhysicalDeviceProcAddr, nullptr,
                               "vk_icdGetPhysicalDeviceProcAddr");
         CHECK(pdpa && !pdpa(instance, "vkGetPhysicalDeviceProperties2"));
+        CHECK(!pdpa(instance, "vkGetPhysicalDeviceProperties2KHR"));
 #ifdef _WIN32
         const auto enumerate_adapter = GET(vk_icdEnumerateAdapterPhysicalDevices, nullptr,
                                            "vk_icdEnumerateAdapterPhysicalDevices");
@@ -226,6 +236,90 @@ int main(int argc, char **argv)
     destroy(instance, direct ? &callbacks : nullptr);
     if (direct) {
         CHECK(state.allocated == 1 && state.freed == 1);
+        const char *properties2 = VK_KHR_GET_PHYSICAL_DEVICE_PROPERTIES_2_EXTENSION_NAME;
+        info.enabledExtensionCount = 1;
+        info.ppEnabledExtensionNames = &properties2;
+        CHECK(create(&info, nullptr, &instance) == VK_SUCCESS && instance);
+        const auto pdpa = GET(vk_icdGetPhysicalDeviceProcAddr, nullptr,
+                              "vk_icdGetPhysicalDeviceProcAddr");
+        CHECK(pdpa);
+#define KHR_GET(type) CHECK(GET(type, instance, #type) && \
+    reinterpret_cast<PFN_vkVoidFunction>(GET(type, instance, #type)) == pdpa(instance, #type))
+        KHR_GET(vkGetPhysicalDeviceFeatures2KHR);
+        KHR_GET(vkGetPhysicalDeviceProperties2KHR);
+        KHR_GET(vkGetPhysicalDeviceFormatProperties2KHR);
+        KHR_GET(vkGetPhysicalDeviceImageFormatProperties2KHR);
+        KHR_GET(vkGetPhysicalDeviceQueueFamilyProperties2KHR);
+        KHR_GET(vkGetPhysicalDeviceMemoryProperties2KHR);
+        KHR_GET(vkGetPhysicalDeviceSparseImageFormatProperties2KHR);
+#undef KHR_GET
+        VkBaseOutStructure tail{VK_STRUCTURE_TYPE_APPLICATION_INFO, nullptr};
+        VkPhysicalDeviceFeatures2 features{};
+        features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+        features.pNext = &tail;
+        GET(vkGetPhysicalDeviceFeatures2KHR, instance, "vkGetPhysicalDeviceFeatures2KHR")(
+            VK_NULL_HANDLE, &features);
+        CHECK(features.sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2 &&
+              features.pNext == &tail && tail.sType == VK_STRUCTURE_TYPE_APPLICATION_INFO);
+        VkPhysicalDeviceProperties2 properties{};
+        properties.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+        properties.pNext = &tail;
+        GET(vkGetPhysicalDeviceProperties2KHR, instance, "vkGetPhysicalDeviceProperties2KHR")(
+            VK_NULL_HANDLE, &properties);
+        CHECK(properties.pNext == &tail && properties.properties.apiVersion == 0);
+        VkFormatProperties2 format{};
+        format.sType = VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_2;
+        format.pNext = &tail;
+        GET(vkGetPhysicalDeviceFormatProperties2KHR, instance,
+            "vkGetPhysicalDeviceFormatProperties2KHR")(VK_NULL_HANDLE,
+            VK_FORMAT_R8G8B8A8_UNORM, &format);
+        CHECK(format.pNext == &tail && format.formatProperties.linearTilingFeatures == 0);
+        VkPhysicalDeviceMemoryProperties2 memory{};
+        memory.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2;
+        memory.pNext = &tail;
+        GET(vkGetPhysicalDeviceMemoryProperties2KHR, instance,
+            "vkGetPhysicalDeviceMemoryProperties2KHR")(VK_NULL_HANDLE, &memory);
+        CHECK(memory.pNext == &tail && memory.memoryProperties.memoryTypeCount == 0);
+        VkPhysicalDeviceImageFormatInfo2 image_info{};
+        image_info.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_FORMAT_INFO_2;
+        VkImageFormatProperties2 image{};
+        image.sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_PROPERTIES_2;
+        image.pNext = &tail;
+        CHECK(GET(vkGetPhysicalDeviceImageFormatProperties2KHR, instance,
+                  "vkGetPhysicalDeviceImageFormatProperties2KHR")(
+            VK_NULL_HANDLE, &image_info, &image) == VK_ERROR_FORMAT_NOT_SUPPORTED);
+        CHECK(image.pNext == &tail);
+        uint32_t zero = 7;
+        GET(vkGetPhysicalDeviceQueueFamilyProperties2KHR, instance,
+            "vkGetPhysicalDeviceQueueFamilyProperties2KHR")(VK_NULL_HANDLE, &zero, nullptr);
+        CHECK(zero == 0);
+        VkQueueFamilyProperties2 family{};
+        family.sType = VK_STRUCTURE_TYPE_QUEUE_FAMILY_PROPERTIES_2;
+        family.pNext = &tail;
+        zero = 1;
+        GET(vkGetPhysicalDeviceQueueFamilyProperties2KHR, instance,
+            "vkGetPhysicalDeviceQueueFamilyProperties2KHR")(VK_NULL_HANDLE, &zero, &family);
+        CHECK(zero == 0 && family.pNext == &tail);
+        VkPhysicalDeviceSparseImageFormatInfo2 sparse_info{};
+        sparse_info.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SPARSE_IMAGE_FORMAT_INFO_2;
+        sparse_info.format = VK_FORMAT_R8G8B8A8_UNORM;
+        sparse_info.type = VK_IMAGE_TYPE_2D;
+        sparse_info.samples = VK_SAMPLE_COUNT_1_BIT;
+        VkSparseImageFormatProperties2 sparse{};
+        sparse.sType = VK_STRUCTURE_TYPE_SPARSE_IMAGE_FORMAT_PROPERTIES_2;
+        sparse.pNext = &tail;
+        zero = 3;
+        GET(vkGetPhysicalDeviceSparseImageFormatProperties2KHR, instance,
+            "vkGetPhysicalDeviceSparseImageFormatProperties2KHR")(
+            VK_NULL_HANDLE, &sparse_info, &zero, nullptr);
+        CHECK(zero == 0);
+        zero = 1;
+        GET(vkGetPhysicalDeviceSparseImageFormatProperties2KHR, instance,
+            "vkGetPhysicalDeviceSparseImageFormatProperties2KHR")(
+            VK_NULL_HANDLE, &sparse_info, &zero, &sparse);
+        CHECK(zero == 0 && sparse.pNext == &tail);
+        destroy(instance, nullptr);
+        info.enabledExtensionCount = 0;
         info.pApplicationInfo = nullptr;
         CHECK(create(&info, nullptr, &instance) == VK_SUCCESS && instance);
         destroy(instance, nullptr);

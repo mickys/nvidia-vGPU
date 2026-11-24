@@ -25,6 +25,7 @@
 struct VkInstance_T {
     VK_LOADER_DATA loader;
     VkAllocationCallbacks allocator;
+    bool properties2_enabled;
 #ifdef _WIN32
     IDXGIFactory1 *factory;
 #endif
@@ -56,11 +57,20 @@ static VKAPI_ATTR VkResult VKAPI_CALL enumerate_instance_version(uint32_t *versi
 }
 
 static VKAPI_ATTR VkResult VKAPI_CALL enumerate_instance_extensions(
-    const char *layer, uint32_t *count, VkExtensionProperties *)
+    const char *layer, uint32_t *count, VkExtensionProperties *out)
 {
     if (layer)
         return VK_ERROR_LAYER_NOT_PRESENT;
-    *count = 0;
+    if (!out) {
+        *count = 1;
+        return VK_SUCCESS;
+    }
+    const uint32_t capacity = *count;
+    *count = capacity ? 1 : 0;
+    if (!capacity)
+        return VK_INCOMPLETE;
+    std::strcpy(out[0].extensionName, VK_KHR_GET_PHYSICAL_DEVICE_PROPERTIES_2_EXTENSION_NAME);
+    out[0].specVersion = VK_KHR_GET_PHYSICAL_DEVICE_PROPERTIES_2_SPEC_VERSION;
     return VK_SUCCESS;
 }
 
@@ -81,8 +91,14 @@ static VKAPI_ATTR VkResult VKAPI_CALL create_instance(
         return VK_ERROR_INCOMPATIBLE_DRIVER;
     if (info->enabledLayerCount)
         return VK_ERROR_LAYER_NOT_PRESENT;
-    if (info->enabledExtensionCount)
-        return VK_ERROR_EXTENSION_NOT_PRESENT;
+    bool properties2_enabled = false;
+    for (uint32_t i = 0; i < info->enabledExtensionCount; ++i) {
+        if (!info->ppEnabledExtensionNames || !info->ppEnabledExtensionNames[i] ||
+            std::strcmp(info->ppEnabledExtensionNames[i],
+                        VK_KHR_GET_PHYSICAL_DEVICE_PROPERTIES_2_EXTENSION_NAME))
+            return VK_ERROR_EXTENSION_NOT_PRESENT;
+        properties2_enabled = true;
+    }
     if (info->flags)
         return VK_ERROR_INITIALIZATION_FAILED;
 
@@ -95,6 +111,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL create_instance(
 
     auto *instance = new (storage) VkInstance_T{};
     set_loader_magic_value(instance);
+    instance->properties2_enabled = properties2_enabled;
     if (allocator)
         instance->allocator = *allocator;
 #ifdef _WIN32
@@ -272,15 +289,86 @@ static VKAPI_ATTR VkResult VKAPI_CALL create_device(
     return VK_ERROR_INITIALIZATION_FAILED;
 }
 
+// These wrappers preserve caller-owned sType/pNext chains. There are no
+// qualified devices yet, so no device-specific extension structures apply.
+static VKAPI_ATTR void VKAPI_CALL get_features2(VkPhysicalDevice device, VkPhysicalDeviceFeatures2 *out)
+{ get_features(device, &out->features); }
+
+static VKAPI_ATTR void VKAPI_CALL get_properties2(VkPhysicalDevice device, VkPhysicalDeviceProperties2 *out)
+{ get_properties(device, &out->properties); }
+
+static VKAPI_ATTR void VKAPI_CALL get_format_properties2(
+    VkPhysicalDevice device, VkFormat format, VkFormatProperties2 *out)
+{ get_format_properties(device, format, &out->formatProperties); }
+
+static VKAPI_ATTR VkResult VKAPI_CALL get_image_format_properties2(
+    VkPhysicalDevice device, const VkPhysicalDeviceImageFormatInfo2 *info,
+    VkImageFormatProperties2 *out)
+{
+    return get_image_format_properties(device, info->format, info->type, info->tiling,
+                                       info->usage, info->flags, &out->imageFormatProperties);
+}
+
+static VKAPI_ATTR void VKAPI_CALL get_queue_family_properties2(
+    VkPhysicalDevice device, uint32_t *count, VkQueueFamilyProperties2 *out)
+{
+    if (!out) { get_queue_family_properties(device, count, nullptr); return; }
+    uint32_t available = 0;
+    get_queue_family_properties(device, &available, nullptr);
+    const uint32_t written = *count < available ? *count : available;
+    for (uint32_t i = 0; i < written; ++i) {
+        uint32_t one = 1;
+        get_queue_family_properties(device, &one, &out[i].queueFamilyProperties);
+    }
+    *count = written;
+}
+
+static VKAPI_ATTR void VKAPI_CALL get_memory_properties2(
+    VkPhysicalDevice device, VkPhysicalDeviceMemoryProperties2 *out)
+{ get_memory_properties(device, &out->memoryProperties); }
+
+static VKAPI_ATTR void VKAPI_CALL get_sparse_image_format_properties2(
+    VkPhysicalDevice device, const VkPhysicalDeviceSparseImageFormatInfo2 *info,
+    uint32_t *count, VkSparseImageFormatProperties2 *out)
+{
+    if (!out) {
+        get_sparse_image_format_properties(device, info->format, info->type, info->samples,
+                                           info->usage, info->tiling, count, nullptr);
+        return;
+    }
+    uint32_t available = 0;
+    get_sparse_image_format_properties(device, info->format, info->type, info->samples,
+                                       info->usage, info->tiling, &available, nullptr);
+    const uint32_t written = *count < available ? *count : available;
+    for (uint32_t i = 0; i < written; ++i) {
+        uint32_t one = 1;
+        get_sparse_image_format_properties(device, info->format, info->type, info->samples,
+                                           info->usage, info->tiling, &one, &out[i].properties);
+    }
+    *count = written;
+}
+
 static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL get_device_proc_addr(VkDevice, const char *)
 {
     return nullptr;
 }
 
 extern "C" ICD_EXPORT VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL
-vk_icdGetPhysicalDeviceProcAddr(VkInstance, const char *)
+vk_icdGetPhysicalDeviceProcAddr(VkInstance instance, const char *name)
 {
-    return nullptr;  // No additional physical-device commands.
+    if (!instance || !instance->properties2_enabled || !name)
+        return nullptr;
+#define PDPROC(vk_name, function) \
+    if (std::strcmp(name, #vk_name) == 0) return reinterpret_cast<PFN_vkVoidFunction>(function)
+    PDPROC(vkGetPhysicalDeviceFeatures2KHR, get_features2);
+    PDPROC(vkGetPhysicalDeviceProperties2KHR, get_properties2);
+    PDPROC(vkGetPhysicalDeviceFormatProperties2KHR, get_format_properties2);
+    PDPROC(vkGetPhysicalDeviceImageFormatProperties2KHR, get_image_format_properties2);
+    PDPROC(vkGetPhysicalDeviceQueueFamilyProperties2KHR, get_queue_family_properties2);
+    PDPROC(vkGetPhysicalDeviceMemoryProperties2KHR, get_memory_properties2);
+    PDPROC(vkGetPhysicalDeviceSparseImageFormatProperties2KHR, get_sparse_image_format_properties2);
+#undef PDPROC
+    return nullptr;
 }
 
 extern "C" ICD_EXPORT VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL
@@ -303,6 +391,9 @@ vk_icdGetInstanceProcAddr(VkInstance instance, const char *name)
     PROC(vkEnumerateInstanceLayerProperties, enumerate_instance_layers);
     if (!instance)
         return nullptr;
+
+    if (auto command = vk_icdGetPhysicalDeviceProcAddr(instance, name))
+        return command;
 
     PROC(vkGetInstanceProcAddr, vk_icdGetInstanceProcAddr);
     PROC(vkDestroyInstance, destroy_instance);
