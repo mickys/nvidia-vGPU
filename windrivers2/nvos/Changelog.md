@@ -1,5 +1,17 @@
 # Changelog
 
+## Vulkan · Guarded WDDM transfer queue opener
+
+Commit timestamp: 2026-11-24T22:14:56+02:00 · `705bb31`
+
+Private WDDM and direct ICD replay passed queue admission gates, ordered CPU readback, teardown and retry. The production ICD still enumerates zero physical devices and public vkCreateDevice remains unsupported; no guest or hardware result is claimed.
+
+Affected catalog rows:
+
+- [Vulkan · Guarded WDDM transfer queue opener](https://nowlive.ro/nvos/#row=Vulkan/Guarded%20WDDM%20transfer%20queue%20opener)
+- [Vulkan · vkEnumeratePhysicalDevices](https://nowlive.ro/nvos/#row=Vulkan/vkEnumeratePhysicalDevices)
+- [Vulkan · vkCreateDevice](https://nowlive.ro/nvos/#row=Vulkan/vkCreateDevice)
+
 ## OpenCL · Platform discovery with zero devices
 
 Commit timestamp: 2026-11-24T22:09:47+02:00 · `7ddd48f`

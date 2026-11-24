@@ -337,6 +337,16 @@ for name,description,status,label in (
     row=catalog['OpenCL']['rows'][name]
     row[1:3]=[description,status]
     row[5:]=[label,'./evidence.html#accepted-patches']
+# Private WDDM transfer queue admission is a Vulkan prerequisite, not a public device.
+checkpoint('Vulkan','Guarded WDDM transfer queue opener','Private WDDM fixture passed exact adapter identity and buffer-copy gates, command/allocation capacity, ordered CPU readback, teardown and retry. Public Vulkan physical-device enumeration remains zero.','Offline pass')
+row=catalog['Vulkan']['rows']['Guarded WDDM transfer queue opener']
+row[5:]=['Private WDDM queue replay','./evidence.html#accepted-patches']
+row=catalog['Vulkan']['rows']['vkEnumeratePhysicalDevices']
+row[1]='A guarded private transfer queue opener passed offline; the production ICD still enumerates zero physical devices, so no public physical-device result is qualified.'
+row[5:]=['Private queue prerequisite only','./evidence.html#accepted-patches']
+row=catalog['Vulkan']['rows']['vkCreateDevice']
+row[1]='A guarded private transfer queue opener passed offline, but public vkCreateDevice remains unsupported without qualified device ownership, memory, command and synchronization contracts.'
+row[5:]=['Private queue prerequisite only','./evidence.html#accepted-patches']
 for data in catalog.values():data['rows']=list(data['rows'].values())
 destination.write_text(json.dumps(dict(sorted(catalog.items())),ensure_ascii=False,separators=(',',':')))
 print({api:len(data['rows']) for api,data in catalog.items()})
