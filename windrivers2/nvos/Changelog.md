@@ -1,5 +1,20 @@
 # Changelog
 
+## OpenCL · Platform discovery with zero devices
+
+Commit timestamp: 2026-11-24T22:09:47+02:00 · `7ddd48f`
+
+Public Linux loader replay discovered the OSVGPU platform, read its metadata and returned CL_DEVICE_NOT_FOUND with zero devices; the empty-vendor control returned no platform. Direct vendor lookup returned the expected clIcdGetPlatformIDsKHR address without invoking that pointer. Context, queue and kernel execution remain unavailable.
+
+Affected catalog rows:
+
+- [OpenCL · Platform discovery and zero-device contract](https://nowlive.ro/nvos/#row=OpenCL/Platform%20discovery%20and%20zero-device%20contract)
+- [OpenCL · clGetPlatformIDs](https://nowlive.ro/nvos/#row=OpenCL/clGetPlatformIDs)
+- [OpenCL · clGetPlatformInfo](https://nowlive.ro/nvos/#row=OpenCL/clGetPlatformInfo)
+- [OpenCL · clGetDeviceIDs](https://nowlive.ro/nvos/#row=OpenCL/clGetDeviceIDs)
+- [OpenCL · clGetExtensionFunctionAddress](https://nowlive.ro/nvos/#row=OpenCL/clGetExtensionFunctionAddress)
+- [OpenCL · clIcdGetPlatformIDsKHR](https://nowlive.ro/nvos/#row=OpenCL/clIcdGetPlatformIDsKHR)
+
 ## OpenGL · 24 stored vertex dispatch values
 
 Commit timestamp: 2026-11-24T19:58:03+02:00 · `f1971fd`

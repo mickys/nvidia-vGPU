@@ -324,6 +324,19 @@ for dimension in range(2,5):
         row=catalog['OpenGL']['rows'][f'glVertex{dimension}{suffix}']
         row[1]='Source-included production ICD fixture passed stored coordinates and defaults for this literal vertex slot; vector forms also passed display-list source-copy replay. Loaded ICD public pixels remain unverified.'
         row[5:]=['Source-included ICD state replay','./evidence.html#accepted-patches']
+# Linux OpenCL loader discovery advertises a platform and zero devices.
+checkpoint('OpenCL','Platform discovery and zero-device contract','Public Linux loader replay discovered one OSVGPU platform, read its metadata and returned CL_DEVICE_NOT_FOUND with zero devices; direct vendor lookup returned the expected ICD extension address. No compute context, queue or kernel is qualified.','Offline pass')
+row=catalog['OpenCL']['rows']['Platform discovery and zero-device contract']
+row[5:]=['Public Linux loader discovery','./evidence.html#accepted-patches']
+for name,description,status,label in (
+    ('clGetPlatformIDs','Public Linux loader discovered one OSVGPU platform; an empty vendor directory returned CL_PLATFORM_NOT_FOUND_KHR and zero count. No compute device is advertised.','Offline pass','Public Linux loader discovery'),
+    ('clGetPlatformInfo','Public Linux loader read OSVGPU platform name, ICD suffix and cl_khr_icd extension metadata. Compute execution remains unqualified.','Offline pass','Public Linux loader discovery'),
+    ('clGetDeviceIDs','Public Linux loader returned CL_DEVICE_NOT_FOUND with count zero for the OSVGPU platform; no compute device is advertised.','Offline pass','Public Linux loader discovery'),
+    ('clGetExtensionFunctionAddress','Direct vendor ICD call returned the expected clIcdGetPlatformIDsKHR address; the returned pointer was compared, not invoked.','Offline pass','Direct vendor ICD lookup'),
+    ('clIcdGetPlatformIDsKHR','The ICD export was present and matched the address returned by direct vendor extension lookup; invocation through that pointer was not exercised.','Unassessed','Export and address check')):
+    row=catalog['OpenCL']['rows'][name]
+    row[1:3]=[description,status]
+    row[5:]=[label,'./evidence.html#accepted-patches']
 for data in catalog.values():data['rows']=list(data['rows'].values())
 destination.write_text(json.dumps(dict(sorted(catalog.items())),ensure_ascii=False,separators=(',',':')))
 print({api:len(data['rows']) for api,data in catalog.items()})
