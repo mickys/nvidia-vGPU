@@ -2844,20 +2844,21 @@ void APIENTRY mult_matrix(const Scalar *values)
 void generate_texture_coordinates(const GLfloat *position, GLfloat *uv);
 
 // Record object coordinates so a display list uses the caller's transforms.
-void raster_position(GLdouble x, GLdouble y, GLdouble z)
+void raster_position(GLdouble x, GLdouble y, GLdouble z, GLdouble homogeneous_w)
 {
     if (!outside_primitive())
         return;
-    const GLfloat input[] = {static_cast<GLfloat>(x), static_cast<GLfloat>(y), static_cast<GLfloat>(z), 1};
+    const GLfloat input[] = {static_cast<GLfloat>(x), static_cast<GLfloat>(y), static_cast<GLfloat>(z), static_cast<GLfloat>(homogeneous_w)};
     ListCommand command{ListOp::raster_position};
     command.plane[0] = x;
     command.plane[1] = y;
     command.plane[2] = z;
+    command.plane[3] = homogeneous_w;
     if (record_list_command(std::move(command)))
         return;
 
     // Keep intermediate precision near pixel boundaries used by glBitmap.
-    const GLdouble position[] = {x, y, z, 1};
+    const GLdouble position[] = {x, y, z, homogeneous_w};
     GLdouble eye[4], clip[4];
     transform(current->modelview.top, position, eye);
     transform(current->projection.top, eye, clip);
@@ -2898,10 +2899,78 @@ void raster_position(GLdouble x, GLdouble y, GLdouble z)
     raster.fog_coord = current->fog.source == GL_FOG_COORDINATE_EXT ? current->fog_coord : eye[2];
 }
 
-void APIENTRY raster_pos2i(GLint x, GLint y) { raster_position(x, y, 0); }
-void APIENTRY raster_pos2f(GLfloat x, GLfloat y) { raster_position(x, y, 0); }
-void APIENTRY raster_pos3i(GLint x, GLint y, GLint z) { raster_position(x, y, z); }
-void APIENTRY raster_pos3f(GLfloat x, GLfloat y, GLfloat z) { raster_position(x, y, z); }
+void APIENTRY raster_pos2d(GLdouble x, GLdouble y) { raster_position(x, y, 0, 1); }
+void APIENTRY raster_pos2dv(const GLdouble *v)
+{
+    if (!v) { set_error(GL_INVALID_VALUE); return; }
+    raster_position(v[0], v[1], 0, 1);
+}
+void APIENTRY raster_pos2f(GLfloat x, GLfloat y) { raster_position(x, y, 0, 1); }
+void APIENTRY raster_pos2fv(const GLfloat *v)
+{
+    if (!v) { set_error(GL_INVALID_VALUE); return; }
+    raster_position(v[0], v[1], 0, 1);
+}
+void APIENTRY raster_pos2i(GLint x, GLint y) { raster_position(x, y, 0, 1); }
+void APIENTRY raster_pos2iv(const GLint *v)
+{
+    if (!v) { set_error(GL_INVALID_VALUE); return; }
+    raster_position(v[0], v[1], 0, 1);
+}
+void APIENTRY raster_pos2s(GLshort x, GLshort y) { raster_position(x, y, 0, 1); }
+void APIENTRY raster_pos2sv(const GLshort *v)
+{
+    if (!v) { set_error(GL_INVALID_VALUE); return; }
+    raster_position(v[0], v[1], 0, 1);
+}
+void APIENTRY raster_pos3d(GLdouble x, GLdouble y, GLdouble z) { raster_position(x, y, z, 1); }
+void APIENTRY raster_pos3dv(const GLdouble *v)
+{
+    if (!v) { set_error(GL_INVALID_VALUE); return; }
+    raster_position(v[0], v[1], v[2], 1);
+}
+void APIENTRY raster_pos3f(GLfloat x, GLfloat y, GLfloat z) { raster_position(x, y, z, 1); }
+void APIENTRY raster_pos3fv(const GLfloat *v)
+{
+    if (!v) { set_error(GL_INVALID_VALUE); return; }
+    raster_position(v[0], v[1], v[2], 1);
+}
+void APIENTRY raster_pos3i(GLint x, GLint y, GLint z) { raster_position(x, y, z, 1); }
+void APIENTRY raster_pos3iv(const GLint *v)
+{
+    if (!v) { set_error(GL_INVALID_VALUE); return; }
+    raster_position(v[0], v[1], v[2], 1);
+}
+void APIENTRY raster_pos3s(GLshort x, GLshort y, GLshort z) { raster_position(x, y, z, 1); }
+void APIENTRY raster_pos3sv(const GLshort *v)
+{
+    if (!v) { set_error(GL_INVALID_VALUE); return; }
+    raster_position(v[0], v[1], v[2], 1);
+}
+void APIENTRY raster_pos4d(GLdouble x, GLdouble y, GLdouble z, GLdouble w) { raster_position(x, y, z, w); }
+void APIENTRY raster_pos4dv(const GLdouble *v)
+{
+    if (!v) { set_error(GL_INVALID_VALUE); return; }
+    raster_position(v[0], v[1], v[2], v[3]);
+}
+void APIENTRY raster_pos4f(GLfloat x, GLfloat y, GLfloat z, GLfloat w) { raster_position(x, y, z, w); }
+void APIENTRY raster_pos4fv(const GLfloat *v)
+{
+    if (!v) { set_error(GL_INVALID_VALUE); return; }
+    raster_position(v[0], v[1], v[2], v[3]);
+}
+void APIENTRY raster_pos4i(GLint x, GLint y, GLint z, GLint w) { raster_position(x, y, z, w); }
+void APIENTRY raster_pos4iv(const GLint *v)
+{
+    if (!v) { set_error(GL_INVALID_VALUE); return; }
+    raster_position(v[0], v[1], v[2], v[3]);
+}
+void APIENTRY raster_pos4s(GLshort x, GLshort y, GLshort z, GLshort w) { raster_position(x, y, z, w); }
+void APIENTRY raster_pos4sv(const GLshort *v)
+{
+    if (!v) { set_error(GL_INVALID_VALUE); return; }
+    raster_position(v[0], v[1], v[2], v[3]);
+}
 
 void APIENTRY ortho(GLdouble left, GLdouble right, GLdouble bottom, GLdouble top,
                    GLdouble near_z, GLdouble far_z)
@@ -5725,7 +5794,7 @@ void replay_list(GLuint name)
         case ListOp::vertex: vertex4f(v[0], v[1], v[2], v[3]); break;
         case ListOp::rectangle: rectangle(v[0], v[1], v[2], v[3]); break;
         case ListOp::raster_position:
-            raster_position(command.plane[0], command.plane[1], command.plane[2]);
+            raster_position(command.plane[0], command.plane[1], command.plane[2], command.plane[3]);
             break;
         case ListOp::polygon_stipple:
             if (!outside_primitive())
@@ -6184,10 +6253,30 @@ const osvgpu_gl_dispatch &dispatch()
         entries.slots[OSVGPU_GL_RECTIV] = surface_guarded_proc<rect_iv>();
         entries.slots[OSVGPU_GL_RECTS] = surface_guarded_proc<rect_s>();
         entries.slots[OSVGPU_GL_RECTSV] = surface_guarded_proc<rect_sv>();
+        entries.slots[OSVGPU_GL_RASTER_POS2D] = surface_guarded_proc<raster_pos2d>();
+        entries.slots[OSVGPU_GL_RASTER_POS2DV] = surface_guarded_proc<raster_pos2dv>();
         entries.slots[OSVGPU_GL_RASTER_POS2F] = surface_guarded_proc<raster_pos2f>();
+        entries.slots[OSVGPU_GL_RASTER_POS2FV] = surface_guarded_proc<raster_pos2fv>();
         entries.slots[OSVGPU_GL_RASTER_POS2I] = surface_guarded_proc<raster_pos2i>();
-        entries.slots[OSVGPU_GL_RASTER_POS3I] = surface_guarded_proc<raster_pos3i>();
+        entries.slots[OSVGPU_GL_RASTER_POS2IV] = surface_guarded_proc<raster_pos2iv>();
+        entries.slots[OSVGPU_GL_RASTER_POS2S] = surface_guarded_proc<raster_pos2s>();
+        entries.slots[OSVGPU_GL_RASTER_POS2SV] = surface_guarded_proc<raster_pos2sv>();
+        entries.slots[OSVGPU_GL_RASTER_POS3D] = surface_guarded_proc<raster_pos3d>();
+        entries.slots[OSVGPU_GL_RASTER_POS3DV] = surface_guarded_proc<raster_pos3dv>();
         entries.slots[OSVGPU_GL_RASTER_POS3F] = surface_guarded_proc<raster_pos3f>();
+        entries.slots[OSVGPU_GL_RASTER_POS3FV] = surface_guarded_proc<raster_pos3fv>();
+        entries.slots[OSVGPU_GL_RASTER_POS3I] = surface_guarded_proc<raster_pos3i>();
+        entries.slots[OSVGPU_GL_RASTER_POS3IV] = surface_guarded_proc<raster_pos3iv>();
+        entries.slots[OSVGPU_GL_RASTER_POS3S] = surface_guarded_proc<raster_pos3s>();
+        entries.slots[OSVGPU_GL_RASTER_POS3SV] = surface_guarded_proc<raster_pos3sv>();
+        entries.slots[OSVGPU_GL_RASTER_POS4D] = surface_guarded_proc<raster_pos4d>();
+        entries.slots[OSVGPU_GL_RASTER_POS4DV] = surface_guarded_proc<raster_pos4dv>();
+        entries.slots[OSVGPU_GL_RASTER_POS4F] = surface_guarded_proc<raster_pos4f>();
+        entries.slots[OSVGPU_GL_RASTER_POS4FV] = surface_guarded_proc<raster_pos4fv>();
+        entries.slots[OSVGPU_GL_RASTER_POS4I] = surface_guarded_proc<raster_pos4i>();
+        entries.slots[OSVGPU_GL_RASTER_POS4IV] = surface_guarded_proc<raster_pos4iv>();
+        entries.slots[OSVGPU_GL_RASTER_POS4S] = surface_guarded_proc<raster_pos4s>();
+        entries.slots[OSVGPU_GL_RASTER_POS4SV] = surface_guarded_proc<raster_pos4sv>();
         entries.slots[OSVGPU_GL_TEX_COORD2F] = surface_guarded_proc<tex_coord2f>();
         entries.slots[OSVGPU_GL_TEX_COORD2FV] = surface_guarded_proc<tex_coord2fv>();
         entries.slots[OSVGPU_GL_TEX_PARAMETER_F] = surface_guarded_proc<tex_parameter_f>();
