@@ -14,18 +14,21 @@ struct osvgpu_compute_mapping {
     int writable;
 };
 
-/* Prepare CB0 bytes 0–7 for the bounded one-store compiler profile.
- * code describes the uploaded instruction range. The caller owns upload,
- * mapping lifetime and visibility. Failure leaves cb0 untouched. */
-static inline int osvgpu_prepare_spirv_compute_cb0(
-    const struct osvgpu_spirv_compute *compute,
-    const struct osvgpu_compute_mapping *code,
-    const struct osvgpu_compute_mapping *storage,
-    uint64_t storage_identity, uint8_t cb0[8])
-{
-    if (!compute || !code || !storage || !cb0)
-        return OSVGPU_ERR_ARGUMENT;
+/* Private qualification packet. The scheduler does not yet consume it.
+ * Allocation ordinals are code=0 and writable storage=1; no GPU VA enters
+ * the UMD command buffer. */
+#define OSVGPU_WDDM_COMMAND_COMPUTE_PREPARE 20u
+struct osvgpu_wddm_compute_prepare {
+    uint32_t magic, version, size, operation;
+    uint32_t code_bytes, gprs, storage_offset, storage_min_bytes;
+    uint32_t first_element, element_count, format, group_count[3];
+};
 
+/* Shared bounded one-store metadata contract for CB0 and typed dispatch. */
+static inline int osvgpu_validate_spirv_compute_metadata(
+    const struct osvgpu_spirv_compute *compute)
+{
+    if (!compute) return OSVGPU_ERR_ARGUMENT;
     const struct osvgpu_compiled_program *program = &compute->program;
     if (program->size != sizeof(*program) || program->abi != OSVGPU_COMPILER_ABI ||
         program->sm != 89 || program->stage != OSVGPU_SHADER_COMPUTE ||
@@ -45,6 +48,24 @@ static inline int osvgpu_prepare_spirv_compute_cb0(
         if (program->srv_mask[i] || program->buffer_mask[i])
             return OSVGPU_ERR_RANGE;
 
+    return 0;
+}
+
+/* Prepare CB0 bytes 0–7 for the bounded one-store compiler profile.
+ * code describes the uploaded instruction range. The caller owns upload,
+ * mapping lifetime and visibility. Failure leaves cb0 untouched. */
+static inline int osvgpu_prepare_spirv_compute_cb0(
+    const struct osvgpu_spirv_compute *compute,
+    const struct osvgpu_compute_mapping *code,
+    const struct osvgpu_compute_mapping *storage,
+    uint64_t storage_identity, uint8_t cb0[8])
+{
+    if (!compute || !code || !storage || !cb0)
+        return OSVGPU_ERR_ARGUMENT;
+
+    if (osvgpu_validate_spirv_compute_metadata(compute))
+        return OSVGPU_ERR_RANGE;
+    const struct osvgpu_compiled_program *program = &compute->program;
     if (!code->identity || !storage_identity || storage->identity != storage_identity ||
         code->identity == storage->identity || !storage->writable ||
         !code->gpu_va || code->gpu_va % 16 ||

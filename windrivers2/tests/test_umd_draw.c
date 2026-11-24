@@ -2592,6 +2592,192 @@ static void test_d3d11_shared_slots(const D3D10_1DDI_DEVICEFUNCS *source,
 }
 #endif
 
+struct compute_prepare_fixture {
+    osvgpu_umd_device *device;
+    UINT submits;
+    UINT flushes;
+    int rotate;
+    void *next_command;
+    UINT next_command_size;
+    D3DDDI_ALLOCATIONLIST *next_allocations;
+    UINT next_allocation_count;
+};
+
+static HRESULT APIENTRY render_compute_prepare(HANDLE handle, D3DDDICB_RENDER *args)
+{
+    struct compute_prepare_fixture *fixture = handle;
+    const osvgpu_umd_device *device = fixture->device;
+    if (fixture->rotate && args->CommandLength == 1) {
+        ++fixture->flushes;
+        if (fixture->rotate == 4) return E_FAIL;
+        args->pNewCommandBuffer = fixture->next_command;
+        args->NewCommandBufferSize = fixture->next_command_size;
+        args->pNewAllocationList = fixture->next_allocations;
+        args->NewAllocationListSize = fixture->next_allocation_count;
+        return S_OK;
+    }
+    const struct osvgpu_wddm_compute_prepare *packet = device->command_buffer;
+    assert(args->CommandLength == sizeof(*packet) && args->NumAllocations == 2);
+    assert(packet->magic == OSVGPU_WDDM_COMMAND_MAGIC &&
+        packet->version == OSVGPU_WDDM_COMMAND_VERSION &&
+        packet->size == sizeof(*packet) &&
+        packet->operation == 20u &&
+        packet->operation != 18u && packet->operation != 19u &&
+        OSVGPU_WDDM_COMMAND_COMPUTE_PREPARE == 20u &&
+        OSVGPU_WDDM_COMMAND_COPY_BUFFER == 18u &&
+        OSVGPU_WDDM_COMMAND_FILL_RECT == 19u);
+    assert(packet->code_bytes == 16 && packet->gprs == 1 &&
+        packet->storage_offset == 12 && packet->storage_min_bytes == 16 &&
+        packet->first_element == 8 && packet->element_count == 4 &&
+        packet->format == DXGI_FORMAT_R32_UINT);
+    assert(packet->group_count[0] == 1 && packet->group_count[1] == 1 &&
+        packet->group_count[2] == 1);
+    assert(device->allocation_list[0].hAllocation == 101 &&
+        !device->allocation_list[0].WriteOperation &&
+        device->allocation_list[1].hAllocation == 202 &&
+        device->allocation_list[1].WriteOperation);
+    ++fixture->submits;
+    return S_OK;
+}
+
+static void test_d3d11_compute_prepare_callbacks(void)
+{
+    osvgpu_umd_device device = {.magic = OSVGPU_UMD_DEVICE_HANDLE_MAGIC,
+        .qualify_compute_prepare = TRUE, .context_created = TRUE,
+        .context = (HANDLE)(ULONG_PTR)1};
+    D3D11DDI_DEVICEFUNCS table;
+    osvgpu_init_11_table(&table, &device);
+    assert(table.pfnCsSetUnorderedAccessViews == osvgpu_cs_set_uav_11 &&
+        table.pfnCsSetShader == osvgpu_cs_set_shader_11 &&
+        table.pfnDispatch == osvgpu_cs_dispatch_11 &&
+        !table.pfnCreateComputeShader);
+    D3D10DDI_HDEVICE handle = {&device};
+    osvgpu_umd_resource code = {.magic = OSVGPU_UMD_RESOURCE_HANDLE_MAGIC,
+        .device = &device, .allocated = TRUE, .allocation = 101,
+        .desc = {.flags = OSVGPU_UMD_RESOURCE_BUFFER, .width = 144, .allocation_bytes = 4096}};
+    uint8_t mapped[64];
+    memset(mapped, 0xa5, sizeof(mapped));
+    osvgpu_umd_resource storage = {.magic = OSVGPU_UMD_RESOURCE_HANDLE_MAGIC,
+        .device = &device, .allocated = TRUE, .allocation = 202,
+        .desc = {.flags = OSVGPU_UMD_RESOURCE_BUFFER, .width = sizeof(mapped)},
+        .bind_flags = D3D11_DDI_BIND_UNORDERED_ACCESS, .pixels = mapped};
+    osvgpu_umd_uav view = {.device = &device, .resource = &storage,
+        .format = DXGI_FORMAT_R32_UINT, .first_element = 8, .element_count = 4};
+    device.uav_list = &view;
+    uint32_t code_words[4] = {0};
+    osvgpu_umd_compute_program shader = {.magic = OSVGPU_COMPUTE_PROGRAM_MAGIC,
+        .device = &device, .code_resource = &code,
+        .compute = {.program = {.size = sizeof(shader.compute.program),
+            .abi = OSVGPU_COMPILER_ABI, .stage = OSVGPU_SHADER_COMPUTE,
+            .sm = 89, .code = code_words, .code_bytes = 16, .gprs = 1,
+            .cb_mask = 1}, .local_size = {1, 1, 1},
+            .dispatch_groups = {1, 1, 1},
+            .storage_offset = 12, .storage_min_bytes = 16}};
+    struct osvgpu_wddm_compute_prepare packet = {0};
+    D3DDDI_ALLOCATIONLIST allocations[2] = {{0}};
+    struct compute_prepare_fixture fixture = {.device = &device};
+    const D3DDDI_DEVICECALLBACKS callbacks = {.pfnRenderCb = render_compute_prepare};
+    device.command_buffer = &packet;
+    device.command_buffer_size = sizeof(packet);
+    device.allocation_list = allocations;
+    device.allocation_list_size = 2;
+    device.callbacks = &callbacks;
+    device.runtime_device.handle = &fixture;
+    const D3D11DDI_HUNORDEREDACCESSVIEW uav_handle = {&view};
+    table.pfnCsSetUnorderedAccessViews(handle, 0, 1, &uav_handle, NULL);
+    table.pfnCsSetShader(handle, (D3D10DDI_HSHADER){&shader});
+    assert(device.cs_uav == &view && device.cs_program == &shader);
+    table.pfnDispatch(handle, 1, 1, 1);
+    assert(fixture.submits == 1 && !device.render_pending &&
+        !device.pending_command_bytes && !device.pending_allocations);
+    for (UINT i = 0; i < sizeof(mapped); ++i) assert(mapped[i] == 0xa5);
+    UINT first_count = 0, later_count = 7;
+    table.pfnCsSetUnorderedAccessViews(handle, 0, 1, &uav_handle, &first_count);
+    assert(device.cs_uav == &view);
+    table.pfnDispatch(handle, 1, 1, 1);
+    table.pfnCsSetUnorderedAccessViews(handle, 0, 1, &uav_handle, &later_count);
+    assert(device.cs_uav == &view);
+    table.pfnDispatch(handle, 1, 1, 1);
+    assert(fixture.submits == 3);
+    shader.compute.program.code_bytes = 32;
+    code.desc.width = 16;
+    table.pfnDispatch(handle, 1, 1, 1);
+    assert(fixture.submits == 3 && device.last_error == E_INVALIDARG);
+    code.desc.width = 144;
+    code.desc.allocation_bytes = 16;
+    table.pfnDispatch(handle, 1, 1, 1);
+    assert(fixture.submits == 3 && device.last_error == E_INVALIDARG);
+    code.desc.allocation_bytes = 4096;
+    shader.compute.program.code_bytes = 16;
+    shader.compute.program.srv_mask[0] = 1;
+    table.pfnDispatch(handle, 1, 1, 1);
+    assert(fixture.submits == 3 && device.last_error == E_INVALIDARG);
+    shader.compute.program.srv_mask[0] = 0;
+    view.element_count = 3;
+    table.pfnDispatch(handle, 1, 1, 1);
+    assert(fixture.submits == 3 && device.last_error == E_INVALIDARG);
+    view.element_count = 4;
+    table.pfnDispatch(handle, 2, 1, 1);
+    assert(fixture.submits == 3 && device.last_error == E_INVALIDARG);
+    table.pfnCsSetUnorderedAccessViews(handle, 0, 0, NULL, NULL);
+    assert(!device.cs_uav);
+    table.pfnDispatch(handle, 1, 1, 1);
+    assert(fixture.submits == 3 && device.last_error == E_INVALIDARG);
+    /* A pending flush may rotate both buffers. The post-flush validation
+     * must reject short backings without writing their guard bytes. */
+    struct { unsigned char before; unsigned char bytes[sizeof(packet)]; unsigned char after; } rotated = {0};
+    struct { unsigned char before; D3DDDI_ALLOCATIONLIST slots[2]; unsigned char after; } rotated_list = {0};
+    rotated.before = rotated.after = rotated_list.before = rotated_list.after = 0xa5;
+    memset(rotated.bytes, 0xa5, sizeof(rotated.bytes));
+    memset(rotated_list.slots, 0xa5, sizeof(rotated_list.slots));
+    table.pfnCsSetUnorderedAccessViews(handle, 0, 1, &uav_handle, NULL);
+    fixture.rotate = 1;
+    fixture.next_command = rotated.bytes;
+    fixture.next_command_size = sizeof(packet) - 1;
+    fixture.next_allocations = rotated_list.slots;
+    fixture.next_allocation_count = 2;
+    device.render_pending = TRUE;
+    device.pending_command_bytes = device.pending_allocations = 1;
+    table.pfnDispatch(handle, 1, 1, 1);
+    assert(fixture.flushes == 1 && fixture.submits == 3 &&
+        device.last_error == E_INVALIDARG && !device.render_pending);
+    for (UINT i = 0; i < sizeof(rotated.bytes); ++i) assert(rotated.bytes[i] == 0xa5);
+    assert(rotated.before == 0xa5 && rotated.after == 0xa5);
+    fixture.next_command_size = sizeof(packet);
+    fixture.next_allocation_count = 1;
+    device.command_buffer = &packet; device.command_buffer_size = sizeof(packet);
+    device.allocation_list = allocations; device.allocation_list_size = 2;
+    device.render_pending = TRUE;
+    device.pending_command_bytes = device.pending_allocations = 1;
+    table.pfnDispatch(handle, 1, 1, 1);
+    assert(fixture.flushes == 2 && fixture.submits == 3 &&
+        device.last_error == E_INVALIDARG && !device.render_pending);
+    for (UINT i = 0; i < sizeof(rotated_list.slots); ++i)
+        assert(((unsigned char *)rotated_list.slots)[i] == 0xa5);
+    assert(rotated_list.before == 0xa5 && rotated_list.after == 0xa5);
+    fixture.next_allocation_count = 2;
+    device.command_buffer = &packet; device.command_buffer_size = sizeof(packet);
+    device.allocation_list = allocations; device.allocation_list_size = 2;
+    device.render_pending = TRUE;
+    device.pending_command_bytes = device.pending_allocations = 1;
+    table.pfnDispatch(handle, 1, 1, 1);
+    assert(fixture.flushes == 3 && fixture.submits == 4 &&
+        rotated.before == 0xa5 && rotated.after == 0xa5 &&
+        rotated_list.before == 0xa5 && rotated_list.after == 0xa5);
+    fixture.rotate = 4;
+    device.command_buffer = &packet; device.command_buffer_size = sizeof(packet);
+    device.allocation_list = allocations; device.allocation_list_size = 2;
+    device.render_pending = TRUE;
+    device.pending_command_bytes = device.pending_allocations = 1;
+    table.pfnDispatch(handle, 1, 1, 1);
+    assert(fixture.flushes == 4 && fixture.submits == 4 &&
+        device.render_pending && device.pending_command_bytes == 1 &&
+        device.pending_allocations == 1);
+    device.render_pending = FALSE;
+    device.pending_command_bytes = device.pending_allocations = 0;
+    puts("PASS opt-in typed compute bind/packet callbacks; mapped bytes unchanged offline");
+}
+
 static void test_d3d11_constructed_table(void)
 {
     struct { unsigned char before[32]; D3D11DDI_DEVICEFUNCS funcs;
@@ -3828,6 +4014,7 @@ int main(int argc, char **argv)
     test_copy_only_textures();
     test_mip_resource_creation();
     test_d3d11_constructed_table();
+    test_d3d11_compute_prepare_callbacks();
     test_d3d11_min_lod();
     test_rg32_blur_prerequisite();
     test_rg32_cascade_storage();

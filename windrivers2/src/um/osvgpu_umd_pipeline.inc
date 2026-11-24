@@ -570,6 +570,7 @@ static void APIENTRY osvgpu_destroy_uav_11(D3D10DDI_HDEVICE handle,
         osvgpu_shader_error_at(device, E_INVALIDARG, __FILE__, __LINE__);
         return;
     }
+    if (device->cs_uav == state) device->cs_uav = NULL;
     *link = state->next;
     memset(state, 0, sizeof(*state));
 }

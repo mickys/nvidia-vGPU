@@ -170,6 +170,7 @@ typedef struct osvgpu_umd_raster osvgpu_umd_raster;
 typedef struct osvgpu_umd_sampler osvgpu_umd_sampler;
 typedef struct osvgpu_umd_srv osvgpu_umd_srv;
 typedef struct osvgpu_umd_uav osvgpu_umd_uav;
+typedef struct osvgpu_umd_compute_program osvgpu_umd_compute_program;
 
 typedef struct osvgpu_umd_device {
     ULONG magic;
@@ -205,6 +206,9 @@ typedef struct osvgpu_umd_device {
     osvgpu_umd_layout *input_layout;
     osvgpu_umd_srv *srv_list;
     osvgpu_umd_uav *uav_list;
+    osvgpu_umd_uav *cs_uav;
+    osvgpu_umd_compute_program *cs_program;
+    BOOL qualify_compute_prepare;
     osvgpu_umd_srv *shader_resources[3][128];
     osvgpu_umd_sampler *samplers[3][16];
     osvgpu_umd_resource *stream_outputs[4];
@@ -1451,6 +1455,7 @@ static BOOL osvgpu_bc3_mip_sample_capable(const osvgpu_umd_device *device)
 
 #include "osvgpu_umd_shader.inc"
 #include "osvgpu_umd_pipeline.inc"
+#include "osvgpu_umd_compute.inc"
 #include "osvgpu_umd_states.inc"
 static HRESULT osvgpu_copy_region_now(osvgpu_umd_device *device,
     osvgpu_umd_resource *dst, UINT dst_sub, UINT x, UINT y, UINT z,
@@ -1810,6 +1815,8 @@ static void __attribute__((used)) osvgpu_init_11_table(D3D11DDI_DEVICEFUNCS *fun
     functions->pfnCreateBlendState = osvgpu_create_blend_10_1_state;
     osvgpu_set_srv_callbacks_11(functions);
     osvgpu_set_uav_callbacks_11(functions);
+    if (device != NULL && device->qualify_compute_prepare)
+        osvgpu_set_compute_prepare_callbacks_11(functions);
     osvgpu_set_dsv_callbacks_11(functions);
     osvgpu_set_resource_callbacks_11(functions);
     osvgpu_set_om_callbacks_11(functions);
