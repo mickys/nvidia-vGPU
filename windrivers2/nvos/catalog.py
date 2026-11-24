@@ -214,6 +214,24 @@ for family in ('3','4'):
         row=catalog['OpenGL']['rows']['glColor'+family+suffix]
         row[1:3]=['Production ICD direct state replay passed scalar/vector conversion and display-list copy; native rendered pixels remain unverified.','Offline pass']
         row[5:]=['Integrated production ICD replay','./evidence.html#accepted-patches']
+# Public API rows cite prerequisite DDI evidence without claiming public-call qualification.
+for name in ('ID3D10Device::CopyResource','ID3D10Device::CopySubresourceRegion'):
+    row=catalog['Direct3D 10']['rows'][name]
+    row[1]='Typed copy callback fixture passed 24 accepted and 24 rejected cases at 1079879; public API call and native pixels remain unverified.'
+    row[5:]=['Integrated production UMD fixture','./evidence.html#accepted-patches']
+row=catalog['Direct3D 10']['rows']['ID3D10Device::CheckMultisampleQualityLevels']
+row[1]='Actual D24 4x quality query gate passed production UMD replay at efa49d3; public API call and rendered MSAA pixels remain unverified.'
+row[5:]=['Integrated WDK replay','./evidence.html#accepted-patches']
+for name in ('ID3D11DeviceContext::CopyResource','ID3D11DeviceContext::CopySubresourceRegion','ID3D11Device::CheckMultisampleQualityLevels'):
+    row=catalog['Direct3D 11']['rows'][name]
+    row[1]='Shared lower-level callback evidence is a prerequisite only; shipping D3D11 DDI interface and public API call remain unverified.'
+    row[5:]=['Project scope','./evidence.html#accepted-patches']
+row=catalog['Direct3D 9']['rows']['IDirect3DDevice9::GetRenderTargetData']
+row[1]='Synchronized X8R8G8B8 GPU-to-system-memory DDI replay passed at f9e1936; public call and native pixels remain unverified.'
+row[5:]=['Integrated production DDI replay','./evidence.html#accepted-patches']
+checkpoint('Direct3D 9','X8R8G8B8 render target DDI readback','Production DDI replay passed full and offset rectangles, pitch, lock and unlock errors; native pixels remain unverified.','Offline pass')
+row=catalog['Direct3D 9']['rows']['X8R8G8B8 render target DDI readback']
+row[5:]=['Integrated production DDI replay','./evidence.html#accepted-patches']
 # WGL window-owned interval state passed a direct ICD replay; timing remains unmeasured.
 for name in ('WGL_EXT_swap_control','wglSwapIntervalEXT','wglGetSwapIntervalEXT'):
     row=catalog['WGL']['rows'][name]
