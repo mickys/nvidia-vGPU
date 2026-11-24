@@ -50,7 +50,7 @@ static int spirv_probe(int argc, wchar_t **argv)
     DXGI_ADAPTER_DESC desc{};
     CHECK(adapter->GetDesc(&desc));
     kmt_umd_filename registration{};
-    registered_umd umd, compiler;
+    osvgpu_module_identity umd, compiler;
     constexpr WCHAR umd_name[] = L"osvgpu-wddm-umd.dll";
     constexpr WCHAR compiler_name[] = L"osvgpu-shader-compiler.dll";
     if (!dx10_registration(desc.AdapterLuid, registration) ||

@@ -871,6 +871,11 @@ static HRESULT osvgpu_prepare_draw(osvgpu_umd_device *device,UINT count,UINT fir
     if (status == S_OK && device->geometry_receipts)
         osvgpu_record_qualified_draw(device, gs != NULL);
 #endif
+#ifdef OSVGPU_WOW64_UMD
+    /* Both bound shaders passed the native compilation and upload checks above. */
+    if (status == S_OK && device->wow64_draw_receipts)
+        osvgpu_record_wow64_draw(device, ps ? device->compiler_module : NULL);
+#endif
     if (SUCCEEDED(status) && batch_backing) target->gpu_copy_written = TRUE;
     if (SUCCEEDED(status) && backing && !batch_backing)
         status = osvgpu_copy_region_now(device, target, target_mip, backing_x, backing_y,

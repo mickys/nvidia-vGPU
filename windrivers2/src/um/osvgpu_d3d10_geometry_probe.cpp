@@ -1,7 +1,7 @@
 // Offscreen qualification for tests/shaders/geometry-passthrough.hlsl.
 #include <windows.h>
 #include <d3d10.h>
-#include <bcrypt.h>
+#include "osvgpu_module_identity.hpp"
 #include <stdio.h>
 #include <string.h>
 #include "osvgpu_test_adapter.hpp"
@@ -152,75 +152,6 @@ static bool read_digest(const wchar_t *hex, BYTE (&digest)[32])
     return true;
 }
 
-static bool matches_digest(HANDLE file, const BYTE (&expected)[32])
-{
-    BCRYPT_ALG_HANDLE algorithm = nullptr;
-    BCRYPT_HASH_HANDLE hash = nullptr;
-    BYTE digest[sizeof(expected)]{}, buffer[16384];
-    DWORD bytes = 0;
-    bool ok = BCryptOpenAlgorithmProvider(&algorithm, BCRYPT_SHA256_ALGORITHM, nullptr, 0) == 0 &&
-        BCryptCreateHash(algorithm, &hash, nullptr, 0, nullptr, 0, 0) == 0;
-    while (ok) {
-        ok = ReadFile(file, buffer, sizeof(buffer), &bytes, nullptr) != 0;
-        if (!ok || !bytes) break;
-        ok = BCryptHashData(hash, buffer, bytes, 0) == 0;
-    }
-    ok = ok && BCryptFinishHash(hash, digest, sizeof(digest), 0) == 0 &&
-        !memcmp(digest, expected, sizeof(digest));
-    if (hash) BCryptDestroyHash(hash);
-    if (algorithm) BCryptCloseAlgorithmProvider(algorithm, 0);
-    return ok;
-}
-
-struct registered_umd {
-    HANDLE file = INVALID_HANDLE_VALUE;
-    WCHAR path[32768]{};
-    BY_HANDLE_FILE_INFORMATION identity{};
-
-    ~registered_umd() { if (file != INVALID_HANDLE_VALUE) CloseHandle(file); }
-
-    bool verify(const WCHAR *registered_path, const BYTE (&digest)[32])
-    {
-        // Hold the verified file without write/delete sharing through device
-        // creation and the pixel checks.
-        file = CreateFileW(registered_path, GENERIC_READ, FILE_SHARE_READ, nullptr,
-                           OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-        if (file == INVALID_HANDLE_VALUE) {
-            fprintf(stderr, "Cannot open registered DX10 UMD %ls: %lu\n", registered_path, GetLastError());
-            return false;
-        }
-        const DWORD size = GetFinalPathNameByHandleW(file, path, ARRAYSIZE(path), VOLUME_NAME_DOS);
-        if (!size || size >= ARRAYSIZE(path) || !GetFileInformationByHandle(file, &identity)) {
-            fprintf(stderr, "Cannot resolve registered DX10 UMD identity: %lu\n", GetLastError());
-            return false;
-        }
-        return matches_digest(file, digest);
-    }
-
-    bool is_mapped_as(HMODULE module) const
-    {
-        if (!module || !path[0]) return false;
-        WCHAR mapped[32768]{};
-        const DWORD length = GetModuleFileNameW(module, mapped, ARRAYSIZE(mapped));
-        if (!length || length >= ARRAYSIZE(mapped)) return false;
-        HANDLE loaded = CreateFileW(mapped, GENERIC_READ, FILE_SHARE_READ, nullptr,
-                                    OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-        if (loaded == INVALID_HANDLE_VALUE) return false;
-        BY_HANDLE_FILE_INFORMATION actual{};
-        const DWORD size = GetFinalPathNameByHandleW(loaded, mapped, ARRAYSIZE(mapped), VOLUME_NAME_DOS);
-        const bool same = size > 0 && size < ARRAYSIZE(mapped) &&
-            CompareStringOrdinal(path, -1, mapped, -1, TRUE) == CSTR_EQUAL &&
-            GetFileInformationByHandle(loaded, &actual) &&
-            actual.dwVolumeSerialNumber == identity.dwVolumeSerialNumber &&
-            actual.nFileIndexHigh == identity.nFileIndexHigh &&
-            actual.nFileIndexLow == identity.nFileIndexLow;
-        if (!same)
-            fprintf(stderr, "Loaded DX10 UMD %ls differs from verified file %ls\n", mapped, path);
-        CloseHandle(loaded);
-        return same;
-    }
-};
-
 using receipt_fn = BOOL (WINAPI *)(ULONG_PTR *, ULONG_PTR *, UINT *, BOOL *);
 
 static bool check_receipt(receipt_fn read, ULONG_PTR &device, bool expect_draw, bool expect_gs)
@@ -242,7 +173,7 @@ static int identity_test(const wchar_t *registered_path, const wchar_t *wrong_pa
                          const wchar_t *digest_hex)
 {
     BYTE digest[32]{};
-    registered_umd expected;
+    osvgpu_module_identity expected;
     if (!read_digest(digest_hex, digest) || !expected.verify(registered_path, digest)) {
         fputs("Could not verify expected fixture SHA-256 and file identity\n", stderr);
         return 1;
@@ -265,7 +196,7 @@ static int identity_test(const wchar_t *registered_path, const wchar_t *wrong_pa
     puts("PASS: verified DLL without a qualified device cannot qualify");
     FreeLibrary(right);
     digest[0] ^= 1;
-    registered_umd stale;
+    osvgpu_module_identity stale;
     if (stale.verify(registered_path, digest)) return 1;
     puts("PASS: exact mapped DLL accepted, wrong same-name DLL and stale SHA-256 rejected");
     return 0;
@@ -380,7 +311,7 @@ int wmain(int argc, wchar_t **argv)
         fputs("Expected the SHA-256 of the matched candidate's deployed UMD\n", stderr);
         return 2;
     }
-    registered_umd verified_umd;
+    osvgpu_module_identity verified_umd;
     constexpr WCHAR umd_name[] = L"osvgpu-wddm-umd.dll";
     shader_bytecode vs_code{}, gs_code{}, degenerate_code{}, ps_code{};
     if (!read_shader(argv[2], vs_code) || !read_shader(argv[3], gs_code) ||

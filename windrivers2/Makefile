@@ -438,7 +438,7 @@ $(WOW64_BUILD)/umd-version.obj: $(BUILD)/umd-version.rc Makefile
 	mkdir -p $(@D)
 	$(WIN32RC) -O coff -i $< -o $@
 
-$(WOW64_BUILD)/osvgpu-wddm-umd.dll: $(UMD_SOURCES) $(UMD_HEADERS) $(WOW64_BUILD)/umd-version.obj Makefile $(BUILD)/umd-trace.config
+$(WOW64_BUILD)/osvgpu-wddm-umd.dll: $(UMD_SOURCES) $(UMD_HEADERS) src/um/osvgpu_wow64_draw_receipt.h $(WOW64_BUILD)/umd-version.obj Makefile $(BUILD)/umd-trace.config
 	$(call link_wddm_umd,$(WIN32CC),$(WOW64_UMD_FLAGS),$(WOW64_BUILD)/umd-version.obj)
 
 $(BUILD)/osvgpu-install-wddm.exe: src/um/install_wddm.c
@@ -581,6 +581,16 @@ $(BUILD)/osvgpu-api-probe.exe: src/um/osvgpu_api_probe.cpp
 	  -fno-exceptions -fno-rtti -nostdlib++ -municode -o $@ $< \
 	  -ld3d9 -ld3d10 -ld3d11 -ldxgi -lopengl32 -lgdi32 -luser32
 
+# Opt-in x86 qualification probe for the installed WoW64 package.
+.PHONY: wow64-probe
+wow64-probe: $(BUILD)/wow64/osvgpu-wow64-probe.exe
+
+WIN32CXX ?= i686-w64-mingw32-g++
+$(BUILD)/wow64/osvgpu-wow64-probe.exe: src/um/osvgpu_api_probe.cpp src/um/osvgpu_wow64_probe.inc src/um/osvgpu_module_identity.hpp src/um/osvgpu_test_adapter.hpp src/um/osvgpu_test_phase_log.hpp src/um/osvgpu_wow64_draw_receipt.h
+	mkdir -p $(@D)
+	$(WIN32CXX) -std=c++17 -Wall -Wextra -Werror -fno-exceptions -fno-rtti \
+	  -static -municode -DOSVGPU_WOW64_PROBE -o $@ $< -ld3d9 -ld3d10 -ldxgi -lbcrypt -luser32
+
 $(BUILD)/osvgpu-d3d11-clear-test.exe: src/um/osvgpu_d3d11_clear_test.cpp src/um/osvgpu_test_adapter.hpp
 	mkdir -p $(BUILD)
 	$(CLANGXX) --target=x86_64-w64-windows-gnu -std=c++17 -Wall -Wextra -Werror \
@@ -684,7 +694,7 @@ $(BUILD)/osvgpu-d3d10-draw-test.exe: src/um/osvgpu_d3d10_draw_test.cpp
 	$(CLANGXX) --target=x86_64-w64-windows-gnu -std=c++17 -Wall -Wextra -Werror \
 	  -fno-exceptions -fno-rtti -nostdlib++ -municode -o $@ $< -ld3d10 -ldxgi
 
-$(BUILD)/osvgpu-d3d10-geometry-probe.exe: src/um/osvgpu_d3d10_geometry_probe.cpp src/um/osvgpu_d3d10_spirv_probe.inc include/osvgpu/compiler.h src/um/osvgpu_test_adapter.hpp src/um/osvgpu_test_phase_log.hpp
+$(BUILD)/osvgpu-d3d10-geometry-probe.exe: src/um/osvgpu_d3d10_geometry_probe.cpp src/um/osvgpu_d3d10_spirv_probe.inc include/osvgpu/compiler.h src/um/osvgpu_test_adapter.hpp src/um/osvgpu_test_phase_log.hpp src/um/osvgpu_module_identity.hpp
 	mkdir -p $(BUILD)
 	$(CLANGXX) --target=x86_64-w64-windows-gnu -std=c++17 -Wall -Wextra -Werror \
 	  -Iinclude -fno-exceptions -fno-rtti -nostdlib++ -municode -o $@ $< -ld3d10 -ldxgi -lbcrypt

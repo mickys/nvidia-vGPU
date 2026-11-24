@@ -7,8 +7,14 @@
 #include <string.h>
 #include "osvgpu/compiler.h"
 #include "osvgpu/shader.h"
+#ifdef _WIN64
 _Static_assert(sizeof(struct osvgpu_compile_request) == 56, "request ABI");
 _Static_assert(sizeof(struct osvgpu_compiled_program) == 208, "program ABI");
+#else
+_Static_assert(sizeof(void *) == 4, "x86 pointer ABI");
+_Static_assert(sizeof(struct osvgpu_compile_request) == 44, "request ABI");
+_Static_assert(sizeof(struct osvgpu_compiled_program) == 200, "program ABI");
+#endif
 typedef int (*compile_fn)(const struct osvgpu_compile_request *, struct osvgpu_compiled_program *, char *, uint32_t);
 typedef void (*free_fn)(struct osvgpu_compiled_program *);
 static uint32_t word(const void *p) { uint32_t v; memcpy(&v,p,4); return v; }

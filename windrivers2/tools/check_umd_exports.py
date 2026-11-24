@@ -7,7 +7,7 @@ import subprocess
 from pathlib import Path
 
 EXPORTS = {
-    "WoW64 UMD": {"OpenAdapter", "OpenAdapter10", "OpenAdapter10_2"},
+    "WoW64 UMD": {"OpenAdapter", "OpenAdapter10", "OpenAdapter10_2", "OsvgpuWow64DrawReceipt"},
     "UMD": {"OpenAdapter", "OpenAdapter10", "OpenAdapter10_2", "OpenAdapter12"},
     "ICD": {
         "DrvCopyContext", "DrvCreateContext", "DrvCreateLayerContext",

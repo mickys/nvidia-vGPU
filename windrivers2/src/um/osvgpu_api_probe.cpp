@@ -5,14 +5,22 @@
 #include <windows.h>
 #include <d3d9.h>
 #include <d3d10.h>
+#ifndef OSVGPU_WOW64_PROBE
 #include <d3d11.h>
 #include <d3d12.h>
-#include <dxgi.h>
 #include <GL/gl.h>
+#endif
+#include <dxgi.h>
 #include <stdio.h>
 #include <stdint.h>
 #include <wchar.h>
 #include <string.h>
+
+#ifdef OSVGPU_WOW64_PROBE
+#include "osvgpu_module_identity.hpp"
+#include "osvgpu_test_adapter.hpp"
+#include "osvgpu_wow64_draw_receipt.h"
+#endif
 
 namespace {
 const UINT vendor_id = 0x10de, device_id = 0x26b1, extent = 64;
@@ -38,7 +46,11 @@ int verdict(const char *api, bool pass, const char *detail)
 }
 
 // The first output of the OSVGPU adapter, so windows land on its display.
-bool find_adapter(IDXGIAdapter **adapter, RECT *desktop, wchar_t *device_name)
+bool find_adapter(IDXGIAdapter **adapter, RECT *desktop, wchar_t *device_name
+#ifdef OSVGPU_WOW64_PROBE
+                  , const wchar_t *expected_luid
+#endif
+)
 {
     IDXGIFactory *factory = nullptr;
     if (FAILED(CreateDXGIFactory(__uuidof(IDXGIFactory), reinterpret_cast<void **>(&factory))))
@@ -51,6 +63,16 @@ bool find_adapter(IDXGIAdapter **adapter, RECT *desktop, wchar_t *device_name)
         DXGI_ADAPTER_DESC desc = {};
         if (SUCCEEDED(candidate->GetDesc(&desc)) && desc.VendorId == vendor_id &&
             desc.DeviceId == device_id) {
+#ifdef OSVGPU_WOW64_PROBE
+            wchar_t luid[18]{};
+            swprintf(luid, ARRAYSIZE(luid), L"%08lx:%08lx",
+                     static_cast<unsigned long>(desc.AdapterLuid.HighPart), desc.AdapterLuid.LowPart);
+            printf("DXGICandidate LUID=%ls\n", luid);
+            if (_wcsicmp(luid, expected_luid) != 0) {
+                candidate->Release();
+                continue;
+            }
+#endif
             IDXGIOutput *output = nullptr;
             SetRect(desktop, 0, 0, 0, 0);
             device_name[0] = 0;
@@ -93,12 +115,48 @@ HWND make_window(const RECT &desktop)
     return window;
 }
 
-int probe_d3d9(const RECT &desktop, const wchar_t *output)
+#ifdef OSVGPU_WOW64_PROBE
+const wchar_t umd_name[] = L"osvgpu-wddm-umd32.dll";
+const wchar_t compiler_name[] = L"osvgpu-shader-compil32.dll";
+
+bool loaded_as(const wchar_t *name, const osvgpu_module_identity &identity)
+{
+    const bool matched = identity.is_mapped_as(GetModuleHandleW(name));
+    printf("LoadedIdentity=%ls Result=%s\n", name, matched ? "PASS" : "FAIL");
+    return matched;
+}
+
+bool fallback_loaded()
+{
+    const wchar_t *names[] = {L"d3d10warp.dll", L"d3d9on12.dll", L"d3d11on12.dll"};
+    for (const wchar_t *name : names) {
+        if (GetModuleHandleW(name)) {
+            printf("Fallback=%ls\n", name);
+            return true;
+        }
+    }
+    return false;
+}
+#endif
+
+int probe_d3d9(const RECT &desktop, const wchar_t *output
+#ifdef OSVGPU_WOW64_PROBE
+               , const LUID &luid, const osvgpu_module_identity &umd
+#endif
+)
 {
     static char detail[256];
+#ifdef OSVGPU_WOW64_PROBE
+    const char *api = "d3d9-hal";
+    IDirect3D9Ex *d3d = nullptr;
+    if (FAILED(Direct3DCreate9Ex(D3D_SDK_VERSION, &d3d)))
+        return verdict(api, false, "Direct3DCreate9Ex failed");
+#else
+    const char *api = "d3d9";
     IDirect3D9 *d3d = Direct3DCreate9(D3D_SDK_VERSION);
+#endif
     if (d3d == nullptr)
-        return verdict("d3d9", false, "Direct3DCreate9 returned null");
+        return verdict(api, false, "Direct3DCreate9 returned null");
     MONITORINFOEXW monitor = {};
     monitor.cbSize = sizeof(monitor);
     UINT ordinal = UINT_MAX;
@@ -109,6 +167,12 @@ int probe_d3d9(const RECT &desktop, const wchar_t *output)
             printf("D3D9Adapter[%u]=\"%s\" Driver=%s Vendor=0x%lx Device=0x%lx\n", index,
                    id.Description, id.Driver, id.VendorId, id.DeviceId);
             const HMONITOR handle = d3d->GetAdapterMonitor(index);
+#ifdef OSVGPU_WOW64_PROBE
+            LUID actual{};
+            if (FAILED(d3d->GetAdapterLUID(index, &actual)) ||
+                actual.HighPart != luid.HighPart || actual.LowPart != luid.LowPart)
+                continue;
+#endif
             if (id.VendorId == vendor_id && id.DeviceId == device_id &&
                 output[0] != 0 && handle != nullptr && GetMonitorInfoW(handle, &monitor) &&
                 _wcsicmp(monitor.szDevice, output) == 0) {
@@ -119,7 +183,7 @@ int probe_d3d9(const RECT &desktop, const wchar_t *output)
     }
     if (ordinal == UINT_MAX || ambiguous) {
         d3d->Release();
-        return verdict("d3d9", false, "no unique Direct3D 9 adapter for the OSVGPU display");
+        return verdict(api, false, "no unique Direct3D 9 adapter for the OSVGPU display");
     }
     D3DCAPS9 caps = {};
     const HRESULT caps_status = d3d->GetDeviceCaps(ordinal, D3DDEVTYPE_HAL, &caps);
@@ -128,7 +192,7 @@ int probe_d3d9(const RECT &desktop, const wchar_t *output)
     HWND window = make_window(desktop);
     if (window == nullptr) {
         d3d->Release();
-        return verdict("d3d9", false, "no probe window");
+        return verdict(api, false, "no probe window");
     }
     D3DPRESENT_PARAMETERS pp = {};
     pp.Windowed = TRUE;
@@ -140,6 +204,17 @@ int probe_d3d9(const RECT &desktop, const wchar_t *output)
     IDirect3DDevice9 *device = nullptr;
     HRESULT status = d3d->CreateDevice(ordinal, D3DDEVTYPE_HAL, window,
         D3DCREATE_HARDWARE_VERTEXPROCESSING, &pp, &device);
+#ifdef OSVGPU_WOW64_PROBE
+    snprintf(detail, sizeof(detail), "CreateDevice(HAL, hardware VP)=0x%08lx",
+             static_cast<unsigned long>(status));
+    const bool umd_loaded = loaded_as(umd_name, umd);
+    const bool fallback = fallback_loaded();
+    const int result = verdict(api, SUCCEEDED(status) && device && umd_loaded && !fallback, detail);
+    if (device) device->Release();
+    DestroyWindow(window);
+    d3d->Release();
+    return result;
+#else
     if (FAILED(status)) {
         snprintf(detail, sizeof(detail), "CreateDevice(HAL, hardware VP)=0x%08lx",
                  static_cast<unsigned long>(status));
@@ -184,14 +259,23 @@ int probe_d3d9(const RECT &desktop, const wchar_t *output)
     DestroyWindow(window);
     d3d->Release();
     return result;
+#endif
 }
 
+HRESULT create_d3d10_hardware_device(IDXGIAdapter *adapter, ID3D10Device **device)
+{
+    return D3D10CreateDevice(adapter, D3D10_DRIVER_TYPE_HARDWARE, nullptr, 0,
+                             D3D10_SDK_VERSION, device);
+}
+
+#ifdef OSVGPU_WOW64_PROBE
+#include "osvgpu_wow64_probe.inc"
+#else
 int probe_d3d10(IDXGIAdapter *adapter)
 {
     static char detail[256];
     ID3D10Device *device = nullptr;
-    HRESULT status = D3D10CreateDevice(adapter, D3D10_DRIVER_TYPE_HARDWARE, nullptr, 0,
-        D3D10_SDK_VERSION, &device);
+    HRESULT status = create_d3d10_hardware_device(adapter, &device);
     if (FAILED(status)) {
         snprintf(detail, sizeof(detail), "D3D10CreateDevice=0x%08lx", static_cast<unsigned long>(status));
         return verdict("d3d10", false, detail);
@@ -789,8 +873,10 @@ int probe_gl(const RECT &desktop)
     wglDeleteContext(context);
     return verdict("opengl", hardware && bad == 0 && error == GL_NO_ERROR && swapped, detail);
 }
+#endif
 }
 
+#ifndef OSVGPU_WOW64_PROBE
 int wmain(int argc, wchar_t **argv)
 {
     setvbuf(stdout, nullptr, _IONBF, 0);
@@ -822,3 +908,9 @@ int wmain(int argc, wchar_t **argv)
     fprintf(stderr, "unknown API\n");
     return 2;
 }
+#else
+int wmain(int argc, wchar_t **argv)
+{
+    return wow64_main(argc, argv);
+}
+#endif

@@ -226,6 +226,9 @@ typedef struct osvgpu_umd_device {
     osvgpu_umd_shader *shaders[3];
     osvgpu_umd_shader *shader_list;
     BOOL qualify_rgba8_4x;
+#ifdef OSVGPU_WOW64_UMD
+    BOOL wow64_draw_receipts;
+#endif
     HMODULE compiler_module;
     BOOL compiler_attempted;
     HRESULT compiler_status;
@@ -1491,6 +1494,42 @@ static BOOL osvgpu_aniso_unrestricted_lod(const D3D10_DDI_SAMPLER_DESC *d)
     return d->MipLODBias == 0 && d->MinLOD <= 0 && d->MaxLOD >= 15.99609375f;
 }
 
+#ifdef OSVGPU_WOW64_UMD
+#include "osvgpu_wow64_draw_receipt.h"
+
+static SRWLOCK osvgpu_wow64_receipt_lock = SRWLOCK_INIT;
+static DWORD osvgpu_wow64_receipt_thread;
+static UINT osvgpu_wow64_creates;
+static struct osvgpu_wow64_draw_receipt osvgpu_wow64_receipt;
+
+__declspec(dllexport) BOOL WINAPI OsvgpuWow64DrawReceipt(
+    struct osvgpu_wow64_draw_receipt *receipt)
+{
+    AcquireSRWLockExclusive(&osvgpu_wow64_receipt_lock);
+    const BOOL valid = osvgpu_wow64_creates == 1 &&
+        osvgpu_wow64_receipt_thread == GetCurrentThreadId();
+    if (valid) {
+        *receipt = osvgpu_wow64_receipt;
+        osvgpu_wow64_receipt.drawn = 0;
+        osvgpu_wow64_receipt.draws = 0;
+        osvgpu_wow64_receipt.compiler = NULL;
+    }
+    ReleaseSRWLockExclusive(&osvgpu_wow64_receipt_lock);
+    return valid;
+}
+
+static void osvgpu_record_wow64_draw(osvgpu_umd_device *device, HMODULE compiler)
+{
+    AcquireSRWLockExclusive(&osvgpu_wow64_receipt_lock);
+    if (osvgpu_wow64_receipt_thread == GetCurrentThreadId()) {
+        osvgpu_wow64_receipt.drawn = (ULONG_PTR)device;
+        if (osvgpu_wow64_receipt.draws < 2) ++osvgpu_wow64_receipt.draws;
+        osvgpu_wow64_receipt.compiler = compiler;
+    }
+    ReleaseSRWLockExclusive(&osvgpu_wow64_receipt_lock);
+}
+#endif
+
 #if OSVGPU_INTERNAL_GEOMETRY_DRAW
 /* Private receipt for the single-threaded qualification probe. Consume each
  * draw receipt once. Multiple qualified device creations invalidate the run. */
@@ -1831,6 +1870,12 @@ static HRESULT APIENTRY osvgpu_create_device(
         GetEnvironmentVariableW(L"OSVGPU_GEOMETRY_DRAW_RECEIPTS",
             geometry_qualify, ARRAYSIZE(geometry_qualify)) == 1 && geometry_qualify[0] == L'1';
 #endif
+#ifdef OSVGPU_WOW64_UMD
+    WCHAR wow64_receipts[2];
+    device->wow64_draw_receipts =
+        GetEnvironmentVariableW(L"OSVGPU_WOW64_DRAW_RECEIPTS",
+            wow64_receipts, ARRAYSIZE(wow64_receipts)) == 1 && wow64_receipts[0] == L'1';
+#endif
     WCHAR trace_present[2];
     device->trace_present = GetEnvironmentVariableW(L"OSVGPU_PRESENT_TRACE",
         trace_present, ARRAYSIZE(trace_present)) == 1 && trace_present[0] == L'1';
@@ -1928,6 +1973,17 @@ static HRESULT APIENTRY osvgpu_create_device(
         }
         if (osvgpu_geometry_creates < 2) ++osvgpu_geometry_creates;
         ReleaseSRWLockExclusive(&osvgpu_geometry_receipt_lock);
+    }
+#endif
+#ifdef OSVGPU_WOW64_UMD
+    if (device->wow64_draw_receipts && device->context_created) {
+        AcquireSRWLockExclusive(&osvgpu_wow64_receipt_lock);
+        if (!osvgpu_wow64_creates) {
+            osvgpu_wow64_receipt.created = (ULONG_PTR)device;
+            osvgpu_wow64_receipt_thread = GetCurrentThreadId();
+        }
+        if (osvgpu_wow64_creates < 2) ++osvgpu_wow64_creates;
+        ReleaseSRWLockExclusive(&osvgpu_wow64_receipt_lock);
     }
 #endif
     return S_OK;
