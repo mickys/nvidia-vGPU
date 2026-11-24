@@ -600,7 +600,34 @@ static HRESULT APIENTRY color_fill(HANDLE handle, const D3DDDIARG_COLORFILL *arg
         args->DstRect.bottom > (LONG)target->height) return E_INVALIDARG;
     if (args->DstRect.left || args->DstRect.top ||
         args->DstRect.right != (LONG)target->width ||
-        args->DstRect.bottom != (LONG)target->height) return D3DERR_NOTAVAILABLE;
+        args->DstRect.bottom != (LONG)target->height) {
+        const osvgpu_wddm_rect_fill command = {
+            .magic = OSVGPU_WDDM_COMMAND_MAGIC, .version = OSVGPU_WDDM_COMMAND_VERSION,
+            .size = sizeof(command), .operation = OSVGPU_WDDM_COMMAND_FILL_RECT,
+            .left = args->DstRect.left, .top = args->DstRect.top,
+            .right = args->DstRect.right, .bottom = args->DstRect.bottom,
+            .color = args->Color | 0xff000000u,
+        };
+        if (!device->render || !device->command_buffer ||
+            device->command_buffer_size < sizeof(command) ||
+            !device->allocation_list || !device->allocation_list_size)
+            return D3DERR_NOTAVAILABLE;
+        memcpy(device->command_buffer, &command, sizeof(command));
+        device->allocation_list[0] = (D3DDDI_ALLOCATIONLIST){
+            .hAllocation = target->allocation, .WriteOperation = TRUE,
+        };
+        D3DDDICB_RENDER render = {
+            .CommandLength = sizeof(command), .NumAllocations = 1,
+            .hContext = device->context,
+        };
+        HRESULT status = device->render(device->runtime_device, &render);
+        if (FAILED(status)) return status;
+        device->command_buffer = render.pNewCommandBuffer;
+        device->command_buffer_size = render.NewCommandBufferSize;
+        device->allocation_list = render.pNewAllocationList;
+        device->allocation_list_size = render.NewAllocationListSize;
+        return status;
+    }
     return submit_color_clear(device, target, args->Color);
 }
 

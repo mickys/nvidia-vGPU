@@ -621,6 +621,31 @@ static void spirv_draw(void)
     CHECK(allocations == frees);
 }
 
+static void rectangle_fill(void)
+{
+    struct test_submission *p = &packets[published];
+    osvgpu_wddm_rect_fill fill = {OSVGPU_WDDM_COMMAND_MAGIC, OSVGPU_WDDM_COMMAND_VERSION,
+        sizeof(fill), OSVGPU_WDDM_COMMAND_FILL_RECT, 1, 2, 5, 6, 0xff123456u};
+    MDL pages = {.ByteCount = 4096};
+    osvgpu_wddm_allocation allocation = {.magic = OSVGPU_WDDM_ALLOCATION_MAGIC,
+        .backing_mdl = &pages, .gpu_virtual_address = 0x3200000000ull,
+        .desc = {.width = 16, .height = 16, .pitch = 64, .allocation_bytes = 4096,
+                 .format = OSVGPU_DXGI_FORMAT_BGRX8_UNORM}};
+    DXGK_ALLOCATIONLIST ref = {.hDeviceSpecificAllocation = &allocation, .WriteOperation = 1};
+    DXGKARG_RENDER args = {.pCommand = &fill, .CommandLength = sizeof(fill),
+        .pDmaBuffer = p->dma, .DmaSize = sizeof(p->dma), .pDmaBufferPrivateData = &p->private,
+        .DmaBufferPrivateDataSize = sizeof(p->private), .pAllocationList = &ref, .AllocationListSize = 1};
+    ref.WriteOperation = 0;
+    check_render_failure(&args, STATUS_INVALID_PARAMETER);
+    ref.WriteOperation = 1;
+    allocation.desc.format = OSVGPU_ESCAPE_FORMAT_B8G8R8A8_UNORM;
+    check_render_failure(&args, STATUS_INVALID_PARAMETER);
+    allocation.desc.format = OSVGPU_DXGI_FORMAT_BGRX8_UNORM;
+    CHECK(osvgpu_wddm_render_clear(&context, &args) == STATUS_SUCCESS);
+    CHECK(p->private.dma_bytes == OSVGPU_TWOD_FILL_DWORDS * sizeof(ULONG));
+    CHECK(args.pDmaBuffer == (BYTE *)p->dma + p->private.dma_bytes);
+}
+
 static void vulkan_buffer_copy(void)
 {
     struct test_submission *p = &packets[published];
@@ -766,6 +791,7 @@ void mainCRTStartup(void)
     ordinary();
     geometry_draw();
     spirv_draw();
+    rectangle_fill();
     vulkan_buffer_copy();
     ExitProcess(0);
 }

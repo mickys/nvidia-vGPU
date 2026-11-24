@@ -8578,6 +8578,29 @@ static void test_twod_present(void)
     expect_u32("2D source x", registers[0x8d4 / 4], 4);
     expect_u32("2D source y launch", registers[0x8dc / 4], 5);
     expect_u32("2D no overflow", push[OSVGPU_TWOD_RECT_DWORDS], 0xcdcdcdcd);
+    memset(registers, 0, sizeof(registers));
+    expect_int("G04 rectangle fill", osvgpu_encode_twod_rect(NULL, &dst,
+        0, 0, 7, 11, 13, 17, 0xff1278e4u, push,
+        OSVGPU_TWOD_RECT_DWORDS, &n), OSVGPU_OK);
+    expect_u32("G04 rectangle fill words", (uint32_t)n, OSVGPU_TWOD_FILL_DWORDS);
+    for (i = 0; i < n;) {
+        uint32_t h = push[i++], count = (h >> 16) & 0x1fffu;
+        uint32_t m = (h & 0x1fffu) * 4u;
+        if (!count || i + count > n || m + count * 4 > sizeof(registers)) {
+            expect_int("G04 fill decode bounds", 1, 0); break;
+        }
+        for (j = 0; j < count; ++j) registers[m / 4 + j] = push[i++];
+    }
+    expect_u32("G04 fill resident address high", registers[0x220 / 4], 1);
+    expect_u32("G04 fill resident address low", registers[0x224 / 4], 0x80000);
+    expect_u32("G04 fill color", registers[0x540 / 4], 0xff1278e4u);
+    expect_u32("G04 fill left", registers[0x600 / 4], 7);
+    expect_u32("G04 fill top", registers[0x604 / 4], 11);
+    expect_u32("G04 fill right", registers[0x608 / 4], 20);
+    expect_u32("G04 fill bottom", registers[0x60c / 4], 28);
+    expect_int("G04 invalid fill", osvgpu_encode_twod_rect(NULL, &dst,
+        0, 0, 799, 0, 2, 1, 0, push, OSVGPU_TWOD_RECT_DWORDS, &n), OSVGPU_ERR_RANGE);
+    expect_u32("G04 invalid fill emits no words", (uint32_t)n, 0);
     --src.backing_bytes;
     push[0] = 0x12345678;
     expect_int("2D padded source backing too short", osvgpu_encode_twod_rect(&src, &dst,

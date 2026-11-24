@@ -7,13 +7,14 @@ import sys
 
 source = Path(sys.argv[1]).read_text()
 for name in (
-    "osvgpu_wddm_copy_surface", "osvgpu_wddm_describe_allocation", "osvgpu_wddm_rg32_render_slice",
+    "osvgpu_wddm_twod_surface", "osvgpu_wddm_copy_surface", "osvgpu_wddm_describe_allocation", "osvgpu_wddm_rg32_render_slice",
     "osvgpu_wddm_render_clear_only", "osvgpu_wddm_emit_draw",
     "osvgpu_wddm_draw_write_access", "osvgpu_wddm_mrt_write_access",
     "osvgpu_wddm_draw_render_slice", "osvgpu_wddm_render_draw",
     "osvgpu_wddm_bc1_draw_allocation", "osvgpu_wddm_bc3_srgb_draw_allowed", "osvgpu_wddm_render_textured_private",
     "osvgpu_wddm_render_textured_draw", "osvgpu_wddm_render_spirv",
     "osvgpu_wddm_buffer_surface", "osvgpu_wddm_render_copy",
+    "osvgpu_wddm_render_rect_fill",
     "osvgpu_wddm_render_clear",
     "osvgpu_wddm_patch_dma_buffer",
 ):

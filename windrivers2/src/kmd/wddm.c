@@ -8306,15 +8306,16 @@ static NTSTATUS osvgpu_wddm_setup_twod(osvgpu_wddm_adapter *adapter)
     return status;
 }
 
-static BOOLEAN osvgpu_wddm_copy_surface(const osvgpu_wddm_allocation *allocation,
-    osvgpu_twod_surface *surface)
+static BOOLEAN osvgpu_wddm_twod_surface(const osvgpu_wddm_allocation *allocation,
+    osvgpu_twod_surface *surface, BOOLEAN bgrx_fill)
 {
     const ULONG tiled = OSVGPU_UMD_RESOURCE_TILED_MIPS |
         (1u << OSVGPU_UMD_RESOURCE_MIP_SHIFT);
     if (!allocation || allocation->magic != OSVGPU_WDDM_ALLOCATION_MAGIC ||
         !allocation->backing_mdl || !allocation->gpu_virtual_address ||
         !allocation->desc.allocation_bytes ||
-        !OSVGPU_ESCAPE_FORMAT_IS_RGBA8(allocation->desc.format) ||
+        (bgrx_fill ? allocation->desc.format != OSVGPU_DXGI_FORMAT_BGRX8_UNORM :
+            !OSVGPU_ESCAPE_FORMAT_IS_RGBA8(allocation->desc.format)) ||
         (allocation->desc.flags && allocation->desc.flags != tiled))
         return FALSE;
     surface->gpu_va = allocation->gpu_virtual_address;
@@ -8325,6 +8326,12 @@ static BOOLEAN osvgpu_wddm_copy_surface(const osvgpu_wddm_allocation *allocation
     surface->tiled = allocation->desc.flags == tiled;
     surface->backing_bytes = allocation->desc.allocation_bytes;
     return TRUE;
+}
+
+static BOOLEAN osvgpu_wddm_copy_surface(const osvgpu_wddm_allocation *allocation,
+    osvgpu_twod_surface *surface)
+{
+    return osvgpu_wddm_twod_surface(allocation, surface, FALSE);
 }
 
 static BOOLEAN osvgpu_wddm_buffer_surface(const osvgpu_wddm_allocation *allocation,
@@ -8498,6 +8505,61 @@ static NTSTATUS osvgpu_wddm_render_spirv(HANDLE context_handle, INOUT_PDXGKARG_R
 }
 #endif
 
+static NTSTATUS osvgpu_wddm_render_rect_fill(HANDLE context_handle,
+    INOUT_PDXGKARG_RENDER args)
+{
+    osvgpu_wddm_context *context = context_handle;
+    osvgpu_wddm_rect_fill command;
+    osvgpu_wddm_dma_private *private_data;
+    osvgpu_twod_surface dst = {0};
+    uint32_t push[OSVGPU_TWOD_FILL_DWORDS];
+    size_t words = 0;
+    NTSTATUS status;
+
+    if (!context || context->magic != OSVGPU_WDDM_CONTEXT_MAGIC ||
+        !context->device || context->device->magic != OSVGPU_WDDM_DEVICE_MAGIC ||
+        !context->device->adapter || !args->pCommand ||
+        args->CommandLength != sizeof(command) || args->MultipassOffset ||
+        !args->pDmaBuffer || !args->pDmaBufferPrivateData ||
+        args->DmaBufferPrivateDataSize < sizeof(*private_data) ||
+        !args->pAllocationList || args->AllocationListSize != 1 ||
+        !args->pAllocationList[0].WriteOperation)
+        return STATUS_INVALID_PARAMETER;
+    __try {
+        RtlCopyMemory(&command, args->pCommand, sizeof(command));
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    const osvgpu_wddm_allocation *allocation =
+        args->pAllocationList[0].hDeviceSpecificAllocation;
+    if (command.magic != OSVGPU_WDDM_COMMAND_MAGIC ||
+        command.version != OSVGPU_WDDM_COMMAND_VERSION ||
+        command.size != sizeof(command) ||
+        command.operation != OSVGPU_WDDM_COMMAND_FILL_RECT ||
+        !allocation || allocation->is_standard || allocation->is_primary ||
+        !osvgpu_wddm_twod_surface(allocation, &dst, TRUE) || dst.tiled ||
+        command.left >= command.right || command.top >= command.bottom ||
+        command.right > dst.width || command.bottom > dst.height ||
+        osvgpu_encode_twod_rect(NULL, &dst, 0, 0, command.left, command.top,
+            command.right - command.left, command.bottom - command.top,
+            command.color, push, RTL_NUMBER_OF(push), &words) != OSVGPU_OK)
+        return STATUS_INVALID_PARAMETER;
+    if (words * sizeof(ULONG) > args->DmaSize)
+        return STATUS_GRAPHICS_INSUFFICIENT_DMA_BUFFER;
+    status = osvgpu_wddm_setup_twod(context->device->adapter);
+    if (!NT_SUCCESS(status)) return status;
+    private_data = args->pDmaBufferPrivateData;
+    private_data->magic = OSVGPU_WDDM_DMA_PRIVATE_MAGIC;
+    private_data->size = sizeof(*private_data);
+    private_data->dma_buffer = args->pDmaBuffer;
+    private_data->dma_bytes = (ULONG)(words * sizeof(ULONG));
+    private_data->reserved = 0;
+    private_data->has_textures = 0;
+    RtlCopyMemory(args->pDmaBuffer, push, private_data->dma_bytes);
+    args->pDmaBuffer = (PUCHAR)args->pDmaBuffer + private_data->dma_bytes;
+    return STATUS_SUCCESS;
+}
+
 static NTSTATUS APIENTRY osvgpu_wddm_render_clear(
     HANDLE context_handle, INOUT_PDXGKARG_RENDER args)
 {
@@ -8519,6 +8581,8 @@ static NTSTATUS APIENTRY osvgpu_wddm_render_clear(
 #endif
     if (OSVGPU_INTERNAL_VULKAN_BUFFER_COPY && header[3] == OSVGPU_WDDM_COMMAND_COPY_BUFFER)
         return osvgpu_wddm_render_copy(context_handle, args, TRUE);
+    if (header[3] == OSVGPU_WDDM_COMMAND_FILL_RECT)
+        return osvgpu_wddm_render_rect_fill(context_handle, args);
     if (header[3] == OSVGPU_WDDM_COMMAND_COPY_COLOR)
         return osvgpu_wddm_render_copy(context_handle, args, FALSE);
     if (header[3] == OSVGPU_WDDM_COMMAND_DRAW ||

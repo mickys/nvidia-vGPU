@@ -176,6 +176,7 @@ static inline uint32_t osvgpu_umd_layer_count(uint32_t flags)
 #define OSVGPU_WDDM_COMMAND_CLEAR_DEPTH 11u
 #define OSVGPU_WDDM_COMMAND_COPY_COLOR 12u
 #define OSVGPU_WDDM_COMMAND_COPY_BUFFER 18u
+#define OSVGPU_WDDM_COMMAND_FILL_RECT 19u
 #define OSVGPU_VULKAN_COPY_PAGE_BYTES 4096u
 
 typedef struct osvgpu_wddm_buffer_copy {
@@ -186,6 +187,10 @@ typedef struct osvgpu_wddm_color_copy {
     uint32_t magic, version, size, operation;
     uint32_t source_x, source_y, destination_x, destination_y, width, height;
 } osvgpu_wddm_color_copy;
+typedef struct osvgpu_wddm_rect_fill {
+    uint32_t magic, version, size, operation;
+    uint32_t left, top, right, bottom, color;
+} osvgpu_wddm_rect_fill;
 
 /* Depth clear uses rgba[0] for float bits, rgba[1] for stencil and
  * rgba[2] for aspects. An aspect word of zero denotes the legacy depth clear. */

@@ -38,19 +38,28 @@ static HRESULT APIENTRY render_target(HANDLE device, D3DDDICB_RENDER *args)
 {
     ++renders;
     const osvgpu_wddm_command *command = &commands[buffer_index];
+    const osvgpu_wddm_rect_fill *rect = (const osvgpu_wddm_rect_fill *)command;
     const D3DDDI_ALLOCATIONLIST *list = &lists[buffer_index];
     const FLOAT expected[] = {0x12 / 255.0f, 0x78 / 255.0f, 0xe4 / 255.0f, 1.0f};
     if (device != &runtime_device || args->hContext != &runtime_context ||
-        args->CommandOffset || args->CommandLength != sizeof(*command) ||
+        (rect->operation == OSVGPU_WDDM_COMMAND_FILL_RECT &&
+         (args->CommandLength != sizeof(*rect) || rect->left != 0 || rect->top != 0 ||
+          rect->right != 64 || rect->bottom != 9 || rect->color != 0xff1278e4u ||
+          rect->magic != OSVGPU_WDDM_COMMAND_MAGIC ||
+          rect->version != OSVGPU_WDDM_COMMAND_VERSION || rect->size != sizeof(*rect))) ||
+        args->CommandOffset ||
+        (rect->operation != OSVGPU_WDDM_COMMAND_FILL_RECT &&
+         args->CommandLength != sizeof(*command)) ||
         args->NumAllocations != 1 || args->NumPatchLocations ||
         args->Flags.Value || args->BroadcastContextCount ||
         command->magic != OSVGPU_WDDM_COMMAND_MAGIC ||
         command->version != OSVGPU_WDDM_COMMAND_VERSION ||
-        command->size != sizeof(*command) || command->operation != OSVGPU_WDDM_COMMAND_CLEAR_TARGET ||
-        command->allocation_index || command->reserved || command->width != 65 ||
-        command->height != 9 || command->pitch != 512 ||
-        command->format != OSVGPU_DXGI_FORMAT_BGRX8_UNORM ||
-        memcmp(command->rgba, expected, sizeof(expected)) ||
+        (rect->operation != OSVGPU_WDDM_COMMAND_FILL_RECT &&
+         (command->size != sizeof(*command) || command->operation != OSVGPU_WDDM_COMMAND_CLEAR_TARGET ||
+          command->allocation_index || command->reserved || command->width != 65 ||
+          command->height != 9 || command->pitch != 512 ||
+          command->format != OSVGPU_DXGI_FORMAT_BGRX8_UNORM ||
+          memcmp(command->rgba, expected, sizeof(expected)))) ||
         list->hAllocation != 2 || list->Value != 1) {
         unexpected_callback = TRUE;
         return E_UNEXPECTED;
@@ -270,15 +279,26 @@ static int check_render_target(HANDLE device, const D3DDDI_DEVICEFUNCS *funcs, H
     };
     CHECK(funcs->pfnColorFill(device, NULL) == E_INVALIDARG);
     fill.DstRect.right = 64;
-    CHECK(funcs->pfnColorFill(device, &fill) == D3DERR_NOTAVAILABLE && renders == 3);
-    fill.DstRect.right = 66;
+    fill.DstRect.left = -1;
     CHECK(funcs->pfnColorFill(device, &fill) == E_INVALIDARG && renders == 3);
+    fill.DstRect.left = 64;
+    CHECK(funcs->pfnColorFill(device, &fill) == E_INVALIDARG && renders == 3);
+    fill.DstRect.left = 0;
+    fill.DstRect.bottom = 10;
+    CHECK(funcs->pfnColorFill(device, &fill) == E_INVALIDARG && renders == 3);
+    fill.DstRect.bottom = 9;
+    render_status = E_ACCESSDENIED;
+    CHECK(funcs->pfnColorFill(device, &fill) == E_ACCESSDENIED && renders == 4);
+    render_status = S_OK;
+    CHECK(funcs->pfnColorFill(device, &fill) == S_OK && renders == 5);
+    fill.DstRect.right = 66;
+    CHECK(funcs->pfnColorFill(device, &fill) == E_INVALIDARG && renders == 5);
     fill.DstRect.right = 65;
     fill.SubResourceIndex = 1;
-    CHECK(funcs->pfnColorFill(device, &fill) == D3DERR_NOTAVAILABLE && renders == 3);
+    CHECK(funcs->pfnColorFill(device, &fill) == D3DERR_NOTAVAILABLE && renders == 5);
     fill.SubResourceIndex = 0;
-    CHECK(funcs->pfnColorFill(device, &fill) == S_OK && renders == 4);
-    CHECK(funcs->pfnClear(device, &clear, 0, NULL) == E_INVALIDARG && renders == 4);
+    CHECK(funcs->pfnColorFill(device, &fill) == S_OK && renders == 6);
+    CHECK(funcs->pfnClear(device, &clear, 0, NULL) == E_INVALIDARG && renders == 6);
     bind.hRenderTarget = target.hResource;
     CHECK(funcs->pfnSetRenderTarget(device, &bind) == S_OK);
     D3DDDIARG_LOCK lock = {.hResource = target.hResource};
@@ -292,12 +312,12 @@ static int check_render_target(HANDLE device, const D3DDDI_DEVICEFUNCS *funcs, H
     CHECK(funcs->pfnDestroyResource(device, target.hResource) == E_ACCESSDENIED);
     CHECK(deallocations == 3 && backing_committed());
     deallocate_status = S_OK;
-    CHECK(funcs->pfnClear(device, &clear, 0, NULL) == S_OK && renders == 5);
+    CHECK(funcs->pfnClear(device, &clear, 0, NULL) == S_OK && renders == 7);
     short_replacement = TRUE;
-    CHECK(funcs->pfnClear(device, &clear, 0, NULL) == S_OK && renders == 6);
-    CHECK(funcs->pfnClear(device, &clear, 0, NULL) == D3DERR_NOTAVAILABLE && renders == 6);
+    CHECK(funcs->pfnClear(device, &clear, 0, NULL) == S_OK && renders == 8);
+    CHECK(funcs->pfnClear(device, &clear, 0, NULL) == D3DERR_NOTAVAILABLE && renders == 8);
     CHECK(funcs->pfnDestroyResource(device, target.hResource) == S_OK);
-    CHECK(funcs->pfnClear(device, &clear, 0, NULL) == E_INVALIDARG && renders == 6);
+    CHECK(funcs->pfnClear(device, &clear, 0, NULL) == E_INVALIDARG && renders == 8);
     CHECK(funcs->pfnSetRenderTarget(device, &bind) == E_INVALIDARG);
     CHECK(funcs->pfnDestroyResource(device, target.hResource) == E_INVALIDARG);
     CHECK(deallocations == 4 && !backing_committed());
