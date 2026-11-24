@@ -169,6 +169,7 @@ typedef struct osvgpu_umd_raster osvgpu_umd_raster;
 
 typedef struct osvgpu_umd_sampler osvgpu_umd_sampler;
 typedef struct osvgpu_umd_srv osvgpu_umd_srv;
+typedef struct osvgpu_umd_uav osvgpu_umd_uav;
 
 typedef struct osvgpu_umd_device {
     ULONG magic;
@@ -203,6 +204,7 @@ typedef struct osvgpu_umd_device {
     UINT sample_mask, stencil_ref;
     osvgpu_umd_layout *input_layout;
     osvgpu_umd_srv *srv_list;
+    osvgpu_umd_uav *uav_list;
     osvgpu_umd_srv *shader_resources[3][128];
     osvgpu_umd_sampler *samplers[3][16];
     osvgpu_umd_resource *stream_outputs[4];
@@ -261,6 +263,14 @@ struct osvgpu_umd_srv {
     UINT first_mip, mip_count;
     UINT first_layer, layer_count;
     D3D10DDIRESOURCE_TYPE dimension;
+};
+
+struct osvgpu_umd_uav {
+    osvgpu_umd_device *device;
+    osvgpu_umd_resource *resource;
+    osvgpu_umd_uav *next;
+    DXGI_FORMAT format;
+    UINT first_element, element_count;
 };
 
 struct osvgpu_umd_sampler {
@@ -1799,6 +1809,7 @@ static void __attribute__((used)) osvgpu_init_11_table(D3D11DDI_DEVICEFUNCS *fun
     functions->pfnCalcPrivateBlendStateSize = osvgpu_calc_private_blend_10_1_state_size;
     functions->pfnCreateBlendState = osvgpu_create_blend_10_1_state;
     osvgpu_set_srv_callbacks_11(functions);
+    osvgpu_set_uav_callbacks_11(functions);
     osvgpu_set_dsv_callbacks_11(functions);
     osvgpu_set_resource_callbacks_11(functions);
     osvgpu_set_om_callbacks_11(functions);
@@ -3017,7 +3028,9 @@ static BOOL osvgpu_translate_resource_11(const D3D11DDIARG_CREATERESOURCE *args,
         D3D10_DDI_RESOURCE_MISC_SHARED | D3D10_DDI_RESOURCE_MISC_DISCARD_ON_PRESENT |
         D3D11_DDI_RESOURCE_MISC_DRAWINDIRECT_ARGS | clamp;
     if (!args || args->ByteStride ||
-        (args->BindFlags & ~(D3D10_DDI_BIND_MASK & ~D3D10_DDI_BIND_STREAM_OUTPUT)) ||
+        (args->BindFlags & ~((D3D10_DDI_BIND_MASK & ~D3D10_DDI_BIND_STREAM_OUTPUT) |
+            (args->ResourceDimension == D3D10DDIRESOURCE_BUFFER &&
+             args->Usage == D3D10_DDI_USAGE_DEFAULT ? D3D11_DDI_BIND_UNORDERED_ACCESS : 0))) ||
         (args->MapFlags & ~D3D10_DDI_CPU_ACCESS_MASK) || (args->MiscFlags & ~misc) ||
         !args->pMipInfoList || !args->MipLevels || args->MipLevels > OSVGPU_MAX_MIP_LEVELS ||
         !args->ArraySize)
@@ -3112,8 +3125,17 @@ static HRESULT osvgpu_resource_11(D3D10DDI_HDEVICE handle,
     D3D10DDI_HRTRESOURCE runtime)
 {
     D3D10DDIARG_CREATERESOURCE legacy;
-    if (!osvgpu_translate_resource_11(args, &legacy) ||
-        osvgpu_calc_private_resource_size(handle, &legacy) == (SIZE_T)-1)
+    if (!osvgpu_translate_resource_11(args, &legacy))
+        return E_INVALIDARG;
+    D3D10DDIARG_CREATERESOURCE checked = legacy;
+    if (legacy.BindFlags & D3D11_DDI_BIND_UNORDERED_ACCESS) {
+        if (legacy.ResourceDimension != D3D10DDIRESOURCE_BUFFER ||
+            legacy.Usage != D3D10_DDI_USAGE_DEFAULT ||
+            (legacy.BindFlags & D3D10_DDI_BIND_CONSTANT_BUFFER))
+            return E_INVALIDARG;
+        checked.BindFlags &= ~D3D11_DDI_BIND_UNORDERED_ACCESS;
+    }
+    if (osvgpu_calc_private_resource_size(handle, &checked) == (SIZE_T)-1)
         return E_INVALIDARG;
     HRESULT status = osvgpu_prepare_or_create_resource(osvgpu_device_from_handle(handle),
         &legacy, output, runtime, TRUE);
@@ -3286,6 +3308,8 @@ static void APIENTRY osvgpu_destroy_resource(
                 if(device->shader_resources[stage][slot]==v)device->shader_resources[stage][slot]=NULL;
             v->resource=NULL;
         }
+    for (osvgpu_umd_uav *view = device->uav_list; view; view = view->next)
+        if (view->resource == resource) view->resource = NULL;
     for (UINT i=0;i<4;++i) if(device->stream_outputs[i]==resource){
         device->stream_outputs[i]=NULL;device->stream_output_offsets[i]=0;
     }

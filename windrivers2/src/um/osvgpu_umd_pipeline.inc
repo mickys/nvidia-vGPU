@@ -516,6 +516,70 @@ static inline void osvgpu_set_srv_callbacks_11(D3D11DDI_DEVICEFUNCS *funcs)
     funcs->pfnCreateShaderResourceView = osvgpu_create_srv_11;
 }
 
+/* Keep 11.0 buffer UAVs in the same intrusive ownership model as SRVs. */
+static SIZE_T APIENTRY osvgpu_calc_uav_11(D3D10DDI_HDEVICE handle,
+    const D3D11DDIARG_CREATEUNORDEREDACCESSVIEW *args)
+{
+    osvgpu_umd_device *device = osvgpu_device_from_handle(handle);
+    if (!device || !args || args->ResourceDimension != D3D10DDIRESOURCE_BUFFER ||
+        args->Buffer.Flags || !args->Buffer.NumElements)
+        return (SIZE_T)-1;
+    osvgpu_umd_resource *resource = osvgpu_resource_from_handle(args->hDrvResource);
+    if (!resource || resource->device != device || !resource->allocated ||
+        resource->desc.flags != OSVGPU_UMD_RESOURCE_BUFFER ||
+        !(resource->bind_flags & D3D11_DDI_BIND_UNORDERED_ACCESS))
+        return (SIZE_T)-1;
+    UINT element_bytes = osvgpu_buffer_format_bytes(args->Format);
+    UINT64 end = ((UINT64)args->Buffer.FirstElement + args->Buffer.NumElements) * element_bytes;
+    return element_bytes && end <= resource->desc.width &&
+        end <= resource->desc.allocation_bytes ? sizeof(osvgpu_umd_uav) : (SIZE_T)-1;
+}
+
+static void APIENTRY osvgpu_create_uav_11(D3D10DDI_HDEVICE handle,
+    const D3D11DDIARG_CREATEUNORDEREDACCESSVIEW *args,
+    D3D11DDI_HUNORDEREDACCESSVIEW view, D3D11DDI_HRTUNORDEREDACCESSVIEW runtime)
+{
+    osvgpu_umd_device *device = osvgpu_device_from_handle(handle);
+    (void)runtime;
+    if (!device) return;
+    if (!view.pDrvPrivate || osvgpu_calc_uav_11(handle, args) == (SIZE_T)-1) {
+        osvgpu_shader_error_at(device, E_INVALIDARG, __FILE__, __LINE__);
+        return;
+    }
+    osvgpu_umd_uav *state = view.pDrvPrivate;
+    memset(state, 0, sizeof(*state));
+    state->device = device;
+    state->resource = osvgpu_resource_from_handle(args->hDrvResource);
+    state->format = args->Format;
+    state->first_element = args->Buffer.FirstElement;
+    state->element_count = args->Buffer.NumElements;
+    state->next = device->uav_list;
+    device->uav_list = state;
+}
+
+static void APIENTRY osvgpu_destroy_uav_11(D3D10DDI_HDEVICE handle,
+    D3D11DDI_HUNORDEREDACCESSVIEW view)
+{
+    osvgpu_umd_device *device = osvgpu_device_from_handle(handle);
+    if (!device || !view.pDrvPrivate) return;
+    osvgpu_umd_uav *state = view.pDrvPrivate;
+    osvgpu_umd_uav **link = &device->uav_list;
+    while (*link && *link != state) link = &(*link)->next;
+    if (!*link) {
+        osvgpu_shader_error_at(device, E_INVALIDARG, __FILE__, __LINE__);
+        return;
+    }
+    *link = state->next;
+    memset(state, 0, sizeof(*state));
+}
+
+static inline void osvgpu_set_uav_callbacks_11(D3D11DDI_DEVICEFUNCS *funcs)
+{
+    funcs->pfnCalcPrivateUnorderedAccessViewSize = osvgpu_calc_uav_11;
+    funcs->pfnCreateUnorderedAccessView = osvgpu_create_uav_11;
+    funcs->pfnDestroyUnorderedAccessView = osvgpu_destroy_uav_11;
+}
+
 static void APIENTRY osvgpu_destroy_srv(D3D10DDI_HDEVICE h,D3D10DDI_HSHADERRESOURCEVIEW handle)
 {
     osvgpu_umd_device *d=osvgpu_device_from_handle(h);

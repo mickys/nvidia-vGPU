@@ -2614,13 +2614,16 @@ static void test_d3d11_constructed_table(void)
     assert(guarded.funcs.pfnSetResourceMinLOD == osvgpu_set_resource_min_lod);
     assert(guarded.funcs.pfnDrawInstancedIndirect == osvgpu_draw_instanced_indirect);
     assert(guarded.funcs.pfnDrawIndexedInstancedIndirect == osvgpu_draw_indexed_instanced_indirect);
-    assert(!guarded.funcs.pfnDispatch && !guarded.funcs.pfnCreateUnorderedAccessView);
+    assert(!guarded.funcs.pfnDispatch);
+    assert(guarded.funcs.pfnCalcPrivateUnorderedAccessViewSize == osvgpu_calc_uav_11);
+    assert(guarded.funcs.pfnCreateUnorderedAccessView == osvgpu_create_uav_11);
+    assert(guarded.funcs.pfnDestroyUnorderedAccessView == osvgpu_destroy_uav_11);
     size_t installed = 0;
     uintptr_t slots[150];
     _Static_assert(sizeof(slots) == sizeof(guarded.funcs), "slot extent");
     memcpy(slots, &guarded.funcs, sizeof(slots));
     for (size_t i = 0; i < 150; ++i) installed += slots[i] != 0;
-    assert(installed == 101);
+    assert(installed == 104);
     for (size_t i = 146; i < 150; ++i) assert(slots[i] == 0);
     printf("Constructed 11.0 table: %zu/150 callbacks; build-2 recycle tail empty\n", installed);
     UINT support = 0;
@@ -2960,6 +2963,110 @@ static void test_d3d11_resource_slots(D3D10DDI_HDEVICE handle,
     table.pfnDestroyResource(handle, out);
     assert(resource11_allocs == 3 && resource11_frees == 3 && !resource11_errors);
 
+    osvgpu_set_uav_callbacks_11(&table);
+    osvgpu_umd_device other_device = {.magic = OSVGPU_UMD_DEVICE_HANDLE_MAGIC};
+    const D3D10DDI_HDEVICE wrong = {&other_device};
+    const D3D10DDI_MIPINFO uav_mip = {64, 1, 1, 64, 1, 1};
+    const D3D11DDIARG_CREATERESOURCE uav_buffer = {
+        .pMipInfoList = &uav_mip, .ResourceDimension = D3D10DDIRESOURCE_BUFFER,
+        .BindFlags = D3D11_DDI_BIND_UNORDERED_ACCESS,
+        .Usage = D3D10_DDI_USAGE_DEFAULT, .MipLevels = 1, .ArraySize = 1,
+    };
+    const D3D10DDIARG_CREATERESOURCE legacy_uav = {
+        .pMipInfoList = &uav_mip, .ResourceDimension = D3D10DDIRESOURCE_BUFFER,
+        .BindFlags = D3D11_DDI_BIND_UNORDERED_ACCESS,
+        .Usage = D3D10_DDI_USAGE_DEFAULT, .MipLevels = 1, .ArraySize = 1,
+    };
+    assert(size10(handle, &legacy_uav) == (SIZE_T)-1);
+    BYTE rejected_legacy[sizeof(guarded.resource)];
+    memset(&guarded.resource, 0xa5, sizeof(guarded.resource));
+    memset(rejected_legacy, 0xa5, sizeof(rejected_legacy));
+    create10(handle, &legacy_uav, out, runtime);
+    assert(!memcmp(&guarded.resource, rejected_legacy, sizeof(rejected_legacy)) &&
+        resource11_allocs == 3 && !resource11_errors);
+    D3D11DDIARG_CREATERESOURCE mixed_uav = uav_buffer;
+    mixed_uav.BindFlags |= D3D10_DDI_BIND_CONSTANT_BUFFER;
+    assert(table.pfnCalcPrivateResourceSize(handle, &mixed_uav) == (SIZE_T)-1);
+    table.pfnCreateResource(handle, &mixed_uav, out, runtime);
+    assert(!memcmp(&guarded.resource, rejected_legacy, sizeof(rejected_legacy)) &&
+        resource11_allocs == 3 && resource11_errors == 1 && resource11_error == E_INVALIDARG);
+    resource11_errors = 0;
+    device->last_error = S_OK;
+    assert(table.pfnCalcPrivateResourceSize(handle, &uav_buffer) == sizeof(guarded.resource));
+    table.pfnCreateResource(handle, &uav_buffer, out, runtime);
+    assert(created->allocated && created->desc.flags == OSVGPU_UMD_RESOURCE_BUFFER &&
+        created->bind_flags == D3D11_DDI_BIND_UNORDERED_ACCESS && !resource11_errors);
+    osvgpu_umd_uav state = {0};
+    const D3D11DDI_HUNORDEREDACCESSVIEW view = {&state};
+    D3D11DDIARG_CREATEUNORDEREDACCESSVIEW uav = {
+        .hDrvResource = out, .Format = DXGI_FORMAT_R8_UINT,
+        .ResourceDimension = D3D10DDIRESOURCE_BUFFER,
+        .Buffer = {.FirstElement = 8, .NumElements = 24},
+    };
+    assert(table.pfnCalcPrivateUnorderedAccessViewSize(handle, &uav) == sizeof(state));
+    table.pfnCreateUnorderedAccessView(handle, &uav, view,
+        (D3D11DDI_HRTUNORDEREDACCESSVIEW){0});
+    assert(state.device == device && state.resource == created &&
+        state.first_element == 8 && state.element_count == 24 && device->uav_list == &state);
+    osvgpu_umd_resource foreign = *created;
+    foreign.device = &other_device;
+    D3D11DDIARG_CREATEUNORDEREDACCESSVIEW other_view = uav;
+    other_view.hDrvResource = (D3D10DDI_HRESOURCE){&foreign};
+    assert(table.pfnCalcPrivateUnorderedAccessViewSize(handle, &other_view) == (SIZE_T)-1);
+    foreign.device = device;
+    foreign.bind_flags = D3D10_DDI_BIND_SHADER_RESOURCE;
+    assert(table.pfnCalcPrivateUnorderedAccessViewSize(handle, &other_view) == (SIZE_T)-1);
+    D3D11DDIARG_CREATEUNORDEREDACCESSVIEW float_view = uav;
+    float_view.Format = DXGI_FORMAT_R32G32B32A32_FLOAT;
+    float_view.Buffer.FirstElement = 1;
+    float_view.Buffer.NumElements = 3;
+    assert(table.pfnCalcPrivateUnorderedAccessViewSize(handle, &float_view) == sizeof(state));
+    float_view.Buffer.NumElements = 4;
+    assert(table.pfnCalcPrivateUnorderedAccessViewSize(handle, &float_view) == (SIZE_T)-1);
+    D3D11DDIARG_CREATEUNORDEREDACCESSVIEW invalid[] = {
+        {.hDrvResource = out, .Format = DXGI_FORMAT_R8_UINT,
+         .ResourceDimension = D3D10DDIRESOURCE_BUFFER,
+         .Buffer = {.FirstElement = 0, .NumElements = 0}},
+        {.hDrvResource = out, .Format = DXGI_FORMAT_R8_UINT,
+         .ResourceDimension = D3D10DDIRESOURCE_BUFFER,
+         .Buffer = {.FirstElement = 60, .NumElements = 8}},
+        {.hDrvResource = out, .Format = DXGI_FORMAT_R8_UINT,
+         .ResourceDimension = D3D10DDIRESOURCE_BUFFER,
+         .Buffer = {.FirstElement = UINT_MAX, .NumElements = UINT_MAX}},
+        {.hDrvResource = out, .Format = DXGI_FORMAT_UNKNOWN,
+         .ResourceDimension = D3D10DDIRESOURCE_BUFFER,
+         .Buffer = {.FirstElement = 0, .NumElements = 1}},
+        {.hDrvResource = out, .Format = DXGI_FORMAT_R8_UINT,
+         .ResourceDimension = D3D10DDIRESOURCE_TEXTURE2D,
+         .Buffer = {.FirstElement = 0, .NumElements = 1}},
+        {.hDrvResource = out, .Format = DXGI_FORMAT_R8_UINT,
+         .ResourceDimension = D3D10DDIRESOURCE_BUFFER,
+         .Buffer = {.FirstElement = 0, .NumElements = 1,
+                    .Flags = D3D11_DDI_BUFFER_UAV_FLAG_RAW}},
+    };
+    for (UINT i = 0; i < ARRAYSIZE(invalid); ++i) {
+        osvgpu_umd_uav rejected;
+        memset(&rejected, 0xa5, sizeof(rejected));
+        osvgpu_umd_uav before = rejected;
+        assert(table.pfnCalcPrivateUnorderedAccessViewSize(handle, &invalid[i]) == (SIZE_T)-1);
+        table.pfnCreateUnorderedAccessView(handle, &invalid[i],
+            (D3D11DDI_HUNORDEREDACCESSVIEW){&rejected},
+            (D3D11DDI_HRTUNORDEREDACCESSVIEW){0});
+        assert(!memcmp(&rejected, &before, sizeof(rejected)) &&
+            resource11_errors == i + 1 && resource11_error == E_INVALIDARG);
+    }
+    assert(table.pfnCalcPrivateUnorderedAccessViewSize(wrong, &uav) == (SIZE_T)-1);
+    table.pfnDestroyResource(handle, out);
+    assert(state.resource == NULL && device->uav_list == &state);
+    assert(table.pfnCalcPrivateUnorderedAccessViewSize(handle, &uav) == (SIZE_T)-1);
+    table.pfnDestroyUnorderedAccessView(wrong, view);
+    assert(device->uav_list == &state);
+    table.pfnDestroyUnorderedAccessView(handle, view);
+    assert(!device->uav_list && !state.device);
+    assert(resource11_allocs == 4 && resource11_frees == 4);
+    resource11_errors = 0;
+    device->last_error = S_OK;
+
     const D3D10DDI_MIPINFO padded = {7, 3, 1, 16, 3, 1};
     const D3D10DDI_MIPINFO large = {8192, 8192, 1, 8192, 8192, 1};
     D3D11DDIARG_CREATERESOURCE bad[11];
@@ -2994,17 +3101,32 @@ static void test_d3d11_resource_slots(D3D10DDI_HDEVICE handle,
         assert(resource11_errors == i + 1 &&
             resource11_error == (i == 10 ? E_OUTOFMEMORY : E_INVALIDARG));
         assert(!memcmp(&guarded.resource, sentinel, sizeof(sentinel)));
-        assert(primary.DriverFlags == 0x80 && resource11_allocs == 3 && resource11_frees == 3);
+        assert(primary.DriverFlags == 0x80 && resource11_allocs == 4 && resource11_frees == 4);
     }
 
     resource11_allocate_result = E_FAIL;
     table.pfnCreateResource(handle, &desc, out, runtime);
-    assert(resource11_allocs == 4 && resource11_errors == ARRAYSIZE(bad) + 2 &&
+    assert(resource11_allocs == 5 && resource11_errors == ARRAYSIZE(bad) + 2 &&
         resource11_error == E_FAIL && device->last_error == E_FAIL);
     assert(primary.DriverFlags == 0x80 && !created->magic && !created->allocated && !created->pixels);
     table.pfnDestroyResource(handle, out);
-    assert(resource11_frees == 3);
+    assert(resource11_frees == 4);
     assert(guarded.before == 0x1122334455667788ull && guarded.after == 0x8877665544332211ull);
+
+    resource11_allocate_result = S_OK;
+    const D3D10DDIARG_CREATERESOURCE ordinary_cb = {
+        .pMipInfoList = &uav_mip, .ResourceDimension = D3D10DDIRESOURCE_BUFFER,
+        .BindFlags = D3D10_DDI_BIND_CONSTANT_BUFFER,
+        .Usage = D3D10_DDI_USAGE_DEFAULT, .MipLevels = 1, .ArraySize = 1,
+    };
+    D3D11DDIARG_CREATERESOURCE ordinary_cb11 = uav_buffer;
+    ordinary_cb11.BindFlags = D3D10_DDI_BIND_CONSTANT_BUFFER;
+    assert(size10(handle, &ordinary_cb) == sizeof(guarded.resource));
+    assert(table.pfnCalcPrivateResourceSize(handle, &ordinary_cb11) == sizeof(guarded.resource));
+    create10(handle, &ordinary_cb, out, runtime);
+    assert(created->allocated && created->bind_flags == D3D10_DDI_BIND_CONSTANT_BUFFER);
+    destroy(handle, out);
+    assert(resource11_allocs == 6 && resource11_frees == 5);
 
     device->callbacks = saved_callbacks;
     device->core_callbacks = saved_core;
