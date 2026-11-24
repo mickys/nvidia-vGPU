@@ -168,6 +168,9 @@ struct Light {
     GLfloat specular[4] = {0, 0, 0, 1};
     GLfloat position[4] = {0, 0, 1, 0};
     GLfloat attenuation[3] = {1, 0, 0};
+    GLfloat spot_direction[3] = {0, 0, -1};
+    GLfloat spot_exponent = 0;
+    GLfloat spot_cutoff = 180;
 };
 
 struct Material {
@@ -308,7 +311,7 @@ using StipplePattern = std::array<GLuint, 32>;
 
 enum class ListOp { front_face, depth_range, polygon_offset, polygon_mode, edge_flag, polygon_stipple, begin, end, vertex, rectangle, raster_position, bitmap, translate, normal, color, material, shade, call, enable, disable, alpha_func, blend_func,
                     tex_coord, bind_texture, tex_env, texture_upload, array_draw, fog, hint,
-                    fog_coord, push_attrib, pop_attrib, color_material, light_model, clip_plane, tex_gen_mode,
+                    fog_coord, push_attrib, pop_attrib, color_material, light_model, light, clip_plane, tex_gen_mode,
                     clear, clear_index, clear_color, clear_depth, clear_stencil, depth_mask, stencil_mask, scissor, stencil_func, stencil_op, color_mask, draw_buffer, read_buffer, scale, push_matrix, pop_matrix, matrix_mode, load_identity, load_matrix, mult_matrix };
 
 struct PixelStoreState {
@@ -2426,6 +2429,9 @@ GLfloat *light_parameter(Light &light, GLenum pname)
     case GL_DIFFUSE: return light.diffuse;
     case GL_SPECULAR: return light.specular;
     case GL_POSITION: return light.position;
+    case GL_SPOT_DIRECTION: return light.spot_direction;
+    case GL_SPOT_EXPONENT: return &light.spot_exponent;
+    case GL_SPOT_CUTOFF: return &light.spot_cutoff;
     case GL_CONSTANT_ATTENUATION:
     case GL_LINEAR_ATTENUATION:
     case GL_QUADRATIC_ATTENUATION:
@@ -2457,15 +2463,28 @@ void APIENTRY lightfv(GLenum name, GLenum pname, const GLfloat *value)
     auto *dst = light_parameter_for_access(name, pname, value);
     if (!dst)
         return;
+    if ((pname == GL_SPOT_EXPONENT && !(*value >= 0 && *value <= 128)) ||
+        (pname == GL_SPOT_CUTOFF && !(*value >= 0 && (*value <= 90 || *value == 180))) ||
+        (is_attenuation(pname) && !(*value >= 0))) {
+        set_error(GL_INVALID_VALUE);
+        return;
+    }
+    ListCommand command{ListOp::light, name, pname};
+    memcpy(command.values, value, (pname == GL_POSITION || pname == GL_AMBIENT ||
+        pname == GL_DIFFUSE || pname == GL_SPECULAR ? 4 :
+        pname == GL_SPOT_DIRECTION ? 3 : 1) * sizeof(*value));
+    if (record_list_command(std::move(command)))
+        return;
     if (pname == GL_POSITION) {
         transform(current->modelview.top, value, dst);
+    } else if (pname == GL_SPOT_DIRECTION) {
+        const Vec3 transformed = transform_normal(current->modelview.top,
+            {value[0], value[1], value[2]});
+        dst[0] = transformed.x; dst[1] = transformed.y; dst[2] = transformed.z;
     } else if (is_attenuation(pname)) {
-        if (*value < 0)
-            set_error(GL_INVALID_VALUE);
-        else
-            *dst = *value;
+        *dst = *value;
     } else {
-        memcpy(dst, value, 4 * sizeof(*dst));
+        memcpy(dst, value, (pname == GL_SPOT_EXPONENT || pname == GL_SPOT_CUTOFF ? 1 : 4) * sizeof(*dst));
     }
 }
 
@@ -2494,7 +2513,7 @@ void APIENTRY lightiv(GLenum name, GLenum pname, const GLint *value)
 
 void APIENTRY lighti(GLenum name, GLenum pname, GLint value)
 {
-    if (is_attenuation(pname))
+    if (is_attenuation(pname) || pname == GL_SPOT_EXPONENT || pname == GL_SPOT_CUTOFF)
         lightiv(name, pname, &value);
     else if (outside_primitive())
         set_error(GL_INVALID_ENUM);
@@ -2503,12 +2522,32 @@ void APIENTRY lighti(GLenum name, GLenum pname, GLint value)
 void APIENTRY get_lightfv(GLenum name, GLenum pname, GLfloat *value)
 {
     if (const auto *stored = light_parameter_for_access(name, pname, value))
-        memcpy(value, stored, (is_attenuation(pname) ? 1 : 4) * sizeof(*value));
+        memcpy(value, stored, (is_attenuation(pname) || pname == GL_SPOT_EXPONENT ||
+            pname == GL_SPOT_CUTOFF ? 1 : pname == GL_SPOT_DIRECTION ? 3 : 4) * sizeof(*value));
+}
+
+void APIENTRY get_lightiv(GLenum name, GLenum pname, GLint *value)
+{
+    const auto *stored = light_parameter_for_access(name, pname,
+        reinterpret_cast<const GLfloat *>(value));
+    if (!stored)
+        return;
+    const unsigned count = is_attenuation(pname) || pname == GL_SPOT_EXPONENT ||
+        pname == GL_SPOT_CUTOFF ? 1 : pname == GL_SPOT_DIRECTION ? 3 : 4;
+    const bool color = pname == GL_AMBIENT || pname == GL_DIFFUSE || pname == GL_SPECULAR;
+    for (unsigned i = 0; i < count; ++i) {
+        const double v = stored[i];
+        const double bounded = color ? std::clamp(v, -1.0, 1.0) :
+            std::clamp(v, static_cast<double>(INT_MIN), static_cast<double>(INT_MAX));
+        const double converted = color ? (4294967295.0 * bounded - 1.0) / 2.0 : bounded;
+        value[i] = std::isnan(converted) ? 0 : static_cast<GLint>(std::clamp(
+            std::round(converted), static_cast<double>(INT_MIN), static_cast<double>(INT_MAX)));
+    }
 }
 
 void APIENTRY lightf(GLenum light, GLenum pname, GLfloat value)
 {
-    if (is_attenuation(pname))
+    if (is_attenuation(pname) || pname == GL_SPOT_EXPONENT || pname == GL_SPOT_CUTOFF)
         lightfv(light, pname, &value);
     else if (outside_primitive())
         set_error(GL_INVALID_ENUM);
@@ -2842,6 +2881,16 @@ void shade_vertex(const GLfloat *input, GLenum face, GLfloat *color)
             const auto distance = std::hypot(direction.x, direction.y, direction.z);
             const auto *k = light.attenuation;
             attenuation = 1 / (k[0] + distance * (k[1] + distance * k[2]));
+        }
+        if (light.spot_cutoff != 180) {
+            const Vec3 spot = normalized({light.spot_direction[0],
+                light.spot_direction[1], light.spot_direction[2]});
+            const Vec3 toward_vertex = normalized({-direction.x, -direction.y, -direction.z});
+            const GLfloat cosine = dot(spot, toward_vertex);
+            const GLfloat limit = light.spot_cutoff == 90 ? 0 :
+                std::cos(light.spot_cutoff * 3.14159265358979323846f / 180);
+            attenuation *= cosine >= limit ?
+                std::pow(std::max(cosine, 0.0f), light.spot_exponent) : 0;
         }
         direction = normalized(direction);
         const auto diffuse = dot(n, direction);
@@ -6150,6 +6199,7 @@ void replay_list(GLuint name)
         case ListOp::color: color4f(v[0], v[1], v[2], v[3]); break;
         case ListOp::material: materialfv(command.first, command.second, v); break;
         case ListOp::light_model: light_model_vector(command.first, v); break;
+        case ListOp::light: lightfv(command.first, command.second, v); break;
         case ListOp::tex_gen_mode: tex_gen_mode(command.first, GL_TEXTURE_GEN_MODE, command.second); break;
         case ListOp::clip_plane: clip_plane(command.first, command.plane); break;
         case ListOp::color_material: color_material(command.first, command.second); break;
@@ -6820,6 +6870,7 @@ const osvgpu_gl_dispatch &dispatch()
         entries.slots[OSVGPU_GL_GET_TEX_LEVEL_PARAMETER_IV] = surface_guarded_proc<get_tex_level_parameter<GLint>>();
         entries.slots[OSVGPU_GL_GET_INTEGERV] = surface_guarded_proc<get_state<GLint>>();
         entries.slots[OSVGPU_GL_GET_LIGHTFV] = surface_guarded_proc<get_lightfv>();
+        entries.slots[OSVGPU_GL_GET_LIGHTIV] = surface_guarded_proc<get_lightiv>();
         entries.slots[OSVGPU_GL_GET_MATERIALFV] = surface_guarded_proc<get_materialfv>();
         entries.slots[OSVGPU_GL_GET_MATERIALIV] = surface_guarded_proc<get_materialiv>();
         entries.slots[OSVGPU_GL_GET_STRING] = surface_guarded_proc<get_string>();
