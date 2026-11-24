@@ -2,6 +2,7 @@
 #include "osvgpu/draw.h"
 #include "osvgpu/wire.h"
 #include "osvgpu/shader.h"
+#include "osvgpu/spirv_graphics.h"
 #include "osvgpu/mip_layout.h"
 
 static int reject(uint32_t *reason,uint32_t stage,int status)
@@ -499,9 +500,9 @@ int osvgpu_encode_c997_vertex_state(const struct osvgpu_wddm_draw *d,
     return 0;
 }
 
-int osvgpu_encode_c997_viewport_state(const struct osvgpu_wddm_draw *d,
+static int encode_viewport_state(const struct osvgpu_wddm_draw *d,
     const struct osvgpu_draw_allocation *alloc,size_t allocation_count,
-    uint32_t *push,size_t capacity,size_t *written)
+    uint32_t *push,size_t capacity,size_t *written, int positive_y)
 {
     size_t n=0;uint32_t transform[8],clip[4],v[3];
     if(written)*written=0;
@@ -513,6 +514,7 @@ int osvgpu_encode_c997_viewport_state(const struct osvgpu_wddm_draw *d,
     for(uint32_t i=0;i<3;i++){
         transform[i]=d->viewport_scale[i];transform[i+3]=d->viewport_offset[i];
     }
+    if (positive_y) transform[1] ^= UINT32_C(0x80000000);
     transform[6]=0x6420; /* +X,+Y,+Z,+W swizzle */
     transform[7]=0; /* default snap-grid precision */
     vertex_method(push,&n,0x0a00,transform,8);
@@ -549,6 +551,14 @@ int osvgpu_encode_c997_viewport_state(const struct osvgpu_wddm_draw *d,
     v[0]=d->width<<16;v[1]=d->height<<16;
     vertex_method(push,&n,0x0ff4,v,2); /* surface clip */
     *written=n;return 0;
+}
+
+
+int osvgpu_encode_c997_viewport_state(const struct osvgpu_wddm_draw *d,
+    const struct osvgpu_draw_allocation *alloc, size_t allocation_count,
+    uint32_t *push, size_t capacity, size_t *written)
+{
+    return encode_viewport_state(d, alloc, allocation_count, push, capacity, written, 0);
 }
 
 static void emit_color_target(uint32_t *push, size_t *words, unsigned slot,
@@ -712,7 +722,7 @@ static int osvgpu_encode_c997_draw_internal(const struct osvgpu_wddm_draw *d,
     uint32_t *push,size_t capacity,size_t *written,const uint32_t *pool_bind,
     const struct osvgpu_draw_index *indexed, uint32_t index_first, uint32_t index_count,
     const uint32_t *mrt_state,size_t mrt_words,
-    const struct osvgpu_wddm_geometry_draw *geometry)
+    const struct osvgpu_wddm_geometry_draw *geometry, int positive_y)
 {
     size_t n=0,part=0;uint32_t v[2];
     if(written)*written=0;
@@ -726,7 +736,7 @@ static int osvgpu_encode_c997_draw_internal(const struct osvgpu_wddm_draw *d,
         n+=OSVGPU_TEXTURE_POOL_BIND_WORDS;
     }
     osvgpu_encode_c997_target_state(d,alloc,allocation_count,push+n,capacity-n,&part);n+=part;
-    osvgpu_encode_c997_viewport_state(d,alloc,allocation_count,push+n,capacity-n,&part);n+=part;
+    encode_viewport_state(d,alloc,allocation_count,push+n,capacity-n,&part,positive_y);n+=part;
     const int bias_enabled=d->topology>=4 &&
         ((d->depth_bias|d->slope_scaled_depth_bias)&0x7fffffffu);
     static const uint32_t state[][2]={
@@ -942,7 +952,74 @@ static int osvgpu_encode_c997_draw_internal(const struct osvgpu_wddm_draw *d,
 int osvgpu_encode_c997_draw(const struct osvgpu_wddm_draw *d,
     const struct osvgpu_draw_allocation *a,size_t count,
     uint32_t *push,size_t capacity,size_t *written)
-{return osvgpu_encode_c997_draw_internal(d,a,count,push,capacity,written,NULL,NULL,0,0,NULL,0,NULL);}
+{return osvgpu_encode_c997_draw_internal(d,a,count,push,capacity,written,NULL,NULL,0,0,NULL,0,NULL,0);}
+
+int osvgpu_encode_c997_spirv_draw(const struct osvgpu_spirv_graphics *pipeline,
+    const struct osvgpu_spirv_draw *state, const struct osvgpu_draw_allocation *alloc,
+    size_t allocation_count, uint32_t *push, size_t capacity, size_t *written)
+{
+    if (written) *written = 0;
+    if (!pipeline || !state || !alloc || !pipeline->vertex.code || !pipeline->fragment.code ||
+        pipeline->vertex.stage != OSVGPU_SHADER_VERTEX ||
+        pipeline->fragment.stage != OSVGPU_SHADER_PIXEL ||
+        pipeline->vertex.sm != 89 || pipeline->fragment.sm != 89 ||
+        pipeline->vertex.local_bytes || pipeline->fragment.local_bytes ||
+        pipeline->vertex_inputs > 0xffffu || pipeline->vertex_outputs > 0xffffu ||
+        (pipeline->fragment_inputs & ~pipeline->vertex_outputs) ||
+        allocation_count != (pipeline->vertex_inputs ? 4u : 3u))
+        return OSVGPU_DRAW_INVALID;
+    if (alloc[0].flags || alloc[0].format != OSVGPU_ESCAPE_FORMAT_R8G8B8A8_UNORM)
+        return OSVGPU_DRAW_UNSUPPORTED;
+
+    /* The existing packet carries the D3D sign convention. Encode the
+     * positive Vulkan Y scale only on this private pushbuffer path. */
+    if (!state->scale[0] || !state->scale[1] ||
+        ((state->scale[0] | state->scale[1]) & UINT32_C(0x80000000)) ||
+        state->scale[2] != UINT32_C(0x3f800000) || state->offset[2])
+        return OSVGPU_DRAW_INVALID;
+
+    struct osvgpu_wddm_draw draw = {
+        .magic = OSVGPU_WDDM_COMMAND_MAGIC, .version = OSVGPU_WDDM_COMMAND_VERSION,
+        .size = sizeof(draw), .operation = OSVGPU_WDDM_COMMAND_DRAW,
+        .target = 0, .vs = 1, .ps = 2,
+        .vs_bytes = pipeline->vertex.code_bytes, .ps_bytes = pipeline->fragment.code_bytes,
+        .vs_gprs = pipeline->vertex.gprs, .ps_gprs = pipeline->fragment.gprs,
+        .width = alloc[0].width, .height = alloc[0].height,
+        .pitch = alloc[0].pitch, .format = alloc[0].format,
+        .topology = 4, .first = state->first_vertex, .count = state->vertex_count,
+        .instances = 1, .flags = OSVGPU_DRAW_SCISSOR,
+        .depth_max = UINT32_C(0x3f800000),
+        .blend = { .write_mask = 15 },
+    };
+    memcpy(draw.viewport_scale, state->scale, sizeof(draw.viewport_scale));
+    draw.viewport_scale[1] |= UINT32_C(0x80000000);
+    memcpy(draw.viewport_offset, state->offset, sizeof(draw.viewport_offset));
+    memcpy(draw.scissor, state->scissor, sizeof(draw.scissor));
+
+    if (pipeline->vertex_inputs) {
+        if (state->stride % 4) return OSVGPU_DRAW_INVALID;
+        draw.buffer_count = 1;
+        draw.buffers[0] = (struct osvgpu_draw_buffer){ .allocation = 3, .stride = state->stride };
+        for (uint32_t location = 0; location < 16; location++) {
+            if (!(pipeline->vertex_inputs & (1u << location))) continue;
+            const uint32_t offset = state->vertex_offsets[location];
+            if (offset % 4) return OSVGPU_DRAW_INVALID;
+            draw.attributes[draw.attribute_count++] = (struct osvgpu_draw_attribute){
+                .reg = location, .offset = offset, .format = 2, /* R32G32B32A32_FLOAT */
+            };
+        }
+    }
+    for (size_t i = 0; i < allocation_count; i++) {
+        if (!mapped(&alloc[i])) return OSVGPU_DRAW_INVALID;
+        for (size_t j = 0; j < i; j++) {
+            if (alloc[i].gpu_va < alloc[j].gpu_va + alloc[j].bytes &&
+                alloc[j].gpu_va < alloc[i].gpu_va + alloc[i].bytes)
+                return OSVGPU_DRAW_INVALID;
+        }
+    }
+    return osvgpu_encode_c997_draw_internal(&draw, alloc, allocation_count,
+        push, capacity, written, NULL, NULL, 0, 0, NULL, 0, NULL, 1);
+}
 
 int osvgpu_encode_c997_geometry_draw(const struct osvgpu_wddm_geometry_draw *packet,
     size_t bytes, const struct osvgpu_draw_allocation *alloc, size_t count,
@@ -989,7 +1066,7 @@ int osvgpu_encode_c997_geometry_draw(const struct osvgpu_wddm_geometry_draw *pac
     if (!program(&alloc[packet->gs], packet->gs_bytes, packet->gs_gprs))
         return OSVGPU_DRAW_INVALID;
     return osvgpu_encode_c997_draw_internal(&base, alloc, count, push, capacity, written,
-        NULL, NULL, 0, 0, NULL, 0, packet);
+        NULL, NULL, 0, 0, NULL, 0, packet,0);
 }
 
 #define MRT_STATE_DWORDS (8+15*OSVGPU_DRAW_COLOR_TARGETS+1+OSVGPU_DRAW_COLOR_TARGETS+ \
@@ -1080,7 +1157,7 @@ static int encode_mrt_draw(const struct osvgpu_wddm_mrt_draw *packet,
     int status=build_mrt_state(packet,index,alloc,allocation_count,&base,state,&words,NULL);
     if(status)return status;
     return osvgpu_encode_c997_draw_internal(&base,alloc,allocation_count,
-        push,capacity,written,NULL,index,packet->draw.first,packet->draw.count,state,words,NULL);
+        push,capacity,written,NULL,index,packet->draw.first,packet->draw.count,state,words,NULL,0);
 }
 
 static int textured_mrt_state(const struct osvgpu_wddm_textured_mrt_draw *packet,
@@ -1132,7 +1209,7 @@ int osvgpu_textured_mrt_draw_prepare(const struct osvgpu_wddm_textured_mrt_draw 
     const struct osvgpu_wddm_draw *draw=&packet->draw.mrt.draw;
     const struct osvgpu_draw_index *index=&packet->draw.index;
     status=osvgpu_encode_c997_draw_internal(&base,alloc,count,push,capacity,written,bind,
-        index->format?index:NULL,draw->first,draw->count,state,words,NULL);
+        index->format?index:NULL,draw->first,draw->count,state,words,NULL,0);
     if(status)return status;
     return osvgpu_texture_pools_build(&packet->textures,alloc,count,base.target,pools);
 }
@@ -1165,7 +1242,7 @@ int osvgpu_encode_c997_textured_draw(const struct osvgpu_wddm_draw *d,
     if(written)*written=0;
     if(!d || osvgpu_textures_validate(t,a,count,d->target) ||
        osvgpu_texture_pool_bind(pool_va,bind,14))return OSVGPU_DRAW_INVALID;
-    return osvgpu_encode_c997_draw_internal(d,a,count,push,capacity,written,bind,NULL,0,0,NULL,0,NULL);
+    return osvgpu_encode_c997_draw_internal(d,a,count,push,capacity,written,bind,NULL,0,0,NULL,0,NULL,0);
 }
 
 int osvgpu_textured_draw_validate(const struct osvgpu_wddm_textured_draw *packet,
@@ -1200,7 +1277,7 @@ int osvgpu_textured_draw_prepare(const struct osvgpu_wddm_textured_draw *packet,
     if(osvgpu_texture_pool_bind(pool_va,bind,14))return reject(reason,11,OSVGPU_DRAW_INVALID);
     struct osvgpu_wddm_draw base=packet->draw;
     base.size=sizeof(base);base.operation=OSVGPU_WDDM_COMMAND_DRAW;
-    status=osvgpu_encode_c997_draw_internal(&base,a,count,push,capacity,written,bind,NULL,0,0,NULL,0,NULL);
+    status=osvgpu_encode_c997_draw_internal(&base,a,count,push,capacity,written,bind,NULL,0,0,NULL,0,NULL,0);
     if(status)return status;
     /* All pool constraints were checked above; immutable inputs guarantee this succeeds. */
     return osvgpu_texture_pools_build(&packet->textures,a,count,base.target,pools);
@@ -1244,7 +1321,7 @@ int osvgpu_indexed_draw_prepare(const struct osvgpu_wddm_indexed_draw *packet,
     base.size=sizeof(base);base.operation=OSVGPU_WDDM_COMMAND_DRAW;base.first=0;base.count=1;
     const struct osvgpu_draw_index index=legacy_index(packet);
     status=osvgpu_encode_c997_draw_internal(&base,a,count,push,capacity,written,bind,&index,
-        packet->draw.first,packet->draw.count,NULL,0,NULL);
+        packet->draw.first,packet->draw.count,NULL,0,NULL,0);
     if(status)return status;
     return osvgpu_texture_pools_build(&packet->textures,a,count,base.target,pools);
 }

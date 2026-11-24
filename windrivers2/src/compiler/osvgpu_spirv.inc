@@ -71,7 +71,8 @@ static bool spv_value_is(const struct spv_id *ids, unsigned bound, uint32_t id,
         (!ids[id].owner || ids[id].owner == owner);
 }
 
-static int validate_direct_spirv(const struct osvgpu_spirv_request *in, const char *name)
+static int validate_direct_spirv(const struct osvgpu_spirv_request *in, const char *name,
+    uint32_t *inputs, uint32_t *outputs)
 {
     const uint32_t *code = in->code;
     const unsigned bound = code[3];
@@ -270,10 +271,14 @@ static int validate_direct_spirv(const struct osvgpu_spirv_request *in, const ch
             unsigned i = 0;
             while (i < entry_count && entries[i].function != owner) i++;
             REQUIRE(i < entry_count && !(used & ~entries[i].interface));
-            const uint64_t outputs = entries[i].interface & ~((UINT64_C(1) << 17) - 1);
+            const uint64_t declared_outputs = entries[i].interface & ~((UINT64_C(1) << 17) - 1);
             const unsigned required_slot = fragment ? 17 : 17 + SPV_POSITION - 1;
-            if (!(written & (UINT64_C(1) << required_slot)) || outputs != written)
+            if (!(written & (UINT64_C(1) << required_slot)) || declared_outputs != written)
                 return OSVGPU_COMPILE_UNSUPPORTED;
+            if (!strcmp(entries[i].name, name)) {
+                *inputs = used & UINT32_C(0xffff);
+                *outputs = (written >> 17) & UINT32_C(0xffff);
+            }
             function_count++;
             in_block = returned = false;
             owner = 0;
@@ -299,8 +304,9 @@ static int validate_direct_spirv(const struct osvgpu_spirv_request *in, const ch
     return found ? 0 : OSVGPU_COMPILE_INVALID;
 }
 
-OSVGPU_COMPILER_API int osvgpu_compiler_compile_spirv(const struct osvgpu_spirv_request *in,
-    struct osvgpu_compiled_program *out, char *error, uint32_t error_bytes)
+static int compile_spirv_stage(const struct osvgpu_spirv_request *in,
+    struct osvgpu_compiled_program *out, char *error, uint32_t error_bytes,
+    uint32_t *inputs, uint32_t *outputs)
 {
     if (!in || !out || in->size != sizeof(*in) || in->abi != OSVGPU_SPIRV_ABI ||
         out->size != sizeof(*out) || out->abi != OSVGPU_COMPILER_ABI || out->code ||
@@ -317,7 +323,7 @@ OSVGPU_COMPILER_API int osvgpu_compiler_compile_spirv(const struct osvgpu_spirv_
 
     char name[SPV_MAX_NAME + 1] = {0};
     memcpy(name, in->entry, in->entry_bytes);
-    int status = validate_direct_spirv(in, name);
+    int status = validate_direct_spirv(in, name, inputs, outputs);
     if (status)
         return fail(error, error_bytes, status, status == OSVGPU_COMPILE_INVALID ?
             "Malformed SPIR-V or entry point missing" : "SPIR-V outside the supported graphics profile");
@@ -332,5 +338,50 @@ OSVGPU_COMPILER_API int osvgpu_compiler_compile_spirv(const struct osvgpu_spirv_
         return fail(error, error_bytes, OSVGPU_COMPILE_UNSUPPORTED, "SPIR-V native program requires local memory");
     }
     if (error && error_bytes) error[0] = 0;
+    return 0;
+}
+
+OSVGPU_COMPILER_API int osvgpu_compiler_compile_spirv(const struct osvgpu_spirv_request *in,
+    struct osvgpu_compiled_program *out, char *error, uint32_t error_bytes)
+{
+    uint32_t inputs, outputs;
+    return compile_spirv_stage(in, out, error, error_bytes, &inputs, &outputs);
+}
+
+OSVGPU_COMPILER_API int osvgpu_compiler_compile_spirv_graphics(
+    const struct osvgpu_spirv_request *vertex, const struct osvgpu_spirv_request *fragment,
+    struct osvgpu_spirv_graphics *out, char *error, uint32_t error_bytes)
+{
+    if (!out || out->vertex.size != sizeof(out->vertex) ||
+        out->fragment.size != sizeof(out->fragment) ||
+        out->vertex.abi != OSVGPU_COMPILER_ABI || out->fragment.abi != OSVGPU_COMPILER_ABI ||
+        out->vertex.code || out->fragment.code)
+        return fail(error, error_bytes, OSVGPU_COMPILE_INVALID, "Invalid graphics pipeline output");
+
+    out->vertex_inputs = out->vertex_outputs = out->fragment_inputs = 0;
+    if (!vertex || !fragment || vertex->stage != OSVGPU_SPIRV_VERTEX ||
+        fragment->stage != OSVGPU_SPIRV_FRAGMENT)
+        return fail(error, error_bytes, OSVGPU_COMPILE_INVALID, "Expected vertex and fragment stages");
+
+    struct osvgpu_spirv_graphics linked = {
+        .vertex = { .size = sizeof(linked.vertex), .abi = OSVGPU_COMPILER_ABI },
+        .fragment = { .size = sizeof(linked.fragment), .abi = OSVGPU_COMPILER_ABI },
+    };
+    uint32_t color;
+    int status = compile_spirv_stage(vertex, &linked.vertex, error, error_bytes,
+        &linked.vertex_inputs, &linked.vertex_outputs);
+    if (status) return status;
+
+    status = compile_spirv_stage(fragment, &linked.fragment, error, error_bytes,
+        &linked.fragment_inputs, &color);
+    if (!status && (linked.fragment_inputs & ~linked.vertex_outputs))
+        status = fail(error, error_bytes, OSVGPU_COMPILE_UNSUPPORTED,
+            "Fragment input location missing from vertex outputs");
+    if (status) {
+        osvgpu_compiler_free(&linked.fragment);
+        osvgpu_compiler_free(&linked.vertex);
+        return status;
+    }
+    *out = linked;
     return 0;
 }

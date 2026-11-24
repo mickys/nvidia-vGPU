@@ -60,6 +60,13 @@ struct osvgpu_compiled_program {
     uint32_t sph[32];
     void *code;
 };
+/* Private SM89 graphics pipeline. Initialize both program outputs as for
+ * osvgpu_compiler_compile_spirv. Free each successful stage with the compiler
+ * free entry. The masks contain active generic vec4 locations. */
+struct osvgpu_spirv_graphics {
+    struct osvgpu_compiled_program vertex, fragment;
+    uint32_t vertex_inputs, vertex_outputs, fragment_inputs;
+};
 typedef int (*osvgpu_compiler_compile_fn)(const struct osvgpu_compile_request *,
     struct osvgpu_compiled_program *, char *, uint32_t);
 typedef void (*osvgpu_compiler_free_fn)(struct osvgpu_compiled_program *);
@@ -95,6 +102,10 @@ OSVGPU_COMPILER_API int osvgpu_compiler_compile_cube(const struct osvgpu_compile
  * See src/compiler/osvgpu_spirv.inc for the accepted module profile. */
 OSVGPU_COMPILER_API int osvgpu_compiler_compile_spirv(const struct osvgpu_spirv_request *,
     struct osvgpu_compiled_program *, char *, uint32_t);
+/* Compiles a linked pair. On failure neither stage acquires code ownership. */
+OSVGPU_COMPILER_API int osvgpu_compiler_compile_spirv_graphics(
+    const struct osvgpu_spirv_request *vertex, const struct osvgpu_spirv_request *fragment,
+    struct osvgpu_spirv_graphics *, char *, uint32_t);
 OSVGPU_COMPILER_API void osvgpu_compiler_free(struct osvgpu_compiled_program *);
 #ifdef __cplusplus
 }

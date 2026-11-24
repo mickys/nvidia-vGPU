@@ -5,3 +5,4 @@ EXPORTS
     osvgpu_compiler_compile_cube  @3
     osvgpu_compiler_free          @4
     osvgpu_compiler_compile_spirv @5
+    osvgpu_compiler_compile_spirv_graphics @6
