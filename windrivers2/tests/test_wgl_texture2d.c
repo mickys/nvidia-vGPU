@@ -51,6 +51,8 @@ static void destroy_context(const struct contexts *ctx, unsigned index)
 GL(error, GLenum, (void), (), GET_ERROR)
 GL(new_list, void, (GLuint id, GLenum mode), (id,mode), NEW_LIST)
 GL(end_list, void, (void), (), END_LIST)
+GL(push_attrib, void, (GLbitfield bits), (bits), PUSH_ATTRIB)
+GL(pop_attrib, void, (void), (), POP_ATTRIB)
 GL(call_list, void, (GLuint id), (id), CALL_LIST)
 GL(is_list, GLboolean, (GLuint id), (id), IS_LIST)
 GL(delete_lists, void, (GLuint id, GLsizei count), (id,count), DELETE_LISTS)
@@ -715,6 +717,36 @@ static void lighting_dispatch(void)
     GLfloat ambient[4] = {0.2f,0.4f,0.6f,0.8f};
     GLint integer_ambient[4] = {INT_MAX,0,INT_MIN,INT_MAX};
     CHECK(light_i && light_iv && model_f && model_fv && model_i && model_iv);
+    get_float(GL_LIGHT_MODEL_LOCAL_VIEWER, state);
+    CHECK(state[0] == 0);
+    model_f(GL_LIGHT_MODEL_LOCAL_VIEWER, 1.0f);
+    get_float(GL_LIGHT_MODEL_LOCAL_VIEWER, state);
+    CHECK(state[0] == 1);
+    model_i(GL_LIGHT_MODEL_LOCAL_VIEWER, 0);
+    get_float(GL_LIGHT_MODEL_LOCAL_VIEWER, state);
+    CHECK(state[0] == 0);
+    model_iv(GL_LIGHT_MODEL_LOCAL_VIEWER, (const GLint[]){-1});
+    get_float(GL_LIGHT_MODEL_LOCAL_VIEWER, state);
+    CHECK(state[0] == 1);
+    model_fv(GL_LIGHT_MODEL_LOCAL_VIEWER, (const GLfloat[]){0});
+    get_float(GL_LIGHT_MODEL_LOCAL_VIEWER, state);
+    CHECK(state[0] == 0);
+    model_fv(GL_LIGHT_MODEL_LOCAL_VIEWER, NULL);
+    expect_error(GL_INVALID_VALUE);
+    model_f(GL_LIGHT_MODEL_LOCAL_VIEWER, 1);
+    push_attrib(GL_LIGHTING_BIT);
+    model_f(GL_LIGHT_MODEL_LOCAL_VIEWER, 0);
+    pop_attrib();
+    get_float(GL_LIGHT_MODEL_LOCAL_VIEWER, state);
+    CHECK(state[0] == 1);
+    new_list(92, GL_COMPILE);
+    model_i(GL_LIGHT_MODEL_LOCAL_VIEWER, 0);
+    end_list();
+    get_float(GL_LIGHT_MODEL_LOCAL_VIEWER, state);
+    CHECK(state[0] == 1);
+    call_list(92);
+    get_float(GL_LIGHT_MODEL_LOCAL_VIEWER, state);
+    CHECK(state[0] == 0);
     model_fv(GL_LIGHT_MODEL_AMBIENT, ambient);
     get_float(GL_LIGHT_MODEL_AMBIENT, state);
     CHECK(state[0] == ambient[0] && state[3] == ambient[3]);

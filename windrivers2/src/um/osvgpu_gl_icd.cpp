@@ -531,7 +531,7 @@ struct ServerAttrib {
     GLfloat fog_index, fog_coord, color[4], uv[2];
     Vec3 normal;
     RasterPosition raster_position;
-    bool lighting, color_material, two_sided, clip_plane_enabled;
+    bool lighting, color_material, two_sided, local_viewer, clip_plane_enabled;
     GLfloat scene_ambient[4];
     GLdouble eye_plane[4];
     GLenum shade, color_material_face, color_material_mode;
@@ -991,7 +991,7 @@ struct Context {
     GLenum shade = GL_SMOOTH, cull_face = GL_BACK, front_face = GL_CCW;
     Light lights[light_count] = {};
     Material front_material{}, back_material{};
-    bool color_material = false, two_sided = false;
+    bool color_material = false, two_sided = false, local_viewer = false;
     GLfloat scene_ambient[4] = {.2f, .2f, .2f, 1};
     GLenum color_material_face = GL_FRONT_AND_BACK, color_material_mode = GL_AMBIENT_AND_DIFFUSE;
     Vec3 normal = {0, 0, 1};
@@ -2232,6 +2232,7 @@ void APIENTRY get_state(GLenum name, Scalar *values)
     case GL_EDGE_FLAG: store(0, current->edge); break;
     case GL_MAX_LIGHTS: store(0, light_count); break;
     case GL_LIGHT_MODEL_TWO_SIDE: store(0, current->two_sided); break;
+    case GL_LIGHT_MODEL_LOCAL_VIEWER: store(0, current->local_viewer); break;
     case GL_LIGHT_MODEL_AMBIENT:
         for (unsigned i = 0; i < 4; ++i) {
             const auto value = current->scene_ambient[i];
@@ -2715,6 +2716,8 @@ void apply_light_model(GLenum pname, const GLfloat *value)
         return;
     if (pname == GL_LIGHT_MODEL_AMBIENT)
         std::copy_n(value, count, current->scene_ambient);
+    else if (pname == GL_LIGHT_MODEL_LOCAL_VIEWER)
+        current->local_viewer = value[0] != 0;
     else
         current->two_sided = value[0] != 0;
 }
@@ -2724,7 +2727,7 @@ void APIENTRY light_model(GLenum pname, Scalar value)
 {
     if (!outside_primitive())
         return;
-    if (pname != GL_LIGHT_MODEL_TWO_SIDE) {
+    if (pname != GL_LIGHT_MODEL_TWO_SIDE && pname != GL_LIGHT_MODEL_LOCAL_VIEWER) {
         set_error(GL_INVALID_ENUM);
         return;
     }
@@ -2737,7 +2740,8 @@ void APIENTRY light_model_vector(GLenum pname, const Scalar *value)
 {
     if (!outside_primitive())
         return;
-    if (pname != GL_LIGHT_MODEL_AMBIENT && pname != GL_LIGHT_MODEL_TWO_SIDE) {
+    if (pname != GL_LIGHT_MODEL_AMBIENT && pname != GL_LIGHT_MODEL_TWO_SIDE &&
+        pname != GL_LIGHT_MODEL_LOCAL_VIEWER) {
         set_error(GL_INVALID_ENUM);
         return;
     }
@@ -2745,7 +2749,7 @@ void APIENTRY light_model_vector(GLenum pname, const Scalar *value)
         set_error(GL_INVALID_VALUE);
         return;
     }
-    if (pname == GL_LIGHT_MODEL_TWO_SIDE) {
+    if (pname != GL_LIGHT_MODEL_AMBIENT) {
         const GLfloat enabled = *value != 0;
         apply_light_model(pname, &enabled);
         return;
@@ -2777,6 +2781,11 @@ void shade_vertex(const GLfloat *input, GLenum face, GLfloat *color)
         n = {-n.x, -n.y, -n.z};
     GLfloat eye[4];
     transform(modelview, input, eye);
+    Vec3 viewer = {0, 0, 1};
+    if (current->local_viewer) {
+        const GLfloat sign = eye[3] < 0 ? 1.0f : -1.0f;
+        viewer = normalized({sign * eye[0], sign * eye[1], sign * eye[2]});
+    }
     for (unsigned i = 0; i < 3; ++i)
         color[i] = emission[i] + current->scene_ambient[i] * ambient[i];
 
@@ -2797,7 +2806,7 @@ void shade_vertex(const GLfloat *input, GLenum face, GLfloat *color)
         const auto diffuse = dot(n, direction);
         GLfloat specular = 0;
         if (diffuse > 0) {
-            const auto half = normalized({direction.x, direction.y, direction.z + 1});
+            const auto half = normalized({direction.x + viewer.x, direction.y + viewer.y, direction.z + viewer.z});
             const auto cosine = dot(n, half);
             specular = std::pow(cosine > 0 ? cosine : 0, material.shininess);
         }
@@ -5685,6 +5694,7 @@ void APIENTRY push_attrib(GLbitfield mask)
     if (mask & GL_LIGHTING_BIT) {
         saved.lighting = current->lighting;
         saved.two_sided = current->two_sided;
+        saved.local_viewer = current->local_viewer;
         std::copy_n(current->scene_ambient, 4, saved.scene_ambient);
         saved.shade = current->shade;
         saved.color_material = current->color_material;
@@ -5778,6 +5788,7 @@ void APIENTRY pop_attrib()
                                       current->color_material_mode != saved.color_material_mode;
         current->lighting = saved.lighting;
         current->two_sided = saved.two_sided;
+        current->local_viewer = saved.local_viewer;
         std::copy_n(saved.scene_ambient, 4, current->scene_ambient);
         current->shade = saved.shade;
         current->color_material = saved.color_material;
