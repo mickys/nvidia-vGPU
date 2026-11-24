@@ -1,5 +1,19 @@
 # Changelog
 
+## Direct3D 11 · Bounded private compute packet preparation
+
+Commit timestamp: 2026-11-24T23:39:37+02:00 · `963618e`
+
+Pinned WDK-typed UMD and private Wine callback replays passed opt-in CS UAV/shader binding, bounded one-store metadata, packet opcode 20, RenderCb buffer rotation and rejection guards. The native CB0 mapping fixture passed previously. This prepares offline command submission only; the scheduler has no compute selector, and public COM Dispatch, GPU writes and hardware execution remain unqualified.
+
+Affected catalog rows:
+
+- [Direct3D 11 · ID3D11DeviceContext::CSSetUnorderedAccessViews](https://nowlive.ro/nvos/#row=Direct3D%2011/ID3D11DeviceContext%3A%3ACSSetUnorderedAccessViews)
+- [Direct3D 11 · ID3D11DeviceContext::CSSetShader](https://nowlive.ro/nvos/#row=Direct3D%2011/ID3D11DeviceContext%3A%3ACSSetShader)
+- [Direct3D 11 · ID3D11DeviceContext::Dispatch](https://nowlive.ro/nvos/#row=Direct3D%2011/ID3D11DeviceContext%3A%3ADispatch)
+- [DirectCompute · Typed UAV](https://nowlive.ro/nvos/#row=DirectCompute/Typed%20UAV)
+- [DirectCompute · Native dispatch](https://nowlive.ro/nvos/#row=DirectCompute/Native%20dispatch)
+
 ## DirectCompute · Bounded UAV CB0 mapping
 
 Commit timestamp: 2026-11-24T23:24:53+02:00 · `3cf8d7c`

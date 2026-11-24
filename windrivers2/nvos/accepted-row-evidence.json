@@ -144,22 +144,27 @@
     {
       "api": "Direct3D 11",
       "name": "ID3D11DeviceContext::CSSetUnorderedAccessViews",
-      "description": "CSSet Unordered Access Views on ID3D11DeviceContext. Project evidence: Private UAV resource/view creation does not implement or qualify CSSetUnorderedAccessViews; this public row awaits a separate binding implementation."
+      "description": "CSSet Unordered Access Views on ID3D11DeviceContext. Project evidence: Private opt-in typed D3D11 callback replay bound one owned R32_UINT UAV view and rejected invalid ownership and ranges. Public COM binding remains unassessed."
     },
     {
       "api": "Direct3D 11",
       "name": "ID3D11DeviceContext::Dispatch",
-      "description": "Dispatch on ID3D11DeviceContext. Project evidence: Private UAV resource/view creation does not implement or qualify Dispatch; compute execution remains unassessed."
+      "description": "Dispatch on ID3D11DeviceContext. Project evidence: Private typed Dispatch callback prepared bounded packet opcode 20 through mock RenderCb, including rotated buffer and capacity guards. Scheduler compute execution, public COM Dispatch and GPU writes remain unassessed."
     },
     {
       "api": "DirectCompute",
       "name": "Typed UAV",
-      "description": "Typed UAV capability on the selected Windows adapter. Native compute dispatch is pending. Project evidence: Offline CB0 mapping fixture checked zero original VA, full original allocation extent below 40-bit limit, 64-bit width arithmetic, nonzero view offset, short view rejection, high address word and unchanged output on failure. No GPU write."
+      "description": "Typed UAV capability on the selected Windows adapter. Native compute dispatch is pending. Project evidence: Offline CB0 mapping and private typed D3D11 callback replays checked bounded R32_UINT UAV binding, view and allocation extents, metadata and rejection guards. No GPU write or public compute result."
     },
     {
       "api": "DirectCompute",
       "name": "Native dispatch",
-      "description": "Host compute-object allocation and binding remain unqualified. Project evidence: UAV CB0 mapping passed offline validation only; native compute dispatch and GPU writes remain blocked."
+      "description": "Host compute-object allocation and binding remain unqualified. Project evidence: Private typed callback prepared an offline compute packet with guarded RenderCb buffers; the scheduler has no compute selector. Native dispatch and GPU writes remain blocked."
+    },
+    {
+      "api": "Direct3D 11",
+      "name": "ID3D11DeviceContext::CSSetShader",
+      "description": "CSSet Shader on ID3D11DeviceContext. Project evidence: Private opt-in typed D3D11 callback replay bound a same-device compute program and rejected invalid ownership. Public COM binding remains unassessed."
     }
   ]
 }
