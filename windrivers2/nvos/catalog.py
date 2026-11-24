@@ -190,6 +190,10 @@ for name in ('glRectd','glRectdv','glRectfv','glRectiv','glRects','glRectsv'):
     row=catalog['OpenGL']['rows'][name]
     row[1:3]=['Production ICD dispatch and rectangle state passed under Wine; native rendered pixels remain unverified.','Offline pass']
     row[5:]=['Integrated Wine state replay','./evidence.html#accepted-patches']
+for name in ('glRasterPos2d', 'glRasterPos2dv', 'glRasterPos2f', 'glRasterPos2fv', 'glRasterPos2i', 'glRasterPos2iv', 'glRasterPos2s', 'glRasterPos2sv', 'glRasterPos3d', 'glRasterPos3dv', 'glRasterPos3f', 'glRasterPos3fv', 'glRasterPos3i', 'glRasterPos3iv', 'glRasterPos3s', 'glRasterPos3sv', 'glRasterPos4d', 'glRasterPos4dv', 'glRasterPos4f', 'glRasterPos4fv', 'glRasterPos4i', 'glRasterPos4iv', 'glRasterPos4s', 'glRasterPos4sv'):
+    row=catalog['OpenGL']['rows'][name]
+    row[1:3]=['Production ICD raster position dispatch built on integrated source; approved direct Wine state replay covered slots 62–85 and display-list vector copy. Native rendered pixels remain unverified.','Offline pass']
+    row[5:]=['Approved Wine state replay and integrated ICD build','./evidence.html#accepted-patches']
 # Signed normal slots passed exact rounded-float state checks in the integrated ICD.
 for name in ('glNormal3b','glNormal3bv','glNormal3i','glNormal3iv','glNormal3s','glNormal3sv'):
     row=catalog['OpenGL']['rows'][name]

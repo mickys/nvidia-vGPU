@@ -2,6 +2,8 @@
 
 ## 2026-11-24
 
+- Integrated approved OpenGL raster position slots 62–85 in `91ac70f` (`a19bb8d83086fd321cf6c0a5cb10946a09f380dbcb24744b1866c991e8b07430`). Production ICD built on the combined source; approved private Wine state replay covered scalar/vector conversion and display-list capture. Native rendered pixels remain unverified.
+
 - Integrated C6 BGRX rectangle fill format correction in `343a9cd` (`130b341aa425d722d8aaa5f19390334d5de3429f55aa4fd579199b48b399f6d5`). Current-head KMD/UMD build, packet, C6 callback, exported D3D9 DDI, and UMD draw/readback fixtures passed offline. Native pixels remain unverified.
 
 - Integrated signed OpenGL normal dispatch and affine conversion in `2fc9baf`. Direct `DrvSetContext` Wine replay passed exact rounded-float state and display-list checks for `glNormal3b/bv/i/iv/s/sv`. Updated six OpenGL catalog rows to Offline pass. Public WGL and native rendered pixels remain unqualified.
