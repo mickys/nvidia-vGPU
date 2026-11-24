@@ -13,10 +13,23 @@ const completion = new Map(tabs.map(api => {
   const percentage = (100 * passed / rows.length).toLocaleString('en-US', {maximumFractionDigits: 2})
   return [api, {percentage, passed, total: rows.length}]
 }))
-let active = tabs.includes(decodeURIComponent(location.hash.slice(1))) ? decodeURIComponent(location.hash.slice(1)) : 'Direct3D 11'
+let initialApi = ''
+try { initialApi = decodeURIComponent(location.hash.slice(1)) } catch { /* Ignore malformed fragments. */ }
+let active = tabs.includes(initialApi) ? initialApi : 'Direct3D 11'
 let page = 0
 let matches = []
 const size = 60
+// Keep the exact catalog spelling: case-folded slugs collide in several APIs.
+export function rowHash(api, name) {
+  return '#row=' + encodeURIComponent(api) + '/' + encodeURIComponent(name)
+}
+function requestedRow() {
+  if (!location.hash.startsWith('#row=')) return null
+  const separator = location.hash.indexOf('/', 5)
+  if (separator < 0) return null
+  try { return [decodeURIComponent(location.hash.slice(5, separator)), decodeURIComponent(location.hash.slice(separator + 1))] }
+  catch { return null }
+}
 function node(tag, text) {
   const element = document.createElement(tag)
   element.textContent = text
@@ -47,8 +60,17 @@ function render() {
   body.replaceChildren()
   for (const row of matches.slice(page*size, (page+1)*size)) {
     const tr = document.createElement('tr')
+    tr.id = 'catalog-row-' + encodeURIComponent(active) + '-' + encodeURIComponent(row[0])
+    tr.tabIndex = -1
+    if (requestedRow()?.[0] === active && requestedRow()?.[1] === row[0]) tr.classList.add('linked-row')
     row.slice(0,5).forEach((text, index) => {
       const td = node('td', text)
+      if (index === 0) {
+        const permanent = node('a', text)
+        permanent.href = rowHash(active, row[0])
+        permanent.title = 'Permanent link to this catalog row'
+        td.replaceChildren(permanent)
+      }
       if (index === 2) {
         const chip = node('span', text)
         chip.className = 'chip ' + ({'Native pass':'green','Offline pass':'blue','Blocked':'red','Missing':'red'}[text] || '')
@@ -112,7 +134,29 @@ function selectApi() {
   showPrerequisites()
   render()
 }
-window.onhashchange = () => { const key = decodeURIComponent(location.hash.slice(1)); if(tabs.includes(key)){active=key;selectApi()} }
+function followLocation() {
+  const target = requestedRow()
+  if (target && tabs.includes(target[0])) {
+    active = target[0]
+    const index = catalog[active].rows.findIndex(row => row[0] === target[1])
+    if (index >= 0) {
+      $('#query').value = ''
+      $('#status').replaceChildren(new Option('All statuses',''), ...[...new Set(catalog[active].rows.map(r=>r[2]))].sort().map(s=>new Option(s,s)))
+      page = Math.floor(index / size)
+      showTabs(); showPrerequisites(); render()
+      requestAnimationFrame(() => {
+        const row = document.getElementById('catalog-row-' + encodeURIComponent(active) + '-' + encodeURIComponent(target[1]))
+        row?.scrollIntoView({block:'center'})
+        row?.focus({preventScroll:true})
+      })
+      return
+    }
+  }
+  let key
+  try { key = decodeURIComponent(location.hash.slice(1)) } catch { return }
+  if(tabs.includes(key)){active=key;selectApi()}
+}
+window.addEventListener('hashchange', followLocation)
 $('#query').oninput = $('#status').onchange = () => {page=0;render()}
 $('#apiSearch').oninput = showTabs
 $('#prev').onclick = () => { page--;render() }
@@ -127,3 +171,4 @@ $('#csv').onclick = () => {
   setTimeout(()=>URL.revokeObjectURL(a.href),1000)
 }
 selectApi()
+followLocation()

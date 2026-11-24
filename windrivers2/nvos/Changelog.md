@@ -1,17 +1,253 @@
 # Changelog
 
-## 2026-11-24
+## Direct3D 11 · Callback table prerequisite
+
+Commit timestamp: 2026-11-24T18:15:33+02:00 · `ac16880`
 
 - Integrated D3D11 callback table construction in `ac16880` (`4a1138bbe84139f20bb1f69270335048b5ff632b398b1c6aa0a054c5bf396de8`). Enabled shipping UMD and private Wine fixture passed slot, guard, relocation, and device-create checks. Public FL11 admission remains unavailable.
 
+Affected catalog rows:
+
+- [Direct3D 11 · D3D11 callback table construction prerequisite](https://nowlive.ro/nvos/#row=Direct3D%2011/D3D11%20callback%20table%20construction%20prerequisite)
+
+## OpenGL · Local viewer lighting state
+
+Commit timestamp: 2026-11-24T18:14:13+02:00 · `844f5ff`
+
 - Integrated OpenGL local viewer lighting state in `844f5ff` (`58d79a7b4b1ffa91a20be35792322c403ccdb4c10270c7287326cadffe0e3cbd`). Integrated ICD, fixture, and private Wine state replay passed. Review approved the source math within the implemented range; numeric pixel output remains unqualified.
+
+Affected catalog rows:
+
+- [OpenGL · glLightModelf](https://nowlive.ro/nvos/#row=OpenGL/glLightModelf)
+- [OpenGL · glLightModelfv](https://nowlive.ro/nvos/#row=OpenGL/glLightModelfv)
+- [OpenGL · glLightModeli](https://nowlive.ro/nvos/#row=OpenGL/glLightModeli)
+- [OpenGL · glLightModeliv](https://nowlive.ro/nvos/#row=OpenGL/glLightModeliv)
+
+## Direct3D 9 · A8 ColorFill host oracle
+
+Commit timestamp: 2026-11-24T18:13:04+02:00 · `0501a68`
 
 - Integrated A8 ColorFill host oracle in `0501a68` (`53572c8ebed23739161c4beb7b2f9eb96bf46987e12be91a2688433b39f48dc3`). Native host build and 32-bit alpha corruption checks passed. This is tooling evidence; driver A8 and guest pixels remain unqualified.
 
+Affected catalog rows:
+
+- [Direct3D 9 · ColorFill A8 host pixel oracle](https://nowlive.ro/nvos/#row=Direct3D%209/ColorFill%20A8%20host%20pixel%20oracle)
+
+## OpenGL · Integer light dispatch
+
+Commit timestamp: 2026-11-24T18:12:07+02:00 · `ed28038`
+
 - Integrated OpenGL integer lighting dispatch in `ed28038` (`abf5d732013caf0b906bc49ed4249d19aec47c38e0a80f27d599e619716580be`). Production ICD and private Wine `--lighting` state replay passed for implemented pnames and error controls. Local viewer and native pixels remain unverified.
+
+Affected catalog rows:
+
+- [OpenGL · glLighti](https://nowlive.ro/nvos/#row=OpenGL/glLighti)
+- [OpenGL · glLightiv](https://nowlive.ro/nvos/#row=OpenGL/glLightiv)
+
+## OpenGL · Raster position slots 62–85
+
+Commit timestamp: 2026-11-24T18:07:04+02:00 · `91ac70f`
 
 - Integrated approved OpenGL raster position slots 62–85 in `91ac70f` (`a19bb8d83086fd321cf6c0a5cb10946a09f380dbcb24744b1866c991e8b07430`). Production ICD built on the combined source; approved private Wine state replay covered scalar/vector conversion and display-list capture. Native rendered pixels remain unverified.
 
+Affected catalog rows:
+
+- [OpenGL · glRasterPos2d](https://nowlive.ro/nvos/#row=OpenGL/glRasterPos2d)
+- [OpenGL · glRasterPos2dv](https://nowlive.ro/nvos/#row=OpenGL/glRasterPos2dv)
+- [OpenGL · glRasterPos2f](https://nowlive.ro/nvos/#row=OpenGL/glRasterPos2f)
+- [OpenGL · glRasterPos2fv](https://nowlive.ro/nvos/#row=OpenGL/glRasterPos2fv)
+- [OpenGL · glRasterPos2i](https://nowlive.ro/nvos/#row=OpenGL/glRasterPos2i)
+- [OpenGL · glRasterPos2iv](https://nowlive.ro/nvos/#row=OpenGL/glRasterPos2iv)
+- [OpenGL · glRasterPos2s](https://nowlive.ro/nvos/#row=OpenGL/glRasterPos2s)
+- [OpenGL · glRasterPos2sv](https://nowlive.ro/nvos/#row=OpenGL/glRasterPos2sv)
+- [OpenGL · glRasterPos3d](https://nowlive.ro/nvos/#row=OpenGL/glRasterPos3d)
+- [OpenGL · glRasterPos3dv](https://nowlive.ro/nvos/#row=OpenGL/glRasterPos3dv)
+- [OpenGL · glRasterPos3f](https://nowlive.ro/nvos/#row=OpenGL/glRasterPos3f)
+- [OpenGL · glRasterPos3fv](https://nowlive.ro/nvos/#row=OpenGL/glRasterPos3fv)
+- [OpenGL · glRasterPos3i](https://nowlive.ro/nvos/#row=OpenGL/glRasterPos3i)
+- [OpenGL · glRasterPos3iv](https://nowlive.ro/nvos/#row=OpenGL/glRasterPos3iv)
+- [OpenGL · glRasterPos3s](https://nowlive.ro/nvos/#row=OpenGL/glRasterPos3s)
+- [OpenGL · glRasterPos3sv](https://nowlive.ro/nvos/#row=OpenGL/glRasterPos3sv)
+- [OpenGL · glRasterPos4d](https://nowlive.ro/nvos/#row=OpenGL/glRasterPos4d)
+- [OpenGL · glRasterPos4dv](https://nowlive.ro/nvos/#row=OpenGL/glRasterPos4dv)
+- [OpenGL · glRasterPos4f](https://nowlive.ro/nvos/#row=OpenGL/glRasterPos4f)
+- [OpenGL · glRasterPos4fv](https://nowlive.ro/nvos/#row=OpenGL/glRasterPos4fv)
+- [OpenGL · glRasterPos4i](https://nowlive.ro/nvos/#row=OpenGL/glRasterPos4i)
+- [OpenGL · glRasterPos4iv](https://nowlive.ro/nvos/#row=OpenGL/glRasterPos4iv)
+- [OpenGL · glRasterPos4s](https://nowlive.ro/nvos/#row=OpenGL/glRasterPos4s)
+- [OpenGL · glRasterPos4sv](https://nowlive.ro/nvos/#row=OpenGL/glRasterPos4sv)
+
+## Direct3D 9 · C6 BGRX rectangle fill
+
+Commit timestamp: 2026-11-24T18:00:55+02:00 · `343a9cd`
+
 - Integrated C6 BGRX rectangle fill format correction in `343a9cd` (`130b341aa425d722d8aaa5f19390334d5de3429f55aa4fd579199b48b399f6d5`). Current-head KMD/UMD build, packet, C6 callback, exported D3D9 DDI, and UMD draw/readback fixtures passed offline. Native pixels remain unverified.
 
+Affected catalog rows:
+
+- [Direct3D 9 · IDirect3DDevice9::ColorFill](https://nowlive.ro/nvos/#row=Direct3D%209/IDirect3DDevice9%3A%3AColorFill)
+- [Direct3D 9 · D3D9 DDI pfnColorFill (partial X8R8G8B8 rectangle)](https://nowlive.ro/nvos/#row=Direct3D%209/D3D9%20DDI%20pfnColorFill%20%28partial%20X8R8G8B8%20rectangle%29)
+
+## Direct3D 9 · ColorFill public pixel probe tooling
+
+Commit timestamp: 2026-11-24T17:46:14+02:00 · `78ffd20`
+
+The host pixel oracle passed and the amd64 public probe compiled. No matched Windows guest execution or native ColorFill pixels are claimed.
+
+Affected catalog rows:
+
+- [Direct3D 9 · ColorFill public pixel probe tooling](https://nowlive.ro/nvos/#row=Direct3D%209/ColorFill%20public%20pixel%20probe%20tooling)
+
+## Direct3D 9 · Synchronized render target readback
+
+Commit timestamp: 2026-11-24T17:44:09+02:00 · `f9e1936`
+
+The production DDI replay passed X8R8G8B8 full and offset readback, pitch, lock and unlock error cases. Public API calls and native pixels remain unverified.
+
+Affected catalog rows:
+
+- [Direct3D 9 · IDirect3DDevice9::GetRenderTargetData](https://nowlive.ro/nvos/#row=Direct3D%209/IDirect3DDevice9%3A%3AGetRenderTargetData)
+- [Direct3D 9 · X8R8G8B8 render target DDI readback](https://nowlive.ro/nvos/#row=Direct3D%209/X8R8G8B8%20render%20target%20DDI%20readback)
+
+## OpenGL · 32 core color dispatch slots
+
+Commit timestamp: 2026-11-24T17:40:31+02:00 · `24731c4`
+
+The integrated production ICD passed direct Wine state replay for Color3 and Color4 scalar and vector conversion, including display-list vector copy. Native rendered pixels remain unverified.
+
+Affected catalog rows:
+
+- [OpenGL · glColor3b](https://nowlive.ro/nvos/#row=OpenGL/glColor3b)
+- [OpenGL · glColor3bv](https://nowlive.ro/nvos/#row=OpenGL/glColor3bv)
+- [OpenGL · glColor3d](https://nowlive.ro/nvos/#row=OpenGL/glColor3d)
+- [OpenGL · glColor3dv](https://nowlive.ro/nvos/#row=OpenGL/glColor3dv)
+- [OpenGL · glColor3f](https://nowlive.ro/nvos/#row=OpenGL/glColor3f)
+- [OpenGL · glColor3fv](https://nowlive.ro/nvos/#row=OpenGL/glColor3fv)
+- [OpenGL · glColor3i](https://nowlive.ro/nvos/#row=OpenGL/glColor3i)
+- [OpenGL · glColor3iv](https://nowlive.ro/nvos/#row=OpenGL/glColor3iv)
+- [OpenGL · glColor3s](https://nowlive.ro/nvos/#row=OpenGL/glColor3s)
+- [OpenGL · glColor3sv](https://nowlive.ro/nvos/#row=OpenGL/glColor3sv)
+- [OpenGL · glColor3ub](https://nowlive.ro/nvos/#row=OpenGL/glColor3ub)
+- [OpenGL · glColor3ubv](https://nowlive.ro/nvos/#row=OpenGL/glColor3ubv)
+- [OpenGL · glColor3ui](https://nowlive.ro/nvos/#row=OpenGL/glColor3ui)
+- [OpenGL · glColor3uiv](https://nowlive.ro/nvos/#row=OpenGL/glColor3uiv)
+- [OpenGL · glColor3us](https://nowlive.ro/nvos/#row=OpenGL/glColor3us)
+- [OpenGL · glColor3usv](https://nowlive.ro/nvos/#row=OpenGL/glColor3usv)
+- [OpenGL · glColor4b](https://nowlive.ro/nvos/#row=OpenGL/glColor4b)
+- [OpenGL · glColor4bv](https://nowlive.ro/nvos/#row=OpenGL/glColor4bv)
+- [OpenGL · glColor4d](https://nowlive.ro/nvos/#row=OpenGL/glColor4d)
+- [OpenGL · glColor4dv](https://nowlive.ro/nvos/#row=OpenGL/glColor4dv)
+- [OpenGL · glColor4f](https://nowlive.ro/nvos/#row=OpenGL/glColor4f)
+- [OpenGL · glColor4fv](https://nowlive.ro/nvos/#row=OpenGL/glColor4fv)
+- [OpenGL · glColor4i](https://nowlive.ro/nvos/#row=OpenGL/glColor4i)
+- [OpenGL · glColor4iv](https://nowlive.ro/nvos/#row=OpenGL/glColor4iv)
+- [OpenGL · glColor4s](https://nowlive.ro/nvos/#row=OpenGL/glColor4s)
+- [OpenGL · glColor4sv](https://nowlive.ro/nvos/#row=OpenGL/glColor4sv)
+- [OpenGL · glColor4ub](https://nowlive.ro/nvos/#row=OpenGL/glColor4ub)
+- [OpenGL · glColor4ubv](https://nowlive.ro/nvos/#row=OpenGL/glColor4ubv)
+- [OpenGL · glColor4ui](https://nowlive.ro/nvos/#row=OpenGL/glColor4ui)
+- [OpenGL · glColor4uiv](https://nowlive.ro/nvos/#row=OpenGL/glColor4uiv)
+- [OpenGL · glColor4us](https://nowlive.ro/nvos/#row=OpenGL/glColor4us)
+- [OpenGL · glColor4usv](https://nowlive.ro/nvos/#row=OpenGL/glColor4usv)
+
+## Direct3D 10 · MSAA quality query correction
+
+Commit timestamp: 2026-11-24T17:39:05+02:00 · `efa49d3`
+
+Production UMD replay passed D24 4x quality and guarded SRGB color query checks against WDK 10.0.26100. Rendered MSAA pixels remain unverified.
+
+Affected catalog rows:
+
+- [Direct3D 10 · D24 4x MSAA quality query](https://nowlive.ro/nvos/#row=Direct3D%2010/D24%204x%20MSAA%20quality%20query)
+- [Direct3D 10 · ID3D10Device::CheckMultisampleQualityLevels](https://nowlive.ro/nvos/#row=Direct3D%2010/ID3D10Device%3A%3ACheckMultisampleQualityLevels)
+- [Direct3D 10 · ID3D10Device::CheckFormatSupport](https://nowlive.ro/nvos/#row=Direct3D%2010/ID3D10Device%3A%3ACheckFormatSupport)
+
+## Direct3D 10 · Typed copy compatibility replay
+
+Commit timestamp: 2026-11-24T17:36:39+02:00 · `1079879`
+
+A production UMD fixture passed 24 typed full and boxed copy calls and rejected 24 cross-family calls. This adds test coverage; it does not admit new production formats or establish native pixels.
+
+Affected catalog rows:
+
+- [Direct3D 10 · Typed copy compatibility replay](https://nowlive.ro/nvos/#row=Direct3D%2010/Typed%20copy%20compatibility%20replay)
+- [Direct3D 10 · ID3D10Device::CopyResource](https://nowlive.ro/nvos/#row=Direct3D%2010/ID3D10Device%3A%3ACopyResource)
+- [Direct3D 10 · ID3D10Device::CopySubresourceRegion](https://nowlive.ro/nvos/#row=Direct3D%2010/ID3D10Device%3A%3ACopySubresourceRegion)
+
+## WGL · Window-owned swap interval state
+
+Commit timestamp: 2026-11-24T17:33:43+02:00 · `d3aa107`
+
+The integrated ICD passed direct Wine replay for interval setting, querying, cross-window defaults, rebinding, and clamping. Native presentation timing remains unmeasured.
+
+Affected catalog rows:
+
+- [WGL · WGL_EXT_swap_control](https://nowlive.ro/nvos/#row=WGL/WGL_EXT_swap_control)
+- [WGL · wglSwapIntervalEXT](https://nowlive.ro/nvos/#row=WGL/wglSwapIntervalEXT)
+- [WGL · wglGetSwapIntervalEXT](https://nowlive.ro/nvos/#row=WGL/wglGetSwapIntervalEXT)
+
+## OpenGL · Six signed normal dispatch slots
+
+Commit timestamp: 2026-11-24T17:24:57+02:00 · `2fc9baf`
+
 - Integrated signed OpenGL normal dispatch and affine conversion in `2fc9baf`. Direct `DrvSetContext` Wine replay passed exact rounded-float state and display-list checks for `glNormal3b/bv/i/iv/s/sv`. Updated six OpenGL catalog rows to Offline pass. Public WGL and native rendered pixels remain unqualified.
+
+Affected catalog rows:
+
+- [OpenGL · glNormal3b](https://nowlive.ro/nvos/#row=OpenGL/glNormal3b)
+- [OpenGL · glNormal3bv](https://nowlive.ro/nvos/#row=OpenGL/glNormal3bv)
+- [OpenGL · glNormal3i](https://nowlive.ro/nvos/#row=OpenGL/glNormal3i)
+- [OpenGL · glNormal3iv](https://nowlive.ro/nvos/#row=OpenGL/glNormal3iv)
+- [OpenGL · glNormal3s](https://nowlive.ro/nvos/#row=OpenGL/glNormal3s)
+- [OpenGL · glNormal3sv](https://nowlive.ro/nvos/#row=OpenGL/glNormal3sv)
+
+## OpenGL · Signed normal dispatch
+
+Commit timestamp: 2026-11-24T17:24:57+02:00 · `2fc9baf`
+
+- Integrated signed OpenGL normal dispatch and affine conversion in `2fc9baf`. Direct `DrvSetContext` Wine replay passed exact rounded-float state and display-list checks for `glNormal3b/bv/i/iv/s/sv`. Updated six OpenGL catalog rows to Offline pass. Public WGL and native rendered pixels remain unqualified.
+
+Affected catalog rows:
+
+- [OpenGL · glNormal3b](https://nowlive.ro/nvos/#row=OpenGL/glNormal3b)
+- [OpenGL · glNormal3bv](https://nowlive.ro/nvos/#row=OpenGL/glNormal3bv)
+- [OpenGL · glNormal3i](https://nowlive.ro/nvos/#row=OpenGL/glNormal3i)
+- [OpenGL · glNormal3iv](https://nowlive.ro/nvos/#row=OpenGL/glNormal3iv)
+- [OpenGL · glNormal3s](https://nowlive.ro/nvos/#row=OpenGL/glNormal3s)
+- [OpenGL · glNormal3sv](https://nowlive.ro/nvos/#row=OpenGL/glNormal3sv)
+
+## Direct3D 9 · Full-target ColorFill DDI
+
+Commit timestamp: 2026-11-24T17:13:09+02:00 · `c460cbe`
+
+The production DLL passed a Wine DDI replay for a full X8R8G8B8 target and clear submission. Partial rectangle coverage and native pixels remain unverified.
+
+Affected catalog rows:
+
+- [Direct3D 9 · D3D9 DDI pfnColorFill (full X8R8G8B8 target)](https://nowlive.ro/nvos/#row=Direct3D%209/D3D9%20DDI%20pfnColorFill%20%28full%20X8R8G8B8%20target%29)
+- [Direct3D 9 · IDirect3DDevice9::ColorFill](https://nowlive.ro/nvos/#row=Direct3D%209/IDirect3DDevice9%3A%3AColorFill)
+
+## OpenGL · Six rectangle dispatch slots
+
+Commit timestamp: 2026-11-24T17:09:08+02:00 · `4963e08`
+
+The production ICD passed the Wine rectangle-state replay through DrvSetContext, including list capture and invalid primitive errors. Native rectangle pixels remain unverified.
+
+Affected catalog rows:
+
+- [OpenGL · glRectd](https://nowlive.ro/nvos/#row=OpenGL/glRectd)
+- [OpenGL · glRectdv](https://nowlive.ro/nvos/#row=OpenGL/glRectdv)
+- [OpenGL · glRectfv](https://nowlive.ro/nvos/#row=OpenGL/glRectfv)
+- [OpenGL · glRectiv](https://nowlive.ro/nvos/#row=OpenGL/glRectiv)
+- [OpenGL · glRects](https://nowlive.ro/nvos/#row=OpenGL/glRects)
+- [OpenGL · glRectsv](https://nowlive.ro/nvos/#row=OpenGL/glRectsv)
+
+## Direct3D 9 · Scaled system-memory blits
+
+Commit timestamp: 2026-11-24T16:33:33+02:00 · `0215e02`
+
+pfnBlt gained nearest-neighbor scaling, including overlapping rectangles. The production DLL passed the Wine replay with mocked runtime callbacks. Native Windows pixel verification is pending.
+
+Affected catalog rows:
+
+- [Direct3D 9 · D3D9 DDI pfnBlt scaled system-memory surfaces](https://nowlive.ro/nvos/#row=Direct3D%209/D3D9%20DDI%20pfnBlt%20scaled%20system-memory%20surfaces)
