@@ -5,7 +5,7 @@
 #include <string.h>
 #include <windows.h>
 #include "osvgpu/compiler.h"
-#include "osvgpu/shader.h"
+#include "osvgpu/spirv_compute.h"
 
 #define CHECK(condition) do { if (!(condition)) { \
     fprintf(stderr, "check failed at %s:%d: %s\n", __FILE__, __LINE__, #condition); \
@@ -58,6 +58,54 @@ static struct osvgpu_spirv_compute run(const struct osvgpu_spirv_request *reques
     return out;
 }
 
+static void check_cb0(const struct osvgpu_spirv_compute *compute)
+{
+    const struct osvgpu_compute_mapping code = {7, 0x2000, compute->program.code_bytes, 0};
+    const struct osvgpu_compute_mapping storage = {
+        9, UINT64_C(0x123456780), compute->storage_min_bytes, 1,
+    };
+    const uint8_t expected[8] = {0x80, 0x67, 0x45, 0x23, 0x01, 0, 0, 0};
+    uint8_t cb0[8];
+    CHECK(!osvgpu_prepare_spirv_compute_cb0(compute, &code, &storage, 9, cb0));
+    CHECK(!memcmp(cb0, expected, sizeof(cb0)));
+
+    struct osvgpu_compute_mapping bad_storage[] = {
+        {8, storage.gpu_va, storage.bytes, 1},
+        {7, storage.gpu_va, storage.bytes, 1},
+        {9, storage.gpu_va, storage.bytes, 0},
+        {9, storage.gpu_va, storage.bytes - 1, 1},
+        {9, storage.gpu_va + 1, storage.bytes, 1},
+        {9, UINT64_MAX - 3, storage.bytes, 1},
+        {9, OSVGPU_GPFIFO_GPU_VA_LIMIT - 4, storage.bytes, 1},
+        {9, code.gpu_va, storage.bytes, 1},
+    };
+    /* Match the aliased allocation identity in that case to isolate rejection. */
+    for (unsigned i = 0; i < sizeof(bad_storage) / sizeof(bad_storage[0]); ++i) {
+        CHECK(osvgpu_prepare_spirv_compute_cb0(compute, &code, &bad_storage[i],
+            i == 1 ? 7 : 9, cb0) == OSVGPU_ERR_RANGE);
+        CHECK(!memcmp(cb0, expected, sizeof(cb0)));
+    }
+    struct osvgpu_compute_mapping bad_code = code;
+    --bad_code.bytes;
+    CHECK(osvgpu_prepare_spirv_compute_cb0(compute, &bad_code, &storage, 9, cb0) ==
+        OSVGPU_ERR_RANGE);
+    bad_code = code;
+    bad_code.gpu_va = OSVGPU_GPFIFO_GPU_VA_LIMIT - 16;
+    CHECK(osvgpu_prepare_spirv_compute_cb0(compute, &bad_code, &storage, 9, cb0) ==
+        OSVGPU_ERR_RANGE);
+    struct osvgpu_spirv_compute bad = *compute;
+    bad.address_cb_offset = 8;
+    CHECK(osvgpu_prepare_spirv_compute_cb0(&bad, &code, &storage, 9, cb0) == OSVGPU_ERR_RANGE);
+    bad = *compute;
+    bad.dispatch_groups[0] = 2;
+    CHECK(osvgpu_prepare_spirv_compute_cb0(&bad, &code, &storage, 9, cb0) == OSVGPU_ERR_RANGE);
+    bad = *compute;
+    bad.control_barriers = 1;
+    CHECK(osvgpu_prepare_spirv_compute_cb0(&bad, &code, &storage, 9, cb0) == OSVGPU_ERR_RANGE);
+    CHECK(!memcmp(cb0, expected, sizeof(cb0)));
+    puts("CB0 payload and invalid mapping/execution state passed");
+}
+
 static uint32_t *instruction(unsigned count, unsigned opcode, unsigned occurrence)
 {
     for (unsigned i = 5; i < count; i += words[i] >> 16)
@@ -100,6 +148,7 @@ int main(void)
         !memcmp(a.program.code, again.program.code, a.program.code_bytes));
     release(&again.program);
     CHECK(compile(&in, &a, NULL, 0) == OSVGPU_COMPILE_INVALID && a.program.code);
+    check_cb0(&a);
     dump("compute.code", &a.program);
 
     uint32_t *constant = instruction(in.dwords, 43, 2);
@@ -114,6 +163,7 @@ int main(void)
     uint32_t *member = instruction(in.dwords, 72, 0);
     member[4] = 252;
     b = run(&in, 0, 252, "last supported offset");
+    check_cb0(&b);
     dump("compute-offset.code", &b.program);
     CHECK(a.program.code_bytes != b.program.code_bytes ||
         memcmp(a.program.code, b.program.code, a.program.code_bytes));
