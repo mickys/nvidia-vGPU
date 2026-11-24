@@ -1,0 +1,100 @@
+{
+  "baseline": "a45308b1d4a3767b251ed6a79b0f9eb63d43aca4",
+  "rows": [
+    {
+      "api": "OpenCL",
+      "name": "clGetPlatformIDs",
+      "description": "Public Linux loader discovered one OSVGPU platform; an empty vendor directory returned CL_PLATFORM_NOT_FOUND_KHR and zero count. No compute device is advertised. Project evidence: Portable public loader replay confirmed absent-vendor -1001 and zero count, then one OSVGPU platform with vendor file. Project evidence: Private Wine direct vendor DLL replay returned one OSVGPU platform; Windows public-loader registration was not tested."
+    },
+    {
+      "api": "OpenCL",
+      "name": "clGetPlatformInfo",
+      "description": "Public Linux loader read OSVGPU platform name, ICD suffix and cl_khr_icd extension metadata. Compute execution remains unqualified. Project evidence: Direct ICD and public loader replay confirmed OSVGPU platform metadata strings; FULL_PROFILE and OpenCL 1.2 are reported metadata only. Project evidence: Private Wine direct vendor DLL replay returned the OSVGPU platform name; full profile behavior was not tested."
+    },
+    {
+      "api": "OpenCL",
+      "name": "clGetDeviceIDs",
+      "description": "Public Linux loader returned CL_DEVICE_NOT_FOUND with count zero for the OSVGPU platform; no compute device is advertised. Project evidence: Portable public loader replay confirmed CL_DEVICE_NOT_FOUND and zero count; no compute device. Project evidence: Private Wine direct vendor DLL replay returned CL_DEVICE_NOT_FOUND and zero count for GPU; invalid device type was rejected."
+    },
+    {
+      "api": "OpenCL",
+      "name": "clGetDeviceInfo",
+      "description": "Get Device Info · CL_VERSION_1_0 (device, param_name, param_value_size, param_value, param_value_size_ret) Project evidence: Direct ICD fixture exercised invalid device-handle rejection only; valid device behavior remains unassessed."
+    },
+    {
+      "api": "OpenCL",
+      "name": "clGetExtensionFunctionAddress",
+      "description": "Direct vendor ICD call returned the expected clIcdGetPlatformIDsKHR address; the returned pointer was compared, not invoked. Project evidence: Direct ICD fixture compared known ICD extension address and checked unknown name; returned pointer was not invoked."
+    },
+    {
+      "api": "OpenCL",
+      "name": "clGetExtensionFunctionAddressForPlatform",
+      "description": "Get Extension Function Address For Platform · CL_VERSION_1_2 (platform, func_name) Project evidence: Direct ICD fixture exercised invalid platform, unknown name and known ICD pointer equality; returned pointer was not invoked."
+    },
+    {
+      "api": "OpenCL",
+      "name": "clIcdGetPlatformIDsKHR",
+      "description": "The ICD export was present and matched the address returned by direct vendor extension lookup; invocation through that pointer was not exercised. Project evidence: Direct ICD fixture compared the exported address with extension lookup; it did not invoke the returned pointer."
+    },
+    {
+      "api": "OpenCL",
+      "name": "Platform discovery and zero-device contract",
+      "description": "Public Linux loader replay discovered one OSVGPU platform, read its metadata and returned CL_DEVICE_NOT_FOUND with zero devices; direct vendor lookup returned the expected ICD extension address. No compute context, queue or kernel is qualified. Project evidence: Portable private replay confirmed direct ICD metadata and public loader absent-vendor and one-platform/zero-device behavior; no compute device. Project evidence: Private Wine direct vendor DLL replay passed one platform and zero GPU devices; Windows public-loader registration was not tested."
+    },
+    {
+      "api": "OpenGL",
+      "name": "glDisable",
+      "description": "Disable · GL_VERSION_1_0 (cap) Project evidence: Direct ICD fixture disabled individual user clip planes and restored enable state; other glDisable capabilities are outside this result."
+    },
+    {
+      "api": "OpenGL",
+      "name": "glEnable",
+      "description": "Enable · GL_VERSION_1_0 (cap) Project evidence: Direct ICD fixture enabled individual user clip planes and restored enable state; other glEnable capabilities are outside this result."
+    },
+    {
+      "api": "OpenGL",
+      "name": "glIsEnabled",
+      "description": "Is Enabled · GL_VERSION_1_0 (cap) Project evidence: Direct ICD fixture checked individual user clip-plane enable state; other capabilities are outside this result."
+    },
+    {
+      "api": "OpenGL",
+      "name": "glClipPlane",
+      "description": "Clip Plane · GL_VERSION_1_0 (plane, equation) Project evidence: Direct ICD fixture passed six eye-space equations, matrix transform and display-list input copy; guest raster pixels unverified."
+    },
+    {
+      "api": "OpenGL",
+      "name": "glMaterialfv",
+      "description": "Materialfv · GL_VERSION_1_0 (face, pname, params) Project evidence: Direct ICD fixture set material values consumed by float and integer getters; guest pixels unverified."
+    },
+    {
+      "api": "OpenGL",
+      "name": "glGetClipPlane",
+      "description": "Get Clip Plane · GL_VERSION_1_0 (plane, equation) Project evidence: Direct ICD fixture read back six plane equations and preserved valid state after invalid seventh plane; guest raster pixels unverified."
+    },
+    {
+      "api": "OpenGL",
+      "name": "glGetMaterialfv",
+      "description": "Get Materialfv · GL_VERSION_1_0 (face, pname, params) Project evidence: Direct ICD Wine replay passed shared material getter validation and float values; guest pixels unverified."
+    },
+    {
+      "api": "OpenGL",
+      "name": "glGetMaterialiv",
+      "description": "Get Materialiv · GL_VERSION_1_0 (face, pname, params) Project evidence: Direct ICD Wine replay passed ordinal 270, bounded signed color conversion, scalar shininess, face/pname/output and begin/end validation, and pending-error preservation. Guest pixels unverified."
+    },
+    {
+      "api": "OpenGL",
+      "name": "GL_MAX_CLIP_PLANES",
+      "description": "max clip planes · GL_VERSION_1_0 Project evidence: Direct ICD fixture checked six user clip planes and rejection of plane index six; guest raster pixels unverified."
+    },
+    {
+      "api": "Vulkan",
+      "name": "vkCreateDevice",
+      "description": "A guarded private transfer queue opener passed offline, but public vkCreateDevice remains unsupported without qualified device ownership, memory, command and synchronization contracts. Project evidence: Allocation-list boundary replay covers a private WDDM queue prerequisite only; public vkCreateDevice remains blocked. Project evidence: Private transfer queue lifetime replay does not admit a public VkDevice; public vkCreateDevice remains blocked."
+    },
+    {
+      "api": "Vulkan",
+      "name": "Guarded WDDM transfer queue opener",
+      "description": "Private WDDM fixture passed exact adapter identity and buffer-copy gates, command/allocation capacity, ordered CPU readback, teardown and retry. Public Vulkan physical-device enumeration remains zero. Project evidence: Private WDDM fixture rejected allocation-list sizes zero and one before submission, then accepted a valid two-slot recovery; no public device admission. Project evidence: Private WDDM replay retained command and allocation-list views across failed context teardown and cleared them at terminal teardown; no public device admission."
+    }
+  ]
+}

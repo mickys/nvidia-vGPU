@@ -347,6 +347,20 @@ row[5:]=['Private queue prerequisite only','./evidence.html#accepted-patches']
 row=catalog['Vulkan']['rows']['vkCreateDevice']
 row[1]='A guarded private transfer queue opener passed offline, but public vkCreateDevice remains unsupported without qualified device ownership, memory, command and synchronization contracts.'
 row[5:]=['Private queue prerequisite only','./evidence.html#accepted-patches']
+# Accepted row evidence is kept separately from registry and SDK extraction.
+# Match exact API and case-preserving row names; leave status and metadata intact.
+overlay = json.loads((Path(__file__).with_name('accepted-row-evidence.json')).read_text())
+seen = set()
+for item in overlay['rows']:
+    key = (item['api'], item['name'])
+    if key in seen:
+        raise ValueError(f'Duplicate accepted evidence row: {key}')
+    seen.add(key)
+    try:
+        row = catalog[item['api']]['rows'][item['name']]
+    except KeyError as exc:
+        raise ValueError(f'Missing accepted evidence row: {key}') from exc
+    row[1] = item['description']
 for data in catalog.values():data['rows']=list(data['rows'].values())
 destination.write_text(json.dumps(dict(sorted(catalog.items())),ensure_ascii=False,separators=(',',':')))
 print({api:len(data['rows']) for api,data in catalog.items()})
