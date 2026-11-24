@@ -1,0 +1,178 @@
+{
+  "schemaVersion": 1,
+  "kind": "PLAN5-native-receipt-index",
+  "base": "85d36f0a739fc3c0fde30f79d8319428f99edf3e",
+  "counts": {
+    "newlyImplementedOperations": 0,
+    "existingOperationsNewlyVerifiedOnHardware": 0,
+    "existingNativeReceiptsNewlyIndexed": 11
+  },
+  "notes": "Historical native observations indexed here; method rows identify navigation targets for combined workloads and do not prove each setup call separately. Duplicate operation keys are counted once.",
+  "receipts": [
+    {
+      "id": "G01-N01",
+      "api": "Direct3D 10",
+      "catalogRow": "FL10_1 clear and readback",
+      "navigation": "./evidence.html#Direct3D-10",
+      "operationKey": "d3d10.1-fl10_1-rgba8-clear-readback-present",
+      "evidenceStrength": "native pixels and desktop",
+      "accounting": "existing native pass",
+      "observation": "RGBA8 UNORM (28), 320x240; red then green staging ff 00 00 ff / 00 ff 00 ff; desktop COLORREF 0x000000ff / 0x0000ff00; Present S_OK",
+      "unknown": "G02 OSVGPU LUID 00000000:000069ee; build and exact clear arguments unknown",
+      "source": {
+        "ledger": "windrivers2/notes/plan5-g01-native-receipt-ledger.md",
+        "receipt": "windrivers2/notes/g02-ordinary-present-20261119.md"
+      }
+    },
+    {
+      "id": "G01-N02",
+      "api": "Direct3D 10",
+      "catalogRow": "FL10_1 clear and readback",
+      "navigation": "./evidence.html#Direct3D-10",
+      "operationKey": "d3d10.1-fl10_1-bgra8-clear-readback-present",
+      "evidenceStrength": "native pixels and desktop",
+      "accounting": "existing native pass",
+      "observation": "BGRA8 UNORM (87), 320x240; red then green staging 00 00 ff ff / 00 ff 00 ff; matching desktop COLORREFs; Present S_OK",
+      "unknown": "G02 OSVGPU LUID 00000000:000069ee; build and exact clear arguments unknown",
+      "source": {
+        "ledger": "windrivers2/notes/plan5-g01-native-receipt-ledger.md",
+        "receipt": "windrivers2/notes/g02-ordinary-present-20261119.md"
+      }
+    },
+    {
+      "id": "G01-N03",
+      "api": "Direct3D 11",
+      "catalogRow": "FL10_1 clear and readback",
+      "navigation": "./evidence.html#Direct3D-11",
+      "operationKey": "d3d11-fl10_1-rgba8-clear-readback-present",
+      "evidenceStrength": "native pixels and desktop",
+      "accounting": "existing native pass",
+      "observation": "RGBA8 UNORM (28), 320x240; red then green staging and desktop pixels; Present S_OK",
+      "unknown": "G02 OSVGPU LUID 00000000:000069ee; build and exact clear arguments unknown",
+      "source": {
+        "ledger": "windrivers2/notes/plan5-g01-native-receipt-ledger.md",
+        "receipt": "windrivers2/notes/g02-ordinary-present-20261119.md"
+      }
+    },
+    {
+      "id": "G01-N04",
+      "api": "Direct3D 11",
+      "catalogRow": "FL10_1 clear and readback",
+      "navigation": "./evidence.html#Direct3D-11",
+      "operationKey": "d3d11-fl10_1-bgra8-clear-readback-present",
+      "evidenceStrength": "native pixels and desktop",
+      "accounting": "existing native pass",
+      "observation": "BGRA8 UNORM (87), 320x240; red then green staging and desktop pixels; Present S_OK",
+      "unknown": "G02 OSVGPU LUID 00000000:000069ee; build and exact clear arguments unknown",
+      "source": {
+        "ledger": "windrivers2/notes/plan5-g01-native-receipt-ledger.md",
+        "receipt": "windrivers2/notes/g02-ordinary-present-20261119.md"
+      }
+    },
+    {
+      "id": "G01-N05",
+      "api": "Direct3D 11",
+      "catalogRow": "ID3D11DeviceContext::DrawIndexed",
+      "navigation": "https://learn.microsoft.com/en-us/windows/win32/api/d3d11/",
+      "operationKey": "d3d11-fl10_1-indexed-draw-cb",
+      "evidenceStrength": "native pixels and desktop",
+      "accounting": "new receipt for existing operation",
+      "observation": "Eight alternating red/green triangle centers, blue corners, staging exact, desktop center exact, eight Present S_OK",
+      "unknown": "G02 OSVGPU; index format, topology, slot, precise pixels unknown",
+      "source": {
+        "ledger": "windrivers2/notes/plan5-g01-native-receipt-ledger.md",
+        "receipt": "windrivers2/notes/g02-ordinary-present-20261119.md"
+      }
+    },
+    {
+      "id": "G01-N06",
+      "api": "Direct3D 11",
+      "catalogRow": "FL10_1 clear and readback",
+      "navigation": "./evidence.html#Direct3D-11",
+      "operationKey": "d3d11-clear-readback",
+      "evidenceStrength": "native pixel with later failure",
+      "accounting": "duplicate operation",
+      "observation": "One red RGBA (255,0,0,255) pixel; S_OK; subsequent residency query removed device",
+      "unknown": "G01 OSVGPU .336 Windows 26300; LUID, format, dimensions unknown",
+      "source": {
+        "ledger": "windrivers2/notes/plan5-g01-native-receipt-ledger.md",
+        "receipt": "windrivers2/notes/g01-texture-residency-20261119.md"
+      }
+    },
+    {
+      "id": "G01-N07",
+      "api": "Direct3D 11",
+      "catalogRow": "ID3D11DeviceContext::RSSetState",
+      "navigation": "https://learn.microsoft.com/en-us/windows/win32/api/d3d11/",
+      "operationKey": "d3d11-raster-solid-cull-winding",
+      "evidenceStrength": "native pixels",
+      "accounting": "new receipt for existing operation",
+      "observation": "14 winding/cull/default cases exact; solid 480 red/1568 blue, red center",
+      "unknown": "G04 OSVGPU .249; LUID, format, dimensions, enum values unknown",
+      "source": {
+        "ledger": "windrivers2/notes/plan5-g01-native-receipt-ledger.md",
+        "receipt": "windrivers2/notes/raster-249-20261117.md"
+      }
+    },
+    {
+      "id": "G01-N08",
+      "api": "Direct3D 11",
+      "catalogRow": "ID3D11DeviceContext::RSSetState",
+      "navigation": "https://learn.microsoft.com/en-us/windows/win32/api/d3d11/",
+      "operationKey": "d3d11-raster-wireframe",
+      "evidenceStrength": "native pixels",
+      "accounting": "new receipt for existing operation",
+      "observation": "Wireframe 110 red/1938 blue, blue center; process exit 0",
+      "unknown": "G04 OSVGPU .249; LUID, format, dimensions, enum values unknown",
+      "source": {
+        "ledger": "windrivers2/notes/plan5-g01-native-receipt-ledger.md",
+        "receipt": "windrivers2/notes/raster-249-20261117.md"
+      }
+    },
+    {
+      "id": "G01-N09",
+      "api": "Direct3D 11",
+      "catalogRow": "FL10_1 clear and readback",
+      "navigation": "./evidence.html#Direct3D-11",
+      "operationKey": "d3d11-clear-readback",
+      "evidenceStrength": "native pixels",
+      "accounting": "duplicate operation",
+      "observation": "2048 exact pixels on each of 32 frames and 64 clears; exit 0",
+      "unknown": "G04 OSVGPU .249; LUID, FL, format, dimensions, clear values unknown",
+      "source": {
+        "ledger": "windrivers2/notes/plan5-g01-native-receipt-ledger.md",
+        "receipt": "windrivers2/notes/raster-249-20261117.md"
+      }
+    },
+    {
+      "id": "G01-N10",
+      "api": "Direct3D 11",
+      "catalogRow": "ID3D11DeviceContext::PSSetConstantBuffers",
+      "navigation": "https://learn.microsoft.com/en-us/windows/win32/api/d3d11/",
+      "operationKey": "d3d11-constant-buffer-bind-update-unbind-rebind",
+      "evidenceStrength": "native pixels",
+      "accounting": "new receipt for existing operation",
+      "observation": "Six exact 2048-pixel cases: red, green, PS zero, VS offscreen, VS zero restores, rebound red",
+      "unknown": "G04 OSVGPU .250; LUID, FL, format, exact values/coordinates unknown",
+      "source": {
+        "ledger": "windrivers2/notes/plan5-g01-native-receipt-ledger.md",
+        "receipt": "windrivers2/notes/constant-buffer-gpu-250-20261117.md"
+      }
+    },
+    {
+      "id": "G01-N11",
+      "api": "Direct3D 11",
+      "catalogRow": "FL10_1 clear and readback",
+      "navigation": "./evidence.html#Direct3D-11",
+      "operationKey": "d3d11-clear-readback",
+      "evidenceStrength": "native regression",
+      "accounting": "duplicate operation",
+      "observation": "Repeat clear 32 frames/64 clears and 16 raster cases; solid 480 red, wire 110 red",
+      "unknown": "G04 OSVGPU .250; LUID, FL, format, clear values unknown",
+      "source": {
+        "ledger": "windrivers2/notes/plan5-g01-native-receipt-ledger.md",
+        "receipt": "windrivers2/notes/constant-buffer-gpu-250-20261117.md"
+      }
+    }
+  ]
+}
