@@ -207,6 +207,33 @@ Run `make test-umd` with the same SDK/WDK paths as the UMD build to exercise
 Windows callbacks under Wine. Set `WINDOWS_TEST_RUNNER` if your Wine loader
 uses a different command.
 
+For offline WoW64 D3D9/D3D10 DDI work, build the standalone PE32 UMD
+with i686 MinGW-w64 GCC and windres, the Windows SDK/WDK UMD headers,
+and `llvm-readobj` for PE export verification:
+
+```sh
+make wddm-umd-wow64 BUILD="$run/build" \
+  SDK_SHARED="$sdk/shared" SDK_UM="$sdk/um" \
+  WDK_SHARED="$wdk/shared" WDK_UM="$wdk/um"
+```
+
+The DLL is written to `$run/build/wow64/osvgpu-wddm-umd.dll`. It keeps
+the x86 `APIENTRY` calling convention and exports the exact names
+`OpenAdapter`, `OpenAdapter10`, and `OpenAdapter10_2`. The WDDM runtime
+callbacks use native x86 WDK declarations. Adapter info, allocation
+metadata, and command packets shared with the amd64 KMD retain fixed
+widths. The UMD zero-extends user backing pointers into 64-bit wire fields.
+
+Windows discovers a 32-bit UMD through `UserModeDriverNameWoW`. A future
+Driver Store package needs a separate x86 DLL path alongside the amd64
+one. This target is for direct fixture loading. The amd64 INF and package
+remain the install path. [WDDM 2.1 Driver Store rules](https://learn.microsoft.com/en-us/windows-hardware/drivers/display/wddm-2-1-features)
+
+The shader compiler path requires an x86 `osvgpu-shader-compiler.dll`
+and its x86 dependencies next to the WoW64 UMD. The pinned compiler
+bundle supplies amd64 DLLs. Adapter, clear, and copy fixtures can use
+mocked runtime callbacks independently of the shader compiler and GPU.
+
 To build the WDDM miniport with Clang/LLD and an extracted Microsoft SDK/WDK:
 
 ```sh

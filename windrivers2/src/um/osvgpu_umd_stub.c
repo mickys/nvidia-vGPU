@@ -12,7 +12,11 @@
 #include <windows.h>
 #include <evntprov.h>
 #include <wchar.h>
+#ifdef OSVGPU_WOW64_UMD
+#include <d3d10umddi.h>
+#else
 #include <d3d12umddi.h>
+#endif
 #include <string.h>
 #include <math.h>
 
@@ -1384,8 +1388,8 @@ static void APIENTRY osvgpu_relocate_device_funcs(D3D10DDI_HDEVICE handle,
 #endif
 }
 
-_Static_assert(offsetof(D3D10DDI_DEVICEFUNCS, pfnRelocateDeviceFuncs) == 0x1b8,
-    "x64 D3D10 relocation callback ABI");
+_Static_assert(offsetof(D3D10DDI_DEVICEFUNCS, pfnRelocateDeviceFuncs) == 55 * sizeof(void *),
+    "D3D10 relocation callback ABI");
 
 static BOOL osvgpu_array_sample_capable(const osvgpu_umd_device *device)
 {
@@ -4106,4 +4110,6 @@ __declspec(dllexport) HRESULT APIENTRY OpenAdapter10_2(
     return S_OK;
 }
 
+#ifndef OSVGPU_WOW64_UMD
 #include "osvgpu_umd_d3d12.inc"
+#endif

@@ -399,17 +399,47 @@ $(BUILD)/umd-trace.config: FORCE
 	  printf '%s\n' $(call feature_values,OSVGPU_D3D_UMD_INTERFACE_VERSION $(UMD_FEATURE_SWITCHES)) > "$$tmp"; \
 	  cmp -s "$$tmp" "$@" || mv "$$tmp" "$@"
 
-# MinGW hashes the output path when auto-selecting a DLL base. Use its
-# default DLL base while retaining ASLR and base relocations.
-$(BUILD)/osvgpu-wddm-umd.dll: src/um/osvgpu_umd_stub.c src/um/osvgpu_umd_device_slots.inc src/um/osvgpu_umd_d3d12.inc src/um/osvgpu_umd_d3d9.c src/um/osvgpu_umd_d3d9_context.c src/um/osvgpu_umd_d3d9_context.h include/osvgpu/texture.h include/osvgpu/escape.h include/osvgpu/mip_layout.h src/um/osvgpu_umd_shader.inc src/um/osvgpu_umd_pipeline.inc src/um/osvgpu_umd_states.inc src/um/osvgpu_umd_draw.inc src/um/osvgpu_umd_spirv.inc include/osvgpu/spirv_graphics.h src/um/osvgpu_umd_copy.inc src/um/osvgpu_umd_mip.inc include/osvgpu/draw.h src/shader.c include/osvgpu/shader.h include/osvgpu/compiler.h $(BUILD)/umd-version.obj include/osvgpu/umd_protocol.h include/osvgpu/wire.h include/dxmini.h Makefile $(BUILD)/umd-trace.config
-	test -f "$(WDK_UM)/d3dumddi.h" -a -f "$(WDK_UM)/d3d10umddi.h" -a -f "$(WDK_UM)/d3d12umddi.h" -a -f "$(SDK_UM)/dxgiddi.h"
-	mkdir -p $(BUILD)
-	$(WINCC) -std=c11 -Wall -Wextra -Werror -Iinclude \
+UMD_SOURCES := src/um/osvgpu_umd_stub.c src/um/osvgpu_umd_d3d9.c src/um/osvgpu_umd_d3d9_context.c src/shader.c
+UMD_HEADERS := src/um/osvgpu_umd_device_slots.inc src/um/osvgpu_umd_d3d9_context.h \
+	include/osvgpu/texture.h include/osvgpu/escape.h include/osvgpu/mip_layout.h \
+	src/um/osvgpu_umd_shader.inc src/um/osvgpu_umd_pipeline.inc src/um/osvgpu_umd_states.inc \
+	src/um/osvgpu_umd_draw.inc src/um/osvgpu_umd_spirv.inc include/osvgpu/spirv_graphics.h \
+	src/um/osvgpu_umd_copy.inc src/um/osvgpu_umd_mip.inc include/osvgpu/draw.h \
+	include/osvgpu/shader.h include/osvgpu/compiler.h include/osvgpu/umd_protocol.h \
+	include/osvgpu/wire.h include/dxmini.h
+
+# Use MinGW's default DLL base for reproducibility while retaining ASLR
+# and base relocations.
+define link_wddm_umd
+	test -f "$(WDK_UM)/d3dumddi.h" -a -f "$(WDK_UM)/d3d10umddi.h" -a -f "$(SDK_UM)/dxgiddi.h"
+	$(1) -std=c11 -Wall -Wextra -Werror -Iinclude \
 	  -DD3D_UMD_INTERFACE_VERSION=$(strip $(OSVGPU_D3D_UMD_INTERFACE_VERSION)) \
 	  $(call feature_defines,$(UMD_FEATURE_SWITCHES)) \
 	  -idirafter "$(WDK_UM)" -idirafter "$(SDK_UM)" \
 	  -idirafter "$(WDK_SHARED)" -idirafter "$(SDK_SHARED)" \
-	  -shared -Wl,--disable-auto-image-base -o $@ $< src/um/osvgpu_umd_d3d9.c src/um/osvgpu_umd_d3d9_context.c src/shader.c $(BUILD)/umd-version.obj -ladvapi32
+	  -shared -Wl,--disable-auto-image-base $(2) -o $@ $(UMD_SOURCES) $(3) -ladvapi32
+endef
+
+$(BUILD)/osvgpu-wddm-umd.dll: $(UMD_SOURCES) $(UMD_HEADERS) src/um/osvgpu_umd_d3d12.inc $(BUILD)/umd-version.obj Makefile $(BUILD)/umd-trace.config
+	test -f "$(WDK_UM)/d3d12umddi.h"
+	$(call link_wddm_umd,$(WINCC),,$(BUILD)/umd-version.obj)
+
+# Standalone WoW64 DLL. Never used by the amd64 package recipes.
+WIN32CC ?= i686-w64-mingw32-gcc
+WIN32RC ?= i686-w64-mingw32-windres
+# Strip stdcall suffixes from PE export names while retaining WINAPI calls.
+WOW64_UMD_FLAGS := -static-libgcc -DOSVGPU_WOW64_UMD -Wl,--kill-at
+WOW64_BUILD := $(BUILD)/wow64
+.PHONY: wddm-umd-wow64
+wddm-umd-wow64: $(WOW64_BUILD)/osvgpu-wddm-umd.dll
+	python3 tools/check_umd_exports.py --wow64 $<
+
+$(WOW64_BUILD)/umd-version.obj: $(BUILD)/umd-version.rc Makefile
+	mkdir -p $(@D)
+	$(WIN32RC) -O coff -i $< -o $@
+
+$(WOW64_BUILD)/osvgpu-wddm-umd.dll: $(UMD_SOURCES) $(UMD_HEADERS) $(WOW64_BUILD)/umd-version.obj Makefile $(BUILD)/umd-trace.config
+	$(call link_wddm_umd,$(WIN32CC),$(WOW64_UMD_FLAGS),$(WOW64_BUILD)/umd-version.obj)
 
 $(BUILD)/osvgpu-install-wddm.exe: src/um/install_wddm.c
 	mkdir -p $(BUILD)

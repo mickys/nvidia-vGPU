@@ -785,7 +785,7 @@ static inline int osvgpu_texture_pool_bind_layout(uint64_t base,
 {
     uint32_t words[OSVGPU_TEXTURE_POOL_BIND_WORDS];
     if(!push || capacity<OSVGPU_TEXTURE_POOL_BIND_WORDS || !base || (base&4095) ||
-       bytes > (UINT64_C(1)<<40) || base>(UINT64_C(1)<<40)-bytes ||
+       base > (UINT64_C(1)<<40) || bytes > (UINT64_C(1)<<40)-base ||
        (sampler_offset & 255u) || last_texture > 0x3fffffu || last_sampler > 0xfffffu ||
        (uint64_t)(last_texture + 1u) * 32u > sampler_offset || sampler_offset > bytes ||
        (uint64_t)(last_sampler + 1u) * 32u > bytes - sampler_offset)return -1;
