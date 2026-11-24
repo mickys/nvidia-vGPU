@@ -2452,6 +2452,37 @@ void APIENTRY lightfv(GLenum name, GLenum pname, const GLfloat *value)
     }
 }
 
+void APIENTRY lightiv(GLenum name, GLenum pname, const GLint *value)
+{
+    if (!outside_primitive())
+        return;
+    if (name < GL_LIGHT0 || name >= GL_LIGHT0 + light_count ||
+        !light_parameter(current->lights[name - GL_LIGHT0], pname)) {
+        set_error(GL_INVALID_ENUM);
+        return;
+    }
+    if (!value) {
+        set_error(GL_INVALID_VALUE);
+        return;
+    }
+    const unsigned count = pname == GL_POSITION || pname == GL_AMBIENT ||
+        pname == GL_DIFFUSE || pname == GL_SPECULAR ? 4 :
+        pname == GL_SPOT_DIRECTION ? 3 : 1;
+    GLfloat converted[4] = {};
+    for (unsigned i = 0; i < count; ++i)
+        converted[i] = pname == GL_AMBIENT || pname == GL_DIFFUSE || pname == GL_SPECULAR ?
+            normalized_component(value[i]) : static_cast<GLfloat>(value[i]);
+    lightfv(name, pname, converted);
+}
+
+void APIENTRY lighti(GLenum name, GLenum pname, GLint value)
+{
+    if (is_attenuation(pname))
+        lightiv(name, pname, &value);
+    else if (outside_primitive())
+        set_error(GL_INVALID_ENUM);
+}
+
 void APIENTRY get_lightfv(GLenum name, GLenum pname, GLfloat *value)
 {
     if (const auto *stored = light_parameter_for_access(name, pname, value))
@@ -6366,6 +6397,8 @@ const osvgpu_gl_dispatch &dispatch()
         entries.slots[OSVGPU_GL_HINT] = surface_guarded_proc<hint>();
         entries.slots[OSVGPU_GL_LIGHTF] = surface_guarded_proc<lightf>();
         entries.slots[OSVGPU_GL_LIGHTFV] = surface_guarded_proc<lightfv>();
+        entries.slots[OSVGPU_GL_LIGHTI] = surface_guarded_proc<lighti>();
+        entries.slots[OSVGPU_GL_LIGHTIV] = surface_guarded_proc<lightiv>();
         entries.slots[OSVGPU_GL_LIGHT_MODELF] = surface_guarded_proc<light_model<GLfloat>>();
         entries.slots[OSVGPU_GL_LIGHT_MODELFV] = surface_guarded_proc<light_model_vector<GLfloat>>();
         entries.slots[OSVGPU_GL_LIGHT_MODELI] = surface_guarded_proc<light_model<GLint>>();

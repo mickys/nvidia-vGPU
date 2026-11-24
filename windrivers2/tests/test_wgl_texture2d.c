@@ -698,17 +698,91 @@ static void reference_lifetime(HDC dc, BOOL uploads)
     FreeLibrary(dll);
 }
 
+static void lighting_dispatch(void)
+{
+    /* Windows ICD ordinals, independent of the driver's enum. */
+    void (APIENTRY *light_f)(GLenum,GLenum,GLfloat) = (void *)table->slots[159];
+    void (APIENTRY *light_fv)(GLenum,GLenum,const GLfloat *) = (void *)table->slots[160];
+    void (APIENTRY *light_i)(GLenum,GLenum,GLint) = (void *)table->slots[161];
+    void (APIENTRY *light_iv)(GLenum,GLenum,const GLint *) = (void *)table->slots[162];
+    void (APIENTRY *model_f)(GLenum,GLfloat) = (void *)table->slots[163];
+    void (APIENTRY *model_fv)(GLenum,const GLfloat *) = (void *)table->slots[164];
+    void (APIENTRY *model_i)(GLenum,GLint) = (void *)table->slots[165];
+    void (APIENTRY *model_iv)(GLenum,const GLint *) = (void *)table->slots[166];
+    void (APIENTRY *get_float)(GLenum,GLfloat *) = (void *)table->slots[262];
+    void (APIENTRY *get_light)(GLenum,GLenum,GLfloat *) = (void *)table->slots[264];
+    GLfloat state[4] = {};
+    GLfloat ambient[4] = {0.2f,0.4f,0.6f,0.8f};
+    GLint integer_ambient[4] = {INT_MAX,0,INT_MIN,INT_MAX};
+    CHECK(light_i && light_iv && model_f && model_fv && model_i && model_iv);
+    model_fv(GL_LIGHT_MODEL_AMBIENT, ambient);
+    get_float(GL_LIGHT_MODEL_AMBIENT, state);
+    CHECK(state[0] == ambient[0] && state[3] == ambient[3]);
+    model_iv(GL_LIGHT_MODEL_AMBIENT, integer_ambient);
+    get_float(GL_LIGHT_MODEL_AMBIENT, state);
+    CHECK(state[0] == 1.0f && state[1] > 0.0f && state[1] < 0.000001f && state[2] == -1.0f);
+    model_f(GL_LIGHT_MODEL_TWO_SIDE, 1);
+    get_float(GL_LIGHT_MODEL_TWO_SIDE, state);
+    CHECK(state[0] == 1);
+    model_i(GL_LIGHT_MODEL_TWO_SIDE, 0);
+    get_float(GL_LIGHT_MODEL_TWO_SIDE, state);
+    CHECK(state[0] == 0);
+    model_iv(GL_LIGHT_MODEL_TWO_SIDE, (const GLint[]){-1});
+    get_float(GL_LIGHT_MODEL_TWO_SIDE, state);
+    CHECK(state[0] == 1);
+    model_fv(GL_LIGHT_MODEL_TWO_SIDE, (const GLfloat[]){0});
+    get_float(GL_LIGHT_MODEL_TWO_SIDE, state);
+    CHECK(state[0] == 0);
+    model_i(GL_LIGHT_MODEL_AMBIENT, 1);
+    expect_error(GL_INVALID_ENUM);
+    model_iv(GL_LIGHT_MODEL_AMBIENT, NULL);
+    expect_error(GL_INVALID_VALUE);
+    light_f(GL_LIGHT0, GL_CONSTANT_ATTENUATION, 1.5f);
+    get_light(GL_LIGHT0, GL_CONSTANT_ATTENUATION, state);
+    CHECK(state[0] == 1.5f);
+    light_fv(GL_LIGHT0, GL_DIFFUSE, ambient);
+    get_light(GL_LIGHT0, GL_DIFFUSE, state);
+    CHECK(state[0] == ambient[0] && state[3] == ambient[3]);
+    light_i(GL_LIGHT0, GL_CONSTANT_ATTENUATION, 3);
+    get_light(GL_LIGHT0, GL_CONSTANT_ATTENUATION, state);
+    CHECK(state[0] == 3);
+    light_iv(GL_LIGHT0, GL_DIFFUSE, integer_ambient);
+    get_light(GL_LIGHT0, GL_DIFFUSE, state);
+    CHECK(state[0] == 1 && state[1] > 0 && state[1] < 0.000001f && state[2] == -1);
+    light_iv(GL_LIGHT0, GL_LINEAR_ATTENUATION, (const GLint[]){2});
+    get_light(GL_LIGHT0, GL_LINEAR_ATTENUATION, state);
+    CHECK(state[0] == 2);
+    light_i(GL_LIGHT0, GL_LINEAR_ATTENUATION, -1);
+    expect_error(GL_INVALID_VALUE);
+    light_i(GL_LIGHT0, GL_DIFFUSE, 1);
+    expect_error(GL_INVALID_ENUM);
+    light_iv(GL_LIGHT0, GL_DIFFUSE, NULL);
+    expect_error(GL_INVALID_VALUE);
+    light_iv(GL_LIGHT0, 0xffff, integer_ambient);
+    expect_error(GL_INVALID_ENUM);
+    GLfloat copied[4] = {0.1f,0.2f,0.3f,0.4f};
+    new_list(91, GL_COMPILE);
+    model_fv(GL_LIGHT_MODEL_AMBIENT, copied);
+    end_list();
+    copied[0] = 0.9f;
+    call_list(91);
+    get_float(GL_LIGHT_MODEL_AMBIENT, state);
+    CHECK(state[0] == 0.1f && state[3] == 0.4f);
+    expect_error(GL_NO_ERROR);
+}
+
 int main(int argc, char **argv)
 {
     setvbuf(stdout, NULL, _IONBF, 0);
     const BOOL reference_uploads = argc == 2 && !strcmp(argv[1], "--wgl-reference-list-uploads");
     const BOOL reference = reference_uploads || (argc == 2 && !strcmp(argv[1], "--wgl-reference"));
     CHECK(reference || argc == 3 || argc == 4);
+    const BOOL lighting_test = !reference && argc == 4 && !strcmp(argv[3], "--lighting");
     const BOOL rectangle_state_test = !reference && argc == 4 && !strcmp(argv[3], "--rectangle-state");
     const BOOL rectangle_test = !reference && argc == 4 && !strcmp(argv[3], "--rectangles");
     const BOOL lifetime = !reference && argc == 4 && !strcmp(argv[3], "--shared-lifetime");
     const BOOL list_uploads = !reference && argc == 4 && !strcmp(argv[3], "--list-uploads");
-    CHECK(argc != 4 || lifetime || list_uploads || rectangle_test || rectangle_state_test);
+    CHECK(argc != 4 || lifetime || list_uploads || rectangle_test || rectangle_state_test || lighting_test);
     const BOOL pixels = reference || !strcmp(argv[2], "--pixels");
     CHECK(pixels || !strcmp(argv[2], "--state"));
 
@@ -777,7 +851,8 @@ int main(int argc, char **argv)
 #define SELECT(ctx) do { table = DrvSetContext(dc, ctx, NULL); CHECK(table && table->count == 336); } while (0)
 
     SELECT(a);
-    if (rectangle_test || rectangle_state_test) {
+    if (rectangle_test || rectangle_state_test || lighting_test) {
+        if (lighting_test) lighting_dispatch();
         if (rectangle_test) rectangles();
         else rectangle_state();
         CHECK(DrvReleaseContext(a));
@@ -786,7 +861,7 @@ int main(int argc, char **argv)
         ReleaseDC(window, dc);
         DestroyWindow(window);
         FreeLibrary(dll);
-        puts(rectangle_test ? "PASS rectangle dispatch" : "PASS rectangle state dispatch");
+        puts(lighting_test ? "PASS lighting dispatch" : rectangle_test ? "PASS rectangle dispatch" : "PASS rectangle state dispatch");
         return 0;
     }
     CHECK(!enabled(GL_TEXTURE_2D));
