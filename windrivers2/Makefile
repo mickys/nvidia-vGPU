@@ -757,3 +757,24 @@ $(BUILD)/test_umd_spirv.exe: tests/test_umd_spirv.c include/osvgpu/spirv_graphic
 	  -idirafter "$(WDK_UM)" -idirafter "$(SDK_UM)" \
 	  -idirafter "$(WDK_SHARED)" -idirafter "$(SDK_SHARED)" \
 	  -o $@ $< src/draw.c src/wire.c src/shader.c
+
+# Path containing vulkan/vk_icd.h from the Khronos Vulkan-Headers SDK.
+VULKAN_HEADERS ?= /usr/include
+
+.PHONY: vulkan-icd
+vulkan-icd: $(BUILD)/osvgpu-vulkan-icd.dll $(BUILD)/osvgpu-vulkan-x64.json
+
+$(BUILD)/osvgpu-vulkan-icd.dll: src/um/osvgpu_vulkan_icd.cpp Makefile
+	mkdir -p "$(BUILD)"
+	$(WINCXX) -std=c++17 -Wall -Wextra -Werror -O2 -fno-exceptions -fno-rtti \
+	  -idirafter "$(VULKAN_HEADERS)" -shared -static-libgcc -static-libstdc++ \
+	  -Wl,--no-insert-timestamp -o "$@" "$<" -ldxgi -ldxguid
+
+$(BUILD)/osvgpu-vulkan-x64.json: src/um/osvgpu-vulkan-x64.json
+	mkdir -p "$(BUILD)"
+	cp "$<" "$@"
+
+$(BUILD)/test_vulkan_icd.exe: tests/test_vulkan_icd.cpp Makefile
+	mkdir -p "$(BUILD)"
+	$(WINCXX) -std=c++17 -Wall -Wextra -Werror -O2 -idirafter "$(VULKAN_HEADERS)" \
+	  -static-libgcc -static-libstdc++ -Wl,--no-insert-timestamp -o "$@" "$<"
