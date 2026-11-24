@@ -11,8 +11,17 @@ struct Vertex
 void main(triangle Vertex input[3], inout TriangleStream<Vertex> stream)
 {
     stream.Append(input[0]);
-    stream.Append(input[1]);
+#ifdef REVERSE_WINDING
     stream.Append(input[2]);
+    stream.Append(input[1]);
+#else
+    stream.Append(input[1]);
+#ifdef DEGENERATE_TRIANGLE
+    stream.Append(input[1]);
+#else
+    stream.Append(input[2]);
+#endif
+#endif
 #ifdef RESTART_STRIP
     stream.RestartStrip();
 #endif

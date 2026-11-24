@@ -19,7 +19,6 @@ static struct {
     D3DKMT_HANDLE handle;
     BOOL residency_reference;
     UINT image_index;
-    BOOL callback_owned;
 } uploads[11];
 static D3DKMT_HANDLE bound_uploads[REPLACEMENT_PIXEL];
 
@@ -103,32 +102,14 @@ static HRESULT APIENTRY allocate_image(HANDLE device, D3DDDICB_ALLOCATE *args)
     const osvgpu_umd_resource_desc *desc = info->pPrivateDriverData;
     const BYTE *backing = info->pSystemMem;
     const struct archive *image = &images[creating_image];
-    BOOL callback_owned = FALSE;
-#if OSVGPU_INTERNAL_GEOMETRY_DRAW
-    if (!backing) {
-        const struct osvgpu_qualify_program_upload *upload = info->pPrivateDriverData;
-        assert(info->PrivateDriverDataSize == offsetof(struct osvgpu_qualify_program_upload, image) +
-            sizeof(image->sph) + image->code_bytes);
-        assert(upload->magic == OSVGPU_QUALIFY_PROGRAM_MAGIC && upload->stage == image->tokens[0] >> 16);
-        assert(upload->gprs == 24 && upload->image_bytes == sizeof(image->sph) + image->code_bytes);
-        assert(!fail_allocate);
-        void *copy = VirtualAlloc(NULL, sizeof(upload->image), MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
-        assert(copy);
-        memcpy(copy, upload->image, upload->image_bytes);
-        backing = copy;
-        callback_owned = TRUE;
-    } else
-#endif
-    {
-        MEMORY_BASIC_INFORMATION region;
-        assert(info->PrivateDriverDataSize == sizeof(*desc));
-        assert(desc->magic == OSVGPU_UMD_RESOURCE_MAGIC && desc->flags == OSVGPU_UMD_RESOURCE_BUFFER);
-        assert(desc->user_address == (UINT64)(ULONG_PTR)backing);
-        assert(desc->height == 1 && desc->width == 128 + image->code_bytes);
-        assert(desc->pitch == desc->width && desc->allocation_bytes == 4096);
-        assert(VirtualQuery(backing, &region, sizeof(region)) && region.Protect == PAGE_READWRITE);
-        for (UINT i = desc->width; i < desc->allocation_bytes; ++i) assert(backing[i] == 0);
-    }
+    MEMORY_BASIC_INFORMATION region;
+    assert(info->PrivateDriverDataSize == sizeof(*desc));
+    assert(desc->magic == OSVGPU_UMD_RESOURCE_MAGIC && desc->flags == OSVGPU_UMD_RESOURCE_BUFFER);
+    assert(desc->user_address == (UINT64)(ULONG_PTR)backing);
+    assert(desc->height == 1 && desc->width == 128 + image->code_bytes);
+    assert(desc->pitch == desc->width && desc->allocation_bytes == 4096);
+    assert(VirtualQuery(backing, &region, sizeof(region)) && region.Protect == PAGE_READWRITE);
+    for (UINT i = desc->width; i < desc->allocation_bytes; ++i) assert(backing[i] == 0);
     assert(!memcmp(backing, image->sph, sizeof(image->sph)));
     assert(!memcmp(backing + sizeof(image->sph), image->code, image->code_bytes));
     ++allocates;
@@ -140,7 +121,6 @@ static HRESULT APIENTRY allocate_image(HANDLE device, D3DDDICB_ALLOCATE *args)
     assert(slot < ARRAYSIZE(uploads) && !uploads[slot].handle);
     uploads[slot].backing = backing;
     uploads[slot].image_index = creating_image;
-    uploads[slot].callback_owned = callback_owned;
     uploads[slot].handle = info->hAllocation = FIRST_UPLOAD_HANDLE + slot;
     return S_OK;
 }
@@ -154,7 +134,6 @@ static HRESULT APIENTRY resident_image(HANDLE device, D3DDDI_MAKERESIDENT *args)
     ++make_residents;
     if (fail_residency) {
         assert(uploads[slot].image_index == creating_image);
-        assert(uploads[slot].callback_owned == OSVGPU_INTERNAL_GEOMETRY_DRAW);
         recovery_backing = uploads[slot].backing;
         ++residency_failures;
         return D3DDDIERR_OUTOFVIDEOMEMORY;
@@ -195,8 +174,6 @@ static HRESULT APIENTRY deallocate_image(HANDLE device, const D3DDDICB_DEALLOCAT
     assert(!memcmp(uploads[slot].backing, image->sph, sizeof(image->sph)));
     assert(!memcmp(uploads[slot].backing + sizeof(image->sph), image->code, image->code_bytes));
     last_deallocated_backing = uploads[slot].backing;
-    if (uploads[slot].callback_owned)
-        assert(VirtualFree((void *)uploads[slot].backing, 0, MEM_RELEASE));
     memset(&uploads[slot], 0, sizeof(uploads[slot]));
     ++deallocates;
     return S_OK;
@@ -324,6 +301,14 @@ static HRESULT APIENTRY create_queue(HANDLE device, D3DDDICB_CREATEPAGINGQUEUE *
     return S_OK;
 }
 
+#if OSVGPU_INTERNAL_GEOMETRY_DRAW
+static HRESULT APIENTRY destroy_empty_queue(HANDLE device, const D3DDDI_DESTROYPAGINGQUEUE *args)
+{
+    assert(device && args->hPagingQueue == 2);
+    return S_OK;
+}
+#endif
+
 static HRESULT APIENTRY destroy_queue(HANDLE device, const D3DDDI_DESTROYPAGINGQUEUE *args)
 {
     assert(device && args->hPagingQueue == 2);
@@ -350,7 +335,7 @@ static HRESULT APIENTRY render(HANDLE device, D3DDDICB_RENDER *args)
         assert(refs[packet.gs].hAllocation == bound_uploads[OSVGPU_SHADER_GEOMETRY]);
         UINT gs_slot = refs[packet.gs].hAllocation - FIRST_UPLOAD_HANDLE;
         assert(gs_slot < ARRAYSIZE(uploads) && uploads[gs_slot].residency_reference);
-        assert(uploads[gs_slot].callback_owned && !refs[packet.gs].WriteOperation);
+        assert(!refs[packet.gs].WriteOperation);
         assert(packet.gs_bytes == images[OSVGPU_SHADER_GEOMETRY].code_bytes && packet.gs_gprs == 24);
     } else
 #endif
@@ -504,7 +489,6 @@ static void retry_shader_replacement(D3D10DDI_DEVICEFUNCS *funcs, D3D10DDI_HDEVI
     const void *backing = shader_backing(replacement);
     assert(next_allocation != original_allocation && backing != original_backing);
     assert(next_allocation != FIRST_UPLOAD_HANDLE + old_allocates);
-    assert(uploads[next_allocation - FIRST_UPLOAD_HANDLE].callback_owned == OSVGPU_INTERNAL_GEOMETRY_DRAW);
     assert(device->shaders[stage] == original.pDrvPrivate);
     assert(allocates == old_allocates + 2 && make_residents == old_make_residents + 2);
     check_live_image(next);
@@ -538,6 +522,19 @@ static void retry_shader_replacement(D3D10DDI_DEVICEFUNCS *funcs, D3D10DDI_HDEVI
            stage == OSVGPU_SHADER_VERTEX ? "VS" : "PS");
 }
 
+static UINT adapter_features;
+static HRESULT APIENTRY query_adapter(HANDLE adapter, const D3DDDICB_QUERYADAPTERINFO *args)
+{
+    assert(adapter == (HANDLE)3 && args->PrivateDriverDataSize == sizeof(osvgpu_umd_adapter_info));
+    osvgpu_umd_adapter_info *info = args->pPrivateDriverData;
+    *info = (osvgpu_umd_adapter_info){
+        .magic = OSVGPU_UMD_ADAPTER_INFO_MAGIC, .version = OSVGPU_UMD_ADAPTER_INFO_VERSION,
+        .size = sizeof(*info), .device_id = 0x26b1u,
+        .features = OSVGPU_UMD_FEATURE_GRAPHICS_CLEAR | adapter_features,
+    };
+    return S_OK;
+}
+
 int main(int argc, char **argv)
 {
     /* Pixel, vertex and geometry DXBC / SPH / code, then optional rejected SM5 GS. */
@@ -566,7 +563,14 @@ int main(int argc, char **argv)
         .pfnEscapeCb = escape, .pfnLockCb = lock, .pfnUnlockCb = unlock, .pfnRenderCb = render,
     };
     const D3D10DDI_CORELAYER_DEVICECALLBACKS core = {.pfnSetErrorCb = record_error};
-    osvgpu_umd_adapter adapter = {0};
+    const D3DDDI_ADAPTERCALLBACKS adapter_callbacks = {.pfnQueryAdapterInfoCb = query_adapter};
+    D3D10DDI_ADAPTERFUNCS adapter_funcs;
+    D3D10DDIARG_OPENADAPTER open = {
+        .hRTAdapter = {(HANDLE)3}, .Interface = D3D10_0_7_DDI_INTERFACE_VERSION,
+        .pAdapterCallbacks = &adapter_callbacks, .pAdapterFuncs = &adapter_funcs,
+    };
+    adapter_features = OSVGPU_UMD_FEATURE_GEOMETRY_DRAW;
+    assert(SetEnvironmentVariableW(L"OSVGPU_GEOMETRY_DRAW_QUALIFY", L"1"));
     osvgpu_umd_device device;
     D3D10DDI_HDEVICE handle = {&device};
     D3D10DDI_DEVICEFUNCS funcs;
@@ -575,7 +579,47 @@ int main(int argc, char **argv)
         .hRTDevice = {(HANDLE)1}, .hRTCoreLayer = {(HANDLE)2}, .pDeviceFuncs = &funcs,
         .pKTCallbacks = &callbacks, .pUMCallbacks = &core,
     };
-    assert(osvgpu_create_device((D3D10DDI_HADAPTER){&adapter}, &args) == S_OK);
+#if OSVGPU_INTERNAL_GEOMETRY_DRAW
+    const struct {
+        UINT features;
+        const WCHAR *opt_in;
+        BOOL enabled;
+    } cases[] = {
+        {0, L"1", FALSE},
+        {OSVGPU_UMD_FEATURE_GEOMETRY_DRAW, NULL, FALSE},
+        {OSVGPU_UMD_FEATURE_GEOMETRY_DRAW, L"01", FALSE},
+        {OSVGPU_UMD_FEATURE_GEOMETRY_DRAW, L"0", FALSE},
+        {OSVGPU_UMD_FEATURE_GEOMETRY_DRAW, L"1", TRUE},
+    };
+    D3DDDI_DEVICECALLBACKS gate_callbacks = callbacks;
+    gate_callbacks.pfnDestroyPagingQueueCb = destroy_empty_queue;
+    args.pKTCallbacks = &gate_callbacks;
+    for (UINT i = 0; i < ARRAYSIZE(cases); ++i) {
+        adapter_features = cases[i].features;
+        assert(osvgpu_open_adapter(&open) == S_OK);
+        assert(SetEnvironmentVariableW(L"OSVGPU_GEOMETRY_DRAW_QUALIFY", cases[i].opt_in));
+        assert(osvgpu_create_device(open.hAdapter, &args) == S_OK);
+        assert(device.qualify_geometry_draw == cases[i].enabled);
+        assert(SetEnvironmentVariableW(L"OSVGPU_GEOMETRY_DRAW_QUALIFY",
+            cases[i].enabled ? L"0" : L"1"));
+        assert(device.qualify_geometry_draw == cases[i].enabled);
+        funcs.pfnDestroyDevice(handle);
+        assert(osvgpu_close_adapter(open.hAdapter) == S_OK);
+    }
+    puts("PASS: production CreateDevice requires matching KMD capability and exact process opt-in");
+    assert(SetEnvironmentVariableW(L"OSVGPU_GEOMETRY_DRAW_QUALIFY", L"1"));
+    args.pKTCallbacks = &callbacks;
+    assert(SetEnvironmentVariableW(L"OSVGPU_GEOMETRY_DRAW_RECEIPTS", L"1"));
+#endif
+    assert(osvgpu_open_adapter(&open) == S_OK);
+    assert(osvgpu_create_device(open.hAdapter, &args) == S_OK);
+#if OSVGPU_INTERNAL_GEOMETRY_DRAW
+    ULONG_PTR created, drawn;
+    UINT draws;
+    BOOL used_gs;
+    assert(OsvgpuGeometryQualificationReceipt(&created, &drawn, &draws, &used_gs));
+    assert(created == (ULONG_PTR)&device && !drawn && !draws);
+#endif
     assert(osvgpu_load_compiler(&device) == S_OK);
     real_compile = device.compile_native;
     real_free = device.free_native;
@@ -595,7 +639,7 @@ int main(int argc, char **argv)
     assert(VirtualFree(uncertain_backing, 0, MEM_RELEASE));
     fail_allocate = FALSE;
 #if OSVGPU_INTERNAL_GEOMETRY_DRAW
-    device.qualify_geometry_draw = TRUE;
+    assert(device.qualify_geometry_draw);
 #endif
 
     D3D10DDI_HSHADER vs = create_image(&funcs, handle, OSVGPU_SHADER_VERTEX, S_OK);
@@ -622,6 +666,12 @@ int main(int argc, char **argv)
 
     funcs.pfnDraw(handle, 3, 0);
     assert(renders == 1 && errors == 2 && make_residents == 2);
+#if OSVGPU_INTERNAL_GEOMETRY_DRAW
+    assert(OsvgpuGeometryQualificationReceipt(&created, &drawn, &draws, &used_gs));
+    assert(created == (ULONG_PTR)&device && drawn == created && draws == 1 && !used_gs);
+    assert(OsvgpuGeometryQualificationReceipt(&created, &drawn, &draws, &used_gs));
+    assert(!drawn && !draws);
+#endif
     retry_shader_replacement(&funcs, handle, REPLACEMENT_PIXEL, vs, ps);
     retry_shader_replacement(&funcs, handle, OSVGPU_SHADER_VERTEX, vs, ps);
 
@@ -637,6 +687,12 @@ int main(int argc, char **argv)
     funcs.pfnGsSetShader(handle, gs);
     bound_uploads[OSVGPU_SHADER_GEOMETRY] = ((osvgpu_umd_shader *)gs.pDrvPrivate)->program_resource.allocation;
     gs = replace_bound_shader(&funcs, handle, OSVGPU_SHADER_GEOMETRY, gs);
+    assert(OsvgpuGeometryQualificationReceipt(&created, &drawn, &draws, &used_gs));
+    funcs.pfnDraw(handle, 3, 0);
+    assert(OsvgpuGeometryQualificationReceipt(&created, &drawn, &draws, &used_gs));
+    assert(created == (ULONG_PTR)&device && drawn == created && draws == 1 && used_gs);
+    puts("PASS: production device and single-use draw receipts");
+
     if (sm5) {
         struct archive rejected = {0};
         load_dxbc(&rejected, argv[10]);
@@ -654,16 +710,15 @@ int main(int argc, char **argv)
         assert(renders == old_renders + 1 && errors == 5);
         puts("PASS: rejected SM5 GS create preserves the original binding and submission");
     }
-    device.qualify_geometry_draw = FALSE;
 #else
     vs = replace_bound_shader(&funcs, handle, OSVGPU_SHADER_VERTEX, vs);
     ps = replace_bound_shader(&funcs, handle, OSVGPU_SHADER_PIXEL, ps);
     funcs.pfnGsSetShader(handle, gs);
-#endif
     UINT old_renders = renders;
     UINT old_errors = errors;
     funcs.pfnDraw(handle, 3, 0);
     assert(renders == old_renders && errors == old_errors + 1 && last_error == D3DDDIERR_DEVICEREMOVED);
+#endif
 
     const void *gs_backing = shader_backing(gs);
     teardown_backings[0] = shader_backing(vs);
@@ -678,9 +733,9 @@ int main(int argc, char **argv)
     check_released(gs_backing);
     free(gs.pDrvPrivate);
     bound_uploads[OSVGPU_SHADER_GEOMETRY] = 0;
-    old_renders = renders;
+    const UINT before_unbound = renders, errors_before_unbound = errors;
     funcs.pfnDraw(handle, 3, 0);
-    assert(renders == old_renders + 1 && errors == old_errors + 1);
+    assert(renders == before_unbound + 1 && errors == errors_before_unbound);
 
     /* Device destruction also handles shaders whose runtime storage is live. */
     funcs.pfnDestroyDevice(handle);
@@ -697,31 +752,32 @@ int main(int argc, char **argv)
     free(vs.pDrvPrivate);
     free(ps.pDrvPrivate);
 #if OSVGPU_INTERNAL_GEOMETRY_DRAW
-    printf("PASS: gated %s replacement, draw references, gate rejection and cleanup\n",
+    printf("PASS: gated %s replacement, draw references and cleanup\n",
            sm5 ? "gs_5_0" : "GS");
 #else
     puts("PASS: public VS/PS replacement, draw references, GS rejection and cleanup");
 #endif
     /* A failed wait is terminal. Exercise it on a fresh device. */
-    assert(osvgpu_create_device((D3D10DDI_HADAPTER){&adapter}, &args) == S_OK);
+    assert(osvgpu_create_device(open.hAdapter, &args) == S_OK);
     assert(osvgpu_load_compiler(&device) == S_OK);
     real_compile = device.compile_native;
     real_free = device.free_native;
     device.compile_native = compile_image;
     device.free_native = free_image;
 #if OSVGPU_INTERNAL_GEOMETRY_DRAW
-    device.qualify_geometry_draw = TRUE;
+    assert(device.qualify_geometry_draw);
 #endif
-    old_errors = errors;
+    const UINT errors_before_wait = errors;
     fail_wait = TRUE;
     create_image(&funcs, handle, OSVGPU_SHADER_GEOMETRY, D3DDDIERR_DEVICEREMOVED);
-    assert(errors == old_errors + 1 && !device.shader_list && !device.shaders[OSVGPU_SHADER_GEOMETRY]);
+    assert(errors == errors_before_wait + 1 && !device.shader_list && !device.shaders[OSVGPU_SHADER_GEOMETRY]);
     assert(waits == 1 && allocates == 9 + replacements && evicts == 6 + replacements);
     assert(make_residents == 8 + replacements && deallocates == make_residents && frees == allocates);
     teardown_backings[0] = last_deallocated_backing;
     check_released(teardown_backings[0]);
     funcs.pfnDestroyDevice(handle);
     assert(queues_destroyed == 2);
+    assert(osvgpu_close_adapter(open.hAdapter) == S_OK);
     puts("PASS: pending residency wait failure, eviction and teardown");
     return 0;
 }

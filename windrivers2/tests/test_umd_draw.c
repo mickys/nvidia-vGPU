@@ -11,6 +11,9 @@ static ULONG WINAPI test_present_event(REGHANDLE, UCHAR, ULONGLONG, PCWSTR);
 #ifndef OSVGPU_INTERNAL_GEOMETRY_DRAW
 #define OSVGPU_INTERNAL_GEOMETRY_DRAW 1
 #endif
+#if OSVGPU_INTERNAL_GEOMETRY_DRAW
+#define OSVGPU_TEST_INLINE_GEOMETRY_PROGRAMS
+#endif
 #include "../src/um/osvgpu_umd_stub.c"
 #undef EventWriteString
 #undef EventProviderEnabled

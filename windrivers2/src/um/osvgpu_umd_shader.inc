@@ -14,7 +14,7 @@ struct osvgpu_umd_shader {
     uint32_t cube_mask[4];
     BOOL scene_pairs;
     osvgpu_umd_resource program_resource;
-#if OSVGPU_INTERNAL_GEOMETRY_DRAW
+#ifdef OSVGPU_TEST_INLINE_GEOMETRY_PROGRAMS
     BOOL driver_owned_program;
 #endif
     osvgpu_umd_shader *next;
@@ -125,7 +125,7 @@ static HRESULT osvgpu_allocate_internal_buffer(osvgpu_umd_resource *resource)
     return osvgpu_allocate_internal_buffer_data(resource, &resource->desc, sizeof(resource->desc));
 }
 
-#if OSVGPU_INTERNAL_GEOMETRY_DRAW
+#ifdef OSVGPU_TEST_INLINE_GEOMETRY_PROGRAMS
 /* Offline callback contract. The private blob is copied during AllocateCb.
  * The receiving driver owns its copy and retires it by allocation handle. */
 #define OSVGPU_QUALIFY_PROGRAM_MAGIC 0x5047564fu
@@ -178,7 +178,7 @@ static HRESULT osvgpu_upload_shader(osvgpu_umd_shader *shader)
     resource->desc.flags = OSVGPU_UMD_RESOURCE_BUFFER;
     resource->desc.height = 1;
     resource->desc.allocation_bytes = (UINT)allocation_bytes;
-#if OSVGPU_INTERNAL_GEOMETRY_DRAW
+#ifdef OSVGPU_TEST_INLINE_GEOMETRY_PROGRAMS
     if (device->qualify_geometry_draw)
         return osvgpu_upload_qualification_program(shader, allocation_bytes);
 #endif

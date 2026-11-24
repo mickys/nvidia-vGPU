@@ -233,6 +233,7 @@ typedef struct osvgpu_umd_device {
 #if OSVGPU_INTERNAL_GEOMETRY_DRAW
     /* Keep the common prefix identical for loaded-DLL callback tests. */
     BOOL qualify_geometry_draw;
+    BOOL geometry_receipts;
 #endif
 } osvgpu_umd_device;
 
@@ -1471,6 +1472,47 @@ static BOOL osvgpu_aniso_unrestricted_lod(const D3D10_DDI_SAMPLER_DESC *d)
     return d->MipLODBias == 0 && d->MinLOD <= 0 && d->MaxLOD >= 15.99609375f;
 }
 
+#if OSVGPU_INTERNAL_GEOMETRY_DRAW
+/* Private receipt for the single-threaded qualification probe. Consume each
+ * draw receipt once. Multiple qualified device creations invalidate the run. */
+static SRWLOCK osvgpu_geometry_receipt_lock = SRWLOCK_INIT;
+static DWORD osvgpu_geometry_receipt_thread;
+static ULONG_PTR osvgpu_geometry_created_device;
+static ULONG_PTR osvgpu_geometry_draw_device;
+static UINT osvgpu_geometry_creates, osvgpu_geometry_draws;
+static BOOL osvgpu_geometry_draw_used_gs;
+
+__declspec(dllexport) BOOL WINAPI OsvgpuGeometryQualificationReceipt(
+    ULONG_PTR *created, ULONG_PTR *drawn, UINT *draws, BOOL *used_gs)
+{
+    AcquireSRWLockExclusive(&osvgpu_geometry_receipt_lock);
+    const BOOL valid = osvgpu_geometry_creates == 1 &&
+        osvgpu_geometry_receipt_thread == GetCurrentThreadId();
+    if (valid) {
+        *created = osvgpu_geometry_created_device;
+        *drawn = osvgpu_geometry_draw_device;
+        *draws = osvgpu_geometry_draws;
+        *used_gs = osvgpu_geometry_draw_used_gs;
+        osvgpu_geometry_draw_device = 0;
+        osvgpu_geometry_draws = 0;
+        osvgpu_geometry_draw_used_gs = FALSE;
+    }
+    ReleaseSRWLockExclusive(&osvgpu_geometry_receipt_lock);
+    return valid;
+}
+
+static void osvgpu_record_qualified_draw(osvgpu_umd_device *device, BOOL used_gs)
+{
+    AcquireSRWLockExclusive(&osvgpu_geometry_receipt_lock);
+    if (osvgpu_geometry_receipt_thread == GetCurrentThreadId()) {
+        osvgpu_geometry_draw_device = (ULONG_PTR)device;
+        if (osvgpu_geometry_draws < 2) ++osvgpu_geometry_draws;
+        osvgpu_geometry_draw_used_gs = used_gs;
+    }
+    ReleaseSRWLockExclusive(&osvgpu_geometry_receipt_lock);
+}
+#endif
+
 #include "osvgpu_umd_draw.inc"
 
 static SIZE_T APIENTRY osvgpu_calc_dsv(D3D10DDI_HDEVICE handle,
@@ -1674,6 +1716,16 @@ static HRESULT APIENTRY osvgpu_create_device(
     device->qualify_rgba8_4x = GetEnvironmentVariableW(
         L"OSVGPU_RGBA8_4X_QUALIFY", qualify, ARRAYSIZE(qualify)) == 1 && qualify[0] == L'1';
 #endif
+#if OSVGPU_INTERNAL_GEOMETRY_DRAW
+    WCHAR geometry_qualify[2];
+    device->qualify_geometry_draw =
+        (adapter->adapter_info.features & OSVGPU_UMD_FEATURE_GEOMETRY_DRAW) &&
+        GetEnvironmentVariableW(L"OSVGPU_GEOMETRY_DRAW_QUALIFY",
+            geometry_qualify, ARRAYSIZE(geometry_qualify)) == 1 && geometry_qualify[0] == L'1';
+    device->geometry_receipts = device->qualify_geometry_draw &&
+        GetEnvironmentVariableW(L"OSVGPU_GEOMETRY_DRAW_RECEIPTS",
+            geometry_qualify, ARRAYSIZE(geometry_qualify)) == 1 && geometry_qualify[0] == L'1';
+#endif
     WCHAR trace_present[2];
     device->trace_present = GetEnvironmentVariableW(L"OSVGPU_PRESENT_TRACE",
         trace_present, ARRAYSIZE(trace_present)) == 1 && trace_present[0] == L'1';
@@ -1840,6 +1892,17 @@ static HRESULT APIENTRY osvgpu_create_device(
         if (IS_DXGI1_1_BASE_FUNCTIONS(args->Interface, args->Version))
             args->DXGIBaseDDI.pDXGIDDIBaseFunctions2->pfnResolveSharedResource = osvgpu_dxgi_resolve;
     }
+#if OSVGPU_INTERNAL_GEOMETRY_DRAW
+    if (device->geometry_receipts) {
+        AcquireSRWLockExclusive(&osvgpu_geometry_receipt_lock);
+        if (osvgpu_geometry_creates == 0) {
+            osvgpu_geometry_created_device = (ULONG_PTR)device;
+            osvgpu_geometry_receipt_thread = GetCurrentThreadId();
+        }
+        if (osvgpu_geometry_creates < 2) ++osvgpu_geometry_creates;
+        ReleaseSRWLockExclusive(&osvgpu_geometry_receipt_lock);
+    }
+#endif
     return S_OK;
 }
 

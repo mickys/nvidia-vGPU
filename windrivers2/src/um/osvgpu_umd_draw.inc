@@ -342,8 +342,11 @@ static BOOL osvgpu_geometry_linkage(const osvgpu_umd_shader *vs,
 
     /* C797 SPHV4T1: VTG v4, GS, stream zero, one thread per primitive,
      * triangle strip of at most three vertices, position in and out. */
-    return vs->driver_owned_program && gs->driver_owned_program && ps->driver_owned_program &&
-        SUCCEEDED(gs->native_status) && gs->program_resource.allocated &&
+#ifdef OSVGPU_TEST_INLINE_GEOMETRY_PROGRAMS
+    if (!vs->driver_owned_program || !gs->driver_owned_program || !ps->driver_owned_program)
+        return FALSE;
+#endif
+    return SUCCEEDED(gs->native_status) && gs->program_resource.allocated &&
         osvgpu_shader_resource_free(vs) && osvgpu_shader_resource_free(gs) &&
         osvgpu_shader_resource_free(ps) &&
         osvgpu_full_signature(v->pOutputSignature, v->NumOutputSignatureEntries, 1) &&
@@ -829,6 +832,10 @@ static HRESULT osvgpu_build_draw_internal(osvgpu_umd_device *device,UINT count,U
         device->pending_command_bytes = 0;
         device->pending_allocations = 0;
     }
+#if OSVGPU_INTERNAL_GEOMETRY_DRAW
+    if (status == S_OK && device->geometry_receipts)
+        osvgpu_record_qualified_draw(device, gs != NULL);
+#endif
     if (SUCCEEDED(status) && batch_backing) target->gpu_copy_written = TRUE;
     if (SUCCEEDED(status) && backing && !batch_backing)
         status = osvgpu_copy_region_now(device, target, target_mip, backing_x, backing_y,

@@ -641,10 +641,10 @@ $(BUILD)/osvgpu-d3d10-draw-test.exe: src/um/osvgpu_d3d10_draw_test.cpp
 	$(CLANGXX) --target=x86_64-w64-windows-gnu -std=c++17 -Wall -Wextra -Werror \
 	  -fno-exceptions -fno-rtti -nostdlib++ -municode -o $@ $< -ld3d10 -ldxgi
 
-$(BUILD)/osvgpu-d3d10-geometry-probe.exe: src/um/osvgpu_d3d10_geometry_probe.cpp src/um/osvgpu_test_adapter.hpp
+$(BUILD)/osvgpu-d3d10-geometry-probe.exe: src/um/osvgpu_d3d10_geometry_probe.cpp src/um/osvgpu_test_adapter.hpp src/um/osvgpu_test_phase_log.hpp
 	mkdir -p $(BUILD)
 	$(CLANGXX) --target=x86_64-w64-windows-gnu -std=c++17 -Wall -Wextra -Werror \
-	  -fno-exceptions -fno-rtti -nostdlib++ -municode -o $@ $< -ld3d10 -ldxgi
+	  -fno-exceptions -fno-rtti -nostdlib++ -municode -o $@ $< -ld3d10 -ldxgi -lbcrypt
 
 $(BUILD)/osvgpu-d3d10-raster-test.exe: src/um/osvgpu_d3d10_draw_test.cpp
 	mkdir -p $(BUILD)

@@ -3763,6 +3763,8 @@ static NTSTATUS APIENTRY osvgpu_wddm_query_adapter_info(
                          OSVGPU_UMD_FEATURE_PITCH_2D_ANISO_16 |
                          OSVGPU_UMD_FEATURE_TEXTURE_2D_ANISO |
                          OSVGPU_UMD_FEATURE_RG32_FLOAT;
+        if (OSVGPU_INTERNAL_GEOMETRY_DRAW)
+            info->features |= OSVGPU_UMD_FEATURE_GEOMETRY_DRAW;
         if (OSVGPU_INTERNAL_BC3_SRGB_DRAW)
             info->features |= OSVGPU_UMD_FEATURE_BC3_SRGB_DRAW;
         if (OSVGPU_INTERNAL_BC3_SAMPLE)
