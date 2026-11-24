@@ -1,5 +1,18 @@
 # Changelog
 
+## OpenCL · Windows vendor discovery fixture
+
+Commit timestamp: 2026-11-24T22:41:02+02:00 · `ed9e212`
+
+A direct Windows vendor DLL replay passed platform discovery and name, GPU device enumeration returning CL_DEVICE_NOT_FOUND with zero count, and invalid device type rejection. This is direct vendor DLL scope; Windows public-loader registration, a hardware GPU, and compute execution remain unverified.
+
+Affected catalog rows:
+
+- [OpenCL · Platform discovery and zero-device contract](https://nowlive.ro/nvos/#row=OpenCL/Platform%20discovery%20and%20zero-device%20contract)
+- [OpenCL · clGetPlatformIDs](https://nowlive.ro/nvos/#row=OpenCL/clGetPlatformIDs)
+- [OpenCL · clGetPlatformInfo](https://nowlive.ro/nvos/#row=OpenCL/clGetPlatformInfo)
+- [OpenCL · clGetDeviceIDs](https://nowlive.ro/nvos/#row=OpenCL/clGetDeviceIDs)
+
 ## OpenCL · Portable discovery qualification tests
 
 Commit timestamp: 2026-11-24T22:36:20+02:00 · `2928c94`
