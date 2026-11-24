@@ -195,6 +195,18 @@ for name in ('glNormal3b','glNormal3bv','glNormal3i','glNormal3iv','glNormal3s',
     row=catalog['OpenGL']['rows'][name]
     row[1:3]=['Integrated ICD DrvSetContext replay passed signed normalized state and display-list capture; native rendered pixels remain unverified.','Offline pass']
     row[5:]=['Integrated Wine state replay','./evidence.html#accepted-patches']
+# Full-target DDI replay does not qualify the public ColorFill call or partial rectangles.
+row=catalog['Direct3D 9']['rows']['IDirect3DDevice9::ColorFill']
+row[1]='Full-target X8R8G8B8 pfnColorFill production DDI passed at c460cbe; public API native pixels and partial rectangles remain unverified.'
+row[5:]=['Integrated production DDI replay','./evidence.html#accepted-patches']
+checkpoint('Direct3D 9','D3D9 DDI pfnColorFill (full X8R8G8B8 target)','Production DDI full-target fill and clear submission passed under Wine with mocked runtime callbacks; partial rectangles and native pixels remain unverified.','Offline pass')
+row=catalog['Direct3D 9']['rows']['D3D9 DDI pfnColorFill (full X8R8G8B8 target)']
+row[5:]=['Integrated production DLL replay','./evidence.html#accepted-patches']
+# WGL window-owned interval state passed a direct ICD replay; timing remains unmeasured.
+for name in ('WGL_EXT_swap_control','wglSwapIntervalEXT','wglGetSwapIntervalEXT'):
+    row=catalog['WGL']['rows'][name]
+    row[1:3]=['Production ICD window-owned swap interval state passed direct Wine replay; native presentation timing remains unmeasured.','Offline pass']
+    row[5:]=['Integrated production ICD replay','./evidence.html#accepted-patches']
 add('EGL','Window-owned desktop pixels','After four swaps on G03 .344, all four sampled desktop colors matched on every frame. The two WARP controls each retained the previous colors on frame two.','Runtime dependent','Windows qualification','G03 window probe','./evidence.html#angle','Native pass')
 add('WebGL 2','Brave .344 hardware context trial','Sandboxed Brave selected NVIDIA ANGLE D3D11 and failed context creation. The separate WARP run passed twelve framebuffer readback samples.','Runtime dependent','Browser runtime','G03 browser probe','./evidence.html#angle','Blocked')
 for data in catalog.values():data['rows']=list(data['rows'].values())
