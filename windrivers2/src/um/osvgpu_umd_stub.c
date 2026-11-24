@@ -3034,10 +3034,16 @@ static BOOL osvgpu_translate_resource_11(const D3D11DDIARG_CREATERESOURCE *args,
     const UINT misc = D3D10_DDI_RESOURCE_AUTO_GEN_MIP_MAP |
         D3D10_DDI_RESOURCE_MISC_SHARED | D3D10_DDI_RESOURCE_MISC_DISCARD_ON_PRESENT |
         D3D11_DDI_RESOURCE_MISC_DRAWINDIRECT_ARGS | clamp;
+    /* Admit the narrow default VB|SO storage path alongside the typed UAV path. */
+    const BOOL stream_vertex_buffer = args &&
+        args->ResourceDimension == D3D10DDIRESOURCE_BUFFER &&
+        args->Usage == D3D10_DDI_USAGE_DEFAULT &&
+        args->BindFlags == (D3D10_DDI_BIND_VERTEX_BUFFER | D3D10_DDI_BIND_STREAM_OUTPUT);
     if (!args || args->ByteStride ||
-        (args->BindFlags & ~((D3D10_DDI_BIND_MASK & ~D3D10_DDI_BIND_STREAM_OUTPUT) |
+        ((args->BindFlags & ~((D3D10_DDI_BIND_MASK & ~D3D10_DDI_BIND_STREAM_OUTPUT) |
             (args->ResourceDimension == D3D10DDIRESOURCE_BUFFER &&
-             args->Usage == D3D10_DDI_USAGE_DEFAULT ? D3D11_DDI_BIND_UNORDERED_ACCESS : 0))) ||
+             args->Usage == D3D10_DDI_USAGE_DEFAULT ? D3D11_DDI_BIND_UNORDERED_ACCESS : 0))) &&
+         !stream_vertex_buffer) ||
         (args->MapFlags & ~D3D10_DDI_CPU_ACCESS_MASK) || (args->MiscFlags & ~misc) ||
         !args->pMipInfoList || !args->MipLevels || args->MipLevels > OSVGPU_MAX_MIP_LEVELS ||
         !args->ArraySize)

@@ -3052,11 +3052,13 @@ static void test_dynamic_discard(D3D10DDI_HADAPTER adapter,
 
 static void test_d3d11_resource_slots(D3D10DDI_HDEVICE handle,
     PFND3D10DDI_CALCPRIVATERESOURCESIZE size10, PFND3D10DDI_CREATERESOURCE create10,
-    PFND3D10DDI_DESTROYRESOURCE destroy)
+    PFND3D10DDI_DESTROYRESOURCE destroy,
+    __typeof__(((D3D11DDI_DEVICEFUNCS *)0)->pfnSoSetTargets) so_targets)
 {
     D3D11DDI_DEVICEFUNCS table = {0};
     osvgpu_set_resource_callbacks_11(&table);
     table.pfnDestroyResource = destroy;
+    table.pfnSoSetTargets = so_targets;
     osvgpu_umd_device *device = osvgpu_device_from_handle(handle);
     const D3DDDI_DEVICECALLBACKS *saved_callbacks = device->callbacks;
     const D3D10DDI_CORELAYER_DEVICECALLBACKS *saved_core = device->core_callbacks;
@@ -3260,6 +3262,54 @@ static void test_d3d11_resource_slots(D3D10DDI_HDEVICE handle,
     resource11_errors = 0;
     device->last_error = S_OK;
 
+    /* The 11.0 resource path admits the same VB|SO buffer as 10.x.
+     * Binding is observable, while draws remain rejected until capture exists. */
+    D3D11DDIARG_CREATERESOURCE stream = buffer;
+    stream.Usage = D3D10_DDI_USAGE_DEFAULT;
+    stream.BindFlags |= D3D10_DDI_BIND_STREAM_OUTPUT;
+    D3D11DDIARG_CREATERESOURCE invalid_stream = stream;
+    invalid_stream.BindFlags = D3D10_DDI_BIND_STREAM_OUTPUT;
+    assert(table.pfnCalcPrivateResourceSize(handle, &invalid_stream) == (SIZE_T)-1);
+    invalid_stream.BindFlags = stream.BindFlags | D3D10_DDI_BIND_INDEX_BUFFER;
+    assert(table.pfnCalcPrivateResourceSize(handle, &invalid_stream) == (SIZE_T)-1);
+    invalid_stream.BindFlags = stream.BindFlags | D3D11_DDI_BIND_UNORDERED_ACCESS;
+    assert(table.pfnCalcPrivateResourceSize(handle, &invalid_stream) == (SIZE_T)-1);
+    BYTE rejected_stream[sizeof(guarded.resource)];
+    memset(&guarded.resource, 0xa5, sizeof(guarded.resource));
+    memcpy(rejected_stream, &guarded.resource, sizeof(rejected_stream));
+    table.pfnCreateResource(handle, &invalid_stream, out, runtime);
+    assert(!memcmp(&guarded.resource, rejected_stream, sizeof(rejected_stream)) &&
+        resource11_allocs == 4 && resource11_errors == 1 && resource11_error == E_INVALIDARG);
+    resource11_errors = 0;
+    device->last_error = S_OK;
+    invalid_stream = stream;
+    invalid_stream.Usage = D3D10_DDI_USAGE_DYNAMIC;
+    assert(table.pfnCalcPrivateResourceSize(handle, &invalid_stream) == (SIZE_T)-1);
+    fprintf(stderr, "SO resource admission: bind=%x size=%llu\n", stream.BindFlags,
+        (unsigned long long)table.pfnCalcPrivateResourceSize(handle, &stream));
+    assert(table.pfnCalcPrivateResourceSize(handle, &stream) == sizeof(guarded.resource));
+    table.pfnCreateResource(handle, &stream, out, runtime);
+    assert(created->allocated && created->bind_flags == stream.BindFlags &&
+        !memcmp(created->pixels, pixels, buffer_mip.TexelWidth));
+    const UINT stream_offset = 4;
+    table.pfnSoSetTargets(handle, 1, 0, &out, &stream_offset);
+    assert(device->stream_outputs[0] == created && device->stream_output_offsets[0] == 4);
+    assert(!osvgpu_draw_profile(device));
+    UINT invalid_offset = 3;
+    table.pfnSoSetTargets(handle, 1, 0, &out, &invalid_offset);
+    assert(resource11_errors == 1 && device->stream_outputs[0] == created &&
+        device->stream_output_offsets[0] == 4);
+    invalid_offset = buffer_mip.TexelWidth + 4;
+    table.pfnSoSetTargets(handle, 1, 0, &out, &invalid_offset);
+    assert(resource11_errors == 2 && device->stream_outputs[0] == created &&
+        device->stream_output_offsets[0] == 4);
+    resource11_errors = 0;
+    device->last_error = S_OK;
+    table.pfnSoSetTargets(handle, 0, 1, NULL, NULL);
+    assert(!device->stream_outputs[0]);
+    table.pfnDestroyResource(handle, out);
+    assert(resource11_allocs == 5 && resource11_frees == 5 && !resource11_errors);
+
     const D3D10DDI_MIPINFO padded = {7, 3, 1, 16, 3, 1};
     const D3D10DDI_MIPINFO large = {8192, 8192, 1, 8192, 8192, 1};
     D3D11DDIARG_CREATERESOURCE bad[11];
@@ -3294,16 +3344,16 @@ static void test_d3d11_resource_slots(D3D10DDI_HDEVICE handle,
         assert(resource11_errors == i + 1 &&
             resource11_error == (i == 10 ? E_OUTOFMEMORY : E_INVALIDARG));
         assert(!memcmp(&guarded.resource, sentinel, sizeof(sentinel)));
-        assert(primary.DriverFlags == 0x80 && resource11_allocs == 4 && resource11_frees == 4);
+        assert(primary.DriverFlags == 0x80 && resource11_allocs == 5 && resource11_frees == 5);
     }
 
     resource11_allocate_result = E_FAIL;
     table.pfnCreateResource(handle, &desc, out, runtime);
-    assert(resource11_allocs == 5 && resource11_errors == ARRAYSIZE(bad) + 2 &&
+    assert(resource11_allocs == 6 && resource11_errors == ARRAYSIZE(bad) + 2 &&
         resource11_error == E_FAIL && device->last_error == E_FAIL);
     assert(primary.DriverFlags == 0x80 && !created->magic && !created->allocated && !created->pixels);
     table.pfnDestroyResource(handle, out);
-    assert(resource11_frees == 4);
+    assert(resource11_frees == 5);
     assert(guarded.before == 0x1122334455667788ull && guarded.after == 0x8877665544332211ull);
 
     resource11_allocate_result = S_OK;
@@ -3319,7 +3369,7 @@ static void test_d3d11_resource_slots(D3D10DDI_HDEVICE handle,
     create10(handle, &ordinary_cb, out, runtime);
     assert(created->allocated && created->bind_flags == D3D10_DDI_BIND_CONSTANT_BUFFER);
     destroy(handle, out);
-    assert(resource11_allocs == 6 && resource11_frees == 5);
+    assert(resource11_allocs == 7 && resource11_frees == 6);
 
     device->callbacks = saved_callbacks;
     device->core_callbacks = saved_core;
@@ -3902,7 +3952,8 @@ static void test_dxgi_flip_table(PFND3D10DDI_OPENADAPTER open_adapter)
                 test_d3d11_resource_slots(create.hDrvDevice,
                     use_10_1 ? funcs_10_1.pfnCalcPrivateResourceSize : funcs.pfnCalcPrivateResourceSize,
                     use_10_1 ? funcs_10_1.pfnCreateResource : funcs.pfnCreateResource,
-                    use_10_1 ? funcs_10_1.pfnDestroyResource : funcs.pfnDestroyResource);
+                    use_10_1 ? funcs_10_1.pfnDestroyResource : funcs.pfnDestroyResource,
+                    use_10_1 ? funcs_10_1.pfnSoSetTargets : funcs.pfnSoSetTargets);
             }
 #if OSVGPU_EXPERIMENTAL_D3D10_1
             if (use_10_1)
