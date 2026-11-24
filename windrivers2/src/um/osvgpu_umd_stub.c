@@ -1526,38 +1526,107 @@ static void osvgpu_record_qualified_draw(osvgpu_umd_device *device, BOOL used_gs
 #endif
 #include "osvgpu_umd_draw.inc"
 
-static SIZE_T APIENTRY osvgpu_calc_dsv(D3D10DDI_HDEVICE handle,
-    const D3D10DDIARG_CREATEDEPTHSTENCILVIEW *args)
+static osvgpu_umd_resource *osvgpu_dsv_resource(osvgpu_umd_device *device,
+    D3D10DDI_HRESOURCE handle, DXGI_FORMAT format,
+    const D3D10DDIARG_TEX2D_DEPTHSTENCILVIEW *subresource)
 {
-    osvgpu_umd_device *device = osvgpu_device_from_handle(handle);
-    if (!device || !args || !osvgpu_depth_sample_bytes(args->Format) ||
-        args->ResourceDimension != D3D10DDIRESOURCE_TEXTURE2D ||
-        args->Tex2D.MipSlice || args->Tex2D.FirstArraySlice || args->Tex2D.ArraySize != 1)
-        return (SIZE_T)-1;
-    osvgpu_umd_resource *resource = osvgpu_resource_from_handle(args->hDrvResource);
+    if (!osvgpu_depth_sample_bytes(format) || subresource->MipSlice ||
+        subresource->FirstArraySlice || subresource->ArraySize != 1)
+        return NULL;
+    osvgpu_umd_resource *resource = osvgpu_resource_from_handle(handle);
     if (!resource || resource->device != device || !resource->allocated ||
         (resource->desc.flags != OSVGPU_UMD_RESOURCE_DEPTH &&
          resource->desc.flags != OSVGPU_UMD_RESOURCE_D24S8_4X) ||
-        resource->desc.format != args->Format)
-        return (SIZE_T)-1;
-    return sizeof(osvgpu_umd_dsv);
+        resource->desc.format != format)
+        return NULL;
+    return resource;
+}
+
+static osvgpu_umd_resource *osvgpu_dsv_resource_10(osvgpu_umd_device *device,
+    const D3D10DDIARG_CREATEDEPTHSTENCILVIEW *args)
+{
+    if (!device || !args || args->ResourceDimension != D3D10DDIRESOURCE_TEXTURE2D)
+        return NULL;
+    return osvgpu_dsv_resource(device, args->hDrvResource, args->Format, &args->Tex2D);
+}
+
+static osvgpu_umd_resource *osvgpu_dsv_resource_11(osvgpu_umd_device *device,
+    const D3D11DDIARG_CREATEDEPTHSTENCILVIEW *args)
+{
+    /* Draw and clear have no per-view read-only aspect enforcement. */
+    if (!device || !args || args->Flags || args->ResourceDimension != D3D10DDIRESOURCE_TEXTURE2D)
+        return NULL;
+    osvgpu_umd_resource *resource =
+        osvgpu_dsv_resource(device, args->hDrvResource, args->Format, &args->Tex2D);
+    if (!resource || !(resource->bind_flags & D3D10_DDI_BIND_DEPTH_STENCIL) ||
+        resource->texture_1d ||
+        (resource->desc.flags == OSVGPU_UMD_RESOURCE_D24S8_4X &&
+         args->Format != DXGI_FORMAT_D24_UNORM_S8_UINT))
+        return NULL;
+    return resource;
+}
+
+static SIZE_T APIENTRY osvgpu_calc_dsv(D3D10DDI_HDEVICE handle,
+    const D3D10DDIARG_CREATEDEPTHSTENCILVIEW *args)
+{
+    return osvgpu_dsv_resource_10(osvgpu_device_from_handle(handle), args) ?
+        sizeof(osvgpu_umd_dsv) : (SIZE_T)-1;
+}
+
+static SIZE_T APIENTRY osvgpu_calc_dsv_11(D3D10DDI_HDEVICE handle,
+    const D3D11DDIARG_CREATEDEPTHSTENCILVIEW *args)
+{
+    return osvgpu_dsv_resource_11(osvgpu_device_from_handle(handle), args) ?
+        sizeof(osvgpu_umd_dsv) : (SIZE_T)-1;
+}
+
+static void osvgpu_init_dsv(osvgpu_umd_device *device, osvgpu_umd_dsv *view,
+    osvgpu_umd_resource *resource)
+{
+    view->resource = resource;
+    view->next = device->depth_views;
+    device->depth_views = view;
 }
 
 static void APIENTRY osvgpu_create_dsv(D3D10DDI_HDEVICE handle,
-    const D3D10DDIARG_CREATEDEPTHSTENCILVIEW *args, D3D10DDI_HDEPTHSTENCILVIEW view_handle,
+    const D3D10DDIARG_CREATEDEPTHSTENCILVIEW *args, D3D10DDI_HDEPTHSTENCILVIEW view,
     D3D10DDI_HRTDEPTHSTENCILVIEW runtime)
 {
     (void)runtime;
     osvgpu_umd_device *device = osvgpu_device_from_handle(handle);
-    osvgpu_umd_dsv *view = view_handle.pDrvPrivate;
-    if (!device) return;
-    if (!view || osvgpu_calc_dsv(handle, args) == (SIZE_T)-1) {
+    if (!device)
+        return;
+    osvgpu_umd_resource *resource = view.pDrvPrivate ?
+        osvgpu_dsv_resource_10(device, args) : NULL;
+    if (!resource) {
         osvgpu_shader_error(device);
         return;
     }
-    view->resource = osvgpu_resource_from_handle(args->hDrvResource);
-    view->next = device->depth_views;
-    device->depth_views = view;
+    osvgpu_init_dsv(device, view.pDrvPrivate, resource);
+}
+
+static void APIENTRY osvgpu_create_dsv_11(D3D10DDI_HDEVICE handle,
+    const D3D11DDIARG_CREATEDEPTHSTENCILVIEW *args, D3D10DDI_HDEPTHSTENCILVIEW view,
+    D3D10DDI_HRTDEPTHSTENCILVIEW runtime)
+{
+    (void)runtime;
+    osvgpu_umd_device *device = osvgpu_device_from_handle(handle);
+    if (!device)
+        return;
+    osvgpu_umd_resource *resource = view.pDrvPrivate ?
+        osvgpu_dsv_resource_11(device, args) : NULL;
+    if (!resource) {
+        osvgpu_shader_error_at(device, E_INVALIDARG, __FILE__, __LINE__);
+        return;
+    }
+    osvgpu_init_dsv(device, view.pDrvPrivate, resource);
+}
+
+/* Used by the ABI fixture until the rest of the 11.0 table is ready. */
+static inline void osvgpu_set_dsv_callbacks_11(D3D11DDI_DEVICEFUNCS *funcs)
+{
+    funcs->pfnCalcPrivateDepthStencilViewSize = osvgpu_calc_dsv_11;
+    funcs->pfnCreateDepthStencilView = osvgpu_create_dsv_11;
 }
 
 static void APIENTRY osvgpu_destroy_dsv(D3D10DDI_HDEVICE handle,

@@ -49,11 +49,20 @@ supported sampling backing for arrays. The fixture exercises the
 11.0 descriptor at a guard-page boundary and compares view initialization
 and destruction with the live 10.x callbacks.
 
+The typed 11.0 DSV size and create callbacks share the 10.x backing and
+subresource checks. They accept writable Texture2D views of matching
+depth-stencil backing at mip zero and array slice zero, with one slice.
+The 11.0 descriptor places Flags before the texture union. Both callbacks
+reject all flag bits, including read-only depth and stencil, because draw
+and clear lack per-view write protection. Failed creation preserves private
+storage and the view list. The fixture checks the guarded WDK ABI and compares
+view initialization and destruction with the live 10.x D24S8 callbacks.
+
 ## Unresolved slots
 
 | Group | Work for the 11.0 table |
 | --- | --- |
-| Changed legacy signatures | Typed relocation, DSV size/create and render-target binding with the 11.0 UAV arguments. Handle 11.0 descriptor and binding semantics at each boundary. |
+| Changed legacy signatures | Typed relocation and render-target binding with the 11.0 UAV arguments. Handle 11.0 descriptor and binding semantics at each boundary. |
 | Legacy gaps | Dynamic resource discard map/unmap, DrawAuto and SetTextFilterSize. Audit runtime reachability and feature requirements before assigning any existing handler. |
 | Stream output and indirect draw | GS-with-stream-output size/create and both indirect draw callbacks. DrawAuto also needs stream-output counts. |
 | Tessellation and shader interfaces | HS and DS create and binding, tessellation shader sizing, and shader-with-interfaces callbacks for PS, VS, GS, HS, DS and CS. |

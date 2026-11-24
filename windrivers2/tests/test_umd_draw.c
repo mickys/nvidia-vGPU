@@ -2957,6 +2957,178 @@ static void test_d3d11_srv_slots(D3D10DDI_HDEVICE handle,
     device->last_error = S_OK;
 }
 
+_Static_assert(offsetof(D3D11DDI_DEVICEFUNCS, pfnCalcPrivateDepthStencilViewSize) ==
+    67 * sizeof(void *) &&
+    offsetof(D3D11DDI_DEVICEFUNCS, pfnCreateDepthStencilView) == 68 * sizeof(void *),
+    "WDK 11.0 DSV callback slots");
+_Static_assert(sizeof(D3D11DDIARG_CREATEDEPTHSTENCILVIEW) == sizeof(void *) + 24 &&
+    offsetof(D3D11DDIARG_CREATEDEPTHSTENCILVIEW, hDrvResource) == 0 &&
+    offsetof(D3D11DDIARG_CREATEDEPTHSTENCILVIEW, Format) == sizeof(void *) &&
+    offsetof(D3D11DDIARG_CREATEDEPTHSTENCILVIEW, ResourceDimension) == sizeof(void *) + 4 &&
+    offsetof(D3D11DDIARG_CREATEDEPTHSTENCILVIEW, Flags) == sizeof(void *) + 8 &&
+    offsetof(D3D11DDIARG_CREATEDEPTHSTENCILVIEW, Tex1D) == sizeof(void *) + 12 &&
+    offsetof(D3D11DDIARG_CREATEDEPTHSTENCILVIEW, TexCube) == sizeof(void *) + 12 &&
+    offsetof(D3D11DDIARG_CREATEDEPTHSTENCILVIEW, Tex2D.MipSlice) == sizeof(void *) + 12 &&
+    offsetof(D3D11DDIARG_CREATEDEPTHSTENCILVIEW, Tex2D.FirstArraySlice) == sizeof(void *) + 16 &&
+    offsetof(D3D11DDIARG_CREATEDEPTHSTENCILVIEW, Tex2D.ArraySize) == sizeof(void *) + 20,
+    "WDK 11.0 DSV descriptor layout");
+_Static_assert(D3D11_DDI_CREATE_DSV_READ_ONLY_DEPTH == 1 &&
+    D3D11_DDI_CREATE_DSV_READ_ONLY_STENCIL == 2 && D3D11_DDI_CREATE_DSV_FLAG_MASK == 3,
+    "WDK 11.0 DSV flag values");
+
+static void test_d3d11_dsv_slots(D3D10DDI_HDEVICE handle,
+    PFND3D10DDI_CALCPRIVATEDEPTHSTENCILVIEWSIZE legacy_size,
+    PFND3D10DDI_CREATEDEPTHSTENCILVIEW legacy_create,
+    PFND3D10DDI_DESTROYDEPTHSTENCILVIEW destroy)
+{
+    D3D11DDI_DEVICEFUNCS table = {0};
+    osvgpu_set_dsv_callbacks_11(&table);
+    table.pfnDestroyDepthStencilView = destroy;
+    osvgpu_umd_device *device = osvgpu_device_from_handle(handle);
+    const D3D10DDI_CORELAYER_DEVICECALLBACKS *saved_core = device->core_callbacks;
+    const HRESULT saved_error = device->last_error;
+    const D3D10DDI_CORELAYER_DEVICECALLBACKS core = {.pfnSetErrorCb = error_resource11};
+    device->core_callbacks = &core;
+    device->last_error = S_OK;
+    resource11_errors = 0;
+
+    osvgpu_umd_resource depth = {
+        .magic = OSVGPU_UMD_RESOURCE_HANDLE_MAGIC, .device = device, .allocated = TRUE,
+        .bind_flags = D3D10_DDI_BIND_DEPTH_STENCIL, .format = DXGI_FORMAT_D24_UNORM_S8_UINT,
+        .desc = {.format = DXGI_FORMAT_D24_UNORM_S8_UINT, .flags = OSVGPU_UMD_RESOURCE_DEPTH},
+    };
+    const D3D11DDIARG_CREATEDEPTHSTENCILVIEW valid = {
+        .hDrvResource = {&depth}, .Format = depth.format,
+        .ResourceDimension = D3D10DDIRESOURCE_TEXTURE2D, .Tex2D = {.ArraySize = 1},
+    };
+    const D3D10DDIARG_CREATEDEPTHSTENCILVIEW legacy = {
+        .hDrvResource = {&depth}, .Format = depth.format,
+        .ResourceDimension = D3D10DDIRESOURCE_TEXTURE2D, .Tex2D = {.ArraySize = 1},
+    };
+    SYSTEM_INFO system;
+    GetSystemInfo(&system);
+    BYTE *pages = VirtualAlloc(NULL, (SIZE_T)system.dwPageSize * 2,
+        MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    assert(pages);
+    DWORD old_protection;
+    assert(VirtualProtect(pages + system.dwPageSize, system.dwPageSize,
+        PAGE_NOACCESS, &old_protection));
+    D3D11DDIARG_CREATEDEPTHSTENCILVIEW *desc =
+        (void *)(pages + system.dwPageSize - sizeof(*desc));
+    memcpy(desc, &valid, sizeof(*desc));
+
+    struct {
+        UINT64 before;
+        osvgpu_umd_dsv view;
+        UINT64 after;
+    } output = {.before = 0x1122334455667788ull, .after = 0x8877665544332211ull};
+    const D3D10DDI_HDEPTHSTENCILVIEW view = {&output.view};
+    const D3D10DDI_HRTDEPTHSTENCILVIEW runtime = {0};
+    osvgpu_umd_dsv control;
+    const D3D10DDI_HDEPTHSTENCILVIEW control_handle = {&control};
+    osvgpu_umd_dsv *const original_head = device->depth_views;
+    const UINT backings[] = {OSVGPU_UMD_RESOURCE_DEPTH, OSVGPU_UMD_RESOURCE_D24S8_4X};
+    for (UINT i = 0; i < ARRAYSIZE(backings); ++i) {
+        depth.desc.flags = backings[i];
+        assert(legacy_size(handle, &legacy) == sizeof(control));
+        legacy_create(handle, &legacy, control_handle, runtime);
+        assert(device->depth_views == &control && control.next == original_head);
+        assert(table.pfnCalcPrivateDepthStencilViewSize(handle, desc) == sizeof(output.view));
+        assert(device->depth_views == &control && !resource11_errors);
+        table.pfnCreateDepthStencilView(handle, desc, view, runtime);
+        assert(device->depth_views == &output.view && output.view.next == &control);
+        assert(output.view.resource == &depth && output.view.resource == control.resource);
+        assert(!memcmp(desc, &valid, sizeof(*desc)));
+        table.pfnDestroyDepthStencilView(handle, view);
+        assert(device->depth_views == &control);
+        table.pfnDestroyDepthStencilView(handle, control_handle);
+        assert(device->depth_views == original_head && !resource11_errors);
+    }
+
+    depth.desc.flags = OSVGPU_UMD_RESOURCE_DEPTH;
+    osvgpu_umd_resource unbound = depth, unallocated = depth, foreign = depth;
+    osvgpu_umd_resource color = depth, texture1d = depth;
+    unbound.bind_flags = 0;
+    unallocated.allocated = FALSE;
+    foreign.device = NULL;
+    color.desc.flags = 0;
+    texture1d.texture_1d = TRUE;
+    D3D11DDIARG_CREATEDEPTHSTENCILVIEW bad[] = {
+        valid, valid, valid, valid, valid, valid, valid, valid, valid, valid, valid,
+        valid, valid, valid, valid, valid, valid, valid, valid, valid, valid, valid,
+    };
+    bad[0].Flags = D3D11_DDI_CREATE_DSV_READ_ONLY_DEPTH;
+    bad[1].Flags = D3D11_DDI_CREATE_DSV_READ_ONLY_STENCIL;
+    bad[2].Flags = D3D11_DDI_CREATE_DSV_FLAG_MASK;
+    bad[3].Flags = 0x80000000u;
+    bad[4].ResourceDimension = D3D10DDIRESOURCE_TEXTURE1D;
+    bad[5].ResourceDimension = D3D10DDIRESOURCE_TEXTURECUBE;
+    bad[6].ResourceDimension = D3D10DDIRESOURCE_TEXTURE3D;
+    bad[7].ResourceDimension = D3D10DDIRESOURCE_BUFFER;
+    bad[8].ResourceDimension = (D3D10DDIRESOURCE_TYPE)0;
+    bad[9].Format = DXGI_FORMAT_D32_FLOAT;
+    bad[10].Format = DXGI_FORMAT_R24G8_TYPELESS;
+    bad[11].Tex2D.MipSlice = 1;
+    bad[12].Tex2D.FirstArraySlice = 1;
+    bad[13].Tex2D.ArraySize = 0;
+    bad[14].Tex2D.ArraySize = UINT_MAX;
+    bad[15].hDrvResource.pDrvPrivate = &unbound;
+    bad[16].hDrvResource.pDrvPrivate = &unallocated;
+    bad[17].hDrvResource.pDrvPrivate = &foreign;
+    bad[18].hDrvResource.pDrvPrivate = &color;
+    bad[19].hDrvResource.pDrvPrivate = &texture1d;
+    bad[20].hDrvResource.pDrvPrivate = NULL;
+    osvgpu_umd_resource invalid_4x = depth;
+    invalid_4x.desc.flags = OSVGPU_UMD_RESOURCE_D24S8_4X;
+    invalid_4x.desc.format = DXGI_FORMAT_D32_FLOAT;
+    bad[21].hDrvResource.pDrvPrivate = &invalid_4x;
+    bad[21].Format = invalid_4x.desc.format;
+
+    legacy_create(handle, &legacy, control_handle, runtime);
+    assert(device->depth_views == &control && !resource11_errors);
+    BYTE sentinel[sizeof(output.view)];
+    memset(sentinel, 0xa5, sizeof(sentinel));
+    memcpy(&output.view, sentinel, sizeof(sentinel));
+    for (UINT i = 0; i <= ARRAYSIZE(bad); ++i) {
+        const D3D11DDIARG_CREATEDEPTHSTENCILVIEW *invalid = NULL;
+        if (i < ARRAYSIZE(bad)) {
+            memcpy(desc, &bad[i], sizeof(*desc));
+            invalid = desc;
+        }
+        assert(table.pfnCalcPrivateDepthStencilViewSize(handle, invalid) == (SIZE_T)-1);
+        assert(resource11_errors == i && device->last_error == (i ? E_INVALIDARG : S_OK));
+        table.pfnCreateDepthStencilView(handle, invalid, view, runtime);
+        assert(resource11_errors == i + 1 && resource11_error == E_INVALIDARG);
+        assert(device->depth_views == &control && control.next == original_head);
+        assert(!memcmp(&output.view, sentinel, sizeof(sentinel)));
+        assert(!invalid || !memcmp(desc, &bad[i], sizeof(*desc)));
+    }
+    memcpy(desc, &valid, sizeof(*desc));
+    table.pfnCreateDepthStencilView(handle, desc, (D3D10DDI_HDEPTHSTENCILVIEW){0}, runtime);
+    assert(resource11_errors == ARRAYSIZE(bad) + 2 && resource11_error == E_INVALIDARG);
+    const D3D10DDI_HDEVICE invalid_device = {0};
+    assert(table.pfnCalcPrivateDepthStencilViewSize(invalid_device, desc) == (SIZE_T)-1);
+    table.pfnCreateDepthStencilView(invalid_device, desc, view, runtime);
+    assert(resource11_errors == ARRAYSIZE(bad) + 2);
+    assert(!memcmp(&output.view, sentinel, sizeof(sentinel)));
+    assert(!memcmp(desc, &valid, sizeof(*desc)));
+    assert(device->depth_views == &control);
+    D3D10DDIARG_CREATEDEPTHSTENCILVIEW invalid_legacy = legacy;
+    invalid_legacy.Tex2D.MipSlice = 1;
+    assert(legacy_size(handle, &invalid_legacy) == (SIZE_T)-1);
+    legacy_create(handle, &invalid_legacy, view, runtime);
+    assert(resource11_errors == ARRAYSIZE(bad) + 3 &&
+        resource11_error == D3DDDIERR_DEVICEREMOVED);
+    assert(!memcmp(&output.view, sentinel, sizeof(sentinel)));
+    assert(device->depth_views == &control && control.next == original_head);
+    table.pfnDestroyDepthStencilView(handle, control_handle);
+    assert(device->depth_views == original_head);
+    assert(output.before == 0x1122334455667788ull && output.after == 0x8877665544332211ull);
+    assert(VirtualFree(pages, 0, MEM_RELEASE));
+    device->core_callbacks = saved_core;
+    device->last_error = saved_error;
+}
+
 static void test_dxgi_flip_table(PFND3D10DDI_OPENADAPTER open_adapter)
 {
     const D3DDDI_ADAPTERCALLBACKS adapter_callbacks = {.pfnQueryAdapterInfoCb = query_msaa};
@@ -3055,6 +3227,10 @@ static void test_dxgi_flip_table(PFND3D10DDI_OPENADAPTER open_adapter)
             };
             assert(dxgi.pfnPresent(&present) == S_OK && table_presents == i * 2 + j + 1);
             if (j == 0) {
+                test_d3d11_dsv_slots(create.hDrvDevice,
+                    use_10_1 ? funcs_10_1.pfnCalcPrivateDepthStencilViewSize : funcs.pfnCalcPrivateDepthStencilViewSize,
+                    use_10_1 ? funcs_10_1.pfnCreateDepthStencilView : funcs.pfnCreateDepthStencilView,
+                    use_10_1 ? funcs_10_1.pfnDestroyDepthStencilView : funcs.pfnDestroyDepthStencilView);
                 test_d3d11_srv_slots(create.hDrvDevice, &funcs, use_10_1 ? &funcs_10_1 : NULL);
                 test_d3d11_resource_slots(create.hDrvDevice,
                     use_10_1 ? funcs_10_1.pfnCalcPrivateResourceSize : funcs.pfnCalcPrivateResourceSize,
@@ -3072,6 +3248,7 @@ static void test_dxgi_flip_table(PFND3D10DDI_OPENADAPTER open_adapter)
         }
     }
     assert(adapter_funcs.pfnCloseAdapter(open.hAdapter) == S_OK);
+    puts("WDK 11.0 DSV slots match live 10.x D24S8 views and preserve output on rejection");
     puts("WDK 11.0 SRV slots match live 10.x views and preserve output on rejection");
     puts("WDK 11.0 resource slots match live 10.x initialization and reject unsupported descriptors");
 }
