@@ -194,6 +194,10 @@ for name in ('glRasterPos2d', 'glRasterPos2dv', 'glRasterPos2f', 'glRasterPos2fv
     row=catalog['OpenGL']['rows'][name]
     row[1:3]=['Production ICD raster position dispatch built on integrated source; approved direct Wine state replay covered slots 62–85 and display-list vector copy. Native rendered pixels remain unverified.','Offline pass']
     row[5:]=['Approved Wine state replay and integrated ICD build','./evidence.html#accepted-patches']
+for name in ('glLighti','glLightiv'):
+    row=catalog['OpenGL']['rows'][name]
+    row[1:3]=['Integrated production ICD and private Wine state replay passed glLighti/glLightiv implemented parameter dispatch and error controls; local viewer and native pixels remain unverified.','Offline pass']
+    row[5:]=['Integrated ICD Wine state replay','./evidence.html#accepted-patches']
 # Signed normal slots passed exact rounded-float state checks in the integrated ICD.
 for name in ('glNormal3b','glNormal3bv','glNormal3i','glNormal3iv','glNormal3s','glNormal3sv'):
     row=catalog['OpenGL']['rows'][name]
