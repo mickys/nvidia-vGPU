@@ -1,0 +1,25 @@
+; SPIR-V 1.0. Smooth location 0 varying to location 0 color.
+OpCapability Shader
+OpMemoryModel Logical GLSL450
+OpEntryPoint Fragment %shade "shade" %varying %color
+OpExecutionMode %shade OriginUpperLeft
+OpDecorate %varying Location 0
+OpDecorate %color Location 0
+%void = OpTypeVoid
+%fn = OpTypeFunction %void
+%float = OpTypeFloat 32
+%vec = OpTypeVector %float 4
+%pin = OpTypePointer Input %vec
+%pout = OpTypePointer Output %vec
+%varying = OpVariable %pin Input
+%color = OpVariable %pout Output
+%half = OpConstant %float 0.5
+%one = OpConstant %float 1
+%scale = OpConstantComposite %vec %half %half %half %one
+%shade = OpFunction %void None %fn
+%label = OpLabel
+%x = OpLoad %vec %varying
+%y = OpFMul %vec %x %scale
+OpStore %color %y
+OpReturn
+OpFunctionEnd

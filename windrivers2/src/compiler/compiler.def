@@ -1,0 +1,7 @@
+LIBRARY osvgpu-shader-compiler
+EXPORTS
+    osvgpu_compiler_compile       @1
+    osvgpu_compiler_compile_array @2
+    osvgpu_compiler_compile_cube  @3
+    osvgpu_compiler_free          @4
+    osvgpu_compiler_compile_spirv @5

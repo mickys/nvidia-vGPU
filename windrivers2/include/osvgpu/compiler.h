@@ -43,6 +43,15 @@ struct osvgpu_compile_request {
     const uint32_t *code;
     const struct osvgpu_compiler_signature *inputs, *outputs;
 };
+/* Independent input ABI. Stage values are SPIR-V execution model values. */
+#define OSVGPU_SPIRV_ABI 1u
+#define OSVGPU_SPIRV_VERTEX 0u
+#define OSVGPU_SPIRV_FRAGMENT 4u
+struct osvgpu_spirv_request {
+    uint32_t size, abi, stage, sm, dwords, entry_bytes;
+    const uint32_t *code;
+    const char *entry; /* ASCII, entry_bytes excludes the terminator. */
+};
 struct osvgpu_compiled_program {
     uint32_t size, abi, stage, sm, code_bytes, gprs, local_bytes, cb_mask;
     uint32_t srv_mask[4], sampler_mask;
@@ -79,6 +88,13 @@ OSVGPU_COMPILER_API int osvgpu_compiler_compile_array(const struct osvgpu_compil
  * require cube TICs. The UMD has no cube resource binding path yet. */
 OSVGPU_COMPILER_API int osvgpu_compiler_compile_cube(const struct osvgpu_compile_request *,
     struct osvgpu_compiled_program *, char *, uint32_t, uint32_t cube_mask[4]);
+/* Resource-free SPIR-V 1.0 SM89 vertex/fragment compilation. Uses the
+ * existing ABI 3 output ownership contract and OSVGPU_SHADER_* output stage.
+ * Generic vec4 IO uses native location slots. Fragment color is location 0.
+ * Caller must configure matching pipeline linkage, viewport and render state.
+ * See src/compiler/osvgpu_spirv.inc for the accepted module profile. */
+OSVGPU_COMPILER_API int osvgpu_compiler_compile_spirv(const struct osvgpu_spirv_request *,
+    struct osvgpu_compiled_program *, char *, uint32_t);
 OSVGPU_COMPILER_API void osvgpu_compiler_free(struct osvgpu_compiled_program *);
 #ifdef __cplusplus
 }

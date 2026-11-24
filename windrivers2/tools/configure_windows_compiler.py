@@ -67,6 +67,7 @@ shared_library('osvgpu-shader-compiler',
   dependencies : [idep_nak, idep_vtn, idep_nir, idep_compiler, idep_mesautil,
                   idep_nvidia_headers, osvgpu_vkd3d],
   c_args : ['-DOSVGPU_COMPILER_BUILD=1'],
+  vs_module_defs : {quote(root / 'src/compiler/compiler.def')},
   link_args : ['-Wl,--no-insert-timestamp,--disable-auto-image-base'],
   name_prefix : '', link_language : 'cpp')
 """

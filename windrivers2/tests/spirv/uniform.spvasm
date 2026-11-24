@@ -1,0 +1,29 @@
+; Valid SPIR-V 1.0 fragment shader that needs a UBO descriptor.
+OpCapability Shader
+OpMemoryModel Logical GLSL450
+OpEntryPoint Fragment %shade "shade" %color
+OpExecutionMode %shade OriginUpperLeft
+OpDecorate %color Location 0
+OpDecorate %block Block
+OpMemberDecorate %block 0 Offset 0
+OpDecorate %ubo DescriptorSet 0
+OpDecorate %ubo Binding 0
+%void = OpTypeVoid
+%fn = OpTypeFunction %void
+%uint = OpTypeInt 32 0
+%float = OpTypeFloat 32
+%vec = OpTypeVector %float 4
+%block = OpTypeStruct %vec
+%pblock = OpTypePointer Uniform %block
+%puniform = OpTypePointer Uniform %vec
+%pout = OpTypePointer Output %vec
+%ubo = OpVariable %pblock Uniform
+%color = OpVariable %pout Output
+%zero = OpConstant %uint 0
+%shade = OpFunction %void None %fn
+%label = OpLabel
+%ptr = OpAccessChain %puniform %ubo %zero
+%x = OpLoad %vec %ptr
+OpStore %color %x
+OpReturn
+OpFunctionEnd

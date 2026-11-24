@@ -1,4 +1,4 @@
-/* MIT. In-process DXBC adapter and native compiler boundary. */
+/* MIT. In-process shader input adapters and native compiler boundary. */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -405,6 +405,116 @@ OSVGPU_COMPILER_API void osvgpu_compiler_free(struct osvgpu_compiled_program *ou
     out->size = sizeof(*out); out->abi = OSVGPU_COMPILER_ABI;
 }
 
+static int compile_native(const uint32_t *words, size_t word_count, const char *entry,
+    uint32_t stage, uint32_t flags, bool leaf, const struct pixel_interpolation *pixel_modes,
+    struct osvgpu_compiled_program *out, uint32_t *array_mask, uint32_t *cube_mask,
+    const char **lowering_error)
+{
+    const bool geometry = stage == OSVGPU_SHADER_GEOMETRY;
+    nir_shader *nir = NULL;
+    struct nak_shader_bin *binary = NULL;
+    int status;
+    const struct nv_device_info dev = {.sm = 89, .max_warps_per_mp = 48,
+        .cls_eng3d = 0xc997, .cls_compute = 0xc9c0};
+    struct nak_compiler *nak = nak_compiler_create(&dev);
+    if (!nak) return OSVGPU_COMPILE_NOMEM;
+    glsl_type_singleton_init_or_ref();
+    const struct spirv_to_nir_options options = {
+        .environment = NIR_SPIRV_VULKAN,
+        .ubo_addr_format = nir_address_format_32bit_index_offset,
+        .ssbo_addr_format = nir_address_format_32bit_index_offset,
+        .phys_ssbo_addr_format = nir_address_format_64bit_global,
+        .shared_addr_format = nir_address_format_32bit_offset,
+    };
+    nir = spirv_to_nir(words, word_count, NULL,
+        geometry ? MESA_SHADER_GEOMETRY :
+        stage == OSVGPU_SHADER_VERTEX ? MESA_SHADER_VERTEX : MESA_SHADER_FRAGMENT,
+        entry, &options, nak_nir_options(nak));
+    if (!nir) { status = OSVGPU_COMPILE_FAILED; goto native_done; }
+    if (pixel_modes && pixel_modes->has_centroid && !restore_pixel_centroid(nir, pixel_modes)) {
+        *lowering_error = "Could not map noperspective centroid to a generic pixel input";
+        status = OSVGPU_COMPILE_UNSUPPORTED; goto native_done;
+    }
+    /* vkd3d can emit SPIR-V helpers such as discard. NAK requires the
+     * entrypoint body to contain their lowered instructions, not calls. */
+    nir_lower_variable_initializers(nir, nir_var_function_temp);
+    nir_lower_returns(nir);
+    nir_inline_functions(nir);
+    nir_remove_non_cmat_call_entrypoints(nir);
+    nir_lower_variable_initializers(nir, ~0);
+    /* Resource descriptors need real driver lowering, not a zero binding. */
+    nir_foreach_variable_with_modes(var, nir,
+        nir_var_uniform | nir_var_mem_ubo | nir_var_mem_ssbo | nir_var_image) {
+        if(var->data.mode==nir_var_mem_ubo && (flags&OSVGPU_COMPILE_BOUND_CBUFS))continue;
+        if(var->data.mode==nir_var_uniform && (flags&OSVGPU_COMPILE_BOUND_TEXTURES))continue;
+        status = OSVGPU_COMPILE_UNSUPPORTED; goto native_done;
+    }
+    nak_preprocess_nir(nir, nak);
+    uint32_t cb_mask=0;
+    if((flags&OSVGPU_COMPILE_BOUND_CBUFS) && !osvgpu_lower_ubos(nir,&cb_mask)){
+        status=OSVGPU_COMPILE_UNSUPPORTED;goto native_done;
+    }
+    struct osvgpu_texture_usage textures={0};
+    if((flags&OSVGPU_COMPILE_BOUND_TEXTURES) && !osvgpu_lower_textures(nir,&textures,flags)){
+        status=OSVGPU_COMPILE_UNSUPPORTED;goto native_done;
+    }
+    if(stage==OSVGPU_SHADER_VERTEX && (flags&OSVGPU_COMPILE_ZERO_BASED_VERTEX_ID)){
+        nir_shader_intrinsics_pass(nir,osvgpu_lower_zero_based_draw_ids,nir_metadata_control_flow,NULL);
+        nir_opt_dce(nir);
+    }
+    nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
+    /* Draw-parameter intrinsics require a driver root table. Do not let them
+     * reach NAK's fatal unsupported-intrinsic path or substitute fake zeros. */
+    if (BITSET_TEST(nir->info.system_values_read, SYSTEM_VALUE_FIRST_VERTEX) ||
+        BITSET_TEST(nir->info.system_values_read, SYSTEM_VALUE_BASE_VERTEX) ||
+        BITSET_TEST(nir->info.system_values_read, SYSTEM_VALUE_IS_INDEXED_DRAW) ||
+        BITSET_TEST(nir->info.system_values_read, SYSTEM_VALUE_BASE_INSTANCE) ||
+        BITSET_TEST(nir->info.system_values_read, SYSTEM_VALUE_DRAW_ID)) {
+        status = OSVGPU_COMPILE_UNSUPPORTED; goto native_done;
+    }
+    if ((stage == OSVGPU_SHADER_PIXEL && nir->info.fs.uses_sample_shading) ||
+        BITSET_TEST(nir->info.system_values_read, SYSTEM_VALUE_SAMPLE_ID) ||
+        BITSET_TEST(nir->info.system_values_read, SYSTEM_VALUE_SAMPLE_POS) ||
+        BITSET_TEST(nir->info.system_values_read, SYSTEM_VALUE_SAMPLE_POS_OR_CENTER)) {
+        status = OSVGPU_COMPILE_UNSUPPORTED; goto native_done;
+    }
+    /* Small SM4 indexable temporaries can stay in registers. Bound expansion
+     * to 32 elements; larger arrays still require unsupported local memory. */
+    nir_lower_indirect_derefs_to_if_else_trees(nir,nir_var_function_temp,32);
+    nak_lower_nir_before_linking(nir, nak); nir->info.io_lowered = true;
+    const struct nak_fs_key key = {0};
+    binary = nak_compile_shader(nir, false, nak, 0, stage == 0 ? &key : NULL, false);
+    if (!binary || !binary->code_size || binary->code_size % 16) {
+        status = OSVGPU_COMPILE_FAILED; goto native_done;
+    }
+    if (leaf && (cb_mask != 1 || binary->info.slm_size || textures.samplers ||
+                 memcmp(textures.resources, (const uint32_t[4]){0}, sizeof(textures.resources)))) {
+        *lowering_error = "Leaf geometry shader requires CB0 with no textures or local memory";
+        status = OSVGPU_COMPILE_UNSUPPORTED;
+        goto native_done;
+    }
+    out->code = malloc(binary->code_size);
+    if (!out->code) { status = OSVGPU_COMPILE_NOMEM; goto native_done; }
+    memcpy(out->code, binary->code, binary->code_size);
+    memcpy(out->sph, binary->info.hdr, sizeof(out->sph));
+    out->stage = stage; out->sm = 89; out->code_bytes = binary->code_size;
+    out->gprs = binary->info.num_gprs; out->local_bytes = binary->info.slm_size; out->cb_mask=cb_mask;
+    memcpy(out->srv_mask,textures.resources,sizeof(out->srv_mask));
+    out->sampler_mask=textures.samplers;
+    memcpy(out->buffer_mask,textures.buffers,sizeof(out->buffer_mask));
+    if (array_mask) memcpy(array_mask, textures.arrays, sizeof(textures.arrays));
+    if (cube_mask) memcpy(cube_mask, textures.cubes, sizeof(textures.cubes));
+    status = 0;
+native_done:
+    if (binary) nak_shader_bin_destroy(binary);
+    if (nir) ralloc_free(nir);
+    glsl_type_singleton_decref();
+    nak_compiler_destroy(nak);
+    return status;
+}
+
+#include "osvgpu_spirv.inc"
+
 static int osvgpu_compile(const struct osvgpu_compile_request *in,
     struct osvgpu_compiled_program *out, char *error, uint32_t error_bytes, uint32_t *array_mask, uint32_t *cube_mask)
 {
@@ -440,9 +550,6 @@ static int osvgpu_compile(const struct osvgpu_compile_request *in,
         return fail(error, error_bytes, OSVGPU_COMPILE_UNSUPPORTED,
             "Geometry shader is outside the supported triangle profiles");
     struct vkd3d_shader_code input_sig = {0}, output_sig = {0}, dxbc = {0}, spirv = {0};
-    struct nak_compiler *nak = NULL;
-    nir_shader *nir = NULL;
-    struct nak_shader_bin *binary = NULL;
     char *messages = NULL;
     const char *lowering_error = NULL;
     int dxbc_owned = 0, spirv_owned = 0;
@@ -491,103 +598,9 @@ static int osvgpu_compile(const struct osvgpu_compile_request *in,
     status = vkd3d_shader_compile(&info, &spirv, &messages);
     if (status < 0) { status = OSVGPU_COMPILE_FAILED; goto done; }
     spirv_owned = 1;
-    const struct nv_device_info dev = {.sm = 89, .max_warps_per_mp = 48,
-        .cls_eng3d = 0xc997, .cls_compute = 0xc9c0};
-    nak = nak_compiler_create(&dev);
-    if (!nak) { status = OSVGPU_COMPILE_NOMEM; goto done; }
-    glsl_type_singleton_init_or_ref();
-    const struct spirv_to_nir_options options = {
-        .environment = NIR_SPIRV_VULKAN,
-        .ubo_addr_format = nir_address_format_32bit_index_offset,
-        .ssbo_addr_format = nir_address_format_32bit_index_offset,
-        .phys_ssbo_addr_format = nir_address_format_64bit_global,
-        .shared_addr_format = nir_address_format_32bit_offset,
-    };
-    nir = spirv_to_nir(spirv.code, spirv.size / 4, NULL,
-        geometry ? MESA_SHADER_GEOMETRY :
-        stage == OSVGPU_SHADER_VERTEX ? MESA_SHADER_VERTEX : MESA_SHADER_FRAGMENT,
-        "main", &options, nak_nir_options(nak));
-    if (!nir) { status = OSVGPU_COMPILE_FAILED; goto native_done; }
-    if (pixel_modes.has_centroid && !restore_pixel_centroid(nir, &pixel_modes)) {
-        lowering_error = "Could not map noperspective centroid to a generic pixel input";
-        status = OSVGPU_COMPILE_UNSUPPORTED; goto native_done;
-    }
-    /* vkd3d can emit SPIR-V helpers such as discard. NAK requires the
-     * entrypoint body to contain their lowered instructions, not calls. */
-    nir_lower_variable_initializers(nir, nir_var_function_temp);
-    nir_lower_returns(nir);
-    nir_inline_functions(nir);
-    nir_remove_non_cmat_call_entrypoints(nir);
-    nir_lower_variable_initializers(nir, ~0);
-    /* Resource descriptors need real driver lowering, not a zero binding. */
-    nir_foreach_variable_with_modes(var, nir,
-        nir_var_uniform | nir_var_mem_ubo | nir_var_mem_ssbo | nir_var_image) {
-        if(var->data.mode==nir_var_mem_ubo && (in->flags&OSVGPU_COMPILE_BOUND_CBUFS))continue;
-        if(var->data.mode==nir_var_uniform && (in->flags&OSVGPU_COMPILE_BOUND_TEXTURES))continue;
-        status = OSVGPU_COMPILE_UNSUPPORTED; goto native_done;
-    }
-    nak_preprocess_nir(nir, nak);
-    uint32_t cb_mask=0;
-    if((in->flags&OSVGPU_COMPILE_BOUND_CBUFS) && !osvgpu_lower_ubos(nir,&cb_mask)){
-        status=OSVGPU_COMPILE_UNSUPPORTED;goto native_done;
-    }
-    struct osvgpu_texture_usage textures={0};
-    if((in->flags&OSVGPU_COMPILE_BOUND_TEXTURES) && !osvgpu_lower_textures(nir,&textures,in->flags)){
-        status=OSVGPU_COMPILE_UNSUPPORTED;goto native_done;
-    }
-    if(stage==OSVGPU_SHADER_VERTEX && (in->flags&OSVGPU_COMPILE_ZERO_BASED_VERTEX_ID)){
-        nir_shader_intrinsics_pass(nir,osvgpu_lower_zero_based_draw_ids,nir_metadata_control_flow,NULL);
-        nir_opt_dce(nir);
-    }
-    nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
-    /* Draw-parameter intrinsics require a driver root table. Do not let them
-     * reach NAK's fatal unsupported-intrinsic path or substitute fake zeros. */
-    if (BITSET_TEST(nir->info.system_values_read, SYSTEM_VALUE_FIRST_VERTEX) ||
-        BITSET_TEST(nir->info.system_values_read, SYSTEM_VALUE_BASE_VERTEX) ||
-        BITSET_TEST(nir->info.system_values_read, SYSTEM_VALUE_IS_INDEXED_DRAW) ||
-        BITSET_TEST(nir->info.system_values_read, SYSTEM_VALUE_BASE_INSTANCE) ||
-        BITSET_TEST(nir->info.system_values_read, SYSTEM_VALUE_DRAW_ID)) {
-        status = OSVGPU_COMPILE_UNSUPPORTED; goto native_done;
-    }
-    if ((stage == OSVGPU_SHADER_PIXEL && nir->info.fs.uses_sample_shading) ||
-        BITSET_TEST(nir->info.system_values_read, SYSTEM_VALUE_SAMPLE_ID) ||
-        BITSET_TEST(nir->info.system_values_read, SYSTEM_VALUE_SAMPLE_POS) ||
-        BITSET_TEST(nir->info.system_values_read, SYSTEM_VALUE_SAMPLE_POS_OR_CENTER)) {
-        status = OSVGPU_COMPILE_UNSUPPORTED; goto native_done;
-    }
-    /* Small SM4 indexable temporaries can stay in registers. Bound expansion
-     * to 32 elements; larger arrays still require unsupported local memory. */
-    nir_lower_indirect_derefs_to_if_else_trees(nir,nir_var_function_temp,32);
-    nak_lower_nir_before_linking(nir, nak); nir->info.io_lowered = true;
-    const struct nak_fs_key key = {0};
-    binary = nak_compile_shader(nir, false, nak, 0, stage == 0 ? &key : NULL, false);
-    if (!binary || !binary->code_size || binary->code_size % 16) {
-        status = OSVGPU_COMPILE_FAILED; goto native_done;
-    }
-    if (leaf && (cb_mask != 1 || binary->info.slm_size || textures.samplers ||
-                 memcmp(textures.resources, (const uint32_t[4]){0}, sizeof(textures.resources)))) {
-        lowering_error = "Leaf geometry shader requires CB0 with no textures or local memory";
-        status = OSVGPU_COMPILE_UNSUPPORTED;
-        goto native_done;
-    }
-    out->code = malloc(binary->code_size);
-    if (!out->code) { status = OSVGPU_COMPILE_NOMEM; goto native_done; }
-    memcpy(out->code, binary->code, binary->code_size);
-    memcpy(out->sph, binary->info.hdr, sizeof(out->sph));
-    out->stage = stage; out->sm = in->sm; out->code_bytes = binary->code_size;
-    out->gprs = binary->info.num_gprs; out->local_bytes = binary->info.slm_size; out->cb_mask=cb_mask;
-    memcpy(out->srv_mask,textures.resources,sizeof(out->srv_mask));
-    out->sampler_mask=textures.samplers;
-    memcpy(out->buffer_mask,textures.buffers,sizeof(out->buffer_mask));
-    if (array_mask) memcpy(array_mask, textures.arrays, sizeof(textures.arrays));
-    if (cube_mask) memcpy(cube_mask, textures.cubes, sizeof(textures.cubes));
-    status = 0;
-native_done:
-    if (binary) nak_shader_bin_destroy(binary);
-    if (nir) ralloc_free(nir);
-    glsl_type_singleton_decref();
+    status = compile_native(spirv.code, spirv.size / 4, "main", stage, in->flags,
+        leaf, &pixel_modes, out, array_mask, cube_mask, &lowering_error);
 done:
-    if (nak) nak_compiler_destroy(nak);
     if (status) fail(error, error_bytes, status, lowering_error ? lowering_error :
         messages ? messages : "Shader lowering unsupported or compilation failed");
     else if (error && error_bytes) error[0] = 0;
