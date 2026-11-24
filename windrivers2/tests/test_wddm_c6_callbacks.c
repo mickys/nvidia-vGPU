@@ -3,6 +3,7 @@
 #include <ntddk.h>
 #include <dispmprt.h>
 #include "osvgpu/draw.h"
+#include "osvgpu/spirv_graphics.h"
 #include "osvgpu/escape.h"
 #include "osvgpu/wire.h"
 #include "osvgpu/texture.h"
@@ -536,6 +537,92 @@ static void geometry_draw(void)
     CHECK(allocations == frees);
 }
 
+static void spirv_draw(void)
+{
+    struct osvgpu_wddm_spirv_draw packet = {
+        .magic = OSVGPU_WDDM_COMMAND_MAGIC, .version = OSVGPU_WDDM_COMMAND_VERSION,
+        .size = sizeof(packet), .operation = OSVGPU_WDDM_COMMAND_SPIRV_DRAW,
+        .vertex_bytes = 64, .fragment_bytes = 288, .vertex_gprs = 8, .fragment_gprs = 8,
+        .vertex_inputs = 1, .vertex_outputs = 1, .fragment_inputs = 1,
+        .state = {
+            .scale = {0x41400000, 0x41000000, 0x3f800000},
+            .offset = {0x41600000, 0x41300000},
+            .scissor = {3, 4, 25, 18}, .vertex_count = 3, .stride = 16,
+        },
+    };
+    const UINT widths[] = {32, 192, 416, 48};
+    for (UINT i = 0; i < 4; ++i) {
+        backing[i].magic = OSVGPU_WDDM_ALLOCATION_MAGIC;
+        backing[i].backing_mdl = &mdls[i];
+        backing[i].gpu_virtual_address = 0x130020000ULL + i * 4096;
+        backing[i].desc.allocation_bytes = mdls[i].ByteCount = 4096;
+        backing[i].desc.flags = i ? OSVGPU_UMD_RESOURCE_BUFFER : 0;
+        backing[i].desc.width = widths[i];
+        backing[i].desc.height = i ? 1 : 24;
+        backing[i].desc.pitch = i ? widths[i] : 128;
+        backing[i].desc.format = i ? 0 : 28;
+        refs[i].hDeviceSpecificAllocation = &backing[i];
+        refs[i].WriteOperation = i == 0;
+        views[i] = (struct osvgpu_draw_allocation){
+            backing[i].gpu_virtual_address, 4096, backing[i].desc.flags, widths[i],
+            backing[i].desc.height, backing[i].desc.pitch, backing[i].desc.format,
+        };
+    }
+    struct test_submission *p = &packets[1];
+    DXGKARG_RENDER args = {
+        .pCommand = &packet, .CommandLength = sizeof(packet),
+        .pDmaBuffer = p->dma, .DmaSize = sizeof(p->dma),
+        .pDmaBufferPrivateData = &p->private, .DmaBufferPrivateDataSize = sizeof(p->private),
+        .pAllocationList = refs, .AllocationListSize = 4,
+    };
+#if OSVGPU_INTERNAL_SPIRV_SUBMIT
+    size_t words;
+    CHECK(!osvgpu_encode_c997_spirv_submission(&packet, sizeof(packet), views, 4, 1,
+        p->expected, RTL_NUMBER_OF(p->expected), &words));
+    p->bytes = (UINT)(words * sizeof(UINT));
+    packet.version++;
+    check_render_failure(&args, STATUS_INVALID_PARAMETER);
+    packet.version--;
+    context.magic = 0;
+    check_render_failure(&args, STATUS_INVALID_PARAMETER);
+    context.magic = OSVGPU_WDDM_CONTEXT_MAGIC;
+    refs[0].WriteOperation = 0;
+    check_render_failure(&args, STATUS_INVALID_PARAMETER);
+    refs[0].WriteOperation = 1;
+    refs[1].WriteOperation = 1;
+    check_render_failure(&args, STATUS_INVALID_PARAMETER);
+    refs[1].WriteOperation = 0;
+    refs[1].hDeviceSpecificAllocation = &backing[2];
+    check_render_failure(&args, STATUS_INVALID_PARAMETER);
+    refs[1].hDeviceSpecificAllocation = &backing[1];
+    mdls[3].ByteCount--;
+    check_render_failure(&args, STATUS_INVALID_PARAMETER);
+    mdls[3].ByteCount++;
+    args.DmaSize = p->bytes - 1;
+    check_render_failure(&args, STATUS_GRAPHICS_INSUFFICIENT_DMA_BUFFER);
+    args.DmaSize++;
+    CHECK(osvgpu_wddm_render_clear(&context, &args) == STATUS_SUCCESS);
+    CHECK(p->private.dma_bytes == p->bytes && !memcmp(p->dma, p->expected, p->bytes));
+    CHECK(args.pDmaBuffer == p->dma + words && notified_fence == 1 && doorbells == 1);
+    memset(&p->expected_private, 0, sizeof(p->expected_private));
+    DXGKARG_SUBMITCOMMAND submit = {
+        .hContext = &context, .DmaBufferSize = p->bytes,
+        .DmaBufferSubmissionEndOffset = p->bytes,
+        .pDmaBufferPrivateData = &p->private, .DmaBufferPrivateDataSize = sizeof(p->private),
+        .DmaBufferPrivateDataSubmissionEndOffset = sizeof(p->private), .SubmissionFenceId = 2,
+    };
+    CHECK(osvgpu_wddm_submit_command(&adapter, &submit) == STATUS_SUCCESS);
+    CHECK(doorbells == 2 && adapter.graphics_queue_count == 1 && notified_fence == 1);
+    complete();
+    CHECK(notified_fence == 2 && !faulted_fence && !adapter.graphics_queue_count);
+    printf("SPIR-V offline: %u DMA bytes, identity controls and fence 2 passed\n", p->bytes);
+#else
+    check_render_failure(&args, STATUS_INVALID_PARAMETER);
+    printf("SPIR-V offline: default gate rejected the packet\n");
+#endif
+    CHECK(allocations == frees);
+}
+
 void mainCRTStartup(void)
 {
     adapter.dxgk.DxgkCbSynchronizeExecution=synchronize;
@@ -553,5 +640,6 @@ void mainCRTStartup(void)
     InitializeListHead(&adapter.clear_reference_allocations);
     ordinary();
     geometry_draw();
+    spirv_draw();
     ExitProcess(0);
 }

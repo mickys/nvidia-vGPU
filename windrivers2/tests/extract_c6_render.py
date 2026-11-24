@@ -12,11 +12,15 @@ for name in (
     "osvgpu_wddm_draw_write_access", "osvgpu_wddm_mrt_write_access",
     "osvgpu_wddm_draw_render_slice", "osvgpu_wddm_render_draw",
     "osvgpu_wddm_bc1_draw_allocation", "osvgpu_wddm_bc3_srgb_draw_allowed", "osvgpu_wddm_render_textured_private",
-    "osvgpu_wddm_render_textured_draw", "osvgpu_wddm_render_clear",
+    "osvgpu_wddm_render_textured_draw", "osvgpu_wddm_render_spirv", "osvgpu_wddm_render_clear",
     "osvgpu_wddm_patch_dma_buffer",
 ):
     match = re.search(r"^static [^\n]*\b" + name + r"\([^;]+?\n\{", source, re.M)
     if not match:
         assert name in ("osvgpu_wddm_rg32_render_slice", "osvgpu_wddm_draw_render_slice")
         continue
+    if name == "osvgpu_wddm_render_spirv":
+        print("#if OSVGPU_INTERNAL_SPIRV_SUBMIT")
     print(source[match.start():source.index("\n}", match.end()) + 2])
+    if name == "osvgpu_wddm_render_spirv":
+        print("#endif")

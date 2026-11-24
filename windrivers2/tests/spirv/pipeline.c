@@ -146,6 +146,20 @@ int main(void)
     size_t count;
     CHECK(!osvgpu_encode_c997_spirv_draw(&pipeline, &state, alloc, 4, push, ARRAYSIZE(push), &count));
     check_methods(push, count, &pipeline);
+    const struct osvgpu_wddm_spirv_draw packet = {
+        .magic = OSVGPU_WDDM_COMMAND_MAGIC, .version = OSVGPU_WDDM_COMMAND_VERSION,
+        .size = sizeof(packet), .operation = OSVGPU_WDDM_COMMAND_SPIRV_DRAW,
+        .vertex_bytes = pipeline.vertex.code_bytes, .fragment_bytes = pipeline.fragment.code_bytes,
+        .vertex_gprs = pipeline.vertex.gprs, .fragment_gprs = pipeline.fragment.gprs,
+        .vertex_inputs = pipeline.vertex_inputs, .vertex_outputs = pipeline.vertex_outputs,
+        .fragment_inputs = pipeline.fragment_inputs, .state = state,
+    };
+    uint32_t submission[OSVGPU_C997_DRAW_MAX_DWORDS + OSVGPU_NV9097_CLEAR_DWORDS];
+    size_t submitted;
+    CHECK(!osvgpu_encode_c997_spirv_submission(&packet, sizeof(packet), alloc, 4, 1,
+        submission, ARRAYSIZE(submission), &submitted));
+    CHECK(submitted == count + OSVGPU_NV9097_CLEAR_DWORDS);
+    CHECK(!memcmp(submission + OSVGPU_NV9097_CLEAR_DWORDS, push, count * sizeof(*push)));
     printf("VS %u bytes, FS %u bytes, %zu C997 dwords\n",
         pipeline.vertex.code_bytes, pipeline.fragment.code_bytes, count);
 

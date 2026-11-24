@@ -102,6 +102,7 @@ OSVGPU_INTERNAL_BC1_SRGB_MIP_SRV ?= 0
 OSVGPU_INTERNAL_BC3_SRGB_SRV ?= 0
 OSVGPU_INTERNAL_BC3_SRGB_DRAW ?= 0
 OSVGPU_INTERNAL_GEOMETRY_DRAW ?= 0
+OSVGPU_INTERNAL_SPIRV_SUBMIT ?= 0
 OSVGPU_DDI_TRACE ?= 0
 OSVGPU_EXPERIMENTAL_D3D10_1 ?= 1
 WDK_SHARED ?=
@@ -121,7 +122,7 @@ WDDM_DEBUG_LINK := /debug:full /opt:ref /pdb:"$(BUILD)/osvgpu-wddm.pdb" /pdbaltp
 endif
 override SYS_FEATURE_SWITCHES := \
 	OSVGPU_EXPERIMENTAL_CLEAR_REFERENCE OSVGPU_DIAGNOSTIC_FN51_FRAMEBUFFER \
-	OSVGPU_DIAGNOSTIC_FN80_PROFILE \
+	OSVGPU_DIAGNOSTIC_FN80_PROFILE OSVGPU_INTERNAL_SPIRV_SUBMIT \
 	OSVGPU_INTERNAL_RG32_ARRAY_STORAGE OSVGPU_INTERNAL_RG32_HORIZONTAL_BLUR \
 	OSVGPU_INTERNAL_BC3_SCENE_DRAW OSVGPU_INTERNAL_RG32_SCENE_DRAW \
 	OSVGPU_INTERNAL_RG32_VERTICAL_BLUR OSVGPU_INTERNAL_FP16_CUBE_STORAGE \
@@ -250,7 +251,7 @@ $(BUILD)/kmd-symbols.config: FORCE
 	  printf '%s\n' $(call feature_values,OSVGPU_KMD_SYMBOLS $(SYS_FEATURE_SWITCHES)) > "$$tmp"; \
 	  cmp -s "$$tmp" "$@" || mv "$$tmp" "$@"
 
-$(BUILD)/wddm.obj: src/kmd/wddm.c src/kmd/osvgpu_wddm_mpo.inc include/osvgpu/texture.h include/osvgpu/mip_layout.h include/osvgpu/wire.h include/osvgpu/escape.h include/osvgpu/umd_protocol.h include/osvgpu/draw.h $(BUILD)/kmd-symbols.config src/kmd/osvgpu_wddm_primary.inc
+$(BUILD)/wddm.obj: src/kmd/wddm.c src/kmd/osvgpu_wddm_mpo.inc include/osvgpu/texture.h include/osvgpu/mip_layout.h include/osvgpu/wire.h include/osvgpu/escape.h include/osvgpu/umd_protocol.h include/osvgpu/draw.h $(BUILD)/kmd-symbols.config src/kmd/osvgpu_wddm_primary.inc include/osvgpu/spirv_graphics.h include/osvgpu/compiler.h
 	mkdir -p $(BUILD)
 	$(CLANG) $(WDDM_CFLAGS) $(WDDM_DEBUG_CFLAGS) -c -o $@ $<
 

@@ -5,6 +5,7 @@
 #include "osvgpu/umd_protocol.h"
 #include "osvgpu/wire.h"
 #include "osvgpu/draw.h"
+#include "osvgpu/spirv_graphics.h"
 #include "osvgpu/texture.h"
 
 #define OSVGPU_WDDM_TAG '2gvO'
@@ -8382,6 +8383,78 @@ static NTSTATUS osvgpu_wddm_render_color_copy(HANDLE context_handle,
     return STATUS_SUCCESS;
 }
 
+#if OSVGPU_INTERNAL_SPIRV_SUBMIT
+static NTSTATUS osvgpu_wddm_render_spirv(HANDLE context_handle, INOUT_PDXGKARG_RENDER args)
+{
+    osvgpu_wddm_context *context = context_handle;
+    struct osvgpu_wddm_spirv_draw packet;
+    struct osvgpu_draw_allocation views[4];
+    uint64_t write_mask = 0;
+    size_t words = 0;
+    const size_t capacity = OSVGPU_C997_DRAW_MAX_DWORDS + OSVGPU_NV9097_CLEAR_DWORDS;
+    C_ASSERT((OSVGPU_C997_DRAW_MAX_DWORDS + OSVGPU_NV9097_CLEAR_DWORDS) *
+        sizeof(ULONG) <= OSVGPU_GRAPHICS_SEMA_CPU_OFF);
+    if (!context || context->magic != OSVGPU_WDDM_CONTEXT_MAGIC ||
+        !context->device || context->device->magic != OSVGPU_WDDM_DEVICE_MAGIC ||
+        !context->device->adapter || args->CommandLength != sizeof(packet) ||
+        !args->pAllocationList || args->AllocationListSize < 3 ||
+        args->AllocationListSize > RTL_NUMBER_OF(views) ||
+        !args->pDmaBuffer || !args->pDmaBufferPrivateData ||
+        args->DmaBufferPrivateDataSize < sizeof(osvgpu_wddm_dma_private) ||
+        args->MultipassOffset)
+        return STATUS_INVALID_PARAMETER;
+    __try {
+        RtlCopyMemory(&packet, args->pCommand, sizeof(packet));
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    /* DxgKrnl supplies and retains these allocations for the submission.
+     * No user-provided handles, addresses, or executable bytes enter DMA. */
+    for (UINT i = 0; i < args->AllocationListSize; ++i) {
+        const DXGK_ALLOCATIONLIST *ref = &args->pAllocationList[i];
+        const osvgpu_wddm_allocation *allocation = ref->hDeviceSpecificAllocation;
+        if (!allocation || allocation->magic != OSVGPU_WDDM_ALLOCATION_MAGIC ||
+            !allocation->backing_mdl || allocation->is_primary || allocation->is_standard ||
+            MmGetMdlByteCount(allocation->backing_mdl) != allocation->desc.allocation_bytes)
+            return STATUS_INVALID_PARAMETER;
+        if (ref->WriteOperation) write_mask |= UINT64_C(1) << i;
+        views[i] = (struct osvgpu_draw_allocation){
+            allocation->gpu_virtual_address, allocation->desc.allocation_bytes,
+            allocation->desc.flags, allocation->desc.width, allocation->desc.height,
+            allocation->desc.pitch, allocation->desc.format,
+        };
+    }
+    uint32_t *push = ExAllocatePool2(POOL_FLAG_NON_PAGED,
+        capacity * sizeof(*push), OSVGPU_WDDM_CONTEXT_TAG);
+    if (!push) return STATUS_INSUFFICIENT_RESOURCES;
+    int result = osvgpu_encode_c997_spirv_submission(&packet, sizeof(packet), views,
+        args->AllocationListSize, write_mask, push, capacity, &words);
+    NTSTATUS status = STATUS_INVALID_PARAMETER;
+    if (result == OSVGPU_OK) {
+        if (words * sizeof(*push) > args->DmaSize) {
+            status = STATUS_GRAPHICS_INSUFFICIENT_DMA_BUFFER;
+        } else {
+            osvgpu_wddm_adapter *adapter = context->device->adapter;
+            ExAcquireFastMutex(&adapter->escape_mutex);
+            status = osvgpu_wddm_setup_graphics_channel(adapter);
+            ExReleaseFastMutex(&adapter->escape_mutex);
+            if (NT_SUCCESS(status)) {
+                RtlCopyMemory(args->pDmaBuffer, push, words * sizeof(*push));
+                osvgpu_wddm_dma_private *dma = args->pDmaBufferPrivateData;
+                RtlZeroMemory(dma, sizeof(*dma));
+                dma->magic = OSVGPU_WDDM_DMA_PRIVATE_MAGIC;
+                dma->size = sizeof(*dma);
+                dma->dma_buffer = args->pDmaBuffer;
+                dma->dma_bytes = (ULONG)(words * sizeof(*push));
+                args->pDmaBuffer = (PUCHAR)args->pDmaBuffer + dma->dma_bytes;
+            }
+        }
+    }
+    ExFreePoolWithTag(push, OSVGPU_WDDM_CONTEXT_TAG);
+    return status;
+}
+#endif
+
 static NTSTATUS APIENTRY osvgpu_wddm_render_clear(
     HANDLE context_handle, INOUT_PDXGKARG_RENDER args)
 {
@@ -8397,6 +8470,10 @@ static NTSTATUS APIENTRY osvgpu_wddm_render_clear(
         header[3] == OSVGPU_WDDM_COMMAND_INDEXED_DRAW ||
         header[3] == OSVGPU_WDDM_COMMAND_TEXTURED_MRT_DRAW)
         return osvgpu_wddm_render_textured_draw(context_handle,args,header[3]);
+#if OSVGPU_INTERNAL_SPIRV_SUBMIT
+    if (header[3] == OSVGPU_WDDM_COMMAND_SPIRV_DRAW)
+        return osvgpu_wddm_render_spirv(context_handle, args);
+#endif
     if (header[3] == OSVGPU_WDDM_COMMAND_COPY_COLOR)
         return osvgpu_wddm_render_color_copy(context_handle, args);
     if (header[3] == OSVGPU_WDDM_COMMAND_DRAW ||

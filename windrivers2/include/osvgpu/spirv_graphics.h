@@ -14,6 +14,20 @@ struct osvgpu_spirv_draw {
     uint32_t stride, vertex_offsets[16];
 };
 
+/* Private scheduler packet. Allocation ordinals are implicit and addresses
+ * come exclusively from the scheduler allocation list. */
+#define OSVGPU_WDDM_COMMAND_SPIRV_DRAW 17u
+struct osvgpu_wddm_spirv_draw {
+    uint32_t magic, version, size, operation;
+    uint32_t vertex_bytes, fragment_bytes, vertex_gprs, fragment_gprs;
+    uint32_t vertex_inputs, vertex_outputs, fragment_inputs;
+    struct osvgpu_spirv_draw state;
+};
+
+int osvgpu_encode_c997_spirv_submission(const struct osvgpu_wddm_spirv_draw *,
+    size_t bytes, const struct osvgpu_draw_allocation *, size_t allocation_count,
+    uint64_t write_mask, uint32_t *push, size_t capacity, size_t *written);
+
 /* Internal command builder for one nonindexed triangle-list draw to a
  * single-sample, pitch-linear RGBA8 UNORM attachment. Vertex inputs are
  * vec4 float32 from one binding, with offsets indexed by shader location.

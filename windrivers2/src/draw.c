@@ -954,12 +954,12 @@ int osvgpu_encode_c997_draw(const struct osvgpu_wddm_draw *d,
     uint32_t *push,size_t capacity,size_t *written)
 {return osvgpu_encode_c997_draw_internal(d,a,count,push,capacity,written,NULL,NULL,0,0,NULL,0,NULL,0);}
 
-int osvgpu_encode_c997_spirv_draw(const struct osvgpu_spirv_graphics *pipeline,
+static int osvgpu_encode_c997_spirv_draw_internal(const struct osvgpu_spirv_graphics *pipeline,
     const struct osvgpu_spirv_draw *state, const struct osvgpu_draw_allocation *alloc,
     size_t allocation_count, uint32_t *push, size_t capacity, size_t *written)
 {
     if (written) *written = 0;
-    if (!pipeline || !state || !alloc || !pipeline->vertex.code || !pipeline->fragment.code ||
+    if (!pipeline || !state || !alloc ||
         pipeline->vertex.stage != OSVGPU_SHADER_VERTEX ||
         pipeline->fragment.stage != OSVGPU_SHADER_PIXEL ||
         pipeline->vertex.sm != 89 || pipeline->fragment.sm != 89 ||
@@ -1019,6 +1019,67 @@ int osvgpu_encode_c997_spirv_draw(const struct osvgpu_spirv_graphics *pipeline,
     }
     return osvgpu_encode_c997_draw_internal(&draw, alloc, allocation_count,
         push, capacity, written, NULL, NULL, 0, 0, NULL, 0, NULL, 1);
+}
+
+int osvgpu_encode_c997_spirv_draw(const struct osvgpu_spirv_graphics *pipeline,
+    const struct osvgpu_spirv_draw *state, const struct osvgpu_draw_allocation *alloc,
+    size_t allocation_count, uint32_t *push, size_t capacity, size_t *written)
+{
+    if (!pipeline || !pipeline->vertex.code || !pipeline->fragment.code) {
+        if (written) *written = 0;
+        return OSVGPU_DRAW_INVALID;
+    }
+    return osvgpu_encode_c997_spirv_draw_internal(pipeline, state, alloc,
+        allocation_count, push, capacity, written);
+}
+
+int osvgpu_encode_c997_spirv_submission(const struct osvgpu_wddm_spirv_draw *packet,
+    size_t bytes, const struct osvgpu_draw_allocation *alloc, size_t count,
+    uint64_t write_mask, uint32_t *push, size_t capacity, size_t *written)
+{
+    if (!written) return OSVGPU_DRAW_INVALID;
+    *written = 0;
+    if (!packet || bytes != sizeof(*packet) || !alloc || !push ||
+        packet->magic != OSVGPU_WDDM_COMMAND_MAGIC ||
+        packet->version != OSVGPU_WDDM_COMMAND_VERSION ||
+        packet->size != sizeof(*packet) ||
+        packet->operation != OSVGPU_WDDM_COMMAND_SPIRV_DRAW ||
+        count != (packet->vertex_inputs ? 4u : 3u) || write_mask != 1 ||
+        packet->state.first_vertex || packet->state.vertex_count != 3)
+        return OSVGPU_DRAW_INVALID;
+    for (size_t i = 1; i < count; ++i) {
+        if (alloc[i].flags != OSVGPU_UMD_RESOURCE_BUFFER)
+            return OSVGPU_DRAW_INVALID;
+    }
+    if (alloc[1].width != 128ull + packet->vertex_bytes ||
+        alloc[2].width != 128ull + packet->fragment_bytes)
+        return OSVGPU_DRAW_INVALID;
+
+    /* Only program metadata is needed for encoding. The image bytes are
+     * already in the two scheduler allocations. */
+    struct osvgpu_spirv_graphics pipeline = {
+        .vertex = { .stage = OSVGPU_SHADER_VERTEX, .sm = 89,
+            .code_bytes = packet->vertex_bytes, .gprs = packet->vertex_gprs },
+        .fragment = { .stage = OSVGPU_SHADER_PIXEL, .sm = 89,
+            .code_bytes = packet->fragment_bytes, .gprs = packet->fragment_gprs },
+        .vertex_inputs = packet->vertex_inputs,
+        .vertex_outputs = packet->vertex_outputs,
+        .fragment_inputs = packet->fragment_inputs,
+    };
+    size_t draw_words, clear_words;
+    uint32_t clear[OSVGPU_NV9097_CLEAR_DWORDS];
+    const uint32_t magenta[4] = {0x3f800000u, 0, 0x3f800000u, 0x3f800000u};
+    int result = osvgpu_encode_c997_linear_color_clear(alloc[0].gpu_va,
+        alloc[0].pitch, alloc[0].width, alloc[0].height, alloc[0].format,
+        magenta, clear, sizeof(clear) / sizeof(clear[0]), &clear_words);
+    if (result != OSVGPU_OK) return OSVGPU_DRAW_INVALID;
+    if (clear_words > capacity) return OSVGPU_DRAW_NO_SPACE;
+    result = osvgpu_encode_c997_spirv_draw_internal(&pipeline, &packet->state,
+        alloc, count, push + clear_words, capacity - clear_words, &draw_words);
+    if (result != OSVGPU_OK) return result;
+    memcpy(push, clear, clear_words * sizeof(*push));
+    *written = clear_words + draw_words;
+    return OSVGPU_OK;
 }
 
 int osvgpu_encode_c997_geometry_draw(const struct osvgpu_wddm_geometry_draw *packet,

@@ -58,8 +58,29 @@ static void pixel(const unsigned char *image, unsigned x, unsigned y,
         CHECK(abs(actual[i] - expected[i]) <= tolerance);
 }
 
-int main(void)
+static void check_pixels(const unsigned char *image)
 {
+    pixel(image, 18, 7, (const unsigned char[]){48,0,64,255}, 1);
+    pixel(image, 7, 16, (const unsigned char[]){255,0,255,255}, 0);
+    pixel(image, 24, 3, (const unsigned char[]){255,0,255,255}, 0);
+    pixel(image, 25, 7, (const unsigned char[]){255,0,255,255}, 0);
+}
+
+int main(int argc, char **argv)
+{
+    if (argc == 3 && !strcmp(argv[1], "--staging-rgba8")) {
+        unsigned char image[PIXEL_BYTES];
+        FILE *capture = fopen(argv[2], "rb");
+        CHECK(capture);
+        CHECK(fread(image, 1, sizeof(image), capture) == sizeof(image));
+        CHECK(fgetc(capture) == EOF && !ferror(capture));
+        CHECK(!fclose(capture));
+        puts("Checking supplied staging bytes (RGBA8, 32 x 24, tightly packed)");
+        check_pixels(image);
+        return 0;
+    }
+    CHECK(argc == 1);
+    puts("Checking pixels via Vulkan reference ICD");
     static const float vertices[][4] = {{-1,-1,0.5,1}, {1,-1,0.5,1}, {1,1,0.5,1}};
     VkInstance instance;
     VK(vkCreateInstance(&(VkInstanceCreateInfo){.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
@@ -203,10 +224,7 @@ int main(void)
     VK(vkQueueSubmit(queue, 1, &(VkSubmitInfo){.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
         .commandBufferCount = 1, .pCommandBuffers = &cmd}, fence));
     VK(vkWaitForFences(device, 1, &fence, VK_TRUE, UINT64_C(5000000000)));
-    pixel(mapped, 18, 7, (const unsigned char[]){48,0,64,255}, 1);
-    pixel(mapped, 7, 16, (const unsigned char[]){255,0,255,255}, 0);
-    pixel(mapped, 24, 3, (const unsigned char[]){255,0,255,255}, 0);
-    pixel(mapped, 25, 7, (const unsigned char[]){255,0,255,255}, 0);
+    check_pixels(mapped);
 
     vkDestroyFence(device, fence, NULL);
     vkDestroyCommandPool(device, pool, NULL);
