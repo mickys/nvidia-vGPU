@@ -1,0 +1,21 @@
+#include <cstdio>
+#include <cstdlib>
+#include "../src/um/osvgpu_gl_icd.cpp"
+static unsigned checks;
+static void check(bool v,const char *why){++checks;if(!v){std::fprintf(stderr,"FAIL %s GL=0x%x\n",why,current?current->error:0);std::exit(3);}}
+using Map1=void(APIENTRY*)(GLenum,GLdouble,GLdouble,GLint,GLint,const GLdouble*);
+using Map2=void(APIENTRY*)(GLenum,GLdouble,GLdouble,GLint,GLint,GLdouble,GLdouble,GLint,GLint,const GLdouble*);
+using Get=void(APIENTRY*)(GLenum,GLenum,GLdouble*);
+static void define(bool surface,GLenum target,unsigned components,const GLdouble *p,bool changed){if(surface)reinterpret_cast<Map2>(dispatch().slots[222])(target,changed?2:0,changed?6:1,2*components,2,changed?-3:0,changed?5:1,components,2,p);else reinterpret_cast<Map1>(dispatch().slots[220])(target,changed?2:0,changed?6:1,components,2,p);check(get_error()==GL_NO_ERROR,"map definition");}
+static void verify(bool surface,GLenum target,unsigned components,const GLdouble *expected){auto get=reinterpret_cast<Get>(dispatch().slots[266]);GLdouble out[18];std::fill_n(out,18,-99);get(target,GL_COEFF,out);check(get_error()==GL_NO_ERROR,"coefficient query");const unsigned count=(surface?4:2)*components;for(unsigned i=0;i<count;++i)check(out[i]==expected[i],"map coefficients retain later definition");check(out[count]==-99,"coefficient query bound");get(target,GL_ORDER,out);check(out[0]==2&&(!surface||out[1]==2),"map order unchanged by pop");get(target,GL_DOMAIN,out);check(out[0]==2&&out[1]==6&&(!surface||(out[2]==-3&&out[3]==5)),"map domain retains later definition");}
+int main(){auto *ctx=new Context(nullptr,1);ctx->list_space=new ListSpace;current=ctx;GLdouble old[16],changed[16];for(unsigned i=0;i<16;++i){old[i]=i+.25;changed[i]=100+i+.75;}
+ for(auto mask:{GL_EVAL_BIT,GL_ALL_ATTRIB_BITS,GL_ENABLE_BIT,GL_CURRENT_BIT}){
+  const bool enables=(mask&(GL_EVAL_BIT|GL_ENABLE_BIT))!=0;
+  for(bool surface:{false,true})for(unsigned i=0;i<9;++i){const GLenum target=(surface?GL_MAP2_COLOR_4:GL_MAP1_COLOR_4)+i;const unsigned c=surface?map2_components[i]:map1_components[i];define(surface,target,c,old,false);set_capability<true>(target);push_attrib(mask);define(surface,target,c,changed,true);set_capability<false>(target);pop_attrib();check(bool(is_enabled(target))==enables,"only selected groups restore evaluator enables");verify(surface,target,c,changed);}
+  map_grid1d(3,-1,2);map_grid2d(4,-2,3,5,-3,4);set_capability<true>(GL_AUTO_NORMAL);push_attrib(mask);map_grid1d(6,7,8);map_grid2d(9,10,11,12,13,14);set_capability<false>(GL_AUTO_NORMAL);pop_attrib();const bool grid=(mask&GL_EVAL_BIT)!=0;check(ctx->grid1.segments==(grid?3:6)&&ctx->grid1.first==(grid?-1:7)&&ctx->grid1.last==(grid?2:8),"MapGrid1 selected restore");check(ctx->grid2[0].segments==(grid?4:9)&&ctx->grid2[0].first==(grid?-2:10)&&ctx->grid2[1].segments==(grid?5:12)&&ctx->grid2[1].last==(grid?4:14),"MapGrid2 selected restore");check(ctx->auto_normal==enables,"AUTO_NORMAL selected restore");
+ }
+ const GLdouble line[]={0,0,0,8,4,2};map1(GL_MAP1_VERTEX_3,0,1,3,2,old);set_capability<true>(GL_MAP1_VERTEX_3);push_attrib(GL_EVAL_BIT);map1(GL_MAP1_VERTEX_3,0,1,3,2,line);set_capability<false>(GL_MAP1_VERTEX_3);pop_attrib();GLfloat value[4]={};evaluate_map1(ctx->maps1[7],3,.5,value);check(value[0]==4&&value[1]==2&&value[2]==1&&is_enabled(GL_MAP1_VERTEX_3),"production evaluation consumes changed coefficients with restored enable");
+ push_attrib(GL_EVAL_BIT);map1(GL_MAP1_VERTEX_3,2,6,3,2,line);push_attrib(GL_EVAL_BIT);map1(GL_MAP1_VERTEX_3,3,7,3,2,line);pop_attrib();pop_attrib();GLdouble domain[2]={};get_map(GL_MAP1_VERTEX_3,GL_DOMAIN,domain);check(domain[0]==3&&domain[1]==7,"nested pops leave newest definition");
+ new_list(601,GL_COMPILE);push_attrib(GL_EVAL_BIT);map1(GL_MAP1_VERTEX_3,4,8,3,2,line);set_capability<false>(GL_MAP1_VERTEX_3);pop_attrib();end_list();call_list(601);get_map(GL_MAP1_VERTEX_3,GL_DOMAIN,domain);check(domain[0]==4&&domain[1]==8&&is_enabled(GL_MAP1_VERTEX_3),"display list restores enable while retaining executed definition");
+ current=nullptr;delete ctx;std::printf("PASS evaluator attributes: %u checks, 18 targets, EVAL/ALL/ENABLE/CURRENT, coefficients/domain/order/grids/enables/lists/nesting; CPU/Wine only\n",checks);
+}

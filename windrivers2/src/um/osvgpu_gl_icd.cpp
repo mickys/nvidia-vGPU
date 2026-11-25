@@ -746,8 +746,8 @@ struct ServerAttrib {
     GLuint index_write_mask;
     bool auto_normal;
     EvaluatorGrid grid1, grid2[2];
-    std::array<EvaluatorMap1, ARRAYSIZE(map1_components)> maps1;
-    std::array<EvaluatorMap2, ARRAYSIZE(map2_components)> maps2;
+    std::array<bool, ARRAYSIZE(map1_components)> maps1_enabled;
+    std::array<bool, ARRAYSIZE(map2_components)> maps2_enabled;
     GLuint list_base;
     std::array<GLclampd, 2> depth_range;
     GLfloat clear_index;
@@ -9944,8 +9944,10 @@ void APIENTRY push_attrib(GLbitfield mask)
         std::copy_n(current->grid2, 2, saved.grid2);
     }
     if (mask & GL_EVAL_BIT) {
-        saved.maps1 = current->maps1;
-        saved.maps2 = current->maps2;
+        for (unsigned i = 0; i < saved.maps1_enabled.size(); ++i)
+            saved.maps1_enabled[i] = current->maps1[i].enabled;
+        for (unsigned i = 0; i < saved.maps2_enabled.size(); ++i)
+            saved.maps2_enabled[i] = current->maps2[i].enabled;
         saved.auto_normal = current->auto_normal;
     }
     if (mask & GL_LIST_BIT)
@@ -10065,8 +10067,11 @@ void APIENTRY pop_attrib()
         std::copy_n(saved.grid2, 2, current->grid2);
     }
     if (saved.mask & GL_EVAL_BIT) {
-        current->maps1 = saved.maps1;
-        current->maps2 = saved.maps2;
+        // Map definitions are not part of GL_EVAL_BIT; restore only enables.
+        for (unsigned i = 0; i < saved.maps1_enabled.size(); ++i)
+            current->maps1[i].enabled = saved.maps1_enabled[i];
+        for (unsigned i = 0; i < saved.maps2_enabled.size(); ++i)
+            current->maps2[i].enabled = saved.maps2_enabled[i];
         current->auto_normal = saved.auto_normal;
     }
     if (saved.mask & GL_LIST_BIT)

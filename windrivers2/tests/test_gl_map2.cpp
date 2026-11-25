@@ -54,8 +54,8 @@ int main() {
  for(unsigned i=0;i<user_clip_planes;++i)enable_lists(GL_CLIP_PLANE0+i);
  const double precise=.100000000000123;double small[]={1,2,3,40,5,6,7,80,9,10,11,120};new_list(81,GL_COMPILE);d(GL_MAP2_VERTEX_3,precise,precise+1,6,2,-4,8,3,2,small);end_list();small[0]=99;
  call_list(81);double dom[5]={};qd(GL_MAP2_VERTEX_3,GL_DOMAIN,dom);check(dom[0]==precise&&dom[1]==precise+1&&dom[2]==-4&&dom[3]==8,"display list replays double domain");double co[13];std::fill_n(co,13,-77);qd(GL_MAP2_VERTEX_3,GL_COEFF,co);check(co[0]==1&&co[3]==40&&co[6]==7&&co[9]==10&&co[12]==-77,"display list owns coefficient snapshot and canonical row stride");
- push_attrib(GL_EVAL_BIT);d(GL_MAP2_VERTEX_3,2,4,3,1,5,8,3,1,small);pop_attrib();qd(GL_MAP2_VERTEX_3,GL_COEFF,co);check(co[0]==1,"EVAL bit restores Map2 state");
- GLfloat queryf[8]={};qf(GL_MAP2_VERTEX_3,GL_ORDER,queryf);check(queryf[0]==2&&queryf[1]==2,"current float map orders");
+ push_attrib(GL_EVAL_BIT);d(GL_MAP2_VERTEX_3,2,4,3,1,5,8,3,1,small);pop_attrib();qd(GL_MAP2_VERTEX_3,GL_COEFF,co);check(co[0]==99,"EVAL bit preserves changed Map2 coefficients");
+ GLfloat queryf[8]={};qf(GL_MAP2_VERTEX_3,GL_ORDER,queryf);check(queryf[0]==1&&queryf[1]==1,"EVAL bit preserves changed Map2 orders");
  GLdouble sentinel[8];std::fill_n(sentinel,8,-77);qd(0xdead,GL_COEFF,sentinel);check(ctx->error==GL_INVALID_ENUM&&sentinel[0]==-77,"invalid target leaves query output");ctx->error=GL_NO_ERROR;
  d(GL_MAP2_VERTEX_3,0,1,3,2,0,1,2,2,small);check(ctx->error==GL_INVALID_VALUE,"short v stride rejected");ctx->error=GL_NO_ERROR;
  d(GL_MAP2_VERTEX_3,0,1,3,2,0,1,3,9,small);check(ctx->error==GL_INVALID_VALUE,"oversize order rejected");ctx->error=GL_NO_ERROR;
