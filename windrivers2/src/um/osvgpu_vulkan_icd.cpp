@@ -35,6 +35,8 @@ struct VkInstance_T {
     VK_LOADER_DATA loader;
     VkAllocationCallbacks allocator;
     bool properties2_enabled;
+    bool device_group_creation_enabled;
+    bool tooling_info_available;
     VkPhysicalDevice_T controlled_physical;
 #ifdef _WIN32
     IDXGIFactory1 *factory;
@@ -474,17 +476,25 @@ static VKAPI_ATTR VkResult VKAPI_CALL enumerate_instance_extensions(
 {
     if (layer)
         return VK_ERROR_LAYER_NOT_PRESENT;
+    constexpr uint32_t extension_count = 2;
     if (!out) {
-        *count = 1;
+        *count = extension_count;
         return VK_SUCCESS;
     }
+    static const char *const names[extension_count] = {
+        VK_KHR_GET_PHYSICAL_DEVICE_PROPERTIES_2_EXTENSION_NAME,
+        VK_KHR_DEVICE_GROUP_CREATION_EXTENSION_NAME};
+    static const uint32_t versions[extension_count] = {
+        VK_KHR_GET_PHYSICAL_DEVICE_PROPERTIES_2_SPEC_VERSION,
+        VK_KHR_DEVICE_GROUP_CREATION_SPEC_VERSION};
     const uint32_t capacity = *count;
-    *count = capacity ? 1 : 0;
-    if (!capacity)
-        return VK_INCOMPLETE;
-    std::strcpy(out[0].extensionName, VK_KHR_GET_PHYSICAL_DEVICE_PROPERTIES_2_EXTENSION_NAME);
-    out[0].specVersion = VK_KHR_GET_PHYSICAL_DEVICE_PROPERTIES_2_SPEC_VERSION;
-    return VK_SUCCESS;
+    const uint32_t written = capacity < extension_count ? capacity : extension_count;
+    for (uint32_t i = 0; i < written; ++i) {
+        std::strcpy(out[i].extensionName, names[i]);
+        out[i].specVersion = versions[i];
+    }
+    *count = written;
+    return written < extension_count ? VK_INCOMPLETE : VK_SUCCESS;
 }
 
 static VKAPI_ATTR VkResult VKAPI_CALL enumerate_instance_layers(
@@ -505,12 +515,17 @@ static VKAPI_ATTR VkResult VKAPI_CALL create_instance(
     if (info->enabledLayerCount)
         return VK_ERROR_LAYER_NOT_PRESENT;
     bool properties2_enabled = false;
+    bool device_group_creation_enabled = false;
     for (uint32_t i = 0; i < info->enabledExtensionCount; ++i) {
-        if (!info->ppEnabledExtensionNames || !info->ppEnabledExtensionNames[i] ||
-            std::strcmp(info->ppEnabledExtensionNames[i],
-                        VK_KHR_GET_PHYSICAL_DEVICE_PROPERTIES_2_EXTENSION_NAME))
+        if (!info->ppEnabledExtensionNames || !info->ppEnabledExtensionNames[i])
             return VK_ERROR_EXTENSION_NOT_PRESENT;
-        properties2_enabled = true;
+        const char *name = info->ppEnabledExtensionNames[i];
+        if (!std::strcmp(name, VK_KHR_GET_PHYSICAL_DEVICE_PROPERTIES_2_EXTENSION_NAME))
+            properties2_enabled = true;
+        else if (!std::strcmp(name, VK_KHR_DEVICE_GROUP_CREATION_EXTENSION_NAME))
+            device_group_creation_enabled = true;
+        else
+            return VK_ERROR_EXTENSION_NOT_PRESENT;
     }
     if (info->flags)
         return VK_ERROR_INITIALIZATION_FAILED;
@@ -527,6 +542,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL create_instance(
     set_loader_magic_value(&instance->controlled_physical);
     instance->controlled_physical.instance = instance;
     instance->properties2_enabled = properties2_enabled;
+    instance->device_group_creation_enabled = device_group_creation_enabled;
     if (allocator)
         instance->allocator = *allocator;
 #ifdef _WIN32
@@ -554,9 +570,65 @@ static VKAPI_ATTR void VKAPI_CALL destroy_instance(VkInstance instance, const Vk
 }
 
 static VKAPI_ATTR VkResult VKAPI_CALL enumerate_physical_devices(
-    VkInstance, uint32_t *count, VkPhysicalDevice *)
+    VkInstance instance, uint32_t *count, VkPhysicalDevice *devices)
 {
+    if (!instance || !count)
+        return VK_ERROR_INITIALIZATION_FAILED;
+#if defined(_WIN32) && defined(OSVGPU_WDDM_FIXTURE)
+    const uint32_t available = instance->tooling_info_available ? 1u : 0u;
+#else
+    const uint32_t available = 0;
+#endif
+    if (!devices) {
+        *count = available;
+        return VK_SUCCESS;
+    }
+    const uint32_t capacity = *count;
+    const uint32_t written = capacity < available ? capacity : available;
+#if defined(_WIN32) && defined(OSVGPU_WDDM_FIXTURE)
+    if (written)
+        devices[0] = &instance->controlled_physical;
+#endif
+    *count = written;
+    return written < available ? VK_INCOMPLETE : VK_SUCCESS;
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL enumerate_physical_device_groups(
+    VkInstance instance, uint32_t *count, VkPhysicalDeviceGroupProperties *groups)
+{
+    if (!instance || !count)
+        return VK_ERROR_INITIALIZATION_FAILED;
+#if defined(_WIN32) && defined(OSVGPU_WDDM_FIXTURE)
+    const uint32_t available = instance->tooling_info_available ? 1u : 0u;
+#else
+    const uint32_t available = 0;
+#endif
+    if (!groups) {
+        *count = available;
+        return VK_SUCCESS;
+    }
+    const uint32_t capacity = *count;
+    const uint32_t written = capacity < available ? capacity : available;
+#if defined(_WIN32) && defined(OSVGPU_WDDM_FIXTURE)
+    if (written) {
+        groups[0].physicalDeviceCount = 1;
+        groups[0].physicalDevices[0] = &instance->controlled_physical;
+        groups[0].subsetAllocation = VK_FALSE;
+    }
+#endif
+    *count = written;
+    return written < available ? VK_INCOMPLETE : VK_SUCCESS;
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL get_tool_properties(
+    VkPhysicalDevice physical, uint32_t *count, VkPhysicalDeviceToolProperties *properties)
+{
+    if (!physical || !physical->instance || !physical->instance->properties2_enabled ||
+        !physical->instance->tooling_info_available || !count)
+        return VK_ERROR_INITIALIZATION_FAILED;
+    // No tools are injected by this ICD. For a valid device the list is empty.
     *count = 0;
+    (void)properties;
     return VK_SUCCESS;
 }
 
@@ -637,22 +709,23 @@ vk_icdEnumerateAdapterPhysicalDevices(VkInstance instance, LUID luid,
                                      uint32_t *count, VkPhysicalDevice *devices)
 {
     if (!instance || !count) return VK_ERROR_INITIALIZATION_FAILED;
+    const uint32_t capacity = *count;
+    *count = 0;
 #ifdef OSVGPU_WDDM_FIXTURE
-    if (!fixture_wddm_candidate(luid)) { *count = 0; return VK_SUCCESS; }
-    // The controlled adapter becomes visible only after the exact transfer
-    // backend has submitted and read back a copy through the KMT queue.
+    if (!fixture_wddm_candidate(luid)) return VK_SUCCESS;
+    // Publish the controlled fixture only after its WDDM copy probe succeeds.
     osvgpu_wddm_probe_state probe{};
-    if (osvgpu_probe_wddm_queue(luid, probe, transfer_calls()) != STATUS_SUCCESS) {
-        *count = 0;
+    if (osvgpu_probe_wddm_queue(luid, probe, transfer_calls()) != STATUS_SUCCESS)
         return VK_SUCCESS;
-    }
     instance->controlled_physical.luid = luid;
+    instance->tooling_info_available = true;
     if (!devices) { *count = 1; return VK_SUCCESS; }
-    if (!*count) return VK_INCOMPLETE;
+    if (!capacity) return VK_INCOMPLETE;
     devices[0] = &instance->controlled_physical;
     *count = 1;
     return VK_SUCCESS;
 #else
+    (void)capacity;
     (void)devices;
     if (auto *candidate = find_wddm_candidate(instance->factory, luid))
         candidate->Release();
@@ -778,7 +851,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL enumerate_device_extensions(
     if (!count) return VK_ERROR_INITIALIZATION_FAILED;
     if (layer) return VK_ERROR_LAYER_NOT_PRESENT;
     if (!physical) return VK_ERROR_INITIALIZATION_FAILED;
-    constexpr uint32_t extension_count = 3;
+    constexpr uint32_t extension_count = 4;
     if (!out) {
         *count = extension_count;
         return VK_SUCCESS;
@@ -786,9 +859,11 @@ static VKAPI_ATTR VkResult VKAPI_CALL enumerate_device_extensions(
     const uint32_t capacity = *count;
     const uint32_t written = capacity < extension_count ? capacity : extension_count;
     const char *names[] = { VK_KHR_MAINTENANCE1_EXTENSION_NAME,
-        VK_KHR_BIND_MEMORY_2_EXTENSION_NAME, VK_KHR_GET_MEMORY_REQUIREMENTS_2_EXTENSION_NAME };
+        VK_KHR_BIND_MEMORY_2_EXTENSION_NAME, VK_KHR_GET_MEMORY_REQUIREMENTS_2_EXTENSION_NAME,
+        VK_EXT_TOOLING_INFO_EXTENSION_NAME };
     const uint32_t versions[] = { VK_KHR_MAINTENANCE1_SPEC_VERSION,
-        VK_KHR_BIND_MEMORY_2_SPEC_VERSION, VK_KHR_GET_MEMORY_REQUIREMENTS_2_SPEC_VERSION };
+        VK_KHR_BIND_MEMORY_2_SPEC_VERSION, VK_KHR_GET_MEMORY_REQUIREMENTS_2_SPEC_VERSION,
+        VK_EXT_TOOLING_INFO_SPEC_VERSION };
     for (uint32_t i = 0; i < written; ++i) {
         out[i] = {};
         std::strcpy(out[i].extensionName, names[i]);
@@ -3206,6 +3281,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL create_device(
     bool maintenance1_enabled = false;
     bool bind_memory2_enabled = false;
     bool memory_requirements2_enabled = false;
+    bool tooling_info_enabled = false;
     for (uint32_t i = 0; i < info->enabledExtensionCount; ++i) {
         const char *extension = info->ppEnabledExtensionNames[i];
         if (!extension) return VK_ERROR_INITIALIZATION_FAILED;
@@ -3216,6 +3292,8 @@ static VKAPI_ATTR VkResult VKAPI_CALL create_device(
             enabled = &bind_memory2_enabled;
         else if (!std::strcmp(extension, VK_KHR_GET_MEMORY_REQUIREMENTS_2_EXTENSION_NAME))
             enabled = &memory_requirements2_enabled;
+        else if (!std::strcmp(extension, VK_EXT_TOOLING_INFO_EXTENSION_NAME))
+            enabled = &tooling_info_enabled;
         else return VK_ERROR_EXTENSION_NOT_PRESENT;
         if (*enabled) return VK_ERROR_INITIALIZATION_FAILED;
         *enabled = true;
@@ -3452,17 +3530,23 @@ static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL get_device_proc_addr(
 extern "C" ICD_EXPORT VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL
 vk_icdGetPhysicalDeviceProcAddr(VkInstance instance, const char *name)
 {
-    if (!instance || !instance->properties2_enabled || !name)
+    if (!instance || !name)
         return nullptr;
 #define PDPROC(vk_name, function) \
     if (std::strcmp(name, #vk_name) == 0) return reinterpret_cast<PFN_vkVoidFunction>(function)
-    PDPROC(vkGetPhysicalDeviceFeatures2KHR, get_features2);
-    PDPROC(vkGetPhysicalDeviceProperties2KHR, get_properties2);
-    PDPROC(vkGetPhysicalDeviceFormatProperties2KHR, get_format_properties2);
-    PDPROC(vkGetPhysicalDeviceImageFormatProperties2KHR, get_image_format_properties2);
-    PDPROC(vkGetPhysicalDeviceQueueFamilyProperties2KHR, get_queue_family_properties2);
-    PDPROC(vkGetPhysicalDeviceMemoryProperties2KHR, get_memory_properties2);
-    PDPROC(vkGetPhysicalDeviceSparseImageFormatProperties2KHR, get_sparse_image_format_properties2);
+    if (instance->properties2_enabled) {
+        PDPROC(vkGetPhysicalDeviceFeatures2KHR, get_features2);
+        PDPROC(vkGetPhysicalDeviceProperties2KHR, get_properties2);
+        PDPROC(vkGetPhysicalDeviceFormatProperties2KHR, get_format_properties2);
+        PDPROC(vkGetPhysicalDeviceImageFormatProperties2KHR, get_image_format_properties2);
+        PDPROC(vkGetPhysicalDeviceQueueFamilyProperties2KHR, get_queue_family_properties2);
+        PDPROC(vkGetPhysicalDeviceMemoryProperties2KHR, get_memory_properties2);
+        PDPROC(vkGetPhysicalDeviceSparseImageFormatProperties2KHR, get_sparse_image_format_properties2);
+    }
+    // VK_EXT_tooling_info is a device extension. Its physical-device command is
+    // eligible only after a device supporting it is enumerated and properties2 is enabled.
+    if (instance->properties2_enabled && instance->tooling_info_available)
+        PDPROC(vkGetPhysicalDeviceToolPropertiesEXT, get_tool_properties);
 #undef PDPROC
     return nullptr;
 }
@@ -3494,6 +3578,8 @@ vk_icdGetInstanceProcAddr(VkInstance instance, const char *name)
     PROC(vkGetInstanceProcAddr, vk_icdGetInstanceProcAddr);
     PROC(vkDestroyInstance, destroy_instance);
     PROC(vkEnumeratePhysicalDevices, enumerate_physical_devices);
+    if (instance->device_group_creation_enabled)
+        PROC(vkEnumeratePhysicalDeviceGroupsKHR, enumerate_physical_device_groups);
     PROC(vkGetPhysicalDeviceFeatures, get_features);
     PROC(vkGetPhysicalDeviceProperties, get_properties);
     PROC(vkGetPhysicalDeviceFormatProperties, get_format_properties);

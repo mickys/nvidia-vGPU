@@ -1938,10 +1938,16 @@ int main()
         reinterpret_cast<void *>(GetProcAddress(module, "vk_icdGetInstanceProcAddr")));
     assert(probe && gipa);
     const auto create = reinterpret_cast<PFN_vkCreateInstance>(gipa(nullptr, "vkCreateInstance"));
+    const char *instance_extensions[] = {
+        VK_KHR_GET_PHYSICAL_DEVICE_PROPERTIES_2_EXTENSION_NAME,
+        VK_KHR_DEVICE_GROUP_CREATION_EXTENSION_NAME};
     VkInstanceCreateInfo create_info{};
     create_info.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
+    create_info.enabledExtensionCount = 2;
+    create_info.ppEnabledExtensionNames = instance_extensions;
     VkInstance instance{};
     assert(create && create(&create_info, nullptr, &instance) == VK_SUCCESS);
+    assert(!gipa(instance, "vkGetPhysicalDeviceToolPropertiesEXT"));
     const auto destroy = reinterpret_cast<PFN_vkDestroyInstance>(gipa(instance, "vkDestroyInstance"));
     assert(destroy);
     const auto adapter_devices = reinterpret_cast<VkResult (VKAPI_PTR *)(
@@ -1953,7 +1959,9 @@ int main()
         gipa(instance, "vkCreateDevice"));
     const auto gdpa = reinterpret_cast<PFN_vkGetDeviceProcAddr>(
         gipa(instance, "vkGetDeviceProcAddr"));
-    assert(adapter_devices && enumerate && create_device_api && gdpa);
+    const auto enumerate_groups = reinterpret_cast<PFN_vkEnumeratePhysicalDeviceGroupsKHR>(
+        gipa(instance, "vkEnumeratePhysicalDeviceGroupsKHR"));
+    assert(adapter_devices && enumerate && create_device_api && gdpa && enumerate_groups);
     uint32_t physical_count = 7;
     assert(enumerate(instance, &physical_count, nullptr) == VK_SUCCESS && !physical_count);
     const LUID wrong_luid{luid.LowPart + 1, luid.HighPart};
@@ -1962,13 +1970,60 @@ int main()
     disable_copy = true;
     assert(adapter_devices(instance, luid, &physical_count, nullptr) == VK_SUCCESS &&
         !physical_count);
+    assert(enumerate(instance, &physical_count, nullptr) == VK_SUCCESS && !physical_count);
+    assert(enumerate_groups(instance, &physical_count, nullptr) == VK_SUCCESS && !physical_count);
+    assert(!gipa(instance, "vkGetPhysicalDeviceToolPropertiesEXT"));
     disable_copy = false;
     assert(adapter_devices(instance, luid, &physical_count, nullptr) == VK_SUCCESS &&
         physical_count == 1);
+    const auto get_tools = reinterpret_cast<PFN_vkGetPhysicalDeviceToolPropertiesEXT>(
+        gipa(instance, "vkGetPhysicalDeviceToolPropertiesEXT"));
+    assert(get_tools); // count-only per-LUID discovery advertises the available device extension command
+    assert(enumerate(instance, &physical_count, nullptr) == VK_SUCCESS && physical_count == 1);
+    physical_count = 0;
+    VkPhysicalDevice adapter_canary = reinterpret_cast<VkPhysicalDevice>(uintptr_t(0x1234));
+    assert(adapter_devices(instance, luid, &physical_count, &adapter_canary) == VK_INCOMPLETE &&
+        physical_count == 0 && adapter_canary == reinterpret_cast<VkPhysicalDevice>(uintptr_t(0x1234)));
+    physical_count = 0;
+    VkPhysicalDevice generic_canary = reinterpret_cast<VkPhysicalDevice>(uintptr_t(0x5678));
+    assert(enumerate(instance, &physical_count, &generic_canary) == VK_INCOMPLETE &&
+        physical_count == 0 && generic_canary == reinterpret_cast<VkPhysicalDevice>(uintptr_t(0x5678)));
+    uint32_t group_count = 5;
+    assert(enumerate_groups(instance, &group_count, nullptr) == VK_SUCCESS && group_count == 1);
+    VkBaseOutStructure group_tail{VK_STRUCTURE_TYPE_APPLICATION_INFO, nullptr};
+    VkPhysicalDeviceGroupProperties group{};
+    group.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_GROUP_PROPERTIES;
+    group.pNext = &group_tail;
+    group.physicalDeviceCount = 77;
+    group_count = 0;
+    assert(enumerate_groups(instance, &group_count, &group) == VK_INCOMPLETE && group_count == 0 &&
+        group.sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_GROUP_PROPERTIES && group.pNext == &group_tail &&
+        group.physicalDeviceCount == 77 && group_tail.sType == VK_STRUCTURE_TYPE_APPLICATION_INFO);
     VkPhysicalDevice physical{};
     physical_count = 1;
     assert(adapter_devices(instance, luid, &physical_count, &physical) == VK_SUCCESS &&
         physical_count == 1 && physical && valid_loader_magic_value(physical));
+    VkPhysicalDevice generic_physical{};
+    physical_count = 1;
+    assert(enumerate(instance, &physical_count, &generic_physical) == VK_SUCCESS &&
+        physical_count == 1 && generic_physical == physical);
+    VkPhysicalDevice physical_again{};
+    physical_count = 1;
+    assert(adapter_devices(instance, luid, &physical_count, &physical_again) == VK_SUCCESS &&
+        physical_count == 1 && physical_again == physical);
+    group_count = 1;
+    assert(enumerate_groups(instance, &group_count, &group) == VK_SUCCESS && group_count == 1 &&
+        group.physicalDeviceCount == 1 && group.physicalDevices[0] == physical &&
+        group.pNext == &group_tail && group_tail.sType == VK_STRUCTURE_TYPE_APPLICATION_INFO);
+    uint32_t tool_count = 9;
+    assert(get_tools(physical, &tool_count, nullptr) == VK_SUCCESS && tool_count == 0);
+    VkPhysicalDeviceToolPropertiesEXT tool{};
+    tool.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TOOL_PROPERTIES_EXT;
+    tool.pNext = &group_tail;
+    tool_count = 1;
+    assert(get_tools(physical, &tool_count, &tool) == VK_SUCCESS && tool_count == 0 &&
+        tool.sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TOOL_PROPERTIES_EXT &&
+        tool.pNext == &group_tail);
     const auto families = reinterpret_cast<PFN_vkGetPhysicalDeviceQueueFamilyProperties>(
         gipa(instance, "vkGetPhysicalDeviceQueueFamilyProperties"));
     VkQueueFamilyProperties family{};
@@ -1986,21 +2041,28 @@ int main()
     assert(enumerate_device_extensions);
     uint32_t extension_count = 0;
     assert(enumerate_device_extensions(physical, nullptr, &extension_count, nullptr) ==
-        VK_SUCCESS && extension_count == 3);
-    VkExtensionProperties extensions[3]{};
-    extension_count = 3;
+        VK_SUCCESS && extension_count == 4);
+    VkExtensionProperties extensions[4]{};
+    extension_count = 1;
     assert(enumerate_device_extensions(physical, nullptr, &extension_count, extensions) ==
-        VK_SUCCESS && extension_count == 3 &&
+        VK_INCOMPLETE && extension_count == 1 &&
+        std::strcmp(extensions[0].extensionName, VK_KHR_MAINTENANCE1_EXTENSION_NAME) == 0);
+    extension_count = 4;
+    assert(enumerate_device_extensions(physical, nullptr, &extension_count, extensions) ==
+        VK_SUCCESS && extension_count == 4 &&
         std::strcmp(extensions[0].extensionName, VK_KHR_MAINTENANCE1_EXTENSION_NAME) == 0 &&
         std::strcmp(extensions[1].extensionName, VK_KHR_BIND_MEMORY_2_EXTENSION_NAME) == 0 &&
-        std::strcmp(extensions[2].extensionName, VK_KHR_GET_MEMORY_REQUIREMENTS_2_EXTENSION_NAME) == 0);
+        std::strcmp(extensions[2].extensionName, VK_KHR_GET_MEMORY_REQUIREMENTS_2_EXTENSION_NAME) == 0 &&
+        std::strcmp(extensions[3].extensionName, VK_EXT_TOOLING_INFO_EXTENSION_NAME) == 0 &&
+        extensions[3].specVersion == VK_EXT_TOOLING_INFO_SPEC_VERSION);
     const char *device_extensions[] = {VK_KHR_MAINTENANCE1_EXTENSION_NAME,
-        VK_KHR_BIND_MEMORY_2_EXTENSION_NAME, VK_KHR_GET_MEMORY_REQUIREMENTS_2_EXTENSION_NAME};
+        VK_KHR_BIND_MEMORY_2_EXTENSION_NAME, VK_KHR_GET_MEMORY_REQUIREMENTS_2_EXTENSION_NAME,
+        VK_EXT_TOOLING_INFO_EXTENSION_NAME};
     VkDeviceCreateInfo device_info{};
     device_info.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
     device_info.queueCreateInfoCount = 1;
     device_info.pQueueCreateInfos = &queue_info;
-    device_info.enabledExtensionCount = 3;
+    device_info.enabledExtensionCount = 4;
     device_info.ppEnabledExtensionNames = device_extensions;
     const char *maintenance_only[] = { VK_KHR_MAINTENANCE1_EXTENSION_NAME };
     VkDeviceCreateInfo gated_info = device_info;

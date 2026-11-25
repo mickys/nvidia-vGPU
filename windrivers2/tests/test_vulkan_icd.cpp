@@ -154,16 +154,23 @@ int main(int argc, char **argv)
                                 "vkEnumerateInstanceLayerProperties");
         CHECK(version && extensions && layers);
         CHECK(version(&value) == VK_SUCCESS && value == VK_API_VERSION_1_0);
-        CHECK(extensions(nullptr, &value, nullptr) == VK_SUCCESS && value == 1);
+        CHECK(extensions(nullptr, &value, nullptr) == VK_SUCCESS && value == 2);
         CHECK(extensions("missing", &value, nullptr) == VK_ERROR_LAYER_NOT_PRESENT);
         VkExtensionProperties extension{};
         value = 0;
         CHECK(extensions(nullptr, &value, &extension) == VK_INCOMPLETE && value == 0);
         value = 1;
-        CHECK(extensions(nullptr, &value, &extension) == VK_SUCCESS && value == 1);
+        CHECK(extensions(nullptr, &value, &extension) == VK_INCOMPLETE && value == 1);
         CHECK(std::strcmp(extension.extensionName,
                           VK_KHR_GET_PHYSICAL_DEVICE_PROPERTIES_2_EXTENSION_NAME) == 0);
-        CHECK(extension.specVersion == VK_KHR_GET_PHYSICAL_DEVICE_PROPERTIES_2_SPEC_VERSION);
+        VkExtensionProperties extension_list[2]{};
+        value = 2;
+        CHECK(extensions(nullptr, &value, extension_list) == VK_SUCCESS && value == 2);
+        CHECK(std::strcmp(extension_list[0].extensionName,
+                          VK_KHR_GET_PHYSICAL_DEVICE_PROPERTIES_2_EXTENSION_NAME) == 0);
+        CHECK(extension_list[0].specVersion == VK_KHR_GET_PHYSICAL_DEVICE_PROPERTIES_2_SPEC_VERSION);
+        CHECK(std::strcmp(extension_list[1].extensionName,
+                          VK_KHR_DEVICE_GROUP_CREATION_EXTENSION_NAME) == 0);
         value = 1;
         CHECK(layers(&value, nullptr) == VK_SUCCESS && value == 0);
         for (uint32_t version_request : {
@@ -177,7 +184,11 @@ int main(int argc, char **argv)
         info.enabledExtensionCount = 1;
         info.ppEnabledExtensionNames = &unsupported;
         CHECK(create(&info, nullptr, &instance) == VK_ERROR_EXTENSION_NOT_PRESENT && !instance);
+        const char *device_extension_as_instance = VK_EXT_TOOLING_INFO_EXTENSION_NAME;
+        info.ppEnabledExtensionNames = &device_extension_as_instance;
+        CHECK(create(&info, nullptr, &instance) == VK_ERROR_EXTENSION_NOT_PRESENT && !instance);
         info.enabledExtensionCount = 0;
+        info.ppEnabledExtensionNames = nullptr;
         const char *unsupported_layer = "VK_LAYER_missing";
         info.enabledLayerCount = 1;
         info.ppEnabledLayerNames = &unsupported_layer;
@@ -199,6 +210,8 @@ int main(int argc, char **argv)
         CHECK(!gipa(instance, "vkCreateWin32SurfaceKHR"));
         CHECK(!gipa(instance, "vkGetPhysicalDeviceProperties2"));
         CHECK(!gipa(instance, "vkGetPhysicalDeviceProperties2KHR"));
+        CHECK(!gipa(instance, "vkEnumeratePhysicalDeviceGroupsKHR"));
+        CHECK(!gipa(instance, "vkGetPhysicalDeviceToolPropertiesEXT"));
         const auto pdpa = GET(vk_icdGetPhysicalDeviceProcAddr, nullptr,
                               "vk_icdGetPhysicalDeviceProcAddr");
         CHECK(pdpa && !pdpa(instance, "vkGetPhysicalDeviceProperties2"));
@@ -252,6 +265,8 @@ int main(int argc, char **argv)
         KHR_GET(vkGetPhysicalDeviceQueueFamilyProperties2KHR);
         KHR_GET(vkGetPhysicalDeviceMemoryProperties2KHR);
         KHR_GET(vkGetPhysicalDeviceSparseImageFormatProperties2KHR);
+        CHECK(!GET(vkGetPhysicalDeviceFeatures2, instance, "vkGetPhysicalDeviceFeatures2"));
+        CHECK(!GET(vkGetPhysicalDeviceProperties2, instance, "vkGetPhysicalDeviceProperties2"));
 #undef KHR_GET
         VkBaseOutStructure tail{VK_STRUCTURE_TYPE_APPLICATION_INFO, nullptr};
         VkPhysicalDeviceFeatures2 features{};
@@ -319,7 +334,32 @@ int main(int argc, char **argv)
             VK_NULL_HANDLE, &sparse_info, &zero, &sparse);
         CHECK(zero == 0 && sparse.pNext == &tail);
         destroy(instance, nullptr);
+        const char *query_extensions[] = {
+            VK_KHR_GET_PHYSICAL_DEVICE_PROPERTIES_2_EXTENSION_NAME,
+            VK_KHR_DEVICE_GROUP_CREATION_EXTENSION_NAME};
+        info.enabledExtensionCount = 2;
+        info.ppEnabledExtensionNames = query_extensions;
+        CHECK(create(&info, nullptr, &instance) == VK_SUCCESS && instance);
+        CHECK(GET(vkEnumeratePhysicalDeviceGroupsKHR, instance,
+                  "vkEnumeratePhysicalDeviceGroupsKHR"));
+        CHECK(!GET(vkEnumeratePhysicalDeviceGroups, instance,
+                   "vkEnumeratePhysicalDeviceGroups"));
+        CHECK(!GET(vkGetPhysicalDeviceToolPropertiesEXT, instance,
+                   "vkGetPhysicalDeviceToolPropertiesEXT"));
+        CHECK(!GET(vkGetPhysicalDeviceToolProperties, instance,
+                   "vkGetPhysicalDeviceToolProperties"));
+        const auto enumerate_groups = GET(vkEnumeratePhysicalDeviceGroupsKHR, instance,
+                                          "vkEnumeratePhysicalDeviceGroupsKHR");
+        uint32_t group_count = 9;
+        CHECK(enumerate_groups(instance, &group_count, nullptr) == VK_SUCCESS && group_count == 0);
+        VkPhysicalDeviceGroupProperties group{};
+        group.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_GROUP_PROPERTIES;
+        group_count = 1;
+        CHECK(enumerate_groups(instance, &group_count, &group) == VK_SUCCESS && group_count == 0);
+        CHECK(group.sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_GROUP_PROPERTIES);
+        destroy(instance, nullptr);
         info.enabledExtensionCount = 0;
+        info.ppEnabledExtensionNames = nullptr;
         info.pApplicationInfo = nullptr;
         CHECK(create(&info, nullptr, &instance) == VK_SUCCESS && instance);
         destroy(instance, nullptr);
