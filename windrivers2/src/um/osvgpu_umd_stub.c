@@ -3989,6 +3989,14 @@ static void APIENTRY osvgpu_resource_unmap(
 #endif
 }
 
+/* Desktop SDK format identities, distinct from resource support. */
+static BOOL osvgpu_known_dxgi_format(DXGI_FORMAT format)
+{
+    const UINT value = (UINT)format;
+    return (value >= 1 && value <= 115) ||
+        (value >= 130 && value <= 132) || (value >= 189 && value <= 191);
+}
+
 static void APIENTRY osvgpu_check_format_support(
     D3D10DDI_HDEVICE device_handle, DXGI_FORMAT format, UINT *support)
 {
@@ -4004,10 +4012,21 @@ static void APIENTRY osvgpu_check_format_support(
         osvgpu_trace_ddi("CheckFormatSupport other format\r\n",
             sizeof("CheckFormatSupport other format\r\n") - 1);
 #endif
-    if (support == NULL)
+    osvgpu_umd_device *device = osvgpu_device_from_handle(device_handle);
+    if (!device) {
+        if (support) *support = 0;
         return;
-    const osvgpu_umd_device *device = osvgpu_device_from_handle(device_handle);
+    }
+    if (!support) {
+        osvgpu_report_query_status(device, E_INVALIDARG);
+        return;
+    }
     *support = 0;
+    if (!osvgpu_known_dxgi_format(format)) {
+        osvgpu_report_query_status(device, E_FAIL);
+        return;
+    }
+    device->last_error = S_OK;
     if (device && osvgpu_color_target_format(format) &&
         (format != DXGI_FORMAT_R32G32_FLOAT || osvgpu_rg32_float_capable(device)))
         *support = D3D10_DDI_FORMAT_SUPPORT_SHADER_SAMPLE |
@@ -4020,14 +4039,6 @@ static void APIENTRY osvgpu_check_format_support(
         (format == DXGI_FORMAT_R8G8B8A8_UNORM ||
          format == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB))
         *support |= D3D10_DDI_FORMAT_SUPPORT_MULTISAMPLE_RENDERTARGET;
-}
-
-/* Desktop SDK format identities, distinct from resource support. */
-static BOOL osvgpu_known_dxgi_format(DXGI_FORMAT format)
-{
-    const UINT value = (UINT)format;
-    return (value >= 1 && value <= 115) ||
-        (value >= 130 && value <= 132) || (value >= 189 && value <= 191);
 }
 
 static void APIENTRY osvgpu_check_multisample(
