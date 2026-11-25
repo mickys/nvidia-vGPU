@@ -1,5 +1,13 @@
 # Changelog
 
+## Vulkan · internal queue/device idle completion profile
+
+Commit timestamp: 2026-11-25T15:13:12+02:00 · 2026-11-25 15:13:12 EET (UTC+02:00) · `13ce29f`
+
+Added queue and device idle completion for the existing synchronous one-queue transfer path. QueueSubmit waits for ordered CPU completion before returning success. Render, signal, or completion-wait failure latches device loss; both idle functions return `VK_ERROR_DEVICE_LOST`, and later valid submissions are rejected without another backend call. Separate device fixtures inject each failure. Current-source production ICD and both Vulkan fixtures built with Werror; controlled KMT callback-byte and production direct DLL-loader Wine replays passed. Independent review passed both negative controls. The public ICD still enumerates zero physical devices, so public Vulkan idle/submit calls remain blocked. This Offline pass applies only to the internal controlled callback profile; generic buffer/memory, semaphore/fence, native application, public ICD, and physical GPU behavior remain open. The idle equivalence relies on synchronous single-queue submission; asynchronous or additional queues require a broader completion implementation.
+
+Exact patch 593fce4218f53651de437dd22dde14a315081147f5950d6bca7ff938a49d9ef8; independent review `plan5-vulkan-idle-review-257`; current-source qualification `plan5-vulkan-idle-merge-260`.
+
 ## OpenGL · partial CopyTexImage1D and CopyTexSubImage1D
 
 Commit timestamp: 2026-11-25T15:00:49+02:00 · 2026-11-25 15:00:49 EET (UTC+02:00) · `531bff0`

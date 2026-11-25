@@ -19,7 +19,7 @@
     {
       "api": "OpenCL",
       "name": "clGetDeviceInfo",
-      "description": "Get Device Info \u00b7 CL_VERSION_1_0 (device, param_name, param_value_size, param_value, param_value_size_ret) Project evidence: Direct ICD fixture exercised invalid device-handle rejection only; valid device behavior remains unassessed."
+      "description": "Get Device Info · CL_VERSION_1_0 (device, param_name, param_value_size, param_value, param_value_size_ret) Project evidence: Direct ICD fixture exercised invalid device-handle rejection only; valid device behavior remains unassessed."
     },
     {
       "api": "OpenCL",
@@ -29,7 +29,7 @@
     {
       "api": "OpenCL",
       "name": "clGetExtensionFunctionAddressForPlatform",
-      "description": "Get Extension Function Address For Platform \u00b7 CL_VERSION_1_2 (platform, func_name) Project evidence: Direct ICD fixture exercised invalid platform, unknown name and known ICD pointer equality; returned pointer was not invoked."
+      "description": "Get Extension Function Address For Platform · CL_VERSION_1_2 (platform, func_name) Project evidence: Direct ICD fixture exercised invalid platform, unknown name and known ICD pointer equality; returned pointer was not invoked."
     },
     {
       "api": "OpenCL",
@@ -54,22 +54,22 @@
     {
       "api": "OpenGL",
       "name": "glIsEnabled",
-      "description": "Is Enabled \u00b7 GL_VERSION_1_0 (cap) Project evidence: Direct ICD fixture checked individual user clip-plane enable state; other capabilities are outside this result."
+      "description": "Is Enabled · GL_VERSION_1_0 (cap) Project evidence: Direct ICD fixture checked individual user clip-plane enable state; other capabilities are outside this result."
     },
     {
       "api": "OpenGL",
       "name": "glClipPlane",
-      "description": "Clip Plane \u00b7 GL_VERSION_1_0 (plane, equation) Project evidence: Direct ICD fixture passed six eye-space equations, matrix transform and display-list input copy; guest raster pixels unverified."
+      "description": "Clip Plane · GL_VERSION_1_0 (plane, equation) Project evidence: Direct ICD fixture passed six eye-space equations, matrix transform and display-list input copy; guest raster pixels unverified."
     },
     {
       "api": "OpenGL",
       "name": "glMaterialfv",
-      "description": "Materialfv \u00b7 GL_VERSION_1_0 (face, pname, params) Project evidence: Direct ICD fixture set material values consumed by float and integer getters; guest pixels unverified."
+      "description": "Materialfv · GL_VERSION_1_0 (face, pname, params) Project evidence: Direct ICD fixture set material values consumed by float and integer getters; guest pixels unverified."
     },
     {
       "api": "OpenGL",
       "name": "glGetClipPlane",
-      "description": "Get Clip Plane \u00b7 GL_VERSION_1_0 (plane, equation) Project evidence: Direct ICD fixture read back six plane equations and preserved valid state after invalid seventh plane; guest raster pixels unverified."
+      "description": "Get Clip Plane · GL_VERSION_1_0 (plane, equation) Project evidence: Direct ICD fixture read back six plane equations and preserved valid state after invalid seventh plane; guest raster pixels unverified."
     },
     {
       "api": "OpenGL",
@@ -84,7 +84,7 @@
     {
       "api": "OpenGL",
       "name": "GL_MAX_CLIP_PLANES",
-      "description": "max clip planes \u00b7 GL_VERSION_1_0 Project evidence: Direct ICD fixture checked six user clip planes and rejection of plane index six; guest raster pixels unverified."
+      "description": "max clip planes · GL_VERSION_1_0 Project evidence: Direct ICD fixture checked six user clip planes and rejection of plane index six; guest raster pixels unverified."
     },
     {
       "api": "Vulkan",
@@ -104,32 +104,32 @@
     {
       "api": "Vulkan",
       "name": "vkDestroyDevice",
-      "description": "Destroy Device \u00b7 VK_BASE_VERSION_1_0 (device, pAllocator) Project evidence: Controlled typed Windows fixture freed each caller device allocation once and retried pending backend cleanup on a later valid create; module-pin failure untested."
+      "description": "Destroy Device · VK_BASE_VERSION_1_0 (device, pAllocator) Project evidence: Controlled typed Windows fixture freed each caller device allocation once and retried pending backend cleanup on a later valid create; module-pin failure untested."
     },
     {
       "api": "Vulkan",
       "name": "vkGetDeviceQueue",
-      "description": "Get Device Queue \u00b7 VK_BASE_VERSION_1_0 (device, queueFamilyIndex, queueIndex, pQueue) Project evidence: Controlled typed Windows fixture returned the stable single queue for family/index zero and rejected invalid family/index; no public enumerated device."
+      "description": "Get Device Queue · VK_BASE_VERSION_1_0 (device, queueFamilyIndex, queueIndex, pQueue) Project evidence: Controlled typed Windows fixture returned the stable single queue for family/index zero and rejected invalid family/index; no public enumerated device."
     },
     {
       "api": "Vulkan",
       "name": "vkGetDeviceQueue2",
-      "description": "Get Device Queue2 \u00b7 VK_BASE_VERSION_1_1 (device, pQueueInfo, pQueue) Project evidence: Controlled typed Windows fixture returned the stable single queue for valid VkDeviceQueueInfo2 and rejected invalid family/index/count; no public enumerated device."
+      "description": "Get Device Queue2 · VK_BASE_VERSION_1_1 (device, pQueueInfo, pQueue) Project evidence: Controlled typed Windows fixture returned the stable single queue for valid VkDeviceQueueInfo2 and rejected invalid family/index/count; no public enumerated device."
     },
     {
       "api": "Vulkan",
       "name": "vkGetDeviceProcAddr",
-      "description": "Get Device Proc Addr \u00b7 VK_BASE_VERSION_1_0 (device, pName) Project evidence: Controlled typed Windows fixture exposed destroy and queue getter addresses but not vkQueueSubmit; public device execution remains unqualified."
+      "description": "Get Device Proc Addr · VK_BASE_VERSION_1_0 (device, pName) Project evidence: Controlled typed Windows fixture exposed destroy and queue getter addresses but not vkQueueSubmit; public device execution remains unqualified."
     },
     {
       "api": "Vulkan",
       "name": "vkQueueSubmit",
-      "description": "Queue Submit \u00b7 VK_BASE_VERSION_1_0 (queue, submitCount, pSubmits, fence) The ICD exposes zero physical devices. Project evidence: Controlled typed queue has no vkQueueSubmit dispatch; native GPU execution remains unqualified."
+      "description": "Queue Submit · VK_BASE_VERSION_1_0 (queue, submitCount, pSubmits, fence) The ICD exposes zero physical devices. Project evidence: Controlled typed queue has no vkQueueSubmit dispatch; native GPU execution remains unqualified."
     },
     {
       "api": "OpenCL",
       "name": "clCreateContextFromType",
-      "description": "Create Context From Type \u00b7 CL_VERSION_1_0 (properties, device_type, pfn_notify, user_data, errcode_ret) Project evidence: Direct Linux vendor, pinned public loader, and direct Windows vendor fixtures passed property ordering, duplicate sync/platform rejection, invalid type, callback data, invalid platform and no-device results. No context or compute device was created."
+      "description": "Create Context From Type · CL_VERSION_1_0 (properties, device_type, pfn_notify, user_data, errcode_ret) Project evidence: Direct Linux vendor, pinned public loader, and direct Windows vendor fixtures passed property ordering, duplicate sync/platform rejection, invalid type, callback data, invalid platform and no-device results. No context or compute device was created."
     },
     {
       "api": "Direct3D 11",
@@ -169,12 +169,12 @@
     {
       "api": "OpenGL",
       "name": "glLightf",
-      "description": "Lightf \u00b7 GL_VERSION_1_0 (light, pname, param) Project evidence: Private Wine replay passed directional and positional spotlight cutoff/exponent controls, transformed direction and rendered RGB checks; public native pixels remain unqualified."
+      "description": "Lightf · GL_VERSION_1_0 (light, pname, param) Project evidence: Private Wine replay passed directional and positional spotlight cutoff/exponent controls, transformed direction and rendered RGB checks; public native pixels remain unqualified."
     },
     {
       "api": "OpenGL",
       "name": "glLightfv",
-      "description": "Lightfv \u00b7 GL_VERSION_1_0 (light, pname, params) Project evidence: Private Wine replay passed directional and positional spotlight cutoff/exponent controls, transformed direction and rendered RGB checks; public native pixels remain unqualified."
+      "description": "Lightfv · GL_VERSION_1_0 (light, pname, params) Project evidence: Private Wine replay passed directional and positional spotlight cutoff/exponent controls, transformed direction and rendered RGB checks; public native pixels remain unqualified."
     },
     {
       "api": "OpenGL",
@@ -189,12 +189,12 @@
     {
       "api": "OpenGL",
       "name": "glGetLightfv",
-      "description": "Get Lightfv \u00b7 GL_VERSION_1_0 (light, pname, params) Project evidence: Private Wine replay passed transformed spotlight direction and signed getter controls; public native pixels remain unqualified."
+      "description": "Get Lightfv · GL_VERSION_1_0 (light, pname, params) Project evidence: Private Wine replay passed transformed spotlight direction and signed getter controls; public native pixels remain unqualified."
     },
     {
       "api": "OpenGL",
       "name": "glGetLightiv",
-      "description": "Get Lightiv \u00b7 GL_VERSION_1_0 (light, pname, params) Project evidence: Private Wine replay passed transformed spotlight direction and signed getter controls; public native pixels remain unqualified."
+      "description": "Get Lightiv · GL_VERSION_1_0 (light, pname, params) Project evidence: Private Wine replay passed transformed spotlight direction and signed getter controls; public native pixels remain unqualified."
     },
     {
       "api": "OpenCL",
@@ -294,12 +294,12 @@
     {
       "api": "OpenGL",
       "name": "glTexParameterf",
-      "description": "Tex Parameterf \u00b7 GL_VERSION_1_0 (target, pname, param) Project evidence: Direct ICD Wine replay passed bounded GL_TEXTURE_2D GL_TEXTURE_PRIORITY scalar updates, clamping and default-texture readback. Full parameter/target coverage and native pixels remain unqualified. Project evidence: Current-source Werror production and fixture builds and independent private Wine replay passed deferred scalar texture parameter commands, compile-and-execute, copied priority precision and invalid controls. Reviewer replay confirmed execution changes the texture bound at call time, preserving the compile-time texture. MapGrid, evaluator, integer texture query, list and residency regressions passed. Vector setters, border color, legal 1D targets and native pixels remain open."
+      "description": "Tex Parameterf · GL_VERSION_1_0 (target, pname, param) Project evidence: Direct ICD Wine replay passed bounded GL_TEXTURE_2D GL_TEXTURE_PRIORITY scalar updates, clamping and default-texture readback. Full parameter/target coverage and native pixels remain unqualified. Project evidence: Current-source Werror production and fixture builds and independent private Wine replay passed deferred scalar texture parameter commands, compile-and-execute, copied priority precision and invalid controls. Reviewer replay confirmed execution changes the texture bound at call time, preserving the compile-time texture. MapGrid, evaluator, integer texture query, list and residency regressions passed. Vector setters, border color, legal 1D targets and native pixels remain open."
     },
     {
       "api": "OpenGL",
       "name": "glTexParameteri",
-      "description": "Tex Parameteri \u00b7 GL_VERSION_1_0 (target, pname, param) Project evidence: Direct ICD Wine replay passed bounded GL_TEXTURE_2D GL_TEXTURE_PRIORITY scalar updates, clamping and default-texture readback. Full parameter/target coverage and native pixels remain unqualified. Project evidence: Current-source Werror production and fixture builds and independent private Wine replay passed deferred scalar texture parameter commands, compile-and-execute, copied priority precision and invalid controls. Reviewer replay confirmed execution changes the texture bound at call time, preserving the compile-time texture. MapGrid, evaluator, integer texture query, list and residency regressions passed. Vector setters, border color, legal 1D targets and native pixels remain open."
+      "description": "Tex Parameteri · GL_VERSION_1_0 (target, pname, param) Project evidence: Direct ICD Wine replay passed bounded GL_TEXTURE_2D GL_TEXTURE_PRIORITY scalar updates, clamping and default-texture readback. Full parameter/target coverage and native pixels remain unqualified. Project evidence: Current-source Werror production and fixture builds and independent private Wine replay passed deferred scalar texture parameter commands, compile-and-execute, copied priority precision and invalid controls. Reviewer replay confirmed execution changes the texture bound at call time, preserving the compile-time texture. MapGrid, evaluator, integer texture query, list and residency regressions passed. Vector setters, border color, legal 1D targets and native pixels remain open."
     },
     {
       "api": "OpenGL",
@@ -319,52 +319,52 @@
     {
       "api": "OpenGL",
       "name": "glMapGrid1d",
-      "description": "Map Grid1d \u00b7 GL_VERSION_1_0 (un, u1, u2) Project evidence: Current-source Werror production and fixture builds and independent private Wine replay passed all four MapGrid ordinals, typed queries, positive-count validation, reversed and equal domains, copied display-list commands and evaluator attribute state. Native Windows routing and raster output remain unqualified."
+      "description": "Map Grid1d · GL_VERSION_1_0 (un, u1, u2) Project evidence: Current-source Werror production and fixture builds and independent private Wine replay passed all four MapGrid ordinals, typed queries, positive-count validation, reversed and equal domains, copied display-list commands and evaluator attribute state. Native Windows routing and raster output remain unqualified."
     },
     {
       "api": "OpenGL",
       "name": "glMapGrid1f",
-      "description": "Map Grid1f \u00b7 GL_VERSION_1_0 (un, u1, u2) Project evidence: Current-source Werror production and fixture builds and independent private Wine replay passed all four MapGrid ordinals, typed queries, positive-count validation, reversed and equal domains, copied display-list commands and evaluator attribute state. Native Windows routing and raster output remain unqualified."
+      "description": "Map Grid1f · GL_VERSION_1_0 (un, u1, u2) Project evidence: Current-source Werror production and fixture builds and independent private Wine replay passed all four MapGrid ordinals, typed queries, positive-count validation, reversed and equal domains, copied display-list commands and evaluator attribute state. Native Windows routing and raster output remain unqualified."
     },
     {
       "api": "OpenGL",
       "name": "glMapGrid2d",
-      "description": "Map Grid2d \u00b7 GL_VERSION_1_0 (un, u1, u2, vn, v1, v2) Project evidence: Current-source Werror production and fixture builds and independent private Wine replay passed all four MapGrid ordinals, typed queries, positive-count validation, reversed and equal domains, copied display-list commands and evaluator attribute state. Native Windows routing and raster output remain unqualified."
+      "description": "Map Grid2d · GL_VERSION_1_0 (un, u1, u2, vn, v1, v2) Project evidence: Current-source Werror production and fixture builds and independent private Wine replay passed all four MapGrid ordinals, typed queries, positive-count validation, reversed and equal domains, copied display-list commands and evaluator attribute state. Native Windows routing and raster output remain unqualified."
     },
     {
       "api": "OpenGL",
       "name": "glMapGrid2f",
-      "description": "Map Grid2f \u00b7 GL_VERSION_1_0 (un, u1, u2, vn, v1, v2) Project evidence: Current-source Werror production and fixture builds and independent private Wine replay passed all four MapGrid ordinals, typed queries, positive-count validation, reversed and equal domains, copied display-list commands and evaluator attribute state. Native Windows routing and raster output remain unqualified."
+      "description": "Map Grid2f · GL_VERSION_1_0 (un, u1, u2, vn, v1, v2) Project evidence: Current-source Werror production and fixture builds and independent private Wine replay passed all four MapGrid ordinals, typed queries, positive-count validation, reversed and equal domains, copied display-list commands and evaluator attribute state. Native Windows routing and raster output remain unqualified."
     },
     {
       "api": "OpenGL",
       "name": "glMap1d",
-      "description": "Map1d \u00b7 GL_VERSION_1_0 (target, u1, u2, stride, order, points) Project evidence: Current-source Werror production and five fixture builds and private Wine replays passed nine 1D map targets, float/double definitions, orders 1\u20138, independent Bernstein vertex and attribute checks, typed queries, copied display-list definitions, replay-time lookup and context state. Independent combined-grid replay passed EVAL restore and preserved map evaluation. Map2, remaining evaluator commands and native Windows pixels remain unqualified."
+      "description": "Map1d · GL_VERSION_1_0 (target, u1, u2, stride, order, points) Project evidence: Current-source Werror production and five fixture builds and private Wine replays passed nine 1D map targets, float/double definitions, orders 1–8, independent Bernstein vertex and attribute checks, typed queries, copied display-list definitions, replay-time lookup and context state. Independent combined-grid replay passed EVAL restore and preserved map evaluation. Map2, remaining evaluator commands and native Windows pixels remain unqualified."
     },
     {
       "api": "OpenGL",
       "name": "glMap1f",
-      "description": "Map1f \u00b7 GL_VERSION_1_0 (target, u1, u2, stride, order, points) Project evidence: Current-source Werror production and five fixture builds and private Wine replays passed nine 1D map targets, float/double definitions, orders 1\u20138, independent Bernstein vertex and attribute checks, typed queries, copied display-list definitions, replay-time lookup and context state. Independent combined-grid replay passed EVAL restore and preserved map evaluation. Map2, remaining evaluator commands and native Windows pixels remain unqualified."
+      "description": "Map1f · GL_VERSION_1_0 (target, u1, u2, stride, order, points) Project evidence: Current-source Werror production and five fixture builds and private Wine replays passed nine 1D map targets, float/double definitions, orders 1–8, independent Bernstein vertex and attribute checks, typed queries, copied display-list definitions, replay-time lookup and context state. Independent combined-grid replay passed EVAL restore and preserved map evaluation. Map2, remaining evaluator commands and native Windows pixels remain unqualified."
     },
     {
       "api": "OpenGL",
       "name": "glEvalCoord1d",
-      "description": "Eval Coord1d \u00b7 GL_VERSION_1_0 (u) Project evidence: Current-source Werror production and five fixture builds and private Wine replays passed nine 1D map targets, float/double definitions, orders 1\u20138, independent Bernstein vertex and attribute checks, typed queries, copied display-list definitions, replay-time lookup and context state. Independent combined-grid replay passed EVAL restore and preserved map evaluation. Map2, remaining evaluator commands and native Windows pixels remain unqualified."
+      "description": "Eval Coord1d · GL_VERSION_1_0 (u) Project evidence: Current-source Werror production and five fixture builds and private Wine replays passed nine 1D map targets, float/double definitions, orders 1–8, independent Bernstein vertex and attribute checks, typed queries, copied display-list definitions, replay-time lookup and context state. Independent combined-grid replay passed EVAL restore and preserved map evaluation. Map2, remaining evaluator commands and native Windows pixels remain unqualified."
     },
     {
       "api": "OpenGL",
       "name": "glEvalCoord1dv",
-      "description": "Eval Coord1dv \u00b7 GL_VERSION_1_0 (u) Project evidence: Current-source Werror production and five fixture builds and private Wine replays passed nine 1D map targets, float/double definitions, orders 1\u20138, independent Bernstein vertex and attribute checks, typed queries, copied display-list definitions, replay-time lookup and context state. Independent combined-grid replay passed EVAL restore and preserved map evaluation. Map2, remaining evaluator commands and native Windows pixels remain unqualified."
+      "description": "Eval Coord1dv · GL_VERSION_1_0 (u) Project evidence: Current-source Werror production and five fixture builds and private Wine replays passed nine 1D map targets, float/double definitions, orders 1–8, independent Bernstein vertex and attribute checks, typed queries, copied display-list definitions, replay-time lookup and context state. Independent combined-grid replay passed EVAL restore and preserved map evaluation. Map2, remaining evaluator commands and native Windows pixels remain unqualified."
     },
     {
       "api": "OpenGL",
       "name": "glEvalCoord1f",
-      "description": "Eval Coord1f \u00b7 GL_VERSION_1_0 (u) Project evidence: Current-source Werror production and five fixture builds and private Wine replays passed nine 1D map targets, float/double definitions, orders 1\u20138, independent Bernstein vertex and attribute checks, typed queries, copied display-list definitions, replay-time lookup and context state. Independent combined-grid replay passed EVAL restore and preserved map evaluation. Map2, remaining evaluator commands and native Windows pixels remain unqualified."
+      "description": "Eval Coord1f · GL_VERSION_1_0 (u) Project evidence: Current-source Werror production and five fixture builds and private Wine replays passed nine 1D map targets, float/double definitions, orders 1–8, independent Bernstein vertex and attribute checks, typed queries, copied display-list definitions, replay-time lookup and context state. Independent combined-grid replay passed EVAL restore and preserved map evaluation. Map2, remaining evaluator commands and native Windows pixels remain unqualified."
     },
     {
       "api": "OpenGL",
       "name": "glEvalCoord1fv",
-      "description": "Eval Coord1fv \u00b7 GL_VERSION_1_0 (u) Project evidence: Current-source Werror production and five fixture builds and private Wine replays passed nine 1D map targets, float/double definitions, orders 1\u20138, independent Bernstein vertex and attribute checks, typed queries, copied display-list definitions, replay-time lookup and context state. Independent combined-grid replay passed EVAL restore and preserved map evaluation. Map2, remaining evaluator commands and native Windows pixels remain unqualified."
+      "description": "Eval Coord1fv · GL_VERSION_1_0 (u) Project evidence: Current-source Werror production and five fixture builds and private Wine replays passed nine 1D map targets, float/double definitions, orders 1–8, independent Bernstein vertex and attribute checks, typed queries, copied display-list definitions, replay-time lookup and context state. Independent combined-grid replay passed EVAL restore and preserved map evaluation. Map2, remaining evaluator commands and native Windows pixels remain unqualified."
     },
     {
       "api": "OpenGL",
@@ -384,62 +384,62 @@
     {
       "api": "OpenGL",
       "name": "glIndexd",
-      "description": "Indexd \u00b7 GL_VERSION_1_0 (c) Project evidence: Current-source Werror production and fixture builds and independent private Wine replay passed all ten scalar/vector index ordinals, direct numeric conversion, typed queries, legal Begin/End updates, copied list inputs, attribute restore and context isolation. Reviewer rounding, boolean, nested state and invalid-list controls and evaluator/grid/texture/list regressions passed. Exposed pixel formats remain RGBA; color-index framebuffer rendering, IndexPointer and native qualification remain open."
+      "description": "Indexd · GL_VERSION_1_0 (c) Project evidence: Current-source Werror production and fixture builds and independent private Wine replay passed all ten scalar/vector index ordinals, direct numeric conversion, typed queries, legal Begin/End updates, copied list inputs, attribute restore and context isolation. Reviewer rounding, boolean, nested state and invalid-list controls and evaluator/grid/texture/list regressions passed. Exposed pixel formats remain RGBA; color-index framebuffer rendering, IndexPointer and native qualification remain open."
     },
     {
       "api": "OpenGL",
       "name": "glIndexdv",
-      "description": "Indexdv \u00b7 GL_VERSION_1_0 (c) Project evidence: Current-source Werror production and fixture builds and independent private Wine replay passed all ten scalar/vector index ordinals, direct numeric conversion, typed queries, legal Begin/End updates, copied list inputs, attribute restore and context isolation. Reviewer rounding, boolean, nested state and invalid-list controls and evaluator/grid/texture/list regressions passed. Exposed pixel formats remain RGBA; color-index framebuffer rendering, IndexPointer and native qualification remain open."
+      "description": "Indexdv · GL_VERSION_1_0 (c) Project evidence: Current-source Werror production and fixture builds and independent private Wine replay passed all ten scalar/vector index ordinals, direct numeric conversion, typed queries, legal Begin/End updates, copied list inputs, attribute restore and context isolation. Reviewer rounding, boolean, nested state and invalid-list controls and evaluator/grid/texture/list regressions passed. Exposed pixel formats remain RGBA; color-index framebuffer rendering, IndexPointer and native qualification remain open."
     },
     {
       "api": "OpenGL",
       "name": "glIndexf",
-      "description": "Indexf \u00b7 GL_VERSION_1_0 (c) Project evidence: Current-source Werror production and fixture builds and independent private Wine replay passed all ten scalar/vector index ordinals, direct numeric conversion, typed queries, legal Begin/End updates, copied list inputs, attribute restore and context isolation. Reviewer rounding, boolean, nested state and invalid-list controls and evaluator/grid/texture/list regressions passed. Exposed pixel formats remain RGBA; color-index framebuffer rendering, IndexPointer and native qualification remain open."
+      "description": "Indexf · GL_VERSION_1_0 (c) Project evidence: Current-source Werror production and fixture builds and independent private Wine replay passed all ten scalar/vector index ordinals, direct numeric conversion, typed queries, legal Begin/End updates, copied list inputs, attribute restore and context isolation. Reviewer rounding, boolean, nested state and invalid-list controls and evaluator/grid/texture/list regressions passed. Exposed pixel formats remain RGBA; color-index framebuffer rendering, IndexPointer and native qualification remain open."
     },
     {
       "api": "OpenGL",
       "name": "glIndexfv",
-      "description": "Indexfv \u00b7 GL_VERSION_1_0 (c) Project evidence: Current-source Werror production and fixture builds and independent private Wine replay passed all ten scalar/vector index ordinals, direct numeric conversion, typed queries, legal Begin/End updates, copied list inputs, attribute restore and context isolation. Reviewer rounding, boolean, nested state and invalid-list controls and evaluator/grid/texture/list regressions passed. Exposed pixel formats remain RGBA; color-index framebuffer rendering, IndexPointer and native qualification remain open."
+      "description": "Indexfv · GL_VERSION_1_0 (c) Project evidence: Current-source Werror production and fixture builds and independent private Wine replay passed all ten scalar/vector index ordinals, direct numeric conversion, typed queries, legal Begin/End updates, copied list inputs, attribute restore and context isolation. Reviewer rounding, boolean, nested state and invalid-list controls and evaluator/grid/texture/list regressions passed. Exposed pixel formats remain RGBA; color-index framebuffer rendering, IndexPointer and native qualification remain open."
     },
     {
       "api": "OpenGL",
       "name": "glIndexi",
-      "description": "Indexi \u00b7 GL_VERSION_1_0 (c) Project evidence: Current-source Werror production and fixture builds and independent private Wine replay passed all ten scalar/vector index ordinals, direct numeric conversion, typed queries, legal Begin/End updates, copied list inputs, attribute restore and context isolation. Reviewer rounding, boolean, nested state and invalid-list controls and evaluator/grid/texture/list regressions passed. Exposed pixel formats remain RGBA; color-index framebuffer rendering, IndexPointer and native qualification remain open."
+      "description": "Indexi · GL_VERSION_1_0 (c) Project evidence: Current-source Werror production and fixture builds and independent private Wine replay passed all ten scalar/vector index ordinals, direct numeric conversion, typed queries, legal Begin/End updates, copied list inputs, attribute restore and context isolation. Reviewer rounding, boolean, nested state and invalid-list controls and evaluator/grid/texture/list regressions passed. Exposed pixel formats remain RGBA; color-index framebuffer rendering, IndexPointer and native qualification remain open."
     },
     {
       "api": "OpenGL",
       "name": "glIndexiv",
-      "description": "Indexiv \u00b7 GL_VERSION_1_0 (c) Project evidence: Current-source Werror production and fixture builds and independent private Wine replay passed all ten scalar/vector index ordinals, direct numeric conversion, typed queries, legal Begin/End updates, copied list inputs, attribute restore and context isolation. Reviewer rounding, boolean, nested state and invalid-list controls and evaluator/grid/texture/list regressions passed. Exposed pixel formats remain RGBA; color-index framebuffer rendering, IndexPointer and native qualification remain open."
+      "description": "Indexiv · GL_VERSION_1_0 (c) Project evidence: Current-source Werror production and fixture builds and independent private Wine replay passed all ten scalar/vector index ordinals, direct numeric conversion, typed queries, legal Begin/End updates, copied list inputs, attribute restore and context isolation. Reviewer rounding, boolean, nested state and invalid-list controls and evaluator/grid/texture/list regressions passed. Exposed pixel formats remain RGBA; color-index framebuffer rendering, IndexPointer and native qualification remain open."
     },
     {
       "api": "OpenGL",
       "name": "glIndexs",
-      "description": "Indexs \u00b7 GL_VERSION_1_0 (c) Project evidence: Current-source Werror production and fixture builds and independent private Wine replay passed all ten scalar/vector index ordinals, direct numeric conversion, typed queries, legal Begin/End updates, copied list inputs, attribute restore and context isolation. Reviewer rounding, boolean, nested state and invalid-list controls and evaluator/grid/texture/list regressions passed. Exposed pixel formats remain RGBA; color-index framebuffer rendering, IndexPointer and native qualification remain open."
+      "description": "Indexs · GL_VERSION_1_0 (c) Project evidence: Current-source Werror production and fixture builds and independent private Wine replay passed all ten scalar/vector index ordinals, direct numeric conversion, typed queries, legal Begin/End updates, copied list inputs, attribute restore and context isolation. Reviewer rounding, boolean, nested state and invalid-list controls and evaluator/grid/texture/list regressions passed. Exposed pixel formats remain RGBA; color-index framebuffer rendering, IndexPointer and native qualification remain open."
     },
     {
       "api": "OpenGL",
       "name": "glIndexsv",
-      "description": "Indexsv \u00b7 GL_VERSION_1_0 (c) Project evidence: Current-source Werror production and fixture builds and independent private Wine replay passed all ten scalar/vector index ordinals, direct numeric conversion, typed queries, legal Begin/End updates, copied list inputs, attribute restore and context isolation. Reviewer rounding, boolean, nested state and invalid-list controls and evaluator/grid/texture/list regressions passed. Exposed pixel formats remain RGBA; color-index framebuffer rendering, IndexPointer and native qualification remain open."
+      "description": "Indexsv · GL_VERSION_1_0 (c) Project evidence: Current-source Werror production and fixture builds and independent private Wine replay passed all ten scalar/vector index ordinals, direct numeric conversion, typed queries, legal Begin/End updates, copied list inputs, attribute restore and context isolation. Reviewer rounding, boolean, nested state and invalid-list controls and evaluator/grid/texture/list regressions passed. Exposed pixel formats remain RGBA; color-index framebuffer rendering, IndexPointer and native qualification remain open."
     },
     {
       "api": "OpenGL",
       "name": "glIndexub",
-      "description": "Indexub \u00b7 GL_VERSION_1_1 (c) Project evidence: Current-source Werror production and fixture builds and independent private Wine replay passed all ten scalar/vector index ordinals, direct numeric conversion, typed queries, legal Begin/End updates, copied list inputs, attribute restore and context isolation. Reviewer rounding, boolean, nested state and invalid-list controls and evaluator/grid/texture/list regressions passed. Exposed pixel formats remain RGBA; color-index framebuffer rendering, IndexPointer and native qualification remain open."
+      "description": "Indexub · GL_VERSION_1_1 (c) Project evidence: Current-source Werror production and fixture builds and independent private Wine replay passed all ten scalar/vector index ordinals, direct numeric conversion, typed queries, legal Begin/End updates, copied list inputs, attribute restore and context isolation. Reviewer rounding, boolean, nested state and invalid-list controls and evaluator/grid/texture/list regressions passed. Exposed pixel formats remain RGBA; color-index framebuffer rendering, IndexPointer and native qualification remain open."
     },
     {
       "api": "OpenGL",
       "name": "glIndexubv",
-      "description": "Indexubv \u00b7 GL_VERSION_1_1 (c) Project evidence: Current-source Werror production and fixture builds and independent private Wine replay passed all ten scalar/vector index ordinals, direct numeric conversion, typed queries, legal Begin/End updates, copied list inputs, attribute restore and context isolation. Reviewer rounding, boolean, nested state and invalid-list controls and evaluator/grid/texture/list regressions passed. Exposed pixel formats remain RGBA; color-index framebuffer rendering, IndexPointer and native qualification remain open."
+      "description": "Indexubv · GL_VERSION_1_1 (c) Project evidence: Current-source Werror production and fixture builds and independent private Wine replay passed all ten scalar/vector index ordinals, direct numeric conversion, typed queries, legal Begin/End updates, copied list inputs, attribute restore and context isolation. Reviewer rounding, boolean, nested state and invalid-list controls and evaluator/grid/texture/list regressions passed. Exposed pixel formats remain RGBA; color-index framebuffer rendering, IndexPointer and native qualification remain open."
     },
     {
       "api": "OpenGL",
       "name": "glIndexMask",
-      "description": "Index Mask \u00b7 GL_VERSION_1_0 (mask) Project evidence: Current-source Werror production and six fixture builds and private Wine replays passed IndexMask ordinal 212, full 32-bit state, typed queries, copied display lists, color-buffer attribute restore, context isolation and Begin/End rejection. Independent high-bit integer, float, double and boolean query controls passed. Index setters, texture lists, evaluator, grid and call-list regressions passed. Exposed formats remain RGBA, so no actual color-index buffer writes or native rendering are claimed."
+      "description": "Index Mask · GL_VERSION_1_0 (mask) Project evidence: Current-source Werror production and six fixture builds and private Wine replays passed IndexMask ordinal 212, full 32-bit state, typed queries, copied display lists, color-buffer attribute restore, context isolation and Begin/End rejection. Independent high-bit integer, float, double and boolean query controls passed. Index setters, texture lists, evaluator, grid and call-list regressions passed. Exposed formats remain RGBA, so no actual color-index buffer writes or native rendering are claimed."
     },
     {
       "api": "OpenCL",
       "name": "clUnloadCompiler",
-      "description": "Unload Compiler \u00b7 CL_VERSION_1_0 Project evidence: Current-source Linux and Windows Werror builds passed. Direct Linux export and ICD-dispatch calls and Windows direct DLL Wine replay passed repeated clUnloadCompiler success, preserving platform compiler hints and no-device context behavior. Linux public-loader and empty/vendor discovery controls passed; the loader-owned legacy result is not attributed to the vendor. The unchanged vendor failed the missing-export control. No compute device, native Windows registration or GPU qualification is claimed."
+      "description": "Unload Compiler · CL_VERSION_1_0 Project evidence: Current-source Linux and Windows Werror builds passed. Direct Linux export and ICD-dispatch calls and Windows direct DLL Wine replay passed repeated clUnloadCompiler success, preserving platform compiler hints and no-device context behavior. Linux public-loader and empty/vendor discovery controls passed; the loader-owned legacy result is not attributed to the vendor. The unchanged vendor failed the missing-export control. No compute device, native Windows registration or GPU qualification is claimed."
     },
     {
       "api": "OpenGL",
@@ -474,12 +474,12 @@
     {
       "api": "OpenGL",
       "name": "glMap2d",
-      "description": "Private ICD CPU fixture passed all nine Map2 targets, orders 1\u20138, strided copied coefficients, validation, copied display lists and GL_EVAL_BIT state. Current-source Werror and independent Wine replays passed; EvalCoord2 execution and native Windows rendering remain unqualified."
+      "description": "Private ICD CPU fixture passed all nine Map2 targets, orders 1–8, strided copied coefficients, validation, copied display lists and GL_EVAL_BIT state. Current-source Werror and independent Wine replays passed; EvalCoord2 execution and native Windows rendering remain unqualified."
     },
     {
       "api": "OpenGL",
       "name": "glMap2f",
-      "description": "Private ICD CPU fixture passed all nine Map2 targets, orders 1\u20138, strided copied coefficients, validation, copied display lists and GL_EVAL_BIT state. Current-source Werror and independent Wine replays passed; EvalCoord2 execution and native Windows rendering remain unqualified."
+      "description": "Private ICD CPU fixture passed all nine Map2 targets, orders 1–8, strided copied coefficients, validation, copied display lists and GL_EVAL_BIT state. Current-source Werror and independent Wine replays passed; EvalCoord2 execution and native Windows rendering remain unqualified."
     },
     {
       "api": "OpenGL",
@@ -569,12 +569,12 @@
     {
       "api": "OpenGL",
       "name": "glEvalPoint1",
-      "description": "Eval Point1 \u00b7 GL_VERSION_1_0 (i) Project evidence: Implemented grid-index evaluator dispatch, exact endpoints, extrapolation, POINT/LINE_STRIP mesh assembly, inclusive ranges and semantic display-list replay with full GLuint list identity. Independent Werror builds and four private Wine fixtures passed. Native Windows G03 internal-context CPU fixture also exited 0 with matched executable hash and guest cleanup; that additional receipt is independently accepted for Windows CPU/internal-context scope (review117). Installed ICD routing and backend pixels remain unqualified."
+      "description": "Eval Point1 · GL_VERSION_1_0 (i) Project evidence: Implemented grid-index evaluator dispatch, exact endpoints, extrapolation, POINT/LINE_STRIP mesh assembly, inclusive ranges and semantic display-list replay with full GLuint list identity. Independent Werror builds and four private Wine fixtures passed. Native Windows G03 internal-context CPU fixture also exited 0 with matched executable hash and guest cleanup; that additional receipt is independently accepted for Windows CPU/internal-context scope (review117). Installed ICD routing and backend pixels remain unqualified."
     },
     {
       "api": "OpenGL",
       "name": "glEvalMesh1",
-      "description": "Eval Mesh1 \u00b7 GL_VERSION_1_0 (mode, i1, i2) Project evidence: Implemented grid-index evaluator dispatch, exact endpoints, extrapolation, POINT/LINE_STRIP mesh assembly, inclusive ranges and semantic display-list replay with full GLuint list identity. Independent Werror builds and four private Wine fixtures passed. Native Windows G03 internal-context CPU fixture also exited 0 with matched executable hash and guest cleanup; that additional receipt is independently accepted for Windows CPU/internal-context scope (review117). Installed ICD routing and backend pixels remain unqualified."
+      "description": "Eval Mesh1 · GL_VERSION_1_0 (mode, i1, i2) Project evidence: Implemented grid-index evaluator dispatch, exact endpoints, extrapolation, POINT/LINE_STRIP mesh assembly, inclusive ranges and semantic display-list replay with full GLuint list identity. Independent Werror builds and four private Wine fixtures passed. Native Windows G03 internal-context CPU fixture also exited 0 with matched executable hash and guest cleanup; that additional receipt is independently accepted for Windows CPU/internal-context scope (review117). Installed ICD routing and backend pixels remain unqualified."
     },
     {
       "api": "Direct3D 11",
@@ -584,32 +584,32 @@
     {
       "api": "OpenGL",
       "name": "glTexParameterfv",
-      "description": "Tex Parameterfv \u00b7 GL_VERSION_1_0 (target, pname, params) Project evidence: Implemented texture parameter vector ordinals 179/181 and per-object four-component border color for the supported GL_TEXTURE_2D path, including float and signed-normalized integer inputs/queries, captured display lists, compile/execute, default/object isolation and output guards. Independent and current-source Werror production and three-fixture Wine replays passed; independent fixed-value integer query controls passed. Full TEXTURE_1D, wrap/border sampling, complete GL_TEXTURE_BIT object restoration, installed native ICD and GPU behavior remain open."
+      "description": "Tex Parameterfv · GL_VERSION_1_0 (target, pname, params) Project evidence: Implemented texture parameter vector ordinals 179/181 and per-object four-component border color for the supported GL_TEXTURE_2D path, including float and signed-normalized integer inputs/queries, captured display lists, compile/execute, default/object isolation and output guards. Independent and current-source Werror production and three-fixture Wine replays passed; independent fixed-value integer query controls passed. Full TEXTURE_1D, wrap/border sampling, complete GL_TEXTURE_BIT object restoration, installed native ICD and GPU behavior remain open."
     },
     {
       "api": "OpenGL",
       "name": "glTexParameteriv",
-      "description": "Tex Parameteriv \u00b7 GL_VERSION_1_0 (target, pname, params) Project evidence: Implemented texture parameter vector ordinals 179/181 and per-object four-component border color for the supported GL_TEXTURE_2D path, including float and signed-normalized integer inputs/queries, captured display lists, compile/execute, default/object isolation and output guards. Independent and current-source Werror production and three-fixture Wine replays passed; independent fixed-value integer query controls passed. Full TEXTURE_1D, wrap/border sampling, complete GL_TEXTURE_BIT object restoration, installed native ICD and GPU behavior remain open."
+      "description": "Tex Parameteriv · GL_VERSION_1_0 (target, pname, params) Project evidence: Implemented texture parameter vector ordinals 179/181 and per-object four-component border color for the supported GL_TEXTURE_2D path, including float and signed-normalized integer inputs/queries, captured display lists, compile/execute, default/object isolation and output guards. Independent and current-source Werror production and three-fixture Wine replays passed; independent fixed-value integer query controls passed. Full TEXTURE_1D, wrap/border sampling, complete GL_TEXTURE_BIT object restoration, installed native ICD and GPU behavior remain open."
     },
     {
       "api": "OpenGL",
       "name": "glEvalCoord2d",
-      "description": "Eval Coord2d \u00b7 GL_VERSION_1_0 (u, v) Project evidence: Implemented four EvalCoord2 dispatch entries and tensor Map2 evaluation with analytic normalized AUTO_NORMAL, rational vertex4 quotient normals, orientation and degenerate controls. CPU fixtures cover all 64 order pairs, extrapolation, attribute and color-material preservation, map precedence, semantic lists/live-map replay and enable/query/attribute-stack state. Independent and current-source Werror production plus six private Wine fixtures passed; independent lighting confirms AUTO_NORMAL overrides an opposing explicit normal map. Public/native ICD routing and GPU/backend pixels remain open; MAP2_INDEX is RGBA-only and EvalPoint2/EvalMesh2 CPU traversal is now implemented (bf6c4a3), with backend rendering still unqualified. Project evidence: Native Windows internal-context CPU receipt 7133379 passed; installed ICD routing, GPU and backend pixels remain open."
+      "description": "Eval Coord2d · GL_VERSION_1_0 (u, v) Project evidence: Implemented four EvalCoord2 dispatch entries and tensor Map2 evaluation with analytic normalized AUTO_NORMAL, rational vertex4 quotient normals, orientation and degenerate controls. CPU fixtures cover all 64 order pairs, extrapolation, attribute and color-material preservation, map precedence, semantic lists/live-map replay and enable/query/attribute-stack state. Independent and current-source Werror production plus six private Wine fixtures passed; independent lighting confirms AUTO_NORMAL overrides an opposing explicit normal map. Public/native ICD routing and GPU/backend pixels remain open; MAP2_INDEX is RGBA-only and EvalPoint2/EvalMesh2 CPU traversal is now implemented (bf6c4a3), with backend rendering still unqualified. Project evidence: Native Windows internal-context CPU receipt 7133379 passed; installed ICD routing, GPU and backend pixels remain open."
     },
     {
       "api": "OpenGL",
       "name": "glEvalCoord2dv",
-      "description": "Eval Coord2dv \u00b7 GL_VERSION_1_0 (u) Project evidence: Implemented four EvalCoord2 dispatch entries and tensor Map2 evaluation with analytic normalized AUTO_NORMAL, rational vertex4 quotient normals, orientation and degenerate controls. CPU fixtures cover all 64 order pairs, extrapolation, attribute and color-material preservation, map precedence, semantic lists/live-map replay and enable/query/attribute-stack state. Independent and current-source Werror production plus six private Wine fixtures passed; independent lighting confirms AUTO_NORMAL overrides an opposing explicit normal map. Public/native ICD routing and GPU/backend pixels remain open; MAP2_INDEX is RGBA-only and EvalPoint2/EvalMesh2 CPU traversal is now implemented (bf6c4a3), with backend rendering still unqualified. Project evidence: Native Windows internal-context CPU receipt 7133379 passed; installed ICD routing, GPU and backend pixels remain open."
+      "description": "Eval Coord2dv · GL_VERSION_1_0 (u) Project evidence: Implemented four EvalCoord2 dispatch entries and tensor Map2 evaluation with analytic normalized AUTO_NORMAL, rational vertex4 quotient normals, orientation and degenerate controls. CPU fixtures cover all 64 order pairs, extrapolation, attribute and color-material preservation, map precedence, semantic lists/live-map replay and enable/query/attribute-stack state. Independent and current-source Werror production plus six private Wine fixtures passed; independent lighting confirms AUTO_NORMAL overrides an opposing explicit normal map. Public/native ICD routing and GPU/backend pixels remain open; MAP2_INDEX is RGBA-only and EvalPoint2/EvalMesh2 CPU traversal is now implemented (bf6c4a3), with backend rendering still unqualified. Project evidence: Native Windows internal-context CPU receipt 7133379 passed; installed ICD routing, GPU and backend pixels remain open."
     },
     {
       "api": "OpenGL",
       "name": "glEvalCoord2f",
-      "description": "Eval Coord2f \u00b7 GL_VERSION_1_0 (u, v) Project evidence: Implemented four EvalCoord2 dispatch entries and tensor Map2 evaluation with analytic normalized AUTO_NORMAL, rational vertex4 quotient normals, orientation and degenerate controls. CPU fixtures cover all 64 order pairs, extrapolation, attribute and color-material preservation, map precedence, semantic lists/live-map replay and enable/query/attribute-stack state. Independent and current-source Werror production plus six private Wine fixtures passed; independent lighting confirms AUTO_NORMAL overrides an opposing explicit normal map. Public/native ICD routing and GPU/backend pixels remain open; MAP2_INDEX is RGBA-only and EvalPoint2/EvalMesh2 CPU traversal is now implemented (bf6c4a3), with backend rendering still unqualified. Project evidence: Native Windows internal-context CPU receipt 7133379 passed; installed ICD routing, GPU and backend pixels remain open."
+      "description": "Eval Coord2f · GL_VERSION_1_0 (u, v) Project evidence: Implemented four EvalCoord2 dispatch entries and tensor Map2 evaluation with analytic normalized AUTO_NORMAL, rational vertex4 quotient normals, orientation and degenerate controls. CPU fixtures cover all 64 order pairs, extrapolation, attribute and color-material preservation, map precedence, semantic lists/live-map replay and enable/query/attribute-stack state. Independent and current-source Werror production plus six private Wine fixtures passed; independent lighting confirms AUTO_NORMAL overrides an opposing explicit normal map. Public/native ICD routing and GPU/backend pixels remain open; MAP2_INDEX is RGBA-only and EvalPoint2/EvalMesh2 CPU traversal is now implemented (bf6c4a3), with backend rendering still unqualified. Project evidence: Native Windows internal-context CPU receipt 7133379 passed; installed ICD routing, GPU and backend pixels remain open."
     },
     {
       "api": "OpenGL",
       "name": "glEvalCoord2fv",
-      "description": "Eval Coord2fv \u00b7 GL_VERSION_1_0 (u) Project evidence: Implemented four EvalCoord2 dispatch entries and tensor Map2 evaluation with analytic normalized AUTO_NORMAL, rational vertex4 quotient normals, orientation and degenerate controls. CPU fixtures cover all 64 order pairs, extrapolation, attribute and color-material preservation, map precedence, semantic lists/live-map replay and enable/query/attribute-stack state. Independent and current-source Werror production plus six private Wine fixtures passed; independent lighting confirms AUTO_NORMAL overrides an opposing explicit normal map. Public/native ICD routing and GPU/backend pixels remain open; MAP2_INDEX is RGBA-only and EvalPoint2/EvalMesh2 CPU traversal is now implemented (bf6c4a3), with backend rendering still unqualified. Project evidence: Native Windows internal-context CPU receipt 7133379 passed; installed ICD routing, GPU and backend pixels remain open."
+      "description": "Eval Coord2fv · GL_VERSION_1_0 (u) Project evidence: Implemented four EvalCoord2 dispatch entries and tensor Map2 evaluation with analytic normalized AUTO_NORMAL, rational vertex4 quotient normals, orientation and degenerate controls. CPU fixtures cover all 64 order pairs, extrapolation, attribute and color-material preservation, map precedence, semantic lists/live-map replay and enable/query/attribute-stack state. Independent and current-source Werror production plus six private Wine fixtures passed; independent lighting confirms AUTO_NORMAL overrides an opposing explicit normal map. Public/native ICD routing and GPU/backend pixels remain open; MAP2_INDEX is RGBA-only and EvalPoint2/EvalMesh2 CPU traversal is now implemented (bf6c4a3), with backend rendering still unqualified. Project evidence: Native Windows internal-context CPU receipt 7133379 passed; installed ICD routing, GPU and backend pixels remain open."
     },
     {
       "api": "Direct3D 11",
@@ -619,12 +619,12 @@
     {
       "api": "OpenGL",
       "name": "glEvalPoint2",
-      "description": "Eval Point2 \u00b7 GL_VERSION_1_0 (i, j) Project evidence: Implemented EvalPoint2 ordinal239 and EvalMesh2 ordinal238 with inclusive grid indices, extrapolation, exact endpoints, POINTS, row/column LINE_STRIPs and QUAD_STRIP fill, semantic display lists and full GLuint compile/execute identity. Independent and current-source production/four-fixture Werror builds and private Wine replays passed. Fixture-only compiler instrumentation compares every nonempty CPU primitive and vertex against explicit expansion, including reversed ranges, INT_MAX, live-grid replay and errors. Native/public ICD, GPU and backend pixels remain unqualified."
+      "description": "Eval Point2 · GL_VERSION_1_0 (i, j) Project evidence: Implemented EvalPoint2 ordinal239 and EvalMesh2 ordinal238 with inclusive grid indices, extrapolation, exact endpoints, POINTS, row/column LINE_STRIPs and QUAD_STRIP fill, semantic display lists and full GLuint compile/execute identity. Independent and current-source production/four-fixture Werror builds and private Wine replays passed. Fixture-only compiler instrumentation compares every nonempty CPU primitive and vertex against explicit expansion, including reversed ranges, INT_MAX, live-grid replay and errors. Native/public ICD, GPU and backend pixels remain unqualified."
     },
     {
       "api": "OpenGL",
       "name": "glEvalMesh2",
-      "description": "Eval Mesh2 \u00b7 GL_VERSION_1_0 (mode, i1, i2, j1, j2) Project evidence: Implemented EvalPoint2 ordinal239 and EvalMesh2 ordinal238 with inclusive grid indices, extrapolation, exact endpoints, POINTS, row/column LINE_STRIPs and QUAD_STRIP fill, semantic display lists and full GLuint compile/execute identity. Independent and current-source production/four-fixture Werror builds and private Wine replays passed. Fixture-only compiler instrumentation compares every nonempty CPU primitive and vertex against explicit expansion, including reversed ranges, INT_MAX, live-grid replay and errors. Native/public ICD, GPU and backend pixels remain unqualified."
+      "description": "Eval Mesh2 · GL_VERSION_1_0 (mode, i1, i2, j1, j2) Project evidence: Implemented EvalPoint2 ordinal239 and EvalMesh2 ordinal238 with inclusive grid indices, extrapolation, exact endpoints, POINTS, row/column LINE_STRIPs and QUAD_STRIP fill, semantic display lists and full GLuint compile/execute identity. Independent and current-source production/four-fixture Werror builds and private Wine replays passed. Fixture-only compiler instrumentation compares every nonempty CPU primitive and vertex against explicit expansion, including reversed ranges, INT_MAX, live-grid replay and errors. Native/public ICD, GPU and backend pixels remain unqualified."
     },
     {
       "api": "Direct3D 11",
@@ -794,7 +794,7 @@
     {
       "api": "OpenGL",
       "name": "GL 1.1 logical texture readback component qualification",
-      "description": "Offline CPU/Wine qualification of tested GL 1.1 logical component expansion: ALPHA\u2192(0,0,0,A); LUMINANCE and INTENSITY\u2192(R,0,0,1); LUMINANCE_ALPHA\u2192(R,0,0,A); RGB\u2192(R,G,B,1); RGBA unchanged. GetTexImage ordinal 281 passed supported format/type, 1D/2D object, mip, pack layout/swap, error and transfer-bypass checks. The CopyTex query fixture passed 4,256 logical-format query cases and retained 263 rendered cases. CPU line-width bootstrap passed before the SDK d3dcompiler_47.dll was installed in the private Wine prefix. The old logical-mapping negative control failed at the expected Table 6.1 assertion. No native/public ICD or physical GPU result is claimed; GetTexImage remains Partial and explicit image border=1 remains unsupported."
+      "description": "Offline CPU/Wine qualification of tested GL 1.1 logical component expansion: ALPHA→(0,0,0,A); LUMINANCE and INTENSITY→(R,0,0,1); LUMINANCE_ALPHA→(R,0,0,A); RGB→(R,G,B,1); RGBA unchanged. GetTexImage ordinal 281 passed supported format/type, 1D/2D object, mip, pack layout/swap, error and transfer-bypass checks. The CopyTex query fixture passed 4,256 logical-format query cases and retained 263 rendered cases. CPU line-width bootstrap passed before the SDK d3dcompiler_47.dll was installed in the private Wine prefix. The old logical-mapping negative control failed at the expected Table 6.1 assertion. No native/public ICD or physical GPU result is claimed; GetTexImage remains Partial and explicit image border=1 remains unsupported."
     },
     {
       "api": "OpenGL",
@@ -825,6 +825,11 @@
       "api": "OpenGL",
       "name": "GL 1.1 CopyTexImage1D/CopyTexSubImage1D query and pixel qualification",
       "description": "Offline CPU/Wine qualification for the supported 1D framebuffer-copy query/pixel path, retaining the 2D cases. The shared fixture passed 8,512 logical queries (4,256 per target) and 526 rendered copy cases (263 per target). It checked target-specific 1D storage, logical format membership, dimension/format queries, and 1D pack rules: a one-row image ignores row length, row skips, and alignment but honors pixel skips and byte swapping. The pixel transfer fixture passed CopyTex1D/2D transfer, guards, errors, and display-list once-only behavior. Nine focused private Wine fixtures passed with Werror builds; the exact BASE negative control failed a valid 1D copy with GL_INVALID_OPERATION as expected. WARP was requested; no native/public ICD or physical GPU result is claimed. Explicit border=1 images, front-buffer reads, and ordinary texture uploads remain open."
+    },
+    {
+      "api": "Vulkan",
+      "name": "Vulkan queue/device idle completion profile",
+      "description": "The controlled internal single-queue profile verifies that QueueSubmit waits for ordered CPU completion before success. After render, signal, or completion-wait failure, both queue/device idle return sticky VK_ERROR_DEVICE_LOST and later valid submits are blocked without another backend call. The fixture injects each failure on an isolated device. Current-source production ICD and both Vulkan fixtures built with Werror; controlled KMT callback-byte replay and production direct DLL-loader replay passed under Wine. Independent review also passed both negative controls. Public physical-device enumeration remains zero, so public Vulkan idle/submit calls remain blocked and unqualified. The equivalence depends on the current synchronous one-queue submit invariant; generic buffers/memory, semaphores/fences, native applications, public ICD routing, and physical GPU behavior remain open."
     }
   ]
 }
