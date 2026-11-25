@@ -1,5 +1,13 @@
 # Changelog
 
+## Vulkan · controlled command-buffer free arrays
+
+Commit timestamp: 2026-11-25T16:34:13+02:00 · 2026-11-25 16:34:13 EET (UTC+02:00) · `ae45ea8`
+
+Fixed the controlled single-primary-buffer `vkFreeCommandBuffers` path to scan the complete positive-count array and ignore null entries, so the live handle is freed wherever it appears. All-null arrays preserve active recording; freeing clears stale recording/dispatch data and permits fresh allocation, loader validation and byte-verified rerecording. Host frees produce no backend callbacks and do not alter source/destination bytes. Current combined reset+free production DLL and both fixtures built with Werror; combined controlled callback-byte and direct DLL-loader Wine replays passed. The independent review approved the exact patch and standalone BASE replay plus two negative controls. Its original verdict sentence saying BASE already contained reset263 was inaccurate; the clarification and archived tree/logs establish standalone review, while current combined reset+free behavior was independently replayed here before commit. VUID 00048 permits null elements but requires a positive array count; no count-zero claim is made. Public physical-device enumeration remains zero, so public `vkFreeCommandBuffers` is Blocked. Secondary buffers, broader allocation, public device admission, installed public ICD, native Windows and physical GPU behavior remain open. Caller ownership, host synchronization and no-pending-buffer preconditions remain.
+
+Exact patch 044c12a051404679fd7560f356ff7a1ba97dd6446a15242db5d2ef89351910c5; independent review `plan5-vulkan-free-review-271` with base clarification; combined current-source qualification `plan5-vulkan-free-merge-272`.
+
 ## Vulkan · controlled primary command-buffer reset profile
 
 Commit timestamp: 2026-11-25T16:07:39+02:00 · 2026-11-25 16:07:39 EET (UTC+02:00) · `3a19018`
