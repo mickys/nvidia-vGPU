@@ -356,7 +356,7 @@ using StipplePattern = std::array<GLuint, 32>;
 
 enum class ListOp { line_stipple, front_face, depth_range, polygon_offset, polygon_mode, point_size, line_width, edge_flag, polygon_stipple, begin, end, vertex, rectangle, raster_position, bitmap, translate, normal, color, material, shade, call, call_offset, list_base, enable, disable, alpha_func, blend_func, logic_op, init_names, load_name, pop_name, push_name, pass_through, draw_pixels, copy_pixels,
                     tex_coord, bind_texture, tex_env, texture_upload, array_draw, fog, hint,
-                    fog_coord, push_attrib, pop_attrib, color_material, light_model, light, clip_plane, tex_gen_mode,
+                    fog_coord, push_attrib, pop_attrib, color_material, light_model, light, clip_plane, tex_gen_mode, tex_gen_plane,
                     copy_texture_image, copy_texture_subimage,
                     clear, clear_accum, clear_index, clear_color, clear_depth, clear_stencil, depth_mask, stencil_mask, scissor, stencil_func, stencil_op, color_mask, draw_buffer, read_buffer, scale, push_matrix, pop_matrix, matrix_mode, load_identity, load_matrix, mult_matrix, prioritize_textures, map_grid1, map_grid2, map1, map2, eval1, eval2, eval_point1, eval_mesh1, eval_point2, eval_mesh2, tex_parameter, tex_border, index, index_mask, pixel_transfer_f, pixel_transfer_i, pixel_map, pixel_zoom };
 
@@ -605,13 +605,14 @@ struct ClientArrays {
 struct TexGen {
     bool enabled = false;
     GLenum mode = GL_EYE_LINEAR;
+    GLdouble object_plane[4] = {}, eye_plane[4] = {};
 };
 
 constexpr unsigned max_attrib_depth = 16;
 constexpr GLenum saved_enables[] = {GL_TEXTURE_1D, GL_TEXTURE_2D, GL_DEPTH_TEST, GL_FRAMEBUFFER_SRGB,
     GL_COLOR_LOGIC_OP, GL_INDEX_LOGIC_OP, GL_BLEND, GL_ALPHA_TEST, GL_FOG, GL_LIGHTING, GL_NORMALIZE, GL_CULL_FACE, GL_COLOR_MATERIAL, GL_CLIP_PLANE0, GL_CLIP_PLANE1, GL_CLIP_PLANE2,
     GL_CLIP_PLANE3, GL_CLIP_PLANE4, GL_CLIP_PLANE5,
-    GL_TEXTURE_GEN_S, GL_TEXTURE_GEN_T, GL_SCISSOR_TEST, GL_STENCIL_TEST, GL_POLYGON_STIPPLE,
+    GL_TEXTURE_GEN_S, GL_TEXTURE_GEN_T, GL_TEXTURE_GEN_R, GL_TEXTURE_GEN_Q, GL_SCISSOR_TEST, GL_STENCIL_TEST, GL_POLYGON_STIPPLE,
     GL_POLYGON_OFFSET_FILL, GL_LINE_STIPPLE, GL_MAP1_COLOR_4, GL_MAP1_INDEX, GL_MAP1_NORMAL,
     GL_MAP1_TEXTURE_COORD_1, GL_MAP1_TEXTURE_COORD_2, GL_MAP1_TEXTURE_COORD_3,
     GL_MAP1_TEXTURE_COORD_4, GL_MAP1_VERTEX_3, GL_MAP1_VERTEX_4,
@@ -764,7 +765,7 @@ struct ServerAttrib {
     GLenum depth_func;
     bool depth_test, depth_write;
     GLbitfield mask;
-    TexGen texgen[2];
+    TexGen texgen[4];
     GLenum texture_env;
     GLfloat texture_env_color[4];
     FogState fog;
@@ -1349,7 +1350,10 @@ struct Context {
     bool texture_1d_enabled = false;
     GLenum texture_env = GL_MODULATE;
     GLfloat texture_env_color[4] = {};
-    TexGen texgen[2];
+    TexGen texgen[4] = {
+        {false, GL_EYE_LINEAR, {1,0,0,0}, {1,0,0,0}},
+        {false, GL_EYE_LINEAR, {0,1,0,0}, {0,1,0,0}}, {}, {},
+    };
     Texture default_texture, default_texture_1d, *bound_texture = nullptr, *bound_texture_1d = nullptr;
     GLfloat uv[4] = {0, 0, 0, 1};
     PixelStoreState pack, unpack;
@@ -1412,6 +1416,8 @@ struct Context {
         case GL_TEXTURE_2D: return &texture_enabled;
         case GL_TEXTURE_GEN_S: return &texgen[0].enabled;
         case GL_TEXTURE_GEN_T: return &texgen[1].enabled;
+        case GL_TEXTURE_GEN_R: return &texgen[2].enabled;
+        case GL_TEXTURE_GEN_Q: return &texgen[3].enabled;
         case GL_DEPTH_TEST: return &depth_test;
         case GL_SCISSOR_TEST: return &scissor.enabled;
         case GL_FRAMEBUFFER_SRGB: return &framebuffer_srgb;
@@ -2995,8 +3001,11 @@ void APIENTRY get_state(GLenum name, Scalar *values)
     case GL_MAP_COLOR: store(0, current->pixel_transfer.map_color); break;
     case GL_MAP_STENCIL: store(0, current->pixel_transfer.map_stencil); break;
     case GL_CURRENT_TEXTURE_COORDS:
-        store(0, current->uv[0]); store(1, current->uv[1]); store(2, current->uv[2]); store(3, current->uv[3]);
+    case GL_CURRENT_RASTER_TEXTURE_COORDS: {
+        const auto *uv = name == GL_CURRENT_TEXTURE_COORDS ? current->uv : current->raster_position.uv;
+        for (unsigned i = 0; i < 4; ++i) store_rounded_scalar(uv[i], i);
         break;
+    }
     case GL_FOG_MODE: store(0, current->fog.mode); break;
     case GL_FOG_START: store_rounded_scalar(current->fog.start); break;
     case GL_FOG_END: store_rounded_scalar(current->fog.end); break;
@@ -5663,13 +5672,10 @@ UINT primitive_batch_limit(GLenum primitive)
 template<typename Scalar>
 void APIENTRY tex_gen_mode(GLenum coord, GLenum pname, Scalar mode)
 {
-    if (!outside_primitive())
-        return;
-    if ((coord != GL_S && coord != GL_T) || pname != GL_TEXTURE_GEN_MODE) {
-        set_error(GL_INVALID_ENUM);
-        return;
-    }
-    if (mode != GL_SPHERE_MAP && mode != GL_EYE_LINEAR && mode != GL_OBJECT_LINEAR) {
+    if (!outside_primitive()) return;
+    if (coord < GL_S || coord > GL_Q || pname != GL_TEXTURE_GEN_MODE ||
+        (mode != GL_SPHERE_MAP && mode != GL_EYE_LINEAR && mode != GL_OBJECT_LINEAR) ||
+        (mode == GL_SPHERE_MAP && coord != GL_S && coord != GL_T)) {
         set_error(GL_INVALID_ENUM);
         return;
     }
@@ -5681,34 +5687,58 @@ void APIENTRY tex_gen_mode(GLenum coord, GLenum pname, Scalar mode)
 template<typename Scalar>
 void APIENTRY tex_gen_mode_vector(GLenum coord, GLenum pname, const Scalar *value)
 {
-    if (!value) {
-        if (outside_primitive())
-            set_error(GL_INVALID_VALUE);
+    if (!outside_primitive()) return;
+    if (coord < GL_S || coord > GL_Q ||
+        (pname != GL_TEXTURE_GEN_MODE && pname != GL_OBJECT_PLANE && pname != GL_EYE_PLANE)) {
+        set_error(GL_INVALID_ENUM);
         return;
     }
-    tex_gen_mode(coord, pname, *value);
+    if (!value) { set_error(GL_INVALID_VALUE); return; }
+    if (pname == GL_TEXTURE_GEN_MODE) {
+        tex_gen_mode(coord, pname, *value);
+        return;
+    }
+    ListCommand command{ListOp::tex_gen_plane, coord, pname};
+    for (unsigned i = 0; i < 4; ++i) command.plane[i] = static_cast<GLdouble>(value[i]);
+    GLdouble plane[4]; std::copy_n(command.plane, 4, plane);
+    if (record_list_command(std::move(command))) return;
+    auto &gen = current->texgen[coord - GL_S];
+    if (pname == GL_OBJECT_PLANE)
+        std::copy_n(plane, 4, gen.object_plane);
+    else
+        transform_plane(current->modelview.top, plane, gen.eye_plane);
 }
 
 template<typename Scalar>
 void APIENTRY get_tex_gen(GLenum coord, GLenum pname, Scalar *value)
 {
-    if (!outside_primitive())
-        return;
-    if ((coord != GL_S && coord != GL_T) || pname != GL_TEXTURE_GEN_MODE) {
+    if (!outside_primitive()) return;
+    if (coord < GL_S || coord > GL_Q ||
+        (pname != GL_TEXTURE_GEN_MODE && pname != GL_OBJECT_PLANE && pname != GL_EYE_PLANE)) {
         set_error(GL_INVALID_ENUM);
         return;
     }
-    if (!value) {
-        set_error(GL_INVALID_VALUE);
+    if (!value) { set_error(GL_INVALID_VALUE); return; }
+    const auto &gen = current->texgen[coord - GL_S];
+    if (pname == GL_TEXTURE_GEN_MODE) {
+        *value = static_cast<Scalar>(gen.mode);
         return;
     }
-    *value = static_cast<Scalar>(current->texgen[coord - GL_S].mode);
+    const auto *plane = pname == GL_OBJECT_PLANE ? gen.object_plane : gen.eye_plane;
+    for (unsigned i = 0; i < 4; ++i) {
+        if constexpr (std::is_integral_v<Scalar>) {
+            const double rounded = std::round(plane[i]);
+            value[i] = std::isnan(rounded) ? 0 : static_cast<Scalar>(std::clamp(rounded,
+                double(std::numeric_limits<Scalar>::min()), double(std::numeric_limits<Scalar>::max())));
+        } else value[i] = static_cast<Scalar>(plane[i]);
+    }
 }
 
 void generate_texture_coordinates(const GLfloat *position, GLfloat *uv)
 {
     const auto &s = current->texgen[0], &t = current->texgen[1];
-    if (!s.enabled && !t.enabled)
+    if (std::none_of(std::begin(current->texgen), std::end(current->texgen),
+            [](const TexGen &gen) { return gen.enabled; }))
         return;
     GLfloat eye[4];
     const auto &modelview = current->modelview.top;
@@ -5729,11 +5759,17 @@ void generate_texture_coordinates(const GLfloat *position, GLfloat *uv)
             sphere[1] += reflection.y / denominator;
         }
     }
-    for (unsigned i = 0; i < 2; ++i) {
+    for (unsigned i = 0; i < 4; ++i) {
         const auto &gen = current->texgen[i];
-        if (gen.enabled)
-            uv[i] = gen.mode == GL_SPHERE_MAP ? sphere[i] :
-                gen.mode == GL_OBJECT_LINEAR ? position[i] : eye[i];
+        if (!gen.enabled) continue;
+        if (i < 2 && gen.mode == GL_SPHERE_MAP) uv[i] = sphere[i];
+        else {
+            const auto *plane = gen.mode == GL_OBJECT_LINEAR ? gen.object_plane : gen.eye_plane;
+            const auto *point = gen.mode == GL_OBJECT_LINEAR ? position : eye;
+            GLdouble generated = 0;
+            for (unsigned j = 0; j < 4; ++j) generated += plane[j] * point[j];
+            uv[i] = static_cast<GLfloat>(generated);
+        }
     }
 }
 
@@ -9378,7 +9414,7 @@ void APIENTRY push_attrib(GLbitfield mask)
         saved.pixel_maps = current->pixel_maps;
     }
     if (mask & GL_TEXTURE_BIT) {
-        std::copy_n(current->texgen, 2, saved.texgen);
+        std::copy_n(current->texgen, 4, saved.texgen);
         saved.texture_env = current->texture_env;
         std::copy_n(current->texture_env_color, 4, saved.texture_env_color);
     }
@@ -9496,7 +9532,7 @@ void APIENTRY pop_attrib()
         current->pixel_maps = saved.pixel_maps;
     }
     if (saved.mask & GL_TEXTURE_BIT) {
-        std::copy_n(saved.texgen, 2, current->texgen);
+        std::copy_n(saved.texgen, 4, current->texgen);
         current->texture_env = saved.texture_env;
         std::copy_n(saved.texture_env_color, 4, current->texture_env_color);
     }
@@ -9611,6 +9647,7 @@ void replay_list(GLuint name)
         case ListOp::light_model: light_model_vector(command.first, v); break;
         case ListOp::light: lightfv(command.first, command.second, v); break;
         case ListOp::tex_gen_mode: tex_gen_mode(command.first, GL_TEXTURE_GEN_MODE, command.second); break;
+        case ListOp::tex_gen_plane: tex_gen_mode_vector(command.first, command.second, command.plane); break;
         case ListOp::clip_plane: clip_plane(command.first, command.plane); break;
         case ListOp::color_material: color_material(command.first, command.second); break;
         case ListOp::map_grid1: map_grid1d(command.first, command.plane[0], command.plane[1]); break;
