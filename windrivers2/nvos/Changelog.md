@@ -1,5 +1,17 @@
 # Changelog
 
+## Vulkan · controlled physical-query and tooling discovery gates
+
+Commit timestamp: 2026-11-26T00:30:33+02:00 · 2026-11-26 00:30:33 EET (UTC+02:00) · `df58662`
+
+Integrated independently approved patch `d84c7f0d1487f6a6cbfcdd5a786150b78a07a13e40eda3187d881ad9edd5b2a1` on the exact reviewed base and tree. Current-source Werror builds passed for the production Windows ICD, generic ICD fixture and WDDM fixture. Host direct ICD and loader-direct replays passed. Private Wine WDDM physical-query and ICD direct fixtures passed. The WDDM fixture checked failed-probe omission, count-only and bounded physical-device/group enumeration, generic/per-LUID handle identity, tooling extension enumeration/truncation, and enabling tooling on the controlled device. The direct zero-device fixture checked all seven properties2 KHR lookup routes and output-chain behavior; the five existing requirements/bind2 KHR aliases remain present and gated by their enabled extensions.
+
+Wine's instance-extension enumeration did not list `VK_LUNARG_direct_driver_loading`; the supplemental Wine loader-direct fixture consequently exited 3 at its instance-creation assertion. Host loader-direct passed. This is a Wine loader environment limitation, not a code qualification result.
+
+All nine affected public function rows remain `Unassessed`. The production ICD still enumerates zero physical devices. The controlled WDDM device is fixture-only; no public physical discovery, native KMD/guest/application/GPU execution, tool availability, or Vulkan conformance is qualified.
+
+Independent review: `vulkan-sprint-review-physical-d84c7f0d` (APPROVE, offline scope). Current-source integration: `vulkan-sprint-merge-physical-d84c7f0d`.
+
 ## Vulkan · KHR requirements and binding dispatch
 
 Commit timestamp: 2026-11-26T00:11:56+02:00 · 2026-11-26 00:11:56 EET (UTC+02:00) · `fd7421a`

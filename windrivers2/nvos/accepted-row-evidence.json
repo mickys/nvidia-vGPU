@@ -1145,6 +1145,51 @@
       "api": "Vulkan",
       "name": "Vulkan KHR requirements2/bind2 dispatch offline profile",
       "description": "Controlled offline profile for all five available Vulkan KHR requirements/binding command names: `vkGetBufferMemoryRequirements2KHR`, `vkGetImageMemoryRequirements2KHR`, `vkGetImageSparseMemoryRequirements2KHR`, `vkBindBufferMemory2KHR`, and `vkBindImageMemory2KHR`. GIPA resolves all five; GDPA gates each alias family on its separately enabled device extension. Sparse requirements for supported non-sparse images return zero and preserve output entries. Requirements2 delegates legacy queries; output pNext is untouched and dedicated-allocation structures are not advertised. Both extensions enabled and both disabled were tested; separate single-extension runtime combinations were not. Exact reviewer controls and Werror ICD/WDDM/direct tests passed. This is offline callback/Wine evidence only; zero physical devices, no native KMD/application/GPU qualification."
+    },
+    {
+      "api": "Vulkan",
+      "name": "vkGetPhysicalDeviceFeatures2KHR",
+      "description": "Direct ICD replay verified the gated KHR lookup matched the physical-device proc-address route with VK_KHR_get_physical_device_properties2 enabled; the null-handle zero-device check preserved sType and pNext. The controlled private WDDM fixture covers discovery gates, but no public physical-device result or guest behavior is qualified. Production enumeration remains zero; native KMD, guest, application and GPU qualification remain open."
+    },
+    {
+      "api": "Vulkan",
+      "name": "vkGetPhysicalDeviceProperties2KHR",
+      "description": "Direct ICD replay verified the gated KHR lookup matched the physical-device proc-address route with VK_KHR_get_physical_device_properties2 enabled; the null-handle zero-device check preserved pNext and returned apiVersion zero. The controlled private WDDM fixture covers discovery gates, but no public physical-device result or guest behavior is qualified. Production enumeration remains zero; native KMD, guest, application and GPU qualification remain open."
+    },
+    {
+      "api": "Vulkan",
+      "name": "vkGetPhysicalDeviceFormatProperties2KHR",
+      "description": "Direct ICD replay verified the gated KHR lookup matched the physical-device proc-address route with VK_KHR_get_physical_device_properties2 enabled; the null-handle zero-device check preserved pNext and returned zero format features. The controlled private WDDM fixture covers discovery gates, but no public physical-device result or guest behavior is qualified. Production enumeration remains zero; native KMD, guest, application and GPU qualification remain open."
+    },
+    {
+      "api": "Vulkan",
+      "name": "vkGetPhysicalDeviceImageFormatProperties2KHR",
+      "description": "Direct ICD replay verified the gated KHR lookup matched the physical-device proc-address route with VK_KHR_get_physical_device_properties2 enabled; the null-handle zero-device check returned VK_ERROR_FORMAT_NOT_SUPPORTED and preserved pNext. The controlled private WDDM fixture covers discovery gates, but no public physical-device result or guest behavior is qualified. Production enumeration remains zero; native KMD, guest, application and GPU qualification remain open."
+    },
+    {
+      "api": "Vulkan",
+      "name": "vkGetPhysicalDeviceQueueFamilyProperties2KHR",
+      "description": "Direct ICD replay verified the gated KHR lookup matched the physical-device proc-address route with VK_KHR_get_physical_device_properties2 enabled; null-handle enumeration returned zero queue families and preserved the output pNext. The controlled private WDDM fixture covers discovery gates, but no public physical-device result or guest behavior is qualified. Production enumeration remains zero; native KMD, guest, application and GPU qualification remain open."
+    },
+    {
+      "api": "Vulkan",
+      "name": "vkGetPhysicalDeviceMemoryProperties2KHR",
+      "description": "Direct ICD replay verified the gated KHR lookup matched the physical-device proc-address route with VK_KHR_get_physical_device_properties2 enabled; the null-handle zero-device check preserved pNext and returned zero memory types. The controlled private WDDM fixture covers discovery gates, but no public physical-device result or guest behavior is qualified. Production enumeration remains zero; native KMD, guest, application and GPU qualification remain open."
+    },
+    {
+      "api": "Vulkan",
+      "name": "vkGetPhysicalDeviceSparseImageFormatProperties2KHR",
+      "description": "Direct ICD replay verified the gated KHR lookup matched the physical-device proc-address route with VK_KHR_get_physical_device_properties2 enabled; null-handle enumeration returned zero sparse-format properties and preserved output pNext. The controlled private WDDM fixture covers discovery gates, but no public physical-device result or guest behavior is qualified. Production enumeration remains zero; native KMD, guest, application and GPU qualification remain open."
+    },
+    {
+      "api": "Vulkan",
+      "name": "vkEnumeratePhysicalDeviceGroupsKHR",
+      "description": "Direct ICD replay verified the extension-gated KHR command and zero-group output with no advertised physical device. The controlled private WDDM fixture checked failed-probe omission, count-only behavior, caller bounds, one-group membership and physical-handle identity. This is a controlled fixture only; production enumeration remains zero and native KMD, guest, application, GPU and conformance qualification remain open."
+    },
+    {
+      "api": "Vulkan",
+      "name": "vkGetPhysicalDeviceToolPropertiesEXT",
+      "description": "The controlled private WDDM fixture checked that VK_EXT_tooling_info is omitted from instance extensions and failed discovery, enumerated on the discovered controlled device with truncation behavior, and accepted in device creation; the tool-properties query returned zero tools while preserving the output chain. Direct ICD tests verify the zero-device gate. No public physical device or native tool discovery is qualified; production enumeration remains zero and native KMD, guest, application, GPU and conformance qualification remain open."
     }
   ]
 }
