@@ -26,3 +26,4 @@ G04 is blocked by **matched signed dual-bitness install media**. The archived `p
 Independently of WoW64 deployment, report x64 ANGLE EGL context creation, GLES draw/readback, swap and desktop pixels as separate milestones, and browser WebGL with GPU-process adapter attribution separately. No ANGLE or browser pass is claimed here. A verified stock-driver capability capture is also pending for optional-feature comparisons.
 
 - GL signed integer color queries: exact reviewed digest `dca316ab…`, integrated `000d1e7`; current-source offline ICD and four private Wine state/lighting/clip controls passed. Public routing and native pixels remain open.
+- SO02 declaration validation: exact reviewed digest `bf6538ee…` integrated `715d9dd` after SO01 `a7c36c5`; current-source Werror build, typed callback and real DXBC geometry fixture passed offline. Capture, public COM and native execution remain open.

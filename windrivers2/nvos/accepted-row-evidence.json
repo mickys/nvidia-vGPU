@@ -210,6 +210,16 @@
       "api": "OpenGL",
       "name": "glGetIntegerv",
       "description": "Direct ICD replay verified signed normalized integer conversion for stored current, clear, fog, ambient, and raster colors, with distinct vectors, endpoints, and adjacent-state controls. Public WGL routing and native pixels remain unverified."
+    },
+    {
+      "api": "Direct3D 10",
+      "name": "ID3D10Device::CreateGeometryShaderWithStreamOutput",
+      "description": "Private WDK-typed DDI replay validated bounded stream-output declaration copies, masks and strides for this API family; typed callback and real VS/GS/PS DXBC fixture controls passed. Active stream capture, public COM behavior and native GPU writes remain unqualified."
+    },
+    {
+      "api": "Direct3D 11",
+      "name": "ID3D11Device::CreateGeometryShaderWithStreamOutput",
+      "description": "Private WDK-typed DDI replay validated bounded stream-output declaration copies, masks and strides for this API family; typed callback and real VS/GS/PS DXBC fixture controls passed. Active stream capture, public COM behavior and native GPU writes remain unqualified."
     }
   ]
 }

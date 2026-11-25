@@ -1,5 +1,13 @@
 # Changelog
 
+## Direct3D 10/11 · Bounded stream-output declaration validation
+
+Integration commit `715d9dd`; reviewed SO02 patch `bf6538ee9863daff34d392838bdc758afc4249489fec3a46fd043b872770fc4b`, after the SO01 binding prerequisite `a7c36c5`.
+
+Current-source Werror UMD and fixture builds passed. Private Wine typed callback suite verified D3D10 and D3D11 declaration guards alongside compute regression controls. The real VS/GS/PS DXBC fixture passed shader allocation, driver-copy lifetime, failed Render and unbind. Active capture, public COM calls and native GPU writes remain open.
+
+Affected catalog rows: [D3D10 creation](https://nowlive.ro/nvos/#row=Direct3D%2010/ID3D10Device%3A%3ACreateGeometryShaderWithStreamOutput), [D3D11 creation](https://nowlive.ro/nvos/#row=Direct3D%2011/ID3D11Device%3A%3ACreateGeometryShaderWithStreamOutput).
+
 ## OpenGL · Signed integer color state queries
 
 Integration commit `000d1e7`; reviewed patch `dca316ab7189fe063556a2554eed7bc757c2555d47c29604bfe08a1f989106ba`.
