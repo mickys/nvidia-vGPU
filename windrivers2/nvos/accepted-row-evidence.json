@@ -630,6 +630,11 @@
       "api": "Direct3D 11",
       "name": "D3D11 DDI R16_UINT UAV clears (created view)",
       "description": "Added R16_UINT two-byte buffer UAV creation and Uint clears repeating only the low 16 bits of Values[0]. Actual created-view lifetime, byte guards, final element, independent logical/allocation bounds, Float rejection before Lock and callback failure ordering passed. Independent and current-source Werror production/fixture builds, targeted creation and clear, existing DXGI flip-table creation and full 106-callback private Wine regressions passed. Prior typed-format behavior is retained; native/public runtime and GPU qualification remain open."
+    },
+    {
+      "api": "OpenGL",
+      "name": "glGetTexImage",
+      "description": "Implemented the partial GL 1.1 glGetTexImage path for supported GL_TEXTURE_2D CPU RGBA8 storage. The direct ICD query supports eight output formats and seven scalar types, component byte swapping, and GL_PACK_ROW_LENGTH, GL_PACK_ALIGNMENT, GL_PACK_SKIP_PIXELS and GL_PACK_SKIP_ROWS placement. Pixel transfer scale, bias and maps are bypassed. Current-source production and four fixture builds passed with -Werror; four private Wine fixture replays passed, including format/type bytes, packing, swaps, transfer bypass, object/mip selection and error guards. TEXTURE_1D, native public ICD routing, GPU and hardware qualification remain open; function support is partial. Exact patch ba27134a7b99fd57aba0549d4776541ad511f3f0cdacc75c79d83733ac00d8e9; independent review plan5-getteximage-review-152; current-source replay plan5-getteximage-merge-153."
     }
   ]
 }

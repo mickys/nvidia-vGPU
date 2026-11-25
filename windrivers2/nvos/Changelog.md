@@ -1,5 +1,13 @@
 # Changelog
 
+## OpenGL · glGetTexImage for supported 2D CPU storage
+
+Commit timestamp: 2026-11-25T09:57:26+02:00 · 2026-11-25 09:57:26 EET (UTC+02:00) · `0902110`
+
+Implemented the partial GL 1.1 glGetTexImage path for supported GL_TEXTURE_2D CPU RGBA8 storage. The direct ICD query supports eight output formats and seven scalar types, component byte swapping, and GL_PACK_ROW_LENGTH, GL_PACK_ALIGNMENT, GL_PACK_SKIP_PIXELS and GL_PACK_SKIP_ROWS placement. Pixel transfer scale, bias and maps are bypassed. Current-source production and four fixture builds passed with -Werror; four private Wine fixture replays passed, including format/type bytes, packing, swaps, transfer bypass, object/mip selection and error guards. TEXTURE_1D, native public ICD routing, GPU and hardware qualification remain open; function support is partial.
+
+Exact accepted patch `ba27134a7b99fd57aba0549d4776541ad511f3f0cdacc75c79d83733ac00d8e9`; independent review `plan5-getteximage-review-152`; current-source merger `plan5-getteximage-merge-153`. Build and replay logs: `tmp/runs/G02/plan5-getteximage-merge-153/production.log`, `test_gl_getteximage.build.log`, `test_gl_getteximage.exe.log`, `test_gl_texparam_vectors.exe.log`, `test_gl_tex_parameter_iv.exe.log`, and `test_gl_texparam_list.exe.log`.
+
 ## Direct3D 11 · R16_UINT created-view UAV clears
 
 Commit timestamp: 2026-11-25T09:24:45+02:00 · 2026-11-25 09:24:45 EET (UTC+02:00) · `8bed793`
