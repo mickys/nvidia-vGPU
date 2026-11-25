@@ -605,7 +605,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL end_command_buffer(VkCommandBuffer buffer)
 {
     if (!buffer || !buffer->live || buffer->state != osvgpu_command_state::recording)
         return VK_ERROR_INITIALIZATION_FAILED;
-    buffer->state = !buffer->bad_command && buffer->source && buffer->destination ?
+    buffer->state = !buffer->bad_command ?
         osvgpu_command_state::executable : osvgpu_command_state::invalid;
     return buffer->state == osvgpu_command_state::executable ?
         VK_SUCCESS : VK_ERROR_INITIALIZATION_FAILED;
@@ -614,27 +614,47 @@ static VKAPI_ATTR VkResult VKAPI_CALL end_command_buffer(VkCommandBuffer buffer)
 static VKAPI_ATTR VkResult VKAPI_CALL queue_submit(VkQueue queue, uint32_t count,
     const VkSubmitInfo *submits, VkFence fence)
 {
-    if (!queue || !queue->owner || count != 1 || !submits || fence ||
-        submits[0].sType != VK_STRUCTURE_TYPE_SUBMIT_INFO || submits[0].pNext ||
-        submits[0].waitSemaphoreCount || submits[0].signalSemaphoreCount ||
-        submits[0].commandBufferCount != 1 || !submits[0].pCommandBuffers)
+    if (!queue || !queue->owner || fence || (count && !submits))
         return VK_ERROR_INITIALIZATION_FAILED;
     if (queue->owner->lost) return VK_ERROR_DEVICE_LOST;
-    auto *buffer = submits[0].pCommandBuffers[0];
-    if (!buffer || buffer != &queue->owner->command_buffer || !buffer->live ||
-        buffer->state != osvgpu_command_state::executable ||
-        buffer->source != &queue->owner->buffers[0] ||
-        buffer->destination != &queue->owner->buffers[1])
-        return VK_ERROR_INITIALIZATION_FAILED;
-    auto &backend = queue->owner->transfer->backend;
-    if (!backend.buffers[0].owned || !backend.buffers[1].owned)
-        return VK_ERROR_INITIALIZATION_FAILED;
-    const NTSTATUS status = osvgpu_submit_wddm_copy(backend, transfer_calls(),
-        static_cast<UINT>(buffer->copy.srcOffset),
-        static_cast<UINT>(buffer->copy.dstOffset),
-        static_cast<UINT>(buffer->copy.size));
-    if (status != STATUS_SUCCESS) queue->owner->lost = true;
-    return status == STATUS_SUCCESS ? VK_SUCCESS : VK_ERROR_DEVICE_LOST;
+    // Validate every batch before emitting backend work. Zero batches and zero
+    // command-buffer batches are legal and do not require attached allocations.
+    for (uint32_t i = 0; i < count; ++i) {
+        const auto &batch = submits[i];
+        if (batch.sType != VK_STRUCTURE_TYPE_SUBMIT_INFO || batch.pNext ||
+            batch.waitSemaphoreCount || batch.signalSemaphoreCount ||
+            (batch.commandBufferCount && !batch.pCommandBuffers))
+            return VK_ERROR_INITIALIZATION_FAILED;
+        for (uint32_t j = 0; j < batch.commandBufferCount; ++j) {
+            auto *buffer = batch.pCommandBuffers[j];
+            if (!buffer || buffer != &queue->owner->command_buffer || !buffer->live ||
+                buffer->state != osvgpu_command_state::executable)
+                return VK_ERROR_INITIALIZATION_FAILED;
+            if (!buffer->source && !buffer->destination) continue;
+            const auto &backend = queue->owner->transfer->backend;
+            if (buffer->source != &queue->owner->buffers[0] ||
+                buffer->destination != &queue->owner->buffers[1] ||
+                !backend.buffers[0].owned || !backend.buffers[1].owned)
+                return VK_ERROR_INITIALIZATION_FAILED;
+        }
+    }
+    for (uint32_t i = 0; i < count; ++i) {
+        const auto &batch = submits[i];
+        for (uint32_t j = 0; j < batch.commandBufferCount; ++j) {
+            auto *buffer = batch.pCommandBuffers[j];
+            if (!buffer->source) continue;
+            auto &backend = queue->owner->transfer->backend;
+            const NTSTATUS status = osvgpu_submit_wddm_copy(backend, transfer_calls(),
+                static_cast<UINT>(buffer->copy.srcOffset),
+                static_cast<UINT>(buffer->copy.dstOffset),
+                static_cast<UINT>(buffer->copy.size));
+            if (status != STATUS_SUCCESS) {
+                queue->owner->lost = true;
+                return VK_ERROR_DEVICE_LOST;
+            }
+        }
+    }
+    return VK_SUCCESS;
 }
 
 #ifdef OSVGPU_WDDM_FIXTURE

@@ -41,6 +41,41 @@ static bool fail_module_pin;
 static UINT module_pin_attempts;
 static unsigned char cpu_mapping[osvgpu_probe_buffer_bytes];
 struct device_allocator_state { UINT allocated, freed; };
+
+static void test_empty_submissions(PFN_vkGetDeviceProcAddr gdpa,
+    PFN_vkCreateDevice create_device_api, PFN_vkDestroyDevice destroy_device_api,
+    VkPhysicalDevice physical, const VkDeviceCreateInfo &info)
+{
+    trace.clear();VkDevice device{};
+    assert(create_device_api(physical,&info,nullptr,&device)==VK_SUCCESS);
+    const auto get_queue=reinterpret_cast<PFN_vkGetDeviceQueue>(gdpa(device,"vkGetDeviceQueue"));
+    const auto submit=reinterpret_cast<PFN_vkQueueSubmit>(gdpa(device,"vkQueueSubmit"));
+    const auto create_pool=reinterpret_cast<PFN_vkCreateCommandPool>(gdpa(device,"vkCreateCommandPool"));
+    const auto destroy_pool=reinterpret_cast<PFN_vkDestroyCommandPool>(gdpa(device,"vkDestroyCommandPool"));
+    const auto allocate=reinterpret_cast<PFN_vkAllocateCommandBuffers>(gdpa(device,"vkAllocateCommandBuffers"));
+    const auto begin=reinterpret_cast<PFN_vkBeginCommandBuffer>(gdpa(device,"vkBeginCommandBuffer"));
+    const auto end=reinterpret_cast<PFN_vkEndCommandBuffer>(gdpa(device,"vkEndCommandBuffer"));
+    const auto wait=reinterpret_cast<PFN_vkQueueWaitIdle>(gdpa(device,"vkQueueWaitIdle"));
+    assert(get_queue&&submit&&create_pool&&destroy_pool&&allocate&&begin&&end&&wait);
+    VkQueue queue{};get_queue(device,0,0,&queue);assert(queue);
+    const auto before=trace;assert(before=="AQDC"); // no allocation attached
+    assert(submit(queue,0,nullptr,VK_NULL_HANDLE)==VK_SUCCESS&&trace==before);
+    VkSubmitInfo batches[3]{};for(auto &batch:batches)batch.sType=VK_STRUCTURE_TYPE_SUBMIT_INFO;
+    assert(submit(queue,3,batches,VK_NULL_HANDLE)==VK_SUCCESS&&trace==before);
+    VkCommandPoolCreateInfo pi{};pi.sType=VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
+    VkCommandPool pool{};assert(create_pool(device,&pi,nullptr,&pool)==VK_SUCCESS);
+    VkCommandBufferAllocateInfo ai{};ai.sType=VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+    ai.commandPool=pool;ai.level=VK_COMMAND_BUFFER_LEVEL_PRIMARY;ai.commandBufferCount=1;
+    VkCommandBuffer command{};assert(allocate(device,&ai,&command)==VK_SUCCESS);
+    VkCommandBufferBeginInfo bi{};bi.sType=VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+    assert(begin(command,&bi)==VK_SUCCESS&&end(command)==VK_SUCCESS);
+    batches[1].commandBufferCount=1;batches[1].pCommandBuffers=&command;
+    assert(submit(queue,3,batches,VK_NULL_HANDLE)==VK_SUCCESS&&trace==before);
+    assert(submit(queue,1,&batches[1],VK_NULL_HANDLE)==VK_SUCCESS&&wait(queue)==VK_SUCCESS&&trace==before);
+    destroy_pool(device,pool,nullptr);destroy_device_api(device,nullptr);
+    std::puts("PASS zero-submit, empty batches and empty executable buffers without backend allocations or work");
+}
+
 static VKAPI_ATTR void *VKAPI_CALL device_allocate(void *context, size_t bytes,
     size_t alignment, VkSystemAllocationScope scope)
 {
@@ -612,6 +647,7 @@ int main()
     destroy_device_api(sibling, nullptr);
     assert(device_memory.freed == 3 && trace == "cdaAQDCcdacda");
 
+    test_empty_submissions(gdpa,create_device_api,destroy_device_api,physical,device_info);
     trace.clear();
     VkDevice transfer_device{};
     assert(create_device_api(physical, &device_info, nullptr, &transfer_device) == VK_SUCCESS &&
@@ -684,8 +720,7 @@ int main()
     submit_info.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
     submit_info.commandBufferCount = 1;
     submit_info.pCommandBuffers = &recorded;
-    assert(submit(transfer_queue, 0, nullptr, VK_NULL_HANDLE) ==
-        VK_ERROR_INITIALIZATION_FAILED);
+    assert(submit(transfer_queue, 0, nullptr, VK_NULL_HANDLE) == VK_SUCCESS);
     assert(begin(recorded, &begin_info) == VK_SUCCESS);
     const VkBufferCopy overflowing{4080, 32, 32};
     copy(recorded, source_buffer, destination_buffer, 1, &overflowing);
@@ -703,7 +738,9 @@ int main()
     const VkBufferCopy abandoned{16,32,17};
     copy(recorded,source_buffer,destination_buffer,1,&abandoned);
     assert(reset_pool(transfer_device,pool,0)==VK_SUCCESS);
-    assert(begin(recorded,&begin_info)==VK_SUCCESS && end(recorded)==VK_ERROR_INITIALIZATION_FAILED);
+    assert(begin(recorded,&begin_info)==VK_SUCCESS && end(recorded)==VK_SUCCESS);
+    const auto pool_empty_trace=trace;
+    assert(submit(transfer_queue,1,&submit_info,VK_NULL_HANDLE)==VK_SUCCESS && trace==pool_empty_trace);
     assert(reset_pool(transfer_device,pool,VK_COMMAND_POOL_RESET_RELEASE_RESOURCES_BIT)==VK_SUCCESS);
     assert(begin(recorded,&begin_info)==VK_SUCCESS);
     copy(recorded,source_buffer,destination_buffer,1,&abandoned);
@@ -743,7 +780,9 @@ int main()
         copy(recorded, source_buffer, destination_buffer, 1, &region);
         if(!pass) {
             assert(reset_buffer(recorded,0)==VK_SUCCESS);
-            assert(begin(recorded,&begin_info)==VK_SUCCESS && end(recorded)==VK_ERROR_INITIALIZATION_FAILED);
+            assert(begin(recorded,&begin_info)==VK_SUCCESS && end(recorded)==VK_SUCCESS);
+    const auto buffer_empty_trace=trace;
+    assert(submit(transfer_queue,1,&submit_info,VK_NULL_HANDLE)==VK_SUCCESS && trace==buffer_empty_trace);
             assert(reset_buffer(recorded,VK_COMMAND_BUFFER_RESET_RELEASE_RESOURCES_BIT)==VK_SUCCESS);
             assert(begin(recorded,&begin_info)==VK_SUCCESS);
             copy(recorded,source_buffer,destination_buffer,1,&region);
@@ -752,10 +791,17 @@ int main()
         assert(begin(recorded, &begin_info) == VK_ERROR_INITIALIZATION_FAILED);
         assert(end(recorded)==VK_SUCCESS);
         assert(reset_buffer(recorded,VkCommandBufferResetFlags(2))==VK_ERROR_UNKNOWN);
-        assert(submit(transfer_queue,1,&submit_info,VK_NULL_HANDLE)==VK_SUCCESS);
+        VkSubmitInfo grouped[3]{};for(auto &batch:grouped)batch.sType=VK_STRUCTURE_TYPE_SUBMIT_INFO;
+        grouped[1]=submit_info;
+        assert(submit(transfer_queue,3,grouped,VK_NULL_HANDLE)==VK_SUCCESS);
         const auto completed_trace = trace;
         assert(wait_queue(transfer_queue) == VK_SUCCESS && wait_device(transfer_device) == VK_SUCCESS &&
             wait_queue(transfer_queue) == VK_SUCCESS && trace == completed_trace);
+        const BYTE saved_source=source_bytes[region.srcOffset];source_bytes[region.srcOffset]^=0x5a;
+        assert(begin(recorded,&begin_info)==VK_SUCCESS&&end(recorded)==VK_SUCCESS);
+        assert(submit(transfer_queue,1,&submit_info,VK_NULL_HANDLE)==VK_SUCCESS&&trace==completed_trace);
+        assert(destination_bytes[region.dstOffset]==saved_source); // no stale copy replay
+        source_bytes[region.srcOffset]=saved_source;
         assert((pass ? reset_pool(transfer_device,pool,VK_COMMAND_POOL_RESET_RELEASE_RESOURCES_BIT) : reset_buffer(recorded,0))==VK_SUCCESS);
         assert(submit(transfer_queue,1,&submit_info,VK_NULL_HANDLE)==VK_ERROR_INITIALIZATION_FAILED && trace==completed_trace);
 
@@ -812,6 +858,7 @@ int main()
         assert(wait_queue(lost_queue) == VK_ERROR_DEVICE_LOST &&
             wait_device(lost_device) == VK_ERROR_DEVICE_LOST &&
             submit(lost_queue, 1, &submit_info, VK_NULL_HANDLE) == VK_ERROR_DEVICE_LOST &&
+            submit(lost_queue, 0, nullptr, VK_NULL_HANDLE) == VK_ERROR_DEVICE_LOST &&
             trace == failed_trace);
         destroy_pool(lost_device, lost_pool, nullptr);
         destroy_device_api(lost_device, nullptr);
