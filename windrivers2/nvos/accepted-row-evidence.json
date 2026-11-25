@@ -505,6 +505,16 @@
       "api": "OpenGL",
       "name": "glIndexPointer",
       "description": "Private ICD CPU fixture passed all five scalar types, packed/strided and unaligned reads, pointer bounds, descriptor queries, client attribute restore and immediate client-state behavior in display lists. Current-source Werror and independent Wine replays passed. RGBA formats only; native and indexed-framebuffer qualification remain open."
+    },
+    {
+      "api": "Direct3D 11",
+      "name": "ID3D11DeviceContext::ClearUnorderedAccessViewFloat",
+      "description": "Current-source Werror production UMD and fixture builds, independent review and fresh merger focused and complete Wine replays passed RGBA32_FLOAT buffer clears, signed-zero and NaN bit preservation, partial-range guards, ownership and bounds, UINT-format rejection, failed Render before Lock/write, and Lock/Unlock failures. The complete regression passed with 106 installed callbacks. Producer Windows PID 3800 passed the static CPU fixture with matching staged hashes. Public runtime dispatch and GPU execution remain unqualified."
+    },
+    {
+      "api": "Direct3D 11",
+      "name": "D3D11 DDI pfnClearUnorderedAccessViewFloat (typed buffer views)",
+      "description": "Current-source Werror production UMD and fixture builds, independent review and fresh merger focused and complete Wine replays passed RGBA32_FLOAT buffer clears, signed-zero and NaN bit preservation, partial-range guards, ownership and bounds, UINT-format rejection, failed Render before Lock/write, and Lock/Unlock failures. The complete regression passed with 106 installed callbacks. Producer Windows PID 3800 passed the static CPU fixture with matching staged hashes. Public runtime dispatch and GPU execution remain unqualified."
     }
   ]
 }

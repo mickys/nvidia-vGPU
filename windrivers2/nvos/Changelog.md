@@ -1,5 +1,13 @@
 # Changelog
 
+## Direct3D 11 · Typed float buffer UAV clears
+
+Commit timestamp: 2026-11-25T06:29:31+02:00 · 2026-11-25 06:29:31 EET (UTC+02:00) · `3e7d2f0`
+
+Current-source Werror production UMD and fixture builds, independent review and fresh merger focused and complete Wine replays passed RGBA32_FLOAT buffer clears, signed-zero and NaN bit preservation, partial-range guards, ownership and bounds, UINT-format rejection, failed Render before Lock/write, and Lock/Unlock failures. The complete regression passed with 106 installed callbacks. Producer Windows PID 3800 passed the static CPU fixture with matching staged hashes. Public runtime dispatch and GPU execution remain unqualified.
+
+Exact accepted patch `00aca39e483a0ad3df4d3315f2a12e44a044b8c730053530e217bc99ada952c3`; independent review `plan5-float-review-084`, fresh current-source merger `plan5-float-merge-087`. Corrected Uint prerequisite is integrated. Additional float/normalized UAV formats require creation support and separate qualification.
+
 ## OpenGL · Color-index client arrays
 
 Commit timestamp: 2026-11-25T06:23:15+02:00 · 2026-11-25 06:23:15 EET (UTC+02:00) · `545f367`
