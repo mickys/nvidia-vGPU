@@ -16,6 +16,8 @@
 
 extern "C" NTSTATUS osvgpu_vulkan_fixture_attach_buffers(VkDevice, void *, void *,
     VkBuffer *, VkBuffer *);
+extern "C" VkResult osvgpu_vulkan_fixture_append_pipeline_cache_payload(
+    VkDevice, VkPipelineCache, const void *, size_t);
 
 static constexpr LUID luid{0x12ab3456, -37};
 static std::string trace;
@@ -40,7 +42,7 @@ static bool simulate_ranged_copy;
 static bool fail_module_pin;
 static UINT module_pin_attempts;
 static unsigned char cpu_mapping[osvgpu_probe_buffer_bytes];
-struct device_allocator_state { UINT allocated, freed; };
+struct device_allocator_state { UINT allocated, freed, cache_scope_allocated; };
 static bool buffer_api_mode, fail_buffer_destroy, invalid_buffer_destroy, partial_buffer_create;
 static bool fail_device_allocation;
 static int device_allocation_fail_countdown = -1;
@@ -128,10 +130,14 @@ static void test_empty_submissions(PFN_vkGetDeviceProcAddr gdpa,
 static VKAPI_ATTR void *VKAPI_CALL device_allocate(void *context, size_t bytes,
     size_t alignment, VkSystemAllocationScope scope)
 {
-    assert((scope == VK_SYSTEM_ALLOCATION_SCOPE_DEVICE ||
+    assert((scope == VK_SYSTEM_ALLOCATION_SCOPE_INSTANCE ||
+        scope == VK_SYSTEM_ALLOCATION_SCOPE_DEVICE ||
         scope == VK_SYSTEM_ALLOCATION_SCOPE_OBJECT ||
-        scope == VK_SYSTEM_ALLOCATION_SCOPE_COMMAND) && alignment <= alignof(void *));
-    ++static_cast<device_allocator_state *>(context)->allocated;
+        scope == VK_SYSTEM_ALLOCATION_SCOPE_COMMAND ||
+        scope == VK_SYSTEM_ALLOCATION_SCOPE_CACHE) && alignment <= alignof(void *));
+    auto &state = *static_cast<device_allocator_state *>(context);
+    ++state.allocated;
+    if (scope == VK_SYSTEM_ALLOCATION_SCOPE_CACHE) ++state.cache_scope_allocated;
     if (fail_device_allocation) return nullptr;
     if (device_allocation_fail_countdown == 0) {
         device_allocation_fail_countdown = -1;
@@ -140,10 +146,34 @@ static VKAPI_ATTR void *VKAPI_CALL device_allocate(void *context, size_t bytes,
     if (device_allocation_fail_countdown > 0) --device_allocation_fail_countdown;
     return std::malloc(bytes);
 }
+static VKAPI_ATTR void *VKAPI_CALL device_reallocate(void *, void *original,
+    size_t bytes, size_t alignment, VkSystemAllocationScope scope)
+{
+    assert((scope == VK_SYSTEM_ALLOCATION_SCOPE_INSTANCE ||
+        scope == VK_SYSTEM_ALLOCATION_SCOPE_DEVICE ||
+        scope == VK_SYSTEM_ALLOCATION_SCOPE_OBJECT ||
+        scope == VK_SYSTEM_ALLOCATION_SCOPE_COMMAND ||
+        scope == VK_SYSTEM_ALLOCATION_SCOPE_CACHE) && alignment <= alignof(void *));
+    return std::realloc(original, bytes);
+}
 static VKAPI_ATTR void VKAPI_CALL device_free(void *context, void *memory)
 {
     ++static_cast<device_allocator_state *>(context)->freed;
     std::free(memory);
+}
+static VKAPI_ATTR void *VKAPI_CALL compatible_device_allocate(void *context,
+    size_t bytes, size_t alignment, VkSystemAllocationScope scope)
+{
+    return device_allocate(context, bytes, alignment, scope);
+}
+static VKAPI_ATTR void *VKAPI_CALL compatible_device_reallocate(void *context,
+    void *original, size_t bytes, size_t alignment, VkSystemAllocationScope scope)
+{
+    return device_reallocate(context, original, bytes, alignment, scope);
+}
+static VKAPI_ATTR void VKAPI_CALL compatible_device_free(void *context, void *memory)
+{
+    device_free(context, memory);
 }
 
 static NTSTATUS APIENTRY open_adapter(const D3DKMT_OPENADAPTERFROMLUID *args)
@@ -1311,6 +1341,352 @@ static void test_public_host_events(PFN_vkGetInstanceProcAddr gipa,
     std::puts("PASS Vulkan host events: dispatch, unsignaled/set/reset states, idempotence, concurrent query visibility, allocator failure/compatibility, owner and device teardown");
 }
 
+static void test_public_pipeline_caches(PFN_vkGetInstanceProcAddr gipa,
+    PFN_vkGetDeviceProcAddr gdpa, PFN_vkCreateDevice create_device_api,
+    PFN_vkDestroyDevice destroy_device_api, VkInstance instance,
+    VkPhysicalDevice physical, const VkDeviceCreateInfo &device_info)
+{
+    VkDevice device{};
+    assert(create_device_api(physical, &device_info, nullptr, &device) == VK_SUCCESS && device);
+    const auto create = reinterpret_cast<PFN_vkCreatePipelineCache>(
+        gdpa(device, "vkCreatePipelineCache"));
+    const auto destroy = reinterpret_cast<PFN_vkDestroyPipelineCache>(
+        gdpa(device, "vkDestroyPipelineCache"));
+    const auto get = reinterpret_cast<PFN_vkGetPipelineCacheData>(
+        gdpa(device, "vkGetPipelineCacheData"));
+    const auto merge = reinterpret_cast<PFN_vkMergePipelineCaches>(
+        gdpa(device, "vkMergePipelineCaches"));
+    assert(create && destroy && get && merge);
+    const char *names[] = {"vkCreatePipelineCache", "vkDestroyPipelineCache",
+        "vkGetPipelineCacheData", "vkMergePipelineCaches"};
+    for (const char *name : names) assert(gipa(instance, name) == gdpa(device, name));
+
+    const auto get_properties = reinterpret_cast<PFN_vkGetPhysicalDeviceProperties>(
+        gipa(instance, "vkGetPhysicalDeviceProperties"));
+    assert(get_properties);
+    VkPhysicalDeviceProperties properties{}, same_properties{};
+    get_properties(physical, &properties);
+    get_properties(physical, &same_properties);
+    assert(!std::memcmp(properties.pipelineCacheUUID, same_properties.pipelineCacheUUID,
+        VK_UUID_SIZE));
+    bool uuid_nonzero = false;
+    for (uint8_t byte : properties.pipelineCacheUUID) uuid_nonzero |= byte != 0;
+    assert(uuid_nonzero);
+
+    VkPipelineCacheCreateInfo info{};
+    info.sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO;
+    VkPipelineCache rejected = reinterpret_cast<VkPipelineCache>(static_cast<uintptr_t>(1));
+    assert(create(device, &info, nullptr, nullptr) == VK_ERROR_INITIALIZATION_FAILED);
+    VkPipelineCacheCreateInfo invalid = info;
+    invalid.flags = 1;
+    assert(create(device, &invalid, nullptr, &rejected) == VK_ERROR_INITIALIZATION_FAILED && !rejected);
+    invalid = info;
+    invalid.pNext = &invalid;
+    assert(create(device, &invalid, nullptr, &rejected) == VK_ERROR_INITIALIZATION_FAILED && !rejected);
+    invalid = info;
+    invalid.initialDataSize = 1;
+    assert(create(device, &invalid, nullptr, &rejected) == VK_ERROR_INITIALIZATION_FAILED && !rejected);
+
+    VkPipelineCache empty{};
+    assert(create(device, &info, nullptr, &empty) == VK_SUCCESS && empty);
+    size_t cache_size = 0;
+    assert(get(device, empty, &cache_size, nullptr) == VK_SUCCESS &&
+        cache_size == sizeof(VkPipelineCacheHeaderVersionOne));
+    uint8_t bytes[256];
+    std::memset(bytes, 0xa5, sizeof(bytes));
+    size_t capacity = sizeof(bytes);
+    assert(get(device, empty, &capacity, bytes) == VK_SUCCESS && capacity == cache_size);
+    VkPipelineCacheHeaderVersionOne header{};
+    std::memcpy(&header, bytes, sizeof(header));
+    assert(header.headerSize == sizeof(header) &&
+        header.headerVersion == VK_PIPELINE_CACHE_HEADER_VERSION_ONE &&
+        header.vendorID == properties.vendorID && header.deviceID == properties.deviceID &&
+        !std::memcmp(header.pipelineCacheUUID, properties.pipelineCacheUUID, VK_UUID_SIZE));
+
+    std::memset(bytes, 0xa5, sizeof(bytes));
+    capacity = sizeof(header) - 1;
+    assert(get(device, empty, &capacity, bytes) == VK_INCOMPLETE && capacity == 0);
+    for (uint8_t byte : bytes) assert(byte == 0xa5);
+    capacity = sizeof(header);
+    assert(get(device, empty, &capacity, bytes) == VK_SUCCESS && capacity == sizeof(header));
+
+    static const char partial_payload[] = "partial-output-payload";
+    assert(osvgpu_vulkan_fixture_append_pipeline_cache_payload(device, empty,
+        partial_payload, sizeof(partial_payload) - 1) == VK_SUCCESS);
+    std::memset(bytes, 0xa5, sizeof(bytes));
+    capacity = sizeof(header);
+    assert(get(device, empty, &capacity, bytes) == VK_INCOMPLETE &&
+        capacity == sizeof(header));
+    for (size_t i = sizeof(header); i < sizeof(bytes); ++i) assert(bytes[i] == 0xa5);
+    capacity = sizeof(bytes);
+    assert(get(device, empty, &capacity, bytes) == VK_SUCCESS &&
+        capacity == sizeof(header) + sizeof(partial_payload) - 1);
+
+    VkPipelineCache round_trip{};
+    info.initialDataSize = cache_size;
+    info.pInitialData = bytes;
+    assert(create(device, &info, nullptr, &round_trip) == VK_SUCCESS && round_trip);
+    capacity = sizeof(bytes);
+    uint8_t round_trip_bytes[256]{};
+    assert(get(device, round_trip, &capacity, round_trip_bytes) == VK_SUCCESS &&
+        capacity == cache_size && !std::memcmp(bytes, round_trip_bytes, cache_size));
+
+    uint8_t incompatible[sizeof(header) + 5];
+    std::memcpy(incompatible, bytes, sizeof(header));
+    std::memset(incompatible + sizeof(header), 0x71, 5);
+    VkPipelineCacheHeaderVersionOne bad_header{};
+    std::memcpy(&bad_header, incompatible, sizeof(bad_header));
+    bad_header.vendorID ^= 0x100u;
+    std::memcpy(incompatible, &bad_header, sizeof(bad_header));
+    info.initialDataSize = sizeof(incompatible);
+    info.pInitialData = incompatible;
+    VkPipelineCache ignored{};
+    assert(create(device, &info, nullptr, &ignored) == VK_SUCCESS && ignored);
+    capacity = sizeof(round_trip_bytes);
+    assert(get(device, ignored, &capacity, round_trip_bytes) == VK_SUCCESS &&
+        capacity == sizeof(header));
+    std::memcpy(incompatible, bytes, sizeof(header));
+    std::memcpy(&bad_header, incompatible, sizeof(bad_header));
+    bad_header.pipelineCacheUUID[0] ^= 0xff;
+    std::memcpy(incompatible, &bad_header, sizeof(bad_header));
+    assert(create(device, &info, nullptr, &rejected) == VK_SUCCESS && rejected);
+    capacity = sizeof(round_trip_bytes);
+    assert(get(device, rejected, &capacity, round_trip_bytes) == VK_SUCCESS &&
+        capacity == sizeof(header));
+    destroy(device, rejected, nullptr);
+    destroy(device, ignored, nullptr);
+    info.initialDataSize = sizeof(header) - 1;
+    info.pInitialData = bytes;
+    VkPipelineCache truncated{};
+    assert(create(device, &info, nullptr, &truncated) == VK_SUCCESS && truncated);
+    capacity = sizeof(round_trip_bytes);
+    assert(get(device, truncated, &capacity, round_trip_bytes) == VK_SUCCESS &&
+        capacity == sizeof(header));
+    destroy(device, truncated, nullptr);
+    info.initialDataSize = 0;
+    info.pInitialData = nullptr;
+
+    device_allocator_state allocator_state{};
+    VkAllocationCallbacks allocator{};
+    allocator.pUserData = &allocator_state;
+    allocator.pfnAllocation = device_allocate;
+    allocator.pfnReallocation = device_reallocate;
+    allocator.pfnFree = device_free;
+    device_allocation_fail_countdown = 1; // object allocation succeeds, data allocation fails
+    assert(create(device, &info, &allocator, &rejected) == VK_ERROR_OUT_OF_HOST_MEMORY && !rejected &&
+        allocator_state.allocated == 2 && allocator_state.freed == 1);
+    device_allocation_fail_countdown = -1;
+
+    VkPipelineCache source_a{}, source_b{}, destination{};
+    assert(create(device, &info, nullptr, &source_a) == VK_SUCCESS && source_a);
+    assert(create(device, &info, nullptr, &source_b) == VK_SUCCESS && source_b);
+    assert(create(device, &info, &allocator, &destination) == VK_SUCCESS && destination &&
+        allocator_state.allocated == 4 && allocator_state.freed == 1);
+    static const char payload_base[] = "base/";
+    static const char payload_a[] = "source-A";
+    static const char payload_b[] = "source-B";
+    static const char payload_c[] = "source-C";
+    assert(osvgpu_vulkan_fixture_append_pipeline_cache_payload(device, destination,
+        payload_base, sizeof(payload_base) - 1) == VK_SUCCESS);
+    assert(osvgpu_vulkan_fixture_append_pipeline_cache_payload(device, source_a,
+        payload_a, sizeof(payload_a) - 1) == VK_SUCCESS);
+    assert(osvgpu_vulkan_fixture_append_pipeline_cache_payload(device, source_b,
+        payload_b, sizeof(payload_b) - 1) == VK_SUCCESS);
+
+    cache_size = 0;
+    assert(get(device, source_a, &cache_size, nullptr) == VK_SUCCESS &&
+        cache_size == sizeof(header) + sizeof(payload_a) - 1);
+    capacity = sizeof(bytes);
+    assert(get(device, source_a, &capacity, bytes) == VK_SUCCESS && capacity == cache_size);
+    info.initialDataSize = cache_size;
+    info.pInitialData = bytes;
+    VkPipelineCache compatible{};
+    assert(create(device, &info, nullptr, &compatible) == VK_SUCCESS && compatible);
+    capacity = sizeof(round_trip_bytes);
+    assert(get(device, compatible, &capacity, round_trip_bytes) == VK_SUCCESS &&
+        capacity == cache_size && !std::memcmp(bytes, round_trip_bytes, cache_size));
+    info.initialDataSize = 0;
+    info.pInitialData = nullptr;
+
+    VkPipelineCache sources[] = {source_a, source_b, source_a};
+    assert(merge(device, destination, 3, sources) == VK_SUCCESS);
+    cache_size = 0;
+    assert(get(device, destination, &cache_size, nullptr) == VK_SUCCESS &&
+        cache_size == sizeof(header) + sizeof(payload_base) - 1 +
+            sizeof(payload_a) - 1 + sizeof(payload_b) - 1);
+    capacity = sizeof(bytes);
+    assert(get(device, destination, &capacity, bytes) == VK_SUCCESS && capacity == cache_size);
+    uint8_t expected[sizeof(header) + sizeof(payload_base) + sizeof(payload_a) + sizeof(payload_b) - 3];
+    std::memcpy(expected, round_trip_bytes, sizeof(header));
+    size_t expected_size = sizeof(header);
+    std::memcpy(expected + expected_size, payload_base, sizeof(payload_base) - 1);
+    expected_size += sizeof(payload_base) - 1;
+    std::memcpy(expected + expected_size, payload_a, sizeof(payload_a) - 1);
+    expected_size += sizeof(payload_a) - 1;
+    std::memcpy(expected + expected_size, payload_b, sizeof(payload_b) - 1);
+    expected_size += sizeof(payload_b) - 1;
+    assert(expected_size == cache_size && !std::memcmp(bytes, expected, cache_size));
+    uint8_t merged_before[sizeof(bytes)];
+    std::memcpy(merged_before, bytes, cache_size);
+    assert(merge(device, destination, 1, &source_a) == VK_SUCCESS);
+    capacity = sizeof(bytes);
+    assert(get(device, destination, &capacity, bytes) == VK_SUCCESS && capacity == cache_size &&
+        !std::memcmp(bytes, merged_before, cache_size));
+
+    VkPipelineCache overlap_a{}, overlap_b{}, overlap_ab{};
+    assert(create(device, &info, nullptr, &overlap_a) == VK_SUCCESS && overlap_a);
+    assert(create(device, &info, nullptr, &overlap_b) == VK_SUCCESS && overlap_b);
+    assert(create(device, &info, nullptr, &overlap_ab) == VK_SUCCESS && overlap_ab);
+    assert(osvgpu_vulkan_fixture_append_pipeline_cache_payload(device, overlap_a,
+        "a", 1) == VK_SUCCESS);
+    assert(osvgpu_vulkan_fixture_append_pipeline_cache_payload(device, overlap_b,
+        "b", 1) == VK_SUCCESS);
+    assert(osvgpu_vulkan_fixture_append_pipeline_cache_payload(device, overlap_ab,
+        "ab", 2) == VK_SUCCESS);
+    VkPipelineCache overlap_sources[] = {overlap_b, overlap_ab};
+    assert(merge(device, overlap_a, 2, overlap_sources) == VK_SUCCESS);
+    uint8_t overlap_bytes[64];
+    std::memset(overlap_bytes, 0xcd, sizeof(overlap_bytes));
+    size_t overlap_capacity = sizeof(overlap_bytes);
+    assert(get(device, overlap_a, &overlap_capacity, overlap_bytes) == VK_SUCCESS &&
+        overlap_capacity == sizeof(header) + 2 &&
+        !std::memcmp(overlap_bytes, &header, sizeof(header)) &&
+        !std::memcmp(overlap_bytes + sizeof(header), "ab", 2));
+    for (size_t i = overlap_capacity; i < sizeof(overlap_bytes); ++i)
+        assert(overlap_bytes[i] == 0xcd);
+    destroy(device, overlap_a, nullptr);
+    destroy(device, overlap_b, nullptr);
+    destroy(device, overlap_ab, nullptr);
+
+    assert(osvgpu_vulkan_fixture_append_pipeline_cache_payload(device, source_b,
+        payload_c, sizeof(payload_c) - 1) == VK_SUCCESS);
+    device_allocation_fail_countdown = 0;
+    assert(merge(device, destination, 1, &source_b) == VK_ERROR_OUT_OF_HOST_MEMORY);
+    device_allocation_fail_countdown = -1;
+    capacity = sizeof(bytes);
+    assert(get(device, destination, &capacity, bytes) == VK_SUCCESS && capacity == cache_size &&
+        !std::memcmp(bytes, merged_before, cache_size));
+    assert(merge(device, destination, 1, &destination) == VK_ERROR_INITIALIZATION_FAILED);
+    assert(merge(device, destination, 0, nullptr) == VK_ERROR_INITIALIZATION_FAILED);
+    assert(get(device, VK_NULL_HANDLE, &capacity, bytes) == VK_ERROR_INITIALIZATION_FAILED);
+
+    VkDevice other_device{};
+    assert(create_device_api(physical, &device_info, nullptr, &other_device) == VK_SUCCESS);
+    assert(get(other_device, source_a, &capacity, bytes) == VK_ERROR_INITIALIZATION_FAILED);
+    destroy(other_device, source_a, nullptr);
+    capacity = sizeof(bytes);
+    assert(get(device, source_a, &capacity, bytes) == VK_SUCCESS);
+    destroy_device_api(other_device, nullptr);
+
+    destroy(device, source_a, nullptr);
+    destroy(device, source_b, nullptr);
+    destroy(device, compatible, nullptr);
+    destroy(device, round_trip, nullptr);
+    destroy(device, empty, nullptr);
+    device_allocator_state compatible_destroy_state{};
+    VkAllocationCallbacks compatible_destroy_allocator{};
+    compatible_destroy_allocator.pUserData = &compatible_destroy_state;
+    compatible_destroy_allocator.pfnAllocation = compatible_device_allocate;
+    compatible_destroy_allocator.pfnReallocation = compatible_device_reallocate;
+    compatible_destroy_allocator.pfnFree = compatible_device_free;
+    destroy(device, destination, &compatible_destroy_allocator);
+    assert(allocator_state.allocated == 7 && allocator_state.freed == 5 &&
+        compatible_destroy_state.freed == 0);
+    VkPipelineCache device_teardown{};
+    assert(create(device, &info, &allocator, &device_teardown) == VK_SUCCESS && device_teardown &&
+        allocator_state.allocated == 9 && allocator_state.freed == 5);
+    destroy_device_api(device, nullptr);
+    assert(allocator_state.allocated == 9 && allocator_state.freed == 7);
+
+    VkAllocationCallbacks instance_allocator{};
+    device_allocator_state instance_allocator_state{};
+    instance_allocator.pUserData = &instance_allocator_state;
+    instance_allocator.pfnAllocation = device_allocate;
+    instance_allocator.pfnReallocation = device_reallocate;
+    instance_allocator.pfnFree = device_free;
+    const auto create_instance_api = reinterpret_cast<PFN_vkCreateInstance>(
+        gipa(VK_NULL_HANDLE, "vkCreateInstance"));
+    assert(create_instance_api);
+    VkInstanceCreateInfo inherited_instance_info{};
+    inherited_instance_info.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
+    VkInstance inherited_instance{};
+    assert(create_instance_api(&inherited_instance_info, &instance_allocator,
+        &inherited_instance) == VK_SUCCESS && inherited_instance);
+    const auto enumerate_adapter = reinterpret_cast<VkResult (VKAPI_PTR *)(
+        VkInstance, LUID, uint32_t *, VkPhysicalDevice *)>(
+            gipa(VK_NULL_HANDLE, "vk_icdEnumerateAdapterPhysicalDevices"));
+    assert(enumerate_adapter);
+    uint32_t inherited_physical_count = 1;
+    VkPhysicalDevice inherited_physical{};
+    assert(enumerate_adapter(inherited_instance, luid, &inherited_physical_count,
+        &inherited_physical) == VK_SUCCESS && inherited_physical_count == 1 &&
+        inherited_physical);
+    const auto destroy_instance_api = reinterpret_cast<PFN_vkDestroyInstance>(
+        gipa(inherited_instance, "vkDestroyInstance"));
+    assert(destroy_instance_api && instance_allocator_state.allocated == 1 &&
+        instance_allocator_state.freed == 0);
+
+    VkAllocationCallbacks inherited_device_allocator{};
+    device_allocator_state inherited_device_state{};
+    inherited_device_allocator.pUserData = &inherited_device_state;
+    inherited_device_allocator.pfnAllocation = device_allocate;
+    inherited_device_allocator.pfnReallocation = device_reallocate;
+    inherited_device_allocator.pfnFree = device_free;
+    VkDevice inherited_device{};
+    assert(create_device_api(inherited_physical, &device_info,
+        &inherited_device_allocator, &inherited_device) == VK_SUCCESS && inherited_device);
+    auto inherited_create = reinterpret_cast<PFN_vkCreatePipelineCache>(
+        gdpa(inherited_device, "vkCreatePipelineCache"));
+    auto inherited_destroy = reinterpret_cast<PFN_vkDestroyPipelineCache>(
+        gdpa(inherited_device, "vkDestroyPipelineCache"));
+    assert(inherited_create && inherited_destroy);
+    VkPipelineCacheCreateInfo inherited_info{};
+    inherited_info.sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO;
+    device_allocator_state cache_level_state{};
+    VkAllocationCallbacks cache_level_allocator{};
+    cache_level_allocator.pUserData = &cache_level_state;
+    cache_level_allocator.pfnAllocation = device_allocate;
+    cache_level_allocator.pfnReallocation = device_reallocate;
+    cache_level_allocator.pfnFree = device_free;
+    VkPipelineCache explicit_cache{};
+    assert(inherited_create(inherited_device, &inherited_info, &cache_level_allocator,
+        &explicit_cache) == VK_SUCCESS && explicit_cache);
+    assert(inherited_device_state.allocated == 1 && cache_level_state.allocated == 2 &&
+        cache_level_state.cache_scope_allocated == 2);
+    inherited_destroy(inherited_device, explicit_cache, &cache_level_allocator);
+    assert(cache_level_state.freed == 2);
+    VkPipelineCache inherited_cache{};
+    assert(inherited_create(inherited_device, &inherited_info, nullptr,
+        &inherited_cache) == VK_SUCCESS && inherited_cache);
+    assert(inherited_device_state.allocated == 3 && inherited_device_state.freed == 0 &&
+        inherited_device_state.cache_scope_allocated == 2 &&
+        instance_allocator_state.allocated == 1);
+    inherited_destroy(inherited_device, inherited_cache, nullptr);
+    assert(inherited_device_state.freed == 2);
+    destroy_device_api(inherited_device, &inherited_device_allocator);
+    assert(inherited_device_state.freed == 3);
+
+    VkDevice instance_inherited_device{};
+    assert(create_device_api(inherited_physical, &device_info, nullptr,
+        &instance_inherited_device) == VK_SUCCESS && instance_inherited_device);
+    inherited_create = reinterpret_cast<PFN_vkCreatePipelineCache>(
+        gdpa(instance_inherited_device, "vkCreatePipelineCache"));
+    inherited_destroy = reinterpret_cast<PFN_vkDestroyPipelineCache>(
+        gdpa(instance_inherited_device, "vkDestroyPipelineCache"));
+    VkPipelineCache instance_inherited_cache{};
+    assert(inherited_create(instance_inherited_device, &inherited_info, nullptr,
+        &instance_inherited_cache) == VK_SUCCESS && instance_inherited_cache);
+    assert(instance_allocator_state.allocated == 3 && instance_allocator_state.freed == 0 &&
+        instance_allocator_state.cache_scope_allocated == 2);
+    inherited_destroy(instance_inherited_device, instance_inherited_cache, nullptr);
+    assert(instance_allocator_state.freed == 2);
+    destroy_device_api(instance_inherited_device, nullptr);
+    destroy_instance_api(inherited_instance, &instance_allocator);
+    assert(instance_allocator_state.freed == 3);
+
+    std::puts("PASS Vulkan pipeline caches: cache-scope allocation, explicit/device/instance allocator precedence, compatible cache data, short reads, merge size, OOM and teardown");
+}
+
 static void test_public_linear_images(PFN_vkGetInstanceProcAddr gipa,
     PFN_vkGetDeviceProcAddr gdpa, PFN_vkCreateDevice create_device_api,
     PFN_vkDestroyDevice destroy_device_api, VkInstance instance,
@@ -2087,6 +2463,8 @@ int main()
     test_public_linear_images(gipa, gdpa, create_device_api, destroy_device_for_memory,
         instance, physical, device_info);
     test_public_host_events(gipa, gdpa, create_device_api, destroy_device_for_memory,
+        instance, physical, device_info);
+    test_public_pipeline_caches(gipa, gdpa, create_device_api, destroy_device_for_memory,
         instance, physical, device_info);
     VkDevice vk_device{};
     queue_info.queueFamilyIndex = 1;

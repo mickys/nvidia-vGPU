@@ -158,6 +158,14 @@ struct VkEvent_T {
     VkAllocationCallbacks allocator;
     bool signaled;
 };
+struct VkPipelineCache_T {
+    VkDevice_T *owner;
+    VkPipelineCache_T *next;
+    VkAllocationCallbacks allocator;
+    bool has_explicit_allocator;
+    uint8_t *data;
+    size_t data_size;
+};
 struct VkCommandPool_T {
     VkDevice_T *owner;
     VkCommandPool_T *next;
@@ -197,6 +205,7 @@ struct VkDevice_T {
     VkFence_T *fences;
     VkSemaphore_T *semaphores;
     VkEvent_T *events;
+    VkPipelineCache_T *pipeline_caches;
     bool maintenance1_enabled;
     bool bind_memory2_enabled;
     bool memory_requirements2_enabled;
@@ -454,6 +463,12 @@ static constexpr uint32_t max_interface = 7;
 static constexpr VkDeviceSize osvgpu_memory_heap_bytes = 64ull * 1024ull * 1024ull;
 static constexpr VkDeviceSize osvgpu_page_bytes = 4096;
 static constexpr uint32_t osvgpu_max_memory_allocations = 64;
+static constexpr uint8_t osvgpu_pipeline_cache_uuid[VK_UUID_SIZE] = {
+    0x6f, 0x73, 0x76, 0x67, 0x70, 0x75, 0x2d, 0x76,
+    0x6b, 0x2d, 0x63, 0x61, 0x63, 0x68, 0x65, 0x01
+};
+static_assert(sizeof(VkPipelineCacheHeaderVersionOne) == 32,
+    "Vulkan pipeline cache v1 header must be 32 bytes");
 
 extern "C" ICD_EXPORT VKAPI_ATTR VkResult VKAPI_CALL
 vk_icdNegotiateLoaderICDInterfaceVersion(uint32_t *version)
@@ -751,6 +766,8 @@ static VKAPI_ATTR void VKAPI_CALL get_properties(VkPhysicalDevice physical, VkPh
         out->driverVersion = 1;
         out->vendorID = 0x10de;
         out->deviceID = 0x26b1;
+        std::memcpy(out->pipelineCacheUUID, osvgpu_pipeline_cache_uuid,
+            sizeof(osvgpu_pipeline_cache_uuid));
         out->deviceType = VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU;
         std::strcpy(out->deviceName, "Open Source vGPU controlled transfer fixture");
         out->limits.maxMemoryAllocationCount = osvgpu_max_memory_allocations;
@@ -1163,6 +1180,321 @@ static VKAPI_ATTR void VKAPI_CALL destroy_event(VkDevice device, VkEvent event,
     ReleaseSRWLockExclusive(&device->sync_lock);
     free_vulkan_object(found, found->allocator);
 }
+
+static VkPipelineCache find_pipeline_cache(VkDevice device, VkPipelineCache cache)
+{
+    for (VkPipelineCache item = device ? device->pipeline_caches : VK_NULL_HANDLE;
+         item; item = item->next)
+        if (item == cache) return item;
+    return VK_NULL_HANDLE;
+}
+
+static VkAllocationCallbacks effective_pipeline_cache_allocator(VkDevice device,
+    const VkAllocationCallbacks *allocator)
+{
+    if (allocator) return *allocator;
+    if (device->allocator.pfnAllocation) return device->allocator;
+    if (device->physical && device->physical->instance)
+        return device->physical->instance->allocator;
+    return {};
+}
+
+static bool valid_pipeline_cache_allocator(const VkAllocationCallbacks *allocator)
+{
+    return !allocator || (allocator->pfnAllocation && allocator->pfnReallocation &&
+        allocator->pfnFree &&
+        (!!allocator->pfnInternalAllocation == !!allocator->pfnInternalFree));
+}
+
+static void *allocate_pipeline_cache_bytes(const VkAllocationCallbacks &allocator,
+    size_t bytes)
+{
+    if (allocator.pfnAllocation)
+        return allocator.pfnAllocation(allocator.pUserData, bytes,
+            alignof(uint32_t), VK_SYSTEM_ALLOCATION_SCOPE_CACHE);
+    return std::malloc(bytes);
+}
+
+static void free_pipeline_cache_bytes(const VkAllocationCallbacks &allocator,
+    void *bytes)
+{
+    if (!bytes) return;
+    if (allocator.pfnFree) allocator.pfnFree(allocator.pUserData, bytes);
+    else std::free(bytes);
+}
+
+static void write_pipeline_cache_header(VkDevice device, uint8_t *data)
+{
+    VkPhysicalDeviceProperties properties{};
+    get_properties(device->physical, &properties);
+    VkPipelineCacheHeaderVersionOne header{};
+    header.headerSize = sizeof(header);
+    header.headerVersion = VK_PIPELINE_CACHE_HEADER_VERSION_ONE;
+    header.vendorID = properties.vendorID;
+    header.deviceID = properties.deviceID;
+    std::memcpy(header.pipelineCacheUUID, properties.pipelineCacheUUID, VK_UUID_SIZE);
+    // Pipeline cache header fields are serialized little-endian. This x64 ICD
+    // runs on little-endian Windows, and the header layout is statically checked.
+    std::memcpy(data, &header, sizeof(header));
+}
+
+static bool pipeline_cache_data_compatible(VkDevice device, const void *data,
+    size_t size)
+{
+    if (!data || size < sizeof(VkPipelineCacheHeaderVersionOne)) return false;
+    VkPipelineCacheHeaderVersionOne header{};
+    std::memcpy(&header, data, sizeof(header));
+    if (header.headerSize != sizeof(header) ||
+        header.headerVersion != VK_PIPELINE_CACHE_HEADER_VERSION_ONE)
+        return false;
+    VkPhysicalDeviceProperties properties{};
+    get_properties(device->physical, &properties);
+    return header.vendorID == properties.vendorID &&
+        header.deviceID == properties.deviceID &&
+        !std::memcmp(header.pipelineCacheUUID, properties.pipelineCacheUUID, VK_UUID_SIZE);
+}
+
+static bool bytes_contain(const uint8_t *haystack, size_t haystack_size,
+    const uint8_t *needle, size_t needle_size)
+{
+    if (!needle_size) return true;
+    if (needle_size > haystack_size) return false;
+    for (size_t offset = 0; offset <= haystack_size - needle_size; ++offset)
+        if (!std::memcmp(haystack + offset, needle, needle_size)) return true;
+    return false;
+}
+
+#ifdef OSVGPU_WDDM_FIXTURE
+static VkResult append_pipeline_cache_payload(VkDevice device, VkPipelineCache cache,
+    const void *payload, size_t payload_size)
+{
+    if (!device || !cache || (!payload && payload_size))
+        return VK_ERROR_INITIALIZATION_FAILED;
+    if (!payload_size) return VK_SUCCESS;
+    AcquireSRWLockExclusive(&device->sync_lock);
+    VkPipelineCache found = find_pipeline_cache(device, cache);
+    if (!found) {
+        ReleaseSRWLockExclusive(&device->sync_lock);
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    if (payload_size > SIZE_MAX - found->data_size) {
+        ReleaseSRWLockExclusive(&device->sync_lock);
+        return VK_ERROR_OUT_OF_HOST_MEMORY;
+    }
+    const size_t new_size = found->data_size + payload_size;
+    auto *data = static_cast<uint8_t *>(allocate_pipeline_cache_bytes(
+        found->allocator, new_size));
+    if (!data) {
+        ReleaseSRWLockExclusive(&device->sync_lock);
+        return VK_ERROR_OUT_OF_HOST_MEMORY;
+    }
+    std::memcpy(data, found->data, found->data_size);
+    std::memcpy(data + found->data_size, payload, payload_size);
+    const VkAllocationCallbacks allocator = found->allocator;
+    uint8_t *old_data = found->data;
+    found->data = data;
+    found->data_size = new_size;
+    ReleaseSRWLockExclusive(&device->sync_lock);
+    free_pipeline_cache_bytes(allocator, old_data);
+    return VK_SUCCESS;
+}
+#endif
+
+static VKAPI_ATTR VkResult VKAPI_CALL create_pipeline_cache(VkDevice device,
+    const VkPipelineCacheCreateInfo *info, const VkAllocationCallbacks *allocator,
+    VkPipelineCache *out)
+{
+    if (!out) return VK_ERROR_INITIALIZATION_FAILED;
+    *out = VK_NULL_HANDLE;
+    if (!device || !info || info->sType != VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO ||
+        info->pNext || info->flags || !valid_pipeline_cache_allocator(allocator) ||
+        (info->initialDataSize && !info->pInitialData))
+        return VK_ERROR_INITIALIZATION_FAILED;
+    const bool compatible = info->initialDataSize &&
+        pipeline_cache_data_compatible(device, info->pInitialData, info->initialDataSize);
+    const size_t data_size = compatible ? info->initialDataSize :
+        sizeof(VkPipelineCacheHeaderVersionOne);
+    const VkAllocationCallbacks effective_allocator =
+        effective_pipeline_cache_allocator(device, allocator);
+    const VkAllocationCallbacks *cache_allocator = effective_allocator.pfnAllocation
+        ? &effective_allocator : nullptr;
+    auto *cache = allocate_vulkan_object<VkPipelineCache_T>(cache_allocator,
+        VK_SYSTEM_ALLOCATION_SCOPE_CACHE);
+    if (!cache) return VK_ERROR_OUT_OF_HOST_MEMORY;
+    cache->allocator = effective_allocator;
+    cache->has_explicit_allocator = allocator != nullptr;
+    cache->data = static_cast<uint8_t *>(allocate_pipeline_cache_bytes(
+        cache->allocator, data_size));
+    if (!cache->data) {
+        free_vulkan_object(cache, cache->allocator);
+        return VK_ERROR_OUT_OF_HOST_MEMORY;
+    }
+    cache->data_size = data_size;
+    if (compatible) std::memcpy(cache->data, info->pInitialData, data_size);
+    else write_pipeline_cache_header(device, cache->data);
+    cache->owner = device;
+    AcquireSRWLockExclusive(&device->sync_lock);
+    cache->next = device->pipeline_caches;
+    device->pipeline_caches = cache;
+    ReleaseSRWLockExclusive(&device->sync_lock);
+    *out = cache;
+    return VK_SUCCESS;
+}
+
+static bool pipeline_cache_allocator_compatible(const VkPipelineCache cache,
+    const VkAllocationCallbacks *provided)
+{
+    // Cross-free compatibility is an application contract. Function pointer
+    // identity cannot establish it because callers may use distinct wrappers.
+    return cache->has_explicit_allocator ? valid_pipeline_cache_allocator(provided) :
+        provided == nullptr;
+}
+
+static VKAPI_ATTR void VKAPI_CALL destroy_pipeline_cache(VkDevice device,
+    VkPipelineCache cache, const VkAllocationCallbacks *allocator)
+{
+    if (!device || !cache) return;
+    AcquireSRWLockExclusive(&device->sync_lock);
+    VkPipelineCache found = find_pipeline_cache(device, cache);
+    if (!found || !pipeline_cache_allocator_compatible(found, allocator)) {
+        ReleaseSRWLockExclusive(&device->sync_lock);
+        return;
+    }
+    auto **link = &device->pipeline_caches;
+    while (*link != found) link = &(*link)->next;
+    *link = found->next;
+    found->owner = nullptr;
+    const VkAllocationCallbacks free_allocator = found->allocator;
+    ReleaseSRWLockExclusive(&device->sync_lock);
+    free_pipeline_cache_bytes(free_allocator, found->data);
+    free_vulkan_object(found, free_allocator);
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL get_pipeline_cache_data(VkDevice device,
+    VkPipelineCache cache, size_t *data_size, void *data)
+{
+    if (!device || !cache || !data_size) return VK_ERROR_INITIALIZATION_FAILED;
+    AcquireSRWLockShared(&device->sync_lock);
+    VkPipelineCache found = find_pipeline_cache(device, cache);
+    if (!found) {
+        ReleaseSRWLockShared(&device->sync_lock);
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    if (!data) {
+        *data_size = found->data_size;
+        ReleaseSRWLockShared(&device->sync_lock);
+        return VK_SUCCESS;
+    }
+    const size_t capacity = *data_size;
+    if (capacity < sizeof(VkPipelineCacheHeaderVersionOne)) {
+        *data_size = 0;
+        ReleaseSRWLockShared(&device->sync_lock);
+        return VK_INCOMPLETE;
+    }
+    const size_t written = capacity < found->data_size ? capacity : found->data_size;
+    std::memcpy(data, found->data, written);
+    *data_size = written;
+    const bool incomplete = written < found->data_size;
+    ReleaseSRWLockShared(&device->sync_lock);
+    return incomplete ? VK_INCOMPLETE : VK_SUCCESS;
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL merge_pipeline_caches(VkDevice device,
+    VkPipelineCache destination, uint32_t source_count,
+    const VkPipelineCache *sources)
+{
+    if (!device || !destination || !source_count || !sources)
+        return VK_ERROR_INITIALIZATION_FAILED;
+    AcquireSRWLockExclusive(&device->sync_lock);
+    VkPipelineCache dst = find_pipeline_cache(device, destination);
+    if (!dst) {
+        ReleaseSRWLockExclusive(&device->sync_lock);
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    const uint8_t *dst_payload = dst->data + sizeof(VkPipelineCacheHeaderVersionOne);
+    size_t dst_payload_size = dst->data_size - sizeof(VkPipelineCacheHeaderVersionOne);
+    size_t addition = 0;
+    for (uint32_t i = 0; i < source_count; ++i) {
+        VkPipelineCache source = find_pipeline_cache(device, sources[i]);
+        if (!source || source == dst) {
+            ReleaseSRWLockExclusive(&device->sync_lock);
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
+        const uint8_t *payload = source->data + sizeof(VkPipelineCacheHeaderVersionOne);
+        const size_t payload_size = source->data_size - sizeof(VkPipelineCacheHeaderVersionOne);
+        if (!payload_size || bytes_contain(dst_payload, dst_payload_size, payload, payload_size))
+            continue;
+        bool seen = false;
+        for (uint32_t j = 0; j < i; ++j) {
+            VkPipelineCache previous = find_pipeline_cache(device, sources[j]);
+            if (!previous) {
+                ReleaseSRWLockExclusive(&device->sync_lock);
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
+            const uint8_t *previous_payload = previous->data +
+                sizeof(VkPipelineCacheHeaderVersionOne);
+            const size_t previous_size = previous->data_size -
+                sizeof(VkPipelineCacheHeaderVersionOne);
+            if (bytes_contain(previous_payload, previous_size, payload, payload_size)) {
+                seen = true;
+                break;
+            }
+        }
+        if (!seen) {
+            if (payload_size > SIZE_MAX - addition) {
+                ReleaseSRWLockExclusive(&device->sync_lock);
+                return VK_ERROR_OUT_OF_HOST_MEMORY;
+            }
+            addition += payload_size;
+        }
+    }
+    if (!addition) {
+        ReleaseSRWLockExclusive(&device->sync_lock);
+        return VK_SUCCESS;
+    }
+    if (addition > SIZE_MAX - dst->data_size) {
+        ReleaseSRWLockExclusive(&device->sync_lock);
+        return VK_ERROR_OUT_OF_HOST_MEMORY;
+    }
+    const size_t merged_size = dst->data_size + addition;
+    auto *merged = static_cast<uint8_t *>(allocate_pipeline_cache_bytes(
+        dst->allocator, merged_size));
+    if (!merged) {
+        ReleaseSRWLockExclusive(&device->sync_lock);
+        return VK_ERROR_OUT_OF_HOST_MEMORY;
+    }
+    std::memcpy(merged, dst->data, dst->data_size);
+    size_t merged_payload_size = dst_payload_size;
+    for (uint32_t i = 0; i < source_count; ++i) {
+        VkPipelineCache source = find_pipeline_cache(device, sources[i]);
+        const uint8_t *payload = source->data + sizeof(VkPipelineCacheHeaderVersionOne);
+        const size_t payload_size = source->data_size -
+            sizeof(VkPipelineCacheHeaderVersionOne);
+        if (payload_size && !bytes_contain(merged + sizeof(VkPipelineCacheHeaderVersionOne),
+                merged_payload_size, payload, payload_size)) {
+            std::memcpy(merged + dst->data_size + (merged_payload_size - dst_payload_size),
+                payload, payload_size);
+            merged_payload_size += payload_size;
+        }
+    }
+    const size_t actual_merged_size = sizeof(VkPipelineCacheHeaderVersionOne) +
+        merged_payload_size;
+    uint8_t *old_data = dst->data;
+    dst->data = merged;
+    dst->data_size = actual_merged_size;
+    ReleaseSRWLockExclusive(&device->sync_lock);
+    free_pipeline_cache_bytes(dst->allocator, old_data);
+    return VK_SUCCESS;
+}
+
+#ifdef OSVGPU_WDDM_FIXTURE
+extern "C" ICD_EXPORT VKAPI_ATTR VkResult VKAPI_CALL
+osvgpu_vulkan_fixture_append_pipeline_cache_payload(VkDevice device,
+    VkPipelineCache cache, const void *payload, size_t payload_size)
+{
+    return append_pipeline_cache_payload(device, cache, payload, payload_size);
+}
+#endif
 
 static VKAPI_ATTR VkResult VKAPI_CALL get_event_status(VkDevice device, VkEvent event)
 {
@@ -3219,11 +3551,20 @@ static VKAPI_ATTR void VKAPI_CALL destroy_device(VkDevice device,
     }
     VkEvent event = device->events;
     device->events = nullptr;
+    VkPipelineCache cache = device->pipeline_caches;
+    device->pipeline_caches = nullptr;
     ReleaseSRWLockExclusive(&device->sync_lock);
     while (event) {
         VkEvent next = event->next;
         free_vulkan_object(event, event->allocator);
         event = next;
+    }
+    while (cache) {
+        VkPipelineCache next = cache->next;
+        cache->owner = nullptr;
+        free_pipeline_cache_bytes(cache->allocator, cache->data);
+        free_vulkan_object(cache, cache->allocator);
+        cache = next;
     }
     while (device->owned_buffers) {
         VkBuffer buffer = device->owned_buffers;
@@ -3515,6 +3856,14 @@ static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL get_device_proc_addr(
         return reinterpret_cast<PFN_vkVoidFunction>(create_event);
     if (!std::strcmp(name, "vkDestroyEvent"))
         return reinterpret_cast<PFN_vkVoidFunction>(destroy_event);
+    if (!std::strcmp(name, "vkCreatePipelineCache"))
+        return reinterpret_cast<PFN_vkVoidFunction>(create_pipeline_cache);
+    if (!std::strcmp(name, "vkDestroyPipelineCache"))
+        return reinterpret_cast<PFN_vkVoidFunction>(destroy_pipeline_cache);
+    if (!std::strcmp(name, "vkGetPipelineCacheData"))
+        return reinterpret_cast<PFN_vkVoidFunction>(get_pipeline_cache_data);
+    if (!std::strcmp(name, "vkMergePipelineCaches"))
+        return reinterpret_cast<PFN_vkVoidFunction>(merge_pipeline_caches);
     if (!std::strcmp(name, "vkGetEventStatus"))
         return reinterpret_cast<PFN_vkVoidFunction>(get_event_status);
     if (!std::strcmp(name, "vkSetEvent"))
@@ -3629,6 +3978,10 @@ vk_icdGetInstanceProcAddr(VkInstance instance, const char *name)
     PROC(vkCreateEvent, create_event);
     PROC(vkDestroyEvent, destroy_event);
     PROC(vkGetEventStatus, get_event_status);
+    PROC(vkCreatePipelineCache, create_pipeline_cache);
+    PROC(vkDestroyPipelineCache, destroy_pipeline_cache);
+    PROC(vkGetPipelineCacheData, get_pipeline_cache_data);
+    PROC(vkMergePipelineCaches, merge_pipeline_caches);
     PROC(vkSetEvent, set_event);
     PROC(vkResetEvent, reset_event);
     PROC(vkCreateBuffer, create_buffer);
