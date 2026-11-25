@@ -3282,6 +3282,23 @@ static void test_d3d11_resource_slots(D3D10DDI_HDEVICE handle,
     assert(table.pfnCalcPrivateUnorderedAccessViewSize(handle, &uint_view) == sizeof(state));
     uint_view.Buffer.FirstElement = 13;
     assert(table.pfnCalcPrivateUnorderedAccessViewSize(handle, &uint_view) == (SIZE_T)-1);
+    D3D11DDIARG_CREATEUNORDEREDACCESSVIEW rgba_uint_view = uav;
+    rgba_uint_view.Format = DXGI_FORMAT_R32G32B32A32_UINT;
+    rgba_uint_view.Buffer.FirstElement = 1;
+    rgba_uint_view.Buffer.NumElements = 3;
+    assert(table.pfnCalcPrivateUnorderedAccessViewSize(handle, &rgba_uint_view) == sizeof(state));
+    osvgpu_umd_uav rgba_uint_state = {0};
+    D3D11DDI_HUNORDEREDACCESSVIEW rgba_uint_handle = {&rgba_uint_state};
+    table.pfnCreateUnorderedAccessView(handle, &rgba_uint_view, rgba_uint_handle,
+        (D3D11DDI_HRTUNORDEREDACCESSVIEW){0});
+    assert(rgba_uint_state.device == device && rgba_uint_state.resource == created &&
+        rgba_uint_state.format == DXGI_FORMAT_R32G32B32A32_UINT &&
+        rgba_uint_state.first_element == 1 && rgba_uint_state.element_count == 3 &&
+        device->uav_list == &rgba_uint_state && rgba_uint_state.next == &state);
+    table.pfnDestroyUnorderedAccessView(handle, rgba_uint_handle);
+    assert(!rgba_uint_state.device && device->uav_list == &state);
+    rgba_uint_view.Buffer.NumElements = 4;
+    assert(table.pfnCalcPrivateUnorderedAccessViewSize(handle, &rgba_uint_view) == (SIZE_T)-1);
     D3D11DDIARG_CREATEUNORDEREDACCESSVIEW invalid[] = {
         {.hDrvResource = out, .Format = DXGI_FORMAT_R8_UINT,
          .ResourceDimension = D3D10DDIRESOURCE_BUFFER,

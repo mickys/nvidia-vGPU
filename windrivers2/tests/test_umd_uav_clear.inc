@@ -107,61 +107,71 @@ static void test_d3d11_clear_uav_uint(void)
     for (UINT i = 32; i < sizeof(uav_clear_bytes); ++i) assert(uav_clear_bytes[i] == 0xa5);
     assert(!memcmp(uav_clear_bytes + 16, values, sizeof(values)));
 
+    /* RGBA32_UINT has the same raw four-word clear contract and stride. */
+    view.format = DXGI_FORMAT_R32G32B32A32_UINT;
+    view.first_element = 2; view.element_count = 2;
+    memset(uav_clear_bytes, 0xa5, sizeof(uav_clear_bytes));
+    funcs.pfnClearUnorderedAccessViewUint(handle, view_handle, values);
+    assert(device.last_error == S_OK && uav_clear_locks == 3 && uav_clear_unlocks == 3);
+    for (UINT i = 0; i < 32; ++i) assert(uav_clear_bytes[i] == 0xa5);
+    for (UINT i = 32; i < 64; ++i)
+        assert(uav_clear_bytes[i] == ((const BYTE *)values)[(i - 32) % sizeof(values)]);
+
     /* R8_UINT copies only the low byte of Values[0]. */
     view.format = DXGI_FORMAT_R8_UINT;
     view.first_element = 3; view.element_count = 5;
     memset(uav_clear_bytes, 0xa5, sizeof(uav_clear_bytes));
     funcs.pfnClearUnorderedAccessViewUint(handle, view_handle, values);
-    assert(device.last_error == S_OK && uav_clear_locks == 3 && uav_clear_unlocks == 3);
+    assert(device.last_error == S_OK && uav_clear_locks == 4 && uav_clear_unlocks == 4);
     for (UINT i = 0; i < sizeof(uav_clear_bytes); ++i)
         assert(uav_clear_bytes[i] == (i >= 3 && i < 8 ? 0x78 : 0xa5));
 
     memcpy(before, uav_clear_bytes, sizeof(before));
     uav_clear_expect_flush = FALSE;
     funcs.pfnClearUnorderedAccessViewUint(handle, view_handle, NULL);
-    assert(device.last_error == E_INVALIDARG && uav_clear_locks == 3 &&
+    assert(device.last_error == E_INVALIDARG && uav_clear_locks == 4 &&
         !memcmp(before, uav_clear_bytes, sizeof(before)));
     funcs.pfnClearUnorderedAccessViewUint(handle,
         (D3D11DDI_HUNORDEREDACCESSVIEW){&foreign_view}, values);
-    assert(device.last_error == E_INVALIDARG && uav_clear_locks == 3);
+    assert(device.last_error == E_INVALIDARG && uav_clear_locks == 4);
     resource.device = &foreign_resource_owner;
     funcs.pfnClearUnorderedAccessViewUint(handle, view_handle, values);
-    assert(device.last_error == E_INVALIDARG && uav_clear_locks == 3);
+    assert(device.last_error == E_INVALIDARG && uav_clear_locks == 4);
     resource.device = &device;
     resource.magic = 0;
     funcs.pfnClearUnorderedAccessViewUint(handle, view_handle, values);
-    assert(device.last_error == E_INVALIDARG && uav_clear_locks == 3);
+    assert(device.last_error == E_INVALIDARG && uav_clear_locks == 4);
     resource.magic = OSVGPU_UMD_RESOURCE_HANDLE_MAGIC;
     view.format = DXGI_FORMAT_R32_SINT;
     funcs.pfnClearUnorderedAccessViewUint(handle, view_handle, values);
-    assert(device.last_error == E_INVALIDARG && uav_clear_locks == 3);
+    assert(device.last_error == E_INVALIDARG && uav_clear_locks == 4);
     view.format = DXGI_FORMAT_R8_UINT;
     view.first_element = UINT_MAX; view.element_count = 2;
     funcs.pfnClearUnorderedAccessViewUint(handle, view_handle, values);
-    assert(device.last_error == E_INVALIDARG && uav_clear_locks == 3);
+    assert(device.last_error == E_INVALIDARG && uav_clear_locks == 4);
     view.first_element = 3; view.element_count = 5;
 
     /* A mapped or non-default resource is rejected before locking. */
     resource.mapped = 1;
     funcs.pfnClearUnorderedAccessViewUint(handle, view_handle, values);
-    assert(device.last_error == E_INVALIDARG && uav_clear_locks == 3);
+    assert(device.last_error == E_INVALIDARG && uav_clear_locks == 4);
     resource.mapped = 0; resource.usage = D3D10_DDI_USAGE_DYNAMIC;
     funcs.pfnClearUnorderedAccessViewUint(handle, view_handle, values);
-    assert(device.last_error == E_INVALIDARG && uav_clear_locks == 3);
+    assert(device.last_error == E_INVALIDARG && uav_clear_locks == 4);
     resource.usage = D3D10_DDI_USAGE_DEFAULT;
 
     memcpy(before, uav_clear_bytes, sizeof(before));
     uav_clear_lock_result = E_FAIL;
     funcs.pfnClearUnorderedAccessViewUint(handle, view_handle, values);
-    assert(device.last_error == E_FAIL && uav_clear_locks == 4 &&
-        uav_clear_unlocks == 3 && !memcmp(before, uav_clear_bytes, sizeof(before)));
-    uav_clear_lock_result = S_OK; uav_clear_null_mapping = TRUE;
-    funcs.pfnClearUnorderedAccessViewUint(handle, view_handle, values);
     assert(device.last_error == E_FAIL && uav_clear_locks == 5 &&
         uav_clear_unlocks == 4 && !memcmp(before, uav_clear_bytes, sizeof(before)));
+    uav_clear_lock_result = S_OK; uav_clear_null_mapping = TRUE;
+    funcs.pfnClearUnorderedAccessViewUint(handle, view_handle, values);
+    assert(device.last_error == E_FAIL && uav_clear_locks == 6 &&
+        uav_clear_unlocks == 5 && !memcmp(before, uav_clear_bytes, sizeof(before)));
     uav_clear_null_mapping = FALSE; uav_clear_unlock_result = E_FAIL;
     funcs.pfnClearUnorderedAccessViewUint(handle, view_handle, values);
-    assert(device.last_error == E_FAIL && uav_clear_locks == 6 && uav_clear_unlocks == 5);
+    assert(device.last_error == E_FAIL && uav_clear_locks == 7 && uav_clear_unlocks == 6);
 
     /* A failed pending Render returns before Lock and leaves every byte intact. */
     memcpy(before, uav_clear_bytes, sizeof(before));
@@ -170,7 +180,7 @@ static void test_d3d11_clear_uav_uint(void)
     device.pending_allocations = 1;
     funcs.pfnClearUnorderedAccessViewUint(handle, view_handle, values);
     assert(device.last_error == E_FAIL && device.render_pending &&
-        uav_clear_renders == 2 && uav_clear_locks == 6 && uav_clear_unlocks == 5 &&
+        uav_clear_renders == 2 && uav_clear_locks == 7 && uav_clear_unlocks == 6 &&
         !memcmp(before, uav_clear_bytes, sizeof(before)));
     puts("D3D11 ClearUnorderedAccessViewUint: typed formats, ownership, range guards, callback failures and render ordering passed");
 }
@@ -247,6 +257,10 @@ static void test_d3d11_clear_uav_float(void)
     view.format = DXGI_FORMAT_R32_UINT;
     funcs.pfnClearUnorderedAccessViewFloat(handle, view_handle, values);
     assert(device.last_error == E_INVALIDARG && uav_clear_locks == 2);
+    view.format = DXGI_FORMAT_R32G32B32A32_UINT;
+    funcs.pfnClearUnorderedAccessViewFloat(handle, view_handle, values);
+    assert(device.last_error == E_INVALIDARG && uav_clear_locks == 2 &&
+        !memcmp(before, uav_clear_bytes, sizeof(before)));
     view.format = DXGI_FORMAT_R32G32B32A32_FLOAT;
     view_handle = (D3D11DDI_HUNORDEREDACCESSVIEW){&foreign_view};
     funcs.pfnClearUnorderedAccessViewFloat(handle, view_handle, values);

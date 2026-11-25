@@ -530,6 +530,7 @@ static SIZE_T APIENTRY osvgpu_calc_uav_11(D3D10DDI_HDEVICE handle,
         !(resource->bind_flags & D3D11_DDI_BIND_UNORDERED_ACCESS))
         return (SIZE_T)-1;
     UINT element_bytes = args->Format == DXGI_FORMAT_R32_UINT ? 4u :
+        args->Format == DXGI_FORMAT_R32G32B32A32_UINT ? 16u :
         osvgpu_buffer_format_bytes(args->Format);
     UINT64 end = ((UINT64)args->Buffer.FirstElement + args->Buffer.NumElements) * element_bytes;
     return element_bytes && end <= resource->desc.width &&
@@ -580,6 +581,7 @@ static UINT osvgpu_uav_uint_element_bytes(DXGI_FORMAT format)
     switch (format) {
     case DXGI_FORMAT_R32_UINT: return sizeof(UINT);
     case DXGI_FORMAT_R8_UINT: return sizeof(BYTE);
+    case DXGI_FORMAT_R32G32B32A32_UINT:
     case DXGI_FORMAT_R32G32B32A32_FLOAT: return 4u * sizeof(UINT);
     default: return 0;
     }
@@ -638,7 +640,7 @@ static void APIENTRY osvgpu_clear_uav_uint_11(D3D10DDI_HDEVICE handle,
             } else if (view->format == DXGI_FORMAT_R32_UINT) {
                 memcpy(element, &values[0], sizeof(values[0]));
             } else {
-                /* Uint clears preserve channel bits, even for a FLOAT UAV. */
+                /* Typed UINT and FLOAT clears both preserve supplied channel bits. */
                 memcpy(element, values, 4u * sizeof(values[0]));
             }
         }
