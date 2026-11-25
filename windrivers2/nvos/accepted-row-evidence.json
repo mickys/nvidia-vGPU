@@ -144,7 +144,7 @@
     {
       "api": "Direct3D 11",
       "name": "ID3D11DeviceContext::CSSetUnorderedAccessViews",
-      "description": "CSSet Unordered Access Views on ID3D11DeviceContext. Project evidence: Private opt-in typed D3D11 callback replay bound one owned R32_UINT UAV view and rejected invalid ownership and ranges. Public COM binding remains unassessed."
+      "description": "CSSet Unordered Access Views on ID3D11DeviceContext. Project evidence: Private opt-in typed D3D11 callback replay bound one owned R32_UINT UAV view and rejected invalid ownership and ranges. Public COM binding remains unassessed. The private opt-in typed compute callback now preserves existing bindings for zero-view updates. A one-view null handle still unbinds. A new regression failed before the correction; current-source Werror production UMD and callback builds and the full private Wine callback/lifetime suite passed after it. Public COM binding and native GPU execution remain unassessed."
     },
     {
       "api": "Direct3D 11",

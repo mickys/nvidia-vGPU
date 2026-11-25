@@ -1,5 +1,13 @@
 # Changelog
 
+## Direct3D 11 · Preserve UAV bindings for empty updates
+
+Commit timestamp: 2026-11-25T03:36:12+02:00 · 2026-11-25 03:36:12 EET (UTC+02:00) · `264d20f`
+
+The private opt-in typed compute callback now preserves existing bindings for zero-view updates. A one-view null handle still unbinds. A new regression failed before the correction; current-source Werror production UMD and callback builds and the full private Wine callback/lifetime suite passed after it. Public COM binding and native GPU execution remain unassessed.
+
+Patch SHA-256 `224d48d4a5bf2af447de63b53110d984cc60e5112b99cee557cc11422ecb31c7`. Parent-authored small review correction, replayed against current source; no separately delegated review claimed.
+
 ## OpenGL · GL_BLEND texture environment shaders
 
 Commit timestamp: 2026-11-25T03:24:33+02:00 · 2026-11-25 03:24:33 EET (UTC+02:00) · `f53f92c`
