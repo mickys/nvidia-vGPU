@@ -1022,6 +1022,7 @@ static void test_index_binding(void)
 #include "test_umd_mip.inc"
 #include "test_umd_blend.inc"
 #include "test_umd_hazard.inc"
+#include "test_umd_uav_clear.inc"
 static HRESULT APIENTRY capture_window_clear(HANDLE handle, D3DDDICB_RENDER *render)
 {
     const osvgpu_umd_device *device = handle;
@@ -2815,12 +2816,13 @@ static void test_d3d11_constructed_table(void)
     assert(guarded.funcs.pfnCalcPrivateUnorderedAccessViewSize == osvgpu_calc_uav_11);
     assert(guarded.funcs.pfnCreateUnorderedAccessView == osvgpu_create_uav_11);
     assert(guarded.funcs.pfnDestroyUnorderedAccessView == osvgpu_destroy_uav_11);
+    assert(guarded.funcs.pfnClearUnorderedAccessViewUint == osvgpu_clear_uav_uint_11);
     size_t installed = 0;
     uintptr_t slots[150];
     _Static_assert(sizeof(slots) == sizeof(guarded.funcs), "slot extent");
     memcpy(slots, &guarded.funcs, sizeof(slots));
     for (size_t i = 0; i < 150; ++i) installed += slots[i] != 0;
-    assert(installed == 104);
+    assert(installed == 105);
     for (size_t i = 146; i < 150; ++i) assert(slots[i] == 0);
     printf("Constructed 11.0 table: %zu/150 callbacks; build-2 recycle tail empty\n", installed);
     UINT support = 0;
@@ -4037,6 +4039,21 @@ static void test_dxgi_flip_table(PFND3D10DDI_OPENADAPTER open_adapter)
 
 int main(int argc, char **argv)
 {
+    if (argc == 3 && !strcmp(argv[1], "--d3d11-uav-clear")) {
+        HMODULE umd = LoadLibraryExA(argv[2], NULL,
+            LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32);
+        if (!umd) {
+            fprintf(stderr, "LoadLibraryEx failed for %s: %lu\n", argv[2], GetLastError());
+            return 2;
+        }
+        char loaded[4096];
+        DWORD length = GetModuleFileNameA(umd, loaded, sizeof(loaded));
+        assert(length && length < sizeof(loaded));
+        printf("LoadedUmdPath=%s\n", loaded);
+        test_d3d11_clear_uav_uint();
+        assert(FreeLibrary(umd));
+        return 0;
+    }
     if (argc == 2 && !strcmp(argv[1], "--shared-format-parity")) {
         setvbuf(stdout, NULL, _IONBF, 0);
         puts("SharedHandoff=simulated-runtime CallbackSource=linked-umd");
@@ -4128,6 +4145,7 @@ int main(int argc, char **argv)
     test_d3d11_constructed_table();
     test_so_shader_declarations();
     test_d3d11_compute_prepare_callbacks();
+    test_d3d11_clear_uav_uint();
     test_d3d11_min_lod();
     test_rg32_blur_prerequisite();
     test_rg32_cascade_storage();
