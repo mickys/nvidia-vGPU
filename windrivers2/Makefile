@@ -979,3 +979,6 @@ $(BUILD)/test_gl_texgen_state.exe: tests/test_gl_texgen_state.cpp src/um/osvgpu_
 $(BUILD)/test_gl_texgen_pixels.exe: tests/test_gl_texgen_pixels.cpp src/um/osvgpu_gl_icd.cpp src/um/osvgpu_gl_icd_abi.h
 	mkdir -p $(BUILD)
 	$(WINCXX) -std=c++17 -Wall -Wextra -Werror -Wno-cast-function-type -static -fno-exceptions -fno-rtti -o $@ $< -ld3d11 -ldxgi -ldxguid -ld3dcompiler_47 -lgdi32 -luser32
+
+# Independent test rules avoid parallel additions at the same Makefile location.
+-include $(sort $(wildcard tests/gl_rules/*.mk))

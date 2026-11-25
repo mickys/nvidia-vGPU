@@ -735,6 +735,7 @@ std::array<EvaluatorMap2, ARRAYSIZE(map2_components)> initial_maps2()
 }
 
 struct ServerAttrib {
+    std::array<GLenum, 5> hints;
     GLfloat color_clear_value[4];
     bool blend, color_logic_op, index_logic_op;
     GLenum blend_src, blend_dst, logic_op;
@@ -1345,7 +1346,7 @@ struct Context {
     RasterPosition raster_position;
     ServerAttrib attribs[max_attrib_depth];
     unsigned attrib_depth = 0;
-    GLenum fog_hint = GL_DONT_CARE, perspective_hint = GL_DONT_CARE;
+    std::array<GLenum, 5> hints = {GL_DONT_CARE, GL_DONT_CARE, GL_DONT_CARE, GL_DONT_CARE, GL_DONT_CARE};
     bool texture_enabled = false;
     bool texture_1d_enabled = false;
     GLenum texture_env = GL_MODULATE;
@@ -3011,8 +3012,11 @@ void APIENTRY get_state(GLenum name, Scalar *values)
     case GL_FOG_END: store_rounded_scalar(current->fog.end); break;
     case GL_FOG_DENSITY: store_rounded_scalar(current->fog.density); break;
     case GL_FOG_INDEX: store_rounded_scalar(current->fog_index); break;
-    case GL_FOG_HINT: store(0, current->fog_hint); break;
-    case GL_PERSPECTIVE_CORRECTION_HINT: store(0, current->perspective_hint); break;
+    case GL_FOG_HINT: store(0, current->hints[0]); break;
+    case GL_PERSPECTIVE_CORRECTION_HINT: store(0, current->hints[1]); break;
+    case GL_POINT_SMOOTH_HINT: store(0, current->hints[2]); break;
+    case GL_LINE_SMOOTH_HINT: store(0, current->hints[3]); break;
+    case GL_POLYGON_SMOOTH_HINT: store(0, current->hints[4]); break;
     case GL_FOG_COLOR:
         for (unsigned i = 0; i < 4; ++i) {
             if constexpr (std::is_same_v<Scalar, GLint>)
@@ -8292,15 +8296,23 @@ void APIENTRY hint(GLenum target, GLenum mode)
 {
     if (!outside_primitive())
         return;
-    if ((target != GL_FOG_HINT && target != GL_PERSPECTIVE_CORRECTION_HINT) ||
-        (mode != GL_DONT_CARE && mode != GL_FASTEST && mode != GL_NICEST)) {
+    unsigned index;
+    switch (target) {
+    case GL_FOG_HINT: index = 0; break;
+    case GL_PERSPECTIVE_CORRECTION_HINT: index = 1; break;
+    case GL_POINT_SMOOTH_HINT: index = 2; break;
+    case GL_LINE_SMOOTH_HINT: index = 3; break;
+    case GL_POLYGON_SMOOTH_HINT: index = 4; break;
+    default: set_error(GL_INVALID_ENUM); return;
+    }
+    if (mode != GL_DONT_CARE && mode != GL_FASTEST && mode != GL_NICEST) {
         set_error(GL_INVALID_ENUM);
         return;
     }
     if (record_list_command({ListOp::hint, target, mode}))
         return;
-    // Perspective interpolation and per-fragment fog are used for all hint modes.
-    (target == GL_FOG_HINT ? current->fog_hint : current->perspective_hint) = mode;
+    // Hints are advisory; all modes retain the implementation's rendering path.
+    current->hints[index] = mode;
 }
 
 void APIENTRY clear_depth(GLclampd value)
@@ -9354,6 +9366,8 @@ void APIENTRY push_attrib(GLbitfield mask)
     // Save the groups this ICD implements, including when selected by GL_ALL_ATTRIB_BITS.
     auto &saved = current->attribs[current->attrib_depth++];
     saved.mask = mask;
+    if (mask & GL_HINT_BIT)
+        saved.hints = current->hints;
     if (mask & GL_EVAL_BIT) {
         saved.grid1 = current->grid1;
         std::copy_n(current->grid2, 2, saved.grid2);
@@ -9467,6 +9481,8 @@ void APIENTRY pop_attrib()
         return;
     }
     const auto &saved = current->attribs[--current->attrib_depth];
+    if (saved.mask & GL_HINT_BIT)
+        current->hints = saved.hints;
     if (saved.mask & GL_EVAL_BIT) {
         current->grid1 = saved.grid1;
         std::copy_n(saved.grid2, 2, current->grid2);
