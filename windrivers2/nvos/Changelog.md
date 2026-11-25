@@ -1,5 +1,13 @@
 # Changelog
 
+## OpenGL · EvalPoint2 and EvalMesh2 grid traversal
+
+Commit timestamp: 2026-11-25T09:06:51+02:00 · 2026-11-25 09:06:51 EET (UTC+02:00) · `bf6c4a3`
+
+Implemented EvalPoint2 ordinal239 and EvalMesh2 ordinal238 with inclusive grid indices, extrapolation, exact endpoints, POINTS, row/column LINE_STRIPs and QUAD_STRIP fill, semantic display lists and full GLuint compile/execute identity. Independent and current-source production/four-fixture Werror builds and private Wine replays passed. Fixture-only compiler instrumentation compares every nonempty CPU primitive and vertex against explicit expansion, including reversed ranges, INT_MAX, live-grid replay and errors. Native/public ICD, GPU and backend pixels remain unqualified.
+
+Exact accepted patch 52564722ea7bbbf1f207215111117570308de524784665903d45f6203f2966db; independent review plan5-evalmesh2-review-144; current-source merger plan5-evalmesh2-merge-145. Producer136 source was retained, and its invalid fixture assumptions were corrected before qualification. Instrumentation is confined to the test executable; production has no trace hook. The invalid-window Drawable deliberately leaves backend pixel qualification open.
+
 ## Direct3D 11 · R32G32_FLOAT created-view UAV clears
 
 Commit timestamp: 2026-11-25T08:51:29+02:00 · 2026-11-25 08:51:29 EET (UTC+02:00) · `c88b4de`
