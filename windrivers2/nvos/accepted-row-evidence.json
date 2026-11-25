@@ -239,22 +239,22 @@
     {
       "api": "OpenGL",
       "name": "glTexEnvf",
-      "description": "Current-source direct ICD Wine replay passed scalar GL_TEXTURE_ENV_MODE validation. NaN, infinities, negative, fractional and 2^32 values are rejected before conversion and preserve state; public WGL routing and native pixels remain unqualified."
+      "description": "Current-source direct ICD Wine replay passed scalar GL_TEXTURE_ENV_MODE validation. NaN, infinities, negative, fractional and 2^32 values are rejected before conversion and preserve state; public WGL routing and native pixels remain unqualified. Current-source Werror builds and private Wine replay passed 112 production pixel-shader compilations, vertex-shader compilation, constant-buffer reflection and blend-mode state controls for formats 1 and 4. RGB and RGBA equations are implemented. Raster replay stops at the earlier mip-chain control with GL_INVALID_OPERATION and DXGI_ERROR_NOT_FOUND before blend assertions; blend pixels and native qualification remain open. Luminance upload into RGB storage does not qualify luminance internal formats."
     },
     {
       "api": "OpenGL",
       "name": "glTexEnvfv",
-      "description": "Current-source direct ICD Wine replay passed vector GL_TEXTURE_ENV_COLOR updates, clamping, display-list copying and GL_TEXTURE_BIT save/restore, plus invalid mode preservation. Public WGL routing and native pixels remain unqualified."
+      "description": "Current-source direct ICD Wine replay passed vector GL_TEXTURE_ENV_COLOR updates, clamping, display-list copying and GL_TEXTURE_BIT save/restore, plus invalid mode preservation. Public WGL routing and native pixels remain unqualified. Current-source Werror builds and private Wine replay passed 112 production pixel-shader compilations, vertex-shader compilation, constant-buffer reflection and blend-mode state controls for formats 1 and 4. RGB and RGBA equations are implemented. Raster replay stops at the earlier mip-chain control with GL_INVALID_OPERATION and DXGI_ERROR_NOT_FOUND before blend assertions; blend pixels and native qualification remain open. Luminance upload into RGB storage does not qualify luminance internal formats."
     },
     {
       "api": "OpenGL",
       "name": "glTexEnvi",
-      "description": "Current-source direct ICD Wine replay passed scalar integer GL_TEXTURE_ENV_MODE validation and state preservation for invalid values. Public WGL routing and native pixels remain unqualified."
+      "description": "Current-source direct ICD Wine replay passed scalar integer GL_TEXTURE_ENV_MODE validation and state preservation for invalid values. Public WGL routing and native pixels remain unqualified. Current-source Werror builds and private Wine replay passed 112 production pixel-shader compilations, vertex-shader compilation, constant-buffer reflection and blend-mode state controls for formats 1 and 4. RGB and RGBA equations are implemented. Raster replay stops at the earlier mip-chain control with GL_INVALID_OPERATION and DXGI_ERROR_NOT_FOUND before blend assertions; blend pixels and native qualification remain open. Luminance upload into RGB storage does not qualify luminance internal formats."
     },
     {
       "api": "OpenGL",
       "name": "glTexEnviv",
-      "description": "Current-source direct ICD Wine replay passed vector integer GL_TEXTURE_ENV_COLOR normalization, display-list copying and GL_TEXTURE_BIT save/restore. Public WGL routing and native pixels remain unqualified."
+      "description": "Current-source direct ICD Wine replay passed vector integer GL_TEXTURE_ENV_COLOR normalization, display-list copying and GL_TEXTURE_BIT save/restore. Public WGL routing and native pixels remain unqualified. Current-source Werror builds and private Wine replay passed 112 production pixel-shader compilations, vertex-shader compilation, constant-buffer reflection and blend-mode state controls for formats 1 and 4. RGB and RGBA equations are implemented. Raster replay stops at the earlier mip-chain control with GL_INVALID_OPERATION and DXGI_ERROR_NOT_FOUND before blend assertions; blend pixels and native qualification remain open. Luminance upload into RGB storage does not qualify luminance internal formats."
     },
     {
       "api": "OpenGL",

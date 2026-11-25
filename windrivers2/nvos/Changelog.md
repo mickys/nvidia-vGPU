@@ -1,5 +1,13 @@
 # Changelog
 
+## OpenGL · GL_BLEND texture environment shaders
+
+Commit timestamp: 2026-11-25T03:24:33+02:00 · 2026-11-25 03:24:33 EET (UTC+02:00) · `f53f92c`
+
+Current-source Werror builds and private Wine replay passed 112 production pixel-shader compilations, vertex-shader compilation, constant-buffer reflection and blend-mode state controls for formats 1 and 4. RGB and RGBA equations are implemented. Raster replay stops at the earlier mip-chain control with GL_INVALID_OPERATION and DXGI_ERROR_NOT_FOUND before blend assertions; blend pixels and native qualification remain open. Luminance upload into RGB storage does not qualify luminance internal formats.
+
+Reviewed patch SHA-256 `e0957825ad96c7e862ff01e68655e1428c48bc4f1d41dcfd279fee650c2f8434`; independent review `plan5-review-036`. Code commit `f53f92c0ab5d993b54033006baaed93a4d11f6e2`.
+
 ## OpenGL · Edge-flag client arrays
 
 Commit timestamp: 2026-11-25T03:17:58+02:00 · 2026-11-25 03:17:58 EET (UTC+02:00) · `04e4c0e`
