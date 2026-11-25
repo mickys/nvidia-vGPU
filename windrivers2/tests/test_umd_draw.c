@@ -3289,6 +3289,13 @@ static void test_d3d11_resource_slots(D3D10DDI_HDEVICE handle,
     assert(table.pfnCalcPrivateUnorderedAccessViewSize(handle, &r32_float_view) == sizeof(state));
     r32_float_view.Buffer.NumElements = 9;
     assert(table.pfnCalcPrivateUnorderedAccessViewSize(handle, &r32_float_view) == (SIZE_T)-1);
+    D3D11DDIARG_CREATEUNORDEREDACCESSVIEW r16_uint_view = uav;
+    r16_uint_view.Format = DXGI_FORMAT_R16_UINT;
+    r16_uint_view.Buffer.FirstElement = 30;
+    r16_uint_view.Buffer.NumElements = 2;
+    assert(table.pfnCalcPrivateUnorderedAccessViewSize(handle, &r16_uint_view) == sizeof(state));
+    r16_uint_view.Buffer.NumElements = 3;
+    assert(table.pfnCalcPrivateUnorderedAccessViewSize(handle, &r16_uint_view) == (SIZE_T)-1);
     D3D11DDIARG_CREATEUNORDEREDACCESSVIEW rgba_uint_view = uav;
     rgba_uint_view.Format = DXGI_FORMAT_R32G32B32A32_UINT;
     rgba_uint_view.Buffer.FirstElement = 1;
@@ -4077,6 +4084,14 @@ int main(int argc, char **argv)
         printf("LoadedUmdPath=%s\n", loaded);
         test_d3d11_clear_uav_uint();
         test_d3d11_clear_uav_float();
+        assert(FreeLibrary(umd));
+        return 0;
+    }
+    if (argc == 3 && !strcmp(argv[1], "--d3d11-uav-create")) {
+        HMODULE umd = LoadLibraryExA(argv[2], NULL,
+            LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32);
+        if (!umd) return 2;
+        test_d3d11_uav_r16_creation();
         assert(FreeLibrary(umd));
         return 0;
     }
