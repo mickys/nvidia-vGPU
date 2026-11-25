@@ -3,6 +3,7 @@
 #include <GL/glext.h>
 #include <GL/wglext.h>
 #include <d3d11.h>
+#include <d3d11_1.h>
 #include <d3dcompiler.h>
 #include <dxgi.h>
 #include <cmath>
@@ -259,6 +260,9 @@ static_assert(offsetof(FragmentConstants, env_color) == 176);
 static_assert(offsetof(FragmentConstants, line_pattern) == 192);
 static_assert(sizeof(FragmentConstants) == 208);
 
+struct LogicConstants { GLuint operation, padding[3]; };
+static_assert(sizeof(LogicConstants) == 16);
+
 bool owns_monitor(IDXGIAdapter1 *adapter, HMONITOR monitor)
 {
     if (!monitor)
@@ -350,7 +354,7 @@ enum class TextureMode : unsigned { none, modulate, decal, replace_rgba, replace
 
 using StipplePattern = std::array<GLuint, 32>;
 
-enum class ListOp { line_stipple, front_face, depth_range, polygon_offset, polygon_mode, point_size, line_width, edge_flag, polygon_stipple, begin, end, vertex, rectangle, raster_position, bitmap, translate, normal, color, material, shade, call, call_offset, list_base, enable, disable, alpha_func, blend_func, init_names, load_name, pop_name, push_name, pass_through, draw_pixels, copy_pixels,
+enum class ListOp { line_stipple, front_face, depth_range, polygon_offset, polygon_mode, point_size, line_width, edge_flag, polygon_stipple, begin, end, vertex, rectangle, raster_position, bitmap, translate, normal, color, material, shade, call, call_offset, list_base, enable, disable, alpha_func, blend_func, logic_op, init_names, load_name, pop_name, push_name, pass_through, draw_pixels, copy_pixels,
                     tex_coord, bind_texture, tex_env, texture_upload, array_draw, fog, hint,
                     fog_coord, push_attrib, pop_attrib, color_material, light_model, light, clip_plane, tex_gen_mode,
                     copy_texture_image, copy_texture_subimage,
@@ -580,7 +584,7 @@ struct TexGen {
 
 constexpr unsigned max_attrib_depth = 16;
 constexpr GLenum saved_enables[] = {GL_TEXTURE_1D, GL_TEXTURE_2D, GL_DEPTH_TEST, GL_FRAMEBUFFER_SRGB,
-    GL_BLEND, GL_ALPHA_TEST, GL_FOG, GL_LIGHTING, GL_NORMALIZE, GL_CULL_FACE, GL_COLOR_MATERIAL, GL_CLIP_PLANE0, GL_CLIP_PLANE1, GL_CLIP_PLANE2,
+    GL_COLOR_LOGIC_OP, GL_INDEX_LOGIC_OP, GL_BLEND, GL_ALPHA_TEST, GL_FOG, GL_LIGHTING, GL_NORMALIZE, GL_CULL_FACE, GL_COLOR_MATERIAL, GL_CLIP_PLANE0, GL_CLIP_PLANE1, GL_CLIP_PLANE2,
     GL_CLIP_PLANE3, GL_CLIP_PLANE4, GL_CLIP_PLANE5,
     GL_TEXTURE_GEN_S, GL_TEXTURE_GEN_T, GL_SCISSOR_TEST, GL_STENCIL_TEST, GL_POLYGON_STIPPLE,
     GL_POLYGON_OFFSET_FILL, GL_LINE_STIPPLE, GL_MAP1_COLOR_4, GL_MAP1_INDEX, GL_MAP1_NORMAL,
@@ -706,8 +710,8 @@ std::array<EvaluatorMap2, ARRAYSIZE(map2_components)> initial_maps2()
 
 struct ServerAttrib {
     GLfloat color_clear_value[4];
-    bool blend;
-    GLenum blend_src, blend_dst;
+    bool blend, color_logic_op, index_logic_op;
+    GLenum blend_src, blend_dst, logic_op;
     GLfloat accum_clear_value[4];
     GLfloat color_index;
     GLfloat point_size;
@@ -938,8 +942,12 @@ struct DrawableStorage {
     ID3D11BlendState *blend_state = nullptr;
     ID3D11DepthStencilState *depth_state = nullptr;
     ID3D11VertexShader *vs = nullptr;
-    ID3D11PixelShader *pixel_shaders[3][2][2][2][2][2][2][3][2][static_cast<unsigned>(TextureMode::count)] = {};
-    ID3D11Buffer *fragment_buffer = nullptr;
+    ID3D11PixelShader *pixel_shaders[3][2][2][2][2][2][2][2][3][2][static_cast<unsigned>(TextureMode::count)] = {};
+    ID3D11Buffer *fragment_buffer = nullptr, *logic_buffer = nullptr;
+    ID3D11Texture2D *logic_snapshot = nullptr;
+    ID3D11ShaderResourceView *logic_snapshot_view = nullptr;
+    UINT logic_snapshot_width = 0, logic_snapshot_height = 0;
+    bool logic_support_checked = false, logic_op_native = false;
     ID3D11ShaderResourceView *sample_view[2] = {};
     ID3D11SamplerState *samplers[128] = {};
     FLOAT sampler_borders[128][4] = {};
@@ -968,6 +976,74 @@ struct DrawableStorage {
         blend_state = nullptr;
     }
 
+    bool native_logic_op_supported()
+    {
+        if (logic_support_checked)
+            return logic_op_native;
+        logic_support_checked = true;
+        ID3D11Device1 *device1 = nullptr;
+        if (!device || FAILED(device->QueryInterface(__uuidof(ID3D11Device1),
+                reinterpret_cast<void **>(&device1))))
+            return false;
+        D3D11_FEATURE_DATA_D3D11_OPTIONS options = {};
+        D3D11_FEATURE_DATA_FORMAT_SUPPORT2 support = {};
+        support.InFormat = DXGI_FORMAT_R8G8B8A8_UNORM;
+        const HRESULT options_hr = device1->CheckFeatureSupport(D3D11_FEATURE_D3D11_OPTIONS,
+            &options, sizeof(options));
+        const HRESULT format_hr = device1->CheckFeatureSupport(D3D11_FEATURE_FORMAT_SUPPORT2,
+            &support, sizeof(support));
+        logic_op_native = SUCCEEDED(options_hr) && SUCCEEDED(format_hr) &&
+            options.OutputMergerLogicOp &&
+            (support.OutFormatSupport2 & D3D11_FORMAT_SUPPORT2_OUTPUT_MERGER_LOGIC_OP);
+        device1->Release();
+        return logic_op_native;
+    }
+
+    HRESULT acquire_logic_snapshot()
+    {
+        if (!target)
+            return E_FAIL;
+        D3D11_TEXTURE2D_DESC target_desc = {};
+        target->GetDesc(&target_desc);
+        if (target_desc.Format != DXGI_FORMAT_R8G8B8A8_UNORM || target_desc.SampleDesc.Count != 1)
+            return DXGI_ERROR_UNSUPPORTED;
+        UINT uint_format_support = 0;
+        const HRESULT support_hr = device->CheckFormatSupport(DXGI_FORMAT_R8G8B8A8_UINT,
+            &uint_format_support);
+        if (FAILED(support_hr) || !(uint_format_support & D3D11_FORMAT_SUPPORT_SHADER_LOAD))
+            return DXGI_ERROR_UNSUPPORTED;
+        if (logic_snapshot && logic_snapshot_width == target_desc.Width &&
+            logic_snapshot_height == target_desc.Height)
+            return S_OK;
+        if (logic_snapshot_view) logic_snapshot_view->Release();
+        if (logic_snapshot) logic_snapshot->Release();
+        logic_snapshot_view = nullptr;
+        logic_snapshot = nullptr;
+        D3D11_TEXTURE2D_DESC snapshot_desc = target_desc;
+        snapshot_desc.Format = DXGI_FORMAT_R8G8B8A8_TYPELESS;
+        snapshot_desc.Usage = D3D11_USAGE_DEFAULT;
+        snapshot_desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+        snapshot_desc.CPUAccessFlags = 0;
+        snapshot_desc.MiscFlags = 0;
+        HRESULT hr = device->CreateTexture2D(&snapshot_desc, nullptr, &logic_snapshot);
+        if (FAILED(hr))
+            return hr;
+        D3D11_SHADER_RESOURCE_VIEW_DESC view_desc = {};
+        view_desc.Format = DXGI_FORMAT_R8G8B8A8_UINT;
+        view_desc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+        view_desc.Texture2D.MostDetailedMip = 0;
+        view_desc.Texture2D.MipLevels = 1;
+        hr = device->CreateShaderResourceView(logic_snapshot, &view_desc, &logic_snapshot_view);
+        if (FAILED(hr)) {
+            logic_snapshot->Release();
+            logic_snapshot = nullptr;
+            return hr;
+        }
+        logic_snapshot_width = target_desc.Width;
+        logic_snapshot_height = target_desc.Height;
+        return S_OK;
+    }
+
     void discard_depth()
     {
         if (depth_state) depth_state->Release();
@@ -988,6 +1064,11 @@ struct DrawableStorage {
 
     void release_buffers()
     {
+        if (logic_snapshot_view) logic_snapshot_view->Release();
+        if (logic_snapshot) logic_snapshot->Release();
+        logic_snapshot_view = nullptr;
+        logic_snapshot = nullptr;
+        logic_snapshot_width = logic_snapshot_height = 0;
         if (depth_view) depth_view->Release();
         if (stencil_readback) stencil_readback->Release();
         if (srgb_view) srgb_view->Release();
@@ -1021,7 +1102,8 @@ struct DrawableStorage {
             for (auto &alpha : stipple_variants)
                 for (auto &facing : alpha)
                     for (auto &variants : facing)
-                        for (auto &texture_dimensions : variants)
+                        for (auto &logic_variants : variants)
+                            for (auto &texture_dimensions : logic_variants)
                             for (auto &clamp_s : texture_dimensions)
                                 for (auto &clamp_t : clamp_s)
                                     for (auto &minification : clamp_t)
@@ -1029,6 +1111,9 @@ struct DrawableStorage {
                                             for (auto *&shader : magnification)
                                                 if (auto *object = std::exchange(shader, nullptr)) object->Release();
         if (auto *object = std::exchange(fragment_buffer, nullptr)) object->Release();
+        if (auto *object = std::exchange(logic_buffer, nullptr)) object->Release();
+        logic_support_checked = false;
+        logic_op_native = false;
         for (auto *&view : sample_view) if (auto *object = std::exchange(view, nullptr)) object->Release();
         for (auto *&sampler : samplers)
             if (auto *object = std::exchange(sampler, nullptr)) object->Release();
@@ -1202,6 +1287,8 @@ struct Context {
     bool blend_dirty = false, depth_dirty = false, biased_raster_dirty = false;
     bool swapping = false; // Pins this association under contexts_lock.
     bool framebuffer_srgb = false, blend = false;
+    bool color_logic_op = false, index_logic_op = false;
+    GLenum logic_op = GL_COPY;
     bool stipple_enabled = false, line_stipple_enabled = false;
     unsigned line_counter = 0;
     GLint line_stipple_factor = 1;
@@ -1304,6 +1391,8 @@ struct Context {
         case GL_SCISSOR_TEST: return &scissor.enabled;
         case GL_FRAMEBUFFER_SRGB: return &framebuffer_srgb;
         case GL_BLEND: return &blend;
+        case GL_COLOR_LOGIC_OP: return &color_logic_op;
+        case GL_INDEX_LOGIC_OP: return &index_logic_op;
         case GL_POLYGON_STIPPLE: return &stipple_enabled;
         case GL_LINE_STIPPLE: return &line_stipple_enabled;
         case GL_POLYGON_OFFSET_FILL: return &polygon_offset.enabled;
@@ -1649,7 +1738,7 @@ struct Context {
         return acquire_buffers();
     }
 
-    bool initialize_draw(ID3D11PixelShader **shader = nullptr, TextureMode texture_mode = TextureMode::none, bool two_sided_draw = false, bool use_fog = true, bool alpha_test_draw = false, bool stippled = false, bool line_stippled = false, bool texture_1d = false, bool clamp_s = false, bool clamp_t = false, unsigned min_linear = 0, bool mag_linear = false)
+    bool initialize_draw(ID3D11PixelShader **shader = nullptr, TextureMode texture_mode = TextureMode::none, bool two_sided_draw = false, bool use_fog = true, bool alpha_test_draw = false, bool stippled = false, bool line_stippled = false, bool texture_1d = false, bool clamp_s = false, bool clamp_t = false, unsigned min_linear = 0, bool mag_linear = false, bool logic_fallback_draw = false)
     {
         HMODULE compiler = LoadLibraryExW(L"d3dcompiler_47.dll", nullptr,
                                           LOAD_LIBRARY_SEARCH_SYSTEM32);
@@ -1667,6 +1756,8 @@ struct Context {
             "cbuffer Fragment : register(b0) { float4 fogColor; float scale, offset, density, mode;"
             " float explicitCoord, alphaFunc, alphaRef; uint height; uint4 pattern[8]; float4 envColor;"
             " uint linePattern, lineFactor, lineEnabled, textureFormat; };"
+            "Texture2D<uint4> previousColor : register(t1);"
+            "cbuffer Logic : register(b1) { uint logicOperation; uint3 logicPadding; };"
             "float4 shade(float4 c, float fogCoord, float2 position, float2 lineOrigin, float2 lineDirection, uint linePhase) {\n"
             "#if STIPPLE\n"
             " uint y = (height - 1u - (uint)position.y) & 31u;"
@@ -1703,6 +1794,19 @@ struct Context {
             " float f = mode == 9729 ? z * scale + offset"
             "   : exp(mode == 2048 ? -d : -d*d);"
             " c.rgb = lerp(fogColor.rgb, c.rgb, saturate(f));\n"
+            "#endif\n"
+            "#if LOGIC_FALLBACK\n"
+            // The canonical GL operation indices are the four-bit truth table
+            // in (source,destination) order 11,10,01,00. A straight-line Boolean
+            // form also avoids compiler SSA failures after stipple discard.
+            " uint4 logicSource = (uint4)floor(saturate(c) * 255.0 + 0.5);"
+            " uint4 logicDestination = previousColor.Load(int3((int2)position, 0));"
+            " uint4 invertedSource=~logicSource&255u, invertedDestination=~logicDestination&255u;"
+            " uint4 logicResult=(logicSource&logicDestination&(0u-(logicOperation&1u)))"
+            " |(logicSource&invertedDestination&(0u-((logicOperation>>1)&1u)))"
+            " |(invertedSource&logicDestination&(0u-((logicOperation>>2)&1u)))"
+            " |(invertedSource&invertedDestination&(0u-((logicOperation>>3)&1u)));"
+            " c=(float4)logicResult * (1.0/255.0);\n"
             "#endif\n"
             " return c; }\n"
             "#if TWO_SIDED\n"
@@ -1783,14 +1887,16 @@ struct Context {
                 {"CLAMP_T", clamp_t ? "1" : "0"},
                 {"MIN_LINEAR", min_linear == 1 ? "1" : "0"},
                 {"HALF_CROSSOVER", min_linear == 2 && mag_linear ? "1" : "0"},
-                {"MAG_LINEAR", mag_linear ? "1" : "0"}, {nullptr, nullptr}
+                {"MAG_LINEAR", mag_linear ? "1" : "0"}, {"LOGIC_FALLBACK", logic_fallback_draw ? "1" : "0"}, {nullptr, nullptr}
             };
             ID3DBlob *pixel = nullptr;
-            const bool ok = compile &&
-                SUCCEEDED(compile(source, sizeof(source) - 1, nullptr, macros, nullptr,
-                                  entries[static_cast<unsigned>(texture_mode)], "ps_4_0", 0, 0, &pixel, nullptr)) &&
-                SUCCEEDED(drawable->device->CreatePixelShader(pixel->GetBufferPointer(),
-                          pixel->GetBufferSize(), nullptr, shader));
+            HRESULT pixel_hr = compile ? compile(source, sizeof(source) - 1, nullptr, macros, nullptr,
+                entries[static_cast<unsigned>(texture_mode)], "ps_4_0", 0, 0, &pixel, nullptr) : E_FAIL;
+            if (SUCCEEDED(pixel_hr))
+                pixel_hr = drawable->device->CreatePixelShader(pixel->GetBufferPointer(),
+                    pixel->GetBufferSize(), nullptr, shader);
+            const bool ok = SUCCEEDED(pixel_hr);
+            if (!ok) SetLastError(static_cast<DWORD>(pixel_hr));
             if (pixel) pixel->Release();
             FreeLibrary(compiler);
             return ok;
@@ -1813,9 +1919,9 @@ struct Context {
         vertices_desc.Usage = D3D11_USAGE_DYNAMIC;
         vertices_desc.BindFlags = D3D11_BIND_VERTEX_BUFFER;
         vertices_desc.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
-        const bool ok = compile &&
-            SUCCEEDED(compile(source, sizeof(source) - 1, nullptr, nullptr, nullptr,
-                              "vs", "vs_4_0", 0, 0, &vertex, nullptr)) &&
+        const HRESULT vertex_hr = compile ? compile(source, sizeof(source) - 1, nullptr, nullptr, nullptr,
+                              "vs", "vs_4_0", 0, 0, &vertex, nullptr) : E_FAIL;
+        const bool ok = SUCCEEDED(vertex_hr) &&
             SUCCEEDED(drawable->device->CreateVertexShader(vertex->GetBufferPointer(),
                       vertex->GetBufferSize(), nullptr, &drawable->vs)) &&
             SUCCEEDED(drawable->device->CreateInputLayout(elements, ARRAYSIZE(elements),
@@ -1832,7 +1938,7 @@ HRESULT Context::draw_clear(const D3D11_RECT &rect, bool color_clear, UINT aspec
     if (!prepare_draw_shaders())
         return E_FAIL;
     // Use the untextured, unfogged color shader for a scissored color clear.
-    auto *&shader = drawable->pixel_shaders[0][0][0][0][0][0][0][0][0][0];
+    auto *&shader = drawable->pixel_shaders[0][0][0][0][0][0][0][0][0][0][0];
     if (color_clear && !shader && !initialize_draw(&shader, TextureMode::none, false, false))
         return E_FAIL;
 
@@ -2334,6 +2440,40 @@ constexpr BlendFactor blend_factor(GLenum factor)
     }
 }
 
+GLuint logic_operation_index(GLenum operation)
+{
+    switch (operation) {
+    case GL_CLEAR: return 0; case GL_AND: return 1; case GL_AND_REVERSE: return 2;
+    case GL_COPY: return 3; case GL_AND_INVERTED: return 4; case GL_NOOP: return 5;
+    case GL_XOR: return 6; case GL_OR: return 7; case GL_NOR: return 8;
+    case GL_EQUIV: return 9; case GL_INVERT: return 10; case GL_OR_REVERSE: return 11;
+    case GL_COPY_INVERTED: return 12; case GL_OR_INVERTED: return 13; case GL_NAND: return 14;
+    default: return 15;
+    }
+}
+
+D3D11_LOGIC_OP d3d_logic_operation(GLenum operation)
+{
+    switch (operation) {
+    case GL_CLEAR: return D3D11_LOGIC_OP_CLEAR;
+    case GL_AND: return D3D11_LOGIC_OP_AND;
+    case GL_AND_REVERSE: return D3D11_LOGIC_OP_AND_REVERSE;
+    case GL_COPY: return D3D11_LOGIC_OP_COPY;
+    case GL_AND_INVERTED: return D3D11_LOGIC_OP_AND_INVERTED;
+    case GL_NOOP: return D3D11_LOGIC_OP_NOOP;
+    case GL_XOR: return D3D11_LOGIC_OP_XOR;
+    case GL_OR: return D3D11_LOGIC_OP_OR;
+    case GL_NOR: return D3D11_LOGIC_OP_NOR;
+    case GL_EQUIV: return D3D11_LOGIC_OP_EQUIV;
+    case GL_INVERT: return D3D11_LOGIC_OP_INVERT;
+    case GL_OR_REVERSE: return D3D11_LOGIC_OP_OR_REVERSE;
+    case GL_COPY_INVERTED: return D3D11_LOGIC_OP_COPY_INVERTED;
+    case GL_OR_INVERTED: return D3D11_LOGIC_OP_OR_INVERTED;
+    case GL_NAND: return D3D11_LOGIC_OP_NAND;
+    default: return D3D11_LOGIC_OP_SET;
+    }
+}
+
 HRESULT Context::acquire_blend_state()
 {
     if (blend_dirty) {
@@ -2342,9 +2482,29 @@ HRESULT Context::acquire_blend_state()
     }
     if (drawable->blend_state)
         return S_OK;
+    const bool logic_enabled = color_logic_op &&
+        !(framebuffer_srgb && srgb_capable(pixel_format));
+    if (logic_enabled && drawable->native_logic_op_supported()) {
+        ID3D11Device1 *device1 = nullptr;
+        const HRESULT query_hr = drawable->device->QueryInterface(__uuidof(ID3D11Device1),
+            reinterpret_cast<void **>(&device1));
+        if (FAILED(query_hr))
+            return query_hr;
+        D3D11_BLEND_DESC1 desc = {};
+        desc.RenderTarget[0].LogicOpEnable = TRUE;
+        desc.RenderTarget[0].LogicOp = d3d_logic_operation(logic_op);
+        desc.RenderTarget[0].RenderTargetWriteMask = color_write_mask;
+        ID3D11BlendState1 *state1 = nullptr;
+        const HRESULT hr = device1->CreateBlendState1(&desc, &state1);
+        device1->Release();
+        if (SUCCEEDED(hr))
+            drawable->blend_state = state1;
+        return hr;
+    }
     const auto src = blend_factor(blend_src), dst = blend_factor(blend_dst);
     D3D11_BLEND_DESC desc = {};
-    desc.RenderTarget[0] = {blend, src.rgb, dst.rgb, D3D11_BLEND_OP_ADD,
+    const bool blend_enabled = blend && !color_logic_op;
+    desc.RenderTarget[0] = {blend_enabled, src.rgb, dst.rgb, D3D11_BLEND_OP_ADD,
         src.alpha, dst.alpha, D3D11_BLEND_OP_ADD, color_write_mask};
     return drawable->device->CreateBlendState(&desc, &drawable->blend_state);
 }
@@ -2835,6 +2995,7 @@ void APIENTRY get_state(GLenum name, Scalar *values)
             store(0, current->alpha_test.ref);
         break;
     case GL_BLEND_SRC: store(0, current->blend_src); break;
+    case GL_LOGIC_OP_MODE: store(0, current->logic_op); break;
     case GL_BLEND_DST: store(0, current->blend_dst); break;
     case GL_LIST_BASE: store(0, current->list_base); break;
     case GL_LIST_INDEX: store(0, current->compiling); break;
@@ -6587,6 +6748,9 @@ bool submit_vertex_pass(DrawKind kind, GLenum mode, GLenum culled_face, bool ass
         ((outline && mode == GL_LINE) || (!polygons && primitive != GL_POINTS));
     const bool stippled = polygon_stippled || line_stippled;
     const unsigned stipple_kind = line_stippled ? 2 : polygon_stippled ? 1 : 0;
+    const bool logic_fallback = current->color_logic_op && current->draw_buffer != GL_NONE &&
+        current->color_write_mask && !(current->framebuffer_srgb && srgb_capable(current->pixel_format)) &&
+        !current->drawable->native_logic_op_supported();
     const bool texture_1d = texture_target == GL_TEXTURE_1D;
     const auto &selected_texture = texture_target == GL_NONE ? current->texture(GL_TEXTURE_2D) : current->texture(texture_target);
     const bool clamp_s = srv && selected_texture.wrap_s == GL_CLAMP;
@@ -6595,10 +6759,31 @@ bool submit_vertex_pass(DrawKind kind, GLenum mode, GLenum culled_face, bool ass
         (selected_texture.min_filter == GL_LINEAR || selected_texture.min_filter == GL_LINEAR_MIPMAP_NEAREST || selected_texture.min_filter == GL_LINEAR_MIPMAP_LINEAR) ? 1u :
         (selected_texture.min_filter == GL_NEAREST_MIPMAP_NEAREST || selected_texture.min_filter == GL_NEAREST_MIPMAP_LINEAR) ? 2u : 0u;
     const bool sample_mag_linear = srv && selected_texture.mag_filter == GL_LINEAR;
-    auto &shader = current->drawable->pixel_shaders[stipple_kind][alpha.enabled][two_sided][current->fog_enabled][texture_1d][clamp_s][clamp_t][sample_min_linear][sample_mag_linear][static_cast<unsigned>(texture_mode)];
-    if (!shader && !current->initialize_draw(&shader, texture_mode, two_sided, true, alpha.enabled, polygon_stippled, line_stippled, texture_1d, clamp_s, clamp_t, sample_min_linear, sample_mag_linear)) {
+    auto &shader = current->drawable->pixel_shaders[stipple_kind][alpha.enabled][two_sided][current->fog_enabled][logic_fallback][texture_1d][clamp_s][clamp_t][sample_min_linear][sample_mag_linear][static_cast<unsigned>(texture_mode)];
+    if (!shader && !current->initialize_draw(&shader, texture_mode, two_sided, true, alpha.enabled, polygon_stippled, line_stippled, texture_1d, clamp_s, clamp_t, sample_min_linear, sample_mag_linear, logic_fallback)) {
         set_error(GL_INVALID_OPERATION);
         return false;
+    }
+    if (logic_fallback) {
+        const HRESULT snapshot_hr = current->drawable->acquire_logic_snapshot();
+        if (FAILED(snapshot_hr)) {
+            SetLastError(static_cast<DWORD>(snapshot_hr));
+            set_error(snapshot_hr == E_OUTOFMEMORY ? GL_OUT_OF_MEMORY : GL_INVALID_OPERATION);
+            return false;
+        }
+        if (!current->drawable->logic_buffer) {
+            D3D11_BUFFER_DESC desc = {};
+            desc.ByteWidth = sizeof(LogicConstants);
+            desc.Usage = D3D11_USAGE_DEFAULT;
+            desc.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+            const HRESULT buffer_hr = current->drawable->device->CreateBuffer(&desc, nullptr,
+                &current->drawable->logic_buffer);
+            if (FAILED(buffer_hr)) {
+                SetLastError(static_cast<DWORD>(buffer_hr));
+                set_error(buffer_hr == E_OUTOFMEMORY ? GL_OUT_OF_MEMORY : GL_INVALID_OPERATION);
+                return false;
+            }
+        }
     }
     if (srv || current->fog_enabled || alpha.enabled || stippled || texture_mode==TextureMode::blend_rgb || texture_mode==TextureMode::blend_rgba || texture_mode==TextureMode::blend_intensity) {
         if (!current->drawable->fragment_buffer) {
@@ -7007,7 +7192,7 @@ bool submit_vertex_pass(DrawKind kind, GLenum mode, GLenum culled_face, bool ass
         const auto rect = current->drawable_scissor();
         dc->RSSetScissorRects(1, &rect);
     }
-    const bool custom_blend = current->blend || current->color_write_mask != D3D11_COLOR_WRITE_ENABLE_ALL;
+    const bool custom_blend = current->blend || current->color_logic_op || current->color_write_mask != D3D11_COLOR_WRITE_ENABLE_ALL;
     if (custom_blend) {
         const HRESULT hr = current->acquire_blend_state();
         if (FAILED(hr)) {
@@ -7019,7 +7204,9 @@ bool submit_vertex_pass(DrawKind kind, GLenum mode, GLenum culled_face, bool ass
     dc->OMSetBlendState(custom_blend ? current->drawable->blend_state : nullptr, nullptr, UINT_MAX);
     auto *view = current->draw_buffer != GL_NONE ? current->color_view() : nullptr;
     const bool stencil_active = current->stencil.enabled && current->has_stencil();
-    if (current->drawable->depth_view && (current->depth_test || stencil_active)) {
+    auto *depth_view = current->drawable->depth_view && (current->depth_test || stencil_active) ?
+        current->drawable->depth_view : nullptr;
+    if (depth_view) {
         const HRESULT hr = current->acquire_depth_state();
         if (FAILED(hr)) {
             SetLastError(static_cast<DWORD>(hr));
@@ -7027,13 +7214,60 @@ bool submit_vertex_pass(DrawKind kind, GLenum mode, GLenum culled_face, bool ass
             return false;
         }
         dc->OMSetDepthStencilState(current->drawable->depth_state, current->stencil.ref);
-        dc->OMSetRenderTargets(view ? 1 : 0, view ? &view : nullptr, current->drawable->depth_view);
-    } else {
-        if (current->has_depth())
-            dc->OMSetDepthStencilState(nullptr, 0);
-        dc->OMSetRenderTargets(view ? 1 : 0, view ? &view : nullptr, nullptr);
+    } else if (current->has_depth()) {
+        dc->OMSetDepthStencilState(nullptr, 0);
     }
-    dc->Draw(count, 0);
+    dc->OMSetRenderTargets(view ? 1 : 0, view ? &view : nullptr, depth_view);
+    ID3D11Buffer *logic_buffer = logic_fallback ? current->drawable->logic_buffer : nullptr;
+    dc->PSSetConstantBuffers(1, 1, &logic_buffer);
+    if (logic_fallback) {
+        const LogicConstants constants = {logic_operation_index(current->logic_op), {0, 0, 0}};
+        dc->UpdateSubresource(current->drawable->logic_buffer, 0, nullptr, &constants, 0, 0);
+        ID3D11ShaderResourceView *previous_view = current->drawable->logic_snapshot_view;
+        ID3D11ShaderResourceView *null_view = nullptr;
+        dc->PSSetShaderResources(1, 1, &null_view);
+        // Select the smallest independent raster unit. GL_LINE_STRIP is emitted
+        // as ordered half-open segments so the shared endpoint has one owner.
+        UINT group = 0, step = 0;
+        D3D11_PRIMITIVE_TOPOLOGY fallback_topology = topology;
+        if (kind == DrawKind::rectangle || (primitive == GL_POLYGON && mode == GL_FILL)) {
+            group = step = count;
+        } else if (wide_line_draw || (primitive == GL_POINTS && count > vertices)) {
+            group = step = 6;
+        } else {
+            switch (topology) {
+            case D3D11_PRIMITIVE_TOPOLOGY_POINTLIST: group = step = 1; break;
+            case D3D11_PRIMITIVE_TOPOLOGY_LINELIST: group = step = 2; break;
+            case D3D11_PRIMITIVE_TOPOLOGY_LINESTRIP:
+                group = 2; step = 1; fallback_topology = D3D11_PRIMITIVE_TOPOLOGY_LINELIST; break;
+            case D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST: group = step = 3; break;
+            default:
+                set_error(GL_INVALID_OPERATION);
+                return false;
+            }
+        }
+        if (!group || !step || count < group ||
+            (fallback_topology != D3D11_PRIMITIVE_TOPOLOGY_LINESTRIP && count % step)) {
+            set_error(GL_INVALID_OPERATION);
+            return false;
+        }
+        dc->IASetPrimitiveTopology(fallback_topology);
+        ID3D11ShaderResourceView *previous = previous_view;
+        dc->PSSetShaderResources(1, 1, &previous);
+        for (UINT first = 0; first + group <= count; first += step) {
+            // Immediate-context ordering guarantees the preceding draw's color
+            // and depth/stencil writes complete before this destination snapshot.
+            dc->PSSetShaderResources(1, 1, &null_view);
+            dc->OMSetRenderTargets(0, nullptr, nullptr);
+            dc->CopyResource(current->drawable->logic_snapshot, current->drawable->target);
+            dc->OMSetRenderTargets(view ? 1 : 0, view ? &view : nullptr, depth_view);
+            dc->PSSetShaderResources(1, 1, &previous);
+            dc->Draw(group, first);
+        }
+        dc->PSSetShaderResources(1, 1, &null_view);
+    } else {
+        dc->Draw(count, 0);
+    }
     current->drawable->has_pixels |= view && current->color_write_mask;
     return true;
 }
@@ -7629,7 +7863,8 @@ void APIENTRY set_capability(GLenum capability)
     *state = enabled;
     if (capability == GL_DEPTH_TEST || capability == GL_STENCIL_TEST)
         current->invalidate_depth_state();
-    if (capability == GL_BLEND)
+    if (capability == GL_BLEND || capability == GL_COLOR_LOGIC_OP ||
+        (capability == GL_FRAMEBUFFER_SRGB && current->color_logic_op))
         current->invalidate_blend_state();
     if (capability == GL_COLOR_MATERIAL && enabled)
         update_color_material();
@@ -7694,6 +7929,26 @@ void APIENTRY blend_func(GLenum src, GLenum dst)
     if (src != current->blend_src || dst != current->blend_dst) {
         current->blend_src = src;
         current->blend_dst = dst;
+        current->invalidate_blend_state();
+    }
+}
+
+void APIENTRY logic_op(GLenum operation)
+{
+    if (!outside_primitive())
+        return;
+    switch (operation) {
+    case GL_CLEAR: case GL_AND: case GL_AND_REVERSE: case GL_COPY:
+    case GL_AND_INVERTED: case GL_NOOP: case GL_XOR: case GL_OR:
+    case GL_NOR: case GL_EQUIV: case GL_INVERT: case GL_OR_REVERSE:
+    case GL_COPY_INVERTED: case GL_OR_INVERTED: case GL_NAND: case GL_SET:
+        break;
+    default: set_error(GL_INVALID_ENUM); return;
+    }
+    if (record_list_command({ListOp::logic_op, operation}))
+        return;
+    if (current->logic_op != operation) {
+        current->logic_op = operation;
         current->invalidate_blend_state();
     }
 }
@@ -8852,6 +9107,9 @@ void APIENTRY push_attrib(GLbitfield mask)
     if (mask & GL_COLOR_BUFFER_BIT) {
         std::copy_n(current->color, 4, saved.color_clear_value);
         saved.blend = current->blend;
+        saved.color_logic_op = current->color_logic_op;
+        saved.index_logic_op = current->index_logic_op;
+        saved.logic_op = current->logic_op;
         saved.blend_src = current->blend_src;
         saved.blend_dst = current->blend_dst;
         saved.index_write_mask = current->index_write_mask;
@@ -8966,6 +9224,9 @@ void APIENTRY pop_attrib()
     if (saved.mask & GL_COLOR_BUFFER_BIT) {
         std::copy_n(saved.color_clear_value, 4, current->color);
         current->blend = saved.blend;
+        current->color_logic_op = saved.color_logic_op;
+        current->index_logic_op = saved.index_logic_op;
+        current->logic_op = saved.logic_op;
         current->blend_src = saved.blend_src;
         current->blend_dst = saved.blend_dst;
         current->index_write_mask = saved.index_write_mask;
@@ -9167,6 +9428,7 @@ void replay_list(GLuint name)
             break;
         case ListOp::alpha_func: alpha_func(command.first, v[0]); break;
         case ListOp::blend_func: blend_func(command.first, command.second); break;
+        case ListOp::logic_op: logic_op(command.first); break;
         case ListOp::tex_coord: tex_coord4f(v[0], v[1], v[2], v[3]); break;
         case ListOp::prioritize_textures:
             prioritize_textures(command.first, reinterpret_cast<const GLuint *>(command.bitmap.get()),
@@ -9939,6 +10201,7 @@ const osvgpu_gl_dispatch &dispatch()
         entries.slots[OSVGPU_GL_DEPTH_MASK] = surface_guarded_proc<depth_mask>();
         entries.slots[OSVGPU_GL_ALPHA_FUNC] = surface_guarded_proc<alpha_func>();
         entries.slots[OSVGPU_GL_BLEND_FUNC] = surface_guarded_proc<blend_func>();
+        entries.slots[OSVGPU_GL_LOGIC_OP] = surface_guarded_proc<logic_op>();
         entries.slots[OSVGPU_GL_DEPTH_FUNC] = surface_guarded_proc<depth_func>();
         entries.slots[OSVGPU_GL_ENABLE] = surface_guarded_proc<set_capability<true>>();
         entries.slots[OSVGPU_GL_DISABLE] = surface_guarded_proc<set_capability<false>>();
