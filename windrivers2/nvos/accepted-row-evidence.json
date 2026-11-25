@@ -970,6 +970,16 @@
       "api": "Vulkan",
       "name": "Vulkan bounded buffer and memory transfer profile",
       "description": "Controlled internal transfer-only profile for exclusive VkBuffers up to 16 MiB, 4 KiB memory requirements, one host-visible/coherent memory type, a 64 MiB heap, and at most 64 allocations. Callback-backed fixtures verify buffer create/destroy, requirements, allocate/free, bind, map/unmap, flush/invalidate ranges, guarded byte-accurate copies, chunk boundaries, disjoint same-buffer copies, bounds, allocator callbacks, lifetime retention and retry after failed destruction. The production physical-device gate remains closed. Current-source Werror production ICD and public/direct fixtures, production KMD object and extracted C6 CPU fixture passed; test_wire and 28,680 guarded Y8 byte-encoder cases passed. Current Wine controlled Vulkan, C6 callback and direct-loader replays each exited 0. This is offline callback/CPU evidence only: it does not qualify a public Vulkan device, installed ICD, native KMD, CPU/GPU coherency, native application or physical GPU. The separate vkCmdCopyBuffer API remains Blocked; public buffer/memory behavior remains unqualified while physical-device enumeration is zero."
+    },
+    {
+      "api": "OpenGL",
+      "name": "glHint",
+      "description": "Partial GL 1.1 advisory hint state/query/list behavior. Current-source Werror and private Wine fixtures passed five legal targets, three modes, typed queries, hint/attribute snapshot restoration, display-list timing, invalid and Begin/End checks. Hint effects on smoothing/rasterization remain unqualified; later-version targets remain invalid. No native guest, public installed ICD or physical GPU result is claimed."
+    },
+    {
+      "api": "OpenGL",
+      "name": "OpenGL advisory hint state offline profile",
+      "description": "Current-source production OpenGL ICD and hint/TexGen state and pixel fixtures built with Werror. Private Wine replay passed 1,535 hint checks covering all five GL 1.1 targets, FASTEST/NICEST/DONT_CARE, four typed queries, GL_HINT_BIT and ALL_ATTRIB_BITS restoration, unrelated attribute groups, display-list compile and compile-and-execute timing, invalid targets/modes, Begin/End behavior and stack bounds. The original current-base typed-query negative and snapshot-restore mutation negative each exited 3 at the intended assertion. TexGen regressions passed 343 state checks and ten resource frames. Hints are advisory: no smoothing or rasterization effect is claimed. Later-version mipmap, compression and derivative targets remain invalid. Wine/internal-resource evidence only; no native guest, public installed ICD or physical GPU result is claimed."
     }
   ]
 }

@@ -1,5 +1,13 @@
 # Changelog
 
+## OpenGL · advisory hint state and queries
+
+Commit timestamp: 2026-11-25T19:30:56+02:00 · 2026-11-25 19:30:56 EET (UTC+02:00) · `be5f25c`
+
+Added GL 1.1 advisory hint state for all five legal targets and FASTEST, NICEST and DONT_CARE modes, with typed queries, GL_HINT_BIT and ALL_ATTRIB_BITS restoration, unrelated attribute groups, display-list compile/compile-and-execute timing, invalid target/mode checks, Begin/End behavior and stack bounds. Current-source production ICD and hint/TexGen state and resource-pixel fixtures built with Werror. Wine replay passed 1,535 hint checks, 343 TexGen state checks and ten TexGen resource frames. The current-base typed-query negative and snapshot-restore mutation negative exited 3 at their intended assertions. Hints are advisory; smoothing and other rasterization effects are not qualified. The optional end-of-file GL rule-fragment include preserves the existing Make default goal `FORCE`; `test-gl-hint` resolves in a dry-run. Later-version mipmap, compression and derivative targets remain invalid. This is internal Wine/resource evidence only. `glHint` remains Partial; no native guest, public installed ICD or physical GPU behavior is claimed.
+
+Exact patch `ccbbea571913ce9ed64fccb5eb2e5d567590a0babb6831c3c45789840b7fb2e2`; independent review `plan5-hints-current-review-321`; current-source integration `plan5-hints-current-merge-323`.
+
 ## Vulkan · bounded buffer and memory transfer profile
 
 Commit timestamp: 2026-11-25T19:09:57+02:00 · 2026-11-25 19:09:57 EET (UTC+02:00) · `11b8f7f`
