@@ -1,5 +1,13 @@
 # Changelog
 
+## Direct3D 11 · R32G32_UINT created-view UAV clears
+
+Commit timestamp: 2026-11-25T08:21:44+02:00 · 2026-11-25 08:21:44 EET (UTC+02:00) · `c1b7e81`
+
+Added R32G32_UINT eight-byte buffer UAV creation and Uint clears through the same actually created view. Two distinct channel words repeat, remaining Values components are ignored, surrounding bytes and final valid element are checked; Float rejects before Lock, out-of-range and logical-width truncation reject, destruction restores ownership. Independent and current-source Werror builds, focused clear, separate creation and full 106-callback regressions passed. Fixture/private Wine evidence only; native public runtime and GPU behavior remain unqualified.
+
+Exact accepted patch 772429a34dbfa22b3baad3c0453d4b2c4230a66004fdb80375e263405ff8b643; independent review plan5-rg32uint-review-119; current-source merger plan5-rg32uint-merge-121. Fixture-only baseline failed view-size calculation before the fix. UAV-specific sizing leaves sampled SRV/TIC format handling unchanged.
+
 ## OpenGL · EvalPoint1 and EvalMesh1
 
 Commit timestamp: 2026-11-25T08:08:40+02:00 · 2026-11-25 08:08:40 EET (UTC+02:00) · `41ee274`
