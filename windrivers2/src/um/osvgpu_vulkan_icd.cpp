@@ -23,6 +23,8 @@
 #include <new>
 
 struct VkInstance_T;
+struct VkDebugUtilsMessengerEXT_T;
+struct VkInstanceDebugUtilsCallback_T;
 struct VkPhysicalDevice_T {
     VK_LOADER_DATA loader;
     VkInstance_T *instance;
@@ -34,6 +36,9 @@ struct VkPhysicalDevice_T {
 struct VkInstance_T {
     VK_LOADER_DATA loader;
     VkAllocationCallbacks allocator;
+    VkDebugUtilsMessengerEXT_T *debug_utils_messengers;
+    VkInstanceDebugUtilsCallback_T *instance_debug_utils_callbacks;
+    bool debug_utils_enabled;
     bool properties2_enabled;
     bool device_group_creation_enabled;
     bool tooling_info_available;
@@ -41,6 +46,17 @@ struct VkInstance_T {
 #ifdef _WIN32
     IDXGIFactory1 *factory;
 #endif
+};
+struct VkDebugUtilsMessengerEXT_T {
+    VkInstance_T *owner;
+    VkDebugUtilsMessengerEXT_T *next;
+    VkDebugUtilsMessengerCreateInfoEXT create_info;
+    VkAllocationCallbacks allocator;
+    bool has_explicit_allocator;
+};
+struct VkInstanceDebugUtilsCallback_T {
+    VkInstanceDebugUtilsCallback_T *next;
+    VkDebugUtilsMessengerCreateInfoEXT create_info;
 };
 
 #ifdef _WIN32
@@ -530,10 +546,164 @@ static VKAPI_ATTR VkResult VKAPI_CALL enumerate_instance_layers(
     return VK_SUCCESS;
 }
 
-static VKAPI_ATTR VkResult VKAPI_CALL create_instance(
-    const VkInstanceCreateInfo *info, const VkAllocationCallbacks *allocator, VkInstance *out)
+static constexpr VkDebugUtilsMessageSeverityFlagsEXT supported_debug_utils_severities =
+    VK_DEBUG_UTILS_MESSAGE_SEVERITY_VERBOSE_BIT_EXT |
+    VK_DEBUG_UTILS_MESSAGE_SEVERITY_INFO_BIT_EXT |
+    VK_DEBUG_UTILS_MESSAGE_SEVERITY_WARNING_BIT_EXT |
+    VK_DEBUG_UTILS_MESSAGE_SEVERITY_ERROR_BIT_EXT;
+static constexpr VkDebugUtilsMessageTypeFlagsEXT supported_debug_utils_types =
+    VK_DEBUG_UTILS_MESSAGE_TYPE_GENERAL_BIT_EXT |
+    VK_DEBUG_UTILS_MESSAGE_TYPE_VALIDATION_BIT_EXT |
+    VK_DEBUG_UTILS_MESSAGE_TYPE_PERFORMANCE_BIT_EXT;
+
+static bool valid_debug_utils_create_info(
+    const VkDebugUtilsMessengerCreateInfoEXT *info)
 {
+    return info && info->sType == VK_STRUCTURE_TYPE_DEBUG_UTILS_MESSENGER_CREATE_INFO_EXT &&
+        !info->flags && info->messageSeverity &&
+        !(info->messageSeverity & ~supported_debug_utils_severities) &&
+        info->messageType && !(info->messageType & ~supported_debug_utils_types) &&
+        info->pfnUserCallback;
+}
+
+static bool valid_debug_utils_allocator(const VkAllocationCallbacks *allocator)
+{
+    return !allocator || (allocator->pfnAllocation && allocator->pfnReallocation &&
+        allocator->pfnFree &&
+        (!!allocator->pfnInternalAllocation == !!allocator->pfnInternalFree));
+}
+
+static bool debug_utils_severity_valid(VkDebugUtilsMessageSeverityFlagBitsEXT severity)
+{
+    return severity == VK_DEBUG_UTILS_MESSAGE_SEVERITY_VERBOSE_BIT_EXT ||
+        severity == VK_DEBUG_UTILS_MESSAGE_SEVERITY_INFO_BIT_EXT ||
+        severity == VK_DEBUG_UTILS_MESSAGE_SEVERITY_WARNING_BIT_EXT ||
+        severity == VK_DEBUG_UTILS_MESSAGE_SEVERITY_ERROR_BIT_EXT;
+}
+
+static void dispatch_debug_utils(const VkDebugUtilsMessengerCreateInfoEXT &callback,
+    VkDebugUtilsMessageSeverityFlagBitsEXT severity, VkDebugUtilsMessageTypeFlagsEXT types,
+    const VkDebugUtilsMessengerCallbackDataEXT *data)
+{
+    if ((callback.messageSeverity & severity) && (callback.messageType & types))
+        (void)callback.pfnUserCallback(severity, types, data, callback.pUserData);
+}
+
+static void dispatch_instance_debug_utils_lifecycle(VkInstance instance,
+    VkDebugUtilsMessageSeverityFlagBitsEXT severity, const char *message_id,
+    int32_t message_number, const char *message)
+{
+    if (!instance) return;
+    VkDebugUtilsMessengerCallbackDataEXT data{};
+    data.sType = VK_STRUCTURE_TYPE_DEBUG_UTILS_MESSENGER_CALLBACK_DATA_EXT;
+    data.pMessageIdName = message_id;
+    data.messageIdNumber = message_number;
+    data.pMessage = message;
+    for (auto *callback = instance->instance_debug_utils_callbacks; callback;
+         callback = callback->next)
+        dispatch_debug_utils(callback->create_info, severity,
+            VK_DEBUG_UTILS_MESSAGE_TYPE_GENERAL_BIT_EXT, &data);
+}
+
+[[maybe_unused]] static VKAPI_ATTR VkResult VKAPI_CALL vkCreateDebugUtilsMessengerEXT(VkInstance instance,
+    const VkDebugUtilsMessengerCreateInfoEXT *info,
+    const VkAllocationCallbacks *allocator, VkDebugUtilsMessengerEXT *out)
+{
+    if (!out) return VK_ERROR_INITIALIZATION_FAILED;
     *out = VK_NULL_HANDLE;
+    if (!instance || !instance->debug_utils_enabled ||
+        !valid_debug_utils_create_info(info) || !valid_debug_utils_allocator(allocator))
+        return VK_ERROR_INITIALIZATION_FAILED;
+    const VkAllocationCallbacks *effective_allocator = allocator;
+    if (!effective_allocator && instance->allocator.pfnAllocation)
+        effective_allocator = &instance->allocator;
+    if (!valid_debug_utils_allocator(effective_allocator))
+        return VK_ERROR_INITIALIZATION_FAILED;
+    auto *messenger = allocate_vulkan_object<VkDebugUtilsMessengerEXT_T>(effective_allocator,
+        VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
+    if (!messenger) return VK_ERROR_OUT_OF_HOST_MEMORY;
+    messenger->owner = instance;
+    messenger->create_info = *info;
+    messenger->create_info.pNext = nullptr;
+    messenger->has_explicit_allocator = allocator != nullptr;
+    if (effective_allocator) messenger->allocator = *effective_allocator;
+    messenger->next = instance->debug_utils_messengers;
+    instance->debug_utils_messengers = messenger;
+    *out = messenger;
+    return VK_SUCCESS;
+}
+
+static bool debug_utils_destroy_allocator_compatible(
+    const VkDebugUtilsMessengerEXT messenger, const VkAllocationCallbacks *provided)
+{
+    // Compatibility is the Vulkan cross-free contract; callback identity and
+    // pUserData equality cannot establish it. Storage is released through the
+    // callback record captured at creation.
+    return messenger->has_explicit_allocator ?
+        (provided && valid_debug_utils_allocator(provided)) :
+        provided == nullptr;
+}
+
+[[maybe_unused]] static VKAPI_ATTR void VKAPI_CALL vkDestroyDebugUtilsMessengerEXT(VkInstance instance,
+    VkDebugUtilsMessengerEXT messenger, const VkAllocationCallbacks *allocator)
+{
+    if (!instance || !messenger || messenger->owner != instance ||
+        !debug_utils_destroy_allocator_compatible(messenger, allocator))
+        return;
+    auto **link = &instance->debug_utils_messengers;
+    while (*link && *link != messenger) link = &(*link)->next;
+    if (*link != messenger) return;
+    *link = messenger->next;
+    const VkAllocationCallbacks effective_allocator = messenger->allocator;
+    free_vulkan_object(messenger, effective_allocator);
+}
+
+[[maybe_unused]] static VKAPI_ATTR void VKAPI_CALL vkSubmitDebugUtilsMessageEXT(VkInstance instance,
+    VkDebugUtilsMessageSeverityFlagBitsEXT severity,
+    VkDebugUtilsMessageTypeFlagsEXT types,
+    const VkDebugUtilsMessengerCallbackDataEXT *data)
+{
+    if (!instance || !instance->debug_utils_enabled ||
+        !debug_utils_severity_valid(severity) || !types ||
+        (types & ~supported_debug_utils_types) || !data ||
+        data->sType != VK_STRUCTURE_TYPE_DEBUG_UTILS_MESSENGER_CALLBACK_DATA_EXT)
+        return;
+    for (auto *messenger = instance->debug_utils_messengers; messenger;
+         messenger = messenger->next)
+        dispatch_debug_utils(messenger->create_info, severity, types, data);
+}
+
+#ifdef OSVGPU_WDDM_FIXTURE
+extern "C" ICD_EXPORT VkResult WINAPI osvgpu_vulkan_fixture_create_debug_utils_messenger(
+    VkInstance instance, const VkDebugUtilsMessengerCreateInfoEXT *info,
+    const VkAllocationCallbacks *allocator, VkDebugUtilsMessengerEXT *out)
+{
+    return vkCreateDebugUtilsMessengerEXT(instance, info, allocator, out);
+}
+extern "C" ICD_EXPORT void WINAPI osvgpu_vulkan_fixture_destroy_debug_utils_messenger(
+    VkInstance instance, VkDebugUtilsMessengerEXT messenger,
+    const VkAllocationCallbacks *allocator)
+{
+    vkDestroyDebugUtilsMessengerEXT(instance, messenger, allocator);
+}
+extern "C" ICD_EXPORT void WINAPI osvgpu_vulkan_fixture_submit_debug_utils_message(
+    VkInstance instance, VkDebugUtilsMessageSeverityFlagBitsEXT severity,
+    VkDebugUtilsMessageTypeFlagsEXT types,
+    const VkDebugUtilsMessengerCallbackDataEXT *data)
+{
+    vkSubmitDebugUtilsMessageEXT(instance, severity, types, data);
+}
+#endif
+
+static VkResult create_instance_internal(const VkInstanceCreateInfo *info,
+    const VkAllocationCallbacks *allocator, VkInstance *out,
+    bool fixture_enable_debug_utils)
+{
+    if (!out) return VK_ERROR_INITIALIZATION_FAILED;
+    *out = VK_NULL_HANDLE;
+    if (!info || info->sType != VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO ||
+        !valid_object_allocator(allocator))
+        return VK_ERROR_INITIALIZATION_FAILED;
     const uint32_t api = info->pApplicationInfo ? info->pApplicationInfo->apiVersion : 0;
     if (api && (VK_API_VERSION_VARIANT(api) || VK_API_VERSION_MAJOR(api) != 1 ||
                 VK_API_VERSION_MINOR(api) != 0))
@@ -542,6 +712,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL create_instance(
         return VK_ERROR_LAYER_NOT_PRESENT;
     bool properties2_enabled = false;
     bool device_group_creation_enabled = false;
+    bool debug_utils_enabled = false;
     for (uint32_t i = 0; i < info->enabledExtensionCount; ++i) {
         if (!info->ppEnabledExtensionNames || !info->ppEnabledExtensionNames[i])
             return VK_ERROR_EXTENSION_NOT_PRESENT;
@@ -550,11 +721,22 @@ static VKAPI_ATTR VkResult VKAPI_CALL create_instance(
             properties2_enabled = true;
         else if (!std::strcmp(name, VK_KHR_DEVICE_GROUP_CREATION_EXTENSION_NAME))
             device_group_creation_enabled = true;
+        else if (fixture_enable_debug_utils &&
+            !std::strcmp(name, VK_EXT_DEBUG_UTILS_EXTENSION_NAME))
+            debug_utils_enabled = true;
         else
             return VK_ERROR_EXTENSION_NOT_PRESENT;
     }
     if (info->flags)
         return VK_ERROR_INITIALIZATION_FAILED;
+
+    for (auto *chain = static_cast<const VkBaseInStructure *>(info->pNext); chain;
+         chain = chain->pNext) {
+        if (chain->sType == VK_STRUCTURE_TYPE_DEBUG_UTILS_MESSENGER_CREATE_INFO_EXT &&
+            (!debug_utils_enabled || !valid_debug_utils_create_info(
+                reinterpret_cast<const VkDebugUtilsMessengerCreateInfoEXT *>(chain))))
+            return VK_ERROR_INITIALIZATION_FAILED;
+    }
 
     void *storage = allocator
         ? allocator->pfnAllocation(allocator->pUserData, sizeof(VkInstance_T),
@@ -567,22 +749,83 @@ static VKAPI_ATTR VkResult VKAPI_CALL create_instance(
     set_loader_magic_value(instance);
     set_loader_magic_value(&instance->controlled_physical);
     instance->controlled_physical.instance = instance;
+    instance->debug_utils_enabled = debug_utils_enabled;
     instance->properties2_enabled = properties2_enabled;
     instance->device_group_creation_enabled = device_group_creation_enabled;
     if (allocator)
         instance->allocator = *allocator;
+    auto **callback_link = &instance->instance_debug_utils_callbacks;
+    for (auto *chain = static_cast<const VkBaseInStructure *>(info->pNext); chain;
+         chain = chain->pNext) {
+        if (chain->sType != VK_STRUCTURE_TYPE_DEBUG_UTILS_MESSENGER_CREATE_INFO_EXT)
+            continue;
+        auto *callback = allocate_vulkan_object<VkInstanceDebugUtilsCallback_T>(allocator,
+            VK_SYSTEM_ALLOCATION_SCOPE_INSTANCE);
+        if (!callback) {
+            while (instance->instance_debug_utils_callbacks) {
+                auto *next = instance->instance_debug_utils_callbacks->next;
+                free_vulkan_object(instance->instance_debug_utils_callbacks, instance->allocator);
+                instance->instance_debug_utils_callbacks = next;
+            }
+            const VkAllocationCallbacks instance_allocator = instance->allocator;
+            instance->~VkInstance_T();
+            if (instance_allocator.pfnFree)
+                instance_allocator.pfnFree(instance_allocator.pUserData, instance);
+            else
+                std::free(instance);
+            return VK_ERROR_OUT_OF_HOST_MEMORY;
+        }
+        callback->create_info = *reinterpret_cast<
+            const VkDebugUtilsMessengerCreateInfoEXT *>(chain);
+        callback->create_info.pNext = nullptr;
+        *callback_link = callback;
+        callback_link = &callback->next;
+    }
 #ifdef _WIN32
     // An unavailable DXGI factory leaves the instance with no WDDM candidates.
     CreateDXGIFactory1(IID_IDXGIFactory1, reinterpret_cast<void **>(&instance->factory));
 #endif
+    if (instance->instance_debug_utils_callbacks)
+        dispatch_instance_debug_utils_lifecycle(instance,
+            VK_DEBUG_UTILS_MESSAGE_SEVERITY_INFO_BIT_EXT,
+            "OSVGPU-INSTANCE-CREATED", 1, "Vulkan instance created");
     *out = instance;
     return VK_SUCCESS;
 }
+
+static VKAPI_ATTR VkResult VKAPI_CALL create_instance(
+    const VkInstanceCreateInfo *info, const VkAllocationCallbacks *allocator, VkInstance *out)
+{
+    return create_instance_internal(info, allocator, out, false);
+}
+
+#ifdef OSVGPU_WDDM_FIXTURE
+extern "C" ICD_EXPORT VkResult WINAPI osvgpu_vulkan_fixture_create_debug_utils_instance(
+    const VkInstanceCreateInfo *info, const VkAllocationCallbacks *allocator, VkInstance *out)
+{
+    return create_instance_internal(info, allocator, out, true);
+}
+#endif
 
 static VKAPI_ATTR void VKAPI_CALL destroy_instance(VkInstance instance, const VkAllocationCallbacks *)
 {
     if (!instance)
         return;
+    if (instance->instance_debug_utils_callbacks)
+        dispatch_instance_debug_utils_lifecycle(instance,
+            VK_DEBUG_UTILS_MESSAGE_SEVERITY_INFO_BIT_EXT,
+            "OSVGPU-INSTANCE-DESTROYED", 2, "Vulkan instance is being destroyed");
+    while (instance->debug_utils_messengers) {
+        auto *messenger = instance->debug_utils_messengers;
+        instance->debug_utils_messengers = messenger->next;
+        const VkAllocationCallbacks messenger_allocator = messenger->allocator;
+        free_vulkan_object(messenger, messenger_allocator);
+    }
+    while (instance->instance_debug_utils_callbacks) {
+        auto *callback = instance->instance_debug_utils_callbacks;
+        instance->instance_debug_utils_callbacks = callback->next;
+        free_vulkan_object(callback, instance->allocator);
+    }
 #ifdef _WIN32
     if (instance->factory)
         instance->factory->Release();

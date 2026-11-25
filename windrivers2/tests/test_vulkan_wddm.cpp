@@ -22,6 +22,16 @@ extern "C" NTSTATUS osvgpu_vulkan_fixture_attach_buffers(VkDevice, void *, void 
     VkBuffer *, VkBuffer *);
 extern "C" VkResult osvgpu_vulkan_fixture_append_pipeline_cache_payload(
     VkDevice, VkPipelineCache, const void *, size_t);
+extern "C" VkResult WINAPI osvgpu_vulkan_fixture_create_debug_utils_messenger(
+    VkInstance, const VkDebugUtilsMessengerCreateInfoEXT *, const VkAllocationCallbacks *,
+    VkDebugUtilsMessengerEXT *);
+extern "C" void WINAPI osvgpu_vulkan_fixture_destroy_debug_utils_messenger(
+    VkInstance, VkDebugUtilsMessengerEXT, const VkAllocationCallbacks *);
+extern "C" void WINAPI osvgpu_vulkan_fixture_submit_debug_utils_message(
+    VkInstance, VkDebugUtilsMessageSeverityFlagBitsEXT, VkDebugUtilsMessageTypeFlagsEXT,
+    const VkDebugUtilsMessengerCallbackDataEXT *);
+extern "C" VkResult WINAPI osvgpu_vulkan_fixture_create_debug_utils_instance(
+    const VkInstanceCreateInfo *, const VkAllocationCallbacks *, VkInstance *);
 
 static constexpr LUID luid{0x12ab3456, -37};
 static std::string trace;
@@ -2766,6 +2776,288 @@ static void test_public_linear_images(PFN_vkGetInstanceProcAddr gipa,
     std::puts("PASS public Vulkan linear R8 images: exact row-pitched buffer/image/image copies, image barriers/layouts, same-image disjoint staging, 1D/2D queries and guards");
 }
 
+struct debug_utils_callback_capture {
+    uint32_t count;
+    VkDebugUtilsMessageSeverityFlagBitsEXT severity;
+    VkDebugUtilsMessageTypeFlagsEXT types;
+    const VkDebugUtilsMessengerCallbackDataEXT *data;
+    const VkDebugUtilsMessengerCallbackDataEXT *expected_data;
+    int *order;
+    int last_order;
+};
+
+static VKAPI_ATTR VkBool32 VKAPI_CALL capture_debug_utils_message(
+    VkDebugUtilsMessageSeverityFlagBitsEXT severity, VkDebugUtilsMessageTypeFlagsEXT types,
+    const VkDebugUtilsMessengerCallbackDataEXT *data, void *user_data)
+{
+    auto *capture = static_cast<debug_utils_callback_capture *>(user_data);
+    assert(capture && data && data->sType ==
+        VK_STRUCTURE_TYPE_DEBUG_UTILS_MESSENGER_CALLBACK_DATA_EXT);
+    if (capture->expected_data) assert(data == capture->expected_data);
+    ++capture->count;
+    capture->severity = severity;
+    capture->types = types;
+    capture->data = data;
+    if (capture->order) capture->last_order = ++*capture->order;
+    return VK_FALSE;
+}
+
+static void test_debug_utils_lifecycle(PFN_vkGetInstanceProcAddr gipa)
+{
+    assert(gipa);
+    const auto create_instance_api = reinterpret_cast<PFN_vkCreateInstance>(
+        gipa(VK_NULL_HANDLE, "vkCreateInstance"));
+    assert(create_instance_api);
+    int lifecycle_order = 0;
+    debug_utils_callback_capture lifecycle_a{}, lifecycle_b{};
+    lifecycle_a.order = &lifecycle_order;
+    lifecycle_b.order = &lifecycle_order;
+    VkDebugUtilsMessengerCreateInfoEXT callback_a{};
+    callback_a.sType = VK_STRUCTURE_TYPE_DEBUG_UTILS_MESSENGER_CREATE_INFO_EXT;
+    callback_a.messageSeverity = VK_DEBUG_UTILS_MESSAGE_SEVERITY_INFO_BIT_EXT |
+        VK_DEBUG_UTILS_MESSAGE_SEVERITY_WARNING_BIT_EXT;
+    callback_a.messageType = VK_DEBUG_UTILS_MESSAGE_TYPE_GENERAL_BIT_EXT;
+    callback_a.pfnUserCallback = capture_debug_utils_message;
+    callback_a.pUserData = &lifecycle_a;
+    VkDebugUtilsMessengerCreateInfoEXT callback_b{};
+    callback_b.sType = VK_STRUCTURE_TYPE_DEBUG_UTILS_MESSENGER_CREATE_INFO_EXT;
+    callback_b.pNext = nullptr;
+    callback_b.messageSeverity = VK_DEBUG_UTILS_MESSAGE_SEVERITY_INFO_BIT_EXT;
+    callback_b.messageType = VK_DEBUG_UTILS_MESSAGE_TYPE_GENERAL_BIT_EXT |
+        VK_DEBUG_UTILS_MESSAGE_TYPE_VALIDATION_BIT_EXT;
+    callback_b.pfnUserCallback = capture_debug_utils_message;
+    callback_b.pUserData = &lifecycle_b;
+    callback_a.pNext = &callback_b;
+    const char *extensions[] = {VK_EXT_DEBUG_UTILS_EXTENSION_NAME};
+    VkInstanceCreateInfo instance_info{};
+    instance_info.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
+    instance_info.pNext = &callback_a;
+    instance_info.enabledExtensionCount = 1;
+    instance_info.ppEnabledExtensionNames = extensions;
+    VkInstance instance{};
+    assert(create_instance_api(&instance_info, nullptr, &instance) ==
+        VK_ERROR_EXTENSION_NOT_PRESENT && !instance);
+    assert(osvgpu_vulkan_fixture_create_debug_utils_instance(&instance_info, nullptr,
+        &instance) == VK_SUCCESS && instance);
+    assert(lifecycle_a.count == 1 && lifecycle_b.count == 1 &&
+        lifecycle_a.last_order == 1 && lifecycle_b.last_order == 2);
+    const auto destroy_instance_api = reinterpret_cast<PFN_vkDestroyInstance>(
+        gipa(instance, "vkDestroyInstance"));
+    assert(destroy_instance_api);
+
+    const auto enumerate_extensions = reinterpret_cast<PFN_vkEnumerateInstanceExtensionProperties>(
+        gipa(VK_NULL_HANDLE, "vkEnumerateInstanceExtensionProperties"));
+    assert(enumerate_extensions);
+    uint32_t extension_count = 0;
+    assert(enumerate_extensions(nullptr, &extension_count, nullptr) == VK_SUCCESS);
+    VkExtensionProperties extension_properties[16]{};
+    assert(extension_count <= 16);
+    uint32_t extension_capacity = 16;
+    assert(enumerate_extensions(nullptr, &extension_capacity, extension_properties) == VK_SUCCESS);
+    for (uint32_t i = 0; i < extension_capacity; ++i)
+        assert(std::strcmp(extension_properties[i].extensionName,
+            VK_EXT_DEBUG_UTILS_EXTENSION_NAME) != 0);
+    assert(!gipa(instance, "vkCreateDebugUtilsMessengerEXT") &&
+        !gipa(instance, "vkDestroyDebugUtilsMessengerEXT") &&
+        !gipa(instance, "vkSubmitDebugUtilsMessageEXT"));
+
+    device_allocator_state owner_allocator_state{}, compatible_allocator_state{};
+    VkAllocationCallbacks owner_allocator{};
+    owner_allocator.pUserData = &owner_allocator_state;
+    owner_allocator.pfnAllocation = device_allocate;
+    owner_allocator.pfnReallocation = device_reallocate;
+    owner_allocator.pfnFree = device_free;
+    VkAllocationCallbacks compatible_allocator{};
+    compatible_allocator.pUserData = &compatible_allocator_state;
+    compatible_allocator.pfnAllocation = compatible_device_allocate;
+    compatible_allocator.pfnReallocation = compatible_device_reallocate;
+    compatible_allocator.pfnFree = compatible_device_free;
+
+    VkDebugUtilsMessengerCreateInfoEXT messenger_info_a{};
+    messenger_info_a.sType = VK_STRUCTURE_TYPE_DEBUG_UTILS_MESSENGER_CREATE_INFO_EXT;
+    messenger_info_a.messageSeverity = VK_DEBUG_UTILS_MESSAGE_SEVERITY_INFO_BIT_EXT |
+        VK_DEBUG_UTILS_MESSAGE_SEVERITY_WARNING_BIT_EXT;
+    messenger_info_a.messageType = VK_DEBUG_UTILS_MESSAGE_TYPE_GENERAL_BIT_EXT |
+        VK_DEBUG_UTILS_MESSAGE_TYPE_VALIDATION_BIT_EXT;
+    debug_utils_callback_capture messenger_capture_a{};
+    messenger_info_a.pfnUserCallback = capture_debug_utils_message;
+    messenger_info_a.pUserData = &messenger_capture_a;
+    VkDebugUtilsMessengerCreateInfoEXT messenger_info_b{};
+    messenger_info_b.sType = VK_STRUCTURE_TYPE_DEBUG_UTILS_MESSENGER_CREATE_INFO_EXT;
+    messenger_info_b.messageSeverity = VK_DEBUG_UTILS_MESSAGE_SEVERITY_WARNING_BIT_EXT |
+        VK_DEBUG_UTILS_MESSAGE_SEVERITY_ERROR_BIT_EXT;
+    messenger_info_b.messageType = VK_DEBUG_UTILS_MESSAGE_TYPE_VALIDATION_BIT_EXT |
+        VK_DEBUG_UTILS_MESSAGE_TYPE_PERFORMANCE_BIT_EXT;
+    debug_utils_callback_capture messenger_capture_b{};
+    messenger_info_b.pfnUserCallback = capture_debug_utils_message;
+    messenger_info_b.pUserData = &messenger_capture_b;
+    VkDebugUtilsMessengerEXT messenger_a{}, messenger_b{};
+    VkDebugUtilsMessengerCreateInfoEXT invalid_messenger_info = messenger_info_a;
+    invalid_messenger_info.messageType = 0;
+    assert(osvgpu_vulkan_fixture_create_debug_utils_messenger(instance,
+        &invalid_messenger_info, &owner_allocator, &messenger_a) ==
+        VK_ERROR_INITIALIZATION_FAILED && !messenger_a);
+    invalid_messenger_info = messenger_info_a;
+    invalid_messenger_info.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
+    assert(osvgpu_vulkan_fixture_create_debug_utils_messenger(instance,
+        &invalid_messenger_info, &owner_allocator, &messenger_a) ==
+        VK_ERROR_INITIALIZATION_FAILED && !messenger_a);
+    VkAllocationCallbacks invalid_allocator = owner_allocator;
+    invalid_allocator.pfnReallocation = nullptr;
+    assert(osvgpu_vulkan_fixture_create_debug_utils_messenger(instance, &messenger_info_a,
+        &invalid_allocator, &messenger_a) == VK_ERROR_INITIALIZATION_FAILED && !messenger_a);
+    assert(owner_allocator_state.allocated == 0);
+    assert(osvgpu_vulkan_fixture_create_debug_utils_messenger(instance, &messenger_info_a,
+        &owner_allocator, &messenger_a) == VK_SUCCESS && messenger_a);
+    assert(owner_allocator_state.allocated == 1);
+    device_allocation_fail_countdown = 0;
+    VkDebugUtilsMessengerEXT oom_messenger{};
+    assert(osvgpu_vulkan_fixture_create_debug_utils_messenger(instance, &messenger_info_b,
+        &owner_allocator, &oom_messenger) == VK_ERROR_OUT_OF_HOST_MEMORY && !oom_messenger);
+    device_allocation_fail_countdown = -1;
+    assert(osvgpu_vulkan_fixture_create_debug_utils_messenger(instance, &messenger_info_b,
+        &owner_allocator, &messenger_b) == VK_SUCCESS && messenger_b);
+    assert(owner_allocator_state.allocated == 3 && owner_allocator_state.freed == 0);
+
+    VkDebugUtilsMessengerCallbackDataEXT message_data{};
+    message_data.sType = VK_STRUCTURE_TYPE_DEBUG_UTILS_MESSENGER_CALLBACK_DATA_EXT;
+    message_data.pMessageIdName = "OSVGPU-TEST-CALLBACK-PAYLOAD";
+    message_data.messageIdNumber = 73;
+    message_data.pMessage = "preserve callback data and pointed-to payload";
+    VkDebugUtilsLabelEXT queue_label{};
+    queue_label.sType = VK_STRUCTURE_TYPE_DEBUG_UTILS_LABEL_EXT;
+    queue_label.pLabelName = "queue-label";
+    queue_label.color[0] = 0.25f;
+    queue_label.color[3] = 1.0f;
+    VkDebugUtilsLabelEXT command_label{};
+    command_label.sType = VK_STRUCTURE_TYPE_DEBUG_UTILS_LABEL_EXT;
+    command_label.pLabelName = "command-label";
+    VkDebugUtilsObjectNameInfoEXT object_info{};
+    object_info.sType = VK_STRUCTURE_TYPE_DEBUG_UTILS_OBJECT_NAME_INFO_EXT;
+    object_info.objectType = VK_OBJECT_TYPE_BUFFER;
+    object_info.objectHandle = 0x1234;
+    object_info.pObjectName = "payload-buffer";
+    message_data.queueLabelCount = 1;
+    message_data.pQueueLabels = &queue_label;
+    message_data.cmdBufLabelCount = 1;
+    message_data.pCmdBufLabels = &command_label;
+    message_data.objectCount = 1;
+    message_data.pObjects = &object_info;
+    messenger_capture_a.expected_data = &message_data;
+    messenger_capture_b.expected_data = &message_data;
+    auto check_payload = [&message_data, &queue_label, &command_label, &object_info](
+        const debug_utils_callback_capture &capture,
+        VkDebugUtilsMessageSeverityFlagBitsEXT severity,
+        VkDebugUtilsMessageTypeFlagsEXT types) {
+        assert(capture.data == &message_data && capture.severity == severity &&
+            capture.types == types && capture.data->pMessageIdName ==
+                message_data.pMessageIdName && capture.data->pMessage == message_data.pMessage &&
+            capture.data->messageIdNumber == message_data.messageIdNumber &&
+            capture.data->pQueueLabels == message_data.pQueueLabels &&
+            capture.data->pCmdBufLabels == message_data.pCmdBufLabels &&
+            capture.data->pObjects == message_data.pObjects &&
+            capture.data->pQueueLabels[0].pLabelName == queue_label.pLabelName &&
+            capture.data->pCmdBufLabels[0].pLabelName == command_label.pLabelName &&
+            capture.data->pObjects[0].pObjectName == object_info.pObjectName &&
+            capture.data->pObjects[0].objectHandle == object_info.objectHandle);
+    };
+    osvgpu_vulkan_fixture_submit_debug_utils_message(instance,
+        VK_DEBUG_UTILS_MESSAGE_SEVERITY_INFO_BIT_EXT,
+        VK_DEBUG_UTILS_MESSAGE_TYPE_GENERAL_BIT_EXT, &message_data);
+    assert(messenger_capture_a.count == 1 && messenger_capture_b.count == 0);
+    check_payload(messenger_capture_a, VK_DEBUG_UTILS_MESSAGE_SEVERITY_INFO_BIT_EXT,
+        VK_DEBUG_UTILS_MESSAGE_TYPE_GENERAL_BIT_EXT);
+    osvgpu_vulkan_fixture_submit_debug_utils_message(instance,
+        VK_DEBUG_UTILS_MESSAGE_SEVERITY_WARNING_BIT_EXT,
+        VK_DEBUG_UTILS_MESSAGE_TYPE_VALIDATION_BIT_EXT, &message_data);
+    assert(messenger_capture_a.count == 2 && messenger_capture_b.count == 1);
+    check_payload(messenger_capture_a, VK_DEBUG_UTILS_MESSAGE_SEVERITY_WARNING_BIT_EXT,
+        VK_DEBUG_UTILS_MESSAGE_TYPE_VALIDATION_BIT_EXT);
+    check_payload(messenger_capture_b, VK_DEBUG_UTILS_MESSAGE_SEVERITY_WARNING_BIT_EXT,
+        VK_DEBUG_UTILS_MESSAGE_TYPE_VALIDATION_BIT_EXT);
+    osvgpu_vulkan_fixture_submit_debug_utils_message(instance,
+        VK_DEBUG_UTILS_MESSAGE_SEVERITY_ERROR_BIT_EXT,
+        VK_DEBUG_UTILS_MESSAGE_TYPE_PERFORMANCE_BIT_EXT, &message_data);
+    assert(messenger_capture_a.count == 2 && messenger_capture_b.count == 2);
+    check_payload(messenger_capture_b, VK_DEBUG_UTILS_MESSAGE_SEVERITY_ERROR_BIT_EXT,
+        VK_DEBUG_UTILS_MESSAGE_TYPE_PERFORMANCE_BIT_EXT);
+    assert(lifecycle_a.count == 1 && lifecycle_b.count == 1);
+
+    VkInstance other_instance{};
+    VkInstanceCreateInfo other_info{};
+    other_info.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
+    other_info.enabledExtensionCount = 1;
+    other_info.ppEnabledExtensionNames = extensions;
+    assert(osvgpu_vulkan_fixture_create_debug_utils_instance(&other_info, nullptr,
+        &other_instance) == VK_SUCCESS);
+    osvgpu_vulkan_fixture_destroy_debug_utils_messenger(other_instance, messenger_a,
+        &compatible_allocator);
+    assert(owner_allocator_state.freed == 0);
+    osvgpu_vulkan_fixture_destroy_debug_utils_messenger(instance, messenger_a, nullptr);
+    assert(owner_allocator_state.freed == 0);
+    osvgpu_vulkan_fixture_submit_debug_utils_message(instance,
+        VK_DEBUG_UTILS_MESSAGE_SEVERITY_INFO_BIT_EXT,
+        VK_DEBUG_UTILS_MESSAGE_TYPE_GENERAL_BIT_EXT, &message_data);
+    assert(messenger_capture_a.count == 3);
+    check_payload(messenger_capture_a, VK_DEBUG_UTILS_MESSAGE_SEVERITY_INFO_BIT_EXT,
+        VK_DEBUG_UTILS_MESSAGE_TYPE_GENERAL_BIT_EXT);
+    osvgpu_vulkan_fixture_destroy_debug_utils_messenger(instance, messenger_a,
+        &compatible_allocator);
+    assert(owner_allocator_state.freed == 1 && compatible_allocator_state.freed == 0);
+    osvgpu_vulkan_fixture_destroy_debug_utils_messenger(instance, messenger_b,
+        &owner_allocator);
+    assert(owner_allocator_state.freed == 2);
+
+    VkDebugUtilsMessengerEXT default_messenger{};
+    assert(osvgpu_vulkan_fixture_create_debug_utils_messenger(instance, &messenger_info_a,
+        nullptr, &default_messenger) == VK_SUCCESS && default_messenger);
+    osvgpu_vulkan_fixture_destroy_debug_utils_messenger(instance, default_messenger,
+        &compatible_allocator);
+    osvgpu_vulkan_fixture_submit_debug_utils_message(instance,
+        VK_DEBUG_UTILS_MESSAGE_SEVERITY_INFO_BIT_EXT,
+        VK_DEBUG_UTILS_MESSAGE_TYPE_GENERAL_BIT_EXT, &message_data);
+    assert(messenger_capture_a.count == 4);
+    osvgpu_vulkan_fixture_destroy_debug_utils_messenger(instance, default_messenger, nullptr);
+    reinterpret_cast<PFN_vkDestroyInstance>(gipa(other_instance, "vkDestroyInstance"))(
+        other_instance, nullptr);
+
+    device_allocator_state inherited_allocator_state{};
+    VkAllocationCallbacks inherited_allocator{};
+    inherited_allocator.pUserData = &inherited_allocator_state;
+    inherited_allocator.pfnAllocation = device_allocate;
+    inherited_allocator.pfnReallocation = device_reallocate;
+    inherited_allocator.pfnFree = device_free;
+    VkInstance inherited_instance{};
+    assert(osvgpu_vulkan_fixture_create_debug_utils_instance(&other_info,
+        &inherited_allocator, &inherited_instance) == VK_SUCCESS && inherited_instance);
+    const auto destroy_inherited_instance = reinterpret_cast<PFN_vkDestroyInstance>(
+        gipa(inherited_instance, "vkDestroyInstance"));
+    assert(destroy_inherited_instance);
+    assert(inherited_allocator_state.allocated == 1);
+    device_allocation_fail_countdown = 0;
+    VkDebugUtilsMessengerEXT inherited_oom{};
+    assert(osvgpu_vulkan_fixture_create_debug_utils_messenger(inherited_instance,
+        &messenger_info_a, nullptr, &inherited_oom) == VK_ERROR_OUT_OF_HOST_MEMORY &&
+        !inherited_oom && inherited_allocator_state.allocated == 2 &&
+        inherited_allocator_state.freed == 0);
+    device_allocation_fail_countdown = -1;
+    VkDebugUtilsMessengerEXT inherited_messenger{};
+    assert(osvgpu_vulkan_fixture_create_debug_utils_messenger(inherited_instance,
+        &messenger_info_a, nullptr, &inherited_messenger) == VK_SUCCESS &&
+        inherited_messenger && inherited_allocator_state.allocated == 3);
+    osvgpu_vulkan_fixture_destroy_debug_utils_messenger(inherited_instance,
+        inherited_messenger, nullptr);
+    assert(inherited_allocator_state.freed == 1);
+    destroy_inherited_instance(inherited_instance, nullptr);
+    assert(inherited_allocator_state.freed == 2);
+
+    lifecycle_order = 0;
+    destroy_instance_api(instance, nullptr);
+    assert(lifecycle_a.count == 2 && lifecycle_b.count == 2 &&
+        lifecycle_a.last_order == 1 && lifecycle_b.last_order == 2);
+    std::puts("PASS VK_EXT_debug_utils gated fixture: two pNext lifecycle callbacks, scope filters, payload preservation, owner checks, OOM, compatible allocators and cleanup");
+}
+
 int main()
 {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
@@ -2936,6 +3228,7 @@ int main()
     const auto gipa = reinterpret_cast<PFN_vkGetInstanceProcAddr>(
         reinterpret_cast<void *>(GetProcAddress(module, "vk_icdGetInstanceProcAddr")));
     assert(probe && gipa);
+    test_debug_utils_lifecycle(gipa);
     const auto create = reinterpret_cast<PFN_vkCreateInstance>(gipa(nullptr, "vkCreateInstance"));
     const char *instance_extensions[] = {
         VK_KHR_GET_PHYSICAL_DEVICE_PROPERTIES_2_EXTENSION_NAME,
