@@ -63,6 +63,9 @@ GL(gen, void, (GLsizei n, GLuint *ids), (n, ids), GEN_TEXTURES)
 GL(remove_names, void, (GLsizei n, const GLuint *ids), (n, ids), DELETE_TEXTURES)
 GL(bind, void, (GLenum target, GLuint id), (target, id), BIND_TEXTURE)
 GL(is_texture, GLboolean, (GLuint id), (id), IS_TEXTURE)
+GL(prioritize, void, (GLsizei n, const GLuint *ids, const GLclampf *p), (n, ids, p), PRIORITIZE_TEXTURES)
+GL(resident, GLboolean, (GLsizei n, const GLuint *ids, GLboolean *r), (n, ids, r), ARE_TEXTURES_RESIDENT)
+GL(get_parameter, void, (GLenum t, GLenum p, GLfloat *v), (t, p, v), GET_TEX_PARAMETER_FV)
 GL(enabled, GLboolean, (GLenum cap), (cap), IS_ENABLED)
 GL(enable, void, (GLenum cap), (cap), ENABLE)
 GL(disable, void, (GLenum cap), (cap), DISABLE)
@@ -154,6 +157,127 @@ static void texture_level_queries(void)
     CHECK(error() == GL_INVALID_OPERATION && iv == -77);
     end();
     CHECK(error() == GL_NO_ERROR);
+}
+
+static void texture_priority_residency(void)
+{
+    GLuint names[2] = {0, 0}, generated_only = 0, deleted = 0;
+    GLboolean output[2] = {0x51, 0x62};
+    const GLboolean sentinel[2] = {0x51, 0x62};
+    const GLclampf priorities[2] = {0.25f, 0.75f};
+    gen(2, names);
+    bind(GL_TEXTURE_2D, names[0]);
+    bind(GL_TEXTURE_2D, names[1]);
+    gen(1, &generated_only);
+    gen(1, &deleted);
+    bind(GL_TEXTURE_2D, deleted);
+    remove_names(1, &deleted);
+    bind(GL_TEXTURE_2D, 0);
+
+    CHECK(resident(2, names, output) == GL_TRUE);
+    CHECK(output[0] == sentinel[0] && output[1] == sentinel[1]);
+    CHECK(error() == GL_NO_ERROR);
+    GLboolean one = 0x73;
+    CHECK(resident(1, names, &one) == GL_TRUE && one == 0x73);
+    CHECK(resident(0, NULL, NULL) == GL_TRUE && error() == GL_NO_ERROR);
+
+    GLuint invalid_arrays[][2] = {{names[0], 0}, {names[0], generated_only}, {names[0], deleted}, {names[0], 0xfedcba98u}};
+    for (unsigned i = 0; i < sizeof(invalid_arrays) / sizeof(invalid_arrays[0]); ++i) {
+        output[0] = sentinel[0]; output[1] = sentinel[1];
+        CHECK(resident(2, invalid_arrays[i], output) == GL_FALSE);
+        CHECK(error() == GL_INVALID_VALUE);
+        CHECK(output[0] == sentinel[0] && output[1] == sentinel[1]);
+    }
+    output[0] = sentinel[0]; output[1] = sentinel[1];
+    CHECK(resident(2, names, NULL) == GL_FALSE && error() == GL_INVALID_VALUE);
+
+    /* A valid name without any image levels is still resident. */
+    output[0] = sentinel[0];
+    CHECK(resident(1, &names[0], output) == GL_TRUE && output[0] == sentinel[0]);
+    GLfloat value = -1.0f;
+    bind(GL_TEXTURE_2D, names[0]);
+    get_parameter(GL_TEXTURE_2D, GL_TEXTURE_RESIDENT, &value);
+    CHECK(value == GL_TRUE && error() == GL_NO_ERROR);
+    bind(GL_TEXTURE_2D, 0);
+    get_parameter(GL_TEXTURE_2D, GL_TEXTURE_RESIDENT, &value);
+    CHECK(value == GL_TRUE && error() == GL_NO_ERROR);
+
+    prioritize(2, names, priorities);
+    CHECK(error() == GL_NO_ERROR);
+    const GLuint ignored_names[3] = {0, generated_only, 0xfedcba98u};
+    const GLclampf ignored_priorities[3] = {0.1f, 0.2f, 0.3f};
+    prioritize(3, ignored_names, ignored_priorities);
+    CHECK(error() == GL_NO_ERROR);
+    bind(GL_TEXTURE_2D, names[0]);
+    param(GL_TEXTURE_2D, GL_TEXTURE_PRIORITY, 0);
+    value = -1.0f;
+    get_parameter(GL_TEXTURE_2D, GL_TEXTURE_PRIORITY, &value);
+    CHECK(value == 0.0f && error() == GL_NO_ERROR);
+    param_f(GL_TEXTURE_2D, GL_TEXTURE_PRIORITY, 0.5f);
+    value = -1.0f;
+    get_parameter(GL_TEXTURE_2D, GL_TEXTURE_PRIORITY, &value);
+    CHECK(value == 0.5f && error() == GL_NO_ERROR);
+    prioritize(2, names, priorities);
+    CHECK(error() == GL_NO_ERROR);
+    for (unsigned i = 0; i < 2; ++i) {
+        bind(GL_TEXTURE_2D, names[i]);
+        value = -1.0f;
+        get_parameter(GL_TEXTURE_2D, GL_TEXTURE_PRIORITY, &value);
+        CHECK(value == priorities[i] && error() == GL_NO_ERROR);
+    }
+
+    /* List compilation must copy both input arrays before they are mutated. */
+    GLuint list_names[2] = {names[0], names[1]};
+    GLclampf list_priorities[2] = {0.125f, 0.875f};
+    new_list(91, GL_COMPILE);
+    prioritize(2, list_names, list_priorities);
+    end_list();
+    list_names[0] = 0; list_names[1] = generated_only;
+    list_priorities[0] = 1.0f; list_priorities[1] = 0.0f;
+    call_list(91);
+    for (unsigned i = 0; i < 2; ++i) {
+        bind(GL_TEXTURE_2D, names[i]);
+        value = -1.0f;
+        get_parameter(GL_TEXTURE_2D, GL_TEXTURE_PRIORITY, &value);
+        CHECK(value == (i ? 0.875f : 0.125f));
+    }
+    delete_lists(91, 1);
+
+    /* Residency queries execute immediately and are not compiled. */
+    output[0] = sentinel[0];
+    new_list(92, GL_COMPILE);
+    CHECK(resident(1, names, output) == GL_TRUE);
+    CHECK(output[0] == sentinel[0] && error() == GL_NO_ERROR);
+    end_list();
+    call_list(92);
+    CHECK(error() == GL_NO_ERROR);
+    delete_lists(92, 1);
+
+    list_priorities[0] = 0.33f;
+    list_priorities[1] = 0.66f;
+    new_list(93, GL_COMPILE_AND_EXECUTE);
+    prioritize(2, names, list_priorities);
+    end_list();
+    list_names[0] = generated_only; list_names[1] = 0;
+    list_priorities[0] = 1.0f; list_priorities[1] = 1.0f;
+    for (unsigned i = 0; i < 2; ++i) {
+        bind(GL_TEXTURE_2D, names[i]);
+        value = -1.0f;
+        get_parameter(GL_TEXTURE_2D, GL_TEXTURE_PRIORITY, &value);
+        CHECK(value == (i ? 0.66f : 0.33f));
+    }
+    prioritize(2, names, (const GLclampf[]){0.01f, 0.02f});
+    call_list(93);
+    for (unsigned i = 0; i < 2; ++i) {
+        bind(GL_TEXTURE_2D, names[i]);
+        value = -1.0f;
+        get_parameter(GL_TEXTURE_2D, GL_TEXTURE_PRIORITY, &value);
+        CHECK(value == (i ? 0.66f : 0.33f));
+    }
+    delete_lists(93, 1);
+    remove_names(2, names);
+    remove_names(1, &generated_only);
+    puts("PASS virtual texture residency, validation, sentinels, priorities, copied list inputs and compile modes");
 }
 
 static void expect_error(GLenum expected)
@@ -1362,11 +1486,12 @@ int main(int argc, char **argv)
     const BOOL clip_test = !reference && argc == 4 && !strcmp(argv[3], "--clip-planes");
     const BOOL lighting_test = !reference && argc == 4 && !strcmp(argv[3], "--lighting");
     const BOOL texture_level_test = !reference && argc == 4 && !strcmp(argv[3], "--texture-level");
+    const BOOL residency_test = !reference && argc == 4 && !strcmp(argv[3], "--texture-residency");
     const BOOL rectangle_state_test = !reference && argc == 4 && !strcmp(argv[3], "--rectangle-state");
     const BOOL rectangle_test = !reference && argc == 4 && !strcmp(argv[3], "--rectangles");
     const BOOL lifetime = !reference && argc == 4 && !strcmp(argv[3], "--shared-lifetime");
     const BOOL list_uploads = !reference && argc == 4 && !strcmp(argv[3], "--list-uploads");
-    CHECK(argc != 4 || lifetime || list_uploads || rectangle_test || rectangle_state_test || lighting_test || texture_level_test || clip_test || color_state_test || blend_test);
+    CHECK(argc != 4 || lifetime || list_uploads || rectangle_test || rectangle_state_test || lighting_test || texture_level_test || residency_test || clip_test || color_state_test || blend_test);
     const BOOL pixels = reference || !strcmp(argv[2], "--pixels");
     CHECK(pixels || !strcmp(argv[2], "--state"));
 
@@ -1429,17 +1554,18 @@ int main(int argc, char **argv)
         return 0;
     }
 
-    if (texture_level_test) {
+    if (texture_level_test || residency_test) {
         Handle context = DrvCreateContext(dc);
         CHECK(context);
         table = DrvSetContext(dc, context, NULL);
         CHECK(table && table->count == 336);
-        texture_level_queries();
+        if (texture_level_test) texture_level_queries();
+        if (residency_test) texture_priority_residency();
         CHECK(DrvReleaseContext(context) && DrvDeleteContext(context));
         ReleaseDC(window, dc);
         DestroyWindow(window);
         FreeLibrary(dll);
-        puts("PASS texture level queries");
+        puts(texture_level_test ? "PASS texture level queries" : "PASS texture residency and priority");
         return 0;
     }
 

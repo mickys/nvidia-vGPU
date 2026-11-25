@@ -318,7 +318,7 @@ using StipplePattern = std::array<GLuint, 32>;
 enum class ListOp { front_face, depth_range, polygon_offset, polygon_mode, edge_flag, polygon_stipple, begin, end, vertex, rectangle, raster_position, bitmap, translate, normal, color, material, shade, call, call_offset, list_base, enable, disable, alpha_func, blend_func,
                     tex_coord, bind_texture, tex_env, texture_upload, array_draw, fog, hint,
                     fog_coord, push_attrib, pop_attrib, color_material, light_model, light, clip_plane, tex_gen_mode,
-                    clear, clear_index, clear_color, clear_depth, clear_stencil, depth_mask, stencil_mask, scissor, stencil_func, stencil_op, color_mask, draw_buffer, read_buffer, scale, push_matrix, pop_matrix, matrix_mode, load_identity, load_matrix, mult_matrix };
+                    clear, clear_index, clear_color, clear_depth, clear_stencil, depth_mask, stencil_mask, scissor, stencil_func, stencil_op, color_mask, draw_buffer, read_buffer, scale, push_matrix, pop_matrix, matrix_mode, load_identity, load_matrix, mult_matrix, prioritize_textures };
 
 struct PixelStoreState {
     GLint alignment = 4, row_length = 0, skip_rows = 0, skip_pixels = 0;
@@ -632,6 +632,7 @@ struct Texture {
     Texture *next = nullptr;
     unsigned refs = 1;
     bool defined = false;
+    GLfloat priority = 1.0f;
     GLenum min_filter = GL_NEAREST_MIPMAP_LINEAR, mag_filter = GL_LINEAR;
     LONG64 revision = 0;
     TextureLevel levels[max_texture_levels] = {};
@@ -3709,6 +3710,54 @@ void APIENTRY delete_textures(GLsizei count, const GLuint *names)
     }
 }
 
+void APIENTRY prioritize_textures(GLsizei count, const GLuint *names, const GLclampf *priorities)
+{
+    if (!outside_primitive()) return;
+    if (count < 0) { set_error(GL_INVALID_VALUE); return; }
+    if (count && (!names || !priorities)) { set_error(GL_INVALID_VALUE); return; }
+    if (!count) return;
+    if (current->compiling && !current->list_depth) {
+        const size_t item_bytes = sizeof(GLuint) + sizeof(GLfloat);
+        if (size_t(count) > SIZE_MAX / item_bytes) { current->compile_failed = true; set_error(GL_OUT_OF_MEMORY); return; }
+        const size_t bytes = size_t(count) * item_bytes;
+        if (bytes > max_list_payload_bytes - current->pending_list.payload_bytes) { current->compile_failed = true; set_error(GL_OUT_OF_MEMORY); return; }
+        ListCommand command{ListOp::prioritize_textures};
+        command.first = static_cast<GLenum>(count);
+        command.bitmap.reset(new (std::nothrow) GLubyte[bytes]);
+        if (!command.bitmap) { current->compile_failed = true; set_error(GL_OUT_OF_MEMORY); return; }
+        memcpy(command.bitmap.get(), names, size_t(count) * sizeof(GLuint));
+        memcpy(command.bitmap.get() + size_t(count) * sizeof(GLuint), priorities, size_t(count) * sizeof(GLfloat));
+        current->pending_list.payload_bytes += bytes;
+        const bool execute = current->compile_execute;
+        if (record_list_command(std::move(command)) && !execute) return;
+    }
+    ListLock<true> lock(current->list_space->texture_lock);
+    for (GLsizei i = 0; i < count; ++i) {
+        auto *texture = *find_texture(names[i]);
+        if (texture && texture->defined) texture->priority = std::clamp(priorities[i], 0.0f, 1.0f);
+    }
+}
+
+GLboolean APIENTRY are_textures_resident(GLsizei count, const GLuint *names, GLboolean *residences)
+{
+    if (!outside_primitive()) return GL_FALSE;
+    if (count < 0) { set_error(GL_INVALID_VALUE); return GL_FALSE; }
+    if (count && !names) { set_error(GL_INVALID_VALUE); return GL_FALSE; }
+    if (!count) return GL_TRUE;
+    if (count && !residences) { set_error(GL_INVALID_VALUE); return GL_FALSE; }
+    ListLock<false> lock(current->list_space->texture_lock);
+    // Virtual-memory textures are always resident. Validate the whole list
+    // first so an invalid name never partially changes the caller's array.
+    for (GLsizei i = 0; i < count; ++i) {
+        auto *texture = *find_texture(names[i]);
+        if (!names[i] || !texture || !texture->defined) {
+            set_error(GL_INVALID_VALUE);
+            return GL_FALSE;
+        }
+    }
+    return GL_TRUE;
+}
+
 GLboolean APIENTRY is_texture(GLuint name)
 {
     if (!outside_primitive())
@@ -3733,6 +3782,9 @@ void APIENTRY tex_parameter_i(GLenum target, GLenum parameter, GLint value)
     ListLock<true> lock(current->list_space->texture_lock);
     auto &texture = current->texture();
     switch (parameter) {
+    case GL_TEXTURE_PRIORITY:
+        texture.priority = std::clamp(static_cast<GLfloat>(value), 0.0f, 1.0f);
+        return;
     case GL_TEXTURE_MIN_FILTER:
         if (value == GL_NEAREST || value == GL_LINEAR ||
             (value >= GL_NEAREST_MIPMAP_NEAREST && value <= GL_LINEAR_MIPMAP_LINEAR)) {
@@ -3758,7 +3810,16 @@ void APIENTRY tex_parameter_i(GLenum target, GLenum parameter, GLint value)
 
 void APIENTRY tex_parameter_f(GLenum target, GLenum parameter, GLfloat value)
 {
-    // The supported parameters take small, integral GL enumerants.
+    if (parameter == GL_TEXTURE_PRIORITY) {
+        if (!outside_primitive()) return;
+        if (!std::isfinite(value)) { set_error(GL_INVALID_VALUE); return; }
+        if (target != GL_TEXTURE_2D) { set_error(GL_INVALID_ENUM); return; }
+        if (current->compiling) { set_error(GL_INVALID_OPERATION); return; }
+        ListLock<true> lock(current->list_space->texture_lock);
+        current->texture().priority = std::clamp(value, 0.0f, 1.0f);
+        return;
+    }
+    // The remaining supported parameters take small, integral GL enumerants.
     if (value >= 0 && value <= 0xffff && value == static_cast<GLint>(value)) {
         tex_parameter_i(target, parameter, static_cast<GLint>(value));
     } else if (outside_primitive()) {
@@ -3775,7 +3836,8 @@ void APIENTRY get_tex_parameter_fv(GLenum target, GLenum parameter, GLfloat *val
         return;
     }
     if (parameter != GL_TEXTURE_MIN_FILTER && parameter != GL_TEXTURE_MAG_FILTER &&
-        parameter != GL_TEXTURE_WRAP_S && parameter != GL_TEXTURE_WRAP_T) {
+        parameter != GL_TEXTURE_WRAP_S && parameter != GL_TEXTURE_WRAP_T &&
+        parameter != GL_TEXTURE_PRIORITY && parameter != GL_TEXTURE_RESIDENT) {
         set_error(GL_INVALID_ENUM);
         return;
     }
@@ -3785,7 +3847,9 @@ void APIENTRY get_tex_parameter_fv(GLenum target, GLenum parameter, GLfloat *val
     }
     ListLock<false> lock(current->list_space->texture_lock);
     const auto &texture = current->texture();
-    *value = static_cast<GLfloat>(parameter == GL_TEXTURE_MIN_FILTER ? texture.min_filter :
+    *value = parameter == GL_TEXTURE_PRIORITY ? texture.priority :
+        parameter == GL_TEXTURE_RESIDENT ? GL_TRUE :
+        static_cast<GLfloat>(parameter == GL_TEXTURE_MIN_FILTER ? texture.min_filter :
         parameter == GL_TEXTURE_MAG_FILTER ? texture.mag_filter : GL_REPEAT);
 }
 
@@ -6417,6 +6481,10 @@ void replay_list(GLuint name)
         case ListOp::alpha_func: alpha_func(command.first, v[0]); break;
         case ListOp::blend_func: blend_func(command.first, command.second); break;
         case ListOp::tex_coord: tex_coord4f(v[0], v[1], v[2], v[3]); break;
+        case ListOp::prioritize_textures:
+            prioritize_textures(command.first, reinterpret_cast<const GLuint *>(command.bitmap.get()),
+                reinterpret_cast<const GLfloat *>(command.bitmap.get() + size_t(command.first) * sizeof(GLuint)));
+            break;
         case ListOp::bind_texture: bind_texture(command.first, command.second); break;
         case ListOp::tex_env:
             if (command.first == GL_TEXTURE_ENV_COLOR)
@@ -6975,6 +7043,8 @@ const osvgpu_gl_dispatch &dispatch()
         entries.slots[OSVGPU_GL_DELETE_TEXTURES] = surface_guarded_proc<delete_textures>();
         entries.slots[OSVGPU_GL_GEN_TEXTURES] = surface_guarded_proc<gen_textures>();
         entries.slots[OSVGPU_GL_IS_TEXTURE] = surface_guarded_proc<is_texture>();
+        entries.slots[OSVGPU_GL_PRIORITIZE_TEXTURES] = surface_guarded_proc<prioritize_textures>();
+        entries.slots[OSVGPU_GL_ARE_TEXTURES_RESIDENT] = surface_guarded_proc<are_textures_resident>();
         entries.slots[OSVGPU_GL_NEW_LIST] = surface_guarded_proc<new_list>();
         entries.slots[OSVGPU_GL_END_LIST] = surface_guarded_proc<end_list>();
         entries.slots[OSVGPU_GL_CALL_LIST] = surface_guarded_proc<call_list>();
