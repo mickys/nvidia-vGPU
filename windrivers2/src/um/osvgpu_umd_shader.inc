@@ -2,6 +2,7 @@
  * Compilation by itself is not evidence of GPU shader execution. */
 #define OSVGPU_SHADER_HANDLE_MAGIC 0x5347564fu
 #define OSVGPU_SHADER_MAX_SIGNATURES 128u
+#define OSVGPU_SO_MAX_DECLARATIONS 64u
 struct osvgpu_umd_shader {
     UINT magic;
     osvgpu_umd_device *device;
@@ -19,6 +20,9 @@ struct osvgpu_umd_shader {
 #endif
     osvgpu_umd_shader *next;
     D3D10DDIARG_STAGE_IO_SIGNATURES signatures;
+    UINT so_stride;
+    UINT so_count;
+    D3D10DDIARG_STREAM_OUTPUT_DECLARATION_ENTRY so_entries[OSVGPU_SO_MAX_DECLARATIONS];
     UINT code[];
 };
 
@@ -500,6 +504,122 @@ OSVGPU_CREATE_SHADER(osvgpu_create_vs, OSVGPU_SHADER_VERTEX)
 OSVGPU_CREATE_SHADER(osvgpu_create_ps, OSVGPU_SHADER_PIXEL)
 OSVGPU_CREATE_SHADER(osvgpu_create_gs, OSVGPU_SHADER_GEOMETRY)
 #undef OSVGPU_CREATE_SHADER
+
+/* Keep these typed callbacks internal until a draw packet can capture shader
+ * output. Validation and ownership are prerequisites, not capture support. */
+static BOOL osvgpu_validate_so_decl_10(
+    const D3D10DDIARG_CREATEGEOMETRYSHADERWITHSTREAMOUTPUT *args,
+    const D3D10DDIARG_STAGE_IO_SIGNATURES *io)
+{
+    if (!args || !args->pShaderCode || !io || !io->pOutputSignature ||
+        !args->pOutputStreamDecl || !args->NumEntries ||
+        args->NumEntries > OSVGPU_SO_MAX_DECLARATIONS ||
+        !args->StreamOutputStrideInBytes || args->StreamOutputStrideInBytes > 2048 ||
+        (args->StreamOutputStrideInBytes & 3))
+        return FALSE;
+    UINT masks[4][32] = {{0}}, bytes[4] = {0};
+    for (UINT i = 0; i < args->NumEntries; ++i) {
+        const D3D10DDIARG_STREAM_OUTPUT_DECLARATION_ENTRY *entry =
+            &args->pOutputStreamDecl[i];
+        if (entry->OutputSlot >= 4 || entry->RegisterIndex >= 32 ||
+            !entry->RegisterMask || (entry->RegisterMask & ~15u) ||
+            (masks[entry->OutputSlot][entry->RegisterIndex] & entry->RegisterMask))
+            return FALSE;
+        BYTE signature_mask = 0;
+        for (UINT j = 0; j < io->NumOutputSignatureEntries; ++j)
+            if (io->pOutputSignature[j].Register == entry->RegisterIndex)
+                signature_mask |= io->pOutputSignature[j].Mask;
+        if ((entry->RegisterMask & signature_mask) != entry->RegisterMask)
+            return FALSE;
+        masks[entry->OutputSlot][entry->RegisterIndex] |= entry->RegisterMask;
+        for (UINT component = 0; component < 4; ++component)
+            if (entry->RegisterMask & (1u << component))
+                bytes[entry->OutputSlot] += 4;
+        if (bytes[entry->OutputSlot] > args->StreamOutputStrideInBytes)
+            return FALSE;
+    }
+    return TRUE;
+}
+
+static SIZE_T APIENTRY osvgpu_calc_gs_so_10(D3D10DDI_HDEVICE handle,
+    const D3D10DDIARG_CREATEGEOMETRYSHADERWITHSTREAMOUTPUT *args,
+    const D3D10DDIARG_STAGE_IO_SIGNATURES *io)
+{
+    if (!osvgpu_validate_so_decl_10(args, io) ||
+        (args->pShaderCode[0] >> 16) != OSVGPU_SHADER_GEOMETRY)
+        return (SIZE_T)-1;
+    return osvgpu_calc_shader_size(handle, args->pShaderCode, io);
+}
+
+static void APIENTRY osvgpu_create_gs_so_10(D3D10DDI_HDEVICE handle,
+    const D3D10DDIARG_CREATEGEOMETRYSHADERWITHSTREAMOUTPUT *args,
+    D3D10DDI_HSHADER shader_handle, D3D10DDI_HRTSHADER runtime,
+    const D3D10DDIARG_STAGE_IO_SIGNATURES *io)
+{
+    osvgpu_umd_device *device = osvgpu_device_from_handle(handle);
+    if (osvgpu_calc_gs_so_10(handle, args, io) == (SIZE_T)-1) {
+        osvgpu_shader_error(device);
+        return;
+    }
+    osvgpu_create_shader(handle, args->pShaderCode, shader_handle, runtime, io,
+        OSVGPU_SHADER_GEOMETRY);
+    osvgpu_umd_shader *shader = shader_handle.pDrvPrivate;
+    if (shader && shader->magic == OSVGPU_SHADER_HANDLE_MAGIC && shader->device == device) {
+        shader->so_stride = args->StreamOutputStrideInBytes;
+        shader->so_count = args->NumEntries;
+        memcpy(shader->so_entries, args->pOutputStreamDecl,
+            args->NumEntries * sizeof(shader->so_entries[0]));
+    }
+}
+
+/* D3D11 declarations add streams and per-buffer strides. The internal
+ * prerequisite handles only stream zero in one buffer. */
+static BOOL osvgpu_translate_so_decl_11(
+    const D3D11DDIARG_CREATEGEOMETRYSHADERWITHSTREAMOUTPUT *args,
+    D3D10DDIARG_CREATEGEOMETRYSHADERWITHSTREAMOUTPUT *legacy,
+    D3D10DDIARG_STREAM_OUTPUT_DECLARATION_ENTRY *entries)
+{
+    if (!args || !args->pOutputStreamDecl || !args->BufferStridesInBytes ||
+        !args->NumEntries || args->NumEntries > OSVGPU_SO_MAX_DECLARATIONS ||
+        args->NumStrides != 1 ||
+        (args->RasterizedStream != 0 && args->RasterizedStream != UINT_MAX))
+        return FALSE;
+    for (UINT i = 0; i < args->NumEntries; ++i) {
+        const D3D11DDIARG_STREAM_OUTPUT_DECLARATION_ENTRY *entry =
+            &args->pOutputStreamDecl[i];
+        if (entry->Stream || entry->OutputSlot)
+            return FALSE;
+        entries[i] = (D3D10DDIARG_STREAM_OUTPUT_DECLARATION_ENTRY){
+            entry->OutputSlot, entry->RegisterIndex, entry->RegisterMask};
+    }
+    *legacy = (D3D10DDIARG_CREATEGEOMETRYSHADERWITHSTREAMOUTPUT){
+        args->pShaderCode, entries, args->NumEntries, args->BufferStridesInBytes[0]};
+    return TRUE;
+}
+
+static __attribute__((unused)) SIZE_T APIENTRY osvgpu_calc_gs_so_11(D3D10DDI_HDEVICE handle,
+    const D3D11DDIARG_CREATEGEOMETRYSHADERWITHSTREAMOUTPUT *args,
+    const D3D10DDIARG_STAGE_IO_SIGNATURES *io)
+{
+    D3D10DDIARG_STREAM_OUTPUT_DECLARATION_ENTRY entries[OSVGPU_SO_MAX_DECLARATIONS];
+    D3D10DDIARG_CREATEGEOMETRYSHADERWITHSTREAMOUTPUT legacy;
+    return osvgpu_translate_so_decl_11(args, &legacy, entries) ?
+        osvgpu_calc_gs_so_10(handle, &legacy, io) : (SIZE_T)-1;
+}
+
+static __attribute__((unused)) void APIENTRY osvgpu_create_gs_so_11(D3D10DDI_HDEVICE handle,
+    const D3D11DDIARG_CREATEGEOMETRYSHADERWITHSTREAMOUTPUT *args,
+    D3D10DDI_HSHADER shader, D3D10DDI_HRTSHADER runtime,
+    const D3D10DDIARG_STAGE_IO_SIGNATURES *io)
+{
+    D3D10DDIARG_STREAM_OUTPUT_DECLARATION_ENTRY entries[OSVGPU_SO_MAX_DECLARATIONS];
+    D3D10DDIARG_CREATEGEOMETRYSHADERWITHSTREAMOUTPUT legacy;
+    if (!osvgpu_translate_so_decl_11(args, &legacy, entries)) {
+        osvgpu_shader_error(osvgpu_device_from_handle(handle));
+        return;
+    }
+    osvgpu_create_gs_so_10(handle, &legacy, shader, runtime, io);
+}
 
 static void osvgpu_bind_shader(D3D10DDI_HDEVICE handle,
     D3D10DDI_HSHADER shader_handle, UINT stage)

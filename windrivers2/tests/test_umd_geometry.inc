@@ -251,7 +251,19 @@ static D3D10DDI_HSHADER geometry_create(D3D10DDI_HDEVICE device, const char *pat
         osvgpu_create_vs(device, code, handle, runtime, &io);
     else if (stage == OSVGPU_SHADER_PIXEL)
         osvgpu_create_ps(device, code, handle, runtime, &io);
-    else
+    else if (supported) {
+        const D3D10DDIARG_STREAM_OUTPUT_DECLARATION_ENTRY entry = {0, 0, 15};
+        const D3D10DDIARG_CREATEGEOMETRYSHADERWITHSTREAMOUTPUT so = {
+            code, &entry, 1, 16};
+        assert(osvgpu_calc_gs_so_10(device, &so, &io) == bytes);
+        D3D11DDIARG_STREAM_OUTPUT_DECLARATION_ENTRY entry11 = {0, 0, 0, 15};
+        const UINT stride = 16;
+        const D3D11DDIARG_CREATEGEOMETRYSHADERWITHSTREAMOUTPUT so11 = {
+            code, &entry11, 1, &stride, 1, 0};
+        assert(osvgpu_calc_gs_so_11(device, &so11, &io) == bytes);
+        osvgpu_create_gs_so_11(device, &so11, handle, runtime, &io);
+        entry11.RegisterMask = 0; /* The shader owns its declaration. */
+    } else
         osvgpu_create_gs(device, code, handle, runtime, &io);
     const osvgpu_umd_shader *shader = handle.pDrvPrivate;
     if (!supported) {
@@ -259,6 +271,9 @@ static D3D10DDI_HSHADER geometry_create(D3D10DDI_HDEVICE device, const char *pat
         return handle;
     }
     assert(shader->magic == OSVGPU_SHADER_HANDLE_MAGIC && shader->native_status == S_OK);
+    if (stage == OSVGPU_SHADER_GEOMETRY)
+        assert(shader->so_count == 1 && shader->so_stride == 16 &&
+            shader->so_entries[0].RegisterIndex == 0 && shader->so_entries[0].RegisterMask == 15);
     const struct osvgpu_compiled_program *program = &shader->program;
     const osvgpu_umd_resource *resource = &shader->program_resource;
     assert(resource->allocated && resource->resident);
