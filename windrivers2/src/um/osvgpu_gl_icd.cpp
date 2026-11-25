@@ -352,7 +352,7 @@ using StipplePattern = std::array<GLuint, 32>;
 enum class ListOp { line_stipple, front_face, depth_range, polygon_offset, polygon_mode, point_size, line_width, edge_flag, polygon_stipple, begin, end, vertex, rectangle, raster_position, bitmap, translate, normal, color, material, shade, call, call_offset, list_base, enable, disable, alpha_func, blend_func,
                     tex_coord, bind_texture, tex_env, texture_upload, array_draw, fog, hint,
                     fog_coord, push_attrib, pop_attrib, color_material, light_model, light, clip_plane, tex_gen_mode,
-                    clear, clear_index, clear_color, clear_depth, clear_stencil, depth_mask, stencil_mask, scissor, stencil_func, stencil_op, color_mask, draw_buffer, read_buffer, scale, push_matrix, pop_matrix, matrix_mode, load_identity, load_matrix, mult_matrix, prioritize_textures, map_grid1, map_grid2, map1, map2, eval1, eval2, eval_point1, eval_mesh1, eval_point2, eval_mesh2, tex_parameter, tex_border, index, index_mask, pixel_transfer_f, pixel_transfer_i, pixel_map, pixel_zoom };
+                    clear, clear_accum, clear_index, clear_color, clear_depth, clear_stencil, depth_mask, stencil_mask, scissor, stencil_func, stencil_op, color_mask, draw_buffer, read_buffer, scale, push_matrix, pop_matrix, matrix_mode, load_identity, load_matrix, mult_matrix, prioritize_textures, map_grid1, map_grid2, map1, map2, eval1, eval2, eval_point1, eval_mesh1, eval_point2, eval_mesh2, tex_parameter, tex_border, index, index_mask, pixel_transfer_f, pixel_transfer_i, pixel_map, pixel_zoom };
 
 struct PixelStoreState {
     GLint alignment = 4, row_length = 0, skip_rows = 0, skip_pixels = 0;
@@ -678,6 +678,7 @@ std::array<EvaluatorMap2, ARRAYSIZE(map2_components)> initial_maps2()
 }
 
 struct ServerAttrib {
+    GLfloat accum_clear_value[4];
     GLfloat color_index;
     GLfloat point_size;
     GLuint index_write_mask;
@@ -1159,6 +1160,7 @@ struct Context {
     bool depth_write = true;
     GLenum depth_func = GL_LESS;
     GLclampd depth_clear_value = 1.0;
+    GLfloat accum_clear_value[4] = {};
     StencilState stencil;
     UINT8 color_write_mask = D3D11_COLOR_WRITE_ENABLE_ALL;
     GLenum draw_buffer = GL_BACK, read_buffer = GL_BACK;
@@ -2632,8 +2634,10 @@ void APIENTRY get_state(GLenum name, Scalar *values)
         break;
     }
     case GL_CURRENT_COLOR:
+    case GL_ACCUM_CLEAR_VALUE:
     case GL_COLOR_CLEAR_VALUE: {
-        const GLfloat *color = name == GL_CURRENT_COLOR ? current->vertex_color : current->color;
+        const GLfloat *color = name == GL_CURRENT_COLOR ? current->vertex_color :
+            name == GL_ACCUM_CLEAR_VALUE ? current->accum_clear_value : current->color;
         for (unsigned i = 0; i < 4; ++i) {
             if constexpr (std::is_same_v<Scalar, GLint>)
                 store(i, signed_color_query(color[i]));
@@ -6572,6 +6576,16 @@ void APIENTRY clear_index(GLfloat value)
         current->clear_index = std::trunc(value);
 }
 
+void APIENTRY clear_accum(GLfloat r, GLfloat g, GLfloat b, GLfloat a)
+{
+    if (!current || !outside_primitive() ||
+        record_list_command({ListOp::clear_accum, 0, 0, {r, g, b, a}}))
+        return;
+    const GLfloat values[] = {r, g, b, a};
+    for (UINT i = 0; i < ARRAYSIZE(values); ++i)
+        current->accum_clear_value[i] = std::clamp(values[i], -1.0f, 1.0f);
+}
+
 void APIENTRY clear_color(GLclampf r, GLclampf g, GLclampf b, GLclampf a)
 {
     if (!outside_primitive())
@@ -7774,6 +7788,8 @@ void APIENTRY push_attrib(GLbitfield mask)
         saved.depth_clear_value = current->depth_clear_value;
         saved.depth_func = current->depth_func;
     }
+    if (mask & GL_ACCUM_BUFFER_BIT)
+        std::copy_n(current->accum_clear_value, 4, saved.accum_clear_value);
     if (mask & GL_STENCIL_BUFFER_BIT)
         saved.stencil = current->stencil;
     if (mask & GL_COLOR_BUFFER_BIT) {
@@ -7880,6 +7896,8 @@ void APIENTRY pop_attrib()
         current->depth_func = saved.depth_func;
         current->invalidate_depth_state();
     }
+    if (saved.mask & GL_ACCUM_BUFFER_BIT)
+        std::copy_n(saved.accum_clear_value, 4, current->accum_clear_value);
     if (saved.mask & GL_STENCIL_BUFFER_BIT) {
         current->stencil = saved.stencil;
         current->invalidate_depth_state();
@@ -8052,6 +8070,7 @@ void replay_list(GLuint name)
         case ListOp::clear: clear(command.first); break;
         case ListOp::index: index_scalar(v[0]); break;
         case ListOp::clear_index: clear_index(v[0]); break;
+        case ListOp::clear_accum: clear_accum(v[0], v[1], v[2], v[3]); break;
         case ListOp::clear_color: clear_color(v[0], v[1], v[2], v[3]); break;
         case ListOp::clear_depth: clear_depth(command.plane[0]); break;
         case ListOp::depth_range: depth_range(command.plane[0], command.plane[1]); break;
@@ -8809,6 +8828,7 @@ const osvgpu_gl_dispatch &dispatch()
         entries.slots[OSVGPU_GL_INDEX_UB] = surface_guarded_proc<index_scalar<GLubyte>>();
         entries.slots[OSVGPU_GL_INDEX_UBV] = surface_guarded_proc<index_vector<GLubyte>>();
         entries.slots[OSVGPU_GL_CLEAR_INDEX] = surface_guarded_proc<clear_index>();
+        entries.slots[OSVGPU_GL_CLEAR_ACCUM] = surface_guarded_proc<clear_accum>();
         entries.slots[OSVGPU_GL_CLEAR_COLOR] = surface_guarded_proc<clear_color>();
         entries.slots[OSVGPU_GL_SCISSOR] = surface_guarded_proc<scissor>();
         entries.slots[OSVGPU_GL_CLEAR_STENCIL] = surface_guarded_proc<clear_stencil>();
