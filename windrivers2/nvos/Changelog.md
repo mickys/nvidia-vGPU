@@ -1,5 +1,13 @@
 # Changelog
 
+## OpenGL · line stipple state and resource-backed pixel patterns
+
+Commit timestamp: 2026-11-25T11:08:59+02:00 · 2026-11-25 11:08:59 EET (UTC+02:00) · `2a35180`
+
+Implemented glLineStipple at ICD ordinal 167 with factor clamp, pattern/query state, display-list replay and attribute restoration. Separate polygon/line shader variants preserve mixed draw order; points and bitmaps remain unaffected. Real D3D11 target/staging tests cover horizontal, vertical, reversed, diagonal and sampled fractional lines, polygon outlines with edge flags/front-back/culling, and guarded loop closure including 4100-vertex batches. Werror builds, 224 shader variants and texture/mesh regressions passed independently. Prior cache and stale-loop negative controls fail as expected. WARP was requested; Wine adapter identity does not prove physical GPU. Broader fractional/diamond-exit behavior, native public ICD routing and GPU qualification remain open; function status is Partial.
+
+Exact patch b17a1760e6d6f36379ab1984a24cd4c2bb584e91d68fe42bfbb80fc2e1a5258a; independent review plan5-line-stipple-review-179; current-source qualification plan5-line-stipple-loop-fix-178.
+
 ## Direct3D 11 · R8G8B8A8_UINT created-view UAV clears
 
 Commit timestamp: 2026-11-25T10:28:05+02:00 · 2026-11-25 10:28:05 EET (UTC+02:00) · `89b8e2e`

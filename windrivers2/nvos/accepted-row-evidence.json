@@ -645,6 +645,16 @@
       "api": "Direct3D 11",
       "name": "D3D11 DDI R8G8B8A8_UINT UAV clears (created view)",
       "description": "Added four-byte R8G8B8A8_UINT buffer UAV creation and Uint clears repeating the low eight bits of each of the four Values channels. Actual created-view lifetime, full-range guard bytes, final element, bounds rejection and Float rejection before Lock passed. Independent and current-source Werror builds plus creation, focused clear, DXGI flip-table and full 106-callback private Wine regressions passed. Existing R16G16_UINT ownership controls and earlier typed formats are retained. Offline DDI qualification only; native public runtime and GPU execution remain open."
+    },
+    {
+      "api": "OpenGL",
+      "name": "glLineStipple",
+      "description": "Implemented glLineStipple at ICD ordinal 167 with factor clamp, pattern/query state, display-list replay and attribute restoration. Separate polygon/line shader variants preserve mixed draw order; points and bitmaps remain unaffected. Real D3D11 target/staging tests cover horizontal, vertical, reversed, diagonal and sampled fractional lines, polygon outlines with edge flags/front-back/culling, and guarded loop closure including 4100-vertex batches. Werror builds, 224 shader variants and texture/mesh regressions passed independently. Prior cache and stale-loop negative controls fail as expected. WARP was requested; Wine adapter identity does not prove physical GPU. Broader fractional/diamond-exit behavior, native public ICD routing and GPU qualification remain open; function status is Partial."
+    },
+    {
+      "api": "OpenGL",
+      "name": "GL 1.1 line stipple internal D3D11 pixels",
+      "description": "Implemented glLineStipple at ICD ordinal 167 with factor clamp, pattern/query state, display-list replay and attribute restoration. Separate polygon/line shader variants preserve mixed draw order; points and bitmaps remain unaffected. Real D3D11 target/staging tests cover horizontal, vertical, reversed, diagonal and sampled fractional lines, polygon outlines with edge flags/front-back/culling, and guarded loop closure including 4100-vertex batches. Werror builds, 224 shader variants and texture/mesh regressions passed independently. Prior cache and stale-loop negative controls fail as expected. WARP was requested; Wine adapter identity does not prove physical GPU. Broader fractional/diamond-exit behavior, native public ICD routing and GPU qualification remain open; function status is Partial."
     }
   ]
 }
