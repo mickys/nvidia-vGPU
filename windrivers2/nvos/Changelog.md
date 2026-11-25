@@ -1,5 +1,13 @@
 # Changelog
 
+## OpenGL · Virtual texture residency and priorities
+
+Commit timestamp: 2026-11-25T03:55:57+02:00 · 2026-11-25 03:55:57 EET (UTC+02:00) · `452fa65`
+
+Current-source Werror ICD and probe builds and independent private Wine replay passed virtual-memory residency, invalid-name errors with untouched output sentinels, priority clamping, default-texture priority, copied display-list inputs and compile modes. Residency queries do not mutate state. Public WGL routing and native pixels remain unqualified.
+
+Reviewed patch SHA-256 `2a8768e329ba7d01780c64684155253cb8e34e1817205ebd6066000ca07fb85c`; independent review `plan5-residency-review-040`. Legal 1D texture targets, border color and complete vector parameter support remain open.
+
 ## Direct3D 11 · Preserve UAV bindings for empty updates
 
 Commit timestamp: 2026-11-25T03:36:12+02:00 · 2026-11-25 03:36:12 EET (UTC+02:00) · `264d20f`

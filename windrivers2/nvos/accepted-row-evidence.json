@@ -224,7 +224,7 @@
     {
       "api": "OpenGL",
       "name": "glGetTexParameterfv",
-      "description": "Direct ICD replay passed bounded GL_TEXTURE_2D scalar MIN_FILTER, MAG_FILTER, WRAP_S and WRAP_T float queries, defaults and changed values, invalid input and unchanged-output guards. Legal GL_TEXTURE_1D, BORDER_COLOR, PRIORITY and RESIDENT remain unsupported; public WGL routing and native pixels remain unqualified."
+      "description": "Direct ICD replay passed bounded GL_TEXTURE_2D scalar MIN_FILTER, MAG_FILTER, WRAP_S and WRAP_T float queries, plus priority values and virtual-memory residency. Invalid input preserves output. Legal GL_TEXTURE_1D and BORDER_COLOR remain unsupported; public WGL routing and native pixels remain unqualified."
     },
     {
       "api": "OpenGL",
@@ -280,6 +280,26 @@
       "api": "OpenGL",
       "name": "glEdgeFlagPointer",
       "description": "Current-source production ICD and source-included fixture built with warnings as errors. Private Wine replay passed edge-array descriptors, stride and pointer guards, element and draw propagation, copied display-list inputs and production polygon-boundary assembly. Public WGL routing and native raster pixels remain unqualified."
+    },
+    {
+      "api": "OpenGL",
+      "name": "glAreTexturesResident",
+      "description": "Current-source Werror ICD and probe builds and independent private Wine replay passed virtual-memory residency, invalid-name errors with untouched output sentinels, priority clamping, default-texture priority, copied display-list inputs and compile modes. Residency queries do not mutate state. Public WGL routing and native pixels remain unqualified."
+    },
+    {
+      "api": "OpenGL",
+      "name": "glPrioritizeTextures",
+      "description": "Current-source Werror ICD and probe builds and independent private Wine replay passed virtual-memory residency, invalid-name errors with untouched output sentinels, priority clamping, default-texture priority, copied display-list inputs and compile modes. Residency queries do not mutate state. Public WGL routing and native pixels remain unqualified."
+    },
+    {
+      "api": "OpenGL",
+      "name": "glTexParameterf",
+      "description": "Tex Parameterf · GL_VERSION_1_0 (target, pname, param) Project evidence: Direct ICD Wine replay passed bounded GL_TEXTURE_2D GL_TEXTURE_PRIORITY scalar updates, clamping and default-texture readback. Full parameter/target coverage and native pixels remain unqualified."
+    },
+    {
+      "api": "OpenGL",
+      "name": "glTexParameteri",
+      "description": "Tex Parameteri · GL_VERSION_1_0 (target, pname, param) Project evidence: Direct ICD Wine replay passed bounded GL_TEXTURE_2D GL_TEXTURE_PRIORITY scalar updates, clamping and default-texture readback. Full parameter/target coverage and native pixels remain unqualified."
     }
   ]
 }
