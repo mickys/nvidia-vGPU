@@ -810,6 +810,21 @@
       "api": "OpenGL",
       "name": "GL 1.1 logical texture-level component metadata qualification",
       "description": "Offline CPU/Wine fixture passed 714 dispatch-level iv/fv component-size, dimension, internal-format and proxy-default queries for currently allocated supported 8-bit logical texture storage. It checked GL 1.1 logical component membership: ALPHA, LUMINANCE, LUMINANCE_ALPHA, INTENSITY, RGB and RGBA; allocated components report eight bits and nonmembers/unallocated proxy components report zero. Width, height, internal-format, border and undefined-extent policies were unchanged. Current production Werror and six focused fixture builds/replays passed, including 4,256 CopyTex logical-format queries and 263 rendered-copy cases. WARP was requested and adapter identity is reported separately; no current native/public ICD or physical GPU result is claimed. Ordinary upload formats, explicit border=1 images and front-buffer reads remain open."
+    },
+    {
+      "api": "OpenGL",
+      "name": "glCopyTexImage1D",
+      "description": "Partial GL 1.1 framebuffer-copy subset for currently supported 1D targets and storage. Offline CPU/Wine fixtures passed logical-format query and pixel cases; 1D pack behavior follows the single-row rules. Explicit image border=1 and front-buffer reads are not qualified, and ordinary upload formats remain a separate gap. Native/public ICD routing and physical GPU behavior remain unqualified. Function status remains Partial."
+    },
+    {
+      "api": "OpenGL",
+      "name": "glCopyTexSubImage1D",
+      "description": "Partial GL 1.1 framebuffer-copy subset for currently supported 1D targets and storage. Offline CPU/Wine fixtures passed logical-format query and pixel cases; 1D pack behavior follows the single-row rules. Explicit image border=1 and front-buffer reads are not qualified, and ordinary upload formats remain a separate gap. Native/public ICD routing and physical GPU behavior remain unqualified. Function status remains Partial."
+    },
+    {
+      "api": "OpenGL",
+      "name": "GL 1.1 CopyTexImage1D/CopyTexSubImage1D query and pixel qualification",
+      "description": "Offline CPU/Wine qualification for the supported 1D framebuffer-copy query/pixel path, retaining the 2D cases. The shared fixture passed 8,512 logical queries (4,256 per target) and 526 rendered copy cases (263 per target). It checked target-specific 1D storage, logical format membership, dimension/format queries, and 1D pack rules: a one-row image ignores row length, row skips, and alignment but honors pixel skips and byte swapping. The pixel transfer fixture passed CopyTex1D/2D transfer, guards, errors, and display-list once-only behavior. Nine focused private Wine fixtures passed with Werror builds; the exact BASE negative control failed a valid 1D copy with GL_INVALID_OPERATION as expected. WARP was requested; no native/public ICD or physical GPU result is claimed. Explicit border=1 images, front-buffer reads, and ordinary texture uploads remain open."
     }
   ]
 }

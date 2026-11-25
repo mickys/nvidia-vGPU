@@ -1,5 +1,13 @@
 # Changelog
 
+## OpenGL · partial CopyTexImage1D and CopyTexSubImage1D
+
+Commit timestamp: 2026-11-25T15:00:49+02:00 · 2026-11-25 15:00:49 EET (UTC+02:00) · `531bff0`
+
+Added partial 1D framebuffer-to-texture copy image/subimage paths alongside the existing 2D subset, with target-specific storage and logical-format query behavior. The shared 1D/2D fixture passed 8,512 logical queries (4,256 per target) and 526 rendered copy cases (263 per target); 1D pack semantics treat the image as a single row, ignoring row length, row skips, and alignment while honoring pixel skips and byte swaps. Nine focused private Wine fixtures passed, including once-only copy transfer and retained 2D/query regressions. This qualifies an internal CPU/Wine subset only. glCopyTexImage1D/glCopyTexSubImage1D remain Partial; explicit border=1 images and front-buffer reads remain unsupported/unqualified. Ordinary upload formats, native/public ICD routing, and physical GPU behavior remain open.
+
+Exact patch dcf2ae901de0c5eebb2f98fb37b6a6e7a245afbd91503705bb60e8a6130c4e8d; independent review `plan5-copytex1d-query-review-252`; current-source qualification `plan5-copytex1d-merge-256`. The current CopyTex 1D/2D format fixture includes the accepted GetTexImage query matrix and preserves the 247 texture-level component metadata helper.
+
 ## OpenGL · logical texture-level component metadata
 
 Commit timestamp: 2026-11-25T14:51:00+02:00 · 2026-11-25 14:51:00 EET (UTC+02:00) · `28b39c9`
