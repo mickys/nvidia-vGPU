@@ -10,10 +10,10 @@ int main() {
  auto reflect=reinterpret_cast<decltype(&D3DReflect)>(GetProcAddress(library,"D3DReflect"));check(compile && reflect,"compiler exports");
  const char *entries[]={"ps","sample_ps","decal_ps","replace_rgba_ps","replace_rgb_ps","blend_rgb_ps","blend_rgba_ps"};
  static_assert(ARRAYSIZE(entries)==static_cast<unsigned>(TextureMode::count));
- static_assert(offsetof(FragmentConstants,env_color)==176 && sizeof(FragmentConstants)==192);
+ static_assert(offsetof(FragmentConstants,env_color)==176 && offsetof(FragmentConstants,line_pattern)==192 && sizeof(FragmentConstants)==208);
  unsigned total=0;
- for(unsigned mode=0;mode<ARRAYSIZE(entries);++mode) for(unsigned flags=0;flags<16;++flags) {
-  const D3D_SHADER_MACRO macros[]={{"STIPPLE",flags&1?"1":"0"},{"USE_FOG",flags&2?"1":"0"},{"ALPHA_TEST",flags&4?"1":"0"},{"TWO_SIDED",flags&8?"1":"0"},{nullptr,nullptr}};
+ for(unsigned mode=0;mode<ARRAYSIZE(entries);++mode) for(unsigned flags=0;flags<32;++flags) {
+  const D3D_SHADER_MACRO macros[]={{"STIPPLE",flags&1?"1":"0"},{"USE_FOG",flags&2?"1":"0"},{"ALPHA_TEST",flags&4?"1":"0"},{"TWO_SIDED",flags&8?"1":"0"},{"LINE_STIPPLE",flags&16?"1":"0"},{nullptr,nullptr}};
   ID3DBlob *code=nullptr,*errors=nullptr;
   HRESULT hr=compile(production_gl_shader,sizeof(production_gl_shader)-1,nullptr,macros,nullptr,entries[mode],"ps_4_0",0,0,&code,&errors);
   if(FAILED(hr)){std::fprintf(stderr,"%s flags=%u HRESULT=%lx\n",entries[mode],flags,(unsigned long)hr);if(errors)std::fwrite(errors->GetBufferPointer(),1,errors->GetBufferSize(),stderr);}
@@ -28,5 +28,5 @@ int main() {
   code->Release();++total;
  }
  ID3DBlob *vertex=nullptr;check(SUCCEEDED(compile(production_gl_shader,sizeof(production_gl_shader)-1,nullptr,nullptr,nullptr,"vs","vs_4_0",0,0,&vertex,nullptr)),"production vertex compile");vertex->Release();FreeLibrary(library);
- std::printf("PASS %u production pixel variants, vertex shader and blend cbuffer reflection\n",total);
+ std::printf("PASS %u production pixel variants including line stipple, vertex shader and cbuffer reflection\n",total);
 }

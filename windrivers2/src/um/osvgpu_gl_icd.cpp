@@ -200,6 +200,9 @@ struct Vertex {
     GLfloat fog_coord;
     GLfloat back_color[4];
     GLdouble user_distance[user_clip_planes];
+    GLfloat line_origin[2];
+    GLfloat line_direction[2];
+    GLuint line_phase;
 };
 
 struct BoundaryVertex {
@@ -213,6 +216,12 @@ struct FogState {
     GLenum source = GL_FRAGMENT_DEPTH_EXT;
 };
 
+constexpr unsigned line_stipple_bit(GLushort pattern, unsigned factor, uint64_t counter)
+{
+    const unsigned repeat = factor < 1 ? 1 : factor > 256 ? 256 : factor;
+    return (pattern >> ((counter / repeat) & 15u)) & 1u;
+}
+
 struct FragmentConstants {
     GLfloat color[4];
     GLfloat linear_scale, linear_offset, density, mode;
@@ -220,11 +229,13 @@ struct FragmentConstants {
     GLuint drawable_height;
     GLuint stipple_rows[32];
     GLfloat env_color[4];
+    GLuint line_pattern, line_factor, line_enabled, line_padding;
 };
 static_assert(sizeof(FragmentConstants) % 16 == 0);
 static_assert(offsetof(FragmentConstants, stipple_rows) == 48);
 static_assert(offsetof(FragmentConstants, env_color) == 176);
-static_assert(sizeof(FragmentConstants) == 192);
+static_assert(offsetof(FragmentConstants, line_pattern) == 192);
+static_assert(sizeof(FragmentConstants) == 208);
 
 bool owns_monitor(IDXGIAdapter1 *adapter, HMONITOR monitor)
 {
@@ -317,7 +328,7 @@ enum class TextureMode : unsigned { none, modulate, decal, replace_rgba, replace
 
 using StipplePattern = std::array<GLuint, 32>;
 
-enum class ListOp { front_face, depth_range, polygon_offset, polygon_mode, edge_flag, polygon_stipple, begin, end, vertex, rectangle, raster_position, bitmap, translate, normal, color, material, shade, call, call_offset, list_base, enable, disable, alpha_func, blend_func,
+enum class ListOp { line_stipple, front_face, depth_range, polygon_offset, polygon_mode, edge_flag, polygon_stipple, begin, end, vertex, rectangle, raster_position, bitmap, translate, normal, color, material, shade, call, call_offset, list_base, enable, disable, alpha_func, blend_func,
                     tex_coord, bind_texture, tex_env, texture_upload, array_draw, fog, hint,
                     fog_coord, push_attrib, pop_attrib, color_material, light_model, light, clip_plane, tex_gen_mode,
                     clear, clear_index, clear_color, clear_depth, clear_stencil, depth_mask, stencil_mask, scissor, stencil_func, stencil_op, color_mask, draw_buffer, read_buffer, scale, push_matrix, pop_matrix, matrix_mode, load_identity, load_matrix, mult_matrix, prioritize_textures, map_grid1, map_grid2, map1, map2, eval1, eval2, eval_point1, eval_mesh1, eval_point2, eval_mesh2, tex_parameter, tex_border, index, index_mask, pixel_transfer_f, pixel_transfer_i, pixel_map, pixel_zoom };
@@ -524,7 +535,7 @@ constexpr GLenum saved_enables[] = {GL_TEXTURE_2D, GL_DEPTH_TEST, GL_FRAMEBUFFER
     GL_BLEND, GL_ALPHA_TEST, GL_FOG, GL_LIGHTING, GL_NORMALIZE, GL_CULL_FACE, GL_COLOR_MATERIAL, GL_CLIP_PLANE0, GL_CLIP_PLANE1, GL_CLIP_PLANE2,
     GL_CLIP_PLANE3, GL_CLIP_PLANE4, GL_CLIP_PLANE5,
     GL_TEXTURE_GEN_S, GL_TEXTURE_GEN_T, GL_SCISSOR_TEST, GL_STENCIL_TEST, GL_POLYGON_STIPPLE,
-    GL_POLYGON_OFFSET_FILL, GL_MAP1_COLOR_4, GL_MAP1_INDEX, GL_MAP1_NORMAL,
+    GL_POLYGON_OFFSET_FILL, GL_LINE_STIPPLE, GL_MAP1_COLOR_4, GL_MAP1_INDEX, GL_MAP1_NORMAL,
     GL_MAP1_TEXTURE_COORD_1, GL_MAP1_TEXTURE_COORD_2, GL_MAP1_TEXTURE_COORD_3,
     GL_MAP1_TEXTURE_COORD_4, GL_MAP1_VERTEX_3, GL_MAP1_VERTEX_4,
     GL_MAP2_COLOR_4, GL_MAP2_INDEX, GL_MAP2_NORMAL, GL_MAP2_TEXTURE_COORD_1,
@@ -657,7 +668,9 @@ struct ServerAttrib {
     GLfloat clear_index;
     PolygonOffset polygon_offset;
     StipplePattern stipple;
-    bool stipple_enabled, edge;
+    bool stipple_enabled, line_stipple_enabled, edge;
+    GLint line_stipple_factor;
+    GLushort line_stipple_pattern;
     GLenum polygon_mode[2];
     AlphaTest alpha_test;
     ScissorState scissor;
@@ -849,7 +862,7 @@ struct DrawableStorage {
     ID3D11BlendState *blend_state = nullptr;
     ID3D11DepthStencilState *depth_state = nullptr;
     ID3D11VertexShader *vs = nullptr;
-    ID3D11PixelShader *pixel_shaders[2][2][2][2][static_cast<unsigned>(TextureMode::count)] = {};
+    ID3D11PixelShader *pixel_shaders[3][2][2][2][static_cast<unsigned>(TextureMode::count)] = {};
     ID3D11Buffer *fragment_buffer = nullptr;
     ID3D11ShaderResourceView *sample_view = nullptr;
     ID3D11SamplerState *samplers[8] = {};
@@ -1106,7 +1119,10 @@ struct Context {
     bool blend_dirty = false, depth_dirty = false, biased_raster_dirty = false;
     bool swapping = false; // Pins this association under contexts_lock.
     bool framebuffer_srgb = false, blend = false;
-    bool stipple_enabled = false;
+    bool stipple_enabled = false, line_stipple_enabled = false;
+    unsigned line_counter = 0;
+    GLint line_stipple_factor = 1;
+    GLushort line_stipple_pattern = 0xffff;
     StipplePattern stipple = [] {
         StipplePattern pattern;
         pattern.fill(~0u);
@@ -1197,6 +1213,7 @@ struct Context {
         case GL_FRAMEBUFFER_SRGB: return &framebuffer_srgb;
         case GL_BLEND: return &blend;
         case GL_POLYGON_STIPPLE: return &stipple_enabled;
+        case GL_LINE_STIPPLE: return &line_stipple_enabled;
         case GL_POLYGON_OFFSET_FILL: return &polygon_offset.enabled;
         case GL_ALPHA_TEST: return &alpha_test.enabled;
         case GL_FOG: return &fog_enabled;
@@ -1539,7 +1556,7 @@ struct Context {
         return acquire_buffers();
     }
 
-    bool initialize_draw(ID3D11PixelShader **shader = nullptr, TextureMode texture_mode = TextureMode::none, bool two_sided_draw = false, bool use_fog = true, bool alpha_test_draw = false, bool stippled = false)
+    bool initialize_draw(ID3D11PixelShader **shader = nullptr, TextureMode texture_mode = TextureMode::none, bool two_sided_draw = false, bool use_fog = true, bool alpha_test_draw = false, bool stippled = false, bool line_stippled = false)
     {
         HMODULE compiler = LoadLibraryExW(L"d3dcompiler_47.dll", nullptr,
                                           LOAD_LIBRARY_SEARCH_SYSTEM32);
@@ -1549,18 +1566,30 @@ struct Context {
             GetProcAddress(compiler, "D3DCompile"));
         const char source[] =
             "struct V { float4 p : SV_Position; float4 c : COLOR; float4 uv : TEXCOORD0;"
-            " float fogCoord : TEXCOORD1; float4 back : COLOR1; };"
+            " float fogCoord : TEXCOORD1; float4 back : COLOR1; noperspective float2 lineOrigin : TEXCOORD2; noperspective float2 lineDirection : TEXCOORD3; nointerpolation uint linePhase : TEXCOORD4; };"
             "V vs(float4 p : POSITION, float4 c : COLOR, float4 uv : TEXCOORD0,"
-            " float fogCoord : TEXCOORD1, float4 back : COLOR1) {"
-            " V o; o.p = p; o.c = c; o.uv = uv; o.fogCoord = fogCoord; o.back = back; return o; }"
+            " float fogCoord : TEXCOORD1, float4 back : COLOR1, float2 lineOrigin : TEXCOORD2,"
+            " float2 lineDirection : TEXCOORD3, uint linePhase : TEXCOORD4) {"
+            " V o; o.p = p; o.c = c; o.uv = uv; o.fogCoord = fogCoord; o.back = back; o.lineOrigin = lineOrigin; o.lineDirection = lineDirection; o.linePhase = linePhase; return o; }"
             "cbuffer Fragment : register(b0) { float4 fogColor; float scale, offset, density, mode;"
-            " float explicitCoord, alphaFunc, alphaRef; uint height; uint4 pattern[8]; float4 envColor; };"
-            "float4 shade(float4 c, float fogCoord, float2 position) {\n"
+            " float explicitCoord, alphaFunc, alphaRef; uint height; uint4 pattern[8]; float4 envColor;"
+            " uint linePattern, lineFactor, lineEnabled, linePadding; };"
+            "float4 shade(float4 c, float fogCoord, float2 position, float2 lineOrigin, float2 lineDirection, uint linePhase) {\n"
             "#if STIPPLE\n"
             " uint y = (height - 1u - (uint)position.y) & 31u;"
             " uint bits = pattern[y >> 2][y & 3u];"
             " if (((bits >> ((uint)position.x & 31u)) & 1u) == 0u) discard;\n"
             "#endif\n"
+            "#if LINE_STIPPLE\n"
+            // SV_Position has a top-left origin; the legacy GL line direction
+            // is expressed in bottom-left window coordinates.
+            " float2 delta = float2(position.x - lineOrigin.x, height - position.y - lineOrigin.y);"
+            " float along = dot(delta, lineDirection);"
+            " uint step = linePhase + (uint)max(0.0, floor(along + 0.5));"
+            " uint bit = (step / max(lineFactor, 1u)) & 15u;"
+            " if (lineEnabled != 0u && ((linePattern >> bit) & 1u) == 0u) discard;\n"
+            "#endif\n"
+
             "#if ALPHA_TEST\n"
             // The ICD exposes eight alpha bits. Compare in the drawable's
             // fixed-point precision, before blending or depth/stencil writes.
@@ -1591,26 +1620,27 @@ struct Context {
             "#define PRIMARY i.c\n"
             "#endif\n"
             "float4 ps(V i FACING) : SV_Target {"
-            " return shade(PRIMARY, i.fogCoord, i.p.xy); }"
+            " return shade(PRIMARY, i.fogCoord, i.p.xy, i.lineOrigin, i.lineDirection, i.linePhase); }"
             "Texture2D image : register(t0); SamplerState pointOrLinear : register(s0);"
             "float4 sample_ps(V i FACING) : SV_Target {"
-            " return shade(PRIMARY * image.Sample(pointOrLinear, i.uv.xy / i.uv.w), i.fogCoord, i.p.xy); }"
+            " return shade(PRIMARY * image.Sample(pointOrLinear, i.uv.xy / i.uv.w), i.fogCoord, i.p.xy, i.lineOrigin, i.lineDirection, i.linePhase); }"
             "float4 decal_ps(V i FACING) : SV_Target {"
             " float4 c = PRIMARY; float4 texel = image.Sample(pointOrLinear, i.uv.xy / i.uv.w);"
-            " return shade(float4(lerp(c.rgb, texel.rgb, texel.a), c.a), i.fogCoord, i.p.xy); }"
+            " return shade(float4(lerp(c.rgb, texel.rgb, texel.a), c.a), i.fogCoord, i.p.xy, i.lineOrigin, i.lineDirection, i.linePhase); }"
             "float4 replace_rgba_ps(V i FACING) : SV_Target {"
-            " return shade(image.Sample(pointOrLinear, i.uv.xy / i.uv.w), i.fogCoord, i.p.xy); }"
+            " return shade(image.Sample(pointOrLinear, i.uv.xy / i.uv.w), i.fogCoord, i.p.xy, i.lineOrigin, i.lineDirection, i.linePhase); }"
             "float4 replace_rgb_ps(V i FACING) : SV_Target {"
-            " return shade(float4(image.Sample(pointOrLinear, i.uv.xy / i.uv.w).rgb, PRIMARY.a), i.fogCoord, i.p.xy); }"
+            " return shade(float4(image.Sample(pointOrLinear, i.uv.xy / i.uv.w).rgb, PRIMARY.a), i.fogCoord, i.p.xy, i.lineOrigin, i.lineDirection, i.linePhase); }"
             "float4 blend_rgb_ps(V i FACING) : SV_Target {"
-            " float4 t=image.Sample(pointOrLinear,i.uv.xy/i.uv.w); return shade(float4(lerp(PRIMARY.rgb,envColor.rgb,t.rgb),PRIMARY.a),i.fogCoord,i.p.xy); }"
+            " float4 t=image.Sample(pointOrLinear,i.uv.xy/i.uv.w); return shade(float4(lerp(PRIMARY.rgb,envColor.rgb,t.rgb),PRIMARY.a),i.fogCoord,i.p.xy,i.lineOrigin,i.lineDirection,i.linePhase); }"
             "float4 blend_rgba_ps(V i FACING) : SV_Target {"
-            " float4 t=image.Sample(pointOrLinear,i.uv.xy/i.uv.w); return shade(float4(lerp(PRIMARY.rgb,envColor.rgb,t.rgb),PRIMARY.a*t.a),i.fogCoord,i.p.xy); }";
+            " float4 t=image.Sample(pointOrLinear,i.uv.xy/i.uv.w); return shade(float4(lerp(PRIMARY.rgb,envColor.rgb,t.rgb),PRIMARY.a*t.a),i.fogCoord,i.p.xy,i.lineOrigin,i.lineDirection,i.linePhase); }";
         if (shader) {
             const char *entries[] = {"ps", "sample_ps", "decal_ps", "replace_rgba_ps", "replace_rgb_ps", "blend_rgb_ps", "blend_rgba_ps"};
             static_assert(ARRAYSIZE(entries) == static_cast<unsigned>(TextureMode::count));
             const D3D_SHADER_MACRO macros[] = {
                 {"STIPPLE", stippled ? "1" : "0"},
+                {"LINE_STIPPLE", line_stippled ? "1" : "0"},
                 {"USE_FOG", use_fog && fog_enabled ? "1" : "0"},
                 {"ALPHA_TEST", alpha_test_draw ? "1" : "0"},
                 {"TWO_SIDED", two_sided_draw ? "1" : "0"}, {nullptr, nullptr}
@@ -1631,6 +1661,9 @@ struct Context {
             {"TEXCOORD", 0, DXGI_FORMAT_R32G32B32A32_FLOAT, 0, 32, D3D11_INPUT_PER_VERTEX_DATA, 0},
             {"TEXCOORD", 1, DXGI_FORMAT_R32_FLOAT, 0, offsetof(Vertex, fog_coord), D3D11_INPUT_PER_VERTEX_DATA, 0},
             {"COLOR", 1, DXGI_FORMAT_R32G32B32A32_FLOAT, 0, offsetof(Vertex, back_color), D3D11_INPUT_PER_VERTEX_DATA, 0},
+            {"TEXCOORD", 2, DXGI_FORMAT_R32G32_FLOAT, 0, offsetof(Vertex, line_origin), D3D11_INPUT_PER_VERTEX_DATA, 0},
+            {"TEXCOORD", 3, DXGI_FORMAT_R32G32_FLOAT, 0, offsetof(Vertex, line_direction), D3D11_INPUT_PER_VERTEX_DATA, 0},
+            {"TEXCOORD", 4, DXGI_FORMAT_R32_UINT, 0, offsetof(Vertex, line_phase), D3D11_INPUT_PER_VERTEX_DATA, 0},
         };
         ID3DBlob *vertex = nullptr;
         D3D11_BUFFER_DESC vertices_desc = {};
@@ -2485,6 +2518,8 @@ void APIENTRY get_state(GLenum name, Scalar *values)
     case GL_POLYGON_OFFSET_UNITS:
         store_rounded_scalar(current->polygon_offset.units);
         break;
+    case GL_LINE_STIPPLE_PATTERN: store(0, current->line_stipple_pattern); break;
+    case GL_LINE_STIPPLE_REPEAT: store(0, current->line_stipple_factor); break;
     case GL_POLYGON_MODE:
         store(0, current->polygon_mode[0]);
         store(1, current->polygon_mode[1]);
@@ -3620,6 +3655,7 @@ void begin_draw(GLenum mode)
     current->drawing = true;
     current->primitive = mode;
     current->strip_parity = 0;
+    current->line_counter = 0;
     current->clip_transform = multiply(current->projection.top, current->modelview.top);
     // Move each enabled eye-space plane into this draw's object coordinates.
     const auto &matrix = current->modelview.top.values;
@@ -5450,12 +5486,17 @@ bool emit_polygon_boundaries(GLenum primitive, GLenum mode, Emit emit)
             (current->cull && current->cull_face == (front ? GL_FRONT : GL_BACK)))
             continue;
         const UINT provoking = i + group - 1;
+        bool first_edge = true;
         for (UINT j = 0; j < size; ++j) {
             if (!in[j].edge)
                 continue;
-            emit(in[j].vertex, provoking, front);
+            auto a = in[j].vertex;
+            auto b = in[(j + 1) % size].vertex;
+            a.line_phase = b.line_phase = first_edge ? 0 : 1;
+            first_edge = false;
+            emit(a, provoking, front);
             if (mode == GL_LINE)
-                emit(in[(j + 1) % size].vertex, provoking, front);
+                emit(b, provoking, front);
         }
     }
     return true;
@@ -5509,9 +5550,10 @@ bool submit_vertex_pass(DrawKind kind, GLenum mode, GLenum culled_face, bool ass
         count = vertices / 2 * 2;
         break;
     case GL_LINE_STRIP:
-        topology = flat || clipped ? D3D11_PRIMITIVE_TOPOLOGY_LINELIST :
+        topology = flat || clipped || current->line_stipple_enabled ? D3D11_PRIMITIVE_TOPOLOGY_LINELIST :
                                     D3D11_PRIMITIVE_TOPOLOGY_LINESTRIP;
-        count = vertices < 2 ? 0 : flat || clipped ? 2 * (vertices - 1) : vertices;
+        count = vertices < 2 ? 0 : flat || clipped || current->line_stipple_enabled ?
+            2 * (vertices - 1) : vertices;
         break;
     case GL_TRIANGLES: count = vertices / 3 * 3; break;
     case GL_QUADS: count = vertices / 4 * 6; break;
@@ -5591,9 +5633,13 @@ bool submit_vertex_pass(DrawKind kind, GLenum mode, GLenum culled_face, bool ass
     }
     const bool two_sided = polygons && !outline && current->lighting && current->two_sided;
     const auto &alpha = current->alpha_test;
-    const bool stippled = polygons && !outline && current->stipple_enabled;
-    auto &shader = current->drawable->pixel_shaders[stippled][alpha.enabled][two_sided][current->fog_enabled][static_cast<unsigned>(texture_mode)];
-    if (!shader && !current->initialize_draw(&shader, texture_mode, two_sided, true, alpha.enabled, stippled)) {
+    const bool polygon_stippled = polygons && !outline && !bitmap && current->stipple_enabled;
+    const bool line_stippled = !bitmap && current->line_stipple_enabled &&
+        ((outline && mode == GL_LINE) || (!polygons && primitive != GL_POINTS));
+    const bool stippled = polygon_stippled || line_stippled;
+    const unsigned stipple_kind = line_stippled ? 2 : polygon_stippled ? 1 : 0;
+    auto &shader = current->drawable->pixel_shaders[stipple_kind][alpha.enabled][two_sided][current->fog_enabled][static_cast<unsigned>(texture_mode)];
+    if (!shader && !current->initialize_draw(&shader, texture_mode, two_sided, true, alpha.enabled, polygon_stippled, line_stippled)) {
         set_error(GL_INVALID_OPERATION);
         return false;
     }
@@ -5613,11 +5659,21 @@ bool submit_vertex_pass(DrawKind kind, GLenum mode, GLenum culled_face, bool ass
         const auto &fog = current->fog;
         // Match Mesa's finite linear coefficients when the start and end coincide.
         const GLfloat scale = fog.start == fog.end ? 1.0f : -1.0f / (fog.end - fog.start);
-        FragmentConstants constants = {{}, scale, -fog.end * scale, fog.density, fog.mode,
-                                       fog.source == GL_FOG_COORDINATE_EXT ? 1.0f : 0.0f,
-                                       static_cast<GLfloat>(alpha.func - GL_NEVER), alpha.ref, current->drawable->height, {}, {}};
-        if (stippled)
+        FragmentConstants constants = {};
+        constants.linear_scale = scale;
+        constants.linear_offset = -fog.end * scale;
+        constants.density = fog.density;
+        constants.mode = fog.mode;
+        constants.explicit_coord = fog.source == GL_FOG_COORDINATE_EXT ? 1.0f : 0.0f;
+        constants.alpha_func = static_cast<GLfloat>(alpha.func - GL_NEVER);
+        constants.alpha_ref = alpha.ref;
+        constants.drawable_height = current->drawable->height;
+        if (polygons && current->stipple_enabled)
             std::copy(current->stipple.begin(), current->stipple.end(), constants.stipple_rows);
+        // Line stipple mask fields occupy the tail after the polygon pattern and env color.
+        constants.line_pattern = current->line_stipple_pattern;
+        constants.line_factor = current->line_stipple_factor;
+        constants.line_enabled = line_stippled;
         memcpy(constants.color, fog.color, sizeof(constants.color));
         memcpy(constants.env_color, current->texture_env_color, sizeof(constants.env_color));
         dc->UpdateSubresource(current->drawable->fragment_buffer, 0, nullptr, &constants, 0, 0);
@@ -5648,7 +5704,8 @@ bool submit_vertex_pass(DrawKind kind, GLenum mode, GLenum culled_face, bool ass
     UINT num_pending = 0;
     bool clip_ok = true;
     const auto emit = [&](UINT index, UINT provoking) {
-        if (!clipped) {
+        const bool stippled_line = current->line_stipple_enabled && !polygons && primitive != GL_POINTS;
+        if (!clipped && !stippled_line) {
             write(source[index], provoking);
             return;
         }
@@ -5659,8 +5716,43 @@ bool submit_vertex_pass(DrawKind kind, GLenum mode, GLenum culled_face, bool ass
             return;
         num_pending = 0;
         if (vertices_per_primitive < 3) {
+            Vertex original[2] = {input[0].vertex, input[1].vertex};
+            const auto window = [&](const Vertex &v, unsigned axis) {
+                const double ndc = double(v.position[axis]) / v.position[3];
+                return (ndc + 1.0) * (axis == 0 ? width : height) * 0.5 + (axis == 0 ? x : current->viewport_y);
+            };
+            const double original_ax = window(original[0], 0), original_ay = window(original[0], 1);
+            const double original_bx = window(original[1], 0), original_by = window(original[1], 1);
+            const double original_dx = original_bx - original_ax, original_dy = original_by - original_ay;
+            const double original_major = std::max(std::abs(original_dx), std::abs(original_dy));
+            const unsigned phase = current->primitive == GL_LINES ? 0 : current->line_counter;
             if (!clip_segment(input, vertices_per_primitive, user_clip, depth_clip))
                 return;
+            if (vertices_per_primitive == 2 && current->line_stipple_enabled &&
+                (primitive == GL_LINES || primitive == GL_LINE_STRIP || primitive == GL_LINE_LOOP)) {
+                auto &a = input[0].vertex;
+                auto &b = input[1].vertex;
+                const double ax = window(a, 0), ay = window(a, 1);
+                const bool was_clipped = ax != original_ax || ay != original_ay ||
+                    window(b, 0) != original_bx || window(b, 1) != original_by;
+                // GL 1.1 leaves the starting counter indeterminate for a clipped
+                // segment; do not advance it by an invented clipped-prefix length.
+                // For un-clipped segments use a conservative major-axis fragment
+                // count, rounded to the nearest pixel-column/row count.
+                const unsigned segment_phase = was_clipped ? 0 : phase;
+                for (auto *v : {&a, &b}) {
+                    v->line_origin[0] = static_cast<GLfloat>(ax);
+                    v->line_origin[1] = static_cast<GLfloat>(ay);
+                    // Stipple advances once per major-axis fragment. A dot
+                    // product with both normalized components would advance
+                    // twice as fast on a 45-degree line.
+                    v->line_direction[0] = static_cast<GLfloat>(std::abs(original_dx) >= std::abs(original_dy) ? (original_dx < 0 ? -1 : 1) : 0);
+                    v->line_direction[1] = static_cast<GLfloat>(std::abs(original_dy) > std::abs(original_dx) ? (original_dy < 0 ? -1 : 1) : 0);
+                    v->line_phase = segment_phase;
+                }
+                if (current->primitive != GL_LINES && !was_clipped)
+                    current->line_counter += static_cast<unsigned>(std::floor(original_major + 0.5));
+            }
             for (UINT i = 0; i < vertices_per_primitive; ++i)
                 write(input[i].vertex, provoking);
             return;
@@ -5688,7 +5780,7 @@ bool submit_vertex_pass(DrawKind kind, GLenum mode, GLenum culled_face, bool ass
             if (!front && current->lighting && current->two_sided)
                 std::copy_n((target - 1)->back_color, 4, (target - 1)->color);
         });
-    } else if ((flat || clipped) && topology == D3D11_PRIMITIVE_TOPOLOGY_LINELIST) {
+    } else if ((flat || clipped || current->line_stipple_enabled) && topology == D3D11_PRIMITIVE_TOPOLOGY_LINELIST) {
         const UINT step = primitive == GL_LINES ? 2 : 1;
         for (UINT i = 0; i < count / 2; ++i) {
             const UINT first = i * step, last = first + 1;
@@ -5733,8 +5825,33 @@ bool submit_vertex_pass(DrawKind kind, GLenum mode, GLenum culled_face, bool ass
             emit(i + 2, provoking);
         }
     }
-    if (!assembled && (clipped || outline))
+    if (!assembled && (clipped || outline ||
+                       (current->line_stipple_enabled && !polygons && primitive != GL_POINTS)))
         count = static_cast<UINT>(target - first_vertex);
+    if (emitted && clip_ok && outline && line_stippled) {
+        // Reset once per polygon, preserve progress across its emitted edges
+        // and across an assembled GL_POLYGON batch boundary.
+        uint64_t phase = current->line_counter;
+        for (UINT i = 0; i + 1 < count; i += 2) {
+            auto &a = first_vertex[i];
+            auto &b = first_vertex[i + 1];
+            if (!a.line_phase) phase = 0;
+            const double ax = (double(a.position[0]) / a.position[3] + 1) * width * .5 + x;
+            const double ay = (double(a.position[1]) / a.position[3] + 1) * height * .5 + current->viewport_y;
+            const double bx = (double(b.position[0]) / b.position[3] + 1) * width * .5 + x;
+            const double by = (double(b.position[1]) / b.position[3] + 1) * height * .5 + current->viewport_y;
+            const double dx = bx - ax, dy = by - ay;
+            for (auto *v : {&a, &b}) {
+                v->line_origin[0] = static_cast<GLfloat>(ax);
+                v->line_origin[1] = static_cast<GLfloat>(ay);
+                v->line_direction[0] = std::abs(dx) >= std::abs(dy) ? (dx < 0 ? -1.f : 1.f) : 0.f;
+                v->line_direction[1] = std::abs(dy) > std::abs(dx) ? (dy < 0 ? -1.f : 1.f) : 0.f;
+                v->line_phase = static_cast<unsigned>(phase);
+            }
+            phase += static_cast<uint64_t>(std::floor(std::max(std::abs(dx), std::abs(dy)) + .5));
+        }
+        current->line_counter = static_cast<unsigned>(phase);
+    }
     if (emitted && clip_ok && !bitmap) {
         // Map the surviving GL clip Z directly to the D3D clip volume.
         // Evaluate the sum in double before rounding to the vertex format.
@@ -5860,6 +5977,7 @@ bool submit_polygon(const BoundaryVertex *polygon, size_t count)
             color.back_color : color.color;
         std::copy_n(selected, 4, target.color);
     };
+    bool first_edge = true;
     for (size_t i = 0; i < size; ++i) {
         if (!in[i].edge)
             continue;
@@ -5868,9 +5986,13 @@ bool submit_polygon(const BoundaryVertex *polygon, size_t count)
                 return false;
             current->vertex_count = 0;
         }
-        write(in[i].vertex);
+        auto a = in[i].vertex;
+        auto b = in[(i + 1) % size].vertex;
+        a.line_phase = b.line_phase = first_edge ? 0 : 1;
+        first_edge = false;
+        write(a);
         if (mode == GL_LINE)
-            write(in[(i + 1) % size].vertex);
+            write(b);
     }
     return !current->vertex_count || submit_vertex_pass(DrawKind::primitive, mode, GL_NONE, true);
 }
@@ -6254,6 +6376,16 @@ void APIENTRY set_capability(GLenum capability)
         current->invalidate_blend_state();
     if (capability == GL_COLOR_MATERIAL && enabled)
         update_color_material();
+}
+
+void APIENTRY line_stipple(GLint factor, GLushort pattern)
+{
+    if (!outside_primitive())
+        return;
+    if (record_list_command({ListOp::line_stipple, static_cast<GLenum>(factor), pattern}))
+        return;
+    current->line_stipple_factor = std::clamp(factor, 1, 256);
+    current->line_stipple_pattern = pattern;
 }
 
 void APIENTRY polygon_offset(GLfloat factor, GLfloat units)
@@ -7378,6 +7510,11 @@ void APIENTRY push_attrib(GLbitfield mask)
         saved.depth_range = current->depth_range;
     if (mask & GL_POLYGON_STIPPLE_BIT)
         saved.stipple = current->stipple;
+    if (mask & GL_LINE_BIT) {
+        saved.line_stipple_enabled = current->line_stipple_enabled;
+        saved.line_stipple_factor = current->line_stipple_factor;
+        saved.line_stipple_pattern = current->line_stipple_pattern;
+    }
     if (mask & GL_POLYGON_BIT) {
         saved.stipple_enabled = current->stipple_enabled;
         saved.polygon_offset = current->polygon_offset;
@@ -7474,6 +7611,11 @@ void APIENTRY pop_attrib()
         current->depth_range = saved.depth_range;
     if (saved.mask & GL_POLYGON_STIPPLE_BIT)
         current->stipple = saved.stipple;
+    if (saved.mask & GL_LINE_BIT) {
+        current->line_stipple_enabled = saved.line_stipple_enabled;
+        current->line_stipple_factor = saved.line_stipple_factor;
+        current->line_stipple_pattern = saved.line_stipple_pattern;
+    }
     if (saved.mask & GL_POLYGON_BIT) {
         current->stipple_enabled = saved.stipple_enabled;
         current->set_polygon_offset(saved.polygon_offset.factor, saved.polygon_offset.units);
@@ -7582,6 +7724,7 @@ void replay_list(GLuint name)
         const auto &command = list->commands[i];
         const auto *v = command.values;
         switch (command.op) {
+        case ListOp::line_stipple: line_stipple(static_cast<GLint>(command.first), static_cast<GLushort>(command.second)); break;
         case ListOp::polygon_offset: polygon_offset(v[0], v[1]); break;
         case ListOp::front_face: front_face(command.first); break;
         case ListOp::polygon_mode: polygon_mode(command.first, command.second); break;
@@ -8181,6 +8324,7 @@ const osvgpu_gl_dispatch &dispatch()
         entries.slots[OSVGPU_GL_EDGE_FLAG] = surface_guarded_proc<edge_flag>();
         entries.slots[OSVGPU_GL_EDGE_FLAGV] = surface_guarded_proc<edge_flag_vector>();
         entries.slots[OSVGPU_GL_POLYGON_OFFSET] = surface_guarded_proc<polygon_offset>();
+        entries.slots[OSVGPU_GL_LINE_STIPPLE] = surface_guarded_proc<line_stipple>();
         entries.slots[OSVGPU_GL_POLYGON_STIPPLE] = surface_guarded_proc<polygon_stipple>();
         entries.slots[OSVGPU_GL_GET_POLYGON_STIPPLE] = surface_guarded_proc<get_polygon_stipple>();
         entries.slots[OSVGPU_GL_BITMAP] = surface_guarded_proc<bitmap>();
