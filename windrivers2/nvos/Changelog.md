@@ -1,5 +1,13 @@
 # Changelog
 
+## OpenGL · EvalPoint1 and EvalMesh1
+
+Commit timestamp: 2026-11-25T08:08:40+02:00 · 2026-11-25 08:08:40 EET (UTC+02:00) · `41ee274`
+
+Implemented grid-index evaluator dispatch, exact endpoints, extrapolation, POINT/LINE_STRIP mesh assembly, inclusive ranges and semantic display-list replay with full GLuint list identity. Independent Werror builds and four private Wine fixtures passed. Native Windows G03 internal-context CPU fixture also exited 0 with matched executable hash and guest cleanup; that additional receipt awaits independent review. Installed ICD routing and backend pixels remain unqualified.
+
+Exact accepted patch 5275bd7c0fd313440d5dec6d76817b471a07383ffea46c3924af42df3ecb7f8d; independent review plan5-evalmesh-review-114; current-source merger plan5-evalmesh-merge-116. CPU vertex assembly and state coverage are distinct from backend rendering. Additional Windows receipt: plan5-evalmesh-native-115.
+
 ## Direct3D 11 · R32_FLOAT created-view UAV clears
 
 Commit timestamp: 2026-11-25T07:49:41+02:00 · 2026-11-25 07:49:41 EET (UTC+02:00) · `0afdea9`

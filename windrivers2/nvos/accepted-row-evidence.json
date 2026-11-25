@@ -565,6 +565,16 @@
       "api": "Direct3D 11",
       "name": "D3D11 DDI R32_FLOAT UAV clears (created view)",
       "description": "Current-source Werror production UMD and fixture builds and creation-mode, focused-clear and complete Wine regressions passed four-byte R32_FLOAT UAV sizing and an actual created view cleared through both Float and Uint callbacks. Tests verify only Values[0], signed zero, NaN/infinity and finite bits, ignored remaining components, byte guards, ownership, bounds, failed Render before Lock and destruction. Independent final-word and logical/allocation edge controls passed. The callback count remains 106. Public runtime routing, native Windows execution and GPU behavior remain unqualified."
+    },
+    {
+      "api": "OpenGL",
+      "name": "glEvalPoint1",
+      "description": "Eval Point1 \u00b7 GL_VERSION_1_0 (i) Project evidence: Implemented grid-index evaluator dispatch, exact endpoints, extrapolation, POINT/LINE_STRIP mesh assembly, inclusive ranges and semantic display-list replay with full GLuint list identity. Independent Werror builds and four private Wine fixtures passed. Native Windows G03 internal-context CPU fixture also exited 0 with matched executable hash and guest cleanup; that additional receipt awaits independent review. Installed ICD routing and backend pixels remain unqualified."
+    },
+    {
+      "api": "OpenGL",
+      "name": "glEvalMesh1",
+      "description": "Eval Mesh1 \u00b7 GL_VERSION_1_0 (mode, i1, i2) Project evidence: Implemented grid-index evaluator dispatch, exact endpoints, extrapolation, POINT/LINE_STRIP mesh assembly, inclusive ranges and semantic display-list replay with full GLuint list identity. Independent Werror builds and four private Wine fixtures passed. Native Windows G03 internal-context CPU fixture also exited 0 with matched executable hash and guest cleanup; that additional receipt awaits independent review. Installed ICD routing and backend pixels remain unqualified."
     }
   ]
 }
