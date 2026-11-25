@@ -1,5 +1,7 @@
 #define CL_TARGET_OPENCL_VERSION 120
 #include <CL/cl.h>
+#include <CL/cl_icd.h>
+#include <string.h>
 #include <dlfcn.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -22,11 +24,18 @@ int main(int argc,char **argv)
     platform_ids_fn ids = (platform_ids_fn)dlsym(library,"clGetPlatformIDs");
     unload_fn unload = (unload_fn)dlsym(library,"clUnloadPlatformCompiler");
     context_fn context = (context_fn)dlsym(library,"clCreateContextFromType");
-    CHECK(ids && unload && context);
+    cl_int (CL_API_CALL *legacy)(void) = (cl_int (CL_API_CALL *)(void))dlsym(library,"clUnloadCompiler");
+    CHECK(ids && unload && context && legacy);
+    CHECK(legacy() == CL_SUCCESS && legacy() == CL_SUCCESS);
     cl_platform_id platform = NULL;
     cl_uint count = 42;
     CHECK(ids(1,&platform,&count) == CL_SUCCESS && count == 1 && platform);
     if (argv[2][0] == 'd') {
+        const struct _cl_icd_dispatch *dispatch = NULL;
+        memcpy(&dispatch, platform, sizeof(dispatch));
+        CHECK(dispatch && dispatch->clUnloadCompiler == legacy);
+        for (unsigned i = 0; i < 16; ++i)
+            CHECK(dispatch->clUnloadCompiler() == CL_SUCCESS);
         CHECK(unload(NULL) == CL_INVALID_PLATFORM);
         CHECK(unload((cl_platform_id)(uintptr_t)1) == CL_INVALID_PLATFORM);
     }
@@ -47,6 +56,6 @@ int main(int argc,char **argv)
     CHECK(waitpid(child,&status,0) == child);
     CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
     CHECK(dlclose(library) == 0);
-    printf("PASS %s unload twice and context-from-type no-device contract\n",argv[2]);
+    printf("PASS %s legacy compiler hint, platform unload twice and no-device context contract\n",argv[2]);
     return 0;
 }

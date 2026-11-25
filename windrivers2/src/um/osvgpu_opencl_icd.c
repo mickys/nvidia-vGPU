@@ -139,6 +139,13 @@ done:
     return NULL;
 }
 
+/* Legacy compiler-resource hint. No compiler resources are allocated by this
+ * discovery-only vendor; the OpenCL contract always returns success. */
+OSVGPU_EXPORT CL_API_ENTRY cl_int CL_API_CALL clUnloadCompiler(void)
+{
+    return CL_SUCCESS;
+}
+
 /* OpenCL 1.2 platform-scoped compiler-resource hint. This discovery-only
  * vendor allocates no compiler resources, so repeated valid calls are no-ops. */
 OSVGPU_EXPORT CL_API_ENTRY cl_int CL_API_CALL clUnloadPlatformCompiler(
@@ -166,6 +173,7 @@ static const struct _cl_icd_dispatch osvgpu_dispatch = {
     .clGetDeviceIDs = clGetDeviceIDs,
     .clGetDeviceInfo = clGetDeviceInfo,
     .clCreateContextFromType = clCreateContextFromType,
+    .clUnloadCompiler = clUnloadCompiler,
     .clUnloadPlatformCompiler = clUnloadPlatformCompiler,
     .clGetExtensionFunctionAddress = clGetExtensionFunctionAddress,
     .clGetExtensionFunctionAddressForPlatform = clGetExtensionFunctionAddressForPlatform,
