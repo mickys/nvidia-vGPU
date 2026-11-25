@@ -1,5 +1,13 @@
 # Changelog
 
+## OpenGL · Native Windows ReadPixels core
+
+Commit timestamp: 2026-11-25T07:29:05+02:00 · 2026-11-25 07:29:05 EET (UTC+02:00) · `07ed1e8`
+
+Reviewed VM03 interactive-session 1 execution of the exact hashed fixture exited 0 with empty stderr. WARP was requested and Microsoft Basic Render Driver (1414:008c) observed; real D3D11 swapchain and staging reads passed RGB/RGBA transfer and alpha, row orientation, packing guards, bounds rejection and identity reset. The same executable in the service-session control created the device but failed swapchain creation with 0x887a0022. This is source-included core execution with an internal Context; public WGL, installed ICD routing and custom GPU-driver qualification remain open. Temporary task, staging directory and host run were removed.
+
+Exact accepted receipt patch `65b844b881ad75e9a80acd9d96e1a1ef767b34b7c20e36ac66e4dafa9634a392`; independent review `plan5-native-receipt-review-104`, integration `plan5-native-receipt-merge-109`. Fixture source commit `1d6faaa`; executable SHA-256 `8a78bf85036275d3b23c3e72898bd07593629c6229333a80afc635fdd7ea1723`. Lost collector handles were resolved by reading existing output files, without relaunching the fixture. This adds a reviewed native core receipt, not a newly implemented API or a hardware rendering pass.
+
 ## Direct3D 11 · RGBA32_UINT buffer UAVs
 
 Commit timestamp: 2026-11-25T07:18:44+02:00 · 2026-11-25 07:18:44 EET (UTC+02:00) · `2d48f39`

@@ -314,7 +314,7 @@
     {
       "api": "OpenGL",
       "name": "glReadPixels",
-      "description": "Current-source Werror production and fixture builds and fresh private Wine replay passed the production ReadPixels core using a real window/DC, D3D11 swapchain, back buffer and staging texture with an internally constructed context. Independent byte oracles verified RGB/RGBA nonidentity scale/bias and alpha, row orientation, pack alignment/row length/skips, sentinel guards, rectangle rejection and reset identity. WARP was requested but DXGI reported GTX 470, so software-backend execution is unproven. Public WGL routing, native Windows GPU execution and complete transfer-format coverage remain open."
+      "description": "Reviewed VM03 interactive-session 1 execution of the exact hashed fixture exited 0 with empty stderr. WARP was requested and Microsoft Basic Render Driver (1414:008c) observed; real D3D11 swapchain and staging reads passed RGB/RGBA transfer and alpha, row orientation, packing guards, bounds rejection and identity reset. The same executable in the service-session control created the device but failed swapchain creation with 0x887a0022. This is source-included core execution with an internal Context; public WGL, installed ICD routing and custom GPU-driver qualification remain open. Temporary task, staging directory and host run were removed."
     },
     {
       "api": "OpenGL",
@@ -555,6 +555,11 @@
       "api": "Direct3D 11",
       "name": "D3D11 DDI buffer UAV creation and destruction (RGBA32_UINT)",
       "description": "Current-source Werror production UMD and fixture builds and independent creation-mode, focused-clear and full Wine replays passed RGBA32_UINT buffer UAV sizing, creation/destruction ownership, range guards and raw four-word Uint clears. Float clears reject the UINT view without locking or changing bytes. The complete callback regression retains 106 slots. Creation and clear paths were exercised separately, not as one created-view clear. Public runtime routing, native guest execution and GPU behavior remain unqualified."
+    },
+    {
+      "api": "OpenGL",
+      "name": "ReadPixels core (native Windows internal context)",
+      "description": "Reviewed VM03 interactive-session 1 execution of the exact hashed fixture exited 0 with empty stderr. WARP was requested and Microsoft Basic Render Driver (1414:008c) observed; real D3D11 swapchain and staging reads passed RGB/RGBA transfer and alpha, row orientation, packing guards, bounds rejection and identity reset. The same executable in the service-session control created the device but failed swapchain creation with 0x887a0022. This is source-included core execution with an internal Context; public WGL, installed ICD routing and custom GPU-driver qualification remain open. Temporary task, staging directory and host run were removed."
     }
   ]
 }
