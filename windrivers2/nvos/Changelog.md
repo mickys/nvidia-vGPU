@@ -1,5 +1,13 @@
 # Changelog
 
+## OpenGL · color-buffer attribute restoration
+
+Commit timestamp: 2026-11-25T13:54:51+02:00 · 2026-11-25 13:54:51 EET (UTC+02:00) · `873bcba`
+
+Restored the implemented GL_COLOR_BUFFER_BIT attribute subset: RGBA clear color, blend enable, and blend source/destination factors. Blend cache invalidation is preserved. GL_CURRENT_BIT vertex color and GL_ACCUM_BUFFER_BIT accumulation clear remain isolated. Display-list commands update the state when executed; invalid Begin, underflow and overflow preserve state. Current-source production Werror build and focused color-attribute, ClearAccum, and feedback CPU/Wine fixture builds/replays passed. This qualifies implemented attribute state only. Dither and logic-op gaps remain open. Public glPushAttrib/glPopAttrib remain Partial; no current native, public ICD, or GPU behavior is claimed.
+
+Exact patch ef72d5e46f4b3a628eafa196462e33e31aa228651a25fad929dc6bf6f5a0866d; independent review `plan5-color-attrib-review-230`; current-source integration `plan5-color-attrib-merge-232`.
+
 ## OpenGL · GL_CLAMP mixed-filter crossover
 
 Commit timestamp: 2026-11-25T13:42:58+02:00 · 2026-11-25 13:42:58 EET (UTC+02:00) · `21cc0ec`

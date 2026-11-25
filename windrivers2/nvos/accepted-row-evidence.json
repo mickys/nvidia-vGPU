@@ -765,6 +765,16 @@
       "api": "OpenGL",
       "name": "glCopyPixels",
       "description": "Feedback-mode CopyPixels emits tokens without moving raster position. Ordinary GL_RENDER execution remains unsupported and returns INVALID_OPERATION; native/public ICD and GPU behavior are unqualified. Function status remains Partial."
+    },
+    {
+      "api": "OpenGL",
+      "name": "glPushAttrib",
+      "description": "glPushAttrib partially implements attribute-group capture for tested masks, including GL_COLOR_BUFFER_BIT clear RGBA and blend enable/factors. GL_CURRENT_BIT and GL_ACCUM_BUFFER_BIT state remain isolated. Other mask behavior, including Dither and logic operations, is not qualified. Function status remains Partial; CPU/Wine only."
+    },
+    {
+      "api": "OpenGL",
+      "name": "glPopAttrib",
+      "description": "glPopAttrib partially restores the tested GL_COLOR_BUFFER_BIT subset (clear RGBA, blend enable/factors) with blend cache invalidation and execution-time display-list behavior. Other mask behavior, including Dither and logic operations, is not qualified. Function status remains Partial; CPU/Wine only."
     }
   ]
 }
