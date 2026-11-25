@@ -320,7 +320,7 @@ using StipplePattern = std::array<GLuint, 32>;
 enum class ListOp { front_face, depth_range, polygon_offset, polygon_mode, edge_flag, polygon_stipple, begin, end, vertex, rectangle, raster_position, bitmap, translate, normal, color, material, shade, call, call_offset, list_base, enable, disable, alpha_func, blend_func,
                     tex_coord, bind_texture, tex_env, texture_upload, array_draw, fog, hint,
                     fog_coord, push_attrib, pop_attrib, color_material, light_model, light, clip_plane, tex_gen_mode,
-                    clear, clear_index, clear_color, clear_depth, clear_stencil, depth_mask, stencil_mask, scissor, stencil_func, stencil_op, color_mask, draw_buffer, read_buffer, scale, push_matrix, pop_matrix, matrix_mode, load_identity, load_matrix, mult_matrix, prioritize_textures, map_grid1, map_grid2, map1, map2, eval1, tex_parameter, index, index_mask, pixel_transfer_f, pixel_transfer_i, pixel_map, pixel_zoom };
+                    clear, clear_index, clear_color, clear_depth, clear_stencil, depth_mask, stencil_mask, scissor, stencil_func, stencil_op, color_mask, draw_buffer, read_buffer, scale, push_matrix, pop_matrix, matrix_mode, load_identity, load_matrix, mult_matrix, prioritize_textures, map_grid1, map_grid2, map1, map2, eval1, eval_point1, eval_mesh1, tex_parameter, index, index_mask, pixel_transfer_f, pixel_transfer_i, pixel_map, pixel_zoom };
 
 struct PixelStoreState {
     GLint alignment = 4, row_length = 0, skip_rows = 0, skip_pixels = 0;
@@ -582,6 +582,17 @@ struct EvaluatorGrid {
     GLint segments = 1;
     GLdouble first = 0, last = 1;
 };
+
+GLdouble eval_grid_coordinate(const EvaluatorGrid &grid, GLint i)
+{
+    if (i == 0) return grid.first;
+    if (i == grid.segments) return grid.last;
+    if (grid.first == grid.last) return grid.first;
+    const GLdouble t = static_cast<GLdouble>(i) / grid.segments;
+    const GLdouble difference = grid.last - grid.first;
+    if (std::isfinite(difference)) return std::fma(t, difference, grid.first);
+    return 2.0 * std::fma(t, grid.last * 0.5 - grid.first * 0.5, grid.first * 0.5);
+}
 
 constexpr unsigned max_eval_order = 8;
 constexpr unsigned map1_components[] = {4, 1, 3, 1, 2, 3, 4, 3, 4};
@@ -5925,6 +5936,34 @@ void APIENTRY end()
     end_draw();
 }
 
+void APIENTRY eval_point1(GLint i)
+{
+    ListCommand command{ListOp::eval_point1};
+    command.plane[0] = i;
+    if (record_list_command(std::move(command))) return;
+    // Record the grid index once; evaluate against the grid at execution time.
+    const auto compiling = std::exchange(current->compiling, GLuint(0));
+    eval_coord1d(eval_grid_coordinate(current->grid1, i));
+    current->compiling = compiling;
+}
+
+void APIENTRY eval_mesh1(GLenum mode, GLint first, GLint last)
+{
+    if (!outside_primitive()) return;
+    if (mode != GL_POINT && mode != GL_LINE) { set_error(GL_INVALID_ENUM); return; }
+    ListCommand command{ListOp::eval_mesh1, mode};
+    command.plane[0] = first; command.plane[1] = last;
+    if (record_list_command(std::move(command))) return;
+    if (last < first || (!current->maps1[7].enabled && !current->maps1[8].enabled)) return;
+    const auto compiling = std::exchange(current->compiling, GLuint(0));
+    begin_draw(mode == GL_POINT ? GL_POINTS : GL_LINE_STRIP);
+    // A wider induction variable permits an inclusive INT_MAX endpoint.
+    for (int64_t i = first; i <= static_cast<int64_t>(last); ++i)
+        eval_coord1d(eval_grid_coordinate(current->grid1, static_cast<GLint>(i)));
+    end_draw();
+    current->compiling = compiling;
+}
+
 void APIENTRY rectangle(GLfloat x1, GLfloat y1, GLfloat x2, GLfloat y2)
 {
     if (!outside_primitive() || record_list_command({ListOp::rectangle, 0, 0, {x1, y1, x2, y2}}))
@@ -7338,6 +7377,9 @@ void replay_list(GLuint name)
             break;
         }
         case ListOp::eval1: eval_coord1d(command.plane[0]); break;
+        case ListOp::eval_point1: eval_point1(static_cast<GLint>(command.plane[0])); break;
+        case ListOp::eval_mesh1: eval_mesh1(command.first, static_cast<GLint>(command.plane[0]),
+                                         static_cast<GLint>(command.plane[1])); break;
         case ListOp::pixel_zoom: pixel_zoom(v[0], v[1]); break;
         case ListOp::pixel_transfer_f: pixel_transfer_f(command.first, v[0]); break;
         case ListOp::pixel_transfer_i: pixel_transfer_i(command.first, static_cast<GLint>(command.plane[0])); break;
@@ -7862,6 +7904,8 @@ const osvgpu_gl_dispatch &dispatch()
         entries.slots[OSVGPU_GL_MAP1F] = surface_guarded_proc<map1f>();
         entries.slots[222] = surface_guarded_proc<map2d>();
         entries.slots[223] = surface_guarded_proc<map2f>();
+        entries.slots[OSVGPU_GL_EVAL_POINT1] = surface_guarded_proc<eval_point1>();
+        entries.slots[OSVGPU_GL_EVAL_MESH1] = surface_guarded_proc<eval_mesh1>();
         entries.slots[OSVGPU_GL_EVAL_COORD1D] = surface_guarded_proc<eval_coord1d>();
         entries.slots[OSVGPU_GL_EVAL_COORD1DV] = surface_guarded_proc<eval_coord1v<GLdouble>>();
         entries.slots[OSVGPU_GL_EVAL_COORD1F] = surface_guarded_proc<eval_coord1f>();
