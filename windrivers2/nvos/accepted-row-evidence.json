@@ -315,6 +315,26 @@
       "api": "OpenGL",
       "name": "glReadPixels",
       "description": "Read Pixels · GL_VERSION_1_0 (x, y, width, height, format, type, pixels) Project evidence: A new client pack-span overflow guard rejects invalid addressing before backend setup. This replay skipped exact positive pack destination due unavailable backend; it does not establish native pixel readback."
+    },
+    {
+      "api": "OpenGL",
+      "name": "glMapGrid1d",
+      "description": "Map Grid1d · GL_VERSION_1_0 (un, u1, u2) Project evidence: Current-source Werror production and fixture builds and independent private Wine replay passed all four MapGrid ordinals, typed queries, positive-count validation, reversed and equal domains, copied display-list commands and evaluator attribute state. Native Windows routing and raster output remain unqualified."
+    },
+    {
+      "api": "OpenGL",
+      "name": "glMapGrid1f",
+      "description": "Map Grid1f · GL_VERSION_1_0 (un, u1, u2) Project evidence: Current-source Werror production and fixture builds and independent private Wine replay passed all four MapGrid ordinals, typed queries, positive-count validation, reversed and equal domains, copied display-list commands and evaluator attribute state. Native Windows routing and raster output remain unqualified."
+    },
+    {
+      "api": "OpenGL",
+      "name": "glMapGrid2d",
+      "description": "Map Grid2d · GL_VERSION_1_0 (un, u1, u2, vn, v1, v2) Project evidence: Current-source Werror production and fixture builds and independent private Wine replay passed all four MapGrid ordinals, typed queries, positive-count validation, reversed and equal domains, copied display-list commands and evaluator attribute state. Native Windows routing and raster output remain unqualified."
+    },
+    {
+      "api": "OpenGL",
+      "name": "glMapGrid2f",
+      "description": "Map Grid2f · GL_VERSION_1_0 (un, u1, u2, vn, v1, v2) Project evidence: Current-source Werror production and fixture builds and independent private Wine replay passed all four MapGrid ordinals, typed queries, positive-count validation, reversed and equal domains, copied display-list commands and evaluator attribute state. Native Windows routing and raster output remain unqualified."
     }
   ]
 }

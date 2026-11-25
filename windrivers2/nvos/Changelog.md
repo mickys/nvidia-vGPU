@@ -1,5 +1,13 @@
 # Changelog
 
+## OpenGL · Evaluator grid definitions
+
+Commit timestamp: 2026-11-25T04:40:05+02:00 · 2026-11-25 04:40:05 EET (UTC+02:00) · `68587d8`
+
+Current-source Werror production and fixture builds and independent private Wine replay passed all four MapGrid ordinals, typed queries, positive-count validation, reversed and equal domains, copied display-list commands and evaluator attribute state. Native Windows routing and raster output remain unqualified.
+
+Independent acceptance: `plan5-mapgrid-rebased-041/VERDICT.md`; current-source replay and sealed patch: `plan5-grid-merge-044`.
+
 ## OpenGL · Float pixel-store state and addressing
 
 Commit timestamp: 2026-11-25T04:32:49+02:00 · 2026-11-25 04:32:49 EET (UTC+02:00) · `4b9c1fd`
