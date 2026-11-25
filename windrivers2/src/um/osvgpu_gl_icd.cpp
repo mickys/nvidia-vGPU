@@ -2933,10 +2933,16 @@ void APIENTRY get_state(GLenum name, Scalar *values)
     }
     BackendLock backing(current->backend);
     const auto store = [values](unsigned index, auto value) {
-        if constexpr (std::is_same_v<Scalar, GLboolean>)
+        if constexpr (std::is_same_v<Scalar, GLboolean>) {
             values[index] = value != 0 ? GL_TRUE : GL_FALSE;
-        else
+        } else if constexpr (std::is_same_v<Scalar, GLint> &&
+                             std::is_floating_point_v<decltype(value)>) {
+            const double bounded = std::clamp(static_cast<double>(value),
+                                              double(INT_MIN), double(INT_MAX));
+            values[index] = std::isnan(bounded) ? 0 : static_cast<GLint>(std::round(bounded));
+        } else {
             values[index] = static_cast<Scalar>(value);
+        }
     };
     const auto store_rounded_scalar = [&store](auto value, unsigned index = 0) {
         if constexpr (std::is_same_v<Scalar, GLint>) {
@@ -3179,15 +3185,11 @@ void APIENTRY get_state(GLenum name, Scalar *values)
     case GL_MODELVIEW_MATRIX:
     case GL_PROJECTION_MATRIX:
     case GL_TEXTURE_MATRIX: {
-        if constexpr (!std::is_same_v<Scalar, GLint>) {
-            const Matrix &matrix = name == GL_MODELVIEW_MATRIX ?
-                current->modelview.top : name == GL_PROJECTION_MATRIX ?
-                current->projection.top : current->texture_matrix.top;
-            for (unsigned i = 0; i < 16; ++i)
-                store(i, matrix.values[i]);
-        } else {
-            set_error(GL_INVALID_ENUM);
-        }
+        const Matrix &matrix = name == GL_MODELVIEW_MATRIX ?
+            current->modelview.top : name == GL_PROJECTION_MATRIX ?
+            current->projection.top : current->texture_matrix.top;
+        for (unsigned i = 0; i < 16; ++i)
+            store(i, matrix.values[i]);
         break;
     }
     case GL_CURRENT_COLOR:
