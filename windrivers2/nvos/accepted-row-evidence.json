@@ -139,7 +139,7 @@
     {
       "api": "Direct3D 11",
       "name": "ID3D11Device::CreateUnorderedAccessView",
-      "description": "Create Unordered Access View on ID3D11Device. Project evidence: Private WDK-typed DDI replay validated bounded buffer UAV view ownership, ranges, device ownership, invalidation and destruction. Public COM CreateUnorderedAccessView remains unassessed. Project evidence: Offline compute mapping fixture checked a bounded typed UAV view base and range; this does not qualify public COM view creation or a GPU write."
+      "description": "Current-source Werror production UMD and fixture builds and independent creation-mode, focused-clear and full Wine replays passed RGBA32_UINT buffer UAV sizing, creation/destruction ownership, range guards and raw four-word Uint clears. Float clears reject the UINT view without locking or changing bytes. The complete callback regression retains 106 slots. Creation and clear paths were exercised separately, not as one created-view clear. Public runtime routing, native guest execution and GPU behavior remain unqualified."
     },
     {
       "api": "Direct3D 11",
@@ -464,12 +464,12 @@
     {
       "api": "Direct3D 11",
       "name": "ID3D11DeviceContext::ClearUnorderedAccessViewUint",
-      "description": "Clear Unordered Access View Uint on ID3D11DeviceContext. Project evidence: Current-source Werror production UMD and full callback fixture builds passed. Independent and fresh merger Wine replays passed R8_UINT low-byte clears, R32_UINT full-word clears and RGBA32_FLOAT raw channel-bit clears, partial-range guards, ownership and callback failures, and failed Render before Lock/write. The complete callback regression passed with 105 installed slots. This is private typed-buffer DDI CPU evidence; public COM routing and GPU execution remain unqualified. Earlier producer Windows PID 1896 covers its original focused CPU binary, not the corrected full-suite binary."
+      "description": "Current-source Werror production UMD and fixture builds and independent creation-mode, focused-clear and full Wine replays passed RGBA32_UINT buffer UAV sizing, creation/destruction ownership, range guards and raw four-word Uint clears. Float clears reject the UINT view without locking or changing bytes. The complete callback regression retains 106 slots. Creation and clear paths were exercised separately, not as one created-view clear. Public runtime routing, native guest execution and GPU behavior remain unqualified."
     },
     {
       "api": "Direct3D 11",
       "name": "D3D11 DDI pfnClearUnorderedAccessViewUint (typed buffer views)",
-      "description": "Current-source Werror production UMD and full callback fixture builds passed. Independent and fresh merger Wine replays passed R8_UINT low-byte clears, R32_UINT full-word clears and RGBA32_FLOAT raw channel-bit clears, partial-range guards, ownership and callback failures, and failed Render before Lock/write. The complete callback regression passed with 105 installed slots. This is private typed-buffer DDI CPU evidence; public COM routing and GPU execution remain unqualified. Earlier producer Windows PID 1896 covers its original focused CPU binary, not the corrected full-suite binary."
+      "description": "Current-source Werror production UMD and fixture builds and independent creation-mode, focused-clear and full Wine replays passed RGBA32_UINT buffer UAV sizing, creation/destruction ownership, range guards and raw four-word Uint clears. Float clears reject the UINT view without locking or changing bytes. The complete callback regression retains 106 slots. Creation and clear paths were exercised separately, not as one created-view clear. Public runtime routing, native guest execution and GPU behavior remain unqualified."
     },
     {
       "api": "OpenGL",
@@ -550,6 +550,11 @@
       "api": "OpenGL",
       "name": "glPixelZoom",
       "description": "Current-source Werror production and three fixture builds and private Wine replays passed PixelZoom slot 246, default factors, negative and zero factors, typed queries, pixel-mode attribute restore and copied display-list state. Independent controls passed scalar query arity, both list modes, context isolation and persistence across PixelTransfer and PixelMap changes. Coverage is partial: DrawPixels and CopyPixels zoom raster effects and native Windows qualification remain unimplemented or unverified."
+    },
+    {
+      "api": "Direct3D 11",
+      "name": "D3D11 DDI buffer UAV creation and destruction (RGBA32_UINT)",
+      "description": "Current-source Werror production UMD and fixture builds and independent creation-mode, focused-clear and full Wine replays passed RGBA32_UINT buffer UAV sizing, creation/destruction ownership, range guards and raw four-word Uint clears. Float clears reject the UINT view without locking or changing bytes. The complete callback regression retains 106 slots. Creation and clear paths were exercised separately, not as one created-view clear. Public runtime routing, native guest execution and GPU behavior remain unqualified."
     }
   ]
 }

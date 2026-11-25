@@ -1,5 +1,13 @@
 # Changelog
 
+## Direct3D 11 · RGBA32_UINT buffer UAVs
+
+Commit timestamp: 2026-11-25T07:18:44+02:00 · 2026-11-25 07:18:44 EET (UTC+02:00) · `2d48f39`
+
+Current-source Werror production UMD and fixture builds and independent creation-mode, focused-clear and full Wine replays passed RGBA32_UINT buffer UAV sizing, creation/destruction ownership, range guards and raw four-word Uint clears. Float clears reject the UINT view without locking or changing bytes. The complete callback regression retains 106 slots. Creation and clear paths were exercised separately, not as one created-view clear. Public runtime routing, native guest execution and GPU behavior remain unqualified.
+
+Exact accepted patch `500db55d89c0e204de99a6826d7f51d15add6be798cf022591b5b9c71c02e8d1`; independent review `plan5-uav-format-review-099`, current-source merger `plan5-uav-format-merge-102`. The earlier producer failed the new creation assertion in the separate creation-mode test; explicit UAV sizing and lifetime controls corrected it before acceptance. SRV/TIC format support and advertised capabilities remain separate.
+
 ## OpenGL · PixelZoom state and display lists
 
 Commit timestamp: 2026-11-25T06:51:49+02:00 · 2026-11-25 06:51:49 EET (UTC+02:00) · `0724d30`
