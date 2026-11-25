@@ -935,3 +935,7 @@ $(BUILD)/test_gl_texture1d.exe: tests/test_gl_texture1d.cpp src/um/osvgpu_gl_icd
 $(BUILD)/test_gl_texture1d_pixels.exe: tests/test_gl_texture1d_pixels.cpp src/um/osvgpu_gl_icd.cpp src/um/osvgpu_gl_icd_abi.h
 	mkdir -p "$(BUILD)"
 	$(WINCXX) -std=c++17 -O2 -Wall -Wextra -Werror -Wno-cast-function-type -static -fno-exceptions -fno-rtti -o "$@" "$<" -ld3d11 -ldxgi -ldxguid -lgdi32 -luser32
+
+$(BUILD)/test_gl_copytex_formats.exe: tests/test_gl_copytex_formats.cpp src/um/osvgpu_gl_icd.cpp src/um/osvgpu_gl_icd_abi.h
+	mkdir -p "$(BUILD)"
+	$(WINCXX) -std=c++17 -O2 -Wall -Wextra -Werror -Wno-cast-function-type -static -o "$@" "$<" -ld3d11 -ldxgi -ldxguid -lgdi32 -luser32
