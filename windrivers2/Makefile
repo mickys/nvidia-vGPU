@@ -936,6 +936,11 @@ $(BUILD)/test_gl_line_width_state.exe: tests/test_gl_line_width_state.cpp src/um
 $(BUILD)/test_gl_line_width_pixels.exe: tests/test_gl_line_width_pixels.cpp src/um/osvgpu_gl_icd.cpp src/um/osvgpu_gl_icd_abi.h
 	$(WINCXX) -std=c++17 -Wall -Wextra -Werror -Wno-cast-function-type -static -fno-exceptions -fno-rtti -o $@ $< -ld3d11 -ldxgi -lgdi32 -ldxguid
 
+# OpenGL 1.1 scalar and component texture upload fixture.
+$(BUILD)/test_gl_texture_upload_types.exe: tests/test_gl_texture_upload_types.cpp src/um/osvgpu_gl_icd.cpp src/um/osvgpu_gl_icd_abi.h
+	mkdir -p "$(BUILD)"
+	$(WINCXX) -std=c++17 -O2 -Wall -Wextra -Werror -Wno-cast-function-type -static -fno-exceptions -fno-rtti -o "$@" "$<" -ld3d11 -ldxgi -ldxguid -ld3dcompiler_47 -lgdi32 -luser32
+
 # Source-included OpenGL 1.1 texture target and pixel qualification fixture.
 $(BUILD)/test_gl_texture1d.exe: tests/test_gl_texture1d.cpp src/um/osvgpu_gl_icd.cpp src/um/osvgpu_gl_icd_abi.h
 	mkdir -p "$(BUILD)"

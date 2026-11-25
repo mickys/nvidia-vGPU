@@ -429,12 +429,23 @@ struct BitmapView {
 
 struct TextureUpload {
     GLenum target = GL_TEXTURE_2D;
-    GLint level, x, y;
-    GLsizei width, height;
-    GLenum internal_format; // GL_NONE denotes a subimage update.
-    GLenum requested_format;
+    GLint level = 0, x = 0, y = 0;
+    GLsizei width = 0, height = 0;
+    GLenum internal_format = GL_NONE; // GL_NONE denotes a subimage update.
+    GLenum requested_format = GL_NONE;
     std::unique_ptr<GLubyte[]> pixels;
     GLenum source_format = GL_RGBA;
+    struct Pixel { double rgba[4]; uint64_t index; float float_index; bool index_is_float; };
+    std::unique_ptr<Pixel[]> decoded;
+    TextureUpload() = default;
+    TextureUpload(GLenum t, GLint l, GLint px, GLint py, GLsizei w, GLsizei h,
+                  GLenum internal, GLenum requested, std::unique_ptr<GLubyte[]> data = {})
+        : target(t), level(l), x(px), y(py), width(w), height(h), internal_format(internal),
+          requested_format(requested), pixels(std::move(data)) {}
+    TextureUpload(TextureUpload &&) noexcept = default;
+    TextureUpload &operator=(TextureUpload &&) noexcept = default;
+    TextureUpload(const TextureUpload &) = delete;
+    TextureUpload &operator=(const TextureUpload &) = delete;
 };
 enum ArrayAttribute : unsigned { array_vertex = 1, array_color = 2, array_texcoord = 4, array_fog = 8,
                                  array_normal = 16, array_edge = 32, array_index = 64 };
@@ -4818,69 +4829,10 @@ void APIENTRY get_tex_env(GLenum target, GLenum parameter, Scalar *values)
     }
 }
 
-bool unpack_texture_rows(GLubyte *destination, size_t row_bytes, GLsizei width,
-                         GLsizei height, bool rgb, GLenum format, const GLvoid *pixels,
-                         const PixelStoreState &state)
-{
-    const size_t components = format == GL_ALPHA || format == GL_LUMINANCE ||
-        format == GL_COLOR_INDEX ? 1 : format == GL_LUMINANCE_ALPHA ? 2 :
-        format == GL_RGB ? 3 : 4;
-    const size_t mask = state.alignment - 1;
-    const size_t row_length = state.row_length ? state.row_length : width;
-    const size_t pitch = (row_length * components + mask) & ~mask;
-    const size_t skip_bytes = static_cast<size_t>(state.skip_pixels) * components;
-    const size_t last_row = static_cast<size_t>(state.skip_rows) + height - 1;
-    const size_t bytes = static_cast<size_t>(width) * components;
-    const size_t available = UINTPTR_MAX - reinterpret_cast<uintptr_t>(pixels);
-    if (skip_bytes + bytes > available ||
-        last_row > (available - skip_bytes - bytes) / pitch) {
-        set_error(GL_INVALID_OPERATION);
-        return false;
-    }
-    const auto *source = static_cast<const GLubyte *>(pixels) +
-        state.skip_rows * pitch + skip_bytes;
-    for (GLsizei y = 0; y < height; ++y) {
-        auto *row = destination + y * row_bytes;
-        const auto *input = source + y * pitch;
-        if (format == GL_COLOR_INDEX) {
-            for (GLsizei x = 0; x < width; ++x) {
-                row[x * 4] = input[x]; // Preserve the integer index until server transfer state is applied.
-                row[x * 4 + 1] = row[x * 4 + 2] = row[x * 4 + 3] = 0;
-            }
-        } else {
-            for (GLsizei x = 0; x < width; ++x) {
-                auto *pixel = row + x * 4;
-                const auto *source = input + x * components;
-                switch (format) {
-                case GL_ALPHA:
-                    pixel[0] = pixel[1] = pixel[2] = 0;
-                    pixel[3] = source[0];
-                    break;
-                case GL_LUMINANCE:
-                    pixel[0] = pixel[1] = pixel[2] = source[0];
-                    pixel[3] = 255;
-                    break;
-                case GL_LUMINANCE_ALPHA:
-                    pixel[0] = pixel[1] = pixel[2] = source[0];
-                    pixel[3] = source[1];
-                    break;
-                case GL_RGB:
-                    memcpy(pixel, source, 3);
-                    pixel[3] = 255;
-                    break;
-                default: // GL_RGBA
-                    memcpy(pixel, source, 4);
-                    break;
-                }
-                if (rgb) pixel[3] = 255;
-            }
-        }
-    }
-    return true;
-}
 
 void apply_color_index_transfer(GLubyte *rgba, uint64_t input_index,
-                                const PixelTransferState &transfer);
+                                const PixelTransferState &transfer,
+                                bool index_is_float = false, float float_index = 0.0f);
 
 void apply_color_pixel_transfer(GLubyte *rgba, size_t count, const PixelTransferState &transfer, bool rgb_storage = false)
 {
@@ -4907,161 +4859,450 @@ void apply_color_pixel_transfer(GLubyte *rgba, size_t count, const PixelTransfer
     }
 }
 
-void apply_texture_upload(const TextureUpload &upload, GLenum format, const GLvoid *pixels,
-                          const PixelStoreState &unpack, bool transfer_applied = false)
+uint64_t shifted_pixel_index(uint64_t input, const PixelTransferState &transfer);
+using UploadPixel = TextureUpload::Pixel;
+
+size_t upload_components(GLenum format)
+{
+    switch (format) {
+    case GL_COLOR_INDEX: case GL_RED: case GL_GREEN: case GL_BLUE:
+    case GL_ALPHA: case GL_LUMINANCE: return 1;
+    case GL_LUMINANCE_ALPHA: return 2;
+    case GL_RGB: return 3;
+    case GL_RGBA: return 4;
+    default: return 0;
+    }
+}
+
+size_t upload_scalar_size(GLenum type)
+{
+    switch (type) {
+    case GL_UNSIGNED_BYTE: case GL_BYTE: return 1;
+    case GL_UNSIGNED_SHORT: case GL_SHORT: return 2;
+    case GL_UNSIGNED_INT: case GL_INT: case GL_FLOAT: return 4;
+    default: return 0;
+    }
+}
+
+uint32_t swap_upload_u32(uint32_t value)
+{
+    return ((value & 0x000000ffu) << 24) | ((value & 0x0000ff00u) << 8) |
+           ((value & 0x00ff0000u) >> 8) | ((value & 0xff000000u) >> 24);
+}
+
+double upload_component(const GLubyte *bytes, GLenum type, bool swap_bytes)
+{
+    switch (type) {
+    case GL_UNSIGNED_BYTE:
+        return bytes[0] / 255.0;
+    case GL_BYTE: {
+        int8_t value;
+        memcpy(&value, bytes, sizeof(value));
+        return std::max(-1.0, (2.0 * value + 1.0) / 255.0);
+    }
+    case GL_UNSIGNED_SHORT: {
+        uint16_t value;
+        memcpy(&value, bytes, sizeof(value));
+        if (swap_bytes) value = static_cast<uint16_t>((value >> 8) | (value << 8));
+        return value / 65535.0;
+    }
+    case GL_SHORT: {
+        int16_t value;
+        memcpy(&value, bytes, sizeof(value));
+        if (swap_bytes) {
+            const uint16_t bits = static_cast<uint16_t>(value);
+            value = static_cast<int16_t>((bits >> 8) | (bits << 8));
+        }
+        return std::max(-1.0, (2.0 * value + 1.0) / 65535.0);
+    }
+    case GL_UNSIGNED_INT: {
+        uint32_t value;
+        memcpy(&value, bytes, sizeof(value));
+        if (swap_bytes) value = swap_upload_u32(value);
+        return value / 4294967295.0;
+    }
+    case GL_INT: {
+        int32_t value;
+        memcpy(&value, bytes, sizeof(value));
+        if (swap_bytes) value = static_cast<int32_t>(swap_upload_u32(static_cast<uint32_t>(value)));
+        return std::max(-1.0, (2.0 * static_cast<double>(value) + 1.0) / 4294967295.0);
+    }
+    case GL_FLOAT: {
+        float value;
+        memcpy(&value, bytes, sizeof(value));
+        if (swap_bytes) {
+            uint32_t bits;
+            memcpy(&bits, &value, sizeof(bits));
+            bits = swap_upload_u32(bits);
+            memcpy(&value, &bits, sizeof(value));
+        }
+        return std::isnan(value) ? 0.0 : static_cast<double>(value);
+    }
+    default:
+        return 0.0;
+    }
+}
+
+uint64_t upload_color_index(const GLubyte *bytes, GLenum type, bool swap_bytes,
+                            float *float_index)
+{
+    switch (type) {
+    case GL_UNSIGNED_BYTE: return bytes[0];
+    case GL_BYTE: {
+        int8_t value;
+        memcpy(&value, bytes, sizeof(value));
+        return static_cast<uint32_t>(static_cast<int32_t>(value));
+    }
+    case GL_UNSIGNED_SHORT: {
+        uint16_t value;
+        memcpy(&value, bytes, sizeof(value));
+        if (swap_bytes) value = static_cast<uint16_t>((value >> 8) | (value << 8));
+        return value;
+    }
+    case GL_SHORT: {
+        int16_t value;
+        memcpy(&value, bytes, sizeof(value));
+        if (swap_bytes) {
+            const uint16_t bits = static_cast<uint16_t>(value);
+            value = static_cast<int16_t>((bits >> 8) | (bits << 8));
+        }
+        return static_cast<uint32_t>(static_cast<int32_t>(value));
+    }
+    case GL_UNSIGNED_INT: {
+        uint32_t value;
+        memcpy(&value, bytes, sizeof(value));
+        return swap_bytes ? swap_upload_u32(value) : value;
+    }
+    case GL_INT: {
+        int32_t value;
+        memcpy(&value, bytes, sizeof(value));
+        if (swap_bytes) value = static_cast<int32_t>(swap_upload_u32(static_cast<uint32_t>(value)));
+        return static_cast<uint32_t>(value);
+    }
+    case GL_FLOAT: {
+        float value;
+        memcpy(&value, bytes, sizeof(value));
+        if (swap_bytes) {
+            uint32_t bits;
+            memcpy(&bits, &value, sizeof(bits));
+            bits = swap_upload_u32(bits);
+            memcpy(&value, &bits, sizeof(value));
+        }
+        if (float_index) *float_index = value;
+        return 0;
+    }
+    default:
+        return 0;
+    }
+}
+
+bool decode_texture_upload(UploadPixel *output, GLsizei width, GLsizei height,
+                           GLenum format, GLenum type, const GLvoid *pixels,
+                           PixelStoreState state, bool one_d)
+{
+    if (!pixels || !width || !height) return true;
+    if (one_d) {
+        state.row_length = 0;
+        state.skip_rows = 0;
+    }
+    const bool bitmap = type == GL_BITMAP;
+    const size_t components = upload_components(format);
+    const size_t scalar_size = upload_scalar_size(type);
+    if (!components || (!bitmap && !scalar_size) || (bitmap && format != GL_COLOR_INDEX)) {
+        set_error(GL_INVALID_ENUM);
+        return false;
+    }
+
+    const size_t row_pixels = state.row_length ? static_cast<size_t>(state.row_length) :
+                                                  static_cast<size_t>(width);
+    // GL_UNPACK_ROW_LENGTH is a stride selector, not a minimum row width;
+    // when shorter than width, consecutive source rows may overlap.
+    if (!bitmap && row_pixels > SIZE_MAX / (components * scalar_size)) {
+        set_error(GL_INVALID_OPERATION);
+        return false;
+    }
+    const size_t raw_row_bytes = bitmap ? (row_pixels + 7) / 8 :
+                                          row_pixels * components * scalar_size;
+    const size_t alignment = static_cast<size_t>(state.alignment);
+    if (raw_row_bytes > SIZE_MAX - (alignment - 1)) {
+        set_error(GL_INVALID_OPERATION);
+        return false;
+    }
+    const size_t pitch = (raw_row_bytes + alignment - 1) & ~(alignment - 1);
+    const size_t bit_offset = bitmap ? static_cast<size_t>(state.skip_pixels) & 7u : 0;
+    if (!bitmap && static_cast<size_t>(state.skip_pixels) > SIZE_MAX / (components * scalar_size)) {
+        set_error(GL_INVALID_OPERATION);
+        return false;
+    }
+    const size_t skip_bytes = bitmap ? static_cast<size_t>(state.skip_pixels) / 8 :
+        static_cast<size_t>(state.skip_pixels) * components * scalar_size;
+    const size_t used_bytes = bitmap ? (bit_offset + static_cast<size_t>(width) + 7) / 8 :
+        static_cast<size_t>(width) * components * scalar_size;
+    const size_t last_row = static_cast<size_t>(state.skip_rows) +
+                            static_cast<size_t>(height) - 1;
+    if (skip_bytes > SIZE_MAX - used_bytes ||
+        (last_row && pitch > (SIZE_MAX - skip_bytes - used_bytes) / last_row)) {
+        set_error(GL_INVALID_OPERATION);
+        return false;
+    }
+    const size_t extent = last_row * pitch + skip_bytes + used_bytes;
+    const uintptr_t address = reinterpret_cast<uintptr_t>(pixels);
+    if (extent > UINTPTR_MAX - address) {
+        set_error(GL_INVALID_OPERATION);
+        return false;
+    }
+
+    const auto *base = static_cast<const GLubyte *>(pixels);
+    for (GLsizei y = 0; y < height; ++y) {
+        const auto *row = base + (static_cast<size_t>(state.skip_rows) + y) * pitch;
+        for (GLsizei x = 0; x < width; ++x) {
+            auto &pixel = output[static_cast<size_t>(y) * width + x];
+            pixel.rgba[0] = pixel.rgba[1] = pixel.rgba[2] = 0.0;
+            pixel.rgba[3] = 1.0;
+            pixel.index = 0;
+            pixel.float_index = 0.0f;
+            pixel.index_is_float = false;
+            if (bitmap) {
+                const size_t bit = bit_offset + static_cast<size_t>(x);
+                const unsigned shift = state.lsb_first ? static_cast<unsigned>(bit & 7) :
+                    7u - static_cast<unsigned>(bit & 7);
+                pixel.index = (row[skip_bytes + (bit >> 3)] >> shift) & 1u;
+                continue;
+            }
+
+            const auto *source = row + skip_bytes + static_cast<size_t>(x) * components * scalar_size;
+            if (format == GL_COLOR_INDEX) {
+                pixel.index = upload_color_index(source, type, state.swap_bytes != GL_FALSE,
+                                                 &pixel.float_index);
+                pixel.index_is_float = type == GL_FLOAT;
+                continue;
+            }
+
+            double values[4] = {0.0, 0.0, 0.0, 1.0};
+            for (size_t component = 0; component < components; ++component)
+                values[component] = upload_component(source + component * scalar_size, type,
+                                                      state.swap_bytes != GL_FALSE);
+            switch (format) {
+            case GL_RED: pixel.rgba[0] = values[0]; break;
+            case GL_GREEN: pixel.rgba[1] = values[0]; break;
+            case GL_BLUE: pixel.rgba[2] = values[0]; break;
+            case GL_ALPHA: pixel.rgba[3] = values[0]; break;
+            case GL_LUMINANCE:
+                pixel.rgba[0] = pixel.rgba[1] = pixel.rgba[2] = values[0];
+                break;
+            case GL_LUMINANCE_ALPHA:
+                pixel.rgba[0] = pixel.rgba[1] = pixel.rgba[2] = values[0];
+                pixel.rgba[3] = values[1];
+                break;
+            case GL_RGB:
+                memcpy(pixel.rgba, values, 3 * sizeof(double));
+                break;
+            case GL_RGBA:
+                memcpy(pixel.rgba, values, 4 * sizeof(double));
+                break;
+            default:
+                break;
+            }
+        }
+    }
+    return true;
+}
+
+void apply_decoded_texture_upload(const TextureUpload &upload, const UploadPixel *decoded,
+                                  bool transferred, GLenum source_format = GL_NONE)
 {
     const GLint level = upload.level, x = upload.x, y = upload.y;
     const GLsizei width = upload.width, height = upload.height;
-    const GLenum internal_format = upload.internal_format;
-    if (internal_format != GL_NONE) {
-        const bool rgb = internal_format == GL_RGB;
-        const size_t row_bytes = static_cast<size_t>(width) * 4;
-        std::unique_ptr<GLubyte[]> rgba(new (std::nothrow) GLubyte[row_bytes * height]);
+    const size_t count = static_cast<size_t>(width) * height;
+    GLenum storage = upload.internal_format;
+    if (storage == 1) storage = GL_LUMINANCE;
+    else if (storage == 2) storage = GL_LUMINANCE_ALPHA;
+    else if (storage == 3) storage = GL_RGB;
+    else if (storage == 4) storage = GL_RGBA;
+    const bool defining = upload.internal_format != GL_NONE;
+    if (source_format == GL_NONE) source_format = upload.source_format;
+
+    if (!defining) {
+        ListLock<false> lock(current->list_space->texture_lock);
+        const auto &texture = current->texture(upload.target);
+        const auto &image = texture.levels[level];
+        if (!image.rgba) {
+            set_error(GL_INVALID_OPERATION);
+            return;
+        }
+        if ((texture.target == GL_TEXTURE_1D && (y != 0 || height != 1)) ||
+            width > static_cast<GLsizei>(image.width) || height > static_cast<GLsizei>(image.height) ||
+            x > static_cast<GLint>(image.width) - width || y > static_cast<GLint>(image.height) - height) {
+            set_error(GL_INVALID_VALUE);
+            return;
+        }
+        storage = image.format;
+    }
+
+    if (defining && !decoded) {
+        std::unique_ptr<GLubyte[]> rgba(new (std::nothrow) GLubyte[count * 4]);
         if (!rgba) {
             set_error(GL_OUT_OF_MEMORY);
             return;
         }
-        if (pixels) {
-            auto effective_unpack = unpack;
-            if (upload.target == GL_TEXTURE_1D) {
-                effective_unpack.row_length = 0;
-                effective_unpack.skip_rows = 0;
-            }
-            if (!unpack_texture_rows(rgba.get(), row_bytes, width, height, rgb, format, pixels, effective_unpack))
-                return;
-            if (!transfer_applied && upload.source_format == GL_COLOR_INDEX) {
-                for (size_t i = 0, count = static_cast<size_t>(width) * height; i < count; ++i)
-                    apply_color_index_transfer(rgba.get() + i * 4, rgba[i * 4],
-                                               current->pixel_transfer);
-                if (rgb)
-                    for (size_t i = 3, bytes = row_bytes * height; i < bytes; i += 4)
-                        rgba[i] = 255;
-            } else if (!transfer_applied) {
-                apply_color_pixel_transfer(rgba.get(), static_cast<size_t>(width) * height,
-                                           current->pixel_transfer, rgb);
-            } else if (rgb) {
-                for (size_t i = 3, bytes = row_bytes * height; i < bytes; i += 4) rgba[i] = 255;
-            }
-        } else {
-            memset(rgba.get(), 0, row_bytes * height);
-            if (rgb)
-                for (size_t i = 3; i < row_bytes * height; i += 4)
-                    rgba[i] = 255;
-        }
+        memset(rgba.get(), 0, count * 4);
+        if (storage == GL_RGB)
+            for (size_t i = 3; i < count * 4; i += 4) rgba[i] = 255;
         ListLock<true> lock(current->list_space->texture_lock);
-        auto &image = current->texture(upload.target);
-        auto &destination = image.levels[level];
-        delete[] destination.rgba;
-        destination.rgba = rgba.release();
-        destination.width = width;
-        destination.height = height;
-        destination.format = internal_format;
-        destination.requested_format = upload.requested_format;
-        image.revision = InterlockedIncrement64(&image_revision);
+        auto &image = current->texture(upload.target).levels[level];
+        delete[] image.rgba;
+        image.rgba = rgba.release();
+        image.width = width;
+        image.height = height;
+        image.format = storage;
+        image.requested_format = upload.requested_format;
+        current->texture(upload.target).revision = InterlockedIncrement64(&image_revision);
         return;
+    }
+    if (!count) return;
+
+    std::unique_ptr<UploadPixel[]> converted(new (std::nothrow) UploadPixel[count]);
+    std::unique_ptr<GLubyte[]> bytes(new (std::nothrow) GLubyte[count * 4]);
+    if (!converted || !bytes) {
+        set_error(GL_OUT_OF_MEMORY);
+        return;
+    }
+    memcpy(converted.get(), decoded, count * sizeof(UploadPixel));
+    for (size_t i = 0; i < count; ++i) {
+        auto &pixel = converted[i];
+        if (source_format == GL_COLOR_INDEX && !transferred) {
+            GLubyte mapped[4] = {};
+            apply_color_index_transfer(mapped, pixel.index, current->pixel_transfer,
+                                       pixel.index_is_float, pixel.float_index);
+            for (unsigned channel = 0; channel < 4; ++channel)
+                pixel.rgba[channel] = mapped[channel] / 255.0;
+        } else if (source_format != GL_COLOR_INDEX && !transferred) {
+            const double scales[4] = {current->pixel_transfer.red_scale,
+                current->pixel_transfer.green_scale, current->pixel_transfer.blue_scale,
+                current->pixel_transfer.alpha_scale};
+            const double biases[4] = {current->pixel_transfer.red_bias,
+                current->pixel_transfer.green_bias, current->pixel_transfer.blue_bias,
+                current->pixel_transfer.alpha_bias};
+            for (unsigned channel = 0; channel < 4; ++channel) {
+                double value = pixel.rgba[channel] * scales[channel] + biases[channel];
+                value = std::clamp(std::isnan(value) ? 0.0 : value, 0.0, 1.0);
+                if (current->pixel_transfer.map_color) {
+                    const auto &map = current->pixel_maps[6 + channel];
+                    const size_t address = static_cast<size_t>(std::floor(value * (map.size - 1) + 0.5));
+                    value = map.values[address];
+                }
+                pixel.rgba[channel] = std::clamp(std::isnan(value) ? 0.0 : value, 0.0, 1.0);
+            }
+        }
+
+        double r = pixel.rgba[0], g = pixel.rgba[1], b = pixel.rgba[2], a = pixel.rgba[3];
+        switch (storage) {
+        case GL_ALPHA: r = g = b = 0.0; break;
+        case GL_LUMINANCE: g = b = r; a = 1.0; break;
+        case GL_LUMINANCE_ALPHA: g = b = r; break;
+        case GL_INTENSITY: g = b = a = r; break;
+        case GL_RGB: a = 1.0; break;
+        default: break;
+        }
+        const double result[4] = {r, g, b, a};
+        for (unsigned channel = 0; channel < 4; ++channel) {
+            const double value = std::clamp(std::isnan(result[channel]) ? 0.0 : result[channel], 0.0, 1.0);
+            bytes[i * 4 + channel] = static_cast<GLubyte>(std::lround(value * 255.0));
+        }
     }
 
     ListLock<true> lock(current->list_space->texture_lock);
     auto &texture = current->texture(upload.target);
     auto &image = texture.levels[level];
+    if (defining) {
+        delete[] image.rgba;
+        image.rgba = bytes.release();
+        image.width = width;
+        image.height = height;
+        image.format = storage;
+        image.requested_format = upload.requested_format;
+        texture.revision = InterlockedIncrement64(&image_revision);
+        return;
+    }
     if (!image.rgba) {
         set_error(GL_INVALID_OPERATION);
         return;
     }
     if ((texture.target == GL_TEXTURE_1D && (y != 0 || height != 1)) ||
         width > static_cast<GLsizei>(image.width) || height > static_cast<GLsizei>(image.height) ||
-        x > static_cast<GLint>(image.width) - width ||
-        y > static_cast<GLint>(image.height) - height) {
+        x > static_cast<GLint>(image.width) - width || y > static_cast<GLint>(image.height) - height) {
         set_error(GL_INVALID_VALUE);
         return;
     }
-    if (!width || !height)
-        return;
-    if (!pixels) {
-        set_error(GL_INVALID_VALUE);
-        return;
-    }
-
-    const size_t row_bytes = image.width * 4;
-    const size_t upload_row_bytes = static_cast<size_t>(width) * 4;
-    std::unique_ptr<GLubyte[]> rgba(new (std::nothrow) GLubyte[upload_row_bytes * height]);
-    if (!rgba) {
-        set_error(GL_OUT_OF_MEMORY);
-        return;
-    }
-    auto effective_unpack = unpack;
-    if (upload.target == GL_TEXTURE_1D) {
-        effective_unpack.row_length = 0;
-        effective_unpack.skip_rows = 0;
-    }
-    if (!unpack_texture_rows(rgba.get(), upload_row_bytes, width, height,
-                             image.format == GL_RGB, format, pixels, effective_unpack))
-        return;
-    if (!transfer_applied) {
-        if (upload.source_format == GL_COLOR_INDEX) {
-            for (size_t i = 0, count = static_cast<size_t>(width) * height; i < count; ++i)
-                apply_color_index_transfer(rgba.get() + i * 4, rgba[i * 4],
-                                           current->pixel_transfer);
-        } else {
-            apply_color_pixel_transfer(rgba.get(), static_cast<size_t>(width) * height,
-                                       current->pixel_transfer, image.format == GL_RGB);
-        }
-    }
-    // RGB storage always has implicit alpha one, including pre-transferred CopyTex input.
-    if (image.format == GL_RGB)
-        for (size_t i = 3, bytes = upload_row_bytes * height; i < bytes; i += 4)
-            rgba[i] = 255;
     for (GLsizei row = 0; row < height; ++row)
-        memcpy(image.rgba + (y + row) * row_bytes + x * 4,
-               rgba.get() + row * upload_row_bytes, upload_row_bytes);
-    // Every sharing context must rebuild its cached immutable texture on next use.
+        memcpy(image.rgba + (y + row) * image.width * 4 + x * 4,
+               bytes.get() + row * width * 4, width * 4);
     texture.revision = InterlockedIncrement64(&image_revision);
 }
 
-void submit_texture_upload(TextureUpload upload, GLenum format, const GLvoid *pixels)
+void apply_texture_upload(const TextureUpload &upload, GLenum format, GLenum type,
+                          const GLvoid *pixels, const PixelStoreState &unpack,
+                          bool transfer_already_applied = false)
+{
+    if (!pixels) {
+        apply_decoded_texture_upload(upload, nullptr, transfer_already_applied);
+        return;
+    }
+    const size_t count = static_cast<size_t>(upload.width) * upload.height;
+    std::unique_ptr<UploadPixel[]> decoded(new (std::nothrow) UploadPixel[count]);
+    if (!decoded) {
+        set_error(GL_OUT_OF_MEMORY);
+        return;
+    }
+    if (!decode_texture_upload(decoded.get(), upload.width, upload.height, format, type, pixels,
+                               unpack, upload.target == GL_TEXTURE_1D))
+        return;
+    apply_decoded_texture_upload(upload, decoded.get(), transfer_already_applied, format);
+}
+
+void submit_texture_upload(TextureUpload upload, GLenum format, GLenum type, const GLvoid *pixels)
 {
     upload.source_format = format;
     if (!current->compiling || current->list_depth) {
-        apply_texture_upload(upload, format, pixels, current->unpack);
+        apply_texture_upload(upload, format, type, pixels, current->unpack);
         return;
     }
 
     auto &list = current->pending_list;
-    const size_t bytes = pixels ? size_t(upload.width) * upload.height * 4 : 0;
+    const size_t count = static_cast<size_t>(upload.width) * upload.height;
+    const size_t decoded_bytes = pixels ? count * sizeof(UploadPixel) : 0;
     std::unique_ptr<TextureUpload> snapshot;
-    if (!current->compile_failed && bytes + sizeof(TextureUpload) <=
-            max_list_payload_bytes - list.payload_bytes) {
-        snapshot.reset(new (std::nothrow) TextureUpload{std::move(upload)});
-        if (snapshot && bytes) {
-            snapshot->pixels.reset(new (std::nothrow) GLubyte[bytes]);
-            if (!snapshot->pixels) {
+    if (!current->compile_failed && decoded_bytes <= max_list_payload_bytes - list.payload_bytes &&
+        sizeof(TextureUpload) <= max_list_payload_bytes - list.payload_bytes - decoded_bytes) {
+        snapshot.reset(new (std::nothrow) TextureUpload(std::move(upload)));
+        if (snapshot && decoded_bytes) {
+            snapshot->decoded.reset(new (std::nothrow) UploadPixel[count]);
+            if (!snapshot->decoded) {
                 snapshot.reset();
-            } else {
-                auto effective_unpack = current->unpack;
-                if (upload.target == GL_TEXTURE_1D) {
-                    effective_unpack.row_length = 0;
-                    effective_unpack.skip_rows = 0;
-                }
-                if (!unpack_texture_rows(snapshot->pixels.get(), size_t(upload.width) * 4,
-                           upload.width, upload.height, false, format, pixels, effective_unpack)) {
-                    return;
-                }
+            } else if (!decode_texture_upload(snapshot->decoded.get(), snapshot->width,
+                       snapshot->height, format, type, pixels, current->unpack,
+                       snapshot->target == GL_TEXTURE_1D)) {
+                return;
             }
         }
     }
     if (!snapshot) {
-        if (!current->compile_failed)
-            set_error(GL_OUT_OF_MEMORY);
+        if (!current->compile_failed) set_error(GL_OUT_OF_MEMORY);
         current->compile_failed = true;
         if (current->compile_execute)
-            apply_texture_upload(upload, format, pixels, current->unpack);
+            apply_texture_upload(upload, format, type, pixels, current->unpack);
         return;
     }
-
     if (current->compile_execute)
-        apply_texture_upload(*snapshot, GL_RGBA, snapshot->pixels.get(), {1});
-    list.payload_bytes += bytes + sizeof(TextureUpload);
+        apply_decoded_texture_upload(*snapshot, snapshot->decoded.get(), false);
+    list.payload_bytes += decoded_bytes + sizeof(TextureUpload);
     record_list_command({ListOp::texture_upload, 0, 0, {}, std::move(snapshot)});
+}
+
+void apply_texture_upload(const TextureUpload &upload, GLenum format, const GLvoid *pixels,
+                          const PixelStoreState &unpack, bool transfer_already_applied = false)
+{
+    apply_texture_upload(upload, format, GL_UNSIGNED_BYTE, pixels, unpack, transfer_already_applied);
 }
 
 bool read_framebuffer_rgba(GLint x, GLint y, GLsizei w, GLsizei h, GLubyte *pixels);
@@ -5226,74 +5467,26 @@ void copy_texture_subimage1d(GLenum target, GLint level, GLint xo, GLint x, GLin
     copy_texture_subimage_target(target, level, xo, 0, x, y, width, 1);
 }
 
-void APIENTRY tex_image2d(GLenum target, GLint level, GLint internal_format,
-                          GLsizei width, GLsizei height, GLint border,
-                          GLenum format, GLenum type, const GLvoid *pixels)
-{
-    if (!outside_primitive())
-        return;
-    if ((target != GL_TEXTURE_2D && target != GL_PROXY_TEXTURE_2D) ||
-        (format != GL_ALPHA && format != GL_RGB && format != GL_RGBA &&
-         format != GL_LUMINANCE && format != GL_LUMINANCE_ALPHA && format != GL_COLOR_INDEX) ||
-        type != GL_UNSIGNED_BYTE) {
-        set_error(GL_INVALID_ENUM);
-        return;
-    }
-    const bool rgb = internal_format == 3 || internal_format == GL_RGB || internal_format == GL_RGB8;
-    const bool rgba_format = internal_format == 4 || internal_format == GL_RGBA ||
-                             internal_format == GL_RGBA8;
-    if (level < 0 || level >= static_cast<GLint>(max_texture_levels) || border != 0 ||
-        (!rgb && !rgba_format) || width < 0 || height < 0 ||
-        (width & (width - 1)) || (height & (height - 1))) {
-        set_error(GL_INVALID_VALUE);
-        return;
-    }
-    const auto limit = max_texture_size >> level;
-    const bool fits = width > 0 && height > 0 && width <= limit && height <= limit;
-    // A proxy probe is immediate and only updates per-context metadata.
-    if (target == GL_PROXY_TEXTURE_2D) {
-        current->proxy_texture[level] = fits ? TextureExtent{width, height, GLenum(internal_format)} : TextureExtent{0, 0, 0};
-        return;
-    }
-    if (!fits) {
-        set_error(GL_INVALID_VALUE);
-        return;
-    }
-    TextureUpload upload{GL_TEXTURE_2D, level, 0, 0, width, height,
-                         GLenum(rgb ? GL_RGB : GL_RGBA), GLenum(internal_format), {}};
-    submit_texture_upload(std::move(upload),
-                          format, pixels);
-}
-
-void APIENTRY tex_image1d(GLenum target, GLint level, GLint internal_format,
-                          GLsizei width, GLint border, GLenum format, GLenum type,
-                          const GLvoid *pixels)
+void APIENTRY tex_image2d(GLenum target, GLint level, GLint internal_format, GLsizei width, GLsizei height, GLint border, GLenum format, GLenum type, const GLvoid *pixels)
 {
     if (!outside_primitive()) return;
-    if ((target != GL_TEXTURE_1D && target != GL_PROXY_TEXTURE_1D) ||
-        (format != GL_ALPHA && format != GL_RGB && format != GL_RGBA &&
-         format != GL_LUMINANCE && format != GL_LUMINANCE_ALPHA && format != GL_COLOR_INDEX) ||
-        type != GL_UNSIGNED_BYTE) {
-        set_error(GL_INVALID_ENUM);
-        return;
-    }
-    const bool rgb = internal_format == 3 || internal_format == GL_RGB || internal_format == GL_RGB8;
-    const bool rgba = internal_format == 4 || internal_format == GL_RGBA || internal_format == GL_RGBA8;
-    if (level < 0 || level >= static_cast<GLint>(max_texture_levels) || border != 0 ||
-        (!rgb && !rgba) || width < 0 || (width & (width - 1))) {
-        set_error(GL_INVALID_VALUE);
-        return;
-    }
-    const auto limit = max_texture_size >> level;
-    const bool fits = width > 0 && width <= limit;
-    if (target == GL_PROXY_TEXTURE_1D) {
-        current->proxy_texture_1d[level] = fits ? TextureExtent{width, 1, GLenum(internal_format)} : TextureExtent{};
-        return;
-    }
-    if (!fits) { set_error(GL_INVALID_VALUE); return; }
-    TextureUpload upload{GL_TEXTURE_1D, level, 0, 0, width, 1,
-                         GLenum(rgb ? GL_RGB : GL_RGBA), GLenum(internal_format), {}};
-    submit_texture_upload(std::move(upload), format, pixels);
+    bool proxy=target==GL_PROXY_TEXTURE_2D;
+    if((target!=GL_TEXTURE_2D&&!proxy)||!upload_components(format)||(!upload_scalar_size(type)&&type!=GL_BITMAP)||(type==GL_BITMAP&&format!=GL_COLOR_INDEX)){set_error(GL_INVALID_ENUM);return;}
+    GLenum base=internal_format>=1&&internal_format<=4?(internal_format==1?GL_LUMINANCE:internal_format==2?GL_LUMINANCE_ALPHA:internal_format==3?GL_RGB:GL_RGBA):copy_texture_base_format(internal_format);
+    if(level<0||level>=static_cast<GLint>(max_texture_levels)||border!=0||base==GL_NONE||width<0||height<0){set_error(GL_INVALID_VALUE);return;}
+    const auto limit=max_texture_size>>level;bool fits=width>0&&height>0&&width<=limit&&height<=limit&&!(width&(width-1))&&!(height&(height-1));
+    if(proxy){current->proxy_texture[level]=fits?TextureExtent{width,height,static_cast<GLenum>(internal_format)}:TextureExtent{};return;} if(!fits){set_error(GL_INVALID_VALUE);return;}
+    TextureUpload upload{GL_TEXTURE_2D,level,0,0,width,height,base,static_cast<GLenum>(internal_format),{}};submit_texture_upload(std::move(upload),format,type,pixels);
+}
+void APIENTRY tex_image1d(GLenum target, GLint level, GLint internal_format, GLsizei width, GLint border, GLenum format, GLenum type, const GLvoid *pixels)
+{
+    if (!outside_primitive()) return;
+    bool proxy=target==GL_PROXY_TEXTURE_1D;
+    if((target!=GL_TEXTURE_1D&&!proxy)||!upload_components(format)||(!upload_scalar_size(type)&&type!=GL_BITMAP)||(type==GL_BITMAP&&format!=GL_COLOR_INDEX)){set_error(GL_INVALID_ENUM);return;}
+    GLenum base=internal_format>=1&&internal_format<=4?(internal_format==1?GL_LUMINANCE:internal_format==2?GL_LUMINANCE_ALPHA:internal_format==3?GL_RGB:GL_RGBA):copy_texture_base_format(internal_format);
+    if(level<0||level>=static_cast<GLint>(max_texture_levels)||border!=0||base==GL_NONE||width<0){set_error(GL_INVALID_VALUE);return;}
+    const auto limit=max_texture_size>>level;bool fits=width>0&&width<=limit&&!(width&(width-1));if(proxy){current->proxy_texture_1d[level]=fits?TextureExtent{width,1,static_cast<GLenum>(internal_format)}:TextureExtent{};return;}if(!fits){set_error(GL_INVALID_VALUE);return;}
+    TextureUpload upload{GL_TEXTURE_1D,level,0,0,width,1,base,static_cast<GLenum>(internal_format),{}};submit_texture_upload(std::move(upload),format,type,pixels);
 }
 
 bool tex_level_parameter(GLenum target, GLint level, GLenum name, GLint &result)
@@ -5368,8 +5561,7 @@ void APIENTRY tex_sub_image2d(GLenum target, GLint level, GLint x, GLint y,
 {
     if (!outside_primitive())
         return;
-    if (target != GL_TEXTURE_2D || (format != GL_RGB && format != GL_RGBA && format != GL_COLOR_INDEX) ||
-        type != GL_UNSIGNED_BYTE) {
+    if (target != GL_TEXTURE_2D || !upload_components(format) || (!upload_scalar_size(type) && type != GL_BITMAP) || (type == GL_BITMAP && format != GL_COLOR_INDEX)) {
         set_error(GL_INVALID_ENUM);
         return;
     }
@@ -5380,15 +5572,16 @@ void APIENTRY tex_sub_image2d(GLenum target, GLint level, GLint x, GLint y,
     }
     // A compiled update is checked against the replay-time destination.
     // No supported image at this level can contain a larger nonempty update.
-    if (current->compiling && !current->list_depth && width && height) {
+    {
         const auto limit = max_texture_size >> level;
-        if (width > limit || height > limit || !pixels) {
+        if (width > limit || height > limit || ((current->compiling && !current->list_depth) && width && height && !pixels)) {
             set_error(GL_INVALID_VALUE);
             return;
         }
     }
+    if(width&&height&&!pixels){set_error(GL_INVALID_VALUE);return;}
     TextureUpload upload{GL_TEXTURE_2D, level, x, y, width, height, GL_NONE, GL_NONE, {}};
-    submit_texture_upload(std::move(upload), format, pixels);
+    submit_texture_upload(std::move(upload), format, type, pixels);
 }
 
 void APIENTRY tex_sub_image1d(GLenum target, GLint level, GLint x, GLsizei width,
@@ -5396,9 +5589,7 @@ void APIENTRY tex_sub_image1d(GLenum target, GLint level, GLint x, GLsizei width
 {
     if (!outside_primitive()) return;
     if (target != GL_TEXTURE_1D ||
-        (format != GL_ALPHA && format != GL_RGB && format != GL_RGBA &&
-         format != GL_LUMINANCE && format != GL_LUMINANCE_ALPHA && format != GL_COLOR_INDEX) ||
-        type != GL_UNSIGNED_BYTE) {
+        !upload_components(format) || (!upload_scalar_size(type) && type != GL_BITMAP) || (type == GL_BITMAP && format != GL_COLOR_INDEX)) {
         set_error(GL_INVALID_ENUM);
         return;
     }
@@ -5406,13 +5597,14 @@ void APIENTRY tex_sub_image1d(GLenum target, GLint level, GLint x, GLsizei width
         set_error(GL_INVALID_VALUE);
         return;
     }
-    if (current->compiling && !current->list_depth && width &&
-        (width > (max_texture_size >> level) || !pixels)) {
+    if (width > (max_texture_size >> level) ||
+        (current->compiling && !current->list_depth && width && !pixels)) {
         set_error(GL_INVALID_VALUE);
         return;
     }
+    if(width&&!pixels){set_error(GL_INVALID_VALUE);return;}
     TextureUpload upload{GL_TEXTURE_1D, level, x, 0, width, 1, GL_NONE, GL_NONE, {}};
-    submit_texture_upload(std::move(upload), format, pixels);
+    submit_texture_upload(std::move(upload), format, type, pixels);
 }
 
 constexpr UINT polygon_clip_planes = user_clip_planes + 6;
@@ -8372,13 +8564,61 @@ uint64_t shifted_pixel_index(uint64_t input, const PixelTransferState &transfer)
     return static_cast<uint64_t>(static_cast<int64_t>(index) + transfer.index_offset);
 }
 
+size_t shifted_float_pixel_map_index(float input, const PixelTransferState &transfer,
+                                     size_t map_size)
+{
+    const uint64_t mask = static_cast<uint64_t>(map_size - 1);
+    if (!std::isfinite(input))
+        return static_cast<size_t>(static_cast<uint64_t>(transfer.index_offset) & mask);
+    if (input == 0.0f)
+        return static_cast<size_t>(static_cast<uint64_t>(transfer.index_offset) & mask);
+
+    // Preserve the exact binary GL_FLOAT value through INDEX_SHIFT and the
+    // signed INDEX_OFFSET. GL 1.1 leaves the fixed-point fractional precision
+    // unspecified; this implementation retains the source float's full exact
+    // binary fraction, then rounds the shifted result once for map addressing.
+    int exponent = 0;
+    const double fraction = std::frexp(std::fabs(static_cast<double>(input)), &exponent);
+    const uint64_t significand = static_cast<uint64_t>(std::ldexp(fraction, 24));
+    const int64_t power = static_cast<int64_t>(exponent) - 24 + transfer.index_shift;
+    const bool negative = std::signbit(input);
+    uint64_t modulo = 0;
+
+    if (power >= 0) {
+        if (power < 64 && (static_cast<unsigned>(power) < sizeof(size_t) * 8))
+            modulo = (significand << static_cast<unsigned>(power)) & mask;
+    } else {
+        const uint64_t denominator_shift = static_cast<uint64_t>(-power);
+        uint64_t quotient = 0, remainder = significand;
+        bool increment = false;
+        if (denominator_shift < 64) {
+            quotient = significand >> static_cast<unsigned>(denominator_shift);
+            remainder = significand - (quotient << static_cast<unsigned>(denominator_shift));
+            const uint64_t halfway = uint64_t(1) << (static_cast<unsigned>(denominator_shift) - 1);
+            increment = negative ? remainder > halfway : remainder >= halfway;
+        } else if (denominator_shift == 64) {
+            const uint64_t halfway = uint64_t(1) << 63;
+            increment = negative ? remainder > halfway : remainder >= halfway;
+        }
+        modulo = quotient & mask;
+        if (increment) modulo = (modulo + 1) & mask;
+        if (negative) modulo = (uint64_t(0) - modulo) & mask;
+    }
+
+    return static_cast<size_t>((modulo +
+        (static_cast<uint64_t>(transfer.index_offset) & mask)) & mask);
+}
+
 void apply_color_index_transfer(GLubyte *rgba, uint64_t input_index,
-                                const PixelTransferState &transfer)
+                                const PixelTransferState &transfer,
+                                bool index_is_float, float float_index)
 {
     const uint64_t index = shifted_pixel_index(input_index, transfer);
     for (unsigned channel = 0; channel < 4; ++channel) {
         const auto &map = current->pixel_maps[2 + channel];
-        const size_t address = static_cast<size_t>(index & static_cast<uint64_t>(map.size - 1));
+        const size_t address = index_is_float
+            ? shifted_float_pixel_map_index(float_index, transfer, map.size)
+            : static_cast<size_t>(index & static_cast<uint64_t>(map.size - 1));
         const double value = std::clamp(map.values[address], 0.0, 1.0);
         rgba[channel] = static_cast<GLubyte>(std::lround(value * 255.0));
     }
@@ -9457,7 +9697,7 @@ void replay_list(GLuint name)
             break;
         case ListOp::texture_upload:
             if (outside_primitive())
-                apply_texture_upload(*command.upload, GL_RGBA, command.upload->pixels.get(), {1});
+                apply_decoded_texture_upload(*command.upload, command.upload->decoded.get(), false);
             break;
         case ListOp::array_draw:
             submit_array_draw(command.first, command.second, command.array_attributes,
