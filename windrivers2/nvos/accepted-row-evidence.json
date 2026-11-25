@@ -1235,6 +1235,11 @@
       "api": "Vulkan",
       "name": "vkDestroyDebugUtilsMessengerEXT",
       "description": "Controlled WDDM fixture exercised destroy dispatch, pNext lifecycle callback ordering, callback data/lifetime, owner checks, compatible allocator handling and cleanup. Current-source WDDM and direct ICD runs passed. Internal gate only: no public extension advertisement or qualification; direct ICD replay did not separately assert the gate. Approved patch cf8b54912b26665d73da6d5a7985aaca1a3cd17e59d2cee13d406295b61e0bed, review vulkan-review-debug-utils-cf8b5491, code commit 3e46bdc. Evidence: ./evidence.html#vulkan-debug-utils-3e46bdc."
+    },
+    {
+      "api": "Vulkan",
+      "name": "vkSubmitDebugUtilsMessageEXT",
+      "description": "Controlled WDDM fixture exercised severity/type filtering and delivered the original pCallbackData pointer unchanged, including nested label and object payload pointers. This evidence is from the reviewed debug-utils fixture, not a concurrent-submission test. Current-source WDDM/direct ICD replays passed. Internal gate only: no public extension advertisement or qualification; direct ICD replay did not separately assert the gate. Approved patch cf8b54912b26665d73da6d5a7985aaca1a3cd17e59d2cee13d406295b61e0bed, review vulkan-review-debug-utils-cf8b5491, code commit 3e46bdc."
     }
   ]
 }
