@@ -1,5 +1,13 @@
 # Changelog
 
+## OpenGL · TexGen planes and generated coordinates
+
+Commit timestamp: 2026-11-25T18:45:54+02:00 · 2026-11-25 18:45:54 EET (UTC+02:00) · `f17828a`
+
+Implemented GL 1.1 texture-generation S/T/R/Q state, object/eye planes, execution-time inverse-transpose handling, display-list plane ownership, attribute restoration and current/raster texture-coordinate queries. Current-source production ICD and five positive fixtures built with Werror. Private Wine replays passed 343 state checks, ten resource frames, Texture1D regressions and 714 texture-level queries; both negative controls exited 3 at their intended assertions. The V2 portability fix changed only two absolute includes in run-local negative copies. Wine requested WARP but reported NVIDIA GeForce GTX 470; this remains internal Wine/resource evidence, not native WARP, public installed ICD or physical GPU qualification. Public TexGen functions remain Partial.
+
+Exact patch `104a0fa662ac0582aa55b10e0bead7ff8646489ff7d1de596fdf25d7bfbe9609`; independent review `plan5-texgen-review-301`; current-source integration `plan5-texgen-merge-305`.
+
 ## OpenGL · typed client arrays and interleaved layouts
 
 Commit timestamp: 2026-11-25T18:32:22+02:00 · 2026-11-25 18:32:22 EET (UTC+02:00) · `7a673fa`
