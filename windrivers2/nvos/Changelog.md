@@ -1,5 +1,13 @@
 # Changelog
 
+## Direct3D 11 · R8G8B8A8_UINT created-view UAV clears
+
+Commit timestamp: 2026-11-25T10:28:05+02:00 · 2026-11-25 10:28:05 EET (UTC+02:00) · `89b8e2e`
+
+Added four-byte R8G8B8A8_UINT buffer UAV creation and Uint clears repeating the low eight bits of each of the four Values channels. Actual created-view lifetime, full-range guard bytes, final element, bounds rejection and Float rejection before Lock passed. Independent and current-source Werror builds plus creation, focused clear, DXGI flip-table and full 106-callback private Wine regressions passed. Existing R16G16_UINT ownership controls and earlier typed formats are retained. Offline DDI qualification only; native public runtime and GPU execution remain open.
+
+Exact patch 29eca3a977a20f318ca55acec2554eabfcabdbcb23287c80a970da317bdd0929; independent review plan5-rgba8uint-review-168; current-source merger plan5-rgba8uint-merge-167.
+
 ## Direct3D 11 · R16G16_UINT created-view UAV clears
 
 Commit timestamp: 2026-11-25T10:20:05+02:00 · 2026-11-25 10:20:05 EET (UTC+02:00) · `b3344e3`

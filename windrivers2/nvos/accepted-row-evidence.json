@@ -139,7 +139,7 @@
     {
       "api": "Direct3D 11",
       "name": "ID3D11Device::CreateUnorderedAccessView",
-      "description": "Create Unordered Access View on ID3D11Device. Project evidence: Added R16_UINT two-byte buffer UAV creation and Uint clears repeating only the low 16 bits of Values[0]. Actual created-view lifetime, byte guards, final element, independent logical/allocation bounds, Float rejection before Lock and callback failure ordering passed. Independent and current-source Werror production/fixture builds, targeted creation and clear, existing DXGI flip-table creation and full 106-callback private Wine regressions passed. Prior typed-format behavior is retained; native/public runtime and GPU qualification remain open. Project evidence: R16G16_UINT created-view Uint clear b3344e3 passed private DDI tests; native public runtime and GPU qualification remain open."
+      "description": "Create Unordered Access View on ID3D11Device. Project evidence: Added R16_UINT two-byte buffer UAV creation and Uint clears repeating only the low 16 bits of Values[0]. Actual created-view lifetime, byte guards, final element, independent logical/allocation bounds, Float rejection before Lock and callback failure ordering passed. Independent and current-source Werror production/fixture builds, targeted creation and clear, existing DXGI flip-table creation and full 106-callback private Wine regressions passed. Prior typed-format behavior is retained; native/public runtime and GPU qualification remain open. Project evidence: R16G16_UINT created-view Uint clear b3344e3 passed private DDI tests; native public runtime and GPU qualification remain open. Project evidence: R8G8B8A8_UINT created-view Uint clear 89b8e2e passed private DDI tests; native public runtime and GPU qualification remain open."
     },
     {
       "api": "Direct3D 11",
@@ -464,7 +464,7 @@
     {
       "api": "Direct3D 11",
       "name": "ID3D11DeviceContext::ClearUnorderedAccessViewUint",
-      "description": "Clear Unordered Access View Uint on ID3D11DeviceContext. Project evidence: Added R16_UINT two-byte buffer UAV creation and Uint clears repeating only the low 16 bits of Values[0]. Actual created-view lifetime, byte guards, final element, independent logical/allocation bounds, Float rejection before Lock and callback failure ordering passed. Independent and current-source Werror production/fixture builds, targeted creation and clear, existing DXGI flip-table creation and full 106-callback private Wine regressions passed. Prior typed-format behavior is retained; native/public runtime and GPU qualification remain open. Project evidence: R16G16_UINT created-view Uint clear b3344e3 passed private DDI tests; native public runtime and GPU qualification remain open."
+      "description": "Clear Unordered Access View Uint on ID3D11DeviceContext. Project evidence: Added R16_UINT two-byte buffer UAV creation and Uint clears repeating only the low 16 bits of Values[0]. Actual created-view lifetime, byte guards, final element, independent logical/allocation bounds, Float rejection before Lock and callback failure ordering passed. Independent and current-source Werror production/fixture builds, targeted creation and clear, existing DXGI flip-table creation and full 106-callback private Wine regressions passed. Prior typed-format behavior is retained; native/public runtime and GPU qualification remain open. Project evidence: R16G16_UINT created-view Uint clear b3344e3 passed private DDI tests; native public runtime and GPU qualification remain open. Project evidence: R8G8B8A8_UINT created-view Uint clear 89b8e2e passed private DDI tests; native public runtime and GPU qualification remain open."
     },
     {
       "api": "Direct3D 11",
@@ -640,6 +640,11 @@
       "api": "Direct3D 11",
       "name": "D3D11 DDI R16G16_UINT UAV clears (created view)",
       "description": "Added four-byte R16G16_UINT buffer UAV creation and Uint clears repeating the low 16 bits of Values[0] and Values[1]. Actual created-view byte guards, last element, logical and allocation bounds, Float rejection before Lock, registered-view/resource ownership and destruction passed. Independent and current-source Werror builds plus targeted creation, focused clear, DXGI flip-table and full 106-callback private Wine regressions passed. Existing R16_UINT and RG32 paths remain intact. This is offline DDI qualification; native public runtime and GPU execution remain open."
+    },
+    {
+      "api": "Direct3D 11",
+      "name": "D3D11 DDI R8G8B8A8_UINT UAV clears (created view)",
+      "description": "Added four-byte R8G8B8A8_UINT buffer UAV creation and Uint clears repeating the low eight bits of each of the four Values channels. Actual created-view lifetime, full-range guard bytes, final element, bounds rejection and Float rejection before Lock passed. Independent and current-source Werror builds plus creation, focused clear, DXGI flip-table and full 106-callback private Wine regressions passed. Existing R16G16_UINT ownership controls and earlier typed formats are retained. Offline DDI qualification only; native public runtime and GPU execution remain open."
     }
   ]
 }
