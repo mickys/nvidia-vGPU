@@ -1,5 +1,13 @@
 # Changelog
 
+## OpenGL · viewport and attribute group state
+
+Commit timestamp: 2026-11-25T20:31:52+02:00 · 2026-11-25 20:31:52 EET (UTC+02:00) · 6c069c2
+
+Integrated the reviewed current-base viewport/attribute increment in a dedicated tests/gl_rules/attribute_groups.mk fragment. The current-source Werror ICD and nine fixtures built; private Wine replay passed 71 attribute/viewport checks plus hint, TexGen, color-attrib, feedback-edge and selection regressions. Seven positive fixtures passed and two expected-negative viewport assertions exited 3. The tested state covers viewport arguments and display-list execution timing; GL_VIEWPORT_BIT restores viewport/depth range; GL_TRANSFORM_BIT restores matrix mode, normalize and clip state while matrix contents remain changed; GL_POLYGON_BIT restores cull enable, face and winding. Group masks and GL_ALL_ATTRIB_BITS are checked. A pre-existing cull_face display-list behavior remains outside this increment, so full polygon list behavior is not claimed. The decoded production shader contract matches the accepted logic source and permits reuse of the earlier matrix only; no new shader matrix was run. No native guest, public installed ICD, rendered pixels or physical GPU result is claimed.
+
+Exact patch 8d9eb782f2de906087be0bae6e2db463790843fbd57b36d3430d6148a60e7956; independent review plan5-attributes-review-336; current-source integration plan5-attributes-merge-338.
+
 ## Vulkan · controlled fence and binary semaphore synchronization
 
 Commit timestamp: 2026-11-25T20:20:30+02:00 · 2026-11-25 20:20:30 EET (UTC+02:00) · aeca087
