@@ -1,5 +1,13 @@
 # Changelog
 
+## OpenGL · GL_CLAMP mixed-filter crossover
+
+Commit timestamp: 2026-11-25T13:42:58+02:00 · 2026-11-25 13:42:58 EET (UTC+02:00) · `21cc0ec`
+
+Corrected the offline GL_CLAMP mixed-filter crossover for 1D and 2D sampling: with linear magnification and nearest-mipmap minification, preserve the original gradients, use the magnification filter through the sqrt(2) crossover, and select minification above it. The nearest GL_CLAMP upper-endpoint correction uses the same crossover. Actual 1D/2D CLAMP and REPEAT pixels passed at rho 0.8, 1.2, and 1.6 for both nearest-mipmap modes. The updated fragment fixture compiled 10,752 production variants; the archived old-shader negative control still detects the rho 1.2 error. This is offline Wine/WARP evidence only. The fixture requested WARP and reported an NVIDIA GTX 470 adapter; this does not establish current native Windows/public ICD routing or physical GPU behavior. Explicit border=1 images remain unsupported and are tracked in G04 work218. Original native receipt 200 applies only to its older tree.
+
+Exact patch 4c44c4c8b94268fad0fa8ecdc88c5a49295638d48547cfce03d00f18e9f51bc1; independent review `plan5-clamp-crossover-review-225`; current-source focused qualification `plan5-clamp-merge-229`. Public Texture1D API support remains Partial; only the internal shader-filter crossover is Offline pass.
+
 ## OpenGL · bounded feedback tokens and global loop closure
 
 Commit timestamp: 2026-11-25T13:24:41+02:00 · 2026-11-25 13:24:41 EET (UTC+02:00) · `6ac8a4d`

@@ -724,12 +724,12 @@
     {
       "api": "OpenGL",
       "name": "glTexImage1D",
-      "description": "Added partial GL_TEXTURE_1D image definition with independent object identity and dimensionality, per-level storage/proxy queries, unpack snapshots and display-list capture. Current focused state fixture passed internal ABI, identity, storage, uploads, parameters, queries and list behavior. GL_CLAMP border interpolation, explicit border=1, legacy formats, native/public ICD routing and GPU qualification remain open; status is Partial."
+      "description": "Added partial GL_TEXTURE_1D image definition with independent object identity and dimensionality, per-level storage/proxy queries, unpack snapshots and display-list capture. Current focused state fixture passed internal ABI, identity, storage, uploads, parameters, queries and list behavior. The GL_CLAMP mixed-filter crossover has a separate internal offline pixel result; this API remains Partial. Explicit border=1 images, legacy formats and current native/public ICD or physical GPU qualification remain open."
     },
     {
       "api": "OpenGL",
       "name": "glTexSubImage1D",
-      "description": "Added partial GL_TEXTURE_1D subimage upload with bounded level/offset/width validation and unpack handling. Current focused state fixture passed valid upload, format conversion controls, readback and invalid-target/level preservation. GL_CLAMP border interpolation, explicit border=1, legacy formats, native/public ICD routing and GPU qualification remain open; status is Partial."
+      "description": "Added partial GL_TEXTURE_1D subimage upload with bounded level/offset/width validation and unpack handling. Current focused state fixture passed valid upload, format conversion controls, readback and invalid-target/level preservation. The GL_CLAMP mixed-filter crossover has a separate internal offline pixel result; this API remains Partial. Explicit border=1 images, legacy formats and current native/public ICD or physical GPU qualification remain open."
     },
     {
       "api": "OpenGL",
@@ -739,7 +739,7 @@
     {
       "api": "OpenGL",
       "name": "GL 1.1 Texture1D internal state and pixel qualification",
-      "description": "Current-source production ICD and focused Texture1D state/pixel fixtures rebuilt with Werror; both focused Wine replays passed. The state fixture covered object dimensionality, independent 1D/2D binding/storage, parameters, mip/proxy queries, unpack/list snapshot, subimage/readback and target selection. The pixel fixture passed WARP-requested mip isolation, ignored T coordinate/derivative for 1D, active S mip choice, 2D precedence and cache separation. Wine reported an NVIDIA GTX 470 adapter; this is offline backend evidence only. Original native receipt 183 applies to an older source tree only. GL_CLAMP border interpolation, explicit border=1, legacy formats, current native/public ICD behavior and physical GPU qualification remain open."
+      "description": "Internal GL_CLAMP mixed-filter crossover passed on the production sampling path for 1D and 2D textures. Linear magnification plus GL_NEAREST_MIPMAP_NEAREST and GL_NEAREST_MIPMAP_LINEAR use the magnification filter through rho=sqrt(2), preserve original coordinate gradients for minification above the crossover, and apply the same crossover to the nearest GL_CLAMP upper endpoint. Current Werror production build and focused fragment, Texture1D pixel, line-stipple pixel, feedback, and selection builds/replays passed. Actual CLAMP and REPEAT pixels passed at rho 0.8/1.2/1.6 for both nearest-mipmap modes; the fragment fixture compiled 10,752 production variants. WARP was requested and an NVIDIA GTX 470 adapter was reported; this is offline evidence only. Explicit border=1 images remain unsupported (G04 work218); no current native/public ICD or physical GPU result is claimed. Native receipt 200 applies to an older tree only."
     },
     {
       "api": "OpenGL",
