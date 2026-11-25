@@ -6601,11 +6601,11 @@ int osvgpu_encode_alloc_twod(uint8_t *dst, size_t dst_bytes, uint32_t sequence)
     return OSVGPU_OK;
 }
 
-static int osvgpu_twod_surface_valid(const osvgpu_twod_surface *s)
+static int osvgpu_twod_surface_valid(const osvgpu_twod_surface *s, uint32_t pixel_bytes)
 {
     if (!s || !s->gpu_va || s->gpu_va >> 40 || (s->gpu_va & 63u) ||
         !s->width || !s->height || s->width > 65535u || s->height > 65535u ||
-        s->pitch < (uint64_t)s->width * 4u ||
+        s->pitch < (uint64_t)s->width * pixel_bytes ||
         (s->pitch & (OSVGPU_TWOD_PITCH_ALIGNMENT - 1u)) ||
         s->rgba_order > 1 || s->tiled > 1)
         return 0;
@@ -6616,25 +6616,25 @@ static int osvgpu_twod_surface_valid(const osvgpu_twod_surface *s)
         rows = (rows + 7u) & ~7u;
     }
     uint64_t bytes = (uint64_t)s->pitch * rows;
-    return bytes <= 0xffffffffffull - s->gpu_va &&
+    return bytes <= (1ull << 40) - s->gpu_va &&
         ((!s->tiled && !s->backing_bytes) || bytes <= s->backing_bytes);
 }
 
-int osvgpu_encode_twod_rect(const osvgpu_twod_surface *source,
+static int osvgpu_encode_twod_rect_format(const osvgpu_twod_surface *source,
     const osvgpu_twod_surface *destination, uint32_t source_x, uint32_t source_y,
     uint32_t destination_x, uint32_t destination_y, uint32_t width,
     uint32_t height, uint32_t argb_fill, uint32_t *push, size_t capacity,
-    size_t *written)
+    size_t *written, uint32_t pixel_bytes)
 {
     size_t n = 0;
     uint32_t values[12];
     if (push == NULL || written == NULL) return OSVGPU_ERR_ARGUMENT;
     *written = 0;
-    if (!osvgpu_twod_surface_valid(destination) || width == 0 || height == 0 ||
+    if (!osvgpu_twod_surface_valid(destination, pixel_bytes) || width == 0 || height == 0 ||
         destination_x > destination->width || width > destination->width - destination_x ||
         destination_y > destination->height || height > destination->height - destination_y)
         return OSVGPU_ERR_RANGE;
-    if (source != NULL && (!osvgpu_twod_surface_valid(source) ||
+    if (source != NULL && (!osvgpu_twod_surface_valid(source, pixel_bytes) ||
         source_x > source->width || width > source->width - source_x ||
         source_y > source->height || height > source->height - source_y))
         return OSVGPU_ERR_RANGE;
@@ -6645,7 +6645,7 @@ int osvgpu_encode_twod_rect(const osvgpu_twod_surface *source,
     memcpy(push + n, values, (count) * sizeof(uint32_t)); n += (count); \
 } while (0)
     values[0] = OSVGPU_TWOD_CLASS; TWOD(0, 1u);
-    values[0] = destination->rgba_order ? 0xd5u : 0xcfu;
+    values[0] = pixel_bytes == 1u ? 0xf3u : destination->rgba_order ? 0xd5u : 0xcfu;
     values[1] = !destination->tiled; values[2] = 0; values[3] = 1; values[4] = 0;
     values[5] = destination->pitch; values[6] = destination->width;
     values[7] = destination->height; values[8] = (uint32_t)(destination->gpu_va >> 32);
@@ -6655,7 +6655,7 @@ int osvgpu_encode_twod_rect(const osvgpu_twod_surface *source,
     values[0] = 1; TWOD(0x2dcu, 1u); /* unconditional render */
     values[0] = 3; TWOD(0x2acu, 1u); /* SRCCOPY */
     if (source != NULL) {
-        values[0] = source->rgba_order ? 0xd5u : 0xcfu;
+        values[0] = pixel_bytes == 1u ? 0xf3u : source->rgba_order ? 0xd5u : 0xcfu;
         values[1] = !source->tiled; values[2] = 0; values[3] = 1; TWOD(0x230u, 4u);
         values[0] = source->pitch; values[1] = source->width; values[2] = source->height;
         values[3] = (uint32_t)(source->gpu_va >> 32);
@@ -6677,6 +6677,65 @@ int osvgpu_encode_twod_rect(const osvgpu_twod_surface *source,
 #undef TWOD
     *written = n;
     return OSVGPU_OK;
+}
+
+int osvgpu_encode_twod_rect(const osvgpu_twod_surface *source,
+    const osvgpu_twod_surface *destination, uint32_t source_x, uint32_t source_y,
+    uint32_t destination_x, uint32_t destination_y, uint32_t width,
+    uint32_t height, uint32_t argb_fill, uint32_t *push, size_t capacity,
+    size_t *written)
+{
+    return osvgpu_encode_twod_rect_format(source, destination, source_x, source_y,
+        destination_x, destination_y, width, height, argb_fill, push, capacity,
+        written, 4u);
+}
+
+static int osvgpu_twod_buffer_valid(const osvgpu_twod_buffer *buffer)
+{
+    const uint64_t limit = 0xffffffffffull;
+    return buffer && buffer->gpu_va && buffer->gpu_va <= limit &&
+        !(buffer->gpu_va & 63u) && buffer->allocation_bytes &&
+        !(buffer->allocation_bytes & 63u) &&
+        buffer->allocation_bytes <= limit - buffer->gpu_va + 1u;
+}
+
+int osvgpu_encode_twod_bytes(const osvgpu_twod_buffer *source,
+    const osvgpu_twod_buffer *destination, uint64_t source_offset,
+    uint64_t destination_offset, uint32_t bytes, uint32_t *push,
+    size_t capacity, size_t *written)
+{
+    if (!written) return OSVGPU_ERR_ARGUMENT;
+    *written = 0;
+    if (!push || !source || !destination) return OSVGPU_ERR_ARGUMENT;
+    if (!osvgpu_twod_buffer_valid(source) || !osvgpu_twod_buffer_valid(destination) ||
+        !bytes || bytes > OSVGPU_TWOD_BYTE_COPY_MAX ||
+        source_offset > source->allocation_bytes ||
+        bytes > source->allocation_bytes - source_offset ||
+        destination_offset > destination->allocation_bytes ||
+        bytes > destination->allocation_bytes - destination_offset ||
+        capacity < OSVGPU_TWOD_COPY_DWORDS)
+        return OSVGPU_ERR_RANGE;
+    const uint64_t src = source->gpu_va + source_offset;
+    const uint64_t dst = destination->gpu_va + destination_offset;
+    if (src < dst + bytes && dst < src + bytes)
+        return OSVGPU_ERR_RANGE;
+    const uint32_t sx = (uint32_t)(src & 63u), dx = (uint32_t)(dst & 63u);
+    /* NV902D Y8 format 0xf3 copies one byte per pixel. Keep the GPU bases
+     * aligned and express arbitrary byte addresses as integer X coordinates.
+     * A bounded chunk fits 16-bit geometry including either 63-byte prefix.
+     * Padded allocation extents guarantee the final pitch remains backed. */
+    const osvgpu_twod_surface src_view = {
+        .gpu_va = src & ~63ull, .pitch = (sx + bytes + 63u) & ~63u,
+        .width = sx + bytes, .height = 1, .rgba_order = 0, .tiled = 0,
+        .backing_bytes = (sx + bytes + 63u) & ~63u,
+    };
+    const osvgpu_twod_surface dst_view = {
+        .gpu_va = dst & ~63ull, .pitch = (dx + bytes + 63u) & ~63u,
+        .width = dx + bytes, .height = 1, .rgba_order = 0, .tiled = 0,
+        .backing_bytes = (dx + bytes + 63u) & ~63u,
+    };
+    return osvgpu_encode_twod_rect_format(&src_view, &dst_view, sx, 0, dx, 0,
+        bytes, 1, 0, push, capacity, written, 1u);
 }
 
 int osvgpu_encode_alloc_nvenc_tsg(uint8_t *dst, size_t dst_bytes,

@@ -7,11 +7,12 @@ DRAW_INTERNAL_HEADERS := src/osvgpu_tessellation_draw.h src/compiler/osvgpu_tess
 
 FORCE:
 
-test: $(BUILD)/test_video_layout $(BUILD)/test_mip_layout $(BUILD)/test_texture $(BUILD)/test_wire $(BUILD)/test_ioctl_access $(BUILD)/test_shader $(BUILD)/test_draw $(BUILD)/test_wddm_program_callbacks
+test: $(BUILD)/test_video_layout $(BUILD)/test_mip_layout $(BUILD)/test_texture $(BUILD)/test_wire $(BUILD)/test_twod_bytes $(BUILD)/test_ioctl_access $(BUILD)/test_shader $(BUILD)/test_draw $(BUILD)/test_wddm_program_callbacks
 	$(BUILD)/test_video_layout
 	$(BUILD)/test_mip_layout
 	$(BUILD)/test_texture
 	$(BUILD)/test_wire
+	$(BUILD)/test_twod_bytes
 	$(BUILD)/test_ioctl_access
 	$(BUILD)/test_shader
 	$(BUILD)/test_draw
@@ -49,6 +50,10 @@ $(BUILD)/test_mip_layout: tests/test_mip_layout.c include/osvgpu/mip_layout.h in
 $(BUILD)/test_wire: src/wire.c tests/test_wire.c include/osvgpu/wire.h include/osvgpu/mip_layout.h include/osvgpu/escape.h $(DRAW_INTERNAL_HEADERS)
 	mkdir -p $(BUILD)
 	$(CC) $(CFLAGS) -o $@ src/wire.c tests/test_wire.c
+
+$(BUILD)/test_twod_bytes: src/wire.c tests/test_twod_bytes.c include/osvgpu/wire.h include/osvgpu/mip_layout.h include/osvgpu/escape.h $(DRAW_INTERNAL_HEADERS)
+	mkdir -p $(BUILD)
+	$(CC) $(CFLAGS) -o $@ src/wire.c tests/test_twod_bytes.c
 
 $(BUILD)/test_draw: include/osvgpu/texture.h include/osvgpu/escape.h include/osvgpu/mip_layout.h src/draw.c src/wire.c tests/test_draw.c include/osvgpu/shader.h include/osvgpu/draw.h include/osvgpu/umd_protocol.h include/osvgpu/wire.h include/osvgpu/spirv_graphics.h include/osvgpu/compiler.h $(DRAW_INTERNAL_HEADERS)
 	mkdir -p $(BUILD)

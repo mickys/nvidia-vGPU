@@ -3967,6 +3967,20 @@ int osvgpu_encode_twod_rect(const osvgpu_twod_surface *source,
     uint32_t height, uint32_t argb_fill, uint32_t *push, size_t capacity,
     size_t *written);
 
+/* One byte-exact linear Y8 copy on the existing 2D subchannel. Allocation
+ * views name real, 64-byte-aligned/padded GPU backing. Offsets and lengths are
+ * byte quantities; disjoint ranges of the same allocation are supported.
+ * The caller chunks longer transfers and owns scheduling/completion. This
+ * encoder does not establish Vulkan resource validity or hardware admission. */
+#define OSVGPU_TWOD_BYTE_COPY_MAX (65535u - 63u)
+typedef struct osvgpu_twod_buffer {
+    uint64_t gpu_va, allocation_bytes;
+} osvgpu_twod_buffer;
+int osvgpu_encode_twod_bytes(const osvgpu_twod_buffer *source,
+    const osvgpu_twod_buffer *destination, uint64_t source_offset,
+    uint64_t destination_offset, uint32_t bytes, uint32_t *push,
+    size_t capacity, size_t *written);
+
 /* SET_OBJECT, one 4-byte CE copy, and a host release. The GPFIFO
  * entry addresses byte 0x40. Slot 0 is left alone. */
 int osvgpu_encode_ce_dma(uint32_t push[OSVGPU_CE_DMA_DWORDS], uint32_t gp[2]);
