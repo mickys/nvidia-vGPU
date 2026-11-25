@@ -28,6 +28,7 @@ constexpr LONG depth24_stencil8_format = pixel_format_count + 1;
 
 constexpr unsigned max_texture_levels = 11;
 constexpr GLsizei max_texture_size = 1 << (max_texture_levels - 1);
+constexpr GLsizei max_pixel_map_table = 256;
 // Bound captured client data per list while allowing a maximum-size mip chain.
 constexpr size_t max_list_payload_bytes = 32 * 1024 * 1024;
 alignas(8) LONG64 image_revision = 0;
@@ -319,16 +320,29 @@ using StipplePattern = std::array<GLuint, 32>;
 enum class ListOp { front_face, depth_range, polygon_offset, polygon_mode, edge_flag, polygon_stipple, begin, end, vertex, rectangle, raster_position, bitmap, translate, normal, color, material, shade, call, call_offset, list_base, enable, disable, alpha_func, blend_func,
                     tex_coord, bind_texture, tex_env, texture_upload, array_draw, fog, hint,
                     fog_coord, push_attrib, pop_attrib, color_material, light_model, light, clip_plane, tex_gen_mode,
-                    clear, clear_index, clear_color, clear_depth, clear_stencil, depth_mask, stencil_mask, scissor, stencil_func, stencil_op, color_mask, draw_buffer, read_buffer, scale, push_matrix, pop_matrix, matrix_mode, load_identity, load_matrix, mult_matrix, prioritize_textures, map_grid1, map_grid2, map1, map2, eval1, tex_parameter, index, index_mask, pixel_transfer_f, pixel_transfer_i };
+                    clear, clear_index, clear_color, clear_depth, clear_stencil, depth_mask, stencil_mask, scissor, stencil_func, stencil_op, color_mask, draw_buffer, read_buffer, scale, push_matrix, pop_matrix, matrix_mode, load_identity, load_matrix, mult_matrix, prioritize_textures, map_grid1, map_grid2, map1, map2, eval1, tex_parameter, index, index_mask, pixel_transfer_f, pixel_transfer_i, pixel_map };
 
 struct PixelStoreState {
     GLint alignment = 4, row_length = 0, skip_rows = 0, skip_pixels = 0;
     GLint swap_bytes = GL_FALSE, lsb_first = GL_FALSE;
 };
 
-// OpenGL 1.1 pixel transfer state. Indexed and depth/stencil transfer
-// operations are not exposed by this ICD's current image paths, but their
-// state remains queryable and participates in GL_PIXEL_MODE_BIT.
+// OpenGL 1.1 pixel transfer state. Supported texture uploads apply RGBA and
+// color-index transfer; stencil readback applies S_TO_S. DrawPixels, depth
+// transfer, and color-index output remain unsupported. This state is saved by
+// GL_PIXEL_MODE_BIT together with the PixelMap tables.
+struct PixelMapTable {
+    std::array<GLdouble, max_pixel_map_table> values{};
+    GLsizei size = 1;
+};
+
+constexpr std::array<GLenum, 10> pixel_map_names = {
+    GL_PIXEL_MAP_I_TO_I, GL_PIXEL_MAP_S_TO_S, GL_PIXEL_MAP_I_TO_R,
+    GL_PIXEL_MAP_I_TO_G, GL_PIXEL_MAP_I_TO_B, GL_PIXEL_MAP_I_TO_A,
+    GL_PIXEL_MAP_R_TO_R, GL_PIXEL_MAP_G_TO_G, GL_PIXEL_MAP_B_TO_B,
+    GL_PIXEL_MAP_A_TO_A
+};
+
 struct PixelTransferState {
     GLfloat red_scale = 1, green_scale = 1, blue_scale = 1, alpha_scale = 1;
     GLfloat red_bias = 0, green_bias = 0, blue_bias = 0, alpha_bias = 0;
@@ -356,6 +370,7 @@ struct TextureUpload {
     GLenum internal_format; // GL_NONE denotes a subimage update.
     GLenum requested_format;
     std::unique_ptr<GLubyte[]> pixels;
+    GLenum source_format = GL_RGBA;
 };
 enum ArrayAttribute : unsigned { array_vertex = 1, array_color = 2, array_texcoord = 4, array_fog = 8,
                                  array_normal = 16, array_edge = 32, array_index = 64 };
@@ -647,6 +662,7 @@ struct ServerAttrib {
     bool fog_enabled, enables[ARRAYSIZE(saved_enables)], lights[light_count];
     GLfloat fog_index, fog_coord, color[4], uv[4];
     PixelTransferState pixel_transfer;
+    std::array<PixelMapTable, pixel_map_names.size()> pixel_maps;
     Vec3 normal;
     RasterPosition raster_position;
     bool lighting, color_material, two_sided, local_viewer;
@@ -689,6 +705,8 @@ struct ListCommand {
     unsigned array_attributes = 0;
     GLdouble plane[4] = {};
     std::unique_ptr<GLubyte[]> bitmap = {};
+    std::unique_ptr<GLdouble[]> pixel_map_values = {};
+    GLsizei pixel_map_size = 0;
     Matrix matrix = identity_matrix;
 };
 
@@ -1107,6 +1125,7 @@ struct Context {
     GLfloat uv[4] = {0, 0, 0, 1};
     PixelStoreState pack, unpack;
     PixelTransferState pixel_transfer;
+    std::array<PixelMapTable, pixel_map_names.size()> pixel_maps;
     // Client-owned storage, read only during array draws.
     ClientArrays arrays;
     ClientAttrib client_attribs[max_client_attrib_depth];
@@ -2266,6 +2285,26 @@ GLint signed_color_query(GLfloat value)
         static_cast<double>(INT_MIN), static_cast<double>(INT_MAX)));
 }
 
+int pixel_map_index(GLenum name)
+{
+    for (size_t i = 0; i < pixel_map_names.size(); ++i)
+        if (pixel_map_names[i] == name)
+            return static_cast<int>(i);
+    return -1;
+}
+
+bool pixel_map_needs_power_of_two(int index)
+{
+    return index >= 0 && index < 6;
+}
+
+void store_pixel_map(int index, GLsizei size, const GLdouble *values)
+{
+    auto &table = current->pixel_maps[static_cast<size_t>(index)];
+    table.size = size;
+    memcpy(table.values.data(), values, static_cast<size_t>(size) * sizeof(*values));
+}
+
 template<typename Scalar>
 void APIENTRY get_state(GLenum name, Scalar *values)
 {
@@ -2340,6 +2379,25 @@ void APIENTRY get_state(GLenum name, Scalar *values)
     // The FL10_0 rasterizer uses this many fractional bits for screen-space vertex positions.
     case GL_SUBPIXEL_BITS: store(0, D3D10_SUBPIXEL_FRACTIONAL_BIT_COUNT); break;
     case GL_MAX_TEXTURE_SIZE: store(0, max_texture_size); break;
+    case GL_MAX_PIXEL_MAP_TABLE: store(0, max_pixel_map_table); break;
+    case GL_PIXEL_MAP_I_TO_I_SIZE: case GL_PIXEL_MAP_S_TO_S_SIZE:
+    case GL_PIXEL_MAP_I_TO_R_SIZE: case GL_PIXEL_MAP_I_TO_G_SIZE:
+    case GL_PIXEL_MAP_I_TO_B_SIZE: case GL_PIXEL_MAP_I_TO_A_SIZE:
+    case GL_PIXEL_MAP_R_TO_R_SIZE: case GL_PIXEL_MAP_G_TO_G_SIZE:
+    case GL_PIXEL_MAP_B_TO_B_SIZE: case GL_PIXEL_MAP_A_TO_A_SIZE: {
+        const GLenum map_name = name == GL_PIXEL_MAP_I_TO_I_SIZE ? GL_PIXEL_MAP_I_TO_I :
+            name == GL_PIXEL_MAP_S_TO_S_SIZE ? GL_PIXEL_MAP_S_TO_S :
+            name == GL_PIXEL_MAP_I_TO_R_SIZE ? GL_PIXEL_MAP_I_TO_R :
+            name == GL_PIXEL_MAP_I_TO_G_SIZE ? GL_PIXEL_MAP_I_TO_G :
+            name == GL_PIXEL_MAP_I_TO_B_SIZE ? GL_PIXEL_MAP_I_TO_B :
+            name == GL_PIXEL_MAP_I_TO_A_SIZE ? GL_PIXEL_MAP_I_TO_A :
+            name == GL_PIXEL_MAP_R_TO_R_SIZE ? GL_PIXEL_MAP_R_TO_R :
+            name == GL_PIXEL_MAP_G_TO_G_SIZE ? GL_PIXEL_MAP_G_TO_G :
+            name == GL_PIXEL_MAP_B_TO_B_SIZE ? GL_PIXEL_MAP_B_TO_B :
+                                               GL_PIXEL_MAP_A_TO_A;
+        store(0, current->pixel_maps[static_cast<size_t>(pixel_map_index(map_name))].size);
+        break;
+    }
     case GL_MAX_CLIP_PLANES: store(0, user_clip_planes); break;
     case GL_TEXTURE_BINDING_2D:
         store(0, current->texture().name);
@@ -4123,7 +4181,7 @@ bool unpack_texture_rows(GLubyte *destination, size_t row_bytes, GLsizei width,
                          GLsizei height, bool rgb, GLenum format, const GLvoid *pixels,
                          const PixelStoreState &state)
 {
-    const size_t components = format == GL_LUMINANCE ? 1 : format == GL_RGB ? 3 : 4;
+    const size_t components = format == GL_LUMINANCE || format == GL_COLOR_INDEX ? 1 : format == GL_RGB ? 3 : 4;
     const size_t mask = state.alignment - 1;
     const size_t row_length = state.row_length ? state.row_length : width;
     const size_t pitch = (row_length * components + mask) & ~mask;
@@ -4141,7 +4199,12 @@ bool unpack_texture_rows(GLubyte *destination, size_t row_bytes, GLsizei width,
     for (GLsizei y = 0; y < height; ++y) {
         auto *row = destination + y * row_bytes;
         const auto *input = source + y * pitch;
-        if (!rgb && components == 4) {
+        if (format == GL_COLOR_INDEX) {
+            for (GLsizei x = 0; x < width; ++x) {
+                row[x * 4] = input[x]; // Preserve the integer index until server transfer state is applied.
+                row[x * 4 + 1] = row[x * 4 + 2] = row[x * 4 + 3] = 0;
+            }
+        } else if (!rgb && components == 4) {
             memcpy(row, input, width * 4);
         } else {
             for (GLsizei x = 0; x < width; ++x) {
@@ -4156,6 +4219,9 @@ bool unpack_texture_rows(GLubyte *destination, size_t row_bytes, GLsizei width,
     return true;
 }
 
+void apply_color_index_transfer(GLubyte *rgba, uint64_t input_index,
+                                const PixelTransferState &transfer);
+
 void apply_color_pixel_transfer(GLubyte *rgba, size_t count, const PixelTransferState &transfer, bool rgb_storage = false)
 {
     const GLfloat scales[4] = {transfer.red_scale, transfer.green_scale,
@@ -4167,8 +4233,15 @@ void apply_color_pixel_transfer(GLubyte *rgba, size_t count, const PixelTransfer
         for (unsigned channel = 0; channel < 4; ++channel) {
             const double transformed = static_cast<double>(pixel[channel]) / 255.0 *
                 scales[channel] + biases[channel];
+            double value = std::clamp(std::isnan(transformed) ? 0.0 : transformed, 0.0, 1.0);
+            if (transfer.map_color) {
+                const auto &map = current->pixel_maps[6 + channel];
+                const size_t address = static_cast<size_t>(std::floor(
+                    value * (map.size - 1) + 0.5));
+                value = map.values[address];
+            }
             pixel[channel] = static_cast<GLubyte>(std::lround(
-                std::clamp(std::isnan(transformed) ? 0.0 : transformed, 0.0, 1.0) * 255.0));
+                std::clamp(std::isnan(value) ? 0.0 : value, 0.0, 1.0) * 255.0));
         }
         if (rgb_storage) pixel[3] = 255; // RGB internal storage has implicit alpha one.
     }
@@ -4191,8 +4264,17 @@ void apply_texture_upload(const TextureUpload &upload, GLenum format, const GLvo
         if (pixels) {
             if (!unpack_texture_rows(rgba.get(), row_bytes, width, height, rgb, format, pixels, unpack))
                 return;
-            apply_color_pixel_transfer(rgba.get(), static_cast<size_t>(width) * height,
-                                       current->pixel_transfer, rgb);
+            if (upload.source_format == GL_COLOR_INDEX) {
+                for (size_t i = 0, count = static_cast<size_t>(width) * height; i < count; ++i)
+                    apply_color_index_transfer(rgba.get() + i * 4, rgba[i * 4],
+                                               current->pixel_transfer);
+                if (rgb)
+                    for (size_t i = 3, bytes = row_bytes * height; i < bytes; i += 4)
+                        rgba[i] = 255;
+            } else {
+                apply_color_pixel_transfer(rgba.get(), static_cast<size_t>(width) * height,
+                                           current->pixel_transfer, rgb);
+            }
         } else {
             memset(rgba.get(), 0, row_bytes * height);
             if (rgb)
@@ -4242,8 +4324,17 @@ void apply_texture_upload(const TextureUpload &upload, GLenum format, const GLvo
     if (!unpack_texture_rows(rgba.get(), upload_row_bytes, width, height,
                              image.format == GL_RGB, format, pixels, unpack))
         return;
-    apply_color_pixel_transfer(rgba.get(), static_cast<size_t>(width) * height,
-                               current->pixel_transfer, image.format == GL_RGB);
+    if (upload.source_format == GL_COLOR_INDEX) {
+        for (size_t i = 0, count = static_cast<size_t>(width) * height; i < count; ++i)
+            apply_color_index_transfer(rgba.get() + i * 4, rgba[i * 4],
+                                       current->pixel_transfer);
+        if (image.format == GL_RGB)
+            for (size_t i = 3, bytes = upload_row_bytes * height; i < bytes; i += 4)
+                rgba[i] = 255;
+    } else {
+        apply_color_pixel_transfer(rgba.get(), static_cast<size_t>(width) * height,
+                                   current->pixel_transfer, image.format == GL_RGB);
+    }
     for (GLsizei row = 0; row < height; ++row)
         memcpy(image.rgba + (y + row) * row_bytes + x * 4,
                rgba.get() + row * upload_row_bytes, upload_row_bytes);
@@ -4253,6 +4344,7 @@ void apply_texture_upload(const TextureUpload &upload, GLenum format, const GLvo
 
 void submit_texture_upload(TextureUpload upload, GLenum format, const GLvoid *pixels)
 {
+    upload.source_format = format;
     if (!current->compiling || current->list_depth) {
         apply_texture_upload(upload, format, pixels, current->unpack);
         return;
@@ -4296,7 +4388,7 @@ void APIENTRY tex_image2d(GLenum target, GLint level, GLint internal_format,
     if (!outside_primitive())
         return;
     if ((target != GL_TEXTURE_2D && target != GL_PROXY_TEXTURE_2D) ||
-        (format != GL_RGB && format != GL_RGBA && format != GL_LUMINANCE) ||
+        (format != GL_RGB && format != GL_RGBA && format != GL_LUMINANCE && format != GL_COLOR_INDEX) ||
         type != GL_UNSIGNED_BYTE) {
         set_error(GL_INVALID_ENUM);
         return;
@@ -4382,7 +4474,7 @@ void APIENTRY tex_sub_image2d(GLenum target, GLint level, GLint x, GLint y,
 {
     if (!outside_primitive())
         return;
-    if (target != GL_TEXTURE_2D || (format != GL_RGB && format != GL_RGBA) ||
+    if (target != GL_TEXTURE_2D || (format != GL_RGB && format != GL_RGBA && format != GL_COLOR_INDEX) ||
         type != GL_UNSIGNED_BYTE) {
         set_error(GL_INVALID_ENUM);
         return;
@@ -6383,6 +6475,44 @@ void APIENTRY pixel_store_f(GLenum name, GLfloat value)
     pixel_store_i(name, static_cast<GLint>(rounded));
 }
 
+uint64_t shifted_pixel_index(uint64_t input, const PixelTransferState &transfer)
+{
+    uint32_t index = static_cast<uint32_t>(input);
+    const GLint shift = transfer.index_shift;
+    if (shift > 0)
+        index = shift >= 32 ? 0 : static_cast<uint32_t>(index << shift);
+    else if (shift < 0) {
+        const uint32_t amount = shift == INT_MIN ? 32u : static_cast<uint32_t>(-shift);
+        index = amount >= 32 ? 0 : index >> amount;
+    }
+    return static_cast<uint64_t>(static_cast<int64_t>(index) + transfer.index_offset);
+}
+
+void apply_color_index_transfer(GLubyte *rgba, uint64_t input_index,
+                                const PixelTransferState &transfer)
+{
+    const uint64_t index = shifted_pixel_index(input_index, transfer);
+    for (unsigned channel = 0; channel < 4; ++channel) {
+        const auto &map = current->pixel_maps[2 + channel];
+        const size_t address = static_cast<size_t>(index & static_cast<uint64_t>(map.size - 1));
+        const double value = std::clamp(map.values[address], 0.0, 1.0);
+        rgba[channel] = static_cast<GLubyte>(std::lround(value * 255.0));
+    }
+}
+
+GLubyte apply_stencil_index_transfer(GLubyte input_index,
+                                     const PixelTransferState &transfer)
+{
+    const uint64_t index = shifted_pixel_index(input_index, transfer);
+    uint64_t value = index;
+    if (transfer.map_stencil) {
+        const auto &map = current->pixel_maps[1];
+        value = static_cast<uint64_t>(std::max(0.0, map.values[
+            static_cast<size_t>(index & static_cast<uint64_t>(map.size - 1))]));
+    }
+    return static_cast<GLubyte>(value & 0xffu);
+}
+
 void APIENTRY pixel_transfer_f(GLenum name, GLfloat value)
 {
     if (!outside_primitive())
@@ -6440,6 +6570,111 @@ void APIENTRY pixel_transfer_f(GLenum name, GLfloat value)
     } else {
         current->pixel_transfer.map_stencil = value != 0.0f;
     }
+}
+
+enum class PixelMapInput { floating, unsigned_short, unsigned_int };
+
+template<typename Scalar>
+double convert_pixel_map_value(int map_index, Scalar value)
+{
+    if constexpr (std::is_floating_point_v<Scalar>) {
+        const double number = value;
+        if (map_index == 1)
+            return std::isfinite(number) ? std::floor(number + 0.5) : 0.0;
+        if (map_index == 0)
+            return std::isfinite(number) ? number : 0.0;
+        return std::clamp(std::isnan(number) ? 0.0 : number, 0.0, 1.0);
+    } else {
+        if (map_index < 2)
+            return static_cast<double>(value);
+        return static_cast<double>(value) /
+            static_cast<double>(std::numeric_limits<Scalar>::max());
+    }
+}
+
+template<typename Scalar>
+void pixel_map(GLenum name, GLsizei size, const Scalar *values)
+{
+    if (!outside_primitive())
+        return;
+    const int index = pixel_map_index(name);
+    if (index < 0) {
+        set_error(GL_INVALID_ENUM);
+        return;
+    }
+    if (size < 1 || size > max_pixel_map_table ||
+        (pixel_map_needs_power_of_two(index) &&
+         (static_cast<unsigned>(size) & (static_cast<unsigned>(size) - 1)))) {
+        set_error(GL_INVALID_VALUE);
+        return;
+    }
+    if (!values) {
+        set_error(GL_INVALID_VALUE);
+        return;
+    }
+    std::array<GLdouble, max_pixel_map_table> converted{};
+    for (GLsizei i = 0; i < size; ++i)
+        converted[static_cast<size_t>(i)] = convert_pixel_map_value(index, values[i]);
+
+    ListCommand command{};
+    command.op = ListOp::pixel_map;
+    command.first = name;
+    command.pixel_map_size = size;
+    command.pixel_map_values.reset(new (std::nothrow) GLdouble[static_cast<size_t>(size)]);
+    if (!command.pixel_map_values) {
+        set_error(GL_OUT_OF_MEMORY);
+        return;
+    }
+    memcpy(command.pixel_map_values.get(), converted.data(),
+           static_cast<size_t>(size) * sizeof(GLdouble));
+    if (record_list_command(std::move(command)))
+        return;
+    store_pixel_map(index, size, converted.data());
+}
+
+template<typename Scalar>
+void APIENTRY get_pixel_map(GLenum name, Scalar *values)
+{
+    if (!outside_primitive())
+        return;
+    const int index = pixel_map_index(name);
+    if (index < 0) {
+        set_error(GL_INVALID_ENUM);
+        return;
+    }
+    if (!values) {
+        set_error(GL_INVALID_VALUE);
+        return;
+    }
+    const auto &table = current->pixel_maps[static_cast<size_t>(index)];
+    for (GLsizei i = 0; i < table.size; ++i) {
+        const double value = table.values[i];
+        if constexpr (std::is_floating_point_v<Scalar>) {
+            values[i] = static_cast<Scalar>(value);
+        } else if (index < 2) {
+            values[i] = static_cast<Scalar>(std::clamp(std::isnan(value) ? 0.0 : value, 0.0,
+                static_cast<double>(std::numeric_limits<Scalar>::max())));
+        } else {
+            const double bounded = std::clamp(std::isnan(value) ? 0.0 : value, 0.0, 1.0);
+            values[i] = static_cast<Scalar>(std::round(
+                bounded * static_cast<double>(std::numeric_limits<Scalar>::max())));
+        }
+    }
+}
+
+void APIENTRY pixel_mapfv(GLenum name, GLsizei size, const GLfloat *values)
+{
+    pixel_map(name, size, values);
+}
+
+void APIENTRY pixel_mapuiv(GLenum name, GLsizei size, const GLuint *values)
+{
+    pixel_map(name, size, values);
+}
+
+void APIENTRY pixel_mapusv(GLenum name, GLsizei size, const GLushort *values)
+{
+    pixel_map(name, size, values);
 }
 
 void APIENTRY pixel_transfer_i(GLenum name, GLint value)
@@ -6636,25 +6871,21 @@ void APIENTRY read_pixels(GLint x, GLint y, GLsizei w, GLsizei h,
             memcpy(destination, source, row_bytes);
         } else if (stencil) {
             for (GLint col = 0; col < w; ++col)
-                destination[col] = source[col * 4 + current->drawable->stencil_byte];
+                destination[col] = apply_stencil_index_transfer(
+                    source[col * 4 + current->drawable->stencil_byte], current->pixel_transfer);
         } else {
             for (GLint col = 0; col < w; ++col)
                 memcpy(destination + col * 3, source + col * 4, 3);
         }
         if (!stencil) {
-            const auto &transfer = current->pixel_transfer;
-            const GLfloat scales[4] = {transfer.red_scale, transfer.green_scale,
-                                       transfer.blue_scale, transfer.alpha_scale};
-            const GLfloat biases[4] = {transfer.red_bias, transfer.green_bias,
-                                       transfer.blue_bias, transfer.alpha_bias};
             for (GLint col = 0; col < w; ++col) {
+                GLubyte rgba[4] = {destination[col * components],
+                    destination[col * components + 1], destination[col * components + 2],
+                    components == 4 ? destination[col * components + 3] : source[col * 4 + 3]};
+                apply_color_pixel_transfer(rgba, 1, current->pixel_transfer);
                 const unsigned channels = components == 4 ? 4 : 3;
-                for (unsigned channel = 0; channel < channels; ++channel) {
-                    const double transformed = static_cast<double>(destination[col * components + channel]) /
-                        255.0 * scales[channel] + biases[channel];
-                    destination[col * components + channel] = static_cast<BYTE>(std::lround(
-                        std::clamp(std::isnan(transformed) ? 0.0 : transformed, 0.0, 1.0) * 255.0));
-                }
+                for (unsigned channel = 0; channel < channels; ++channel)
+                    destination[col * components + channel] = rgba[channel];
             }
         }
     }
@@ -6865,6 +7096,7 @@ void APIENTRY push_attrib(GLbitfield mask)
     if (mask & GL_PIXEL_MODE_BIT) {
         saved.read_buffer = current->read_buffer;
         saved.pixel_transfer = current->pixel_transfer;
+        saved.pixel_maps = current->pixel_maps;
     }
     if (mask & GL_TEXTURE_BIT) {
         std::copy_n(current->texgen, 2, saved.texgen);
@@ -6964,6 +7196,7 @@ void APIENTRY pop_attrib()
     if (saved.mask & GL_PIXEL_MODE_BIT) {
         current->read_buffer = saved.read_buffer;
         current->pixel_transfer = saved.pixel_transfer;
+        current->pixel_maps = saved.pixel_maps;
     }
     if (saved.mask & GL_TEXTURE_BIT) {
         std::copy_n(saved.texgen, 2, current->texgen);
@@ -7092,6 +7325,10 @@ void replay_list(GLuint name)
         case ListOp::eval1: eval_coord1d(command.plane[0]); break;
         case ListOp::pixel_transfer_f: pixel_transfer_f(command.first, v[0]); break;
         case ListOp::pixel_transfer_i: pixel_transfer_i(command.first, static_cast<GLint>(command.plane[0])); break;
+        case ListOp::pixel_map:
+            store_pixel_map(pixel_map_index(command.first), command.pixel_map_size,
+                            command.pixel_map_values.get());
+            break;
         case ListOp::shade: shade_model(command.first); break;
         case ListOp::fog_coord: fog_coord_scalar(v[0]); break;
         case ListOp::push_attrib: push_attrib(command.first); break;
@@ -7873,6 +8110,12 @@ const osvgpu_gl_dispatch &dispatch()
         entries.slots[OSVGPU_GL_PIXEL_STORE_F] = surface_guarded_proc<pixel_store_f>();
         entries.slots[OSVGPU_GL_PIXEL_TRANSFER_F] = surface_guarded_proc<pixel_transfer_f>();
         entries.slots[OSVGPU_GL_PIXEL_TRANSFER_I] = surface_guarded_proc<pixel_transfer_i>();
+        entries.slots[OSVGPU_GL_PIXEL_MAP_FV] = surface_guarded_proc<pixel_mapfv>();
+        entries.slots[OSVGPU_GL_PIXEL_MAP_UIV] = surface_guarded_proc<pixel_mapuiv>();
+        entries.slots[OSVGPU_GL_PIXEL_MAP_USV] = surface_guarded_proc<pixel_mapusv>();
+        entries.slots[OSVGPU_GL_GET_PIXEL_MAP_FV] = surface_guarded_proc<get_pixel_map<GLfloat>>();
+        entries.slots[OSVGPU_GL_GET_PIXEL_MAP_UIV] = surface_guarded_proc<get_pixel_map<GLuint>>();
+        entries.slots[OSVGPU_GL_GET_PIXEL_MAP_USV] = surface_guarded_proc<get_pixel_map<GLushort>>();
         entries.slots[OSVGPU_GL_READ_PIXELS] = surface_guarded_proc<read_pixels>();
         entries.slots[OSVGPU_GL_GET_ERROR] = reinterpret_cast<PROC>(get_error);
         entries.slots[OSVGPU_GL_GET_POINTERV] = surface_guarded_proc<get_pointerv>();
