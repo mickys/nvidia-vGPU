@@ -454,12 +454,12 @@
     {
       "api": "OpenGL",
       "name": "glTexImage2D",
-      "description": "Private ICD CPU fixtures passed byte-color scale/bias plus PixelMap color/index lookup in supported texture uploads, map state, copied lists and attribute restore. Current-source Werror and independent Wine controls passed. DrawPixels, depth transfer, indexed output and native rendering remain incomplete; real drawable readback qualification is tracked separately."
+      "description": "Partial GL_TEXTURE_2D image definition. Current-source typed CPU/Wine resource fixture passed supported scalar/format conversions, bitmap ordering, swap/unpack-row handling, checked addressing and deferred display-list input ownership for tested resource paths. Public glTexImage2D remains Partial; border=1, remaining legacy formats, client arrays, public ICD and physical GPU behavior remain open."
     },
     {
       "api": "OpenGL",
       "name": "glTexSubImage2D",
-      "description": "Private ICD CPU fixtures passed byte-color scale/bias plus PixelMap color/index lookup in supported texture uploads, map state, copied lists and attribute restore. Current-source Werror and independent Wine controls passed. DrawPixels, depth transfer, indexed output and native rendering remain incomplete; real drawable readback qualification is tracked separately."
+      "description": "Partial GL_TEXTURE_2D subimage upload. Current-source typed CPU/Wine resource fixture passed supported scalar/format conversions, bitmap ordering, swap/unpack-row handling, checked addressing and deferred display-list input ownership for tested resource paths. Public glTexSubImage2D remains Partial; border=1, remaining legacy formats, client arrays, public ICD and physical GPU behavior remain open."
     },
     {
       "api": "Direct3D 11",
@@ -724,12 +724,12 @@
     {
       "api": "OpenGL",
       "name": "glTexImage1D",
-      "description": "Added partial GL_TEXTURE_1D image definition with independent object identity and dimensionality, per-level storage/proxy queries, unpack snapshots and display-list capture. Current focused state fixture passed internal ABI, identity, storage, uploads, parameters, queries and list behavior. The GL_CLAMP mixed-filter crossover has a separate internal offline pixel result; this API remains Partial. Explicit border=1 images, legacy formats and current native/public ICD or physical GPU qualification remain open."
+      "description": "Partial GL_TEXTURE_1D storage and upload path. Current-source typed CPU/Wine resource fixture also passed supported scalar/format conversions, checked unpack handling, display-list input ownership, and logical query integration. Public glTexImage1D remains Partial; border=1, remaining legacy formats, public ICD and physical GPU behavior remain open."
     },
     {
       "api": "OpenGL",
       "name": "glTexSubImage1D",
-      "description": "Added partial GL_TEXTURE_1D subimage upload with bounded level/offset/width validation and unpack handling. Current focused state fixture passed valid upload, format conversion controls, readback and invalid-target/level preservation. The GL_CLAMP mixed-filter crossover has a separate internal offline pixel result; this API remains Partial. Explicit border=1 images, legacy formats and current native/public ICD or physical GPU qualification remain open."
+      "description": "Partial GL_TEXTURE_1D subimage upload with bounded level/offset/width validation and unpack handling. Current-source typed CPU/Wine resource fixture passed supported scalar conversion, 1D row-state rules, and deferred display-list input ownership. Public glTexSubImage1D remains Partial; border=1, remaining legacy formats, public ICD and physical GPU behavior remain open."
     },
     {
       "api": "OpenGL",
@@ -885,6 +885,11 @@
       "api": "Vulkan",
       "name": "Vulkan bounded Y8 byte-copy command encoder",
       "description": "Internal CPU command-model qualification for the bounded NV902D Y8 byte-copy encoder only. It encodes arbitrary byte offsets over real 64-byte-aligned/padded allocation views in chunks of 1..65472 bytes. Inclusive 40-bit GPU-address endpoints, including the final byte at 2^40-1, allocation extent/alignment, source/destination geometry, capacity and overlap are checked before command emission; disjoint regions in one allocation are allowed. The legacy RGBA rectangle encoder signature and format selection remain unchanged, with inclusive endpoint validation corrected for both paths. An independent method decoder and guarded byte oracle passed 28,680 cases, including four Y8 endpoints and the legacy RGBA endpoint; test_wire, ASan/UBSan replay and MinGW x64 wire.c Werror object build passed. The original287 wire implementation aborted at the intended endpoint assertion; the wrong-format negative failed at the expected 0xf3 decoder assertion. This does not implement vkCmdCopyBuffer or any full Vulkan buffer-copy API. Public physical-device enumeration remains zero and public copy APIs remain Blocked. Callers still own allocation validity, chunking, integration, scheduling and completion. No native Y8, KMD integration or physical GPU behavior is qualified."
+    },
+    {
+      "api": "OpenGL",
+      "name": "Typed OpenGL texture upload offline profile",
+      "description": "Current-source CPU/Wine upload fixtures verified typed source conversion for supported GL_TEXTURE_1D and GL_TEXTURE_2D image/subimage resource paths. Cases cover signed/unsigned scalar conversion and color-index lookup, float source-kind/value retention through shift/offset/map lookup, bitmap bit order, byte swapping, overlapping unpack rows/skips and checked address arithmetic, 1D ignored row-length/skip state, logical storage/query integration, and deferred display-list input ownership. The reviewer ran eleven current-source Werror fixture builds and private Wine replays, including actual 1D/2D WARP resource pixels. Float-index fractional examples are implementation regression checks only: GL 1.1 leaves fractional precision unspecified. The portable correction case is exact -1.0 with shift=0, offset=0 and a four-entry map selecting entry 3; non-finite float behavior is not claimed. The producer275 Microsoft Basic Render Driver WARP receipt is producer-only for its exact EXE and was not rerun here. Public glTexImage/glTexSubImage functions remain Partial. Explicit border=1 images, client arrays, public installed ICD and physical GPU behavior remain open."
     }
   ]
 }

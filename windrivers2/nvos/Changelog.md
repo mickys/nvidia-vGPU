@@ -1,5 +1,13 @@
 # Changelog
 
+## OpenGL · typed 1D/2D texture upload paths
+
+Commit timestamp: 2026-11-25T18:15:29+02:00 · 2026-11-25 18:15:29 EET (UTC+02:00) · `4b11763`
+
+Added tested typed source conversion to supported 1D/2D image and subimage resource paths, including signed/unsigned scalar and color-index mapping, float source-kind retention, bitmap bit order, byte swap, overlapping unpack rows/skips, checked address arithmetic, 1D ignored row state, logical storage/query integration and deferred display-list input ownership. Current-source Werror builds and private Wine replays passed for eleven fixtures. Fractional float-index samples are regression checks only because GL 1.1 leaves fractional precision unspecified; exact -1.0 with zero shift/offset and a four-entry map selecting entry 3 is the portable correction case. The producer275 Basic Render Driver WARP receipt applies only to its exact EXE and was not rerun. Public texture upload APIs remain Partial; explicit border=1, client arrays, public ICD and physical GPU behavior remain open.
+
+Exact patch ccd334d33f766a925aaa8b07455943e90a485a0b42d6174f26336d93b72252ba; independent review `plan5-upload-corrected-review-293`; current-source integration `plan5-upload-merge-297`.
+
 ## Vulkan · bounded Y8 byte-copy command encoder
 
 Commit timestamp: 2026-11-25T17:28:38+02:00 · 2026-11-25 17:28:38 EET (UTC+02:00) · `5a9b515`
