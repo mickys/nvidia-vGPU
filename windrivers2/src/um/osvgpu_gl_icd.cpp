@@ -318,7 +318,7 @@ using StipplePattern = std::array<GLuint, 32>;
 enum class ListOp { front_face, depth_range, polygon_offset, polygon_mode, edge_flag, polygon_stipple, begin, end, vertex, rectangle, raster_position, bitmap, translate, normal, color, material, shade, call, call_offset, list_base, enable, disable, alpha_func, blend_func,
                     tex_coord, bind_texture, tex_env, texture_upload, array_draw, fog, hint,
                     fog_coord, push_attrib, pop_attrib, color_material, light_model, light, clip_plane, tex_gen_mode,
-                    clear, clear_index, clear_color, clear_depth, clear_stencil, depth_mask, stencil_mask, scissor, stencil_func, stencil_op, color_mask, draw_buffer, read_buffer, scale, push_matrix, pop_matrix, matrix_mode, load_identity, load_matrix, mult_matrix, prioritize_textures, map_grid1, map_grid2, map1, eval1, tex_parameter, index };
+                    clear, clear_index, clear_color, clear_depth, clear_stencil, depth_mask, stencil_mask, scissor, stencil_func, stencil_op, color_mask, draw_buffer, read_buffer, scale, push_matrix, pop_matrix, matrix_mode, load_identity, load_matrix, mult_matrix, prioritize_textures, map_grid1, map_grid2, map1, eval1, tex_parameter, index, index_mask };
 
 struct PixelStoreState {
     GLint alignment = 4, row_length = 0, skip_rows = 0, skip_pixels = 0;
@@ -560,6 +560,7 @@ std::array<EvaluatorMap1, ARRAYSIZE(map1_components)> initial_maps1()
 
 struct ServerAttrib {
     GLfloat color_index;
+    GLuint index_write_mask;
     EvaluatorGrid grid1, grid2[2];
     std::array<EvaluatorMap1, ARRAYSIZE(map1_components)> maps1;
     GLuint list_base;
@@ -997,6 +998,7 @@ SurfaceSetup *SurfaceSetup::slots = nullptr;
 
 struct Context {
     GLfloat color_index = 1;
+    GLuint index_write_mask = ~GLuint(0);
     EvaluatorGrid grid1, grid2[2];
     std::array<EvaluatorMap1, ARRAYSIZE(map1_components)> maps1 = initial_maps1();
     HDC dc;
@@ -2483,6 +2485,7 @@ void APIENTRY get_state(GLenum name, Scalar *values)
     case GL_STENCIL_BITS:
         store(0, depth_format(current->pixel_format).stencil_bits);
         break;
+    case GL_INDEX_WRITEMASK: store(0, static_cast<GLint>(current->index_write_mask)); break;
     case GL_STENCIL_WRITEMASK:
         store(0, static_cast<GLint>(current->stencil.write_mask));
         break;
@@ -5907,6 +5910,12 @@ void APIENTRY clear_stencil(GLint value)
         current->stencil.clear_value = value;
 }
 
+void APIENTRY index_mask(GLuint mask)
+{
+    if (outside_primitive() && !record_list_command({ListOp::index_mask, mask}))
+        current->index_write_mask = mask;
+}
+
 void APIENTRY stencil_mask(GLuint mask)
 {
     if (outside_primitive() && !record_list_command({ListOp::stencil_mask, mask}) &&
@@ -6538,6 +6547,7 @@ void APIENTRY push_attrib(GLbitfield mask)
     if (mask & GL_STENCIL_BUFFER_BIT)
         saved.stencil = current->stencil;
     if (mask & GL_COLOR_BUFFER_BIT) {
+        saved.index_write_mask = current->index_write_mask;
         saved.clear_index = current->clear_index;
         saved.alpha_test = current->alpha_test;
         saved.color_write_mask = current->color_write_mask;
@@ -6631,6 +6641,7 @@ void APIENTRY pop_attrib()
         current->invalidate_depth_state();
     }
     if (saved.mask & GL_COLOR_BUFFER_BIT) {
+        current->index_write_mask = saved.index_write_mask;
         current->clear_index = saved.clear_index;
         current->alpha_test = saved.alpha_test;
         current->color_write_mask = saved.color_write_mask;
@@ -6780,6 +6791,7 @@ void replay_list(GLuint name)
         case ListOp::color_mask: color_mask(command.first & 1, command.first & 2, command.first & 4, command.first & 8); break;
         case ListOp::draw_buffer: draw_buffer(command.first); break;
         case ListOp::read_buffer: read_buffer(command.first); break;
+        case ListOp::index_mask: index_mask(command.first); break;
         case ListOp::stencil_mask: stencil_mask(command.first); break;
         case ListOp::scissor:
             scissor(static_cast<GLint>(command.plane[0]), static_cast<GLint>(command.plane[1]),
@@ -7510,6 +7522,7 @@ const osvgpu_gl_dispatch &dispatch()
         entries.slots[OSVGPU_GL_COLOR_MASK] = surface_guarded_proc<color_mask>();
         entries.slots[OSVGPU_GL_STENCIL_FUNC] = surface_guarded_proc<stencil_func>();
         entries.slots[OSVGPU_GL_STENCIL_OP] = surface_guarded_proc<stencil_op>();
+        entries.slots[OSVGPU_GL_INDEX_MASK] = surface_guarded_proc<index_mask>();
         entries.slots[OSVGPU_GL_STENCIL_MASK] = surface_guarded_proc<stencil_mask>();
         entries.slots[OSVGPU_GL_CLEAR_DEPTH] = surface_guarded_proc<clear_depth>();
         entries.slots[OSVGPU_GL_DEPTH_MASK] = surface_guarded_proc<depth_mask>();
