@@ -8567,8 +8567,17 @@ void APIENTRY get_tex_image(GLenum target, GLint level, GLenum format, GLenum ty
     // This query is immediate and deliberately bypasses pixel-transfer state.
     for (UINT y=0;y<image.height;++y) for (UINT x=0;x<image.width;++x) {
         const auto *source=image.rgba+(size_t(y)*image.width+x)*4;
-        const unsigned rgba[5]={source[0],source[1],source[2],image.format==GL_RGB?255u:source[3],
-            std::min(255u,unsigned(source[0])+source[1]+source[2])};
+        // GL 1.1 table 6.1 query expansion differs from texture sampling.
+        unsigned rgba[5]={source[0],source[1],source[2],source[3],0};
+        switch (texture_logical_format(image)) {
+        case GL_ALPHA: rgba[0]=rgba[1]=rgba[2]=0; break;
+        case GL_LUMINANCE: case GL_INTENSITY:
+            rgba[1]=rgba[2]=0; rgba[3]=255; break;
+        case GL_LUMINANCE_ALPHA: rgba[1]=rgba[2]=0; break;
+        case GL_RGB: rgba[3]=255; break;
+        default: break;
+        }
+        rgba[4]=std::min(255u,rgba[0]+rgba[1]+rgba[2]);
         auto *destination=output+size_t(y)*stride+size_t(x)*pixel_bytes;
         for (unsigned c=0;c<components;++c) {
             const double normalized=double(rgba[channels[c]])/255.0;

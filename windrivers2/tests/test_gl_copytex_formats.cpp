@@ -36,7 +36,7 @@ int main(){
  float sample_s=.5f,sample_t=.5f;
  auto draw=[&](){reset();color4f(float(primary[0]),float(primary[1]),float(primary[2]),float(primary[3]));begin(GL_QUADS);tex_coord2f(sample_s,sample_t);vertex2f(-.75f,-.75f);vertex2f(.75f,-.75f);vertex2f(.75f,.75f);vertex2f(-.75f,.75f);end();check(ctx->error==GL_NO_ERROR,"actual copied texture render");return capture();};
  auto expect=[&](const auto &pixels,const double *value,GLenum format,GLenum mode,const char *why){for(int y=16;y<48;++y)for(int x=16;x<48;++x)for(unsigned c=0;c<4;++c){int expected=int(std::lround(value[c]*255));int actual=pixels[(y*64+x)*4+c];if(std::abs(actual-expected)>2){std::fprintf(stderr,"FORMAT format=0x%x mode=0x%x pixel=%d,%d channel=%u actual=%d expected=%d case=%s\n",unsigned(format),unsigned(mode),x,y,c,actual,expected,why);check(false,"copied base-format texture environment pixel");}}};
- unsigned cases=0;
+ unsigned cases=0,query_cases=0;
  const struct {GLenum format,base;} legal_formats[]={
   {GL_ALPHA,GL_ALPHA},{GL_ALPHA4,GL_ALPHA},{GL_ALPHA8,GL_ALPHA},{GL_ALPHA12,GL_ALPHA},{GL_ALPHA16,GL_ALPHA},
   {GL_LUMINANCE,GL_LUMINANCE},{GL_LUMINANCE4,GL_LUMINANCE},{GL_LUMINANCE8,GL_LUMINANCE},{GL_LUMINANCE12,GL_LUMINANCE},{GL_LUMINANCE16,GL_LUMINANCE},
@@ -47,6 +47,29 @@ int main(){
 
  for(const auto &test:legal_formats){
   restore_source();bind_texture(GL_TEXTURE_2D,100+cases);copy_image(GL_TEXTURE_2D,0,test.format,0,0,2,2,0);check(ctx->error==GL_NO_ERROR,"copy base or sized format");
+  // Table6.1 query expansion is not the texture sampling swizzle.
+  const unsigned source_rgba[]={64,128,192,160};unsigned query_rgba[4];memcpy(query_rgba,source_rgba,sizeof(query_rgba));
+  switch(test.base){case GL_ALPHA:query_rgba[0]=query_rgba[1]=query_rgba[2]=0;break;case GL_LUMINANCE:case GL_INTENSITY:query_rgba[1]=query_rgba[2]=0;query_rgba[3]=255;break;case GL_LUMINANCE_ALPHA:query_rgba[1]=query_rgba[2]=0;break;case GL_RGB:query_rgba[3]=255;break;default:break;}
+  const GLenum outputs[]={GL_RED,GL_GREEN,GL_BLUE,GL_ALPHA,GL_RGB,GL_RGBA,GL_LUMINANCE,GL_LUMINANCE_ALPHA};
+  const GLenum types[]={GL_UNSIGNED_BYTE,GL_BYTE,GL_UNSIGNED_SHORT,GL_SHORT,GL_UNSIGNED_INT,GL_INT,GL_FLOAT};const unsigned sizes[]={1,1,2,2,4,4,4};
+  auto query=reinterpret_cast<void(APIENTRY*)(GLenum,GLint,GLenum,GLenum,GLvoid*)>(dispatch().slots[281]);
+  pixel_transfer_f(GL_RED_SCALE,0);pixel_transfer_f(GL_GREEN_BIAS,1);pixel_transfer_i(GL_MAP_COLOR,GL_TRUE);
+  for(GLenum output:outputs)for(unsigned type=0;type<7;++type)for(bool swap:{false,true}){
+   unsigned channels[4]={0,0,0,0},components=1;
+   switch(output){case GL_GREEN:channels[0]=1;break;case GL_BLUE:channels[0]=2;break;case GL_ALPHA:channels[0]=3;break;case GL_RGB:components=3;channels[1]=1;channels[2]=2;break;case GL_RGBA:components=4;channels[1]=1;channels[2]=2;channels[3]=3;break;case GL_LUMINANCE:channels[0]=4;break;case GL_LUMINANCE_ALPHA:components=2;channels[0]=4;channels[1]=3;break;default:break;}
+   const unsigned bytes=sizes[type],pixelbytes=components*bytes,stride=(5*pixelbytes+7)&~7u;
+   BYTE actual[512],expected[512];memset(actual,0xa5,sizeof(actual));memset(expected,0xa5,sizeof(expected));
+   pixel_store_i(GL_PACK_ALIGNMENT,8);pixel_store_i(GL_PACK_ROW_LENGTH,5);pixel_store_i(GL_PACK_SKIP_ROWS,1);pixel_store_i(GL_PACK_SKIP_PIXELS,1);pixel_store_i(GL_PACK_SWAP_BYTES,swap);
+   query(GL_TEXTURE_2D,0,output,types[type],actual+1);check(ctx->error==GL_NO_ERROR,"logical copied texture query formats/types/pack");
+   for(unsigned row=0;row<2;++row)for(unsigned col=0;col<2;++col)for(unsigned c=0;c<components;++c){unsigned channel=channels[c];unsigned v=channel==4?std::min(255u,query_rgba[0]+query_rgba[1]+query_rgba[2]):query_rgba[channel];BYTE encoded[4]={};
+    if(type==6){GLfloat value=GLfloat(double(v)/255);memcpy(encoded,&value,4);}else {double maximum=bytes==1?255.:bytes==2?65535.:4294967295.;bool signed_type=type==1||type==3||type==5;double scaled=maximum*double(v)/255.;GLuint value=signed_type?GLuint(GLint(std::round((scaled-1)*.5))):GLuint(std::round(scaled));memcpy(encoded,&value,bytes);}
+    if(swap&&bytes>1) { std::reverse(encoded,encoded+bytes); }
+    memcpy(expected+1+stride+pixelbytes+row*stride+col*pixelbytes+c*bytes,encoded,bytes);
+   }
+   if(memcmp(actual,expected,sizeof(actual))){std::fprintf(stderr,"QUERY internal=0x%x output=0x%x type=0x%x swap=%d\n",unsigned(test.format),unsigned(output),unsigned(types[type]),int(swap));check(false,"table6.1 logical components, scalar/pack guards and transfer bypass");}
+   ++query_cases;
+  }
+  ctx->pixel_transfer=PixelTransferState{};ctx->pack=PixelStoreState{1};
   tex_parameter_i(GL_TEXTURE_2D,GL_TEXTURE_MIN_FILTER,GL_NEAREST);tex_parameter_i(GL_TEXTURE_2D,GL_TEXTURE_MAG_FILTER,GL_NEAREST);
   const double red=64./255,green=128./255,blue=192./255,alpha=160./255;
   double texel[]={red,green,blue,alpha};
@@ -79,6 +102,7 @@ int main(){
  }
  bind_texture(GL_TEXTURE_2D,900);restore_source();copy_image(GL_TEXTURE_2D,0,GL_ALPHA8,0,0,2,2,0);restore_source();copy_image(GL_TEXTURE_2D,1,GL_ALPHA8,0,0,1,1,0);
  tex_parameter_i(GL_TEXTURE_2D,GL_TEXTURE_MIN_FILTER,GL_NEAREST_MIPMAP_NEAREST);tex_parameter_i(GL_TEXTURE_2D,GL_TEXTURE_MAG_FILTER,GL_NEAREST);tex_env_i(GL_TEXTURE_ENV,GL_TEXTURE_ENV_MODE,GL_REPLACE);double alpha_expected[]={primary[0],primary[1],primary[2],160./255};expect(draw(),alpha_expected,GL_ALPHA8,GL_REPLACE,"matching ALPHA8 mip chain remains complete");++cases;
+ std::printf("PASS %u copied logical-format queries: table6.1, eight output formats, seven types, byte swaps, aligned row skips/guards and transfer bypass.\n",query_cases);
  current=nullptr;delete ctx;drawable.release_device_storage();RemovePropW(window,drawable_property);RemovePropW(window,window_generation_property);ReleaseDC(window,dc);DestroyWindow(window);FreeLibrary(client);
  std::printf("PASS %u copied base/sized-format rendered cases: REPLACE/MODULATE/BLEND, defined DECAL, distinct primary alpha/color, nonzero CLAMP border components and mip internal-format completeness. Offline resource fixture only.\n",cases);return 0;
 }
