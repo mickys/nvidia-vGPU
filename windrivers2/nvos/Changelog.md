@@ -1,5 +1,13 @@
 # Changelog
 
+## Direct3D 11 · R16_UINT created-view UAV clears
+
+Commit timestamp: 2026-11-25T09:24:45+02:00 · 2026-11-25 09:24:45 EET (UTC+02:00) · `8bed793`
+
+Added R16_UINT two-byte buffer UAV creation and Uint clears repeating only the low 16 bits of Values[0]. Actual created-view lifetime, byte guards, final element, independent logical/allocation bounds, Float rejection before Lock and callback failure ordering passed. Independent and current-source Werror production/fixture builds, targeted creation and clear, existing DXGI flip-table creation and full 106-callback private Wine regressions passed. Prior typed-format behavior is retained; native/public runtime and GPU qualification remain open.
+
+Exact accepted patch d1bf5bdd06415385cc7515da4229e4273c9177ee1530d5b263e584333cdd6963; independent review plan5-r16uint-review-147; current-source merger plan5-r16uint-merge-151. Producer134 baseline failure is retained. The current-source replay preserves integrated RG32_FLOAT support and leaves the sampled-format helper unchanged. This is a new typed-format case, not a new callback-count or public runtime pass.
+
 ## OpenGL · EvalPoint2 and EvalMesh2 grid traversal
 
 Commit timestamp: 2026-11-25T09:06:51+02:00 · 2026-11-25 09:06:51 EET (UTC+02:00) · `bf6c4a3`

@@ -139,7 +139,7 @@
     {
       "api": "Direct3D 11",
       "name": "ID3D11Device::CreateUnorderedAccessView",
-      "description": "Create Unordered Access View on ID3D11Device. Project evidence: Added R32G32_FLOAT eight-byte buffer UAV creation and first-two-component Float/Uint clears through the same actually created view. Raw signed-zero, NaN payload, infinity and finite bit pairs, ignored remaining components, byte guards, final valid element, independent logical/allocation limits and destruction ownership passed. Independent and current-source Werror production/fixture builds, focused clear, separate creation and full 106-callback private Wine regressions passed. Native/public runtime and GPU/backend pixel qualification remain open."
+      "description": "Create Unordered Access View on ID3D11Device. Project evidence: Added R16_UINT two-byte buffer UAV creation and Uint clears repeating only the low 16 bits of Values[0]. Actual created-view lifetime, byte guards, final element, independent logical/allocation bounds, Float rejection before Lock and callback failure ordering passed. Independent and current-source Werror production/fixture builds, targeted creation and clear, existing DXGI flip-table creation and full 106-callback private Wine regressions passed. Prior typed-format behavior is retained; native/public runtime and GPU qualification remain open."
     },
     {
       "api": "Direct3D 11",
@@ -464,7 +464,7 @@
     {
       "api": "Direct3D 11",
       "name": "ID3D11DeviceContext::ClearUnorderedAccessViewUint",
-      "description": "Clear Unordered Access View Uint on ID3D11DeviceContext. Project evidence: Added R32G32_FLOAT eight-byte buffer UAV creation and first-two-component Float/Uint clears through the same actually created view. Raw signed-zero, NaN payload, infinity and finite bit pairs, ignored remaining components, byte guards, final valid element, independent logical/allocation limits and destruction ownership passed. Independent and current-source Werror production/fixture builds, focused clear, separate creation and full 106-callback private Wine regressions passed. Native/public runtime and GPU/backend pixel qualification remain open."
+      "description": "Clear Unordered Access View Uint on ID3D11DeviceContext. Project evidence: Added R16_UINT two-byte buffer UAV creation and Uint clears repeating only the low 16 bits of Values[0]. Actual created-view lifetime, byte guards, final element, independent logical/allocation bounds, Float rejection before Lock and callback failure ordering passed. Independent and current-source Werror production/fixture builds, targeted creation and clear, existing DXGI flip-table creation and full 106-callback private Wine regressions passed. Prior typed-format behavior is retained; native/public runtime and GPU qualification remain open."
     },
     {
       "api": "Direct3D 11",
@@ -625,6 +625,11 @@
       "api": "OpenGL",
       "name": "glEvalMesh2",
       "description": "Eval Mesh2 \u00b7 GL_VERSION_1_0 (mode, i1, i2, j1, j2) Project evidence: Implemented EvalPoint2 ordinal239 and EvalMesh2 ordinal238 with inclusive grid indices, extrapolation, exact endpoints, POINTS, row/column LINE_STRIPs and QUAD_STRIP fill, semantic display lists and full GLuint compile/execute identity. Independent and current-source production/four-fixture Werror builds and private Wine replays passed. Fixture-only compiler instrumentation compares every nonempty CPU primitive and vertex against explicit expansion, including reversed ranges, INT_MAX, live-grid replay and errors. Native/public ICD, GPU and backend pixels remain unqualified."
+    },
+    {
+      "api": "Direct3D 11",
+      "name": "D3D11 DDI R16_UINT UAV clears (created view)",
+      "description": "Added R16_UINT two-byte buffer UAV creation and Uint clears repeating only the low 16 bits of Values[0]. Actual created-view lifetime, byte guards, final element, independent logical/allocation bounds, Float rejection before Lock and callback failure ordering passed. Independent and current-source Werror production/fixture builds, targeted creation and clear, existing DXGI flip-table creation and full 106-callback private Wine regressions passed. Prior typed-format behavior is retained; native/public runtime and GPU qualification remain open."
     }
   ]
 }
