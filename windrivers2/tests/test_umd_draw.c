@@ -2817,12 +2817,13 @@ static void test_d3d11_constructed_table(void)
     assert(guarded.funcs.pfnCreateUnorderedAccessView == osvgpu_create_uav_11);
     assert(guarded.funcs.pfnDestroyUnorderedAccessView == osvgpu_destroy_uav_11);
     assert(guarded.funcs.pfnClearUnorderedAccessViewUint == osvgpu_clear_uav_uint_11);
+    assert(guarded.funcs.pfnClearUnorderedAccessViewFloat == osvgpu_clear_uav_float_11);
     size_t installed = 0;
     uintptr_t slots[150];
     _Static_assert(sizeof(slots) == sizeof(guarded.funcs), "slot extent");
     memcpy(slots, &guarded.funcs, sizeof(slots));
     for (size_t i = 0; i < 150; ++i) installed += slots[i] != 0;
-    assert(installed == 105);
+    assert(installed == 106);
     for (size_t i = 146; i < 150; ++i) assert(slots[i] == 0);
     printf("Constructed 11.0 table: %zu/150 callbacks; build-2 recycle tail empty\n", installed);
     UINT support = 0;
@@ -4051,6 +4052,7 @@ int main(int argc, char **argv)
         assert(length && length < sizeof(loaded));
         printf("LoadedUmdPath=%s\n", loaded);
         test_d3d11_clear_uav_uint();
+        test_d3d11_clear_uav_float();
         assert(FreeLibrary(umd));
         return 0;
     }
@@ -4146,6 +4148,7 @@ int main(int argc, char **argv)
     test_so_shader_declarations();
     test_d3d11_compute_prepare_callbacks();
     test_d3d11_clear_uav_uint();
+    test_d3d11_clear_uav_float();
     test_d3d11_min_lod();
     test_rg32_blur_prerequisite();
     test_rg32_cascade_storage();

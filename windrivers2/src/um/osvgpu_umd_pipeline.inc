@@ -660,12 +660,77 @@ failed:
         device->core_callbacks->pfnSetErrorCb(device->runtime_core, status);
 }
 
+static void APIENTRY osvgpu_clear_uav_float_11(D3D10DDI_HDEVICE handle,
+    D3D11DDI_HUNORDEREDACCESSVIEW view_handle, CONST FLOAT values[4])
+{
+    osvgpu_umd_device *device = osvgpu_device_from_handle(handle);
+    HRESULT status = E_INVALIDARG;
+    osvgpu_umd_uav *view = view_handle.pDrvPrivate;
+    osvgpu_umd_resource *resource;
+    D3DDDICB_LOCK lock;
+    D3DDDICB_UNLOCK unlock;
+    D3DKMT_HANDLE allocation;
+    const UINT element_bytes = 4u * sizeof(FLOAT);
+    UINT64 offset, bytes;
+    if (!device) return;
+    if (!values || !view) goto failed;
+    osvgpu_umd_uav *owned = device->uav_list;
+    while (owned && owned != view) owned = owned->next;
+    if (!owned || view->device != device || !view->resource ||
+        view->format != DXGI_FORMAT_R32G32B32A32_FLOAT) goto failed;
+    resource = view->resource;
+    offset = (UINT64)view->first_element * element_bytes;
+    bytes = (UINT64)view->element_count * element_bytes;
+    if (resource->magic != OSVGPU_UMD_RESOURCE_HANDLE_MAGIC ||
+        resource->device != device || !resource->allocated || !resource->allocation ||
+        resource->mapped || resource->usage != D3D10_DDI_USAGE_DEFAULT ||
+        resource->desc.flags != OSVGPU_UMD_RESOURCE_BUFFER ||
+        !(resource->bind_flags & D3D11_DDI_BIND_UNORDERED_ACCESS) ||
+        !view->element_count || offset > resource->desc.width ||
+        bytes > (UINT64)resource->desc.width - offset ||
+        offset > resource->desc.allocation_bytes ||
+        bytes > (UINT64)resource->desc.allocation_bytes - offset ||
+        !device->callbacks || !device->callbacks->pfnLockCb ||
+        !device->callbacks->pfnUnlockCb) goto failed;
+
+    status = osvgpu_submit_pending_render(device);
+    if (FAILED(status)) goto failed;
+    memset(&lock, 0, sizeof(lock));
+    lock.hAllocation = resource->allocation;
+    lock.Flags.LockEntire = TRUE;
+    lock.Flags.WriteOnly = TRUE;
+    status = device->callbacks->pfnLockCb(device->runtime_device.handle, &lock);
+    if (FAILED(status)) goto failed;
+    if (!lock.pData) status = E_FAIL;
+    else {
+        BYTE *dst = (BYTE *)lock.pData + (SIZE_T)offset;
+        for (UINT i = 0; i < view->element_count; ++i)
+            memcpy(dst + (SIZE_T)i * element_bytes, values, element_bytes);
+    }
+    allocation = lock.hAllocation;
+    memset(&unlock, 0, sizeof(unlock));
+    unlock.NumAllocations = 1;
+    unlock.phAllocations = &allocation;
+    HRESULT unlock_status = device->callbacks->pfnUnlockCb(
+        device->runtime_device.handle, &unlock);
+    if (SUCCEEDED(status) && FAILED(unlock_status)) status = unlock_status;
+    if (FAILED(status)) goto failed;
+    device->last_error = S_OK;
+    return;
+
+failed:
+    device->last_error = status;
+    if (device->core_callbacks && device->core_callbacks->pfnSetErrorCb)
+        device->core_callbacks->pfnSetErrorCb(device->runtime_core, status);
+}
+
 static inline void osvgpu_set_uav_callbacks_11(D3D11DDI_DEVICEFUNCS *funcs)
 {
     funcs->pfnCalcPrivateUnorderedAccessViewSize = osvgpu_calc_uav_11;
     funcs->pfnCreateUnorderedAccessView = osvgpu_create_uav_11;
     funcs->pfnDestroyUnorderedAccessView = osvgpu_destroy_uav_11;
     funcs->pfnClearUnorderedAccessViewUint = osvgpu_clear_uav_uint_11;
+    funcs->pfnClearUnorderedAccessViewFloat = osvgpu_clear_uav_float_11;
 }
 
 static void APIENTRY osvgpu_destroy_srv(D3D10DDI_HDEVICE h,D3D10DDI_HSHADERRESOURCEVIEW handle)
