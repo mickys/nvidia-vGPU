@@ -1020,6 +1020,11 @@
       "api": "Direct3D 10",
       "name": "D3D10 CheckMultisampleQualityLevels capability-query offline profile",
       "description": "Current-source Werror SDK/WDK UMD DLL, focused query fixture and full UMD draw regression built. Private Wine replay passed 43,643 checks across 121 non-UNKNOWN/non-FORCE SDK format identities, ten sample-count values, two existing 4x support gates, two prior-device-loss states and typed D3D10/10.1/11 callback tables. For a known SDK format, SampleCount 1 returns one quality level regardless of resource/renderability support; unsupported sample counts return zero. Invalid formats and null output report E_INVALIDARG through the runtime callback. Existing 4x D24 and gated RGBA8/sRGB results are retained, and the query remains answerable after device loss. The original-base and format-validation-bypass negatives exited 3 at their intended caller-visible assertions. This is CPU/Wine callback evidence only; no MSAA resource creation, D3D11 admission, native guest, runtime-created device or physical GPU behavior is qualified."
+    },
+    {
+      "api": "Direct3D 10",
+      "name": "D3D10 CheckFormatSupport error-contract offline profile",
+      "description": "Current-source Werror SDK/WDK UMD DLL, focused format-query fixture and full UMD draw regression built. Private Wine replay passed 8,795 checks across 121 official SDK format identities, RG32/4x gates, prior-device-loss state and typed D3D10/10.1/11 callback tables; the dependent multisample query fixture passed 43,643 checks. Null output reports E_INVALIDARG, while nonexistent, UNKNOWN and reserved format IDs report E_FAIL through the runtime callback. Invalid-device and absent-callback paths remain safe; output guards and existing profile bits are preserved. Original-silent-failure and wrong-error-class negatives exited 3 at their intended caller-visible assertions. This covers the bounded error contract only: mandatory-format capability gaps remain open. CPU/Wine callback evidence only; no runtime-created D3D device, native guest or physical GPU behavior is qualified."
     }
   ]
 }

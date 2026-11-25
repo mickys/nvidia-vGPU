@@ -1,5 +1,13 @@
 # Changelog
 
+## Direct3D 10 · format-support query error contract
+
+Commit timestamp: 2026-11-25T21:33:13+02:00 · 2026-11-25 21:33:13 EET (UTC+02:00) · `8a627b9`
+
+Integrated the reviewed CheckFormatSupport error-contract increment. Current-source Werror SDK/WDK DLL and full UMD draw regression built; Wine replay passed 8,795 focused format-query checks and the dependent 43,643 multisample checks across typed D3D10/10.1/11 callback tables. Null output reports `E_INVALIDARG`; nonexistent, UNKNOWN and reserved format IDs report `E_FAIL`. Invalid-device and absent-callback paths remain safe, output guards and existing profile bits are preserved, and both expected-failure controls reached their intended assertions. This does not close the broader mandatory-format capability gaps. CPU/Wine callback evidence only; no native guest, runtime-created D3D device or physical GPU behavior is qualified.
+
+Exact patch `8fe1e11f636904e792ee1c5d80f39d49e79688492bc0ddb6c96edade1900e030`; independent review `plan5-format-query-review-362`; current-source integration `plan5-format-query-merge-363`.
+
 ## Direct3D 10 · multisample quality query contract
 
 Commit timestamp: 2026-11-25T21:22:37+02:00 · 2026-11-25 21:22:37 EET (UTC+02:00) · `96d0f50`
