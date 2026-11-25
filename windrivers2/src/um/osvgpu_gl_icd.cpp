@@ -914,10 +914,11 @@ struct DrawableStorage {
     ID3D11BlendState *blend_state = nullptr;
     ID3D11DepthStencilState *depth_state = nullptr;
     ID3D11VertexShader *vs = nullptr;
-    ID3D11PixelShader *pixel_shaders[3][2][2][2][2][static_cast<unsigned>(TextureMode::count)] = {};
+    ID3D11PixelShader *pixel_shaders[3][2][2][2][2][2][2][3][2][static_cast<unsigned>(TextureMode::count)] = {};
     ID3D11Buffer *fragment_buffer = nullptr;
     ID3D11ShaderResourceView *sample_view[2] = {};
     ID3D11SamplerState *samplers[128] = {};
+    FLOAT sampler_borders[128][4] = {};
     LONG64 sample_revision[2] = {};
     UINT sample_levels[2] = {};
     ID3D11InputLayout *layout = nullptr;
@@ -996,9 +997,13 @@ struct DrawableStorage {
             for (auto &alpha : stipple_variants)
                 for (auto &facing : alpha)
                     for (auto &variants : facing)
-                        for (auto &dimensions : variants)
-                            for (auto *&shader : dimensions)
-                                if (auto *object = std::exchange(shader, nullptr)) object->Release();
+                        for (auto &texture_dimensions : variants)
+                            for (auto &clamp_s : texture_dimensions)
+                                for (auto &clamp_t : clamp_s)
+                                    for (auto &minification : clamp_t)
+                                        for (auto &magnification : minification)
+                                            for (auto *&shader : magnification)
+                                                if (auto *object = std::exchange(shader, nullptr)) object->Release();
         if (auto *object = std::exchange(fragment_buffer, nullptr)) object->Release();
         for (auto *&view : sample_view) if (auto *object = std::exchange(view, nullptr)) object->Release();
         for (auto *&sampler : samplers)
@@ -1620,7 +1625,7 @@ struct Context {
         return acquire_buffers();
     }
 
-    bool initialize_draw(ID3D11PixelShader **shader = nullptr, TextureMode texture_mode = TextureMode::none, bool two_sided_draw = false, bool use_fog = true, bool alpha_test_draw = false, bool stippled = false, bool line_stippled = false, bool texture_1d = false)
+    bool initialize_draw(ID3D11PixelShader **shader = nullptr, TextureMode texture_mode = TextureMode::none, bool two_sided_draw = false, bool use_fog = true, bool alpha_test_draw = false, bool stippled = false, bool line_stippled = false, bool texture_1d = false, bool clamp_s = false, bool clamp_t = false, unsigned min_linear = 0, bool mag_linear = false)
     {
         HMODULE compiler = LoadLibraryExW(L"d3dcompiler_47.dll", nullptr,
                                           LOAD_LIBRARY_SEARCH_SYSTEM32);
@@ -1688,10 +1693,33 @@ struct Context {
             "SamplerState pointOrLinear : register(s0);"
             "\n#if TEXTURE_1D\n"
             "Texture1D image : register(t0);"
-            "float4 sampleImage(float2 uv) { return image.Sample(pointOrLinear, uv.x); }\n"
+            "float4 sampleImage(float2 uv) { float gx=ddx(uv.x), gy=ddy(uv.x); float s=uv.x;\n"
+            "#if CLAMP_S || HALF_CROSSOVER\n"
+            " uint width,levels; image.GetDimensions(0,width,levels); float rho=max(abs(gx),abs(gy))*width; bool nearest=(rho>(HALF_CROSSOVER?1.41421356237:1.0))?(!MIN_LINEAR):(!MAG_LINEAR);\n"
+            "#endif\n"
+            "#if CLAMP_S\n"
+            " s=saturate(s); if(nearest && s>=1.0) s=1.0-0.5/width;\n"
+            "#endif\n"
+            "#if HALF_CROSSOVER\n"
+            " if(rho<=1.41421356237) return image.SampleLevel(pointOrLinear,s,0.0); return image.SampleLevel(pointOrLinear,s,log2(rho));\n"
+            "#endif\n"
+            " return image.SampleGrad(pointOrLinear,s,gx,gy); }\n"
             "#else\n"
             "Texture2D image : register(t0);"
-            "float4 sampleImage(float2 uv) { return image.Sample(pointOrLinear, uv); }\n"
+            "float4 sampleImage(float2 uv) { float2 gx=ddx(uv), gy=ddy(uv), coord=uv;\n"
+            "#if CLAMP_S || CLAMP_T || HALF_CROSSOVER\n"
+            " uint width,height,levels; image.GetDimensions(0,width,height,levels); float2 texSize=float2(width,height); float rho=max(length(gx*texSize),length(gy*texSize)); bool nearest=(rho>(HALF_CROSSOVER?1.41421356237:1.0))?(!MIN_LINEAR):(!MAG_LINEAR);\n"
+            "#endif\n"
+            "#if CLAMP_S\n"
+            " coord.x=saturate(coord.x); if(nearest && coord.x>=1.0) coord.x=1.0-0.5/width;\n"
+            "#endif\n"
+            "#if CLAMP_T\n"
+            " coord.y=saturate(coord.y); if(nearest && coord.y>=1.0) coord.y=1.0-0.5/height;\n"
+            "#endif\n"
+            "#if HALF_CROSSOVER\n"
+            " if(rho<=1.41421356237) return image.SampleLevel(pointOrLinear,coord,0.0); return image.SampleLevel(pointOrLinear,coord,log2(rho));\n"
+            "#endif\n"
+            " return image.SampleGrad(pointOrLinear,coord,gx,gy); }\n"
             "#endif\n"
             "float4 sample_ps(V i FACING) : SV_Target {"
             " return shade(PRIMARY * sampleImage(i.uv.xy / i.uv.w), i.fogCoord, i.p.xy, i.lineOrigin, i.lineDirection, i.linePhase); }"
@@ -1715,7 +1743,12 @@ struct Context {
                 {"USE_FOG", use_fog && fog_enabled ? "1" : "0"},
                 {"ALPHA_TEST", alpha_test_draw ? "1" : "0"},
                 {"TWO_SIDED", two_sided_draw ? "1" : "0"},
-                {"TEXTURE_1D", texture_1d ? "1" : "0"}, {nullptr, nullptr}
+                {"TEXTURE_1D", texture_1d ? "1" : "0"},
+                {"CLAMP_S", clamp_s ? "1" : "0"},
+                {"CLAMP_T", clamp_t ? "1" : "0"},
+                {"MIN_LINEAR", min_linear == 1 ? "1" : "0"},
+                {"HALF_CROSSOVER", min_linear == 2 && mag_linear ? "1" : "0"},
+                {"MAG_LINEAR", mag_linear ? "1" : "0"}, {nullptr, nullptr}
             };
             ID3DBlob *pixel = nullptr;
             const bool ok = compile &&
@@ -1764,7 +1797,7 @@ HRESULT Context::draw_clear(const D3D11_RECT &rect, bool color_clear, UINT aspec
     if (!prepare_draw_shaders())
         return E_FAIL;
     // Use the untextured, unfogged color shader for a scissored color clear.
-    auto *&shader = drawable->pixel_shaders[0][0][0][0][0][0];
+    auto *&shader = drawable->pixel_shaders[0][0][0][0][0][0][0][0][0][0];
     if (color_clear && !shader && !initialize_draw(&shader, TextureMode::none, false, false))
         return E_FAIL;
 
@@ -1909,20 +1942,28 @@ HRESULT Context::acquire_texture(ID3D11ShaderResourceView **srv, ID3D11SamplerSt
     const unsigned mag_linear = image.mag_filter == GL_LINEAR;
     const unsigned wrap_key = (image.wrap_s == GL_CLAMP ? 1u : 0u) |
         (image.wrap_t == GL_CLAMP ? 2u : 0u) | (image.wrap_r == GL_CLAMP ? 4u : 0u);
-    auto &state = drawable->samplers[64 * target_index + 8 * wrap_key + 4 * min_linear + 2 * mag_linear + mip_linear];
+    const unsigned sampler_index = 64 * target_index + 8 * wrap_key + 4 * min_linear + 2 * mag_linear + mip_linear;
+    auto &state = drawable->samplers[sampler_index];
+    const bool has_border_axis = image.wrap_s == GL_CLAMP || image.wrap_t == GL_CLAMP || image.wrap_r == GL_CLAMP;
+    if (state && has_border_axis && memcmp(drawable->sampler_borders[sampler_index], image.border_color, sizeof(image.border_color))) {
+        state->Release();
+        state = nullptr;
+    }
     if (!state) {
         D3D11_SAMPLER_DESC desc = {};
         desc.Filter = D3D11_ENCODE_BASIC_FILTER(min_linear, mag_linear,
             mip_linear, D3D11_FILTER_REDUCTION_TYPE_STANDARD);
-        desc.AddressU = image.wrap_s == GL_CLAMP ? D3D11_TEXTURE_ADDRESS_CLAMP : D3D11_TEXTURE_ADDRESS_WRAP;
-        desc.AddressV = image.wrap_t == GL_CLAMP ? D3D11_TEXTURE_ADDRESS_CLAMP : D3D11_TEXTURE_ADDRESS_WRAP;
-        desc.AddressW = image.wrap_r == GL_CLAMP ? D3D11_TEXTURE_ADDRESS_CLAMP : D3D11_TEXTURE_ADDRESS_WRAP;
+        desc.AddressU = image.wrap_s == GL_CLAMP ? D3D11_TEXTURE_ADDRESS_BORDER : D3D11_TEXTURE_ADDRESS_WRAP;
+        desc.AddressV = image.wrap_t == GL_CLAMP ? D3D11_TEXTURE_ADDRESS_BORDER : D3D11_TEXTURE_ADDRESS_WRAP;
+        desc.AddressW = image.wrap_r == GL_CLAMP ? D3D11_TEXTURE_ADDRESS_BORDER : D3D11_TEXTURE_ADDRESS_WRAP;
+        memcpy(desc.BorderColor, image.border_color, sizeof(desc.BorderColor));
         desc.MaxAnisotropy = 1;
         desc.ComparisonFunc = D3D11_COMPARISON_NEVER;
         desc.MaxLOD = D3D11_FLOAT32_MAX;
         const HRESULT hr = drawable->device->CreateSamplerState(&desc, &state);
         if (FAILED(hr))
             return hr;
+        memcpy(drawable->sampler_borders[sampler_index], image.border_color, sizeof(image.border_color));
     }
     format = base.format;
     *srv = sample_view;
@@ -6331,8 +6372,15 @@ bool submit_vertex_pass(DrawKind kind, GLenum mode, GLenum culled_face, bool ass
     const bool stippled = polygon_stippled || line_stippled;
     const unsigned stipple_kind = line_stippled ? 2 : polygon_stippled ? 1 : 0;
     const bool texture_1d = texture_target == GL_TEXTURE_1D;
-    auto &shader = current->drawable->pixel_shaders[stipple_kind][alpha.enabled][two_sided][current->fog_enabled][texture_1d][static_cast<unsigned>(texture_mode)];
-    if (!shader && !current->initialize_draw(&shader, texture_mode, two_sided, true, alpha.enabled, polygon_stippled, line_stippled, texture_1d)) {
+    const auto &selected_texture = texture_target == GL_NONE ? current->texture(GL_TEXTURE_2D) : current->texture(texture_target);
+    const bool clamp_s = srv && selected_texture.wrap_s == GL_CLAMP;
+    const bool clamp_t = srv && !texture_1d && selected_texture.wrap_t == GL_CLAMP;
+    const unsigned sample_min_linear = !srv ? 0u :
+        (selected_texture.min_filter == GL_LINEAR || selected_texture.min_filter == GL_LINEAR_MIPMAP_NEAREST || selected_texture.min_filter == GL_LINEAR_MIPMAP_LINEAR) ? 1u :
+        (selected_texture.min_filter == GL_NEAREST_MIPMAP_NEAREST || selected_texture.min_filter == GL_NEAREST_MIPMAP_LINEAR) ? 2u : 0u;
+    const bool sample_mag_linear = srv && selected_texture.mag_filter == GL_LINEAR;
+    auto &shader = current->drawable->pixel_shaders[stipple_kind][alpha.enabled][two_sided][current->fog_enabled][texture_1d][clamp_s][clamp_t][sample_min_linear][sample_mag_linear][static_cast<unsigned>(texture_mode)];
+    if (!shader && !current->initialize_draw(&shader, texture_mode, two_sided, true, alpha.enabled, polygon_stippled, line_stippled, texture_1d, clamp_s, clamp_t, sample_min_linear, sample_mag_linear)) {
         set_error(GL_INVALID_OPERATION);
         return false;
     }
