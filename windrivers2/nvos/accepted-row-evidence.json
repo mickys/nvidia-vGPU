@@ -675,6 +675,16 @@
       "api": "OpenGL",
       "name": "GL 1.1 line width and stipple internal D3D11 pixels",
       "description": "Internal D3D11/Wine exact-pixel fixtures passed aliased widths 1..4, minor-axis replication, full center-line clipping, single-decision stipple phase across replicas, assembled polygon boundaries and integer-endpoint forward/reverse floor(along) controls. Point-size regressions remained passing. Offline internal replay only; smooth lines, native public ICD pixels and physical GPU behavior remain unverified."
+    },
+    {
+      "api": "OpenGL",
+      "name": "glClearAccum",
+      "description": "Implemented glClearAccum at ICD ordinal 204 with context-local four-component accumulation clear state, signed clamping to [-1,1], zero defaults, bounded typed queries, display-list capture/replay and GL_ACCUM_BUFFER_BIT save/restore. Begin errors preserve state, null-context dispatch is guarded, and glClear remains legal when no accumulation buffer is advertised. Current-source production Werror and ClearAccum, line-width, point-size and line-stipple CPU state fixtures passed. Advertised formats report zero accumulation bits. This qualifies state behavior only; glAccum arithmetic, accumulation attachments, native Windows/public ICD behavior and GPU rendering remain unverified. Function status remains Partial."
+    },
+    {
+      "api": "OpenGL",
+      "name": "GL 1.1 ClearAccum internal CPU state",
+      "description": "Internal CPU state fixtures passed ClearAccum default/query/clamp/context isolation, list capture/replay, GL_ACCUM_BUFFER_BIT restore, Begin nonmutation, null-context and absent-buffer Clear controls. Current-source ClearAccum/width/point/line fixture builds and replays passed. No accumulation arithmetic or attachments were tested; native Windows, public ICD and GPU behavior remain unverified."
     }
   ]
 }

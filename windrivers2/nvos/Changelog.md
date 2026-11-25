@@ -1,5 +1,13 @@
 # Changelog
 
+## OpenGL · ClearAccum state and display-list behavior
+
+Commit timestamp: 2026-11-25T11:58:09+02:00 · 2026-11-25 11:58:09 EET (UTC+02:00) · `79805e0`
+
+Implemented glClearAccum at ICD ordinal 204 with context-local four-component accumulation clear state, signed clamping to [-1,1], zero defaults, bounded typed queries, display-list capture/replay and GL_ACCUM_BUFFER_BIT save/restore. Begin errors preserve state, null-context dispatch is guarded, and glClear remains legal when no accumulation buffer is advertised. Current-source production Werror and ClearAccum, line-width, point-size and line-stipple CPU state fixtures passed. Advertised formats report zero accumulation bits. This qualifies state behavior only; glAccum arithmetic, accumulation attachments, native Windows/public ICD behavior and GPU rendering remain unverified. Function status remains Partial.
+
+Exact patch 29280b5f42f01a57d45381a8fa083b66f3fbbe26daeeae55c4fca6478b86b48e; independent review plan5-clearaccum-review-190; current-source qualification plan5-clearaccum-current-193.
+
 ## OpenGL · aliased line width and stipple phase
 
 Commit timestamp: 2026-11-25T11:47:47+02:00 · 2026-11-25 11:47:47 EET (UTC+02:00) · `80ee357`
