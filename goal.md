@@ -31,3 +31,10 @@ Proceed under the user’s standing authorization without routine approval reque
 ## Latest user correction
 
 > dude you have 4 windows vms available, use 4 coders / implementers
+
+
+## Current-task closeout and pause — 2026-11-25 22:30:00 EET (UTC+02:00)
+
+The full PLAN5 objective remains unfinished. Only the assigned publication-batch378 preparation and exact-run cleanup are being completed. After that work, remain paused until explicit user resume. No upload occurred for this batch.
+
+> COMPLETE CURRENT TASKS AND STOP. Finish only your currently assigned task (Merger publication batch378), with its required tests/review, exact patch/tree/checksum handoff and portable evidence. Clean up only your exact owned disposable run after status/clean preview and process/mount checks, preserving reusable lanes and prior edits. Leave a concise final result with remaining limitations. Do not begin another API/function, follow-on task, review, merge, publication, or upload; do not create subagents. Existing publication restriction remains. If this assignment is already complete, remain stopped. Parent is ending the ongoing goal after current tasks finish.
