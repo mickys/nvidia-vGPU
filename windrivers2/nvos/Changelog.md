@@ -2,11 +2,11 @@
 
 ## Vulkan · secondary command-buffer replay
 
-Commit timestamp: 2026-11-25T23:37:28+02:00 · 2026-11-25 23:37:28 EET (UTC+02:00) · `pending`
+Commit timestamp: 2026-11-25T23:37:28+02:00 · 2026-11-25 23:37:28 EET (UTC+02:00) · `1cba862`
 
 Integrated the independently approved secondary-command increment (patch SHA-256 `809b65915a1c8d754b77e7d00193ce6710ba59ad852c5e5978eca34f7c9b6e99`, review368) on current source after transfer326 was already present. Current-source replay tree `23604eb29c792624da7c7fb09f45df8017fa8c40`. Werror production ICD, C6 and WDDM objects, public fixture, wire and byte fixtures built; private Wine public/C6/direct-loader fixtures passed, including expected-negative old-326 assertion. The transfer-only profile covers secondary allocation/inheritance, usage flags, copied execute arrays, ordered secondary replay, nesting/direct-submit rejection, dependent-primary invalidation and one-time completion. Offline callback/CPU evidence only: public physical-device discovery remains closed; native KMD, coherency and physical GPU behavior remain unqualified.
 
-Independent review: `plan5-vulkan-secondary-review-368`. Current-source integration and evidence: `vulkan-sprint-merge-351`.
+Independent review: `plan5-vulkan-secondary-review-368`. Code commit `1cba862`; current-source integration and evidence: `vulkan-sprint-merge-351`.
 
 ## Direct3D 10 · format-support query error contract
 
