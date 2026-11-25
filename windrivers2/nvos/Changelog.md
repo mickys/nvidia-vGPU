@@ -1,5 +1,13 @@
 # Changelog
 
+## Direct3D 10 · multisample quality query contract
+
+Commit timestamp: 2026-11-25T21:22:37+02:00 · 2026-11-25 21:22:37 EET (UTC+02:00) · `96d0f50`
+
+Integrated the reviewed CheckMultisampleQualityLevels query-contract increment. Current-source Werror SDK/WDK UMD DLL, focused query fixture and full draw regression built; private Wine replay passed 43,643 checks across 121 SDK format identities, ten sample-count values, retained 4x gates, prior-loss states and typed D3D10/10.1/11 callback tables. A known format at sample count one returns one quality level independently of resource support; unsupported counts return zero, and invalid formats or null output report `E_INVALIDARG`. Existing 4x D24 and gated RGBA8/sRGB results remain. The original-base and format-validation-bypass negatives failed at their intended caller-visible assertions. This adds no MSAA resource support or D3D11 admission. CPU/Wine callback evidence only; native guest, runtime-created D3D device and physical GPU behavior are unqualified.
+
+Exact patch `ca70e745e45709102c59ef274b66c9ecfe8f91bc461a3029ba631b67bf31d820`; independent review `plan5-multisample-review-358`; current-source integration `plan5-multisample-merge-361`.
+
 ## Vulkan · bounded transfer command recording
 
 Commit timestamp: 2026-11-25T21:17:18+02:00 · 2026-11-25 21:17:18 EET (UTC+02:00) · `01b0503`
