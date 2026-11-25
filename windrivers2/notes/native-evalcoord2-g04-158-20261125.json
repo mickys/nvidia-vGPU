@@ -1,0 +1,45 @@
+{
+  "schema": "osvgpu.native-test-receipt.v1",
+  "recorded_at": "2026-11-25T08:07:40.269512+00:00",
+  "source_base": "09021107e63874c7a08561eacd265efe09124afc",
+  "guest": {
+    "domain": "windrivers-w11-04",
+    "domain_uuid": "afccf089-a738-40e1-8f22-e7538e140be9",
+    "mdev_uuid": "c8db2323-c8d4-41c7-9995-c81c73ac0b44",
+    "live_identity_verified": true,
+    "disk": "/mnt/ssd4tb1/machines/testing/windrivers/guests/G05/qualification-334-child/os.qcow2",
+    "backing": "/mnt/ssd4tb1/machines/testing/windrivers/guests/G05/alternative-g04-20261109T190301Z-c085c15b.qcow2",
+    "private_efi": "/mnt/ssd4tb1/machines/testing/windrivers/guests/G05/qualification-334-child/OVMF_VARS.fd",
+    "private_tpm_socket": "/run/windrivers-tpm-04-334/swtpm.sock",
+    "host_rollback_sha256": "01d00811975c7cfc943abc2955d41613c3c71c4902db2c906bb2cb04ee22d721",
+    "guest_rollback_sha256": "01d00811975c7cfc943abc2955d41613c3c71c4902db2c906bb2cb04ee22d721",
+    "persistent_identity_verified": true
+  },
+  "test": {
+    "name": "test_gl_evalcoord2.exe",
+    "source": "windrivers2/tests/test_gl_evalcoord2.cpp",
+    "source_sha256": "22fd0c634d2e13642f7359b037d7c675b6919a837045b7ae03cb681317211771",
+    "implementation_input_sha256": "b567568b4de8e6af096ce8ee6aec94a53a8fc4bbcc5c2b864f44c28fc3095b54",
+    "abi_input_sha256": "fee55775bcd9c4836d31f749673827a4b1e72686a511f4be4fd08b1c0436a4f1",
+    "build_command": "x86_64-w64-mingw32-g++ -std=c++17 -O2 -Wall -Wextra -Werror -Wno-cast-function-type -static -o build/test_gl_evalcoord2.exe windrivers2/tests/test_gl_evalcoord2.cpp -ld3d11 -ldxgi -lgdi32 -luser32",
+    "executable_sha256": "a9720e0d45ce742395c07aedd37336958747f81d5d170eb7d28fb988c93eabec",
+    "guest_task_directory": "C:\\ProgramData\\osvgpu\\plan5-native-evalcoord2-158",
+    "guest_pid": 900,
+    "exit_code": 0,
+    "stdout": "PASS EvalCoord2 tensor orders, extrapolation, rational analytic normals, state, dispatch and list capture; backend pixels remain open",
+    "stderr": "",
+    "cleanup_pid": 7336,
+    "cleanup_exit_code": 0,
+    "cleanup_stdout": "TASK_DIRECTORY_REMOVED"
+  },
+  "scope": "Native Windows internal-context EvalCoord2 CPU fixture. This does not claim installed ICD routing, GPU execution, or backend pixel qualification.",
+  "evidence": "Qualification queue plan5-native-evalcoord2-158",
+  "supersedes_resource_qualification": "Historical run143 used vgpu-work.slice; this fresh run establishes required vgpuwork.slice membership without rewriting historical evidence.",
+  "resource_execution": {
+    "slice": "vgpuwork.slice",
+    "cpu_max": "1100000 100000",
+    "memory_max": "63303610368",
+    "build_cgroup": "0::/vgpuwork.slice/run-p1240178-i1282121.scope",
+    "native_cgroup": "0::/vgpuwork.slice/run-p1243107-i1243106.scope"
+  }
+}
