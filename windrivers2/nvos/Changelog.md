@@ -1,5 +1,13 @@
 # Changelog
 
+## OpenGL · Resource-backed ReadPixels core replay
+
+Commit timestamp: 2026-11-25T06:43:25+02:00 · 2026-11-25 06:43:25 EET (UTC+02:00) · `48dd376`
+
+Current-source Werror production and fixture builds and fresh private Wine replay passed the production ReadPixels core using a real window/DC, D3D11 swapchain, back buffer and staging texture with an internally constructed context. Independent byte oracles verified RGB/RGBA nonidentity scale/bias and alpha, row orientation, pack alignment/row length/skips, sentinel guards, rectangle rejection and reset identity. WARP was requested but DXGI reported GTX 470, so software-backend execution is unproven. Public WGL routing, native Windows GPU execution and complete transfer-format coverage remain open.
+
+Exact accepted test-only patch `0d68b1746a3e4d53b7ee30f245a5deec494fd14f1b74e545da014c1a247b4de7`; independent review `plan5-readback-review-089`, fresh current-source merger `plan5-readback-merge-093`. Review replayed both recorded base and landed PixelMap source. Null-pointer and invalid pack-span cases are outside this new fixture.
+
 ## OpenGL · Pixel-map tables and transfer lookup
 
 Commit timestamp: 2026-11-25T06:35:10+02:00 · 2026-11-25 06:35:10 EET (UTC+02:00) · `ed943de`

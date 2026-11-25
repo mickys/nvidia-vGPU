@@ -314,7 +314,7 @@
     {
       "api": "OpenGL",
       "name": "glReadPixels",
-      "description": "Read Pixels \u00b7 GL_VERSION_1_0 (x, y, width, height, format, type, pixels) Project evidence: A new client pack-span overflow guard rejects invalid addressing before backend setup. This replay skipped exact positive pack destination due unavailable backend; it does not establish native pixel readback. Project evidence: RGB/RGBA transfer code was added, but no actual drawable backend readback was independently replayed. Prior pack-span overflow guard evidence remains; native readback and full transfer coverage remain open."
+      "description": "Current-source Werror production and fixture builds and fresh private Wine replay passed the production ReadPixels core using a real window/DC, D3D11 swapchain, back buffer and staging texture with an internally constructed context. Independent byte oracles verified RGB/RGBA nonidentity scale/bias and alpha, row orientation, pack alignment/row length/skips, sentinel guards, rectangle rejection and reset identity. WARP was requested but DXGI reported GTX 470, so software-backend execution is unproven. Public WGL routing, native Windows GPU execution and complete transfer-format coverage remain open."
     },
     {
       "api": "OpenGL",
