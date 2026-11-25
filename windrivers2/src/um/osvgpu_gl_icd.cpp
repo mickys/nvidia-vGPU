@@ -2121,6 +2121,17 @@ void APIENTRY get_pointerv(GLenum name, GLvoid **value)
     }
 }
 
+GLint signed_color_query(GLfloat value)
+{
+    const double bounded = std::clamp(static_cast<double>(value), -1.0, 1.0);
+    if (std::isnan(bounded))
+        return 0;
+    // OpenGL 2.0, 6.1.2 and table 4.7: signed integer color state.
+    const double converted = (4294967295.0 * bounded - 1.0) / 2.0;
+    return static_cast<GLint>(std::clamp(std::round(converted),
+        static_cast<double>(INT_MIN), static_cast<double>(INT_MAX)));
+}
+
 template<typename Scalar>
 void APIENTRY get_state(GLenum name, Scalar *values)
 {
@@ -2205,7 +2216,7 @@ void APIENTRY get_state(GLenum name, Scalar *values)
     case GL_FOG_COLOR:
         for (unsigned i = 0; i < 4; ++i) {
             if constexpr (std::is_same_v<Scalar, GLint>)
-                store(i, static_cast<GLint>(static_cast<double>(current->fog.color[i]) * INT_MAX));
+                store(i, signed_color_query(current->fog.color[i]));
             else
                 store(i, current->fog.color[i]);
         }
@@ -2248,8 +2259,7 @@ void APIENTRY get_state(GLenum name, Scalar *values)
             const auto value = name == GL_CURRENT_RASTER_COLOR
                 ? current->raster_position.color[i] : current->scene_ambient[i];
             if constexpr (std::is_same_v<Scalar, GLint>) {
-                const auto bounded = std::clamp(static_cast<double>(value), -1.0, 1.0);
-                store(i, std::isnan(bounded) ? 0.0 : bounded * INT_MAX);
+                store(i, signed_color_query(value));
             } else {
                 store(i, value);
             }
@@ -2315,12 +2325,12 @@ void APIENTRY get_state(GLenum name, Scalar *values)
     }
     case GL_CURRENT_COLOR:
     case GL_COLOR_CLEAR_VALUE: {
-        if constexpr (!std::is_same_v<Scalar, GLint>) {
-            const GLfloat *color = name == GL_CURRENT_COLOR ? current->vertex_color : current->color;
-            for (unsigned i = 0; i < 4; ++i)
+        const GLfloat *color = name == GL_CURRENT_COLOR ? current->vertex_color : current->color;
+        for (unsigned i = 0; i < 4; ++i) {
+            if constexpr (std::is_same_v<Scalar, GLint>)
+                store(i, signed_color_query(color[i]));
+            else
                 store(i, color[i]);
-        } else {
-            set_error(GL_INVALID_ENUM);
         }
         break;
     }

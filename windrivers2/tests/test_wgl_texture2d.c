@@ -1016,6 +1016,63 @@ static void six_clip_planes(HMODULE dll)
     expect_error(GL_NO_ERROR);
 }
 
+static void color_state_integer_queries(void)
+{
+    void (APIENTRY *get_f)(GLenum, GLfloat *) = (void *)table->slots[262];
+    void (APIENTRY *fog_fv)(GLenum, const GLfloat *) = (void *)table->slots[154];
+    void (APIENTRY *model_fv)(GLenum, const GLfloat *) = (void *)table->slots[164];
+    void (APIENTRY *raster)(GLfloat, GLfloat, GLfloat) = (void *)table->slots[72];
+    const GLfloat ambient[4] = {-1.0f,-0.75f,-0.25f,1.0f};
+    const GLfloat fog[4] = {0.125f,0.375f,0.625f,0.875f};
+    const GLfloat raster_input[4] = {0.1875f,0.4375f,0.6875f,0.9375f};
+    const GLfloat expected_float[5][4] = {
+        {-1.0f,-0.5f,0.5f,1.0f},
+        {0.25f,0.5f,0.75f,1.0f},
+        {0.125f,0.375f,0.625f,0.875f},
+        {-1.0f,-0.75f,-0.25f,1.0f},
+        {0.1875f,0.4375f,0.6875f,0.9375f}
+    };
+    const GLenum pnames[5] = {GL_CURRENT_COLOR, GL_COLOR_CLEAR_VALUE,
+        GL_FOG_COLOR, GL_LIGHT_MODEL_AMBIENT, GL_CURRENT_RASTER_COLOR};
+    const GLint expected[5][4] = {
+        {INT_MIN,-1073741824,1073741823,INT_MAX},
+        {536870911,1073741823,1610612735,INT_MAX},
+        {268435455,805306367,1342177279,1879048191},
+        {INT_MIN,-1610612736,-536870912,INT_MAX},
+        {402653183,939524095,1476395007,2013265919}
+    };
+    CHECK(get_f && fog_fv && model_fv && raster);
+    color(-1.0f,-0.5f,0.5f,1.0f);
+    clear_color(0.25f,0.5f,0.75f,1.0f);
+    fog_fv(GL_FOG_COLOR, fog);
+    model_fv(GL_LIGHT_MODEL_AMBIENT, ambient);
+    /* Raster color captures a separate current color at a valid position. */
+    color(raster_input[0],raster_input[1],raster_input[2],raster_input[3]);
+    raster(0,0,0);
+    color(-1.0f,-0.5f,0.5f,1.0f);
+    for (unsigned p = 0; p < 5; ++p) {
+        GLfloat actual_float[5] = {9,9,9,9,9};
+        GLint actual_int[5] = {77,77,77,77,77};
+        get_f(pnames[p], actual_float);
+        CHECK(error() == GL_NO_ERROR);
+        get_int(pnames[p], actual_int);
+        CHECK(error() == GL_NO_ERROR);
+        for (unsigned i = 0; i < 4; ++i) {
+            CHECK(actual_float[i] == expected_float[p][i]);
+            CHECK(actual_int[i] == expected[p][i]);
+        }
+        CHECK(actual_int[4] == 77 && actual_float[4] == 9);
+    }
+    GLint current[4], clear[4], raster_color[4];
+    get_int(GL_CURRENT_COLOR, current);
+    get_int(GL_COLOR_CLEAR_VALUE, clear);
+    get_int(GL_CURRENT_RASTER_COLOR, raster_color);
+    CHECK(current[0] == INT_MIN && clear[0] == 536870911 &&
+          raster_color[0] == 402653183);
+    expect_error(GL_NO_ERROR);
+}
+
+
 static void lighting_dispatch(void)
 {
     /* Windows ICD ordinals, independent of the driver's enum. */
@@ -1299,6 +1356,7 @@ int main(int argc, char **argv)
     const BOOL reference_uploads = argc == 2 && !strcmp(argv[1], "--wgl-reference-list-uploads");
     const BOOL reference = reference_uploads || (argc == 2 && !strcmp(argv[1], "--wgl-reference"));
     CHECK(reference || argc == 3 || argc == 4);
+    const BOOL color_state_test = !reference && argc == 4 && !strcmp(argv[3], "--color-state-integers");
     const BOOL clip_test = !reference && argc == 4 && !strcmp(argv[3], "--clip-planes");
     const BOOL lighting_test = !reference && argc == 4 && !strcmp(argv[3], "--lighting");
     const BOOL texture_level_test = !reference && argc == 4 && !strcmp(argv[3], "--texture-level");
@@ -1306,7 +1364,7 @@ int main(int argc, char **argv)
     const BOOL rectangle_test = !reference && argc == 4 && !strcmp(argv[3], "--rectangles");
     const BOOL lifetime = !reference && argc == 4 && !strcmp(argv[3], "--shared-lifetime");
     const BOOL list_uploads = !reference && argc == 4 && !strcmp(argv[3], "--list-uploads");
-    CHECK(argc != 4 || lifetime || list_uploads || rectangle_test || rectangle_state_test || lighting_test || texture_level_test || clip_test);
+    CHECK(argc != 4 || lifetime || list_uploads || rectangle_test || rectangle_state_test || lighting_test || texture_level_test || clip_test || color_state_test);
     const BOOL pixels = reference || !strcmp(argv[2], "--pixels");
     CHECK(pixels || !strcmp(argv[2], "--state"));
 
@@ -1389,7 +1447,8 @@ int main(int argc, char **argv)
 #define SELECT(ctx) do { table = DrvSetContext(dc, ctx, NULL); CHECK(table && table->count == 336); } while (0)
 
     SELECT(a);
-    if (rectangle_test || rectangle_state_test || lighting_test || clip_test) {
+    if (rectangle_test || rectangle_state_test || lighting_test || clip_test || color_state_test) {
+        if (color_state_test) color_state_integer_queries();
         if (clip_test) six_clip_planes(dll);
         if (lighting_test) lighting_dispatch();
         if (rectangle_test) rectangles();
@@ -1400,7 +1459,7 @@ int main(int argc, char **argv)
         ReleaseDC(window, dc);
         DestroyWindow(window);
         FreeLibrary(dll);
-        puts(clip_test ? "PASS six clip planes" : lighting_test ? "PASS lighting dispatch" : rectangle_test ? "PASS rectangle dispatch" : "PASS rectangle state dispatch");
+        puts(color_state_test ? "PASS color state integer queries" : clip_test ? "PASS six clip planes" : lighting_test ? "PASS lighting dispatch" : rectangle_test ? "PASS rectangle dispatch" : "PASS rectangle state dispatch");
         return 0;
     }
     exact_texcoord_slots();
