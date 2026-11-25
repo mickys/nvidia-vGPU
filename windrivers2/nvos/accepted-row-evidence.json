@@ -1010,6 +1010,11 @@
       "api": "Direct3D 10",
       "name": "D3D10 CheckCounter capability-query offline profile",
       "description": "Current-source Werror SDK/WDK UMD DLL and focused fixture builds passed; private Wine replay passed 376 checks through typed D3D10/10.1/11 callback tables. All 18 optional runtime-defined counter IDs return DXGI_DDI_ERR_UNSUPPORTED; identifiers outside the range, including unadvertised device-dependent IDs, return E_INVALIDARG. The query preserves output buffers and canaries on failure, remains safe after device loss, and handles an absent callback. CheckCounterInfo still advertises zero counters. The full UMD draw/lifetime regression passed. The original-base and invalid-ID misclassification negatives exited 3 at their intended assertions. This checks only the no-counter capability-query error contract; no counter measurement, D3D11 admission, native guest, runtime-created device or physical GPU behavior is qualified."
+    },
+    {
+      "api": "Vulkan",
+      "name": "Vulkan transfer command callback offline profile",
+      "description": "Current-source Werror production ICD, public and direct fixtures, C6 callback fixture, KMD object and wire tests built. The guarded host byte oracle passed 28,680 cases; private Wine public, C6 and direct-loader replays each exited 0. The single synchronous transfer-queue profile records vkCmdUpdateBuffer data at record time, supports bounded update/fill chunks, orders copy/update/fill/barrier commands, validates supported transfer/host stages and buffer ranges, and exposes maintenance1 trim for eagerly freed command-pool storage. Staging is prepared before writes; transport failures after work starts latch device loss. These are callback-model and offline CPU/Wine results. Public physical-device discovery remains closed. Native KMD behavior, GPU cache coherency, installed ICD operation, native applications and physical GPU behavior are unqualified."
     }
   ]
 }

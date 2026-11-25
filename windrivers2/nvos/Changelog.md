@@ -1,5 +1,13 @@
 # Changelog
 
+## Vulkan · bounded transfer command recording
+
+Commit timestamp: 2026-11-25T21:17:18+02:00 · 2026-11-25 21:17:18 EET (UTC+02:00) · `01b0503`
+
+Integrated the reviewed transfer-command increment on the accepted buffer-memory, byte-encoder and synchronization chain. Current-source Werror production ICD, public/direct fixtures, C6 callback fixture, KMD object and wire tests built. The guarded host byte oracle passed 28,680 cases; private Wine public, C6 and direct-loader replays exited zero. The single synchronous transfer queue records update payload bytes at command-record time, orders copy/update/fill/barrier work, enforces bounded updates and supported transfer/host barrier ranges, and exposes maintenance1 trim for eagerly freed pool storage. Staging is completed before destination writes; post-start transport failure latches device loss. This is callback-model evidence only: public physical-device discovery remains closed, and native KMD, GPU cache coherency, installed ICD, native application and physical GPU behavior are unqualified.
+
+Exact patch `247ccf145c9c495e6dccc8fc0f108a5f8095d7aa00481fc4ca091c19f1132a66`; independent review `plan5-vulkan-transfer-review-355`; current-source integration `plan5-vulkan-transfer-merge-357`.
+
 ## Direct3D 10 · CheckCounter error contract
 
 Commit timestamp: 2026-11-25T21:09:48+02:00 · 2026-11-25 21:09:48 EET (UTC+02:00) · `31905a6`
