@@ -45,7 +45,7 @@ struct VkInstance_T {
 struct VkDevice_T;
 struct VkBuffer_T;
 struct VkDeviceMemory_T;
-enum class osvgpu_recorded_command_type { copy, update, fill, barrier };
+enum class osvgpu_recorded_command_type { copy, update, fill, barrier, execute };
 struct osvgpu_pending_staging;
 struct VkRecordedCommand {
     VkRecordedCommand *next;
@@ -61,6 +61,8 @@ struct VkRecordedCommand {
     uint32_t memory_barrier_count, buffer_barrier_count;
     VkMemoryBarrier *memory_barriers;
     VkBufferMemoryBarrier *buffer_barriers;
+    VkCommandBuffer *secondary_buffers;
+    uint32_t secondary_count;
     D3DKMT_HANDLE staged_allocation;
     void *staged_backing;
     UINT staged_bytes;
@@ -138,6 +140,9 @@ struct VkCommandBuffer_T {
     bool live, bad_command;
     VkResult recording_error;
     osvgpu_command_state state;
+    VkCommandBufferLevel level;
+    VkCommandBufferUsageFlags usage;
+    bool submitted_once;
     VkRecordedCommand *commands;
 };
 struct VkDevice_T {
@@ -242,6 +247,7 @@ static void free_recorded_commands(VkCommandBuffer buffer)
         free_command_storage(buffer->pool, command->payload);
         free_command_storage(buffer->pool, command->memory_barriers);
         free_command_storage(buffer->pool, command->buffer_barriers);
+        free_command_storage(buffer->pool, command->secondary_buffers);
         command->~VkRecordedCommand();
         free_command_storage(buffer->pool, command);
         command = next;
@@ -1290,6 +1296,34 @@ static VKAPI_ATTR VkResult VKAPI_CALL create_command_pool(VkDevice device,
     return VK_SUCCESS;
 }
 
+// Secondary handles are retained by recorded execute commands. Resetting,
+// re-recording, or freeing a secondary invalidates every recording that refers
+// to it. Scan the device's live pools so the relation remains safe across pools.
+static void invalidate_secondary_dependents(VkDevice device, VkCommandBuffer secondary,
+    VkCommandBuffer except = VK_NULL_HANDLE)
+{
+    if (!device || !secondary) return;
+    for (VkCommandPool pool = device->command_pools; pool; pool = pool->next) {
+        for (VkCommandBuffer primary = pool->buffers; primary; primary = primary->next) {
+            if (primary == secondary || primary == except ||
+                primary->level != VK_COMMAND_BUFFER_LEVEL_PRIMARY ||
+                primary->state == osvgpu_command_state::initial ||
+                primary->state == osvgpu_command_state::invalid) continue;
+            for (VkRecordedCommand *command = primary->commands; command;
+                 command = command->next) {
+                if (command->type != osvgpu_recorded_command_type::execute) continue;
+                for (uint32_t i = 0; i < command->secondary_count; ++i) {
+                    if (command->secondary_buffers[i] == secondary) {
+                        primary->state = osvgpu_command_state::invalid;
+                        break;
+                    }
+                }
+                if (primary->state == osvgpu_command_state::invalid) break;
+            }
+        }
+    }
+}
+
 static VKAPI_ATTR void VKAPI_CALL destroy_command_pool(VkDevice device,
     VkCommandPool pool, const VkAllocationCallbacks *)
 {
@@ -1301,6 +1335,8 @@ static VKAPI_ATTR void VKAPI_CALL destroy_command_pool(VkDevice device,
     VkCommandBuffer buffer = pool->buffers;
     while (buffer) {
         VkCommandBuffer next = buffer->next;
+        if (buffer->level == VK_COMMAND_BUFFER_LEVEL_SECONDARY)
+            invalidate_secondary_dependents(device, buffer);
         free_recorded_commands(buffer);
         free_vulkan_object(buffer, pool->allocator);
         buffer = next;
@@ -1317,7 +1353,9 @@ static VKAPI_ATTR VkResult VKAPI_CALL allocate_command_buffers(VkDevice device,
         for (uint32_t i = 0; i < info->commandBufferCount; ++i) out[i] = VK_NULL_HANDLE;
     if (!device || !info || info->sType != VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO ||
         info->pNext || !info->commandPool || info->commandPool->owner != device ||
-        !info->commandPool->live || info->level != VK_COMMAND_BUFFER_LEVEL_PRIMARY ||
+        !info->commandPool->live ||
+        (info->level != VK_COMMAND_BUFFER_LEVEL_PRIMARY &&
+            info->level != VK_COMMAND_BUFFER_LEVEL_SECONDARY) ||
         !info->commandBufferCount)
         return VK_ERROR_INITIALIZATION_FAILED;
     VkCommandPool pool = info->commandPool;
@@ -1331,6 +1369,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL allocate_command_buffers(VkDevice device,
         buffer->owner = device;
         buffer->pool = pool;
         buffer->live = true;
+        buffer->level = info->level;
         buffer->state = osvgpu_command_state::initial;
         buffer->next = pool->buffers;
         pool->buffers = buffer;
@@ -1361,6 +1400,8 @@ static VKAPI_ATTR void VKAPI_CALL free_command_buffers(VkDevice device,
         auto **link = &pool->buffers;
         while (*link && *link != buffer) link = &(*link)->next;
         if (*link != buffer) continue;
+        if (buffer->level == VK_COMMAND_BUFFER_LEVEL_SECONDARY)
+            invalidate_secondary_dependents(device, buffer);
         *link = buffer->next;
         free_recorded_commands(buffer);
         free_vulkan_object(buffer, pool->allocator);
@@ -1372,10 +1413,14 @@ static VKAPI_ATTR void VKAPI_CALL free_command_buffers(VkDevice device,
 // Vulkan requires external host synchronization and no pending buffers here.
 static void reset_recording(VkCommandBuffer_T &buffer)
 {
+    if (buffer.level == VK_COMMAND_BUFFER_LEVEL_SECONDARY)
+        invalidate_secondary_dependents(buffer.owner, &buffer);
     free_recorded_commands(&buffer);
     buffer.bad_command = false;
     buffer.recording_error = VK_SUCCESS;
     buffer.state = osvgpu_command_state::initial;
+    buffer.usage = 0;
+    buffer.submitted_once = false;
 }
 
 static VKAPI_ATTR VkResult VKAPI_CALL reset_command_pool(VkDevice device,
@@ -1414,12 +1459,27 @@ static VKAPI_ATTR VkResult VKAPI_CALL begin_command_buffer(VkCommandBuffer buffe
 {
     if (!buffer || !buffer->live || !info ||
         info->sType != VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO || info->pNext ||
-        info->flags || info->pInheritanceInfo ||
+        (info->flags & ~(VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT |
+            VK_COMMAND_BUFFER_USAGE_RENDER_PASS_CONTINUE_BIT |
+            VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT)) ||
+        (info->flags & VK_COMMAND_BUFFER_USAGE_RENDER_PASS_CONTINUE_BIT) ||
+        ((info->flags & (VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT |
+            VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT)) ==
+            (VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT |
+             VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT) &&
+            buffer->level == VK_COMMAND_BUFFER_LEVEL_PRIMARY) ||
+        (buffer->level == VK_COMMAND_BUFFER_LEVEL_SECONDARY &&
+            (!info->pInheritanceInfo ||
+             info->pInheritanceInfo->sType != VK_STRUCTURE_TYPE_COMMAND_BUFFER_INHERITANCE_INFO ||
+             info->pInheritanceInfo->pNext || info->pInheritanceInfo->occlusionQueryEnable ||
+             info->pInheritanceInfo->queryFlags ||
+             info->pInheritanceInfo->pipelineStatistics)) ||
         buffer->state == osvgpu_command_state::recording ||
         (buffer->state != osvgpu_command_state::initial &&
          !(buffer->pool->flags & VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT)))
         return VK_ERROR_INITIALIZATION_FAILED;
     reset_recording(*buffer);
+    buffer->usage = info->flags;
     buffer->state = osvgpu_command_state::recording;
     return VK_SUCCESS;
 }
@@ -1446,6 +1506,58 @@ static bool command_buffer_recording(VkCommandBuffer buffer)
 {
     return buffer && buffer->live && buffer->owner && buffer->pool &&
         buffer->pool->live && buffer->state == osvgpu_command_state::recording;
+}
+
+static VKAPI_ATTR void VKAPI_CALL cmd_execute_commands(VkCommandBuffer primary,
+    uint32_t count, const VkCommandBuffer *secondaries)
+{
+    if (!command_buffer_recording(primary) ||
+        primary->level != VK_COMMAND_BUFFER_LEVEL_PRIMARY || !count || !secondaries) {
+        if (primary && primary->state == osvgpu_command_state::recording)
+            primary->bad_command = true;
+        return;
+    }
+    for (uint32_t i = 0; i < count; ++i) {
+        VkCommandBuffer secondary = secondaries[i];
+        if (!secondary || !secondary->live || secondary->owner != primary->owner ||
+            !secondary->pool || !secondary->pool->live ||
+            secondary->pool->owner != primary->owner ||
+            secondary->level != VK_COMMAND_BUFFER_LEVEL_SECONDARY ||
+            secondary->state != osvgpu_command_state::executable ||
+            (secondary->usage & VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT &&
+                secondary->submitted_once)) {
+            primary->bad_command = true;
+            return;
+        }
+        if (!(secondary->usage & VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT)) {
+            for (uint32_t j = 0; j < i; ++j)
+                if (secondaries[j] == secondary) {
+                    primary->bad_command = true;
+                    return;
+                }
+        }
+    }
+    auto *command = allocate_recorded_command(primary,
+        osvgpu_recorded_command_type::execute);
+    if (!command) return;
+    const size_t bytes = static_cast<size_t>(count) * sizeof(VkCommandBuffer);
+    command->secondary_buffers = static_cast<VkCommandBuffer *>(allocate_command_storage(
+        primary->pool, bytes, alignof(VkCommandBuffer)));
+    if (!command->secondary_buffers) {
+        auto **link = &primary->commands;
+        while (*link && *link != command) link = &(*link)->next;
+        if (*link == command) *link = command->next;
+        command->~VkRecordedCommand();
+        free_command_storage(primary->pool, command);
+        primary->bad_command = true;
+        primary->recording_error = VK_ERROR_OUT_OF_HOST_MEMORY;
+        return;
+    }
+    std::memcpy(command->secondary_buffers, secondaries, bytes);
+    command->secondary_count = count;
+    for (uint32_t i = 0; i < count; ++i)
+        if (!(secondaries[i]->usage & VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT))
+            invalidate_secondary_dependents(primary->owner, secondaries[i], primary);
 }
 
 static VKAPI_ATTR void VKAPI_CALL cmd_copy_buffer(VkCommandBuffer buffer,
@@ -1757,14 +1869,39 @@ static VkResult prepare_staged_command(VkDevice device, VkRecordedCommand *comma
     return VK_SUCCESS;
 }
 
+static void release_staged_stream(VkDevice device, VkCommandBuffer buffer)
+{
+    for (VkRecordedCommand *command = buffer->commands; command; command = command->next) {
+        if (command->type == osvgpu_recorded_command_type::execute) {
+            for (uint32_t i = 0; i < command->secondary_count; ++i)
+                release_staged_stream(device, command->secondary_buffers[i]);
+        } else release_staged_command(device, command);
+    }
+}
+
 static void release_all_staged_commands(VkDevice device, uint32_t count,
     const VkSubmitInfo *submits)
 {
     for (uint32_t i = 0; i < count; ++i)
         for (uint32_t j = 0; j < submits[i].commandBufferCount; ++j)
-            for (VkRecordedCommand *command = submits[i].pCommandBuffers[j]->commands;
-                 command; command = command->next)
-                release_staged_command(device, command);
+            release_staged_stream(device, submits[i].pCommandBuffers[j]);
+}
+
+static VkResult prepare_staged_stream(VkDevice device, VkCommandBuffer buffer)
+{
+    for (VkRecordedCommand *command = buffer->commands; command; command = command->next) {
+        if (command->type == osvgpu_recorded_command_type::execute) {
+            for (uint32_t i = 0; i < command->secondary_count; ++i) {
+                const VkResult result = prepare_staged_stream(device,
+                    command->secondary_buffers[i]);
+                if (result != VK_SUCCESS) return result;
+            }
+        } else {
+            const VkResult result = prepare_staged_command(device, command);
+            if (result != VK_SUCCESS) return result;
+        }
+    }
+    return VK_SUCCESS;
 }
 
 static VkResult prepare_all_staged_commands(VkDevice device, uint32_t count,
@@ -1772,13 +1909,10 @@ static VkResult prepare_all_staged_commands(VkDevice device, uint32_t count,
 {
     for (uint32_t i = 0; i < count; ++i)
         for (uint32_t j = 0; j < submits[i].commandBufferCount; ++j)
-            for (VkRecordedCommand *command = submits[i].pCommandBuffers[j]->commands;
-                 command; command = command->next) {
-                const VkResult result = prepare_staged_command(device, command);
-                if (result != VK_SUCCESS) {
-                    release_all_staged_commands(device, count, submits);
-                    return result;
-                }
+            if (const VkResult result = prepare_staged_stream(device,
+                    submits[i].pCommandBuffers[j]); result != VK_SUCCESS) {
+                release_all_staged_commands(device, count, submits);
+                return result;
             }
     return VK_SUCCESS;
 }
@@ -1822,6 +1956,131 @@ static NTSTATUS execute_staged_command(VkDevice device, VkRecordedCommand *comma
         completed += chunk;
     }
     return STATUS_SUCCESS;
+}
+
+static NTSTATUS execute_command_stream(VkDevice device, VkCommandBuffer buffer)
+{
+    for (VkRecordedCommand *command = buffer->commands; command; command = command->next) {
+        if (command->type == osvgpu_recorded_command_type::execute) {
+            for (uint32_t i = 0; i < command->secondary_count; ++i) {
+                const NTSTATUS status = execute_command_stream(device,
+                    command->secondary_buffers[i]);
+                if (status != STATUS_SUCCESS) return status;
+            }
+            continue;
+        }
+        NTSTATUS status = STATUS_SUCCESS;
+        if (command->type == osvgpu_recorded_command_type::copy) {
+            for (uint32_t r = 0; r < command->region_count && status == STATUS_SUCCESS; ++r) {
+                const auto &region = command->regions[r];
+                VkDeviceSize completed = 0;
+                while (completed < region.size) {
+                    const VkDeviceSize left = region.size - completed;
+                    const UINT chunk = static_cast<UINT>(left > 65472 ? 65472 : left);
+                    const VkDeviceSize source_offset = region.srcOffset + completed;
+                    const VkDeviceSize destination_offset = region.dstOffset + completed;
+                    if (source_offset > UINT_MAX || destination_offset > UINT_MAX) {
+                        status = STATUS_INVALID_PARAMETER;
+                        break;
+                    }
+                    status = osvgpu_submit_wddm_buffer_copy(device->transfer->backend,
+                        transfer_calls(), command->source->allocation,
+                        static_cast<UINT>(command->source->size),
+                        command->destination->allocation,
+                        static_cast<UINT>(command->destination->size),
+                        static_cast<UINT>(source_offset),
+                        static_cast<UINT>(destination_offset), chunk);
+                    if (status != STATUS_SUCCESS) break;
+                    completed += chunk;
+                }
+            }
+        } else if (command->type == osvgpu_recorded_command_type::update ||
+            command->type == osvgpu_recorded_command_type::fill) {
+            status = execute_staged_command(device, command);
+            release_staged_command(device, command);
+        } else {
+            MemoryBarrier();
+        }
+        if (status != STATUS_SUCCESS) return status;
+    }
+    return STATUS_SUCCESS;
+}
+
+static bool validate_recorded_stream(VkDevice device, VkCommandBuffer buffer)
+{
+    for (VkRecordedCommand *command = buffer->commands; command; command = command->next) {
+        if (command->type == osvgpu_recorded_command_type::execute) {
+            if (!command->secondary_count || !command->secondary_buffers) return false;
+            for (uint32_t i = 0; i < command->secondary_count; ++i) {
+                VkCommandBuffer secondary = command->secondary_buffers[i];
+                if (!secondary || !secondary->live || secondary->owner != device ||
+                    !secondary->pool || !secondary->pool->live ||
+                    secondary->level != VK_COMMAND_BUFFER_LEVEL_SECONDARY ||
+                    secondary->state != osvgpu_command_state::executable ||
+                    (secondary->usage & VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT &&
+                        secondary->submitted_once) ||
+                    !validate_recorded_stream(device, secondary)) return false;
+            }
+            continue;
+        }
+        auto valid_destination = [device](VkBuffer destination) {
+            return destination && destination->owner == device && destination->live &&
+                !destination->destroy_requested && destination->memory &&
+                !destination->memory->freed && destination->allocation &&
+                (destination->usage & VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+        };
+        if (command->type == osvgpu_recorded_command_type::copy) {
+            auto *source = command->source;
+            auto *destination = command->destination;
+            if (!source || !destination || !source->live || !destination->live ||
+                source->owner != device || destination->owner != device ||
+                source->destroy_requested || destination->destroy_requested ||
+                !source->memory || !destination->memory || source->memory->freed ||
+                destination->memory->freed || !source->allocation ||
+                !destination->allocation) return false;
+            for (uint32_t i = 0; i < command->region_count; ++i) {
+                const auto &region = command->regions[i];
+                if (source->memory == destination->memory) {
+                    const VkDeviceSize sb = source->memory_offset + region.srcOffset;
+                    const VkDeviceSize db = destination->memory_offset + region.dstOffset;
+                    if (sb < db + region.size && db < sb + region.size) return false;
+                }
+            }
+        } else if (command->type == osvgpu_recorded_command_type::update ||
+            command->type == osvgpu_recorded_command_type::fill) {
+            if (!valid_destination(command->destination) ||
+                command->offset > command->destination->size ||
+                command->size > command->destination->size - command->offset ||
+                (command->type == osvgpu_recorded_command_type::update &&
+                    (!command->payload || !command->size))) return false;
+        } else if (command->type == osvgpu_recorded_command_type::barrier) {
+            for (uint32_t i = 0; i < command->buffer_barrier_count; ++i) {
+                VkBuffer b = command->buffer_barriers[i].buffer;
+                if (!b || b->owner != device || !b->live || b->destroy_requested ||
+                    !b->memory || b->memory->freed || !b->allocation) return false;
+            }
+        } else return false;
+    }
+    return true;
+}
+
+static void mark_one_time_stream_submitted(VkCommandBuffer buffer)
+{
+    for (VkRecordedCommand *command = buffer->commands; command; command = command->next) {
+        if (command->type != osvgpu_recorded_command_type::execute) continue;
+        for (uint32_t i = 0; i < command->secondary_count; ++i) {
+            VkCommandBuffer secondary = command->secondary_buffers[i];
+            if (secondary->usage & VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT) {
+                secondary->submitted_once = true;
+                secondary->state = osvgpu_command_state::invalid;
+                invalidate_secondary_dependents(secondary->owner, secondary);
+            }
+        }
+    }
+    if (buffer->usage & VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT) {
+        buffer->submitted_once = true;
+        buffer->state = osvgpu_command_state::invalid;
+    }
 }
 
 static VKAPI_ATTR VkResult VKAPI_CALL queue_submit(VkQueue queue, uint32_t count,
@@ -1889,7 +2148,10 @@ static VKAPI_ATTR VkResult VKAPI_CALL queue_submit(VkQueue queue, uint32_t count
             auto *buffer = batch.pCommandBuffers[j];
             if (!buffer || !buffer->live || buffer->owner != device || !buffer->pool ||
                 buffer->pool->owner != device || !buffer->pool->live ||
-                buffer->state != osvgpu_command_state::executable)
+                buffer->level != VK_COMMAND_BUFFER_LEVEL_PRIMARY ||
+                buffer->state != osvgpu_command_state::executable ||
+                ((buffer->usage & VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT) &&
+                    buffer->submitted_once) || !validate_recorded_stream(device, buffer))
             {
                 valid = false;
                 break;
@@ -1897,65 +2159,11 @@ static VKAPI_ATTR VkResult VKAPI_CALL queue_submit(VkQueue queue, uint32_t count
             for (uint32_t prior_batch = 0; prior_batch <= i && valid; ++prior_batch) {
                 const uint32_t limit = prior_batch == i ? j : submits[prior_batch].commandBufferCount;
                 for (uint32_t prior_index = 0; prior_index < limit; ++prior_index)
-                    if (submits[prior_batch].pCommandBuffers[prior_index] == buffer) {
+                    if (submits[prior_batch].pCommandBuffers[prior_index] == buffer &&
+                        !(buffer->usage & VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT)) {
                         valid = false;
                         break;
                     }
-            }
-            for (auto *command = buffer->commands; command && valid; command = command->next) {
-                auto valid_destination = [](VkBuffer destination, VkDevice device_owner) {
-                    return destination && destination->owner == device_owner &&
-                        destination->live && !destination->destroy_requested &&
-                        destination->memory && !destination->memory->freed &&
-                        destination->allocation &&
-                        (destination->usage & VK_BUFFER_USAGE_TRANSFER_DST_BIT);
-                };
-                if (command->type == osvgpu_recorded_command_type::copy) {
-                    auto *source = command->source;
-                    auto *destination = command->destination;
-                    if (!source || !destination || !source->live || !destination->live ||
-                        source->owner != device || destination->owner != device ||
-                        source->destroy_requested || destination->destroy_requested ||
-                        !source->memory || !destination->memory || source->memory->freed ||
-                        destination->memory->freed || !source->allocation ||
-                        !destination->allocation) {
-                        valid = false;
-                        break;
-                    }
-                    for (uint32_t a = 0; a < command->region_count; ++a) {
-                        const auto &region = command->regions[a];
-                        if (source->memory == destination->memory) {
-                            const VkDeviceSize source_begin = source->memory_offset + region.srcOffset;
-                            const VkDeviceSize destination_begin = destination->memory_offset + region.dstOffset;
-                            if (source_begin < destination_begin + region.size &&
-                                destination_begin < source_begin + region.size) {
-                                valid = false;
-                                break;
-                            }
-                        }
-                    }
-                } else if (command->type == osvgpu_recorded_command_type::update ||
-                    command->type == osvgpu_recorded_command_type::fill) {
-                    if (!valid_destination(command->destination, device) ||
-                        command->offset > command->destination->size ||
-                        command->size > command->destination->size - command->offset ||
-                        (command->type == osvgpu_recorded_command_type::update &&
-                            (!command->payload || !command->size))) {
-                        valid = false;
-                        break;
-                    }
-                } else {
-                    for (uint32_t a = 0; a < command->buffer_barrier_count; ++a) {
-                        VkBuffer barrier_buffer = command->buffer_barriers[a].buffer;
-                        if (!barrier_buffer || barrier_buffer->owner != device ||
-                            !barrier_buffer->live || barrier_buffer->destroy_requested ||
-                            !barrier_buffer->memory || barrier_buffer->memory->freed ||
-                            !barrier_buffer->allocation) {
-                            valid = false;
-                            break;
-                        }
-                    }
-                }
             }
         }
         if (!valid) break;
@@ -1993,48 +2201,9 @@ static VKAPI_ATTR VkResult VKAPI_CALL queue_submit(VkQueue queue, uint32_t count
 
         for (uint32_t j = 0; j < batch.commandBufferCount; ++j) {
             auto *buffer = batch.pCommandBuffers[j];
-            for (auto *command = buffer->commands; command; command = command->next) {
-                NTSTATUS status = STATUS_SUCCESS;
-                if (command->type == osvgpu_recorded_command_type::copy) {
-                    for (uint32_t r = 0; r < command->region_count &&
-                            status == STATUS_SUCCESS; ++r) {
-                        const auto &region = command->regions[r];
-                        VkDeviceSize completed = 0;
-                        while (completed < region.size) {
-                            const VkDeviceSize left = region.size - completed;
-                            const UINT chunk = static_cast<UINT>(left > 65472 ? 65472 : left);
-                            const VkDeviceSize source_offset = region.srcOffset + completed;
-                            const VkDeviceSize destination_offset = region.dstOffset + completed;
-                            if (source_offset > UINT_MAX || destination_offset > UINT_MAX) {
-                                status = STATUS_INVALID_PARAMETER;
-                                break;
-                            }
-                            status = osvgpu_submit_wddm_buffer_copy(
-                                device->transfer->backend, transfer_calls(),
-                                command->source->allocation,
-                                static_cast<UINT>(command->source->size),
-                                command->destination->allocation,
-                                static_cast<UINT>(command->destination->size),
-                                static_cast<UINT>(source_offset),
-                                static_cast<UINT>(destination_offset), chunk);
-                            if (status != STATUS_SUCCESS) break;
-                            completed += chunk;
-                        }
-                    }
-                } else if (command->type == osvgpu_recorded_command_type::update ||
-                    command->type == osvgpu_recorded_command_type::fill) {
-                    status = execute_staged_command(device, command);
-                    release_staged_command(device, command);
-                } else {
-                    // This backend waits synchronously for every preceding transfer.
-                    // The memory barrier is therefore a real sequencing point and
-                    // the CPU fence orders coherent host accesses around it.
-                    MemoryBarrier();
-                }
-                if (status != STATUS_SUCCESS)
-                    return fail_submission_after_work(device, submit_fence,
-                        count, submits);
-            }
+            const NTSTATUS status = execute_command_stream(device, buffer);
+            if (status != STATUS_SUCCESS)
+                return fail_submission_after_work(device, submit_fence, count, submits);
         }
         AcquireSRWLockExclusive(&device->sync_lock);
         for (uint32_t j = 0; j < batch.signalSemaphoreCount; ++j)
@@ -2042,6 +2211,10 @@ static VKAPI_ATTR VkResult VKAPI_CALL queue_submit(VkQueue queue, uint32_t count
         WakeAllConditionVariable(&device->sync_changed);
         ReleaseSRWLockExclusive(&device->sync_lock);
     }
+
+    for (uint32_t i = 0; i < count; ++i)
+        for (uint32_t j = 0; j < submits[i].commandBufferCount; ++j)
+            mark_one_time_stream_submitted(submits[i].pCommandBuffers[j]);
 
     AcquireSRWLockExclusive(&device->sync_lock);
     if (submit_fence) {
@@ -2341,6 +2514,8 @@ static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL get_device_proc_addr(
         return reinterpret_cast<PFN_vkVoidFunction>(cmd_fill_buffer);
     if (!std::strcmp(name, "vkCmdPipelineBarrier"))
         return reinterpret_cast<PFN_vkVoidFunction>(cmd_pipeline_barrier);
+    if (!std::strcmp(name, "vkCmdExecuteCommands"))
+        return reinterpret_cast<PFN_vkVoidFunction>(cmd_execute_commands);
     if (!std::strcmp(name, "vkEndCommandBuffer"))
         return reinterpret_cast<PFN_vkVoidFunction>(end_command_buffer);
     if (!std::strcmp(name, "vkQueueWaitIdle"))
@@ -2460,6 +2635,7 @@ vk_icdGetInstanceProcAddr(VkInstance instance, const char *name)
     PROC(vkCmdUpdateBuffer, cmd_update_buffer);
     PROC(vkCmdFillBuffer, cmd_fill_buffer);
     PROC(vkCmdPipelineBarrier, cmd_pipeline_barrier);
+    PROC(vkCmdExecuteCommands, cmd_execute_commands);
     PROC(vkEndCommandBuffer, end_command_buffer);
     PROC(vkQueueWaitIdle, queue_wait_idle);
     PROC(vkDeviceWaitIdle, device_wait_idle);

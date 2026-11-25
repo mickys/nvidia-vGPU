@@ -43,6 +43,7 @@ static unsigned char cpu_mapping[osvgpu_probe_buffer_bytes];
 struct device_allocator_state { UINT allocated, freed; };
 static bool buffer_api_mode, fail_buffer_destroy, invalid_buffer_destroy, partial_buffer_create;
 static bool fail_device_allocation;
+static int device_allocation_fail_countdown = -1;
 struct api_resource { D3DKMT_HANDLE handle; unsigned char *backing; UINT bytes; bool live; };
 static api_resource api_resources[64];
 static UINT api_resource_count;
@@ -100,6 +101,11 @@ static VKAPI_ATTR void *VKAPI_CALL device_allocate(void *context, size_t bytes,
         scope == VK_SYSTEM_ALLOCATION_SCOPE_COMMAND) && alignment <= alignof(void *));
     ++static_cast<device_allocator_state *>(context)->allocated;
     if (fail_device_allocation) return nullptr;
+    if (device_allocation_fail_countdown == 0) {
+        device_allocation_fail_countdown = -1;
+        return nullptr;
+    }
+    if (device_allocation_fail_countdown > 0) --device_allocation_fail_countdown;
     return std::malloc(bytes);
 }
 static VKAPI_ATTR void VKAPI_CALL device_free(void *context, void *memory)
@@ -492,6 +498,8 @@ static void test_public_buffer_memory(PFN_vkGetInstanceProcAddr gipa,
         gdpa(device, "vkDestroyCommandPool"));
     const auto allocate_commands = reinterpret_cast<PFN_vkAllocateCommandBuffers>(
         gdpa(device, "vkAllocateCommandBuffers"));
+    const auto release_commands = reinterpret_cast<PFN_vkFreeCommandBuffers>(
+        gdpa(device, "vkFreeCommandBuffers"));
     const auto begin = reinterpret_cast<PFN_vkBeginCommandBuffer>(gdpa(device, "vkBeginCommandBuffer"));
     const auto reset_buffer = reinterpret_cast<PFN_vkResetCommandBuffer>(
         gdpa(device, "vkResetCommandBuffer"));
@@ -500,6 +508,8 @@ static void test_public_buffer_memory(PFN_vkGetInstanceProcAddr gipa,
     const auto fill = reinterpret_cast<PFN_vkCmdFillBuffer>(gdpa(device, "vkCmdFillBuffer"));
     const auto pipeline_barrier = reinterpret_cast<PFN_vkCmdPipelineBarrier>(
         gdpa(device, "vkCmdPipelineBarrier"));
+    const auto execute_commands = reinterpret_cast<PFN_vkCmdExecuteCommands>(
+        gdpa(device, "vkCmdExecuteCommands"));
     const auto trim_pool = reinterpret_cast<PFN_vkTrimCommandPoolKHR>(
         gdpa(device, "vkTrimCommandPoolKHR"));
     const auto end = reinterpret_cast<PFN_vkEndCommandBuffer>(gdpa(device, "vkEndCommandBuffer"));
@@ -513,8 +523,8 @@ static void test_public_buffer_memory(PFN_vkGetInstanceProcAddr gipa,
     const auto destroy_semaphore = reinterpret_cast<PFN_vkDestroySemaphore>(gdpa(device, "vkDestroySemaphore"));
     assert(create_buffer && destroy_buffer && get_requirements && allocate_memory && free_memory &&
         bind_memory && map_memory && unmap_memory && flush && invalidate && get_queue &&
-        create_pool && destroy_pool && allocate_commands && begin && reset_buffer && copy &&
-        update && fill && pipeline_barrier && trim_pool && end && submit &&
+        create_pool && destroy_pool && allocate_commands && release_commands && begin && reset_buffer && copy &&
+        update && fill && pipeline_barrier && execute_commands && trim_pool && end && submit &&
         create_fence && destroy_fence && get_fence_status && reset_fences && wait_for_fences &&
         create_semaphore && destroy_semaphore);
     const char *device_commands[] = {"vkCreateBuffer", "vkDestroyBuffer",
@@ -524,6 +534,7 @@ static void test_public_buffer_memory(PFN_vkGetInstanceProcAddr gipa,
         "vkDestroyFence", "vkGetFenceStatus", "vkResetFences", "vkWaitForFences",
         "vkCreateSemaphore", "vkDestroySemaphore", "vkCmdCopyBuffer",
         "vkCmdUpdateBuffer", "vkCmdFillBuffer", "vkCmdPipelineBarrier",
+        "vkCmdExecuteCommands",
         "vkTrimCommandPoolKHR"};
     for (const char *name : device_commands)
         assert(gipa(instance, name) == gdpa(device, name));
@@ -963,6 +974,109 @@ static void test_public_buffer_memory(PFN_vkGetInstanceProcAddr gipa,
     unmap_memory(device, memory);
     std::puts("PASS public vkCmdUpdateBuffer/vkCmdFillBuffer/vkCmdPipelineBarrier: record-time data ownership, max/chunked updates, whole-size tail, ordered mixed submissions, barriers, exact guards and teardown retry");
 
+    // Secondary execution is replayed in-place between primary commands. Both
+    // update payloads and the caller's command array are changed after record.
+    command_info.level = VK_COMMAND_BUFFER_LEVEL_SECONDARY;
+    command_info.commandBufferCount = 1;
+    VkCommandPool secondary_pool{};
+    assert(create_pool(device, &pool_info, nullptr, &secondary_pool) == VK_SUCCESS &&
+        secondary_pool);
+    command_info.commandPool = secondary_pool;
+    VkCommandBuffer secondary{};
+    assert(allocate_commands(device, &command_info, &secondary) == VK_SUCCESS && secondary);
+    VkCommandBufferInheritanceInfo inheritance{};
+    inheritance.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_INHERITANCE_INFO;
+    VkCommandBufferBeginInfo secondary_begin{};
+    secondary_begin.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+    secondary_begin.pInheritanceInfo = &inheritance;
+    assert(begin(secondary, &begin_info) == VK_ERROR_INITIALIZATION_FAILED);
+    VkCommandBufferBeginInfo bad_secondary_begin = secondary_begin;
+    bad_secondary_begin.flags = VK_COMMAND_BUFFER_USAGE_RENDER_PASS_CONTINUE_BIT;
+    assert(begin(secondary, &bad_secondary_begin) == VK_ERROR_INITIALIZATION_FAILED);
+    assert(begin(secondary, &secondary_begin) == VK_SUCCESS);
+    execute_commands(secondary, 1, &secondary);
+    assert(end(secondary) == VK_ERROR_INITIALIZATION_FAILED &&
+        reset_buffer(secondary, 0) == VK_SUCCESS);
+    secondary_begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    assert(begin(secondary, &secondary_begin) == VK_SUCCESS);
+    VkMemoryBarrier secondary_barrier{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr,
+        VK_ACCESS_HOST_WRITE_BIT, VK_ACCESS_TRANSFER_WRITE_BIT};
+    pipeline_barrier(secondary, VK_PIPELINE_STAGE_HOST_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+        0, 1, &secondary_barrier, 0, nullptr, 0, nullptr);
+    unsigned char primary_first[4] = {1, 1, 1, 1};
+    unsigned char secondary_bytes[4] = {2, 2, 2, 2};
+    unsigned char primary_last[4] = {4, 4, 4, 4};
+    update(secondary, destination, 300, 4, secondary_bytes);
+    std::memset(secondary_bytes, 9, sizeof(secondary_bytes));
+    fill(secondary, destination, 304, 4, 0x33333333);
+    const VkBufferCopy secondary_copy{10, 308, 4};
+    copy(secondary, source, destination, 1, &secondary_copy);
+    secondary_barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    secondary_barrier.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+    pipeline_barrier(secondary, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT,
+        0, 1, &secondary_barrier, 0, nullptr, 0, nullptr);
+    assert(end(secondary) == VK_SUCCESS);
+    assert(begin(second_command, &begin_info) == VK_SUCCESS);
+    device_allocation_fail_countdown = 1;
+    execute_commands(second_command, 1, &secondary);
+    device_allocation_fail_countdown = -1;
+    assert(end(second_command) == VK_ERROR_OUT_OF_HOST_MEMORY &&
+        reset_buffer(second_command, 0) == VK_SUCCESS);
+    assert(reset_buffer(command, 0) == VK_SUCCESS);
+    assert(begin(command, &begin_info) == VK_SUCCESS);
+    update(command, destination, 300, 4, primary_first);
+    VkCommandBuffer execute_array[1] = {secondary};
+    execute_commands(command, 1, execute_array);
+    execute_array[0] = VK_NULL_HANDLE;
+    update(command, destination, 300, 4, primary_last);
+    assert(end(command) == VK_SUCCESS);
+    api_expected_copies[0] = {0, 300, 4};
+    api_expected_copies[1] = {0, 300, 4};
+    api_expected_copies[2] = {0, 304, 4};
+    api_expected_copies[3] = {10, 308, 4};
+    api_expected_copies[4] = {0, 300, 4};
+    api_expected_copy_count = 5;
+    api_expected_copy_index = 0;
+    simulate_ranged_copy = true;
+    submit_info.commandBufferCount = 1;
+    submit_info.pCommandBuffers = &command;
+    submit_info.signalSemaphoreCount = 0;
+    submit_info.pSignalSemaphores = nullptr;
+    assert(submit(queue, 1, &submit_info, VK_NULL_HANDLE) == VK_SUCCESS &&
+        api_expected_copy_index == api_expected_copy_count);
+    simulate_ranged_copy = false;
+    assert(map_memory(device, memory, 0, VK_WHOLE_SIZE, 0, &mapped) == VK_SUCCESS && mapped);
+    base = static_cast<unsigned char *>(mapped) + 73728;
+    for (UINT i = 300; i < 304; ++i) assert(base[i] == 4);
+    for (UINT i = 304; i < 308; ++i) assert(base[i] == 0x33);
+    for (UINT i = 308; i < 312; ++i)
+        assert(base[i] == static_cast<unsigned char>(((10 + i - 308) * 37 + 11) & 0xff));
+    assert(base[299] == 0xa1 && base[312] == 0xd4);
+    unmap_memory(device, memory);
+
+    // Resetting a referenced secondary invalidates its primary before any
+    // transport work. Direct queue submission of the secondary is rejected.
+    const UINT before_invalid_submit = api_expected_copy_index;
+    VkSubmitInfo secondary_submit = submit_info;
+    secondary_submit.pCommandBuffers = &secondary;
+    assert(submit(queue, 1, &secondary_submit, VK_NULL_HANDLE) ==
+        VK_ERROR_INITIALIZATION_FAILED && api_expected_copy_index == before_invalid_submit);
+    assert(submit(queue, 1, &submit_info, VK_NULL_HANDLE) ==
+        VK_ERROR_INITIALIZATION_FAILED && api_expected_copy_index == before_invalid_submit);
+    assert(reset_buffer(secondary, 0) == VK_SUCCESS);
+    assert(submit(queue, 1, &submit_info, VK_NULL_HANDLE) == VK_ERROR_INITIALIZATION_FAILED &&
+        api_expected_copy_index == before_invalid_submit);
+    assert(begin(secondary, &secondary_begin) == VK_SUCCESS && end(secondary) == VK_SUCCESS);
+    assert(reset_buffer(command, 0) == VK_SUCCESS);
+    assert(begin(command, &begin_info) == VK_SUCCESS);
+    execute_array[0] = secondary;
+    execute_commands(command, 1, execute_array);
+    assert(end(command) == VK_SUCCESS);
+    destroy_pool(device, secondary_pool, nullptr);
+    assert(submit(queue, 1, &submit_info, VK_NULL_HANDLE) ==
+        VK_ERROR_INITIALIZATION_FAILED && api_expected_copy_index == before_invalid_submit);
+    std::puts("PASS secondary vkCmdExecuteCommands: recorded order and payload ownership, barriers/copy/fill/update replay, guards, direct-submit rejection, reset invalidation");
+
     destroy_buffer(device, source, &callbacks);
     MEMORY_BASIC_INFORMATION page{};
     assert(VirtualQuery(base, &page, sizeof(page)) && page.State == MEM_COMMIT);
@@ -998,9 +1112,27 @@ static void test_public_buffer_memory(PFN_vkGetInstanceProcAddr gipa,
     assert(sync_allocator_state.allocated == sync_allocator_state.freed + 1);
     destroy_device_api(device, nullptr);
     assert(callbacks_state.allocated == callbacks_state.freed &&
-        command_allocator_state.allocated == command_allocator_state.freed + 1 &&
-        api_resource_count == 10);
+        command_allocator_state.allocated == command_allocator_state.freed + 2 &&
+        api_resource_count == 14);
     for (UINT i = 0; i < api_resource_count; ++i) assert(!api_resources[i].live);
+
+    VkDevice teardown_device{};
+    assert(create_device_api(physical, &device_info, nullptr, &teardown_device) == VK_SUCCESS);
+    VkCommandPool teardown_pool{};
+    assert(create_pool(teardown_device, &pool_info, nullptr, &teardown_pool) == VK_SUCCESS);
+    command_info.commandPool = teardown_pool;
+    command_info.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+    VkCommandBuffer teardown_primary{};
+    assert(allocate_commands(teardown_device, &command_info, &teardown_primary) == VK_SUCCESS);
+    command_info.level = VK_COMMAND_BUFFER_LEVEL_SECONDARY;
+    VkCommandBuffer teardown_secondary{};
+    assert(allocate_commands(teardown_device, &command_info, &teardown_secondary) == VK_SUCCESS);
+    assert(begin(teardown_secondary, &secondary_begin) == VK_SUCCESS &&
+        end(teardown_secondary) == VK_SUCCESS && begin(teardown_primary, &begin_info) == VK_SUCCESS);
+    const VkCommandBuffer teardown_execute[] = {teardown_secondary};
+    execute_commands(teardown_primary, 1, teardown_execute);
+    assert(end(teardown_primary) == VK_SUCCESS);
+    destroy_device_api(teardown_device, nullptr);
 
     /* A destroy failure survives VkDevice destruction until a retry can prove
      * synchronous release; both the KMT parent and user pages stay retained. */

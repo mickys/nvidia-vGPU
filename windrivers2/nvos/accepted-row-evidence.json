@@ -1025,6 +1025,11 @@
       "api": "Direct3D 10",
       "name": "D3D10 CheckFormatSupport error-contract offline profile",
       "description": "Current-source Werror SDK/WDK UMD DLL, focused format-query fixture and full UMD draw regression built. Private Wine replay passed 8,795 checks across 121 official SDK format identities, RG32/4x gates, prior-device-loss state and typed D3D10/10.1/11 callback tables; the dependent multisample query fixture passed 43,643 checks. Null output reports E_INVALIDARG, while nonexistent, UNKNOWN and reserved format IDs report E_FAIL through the runtime callback. Invalid-device and absent-callback paths remain safe; output guards and existing profile bits are preserved. Original-silent-failure and wrong-error-class negatives exited 3 at their intended caller-visible assertions. This covers the bounded error contract only: mandatory-format capability gaps remain open. CPU/Wine callback evidence only; no runtime-created D3D device, native guest or physical GPU behavior is qualified."
+    },
+    {
+      "api": "Vulkan",
+      "name": "Vulkan secondary command-buffer replay offline profile",
+      "description": "The transfer-only primary/secondary command-buffer profile allocates real secondary buffers, validates inheritance and usage, copies execute-command handles at record time, replays secondary transfer commands in order, rejects direct submission/nesting/render-pass continuation, and invalidates dependent primaries on secondary reset/re-record/free/pool destruction and one-time completion. Current-source Werror ICD and C6/WDDM objects, public fixture and wire tests built; private Wine public/C6/direct loader fixtures passed. This remains offline callback evidence: physical-device discovery is closed, and native KMD/coherency/GPU behavior is unqualified."
     }
   ]
 }
