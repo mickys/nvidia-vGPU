@@ -1039,12 +1039,12 @@
     {
       "api": "Vulkan",
       "name": "vkCreateEvent",
-      "description": "Offline host-event fixture verified Vulkan 1.0 event creation, RESET initialization, owner/callback handling, allocation failure rollback and teardown. Approved patch 97957e3561226c5f7d1b3b8b3cadd17374fa81202ccc46ee6190b797e78d029e; current-source replay passed Werror and private Wine public/C6/direct tests. Requires VkDevice; physical-device discovery is closed, so public use remains Blocked. Evidence: ./evidence.html#vulkan-host-events-365."
+      "description": "Current-source Werror production ICD and WDDM/direct fixtures passed. Controlled Wine WDDM coverage verified event creation, RESET initialization, allocation rollback, retained device/instance fallback callbacks for a null create allocator, and successful cleanup. The private fixture allocator also checked 256-byte alignment, reallocation growth, zero-size release, and original-allocation retention after simulated reallocation OOM; event objects themselves use natural object alignment and do not reallocate. Approved patch SHA-256 e37d8e99a856b5cdf4c4fe782477d618c2a775645c4f1d4c06504746110a3d10; review vulkan-review-event-e37d8e99; code commit 849a3df. Physical-device discovery remains zero, so the public row stays Blocked; offline callback evidence only, with no native KMD, guest, application, or GPU qualification."
     },
     {
       "api": "Vulkan",
       "name": "vkDestroyEvent",
-      "description": "Offline host-event fixture verified event destruction, stored allocator pairing, incompatible callback rejection, wrong-owner rejection, null destruction and device teardown. Approved patch 97957e3561226c5f7d1b3b8b3cadd17374fa81202ccc46ee6190b797e78d029e; current-source replay passed Werror and private Wine public/C6/direct tests. Requires VkDevice; physical-device discovery is closed, so public use remains Blocked. Evidence: ./evidence.html#vulkan-host-events-365."
+      "description": "Current-source Werror production ICD and WDDM/direct fixtures passed. Controlled Wine WDDM coverage verified owner checks, callback lifetime through destroy/teardown, explicit compatible destroy callbacks with distinct function addresses and pUserData, and the required null destroy allocator when creation used a null allocator (device then instance fallback). Approved patch SHA-256 e37d8e99a856b5cdf4c4fe782477d618c2a775645c4f1d4c06504746110a3d10; review vulkan-review-event-e37d8e99; code commit 849a3df. Physical-device discovery remains zero, so the public row stays Blocked; offline callback evidence only, with no native KMD, guest, application, or GPU qualification."
     },
     {
       "api": "Vulkan",

@@ -1,5 +1,15 @@
 # Changelog
 
+## Vulkan · host event allocator compatibility
+
+Commit timestamp: 2026-11-26T01:28:07+02:00 · 2026-11-26 01:28:07 EET (UTC+02:00) · `849a3df`
+
+Integrated independently approved patch `e37d8e99a856b5cdf4c4fe782477d618c2a775645c4f1d4c06504746110a3d10` unchanged on current source. It applies to reviewed base `77fd617ffc058b9e5c6c58499983745f7907b205` and reconstructs tree `de2ad5605ae4fb433de050129b08f9666220c8a1`; current replay changed only the reviewed ICD and WDDM test paths. MinGW Werror production ICD, WDDM fixture and direct ICD fixture builds passed. Private Wine WDDM and direct-loader fixtures exited zero.
+
+The event fixture covers explicit compatible destroy callbacks with distinct addresses and user data; saved callback lifetime; null allocator fallback from device to instance; null-destroy semantics; owner validation and teardown. Its private test allocator exercises 256-byte alignment, reallocation growth, zero-size release and OOM retention. Event objects themselves require natural alignment and do not reallocate. Both `vkCreateEvent` and `vkDestroyEvent` have individual offline evidence; public status remains `Blocked` because physical-device discovery is zero. No native KMD, guest, application or GPU qualification is claimed.
+
+Independent review: `vulkan-review-event-e37d8e99` (PASS). Current-source integration: `vulkan-sprint-merge-event-e37d8e99`.
+
 ## Vulkan · shader module lifecycle
 
 Commit timestamp: 2026-11-26T01:14:41+02:00 · 2026-11-26 01:14:41 EET (UTC+02:00) · `77fd617`
