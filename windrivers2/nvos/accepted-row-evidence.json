@@ -1030,6 +1030,41 @@
       "api": "Vulkan",
       "name": "Vulkan secondary command-buffer replay offline profile",
       "description": "The transfer-only primary/secondary command-buffer profile allocates real secondary buffers, validates inheritance and usage, copies execute-command handles at record time, replays secondary transfer commands in order, rejects direct submission/nesting/render-pass continuation, and invalidates dependent primaries on secondary reset/re-record/free/pool destruction and one-time completion. Current-source Werror ICD and C6/WDDM objects, public fixture and wire tests built; private Wine public/C6/direct loader fixtures passed. This remains offline callback evidence: physical-device discovery is closed, and native KMD/coherency/GPU behavior is unqualified."
+    },
+    {
+      "api": "Vulkan",
+      "name": "vkCmdExecuteCommands",
+      "description": "Vulkan 1.0 vkCmdExecuteCommands has a reviewed bounded transfer-only implementation: execute arrays are copied at record time, secondary commands replay in order, invalidation/lifecycle checks and one-time completion are covered. Approved patch 809b65915a1c8d754b77e7d00193ce6710ba59ad852c5e5978eca34f7c9b6e99; current-source replay from 7c2e17f produced tree 23604eb29c792624da7c7fb09f45df8017fa8c40 and passed Werror plus private Wine positive and old-326 negative fixtures. Physical-device enumeration remains zero, so public use stays blocked; offline callback evidence only. Evidence: ./evidence.html#vulkan-secondary-351."
+    },
+    {
+      "api": "Vulkan",
+      "name": "vkCreateEvent",
+      "description": "Offline host-event fixture verified Vulkan 1.0 event creation, RESET initialization, owner/callback handling, allocation failure rollback and teardown. Approved patch 97957e3561226c5f7d1b3b8b3cadd17374fa81202ccc46ee6190b797e78d029e; current-source replay passed Werror and private Wine public/C6/direct tests. Requires VkDevice; physical-device discovery is closed, so public use remains Blocked. Evidence: ./evidence.html#vulkan-host-events-365."
+    },
+    {
+      "api": "Vulkan",
+      "name": "vkDestroyEvent",
+      "description": "Offline host-event fixture verified event destruction, stored allocator pairing, incompatible callback rejection, wrong-owner rejection, null destruction and device teardown. Approved patch 97957e3561226c5f7d1b3b8b3cadd17374fa81202ccc46ee6190b797e78d029e; current-source replay passed Werror and private Wine public/C6/direct tests. Requires VkDevice; physical-device discovery is closed, so public use remains Blocked. Evidence: ./evidence.html#vulkan-host-events-365."
+    },
+    {
+      "api": "Vulkan",
+      "name": "vkGetEventStatus",
+      "description": "Offline host-event fixture verified exact VK_EVENT_SET/VK_EVENT_RESET results, concurrent status reads with one externally synchronized writer, owner checks and sticky device-loss behavior. Approved patch 97957e3561226c5f7d1b3b8b3cadd17374fa81202ccc46ee6190b797e78d029e; current-source replay passed Werror and private Wine public/C6/direct tests. Requires VkDevice; physical-device discovery is closed, so public use remains Blocked. Evidence: ./evidence.html#vulkan-host-events-365."
+    },
+    {
+      "api": "Vulkan",
+      "name": "vkSetEvent",
+      "description": "Offline host-event fixture verified Set idempotence, exact status transitions, owner/error behavior and host-operation semantics during sticky device loss. Approved patch 97957e3561226c5f7d1b3b8b3cadd17374fa81202ccc46ee6190b797e78d029e; current-source replay passed Werror and private Wine public/C6/direct tests. Requires VkDevice; physical-device discovery is closed, so public use remains Blocked. Evidence: ./evidence.html#vulkan-host-events-365."
+    },
+    {
+      "api": "Vulkan",
+      "name": "vkResetEvent",
+      "description": "Offline host-event fixture verified Reset idempotence, exact status transitions, owner/error behavior and host-operation semantics during sticky device loss. Approved patch 97957e3561226c5f7d1b3b8b3cadd17374fa81202ccc46ee6190b797e78d029e; current-source replay passed Werror and private Wine public/C6/direct tests. Requires VkDevice; physical-device discovery is closed, so public use remains Blocked. Evidence: ./evidence.html#vulkan-host-events-365."
+    },
+    {
+      "api": "Vulkan",
+      "name": "Vulkan host event lifecycle offline profile",
+      "description": "Current-source Werror production ICD, public WDDM fixture, C6 fixture, production WDDM object, wire and byte fixtures built. Private Wine public, C6 and direct-loader replays passed. Five Vulkan 1.0 host event APIs cover object ownership, RESET initialization, stored callback pairing, event status/set/reset, concurrent legal status reads, allocation failure, owner validation, device loss, and device teardown. Old-351 dispatch and initial/reset-state mutants failed at intended assertions. This is offline Wine callback evidence only: no public physical-device discovery, native KMD coherence or physical GPU execution is qualified."
     }
   ]
 }

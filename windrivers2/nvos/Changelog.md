@@ -1,5 +1,13 @@
 # Changelog
 
+## Vulkan · host event lifecycle
+
+Commit timestamp: 2026-11-25T23:43:00+02:00 · 2026-11-25 23:43:00 EET (UTC+02:00) · `97bdc98`
+
+Integrated the independently approved host-event patch `97957e3561226c5f7d1b3b8b3cadd17374fa81202ccc46ee6190b797e78d029e` on current source. Werror production ICD, C6/WDDM objects, public fixture, wire and byte fixtures built. Private Wine public/C6/direct-loader tests passed; old-351 dispatch and event initial/reset-state mutants failed at expected assertions. The controlled offline profile covers `vkCreateEvent`, `vkDestroyEvent`, `vkGetEventStatus`, `vkSetEvent` and `vkResetEvent`, allocator callbacks, ownership, state and teardown. Each public function remains Blocked because physical-device discovery is closed. No native KMD, public device or physical GPU qualification is claimed.
+
+Independent approval: `vulkan-sprint-review-365`. Current-source integration: `vulkan-sprint-merge-365`.
+
 ## Vulkan · secondary command-buffer replay
 
 Commit timestamp: 2026-11-25T23:37:28+02:00 · 2026-11-25 23:37:28 EET (UTC+02:00) · `1cba862`
