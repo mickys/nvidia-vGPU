@@ -22,10 +22,8 @@
 // Experimental amd64 ICD for immediate-mode fixed-function rendering and swap.
 namespace {
 constexpr LONG depth_free_format = 1, depth16_format = 2, depth32_format = 3;
-constexpr LONG srgb_depth32_format = 4, pixel_format_count = srgb_depth32_format;
-
-// Reserved internally until stencil testing, writes and GL readback are qualified.
-constexpr LONG depth24_stencil8_format = pixel_format_count + 1;
+constexpr LONG srgb_depth32_format = 4, depth24_stencil8_format = 5;
+constexpr LONG pixel_format_count = depth24_stencil8_format;
 
 constexpr unsigned max_texture_levels = 11;
 constexpr GLsizei max_texture_size = 1 << (max_texture_levels - 1);
@@ -366,8 +364,7 @@ struct PixelStoreState {
 };
 
 // OpenGL 1.1 pixel transfer state. Supported texture uploads apply RGBA and
-// color-index transfer; stencil readback applies S_TO_S. DrawPixels, depth
-// transfer, and color-index output remain unsupported. This state is saved by
+// color-index transfer; stencil readback and DrawPixels apply S_TO_S. This state is saved by
 // GL_PIXEL_MODE_BIT together with the PixelMap tables.
 struct PixelMapTable {
     std::array<GLdouble, max_pixel_map_table> values{};
@@ -816,6 +813,11 @@ struct ListCommand {
     unsigned array_attributes = 0;
     GLdouble plane[4] = {};
     std::unique_ptr<GLubyte[]> bitmap = {};
+    GLsizei pixel_width = 0, pixel_height = 0;
+    GLenum pixel_format = GL_RGBA;
+    GLint copy_x = 0, copy_y = 0;
+    std::unique_ptr<GLfloat[]> pixel_data = {};
+    std::unique_ptr<GLuint[]> pixel_indices = {};
     std::unique_ptr<GLdouble[]> pixel_map_values = {};
     GLsizei pixel_map_size = 0;
     Matrix matrix = identity_matrix;
@@ -954,8 +956,12 @@ constexpr wchar_t window_generation_property[] = L"OSVGPU.GL.WindowGeneration";
 struct DrawableStorage {
     IDXGISwapChain *swap = nullptr;
     ID3D11Texture2D *target = nullptr, *readback = nullptr;
+    ID3D11Texture2D *front = nullptr, *front_readback = nullptr, *front_pending = nullptr;
+    bool has_front_pixels = false;
     ID3D11RenderTargetView *view = nullptr, *srgb_view = nullptr;
     ID3D11DepthStencilView *depth_view = nullptr;
+    ID3D11DepthStencilState *stencil_write_state = nullptr;
+    UINT8 stencil_write_state_mask = 0;
     ID3D11Texture2D *stencil_readback = nullptr;
     UINT stencil_byte = 0;
     bool has_pixels = false;
@@ -1077,6 +1083,13 @@ struct DrawableStorage {
         depth_state = nullptr;
     }
 
+    void discard_stencil_write()
+    {
+        if (stencil_write_state) stencil_write_state->Release();
+        stencil_write_state = nullptr;
+        stencil_write_state_mask = 0;
+    }
+
     void reset_device()
     {
         if (immediate) immediate->Release();
@@ -1101,14 +1114,21 @@ struct DrawableStorage {
         if (srgb_view) srgb_view->Release();
         if (view) view->Release();
         if (readback) readback->Release();
+        if (front_readback) front_readback->Release();
+        if (front_pending) front_pending->Release();
+        if (front) front->Release();
         if (target) target->Release();
         depth_view = nullptr;
         stencil_readback = nullptr;
         srgb_view = nullptr;
         view = nullptr;
         readback = nullptr;
+        front_readback = nullptr;
+        front_pending = nullptr;
+        front = nullptr;
         target = nullptr;
         has_pixels = false;
+        has_front_pixels = false;
     }
 
     void release_device_storage()
@@ -1117,6 +1137,7 @@ struct DrawableStorage {
         release_buffers();
         if (auto *object = std::exchange(swap, nullptr)) object->Release();
         discard_depth();
+        discard_stencil_write();
         discard_blend();
         discard_biased_raster();
         if (auto *object = std::exchange(vertex_buffer, nullptr)) object->Release();
@@ -1716,6 +1737,36 @@ struct Context {
         desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
         desc.MiscFlags = 0;
         hr = drawable->device->CreateTexture2D(&desc, nullptr, &drawable->readback);
+        if (FAILED(hr)) {
+            release_buffers();
+            return static_cast<DWORD>(hr);
+        }
+        // Keep the last successfully presented image independently of DXGI's
+        // discard-model back buffer. front_pending is captured before Present
+        // and published only after Present succeeds.
+        desc.Usage = D3D11_USAGE_DEFAULT;
+        desc.BindFlags = D3D11_BIND_RENDER_TARGET;
+        desc.CPUAccessFlags = 0;
+        hr = drawable->device->CreateTexture2D(&desc, nullptr, &drawable->front);
+        ID3D11RenderTargetView *initial_front_view = nullptr;
+        if (SUCCEEDED(hr))
+            hr = drawable->device->CreateRenderTargetView(drawable->front, nullptr, &initial_front_view);
+        if (SUCCEEDED(hr)) {
+            const FLOAT initial_front[4] = {};
+            drawable->immediate->ClearRenderTargetView(initial_front_view, initial_front);
+            initial_front_view->Release();
+            initial_front_view = nullptr;
+            drawable->has_front_pixels = true; // Valid, initialized front image before first Present.
+        }
+        if (initial_front_view)
+            initial_front_view->Release();
+        desc.BindFlags = 0;
+        if (SUCCEEDED(hr))
+            hr = drawable->device->CreateTexture2D(&desc, nullptr, &drawable->front_pending);
+        desc.Usage = D3D11_USAGE_STAGING;
+        desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+        if (SUCCEEDED(hr))
+            hr = drawable->device->CreateTexture2D(&desc, nullptr, &drawable->front_readback);
         if (FAILED(hr)) {
             release_buffers();
             return static_cast<DWORD>(hr);
@@ -5848,7 +5899,7 @@ void emit_vertex(GLfloat x, GLfloat y, GLfloat z, GLfloat w)
     }
 }
 
-enum class DrawKind { primitive, bitmap, rectangle };
+enum class DrawKind { primitive, bitmap, stencil_pixels, rectangle };
 
 bool submit_vertex_batch(DrawKind kind = DrawKind::primitive);
 
@@ -6851,9 +6902,11 @@ bool screen_aligned_rectangle(const Vertex *corners)
     return aligned(0, 1) || aligned(1, 0);
 }
 
-bool submit_vertex_pass(DrawKind kind, GLenum mode, GLenum culled_face, bool assembled = false)
+bool submit_vertex_pass(DrawKind kind, GLenum mode, GLenum culled_face, bool assembled = false,
+                        UINT8 stencil_reference = 0)
 {
-    const bool bitmap = kind == DrawKind::bitmap;
+    const bool stencil_pixels = kind == DrawKind::stencil_pixels;
+    const bool bitmap = kind == DrawKind::bitmap || stencil_pixels;
     const UINT vertices = current->vertex_count;
     const GLenum primitive = bitmap ? GL_POINTS : current->primitive == GL_LINE_LOOP ?
         GL_LINE_STRIP : current->primitive;
@@ -6954,7 +7007,7 @@ bool submit_vertex_pass(DrawKind kind, GLenum mode, GLenum culled_face, bool ass
     ID3D11SamplerState *sampler = nullptr;
     GLenum texture_format = GL_RGBA;
     GLenum texture_target = GL_NONE;
-    const HRESULT texture_hr = current->acquire_texture(&srv, &sampler, texture_format, texture_target);
+    const HRESULT texture_hr = bitmap ? S_OK : current->acquire_texture(&srv, &sampler, texture_format, texture_target);
     if (FAILED(texture_hr)) {
         SetLastError(static_cast<DWORD>(texture_hr));
         set_error(texture_hr == E_OUTOFMEMORY ? GL_OUT_OF_MEMORY : GL_INVALID_OPERATION);
@@ -6972,7 +7025,7 @@ bool submit_vertex_pass(DrawKind kind, GLenum mode, GLenum culled_face, bool ass
 
     auto *dc = current->drawable->immediate;
     TextureMode texture_mode = TextureMode::none;
-    if (srv) {
+    if (srv && !bitmap) {
         switch (current->texture_env) {
         case GL_DECAL: texture_mode = TextureMode::decal; break;
         case GL_REPLACE:
@@ -6994,7 +7047,7 @@ bool submit_vertex_pass(DrawKind kind, GLenum mode, GLenum culled_face, bool ass
         ((outline && mode == GL_LINE) || (!polygons && primitive != GL_POINTS));
     const bool stippled = polygon_stippled || line_stippled;
     const unsigned stipple_kind = line_stippled ? 2 : polygon_stippled ? 1 : 0;
-    const bool logic_fallback = current->color_logic_op && current->draw_buffer != GL_NONE &&
+    const bool logic_fallback = !stencil_pixels && current->color_logic_op && current->draw_buffer != GL_NONE &&
         current->color_write_mask && !(current->framebuffer_srgb && srgb_capable(current->pixel_format)) &&
         !current->drawable->native_logic_op_supported();
     const bool texture_1d = texture_target == GL_TEXTURE_1D;
@@ -7005,8 +7058,10 @@ bool submit_vertex_pass(DrawKind kind, GLenum mode, GLenum culled_face, bool ass
         (selected_texture.min_filter == GL_LINEAR || selected_texture.min_filter == GL_LINEAR_MIPMAP_NEAREST || selected_texture.min_filter == GL_LINEAR_MIPMAP_LINEAR) ? 1u :
         (selected_texture.min_filter == GL_NEAREST_MIPMAP_NEAREST || selected_texture.min_filter == GL_NEAREST_MIPMAP_LINEAR) ? 2u : 0u;
     const bool sample_mag_linear = srv && selected_texture.mag_filter == GL_LINEAR;
-    auto &shader = current->drawable->pixel_shaders[stipple_kind][alpha.enabled][two_sided][current->fog_enabled][logic_fallback][texture_1d][clamp_s][clamp_t][sample_min_linear][sample_mag_linear][static_cast<unsigned>(texture_mode)];
-    if (!shader && !current->initialize_draw(&shader, texture_mode, two_sided, true, alpha.enabled, polygon_stippled, line_stippled, texture_1d, clamp_s, clamp_t, sample_min_linear, sample_mag_linear, logic_fallback)) {
+    const bool alpha_enabled = alpha.enabled && !stencil_pixels;
+    const bool fog_enabled = current->fog_enabled && !stencil_pixels;
+    auto &shader = current->drawable->pixel_shaders[stipple_kind][alpha_enabled][two_sided][fog_enabled][logic_fallback][texture_1d][clamp_s][clamp_t][sample_min_linear][sample_mag_linear][static_cast<unsigned>(texture_mode)];
+    if (!shader && !current->initialize_draw(&shader, texture_mode, two_sided, fog_enabled, alpha_enabled, polygon_stippled, line_stippled, texture_1d, clamp_s, clamp_t, sample_min_linear, sample_mag_linear, logic_fallback)) {
         set_error(GL_INVALID_OPERATION);
         return false;
     }
@@ -7031,7 +7086,10 @@ bool submit_vertex_pass(DrawKind kind, GLenum mode, GLenum culled_face, bool ass
             }
         }
     }
-    if (srv || current->fog_enabled || alpha.enabled || stippled || texture_mode==TextureMode::blend_rgb || texture_mode==TextureMode::blend_rgba || texture_mode==TextureMode::blend_intensity) {
+    const bool fragment_constants_needed = srv || fog_enabled || alpha_enabled || stippled ||
+        texture_mode == TextureMode::blend_rgb || texture_mode == TextureMode::blend_rgba ||
+        texture_mode == TextureMode::blend_intensity;
+    if (fragment_constants_needed) {
         if (!current->drawable->fragment_buffer) {
             D3D11_BUFFER_DESC desc = {};
             desc.ByteWidth = sizeof(FragmentConstants);
@@ -7428,7 +7486,7 @@ bool submit_vertex_pass(DrawKind kind, GLenum mode, GLenum culled_face, bool ass
     dc->IASetVertexBuffers(0, 1, &draw_buffer, &stride, &offset);
     dc->VSSetShader(current->drawable->vs, nullptr, 0);
     dc->PSSetShader(shader, nullptr, 0);
-    ID3D11Buffer *fragment_buffer = (srv || current->fog_enabled || alpha.enabled || stippled || texture_mode==TextureMode::blend_rgb || texture_mode==TextureMode::blend_rgba || texture_mode==TextureMode::blend_intensity) ? current->drawable->fragment_buffer : nullptr;
+    ID3D11Buffer *fragment_buffer = fragment_constants_needed ? current->drawable->fragment_buffer : nullptr;
     dc->PSSetConstantBuffers(0, 1, &fragment_buffer);
     dc->PSSetShaderResources(0, 1, &srv);
     dc->PSSetSamplers(0, 1, &sampler);
@@ -7438,7 +7496,8 @@ bool submit_vertex_pass(DrawKind kind, GLenum mode, GLenum culled_face, bool ass
         const auto rect = current->drawable_scissor();
         dc->RSSetScissorRects(1, &rect);
     }
-    const bool custom_blend = current->blend || current->color_logic_op || current->color_write_mask != D3D11_COLOR_WRITE_ENABLE_ALL;
+    const bool custom_blend = !stencil_pixels &&
+        (current->blend || current->color_logic_op || current->color_write_mask != D3D11_COLOR_WRITE_ENABLE_ALL);
     if (custom_blend) {
         const HRESULT hr = current->acquire_blend_state();
         if (FAILED(hr)) {
@@ -7448,6 +7507,42 @@ bool submit_vertex_pass(DrawKind kind, GLenum mode, GLenum culled_face, bool ass
         }
     }
     dc->OMSetBlendState(custom_blend ? current->drawable->blend_state : nullptr, nullptr, UINT_MAX);
+    if (stencil_pixels) {
+        if (!current->drawable->depth_view || !current->has_stencil()) {
+            set_error(GL_INVALID_OPERATION);
+            return false;
+        }
+        const UINT8 write_mask = static_cast<UINT8>(current->stencil.write_mask);
+        if (current->drawable->stencil_write_state &&
+            current->drawable->stencil_write_state_mask != write_mask)
+            current->drawable->discard_stencil_write();
+        if (!current->drawable->stencil_write_state) {
+            D3D11_DEPTH_STENCIL_DESC desc = {};
+            desc.DepthEnable = FALSE;
+            desc.DepthWriteMask = D3D11_DEPTH_WRITE_MASK_ZERO;
+            desc.DepthFunc = D3D11_COMPARISON_ALWAYS;
+            desc.StencilEnable = TRUE;
+            desc.StencilReadMask = 0xff;
+            desc.StencilWriteMask = write_mask;
+            desc.FrontFace = {D3D11_STENCIL_OP_KEEP, D3D11_STENCIL_OP_KEEP,
+                              D3D11_STENCIL_OP_REPLACE, D3D11_COMPARISON_ALWAYS};
+            desc.BackFace = desc.FrontFace;
+            const HRESULT hr = current->drawable->device->CreateDepthStencilState(
+                &desc, &current->drawable->stencil_write_state);
+            if (FAILED(hr)) {
+                SetLastError(static_cast<DWORD>(hr));
+                set_error(GL_INVALID_OPERATION);
+                return false;
+            }
+            current->drawable->stencil_write_state_mask = write_mask;
+        }
+        // GL_STENCIL_INDEX DrawPixels bypasses alpha, stencil/depth tests,
+        // blending and color writes; only scissor and StencilMask apply.
+        dc->OMSetDepthStencilState(current->drawable->stencil_write_state, stencil_reference);
+        dc->OMSetRenderTargets(0, nullptr, current->drawable->depth_view);
+        dc->Draw(count, 0);
+        return true;
+    }
     auto *view = current->draw_buffer != GL_NONE ? current->color_view() : nullptr;
     const bool stencil_active = current->stencil.enabled && current->has_stencil();
     auto *depth_view = current->drawable->depth_view && (current->depth_test || stencil_active) ?
@@ -7643,59 +7738,6 @@ void feedback_emit_raster(GLenum token)
         for (unsigned i = 0; i < 4; ++i) feedback_write(raster.uv[i]);
 }
 
-void draw_pixels(GLsizei width, GLsizei height, GLenum format, GLenum type,
-                 const GLvoid *pixels)
-{
-    if (!outside_primitive()) return;
-    if (width < 0 || height < 0) { set_error(GL_INVALID_VALUE); return; }
-    if (format != GL_COLOR_INDEX && format != GL_STENCIL_INDEX && format != GL_DEPTH_COMPONENT &&
-        format != GL_RED && format != GL_GREEN && format != GL_BLUE && format != GL_ALPHA &&
-        format != GL_RGB && format != GL_RGBA && format != GL_BGR && format != GL_BGRA &&
-        format != GL_LUMINANCE && format != GL_LUMINANCE_ALPHA) {
-        set_error(GL_INVALID_ENUM); return;
-    }
-    if (type != GL_BYTE && type != GL_UNSIGNED_BYTE && type != GL_SHORT &&
-        type != GL_UNSIGNED_SHORT && type != GL_INT && type != GL_UNSIGNED_INT &&
-        type != GL_FLOAT && type != GL_BITMAP) {
-        set_error(GL_INVALID_ENUM); return;
-    }
-    if (current->compiling && !current->list_depth) {
-        ListCommand command{ListOp::draw_pixels, format, type};
-        command.plane[0] = width; command.plane[1] = height;
-        if (record_list_command(std::move(command))) return;
-    }
-    (void)pixels;
-    if (current->selection.mode == GL_FEEDBACK) {
-        if (current->raster_position.valid) {
-            feedback_emit_raster(GL_DRAW_PIXEL_TOKEN);
-        }
-    } else if (current->selection.mode == GL_RENDER) {
-        set_error(GL_INVALID_OPERATION);
-    }
-}
-
-void copy_pixels(GLint x, GLint y, GLsizei width, GLsizei height, GLenum type)
-{
-    if (!outside_primitive()) return;
-    if (width < 0 || height < 0) { set_error(GL_INVALID_VALUE); return; }
-    if (type != GL_COLOR && type != GL_STENCIL && type != GL_DEPTH) {
-        set_error(GL_INVALID_ENUM); return;
-    }
-    if (current->compiling && !current->list_depth) {
-        ListCommand command{ListOp::copy_pixels, type};
-        command.plane[0] = x; command.plane[1] = y;
-        command.plane[2] = width; command.plane[3] = height;
-        if (record_list_command(std::move(command))) return;
-    }
-    if (current->selection.mode == GL_FEEDBACK) {
-        if (current->raster_position.valid) {
-            feedback_emit_raster(GL_COPY_PIXEL_TOKEN);
-        }
-    } else if (current->selection.mode == GL_RENDER) {
-        set_error(GL_INVALID_OPERATION);
-    }
-}
-
 void draw_bitmap(GLsizei width, GLsizei height, const GLfloat *placement, BitmapView bitmap)
 {
     if (current->selection.mode == GL_SELECT)
@@ -7847,6 +7889,270 @@ void APIENTRY bitmap(GLsizei width, GLsizei height, GLfloat xorig, GLfloat yorig
     }
     if (!record_list_command(std::move(command)))
         draw_bitmap(width, height, placement, view);
+}
+
+
+size_t pixel_components(GLenum format)
+{
+    switch(format){case GL_RED:case GL_GREEN:case GL_BLUE:case GL_ALPHA:case GL_LUMINANCE:return 1;case GL_LUMINANCE_ALPHA:return 2;case GL_RGB:case GL_BGR:return 3;case GL_RGBA:case GL_BGRA:return 4;case GL_COLOR_INDEX:return 1;default:return 0;}
+}
+size_t pixel_type_size(GLenum type){switch(type){case GL_UNSIGNED_BYTE:case GL_BYTE:return 1;case GL_UNSIGNED_SHORT:case GL_SHORT:return 2;case GL_UNSIGNED_INT:case GL_INT:case GL_FLOAT:return 4;default:return 0;}}
+template<class T> double pixel_normalize(T value){if constexpr(std::is_floating_point_v<T>)return value;if constexpr(std::is_signed_v<T>)return (2.0*double(value)+1.0)/(2.0*double(std::numeric_limits<T>::max())+1.0);return double(value)/double(std::numeric_limits<T>::max());}
+template<class T> T pixel_load(const GLubyte*p,bool swap){T v;memcpy(&v,p,sizeof(v));if(swap&&sizeof(T)>1){auto*b=reinterpret_cast<GLubyte*>(&v);std::reverse(b,b+sizeof(T));}return v;}
+bool unpack_draw_pixels(GLsizei w,GLsizei h,GLenum format,GLenum type,const GLvoid*data,
+                        std::unique_ptr<GLfloat[]>&rgba,std::unique_ptr<GLuint[]>&indices,
+                        std::unique_ptr<GLfloat[]> *depths=nullptr)
+{
+ const bool depth=format==GL_DEPTH_COMPONENT;
+ const bool index=format==GL_COLOR_INDEX||format==GL_STENCIL_INDEX;
+ const size_t components=depth||format==GL_STENCIL_INDEX?1:pixel_components(format),scalar=pixel_type_size(type);
+ const bool bitmap=type==GL_BITMAP&&index;
+ if(!components||(!scalar&&!bitmap)){set_error(GL_INVALID_ENUM);return false;}
+ if(depth&&!depths){set_error(GL_INVALID_OPERATION);return false;}
+ if(w&&h&&!data){set_error(GL_INVALID_VALUE);return false;}
+ if(size_t(w)>SIZE_MAX/size_t(h?h:1)){set_error(GL_INVALID_VALUE);return false;}
+ const size_t count=size_t(w)*size_t(h);
+ if(!bitmap&&count>SIZE_MAX/(4*sizeof(GLfloat))){set_error(GL_INVALID_VALUE);return false;}
+ if(bitmap&&count>SIZE_MAX/sizeof(GLuint)){set_error(GL_INVALID_VALUE);return false;}
+ const size_t row_length=current->unpack.row_length?size_t(current->unpack.row_length):size_t(w);
+ size_t raw_row=0,skip_pixel_bytes=0,row_span=0;
+ if(bitmap){
+  if(row_length>SIZE_MAX-7||size_t(current->unpack.skip_pixels)>SIZE_MAX-7-size_t(w)){set_error(GL_INVALID_OPERATION);return false;}
+  raw_row=(row_length+7)/8;skip_pixel_bytes=size_t(current->unpack.skip_pixels)/8;
+  row_span=(size_t(current->unpack.skip_pixels)%8+size_t(w)+7)/8;
+ }else{
+  if(components>SIZE_MAX/scalar||row_length>SIZE_MAX/(components*scalar)||size_t(w)>SIZE_MAX/(components*scalar)||size_t(current->unpack.skip_pixels)>SIZE_MAX/(components*scalar)){set_error(GL_INVALID_OPERATION);return false;}
+  raw_row=row_length*components*scalar;skip_pixel_bytes=size_t(current->unpack.skip_pixels)*components*scalar;row_span=size_t(w)*components*scalar;
+ }
+ const size_t align=size_t(current->unpack.alignment);
+ if(raw_row>SIZE_MAX-(align-1)){set_error(GL_INVALID_OPERATION);return false;}
+ const size_t pitch=(raw_row+align-1)&~(align-1);
+ if(!w||!h){return true;}
+ if(!pitch||size_t(current->unpack.skip_rows)>SIZE_MAX/pitch){set_error(GL_INVALID_OPERATION);return false;}
+ const size_t skip_rows=size_t(current->unpack.skip_rows)*pitch;
+ if(skip_pixel_bytes>SIZE_MAX-skip_rows){set_error(GL_INVALID_OPERATION);return false;}
+ const size_t first=skip_rows+skip_pixel_bytes;
+ if(row_span>SIZE_MAX-first||size_t(h-1)>(SIZE_MAX-first-row_span)/pitch){set_error(GL_INVALID_OPERATION);return false;}
+ const size_t end=first+size_t(h-1)*pitch+row_span;
+ const uintptr_t base=reinterpret_cast<uintptr_t>(data);
+ if(end>UINTPTR_MAX-base){set_error(GL_INVALID_OPERATION);return false;}
+ if(bitmap){
+  indices.reset(new(std::nothrow) GLuint[count]);if(!indices){set_error(GL_OUT_OF_MEMORY);return false;}
+  const auto*bytes=reinterpret_cast<const GLubyte*>(base);
+  for(GLsizei y=0;y<h;++y)for(GLsizei x=0;x<w;++x){
+   const size_t bit=size_t(current->unpack.skip_pixels)+size_t(x);const unsigned shift=static_cast<unsigned>(bit&7);
+   indices[size_t(y)*w+x]=(bytes[skip_rows+size_t(y)*pitch+bit/8]>>(current->unpack.lsb_first?shift:7-shift))&1u;
+  }
+  return true;
+ }
+ if(index){indices.reset(new(std::nothrow) GLuint[count]);if(!indices){set_error(GL_OUT_OF_MEMORY);return false;}}
+ else if(depth){depths->reset(new(std::nothrow) GLfloat[count]);if(!*depths){set_error(GL_OUT_OF_MEMORY);return false;}}
+ else {rgba.reset(new(std::nothrow) GLfloat[count*4]);if(!rgba){set_error(GL_OUT_OF_MEMORY);return false;}}
+ for(GLsizei y=0;y<h;++y)for(GLsizei x=0;x<w;++x){
+  const auto*p=reinterpret_cast<const GLubyte*>(base+skip_rows+skip_pixel_bytes+size_t(y)*pitch+size_t(x)*components*scalar);
+  if(index){uint64_t index_value=0;switch(type){
+   case GL_UNSIGNED_BYTE:index_value=pixel_load<GLubyte>(p,current->unpack.swap_bytes!=0);break;
+   case GL_BYTE:index_value=static_cast<GLuint>(static_cast<GLint>(pixel_load<GLbyte>(p,current->unpack.swap_bytes!=0)));break;
+   case GL_UNSIGNED_SHORT:index_value=pixel_load<GLushort>(p,current->unpack.swap_bytes!=0);break;
+   case GL_SHORT:index_value=static_cast<GLuint>(static_cast<GLint>(pixel_load<GLshort>(p,current->unpack.swap_bytes!=0)));break;
+   case GL_UNSIGNED_INT:index_value=pixel_load<GLuint>(p,current->unpack.swap_bytes!=0);break;
+   case GL_INT:index_value=static_cast<uint32_t>(pixel_load<GLint>(p,current->unpack.swap_bytes!=0));break;
+   case GL_FLOAT:{const double f=pixel_load<GLfloat>(p,current->unpack.swap_bytes!=0);if(std::isfinite(f)){const double integer=std::clamp(std::trunc(f),double(INT32_MIN),double(INT32_MAX));index_value=static_cast<GLuint>(static_cast<GLint>(integer));}break;}}
+   indices[size_t(y)*w+x]=static_cast<GLuint>(index_value);continue;
+  }
+  if(depth){double value=0;switch(type){
+   case GL_UNSIGNED_BYTE:value=pixel_normalize(pixel_load<GLubyte>(p,current->unpack.swap_bytes!=0));break;
+   case GL_BYTE:value=pixel_normalize(pixel_load<GLbyte>(p,current->unpack.swap_bytes!=0));break;
+   case GL_UNSIGNED_SHORT:value=pixel_normalize(pixel_load<GLushort>(p,current->unpack.swap_bytes!=0));break;
+   case GL_SHORT:value=pixel_normalize(pixel_load<GLshort>(p,current->unpack.swap_bytes!=0));break;
+   case GL_UNSIGNED_INT:value=pixel_normalize(pixel_load<GLuint>(p,current->unpack.swap_bytes!=0));break;
+   case GL_INT:value=pixel_normalize(pixel_load<GLint>(p,current->unpack.swap_bytes!=0));break;
+   case GL_FLOAT:value=pixel_load<GLfloat>(p,current->unpack.swap_bytes!=0);break;}
+   (*depths)[size_t(y)*w+x]=static_cast<GLfloat>(value);continue;
+  }
+  double c[4]={0,0,0,1};
+#define LOADPIX(T) for(size_t k=0;k<components;++k)c[k]=pixel_normalize(pixel_load<T>(p+k*sizeof(T),current->unpack.swap_bytes!=0))
+  switch(type){case GL_UNSIGNED_BYTE:LOADPIX(GLubyte);break;case GL_BYTE:LOADPIX(GLbyte);break;case GL_UNSIGNED_SHORT:LOADPIX(GLushort);break;case GL_SHORT:LOADPIX(GLshort);break;case GL_UNSIGNED_INT:LOADPIX(GLuint);break;case GL_INT:LOADPIX(GLint);break;case GL_FLOAT:LOADPIX(GLfloat);break;}
+#undef LOADPIX
+  double o[4]={0,0,0,1};switch(format){
+   case GL_RGBA:memcpy(o,c,sizeof(c));break;case GL_BGRA:o[0]=c[2];o[1]=c[1];o[2]=c[0];o[3]=c[3];break;
+   case GL_RGB:memcpy(o,c,3*sizeof(double));break;case GL_BGR:o[0]=c[2];o[1]=c[1];o[2]=c[0];break;
+   case GL_RED:o[0]=c[0];break;case GL_GREEN:o[1]=c[0];break;case GL_BLUE:o[2]=c[0];break;case GL_ALPHA:o[3]=c[0];break;
+   case GL_LUMINANCE:o[0]=o[1]=o[2]=c[0];break;case GL_LUMINANCE_ALPHA:o[0]=o[1]=o[2]=c[0];o[3]=c[1];break;
+  }
+  auto*d=rgba.get()+(size_t(y)*w+x)*4;for(unsigned k=0;k<4;++k)d[k]=GLfloat(o[k]);
+ }
+ return true;
+}
+
+uint64_t shifted_pixel_index(uint64_t input,const PixelTransferState &transfer);
+void draw_pixels_depth(GLsizei w, GLsizei h, const GLfloat *depths)
+{
+ if(!current->raster_position.valid||!w||!h)return;
+ BackendLock backing(current->backend,current->drawable,current->handle);
+ if(!prepare_surface())return;
+ const double rx=current->raster_position.window[0],ry=current->raster_position.window[1],zx=current->pixel_transfer.zoom_x,zy=current->pixel_transfer.zoom_y;
+ if(!zx||!zy||!std::isfinite(zx)||!std::isfinite(zy))return;
+ const double x0=zx>0?rx:rx+zx*w,x1=zx>0?rx+zx*w:rx,y0=zy>0?ry:ry+zy*h,y1=zy>0?ry+zy*h:ry;
+ if(!std::isfinite(x0)||!std::isfinite(x1)||!std::isfinite(y0)||!std::isfinite(y1))return;
+ const double left=std::clamp(x0,0.0,double(current->drawable->width)),right=std::clamp(x1,0.0,double(current->drawable->width));
+ const double bottom=std::clamp(y0,0.0,double(current->drawable->height)),top=std::clamp(y1,0.0,double(current->drawable->height));
+ if(right<=left||top<=bottom)return;
+ const GLint l=static_cast<GLint>(std::floor(left)),b=static_cast<GLint>(std::floor(bottom)),r=static_cast<GLint>(std::ceil(right)),t=static_cast<GLint>(std::ceil(top));
+ struct RestoreVertexCount{Context*ctx;UINT count;~RestoreVertexCount(){ctx->vertex_count=count;}} restore{current,current->vertex_count};
+ Vertex v={};memcpy(v.color,current->raster_position.color,sizeof(v.color));memcpy(v.uv,current->raster_position.uv,sizeof(v.uv));v.fog_coord=current->raster_position.fog_coord;v.position[3]=1;current->vertex_count=0;
+ for(GLint y=b;y<t;++y)for(GLint x=l;x<r;++x){const double sx=(x+.5-rx)/zx,sy=(y+.5-ry)/zy;if(sx<0||sy<0||sx>=w||sy>=h)continue;
+  double z=double(depths[size_t(GLsizei(sy))*w+GLsizei(sx)])*current->pixel_transfer.depth_scale+current->pixel_transfer.depth_bias;
+  z=std::clamp(std::isnan(z)?0.0:z,0.0,1.0);v.position[2]=static_cast<GLfloat>(z);
+  v.position[0]=(2.0f*x+1)/current->drawable->width-1;v.position[1]=(2.0f*y+1)/current->drawable->height-1;
+  current->vertices[current->vertex_count++]=v;if(current->vertex_count==max_vertices){if(!submit_vertex_batch(DrawKind::bitmap))return;current->vertex_count=0;}}
+ if(current->vertex_count)submit_vertex_batch(DrawKind::bitmap);
+}
+
+GLuint draw_stencil_transfer(GLuint input, const PixelTransferState &transfer)
+{
+ const unsigned bits=depth_format(current->pixel_format).stencil_bits;
+ const uint32_t mask=bits>=32?UINT32_MAX:(uint32_t(1)<<bits)-1;
+ const uint32_t index=static_cast<uint32_t>(shifted_pixel_index(input,transfer));
+ if(!transfer.map_stencil)return index&mask;
+ const auto &map=current->pixel_maps[1];
+ const double value=map.values[static_cast<size_t>(index&static_cast<uint32_t>(map.size-1))];
+ if(!std::isfinite(value))return 0;
+ const double rounded=std::round(value);
+ if(rounded<=double(INT32_MIN))return static_cast<uint32_t>(INT32_MIN)&mask;
+ if(rounded>=double(UINT32_MAX))return UINT32_MAX&mask;
+ return static_cast<uint32_t>(static_cast<int64_t>(rounded))&mask;
+}
+
+void draw_pixels_stencil(GLsizei w, GLsizei h, const GLuint *indices)
+{
+ if(!current->raster_position.valid||!w||!h)return;
+ BackendLock backing(current->backend,current->drawable,current->handle);
+ if(!prepare_surface())return;
+ const double rx=current->raster_position.window[0],ry=current->raster_position.window[1],zx=current->pixel_transfer.zoom_x,zy=current->pixel_transfer.zoom_y;
+ if(!zx||!zy||!std::isfinite(zx)||!std::isfinite(zy))return;
+ const double x0=zx>0?rx:rx+zx*w,x1=zx>0?rx+zx*w:rx,y0=zy>0?ry:ry+zy*h,y1=zy>0?ry+zy*h:ry;
+ if(!std::isfinite(x0)||!std::isfinite(x1)||!std::isfinite(y0)||!std::isfinite(y1))return;
+ const double left=std::clamp(x0,0.0,double(current->drawable->width)),right=std::clamp(x1,0.0,double(current->drawable->width));
+ const double bottom=std::clamp(y0,0.0,double(current->drawable->height)),top=std::clamp(y1,0.0,double(current->drawable->height));
+ if(right<=left||top<=bottom)return;
+ const GLint l=static_cast<GLint>(std::floor(left)),b=static_cast<GLint>(std::floor(bottom)),r=static_cast<GLint>(std::ceil(right)),t=static_cast<GLint>(std::ceil(top));
+ struct RestoreVertexCount{Context*ctx;UINT count;~RestoreVertexCount(){ctx->vertex_count=count;}} restore{current,current->vertex_count};
+ current->vertex_count=0;GLuint active=0;bool have_active=false;
+ const auto flush=[&](){if(!current->vertex_count)return true;const bool ok=submit_vertex_pass(DrawKind::stencil_pixels,GL_FILL,GL_NONE,true,static_cast<UINT8>(active));current->vertex_count=0;return ok;};
+ Vertex v={};v.position[2]=current->raster_position.window[2];v.position[3]=1;memcpy(v.uv,current->raster_position.uv,sizeof(v.uv));v.fog_coord=current->raster_position.fog_coord;
+ for(GLint y=b;y<t;++y)for(GLint x=l;x<r;++x){const double sx=(x+.5-rx)/zx,sy=(y+.5-ry)/zy;if(sx<0||sy<0||sx>=w||sy>=h)continue;
+  const GLuint value=draw_stencil_transfer(indices[size_t(GLsizei(sy))*w+GLsizei(sx)],current->pixel_transfer);
+  if(have_active&&value!=active&&!flush())return;
+  active=value;have_active=true;
+  v.position[0]=(2.0f*x+1)/current->drawable->width-1;v.position[1]=(2.0f*y+1)/current->drawable->height-1;current->vertices[current->vertex_count++]=v;
+  if(current->vertex_count==max_vertices&&!flush())return;
+ }
+ if(current->vertex_count)flush();
+}
+
+void draw_pixels_rgba(GLsizei w,GLsizei h,const GLfloat*pixels,const GLuint*indices=nullptr)
+{
+ if(!current->raster_position.valid||!w||!h) return;
+ BackendLock backing(current->backend,current->drawable,current->handle);
+ if(!prepare_surface()) return;
+ const double rx=current->raster_position.window[0],ry=current->raster_position.window[1],zx=current->pixel_transfer.zoom_x,zy=current->pixel_transfer.zoom_y;if(!zx||!zy||!std::isfinite(zx)||!std::isfinite(zy))return;
+ const double x0=zx>0?rx:rx+zx*w,x1=zx>0?rx+zx*w:rx,y0=zy>0?ry:ry+zy*h,y1=zy>0?ry+zy*h:ry;
+ if(!std::isfinite(x0)||!std::isfinite(x1)||!std::isfinite(y0)||!std::isfinite(y1))return;
+ const double left=std::clamp(x0,0.0,double(current->drawable->width)),right=std::clamp(x1,0.0,double(current->drawable->width));
+ const double bottom=std::clamp(y0,0.0,double(current->drawable->height)),top=std::clamp(y1,0.0,double(current->drawable->height));
+ if(right<=left||top<=bottom)return;
+ const GLint l=static_cast<GLint>(std::floor(left)),b=static_cast<GLint>(std::floor(bottom)),r=static_cast<GLint>(std::ceil(right)),t=static_cast<GLint>(std::ceil(top));
+ struct RestoreVertexCount{Context*ctx;UINT count;~RestoreVertexCount(){ctx->vertex_count=count;}} restore{current,current->vertex_count};
+ Vertex v={};v.position[2]=current->raster_position.window[2];v.position[3]=1;memcpy(v.uv,current->raster_position.uv,sizeof(v.uv));v.fog_coord=current->raster_position.fog_coord;current->vertex_count=0;
+ for(GLint y=b;y<t;++y)for(GLint x=l;x<r;++x){const double sx=(x+.5-rx)/zx,sy=(y+.5-ry)/zy;if(sx<0||sy<0||sx>=w||sy>=h)continue;const size_t i=(size_t(GLsizei(sy))*w+GLsizei(sx))*4;
+  GLfloat mapped_color[4];const GLfloat *source=pixels;if(!indices)source+=i;if(indices){const uint64_t index=shifted_pixel_index(indices[size_t(GLsizei(sy))*w+GLsizei(sx)],current->pixel_transfer);for(unsigned k=0;k<4;++k){const auto&m=current->pixel_maps[2+k];mapped_color[k]=static_cast<GLfloat>(std::clamp(m.values[static_cast<size_t>(index&static_cast<uint64_t>(m.size-1))],0.0,1.0));}source=mapped_color;}
+  if(indices){std::copy_n(source,4,v.color);}else for(unsigned c=0;c<4;++c){const GLfloat scale[4]={current->pixel_transfer.red_scale,current->pixel_transfer.green_scale,current->pixel_transfer.blue_scale,current->pixel_transfer.alpha_scale};const GLfloat bias[4]={current->pixel_transfer.red_bias,current->pixel_transfer.green_bias,current->pixel_transfer.blue_bias,current->pixel_transfer.alpha_bias};double q=source[c]*scale[c]+bias[c];q=std::clamp(std::isnan(q)?0.0:q,0.0,1.0);if(current->pixel_transfer.map_color){const auto&m=current->pixel_maps[6+c];q=m.values[size_t(std::floor(q*(m.size-1)+.5))];}v.color[c]=GLfloat(std::clamp(q,0.0,1.0));}
+  v.position[0]=(2.0f*x+1)/current->drawable->width-1;v.position[1]=(2.0f*y+1)/current->drawable->height-1;current->vertices[current->vertex_count++]=v;if(current->vertex_count==max_vertices){if(!submit_vertex_batch(DrawKind::bitmap))return;current->vertex_count=0;}}
+ if(current->vertex_count)submit_vertex_batch(DrawKind::bitmap);
+}
+void draw_pixels_decoded(GLsizei w,GLsizei h,GLenum format,const GLfloat *rgba,const GLuint *indices)
+{
+ if(format==GL_DEPTH_COMPONENT)draw_pixels_depth(w,h,rgba);
+ else if(format==GL_STENCIL_INDEX)draw_pixels_stencil(w,h,indices);
+ else draw_pixels_rgba(w,h,rgba,indices);
+}
+
+void execute_draw_pixels_decoded(GLsizei w, GLsizei h, GLenum format,
+                                const GLfloat *pixels, const GLuint *indices)
+{
+    if (current->selection.mode == GL_SELECT)
+        return;
+    if (current->selection.mode == GL_FEEDBACK) {
+        if (current->raster_position.valid)
+            feedback_emit_raster(GL_DRAW_PIXEL_TOKEN);
+        return;
+    }
+    if (current->selection.mode != GL_RENDER) {
+        set_error(GL_INVALID_OPERATION);
+        return;
+    }
+    if (format == GL_STENCIL_INDEX && !current->has_stencil()) {
+        set_error(GL_INVALID_OPERATION);
+        return;
+    }
+    if (w && h)
+        draw_pixels_decoded(w, h, format, pixels, indices);
+}
+
+void APIENTRY draw_pixels(GLsizei w, GLsizei h, GLenum format, GLenum type, const GLvoid *data)
+{
+    if (!outside_primitive()) return;
+    if (w < 0 || h < 0) { set_error(GL_INVALID_VALUE); return; }
+    const bool format_valid = pixel_components(format) || format == GL_STENCIL_INDEX || format == GL_DEPTH_COMPONENT;
+    const bool type_valid = pixel_type_size(type) ||
+        (type == GL_BITMAP && (format == GL_COLOR_INDEX || format == GL_STENCIL_INDEX));
+    if (!format_valid || !type_valid) { set_error(GL_INVALID_ENUM); return; }
+
+    const bool recording = current->compiling && !current->list_depth;
+    // Feedback and selection ignore client pixel contents while executing.
+    // A compiled DrawPixels command still owns a decoded snapshot immediately.
+    const bool must_snapshot = recording;
+    if (!must_snapshot && current->selection.mode != GL_RENDER) {
+        execute_draw_pixels_decoded(w, h, format, nullptr, nullptr);
+        return;
+    }
+    if (!recording && format == GL_STENCIL_INDEX && !current->has_stencil()) {
+        set_error(GL_INVALID_OPERATION);
+        return;
+    }
+
+    std::unique_ptr<GLfloat[]> decoded, depths;
+    std::unique_ptr<GLuint[]> indices;
+    if (w && h && !unpack_draw_pixels(w, h, format, type, data, decoded, indices, &depths)) return;
+    const GLfloat *pixels = format == GL_DEPTH_COMPONENT ? depths.get() : decoded.get();
+    ListCommand command{ListOp::draw_pixels};
+    command.pixel_width = w;
+    command.pixel_height = h;
+    command.pixel_format = format;
+    if (recording && w && h) {
+        const bool indexed = format == GL_COLOR_INDEX || format == GL_STENCIL_INDEX;
+        const size_t count = static_cast<size_t>(w) * static_cast<size_t>(h);
+        const size_t bytes = indexed ? count * sizeof(GLuint) :
+            count * (format == GL_DEPTH_COMPONENT ? sizeof(GLfloat) : 4 * sizeof(GLfloat));
+        if (bytes > max_list_payload_bytes - current->pending_list.payload_bytes) {
+            set_error(GL_OUT_OF_MEMORY);
+            return;
+        }
+        if (indexed) {
+            command.pixel_indices.reset(new (std::nothrow) GLuint[count]);
+            if (!command.pixel_indices) { set_error(GL_OUT_OF_MEMORY); return; }
+            memcpy(command.pixel_indices.get(), indices.get(), bytes);
+        } else {
+            command.pixel_data.reset(new (std::nothrow) GLfloat[count *
+                (format == GL_DEPTH_COMPONENT ? 1 : 4)]);
+            if (!command.pixel_data) { set_error(GL_OUT_OF_MEMORY); return; }
+            memcpy(command.pixel_data.get(), pixels, bytes);
+        }
+        current->pending_list.payload_bytes += bytes;
+    }
+    if (record_list_command(std::move(command))) return;
+    execute_draw_pixels_decoded(w, h, format, pixels, indices.get());
 }
 
 void end_draw(DrawKind kind = DrawKind::primitive)
@@ -8404,8 +8710,9 @@ void set_buffer(GLenum mode, bool reading)
 {
     if (!outside_primitive())
         return;
-    if (mode != GL_BACK && mode != GL_BACK_LEFT && (reading || mode != GL_NONE)) {
-        // This bounded ICD has one back buffer and no front-buffer rendering/readback.
+    const bool supported = mode == GL_BACK || mode == GL_BACK_LEFT ||
+        (reading && (mode == GL_FRONT || mode == GL_FRONT_LEFT));
+    if (!supported && (reading || mode != GL_NONE)) {
         const bool buffer_enum = (mode >= GL_FRONT_LEFT && mode <= GL_AUX3) || mode == GL_NONE;
         set_error(buffer_enum ? GL_INVALID_OPERATION : GL_INVALID_ENUM);
         return;
@@ -8531,6 +8838,58 @@ D3D11_MAPPED_SUBRESOURCE map_readback(ID3D11Texture2D *stage, ID3D11Resource *so
     return mapped;
 }
 
+// Snapshot the selected color buffer as raw RGBA8 in GL bottom-to-top row order.
+// Unlike ReadPixels this helper deliberately does not apply pixel-transfer state.
+// The lock covers source selection, CopyResource/Map, the copy, and Unmap so a
+// concurrent Present/resize cannot change the front/back resource mid-snapshot.
+[[maybe_unused]] bool snapshot_selected_color_rgba(GLint x, GLint y, GLsizei w, GLsizei h,
+                                  GLubyte *rgba, size_t rgba_bytes)
+{
+    if (w < 0 || h < 0) {
+        set_error(GL_INVALID_VALUE);
+        return false;
+    }
+    if (size_t(w) > SIZE_MAX / 4 || (w && size_t(h) > SIZE_MAX / (size_t(w) * 4))) {
+        set_error(GL_INVALID_VALUE);
+        return false;
+    }
+    const size_t row_bytes = size_t(w) * 4;
+    const size_t byte_count = row_bytes * size_t(h);
+    if (!w || !h)
+        return true;
+    if (!rgba || rgba_bytes < byte_count) {
+        set_error(GL_INVALID_VALUE);
+        return false;
+    }
+
+    BackendLock backing(current->backend, current->drawable, current->handle);
+    if (!prepare_surface())
+        return false;
+    const UINT width = current->drawable->width, height = current->drawable->height;
+    if (x < 0 || y < 0 || int64_t(x) + w > width || int64_t(y) + h > height) {
+        set_error(GL_INVALID_VALUE);
+        return false;
+    }
+    const bool front_color = current->read_buffer == GL_FRONT || current->read_buffer == GL_FRONT_LEFT;
+    if (front_color ? !current->drawable->has_front_pixels : !current->drawable->has_pixels) {
+        set_error(GL_INVALID_OPERATION);
+        return false;
+    }
+    ID3D11Texture2D *stage = front_color ? current->drawable->front_readback : current->drawable->readback;
+    ID3D11Resource *source = front_color ? static_cast<ID3D11Resource *>(current->drawable->front) :
+                                           static_cast<ID3D11Resource *>(current->drawable->target);
+    auto mapped = map_readback(stage, source, width * 4);
+    if (!mapped.pData)
+        return false;
+    const auto *raw = static_cast<const GLubyte *>(mapped.pData);
+    for (GLsizei row = 0; row < h; ++row) {
+        const auto *source_row = raw + (height - 1 - static_cast<UINT>(int64_t(y) + row)) * mapped.RowPitch + size_t(x) * 4;
+        memcpy(rgba + size_t(row) * row_bytes, source_row, row_bytes);
+    }
+    current->drawable->immediate->Unmap(stage, 0);
+    return true;
+}
+
 void APIENTRY finish()
 {
     if (!outside_primitive())
@@ -8623,7 +8982,7 @@ uint64_t shifted_pixel_index(uint64_t input, const PixelTransferState &transfer)
         const uint32_t amount = shift == INT_MIN ? 32u : static_cast<uint32_t>(-shift);
         index = amount >= 32 ? 0 : index >> amount;
     }
-    return static_cast<uint64_t>(static_cast<int64_t>(index) + transfer.index_offset);
+    return static_cast<uint32_t>(index + static_cast<uint32_t>(transfer.index_offset));
 }
 
 size_t shifted_float_pixel_map_index(float input, const PixelTransferState &transfer,
@@ -8975,6 +9334,23 @@ HRESULT create_stencil_readback()
     return current->drawable->device->CreateTexture2D(&desc, nullptr, &current->drawable->stencil_readback);
 }
 
+HRESULT create_depth_readback()
+{
+    D3D11_TEXTURE2D_DESC desc = {};
+    desc.Width = current->drawable->width;
+    desc.Height = current->drawable->height;
+    desc.MipLevels = desc.ArraySize = desc.SampleDesc.Count = 1;
+    const DXGI_FORMAT storage = depth_format(current->pixel_format).storage;
+    // Staging copies from depth resources use the typeless member of the same
+    // format family, as the calibrated D24S8 readback above does.
+    desc.Format = storage == DXGI_FORMAT_D16_UNORM ? DXGI_FORMAT_R16_TYPELESS :
+        storage == DXGI_FORMAT_D32_FLOAT ? DXGI_FORMAT_R32_TYPELESS : storage;
+    desc.Usage = D3D11_USAGE_STAGING;
+    desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+    return current->drawable->device->CreateTexture2D(&desc, nullptr,
+        &current->drawable->stencil_readback);
+}
+
 D3D11_MAPPED_SUBRESOURCE map_stencil()
 {
     if (!current->drawable->stencil_readback) {
@@ -9019,6 +9395,26 @@ bool read_framebuffer_rgba(GLint x, GLint y, GLsizei w, GLsizei h, GLubyte *pixe
     }
     current->drawable->immediate->Unmap(current->drawable->readback, 0);
     return true;
+}
+
+D3D11_MAPPED_SUBRESOURCE map_depth()
+{
+    if (depth_format(current->pixel_format).storage == DXGI_FORMAT_D24_UNORM_S8_UINT)
+        return map_stencil();
+    if (!current->drawable->stencil_readback) {
+        const HRESULT hr = create_depth_readback();
+        if (FAILED(hr)) {
+            SetLastError(static_cast<DWORD>(hr));
+            set_error(GL_INVALID_OPERATION);
+            return {};
+        }
+    }
+    ID3D11Resource *source = nullptr;
+    current->drawable->depth_view->GetResource(&source);
+    const auto mapped = map_readback(current->drawable->stencil_readback, source,
+        current->drawable->width * (depth_format(current->pixel_format).bits == 16 ? 2 : 4));
+    source->Release();
+    return mapped;
 }
 
 void APIENTRY read_pixels(GLint x, GLint y, GLsizei w, GLsizei h,
@@ -9080,12 +9476,15 @@ void APIENTRY read_pixels(GLint x, GLint y, GLsizei w, GLsizei h,
         set_error(GL_INVALID_VALUE);
         return;
     }
-    if (!stencil && !current->drawable->has_pixels) {
+    const bool front_color = !stencil &&
+        (current->read_buffer == GL_FRONT || current->read_buffer == GL_FRONT_LEFT);
+    if (!stencil && (front_color ? !current->drawable->has_front_pixels : !current->drawable->has_pixels)) {
         set_error(GL_INVALID_OPERATION);
         return;
     }
 
-    const auto mapped = stencil ? map_stencil() :
+    const auto mapped = stencil ? map_stencil() : front_color ?
+        map_readback(current->drawable->front_readback, current->drawable->front, width * 4) :
         map_readback(current->drawable->readback, current->drawable->target, width * 4);
     if (!mapped.pData)
         return;
@@ -9116,7 +9515,168 @@ void APIENTRY read_pixels(GLint x, GLint y, GLsizei w, GLsizei h,
             }
         }
     }
-    current->drawable->immediate->Unmap(stencil ? current->drawable->stencil_readback : current->drawable->readback, 0);
+    current->drawable->immediate->Unmap(stencil ? current->drawable->stencil_readback :
+        front_color ? current->drawable->front_readback : current->drawable->readback, 0);
+}
+
+void copy_pixels_execute(GLint source_x, GLint source_y, GLsizei w, GLsizei h, GLenum type)
+{
+    if (type != GL_COLOR && type != GL_DEPTH && type != GL_STENCIL) {
+        set_error(GL_INVALID_ENUM);
+        return;
+    }
+    if (w < 0 || h < 0) {
+        set_error(GL_INVALID_VALUE);
+        return;
+    }
+    const bool depth = type == GL_DEPTH;
+    const bool stencil = type == GL_STENCIL;
+    if ((depth && !current->has_depth()) || (stencil && !current->has_stencil())) {
+        set_error(GL_INVALID_OPERATION);
+        return;
+    }
+    if (!w || !h || !current->raster_position.valid ||
+        current->pixel_transfer.zoom_x == 0 || current->pixel_transfer.zoom_y == 0)
+        return;
+    if ((depth || stencil) && !current->drawable->depth_view) {
+        set_error(GL_INVALID_OPERATION);
+        return;
+    }
+    const size_t width = static_cast<size_t>(w), height = static_cast<size_t>(h);
+    if (height && width > SIZE_MAX / height) {
+        set_error(GL_INVALID_VALUE);
+        return;
+    }
+    const size_t count = width * height;
+    if (!stencil && count > SIZE_MAX / (4 * sizeof(GLfloat))) {
+        set_error(GL_INVALID_VALUE);
+        return;
+    }
+    std::unique_ptr<GLfloat[]> rgba_or_depth;
+    std::unique_ptr<GLuint[]> indices;
+    if (stencil)
+        indices.reset(new (std::nothrow) GLuint[count]{});
+    else
+        rgba_or_depth.reset(new (std::nothrow) GLfloat[count * (depth ? 1 : 4)]{});
+    if ((stencil && !indices) || (!stencil && !rgba_or_depth)) {
+        set_error(GL_OUT_OF_MEMORY);
+        return;
+    }
+
+    {
+        BackendLock backing(current->backend, current->drawable, current->handle);
+        if (!prepare_surface())
+            return;
+        const UINT drawable_width = current->drawable->width;
+        const UINT drawable_height = current->drawable->height;
+        const bool source_intersects = int64_t(source_x) < drawable_width &&
+            int64_t(source_y) < drawable_height &&
+            int64_t(source_x) + w > 0 && int64_t(source_y) + h > 0;
+        if (source_intersects) {
+            D3D11_MAPPED_SUBRESOURCE mapped = {};
+            ID3D11Texture2D *stage = current->drawable->readback;
+            if (depth || stencil) {
+                mapped = stencil ? map_stencil() : map_depth();
+            } else if (current->read_buffer == GL_FRONT || current->read_buffer == GL_FRONT_LEFT) {
+                if (!current->drawable->has_front_pixels)
+                    return;
+                mapped = map_readback(current->drawable->front_readback,
+                    current->drawable->front, drawable_width * 4);
+            } else {
+                mapped = map_readback(stage, current->drawable->target, drawable_width * 4);
+            }
+            if (!mapped.pData)
+                return;
+            const auto *raw = static_cast<const BYTE *>(mapped.pData);
+            for (GLsizei row = 0; row < h; ++row) {
+                const int64_t gl_y = int64_t(source_y) + row;
+                if (gl_y < 0 || gl_y >= drawable_height)
+                    continue; // Out-of-window source values are undefined by GL.
+                const BYTE *source_row = raw + (drawable_height - 1 - static_cast<UINT>(gl_y)) * mapped.RowPitch;
+                for (GLsizei col = 0; col < w; ++col) {
+                    const int64_t gl_x = int64_t(source_x) + col;
+                    if (gl_x < 0 || gl_x >= drawable_width)
+                        continue;
+                    const size_t i = size_t(row) * width + static_cast<size_t>(col);
+                    const BYTE *pixel = source_row + static_cast<size_t>(gl_x) * 4;
+                    if (stencil) {
+                        indices[i] = pixel[current->drawable->stencil_byte];
+                    } else if (depth) {
+                        double value = 0;
+                        switch (depth_format(current->pixel_format).storage) {
+                        case DXGI_FORMAT_D16_UNORM: {
+                            uint16_t depth_value = 0;
+                            memcpy(&depth_value, source_row + static_cast<size_t>(gl_x) * 2, sizeof(depth_value));
+                            value = double(depth_value) / 65535.0;
+                            break;
+                        }
+                        case DXGI_FORMAT_D32_FLOAT: {
+                            float depth_value = 0;
+                            memcpy(&depth_value, source_row + static_cast<size_t>(gl_x) * 4, sizeof(depth_value));
+                            value = std::isfinite(depth_value) ? depth_value : 0.0;
+                            break;
+                        }
+                        default: {
+                            uint32_t packed = 0;
+                            memcpy(&packed, pixel, sizeof(packed));
+                            const uint32_t depth_value = current->drawable->stencil_byte == 0 ?
+                                packed >> 8 : packed & 0x00ffffffu;
+                            value = double(depth_value) / 16777215.0;
+                            break;
+                        }
+                        }
+                        rgba_or_depth[i] = static_cast<GLfloat>(std::clamp(value, 0.0, 1.0));
+                    } else {
+                        for (unsigned channel = 0; channel < 4; ++channel)
+                            rgba_or_depth[i * 4 + channel] = pixel_normalize(pixel[channel]);
+                    }
+                }
+            }
+            ID3D11Texture2D *mapped_stage = (depth || stencil) ? current->drawable->stencil_readback :
+                (current->read_buffer == GL_FRONT || current->read_buffer == GL_FRONT_LEFT) ?
+                    current->drawable->front_readback : current->drawable->readback;
+            current->drawable->immediate->Unmap(mapped_stage, 0);
+        }
+    }
+
+    // The framebuffer read above snapshots the complete source before any
+    // destination writes, so overlapping source and destination rectangles
+    // have stable copy semantics in either direction.
+    const GLenum draw_format = depth ? GL_DEPTH_COMPONENT :
+        stencil ? GL_STENCIL_INDEX : GL_RGBA;
+    draw_pixels_decoded(w, h, draw_format, rgba_or_depth.get(), indices.get());
+}
+
+void APIENTRY copy_pixels(GLint x, GLint y, GLsizei w, GLsizei h, GLenum type)
+{
+    if (!outside_primitive()) return;
+    if (w < 0 || h < 0) { set_error(GL_INVALID_VALUE); return; }
+    ListCommand command{ListOp::copy_pixels, type};
+    command.pixel_width = w;
+    command.pixel_height = h;
+    command.copy_x = x;
+    command.copy_y = y;
+    if (record_list_command(std::move(command))) return;
+    if (type != GL_COLOR && type != GL_STENCIL && type != GL_DEPTH) {
+        set_error(GL_INVALID_ENUM);
+        return;
+    }
+    if ((type == GL_DEPTH && !current->has_depth()) ||
+        (type == GL_STENCIL && !current->has_stencil())) {
+        set_error(GL_INVALID_OPERATION);
+        return;
+    }
+    if (current->selection.mode == GL_SELECT) return;
+    if (current->selection.mode == GL_FEEDBACK) {
+        if (current->raster_position.valid)
+            feedback_emit_raster(GL_COPY_PIXEL_TOKEN);
+        return;
+    }
+    if (current->selection.mode != GL_RENDER) {
+        set_error(GL_INVALID_OPERATION);
+        return;
+    }
+    copy_pixels_execute(x, y, w, h, type);
 }
 
 void APIENTRY get_tex_image(GLenum target, GLint level, GLenum format, GLenum type, GLvoid *pixels)
@@ -9691,11 +10251,10 @@ void replay_list(GLuint name)
         case ListOp::pop_name: pop_name(); break;
         case ListOp::push_name: push_name(command.first); break;
         case ListOp::pass_through: pass_through(v[0]); break;
-        case ListOp::draw_pixels: draw_pixels(static_cast<GLsizei>(command.plane[0]),
-            static_cast<GLsizei>(command.plane[1]), command.first, command.second, nullptr); break;
-        case ListOp::copy_pixels: copy_pixels(static_cast<GLint>(command.plane[0]),
-            static_cast<GLint>(command.plane[1]), static_cast<GLsizei>(command.plane[2]),
-            static_cast<GLsizei>(command.plane[3]), command.first); break;
+        case ListOp::draw_pixels: execute_draw_pixels_decoded(command.pixel_width, command.pixel_height,
+            command.pixel_format, command.pixel_data.get(), command.pixel_indices.get()); break;
+        case ListOp::copy_pixels: copy_pixels(command.copy_x, command.copy_y,
+            command.pixel_width, command.pixel_height, command.first); break;
         case ListOp::pixel_transfer_f: pixel_transfer_f(command.first, v[0]); break;
         case ListOp::pixel_transfer_i: pixel_transfer_i(command.first, static_cast<GLint>(command.plane[0])); break;
         case ListOp::pixel_map:
@@ -10526,6 +11085,8 @@ const osvgpu_gl_dispatch &dispatch()
         entries.slots[OSVGPU_GL_GET_PIXEL_MAP_UIV] = surface_guarded_proc<get_pixel_map<GLuint>>();
         entries.slots[OSVGPU_GL_GET_PIXEL_MAP_USV] = surface_guarded_proc<get_pixel_map<GLushort>>();
         entries.slots[OSVGPU_GL_READ_PIXELS] = surface_guarded_proc<read_pixels>();
+        entries.slots[OSVGPU_GL_COPY_PIXELS] = surface_guarded_proc<copy_pixels>();
+        entries.slots[OSVGPU_GL_DRAW_PIXELS] = surface_guarded_proc<draw_pixels>();
         entries.slots[OSVGPU_GL_GET_ERROR] = reinterpret_cast<PROC>(get_error);
         entries.slots[OSVGPU_GL_GET_POINTERV] = surface_guarded_proc<get_pointerv>();
         entries.slots[OSVGPU_GL_PUSH_CLIENT_ATTRIB] = surface_guarded_proc<push_client_attrib>();
@@ -11129,6 +11690,7 @@ ICD BOOL APIENTRY DrvSwapBuffers(HDC dc)
             status = ERROR_INVALID_OPERATION;
         if (status == ERROR_SUCCESS) {
             drawable->immediate->OMSetRenderTargets(0, nullptr, nullptr);
+            drawable->immediate->CopyResource(drawable->front_pending, drawable->target);
             drawable->immediate->Flush();
             drawable->presenting = true;
             swap = drawable->swap;
@@ -11146,6 +11708,10 @@ ICD BOOL APIENTRY DrvSwapBuffers(HDC dc)
         {
             BackendLock backing(backend);
             drawable->observe_status(status);
+            if (status == ERROR_SUCCESS) {
+                drawable->immediate->CopyResource(drawable->front, drawable->front_pending);
+                drawable->has_front_pixels = true;
+            }
             drawable->presenting = false;
         }
         retire_drawables(backend, retired);

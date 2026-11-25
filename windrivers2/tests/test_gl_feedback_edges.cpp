@@ -22,6 +22,38 @@ static void raster_case(Context &c){
  check(out[0]==GL_DRAW_PIXEL_TOKEN && out[3]==GL_COPY_PIXEL_TOKEN && out[6]==GL_BITMAP_TOKEN,"ordered raster token types");
  for(unsigned i=0;i<3;++i){check(out[3*i+1]==60 && out[3*i+2]==60,"all raster tokens use unchanged origin before bitmap move");}
 }
+static void pixel_mode_contract(Context &c){
+ static_assert(OSVGPU_GL_DRAW_PIXELS==257 && OSVGPU_GL_COPY_PIXELS==255,"pixel ICD ordinals");
+ const auto public_draw=reinterpret_cast<decltype(&draw_pixels)>(dispatch().slots[OSVGPU_GL_DRAW_PIXELS]);
+ const auto public_copy=reinterpret_cast<decltype(&copy_pixels)>(dispatch().slots[OSVGPU_GL_COPY_PIXELS]);
+ check(public_draw&&public_copy,"pixel entrypoints are installed at ABI ordinals");
+ reset(c);GLubyte source[4]={9,8,7,6};
+ // RasterPos is the only selection hit. Pixel commands never initialize or touch a backend.
+ GLuint hits[16]={};select_buffer(16,hits);render_mode(GL_SELECT);raster_position(0,0,0,1);
+ public_draw(1,1,GL_RGBA,GL_UNSIGNED_BYTE,source);public_copy(0,0,1,1,GL_COLOR);
+ check(c.backend==nullptr&&c.drawable==nullptr,"selection pixel commands bypass backend setup");
+ check(render_mode(GL_RENDER)==1&&hits[0]==0,"selection records the RasterPos hit once");
+ reset(c);GLfloat out[32]={};feedback_buffer(32,GL_2D,out);render_mode(GL_FEEDBACK);
+ raster_position(0,0,0,1);public_draw(1,1,GL_RGBA,GL_UNSIGNED_BYTE,source);public_copy(0,0,1,1,GL_COLOR);
+ check(c.backend==nullptr&&c.drawable==nullptr,"feedback pixel commands bypass backend setup");
+ check(render_mode(GL_RENDER)==6&&out[0]==GL_DRAW_PIXEL_TOKEN&&out[3]==GL_COPY_PIXEL_TOKEN,"feedback emits one correctly typed token per pixel operation");
+ // Every GL 1.1 feedback type carries its specified raster payload length and token.
+ const GLenum types[]={GL_2D,GL_3D,GL_3D_COLOR,GL_3D_COLOR_TEXTURE,GL_4D_COLOR_TEXTURE};
+ const GLint payloads[]={2,3,7,11,12};
+ for(unsigned i=0;i<5;++i){reset(c);GLfloat typed[32]={};feedback_buffer(32,types[i],typed);render_mode(GL_FEEDBACK);raster_position(0,0,0,1);c.raster_position.color[0]=.1f;c.raster_position.color[1]=.2f;c.raster_position.color[2]=.3f;c.raster_position.color[3]=.4f;c.raster_position.uv[0]=.5f;c.raster_position.uv[1]=.6f;c.raster_position.uv[2]=.7f;c.raster_position.uv[3]=.8f;public_draw(1,1,GL_RGBA,GL_UNSIGNED_BYTE,source);public_copy(0,0,1,1,GL_COLOR);const GLint stride=payloads[i]+1;check(render_mode(GL_RENDER)==2*stride,"feedback raster tokens have type-specific payload length");check(typed[0]==GL_DRAW_PIXEL_TOKEN&&typed[stride]==GL_COPY_PIXEL_TOKEN,"feedback payload types retain command order");}
+ // Invalid raster positions produce no token, and feedback never advances raster position.
+ reset(c);GLfloat tiny[2]={};feedback_buffer(2,GL_2D,tiny);render_mode(GL_FEEDBACK);
+ c.raster_position.valid=false;public_draw(1,1,GL_RGBA,GL_UNSIGNED_BYTE,source);public_copy(0,0,1,1,GL_COLOR);
+ check(render_mode(GL_RENDER)==0,"invalid raster position emits no pixel token");
+ reset(c);feedback_buffer(2,GL_2D,tiny);render_mode(GL_FEEDBACK);raster_position(0,0,0,1);
+ public_draw(1,1,GL_RGBA,GL_UNSIGNED_BYTE,source);check(render_mode(GL_RENDER)==-1,"feedback pixel token overflow is reported");
+ // A compiled DrawPixels owns client bytes; mode is selected at list execution.
+ reset(c);gen_lists(1);new_list(77,GL_COMPILE);public_draw(1,1,GL_RGBA,GL_UNSIGNED_BYTE,source);public_copy(0,0,1,1,GL_COLOR);end_list();
+ source[0]=99;
+ GLfloat list_feedback[16]={};feedback_buffer(16,GL_2D,list_feedback);render_mode(GL_FEEDBACK);raster_position(0,0,0,1);replay_list(77);
+ check(render_mode(GL_RENDER)==6&&list_feedback[0]==GL_DRAW_PIXEL_TOKEN&&list_feedback[3]==GL_COPY_PIXEL_TOKEN,"list pixel modes are evaluated at execution");
+ delete_lists(77,1);check(c.backend==nullptr&&c.drawable==nullptr,"all pixel mode paths retain backend-free behavior");
+}
 static void long_loop(bool closing_visible){
  begin(GL_LINE_LOOP);
  vertex2f(-2,closing_visible?0:-2);
@@ -49,7 +81,7 @@ static void selection_loops(Context &c){
 int main(int argc,char **argv){
  auto *c=new Context(nullptr,0);c->list_space=new ListSpace;
  if(argc==1 || std::strcmp(argv[1],"raster")==0){raster_case(*c);}
- if(argc==1 || std::strcmp(argv[1],"feedback")==0){feedback_loops(*c);}
+ if(argc==1 || std::strcmp(argv[1],"feedback")==0){feedback_loops(*c);pixel_mode_contract(*c);}
  if(argc==1 || std::strcmp(argv[1],"selection")==0){selection_loops(*c);}
  check(c->backend==nullptr,"feedback and selection edge cases never acquire a backend");current=nullptr;delete c;
  std::puts("PASS raster preservation and selection/feedback loop closure across internal batches. CPU/Wine only.");

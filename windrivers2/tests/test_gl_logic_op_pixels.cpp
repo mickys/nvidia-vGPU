@@ -113,6 +113,18 @@ int main(int argc,char **argv){
  for(unsigned op=0;op<16;++op)for(unsigned c=0;c<4;++c)check(cpu_op(operations[op],source[c],destination[c])==golden[op][c],"independent CPU formula golden vector");
  const size_t at=(32*64+32)*4;
  for(GLenum op:operations){reset();clear_color(destination[0]/255.f,destination[1]/255.f,destination[2]/255.f,destination[3]/255.f);clear(GL_COLOR_BUFFER_BIT);logic_op(op);color4ub(source[0],source[1],source[2],source[3]);begin(GL_POINTS);vertex(32,32);end();check(ctx->error==GL_NO_ERROR,"logic-op resource-backed draw on native or shader fallback");auto pixels=capture();for(unsigned c=0;c<4;++c)check(pixels[at+c]==cpu_op(op,source[c],destination[c]),"exact per-channel fallback/native logic-op byte result");}
+ // DrawPixels and CopyPixels share the fragment logic-op pipeline; both must
+ // combine exact source and destination bytes through an actual RTV/readback.
+ const GLubyte pixel_source[4]={0x35,0x6a,0x97,0xc4};const GLubyte pixel_destination[4]={0xa3,0x59,0x2e,0x71};
+ reset();clear_color(pixel_destination[0]/255.f,pixel_destination[1]/255.f,pixel_destination[2]/255.f,pixel_destination[3]/255.f);clear(GL_COLOR_BUFFER_BIT);
+ logic_op(GL_XOR);set_capability<true>(GL_COLOR_LOGIC_OP);ctx->raster_position.valid=true;ctx->raster_position.window[0]=32;ctx->raster_position.window[1]=32;
+ draw_pixels(1,1,GL_RGBA,GL_UNSIGNED_BYTE,pixel_source);check(ctx->error==GL_NO_ERROR,"DrawPixels with GL_COLOR_LOGIC_OP enabled");auto draw_pixels_logic=capture();
+ for(unsigned c=0;c<4;++c)check(draw_pixels_logic[at+c]==BYTE(pixel_source[c]^pixel_destination[c]),"DrawPixels applies bitwise logic op to source and destination bytes");
+ set_capability<false>(GL_COLOR_LOGIC_OP);reset();clear_color(pixel_destination[0]/255.f,pixel_destination[1]/255.f,pixel_destination[2]/255.f,pixel_destination[3]/255.f);clear(GL_COLOR_BUFFER_BIT);
+ ctx->raster_position.window[0]=12;ctx->raster_position.window[1]=12;draw_pixels(1,1,GL_RGBA,GL_UNSIGNED_BYTE,pixel_source);check(ctx->error==GL_NO_ERROR,"CopyPixels source pixel setup");
+ ctx->raster_position.window[0]=32;ctx->raster_position.window[1]=32;logic_op(GL_XOR);set_capability<true>(GL_COLOR_LOGIC_OP);copy_pixels(12,12,1,1,GL_COLOR);check(ctx->error==GL_NO_ERROR,"CopyPixels with GL_COLOR_LOGIC_OP enabled");auto copy_pixels_logic=capture();
+ for(unsigned c=0;c<4;++c){check(copy_pixels_logic[at+c]==BYTE(pixel_source[c]^pixel_destination[c]),"CopyPixels applies bitwise logic op to source and destination bytes");}
+ set_capability<true>(GL_COLOR_LOGIC_OP);
  // Ordered overlapping primitives in one Begin and across Draw calls must see the preceding result.
  reset();clear_color(destination[0]/255.f,destination[1]/255.f,destination[2]/255.f,destination[3]/255.f);clear(GL_COLOR_BUFFER_BIT);logic_op(GL_XOR);set_capability<true>(GL_BLEND);blend_func(GL_ONE,GL_ZERO);color4ub(source[0],source[1],source[2],source[3]);begin(GL_POINTS);vertex(32,32);vertex(32,32);end();auto twice=capture();for(unsigned c=0;c<4;++c)check(twice[at+c]==destination[c],"XOR overlap twice cancels within one Begin");
  reset();clear_color(destination[0]/255.f,destination[1]/255.f,destination[2]/255.f,destination[3]/255.f);clear(GL_COLOR_BUFFER_BIT);begin(GL_POINTS);vertex(32,32);end();begin(GL_POINTS);vertex(32,32);end();auto across_draws=capture();for(unsigned c=0;c<4;++c)check(across_draws[at+c]==destination[c],"XOR overlap twice cancels across Begin/End draws");set_capability<false>(GL_BLEND);
