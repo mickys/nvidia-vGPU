@@ -1,5 +1,13 @@
 # Changelog
 
+## OpenGL · Scalar texture parameter display lists
+
+Commit timestamp: 2026-11-25T04:57:50+02:00 · 2026-11-25 04:57:50 EET (UTC+02:00) · `2532cb6`
+
+Current-source Werror production and fixture builds and independent private Wine replay passed deferred scalar texture parameter commands, compile-and-execute, copied priority precision and invalid controls. Reviewer replay confirmed execution changes the texture bound at call time, preserving the compile-time texture. MapGrid, evaluator, integer texture query, list and residency regressions passed. Vector setters, border color, legal 1D targets and native pixels remain open.
+
+Exact accepted patch `47b2bc978cabcd4e8b7cbfe747a7204fdf1055f936be7c369d5b7b36ac5b1955`; independent review `plan5-texparam-review-050`. Original current-source regression failed with GL_INVALID_OPERATION during valid GL_COMPILE; corrected replay passed. Full-function coverage remains partial.
+
 ## OpenGL · One-dimensional evaluator maps and coordinates
 
 Commit timestamp: 2026-11-25T04:49:03+02:00 · 2026-11-25 04:49:03 EET (UTC+02:00) · `63796ef`

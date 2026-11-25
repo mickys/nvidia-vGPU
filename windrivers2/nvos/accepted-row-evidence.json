@@ -294,12 +294,12 @@
     {
       "api": "OpenGL",
       "name": "glTexParameterf",
-      "description": "Tex Parameterf · GL_VERSION_1_0 (target, pname, param) Project evidence: Direct ICD Wine replay passed bounded GL_TEXTURE_2D GL_TEXTURE_PRIORITY scalar updates, clamping and default-texture readback. Full parameter/target coverage and native pixels remain unqualified."
+      "description": "Tex Parameterf · GL_VERSION_1_0 (target, pname, param) Project evidence: Direct ICD Wine replay passed bounded GL_TEXTURE_2D GL_TEXTURE_PRIORITY scalar updates, clamping and default-texture readback. Full parameter/target coverage and native pixels remain unqualified. Project evidence: Current-source Werror production and fixture builds and independent private Wine replay passed deferred scalar texture parameter commands, compile-and-execute, copied priority precision and invalid controls. Reviewer replay confirmed execution changes the texture bound at call time, preserving the compile-time texture. MapGrid, evaluator, integer texture query, list and residency regressions passed. Vector setters, border color, legal 1D targets and native pixels remain open."
     },
     {
       "api": "OpenGL",
       "name": "glTexParameteri",
-      "description": "Tex Parameteri · GL_VERSION_1_0 (target, pname, param) Project evidence: Direct ICD Wine replay passed bounded GL_TEXTURE_2D GL_TEXTURE_PRIORITY scalar updates, clamping and default-texture readback. Full parameter/target coverage and native pixels remain unqualified."
+      "description": "Tex Parameteri · GL_VERSION_1_0 (target, pname, param) Project evidence: Direct ICD Wine replay passed bounded GL_TEXTURE_2D GL_TEXTURE_PRIORITY scalar updates, clamping and default-texture readback. Full parameter/target coverage and native pixels remain unqualified. Project evidence: Current-source Werror production and fixture builds and independent private Wine replay passed deferred scalar texture parameter commands, compile-and-execute, copied priority precision and invalid controls. Reviewer replay confirmed execution changes the texture bound at call time, preserving the compile-time texture. MapGrid, evaluator, integer texture query, list and residency regressions passed. Vector setters, border color, legal 1D targets and native pixels remain open."
     },
     {
       "api": "OpenGL",
