@@ -1,5 +1,13 @@
 # Changelog
 
+## OpenGL · logical texture readback component mapping
+
+Commit timestamp: 2026-11-25T14:36:22+02:00 · 2026-11-25 14:36:22 EET (UTC+02:00) · `2626c75`
+
+Corrected GL 1.1 logical component expansion for GetTexImage and the tested framebuffer-copy query path: ALPHA maps to (0,0,0,A); LUMINANCE and INTENSITY to (R,0,0,1); LUMINANCE_ALPHA to (R,0,0,A); RGB to (R,G,B,1); and RGBA remains unchanged. Pixel-transfer bypass is preserved. The current production ICD built with Werror; GetTexImage ordinal 281 and the copy/query fixture passed, including 4,256 logical-format query cases and 263 retained rendered copy cases. The copy fixture also covers eight output formats, seven scalar types, swaps, row alignment/skips, padding guards, and transfer bypass. This is offline CPU/Wine evidence only. GetTexImage remains Partial; explicit image border=1 remains unsupported, and native/public ICD/physical GPU behavior is unqualified.
+
+Exact patch d3fb439d28ca8e692c18536c2178a99fa56461282bd8ddb63600d794ea886763; independent review `plan5-getteximage-runtime-review-243`; current-source qualification `plan5-getteximage-merge-245`. The 13,824 shader variant review for the prior CopyTex patch was not repeated because its shader program is unchanged.
+
 ## OpenGL · partial CopyTexImage2D and CopyTexSubImage2D
 
 Commit timestamp: 2026-11-25T14:17:29+02:00 · 2026-11-25 14:17:29 EET (UTC+02:00) · `5e03c91`

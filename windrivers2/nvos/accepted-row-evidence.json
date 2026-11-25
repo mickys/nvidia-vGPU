@@ -734,7 +734,7 @@
     {
       "api": "OpenGL",
       "name": "glGetTexImage",
-      "description": "Partial glGetTexImage support now covers tested GL_TEXTURE_1D as well as the prior supported GL_TEXTURE_2D CPU RGBA8 path. The 1D fixture passed level readback and subimage-update readback; existing 2D format/type/packing/swizzle scope remains as previously recorded. Other formats/legacy cases, native/public ICD routing and GPU qualification remain open."
+      "description": "Partial glGetTexImage support now covers tested GL_TEXTURE_1D as well as the prior supported GL_TEXTURE_2D CPU RGBA8 path. The 1D fixture passed level readback and subimage-update readback; existing 2D format/type/packing/swizzle scope remains as previously recorded. Other formats/legacy cases, native/public ICD routing and GPU qualification remain open. Corrected GL 1.1 logical component expansion for GetTexImage and the tested framebuffer-copy query path: ALPHA maps to (0,0,0,A); LUMINANCE and INTENSITY to (R,0,0,1); LUMINANCE_ALPHA to (R,0,0,A); RGB to (R,G,B,1); and RGBA remains unchanged. Pixel-transfer bypass is preserved. The current production ICD built with Werror; GetTexImage ordinal 281 and the copy/query fixture passed, including 4,256 logical-format query cases and 263 retained rendered copy cases. The copy fixture also covers eight output formats, seven scalar types, swaps, row alignment/skips, padding guards, and transfer bypass. This is offline CPU/Wine evidence only. GetTexImage remains Partial; explicit image border=1 remains unsupported, and native/public ICD/physical GPU behavior is unqualified. Function status remains Partial."
     },
     {
       "api": "OpenGL",
@@ -790,6 +790,11 @@
       "api": "OpenGL",
       "name": "GL 1.1 CopyTexImage2D/CopyTexSubImage2D internal pixel qualification",
       "description": "Internal CopyTexImage/CopyTexSubImage passed 263 rendered cases across tested legal GL 1.1 base and sized COLOR formats, including ALPHA, LUMINANCE, LUMINANCE_ALPHA, and INTENSITY. Readback guards, pixel transfer mapping, exactly-once copy, format/error distinctions and failure nonmutation passed in focused private CPU/Wine fixtures. The fragment constant-buffer TextureFormat field is at offset 204 in a 208-byte buffer. Explicit image border=1 remains unsupported. Copy source reads are limited to BACK/BACK_LEFT layers; front-buffer source support is pending G03 work239. WARP was requested; the adapter identity is reported separately and does not establish GPU qualification. No current native/public ICD or physical GPU result is claimed."
+    },
+    {
+      "api": "OpenGL",
+      "name": "GL 1.1 logical texture readback component qualification",
+      "description": "Offline CPU/Wine qualification of tested GL 1.1 logical component expansion: ALPHA\u2192(0,0,0,A); LUMINANCE and INTENSITY\u2192(R,0,0,1); LUMINANCE_ALPHA\u2192(R,0,0,A); RGB\u2192(R,G,B,1); RGBA unchanged. GetTexImage ordinal 281 passed supported format/type, 1D/2D object, mip, pack layout/swap, error and transfer-bypass checks. The CopyTex query fixture passed 4,256 logical-format query cases and retained 263 rendered cases. CPU line-width bootstrap passed before the SDK d3dcompiler_47.dll was installed in the private Wine prefix. The old logical-mapping negative control failed at the expected Table 6.1 assertion. No native/public ICD or physical GPU result is claimed; GetTexImage remains Partial and explicit image border=1 remains unsupported."
     }
   ]
 }
