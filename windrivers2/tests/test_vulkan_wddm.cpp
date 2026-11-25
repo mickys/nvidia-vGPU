@@ -277,6 +277,51 @@ bool fixture_wddm_pin_module()
     return !fail_module_pin;
 }
 
+static void test_free_command_arrays(PFN_vkGetDeviceProcAddr gdpa,
+    PFN_vkCreateDevice create_device_api, PFN_vkDestroyDevice destroy_device_api,
+    VkPhysicalDevice physical, const VkDeviceCreateInfo &info)
+{
+    trace.clear();
+    VkDevice device{};
+    assert(create_device_api(physical,&info,nullptr,&device)==VK_SUCCESS);
+    const auto create_pool=reinterpret_cast<PFN_vkCreateCommandPool>(gdpa(device,"vkCreateCommandPool"));
+    const auto destroy_pool=reinterpret_cast<PFN_vkDestroyCommandPool>(gdpa(device,"vkDestroyCommandPool"));
+    const auto allocate=reinterpret_cast<PFN_vkAllocateCommandBuffers>(gdpa(device,"vkAllocateCommandBuffers"));
+    const auto release=reinterpret_cast<PFN_vkFreeCommandBuffers>(gdpa(device,"vkFreeCommandBuffers"));
+    const auto begin=reinterpret_cast<PFN_vkBeginCommandBuffer>(gdpa(device,"vkBeginCommandBuffer"));
+    const auto copy=reinterpret_cast<PFN_vkCmdCopyBuffer>(gdpa(device,"vkCmdCopyBuffer"));
+    const auto end=reinterpret_cast<PFN_vkEndCommandBuffer>(gdpa(device,"vkEndCommandBuffer"));
+    assert(create_pool&&destroy_pool&&allocate&&release&&begin&&copy&&end);
+    auto *source=static_cast<unsigned char *>(VirtualAlloc(nullptr,osvgpu_probe_buffer_bytes,MEM_RESERVE|MEM_COMMIT,PAGE_READWRITE));
+    auto *destination=static_cast<unsigned char *>(VirtualAlloc(nullptr,osvgpu_probe_buffer_bytes,MEM_RESERVE|MEM_COMMIT,PAGE_READWRITE));
+    assert(source&&destination);std::memset(source,0x35,osvgpu_probe_buffer_bytes);std::memset(destination,0xca,osvgpu_probe_buffer_bytes);
+    VkBuffer buffers[2]{};
+    assert(osvgpu_vulkan_fixture_attach_buffers(device,source,destination,&buffers[0],&buffers[1])==STATUS_SUCCESS);
+    VkCommandPoolCreateInfo pi{};pi.sType=VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
+    VkCommandPool pool{};assert(create_pool(device,&pi,nullptr,&pool)==VK_SUCCESS);
+    VkCommandBufferAllocateInfo ai{};ai.sType=VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+    ai.commandPool=pool;ai.level=VK_COMMAND_BUFFER_LEVEL_PRIMARY;ai.commandBufferCount=1;
+    VkCommandBufferBeginInfo bi{};bi.sType=VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+    const auto before=trace;
+    for(unsigned position=0;position<3;++position) {
+        VkCommandBuffer command{};assert(allocate(device,&ai,&command)==VK_SUCCESS&&valid_loader_magic_value(command));
+        assert(begin(command,&bi)==VK_SUCCESS);const VkBufferCopy region{3,7,11};copy(command,buffers[0],buffers[1],1,&region);
+        const VkCommandBuffer all_null[3]{};release(device,pool,3,all_null);
+        assert(end(command)==VK_SUCCESS); // null entries must preserve recording
+        VkCommandBuffer mixed[3]{};mixed[position]=command;release(device,pool,3,mixed);
+        VkCommandBuffer replacement{};
+        assert(allocate(device,&ai,&replacement)==VK_SUCCESS&&valid_loader_magic_value(replacement));
+        assert(begin(replacement,&bi)==VK_SUCCESS);copy(replacement,buffers[0],buffers[1],1,&region);
+        assert(end(replacement)==VK_SUCCESS); // stale copy/error state was discarded
+        release(device,pool,1,&replacement);
+    }
+    assert(trace==before); // freeing host recordings never submits GPU work
+    for(UINT i=0;i<osvgpu_probe_buffer_bytes;++i)assert(source[i]==0x35&&destination[i]==0xca);
+    destroy_pool(device,pool,nullptr);destroy_device_api(device,nullptr);
+    check_backing(0,MEM_FREE);check_backing(1,MEM_FREE);
+    std::puts("PASS FreeCommandBuffers null arrays, valid handle in each position, recording preservation and fresh allocation without backend work");
+}
+
 int main()
 {
     DXGI_ADAPTER_DESC1 desc{};
@@ -774,6 +819,7 @@ int main()
         check_backing(1, MEM_FREE);
     }
     std::puts("PASS public queue/device idle before and after byte-verified submissions; sticky render/signal/timeout device loss");
+    test_free_command_arrays(gdpa,create_device_api,destroy_device_api,physical,device_info);
 
     short_context = true;
     fail = 'c';

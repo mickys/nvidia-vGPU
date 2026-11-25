@@ -517,9 +517,13 @@ static VKAPI_ATTR VkResult VKAPI_CALL allocate_command_buffers(VkDevice device,
 static VKAPI_ATTR void VKAPI_CALL free_command_buffers(VkDevice device,
     VkCommandPool pool, uint32_t count, const VkCommandBuffer *buffers)
 {
-    if (device && pool == &device->command_pool && count == 1 && buffers &&
-        buffers[0] == &device->command_buffer)
-        device->command_buffer = {};
+    if (!device || pool != &device->command_pool || !pool->live || !buffers)
+        return;
+    // The current profile has one live primary buffer, but valid free arrays
+    // may place that handle anywhere among null entries.
+    for (uint32_t i = 0; i < count; ++i)
+        if (buffers[i] == &device->command_buffer)
+            device->command_buffer = {};
 }
 
 // Reset command contents without changing the live handle or loader-owned
