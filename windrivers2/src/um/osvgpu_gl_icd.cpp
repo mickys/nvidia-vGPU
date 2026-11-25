@@ -349,7 +349,7 @@ enum class TextureMode : unsigned { none, modulate, decal, replace_rgba, replace
 
 using StipplePattern = std::array<GLuint, 32>;
 
-enum class ListOp { line_stipple, front_face, depth_range, polygon_offset, polygon_mode, point_size, line_width, edge_flag, polygon_stipple, begin, end, vertex, rectangle, raster_position, bitmap, translate, normal, color, material, shade, call, call_offset, list_base, enable, disable, alpha_func, blend_func,
+enum class ListOp { line_stipple, front_face, depth_range, polygon_offset, polygon_mode, point_size, line_width, edge_flag, polygon_stipple, begin, end, vertex, rectangle, raster_position, bitmap, translate, normal, color, material, shade, call, call_offset, list_base, enable, disable, alpha_func, blend_func, init_names, load_name, pop_name, push_name,
                     tex_coord, bind_texture, tex_env, texture_upload, array_draw, fog, hint,
                     fog_coord, push_attrib, pop_attrib, color_material, light_model, light, clip_plane, tex_gen_mode,
                     clear, clear_accum, clear_index, clear_color, clear_depth, clear_stencil, depth_mask, stencil_mask, scissor, stencil_func, stencil_op, color_mask, draw_buffer, read_buffer, scale, push_matrix, pop_matrix, matrix_mode, load_identity, load_matrix, mult_matrix, prioritize_textures, map_grid1, map_grid2, map1, map2, eval1, eval2, eval_point1, eval_mesh1, eval_point2, eval_mesh2, tex_parameter, tex_border, index, index_mask, pixel_transfer_f, pixel_transfer_i, pixel_map, pixel_zoom };
@@ -382,6 +382,20 @@ struct PixelTransferState {
     GLfloat depth_scale = 1, depth_bias = 0;
     GLint index_shift = 0, index_offset = 0;
     bool map_color = false, map_stencil = false;
+};
+
+constexpr unsigned max_name_stack_depth = 64;
+struct SelectionState {
+    bool buffer_specified = false;
+    GLenum mode = GL_RENDER;
+    GLuint *buffer = nullptr;
+    GLsizei capacity = 0;
+    size_t written = 0;
+    GLint hits = 0;
+    std::array<GLuint, max_name_stack_depth> names{};
+    unsigned name_count = 0;
+    bool hit = false, overflow = false;
+    GLdouble min_depth = 1, max_depth = 0;
 };
 
 struct BitmapView {
@@ -1183,6 +1197,7 @@ struct Context {
     GLfloat uv[4] = {0, 0, 0, 1};
     PixelStoreState pack, unpack;
     PixelTransferState pixel_transfer;
+    SelectionState selection;
     std::array<PixelMapTable, pixel_map_names.size()> pixel_maps;
     // Client-owned storage, read only during array draws.
     ClientArrays arrays;
@@ -2299,6 +2314,105 @@ bool outside_primitive()
     return false;
 }
 
+void selection_flush_hit()
+{
+    auto &s = current->selection;
+    if (!s.hit)
+        return;
+    const size_t count = 3 + s.name_count;
+    const size_t room = s.capacity > 0 && s.written < static_cast<size_t>(s.capacity) ?
+        static_cast<size_t>(s.capacity) - s.written : 0;
+    const size_t copy = std::min(count, room);
+    if (copy && s.buffer) {
+        size_t at = s.written;
+        auto put = [&](GLuint value) { if (at < s.written + copy) s.buffer[at++] = value; };
+        put(static_cast<GLuint>(s.name_count));
+        const auto depth = [](GLdouble z) {
+            return static_cast<GLuint>(std::floor(std::clamp(z, 0.0, 1.0) * 4294967295.0 + 0.5));
+        };
+        put(depth(s.min_depth)); put(depth(s.max_depth));
+        for (unsigned i = 0; i < s.name_count; ++i) put(s.names[i]);
+        s.written += copy;
+    }
+    if (copy != count) s.overflow = true;
+    if (s.hits < INT_MAX) ++s.hits;
+    s.hit = false;
+    s.min_depth = 1; s.max_depth = 0;
+}
+
+void selection_names_changed()
+{
+    auto &s = current->selection;
+    if (s.mode == GL_SELECT) selection_flush_hit();
+}
+
+void APIENTRY select_buffer(GLsizei size, GLuint *buffer)
+{
+    if (!outside_primitive()) return;
+    if (current->selection.mode == GL_SELECT) { set_error(GL_INVALID_OPERATION); return; }
+    if (size < 0) { set_error(GL_INVALID_VALUE); return; }
+    current->selection.buffer_specified = true;
+    current->selection.buffer = buffer;
+    current->selection.capacity = size;
+    current->selection.written = 0;
+}
+
+GLint APIENTRY render_mode(GLenum mode)
+{
+    if (!outside_primitive()) return 0;
+    auto &s = current->selection;
+    if (mode != GL_RENDER && mode != GL_SELECT && mode != GL_FEEDBACK) {
+        set_error(GL_INVALID_ENUM); return 0;
+    }
+    // Feedback has a distinct buffer format and is deliberately not advertised.
+    if (mode == GL_FEEDBACK || s.mode == GL_FEEDBACK) {
+        set_error(GL_INVALID_OPERATION); return 0;
+    }
+    if (mode == GL_SELECT && !s.buffer_specified) { set_error(GL_INVALID_OPERATION); return 0; }
+    GLint result = 0;
+    if (s.mode == GL_SELECT) {
+        selection_flush_hit();
+        result = s.overflow ? -1 : s.hits;
+        s.written = 0; s.hits = 0; s.overflow = false;
+    }
+    s.name_count = 0;
+    s.hit = false;
+    s.mode = mode;
+    return result;
+}
+
+void APIENTRY init_names()
+{
+    if (!outside_primitive()) return;
+    if (record_list_command({ListOp::init_names})) return;
+    if (current->selection.mode != GL_SELECT) return;
+    selection_names_changed(); current->selection.name_count = 0;
+}
+void APIENTRY load_name(GLuint name)
+{
+    if (!outside_primitive()) return;
+    if (record_list_command({ListOp::load_name, name})) return;
+    auto &s = current->selection; if (s.mode != GL_SELECT) return;
+    if (!s.name_count) { set_error(GL_INVALID_OPERATION); return; }
+    selection_names_changed(); s.names[s.name_count - 1] = name;
+}
+void APIENTRY pop_name()
+{
+    if (!outside_primitive()) return;
+    if (record_list_command({ListOp::pop_name})) return;
+    auto &s = current->selection; if (s.mode != GL_SELECT) return;
+    if (!s.name_count) { set_error(GL_STACK_UNDERFLOW); return; }
+    selection_names_changed(); --s.name_count;
+}
+void APIENTRY push_name(GLuint name)
+{
+    if (!outside_primitive()) return;
+    if (record_list_command({ListOp::push_name, name})) return;
+    auto &s = current->selection; if (s.mode != GL_SELECT) return;
+    if (s.name_count == max_name_stack_depth) { set_error(GL_STACK_OVERFLOW); return; }
+    selection_names_changed(); s.names[s.name_count++] = name;
+}
+
 ULONG_PTR APIENTRY unsupported()
 {
     set_error(GL_INVALID_OPERATION);
@@ -2346,6 +2460,7 @@ void APIENTRY get_pointerv(GLenum name, GLvoid **value)
     case GL_EDGE_FLAG_ARRAY_POINTER: *value = reinterpret_cast<GLvoid *>(arrays.edge.base); break;
     case GL_COLOR_ARRAY_POINTER: *value = reinterpret_cast<GLvoid *>(arrays.color.base); break;
     case GL_TEXTURE_COORD_ARRAY_POINTER: *value = reinterpret_cast<GLvoid *>(arrays.texcoord.base); break;
+    case GL_SELECTION_BUFFER_POINTER: *value = current->selection.buffer; break;
     default: set_error(GL_INVALID_ENUM); break;
     }
 }
@@ -2417,6 +2532,10 @@ void APIENTRY get_state(GLenum name, Scalar *values)
         return;
     }
     switch (name) {
+    case GL_RENDER_MODE: store(0, current->selection.mode); break;
+    case GL_NAME_STACK_DEPTH: store(0, current->selection.name_count); break;
+    case GL_MAX_NAME_STACK_DEPTH: store(0, max_name_stack_depth); break;
+    case GL_SELECTION_BUFFER_SIZE: store(0, current->selection.capacity); break;
     case GL_ATTRIB_STACK_DEPTH: store(0, current->attrib_depth); break;
     case GL_MAX_ATTRIB_STACK_DEPTH: store(0, max_attrib_depth); break;
     case GL_FOG_COORDINATE_ARRAY_TYPE_EXT: store(0, arrays.fog.type); break;
@@ -3434,7 +3553,7 @@ void raster_position(GLdouble x, GLdouble y, GLdouble z, GLdouble homogeneous_w)
     if (!raster.valid)
         return;
 
-    BackendLock backing(current->backend);
+    BackendLock backing(current->selection.mode == GL_SELECT ? nullptr : current->backend);
     const auto width = current->viewport_set ? current->viewport_width : current->drawable->width;
     const auto height = current->viewport_set ? current->viewport_height : current->drawable->height;
     // Apply the viewport scale and bias in window-coordinate precision.
@@ -3448,6 +3567,12 @@ void raster_position(GLdouble x, GLdouble y, GLdouble z, GLdouble homogeneous_w)
     const auto [near_z, far_z] = current->depth_range;
     raster.window[2] = near_z + (clip[2] / w + 1) / 2 * (far_z - near_z);
     raster.window[3] = w;
+    if (current->selection.mode == GL_SELECT) {
+        auto &selection = current->selection;
+        selection.hit = true;
+        selection.min_depth = std::min(selection.min_depth, GLdouble(raster.window[2]));
+        selection.max_depth = std::max(selection.max_depth, GLdouble(raster.window[2]));
+    }
     if (current->lighting)
         shade_vertex(input, GL_FRONT, raster.color);
     else
@@ -5410,6 +5535,98 @@ bool clip_boundary(BoundaryVertex *&in, BoundaryVertex *&out, size_t &size,
     return true;
 }
 
+void selection_include_depth(const Vertex &v)
+{
+    if (v.position[3] == 0) return;
+    const auto [near_z, far_z] = current->depth_range;
+    const GLdouble z = near_z + (GLdouble(v.position[2]) / v.position[3] + 1.0) * 0.5 * (far_z - near_z);
+    auto &s = current->selection;
+    s.min_depth = std::min(s.min_depth, z); s.max_depth = std::max(s.max_depth, z); s.hit = true;
+}
+
+void selection_point(const Vertex &v)
+{
+    for (unsigned i = 0; i < user_clip_planes; ++i)
+        if (current->clip_plane_enabled[i] && v.user_distance[i] < 0) return;
+    const auto *p = v.position;
+    if (p[3] <= 0 || p[0] < -p[3] || p[0] > p[3] || p[1] < -p[3] || p[1] > p[3] ||
+        p[2] < -p[3] || p[2] > p[3]) return;
+    selection_include_depth(v);
+}
+
+void selection_line(const Vertex &a, const Vertex &b)
+{
+    BoundaryVertex line[2] = {{a, true}, {b, true}};
+    if (clip_segment(line, 2, true, true)) {
+        selection_include_depth(line[0].vertex); selection_include_depth(line[1].vertex);
+    }
+}
+
+double boundary_area(const BoundaryVertex *in, size_t size);
+bool boundary_front(double area);
+
+void selection_polygon(const Vertex *vertices, size_t count)
+{
+    if (count < 3) return;
+    const bool user = std::any_of(std::begin(current->clip_plane_enabled), std::end(current->clip_plane_enabled),
+                                  [](bool enabled) { return enabled; });
+    const size_t capacity = count + polygon_clip_planes;
+    std::unique_ptr<BoundaryVertex[]> storage_a(new (std::nothrow) BoundaryVertex[capacity]);
+    std::unique_ptr<BoundaryVertex[]> storage_b(new (std::nothrow) BoundaryVertex[capacity]);
+    if (!storage_a || !storage_b) { set_error(GL_OUT_OF_MEMORY); return; }
+    BoundaryVertex *in = storage_a.get(), *out = storage_b.get();
+    for (size_t i = 0; i < count; ++i) in[i] = {vertices[i], true};
+    size_t size = count;
+    if (!clip_boundary(in, out, size, capacity, user ? 0 : user_clip_planes, far_clip_plane + 1)) return;
+    // Facing is defined after clipping; projecting a vertex behind the eye
+    // before clipping can reverse the visible polygon's winding.
+    if (current->cull) {
+        const double area = boundary_area(in, size);
+        if (!std::isfinite(area)) return;
+        const bool front = boundary_front(area);
+        if (current->cull_face == GL_FRONT_AND_BACK ||
+            (current->cull_face == GL_FRONT && front) ||
+            (current->cull_face == GL_BACK && !front)) return;
+    }
+    for (size_t i = 0; i < size; ++i) selection_include_depth(in[i].vertex);
+}
+
+void selection_process_batch()
+{
+    auto &s = current->selection;
+    if (s.mode != GL_SELECT || !current->vertex_count || current->draw_failed) return;
+    const auto *v = current->vertices; const UINT n = current->vertex_count;
+    const auto line = [&](UINT a, UINT b) { selection_line(v[a], v[b]); };
+    const auto poly = [&](std::initializer_list<UINT> ids) {
+        std::array<Vertex, 4> p{}; size_t count = 0;
+        for (UINT id : ids)
+            p[count++] = v[id];
+        selection_polygon(p.data(), count);
+    };
+    switch (current->primitive) {
+    case GL_POINTS: for (UINT i=0;i<n;++i) selection_point(v[i]); break;
+    case GL_LINES: for (UINT i=0;i+1<n;i+=2) line(i,i+1); break;
+    case GL_LINE_STRIP: case GL_LINE_LOOP:
+        for (UINT i=0;i+1<n;++i) line(i,i+1);
+        if (current->primitive == GL_LINE_LOOP && n>1) line(n-1,0);
+        break;
+    case GL_TRIANGLES: for (UINT i=0;i+2<n;i+=3) poly({i,i+1,i+2}); break;
+    case GL_TRIANGLE_STRIP:
+        for (UINT i = 0; i + 2 < n; ++i) {
+            if ((current->strip_parity ^ i) & 1u) poly({i + 1, i, i + 2});
+            else poly({i, i + 1, i + 2});
+        }
+        break;
+    case GL_TRIANGLE_FAN: case GL_POLYGON:
+        if (current->primitive == GL_POLYGON) selection_polygon(v,n);
+        else for (UINT i=1;i+1<n;++i) poly({0,i,i+1});
+        break;
+    case GL_QUADS: for (UINT i=0;i+3<n;i+=4) poly({i,i+1,i+2,i+3}); break;
+    case GL_QUAD_STRIP: for (UINT i=0;i+3<n;i+=2) poly({i,i+1,i+3,i+2}); break;
+    default: break;
+    }
+}
+
 double boundary_area(const BoundaryVertex *in, size_t size);
 
 #ifdef OSVGPU_GL_CLIP_PROBE
@@ -6232,6 +6449,11 @@ bool submit_polygon(const BoundaryVertex *polygon, size_t count)
 
 bool submit_vertex_batch(DrawKind kind)
 {
+    if (kind == DrawKind::primitive && current->selection.mode == GL_SELECT) {
+        if (!(current->primitive >= GL_TRIANGLES && current->cull && current->cull_face == GL_FRONT_AND_BACK))
+            selection_process_batch();
+        return true;
+    }
     const auto cull = current->cull ? current->cull_face : GL_NONE;
     if (kind == DrawKind::bitmap || current->primitive < GL_TRIANGLES)
         return submit_vertex_pass(kind, GL_FILL, cull == GL_FRONT_AND_BACK ? GL_NONE : cull);
@@ -6249,6 +6471,8 @@ bool submit_vertex_batch(DrawKind kind)
 
 void draw_bitmap(GLsizei width, GLsizei height, const GLfloat *placement, BitmapView bitmap)
 {
+    if (current->selection.mode == GL_SELECT)
+        return;
     BackendLock backing(current->backend, current->drawable, current->handle);
     auto &raster = current->raster_position;
     if (!raster.valid)
@@ -6393,6 +6617,22 @@ void APIENTRY bitmap(GLsizei width, GLsizei height, GLfloat xorig, GLfloat yorig
 void end_draw(DrawKind kind = DrawKind::primitive)
 {
     current->drawing = false;
+    if (current->selection.mode == GL_SELECT) {
+        if (current->draw_failed)
+            return;
+        if (current->primitive == GL_POLYGON && polygon_outline(GL_POLYGON)) {
+            const size_t count = std::exchange(current->polygon_count, 0);
+            current->polygon_capacity = 0;
+            std::unique_ptr<Vertex[]> vertices(new (std::nothrow) Vertex[count]);
+            if (!vertices && count) { set_error(GL_OUT_OF_MEMORY); return; }
+            for (size_t i = 0; i < count; ++i) vertices[i] = current->polygon[i].vertex;
+            selection_polygon(vertices.get(), count);
+        } else {
+            selection_process_batch();
+        }
+        current->vertex_count = 0;
+        return;
+    }
     if (current->primitive == GL_POLYGON && polygon_outline(GL_POLYGON)) {
         const auto polygon = std::move(current->polygon);
         const size_t count = std::exchange(current->polygon_count, 0);
@@ -8050,6 +8290,10 @@ void replay_list(GLuint name)
         case ListOp::eval_point2: eval_point2(static_cast<GLint>(command.plane[0]), static_cast<GLint>(command.plane[1])); break;
         case ListOp::eval_mesh2: eval_mesh2(command.first, static_cast<GLint>(command.plane[0]), static_cast<GLint>(command.plane[1]), static_cast<GLint>(command.plane[2]), static_cast<GLint>(command.plane[3])); break;
         case ListOp::pixel_zoom: pixel_zoom(v[0], v[1]); break;
+        case ListOp::init_names: init_names(); break;
+        case ListOp::load_name: load_name(command.first); break;
+        case ListOp::pop_name: pop_name(); break;
+        case ListOp::push_name: push_name(command.first); break;
         case ListOp::pixel_transfer_f: pixel_transfer_f(command.first, v[0]); break;
         case ListOp::pixel_transfer_i: pixel_transfer_i(command.first, static_cast<GLint>(command.plane[0])); break;
         case ListOp::pixel_map:
@@ -8880,6 +9124,12 @@ const osvgpu_gl_dispatch &dispatch()
         entries.slots[OSVGPU_GL_GET_MATERIALIV] = surface_guarded_proc<get_materialiv>();
         entries.slots[OSVGPU_GL_GET_STRING] = surface_guarded_proc<get_string>();
         entries.slots[OSVGPU_GL_DEPTH_RANGE] = surface_guarded_proc<depth_range>();
+        entries.slots[OSVGPU_GL_SELECT_BUFFER] = surface_guarded_proc<select_buffer>();
+        entries.slots[OSVGPU_GL_RENDER_MODE] = surface_guarded_proc<render_mode>();
+        entries.slots[OSVGPU_GL_INIT_NAMES] = surface_guarded_proc<init_names>();
+        entries.slots[OSVGPU_GL_LOAD_NAME] = surface_guarded_proc<load_name>();
+        entries.slots[OSVGPU_GL_POP_NAME] = surface_guarded_proc<pop_name>();
+        entries.slots[OSVGPU_GL_PUSH_NAME] = surface_guarded_proc<push_name>();
         entries.slots[OSVGPU_GL_FRUSTUM] = surface_guarded_proc<frustum>();
         entries.slots[OSVGPU_GL_LOAD_IDENTITY] = surface_guarded_proc<load_identity>();
         entries.slots[OSVGPU_GL_LOAD_MATRIXF] = surface_guarded_proc<load_matrix<GLfloat>>();

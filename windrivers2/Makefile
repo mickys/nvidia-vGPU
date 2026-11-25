@@ -3,7 +3,7 @@ CFLAGS ?= -std=c11 -Wall -Wextra -Werror -Iinclude
 BUILD := build
 DRAW_INTERNAL_HEADERS := src/osvgpu_tessellation_draw.h src/compiler/osvgpu_tessellation.h include/osvgpu/compiler.h
 
-.PHONY: native-etw-collector test test-umd win wddm-check wddm wddm-package wddm-release wgl-extension-package verify-package-certs wddm-status wddm-umd-probe clean FORCE
+.PHONY: native-etw-collector test test-umd test-gl-selection win wddm-check wddm wddm-package wddm-release wgl-extension-package verify-package-certs wddm-status wddm-umd-probe clean FORCE
 
 FORCE:
 
@@ -30,6 +30,13 @@ $(BUILD)/test_wddm_program_callbacks: tests/test_wddm_program_callbacks.c src/km
 WINDOWS_TEST_RUNNER ?= wine
 test-umd: $(BUILD)/test_umd_draw.exe
 	$(WINDOWS_TEST_RUNNER) $(BUILD)/test_umd_draw.exe
+
+test-gl-selection: $(BUILD)/test_gl_selection.exe
+	$(WINDOWS_TEST_RUNNER) $(BUILD)/test_gl_selection.exe
+
+$(BUILD)/test_gl_selection.exe: tests/test_gl_selection.cpp src/um/osvgpu_gl_icd.cpp src/um/osvgpu_gl_icd_abi.h
+	mkdir -p $(BUILD)
+	$(WINCXX) -std=c++17 -Wall -Wextra -Werror -Wno-cast-function-type -static -fno-exceptions -fno-rtti -o $@ $< -ld3d11 -ldxgi -lgdi32 -ldxguid
 
 $(BUILD)/test_video_layout: tests/test_video_layout.c include/osvgpu/video_layout.h
 	mkdir -p $(BUILD)
