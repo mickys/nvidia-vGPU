@@ -1065,6 +1065,56 @@
       "api": "Vulkan",
       "name": "Vulkan host event lifecycle offline profile",
       "description": "Current-source Werror production ICD, public WDDM fixture, C6 fixture, production WDDM object, wire and byte fixtures built. Private Wine public, C6 and direct-loader replays passed. Five Vulkan 1.0 host event APIs cover object ownership, RESET initialization, stored callback pairing, event status/set/reset, concurrent legal status reads, allocation failure, owner validation, device loss, and device teardown. Old-351 dispatch and initial/reset-state mutants failed at intended assertions. This is offline Wine callback evidence only: no public physical-device discovery, native KMD coherence or physical GPU execution is qualified."
+    },
+    {
+      "api": "Vulkan",
+      "name": "vkCreateImage",
+      "description": "Offline callback fixture verified creation of bounded R8_UNORM linear 1D/2D images, allocator/default-allocation paths, invalid profile rejection and cleanup. Approved patch ceed9341428ab7a4cf332f5b51a8b0c0fe2a6a71e91bee9358768f4bbadbdbdb; current-source Werror and Wine public/C6/direct replays passed. Public status remains Blocked because physical-device discovery is closed. Scope: one mip/layer/sample, transfer-only, <=16 MiB; no native/GPU qualification. Evidence: ./evidence.html#vulkan-images-370."
+    },
+    {
+      "api": "Vulkan",
+      "name": "vkDestroyImage",
+      "description": "Offline callback fixture verified image destruction, retained allocation lifetime on failed WDDM destroy, retry/teardown cleanup, and default allocator behavior. Approved patch ceed9341428ab7a4cf332f5b51a8b0c0fe2a6a71e91bee9358768f4bbadbdbdb; current-source Werror and Wine public/C6/direct replays passed. Public status remains Blocked because physical-device discovery is closed. Evidence: ./evidence.html#vulkan-images-370."
+    },
+    {
+      "api": "Vulkan",
+      "name": "vkGetImageMemoryRequirements",
+      "description": "Offline callback fixture verified page-aligned requirements for supported R8_UNORM linear images and rejection of unsupported format/tiling/extent profiles. Approved patch ceed9341428ab7a4cf332f5b51a8b0c0fe2a6a71e91bee9358768f4bbadbdbdb; current-source Werror and Wine public/C6/direct replays passed. Public status remains Blocked because physical-device discovery is closed. Evidence: ./evidence.html#vulkan-images-370."
+    },
+    {
+      "api": "Vulkan",
+      "name": "vkBindImageMemory",
+      "description": "Offline callback fixture verified real host-visible allocation binding, offsets/extent validation, ownership and rollback paths for the bounded image profile. Approved patch ceed9341428ab7a4cf332f5b51a8b0c0fe2a6a71e91bee9358768f4bbadbdbdb; current-source Werror and Wine public/C6/direct replays passed. Public status remains Blocked because physical-device discovery is closed. Evidence: ./evidence.html#vulkan-images-370."
+    },
+    {
+      "api": "Vulkan",
+      "name": "vkGetImageSubresourceLayout",
+      "description": "Offline callback fixture verified bounded linear R8 subresource layout with row pitch equal to texel width and page-aligned allocation requirements; unsupported subresources are rejected. Approved patch ceed9341428ab7a4cf332f5b51a8b0c0fe2a6a71e91bee9358768f4bbadbdbdb; current-source Werror and Wine public/C6/direct replays passed. Public status remains Blocked because physical-device discovery is closed. Evidence: ./evidence.html#vulkan-images-370."
+    },
+    {
+      "api": "Vulkan",
+      "name": "vkCmdCopyBufferToImage",
+      "description": "Offline callback fixture verified buffer-to-image bytes, offsets, row pitch, guards, layout/usage validation and recorded region ownership. Approved patch ceed9341428ab7a4cf332f5b51a8b0c0fe2a6a71e91bee9358768f4bbadbdbdb; current-source Werror and Wine public/C6/direct replays passed. Public status remains Blocked because physical-device discovery is closed. Evidence: ./evidence.html#vulkan-images-370."
+    },
+    {
+      "api": "Vulkan",
+      "name": "vkCmdCopyImageToBuffer",
+      "description": "Offline callback fixture verified image-to-buffer bytes, offsets, row pitch, guards, layout validation and recorded region ownership. Approved patch ceed9341428ab7a4cf332f5b51a8b0c0fe2a6a71e91bee9358768f4bbadbdbdb; current-source Werror and Wine public/C6/direct replays passed. Public status remains Blocked because physical-device discovery is closed. Evidence: ./evidence.html#vulkan-images-370."
+    },
+    {
+      "api": "Vulkan",
+      "name": "vkCmdCopyImage",
+      "description": "Offline callback fixture verified image-to-image bytes, disjoint same-image staging, region bounds, guards, layout/usage validation and invalid-layout no-work behavior. Approved patch ceed9341428ab7a4cf332f5b51a8b0c0fe2a6a71e91bee9358768f4bbadbdbdb; current-source Werror and Wine public/C6/direct replays passed. Public status remains Blocked because physical-device discovery is closed. Evidence: ./evidence.html#vulkan-images-370."
+    },
+    {
+      "api": "Vulkan",
+      "name": "vkCmdPipelineBarrier",
+      "description": "Offline callback fixture extended the transfer-only barrier path to supported linear-image layouts and ordered layout planning; unsupported queue-family transfers, stages/access masks, formats and subresources are rejected. Approved patch ceed9341428ab7a4cf332f5b51a8b0c0fe2a6a71e91bee9358768f4bbadbdbdb; current-source Werror and Wine public/C6/direct replays passed. Public status remains Blocked because physical-device discovery is closed. Evidence: ./evidence.html#vulkan-images-370."
+    },
+    {
+      "api": "Vulkan",
+      "name": "Vulkan linear R8 image transfer offline profile",
+      "description": "Bounded transfer-only callback profile for Vulkan 1.0 R8_UNORM linear 1D/2D images: create/destroy, requirements/bind, subresource layout, buffer-image/image-buffer/image-image copies, and supported image barriers. One mip/layer/sample, exclusive transfer-source/destination usage, <=16 MiB, maintenance1 prerequisite, real WDDM byte-copy transport and temporary staging for disjoint same-image copies. Current-source Werror ICD/public/WDDM/C6/direct fixtures, wire/byte tests and Wine replay passed; image-offset mutant failed at the expected assertion. Public image functions remain Blocked because physical-device discovery is closed. Offline callback evidence only; no native KMD, public device or GPU qualification. Evidence: ./evidence.html#vulkan-images-370."
     }
   ]
 }

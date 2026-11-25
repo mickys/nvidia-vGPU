@@ -1,5 +1,13 @@
 # Changelog
 
+## Vulkan · bounded linear image transfers
+
+Commit timestamp: 2026-11-25T23:47:27+02:00 · 2026-11-25 23:47:27 EET (UTC+02:00) · `c2c156b`
+
+Integrated the independently approved image-transfer patch `ceed9341428ab7a4cf332f5b51a8b0c0fe2a6a71e91bee9358768f4bbadbdbdb` on current source. Werror production ICD, public/WDDM/C6 fixtures, direct-loader fixture, wire and byte tests built; the private Wine public, direct and C6 replays passed. The expected-negative image-offset mutant failed at the intended source-offset assertion. The offline profile adds bounded R8_UNORM linear 1D/2D image creation/binding/layout, buffer-image and image-image transfers, and selected image barriers with maintenance1 enabled. Affected public API rows remain Blocked while physical-device discovery is closed. No native KMD, public physical device or physical GPU qualification is claimed.
+
+Independent review: `vulkan-sprint-review-370`. Current-source integration: `vulkan-sprint-merge-370`.
+
 ## Vulkan · host event lifecycle
 
 Commit timestamp: 2026-11-25T23:43:00+02:00 · 2026-11-25 23:43:00 EET (UTC+02:00) · `97bdc98`
