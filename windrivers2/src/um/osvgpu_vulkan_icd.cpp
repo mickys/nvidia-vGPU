@@ -79,6 +79,7 @@ struct VkDevice_T {
     VkBuffer_T buffers[2];
     VkCommandPool_T command_pool;
     VkCommandBuffer_T command_buffer;
+    bool lost;
 };
 
 #ifdef OSVGPU_WDDM_FIXTURE
@@ -454,6 +455,22 @@ static VKAPI_ATTR void VKAPI_CALL get_device_queue2(VkDevice device,
         get_device_queue(device, info->queueFamilyIndex, info->queueIndex, out);
 }
 
+// The transfer backend waits for its completion event before a successful
+// QueueSubmit returns. With one externally synchronized queue, no work remains
+// for an idle call to drain; a failed submission permanently loses this device.
+static VKAPI_ATTR VkResult VKAPI_CALL queue_wait_idle(VkQueue queue)
+{
+    if (!queue || !queue->owner || queue != &queue->owner->queue)
+        return VK_ERROR_INITIALIZATION_FAILED;
+    return queue->owner->lost ? VK_ERROR_DEVICE_LOST : VK_SUCCESS;
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL device_wait_idle(VkDevice device)
+{
+    if (!device) return VK_ERROR_INITIALIZATION_FAILED;
+    return queue_wait_idle(&device->queue);
+}
+
 static VKAPI_ATTR VkResult VKAPI_CALL create_command_pool(VkDevice device,
     const VkCommandPoolCreateInfo *info, const VkAllocationCallbacks *allocator,
     VkCommandPool *out)
@@ -560,6 +577,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL queue_submit(VkQueue queue, uint32_t count
         submits[0].waitSemaphoreCount || submits[0].signalSemaphoreCount ||
         submits[0].commandBufferCount != 1 || !submits[0].pCommandBuffers)
         return VK_ERROR_INITIALIZATION_FAILED;
+    if (queue->owner->lost) return VK_ERROR_DEVICE_LOST;
     auto *buffer = submits[0].pCommandBuffers[0];
     if (!buffer || buffer != &queue->owner->command_buffer || !buffer->live ||
         buffer->state != osvgpu_command_state::executable ||
@@ -573,6 +591,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL queue_submit(VkQueue queue, uint32_t count
         static_cast<UINT>(buffer->copy.srcOffset),
         static_cast<UINT>(buffer->copy.dstOffset),
         static_cast<UINT>(buffer->copy.size));
+    if (status != STATUS_SUCCESS) queue->owner->lost = true;
     return status == STATUS_SUCCESS ? VK_SUCCESS : VK_ERROR_DEVICE_LOST;
 }
 
@@ -754,6 +773,10 @@ static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL get_device_proc_addr(
         return reinterpret_cast<PFN_vkVoidFunction>(cmd_copy_buffer);
     if (!std::strcmp(name, "vkEndCommandBuffer"))
         return reinterpret_cast<PFN_vkVoidFunction>(end_command_buffer);
+    if (!std::strcmp(name, "vkQueueWaitIdle"))
+        return reinterpret_cast<PFN_vkVoidFunction>(queue_wait_idle);
+    if (!std::strcmp(name, "vkDeviceWaitIdle"))
+        return reinterpret_cast<PFN_vkVoidFunction>(device_wait_idle);
     if (!std::strcmp(name, "vkQueueSubmit"))
         return reinterpret_cast<PFN_vkVoidFunction>(queue_submit);
 #else
@@ -828,6 +851,8 @@ vk_icdGetInstanceProcAddr(VkInstance instance, const char *name)
     PROC(vkBeginCommandBuffer, begin_command_buffer);
     PROC(vkCmdCopyBuffer, cmd_copy_buffer);
     PROC(vkEndCommandBuffer, end_command_buffer);
+    PROC(vkQueueWaitIdle, queue_wait_idle);
+    PROC(vkDeviceWaitIdle, device_wait_idle);
     PROC(vkQueueSubmit, queue_submit);
 #endif
 #undef PROC

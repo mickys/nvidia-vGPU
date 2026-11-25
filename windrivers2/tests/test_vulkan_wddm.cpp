@@ -603,6 +603,18 @@ int main()
         gdpa(transfer_device, "vkQueueSubmit"));
     assert(create_pool && destroy_pool && allocate_commands && begin && copy && end &&
         submit && gipa(instance, "vkQueueSubmit") && gipa(instance, "vkCmdCopyBuffer"));
+    const auto wait_queue = reinterpret_cast<PFN_vkQueueWaitIdle>(
+        gdpa(transfer_device, "vkQueueWaitIdle"));
+    const auto wait_device = reinterpret_cast<PFN_vkDeviceWaitIdle>(
+        gdpa(transfer_device, "vkDeviceWaitIdle"));
+    assert(wait_queue && wait_device &&
+        gipa(instance, "vkQueueWaitIdle") == reinterpret_cast<PFN_vkVoidFunction>(wait_queue) &&
+        gipa(instance, "vkDeviceWaitIdle") == reinterpret_cast<PFN_vkVoidFunction>(wait_device));
+    assert(!gipa(nullptr, "vkQueueWaitIdle") && !gipa(nullptr, "vkDeviceWaitIdle") &&
+        !gdpa(VK_NULL_HANDLE, "vkQueueWaitIdle"));
+    const auto initial_trace = trace;
+    assert(wait_queue(transfer_queue) == VK_SUCCESS && wait_device(transfer_device) == VK_SUCCESS &&
+        trace == initial_trace);
     VkCommandPoolCreateInfo pool_info{};
     pool_info.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
     VkCommandPool pool{};
@@ -656,6 +668,10 @@ int main()
         assert(begin(recorded, &begin_info) == VK_ERROR_INITIALIZATION_FAILED);
         assert(end(recorded) == VK_SUCCESS &&
             submit(transfer_queue, 1, &submit_info, VK_NULL_HANDLE) == VK_SUCCESS);
+        const auto completed_trace = trace;
+        assert(wait_queue(transfer_queue) == VK_SUCCESS && wait_device(transfer_device) == VK_SUCCESS &&
+            wait_queue(transfer_queue) == VK_SUCCESS && trace == completed_trace);
+
     }
     for (UINT i = 0; i < osvgpu_probe_buffer_bytes; ++i) {
         const auto expected = i >= 32 && i < 49 ? osvgpu_probe_pattern(16 + i - 32) :
@@ -669,6 +685,51 @@ int main()
     destroy_pool(transfer_device, pool, nullptr);
     destroy_device_api(transfer_device, nullptr);
     assert(trace == "AQDCSTRFRFtscda");
+
+    // Backend render, signal and completion-timeout failures must never turn
+    // into successful idle returns or permit later work on the lost device.
+    for (unsigned failure = 0; failure < 3; ++failure) {
+        trace.clear();
+        VkDevice lost_device{};
+        assert(create_device_api(physical, &device_info, nullptr, &lost_device) == VK_SUCCESS);
+        auto *lost_source = static_cast<unsigned char *>(VirtualAlloc(nullptr,
+            osvgpu_probe_buffer_bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+        auto *lost_destination = static_cast<unsigned char *>(VirtualAlloc(nullptr,
+            osvgpu_probe_buffer_bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+        assert(lost_source && lost_destination);
+        std::memset(lost_source, 0x35, osvgpu_probe_buffer_bytes);
+        std::memset(lost_destination, 0xca, osvgpu_probe_buffer_bytes);
+        VkBuffer lost_buffers[2]{};
+        assert(osvgpu_vulkan_fixture_attach_buffers(lost_device, lost_source,
+            lost_destination, &lost_buffers[0], &lost_buffers[1]) == STATUS_SUCCESS);
+        VkQueue lost_queue{};
+        get_queue_instance(lost_device, 0, 0, &lost_queue);
+        VkCommandPool lost_pool{};
+        assert(create_pool(lost_device, &pool_info, nullptr, &lost_pool) == VK_SUCCESS);
+        command_info.commandPool = lost_pool;
+        VkCommandBuffer lost_command{};
+        assert(allocate_commands(lost_device, &command_info, &lost_command) == VK_SUCCESS);
+        assert(begin(lost_command, &begin_info) == VK_SUCCESS);
+        const VkBufferCopy full_copy{0, 0, osvgpu_probe_buffer_bytes};
+        copy(lost_command, lost_buffers[0], lost_buffers[1], 1, &full_copy);
+        assert(end(lost_command) == VK_SUCCESS);
+        submit_info.pCommandBuffers = &lost_command;
+        fail = failure == 0 ? 'R' : failure == 1 ? 'F' : 0;
+        skip_signal = failure == 2;
+        assert(submit(lost_queue, 1, &submit_info, VK_NULL_HANDLE) == VK_ERROR_DEVICE_LOST);
+        fail = 0;
+        skip_signal = false;
+        const auto failed_trace = trace;
+        assert(wait_queue(lost_queue) == VK_ERROR_DEVICE_LOST &&
+            wait_device(lost_device) == VK_ERROR_DEVICE_LOST &&
+            submit(lost_queue, 1, &submit_info, VK_NULL_HANDLE) == VK_ERROR_DEVICE_LOST &&
+            trace == failed_trace);
+        destroy_pool(lost_device, lost_pool, nullptr);
+        destroy_device_api(lost_device, nullptr);
+        check_backing(0, MEM_FREE);
+        check_backing(1, MEM_FREE);
+    }
+    std::puts("PASS public queue/device idle before and after byte-verified submissions; sticky render/signal/timeout device loss");
 
     short_context = true;
     fail = 'c';
