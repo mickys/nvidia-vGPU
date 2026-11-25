@@ -14,6 +14,9 @@
 #include <cstdio>
 #include <string>
 
+extern "C" NTSTATUS osvgpu_vulkan_fixture_attach_buffers(VkDevice, void *, void *,
+    VkBuffer *, VkBuffer *);
+
 static constexpr LUID luid{0x12ab3456, -37};
 static std::string trace;
 static char fail;
@@ -31,6 +34,11 @@ static osvgpu_wddm_buffer_copy *active_command = &command;
 static D3DDDI_ALLOCATIONLIST *active_refs = refs;
 static UINT render_round;
 static bool short_next_buffers;
+static UINT expected_source_offset, expected_destination_offset;
+static UINT expected_copy_bytes = osvgpu_probe_buffer_bytes;
+static bool simulate_ranged_copy;
+static bool fail_module_pin;
+static UINT module_pin_attempts;
 static unsigned char cpu_mapping[osvgpu_probe_buffer_bytes];
 struct device_allocator_state { UINT allocated, freed; };
 static VKAPI_ATTR void *VKAPI_CALL device_allocate(void *context, size_t bytes,
@@ -188,14 +196,20 @@ static NTSTATUS APIENTRY render(D3DKMT_RENDER *args)
     assert(active_command->magic == OSVGPU_WDDM_COMMAND_MAGIC &&
         active_command->version == OSVGPU_WDDM_COMMAND_VERSION);
     assert(active_command->size == sizeof(command) && active_command->operation == OSVGPU_WDDM_COMMAND_COPY_BUFFER);
-    assert(!active_command->source_offset && !active_command->destination_offset &&
-        active_command->bytes == sizeof(cpu_mapping));
+    assert(active_command->source_offset == expected_source_offset &&
+        active_command->destination_offset == expected_destination_offset &&
+        active_command->bytes == expected_copy_bytes);
     assert(active_refs[0].hAllocation == 44 && !active_refs[0].Value);
     assert(active_refs[1].hAllocation == 45 && active_refs[1].Value == 1);
     check_backing(0, MEM_COMMIT);
     check_backing(1, MEM_COMMIT);
     assert(std::memcmp(backing_pages[0], backing_pages[1], sizeof(cpu_mapping)) != 0);
     if (fail == 'R') return STATUS_ACCESS_DENIED;
+    if (simulate_ranged_copy)
+        std::memcpy(static_cast<unsigned char *>(const_cast<void *>(backing_pages[1])) +
+            active_command->destination_offset,
+            static_cast<const unsigned char *>(backing_pages[0]) +
+            active_command->source_offset, active_command->bytes);
     if (!render_round++) {
         args->pNewCommandBuffer = &command_next;
         args->pNewAllocationList = refs_next;
@@ -255,6 +269,12 @@ extern const osvgpu_wddm_calls fixture_wddm_calls{open_adapter, query_adapter, c
 bool fixture_wddm_candidate(LUID candidate)
 {
     return candidate.LowPart == luid.LowPart && candidate.HighPart == luid.HighPart;
+}
+
+bool fixture_wddm_pin_module()
+{
+    ++module_pin_attempts;
+    return !fail_module_pin;
 }
 
 int main()
@@ -345,6 +365,67 @@ int main()
         !queue.pending());
 
     open_populated_queue();
+    simulate_ranged_copy = true;
+    const auto before_invalid = trace;
+    assert(osvgpu_submit_wddm_copy(queue, fixture_wddm_calls, 16, 32, 0) ==
+        STATUS_INVALID_PARAMETER);
+    assert(osvgpu_submit_wddm_copy(queue, fixture_wddm_calls, 4090, 32, 17) ==
+        STATUS_INVALID_PARAMETER);
+    assert(osvgpu_submit_wddm_copy(queue, fixture_wddm_calls, 16, 4090, 17) ==
+        STATUS_INVALID_PARAMETER);
+    assert(trace == before_invalid && queue.command_buffer == &command &&
+        queue.allocation_list == refs);
+    expected_source_offset = 16; expected_destination_offset = 32;
+    expected_copy_bytes = 17;
+    assert(osvgpu_submit_wddm_copy(queue, fixture_wddm_calls, 16, 32, 17) == STATUS_SUCCESS);
+    assert(queue.command_buffer == &command_next && queue.allocation_list == refs_next);
+    const auto first_ranged_command = command;
+    D3DDDI_ALLOCATIONLIST first_ranged_refs[2];
+    std::memcpy(first_ranged_refs, refs, sizeof(refs));
+    expected_source_offset = 128; expected_destination_offset = 256;
+    expected_copy_bytes = 29;
+    assert(osvgpu_submit_wddm_copy(queue, fixture_wddm_calls, 128, 256, 29) == STATUS_SUCCESS);
+    assert(queue.command_buffer == &command_final && queue.allocation_list == refs_final &&
+        !std::memcmp(&first_ranged_command, &command, sizeof(command)) &&
+        !std::memcmp(first_ranged_refs, refs, sizeof(refs)));
+    const auto *ranged = static_cast<const unsigned char *>(backing_pages[1]);
+    for (UINT i = 0; i < osvgpu_probe_buffer_bytes; ++i) {
+        const auto expected = i >= 32 && i < 49 ? osvgpu_probe_pattern(16 + i - 32) :
+            i >= 256 && i < 285 ? osvgpu_probe_pattern(128 + i - 256) :
+            static_cast<unsigned char>(~osvgpu_probe_pattern(i));
+        assert(ranged[i] == expected);
+    }
+    assert(osvgpu_cleanup_wddm_probe(queue, fixture_wddm_calls) == STATUS_SUCCESS &&
+        !queue.pending());
+
+    open_populated_queue();
+    fail = 'F';
+    expected_source_offset = 64; expected_destination_offset = 96;
+    expected_copy_bytes = 13;
+    assert(osvgpu_submit_wddm_copy(queue, fixture_wddm_calls, 64, 96, 13) == STATUS_NOT_SUPPORTED);
+    assert(queue.command_buffer == &command_next && queue.allocation_list == refs_next);
+    const auto failed_signal_command = command;
+    D3DDDI_ALLOCATIONLIST failed_signal_refs[2];
+    std::memcpy(failed_signal_refs, refs, sizeof(refs));
+    fail = 0;
+    expected_source_offset = 192; expected_destination_offset = 320;
+    expected_copy_bytes = 11;
+    assert(osvgpu_submit_wddm_copy(queue, fixture_wddm_calls, 192, 320, 11) == STATUS_SUCCESS);
+    assert(queue.command_buffer == &command_final && queue.allocation_list == refs_final &&
+        !std::memcmp(&failed_signal_command, &command, sizeof(command)) &&
+        !std::memcmp(failed_signal_refs, refs, sizeof(refs)));
+    ranged = static_cast<const unsigned char *>(backing_pages[1]);
+    for (UINT i = 319; i <= 331; ++i)
+        assert(ranged[i] == (i >= 320 && i < 331 ?
+            osvgpu_probe_pattern(192 + i - 320) :
+            static_cast<unsigned char>(~osvgpu_probe_pattern(i))));
+    assert(osvgpu_cleanup_wddm_probe(queue, fixture_wddm_calls) == STATUS_SUCCESS &&
+        !queue.pending());
+    simulate_ranged_copy = false;
+    expected_source_offset = expected_destination_offset = 0;
+    expected_copy_bytes = osvgpu_probe_buffer_bytes;
+
+    open_populated_queue();
     short_next_buffers = true;
     fail = 'F';
     assert(osvgpu_submit_probe_copy(queue, fixture_wddm_calls) == STATUS_NOT_SUPPORTED);
@@ -428,19 +509,35 @@ int main()
     device_callbacks.pfnAllocation = device_allocate;
     device_callbacks.pfnFree = device_free;
     trace.clear();
+    fail_module_pin = true;
+    assert(create_device_api(physical, &device_info, &device_callbacks, &vk_device) ==
+        VK_ERROR_INITIALIZATION_FAILED && !vk_device && trace.empty() &&
+        device_memory.allocated == 1 && device_memory.freed == 1 && module_pin_attempts == 1);
+    fail_module_pin = false;
+    device_memory = {};
     assert(create_device_api(physical, &device_info, &device_callbacks, &vk_device) == VK_SUCCESS &&
         vk_device && trace == "AQDC" && valid_loader_magic_value(vk_device));
     const auto get_queue = reinterpret_cast<PFN_vkGetDeviceQueue>(gdpa(vk_device, "vkGetDeviceQueue"));
+    const auto get_queue_instance = reinterpret_cast<PFN_vkGetDeviceQueue>(
+        gipa(instance, "vkGetDeviceQueue"));
+    const auto destroy_instance_route = reinterpret_cast<PFN_vkDestroyDevice>(
+        gipa(instance, "vkDestroyDevice"));
+    const auto gdpa_instance_route = reinterpret_cast<PFN_vkGetDeviceProcAddr>(
+        gipa(instance, "vkGetDeviceProcAddr"));
     const auto get_queue2 = reinterpret_cast<PFN_vkGetDeviceQueue2>(gdpa(vk_device, "vkGetDeviceQueue2"));
     const auto destroy_device_api = reinterpret_cast<PFN_vkDestroyDevice>(
         gdpa(vk_device, "vkDestroyDevice"));
-    assert(get_queue && get_queue2 && destroy_device_api &&
-        !gdpa(vk_device, "vkQueueSubmit"));
+    assert(get_queue && get_queue_instance && get_queue2 && destroy_device_api &&
+        destroy_instance_route && gdpa_instance_route &&
+        gdpa_instance_route(vk_device, "vkGetDeviceQueue") &&
+        gdpa(vk_device, "vkQueueSubmit"));
     VkQueue vk_queue{};
     get_queue(vk_device, 0, 0, &vk_queue);
     assert(vk_queue && valid_loader_magic_value(vk_queue));
     VkQueue again{};
     get_queue(vk_device, 0, 0, &again);
+    assert(again == vk_queue);
+    get_queue_instance(vk_device, 0, 0, &again);
     assert(again == vk_queue);
     get_queue(vk_device, 1, 0, &again); assert(!again);
     get_queue(vk_device, 0, 1, &again); assert(!again);
@@ -469,6 +566,109 @@ int main()
     destroy_device_api(successor, nullptr);
     destroy_device_api(sibling, nullptr);
     assert(device_memory.freed == 3 && trace == "cdaAQDCcdacda");
+
+    trace.clear();
+    VkDevice transfer_device{};
+    assert(create_device_api(physical, &device_info, nullptr, &transfer_device) == VK_SUCCESS &&
+        transfer_device && trace == "AQDC");
+    auto *source_bytes = static_cast<unsigned char *>(VirtualAlloc(nullptr,
+        osvgpu_probe_buffer_bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+    auto *destination_bytes = static_cast<unsigned char *>(VirtualAlloc(nullptr,
+        osvgpu_probe_buffer_bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+    assert(source_bytes && destination_bytes);
+    for (UINT i = 0; i < osvgpu_probe_buffer_bytes; ++i) {
+        source_bytes[i] = osvgpu_probe_pattern(i);
+        destination_bytes[i] = static_cast<unsigned char>(~osvgpu_probe_pattern(i));
+    }
+    VkBuffer source_buffer{}, destination_buffer{};
+    assert(osvgpu_vulkan_fixture_attach_buffers(transfer_device, source_bytes,
+        destination_bytes, &source_buffer, &destination_buffer) == STATUS_SUCCESS &&
+        source_buffer && destination_buffer && trace == "AQDCST");
+    VkQueue transfer_queue{};
+    get_queue_instance(transfer_device, 0, 0, &transfer_queue);
+    assert(transfer_queue);
+    const auto create_pool = reinterpret_cast<PFN_vkCreateCommandPool>(
+        gdpa(transfer_device, "vkCreateCommandPool"));
+    const auto destroy_pool = reinterpret_cast<PFN_vkDestroyCommandPool>(
+        gdpa(transfer_device, "vkDestroyCommandPool"));
+    const auto allocate_commands = reinterpret_cast<PFN_vkAllocateCommandBuffers>(
+        gdpa(transfer_device, "vkAllocateCommandBuffers"));
+    const auto begin = reinterpret_cast<PFN_vkBeginCommandBuffer>(
+        gdpa(transfer_device, "vkBeginCommandBuffer"));
+    const auto copy = reinterpret_cast<PFN_vkCmdCopyBuffer>(
+        gdpa(transfer_device, "vkCmdCopyBuffer"));
+    const auto end = reinterpret_cast<PFN_vkEndCommandBuffer>(
+        gdpa(transfer_device, "vkEndCommandBuffer"));
+    const auto submit = reinterpret_cast<PFN_vkQueueSubmit>(
+        gdpa(transfer_device, "vkQueueSubmit"));
+    assert(create_pool && destroy_pool && allocate_commands && begin && copy && end &&
+        submit && gipa(instance, "vkQueueSubmit") && gipa(instance, "vkCmdCopyBuffer"));
+    VkCommandPoolCreateInfo pool_info{};
+    pool_info.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
+    VkCommandPool pool{};
+    assert(create_pool(transfer_device, &pool_info, nullptr, &pool) == VK_SUCCESS && pool);
+    VkCommandBufferAllocateInfo command_info{};
+    command_info.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+    command_info.commandPool = pool;
+    command_info.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+    command_info.commandBufferCount = 1;
+    VkCommandBuffer recorded{};
+    assert(allocate_commands(transfer_device, &command_info, &recorded) == VK_SUCCESS &&
+        recorded && valid_loader_magic_value(recorded));
+    VkCommandBufferBeginInfo begin_info{};
+    begin_info.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+    VkSubmitInfo submit_info{};
+    submit_info.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+    submit_info.commandBufferCount = 1;
+    submit_info.pCommandBuffers = &recorded;
+    assert(submit(transfer_queue, 0, nullptr, VK_NULL_HANDLE) ==
+        VK_ERROR_INITIALIZATION_FAILED);
+    assert(begin(recorded, &begin_info) == VK_SUCCESS);
+    const VkBufferCopy overflowing{4080, 32, 32};
+    copy(recorded, source_buffer, destination_buffer, 1, &overflowing);
+    assert(end(recorded) == VK_ERROR_INITIALIZATION_FAILED &&
+        submit(transfer_queue, 1, &submit_info, VK_NULL_HANDLE) ==
+            VK_ERROR_INITIALIZATION_FAILED);
+    /* Without RESET_COMMAND_BUFFER_BIT, the failed recording is not initial
+     * and vkBeginCommandBuffer cannot implicitly reset it. */
+    assert(begin(recorded, &begin_info) == VK_ERROR_INITIALIZATION_FAILED);
+    destroy_pool(transfer_device, pool, nullptr);
+    pool_info.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
+    pool = VK_NULL_HANDLE;
+    assert(create_pool(transfer_device, &pool_info, nullptr, &pool) == VK_SUCCESS && pool);
+    command_info.commandPool = pool;
+    recorded = VK_NULL_HANDLE;
+    assert(allocate_commands(transfer_device, &command_info, &recorded) == VK_SUCCESS &&
+        recorded && valid_loader_magic_value(recorded));
+    simulate_ranged_copy = true;
+    for (UINT pass = 0; pass < 2; ++pass) {
+        const VkBufferCopy region{pass ? 128u : 16u, pass ? 256u : 32u,
+            pass ? 29u : 17u};
+        expected_source_offset = static_cast<UINT>(region.srcOffset);
+        expected_destination_offset = static_cast<UINT>(region.dstOffset);
+        expected_copy_bytes = static_cast<UINT>(region.size);
+        assert(begin(recorded, &begin_info) == VK_SUCCESS);
+        // Reset-capable pools permit rerecording executable/invalid buffers,
+        // not a second Begin while a recording is already open.
+        assert(begin(recorded, &begin_info) == VK_ERROR_INITIALIZATION_FAILED);
+        copy(recorded, source_buffer, destination_buffer, 1, &region);
+        // A rejected Begin must not erase the already recorded copy.
+        assert(begin(recorded, &begin_info) == VK_ERROR_INITIALIZATION_FAILED);
+        assert(end(recorded) == VK_SUCCESS &&
+            submit(transfer_queue, 1, &submit_info, VK_NULL_HANDLE) == VK_SUCCESS);
+    }
+    for (UINT i = 0; i < osvgpu_probe_buffer_bytes; ++i) {
+        const auto expected = i >= 32 && i < 49 ? osvgpu_probe_pattern(16 + i - 32) :
+            i >= 256 && i < 285 ? osvgpu_probe_pattern(128 + i - 256) :
+            static_cast<unsigned char>(~osvgpu_probe_pattern(i));
+        assert(destination_bytes[i] == expected);
+    }
+    simulate_ranged_copy = false;
+    expected_source_offset = expected_destination_offset = 0;
+    expected_copy_bytes = osvgpu_probe_buffer_bytes;
+    destroy_pool(transfer_device, pool, nullptr);
+    destroy_device_api(transfer_device, nullptr);
+    assert(trace == "AQDCSTRFRFtscda");
 
     short_context = true;
     fail = 'c';

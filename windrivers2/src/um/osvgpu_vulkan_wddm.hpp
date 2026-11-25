@@ -172,12 +172,20 @@ static inline unsigned char osvgpu_probe_pattern(UINT index)
     return static_cast<unsigned char>(index ^ (index >> 4) ^ (index >> 8));
 }
 
-static inline NTSTATUS osvgpu_submit_probe_copy(osvgpu_wddm_probe_state &state,
-    const osvgpu_wddm_calls &calls)
+/* Submit one bounded transfer and retain Render's replacement views before
+ * signaling. This helper never interprets the CPU-visible destination. */
+static inline NTSTATUS osvgpu_submit_wddm_copy(osvgpu_wddm_probe_state &state,
+    const osvgpu_wddm_calls &calls, UINT source_offset,
+    UINT destination_offset, UINT bytes)
 {
+    if (!bytes || source_offset > osvgpu_probe_buffer_bytes ||
+        destination_offset > osvgpu_probe_buffer_bytes ||
+        bytes > osvgpu_probe_buffer_bytes - source_offset ||
+        bytes > osvgpu_probe_buffer_bytes - destination_offset)
+        return STATUS_INVALID_PARAMETER;
     const osvgpu_wddm_buffer_copy copy{
         OSVGPU_WDDM_COMMAND_MAGIC, OSVGPU_WDDM_COMMAND_VERSION, sizeof(copy),
-        OSVGPU_WDDM_COMMAND_COPY_BUFFER, 0, 0, osvgpu_probe_buffer_bytes
+        OSVGPU_WDDM_COMMAND_COPY_BUFFER, source_offset, destination_offset, bytes
     };
     if (!state.context || !state.command_buffer || state.command_buffer_bytes < sizeof(copy) ||
         !state.allocation_list || state.allocation_list_size < 2)
@@ -224,8 +232,15 @@ static inline NTSTATUS osvgpu_submit_probe_copy(osvgpu_wddm_probe_state &state,
             status = wait == WAIT_TIMEOUT ? STATUS_IO_TIMEOUT : STATUS_UNSUCCESSFUL;
     }
     CloseHandle(event);
-    if (status != STATUS_SUCCESS)
-        return status;
+    return status;
+}
+
+static inline NTSTATUS osvgpu_submit_probe_copy(osvgpu_wddm_probe_state &state,
+    const osvgpu_wddm_calls &calls)
+{
+    NTSTATUS status = osvgpu_submit_wddm_copy(state, calls, 0, 0,
+        osvgpu_probe_buffer_bytes);
+    if (status != STATUS_SUCCESS) return status;
 
     // The event proves queue ordering. The lock supplies the CPU-visible mapping.
     auto &destination = state.buffers[1];

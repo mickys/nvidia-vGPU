@@ -52,18 +52,53 @@ struct osvgpu_transfer_owner {
     osvgpu_wddm_probe_state backend;
     osvgpu_transfer_owner *next;
 };
+struct VkBuffer_T {
+    VkDevice_T *owner;
+    uint32_t slot;
+};
+struct VkCommandPool_T {
+    VkDevice_T *owner;
+    bool live;
+    VkCommandPoolCreateFlags flags;
+};
+enum class osvgpu_command_state { initial, recording, executable, invalid };
+struct VkCommandBuffer_T {
+    VK_LOADER_DATA loader;
+    VkDevice_T *owner;
+    bool live, bad_command;
+    osvgpu_command_state state;
+    VkBuffer source, destination;
+    VkBufferCopy copy;
+};
 struct VkDevice_T {
     VK_LOADER_DATA loader;
     VkPhysicalDevice physical;
     VkAllocationCallbacks allocator;
     osvgpu_transfer_owner *transfer;
     VkQueue_T queue;
+    VkBuffer_T buffers[2];
+    VkCommandPool_T command_pool;
+    VkCommandBuffer_T command_buffer;
 };
 
 #ifdef OSVGPU_WDDM_FIXTURE
 extern bool fixture_wddm_candidate(LUID);
+extern bool fixture_wddm_pin_module();
 extern const osvgpu_wddm_calls fixture_wddm_calls;
 #endif
+static SRWLOCK pending_transfer_lock = SRWLOCK_INIT;
+static osvgpu_transfer_owner *pending_transfers;
+static bool retain_transfer_module()
+{
+#ifdef OSVGPU_WDDM_FIXTURE
+    return fixture_wddm_pin_module();
+#else
+    HMODULE module{};
+    return GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+        GET_MODULE_HANDLE_EX_FLAG_PIN,
+        reinterpret_cast<LPCWSTR>(&pending_transfer_lock), &module) != 0;
+#endif
+}
 static const osvgpu_wddm_calls &transfer_calls()
 {
 #ifdef OSVGPU_WDDM_FIXTURE
@@ -78,9 +113,6 @@ static const osvgpu_wddm_calls &transfer_calls()
     return calls;
 #endif
 }
-
-static SRWLOCK pending_transfer_lock = SRWLOCK_INIT;
-static osvgpu_transfer_owner *pending_transfers;
 
 static void retry_pending_transfers()
 {
@@ -108,11 +140,7 @@ static void retire_transfer(osvgpu_transfer_owner *owner)
         return;
     }
     // A failed teardown survives the Vulkan handle and its caller allocator.
-    // Pin the ICD so a later valid entry can retry the KMT handles.
-    HMODULE module{};
-    GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
-        GET_MODULE_HANDLE_EX_FLAG_PIN,
-        reinterpret_cast<LPCWSTR>(&pending_transfer_lock), &module);
+    // create_device retained the ICD before any KMT handle could open.
     AcquireSRWLockExclusive(&pending_transfer_lock);
     owner->next = pending_transfers;
     pending_transfers = owner;
@@ -426,6 +454,153 @@ static VKAPI_ATTR void VKAPI_CALL get_device_queue2(VkDevice device,
         get_device_queue(device, info->queueFamilyIndex, info->queueIndex, out);
 }
 
+static VKAPI_ATTR VkResult VKAPI_CALL create_command_pool(VkDevice device,
+    const VkCommandPoolCreateInfo *info, const VkAllocationCallbacks *allocator,
+    VkCommandPool *out)
+{
+    if (!out) return VK_ERROR_INITIALIZATION_FAILED;
+    *out = VK_NULL_HANDLE;
+    if (!device || !info || info->sType != VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO ||
+        info->pNext || (info->flags & ~VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT) ||
+        info->queueFamilyIndex || allocator ||
+        device->command_pool.live)
+        return VK_ERROR_INITIALIZATION_FAILED;
+    device->command_pool = {device, true, info->flags};
+    *out = &device->command_pool;
+    return VK_SUCCESS;
+}
+
+static VKAPI_ATTR void VKAPI_CALL destroy_command_pool(VkDevice device,
+    VkCommandPool pool, const VkAllocationCallbacks *)
+{
+    if (device && pool == &device->command_pool) {
+        device->command_buffer = {};
+        device->command_pool.live = false;
+    }
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL allocate_command_buffers(VkDevice device,
+    const VkCommandBufferAllocateInfo *info, VkCommandBuffer *out)
+{
+    if (!out) return VK_ERROR_INITIALIZATION_FAILED;
+    *out = VK_NULL_HANDLE;
+    if (!device || !info || info->sType != VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO ||
+        info->pNext || info->commandPool != &device->command_pool ||
+        !device->command_pool.live || info->level != VK_COMMAND_BUFFER_LEVEL_PRIMARY ||
+        info->commandBufferCount != 1 || device->command_buffer.live)
+        return VK_ERROR_INITIALIZATION_FAILED;
+    device->command_buffer = {};
+    set_loader_magic_value(&device->command_buffer);
+    device->command_buffer.owner = device;
+    device->command_buffer.live = true;
+    *out = &device->command_buffer;
+    return VK_SUCCESS;
+}
+
+static VKAPI_ATTR void VKAPI_CALL free_command_buffers(VkDevice device,
+    VkCommandPool pool, uint32_t count, const VkCommandBuffer *buffers)
+{
+    if (device && pool == &device->command_pool && count == 1 && buffers &&
+        buffers[0] == &device->command_buffer)
+        device->command_buffer = {};
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL begin_command_buffer(VkCommandBuffer buffer,
+    const VkCommandBufferBeginInfo *info)
+{
+    if (!buffer || !buffer->live || !info ||
+        info->sType != VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO || info->pNext ||
+        info->flags || info->pInheritanceInfo ||
+        buffer->state == osvgpu_command_state::recording ||
+        (buffer->state != osvgpu_command_state::initial &&
+         !(buffer->owner->command_pool.flags & VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT)))
+        return VK_ERROR_INITIALIZATION_FAILED;
+    buffer->state = osvgpu_command_state::recording;
+    buffer->bad_command = false;
+    buffer->source = buffer->destination = VK_NULL_HANDLE;
+    return VK_SUCCESS;
+}
+
+static VKAPI_ATTR void VKAPI_CALL cmd_copy_buffer(VkCommandBuffer buffer,
+    VkBuffer source, VkBuffer destination, uint32_t count, const VkBufferCopy *regions)
+{
+    if (!buffer || !buffer->live || buffer->state != osvgpu_command_state::recording ||
+        buffer->source || !source || !destination || !regions || count != 1 ||
+        source == destination || source->owner != buffer->owner ||
+        destination->owner != buffer->owner || source->slot != 0 ||
+        destination->slot != 1 || !regions[0].size ||
+        regions[0].srcOffset > osvgpu_probe_buffer_bytes ||
+        regions[0].dstOffset > osvgpu_probe_buffer_bytes ||
+        regions[0].size > osvgpu_probe_buffer_bytes - regions[0].srcOffset ||
+        regions[0].size > osvgpu_probe_buffer_bytes - regions[0].dstOffset) {
+        if (buffer && buffer->state == osvgpu_command_state::recording)
+            buffer->bad_command = true;
+        return;
+    }
+    buffer->source = source;
+    buffer->destination = destination;
+    buffer->copy = regions[0];
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL end_command_buffer(VkCommandBuffer buffer)
+{
+    if (!buffer || !buffer->live || buffer->state != osvgpu_command_state::recording)
+        return VK_ERROR_INITIALIZATION_FAILED;
+    buffer->state = !buffer->bad_command && buffer->source && buffer->destination ?
+        osvgpu_command_state::executable : osvgpu_command_state::invalid;
+    return buffer->state == osvgpu_command_state::executable ?
+        VK_SUCCESS : VK_ERROR_INITIALIZATION_FAILED;
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL queue_submit(VkQueue queue, uint32_t count,
+    const VkSubmitInfo *submits, VkFence fence)
+{
+    if (!queue || !queue->owner || count != 1 || !submits || fence ||
+        submits[0].sType != VK_STRUCTURE_TYPE_SUBMIT_INFO || submits[0].pNext ||
+        submits[0].waitSemaphoreCount || submits[0].signalSemaphoreCount ||
+        submits[0].commandBufferCount != 1 || !submits[0].pCommandBuffers)
+        return VK_ERROR_INITIALIZATION_FAILED;
+    auto *buffer = submits[0].pCommandBuffers[0];
+    if (!buffer || buffer != &queue->owner->command_buffer || !buffer->live ||
+        buffer->state != osvgpu_command_state::executable ||
+        buffer->source != &queue->owner->buffers[0] ||
+        buffer->destination != &queue->owner->buffers[1])
+        return VK_ERROR_INITIALIZATION_FAILED;
+    auto &backend = queue->owner->transfer->backend;
+    if (!backend.buffers[0].owned || !backend.buffers[1].owned)
+        return VK_ERROR_INITIALIZATION_FAILED;
+    const NTSTATUS status = osvgpu_submit_wddm_copy(backend, transfer_calls(),
+        static_cast<UINT>(buffer->copy.srcOffset),
+        static_cast<UINT>(buffer->copy.dstOffset),
+        static_cast<UINT>(buffer->copy.size));
+    return status == STATUS_SUCCESS ? VK_SUCCESS : VK_ERROR_DEVICE_LOST;
+}
+
+#ifdef OSVGPU_WDDM_FIXTURE
+extern "C" ICD_EXPORT NTSTATUS osvgpu_vulkan_fixture_attach_buffers(VkDevice device,
+    void *source, void *destination, VkBuffer *source_handle, VkBuffer *destination_handle)
+{
+    if (!device || !source || !destination || !source_handle || !destination_handle ||
+        source == destination) return STATUS_INVALID_PARAMETER;
+    auto &state = device->transfer->backend;
+    if (!state.context || state.buffers[0].backing || state.buffers[1].backing)
+        return STATUS_INVALID_PARAMETER;
+    state.buffers[0].backing = source;
+    state.buffers[1].backing = destination;
+    NTSTATUS status = osvgpu_create_probe_buffer(state.device, source,
+        state.buffers[0].allocation, state.buffers[0].owned, transfer_calls());
+    if (status != STATUS_SUCCESS) return status;
+    status = osvgpu_create_probe_buffer(state.device, destination,
+        state.buffers[1].allocation, state.buffers[1].owned, transfer_calls());
+    if (status != STATUS_SUCCESS) return status;
+    device->buffers[0] = {device, 0};
+    device->buffers[1] = {device, 1};
+    *source_handle = &device->buffers[0];
+    *destination_handle = &device->buffers[1];
+    return STATUS_SUCCESS;
+}
+#endif
+
 static VKAPI_ATTR void VKAPI_CALL destroy_device(VkDevice device,
     const VkAllocationCallbacks *)
 {
@@ -474,7 +649,12 @@ static VKAPI_ATTR VkResult VKAPI_CALL create_device(
     device->physical = physical;
     device->transfer = transfer;
     device->queue.owner = device;
+    device->command_pool.owner = device;
     if (allocator) device->allocator = *allocator;
+    if (!retain_transfer_module()) {
+        destroy_device(device, allocator);
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
     D3DKMT_CREATECONTEXT context{};
     const NTSTATUS status = osvgpu_open_wddm_transfer_queue(physical->luid,
         transfer->backend, context, transfer_calls());
@@ -560,6 +740,22 @@ static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL get_device_proc_addr(
         return reinterpret_cast<PFN_vkVoidFunction>(get_device_queue);
     if (!std::strcmp(name, "vkGetDeviceQueue2"))
         return reinterpret_cast<PFN_vkVoidFunction>(get_device_queue2);
+    if (!std::strcmp(name, "vkCreateCommandPool"))
+        return reinterpret_cast<PFN_vkVoidFunction>(create_command_pool);
+    if (!std::strcmp(name, "vkDestroyCommandPool"))
+        return reinterpret_cast<PFN_vkVoidFunction>(destroy_command_pool);
+    if (!std::strcmp(name, "vkAllocateCommandBuffers"))
+        return reinterpret_cast<PFN_vkVoidFunction>(allocate_command_buffers);
+    if (!std::strcmp(name, "vkFreeCommandBuffers"))
+        return reinterpret_cast<PFN_vkVoidFunction>(free_command_buffers);
+    if (!std::strcmp(name, "vkBeginCommandBuffer"))
+        return reinterpret_cast<PFN_vkVoidFunction>(begin_command_buffer);
+    if (!std::strcmp(name, "vkCmdCopyBuffer"))
+        return reinterpret_cast<PFN_vkVoidFunction>(cmd_copy_buffer);
+    if (!std::strcmp(name, "vkEndCommandBuffer"))
+        return reinterpret_cast<PFN_vkVoidFunction>(end_command_buffer);
+    if (!std::strcmp(name, "vkQueueSubmit"))
+        return reinterpret_cast<PFN_vkVoidFunction>(queue_submit);
 #else
     (void)device; (void)name;
 #endif
@@ -622,6 +818,18 @@ vk_icdGetInstanceProcAddr(VkInstance instance, const char *name)
     PROC(vkEnumerateDeviceLayerProperties, enumerate_device_layers);
     PROC(vkCreateDevice, create_device);
     PROC(vkGetDeviceProcAddr, get_device_proc_addr);
+#ifdef _WIN32
+    PROC(vkDestroyDevice, destroy_device);
+    PROC(vkGetDeviceQueue, get_device_queue);
+    PROC(vkCreateCommandPool, create_command_pool);
+    PROC(vkDestroyCommandPool, destroy_command_pool);
+    PROC(vkAllocateCommandBuffers, allocate_command_buffers);
+    PROC(vkFreeCommandBuffers, free_command_buffers);
+    PROC(vkBeginCommandBuffer, begin_command_buffer);
+    PROC(vkCmdCopyBuffer, cmd_copy_buffer);
+    PROC(vkEndCommandBuffer, end_command_buffer);
+    PROC(vkQueueSubmit, queue_submit);
+#endif
 #undef PROC
     return nullptr;
 }
