@@ -320,7 +320,7 @@ using StipplePattern = std::array<GLuint, 32>;
 enum class ListOp { front_face, depth_range, polygon_offset, polygon_mode, edge_flag, polygon_stipple, begin, end, vertex, rectangle, raster_position, bitmap, translate, normal, color, material, shade, call, call_offset, list_base, enable, disable, alpha_func, blend_func,
                     tex_coord, bind_texture, tex_env, texture_upload, array_draw, fog, hint,
                     fog_coord, push_attrib, pop_attrib, color_material, light_model, light, clip_plane, tex_gen_mode,
-                    clear, clear_index, clear_color, clear_depth, clear_stencil, depth_mask, stencil_mask, scissor, stencil_func, stencil_op, color_mask, draw_buffer, read_buffer, scale, push_matrix, pop_matrix, matrix_mode, load_identity, load_matrix, mult_matrix, prioritize_textures, map_grid1, map_grid2, map1, map2, eval1, tex_parameter, index, index_mask, pixel_transfer_f, pixel_transfer_i, pixel_map };
+                    clear, clear_index, clear_color, clear_depth, clear_stencil, depth_mask, stencil_mask, scissor, stencil_func, stencil_op, color_mask, draw_buffer, read_buffer, scale, push_matrix, pop_matrix, matrix_mode, load_identity, load_matrix, mult_matrix, prioritize_textures, map_grid1, map_grid2, map1, map2, eval1, tex_parameter, index, index_mask, pixel_transfer_f, pixel_transfer_i, pixel_map, pixel_zoom };
 
 struct PixelStoreState {
     GLint alignment = 4, row_length = 0, skip_rows = 0, skip_pixels = 0;
@@ -344,6 +344,7 @@ constexpr std::array<GLenum, 10> pixel_map_names = {
 };
 
 struct PixelTransferState {
+    GLfloat zoom_x = 1, zoom_y = 1;
     GLfloat red_scale = 1, green_scale = 1, blue_scale = 1, alpha_scale = 1;
     GLfloat red_bias = 0, green_bias = 0, blue_bias = 0, alpha_bias = 0;
     GLfloat depth_scale = 1, depth_bias = 0;
@@ -2379,6 +2380,8 @@ void APIENTRY get_state(GLenum name, Scalar *values)
     // The FL10_0 rasterizer uses this many fractional bits for screen-space vertex positions.
     case GL_SUBPIXEL_BITS: store(0, D3D10_SUBPIXEL_FRACTIONAL_BIT_COUNT); break;
     case GL_MAX_TEXTURE_SIZE: store(0, max_texture_size); break;
+    case GL_ZOOM_X: store(0, current->pixel_transfer.zoom_x); break;
+    case GL_ZOOM_Y: store(0, current->pixel_transfer.zoom_y); break;
     case GL_MAX_PIXEL_MAP_TABLE: store(0, max_pixel_map_table); break;
     case GL_PIXEL_MAP_I_TO_I_SIZE: case GL_PIXEL_MAP_S_TO_S_SIZE:
     case GL_PIXEL_MAP_I_TO_R_SIZE: case GL_PIXEL_MAP_I_TO_G_SIZE:
@@ -6513,6 +6516,18 @@ GLubyte apply_stencil_index_transfer(GLubyte input_index,
     return static_cast<GLubyte>(value & 0xffu);
 }
 
+void APIENTRY pixel_zoom(GLfloat xfactor, GLfloat yfactor)
+{
+    if (!outside_primitive()) return;
+    ListCommand command{};
+    command.op = ListOp::pixel_zoom;
+    command.values[0] = xfactor;
+    command.values[1] = yfactor;
+    if (record_list_command(std::move(command))) return;
+    current->pixel_transfer.zoom_x = xfactor;
+    current->pixel_transfer.zoom_y = yfactor;
+}
+
 void APIENTRY pixel_transfer_f(GLenum name, GLfloat value)
 {
     if (!outside_primitive())
@@ -7323,6 +7338,7 @@ void replay_list(GLuint name)
             break;
         }
         case ListOp::eval1: eval_coord1d(command.plane[0]); break;
+        case ListOp::pixel_zoom: pixel_zoom(v[0], v[1]); break;
         case ListOp::pixel_transfer_f: pixel_transfer_f(command.first, v[0]); break;
         case ListOp::pixel_transfer_i: pixel_transfer_i(command.first, static_cast<GLint>(command.plane[0])); break;
         case ListOp::pixel_map:
@@ -8108,6 +8124,7 @@ const osvgpu_gl_dispatch &dispatch()
         entries.slots[OSVGPU_GL_FLUSH] = surface_guarded_proc<flush>();
         entries.slots[OSVGPU_GL_PIXEL_STORE_I] = surface_guarded_proc<pixel_store_i>();
         entries.slots[OSVGPU_GL_PIXEL_STORE_F] = surface_guarded_proc<pixel_store_f>();
+        entries.slots[246] = surface_guarded_proc<pixel_zoom>();
         entries.slots[OSVGPU_GL_PIXEL_TRANSFER_F] = surface_guarded_proc<pixel_transfer_f>();
         entries.slots[OSVGPU_GL_PIXEL_TRANSFER_I] = surface_guarded_proc<pixel_transfer_i>();
         entries.slots[OSVGPU_GL_PIXEL_MAP_FV] = surface_guarded_proc<pixel_mapfv>();
