@@ -1,5 +1,13 @@
 # Changelog
 
+## OpenGL · native EvalCoord2 internal-context CPU qualification
+
+Commit timestamp: 2026-11-25T10:16:13+02:00 · 2026-11-25 10:16:13 EET (UTC+02:00) · `7133379`
+
+Fresh G04 Windows internal-context EvalCoord2 CPU fixture passed tensor orders, extrapolation, rational analytic normals, state, dispatch and display-list capture. Guest PID 900 exited 0; exact task-directory cleanup PID 7336 exited 0. Executable/source hashes, matched live/persistent VM identity, rollback and storage preflight are retained. Build and runner cgroup records establish required vgpuwork.slice resource limits. This newly indexed receipt supersedes run 143 resource qualification while preserving its wrong-slice history. Installed public ICD routing, GPU execution and backend pixels remain open; public function status remains Partial.
+
+Receipt native-evalcoord2-g04-158-20261125.json; exact patch ef2dce5c5a0d41b781155154d69356b1dec358b80b9106fce0a576a710255b99; independent review plan5-native-evalcoord2-review-160; qualification evidence plan5-native-evalcoord2-158.
+
 ## OpenGL · glGetTexImage for supported 2D CPU storage
 
 Commit timestamp: 2026-11-25T09:57:26+02:00 · 2026-11-25 09:57:26 EET (UTC+02:00) · `0902110`
