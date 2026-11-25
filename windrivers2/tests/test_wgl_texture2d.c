@@ -77,6 +77,8 @@ GL(param_f, void, (GLenum target, GLenum name, GLfloat val), (target, name, val)
 GL(env_f, void, (GLenum target, GLenum name, GLfloat val), (target, name, val), TEX_ENV_F)
 GL(env_i, void, (GLenum target, GLenum name, GLint val), (target, name, val), TEX_ENV_I)
 GL(envfv, void, (GLenum target, GLenum name, const GLfloat *v), (target, name, v), TEX_ENV_FV)
+GL(image1d, void, (GLenum t, GLint l, GLint f, GLsizei w, GLint b, GLenum pf,
+                   GLenum type, const void *p), (t,l,f,w,b,pf,type,p), TEX_IMAGE1D)
 GL(image, void, (GLenum t, GLint l, GLint f, GLsizei w, GLsizei h, GLint b, GLenum pf,
                  GLenum type, const void *p), (t,l,f,w,h,b,pf,type,p), TEX_IMAGE2D)
 GL(sub_image, void, (GLenum t, GLint l, GLint x, GLint y, GLsizei w, GLsizei h,
@@ -152,8 +154,12 @@ static void texture_level_queries(void)
     CHECK(error() == GL_INVALID_VALUE && iv == -77);
     level_f(GL_TEXTURE_2D, 11, GL_TEXTURE_WIDTH, &fv);
     CHECK(error() == GL_INVALID_VALUE && fv == -77);
+    image1d(GL_TEXTURE_1D, 0, GL_RGBA8, 4, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+    CHECK(error() == GL_NO_ERROR);
     level_i(GL_TEXTURE_1D, 0, GL_TEXTURE_WIDTH, &iv);
-    CHECK(error() == GL_INVALID_ENUM && iv == -77);
+    CHECK(error() == GL_NO_ERROR && iv == 4);
+    level_i(GL_TEXTURE_1D, 0, GL_TEXTURE_HEIGHT, &iv);
+    CHECK(error() == GL_NO_ERROR && iv == 1);
     level_f(GL_TEXTURE_2D, 0, GL_TEXTURE_MIN_FILTER, &fv);
     CHECK(error() == GL_INVALID_ENUM && fv == -77);
     begin(GL_TRIANGLES);

@@ -26,9 +26,20 @@ int main(){
  new_list(97,GL_COMPILE);get(GL_TEXTURE_2D,0,GL_RGBA,GL_UNSIGNED_BYTE,got);end_list();check(!memcmp(got,source,16)&&(*find_list(97))->count==0,"query executes immediately and is not recorded");
  bind_texture(GL_TEXTURE_2D,11);memset(got,0xa5,sizeof(got));get(GL_TEXTURE_2D,0,GL_RGBA,GL_UNSIGNED_BYTE,got);check(got[0]==0xa5&&ctx->error==GL_NO_ERROR,"undefined object image no write");bind_texture(GL_TEXTURE_2D,0);
  tex_image2d(GL_TEXTURE_2D,0,GL_RGB,2,2,0,GL_RGBA,GL_UNSIGNED_BYTE,source);get(GL_TEXTURE_2D,0,GL_ALPHA,GL_UNSIGNED_BYTE,got);for(unsigned i=0;i<4;++i)check(got[i]==255,"RGB storage implicit alpha one");
+ const GLubyte one_d_source[]={9,18,27,255, 36,45,54,255, 63,72,81,255, 90,99,108,255};
+ GLubyte one_d_output[16]={};
+ tex_image1d(GL_TEXTURE_1D,0,GL_RGBA,4,0,GL_RGBA,GL_UNSIGNED_BYTE,one_d_source);
+ get(GL_TEXTURE_1D,0,GL_RGBA,GL_UNSIGNED_BYTE,one_d_output);
+ check(ctx->error==GL_NO_ERROR&&!std::memcmp(one_d_output,one_d_source,sizeof(one_d_source)),"1D GetTexImage selects one-dimensional storage");
+ pixel_store_i(GL_PACK_ROW_LENGTH,INT_MAX);pixel_store_i(GL_PACK_SKIP_ROWS,INT_MAX);
+ memset(one_d_output,0xa5,sizeof(one_d_output));
+ get(GL_TEXTURE_1D,0,GL_RGBA,GL_UNSIGNED_BYTE,one_d_output);
+ check(ctx->error==GL_NO_ERROR&&!std::memcmp(one_d_output,one_d_source,sizeof(one_d_source)),
+       "1D GetTexImage ignores row length and row skips");
+ ctx->pack=PixelStoreState{};
  auto error_case=[&](GLenum target,GLint level,GLenum format,GLenum type,GLenum error){memset(got,0xa5,sizeof(got));ctx->error=GL_NO_ERROR;get(target,level,format,type,got);check(ctx->error==error,"query validation error");for(auto v:got)check(v==0xa5,"errors preserve output");};
- error_case(GL_TEXTURE_1D,0,GL_RGBA,GL_UNSIGNED_BYTE,GL_INVALID_ENUM);error_case(GL_PROXY_TEXTURE_2D,0,GL_RGBA,GL_UNSIGNED_BYTE,GL_INVALID_ENUM);error_case(GL_TEXTURE_2D,-1,GL_RGBA,GL_UNSIGNED_BYTE,GL_INVALID_VALUE);error_case(GL_TEXTURE_2D,max_texture_levels,GL_RGBA,GL_UNSIGNED_BYTE,GL_INVALID_VALUE);error_case(GL_TEXTURE_2D,0,GL_COLOR_INDEX,GL_UNSIGNED_BYTE,GL_INVALID_ENUM);error_case(GL_TEXTURE_2D,0,GL_RGBA,GL_DOUBLE,GL_INVALID_ENUM);
+ error_case(GL_PROXY_TEXTURE_1D,0,GL_RGBA,GL_UNSIGNED_BYTE,GL_INVALID_ENUM);error_case(GL_PROXY_TEXTURE_2D,0,GL_RGBA,GL_UNSIGNED_BYTE,GL_INVALID_ENUM);error_case(GL_TEXTURE_2D,-1,GL_RGBA,GL_UNSIGNED_BYTE,GL_INVALID_VALUE);error_case(GL_TEXTURE_2D,max_texture_levels,GL_RGBA,GL_UNSIGNED_BYTE,GL_INVALID_VALUE);error_case(GL_TEXTURE_2D,0,GL_COLOR_INDEX,GL_UNSIGNED_BYTE,GL_INVALID_ENUM);error_case(GL_TEXTURE_2D,0,GL_RGBA,GL_DOUBLE,GL_INVALID_ENUM);
  ctx->error=GL_NO_ERROR;get(GL_TEXTURE_2D,0,GL_RGBA,GL_UNSIGNED_BYTE,reinterpret_cast<GLvoid*>(UINTPTR_MAX-1));check(ctx->error==GL_INVALID_OPERATION,"pointer wrap rejected before write");ctx->error=GL_NO_ERROR;pixel_store_i(GL_PACK_ROW_LENGTH,INT_MAX);pixel_store_i(GL_PACK_SKIP_ROWS,INT_MAX);get(GL_TEXTURE_2D,0,GL_RGBA,GL_FLOAT,got);check(ctx->error==GL_INVALID_OPERATION,"huge pack span rejected");ctx->pack=PixelStoreState{};ctx->error=GL_NO_ERROR;
  get(GL_TEXTURE_2D,0,GL_RGBA,GL_UNSIGNED_BYTE,nullptr);check(ctx->error==GL_INVALID_OPERATION,"null output rejected");ctx->error=GL_NO_ERROR;ctx->drawing=true;get(GL_TEXTURE_2D,0,GL_RGBA,GL_UNSIGNED_BYTE,got);check(ctx->error==GL_INVALID_OPERATION,"Begin End rejection");ctx->drawing=false;
- current=nullptr;delete ctx;std::puts("PASS GetTexImage ordinal281 formats, seven scalar types, pack rows/skips/swaps, transfer bypass, objects, mips and errors; 1D and native qualification remain open");
+ current=nullptr;delete ctx;std::puts("PASS GetTexImage ordinal281 formats, seven scalar types, pack rows/skips/swaps, transfer bypass, 1D/2D objects, mips and errors; native qualification remains open");
 }

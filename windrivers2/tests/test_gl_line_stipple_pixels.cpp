@@ -56,7 +56,7 @@ int main(){
 
  auto black=[&](const auto &pixels){for(unsigned i=0;i<64*64;++i)check(!pixels[i*4]&&!pixels[i*4+1]&&!pixels[i*4+2]&&pixels[i*4+3]==255,"mask removes every fragment");};
  auto populated=[&](const auto &pixels){return std::any_of(pixels.begin(),pixels.end(),[index=unsigned(0)](BYTE v)mutable{return (index++%4)==0&&v!=0;});};
- auto clearShaderCache=[&](){for(auto &v0:drawable.pixel_shaders)for(auto &v1:v0)for(auto &v2:v1)for(auto &v3:v2)for(auto *&ps:v3){if(ps)ps->Release();ps=nullptr;}};
+ auto clearShaderCache=[&](){for(auto &v0:drawable.pixel_shaders)for(auto &v1:v0)for(auto &v2:v1)for(auto &v3:v2)for(auto &v4:v3)for(auto *&ps:v4){if(ps)ps->Release();ps=nullptr;}};
  auto quad=[&](bool reverse=false){begin(GL_QUADS);vertex(8,8);if(reverse){vertex(8,40);vertex(40,40);vertex(40,8);}else{vertex(40,8);vertex(40,40);vertex(8,40);}end();check(ctx->error==GL_NO_ERROR,"polygon submission");};
  auto filled=[&](){reset();quad();return capture();};
  set_capability<false>(GL_LINE_STIPPLE);set_capability<false>(GL_POLYGON_STIPPLE);polygon_mode(GL_FRONT_AND_BACK,GL_FILL);

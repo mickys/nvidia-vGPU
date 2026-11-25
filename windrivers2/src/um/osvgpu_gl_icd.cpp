@@ -412,6 +412,7 @@ struct BitmapView {
 };
 
 struct TextureUpload {
+    GLenum target = GL_TEXTURE_2D;
     GLint level, x, y;
     GLsizei width, height;
     GLenum internal_format; // GL_NONE denotes a subimage update.
@@ -566,7 +567,7 @@ struct TexGen {
 };
 
 constexpr unsigned max_attrib_depth = 16;
-constexpr GLenum saved_enables[] = {GL_TEXTURE_2D, GL_DEPTH_TEST, GL_FRAMEBUFFER_SRGB,
+constexpr GLenum saved_enables[] = {GL_TEXTURE_1D, GL_TEXTURE_2D, GL_DEPTH_TEST, GL_FRAMEBUFFER_SRGB,
     GL_BLEND, GL_ALPHA_TEST, GL_FOG, GL_LIGHTING, GL_NORMALIZE, GL_CULL_FACE, GL_COLOR_MATERIAL, GL_CLIP_PLANE0, GL_CLIP_PLANE1, GL_CLIP_PLANE2,
     GL_CLIP_PLANE3, GL_CLIP_PLANE4, GL_CLIP_PLANE5,
     GL_TEXTURE_GEN_S, GL_TEXTURE_GEN_T, GL_SCISSOR_TEST, GL_STENCIL_TEST, GL_POLYGON_STIPPLE,
@@ -814,9 +815,11 @@ struct Texture {
     Texture *next = nullptr;
     unsigned refs = 1;
     bool defined = false;
+    GLenum target = GL_NONE; // Set on first bind; names cannot change texture dimensionality.
     GLfloat priority = 1.0f;
     GLfloat border_color[4] = {};
     GLenum min_filter = GL_NEAREST_MIPMAP_LINEAR, mag_filter = GL_LINEAR;
+    GLenum wrap_s = GL_REPEAT, wrap_t = GL_REPEAT, wrap_r = GL_REPEAT;
     LONG64 revision = 0;
     TextureLevel levels[max_texture_levels] = {};
     void release()
@@ -900,12 +903,12 @@ struct DrawableStorage {
     ID3D11BlendState *blend_state = nullptr;
     ID3D11DepthStencilState *depth_state = nullptr;
     ID3D11VertexShader *vs = nullptr;
-    ID3D11PixelShader *pixel_shaders[3][2][2][2][static_cast<unsigned>(TextureMode::count)] = {};
+    ID3D11PixelShader *pixel_shaders[3][2][2][2][2][static_cast<unsigned>(TextureMode::count)] = {};
     ID3D11Buffer *fragment_buffer = nullptr;
-    ID3D11ShaderResourceView *sample_view = nullptr;
-    ID3D11SamplerState *samplers[8] = {};
-    LONG64 sample_revision = 0;
-    UINT sample_levels = 0;
+    ID3D11ShaderResourceView *sample_view[2] = {};
+    ID3D11SamplerState *samplers[128] = {};
+    LONG64 sample_revision[2] = {};
+    UINT sample_levels[2] = {};
     ID3D11InputLayout *layout = nullptr;
     ID3D11Buffer *vertex_buffer = nullptr;
     ID3D11RasterizerState *raster[2][2][3] = {};
@@ -982,10 +985,11 @@ struct DrawableStorage {
             for (auto &alpha : stipple_variants)
                 for (auto &facing : alpha)
                     for (auto &variants : facing)
-                        for (auto *&shader : variants)
-                            if (auto *object = std::exchange(shader, nullptr)) object->Release();
+                        for (auto &dimensions : variants)
+                            for (auto *&shader : dimensions)
+                                if (auto *object = std::exchange(shader, nullptr)) object->Release();
         if (auto *object = std::exchange(fragment_buffer, nullptr)) object->Release();
-        if (auto *object = std::exchange(sample_view, nullptr)) object->Release();
+        for (auto *&view : sample_view) if (auto *object = std::exchange(view, nullptr)) object->Release();
         for (auto *&sampler : samplers)
             if (auto *object = std::exchange(sampler, nullptr)) object->Release();
         if (auto *object = std::exchange(vs, nullptr)) object->Release();
@@ -1190,10 +1194,11 @@ struct Context {
     unsigned attrib_depth = 0;
     GLenum fog_hint = GL_DONT_CARE, perspective_hint = GL_DONT_CARE;
     bool texture_enabled = false;
+    bool texture_1d_enabled = false;
     GLenum texture_env = GL_MODULATE;
     GLfloat texture_env_color[4] = {};
     TexGen texgen[2];
-    Texture default_texture, *bound_texture = nullptr;
+    Texture default_texture, default_texture_1d, *bound_texture = nullptr, *bound_texture_1d = nullptr;
     GLfloat uv[4] = {0, 0, 0, 1};
     PixelStoreState pack, unpack;
     PixelTransferState pixel_transfer;
@@ -1205,9 +1210,12 @@ struct Context {
     unsigned client_attrib_depth = 0;
 
     TextureExtent proxy_texture[max_texture_levels] = {};
+    TextureExtent proxy_texture_1d[max_texture_levels] = {};
 
     Texture &texture() { return bound_texture ? *bound_texture : default_texture; }
-    HRESULT acquire_texture(ID3D11ShaderResourceView **srv, ID3D11SamplerState **sampler, GLenum &format);
+    Texture &texture(GLenum target) { return target == GL_TEXTURE_1D ?
+        (bound_texture_1d ? *bound_texture_1d : default_texture_1d) : texture(); }
+    HRESULT acquire_texture(ID3D11ShaderResourceView **srv, ID3D11SamplerState **sampler, GLenum &format, GLenum &target);
     PolygonOffset polygon_offset;
     bool lighting = false, normalize = false, cull = false;
     GLenum polygon_mode[2] = {GL_FILL, GL_FILL};
@@ -1247,6 +1255,7 @@ struct Context {
         if (const int index = map2_index(cap); index >= 0)
             return &maps2[index].enabled;
         switch (cap) {
+        case GL_TEXTURE_1D: return &texture_1d_enabled;
         case GL_TEXTURE_2D: return &texture_enabled;
         case GL_TEXTURE_GEN_S: return &texgen[0].enabled;
         case GL_TEXTURE_GEN_T: return &texgen[1].enabled;
@@ -1361,9 +1370,10 @@ struct Context {
 
     ~Context()
     {
-        if (bound_texture) {
+        if (bound_texture || bound_texture_1d) {
             ListLock<true> lock(list_space->texture_lock);
-            bound_texture->release();
+            if (bound_texture) bound_texture->release();
+            if (bound_texture_1d) bound_texture_1d->release();
         }
         if (list_space)
             list_space->release();
@@ -1598,7 +1608,7 @@ struct Context {
         return acquire_buffers();
     }
 
-    bool initialize_draw(ID3D11PixelShader **shader = nullptr, TextureMode texture_mode = TextureMode::none, bool two_sided_draw = false, bool use_fog = true, bool alpha_test_draw = false, bool stippled = false, bool line_stippled = false)
+    bool initialize_draw(ID3D11PixelShader **shader = nullptr, TextureMode texture_mode = TextureMode::none, bool two_sided_draw = false, bool use_fog = true, bool alpha_test_draw = false, bool stippled = false, bool line_stippled = false, bool texture_1d = false)
     {
         HMODULE compiler = LoadLibraryExW(L"d3dcompiler_47.dll", nullptr,
                                           LOAD_LIBRARY_SEARCH_SYSTEM32);
@@ -1663,20 +1673,27 @@ struct Context {
             "#endif\n"
             "float4 ps(V i FACING) : SV_Target {"
             " return shade(PRIMARY, i.fogCoord, i.p.xy, i.lineOrigin, i.lineDirection, i.linePhase); }"
-            "Texture2D image : register(t0); SamplerState pointOrLinear : register(s0);"
+            "SamplerState pointOrLinear : register(s0);"
+            "\n#if TEXTURE_1D\n"
+            "Texture1D image : register(t0);"
+            "float4 sampleImage(float2 uv) { return image.Sample(pointOrLinear, uv.x); }\n"
+            "#else\n"
+            "Texture2D image : register(t0);"
+            "float4 sampleImage(float2 uv) { return image.Sample(pointOrLinear, uv); }\n"
+            "#endif\n"
             "float4 sample_ps(V i FACING) : SV_Target {"
-            " return shade(PRIMARY * image.Sample(pointOrLinear, i.uv.xy / i.uv.w), i.fogCoord, i.p.xy, i.lineOrigin, i.lineDirection, i.linePhase); }"
+            " return shade(PRIMARY * sampleImage(i.uv.xy / i.uv.w), i.fogCoord, i.p.xy, i.lineOrigin, i.lineDirection, i.linePhase); }"
             "float4 decal_ps(V i FACING) : SV_Target {"
-            " float4 c = PRIMARY; float4 texel = image.Sample(pointOrLinear, i.uv.xy / i.uv.w);"
+            " float4 c = PRIMARY; float4 texel = sampleImage(i.uv.xy / i.uv.w);"
             " return shade(float4(lerp(c.rgb, texel.rgb, texel.a), c.a), i.fogCoord, i.p.xy, i.lineOrigin, i.lineDirection, i.linePhase); }"
             "float4 replace_rgba_ps(V i FACING) : SV_Target {"
-            " return shade(image.Sample(pointOrLinear, i.uv.xy / i.uv.w), i.fogCoord, i.p.xy, i.lineOrigin, i.lineDirection, i.linePhase); }"
+            " return shade(sampleImage(i.uv.xy / i.uv.w), i.fogCoord, i.p.xy, i.lineOrigin, i.lineDirection, i.linePhase); }"
             "float4 replace_rgb_ps(V i FACING) : SV_Target {"
-            " return shade(float4(image.Sample(pointOrLinear, i.uv.xy / i.uv.w).rgb, PRIMARY.a), i.fogCoord, i.p.xy, i.lineOrigin, i.lineDirection, i.linePhase); }"
+            " return shade(float4(sampleImage(i.uv.xy / i.uv.w).rgb, PRIMARY.a), i.fogCoord, i.p.xy, i.lineOrigin, i.lineDirection, i.linePhase); }"
             "float4 blend_rgb_ps(V i FACING) : SV_Target {"
-            " float4 t=image.Sample(pointOrLinear,i.uv.xy/i.uv.w); return shade(float4(lerp(PRIMARY.rgb,envColor.rgb,t.rgb),PRIMARY.a),i.fogCoord,i.p.xy,i.lineOrigin,i.lineDirection,i.linePhase); }"
+            " float4 t=sampleImage(i.uv.xy/i.uv.w); return shade(float4(lerp(PRIMARY.rgb,envColor.rgb,t.rgb),PRIMARY.a),i.fogCoord,i.p.xy,i.lineOrigin,i.lineDirection,i.linePhase); }"
             "float4 blend_rgba_ps(V i FACING) : SV_Target {"
-            " float4 t=image.Sample(pointOrLinear,i.uv.xy/i.uv.w); return shade(float4(lerp(PRIMARY.rgb,envColor.rgb,t.rgb),PRIMARY.a*t.a),i.fogCoord,i.p.xy,i.lineOrigin,i.lineDirection,i.linePhase); }";
+            " float4 t=sampleImage(i.uv.xy/i.uv.w); return shade(float4(lerp(PRIMARY.rgb,envColor.rgb,t.rgb),PRIMARY.a*t.a),i.fogCoord,i.p.xy,i.lineOrigin,i.lineDirection,i.linePhase); }";
         if (shader) {
             const char *entries[] = {"ps", "sample_ps", "decal_ps", "replace_rgba_ps", "replace_rgb_ps", "blend_rgb_ps", "blend_rgba_ps"};
             static_assert(ARRAYSIZE(entries) == static_cast<unsigned>(TextureMode::count));
@@ -1685,7 +1702,8 @@ struct Context {
                 {"LINE_STIPPLE", line_stippled ? "1" : "0"},
                 {"USE_FOG", use_fog && fog_enabled ? "1" : "0"},
                 {"ALPHA_TEST", alpha_test_draw ? "1" : "0"},
-                {"TWO_SIDED", two_sided_draw ? "1" : "0"}, {nullptr, nullptr}
+                {"TWO_SIDED", two_sided_draw ? "1" : "0"},
+                {"TEXTURE_1D", texture_1d ? "1" : "0"}, {nullptr, nullptr}
             };
             ID3DBlob *pixel = nullptr;
             const bool ok = compile &&
@@ -1734,7 +1752,7 @@ HRESULT Context::draw_clear(const D3D11_RECT &rect, bool color_clear, UINT aspec
     if (!prepare_draw_shaders())
         return E_FAIL;
     // Use the untextured, unfogged color shader for a scissored color clear.
-    auto *&shader = drawable->pixel_shaders[0][0][0][0][0];
+    auto *&shader = drawable->pixel_shaders[0][0][0][0][0][0];
     if (color_clear && !shader && !initialize_draw(&shader, TextureMode::none, false, false))
         return E_FAIL;
 
@@ -1801,12 +1819,16 @@ HRESULT Context::draw_clear(const D3D11_RECT &rect, bool color_clear, UINT aspec
     return hr;
 }
 
-HRESULT Context::acquire_texture(ID3D11ShaderResourceView **srv, ID3D11SamplerState **sampler, GLenum &format)
+HRESULT Context::acquire_texture(ID3D11ShaderResourceView **srv, ID3D11SamplerState **sampler, GLenum &format, GLenum &selected_target)
 {
-    if (!texture_enabled)
-        return S_OK;
+    const GLenum target = texture_enabled ? GL_TEXTURE_2D :
+        texture_1d_enabled ? GL_TEXTURE_1D : GL_NONE;
+    selected_target = target;
+    if (target == GL_NONE) return S_OK;
     ListLock<false> lock(list_space->texture_lock);
-    const Texture &image = texture();
+    const Texture &image = texture(target);
+    const unsigned target_index = target == GL_TEXTURE_1D ? 1u : 0u;
+    auto *&sample_view = drawable->sample_view[target_index];
     const auto &base = image.levels[0];
     if (!base.rgba)
         return S_OK;
@@ -1828,40 +1850,61 @@ HRESULT Context::acquire_texture(ID3D11ShaderResourceView **srv, ID3D11SamplerSt
     }
 
     // A non-mipmapped filter needs a view restricted to level zero.
-    if (drawable->sample_revision != image.revision || drawable->sample_levels != levels) {
-        D3D11_TEXTURE2D_DESC desc = {};
-        desc.Width = base.width;
-        desc.Height = base.height;
-        desc.MipLevels = levels;
-        desc.ArraySize = desc.SampleDesc.Count = 1;
-        desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
-        desc.Usage = D3D11_USAGE_IMMUTABLE;
-        desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
-        ID3D11Texture2D *texture = nullptr;
-        HRESULT hr = drawable->device->CreateTexture2D(&desc, data, &texture);
-        if (FAILED(hr))
-            return hr;
+    if (drawable->sample_revision[target_index] != image.revision || drawable->sample_levels[target_index] != levels) {
         ID3D11ShaderResourceView *view = nullptr;
-        hr = drawable->device->CreateShaderResourceView(texture, nullptr, &view);
-        texture->Release();
+        HRESULT hr;
+        if (target == GL_TEXTURE_1D) {
+            D3D11_TEXTURE1D_DESC desc = {};
+            desc.Width = base.width;
+            desc.MipLevels = levels;
+            desc.ArraySize = 1;
+            desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+            desc.Usage = D3D11_USAGE_IMMUTABLE;
+            desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+            ID3D11Texture1D *texture = nullptr;
+            hr = drawable->device->CreateTexture1D(&desc, data, &texture);
+            if (FAILED(hr))
+                return hr;
+            hr = drawable->device->CreateShaderResourceView(texture, nullptr, &view);
+            texture->Release();
+        } else {
+            D3D11_TEXTURE2D_DESC desc = {};
+            desc.Width = base.width;
+            desc.Height = base.height;
+            desc.MipLevels = levels;
+            desc.ArraySize = desc.SampleDesc.Count = 1;
+            desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+            desc.Usage = D3D11_USAGE_IMMUTABLE;
+            desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+            ID3D11Texture2D *texture = nullptr;
+            hr = drawable->device->CreateTexture2D(&desc, data, &texture);
+            if (FAILED(hr))
+                return hr;
+            hr = drawable->device->CreateShaderResourceView(texture, nullptr, &view);
+            texture->Release();
+        }
         if (FAILED(hr))
             return hr;
-        if (drawable->sample_view) drawable->sample_view->Release();
-        drawable->sample_view = view;
-        drawable->sample_revision = image.revision;
-        drawable->sample_levels = levels;
+        if (sample_view) sample_view->Release();
+        sample_view = view;
+        drawable->sample_revision[target_index] = image.revision;
+        drawable->sample_levels[target_index] = levels;
     }
     const unsigned min_linear = filter == GL_LINEAR || filter == GL_LINEAR_MIPMAP_NEAREST ||
                                 filter == GL_LINEAR_MIPMAP_LINEAR;
     const unsigned mip_linear = filter == GL_NEAREST_MIPMAP_LINEAR ||
                                 filter == GL_LINEAR_MIPMAP_LINEAR;
     const unsigned mag_linear = image.mag_filter == GL_LINEAR;
-    auto &state = drawable->samplers[4 * min_linear + 2 * mag_linear + mip_linear];
+    const unsigned wrap_key = (image.wrap_s == GL_CLAMP ? 1u : 0u) |
+        (image.wrap_t == GL_CLAMP ? 2u : 0u) | (image.wrap_r == GL_CLAMP ? 4u : 0u);
+    auto &state = drawable->samplers[64 * target_index + 8 * wrap_key + 4 * min_linear + 2 * mag_linear + mip_linear];
     if (!state) {
         D3D11_SAMPLER_DESC desc = {};
         desc.Filter = D3D11_ENCODE_BASIC_FILTER(min_linear, mag_linear,
             mip_linear, D3D11_FILTER_REDUCTION_TYPE_STANDARD);
-        desc.AddressU = desc.AddressV = desc.AddressW = D3D11_TEXTURE_ADDRESS_WRAP;
+        desc.AddressU = image.wrap_s == GL_CLAMP ? D3D11_TEXTURE_ADDRESS_CLAMP : D3D11_TEXTURE_ADDRESS_WRAP;
+        desc.AddressV = image.wrap_t == GL_CLAMP ? D3D11_TEXTURE_ADDRESS_CLAMP : D3D11_TEXTURE_ADDRESS_WRAP;
+        desc.AddressW = image.wrap_r == GL_CLAMP ? D3D11_TEXTURE_ADDRESS_CLAMP : D3D11_TEXTURE_ADDRESS_WRAP;
         desc.MaxAnisotropy = 1;
         desc.ComparisonFunc = D3D11_COMPARISON_NEVER;
         desc.MaxLOD = D3D11_FLOAT32_MAX;
@@ -1870,7 +1913,7 @@ HRESULT Context::acquire_texture(ID3D11ShaderResourceView **srv, ID3D11SamplerSt
             return hr;
     }
     format = base.format;
-    *srv = drawable->sample_view;
+    *srv = sample_view;
     *sampler = state;
     return S_OK;
 }
@@ -2596,6 +2639,9 @@ void APIENTRY get_state(GLenum name, Scalar *values)
         break;
     }
     case GL_MAX_CLIP_PLANES: store(0, user_clip_planes); break;
+    case GL_TEXTURE_BINDING_1D:
+        store(0, current->texture(GL_TEXTURE_1D).name);
+        break;
     case GL_TEXTURE_BINDING_2D:
         store(0, current->texture().name);
         break;
@@ -4090,7 +4136,7 @@ void APIENTRY bind_texture(GLenum target, GLuint name)
 {
     if (!outside_primitive())
         return;
-    if (target != GL_TEXTURE_2D) {
+    if (target != GL_TEXTURE_1D && target != GL_TEXTURE_2D) {
         set_error(GL_INVALID_ENUM);
         return;
     }
@@ -4107,9 +4153,18 @@ void APIENTRY bind_texture(GLenum target, GLuint name)
             set_error(GL_OUT_OF_MEMORY);
             return;
         }
+        if (texture->target != GL_NONE && texture->target != target) {
+            set_error(GL_INVALID_OPERATION);
+            return;
+        }
+        texture->target = target;
         texture->defined = true;
     }
-    bind_texture_object(texture);
+    if (target == GL_TEXTURE_1D) {
+        if (texture) ++texture->refs;
+        if (current->bound_texture_1d) current->bound_texture_1d->release();
+        current->bound_texture_1d = texture;
+    } else bind_texture_object(texture);
 }
 
 void APIENTRY gen_textures(GLsizei count, GLuint *names)
@@ -4167,6 +4222,10 @@ void APIENTRY delete_textures(GLsizei count, const GLuint *names)
             texture->next = nullptr;
             if (texture == current->bound_texture)
                 bind_texture_object(nullptr);
+            if (texture == current->bound_texture_1d) {
+                current->bound_texture_1d->release();
+                current->bound_texture_1d = nullptr;
+            }
             texture->release();
         }
     }
@@ -4232,7 +4291,7 @@ GLboolean APIENTRY is_texture(GLuint name)
 void APIENTRY tex_parameter_f(GLenum target, GLenum parameter, GLfloat value)
 {
     if (!outside_primitive()) return;
-    if (target != GL_TEXTURE_2D) { set_error(GL_INVALID_ENUM); return; }
+    if (target != GL_TEXTURE_1D && target != GL_TEXTURE_2D) { set_error(GL_INVALID_ENUM); return; }
     if (parameter == GL_TEXTURE_PRIORITY) {
         if (!std::isfinite(value)) { set_error(GL_INVALID_VALUE); return; }
         value = std::clamp(value, 0.0f, 1.0f);
@@ -4244,8 +4303,10 @@ void APIENTRY tex_parameter_f(GLenum target, GLenum parameter, GLfloat value)
                 (value >= GL_NEAREST_MIPMAP_NEAREST && value <= GL_LINEAR_MIPMAP_LINEAR &&
                  value == static_cast<GLint>(value)); break;
         case GL_TEXTURE_MAG_FILTER: valid = value == GL_NEAREST || value == GL_LINEAR; break;
-        case GL_TEXTURE_WRAP_S: case GL_TEXTURE_WRAP_T: case GL_TEXTURE_WRAP_R:
-            valid = value == GL_REPEAT; break;
+        case GL_TEXTURE_WRAP_S: case GL_TEXTURE_WRAP_T:
+            valid = value == GL_REPEAT || value == GL_CLAMP; break;
+        case GL_TEXTURE_WRAP_R:
+            valid = target == GL_TEXTURE_2D && (value == GL_REPEAT || value == GL_CLAMP); break;
         }
         if (!valid) { set_error(GL_INVALID_ENUM); return; }
     }
@@ -4253,10 +4314,13 @@ void APIENTRY tex_parameter_f(GLenum target, GLenum parameter, GLfloat value)
     command.values[0] = value;
     if (record_list_command(std::move(command))) return;
     ListLock<true> lock(current->list_space->texture_lock);
-    auto &texture = current->texture();
+    auto &texture = current->texture(target);
     if (parameter == GL_TEXTURE_PRIORITY) texture.priority = value;
     else if (parameter == GL_TEXTURE_MIN_FILTER) texture.min_filter = static_cast<GLenum>(value);
     else if (parameter == GL_TEXTURE_MAG_FILTER) texture.mag_filter = static_cast<GLenum>(value);
+    else if (parameter == GL_TEXTURE_WRAP_S) texture.wrap_s = static_cast<GLenum>(value);
+    else if (parameter == GL_TEXTURE_WRAP_T) texture.wrap_t = static_cast<GLenum>(value);
+    else if (parameter == GL_TEXTURE_WRAP_R) texture.wrap_r = static_cast<GLenum>(value);
 }
 
 void APIENTRY tex_parameter_i(GLenum target, GLenum parameter, GLint value)
@@ -4268,8 +4332,11 @@ template<typename Scalar>
 void APIENTRY tex_parameter_vector(GLenum target, GLenum parameter, const Scalar *values)
 {
     if (!outside_primitive()) return;
-    if (target != GL_TEXTURE_2D) { set_error(GL_INVALID_ENUM); return; }
+    if (target != GL_TEXTURE_1D && target != GL_TEXTURE_2D) { set_error(GL_INVALID_ENUM); return; }
     if (!values) { set_error(GL_INVALID_VALUE); return; }
+    if (target == GL_TEXTURE_1D && parameter == GL_TEXTURE_WRAP_R) {
+        set_error(GL_INVALID_ENUM); return;
+    }
     if (parameter != GL_TEXTURE_BORDER_COLOR) {
         tex_parameter_f(target, parameter, static_cast<GLfloat>(values[0]));
         return;
@@ -4284,21 +4351,22 @@ void APIENTRY tex_parameter_vector(GLenum target, GLenum parameter, const Scalar
     }
     if (record_list_command(std::move(command))) return;
     ListLock<true> lock(current->list_space->texture_lock);
-    std::copy_n(command.values, 4, current->texture().border_color);
+    std::copy_n(command.values, 4, current->texture(target).border_color);
 }
 
 void APIENTRY get_tex_parameter_fv(GLenum target, GLenum parameter, GLfloat *value)
 {
     if (!outside_primitive())
         return;
-    if (target != GL_TEXTURE_2D) {
+    if (target != GL_TEXTURE_1D && target != GL_TEXTURE_2D) {
         set_error(GL_INVALID_ENUM);
         return;
     }
-    if (parameter != GL_TEXTURE_BORDER_COLOR &&
+    if ((target == GL_TEXTURE_1D && parameter == GL_TEXTURE_WRAP_R) ||
+        (parameter != GL_TEXTURE_BORDER_COLOR &&
         parameter != GL_TEXTURE_MIN_FILTER && parameter != GL_TEXTURE_MAG_FILTER &&
         parameter != GL_TEXTURE_WRAP_S && parameter != GL_TEXTURE_WRAP_T &&
-        parameter != GL_TEXTURE_PRIORITY && parameter != GL_TEXTURE_RESIDENT) {
+        parameter != GL_TEXTURE_PRIORITY && parameter != GL_TEXTURE_RESIDENT)) {
         set_error(GL_INVALID_ENUM);
         return;
     }
@@ -4307,29 +4375,33 @@ void APIENTRY get_tex_parameter_fv(GLenum target, GLenum parameter, GLfloat *val
         return;
     }
     ListLock<false> lock(current->list_space->texture_lock);
-    const auto &texture = current->texture();
+    const auto &texture = current->texture(target);
     if (parameter == GL_TEXTURE_BORDER_COLOR) {
         std::copy_n(texture.border_color, 4, value);
         return;
     }
-    *value = parameter == GL_TEXTURE_PRIORITY ? texture.priority :
-        parameter == GL_TEXTURE_RESIDENT ? GL_TRUE :
-        static_cast<GLfloat>(parameter == GL_TEXTURE_MIN_FILTER ? texture.min_filter :
-        parameter == GL_TEXTURE_MAG_FILTER ? texture.mag_filter : GL_REPEAT);
+    if (parameter == GL_TEXTURE_PRIORITY) *value = texture.priority;
+    else if (parameter == GL_TEXTURE_RESIDENT) *value = GL_TRUE;
+    else if (parameter == GL_TEXTURE_MIN_FILTER) *value = static_cast<GLfloat>(texture.min_filter);
+    else if (parameter == GL_TEXTURE_MAG_FILTER) *value = static_cast<GLfloat>(texture.mag_filter);
+    else if (parameter == GL_TEXTURE_WRAP_S) *value = static_cast<GLfloat>(texture.wrap_s);
+    else if (parameter == GL_TEXTURE_WRAP_T) *value = static_cast<GLfloat>(texture.wrap_t);
+    else *value = static_cast<GLfloat>(texture.wrap_r);
 }
 
 void APIENTRY get_tex_parameter_iv(GLenum target, GLenum parameter, GLint *value)
 {
     if (!outside_primitive())
         return;
-    if (target != GL_TEXTURE_2D) {
+    if (target != GL_TEXTURE_1D && target != GL_TEXTURE_2D) {
         set_error(GL_INVALID_ENUM);
         return;
     }
-    if (parameter != GL_TEXTURE_BORDER_COLOR &&
+    if ((target == GL_TEXTURE_1D && parameter == GL_TEXTURE_WRAP_R) ||
+        (parameter != GL_TEXTURE_BORDER_COLOR &&
         parameter != GL_TEXTURE_MIN_FILTER && parameter != GL_TEXTURE_MAG_FILTER &&
         parameter != GL_TEXTURE_WRAP_S && parameter != GL_TEXTURE_WRAP_T &&
-        parameter != GL_TEXTURE_PRIORITY && parameter != GL_TEXTURE_RESIDENT) {
+        parameter != GL_TEXTURE_PRIORITY && parameter != GL_TEXTURE_RESIDENT)) {
         set_error(GL_INVALID_ENUM);
         return;
     }
@@ -4338,15 +4410,18 @@ void APIENTRY get_tex_parameter_iv(GLenum target, GLenum parameter, GLint *value
         return;
     }
     ListLock<false> lock(current->list_space->texture_lock);
-    const auto &texture = current->texture();
+    const auto &texture = current->texture(target);
     if (parameter == GL_TEXTURE_BORDER_COLOR) {
         for (unsigned c = 0; c < 4; ++c) value[c] = signed_color_query(texture.border_color[c]);
         return;
     }
-    *value = parameter == GL_TEXTURE_PRIORITY ? static_cast<GLint>(std::lround(texture.priority)) :
-        parameter == GL_TEXTURE_RESIDENT ? GL_TRUE :
-        parameter == GL_TEXTURE_MIN_FILTER ? texture.min_filter :
-        parameter == GL_TEXTURE_MAG_FILTER ? texture.mag_filter : GL_REPEAT;
+    if (parameter == GL_TEXTURE_PRIORITY) *value = static_cast<GLint>(std::lround(texture.priority));
+    else if (parameter == GL_TEXTURE_RESIDENT) *value = GL_TRUE;
+    else if (parameter == GL_TEXTURE_MIN_FILTER) *value = texture.min_filter;
+    else if (parameter == GL_TEXTURE_MAG_FILTER) *value = texture.mag_filter;
+    else if (parameter == GL_TEXTURE_WRAP_S) *value = texture.wrap_s;
+    else if (parameter == GL_TEXTURE_WRAP_T) *value = texture.wrap_t;
+    else *value = texture.wrap_r;
 }
 
 template<typename Scalar>
@@ -4441,7 +4516,9 @@ bool unpack_texture_rows(GLubyte *destination, size_t row_bytes, GLsizei width,
                          GLsizei height, bool rgb, GLenum format, const GLvoid *pixels,
                          const PixelStoreState &state)
 {
-    const size_t components = format == GL_LUMINANCE || format == GL_COLOR_INDEX ? 1 : format == GL_RGB ? 3 : 4;
+    const size_t components = format == GL_ALPHA || format == GL_LUMINANCE ||
+        format == GL_COLOR_INDEX ? 1 : format == GL_LUMINANCE_ALPHA ? 2 :
+        format == GL_RGB ? 3 : 4;
     const size_t mask = state.alignment - 1;
     const size_t row_length = state.row_length ? state.row_length : width;
     const size_t pitch = (row_length * components + mask) & ~mask;
@@ -4464,15 +4541,32 @@ bool unpack_texture_rows(GLubyte *destination, size_t row_bytes, GLsizei width,
                 row[x * 4] = input[x]; // Preserve the integer index until server transfer state is applied.
                 row[x * 4 + 1] = row[x * 4 + 2] = row[x * 4 + 3] = 0;
             }
-        } else if (!rgb && components == 4) {
-            memcpy(row, input, width * 4);
         } else {
             for (GLsizei x = 0; x < width; ++x) {
-                if (format == GL_LUMINANCE)
-                    memset(row + x * 4, input[x], 3);
-                else
-                    memcpy(row + x * 4, input + x * components, 3);
-                row[x * 4 + 3] = 255;
+                auto *pixel = row + x * 4;
+                const auto *source = input + x * components;
+                switch (format) {
+                case GL_ALPHA:
+                    pixel[0] = pixel[1] = pixel[2] = 0;
+                    pixel[3] = source[0];
+                    break;
+                case GL_LUMINANCE:
+                    pixel[0] = pixel[1] = pixel[2] = source[0];
+                    pixel[3] = 255;
+                    break;
+                case GL_LUMINANCE_ALPHA:
+                    pixel[0] = pixel[1] = pixel[2] = source[0];
+                    pixel[3] = source[1];
+                    break;
+                case GL_RGB:
+                    memcpy(pixel, source, 3);
+                    pixel[3] = 255;
+                    break;
+                default: // GL_RGBA
+                    memcpy(pixel, source, 4);
+                    break;
+                }
+                if (rgb) pixel[3] = 255;
             }
         }
     }
@@ -4522,7 +4616,12 @@ void apply_texture_upload(const TextureUpload &upload, GLenum format, const GLvo
             return;
         }
         if (pixels) {
-            if (!unpack_texture_rows(rgba.get(), row_bytes, width, height, rgb, format, pixels, unpack))
+            auto effective_unpack = unpack;
+            if (upload.target == GL_TEXTURE_1D) {
+                effective_unpack.row_length = 0;
+                effective_unpack.skip_rows = 0;
+            }
+            if (!unpack_texture_rows(rgba.get(), row_bytes, width, height, rgb, format, pixels, effective_unpack))
                 return;
             if (upload.source_format == GL_COLOR_INDEX) {
                 for (size_t i = 0, count = static_cast<size_t>(width) * height; i < count; ++i)
@@ -4542,7 +4641,7 @@ void apply_texture_upload(const TextureUpload &upload, GLenum format, const GLvo
                     rgba[i] = 255;
         }
         ListLock<true> lock(current->list_space->texture_lock);
-        auto &image = current->texture();
+        auto &image = current->texture(upload.target);
         auto &destination = image.levels[level];
         delete[] destination.rgba;
         destination.rgba = rgba.release();
@@ -4555,13 +4654,14 @@ void apply_texture_upload(const TextureUpload &upload, GLenum format, const GLvo
     }
 
     ListLock<true> lock(current->list_space->texture_lock);
-    auto &texture = current->texture();
+    auto &texture = current->texture(upload.target);
     auto &image = texture.levels[level];
     if (!image.rgba) {
         set_error(GL_INVALID_OPERATION);
         return;
     }
-    if (width > static_cast<GLsizei>(image.width) || height > static_cast<GLsizei>(image.height) ||
+    if ((texture.target == GL_TEXTURE_1D && (y != 0 || height != 1)) ||
+        width > static_cast<GLsizei>(image.width) || height > static_cast<GLsizei>(image.height) ||
         x > static_cast<GLint>(image.width) - width ||
         y > static_cast<GLint>(image.height) - height) {
         set_error(GL_INVALID_VALUE);
@@ -4581,8 +4681,13 @@ void apply_texture_upload(const TextureUpload &upload, GLenum format, const GLvo
         set_error(GL_OUT_OF_MEMORY);
         return;
     }
+    auto effective_unpack = unpack;
+    if (upload.target == GL_TEXTURE_1D) {
+        effective_unpack.row_length = 0;
+        effective_unpack.skip_rows = 0;
+    }
     if (!unpack_texture_rows(rgba.get(), upload_row_bytes, width, height,
-                             image.format == GL_RGB, format, pixels, unpack))
+                             image.format == GL_RGB, format, pixels, effective_unpack))
         return;
     if (upload.source_format == GL_COLOR_INDEX) {
         for (size_t i = 0, count = static_cast<size_t>(width) * height; i < count; ++i)
@@ -4620,9 +4725,16 @@ void submit_texture_upload(TextureUpload upload, GLenum format, const GLvoid *pi
             snapshot->pixels.reset(new (std::nothrow) GLubyte[bytes]);
             if (!snapshot->pixels) {
                 snapshot.reset();
-            } else if (!unpack_texture_rows(snapshot->pixels.get(), size_t(upload.width) * 4,
-                           upload.width, upload.height, false, format, pixels, current->unpack)) {
-                return;
+            } else {
+                auto effective_unpack = current->unpack;
+                if (upload.target == GL_TEXTURE_1D) {
+                    effective_unpack.row_length = 0;
+                    effective_unpack.skip_rows = 0;
+                }
+                if (!unpack_texture_rows(snapshot->pixels.get(), size_t(upload.width) * 4,
+                           upload.width, upload.height, false, format, pixels, effective_unpack)) {
+                    return;
+                }
             }
         }
     }
@@ -4648,7 +4760,8 @@ void APIENTRY tex_image2d(GLenum target, GLint level, GLint internal_format,
     if (!outside_primitive())
         return;
     if ((target != GL_TEXTURE_2D && target != GL_PROXY_TEXTURE_2D) ||
-        (format != GL_RGB && format != GL_RGBA && format != GL_LUMINANCE && format != GL_COLOR_INDEX) ||
+        (format != GL_ALPHA && format != GL_RGB && format != GL_RGBA &&
+         format != GL_LUMINANCE && format != GL_LUMINANCE_ALPHA && format != GL_COLOR_INDEX) ||
         type != GL_UNSIGNED_BYTE) {
         set_error(GL_INVALID_ENUM);
         return;
@@ -4673,16 +4786,49 @@ void APIENTRY tex_image2d(GLenum target, GLint level, GLint internal_format,
         set_error(GL_INVALID_VALUE);
         return;
     }
-    submit_texture_upload({level, 0, 0, width, height, GLenum(rgb ? GL_RGB : GL_RGBA),
-                           GLenum(internal_format), {}},
+    TextureUpload upload{GL_TEXTURE_2D, level, 0, 0, width, height,
+                         GLenum(rgb ? GL_RGB : GL_RGBA), GLenum(internal_format), {}};
+    submit_texture_upload(std::move(upload),
                           format, pixels);
+}
+
+void APIENTRY tex_image1d(GLenum target, GLint level, GLint internal_format,
+                          GLsizei width, GLint border, GLenum format, GLenum type,
+                          const GLvoid *pixels)
+{
+    if (!outside_primitive()) return;
+    if ((target != GL_TEXTURE_1D && target != GL_PROXY_TEXTURE_1D) ||
+        (format != GL_ALPHA && format != GL_RGB && format != GL_RGBA &&
+         format != GL_LUMINANCE && format != GL_LUMINANCE_ALPHA && format != GL_COLOR_INDEX) ||
+        type != GL_UNSIGNED_BYTE) {
+        set_error(GL_INVALID_ENUM);
+        return;
+    }
+    const bool rgb = internal_format == 3 || internal_format == GL_RGB || internal_format == GL_RGB8;
+    const bool rgba = internal_format == 4 || internal_format == GL_RGBA || internal_format == GL_RGBA8;
+    if (level < 0 || level >= static_cast<GLint>(max_texture_levels) || border != 0 ||
+        (!rgb && !rgba) || width < 0 || (width & (width - 1))) {
+        set_error(GL_INVALID_VALUE);
+        return;
+    }
+    const auto limit = max_texture_size >> level;
+    const bool fits = width > 0 && width <= limit;
+    if (target == GL_PROXY_TEXTURE_1D) {
+        current->proxy_texture_1d[level] = fits ? TextureExtent{width, 1, GLenum(internal_format)} : TextureExtent{};
+        return;
+    }
+    if (!fits) { set_error(GL_INVALID_VALUE); return; }
+    TextureUpload upload{GL_TEXTURE_1D, level, 0, 0, width, 1,
+                         GLenum(rgb ? GL_RGB : GL_RGBA), GLenum(internal_format), {}};
+    submit_texture_upload(std::move(upload), format, pixels);
 }
 
 bool tex_level_parameter(GLenum target, GLint level, GLenum name, GLint &result)
 {
     if (!outside_primitive())
         return false;
-    if (target != GL_TEXTURE_2D && target != GL_PROXY_TEXTURE_2D) {
+    if (target != GL_TEXTURE_1D && target != GL_TEXTURE_2D &&
+        target != GL_PROXY_TEXTURE_1D && target != GL_PROXY_TEXTURE_2D) {
         set_error(GL_INVALID_ENUM);
         return false;
     }
@@ -4701,11 +4847,13 @@ bool tex_level_parameter(GLenum target, GLint level, GLenum name, GLint &result)
         return false;
     }
     TextureExtent extent;
-    if (target == GL_PROXY_TEXTURE_2D) {
+    if (target == GL_PROXY_TEXTURE_1D) {
+        extent = current->proxy_texture_1d[level];
+    } else if (target == GL_PROXY_TEXTURE_2D) {
         extent = current->proxy_texture[level];
     } else {
         ListLock<false> lock(current->list_space->texture_lock);
-        const auto &image = current->texture().levels[level];
+        const auto &image = current->texture(target).levels[level];
         extent = {static_cast<GLsizei>(image.width), static_cast<GLsizei>(image.height), image.requested_format};
     }
     switch (name) {
@@ -4723,6 +4871,8 @@ bool tex_level_parameter(GLenum target, GLint level, GLenum name, GLint &result)
 template<typename T>
 void APIENTRY get_tex_level_parameter(GLenum target, GLint level, GLenum name, T *value)
 {
+    if (!outside_primitive()) return;
+    if (!value) { set_error(GL_INVALID_VALUE); return; }
     GLint result;
     if (tex_level_parameter(target, level, name, result))
         *value = static_cast<T>(result);
@@ -4753,7 +4903,32 @@ void APIENTRY tex_sub_image2d(GLenum target, GLint level, GLint x, GLint y,
             return;
         }
     }
-    submit_texture_upload({level, x, y, width, height, GL_NONE, GL_NONE, {}}, format, pixels);
+    TextureUpload upload{GL_TEXTURE_2D, level, x, y, width, height, GL_NONE, GL_NONE, {}};
+    submit_texture_upload(std::move(upload), format, pixels);
+}
+
+void APIENTRY tex_sub_image1d(GLenum target, GLint level, GLint x, GLsizei width,
+                              GLenum format, GLenum type, const GLvoid *pixels)
+{
+    if (!outside_primitive()) return;
+    if (target != GL_TEXTURE_1D ||
+        (format != GL_ALPHA && format != GL_RGB && format != GL_RGBA &&
+         format != GL_LUMINANCE && format != GL_LUMINANCE_ALPHA && format != GL_COLOR_INDEX) ||
+        type != GL_UNSIGNED_BYTE) {
+        set_error(GL_INVALID_ENUM);
+        return;
+    }
+    if (level < 0 || level >= static_cast<GLint>(max_texture_levels) || x < 0 || width < 0) {
+        set_error(GL_INVALID_VALUE);
+        return;
+    }
+    if (current->compiling && !current->list_depth && width &&
+        (width > (max_texture_size >> level) || !pixels)) {
+        set_error(GL_INVALID_VALUE);
+        return;
+    }
+    TextureUpload upload{GL_TEXTURE_1D, level, x, 0, width, 1, GL_NONE, GL_NONE, {}};
+    submit_texture_upload(std::move(upload), format, pixels);
 }
 
 constexpr UINT polygon_clip_planes = user_clip_planes + 6;
@@ -5885,7 +6060,8 @@ bool submit_vertex_pass(DrawKind kind, GLenum mode, GLenum culled_face, bool ass
     ID3D11ShaderResourceView *srv = nullptr;
     ID3D11SamplerState *sampler = nullptr;
     GLenum texture_format = GL_RGBA;
-    const HRESULT texture_hr = current->acquire_texture(&srv, &sampler, texture_format);
+    GLenum texture_target = GL_NONE;
+    const HRESULT texture_hr = current->acquire_texture(&srv, &sampler, texture_format, texture_target);
     if (FAILED(texture_hr)) {
         SetLastError(static_cast<DWORD>(texture_hr));
         set_error(texture_hr == E_OUTOFMEMORY ? GL_OUT_OF_MEMORY : GL_INVALID_OPERATION);
@@ -5922,8 +6098,9 @@ bool submit_vertex_pass(DrawKind kind, GLenum mode, GLenum culled_face, bool ass
         ((outline && mode == GL_LINE) || (!polygons && primitive != GL_POINTS));
     const bool stippled = polygon_stippled || line_stippled;
     const unsigned stipple_kind = line_stippled ? 2 : polygon_stippled ? 1 : 0;
-    auto &shader = current->drawable->pixel_shaders[stipple_kind][alpha.enabled][two_sided][current->fog_enabled][static_cast<unsigned>(texture_mode)];
-    if (!shader && !current->initialize_draw(&shader, texture_mode, two_sided, true, alpha.enabled, polygon_stippled, line_stippled)) {
+    const bool texture_1d = texture_target == GL_TEXTURE_1D;
+    auto &shader = current->drawable->pixel_shaders[stipple_kind][alpha.enabled][two_sided][current->fog_enabled][texture_1d][static_cast<unsigned>(texture_mode)];
+    if (!shader && !current->initialize_draw(&shader, texture_mode, two_sided, true, alpha.enabled, polygon_stippled, line_stippled, texture_1d)) {
         set_error(GL_INVALID_OPERATION);
         return false;
     }
@@ -7762,7 +7939,7 @@ void APIENTRY read_pixels(GLint x, GLint y, GLsizei w, GLsizei h,
 void APIENTRY get_tex_image(GLenum target, GLint level, GLenum format, GLenum type, GLvoid *pixels)
 {
     if (!outside_primitive()) return;
-    if (target != GL_TEXTURE_2D) {set_error(GL_INVALID_ENUM);return;}
+    if (target != GL_TEXTURE_1D && target != GL_TEXTURE_2D) {set_error(GL_INVALID_ENUM);return;}
     if (level < 0 || level >= static_cast<GLint>(max_texture_levels)) {set_error(GL_INVALID_VALUE);return;}
     unsigned channels[4]={}, components=1;
     switch (format) {
@@ -7784,25 +7961,30 @@ void APIENTRY get_tex_image(GLenum target, GLint level, GLenum format, GLenum ty
     default: set_error(GL_INVALID_ENUM);return;
     }
     ListLock<false> lock(current->list_space->texture_lock);
-    const auto &image=current->texture().levels[level];
+    const auto &image=current->texture(target).levels[level];
     if (!image.width || !image.height || !image.rgba) return;
     if (!pixels) {set_error(GL_INVALID_OPERATION);return;}
-    const size_t pixel_bytes=components*bytes, alignment=current->pack.alignment;
-    const size_t row_length=current->pack.row_length?size_t(current->pack.row_length):image.width;
+    const bool one_dimensional = target == GL_TEXTURE_1D;
+    const size_t pixel_bytes=components*bytes;
+    const size_t alignment=one_dimensional ? 1 : current->pack.alignment;
+    const size_t row_length=one_dimensional ? image.width :
+        (current->pack.row_length?size_t(current->pack.row_length):image.width);
     const size_t skip=size_t(current->pack.skip_pixels), maximum=SIZE_MAX;
     if (!alignment || (alignment&(alignment-1)) ||
         row_length>(maximum-alignment+1)/pixel_bytes || skip>maximum/pixel_bytes) {
         set_error(GL_INVALID_OPERATION);return;
     }
-    const size_t stride=(row_length*pixel_bytes+alignment-1)&~(alignment-1);
+    const size_t stride=one_dimensional ? row_length*pixel_bytes :
+        (row_length*pixel_bytes+alignment-1)&~(alignment-1);
     const size_t row_bytes=size_t(image.width)*pixel_bytes, skip_bytes=skip*pixel_bytes;
-    const size_t last_row=size_t(current->pack.skip_rows)+image.height-1;
+    const size_t skip_rows=one_dimensional ? 0 : size_t(current->pack.skip_rows);
+    const size_t last_row=skip_rows+image.height-1;
     const size_t available=UINTPTR_MAX-reinterpret_cast<uintptr_t>(pixels);
     if (!stride || row_bytes>available || skip_bytes>available-row_bytes ||
         last_row>(available-skip_bytes-row_bytes)/stride) {
         set_error(GL_INVALID_OPERATION);return;
     }
-    auto *output=static_cast<GLubyte*>(pixels)+size_t(current->pack.skip_rows)*stride+skip_bytes;
+    auto *output=static_cast<GLubyte*>(pixels)+skip_rows*stride+skip_bytes;
     // This query is immediate and deliberately bypasses pixel-transfer state.
     for (UINT y=0;y<image.height;++y) for (UINT x=0;x<image.width;++x) {
         const auto *source=image.rgba+(size_t(y)*image.width+x)*4;
@@ -8911,7 +9093,9 @@ const osvgpu_gl_dispatch &dispatch()
         entries.slots[OSVGPU_GL_TEX_PARAMETER_I] = surface_guarded_proc<tex_parameter_i>();
         entries.slots[OSVGPU_GL_TEX_PARAMETER_FV] = surface_guarded_proc<tex_parameter_vector<GLfloat>>();
         entries.slots[OSVGPU_GL_TEX_PARAMETER_IV] = surface_guarded_proc<tex_parameter_vector<GLint>>();
+        entries.slots[OSVGPU_GL_TEX_SUB_IMAGE1D] = surface_guarded_proc<tex_sub_image1d>();
         entries.slots[OSVGPU_GL_TEX_SUB_IMAGE2D] = surface_guarded_proc<tex_sub_image2d>();
+        entries.slots[OSVGPU_GL_TEX_IMAGE1D] = surface_guarded_proc<tex_image1d>();
         entries.slots[OSVGPU_GL_TEX_IMAGE2D] = surface_guarded_proc<tex_image2d>();
         entries.slots[OSVGPU_GL_TEX_ENV_F] = surface_guarded_proc<tex_env_f>();
         entries.slots[OSVGPU_GL_TEX_ENV_I] = surface_guarded_proc<tex_env_i>();

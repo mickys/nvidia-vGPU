@@ -35,6 +35,21 @@ int main(){
  f(GL_TEXTURE_2D,GL_TEXTURE_BORDER_COLOR,nullptr);check(ctx->error==GL_INVALID_VALUE,"null vector rejected");ctx->error=GL_NO_ERROR;
  tex_parameter_f(GL_TEXTURE_2D,GL_TEXTURE_BORDER_COLOR,1);check(ctx->error==GL_INVALID_ENUM,"scalar border rejected");ctx->error=GL_NO_ERROR;
  ctx->drawing=true;f(GL_TEXTURE_2D,GL_TEXTURE_BORDER_COLOR,colors);check(ctx->error==GL_INVALID_OPERATION,"inside Begin rejected");ctx->drawing=false;ctx->error=GL_NO_ERROR;
- f(GL_TEXTURE_1D,GL_TEXTURE_BORDER_COLOR,colors);check(ctx->error==GL_INVALID_ENUM,"unsupported target explicit");
+ const GLfloat two_d_border_before_1d=ctx->texture().border_color[2];
+ const GLfloat one_d_border[]={.75f,.5f,.25f,1};
+ f(GL_TEXTURE_1D,GL_TEXTURE_BORDER_COLOR,one_d_border);
+ check(ctx->error==GL_NO_ERROR,"1D border parameter accepted");
+ get_tex_parameter_fv(GL_TEXTURE_1D,GL_TEXTURE_BORDER_COLOR,got+1);
+ check(!std::memcmp(got+1,one_d_border,sizeof(one_d_border)),"1D border state query");
+ check(ctx->texture().border_color[2]==two_d_border_before_1d,"1D border update leaves 2D object state unchanged");
+ const GLfloat one_d_wrap_t[]={GL_CLAMP};
+ f(GL_TEXTURE_1D,GL_TEXTURE_WRAP_T,one_d_wrap_t);
+ check(ctx->error==GL_NO_ERROR,"1D vector WRAP_T setter accepts CLAMP");
+ get_tex_parameter_fv(GL_TEXTURE_1D,GL_TEXTURE_WRAP_T,got+1);
+ check(got[1]==GL_CLAMP&&ctx->error==GL_NO_ERROR,"1D vector WRAP_T query roundtrip");
+ const GLint invalid_wrap_r[]={GL_REPEAT};
+ i(GL_TEXTURE_1D,GL_TEXTURE_WRAP_R,invalid_wrap_r);
+ check(ctx->error==GL_INVALID_ENUM&&ctx->texture(GL_TEXTURE_1D).wrap_t==GL_CLAMP,
+       "invalid 1D WRAP_R does not mutate valid WRAP_T state");ctx->error=GL_NO_ERROR;
  current=nullptr;delete ctx;std::puts("PASS texture vector ordinals, object border state, conversion, query guards, captured lists and errors; sampling and complete attribute restoration remain open");
 }

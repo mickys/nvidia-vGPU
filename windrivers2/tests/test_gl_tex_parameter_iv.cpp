@@ -45,8 +45,22 @@ int main()
     check(value == GL_NEAREST && ctx->error == GL_NO_ERROR, "stored mag filter");
     value = 123;
     query(GL_TEXTURE_1D, GL_TEXTURE_MIN_FILTER, &value);
-    check(ctx->error == GL_INVALID_ENUM && value == 123, "unsupported target preserves output");
+    check(ctx->error == GL_NO_ERROR && value == GL_NEAREST_MIPMAP_LINEAR,
+          "independent 1D default parameter query");
+    set(GL_TEXTURE_1D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    query(GL_TEXTURE_1D, GL_TEXTURE_MIN_FILTER, &value);
+    check(ctx->error == GL_NO_ERROR && value == GL_NEAREST,
+          "independent 1D parameter update");
+    set(GL_TEXTURE_1D, GL_TEXTURE_WRAP_T, GL_CLAMP);
+    check(ctx->error == GL_NO_ERROR, "1D WRAP_T remains a valid scalar parameter");
+    query(GL_TEXTURE_1D, GL_TEXTURE_WRAP_T, &value);
+    check(ctx->error == GL_NO_ERROR && value == GL_CLAMP,
+          "1D WRAP_T scalar query roundtrip");
+    query(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, &value);
+    check(ctx->error == GL_NO_ERROR && value == GL_LINEAR,
+          "1D parameter update leaves 2D state unchanged");
     ctx->error = GL_NO_ERROR;
+    value = 123;
     query(GL_TEXTURE_2D, GL_TEXTURE_BORDER, &value);
     check(ctx->error == GL_INVALID_ENUM && value == 123, "unsupported parameter preserves output");
     ctx->error = GL_NO_ERROR;
@@ -54,10 +68,11 @@ int main()
     check(ctx->error == GL_INVALID_VALUE, "null output");
     ctx->error = GL_NO_ERROR;
     ctx->drawing = true;
+    value = 123;
     query(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, &value);
     check(ctx->error == GL_INVALID_OPERATION && value == 123, "Begin/End rejection");
     ctx->drawing = false;
     current = nullptr;
     delete ctx;
-    std::puts("PASS glGetTexParameteriv ordinal 283 typed state and errors");
+    std::puts("PASS glGetTexParameteriv ordinal 283 typed 1D/2D state and errors");
 }
