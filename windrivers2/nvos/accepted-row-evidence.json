@@ -205,6 +205,11 @@
       "api": "Direct3D 10",
       "name": "Stream output binding",
       "description": "Loaded WDK 11.0 UMD fixture admitted VB|SO buffer binding and rejected SO-only, index and UAV combinations, invalid offsets and unsupported UAV descriptors while preserving output and bindings. Four SO admission markers were observed. Active stream capture and GPU writes remain unqualified."
+    },
+    {
+      "api": "OpenGL",
+      "name": "glGetIntegerv",
+      "description": "Direct ICD replay verified signed normalized integer conversion for stored current, clear, fog, ambient, and raster colors, with distinct vectors, endpoints, and adjacent-state controls. Public WGL routing and native pixels remain unverified."
     }
   ]
 }
