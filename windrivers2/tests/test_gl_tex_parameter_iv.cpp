@@ -47,7 +47,7 @@ int main()
     query(GL_TEXTURE_1D, GL_TEXTURE_MIN_FILTER, &value);
     check(ctx->error == GL_INVALID_ENUM && value == 123, "unsupported target preserves output");
     ctx->error = GL_NO_ERROR;
-    query(GL_TEXTURE_2D, GL_TEXTURE_BORDER_COLOR, &value);
+    query(GL_TEXTURE_2D, GL_TEXTURE_BORDER, &value);
     check(ctx->error == GL_INVALID_ENUM && value == 123, "unsupported parameter preserves output");
     ctx->error = GL_NO_ERROR;
     query(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, nullptr);

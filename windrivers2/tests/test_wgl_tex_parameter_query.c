@@ -54,11 +54,11 @@ int main(void)
  get(GL_TEXTURE_2D,GL_TEXTURE_MAG_FILTER,&value); CHECK(error()==GL_NO_ERROR && value==GL_NEAREST);
  get_i(GL_TEXTURE_2D,GL_TEXTURE_MAG_FILTER,&ivalue); CHECK(error()==GL_NO_ERROR && ivalue==GL_NEAREST);
  ivalue=321; get_i(GL_TEXTURE_1D,GL_TEXTURE_MIN_FILTER,&ivalue); CHECK(error()==GL_INVALID_ENUM && ivalue==321);
- get_i(GL_TEXTURE_2D,GL_TEXTURE_BORDER_COLOR,&ivalue); CHECK(error()==GL_INVALID_ENUM && ivalue==321);
+ get_i(GL_TEXTURE_2D,GL_TEXTURE_BORDER,&ivalue); CHECK(error()==GL_INVALID_ENUM && ivalue==321);
  get_i(GL_TEXTURE_2D,GL_TEXTURE_MIN_FILTER,NULL); CHECK(error()==GL_INVALID_VALUE);
  begin(GL_TRIANGLES); get_i(GL_TEXTURE_2D,GL_TEXTURE_MIN_FILTER,&ivalue); end(); CHECK(error()==GL_INVALID_OPERATION && ivalue==321);
  value=123; get(GL_TEXTURE_1D,GL_TEXTURE_MIN_FILTER,&value); CHECK(error()==GL_INVALID_ENUM && value==123);
- get(GL_TEXTURE_2D,GL_TEXTURE_BORDER_COLOR,&value); CHECK(error()==GL_INVALID_ENUM && value==123);
+ get(GL_TEXTURE_2D,GL_TEXTURE_BORDER,&value); CHECK(error()==GL_INVALID_ENUM && value==123);
  get(GL_TEXTURE_2D,GL_TEXTURE_MIN_FILTER,NULL); CHECK(error()==GL_INVALID_VALUE);
  begin(GL_TRIANGLES); get(GL_TEXTURE_2D,GL_TEXTURE_MIN_FILTER,&value); end(); CHECK(error()==GL_INVALID_OPERATION && value==123);
  CHECK(DrvReleaseContext(ctx)); CHECK(DrvDeleteContext(ctx)); ReleaseDC(win,dc); DestroyWindow(win);

@@ -320,7 +320,7 @@ using StipplePattern = std::array<GLuint, 32>;
 enum class ListOp { front_face, depth_range, polygon_offset, polygon_mode, edge_flag, polygon_stipple, begin, end, vertex, rectangle, raster_position, bitmap, translate, normal, color, material, shade, call, call_offset, list_base, enable, disable, alpha_func, blend_func,
                     tex_coord, bind_texture, tex_env, texture_upload, array_draw, fog, hint,
                     fog_coord, push_attrib, pop_attrib, color_material, light_model, light, clip_plane, tex_gen_mode,
-                    clear, clear_index, clear_color, clear_depth, clear_stencil, depth_mask, stencil_mask, scissor, stencil_func, stencil_op, color_mask, draw_buffer, read_buffer, scale, push_matrix, pop_matrix, matrix_mode, load_identity, load_matrix, mult_matrix, prioritize_textures, map_grid1, map_grid2, map1, map2, eval1, eval_point1, eval_mesh1, tex_parameter, index, index_mask, pixel_transfer_f, pixel_transfer_i, pixel_map, pixel_zoom };
+                    clear, clear_index, clear_color, clear_depth, clear_stencil, depth_mask, stencil_mask, scissor, stencil_func, stencil_op, color_mask, draw_buffer, read_buffer, scale, push_matrix, pop_matrix, matrix_mode, load_identity, load_matrix, mult_matrix, prioritize_textures, map_grid1, map_grid2, map1, map2, eval1, eval_point1, eval_mesh1, tex_parameter, tex_border, index, index_mask, pixel_transfer_f, pixel_transfer_i, pixel_map, pixel_zoom };
 
 struct PixelStoreState {
     GLint alignment = 4, row_length = 0, skip_rows = 0, skip_pixels = 0;
@@ -763,6 +763,7 @@ struct Texture {
     unsigned refs = 1;
     bool defined = false;
     GLfloat priority = 1.0f;
+    GLfloat border_color[4] = {};
     GLenum min_filter = GL_NEAREST_MIPMAP_LINEAR, mag_filter = GL_LINEAR;
     LONG64 revision = 0;
     TextureLevel levels[max_texture_levels] = {};
@@ -4051,6 +4052,29 @@ void APIENTRY tex_parameter_i(GLenum target, GLenum parameter, GLint value)
     tex_parameter_f(target, parameter, static_cast<GLfloat>(value));
 }
 
+template<typename Scalar>
+void APIENTRY tex_parameter_vector(GLenum target, GLenum parameter, const Scalar *values)
+{
+    if (!outside_primitive()) return;
+    if (target != GL_TEXTURE_2D) { set_error(GL_INVALID_ENUM); return; }
+    if (!values) { set_error(GL_INVALID_VALUE); return; }
+    if (parameter != GL_TEXTURE_BORDER_COLOR) {
+        tex_parameter_f(target, parameter, static_cast<GLfloat>(values[0]));
+        return;
+    }
+    ListCommand command{ListOp::tex_border, target};
+    for (unsigned c = 0; c < 4; ++c) {
+        double value;
+        if constexpr (std::is_same_v<Scalar, GLint>)
+            value = (2.0 * static_cast<double>(values[c]) + 1.0) / 4294967295.0;
+        else value = values[c];
+        command.values[c] = static_cast<GLfloat>(std::isnan(value) ? 0.0 : std::clamp(value, 0.0, 1.0));
+    }
+    if (record_list_command(std::move(command))) return;
+    ListLock<true> lock(current->list_space->texture_lock);
+    std::copy_n(command.values, 4, current->texture().border_color);
+}
+
 void APIENTRY get_tex_parameter_fv(GLenum target, GLenum parameter, GLfloat *value)
 {
     if (!outside_primitive())
@@ -4059,7 +4083,8 @@ void APIENTRY get_tex_parameter_fv(GLenum target, GLenum parameter, GLfloat *val
         set_error(GL_INVALID_ENUM);
         return;
     }
-    if (parameter != GL_TEXTURE_MIN_FILTER && parameter != GL_TEXTURE_MAG_FILTER &&
+    if (parameter != GL_TEXTURE_BORDER_COLOR &&
+        parameter != GL_TEXTURE_MIN_FILTER && parameter != GL_TEXTURE_MAG_FILTER &&
         parameter != GL_TEXTURE_WRAP_S && parameter != GL_TEXTURE_WRAP_T &&
         parameter != GL_TEXTURE_PRIORITY && parameter != GL_TEXTURE_RESIDENT) {
         set_error(GL_INVALID_ENUM);
@@ -4071,6 +4096,10 @@ void APIENTRY get_tex_parameter_fv(GLenum target, GLenum parameter, GLfloat *val
     }
     ListLock<false> lock(current->list_space->texture_lock);
     const auto &texture = current->texture();
+    if (parameter == GL_TEXTURE_BORDER_COLOR) {
+        std::copy_n(texture.border_color, 4, value);
+        return;
+    }
     *value = parameter == GL_TEXTURE_PRIORITY ? texture.priority :
         parameter == GL_TEXTURE_RESIDENT ? GL_TRUE :
         static_cast<GLfloat>(parameter == GL_TEXTURE_MIN_FILTER ? texture.min_filter :
@@ -4085,7 +4114,8 @@ void APIENTRY get_tex_parameter_iv(GLenum target, GLenum parameter, GLint *value
         set_error(GL_INVALID_ENUM);
         return;
     }
-    if (parameter != GL_TEXTURE_MIN_FILTER && parameter != GL_TEXTURE_MAG_FILTER &&
+    if (parameter != GL_TEXTURE_BORDER_COLOR &&
+        parameter != GL_TEXTURE_MIN_FILTER && parameter != GL_TEXTURE_MAG_FILTER &&
         parameter != GL_TEXTURE_WRAP_S && parameter != GL_TEXTURE_WRAP_T &&
         parameter != GL_TEXTURE_PRIORITY && parameter != GL_TEXTURE_RESIDENT) {
         set_error(GL_INVALID_ENUM);
@@ -4097,6 +4127,10 @@ void APIENTRY get_tex_parameter_iv(GLenum target, GLenum parameter, GLint *value
     }
     ListLock<false> lock(current->list_space->texture_lock);
     const auto &texture = current->texture();
+    if (parameter == GL_TEXTURE_BORDER_COLOR) {
+        for (unsigned c = 0; c < 4; ++c) value[c] = signed_color_query(texture.border_color[c]);
+        return;
+    }
     *value = parameter == GL_TEXTURE_PRIORITY ? static_cast<GLint>(std::lround(texture.priority)) :
         parameter == GL_TEXTURE_RESIDENT ? GL_TRUE :
         parameter == GL_TEXTURE_MIN_FILTER ? texture.min_filter :
@@ -7426,6 +7460,7 @@ void replay_list(GLuint name)
             break;
         case ListOp::bind_texture: bind_texture(command.first, command.second); break;
         case ListOp::tex_parameter: tex_parameter_f(command.first, command.second, v[0]); break;
+        case ListOp::tex_border: tex_parameter_vector<GLfloat>(command.first, GL_TEXTURE_BORDER_COLOR, v); break;
         case ListOp::tex_env:
             if (command.first == GL_TEXTURE_ENV_COLOR)
                 tex_env_vector(GL_TEXTURE_ENV, GL_TEXTURE_ENV_COLOR, v);
@@ -7986,6 +8021,8 @@ const osvgpu_gl_dispatch &dispatch()
         entries.slots[OSVGPU_GL_TEX_COORD2FV] = surface_guarded_proc<tex_coord2fv>();
         entries.slots[OSVGPU_GL_TEX_PARAMETER_F] = surface_guarded_proc<tex_parameter_f>();
         entries.slots[OSVGPU_GL_TEX_PARAMETER_I] = surface_guarded_proc<tex_parameter_i>();
+        entries.slots[OSVGPU_GL_TEX_PARAMETER_FV] = surface_guarded_proc<tex_parameter_vector<GLfloat>>();
+        entries.slots[OSVGPU_GL_TEX_PARAMETER_IV] = surface_guarded_proc<tex_parameter_vector<GLint>>();
         entries.slots[OSVGPU_GL_TEX_SUB_IMAGE2D] = surface_guarded_proc<tex_sub_image2d>();
         entries.slots[OSVGPU_GL_TEX_IMAGE2D] = surface_guarded_proc<tex_image2d>();
         entries.slots[OSVGPU_GL_TEX_ENV_F] = surface_guarded_proc<tex_env_f>();
