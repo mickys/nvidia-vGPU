@@ -1,5 +1,13 @@
 # Changelog
 
+## OpenGL · aliased point size and internal pixel qualification
+
+Commit timestamp: 2026-11-25T11:32:27+02:00 · 2026-11-25 11:32:27 EET (UTC+02:00) · `4e74318`
+
+Implemented aliased glPointSize with finite-positive validation, raw requested-size query, display-list replay and GL_POINT_BIT restoration. Raster expansion rounds and clamps width to 1..64, preserves odd/even and fractional centers, original center depth/varyings and user-plane clipping, and isolates line/polygon state. Current-source Werror build and nine private Wine fixtures passed, including exact point pixels, clipping, culling, polygon isolation and zero line/polygon masks. Scope is aliased points and internal D3D11 replay only; smooth points, native public ICD pixels, and physical GPU behavior remain unverified. Direct-ICD adapter setup failure 0x887a0002 is preserved; Wine adapter identity does not prove physical GPU qualification. Function status remains Partial.
+
+Exact patch c8c4aecd703cd5c19eed7f84038a2a8ce3c1c2aff492299a837fe6f5bb13b1bb; independent review plan5-pointsize-review-182; current-source qualification plan5-pointsize-current-181.
+
 ## OpenGL · line stipple state and resource-backed pixel patterns
 
 Commit timestamp: 2026-11-25T11:08:59+02:00 · 2026-11-25 11:08:59 EET (UTC+02:00) · `2a35180`
