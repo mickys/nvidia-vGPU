@@ -70,6 +70,7 @@ GL(enabled, GLboolean, (GLenum cap), (cap), IS_ENABLED)
 GL(enable, void, (GLenum cap), (cap), ENABLE)
 GL(disable, void, (GLenum cap), (cap), DISABLE)
 GL(get_int, void, (GLenum name, GLint *out), (name, out), GET_INTEGERV)
+GL(get_string, const GLubyte *, (GLenum name), (name), GET_STRING)
 GL(get_float, void, (GLenum name, GLfloat *out), (name, out), GET_FLOATV)
 GL(param, void, (GLenum target, GLenum name, GLint val), (target, name, val), TEX_PARAMETER_I)
 GL(param_f, void, (GLenum target, GLenum name, GLfloat val), (target, name, val), TEX_PARAMETER_F)
@@ -82,6 +83,9 @@ GL(sub_image, void, (GLenum t, GLint l, GLint x, GLint y, GLsizei w, GLsizei h,
                      GLenum f, GLenum type, const void *p),
    (t,l,x,y,w,h,f,type,p), TEX_SUB_IMAGE2D)
 GL(store, void, (GLenum name, GLint val), (name,val), PIXEL_STORE_I)
+GL(push_client_attrib, void, (GLbitfield bits), (bits), PUSH_CLIENT_ATTRIB)
+GL(pop_client_attrib, void, (void), (), POP_CLIENT_ATTRIB)
+GL(store_f, void, (GLenum name, GLfloat val), (name,val), PIXEL_STORE_F)
 GL(viewport, void, (GLint x, GLint y, GLsizei w, GLsizei h), (x,y,w,h), VIEWPORT)
 GL(clear_color, void, (GLfloat r, GLfloat g, GLfloat b, GLfloat a), (r,g,b,a), CLEAR_COLOR)
 GL(clear, void, (GLbitfield bits), (bits), CLEAR)
@@ -1475,6 +1479,113 @@ static void lighting_dispatch(void)
     expect_error(GL_NO_ERROR);
 }
 
+static void pixel_store_float(void)
+{
+    GLint value = -99;
+    printf("direct ICD vendor=%s renderer=%s version=%s\n",
+        get_string(GL_VENDOR), get_string(GL_RENDERER), get_string(GL_VERSION));
+    CHECK(OSVGPU_GL_PIXEL_STORE_F == 249 && OSVGPU_GL_PIXEL_STORE_I == 250);
+    /* Neighbor ABI ordinals stay unchanged: PixelMapfv remains 251. */
+
+    store_f(GL_PACK_ROW_LENGTH, 1.5f);
+    get_int(GL_PACK_ROW_LENGTH, &value);
+    CHECK(value == 2 && error() == GL_NO_ERROR);
+    store_f(GL_PACK_ROW_LENGTH, 2.5f);
+    get_int(GL_PACK_ROW_LENGTH, &value);
+    CHECK(value == 3 && error() == GL_NO_ERROR);
+
+    store_f(GL_PACK_SWAP_BYTES, -0.25f);
+    get_int(GL_PACK_SWAP_BYTES, &value);
+    CHECK(value == GL_TRUE && error() == GL_NO_ERROR);
+    store_f(GL_PACK_SWAP_BYTES, 0.0f);
+    get_int(GL_PACK_SWAP_BYTES, &value);
+    CHECK(value == GL_FALSE && error() == GL_NO_ERROR);
+
+    store_f(GL_UNPACK_ROW_LENGTH, 7.0f);
+    value = -99;
+    store_f(GL_UNPACK_ROW_LENGTH, -1.6f);
+    CHECK(error() == GL_INVALID_VALUE);
+    get_int(GL_UNPACK_ROW_LENGTH, &value);
+    CHECK(value == 7 && error() == GL_NO_ERROR);
+    store_f(GL_PACK_ALIGNMENT, 3.2f);
+    CHECK(error() == GL_INVALID_VALUE);
+    get_int(GL_PACK_ALIGNMENT, &value);
+    CHECK(value == 4 && error() == GL_NO_ERROR);
+    store_f(0xdead, 1.0f);
+    CHECK(error() == GL_INVALID_ENUM);
+    store_f(GL_PACK_ROW_LENGTH, NAN);
+    CHECK(error() == GL_INVALID_VALUE);
+    store_f(GL_PACK_ROW_LENGTH, INFINITY);
+    CHECK(error() == GL_INVALID_VALUE);
+    store_f(GL_PACK_ROW_LENGTH, 2147483648.0f);
+    CHECK(error() == GL_INVALID_VALUE);
+    get_int(GL_PACK_ROW_LENGTH, &value);
+    CHECK(value == 3 && error() == GL_NO_ERROR);
+
+    /* Pixel-store state is client state and must round-trip independently. */
+    push_client_attrib(GL_CLIENT_PIXEL_STORE_BIT);
+    store_f(GL_PACK_ROW_LENGTH, 5.0f);
+    store_f(GL_PACK_SKIP_ROWS, 2.0f);
+    store_f(GL_PACK_SKIP_PIXELS, 1.0f);
+    pop_client_attrib();
+    get_int(GL_PACK_ROW_LENGTH, &value);
+    CHECK(value == 3 && error() == GL_NO_ERROR);
+    get_int(GL_PACK_SKIP_ROWS, &value);
+    CHECK(value == 0 && error() == GL_NO_ERROR);
+    get_int(GL_PACK_SKIP_PIXELS, &value);
+    CHECK(value == 0 && error() == GL_NO_ERROR);
+
+    /* State commands execute while compiling a display list, without being replayed. */
+    new_list(92, GL_COMPILE);
+    store_f(GL_PACK_ROW_LENGTH, 6.0f);
+    end_list();
+    get_int(GL_PACK_ROW_LENGTH, &value);
+    CHECK(value == 6 && error() == GL_NO_ERROR);
+    store(GL_PACK_ROW_LENGTH, 3);
+    call_list(92);
+    get_int(GL_PACK_ROW_LENGTH, &value);
+    CHECK(value == 3 && error() == GL_NO_ERROR);
+
+    /* Reject an address whose row skip cannot fit, before touching a backend. */
+    store_f(GL_PACK_ALIGNMENT, 1.0f);
+    store_f(GL_PACK_ROW_LENGTH, 4.0f);
+    store_f(GL_PACK_SKIP_ROWS, 2147483520.0f);
+    CHECK(error() == GL_NO_ERROR);
+    store_f(GL_PACK_SKIP_PIXELS, 1.0f);
+    read_pixel(0, 0, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE,
+               (void *)(~(ULONG_PTR)0 - 32));
+    const GLenum address_error = error();
+    if (address_error != GL_INVALID_OPERATION)
+        fprintf(stderr, "pack address error 0x%x, last error 0x%08lx\n", address_error, GetLastError());
+    CHECK(address_error == GL_INVALID_OPERATION);
+
+    /* Verify the exact destination offset when the backend supports readback. */
+    unsigned char pixels[40];
+    memset(pixels, 0xcd, sizeof(pixels));
+    store_f(GL_PACK_SKIP_ROWS, 1.0f);
+    clear_color(0.25f, 0.5f, 0.75f, 1.0f);
+    clear(GL_COLOR_BUFFER_BIT);
+    SetLastError(ERROR_SUCCESS);
+    read_pixel(0, 0, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
+    const GLenum read_error = error();
+    if (read_error == GL_NO_ERROR) {
+        for (unsigned i = 0; i < 20; ++i) CHECK(pixels[i] == 0xcd);
+        CHECK(pixels[20] == 64 && pixels[21] == 128 && pixels[22] == 191 && pixels[23] == 255);
+        for (unsigned i = 24; i < sizeof(pixels); ++i) CHECK(pixels[i] == 0xcd);
+    } else {
+        CHECK(read_error == GL_INVALID_OPERATION && GetLastError() == 0x887a0002UL);
+        puts("SKIP exact pack destination: backend readback returned DXGI_ERROR_NOT_FOUND");
+    }
+
+    store_f(GL_PACK_ROW_LENGTH, 0.0f);
+    begin(GL_POINTS);
+    store_f(GL_PACK_ROW_LENGTH, 2.0f);
+    CHECK(error() == GL_INVALID_OPERATION);
+    end();
+    get_int(GL_PACK_ROW_LENGTH, &value);
+    CHECK(value == 0 && error() == GL_NO_ERROR);
+}
+
 int main(int argc, char **argv)
 {
     setvbuf(stdout, NULL, _IONBF, 0);
@@ -1487,17 +1598,24 @@ int main(int argc, char **argv)
     const BOOL lighting_test = !reference && argc == 4 && !strcmp(argv[3], "--lighting");
     const BOOL texture_level_test = !reference && argc == 4 && !strcmp(argv[3], "--texture-level");
     const BOOL residency_test = !reference && argc == 4 && !strcmp(argv[3], "--texture-residency");
+    const BOOL pixel_store_test = !reference && argc == 4 && !strcmp(argv[3], "--pixel-store-float");
     const BOOL rectangle_state_test = !reference && argc == 4 && !strcmp(argv[3], "--rectangle-state");
     const BOOL rectangle_test = !reference && argc == 4 && !strcmp(argv[3], "--rectangles");
     const BOOL lifetime = !reference && argc == 4 && !strcmp(argv[3], "--shared-lifetime");
     const BOOL list_uploads = !reference && argc == 4 && !strcmp(argv[3], "--list-uploads");
-    CHECK(argc != 4 || lifetime || list_uploads || rectangle_test || rectangle_state_test || lighting_test || texture_level_test || residency_test || clip_test || color_state_test || blend_test);
+    CHECK(argc != 4 || lifetime || list_uploads || rectangle_test || rectangle_state_test || lighting_test || texture_level_test || residency_test || pixel_store_test || clip_test || color_state_test || blend_test);
     const BOOL pixels = reference || !strcmp(argv[2], "--pixels");
     CHECK(pixels || !strcmp(argv[2], "--state"));
 
     RECT frame = {0,0,64,64};
     CHECK(AdjustWindowRect(&frame, WS_OVERLAPPEDWINDOW, FALSE));
-    HWND window = CreateWindowA("STATIC", "OSVGPU texture probe", WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+    WNDCLASSA wc = {0};
+    wc.style = CS_OWNDC;
+    wc.lpfnWndProc = DefWindowProcA;
+    wc.hInstance = GetModuleHandleA(NULL);
+    wc.lpszClassName = "OSVGPUTextureProbe";
+    CHECK(RegisterClassA(&wc));
+    HWND window = CreateWindowA(wc.lpszClassName, "OSVGPU texture probe", WS_OVERLAPPEDWINDOW | WS_VISIBLE,
         0, 0, frame.right-frame.left, frame.bottom-frame.top, NULL, NULL, NULL, NULL);
     CHECK(window);
     RECT client;
@@ -1520,7 +1638,11 @@ int main(int argc, char **argv)
         return 0;
     }
 
-    HMODULE dll = LoadLibraryW(L".\\osvgpu-gl-icd.dll");
+    WCHAR dll_path[MAX_PATH];
+    const DWORD dll_path_length = GetEnvironmentVariableW(
+        L"OSVGPU_GL_ICD_PATH", dll_path, ARRAYSIZE(dll_path));
+    CHECK(dll_path_length < ARRAYSIZE(dll_path));
+    HMODULE dll = LoadLibraryW(dll_path_length ? dll_path : L".\\osvgpu-gl-icd.dll");
     CHECK(dll);
     char path[MAX_PATH];
     DWORD length = GetModuleFileNameA(dll, path, sizeof(path));
@@ -1537,7 +1659,15 @@ int main(int argc, char **argv)
 
     const int format = atoi(argv[1]);
     CHECK(DescribePixelFormat(dc, format, sizeof(pfd), &pfd));
-    CHECK(DrvSetPixelFormat(dc, format) && SetPixelFormat(dc, format, &pfd));
+    SetLastError(ERROR_SUCCESS);
+    const BOOL drv_set = DrvSetPixelFormat(dc, format);
+    const DWORD drv_error = GetLastError();
+    SetLastError(ERROR_SUCCESS);
+    const BOOL gdi_set = SetPixelFormat(dc, format, &pfd);
+    const DWORD gdi_error = GetLastError();
+    const int actual_format = GetPixelFormat(dc);
+    printf("pixel format result DrvSet=%d err=0x%08lx SetPixelFormat=%d err=0x%08lx GetPixelFormat=%d requested=%d\n", drv_set, drv_error, gdi_set, gdi_error, actual_format, format);
+    CHECK(drv_set && gdi_set);
     if (lifetime || list_uploads) {
         const struct contexts ctx = {
             .dc = dc, .icd = {DrvCreateContext(dc), DrvCreateContext(dc)},
@@ -1554,18 +1684,19 @@ int main(int argc, char **argv)
         return 0;
     }
 
-    if (texture_level_test || residency_test) {
+    if (texture_level_test || residency_test || pixel_store_test) {
         Handle context = DrvCreateContext(dc);
         CHECK(context);
         table = DrvSetContext(dc, context, NULL);
         CHECK(table && table->count == 336);
         if (texture_level_test) texture_level_queries();
         if (residency_test) texture_priority_residency();
+        if (pixel_store_test) pixel_store_float();
         CHECK(DrvReleaseContext(context) && DrvDeleteContext(context));
         ReleaseDC(window, dc);
         DestroyWindow(window);
         FreeLibrary(dll);
-        puts(texture_level_test ? "PASS texture level queries" : "PASS texture residency and priority");
+        puts(pixel_store_test ? "PASS float pixel store" : texture_level_test ? "PASS texture level queries" : "PASS texture residency and priority");
         return 0;
     }
 

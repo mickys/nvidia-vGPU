@@ -5931,6 +5931,39 @@ void APIENTRY pixel_store_i(GLenum name, GLint value)
     *parameter = value;
 }
 
+void APIENTRY pixel_store_f(GLenum name, GLfloat value)
+{
+    if (!outside_primitive())
+        return;
+    switch (name) {
+    case GL_PACK_SWAP_BYTES: current->pack.swap_bytes = (value != 0.0f); return;
+    case GL_PACK_LSB_FIRST: current->pack.lsb_first = (value != 0.0f); return;
+    case GL_UNPACK_SWAP_BYTES: current->unpack.swap_bytes = (value != 0.0f); return;
+    case GL_UNPACK_LSB_FIRST: current->unpack.lsb_first = (value != 0.0f); return;
+    default: break;
+    }
+    if (name != GL_PACK_ALIGNMENT && name != GL_UNPACK_ALIGNMENT &&
+        name != GL_PACK_ROW_LENGTH && name != GL_UNPACK_ROW_LENGTH &&
+        name != GL_PACK_SKIP_ROWS && name != GL_UNPACK_SKIP_ROWS &&
+        name != GL_PACK_SKIP_PIXELS && name != GL_UNPACK_SKIP_PIXELS) {
+        set_error(GL_INVALID_ENUM);
+        return;
+    }
+    // Avoid undefined float-to-integer conversions for NaN, infinity and
+    // values outside GLint, and leave the old state intact on rejection.
+    if (!std::isfinite(value) || value < static_cast<GLfloat>(INT_MIN) ||
+        value >= 2147483648.0f) {
+        set_error(GL_INVALID_VALUE);
+        return;
+    }
+    const double rounded = std::floor(static_cast<double>(value) + 0.5);
+    if (rounded < INT_MIN || rounded > INT_MAX) {
+        set_error(GL_INVALID_VALUE);
+        return;
+    }
+    pixel_store_i(name, static_cast<GLint>(rounded));
+}
+
 HRESULT create_stencil_readback()
 {
     // OSVGPU copies typed D24S8 to a linear staging texture in the
@@ -6025,22 +6058,12 @@ void APIENTRY read_pixels(GLint x, GLint y, GLsizei w, GLsizei h,
         set_error(GL_INVALID_OPERATION);
         return;
     }
-    // A failed initialization leaves zero-sized backing storage, so check its
-    // status before using the backing dimensions to validate the rectangle.
-    BackendLock backing(current->backend, current->drawable, current->handle);
-    if (!prepare_surface())
-        return;
-    const UINT width = current->drawable->width, height = current->drawable->height;
-    if (x > static_cast<GLint>(width) ||
-        y > static_cast<GLint>(height) || w > static_cast<GLint>(width) - x ||
-        h > static_cast<GLint>(height) - y) {
-        set_error(GL_INVALID_VALUE);
-        return;
-    }
-    if (!pixels || (!stencil && !current->drawable->has_pixels)) {
+    if (!pixels) {
         set_error(GL_INVALID_OPERATION);
         return;
     }
+    // Validate client-memory addressing before initializing the backend. A bad
+    // pack span is an API error even when the drawable cannot be prepared.
     const SIZE_T components = stencil ? 1 : format == GL_RGBA ? 4 : 3;
     const SIZE_T row_bytes = static_cast<SIZE_T>(w) * components;
     const SIZE_T alignment = current->pack.alignment;
@@ -6058,6 +6081,23 @@ void APIENTRY read_pixels(GLint x, GLint y, GLsizei w, GLsizei h,
     const SIZE_T available = static_cast<SIZE_T>(-1) - reinterpret_cast<ULONG_PTR>(pixels);
     if (row_bytes > available || skip_bytes > available - row_bytes ||
         last_row > (available - skip_bytes - row_bytes) / stride) {
+        set_error(GL_INVALID_OPERATION);
+        return;
+    }
+
+    // A failed initialization leaves zero-sized backing storage, so check its
+    // status before using the backing dimensions to validate the rectangle.
+    BackendLock backing(current->backend, current->drawable, current->handle);
+    if (!prepare_surface())
+        return;
+    const UINT width = current->drawable->width, height = current->drawable->height;
+    if (x > static_cast<GLint>(width) ||
+        y > static_cast<GLint>(height) || w > static_cast<GLint>(width) - x ||
+        h > static_cast<GLint>(height) - y) {
+        set_error(GL_INVALID_VALUE);
+        return;
+    }
+    if (!stencil && !current->drawable->has_pixels) {
         set_error(GL_INVALID_OPERATION);
         return;
     }
@@ -7217,6 +7257,7 @@ const osvgpu_gl_dispatch &dispatch()
         entries.slots[OSVGPU_GL_FINISH] = surface_guarded_proc<finish>();
         entries.slots[OSVGPU_GL_FLUSH] = surface_guarded_proc<flush>();
         entries.slots[OSVGPU_GL_PIXEL_STORE_I] = surface_guarded_proc<pixel_store_i>();
+        entries.slots[OSVGPU_GL_PIXEL_STORE_F] = surface_guarded_proc<pixel_store_f>();
         entries.slots[OSVGPU_GL_READ_PIXELS] = surface_guarded_proc<read_pixels>();
         entries.slots[OSVGPU_GL_GET_ERROR] = reinterpret_cast<PROC>(get_error);
         entries.slots[OSVGPU_GL_GET_POINTERV] = surface_guarded_proc<get_pointerv>();
