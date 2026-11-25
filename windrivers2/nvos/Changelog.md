@@ -1,5 +1,13 @@
 # Changelog
 
+## OpenGL · typed client arrays and interleaved layouts
+
+Commit timestamp: 2026-11-25T18:32:22+02:00 · 2026-11-25 18:32:22 EET (UTC+02:00) · `7a673fa`
+
+Implemented GL 1.1 typed vertex and texture-coordinate pointers (SHORT/INT/FLOAT/DOUBLE), all eight legal color pointer scalar types with normalization, multi-component DOUBLE decoding, unaligned/strided reads and all 14 interleaved layouts. Current-source production and four fixture builds passed with Werror; private Wine replays passed 944 typed/API checks and 83 real target/readback draws, plus edge-array and index-pointer regressions. Both negative controls exited 3 at their expected assertions. Wine requested WARP but reported NVIDIA GeForce GTX 470; this remains internal Wine/resource evidence, not native Windows WARP, a public installed ICD or physical GPU qualification. The public pointer/interleaved APIs remain Partial.
+
+Exact patch `451088450a2bf65b2b823a9e8a2c5d632b1fe0f55f416f997eb47bcc63650a61`; independent review `plan5-client-array-review-298`; current-source integration `plan5-client-array-merge-300`.
+
 ## OpenGL · typed 1D/2D texture upload paths
 
 Commit timestamp: 2026-11-25T18:15:29+02:00 · 2026-11-25 18:15:29 EET (UTC+02:00) · `4b11763`

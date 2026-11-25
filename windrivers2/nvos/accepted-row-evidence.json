@@ -890,6 +890,31 @@
       "api": "OpenGL",
       "name": "Typed OpenGL texture upload offline profile",
       "description": "Current-source CPU/Wine upload fixtures verified typed source conversion for supported GL_TEXTURE_1D and GL_TEXTURE_2D image/subimage resource paths. Cases cover signed/unsigned scalar conversion and color-index lookup, float source-kind/value retention through shift/offset/map lookup, bitmap bit order, byte swapping, overlapping unpack rows/skips and checked address arithmetic, 1D ignored row-length/skip state, logical storage/query integration, and deferred display-list input ownership. The reviewer ran eleven current-source Werror fixture builds and private Wine replays, including actual 1D/2D WARP resource pixels. Float-index fractional examples are implementation regression checks only: GL 1.1 leaves fractional precision unspecified. The portable correction case is exact -1.0 with shift=0, offset=0 and a four-entry map selecting entry 3; non-finite float behavior is not claimed. The producer275 Microsoft Basic Render Driver WARP receipt is producer-only for its exact EXE and was not rerun here. Public glTexImage/glTexSubImage functions remain Partial. Explicit border=1 images, client arrays, public installed ICD and physical GPU behavior remain open."
+    },
+    {
+      "api": "OpenGL",
+      "name": "glVertexPointer",
+      "description": "Partial GL 1.1 vertex-array pointer. Current-source Werror and private Wine fixtures passed SHORT, INT, FLOAT and DOUBLE inputs, strided/unaligned reads, default components, descriptor preservation, and copied list/draw data; related resource draws checked actual target pixels. Public rendering remains Partial; native Windows WARP, public installed ICD and physical GPU behavior are unqualified."
+    },
+    {
+      "api": "OpenGL",
+      "name": "glColorPointer",
+      "description": "Partial GL 1.1 color-array pointer. Current-source Werror and private Wine fixtures passed all eight legal BYTE/UBYTE/SHORT/USHORT/INT/UINT/FLOAT/DOUBLE scalar types, signed/unsigned normalization, strided/unaligned values, descriptor preservation and real resource-draw pixels. Public rendering remains Partial; native Windows WARP, public installed ICD and physical GPU behavior are unqualified."
+    },
+    {
+      "api": "OpenGL",
+      "name": "glTexCoordPointer",
+      "description": "Partial GL 1.1 texture-coordinate pointer. Current-source Werror and private Wine fixtures passed SHORT, INT, FLOAT and DOUBLE inputs, multi-component DOUBLE decoding, defaults, strided/unaligned reads and copied list data; typed texture resource draws matched an immediate-mode reference. Native Windows WARP, public installed ICD and physical GPU behavior are unqualified."
+    },
+    {
+      "api": "OpenGL",
+      "name": "glInterleavedArrays",
+      "description": "Partial GL 1.1 interleaved client arrays. Current-source Werror and private Wine fixtures passed all 14 table 2.5 layouts with explicit offset/stride oracles, attribute-enable and descriptor preservation, and resource target/readback draws. Wine requested WARP but reported NVIDIA GeForce GTX 470; no native WARP, public installed ICD or physical GPU qualification is claimed."
+    },
+    {
+      "api": "OpenGL",
+      "name": "OpenGL typed client arrays and interleaved layouts offline profile",
+      "description": "Current-source production ICD and four fixtures built with Werror; current private Wine replay passed 944 typed/API checks and 83 actual resource target/readback draws. Coverage includes GL 1.1 vertex and texture-coordinate SHORT/INT/FLOAT/DOUBLE pointers, all eight color scalar types and normalization, unaligned/strided values, defaults, descriptor/query preservation, client-attrib restore, list timing and copied draw data. All 14 interleaved layouts passed explicit byte-offset oracles and resource draws; existing edge-array and index-pointer regressions passed. Both the original-base unsupported-coordinate negative and a one-component-double-read mutation exited 3 at their intended assertions. Wine requested WARP but reported NVIDIA GeForce GTX 470; this is internal Wine/resource evidence only. Public pointer/draw APIs remain Partial; no native Windows WARP, public installed ICD, guest, or physical-GPU qualification is claimed."
     }
   ]
 }
