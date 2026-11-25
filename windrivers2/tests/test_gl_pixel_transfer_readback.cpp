@@ -1,6 +1,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include "../src/um/osvgpu_gl_icd.cpp"
+static_assert(OSVGPU_GL_COPY_TEX_IMAGE1D == 323 && OSVGPU_GL_COPY_TEX_IMAGE2D == 324, "CopyTexImage GL 1.1 dispatch ABI");
+static_assert(OSVGPU_GL_COPY_TEX_SUB_IMAGE1D == 325 && OSVGPU_GL_COPY_TEX_SUB_IMAGE2D == 326, "CopyTexSubImage GL 1.1 dispatch ABI");
 static void check(bool ok,const char *why){if(!ok){std::fprintf(stderr,"FAIL %s GL=0x%x WIN32=0x%lx\n",why,current?unsigned(current->error):0,static_cast<unsigned long>(GetLastError()));std::exit(1);}}
 static BYTE channel(unsigned x,unsigned y,unsigned c){switch(c){case 0:return BYTE(4*x+1);case 1:return BYTE(4*y+2);case 2:return BYTE((3*x+5*y)&255);default:return BYTE(64+(x+y)%128);}}
 static BYTE transformed(BYTE value,unsigned c){switch(c){case 0:return BYTE(std::min(255u,2u*value+32u));case 1:return BYTE((2u*value+257u)/4u);case 2:return BYTE(255u-value);default:return BYTE((unsigned(value)+1u)/2u);}}
@@ -107,8 +109,59 @@ int main(){
  tex_image2d(GL_TEXTURE_2D,8,GL_RGBA,4,4,0,GL_RGBA,GL_UNSIGNED_BYTE,nullptr);new_list(79,GL_COMPILE);copy_sub(GL_TEXTURE_2D,8,1,1,8,4,2,2);end_list();
  for(unsigned yy=0;yy<64;++yy){for(unsigned xx=0;xx<64;++xx){for(unsigned c=0;c<4;++c){changed[(yy*64+xx)*4+c]=BYTE(90+c+xx%13+yy%9);}}}
  drawable.immediate->UpdateSubresource(drawable.target,0,nullptr,changed,64*4,0);call_list(79);check(ctx->error==GL_NO_ERROR,"subimage display list execution-time source");{ListLock<false> lock(ctx->list_space->texture_lock);const auto &im=ctx->texture().levels[8];check(im.rgba[(1*4+1)*4]==changed[(59*64+8)*4],"subimage list current framebuffer bytes");check(im.rgba[0]==0&&im.rgba[(3*4+3)*4]==0,"subimage list preserves surrounding texels");}delete_lists(79,1);
+
+ // One-dimensional CopyTex uses a single framebuffer row, target-specific texture identity and integer ABI arguments.
+ using CopyImage1D=void(APIENTRY*)(GLenum,GLint,GLint,GLint,GLint,GLsizei,GLint);
+ using CopySub1D=void(APIENTRY*)(GLenum,GLint,GLint,GLint,GLint,GLsizei);
+ auto copy_image1d=reinterpret_cast<CopyImage1D>(dispatch().slots[323]);
+ auto copy_sub1d=reinterpret_cast<CopySub1D>(dispatch().slots[325]);
+ check(copy_image1d&&copy_sub1d,"literal CopyTex 1D dispatch slots 323 and 325");
+ GLuint tex1d=0;gen_textures(1,&tex1d);bind_texture(GL_TEXTURE_1D,tex1d);
+ copy_image1d(GL_TEXTURE_1D,2,GL_RGBA8,9,4,4,0);check(ctx->error==GL_NO_ERROR,"resource-backed CopyTexImage1D");
+ {ListLock<false> lock(ctx->list_space->texture_lock);const auto &im=ctx->texture(GL_TEXTURE_1D).levels[2];check(im.width==4&&im.height==1&&im.requested_format==GL_RGBA8,"1D image dimensions and sized format");for(unsigned x=0;x<4;++x)for(unsigned c=0;c<4;++c)check(im.rgba[x*4+c]==changed[(59*64+9+x)*4+c],"1D source row exact orientation and bytes");}
+ tex_image1d(GL_TEXTURE_1D,3,GL_RGBA,8,0,GL_RGBA,GL_UNSIGNED_BYTE,nullptr);copy_sub1d(GL_TEXTURE_1D,3,2,7,4,3);check(ctx->error==GL_NO_ERROR,"resource-backed CopyTexSubImage1D");
+ {ListLock<false> lock(ctx->list_space->texture_lock);const auto &im=ctx->texture(GL_TEXTURE_1D).levels[3];for(unsigned c=0;c<4;++c){check(im.rgba[c]==0&&im.rgba[4+c]==0&&im.rgba[5*4+c]==0,"1D subimage preserves guard texels");}for(unsigned x=0;x<3;++x)for(unsigned c=0;c<4;++c)check(im.rgba[(2+x)*4+c]==changed[(59*64+7+x)*4+c],"1D subimage exact pixels");}
+ // All GL 1.1 sized/base color internal formats use the same conversion rules in the 1D target.
+ for(const auto &test:legal_formats){copy_image1d(GL_TEXTURE_1D,10,static_cast<GLint>(test.format),5,4,1,0);check(ctx->error==GL_NO_ERROR,"legal 1D base/sized CopyTexImage format");{ListLock<false> lock(ctx->list_space->texture_lock);const auto &im=ctx->texture(GL_TEXTURE_1D).levels[10];const BYTE r=changed[(59*64+5)*4],a=changed[(59*64+5)*4+3];BYTE expected[4]={r,changed[(59*64+5)*4+1],changed[(59*64+5)*4+2],a};switch(test.base){case GL_RGB:expected[3]=255;break;case GL_ALPHA:expected[0]=expected[1]=expected[2]=255;break;case GL_LUMINANCE:expected[1]=expected[2]=r;expected[3]=255;break;case GL_LUMINANCE_ALPHA:expected[1]=expected[2]=r;break;case GL_INTENSITY:expected[1]=expected[2]=expected[3]=r;break;default:break;}check(im.requested_format==test.format&&!memcmp(im.rgba,expected,4),"1D sized-format component conversion");}ctx->error=GL_NO_ERROR;}
+ // RGB storage forces alpha one; transfer scale/bias/map are applied once and PACK/UNPACK remains bypassed.
+ pixel_transfer_f(GL_RED_SCALE,0.5f);pixel_transfer_f(GL_RED_BIAS,0.25f);GLdouble one_map[2]={0.0,1.0};store_pixel_map(6,2,one_map);pixel_transfer_i(GL_MAP_COLOR,GL_TRUE);
+ copy_image1d(GL_TEXTURE_1D,1,GL_RGB8,11,4,1,0);check(ctx->error==GL_NO_ERROR,"1D RGB and pixel-transfer copy");
+ {ListLock<false> lock(ctx->list_space->texture_lock);const auto &im=ctx->texture(GL_TEXTURE_1D).levels[1];const BYTE raw=changed[(59*64+11)*4];const BYTE once=BYTE(std::lround(std::min(1.0,double(raw)/255.0*0.5+0.25)*255));check(im.rgba[0]==(once>=128?255:0)&&im.rgba[3]==255,"1D transfer map exactly once and RGB alpha one");}
+ ctx->pixel_transfer=PixelTransferState{};
+ // The subimage transfer flag suppresses a second scale/bias/map pass while keeping RGB alpha one.
+ const GLdouble one_maps[4][2]={{1,0},{.2,.8},{.25,.5},{.125,.875}};
+ auto install_one_maps=[&](){for(unsigned c=0;c<4;++c)store_pixel_map(6+c,2,one_maps[c]);};
+ auto oracle_one=[&](BYTE *pixel,bool rgb){const double scales[]={.5,.5,.75,.5},biases[]={.25,.125,.0625,.125};for(unsigned c=0;c<4;++c){double v=std::clamp(double(pixel[c])/255*scales[c]+biases[c],0.,1.);pixel[c]=BYTE(std::lround(one_maps[c][v>=.5?1:0]*255));}if(rgb)pixel[3]=255;};
+
+ ctx->pixel_transfer=PixelTransferState{};pixel_transfer_f(GL_RED_SCALE,0.5f);pixel_transfer_f(GL_RED_BIAS,0.25f);pixel_transfer_f(GL_GREEN_SCALE,0.5f);pixel_transfer_f(GL_GREEN_BIAS,0.125f);pixel_transfer_f(GL_BLUE_SCALE,0.75f);pixel_transfer_f(GL_BLUE_BIAS,0.0625f);pixel_transfer_f(GL_ALPHA_SCALE,0.5f);pixel_transfer_f(GL_ALPHA_BIAS,0.125f);install_one_maps();pixel_transfer_i(GL_MAP_COLOR,GL_TRUE);
+ tex_image1d(GL_TEXTURE_1D,6,GL_RGB,4,0,GL_RGBA,GL_UNSIGNED_BYTE,nullptr);copy_sub1d(GL_TEXTURE_1D,6,1,10,4,1);check(ctx->error==GL_NO_ERROR,"1D subimage applies all channel transfer operations");BYTE expected_sub[4];memcpy(expected_sub,changed+(59*64+10)*4,4);oracle_one(expected_sub,true);{ListLock<false> lock(ctx->list_space->texture_lock);const auto &im=ctx->texture(GL_TEXTURE_1D).levels[6];check(im.rgba[0]==0&&im.rgba[4]==expected_sub[0]&&im.rgba[5]==expected_sub[1]&&im.rgba[6]==expected_sub[2]&&im.rgba[7]==255&&im.rgba[12]==0,"1D subimage transfer once, inverse map and RGB alpha one");}
+ ctx->pixel_transfer=PixelTransferState{};
+ // Clipping is against the framebuffer source only. Destinations remain strict and errors leave prior bytes intact.
+ copy_image1d(GL_TEXTURE_1D,4,GL_RGBA,62,4,4,0);check(ctx->error==GL_NO_ERROR,"1D source clipping at framebuffer edge");{ListLock<false> lock(ctx->list_space->texture_lock);const auto &im=ctx->texture(GL_TEXTURE_1D).levels[4];check(im.rgba[0]==changed[(59*64+62)*4]&&im.rgba[4]==changed[(59*64+63)*4]&&im.rgba[8]==0&&im.rgba[12]==0,"1D clipped bytes and deterministic outside fill");}
+ copy_image1d(GL_TEXTURE_1D,4,GL_RGBA,-1,4,4,0);check(ctx->error==GL_NO_ERROR,"negative 1D source coordinate clips");{ListLock<false> lock(ctx->list_space->texture_lock);const auto &im=ctx->texture(GL_TEXTURE_1D).levels[4];check(im.rgba[0]==0&&im.rgba[4]==changed[(59*64+0)*4],"negative-coordinate clipping" );}
+
+ copy_image1d(GL_TEXTURE_1D,2,GL_RGBA,5,4,3,0);check(ctx->error==GL_INVALID_VALUE,"1D non-power-of-two width error");ctx->error=GL_NO_ERROR;
+ copy_image1d(GL_TEXTURE_1D,2,GL_RGBA,5,4,4096,0);check(ctx->error==GL_INVALID_VALUE,"1D maximum width error");ctx->error=GL_NO_ERROR;
+ copy_image1d(GL_TEXTURE_1D,11,GL_RGBA,5,4,1,0);check(ctx->error==GL_INVALID_VALUE,"1D level range error");ctx->error=GL_NO_ERROR;
+ copy_image1d(GL_TEXTURE_1D,2,GL_RGBA,5,4,4,1);check(ctx->error==GL_INVALID_VALUE,"documented unsupported legal border-one architecture gap");ctx->error=GL_NO_ERROR;
+ copy_image1d(GL_TEXTURE_1D,2,GL_RGBA,5,4,0,0);check(ctx->error==GL_NO_ERROR,"1D zero-width image is legal");{ListLock<false> lock(ctx->list_space->texture_lock);const auto &im=ctx->texture(GL_TEXTURE_1D).levels[2];check(im.width==0&&im.height==1&&!im.rgba,"1D zero-width null image metadata");}ctx->error=GL_NO_ERROR;
+ copy_image1d(GL_TEXTURE_1D,2,GL_RGBA,9,4,4,0);check(ctx->error==GL_NO_ERROR,"restore 1D image after zero-width case");
+ copy_sub1d(GL_TEXTURE_1D,2,4,5,4,0);check(ctx->error==GL_NO_ERROR,"1D zero-width subimage validates exact edge offset");
+ copy_sub1d(GL_TEXTURE_1D,2,5,5,4,0);check(ctx->error==GL_INVALID_VALUE,"1D zero-width subimage rejects beyond-end offset");ctx->error=GL_NO_ERROR;
+ copy_sub1d(GL_TEXTURE_1D,9,0,5,4,0);check(ctx->error==GL_INVALID_OPERATION,"1D subimage requires an existing destination image");ctx->error=GL_NO_ERROR;
+ {ListLock<false> lock(ctx->list_space->texture_lock);check(ctx->texture(GL_TEXTURE_1D).levels[2].width==4&&ctx->texture(GL_TEXTURE_1D).levels[2].rgba&&ctx->texture(GL_TEXTURE_1D).levels[2].rgba[0]==changed[(59*64+9)*4],"1D rejected calls preserve image metadata and texels");}
+ for(GLint invalid_format:{1,2,3,4,GLint(GL_DEPTH_COMPONENT)}){copy_image1d(GL_TEXTURE_1D,2,invalid_format,5,4,4,0);check(ctx->error==GL_INVALID_VALUE,"1D unsupported internal format is value error");ctx->error=GL_NO_ERROR;}
+ copy_image1d(GL_TEXTURE_2D,2,GL_RGBA,5,4,4,0);check(ctx->error==GL_INVALID_ENUM,"1D target validation");ctx->error=GL_NO_ERROR;
+ read_buffer(GL_BACK_LEFT);check(ctx->error==GL_NO_ERROR,"1D copy reads selected color buffer alias");
+ // Display lists store full GLint coordinates and read the current framebuffer and bound 1D object at execution.
+ tex_image1d(GL_TEXTURE_1D,0,GL_RGBA,2,0,GL_RGBA,GL_UNSIGNED_BYTE,nullptr);new_list(81,GL_COMPILE);copy_image1d(GL_TEXTURE_1D,0,GL_RGBA,16777217,-16777217,1,0);end_list();
+ {ListLock<false> lock(ctx->list_space->lock);DisplayList *list=ctx->list_space->lists;while(list&&list->name!=81)list=list->next;check(list&&list->count==1&&list->commands[0].args[1]==16777217&&list->commands[0].args[2]==-16777217,"1D display-list coordinates retain GLint precision");}
+ GLuint alternate1d=0;gen_textures(1,&alternate1d);bind_texture(GL_TEXTURE_1D,alternate1d);tex_image1d(GL_TEXTURE_1D,0,GL_RGBA,2,0,GL_RGBA,GL_UNSIGNED_BYTE,nullptr);call_list(81);check(ctx->error==GL_NO_ERROR,"1D display-list execution-time framebuffer read");{ListLock<false> lock(ctx->list_space->texture_lock);check(ctx->texture(GL_TEXTURE_1D).levels[0].rgba[0]==0,"1D list uses execution source and bound texture");}
+ tex_image1d(GL_TEXTURE_1D,1,GL_RGBA,4,0,GL_RGBA,GL_UNSIGNED_BYTE,nullptr);ctx->pixel_transfer=PixelTransferState{};new_list(82,GL_COMPILE);copy_sub1d(GL_TEXTURE_1D,1,1,9,4,2);end_list();for(unsigned yy=0;yy<64;++yy)for(unsigned xx=0;xx<64;++xx)for(unsigned c=0;c<4;++c)changed[(yy*64+xx)*4+c]=BYTE(33+c+xx%17+yy%5);drawable.immediate->UpdateSubresource(drawable.target,0,nullptr,changed,64*4,0);ctx->pixel_transfer=PixelTransferState{};pixel_transfer_f(GL_RED_SCALE,0.5f);pixel_transfer_f(GL_RED_BIAS,0.25f);pixel_transfer_f(GL_GREEN_SCALE,0.5f);pixel_transfer_f(GL_GREEN_BIAS,0.125f);pixel_transfer_f(GL_BLUE_SCALE,0.75f);pixel_transfer_f(GL_BLUE_BIAS,0.0625f);pixel_transfer_f(GL_ALPHA_SCALE,0.5f);pixel_transfer_f(GL_ALPHA_BIAS,0.125f);install_one_maps();pixel_transfer_i(GL_MAP_COLOR,GL_TRUE);GLuint alternate_sub=0;gen_textures(1,&alternate_sub);bind_texture(GL_TEXTURE_1D,alternate_sub);tex_image1d(GL_TEXTURE_1D,1,GL_RGBA,4,0,GL_RGBA,GL_UNSIGNED_BYTE,nullptr);call_list(82);check(ctx->error==GL_NO_ERROR,"1D subimage display list execution-time source and binding");{ListLock<false> lock(ctx->list_space->texture_lock);const auto &im=ctx->texture(GL_TEXTURE_1D).levels[1];BYTE list_expected[4];memcpy(list_expected,changed+(59*64+9)*4,4);oracle_one(list_expected,false);check(im.rgba[0]==0&&im.rgba[4]==list_expected[0]&&im.rgba[5]==list_expected[1]&&im.rgba[6]==list_expected[2]&&im.rgba[7]==list_expected[3]&&im.rgba[12]==0,"1D subimage list uses execution-time framebuffer, binding and transfer state once");}delete_lists(81,2);ctx->pixel_transfer=PixelTransferState{};
+ bind_texture(GL_TEXTURE_2D,binding ? binding->name : 0);read_buffer(GL_BACK);ctx->error=GL_NO_ERROR;
+
  ctx->pixel_transfer=PixelTransferState{};ctx->pack=PixelStoreState{};ctx->unpack=PixelStoreState{};ctx->error=GL_NO_ERROR;
 
  current=nullptr;delete ctx;drawable.release_device_storage();RemovePropW(window,drawable_property);RemovePropW(window,window_generation_property);ReleaseDC(window,dc);DestroyWindow(window);FreeLibrary(client);
- std::puts("PASS resource-backed ReadPixels and CopyTex image/subimage pixels, guards, transfer maps, pack/unpack bypass, errors, and execution-time display-list framebuffer/binding; WARP requested, adapter reported separately; offline internal ICD fixture, not public WGL or physical GPU qualification");return 0;
+ std::puts("PASS resource-backed ReadPixels and CopyTex1D/2D image/subimage pixels, guards, transfer maps, pack/unpack bypass, errors, and execution-time display-list framebuffer/binding; WARP requested, adapter reported separately; offline internal ICD fixture, not public WGL or physical GPU qualification");return 0;
 }

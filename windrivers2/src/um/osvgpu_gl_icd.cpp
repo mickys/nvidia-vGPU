@@ -4836,17 +4836,20 @@ void apply_texture_upload(const TextureUpload &upload, GLenum format, const GLvo
     if (!unpack_texture_rows(rgba.get(), upload_row_bytes, width, height,
                              image.format == GL_RGB, format, pixels, effective_unpack))
         return;
-    if (!transfer_applied && upload.source_format == GL_COLOR_INDEX) {
-        for (size_t i = 0, count = static_cast<size_t>(width) * height; i < count; ++i)
-            apply_color_index_transfer(rgba.get() + i * 4, rgba[i * 4],
-                                       current->pixel_transfer);
-        if (image.format == GL_RGB)
-            for (size_t i = 3, bytes = upload_row_bytes * height; i < bytes; i += 4)
-                rgba[i] = 255;
-    } else if (!transfer_applied) {
-        apply_color_pixel_transfer(rgba.get(), static_cast<size_t>(width) * height,
-                                   current->pixel_transfer, image.format == GL_RGB);
+    if (!transfer_applied) {
+        if (upload.source_format == GL_COLOR_INDEX) {
+            for (size_t i = 0, count = static_cast<size_t>(width) * height; i < count; ++i)
+                apply_color_index_transfer(rgba.get() + i * 4, rgba[i * 4],
+                                           current->pixel_transfer);
+        } else {
+            apply_color_pixel_transfer(rgba.get(), static_cast<size_t>(width) * height,
+                                       current->pixel_transfer, image.format == GL_RGB);
+        }
     }
+    // RGB storage always has implicit alpha one, including pre-transferred CopyTex input.
+    if (image.format == GL_RGB)
+        for (size_t i = 3, bytes = upload_row_bytes * height; i < bytes; i += 4)
+            rgba[i] = 255;
     for (GLsizei row = 0; row < height; ++row)
         memcpy(image.rgba + (y + row) * row_bytes + x * 4,
                rgba.get() + row * upload_row_bytes, upload_row_bytes);
@@ -4903,6 +4906,10 @@ void submit_texture_upload(TextureUpload upload, GLenum format, const GLvoid *pi
 bool read_framebuffer_rgba(GLint x, GLint y, GLsizei w, GLsizei h, GLubyte *pixels);
 void copy_texture_image(GLenum target, GLint level, GLint internal_format, GLint x, GLint y, GLsizei width, GLsizei height, GLint border);
 void copy_texture_subimage(GLenum target, GLint level, GLint xo, GLint yo, GLint x, GLint y, GLsizei width, GLsizei height);
+void copy_texture_image1d(GLenum target, GLint level, GLint internal_format, GLint x, GLint y, GLsizei width, GLint border);
+void copy_texture_subimage1d(GLenum target, GLint level, GLint xo, GLint x, GLint y, GLsizei width);
+void copy_texture_image_target(GLenum target, GLint level, GLint internal_format, GLint x, GLint y, GLsizei width, GLsizei height, GLint border);
+void copy_texture_subimage_target(GLenum target, GLint level, GLint xo, GLint yo, GLint x, GLint y, GLsizei width, GLsizei height);
 
 GLenum copy_texture_base_format(GLint internal_format)
 {
@@ -4939,25 +4946,28 @@ void convert_copy_texels(GLubyte *pixels, size_t count, GLenum base_format)
 
 bool copy_texture_args_valid(GLenum target, GLint level, GLsizei width, GLsizei height)
 {
-    if (target != GL_TEXTURE_2D) { set_error(GL_INVALID_ENUM); return false; }
+    if (target != GL_TEXTURE_1D && target != GL_TEXTURE_2D) { set_error(GL_INVALID_ENUM); return false; }
     if (level < 0 || level >= static_cast<GLint>(max_texture_levels) || width < 0 || height < 0) {
         set_error(GL_INVALID_VALUE); return false;
     }
+    if (target == GL_TEXTURE_1D && height != 1) { set_error(GL_INVALID_VALUE); return false; }
     return true;
 }
 
-void copy_texture_image(GLenum target, GLint level, GLint internal_format, GLint x, GLint y,
-                        GLsizei width, GLsizei height, GLint border)
+void copy_texture_image_target(GLenum target, GLint level, GLint internal_format, GLint x, GLint y,
+                               GLsizei width, GLsizei height, GLint border)
 {
     if (!outside_primitive() || !copy_texture_args_valid(target, level, width, height)) return;
     const GLenum base_format = copy_texture_base_format(internal_format);
     if (base_format == GL_NONE) { set_error(GL_INVALID_VALUE); return; }
     const bool rgb = base_format == GL_RGB;
-    // The current TextureLevel/SRV path cannot represent GL's legal one-texel
-    // border; preserve borderless CopyTexImage semantics until storage and
-    // sampler border emulation are implemented.
-    if (border != 0 || (width && (width & (width - 1))) || (height && (height & (height - 1))) ||
-        width > (max_texture_size >> level) || height > (max_texture_size >> level) ||
+    // GL 1.1 allows border 1, but TextureLevel/SRV has no border representation.
+    // Preserve the known architecture limitation and reject it without mutating storage.
+    const bool bad_dimensions = target == GL_TEXTURE_1D
+        ? (width && (width & (width - 1)))
+        : ((width && (width & (width - 1))) || (height && (height & (height - 1))));
+    if (border != 0 || bad_dimensions || width > (max_texture_size >> level) ||
+        (target == GL_TEXTURE_2D && height > (max_texture_size >> level)) ||
         static_cast<size_t>(width) > SIZE_MAX / 4 / static_cast<size_t>(height ? height : 1)) {
         set_error(GL_INVALID_VALUE); return;
     }
@@ -4970,40 +4980,39 @@ void copy_texture_image(GLenum target, GLint level, GLint internal_format, GLint
     const GLenum storage = rgb ? GL_RGB : GL_RGBA;
     if (!width || !height) {
         ListLock<true> lock(current->list_space->texture_lock);
-        auto &image = current->texture().levels[level];
+        auto &texture = current->texture(target);
+        auto &image = texture.levels[level];
         delete[] image.rgba; image.rgba = nullptr; image.width = width; image.height = height;
         image.format = storage; image.requested_format = GLenum(internal_format);
-        current->texture().revision = InterlockedIncrement64(&image_revision);
+        texture.revision = InterlockedIncrement64(&image_revision);
         return;
     }
     std::unique_ptr<GLubyte[]> pixels(new (std::nothrow) GLubyte[static_cast<size_t>(width) * height * 4]);
     if (!pixels) { set_error(GL_OUT_OF_MEMORY); return; }
-    // Raw framebuffer readback ignores GL_PACK state. Source rectangles are clipped by
-    // the API's framebuffer bounds rule and checked before destination mutation.
+    // CopyTex reads one selected color-buffer row for 1D and ignores PACK/UNPACK state.
     if (!read_framebuffer_rgba(x, y, width, height, pixels.get())) return;
     apply_color_pixel_transfer(pixels.get(), static_cast<size_t>(width) * height, current->pixel_transfer);
     convert_copy_texels(pixels.get(), static_cast<size_t>(width) * height, base_format);
-    TextureUpload upload{GL_TEXTURE_2D, level, 0, 0, width, height, storage, GLenum(internal_format), std::move(pixels)};
+    TextureUpload upload{target, level, 0, 0, width, height, storage, GLenum(internal_format), std::move(pixels)};
     apply_texture_upload(upload, GL_RGBA, upload.pixels.get(), {1}, true);
 }
 
-void copy_texture_subimage(GLenum target, GLint level, GLint xo, GLint yo, GLint x, GLint y,
-                           GLsizei width, GLsizei height)
+void copy_texture_subimage_target(GLenum target, GLint level, GLint xo, GLint yo, GLint x, GLint y,
+                                  GLsizei width, GLsizei height)
 {
     if (!outside_primitive() || !copy_texture_args_valid(target, level, width, height)) return;
-    if (xo < 0 || yo < 0) { set_error(GL_INVALID_VALUE); return; }
+    if (xo < 0 || yo < 0 || (target == GL_TEXTURE_1D && yo != 0)) { set_error(GL_INVALID_VALUE); return; }
     if (current->compiling && !current->list_depth) {
         ListCommand c{ListOp::copy_texture_subimage}; c.first = target; c.args[0] = level;
         c.args[1] = xo; c.args[2] = yo; c.args[3] = x; c.args[4] = y; c.args[5] = width; c.args[6] = height;
         if (record_list_command(std::move(c)) && !current->compile_execute) return;
     }
     if (!outside_primitive()) return;
-    // Destination validation takes only the texture lock. Release it before backend
-    // readback to avoid drawable/texture lock inversion with texture sampling.
+    // Destination validation takes only the texture lock. Release before drawable readback.
     GLenum internal_format = GL_NONE;
     {
         ListLock<false> lock(current->list_space->texture_lock);
-        const auto &image = current->texture().levels[level];
+        const auto &image = current->texture(target).levels[level];
         internal_format = static_cast<GLenum>(image.requested_format);
         if (!image.rgba) { set_error(GL_INVALID_OPERATION); return; }
         if (xo > static_cast<GLint>(image.width) || yo > static_cast<GLint>(image.height) ||
@@ -5018,15 +5027,42 @@ void copy_texture_subimage(GLenum target, GLint level, GLint xo, GLint yo, GLint
     if (!read_framebuffer_rgba(x, y, width, height, pixels.get())) return;
     apply_color_pixel_transfer(pixels.get(), static_cast<size_t>(width) * height, current->pixel_transfer);
     GLenum base_format = copy_texture_base_format(static_cast<GLint>(internal_format));
-    // TexImage2D accepts the legacy numeric RGB/RGBA internal formats 3 and 4.
-    // CopyTexImage2D rejects those shorthand values, but CopyTexSubImage2D
-    // inherits the already-defined destination image format and must preserve
-    // the corresponding RGB alpha-one / RGBA alpha behavior.
     if (base_format == GL_NONE && internal_format == 3) base_format = GL_RGB;
     if (base_format == GL_NONE && internal_format == 4) base_format = GL_RGBA;
     convert_copy_texels(pixels.get(), static_cast<size_t>(width) * height, base_format);
-    TextureUpload upload{GL_TEXTURE_2D, level, xo, yo, width, height, GL_NONE, GL_NONE, std::move(pixels)};
+    TextureUpload upload{target, level, xo, yo, width, height, GL_NONE, GL_NONE, std::move(pixels)};
     apply_texture_upload(upload, GL_RGBA, upload.pixels.get(), {1}, true);
+}
+
+void copy_texture_image(GLenum target, GLint level, GLint internal_format, GLint x, GLint y,
+                        GLsizei width, GLsizei height, GLint border)
+{
+    if (!outside_primitive()) return;
+    if (target != GL_TEXTURE_2D) { set_error(GL_INVALID_ENUM); return; }
+    copy_texture_image_target(target, level, internal_format, x, y, width, height, border);
+}
+
+void copy_texture_subimage(GLenum target, GLint level, GLint xo, GLint yo, GLint x, GLint y,
+                           GLsizei width, GLsizei height)
+{
+    if (!outside_primitive()) return;
+    if (target != GL_TEXTURE_2D) { set_error(GL_INVALID_ENUM); return; }
+    copy_texture_subimage_target(target, level, xo, yo, x, y, width, height);
+}
+
+void copy_texture_image1d(GLenum target, GLint level, GLint internal_format, GLint x, GLint y,
+                          GLsizei width, GLint border)
+{
+    if (!outside_primitive()) return;
+    if (target != GL_TEXTURE_1D) { set_error(GL_INVALID_ENUM); return; }
+    copy_texture_image_target(target, level, internal_format, x, y, width, 1, border);
+}
+
+void copy_texture_subimage1d(GLenum target, GLint level, GLint xo, GLint x, GLint y, GLsizei width)
+{
+    if (!outside_primitive()) return;
+    if (target != GL_TEXTURE_1D) { set_error(GL_INVALID_ENUM); return; }
+    copy_texture_subimage_target(target, level, xo, 0, x, y, width, 1);
 }
 
 void APIENTRY tex_image2d(GLenum target, GLint level, GLint internal_format,
@@ -9145,8 +9181,18 @@ void replay_list(GLuint name)
             else
                 tex_env_i(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, command.first);
             break;
-        case ListOp::copy_texture_image: copy_texture_image(command.first, command.args[0], command.second, command.args[1], command.args[2], command.args[3], command.args[4], command.args[5]); break;
-        case ListOp::copy_texture_subimage: copy_texture_subimage(command.first, command.args[0], command.args[1], command.args[2], command.args[3], command.args[4], command.args[5], command.args[6]); break;
+        case ListOp::copy_texture_image:
+            if (command.first == GL_TEXTURE_1D)
+                copy_texture_image1d(command.first, command.args[0], command.second, command.args[1], command.args[2], command.args[3], command.args[5]);
+            else
+                copy_texture_image(command.first, command.args[0], command.second, command.args[1], command.args[2], command.args[3], command.args[4], command.args[5]);
+            break;
+        case ListOp::copy_texture_subimage:
+            if (command.first == GL_TEXTURE_1D)
+                copy_texture_subimage1d(command.first, command.args[0], command.args[1], command.args[3], command.args[4], command.args[5]);
+            else
+                copy_texture_subimage(command.first, command.args[0], command.args[1], command.args[2], command.args[3], command.args[4], command.args[5], command.args[6]);
+            break;
         case ListOp::texture_upload:
             if (outside_primitive())
                 apply_texture_upload(*command.upload, GL_RGBA, command.upload->pixels.get(), {1});
@@ -9712,8 +9758,10 @@ const osvgpu_gl_dispatch &dispatch()
         entries.slots[OSVGPU_GL_TEX_PARAMETER_FV] = surface_guarded_proc<tex_parameter_vector<GLfloat>>();
         entries.slots[OSVGPU_GL_TEX_PARAMETER_IV] = surface_guarded_proc<tex_parameter_vector<GLint>>();
         entries.slots[OSVGPU_GL_TEX_SUB_IMAGE1D] = surface_guarded_proc<tex_sub_image1d>();
-        entries.slots[324] = surface_guarded_proc<copy_texture_image>();
-        entries.slots[326] = surface_guarded_proc<copy_texture_subimage>();
+        entries.slots[OSVGPU_GL_COPY_TEX_IMAGE1D] = surface_guarded_proc<copy_texture_image1d>();
+        entries.slots[OSVGPU_GL_COPY_TEX_IMAGE2D] = surface_guarded_proc<copy_texture_image>();
+        entries.slots[OSVGPU_GL_COPY_TEX_SUB_IMAGE1D] = surface_guarded_proc<copy_texture_subimage1d>();
+        entries.slots[OSVGPU_GL_COPY_TEX_SUB_IMAGE2D] = surface_guarded_proc<copy_texture_subimage>();
         entries.slots[OSVGPU_GL_TEX_SUB_IMAGE2D] = surface_guarded_proc<tex_sub_image2d>();
         entries.slots[OSVGPU_GL_TEX_IMAGE1D] = surface_guarded_proc<tex_image1d>();
         entries.slots[OSVGPU_GL_TEX_IMAGE2D] = surface_guarded_proc<tex_image2d>();
