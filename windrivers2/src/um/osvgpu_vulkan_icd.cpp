@@ -18,6 +18,7 @@
 #endif
 #include <vulkan/vk_icd.h>
 
+#include <algorithm>
 #include <cstdlib>
 #include <cstring>
 #include <new>
@@ -192,6 +193,30 @@ struct VkPipelineCache_T {
     uint8_t *data;
     size_t data_size;
 };
+struct VkDescriptorSetLayout_T {
+    VkDevice_T *owner;
+    VkDescriptorSetLayout_T *next;
+    VkDescriptorSetLayoutCreateFlags flags;
+    uint32_t binding_count;
+    VkDescriptorSetLayoutBinding *bindings;
+    VkAllocationCallbacks allocator;
+    bool has_explicit_allocator;
+};
+struct osvgpu_pipeline_set_layout {
+    uint32_t binding_count;
+    VkDescriptorSetLayoutBinding *bindings;
+};
+struct VkPipelineLayout_T {
+    VkDevice_T *owner;
+    VkPipelineLayout_T *next;
+    VkPipelineLayoutCreateFlags flags;
+    uint32_t set_layout_count;
+    osvgpu_pipeline_set_layout *set_layouts;
+    uint32_t push_constant_range_count;
+    VkPushConstantRange *push_constant_ranges;
+    VkAllocationCallbacks allocator;
+    bool has_explicit_allocator;
+};
 struct VkCommandPool_T {
     VkDevice_T *owner;
     VkCommandPool_T *next;
@@ -233,6 +258,8 @@ struct VkDevice_T {
     VkEvent_T *events;
     VkPipelineCache_T *pipeline_caches;
     VkShaderModule_T *shader_modules;
+    VkDescriptorSetLayout_T *descriptor_set_layouts;
+    VkPipelineLayout_T *pipeline_layouts;
     bool maintenance1_enabled;
     bool bind_memory2_enabled;
     bool memory_requirements2_enabled;
@@ -336,6 +363,44 @@ static void free_recorded_commands(VkCommandBuffer buffer)
 static bool valid_object_allocator(const VkAllocationCallbacks *allocator)
 {
     return !allocator || (allocator->pfnAllocation && allocator->pfnFree);
+}
+
+static bool valid_pipeline_cache_allocator(const VkAllocationCallbacks *allocator);
+
+static bool layout_allocator_valid(const VkAllocationCallbacks *allocator)
+{
+    return valid_pipeline_cache_allocator(allocator);
+}
+
+static bool layout_destroy_allocator_valid(bool has_explicit_allocator,
+    const VkAllocationCallbacks *provided)
+{
+    // Vulkan's valid-usage contract requires the destroy allocator to be
+    // compatible with the create allocator. Compatibility is about reciprocal
+    // ability to free allocations, not pointer or pUserData identity, which
+    // cannot be inferred by the implementation.
+    return has_explicit_allocator ? provided && valid_pipeline_cache_allocator(provided) :
+        provided == nullptr;
+}
+
+template <typename T>
+static T *allocate_vulkan_array(const VkAllocationCallbacks *allocator, size_t count)
+{
+    if (!count || count > SIZE_MAX / sizeof(T)) return nullptr;
+    const size_t bytes = count * sizeof(T);
+    void *storage = allocator
+        ? allocator->pfnAllocation(allocator->pUserData, bytes, alignof(T),
+            VK_SYSTEM_ALLOCATION_SCOPE_OBJECT)
+        : std::malloc(bytes);
+    return static_cast<T *>(storage);
+}
+
+template <typename T>
+static void free_vulkan_array(T *array, const VkAllocationCallbacks &allocator)
+{
+    if (!array) return;
+    if (allocator.pfnFree) allocator.pfnFree(allocator.pUserData, array);
+    else std::free(array);
 }
 
 static void unlink_memory(VkDevice device, VkDeviceMemory memory)
@@ -1027,6 +1092,26 @@ static VKAPI_ATTR void VKAPI_CALL get_properties(VkPhysicalDevice physical, VkPh
         out->limits.maxMemoryAllocationCount = osvgpu_max_memory_allocations;
         out->limits.minMemoryMapAlignment = 64;
         out->limits.nonCoherentAtomSize = 1;
+        // Controlled object-model limits. They bound the layouts retained by
+        // this transfer-only fixture; no graphics or compute pipeline path is
+        // advertised or implemented by these values.
+        out->limits.maxBoundDescriptorSets = 4;
+        out->limits.maxPushConstantsSize = 128;
+        out->limits.maxPerStageDescriptorSamplers = 64;
+        out->limits.maxPerStageDescriptorUniformBuffers = 64;
+        out->limits.maxPerStageDescriptorStorageBuffers = 64;
+        out->limits.maxPerStageDescriptorSampledImages = 64;
+        out->limits.maxPerStageDescriptorStorageImages = 64;
+        out->limits.maxPerStageDescriptorInputAttachments = 64;
+        out->limits.maxPerStageResources = 64;
+        out->limits.maxDescriptorSetSamplers = 64;
+        out->limits.maxDescriptorSetUniformBuffers = 64;
+        out->limits.maxDescriptorSetUniformBuffersDynamic = 64;
+        out->limits.maxDescriptorSetStorageBuffers = 64;
+        out->limits.maxDescriptorSetStorageBuffersDynamic = 64;
+        out->limits.maxDescriptorSetSampledImages = 64;
+        out->limits.maxDescriptorSetStorageImages = 64;
+        out->limits.maxDescriptorSetInputAttachments = 64;
         out->limits.maxImageDimension1D = static_cast<uint32_t>(osvgpu_wddm_max_buffer_bytes);
         out->limits.maxImageDimension2D = static_cast<uint32_t>(osvgpu_wddm_max_buffer_bytes);
     }
@@ -1987,6 +2072,323 @@ static void unlink_buffer(VkDevice device, VkBuffer buffer)
     if (*link == buffer) *link = buffer->next;
     buffer->next = nullptr;
 }
+
+static VkDescriptorSetLayout find_descriptor_set_layout(VkDevice device,
+    VkDescriptorSetLayout layout)
+{
+    for (VkDescriptorSetLayout item = device ? device->descriptor_set_layouts : nullptr;
+         item; item = item->next)
+        if (item == layout) return item;
+    return nullptr;
+}
+
+static VkPipelineLayout find_pipeline_layout(VkDevice device, VkPipelineLayout layout)
+{
+    for (VkPipelineLayout item = device ? device->pipeline_layouts : nullptr;
+         item; item = item->next)
+        if (item == layout) return item;
+    return nullptr;
+}
+
+static void release_descriptor_set_layout(VkDescriptorSetLayout layout,
+    const VkAllocationCallbacks &allocator)
+{
+    if (!layout) return;
+    free_vulkan_array(layout->bindings, allocator);
+    free_vulkan_object(layout, allocator);
+}
+
+static void release_pipeline_layout(VkPipelineLayout layout,
+    const VkAllocationCallbacks &allocator)
+{
+    if (!layout) return;
+    if (layout->set_layouts)
+        for (uint32_t i = 0; i < layout->set_layout_count; ++i)
+            free_vulkan_array(layout->set_layouts[i].bindings, allocator);
+    free_vulkan_array(layout->set_layouts, allocator);
+    free_vulkan_array(layout->push_constant_ranges, allocator);
+    free_vulkan_object(layout, allocator);
+}
+
+static bool valid_core_shader_stages(VkShaderStageFlags stages)
+{
+    if (stages == VK_SHADER_STAGE_ALL) return true;
+    const VkShaderStageFlags core = VK_SHADER_STAGE_VERTEX_BIT |
+        VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT |
+        VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT | VK_SHADER_STAGE_GEOMETRY_BIT |
+        VK_SHADER_STAGE_FRAGMENT_BIT | VK_SHADER_STAGE_COMPUTE_BIT;
+    return (stages & ~core) == 0;
+}
+
+static bool valid_core_descriptor_type(VkDescriptorType type)
+{
+    return type >= VK_DESCRIPTOR_TYPE_SAMPLER &&
+        type <= VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT;
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL create_descriptor_set_layout(VkDevice device,
+    const VkDescriptorSetLayoutCreateInfo *info, const VkAllocationCallbacks *allocator,
+    VkDescriptorSetLayout *out)
+{
+    if (!out) return VK_ERROR_VALIDATION_FAILED;
+    *out = VK_NULL_HANDLE;
+    if (!device || !info || info->sType != VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO ||
+        info->pNext || !layout_allocator_valid(allocator) ||
+        (info->bindingCount && !info->pBindings))
+        return VK_ERROR_VALIDATION_FAILED;
+    if (info->flags)
+        return VK_ERROR_VALIDATION_FAILED;
+    for (uint32_t i = 0; i < info->bindingCount; ++i) {
+        const auto &binding = info->pBindings[i];
+        if (!valid_core_descriptor_type(binding.descriptorType) ||
+            !valid_core_shader_stages(binding.stageFlags))
+            return VK_ERROR_VALIDATION_FAILED;
+        if (binding.descriptorType == VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT &&
+            binding.descriptorCount && binding.stageFlags &&
+            binding.stageFlags != VK_SHADER_STAGE_FRAGMENT_BIT)
+            return VK_ERROR_VALIDATION_FAILED;
+        // The transfer-only profile has no sampler objects. Ignore the member
+        // for other descriptor types as required by Vulkan; reject immutable
+        // sampler state for the two descriptor types where it is meaningful.
+        if ((binding.descriptorType == VK_DESCRIPTOR_TYPE_SAMPLER ||
+             binding.descriptorType == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER) &&
+            binding.pImmutableSamplers)
+            return VK_ERROR_VALIDATION_FAILED;
+    }
+
+    const VkAllocationCallbacks effective_allocator =
+        effective_pipeline_cache_allocator(device, allocator);
+    const VkAllocationCallbacks *layout_allocator = effective_allocator.pfnAllocation
+        ? &effective_allocator : nullptr;
+    auto *layout = allocate_vulkan_object<VkDescriptorSetLayout_T>(layout_allocator,
+        VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
+    if (!layout) return VK_ERROR_OUT_OF_HOST_MEMORY;
+    layout->allocator = effective_allocator;
+    layout->has_explicit_allocator = allocator != nullptr;
+    if (info->bindingCount) {
+        layout->bindings = allocate_vulkan_array<VkDescriptorSetLayoutBinding>(
+            layout_allocator, info->bindingCount);
+        if (!layout->bindings) {
+            release_descriptor_set_layout(layout, layout->allocator);
+            return VK_ERROR_OUT_OF_HOST_MEMORY;
+        }
+        std::memcpy(layout->bindings, info->pBindings,
+            sizeof(*layout->bindings) * info->bindingCount);
+        std::sort(layout->bindings, layout->bindings + info->bindingCount,
+            [](const auto &left, const auto &right) {
+                return left.binding < right.binding;
+            });
+        for (uint32_t i = 0; i < info->bindingCount; ++i) {
+            if (i && layout->bindings[i - 1].binding == layout->bindings[i].binding) {
+                release_descriptor_set_layout(layout, layout->allocator);
+                return VK_ERROR_VALIDATION_FAILED;
+            }
+            layout->bindings[i].pImmutableSamplers = nullptr;
+        }
+    }
+    layout->owner = device;
+    layout->flags = info->flags;
+    layout->binding_count = info->bindingCount;
+    layout->next = device->descriptor_set_layouts;
+    device->descriptor_set_layouts = layout;
+    *out = layout;
+    return VK_SUCCESS;
+}
+
+static VKAPI_ATTR void VKAPI_CALL destroy_descriptor_set_layout(VkDevice device,
+    VkDescriptorSetLayout layout, const VkAllocationCallbacks *allocator)
+{
+    if (!device || !layout) return;
+    VkDescriptorSetLayout found = find_descriptor_set_layout(device, layout);
+    if (!found || !layout_destroy_allocator_valid(found->has_explicit_allocator,
+            allocator)) return;
+    auto **link = &device->descriptor_set_layouts;
+    while (*link != found) link = &(*link)->next;
+    *link = found->next;
+    const VkAllocationCallbacks destroy_allocator = allocator ? *allocator : found->allocator;
+    release_descriptor_set_layout(found, destroy_allocator);
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL create_pipeline_layout(VkDevice device,
+    const VkPipelineLayoutCreateInfo *info, const VkAllocationCallbacks *allocator,
+    VkPipelineLayout *out)
+{
+    if (!out) return VK_ERROR_VALIDATION_FAILED;
+    *out = VK_NULL_HANDLE;
+    if (!device || !info || info->sType != VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO ||
+        info->pNext || !layout_allocator_valid(allocator) ||
+        (info->setLayoutCount && !info->pSetLayouts) ||
+        (info->pushConstantRangeCount && !info->pPushConstantRanges))
+        return VK_ERROR_VALIDATION_FAILED;
+    if (info->flags || info->setLayoutCount > 4)
+        return VK_ERROR_VALIDATION_FAILED;
+    uint64_t descriptors_per_stage[6]{};
+    uint64_t descriptor_buckets[8]{};
+    const VkShaderStageFlags core_stages[] = {
+        VK_SHADER_STAGE_VERTEX_BIT, VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT,
+        VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT, VK_SHADER_STAGE_GEOMETRY_BIT,
+        VK_SHADER_STAGE_FRAGMENT_BIT, VK_SHADER_STAGE_COMPUTE_BIT
+    };
+    VkShaderStageFlags used_push_constant_stages = 0;
+    for (uint32_t i = 0; i < info->pushConstantRangeCount; ++i) {
+        const auto &range = info->pPushConstantRanges[i];
+        if (!valid_core_shader_stages(range.stageFlags) ||
+            !range.size || (range.offset & 3u) || (range.size & 3u) ||
+            range.offset > 128 || range.size > 128 - range.offset)
+            return VK_ERROR_VALIDATION_FAILED;
+        if (range.stageFlags & used_push_constant_stages)
+            return VK_ERROR_VALIDATION_FAILED;
+        used_push_constant_stages |= range.stageFlags;
+    }
+
+    const VkAllocationCallbacks effective_allocator =
+        effective_pipeline_cache_allocator(device, allocator);
+    const VkAllocationCallbacks *layout_allocator = effective_allocator.pfnAllocation
+        ? &effective_allocator : nullptr;
+    auto *layout = allocate_vulkan_object<VkPipelineLayout_T>(layout_allocator,
+        VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
+    if (!layout) return VK_ERROR_OUT_OF_HOST_MEMORY;
+    layout->allocator = effective_allocator;
+    layout->has_explicit_allocator = allocator != nullptr;
+    layout->set_layout_count = info->setLayoutCount;
+    layout->push_constant_range_count = info->pushConstantRangeCount;
+    if (info->setLayoutCount) {
+        layout->set_layouts = allocate_vulkan_array<osvgpu_pipeline_set_layout>(
+            layout_allocator, info->setLayoutCount);
+        if (!layout->set_layouts) {
+            release_pipeline_layout(layout, layout->allocator);
+            return VK_ERROR_OUT_OF_HOST_MEMORY;
+        }
+        std::memset(layout->set_layouts, 0,
+            sizeof(*layout->set_layouts) * info->setLayoutCount);
+        for (uint32_t i = 0; i < info->setLayoutCount; ++i) {
+            VkDescriptorSetLayout source = info->pSetLayouts[i];
+            if (!source) continue;
+            source = find_descriptor_set_layout(device, source);
+            if (!source) {
+                release_pipeline_layout(layout, layout->allocator);
+                return VK_ERROR_VALIDATION_FAILED;
+            }
+            auto &copy = layout->set_layouts[i];
+            copy.binding_count = source->binding_count;
+            for (uint32_t j = 0; j < source->binding_count; ++j) {
+                const auto &binding = source->bindings[j];
+                const uint64_t count = binding.descriptorCount;
+                switch (binding.descriptorType) {
+                case VK_DESCRIPTOR_TYPE_SAMPLER:
+                    descriptor_buckets[0] += count;
+                    break;
+                case VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER:
+                    descriptor_buckets[0] += count;
+                    descriptor_buckets[1] += count;
+                    break;
+                case VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE:
+                case VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER:
+                    descriptor_buckets[1] += count;
+                    break;
+                case VK_DESCRIPTOR_TYPE_STORAGE_IMAGE:
+                case VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER:
+                    descriptor_buckets[2] += count;
+                    break;
+                case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER:
+                    descriptor_buckets[3] += count;
+                    break;
+                case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC:
+                    descriptor_buckets[3] += count;
+                    descriptor_buckets[4] += count;
+                    break;
+                case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER:
+                    descriptor_buckets[5] += count;
+                    break;
+                case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC:
+                    descriptor_buckets[5] += count;
+                    descriptor_buckets[6] += count;
+                    break;
+                case VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT:
+                    descriptor_buckets[7] += count;
+                    break;
+                default:
+                    release_pipeline_layout(layout, layout->allocator);
+                    return VK_ERROR_VALIDATION_FAILED;
+                }
+                for (uint64_t bucket : descriptor_buckets)
+                    if (bucket > 64) {
+                        release_pipeline_layout(layout, layout->allocator);
+                        return VK_ERROR_VALIDATION_FAILED;
+                    }
+                for (size_t stage = 0; binding.descriptorType != VK_DESCRIPTOR_TYPE_SAMPLER &&
+                     stage < 6; ++stage)
+                    if (binding.stageFlags & core_stages[stage]) {
+                        descriptors_per_stage[stage] += binding.descriptorCount;
+                        if (descriptors_per_stage[stage] > 64) {
+                            release_pipeline_layout(layout, layout->allocator);
+                            return VK_ERROR_VALIDATION_FAILED;
+                        }
+                    }
+            }
+            if (copy.binding_count) {
+                copy.bindings = allocate_vulkan_array<VkDescriptorSetLayoutBinding>(
+                    layout_allocator, copy.binding_count);
+                if (!copy.bindings) {
+                    release_pipeline_layout(layout, layout->allocator);
+                    return VK_ERROR_OUT_OF_HOST_MEMORY;
+                }
+                std::memcpy(copy.bindings, source->bindings,
+                    sizeof(*copy.bindings) * copy.binding_count);
+            }
+        }
+    }
+    if (info->pushConstantRangeCount) {
+        layout->push_constant_ranges = allocate_vulkan_array<VkPushConstantRange>(
+            layout_allocator, info->pushConstantRangeCount);
+        if (!layout->push_constant_ranges) {
+            release_pipeline_layout(layout, layout->allocator);
+            return VK_ERROR_OUT_OF_HOST_MEMORY;
+        }
+        std::memcpy(layout->push_constant_ranges, info->pPushConstantRanges,
+            sizeof(*layout->push_constant_ranges) * info->pushConstantRangeCount);
+    }
+    layout->owner = device;
+    layout->flags = info->flags;
+    layout->next = device->pipeline_layouts;
+    device->pipeline_layouts = layout;
+    *out = layout;
+    return VK_SUCCESS;
+}
+
+static VKAPI_ATTR void VKAPI_CALL destroy_pipeline_layout(VkDevice device,
+    VkPipelineLayout layout, const VkAllocationCallbacks *allocator)
+{
+    if (!device || !layout) return;
+    VkPipelineLayout found = find_pipeline_layout(device, layout);
+    if (!found || !layout_destroy_allocator_valid(found->has_explicit_allocator,
+            allocator)) return;
+    auto **link = &device->pipeline_layouts;
+    while (*link != found) link = &(*link)->next;
+    *link = found->next;
+    const VkAllocationCallbacks destroy_allocator = allocator ? *allocator : found->allocator;
+    release_pipeline_layout(found, destroy_allocator);
+}
+
+#ifdef OSVGPU_WDDM_FIXTURE
+extern "C" bool osvgpu_vulkan_fixture_pipeline_layout_state(
+    VkDevice device, VkPipelineLayout layout, uint32_t expected_sets,
+    const VkDescriptorSetLayoutBinding *binding, uint32_t expected_ranges,
+    const VkPushConstantRange *range)
+{
+    VkPipelineLayout found = find_pipeline_layout(device, layout);
+    if (!found || found->set_layout_count != expected_sets ||
+        found->push_constant_range_count != expected_ranges)
+        return false;
+    if (expected_sets && (!binding || found->set_layouts[0].binding_count != 1 ||
+        std::memcmp(found->set_layouts[0].bindings, binding, sizeof(*binding))))
+        return false;
+    if (expected_ranges && (!range || std::memcmp(found->push_constant_ranges,
+        range, sizeof(*range) * expected_ranges)))
+        return false;
+    return true;
+}
+#endif
 
 static VKAPI_ATTR VkResult VKAPI_CALL create_buffer(VkDevice device,
     const VkBufferCreateInfo *info, const VkAllocationCallbacks *allocator, VkBuffer *out)
@@ -3877,6 +4279,16 @@ static VKAPI_ATTR void VKAPI_CALL destroy_device(VkDevice device,
     const VkAllocationCallbacks *)
 {
     if (!device) return;
+    while (device->pipeline_layouts) {
+        VkPipelineLayout layout = device->pipeline_layouts;
+        device->pipeline_layouts = layout->next;
+        release_pipeline_layout(layout, layout->allocator);
+    }
+    while (device->descriptor_set_layouts) {
+        VkDescriptorSetLayout layout = device->descriptor_set_layouts;
+        device->descriptor_set_layouts = layout->next;
+        release_descriptor_set_layout(layout, layout->allocator);
+    }
     VkCommandPool pool = device->command_pools;
     device->command_pools = nullptr;
     while (pool) {
@@ -4166,6 +4578,14 @@ static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL get_device_proc_addr(
         return reinterpret_cast<PFN_vkVoidFunction>(device_wait_idle);
     if (!std::strcmp(name, "vkCreateBuffer"))
         return reinterpret_cast<PFN_vkVoidFunction>(create_buffer);
+    if (!std::strcmp(name, "vkCreateDescriptorSetLayout"))
+        return reinterpret_cast<PFN_vkVoidFunction>(create_descriptor_set_layout);
+    if (!std::strcmp(name, "vkDestroyDescriptorSetLayout"))
+        return reinterpret_cast<PFN_vkVoidFunction>(destroy_descriptor_set_layout);
+    if (!std::strcmp(name, "vkCreatePipelineLayout"))
+        return reinterpret_cast<PFN_vkVoidFunction>(create_pipeline_layout);
+    if (!std::strcmp(name, "vkDestroyPipelineLayout"))
+        return reinterpret_cast<PFN_vkVoidFunction>(destroy_pipeline_layout);
     if (!std::strcmp(name, "vkCreateImage"))
         return reinterpret_cast<PFN_vkVoidFunction>(create_image);
     if (!std::strcmp(name, "vkDestroyImage"))
@@ -4359,6 +4779,10 @@ vk_icdGetInstanceProcAddr(VkInstance instance, const char *name)
     PROC(vkSetEvent, set_event);
     PROC(vkResetEvent, reset_event);
     PROC(vkCreateBuffer, create_buffer);
+    PROC(vkCreateDescriptorSetLayout, create_descriptor_set_layout);
+    PROC(vkDestroyDescriptorSetLayout, destroy_descriptor_set_layout);
+    PROC(vkCreatePipelineLayout, create_pipeline_layout);
+    PROC(vkDestroyPipelineLayout, destroy_pipeline_layout);
     PROC(vkCreateImage, create_image);
     PROC(vkDestroyImage, destroy_image);
     PROC(vkGetImageMemoryRequirements, get_image_memory_requirements);

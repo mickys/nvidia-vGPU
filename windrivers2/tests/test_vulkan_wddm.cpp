@@ -32,6 +32,9 @@ extern "C" void WINAPI osvgpu_vulkan_fixture_submit_debug_utils_message(
     const VkDebugUtilsMessengerCallbackDataEXT *);
 extern "C" VkResult WINAPI osvgpu_vulkan_fixture_create_debug_utils_instance(
     const VkInstanceCreateInfo *, const VkAllocationCallbacks *, VkInstance *);
+extern "C" bool osvgpu_vulkan_fixture_pipeline_layout_state(VkDevice,
+    VkPipelineLayout, uint32_t, const VkDescriptorSetLayoutBinding *, uint32_t,
+    const VkPushConstantRange *);
 
 static constexpr LUID luid{0x12ab3456, -37};
 static std::string trace;
@@ -2320,6 +2323,546 @@ static void test_public_pipeline_caches(PFN_vkGetInstanceProcAddr gipa,
     std::puts("PASS Vulkan pipeline caches: cache-scope allocation, explicit/device/instance allocator precedence, compatible cache data, short reads, merge size, OOM and teardown");
 }
 
+static void test_public_pipeline_layouts(PFN_vkGetInstanceProcAddr gipa,
+    PFN_vkGetDeviceProcAddr gdpa, PFN_vkCreateDevice create_device_api,
+    PFN_vkDestroyDevice destroy_device_api, VkInstance instance,
+    VkPhysicalDevice physical, const VkDeviceCreateInfo &device_info)
+{
+    const auto get_properties = reinterpret_cast<PFN_vkGetPhysicalDeviceProperties>(
+        gipa(instance, "vkGetPhysicalDeviceProperties"));
+    assert(get_properties);
+    VkPhysicalDeviceProperties properties{};
+    get_properties(physical, &properties);
+    assert(properties.apiVersion == VK_API_VERSION_1_0 &&
+        properties.limits.maxBoundDescriptorSets == 4 &&
+        properties.limits.maxPushConstantsSize == 128 &&
+        properties.limits.maxPerStageResources == 64);
+
+    VkDevice device{};
+    assert(create_device_api(physical, &device_info, nullptr, &device) == VK_SUCCESS && device);
+    const auto create_set_layout = reinterpret_cast<PFN_vkCreateDescriptorSetLayout>(
+        gdpa(device, "vkCreateDescriptorSetLayout"));
+    const auto destroy_set_layout = reinterpret_cast<PFN_vkDestroyDescriptorSetLayout>(
+        gdpa(device, "vkDestroyDescriptorSetLayout"));
+    const auto create_pipeline_layout = reinterpret_cast<PFN_vkCreatePipelineLayout>(
+        gdpa(device, "vkCreatePipelineLayout"));
+    const auto destroy_pipeline_layout = reinterpret_cast<PFN_vkDestroyPipelineLayout>(
+        gdpa(device, "vkDestroyPipelineLayout"));
+    assert(create_set_layout && destroy_set_layout && create_pipeline_layout &&
+        destroy_pipeline_layout);
+    const char *names[] = {"vkCreateDescriptorSetLayout", "vkDestroyDescriptorSetLayout",
+        "vkCreatePipelineLayout", "vkDestroyPipelineLayout"};
+    for (const char *name : names) assert(gipa(instance, name) == gdpa(device, name));
+
+    VkDescriptorSetLayoutBinding binding{};
+    binding.binding = 2;
+    binding.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+    binding.descriptorCount = 3;
+    binding.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+    VkDescriptorSetLayoutCreateInfo set_info{};
+    set_info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
+    set_info.bindingCount = 1;
+    set_info.pBindings = &binding;
+
+    VkDescriptorSetLayout rejected = reinterpret_cast<VkDescriptorSetLayout>(
+        static_cast<uintptr_t>(1));
+    assert(create_set_layout(device, &set_info, nullptr, nullptr) ==
+        VK_ERROR_VALIDATION_FAILED);
+    VkDescriptorSetLayoutCreateInfo invalid_set = set_info;
+    invalid_set.sType = VK_STRUCTURE_TYPE_EVENT_CREATE_INFO;
+    assert(create_set_layout(device, &invalid_set, nullptr, &rejected) ==
+        VK_ERROR_VALIDATION_FAILED && !rejected);
+    invalid_set = set_info;
+    invalid_set.pNext = &invalid_set;
+    assert(create_set_layout(device, &invalid_set, nullptr, &rejected) ==
+        VK_ERROR_VALIDATION_FAILED && !rejected);
+    invalid_set = set_info;
+    invalid_set.flags = 1;
+    assert(create_set_layout(device, &invalid_set, nullptr, &rejected) ==
+        VK_ERROR_VALIDATION_FAILED && !rejected);
+    invalid_set = set_info;
+    invalid_set.pBindings = nullptr;
+    assert(create_set_layout(device, &invalid_set, nullptr, &rejected) ==
+        VK_ERROR_VALIDATION_FAILED && !rejected);
+    VkDescriptorSetLayoutBinding duplicate_bindings[] = {binding, binding};
+    invalid_set = set_info;
+    invalid_set.bindingCount = 2;
+    invalid_set.pBindings = duplicate_bindings;
+    assert(create_set_layout(device, &invalid_set, nullptr, &rejected) ==
+        VK_ERROR_VALIDATION_FAILED && !rejected);
+    VkDescriptorSetLayoutBinding immutable = binding;
+    VkSampler sampler = reinterpret_cast<VkSampler>(static_cast<uintptr_t>(1));
+    immutable.descriptorType = VK_DESCRIPTOR_TYPE_SAMPLER;
+    immutable.pImmutableSamplers = &sampler;
+    invalid_set = set_info;
+    invalid_set.pBindings = &immutable;
+    assert(create_set_layout(device, &invalid_set, nullptr, &rejected) ==
+        VK_ERROR_VALIDATION_FAILED && !rejected);
+    VkDescriptorSetLayoutBinding ignored_sampler_member = binding;
+    ignored_sampler_member.pImmutableSamplers = &sampler;
+    invalid_set = set_info;
+    invalid_set.pBindings = &ignored_sampler_member;
+    VkDescriptorSetLayout ignored_sampler_layout{};
+    assert(create_set_layout(device, &invalid_set, nullptr, &ignored_sampler_layout) ==
+        VK_SUCCESS && ignored_sampler_layout);
+    destroy_set_layout(device, ignored_sampler_layout, nullptr);
+
+    VkDescriptorSetLayoutBinding unknown_stage_binding = binding;
+    unknown_stage_binding.stageFlags = 0x40;
+    invalid_set = set_info;
+    invalid_set.pBindings = &unknown_stage_binding;
+    assert(create_set_layout(device, &invalid_set, nullptr, &rejected) ==
+        VK_ERROR_VALIDATION_FAILED && !rejected);
+    VkDescriptorSetLayoutBinding all_stage_binding = binding;
+    all_stage_binding.stageFlags = VK_SHADER_STAGE_ALL;
+    invalid_set = set_info;
+    invalid_set.pBindings = &all_stage_binding;
+    VkDescriptorSetLayout all_stage_layout{};
+    assert(create_set_layout(device, &invalid_set, nullptr, &all_stage_layout) ==
+        VK_SUCCESS && all_stage_layout);
+    destroy_set_layout(device, all_stage_layout, nullptr);
+    VkDescriptorSetLayoutBinding input_attachment = binding;
+    input_attachment.descriptorType = VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT;
+    input_attachment.stageFlags = VK_SHADER_STAGE_VERTEX_BIT;
+    invalid_set = set_info;
+    invalid_set.pBindings = &input_attachment;
+    assert(create_set_layout(device, &invalid_set, nullptr, &rejected) ==
+        VK_ERROR_VALIDATION_FAILED && !rejected);
+    input_attachment.stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
+    invalid_set.pBindings = &input_attachment;
+    VkDescriptorSetLayout input_attachment_layout{};
+    assert(create_set_layout(device, &invalid_set, nullptr, &input_attachment_layout) ==
+        VK_SUCCESS && input_attachment_layout);
+    destroy_set_layout(device, input_attachment_layout, nullptr);
+
+    device_allocator_state set_allocator_state{};
+    VkAllocationCallbacks set_allocator{};
+    set_allocator.pUserData = &set_allocator_state;
+    set_allocator.pfnAllocation = device_allocate;
+    set_allocator.pfnReallocation = device_reallocate;
+    set_allocator.pfnFree = device_free;
+    fail_device_allocation = true;
+    assert(create_set_layout(device, &set_info, &set_allocator, &rejected) ==
+        VK_ERROR_OUT_OF_HOST_MEMORY && !rejected &&
+        set_allocator_state.allocated == 1 && set_allocator_state.freed == 0);
+    fail_device_allocation = false;
+    device_allocation_fail_countdown = 1;
+    assert(create_set_layout(device, &set_info, &set_allocator, &rejected) ==
+        VK_ERROR_OUT_OF_HOST_MEMORY && !rejected &&
+        set_allocator_state.allocated == 3 && set_allocator_state.freed == 1);
+    device_allocation_fail_countdown = -1;
+    VkDescriptorSetLayout set_layout{};
+    assert(create_set_layout(device, &set_info, &set_allocator, &set_layout) ==
+        VK_SUCCESS && set_layout && set_allocator_state.allocated == 5);
+
+    VkPushConstantRange ranges[] = {
+        {VK_SHADER_STAGE_COMPUTE_BIT, 0, 16},
+        {VK_SHADER_STAGE_VERTEX_BIT, 8, 8}
+    };
+    VkPipelineLayoutCreateInfo pipeline_info{};
+    pipeline_info.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+    pipeline_info.setLayoutCount = 1;
+    pipeline_info.pSetLayouts = &set_layout;
+    pipeline_info.pushConstantRangeCount = 2;
+    pipeline_info.pPushConstantRanges = ranges;
+    VkPipelineLayout rejected_pipeline = reinterpret_cast<VkPipelineLayout>(
+        static_cast<uintptr_t>(1));
+    assert(create_pipeline_layout(device, &pipeline_info, nullptr, nullptr) ==
+        VK_ERROR_VALIDATION_FAILED);
+    VkPipelineLayoutCreateInfo invalid_pipeline = pipeline_info;
+    invalid_pipeline.pNext = &invalid_pipeline;
+    assert(create_pipeline_layout(device, &invalid_pipeline, nullptr, &rejected_pipeline) ==
+        VK_ERROR_VALIDATION_FAILED && !rejected_pipeline);
+    invalid_pipeline = pipeline_info;
+    invalid_pipeline.flags = 1;
+    assert(create_pipeline_layout(device, &invalid_pipeline, nullptr, &rejected_pipeline) ==
+        VK_ERROR_VALIDATION_FAILED && !rejected_pipeline);
+    VkPushConstantRange overlapping[] = {
+        {VK_SHADER_STAGE_COMPUTE_BIT, 0, 16},
+        {VK_SHADER_STAGE_COMPUTE_BIT, 8, 8}
+    };
+    invalid_pipeline = pipeline_info;
+    invalid_pipeline.pPushConstantRanges = overlapping;
+    assert(create_pipeline_layout(device, &invalid_pipeline, nullptr, &rejected_pipeline) ==
+        VK_ERROR_VALIDATION_FAILED && !rejected_pipeline);
+    VkPushConstantRange disjoint_same_stage[] = {
+        {VK_SHADER_STAGE_COMPUTE_BIT, 0, 4},
+        {VK_SHADER_STAGE_COMPUTE_BIT, 16, 4}
+    };
+    invalid_pipeline = pipeline_info;
+    invalid_pipeline.pPushConstantRanges = disjoint_same_stage;
+    assert(create_pipeline_layout(device, &invalid_pipeline, nullptr, &rejected_pipeline) ==
+        VK_ERROR_VALIDATION_FAILED && !rejected_pipeline);
+    VkPushConstantRange all_stage_range{VK_SHADER_STAGE_ALL, 0, 4};
+    invalid_pipeline = pipeline_info;
+    invalid_pipeline.pushConstantRangeCount = 1;
+    invalid_pipeline.pPushConstantRanges = &all_stage_range;
+    VkPipelineLayout all_stage_pipeline{};
+    assert(create_pipeline_layout(device, &invalid_pipeline, nullptr,
+        &all_stage_pipeline) == VK_SUCCESS && all_stage_pipeline);
+    destroy_pipeline_layout(device, all_stage_pipeline, nullptr);
+    VkPushConstantRange too_large{VK_SHADER_STAGE_COMPUTE_BIT, 124, 8};
+    invalid_pipeline = pipeline_info;
+    invalid_pipeline.pushConstantRangeCount = 1;
+    invalid_pipeline.pPushConstantRanges = &too_large;
+    assert(create_pipeline_layout(device, &invalid_pipeline, nullptr, &rejected_pipeline) ==
+        VK_ERROR_VALIDATION_FAILED && !rejected_pipeline);
+    VkDescriptorSetLayout empty_sets[5]{};
+    invalid_pipeline = {};
+    invalid_pipeline.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+    invalid_pipeline.setLayoutCount = 5;
+    invalid_pipeline.pSetLayouts = empty_sets;
+    assert(create_pipeline_layout(device, &invalid_pipeline, nullptr, &rejected_pipeline) ==
+        VK_ERROR_VALIDATION_FAILED && !rejected_pipeline);
+    VkPipelineLayout empty_pipeline{};
+    VkPipelineLayoutCreateInfo empty_pipeline_info{};
+    empty_pipeline_info.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+    empty_pipeline_info.setLayoutCount = 1;
+    empty_pipeline_info.pSetLayouts = empty_sets;
+    assert(create_pipeline_layout(device, &empty_pipeline_info, nullptr,
+        &empty_pipeline) == VK_SUCCESS && empty_pipeline);
+    destroy_pipeline_layout(device, empty_pipeline, nullptr);
+
+    VkDescriptorSetLayoutBinding large_binding = binding;
+    large_binding.descriptorCount = 40;
+    VkDescriptorSetLayoutCreateInfo large_set_info = set_info;
+    large_set_info.pBindings = &large_binding;
+    VkDescriptorSetLayout large_sets[2]{};
+    assert(create_set_layout(device, &large_set_info, nullptr, &large_sets[0]) == VK_SUCCESS &&
+        create_set_layout(device, &large_set_info, nullptr, &large_sets[1]) == VK_SUCCESS);
+    invalid_pipeline = {};
+    invalid_pipeline.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+    invalid_pipeline.setLayoutCount = 2;
+    invalid_pipeline.pSetLayouts = large_sets;
+    assert(create_pipeline_layout(device, &invalid_pipeline, nullptr, &rejected_pipeline) ==
+        VK_ERROR_VALIDATION_FAILED && !rejected_pipeline);
+    destroy_set_layout(device, large_sets[0], nullptr);
+    destroy_set_layout(device, large_sets[1], nullptr);
+
+    VkDescriptorSetLayoutBinding aggregate_bindings[2]{};
+    aggregate_bindings[0].binding = 0;
+    aggregate_bindings[0].descriptorType = VK_DESCRIPTOR_TYPE_SAMPLER;
+    aggregate_bindings[0].descriptorCount = 64;
+    aggregate_bindings[0].stageFlags = VK_SHADER_STAGE_VERTEX_BIT;
+    aggregate_bindings[1].binding = 1;
+    aggregate_bindings[1].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+    aggregate_bindings[1].descriptorCount = 64;
+    aggregate_bindings[1].stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
+    VkDescriptorSetLayoutCreateInfo aggregate_info = set_info;
+    aggregate_info.bindingCount = 2;
+    aggregate_info.pBindings = aggregate_bindings;
+    VkDescriptorSetLayout aggregate_set{};
+    assert(create_set_layout(device, &aggregate_info, nullptr, &aggregate_set) ==
+        VK_SUCCESS && aggregate_set);
+    VkPipelineLayoutCreateInfo aggregate_pipeline_info{};
+    aggregate_pipeline_info.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+    aggregate_pipeline_info.setLayoutCount = 1;
+    aggregate_pipeline_info.pSetLayouts = &aggregate_set;
+    VkPipelineLayout aggregate_pipeline{};
+    assert(create_pipeline_layout(device, &aggregate_pipeline_info, nullptr,
+        &aggregate_pipeline) == VK_SUCCESS && aggregate_pipeline);
+    destroy_set_layout(device, aggregate_set, nullptr);
+    destroy_pipeline_layout(device, aggregate_pipeline, nullptr);
+
+    // Static and dynamic uniform buffers both count against the set total;
+    // dynamic buffers also count against the dynamic subset limit.
+    VkDescriptorSetLayoutBinding uniform_kinds[2]{};
+    uniform_kinds[0].binding = 0;
+    uniform_kinds[0].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+    uniform_kinds[0].descriptorCount = 32;
+    uniform_kinds[0].stageFlags = VK_SHADER_STAGE_VERTEX_BIT;
+    uniform_kinds[1].binding = 1;
+    uniform_kinds[1].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC;
+    uniform_kinds[1].descriptorCount = 32;
+    uniform_kinds[1].stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
+    VkDescriptorSetLayoutCreateInfo kinds_info = set_info;
+    kinds_info.bindingCount = 2;
+    kinds_info.pBindings = uniform_kinds;
+    VkDescriptorSetLayout uniform_kinds_layout{};
+    assert(create_set_layout(device, &kinds_info, nullptr, &uniform_kinds_layout) ==
+        VK_SUCCESS && uniform_kinds_layout);
+    VkPipelineLayoutCreateInfo kinds_pipeline_info{};
+    kinds_pipeline_info.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+    kinds_pipeline_info.setLayoutCount = 1;
+    kinds_pipeline_info.pSetLayouts = &uniform_kinds_layout;
+    VkPipelineLayout uniform_kinds_pipeline{};
+    assert(create_pipeline_layout(device, &kinds_pipeline_info, nullptr,
+        &uniform_kinds_pipeline) == VK_SUCCESS && uniform_kinds_pipeline);
+    destroy_set_layout(device, uniform_kinds_layout, nullptr);
+    destroy_pipeline_layout(device, uniform_kinds_pipeline, nullptr);
+
+    // The dynamic limit is a subset cap. A dynamic-only exact-limit layout is
+    // valid, while adding one static descriptor overflows the combined limit
+    // even though the descriptors are visible to different stages.
+    VkDescriptorSetLayoutBinding dynamic_uniform_exact = uniform_kinds[1];
+    dynamic_uniform_exact.descriptorCount = 64;
+    kinds_info.bindingCount = 1;
+    kinds_info.pBindings = &dynamic_uniform_exact;
+    VkDescriptorSetLayout dynamic_uniform_layout{};
+    assert(create_set_layout(device, &kinds_info, nullptr, &dynamic_uniform_layout) ==
+        VK_SUCCESS && dynamic_uniform_layout);
+    kinds_pipeline_info.pSetLayouts = &dynamic_uniform_layout;
+    VkPipelineLayout dynamic_uniform_pipeline{};
+    assert(create_pipeline_layout(device, &kinds_pipeline_info, nullptr,
+        &dynamic_uniform_pipeline) == VK_SUCCESS && dynamic_uniform_pipeline);
+    destroy_set_layout(device, dynamic_uniform_layout, nullptr);
+    destroy_pipeline_layout(device, dynamic_uniform_pipeline, nullptr);
+    uniform_kinds[0].descriptorCount = 1;
+    uniform_kinds[1].descriptorCount = 64;
+    kinds_info.bindingCount = 2;
+    kinds_info.pBindings = uniform_kinds;
+    VkDescriptorSetLayout uniform_overflow_layout{};
+    assert(create_set_layout(device, &kinds_info, nullptr, &uniform_overflow_layout) ==
+        VK_SUCCESS && uniform_overflow_layout);
+    kinds_pipeline_info.pSetLayouts = &uniform_overflow_layout;
+    VkPipelineLayout rejected_combined_total = reinterpret_cast<VkPipelineLayout>(
+        static_cast<uintptr_t>(1));
+    assert(create_pipeline_layout(device, &kinds_pipeline_info, nullptr,
+        &rejected_combined_total) == VK_ERROR_VALIDATION_FAILED &&
+        !rejected_combined_total);
+    destroy_set_layout(device, uniform_overflow_layout, nullptr);
+
+    VkDescriptorSetLayoutBinding storage_kinds[2]{};
+    storage_kinds[0].binding = 0;
+    storage_kinds[0].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+    storage_kinds[0].descriptorCount = 32;
+    storage_kinds[0].stageFlags = VK_SHADER_STAGE_VERTEX_BIT;
+    storage_kinds[1].binding = 1;
+    storage_kinds[1].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC;
+    storage_kinds[1].descriptorCount = 32;
+    storage_kinds[1].stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
+    kinds_info.pBindings = storage_kinds;
+    VkDescriptorSetLayout storage_kinds_layout{};
+    assert(create_set_layout(device, &kinds_info, nullptr, &storage_kinds_layout) ==
+        VK_SUCCESS && storage_kinds_layout);
+    kinds_pipeline_info.pSetLayouts = &storage_kinds_layout;
+    VkPipelineLayout storage_kinds_pipeline{};
+    assert(create_pipeline_layout(device, &kinds_pipeline_info, nullptr,
+        &storage_kinds_pipeline) == VK_SUCCESS && storage_kinds_pipeline);
+    destroy_set_layout(device, storage_kinds_layout, nullptr);
+    destroy_pipeline_layout(device, storage_kinds_pipeline, nullptr);
+
+    VkDescriptorSetLayoutBinding dynamic_storage_exact = storage_kinds[1];
+    dynamic_storage_exact.descriptorCount = 64;
+    kinds_info.bindingCount = 1;
+    kinds_info.pBindings = &dynamic_storage_exact;
+    VkDescriptorSetLayout dynamic_storage_layout{};
+    assert(create_set_layout(device, &kinds_info, nullptr, &dynamic_storage_layout) ==
+        VK_SUCCESS && dynamic_storage_layout);
+    kinds_pipeline_info.pSetLayouts = &dynamic_storage_layout;
+    VkPipelineLayout dynamic_storage_pipeline{};
+    assert(create_pipeline_layout(device, &kinds_pipeline_info, nullptr,
+        &dynamic_storage_pipeline) == VK_SUCCESS && dynamic_storage_pipeline);
+    destroy_set_layout(device, dynamic_storage_layout, nullptr);
+    destroy_pipeline_layout(device, dynamic_storage_pipeline, nullptr);
+    storage_kinds[0].descriptorCount = 1;
+    storage_kinds[1].descriptorCount = 64;
+    kinds_info.bindingCount = 2;
+    kinds_info.pBindings = storage_kinds;
+    VkDescriptorSetLayout storage_overflow_layout{};
+    assert(create_set_layout(device, &kinds_info, nullptr, &storage_overflow_layout) ==
+        VK_SUCCESS && storage_overflow_layout);
+    kinds_pipeline_info.pSetLayouts = &storage_overflow_layout;
+    rejected_combined_total = reinterpret_cast<VkPipelineLayout>(static_cast<uintptr_t>(1));
+    assert(create_pipeline_layout(device, &kinds_pipeline_info, nullptr,
+        &rejected_combined_total) == VK_ERROR_VALIDATION_FAILED &&
+        !rejected_combined_total);
+    destroy_set_layout(device, storage_overflow_layout, nullptr);
+
+    // Sampler-only descriptors do not count toward maxPerStageResources.
+    VkDescriptorSetLayoutBinding sampler_and_buffer[2]{};
+    sampler_and_buffer[0].binding = 0;
+    sampler_and_buffer[0].descriptorType = VK_DESCRIPTOR_TYPE_SAMPLER;
+    sampler_and_buffer[0].descriptorCount = 64;
+    sampler_and_buffer[0].stageFlags = VK_SHADER_STAGE_VERTEX_BIT;
+    sampler_and_buffer[1].binding = 1;
+    sampler_and_buffer[1].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+    sampler_and_buffer[1].descriptorCount = 1;
+    sampler_and_buffer[1].stageFlags = VK_SHADER_STAGE_VERTEX_BIT;
+    kinds_info.pBindings = sampler_and_buffer;
+    VkDescriptorSetLayout sampler_resource_layout{};
+    assert(create_set_layout(device, &kinds_info, nullptr, &sampler_resource_layout) ==
+        VK_SUCCESS && sampler_resource_layout);
+    kinds_pipeline_info.pSetLayouts = &sampler_resource_layout;
+    VkPipelineLayout sampler_resource_pipeline{};
+    assert(create_pipeline_layout(device, &kinds_pipeline_info, nullptr,
+        &sampler_resource_pipeline) == VK_SUCCESS && sampler_resource_pipeline);
+    destroy_set_layout(device, sampler_resource_layout, nullptr);
+    destroy_pipeline_layout(device, sampler_resource_pipeline, nullptr);
+
+    VkDevice other_device{};
+    assert(create_device_api(physical, &device_info, nullptr, &other_device) == VK_SUCCESS &&
+        other_device);
+    const auto other_create_pipeline = reinterpret_cast<PFN_vkCreatePipelineLayout>(
+        gdpa(other_device, "vkCreatePipelineLayout"));
+    assert(other_create_pipeline && other_create_pipeline(other_device, &pipeline_info,
+        nullptr, &rejected_pipeline) == VK_ERROR_VALIDATION_FAILED && !rejected_pipeline);
+    destroy_device_api(other_device, nullptr);
+
+    device_allocator_state pipeline_allocator_state{};
+    VkAllocationCallbacks pipeline_allocator{};
+    pipeline_allocator.pUserData = &pipeline_allocator_state;
+    pipeline_allocator.pfnAllocation = device_allocate;
+    pipeline_allocator.pfnReallocation = device_reallocate;
+    pipeline_allocator.pfnFree = device_free;
+    device_allocation_fail_countdown = 3;
+    assert(create_pipeline_layout(device, &pipeline_info, &pipeline_allocator,
+        &rejected_pipeline) == VK_ERROR_OUT_OF_HOST_MEMORY && !rejected_pipeline &&
+        pipeline_allocator_state.allocated == 4 && pipeline_allocator_state.freed == 3);
+    device_allocation_fail_countdown = -1;
+    VkPipelineLayout pipeline_layout{};
+    assert(create_pipeline_layout(device, &pipeline_info, &pipeline_allocator,
+        &pipeline_layout) == VK_SUCCESS && pipeline_layout &&
+        pipeline_allocator_state.allocated == 8);
+    VkDescriptorSetLayoutBinding copied_binding = binding;
+    assert(osvgpu_vulkan_fixture_pipeline_layout_state(device, pipeline_layout, 1,
+        &copied_binding, 2, ranges));
+
+    device_allocator_state compatible_allocator_state{};
+    VkAllocationCallbacks compatible_allocator{};
+    compatible_allocator.pUserData = &compatible_allocator_state;
+    compatible_allocator.pfnAllocation = compatible_device_allocate;
+    compatible_allocator.pfnReallocation = compatible_device_reallocate;
+    compatible_allocator.pfnFree = compatible_device_free;
+    destroy_set_layout(device, set_layout, nullptr);
+    assert(set_allocator_state.freed == 1);
+    destroy_set_layout(device, set_layout, &compatible_allocator);
+    assert(set_allocator_state.freed == 1 && compatible_allocator_state.freed == 2);
+    // Pipeline layout owns copied binding/range state and no longer depends on
+    // the descriptor set layout handle after creation.
+    assert(osvgpu_vulkan_fixture_pipeline_layout_state(device, pipeline_layout, 1,
+        &copied_binding, 2, ranges));
+    destroy_pipeline_layout(device, pipeline_layout, nullptr);
+    assert(pipeline_allocator_state.freed == 3);
+    destroy_pipeline_layout(device, pipeline_layout, &compatible_allocator);
+    assert(pipeline_allocator_state.freed == 3 && compatible_allocator_state.freed == 6);
+    destroy_set_layout(device, VK_NULL_HANDLE, nullptr);
+    destroy_pipeline_layout(device, VK_NULL_HANDLE, nullptr);
+    VkDescriptorSetLayout retained_layout{};
+    assert(create_set_layout(device, &set_info, &set_allocator, &retained_layout) ==
+        VK_SUCCESS && set_allocator_state.allocated == 7);
+    pipeline_info.pSetLayouts = &retained_layout;
+    VkPipelineLayout retained_pipeline{};
+    assert(create_pipeline_layout(device, &pipeline_info, &pipeline_allocator,
+        &retained_pipeline) == VK_SUCCESS && pipeline_allocator_state.allocated == 12);
+    destroy_device_api(device, nullptr);
+    assert(set_allocator_state.freed == 3 && pipeline_allocator_state.freed == 7);
+
+    // Null per-object allocators inherit the device allocator. A non-null
+    // destroy allocator is invalid when creation used null, even though the
+    // object storage itself came from the inherited allocator.
+    device_allocator_state inherited_device_state{};
+    VkAllocationCallbacks inherited_device_allocator{};
+    inherited_device_allocator.pUserData = &inherited_device_state;
+    inherited_device_allocator.pfnAllocation = device_allocate;
+    inherited_device_allocator.pfnReallocation = device_reallocate;
+    inherited_device_allocator.pfnFree = device_free;
+    VkDevice inherited_device{};
+    assert(create_device_api(physical, &device_info, &inherited_device_allocator,
+        &inherited_device) == VK_SUCCESS && inherited_device);
+    auto inherited_create_set = reinterpret_cast<PFN_vkCreateDescriptorSetLayout>(
+        gdpa(inherited_device, "vkCreateDescriptorSetLayout"));
+    auto inherited_destroy_set = reinterpret_cast<PFN_vkDestroyDescriptorSetLayout>(
+        gdpa(inherited_device, "vkDestroyDescriptorSetLayout"));
+    auto inherited_create_pipeline = reinterpret_cast<PFN_vkCreatePipelineLayout>(
+        gdpa(inherited_device, "vkCreatePipelineLayout"));
+    auto inherited_destroy_pipeline = reinterpret_cast<PFN_vkDestroyPipelineLayout>(
+        gdpa(inherited_device, "vkDestroyPipelineLayout"));
+    const UINT inherited_device_allocs = inherited_device_state.allocated;
+    const UINT inherited_device_frees = inherited_device_state.freed;
+    VkDescriptorSetLayout inherited_set{};
+    assert(inherited_create_set(inherited_device, &set_info, nullptr, &inherited_set) ==
+        VK_SUCCESS && inherited_set &&
+        inherited_device_state.allocated == inherited_device_allocs + 2);
+    inherited_destroy_set(inherited_device, inherited_set, &compatible_allocator);
+    VkPipelineLayoutCreateInfo inherited_pipeline_info{};
+    inherited_pipeline_info.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+    inherited_pipeline_info.setLayoutCount = 1;
+    inherited_pipeline_info.pSetLayouts = &inherited_set;
+    VkPipelineLayout inherited_pipeline{};
+    assert(inherited_create_pipeline(inherited_device, &inherited_pipeline_info, nullptr,
+        &inherited_pipeline) == VK_SUCCESS && inherited_pipeline &&
+        inherited_device_state.allocated == inherited_device_allocs + 5);
+    inherited_destroy_pipeline(inherited_device, inherited_pipeline,
+        &compatible_allocator);
+    assert(osvgpu_vulkan_fixture_pipeline_layout_state(inherited_device,
+        inherited_pipeline, 1, &binding, 0, nullptr) &&
+        inherited_device_state.freed == inherited_device_frees);
+    inherited_destroy_set(inherited_device, inherited_set, nullptr);
+    inherited_destroy_pipeline(inherited_device, inherited_pipeline, nullptr);
+    assert(inherited_device_state.freed == inherited_device_frees + 5);
+    destroy_device_api(inherited_device, &inherited_device_allocator);
+    assert(inherited_device_state.freed == inherited_device_frees + 6);
+
+    // With no device allocator, null object allocators inherit the instance
+    // allocator and retain the same explicit-vs-null destruction contract.
+    device_allocator_state inherited_instance_state{};
+    VkAllocationCallbacks inherited_instance_allocator{};
+    inherited_instance_allocator.pUserData = &inherited_instance_state;
+    inherited_instance_allocator.pfnAllocation = device_allocate;
+    inherited_instance_allocator.pfnReallocation = device_reallocate;
+    inherited_instance_allocator.pfnFree = device_free;
+    auto create_instance = reinterpret_cast<PFN_vkCreateInstance>(
+        gipa(VK_NULL_HANDLE, "vkCreateInstance"));
+    auto enumerate_adapter = reinterpret_cast<VkResult (VKAPI_PTR *)(
+        VkInstance, LUID, uint32_t *, VkPhysicalDevice *)>(
+            gipa(VK_NULL_HANDLE, "vk_icdEnumerateAdapterPhysicalDevices"));
+    assert(create_instance && enumerate_adapter);
+    VkInstanceCreateInfo inherited_instance_info{};
+    inherited_instance_info.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
+    VkInstance inherited_instance{};
+    assert(create_instance(&inherited_instance_info, &inherited_instance_allocator,
+        &inherited_instance) == VK_SUCCESS && inherited_instance &&
+        inherited_instance_state.allocated == 1);
+    uint32_t inherited_physical_count = 1;
+    VkPhysicalDevice inherited_physical{};
+    assert(enumerate_adapter(inherited_instance, luid, &inherited_physical_count,
+        &inherited_physical) == VK_SUCCESS && inherited_physical_count == 1 &&
+        inherited_physical);
+    VkDevice instance_inherited_device{};
+    assert(create_device_api(inherited_physical, &device_info, nullptr,
+        &instance_inherited_device) == VK_SUCCESS && instance_inherited_device);
+    inherited_create_set = reinterpret_cast<PFN_vkCreateDescriptorSetLayout>(
+        gdpa(instance_inherited_device, "vkCreateDescriptorSetLayout"));
+    inherited_destroy_set = reinterpret_cast<PFN_vkDestroyDescriptorSetLayout>(
+        gdpa(instance_inherited_device, "vkDestroyDescriptorSetLayout"));
+    inherited_create_pipeline = reinterpret_cast<PFN_vkCreatePipelineLayout>(
+        gdpa(instance_inherited_device, "vkCreatePipelineLayout"));
+    inherited_destroy_pipeline = reinterpret_cast<PFN_vkDestroyPipelineLayout>(
+        gdpa(instance_inherited_device, "vkDestroyPipelineLayout"));
+    const UINT inherited_instance_allocs = inherited_instance_state.allocated;
+    const UINT inherited_instance_frees = inherited_instance_state.freed;
+    VkDescriptorSetLayout instance_inherited_set{};
+    assert(inherited_create_set(instance_inherited_device, &set_info, nullptr,
+        &instance_inherited_set) == VK_SUCCESS && instance_inherited_set &&
+        inherited_instance_state.allocated == inherited_instance_allocs + 2);
+    inherited_destroy_set(instance_inherited_device, instance_inherited_set,
+        &compatible_allocator);
+    inherited_pipeline_info.pSetLayouts = &instance_inherited_set;
+    VkPipelineLayout instance_inherited_pipeline{};
+    assert(inherited_create_pipeline(instance_inherited_device, &inherited_pipeline_info,
+        nullptr, &instance_inherited_pipeline) == VK_SUCCESS && instance_inherited_pipeline &&
+        inherited_instance_state.allocated == inherited_instance_allocs + 5);
+    inherited_destroy_pipeline(instance_inherited_device, instance_inherited_pipeline,
+        &compatible_allocator);
+    assert(osvgpu_vulkan_fixture_pipeline_layout_state(instance_inherited_device,
+        instance_inherited_pipeline, 1, &binding, 0, nullptr) &&
+        inherited_instance_state.freed == inherited_instance_frees);
+    inherited_destroy_set(instance_inherited_device, instance_inherited_set, nullptr);
+    inherited_destroy_pipeline(instance_inherited_device, instance_inherited_pipeline,
+        nullptr);
+    assert(inherited_instance_state.freed == inherited_instance_frees + 5);
+    destroy_device_api(instance_inherited_device, nullptr);
+    auto destroy_instance = reinterpret_cast<PFN_vkDestroyInstance>(
+        gipa(inherited_instance, "vkDestroyInstance"));
+    assert(destroy_instance);
+    destroy_instance(inherited_instance, &inherited_instance_allocator);
+    assert(inherited_instance_state.freed == inherited_instance_frees + 6);
+
+    std::puts("PASS Vulkan descriptor/pipeline layouts: dispatch, copied bindings and push ranges, early input-layout destruction, limits, validation, allocator rollback/compatibility and ownership");
+}
+
+
 static void test_public_linear_images(PFN_vkGetInstanceProcAddr gipa,
     PFN_vkGetDeviceProcAddr gdpa, PFN_vkCreateDevice create_device_api,
     PFN_vkDestroyDevice destroy_device_api, VkInstance instance,
@@ -3387,6 +3930,8 @@ int main()
     test_public_host_events(gipa, gdpa, create_device_api, destroy_device_for_memory,
         instance, physical, device_info);
     test_public_pipeline_caches(gipa, gdpa, create_device_api, destroy_device_for_memory,
+        instance, physical, device_info);
+    test_public_pipeline_layouts(gipa, gdpa, create_device_api, destroy_device_for_memory,
         instance, physical, device_info);
     VkDevice vk_device{};
     queue_info.queueFamilyIndex = 1;
