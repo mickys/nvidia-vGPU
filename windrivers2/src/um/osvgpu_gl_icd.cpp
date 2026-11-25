@@ -5136,10 +5136,21 @@ bool tex_level_parameter(GLenum target, GLint level, GLenum name, GLint &result)
     case GL_TEXTURE_WIDTH: result = extent.width; break;
     case GL_TEXTURE_HEIGHT: result = extent.height; break;
     case GL_TEXTURE_INTERNAL_FORMAT: result = extent.format; break;
-    case GL_TEXTURE_BORDER: case GL_TEXTURE_LUMINANCE_SIZE: case GL_TEXTURE_INTENSITY_SIZE:
-        result = 0; break;
-    case GL_TEXTURE_ALPHA_SIZE: result = extent.width && (extent.format == GL_RGBA || extent.format == GL_RGBA8 || extent.format == 4) ? 8 : 0; break;
-    default: result = extent.width ? 8 : 0; break;
+    case GL_TEXTURE_BORDER: result = 0; break;
+    default: {
+        GLenum logical = extent.format == 1 ? GL_LUMINANCE : extent.format == 2 ? GL_LUMINANCE_ALPHA :
+            extent.format == 3 ? GL_RGB : extent.format == 4 ? GL_RGBA :
+            copy_texture_base_format(static_cast<GLint>(extent.format));
+        const bool component =
+            ((name == GL_TEXTURE_RED_SIZE || name == GL_TEXTURE_GREEN_SIZE || name == GL_TEXTURE_BLUE_SIZE) &&
+             (logical == GL_RGB || logical == GL_RGBA)) ||
+            (name == GL_TEXTURE_ALPHA_SIZE && (logical == GL_ALPHA || logical == GL_LUMINANCE_ALPHA || logical == GL_RGBA)) ||
+            (name == GL_TEXTURE_LUMINANCE_SIZE && (logical == GL_LUMINANCE || logical == GL_LUMINANCE_ALPHA)) ||
+            (name == GL_TEXTURE_INTENSITY_SIZE && logical == GL_INTENSITY);
+        // The current storage provides eight bits for each logical component.
+        result = extent.width && component ? 8 : 0;
+        break;
+    }
     }
     return true;
 }

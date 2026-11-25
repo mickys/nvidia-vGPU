@@ -918,6 +918,10 @@ opencl-unload-windows: opencl-discovery-windows
 $(BUILD)/production_gl_fragment.h: tools/extract_gl_fragment.py src/um/osvgpu_gl_icd.cpp
 	python3 -B tools/extract_gl_fragment.py --source src/um/osvgpu_gl_icd.cpp --output $@
 
+$(BUILD)/test_gl_texlevel_components.exe: tests/test_gl_texlevel_components.cpp src/um/osvgpu_gl_icd.cpp src/um/osvgpu_gl_icd_abi.h
+	mkdir -p "$(BUILD)"
+	$(WINCXX) -std=c++17 -O2 -Wall -Wextra -Werror -Wno-cast-function-type -static -o "$@" "$<" -ld3d11 -ldxgi -ldxguid -lgdi32 -luser32
+
 $(BUILD)/test_gl_fragment_compile.exe: tests/test_gl_fragment_compile.cpp src/um/osvgpu_gl_icd.cpp src/um/osvgpu_gl_icd_abi.h $(BUILD)/production_gl_fragment.h
 	$(WINCXX) -std=c++17 -Wall -Wextra -Werror -Wno-cast-function-type -static -fno-exceptions -fno-rtti -I$(BUILD) -o $@ $< -ld3d11 -ldxgi -lgdi32 -ldxguid
 
