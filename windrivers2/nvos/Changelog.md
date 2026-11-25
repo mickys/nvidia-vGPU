@@ -1,5 +1,13 @@
 # Changelog
 
+## OpenGL · selection state and clipped-polygon culling
+
+Commit timestamp: 2026-11-25T12:26:10+02:00 · 2026-11-25 12:26:10 EET (UTC+02:00) · `762b27e`
+
+Implemented GL_SELECT hit-record processing and the selection name stack with bounded records, depth conversion, overflow, zero/null buffer registration, display-list timing, clipped-polygon facing and culling. The selection path remains CPU-only and avoids the backend. Production Werror and fourteen fixture Werror builds/replays passed; the culling matrix covered twelve crossing-eye cases plus an uncull control, and the preserved pre-fix negative control detected the defect. Six public entry points remain Partial. GL_FEEDBACK is unfinished; native/public ICD routing and GPU behavior are unqualified.
+
+Exact patch 2257a4531e47b3e933b8671cdf6a64c40dbc339bcf187ab2362ada9e13295185; independent review plan5-selection-cull-review-202. The prior native CPU receipt from patch 177 applies only to its older source tree and is not evidence for this change.
+
 ## OpenGL · ClearAccum state and display-list behavior
 
 Commit timestamp: 2026-11-25T11:58:09+02:00 · 2026-11-25 11:58:09 EET (UTC+02:00) · `79805e0`

@@ -685,6 +685,41 @@
       "api": "OpenGL",
       "name": "GL 1.1 ClearAccum internal CPU state",
       "description": "Internal CPU state fixtures passed ClearAccum default/query/clamp/context isolation, list capture/replay, GL_ACCUM_BUFFER_BIT restore, Begin nonmutation, null-context and absent-buffer Clear controls. Current-source ClearAccum/width/point/line fixture builds and replays passed. No accumulation arithmetic or attachments were tested; native Windows, public ICD and GPU behavior remain unverified."
+    },
+    {
+      "api": "OpenGL",
+      "name": "glSelectBuffer",
+      "description": "glSelectBuffer stores bounded client selection-buffer registration, including defined zero-size and null-pointer cases. The current result is CPU/Wine state evidence only; this does not qualify native/public ICD routing or backend pixels. Function status remains Partial."
+    },
+    {
+      "api": "OpenGL",
+      "name": "glRenderMode",
+      "description": "glRenderMode supports CPU selection hit records, name-stack snapshots, depth range conversion, overflow accounting and list timing. CPU/Wine state evidence only; rendering/feedback backend behavior remains outside this result. Function status remains Partial."
+    },
+    {
+      "api": "OpenGL",
+      "name": "glInitNames",
+      "description": "glInitNames initializes the CPU selection name stack and preserves the reviewed list semantics. Native/public ICD and backend qualification remain open. Function status remains Partial."
+    },
+    {
+      "api": "OpenGL",
+      "name": "glLoadName",
+      "description": "glLoadName replaces the current selection name with CPU validation and display-list behavior. Native/public ICD and backend qualification remain open. Function status remains Partial."
+    },
+    {
+      "api": "OpenGL",
+      "name": "glPopName",
+      "description": "glPopName updates the CPU selection name stack with underflow and display-list handling. Native/public ICD and backend qualification remain open. Function status remains Partial."
+    },
+    {
+      "api": "OpenGL",
+      "name": "glPushName",
+      "description": "glPushName updates the CPU selection name stack with overflow and display-list handling. Native/public ICD and backend qualification remain open. Function status remains Partial."
+    },
+    {
+      "api": "OpenGL",
+      "name": "GL 1.1 selection internal CPU behavior",
+      "description": "Internal selection CPU fixtures passed bounded hit records, name-stack snapshots, depth conversion, clip/cull behavior, overflow, zero-size/null registration, display-list timing and no-backend selection. Fourteen Werror fixture builds and fourteen Wine replays passed; the cross-eye culling matrix covered twelve cases plus an uncull control, and the preserved pre-fix negative control detected the regression. No current native/public ICD or GPU claim. GL_FEEDBACK remains unfinished."
     }
   ]
 }
