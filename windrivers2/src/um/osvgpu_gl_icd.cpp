@@ -352,7 +352,7 @@ enum class TextureMode : unsigned { none, modulate, decal, replace_rgba, replace
 
 using StipplePattern = std::array<GLuint, 32>;
 
-enum class ListOp { line_stipple, front_face, depth_range, polygon_offset, polygon_mode, point_size, line_width, edge_flag, polygon_stipple, begin, end, vertex, rectangle, raster_position, bitmap, translate, normal, color, material, shade, call, call_offset, list_base, enable, disable, alpha_func, blend_func, logic_op, init_names, load_name, pop_name, push_name, pass_through, draw_pixels, copy_pixels,
+enum class ListOp { viewport, line_stipple, front_face, depth_range, polygon_offset, polygon_mode, point_size, line_width, edge_flag, polygon_stipple, begin, end, vertex, rectangle, raster_position, bitmap, translate, normal, color, material, shade, call, call_offset, list_base, enable, disable, alpha_func, blend_func, logic_op, init_names, load_name, pop_name, push_name, pass_through, draw_pixels, copy_pixels,
                     tex_coord, bind_texture, tex_env, texture_upload, array_draw, fog, hint,
                     fog_coord, push_attrib, pop_attrib, color_material, light_model, light, clip_plane, tex_gen_mode, tex_gen_plane,
                     copy_texture_image, copy_texture_subimage,
@@ -733,6 +733,10 @@ std::array<EvaluatorMap2, ARRAYSIZE(map2_components)> initial_maps2()
 
 struct ServerAttrib {
     std::array<GLenum, 5> hints;
+    bool viewport_set, normalize, cull;
+    GLint viewport_x, viewport_y;
+    GLsizei viewport_width, viewport_height;
+    GLenum matrix_mode, cull_face, front_face;
     GLfloat color_clear_value[4];
     bool blend, color_logic_op, index_logic_op;
     GLenum blend_src, blend_dst, logic_op;
@@ -6377,6 +6381,11 @@ void APIENTRY viewport(GLint x, GLint y, GLsizei width, GLsizei height)
         set_error(GL_INVALID_VALUE);
         return;
     }
+    ListCommand command{ListOp::viewport};
+    command.plane[0] = x; command.plane[1] = y;
+    command.plane[2] = width; command.plane[3] = height;
+    if (record_list_command(std::move(command)))
+        return;
     current->viewport_set = true;
     current->viewport_x = x;
     current->viewport_y = y;
@@ -9941,8 +9950,12 @@ void APIENTRY push_attrib(GLbitfield mask)
     }
     if (mask & GL_LIST_BIT)
         saved.list_base = current->list_base;
-    if (mask & GL_VIEWPORT_BIT)
+    if (mask & GL_VIEWPORT_BIT) {
         saved.depth_range = current->depth_range;
+        saved.viewport_set = current->viewport_set;
+        saved.viewport_x = current->viewport_x; saved.viewport_y = current->viewport_y;
+        saved.viewport_width = current->viewport_width; saved.viewport_height = current->viewport_height;
+    }
     if (mask & GL_POLYGON_STIPPLE_BIT)
         saved.stipple = current->stipple;
     if (mask & GL_LINE_BIT) {
@@ -9952,6 +9965,7 @@ void APIENTRY push_attrib(GLbitfield mask)
         saved.line_width = current->line_width;
     }
     if (mask & GL_POLYGON_BIT) {
+        saved.cull = current->cull; saved.cull_face = current->cull_face; saved.front_face = current->front_face;
         saved.stipple_enabled = current->stipple_enabled;
         saved.polygon_offset = current->polygon_offset;
         std::copy_n(current->polygon_mode, 2, saved.polygon_mode);
@@ -9995,6 +10009,7 @@ void APIENTRY push_attrib(GLbitfield mask)
         std::copy_n(current->texture_env_color, 4, saved.texture_env_color);
     }
     if (mask & GL_TRANSFORM_BIT) {
+        saved.matrix_mode = current->matrix_mode; saved.normalize = current->normalize;
         memcpy(saved.eye_plane, current->eye_plane, sizeof(saved.eye_plane));
         memcpy(saved.clip_plane_enabled, current->clip_plane_enabled,
                sizeof(saved.clip_plane_enabled));
@@ -10056,8 +10071,12 @@ void APIENTRY pop_attrib()
     }
     if (saved.mask & GL_LIST_BIT)
         current->list_base = saved.list_base;
-    if (saved.mask & GL_VIEWPORT_BIT)
+    if (saved.mask & GL_VIEWPORT_BIT) {
         current->depth_range = saved.depth_range;
+        current->viewport_set = saved.viewport_set;
+        current->viewport_x = saved.viewport_x; current->viewport_y = saved.viewport_y;
+        current->viewport_width = saved.viewport_width; current->viewport_height = saved.viewport_height;
+    }
     if (saved.mask & GL_POLYGON_STIPPLE_BIT)
         current->stipple = saved.stipple;
     if (saved.mask & GL_LINE_BIT) {
@@ -10067,6 +10086,7 @@ void APIENTRY pop_attrib()
         current->line_width = saved.line_width;
     }
     if (saved.mask & GL_POLYGON_BIT) {
+        current->cull = saved.cull; current->cull_face = saved.cull_face; current->front_face = saved.front_face;
         current->stipple_enabled = saved.stipple_enabled;
         current->set_polygon_offset(saved.polygon_offset.factor, saved.polygon_offset.units);
         current->polygon_offset.enabled = saved.polygon_offset.enabled;
@@ -10115,6 +10135,7 @@ void APIENTRY pop_attrib()
         std::copy_n(saved.texture_env_color, 4, current->texture_env_color);
     }
     if (saved.mask & GL_TRANSFORM_BIT) {
+        current->matrix_mode = saved.matrix_mode; current->normalize = saved.normalize;
         memcpy(current->eye_plane, saved.eye_plane, sizeof(saved.eye_plane));
         memcpy(current->clip_plane_enabled, saved.clip_plane_enabled,
                sizeof(saved.clip_plane_enabled));
@@ -10188,6 +10209,10 @@ void replay_list(GLuint name)
         const auto &command = list->commands[i];
         const auto *v = command.values;
         switch (command.op) {
+        case ListOp::viewport:
+            viewport(static_cast<GLint>(command.plane[0]), static_cast<GLint>(command.plane[1]),
+                     static_cast<GLsizei>(command.plane[2]), static_cast<GLsizei>(command.plane[3]));
+            break;
         case ListOp::line_stipple: line_stipple(static_cast<GLint>(command.first), static_cast<GLushort>(command.second)); break;
         case ListOp::polygon_offset: polygon_offset(v[0], v[1]); break;
         case ListOp::front_face: front_face(command.first); break;
