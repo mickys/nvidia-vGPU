@@ -1210,6 +1210,16 @@
       "api": "Vulkan",
       "name": "vkMergePipelineCaches",
       "description": "Controlled WDDM callback fixture passed cache ownership/source validation, opaque payload merge and deduplication, OOM atomicity, and the a/b/ab overlap case with exact copied length and output canaries. The test injects fixture bytes; it is not a pipeline workload or native-entry test. Public physical-device enumeration remains zero; pipeline compilation and native KMD, guest, application and GPU qualification remain open."
+    },
+    {
+      "api": "Vulkan",
+      "name": "vkCreateShaderModule",
+      "description": "Controlled WDDM callback fixture passed device/instance dispatch, create-info validation, copied SPIR-V byte ownership after caller mutation, allocation failures and rollback, and allocator-scope behavior across all five Vulkan allocation scopes. A separately attributable supplemental check extracted all 92 fixture words, packed them little-endian, and passed spirv-val --target-env vulkan1.0 (exit 0). The production command stores bytes only; it does not semantically validate, compile, or execute SPIR-V. Production physical-device enumeration remains zero; native KMD, guest, application, GPU and pipeline qualification remain open."
+    },
+    {
+      "api": "Vulkan",
+      "name": "vkDestroyShaderModule",
+      "description": "Controlled WDDM callback fixture passed owner checks, explicit destroy, compatible callback wrappers with distinct function addresses/user data, allocator pairing, and freeing a live module during device teardown. The bounded eight-slot accounting belongs to this fixture and is not a general allocator. The validation of the 92-word fixture is separate and does not establish production semantic validation or shader execution. Production physical-device enumeration remains zero; native KMD, guest, application, GPU and pipeline qualification remain open."
     }
   ]
 }

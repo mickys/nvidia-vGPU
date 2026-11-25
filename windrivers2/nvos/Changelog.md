@@ -1,5 +1,15 @@
 # Changelog
 
+## Vulkan · shader module lifecycle
+
+Commit timestamp: 2026-11-26T01:14:41+02:00 · 2026-11-26 01:14:41 EET (UTC+02:00) · `77fd617`
+
+Integrated independently approved patch `1e59a71eb34fe971b3bac513a65a136283f430a491d05e99ec82c708b3c9b7bc` unchanged on the exact reviewed base; private reconstruction reproduced tree `b006b0181f331a35a13a561f83fe89627a6fe1f4`. MinGW Werror production ICD, WDDM fixture and direct ICD fixture builds passed. Private Wine WDDM and production direct ICD replays exited zero. The fixture covers module dispatch, byte-copy ownership, create contract, OOM/rollback, all five allocation scopes, compatible destroy callbacks, ownership and teardown.
+
+A separate validated fixture artifact contains 92 little-endian words and passed `spirv-val --target-env vulkan1.0` with exit 0. This does not mean the production ICD validates SPIR-V semantics. Both public shader-module rows remain `Unassessed`: physical-device enumeration is zero. The patch stores module bytes/lifetime only; no shader or pipeline compilation, native execution, KMD, guest or GPU qualification is claimed.
+
+Independent review: `vulkan-review-shader-1e59a71e` (APPROVE). Current-source integration: `vulkan-sprint-merge-shader-1e59a71e`.
+
 ## Vulkan · opaque pipeline cache lifecycle
 
 Commit timestamp: 2026-11-26T00:55:21+02:00 · 2026-11-26 00:55:21 EET (UTC+02:00) · `ca16ed1`
