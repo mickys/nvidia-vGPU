@@ -1,5 +1,13 @@
 # Changelog
 
+## OpenGL · typed query conversion profile
+
+Commit timestamp: 2026-11-25T19:57:38+02:00 · 2026-11-25 19:57:38 EET (UTC+02:00) · `2ba8a08`
+
+Integrated the reviewed current-base typed query conversion patch. The bounded store covers signed integer saturation, NaN-to-zero and nearest rounding for floating state; boolean output retains zero/nonzero semantics and integer/enum output uses direct casts. Three legal matrix-query cases cover all 16 components, with normalized color, normal and depth paths preserving their explicit conversions. Current-source Werror production ICD and eight fixtures built; six positive Wine fixtures passed, including 1,295 typed-query checks, 1,535 hint checks, 343 TexGen state checks, ten TexGen resource frames, color-attrib and pixel-store/transfer regressions. The legal-query and rounding-to-truncation negatives both exited 3 at their intended assertions. Decoded HLSL and macro/cache/layout/mode contract matches the accepted logic source; this only supports prior shader-matrix reuse, not a new matrix run. Full Get pname coverage remains incomplete. This is CPU/Wine internal evidence only; no native guest, public installed ICD or physical GPU behavior is qualified. Defensive nonfinite/out-of-range policy is not a portable conformance claim. The fixture target is isolated in `tests/gl_rules/query_conversion.mk`; the main Makefile is unchanged and its existing default goal remains `FORCE`.
+
+Exact patch `{patch}`; independent review `plan5-query-current-review-327`; current-source integration `plan5-query-current-merge-330`.
+
 ## OpenGL · atomic DrawPixels and CopyPixels resource pixels
 
 Commit timestamp: 2026-11-25T19:44:18+02:00 · 2026-11-25 19:44:18 EET (UTC+02:00) · `2b64963`
