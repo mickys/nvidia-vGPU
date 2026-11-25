@@ -533,6 +533,8 @@ struct ServerAttrib {
     bool depth_test, depth_write;
     GLbitfield mask;
     TexGen texgen[2];
+    GLenum texture_env;
+    GLfloat texture_env_color[4];
     FogState fog;
     bool fog_enabled, enables[ARRAYSIZE(saved_enables)], lights[light_count];
     GLfloat fog_index, fog_coord, color[4], uv[4];
@@ -982,6 +984,7 @@ struct Context {
     GLenum fog_hint = GL_DONT_CARE, perspective_hint = GL_DONT_CARE;
     bool texture_enabled = false;
     GLenum texture_env = GL_MODULATE;
+    GLfloat texture_env_color[4] = {};
     TexGen texgen[2];
     Texture default_texture, *bound_texture = nullptr;
     GLfloat uv[4] = {0, 0, 0, 1};
@@ -3729,23 +3732,92 @@ void APIENTRY get_tex_parameter_fv(GLenum target, GLenum parameter, GLfloat *val
         parameter == GL_TEXTURE_MAG_FILTER ? texture.mag_filter : GL_REPEAT);
 }
 
-void APIENTRY tex_env_f(GLenum target, GLenum parameter, GLfloat value)
+template<typename Scalar>
+void APIENTRY tex_env_vector(GLenum target, GLenum parameter, const Scalar *values)
 {
     if (!outside_primitive())
         return;
-    if (target != GL_TEXTURE_ENV || parameter != GL_TEXTURE_ENV_MODE ||
-        (value != GL_MODULATE && value != GL_DECAL && value != GL_REPLACE)) {
+    if (target != GL_TEXTURE_ENV ||
+        (parameter != GL_TEXTURE_ENV_MODE && parameter != GL_TEXTURE_ENV_COLOR)) {
         set_error(GL_INVALID_ENUM);
         return;
     }
-    const auto mode = static_cast<GLenum>(value);
-    if (!record_list_command({ListOp::tex_env, mode}))
-        current->texture_env = mode;
+    if (!values) {
+        set_error(GL_INVALID_VALUE);
+        return;
+    }
+    if (parameter == GL_TEXTURE_ENV_MODE) {
+        if constexpr (std::is_floating_point_v<Scalar>) {
+            if (!std::isfinite(values[0]) || values[0] < 0 ||
+                static_cast<double>(values[0]) >
+                    static_cast<double>(std::numeric_limits<GLenum>::max())) {
+                set_error(GL_INVALID_ENUM);
+                return;
+            }
+        }
+        const auto mode = static_cast<GLenum>(values[0]);
+        if (static_cast<Scalar>(mode) != values[0] ||
+            (mode != GL_MODULATE && mode != GL_DECAL && mode != GL_REPLACE)) {
+            set_error(GL_INVALID_ENUM);
+            return;
+        }
+        if (!record_list_command({ListOp::tex_env, mode}))
+            current->texture_env = mode;
+        return;
+    }
+    ListCommand command{ListOp::tex_env, GL_TEXTURE_ENV_COLOR};
+    for (unsigned i = 0; i < 4; ++i)
+        if constexpr (std::is_same_v<Scalar, GLint>)
+            command.values[i] = values[i] <= 0 ? 0.0f :
+                static_cast<GLfloat>(static_cast<double>(values[i]) / INT_MAX);
+        else
+            command.values[i] = std::clamp(values[i], 0.0f, 1.0f);
+    if (!record_list_command(std::move(command)))
+        std::copy_n(command.values, 4, current->texture_env_color);
+}
+
+void APIENTRY tex_env_f(GLenum target, GLenum parameter, GLfloat value)
+{
+    if (parameter == GL_TEXTURE_ENV_COLOR && outside_primitive()) {
+        set_error(GL_INVALID_ENUM);
+        return;
+    }
+    tex_env_vector(target, parameter, &value);
 }
 
 void APIENTRY tex_env_i(GLenum target, GLenum parameter, GLint value)
 {
-    tex_env_f(target, parameter, static_cast<GLfloat>(value));
+    if (parameter == GL_TEXTURE_ENV_COLOR && outside_primitive()) {
+        set_error(GL_INVALID_ENUM);
+        return;
+    }
+    tex_env_vector(target, parameter, &value);
+}
+
+template<typename Scalar>
+void APIENTRY get_tex_env(GLenum target, GLenum parameter, Scalar *values)
+{
+    if (!outside_primitive())
+        return;
+    if (target != GL_TEXTURE_ENV ||
+        (parameter != GL_TEXTURE_ENV_MODE && parameter != GL_TEXTURE_ENV_COLOR)) {
+        set_error(GL_INVALID_ENUM);
+        return;
+    }
+    if (!values) {
+        set_error(GL_INVALID_VALUE);
+        return;
+    }
+    if (parameter == GL_TEXTURE_ENV_MODE) {
+        values[0] = static_cast<Scalar>(current->texture_env);
+        return;
+    }
+    for (unsigned i = 0; i < 4; ++i) {
+        if constexpr (std::is_same_v<Scalar, GLint>)
+            values[i] = static_cast<GLint>(std::round(std::clamp(static_cast<double>(current->texture_env_color[i]), 0.0, 1.0) * 2147483647.0));
+        else
+            values[i] = current->texture_env_color[i];
+    }
 }
 
 bool unpack_texture_rows(GLubyte *destination, size_t row_bytes, GLsizei width,
@@ -6051,8 +6123,11 @@ void APIENTRY push_attrib(GLbitfield mask)
     }
     if (mask & GL_PIXEL_MODE_BIT)
         saved.read_buffer = current->read_buffer;
-    if (mask & GL_TEXTURE_BIT)
+    if (mask & GL_TEXTURE_BIT) {
         std::copy_n(current->texgen, 2, saved.texgen);
+        saved.texture_env = current->texture_env;
+        std::copy_n(current->texture_env_color, 4, saved.texture_env_color);
+    }
     if (mask & GL_TRANSFORM_BIT) {
         memcpy(saved.eye_plane, current->eye_plane, sizeof(saved.eye_plane));
         memcpy(saved.clip_plane_enabled, current->clip_plane_enabled,
@@ -6135,8 +6210,11 @@ void APIENTRY pop_attrib()
     }
     if (saved.mask & GL_PIXEL_MODE_BIT)
         current->read_buffer = saved.read_buffer;
-    if (saved.mask & GL_TEXTURE_BIT)
+    if (saved.mask & GL_TEXTURE_BIT) {
         std::copy_n(saved.texgen, 2, current->texgen);
+        current->texture_env = saved.texture_env;
+        std::copy_n(saved.texture_env_color, 4, current->texture_env_color);
+    }
     if (saved.mask & GL_TRANSFORM_BIT) {
         memcpy(current->eye_plane, saved.eye_plane, sizeof(saved.eye_plane));
         memcpy(current->clip_plane_enabled, saved.clip_plane_enabled,
@@ -6275,7 +6353,12 @@ void replay_list(GLuint name)
         case ListOp::blend_func: blend_func(command.first, command.second); break;
         case ListOp::tex_coord: tex_coord4f(v[0], v[1], v[2], v[3]); break;
         case ListOp::bind_texture: bind_texture(command.first, command.second); break;
-        case ListOp::tex_env: tex_env_i(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, command.first); break;
+        case ListOp::tex_env:
+            if (command.first == GL_TEXTURE_ENV_COLOR)
+                tex_env_vector(GL_TEXTURE_ENV, GL_TEXTURE_ENV_COLOR, v);
+            else
+                tex_env_i(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, command.first);
+            break;
         case ListOp::texture_upload:
             if (outside_primitive())
                 apply_texture_upload(*command.upload, GL_RGBA, command.upload->pixels.get(), {1});
@@ -6797,6 +6880,10 @@ const osvgpu_gl_dispatch &dispatch()
         entries.slots[OSVGPU_GL_TEX_IMAGE2D] = surface_guarded_proc<tex_image2d>();
         entries.slots[OSVGPU_GL_TEX_ENV_F] = surface_guarded_proc<tex_env_f>();
         entries.slots[OSVGPU_GL_TEX_ENV_I] = surface_guarded_proc<tex_env_i>();
+        entries.slots[OSVGPU_GL_TEX_ENV_FV] = surface_guarded_proc<tex_env_vector<GLfloat>>();
+        entries.slots[OSVGPU_GL_TEX_ENV_IV] = surface_guarded_proc<tex_env_vector<GLint>>();
+        entries.slots[OSVGPU_GL_GET_TEX_ENV_FV] = surface_guarded_proc<get_tex_env<GLfloat>>();
+        entries.slots[OSVGPU_GL_GET_TEX_ENV_IV] = surface_guarded_proc<get_tex_env<GLint>>();
         entries.slots[OSVGPU_GL_TEX_GEN_D] = surface_guarded_proc<tex_gen_mode<GLdouble>>();
         entries.slots[OSVGPU_GL_TEX_GEN_DV] = surface_guarded_proc<tex_gen_mode_vector<GLdouble>>();
         entries.slots[OSVGPU_GL_TEX_GEN_F] = surface_guarded_proc<tex_gen_mode<GLfloat>>();
