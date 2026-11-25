@@ -205,6 +205,27 @@ struct Vertex {
     GLuint line_phase;
 };
 
+// This backend exposes aliased point rasterization. OpenGL 1.1 rounds the
+// requested width to an integer, treats a rounded zero as one, then clamps
+// to the implementation's non-antialiased maximum. Keep request state raw.
+GLfloat aliased_point_width(GLfloat requested)
+{
+    const double rounded = std::floor(static_cast<double>(requested) + 0.5);
+    return static_cast<GLfloat>(std::clamp(rounded, 1.0, 64.0));
+}
+
+GLfloat aliased_point_center(GLfloat window_coordinate, GLfloat width)
+{
+    return std::fmod(width, 2.0f) == 1.0f
+        ? std::floor(window_coordinate) + 0.5f
+        : std::floor(window_coordinate + 0.5f);
+}
+
+GLfloat aliased_point_clip_half_extent(GLfloat width, GLsizei viewport_extent)
+{
+    return width / static_cast<GLfloat>(viewport_extent);
+}
+
 struct BoundaryVertex {
     Vertex vertex;
     bool edge;
@@ -328,7 +349,7 @@ enum class TextureMode : unsigned { none, modulate, decal, replace_rgba, replace
 
 using StipplePattern = std::array<GLuint, 32>;
 
-enum class ListOp { line_stipple, front_face, depth_range, polygon_offset, polygon_mode, edge_flag, polygon_stipple, begin, end, vertex, rectangle, raster_position, bitmap, translate, normal, color, material, shade, call, call_offset, list_base, enable, disable, alpha_func, blend_func,
+enum class ListOp { line_stipple, front_face, depth_range, polygon_offset, polygon_mode, point_size, edge_flag, polygon_stipple, begin, end, vertex, rectangle, raster_position, bitmap, translate, normal, color, material, shade, call, call_offset, list_base, enable, disable, alpha_func, blend_func,
                     tex_coord, bind_texture, tex_env, texture_upload, array_draw, fog, hint,
                     fog_coord, push_attrib, pop_attrib, color_material, light_model, light, clip_plane, tex_gen_mode,
                     clear, clear_index, clear_color, clear_depth, clear_stencil, depth_mask, stencil_mask, scissor, stencil_func, stencil_op, color_mask, draw_buffer, read_buffer, scale, push_matrix, pop_matrix, matrix_mode, load_identity, load_matrix, mult_matrix, prioritize_textures, map_grid1, map_grid2, map1, map2, eval1, eval2, eval_point1, eval_mesh1, eval_point2, eval_mesh2, tex_parameter, tex_border, index, index_mask, pixel_transfer_f, pixel_transfer_i, pixel_map, pixel_zoom };
@@ -658,6 +679,7 @@ std::array<EvaluatorMap2, ARRAYSIZE(map2_components)> initial_maps2()
 
 struct ServerAttrib {
     GLfloat color_index;
+    GLfloat point_size;
     GLuint index_write_mask;
     bool auto_normal;
     EvaluatorGrid grid1, grid2[2];
@@ -1106,6 +1128,7 @@ SurfaceSetup *SurfaceSetup::slots = nullptr;
 
 struct Context {
     GLfloat color_index = 1;
+    GLfloat point_size = 1;
     GLuint index_write_mask = ~GLuint(0);
     bool auto_normal = false;
     EvaluatorGrid grid1, grid2[2];
@@ -1669,7 +1692,7 @@ struct Context {
         D3D11_BUFFER_DESC vertices_desc = {};
         // A triangle clipped by the user plane and both Z planes can
         // produce six vertices, then four triangles in the upload.
-        vertices_desc.ByteWidth = 4 * sizeof(vertices);
+        vertices_desc.ByteWidth = 6 * sizeof(vertices);
         vertices_desc.Usage = D3D11_USAGE_DYNAMIC;
         vertices_desc.BindFlags = D3D11_BIND_VERTEX_BUFFER;
         vertices_desc.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
@@ -2512,6 +2535,9 @@ void APIENTRY get_state(GLenum name, Scalar *values)
     case GL_SHADE_MODEL: store(0, current->shade); break;
     case GL_CULL_FACE_MODE: store(0, current->cull_face); break;
     case GL_FRONT_FACE: store(0, current->front_face); break;
+    case GL_POINT_SIZE: store(0, current->point_size); break;
+    case GL_POINT_SIZE_RANGE: store(0, 1.0f); store(1, 64.0f); break;
+    case GL_POINT_SIZE_GRANULARITY: store(0, 1.0f); break;
     case GL_POLYGON_OFFSET_FACTOR:
         store_rounded_scalar(current->polygon_offset.factor);
         break;
@@ -5263,7 +5289,7 @@ Vertex intersect_plane(const Vertex &a, const Vertex &b, GLdouble da, GLdouble d
     const auto interpolate = [weight_a, weight_b](GLfloat x, GLfloat y) {
         return static_cast<GLfloat>(weight_a * x + weight_b * y);
     };
-    Vertex result;
+    Vertex result = {};
     for (unsigned i = 0; i < 4; ++i) {
         result.position[i] = interpolate(a.position[i], b.position[i]);
         result.color[i] = interpolate(a.color[i], b.color[i]);
@@ -5530,7 +5556,7 @@ bool submit_vertex_pass(DrawKind kind, GLenum mode, GLenum culled_face, bool ass
     const bool user_clip = !bitmap && std::any_of(std::begin(current->clip_plane_enabled),
         std::end(current->clip_plane_enabled), [](bool enabled) { return enabled; });
     const bool polygons = primitive >= GL_TRIANGLES;
-    const bool outline = mode != GL_FILL;
+    const bool outline = polygons && mode != GL_FILL;
     const auto *source = current->vertices;
     const bool depth_clip = !bitmap && !outline &&
         std::any_of(source, source + vertices, [](const Vertex &v) {
@@ -5610,7 +5636,8 @@ bool submit_vertex_pass(DrawKind kind, GLenum mode, GLenum culled_face, bool ass
     }
 
     ID3D11RasterizerState *raster = nullptr;
-    const HRESULT raster_hr = current->acquire_raster(&raster, culled_face, polygons && !outline);
+    const HRESULT raster_hr = current->acquire_raster(&raster,
+        polygons ? culled_face : GL_NONE, polygons && !outline);
     if (FAILED(raster_hr)) {
         SetLastError(static_cast<DWORD>(raster_hr));
         set_error(GL_INVALID_OPERATION);
@@ -5716,7 +5743,7 @@ bool submit_vertex_pass(DrawKind kind, GLenum mode, GLenum culled_face, bool ass
             return;
         num_pending = 0;
         if (vertices_per_primitive < 3) {
-            Vertex original[2] = {input[0].vertex, input[1].vertex};
+            Vertex original[2] = {input[0].vertex, input[vertices_per_primitive - 1].vertex};
             const auto window = [&](const Vertex &v, unsigned axis) {
                 const double ndc = double(v.position[axis]) / v.position[3];
                 return (ndc + 1.0) * (axis == 0 ? width : height) * 0.5 + (axis == 0 ? x : current->viewport_y);
@@ -5851,6 +5878,52 @@ bool submit_vertex_pass(DrawKind kind, GLenum mode, GLenum culled_face, bool ass
             phase += static_cast<uint64_t>(std::floor(std::max(std::abs(dx), std::abs(dy)) + .5));
         }
         current->line_counter = static_cast<unsigned>(phase);
+    }
+    if (emitted && clip_ok && !bitmap && primitive == GL_POINTS && !outline) {
+        // D3D11 point primitives are always one pixel. Expand each GL point
+        // in homogeneous clip space so its square remains constant-sized in
+        // window coordinates and keeps the center's depth and varyings.
+        UINT point_count = 0;
+        for (UINT i = 0; i < count; ++i) {
+            const Vertex &point = first_vertex[i];
+            const auto *p = point.position;
+            bool inside = p[3] > 0 && p[0] >= -p[3] && p[0] <= p[3] &&
+                p[1] >= -p[3] && p[1] <= p[3] && p[2] >= -p[3] && p[2] <= p[3];
+            for (unsigned plane = 0; inside && plane < user_clip_planes; ++plane)
+                if (current->clip_plane_enabled[plane])
+                    inside = point.user_distance[plane] >= 0;
+            if (inside)
+                first_vertex[point_count++] = point;
+        }
+        const FLOAT raster_width = aliased_point_width(current->point_size);
+        const FLOAT half_width = aliased_point_clip_half_extent(raster_width, static_cast<GLsizei>(width));
+        const FLOAT half_height = aliased_point_clip_half_extent(raster_width, static_cast<GLsizei>(height));
+        for (UINT i = point_count; i-- > 0;) {
+            Vertex center = first_vertex[i];
+            const FLOAT w = center.position[3];
+            const FLOAT window_x = static_cast<FLOAT>(x) +
+                (center.position[0] / w + 1.0f) * static_cast<FLOAT>(width) * 0.5f;
+            const FLOAT window_y = static_cast<FLOAT>(current->viewport_y) +
+                (center.position[1] / w + 1.0f) * static_cast<FLOAT>(height) * 0.5f;
+            const FLOAT aligned_x = aliased_point_center(window_x, raster_width);
+            const FLOAT aligned_y = aliased_point_center(window_y, raster_width);
+            center.position[0] += (aligned_x - window_x) * 2.0f /
+                static_cast<FLOAT>(width) * w;
+            center.position[1] += (aligned_y - window_y) * 2.0f /
+                static_cast<FLOAT>(height) * w;
+            const FLOAT dx = half_width * w;
+            const FLOAT dy = half_height * w;
+            const FLOAT offsets[6][2] = {{-dx,-dy},{-dx,dy},{dx,dy},
+                                           {-dx,-dy},{dx,dy},{dx,-dy}};
+            for (UINT corner = 0; corner < 6; ++corner) {
+                Vertex expanded = center;
+                expanded.position[0] += offsets[corner][0];
+                expanded.position[1] += offsets[corner][1];
+                first_vertex[i * 6 + corner] = expanded;
+            }
+        }
+        count = point_count * 6;
+        topology = D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST;
     }
     if (emitted && clip_ok && !bitmap) {
         // Map the surviving GL clip Z directly to the D3D clip volume.
@@ -6393,6 +6466,20 @@ void APIENTRY polygon_offset(GLfloat factor, GLfloat units)
     if (outside_primitive() && !record_list_command({ListOp::polygon_offset, 0, 0, {factor, units}}))
         current->set_polygon_offset(factor, units);
 }
+
+void APIENTRY point_size(GLfloat size)
+{
+    if (!outside_primitive())
+        return;
+    if (!(size > 0) || !std::isfinite(size)) {
+        set_error(GL_INVALID_VALUE);
+        return;
+    }
+    if (record_list_command({ListOp::point_size, 0, 0, {size}}))
+        return;
+    current->point_size = size;
+}
+
 
 void APIENTRY alpha_func(GLenum func, GLclampf ref)
 {
@@ -7520,6 +7607,8 @@ void APIENTRY push_attrib(GLbitfield mask)
         saved.polygon_offset = current->polygon_offset;
         std::copy_n(current->polygon_mode, 2, saved.polygon_mode);
     }
+    if (mask & GL_POINT_BIT)
+        saved.point_size = current->point_size;
     if (mask & GL_SCISSOR_BIT)
         saved.scissor = current->scissor;
     if (mask & GL_DEPTH_BUFFER_BIT) {
@@ -7622,6 +7711,8 @@ void APIENTRY pop_attrib()
         current->polygon_offset.enabled = saved.polygon_offset.enabled;
         std::copy_n(saved.polygon_mode, 2, current->polygon_mode);
     }
+    if (saved.mask & GL_POINT_BIT)
+        current->point_size = saved.point_size;
     if (saved.mask & GL_SCISSOR_BIT)
         current->scissor = saved.scissor;
     if (saved.mask & GL_DEPTH_BUFFER_BIT) {
@@ -7728,6 +7819,7 @@ void replay_list(GLuint name)
         case ListOp::polygon_offset: polygon_offset(v[0], v[1]); break;
         case ListOp::front_face: front_face(command.first); break;
         case ListOp::polygon_mode: polygon_mode(command.first, command.second); break;
+        case ListOp::point_size: point_size(v[0]); break;
         case ListOp::edge_flag: edge_flag(static_cast<GLboolean>(command.first)); break;
         case ListOp::scale: scale(v[0], v[1], v[2]); break;
         case ListOp::matrix_mode: matrix_mode(command.first); break;
@@ -8325,6 +8417,7 @@ const osvgpu_gl_dispatch &dispatch()
         entries.slots[OSVGPU_GL_EDGE_FLAGV] = surface_guarded_proc<edge_flag_vector>();
         entries.slots[OSVGPU_GL_POLYGON_OFFSET] = surface_guarded_proc<polygon_offset>();
         entries.slots[OSVGPU_GL_LINE_STIPPLE] = surface_guarded_proc<line_stipple>();
+        entries.slots[OSVGPU_GL_POINT_SIZE] = surface_guarded_proc<point_size>();
         entries.slots[OSVGPU_GL_POLYGON_STIPPLE] = surface_guarded_proc<polygon_stipple>();
         entries.slots[OSVGPU_GL_GET_POLYGON_STIPPLE] = surface_guarded_proc<get_polygon_stipple>();
         entries.slots[OSVGPU_GL_BITMAP] = surface_guarded_proc<bitmap>();
