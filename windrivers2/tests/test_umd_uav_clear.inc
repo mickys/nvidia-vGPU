@@ -323,5 +323,64 @@ static void test_d3d11_clear_uav_float(void)
         uav_clear_locks == 5 && uav_clear_unlocks == 4 &&
         !memcmp(before, uav_clear_bytes, sizeof(before)));
     uav_clear_render_result = S_OK;
+    /* Exercise the actual created R32_FLOAT view through both clear callbacks.
+     * Only Values[0] belongs to a single-component element; all other bytes
+     * and the two surrounding ranges must remain unchanged. */
+    device.render_pending = FALSE;
+    device.pending_command_bytes = device.pending_allocations = 0;
+    uav_clear_unlock_result = S_OK;
+    uav_clear_null_mapping = FALSE;
+    osvgpu_umd_uav single_state = {0};
+    D3D11DDI_HUNORDEREDACCESSVIEW single_handle = {&single_state};
+    D3D11DDIARG_CREATEUNORDEREDACCESSVIEW single_desc = {
+        .hDrvResource = {&resource}, .Format = DXGI_FORMAT_R32_FLOAT,
+        .ResourceDimension = D3D10DDIRESOURCE_BUFFER,
+        .Buffer = {.FirstElement = 2, .NumElements = 3},
+    };
+    assert(funcs.pfnCalcPrivateUnorderedAccessViewSize(handle, &single_desc) == sizeof(single_state));
+    funcs.pfnCreateUnorderedAccessView(handle, &single_desc, single_handle,
+        (D3D11DDI_HRTUNORDEREDACCESSVIEW){0});
+    assert(single_state.device == &device && single_state.resource == &resource &&
+        single_state.format == DXGI_FORMAT_R32_FLOAT && device.uav_list == &single_state);
+    const UINT patterns[] = {0x80000000u, 0x7fc12345u, 0x7f800000u, 0x3fa00000u};
+    for (UINT p = 0; p < ARRAYSIZE(patterns); ++p) {
+        UINT raw[4] = {patterns[p], 0xdeadbeefu, 0xff800000u, 0x7fc54321u};
+        FLOAT single_values[4];
+        memcpy(single_values, raw, sizeof(raw));
+        memset(uav_clear_bytes, 0xa5, sizeof(uav_clear_bytes));
+        const UINT locks = uav_clear_locks, unlocks = uav_clear_unlocks;
+        funcs.pfnClearUnorderedAccessViewFloat(handle, single_handle, single_values);
+        assert(device.last_error == S_OK && uav_clear_locks == locks + 1 &&
+            uav_clear_unlocks == unlocks + 1);
+        for (UINT i = 0; i < sizeof(uav_clear_bytes); ++i)
+            assert(uav_clear_bytes[i] == (i >= 8 && i < 20 ?
+                ((BYTE *)&raw[0])[(i - 8) % sizeof(UINT)] : 0xa5));
+        memset(uav_clear_bytes, 0xa5, sizeof(uav_clear_bytes));
+        funcs.pfnClearUnorderedAccessViewUint(handle, single_handle, raw);
+        assert(device.last_error == S_OK && uav_clear_locks == locks + 2 &&
+            uav_clear_unlocks == unlocks + 2);
+        for (UINT i = 0; i < sizeof(uav_clear_bytes); ++i)
+            assert(uav_clear_bytes[i] == (i >= 8 && i < 20 ?
+                ((BYTE *)&raw[0])[(i - 8) % sizeof(UINT)] : 0xa5));
+    }
+    memcpy(before, uav_clear_bytes, sizeof(before));
+    UINT locks_before = uav_clear_locks;
+    single_state.first_element = UINT_MAX;
+    funcs.pfnClearUnorderedAccessViewFloat(handle, single_handle, values);
+    assert(device.last_error == E_INVALIDARG && uav_clear_locks == locks_before &&
+        !memcmp(before, uav_clear_bytes, sizeof(before)));
+    single_state.first_element = 2;
+    device.render_pending = TRUE;
+    device.pending_command_bytes = device.pending_allocations = 1;
+    uav_clear_render_result = E_FAIL;
+    funcs.pfnClearUnorderedAccessViewFloat(handle, single_handle, values);
+    assert(device.last_error == E_FAIL && device.render_pending &&
+        uav_clear_locks == locks_before && !memcmp(before, uav_clear_bytes, sizeof(before)));
+    device.render_pending = FALSE;
+    device.pending_command_bytes = device.pending_allocations = 0;
+    uav_clear_render_result = S_OK;
+    funcs.pfnDestroyUnorderedAccessView(handle, single_handle);
+    assert(!single_state.device && device.uav_list == &view);
+    puts("D3D11 R32_FLOAT created-view Float/Uint clears: first component bits, guards and failures passed");
     puts("D3D11 ClearUnorderedAccessViewFloat: typed FLOAT bits, ownership, range guards, callback failures and render ordering passed");
 }

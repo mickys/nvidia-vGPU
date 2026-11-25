@@ -529,7 +529,8 @@ static SIZE_T APIENTRY osvgpu_calc_uav_11(D3D10DDI_HDEVICE handle,
         resource->desc.flags != OSVGPU_UMD_RESOURCE_BUFFER ||
         !(resource->bind_flags & D3D11_DDI_BIND_UNORDERED_ACCESS))
         return (SIZE_T)-1;
-    UINT element_bytes = args->Format == DXGI_FORMAT_R32_UINT ? 4u :
+    UINT element_bytes = (args->Format == DXGI_FORMAT_R32_UINT ||
+        args->Format == DXGI_FORMAT_R32_FLOAT) ? 4u :
         args->Format == DXGI_FORMAT_R32G32B32A32_UINT ? 16u :
         osvgpu_buffer_format_bytes(args->Format);
     UINT64 end = ((UINT64)args->Buffer.FirstElement + args->Buffer.NumElements) * element_bytes;
@@ -579,7 +580,7 @@ static void APIENTRY osvgpu_destroy_uav_11(D3D10DDI_HDEVICE handle,
 static UINT osvgpu_uav_uint_element_bytes(DXGI_FORMAT format)
 {
     switch (format) {
-    case DXGI_FORMAT_R32_UINT: return sizeof(UINT);
+    case DXGI_FORMAT_R32_UINT: case DXGI_FORMAT_R32_FLOAT: return sizeof(UINT);
     case DXGI_FORMAT_R8_UINT: return sizeof(BYTE);
     case DXGI_FORMAT_R32G32B32A32_UINT:
     case DXGI_FORMAT_R32G32B32A32_FLOAT: return 4u * sizeof(UINT);
@@ -637,7 +638,8 @@ static void APIENTRY osvgpu_clear_uav_uint_11(D3D10DDI_HDEVICE handle,
             BYTE *element = dst + (SIZE_T)i * element_bytes;
             if (view->format == DXGI_FORMAT_R8_UINT) {
                 element[0] = (BYTE)values[0];
-            } else if (view->format == DXGI_FORMAT_R32_UINT) {
+            } else if (view->format == DXGI_FORMAT_R32_UINT ||
+                       view->format == DXGI_FORMAT_R32_FLOAT) {
                 memcpy(element, &values[0], sizeof(values[0]));
             } else {
                 /* Typed UINT and FLOAT clears both preserve supplied channel bits. */
@@ -672,14 +674,16 @@ static void APIENTRY osvgpu_clear_uav_float_11(D3D10DDI_HDEVICE handle,
     D3DDDICB_LOCK lock;
     D3DDDICB_UNLOCK unlock;
     D3DKMT_HANDLE allocation;
-    const UINT element_bytes = 4u * sizeof(FLOAT);
+    UINT element_bytes;
     UINT64 offset, bytes;
     if (!device) return;
     if (!values || !view) goto failed;
     osvgpu_umd_uav *owned = device->uav_list;
     while (owned && owned != view) owned = owned->next;
-    if (!owned || view->device != device || !view->resource ||
-        view->format != DXGI_FORMAT_R32G32B32A32_FLOAT) goto failed;
+    if (!owned || view->device != device || !view->resource) goto failed;
+    element_bytes = view->format == DXGI_FORMAT_R32_FLOAT ? sizeof(FLOAT) :
+        view->format == DXGI_FORMAT_R32G32B32A32_FLOAT ? 4u * sizeof(FLOAT) : 0u;
+    if (!element_bytes) goto failed;
     resource = view->resource;
     offset = (UINT64)view->first_element * element_bytes;
     bytes = (UINT64)view->element_count * element_bytes;
