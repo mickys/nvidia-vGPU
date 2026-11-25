@@ -1,5 +1,13 @@
 # Changelog
 
+## OpenGL · Color-index write-mask state
+
+Commit timestamp: 2026-11-25T05:11:41+02:00 · 2026-11-25 05:11:41 EET (UTC+02:00) · `6762668`
+
+Current-source Werror production and six fixture builds and private Wine replays passed IndexMask ordinal 212, full 32-bit state, typed queries, copied display lists, color-buffer attribute restore, context isolation and Begin/End rejection. Independent high-bit integer, float, double and boolean query controls passed. Index setters, texture lists, evaluator, grid and call-list regressions passed. Exposed formats remain RGBA, so no actual color-index buffer writes or native rendering are claimed.
+
+Exact accepted patch `f8b7082ef6ccae5525cdad06c77ba686914f42aeb9cbd7a705994b86e55dd4cc`; independent review `plan5-mask-review-056`. The mask leaves RGBA channel writes unchanged. Native qualification remains open.
+
 ## OpenGL · Ten color-index setter entry points
 
 Commit timestamp: 2026-11-25T05:04:28+02:00 · 2026-11-25 05:04:28 EET (UTC+02:00) · `40481ce`

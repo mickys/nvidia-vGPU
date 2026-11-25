@@ -430,6 +430,11 @@
       "api": "OpenGL",
       "name": "glIndexubv",
       "description": "Indexubv · GL_VERSION_1_1 (c) Project evidence: Current-source Werror production and fixture builds and independent private Wine replay passed all ten scalar/vector index ordinals, direct numeric conversion, typed queries, legal Begin/End updates, copied list inputs, attribute restore and context isolation. Reviewer rounding, boolean, nested state and invalid-list controls and evaluator/grid/texture/list regressions passed. Exposed pixel formats remain RGBA; color-index framebuffer rendering, IndexPointer and native qualification remain open."
+    },
+    {
+      "api": "OpenGL",
+      "name": "glIndexMask",
+      "description": "Index Mask · GL_VERSION_1_0 (mask) Project evidence: Current-source Werror production and six fixture builds and private Wine replays passed IndexMask ordinal 212, full 32-bit state, typed queries, copied display lists, color-buffer attribute restore, context isolation and Begin/End rejection. Independent high-bit integer, float, double and boolean query controls passed. Index setters, texture lists, evaluator, grid and call-list regressions passed. Exposed formats remain RGBA, so no actual color-index buffer writes or native rendering are claimed."
     }
   ]
 }
