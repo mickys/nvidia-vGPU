@@ -906,3 +906,10 @@ opencl-unload-linux: opencl-discovery-linux
 
 opencl-unload-windows: opencl-discovery-windows
 	$(OPENCL_WINCC) $(OPENCL_FLAGS) -I "$(OPENCL_HEADERS)" -o "$(BUILD)/test_opencl_unload_compiler_win.exe" tests/test_opencl_unload_compiler_win.c
+
+# Compiler-only check of the actual ICD HLSL and constant-buffer layout.
+$(BUILD)/production_gl_fragment.h: tools/extract_gl_fragment.py src/um/osvgpu_gl_icd.cpp
+	python3 -B tools/extract_gl_fragment.py --source src/um/osvgpu_gl_icd.cpp --output $@
+
+$(BUILD)/test_gl_fragment_compile.exe: tests/test_gl_fragment_compile.cpp src/um/osvgpu_gl_icd.cpp src/um/osvgpu_gl_icd_abi.h $(BUILD)/production_gl_fragment.h
+	$(WINCXX) -std=c++17 -Wall -Wextra -Werror -Wno-cast-function-type -static -fno-exceptions -fno-rtti -I$(BUILD) -o $@ $< -ld3d11 -ldxgi -lgdi32 -ldxguid

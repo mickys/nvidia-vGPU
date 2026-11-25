@@ -217,8 +217,12 @@ struct FragmentConstants {
     GLfloat explicit_coord, alpha_func, alpha_ref;
     GLuint drawable_height;
     GLuint stipple_rows[32];
+    GLfloat env_color[4];
 };
 static_assert(sizeof(FragmentConstants) % 16 == 0);
+static_assert(offsetof(FragmentConstants, stipple_rows) == 48);
+static_assert(offsetof(FragmentConstants, env_color) == 176);
+static_assert(sizeof(FragmentConstants) == 192);
 
 bool owns_monitor(IDXGIAdapter1 *adapter, HMONITOR monitor)
 {
@@ -307,7 +311,7 @@ bool adapter_owns_current_output(LUID luid, HMONITOR monitor)
     return owns;
 }
 
-enum class TextureMode : unsigned { none, modulate, decal, replace_rgba, replace_rgb, count };
+enum class TextureMode : unsigned { none, modulate, decal, replace_rgba, replace_rgb, blend_rgb, blend_rgba, count };
 
 using StipplePattern = std::array<GLuint, 32>;
 
@@ -1404,7 +1408,7 @@ struct Context {
             " float fogCoord : TEXCOORD1, float4 back : COLOR1) {"
             " V o; o.p = p; o.c = c; o.uv = uv; o.fogCoord = fogCoord; o.back = back; return o; }"
             "cbuffer Fragment : register(b0) { float4 fogColor; float scale, offset, density, mode;"
-            " float explicitCoord, alphaFunc, alphaRef; uint height; uint4 pattern[8]; };"
+            " float explicitCoord, alphaFunc, alphaRef; uint height; uint4 pattern[8]; float4 envColor; };"
             "float4 shade(float4 c, float fogCoord, float2 position) {\n"
             "#if STIPPLE\n"
             " uint y = (height - 1u - (uint)position.y) & 31u;"
@@ -1451,9 +1455,14 @@ struct Context {
             "float4 replace_rgba_ps(V i FACING) : SV_Target {"
             " return shade(image.Sample(pointOrLinear, i.uv.xy / i.uv.w), i.fogCoord, i.p.xy); }"
             "float4 replace_rgb_ps(V i FACING) : SV_Target {"
-            " return shade(float4(image.Sample(pointOrLinear, i.uv.xy / i.uv.w).rgb, PRIMARY.a), i.fogCoord, i.p.xy); }";
+            " return shade(float4(image.Sample(pointOrLinear, i.uv.xy / i.uv.w).rgb, PRIMARY.a), i.fogCoord, i.p.xy); }"
+            "float4 blend_rgb_ps(V i FACING) : SV_Target {"
+            " float4 t=image.Sample(pointOrLinear,i.uv.xy/i.uv.w); return shade(float4(lerp(PRIMARY.rgb,envColor.rgb,t.rgb),PRIMARY.a),i.fogCoord,i.p.xy); }"
+            "float4 blend_rgba_ps(V i FACING) : SV_Target {"
+            " float4 t=image.Sample(pointOrLinear,i.uv.xy/i.uv.w); return shade(float4(lerp(PRIMARY.rgb,envColor.rgb,t.rgb),PRIMARY.a*t.a),i.fogCoord,i.p.xy); }";
         if (shader) {
-            const char *entries[] = {"ps", "sample_ps", "decal_ps", "replace_rgba_ps", "replace_rgb_ps"};
+            const char *entries[] = {"ps", "sample_ps", "decal_ps", "replace_rgba_ps", "replace_rgb_ps", "blend_rgb_ps", "blend_rgba_ps"};
+            static_assert(ARRAYSIZE(entries) == static_cast<unsigned>(TextureMode::count));
             const D3D_SHADER_MACRO macros[] = {
                 {"STIPPLE", stippled ? "1" : "0"},
                 {"USE_FOG", use_fog && fog_enabled ? "1" : "0"},
@@ -3805,7 +3814,7 @@ void APIENTRY tex_env_vector(GLenum target, GLenum parameter, const Scalar *valu
         }
         const auto mode = static_cast<GLenum>(values[0]);
         if (static_cast<Scalar>(mode) != values[0] ||
-            (mode != GL_MODULATE && mode != GL_DECAL && mode != GL_REPLACE)) {
+            (mode != GL_MODULATE && mode != GL_DECAL && mode != GL_REPLACE && mode != GL_BLEND)) {
             set_error(GL_INVALID_ENUM);
             return;
         }
@@ -4842,6 +4851,9 @@ bool submit_vertex_pass(DrawKind kind, GLenum mode, GLenum culled_face, bool ass
         case GL_REPLACE:
             texture_mode = texture_format == GL_RGB ? TextureMode::replace_rgb : TextureMode::replace_rgba;
             break;
+        case GL_BLEND:
+            texture_mode = texture_format == GL_RGB ? TextureMode::blend_rgb : TextureMode::blend_rgba;
+            break;
         default: texture_mode = TextureMode::modulate; break;
         }
     }
@@ -4853,7 +4865,7 @@ bool submit_vertex_pass(DrawKind kind, GLenum mode, GLenum culled_face, bool ass
         set_error(GL_INVALID_OPERATION);
         return false;
     }
-    if (current->fog_enabled || alpha.enabled || stippled) {
+    if (current->fog_enabled || alpha.enabled || stippled || texture_mode==TextureMode::blend_rgb || texture_mode==TextureMode::blend_rgba) {
         if (!current->drawable->fragment_buffer) {
             D3D11_BUFFER_DESC desc = {};
             desc.ByteWidth = sizeof(FragmentConstants);
@@ -4871,10 +4883,11 @@ bool submit_vertex_pass(DrawKind kind, GLenum mode, GLenum culled_face, bool ass
         const GLfloat scale = fog.start == fog.end ? 1.0f : -1.0f / (fog.end - fog.start);
         FragmentConstants constants = {{}, scale, -fog.end * scale, fog.density, fog.mode,
                                        fog.source == GL_FOG_COORDINATE_EXT ? 1.0f : 0.0f,
-                                       static_cast<GLfloat>(alpha.func - GL_NEVER), alpha.ref, current->drawable->height, {}};
+                                       static_cast<GLfloat>(alpha.func - GL_NEVER), alpha.ref, current->drawable->height, {}, {}};
         if (stippled)
             std::copy(current->stipple.begin(), current->stipple.end(), constants.stipple_rows);
         memcpy(constants.color, fog.color, sizeof(constants.color));
+        memcpy(constants.env_color, current->texture_env_color, sizeof(constants.env_color));
         dc->UpdateSubresource(current->drawable->fragment_buffer, 0, nullptr, &constants, 0, 0);
     }
     D3D11_MAPPED_SUBRESOURCE mapped = {};
@@ -5011,7 +5024,7 @@ bool submit_vertex_pass(DrawKind kind, GLenum mode, GLenum culled_face, bool ass
     dc->IASetVertexBuffers(0, 1, &current->drawable->vertex_buffer, &stride, &offset);
     dc->VSSetShader(current->drawable->vs, nullptr, 0);
     dc->PSSetShader(shader, nullptr, 0);
-    ID3D11Buffer *fragment_buffer = (current->fog_enabled || alpha.enabled || stippled) ? current->drawable->fragment_buffer : nullptr;
+    ID3D11Buffer *fragment_buffer = (current->fog_enabled || alpha.enabled || stippled || texture_mode==TextureMode::blend_rgb || texture_mode==TextureMode::blend_rgba) ? current->drawable->fragment_buffer : nullptr;
     dc->PSSetConstantBuffers(0, 1, &fragment_buffer);
     dc->PSSetShaderResources(0, 1, &srv);
     dc->PSSetSamplers(0, 1, &sampler);

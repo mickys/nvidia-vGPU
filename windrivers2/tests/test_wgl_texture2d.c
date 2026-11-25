@@ -72,6 +72,7 @@ GL(param, void, (GLenum target, GLenum name, GLint val), (target, name, val), TE
 GL(param_f, void, (GLenum target, GLenum name, GLfloat val), (target, name, val), TEX_PARAMETER_F)
 GL(env_f, void, (GLenum target, GLenum name, GLfloat val), (target, name, val), TEX_ENV_F)
 GL(env_i, void, (GLenum target, GLenum name, GLint val), (target, name, val), TEX_ENV_I)
+GL(envfv, void, (GLenum target, GLenum name, const GLfloat *v), (target, name, v), TEX_ENV_FV)
 GL(image, void, (GLenum t, GLint l, GLint f, GLsizei w, GLsizei h, GLint b, GLenum pf,
                  GLenum type, const void *p), (t,l,f,w,h,b,pf,type,p), TEX_IMAGE2D)
 GL(sub_image, void, (GLenum t, GLint l, GLint x, GLint y, GLsizei w, GLsizei h,
@@ -1357,6 +1358,7 @@ int main(int argc, char **argv)
     const BOOL reference = reference_uploads || (argc == 2 && !strcmp(argv[1], "--wgl-reference"));
     CHECK(reference || argc == 3 || argc == 4);
     const BOOL color_state_test = !reference && argc == 4 && !strcmp(argv[3], "--color-state-integers");
+    const BOOL blend_test = !reference && argc == 4 && !strcmp(argv[3], "--texenv-blend");
     const BOOL clip_test = !reference && argc == 4 && !strcmp(argv[3], "--clip-planes");
     const BOOL lighting_test = !reference && argc == 4 && !strcmp(argv[3], "--lighting");
     const BOOL texture_level_test = !reference && argc == 4 && !strcmp(argv[3], "--texture-level");
@@ -1364,7 +1366,7 @@ int main(int argc, char **argv)
     const BOOL rectangle_test = !reference && argc == 4 && !strcmp(argv[3], "--rectangles");
     const BOOL lifetime = !reference && argc == 4 && !strcmp(argv[3], "--shared-lifetime");
     const BOOL list_uploads = !reference && argc == 4 && !strcmp(argv[3], "--list-uploads");
-    CHECK(argc != 4 || lifetime || list_uploads || rectangle_test || rectangle_state_test || lighting_test || texture_level_test || clip_test || color_state_test);
+    CHECK(argc != 4 || lifetime || list_uploads || rectangle_test || rectangle_state_test || lighting_test || texture_level_test || clip_test || color_state_test || blend_test);
     const BOOL pixels = reference || !strcmp(argv[2], "--pixels");
     CHECK(pixels || !strcmp(argv[2], "--state"));
 
@@ -1447,7 +1449,7 @@ int main(int argc, char **argv)
 #define SELECT(ctx) do { table = DrvSetContext(dc, ctx, NULL); CHECK(table && table->count == 336); } while (0)
 
     SELECT(a);
-    if (rectangle_test || rectangle_state_test || lighting_test || clip_test || color_state_test) {
+    if ((rectangle_test || rectangle_state_test || lighting_test || clip_test || color_state_test) && !blend_test) {
         if (color_state_test) color_state_integer_queries();
         if (clip_test) six_clip_planes(dll);
         if (lighting_test) lighting_dispatch();
@@ -1512,6 +1514,45 @@ int main(int argc, char **argv)
     }
     env_i(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_MODULATE);
     expect_error(GL_NO_ERROR);
+    if (blend_test) {
+        const GLfloat env_color[4] = {0.25f, 0.75f, 0.125f, 0.5f};
+        envfv(GL_TEXTURE_ENV, GL_TEXTURE_ENV_COLOR, env_color);
+        env_i(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_BLEND);
+        expect_error(GL_NO_ERROR);
+        GLint mode = 0;
+        ((void(APIENTRY*)(GLenum,GLenum,GLint*))(void*)table->slots[OSVGPU_GL_GET_TEX_ENV_IV])(GL_TEXTURE_ENV,GL_TEXTURE_ENV_MODE,&mode);
+        CHECK(mode == GL_BLEND); expect_error(GL_NO_ERROR);
+        if (pixels) {
+            /* RGBA atlas and white primary: C=1-T+T*env, A=texture alpha. */
+            quad(FALSE, 1);
+            pixel("GL_BLEND RGBA red",16,16,(const GLubyte[]){207,255,255,96},1);
+            pixel("GL_BLEND RGBA blue",48,16,(const GLubyte[]){255,255,143,192},1);
+            pixel("GL_BLEND RGBA green",16,48,(const GLubyte[]){255,191,255,64},1);
+            pixel("GL_BLEND RGBA mixed",48,48,(const GLubyte[]){111,207,227,255},1);
+            GLint old_unpack[4];
+            const GLenum names[4]={GL_UNPACK_ALIGNMENT,GL_UNPACK_ROW_LENGTH,GL_UNPACK_SKIP_ROWS,GL_UNPACK_SKIP_PIXELS};
+            for (unsigned j=0;j<4;j++) ((void(APIENTRY*)(GLenum,GLint*))(void*)table->slots[OSVGPU_GL_GET_INTEGERV])(names[j],&old_unpack[j]);
+            store(GL_UNPACK_ALIGNMENT,1);store(GL_UNPACK_ROW_LENGTH,0);store(GL_UNPACK_SKIP_ROWS,0);store(GL_UNPACK_SKIP_PIXELS,0);
+            GLuint rgb = 0; gen(1,&rgb);bind(GL_TEXTURE_2D,rgb);filters(GL_NEAREST);
+            image(GL_TEXTURE_2D,0,GL_RGB8,2,2,0,GL_RGBA,GL_UNSIGNED_BYTE,atlas);expect_error(GL_NO_ERROR);
+            quad(FALSE,1);
+            pixel("GL_BLEND RGB red",16,16,(const GLubyte[]){207,255,255,255},1);
+            pixel("GL_BLEND RGB blue",48,16,(const GLubyte[]){255,255,143,255},1);
+            pixel("GL_BLEND RGB green",16,48,(const GLubyte[]){255,191,255,255},1);
+            /* Luminance is an upload source converted to RGB, not a luminance base format. */
+            const GLubyte luminance[4]={64,128,255,32};
+            image(GL_TEXTURE_2D,0,GL_RGB8,2,2,0,GL_LUMINANCE,GL_UNSIGNED_BYTE,luminance);expect_error(GL_NO_ERROR);
+            quad(FALSE,1);
+            pixel("GL_BLEND luminance source 64",16,16,(const GLubyte[]){207,239,199,255},1);
+            pixel("GL_BLEND luminance source 128",48,16,(const GLubyte[]){159,223,143,255},1);
+            pixel("GL_BLEND luminance source 255",16,48,(const GLubyte[]){64,191,32,255},1);
+            for(unsigned j=0;j<4;j++) store(names[j],old_unpack[j]);
+            bind(GL_TEXTURE_2D,id);remove_names(1,&rgb);expect_error(GL_NO_ERROR);
+        }
+        env_i(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_MODULATE);
+        envfv(GL_TEXTURE_ENV, GL_TEXTURE_ENV_COLOR, (const GLfloat[]){0,0,0,0});
+        expect_error(GL_NO_ERROR);
+    }
     if (pixels) {
         for (int srgb = 0; srgb < 3; ++srgb) {
             (srgb == 1 ? enable : disable)(GL_FRAMEBUFFER_SRGB);
