@@ -43,6 +43,12 @@ int main(){
  exercise(8,8,56,56,"diagonal forward");exercise(56,56,8,8,"diagonal reversed");
  exercise(8,56,56,8,"diagonal opposite slope");exercise(56,8,8,56,"diagonal opposite reversed");
  set_capability<false>(GL_LINE_STIPPLE);auto fractionalBase=submitFractional(8.25f,9.25f,47.25f,40.25f);set_capability<true>(GL_LINE_STIPPLE);line_stipple(1,0x00ff);compare(fractionalBase,submitFractional(8.25f,9.25f,47.25f,40.25f),8.25f,9.25f,47.25f,40.25f,0x00ff,1,"fractional diagonal start");
+
+ for(auto ends:{std::array<float,4>{8,32,56,32},std::array<float,4>{56,32,8,32},std::array<float,4>{32,8,32,56},std::array<float,4>{32,56,32,8}}){
+  set_capability<false>(GL_LINE_STIPPLE);auto base=submitFractional(ends[0],ends[1],ends[2],ends[3]);
+  set_capability<true>(GL_LINE_STIPPLE);line_stipple(2,0x00ff);auto result=submitFractional(ends[0],ends[1],ends[2],ends[3]);
+  compare(base,result,ends[0],ends[1],ends[2],ends[3],0x00ff,2,"integer endpoint starts counter zero");
+ }
  set_capability<true>(GL_LINE_STIPPLE);
  for(GLenum shade:{GL_SMOOTH,GL_FLAT}) {shade_model(shade);for(auto test:{std::pair<unsigned,unsigned>{0xffff,1},{0,1},{0x00ff,1},{0x0001,2},{0xaaaa,3}}){line_stipple(test.second,GLushort(test.first));reset();segment(8,56,32);auto actual=capture();if(test.first==0xffff){set_capability<false>(GL_LINE_STIPPLE);auto solidBaseline=submit(8,32,56,32);set_capability<true>(GL_LINE_STIPPLE);check(actual==solidBaseline,"solid stipple matches disabled horizontal coverage");}}}
  shade_model(GL_SMOOTH);set_capability<false>(GL_LINE_STIPPLE);line_stipple(1,0x00ff);auto baseline1=submit(8,24,24,24);auto baseline2=submit(8,40,24,40);set_capability<true>(GL_LINE_STIPPLE);line_stipple(1,0x00ff);auto line1=submit(8,24,24,24);auto line2=submit(8,40,24,40);compare(baseline1,line1,8,24,24,24,0x00ff,1,"independent first");compare(baseline2,line2,8,40,24,40,0x00ff,1,"independent second");

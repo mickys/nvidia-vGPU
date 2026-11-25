@@ -913,3 +913,9 @@ $(BUILD)/production_gl_fragment.h: tools/extract_gl_fragment.py src/um/osvgpu_gl
 
 $(BUILD)/test_gl_fragment_compile.exe: tests/test_gl_fragment_compile.cpp src/um/osvgpu_gl_icd.cpp src/um/osvgpu_gl_icd_abi.h $(BUILD)/production_gl_fragment.h
 	$(WINCXX) -std=c++17 -Wall -Wextra -Werror -Wno-cast-function-type -static -fno-exceptions -fno-rtti -I$(BUILD) -o $@ $< -ld3d11 -ldxgi -lgdi32 -ldxguid
+
+$(BUILD)/test_gl_line_width_state.exe: tests/test_gl_line_width_state.cpp src/um/osvgpu_gl_icd.cpp src/um/osvgpu_gl_icd_abi.h
+	$(WINCXX) -std=c++17 -Wall -Wextra -Werror -Wno-cast-function-type -static -fno-exceptions -fno-rtti -o $@ $< -ld3d11 -ldxgi -lgdi32 -ldxguid
+
+$(BUILD)/test_gl_line_width_pixels.exe: tests/test_gl_line_width_pixels.cpp src/um/osvgpu_gl_icd.cpp src/um/osvgpu_gl_icd_abi.h
+	$(WINCXX) -std=c++17 -Wall -Wextra -Werror -Wno-cast-function-type -static -fno-exceptions -fno-rtti -o $@ $< -ld3d11 -ldxgi -lgdi32 -ldxguid
