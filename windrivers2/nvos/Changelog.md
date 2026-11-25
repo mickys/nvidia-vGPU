@@ -1,5 +1,13 @@
 # Changelog
 
+## Direct3D 10 · CheckCounter error contract
+
+Commit timestamp: 2026-11-25T21:09:48+02:00 · 2026-11-25 21:09:48 EET (UTC+02:00) · `31905a6`
+
+Integrated the independently reviewed no-counter capability-query patch. Current-source Werror SDK/WDK production UMD DLL and fixture builds passed; private Wine replay passed 376 checks across typed D3D10/10.1/11 callback tables and the full UMD draw/lifetime regression. The 18 optional runtime counter identifiers return `DXGI_DDI_ERR_UNSUPPORTED`; identifiers outside that range, including unadvertised device-dependent IDs, return `E_INVALIDARG`. Outputs and canaries remain untouched on failure, callback core identity is preserved, device-loss and missing-callback cases are safe, and `CheckCounterInfo` still advertises zero counters. The original-base and invalid-ID classification negatives exited 3 at their intended assertions. No counter measurement or D3D11 admission is added; CPU/Wine callback evidence only, with no native guest, installed ICD or physical GPU qualification.
+
+Exact patch `84d56df1b97dd4e5877d03e363754766e388cfef7af5f9b0f550cf8ef95641e5`; independent review `plan5-counter-review-349`; current-source integration `plan5-counter-merge-354`.
+
 ## OpenGL · evaluator attribute state
 
 Commit timestamp: 2026-11-25T20:49:04+02:00 · 2026-11-25 20:49:04 EET (UTC+02:00) · `6312930`

@@ -1005,6 +1005,11 @@
       "api": "OpenGL",
       "name": "OpenGL evaluator attribute state offline profile",
       "description": "Current-source Werror production ICD and nine evaluator fixture builds passed. Seven positive private Wine fixtures passed, including 1,119 evaluator state checks across 18 targets. GL_EVAL_BIT restores Map1/Map2 enable flags, grids and AUTO_NORMAL; map definitions remain outside attribute groups and persist across push/pop. The fixture checks EVAL/ALL/ENABLE/CURRENT masks, queries, nested state, display-list behavior and existing evaluator consumers. The original-base and enable-clear mutation negatives exited 3 at their intended assertions with GL_NO_ERROR. Decoded production HLSL, macros, cache axes, fragment layout and texture modes match the accepted logic contract; this permits reuse of the earlier shader matrix only, and no new matrix was run. This is bounded CPU/Wine state evidence: evaluator pixel output, full evaluator API behavior, public installed ICD, native guest and physical GPU remain unqualified."
+    },
+    {
+      "api": "Direct3D 10",
+      "name": "D3D10 CheckCounter capability-query offline profile",
+      "description": "Current-source Werror SDK/WDK UMD DLL and focused fixture builds passed; private Wine replay passed 376 checks through typed D3D10/10.1/11 callback tables. All 18 optional runtime-defined counter IDs return DXGI_DDI_ERR_UNSUPPORTED; identifiers outside the range, including unadvertised device-dependent IDs, return E_INVALIDARG. The query preserves output buffers and canaries on failure, remains safe after device loss, and handles an absent callback. CheckCounterInfo still advertises zero counters. The full UMD draw/lifetime regression passed. The original-base and invalid-ID misclassification negatives exited 3 at their intended assertions. This checks only the no-counter capability-query error contract; no counter measurement, D3D11 admission, native guest, runtime-created device or physical GPU behavior is qualified."
     }
   ]
 }
