@@ -1,5 +1,13 @@
 # Changelog
 
+## Vulkan · bounded buffer and memory transfer profile
+
+Commit timestamp: 2026-11-25T19:09:57+02:00 · 2026-11-25 19:09:57 EET (UTC+02:00) · `11b8f7f`
+
+Added a bounded, transfer-only buffer and memory lifecycle for exclusive buffers up to 16 MiB, 4 KiB requirements, one host-visible/coherent memory type, a 64 MiB heap and a 64-allocation cap. The callback-backed profile covers create/destroy, requirements, allocate/free, bind/map/unmap, flush/invalidate ranges, guarded byte-copy ranges and chunk boundaries, disjoint same-buffer copies, bounds, allocator callbacks and failed-destroy retention/retry. Current-source Werror production ICD and public/direct fixtures, production KMD object and extracted C6 CPU fixture passed. `test_wire` and 28,680 guarded Y8 encoder cases passed; the current controlled Vulkan, C6 callback and direct ICD Wine replays each exited 0. This is offline callback/CPU evidence only. Production physical-device discovery remains closed; no public-device, installed ICD, native KMD, coherency, native application or physical GPU claim is made. Public buffer/memory behavior remains unqualified and `vkCmdCopyBuffer` remains Blocked.
+
+Exact incremental patch `ccb87d19e1299cbd1adee2033c7faca88963290de35a9752484d304e41f4281a`; prerequisite 289 patch `49f67b371f128fe26e101f5673f952e9aea6d1c0aa8c8379249d96853722d945`; independent review `plan5-vulkan-memory-review-312`; current-source integration `plan5-vulkan-memory-merge-315`.
+
 ## OpenGL · TexGen planes and generated coordinates
 
 Commit timestamp: 2026-11-25T18:45:54+02:00 · 2026-11-25 18:45:54 EET (UTC+02:00) · `f17828a`
