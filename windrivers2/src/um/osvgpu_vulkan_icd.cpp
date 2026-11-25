@@ -522,6 +522,44 @@ static VKAPI_ATTR void VKAPI_CALL free_command_buffers(VkDevice device,
         device->command_buffer = {};
 }
 
+// Reset command contents without changing the live handle or loader-owned
+// dispatch prefix. This backend's successful submissions complete synchronously;
+// Vulkan requires external host synchronization and no pending buffers here.
+static void reset_recording(VkCommandBuffer_T &buffer)
+{
+    const VK_LOADER_DATA loader = buffer.loader;
+    VkDevice owner = buffer.owner;
+    buffer = {};
+    buffer.loader = loader;
+    buffer.owner = owner;
+    buffer.live = true;
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL reset_command_pool(VkDevice device,
+    VkCommandPool pool, VkCommandPoolResetFlags flags)
+{
+    if (!device || pool != &device->command_pool || !pool->live ||
+        (flags & ~VK_COMMAND_POOL_RESET_RELEASE_RESOURCES_BIT))
+        return VK_ERROR_UNKNOWN;
+    if (device->command_buffer.live)
+        reset_recording(device->command_buffer);
+    // Recordings use inline storage; no dynamic pool resources need releasing.
+    return VK_SUCCESS;
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL reset_command_buffer(VkCommandBuffer buffer,
+    VkCommandBufferResetFlags flags)
+{
+    if (!buffer || !buffer->live || !buffer->owner ||
+        buffer != &buffer->owner->command_buffer ||
+        !buffer->owner->command_pool.live ||
+        !(buffer->owner->command_pool.flags & VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT) ||
+        (flags & ~VK_COMMAND_BUFFER_RESET_RELEASE_RESOURCES_BIT))
+        return VK_ERROR_UNKNOWN;
+    reset_recording(*buffer);
+    return VK_SUCCESS;
+}
+
 static VKAPI_ATTR VkResult VKAPI_CALL begin_command_buffer(VkCommandBuffer buffer,
     const VkCommandBufferBeginInfo *info)
 {
@@ -767,6 +805,10 @@ static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL get_device_proc_addr(
         return reinterpret_cast<PFN_vkVoidFunction>(allocate_command_buffers);
     if (!std::strcmp(name, "vkFreeCommandBuffers"))
         return reinterpret_cast<PFN_vkVoidFunction>(free_command_buffers);
+    if (!std::strcmp(name, "vkResetCommandPool"))
+        return reinterpret_cast<PFN_vkVoidFunction>(reset_command_pool);
+    if (!std::strcmp(name, "vkResetCommandBuffer"))
+        return reinterpret_cast<PFN_vkVoidFunction>(reset_command_buffer);
     if (!std::strcmp(name, "vkBeginCommandBuffer"))
         return reinterpret_cast<PFN_vkVoidFunction>(begin_command_buffer);
     if (!std::strcmp(name, "vkCmdCopyBuffer"))
@@ -848,6 +890,8 @@ vk_icdGetInstanceProcAddr(VkInstance instance, const char *name)
     PROC(vkDestroyCommandPool, destroy_command_pool);
     PROC(vkAllocateCommandBuffers, allocate_command_buffers);
     PROC(vkFreeCommandBuffers, free_command_buffers);
+    PROC(vkResetCommandPool, reset_command_pool);
+    PROC(vkResetCommandBuffer, reset_command_buffer);
     PROC(vkBeginCommandBuffer, begin_command_buffer);
     PROC(vkCmdCopyBuffer, cmd_copy_buffer);
     PROC(vkEndCommandBuffer, end_command_buffer);

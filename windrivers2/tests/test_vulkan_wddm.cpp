@@ -615,10 +615,16 @@ int main()
     const auto initial_trace = trace;
     assert(wait_queue(transfer_queue) == VK_SUCCESS && wait_device(transfer_device) == VK_SUCCESS &&
         trace == initial_trace);
+    const auto reset_pool = reinterpret_cast<PFN_vkResetCommandPool>(gdpa(transfer_device,"vkResetCommandPool"));
+    const auto reset_buffer = reinterpret_cast<PFN_vkResetCommandBuffer>(gdpa(transfer_device,"vkResetCommandBuffer"));
+    assert(reset_pool && reset_buffer && gipa(instance,"vkResetCommandPool")==reinterpret_cast<PFN_vkVoidFunction>(reset_pool) &&
+        gipa(instance,"vkResetCommandBuffer")==reinterpret_cast<PFN_vkVoidFunction>(reset_buffer));
+    assert(!gipa(nullptr,"vkResetCommandPool") && !gipa(nullptr,"vkResetCommandBuffer"));
     VkCommandPoolCreateInfo pool_info{};
     pool_info.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
     VkCommandPool pool{};
     assert(create_pool(transfer_device, &pool_info, nullptr, &pool) == VK_SUCCESS && pool);
+    assert(reset_pool(transfer_device,pool,VK_COMMAND_POOL_RESET_RELEASE_RESOURCES_BIT)==VK_SUCCESS);
     VkCommandBufferAllocateInfo command_info{};
     command_info.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
     command_info.commandPool = pool;
@@ -644,14 +650,40 @@ int main()
     /* Without RESET_COMMAND_BUFFER_BIT, the failed recording is not initial
      * and vkBeginCommandBuffer cannot implicitly reset it. */
     assert(begin(recorded, &begin_info) == VK_ERROR_INITIALIZATION_FAILED);
+    // Invalid individual-reset usage is rejected; whole-pool reset is valid.
+    assert(reset_buffer(recorded,0)==VK_ERROR_UNKNOWN);
+    const auto reset_trace=trace;
+    assert(reset_pool(transfer_device,pool,0)==VK_SUCCESS && trace==reset_trace);
+    assert(begin(recorded,&begin_info)==VK_SUCCESS);
+    const VkBufferCopy abandoned{16,32,17};
+    copy(recorded,source_buffer,destination_buffer,1,&abandoned);
+    assert(reset_pool(transfer_device,pool,0)==VK_SUCCESS);
+    assert(begin(recorded,&begin_info)==VK_SUCCESS && end(recorded)==VK_ERROR_INITIALIZATION_FAILED);
+    assert(reset_pool(transfer_device,pool,VK_COMMAND_POOL_RESET_RELEASE_RESOURCES_BIT)==VK_SUCCESS);
+    assert(begin(recorded,&begin_info)==VK_SUCCESS);
+    copy(recorded,source_buffer,destination_buffer,1,&abandoned);
+    assert(reset_pool(transfer_device,pool,VkCommandPoolResetFlags(2))==VK_ERROR_UNKNOWN);
+    assert(end(recorded)==VK_SUCCESS); // rejected flags preserve the recording
+    assert(reset_pool(transfer_device,pool,0)==VK_SUCCESS && trace==reset_trace);
     destroy_pool(transfer_device, pool, nullptr);
     pool_info.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
     pool = VK_NULL_HANDLE;
     assert(create_pool(transfer_device, &pool_info, nullptr, &pool) == VK_SUCCESS && pool);
+    assert(reset_pool(transfer_device,pool,VK_COMMAND_POOL_RESET_RELEASE_RESOURCES_BIT)==VK_SUCCESS);
     command_info.commandPool = pool;
     recorded = VK_NULL_HANDLE;
     assert(allocate_commands(transfer_device, &command_info, &recorded) == VK_SUCCESS &&
         recorded && valid_loader_magic_value(recorded));
+    // Preserve dispatch data that a Vulkan loader installs after allocation.
+    auto *loader_prefix=reinterpret_cast<VK_LOADER_DATA *>(recorded);
+    const VK_LOADER_DATA initial_prefix=*loader_prefix;
+    loader_prefix->loaderData=reinterpret_cast<void *>(uintptr_t(0x12345678));
+    const VK_LOADER_DATA dispatch_prefix=*loader_prefix;
+    assert(reset_buffer(recorded,VK_COMMAND_BUFFER_RESET_RELEASE_RESOURCES_BIT)==VK_SUCCESS);
+    assert(!std::memcmp(loader_prefix,&dispatch_prefix,sizeof(dispatch_prefix)));
+    assert(reset_pool(transfer_device,pool,0)==VK_SUCCESS && !std::memcmp(loader_prefix,&dispatch_prefix,sizeof(dispatch_prefix)));
+    *loader_prefix=initial_prefix;
+    assert(valid_loader_magic_value(recorded));
     simulate_ranged_copy = true;
     for (UINT pass = 0; pass < 2; ++pass) {
         const VkBufferCopy region{pass ? 128u : 16u, pass ? 256u : 32u,
@@ -664,13 +696,24 @@ int main()
         // not a second Begin while a recording is already open.
         assert(begin(recorded, &begin_info) == VK_ERROR_INITIALIZATION_FAILED);
         copy(recorded, source_buffer, destination_buffer, 1, &region);
+        if(!pass) {
+            assert(reset_buffer(recorded,0)==VK_SUCCESS);
+            assert(begin(recorded,&begin_info)==VK_SUCCESS && end(recorded)==VK_ERROR_INITIALIZATION_FAILED);
+            assert(reset_buffer(recorded,VK_COMMAND_BUFFER_RESET_RELEASE_RESOURCES_BIT)==VK_SUCCESS);
+            assert(begin(recorded,&begin_info)==VK_SUCCESS);
+            copy(recorded,source_buffer,destination_buffer,1,&region);
+        }
         // A rejected Begin must not erase the already recorded copy.
         assert(begin(recorded, &begin_info) == VK_ERROR_INITIALIZATION_FAILED);
-        assert(end(recorded) == VK_SUCCESS &&
-            submit(transfer_queue, 1, &submit_info, VK_NULL_HANDLE) == VK_SUCCESS);
+        assert(end(recorded)==VK_SUCCESS);
+        assert(reset_buffer(recorded,VkCommandBufferResetFlags(2))==VK_ERROR_UNKNOWN);
+        assert(submit(transfer_queue,1,&submit_info,VK_NULL_HANDLE)==VK_SUCCESS);
         const auto completed_trace = trace;
         assert(wait_queue(transfer_queue) == VK_SUCCESS && wait_device(transfer_device) == VK_SUCCESS &&
             wait_queue(transfer_queue) == VK_SUCCESS && trace == completed_trace);
+        assert((pass ? reset_pool(transfer_device,pool,VK_COMMAND_POOL_RESET_RELEASE_RESOURCES_BIT) : reset_buffer(recorded,0))==VK_SUCCESS);
+        assert(submit(transfer_queue,1,&submit_info,VK_NULL_HANDLE)==VK_ERROR_INITIALIZATION_FAILED && trace==completed_trace);
+
 
     }
     for (UINT i = 0; i < osvgpu_probe_buffer_bytes; ++i) {
@@ -679,6 +722,7 @@ int main()
             static_cast<unsigned char>(~osvgpu_probe_pattern(i));
         assert(destination_bytes[i] == expected);
     }
+    std::puts("PASS public pool/buffer resets: initial/recording/executable/invalid states, release hints, loader dispatch and byte-verified rerecording");
     simulate_ranged_copy = false;
     expected_source_offset = expected_destination_offset = 0;
     expected_copy_bytes = osvgpu_probe_buffer_bytes;
