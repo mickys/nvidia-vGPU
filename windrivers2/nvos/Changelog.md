@@ -1,5 +1,13 @@
 # Changelog
 
+## OpenGL · Ten color-index setter entry points
+
+Commit timestamp: 2026-11-25T05:04:28+02:00 · 2026-11-25 05:04:28 EET (UTC+02:00) · `40481ce`
+
+Current-source Werror production and fixture builds and independent private Wine replay passed all ten scalar/vector index ordinals, direct numeric conversion, typed queries, legal Begin/End updates, copied list inputs, attribute restore and context isolation. Reviewer rounding, boolean, nested state and invalid-list controls and evaluator/grid/texture/list regressions passed. Exposed pixel formats remain RGBA; color-index framebuffer rendering, IndexPointer and native qualification remain open.
+
+Exact accepted patch `64c05fe7bbe3b0906f9dbd6cdb00970f2c8ffd52022ccd199f449287dcb699d8`; independent review `plan5-index-review-053`. Current raster index stays at its initial value for RGBA formats; no indexed-color pixel pass is claimed.
+
 ## OpenGL · Scalar texture parameter display lists
 
 Commit timestamp: 2026-11-25T04:57:50+02:00 · 2026-11-25 04:57:50 EET (UTC+02:00) · `2532cb6`

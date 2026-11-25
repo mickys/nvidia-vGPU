@@ -380,6 +380,56 @@
       "api": "OpenGL",
       "name": "glGetMapiv",
       "description": "Get Mapiv · GL_VERSION_1_0 (target, query, v) Project evidence: Current-source Werror production and five fixture builds and private Wine replays passed nine 1D map targets, float/double definitions, orders 1–8, independent Bernstein vertex and attribute checks, typed queries, copied display-list definitions, replay-time lookup and context state. Independent combined-grid replay passed EVAL restore and preserved map evaluation. Map2, remaining evaluator commands and native Windows pixels remain unqualified."
+    },
+    {
+      "api": "OpenGL",
+      "name": "glIndexd",
+      "description": "Indexd · GL_VERSION_1_0 (c) Project evidence: Current-source Werror production and fixture builds and independent private Wine replay passed all ten scalar/vector index ordinals, direct numeric conversion, typed queries, legal Begin/End updates, copied list inputs, attribute restore and context isolation. Reviewer rounding, boolean, nested state and invalid-list controls and evaluator/grid/texture/list regressions passed. Exposed pixel formats remain RGBA; color-index framebuffer rendering, IndexPointer and native qualification remain open."
+    },
+    {
+      "api": "OpenGL",
+      "name": "glIndexdv",
+      "description": "Indexdv · GL_VERSION_1_0 (c) Project evidence: Current-source Werror production and fixture builds and independent private Wine replay passed all ten scalar/vector index ordinals, direct numeric conversion, typed queries, legal Begin/End updates, copied list inputs, attribute restore and context isolation. Reviewer rounding, boolean, nested state and invalid-list controls and evaluator/grid/texture/list regressions passed. Exposed pixel formats remain RGBA; color-index framebuffer rendering, IndexPointer and native qualification remain open."
+    },
+    {
+      "api": "OpenGL",
+      "name": "glIndexf",
+      "description": "Indexf · GL_VERSION_1_0 (c) Project evidence: Current-source Werror production and fixture builds and independent private Wine replay passed all ten scalar/vector index ordinals, direct numeric conversion, typed queries, legal Begin/End updates, copied list inputs, attribute restore and context isolation. Reviewer rounding, boolean, nested state and invalid-list controls and evaluator/grid/texture/list regressions passed. Exposed pixel formats remain RGBA; color-index framebuffer rendering, IndexPointer and native qualification remain open."
+    },
+    {
+      "api": "OpenGL",
+      "name": "glIndexfv",
+      "description": "Indexfv · GL_VERSION_1_0 (c) Project evidence: Current-source Werror production and fixture builds and independent private Wine replay passed all ten scalar/vector index ordinals, direct numeric conversion, typed queries, legal Begin/End updates, copied list inputs, attribute restore and context isolation. Reviewer rounding, boolean, nested state and invalid-list controls and evaluator/grid/texture/list regressions passed. Exposed pixel formats remain RGBA; color-index framebuffer rendering, IndexPointer and native qualification remain open."
+    },
+    {
+      "api": "OpenGL",
+      "name": "glIndexi",
+      "description": "Indexi · GL_VERSION_1_0 (c) Project evidence: Current-source Werror production and fixture builds and independent private Wine replay passed all ten scalar/vector index ordinals, direct numeric conversion, typed queries, legal Begin/End updates, copied list inputs, attribute restore and context isolation. Reviewer rounding, boolean, nested state and invalid-list controls and evaluator/grid/texture/list regressions passed. Exposed pixel formats remain RGBA; color-index framebuffer rendering, IndexPointer and native qualification remain open."
+    },
+    {
+      "api": "OpenGL",
+      "name": "glIndexiv",
+      "description": "Indexiv · GL_VERSION_1_0 (c) Project evidence: Current-source Werror production and fixture builds and independent private Wine replay passed all ten scalar/vector index ordinals, direct numeric conversion, typed queries, legal Begin/End updates, copied list inputs, attribute restore and context isolation. Reviewer rounding, boolean, nested state and invalid-list controls and evaluator/grid/texture/list regressions passed. Exposed pixel formats remain RGBA; color-index framebuffer rendering, IndexPointer and native qualification remain open."
+    },
+    {
+      "api": "OpenGL",
+      "name": "glIndexs",
+      "description": "Indexs · GL_VERSION_1_0 (c) Project evidence: Current-source Werror production and fixture builds and independent private Wine replay passed all ten scalar/vector index ordinals, direct numeric conversion, typed queries, legal Begin/End updates, copied list inputs, attribute restore and context isolation. Reviewer rounding, boolean, nested state and invalid-list controls and evaluator/grid/texture/list regressions passed. Exposed pixel formats remain RGBA; color-index framebuffer rendering, IndexPointer and native qualification remain open."
+    },
+    {
+      "api": "OpenGL",
+      "name": "glIndexsv",
+      "description": "Indexsv · GL_VERSION_1_0 (c) Project evidence: Current-source Werror production and fixture builds and independent private Wine replay passed all ten scalar/vector index ordinals, direct numeric conversion, typed queries, legal Begin/End updates, copied list inputs, attribute restore and context isolation. Reviewer rounding, boolean, nested state and invalid-list controls and evaluator/grid/texture/list regressions passed. Exposed pixel formats remain RGBA; color-index framebuffer rendering, IndexPointer and native qualification remain open."
+    },
+    {
+      "api": "OpenGL",
+      "name": "glIndexub",
+      "description": "Indexub · GL_VERSION_1_1 (c) Project evidence: Current-source Werror production and fixture builds and independent private Wine replay passed all ten scalar/vector index ordinals, direct numeric conversion, typed queries, legal Begin/End updates, copied list inputs, attribute restore and context isolation. Reviewer rounding, boolean, nested state and invalid-list controls and evaluator/grid/texture/list regressions passed. Exposed pixel formats remain RGBA; color-index framebuffer rendering, IndexPointer and native qualification remain open."
+    },
+    {
+      "api": "OpenGL",
+      "name": "glIndexubv",
+      "description": "Indexubv · GL_VERSION_1_1 (c) Project evidence: Current-source Werror production and fixture builds and independent private Wine replay passed all ten scalar/vector index ordinals, direct numeric conversion, typed queries, legal Begin/End updates, copied list inputs, attribute restore and context isolation. Reviewer rounding, boolean, nested state and invalid-list controls and evaluator/grid/texture/list regressions passed. Exposed pixel formats remain RGBA; color-index framebuffer rendering, IndexPointer and native qualification remain open."
     }
   ]
 }
