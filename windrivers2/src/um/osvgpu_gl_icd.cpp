@@ -318,7 +318,7 @@ using StipplePattern = std::array<GLuint, 32>;
 enum class ListOp { front_face, depth_range, polygon_offset, polygon_mode, edge_flag, polygon_stipple, begin, end, vertex, rectangle, raster_position, bitmap, translate, normal, color, material, shade, call, call_offset, list_base, enable, disable, alpha_func, blend_func,
                     tex_coord, bind_texture, tex_env, texture_upload, array_draw, fog, hint,
                     fog_coord, push_attrib, pop_attrib, color_material, light_model, light, clip_plane, tex_gen_mode,
-                    clear, clear_index, clear_color, clear_depth, clear_stencil, depth_mask, stencil_mask, scissor, stencil_func, stencil_op, color_mask, draw_buffer, read_buffer, scale, push_matrix, pop_matrix, matrix_mode, load_identity, load_matrix, mult_matrix, prioritize_textures, map_grid1, map_grid2, map1, eval1, tex_parameter, index, index_mask, pixel_transfer_f, pixel_transfer_i };
+                    clear, clear_index, clear_color, clear_depth, clear_stencil, depth_mask, stencil_mask, scissor, stencil_func, stencil_op, color_mask, draw_buffer, read_buffer, scale, push_matrix, pop_matrix, matrix_mode, load_identity, load_matrix, mult_matrix, prioritize_textures, map_grid1, map_grid2, map1, map2, eval1, tex_parameter, index, index_mask, pixel_transfer_f, pixel_transfer_i };
 
 struct PixelStoreState {
     GLint alignment = 4, row_length = 0, skip_rows = 0, skip_pixels = 0;
@@ -489,7 +489,10 @@ constexpr GLenum saved_enables[] = {GL_TEXTURE_2D, GL_DEPTH_TEST, GL_FRAMEBUFFER
     GL_TEXTURE_GEN_S, GL_TEXTURE_GEN_T, GL_SCISSOR_TEST, GL_STENCIL_TEST, GL_POLYGON_STIPPLE,
     GL_POLYGON_OFFSET_FILL, GL_MAP1_COLOR_4, GL_MAP1_INDEX, GL_MAP1_NORMAL,
     GL_MAP1_TEXTURE_COORD_1, GL_MAP1_TEXTURE_COORD_2, GL_MAP1_TEXTURE_COORD_3,
-    GL_MAP1_TEXTURE_COORD_4, GL_MAP1_VERTEX_3, GL_MAP1_VERTEX_4};
+    GL_MAP1_TEXTURE_COORD_4, GL_MAP1_VERTEX_3, GL_MAP1_VERTEX_4,
+    GL_MAP2_COLOR_4, GL_MAP2_INDEX, GL_MAP2_NORMAL, GL_MAP2_TEXTURE_COORD_1,
+    GL_MAP2_TEXTURE_COORD_2, GL_MAP2_TEXTURE_COORD_3, GL_MAP2_TEXTURE_COORD_4,
+    GL_MAP2_VERTEX_3, GL_MAP2_VERTEX_4};
 
 struct RasterPosition {
     GLfloat window[4] = {0, 0, 0, 1};
@@ -545,6 +548,7 @@ struct EvaluatorGrid {
 
 constexpr unsigned max_eval_order = 8;
 constexpr unsigned map1_components[] = {4, 1, 3, 1, 2, 3, 4, 3, 4};
+constexpr unsigned map2_components[] = {4, 1, 3, 1, 2, 3, 4, 3, 4};
 
 int map1_index(GLenum target)
 {
@@ -552,10 +556,24 @@ int map1_index(GLenum target)
         static_cast<int>(target - GL_MAP1_COLOR_4) : -1;
 }
 
+int map2_index(GLenum target)
+{
+    return target >= GL_MAP2_COLOR_4 && target <= GL_MAP2_VERTEX_4 &&
+        target != GL_MAP2_GRID_DOMAIN && target != GL_MAP2_GRID_SEGMENTS ?
+        static_cast<int>(target - GL_MAP2_COLOR_4) : -1;
+}
+
 struct EvaluatorMap1 {
     GLint order = 1;
     GLdouble first = 0, last = 1;
     GLdouble coefficients[max_eval_order][4] = {};
+    bool enabled = false;
+};
+
+struct EvaluatorMap2 {
+    GLint uorder = 1, vorder = 1;
+    GLdouble ufirst = 0, ulast = 1, vfirst = 0, vlast = 1;
+    GLdouble coefficients[max_eval_order][max_eval_order][4] = {};
     bool enabled = false;
 };
 
@@ -569,11 +587,22 @@ std::array<EvaluatorMap1, ARRAYSIZE(map1_components)> initial_maps1()
     return maps;
 }
 
+std::array<EvaluatorMap2, ARRAYSIZE(map2_components)> initial_maps2()
+{
+    std::array<EvaluatorMap2, ARRAYSIZE(map2_components)> maps;
+    std::fill_n(&maps[0].coefficients[0][0][0], 4, 1.0);
+    maps[1].coefficients[0][0][0] = 1;
+    maps[2].coefficients[0][0][2] = 1;
+    maps[6].coefficients[0][0][3] = maps[8].coefficients[0][0][3] = 1;
+    return maps;
+}
+
 struct ServerAttrib {
     GLfloat color_index;
     GLuint index_write_mask;
     EvaluatorGrid grid1, grid2[2];
     std::array<EvaluatorMap1, ARRAYSIZE(map1_components)> maps1;
+    std::array<EvaluatorMap2, ARRAYSIZE(map2_components)> maps2;
     GLuint list_base;
     std::array<GLclampd, 2> depth_range;
     GLfloat clear_index;
@@ -1013,6 +1042,7 @@ struct Context {
     GLuint index_write_mask = ~GLuint(0);
     EvaluatorGrid grid1, grid2[2];
     std::array<EvaluatorMap1, ARRAYSIZE(map1_components)> maps1 = initial_maps1();
+    std::array<EvaluatorMap2, ARRAYSIZE(map2_components)> maps2 = initial_maps2();
     HDC dc;
     const int pixel_format;
     osvgpu_gl_context_handle handle = 0;
@@ -1100,6 +1130,8 @@ struct Context {
     {
         if (const int index = map1_index(cap); index >= 0)
             return &maps1[index].enabled;
+        if (const int index = map2_index(cap); index >= 0)
+            return &maps2[index].enabled;
         switch (cap) {
         case GL_TEXTURE_2D: return &texture_enabled;
         case GL_TEXTURE_GEN_S: return &texgen[0].enabled;
@@ -4648,21 +4680,101 @@ void APIENTRY map1f(GLenum target, GLfloat first, GLfloat last,
 }
 
 template<typename Scalar>
+void APIENTRY map2(GLenum target, GLdouble ufirst, GLdouble ulast, GLint ustride,
+                  GLint uorder, GLdouble vfirst, GLdouble vlast, GLint vstride,
+                  GLint vorder, const Scalar *points)
+{
+    if (!outside_primitive()) return;
+    const int index = map2_index(target);
+    if (index < 0) { set_error(GL_INVALID_ENUM); return; }
+    const unsigned components = map2_components[index];
+    if (ufirst == ulast || vfirst == vlast || ustride < static_cast<GLint>(components) ||
+        vstride < static_cast<GLint>(components) || uorder < 1 || uorder > static_cast<GLint>(max_eval_order) ||
+        vorder < 1 || vorder > static_cast<GLint>(max_eval_order) || !points) {
+        set_error(GL_INVALID_VALUE); return;
+    }
+    const uint64_t last = uint64_t(uorder - 1) * uint64_t(ustride) +
+        uint64_t(vorder - 1) * uint64_t(vstride) + components;
+    if (last > UINT64_MAX / sizeof(Scalar) ||
+        last * sizeof(Scalar) - 1 > UINTPTR_MAX - reinterpret_cast<uintptr_t>(points)) {
+        set_error(GL_INVALID_VALUE); return;
+    }
+    EvaluatorMap2 map;
+    map.uorder = uorder; map.vorder = vorder;
+    map.ufirst = ufirst; map.ulast = ulast; map.vfirst = vfirst; map.vlast = vlast;
+    map.enabled = current->maps2[index].enabled;
+    for (GLint u = 0; u < uorder; ++u)
+        for (GLint v = 0; v < vorder; ++v)
+            for (unsigned c = 0; c < components; ++c) {
+                Scalar value;
+                const uint64_t element = uint64_t(u) * uint64_t(ustride) +
+                    uint64_t(v) * uint64_t(vstride) + c;
+                memcpy(&value, reinterpret_cast<const GLubyte *>(points) + element * sizeof(Scalar), sizeof(value));
+                map.coefficients[u][v][c] = value;
+            }
+    if (current->compiling && !current->list_depth) {
+        const size_t payload = size_t(uorder) * vorder * sizeof(map.coefficients[0][0]);
+        if (payload > max_list_payload_bytes - current->pending_list.payload_bytes) {
+            current->compile_failed = true; set_error(GL_OUT_OF_MEMORY); return;
+        }
+        ListCommand command{ListOp::map2, target,
+            static_cast<GLenum>((uorder << 4) | vorder)};
+        command.plane[0] = ufirst; command.plane[1] = ulast;
+        command.plane[2] = vfirst; command.plane[3] = vlast;
+        command.bitmap.reset(new (std::nothrow) GLubyte[payload]);
+        if (!command.bitmap) { current->compile_failed = true; set_error(GL_OUT_OF_MEMORY); return; }
+        for (GLint u = 0; u < uorder; ++u)
+            for (GLint v = 0; v < vorder; ++v)
+                memcpy(command.bitmap.get() + (size_t(u) * vorder + v) * sizeof(map.coefficients[0][0]),
+                    map.coefficients[u][v], sizeof(map.coefficients[0][0]));
+        current->pending_list.payload_bytes += payload;
+        if (record_list_command(std::move(command))) return;
+    }
+    current->maps2[index] = map;
+}
+
+void APIENTRY map2d(GLenum target, GLdouble ufirst, GLdouble ulast, GLint ustride,
+                   GLint uorder, GLdouble vfirst, GLdouble vlast, GLint vstride,
+                   GLint vorder, const GLdouble *points)
+{ map2(target, ufirst, ulast, ustride, uorder, vfirst, vlast, vstride, vorder, points); }
+
+void APIENTRY map2f(GLenum target, GLfloat ufirst, GLfloat ulast, GLint ustride,
+                   GLint uorder, GLfloat vfirst, GLfloat vlast, GLint vstride,
+                   GLint vorder, const GLfloat *points)
+{ map2(target, ufirst, ulast, ustride, uorder, vfirst, vlast, vstride, vorder, points); }
+
+template<typename Scalar>
 void APIENTRY get_map(GLenum target, GLenum query, Scalar *values)
 {
     if (!outside_primitive()) return;
-    const int index = map1_index(target);
+    int index = map1_index(target);
+    const bool is_map2 = index < 0;
+    if (is_map2) index = map2_index(target);
     if (index < 0 || (query != GL_COEFF && query != GL_ORDER && query != GL_DOMAIN)) {
         set_error(GL_INVALID_ENUM); return;
     }
     if (!values) { set_error(GL_INVALID_VALUE); return; }
-    const auto &map = current->maps1[index];
     const auto store = [values](size_t offset, GLdouble value) {
         if constexpr (std::is_same_v<Scalar, GLint>)
             values[offset] = std::isnan(value) ? 0 : static_cast<GLint>(std::clamp(
                 std::round(value), double(INT_MIN), double(INT_MAX)));
         else values[offset] = static_cast<Scalar>(value);
     };
+    if (is_map2) {
+        const auto &map = current->maps2[index];
+        if (query == GL_ORDER) { store(0, map.uorder); store(1, map.vorder); return; }
+        if (query == GL_DOMAIN) {
+            store(0, map.ufirst); store(1, map.ulast); store(2, map.vfirst); store(3, map.vlast); return;
+        }
+        const unsigned components = map2_components[index];
+        for (GLint u = 0; u < map.uorder; ++u)
+            for (GLint v = 0; v < map.vorder; ++v)
+                for (unsigned c = 0; c < components; ++c)
+                    store((size_t(u) * map.vorder + v) * components + c,
+                          map.coefficients[u][v][c]);
+        return;
+    }
+    const auto &map = current->maps1[index];
     if (query == GL_ORDER) { store(0, map.order); return; }
     if (query == GL_DOMAIN) { store(0, map.first); store(1, map.last); return; }
     const unsigned components = map1_components[index];
@@ -5787,14 +5899,8 @@ void APIENTRY set_capability(GLenum capability)
         set_error(GL_INVALID_ENUM);
         return;
     }
-    if ((capability == GL_FRAMEBUFFER_SRGB || capability == GL_BLEND || capability == GL_ALPHA_TEST ||
-         capability == GL_STENCIL_TEST || capability == GL_TEXTURE_2D || capability == GL_FOG ||
-         capability == GL_COLOR_MATERIAL || capability == GL_POLYGON_STIPPLE ||
-         capability == GL_POLYGON_OFFSET_FILL ||
-         (capability >= GL_CLIP_PLANE0 && capability < GL_CLIP_PLANE0 + user_clip_planes) ||
-         capability == GL_TEXTURE_GEN_S ||
-         capability == GL_TEXTURE_GEN_T || capability == GL_SCISSOR_TEST) &&
-        record_list_command({enabled ? ListOp::enable : ListOp::disable, capability}))
+    // Every valid server capability is display-list state; client enables have a separate entry point.
+    if (record_list_command({enabled ? ListOp::enable : ListOp::disable, capability}))
         return;
     if (*state == enabled)
         return;
@@ -6699,8 +6805,10 @@ void APIENTRY push_attrib(GLbitfield mask)
         saved.grid1 = current->grid1;
         std::copy_n(current->grid2, 2, saved.grid2);
     }
-    if (mask & GL_EVAL_BIT)
+    if (mask & GL_EVAL_BIT) {
         saved.maps1 = current->maps1;
+        saved.maps2 = current->maps2;
+    }
     if (mask & GL_LIST_BIT)
         saved.list_base = current->list_base;
     if (mask & GL_VIEWPORT_BIT)
@@ -6791,8 +6899,10 @@ void APIENTRY pop_attrib()
         current->grid1 = saved.grid1;
         std::copy_n(saved.grid2, 2, current->grid2);
     }
-    if (saved.mask & GL_EVAL_BIT)
+    if (saved.mask & GL_EVAL_BIT) {
         current->maps1 = saved.maps1;
+        current->maps2 = saved.maps2;
+    }
     if (saved.mask & GL_LIST_BIT)
         current->list_base = saved.list_base;
     if (saved.mask & GL_VIEWPORT_BIT)
@@ -6946,6 +7056,14 @@ void replay_list(GLuint name)
         case ListOp::map_grid2: map_grid2d(command.first, command.plane[0], command.plane[1], command.second, command.plane[2], command.plane[3]); break;
         case ListOp::map1: map1(command.first, command.plane[0], command.plane[1], 4,
             command.second, reinterpret_cast<const GLdouble *>(command.bitmap.get())); break;
+        case ListOp::map2: {
+            const GLint uorder = command.second >> 4, vorder = command.second & 15;
+            // Captured control points have four doubles each, independent of target arity.
+            map2(command.first, command.plane[0], command.plane[1], vorder * 4,
+                 uorder, command.plane[2], command.plane[3], 4, vorder,
+                 reinterpret_cast<const GLdouble *>(command.bitmap.get()));
+            break;
+        }
         case ListOp::eval1: eval_coord1d(command.plane[0]); break;
         case ListOp::pixel_transfer_f: pixel_transfer_f(command.first, v[0]); break;
         case ListOp::pixel_transfer_i: pixel_transfer_i(command.first, static_cast<GLint>(command.plane[0])); break;
@@ -7457,6 +7575,8 @@ const osvgpu_gl_dispatch &dispatch()
         entries.slots[OSVGPU_GL_MAP_GRID2F] = surface_guarded_proc<map_grid2f>();
         entries.slots[OSVGPU_GL_MAP1D] = surface_guarded_proc<map1<GLdouble>>();
         entries.slots[OSVGPU_GL_MAP1F] = surface_guarded_proc<map1f>();
+        entries.slots[222] = surface_guarded_proc<map2d>();
+        entries.slots[223] = surface_guarded_proc<map2f>();
         entries.slots[OSVGPU_GL_EVAL_COORD1D] = surface_guarded_proc<eval_coord1d>();
         entries.slots[OSVGPU_GL_EVAL_COORD1DV] = surface_guarded_proc<eval_coord1v<GLdouble>>();
         entries.slots[OSVGPU_GL_EVAL_COORD1F] = surface_guarded_proc<eval_coord1f>();
