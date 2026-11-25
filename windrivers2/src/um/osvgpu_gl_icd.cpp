@@ -3703,6 +3703,29 @@ void APIENTRY tex_parameter_f(GLenum target, GLenum parameter, GLfloat value)
     }
 }
 
+void APIENTRY get_tex_parameter_fv(GLenum target, GLenum parameter, GLfloat *value)
+{
+    if (!outside_primitive())
+        return;
+    if (target != GL_TEXTURE_2D) {
+        set_error(GL_INVALID_ENUM);
+        return;
+    }
+    if (parameter != GL_TEXTURE_MIN_FILTER && parameter != GL_TEXTURE_MAG_FILTER &&
+        parameter != GL_TEXTURE_WRAP_S && parameter != GL_TEXTURE_WRAP_T) {
+        set_error(GL_INVALID_ENUM);
+        return;
+    }
+    if (!value) {
+        set_error(GL_INVALID_VALUE);
+        return;
+    }
+    ListLock<false> lock(current->list_space->texture_lock);
+    const auto &texture = current->texture();
+    *value = static_cast<GLfloat>(parameter == GL_TEXTURE_MIN_FILTER ? texture.min_filter :
+        parameter == GL_TEXTURE_MAG_FILTER ? texture.mag_filter : GL_REPEAT);
+}
+
 void APIENTRY tex_env_f(GLenum target, GLenum parameter, GLfloat value)
 {
     if (!outside_primitive())
@@ -6876,6 +6899,7 @@ const osvgpu_gl_dispatch &dispatch()
         entries.slots[OSVGPU_GL_GET_BOOLEANV] = surface_guarded_proc<get_state<GLboolean>>();
         entries.slots[OSVGPU_GL_GET_DOUBLEV] = surface_guarded_proc<get_state<GLdouble>>();
         entries.slots[OSVGPU_GL_GET_FLOATV] = surface_guarded_proc<get_state<GLfloat>>();
+        entries.slots[OSVGPU_GL_GET_TEX_PARAMETER_FV] = surface_guarded_proc<get_tex_parameter_fv>();
         entries.slots[OSVGPU_GL_GET_TEX_LEVEL_PARAMETER_FV] = surface_guarded_proc<get_tex_level_parameter<GLfloat>>();
         entries.slots[OSVGPU_GL_GET_TEX_LEVEL_PARAMETER_IV] = surface_guarded_proc<get_tex_level_parameter<GLint>>();
         entries.slots[OSVGPU_GL_GET_INTEGERV] = surface_guarded_proc<get_state<GLint>>();
