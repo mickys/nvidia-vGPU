@@ -775,6 +775,21 @@
       "api": "OpenGL",
       "name": "glPopAttrib",
       "description": "glPopAttrib partially restores the tested GL_COLOR_BUFFER_BIT subset (clear RGBA, blend enable/factors) with blend cache invalidation and execution-time display-list behavior. Other mask behavior, including Dither and logic operations, is not qualified. Function status remains Partial; CPU/Wine only."
+    },
+    {
+      "api": "OpenGL",
+      "name": "glCopyTexImage2D",
+      "description": "Added partial 2D CopyTexImage and CopyTexSubImage support with normalized logical formats, resource-backed source readback and exactly-once pixel transfer. Invalid target/level/format/range errors are distinguished and rejected calls preserve texture state. The current production ICD built with Werror; four focused private Wine fixtures passed, including 263 rendered copied-format cases, readback guards and transfer behavior, plus line-width and color-attribute regressions. The fragment constant-buffer TextureFormat layout remains an internal implementation detail (offset 204, size 208). Explicit border=1 images remain unsupported. glCopyTexImage2D and glCopyTexSubImage2D remain Partial; GetTexImage query deltas are tracked separately. No current native, public ICD, or physical GPU behavior is claimed. Function status remains Partial."
+    },
+    {
+      "api": "OpenGL",
+      "name": "glCopyTexSubImage2D",
+      "description": "Added partial 2D CopyTexImage and CopyTexSubImage support with normalized logical formats, resource-backed source readback and exactly-once pixel transfer. Invalid target/level/format/range errors are distinguished and rejected calls preserve texture state. The current production ICD built with Werror; four focused private Wine fixtures passed, including 263 rendered copied-format cases, readback guards and transfer behavior, plus line-width and color-attribute regressions. The fragment constant-buffer TextureFormat layout remains an internal implementation detail (offset 204, size 208). Explicit border=1 images remain unsupported. glCopyTexImage2D and glCopyTexSubImage2D remain Partial; GetTexImage query deltas are tracked separately. No current native, public ICD, or physical GPU behavior is claimed. Function status remains Partial."
+    },
+    {
+      "api": "OpenGL",
+      "name": "GL 1.1 CopyTexImage2D/CopyTexSubImage2D internal pixel qualification",
+      "description": "Internal supported-format normalization and 2D resource-backed copy path passed 263 rendered format cases. Readback guards, pixel transfer mapping, exactly-once copy, format/error distinctions and failure nonmutation passed in focused private CPU/Wine fixtures. The fragment constant-buffer TextureFormat field is at offset 204 in a 208-byte buffer. WARP was requested; the adapter identity is reported separately and does not establish GPU qualification. Explicit border=1 images and broad legacy formats remain unsupported; no current native/public ICD result is claimed."
     }
   ]
 }

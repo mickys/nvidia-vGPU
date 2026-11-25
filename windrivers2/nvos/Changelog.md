@@ -1,5 +1,13 @@
 # Changelog
 
+## OpenGL · partial CopyTexImage2D and CopyTexSubImage2D
+
+Commit timestamp: 2026-11-25T14:17:29+02:00 · 2026-11-25 14:17:29 EET (UTC+02:00) · `5e03c91`
+
+Added partial 2D CopyTexImage and CopyTexSubImage support with normalized logical formats, resource-backed source readback and exactly-once pixel transfer. Invalid target/level/format/range errors are distinguished and rejected calls preserve texture state. The current production ICD built with Werror; four focused private Wine fixtures passed, including 263 rendered copied-format cases, readback guards and transfer behavior, plus line-width and color-attribute regressions. The fragment constant-buffer TextureFormat layout remains an internal implementation detail (offset 204, size 208). Explicit border=1 images remain unsupported. glCopyTexImage2D and glCopyTexSubImage2D remain Partial; GetTexImage query deltas are tracked separately. No current native, public ICD, or physical GPU behavior is claimed.
+
+Exact patch 6fe394feb99ba0a5b78ff2058f628a21161b03f3bee8a06c672f371f7c235d93; independent review `plan5-copytex-error-review-238`; current-source qualification `plan5-copytex-merge-240`. The original native receipt 196 applies only to an older source tree.
+
 ## OpenGL · color-buffer attribute restoration
 
 Commit timestamp: 2026-11-25T13:54:51+02:00 · 2026-11-25 13:54:51 EET (UTC+02:00) · `873bcba`
