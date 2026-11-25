@@ -44,12 +44,12 @@
     {
       "api": "OpenGL",
       "name": "glDisable",
-      "description": "Private ICD CPU fixture passed valid server capability enable/disable recording in GL_COMPILE and GL_COMPILE_AND_EXECUTE, replay and enable-state restoration, including all Map1/Map2 targets, lights and clip planes. Rendering effects and native Windows qualification remain incomplete."
+      "description": "Private ICD CPU fixture passed valid capability enable/disable recording, replay and state restoration for tested targets. The current logic-op pixel fixture also verifies GL_COLOR_LOGIC_OP/GL_INDEX_LOGIC_OP toggles and rendering through the fallback. Public rendering and native Windows qualification remain incomplete; function status remains Partial."
     },
     {
       "api": "OpenGL",
       "name": "glEnable",
-      "description": "Private ICD CPU fixture passed valid server capability enable/disable recording in GL_COMPILE and GL_COMPILE_AND_EXECUTE, replay and enable-state restoration, including all Map1/Map2 targets, lights and clip planes. Rendering effects and native Windows qualification remain incomplete."
+      "description": "Private ICD CPU fixture passed valid capability enable/disable recording, replay and state restoration for tested targets. The current logic-op pixel fixture also verifies GL_COLOR_LOGIC_OP/GL_INDEX_LOGIC_OP toggles and rendering through the fallback. Public rendering and native Windows qualification remain incomplete; function status remains Partial."
     },
     {
       "api": "OpenGL",
@@ -769,12 +769,12 @@
     {
       "api": "OpenGL",
       "name": "glPushAttrib",
-      "description": "glPushAttrib partially implements attribute-group capture for tested masks, including GL_COLOR_BUFFER_BIT clear RGBA and blend enable/factors. GL_CURRENT_BIT and GL_ACCUM_BUFFER_BIT state remain isolated. Other mask behavior, including Dither and logic operations, is not qualified. Function status remains Partial; CPU/Wine only."
+      "description": "glPushAttrib remains Partial. Current CPU/Wine logic-op fixture verifies GL_COLOR_BUFFER_BIT saves/restores logic mode and enable state, and GL_ENABLE_BIT restores color/index logic enables. Other attribute masks and native/public ICD behavior remain incomplete."
     },
     {
       "api": "OpenGL",
       "name": "glPopAttrib",
-      "description": "glPopAttrib partially restores the tested GL_COLOR_BUFFER_BIT subset (clear RGBA, blend enable/factors) with blend cache invalidation and execution-time display-list behavior. Other mask behavior, including Dither and logic operations, is not qualified. Function status remains Partial; CPU/Wine only."
+      "description": "glPopAttrib remains Partial. Current CPU/Wine logic-op fixture verifies GL_COLOR_BUFFER_BIT saves/restores logic mode and enable state, and GL_ENABLE_BIT restores color/index logic enables. Other attribute masks and native/public ICD behavior remain incomplete."
     },
     {
       "api": "OpenGL",
@@ -830,6 +830,16 @@
       "api": "Vulkan",
       "name": "Vulkan queue/device idle completion profile",
       "description": "The controlled internal single-queue profile verifies that QueueSubmit waits for ordered CPU completion before success. After render, signal, or completion-wait failure, both queue/device idle return sticky VK_ERROR_DEVICE_LOST and later valid submits are blocked without another backend call. The fixture injects each failure on an isolated device. Current-source production ICD and both Vulkan fixtures built with Werror; controlled KMT callback-byte replay and production direct DLL-loader replay passed under Wine. Independent review also passed both negative controls. Public physical-device enumeration remains zero, so public Vulkan idle/submit calls remain blocked and unqualified. The equivalence depends on the current synchronous one-queue submit invariant; generic buffers/memory, semaphores/fences, native applications, public ICD routing, and physical GPU behavior remain open."
+    },
+    {
+      "api": "OpenGL",
+      "name": "glLogicOp",
+      "description": "The internal CPU/Wine shader fallback passed all 16 Boolean operations, bounded state/display-list/attribute checks and resource-backed pixel cases. The fixture disabled native D3D11.1 output-merger logic support. Public glLogicOp remains Partial; current native Windows, public ICD and physical GPU behavior are unqualified."
+    },
+    {
+      "api": "OpenGL",
+      "name": "GL logic-operation fallback pixel qualification",
+      "description": "Current-source CPU/Wine fallback pixels verified all 16 Boolean operations per channel, overlapping points/lines/triangles within and across draws, color masks, alpha/stencil/scissor/depth effects (including NOOP), blend precedence, framebuffer-sRGB, copied ALPHA/INTENSITY textures, 1D texture XOR, and zero/full polygon-stipple pixels. Production ICD, fragment compiler and fourteen resource/state fixtures built with Werror; all fourteen Wine/D3D11 resource replays passed. The independent review also passed 27,648 shader variants and an exhaustive 1,048,576-case byte oracle. Shader range [1,2) had an initial interrupted exit 143 before a successful retry; its log records a Wine teardown page-fault diagnostic after the variant PASS line. The fixture reported native D3D11.1 output-merger logic-op support disabled and exercised only the shader fallback. Public glLogicOp/state APIs remain Partial. The older WARP receipt 249 applies only to its old exact source patch and EXE; this composition has no current native guest, installed public ICD, or physical GPU qualification."
     }
   ]
 }

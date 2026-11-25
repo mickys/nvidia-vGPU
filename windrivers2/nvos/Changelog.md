@@ -1,5 +1,13 @@
 # Changelog
 
+## OpenGL · logic operations through the fragment fallback
+
+Commit timestamp: 2026-11-25T15:59:28+02:00 · 2026-11-25 15:59:28 EET (UTC+02:00) · `6f2f787`
+
+Implemented dispatch 242 for all 16 Boolean logic operations, color/index enable state, display-list capture and tested attribute save/restore. When native D3D11.1 output-merger logic support is unavailable, the CPU/Wine fixture exercises ordered per-raster-unit destination snapshots and integer shader logic. Pixel cases cover overlapping points, lines and triangles, masks and fragment tests, blend precedence, framebuffer-sRGB, copied logical formats, 1D texture XOR and polygon stipple. Production ICD, fragment compiler and fourteen resource/state fixture Werror builds passed; all fourteen current-source Wine/D3D11 replays passed. The independent review passed 27,648 shader variants, the exhaustive 1,048,576-case byte oracle and a disabled-logic negative control. Its shader range [1,2) first ended with interrupted exit 143, then passed on retry; the log contains a Wine teardown page-fault diagnostic after the PASS line. Native output-merger logic was disabled in the fixture. Public glLogicOp and associated state APIs remain Partial; no current native guest, installed public ICD, or physical GPU result is claimed. Historical WARP receipt 249 applies only to its exact older source patch and EXE.
+
+Exact patch f34c766f578bbeee6251c62b81d34944679e4a6178672e3c5bbd842280b60725; independent review `plan5-logicop-review-259`; current-source composition `plan5-logicop-merge-268`.
+
 ## Vulkan · internal queue/device idle completion profile
 
 Commit timestamp: 2026-11-25T15:13:12+02:00 · 2026-11-25 15:13:12 EET (UTC+02:00) · `13ce29f`
