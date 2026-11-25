@@ -300,6 +300,11 @@
       "api": "OpenGL",
       "name": "glTexParameteri",
       "description": "Tex Parameteri · GL_VERSION_1_0 (target, pname, param) Project evidence: Direct ICD Wine replay passed bounded GL_TEXTURE_2D GL_TEXTURE_PRIORITY scalar updates, clamping and default-texture readback. Full parameter/target coverage and native pixels remain unqualified."
+    },
+    {
+      "api": "OpenGL",
+      "name": "glGetTexParameteriv",
+      "description": "Current-source Werror ICD and fixture builds and independent private Wine replay passed ordinal 283 queries for 2D min/mag filter, S/T wrap, rounded priority and virtual residency, plus validation and unchanged-output controls. The float-query regression passed. A producer fresh Windows source-included CPU-state fixture passed; this is separate from public WGL. Legal 1D and border-color queries remain unsupported. Native ICD context setup remains blocked before query dispatch because GetPixelFormat returns zero; native pixels remain unqualified."
     }
   ]
 }

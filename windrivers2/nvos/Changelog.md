@@ -1,5 +1,13 @@
 # Changelog
 
+## OpenGL · Bounded integer texture parameter query
+
+Commit timestamp: 2026-11-25T04:17:16+02:00 · 2026-11-25 04:17:16 EET (UTC+02:00) · `d5d31e5`
+
+Current-source Werror ICD and fixture builds and independent private Wine replay passed ordinal 283 queries for 2D min/mag filter, S/T wrap, rounded priority and virtual residency, plus validation and unchanged-output controls. The float-query regression passed. A producer fresh Windows source-included CPU-state fixture passed; this is separate from public WGL. Legal 1D and border-color queries remain unsupported. Native ICD context setup remains blocked before query dispatch because GetPixelFormat returns zero; native pixels remain unqualified.
+
+Reviewed patch SHA-256 `2eac5e1ac7e2f7e9e31a04b94a135e8e02d04fd55cba02d4a63f214e5da314ef`; independent review `plan5-query-merge-042`. Native CPU fixture PID 6336 exited zero; no public WGL query or GPU pixel pass is claimed.
+
 ## OpenGL · Virtual texture residency and priorities
 
 Commit timestamp: 2026-11-25T03:55:57+02:00 · 2026-11-25 03:55:57 EET (UTC+02:00) · `452fa65`
