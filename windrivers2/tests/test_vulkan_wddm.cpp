@@ -1293,8 +1293,427 @@ static void test_public_host_events(PFN_vkGetInstanceProcAddr gipa,
     std::puts("PASS Vulkan host events: dispatch, unsignaled/set/reset states, idempotence, concurrent query visibility, allocator failure/compatibility, owner and device teardown");
 }
 
+static void test_public_linear_images(PFN_vkGetInstanceProcAddr gipa,
+    PFN_vkGetDeviceProcAddr gdpa, PFN_vkCreateDevice create_device_api,
+    PFN_vkDestroyDevice destroy_device_api, VkInstance instance,
+    VkPhysicalDevice physical, const VkDeviceCreateInfo &device_info)
+{
+    const auto get_format = reinterpret_cast<PFN_vkGetPhysicalDeviceFormatProperties>(
+        gipa(instance, "vkGetPhysicalDeviceFormatProperties"));
+    const auto get_image_format = reinterpret_cast<PFN_vkGetPhysicalDeviceImageFormatProperties>(
+        gipa(instance, "vkGetPhysicalDeviceImageFormatProperties"));
+    assert(get_format && get_image_format);
+    VkFormatProperties format_props{};
+    get_format(physical, VK_FORMAT_R8_UNORM, &format_props);
+    assert(format_props.linearTilingFeatures == (VK_FORMAT_FEATURE_TRANSFER_SRC_BIT |
+        VK_FORMAT_FEATURE_TRANSFER_DST_BIT) && !format_props.optimalTilingFeatures);
+    VkImageFormatProperties image_props{};
+    assert(get_image_format(physical, VK_FORMAT_R8_UNORM, VK_IMAGE_TYPE_2D,
+        VK_IMAGE_TILING_LINEAR, VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+            VK_IMAGE_USAGE_TRANSFER_DST_BIT, 0, &image_props) == VK_SUCCESS &&
+        image_props.maxMipLevels == 1 && image_props.maxArrayLayers == 1 &&
+        image_props.sampleCounts == VK_SAMPLE_COUNT_1_BIT &&
+        image_props.maxResourceSize == osvgpu_wddm_max_buffer_bytes);
+    assert(get_image_format(physical, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_TYPE_2D,
+        VK_IMAGE_TILING_LINEAR, VK_IMAGE_USAGE_TRANSFER_SRC_BIT, 0,
+        &image_props) == VK_ERROR_FORMAT_NOT_SUPPORTED);
+    assert(get_image_format(physical, VK_FORMAT_R8_UNORM, VK_IMAGE_TYPE_2D,
+        VK_IMAGE_TILING_OPTIMAL, VK_IMAGE_USAGE_TRANSFER_SRC_BIT, 0,
+        &image_props) == VK_ERROR_FORMAT_NOT_SUPPORTED);
+
+    buffer_api_mode = true;
+    simulate_ranged_copy = true;
+    api_resource_count = 0;
+    api_expected_copy_count = 16;
+    api_expected_copy_index = 0;
+    const api_expected_copy expected[] = {
+        {0, 0, 8}, {10, 8, 8}, {20, 16, 8}, {30, 24, 8},
+        {9, 2, 4}, {17, 10, 4}, {2, 4, 4}, {10, 12, 4},
+        {2, 0, 2}, {10, 2, 2}, {0, 22, 2}, {2, 30, 2},
+        {22, 20, 2}, {30, 24, 2}, {0, 0, 8}, {0, 28, 8}
+    };
+    std::memcpy(api_expected_copies, expected, sizeof(expected));
+    trace.clear();
+    VkDevice device{};
+    assert(create_device_api(physical, &device_info, nullptr, &device) == VK_SUCCESS && device);
+    const auto create_buffer = reinterpret_cast<PFN_vkCreateBuffer>(gdpa(device, "vkCreateBuffer"));
+    const auto destroy_buffer = reinterpret_cast<PFN_vkDestroyBuffer>(gdpa(device, "vkDestroyBuffer"));
+    const auto get_buffer_req = reinterpret_cast<PFN_vkGetBufferMemoryRequirements>(
+        gdpa(device, "vkGetBufferMemoryRequirements"));
+    const auto allocate_memory = reinterpret_cast<PFN_vkAllocateMemory>(gdpa(device, "vkAllocateMemory"));
+    const auto free_memory = reinterpret_cast<PFN_vkFreeMemory>(gdpa(device, "vkFreeMemory"));
+    const auto bind_buffer = reinterpret_cast<PFN_vkBindBufferMemory>(gdpa(device, "vkBindBufferMemory"));
+    const auto map_memory = reinterpret_cast<PFN_vkMapMemory>(gdpa(device, "vkMapMemory"));
+    const auto unmap_memory = reinterpret_cast<PFN_vkUnmapMemory>(gdpa(device, "vkUnmapMemory"));
+    const auto create_image = reinterpret_cast<PFN_vkCreateImage>(gdpa(device, "vkCreateImage"));
+    const auto destroy_image = reinterpret_cast<PFN_vkDestroyImage>(gdpa(device, "vkDestroyImage"));
+    const auto get_image_req = reinterpret_cast<PFN_vkGetImageMemoryRequirements>(
+        gdpa(device, "vkGetImageMemoryRequirements"));
+    const auto bind_image = reinterpret_cast<PFN_vkBindImageMemory>(gdpa(device, "vkBindImageMemory"));
+    const auto get_layout = reinterpret_cast<PFN_vkGetImageSubresourceLayout>(
+        gdpa(device, "vkGetImageSubresourceLayout"));
+    const auto create_pool = reinterpret_cast<PFN_vkCreateCommandPool>(gdpa(device, "vkCreateCommandPool"));
+    const auto destroy_pool = reinterpret_cast<PFN_vkDestroyCommandPool>(gdpa(device, "vkDestroyCommandPool"));
+    const auto allocate_commands = reinterpret_cast<PFN_vkAllocateCommandBuffers>(
+        gdpa(device, "vkAllocateCommandBuffers"));
+    const auto free_commands = reinterpret_cast<PFN_vkFreeCommandBuffers>(
+        gdpa(device, "vkFreeCommandBuffers"));
+    const auto begin = reinterpret_cast<PFN_vkBeginCommandBuffer>(gdpa(device, "vkBeginCommandBuffer"));
+    const auto end = reinterpret_cast<PFN_vkEndCommandBuffer>(gdpa(device, "vkEndCommandBuffer"));
+    const auto reset = reinterpret_cast<PFN_vkResetCommandBuffer>(gdpa(device, "vkResetCommandBuffer"));
+    const auto barrier = reinterpret_cast<PFN_vkCmdPipelineBarrier>(
+        gdpa(device, "vkCmdPipelineBarrier"));
+    const auto copy_buffer_to_image = reinterpret_cast<PFN_vkCmdCopyBufferToImage>(
+        gdpa(device, "vkCmdCopyBufferToImage"));
+    const auto copy_image_to_buffer = reinterpret_cast<PFN_vkCmdCopyImageToBuffer>(
+        gdpa(device, "vkCmdCopyImageToBuffer"));
+    const auto copy_image = reinterpret_cast<PFN_vkCmdCopyImage>(gdpa(device, "vkCmdCopyImage"));
+    const auto get_queue = reinterpret_cast<PFN_vkGetDeviceQueue>(gdpa(device, "vkGetDeviceQueue"));
+    const auto submit = reinterpret_cast<PFN_vkQueueSubmit>(gdpa(device, "vkQueueSubmit"));
+    assert(create_buffer && destroy_buffer && get_buffer_req && allocate_memory && free_memory &&
+        bind_buffer && map_memory && unmap_memory && create_image && destroy_image &&
+        get_image_req && bind_image && get_layout && create_pool && destroy_pool &&
+        allocate_commands && free_commands && begin && end && reset && barrier &&
+        copy_buffer_to_image && copy_image_to_buffer && copy_image && get_queue && submit);
+    const char *core_names[] = {"vkCreateImage", "vkDestroyImage", "vkGetImageMemoryRequirements",
+        "vkBindImageMemory", "vkGetImageSubresourceLayout", "vkCmdCopyBufferToImage",
+        "vkCmdCopyImageToBuffer", "vkCmdCopyImage"};
+    for (const char *name : core_names) assert(gipa(instance, name) == gdpa(device, name));
+
+    device_allocator_state image_allocator_state{};
+    VkAllocationCallbacks image_allocator{};
+    image_allocator.pUserData = &image_allocator_state;
+    image_allocator.pfnAllocation = device_allocate;
+    image_allocator.pfnFree = device_free;
+    VkImageCreateInfo image_info{};
+    image_info.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+    image_info.imageType = VK_IMAGE_TYPE_2D;
+    image_info.format = VK_FORMAT_R8_UNORM;
+    image_info.extent = {8, 4, 1};
+    image_info.mipLevels = image_info.arrayLayers = 1;
+    image_info.samples = VK_SAMPLE_COUNT_1_BIT;
+    image_info.tiling = VK_IMAGE_TILING_LINEAR;
+    image_info.usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    image_info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    image_info.initialLayout = VK_IMAGE_LAYOUT_PREINITIALIZED;
+    device_allocation_fail_countdown = 0;
+    VkImage failed_image{};
+    assert(create_image(device, &image_info, &image_allocator, &failed_image) ==
+        VK_ERROR_OUT_OF_HOST_MEMORY && !failed_image);
+    device_allocation_fail_countdown = -1;
+    VkImage source_image{};
+    assert(create_image(device, &image_info, &image_allocator, &source_image) == VK_SUCCESS &&
+        source_image);
+    image_info.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    VkImage destination_image{};
+    assert(create_image(device, &image_info, &image_allocator, &destination_image) == VK_SUCCESS &&
+        destination_image);
+    VkMemoryRequirements source_image_req{}, destination_image_req{};
+    get_image_req(device, source_image, &source_image_req);
+    get_image_req(device, destination_image, &destination_image_req);
+    assert(source_image_req.size == 4096 && destination_image_req.size == 4096 &&
+        source_image_req.alignment == 4096 && source_image_req.memoryTypeBits == 1);
+    VkImageSubresource subresource{VK_IMAGE_ASPECT_COLOR_BIT, 0, 0};
+    VkSubresourceLayout layout{};
+    get_layout(device, source_image, &subresource, &layout);
+    assert(layout.offset == 0 && layout.rowPitch == 8 && layout.size == 32 &&
+        layout.arrayPitch == 32 && layout.depthPitch == 32);
+
+    VkImageCreateInfo one_d_info = image_info;
+    one_d_info.imageType = VK_IMAGE_TYPE_1D;
+    one_d_info.extent = {8, 1, 1};
+    one_d_info.initialLayout = VK_IMAGE_LAYOUT_PREINITIALIZED;
+    VkImage one_d_image{};
+    assert(create_image(device, &one_d_info, nullptr, &one_d_image) == VK_SUCCESS && one_d_image);
+    VkMemoryRequirements one_d_req{};
+    get_image_req(device, one_d_image, &one_d_req);
+    assert(one_d_req.size == 4096 && one_d_req.alignment == 4096 && one_d_req.memoryTypeBits == 1);
+    VkSubresourceLayout one_d_layout{};
+    get_layout(device, one_d_image, &subresource, &one_d_layout);
+    assert(one_d_layout.rowPitch == 8 && one_d_layout.size == 8);
+
+    VkBufferCreateInfo buffer_info{};
+    buffer_info.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+    buffer_info.size = 40;
+    buffer_info.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+    buffer_info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    VkBuffer source_buffer{}, destination_buffer{};
+    assert(create_buffer(device, &buffer_info, nullptr, &source_buffer) == VK_SUCCESS && source_buffer);
+    assert(create_buffer(device, &buffer_info, nullptr, &destination_buffer) == VK_SUCCESS && destination_buffer);
+    VkMemoryRequirements source_buffer_req{}, destination_buffer_req{};
+    get_buffer_req(device, source_buffer, &source_buffer_req);
+    get_buffer_req(device, destination_buffer, &destination_buffer_req);
+    assert(source_buffer_req.size == 4096 && destination_buffer_req.size == 4096);
+    const auto alloc = [&](VkDeviceSize bytes) {
+        VkMemoryAllocateInfo info{};
+        info.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+        info.allocationSize = bytes;
+        info.memoryTypeIndex = 0;
+        VkDeviceMemory memory{};
+        assert(allocate_memory(device, &info, nullptr, &memory) == VK_SUCCESS && memory);
+        return memory;
+    };
+    VkDeviceMemory source_buffer_memory = alloc(source_buffer_req.size);
+    VkDeviceMemory destination_buffer_memory = alloc(destination_buffer_req.size);
+    VkDeviceMemory source_image_memory = alloc(source_image_req.size * 2);
+    VkDeviceMemory destination_image_memory = alloc(destination_image_req.size);
+    VkDeviceMemory one_d_memory = alloc(one_d_req.size);
+    assert(bind_buffer(device, source_buffer, source_buffer_memory, 0) == VK_SUCCESS);
+    assert(bind_buffer(device, destination_buffer, destination_buffer_memory, 0) == VK_SUCCESS);
+    partial_buffer_create = true;
+    assert(bind_image(device, source_image, source_image_memory, source_image_req.alignment) ==
+        VK_ERROR_OUT_OF_DEVICE_MEMORY);
+    partial_buffer_create = false;
+    assert(bind_image(device, source_image, source_image_memory, source_image_req.alignment) ==
+        VK_SUCCESS);
+    assert(bind_image(device, destination_image, destination_image_memory, 0) == VK_SUCCESS);
+    assert(bind_image(device, one_d_image, one_d_memory, 0) == VK_SUCCESS);
+
+    void *mapped{};
+    assert(map_memory(device, source_buffer_memory, 0, VK_WHOLE_SIZE, 0, &mapped) == VK_SUCCESS);
+    auto *source_bytes = static_cast<unsigned char *>(mapped);
+    std::memset(source_bytes, 0xa7, 4096);
+    for (unsigned i = 0; i < 40; ++i)
+        source_bytes[i] = static_cast<unsigned char>((i * 7 + 3) & 0xff);
+    unmap_memory(device, source_buffer_memory);
+    assert(map_memory(device, destination_buffer_memory, 0, VK_WHOLE_SIZE, 0, &mapped) == VK_SUCCESS);
+    std::memset(mapped, 0xd3, 4096);
+    unmap_memory(device, destination_buffer_memory);
+    assert(map_memory(device, source_image_memory, 0, VK_WHOLE_SIZE, 0, &mapped) == VK_SUCCESS);
+    std::memset(mapped, 0xcc, 8192);
+    unmap_memory(device, source_image_memory);
+    assert(map_memory(device, destination_image_memory, 0, VK_WHOLE_SIZE, 0, &mapped) == VK_SUCCESS);
+    std::memset(mapped, 0xcc, 4096);
+    unmap_memory(device, destination_image_memory);
+    assert(map_memory(device, one_d_memory, 0, VK_WHOLE_SIZE, 0, &mapped) == VK_SUCCESS);
+    std::memset(mapped, 0xcc, 4096);
+    unmap_memory(device, one_d_memory);
+
+    VkQueue queue{};
+    get_queue(device, 0, 0, &queue);
+    assert(queue);
+    VkCommandPoolCreateInfo pool_info{};
+    pool_info.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
+    pool_info.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
+    VkCommandPool pool{};
+    assert(create_pool(device, &pool_info, nullptr, &pool) == VK_SUCCESS && pool);
+    VkCommandBufferAllocateInfo command_info{};
+    command_info.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+    command_info.commandPool = pool;
+    command_info.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+    command_info.commandBufferCount = 1;
+    VkCommandBuffer command{};
+    assert(allocate_commands(device, &command_info, &command) == VK_SUCCESS && command);
+    VkCommandBufferBeginInfo begin_info{};
+    begin_info.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+    auto barrier_image = [&](VkCommandBuffer cmd, VkImage image, VkImageLayout old_layout,
+        VkImageLayout new_layout, VkAccessFlags source_access, VkAccessFlags destination_access,
+        VkPipelineStageFlags source_stage, VkPipelineStageFlags destination_stage) {
+        VkImageMemoryBarrier image_barrier{};
+        image_barrier.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+        image_barrier.srcAccessMask = source_access;
+        image_barrier.dstAccessMask = destination_access;
+        image_barrier.oldLayout = old_layout;
+        image_barrier.newLayout = new_layout;
+        image_barrier.srcQueueFamilyIndex = image_barrier.dstQueueFamilyIndex =
+            VK_QUEUE_FAMILY_IGNORED;
+        image_barrier.image = image;
+        image_barrier.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        barrier(cmd, source_stage, destination_stage, 0, 0, nullptr, 0, nullptr,
+            1, &image_barrier);
+    };
+
+    // A layout mismatch is rejected before any callback-backed byte operation.
+    assert(begin(command, &begin_info) == VK_SUCCESS);
+    barrier_image(command, source_image, VK_IMAGE_LAYOUT_GENERAL,
+        VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0, VK_ACCESS_TRANSFER_WRITE_BIT,
+        VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+    assert(end(command) == VK_SUCCESS);
+    const UINT no_work_copy_index = api_expected_copy_index;
+    VkSubmitInfo bad_layout_submit{};
+    bad_layout_submit.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+    bad_layout_submit.commandBufferCount = 1;
+    bad_layout_submit.pCommandBuffers = &command;
+    assert(submit(queue, 1, &bad_layout_submit, VK_NULL_HANDLE) ==
+        VK_ERROR_INITIALIZATION_FAILED && api_expected_copy_index == no_work_copy_index);
+    assert(reset(command, 0) == VK_SUCCESS);
+
+    assert(begin(command, &begin_info) == VK_SUCCESS);
+    VkBufferMemoryBarrier host_source{};
+    host_source.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER;
+    host_source.srcAccessMask = VK_ACCESS_HOST_WRITE_BIT;
+    host_source.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+    host_source.srcQueueFamilyIndex = host_source.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    host_source.buffer = source_buffer;
+    host_source.size = VK_WHOLE_SIZE;
+    barrier(command, VK_PIPELINE_STAGE_HOST_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+        0, 0, nullptr, 1, &host_source, 0, nullptr);
+    barrier_image(command, source_image, VK_IMAGE_LAYOUT_PREINITIALIZED,
+        VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_ACCESS_HOST_WRITE_BIT,
+        VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_HOST_BIT,
+        VK_PIPELINE_STAGE_TRANSFER_BIT);
+    VkBufferImageCopy upload{};
+    upload.bufferRowLength = 10;
+    upload.bufferImageHeight = 6;
+    upload.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    upload.imageExtent = {8, 4, 1};
+    copy_buffer_to_image(command, source_buffer, source_image,
+        VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &upload);
+    barrier_image(command, source_image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+        VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_ACCESS_TRANSFER_WRITE_BIT,
+        VK_ACCESS_TRANSFER_READ_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+        VK_PIPELINE_STAGE_TRANSFER_BIT);
+    barrier_image(command, destination_image, VK_IMAGE_LAYOUT_UNDEFINED,
+        VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0, VK_ACCESS_TRANSFER_WRITE_BIT,
+        VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+    VkImageCopy between{};
+    between.srcSubresource = between.dstSubresource =
+        {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    between.srcOffset = {1, 1, 0};
+    between.dstOffset = {2, 0, 0};
+    between.extent = {4, 2, 1};
+    copy_image(command, source_image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+        destination_image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &between);
+    barrier_image(command, destination_image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+        VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_ACCESS_TRANSFER_WRITE_BIT,
+        VK_ACCESS_TRANSFER_READ_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+        VK_PIPELINE_STAGE_TRANSFER_BIT);
+    VkBufferImageCopy download{};
+    download.bufferOffset = 4;
+    download.bufferRowLength = 8;
+    download.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    download.imageOffset = {2, 0, 0};
+    download.imageExtent = {4, 2, 1};
+    copy_image_to_buffer(command, destination_image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+        destination_buffer, 1, &download);
+    barrier_image(command, destination_image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+        VK_IMAGE_LAYOUT_GENERAL, VK_ACCESS_TRANSFER_READ_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
+        VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+    VkImageCopy in_place{};
+    in_place.srcSubresource = in_place.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    in_place.srcOffset = {2, 0, 0};
+    in_place.dstOffset = {6, 2, 0};
+    in_place.extent = {2, 2, 1};
+    copy_image(command, destination_image, VK_IMAGE_LAYOUT_GENERAL,
+        destination_image, VK_IMAGE_LAYOUT_GENERAL, 1, &in_place);
+    barrier_image(command, destination_image, VK_IMAGE_LAYOUT_GENERAL,
+        VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_ACCESS_TRANSFER_WRITE_BIT,
+        VK_ACCESS_TRANSFER_READ_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+        VK_PIPELINE_STAGE_TRANSFER_BIT);
+    VkBufferImageCopy in_place_read{};
+    in_place_read.bufferOffset = 20;
+    in_place_read.bufferRowLength = 4;
+    in_place_read.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    in_place_read.imageOffset = {6, 2, 0};
+    in_place_read.imageExtent = {2, 2, 1};
+    copy_image_to_buffer(command, destination_image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+        destination_buffer, 1, &in_place_read);
+    barrier_image(command, one_d_image, VK_IMAGE_LAYOUT_PREINITIALIZED,
+        VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_ACCESS_HOST_WRITE_BIT,
+        VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_HOST_BIT,
+        VK_PIPELINE_STAGE_TRANSFER_BIT);
+    VkBufferImageCopy one_d_upload{};
+    one_d_upload.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    one_d_upload.imageExtent = {8, 1, 1};
+    copy_buffer_to_image(command, source_buffer, one_d_image,
+        VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &one_d_upload);
+    barrier_image(command, one_d_image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+        VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_ACCESS_TRANSFER_WRITE_BIT,
+        VK_ACCESS_TRANSFER_READ_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+        VK_PIPELINE_STAGE_TRANSFER_BIT);
+    VkBufferImageCopy one_d_download{};
+    one_d_download.bufferOffset = 28;
+    one_d_download.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    one_d_download.imageExtent = {8, 1, 1};
+    copy_image_to_buffer(command, one_d_image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+        destination_buffer, 1, &one_d_download);
+    VkBufferMemoryBarrier host_destination{};
+    host_destination.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER;
+    host_destination.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    host_destination.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+    host_destination.srcQueueFamilyIndex = host_destination.dstQueueFamilyIndex =
+        VK_QUEUE_FAMILY_IGNORED;
+    host_destination.buffer = destination_buffer;
+    host_destination.size = VK_WHOLE_SIZE;
+    barrier(command, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT,
+        0, 0, nullptr, 1, &host_destination, 0, nullptr);
+    assert(end(command) == VK_SUCCESS);
+    VkSubmitInfo submit_info{};
+    submit_info.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+    submit_info.commandBufferCount = 1;
+    submit_info.pCommandBuffers = &command;
+    assert(submit(queue, 1, &submit_info, VK_NULL_HANDLE) == VK_SUCCESS &&
+        api_expected_copy_index == api_expected_copy_count);
+
+    assert(map_memory(device, source_image_memory, 0, VK_WHOLE_SIZE, 0, &mapped) == VK_SUCCESS);
+    auto *source_image_base = static_cast<unsigned char *>(mapped) + 4096;
+    for (unsigned y = 0; y < 4; ++y)
+        for (unsigned x = 0; x < 8; ++x)
+            assert(source_image_base[y * 8 + x] ==
+                static_cast<unsigned char>(((y * 10 + x) * 7 + 3) & 0xff));
+    for (unsigned i = 0; i < 4096; ++i) assert(static_cast<unsigned char *>(mapped)[i] == 0xcc);
+    for (unsigned i = 4128; i < 8192; ++i) assert(static_cast<unsigned char *>(mapped)[i] == 0xcc);
+    unmap_memory(device, source_image_memory);
+    assert(map_memory(device, destination_image_memory, 0, VK_WHOLE_SIZE, 0, &mapped) == VK_SUCCESS);
+    auto *destination_image_base = static_cast<unsigned char *>(mapped);
+    for (unsigned y = 0; y < 4; ++y) {
+        for (unsigned x = 0; x < 8; ++x) {
+            unsigned char value = 0xcc;
+            if (y < 2 && x >= 2 && x < 6)
+                value = static_cast<unsigned char>((((y + 1) * 10 + (x - 1)) * 7 + 3) & 0xff);
+            if (y >= 2 && x >= 6)
+                value = static_cast<unsigned char>((((y == 2 ? 11 : 21) + (x - 6)) * 7 + 3) & 0xff);
+            assert(destination_image_base[y * 8 + x] == value);
+        }
+    }
+    for (unsigned i = 32; i < 4096; ++i) assert(destination_image_base[i] == 0xcc);
+    unmap_memory(device, destination_image_memory);
+    assert(map_memory(device, one_d_memory, 0, VK_WHOLE_SIZE, 0, &mapped) == VK_SUCCESS);
+    auto *one_d_base = static_cast<unsigned char *>(mapped);
+    for (unsigned i = 0; i < 8; ++i)
+        assert(one_d_base[i] == static_cast<unsigned char>((i * 7 + 3) & 0xff));
+    for (unsigned i = 8; i < 4096; ++i) assert(one_d_base[i] == 0xcc);
+    unmap_memory(device, one_d_memory);
+    assert(map_memory(device, destination_buffer_memory, 0, VK_WHOLE_SIZE, 0, &mapped) == VK_SUCCESS);
+    auto *output = static_cast<unsigned char *>(mapped);
+    for (unsigned i = 0; i < 40; ++i) {
+        unsigned char value = 0xd3;
+        if (i >= 4 && i < 8) value = static_cast<unsigned char>(((11 + i - 4) * 7 + 3) & 0xff);
+        if (i >= 12 && i < 16) value = static_cast<unsigned char>(((21 + i - 12) * 7 + 3) & 0xff);
+        if (i >= 20 && i < 22) value = static_cast<unsigned char>(((11 + i - 20) * 7 + 3) & 0xff);
+        if (i >= 24 && i < 26) value = static_cast<unsigned char>(((21 + i - 24) * 7 + 3) & 0xff);
+        if (i >= 28 && i < 36) value = static_cast<unsigned char>((i - 28) * 7 + 3);
+        assert(output[i] == value);
+    }
+    for (unsigned i = 40; i < 4096; ++i) assert(output[i] == 0xd3);
+    unmap_memory(device, destination_buffer_memory);
+    assert(map_memory(device, source_buffer_memory, 0, VK_WHOLE_SIZE, 0, &mapped) == VK_SUCCESS);
+    source_bytes = static_cast<unsigned char *>(mapped);
+    for (unsigned i = 40; i < 4096; ++i) assert(source_bytes[i] == 0xa7);
+    unmap_memory(device, source_buffer_memory);
+
+    destroy_image(device, source_image, &image_allocator);
+    destroy_image(device, destination_image, &image_allocator);
+    destroy_buffer(device, source_buffer, nullptr);
+    destroy_buffer(device, destination_buffer, nullptr);
+    free_memory(device, source_buffer_memory, nullptr);
+    free_memory(device, destination_buffer_memory, nullptr);
+    free_memory(device, source_image_memory, nullptr);
+    free_memory(device, destination_image_memory, nullptr);
+    free_commands(device, pool, 1, &command);
+    destroy_pool(device, pool, nullptr);
+    destroy_device_api(device, nullptr); // also retires the still-live 1D image and memory
+    assert(api_expected_copy_index == 16 && image_allocator_state.allocated ==
+        image_allocator_state.freed + 1); // failed callback allocation has no pointer to free
+    for (UINT i = 0; i < api_resource_count; ++i) assert(!api_resources[i].live);
+    buffer_api_mode = false;
+    simulate_ranged_copy = false;
+    std::puts("PASS public Vulkan linear R8 images: exact row-pitched buffer/image/image copies, image barriers/layouts, same-image disjoint staging, 1D/2D queries and guards");
+}
+
 int main()
 {
+    std::setvbuf(stdout, nullptr, _IONBF, 0);
     DXGI_ADAPTER_DESC1 desc{};
     std::wcscpy(desc.Description, L"Open Source vGPU");
     desc.VendorId = 0x10de;
@@ -1529,6 +1948,8 @@ int main()
         gipa(instance, "vkDestroyDevice"));
     assert(destroy_device_for_memory);
     test_public_buffer_memory(gipa, gdpa, create_device_api, destroy_device_for_memory,
+        instance, physical, device_info);
+    test_public_linear_images(gipa, gdpa, create_device_api, destroy_device_for_memory,
         instance, physical, device_info);
     test_public_host_events(gipa, gdpa, create_device_api, destroy_device_for_memory,
         instance, physical, device_info);
