@@ -1,5 +1,13 @@
 # Changelog
 
+## OpenGL · Pixel-map tables and transfer lookup
+
+Commit timestamp: 2026-11-25T06:35:10+02:00 · 2026-11-25 06:35:10 EET (UTC+02:00) · `ed943de`
+
+Current-source Werror production and four fixture builds and private Wine replays passed all six PixelMap/GetPixelMap entry points, ten table defaults and sizes, integer conversions, validation, copied display lists, context isolation and pixel-mode attribute restore. Independent lookup endpoint, rounding, scale/bias clamp and stencil controls passed. Lookup is wired into supported color texture upload/readback and stencil-readback paths. Producer Windows PID 5728 passed its static CPU fixture. DrawPixels, depth transfer, indexed output and native rendering remain open.
+
+Exact accepted patch `66d44d43108ad28f2d4349e086eb19574752dab92816262c4a7c9459d8f99dfb`; independent review `plan5-pixelmaps-review-086`, fresh current-source merger `plan5-pixelmaps-merge-088`. The reviewed current-base patch preserves landed Map2 and index-array changes.
+
 ## Direct3D 11 · Typed float buffer UAV clears
 
 Commit timestamp: 2026-11-25T06:29:31+02:00 · 2026-11-25 06:29:31 EET (UTC+02:00) · `3e7d2f0`

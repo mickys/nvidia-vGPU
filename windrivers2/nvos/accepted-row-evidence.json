@@ -444,22 +444,22 @@
     {
       "api": "OpenGL",
       "name": "glPixelTransferf",
-      "description": "Pixel Transferf \u00b7 GL_VERSION_1_0 (pname, param) Project evidence: Current-source Werror production and five fixtures and private Wine replays passed PixelTransfer ordinals 247/248, legal state and conversions, false initial map flags, pixel-mode attribute restore, display lists and unsigned-byte texture scale/bias. RGB storage keeps implicit alpha one; RGBA retains transformed alpha. Corrected padded bitmap and related state/list/grid regressions passed. Real drawable ReadPixels and native qualification were not established; maps, indexed/depth/stencil application and DrawPixels remain incomplete."
+      "description": "Private ICD CPU fixtures passed byte-color scale/bias plus PixelMap color/index lookup in supported texture uploads, map state, copied lists and attribute restore. Current-source Werror and independent Wine controls passed. DrawPixels, depth transfer, indexed output and native rendering remain incomplete; real drawable readback qualification is tracked separately."
     },
     {
       "api": "OpenGL",
       "name": "glPixelTransferi",
-      "description": "Pixel Transferi \u00b7 GL_VERSION_1_0 (pname, param) Project evidence: Current-source Werror production and five fixtures and private Wine replays passed PixelTransfer ordinals 247/248, legal state and conversions, false initial map flags, pixel-mode attribute restore, display lists and unsigned-byte texture scale/bias. RGB storage keeps implicit alpha one; RGBA retains transformed alpha. Corrected padded bitmap and related state/list/grid regressions passed. Real drawable ReadPixels and native qualification were not established; maps, indexed/depth/stencil application and DrawPixels remain incomplete."
+      "description": "Private ICD CPU fixtures passed byte-color scale/bias plus PixelMap color/index lookup in supported texture uploads, map state, copied lists and attribute restore. Current-source Werror and independent Wine controls passed. DrawPixels, depth transfer, indexed output and native rendering remain incomplete; real drawable readback qualification is tracked separately."
     },
     {
       "api": "OpenGL",
       "name": "glTexImage2D",
-      "description": "Direct ICD replay passed texture level and proxy dimension, format and component-size queries with error controls; public WGL routing and native texture pixels remain unverified. Project evidence: Current-source Werror production and five fixtures and private Wine replays passed PixelTransfer ordinals 247/248, legal state and conversions, false initial map flags, pixel-mode attribute restore, display lists and unsigned-byte texture scale/bias. RGB storage keeps implicit alpha one; RGBA retains transformed alpha. Corrected padded bitmap and related state/list/grid regressions passed. Real drawable ReadPixels and native qualification were not established; maps, indexed/depth/stencil application and DrawPixels remain incomplete."
+      "description": "Private ICD CPU fixtures passed byte-color scale/bias plus PixelMap color/index lookup in supported texture uploads, map state, copied lists and attribute restore. Current-source Werror and independent Wine controls passed. DrawPixels, depth transfer, indexed output and native rendering remain incomplete; real drawable readback qualification is tracked separately."
     },
     {
       "api": "OpenGL",
       "name": "glTexSubImage2D",
-      "description": "Tex Sub Image2 D \u00b7 GL_VERSION_1_1 (target, level, xoffset, yoffset, width, height, format, type, pixels) Project evidence: Current-source Werror production and five fixtures and private Wine replays passed PixelTransfer ordinals 247/248, legal state and conversions, false initial map flags, pixel-mode attribute restore, display lists and unsigned-byte texture scale/bias. RGB storage keeps implicit alpha one; RGBA retains transformed alpha. Corrected padded bitmap and related state/list/grid regressions passed. Real drawable ReadPixels and native qualification were not established; maps, indexed/depth/stencil application and DrawPixels remain incomplete."
+      "description": "Private ICD CPU fixtures passed byte-color scale/bias plus PixelMap color/index lookup in supported texture uploads, map state, copied lists and attribute restore. Current-source Werror and independent Wine controls passed. DrawPixels, depth transfer, indexed output and native rendering remain incomplete; real drawable readback qualification is tracked separately."
     },
     {
       "api": "Direct3D 11",
@@ -515,6 +515,36 @@
       "api": "Direct3D 11",
       "name": "D3D11 DDI pfnClearUnorderedAccessViewFloat (typed buffer views)",
       "description": "Current-source Werror production UMD and fixture builds, independent review and fresh merger focused and complete Wine replays passed RGBA32_FLOAT buffer clears, signed-zero and NaN bit preservation, partial-range guards, ownership and bounds, UINT-format rejection, failed Render before Lock/write, and Lock/Unlock failures. The complete regression passed with 106 installed callbacks. Producer Windows PID 3800 passed the static CPU fixture with matching staged hashes. Public runtime dispatch and GPU execution remain unqualified."
+    },
+    {
+      "api": "OpenGL",
+      "name": "glPixelMapfv",
+      "description": "Current-source Werror production and four fixture builds and private Wine replays passed all six PixelMap/GetPixelMap entry points, ten table defaults and sizes, integer conversions, validation, copied display lists, context isolation and pixel-mode attribute restore. Independent lookup endpoint, rounding, scale/bias clamp and stencil controls passed. Lookup is wired into supported color texture upload/readback and stencil-readback paths. Producer Windows PID 5728 passed its static CPU fixture. DrawPixels, depth transfer, indexed output and native rendering remain open."
+    },
+    {
+      "api": "OpenGL",
+      "name": "glPixelMapuiv",
+      "description": "Current-source Werror production and four fixture builds and private Wine replays passed all six PixelMap/GetPixelMap entry points, ten table defaults and sizes, integer conversions, validation, copied display lists, context isolation and pixel-mode attribute restore. Independent lookup endpoint, rounding, scale/bias clamp and stencil controls passed. Lookup is wired into supported color texture upload/readback and stencil-readback paths. Producer Windows PID 5728 passed its static CPU fixture. DrawPixels, depth transfer, indexed output and native rendering remain open."
+    },
+    {
+      "api": "OpenGL",
+      "name": "glPixelMapusv",
+      "description": "Current-source Werror production and four fixture builds and private Wine replays passed all six PixelMap/GetPixelMap entry points, ten table defaults and sizes, integer conversions, validation, copied display lists, context isolation and pixel-mode attribute restore. Independent lookup endpoint, rounding, scale/bias clamp and stencil controls passed. Lookup is wired into supported color texture upload/readback and stencil-readback paths. Producer Windows PID 5728 passed its static CPU fixture. DrawPixels, depth transfer, indexed output and native rendering remain open."
+    },
+    {
+      "api": "OpenGL",
+      "name": "glGetPixelMapfv",
+      "description": "Current-source Werror production and four fixture builds and private Wine replays passed all six PixelMap/GetPixelMap entry points, ten table defaults and sizes, integer conversions, validation, copied display lists, context isolation and pixel-mode attribute restore. Independent lookup endpoint, rounding, scale/bias clamp and stencil controls passed. Lookup is wired into supported color texture upload/readback and stencil-readback paths. Producer Windows PID 5728 passed its static CPU fixture. DrawPixels, depth transfer, indexed output and native rendering remain open."
+    },
+    {
+      "api": "OpenGL",
+      "name": "glGetPixelMapuiv",
+      "description": "Current-source Werror production and four fixture builds and private Wine replays passed all six PixelMap/GetPixelMap entry points, ten table defaults and sizes, integer conversions, validation, copied display lists, context isolation and pixel-mode attribute restore. Independent lookup endpoint, rounding, scale/bias clamp and stencil controls passed. Lookup is wired into supported color texture upload/readback and stencil-readback paths. Producer Windows PID 5728 passed its static CPU fixture. DrawPixels, depth transfer, indexed output and native rendering remain open."
+    },
+    {
+      "api": "OpenGL",
+      "name": "glGetPixelMapusv",
+      "description": "Current-source Werror production and four fixture builds and private Wine replays passed all six PixelMap/GetPixelMap entry points, ten table defaults and sizes, integer conversions, validation, copied display lists, context isolation and pixel-mode attribute restore. Independent lookup endpoint, rounding, scale/bias clamp and stencil controls passed. Lookup is wired into supported color texture upload/readback and stencil-readback paths. Producer Windows PID 5728 passed its static CPU fixture. DrawPixels, depth transfer, indexed output and native rendering remain open."
     }
   ]
 }
