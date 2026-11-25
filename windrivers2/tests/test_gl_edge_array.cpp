@@ -22,7 +22,7 @@ int main() {
  begin(GL_TRIANGLES);for(int i=0;i<3;++i)element(i);ctx->drawing=false;
  check(ctx->edges[0] && !ctx->edges[1] && ctx->edges[2],"ArrayElement captured per-vertex flags");
  ctx->polygon_mode[0]=ctx->polygon_mode[1]=GL_LINE;unsigned boundary_vertices=0;
- check(emit_polygon_boundaries(GL_TRIANGLES,GL_LINE,[&](const Vertex&,UINT,bool){++boundary_vertices;}),"production boundary assembly");check(boundary_vertices==4,"only two flagged edges emitted");ctx->polygon_mode[0]=ctx->polygon_mode[1]=GL_FILL;
+ check(emit_polygon_boundaries(GL_TRIANGLES,GL_LINE,[&](const Vertex&,const Vertex&,UINT,bool){boundary_vertices+=2;}),"production boundary assembly");check(boundary_vertices==4,"only two flagged edges emitted");ctx->polygon_mode[0]=ctx->polygon_mode[1]=GL_FILL;
  ctx->edge=false;arrays(GL_TRIANGLES,0,2);check(ctx->edges[0] && !ctx->edges[1] && !ctx->edge && ctx->error==GL_NO_ERROR,"DrawArrays reads flags and preserves unspecified current state");
  const GLubyte indices[2]={1,0};elements(GL_TRIANGLES,2,GL_UNSIGNED_BYTE,indices);check(!ctx->edges[0] && ctx->edges[1] && !ctx->edge && ctx->error==GL_NO_ERROR,"DrawElements remaps edge flags");
  new_list(9,GL_COMPILE);arrays(GL_TRIANGLES,0,3);end_list();flags[0]=flags[4]=0;set_client_state<false>(GL_EDGE_FLAG_ARRAY);ctx->cull=true;ctx->cull_face=GL_FRONT_AND_BACK;call_list(9);check(ctx->edges[0] && !ctx->edges[1] && ctx->edges[2],"compiled array flags copied independent of client memory and enables");ctx->cull=false;

@@ -461,7 +461,7 @@ struct ClientArray {
     {
         if (type == GL_DOUBLE)
             return components * sizeof(GLdouble);
-        if (type == GL_SHORT)
+        if (type == GL_SHORT || type == GL_UNSIGNED_SHORT)
             return components * sizeof(GLshort);
         if (type == GL_BYTE || type == GL_UNSIGNED_BYTE)
             return components * sizeof(GLbyte);
@@ -474,25 +474,39 @@ struct ClientArray {
                index <= (UINTPTR_MAX - base - (size() - 1)) / stride;
     }
 
-    void read(size_t index, GLfloat *values) const
+    void read(size_t index, GLfloat *values, bool normalize = false) const
     {
         const auto *data = reinterpret_cast<const GLubyte *>(base + index * stride);
-        if (type == GL_FLOAT) {
-            memcpy(values, data, size());
-        } else if (type == GL_DOUBLE) {
-            GLdouble coordinate;
-            memcpy(&coordinate, data, sizeof(coordinate));
-            *values = static_cast<GLfloat>(coordinate);
-        } else if (type == GL_INT) {
-            GLint integers[4];
-            memcpy(integers, data, components * sizeof(GLint));
-            for (unsigned i = 0; i < components; ++i)
-                values[i] = static_cast<GLfloat>(integers[i]);
-        } else {
-            for (unsigned i = 0; i < components; ++i)
-                values[i] = data[i] / 255.0f;
+        const auto load = [&](auto tag) {
+            using Scalar = decltype(tag);
+            for (unsigned i = 0; i < components; ++i) {
+                Scalar value;
+                memcpy(&value, data + i * sizeof(Scalar), sizeof(value));
+                double converted = static_cast<double>(value);
+                if constexpr (std::is_integral_v<Scalar>) {
+                    if (normalize) {
+                        if constexpr (std::is_signed_v<Scalar>)
+                            converted = (2.0 * converted + 1.0) /
+                                (2.0 * std::numeric_limits<Scalar>::max() + 1.0);
+                        else
+                            converted /= std::numeric_limits<Scalar>::max();
+                    }
+                }
+                values[i] = static_cast<GLfloat>(converted);
+            }
+        };
+        switch (type) {
+        case GL_BYTE: load(GLbyte{}); break;
+        case GL_UNSIGNED_BYTE: load(GLubyte{}); break;
+        case GL_SHORT: load(GLshort{}); break;
+        case GL_UNSIGNED_SHORT: load(GLushort{}); break;
+        case GL_INT: load(GLint{}); break;
+        case GL_UNSIGNED_INT: load(GLuint{}); break;
+        case GL_DOUBLE: load(GLdouble{}); break;
+        default: load(GLfloat{}); break;
         }
     }
+
 };
 
 template <typename Scalar>
@@ -557,7 +571,7 @@ struct ClientArrays {
         if (enabled & array_vertex)
             vertex.read(index, value.position);
         if (enabled & array_color)
-            color.read(index, value.color);
+            color.read(index, value.color, true);
         if (enabled & array_texcoord)
             texcoord.read(index, value.uv);
         if (enabled & array_fog)
@@ -9860,12 +9874,6 @@ void APIENTRY array_pointer(GLint size, GLenum type, GLsizei stride, const GLvoi
         set_error(GL_INVALID_ENUM);
         return;
     }
-    if (type != GL_FLOAT && !(Attribute == array_vertex && type == GL_INT) &&
-        !(Attribute == array_color && type == GL_UNSIGNED_BYTE)) {
-        set_error(GL_INVALID_OPERATION);
-        return;
-    }
-
     ClientArray array = {reinterpret_cast<uintptr_t>(pointer), static_cast<size_t>(stride),
                          static_cast<unsigned>(size), type, stride};
     if (!array.stride)
@@ -9982,35 +9990,40 @@ void APIENTRY interleaved_arrays(GLenum format, GLsizei stride, const GLvoid *po
         set_error(GL_INVALID_VALUE);
         return;
     }
-    const bool normals = format == GL_N3F_V3F || format == GL_T2F_N3F_V3F;
-    if (!normals && format != GL_T2F_C4UB_V3F && format != GL_T2F_C3F_V3F &&
-        format != GL_C3F_V3F) {
-        set_error(GL_INVALID_OPERATION);
-        return;
-    }
-    const auto base = reinterpret_cast<uintptr_t>(pointer);
-    const bool texcoords = format != GL_C3F_V3F && format != GL_N3F_V3F;
-    const bool byte_color = format == GL_T2F_C4UB_V3F;
-    const size_t attribute_offset = texcoords ? 2 * sizeof(GLfloat) : 0;
-    const size_t vertex_offset = attribute_offset + (byte_color ? 4 : 3 * sizeof(GLfloat));
-    const GLsizei array_stride = stride ? stride : static_cast<GLsizei>(vertex_offset + 3 * sizeof(GLfloat));
-    const auto pitch = static_cast<size_t>(array_stride);
-    const auto address = [base](size_t offset) {
-        return base && UINTPTR_MAX - base >= offset ? base + offset : 0;
+    struct Layout { unsigned texcoords, colors, normals, vertices; bool byte_color; };
+    // OpenGL 1.1 table 2.5, in the contiguous GL_V2F..GL_T4F_C4F_N3F_V4F order.
+    static constexpr Layout layouts[] = {
+        {0,0,0,2,false}, {0,0,0,3,false}, {0,4,0,2,true}, {0,4,0,3,true},
+        {0,3,0,3,false}, {0,0,3,3,false}, {0,4,3,3,false}, {2,0,0,3,false},
+        {4,0,0,4,false}, {2,4,0,3,true}, {2,3,0,3,false}, {2,0,3,3,false},
+        {2,4,3,3,false}, {4,4,3,4,false},
     };
+    const auto &layout = layouts[format - GL_V2F];
+    const size_t color_offset = layout.texcoords * sizeof(GLfloat);
+    const size_t normal_offset = color_offset + layout.colors *
+        (layout.byte_color ? sizeof(GLubyte) : sizeof(GLfloat));
+    const size_t vertex_offset = normal_offset + layout.normals * sizeof(GLfloat);
+    const GLsizei array_stride = stride ? stride : static_cast<GLsizei>(
+        vertex_offset + layout.vertices * sizeof(GLfloat));
+    const auto base = reinterpret_cast<uintptr_t>(pointer);
+    const auto address = [base](size_t offset) {
+        return UINTPTR_MAX - base >= offset ? base + offset : 0;
+    };
+    const auto pitch = static_cast<size_t>(array_stride);
     auto &arrays = current->arrays;
-    arrays.vertex = {address(vertex_offset), pitch, 3, GL_FLOAT, array_stride};
+    arrays.vertex = {address(vertex_offset), pitch, layout.vertices, GL_FLOAT, array_stride};
     arrays.enabled = (arrays.enabled & array_fog) | array_vertex;
-    if (normals) {
-        arrays.normal = {address(attribute_offset), pitch, 3, GL_FLOAT, array_stride};
-        arrays.enabled |= array_normal;
-    } else {
-        arrays.color = {address(attribute_offset), pitch, byte_color ? 4u : 3u,
-                        static_cast<GLenum>(byte_color ? GL_UNSIGNED_BYTE : GL_FLOAT), array_stride};
+    if (layout.colors) {
+        arrays.color = {address(color_offset), pitch, layout.colors,
+            static_cast<GLenum>(layout.byte_color ? GL_UNSIGNED_BYTE : GL_FLOAT), array_stride};
         arrays.enabled |= array_color;
     }
-    if (texcoords) {
-        arrays.texcoord = {base, pitch, 2, GL_FLOAT, array_stride};
+    if (layout.normals) {
+        arrays.normal = {address(normal_offset), pitch, 3, GL_FLOAT, array_stride};
+        arrays.enabled |= array_normal;
+    }
+    if (layout.texcoords) {
+        arrays.texcoord = {base, pitch, layout.texcoords, GL_FLOAT, array_stride};
         arrays.enabled |= array_texcoord;
     }
 }

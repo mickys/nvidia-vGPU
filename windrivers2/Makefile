@@ -3,7 +3,7 @@ CFLAGS ?= -std=c11 -Wall -Wextra -Werror -Iinclude
 BUILD := build
 DRAW_INTERNAL_HEADERS := src/osvgpu_tessellation_draw.h src/compiler/osvgpu_tessellation.h include/osvgpu/compiler.h
 
-.PHONY: native-etw-collector test test-umd test-gl-selection win wddm-check wddm wddm-package wddm-release wgl-extension-package verify-package-certs wddm-status wddm-umd-probe clean FORCE
+.PHONY: native-etw-collector test test-umd test-gl-selection test-gl-client-array-types win wddm-check wddm wddm-package wddm-release wgl-extension-package verify-package-certs wddm-status wddm-umd-probe clean FORCE
 
 FORCE:
 
@@ -34,6 +34,18 @@ test-umd: $(BUILD)/test_umd_draw.exe
 
 test-gl-selection: $(BUILD)/test_gl_selection.exe
 	$(WINDOWS_TEST_RUNNER) $(BUILD)/test_gl_selection.exe
+
+test-gl-client-array-types: $(BUILD)/test_gl_client_array_types.exe $(BUILD)/test_gl_client_array_pixels.exe
+	$(WINDOWS_TEST_RUNNER) $(BUILD)/test_gl_client_array_types.exe
+	$(WINDOWS_TEST_RUNNER) $(BUILD)/test_gl_client_array_pixels.exe
+
+$(BUILD)/test_gl_client_array_pixels.exe: tests/test_gl_client_array_pixels.cpp src/um/osvgpu_gl_icd.cpp src/um/osvgpu_gl_icd_abi.h
+	mkdir -p $(BUILD)
+	$(WINCXX) -std=c++17 -Wall -Wextra -Werror -Wno-cast-function-type -static -fno-exceptions -fno-rtti -o $@ $< -ld3d11 -ldxgi -ldxguid -ld3dcompiler_47 -lgdi32 -luser32
+
+$(BUILD)/test_gl_client_array_types.exe: tests/test_gl_client_array_types.cpp src/um/osvgpu_gl_icd.cpp src/um/osvgpu_gl_icd_abi.h
+	mkdir -p $(BUILD)
+	$(WINCXX) -std=c++17 -Wall -Wextra -Werror -Wno-cast-function-type -static -fno-exceptions -fno-rtti -o $@ $< -ld3d11 -ldxgi -ldxguid -ld3dcompiler_47 -lgdi32 -luser32
 
 $(BUILD)/test_gl_selection.exe: tests/test_gl_selection.cpp src/um/osvgpu_gl_icd.cpp src/um/osvgpu_gl_icd_abi.h
 	mkdir -p $(BUILD)
