@@ -1,5 +1,13 @@
 # Changelog
 
+## OpenGL · Bounded texture environment setters and queries
+
+Commit timestamp: 2026-11-25T02:50:27+02:00 · 2026-11-25 02:50:27 EET (UTC+02:00) · `8ee60ef`
+
+Reviewed patch SHA-256 `53c1b82edbcf86298691d1df5adff71657e6af7537c71055a31d578c127acb87`. The current-source production ICD and focused fixture builds passed with `-Wall -Wextra -Werror` (fixture cast warning suppression as reviewed). Private Wine replay passed scalar and vector environment mode/color setters and queries, invalid finite/range controls with state preservation, texture-parameter query regression, and texture-level/state regression. The Syswow64 `rundll32.exe` startup warning was nonfatal. Public WGL routing and native pixels remain unqualified.
+
+Affected catalog rows: [glTexEnvf](https://nowlive.ro/nvos/#row=OpenGL/glTexEnvf), [glTexEnvfv](https://nowlive.ro/nvos/#row=OpenGL/glTexEnvfv), [glTexEnvi](https://nowlive.ro/nvos/#row=OpenGL/glTexEnvi), [glTexEnviv](https://nowlive.ro/nvos/#row=OpenGL/glTexEnviv), [glGetTexEnvfv](https://nowlive.ro/nvos/#row=OpenGL/glGetTexEnvfv), [glGetTexEnviv](https://nowlive.ro/nvos/#row=OpenGL/glGetTexEnviv).
+
 ## OpenGL · Display-list base and list calls
 
 Commit timestamp: 2026-11-25T02:32:44+02:00 · 2026-11-25 02:32:44 EET (UTC+02:00) · `819f750`

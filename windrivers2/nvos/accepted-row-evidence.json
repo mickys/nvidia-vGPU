@@ -235,6 +235,36 @@
       "api": "OpenGL",
       "name": "glListBase",
       "description": "Direct source-included ICD fixture passed base query/set, dynamic base use during list replay, nested list-base state and Begin/End rejection. GL_LIST_BIT save/restore is implemented. Public WGL routing and native pixels remain unqualified."
+    },
+    {
+      "api": "OpenGL",
+      "name": "glTexEnvf",
+      "description": "Current-source direct ICD Wine replay passed scalar GL_TEXTURE_ENV_MODE validation. NaN, infinities, negative, fractional and 2^32 values are rejected before conversion and preserve state; public WGL routing and native pixels remain unqualified."
+    },
+    {
+      "api": "OpenGL",
+      "name": "glTexEnvfv",
+      "description": "Current-source direct ICD Wine replay passed vector GL_TEXTURE_ENV_COLOR updates, clamping, display-list copying and GL_TEXTURE_BIT save/restore, plus invalid mode preservation. Public WGL routing and native pixels remain unqualified."
+    },
+    {
+      "api": "OpenGL",
+      "name": "glTexEnvi",
+      "description": "Current-source direct ICD Wine replay passed scalar integer GL_TEXTURE_ENV_MODE validation and state preservation for invalid values. Public WGL routing and native pixels remain unqualified."
+    },
+    {
+      "api": "OpenGL",
+      "name": "glTexEnviv",
+      "description": "Current-source direct ICD Wine replay passed vector integer GL_TEXTURE_ENV_COLOR normalization, display-list copying and GL_TEXTURE_BIT save/restore. Public WGL routing and native pixels remain unqualified."
+    },
+    {
+      "api": "OpenGL",
+      "name": "glGetTexEnvfv",
+      "description": "Current-source direct ICD Wine replay passed float GL_TEXTURE_ENV_MODE and GL_TEXTURE_ENV_COLOR queries, invalid target/pname and Begin/End guards, and untouched output controls. Public WGL routing and native pixels remain unqualified."
+    },
+    {
+      "api": "OpenGL",
+      "name": "glGetTexEnviv",
+      "description": "Current-source direct ICD Wine replay passed integer GL_TEXTURE_ENV_MODE and GL_TEXTURE_ENV_COLOR queries, bounded conversion and untouched output controls. Public WGL routing and native pixels remain unqualified."
     }
   ]
 }
