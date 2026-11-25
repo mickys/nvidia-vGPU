@@ -1,5 +1,13 @@
 # Changelog
 
+## Direct3D 11 · R16G16_UINT created-view UAV clears
+
+Commit timestamp: 2026-11-25T10:20:05+02:00 · 2026-11-25 10:20:05 EET (UTC+02:00) · `b3344e3`
+
+Added four-byte R16G16_UINT buffer UAV creation and Uint clears repeating the low 16 bits of Values[0] and Values[1]. Actual created-view byte guards, last element, logical and allocation bounds, Float rejection before Lock, registered-view/resource ownership and destruction passed. Independent and current-source Werror builds plus targeted creation, focused clear, DXGI flip-table and full 106-callback private Wine regressions passed. Existing R16_UINT and RG32 paths remain intact. This is offline DDI qualification; native public runtime and GPU execution remain open.
+
+Exact patch 1352d82ecfbeb62733e0c82e4cad5f6ee5c83a1aa23c0a3ad84dd8190f972af3; review plan5-uav-review-163/A-verdict.md; current-source merger plan5-rg16uint-merge-166.
+
 ## OpenGL · native EvalCoord2 internal-context CPU qualification
 
 Commit timestamp: 2026-11-25T10:16:13+02:00 · 2026-11-25 10:16:13 EET (UTC+02:00) · `7133379`
