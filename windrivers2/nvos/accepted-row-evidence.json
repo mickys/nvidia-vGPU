@@ -224,7 +224,7 @@
     {
       "api": "OpenGL",
       "name": "glGetTexParameterfv",
-      "description": "Direct ICD replay passed bounded GL_TEXTURE_2D scalar MIN_FILTER, MAG_FILTER, WRAP_S and WRAP_T float queries, plus priority values and virtual-memory residency. Invalid input preserves output. Legal GL_TEXTURE_1D and BORDER_COLOR remain unsupported; public WGL routing and native pixels remain unqualified."
+      "description": "Direct ICD replay passed bounded GL_TEXTURE_2D scalar MIN_FILTER, MAG_FILTER, WRAP_S and WRAP_T float queries, plus priority values and virtual-memory residency. Invalid input preserves output. Legal GL_TEXTURE_1D and BORDER_COLOR remain unsupported; public WGL routing and native pixels remain unqualified. Project evidence: Implemented texture parameter vector ordinals 179/181 and per-object four-component border color for the supported GL_TEXTURE_2D path, including float and signed-normalized integer inputs/queries, captured display lists, compile/execute, default/object isolation and output guards. Independent and current-source Werror production and three-fixture Wine replays passed; independent fixed-value integer query controls passed. Full TEXTURE_1D, wrap/border sampling, complete GL_TEXTURE_BIT object restoration, installed native ICD and GPU behavior remain open."
     },
     {
       "api": "OpenGL",
@@ -304,7 +304,7 @@
     {
       "api": "OpenGL",
       "name": "glGetTexParameteriv",
-      "description": "Current-source Werror ICD and fixture builds and independent private Wine replay passed ordinal 283 queries for 2D min/mag filter, S/T wrap, rounded priority and virtual residency, plus validation and unchanged-output controls. The float-query regression passed. A producer fresh Windows source-included CPU-state fixture passed; this is separate from public WGL. Legal 1D and border-color queries remain unsupported. Native ICD context setup remains blocked before query dispatch because GetPixelFormat returns zero; native pixels remain unqualified."
+      "description": "Current-source Werror ICD and fixture builds and independent private Wine replay passed ordinal 283 queries for 2D min/mag filter, S/T wrap, rounded priority and virtual residency, plus validation and unchanged-output controls. The float-query regression passed. A producer fresh Windows source-included CPU-state fixture passed; this is separate from public WGL. Legal 1D and border-color queries remain unsupported. Native ICD context setup remains blocked before query dispatch because GetPixelFormat returns zero; native pixels remain unqualified. Project evidence: Implemented texture parameter vector ordinals 179/181 and per-object four-component border color for the supported GL_TEXTURE_2D path, including float and signed-normalized integer inputs/queries, captured display lists, compile/execute, default/object isolation and output guards. Independent and current-source Werror production and three-fixture Wine replays passed; independent fixed-value integer query controls passed. Full TEXTURE_1D, wrap/border sampling, complete GL_TEXTURE_BIT object restoration, installed native ICD and GPU behavior remain open."
     },
     {
       "api": "OpenGL",
@@ -580,6 +580,16 @@
       "api": "Direct3D 11",
       "name": "D3D11 DDI R32G32_UINT UAV clears (created view)",
       "description": "Added R32G32_UINT eight-byte buffer UAV creation and Uint clears through the same actually created view. Two distinct channel words repeat, remaining Values components are ignored, surrounding bytes and final valid element are checked; Float rejects before Lock, out-of-range and logical-width truncation reject, destruction restores ownership. Independent and current-source Werror builds, focused clear, separate creation and full 106-callback regressions passed. Fixture/private Wine evidence only; native public runtime and GPU behavior remain unqualified."
+    },
+    {
+      "api": "OpenGL",
+      "name": "glTexParameterfv",
+      "description": "Tex Parameterfv \u00b7 GL_VERSION_1_0 (target, pname, params) Project evidence: Implemented texture parameter vector ordinals 179/181 and per-object four-component border color for the supported GL_TEXTURE_2D path, including float and signed-normalized integer inputs/queries, captured display lists, compile/execute, default/object isolation and output guards. Independent and current-source Werror production and three-fixture Wine replays passed; independent fixed-value integer query controls passed. Full TEXTURE_1D, wrap/border sampling, complete GL_TEXTURE_BIT object restoration, installed native ICD and GPU behavior remain open."
+    },
+    {
+      "api": "OpenGL",
+      "name": "glTexParameteriv",
+      "description": "Tex Parameteriv \u00b7 GL_VERSION_1_0 (target, pname, params) Project evidence: Implemented texture parameter vector ordinals 179/181 and per-object four-component border color for the supported GL_TEXTURE_2D path, including float and signed-normalized integer inputs/queries, captured display lists, compile/execute, default/object isolation and output guards. Independent and current-source Werror production and three-fixture Wine replays passed; independent fixed-value integer query controls passed. Full TEXTURE_1D, wrap/border sampling, complete GL_TEXTURE_BIT object restoration, installed native ICD and GPU behavior remain open."
     }
   ]
 }

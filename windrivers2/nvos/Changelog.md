@@ -1,5 +1,13 @@
 # Changelog
 
+## OpenGL · Texture vectors and object border color
+
+Commit timestamp: 2026-11-25T08:31:37+02:00 · 2026-11-25 08:31:37 EET (UTC+02:00) · `420935e`
+
+Implemented texture parameter vector ordinals 179/181 and per-object four-component border color for the supported GL_TEXTURE_2D path, including float and signed-normalized integer inputs/queries, captured display lists, compile/execute, default/object isolation and output guards. Independent and current-source Werror production and three-fixture Wine replays passed; independent fixed-value integer query controls passed. Full TEXTURE_1D, wrap/border sampling, complete GL_TEXTURE_BIT object restoration, installed native ICD and GPU behavior remain open.
+
+Exact accepted patch 790aa4f84960b0ec3b663b6452261a4f1ed4a92d64d5f343255310ee7cea8dd8; independent review plan5-texparam-review-123; current-source merger plan5-texparam-merge-125. Native C query fixture builds but was not run against an installed ICD. Old negative query fixtures now use unsupported TEXTURE_BORDER instead of a four-component BORDER_COLOR query into a scalar buffer.
+
 ## Direct3D 11 · R32G32_UINT created-view UAV clears
 
 Commit timestamp: 2026-11-25T08:21:44+02:00 · 2026-11-25 08:21:44 EET (UTC+02:00) · `c1b7e81`
