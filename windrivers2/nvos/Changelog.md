@@ -1,5 +1,13 @@
 # Changelog
 
+## OpenGL · Signed integer color state queries
+
+Integration commit `000d1e7`; reviewed patch `dca316ab7189fe063556a2554eed7bc757c2555d47c29604bfe08a1f989106ba`.
+
+Current-source MinGW Werror ICD and fixture build passed. Private Wine direct ICD replay passed color integer vectors and endpoints, lighting, ordinary state, and six clip planes. This verifies offline conversion and query behavior; public WGL routing and native pixels remain unqualified.
+
+Affected catalog row: [OpenGL · glGetIntegerv](https://nowlive.ro/nvos/#row=OpenGL/glGetIntegerv).
+
 ## OpenCL · No-device compiler unload and Direct3D 11 · Stream-output admission
 
 Commit timestamp: 2026-11-25T00:59:10+02:00 · `349a19d`; 2026-11-25T01:01:13+02:00 · `a7c36c5`
