@@ -2,7 +2,9 @@
 
 ## OpenGL · Bounded 2D texture parameter float query
 
-Integration commit `6520ee9`; reviewed patch `528d9cf2fcec110bfc6dc277a9496d48418762bd5da0ef9ed2edd3b2ccf2c4d5`.
+Commit timestamp: 2026-11-25T02:11:25+02:00 · `6520ee9`
+
+Reviewed patch `528d9cf2fcec110bfc6dc277a9496d48418762bd5da0ef9ed2edd3b2ccf2c4d5`.
 
 Current-source Werror ICD and fixture builds passed. Private Wine direct ICD replay passed 2D scalar MIN/MAG filter and S/T wrap defaults, changed values, and rejected-call output guards; texture-level regression passed. Legal 1D, border color, priority and resident queries remain unsupported. Public WGL routing and native pixels remain open.
 
@@ -10,7 +12,9 @@ Affected catalog row: [OpenGL · glGetTexParameterfv](https://nowlive.ro/nvos/#r
 
 ## Direct3D 10/11 · Bounded stream-output declaration validation
 
-Integration commit `715d9dd`; reviewed SO02 patch `bf6538ee9863daff34d392838bdc758afc4249489fec3a46fd043b872770fc4b`, after the SO01 binding prerequisite `a7c36c5`.
+Commit timestamp: 2026-11-25T02:08:23+02:00 · `715d9dd`
+
+Reviewed SO02 patch `bf6538ee9863daff34d392838bdc758afc4249489fec3a46fd043b872770fc4b`, after the SO01 binding prerequisite `a7c36c5`.
 
 Current-source Werror UMD and fixture builds passed. Private Wine typed callback suite verified D3D10 and D3D11 declaration guards alongside compute regression controls. The real VS/GS/PS DXBC fixture passed shader allocation, driver-copy lifetime, failed Render and unbind. Active capture, public COM calls and native GPU writes remain open.
 
@@ -18,7 +22,9 @@ Affected catalog rows: [D3D10 creation](https://nowlive.ro/nvos/#row=Direct3D%20
 
 ## OpenGL · Signed integer color state queries
 
-Integration commit `000d1e7`; reviewed patch `dca316ab7189fe063556a2554eed7bc757c2555d47c29604bfe08a1f989106ba`.
+Commit timestamp: 2026-11-25T02:04:45+02:00 · `000d1e7`
+
+Reviewed patch `dca316ab7189fe063556a2554eed7bc757c2555d47c29604bfe08a1f989106ba`.
 
 Current-source MinGW Werror ICD and fixture build passed. Private Wine direct ICD replay passed color integer vectors and endpoints, lighting, ordinary state, and six clip planes. This verifies offline conversion and query behavior; public WGL routing and native pixels remain unqualified.
 
