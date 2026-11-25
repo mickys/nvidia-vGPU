@@ -1,5 +1,13 @@
 # Changelog
 
+## Vulkan · controlled fence and binary semaphore synchronization
+
+Commit timestamp: 2026-11-25T20:20:30+02:00 · 2026-11-25 20:20:30 EET (UTC+02:00) · aeca087
+
+Integrated the reviewed sync302 increment after approved buffer-memory and bounded Y8 byte-encoder work. Vulkan 1.0 fence and binary-semaphore entrypoints are routed through instance/device dispatch. The controlled single synchronous transfer queue tracks fence state, initial signaling, reset arrays, wait-any/all and finite/infinite timeouts; binary semaphore batches reserve before work and preserve ordered signal/wait consumption. Queue submission reports success only after the CPU completion event is observed; render, signal or completion-timeout failure latches device loss and wakes blocked waits. Current-source Werror production ICD, public WDDM fixture, direct ICD fixture and C6 callback fixture built; all three controlled Wine replays exited zero. Existing memory/copy, reset/free and empty-submit regression cases also passed. The fixtures do not separately exercise a simultaneous host waiter/backend-loss race; that wakeup path was source-reviewed only. This is a single synchronous queue and offline callback profile. Public physical-device discovery remains zero; generic public Vulkan operation, native KMD, coherency, installed ICD, native application and physical GPU behavior remain unqualified.
+
+Exact patch 800fdf9ca483d8e07227bc13f2d59d3c4b70def877bcd553efa38643ffa5174c; independent review plan5-vulkan-sync-review-331; current-source integration plan5-vulkan-sync-merge-335.
+
 ## OpenGL · typed query conversion profile
 
 Commit timestamp: 2026-11-25T19:57:38+02:00 · 2026-11-25 19:57:38 EET (UTC+02:00) · `2ba8a08`
