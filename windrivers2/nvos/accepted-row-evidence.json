@@ -840,6 +840,21 @@
       "api": "OpenGL",
       "name": "GL logic-operation fallback pixel qualification",
       "description": "Current-source CPU/Wine fallback pixels verified all 16 Boolean operations per channel, overlapping points/lines/triangles within and across draws, color masks, alpha/stencil/scissor/depth effects (including NOOP), blend precedence, framebuffer-sRGB, copied ALPHA/INTENSITY textures, 1D texture XOR, and zero/full polygon-stipple pixels. Production ICD, fragment compiler and fourteen resource/state fixtures built with Werror; all fourteen Wine/D3D11 resource replays passed. The independent review also passed 27,648 shader variants and an exhaustive 1,048,576-case byte oracle. Shader range [1,2) had an initial interrupted exit 143 before a successful retry; its log records a Wine teardown page-fault diagnostic after the variant PASS line. The fixture reported native D3D11.1 output-merger logic-op support disabled and exercised only the shader fallback. Public glLogicOp/state APIs remain Partial. The older WARP receipt 249 applies only to its old exact source patch and EXE; this composition has no current native guest, installed public ICD, or physical GPU qualification."
+    },
+    {
+      "api": "Vulkan",
+      "name": "vkResetCommandPool",
+      "description": "The controlled private single-pool fixture verified pool-reset proc routing, loader-prefix/live handle ownership preservation, stale inline recording removal, zero/release flags and byte-verified rerecording. Public physical-device enumeration remains zero, so public vkResetCommandPool is blocked and unqualified."
+    },
+    {
+      "api": "Vulkan",
+      "name": "vkResetCommandBuffer",
+      "description": "The controlled private primary-buffer fixture verified per-buffer reset routing, enforcement of the pool RESET_COMMAND_BUFFER creation flag, loader-prefix/live handle ownership preservation, stale-record clearing and byte-verified rerecording. Public physical-device enumeration remains zero, so public vkResetCommandBuffer is blocked and unqualified."
+    },
+    {
+      "api": "Vulkan",
+      "name": "Vulkan controlled primary command-buffer reset profile",
+      "description": "The controlled offline single-pool/primary-buffer profile verifies pool and individual reset routing, loader-prefix preservation, live handle/owner preservation, and clearing of inline recording, copy and error state. Individual reset enforces the pool RESET_COMMAND_BUFFER creation flag; pool reset works without it. Zero/release-resources flags, reset from initial/recording/executable/invalid states, byte-verified rerecording, stale-record discard and unchanged backend callback trace pass. The current production ICD and both Vulkan fixtures built with Werror; controlled callback-byte and production direct DLL-loader Wine replays passed. Independent BASE, no-op and loader-prefix-overwrite negatives each failed on their intended assertion. This profile has one primary buffer and one pool; callers must externally synchronize and avoid pending command buffers. Secondary buffers, broader command allocation/free, public physical-device/device admission, installed public ICD, native Windows and physical GPU behavior remain unqualified. Defensive VK_ERROR_UNKNOWN for invalid flags/usage is not a Vulkan conformance claim."
     }
   ]
 }

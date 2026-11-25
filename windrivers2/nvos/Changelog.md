@@ -1,5 +1,13 @@
 # Changelog
 
+## Vulkan · controlled primary command-buffer reset profile
+
+Commit timestamp: 2026-11-25T16:07:39+02:00 · 2026-11-25 16:07:39 EET (UTC+02:00) · `3a19018`
+
+Added pool and individual primary-command-buffer reset routing for the controlled single-pool profile. Reset preserves the full loader-owned dispatch prefix, handle and owner while clearing inline recording/copy/error state. Individual reset requires the pool RESET_COMMAND_BUFFER creation flag; pool reset does not. Zero and release-resources flags, reset from initial/recording/executable/invalid states, stale-record discard, unchanged callback trace and byte-verified rerecording passed. The current production ICD and both fixtures built with Werror; controlled callback-byte and direct DLL-loader Wine replays passed. Independent BASE, no-op and loader-prefix-overwrite negative controls failed on their intended assertions. Invalid flags/usage return defensive VK_ERROR_UNKNOWN in this fixture, not a claimed Vulkan conformance behavior. Public physical-device enumeration remains zero, so public reset APIs remain blocked. Secondary buffers, broader allocation/free, public device admission, native/public ICD and physical GPU behavior remain open. Callers must externally synchronize and avoid pending command buffers.
+
+Exact patch b41c64df051b8dab206408f76136d8e3d6d8bf1101941371b790db257294e829; independent review `plan5-vulkan-reset-review-264`; current-source qualification `plan5-vulkan-reset-merge-265`.
+
 ## OpenGL · logic operations through the fragment fallback
 
 Commit timestamp: 2026-11-25T15:59:28+02:00 · 2026-11-25 15:59:28 EET (UTC+02:00) · `6f2f787`
