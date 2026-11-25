@@ -316,6 +316,11 @@ for name in ('glTexEnvf','glTexEnvfv','glTexEnvi','glTexEnviv','glGetTexEnvfv','
     row=catalog['OpenGL']['rows'][name]
     row[2]='Offline pass'
     row[5:]=['Integrated direct ICD Wine replay','./evidence.html#accepted-patches']
+# Integer material setters and three-component color-index queries passed direct ICD replay.
+for name in ('glMateriali','glMaterialiv','glGetMaterialfv','glGetMaterialiv'):
+    row=catalog['OpenGL']['rows'][name]
+    row[2]='Offline pass'
+    row[5:]=['Integrated direct ICD Wine replay','./evidence.html#accepted-patches']
 # Texture-level and proxy results were checked through direct ICD state replay.
 checkpoint('OpenGL','Texture level and proxy query direct ICD replay','Direct ICD fixture passed defined and undefined texture levels, proxy success and failure, integer and float dimensions and component-size queries, and invalid input errors. Native texture pixels are unverified.','Offline pass')
 row=catalog['OpenGL']['rows']['Texture level and proxy query direct ICD replay']

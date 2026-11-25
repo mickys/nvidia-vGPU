@@ -1,5 +1,13 @@
 # Changelog
 
+## OpenGL · Integer material setters and bounded color-index queries
+
+Commit timestamp: 2026-11-25T02:58:13+02:00 · 2026-11-25 02:58:13 EET (UTC+02:00) · d882d09
+
+Reviewed patch SHA-256 58449e5911fc36856a08520554f0b9bbfed99422c0d590e3c9b386f3ead983db. The current-source production ICD and inline fixture built with Werror settings. Private Wine replay passed integer material scalar/vector entry points, signed color conversion, shininess and color-index arity, both faces, display-list copying, LIGHTING_BIT restore and invalid-call guards; the existing loaded-ICD material query regression also passed. Color-index framebuffer rendering, public WGL routing and native pixels remain unqualified.
+
+Affected catalog rows: [glMateriali](https://nowlive.ro/nvos/#row=OpenGL/glMateriali), [glMaterialiv](https://nowlive.ro/nvos/#row=OpenGL/glMaterialiv), [glGetMaterialfv](https://nowlive.ro/nvos/#row=OpenGL/glGetMaterialfv), [glGetMaterialiv](https://nowlive.ro/nvos/#row=OpenGL/glGetMaterialiv).
+
 ## OpenGL · Bounded texture environment setters and queries
 
 Commit timestamp: 2026-11-25T02:50:27+02:00 · 2026-11-25 02:50:27 EET (UTC+02:00) · `8ee60ef`

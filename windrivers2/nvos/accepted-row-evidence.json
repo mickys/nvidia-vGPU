@@ -74,12 +74,12 @@
     {
       "api": "OpenGL",
       "name": "glGetMaterialfv",
-      "description": "Get Materialfv · GL_VERSION_1_0 (face, pname, params) Project evidence: Direct ICD Wine replay passed shared material getter validation and float values; guest pixels unverified."
+      "description": "Current-source direct ICD Wine replay passed float material queries, including three-component GL_COLOR_INDEXES state, face isolation and bounded output arity. Color-index framebuffer rendering, public WGL routing and native pixels remain unqualified."
     },
     {
       "api": "OpenGL",
       "name": "glGetMaterialiv",
-      "description": "Get Materialiv · GL_VERSION_1_0 (face, pname, params) Project evidence: Direct ICD Wine replay passed ordinal 270, bounded signed color conversion, scalar shininess, face/pname/output and begin/end validation, and pending-error preservation. Guest pixels unverified."
+      "description": "Current-source direct ICD Wine replay passed integer material queries, signed color conversion, scalar shininess, three-component GL_COLOR_INDEXES state, face/pname/output and Begin/End guards. Color-index framebuffer rendering, public WGL routing and native pixels remain unqualified."
     },
     {
       "api": "OpenGL",
@@ -265,6 +265,16 @@
       "api": "OpenGL",
       "name": "glGetTexEnviv",
       "description": "Current-source direct ICD Wine replay passed integer GL_TEXTURE_ENV_MODE and GL_TEXTURE_ENV_COLOR queries, bounded conversion and untouched output controls. Public WGL routing and native pixels remain unqualified."
+    },
+    {
+      "api": "OpenGL",
+      "name": "glMateriali",
+      "description": "Current-source direct ICD Wine replay passed glMateriali scalar GL_SHININESS updates and invalid exponent/pname guards. Public WGL routing and native pixels remain unqualified."
+    },
+    {
+      "api": "OpenGL",
+      "name": "glMaterialiv",
+      "description": "Current-source direct ICD Wine replay passed signed integer color normalization, three GL_COLOR_INDEXES values, display-list input copying, LIGHTING_BIT restore, both faces and validation guards. Color-index framebuffer rendering, public WGL routing and native pixels remain unqualified."
     }
   ]
 }
