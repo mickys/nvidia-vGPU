@@ -1,5 +1,13 @@
 # Changelog
 
+## OpenGL · evaluator attribute state
+
+Commit timestamp: 2026-11-25T20:49:04+02:00 · 2026-11-25 20:49:04 EET (UTC+02:00) · `6312930`
+
+Integrated the independently reviewed evaluator attribute-state patch in the unique `tests/gl_rules/evaluator_attrib.mk` fragment. Current-source Werror production ICD and nine fixtures built; seven positive private Wine replays passed, including 1,119 checks across 18 evaluator targets. `GL_EVAL_BIT` restores Map1/Map2 enable flags, grids and `AUTO_NORMAL`; map definitions are outside attribute groups and persist across push/pop. The fixture covers EVAL/ALL/ENABLE/CURRENT masks, nested state, queries, lists and current evaluator consumers. The original-base and enable-clear mutation negatives exited 3 at their intended assertions with `GL_NO_ERROR`. The decoded shader contract matches accepted logic code, so the earlier shader matrix was reused; no new matrix ran. This is bounded CPU/Wine state evidence, not evaluator pixel output, full evaluator API, public installed ICD, native guest or physical GPU qualification.
+
+Exact patch `5252beb2ece2c599819a5c2dd8e3335844952c49a152c650f77fc1a0ec8398e8`; independent review `plan5-evaluator-review-341`; current-source integration `plan5-evaluator-merge-343`.
+
 ## OpenGL · viewport and attribute group state
 
 Commit timestamp: 2026-11-25T20:31:52+02:00 · 2026-11-25 20:31:52 EET (UTC+02:00) · 6c069c2

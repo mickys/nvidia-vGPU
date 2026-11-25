@@ -1000,6 +1000,11 @@
       "api": "OpenGL",
       "name": "OpenGL viewport and attribute group offline profile",
       "description": "Current-source Werror production ICD and nine fixtures built. Private Wine replay passed 71 viewport/attribute checks and seven focused positives: attribute groups, hints, TexGen state and resource frames, color attributes, feedback edges and selection. Two expected-negative fixtures exited 3 at the intended viewport assertion. Coverage includes validated viewport arguments, display-list COMPILE/COMPILE_AND_EXECUTE behavior, GL_VIEWPORT_BIT restoration of viewport/depth range, GL_TRANSFORM_BIT restoration of matrix mode/normalize/clip state, and GL_POLYGON_BIT cull enable/face/winding state. Matrix contents remain changed. The fixture checks group masks and GL_ALL_ATTRIB_BITS. A pre-existing cull_face display-list behavior is outside this increment; comprehensive polygon list behavior is not established. Decoded HLSL and macro/cache/layout/texture-mode contract matches accepted logic source; previous shader matrix reused, not rerun. This is CPU/Wine state evidence only; no native guest, public installed ICD, rendered-pixel or physical GPU qualification is claimed."
+    },
+    {
+      "api": "OpenGL",
+      "name": "OpenGL evaluator attribute state offline profile",
+      "description": "Current-source Werror production ICD and nine evaluator fixture builds passed. Seven positive private Wine fixtures passed, including 1,119 evaluator state checks across 18 targets. GL_EVAL_BIT restores Map1/Map2 enable flags, grids and AUTO_NORMAL; map definitions remain outside attribute groups and persist across push/pop. The fixture checks EVAL/ALL/ENABLE/CURRENT masks, queries, nested state, display-list behavior and existing evaluator consumers. The original-base and enable-clear mutation negatives exited 3 at their intended assertions with GL_NO_ERROR. Decoded production HLSL, macros, cache axes, fragment layout and texture modes match the accepted logic contract; this permits reuse of the earlier shader matrix only, and no new matrix was run. This is bounded CPU/Wine state evidence: evaluator pixel output, full evaluator API behavior, public installed ICD, native guest and physical GPU remain unqualified."
     }
   ]
 }
