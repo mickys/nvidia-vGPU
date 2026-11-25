@@ -1115,6 +1115,36 @@
       "api": "Vulkan",
       "name": "Vulkan linear R8 image transfer offline profile",
       "description": "Bounded transfer-only callback profile for Vulkan 1.0 R8_UNORM linear 1D/2D images: create/destroy, requirements/bind, subresource layout, buffer-image/image-buffer/image-image copies, and supported image barriers. One mip/layer/sample, exclusive transfer-source/destination usage, <=16 MiB, maintenance1 prerequisite, real WDDM byte-copy transport and temporary staging for disjoint same-image copies. Current-source Werror ICD/public/WDDM/C6/direct fixtures, wire/byte tests and Wine replay passed; image-offset mutant failed at the expected assertion. Public image functions remain Blocked because physical-device discovery is closed. Offline callback evidence only; no native KMD, public device or GPU qualification. Evidence: ./evidence.html#vulkan-images-370."
+    },
+    {
+      "api": "Vulkan",
+      "name": "vkGetBufferMemoryRequirements2KHR",
+      "description": "Offline controlled fixture verified KHR instance lookup, extension-gated device lookup, and requirements2 delegation to the legacy buffer requirement query. The corresponding KHR family is enabled separately; the ICD reports Vulkan 1.0 and does not expose promoted core 1.1 names. Approved patch SHA-256 d75978867e1f1d8d24b945a1e12c6c1e5973e5d6a6afd4eb8e6c98742519de49. Current public/native qualification remains open: physical-device enumeration is zero. Offline callback/Wine evidence only; no native KMD, native application or GPU qualification. Single-extension-enabled runtime cases were not tested; tests covered both enabled and both disabled. Requirements2 output pNext was null in tests; non-null supported structures are untested. VK_KHR_dedicated_allocation is not advertised. Evidence: ./evidence.html#vulkan-requirements-v3."
+    },
+    {
+      "api": "Vulkan",
+      "name": "vkGetImageMemoryRequirements2KHR",
+      "description": "Offline controlled fixture verified KHR instance lookup, extension-gated device lookup, and requirements2 delegation to the legacy image requirement query. The corresponding KHR family is enabled separately; the ICD reports Vulkan 1.0 and does not expose promoted core 1.1 names. Approved patch SHA-256 d75978867e1f1d8d24b945a1e12c6c1e5973e5d6a6afd4eb8e6c98742519de49. Current public/native qualification remains open: physical-device enumeration is zero. Offline callback/Wine evidence only; no native KMD, native application or GPU qualification. Single-extension-enabled runtime cases were not tested; tests covered both enabled and both disabled. Requirements2 output pNext was null in tests; non-null supported structures are untested. VK_KHR_dedicated_allocation is not advertised. Evidence: ./evidence.html#vulkan-requirements-v3."
+    },
+    {
+      "api": "Vulkan",
+      "name": "vkGetImageSparseMemoryRequirements2KHR",
+      "description": "Offline controlled fixture verified sparse requirements2 dispatch and legal non-sparse image queries returning zero without modifying output entries, in both count-only and array forms. The corresponding KHR family is enabled separately; promoted core 1.1 names remain unavailable. Approved patch SHA-256 d75978867e1f1d8d24b945a1e12c6c1e5973e5d6a6afd4eb8e6c98742519de49. Current public/native qualification remains open: physical-device enumeration is zero. Offline callback/Wine evidence only; no native KMD, native application or GPU qualification. Single-extension-enabled runtime cases were not tested; tests covered both enabled and both disabled. Requirements2 output pNext was null in tests; non-null supported structures are untested. VK_KHR_dedicated_allocation is not advertised. Evidence: ./evidence.html#vulkan-requirements-v3."
+    },
+    {
+      "api": "Vulkan",
+      "name": "vkBindBufferMemory2KHR",
+      "description": "Offline controlled fixture verified bind2 instance lookup, extension-gated device lookup, valid and invalid inputs, and multi-entry success. Entries are processed sequentially and return on first failure; failure-in-the-middle was not probed. Promoted core 1.1 names remain unavailable. Approved patch SHA-256 d75978867e1f1d8d24b945a1e12c6c1e5973e5d6a6afd4eb8e6c98742519de49. Current public/native qualification remains open: physical-device enumeration is zero. Offline callback/Wine evidence only; no native KMD, native application or GPU qualification. Single-extension-enabled runtime cases were not tested; tests covered both enabled and both disabled. Requirements2 output pNext was null in tests; non-null supported structures are untested. VK_KHR_dedicated_allocation is not advertised. Evidence: ./evidence.html#vulkan-requirements-v3."
+    },
+    {
+      "api": "Vulkan",
+      "name": "vkBindImageMemory2KHR",
+      "description": "Offline controlled fixture verified image bind2 instance lookup, extension-gated device lookup, valid and invalid inputs, and multi-entry success. Entries are processed sequentially and return on first failure; failure-in-the-middle was not probed. Promoted core 1.1 names remain unavailable. Approved patch SHA-256 d75978867e1f1d8d24b945a1e12c6c1e5973e5d6a6afd4eb8e6c98742519de49. Current public/native qualification remains open: physical-device enumeration is zero. Offline callback/Wine evidence only; no native KMD, native application or GPU qualification. Single-extension-enabled runtime cases were not tested; tests covered both enabled and both disabled. Requirements2 output pNext was null in tests; non-null supported structures are untested. VK_KHR_dedicated_allocation is not advertised. Evidence: ./evidence.html#vulkan-requirements-v3."
+    },
+    {
+      "api": "Vulkan",
+      "name": "Vulkan KHR requirements2/bind2 dispatch offline profile",
+      "description": "Controlled offline profile for all five available Vulkan KHR requirements/binding command names: `vkGetBufferMemoryRequirements2KHR`, `vkGetImageMemoryRequirements2KHR`, `vkGetImageSparseMemoryRequirements2KHR`, `vkBindBufferMemory2KHR`, and `vkBindImageMemory2KHR`. GIPA resolves all five; GDPA gates each alias family on its separately enabled device extension. Sparse requirements for supported non-sparse images return zero and preserve output entries. Requirements2 delegates legacy queries; output pNext is untouched and dedicated-allocation structures are not advertised. Both extensions enabled and both disabled were tested; separate single-extension runtime combinations were not. Exact reviewer controls and Werror ICD/WDDM/direct tests passed. This is offline callback/Wine evidence only; zero physical devices, no native KMD/application/GPU qualification."
     }
   ]
 }

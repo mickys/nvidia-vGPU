@@ -1,5 +1,15 @@
 # Changelog
 
+## Vulkan · KHR requirements and binding dispatch
+
+Commit timestamp: 2026-11-26T00:11:56+02:00 · 2026-11-26 00:11:56 EET (UTC+02:00) · `fd7421a`
+
+Integrated the independently accepted patch `d75978867e1f1d8d24b945a1e12c6c1e5973e5d6a6afd4eb8e6c98742519de49` on the exact reviewed base. Werror production ICD, controlled WDDM fixture, direct loader, and both typed reviewer controls built; the four current-source Wine runs exited zero. GIPA resolves all five available KHR names; GDPA gates each family by its separately enabled extension. The sparse requirements query returns zero for legal non-sparse images without modifying output entries. Requirements2 delegates to existing legacy queries; bind2 validates and processes entries in order.
+
+Coverage limits: no single-extension-enabled runtime cases; requirements2 output `pNext` was null, and non-null supported structures were not tested. No dedicated-allocation provider is advertised. Bind2 failure-in-the-middle was not independently probed. Public physical-device enumeration remains zero, and native device/KMD/application/GPU qualification remains open.
+
+Independent review: `vulkan-sprint-review-requirements-v3` (ACCEPT with coverage limitations). Current-source integration: `vulkan-sprint-merge-requirements-v3`.
+
 ## Vulkan · bounded linear image transfers
 
 Commit timestamp: 2026-11-25T23:47:27+02:00 · 2026-11-25 23:47:27 EET (UTC+02:00) · `c2c156b`
