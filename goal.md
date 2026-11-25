@@ -8,7 +8,7 @@ Write and test every single function detailed in each API of PLAN5. Continue unt
 - Use all four concurrently inside the shared 50% CPU and memory limits. Each implementer owns only its assigned guest from windrivers2/AGENTS.md.
 - G01: windrivers-w11-01; G02: windrivers-w11-02-current-diag; G03: windrivers-w11-03; G04: windrivers-w11-04.
 - Perform native Windows tests using existing trusted access after identity and rollback preflight. Preserve other guests, shared host services and guest security settings.
-- The parent handles independent review, serial integration and checklist publication so the four coding slots stay available for implementation. This supersedes the earlier two-coder/reviewer/merger allocation.
+- Additional dedicated roles: one GPT-6-Sol independent reviewer at low reasoning effort, and one GPT-6-Luna serial merger at low reasoning effort. The parent coordinates and assists; the merger is the sole serial writer to shared src. This six-role allocation supersedes the earlier two-coder/reviewer/merger allocation.
 
 ## Handoff and cleanup
 
