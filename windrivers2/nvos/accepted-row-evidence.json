@@ -139,7 +139,7 @@
     {
       "api": "Direct3D 11",
       "name": "ID3D11Device::CreateUnorderedAccessView",
-      "description": "Current-source Werror production UMD and fixture builds and independent creation-mode, focused-clear and full Wine replays passed RGBA32_UINT buffer UAV sizing, creation/destruction ownership, range guards and raw four-word Uint clears. Float clears reject the UINT view without locking or changing bytes. The complete callback regression retains 106 slots. Creation and clear paths were exercised separately, not as one created-view clear. Public runtime routing, native guest execution and GPU behavior remain unqualified."
+      "description": "Current-source Werror production UMD and fixture builds and creation-mode, focused-clear and complete Wine regressions passed four-byte R32_FLOAT UAV sizing and an actual created view cleared through both Float and Uint callbacks. Tests verify only Values[0], signed zero, NaN/infinity and finite bits, ignored remaining components, byte guards, ownership, bounds, failed Render before Lock and destruction. Independent final-word and logical/allocation edge controls passed. The callback count remains 106. Public runtime routing, native Windows execution and GPU behavior remain unqualified."
     },
     {
       "api": "Direct3D 11",
@@ -464,12 +464,12 @@
     {
       "api": "Direct3D 11",
       "name": "ID3D11DeviceContext::ClearUnorderedAccessViewUint",
-      "description": "Current-source Werror production UMD and fixture builds and independent creation-mode, focused-clear and full Wine replays passed RGBA32_UINT buffer UAV sizing, creation/destruction ownership, range guards and raw four-word Uint clears. Float clears reject the UINT view without locking or changing bytes. The complete callback regression retains 106 slots. Creation and clear paths were exercised separately, not as one created-view clear. Public runtime routing, native guest execution and GPU behavior remain unqualified."
+      "description": "Current-source Werror production UMD and fixture builds and creation-mode, focused-clear and complete Wine regressions passed four-byte R32_FLOAT UAV sizing and an actual created view cleared through both Float and Uint callbacks. Tests verify only Values[0], signed zero, NaN/infinity and finite bits, ignored remaining components, byte guards, ownership, bounds, failed Render before Lock and destruction. Independent final-word and logical/allocation edge controls passed. The callback count remains 106. Public runtime routing, native Windows execution and GPU behavior remain unqualified."
     },
     {
       "api": "Direct3D 11",
       "name": "D3D11 DDI pfnClearUnorderedAccessViewUint (typed buffer views)",
-      "description": "Current-source Werror production UMD and fixture builds and independent creation-mode, focused-clear and full Wine replays passed RGBA32_UINT buffer UAV sizing, creation/destruction ownership, range guards and raw four-word Uint clears. Float clears reject the UINT view without locking or changing bytes. The complete callback regression retains 106 slots. Creation and clear paths were exercised separately, not as one created-view clear. Public runtime routing, native guest execution and GPU behavior remain unqualified."
+      "description": "Current-source Werror production UMD and fixture builds and creation-mode, focused-clear and complete Wine regressions passed four-byte R32_FLOAT UAV sizing and an actual created view cleared through both Float and Uint callbacks. Tests verify only Values[0], signed zero, NaN/infinity and finite bits, ignored remaining components, byte guards, ownership, bounds, failed Render before Lock and destruction. Independent final-word and logical/allocation edge controls passed. The callback count remains 106. Public runtime routing, native Windows execution and GPU behavior remain unqualified."
     },
     {
       "api": "OpenGL",
@@ -509,12 +509,12 @@
     {
       "api": "Direct3D 11",
       "name": "ID3D11DeviceContext::ClearUnorderedAccessViewFloat",
-      "description": "Current-source Werror production UMD and fixture builds, independent review and fresh merger focused and complete Wine replays passed RGBA32_FLOAT buffer clears, signed-zero and NaN bit preservation, partial-range guards, ownership and bounds, UINT-format rejection, failed Render before Lock/write, and Lock/Unlock failures. The complete regression passed with 106 installed callbacks. Producer Windows PID 3800 passed the static CPU fixture with matching staged hashes. Public runtime dispatch and GPU execution remain unqualified."
+      "description": "Current-source Werror production UMD and fixture builds and creation-mode, focused-clear and complete Wine regressions passed four-byte R32_FLOAT UAV sizing and an actual created view cleared through both Float and Uint callbacks. Tests verify only Values[0], signed zero, NaN/infinity and finite bits, ignored remaining components, byte guards, ownership, bounds, failed Render before Lock and destruction. Independent final-word and logical/allocation edge controls passed. The callback count remains 106. Public runtime routing, native Windows execution and GPU behavior remain unqualified."
     },
     {
       "api": "Direct3D 11",
       "name": "D3D11 DDI pfnClearUnorderedAccessViewFloat (typed buffer views)",
-      "description": "Current-source Werror production UMD and fixture builds, independent review and fresh merger focused and complete Wine replays passed RGBA32_FLOAT buffer clears, signed-zero and NaN bit preservation, partial-range guards, ownership and bounds, UINT-format rejection, failed Render before Lock/write, and Lock/Unlock failures. The complete regression passed with 106 installed callbacks. Producer Windows PID 3800 passed the static CPU fixture with matching staged hashes. Public runtime dispatch and GPU execution remain unqualified."
+      "description": "Current-source Werror production UMD and fixture builds and creation-mode, focused-clear and complete Wine regressions passed four-byte R32_FLOAT UAV sizing and an actual created view cleared through both Float and Uint callbacks. Tests verify only Values[0], signed zero, NaN/infinity and finite bits, ignored remaining components, byte guards, ownership, bounds, failed Render before Lock and destruction. Independent final-word and logical/allocation edge controls passed. The callback count remains 106. Public runtime routing, native Windows execution and GPU behavior remain unqualified."
     },
     {
       "api": "OpenGL",
@@ -560,6 +560,11 @@
       "api": "OpenGL",
       "name": "ReadPixels core (native Windows internal context)",
       "description": "Reviewed VM03 interactive-session 1 execution of the exact hashed fixture exited 0 with empty stderr. WARP was requested and Microsoft Basic Render Driver (1414:008c) observed; real D3D11 swapchain and staging reads passed RGB/RGBA transfer and alpha, row orientation, packing guards, bounds rejection and identity reset. The same executable in the service-session control created the device but failed swapchain creation with 0x887a0022. This is source-included core execution with an internal Context; public WGL, installed ICD routing and custom GPU-driver qualification remain open. Temporary task, staging directory and host run were removed."
+    },
+    {
+      "api": "Direct3D 11",
+      "name": "D3D11 DDI R32_FLOAT UAV clears (created view)",
+      "description": "Current-source Werror production UMD and fixture builds and creation-mode, focused-clear and complete Wine regressions passed four-byte R32_FLOAT UAV sizing and an actual created view cleared through both Float and Uint callbacks. Tests verify only Values[0], signed zero, NaN/infinity and finite bits, ignored remaining components, byte guards, ownership, bounds, failed Render before Lock and destruction. Independent final-word and logical/allocation edge controls passed. The callback count remains 106. Public runtime routing, native Windows execution and GPU behavior remain unqualified."
     }
   ]
 }

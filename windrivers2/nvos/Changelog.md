@@ -1,5 +1,13 @@
 # Changelog
 
+## Direct3D 11 · R32_FLOAT created-view UAV clears
+
+Commit timestamp: 2026-11-25T07:49:41+02:00 · 2026-11-25 07:49:41 EET (UTC+02:00) · `0afdea9`
+
+Current-source Werror production UMD and fixture builds and creation-mode, focused-clear and complete Wine regressions passed four-byte R32_FLOAT UAV sizing and an actual created view cleared through both Float and Uint callbacks. Tests verify only Values[0], signed zero, NaN/infinity and finite bits, ignored remaining components, byte guards, ownership, bounds, failed Render before Lock and destruction. Independent final-word and logical/allocation edge controls passed. The callback count remains 106. Public runtime routing, native Windows execution and GPU behavior remain unqualified.
+
+Exact accepted patch `813eb928e365fa3389e62369aa05833c3dfbd1a38fb465ffaf6d1715264aa841`; independent review `plan5-r32float-review-110`, current-source merger `plan5-r32float-merge-112`. UAV-specific sizing leaves the sampled SRV/TIC format helper unchanged. Creation mode is required separately because the default full suite does not exercise the resource-slot assertions.
+
 ## OpenGL · Native Windows ReadPixels core
 
 Commit timestamp: 2026-11-25T07:29:05+02:00 · 2026-11-25 07:29:05 EET (UTC+02:00) · `07ed1e8`
