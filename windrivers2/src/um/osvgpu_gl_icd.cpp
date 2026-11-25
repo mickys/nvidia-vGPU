@@ -188,6 +188,7 @@ struct ArrayVertex {
     GLfloat uv[4];
     GLfloat fog_coord;
     Vec3 normal;
+    GLboolean edge = GL_TRUE;
 };
 
 struct Vertex {
@@ -341,7 +342,7 @@ struct TextureUpload {
     std::unique_ptr<GLubyte[]> pixels;
 };
 enum ArrayAttribute : unsigned { array_vertex = 1, array_color = 2, array_texcoord = 4, array_fog = 8,
-                                 array_normal = 16 };
+                                 array_normal = 16, array_edge = 32 };
 
 struct ClientArray {
     uintptr_t base = 0;
@@ -420,6 +421,7 @@ struct ClientArrays {
     ClientArray vertex, color, texcoord;
     ClientArray fog{0, sizeof(GLfloat), 1};
     ClientArray normal{0, 3 * sizeof(GLfloat), 3};
+    ClientArray edge{0, sizeof(GLboolean), 1, GL_UNSIGNED_BYTE};
     unsigned enabled = 0;
 
     bool contains_address(uint64_t index) const
@@ -428,7 +430,8 @@ struct ClientArrays {
                (!(enabled & array_color) || color.contains_address(index)) &&
                (!(enabled & array_texcoord) || texcoord.contains_address(index)) &&
                (!(enabled & array_fog) || fog.contains_address(index)) &&
-               (!(enabled & array_normal) || normal.contains_address(index));
+               (!(enabled & array_normal) || normal.contains_address(index)) &&
+               (!(enabled & array_edge) || edge.contains_address(index));
     }
 
     ArrayVertex read(size_t index) const
@@ -453,6 +456,8 @@ struct ClientArrays {
             default: value.normal = read_array_normal<GLfloat>(data); break;
             }
         }
+        if (enabled & array_edge)
+            value.edge = *reinterpret_cast<const GLboolean *>(edge.base + index * edge.stride) != GL_FALSE;
         return value;
     }
 };
@@ -563,6 +568,7 @@ unsigned client_array_bit(GLenum name)
     switch (name) {
     case GL_VERTEX_ARRAY: return array_vertex;
     case GL_NORMAL_ARRAY: return array_normal;
+    case GL_EDGE_FLAG_ARRAY: return array_edge;
     case GL_FOG_COORDINATE_ARRAY_EXT: return array_fog;
     case GL_COLOR_ARRAY: return array_color;
     case GL_TEXTURE_COORD_ARRAY: return array_texcoord;
@@ -2121,6 +2127,7 @@ void APIENTRY get_pointerv(GLenum name, GLvoid **value)
     case GL_FOG_COORDINATE_ARRAY_POINTER_EXT: *value = reinterpret_cast<GLvoid *>(arrays.fog.base); break;
     case GL_VERTEX_ARRAY_POINTER: *value = reinterpret_cast<GLvoid *>(arrays.vertex.base); break;
     case GL_NORMAL_ARRAY_POINTER: *value = reinterpret_cast<GLvoid *>(arrays.normal.base); break;
+    case GL_EDGE_FLAG_ARRAY_POINTER: *value = reinterpret_cast<GLvoid *>(arrays.edge.base); break;
     case GL_COLOR_ARRAY_POINTER: *value = reinterpret_cast<GLvoid *>(arrays.color.base); break;
     case GL_TEXTURE_COORD_ARRAY_POINTER: *value = reinterpret_cast<GLvoid *>(arrays.texcoord.base); break;
     default: set_error(GL_INVALID_ENUM); break;
@@ -2187,6 +2194,7 @@ void APIENTRY get_state(GLenum name, Scalar *values)
     case GL_VERTEX_ARRAY_STRIDE: store(0, arrays.vertex.specified_stride); break;
     case GL_NORMAL_ARRAY_TYPE: store(0, arrays.normal.type); break;
     case GL_NORMAL_ARRAY_STRIDE: store(0, arrays.normal.specified_stride); break;
+    case GL_EDGE_FLAG_ARRAY_STRIDE: store(0, arrays.edge.specified_stride); break;
     case GL_COLOR_ARRAY_SIZE: store(0, arrays.color.components); break;
     case GL_COLOR_ARRAY_TYPE: store(0, arrays.color.type); break;
     case GL_COLOR_ARRAY_STRIDE: store(0, arrays.color.specified_stride); break;
@@ -6091,6 +6099,7 @@ void submit_array_draw(GLenum mode, GLsizei count, unsigned attributes, Fetch fe
     // The current value after an enabled array draw is unspecified. Preserve the incoming value.
     const GLfloat saved_fog_coord = current->fog_coord;
     const Vec3 saved_normal = current->normal;
+    const bool saved_edge = current->edge;
     GLfloat saved_uv[4], saved_color[4];
     memcpy(saved_uv, current->uv, sizeof(saved_uv));
     memcpy(saved_color, current->vertex_color, sizeof(saved_color));
@@ -6112,12 +6121,15 @@ void submit_array_draw(GLenum mode, GLsizei count, unsigned attributes, Fetch fe
             current->fog_coord = vertex.fog_coord;
         if (attributes & array_normal)
             current->normal = vertex.normal;
+        if (attributes & array_edge)
+            current->edge = vertex.edge != GL_FALSE;
         emit_vertex(vertex.position[0], vertex.position[1], vertex.position[2], vertex.position[3]);
         if (current->draw_failed)
             break;
     }
     current->fog_coord = saved_fog_coord;
     current->normal = saved_normal;
+    current->edge = saved_edge;
     memcpy(current->uv, saved_uv, sizeof(saved_uv));
     memcpy(current->vertex_color, saved_color, sizeof(saved_color));
     end_draw();
@@ -6539,7 +6551,6 @@ void APIENTRY set_client_state(GLenum array)
     if (!attribute) {
         switch (array) {
         case GL_INDEX_ARRAY:
-        case GL_EDGE_FLAG_ARRAY:
             if (Enable)
                 set_error(GL_INVALID_OPERATION);
             break;
@@ -6588,6 +6599,18 @@ void APIENTRY array_pointer(GLint size, GLenum type, GLsizei stride, const GLvoi
         current->arrays.color = array;
     else
         current->arrays.texcoord = array;
+}
+
+void APIENTRY edge_flag_pointer(GLsizei stride, const GLvoid *pointer)
+{
+    if (!outside_primitive())
+        return;
+    if (stride < 0) {
+        set_error(GL_INVALID_VALUE);
+        return;
+    }
+    current->arrays.edge = {reinterpret_cast<uintptr_t>(pointer),
+        stride ? static_cast<size_t>(stride) : sizeof(GLboolean), 1, GL_UNSIGNED_BYTE, stride};
 }
 
 void APIENTRY normal_pointer(GLenum type, GLsizei stride, const GLvoid *pointer)
@@ -6650,6 +6673,8 @@ void APIENTRY array_element(GLint index)
         fog_coord_scalar(value.fog_coord);
     if (arrays.enabled & array_normal)
         normal3(value.normal.x, value.normal.y, value.normal.z);
+    if (arrays.enabled & array_edge)
+        edge_flag(value.edge);
     if (arrays.enabled & array_vertex)
         vertex4f(value.position[0], value.position[1], value.position[2], value.position[3]);
 }
@@ -6973,6 +6998,7 @@ const osvgpu_gl_dispatch &dispatch()
         entries.slots[OSVGPU_GL_COLOR3FV] = surface_guarded_proc<color3fv>();
         entries.slots[OSVGPU_GL_COLOR4UBV] = surface_guarded_proc<color4ubv>();
         entries.slots[OSVGPU_GL_COLOR_POINTER] = surface_guarded_proc<array_pointer<array_color>>();
+        entries.slots[OSVGPU_GL_EDGE_FLAG_POINTER] = surface_guarded_proc<edge_flag_pointer>();
         entries.slots[OSVGPU_GL_DISABLE_CLIENT_STATE] = surface_guarded_proc<set_client_state<false>>();
         entries.slots[OSVGPU_GL_ENABLE_CLIENT_STATE] = surface_guarded_proc<set_client_state<true>>();
         entries.slots[OSVGPU_GL_TEX_COORD_POINTER] = surface_guarded_proc<array_pointer<array_texcoord>>();
