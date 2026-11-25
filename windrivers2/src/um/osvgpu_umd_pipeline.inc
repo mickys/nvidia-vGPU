@@ -530,6 +530,7 @@ static SIZE_T APIENTRY osvgpu_calc_uav_11(D3D10DDI_HDEVICE handle,
         !(resource->bind_flags & D3D11_DDI_BIND_UNORDERED_ACCESS))
         return (SIZE_T)-1;
     UINT element_bytes = args->Format == DXGI_FORMAT_R16_UINT ? 2u :
+        args->Format == DXGI_FORMAT_R16G16_UINT ? 4u :
         (args->Format == DXGI_FORMAT_R32_UINT ||
         args->Format == DXGI_FORMAT_R32_FLOAT) ? 4u :
         (args->Format == DXGI_FORMAT_R32G32_UINT || args->Format == DXGI_FORMAT_R32G32_FLOAT) ? 8u :
@@ -583,6 +584,7 @@ static UINT osvgpu_uav_uint_element_bytes(DXGI_FORMAT format)
 {
     switch (format) {
     case DXGI_FORMAT_R16_UINT: return sizeof(USHORT);
+    case DXGI_FORMAT_R16G16_UINT: return 2u * sizeof(USHORT);
     case DXGI_FORMAT_R32_UINT: case DXGI_FORMAT_R32_FLOAT: return sizeof(UINT);
     case DXGI_FORMAT_R32G32_UINT: case DXGI_FORMAT_R32G32_FLOAT: return 2u * sizeof(UINT);
     case DXGI_FORMAT_R8_UINT: return sizeof(BYTE);
@@ -642,6 +644,9 @@ static void APIENTRY osvgpu_clear_uav_uint_11(D3D10DDI_HDEVICE handle,
             BYTE *element = dst + (SIZE_T)i * element_bytes;
             if (view->format == DXGI_FORMAT_R8_UINT) {
                 element[0] = (BYTE)values[0];
+            } else if (view->format == DXGI_FORMAT_R16G16_UINT) {
+                const USHORT channels[2] = {(USHORT)values[0], (USHORT)values[1]};
+                memcpy(element, channels, sizeof(channels));
             } else if (view->format == DXGI_FORMAT_R16_UINT) {
                 USHORT value = (USHORT)values[0];
                 memcpy(element, &value, sizeof(value));

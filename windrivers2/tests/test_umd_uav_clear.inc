@@ -585,6 +585,79 @@ static void test_d3d11_clear_uav_float(void)
     funcs.pfnDestroyUnorderedAccessView(handle, word_handle);
     assert(!word_state.device && device.uav_list == &view);
     puts("D3D11 R16_UINT created-view Uint clear: low word, two-byte stride, final element and rejection passed");
+    /* R16G16_UINT is a four-byte element with two independently truncated channels. */
+    osvgpu_umd_uav rg16_state = {0};
+    D3D11DDI_HUNORDEREDACCESSVIEW rg16_handle = {&rg16_state};
+    D3D11DDIARG_CREATEUNORDEREDACCESSVIEW rg16_desc = single_desc;
+    rg16_desc.Format = DXGI_FORMAT_R16G16_UINT;
+    rg16_desc.Buffer.FirstElement = 3;
+    rg16_desc.Buffer.NumElements = 4;
+    assert(funcs.pfnCalcPrivateUnorderedAccessViewSize(handle, &rg16_desc) == sizeof(rg16_state));
+    funcs.pfnCreateUnorderedAccessView(handle, &rg16_desc, rg16_handle,
+        (D3D11DDI_HRTUNORDEREDACCESSVIEW){0});
+    assert(rg16_state.device == &device && rg16_state.resource == &resource &&
+        rg16_state.format == DXGI_FORMAT_R16G16_UINT && rg16_state.first_element == 3 &&
+        rg16_state.element_count == 4 && device.uav_list == &rg16_state);
+    const UINT rg16_values[4] = {0x12345678u, 0x9abcdeffu, 0xdeadbeefu, 0x76543210u};
+    const USHORT rg16_channels[2] = {0x5678u, 0xdeffu};
+    UINT rg16_locks = uav_clear_locks, rg16_unlocks = uav_clear_unlocks;
+    memset(uav_clear_bytes, 0xa5, sizeof(uav_clear_bytes));
+    funcs.pfnClearUnorderedAccessViewUint(handle, rg16_handle, rg16_values);
+    assert(device.last_error == S_OK && uav_clear_locks == rg16_locks + 1 &&
+        uav_clear_unlocks == rg16_unlocks + 1);
+    for (UINT i = 0; i < sizeof(uav_clear_bytes); ++i) {
+        BYTE expected = 0xa5;
+        if (i >= 12 && i < 28)
+            expected = ((const BYTE *)rg16_channels)[(i - 12) % sizeof(rg16_channels)];
+        assert(uav_clear_bytes[i] == expected);
+    }
+    /* Last valid single element; logical-width and allocation bounds fail before Lock. */
+    rg16_state.first_element = 15; rg16_state.element_count = 1;
+    memset(uav_clear_bytes, 0xa5, sizeof(uav_clear_bytes));
+    funcs.pfnClearUnorderedAccessViewUint(handle, rg16_handle, rg16_values);
+    assert(device.last_error == S_OK && uav_clear_locks == rg16_locks + 2);
+    for (UINT i = 0; i < sizeof(uav_clear_bytes); ++i)
+        assert(uav_clear_bytes[i] == (i >= 60 ? ((const BYTE *)rg16_channels)[(i - 60) % 4] : 0xa5));
+    BYTE rg16_before[sizeof(uav_clear_bytes)];
+    memcpy(rg16_before, uav_clear_bytes, sizeof(rg16_before));
+    rg16_state.first_element = 15; rg16_state.element_count = 2;
+    funcs.pfnClearUnorderedAccessViewUint(handle, rg16_handle, rg16_values);
+    assert(device.last_error == E_INVALIDARG && uav_clear_locks == rg16_locks + 2 &&
+        !memcmp(rg16_before, uav_clear_bytes, sizeof(rg16_before)));
+    rg16_desc.Buffer.FirstElement = 15; rg16_desc.Buffer.NumElements = 2;
+    assert(funcs.pfnCalcPrivateUnorderedAccessViewSize(handle, &rg16_desc) == (SIZE_T)-1);
+    rg16_state.first_element = 3; rg16_state.element_count = 4;
+    resource.desc.width = 27;
+    funcs.pfnClearUnorderedAccessViewUint(handle, rg16_handle, rg16_values);
+    assert(device.last_error == E_INVALIDARG && uav_clear_locks == rg16_locks + 2 &&
+        !memcmp(rg16_before, uav_clear_bytes, sizeof(rg16_before)));
+    resource.desc.width = sizeof(uav_clear_bytes);
+    resource.desc.allocation_bytes = 27;
+    funcs.pfnClearUnorderedAccessViewUint(handle, rg16_handle, rg16_values);
+    assert(device.last_error == E_INVALIDARG && uav_clear_locks == rg16_locks + 2 &&
+        !memcmp(rg16_before, uav_clear_bytes, sizeof(rg16_before)));
+    resource.desc.allocation_bytes = sizeof(uav_clear_bytes);
+    funcs.pfnClearUnorderedAccessViewFloat(handle, rg16_handle, (const FLOAT *)rg16_values);
+    assert(device.last_error == E_INVALIDARG && uav_clear_locks == rg16_locks + 2 &&
+        !memcmp(rg16_before, uav_clear_bytes, sizeof(rg16_before)));
+    osvgpu_umd_uav rg16_foreign_state = rg16_state;
+    D3D11DDI_HUNORDEREDACCESSVIEW rg16_foreign_handle = {&rg16_foreign_state};
+    funcs.pfnClearUnorderedAccessViewUint(handle, rg16_foreign_handle, rg16_values);
+    assert(device.last_error == E_INVALIDARG && uav_clear_locks == rg16_locks + 2);
+    rg16_foreign_state = rg16_state;
+    rg16_foreign_state.device = &foreign_owner;
+    funcs.pfnClearUnorderedAccessViewUint(handle, rg16_foreign_handle, rg16_values);
+    assert(device.last_error == E_INVALIDARG && uav_clear_locks == rg16_locks + 2);
+    resource.device = &foreign_owner;
+    funcs.pfnClearUnorderedAccessViewUint(handle, rg16_handle, rg16_values);
+    assert(device.last_error == E_INVALIDARG && uav_clear_locks == rg16_locks + 2 &&
+        !memcmp(rg16_before, uav_clear_bytes, sizeof(rg16_before)));
+    resource.device = &device;
+    funcs.pfnDestroyUnorderedAccessView(handle, rg16_foreign_handle);
+    assert(rg16_state.device == &device && device.uav_list == &rg16_state);
+    funcs.pfnDestroyUnorderedAccessView(handle, rg16_handle);
+    assert(!rg16_state.device && !rg16_state.resource && device.uav_list == &view);
+    puts("D3D11 R16G16_UINT created-view Uint clear: low 16-bit channels, four-byte stride, guards, final element, bounds and ownership passed");
     puts("D3D11 R32_FLOAT created-view Float/Uint clears: first component bits, guards and failures passed");
     puts("D3D11 ClearUnorderedAccessViewFloat: typed FLOAT bits, ownership, range guards, callback failures and render ordering passed");
 }
