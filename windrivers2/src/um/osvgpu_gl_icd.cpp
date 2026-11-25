@@ -7130,6 +7130,74 @@ void APIENTRY read_pixels(GLint x, GLint y, GLsizei w, GLsizei h,
     current->drawable->immediate->Unmap(stencil ? current->drawable->stencil_readback : current->drawable->readback, 0);
 }
 
+void APIENTRY get_tex_image(GLenum target, GLint level, GLenum format, GLenum type, GLvoid *pixels)
+{
+    if (!outside_primitive()) return;
+    if (target != GL_TEXTURE_2D) {set_error(GL_INVALID_ENUM);return;}
+    if (level < 0 || level >= static_cast<GLint>(max_texture_levels)) {set_error(GL_INVALID_VALUE);return;}
+    unsigned channels[4]={}, components=1;
+    switch (format) {
+    case GL_RED: channels[0]=0;break;
+    case GL_GREEN: channels[0]=1;break;
+    case GL_BLUE: channels[0]=2;break;
+    case GL_ALPHA: channels[0]=3;break;
+    case GL_RGB: components=3;channels[1]=1;channels[2]=2;break;
+    case GL_RGBA: components=4;channels[1]=1;channels[2]=2;channels[3]=3;break;
+    case GL_LUMINANCE: channels[0]=4;break;
+    case GL_LUMINANCE_ALPHA: components=2;channels[0]=4;channels[1]=3;break;
+    default: set_error(GL_INVALID_ENUM);return;
+    }
+    unsigned bytes;
+    switch (type) {
+    case GL_BYTE: case GL_UNSIGNED_BYTE: bytes=1;break;
+    case GL_SHORT: case GL_UNSIGNED_SHORT: bytes=2;break;
+    case GL_INT: case GL_UNSIGNED_INT: case GL_FLOAT: bytes=4;break;
+    default: set_error(GL_INVALID_ENUM);return;
+    }
+    ListLock<false> lock(current->list_space->texture_lock);
+    const auto &image=current->texture().levels[level];
+    if (!image.width || !image.height || !image.rgba) return;
+    if (!pixels) {set_error(GL_INVALID_OPERATION);return;}
+    const size_t pixel_bytes=components*bytes, alignment=current->pack.alignment;
+    const size_t row_length=current->pack.row_length?size_t(current->pack.row_length):image.width;
+    const size_t skip=size_t(current->pack.skip_pixels), maximum=SIZE_MAX;
+    if (!alignment || (alignment&(alignment-1)) ||
+        row_length>(maximum-alignment+1)/pixel_bytes || skip>maximum/pixel_bytes) {
+        set_error(GL_INVALID_OPERATION);return;
+    }
+    const size_t stride=(row_length*pixel_bytes+alignment-1)&~(alignment-1);
+    const size_t row_bytes=size_t(image.width)*pixel_bytes, skip_bytes=skip*pixel_bytes;
+    const size_t last_row=size_t(current->pack.skip_rows)+image.height-1;
+    const size_t available=UINTPTR_MAX-reinterpret_cast<uintptr_t>(pixels);
+    if (!stride || row_bytes>available || skip_bytes>available-row_bytes ||
+        last_row>(available-skip_bytes-row_bytes)/stride) {
+        set_error(GL_INVALID_OPERATION);return;
+    }
+    auto *output=static_cast<GLubyte*>(pixels)+size_t(current->pack.skip_rows)*stride+skip_bytes;
+    // This query is immediate and deliberately bypasses pixel-transfer state.
+    for (UINT y=0;y<image.height;++y) for (UINT x=0;x<image.width;++x) {
+        const auto *source=image.rgba+(size_t(y)*image.width+x)*4;
+        const unsigned rgba[5]={source[0],source[1],source[2],image.format==GL_RGB?255u:source[3],
+            std::min(255u,unsigned(source[0])+source[1]+source[2])};
+        auto *destination=output+size_t(y)*stride+size_t(x)*pixel_bytes;
+        for (unsigned c=0;c<components;++c) {
+            const double normalized=double(rgba[channels[c]])/255.0;
+            GLubyte encoded[4];
+            if (type==GL_FLOAT) {
+                const GLfloat value=static_cast<GLfloat>(normalized);memcpy(encoded,&value,4);
+            } else {
+                const double limit=bytes==1?255.0:bytes==2?65535.0:4294967295.0;
+                const bool is_signed=type==GL_BYTE||type==GL_SHORT||type==GL_INT;
+                const double value=std::round(is_signed?(limit*normalized-1.0)*.5:limit*normalized);
+                const GLuint integer=is_signed?static_cast<GLuint>(static_cast<GLint>(value)):static_cast<GLuint>(value);
+                memcpy(encoded,&integer,bytes);
+            }
+            if (current->pack.swap_bytes && bytes>1) std::reverse(encoded,encoded+bytes);
+            memcpy(destination+c*bytes,encoded,bytes);
+        }
+    }
+}
+
 DisplayList **find_list(GLuint name)
 {
     auto **link = &current->list_space->lists;
@@ -8383,6 +8451,7 @@ const osvgpu_gl_dispatch &dispatch()
         entries.slots[OSVGPU_GL_GET_BOOLEANV] = surface_guarded_proc<get_state<GLboolean>>();
         entries.slots[OSVGPU_GL_GET_DOUBLEV] = surface_guarded_proc<get_state<GLdouble>>();
         entries.slots[OSVGPU_GL_GET_FLOATV] = surface_guarded_proc<get_state<GLfloat>>();
+        entries.slots[OSVGPU_GL_GET_TEX_IMAGE] = surface_guarded_proc<get_tex_image>();
         entries.slots[OSVGPU_GL_GET_TEX_PARAMETER_FV] = surface_guarded_proc<get_tex_parameter_fv>();
         entries.slots[OSVGPU_GL_GET_TEX_PARAMETER_IV] = surface_guarded_proc<get_tex_parameter_iv>();
         entries.slots[OSVGPU_GL_GET_TEX_LEVEL_PARAMETER_FV] = surface_guarded_proc<get_tex_level_parameter<GLfloat>>();
