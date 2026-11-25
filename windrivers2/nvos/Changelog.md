@@ -1,5 +1,15 @@
 # Changelog
 
+## Vulkan · gated debug-utils messenger callbacks
+
+Commit timestamp: 2026-11-26T01:41:06+02:00 · 2026-11-26 01:41:06 EET (UTC+02:00) · `3e46bdc`
+
+Integrated the exact independently approved patch `cf8b54912b26665d73da6d5a7985aaca1a3cd17e59d2cee13d406295b61e0bed` on current source. It reconstructs the review’s original tree `bb3ff79b10c40fed9ba9ff8063bb821ce38992c6` from base `f67169ae9b5dad40361e095a3c0dc2c7ece2dc55`; current replay from `7ec9e37` included the prior accepted event/shader changes and applied the exact patch unchanged. MinGW Werror production ICD and WDDM/direct fixture builds passed; private Wine WDDM and direct ICD fixture replays exited zero.
+
+The controlled WDDM fixture covers messenger create/destroy pNext callback order, severity/type selection, callback data preservation, owner checks, OOM, allocator compatibility and cleanup. `VK_EXT_debug_utils` remains gated: no public advertisement or qualification is established. The review notes the direct ICD replay lacks explicit gate-specific assertions and allocation-scope distinctions were established by source inspection, not runtime discrimination. Physical-device discovery remains zero; no native KMD, guest, application or GPU behavior is claimed.
+
+Independent review: `vulkan-review-debug-utils-cf8b5491` (PASS for the gated internal change). Current-source integration: `vulkan-sprint-merge-debug-utils-cf8b5491`.
+
 ## Vulkan · host event allocator compatibility
 
 Commit timestamp: 2026-11-26T01:28:07+02:00 · 2026-11-26 01:28:07 EET (UTC+02:00) · `849a3df`
