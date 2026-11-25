@@ -304,6 +304,13 @@ row[5:]=['Direct ICD bounded color-state replay','./evidence.html#accepted-patch
 row=catalog['OpenGL']['rows']['glGetTexParameterfv']
 row[2]='Offline pass'
 row[5:]=['Direct ICD bounded 2D scalar replay','./evidence.html#accepted-patches']
+# CallLists and list-base state passed focused source-included ICD replay.
+for name,description in (
+    ('glCallLists','Direct source-included ICD fixture passed signed and unsigned byte/short/int indices, float truncation, packed encodings, copied list input, dynamic base replay, nesting, invalid arguments and Begin/End guards. This is offline ICD behavior; public WGL routing and native pixels remain unqualified.'),
+    ('glListBase','Direct source-included ICD fixture passed base query/set, dynamic base use during list replay, nested list-base state and Begin/End rejection. GL_LIST_BIT save/restore is implemented. Public WGL routing and native pixels remain unqualified.')):
+    row=catalog['OpenGL']['rows'][name]
+    row[1:3]=[description,'Offline pass']
+    row[5:]=['Direct ICD display-list replay','./evidence.html#accepted-patches']
 # Texture-level and proxy results were checked through direct ICD state replay.
 checkpoint('OpenGL','Texture level and proxy query direct ICD replay','Direct ICD fixture passed defined and undefined texture levels, proxy success and failure, integer and float dimensions and component-size queries, and invalid input errors. Native texture pixels are unverified.','Offline pass')
 row=catalog['OpenGL']['rows']['Texture level and proxy query direct ICD replay']

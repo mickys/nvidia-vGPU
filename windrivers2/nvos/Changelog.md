@@ -1,5 +1,13 @@
 # Changelog
 
+## OpenGL · Display-list base and list calls
+
+Commit timestamp: 2026-11-25T02:32:44+02:00 · 2026-11-25 02:32:44 EET (UTC+02:00) · `819f750`
+
+Reviewed patch SHA-256 `88ab617525027d3ef25beb25830ccce3ad12121a458a5b4af3870ecd0860a424`. The production ICD and focused fixture built with `-Werror`; current-source private Wine replay passed signed and unsigned byte/short/int list indices, float truncation toward zero, packed byte encodings, copied list input, dynamic base during replay, nested lists, invalid arguments, base query, and Begin/End rejection. `GL_LIST_BIT` save/restore is implemented. Public WGL routing and native pixels remain unqualified.
+
+Affected catalog rows: [OpenGL · glCallLists](https://nowlive.ro/nvos/#row=OpenGL/glCallLists), [OpenGL · glListBase](https://nowlive.ro/nvos/#row=OpenGL/glListBase).
+
 ## OpenGL · Bounded 2D texture parameter float query
 
 Commit timestamp: 2026-11-25T02:11:25+02:00 · `6520ee9`

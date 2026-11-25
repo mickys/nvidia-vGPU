@@ -225,6 +225,16 @@
       "api": "OpenGL",
       "name": "glGetTexParameterfv",
       "description": "Direct ICD replay passed bounded GL_TEXTURE_2D scalar MIN_FILTER, MAG_FILTER, WRAP_S and WRAP_T float queries, defaults and changed values, invalid input and unchanged-output guards. Legal GL_TEXTURE_1D, BORDER_COLOR, PRIORITY and RESIDENT remain unsupported; public WGL routing and native pixels remain unqualified."
+    },
+    {
+      "api": "OpenGL",
+      "name": "glCallLists",
+      "description": "Direct source-included ICD fixture passed signed and unsigned byte/short/int indices, float truncation, packed encodings, copied list input, dynamic base replay, nesting, invalid arguments and Begin/End guards. This is offline ICD behavior; public WGL routing and native pixels remain unqualified."
+    },
+    {
+      "api": "OpenGL",
+      "name": "glListBase",
+      "description": "Direct source-included ICD fixture passed base query/set, dynamic base use during list replay, nested list-base state and Begin/End rejection. GL_LIST_BIT save/restore is implemented. Public WGL routing and native pixels remain unqualified."
     }
   ]
 }
