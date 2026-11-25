@@ -1,3 +1,13 @@
+## Vulkan · descriptor and pipeline layouts
+
+Commit timestamp: 2026-11-26T01:56:26+02:00 · `4572dae`
+
+Integrated exact approved patch `ddf32d96e9b71042601a4aa45b93e1275035c79c86b9042175a3ab0565dacc34` on current source commit `219dd3986ccf3bd22d0538cbb8851cdfeeb815e4`; current replay tree matched the independently predicted `b02c6696106cdb54a76ac30e9c646ee3822f5c96`. MinGW Werror production ICD and WDDM/direct fixture builds passed. Private Wine WDDM passed with the debug-utils and descriptor/pipeline-layout fixtures active; the direct ICD fixture exited zero.
+
+The four individual create/destroy rows cover descriptor-set and pipeline layouts, including copied bindings and push ranges, validation/limits, allocator rollback and ownership. Their public status remains Unassessed because physical-device discovery remains closed. This is offline fixture evidence only; no public device, native KMD, application or GPU qualification is claimed.
+
+Exact approved patch SHA-256: `ddf32d96e9b71042601a4aa45b93e1275035c79c86b9042175a3ab0565dacc34`. Independent review: `vulkan-review-layout-ddf32d96`. Current-source integration: `vulkan-sprint-merge-layout-ddf32d96`.
+
 # Changelog
 
 ## Vulkan · gated debug-utils messenger callbacks

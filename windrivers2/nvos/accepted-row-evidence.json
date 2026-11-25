@@ -1240,6 +1240,26 @@
       "api": "Vulkan",
       "name": "vkSubmitDebugUtilsMessageEXT",
       "description": "Controlled WDDM fixture exercised severity/type filtering and forwarded the original pCallbackData pointer unchanged, including nested label and object payload pointers. This is not evidence of concurrent submission. Current-source WDDM/direct ICD runs passed. Separate supplemental private-Wine direct-ICD check on production DLL SHA-256 b3d6330082372e884f986e1191fe8a91804889ade95c9a19beacac61cffcc48d passed focused Werror gate assertions: VK_EXT_debug_utils is absent from instance-extension enumeration, enabling it is rejected with VK_ERROR_EXTENSION_NOT_PRESENT, and GIPA returns null for create/destroy/submit messenger commands. This supplements the original review, whose direct replay did not have gate-specific assertions; it is not a public-loader or native test. Public status remains Unassessed; no public qualification. Approved patch cf8b54912b26665d73da6d5a7985aaca1a3cd17e59d2cee13d406295b61e0bed, review vulkan-review-debug-utils-cf8b5491, code commit 3e46bdc."
+    },
+    {
+      "api": "Vulkan",
+      "name": "vkCreateDescriptorSetLayout",
+      "description": "Creates descriptor-set layouts with copied bindings and immutable sampler state; controlled WDDM evidence covers limits, invalid inputs, allocator rollback and ownership. Current-source MinGW Werror production ICD and controlled WDDM fixture builds passed; private Wine WDDM replay passed with the accepted debug-utils fixture also active, and the direct ICD fixture exited zero. Covers copied descriptor bindings and immutable samplers, push-constant ranges, compatibility/limits validation, output initialization, allocator rollback and ownership checks. Public status remains Unassessed because physical-device discovery is closed; no native/public device, application or GPU qualification is claimed."
+    },
+    {
+      "api": "Vulkan",
+      "name": "vkDestroyDescriptorSetLayout",
+      "description": "Destroys descriptor-set layouts with allocator pairing and ownership checks in the controlled WDDM fixture. Current-source MinGW Werror production ICD and controlled WDDM fixture builds passed; private Wine WDDM replay passed with the accepted debug-utils fixture also active, and the direct ICD fixture exited zero. Covers copied descriptor bindings and immutable samplers, push-constant ranges, compatibility/limits validation, output initialization, allocator rollback and ownership checks. Public status remains Unassessed because physical-device discovery is closed; no native/public device, application or GPU qualification is claimed."
+    },
+    {
+      "api": "Vulkan",
+      "name": "vkCreatePipelineLayout",
+      "description": "Creates pipeline layouts with copied set-layout handles and push-constant ranges; controlled WDDM evidence covers compatibility, limits, invalid inputs and allocator rollback. Current-source MinGW Werror production ICD and controlled WDDM fixture builds passed; private Wine WDDM replay passed with the accepted debug-utils fixture also active, and the direct ICD fixture exited zero. Covers copied descriptor bindings and immutable samplers, push-constant ranges, compatibility/limits validation, output initialization, allocator rollback and ownership checks. Public status remains Unassessed because physical-device discovery is closed; no native/public device, application or GPU qualification is claimed."
+    },
+    {
+      "api": "Vulkan",
+      "name": "vkDestroyPipelineLayout",
+      "description": "Destroys pipeline layouts with allocator pairing and ownership checks in the controlled WDDM fixture. Current-source MinGW Werror production ICD and controlled WDDM fixture builds passed; private Wine WDDM replay passed with the accepted debug-utils fixture also active, and the direct ICD fixture exited zero. Covers copied descriptor bindings and immutable samplers, push-constant ranges, compatibility/limits validation, output initialization, allocator rollback and ownership checks. Public status remains Unassessed because physical-device discovery is closed; no native/public device, application or GPU qualification is claimed."
     }
   ]
 }
