@@ -318,7 +318,7 @@ using StipplePattern = std::array<GLuint, 32>;
 enum class ListOp { front_face, depth_range, polygon_offset, polygon_mode, edge_flag, polygon_stipple, begin, end, vertex, rectangle, raster_position, bitmap, translate, normal, color, material, shade, call, call_offset, list_base, enable, disable, alpha_func, blend_func,
                     tex_coord, bind_texture, tex_env, texture_upload, array_draw, fog, hint,
                     fog_coord, push_attrib, pop_attrib, color_material, light_model, light, clip_plane, tex_gen_mode,
-                    clear, clear_index, clear_color, clear_depth, clear_stencil, depth_mask, stencil_mask, scissor, stencil_func, stencil_op, color_mask, draw_buffer, read_buffer, scale, push_matrix, pop_matrix, matrix_mode, load_identity, load_matrix, mult_matrix, prioritize_textures, map_grid1, map_grid2 };
+                    clear, clear_index, clear_color, clear_depth, clear_stencil, depth_mask, stencil_mask, scissor, stencil_func, stencil_op, color_mask, draw_buffer, read_buffer, scale, push_matrix, pop_matrix, matrix_mode, load_identity, load_matrix, mult_matrix, prioritize_textures, map_grid1, map_grid2, map1, eval1 };
 
 struct PixelStoreState {
     GLint alignment = 4, row_length = 0, skip_rows = 0, skip_pixels = 0;
@@ -476,7 +476,9 @@ constexpr GLenum saved_enables[] = {GL_TEXTURE_2D, GL_DEPTH_TEST, GL_FRAMEBUFFER
     GL_BLEND, GL_ALPHA_TEST, GL_FOG, GL_LIGHTING, GL_NORMALIZE, GL_CULL_FACE, GL_COLOR_MATERIAL, GL_CLIP_PLANE0, GL_CLIP_PLANE1, GL_CLIP_PLANE2,
     GL_CLIP_PLANE3, GL_CLIP_PLANE4, GL_CLIP_PLANE5,
     GL_TEXTURE_GEN_S, GL_TEXTURE_GEN_T, GL_SCISSOR_TEST, GL_STENCIL_TEST, GL_POLYGON_STIPPLE,
-    GL_POLYGON_OFFSET_FILL};
+    GL_POLYGON_OFFSET_FILL, GL_MAP1_COLOR_4, GL_MAP1_INDEX, GL_MAP1_NORMAL,
+    GL_MAP1_TEXTURE_COORD_1, GL_MAP1_TEXTURE_COORD_2, GL_MAP1_TEXTURE_COORD_3,
+    GL_MAP1_TEXTURE_COORD_4, GL_MAP1_VERTEX_3, GL_MAP1_VERTEX_4};
 
 struct RasterPosition {
     GLfloat window[4] = {0, 0, 0, 1};
@@ -530,8 +532,35 @@ struct EvaluatorGrid {
     GLdouble first = 0, last = 1;
 };
 
+constexpr unsigned max_eval_order = 8;
+constexpr unsigned map1_components[] = {4, 1, 3, 1, 2, 3, 4, 3, 4};
+
+int map1_index(GLenum target)
+{
+    return target >= GL_MAP1_COLOR_4 && target <= GL_MAP1_VERTEX_4 ?
+        static_cast<int>(target - GL_MAP1_COLOR_4) : -1;
+}
+
+struct EvaluatorMap1 {
+    GLint order = 1;
+    GLdouble first = 0, last = 1;
+    GLdouble coefficients[max_eval_order][4] = {};
+    bool enabled = false;
+};
+
+std::array<EvaluatorMap1, ARRAYSIZE(map1_components)> initial_maps1()
+{
+    std::array<EvaluatorMap1, ARRAYSIZE(map1_components)> maps;
+    std::fill_n(maps[0].coefficients[0], 4, 1.0);
+    maps[1].coefficients[0][0] = 1;
+    maps[2].coefficients[0][2] = 1;
+    maps[6].coefficients[0][3] = maps[8].coefficients[0][3] = 1;
+    return maps;
+}
+
 struct ServerAttrib {
     EvaluatorGrid grid1, grid2[2];
+    std::array<EvaluatorMap1, ARRAYSIZE(map1_components)> maps1;
     GLuint list_base;
     std::array<GLclampd, 2> depth_range;
     GLfloat clear_index;
@@ -967,6 +996,7 @@ SurfaceSetup *SurfaceSetup::slots = nullptr;
 
 struct Context {
     EvaluatorGrid grid1, grid2[2];
+    std::array<EvaluatorMap1, ARRAYSIZE(map1_components)> maps1 = initial_maps1();
     HDC dc;
     const int pixel_format;
     osvgpu_gl_context_handle handle = 0;
@@ -1051,6 +1081,8 @@ struct Context {
 
     bool *capability(GLenum cap)
     {
+        if (const int index = map1_index(cap); index >= 0)
+            return &maps1[index].enabled;
         switch (cap) {
         case GL_TEXTURE_2D: return &texture_enabled;
         case GL_TEXTURE_GEN_S: return &texgen[0].enabled;
@@ -2213,6 +2245,7 @@ void APIENTRY get_state(GLenum name, Scalar *values)
         store_rounded_scalar(current->grid2[0].last, 1);
         store_rounded_scalar(current->grid2[1].first, 2);
         store_rounded_scalar(current->grid2[1].last, 3); break;
+    case GL_MAX_EVAL_ORDER: store(0, max_eval_order); break;
     case GL_CURRENT_FOG_COORDINATE_EXT: store_rounded_scalar(current->fog_coord); break;
     case GL_FOG_COORDINATE_SOURCE_EXT: store(0, current->fog.source); break;
     case GL_CLIENT_ATTRIB_STACK_DEPTH: store(0, current->client_attrib_depth); break;
@@ -4503,10 +4536,8 @@ bool continue_primitive()
     return true;
 }
 
-void APIENTRY vertex4f(GLfloat x, GLfloat y, GLfloat z, GLfloat w)
+void emit_immediate_vertex(GLfloat x, GLfloat y, GLfloat z, GLfloat w)
 {
-    if (record_list_command({ListOp::vertex, 0, 0, {x, y, z, w}}))
-        return;
     if (!current->drawing) {
         set_error(GL_INVALID_OPERATION);
         return;
@@ -4520,6 +4551,147 @@ void APIENTRY vertex4f(GLfloat x, GLfloat y, GLfloat z, GLfloat w)
         return;
     }
     emit_vertex(x, y, z, w);
+}
+
+void APIENTRY vertex4f(GLfloat x, GLfloat y, GLfloat z, GLfloat w)
+{
+    if (!record_list_command({ListOp::vertex, 0, 0, {x, y, z, w}}))
+        emit_immediate_vertex(x, y, z, w);
+}
+
+template<typename Scalar>
+void APIENTRY map1(GLenum target, GLdouble first, GLdouble last,
+                  GLint stride, GLint order, const Scalar *points)
+{
+    if (!outside_primitive()) return;
+    const int index = map1_index(target);
+    if (index < 0) { set_error(GL_INVALID_ENUM); return; }
+    const unsigned components = map1_components[index];
+    if (first == last || stride < static_cast<GLint>(components) || order < 1 ||
+        order > static_cast<GLint>(max_eval_order) || !points) {
+        set_error(GL_INVALID_VALUE); return;
+    }
+    const uint64_t bytes = (uint64_t(order - 1) * stride + components) * sizeof(Scalar);
+    if (bytes - 1 > UINTPTR_MAX - reinterpret_cast<uintptr_t>(points)) {
+        set_error(GL_INVALID_VALUE); return;
+    }
+    EvaluatorMap1 map;
+    map.order = order; map.first = first; map.last = last;
+    map.enabled = current->maps1[index].enabled;
+    for (GLint i = 0; i < order; ++i)
+        for (unsigned c = 0; c < components; ++c) {
+            Scalar value;
+            memcpy(&value, reinterpret_cast<const GLubyte *>(points) +
+                (uint64_t(i) * stride + c) * sizeof(Scalar), sizeof(value));
+            map.coefficients[i][c] = value;
+        }
+    if (current->compiling && !current->list_depth) {
+        const size_t payload = size_t(order) * sizeof(map.coefficients[0]);
+        if (payload > max_list_payload_bytes - current->pending_list.payload_bytes) {
+            current->compile_failed = true; set_error(GL_OUT_OF_MEMORY); return;
+        }
+        ListCommand command{ListOp::map1, target, static_cast<GLenum>(order)};
+        command.plane[0] = first; command.plane[1] = last;
+        command.bitmap.reset(new (std::nothrow) GLubyte[payload]);
+        if (!command.bitmap) { current->compile_failed = true; set_error(GL_OUT_OF_MEMORY); return; }
+        memcpy(command.bitmap.get(), map.coefficients, payload);
+        current->pending_list.payload_bytes += payload;
+        if (record_list_command(std::move(command))) return;
+    }
+    current->maps1[index] = map;
+}
+
+void APIENTRY map1f(GLenum target, GLfloat first, GLfloat last,
+                   GLint stride, GLint order, const GLfloat *points)
+{
+    map1(target, first, last, stride, order, points);
+}
+
+template<typename Scalar>
+void APIENTRY get_map(GLenum target, GLenum query, Scalar *values)
+{
+    if (!outside_primitive()) return;
+    const int index = map1_index(target);
+    if (index < 0 || (query != GL_COEFF && query != GL_ORDER && query != GL_DOMAIN)) {
+        set_error(GL_INVALID_ENUM); return;
+    }
+    if (!values) { set_error(GL_INVALID_VALUE); return; }
+    const auto &map = current->maps1[index];
+    const auto store = [values](size_t offset, GLdouble value) {
+        if constexpr (std::is_same_v<Scalar, GLint>)
+            values[offset] = std::isnan(value) ? 0 : static_cast<GLint>(std::clamp(
+                std::round(value), double(INT_MIN), double(INT_MAX)));
+        else values[offset] = static_cast<Scalar>(value);
+    };
+    if (query == GL_ORDER) { store(0, map.order); return; }
+    if (query == GL_DOMAIN) { store(0, map.first); store(1, map.last); return; }
+    const unsigned components = map1_components[index];
+    for (GLint i = 0; i < map.order; ++i)
+        for (unsigned c = 0; c < components; ++c)
+            store(size_t(i) * components + c, map.coefficients[i][c]);
+}
+
+void evaluate_map1(const EvaluatorMap1 &map, unsigned components, GLdouble u, GLfloat out[4])
+{
+    GLdouble work[max_eval_order][4];
+    memcpy(work, map.coefficients, sizeof(work));
+    const GLdouble numerator = u - map.first, denominator = map.last - map.first;
+    // Halving preserves the ratio when subtracting finite endpoints overflows.
+    const GLdouble t = std::isfinite(numerator) && std::isfinite(denominator) ?
+        numerator / denominator :
+        (u / 2 - map.first / 2) / (map.last / 2 - map.first / 2);
+    // de Casteljau evaluates the Bernstein basis, including extrapolation.
+    for (GLint level = map.order - 1; level > 0; --level)
+        for (GLint i = 0; i < level; ++i)
+            for (unsigned c = 0; c < components; ++c)
+                work[i][c] = (1 - t) * work[i][c] + t * work[i + 1][c];
+    for (unsigned c = 0; c < components; ++c) out[c] = static_cast<GLfloat>(work[0][c]);
+}
+
+void APIENTRY eval_coord1d(GLdouble u)
+{
+    ListCommand command{ListOp::eval1}; command.plane[0] = u;
+    if (record_list_command(std::move(command))) return;
+    const auto &maps = current->maps1;
+    const int vertex_index = maps[8].enabled ? 8 : maps[7].enabled ? 7 : -1;
+    if (vertex_index < 0) return;
+    if (!current->drawing) { set_error(GL_INVALID_OPERATION); return; }
+    GLfloat vertex[4] = {0, 0, 0, 1};
+    evaluate_map1(maps[vertex_index], map1_components[vertex_index], u, vertex);
+    const auto saved_normal = current->normal;
+    const auto saved_front = current->front_material, saved_back = current->back_material;
+    GLfloat saved_color[4], saved_uv[4];
+    memcpy(saved_color, current->vertex_color, sizeof(saved_color));
+    memcpy(saved_uv, current->uv, sizeof(saved_uv));
+    if (maps[0].enabled) {
+        evaluate_map1(maps[0], 4, u, current->vertex_color);
+        update_color_material();
+    }
+    if (maps[2].enabled) {
+        GLfloat normal[4]; evaluate_map1(maps[2], 3, u, normal);
+        current->normal = {normal[0], normal[1], normal[2]};
+    }
+    for (int index = 6; index >= 3; --index)
+        if (maps[index].enabled) {
+            const GLfloat defaults[4] = {0, 0, 0, 1};
+            memcpy(current->uv, defaults, sizeof(defaults));
+            evaluate_map1(maps[index], map1_components[index], u, current->uv);
+            break;
+        }
+    // MAP1_INDEX has no visible effect in this ICD's RGBA-only pixel formats.
+    emit_immediate_vertex(vertex[0], vertex[1], vertex[2], vertex[3]);
+    current->normal = saved_normal;
+    current->front_material = saved_front; current->back_material = saved_back;
+    memcpy(current->vertex_color, saved_color, sizeof(saved_color));
+    memcpy(current->uv, saved_uv, sizeof(saved_uv));
+}
+
+void APIENTRY eval_coord1f(GLfloat u) { eval_coord1d(u); }
+template<typename Scalar>
+void APIENTRY eval_coord1v(const Scalar *u)
+{
+    if (u) eval_coord1d(*u);
+    else set_error(GL_INVALID_VALUE);
 }
 
 void APIENTRY vertex3f(GLfloat x, GLfloat y, GLfloat z)
@@ -6346,6 +6518,8 @@ void APIENTRY push_attrib(GLbitfield mask)
         saved.grid1 = current->grid1;
         std::copy_n(current->grid2, 2, saved.grid2);
     }
+    if (mask & GL_EVAL_BIT)
+        saved.maps1 = current->maps1;
     if (mask & GL_LIST_BIT)
         saved.list_base = current->list_base;
     if (mask & GL_VIEWPORT_BIT)
@@ -6432,6 +6606,8 @@ void APIENTRY pop_attrib()
         current->grid1 = saved.grid1;
         std::copy_n(saved.grid2, 2, current->grid2);
     }
+    if (saved.mask & GL_EVAL_BIT)
+        current->maps1 = saved.maps1;
     if (saved.mask & GL_LIST_BIT)
         current->list_base = saved.list_base;
     if (saved.mask & GL_VIEWPORT_BIT)
@@ -6579,6 +6755,9 @@ void replay_list(GLuint name)
         case ListOp::color_material: color_material(command.first, command.second); break;
         case ListOp::map_grid1: map_grid1d(command.first, command.plane[0], command.plane[1]); break;
         case ListOp::map_grid2: map_grid2d(command.first, command.plane[0], command.plane[1], command.second, command.plane[2], command.plane[3]); break;
+        case ListOp::map1: map1(command.first, command.plane[0], command.plane[1], 4,
+            command.second, reinterpret_cast<const GLdouble *>(command.bitmap.get())); break;
+        case ListOp::eval1: eval_coord1d(command.plane[0]); break;
         case ListOp::shade: shade_model(command.first); break;
         case ListOp::fog_coord: fog_coord_scalar(v[0]); break;
         case ListOp::push_attrib: push_attrib(command.first); break;
@@ -7082,6 +7261,15 @@ const osvgpu_gl_dispatch &dispatch()
         entries.slots[OSVGPU_GL_MAP_GRID1F] = surface_guarded_proc<map_grid1f>();
         entries.slots[OSVGPU_GL_MAP_GRID2D] = surface_guarded_proc<map_grid2d>();
         entries.slots[OSVGPU_GL_MAP_GRID2F] = surface_guarded_proc<map_grid2f>();
+        entries.slots[OSVGPU_GL_MAP1D] = surface_guarded_proc<map1<GLdouble>>();
+        entries.slots[OSVGPU_GL_MAP1F] = surface_guarded_proc<map1f>();
+        entries.slots[OSVGPU_GL_EVAL_COORD1D] = surface_guarded_proc<eval_coord1d>();
+        entries.slots[OSVGPU_GL_EVAL_COORD1DV] = surface_guarded_proc<eval_coord1v<GLdouble>>();
+        entries.slots[OSVGPU_GL_EVAL_COORD1F] = surface_guarded_proc<eval_coord1f>();
+        entries.slots[OSVGPU_GL_EVAL_COORD1FV] = surface_guarded_proc<eval_coord1v<GLfloat>>();
+        entries.slots[OSVGPU_GL_GET_MAPDV] = surface_guarded_proc<get_map<GLdouble>>();
+        entries.slots[OSVGPU_GL_GET_MAPFV] = surface_guarded_proc<get_map<GLfloat>>();
+        entries.slots[OSVGPU_GL_GET_MAPIV] = surface_guarded_proc<get_map<GLint>>();
         entries.slots[OSVGPU_GL_POLYGON_MODE] = surface_guarded_proc<polygon_mode>();
         entries.slots[OSVGPU_GL_EDGE_FLAG] = surface_guarded_proc<edge_flag>();
         entries.slots[OSVGPU_GL_EDGE_FLAGV] = surface_guarded_proc<edge_flag_vector>();
