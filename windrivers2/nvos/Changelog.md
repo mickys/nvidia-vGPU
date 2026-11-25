@@ -1,5 +1,13 @@
 # Changelog
 
+## Direct3D 11 · Bit-precise typed buffer UAV clears
+
+Commit timestamp: 2026-11-25T05:55:11+02:00 · 2026-11-25 05:55:11 EET (UTC+02:00) · `42f1b66`
+
+Current-source Werror production UMD and full callback fixture builds passed. Independent and fresh merger Wine replays passed R8_UINT low-byte clears, R32_UINT full-word clears and RGBA32_FLOAT raw channel-bit clears, partial-range guards, ownership and callback failures, and failed Render before Lock/write. The complete callback regression passed with 105 installed slots. This is private typed-buffer DDI CPU evidence; public COM routing and GPU execution remain unqualified. Earlier producer Windows PID 1896 covers its original focused CPU binary, not the corrected full-suite binary.
+
+Exact accepted patch `42d3cf7d3c56b872db4c6c6eb1439fcf4187376bc1d1339b009abe15d05b9a0c`; independent review `plan5-uav-review-074`. Rejected 133415df callback-count regression was corrected with count 105 and an explicit slot assertion. Fresh merger run076 passed focused and complete suites. No native corrected-binary or GPU pass is claimed.
+
 ## OpenGL · Pixel-transfer state and byte color paths
 
 Commit timestamp: 2026-11-25T05:31:36+02:00 · 2026-11-25 05:31:36 EET (UTC+02:00) · `7c59b32`
