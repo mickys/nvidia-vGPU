@@ -335,6 +335,51 @@
       "api": "OpenGL",
       "name": "glMapGrid2f",
       "description": "Map Grid2f · GL_VERSION_1_0 (un, u1, u2, vn, v1, v2) Project evidence: Current-source Werror production and fixture builds and independent private Wine replay passed all four MapGrid ordinals, typed queries, positive-count validation, reversed and equal domains, copied display-list commands and evaluator attribute state. Native Windows routing and raster output remain unqualified."
+    },
+    {
+      "api": "OpenGL",
+      "name": "glMap1d",
+      "description": "Map1d · GL_VERSION_1_0 (target, u1, u2, stride, order, points) Project evidence: Current-source Werror production and five fixture builds and private Wine replays passed nine 1D map targets, float/double definitions, orders 1–8, independent Bernstein vertex and attribute checks, typed queries, copied display-list definitions, replay-time lookup and context state. Independent combined-grid replay passed EVAL restore and preserved map evaluation. Map2, remaining evaluator commands and native Windows pixels remain unqualified."
+    },
+    {
+      "api": "OpenGL",
+      "name": "glMap1f",
+      "description": "Map1f · GL_VERSION_1_0 (target, u1, u2, stride, order, points) Project evidence: Current-source Werror production and five fixture builds and private Wine replays passed nine 1D map targets, float/double definitions, orders 1–8, independent Bernstein vertex and attribute checks, typed queries, copied display-list definitions, replay-time lookup and context state. Independent combined-grid replay passed EVAL restore and preserved map evaluation. Map2, remaining evaluator commands and native Windows pixels remain unqualified."
+    },
+    {
+      "api": "OpenGL",
+      "name": "glEvalCoord1d",
+      "description": "Eval Coord1d · GL_VERSION_1_0 (u) Project evidence: Current-source Werror production and five fixture builds and private Wine replays passed nine 1D map targets, float/double definitions, orders 1–8, independent Bernstein vertex and attribute checks, typed queries, copied display-list definitions, replay-time lookup and context state. Independent combined-grid replay passed EVAL restore and preserved map evaluation. Map2, remaining evaluator commands and native Windows pixels remain unqualified."
+    },
+    {
+      "api": "OpenGL",
+      "name": "glEvalCoord1dv",
+      "description": "Eval Coord1dv · GL_VERSION_1_0 (u) Project evidence: Current-source Werror production and five fixture builds and private Wine replays passed nine 1D map targets, float/double definitions, orders 1–8, independent Bernstein vertex and attribute checks, typed queries, copied display-list definitions, replay-time lookup and context state. Independent combined-grid replay passed EVAL restore and preserved map evaluation. Map2, remaining evaluator commands and native Windows pixels remain unqualified."
+    },
+    {
+      "api": "OpenGL",
+      "name": "glEvalCoord1f",
+      "description": "Eval Coord1f · GL_VERSION_1_0 (u) Project evidence: Current-source Werror production and five fixture builds and private Wine replays passed nine 1D map targets, float/double definitions, orders 1–8, independent Bernstein vertex and attribute checks, typed queries, copied display-list definitions, replay-time lookup and context state. Independent combined-grid replay passed EVAL restore and preserved map evaluation. Map2, remaining evaluator commands and native Windows pixels remain unqualified."
+    },
+    {
+      "api": "OpenGL",
+      "name": "glEvalCoord1fv",
+      "description": "Eval Coord1fv · GL_VERSION_1_0 (u) Project evidence: Current-source Werror production and five fixture builds and private Wine replays passed nine 1D map targets, float/double definitions, orders 1–8, independent Bernstein vertex and attribute checks, typed queries, copied display-list definitions, replay-time lookup and context state. Independent combined-grid replay passed EVAL restore and preserved map evaluation. Map2, remaining evaluator commands and native Windows pixels remain unqualified."
+    },
+    {
+      "api": "OpenGL",
+      "name": "glGetMapdv",
+      "description": "Get Mapdv · GL_VERSION_1_0 (target, query, v) Project evidence: Current-source Werror production and five fixture builds and private Wine replays passed nine 1D map targets, float/double definitions, orders 1–8, independent Bernstein vertex and attribute checks, typed queries, copied display-list definitions, replay-time lookup and context state. Independent combined-grid replay passed EVAL restore and preserved map evaluation. Map2, remaining evaluator commands and native Windows pixels remain unqualified."
+    },
+    {
+      "api": "OpenGL",
+      "name": "glGetMapfv",
+      "description": "Get Mapfv · GL_VERSION_1_0 (target, query, v) Project evidence: Current-source Werror production and five fixture builds and private Wine replays passed nine 1D map targets, float/double definitions, orders 1–8, independent Bernstein vertex and attribute checks, typed queries, copied display-list definitions, replay-time lookup and context state. Independent combined-grid replay passed EVAL restore and preserved map evaluation. Map2, remaining evaluator commands and native Windows pixels remain unqualified."
+    },
+    {
+      "api": "OpenGL",
+      "name": "glGetMapiv",
+      "description": "Get Mapiv · GL_VERSION_1_0 (target, query, v) Project evidence: Current-source Werror production and five fixture builds and private Wine replays passed nine 1D map targets, float/double definitions, orders 1–8, independent Bernstein vertex and attribute checks, typed queries, copied display-list definitions, replay-time lookup and context state. Independent combined-grid replay passed EVAL restore and preserved map evaluation. Map2, remaining evaluator commands and native Windows pixels remain unqualified."
     }
   ]
 }

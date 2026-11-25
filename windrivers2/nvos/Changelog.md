@@ -1,5 +1,13 @@
 # Changelog
 
+## OpenGL · One-dimensional evaluator maps and coordinates
+
+Commit timestamp: 2026-11-25T04:49:03+02:00 · 2026-11-25 04:49:03 EET (UTC+02:00) · `63796ef`
+
+Current-source Werror production and five fixture builds and private Wine replays passed nine 1D map targets, float/double definitions, orders 1–8, independent Bernstein vertex and attribute checks, typed queries, copied display-list definitions, replay-time lookup and context state. Independent combined-grid replay passed EVAL restore and preserved map evaluation. Map2, remaining evaluator commands and native Windows pixels remain unqualified.
+
+Exact accepted patch `40c7b44b292d6fd790f05cd4d35bd0be6cbe6d164e12dc7e59e0ceb34b8a0296`; independent review `plan5-eval-review-046`. GetMap coverage remains partial because legal 2D targets are open.
+
 ## OpenGL · Evaluator grid definitions
 
 Commit timestamp: 2026-11-25T04:40:05+02:00 · 2026-11-25 04:40:05 EET (UTC+02:00) · `68587d8`
