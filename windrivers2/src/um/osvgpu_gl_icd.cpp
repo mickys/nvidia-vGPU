@@ -320,7 +320,7 @@ using StipplePattern = std::array<GLuint, 32>;
 enum class ListOp { front_face, depth_range, polygon_offset, polygon_mode, edge_flag, polygon_stipple, begin, end, vertex, rectangle, raster_position, bitmap, translate, normal, color, material, shade, call, call_offset, list_base, enable, disable, alpha_func, blend_func,
                     tex_coord, bind_texture, tex_env, texture_upload, array_draw, fog, hint,
                     fog_coord, push_attrib, pop_attrib, color_material, light_model, light, clip_plane, tex_gen_mode,
-                    clear, clear_index, clear_color, clear_depth, clear_stencil, depth_mask, stencil_mask, scissor, stencil_func, stencil_op, color_mask, draw_buffer, read_buffer, scale, push_matrix, pop_matrix, matrix_mode, load_identity, load_matrix, mult_matrix, prioritize_textures, map_grid1, map_grid2, map1, map2, eval1, eval_point1, eval_mesh1, tex_parameter, tex_border, index, index_mask, pixel_transfer_f, pixel_transfer_i, pixel_map, pixel_zoom };
+                    clear, clear_index, clear_color, clear_depth, clear_stencil, depth_mask, stencil_mask, scissor, stencil_func, stencil_op, color_mask, draw_buffer, read_buffer, scale, push_matrix, pop_matrix, matrix_mode, load_identity, load_matrix, mult_matrix, prioritize_textures, map_grid1, map_grid2, map1, map2, eval1, eval2, eval_point1, eval_mesh1, tex_parameter, tex_border, index, index_mask, pixel_transfer_f, pixel_transfer_i, pixel_map, pixel_zoom };
 
 struct PixelStoreState {
     GLint alignment = 4, row_length = 0, skip_rows = 0, skip_pixels = 0;
@@ -529,7 +529,7 @@ constexpr GLenum saved_enables[] = {GL_TEXTURE_2D, GL_DEPTH_TEST, GL_FRAMEBUFFER
     GL_MAP1_TEXTURE_COORD_4, GL_MAP1_VERTEX_3, GL_MAP1_VERTEX_4,
     GL_MAP2_COLOR_4, GL_MAP2_INDEX, GL_MAP2_NORMAL, GL_MAP2_TEXTURE_COORD_1,
     GL_MAP2_TEXTURE_COORD_2, GL_MAP2_TEXTURE_COORD_3, GL_MAP2_TEXTURE_COORD_4,
-    GL_MAP2_VERTEX_3, GL_MAP2_VERTEX_4};
+    GL_MAP2_VERTEX_3, GL_MAP2_VERTEX_4, GL_AUTO_NORMAL};
 
 struct RasterPosition {
     GLfloat window[4] = {0, 0, 0, 1};
@@ -648,6 +648,7 @@ std::array<EvaluatorMap2, ARRAYSIZE(map2_components)> initial_maps2()
 struct ServerAttrib {
     GLfloat color_index;
     GLuint index_write_mask;
+    bool auto_normal;
     EvaluatorGrid grid1, grid2[2];
     std::array<EvaluatorMap1, ARRAYSIZE(map1_components)> maps1;
     std::array<EvaluatorMap2, ARRAYSIZE(map2_components)> maps2;
@@ -1093,6 +1094,7 @@ SurfaceSetup *SurfaceSetup::slots = nullptr;
 struct Context {
     GLfloat color_index = 1;
     GLuint index_write_mask = ~GLuint(0);
+    bool auto_normal = false;
     EvaluatorGrid grid1, grid2[2];
     std::array<EvaluatorMap1, ARRAYSIZE(map1_components)> maps1 = initial_maps1();
     std::array<EvaluatorMap2, ARRAYSIZE(map2_components)> maps2 = initial_maps2();
@@ -1201,6 +1203,7 @@ struct Context {
         case GL_LIGHTING: return &lighting;
         case GL_COLOR_MATERIAL: return &color_material;
         case GL_NORMALIZE: return &normalize;
+        case GL_AUTO_NORMAL: return &auto_normal;
         case GL_CULL_FACE: return &cull;
         case GL_STENCIL_TEST: return &stencil.enabled;
         default:
@@ -5011,6 +5014,103 @@ void APIENTRY eval_coord1v(const Scalar *u)
     else set_error(GL_INVALID_VALUE);
 }
 
+GLdouble evaluator_parameter(GLdouble value, GLdouble first, GLdouble last)
+{
+    if (value == first) return 0;
+    if (value == last) return 1;
+    const auto a = value - first, b = last - first;
+    return std::isfinite(a) && std::isfinite(b) ? a / b :
+        (value * .5 - first * .5) / (last * .5 - first * .5);
+}
+
+void evaluate_map2(const EvaluatorMap2 &map, unsigned components,
+                   GLdouble u, GLdouble v, GLdouble out[4])
+{
+    const auto tu = evaluator_parameter(u, map.ufirst, map.ulast);
+    const auto tv = evaluator_parameter(v, map.vfirst, map.vlast);
+    GLdouble rows[max_eval_order][4] = {};
+    for (GLint i = 0; i < map.uorder; ++i) {
+        GLdouble work[max_eval_order][4];
+        memcpy(work, map.coefficients[i], sizeof(work));
+        for (GLint n = map.vorder - 1; n > 0; --n)
+            for (GLint j = 0; j < n; ++j)
+                for (unsigned c = 0; c < components; ++c)
+                    work[j][c] = (1-tv)*work[j][c] + tv*work[j+1][c];
+        std::copy_n(work[0], components, rows[i]);
+    }
+    for (GLint n = map.uorder - 1; n > 0; --n)
+        for (GLint i = 0; i < n; ++i)
+            for (unsigned c = 0; c < components; ++c)
+                rows[i][c] = (1-tu)*rows[i][c] + tu*rows[i+1][c];
+    std::copy_n(rows[0], components, out);
+}
+
+Vec3 map2_auto_normal(const EvaluatorMap2 &map, unsigned components, GLdouble u, GLdouble v)
+{
+    if (map.uorder < 2 || map.vorder < 2) return {0,0,0};
+    // A common positive control scale cancels during final normalization.
+    EvaluatorMap2 scaled = map;
+    GLdouble scale = 0;
+    for (GLint i=0;i<map.uorder;++i) for (GLint j=0;j<map.vorder;++j)
+        for (unsigned c=0;c<components;++c) {
+            if (!std::isfinite(map.coefficients[i][j][c])) return {0,0,0};
+            scale=std::max(scale,std::abs(map.coefficients[i][j][c]));
+        }
+    if (!scale) return {0,0,0};
+    for (GLint i=0;i<map.uorder;++i) for (GLint j=0;j<map.vorder;++j)
+        for (unsigned c=0;c<components;++c) scaled.coefficients[i][j][c]/=scale;
+    auto umap=scaled, vmap=scaled;
+    --umap.uorder; --vmap.vorder;
+    for (GLint i=0;i<umap.uorder;++i) for (GLint j=0;j<map.vorder;++j)
+        for (unsigned c=0;c<components;++c)
+            umap.coefficients[i][j][c]=scaled.coefficients[i+1][j][c]-scaled.coefficients[i][j][c];
+    for (GLint i=0;i<map.uorder;++i) for (GLint j=0;j<vmap.vorder;++j)
+        for (unsigned c=0;c<components;++c)
+            vmap.coefficients[i][j][c]=scaled.coefficients[i][j+1][c]-scaled.coefficients[i][j][c];
+    GLdouble h[4]={0,0,0,1},du[4]={},dv[4]={};
+    evaluate_map2(scaled,components,u,v,h);
+    evaluate_map2(umap,components,u,v,du);evaluate_map2(vmap,components,u,v,dv);
+    if (components==4) {
+        if (!std::isfinite(h[3]) || h[3]==0) return {0,0,0};
+        for (unsigned c=0;c<3;++c) {du[c]=h[3]*du[c]-h[c]*du[3];dv[c]=h[3]*dv[c]-h[c]*dv[3];}
+    }
+    // Degree factors and |domain spans| are positive and cancel in normalization.
+    GLdouble su=0,sv=0;
+    for(unsigned c=0;c<3;++c) {su=std::max(su,std::abs(du[c]));sv=std::max(sv,std::abs(dv[c]));}
+    if (!(su>0) || !(sv>0) || !std::isfinite(su) || !std::isfinite(sv)) return {0,0,0};
+    const GLdouble usign=map.ulast>map.ufirst?1:-1, vsign=map.vlast>map.vfirst?1:-1;
+    for(unsigned c=0;c<3;++c) {du[c]=du[c]/su*usign;dv[c]=dv[c]/sv*vsign;}
+    const GLdouble x=du[1]*dv[2]-du[2]*dv[1],y=du[2]*dv[0]-du[0]*dv[2],z=du[0]*dv[1]-du[1]*dv[0];
+    const auto length=std::hypot(x,y,z);
+    if (!(length>0) || !std::isfinite(length)) return {0,0,0};
+    return {static_cast<GLfloat>(x/length),static_cast<GLfloat>(y/length),static_cast<GLfloat>(z/length)};
+}
+
+void APIENTRY eval_coord2d(GLdouble u, GLdouble v)
+{
+    ListCommand command{ListOp::eval2};command.plane[0]=u;command.plane[1]=v;
+    if (record_list_command(std::move(command))) return;
+    const auto &maps=current->maps2;
+    const int vi=maps[8].enabled?8:maps[7].enabled?7:-1;
+    if(vi<0) return;
+    if(!current->drawing) {set_error(GL_INVALID_OPERATION);return;}
+    GLdouble vertex[4]={0,0,0,1};evaluate_map2(maps[vi],map2_components[vi],u,v,vertex);
+    const auto saved_normal=current->normal;
+    const auto saved_front=current->front_material,saved_back=current->back_material;
+    GLfloat saved_color[4],saved_uv[4];memcpy(saved_color,current->vertex_color,sizeof(saved_color));memcpy(saved_uv,current->uv,sizeof(saved_uv));
+    if(maps[0].enabled) {GLdouble c[4];evaluate_map2(maps[0],4,u,v,c);for(unsigned j=0;j<4;++j)current->vertex_color[j]=static_cast<GLfloat>(c[j]);update_color_material();}
+    if(current->auto_normal) current->normal=map2_auto_normal(maps[vi],map2_components[vi],u,v);
+    else if(maps[2].enabled) {GLdouble n[4];evaluate_map2(maps[2],3,u,v,n);current->normal={static_cast<GLfloat>(n[0]),static_cast<GLfloat>(n[1]),static_cast<GLfloat>(n[2])};}
+    for(int ti=6;ti>=3;--ti)if(maps[ti].enabled){GLdouble t[4]={0,0,0,1};evaluate_map2(maps[ti],map2_components[ti],u,v,t);for(unsigned j=0;j<4;++j)current->uv[j]=static_cast<GLfloat>(t[j]);break;}
+    // MAP2_INDEX is not visible in the ICD's RGBA-only pixel formats.
+    emit_immediate_vertex(static_cast<GLfloat>(vertex[0]),static_cast<GLfloat>(vertex[1]),static_cast<GLfloat>(vertex[2]),static_cast<GLfloat>(vertex[3]));
+    current->normal=saved_normal;current->front_material=saved_front;current->back_material=saved_back;
+    memcpy(current->vertex_color,saved_color,sizeof(saved_color));memcpy(current->uv,saved_uv,sizeof(saved_uv));
+}
+void APIENTRY eval_coord2f(GLfloat u, GLfloat v) {eval_coord2d(u,v);}
+template<typename Scalar> void APIENTRY eval_coord2v(const Scalar *uv)
+{if(uv)eval_coord2d(uv[0],uv[1]);else set_error(GL_INVALID_VALUE);}
+
 void APIENTRY vertex3f(GLfloat x, GLfloat y, GLfloat z)
 {
     vertex4f(x, y, z, 1.0f);
@@ -7152,6 +7252,7 @@ void APIENTRY push_attrib(GLbitfield mask)
     if (mask & GL_EVAL_BIT) {
         saved.maps1 = current->maps1;
         saved.maps2 = current->maps2;
+        saved.auto_normal = current->auto_normal;
     }
     if (mask & GL_LIST_BIT)
         saved.list_base = current->list_base;
@@ -7247,6 +7348,7 @@ void APIENTRY pop_attrib()
     if (saved.mask & GL_EVAL_BIT) {
         current->maps1 = saved.maps1;
         current->maps2 = saved.maps2;
+        current->auto_normal = saved.auto_normal;
     }
     if (saved.mask & GL_LIST_BIT)
         current->list_base = saved.list_base;
@@ -7411,6 +7513,7 @@ void replay_list(GLuint name)
             break;
         }
         case ListOp::eval1: eval_coord1d(command.plane[0]); break;
+        case ListOp::eval2: eval_coord2d(command.plane[0],command.plane[1]); break;
         case ListOp::eval_point1: eval_point1(static_cast<GLint>(command.plane[0])); break;
         case ListOp::eval_mesh1: eval_mesh1(command.first, static_cast<GLint>(command.plane[0]),
                                          static_cast<GLint>(command.plane[1])); break;
@@ -7941,6 +8044,10 @@ const osvgpu_gl_dispatch &dispatch()
         entries.slots[223] = surface_guarded_proc<map2f>();
         entries.slots[OSVGPU_GL_EVAL_POINT1] = surface_guarded_proc<eval_point1>();
         entries.slots[OSVGPU_GL_EVAL_MESH1] = surface_guarded_proc<eval_mesh1>();
+        entries.slots[232] = surface_guarded_proc<eval_coord2d>();
+        entries.slots[233] = surface_guarded_proc<eval_coord2v<GLdouble>>();
+        entries.slots[234] = surface_guarded_proc<eval_coord2f>();
+        entries.slots[235] = surface_guarded_proc<eval_coord2v<GLfloat>>();
         entries.slots[OSVGPU_GL_EVAL_COORD1D] = surface_guarded_proc<eval_coord1d>();
         entries.slots[OSVGPU_GL_EVAL_COORD1DV] = surface_guarded_proc<eval_coord1v<GLdouble>>();
         entries.slots[OSVGPU_GL_EVAL_COORD1F] = surface_guarded_proc<eval_coord1f>();
