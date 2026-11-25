@@ -1,5 +1,13 @@
 # Changelog
 
+## OpenGL · Two-dimensional evaluator maps and server enable lists
+
+Commit timestamp: 2026-11-25T06:16:25+02:00 · 2026-11-25 06:16:25 EET (UTC+02:00) · `fe7b527`
+
+Current-source Werror production and six fixture builds and private Wine replays passed Map2d/f, all nine evaluator targets, orders 1–8, strided copied coefficients, typed GetMap2 queries, non-square display-list replay and evaluator attribute restoration. Valid server enable/disable commands now record and replay in both list modes. Map1, grid, index-mask, pixel-store and call-list regressions passed. EvalCoord2 execution and native Windows qualification remain open.
+
+Exact accepted patch `dc3626cfa00c4c34349184ea2fd667df8233490a5d0282a183906fd8b6754945`; independent review `plan5-map2-review-077`, fresh current-source merger `plan5-map2-merge-079`. Earlier canonical list-stride and server-capability recording failures were corrected before acceptance.
+
 ## Direct3D 11 · Bit-precise typed buffer UAV clears
 
 Commit timestamp: 2026-11-25T05:55:11+02:00 · 2026-11-25 05:55:11 EET (UTC+02:00) · `42f1b66`
