@@ -704,6 +704,9 @@ std::array<EvaluatorMap2, ARRAYSIZE(map2_components)> initial_maps2()
 }
 
 struct ServerAttrib {
+    GLfloat color_clear_value[4];
+    bool blend;
+    GLenum blend_src, blend_dst;
     GLfloat accum_clear_value[4];
     GLfloat color_index;
     GLfloat point_size;
@@ -8595,6 +8598,10 @@ void APIENTRY push_attrib(GLbitfield mask)
     if (mask & GL_STENCIL_BUFFER_BIT)
         saved.stencil = current->stencil;
     if (mask & GL_COLOR_BUFFER_BIT) {
+        std::copy_n(current->color, 4, saved.color_clear_value);
+        saved.blend = current->blend;
+        saved.blend_src = current->blend_src;
+        saved.blend_dst = current->blend_dst;
         saved.index_write_mask = current->index_write_mask;
         saved.clear_index = current->clear_index;
         saved.alpha_test = current->alpha_test;
@@ -8705,6 +8712,10 @@ void APIENTRY pop_attrib()
         current->invalidate_depth_state();
     }
     if (saved.mask & GL_COLOR_BUFFER_BIT) {
+        std::copy_n(saved.color_clear_value, 4, current->color);
+        current->blend = saved.blend;
+        current->blend_src = saved.blend_src;
+        current->blend_dst = saved.blend_dst;
         current->index_write_mask = saved.index_write_mask;
         current->clear_index = saved.clear_index;
         current->alpha_test = saved.alpha_test;
