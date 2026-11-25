@@ -1,5 +1,13 @@
 # Changelog
 
+## OpenGL · atomic DrawPixels and CopyPixels resource pixels
+
+Commit timestamp: 2026-11-25T19:44:18+02:00 · 2026-11-25 19:44:18 EET (UTC+02:00) · `2b64963`
+
+Added the reviewed atomic DrawPixels/CopyPixels current-base integration in a unique `tests/gl_rules/pixels.mk` fragment. Current-source Werror production ICD and seven focused fixtures passed internal Wine/resource checks for DrawPixels, CopyPixels, feedback raster preservation/loop closure, selection, pixel-transfer readback, ClearAccum and logic pixels. DrawPixels covered RGBA/index/depth/stencil inputs, transfer, zoom, display lists, depth/stencil tests and writes, masks, scissor and attachment guards. CopyPixels covered color/depth/stencil across D16/D24S8/D32, transfer-once, overlap snapshots, zoom, fragment operations and display-list live source/state; retained front reads are included, while visible front presentation is separate. The original261 and current-tree negative float-index checks failed at their intended GL_FLOAT -1 I_TO_RGBA assertion. V2 comparison confirmed the decoded production HLSL and source contract equal the accepted logic integration; this supports prior matrix reuse, not a new shader-matrix run. Wine requested WARP but reported NVIDIA GTX 470; this is internal resource evidence only. Public `glDrawPixels` and `glCopyPixels` remain Partial; no public WGL/installed ICD, native guest, visible-front-presentation or physical GPU qualification is claimed. Fractional float-index precision remains implementation bounded. The optional GL rule-fragment include preserves the existing Make default goal `FORCE`; `test-gl-pixels` resolves in a dry-run.
+
+Exact patch `5f230cc7ac8bebe63bb43ad136788c7c9983b0a93fe549380e74d89c39732e86`; independent review `plan5-pixels-current-review-324`; current-source integration `plan5-pixels-current-merge-328`.
+
 ## OpenGL · advisory hint state and queries
 
 Commit timestamp: 2026-11-25T19:30:56+02:00 · 2026-11-25 19:30:56 EET (UTC+02:00) · `be5f25c`

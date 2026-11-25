@@ -759,12 +759,12 @@
     {
       "api": "OpenGL",
       "name": "glDrawPixels",
-      "description": "Feedback-mode DrawPixels emits tokens without moving raster position. Ordinary GL_RENDER execution remains unsupported and returns INVALID_OPERATION; native/public ICD and GPU behavior are unqualified. Function status remains Partial."
+      "description": "Partial glDrawPixels. Current-source Werror production ICD and private Wine resource fixture passed RGBA/index/depth/stencil inputs, pixel transfer, zoom, display-list ownership, depth/stencil tests and writes, masks, scissor, and no-attachment behavior. This is source-included internal resource evidence; public WGL rendering, native guest, installed public ICD and physical GPU behavior remain unqualified."
     },
     {
       "api": "OpenGL",
       "name": "glCopyPixels",
-      "description": "Feedback-mode CopyPixels emits tokens without moving raster position. Ordinary GL_RENDER execution remains unsupported and returns INVALID_OPERATION; native/public ICD and GPU behavior are unqualified. Function status remains Partial."
+      "description": "Partial glCopyPixels. Current-source Werror production ICD and private Wine resource fixture passed color/depth/stencil copies across D16/D24S8/D32, transfer-once, overlap snapshots, zoom, fragment operations, display-list live source/state and validation. Retained front-buffer reads are included; visible front presentation is separate. Public WGL rendering, native guest, installed public ICD and physical GPU behavior remain unqualified."
     },
     {
       "api": "OpenGL",
@@ -980,6 +980,11 @@
       "api": "OpenGL",
       "name": "OpenGL advisory hint state offline profile",
       "description": "Current-source production OpenGL ICD and hint/TexGen state and pixel fixtures built with Werror. Private Wine replay passed 1,535 hint checks covering all five GL 1.1 targets, FASTEST/NICEST/DONT_CARE, four typed queries, GL_HINT_BIT and ALL_ATTRIB_BITS restoration, unrelated attribute groups, display-list compile and compile-and-execute timing, invalid targets/modes, Begin/End behavior and stack bounds. The original current-base typed-query negative and snapshot-restore mutation negative each exited 3 at the intended assertion. TexGen regressions passed 343 state checks and ten resource frames. Hints are advisory: no smoothing or rasterization effect is claimed. Later-version mipmap, compression and derivative targets remain invalid. Wine/internal-resource evidence only; no native guest, public installed ICD or physical GPU result is claimed."
+    },
+    {
+      "api": "OpenGL",
+      "name": "OpenGL atomic DrawPixels/CopyPixels resource-pixel offline profile",
+      "description": "Current-source Werror production ICD and seven focused fixtures passed internal Wine/resource pixel checks for DrawPixels and CopyPixels, feedback raster preservation/loop closure, selection records, pixel-transfer readback, ClearAccum and logic pixels. DrawPixels covered RGBA/index/depth/stencil, pixel transfer, zoom, masks/scissor, depth/stencil and attachment guards. CopyPixels covered color/depth/stencil across D16/D24S8/D32, transfer-once, overlap snapshots, zoom, fragment operations and display-list live source/state. Feedback/selection tests retained raster position and closed loop edges across internal batches. The original261 and current-tree negative float-index assertions both failed at the intended GL_FLOAT -1 I_TO_RGBA lookup. The decoded production HLSL, macros, cache axes, fragment layout and texture modes match accepted logic source; this supports reuse of the prior shader matrix and is not a new matrix run. Wine requested WARP but reported NVIDIA GeForce GTX 470; this remains internal Wine/resource evidence only. Public glDrawPixels and glCopyPixels remain Partial; public WGL/installed ICD routing, native guest, visible front presentation, and physical GPU behavior remain unqualified. Fractional float-index precision is implementation bounded."
     }
   ]
 }
