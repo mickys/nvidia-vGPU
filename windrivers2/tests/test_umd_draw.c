@@ -2827,6 +2827,56 @@ static void test_d3d11_constructed_table(void)
     puts("PASS constructed D3D11 table bounds, typed slots, callbacks and relocation");
 }
 
+static void test_so_shader_declarations(void)
+{
+    osvgpu_umd_device device = {.magic = OSVGPU_UMD_DEVICE_HANDLE_MAGIC};
+    const D3D10DDI_HDEVICE handle = {&device};
+    const UINT code[] = {0x00020040, 3, 0x01000000};
+    D3D10DDIARG_SIGNATURE_ENTRY output = {
+        .SystemValue = D3D10_SB_NAME_POSITION, .Register = 0, .Mask = 15};
+    const D3D10DDIARG_STAGE_IO_SIGNATURES io = {
+        .pOutputSignature = &output, .NumOutputSignatureEntries = 1};
+    D3D10DDIARG_STREAM_OUTPUT_DECLARATION_ENTRY entry = {0, 0, 15};
+    D3D10DDIARG_CREATEGEOMETRYSHADERWITHSTREAMOUTPUT desc = {
+        .pShaderCode = code, .pOutputStreamDecl = &entry,
+        .NumEntries = 1, .StreamOutputStrideInBytes = 16};
+    PFND3D10DDI_CALCPRIVATEGEOMETRYSHADERWITHSTREAMOUTPUT size10 = osvgpu_calc_gs_so_10;
+    PFND3D10DDI_CREATEGEOMETRYSHADERWITHSTREAMOUTPUT create10 = osvgpu_create_gs_so_10;
+    const SIZE_T bytes = size10(handle, &desc, &io);
+    assert(bytes == sizeof(osvgpu_umd_shader) + sizeof(code) + sizeof(output));
+    entry.RegisterMask = 0;
+    assert(size10(handle, &desc, &io) == (SIZE_T)-1);
+    create10(handle, &desc, (D3D10DDI_HSHADER){0}, (D3D10DDI_HRTSHADER){0}, &io);
+    assert(device.last_error == D3DDDIERR_DEVICEREMOVED);
+    entry.RegisterMask = 15;
+    desc.StreamOutputStrideInBytes = 12;
+    assert(size10(handle, &desc, &io) == (SIZE_T)-1);
+    desc.StreamOutputStrideInBytes = 16;
+    entry.RegisterIndex = 1;
+    assert(size10(handle, &desc, &io) == (SIZE_T)-1);
+    entry.RegisterIndex = 0;
+    entry.OutputSlot = 4;
+    assert(size10(handle, &desc, &io) == (SIZE_T)-1);
+    entry.OutputSlot = 0;
+
+    UINT stride = 16;
+    D3D11DDIARG_STREAM_OUTPUT_DECLARATION_ENTRY entry11 = {0, 0, 0, 15};
+    D3D11DDIARG_CREATEGEOMETRYSHADERWITHSTREAMOUTPUT desc11 = {
+        .pShaderCode = code, .pOutputStreamDecl = &entry11, .NumEntries = 1,
+        .BufferStridesInBytes = &stride, .NumStrides = 1, .RasterizedStream = 0};
+    PFND3D11DDI_CALCPRIVATEGEOMETRYSHADERWITHSTREAMOUTPUT size11 = osvgpu_calc_gs_so_11;
+    PFND3D11DDI_CREATEGEOMETRYSHADERWITHSTREAMOUTPUT create11 = osvgpu_create_gs_so_11;
+    assert(size11(handle, &desc11, &io) == bytes);
+    entry11.Stream = 1;
+    assert(size11(handle, &desc11, &io) == (SIZE_T)-1);
+    create11(handle, &desc11, (D3D10DDI_HSHADER){0}, (D3D10DDI_HRTSHADER){0}, &io);
+    assert(device.last_error == D3DDDIERR_DEVICEREMOVED);
+    entry11.Stream = 0;
+    desc11.NumStrides = 2;
+    assert(size11(handle, &desc11, &io) == (SIZE_T)-1);
+    puts("typed SO declaration validation: 10.x and 11.0 callbacks passed");
+}
+
 static unsigned resource11_allocs, resource11_frees, resource11_errors;
 static HRESULT resource11_allocate_result, resource11_error;
 
@@ -4065,6 +4115,7 @@ int main(int argc, char **argv)
     test_copy_only_textures();
     test_mip_resource_creation();
     test_d3d11_constructed_table();
+    test_so_shader_declarations();
     test_d3d11_compute_prepare_callbacks();
     test_d3d11_min_lod();
     test_rg32_blur_prerequisite();
