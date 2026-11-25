@@ -545,6 +545,11 @@
       "api": "OpenGL",
       "name": "glGetPixelMapusv",
       "description": "Current-source Werror production and four fixture builds and private Wine replays passed all six PixelMap/GetPixelMap entry points, ten table defaults and sizes, integer conversions, validation, copied display lists, context isolation and pixel-mode attribute restore. Independent lookup endpoint, rounding, scale/bias clamp and stencil controls passed. Lookup is wired into supported color texture upload/readback and stencil-readback paths. Producer Windows PID 5728 passed its static CPU fixture. DrawPixels, depth transfer, indexed output and native rendering remain open."
+    },
+    {
+      "api": "OpenGL",
+      "name": "glPixelZoom",
+      "description": "Current-source Werror production and three fixture builds and private Wine replays passed PixelZoom slot 246, default factors, negative and zero factors, typed queries, pixel-mode attribute restore and copied display-list state. Independent controls passed scalar query arity, both list modes, context isolation and persistence across PixelTransfer and PixelMap changes. Coverage is partial: DrawPixels and CopyPixels zoom raster effects and native Windows qualification remain unimplemented or unverified."
     }
   ]
 }

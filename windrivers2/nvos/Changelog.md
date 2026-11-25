@@ -1,5 +1,13 @@
 # Changelog
 
+## OpenGL · PixelZoom state and display lists
+
+Commit timestamp: 2026-11-25T06:51:49+02:00 · 2026-11-25 06:51:49 EET (UTC+02:00) · `0724d30`
+
+Current-source Werror production and three fixture builds and private Wine replays passed PixelZoom slot 246, default factors, negative and zero factors, typed queries, pixel-mode attribute restore and copied display-list state. Independent controls passed scalar query arity, both list modes, context isolation and persistence across PixelTransfer and PixelMap changes. Coverage is partial: DrawPixels and CopyPixels zoom raster effects and native Windows qualification remain unimplemented or unverified.
+
+Exact accepted patch `ebfdcab50d692f61facddc72a6300829e45c3d21ba5f258ab89559dbdfe17e78`; independent review `plan5-pixelzoom-review-094`, fresh current-source merger `plan5-pixelzoom-merge-098`. Accepts state/query/list scope only, not complete function or native coverage.
+
 ## OpenGL · Resource-backed ReadPixels core replay
 
 Commit timestamp: 2026-11-25T06:43:25+02:00 · 2026-11-25 06:43:25 EET (UTC+02:00) · `48dd376`
