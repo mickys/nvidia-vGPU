@@ -1,5 +1,13 @@
 # Changelog
 
+## OpenGL · partial Texture1D storage and sampling
+
+Commit timestamp: 2026-11-25T13:10:04+02:00 · 2026-11-25 13:10:04 EET (UTC+02:00) · `4d1025f`
+
+Added partial OpenGL 1D texture image/subimage paths, separate target binding and storage, mip/proxy queries, unpack/list snapshots, readback and scalar-coordinate shader sampling. Current focused production and 1D state/pixel Werror builds and Wine replays passed. The pixel fixture requested WARP and reported an NVIDIA GTX 470 adapter; this is offline backend evidence only. GL_CLAMP border interpolation, explicit border=1, legacy formats and current native/public ICD or physical GPU qualification remain open.
+
+Exact patch 54f3ddc5a997c36cb6b48095d673f1f6102825d31c5232f8bfea1b013fc17777; independent review plan5-texture1d-review-210; current-source focused qualification plan5-texture1d-merge-213. Original native receipt 183 applies only to its older source tree and is not evidence for this current change.
+
 ## Vulkan · controlled two-owned-buffer recording and transfer profile
 
 Commit timestamp: 2026-11-25T12:42:43+02:00 · 2026-11-25 12:42:43 EET (UTC+02:00) · `e3403f8`

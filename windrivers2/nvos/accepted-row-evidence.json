@@ -632,11 +632,6 @@
       "description": "Added R16_UINT two-byte buffer UAV creation and Uint clears repeating only the low 16 bits of Values[0]. Actual created-view lifetime, byte guards, final element, independent logical/allocation bounds, Float rejection before Lock and callback failure ordering passed. Independent and current-source Werror production/fixture builds, targeted creation and clear, existing DXGI flip-table creation and full 106-callback private Wine regressions passed. Prior typed-format behavior is retained; native/public runtime and GPU qualification remain open."
     },
     {
-      "api": "OpenGL",
-      "name": "glGetTexImage",
-      "description": "Implemented the partial GL 1.1 glGetTexImage path for supported GL_TEXTURE_2D CPU RGBA8 storage. The direct ICD query supports eight output formats and seven scalar types, component byte swapping, and GL_PACK_ROW_LENGTH, GL_PACK_ALIGNMENT, GL_PACK_SKIP_PIXELS and GL_PACK_SKIP_ROWS placement. Pixel transfer scale, bias and maps are bypassed. Current-source production and four fixture builds passed with -Werror; four private Wine fixture replays passed, including format/type bytes, packing, swaps, transfer bypass, object/mip selection and error guards. TEXTURE_1D, native public ICD routing, GPU and hardware qualification remain open; function support is partial. Exact patch ba27134a7b99fd57aba0549d4776541ad511f3f0cdacc75c79d83733ac00d8e9; independent review plan5-getteximage-review-152; current-source replay plan5-getteximage-merge-153."
-    },
-    {
       "api": "Direct3D 11",
       "name": "D3D11 DDI R16G16_UINT UAV clears (created view)",
       "description": "Added four-byte R16G16_UINT buffer UAV creation and Uint clears repeating the low 16 bits of Values[0] and Values[1]. Actual created-view byte guards, last element, logical and allocation bounds, Float rejection before Lock, registered-view/resource ownership and destruction passed. Independent and current-source Werror builds plus targeted creation, focused clear, DXGI flip-table and full 106-callback private Wine regressions passed. Existing R16_UINT and RG32 paths remain intact. This is offline DDI qualification; native public runtime and GPU execution remain open."
@@ -725,6 +720,26 @@
       "api": "Vulkan",
       "name": "Vulkan controlled two-owned-buffer transfer profile",
       "description": "The controlled internal profile verifies command-pool/buffer lifecycle and rejects a second Begin without discarding the open recording or prior copy. Executable/invalid rerecording requires pool reset; bounded copy offsets/ranges, owned source slot 0 and destination slot 1, guard bytes, and Render backing-view rotation before signal are covered. Current-source production ICD, controlled fixture and direct loader Werror builds passed; controlled and direct positive replays passed. Public physical-device enumeration remains zero. This does not qualify generic buffers/memory, semaphores/fences, a public logical device, native applications or GPU execution. Historical GDPA self-lookup rejection is unchanged."
+    },
+    {
+      "api": "OpenGL",
+      "name": "glTexImage1D",
+      "description": "Added partial GL_TEXTURE_1D image definition with independent object identity and dimensionality, per-level storage/proxy queries, unpack snapshots and display-list capture. Current focused state fixture passed internal ABI, identity, storage, uploads, parameters, queries and list behavior. GL_CLAMP border interpolation, explicit border=1, legacy formats, native/public ICD routing and GPU qualification remain open; status is Partial."
+    },
+    {
+      "api": "OpenGL",
+      "name": "glTexSubImage1D",
+      "description": "Added partial GL_TEXTURE_1D subimage upload with bounded level/offset/width validation and unpack handling. Current focused state fixture passed valid upload, format conversion controls, readback and invalid-target/level preservation. GL_CLAMP border interpolation, explicit border=1, legacy formats, native/public ICD routing and GPU qualification remain open; status is Partial."
+    },
+    {
+      "api": "OpenGL",
+      "name": "glGetTexImage",
+      "description": "Partial glGetTexImage support now covers tested GL_TEXTURE_1D as well as the prior supported GL_TEXTURE_2D CPU RGBA8 path. The 1D fixture passed level readback and subimage-update readback; existing 2D format/type/packing/swizzle scope remains as previously recorded. Other formats/legacy cases, native/public ICD routing and GPU qualification remain open."
+    },
+    {
+      "api": "OpenGL",
+      "name": "GL 1.1 Texture1D internal state and pixel qualification",
+      "description": "Current-source production ICD and focused Texture1D state/pixel fixtures rebuilt with Werror; both focused Wine replays passed. The state fixture covered object dimensionality, independent 1D/2D binding/storage, parameters, mip/proxy queries, unpack/list snapshot, subimage/readback and target selection. The pixel fixture passed WARP-requested mip isolation, ignored T coordinate/derivative for 1D, active S mip choice, 2D precedence and cache separation. Wine reported an NVIDIA GTX 470 adapter; this is offline backend evidence only. Original native receipt 183 applies to an older source tree only. GL_CLAMP border interpolation, explicit border=1, legacy formats, current native/public ICD behavior and physical GPU qualification remain open."
     }
   ]
 }
