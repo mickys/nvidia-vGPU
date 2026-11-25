@@ -179,6 +179,7 @@ struct Material {
     GLfloat specular[4] = {0, 0, 0, 1};
     GLfloat emission[4] = {0, 0, 0, 1};
     GLfloat shininess = 0;
+    GLfloat color_indexes[3] = {0, 1, 1};
 };
 
 struct ArrayVertex {
@@ -2575,6 +2576,10 @@ void apply_material(Material &material, GLenum pname, const GLfloat *value)
         material.shininess = *value;
         return;
     }
+    if (pname == GL_COLOR_INDEXES) {
+        memcpy(material.color_indexes, value, sizeof(material.color_indexes));
+        return;
+    }
     if (pname == GL_AMBIENT || pname == GL_AMBIENT_AND_DIFFUSE)
         memcpy(material.ambient, value, sizeof(material.ambient));
     if (pname == GL_DIFFUSE || pname == GL_AMBIENT_AND_DIFFUSE)
@@ -2641,7 +2646,8 @@ void APIENTRY materialfv(GLenum face, GLenum pname, const GLfloat *value)
     // Material updates are also legal between glBegin and glEnd.
     if ((face != GL_FRONT && face != GL_BACK && face != GL_FRONT_AND_BACK) ||
         (pname != GL_AMBIENT && pname != GL_DIFFUSE && pname != GL_AMBIENT_AND_DIFFUSE &&
-         pname != GL_SPECULAR && pname != GL_EMISSION && pname != GL_SHININESS)) {
+         pname != GL_SPECULAR && pname != GL_EMISSION && pname != GL_SHININESS &&
+         pname != GL_COLOR_INDEXES)) {
         set_error(GL_INVALID_ENUM);
         return;
     }
@@ -2650,7 +2656,8 @@ void APIENTRY materialfv(GLenum face, GLenum pname, const GLfloat *value)
         return;
     }
     ListCommand command{ListOp::material, face, pname};
-    memcpy(command.values, value, (pname == GL_SHININESS ? 1 : 4) * sizeof(*value));
+    memcpy(command.values, value, (pname == GL_SHININESS ? 1 :
+        pname == GL_COLOR_INDEXES ? 3 : 4) * sizeof(*value));
     if (record_list_command(std::move(command)))
         return;
     if (face != GL_BACK)
@@ -2665,6 +2672,35 @@ void APIENTRY materialf(GLenum face, GLenum pname, GLfloat value)
         materialfv(face, pname, &value);
     else
         set_error(GL_INVALID_ENUM);
+}
+
+void APIENTRY materiali(GLenum face, GLenum pname, GLint value)
+{
+    if (pname == GL_SHININESS)
+        materialf(face, pname, static_cast<GLfloat>(value));
+    else
+        set_error(GL_INVALID_ENUM);
+}
+
+void APIENTRY materialiv(GLenum face, GLenum pname, const GLint *value)
+{
+    if ((face != GL_FRONT && face != GL_BACK && face != GL_FRONT_AND_BACK) ||
+        (pname != GL_AMBIENT && pname != GL_DIFFUSE && pname != GL_AMBIENT_AND_DIFFUSE &&
+         pname != GL_SPECULAR && pname != GL_EMISSION && pname != GL_SHININESS &&
+         pname != GL_COLOR_INDEXES)) {
+        set_error(GL_INVALID_ENUM);
+        return;
+    }
+    if (!value) {
+        set_error(GL_INVALID_VALUE);
+        return;
+    }
+    const unsigned count = pname == GL_SHININESS ? 1 : pname == GL_COLOR_INDEXES ? 3 : 4;
+    GLfloat converted[4] = {};
+    for (unsigned i = 0; i < count; ++i)
+        converted[i] = pname == GL_SHININESS || pname == GL_COLOR_INDEXES ?
+            static_cast<GLfloat>(value[i]) : normalized_component(value[i]);
+    materialfv(face, pname, converted);
 }
 
 const GLfloat *material_query_parameter(GLenum face, GLenum pname, const void *value)
@@ -2683,6 +2719,7 @@ const GLfloat *material_query_parameter(GLenum face, GLenum pname, const void *v
     case GL_SPECULAR: stored = material.specular; break;
     case GL_EMISSION: stored = material.emission; break;
     case GL_SHININESS: stored = &material.shininess; break;
+    case GL_COLOR_INDEXES: stored = material.color_indexes; break;
     default: set_error(GL_INVALID_ENUM); return nullptr;
     }
     if (!value) {
@@ -2695,7 +2732,8 @@ const GLfloat *material_query_parameter(GLenum face, GLenum pname, const void *v
 void APIENTRY get_materialfv(GLenum face, GLenum pname, GLfloat *value)
 {
     if (const auto *stored = material_query_parameter(face, pname, value))
-        memcpy(value, stored, (pname == GL_SHININESS ? 1 : 4) * sizeof(*value));
+        memcpy(value, stored, (pname == GL_SHININESS ? 1 :
+            pname == GL_COLOR_INDEXES ? 3 : 4) * sizeof(*value));
 }
 
 void APIENTRY get_materialiv(GLenum face, GLenum pname, GLint *value)
@@ -2703,10 +2741,12 @@ void APIENTRY get_materialiv(GLenum face, GLenum pname, GLint *value)
     const auto *stored = material_query_parameter(face, pname, value);
     if (!stored)
         return;
-    const unsigned count = pname == GL_SHININESS ? 1 : 4;
+    const unsigned count = pname == GL_SHININESS ? 1 : pname == GL_COLOR_INDEXES ? 3 : 4;
     for (unsigned i = 0; i < count; ++i) {
-        if (pname == GL_SHININESS) {
-            value[i] = static_cast<GLint>(std::lround(stored[i]));
+        if (pname == GL_SHININESS || pname == GL_COLOR_INDEXES) {
+            const double bounded = std::clamp(static_cast<double>(stored[i]),
+                static_cast<double>(INT_MIN), static_cast<double>(INT_MAX));
+            value[i] = std::isnan(bounded) ? 0 : static_cast<GLint>(std::llround(bounded));
         } else {
             const double bounded = std::clamp(static_cast<double>(stored[i]), -1.0, 1.0);
             // GL signed color conversion: round(((2^32 - 1) * f - 1) / 2).
@@ -6975,6 +7015,8 @@ const osvgpu_gl_dispatch &dispatch()
         entries.slots[OSVGPU_GL_LIGHT_MODELIV] = surface_guarded_proc<light_model_vector<GLint>>();
         entries.slots[OSVGPU_GL_MATERIALF] = surface_guarded_proc<materialf>();
         entries.slots[OSVGPU_GL_MATERIALFV] = surface_guarded_proc<materialfv>();
+        entries.slots[OSVGPU_GL_MATERIALI] = surface_guarded_proc<materiali>();
+        entries.slots[OSVGPU_GL_MATERIALIV] = surface_guarded_proc<materialiv>();
         entries.slots[OSVGPU_GL_SHADE_MODEL] = surface_guarded_proc<shade_model>();
         entries.slots[OSVGPU_GL_CLIP_PLANE] = surface_guarded_proc<clip_plane>();
         entries.slots[OSVGPU_GL_GET_CLIP_PLANE] = surface_guarded_proc<get_clip_plane>();
