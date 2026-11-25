@@ -1,0 +1,55 @@
+{
+  "api": "OpenGL",
+  "entry_point": "production read_pixels core with internally constructed Context",
+  "fixture": "windrivers2/tests/test_gl_pixel_transfer_readback.cpp",
+  "source_commit": "1d6faaa1dc3ef5de332bfb0e84ae9ac36b5fda2d",
+  "source_sha256": "0092c97cfffba533ff4e5b62d398e5912dfa839bcc92edc62f203e4a6bd5faa6",
+  "executable_sha256": "8a78bf85036275d3b23c3e72898bd07593629c6229333a80afc635fdd7ea1723",
+  "guest": "windrivers-w11-03",
+  "guest_uuid": "db5dbac5-665e-4250-a037-07d8acc6e558",
+  "mdev": "6f73ca47-45cd-4d06-ba4c-318e9c42bacc",
+  "requested_driver": "D3D_DRIVER_TYPE_WARP",
+  "observed_adapter": {
+    "description": "Microsoft Basic Render Driver",
+    "vendor_id": "0x1414",
+    "device_id": "0x008c"
+  },
+  "preflight": "live/persistent UUID,mdev,disk chain,secureEFI,privateTPM and rollback read-only checks passed",
+  "service_control": {
+    "process_id": 4012,
+    "exit": 1,
+    "device_create_hresult": "0x00000000",
+    "swapchain_create_hresult": "0x887a0022",
+    "scope": "ReadPixels not reached"
+  },
+  "interactive": {
+    "session_id": 1,
+    "native_process_id": null,
+    "task_instance": "{485BC343-416C-435D-A68E-8C7AD6265D56}",
+    "exit": 0,
+    "stderr": "",
+    "stdout": "REQUESTED_DRIVER=WARP CREATE=0x00000000\r\nADAPTER=Microsoft Basic Render Driver VENDOR=0x1414 DEVICE=0x8c LUID=00000000:00006ef1\r\nSWAP_CREATE=0x00000000\r\nPASS ReadPixels core with real D3D11 swap/staging resources with WARP requested (backend identity reported separately), RGB/RGBA transfer, row orientation and pack guards; not public WGL or native GPU qualification\r\n",
+    "scope": "native Windows source-included core, real D3D11 window/swapchain/backbuffer/staging; no public WGL routing or custom GPU-driver qualification"
+  },
+  "checks": [
+    "RGB/RGBA nonidentity scale/bias including alpha",
+    "row orientation",
+    "pack alignment,row length,skip rows,skip pixels and guards at two x positions",
+    "overflow rectangle GL_INVALID_VALUE and unchanged output",
+    "reset identity transfer"
+  ],
+  "transport": "QGA collector status was lost; recovered task output through QGA guest-file reads. Fixture never relaunched.",
+  "guest_cleanup": {
+    "process_id": 7752,
+    "exit": 0,
+    "task_absent": true,
+    "task_directory_absent": true
+  },
+  "evidence_queue": "plan5-native-readback-101",
+  "limitations": [
+    "No public WGL dispatch or installed ICD DLL path",
+    "No physical GPU rendering claim",
+    "No full transfer-format coverage",
+    "Interactive native process ID not recorded"
+  ]
+}
