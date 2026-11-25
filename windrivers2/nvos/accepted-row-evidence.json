@@ -435,6 +435,11 @@
       "api": "OpenGL",
       "name": "glIndexMask",
       "description": "Index Mask · GL_VERSION_1_0 (mask) Project evidence: Current-source Werror production and six fixture builds and private Wine replays passed IndexMask ordinal 212, full 32-bit state, typed queries, copied display lists, color-buffer attribute restore, context isolation and Begin/End rejection. Independent high-bit integer, float, double and boolean query controls passed. Index setters, texture lists, evaluator, grid and call-list regressions passed. Exposed formats remain RGBA, so no actual color-index buffer writes or native rendering are claimed."
+    },
+    {
+      "api": "OpenCL",
+      "name": "clUnloadCompiler",
+      "description": "Unload Compiler · CL_VERSION_1_0 Project evidence: Current-source Linux and Windows Werror builds passed. Direct Linux export and ICD-dispatch calls and Windows direct DLL Wine replay passed repeated clUnloadCompiler success, preserving platform compiler hints and no-device context behavior. Linux public-loader and empty/vendor discovery controls passed; the loader-owned legacy result is not attributed to the vendor. The unchanged vendor failed the missing-export control. No compute device, native Windows registration or GPU qualification is claimed."
     }
   ]
 }

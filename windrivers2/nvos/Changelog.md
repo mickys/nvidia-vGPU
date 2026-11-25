@@ -1,5 +1,13 @@
 # Changelog
 
+## OpenCL · Legacy compiler-resource hint
+
+Commit timestamp: 2026-11-25T05:17:15+02:00 · 2026-11-25 05:17:15 EET (UTC+02:00) · `f70c0de`
+
+Current-source Linux and Windows Werror builds passed. Direct Linux export and ICD-dispatch calls and Windows direct DLL Wine replay passed repeated clUnloadCompiler success, preserving platform compiler hints and no-device context behavior. Linux public-loader and empty/vendor discovery controls passed; the loader-owned legacy result is not attributed to the vendor. The unchanged vendor failed the missing-export control. No compute device, native Windows registration or GPU qualification is claimed.
+
+Exact accepted patch `802c2434b13bb0bf40d2ab4d89259bfb34e8653a458d29c368257a621c25c938`; independent review `plan5-opencl-review-058`, current-source replay `plan5-opencl-merge-060`. This discovery vendor allocates no compiler resources; the legacy hint follows its success contract.
+
 ## OpenGL · Color-index write-mask state
 
 Commit timestamp: 2026-11-25T05:11:41+02:00 · 2026-11-25 05:11:41 EET (UTC+02:00) · `6762668`
