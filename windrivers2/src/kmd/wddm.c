@@ -249,7 +249,7 @@ typedef struct osvgpu_wddm_adapter {
     ULONG graphics_queue_count;
     ULONG graphics_queue_high_water;
     BOOLEAN preempt_pending;
-    UINT preempt_fence_id;
+    ULONG preempt_fence_id;
     ULONGLONG preempt_generation;
     volatile LONG preempt_requests, preempt_reports;
     volatile LONG preempt_notify_status;
@@ -5955,7 +5955,7 @@ static NTSTATUS osvgpu_wddm_nvenc_free_buffer(osvgpu_wddm_adapter *adapter, ULON
 }
 
 static NTSTATUS osvgpu_wddm_nvenc_alloc_buffer(osvgpu_wddm_adapter *adapter,
-    ULONG bytes, ULONG *index_out, ULONGLONG *gpu_va)
+    ULONG bytes, uint32_t *index_out, ULONGLONG *gpu_va)
 {
     PHYSICAL_ADDRESS low = {0}, high, skip = {0};
     osvgpu_wddm_allocation *buffer;
@@ -6015,7 +6015,7 @@ static NTSTATUS osvgpu_wddm_nvenc_alloc_buffer(osvgpu_wddm_adapter *adapter,
 /* Copy one method segment to the channel's push page and ring the doorbell.
  * The single push page is reused, so the previous segment must have drained. */
 static NTSTATUS osvgpu_wddm_nvenc_submit(osvgpu_wddm_adapter *adapter,
-    const uint32_t *dwords, ULONG count, ULONG *gp_get_out)
+    const uint32_t *dwords, ULONG count, uint32_t *gp_get_out)
 {
     uint32_t gp[2];
     uint32_t next_put;
@@ -8335,21 +8335,25 @@ static BOOLEAN osvgpu_wddm_copy_surface(const osvgpu_wddm_allocation *allocation
     return osvgpu_wddm_twod_surface(allocation, surface, FALSE);
 }
 
-static BOOLEAN osvgpu_wddm_buffer_surface(const osvgpu_wddm_allocation *allocation,
-    osvgpu_twod_surface *surface)
+static BOOLEAN osvgpu_wddm_buffer_view(const osvgpu_wddm_allocation *allocation,
+    osvgpu_twod_buffer *view)
 {
     if (!allocation || allocation->magic != OSVGPU_WDDM_ALLOCATION_MAGIC ||
         allocation->is_primary || allocation->is_standard || !allocation->backing_mdl ||
         allocation->desc.flags != OSVGPU_UMD_RESOURCE_BUFFER ||
-        allocation->desc.allocation_bytes != OSVGPU_VULKAN_COPY_PAGE_BYTES ||
-        MmGetMdlByteCount(allocation->backing_mdl) != OSVGPU_VULKAN_COPY_PAGE_BYTES)
+        allocation->desc.format || allocation->desc.height != 1 ||
+        allocation->desc.pitch != allocation->desc.width ||
+        allocation->desc.allocation_bytes != allocation->desc.width ||
+        !allocation->backing_system_address ||
+        allocation->desc.allocation_bytes != MmGetMdlByteCount(allocation->backing_mdl) ||
+        !allocation->desc.allocation_bytes ||
+        (allocation->desc.allocation_bytes & (PAGE_SIZE - 1u)) ||
+        allocation->desc.allocation_bytes > OSVGPU_RESOURCE_MAX_BYTES ||
+        (allocation->desc.user_address & (PAGE_SIZE - 1u)) || !view)
         return FALSE;
-    *surface = (osvgpu_twod_surface){
+    *view = (osvgpu_twod_buffer){
         .gpu_va = allocation->gpu_virtual_address,
-        .pitch = OSVGPU_VULKAN_COPY_PAGE_BYTES,
-        .width = OSVGPU_VULKAN_COPY_PAGE_BYTES / 4u,
-        .height = 1, .rgba_order = 1,
-        .backing_bytes = OSVGPU_VULKAN_COPY_PAGE_BYTES,
+        .allocation_bytes = allocation->desc.allocation_bytes,
     };
     return TRUE;
 }
@@ -8361,7 +8365,8 @@ static NTSTATUS osvgpu_wddm_render_copy(HANDLE context_handle,
     osvgpu_wddm_color_copy command;
     osvgpu_wddm_buffer_copy buffer;
     osvgpu_wddm_dma_private *private_data;
-    osvgpu_twod_surface src, dst;
+    osvgpu_twod_buffer src, dst;
+    osvgpu_twod_surface color_src, color_dst;
     uint32_t push[OSVGPU_TWOD_COPY_DWORDS];
     size_t words;
 
@@ -8386,33 +8391,45 @@ static NTSTATUS osvgpu_wddm_render_copy(HANDLE context_handle,
         return STATUS_INVALID_PARAMETER;
     }
     if (buffer_copy) {
-        // Treat each aligned group of four bytes as one RGBA texel for SRCCOPY.
         if (buffer.magic != OSVGPU_WDDM_COMMAND_MAGIC ||
             buffer.version != OSVGPU_WDDM_COMMAND_VERSION ||
             buffer.size != sizeof(buffer) || buffer.operation != OSVGPU_WDDM_COMMAND_COPY_BUFFER ||
-            ((buffer.source_offset | buffer.destination_offset | buffer.bytes) & 3u) ||
-            !osvgpu_wddm_buffer_surface(source, &src) ||
-            !osvgpu_wddm_buffer_surface(destination, &dst))
+            !osvgpu_wddm_buffer_view(source, &src) ||
+            !osvgpu_wddm_buffer_view(destination, &dst) ||
+            !buffer.bytes || buffer.source_offset > src.allocation_bytes ||
+            buffer.bytes > src.allocation_bytes - buffer.source_offset ||
+            buffer.destination_offset > dst.allocation_bytes ||
+            buffer.bytes > dst.allocation_bytes - buffer.destination_offset ||
+            source->desc.user_address > MAXULONGLONG - buffer.source_offset ||
+            destination->desc.user_address > MAXULONGLONG - buffer.destination_offset)
             return STATUS_INVALID_PARAMETER;
-        command.source_x = buffer.source_offset / 4u;
-        command.destination_x = buffer.destination_offset / 4u;
-        command.source_y = command.destination_y = 0;
-        command.width = buffer.bytes / 4u;
-        command.height = 1;
+        const ULONGLONG source_begin = source->desc.user_address + buffer.source_offset;
+        const ULONGLONG destination_begin = destination->desc.user_address + buffer.destination_offset;
+        if (source_begin > MAXULONGLONG - buffer.bytes ||
+            destination_begin > MAXULONGLONG - buffer.bytes ||
+            (source_begin < destination_begin + buffer.bytes &&
+             destination_begin < source_begin + buffer.bytes))
+            return STATUS_INVALID_PARAMETER;
     } else {
         if (command.magic != OSVGPU_WDDM_COMMAND_MAGIC ||
             command.version != OSVGPU_WDDM_COMMAND_VERSION ||
             command.size != sizeof(command) || command.operation != OSVGPU_WDDM_COMMAND_COPY_COLOR ||
-            !osvgpu_wddm_copy_surface(source, &src) ||
-            !osvgpu_wddm_copy_surface(destination, &dst) ||
-            src.rgba_order != dst.rgba_order || src.tiled == dst.tiled)
+            !osvgpu_wddm_copy_surface(source, &color_src) ||
+            !osvgpu_wddm_copy_surface(destination, &color_dst) ||
+            color_src.rgba_order != color_dst.rgba_order || color_src.tiled == color_dst.tiled)
             return STATUS_INVALID_PARAMETER;
     }
-    if (src.gpu_va == dst.gpu_va ||
-        osvgpu_encode_twod_rect(&src, &dst, command.source_x, command.source_y,
-            command.destination_x, command.destination_y, command.width,
-            command.height, 0, push, RTL_NUMBER_OF(push), &words) != OSVGPU_OK)
+    if (buffer_copy) {
+        if (buffer.bytes > OSVGPU_TWOD_BYTE_COPY_MAX ||
+            osvgpu_encode_twod_bytes(&src, &dst, buffer.source_offset,
+                buffer.destination_offset, buffer.bytes, push,
+                RTL_NUMBER_OF(push), &words) != OSVGPU_OK)
+            return STATUS_INVALID_PARAMETER;
+    } else if (osvgpu_encode_twod_rect(&color_src, &color_dst, command.source_x, command.source_y,
+        command.destination_x, command.destination_y, command.width,
+        command.height, 0, push, RTL_NUMBER_OF(push), &words) != OSVGPU_OK) {
         return STATUS_INVALID_PARAMETER;
+    }
     if (words * sizeof(ULONG) > args->DmaSize)
         return STATUS_GRAPHICS_INSUFFICIENT_DMA_BUFFER;
 

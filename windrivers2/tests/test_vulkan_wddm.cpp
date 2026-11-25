@@ -41,6 +41,21 @@ static bool fail_module_pin;
 static UINT module_pin_attempts;
 static unsigned char cpu_mapping[osvgpu_probe_buffer_bytes];
 struct device_allocator_state { UINT allocated, freed; };
+static bool buffer_api_mode, fail_buffer_destroy, invalid_buffer_destroy, partial_buffer_create;
+struct api_resource { D3DKMT_HANDLE handle; unsigned char *backing; UINT bytes; bool live; };
+static api_resource api_resources[64];
+static UINT api_resource_count;
+struct api_expected_copy { UINT source_offset, destination_offset, bytes; };
+static api_expected_copy api_expected_copies[16];
+static UINT api_expected_copy_count, api_expected_copy_index;
+
+static api_resource *find_api_resource(D3DKMT_HANDLE handle)
+{
+    for (UINT i = 0; i < api_resource_count; ++i)
+        if (api_resources[i].handle == handle && api_resources[i].live)
+            return &api_resources[i];
+    return nullptr;
+}
 
 static void test_empty_submissions(PFN_vkGetDeviceProcAddr gdpa,
     PFN_vkCreateDevice create_device_api, PFN_vkDestroyDevice destroy_device_api,
@@ -79,7 +94,8 @@ static void test_empty_submissions(PFN_vkGetDeviceProcAddr gdpa,
 static VKAPI_ATTR void *VKAPI_CALL device_allocate(void *context, size_t bytes,
     size_t alignment, VkSystemAllocationScope scope)
 {
-    assert(scope == VK_SYSTEM_ALLOCATION_SCOPE_DEVICE && alignment <= alignof(void *));
+    assert((scope == VK_SYSTEM_ALLOCATION_SCOPE_DEVICE ||
+        scope == VK_SYSTEM_ALLOCATION_SCOPE_OBJECT) && alignment <= alignof(void *));
     ++static_cast<device_allocator_state *>(context)->allocated;
     return std::malloc(bytes);
 }
@@ -154,6 +170,31 @@ static void check_backing(unsigned index, DWORD expected)
 
 static NTSTATUS APIENTRY create_allocation(D3DKMT_CREATEALLOCATION *args)
 {
+    if (buffer_api_mode) {
+        trace += 'B';
+        assert(args->hDevice == 22 && args->NumAllocations == 1 && api_resource_count < 64);
+        assert(!args->Flags.CreateResource && !args->Flags.CreateShared && !args->hResource);
+        auto &info = args->pAllocationInfo[0];
+        const auto *desc = static_cast<const osvgpu_umd_resource_desc *>(info.pPrivateDriverData);
+        assert(info.pSystemMem && desc && info.PrivateDriverDataSize == sizeof(*desc));
+        assert(desc->magic == OSVGPU_UMD_RESOURCE_MAGIC &&
+            desc->version == OSVGPU_UMD_RESOURCE_VERSION && desc->size == sizeof(*desc));
+        assert(desc->flags == OSVGPU_UMD_RESOURCE_BUFFER && !desc->format &&
+            desc->height == 1 && desc->width == desc->pitch &&
+            desc->allocation_bytes == desc->width && !(desc->width & 4095u));
+        assert(desc->user_address == reinterpret_cast<ULONG_PTR>(info.pSystemMem) &&
+            !(desc->user_address & 4095u));
+        const D3DKMT_HANDLE handle = static_cast<D3DKMT_HANDLE>(100 + api_resource_count);
+        api_resources[api_resource_count++] = api_resource{handle,
+            const_cast<unsigned char *>(static_cast<const unsigned char *>(info.pSystemMem)),
+            desc->allocation_bytes, true};
+        if (partial_buffer_create) {
+            info.hAllocation = handle;
+            return STATUS_ACCESS_DENIED;
+        }
+        info.hAllocation = handle;
+        return STATUS_SUCCESS;
+    }
     const bool second = trace.back() == 'S';
     const char step = second ? 'T' : 'S';
     trace += step;
@@ -182,6 +223,18 @@ static NTSTATUS APIENTRY destroy_allocation(const D3DKMT_DESTROYALLOCATION2 *arg
 {
     assert(args->hDevice == 22 && args->AllocationCount == 1 && !args->hResource);
     const auto allocation = *args->phAllocationList;
+    if (buffer_api_mode) {
+        trace += 'b';
+        auto *resource = find_api_resource(allocation);
+        assert(resource && args->Flags.SynchronousDestroy && !args->Flags.AssumeNotInUse);
+        MEMORY_BASIC_INFORMATION memory{};
+        assert(VirtualQuery(resource->backing, &memory, sizeof(memory)) &&
+            memory.State == MEM_COMMIT);
+        if (invalid_buffer_destroy) return STATUS_INVALID_HANDLE;
+        if (fail_buffer_destroy) return STATUS_DEVICE_BUSY;
+        resource->live = false;
+        return STATUS_SUCCESS;
+    }
     assert(allocation == 44 || allocation == 45);
     const char step = allocation == 44 ? 's' : 't';
     trace += step;
@@ -231,6 +284,34 @@ static NTSTATUS APIENTRY render(D3DKMT_RENDER *args)
     assert(active_command->magic == OSVGPU_WDDM_COMMAND_MAGIC &&
         active_command->version == OSVGPU_WDDM_COMMAND_VERSION);
     assert(active_command->size == sizeof(command) && active_command->operation == OSVGPU_WDDM_COMMAND_COPY_BUFFER);
+    if (buffer_api_mode) {
+        assert(!active_refs[0].Value && active_refs[1].Value == 1);
+        auto *source = find_api_resource(active_refs[0].hAllocation);
+        auto *destination = find_api_resource(active_refs[1].hAllocation);
+        assert(api_expected_copy_index < api_expected_copy_count);
+        const auto expected = api_expected_copies[api_expected_copy_index++];
+        assert(active_command->source_offset == expected.source_offset &&
+            active_command->destination_offset == expected.destination_offset &&
+            active_command->bytes == expected.bytes);
+        assert(source && destination && source->bytes >= active_command->source_offset +
+            active_command->bytes && destination->bytes >= active_command->destination_offset +
+            active_command->bytes);
+        if (simulate_ranged_copy)
+            std::memcpy(destination->backing + active_command->destination_offset,
+                source->backing + active_command->source_offset, active_command->bytes);
+        if (!render_round++) {
+            args->pNewCommandBuffer = &command_next;
+            args->pNewAllocationList = refs_next;
+        } else {
+            args->pNewCommandBuffer = &command_final;
+            args->pNewAllocationList = refs_final;
+        }
+        args->NewCommandBufferSize = short_next_buffers ? sizeof(command) - 1 : sizeof(command);
+        args->NewAllocationListSize = short_next_buffers ? 1 : 2;
+        active_command = static_cast<osvgpu_wddm_buffer_copy *>(args->pNewCommandBuffer);
+        active_refs = args->pNewAllocationList;
+        return STATUS_SUCCESS;
+    }
     assert(active_command->source_offset == expected_source_offset &&
         active_command->destination_offset == expected_destination_offset &&
         active_command->bytes == expected_copy_bytes);
@@ -355,6 +436,262 @@ static void test_free_command_arrays(PFN_vkGetDeviceProcAddr gdpa,
     destroy_pool(device,pool,nullptr);destroy_device_api(device,nullptr);
     check_backing(0,MEM_FREE);check_backing(1,MEM_FREE);
     std::puts("PASS FreeCommandBuffers null arrays, valid handle in each position, recording preservation and fresh allocation without backend work");
+}
+
+static void test_public_buffer_memory(PFN_vkGetInstanceProcAddr gipa,
+    PFN_vkGetDeviceProcAddr gdpa, PFN_vkCreateDevice create_device_api,
+    PFN_vkDestroyDevice destroy_device_api, VkInstance instance,
+    VkPhysicalDevice physical, const VkDeviceCreateInfo &device_info)
+{
+    const auto get_properties = reinterpret_cast<PFN_vkGetPhysicalDeviceProperties>(
+        gipa(instance, "vkGetPhysicalDeviceProperties"));
+    const auto get_memory_properties = reinterpret_cast<PFN_vkGetPhysicalDeviceMemoryProperties>(
+        gipa(instance, "vkGetPhysicalDeviceMemoryProperties"));
+    assert(get_properties && get_memory_properties);
+    VkPhysicalDeviceProperties properties{};
+    get_properties(physical, &properties);
+    assert(properties.limits.minMemoryMapAlignment == 64 &&
+        properties.limits.maxMemoryAllocationCount == 64);
+    VkPhysicalDeviceMemoryProperties memory_properties{};
+    get_memory_properties(physical, &memory_properties);
+    assert(memory_properties.memoryHeapCount == 1 && memory_properties.memoryHeaps[0].size ==
+        64ull * 1024 * 1024 && memory_properties.memoryHeaps[0].flags == 0 &&
+        memory_properties.memoryTypeCount == 1 &&
+        memory_properties.memoryTypes[0].heapIndex == 0 &&
+        memory_properties.memoryTypes[0].propertyFlags ==
+            (VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT));
+
+    trace.clear();
+    api_resource_count = 0;
+    api_expected_copy_count = api_expected_copy_index = 0;
+    buffer_api_mode = true;
+    VkDevice device{};
+    assert(create_device_api(physical, &device_info, nullptr, &device) == VK_SUCCESS &&
+        device && trace == "AQDC");
+
+    const auto create_buffer = reinterpret_cast<PFN_vkCreateBuffer>(gdpa(device, "vkCreateBuffer"));
+    const auto destroy_buffer = reinterpret_cast<PFN_vkDestroyBuffer>(gdpa(device, "vkDestroyBuffer"));
+    const auto get_requirements = reinterpret_cast<PFN_vkGetBufferMemoryRequirements>(
+        gdpa(device, "vkGetBufferMemoryRequirements"));
+    const auto allocate_memory = reinterpret_cast<PFN_vkAllocateMemory>(gdpa(device, "vkAllocateMemory"));
+    const auto free_memory = reinterpret_cast<PFN_vkFreeMemory>(gdpa(device, "vkFreeMemory"));
+    const auto bind_memory = reinterpret_cast<PFN_vkBindBufferMemory>(gdpa(device, "vkBindBufferMemory"));
+    const auto map_memory = reinterpret_cast<PFN_vkMapMemory>(gdpa(device, "vkMapMemory"));
+    const auto unmap_memory = reinterpret_cast<PFN_vkUnmapMemory>(gdpa(device, "vkUnmapMemory"));
+    const auto flush = reinterpret_cast<PFN_vkFlushMappedMemoryRanges>(
+        gdpa(device, "vkFlushMappedMemoryRanges"));
+    const auto invalidate = reinterpret_cast<PFN_vkInvalidateMappedMemoryRanges>(
+        gdpa(device, "vkInvalidateMappedMemoryRanges"));
+    const auto get_queue = reinterpret_cast<PFN_vkGetDeviceQueue>(gdpa(device, "vkGetDeviceQueue"));
+    const auto create_pool = reinterpret_cast<PFN_vkCreateCommandPool>(
+        gdpa(device, "vkCreateCommandPool"));
+    const auto destroy_pool = reinterpret_cast<PFN_vkDestroyCommandPool>(
+        gdpa(device, "vkDestroyCommandPool"));
+    const auto allocate_commands = reinterpret_cast<PFN_vkAllocateCommandBuffers>(
+        gdpa(device, "vkAllocateCommandBuffers"));
+    const auto begin = reinterpret_cast<PFN_vkBeginCommandBuffer>(gdpa(device, "vkBeginCommandBuffer"));
+    const auto reset_buffer = reinterpret_cast<PFN_vkResetCommandBuffer>(
+        gdpa(device, "vkResetCommandBuffer"));
+    const auto copy = reinterpret_cast<PFN_vkCmdCopyBuffer>(gdpa(device, "vkCmdCopyBuffer"));
+    const auto end = reinterpret_cast<PFN_vkEndCommandBuffer>(gdpa(device, "vkEndCommandBuffer"));
+    const auto submit = reinterpret_cast<PFN_vkQueueSubmit>(gdpa(device, "vkQueueSubmit"));
+    assert(create_buffer && destroy_buffer && get_requirements && allocate_memory && free_memory &&
+        bind_memory && map_memory && unmap_memory && flush && invalidate && get_queue &&
+        create_pool && destroy_pool && allocate_commands && begin && reset_buffer && copy && end && submit);
+    const char *device_commands[] = {"vkCreateBuffer", "vkDestroyBuffer",
+        "vkGetBufferMemoryRequirements", "vkAllocateMemory", "vkFreeMemory",
+        "vkBindBufferMemory", "vkMapMemory", "vkUnmapMemory",
+        "vkFlushMappedMemoryRanges", "vkInvalidateMappedMemoryRanges"};
+    for (const char *name : device_commands)
+        assert(gipa(instance, name) == gdpa(device, name));
+
+    VkBufferCreateInfo buffer_info{};
+    buffer_info.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+    buffer_info.size = 70000;
+    buffer_info.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+    buffer_info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    VkBuffer source{}, destination{};
+    assert(create_buffer(device, &buffer_info, nullptr, &source) == VK_SUCCESS && source);
+    assert(create_buffer(device, &buffer_info, nullptr, &destination) == VK_SUCCESS && destination);
+    VkBufferCreateInfo unsupported = buffer_info;
+    unsupported.usage |= VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+    VkBuffer rejected{};
+    assert(create_buffer(device, &unsupported, nullptr, &rejected) ==
+        VK_ERROR_FEATURE_NOT_PRESENT && !rejected);
+    unsupported = buffer_info;
+    unsupported.size = 16ull * 1024 * 1024 + 1;
+    assert(create_buffer(device, &unsupported, nullptr, &rejected) ==
+        VK_ERROR_OUT_OF_DEVICE_MEMORY && !rejected);
+
+    VkMemoryRequirements requirements{};
+    get_requirements(device, source, &requirements);
+    assert(requirements.size == 73728 && requirements.alignment == 4096 &&
+        requirements.memoryTypeBits == 1);
+    VkMemoryAllocateInfo allocation_info{};
+    allocation_info.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+    allocation_info.allocationSize = requirements.size * 2;
+    allocation_info.memoryTypeIndex = 0;
+    VkDeviceMemory memory{};
+    device_allocator_state callbacks_state{};
+    VkAllocationCallbacks callbacks{};
+    callbacks.pUserData = &callbacks_state;
+    callbacks.pfnAllocation = device_allocate;
+    callbacks.pfnFree = device_free;
+    assert(allocate_memory(device, &allocation_info, &callbacks, &memory) == VK_SUCCESS && memory);
+    VkMemoryAllocateInfo over_heap = allocation_info;
+    over_heap.allocationSize = 64ull * 1024 * 1024 + 1;
+    VkDeviceMemory rejected_memory{};
+    assert(allocate_memory(device, &over_heap, &callbacks, &rejected_memory) ==
+        VK_ERROR_OUT_OF_DEVICE_MEMORY && !rejected_memory);
+    assert(bind_memory(device, source, memory, 1) == VK_ERROR_MEMORY_MAP_FAILED);
+    VkBuffer partial{};
+    assert(create_buffer(device, &buffer_info, &callbacks, &partial) == VK_SUCCESS && partial);
+    partial_buffer_create = true;
+    const UINT before_partial = api_resource_count;
+    assert(bind_memory(device, partial, memory, 0) == VK_ERROR_OUT_OF_DEVICE_MEMORY);
+    partial_buffer_create = false;
+    assert(api_resource_count == before_partial + 1 && !api_resources[before_partial].live);
+    destroy_buffer(device, partial, &callbacks);
+    assert(bind_memory(device, source, memory, 0) == VK_SUCCESS);
+    assert(bind_memory(device, source, memory, 0) == VK_ERROR_MEMORY_MAP_FAILED);
+    assert(bind_memory(device, destination, memory, requirements.size) == VK_SUCCESS);
+
+    VkMappedMemoryRange range{};
+    range.sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE;
+    range.memory = memory;
+    range.offset = 37;
+    range.size = 64;
+    void *mapped = nullptr;
+    assert(map_memory(device, memory, 37, VK_WHOLE_SIZE, 0, &mapped) == VK_SUCCESS && mapped);
+    assert((reinterpret_cast<uintptr_t>(mapped) - 37) % properties.limits.minMemoryMapAlignment == 0);
+    void *double_map = nullptr;
+    assert(map_memory(device, memory, 0, 1, 0, &double_map) == VK_ERROR_MEMORY_MAP_FAILED && !double_map);
+    assert(flush(device, 1, &range) == VK_SUCCESS && invalidate(device, 1, &range) == VK_SUCCESS);
+    range.offset = 0;
+    range.size = 1;
+    assert(flush(device, 1, &range) == VK_ERROR_MEMORY_MAP_FAILED);
+    unmap_memory(device, memory);
+    assert(map_memory(device, memory, 0, VK_WHOLE_SIZE, 0, &mapped) == VK_SUCCESS && mapped);
+    auto *base = static_cast<unsigned char *>(mapped);
+    for (size_t i = 0; i < 73728; ++i) base[i] = static_cast<unsigned char>((i * 37 + 11) & 0xff);
+    std::memset(base + 73728, 0xcc, 73728);
+    unmap_memory(device, memory);
+
+    VkCommandPoolCreateInfo pool_info{};
+    pool_info.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
+    pool_info.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
+    VkCommandPool pool{};
+    assert(create_pool(device, &pool_info, nullptr, &pool) == VK_SUCCESS && pool);
+    VkCommandBufferAllocateInfo command_info{};
+    command_info.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+    command_info.commandPool = pool;
+    command_info.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+    command_info.commandBufferCount = 1;
+    VkCommandBuffer command{};
+    assert(allocate_commands(device, &command_info, &command) == VK_SUCCESS && command);
+    VkCommandBufferBeginInfo begin_info{};
+    begin_info.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+    assert(begin(command, &begin_info) == VK_SUCCESS);
+    const VkBufferCopy overlapping{100, 102, 3};
+    copy(command, source, source, 1, &overlapping);
+    assert(end(command) == VK_ERROR_INITIALIZATION_FAILED);
+    assert(reset_buffer(command, 0) == VK_SUCCESS);
+    assert(begin(command, &begin_info) == VK_SUCCESS);
+    const VkBufferCopy regions[] = {{1, 5, 3}, {1000, 2000, 65480}};
+    copy(command, source, destination, 2, regions);
+    const VkBufferCopy self_disjoint{68000, 69000, 3};
+    copy(command, source, source, 1, &self_disjoint);
+    assert(end(command) == VK_SUCCESS);
+    VkSubmitInfo submit_info{};
+    submit_info.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+    submit_info.commandBufferCount = 1;
+    submit_info.pCommandBuffers = &command;
+    VkQueue queue{};
+    get_queue(device, 0, 0, &queue);
+    assert(queue);
+    api_expected_copies[0] = {1, 5, 3};
+    api_expected_copies[1] = {1000, 2000, 65472};
+    api_expected_copies[2] = {66472, 67472, 8};
+    api_expected_copies[3] = {68000, 69000, 3};
+    api_expected_copy_count = 4;
+    api_expected_copy_index = 0;
+    simulate_ranged_copy = true;
+    assert(submit(queue, 1, &submit_info, VK_NULL_HANDLE) == VK_SUCCESS);
+    assert(api_expected_copy_index == api_expected_copy_count);
+    simulate_ranged_copy = false;
+    assert(map_memory(device, memory, 0, VK_WHOLE_SIZE, 0, &mapped) == VK_SUCCESS && mapped);
+    base = static_cast<unsigned char *>(mapped);
+    for (size_t i = 0; i < 73728; ++i) {
+        const unsigned char expected = (i >= 5 && i < 8) ?
+            static_cast<unsigned char>(((i - 5 + 1) * 37 + 11) & 0xff) :
+            i >= 2000 && i < 67480 ?
+            static_cast<unsigned char>(((i - 2000 + 1000) * 37 + 11) & 0xff) : 0xcc;
+        assert(base[73728 + i] == expected);
+    }
+    assert(base[69000] == static_cast<unsigned char>((68000 * 37 + 11) & 0xff) &&
+        base[69001] == static_cast<unsigned char>((68001 * 37 + 11) & 0xff) &&
+        base[69002] == static_cast<unsigned char>((68002 * 37 + 11) & 0xff));
+    unmap_memory(device, memory);
+
+    destroy_buffer(device, source, &callbacks);
+    MEMORY_BASIC_INFORMATION page{};
+    assert(VirtualQuery(base, &page, sizeof(page)) && page.State == MEM_COMMIT);
+    assert(map_memory(device, memory, 0, VK_WHOLE_SIZE, 0, &mapped) == VK_SUCCESS && mapped);
+    base = static_cast<unsigned char *>(mapped);
+    assert(base[1] == static_cast<unsigned char>((1 * 37 + 11) & 0xff) &&
+        base[69000] == static_cast<unsigned char>((68000 * 37 + 11) & 0xff));
+    unmap_memory(device, memory);
+    VkBuffer replacement{};
+    assert(create_buffer(device, &buffer_info, &callbacks, &replacement) == VK_SUCCESS && replacement);
+    assert(bind_memory(device, replacement, memory, 0) == VK_SUCCESS);
+    assert(map_memory(device, memory, 0, VK_WHOLE_SIZE, 0, &mapped) == VK_SUCCESS && mapped);
+    base = static_cast<unsigned char *>(mapped);
+    assert(base[1] == static_cast<unsigned char>((1 * 37 + 11) & 0xff));
+
+    /* A failed synchronous destroy keeps the allocation and mapped pages alive. */
+    fail_buffer_destroy = true;
+    destroy_buffer(device, replacement, &callbacks);
+    free_memory(device, memory, &callbacks);
+    assert(map_memory(device, memory, 0, 1, 0, &double_map) == VK_ERROR_MEMORY_MAP_FAILED);
+    assert(VirtualQuery(base, &page, sizeof(page)) && page.State == MEM_COMMIT);
+    fail_buffer_destroy = false;
+    api_expected_copy_count = api_expected_copy_index = 0;
+    assert(submit(queue, 0, nullptr, VK_NULL_HANDLE) == VK_SUCCESS);
+    destroy_buffer(device, destination, &callbacks);
+    assert(VirtualQuery(base, &page, sizeof(page)) && page.State == MEM_FREE);
+    destroy_pool(device, pool, nullptr);
+    destroy_device_api(device, nullptr);
+    assert(callbacks_state.allocated == callbacks_state.freed && api_resource_count == 4);
+    for (UINT i = 0; i < api_resource_count; ++i) assert(!api_resources[i].live);
+
+    /* A destroy failure survives VkDevice destruction until a retry can prove
+     * synchronous release; both the KMT parent and user pages stay retained. */
+    trace.clear();
+    VkDevice pending_device{};
+    assert(create_device_api(physical, &device_info, nullptr, &pending_device) == VK_SUCCESS);
+    buffer_info.size = 4096;
+    VkBuffer pending_buffer{};
+    assert(create_buffer(pending_device, &buffer_info, &callbacks, &pending_buffer) == VK_SUCCESS);
+    VkMemoryAllocateInfo pending_info{};
+    pending_info.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+    pending_info.allocationSize = 4096;
+    VkDeviceMemory pending_memory{};
+    assert(allocate_memory(pending_device, &pending_info, &callbacks, &pending_memory) == VK_SUCCESS);
+    assert(bind_memory(pending_device, pending_buffer, pending_memory, 0) == VK_SUCCESS);
+    assert(map_memory(pending_device, pending_memory, 0, VK_WHOLE_SIZE, 0, &mapped) == VK_SUCCESS);
+    void *pending_base = mapped;
+    invalid_buffer_destroy = true;
+    destroy_buffer(pending_device, pending_buffer, &callbacks);
+    free_memory(pending_device, pending_memory, &callbacks);
+    destroy_device_api(pending_device, nullptr);
+    assert(VirtualQuery(pending_base, &page, sizeof(page)) && page.State == MEM_COMMIT);
+    invalid_buffer_destroy = false;
+    VkDevice retry_device{};
+    assert(create_device_api(physical, &device_info, nullptr, &retry_device) == VK_SUCCESS);
+    assert(VirtualQuery(pending_base, &page, sizeof(page)) && page.State == MEM_FREE);
+    destroy_device_api(retry_device, nullptr);
+    buffer_api_mode = false;
+    std::puts("PASS public Vulkan memory/buffer entrypoints: truthful coherent heap, nonzero map offset, exact shared-allocation and in-place byte copies, 3-byte guards, chunking, lifetime and retry retention");
 }
 
 int main()
@@ -574,6 +911,11 @@ int main()
     device_info.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
     device_info.queueCreateInfoCount = 1;
     device_info.pQueueCreateInfos = &queue_info;
+    const auto destroy_device_for_memory = reinterpret_cast<PFN_vkDestroyDevice>(
+        gipa(instance, "vkDestroyDevice"));
+    assert(destroy_device_for_memory);
+    test_public_buffer_memory(gipa, gdpa, create_device_api, destroy_device_for_memory,
+        instance, physical, device_info);
     VkDevice vk_device{};
     queue_info.queueFamilyIndex = 1;
     assert(create_device_api(physical, &device_info, nullptr, &vk_device) ==
@@ -589,6 +931,7 @@ int main()
     device_callbacks.pfnAllocation = device_allocate;
     device_callbacks.pfnFree = device_free;
     trace.clear();
+    module_pin_attempts = 0;
     fail_module_pin = true;
     assert(create_device_api(physical, &device_info, &device_callbacks, &vk_device) ==
         VK_ERROR_INITIALIZATION_FAILED && !vk_device && trace.empty() &&

@@ -662,15 +662,20 @@ static void vulkan_buffer_copy(void)
         OSVGPU_WDDM_COMMAND_MAGIC, OSVGPU_WDDM_COMMAND_VERSION, sizeof(copy),
         OSVGPU_WDDM_COMMAND_COPY_BUFFER, 64, 128, 256,
     };
-    MDL pages[2] = {{.ByteCount = OSVGPU_VULKAN_COPY_PAGE_BYTES},
-                    {.ByteCount = OSVGPU_VULKAN_COPY_PAGE_BYTES}};
+    MDL pages[2] = {{.ByteCount = 8192}, {.ByteCount = 8192}};
     osvgpu_wddm_allocation buffers[2] = {
         {.magic = OSVGPU_WDDM_ALLOCATION_MAGIC, .backing_mdl = &pages[0],
+         .backing_system_address = (PVOID)(ULONG_PTR)0x100000,
          .gpu_virtual_address = 0x3200000000ull,
-         .desc = {.flags = OSVGPU_UMD_RESOURCE_BUFFER, .allocation_bytes = OSVGPU_VULKAN_COPY_PAGE_BYTES}},
+         .desc = {.width = 8192, .height = 1, .pitch = 8192,
+             .flags = OSVGPU_UMD_RESOURCE_BUFFER, .allocation_bytes = 8192,
+             .user_address = 0x100000}},
         {.magic = OSVGPU_WDDM_ALLOCATION_MAGIC, .backing_mdl = &pages[1],
+         .backing_system_address = (PVOID)(ULONG_PTR)0x200000,
          .gpu_virtual_address = 0x3300000000ull,
-         .desc = {.flags = OSVGPU_UMD_RESOURCE_BUFFER, .allocation_bytes = OSVGPU_VULKAN_COPY_PAGE_BYTES}},
+         .desc = {.width = 8192, .height = 1, .pitch = 8192,
+             .flags = OSVGPU_UMD_RESOURCE_BUFFER, .allocation_bytes = 8192,
+             .user_address = 0x200000}},
     };
     DXGK_ALLOCATIONLIST list[2] = {{.hDeviceSpecificAllocation = &buffers[0]},
         {.hDeviceSpecificAllocation = &buffers[1], .WriteOperation = 1}};
@@ -695,15 +700,64 @@ static void vulkan_buffer_copy(void)
     check_render_failure(&args, STATUS_INVALID_PARAMETER);
     list[1].WriteOperation = 1;
     list[1].hDeviceSpecificAllocation = &buffers[0];
+    copy.destination_offset = 512;
+    args.pDmaBuffer = p->dma;
+    args.DmaSize = sizeof(p->dma);
+    memset(p->dma, 0xa5, sizeof(p->dma));
+    CHECK(osvgpu_wddm_render_clear(&context, &args) == STATUS_SUCCESS);
+    CHECK(p->private.dma_bytes == OSVGPU_TWOD_COPY_DWORDS * sizeof(ULONG));
+    const osvgpu_twod_buffer alias = { .gpu_va = buffers[0].gpu_virtual_address,
+        .allocation_bytes = buffers[0].desc.allocation_bytes };
+    size_t alias_words = 0;
+    CHECK(osvgpu_encode_twod_bytes(&alias, &alias, 64, 512, 256, p->expected,
+        RTL_NUMBER_OF(p->expected), &alias_words) == OSVGPU_OK);
+    CHECK(p->private.dma_bytes == alias_words * sizeof(ULONG) &&
+        !memcmp(p->dma, p->expected, p->private.dma_bytes) &&
+        p->dma[alias_words] == 0xa5a5a5a5);
+    copy.destination_offset = 128;
+    copy.destination_offset = 100;
+    args.pDmaBuffer = p->dma;
+    memset(p->dma, 0x6b, sizeof(p->dma));
     check_render_failure(&args, STATUS_INVALID_PARAMETER);
+    copy.destination_offset = 128;
     list[1].hDeviceSpecificAllocation = &buffers[1];
+    buffers[1].desc.user_address = 0x102000;
+    copy.source_offset = 1;
+    copy.destination_offset = 5;
+    copy.bytes = 3;
+    args.pDmaBuffer = p->dma;
+    args.DmaSize = sizeof(p->dma);
+    memset(p->dma, 0xa5, sizeof(p->dma));
+    CHECK(osvgpu_wddm_render_clear(&context, &args) == STATUS_SUCCESS);
+    osvgpu_twod_buffer byte_source = { .gpu_va = buffers[0].gpu_virtual_address,
+        .allocation_bytes = buffers[0].desc.allocation_bytes };
+    osvgpu_twod_buffer byte_destination = { .gpu_va = buffers[1].gpu_virtual_address,
+        .allocation_bytes = buffers[1].desc.allocation_bytes };
+    size_t byte_words = 0;
+    CHECK(osvgpu_encode_twod_bytes(&byte_source, &byte_destination, 1, 5, 3,
+        p->expected, RTL_NUMBER_OF(p->expected), &byte_words) == OSVGPU_OK);
+    CHECK(p->private.dma_bytes == byte_words * sizeof(ULONG) &&
+        !memcmp(p->dma, p->expected, p->private.dma_bytes) &&
+        p->dma[byte_words] == 0xa5a5a5a5);
+    buffers[1].desc.user_address = 0x100000;
+    copy.source_offset = 0;
+    copy.destination_offset = 0;
+    args.pDmaBuffer = p->dma;
+    memset(p->dma, 0x6b, sizeof(p->dma));
+    check_render_failure(&args, STATUS_INVALID_PARAMETER);
+    buffers[1].desc.user_address = 0x102000;
+    copy.source_offset = 64;
+    copy.destination_offset = 128;
+    copy.bytes = 256;
     --pages[1].ByteCount;
     check_render_failure(&args, STATUS_INVALID_PARAMETER);
     ++pages[1].ByteCount;
-    ++copy.bytes;
+    copy.source_offset = 8191;
+    copy.bytes = 2;
     check_render_failure(&args, STATUS_INVALID_PARAMETER);
-    --copy.bytes;
-    copy.destination_offset = OSVGPU_VULKAN_COPY_PAGE_BYTES - 4;
+    copy.source_offset = 64;
+    copy.bytes = 256;
+    copy.destination_offset = 8192 - 4;
     check_render_failure(&args, STATUS_INVALID_PARAMETER);
     copy.destination_offset = 128;
     args.MultipassOffset = 1;
@@ -719,13 +773,12 @@ static void vulkan_buffer_copy(void)
     check_render_failure(&args, twod_status);
     twod_status = STATUS_SUCCESS;
 
-    const osvgpu_twod_surface source = { .gpu_va = buffers[0].gpu_virtual_address,
-        .pitch = OSVGPU_VULKAN_COPY_PAGE_BYTES, .width = OSVGPU_VULKAN_COPY_PAGE_BYTES / 4,
-        .height = 1, .rgba_order = 1, .backing_bytes = OSVGPU_VULKAN_COPY_PAGE_BYTES };
-    osvgpu_twod_surface destination = source;
+    const osvgpu_twod_buffer source = { .gpu_va = buffers[0].gpu_virtual_address,
+        .allocation_bytes = buffers[0].desc.allocation_bytes };
+    osvgpu_twod_buffer destination = source;
     destination.gpu_va = buffers[1].gpu_virtual_address;
     size_t words;
-    CHECK(osvgpu_encode_twod_rect(&source, &destination, 16, 0, 32, 0, 64, 1, 0,
+    CHECK(osvgpu_encode_twod_bytes(&source, &destination, 64, 128, 256,
         p->expected, RTL_NUMBER_OF(p->expected), &words) == OSVGPU_OK);
     p->bytes = (ULONG)(words * sizeof(ULONG));
     args.DmaSize = p->bytes;

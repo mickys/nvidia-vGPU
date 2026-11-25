@@ -33,6 +33,7 @@ static inline bool osvgpu_wddm_candidate(const DXGI_ADAPTER_DESC1 &desc, LUID lu
 }
 
 static constexpr UINT osvgpu_probe_buffer_bytes = OSVGPU_VULKAN_COPY_PAGE_BYTES;
+static constexpr UINT osvgpu_wddm_max_buffer_bytes = 16u * 1024u * 1024u;
 
 static inline NTSTATUS osvgpu_create_probe_buffer(D3DKMT_HANDLE device, void *backing,
     D3DKMT_HANDLE &handle, bool &owned, const osvgpu_wddm_calls &calls)
@@ -63,6 +64,61 @@ static inline NTSTATUS osvgpu_create_probe_buffer(D3DKMT_HANDLE device, void *ba
     owned = true;
     handle = info.hAllocation;
     return handle ? STATUS_SUCCESS : STATUS_INVALID_HANDLE;
+}
+
+/* Create a real buffer allocation over one page-aligned, page-sized backing
+ * range. The fixed probe helper above intentionally remains 4096 bytes. */
+static inline NTSTATUS osvgpu_create_wddm_buffer(D3DKMT_HANDLE device, void *backing,
+    UINT bytes, D3DKMT_HANDLE &handle, bool &owned, const osvgpu_wddm_calls &calls)
+{
+    handle = 0;
+    owned = false;
+    if (!device || !backing || !bytes || (bytes & 4095u) ||
+        (reinterpret_cast<ULONG_PTR>(backing) & 4095u) ||
+        bytes > osvgpu_wddm_max_buffer_bytes)
+        return STATUS_INVALID_PARAMETER;
+    osvgpu_umd_resource_desc desc{};
+    desc.magic = OSVGPU_UMD_RESOURCE_MAGIC;
+    desc.version = OSVGPU_UMD_RESOURCE_VERSION;
+    desc.size = sizeof(desc);
+    desc.width = bytes;
+    desc.height = 1;
+    desc.pitch = bytes;
+    desc.flags = OSVGPU_UMD_RESOURCE_BUFFER;
+    desc.allocation_bytes = bytes;
+    desc.user_address = reinterpret_cast<ULONG_PTR>(backing);
+
+    D3DDDI_ALLOCATIONINFO info{};
+    info.pSystemMem = backing;
+    info.pPrivateDriverData = &desc;
+    info.PrivateDriverDataSize = sizeof(desc);
+
+    D3DKMT_CREATEALLOCATION create{};
+    create.hDevice = device;
+    create.NumAllocations = 1;
+    create.pAllocationInfo = &info;
+    const NTSTATUS status = calls.create_allocation(&create);
+    if (info.hAllocation) {
+        handle = info.hAllocation;
+        owned = true;
+    }
+    if (status < 0)
+        return status;
+    if (!owned) return STATUS_INVALID_HANDLE;
+    return STATUS_SUCCESS;
+}
+
+static inline NTSTATUS osvgpu_destroy_wddm_buffer(D3DKMT_HANDLE device,
+    D3DKMT_HANDLE allocation, const osvgpu_wddm_calls &calls)
+{
+    if (!device || !allocation)
+        return STATUS_INVALID_PARAMETER;
+    D3DKMT_DESTROYALLOCATION2 destroy{};
+    destroy.hDevice = device;
+    destroy.phAllocationList = &allocation;
+    destroy.AllocationCount = 1;
+    destroy.Flags.SynchronousDestroy = 1;
+    return calls.destroy_allocation(&destroy);
 }
 
 static inline void osvgpu_record_cleanup(NTSTATUS &status, NTSTATUS cleanup)
@@ -217,6 +273,71 @@ static inline NTSTATUS osvgpu_submit_wddm_copy(osvgpu_wddm_probe_state &state,
         state.command_buffer_bytes = render.NewCommandBufferSize;
         state.allocation_list = render.pNewAllocationList;
         state.allocation_list_size = render.NewAllocationListSize;
+    }
+    if (status == STATUS_SUCCESS) {
+        D3DKMT_SIGNALSYNCHRONIZATIONOBJECTFROMGPU2 signal{};
+        signal.BroadcastContextCount = 1;
+        signal.BroadcastContextArray = &state.context;
+        signal.Flags.EnqueueCpuEvent = 1;
+        signal.CpuEventHandle = event;
+        status = calls.signal(&signal);
+    }
+    if (status == STATUS_SUCCESS) {
+        const DWORD wait = WaitForSingleObject(event, 2000);
+        if (wait != WAIT_OBJECT_0)
+            status = wait == WAIT_TIMEOUT ? STATUS_IO_TIMEOUT : STATUS_UNSUCCESSFUL;
+    }
+    CloseHandle(event);
+    return status;
+}
+
+/* General buffer path: handles and byte extents come from real VkBuffer
+ * bindings. Unlike the discovery probe, this does not assume two 4096-byte
+ * slots and permits identical allocation handles when the KMD validates the
+ * accessed byte ranges as disjoint. */
+static inline NTSTATUS osvgpu_submit_wddm_buffer_copy(osvgpu_wddm_probe_state &state,
+    const osvgpu_wddm_calls &calls, D3DKMT_HANDLE source, UINT source_bytes,
+    D3DKMT_HANDLE destination, UINT destination_bytes, UINT source_offset,
+    UINT destination_offset, UINT bytes)
+{
+    if (!source || !destination || !bytes || source_offset > source_bytes ||
+        destination_offset > destination_bytes || bytes > source_bytes - source_offset ||
+        bytes > destination_bytes - destination_offset)
+        return STATUS_INVALID_PARAMETER;
+    if (!state.context || !state.command_buffer ||
+        state.command_buffer_bytes < sizeof(osvgpu_wddm_buffer_copy) ||
+        !state.allocation_list || state.allocation_list_size < 2)
+        return STATUS_NOT_SUPPORTED;
+    const osvgpu_wddm_buffer_copy copy{
+        OSVGPU_WDDM_COMMAND_MAGIC, OSVGPU_WDDM_COMMAND_VERSION,
+        sizeof(osvgpu_wddm_buffer_copy), OSVGPU_WDDM_COMMAND_COPY_BUFFER,
+        source_offset, destination_offset, bytes
+    };
+    HANDLE event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    if (!event)
+        return STATUS_UNSUCCESSFUL;
+    std::memcpy(state.command_buffer, &copy, sizeof(copy));
+    state.allocation_list[0] = {};
+    state.allocation_list[0].hAllocation = source;
+    state.allocation_list[1] = {};
+    state.allocation_list[1].hAllocation = destination;
+    state.allocation_list[1].WriteOperation = 1;
+
+    D3DKMT_RENDER render{};
+    render.hContext = state.context;
+    render.CommandLength = sizeof(copy);
+    render.AllocationCount = 2;
+    render.NewCommandBufferSize = sizeof(copy);
+    render.NewAllocationListSize = 2;
+    NTSTATUS status = calls.render(&render);
+    if (status == STATUS_SUCCESS) {
+        state.command_buffer = render.pNewCommandBuffer;
+        state.command_buffer_bytes = render.NewCommandBufferSize;
+        state.allocation_list = render.pNewAllocationList;
+        state.allocation_list_size = render.NewAllocationListSize;
+        if (!state.command_buffer || state.command_buffer_bytes < sizeof(copy) ||
+            !state.allocation_list || state.allocation_list_size < 2)
+            status = STATUS_INVALID_HANDLE;
     }
     if (status == STATUS_SUCCESS) {
         D3DKMT_SIGNALSYNCHRONIZATIONOBJECTFROMGPU2 signal{};

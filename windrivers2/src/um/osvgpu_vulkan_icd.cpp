@@ -43,6 +43,15 @@ struct VkInstance_T {
 
 #ifdef _WIN32
 struct VkDevice_T;
+struct VkBuffer_T;
+struct VkDeviceMemory_T;
+struct VkRecordedCopy {
+    VkRecordedCopy *next;
+    VkBuffer source;
+    VkBuffer destination;
+    uint32_t region_count;
+    VkBufferCopy *regions;
+};
 struct VkQueue_T {
     VK_LOADER_DATA loader;
     VkDevice_T *owner;
@@ -50,11 +59,31 @@ struct VkQueue_T {
 };
 struct osvgpu_transfer_owner {
     osvgpu_wddm_probe_state backend;
+    VkBuffer_T *pending_buffers;
     osvgpu_transfer_owner *next;
 };
 struct VkBuffer_T {
     VkDevice_T *owner;
     uint32_t slot;
+    VkBuffer_T *next;
+    VkDeviceMemory memory;
+    VkDeviceSize memory_offset;
+    VkDeviceSize size;
+    VkBufferUsageFlags usage;
+    D3DKMT_HANDLE allocation;
+    VkAllocationCallbacks allocator;
+    bool live, destroy_requested;
+};
+struct VkDeviceMemory_T {
+    VkDevice_T *owner;
+    VkDeviceMemory_T *next;
+    void *backing;
+    VkDeviceSize size;
+    VkDeviceSize committed_size;
+    VkDeviceSize mapped_offset, mapped_size;
+    uint32_t buffer_refs;
+    VkAllocationCallbacks allocator;
+    bool mapped, freed, owns_backing;
 };
 struct VkCommandPool_T {
     VkDevice_T *owner;
@@ -67,8 +96,7 @@ struct VkCommandBuffer_T {
     VkDevice_T *owner;
     bool live, bad_command;
     osvgpu_command_state state;
-    VkBuffer source, destination;
-    VkBufferCopy copy;
+    VkRecordedCopy *copies;
 };
 struct VkDevice_T {
     VK_LOADER_DATA loader;
@@ -77,6 +105,11 @@ struct VkDevice_T {
     osvgpu_transfer_owner *transfer;
     VkQueue_T queue;
     VkBuffer_T buffers[2];
+    VkDeviceMemory_T fixture_memories[2];
+    VkBuffer_T *owned_buffers;
+    VkDeviceMemory_T *memories;
+    uint32_t memory_allocation_count;
+    VkDeviceSize allocated_memory_bytes;
     VkCommandPool_T command_pool;
     VkCommandBuffer_T command_buffer;
     bool lost;
@@ -115,14 +148,126 @@ static const osvgpu_wddm_calls &transfer_calls()
 #endif
 }
 
+template <typename T>
+static T *allocate_vulkan_object(const VkAllocationCallbacks *allocator,
+    VkSystemAllocationScope scope)
+{
+    void *storage = allocator
+        ? allocator->pfnAllocation(allocator->pUserData, sizeof(T), alignof(T), scope)
+        : std::malloc(sizeof(T));
+    return storage ? new (storage) T{} : nullptr;
+}
+
+template <typename T>
+static void free_vulkan_object(T *object, const VkAllocationCallbacks &allocator)
+{
+    if (!object) return;
+    const auto free_callback = allocator.pfnFree;
+    void *const user_data = allocator.pUserData;
+    object->~T();
+    if (free_callback) free_callback(user_data, object);
+    else std::free(object);
+}
+
+static bool valid_object_allocator(const VkAllocationCallbacks *allocator)
+{
+    return !allocator || (allocator->pfnAllocation && allocator->pfnFree);
+}
+
+static void unlink_memory(VkDevice device, VkDeviceMemory memory)
+{
+    if (!device || !memory) return;
+    auto **link = &device->memories;
+    while (*link && *link != memory) link = &(*link)->next;
+    if (*link == memory) *link = memory->next;
+    memory->next = nullptr;
+}
+
+static void release_memory_object(VkDeviceMemory memory)
+{
+    if (!memory) return;
+    if (memory->owner) {
+        VkDevice device = memory->owner;
+        unlink_memory(device, memory);
+        if (memory->committed_size <= device->allocated_memory_bytes)
+            device->allocated_memory_bytes -= memory->committed_size;
+        else
+            device->allocated_memory_bytes = 0;
+        if (!memory->freed && device->memory_allocation_count)
+            --device->memory_allocation_count;
+    }
+    if (memory->backing && memory->owns_backing)
+        VirtualFree(memory->backing, 0, MEM_RELEASE);
+    free_vulkan_object(memory, memory->allocator);
+}
+
+static void release_memory_if_unused(VkDeviceMemory memory)
+{
+    if (!memory || !memory->freed || memory->buffer_refs) return;
+    if (memory->owner) unlink_memory(memory->owner, memory);
+    release_memory_object(memory);
+}
+
+static void release_buffer_object(VkBuffer buffer)
+{
+    if (!buffer) return;
+    VkDeviceMemory memory = buffer->memory;
+    if (memory && memory->buffer_refs) --memory->buffer_refs;
+    const VkAllocationCallbacks allocator = buffer->allocator;
+    free_vulkan_object(buffer, allocator);
+    release_memory_if_unused(memory);
+}
+
+static void retry_pending_buffer_destroys(osvgpu_transfer_owner *owner)
+{
+    if (!owner) return;
+    auto **link = &owner->pending_buffers;
+    while (*link) {
+        VkBuffer buffer = *link;
+        const NTSTATUS status = osvgpu_destroy_wddm_buffer(owner->backend.device,
+            buffer->allocation, transfer_calls());
+        if (status != STATUS_SUCCESS) {
+            link = &buffer->next;
+            continue;
+        }
+        *link = buffer->next;
+        buffer->allocation = 0;
+        release_buffer_object(buffer);
+    }
+}
+
+static void retry_device_buffer_destroys(VkDevice device)
+{
+    auto **link = &device->owned_buffers;
+    while (*link) {
+        VkBuffer buffer = *link;
+        if (!buffer->destroy_requested || !buffer->allocation) {
+            link = &buffer->next;
+            continue;
+        }
+        const NTSTATUS status = osvgpu_destroy_wddm_buffer(
+            device->transfer->backend.device, buffer->allocation, transfer_calls());
+        if (status != STATUS_SUCCESS) {
+            link = &buffer->next;
+            continue;
+        }
+        *link = buffer->next;
+        buffer->allocation = 0;
+        buffer->live = false;
+        release_buffer_object(buffer);
+    }
+}
+
 static void retry_pending_transfers()
 {
     AcquireSRWLockExclusive(&pending_transfer_lock);
     auto **link = &pending_transfers;
     while (*link) {
         auto *owner = *link;
-        osvgpu_cleanup_wddm_probe(owner->backend, transfer_calls());
-        if (owner->backend.pending()) {
+        retry_pending_buffer_destroys(owner);
+        if (!owner->pending_buffers)
+            osvgpu_cleanup_wddm_probe(owner->backend, transfer_calls());
+        if (owner->backend.pending() || owner->pending_buffers) {
             link = &owner->next;
         } else {
             *link = owner->next;
@@ -135,8 +280,10 @@ static void retry_pending_transfers()
 static void retire_transfer(osvgpu_transfer_owner *owner)
 {
     if (!owner) return;
-    osvgpu_cleanup_wddm_probe(owner->backend, transfer_calls());
-    if (!owner->backend.pending()) {
+    retry_pending_buffer_destroys(owner);
+    if (!owner->pending_buffers)
+        osvgpu_cleanup_wddm_probe(owner->backend, transfer_calls());
+    if (!owner->backend.pending() && !owner->pending_buffers) {
         std::free(owner);
         return;
     }
@@ -157,6 +304,9 @@ static constexpr uint32_t min_interface = 6;
 static constexpr uint32_t min_interface = 5;
 #endif
 static constexpr uint32_t max_interface = 7;
+static constexpr VkDeviceSize osvgpu_memory_heap_bytes = 64ull * 1024ull * 1024ull;
+static constexpr VkDeviceSize osvgpu_page_bytes = 4096;
+static constexpr uint32_t osvgpu_max_memory_allocations = 64;
 
 extern "C" ICD_EXPORT VKAPI_ATTR VkResult VKAPI_CALL
 vk_icdNegotiateLoaderICDInterfaceVersion(uint32_t *version)
@@ -373,9 +523,25 @@ static VKAPI_ATTR void VKAPI_CALL get_features(VkPhysicalDevice, VkPhysicalDevic
     *out = {};
 }
 
-static VKAPI_ATTR void VKAPI_CALL get_properties(VkPhysicalDevice, VkPhysicalDeviceProperties *out)
+static VKAPI_ATTR void VKAPI_CALL get_properties(VkPhysicalDevice physical, VkPhysicalDeviceProperties *out)
 {
     *out = {};
+#ifdef _WIN32
+    if (physical && physical->instance &&
+        physical == &physical->instance->controlled_physical) {
+        out->apiVersion = VK_API_VERSION_1_0;
+        out->driverVersion = 1;
+        out->vendorID = 0x10de;
+        out->deviceID = 0x26b1;
+        out->deviceType = VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU;
+        std::strcpy(out->deviceName, "Open Source vGPU controlled transfer fixture");
+        out->limits.maxMemoryAllocationCount = osvgpu_max_memory_allocations;
+        out->limits.minMemoryMapAlignment = 64;
+        out->limits.nonCoherentAtomSize = 1;
+    }
+#else
+    (void)physical;
+#endif
 }
 
 static VKAPI_ATTR void VKAPI_CALL get_format_properties(
@@ -413,9 +579,23 @@ static VKAPI_ATTR void VKAPI_CALL get_queue_family_properties(
 }
 
 static VKAPI_ATTR void VKAPI_CALL get_memory_properties(
-    VkPhysicalDevice, VkPhysicalDeviceMemoryProperties *out)
+    VkPhysicalDevice physical, VkPhysicalDeviceMemoryProperties *out)
 {
     *out = {};
+#ifdef _WIN32
+    if (physical && physical->instance &&
+        physical == &physical->instance->controlled_physical) {
+        out->memoryTypeCount = 1;
+        out->memoryTypes[0].propertyFlags = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+            VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+        out->memoryTypes[0].heapIndex = 0;
+        out->memoryHeapCount = 1;
+        out->memoryHeaps[0].size = osvgpu_memory_heap_bytes;
+        out->memoryHeaps[0].flags = 0;
+    }
+#else
+    (void)physical;
+#endif
 }
 
 static VKAPI_ATTR void VKAPI_CALL get_sparse_image_format_properties(
@@ -471,6 +651,239 @@ static VKAPI_ATTR VkResult VKAPI_CALL device_wait_idle(VkDevice device)
     return queue_wait_idle(&device->queue);
 }
 
+static bool round_buffer_requirements(VkDeviceSize size, VkDeviceSize &rounded)
+{
+    if (!size || size > osvgpu_wddm_max_buffer_bytes ||
+        size > UINT64_MAX - (osvgpu_page_bytes - 1))
+        return false;
+    rounded = (size + osvgpu_page_bytes - 1) & ~(osvgpu_page_bytes - 1);
+    return rounded <= osvgpu_wddm_max_buffer_bytes;
+}
+
+static void unlink_buffer(VkDevice device, VkBuffer buffer)
+{
+    auto **link = &device->owned_buffers;
+    while (*link && *link != buffer) link = &(*link)->next;
+    if (*link == buffer) *link = buffer->next;
+    buffer->next = nullptr;
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL create_buffer(VkDevice device,
+    const VkBufferCreateInfo *info, const VkAllocationCallbacks *allocator, VkBuffer *out)
+{
+    if (!out) return VK_ERROR_INITIALIZATION_FAILED;
+    *out = VK_NULL_HANDLE;
+    VkDeviceSize requirements_size = 0;
+    const VkBufferUsageFlags supported = VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
+        VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+    if (!device || !info || info->sType != VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO ||
+        info->pNext || info->flags || !valid_object_allocator(allocator) ||
+        info->sharingMode != VK_SHARING_MODE_EXCLUSIVE || info->queueFamilyIndexCount ||
+        info->pQueueFamilyIndices || !info->usage || (info->usage & ~supported))
+        return VK_ERROR_FEATURE_NOT_PRESENT;
+    if (!round_buffer_requirements(info->size, requirements_size))
+        return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+    auto *buffer = allocate_vulkan_object<VkBuffer_T>(allocator,
+        VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
+    if (!buffer) return VK_ERROR_OUT_OF_HOST_MEMORY;
+    buffer->owner = device;
+    buffer->slot = UINT32_MAX;
+    buffer->size = info->size;
+    buffer->usage = info->usage;
+    buffer->live = true;
+    if (allocator) buffer->allocator = *allocator;
+    buffer->next = device->owned_buffers;
+    device->owned_buffers = buffer;
+    *out = buffer;
+    return VK_SUCCESS;
+}
+
+static VKAPI_ATTR void VKAPI_CALL get_buffer_memory_requirements(VkDevice device,
+    VkBuffer buffer, VkMemoryRequirements *out)
+{
+    if (!out) return;
+    *out = {};
+    VkDeviceSize rounded = 0;
+    if (!device || !buffer || buffer->owner != device || !buffer->live ||
+        !round_buffer_requirements(buffer->size, rounded))
+        return;
+    out->size = rounded;
+    out->alignment = osvgpu_page_bytes;
+    out->memoryTypeBits = 1u;
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL allocate_memory(VkDevice device,
+    const VkMemoryAllocateInfo *info, const VkAllocationCallbacks *allocator,
+    VkDeviceMemory *out)
+{
+    if (!out) return VK_ERROR_INITIALIZATION_FAILED;
+    *out = VK_NULL_HANDLE;
+    if (!device || !info || info->sType != VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO ||
+        info->pNext || info->memoryTypeIndex != 0 || !info->allocationSize ||
+        !valid_object_allocator(allocator))
+        return VK_ERROR_FEATURE_NOT_PRESENT;
+    const VkDeviceSize committed = (info->allocationSize + osvgpu_page_bytes - 1) &
+        ~(osvgpu_page_bytes - 1);
+    if (committed < info->allocationSize || committed > osvgpu_memory_heap_bytes ||
+        device->memory_allocation_count >= osvgpu_max_memory_allocations ||
+        committed > osvgpu_memory_heap_bytes - device->allocated_memory_bytes)
+        return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+    auto *memory = allocate_vulkan_object<VkDeviceMemory_T>(allocator,
+        VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
+    if (!memory) return VK_ERROR_OUT_OF_HOST_MEMORY;
+    memory->allocator = {};
+    memory->backing = VirtualAlloc(nullptr, static_cast<SIZE_T>(committed),
+        MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    if (!memory->backing) {
+        VkAllocationCallbacks saved{};
+        if (allocator) saved = *allocator;
+        free_vulkan_object(memory, saved);
+        return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+    }
+    memory->owner = device;
+    memory->owns_backing = true;
+    memory->size = info->allocationSize;
+    memory->committed_size = committed;
+    if (allocator) memory->allocator = *allocator;
+    memory->next = device->memories;
+    device->memories = memory;
+    ++device->memory_allocation_count;
+    device->allocated_memory_bytes += committed;
+    *out = memory;
+    return VK_SUCCESS;
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL bind_buffer_memory(VkDevice device,
+    VkBuffer buffer, VkDeviceMemory memory, VkDeviceSize offset)
+{
+    if (!device || !buffer || !memory || buffer->owner != device ||
+        memory->owner != device || !buffer->live || buffer->destroy_requested ||
+        buffer->memory || memory->freed || (offset & (osvgpu_page_bytes - 1)))
+        return VK_ERROR_MEMORY_MAP_FAILED;
+    VkDeviceSize requirements_size = 0;
+    if (!round_buffer_requirements(buffer->size, requirements_size) ||
+        offset > memory->size || requirements_size > memory->size - offset)
+        return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+    if (memory->buffer_refs >= osvgpu_max_memory_allocations)
+        return VK_ERROR_TOO_MANY_OBJECTS;
+    const auto *base = static_cast<const unsigned char *>(memory->backing);
+    void *backing = const_cast<unsigned char *>(base + offset);
+    D3DKMT_HANDLE allocation = 0;
+    bool owned = false;
+    const NTSTATUS status = osvgpu_create_wddm_buffer(device->transfer->backend.device,
+        backing, static_cast<UINT>(requirements_size), allocation, owned, transfer_calls());
+    if (status != STATUS_SUCCESS || !owned || !allocation) {
+        if (owned && allocation) {
+            const NTSTATUS cleanup = osvgpu_destroy_wddm_buffer(
+                device->transfer->backend.device, allocation, transfer_calls());
+            if (cleanup != STATUS_SUCCESS) {
+                buffer->memory = memory;
+                buffer->memory_offset = offset;
+                buffer->allocation = allocation;
+                buffer->destroy_requested = true;
+                ++memory->buffer_refs;
+            }
+        }
+        return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+    }
+    buffer->memory = memory;
+    buffer->memory_offset = offset;
+    buffer->allocation = allocation;
+    ++memory->buffer_refs;
+    return VK_SUCCESS;
+}
+
+static VKAPI_ATTR void VKAPI_CALL free_memory(VkDevice device, VkDeviceMemory memory,
+    const VkAllocationCallbacks *)
+{
+    if (!device || !memory || memory->owner != device || memory->freed) return;
+    memory->freed = true;
+    memory->mapped = false;
+    memory->mapped_offset = memory->mapped_size = 0;
+    if (device->memory_allocation_count) --device->memory_allocation_count;
+    release_memory_if_unused(memory);
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL map_memory(VkDevice device, VkDeviceMemory memory,
+    VkDeviceSize offset, VkDeviceSize size, VkMemoryMapFlags flags, void **out)
+{
+    if (!out) return VK_ERROR_MEMORY_MAP_FAILED;
+    *out = nullptr;
+    if (!device || !memory || memory->owner != device || memory->freed ||
+        memory->mapped || flags || offset >= memory->size || !size)
+        return VK_ERROR_MEMORY_MAP_FAILED;
+    const VkDeviceSize resolved = size == VK_WHOLE_SIZE ? memory->size - offset : size;
+    if (!resolved || resolved > memory->size - offset)
+        return VK_ERROR_MEMORY_MAP_FAILED;
+    memory->mapped = true;
+    memory->mapped_offset = offset;
+    memory->mapped_size = resolved;
+    *out = static_cast<unsigned char *>(memory->backing) + offset;
+    return VK_SUCCESS;
+}
+
+static VKAPI_ATTR void VKAPI_CALL unmap_memory(VkDevice device, VkDeviceMemory memory)
+{
+    if (!device || !memory || memory->owner != device || !memory->mapped) return;
+    memory->mapped = false;
+    memory->mapped_offset = memory->mapped_size = 0;
+}
+
+static VkResult validate_mapped_ranges(VkDevice device, uint32_t count,
+    const VkMappedMemoryRange *ranges)
+{
+    if (count && !ranges) return VK_ERROR_MEMORY_MAP_FAILED;
+    for (uint32_t i = 0; i < count; ++i) {
+        const auto &range = ranges[i];
+        if (range.sType != VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE || range.pNext ||
+            !range.memory || range.memory->owner != device || range.memory->freed ||
+            !range.memory->mapped || range.offset > range.memory->size)
+            return VK_ERROR_MEMORY_MAP_FAILED;
+        const VkDeviceSize size = range.size == VK_WHOLE_SIZE ?
+            range.memory->size - range.offset : range.size;
+        const VkDeviceSize mapped_end = range.memory->mapped_offset + range.memory->mapped_size;
+        if (!size || size > range.memory->size - range.offset ||
+            range.offset < range.memory->mapped_offset || range.offset > mapped_end ||
+            size > mapped_end - range.offset)
+            return VK_ERROR_MEMORY_MAP_FAILED;
+    }
+    return VK_SUCCESS;
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL flush_mapped_ranges(VkDevice device,
+    uint32_t count, const VkMappedMemoryRange *ranges)
+{
+    if (!device) return VK_ERROR_MEMORY_MAP_FAILED;
+    return validate_mapped_ranges(device, count, ranges);
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL invalidate_mapped_ranges(VkDevice device,
+    uint32_t count, const VkMappedMemoryRange *ranges)
+{
+    if (!device) return VK_ERROR_MEMORY_MAP_FAILED;
+    return validate_mapped_ranges(device, count, ranges);
+}
+
+static VKAPI_ATTR void VKAPI_CALL destroy_buffer(VkDevice device, VkBuffer buffer,
+    const VkAllocationCallbacks *)
+{
+    if (!device || !buffer || buffer->owner != device || !buffer->live ||
+        buffer->destroy_requested)
+        return;
+    if (buffer->allocation) {
+        const NTSTATUS status = osvgpu_destroy_wddm_buffer(
+            device->transfer->backend.device, buffer->allocation, transfer_calls());
+        if (status != STATUS_SUCCESS) {
+            buffer->destroy_requested = true;
+            return;
+        }
+        buffer->allocation = 0;
+    }
+    buffer->live = false;
+    unlink_buffer(device, buffer);
+    release_buffer_object(buffer);
+}
+
 static VKAPI_ATTR VkResult VKAPI_CALL create_command_pool(VkDevice device,
     const VkCommandPoolCreateInfo *info, const VkAllocationCallbacks *allocator,
     VkCommandPool *out)
@@ -491,6 +904,15 @@ static VKAPI_ATTR void VKAPI_CALL destroy_command_pool(VkDevice device,
     VkCommandPool pool, const VkAllocationCallbacks *)
 {
     if (device && pool == &device->command_pool) {
+        if (device->command_buffer.live) {
+            auto *copy = device->command_buffer.copies;
+            while (copy) {
+                auto *next = copy->next;
+                std::free(copy->regions);
+                std::free(copy);
+                copy = next;
+            }
+        }
         device->command_buffer = {};
         device->command_pool.live = false;
     }
@@ -522,8 +944,16 @@ static VKAPI_ATTR void VKAPI_CALL free_command_buffers(VkDevice device,
     // The current profile has one live primary buffer, but valid free arrays
     // may place that handle anywhere among null entries.
     for (uint32_t i = 0; i < count; ++i)
-        if (buffers[i] == &device->command_buffer)
+        if (buffers[i] == &device->command_buffer) {
+            auto *copy = device->command_buffer.copies;
+            while (copy) {
+                auto *next = copy->next;
+                std::free(copy->regions);
+                std::free(copy);
+                copy = next;
+            }
             device->command_buffer = {};
+        }
 }
 
 // Reset command contents without changing the live handle or loader-owned
@@ -531,6 +961,13 @@ static VKAPI_ATTR void VKAPI_CALL free_command_buffers(VkDevice device,
 // Vulkan requires external host synchronization and no pending buffers here.
 static void reset_recording(VkCommandBuffer_T &buffer)
 {
+    auto *copy = buffer.copies;
+    while (copy) {
+        auto *next = copy->next;
+        std::free(copy->regions);
+        std::free(copy);
+        copy = next;
+    }
     const VK_LOADER_DATA loader = buffer.loader;
     VkDevice owner = buffer.owner;
     buffer = {};
@@ -576,7 +1013,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL begin_command_buffer(VkCommandBuffer buffe
         return VK_ERROR_INITIALIZATION_FAILED;
     buffer->state = osvgpu_command_state::recording;
     buffer->bad_command = false;
-    buffer->source = buffer->destination = VK_NULL_HANDLE;
+    buffer->copies = nullptr;
     return VK_SUCCESS;
 }
 
@@ -584,21 +1021,60 @@ static VKAPI_ATTR void VKAPI_CALL cmd_copy_buffer(VkCommandBuffer buffer,
     VkBuffer source, VkBuffer destination, uint32_t count, const VkBufferCopy *regions)
 {
     if (!buffer || !buffer->live || buffer->state != osvgpu_command_state::recording ||
-        buffer->source || !source || !destination || !regions || count != 1 ||
-        source == destination || source->owner != buffer->owner ||
-        destination->owner != buffer->owner || source->slot != 0 ||
-        destination->slot != 1 || !regions[0].size ||
-        regions[0].srcOffset > osvgpu_probe_buffer_bytes ||
-        regions[0].dstOffset > osvgpu_probe_buffer_bytes ||
-        regions[0].size > osvgpu_probe_buffer_bytes - regions[0].srcOffset ||
-        regions[0].size > osvgpu_probe_buffer_bytes - regions[0].dstOffset) {
+        !source || !destination || !regions || !count || source->owner != buffer->owner ||
+        destination->owner != buffer->owner || !source->live || !destination->live ||
+        source->destroy_requested || destination->destroy_requested ||
+        !(source->usage & VK_BUFFER_USAGE_TRANSFER_SRC_BIT) ||
+        !(destination->usage & VK_BUFFER_USAGE_TRANSFER_DST_BIT)) {
         if (buffer && buffer->state == osvgpu_command_state::recording)
             buffer->bad_command = true;
         return;
     }
-    buffer->source = source;
-    buffer->destination = destination;
-    buffer->copy = regions[0];
+    for (uint32_t i = 0; i < count; ++i) {
+        const auto &region = regions[i];
+        if (!region.size || region.srcOffset >= source->size ||
+            region.dstOffset >= destination->size ||
+            region.size > source->size - region.srcOffset ||
+            region.size > destination->size - region.dstOffset) {
+            buffer->bad_command = true;
+            return;
+        }
+        if (source->memory && source->memory == destination->memory) {
+            const VkDeviceSize source_begin = source->memory_offset + region.srcOffset;
+            const VkDeviceSize destination_begin = destination->memory_offset + region.dstOffset;
+            if (source_begin < destination_begin + region.size &&
+                destination_begin < source_begin + region.size) {
+                buffer->bad_command = true;
+                return;
+            }
+        }
+        for (uint32_t j = 0; j < i; ++j) {
+            const auto &prior = regions[j];
+            if (region.dstOffset < prior.dstOffset + prior.size &&
+                prior.dstOffset < region.dstOffset + region.size) {
+                buffer->bad_command = true;
+                return;
+            }
+        }
+    }
+    if (count > SIZE_MAX / sizeof(VkBufferCopy)) {
+        buffer->bad_command = true;
+        return;
+    }
+    auto *record = static_cast<VkRecordedCopy *>(std::malloc(sizeof(VkRecordedCopy)));
+    auto *saved_regions = static_cast<VkBufferCopy *>(
+        std::malloc(static_cast<size_t>(count) * sizeof(VkBufferCopy)));
+    if (!record || !saved_regions) {
+        std::free(record);
+        std::free(saved_regions);
+        buffer->bad_command = true;
+        return;
+    }
+    std::memcpy(saved_regions, regions, static_cast<size_t>(count) * sizeof(VkBufferCopy));
+    *record = {nullptr, source, destination, count, saved_regions};
+    auto **tail = &buffer->copies;
+    while (*tail) tail = &(*tail)->next;
+    *tail = record;
 }
 
 static VKAPI_ATTR VkResult VKAPI_CALL end_command_buffer(VkCommandBuffer buffer)
@@ -617,6 +1093,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL queue_submit(VkQueue queue, uint32_t count
     if (!queue || !queue->owner || fence || (count && !submits))
         return VK_ERROR_INITIALIZATION_FAILED;
     if (queue->owner->lost) return VK_ERROR_DEVICE_LOST;
+    retry_device_buffer_destroys(queue->owner);
     // Validate every batch before emitting backend work. Zero batches and zero
     // command-buffer batches are legal and do not require attached allocations.
     for (uint32_t i = 0; i < count; ++i) {
@@ -630,27 +1107,59 @@ static VKAPI_ATTR VkResult VKAPI_CALL queue_submit(VkQueue queue, uint32_t count
             if (!buffer || buffer != &queue->owner->command_buffer || !buffer->live ||
                 buffer->state != osvgpu_command_state::executable)
                 return VK_ERROR_INITIALIZATION_FAILED;
-            if (!buffer->source && !buffer->destination) continue;
-            const auto &backend = queue->owner->transfer->backend;
-            if (buffer->source != &queue->owner->buffers[0] ||
-                buffer->destination != &queue->owner->buffers[1] ||
-                !backend.buffers[0].owned || !backend.buffers[1].owned)
-                return VK_ERROR_INITIALIZATION_FAILED;
+            for (auto *copy = buffer->copies; copy; copy = copy->next) {
+                if (!copy->source || !copy->destination || !copy->source->live ||
+                    !copy->destination->live || copy->source->destroy_requested ||
+                    copy->destination->destroy_requested || !copy->source->memory ||
+                    !copy->destination->memory || copy->source->memory->freed ||
+                    copy->destination->memory->freed || !copy->source->allocation ||
+                    !copy->destination->allocation)
+                    return VK_ERROR_INITIALIZATION_FAILED;
+                for (uint32_t a = 0; a < copy->region_count; ++a) {
+                    const auto &region = copy->regions[a];
+                    if (copy->source->memory == copy->destination->memory) {
+                        const VkDeviceSize source_begin = copy->source->memory_offset + region.srcOffset;
+                        const VkDeviceSize destination_begin = copy->destination->memory_offset + region.dstOffset;
+                        if (source_begin < destination_begin + region.size &&
+                            destination_begin < source_begin + region.size)
+                            return VK_ERROR_INITIALIZATION_FAILED;
+                    }
+                }
+            }
         }
     }
     for (uint32_t i = 0; i < count; ++i) {
         const auto &batch = submits[i];
         for (uint32_t j = 0; j < batch.commandBufferCount; ++j) {
             auto *buffer = batch.pCommandBuffers[j];
-            if (!buffer->source) continue;
-            auto &backend = queue->owner->transfer->backend;
-            const NTSTATUS status = osvgpu_submit_wddm_copy(backend, transfer_calls(),
-                static_cast<UINT>(buffer->copy.srcOffset),
-                static_cast<UINT>(buffer->copy.dstOffset),
-                static_cast<UINT>(buffer->copy.size));
-            if (status != STATUS_SUCCESS) {
-                queue->owner->lost = true;
-                return VK_ERROR_DEVICE_LOST;
+            for (auto *copy = buffer->copies; copy; copy = copy->next) {
+                for (uint32_t r = 0; r < copy->region_count; ++r) {
+                    const auto &region = copy->regions[r];
+                    VkDeviceSize completed = 0;
+                    while (completed < region.size) {
+                        const VkDeviceSize left = region.size - completed;
+                        const UINT chunk = static_cast<UINT>(left > 65472 ? 65472 : left);
+                        const VkDeviceSize source_offset = region.srcOffset + completed;
+                        const VkDeviceSize destination_offset = region.dstOffset + completed;
+                        if (source_offset > UINT_MAX || destination_offset > UINT_MAX) {
+                            queue->owner->lost = true;
+                            return VK_ERROR_DEVICE_LOST;
+                        }
+                        const NTSTATUS status = osvgpu_submit_wddm_buffer_copy(
+                            queue->owner->transfer->backend, transfer_calls(),
+                            copy->source->allocation,
+                            static_cast<UINT>(copy->source->size),
+                            copy->destination->allocation,
+                            static_cast<UINT>(copy->destination->size),
+                            static_cast<UINT>(source_offset),
+                            static_cast<UINT>(destination_offset), chunk);
+                        if (status != STATUS_SUCCESS) {
+                            queue->owner->lost = true;
+                            return VK_ERROR_DEVICE_LOST;
+                        }
+                        completed += chunk;
+                    }
+                }
             }
         }
     }
@@ -674,8 +1183,32 @@ extern "C" ICD_EXPORT NTSTATUS osvgpu_vulkan_fixture_attach_buffers(VkDevice dev
     status = osvgpu_create_probe_buffer(state.device, destination,
         state.buffers[1].allocation, state.buffers[1].owned, transfer_calls());
     if (status != STATUS_SUCCESS) return status;
-    device->buffers[0] = {device, 0};
-    device->buffers[1] = {device, 1};
+    device->fixture_memories[0] = {};
+    device->fixture_memories[1] = {};
+    device->fixture_memories[0].owner = device;
+    device->fixture_memories[0].backing = source;
+    device->fixture_memories[0].size = osvgpu_probe_buffer_bytes;
+    device->fixture_memories[0].buffer_refs = 1;
+    device->fixture_memories[1].owner = device;
+    device->fixture_memories[1].backing = destination;
+    device->fixture_memories[1].size = osvgpu_probe_buffer_bytes;
+    device->fixture_memories[1].buffer_refs = 1;
+    device->buffers[0] = {};
+    device->buffers[0].owner = device;
+    device->buffers[0].slot = 0;
+    device->buffers[0].memory = &device->fixture_memories[0];
+    device->buffers[0].size = osvgpu_probe_buffer_bytes;
+    device->buffers[0].usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
+    device->buffers[0].allocation = state.buffers[0].allocation;
+    device->buffers[0].live = true;
+    device->buffers[1] = {};
+    device->buffers[1].owner = device;
+    device->buffers[1].slot = 1;
+    device->buffers[1].memory = &device->fixture_memories[1];
+    device->buffers[1].size = osvgpu_probe_buffer_bytes;
+    device->buffers[1].usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+    device->buffers[1].allocation = state.buffers[1].allocation;
+    device->buffers[1].live = true;
     *source_handle = &device->buffers[0];
     *destination_handle = &device->buffers[1];
     return STATUS_SUCCESS;
@@ -686,6 +1219,37 @@ static VKAPI_ATTR void VKAPI_CALL destroy_device(VkDevice device,
     const VkAllocationCallbacks *)
 {
     if (!device) return;
+    while (device->owned_buffers) {
+        VkBuffer buffer = device->owned_buffers;
+        NTSTATUS status = STATUS_SUCCESS;
+        if (buffer->allocation)
+            status = osvgpu_destroy_wddm_buffer(device->transfer->backend.device,
+                buffer->allocation, transfer_calls());
+        unlink_buffer(device, buffer);
+        if (status == STATUS_SUCCESS) {
+            buffer->allocation = 0;
+            buffer->live = false;
+            release_buffer_object(buffer);
+        } else {
+            buffer->live = false;
+            buffer->destroy_requested = true;
+            buffer->owner = nullptr;
+            buffer->next = device->transfer->pending_buffers;
+            device->transfer->pending_buffers = buffer;
+        }
+    }
+    VkDeviceMemory memory = device->memories;
+    device->memories = nullptr;
+    while (memory) {
+        VkDeviceMemory next = memory->next;
+        memory->next = nullptr;
+        memory->owner = nullptr;
+        memory->freed = true;
+        memory->mapped = false;
+        if (!memory->buffer_refs)
+            release_memory_object(memory);
+        memory = next;
+    }
     retire_transfer(device->transfer);
     const VkAllocationCallbacks allocator = device->allocator;
     device->~VkDevice_T();
@@ -843,6 +1407,26 @@ static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL get_device_proc_addr(
         return reinterpret_cast<PFN_vkVoidFunction>(queue_wait_idle);
     if (!std::strcmp(name, "vkDeviceWaitIdle"))
         return reinterpret_cast<PFN_vkVoidFunction>(device_wait_idle);
+    if (!std::strcmp(name, "vkCreateBuffer"))
+        return reinterpret_cast<PFN_vkVoidFunction>(create_buffer);
+    if (!std::strcmp(name, "vkDestroyBuffer"))
+        return reinterpret_cast<PFN_vkVoidFunction>(destroy_buffer);
+    if (!std::strcmp(name, "vkGetBufferMemoryRequirements"))
+        return reinterpret_cast<PFN_vkVoidFunction>(get_buffer_memory_requirements);
+    if (!std::strcmp(name, "vkAllocateMemory"))
+        return reinterpret_cast<PFN_vkVoidFunction>(allocate_memory);
+    if (!std::strcmp(name, "vkFreeMemory"))
+        return reinterpret_cast<PFN_vkVoidFunction>(free_memory);
+    if (!std::strcmp(name, "vkBindBufferMemory"))
+        return reinterpret_cast<PFN_vkVoidFunction>(bind_buffer_memory);
+    if (!std::strcmp(name, "vkMapMemory"))
+        return reinterpret_cast<PFN_vkVoidFunction>(map_memory);
+    if (!std::strcmp(name, "vkUnmapMemory"))
+        return reinterpret_cast<PFN_vkVoidFunction>(unmap_memory);
+    if (!std::strcmp(name, "vkFlushMappedMemoryRanges"))
+        return reinterpret_cast<PFN_vkVoidFunction>(flush_mapped_ranges);
+    if (!std::strcmp(name, "vkInvalidateMappedMemoryRanges"))
+        return reinterpret_cast<PFN_vkVoidFunction>(invalidate_mapped_ranges);
     if (!std::strcmp(name, "vkQueueSubmit"))
         return reinterpret_cast<PFN_vkVoidFunction>(queue_submit);
 #else
@@ -922,6 +1506,16 @@ vk_icdGetInstanceProcAddr(VkInstance instance, const char *name)
     PROC(vkQueueWaitIdle, queue_wait_idle);
     PROC(vkDeviceWaitIdle, device_wait_idle);
     PROC(vkQueueSubmit, queue_submit);
+    PROC(vkCreateBuffer, create_buffer);
+    PROC(vkDestroyBuffer, destroy_buffer);
+    PROC(vkGetBufferMemoryRequirements, get_buffer_memory_requirements);
+    PROC(vkAllocateMemory, allocate_memory);
+    PROC(vkFreeMemory, free_memory);
+    PROC(vkBindBufferMemory, bind_buffer_memory);
+    PROC(vkMapMemory, map_memory);
+    PROC(vkUnmapMemory, unmap_memory);
+    PROC(vkFlushMappedMemoryRanges, flush_mapped_ranges);
+    PROC(vkInvalidateMappedMemoryRanges, invalidate_mapped_ranges);
 #endif
 #undef PROC
     return nullptr;
