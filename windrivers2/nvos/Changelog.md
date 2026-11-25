@@ -1,5 +1,13 @@
 # Changelog
 
+## OpenGL · Pixel-transfer state and byte color paths
+
+Commit timestamp: 2026-11-25T05:31:36+02:00 · 2026-11-25 05:31:36 EET (UTC+02:00) · `7c59b32`
+
+Current-source Werror production and five fixtures and private Wine replays passed PixelTransfer ordinals 247/248, legal state and conversions, false initial map flags, pixel-mode attribute restore, display lists and unsigned-byte texture scale/bias. RGB storage keeps implicit alpha one; RGBA retains transformed alpha. Corrected padded bitmap and related state/list/grid regressions passed. Real drawable ReadPixels and native qualification were not established; maps, indexed/depth/stencil application and DrawPixels remain incomplete.
+
+Exact accepted patch `5ae8f1d2dd2b1490df80de4d2dcb9fffa9117a2fde87e6445fcae669d90e0c6f`; independent review `plan5-transfer-review-064`. Rejected wrong-default digest ca8971e2 remains superseded. Initial-state and RGB-alpha negative controls failed before correction and passed afterward. Earlier undersized bitmap-source fixture evidence is replaced by a bounded padded-row oracle.
+
 ## OpenCL · Legacy compiler-resource hint
 
 Commit timestamp: 2026-11-25T05:17:15+02:00 · 2026-11-25 05:17:15 EET (UTC+02:00) · `f70c0de`
