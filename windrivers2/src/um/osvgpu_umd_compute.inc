@@ -17,6 +17,8 @@ static void APIENTRY osvgpu_cs_set_uav_11(D3D10DDI_HDEVICE handle,
     (void)initial_counts;
     osvgpu_umd_device *device = osvgpu_device_from_handle(handle);
     if (!device || !device->qualify_compute_prepare) return;
+    /* An empty update changes no slots; unbinding uses a NULL view in a nonempty range. */
+    if (!count) return;
     if (first || count > 1 || (count && !views)) {
         osvgpu_shader_error_at(device, E_INVALIDARG, __FILE__, __LINE__);
         return;

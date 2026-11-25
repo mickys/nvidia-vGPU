@@ -2687,6 +2687,17 @@ static void test_d3d11_compute_prepare_callbacks(void)
     table.pfnCsSetUnorderedAccessViews(handle, 0, 1, &uav_handle, NULL);
     table.pfnCsSetShader(handle, (D3D10DDI_HSHADER){&shader});
     assert(device.cs_uav == &view && device.cs_program == &shader);
+    table.pfnCsSetUnorderedAccessViews(handle, 0, 0, NULL, NULL);
+    table.pfnCsSetUnorderedAccessViews(handle, 1, 0, NULL, NULL);
+    if (device.cs_uav != &view) {
+        fputs("FAIL zero-view UAV update changed an existing binding\n", stderr);
+        exit(91);
+    }
+    const D3D11DDI_HUNORDEREDACCESSVIEW null_uav_handle = {NULL};
+    table.pfnCsSetUnorderedAccessViews(handle, 0, 1, &null_uav_handle, NULL);
+    assert(device.cs_uav == NULL);
+    table.pfnCsSetUnorderedAccessViews(handle, 0, 1, &uav_handle, NULL);
+    assert(device.cs_uav == &view);
     table.pfnDispatch(handle, 1, 1, 1);
     assert(fixture.submits == 1 && !device.render_pending &&
         !device.pending_command_bytes && !device.pending_allocations);
@@ -2719,7 +2730,7 @@ static void test_d3d11_compute_prepare_callbacks(void)
     view.element_count = 4;
     table.pfnDispatch(handle, 2, 1, 1);
     assert(fixture.submits == 3 && device.last_error == E_INVALIDARG);
-    table.pfnCsSetUnorderedAccessViews(handle, 0, 0, NULL, NULL);
+    table.pfnCsSetUnorderedAccessViews(handle, 0, 1, &null_uav_handle, NULL);
     assert(!device.cs_uav);
     table.pfnDispatch(handle, 1, 1, 1);
     assert(fixture.submits == 3 && device.last_error == E_INVALIDARG);
