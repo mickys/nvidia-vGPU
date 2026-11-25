@@ -1,5 +1,15 @@
 # Changelog
 
+## Vulkan · opaque pipeline cache lifecycle
+
+Commit timestamp: 2026-11-26T00:55:21+02:00 · 2026-11-26 00:55:21 EET (UTC+02:00) · `ca16ed1`
+
+Integrated independently approved patch `78003c082bba4bd123dca8654533735dcef987a8a59736812255f678ce04e3e9` unchanged on current source. The private replay from the original reviewed base reproduced tree `4f492b152d2dc2febc118708587bde281ba90a97`; replay on current docs-only HEAD `662de77` produced tree `dfd49d60f8f164ada04b8edc0843ec69d9bc5e33`. Werror production ICD, WDDM fixture and direct ICD fixture built; private Wine WDDM cache and direct ICD replays exited zero.
+
+The four core pipeline-cache rows have separate offline evidence for creation, destruction, data retrieval and merge. Coverage includes CACHE-scope allocator precedence and failure, compatible header/UUID and opaque-byte round-trip, partial retrieval, owner/lifecycle behavior, compatible callback wrappers, OOM atomicity, and the `a`, `b`, `ab` overlap/canary case. All four public API rows remain `Unassessed`: production physical-device enumeration is zero. This implements cache lifecycle and opaque storage only; it does not compile graphics or compute pipelines, create native cache entries, or qualify native KMD, guest or GPU behavior.
+
+Independent review: `vulkan-review-cache-v2-78003c08` (approved for stated cache scope). Current-source integration: `vulkan-sprint-merge-cache-78003c08`.
+
 ## Vulkan · controlled physical-query and tooling discovery gates
 
 Commit timestamp: 2026-11-26T00:30:33+02:00 · 2026-11-26 00:30:33 EET (UTC+02:00) · `df58662`

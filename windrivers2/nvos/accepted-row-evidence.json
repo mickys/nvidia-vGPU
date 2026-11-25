@@ -1190,6 +1190,26 @@
       "api": "Vulkan",
       "name": "vkGetPhysicalDeviceToolPropertiesEXT",
       "description": "The controlled private WDDM fixture checked that VK_EXT_tooling_info is omitted from instance extensions and failed discovery, enumerated on the discovered controlled device with truncation behavior, and accepted in device creation; the tool-properties query returned zero tools while preserving the output chain. Direct ICD tests verify the zero-device gate. No public physical device or native tool discovery is qualified; production enumeration remains zero and native KMD, guest, application, GPU and conformance qualification remain open."
+    },
+    {
+      "api": "Vulkan",
+      "name": "vkCreatePipelineCache",
+      "description": "Controlled WDDM callback fixture passed cache creation, version-one header/UUID compatibility, invalid/truncated initial-data fallback, CACHE-scope allocation, explicit-cache/device/instance/default allocator precedence and allocation-failure handling. The implementation stores caller bytes opaquely and does not compile pipelines or produce native entries. Public vkCreateDevice remains unavailable because production physical-device enumeration is zero; native KMD, guest, application and GPU qualification are open."
+    },
+    {
+      "api": "Vulkan",
+      "name": "vkDestroyPipelineCache",
+      "description": "Controlled WDDM callback fixture passed handle ownership, default-versus-explicit destroy allocator rules, compatible wrapper callbacks with distinct user data, freeing through stored creation callbacks and device teardown. This is offline cache-lifecycle evidence only; public device use, pipeline compilation, native KMD, guest, application and GPU qualification remain open."
+    },
+    {
+      "api": "Vulkan",
+      "name": "vkGetPipelineCacheData",
+      "description": "Controlled WDDM callback fixture passed stable version-one header/vendor/device/UUID output, compatible opaque byte round-trip, size query, complete retrieval, partial retrieval with VK_INCOMPLETE and undersized-header behavior. This does not establish correctness of future structured or native compiled entries. Public physical-device enumeration remains zero; native KMD, guest, application, pipeline compilation and GPU qualification remain open."
+    },
+    {
+      "api": "Vulkan",
+      "name": "vkMergePipelineCaches",
+      "description": "Controlled WDDM callback fixture passed cache ownership/source validation, opaque payload merge and deduplication, OOM atomicity, and the a/b/ab overlap case with exact copied length and output canaries. The test injects fixture bytes; it is not a pipeline workload or native-entry test. Public physical-device enumeration remains zero; pipeline compilation and native KMD, guest, application and GPU qualification remain open."
     }
   ]
 }
