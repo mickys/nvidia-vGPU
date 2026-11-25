@@ -1,5 +1,13 @@
 # Changelog
 
+## OpenGL · Edge-flag client arrays
+
+Commit timestamp: 2026-11-25T03:17:58+02:00 · 2026-11-25 03:17:58 EET (UTC+02:00) · `04e4c0e`
+
+Current-source production ICD and source-included fixture built with warnings as errors. Private Wine replay passed edge-array descriptors, stride and pointer guards, element and draw propagation, copied display-list inputs and production polygon-boundary assembly. Public WGL routing and native raster pixels remain unqualified.
+
+Reviewed patch SHA-256 `9f4727e0f1725e84e6def9cb7c7653f557709960ec2a1ed3c97bf00a094b7b51`; independent review `plan5-review-035`. Code commit `04e4c0ec9906320fb9575506978e86fcd10ba447`.
+
 ## OpenGL · Integer material setters and bounded color-index queries
 
 Commit timestamp: 2026-11-25T02:58:13+02:00 · 2026-11-25 02:58:13 EET (UTC+02:00) · d882d09

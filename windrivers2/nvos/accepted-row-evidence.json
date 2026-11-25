@@ -275,6 +275,11 @@
       "api": "OpenGL",
       "name": "glMaterialiv",
       "description": "Current-source direct ICD Wine replay passed signed integer color normalization, three GL_COLOR_INDEXES values, display-list input copying, LIGHTING_BIT restore, both faces and validation guards. Color-index framebuffer rendering, public WGL routing and native pixels remain unqualified."
+    },
+    {
+      "api": "OpenGL",
+      "name": "glEdgeFlagPointer",
+      "description": "Current-source production ICD and source-included fixture built with warnings as errors. Private Wine replay passed edge-array descriptors, stride and pointer guards, element and draw propagation, copied display-list inputs and production polygon-boundary assembly. Public WGL routing and native raster pixels remain unqualified."
     }
   ]
 }
