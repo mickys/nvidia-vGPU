@@ -318,7 +318,7 @@ using StipplePattern = std::array<GLuint, 32>;
 enum class ListOp { front_face, depth_range, polygon_offset, polygon_mode, edge_flag, polygon_stipple, begin, end, vertex, rectangle, raster_position, bitmap, translate, normal, color, material, shade, call, call_offset, list_base, enable, disable, alpha_func, blend_func,
                     tex_coord, bind_texture, tex_env, texture_upload, array_draw, fog, hint,
                     fog_coord, push_attrib, pop_attrib, color_material, light_model, light, clip_plane, tex_gen_mode,
-                    clear, clear_index, clear_color, clear_depth, clear_stencil, depth_mask, stencil_mask, scissor, stencil_func, stencil_op, color_mask, draw_buffer, read_buffer, scale, push_matrix, pop_matrix, matrix_mode, load_identity, load_matrix, mult_matrix, prioritize_textures, map_grid1, map_grid2, map1, eval1 };
+                    clear, clear_index, clear_color, clear_depth, clear_stencil, depth_mask, stencil_mask, scissor, stencil_func, stencil_op, color_mask, draw_buffer, read_buffer, scale, push_matrix, pop_matrix, matrix_mode, load_identity, load_matrix, mult_matrix, prioritize_textures, map_grid1, map_grid2, map1, eval1, tex_parameter };
 
 struct PixelStoreState {
     GLint alignment = 4, row_length = 0, skip_rows = 0, skip_pixels = 0;
@@ -3853,64 +3853,39 @@ GLboolean APIENTRY is_texture(GLuint name)
     return texture && texture->defined ? GL_TRUE : GL_FALSE;
 }
 
-void APIENTRY tex_parameter_i(GLenum target, GLenum parameter, GLint value)
-{
-    if (!outside_primitive())
-        return;
-    if (target != GL_TEXTURE_2D) {
-        set_error(GL_INVALID_ENUM);
-        return;
-    }
-    if (current->compiling) {
-        set_error(GL_INVALID_OPERATION);
-        return;
-    }
-    ListLock<true> lock(current->list_space->texture_lock);
-    auto &texture = current->texture();
-    switch (parameter) {
-    case GL_TEXTURE_PRIORITY:
-        texture.priority = std::clamp(static_cast<GLfloat>(value), 0.0f, 1.0f);
-        return;
-    case GL_TEXTURE_MIN_FILTER:
-        if (value == GL_NEAREST || value == GL_LINEAR ||
-            (value >= GL_NEAREST_MIPMAP_NEAREST && value <= GL_LINEAR_MIPMAP_LINEAR)) {
-            texture.min_filter = value;
-            return;
-        }
-        break;
-    case GL_TEXTURE_MAG_FILTER:
-        if (value == GL_NEAREST || value == GL_LINEAR) {
-            texture.mag_filter = value;
-            return;
-        }
-        break;
-    case GL_TEXTURE_WRAP_S:
-    case GL_TEXTURE_WRAP_T:
-    case GL_TEXTURE_WRAP_R: // The only supported wrap mode is already the default.
-        if (value == GL_REPEAT)
-            return;
-        break;
-    }
-    set_error(GL_INVALID_ENUM);
-}
-
 void APIENTRY tex_parameter_f(GLenum target, GLenum parameter, GLfloat value)
 {
+    if (!outside_primitive()) return;
+    if (target != GL_TEXTURE_2D) { set_error(GL_INVALID_ENUM); return; }
     if (parameter == GL_TEXTURE_PRIORITY) {
-        if (!outside_primitive()) return;
         if (!std::isfinite(value)) { set_error(GL_INVALID_VALUE); return; }
-        if (target != GL_TEXTURE_2D) { set_error(GL_INVALID_ENUM); return; }
-        if (current->compiling) { set_error(GL_INVALID_OPERATION); return; }
-        ListLock<true> lock(current->list_space->texture_lock);
-        current->texture().priority = std::clamp(value, 0.0f, 1.0f);
-        return;
+        value = std::clamp(value, 0.0f, 1.0f);
+    } else {
+        bool valid = false;
+        switch (parameter) {
+        case GL_TEXTURE_MIN_FILTER:
+            valid = value == GL_NEAREST || value == GL_LINEAR ||
+                (value >= GL_NEAREST_MIPMAP_NEAREST && value <= GL_LINEAR_MIPMAP_LINEAR &&
+                 value == static_cast<GLint>(value)); break;
+        case GL_TEXTURE_MAG_FILTER: valid = value == GL_NEAREST || value == GL_LINEAR; break;
+        case GL_TEXTURE_WRAP_S: case GL_TEXTURE_WRAP_T: case GL_TEXTURE_WRAP_R:
+            valid = value == GL_REPEAT; break;
+        }
+        if (!valid) { set_error(GL_INVALID_ENUM); return; }
     }
-    // The remaining supported parameters take small, integral GL enumerants.
-    if (value >= 0 && value <= 0xffff && value == static_cast<GLint>(value)) {
-        tex_parameter_i(target, parameter, static_cast<GLint>(value));
-    } else if (outside_primitive()) {
-        set_error(GL_INVALID_ENUM);
-    }
+    ListCommand command{ListOp::tex_parameter, target, parameter};
+    command.values[0] = value;
+    if (record_list_command(std::move(command))) return;
+    ListLock<true> lock(current->list_space->texture_lock);
+    auto &texture = current->texture();
+    if (parameter == GL_TEXTURE_PRIORITY) texture.priority = value;
+    else if (parameter == GL_TEXTURE_MIN_FILTER) texture.min_filter = static_cast<GLenum>(value);
+    else if (parameter == GL_TEXTURE_MAG_FILTER) texture.mag_filter = static_cast<GLenum>(value);
+}
+
+void APIENTRY tex_parameter_i(GLenum target, GLenum parameter, GLint value)
+{
+    tex_parameter_f(target, parameter, static_cast<GLfloat>(value));
 }
 
 void APIENTRY get_tex_parameter_fv(GLenum target, GLenum parameter, GLfloat *value)
@@ -6794,6 +6769,7 @@ void replay_list(GLuint name)
                 reinterpret_cast<const GLfloat *>(command.bitmap.get() + size_t(command.first) * sizeof(GLuint)));
             break;
         case ListOp::bind_texture: bind_texture(command.first, command.second); break;
+        case ListOp::tex_parameter: tex_parameter_f(command.first, command.second, v[0]); break;
         case ListOp::tex_env:
             if (command.first == GL_TEXTURE_ENV_COLOR)
                 tex_env_vector(GL_TEXTURE_ENV, GL_TEXTURE_ENV_COLOR, v);
