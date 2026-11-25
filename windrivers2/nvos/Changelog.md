@@ -10,7 +10,7 @@ The controlled WDDM fixture covers messenger create/destroy pNext callback order
 
 Independent review: `vulkan-review-debug-utils-cf8b5491` (PASS for the gated internal change). Current-source integration: `vulkan-sprint-merge-debug-utils-cf8b5491`.
 
-Checklist correction: `vkSubmitDebugUtilsMessageEXT` now has an individual row entry. The controlled WDDM fixture verifies severity/type filtering and unchanged callback payload pointer forwarding, including nested labels and objects. This does not claim concurrent submission; public status remains Unassessed and the extension gate stays closed.
+Checklist correction: `vkSubmitDebugUtilsMessageEXT` now has an individual row entry. The controlled WDDM fixture verifies severity/type filtering and unchanged callback payload pointer forwarding, including nested labels and objects. This does not claim concurrent submission; public status remains Unassessed and the extension gate stays closed. A separate supplemental private-Wine direct-ICD check on production DLL SHA-256 b3d6330082372e884f986e1191fe8a91804889ade95c9a19beacac61cffcc48d verified absent enumeration, rejected enablement, and null GIPA for all three messenger commands; the original review lacked those gate-specific assertions, and no public-loader/native test is claimed.
 
 ## Vulkan · host event allocator compatibility
 
