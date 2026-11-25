@@ -42,6 +42,7 @@ static UINT module_pin_attempts;
 static unsigned char cpu_mapping[osvgpu_probe_buffer_bytes];
 struct device_allocator_state { UINT allocated, freed; };
 static bool buffer_api_mode, fail_buffer_destroy, invalid_buffer_destroy, partial_buffer_create;
+static bool fail_device_allocation;
 struct api_resource { D3DKMT_HANDLE handle; unsigned char *backing; UINT bytes; bool live; };
 static api_resource api_resources[64];
 static UINT api_resource_count;
@@ -97,6 +98,7 @@ static VKAPI_ATTR void *VKAPI_CALL device_allocate(void *context, size_t bytes,
     assert((scope == VK_SYSTEM_ALLOCATION_SCOPE_DEVICE ||
         scope == VK_SYSTEM_ALLOCATION_SCOPE_OBJECT) && alignment <= alignof(void *));
     ++static_cast<device_allocator_state *>(context)->allocated;
+    if (fail_device_allocation) return nullptr;
     return std::malloc(bytes);
 }
 static VKAPI_ATTR void VKAPI_CALL device_free(void *context, void *memory)
@@ -495,13 +497,24 @@ static void test_public_buffer_memory(PFN_vkGetInstanceProcAddr gipa,
     const auto copy = reinterpret_cast<PFN_vkCmdCopyBuffer>(gdpa(device, "vkCmdCopyBuffer"));
     const auto end = reinterpret_cast<PFN_vkEndCommandBuffer>(gdpa(device, "vkEndCommandBuffer"));
     const auto submit = reinterpret_cast<PFN_vkQueueSubmit>(gdpa(device, "vkQueueSubmit"));
+    const auto create_fence = reinterpret_cast<PFN_vkCreateFence>(gdpa(device, "vkCreateFence"));
+    const auto destroy_fence = reinterpret_cast<PFN_vkDestroyFence>(gdpa(device, "vkDestroyFence"));
+    const auto get_fence_status = reinterpret_cast<PFN_vkGetFenceStatus>(gdpa(device, "vkGetFenceStatus"));
+    const auto reset_fences = reinterpret_cast<PFN_vkResetFences>(gdpa(device, "vkResetFences"));
+    const auto wait_for_fences = reinterpret_cast<PFN_vkWaitForFences>(gdpa(device, "vkWaitForFences"));
+    const auto create_semaphore = reinterpret_cast<PFN_vkCreateSemaphore>(gdpa(device, "vkCreateSemaphore"));
+    const auto destroy_semaphore = reinterpret_cast<PFN_vkDestroySemaphore>(gdpa(device, "vkDestroySemaphore"));
     assert(create_buffer && destroy_buffer && get_requirements && allocate_memory && free_memory &&
         bind_memory && map_memory && unmap_memory && flush && invalidate && get_queue &&
-        create_pool && destroy_pool && allocate_commands && begin && reset_buffer && copy && end && submit);
+        create_pool && destroy_pool && allocate_commands && begin && reset_buffer && copy && end && submit &&
+        create_fence && destroy_fence && get_fence_status && reset_fences && wait_for_fences &&
+        create_semaphore && destroy_semaphore);
     const char *device_commands[] = {"vkCreateBuffer", "vkDestroyBuffer",
         "vkGetBufferMemoryRequirements", "vkAllocateMemory", "vkFreeMemory",
         "vkBindBufferMemory", "vkMapMemory", "vkUnmapMemory",
-        "vkFlushMappedMemoryRanges", "vkInvalidateMappedMemoryRanges"};
+        "vkFlushMappedMemoryRanges", "vkInvalidateMappedMemoryRanges", "vkCreateFence",
+        "vkDestroyFence", "vkGetFenceStatus", "vkResetFences", "vkWaitForFences",
+        "vkCreateSemaphore", "vkDestroySemaphore"};
     for (const char *name : device_commands)
         assert(gipa(instance, name) == gdpa(device, name));
 
@@ -609,6 +622,60 @@ static void test_public_buffer_memory(PFN_vkGetInstanceProcAddr gipa,
     VkQueue queue{};
     get_queue(device, 0, 0, &queue);
     assert(queue);
+
+    device_allocator_state sync_allocator_state{};
+    VkAllocationCallbacks sync_allocator{};
+    sync_allocator.pUserData = &sync_allocator_state;
+    sync_allocator.pfnAllocation = device_allocate;
+    sync_allocator.pfnFree = device_free;
+    VkFenceCreateInfo fence_info{};
+    fence_info.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
+    fence_info.flags = VK_FENCE_CREATE_SIGNALED_BIT;
+    fail_device_allocation = true;
+    VkFence allocation_failed_fence{};
+    assert(create_fence(device, &fence_info, &sync_allocator,
+        &allocation_failed_fence) == VK_ERROR_OUT_OF_HOST_MEMORY && !allocation_failed_fence);
+    fail_device_allocation = false;
+    VkFence initially_signaled{};
+    assert(create_fence(device, &fence_info, &sync_allocator, &initially_signaled) ==
+        VK_SUCCESS && initially_signaled);
+    fence_info.flags = 0;
+    VkFence copy_fence{};
+    assert(create_fence(device, &fence_info, &sync_allocator, &copy_fence) ==
+        VK_SUCCESS && copy_fence);
+    VkFence rejected_fence = initially_signaled;
+    fence_info.flags = 2;
+    assert(create_fence(device, &fence_info, nullptr, &rejected_fence) ==
+        VK_ERROR_INITIALIZATION_FAILED && !rejected_fence);
+    fence_info.flags = 0;
+    VkFenceCreateInfo unsupported_fence = fence_info;
+    unsupported_fence.pNext = &unsupported_fence;
+    assert(create_fence(device, &unsupported_fence, nullptr, &rejected_fence) ==
+        VK_ERROR_INITIALIZATION_FAILED && !rejected_fence);
+    const VkFence pair_for_wait[] = {initially_signaled, copy_fence};
+    assert(get_fence_status(device, initially_signaled) == VK_SUCCESS &&
+        get_fence_status(device, copy_fence) == VK_NOT_READY);
+    assert(wait_for_fences(device, 2, pair_for_wait, VK_FALSE, 0) == VK_SUCCESS &&
+        wait_for_fences(device, 2, pair_for_wait, VK_TRUE, 0) == VK_TIMEOUT);
+    assert(reset_fences(device, 1, &initially_signaled) == VK_SUCCESS &&
+        get_fence_status(device, initially_signaled) == VK_NOT_READY &&
+        wait_for_fences(device, 1, &initially_signaled, VK_TRUE, 0) == VK_TIMEOUT &&
+        wait_for_fences(device, 1, &initially_signaled, VK_TRUE, 5000000) == VK_TIMEOUT);
+    assert(reset_fences(device, 0, nullptr) == VK_ERROR_INITIALIZATION_FAILED);
+
+    VkSemaphoreCreateInfo semaphore_info{};
+    semaphore_info.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO;
+    VkSemaphore ready_semaphore{}, next_semaphore{};
+    assert(create_semaphore(device, &semaphore_info, &sync_allocator, &ready_semaphore) ==
+        VK_SUCCESS && ready_semaphore);
+    assert(create_semaphore(device, &semaphore_info, &sync_allocator, &next_semaphore) ==
+        VK_SUCCESS && next_semaphore);
+    VkSemaphore rejected_semaphore{};
+    semaphore_info.flags = 1;
+    assert(create_semaphore(device, &semaphore_info, nullptr, &rejected_semaphore) ==
+        VK_ERROR_INITIALIZATION_FAILED && !rejected_semaphore);
+    semaphore_info.flags = 0;
+
     api_expected_copies[0] = {1, 5, 3};
     api_expected_copies[1] = {1000, 2000, 65472};
     api_expected_copies[2] = {66472, 67472, 8};
@@ -616,9 +683,74 @@ static void test_public_buffer_memory(PFN_vkGetInstanceProcAddr gipa,
     api_expected_copy_count = 4;
     api_expected_copy_index = 0;
     simulate_ranged_copy = true;
-    assert(submit(queue, 1, &submit_info, VK_NULL_HANDLE) == VK_SUCCESS);
+    submit_info.signalSemaphoreCount = 1;
+    submit_info.pSignalSemaphores = &ready_semaphore;
+    assert(submit(queue, 1, &submit_info, copy_fence) == VK_SUCCESS);
+    assert(get_fence_status(device, copy_fence) == VK_SUCCESS &&
+        wait_for_fences(device, 1, &copy_fence, VK_TRUE, UINT64_MAX) == VK_SUCCESS);
     assert(api_expected_copy_index == api_expected_copy_count);
     simulate_ranged_copy = false;
+
+    // Binary signal/wait state follows VkSubmitInfo batch order. The prior
+    // signal is consumed once, and each new signal becomes available only on
+    // successful completion of its batch.
+    const VkPipelineStageFlags transfer_stage = VK_PIPELINE_STAGE_TRANSFER_BIT;
+    VkSubmitInfo semaphore_batches[2]{};
+    for (auto &batch : semaphore_batches)
+        batch.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+    semaphore_batches[0].waitSemaphoreCount = 1;
+    semaphore_batches[0].pWaitSemaphores = &ready_semaphore;
+    semaphore_batches[0].pWaitDstStageMask = &transfer_stage;
+    semaphore_batches[0].signalSemaphoreCount = 1;
+    semaphore_batches[0].pSignalSemaphores = &next_semaphore;
+    semaphore_batches[1].waitSemaphoreCount = 1;
+    semaphore_batches[1].pWaitSemaphores = &next_semaphore;
+    semaphore_batches[1].pWaitDstStageMask = &transfer_stage;
+    semaphore_batches[1].signalSemaphoreCount = 1;
+    semaphore_batches[1].pSignalSemaphores = &ready_semaphore;
+    assert(submit(queue, 2, semaphore_batches, VK_NULL_HANDLE) == VK_SUCCESS);
+    VkSubmitInfo recycle_semaphore{};
+    recycle_semaphore.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+    recycle_semaphore.waitSemaphoreCount = 1;
+    recycle_semaphore.pWaitSemaphores = &ready_semaphore;
+    recycle_semaphore.pWaitDstStageMask = &transfer_stage;
+    recycle_semaphore.signalSemaphoreCount = 1;
+    recycle_semaphore.pSignalSemaphores = &ready_semaphore;
+    assert(submit(queue, 1, &recycle_semaphore, VK_NULL_HANDLE) == VK_SUCCESS);
+    const auto before_invalid_sync = trace;
+    const VkSemaphore duplicate_waits[] = {ready_semaphore, ready_semaphore};
+    const VkPipelineStageFlags duplicate_stages[] = {transfer_stage, transfer_stage};
+    VkSubmitInfo bad_wait{};
+    bad_wait.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+    bad_wait.waitSemaphoreCount = 2;
+    bad_wait.pWaitSemaphores = duplicate_waits;
+    bad_wait.pWaitDstStageMask = duplicate_stages;
+    assert(submit(queue, 1, &bad_wait, VK_NULL_HANDLE) ==
+        VK_ERROR_INITIALIZATION_FAILED && trace == before_invalid_sync);
+    bad_wait.waitSemaphoreCount = 1;
+    bad_wait.pWaitSemaphores = &ready_semaphore;
+    bad_wait.pWaitDstStageMask = &duplicate_stages[0];
+    const VkPipelineStageFlags unsupported_stage = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
+    bad_wait.pWaitDstStageMask = &unsupported_stage;
+    assert(submit(queue, 1, &bad_wait, VK_NULL_HANDLE) ==
+        VK_ERROR_INITIALIZATION_FAILED && trace == before_invalid_sync);
+    bad_wait.pWaitDstStageMask = &transfer_stage;
+    assert(submit(queue, 1, &bad_wait, VK_NULL_HANDLE) == VK_SUCCESS);
+    VkSubmitInfo no_work{};
+    no_work.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+    assert(submit(queue, 0, nullptr, initially_signaled) == VK_SUCCESS &&
+        get_fence_status(device, initially_signaled) == VK_SUCCESS);
+    assert(submit(queue, 1, &no_work, initially_signaled) ==
+        VK_ERROR_INITIALIZATION_FAILED && get_fence_status(device, initially_signaled) == VK_SUCCESS);
+    const VkFence any_ready[] = {copy_fence, initially_signaled};
+    assert(wait_for_fences(device, 2, any_ready, VK_TRUE, UINT64_MAX) == VK_SUCCESS);
+    const VkFence all_ready[] = {copy_fence, initially_signaled};
+    assert(reset_fences(device, 2, all_ready) == VK_SUCCESS &&
+        wait_for_fences(device, 2, all_ready, VK_FALSE, 0) == VK_TIMEOUT);
+    assert(submit(queue, 1, &no_work, initially_signaled) == VK_SUCCESS &&
+        get_fence_status(device, initially_signaled) == VK_SUCCESS);
+    assert(submit(queue, 1, &no_work, VK_NULL_HANDLE) == VK_SUCCESS);
+
     assert(map_memory(device, memory, 0, VK_WHOLE_SIZE, 0, &mapped) == VK_SUCCESS && mapped);
     base = static_cast<unsigned char *>(mapped);
     for (size_t i = 0; i < 73728; ++i) {
@@ -660,6 +792,11 @@ static void test_public_buffer_memory(PFN_vkGetInstanceProcAddr gipa,
     destroy_buffer(device, destination, &callbacks);
     assert(VirtualQuery(base, &page, sizeof(page)) && page.State == MEM_FREE);
     destroy_pool(device, pool, nullptr);
+    destroy_semaphore(device, ready_semaphore, &sync_allocator);
+    destroy_semaphore(device, next_semaphore, &sync_allocator);
+    destroy_fence(device, initially_signaled, &sync_allocator);
+    destroy_fence(device, copy_fence, &sync_allocator);
+    assert(sync_allocator_state.allocated == sync_allocator_state.freed + 1);
     destroy_device_api(device, nullptr);
     assert(callbacks_state.allocated == callbacks_state.freed && api_resource_count == 4);
     for (UINT i = 0; i < api_resource_count; ++i) assert(!api_resources[i].live);
@@ -1170,6 +1307,27 @@ int main()
         trace.clear();
         VkDevice lost_device{};
         assert(create_device_api(physical, &device_info, nullptr, &lost_device) == VK_SUCCESS);
+        const auto lost_create_fence = reinterpret_cast<PFN_vkCreateFence>(
+            gdpa(lost_device, "vkCreateFence"));
+        const auto lost_get_fence_status = reinterpret_cast<PFN_vkGetFenceStatus>(
+            gdpa(lost_device, "vkGetFenceStatus"));
+        const auto lost_wait_fences = reinterpret_cast<PFN_vkWaitForFences>(
+            gdpa(lost_device, "vkWaitForFences"));
+        const auto lost_create_semaphore = reinterpret_cast<PFN_vkCreateSemaphore>(
+            gdpa(lost_device, "vkCreateSemaphore"));
+        const auto lost_destroy_fence = reinterpret_cast<PFN_vkDestroyFence>(
+            gdpa(lost_device, "vkDestroyFence"));
+        const auto lost_destroy_semaphore = reinterpret_cast<PFN_vkDestroySemaphore>(
+            gdpa(lost_device, "vkDestroySemaphore"));
+        VkFenceCreateInfo lost_fence_info{};
+        lost_fence_info.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
+        VkFence lost_fence{};
+        assert(lost_create_fence(lost_device, &lost_fence_info, nullptr, &lost_fence) == VK_SUCCESS);
+        VkSemaphoreCreateInfo lost_semaphore_info{};
+        lost_semaphore_info.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO;
+        VkSemaphore lost_semaphore{};
+        assert(lost_create_semaphore(lost_device, &lost_semaphore_info, nullptr,
+            &lost_semaphore) == VK_SUCCESS);
         auto *lost_source = static_cast<unsigned char *>(VirtualAlloc(nullptr,
             osvgpu_probe_buffer_bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
         auto *lost_destination = static_cast<unsigned char *>(VirtualAlloc(nullptr,
@@ -1192,18 +1350,24 @@ int main()
         copy(lost_command, lost_buffers[0], lost_buffers[1], 1, &full_copy);
         assert(end(lost_command) == VK_SUCCESS);
         submit_info.pCommandBuffers = &lost_command;
+        submit_info.signalSemaphoreCount = 1;
+        submit_info.pSignalSemaphores = &lost_semaphore;
         fail = failure == 0 ? 'R' : failure == 1 ? 'F' : 0;
         skip_signal = failure == 2;
-        assert(submit(lost_queue, 1, &submit_info, VK_NULL_HANDLE) == VK_ERROR_DEVICE_LOST);
+        assert(submit(lost_queue, 1, &submit_info, lost_fence) == VK_ERROR_DEVICE_LOST);
         fail = 0;
         skip_signal = false;
         const auto failed_trace = trace;
-        assert(wait_queue(lost_queue) == VK_ERROR_DEVICE_LOST &&
+        assert(lost_get_fence_status(lost_device, lost_fence) == VK_ERROR_DEVICE_LOST &&
+            lost_wait_fences(lost_device, 1, &lost_fence, VK_TRUE, 0) == VK_ERROR_DEVICE_LOST &&
+            wait_queue(lost_queue) == VK_ERROR_DEVICE_LOST &&
             wait_device(lost_device) == VK_ERROR_DEVICE_LOST &&
             submit(lost_queue, 1, &submit_info, VK_NULL_HANDLE) == VK_ERROR_DEVICE_LOST &&
             submit(lost_queue, 0, nullptr, VK_NULL_HANDLE) == VK_ERROR_DEVICE_LOST &&
             trace == failed_trace);
         destroy_pool(lost_device, lost_pool, nullptr);
+        lost_destroy_semaphore(lost_device, lost_semaphore, nullptr);
+        lost_destroy_fence(lost_device, lost_fence, nullptr);
         destroy_device_api(lost_device, nullptr);
         check_backing(0, MEM_FREE);
         check_backing(1, MEM_FREE);

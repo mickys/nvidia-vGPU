@@ -85,6 +85,22 @@ struct VkDeviceMemory_T {
     VkAllocationCallbacks allocator;
     bool mapped, freed, owns_backing;
 };
+struct VkFence_T {
+    VkDevice_T *owner;
+    VkFence_T *next;
+    VkAllocationCallbacks allocator;
+    bool signaled;
+    bool in_flight;
+};
+struct VkSemaphore_T {
+    VkDevice_T *owner;
+    VkSemaphore_T *next;
+    VkAllocationCallbacks allocator;
+    bool signaled;
+    bool reserved;
+    bool planning;
+    bool planned_signaled;
+};
 struct VkCommandPool_T {
     VkDevice_T *owner;
     bool live;
@@ -112,6 +128,11 @@ struct VkDevice_T {
     VkDeviceSize allocated_memory_bytes;
     VkCommandPool_T command_pool;
     VkCommandBuffer_T command_buffer;
+    VkFence_T *fences;
+    VkSemaphore_T *semaphores;
+    SRWLOCK sync_lock;
+    CONDITION_VARIABLE sync_changed;
+    bool queue_busy;
     bool lost;
 };
 
@@ -635,6 +656,261 @@ static VKAPI_ATTR void VKAPI_CALL get_device_queue2(VkDevice device,
         get_device_queue(device, info->queueFamilyIndex, info->queueIndex, out);
 }
 
+static VkFence find_fence(VkDevice device, VkFence fence)
+{
+    for (VkFence item = device ? device->fences : nullptr; item; item = item->next)
+        if (item == fence) return item;
+    return nullptr;
+}
+
+static VkSemaphore find_semaphore(VkDevice device, VkSemaphore semaphore)
+{
+    for (VkSemaphore item = device ? device->semaphores : nullptr;
+         item; item = item->next)
+        if (item == semaphore) return item;
+    return nullptr;
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL create_fence(VkDevice device,
+    const VkFenceCreateInfo *info, const VkAllocationCallbacks *allocator,
+    VkFence *out)
+{
+    if (!out) return VK_ERROR_INITIALIZATION_FAILED;
+    *out = VK_NULL_HANDLE;
+    if (!device || !info || info->sType != VK_STRUCTURE_TYPE_FENCE_CREATE_INFO ||
+        info->pNext || (info->flags & ~VK_FENCE_CREATE_SIGNALED_BIT) ||
+        !valid_object_allocator(allocator))
+        return VK_ERROR_INITIALIZATION_FAILED;
+    auto *fence = allocate_vulkan_object<VkFence_T>(allocator,
+        VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
+    if (!fence) return VK_ERROR_OUT_OF_HOST_MEMORY;
+    fence->owner = device;
+    fence->signaled = (info->flags & VK_FENCE_CREATE_SIGNALED_BIT) != 0;
+    if (allocator) fence->allocator = *allocator;
+    AcquireSRWLockExclusive(&device->sync_lock);
+    fence->next = device->fences;
+    device->fences = fence;
+    ReleaseSRWLockExclusive(&device->sync_lock);
+    *out = fence;
+    return VK_SUCCESS;
+}
+
+static VKAPI_ATTR void VKAPI_CALL destroy_fence(VkDevice device, VkFence fence,
+    const VkAllocationCallbacks *)
+{
+    if (!device || !fence) return;
+    AcquireSRWLockExclusive(&device->sync_lock);
+    VkFence found = find_fence(device, fence);
+    if (!found || found->in_flight) {
+        ReleaseSRWLockExclusive(&device->sync_lock);
+        return;
+    }
+    auto **link = &device->fences;
+    while (*link != found) link = &(*link)->next;
+    *link = found->next;
+    ReleaseSRWLockExclusive(&device->sync_lock);
+    free_vulkan_object(found, found->allocator);
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL get_fence_status(VkDevice device, VkFence fence)
+{
+    if (!device || !fence) return VK_ERROR_INITIALIZATION_FAILED;
+    AcquireSRWLockShared(&device->sync_lock);
+    VkFence found = find_fence(device, fence);
+    const VkResult status = !found ? VK_ERROR_INITIALIZATION_FAILED :
+        found->signaled ? VK_SUCCESS :
+        device->lost ? VK_ERROR_DEVICE_LOST : VK_NOT_READY;
+    ReleaseSRWLockShared(&device->sync_lock);
+    return status;
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL reset_fences(VkDevice device,
+    uint32_t count, const VkFence *fences)
+{
+    if (!device || !count || !fences) return VK_ERROR_INITIALIZATION_FAILED;
+    AcquireSRWLockExclusive(&device->sync_lock);
+    for (uint32_t i = 0; i < count; ++i) {
+        VkFence fence = find_fence(device, fences[i]);
+        if (!fence || fence->in_flight) {
+            ReleaseSRWLockExclusive(&device->sync_lock);
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
+    }
+    for (uint32_t i = 0; i < count; ++i)
+        find_fence(device, fences[i])->signaled = false;
+    WakeAllConditionVariable(&device->sync_changed);
+    ReleaseSRWLockExclusive(&device->sync_lock);
+    return VK_SUCCESS;
+}
+
+static bool fence_wait_condition(VkDevice device, uint32_t count,
+    const VkFence *fences, bool wait_all)
+{
+    uint32_t signaled = 0;
+    for (uint32_t i = 0; i < count; ++i)
+        if (find_fence(device, fences[i])->signaled) ++signaled;
+    return wait_all ? signaled == count : signaled != 0;
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL wait_for_fences(VkDevice device,
+    uint32_t count, const VkFence *fences, VkBool32 wait_all, uint64_t timeout_ns)
+{
+    if (!device || !count || !fences ||
+        (wait_all != VK_FALSE && wait_all != VK_TRUE))
+        return VK_ERROR_INITIALIZATION_FAILED;
+    AcquireSRWLockExclusive(&device->sync_lock);
+    for (uint32_t i = 0; i < count; ++i) {
+        if (!find_fence(device, fences[i])) {
+            ReleaseSRWLockExclusive(&device->sync_lock);
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
+    }
+    if (fence_wait_condition(device, count, fences, wait_all == VK_TRUE)) {
+        ReleaseSRWLockExclusive(&device->sync_lock);
+        return VK_SUCCESS;
+    }
+    if (device->lost) {
+        ReleaseSRWLockExclusive(&device->sync_lock);
+        return VK_ERROR_DEVICE_LOST;
+    }
+    if (!timeout_ns) {
+        ReleaseSRWLockExclusive(&device->sync_lock);
+        return VK_TIMEOUT;
+    }
+    const bool infinite = timeout_ns == UINT64_MAX;
+    const ULONGLONG start_ms = GetTickCount64();
+    for (;;) {
+        DWORD wait_ms = INFINITE;
+        if (!infinite) {
+            const ULONGLONG elapsed_ms = GetTickCount64() - start_ms;
+            if (elapsed_ms > timeout_ns / 1000000ull) {
+                ReleaseSRWLockExclusive(&device->sync_lock);
+                return VK_TIMEOUT;
+            }
+            const uint64_t elapsed_ns = static_cast<uint64_t>(elapsed_ms) * 1000000ull;
+            const uint64_t remaining_ns = timeout_ns - elapsed_ns;
+            if (!remaining_ns) {
+                ReleaseSRWLockExclusive(&device->sync_lock);
+                return VK_TIMEOUT;
+            }
+            uint64_t remaining_ms = remaining_ns / 1000000ull +
+                ((remaining_ns % 1000000ull) != 0);
+            if (!remaining_ms) remaining_ms = 1;
+            if (remaining_ms >= INFINITE) remaining_ms = INFINITE - 1u;
+            wait_ms = static_cast<DWORD>(remaining_ms);
+        }
+        const BOOL awakened = SleepConditionVariableSRW(&device->sync_changed,
+            &device->sync_lock, wait_ms, 0);
+        const DWORD error = awakened ? ERROR_SUCCESS : GetLastError();
+        if (!awakened && error != ERROR_TIMEOUT) {
+            ReleaseSRWLockExclusive(&device->sync_lock);
+            return VK_ERROR_UNKNOWN;
+        }
+        if (fence_wait_condition(device, count, fences, wait_all == VK_TRUE)) {
+            ReleaseSRWLockExclusive(&device->sync_lock);
+            return VK_SUCCESS;
+        }
+        if (device->lost) {
+            ReleaseSRWLockExclusive(&device->sync_lock);
+            return VK_ERROR_DEVICE_LOST;
+        }
+        if (!awakened && !infinite) {
+            const ULONGLONG elapsed_ms = GetTickCount64() - start_ms;
+            if (elapsed_ms > timeout_ns / 1000000ull ||
+                static_cast<uint64_t>(elapsed_ms) * 1000000ull >= timeout_ns) {
+                ReleaseSRWLockExclusive(&device->sync_lock);
+                return VK_TIMEOUT;
+            }
+        }
+    }
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL create_semaphore(VkDevice device,
+    const VkSemaphoreCreateInfo *info, const VkAllocationCallbacks *allocator,
+    VkSemaphore *out)
+{
+    if (!out) return VK_ERROR_INITIALIZATION_FAILED;
+    *out = VK_NULL_HANDLE;
+    if (!device || !info || info->sType != VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO ||
+        info->pNext || info->flags || !valid_object_allocator(allocator))
+        return VK_ERROR_INITIALIZATION_FAILED;
+    auto *semaphore = allocate_vulkan_object<VkSemaphore_T>(allocator,
+        VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
+    if (!semaphore) return VK_ERROR_OUT_OF_HOST_MEMORY;
+    semaphore->owner = device;
+    if (allocator) semaphore->allocator = *allocator;
+    AcquireSRWLockExclusive(&device->sync_lock);
+    semaphore->next = device->semaphores;
+    device->semaphores = semaphore;
+    ReleaseSRWLockExclusive(&device->sync_lock);
+    *out = semaphore;
+    return VK_SUCCESS;
+}
+
+static VKAPI_ATTR void VKAPI_CALL destroy_semaphore(VkDevice device,
+    VkSemaphore semaphore, const VkAllocationCallbacks *)
+{
+    if (!device || !semaphore) return;
+    AcquireSRWLockExclusive(&device->sync_lock);
+    VkSemaphore found = find_semaphore(device, semaphore);
+    if (!found || found->reserved) {
+        ReleaseSRWLockExclusive(&device->sync_lock);
+        return;
+    }
+    auto **link = &device->semaphores;
+    while (*link != found) link = &(*link)->next;
+    *link = found->next;
+    ReleaseSRWLockExclusive(&device->sync_lock);
+    free_vulkan_object(found, found->allocator);
+}
+
+static bool transfer_wait_stage_mask_valid(VkPipelineStageFlags stages)
+{
+    constexpr VkPipelineStageFlags supported = VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT |
+        VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT |
+        VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+    return stages && (stages & ~supported) == 0;
+}
+
+static void release_submit_reservations(VkDevice device, uint32_t count,
+    const VkSubmitInfo *submits)
+{
+    for (uint32_t i = 0; i < count; ++i) {
+        const auto &batch = submits[i];
+        for (uint32_t j = 0; batch.pWaitSemaphores &&
+             j < batch.waitSemaphoreCount; ++j) {
+            VkSemaphore semaphore = find_semaphore(device, batch.pWaitSemaphores[j]);
+            if (semaphore) {
+                semaphore->reserved = false;
+                semaphore->planning = false;
+            }
+        }
+        for (uint32_t j = 0; batch.pSignalSemaphores &&
+             j < batch.signalSemaphoreCount; ++j) {
+            VkSemaphore semaphore = find_semaphore(device, batch.pSignalSemaphores[j]);
+            if (semaphore) {
+                semaphore->reserved = false;
+                semaphore->planning = false;
+            }
+        }
+    }
+}
+
+static bool reserve_planned_semaphore(VkDevice device, VkSemaphore handle,
+    VkSemaphore &semaphore)
+{
+    semaphore = find_semaphore(device, handle);
+    if (!semaphore) return false;
+    if (!semaphore->reserved) {
+        semaphore->reserved = true;
+        semaphore->planning = true;
+        semaphore->planned_signaled = semaphore->signaled;
+    } else if (!semaphore->planning) {
+        return false;
+    }
+    return true;
+}
+
 // The transfer backend waits for its completion event before a successful
 // QueueSubmit returns. With one externally synchronized queue, no work remains
 // for an idle call to drain; a failed submission permanently loses this device.
@@ -642,7 +918,18 @@ static VKAPI_ATTR VkResult VKAPI_CALL queue_wait_idle(VkQueue queue)
 {
     if (!queue || !queue->owner || queue != &queue->owner->queue)
         return VK_ERROR_INITIALIZATION_FAILED;
-    return queue->owner->lost ? VK_ERROR_DEVICE_LOST : VK_SUCCESS;
+    VkDevice device = queue->owner;
+    AcquireSRWLockExclusive(&device->sync_lock);
+    while (device->queue_busy && !device->lost) {
+        if (!SleepConditionVariableSRW(&device->sync_changed,
+                &device->sync_lock, INFINITE, 0)) {
+            ReleaseSRWLockExclusive(&device->sync_lock);
+            return VK_ERROR_UNKNOWN;
+        }
+    }
+    const VkResult result = device->lost ? VK_ERROR_DEVICE_LOST : VK_SUCCESS;
+    ReleaseSRWLockExclusive(&device->sync_lock);
+    return result;
 }
 
 static VKAPI_ATTR VkResult VKAPI_CALL device_wait_idle(VkDevice device)
@@ -1090,23 +1377,71 @@ static VKAPI_ATTR VkResult VKAPI_CALL end_command_buffer(VkCommandBuffer buffer)
 static VKAPI_ATTR VkResult VKAPI_CALL queue_submit(VkQueue queue, uint32_t count,
     const VkSubmitInfo *submits, VkFence fence)
 {
-    if (!queue || !queue->owner || fence || (count && !submits))
+    if (!queue || !queue->owner || (count && !submits))
         return VK_ERROR_INITIALIZATION_FAILED;
-    if (queue->owner->lost) return VK_ERROR_DEVICE_LOST;
-    retry_device_buffer_destroys(queue->owner);
-    // Validate every batch before emitting backend work. Zero batches and zero
-    // command-buffer batches are legal and do not require attached allocations.
+    VkDevice device = queue->owner;
+    retry_device_buffer_destroys(device);
+
+    AcquireSRWLockExclusive(&device->sync_lock);
+    if (device->lost) {
+        ReleaseSRWLockExclusive(&device->sync_lock);
+        return VK_ERROR_DEVICE_LOST;
+    }
+    if (device->queue_busy) {
+        ReleaseSRWLockExclusive(&device->sync_lock);
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    device->queue_busy = true;
+    bool valid = true;
+    VkFence submit_fence = VK_NULL_HANDLE;
+    if (fence) {
+        submit_fence = find_fence(device, fence);
+        if (!submit_fence || submit_fence->signaled || submit_fence->in_flight)
+            valid = false;
+    }
+
+    // Model each batch's binary-semaphore operation order before touching GPU
+    // state. This accepts a signal in an earlier batch followed by a wait in a
+    // later batch, while ensuring every wait has one available prior signal.
     for (uint32_t i = 0; i < count; ++i) {
         const auto &batch = submits[i];
         if (batch.sType != VK_STRUCTURE_TYPE_SUBMIT_INFO || batch.pNext ||
-            batch.waitSemaphoreCount || batch.signalSemaphoreCount ||
-            (batch.commandBufferCount && !batch.pCommandBuffers))
-            return VK_ERROR_INITIALIZATION_FAILED;
+            (batch.waitSemaphoreCount &&
+                (!batch.pWaitSemaphores || !batch.pWaitDstStageMask)) ||
+            (batch.signalSemaphoreCount && !batch.pSignalSemaphores) ||
+            (batch.commandBufferCount && !batch.pCommandBuffers)) {
+            valid = false;
+            break;
+        }
+        for (uint32_t j = 0; j < batch.waitSemaphoreCount; ++j) {
+            VkSemaphore semaphore = nullptr;
+            if (!transfer_wait_stage_mask_valid(batch.pWaitDstStageMask[j]) ||
+                !reserve_planned_semaphore(device, batch.pWaitSemaphores[j], semaphore) ||
+                !semaphore->planned_signaled) {
+                valid = false;
+                break;
+            }
+            semaphore->planned_signaled = false;
+        }
+        if (!valid) break;
+        for (uint32_t j = 0; j < batch.signalSemaphoreCount; ++j) {
+            VkSemaphore semaphore = nullptr;
+            if (!reserve_planned_semaphore(device, batch.pSignalSemaphores[j], semaphore) ||
+                semaphore->planned_signaled) {
+                valid = false;
+                break;
+            }
+            semaphore->planned_signaled = true;
+        }
+        if (!valid) break;
         for (uint32_t j = 0; j < batch.commandBufferCount; ++j) {
             auto *buffer = batch.pCommandBuffers[j];
-            if (!buffer || buffer != &queue->owner->command_buffer || !buffer->live ||
+            if (!buffer || buffer != &device->command_buffer || !buffer->live ||
                 buffer->state != osvgpu_command_state::executable)
-                return VK_ERROR_INITIALIZATION_FAILED;
+            {
+                valid = false;
+                break;
+            }
             for (auto *copy = buffer->copies; copy; copy = copy->next) {
                 if (!copy->source || !copy->destination || !copy->source->live ||
                     !copy->destination->live || copy->source->destroy_requested ||
@@ -1114,22 +1449,48 @@ static VKAPI_ATTR VkResult VKAPI_CALL queue_submit(VkQueue queue, uint32_t count
                     !copy->destination->memory || copy->source->memory->freed ||
                     copy->destination->memory->freed || !copy->source->allocation ||
                     !copy->destination->allocation)
-                    return VK_ERROR_INITIALIZATION_FAILED;
+                {
+                    valid = false;
+                    break;
+                }
                 for (uint32_t a = 0; a < copy->region_count; ++a) {
                     const auto &region = copy->regions[a];
                     if (copy->source->memory == copy->destination->memory) {
                         const VkDeviceSize source_begin = copy->source->memory_offset + region.srcOffset;
                         const VkDeviceSize destination_begin = copy->destination->memory_offset + region.dstOffset;
                         if (source_begin < destination_begin + region.size &&
-                            destination_begin < source_begin + region.size)
-                            return VK_ERROR_INITIALIZATION_FAILED;
+                            destination_begin < source_begin + region.size) {
+                            valid = false;
+                            break;
+                        }
                     }
                 }
+                if (!valid) break;
             }
+            if (!valid) break;
         }
+        if (!valid) break;
     }
+    if (!valid) {
+        release_submit_reservations(device, count, submits);
+        device->queue_busy = false;
+        WakeAllConditionVariable(&device->sync_changed);
+        ReleaseSRWLockExclusive(&device->sync_lock);
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    if (submit_fence) submit_fence->in_flight = true;
+    ReleaseSRWLockExclusive(&device->sync_lock);
+
+    // The WDDM helper returns only after its D3DKMT CPU event is observed, so
+    // each batch's wait, commands, and signals can be committed in order. A
+    // transport failure after work may have started is sticky device loss.
     for (uint32_t i = 0; i < count; ++i) {
         const auto &batch = submits[i];
+        AcquireSRWLockExclusive(&device->sync_lock);
+        for (uint32_t j = 0; j < batch.waitSemaphoreCount; ++j)
+            find_semaphore(device, batch.pWaitSemaphores[j])->signaled = false;
+        ReleaseSRWLockExclusive(&device->sync_lock);
+
         for (uint32_t j = 0; j < batch.commandBufferCount; ++j) {
             auto *buffer = batch.pCommandBuffers[j];
             for (auto *copy = buffer->copies; copy; copy = copy->next) {
@@ -1142,11 +1503,17 @@ static VKAPI_ATTR VkResult VKAPI_CALL queue_submit(VkQueue queue, uint32_t count
                         const VkDeviceSize source_offset = region.srcOffset + completed;
                         const VkDeviceSize destination_offset = region.dstOffset + completed;
                         if (source_offset > UINT_MAX || destination_offset > UINT_MAX) {
-                            queue->owner->lost = true;
+                            AcquireSRWLockExclusive(&device->sync_lock);
+                            device->lost = true;
+                            if (submit_fence) submit_fence->in_flight = false;
+                            release_submit_reservations(device, count, submits);
+                            device->queue_busy = false;
+                            WakeAllConditionVariable(&device->sync_changed);
+                            ReleaseSRWLockExclusive(&device->sync_lock);
                             return VK_ERROR_DEVICE_LOST;
                         }
                         const NTSTATUS status = osvgpu_submit_wddm_buffer_copy(
-                            queue->owner->transfer->backend, transfer_calls(),
+                            device->transfer->backend, transfer_calls(),
                             copy->source->allocation,
                             static_cast<UINT>(copy->source->size),
                             copy->destination->allocation,
@@ -1154,7 +1521,13 @@ static VKAPI_ATTR VkResult VKAPI_CALL queue_submit(VkQueue queue, uint32_t count
                             static_cast<UINT>(source_offset),
                             static_cast<UINT>(destination_offset), chunk);
                         if (status != STATUS_SUCCESS) {
-                            queue->owner->lost = true;
+                            AcquireSRWLockExclusive(&device->sync_lock);
+                            device->lost = true;
+                            if (submit_fence) submit_fence->in_flight = false;
+                            release_submit_reservations(device, count, submits);
+                            device->queue_busy = false;
+                            WakeAllConditionVariable(&device->sync_changed);
+                            ReleaseSRWLockExclusive(&device->sync_lock);
                             return VK_ERROR_DEVICE_LOST;
                         }
                         completed += chunk;
@@ -1162,7 +1535,22 @@ static VKAPI_ATTR VkResult VKAPI_CALL queue_submit(VkQueue queue, uint32_t count
                 }
             }
         }
+        AcquireSRWLockExclusive(&device->sync_lock);
+        for (uint32_t j = 0; j < batch.signalSemaphoreCount; ++j)
+            find_semaphore(device, batch.pSignalSemaphores[j])->signaled = true;
+        WakeAllConditionVariable(&device->sync_changed);
+        ReleaseSRWLockExclusive(&device->sync_lock);
     }
+
+    AcquireSRWLockExclusive(&device->sync_lock);
+    if (submit_fence) {
+        submit_fence->signaled = true;
+        submit_fence->in_flight = false;
+    }
+    release_submit_reservations(device, count, submits);
+    device->queue_busy = false;
+    WakeAllConditionVariable(&device->sync_changed);
+    ReleaseSRWLockExclusive(&device->sync_lock);
     return VK_SUCCESS;
 }
 
@@ -1219,6 +1607,22 @@ static VKAPI_ATTR void VKAPI_CALL destroy_device(VkDevice device,
     const VkAllocationCallbacks *)
 {
     if (!device) return;
+    AcquireSRWLockExclusive(&device->sync_lock);
+    VkFence fence = device->fences;
+    device->fences = nullptr;
+    while (fence) {
+        VkFence next = fence->next;
+        free_vulkan_object(fence, fence->allocator);
+        fence = next;
+    }
+    VkSemaphore semaphore = device->semaphores;
+    device->semaphores = nullptr;
+    while (semaphore) {
+        VkSemaphore next = semaphore->next;
+        free_vulkan_object(semaphore, semaphore->allocator);
+        semaphore = next;
+    }
+    ReleaseSRWLockExclusive(&device->sync_lock);
     while (device->owned_buffers) {
         VkBuffer buffer = device->owned_buffers;
         NTSTATUS status = STATUS_SUCCESS;
@@ -1291,6 +1695,8 @@ static VKAPI_ATTR VkResult VKAPI_CALL create_device(
     auto *device = new (storage) VkDevice_T{};
     set_loader_magic_value(device);
     set_loader_magic_value(&device->queue);
+    InitializeSRWLock(&device->sync_lock);
+    InitializeConditionVariable(&device->sync_changed);
     device->physical = physical;
     device->transfer = transfer;
     device->queue.owner = device;
@@ -1429,6 +1835,20 @@ static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL get_device_proc_addr(
         return reinterpret_cast<PFN_vkVoidFunction>(invalidate_mapped_ranges);
     if (!std::strcmp(name, "vkQueueSubmit"))
         return reinterpret_cast<PFN_vkVoidFunction>(queue_submit);
+    if (!std::strcmp(name, "vkCreateFence"))
+        return reinterpret_cast<PFN_vkVoidFunction>(create_fence);
+    if (!std::strcmp(name, "vkDestroyFence"))
+        return reinterpret_cast<PFN_vkVoidFunction>(destroy_fence);
+    if (!std::strcmp(name, "vkGetFenceStatus"))
+        return reinterpret_cast<PFN_vkVoidFunction>(get_fence_status);
+    if (!std::strcmp(name, "vkResetFences"))
+        return reinterpret_cast<PFN_vkVoidFunction>(reset_fences);
+    if (!std::strcmp(name, "vkWaitForFences"))
+        return reinterpret_cast<PFN_vkVoidFunction>(wait_for_fences);
+    if (!std::strcmp(name, "vkCreateSemaphore"))
+        return reinterpret_cast<PFN_vkVoidFunction>(create_semaphore);
+    if (!std::strcmp(name, "vkDestroySemaphore"))
+        return reinterpret_cast<PFN_vkVoidFunction>(destroy_semaphore);
 #else
     (void)device; (void)name;
 #endif
@@ -1506,6 +1926,13 @@ vk_icdGetInstanceProcAddr(VkInstance instance, const char *name)
     PROC(vkQueueWaitIdle, queue_wait_idle);
     PROC(vkDeviceWaitIdle, device_wait_idle);
     PROC(vkQueueSubmit, queue_submit);
+    PROC(vkCreateFence, create_fence);
+    PROC(vkDestroyFence, destroy_fence);
+    PROC(vkGetFenceStatus, get_fence_status);
+    PROC(vkResetFences, reset_fences);
+    PROC(vkWaitForFences, wait_for_fences);
+    PROC(vkCreateSemaphore, create_semaphore);
+    PROC(vkDestroySemaphore, destroy_semaphore);
     PROC(vkCreateBuffer, create_buffer);
     PROC(vkDestroyBuffer, destroy_buffer);
     PROC(vkGetBufferMemoryRequirements, get_buffer_memory_requirements);
