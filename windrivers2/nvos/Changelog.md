@@ -1,5 +1,13 @@
 # Changelog
 
+## Vulkan · controlled two-owned-buffer recording and transfer profile
+
+Commit timestamp: 2026-11-25T12:42:43+02:00 · 2026-11-25 12:42:43 EET (UTC+02:00) · `e3403f8`
+
+Fixed controlled two-owned-buffer command recording and copy behavior: double Begin is rejected while retaining the in-progress command and recorded copy; executable/invalid command buffers still require pool reset. Bounded owned-slot queue copies verify invalid ranges and guards, while Render replacement backing views are recorded before signaling. Current-source production, controlled and direct Werror builds plus controlled/direct positive replays passed. Public physical-device enumeration remains zero; generic resource/synchronization capabilities, public logical device, native application and GPU behavior remain unqualified.
+
+Exact patch 2a756129c40cd7a2174969e11bf2e77817a4089a68881c8d6da73bb7d4029738; independent review plan5-vulkan-recording-review-206; current-source checks in plan5-vulkan-merge-209. Historical GDPA self-lookup rejection is unchanged.
+
 ## OpenGL · selection state and clipped-polygon culling
 
 Commit timestamp: 2026-11-25T12:26:10+02:00 · 2026-11-25 12:26:10 EET (UTC+02:00) · `762b27e`

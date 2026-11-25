@@ -720,6 +720,11 @@
       "api": "OpenGL",
       "name": "GL 1.1 selection internal CPU behavior",
       "description": "Internal selection CPU fixtures passed bounded hit records, name-stack snapshots, depth conversion, clip/cull behavior, overflow, zero-size/null registration, display-list timing and no-backend selection. Fourteen Werror fixture builds and fourteen Wine replays passed; the cross-eye culling matrix covered twelve cases plus an uncull control, and the preserved pre-fix negative control detected the regression. No current native/public ICD or GPU claim. GL_FEEDBACK remains unfinished."
+    },
+    {
+      "api": "Vulkan",
+      "name": "Vulkan controlled two-owned-buffer transfer profile",
+      "description": "The controlled internal profile verifies command-pool/buffer lifecycle and rejects a second Begin without discarding the open recording or prior copy. Executable/invalid rerecording requires pool reset; bounded copy offsets/ranges, owned source slot 0 and destination slot 1, guard bytes, and Render backing-view rotation before signal are covered. Current-source production ICD, controlled fixture and direct loader Werror builds passed; controlled and direct positive replays passed. Public physical-device enumeration remains zero. This does not qualify generic buffers/memory, semaphores/fences, a public logical device, native applications or GPU execution. Historical GDPA self-lookup rejection is unchanged."
     }
   ]
 }
