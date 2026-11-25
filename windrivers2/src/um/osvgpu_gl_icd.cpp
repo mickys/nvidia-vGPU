@@ -318,11 +318,22 @@ using StipplePattern = std::array<GLuint, 32>;
 enum class ListOp { front_face, depth_range, polygon_offset, polygon_mode, edge_flag, polygon_stipple, begin, end, vertex, rectangle, raster_position, bitmap, translate, normal, color, material, shade, call, call_offset, list_base, enable, disable, alpha_func, blend_func,
                     tex_coord, bind_texture, tex_env, texture_upload, array_draw, fog, hint,
                     fog_coord, push_attrib, pop_attrib, color_material, light_model, light, clip_plane, tex_gen_mode,
-                    clear, clear_index, clear_color, clear_depth, clear_stencil, depth_mask, stencil_mask, scissor, stencil_func, stencil_op, color_mask, draw_buffer, read_buffer, scale, push_matrix, pop_matrix, matrix_mode, load_identity, load_matrix, mult_matrix, prioritize_textures, map_grid1, map_grid2, map1, eval1, tex_parameter, index, index_mask };
+                    clear, clear_index, clear_color, clear_depth, clear_stencil, depth_mask, stencil_mask, scissor, stencil_func, stencil_op, color_mask, draw_buffer, read_buffer, scale, push_matrix, pop_matrix, matrix_mode, load_identity, load_matrix, mult_matrix, prioritize_textures, map_grid1, map_grid2, map1, eval1, tex_parameter, index, index_mask, pixel_transfer_f, pixel_transfer_i };
 
 struct PixelStoreState {
     GLint alignment = 4, row_length = 0, skip_rows = 0, skip_pixels = 0;
     GLint swap_bytes = GL_FALSE, lsb_first = GL_FALSE;
+};
+
+// OpenGL 1.1 pixel transfer state. Indexed and depth/stencil transfer
+// operations are not exposed by this ICD's current image paths, but their
+// state remains queryable and participates in GL_PIXEL_MODE_BIT.
+struct PixelTransferState {
+    GLfloat red_scale = 1, green_scale = 1, blue_scale = 1, alpha_scale = 1;
+    GLfloat red_bias = 0, green_bias = 0, blue_bias = 0, alpha_bias = 0;
+    GLfloat depth_scale = 1, depth_bias = 0;
+    GLint index_shift = 0, index_offset = 0;
+    bool map_color = false, map_stencil = false;
 };
 
 struct BitmapView {
@@ -585,6 +596,7 @@ struct ServerAttrib {
     FogState fog;
     bool fog_enabled, enables[ARRAYSIZE(saved_enables)], lights[light_count];
     GLfloat fog_index, fog_coord, color[4], uv[4];
+    PixelTransferState pixel_transfer;
     Vec3 normal;
     RasterPosition raster_position;
     bool lighting, color_material, two_sided, local_viewer;
@@ -1042,6 +1054,7 @@ struct Context {
     Texture default_texture, *bound_texture = nullptr;
     GLfloat uv[4] = {0, 0, 0, 1};
     PixelStoreState pack, unpack;
+    PixelTransferState pixel_transfer;
     // Client-owned storage, read only during array draws.
     ClientArrays arrays;
     ClientAttrib client_attribs[max_client_attrib_depth];
@@ -2282,6 +2295,20 @@ void APIENTRY get_state(GLenum name, Scalar *values)
     case GL_UNPACK_ROW_LENGTH: store(0, current->unpack.row_length); break;
     case GL_UNPACK_SKIP_ROWS: store(0, current->unpack.skip_rows); break;
     case GL_UNPACK_SKIP_PIXELS: store(0, current->unpack.skip_pixels); break;
+    case GL_RED_SCALE: store(0, current->pixel_transfer.red_scale); break;
+    case GL_GREEN_SCALE: store(0, current->pixel_transfer.green_scale); break;
+    case GL_BLUE_SCALE: store(0, current->pixel_transfer.blue_scale); break;
+    case GL_ALPHA_SCALE: store(0, current->pixel_transfer.alpha_scale); break;
+    case GL_RED_BIAS: store(0, current->pixel_transfer.red_bias); break;
+    case GL_GREEN_BIAS: store(0, current->pixel_transfer.green_bias); break;
+    case GL_BLUE_BIAS: store(0, current->pixel_transfer.blue_bias); break;
+    case GL_ALPHA_BIAS: store(0, current->pixel_transfer.alpha_bias); break;
+    case GL_DEPTH_SCALE: store(0, current->pixel_transfer.depth_scale); break;
+    case GL_DEPTH_BIAS: store(0, current->pixel_transfer.depth_bias); break;
+    case GL_INDEX_SHIFT: store(0, current->pixel_transfer.index_shift); break;
+    case GL_INDEX_OFFSET: store(0, current->pixel_transfer.index_offset); break;
+    case GL_MAP_COLOR: store(0, current->pixel_transfer.map_color); break;
+    case GL_MAP_STENCIL: store(0, current->pixel_transfer.map_stencil); break;
     case GL_CURRENT_TEXTURE_COORDS:
         store(0, current->uv[0]); store(1, current->uv[1]); store(2, current->uv[2]); store(3, current->uv[3]);
         break;
@@ -4072,6 +4099,24 @@ bool unpack_texture_rows(GLubyte *destination, size_t row_bytes, GLsizei width,
     return true;
 }
 
+void apply_color_pixel_transfer(GLubyte *rgba, size_t count, const PixelTransferState &transfer, bool rgb_storage = false)
+{
+    const GLfloat scales[4] = {transfer.red_scale, transfer.green_scale,
+                               transfer.blue_scale, transfer.alpha_scale};
+    const GLfloat biases[4] = {transfer.red_bias, transfer.green_bias,
+                               transfer.blue_bias, transfer.alpha_bias};
+    for (size_t i = 0; i < count; ++i) {
+        auto *pixel = rgba + i * 4;
+        for (unsigned channel = 0; channel < 4; ++channel) {
+            const double transformed = static_cast<double>(pixel[channel]) / 255.0 *
+                scales[channel] + biases[channel];
+            pixel[channel] = static_cast<GLubyte>(std::lround(
+                std::clamp(std::isnan(transformed) ? 0.0 : transformed, 0.0, 1.0) * 255.0));
+        }
+        if (rgb_storage) pixel[3] = 255; // RGB internal storage has implicit alpha one.
+    }
+}
+
 void apply_texture_upload(const TextureUpload &upload, GLenum format, const GLvoid *pixels,
                           const PixelStoreState &unpack)
 {
@@ -4089,6 +4134,8 @@ void apply_texture_upload(const TextureUpload &upload, GLenum format, const GLvo
         if (pixels) {
             if (!unpack_texture_rows(rgba.get(), row_bytes, width, height, rgb, format, pixels, unpack))
                 return;
+            apply_color_pixel_transfer(rgba.get(), static_cast<size_t>(width) * height,
+                                       current->pixel_transfer, rgb);
         } else {
             memset(rgba.get(), 0, row_bytes * height);
             if (rgb)
@@ -4129,9 +4176,20 @@ void apply_texture_upload(const TextureUpload &upload, GLenum format, const GLvo
     }
 
     const size_t row_bytes = image.width * 4;
-    if (!unpack_texture_rows(image.rgba + y * row_bytes + x * 4, row_bytes, width, height,
+    const size_t upload_row_bytes = static_cast<size_t>(width) * 4;
+    std::unique_ptr<GLubyte[]> rgba(new (std::nothrow) GLubyte[upload_row_bytes * height]);
+    if (!rgba) {
+        set_error(GL_OUT_OF_MEMORY);
+        return;
+    }
+    if (!unpack_texture_rows(rgba.get(), upload_row_bytes, width, height,
                              image.format == GL_RGB, format, pixels, unpack))
         return;
+    apply_color_pixel_transfer(rgba.get(), static_cast<size_t>(width) * height,
+                               current->pixel_transfer, image.format == GL_RGB);
+    for (GLsizei row = 0; row < height; ++row)
+        memcpy(image.rgba + (y + row) * row_bytes + x * 4,
+               rgba.get() + row * upload_row_bytes, upload_row_bytes);
     // Every sharing context must rebuild its cached immutable texture on next use.
     texture.revision = InterlockedIncrement64(&image_revision);
 }
@@ -6194,6 +6252,108 @@ void APIENTRY pixel_store_f(GLenum name, GLfloat value)
     pixel_store_i(name, static_cast<GLint>(rounded));
 }
 
+void APIENTRY pixel_transfer_f(GLenum name, GLfloat value)
+{
+    if (!outside_primitive())
+        return;
+    bool real_parameter = false, integer_parameter = false, boolean_parameter = false;
+    GLfloat *parameter = nullptr;
+    switch (name) {
+    case GL_RED_SCALE: parameter = &current->pixel_transfer.red_scale; real_parameter = true; break;
+    case GL_GREEN_SCALE: parameter = &current->pixel_transfer.green_scale; real_parameter = true; break;
+    case GL_BLUE_SCALE: parameter = &current->pixel_transfer.blue_scale; real_parameter = true; break;
+    case GL_ALPHA_SCALE: parameter = &current->pixel_transfer.alpha_scale; real_parameter = true; break;
+    case GL_RED_BIAS: parameter = &current->pixel_transfer.red_bias; real_parameter = true; break;
+    case GL_GREEN_BIAS: parameter = &current->pixel_transfer.green_bias; real_parameter = true; break;
+    case GL_BLUE_BIAS: parameter = &current->pixel_transfer.blue_bias; real_parameter = true; break;
+    case GL_ALPHA_BIAS: parameter = &current->pixel_transfer.alpha_bias; real_parameter = true; break;
+    case GL_DEPTH_SCALE: parameter = &current->pixel_transfer.depth_scale; real_parameter = true; break;
+    case GL_DEPTH_BIAS: parameter = &current->pixel_transfer.depth_bias; real_parameter = true; break;
+    default: break;
+    }
+    GLint *integer = nullptr;
+    switch (name) {
+    case GL_INDEX_SHIFT: integer = &current->pixel_transfer.index_shift; integer_parameter = true; break;
+    case GL_INDEX_OFFSET: integer = &current->pixel_transfer.index_offset; integer_parameter = true; break;
+    default: break;
+    }
+    boolean_parameter = name == GL_MAP_COLOR || name == GL_MAP_STENCIL;
+    if (!real_parameter && !integer_parameter && !boolean_parameter) {
+        set_error(GL_INVALID_ENUM);
+        return;
+    }
+    if (integer_parameter) {
+        if (!std::isfinite(value) || value < static_cast<GLfloat>(INT_MIN) ||
+            value >= 2147483648.0f) {
+            set_error(GL_INVALID_VALUE);
+            return;
+        }
+        const double rounded = std::floor(static_cast<double>(value) + 0.5);
+        if (rounded < INT_MIN || rounded > INT_MAX) {
+            set_error(GL_INVALID_VALUE);
+            return;
+        }
+    }
+    ListCommand command{};
+    command.op = ListOp::pixel_transfer_f;
+    command.first = name;
+    command.values[0] = value;
+    if (record_list_command(std::move(command)))
+        return;
+    if (real_parameter) {
+        *parameter = value;
+    } else if (integer_parameter) {
+        *integer = static_cast<GLint>(std::floor(static_cast<double>(value) + 0.5));
+    } else if (name == GL_MAP_COLOR) {
+        current->pixel_transfer.map_color = value != 0.0f;
+    } else {
+        current->pixel_transfer.map_stencil = value != 0.0f;
+    }
+}
+
+void APIENTRY pixel_transfer_i(GLenum name, GLint value)
+{
+    if (!outside_primitive())
+        return;
+    const bool valid = name == GL_INDEX_SHIFT || name == GL_INDEX_OFFSET ||
+        name == GL_MAP_COLOR || name == GL_MAP_STENCIL || name == GL_RED_SCALE ||
+        name == GL_GREEN_SCALE || name == GL_BLUE_SCALE || name == GL_ALPHA_SCALE ||
+        name == GL_RED_BIAS || name == GL_GREEN_BIAS || name == GL_BLUE_BIAS ||
+        name == GL_ALPHA_BIAS || name == GL_DEPTH_SCALE || name == GL_DEPTH_BIAS;
+    if (!valid) {
+        set_error(GL_INVALID_ENUM);
+        return;
+    }
+    ListCommand command{};
+    command.op = ListOp::pixel_transfer_i;
+    command.first = name;
+    command.plane[0] = value;
+    if (record_list_command(std::move(command)))
+        return;
+    switch (name) {
+    case GL_INDEX_SHIFT: current->pixel_transfer.index_shift = value; return;
+    case GL_INDEX_OFFSET: current->pixel_transfer.index_offset = value; return;
+    case GL_MAP_COLOR: current->pixel_transfer.map_color = value != 0; return;
+    case GL_MAP_STENCIL: current->pixel_transfer.map_stencil = value != 0; return;
+    default: break;
+    }
+    GLfloat *parameter = nullptr;
+    switch (name) {
+    case GL_RED_SCALE: parameter = &current->pixel_transfer.red_scale; break;
+    case GL_GREEN_SCALE: parameter = &current->pixel_transfer.green_scale; break;
+    case GL_BLUE_SCALE: parameter = &current->pixel_transfer.blue_scale; break;
+    case GL_ALPHA_SCALE: parameter = &current->pixel_transfer.alpha_scale; break;
+    case GL_RED_BIAS: parameter = &current->pixel_transfer.red_bias; break;
+    case GL_GREEN_BIAS: parameter = &current->pixel_transfer.green_bias; break;
+    case GL_BLUE_BIAS: parameter = &current->pixel_transfer.blue_bias; break;
+    case GL_ALPHA_BIAS: parameter = &current->pixel_transfer.alpha_bias; break;
+    case GL_DEPTH_SCALE: parameter = &current->pixel_transfer.depth_scale; break;
+    case GL_DEPTH_BIAS: parameter = &current->pixel_transfer.depth_bias; break;
+    default: set_error(GL_INVALID_ENUM); return;
+    }
+    *parameter = static_cast<GLfloat>(value);
+}
+
 HRESULT create_stencil_readback()
 {
     // OSVGPU copies typed D24S8 to a linear staging texture in the
@@ -6349,6 +6509,22 @@ void APIENTRY read_pixels(GLint x, GLint y, GLsizei w, GLsizei h,
         } else {
             for (GLint col = 0; col < w; ++col)
                 memcpy(destination + col * 3, source + col * 4, 3);
+        }
+        if (!stencil) {
+            const auto &transfer = current->pixel_transfer;
+            const GLfloat scales[4] = {transfer.red_scale, transfer.green_scale,
+                                       transfer.blue_scale, transfer.alpha_scale};
+            const GLfloat biases[4] = {transfer.red_bias, transfer.green_bias,
+                                       transfer.blue_bias, transfer.alpha_bias};
+            for (GLint col = 0; col < w; ++col) {
+                const unsigned channels = components == 4 ? 4 : 3;
+                for (unsigned channel = 0; channel < channels; ++channel) {
+                    const double transformed = static_cast<double>(destination[col * components + channel]) /
+                        255.0 * scales[channel] + biases[channel];
+                    destination[col * components + channel] = static_cast<BYTE>(std::lround(
+                        std::clamp(std::isnan(transformed) ? 0.0 : transformed, 0.0, 1.0) * 255.0));
+                }
+            }
         }
     }
     current->drawable->immediate->Unmap(stencil ? current->drawable->stencil_readback : current->drawable->readback, 0);
@@ -6553,8 +6729,10 @@ void APIENTRY push_attrib(GLbitfield mask)
         saved.color_write_mask = current->color_write_mask;
         saved.draw_buffer = current->draw_buffer;
     }
-    if (mask & GL_PIXEL_MODE_BIT)
+    if (mask & GL_PIXEL_MODE_BIT) {
         saved.read_buffer = current->read_buffer;
+        saved.pixel_transfer = current->pixel_transfer;
+    }
     if (mask & GL_TEXTURE_BIT) {
         std::copy_n(current->texgen, 2, saved.texgen);
         saved.texture_env = current->texture_env;
@@ -6648,8 +6826,10 @@ void APIENTRY pop_attrib()
         current->draw_buffer = saved.draw_buffer;
         current->invalidate_blend_state();
     }
-    if (saved.mask & GL_PIXEL_MODE_BIT)
+    if (saved.mask & GL_PIXEL_MODE_BIT) {
         current->read_buffer = saved.read_buffer;
+        current->pixel_transfer = saved.pixel_transfer;
+    }
     if (saved.mask & GL_TEXTURE_BIT) {
         std::copy_n(saved.texgen, 2, current->texgen);
         current->texture_env = saved.texture_env;
@@ -6767,6 +6947,8 @@ void replay_list(GLuint name)
         case ListOp::map1: map1(command.first, command.plane[0], command.plane[1], 4,
             command.second, reinterpret_cast<const GLdouble *>(command.bitmap.get())); break;
         case ListOp::eval1: eval_coord1d(command.plane[0]); break;
+        case ListOp::pixel_transfer_f: pixel_transfer_f(command.first, v[0]); break;
+        case ListOp::pixel_transfer_i: pixel_transfer_i(command.first, static_cast<GLint>(command.plane[0])); break;
         case ListOp::shade: shade_model(command.first); break;
         case ListOp::fog_coord: fog_coord_scalar(v[0]); break;
         case ListOp::push_attrib: push_attrib(command.first); break;
@@ -7536,6 +7718,8 @@ const osvgpu_gl_dispatch &dispatch()
         entries.slots[OSVGPU_GL_FLUSH] = surface_guarded_proc<flush>();
         entries.slots[OSVGPU_GL_PIXEL_STORE_I] = surface_guarded_proc<pixel_store_i>();
         entries.slots[OSVGPU_GL_PIXEL_STORE_F] = surface_guarded_proc<pixel_store_f>();
+        entries.slots[OSVGPU_GL_PIXEL_TRANSFER_F] = surface_guarded_proc<pixel_transfer_f>();
+        entries.slots[OSVGPU_GL_PIXEL_TRANSFER_I] = surface_guarded_proc<pixel_transfer_i>();
         entries.slots[OSVGPU_GL_READ_PIXELS] = surface_guarded_proc<read_pixels>();
         entries.slots[OSVGPU_GL_GET_ERROR] = reinterpret_cast<PROC>(get_error);
         entries.slots[OSVGPU_GL_GET_POINTERV] = surface_guarded_proc<get_pointerv>();

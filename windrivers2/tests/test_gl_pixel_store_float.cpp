@@ -10,17 +10,107 @@ static void check(bool ok, const char *why) { if (!ok) { std::fprintf(stderr, "%
 int main() {
     HMODULE self = nullptr; WCHAR self_path[MAX_PATH] = {};
     check(GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, reinterpret_cast<LPCWSTR>(&main), &self) && GetModuleFileNameW(self, self_path, MAX_PATH), "native harness module identity");
-    std::wprintf(L"HARNESS_MODULE path=%ls base=%p\n", self_path, self);
+    std::wprintf(L"HARNESS_MODULE pid=%lu path=%ls base=%p\n",
+                 static_cast<unsigned long>(GetCurrentProcessId()), self_path, self);
     static_assert(OSVGPU_GL_PIXEL_STORE_F == 249, "Windows ICD PixelStoref ordinal");
     static_assert(OSVGPU_GL_PIXEL_STORE_I == 250, "Windows ICD PixelStorei ordinal");
+    static_assert(OSVGPU_GL_PIXEL_TRANSFER_F == 247, "Windows ICD PixelTransferf ordinal");
+    static_assert(OSVGPU_GL_PIXEL_TRANSFER_I == 248, "Windows ICD PixelTransferi ordinal");
     static_assert(pixel_mapfv_ordinal == 251, "neighboring PixelMapfv ordinal from ICD table");
     auto *ctx = new Context(nullptr, 1); ctx->list_space = new ListSpace; current = ctx;
     const auto &table = dispatch();
     check(table.count == 336 && table.slots[249] && table.slots[250], "pixel store dispatch slots");
+    check(table.slots[247] && table.slots[248], "pixel transfer dispatch slots");
     auto sf = reinterpret_cast<void (APIENTRY *)(GLenum, GLfloat)>(table.slots[249]);
     auto si = reinterpret_cast<void (APIENTRY *)(GLenum, GLint)>(table.slots[250]);
+    auto tf = reinterpret_cast<void (APIENTRY *)(GLenum, GLfloat)>(table.slots[247]);
+    auto ti = reinterpret_cast<void (APIENTRY *)(GLenum, GLint)>(table.slots[248]);
+    GLboolean initial[2] = {9,9};
+    get_state(GL_MAP_COLOR,initial);
+    check(initial[0]==GL_FALSE && initial[1]==9,"initial MAP_COLOR is false with scalar arity");
+    initial[0]=9;get_state(GL_MAP_STENCIL,initial);
+    check(initial[0]==GL_FALSE && initial[1]==9,"initial MAP_STENCIL is false with scalar arity");
+    push_attrib(GL_PIXEL_MODE_BIT);tf(GL_MAP_COLOR,1);ti(GL_MAP_STENCIL,1);pop_attrib();
+    get_state(GL_MAP_COLOR,initial);check(initial[0]==GL_FALSE,"pixel-mode pop restores initial MAP_COLOR false");
+    get_state(GL_MAP_STENCIL,initial);check(initial[0]==GL_FALSE,"pixel-mode pop restores initial MAP_STENCIL false");
     GLint value = -1;
     auto query = [&] { get_state<GLint>(GL_PACK_ROW_LENGTH, &value); };
+
+    // Independent numeric oracle for transfer scalar state and legal pname types.
+    const GLenum float_names[] = {GL_RED_SCALE, GL_RED_BIAS, GL_GREEN_SCALE, GL_GREEN_BIAS,
+        GL_BLUE_SCALE, GL_BLUE_BIAS, GL_ALPHA_SCALE, GL_ALPHA_BIAS, GL_DEPTH_SCALE,
+        GL_DEPTH_BIAS};
+    const GLfloat float_defaults[] = {1,0,1,0,1,0,1,0,1,0};
+    for (unsigned i = 0; i < 10; ++i) {
+        GLfloat got = -7.0f;
+        get_state<GLfloat>(float_names[i], &got);
+        check(got == float_defaults[i], "pixel-transfer float default query");
+        const GLfloat set_value = static_cast<GLfloat>(i) * 0.25f - 1.0f;
+        tf(float_names[i], set_value);
+        get_state<GLfloat>(float_names[i], &got);
+        check(got == set_value && ctx->error == GL_NO_ERROR, "pixel-transfer float round-trip");
+    }
+    ti(GL_INDEX_SHIFT, -3); ti(GL_INDEX_OFFSET, 5); ti(GL_MAP_COLOR, 0); ti(GL_MAP_STENCIL, -2);
+    GLint transfer_value = 0;
+    get_state<GLint>(GL_INDEX_SHIFT, &transfer_value); check(transfer_value == -3, "index shift signed integer");
+    get_state<GLint>(GL_INDEX_OFFSET, &transfer_value); check(transfer_value == 5, "index offset signed integer");
+    GLboolean transfer_boolean = GL_TRUE;
+    get_state<GLboolean>(GL_MAP_COLOR, &transfer_boolean);
+    check(transfer_boolean == GL_FALSE, "map color false query");
+    get_state<GLboolean>(GL_MAP_STENCIL, &transfer_boolean);
+    check(transfer_boolean == GL_TRUE, "map stencil boolean query");
+    tf(GL_INDEX_SHIFT, 2.5f); get_state<GLint>(GL_INDEX_SHIFT, &transfer_value);
+    check(transfer_value == 3, "pixel-transfer float integer pname rounds half up");
+    tf(GL_INDEX_OFFSET, std::numeric_limits<float>::infinity());
+    check(ctx->error == GL_INVALID_VALUE && ctx->pixel_transfer.index_offset == 5, "pixel-transfer integer conversion rejects infinity and preserves state"); ctx->error = GL_NO_ERROR;
+    tf(GL_TEXTURE_2D, 1.0f); check(ctx->error == GL_INVALID_ENUM, "pixel-transfer invalid pname"); ctx->error = GL_NO_ERROR;
+    tf(GL_ZOOM_X, 2.0f); check(ctx->error == GL_INVALID_ENUM, "pixel zoom pname is not PixelTransfer state"); ctx->error = GL_NO_ERROR;
+    ctx->drawing = true; tf(GL_RED_SCALE, 99); check(ctx->error == GL_INVALID_OPERATION && ctx->pixel_transfer.red_scale == -1.0f, "pixel transfer rejects inside primitive"); ctx->drawing = false; ctx->error = GL_NO_ERROR;
+    tf(GL_RED_SCALE, 2.0f); ti(GL_INDEX_SHIFT, 7);
+    push_attrib(GL_PIXEL_MODE_BIT); tf(GL_RED_SCALE, 9.0f); ti(GL_INDEX_SHIFT, -8); pop_attrib();
+    check(ctx->pixel_transfer.red_scale == 2.0f && ctx->pixel_transfer.index_shift == 7, "pixel mode attribute restores transfer state");
+    new_list(30, GL_COMPILE); tf(GL_RED_SCALE, 11.0f); ti(GL_INDEX_SHIFT, 12); end_list();
+    check(ctx->pixel_transfer.red_scale == 2.0f && ctx->pixel_transfer.index_shift == 7,
+          "pixel transfer state is deferred in GL_COMPILE");
+    tf(GL_RED_SCALE, 4.0f); call_list(30);
+    check(ctx->pixel_transfer.red_scale == 11.0f && ctx->pixel_transfer.index_shift == 12,
+          "float and integer pixel transfer commands replay from display list");
+    new_list(32, GL_COMPILE_AND_EXECUTE); tf(GL_RED_SCALE, 3.0f); end_list();
+    check(ctx->pixel_transfer.red_scale == 3.0f, "pixel transfer executes in GL_COMPILE_AND_EXECUTE");
+    // GL_RGBA upload applies normalized scale/bias per component before storage.
+    tf(GL_RED_SCALE, 2.0f); tf(GL_RED_BIAS, 0.1f); tf(GL_GREEN_SCALE, 0.5f);
+    tf(GL_GREEN_BIAS, 0.0f); tf(GL_BLUE_SCALE, 1.0f); tf(GL_BLUE_BIAS, -0.1f);
+    tf(GL_ALPHA_SCALE, 1.0f); tf(GL_ALPHA_BIAS, 0.0f); ti(GL_MAP_COLOR, 1);
+    const GLubyte transfer_pixel[] = {64,128,200,77};
+    bind_texture(GL_TEXTURE_2D, 330); tex_image2d(GL_TEXTURE_2D,0,GL_RGBA,1,1,0,GL_RGBA,GL_UNSIGNED_BYTE,transfer_pixel);
+    const GLubyte transfer_expected[] = {154,64,174,77};
+    check(ctx->error == GL_NO_ERROR && std::memcmp(ctx->texture().levels[0].rgba, transfer_expected, 4) == 0,
+          "RGBA texture transfer scale-bias numeric dataflow");
+    new_list(31, GL_COMPILE); bind_texture(GL_TEXTURE_2D,332);
+    tex_image2d(GL_TEXTURE_2D,0,GL_RGBA,1,1,0,GL_RGBA,GL_UNSIGNED_BYTE,transfer_pixel); end_list();
+    tf(GL_RED_SCALE,4.0f);
+    call_list(31);
+    const GLubyte list_transfer_expected[] = {255,64,174,77};
+    check(ctx->error == GL_NO_ERROR && std::memcmp(ctx->texture().levels[0].rgba, list_transfer_expected, 4) == 0,
+          "display-list texture upload uses execution-time transfer state");
+    tex_sub_image2d(GL_TEXTURE_2D,0,0,0,1,1,GL_RGBA,GL_UNSIGNED_BYTE,transfer_pixel);
+    check(ctx->error == GL_NO_ERROR && std::memcmp(ctx->texture().levels[0].rgba, list_transfer_expected, 4) == 0,
+          "texture subimage applies transfer scale-bias");
+    tf(GL_RED_SCALE,1); tf(GL_RED_BIAS,0); tf(GL_GREEN_SCALE,1); tf(GL_GREEN_BIAS,0);
+    tf(GL_BLUE_SCALE,1); tf(GL_BLUE_BIAS,0); tf(GL_ALPHA_SCALE,1); tf(GL_ALPHA_BIAS,0);
+    ti(GL_MAP_COLOR, 0); bind_texture(GL_TEXTURE_2D,331);
+    tex_image2d(GL_TEXTURE_2D,0,GL_RGBA,1,1,0,GL_RGBA,GL_UNSIGNED_BYTE,transfer_pixel);
+    check(std::memcmp(ctx->texture().levels[0].rgba, transfer_pixel, 4) == 0, "identity scale-bias with mapping disabled preserves RGBA");
+    tf(GL_ALPHA_SCALE, 0); tf(GL_ALPHA_BIAS, 0.25f);
+    const GLubyte rgb_source[] = {31,63,127};
+    bind_texture(GL_TEXTURE_2D,333);tex_image2d(GL_TEXTURE_2D,0,GL_RGB,1,1,0,GL_RGB,GL_UNSIGNED_BYTE,rgb_source);
+    check(ctx->error==GL_NO_ERROR && ctx->texture().levels[0].rgba[3]==255,"RGB internal format discards transferred alpha");
+    tex_sub_image2d(GL_TEXTURE_2D,0,0,0,1,1,GL_RGB,GL_UNSIGNED_BYTE,rgb_source);
+    check(ctx->error==GL_NO_ERROR && ctx->texture().levels[0].rgba[3]==255,"RGB subimage discards transferred alpha");
+    bind_texture(GL_TEXTURE_2D,334);tex_image2d(GL_TEXTURE_2D,0,GL_RGBA,1,1,0,GL_RGB,GL_UNSIGNED_BYTE,rgb_source);
+    check(ctx->error==GL_NO_ERROR && ctx->texture().levels[0].rgba[3]==64,"RGBA internal format retains transferred implicit input alpha");
+    // Reset state so the existing pixel-store oracle below remains independent.
+    ctx->pixel_transfer = PixelTransferState{};
     sf(GL_PACK_ROW_LENGTH, 1.5f); query(); check(value == 2 && ctx->error == GL_NO_ERROR, "positive half rounds up");
     const GLenum integer_names[] = {GL_PACK_ALIGNMENT, GL_PACK_ROW_LENGTH, GL_PACK_SKIP_ROWS, GL_PACK_SKIP_PIXELS, GL_UNPACK_ALIGNMENT, GL_UNPACK_ROW_LENGTH, GL_UNPACK_SKIP_ROWS, GL_UNPACK_SKIP_PIXELS};
     const GLfloat float_values[] = {8.0f, 6.0f, 2.0f, 3.0f, 2.0f, 5.0f, 1.0f, 2.0f};
@@ -66,7 +156,8 @@ int main() {
     bind_texture(GL_TEXTURE_2D,32); tex_image2d(GL_TEXTURE_2D,0,GL_RGB,2,2,0,GL_RGB,GL_UNSIGNED_BYTE,guarded);
     check(ctx->error == GL_NO_ERROR && std::memcmp(ctx->texture().levels[0].rgba, expected, sizeof(expected)) == 0, "integer baseline TextureLevel.rgba matches float upload");
     // Bitmap consumes the same float-set UNPACK_LSB_FIRST and address state.
-    const GLubyte bitmap_bits[] = {0x00, 0x02};
+    const GLubyte bitmap_bits[] = {0x00, 0x80, 0x80, 0x80, 0x02, 0x80, 0x80, 0x80};
+    check(ctx->unpack.alignment == 4, "bitmap oracle uses four-byte padded rows");
     sf(GL_UNPACK_ROW_LENGTH,8.0f); sf(GL_UNPACK_SKIP_ROWS,1.0f); sf(GL_UNPACK_SKIP_PIXELS,1.0f); sf(GL_UNPACK_LSB_FIRST,1.0f);
     new_list(5,GL_COMPILE); bitmap(1,1,0,0,0,0,bitmap_bits); end_list();
     auto **bitmap_list = find_list(5);
@@ -75,5 +166,5 @@ int main() {
     auto **msb_list = find_list(6);
     check(msb_list && *msb_list && (*msb_list)->commands[0].bitmap && (*msb_list)->commands[0].bitmap[0] == 0, "bitmap MSB_FIRST reverses source bit selection");
 
-    current = nullptr; delete ctx; std::puts("PASS float pixel store conversions, state, stacks, lists, errors; ordinals 249/250; PixelMapfv neighbor 251");
+    current = nullptr; delete ctx; std::puts("PASS pixel store and pixel transfer state/dataflow; PixelTransfer ordinals 247/248; PixelStore 249/250; PixelMapfv neighbor 251");
 }
