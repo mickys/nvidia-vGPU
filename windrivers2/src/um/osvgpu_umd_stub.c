@@ -4022,21 +4022,30 @@ static void APIENTRY osvgpu_check_format_support(
         *support |= D3D10_DDI_FORMAT_SUPPORT_MULTISAMPLE_RENDERTARGET;
 }
 
+/* Desktop SDK format identities, distinct from resource support. */
+static BOOL osvgpu_known_dxgi_format(DXGI_FORMAT format)
+{
+    const UINT value = (UINT)format;
+    return (value >= 1 && value <= 115) ||
+        (value >= 130 && value <= 132) || (value >= 189 && value <= 191);
+}
+
 static void APIENTRY osvgpu_check_multisample(
     D3D10DDI_HDEVICE device_handle, DXGI_FORMAT format, UINT sample_count,
     UINT *quality_levels)
 {
-    if (!quality_levels)
+    osvgpu_umd_device *device = osvgpu_device_from_handle(device_handle);
+    if (!device) {
+        if (quality_levels) *quality_levels = 0;
         return;
-    const osvgpu_umd_device *device = osvgpu_device_from_handle(device_handle);
-    *quality_levels = 0;
-    if (!device || (format == DXGI_FORMAT_R32G32_FLOAT && !osvgpu_rg32_float_capable(device)))
+    }
+    if (!quality_levels || !osvgpu_known_dxgi_format(format)) {
+        if (quality_levels) *quality_levels = 0;
+        osvgpu_report_query_status(device, E_INVALIDARG);
         return;
-    if (sample_count == 1 &&
-        (osvgpu_color_texel_bytes(osvgpu_rgba8_storage_format(format)) ||
-         osvgpu_depth_sample_bytes(format) ||
-         (format == DXGI_FORMAT_BC1_UNORM_SRGB && osvgpu_bc1_srgb_sample_capable(device))))
-        *quality_levels = 1;
+    }
+    *quality_levels = sample_count == 1 ? 1 : 0;
+    device->last_error = S_OK;
     if (sample_count == 4 && format == DXGI_FORMAT_D24_UNORM_S8_UINT)
         *quality_levels = 1;
     if (sample_count == 4 && device->qualify_rgba8_4x &&
