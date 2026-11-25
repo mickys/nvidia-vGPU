@@ -684,12 +684,12 @@
     {
       "api": "OpenGL",
       "name": "glSelectBuffer",
-      "description": "glSelectBuffer stores bounded client selection-buffer registration, including defined zero-size and null-pointer cases. The current result is CPU/Wine state evidence only; this does not qualify native/public ICD routing or backend pixels. Function status remains Partial."
+      "description": "glSelectBuffer stores bounded client selection-buffer registration, including defined zero-size and null-pointer cases. Current CPU/Wine evidence also preserves global GL_LINE_LOOP closure across internal batches. Native/public ICD or backend pixels remain unqualified. Function status remains Partial."
     },
     {
       "api": "OpenGL",
       "name": "glRenderMode",
-      "description": "glRenderMode supports CPU selection hit records, name-stack snapshots, depth range conversion, overflow accounting and list timing. CPU/Wine state evidence only; rendering/feedback backend behavior remains outside this result. Function status remains Partial."
+      "description": "glRenderMode supports CPU selection records and all three render states: GL_RENDER, GL_SELECT, and GL_FEEDBACK, including feedback-token bounds, overflow and list timing. CPU/Wine only; ordinary GL_RENDER DrawPixels/CopyPixels remain unsupported. Native/public ICD and GPU behavior remain unqualified. Function status remains Partial."
     },
     {
       "api": "OpenGL",
@@ -714,7 +714,7 @@
     {
       "api": "OpenGL",
       "name": "GL 1.1 selection internal CPU behavior",
-      "description": "Internal selection CPU fixtures passed bounded hit records, name-stack snapshots, depth conversion, clip/cull behavior, overflow, zero-size/null registration, display-list timing and no-backend selection. Fourteen Werror fixture builds and fourteen Wine replays passed; the cross-eye culling matrix covered twelve cases plus an uncull control, and the preserved pre-fix negative control detected the regression. No current native/public ICD or GPU claim. GL_FEEDBACK remains unfinished."
+      "description": "Internal selection CPU fixtures passed bounded hit records, name-stack snapshots, depth conversion, clip/cull behavior, overflow, zero-size/null registration, display-list timing, and no-backend selection. Long GL_LINE_LOOP edges close only at the global end across bounded internal batches in both selection and feedback. Independent production and fifteen-fixture Werror builds/replays passed; current integration passed focused feedback-edge and selection Werror builds/replays. No current native/public ICD or GPU result is claimed."
     },
     {
       "api": "Vulkan",
@@ -740,6 +740,31 @@
       "api": "OpenGL",
       "name": "GL 1.1 Texture1D internal state and pixel qualification",
       "description": "Current-source production ICD and focused Texture1D state/pixel fixtures rebuilt with Werror; both focused Wine replays passed. The state fixture covered object dimensionality, independent 1D/2D binding/storage, parameters, mip/proxy queries, unpack/list snapshot, subimage/readback and target selection. The pixel fixture passed WARP-requested mip isolation, ignored T coordinate/derivative for 1D, active S mip choice, 2D precedence and cache separation. Wine reported an NVIDIA GTX 470 adapter; this is offline backend evidence only. Original native receipt 183 applies to an older source tree only. GL_CLAMP border interpolation, explicit border=1, legacy formats, current native/public ICD behavior and physical GPU qualification remain open."
+    },
+    {
+      "api": "OpenGL",
+      "name": "glFeedbackBuffer",
+      "description": "glFeedbackBuffer registers the bounded CPU feedback stream and supported feedback type. Offline token checks cover this internal path only; native/public ICD and GPU behavior remain unqualified. Function status remains Partial."
+    },
+    {
+      "api": "OpenGL",
+      "name": "glPassThrough",
+      "description": "glPassThrough emits a bounded pass-through token in CPU feedback mode. Native/public ICD and GPU behavior remain unqualified. Function status remains Partial."
+    },
+    {
+      "api": "OpenGL",
+      "name": "glBitmap",
+      "description": "Feedback-mode Bitmap emits its token and applies xmove/ymove to raster position. This does not qualify ordinary bitmap pixel rendering or native/public ICD behavior. Function status remains Partial."
+    },
+    {
+      "api": "OpenGL",
+      "name": "glDrawPixels",
+      "description": "Feedback-mode DrawPixels emits tokens without moving raster position. Ordinary GL_RENDER execution remains unsupported and returns INVALID_OPERATION; native/public ICD and GPU behavior are unqualified. Function status remains Partial."
+    },
+    {
+      "api": "OpenGL",
+      "name": "glCopyPixels",
+      "description": "Feedback-mode CopyPixels emits tokens without moving raster position. Ordinary GL_RENDER execution remains unsupported and returns INVALID_OPERATION; native/public ICD and GPU behavior are unqualified. Function status remains Partial."
     }
   ]
 }

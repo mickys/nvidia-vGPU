@@ -1,5 +1,13 @@
 # Changelog
 
+## OpenGL · bounded feedback tokens and global loop closure
+
+Commit timestamp: 2026-11-25T13:24:41+02:00 · 2026-11-25 13:24:41 EET (UTC+02:00) · `6ac8a4d`
+
+Added bounded CPU feedback modes and token streams for all five feedback types (GL_2D, GL_3D, GL_3D_COLOR, GL_3D_COLOR_TEXTURE, and GL_4D_COLOR_TEXTURE), including clipping/culling, polygon modes, overflow, queries, and display-list timing. DrawPixels and CopyPixels feedback preserve raster position; Bitmap alone applies its move. Long GL_LINE_LOOP edges close only at the global end in both selection and feedback. Independent production plus 15-fixture Werror builds/replays passed; current-source production and focused feedback, selection, and Texture1D Werror builds/replays passed. GL_RENDER DrawPixels/CopyPixels remain unsupported. No current native, public ICD, or GPU result is claimed.
+
+Exact patch e1cbae336f088f9e9fca7590532ba1eb77d12e3e4127187554e96ac73ebc91e6; independent review plan5-feedback-review-214; current-source integration plan5-feedback-merge-221. This remains CPU/Wine evidence only. Ordinary GL_RENDER DrawPixels/CopyPixels, native Windows/public ICD routing, physical GPU behavior, and broader pixel semantics remain open.
+
 ## OpenGL · partial Texture1D storage and sampling
 
 Commit timestamp: 2026-11-25T13:10:04+02:00 · 2026-11-25 13:10:04 EET (UTC+02:00) · `4d1025f`
