@@ -309,7 +309,7 @@ enum class TextureMode : unsigned { none, modulate, decal, replace_rgba, replace
 
 using StipplePattern = std::array<GLuint, 32>;
 
-enum class ListOp { front_face, depth_range, polygon_offset, polygon_mode, edge_flag, polygon_stipple, begin, end, vertex, rectangle, raster_position, bitmap, translate, normal, color, material, shade, call, enable, disable, alpha_func, blend_func,
+enum class ListOp { front_face, depth_range, polygon_offset, polygon_mode, edge_flag, polygon_stipple, begin, end, vertex, rectangle, raster_position, bitmap, translate, normal, color, material, shade, call, call_offset, list_base, enable, disable, alpha_func, blend_func,
                     tex_coord, bind_texture, tex_env, texture_upload, array_draw, fog, hint,
                     fog_coord, push_attrib, pop_attrib, color_material, light_model, light, clip_plane, tex_gen_mode,
                     clear, clear_index, clear_color, clear_depth, clear_stencil, depth_mask, stencil_mask, scissor, stencil_func, stencil_op, color_mask, draw_buffer, read_buffer, scale, push_matrix, pop_matrix, matrix_mode, load_identity, load_matrix, mult_matrix };
@@ -516,6 +516,7 @@ struct PolygonOffset {
 };
 
 struct ServerAttrib {
+    GLuint list_base;
     std::array<GLclampd, 2> depth_range;
     GLfloat clear_index;
     PolygonOffset polygon_offset;
@@ -1006,6 +1007,7 @@ struct Context {
     GLenum color_material_face = GL_FRONT_AND_BACK, color_material_mode = GL_AMBIENT_AND_DIFFUSE;
     Vec3 normal = {0, 0, 1};
     ListSpace *list_space = nullptr;
+    GLuint list_base = 0;
     GLuint compiling = 0;
     DisplayList pending_list{0};
     bool compile_execute = false, compile_drawing = false, compile_failed = false;
@@ -2230,6 +2232,7 @@ void APIENTRY get_state(GLenum name, Scalar *values)
         break;
     case GL_BLEND_SRC: store(0, current->blend_src); break;
     case GL_BLEND_DST: store(0, current->blend_dst); break;
+    case GL_LIST_BASE: store(0, current->list_base); break;
     case GL_LIST_INDEX: store(0, current->compiling); break;
     case GL_LIST_MODE:
         store(0, current->compiling ?
@@ -6019,6 +6022,8 @@ void APIENTRY push_attrib(GLbitfield mask)
     // Save the groups this ICD implements, including when selected by GL_ALL_ATTRIB_BITS.
     auto &saved = current->attribs[current->attrib_depth++];
     saved.mask = mask;
+    if (mask & GL_LIST_BIT)
+        saved.list_base = current->list_base;
     if (mask & GL_VIEWPORT_BIT)
         saved.depth_range = current->depth_range;
     if (mask & GL_POLYGON_STIPPLE_BIT)
@@ -6096,6 +6101,8 @@ void APIENTRY pop_attrib()
         return;
     }
     const auto &saved = current->attribs[--current->attrib_depth];
+    if (saved.mask & GL_LIST_BIT)
+        current->list_base = saved.list_base;
     if (saved.mask & GL_VIEWPORT_BIT)
         current->depth_range = saved.depth_range;
     if (saved.mask & GL_POLYGON_STIPPLE_BIT)
@@ -6243,6 +6250,8 @@ void replay_list(GLuint name)
         case ListOp::fog: set_fog(command.first, v); break;
         case ListOp::hint: hint(command.first, command.second); break;
         case ListOp::call: replay_list(command.first); break;
+        case ListOp::call_offset: replay_list(current->list_base + command.first); break;
+        case ListOp::list_base: current->list_base = command.first; break;
         case ListOp::enable: set_capability<true>(command.first); break;
         case ListOp::disable: set_capability<false>(command.first); break;
         case ListOp::clear: clear(command.first); break;
@@ -6285,6 +6294,57 @@ void APIENTRY call_list(GLuint name)
     if (record_list_command({ListOp::call, name}))
         return;
     replay_list(name);
+}
+
+void APIENTRY list_base(GLuint base)
+{
+    if (!outside_primitive() || record_list_command({ListOp::list_base, base}))
+        return;
+    current->list_base = base;
+}
+
+void APIENTRY call_lists(GLsizei count, GLenum type, const GLvoid *lists)
+{
+    unsigned width = 0;
+    switch (type) {
+    case GL_BYTE: case GL_UNSIGNED_BYTE: width = 1; break;
+    case GL_SHORT: case GL_UNSIGNED_SHORT: case GL_2_BYTES: width = 2; break;
+    case GL_INT: case GL_UNSIGNED_INT: case GL_FLOAT: case GL_4_BYTES: width = 4; break;
+    case GL_3_BYTES: width = 3; break;
+    default: set_error(GL_INVALID_ENUM); return;
+    }
+    if (count < 0) { set_error(GL_INVALID_VALUE); return; }
+    if (!count) return;
+    if (!lists || static_cast<size_t>(count) > SIZE_MAX / width) {
+        set_error(lists ? GL_OUT_OF_MEMORY : GL_INVALID_VALUE);
+        return;
+    }
+    const auto *bytes = static_cast<const GLubyte *>(lists);
+    for (GLsizei i = 0; i < count; ++i) {
+        const auto *item = bytes + static_cast<size_t>(i) * width;
+        GLuint offset = 0;
+        switch (type) {
+        case GL_BYTE: { GLbyte value; memcpy(&value, item, 1); offset = static_cast<GLuint>(value); break; }
+        case GL_UNSIGNED_BYTE: offset = item[0]; break;
+        case GL_SHORT: { GLshort value; memcpy(&value, item, 2); offset = static_cast<GLuint>(value); break; }
+        case GL_UNSIGNED_SHORT: { GLushort value; memcpy(&value, item, 2); offset = value; break; }
+        case GL_INT: { GLint value; memcpy(&value, item, 4); offset = static_cast<GLuint>(value); break; }
+        case GL_UNSIGNED_INT: memcpy(&offset, item, 4); break;
+        case GL_FLOAT: {
+            GLfloat value; memcpy(&value, item, 4);
+            const double rounded = std::trunc(static_cast<double>(value));
+            if (std::isfinite(rounded) && rounded >= -2147483648.0 && rounded < 4294967296.0)
+                offset = static_cast<GLuint>(static_cast<int64_t>(rounded));
+            break;
+        }
+        default:
+            for (unsigned j = 0; j < width; ++j)
+                offset = (offset << 8) | item[j];
+            break;
+        }
+        if (!record_list_command({ListOp::call_offset, offset}))
+            replay_list(current->list_base + offset);
+    }
 }
 
 void APIENTRY delete_lists(GLuint first, GLsizei range)
@@ -6753,6 +6813,8 @@ const osvgpu_gl_dispatch &dispatch()
         entries.slots[OSVGPU_GL_NEW_LIST] = surface_guarded_proc<new_list>();
         entries.slots[OSVGPU_GL_END_LIST] = surface_guarded_proc<end_list>();
         entries.slots[OSVGPU_GL_CALL_LIST] = surface_guarded_proc<call_list>();
+        entries.slots[OSVGPU_GL_CALL_LISTS] = surface_guarded_proc<call_lists>();
+        entries.slots[OSVGPU_GL_LIST_BASE] = surface_guarded_proc<list_base>();
         entries.slots[OSVGPU_GL_DELETE_LISTS] = surface_guarded_proc<delete_lists>();
         entries.slots[OSVGPU_GL_GEN_LISTS] = surface_guarded_proc<gen_lists>();
         entries.slots[OSVGPU_GL_IS_LIST] = surface_guarded_proc<is_list>();
