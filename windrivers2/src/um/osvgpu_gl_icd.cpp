@@ -318,7 +318,7 @@ using StipplePattern = std::array<GLuint, 32>;
 enum class ListOp { front_face, depth_range, polygon_offset, polygon_mode, edge_flag, polygon_stipple, begin, end, vertex, rectangle, raster_position, bitmap, translate, normal, color, material, shade, call, call_offset, list_base, enable, disable, alpha_func, blend_func,
                     tex_coord, bind_texture, tex_env, texture_upload, array_draw, fog, hint,
                     fog_coord, push_attrib, pop_attrib, color_material, light_model, light, clip_plane, tex_gen_mode,
-                    clear, clear_index, clear_color, clear_depth, clear_stencil, depth_mask, stencil_mask, scissor, stencil_func, stencil_op, color_mask, draw_buffer, read_buffer, scale, push_matrix, pop_matrix, matrix_mode, load_identity, load_matrix, mult_matrix, prioritize_textures, map_grid1, map_grid2, map1, eval1, tex_parameter };
+                    clear, clear_index, clear_color, clear_depth, clear_stencil, depth_mask, stencil_mask, scissor, stencil_func, stencil_op, color_mask, draw_buffer, read_buffer, scale, push_matrix, pop_matrix, matrix_mode, load_identity, load_matrix, mult_matrix, prioritize_textures, map_grid1, map_grid2, map1, eval1, tex_parameter, index };
 
 struct PixelStoreState {
     GLint alignment = 4, row_length = 0, skip_rows = 0, skip_pixels = 0;
@@ -559,6 +559,7 @@ std::array<EvaluatorMap1, ARRAYSIZE(map1_components)> initial_maps1()
 }
 
 struct ServerAttrib {
+    GLfloat color_index;
     EvaluatorGrid grid1, grid2[2];
     std::array<EvaluatorMap1, ARRAYSIZE(map1_components)> maps1;
     GLuint list_base;
@@ -995,6 +996,7 @@ struct SurfaceSetup {
 SurfaceSetup *SurfaceSetup::slots = nullptr;
 
 struct Context {
+    GLfloat color_index = 1;
     EvaluatorGrid grid1, grid2[2];
     std::array<EvaluatorMap1, ARRAYSIZE(map1_components)> maps1 = initial_maps1();
     HDC dc;
@@ -2365,6 +2367,8 @@ void APIENTRY get_state(GLenum name, Scalar *values)
             store_rounded_scalar(current->raster_position.window[i], i);
         break;
     case GL_INDEX_BITS: store(0, 0); break;
+    case GL_CURRENT_INDEX: store_rounded_scalar(current->color_index); break;
+    case GL_CURRENT_RASTER_INDEX: store(0, 1); break; // All exposed pixel formats are RGBA.
     case GL_INDEX_CLEAR_VALUE: store_rounded_scalar(current->clear_index); break;
     case GL_DEPTH_RANGE:
         for (unsigned i = 0; i < current->depth_range.size(); ++i) {
@@ -5678,6 +5682,23 @@ void APIENTRY rect_sv(const GLshort *a, const GLshort *b)
     rect_s(a[0], a[1], b[0], b[1]);
 }
 
+template<typename Scalar>
+void APIENTRY index_scalar(Scalar value)
+{
+    if (!current) return;
+    const GLfloat converted = static_cast<GLfloat>(value);
+    if (!record_list_command({ListOp::index, 0, 0, {converted}}))
+        current->color_index = converted;
+}
+
+template<typename Scalar>
+void APIENTRY index_vector(const Scalar *value)
+{
+    if (!current) return;
+    if (!value) { set_error(GL_INVALID_VALUE); return; }
+    index_scalar(*value);
+}
+
 void APIENTRY clear_index(GLfloat value)
 {
     if (outside_primitive() && !record_list_command({ListOp::clear_index, 0, 0, {value}}))
@@ -6535,6 +6556,7 @@ void APIENTRY push_attrib(GLbitfield mask)
                sizeof(saved.clip_plane_enabled));
     }
     if (mask & GL_CURRENT_BIT) {
+        saved.color_index = current->color_index;
         saved.edge = current->edge;
         saved.raster_position = current->raster_position;
         saved.fog_coord = current->fog_coord;
@@ -6628,6 +6650,7 @@ void APIENTRY pop_attrib()
                sizeof(saved.clip_plane_enabled));
     }
     if (saved.mask & GL_CURRENT_BIT) {
+        current->color_index = saved.color_index;
         current->edge = saved.edge;
         current->raster_position = saved.raster_position;
         current->fog_coord = saved.fog_coord;
@@ -6745,6 +6768,7 @@ void replay_list(GLuint name)
         case ListOp::enable: set_capability<true>(command.first); break;
         case ListOp::disable: set_capability<false>(command.first); break;
         case ListOp::clear: clear(command.first); break;
+        case ListOp::index: index_scalar(v[0]); break;
         case ListOp::clear_index: clear_index(v[0]); break;
         case ListOp::clear_color: clear_color(v[0], v[1], v[2], v[3]); break;
         case ListOp::clear_depth: clear_depth(command.plane[0]); break;
@@ -7467,6 +7491,16 @@ const osvgpu_gl_dispatch &dispatch()
         entries.slots[OSVGPU_GL_VERTEX4SV] =
             surface_guarded_proc<vertex_vector<GLshort, 4>>();
         entries.slots[OSVGPU_GL_CLEAR] = surface_guarded_proc<clear>();
+        entries.slots[OSVGPU_GL_INDEX_D] = surface_guarded_proc<index_scalar<GLdouble>>();
+        entries.slots[OSVGPU_GL_INDEX_DV] = surface_guarded_proc<index_vector<GLdouble>>();
+        entries.slots[OSVGPU_GL_INDEX_F] = surface_guarded_proc<index_scalar<GLfloat>>();
+        entries.slots[OSVGPU_GL_INDEX_FV] = surface_guarded_proc<index_vector<GLfloat>>();
+        entries.slots[OSVGPU_GL_INDEX_I] = surface_guarded_proc<index_scalar<GLint>>();
+        entries.slots[OSVGPU_GL_INDEX_IV] = surface_guarded_proc<index_vector<GLint>>();
+        entries.slots[OSVGPU_GL_INDEX_S] = surface_guarded_proc<index_scalar<GLshort>>();
+        entries.slots[OSVGPU_GL_INDEX_SV] = surface_guarded_proc<index_vector<GLshort>>();
+        entries.slots[OSVGPU_GL_INDEX_UB] = surface_guarded_proc<index_scalar<GLubyte>>();
+        entries.slots[OSVGPU_GL_INDEX_UBV] = surface_guarded_proc<index_vector<GLubyte>>();
         entries.slots[OSVGPU_GL_CLEAR_INDEX] = surface_guarded_proc<clear_index>();
         entries.slots[OSVGPU_GL_CLEAR_COLOR] = surface_guarded_proc<clear_color>();
         entries.slots[OSVGPU_GL_SCISSOR] = surface_guarded_proc<scissor>();

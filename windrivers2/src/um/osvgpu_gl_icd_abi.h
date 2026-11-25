@@ -6,6 +6,16 @@ typedef ULONG osvgpu_gl_context_handle;
 
 /* Windows OpenGL 1.1 ICD client dispatch ordinals, zero-based. */
 enum osvgpu_gl_slot {
+    OSVGPU_GL_INDEX_D = 44,
+    OSVGPU_GL_INDEX_DV = 45,
+    OSVGPU_GL_INDEX_F = 46,
+    OSVGPU_GL_INDEX_FV = 47,
+    OSVGPU_GL_INDEX_I = 48,
+    OSVGPU_GL_INDEX_IV = 49,
+    OSVGPU_GL_INDEX_S = 50,
+    OSVGPU_GL_INDEX_SV = 51,
+    OSVGPU_GL_INDEX_UB = 315,
+    OSVGPU_GL_INDEX_UBV = 316,
     OSVGPU_GL_NEW_LIST = 0,
     OSVGPU_GL_END_LIST = 1,
     OSVGPU_GL_CALL_LIST = 2,
