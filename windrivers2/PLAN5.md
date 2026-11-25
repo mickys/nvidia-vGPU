@@ -4,7 +4,7 @@ Start from OSVGPU 9189143278ede912360e8509a4cd2397a22196c7 on the RTX 6000 Ada-6
 
 ## Four simultaneous lanes
 
-Use GPT-6-Luna at low reasoning effort for coding and the sole merger, and GPT-6-Sol at low reasoning effort for the sole independent reviewer. Schedule all four lanes concurrently with one writer per checkout. One independent reviewer assesses every patch. One separate merger alone writes integration commits to src. Review and integration consume sealed patches while coding lanes continue. Keep one owner of each guest, device installation and resource-intensive shared build. Use existing trusted access and matched media for native checks.
+Use four GPT-6-Luna implementers at low reasoning effort concurrently, one on each assigned Windows guest G01–G04. This follows the latest user direction and supersedes the earlier two-coder, reviewer and merger allocation. The parent independently reviews sealed patches, performs serial integration and publishes each accepted checklist update. Keep one writer per checkout and one owner per guest; retain the shared resource limits and matched-media requirements for native checks.
 
 | Lane | First deliverable | Acceptance and follow-on |
 |---|---|---|
