@@ -1,5 +1,13 @@
 # Changelog
 
+## OpenGL · EvalCoord2 and analytic AUTO_NORMAL
+
+Commit timestamp: 2026-11-25T08:49:24+02:00 · 2026-11-25 08:49:24 EET (UTC+02:00) · `c3ad84b`
+
+Implemented four EvalCoord2 dispatch entries and tensor Map2 evaluation with analytic normalized AUTO_NORMAL, rational vertex4 quotient normals, orientation and degenerate controls. CPU fixtures cover all 64 order pairs, extrapolation, attribute and color-material preservation, map precedence, semantic lists/live-map replay and enable/query/attribute-stack state. Independent and current-source Werror production plus six private Wine fixtures passed; independent lighting confirms AUTO_NORMAL overrides an opposing explicit normal map. Public/native ICD routing and GPU/backend pixels remain open; MAP2_INDEX is RGBA-only and EvalPoint2/EvalMesh2 remain absent.
+
+Exact accepted patch 868885db8713e6944ccc8ad4339f87fb94420187c2b1b74d4ff113bd246aa175; independent review plan5-evalcoord2-review-137; current-source merger plan5-evalcoord2-merge-140. The enum conflict with texture vectors was resolved before fresh testing and exact-digest review. The earlier EvalPoint1/EvalMesh1 Windows CPU receipt is now independently accepted by plan5-native-evalmesh-review-117; its rendering limitations remain unchanged.
+
 ## OpenGL · Texture vectors and object border color
 
 Commit timestamp: 2026-11-25T08:31:37+02:00 · 2026-11-25 08:31:37 EET (UTC+02:00) · `420935e`
@@ -20,7 +28,7 @@ Exact accepted patch 772429a34dbfa22b3baad3c0453d4b2c4230a66004fdb80375e263405ff
 
 Commit timestamp: 2026-11-25T08:08:40+02:00 · 2026-11-25 08:08:40 EET (UTC+02:00) · `41ee274`
 
-Implemented grid-index evaluator dispatch, exact endpoints, extrapolation, POINT/LINE_STRIP mesh assembly, inclusive ranges and semantic display-list replay with full GLuint list identity. Independent Werror builds and four private Wine fixtures passed. Native Windows G03 internal-context CPU fixture also exited 0 with matched executable hash and guest cleanup; that additional receipt awaits independent review. Installed ICD routing and backend pixels remain unqualified.
+Implemented grid-index evaluator dispatch, exact endpoints, extrapolation, POINT/LINE_STRIP mesh assembly, inclusive ranges and semantic display-list replay with full GLuint list identity. Independent Werror builds and four private Wine fixtures passed. Native Windows G03 internal-context CPU fixture also exited 0 with matched executable hash and guest cleanup; that additional receipt is independently accepted for Windows CPU/internal-context scope (review117). Installed ICD routing and backend pixels remain unqualified.
 
 Exact accepted patch 5275bd7c0fd313440d5dec6d76817b471a07383ffea46c3924af42df3ecb7f8d; independent review plan5-evalmesh-review-114; current-source merger plan5-evalmesh-merge-116. CPU vertex assembly and state coverage are distinct from backend rendering. Additional Windows receipt: plan5-evalmesh-native-115.
 

@@ -569,12 +569,12 @@
     {
       "api": "OpenGL",
       "name": "glEvalPoint1",
-      "description": "Eval Point1 \u00b7 GL_VERSION_1_0 (i) Project evidence: Implemented grid-index evaluator dispatch, exact endpoints, extrapolation, POINT/LINE_STRIP mesh assembly, inclusive ranges and semantic display-list replay with full GLuint list identity. Independent Werror builds and four private Wine fixtures passed. Native Windows G03 internal-context CPU fixture also exited 0 with matched executable hash and guest cleanup; that additional receipt awaits independent review. Installed ICD routing and backend pixels remain unqualified."
+      "description": "Eval Point1 \u00b7 GL_VERSION_1_0 (i) Project evidence: Implemented grid-index evaluator dispatch, exact endpoints, extrapolation, POINT/LINE_STRIP mesh assembly, inclusive ranges and semantic display-list replay with full GLuint list identity. Independent Werror builds and four private Wine fixtures passed. Native Windows G03 internal-context CPU fixture also exited 0 with matched executable hash and guest cleanup; that additional receipt is independently accepted for Windows CPU/internal-context scope (review117). Installed ICD routing and backend pixels remain unqualified."
     },
     {
       "api": "OpenGL",
       "name": "glEvalMesh1",
-      "description": "Eval Mesh1 \u00b7 GL_VERSION_1_0 (mode, i1, i2) Project evidence: Implemented grid-index evaluator dispatch, exact endpoints, extrapolation, POINT/LINE_STRIP mesh assembly, inclusive ranges and semantic display-list replay with full GLuint list identity. Independent Werror builds and four private Wine fixtures passed. Native Windows G03 internal-context CPU fixture also exited 0 with matched executable hash and guest cleanup; that additional receipt awaits independent review. Installed ICD routing and backend pixels remain unqualified."
+      "description": "Eval Mesh1 \u00b7 GL_VERSION_1_0 (mode, i1, i2) Project evidence: Implemented grid-index evaluator dispatch, exact endpoints, extrapolation, POINT/LINE_STRIP mesh assembly, inclusive ranges and semantic display-list replay with full GLuint list identity. Independent Werror builds and four private Wine fixtures passed. Native Windows G03 internal-context CPU fixture also exited 0 with matched executable hash and guest cleanup; that additional receipt is independently accepted for Windows CPU/internal-context scope (review117). Installed ICD routing and backend pixels remain unqualified."
     },
     {
       "api": "Direct3D 11",
@@ -590,6 +590,26 @@
       "api": "OpenGL",
       "name": "glTexParameteriv",
       "description": "Tex Parameteriv \u00b7 GL_VERSION_1_0 (target, pname, params) Project evidence: Implemented texture parameter vector ordinals 179/181 and per-object four-component border color for the supported GL_TEXTURE_2D path, including float and signed-normalized integer inputs/queries, captured display lists, compile/execute, default/object isolation and output guards. Independent and current-source Werror production and three-fixture Wine replays passed; independent fixed-value integer query controls passed. Full TEXTURE_1D, wrap/border sampling, complete GL_TEXTURE_BIT object restoration, installed native ICD and GPU behavior remain open."
+    },
+    {
+      "api": "OpenGL",
+      "name": "glEvalCoord2d",
+      "description": "Eval Coord2d \u00b7 GL_VERSION_1_0 (u, v) Project evidence: Implemented four EvalCoord2 dispatch entries and tensor Map2 evaluation with analytic normalized AUTO_NORMAL, rational vertex4 quotient normals, orientation and degenerate controls. CPU fixtures cover all 64 order pairs, extrapolation, attribute and color-material preservation, map precedence, semantic lists/live-map replay and enable/query/attribute-stack state. Independent and current-source Werror production plus six private Wine fixtures passed; independent lighting confirms AUTO_NORMAL overrides an opposing explicit normal map. Public/native ICD routing and GPU/backend pixels remain open; MAP2_INDEX is RGBA-only and EvalPoint2/EvalMesh2 remain absent."
+    },
+    {
+      "api": "OpenGL",
+      "name": "glEvalCoord2dv",
+      "description": "Eval Coord2dv \u00b7 GL_VERSION_1_0 (u) Project evidence: Implemented four EvalCoord2 dispatch entries and tensor Map2 evaluation with analytic normalized AUTO_NORMAL, rational vertex4 quotient normals, orientation and degenerate controls. CPU fixtures cover all 64 order pairs, extrapolation, attribute and color-material preservation, map precedence, semantic lists/live-map replay and enable/query/attribute-stack state. Independent and current-source Werror production plus six private Wine fixtures passed; independent lighting confirms AUTO_NORMAL overrides an opposing explicit normal map. Public/native ICD routing and GPU/backend pixels remain open; MAP2_INDEX is RGBA-only and EvalPoint2/EvalMesh2 remain absent."
+    },
+    {
+      "api": "OpenGL",
+      "name": "glEvalCoord2f",
+      "description": "Eval Coord2f \u00b7 GL_VERSION_1_0 (u, v) Project evidence: Implemented four EvalCoord2 dispatch entries and tensor Map2 evaluation with analytic normalized AUTO_NORMAL, rational vertex4 quotient normals, orientation and degenerate controls. CPU fixtures cover all 64 order pairs, extrapolation, attribute and color-material preservation, map precedence, semantic lists/live-map replay and enable/query/attribute-stack state. Independent and current-source Werror production plus six private Wine fixtures passed; independent lighting confirms AUTO_NORMAL overrides an opposing explicit normal map. Public/native ICD routing and GPU/backend pixels remain open; MAP2_INDEX is RGBA-only and EvalPoint2/EvalMesh2 remain absent."
+    },
+    {
+      "api": "OpenGL",
+      "name": "glEvalCoord2fv",
+      "description": "Eval Coord2fv \u00b7 GL_VERSION_1_0 (u) Project evidence: Implemented four EvalCoord2 dispatch entries and tensor Map2 evaluation with analytic normalized AUTO_NORMAL, rational vertex4 quotient normals, orientation and degenerate controls. CPU fixtures cover all 64 order pairs, extrapolation, attribute and color-material preservation, map precedence, semantic lists/live-map replay and enable/query/attribute-stack state. Independent and current-source Werror production plus six private Wine fixtures passed; independent lighting confirms AUTO_NORMAL overrides an opposing explicit normal map. Public/native ICD routing and GPU/backend pixels remain open; MAP2_INDEX is RGBA-only and EvalPoint2/EvalMesh2 remain absent."
     }
   ]
 }
