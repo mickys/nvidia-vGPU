@@ -1,5 +1,13 @@
 # Changelog
 
+## Direct3D 11 · R32G32_FLOAT created-view UAV clears
+
+Commit timestamp: 2026-11-25T08:51:29+02:00 · 2026-11-25 08:51:29 EET (UTC+02:00) · `c88b4de`
+
+Added R32G32_FLOAT eight-byte buffer UAV creation and first-two-component Float/Uint clears through the same actually created view. Raw signed-zero, NaN payload, infinity and finite bit pairs, ignored remaining components, byte guards, final valid element, independent logical/allocation limits and destruction ownership passed. Independent and current-source Werror production/fixture builds, focused clear, separate creation and full 106-callback private Wine regressions passed. Native/public runtime and GPU/backend pixel qualification remain open.
+
+Exact accepted patch 00c247e43a1aa87d9ff9368d84128e26562ea2b47e3949c5564d98b4d8d00842; independent review plan5-rg32float-review-138; current-source merger plan5-rg32float-merge-141. Baseline fixture failed actual-view sizing before the fix. UAV-specific format handling leaves the sampled SRV/TIC helper unchanged.
+
 ## OpenGL · EvalCoord2 and analytic AUTO_NORMAL
 
 Commit timestamp: 2026-11-25T08:49:24+02:00 · 2026-11-25 08:49:24 EET (UTC+02:00) · `c3ad84b`

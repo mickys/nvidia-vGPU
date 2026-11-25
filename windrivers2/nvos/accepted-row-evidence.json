@@ -139,7 +139,7 @@
     {
       "api": "Direct3D 11",
       "name": "ID3D11Device::CreateUnorderedAccessView",
-      "description": "Create Unordered Access View on ID3D11Device. Project evidence: Added R32G32_UINT eight-byte buffer UAV creation and Uint clears through the same actually created view. Two distinct channel words repeat, remaining Values components are ignored, surrounding bytes and final valid element are checked; Float rejects before Lock, out-of-range and logical-width truncation reject, destruction restores ownership. Independent and current-source Werror builds, focused clear, separate creation and full 106-callback regressions passed. Fixture/private Wine evidence only; native public runtime and GPU behavior remain unqualified."
+      "description": "Create Unordered Access View on ID3D11Device. Project evidence: Added R32G32_FLOAT eight-byte buffer UAV creation and first-two-component Float/Uint clears through the same actually created view. Raw signed-zero, NaN payload, infinity and finite bit pairs, ignored remaining components, byte guards, final valid element, independent logical/allocation limits and destruction ownership passed. Independent and current-source Werror production/fixture builds, focused clear, separate creation and full 106-callback private Wine regressions passed. Native/public runtime and GPU/backend pixel qualification remain open."
     },
     {
       "api": "Direct3D 11",
@@ -464,7 +464,7 @@
     {
       "api": "Direct3D 11",
       "name": "ID3D11DeviceContext::ClearUnorderedAccessViewUint",
-      "description": "Clear Unordered Access View Uint on ID3D11DeviceContext. Project evidence: Added R32G32_UINT eight-byte buffer UAV creation and Uint clears through the same actually created view. Two distinct channel words repeat, remaining Values components are ignored, surrounding bytes and final valid element are checked; Float rejects before Lock, out-of-range and logical-width truncation reject, destruction restores ownership. Independent and current-source Werror builds, focused clear, separate creation and full 106-callback regressions passed. Fixture/private Wine evidence only; native public runtime and GPU behavior remain unqualified."
+      "description": "Clear Unordered Access View Uint on ID3D11DeviceContext. Project evidence: Added R32G32_FLOAT eight-byte buffer UAV creation and first-two-component Float/Uint clears through the same actually created view. Raw signed-zero, NaN payload, infinity and finite bit pairs, ignored remaining components, byte guards, final valid element, independent logical/allocation limits and destruction ownership passed. Independent and current-source Werror production/fixture builds, focused clear, separate creation and full 106-callback private Wine regressions passed. Native/public runtime and GPU/backend pixel qualification remain open."
     },
     {
       "api": "Direct3D 11",
@@ -509,7 +509,7 @@
     {
       "api": "Direct3D 11",
       "name": "ID3D11DeviceContext::ClearUnorderedAccessViewFloat",
-      "description": "Current-source Werror production UMD and fixture builds and creation-mode, focused-clear and complete Wine regressions passed four-byte R32_FLOAT UAV sizing and an actual created view cleared through both Float and Uint callbacks. Tests verify only Values[0], signed zero, NaN/infinity and finite bits, ignored remaining components, byte guards, ownership, bounds, failed Render before Lock and destruction. Independent final-word and logical/allocation edge controls passed. The callback count remains 106. Public runtime routing, native Windows execution and GPU behavior remain unqualified."
+      "description": "Clear Unordered Access View Float on ID3D11DeviceContext. Project evidence: Added R32G32_FLOAT eight-byte buffer UAV creation and first-two-component Float/Uint clears through the same actually created view. Raw signed-zero, NaN payload, infinity and finite bit pairs, ignored remaining components, byte guards, final valid element, independent logical/allocation limits and destruction ownership passed. Independent and current-source Werror production/fixture builds, focused clear, separate creation and full 106-callback private Wine regressions passed. Native/public runtime and GPU/backend pixel qualification remain open."
     },
     {
       "api": "Direct3D 11",
@@ -610,6 +610,11 @@
       "api": "OpenGL",
       "name": "glEvalCoord2fv",
       "description": "Eval Coord2fv \u00b7 GL_VERSION_1_0 (u) Project evidence: Implemented four EvalCoord2 dispatch entries and tensor Map2 evaluation with analytic normalized AUTO_NORMAL, rational vertex4 quotient normals, orientation and degenerate controls. CPU fixtures cover all 64 order pairs, extrapolation, attribute and color-material preservation, map precedence, semantic lists/live-map replay and enable/query/attribute-stack state. Independent and current-source Werror production plus six private Wine fixtures passed; independent lighting confirms AUTO_NORMAL overrides an opposing explicit normal map. Public/native ICD routing and GPU/backend pixels remain open; MAP2_INDEX is RGBA-only and EvalPoint2/EvalMesh2 remain absent."
+    },
+    {
+      "api": "Direct3D 11",
+      "name": "D3D11 DDI R32G32_FLOAT UAV clears (created view)",
+      "description": "Added R32G32_FLOAT eight-byte buffer UAV creation and first-two-component Float/Uint clears through the same actually created view. Raw signed-zero, NaN payload, infinity and finite bit pairs, ignored remaining components, byte guards, final valid element, independent logical/allocation limits and destruction ownership passed. Independent and current-source Werror production/fixture builds, focused clear, separate creation and full 106-callback private Wine regressions passed. Native/public runtime and GPU/backend pixel qualification remain open."
     }
   ]
 }
