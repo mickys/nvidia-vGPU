@@ -4059,21 +4059,22 @@ static void APIENTRY osvgpu_check_counter(
     LPSTR name, UINT *name_length, LPSTR units, UINT *units_length,
     LPSTR description, UINT *description_length)
 {
-    (void)device_handle;
-    (void)query;
+    osvgpu_umd_device *device = osvgpu_device_from_handle(device_handle);
+    (void)type;
+    (void)active_counters;
     (void)name;
+    (void)name_length;
     (void)units;
+    (void)units_length;
     (void)description;
-    if (type != NULL)
-        *type = D3D10DDI_COUNTER_TYPE_UINT32;
-    if (active_counters != NULL)
-        *active_counters = 0;
-    if (name_length != NULL)
-        *name_length = 0;
-    if (units_length != NULL)
-        *units_length = 0;
-    if (description_length != NULL)
-        *description_length = 0;
+    (void)description_length;
+    /* No counters are advertised. Runtime-defined counters are optional;
+     * out-of-range device-dependent identifiers are invalid arguments.
+     * Check functions must remain answerable after device removal. */
+    osvgpu_report_query_status(device,
+        query >= D3D10DDI_COUNTER_GPU_IDLE &&
+        query <= D3D10DDI_COUNTER_TEXTURE_CACHE_HIT_RATE ?
+        DXGI_DDI_ERR_UNSUPPORTED : E_INVALIDARG);
 }
 
 static UINT osvgpu_aniso_packet_mode(UINT ratio)
