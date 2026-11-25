@@ -45,6 +45,7 @@ struct VkInstance_T {
 
 #ifdef _WIN32
 struct VkDevice_T;
+struct VkShaderModule_T;
 struct VkBuffer_T;
 struct VkImage_T;
 struct VkDeviceMemory_T;
@@ -152,6 +153,14 @@ struct VkSemaphore_T {
     bool planning;
     bool planned_signaled;
 };
+struct VkShaderModule_T {
+    VkDevice_T *owner;
+    VkShaderModule_T *next;
+    bool allocator_explicit;
+    VkAllocationCallbacks allocator;
+    uint32_t *code;
+    size_t code_size;
+};
 struct VkEvent_T {
     VkDevice_T *owner;
     VkEvent_T *next;
@@ -206,6 +215,7 @@ struct VkDevice_T {
     VkSemaphore_T *semaphores;
     VkEvent_T *events;
     VkPipelineCache_T *pipeline_caches;
+    VkShaderModule_T *shader_modules;
     bool maintenance1_enabled;
     bool bind_memory2_enabled;
     bool memory_requirements2_enabled;
@@ -1139,6 +1149,90 @@ static bool event_allocator_compatible(const VkAllocationCallbacks &created,
         provided->pfnFree == created.pfnFree &&
         provided->pfnInternalAllocation == created.pfnInternalAllocation &&
         provided->pfnInternalFree == created.pfnInternalFree;
+}
+
+static bool valid_shader_module_allocator(const VkAllocationCallbacks *allocator);
+
+static bool shader_module_allocator_compatible(bool allocator_explicit,
+    const VkAllocationCallbacks *provided)
+{
+    /* Cross-free behavior is the application's compatibility contract. Callback
+     * wrapper identity and pUserData cannot establish whether two allocators
+     * are compatible, so accept any complete custom record for custom-created
+     * modules and retain the creation record for releasing owned storage. */
+    return allocator_explicit ?
+        provided && valid_shader_module_allocator(provided) : provided == nullptr;
+}
+
+static bool valid_shader_module_allocator(const VkAllocationCallbacks *allocator)
+{
+    return !allocator || (allocator->pfnAllocation && allocator->pfnReallocation &&
+        allocator->pfnFree && (!!allocator->pfnInternalAllocation ==
+            !!allocator->pfnInternalFree));
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL create_shader_module(VkDevice device,
+    const VkShaderModuleCreateInfo *info, const VkAllocationCallbacks *allocator,
+    VkShaderModule *out)
+{
+    if (!out) return VK_ERROR_INITIALIZATION_FAILED;
+    *out = VK_NULL_HANDLE;
+    if (!device || !info || info->sType != VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO ||
+        info->pNext || info->flags || !info->codeSize || (info->codeSize & 3u) ||
+        !info->pCode || !valid_shader_module_allocator(allocator))
+        return VK_ERROR_INITIALIZATION_FAILED;
+    const VkAllocationCallbacks *effective_allocator = allocator;
+    if (!effective_allocator && device->allocator.pfnAllocation)
+        effective_allocator = &device->allocator;
+    if (!effective_allocator && device->physical && device->physical->instance &&
+        device->physical->instance->allocator.pfnAllocation)
+        effective_allocator = &device->physical->instance->allocator;
+    if (!valid_shader_module_allocator(effective_allocator))
+        return VK_ERROR_INITIALIZATION_FAILED;
+    auto *module = allocate_vulkan_object<VkShaderModule_T>(effective_allocator,
+        VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
+    if (!module) return VK_ERROR_OUT_OF_HOST_MEMORY;
+    void *code = effective_allocator
+        ? effective_allocator->pfnAllocation(effective_allocator->pUserData, info->codeSize,
+            alignof(uint32_t), VK_SYSTEM_ALLOCATION_SCOPE_OBJECT)
+        : std::malloc(info->codeSize);
+    if (!code) {
+        free_vulkan_object(module, effective_allocator ? *effective_allocator : VkAllocationCallbacks{});
+        return VK_ERROR_OUT_OF_HOST_MEMORY;
+    }
+    std::memcpy(code, info->pCode, info->codeSize);
+    module->owner = device;
+    module->code = static_cast<uint32_t *>(code);
+    module->code_size = info->codeSize;
+    module->allocator_explicit = allocator != nullptr;
+    if (effective_allocator) module->allocator = *effective_allocator;
+    AcquireSRWLockExclusive(&device->sync_lock);
+    module->next = device->shader_modules;
+    device->shader_modules = module;
+    ReleaseSRWLockExclusive(&device->sync_lock);
+    *out = module;
+    return VK_SUCCESS;
+}
+
+static VKAPI_ATTR void VKAPI_CALL destroy_shader_module(VkDevice device,
+    VkShaderModule module, const VkAllocationCallbacks *allocator)
+{
+    if (!device || !module) return;
+    if (!valid_shader_module_allocator(allocator)) return;
+    AcquireSRWLockExclusive(&device->sync_lock);
+    auto **link = &device->shader_modules;
+    while (*link && *link != module) link = &(*link)->next;
+    if (!*link || !shader_module_allocator_compatible((*link)->allocator_explicit, allocator)) {
+        ReleaseSRWLockExclusive(&device->sync_lock);
+        return;
+    }
+    VkShaderModule found = *link;
+    *link = found->next;
+    ReleaseSRWLockExclusive(&device->sync_lock);
+    const VkAllocationCallbacks callbacks = found->allocator;
+    if (callbacks.pfnFree) callbacks.pfnFree(callbacks.pUserData, found->code);
+    else std::free(found->code);
+    free_vulkan_object(found, callbacks);
 }
 
 static VKAPI_ATTR VkResult VKAPI_CALL create_event(VkDevice device,
@@ -3549,11 +3643,21 @@ static VKAPI_ATTR void VKAPI_CALL destroy_device(VkDevice device,
         free_vulkan_object(semaphore, semaphore->allocator);
         semaphore = next;
     }
+    VkShaderModule module = device->shader_modules;
+    device->shader_modules = nullptr;
     VkEvent event = device->events;
     device->events = nullptr;
     VkPipelineCache cache = device->pipeline_caches;
     device->pipeline_caches = nullptr;
     ReleaseSRWLockExclusive(&device->sync_lock);
+    while (module) {
+        VkShaderModule next = module->next;
+        const VkAllocationCallbacks allocator = module->allocator;
+        if (allocator.pfnFree) allocator.pfnFree(allocator.pUserData, module->code);
+        else std::free(module->code);
+        free_vulkan_object(module, allocator);
+        module = next;
+    }
     while (event) {
         VkEvent next = event->next;
         free_vulkan_object(event, event->allocator);
@@ -3852,6 +3956,10 @@ static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL get_device_proc_addr(
         return reinterpret_cast<PFN_vkVoidFunction>(create_semaphore);
     if (!std::strcmp(name, "vkDestroySemaphore"))
         return reinterpret_cast<PFN_vkVoidFunction>(destroy_semaphore);
+    if (!std::strcmp(name, "vkCreateShaderModule"))
+        return reinterpret_cast<PFN_vkVoidFunction>(create_shader_module);
+    if (!std::strcmp(name, "vkDestroyShaderModule"))
+        return reinterpret_cast<PFN_vkVoidFunction>(destroy_shader_module);
     if (!std::strcmp(name, "vkCreateEvent"))
         return reinterpret_cast<PFN_vkVoidFunction>(create_event);
     if (!std::strcmp(name, "vkDestroyEvent"))
@@ -3975,6 +4083,8 @@ vk_icdGetInstanceProcAddr(VkInstance instance, const char *name)
     PROC(vkWaitForFences, wait_for_fences);
     PROC(vkCreateSemaphore, create_semaphore);
     PROC(vkDestroySemaphore, destroy_semaphore);
+    PROC(vkCreateShaderModule, create_shader_module);
+    PROC(vkDestroyShaderModule, destroy_shader_module);
     PROC(vkCreateEvent, create_event);
     PROC(vkDestroyEvent, destroy_event);
     PROC(vkGetEventStatus, get_event_status);

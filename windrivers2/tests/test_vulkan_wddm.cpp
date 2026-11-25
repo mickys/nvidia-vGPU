@@ -12,6 +12,8 @@
 
 #include <cassert>
 #include <cstdio>
+#include <cstring>
+#include <malloc.h>
 #include <string>
 
 extern "C" NTSTATUS osvgpu_vulkan_fixture_attach_buffers(VkDevice, void *, void *,
@@ -175,6 +177,173 @@ static VKAPI_ATTR void VKAPI_CALL compatible_device_free(void *context, void *me
 {
     device_free(context, memory);
 }
+
+struct shader_module_allocator_state {
+    uint32_t allocation_count, free_count, fail_at;
+    void *allocations[8];
+    size_t sizes[8], alignments[8];
+    bool fail_reallocation;
+};
+static bool shader_module_valid_alignment(size_t alignment)
+{
+    return alignment && !(alignment & (alignment - 1));
+}
+static bool shader_module_valid_scope(VkSystemAllocationScope scope)
+{
+    return scope == VK_SYSTEM_ALLOCATION_SCOPE_COMMAND ||
+        scope == VK_SYSTEM_ALLOCATION_SCOPE_OBJECT ||
+        scope == VK_SYSTEM_ALLOCATION_SCOPE_CACHE ||
+        scope == VK_SYSTEM_ALLOCATION_SCOPE_DEVICE ||
+        scope == VK_SYSTEM_ALLOCATION_SCOPE_INSTANCE;
+}
+static size_t shader_module_effective_alignment(size_t alignment)
+{
+    return alignment < sizeof(void *) ? sizeof(void *) : alignment;
+}
+static VKAPI_ATTR void *VKAPI_CALL shader_module_allocate(void *context, size_t bytes,
+    size_t alignment, VkSystemAllocationScope scope)
+{
+    auto *state = static_cast<shader_module_allocator_state *>(context);
+    assert(shader_module_valid_scope(scope) && shader_module_valid_alignment(alignment));
+    const uint32_t slot = state->allocation_count++;
+    assert(slot < 8);
+    state->sizes[slot] = bytes;
+    state->alignments[slot] = shader_module_effective_alignment(alignment);
+    state->allocations[slot] = nullptr;
+    if (slot == state->fail_at) return nullptr;
+    void *memory = _aligned_malloc(bytes ? bytes : 1, state->alignments[slot]);
+    state->allocations[slot] = memory;
+    return memory;
+}
+static VKAPI_ATTR void VKAPI_CALL shader_module_free(void *context, void *memory)
+{
+    if (!memory) return;
+    auto *state = static_cast<shader_module_allocator_state *>(context);
+    ++state->free_count;
+    for (uint32_t i = 0; i < state->allocation_count; ++i) {
+        if (state->allocations[i] == memory) {
+            state->allocations[i] = nullptr;
+            state->sizes[i] = 0;
+            state->alignments[i] = 0;
+            break;
+        }
+    }
+    _aligned_free(memory);
+}
+static void assert_shader_module_allocations_released(
+    const shader_module_allocator_state &state)
+{
+    for (uint32_t i = 0; i < state.allocation_count; ++i)
+        assert(!state.allocations[i]);
+}
+static VKAPI_ATTR void *VKAPI_CALL shader_module_reallocate(void *context, void *original,
+    size_t bytes, size_t alignment, VkSystemAllocationScope scope)
+{
+    assert(shader_module_valid_scope(scope) && shader_module_valid_alignment(alignment));
+    if (!bytes) {
+        shader_module_free(context, original);
+        return nullptr;
+    }
+    if (!original)
+        return shader_module_allocate(context, bytes, alignment, scope);
+    auto *state = static_cast<shader_module_allocator_state *>(context);
+    uint32_t slot = UINT32_MAX;
+    for (uint32_t i = 0; i < state->allocation_count; ++i) {
+        if (state->allocations[i] == original) { slot = i; break; }
+    }
+    assert(slot != UINT32_MAX);
+    if (state->fail_reallocation) return nullptr;
+    const size_t old_size = state->sizes[slot];
+    const size_t effective_alignment = shader_module_effective_alignment(alignment);
+    const size_t allocation_alignment = state->alignments[slot] > effective_alignment ?
+        state->alignments[slot] : effective_alignment;
+    void *memory = _aligned_malloc(bytes, allocation_alignment);
+    if (!memory) return nullptr;
+    std::memcpy(memory, original, old_size < bytes ? old_size : bytes);
+    _aligned_free(original);
+    state->allocations[slot] = memory;
+    state->sizes[slot] = bytes;
+    state->alignments[slot] = allocation_alignment;
+    return memory;
+}
+static VKAPI_ATTR void *VKAPI_CALL shader_module_wrapper_allocate(void *context,
+    size_t bytes, size_t alignment, VkSystemAllocationScope scope)
+{
+    return shader_module_allocate(context, bytes, alignment, scope);
+}
+static VKAPI_ATTR void *VKAPI_CALL shader_module_wrapper_reallocate(void *context,
+    void *original, size_t bytes, size_t alignment, VkSystemAllocationScope scope)
+{
+    return shader_module_reallocate(context, original, bytes, alignment, scope);
+}
+static VKAPI_ATTR void VKAPI_CALL shader_module_wrapper_free(void *context, void *memory)
+{
+    shader_module_free(context, memory);
+}
+
+static void test_shader_module_reallocation_contract(void)
+{
+    shader_module_allocator_state state{};
+    state.fail_at = UINT32_MAX;
+    VkAllocationCallbacks allocator{};
+    allocator.pUserData = &state;
+    allocator.pfnAllocation = shader_module_allocate;
+    allocator.pfnReallocation = shader_module_reallocate;
+    allocator.pfnFree = shader_module_free;
+    const VkSystemAllocationScope scopes[] = {VK_SYSTEM_ALLOCATION_SCOPE_OBJECT,
+        VK_SYSTEM_ALLOCATION_SCOPE_DEVICE, VK_SYSTEM_ALLOCATION_SCOPE_INSTANCE,
+        VK_SYSTEM_ALLOCATION_SCOPE_COMMAND, VK_SYSTEM_ALLOCATION_SCOPE_CACHE};
+    for (VkSystemAllocationScope scope : scopes) {
+        void *memory = allocator.pfnReallocation(allocator.pUserData, nullptr, 32,
+            64, scope);
+        assert(memory && reinterpret_cast<uintptr_t>(memory) % 64 == 0);
+        const uint32_t slot = state.allocation_count - 1;
+        assert(state.sizes[slot] == 32 && state.alignments[slot] == 64);
+        std::memset(memory, 0x5a, 32);
+        state.fail_reallocation = true;
+        assert(!allocator.pfnReallocation(allocator.pUserData, memory, 96, 128, scope));
+        assert(state.allocations[slot] == memory && state.sizes[slot] == 32 &&
+            state.alignments[slot] == 64);
+        for (size_t i = 0; i < 32; ++i)
+            assert(static_cast<unsigned char *>(memory)[i] == 0x5a);
+        state.fail_reallocation = false;
+        memory = allocator.pfnReallocation(allocator.pUserData, memory, 96, 128, scope);
+        assert(memory && reinterpret_cast<uintptr_t>(memory) % 128 == 0 &&
+            state.allocations[slot] == memory && state.sizes[slot] == 96 &&
+            state.alignments[slot] == 128);
+        for (size_t i = 0; i < 32; ++i)
+            assert(static_cast<unsigned char *>(memory)[i] == 0x5a);
+        assert(!allocator.pfnReallocation(allocator.pUserData, memory, 0, 128, scope));
+        assert(!state.allocations[slot]);
+    }
+    state.fail_at = state.allocation_count;
+    assert(!allocator.pfnReallocation(allocator.pUserData, nullptr, 24, 64,
+        VK_SYSTEM_ALLOCATION_SCOPE_DEVICE));
+    assert(state.free_count == sizeof(scopes) / sizeof(scopes[0]));
+    assert_shader_module_allocations_released(state);
+    assert(!allocator.pfnReallocation(allocator.pUserData, nullptr, 0, 64,
+        VK_SYSTEM_ALLOCATION_SCOPE_INSTANCE));
+}
+
+static const uint32_t shader_module_fixture[] = {
+        0x07230203u, 0x00010000u, 0x00070000u, 0x00000010u, 0x00000000u, 0x00020011u,
+        0x00000001u, 0x0003000eu, 0x00000000u, 0x00000001u, 0x0007000fu, 0x00000004u,
+        0x00000001u, 0x64616873u, 0x00000065u, 0x00000002u, 0x00000003u, 0x00030010u,
+        0x00000001u, 0x00000007u, 0x00040047u, 0x00000002u, 0x0000001eu, 0x00000000u,
+        0x00040047u, 0x00000003u, 0x0000001eu, 0x00000000u, 0x00020013u, 0x00000004u,
+        0x00030021u, 0x00000005u, 0x00000004u, 0x00030016u, 0x00000006u, 0x00000020u,
+        0x00040017u, 0x00000007u, 0x00000006u, 0x00000004u, 0x00040020u, 0x00000008u,
+        0x00000001u, 0x00000007u, 0x00040020u, 0x00000009u, 0x00000003u, 0x00000007u,
+        0x0004003bu, 0x00000008u, 0x00000002u, 0x00000001u, 0x0004003bu, 0x00000009u,
+        0x00000003u, 0x00000003u, 0x0004002bu, 0x00000006u, 0x0000000au, 0x3f000000u,
+        0x0004002bu, 0x00000006u, 0x0000000bu, 0x3f800000u, 0x0007002cu, 0x00000007u,
+        0x0000000cu, 0x0000000au, 0x0000000au, 0x0000000au, 0x0000000bu, 0x00050036u,
+        0x00000004u, 0x00000001u, 0x00000000u, 0x00000005u, 0x000200f8u, 0x0000000du,
+        0x0004003du, 0x00000007u, 0x0000000eu, 0x00000002u, 0x00050085u, 0x00000007u,
+        0x0000000fu, 0x0000000eu, 0x0000000cu, 0x0003003eu, 0x00000003u, 0x0000000fu,
+        0x000100fdu, 0x00010038u,
+};
+
 
 static NTSTATUS APIENTRY open_adapter(const D3DKMT_OPENADAPTERFROMLUID *args)
 {
@@ -1242,6 +1411,213 @@ static void test_public_buffer_memory(PFN_vkGetInstanceProcAddr gipa,
     destroy_device_api(retry_device, nullptr);
     buffer_api_mode = false;
     std::puts("PASS public Vulkan memory/buffer entrypoints: truthful coherent heap, nonzero map offset, exact shared-allocation and in-place byte copies, 3-byte guards, chunking, lifetime and retry retention");
+}
+
+static void test_shader_module_lifecycle(PFN_vkGetInstanceProcAddr gipa,
+    PFN_vkGetDeviceProcAddr gdpa, PFN_vkCreateDevice create_device_api,
+    PFN_vkDestroyDevice destroy_device_api, VkInstance instance,
+    VkPhysicalDevice physical, const VkDeviceCreateInfo &device_info)
+{
+    test_shader_module_reallocation_contract();
+    VkDevice device{};
+    assert(create_device_api(physical, &device_info, nullptr, &device) == VK_SUCCESS && device);
+    const auto create = reinterpret_cast<PFN_vkCreateShaderModule>(
+        gdpa(device, "vkCreateShaderModule"));
+    const auto destroy = reinterpret_cast<PFN_vkDestroyShaderModule>(
+        gdpa(device, "vkDestroyShaderModule"));
+    assert(create && destroy &&
+        gipa(instance, "vkCreateShaderModule") == gdpa(device, "vkCreateShaderModule") &&
+        gipa(instance, "vkDestroyShaderModule") == gdpa(device, "vkDestroyShaderModule"));
+    VkShaderModuleCreateInfo info{};
+    info.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
+    info.codeSize = sizeof(shader_module_fixture);
+    info.pCode = shader_module_fixture;
+    VkShaderModule rejected = reinterpret_cast<VkShaderModule>(static_cast<uintptr_t>(1));
+    assert(create(device, &info, nullptr, nullptr) == VK_ERROR_INITIALIZATION_FAILED);
+    VkShaderModuleCreateInfo invalid = info;
+    invalid.sType = VK_STRUCTURE_TYPE_EVENT_CREATE_INFO;
+    assert(create(device, &invalid, nullptr, &rejected) == VK_ERROR_INITIALIZATION_FAILED && !rejected);
+    invalid = info; invalid.flags = 1;
+    assert(create(device, &invalid, nullptr, &rejected) == VK_ERROR_INITIALIZATION_FAILED && !rejected);
+    invalid = info; invalid.pNext = &invalid;
+    assert(create(device, &invalid, nullptr, &rejected) == VK_ERROR_INITIALIZATION_FAILED && !rejected);
+    invalid = info; invalid.pCode = nullptr;
+    assert(create(device, &invalid, nullptr, &rejected) == VK_ERROR_INITIALIZATION_FAILED && !rejected);
+    invalid = info; invalid.codeSize = sizeof(uint32_t) - 1;
+    assert(create(device, &invalid, nullptr, &rejected) == VK_ERROR_INITIALIZATION_FAILED && !rejected);
+    invalid = info; invalid.codeSize = 0;
+    assert(create(device, &invalid, nullptr, &rejected) == VK_ERROR_INITIALIZATION_FAILED && !rejected);
+
+    shader_module_allocator_state state{};
+    shader_module_allocator_state compatible_state{};
+    state.fail_at = 0;
+    VkAllocationCallbacks allocator{};
+    allocator.pUserData = &state;
+    allocator.pfnAllocation = shader_module_allocate;
+    allocator.pfnReallocation = shader_module_reallocate;
+    allocator.pfnFree = shader_module_free;
+    VkAllocationCallbacks missing_reallocation = allocator;
+    missing_reallocation.pfnReallocation = nullptr;
+    assert(create(device, &info, &missing_reallocation, &rejected) ==
+        VK_ERROR_INITIALIZATION_FAILED && !rejected);
+    assert(create(device, &info, &allocator, &rejected) == VK_ERROR_OUT_OF_HOST_MEMORY && !rejected);
+    assert(state.allocation_count == 1 && state.free_count == 0);
+    state.fail_at = 2;
+    assert(create(device, &info, &allocator, &rejected) == VK_ERROR_OUT_OF_HOST_MEMORY && !rejected);
+    assert(state.allocation_count == 3 && state.free_count == 1);
+    state.fail_at = UINT32_MAX;
+
+    uint32_t caller_code[sizeof(shader_module_fixture) / sizeof(shader_module_fixture[0])];
+    std::memcpy(caller_code, shader_module_fixture, sizeof(caller_code));
+    VkShaderModuleCreateInfo caller_info = info;
+    caller_info.pCode = caller_code;
+    VkShaderModule module{};
+    assert(create(device, &caller_info, &allocator, &module) == VK_SUCCESS && module);
+    assert(state.allocation_count == 5 && state.free_count == 1 &&
+        state.sizes[4] == sizeof(caller_code) &&
+        std::memcmp(state.allocations[4], caller_code, sizeof(caller_code)) == 0);
+    caller_code[0] ^= 0xffffffffu;
+    assert(std::memcmp(state.allocations[4], shader_module_fixture, sizeof(caller_code)) == 0);
+    VkDevice other{};
+    assert(create_device_api(physical, &device_info, nullptr, &other) == VK_SUCCESS && other);
+    const auto other_destroy = reinterpret_cast<PFN_vkDestroyShaderModule>(
+        gdpa(other, "vkDestroyShaderModule"));
+    other_destroy(other, module, &allocator);
+    destroy(device, VK_NULL_HANDLE, nullptr);
+    destroy(VK_NULL_HANDLE, module, &allocator);
+    destroy(device, module, nullptr);
+    assert(state.free_count == 1);
+    VkAllocationCallbacks compatible = allocator;
+    compatible.pUserData = &compatible_state;
+    compatible.pfnAllocation = shader_module_wrapper_allocate;
+    compatible.pfnReallocation = shader_module_wrapper_reallocate;
+    compatible.pfnFree = shader_module_wrapper_free;
+    VkAllocationCallbacks incomplete_destroy = compatible;
+    incomplete_destroy.pfnReallocation = nullptr;
+    destroy(device, module, &incomplete_destroy);
+    assert(state.free_count == 1);
+    destroy(device, module, &compatible);
+    assert(state.free_count == 3 && compatible_state.free_count == 0);
+    destroy(device, module, &compatible);
+    assert(state.free_count == 3 && compatible_state.free_count == 0);
+
+    VkShaderModule default_module{};
+    assert(create(device, &info, nullptr, &default_module) == VK_SUCCESS && default_module);
+    destroy(device, default_module, &compatible);
+    destroy(device, default_module, nullptr);
+
+    VkShaderModule teardown{};
+    assert(create(device, &info, &allocator, &teardown) == VK_SUCCESS && teardown);
+    assert(state.allocation_count == 7 && state.free_count == 3);
+    destroy_device_api(device, nullptr);
+    assert(state.free_count == 5);
+    assert_shader_module_allocations_released(state);
+    assert_shader_module_allocations_released(compatible_state);
+    destroy_device_api(other, nullptr);
+    std::puts("PASS Vulkan shader modules: device dispatch, SPIR-V byte ownership, create contract, allocator OOM/pairing, owner checks and device teardown");
+}
+
+static void test_shader_module_device_allocator_inheritance(PFN_vkGetDeviceProcAddr gdpa,
+    PFN_vkCreateDevice create_device_api, PFN_vkDestroyDevice destroy_device_api,
+    VkPhysicalDevice physical, const VkDeviceCreateInfo &device_info)
+{
+    shader_module_allocator_state state{};
+    state.fail_at = UINT32_MAX;
+    VkAllocationCallbacks allocator{};
+    allocator.pUserData = &state;
+    allocator.pfnAllocation = shader_module_allocate;
+    allocator.pfnReallocation = shader_module_reallocate;
+    allocator.pfnFree = shader_module_free;
+    VkDevice device{};
+    assert(create_device_api(physical, &device_info, &allocator, &device) == VK_SUCCESS && device);
+    const auto create = reinterpret_cast<PFN_vkCreateShaderModule>(
+        gdpa(device, "vkCreateShaderModule"));
+    const auto destroy = reinterpret_cast<PFN_vkDestroyShaderModule>(
+        gdpa(device, "vkDestroyShaderModule"));
+    assert(create && destroy && state.allocation_count == 1);
+    VkShaderModuleCreateInfo info{};
+    info.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
+    info.codeSize = sizeof(shader_module_fixture);
+    info.pCode = shader_module_fixture;
+    VkShaderModule module{};
+    state.fail_at = state.allocation_count;
+    assert(create(device, &info, nullptr, &module) == VK_ERROR_OUT_OF_HOST_MEMORY && !module);
+    assert(state.allocation_count == 2 && state.free_count == 0);
+    state.fail_at = state.allocation_count + 1;
+    assert(create(device, &info, nullptr, &module) == VK_ERROR_OUT_OF_HOST_MEMORY && !module);
+    assert(state.allocation_count == 4 && state.free_count == 1);
+    state.fail_at = UINT32_MAX;
+    assert(create(device, &info, nullptr, &module) == VK_SUCCESS && module);
+    assert(state.allocation_count == 6 && state.free_count == 1);
+    destroy(device, module, nullptr);
+    assert(state.free_count == 3);
+    destroy_device_api(device, nullptr);
+    assert(state.free_count == 4);
+    assert_shader_module_allocations_released(state);
+    std::puts("PASS Vulkan shader modules: null object allocator inherits device callbacks for object and SPIR-V bytes, OOM rollback and frees");
+}
+
+static void test_shader_module_instance_allocator_inheritance(PFN_vkGetInstanceProcAddr gipa,
+    PFN_vkCreateDevice create_device_api, PFN_vkDestroyDevice destroy_device_api,
+    const VkDeviceCreateInfo &device_info)
+{
+    shader_module_allocator_state state{};
+    state.fail_at = UINT32_MAX;
+    VkAllocationCallbacks allocator{};
+    allocator.pUserData = &state;
+    allocator.pfnAllocation = shader_module_allocate;
+    allocator.pfnReallocation = shader_module_reallocate;
+    allocator.pfnFree = shader_module_free;
+    const auto create_instance = reinterpret_cast<PFN_vkCreateInstance>(
+        gipa(VK_NULL_HANDLE, "vkCreateInstance"));
+    assert(create_instance);
+    VkInstanceCreateInfo instance_info{};
+    instance_info.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
+    VkInstance instance{};
+    assert(create_instance(&instance_info, &allocator, &instance) == VK_SUCCESS && instance);
+    assert(state.allocation_count == 1);
+    const auto enumerate_adapter = reinterpret_cast<VkResult (VKAPI_PTR *)(
+        VkInstance, LUID, uint32_t *, VkPhysicalDevice *)>(
+        gipa(VK_NULL_HANDLE, "vk_icdEnumerateAdapterPhysicalDevices"));
+    assert(enumerate_adapter);
+    VkPhysicalDevice physical{};
+    uint32_t count = 1;
+    assert(enumerate_adapter(instance, luid, &count, &physical) == VK_SUCCESS &&
+        count == 1 && physical);
+    VkDevice device{};
+    assert(create_device_api(physical, &device_info, nullptr, &device) == VK_SUCCESS && device);
+    const auto gdpa = reinterpret_cast<PFN_vkGetDeviceProcAddr>(
+        gipa(instance, "vkGetDeviceProcAddr"));
+    assert(gdpa);
+    const auto create = reinterpret_cast<PFN_vkCreateShaderModule>(
+        gdpa(device, "vkCreateShaderModule"));
+    const auto destroy = reinterpret_cast<PFN_vkDestroyShaderModule>(
+        gdpa(device, "vkDestroyShaderModule"));
+    assert(create && destroy);
+    VkShaderModuleCreateInfo info{};
+    info.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
+    info.codeSize = sizeof(shader_module_fixture);
+    info.pCode = shader_module_fixture;
+    VkShaderModule module{};
+    state.fail_at = state.allocation_count;
+    assert(create(device, &info, nullptr, &module) == VK_ERROR_OUT_OF_HOST_MEMORY && !module);
+    assert(state.allocation_count == 2 && state.free_count == 0);
+    state.fail_at = state.allocation_count + 1;
+    assert(create(device, &info, nullptr, &module) == VK_ERROR_OUT_OF_HOST_MEMORY && !module);
+    assert(state.allocation_count == 4 && state.free_count == 1);
+    state.fail_at = UINT32_MAX;
+    assert(create(device, &info, nullptr, &module) == VK_SUCCESS && module);
+    assert(state.allocation_count == 6 && state.free_count == 1);
+    destroy(device, module, nullptr);
+    assert(state.free_count == 3);
+    destroy_device_api(device, nullptr);
+    const auto destroy_instance = reinterpret_cast<PFN_vkDestroyInstance>(
+        gipa(instance, "vkDestroyInstance"));
+    assert(destroy_instance);
+    destroy_instance(instance, &allocator);
+    assert(state.free_count == 4);
+    assert_shader_module_allocations_released(state);
+    std::puts("PASS Vulkan shader modules: null object allocator inherits instance callbacks through device, OOM rollback and frees");
 }
 
 static void test_public_host_events(PFN_vkGetInstanceProcAddr gipa,
@@ -2462,6 +2838,12 @@ int main()
         instance, physical, device_info);
     test_public_linear_images(gipa, gdpa, create_device_api, destroy_device_for_memory,
         instance, physical, device_info);
+    test_shader_module_lifecycle(gipa, gdpa, create_device_api, destroy_device_for_memory,
+        instance, physical, device_info);
+    test_shader_module_device_allocator_inheritance(gdpa, create_device_api,
+        destroy_device_for_memory, physical, device_info);
+    test_shader_module_instance_allocator_inheritance(gipa, create_device_api,
+        destroy_device_for_memory, device_info);
     test_public_host_events(gipa, gdpa, create_device_api, destroy_device_for_memory,
         instance, physical, device_info);
     test_public_pipeline_caches(gipa, gdpa, create_device_api, destroy_device_for_memory,
