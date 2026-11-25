@@ -198,6 +198,7 @@ struct Vertex {
     GLfloat color[4];
     GLfloat uv[4];
     GLfloat fog_coord;
+    GLfloat color_index = 1;
     GLfloat back_color[4];
     GLdouble user_distance[user_clip_planes];
     GLfloat line_origin[2];
@@ -349,7 +350,7 @@ enum class TextureMode : unsigned { none, modulate, decal, replace_rgba, replace
 
 using StipplePattern = std::array<GLuint, 32>;
 
-enum class ListOp { line_stipple, front_face, depth_range, polygon_offset, polygon_mode, point_size, line_width, edge_flag, polygon_stipple, begin, end, vertex, rectangle, raster_position, bitmap, translate, normal, color, material, shade, call, call_offset, list_base, enable, disable, alpha_func, blend_func, init_names, load_name, pop_name, push_name,
+enum class ListOp { line_stipple, front_face, depth_range, polygon_offset, polygon_mode, point_size, line_width, edge_flag, polygon_stipple, begin, end, vertex, rectangle, raster_position, bitmap, translate, normal, color, material, shade, call, call_offset, list_base, enable, disable, alpha_func, blend_func, init_names, load_name, pop_name, push_name, pass_through, draw_pixels, copy_pixels,
                     tex_coord, bind_texture, tex_env, texture_upload, array_draw, fog, hint,
                     fog_coord, push_attrib, pop_attrib, color_material, light_model, light, clip_plane, tex_gen_mode,
                     clear, clear_accum, clear_index, clear_color, clear_depth, clear_stencil, depth_mask, stencil_mask, scissor, stencil_func, stencil_op, color_mask, draw_buffer, read_buffer, scale, push_matrix, pop_matrix, matrix_mode, load_identity, load_matrix, mult_matrix, prioritize_textures, map_grid1, map_grid2, map1, map2, eval1, eval2, eval_point1, eval_mesh1, eval_point2, eval_mesh2, tex_parameter, tex_border, index, index_mask, pixel_transfer_f, pixel_transfer_i, pixel_map, pixel_zoom };
@@ -396,6 +397,16 @@ struct SelectionState {
     unsigned name_count = 0;
     bool hit = false, overflow = false;
     GLdouble min_depth = 1, max_depth = 0;
+};
+
+struct FeedbackState {
+    GLfloat *buffer = nullptr;
+    GLsizei capacity = 0;
+    size_t written = 0;
+    GLenum type = GL_2D;
+    bool buffer_specified = false;
+    bool overflow = false;
+    bool line_continuation = false;
 };
 
 struct BitmapView {
@@ -1203,6 +1214,7 @@ struct Context {
     PixelStoreState pack, unpack;
     PixelTransferState pixel_transfer;
     SelectionState selection;
+    FeedbackState feedback;
     std::array<PixelMapTable, pixel_map_names.size()> pixel_maps;
     // Client-owned storage, read only during array draws.
     ClientArrays arrays;
@@ -2389,6 +2401,40 @@ void selection_names_changed()
     if (s.mode == GL_SELECT) selection_flush_hit();
 }
 
+void feedback_write(GLfloat value)
+{
+    auto &f = current->feedback;
+    if (f.written >= static_cast<size_t>(f.capacity)) {
+        f.overflow = true;
+        return;
+    }
+    if (!f.buffer) {
+        f.overflow = true;
+        return;
+    }
+    f.buffer[f.written++] = value;
+}
+
+void APIENTRY feedback_buffer(GLsizei size, GLenum type, GLfloat *buffer)
+{
+    if (!outside_primitive()) return;
+    auto &f = current->feedback;
+    if (f.buffer_specified && current->selection.mode == GL_FEEDBACK) {
+        set_error(GL_INVALID_OPERATION); return;
+    }
+    if (size < 0) { set_error(GL_INVALID_VALUE); return; }
+    if (type != GL_2D && type != GL_3D && type != GL_3D_COLOR &&
+        type != GL_3D_COLOR_TEXTURE && type != GL_4D_COLOR_TEXTURE) {
+        set_error(GL_INVALID_ENUM); return;
+    }
+    f.buffer = buffer;
+    f.capacity = size;
+    f.type = type;
+    f.written = 0;
+    f.overflow = false;
+    f.buffer_specified = true;
+}
+
 void APIENTRY select_buffer(GLsizei size, GLuint *buffer)
 {
     if (!outside_primitive()) return;
@@ -2398,30 +2444,47 @@ void APIENTRY select_buffer(GLsizei size, GLuint *buffer)
     current->selection.buffer = buffer;
     current->selection.capacity = size;
     current->selection.written = 0;
+    current->selection.buffer_specified = true;
 }
 
 GLint APIENTRY render_mode(GLenum mode)
 {
     if (!outside_primitive()) return 0;
     auto &s = current->selection;
+    auto &f = current->feedback;
     if (mode != GL_RENDER && mode != GL_SELECT && mode != GL_FEEDBACK) {
         set_error(GL_INVALID_ENUM); return 0;
     }
-    // Feedback has a distinct buffer format and is deliberately not advertised.
-    if (mode == GL_FEEDBACK || s.mode == GL_FEEDBACK) {
-        set_error(GL_INVALID_OPERATION); return 0;
-    }
     if (mode == GL_SELECT && !s.buffer_specified) { set_error(GL_INVALID_OPERATION); return 0; }
+    if (mode == GL_FEEDBACK && !f.buffer_specified) { set_error(GL_INVALID_OPERATION); return 0; }
     GLint result = 0;
     if (s.mode == GL_SELECT) {
         selection_flush_hit();
         result = s.overflow ? -1 : s.hits;
         s.written = 0; s.hits = 0; s.overflow = false;
+    } else if (s.mode == GL_FEEDBACK) {
+        result = f.overflow ? -1 : static_cast<GLint>(std::min(f.written, size_t(INT_MAX)));
+        f.written = 0; f.overflow = false;
+    }
+    if (mode == GL_SELECT) {
+        s.written = 0; s.hits = 0; s.overflow = false;
+    } else if (mode == GL_FEEDBACK) {
+        f.written = 0; f.overflow = false; f.line_continuation = false;
     }
     s.name_count = 0;
     s.hit = false;
     s.mode = mode;
     return result;
+}
+
+void APIENTRY pass_through(GLfloat token)
+{
+    if (!outside_primitive()) return;
+    if (record_list_command({ListOp::pass_through, 0, 0, {token}})) return;
+    if (current->selection.mode == GL_FEEDBACK) {
+        feedback_write(static_cast<GLfloat>(GL_PASS_THROUGH_TOKEN));
+        feedback_write(token);
+    }
 }
 
 void APIENTRY init_names()
@@ -2504,6 +2567,7 @@ void APIENTRY get_pointerv(GLenum name, GLvoid **value)
     case GL_COLOR_ARRAY_POINTER: *value = reinterpret_cast<GLvoid *>(arrays.color.base); break;
     case GL_TEXTURE_COORD_ARRAY_POINTER: *value = reinterpret_cast<GLvoid *>(arrays.texcoord.base); break;
     case GL_SELECTION_BUFFER_POINTER: *value = current->selection.buffer; break;
+    case GL_FEEDBACK_BUFFER_POINTER: *value = current->feedback.buffer; break;
     default: set_error(GL_INVALID_ENUM); break;
     }
 }
@@ -2579,6 +2643,8 @@ void APIENTRY get_state(GLenum name, Scalar *values)
     case GL_NAME_STACK_DEPTH: store(0, current->selection.name_count); break;
     case GL_MAX_NAME_STACK_DEPTH: store(0, max_name_stack_depth); break;
     case GL_SELECTION_BUFFER_SIZE: store(0, current->selection.capacity); break;
+    case GL_FEEDBACK_BUFFER_SIZE: store(0, current->feedback.capacity); break;
+    case GL_FEEDBACK_BUFFER_TYPE: store(0, current->feedback.type); break;
     case GL_ATTRIB_STACK_DEPTH: store(0, current->attrib_depth); break;
     case GL_MAX_ATTRIB_STACK_DEPTH: store(0, max_attrib_depth); break;
     case GL_FOG_COORDINATE_ARRAY_TYPE_EXT: store(0, arrays.fog.type); break;
@@ -3599,9 +3665,11 @@ void raster_position(GLdouble x, GLdouble y, GLdouble z, GLdouble homogeneous_w)
     if (!raster.valid)
         return;
 
-    BackendLock backing(current->selection.mode == GL_SELECT ? nullptr : current->backend);
-    const auto width = current->viewport_set ? current->viewport_width : current->drawable->width;
-    const auto height = current->viewport_set ? current->viewport_height : current->drawable->height;
+    BackendLock backing(current->selection.mode != GL_RENDER ? nullptr : current->backend);
+    const auto width = current->viewport_set ? current->viewport_width :
+        current->drawable ? current->drawable->width : 0;
+    const auto height = current->viewport_set ? current->viewport_height :
+        current->drawable ? current->drawable->height : 0;
     // Apply the viewport scale and bias in window-coordinate precision.
     // Keeping the scale product in double can place integral positions just
     // below a pixel boundary, which shifts the subsequent bitmap by one.
@@ -3875,6 +3943,7 @@ void begin_draw(GLenum mode)
     current->primitive = mode;
     current->strip_parity = 0;
     current->line_counter = 0;
+    current->feedback.line_continuation = false;
     current->clip_transform = multiply(current->projection.top, current->modelview.top);
     // Move each enabled eye-space plane into this draw's object coordinates.
     const auto &matrix = current->modelview.top.values;
@@ -5766,7 +5835,7 @@ void selection_polygon(const Vertex *vertices, size_t count)
     for (size_t i = 0; i < size; ++i) selection_include_depth(in[i].vertex);
 }
 
-void selection_process_batch()
+void selection_process_batch(bool close_loop = false)
 {
     auto &s = current->selection;
     if (s.mode != GL_SELECT || !current->vertex_count || current->draw_failed) return;
@@ -5783,7 +5852,8 @@ void selection_process_batch()
     case GL_LINES: for (UINT i=0;i+1<n;i+=2) line(i,i+1); break;
     case GL_LINE_STRIP: case GL_LINE_LOOP:
         for (UINT i=0;i+1<n;++i) line(i,i+1);
-        if (current->primitive == GL_LINE_LOOP && n>1) line(n-1,0);
+        if (close_loop && current->primitive == GL_LINE_LOOP && n > 1)
+            selection_line(v[n - 1], current->loop_start);
         break;
     case GL_TRIANGLES: for (UINT i=0;i+2<n;i+=3) poly({i,i+1,i+2}); break;
     case GL_TRIANGLE_STRIP:
@@ -5884,6 +5954,168 @@ bool boundary_front(double area)
 {
     // Zero-area strip connectors can still have nonzero boundary edges.
     return current->front_face == GL_CCW ? area > 0 : area < 0;
+}
+
+
+void feedback_emit_vertex(const Vertex &vertex, bool back_face = false)
+{
+    const GLfloat *p = vertex.position;
+    const GLfloat w = p[3];
+    if (!(w > 0)) return;
+    const auto width = current->viewport_set ? current->viewport_width :
+        current->drawable ? current->drawable->width : 0;
+    const auto height = current->viewport_set ? current->viewport_height :
+        current->drawable ? current->drawable->height : 0;
+    const auto [near_z, far_z] = current->depth_range;
+    const GLfloat x = current->viewport_x + (p[0] / w + 1) * (width * 0.5f);
+    const GLfloat y = current->viewport_y + (p[1] / w + 1) * (height * 0.5f);
+    const GLfloat z = near_z + (p[2] / w + 1) * 0.5f * (far_z - near_z);
+    const GLenum type = current->feedback.type;
+    feedback_write(x); feedback_write(y);
+    if (type == GL_2D) return;
+    feedback_write(z);
+    if (type == GL_3D) return;
+    if (type == GL_4D_COLOR_TEXTURE) feedback_write(w);
+    const GLfloat *color = back_face && current->lighting && current->two_sided ?
+        vertex.back_color : vertex.color;
+    for (unsigned i = 0; i < 4; ++i) feedback_write(color[i]);
+    if (type == GL_3D_COLOR_TEXTURE || type == GL_4D_COLOR_TEXTURE)
+        for (unsigned i = 0; i < 4; ++i) feedback_write(vertex.uv[i]);
+}
+
+bool feedback_point_visible(const Vertex &v)
+{
+    const auto *p = v.position;
+    if (!(p[3] > 0) || p[0] < -p[3] || p[0] > p[3] || p[1] < -p[3] ||
+        p[1] > p[3] || p[2] < -p[3] || p[2] > p[3]) return false;
+    for (unsigned i = 0; i < user_clip_planes; ++i)
+        if (current->clip_plane_enabled[i] && v.user_distance[i] < 0) return false;
+    return true;
+}
+
+void feedback_emit_point(const Vertex &v)
+{
+    if (!feedback_point_visible(v)) return;
+    feedback_write(static_cast<GLfloat>(GL_POINT_TOKEN));
+    feedback_emit_vertex(v);
+}
+
+void feedback_emit_line(const Vertex &a, const Vertex &b, bool reset)
+{
+    BoundaryVertex segment[2] = {{a, true}, {b, true}};
+    if (!clip_segment(segment, 2, true, true)) return;
+    Vertex first = segment[0].vertex, second = segment[1].vertex;
+    if (current->shade == GL_FLAT) {
+        std::copy_n(second.color, 4, first.color);
+        std::copy_n(second.back_color, 4, first.back_color);
+    }
+    feedback_write(static_cast<GLfloat>(reset ? GL_LINE_RESET_TOKEN : GL_LINE_TOKEN));
+    feedback_emit_vertex(first);
+    feedback_emit_vertex(second);
+}
+
+void feedback_emit_polygon(const Vertex *vertices, size_t count,
+                           const bool *edge_flags = nullptr)
+{
+    if (count < 3) return;
+    if (count > SIZE_MAX - polygon_clip_planes) { set_error(GL_OUT_OF_MEMORY); return; }
+    const size_t capacity = count + polygon_clip_planes;
+    std::unique_ptr<BoundaryVertex[]> a(new (std::nothrow) BoundaryVertex[capacity]);
+    std::unique_ptr<BoundaryVertex[]> b(new (std::nothrow) BoundaryVertex[capacity]);
+    if (!a || !b) { set_error(GL_OUT_OF_MEMORY); return; }
+    Vertex provoking = vertices[count - 1];
+    for (size_t i = 0; i < count; ++i) {
+        a[i].vertex = vertices[i];
+        a[i].edge = edge_flags ? edge_flags[i] : true;
+        if (current->shade == GL_FLAT) {
+            std::copy_n(provoking.color, 4, a[i].vertex.color);
+            std::copy_n(provoking.back_color, 4, a[i].vertex.back_color);
+        }
+    }
+    BoundaryVertex *in = a.get(), *out = b.get();
+    size_t n = count;
+    const bool user_clip = std::any_of(std::begin(current->clip_plane_enabled),
+        std::end(current->clip_plane_enabled), [](bool enabled) { return enabled; });
+    if (!clip_boundary(in, out, n, capacity, user_clip ? 0 : user_clip_planes,
+                       far_clip_plane + 1) || n < 3) return;
+    const double area = boundary_area(in, n);
+    if (!std::isfinite(area) || !area) return;
+    const bool front = boundary_front(area);
+    if (current->cull && (current->cull_face == GL_FRONT_AND_BACK ||
+        (current->cull_face == GL_FRONT && front) ||
+        (current->cull_face == GL_BACK && !front))) return;
+    const GLenum mode = current->polygon_mode[front ? 0 : 1];
+    if (mode == GL_FILL) {
+        feedback_write(static_cast<GLfloat>(GL_POLYGON_TOKEN));
+        feedback_write(static_cast<GLfloat>(n));
+        for (size_t i = 0; i < n; ++i) feedback_emit_vertex(in[i].vertex, !front);
+    } else if (mode == GL_POINT) {
+        for (size_t i = 0; i < n; ++i) feedback_emit_point(in[i].vertex);
+    } else {
+        for (size_t i = 0; i < n; ++i)
+            if (in[i].edge) feedback_emit_line(in[i].vertex, in[(i + 1) % n].vertex, true);
+    }
+}
+
+void feedback_process_batch(bool close_loop = false)
+{
+    if (current->selection.mode != GL_FEEDBACK || !current->vertex_count || current->draw_failed)
+        return;
+    const auto *v = current->vertices;
+    const UINT n = current->vertex_count;
+    const auto polygon = [&](std::initializer_list<UINT> indices) {
+        std::array<Vertex, 4> vertices{};
+        std::array<bool, 4> edges{};
+        size_t count = 0;
+        for (UINT index : indices) {
+            vertices[count] = v[index];
+            edges[count] = current->edges[index];
+            ++count;
+        }
+        feedback_emit_polygon(vertices.data(), count, edges.data());
+    };
+    switch (current->primitive) {
+    case GL_POINTS:
+        for (UINT i = 0; i < n; ++i) feedback_emit_point(v[i]);
+        break;
+    case GL_LINES:
+        for (UINT i = 0; i + 1 < n; i += 2) feedback_emit_line(v[i], v[i + 1], true);
+        break;
+    case GL_LINE_STRIP:
+    case GL_LINE_LOOP:
+        for (UINT i = 0; i + 1 < n; ++i) {
+            const bool reset = !current->feedback.line_continuation;
+            feedback_emit_line(v[i], v[i + 1], reset);
+            current->feedback.line_continuation = true;
+        }
+        if (close_loop && current->primitive == GL_LINE_LOOP && n > 1) {
+            feedback_emit_line(v[n - 1], current->loop_start, false);
+            current->feedback.line_continuation = false;
+        }
+        break;
+    case GL_TRIANGLES:
+        for (UINT i = 0; i + 2 < n; i += 3) polygon({i, i + 1, i + 2});
+        break;
+    case GL_TRIANGLE_STRIP:
+        for (UINT i = 0; i + 2 < n; ++i) {
+            if ((current->strip_parity ^ i) & 1u) polygon({i + 1, i, i + 2});
+            else polygon({i, i + 1, i + 2});
+        }
+        break;
+    case GL_TRIANGLE_FAN:
+        for (UINT i = 1; i + 1 < n; ++i) polygon({0, i, i + 1});
+        break;
+    case GL_QUADS:
+        for (UINT i = 0; i + 3 < n; i += 4) polygon({i, i + 1, i + 2, i + 3});
+        break;
+    case GL_QUAD_STRIP:
+        for (UINT i = 0; i + 3 < n; i += 2) polygon({i, i + 1, i + 3, i + 2});
+        break;
+    case GL_POLYGON:
+        feedback_emit_polygon(v, n, current->edges);
+        break;
+    default: break;
+    }
 }
 
 template <typename Emit>
@@ -6626,6 +6858,10 @@ bool submit_polygon(const BoundaryVertex *polygon, size_t count)
 
 bool submit_vertex_batch(DrawKind kind)
 {
+    if (current->selection.mode == GL_FEEDBACK) {
+        feedback_process_batch();
+        return true;
+    }
     if (kind == DrawKind::primitive && current->selection.mode == GL_SELECT) {
         if (!(current->primitive >= GL_TRIANGLES && current->cull && current->cull_face == GL_FRONT_AND_BACK))
             selection_process_batch();
@@ -6646,10 +6882,87 @@ bool submit_vertex_batch(DrawKind kind)
         (cull == GL_BACK || submit_vertex_pass(kind, back, back == GL_FILL ? GL_FRONT : GL_NONE));
 }
 
+void feedback_emit_raster(GLenum token)
+{
+    const auto &raster = current->raster_position;
+    if (!raster.valid) return;
+    feedback_write(static_cast<GLfloat>(token));
+    const GLenum type = current->feedback.type;
+    feedback_write(raster.window[0]); feedback_write(raster.window[1]);
+    if (type == GL_2D) return;
+    feedback_write(raster.window[2]);
+    if (type == GL_3D) return;
+    if (type == GL_4D_COLOR_TEXTURE) feedback_write(raster.window[3]);
+    for (unsigned i = 0; i < 4; ++i) feedback_write(raster.color[i]);
+    if (type == GL_3D_COLOR_TEXTURE || type == GL_4D_COLOR_TEXTURE)
+        for (unsigned i = 0; i < 4; ++i) feedback_write(raster.uv[i]);
+}
+
+void draw_pixels(GLsizei width, GLsizei height, GLenum format, GLenum type,
+                 const GLvoid *pixels)
+{
+    if (!outside_primitive()) return;
+    if (width < 0 || height < 0) { set_error(GL_INVALID_VALUE); return; }
+    if (format != GL_COLOR_INDEX && format != GL_STENCIL_INDEX && format != GL_DEPTH_COMPONENT &&
+        format != GL_RED && format != GL_GREEN && format != GL_BLUE && format != GL_ALPHA &&
+        format != GL_RGB && format != GL_RGBA && format != GL_BGR && format != GL_BGRA &&
+        format != GL_LUMINANCE && format != GL_LUMINANCE_ALPHA) {
+        set_error(GL_INVALID_ENUM); return;
+    }
+    if (type != GL_BYTE && type != GL_UNSIGNED_BYTE && type != GL_SHORT &&
+        type != GL_UNSIGNED_SHORT && type != GL_INT && type != GL_UNSIGNED_INT &&
+        type != GL_FLOAT && type != GL_BITMAP) {
+        set_error(GL_INVALID_ENUM); return;
+    }
+    if (current->compiling && !current->list_depth) {
+        ListCommand command{ListOp::draw_pixels, format, type};
+        command.plane[0] = width; command.plane[1] = height;
+        if (record_list_command(std::move(command))) return;
+    }
+    (void)pixels;
+    if (current->selection.mode == GL_FEEDBACK) {
+        if (current->raster_position.valid) {
+            feedback_emit_raster(GL_DRAW_PIXEL_TOKEN);
+        }
+    } else if (current->selection.mode == GL_RENDER) {
+        set_error(GL_INVALID_OPERATION);
+    }
+}
+
+void copy_pixels(GLint x, GLint y, GLsizei width, GLsizei height, GLenum type)
+{
+    if (!outside_primitive()) return;
+    if (width < 0 || height < 0) { set_error(GL_INVALID_VALUE); return; }
+    if (type != GL_COLOR && type != GL_STENCIL && type != GL_DEPTH) {
+        set_error(GL_INVALID_ENUM); return;
+    }
+    if (current->compiling && !current->list_depth) {
+        ListCommand command{ListOp::copy_pixels, type};
+        command.plane[0] = x; command.plane[1] = y;
+        command.plane[2] = width; command.plane[3] = height;
+        if (record_list_command(std::move(command))) return;
+    }
+    if (current->selection.mode == GL_FEEDBACK) {
+        if (current->raster_position.valid) {
+            feedback_emit_raster(GL_COPY_PIXEL_TOKEN);
+        }
+    } else if (current->selection.mode == GL_RENDER) {
+        set_error(GL_INVALID_OPERATION);
+    }
+}
+
 void draw_bitmap(GLsizei width, GLsizei height, const GLfloat *placement, BitmapView bitmap)
 {
     if (current->selection.mode == GL_SELECT)
         return;
+    if (current->selection.mode == GL_FEEDBACK) {
+        if (current->raster_position.valid) {
+            feedback_emit_raster(GL_BITMAP_TOKEN);
+            current->raster_position.window[0] += placement[2];
+            current->raster_position.window[1] += placement[3];
+        }
+        return;
+    }
     BackendLock backing(current->backend, current->drawable, current->handle);
     auto &raster = current->raster_position;
     if (!raster.valid)
@@ -6794,6 +7107,25 @@ void APIENTRY bitmap(GLsizei width, GLsizei height, GLfloat xorig, GLfloat yorig
 void end_draw(DrawKind kind = DrawKind::primitive)
 {
     current->drawing = false;
+    if (current->selection.mode == GL_FEEDBACK) {
+        if (current->draw_failed) return;
+        if (current->primitive == GL_POLYGON && current->polygon_count) {
+            const size_t count = std::exchange(current->polygon_count, 0);
+            std::unique_ptr<Vertex[]> vertices(new (std::nothrow) Vertex[count]);
+            std::unique_ptr<bool[]> edges(new (std::nothrow) bool[count]);
+            if ((!vertices || !edges) && count) { set_error(GL_OUT_OF_MEMORY); return; }
+            for (size_t i = 0; i < count; ++i) {
+                vertices[i] = current->polygon[i].vertex;
+                edges[i] = current->polygon[i].edge;
+            }
+            feedback_emit_polygon(vertices.get(), count, edges.get());
+        } else {
+            feedback_process_batch(true);
+        }
+        current->vertex_count = 0;
+        current->feedback.line_continuation = false;
+        return;
+    }
     if (current->selection.mode == GL_SELECT) {
         if (current->draw_failed)
             return;
@@ -6805,7 +7137,7 @@ void end_draw(DrawKind kind = DrawKind::primitive)
             for (size_t i = 0; i < count; ++i) vertices[i] = current->polygon[i].vertex;
             selection_polygon(vertices.get(), count);
         } else {
-            selection_process_batch();
+            selection_process_batch(true);
         }
         current->vertex_count = 0;
         return;
@@ -8476,6 +8808,12 @@ void replay_list(GLuint name)
         case ListOp::load_name: load_name(command.first); break;
         case ListOp::pop_name: pop_name(); break;
         case ListOp::push_name: push_name(command.first); break;
+        case ListOp::pass_through: pass_through(v[0]); break;
+        case ListOp::draw_pixels: draw_pixels(static_cast<GLsizei>(command.plane[0]),
+            static_cast<GLsizei>(command.plane[1]), command.first, command.second, nullptr); break;
+        case ListOp::copy_pixels: copy_pixels(static_cast<GLint>(command.plane[0]),
+            static_cast<GLint>(command.plane[1]), static_cast<GLsizei>(command.plane[2]),
+            static_cast<GLsizei>(command.plane[3]), command.first); break;
         case ListOp::pixel_transfer_f: pixel_transfer_f(command.first, v[0]); break;
         case ListOp::pixel_transfer_i: pixel_transfer_i(command.first, static_cast<GLint>(command.plane[0])); break;
         case ListOp::pixel_map:
@@ -9308,6 +9646,10 @@ const osvgpu_gl_dispatch &dispatch()
         entries.slots[OSVGPU_GL_GET_MATERIALIV] = surface_guarded_proc<get_materialiv>();
         entries.slots[OSVGPU_GL_GET_STRING] = surface_guarded_proc<get_string>();
         entries.slots[OSVGPU_GL_DEPTH_RANGE] = surface_guarded_proc<depth_range>();
+        entries.slots[OSVGPU_GL_FEEDBACK_BUFFER] = surface_guarded_proc<feedback_buffer>();
+        entries.slots[OSVGPU_GL_PASS_THROUGH] = surface_guarded_proc<pass_through>();
+        entries.slots[OSVGPU_GL_COPY_PIXELS] = surface_guarded_proc<copy_pixels>();
+        entries.slots[OSVGPU_GL_DRAW_PIXELS] = surface_guarded_proc<draw_pixels>();
         entries.slots[OSVGPU_GL_SELECT_BUFFER] = surface_guarded_proc<select_buffer>();
         entries.slots[OSVGPU_GL_RENDER_MODE] = surface_guarded_proc<render_mode>();
         entries.slots[OSVGPU_GL_INIT_NAMES] = surface_guarded_proc<init_names>();
