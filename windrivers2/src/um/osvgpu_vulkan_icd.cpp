@@ -196,6 +196,8 @@ struct VkDevice_T {
     VkSemaphore_T *semaphores;
     VkEvent_T *events;
     bool maintenance1_enabled;
+    bool bind_memory2_enabled;
+    bool memory_requirements2_enabled;
     SRWLOCK sync_lock;
     CONDITION_VARIABLE sync_changed;
     bool queue_busy;
@@ -776,20 +778,24 @@ static VKAPI_ATTR VkResult VKAPI_CALL enumerate_device_extensions(
     if (!count) return VK_ERROR_INITIALIZATION_FAILED;
     if (layer) return VK_ERROR_LAYER_NOT_PRESENT;
     if (!physical) return VK_ERROR_INITIALIZATION_FAILED;
+    constexpr uint32_t extension_count = 3;
     if (!out) {
-        *count = 1;
+        *count = extension_count;
         return VK_SUCCESS;
     }
     const uint32_t capacity = *count;
-    if (!capacity) {
-        *count = 0;
-        return VK_INCOMPLETE;
+    const uint32_t written = capacity < extension_count ? capacity : extension_count;
+    const char *names[] = { VK_KHR_MAINTENANCE1_EXTENSION_NAME,
+        VK_KHR_BIND_MEMORY_2_EXTENSION_NAME, VK_KHR_GET_MEMORY_REQUIREMENTS_2_EXTENSION_NAME };
+    const uint32_t versions[] = { VK_KHR_MAINTENANCE1_SPEC_VERSION,
+        VK_KHR_BIND_MEMORY_2_SPEC_VERSION, VK_KHR_GET_MEMORY_REQUIREMENTS_2_SPEC_VERSION };
+    for (uint32_t i = 0; i < written; ++i) {
+        out[i] = {};
+        std::strcpy(out[i].extensionName, names[i]);
+        out[i].specVersion = versions[i];
     }
-    out[0] = {};
-    std::strcpy(out[0].extensionName, VK_KHR_MAINTENANCE1_EXTENSION_NAME);
-    out[0].specVersion = VK_KHR_MAINTENANCE1_SPEC_VERSION;
-    *count = 1;
-    return VK_SUCCESS;
+    *count = written;
+    return written == extension_count ? VK_SUCCESS : VK_INCOMPLETE;
 }
 
 static VKAPI_ATTR VkResult VKAPI_CALL enumerate_device_layers(
@@ -1318,6 +1324,71 @@ static VKAPI_ATTR void VKAPI_CALL get_image_memory_requirements(VkDevice device,
 
 static VKAPI_ATTR VkResult VKAPI_CALL bind_buffer_memory(VkDevice, VkBuffer,
     VkDeviceMemory, VkDeviceSize);
+static VKAPI_ATTR VkResult VKAPI_CALL bind_image_memory(VkDevice, VkImage, VkDeviceMemory, VkDeviceSize);
+
+static VKAPI_ATTR void VKAPI_CALL get_buffer_memory_requirements2(VkDevice device,
+    const VkBufferMemoryRequirementsInfo2 *info, VkMemoryRequirements2 *out)
+{
+    if (!out) return;
+    out->memoryRequirements = {};
+    if (!device || !device->memory_requirements2_enabled || !info ||
+        info->sType != VK_STRUCTURE_TYPE_BUFFER_MEMORY_REQUIREMENTS_INFO_2 ||
+        !info->buffer || info->pNext) return;
+    get_buffer_memory_requirements(device, info->buffer, &out->memoryRequirements);
+}
+
+static VKAPI_ATTR void VKAPI_CALL get_image_memory_requirements2(VkDevice device,
+    const VkImageMemoryRequirementsInfo2 *info, VkMemoryRequirements2 *out)
+{
+    if (!out) return;
+    out->memoryRequirements = {};
+    if (!device || !device->memory_requirements2_enabled || !info ||
+        info->sType != VK_STRUCTURE_TYPE_IMAGE_MEMORY_REQUIREMENTS_INFO_2 ||
+        !info->image || info->pNext) return;
+    get_image_memory_requirements(device, info->image, &out->memoryRequirements);
+}
+
+static VKAPI_ATTR void VKAPI_CALL get_image_sparse_memory_requirements2(
+    VkDevice device, const VkImageSparseMemoryRequirementsInfo2 *info,
+    uint32_t *count, VkSparseImageMemoryRequirements2 *)
+{
+    if (!count) return;
+    *count = 0;
+    if (!device || !device->memory_requirements2_enabled || !info ||
+        info->sType != VK_STRUCTURE_TYPE_IMAGE_SPARSE_MEMORY_REQUIREMENTS_INFO_2 ||
+        !info->image || info->image->owner != device || !info->image->live)
+        return;
+    // This profile rejects sparse image creation, so every valid image has no
+    // sparse memory requirements and the output array must remain untouched.
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL bind_buffer_memory2(VkDevice device,
+    uint32_t count, const VkBindBufferMemoryInfo *infos)
+{
+    if (!device || !device->bind_memory2_enabled || (count && !infos)) return VK_ERROR_INITIALIZATION_FAILED;
+    for (uint32_t i = 0; i < count; ++i) {
+        const auto &info = infos[i];
+        if (info.sType != VK_STRUCTURE_TYPE_BIND_BUFFER_MEMORY_INFO || info.pNext)
+            return VK_ERROR_FEATURE_NOT_PRESENT;
+        const VkResult result = bind_buffer_memory(device, info.buffer, info.memory, info.memoryOffset);
+        if (result != VK_SUCCESS) return result;
+    }
+    return VK_SUCCESS;
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL bind_image_memory2(VkDevice device,
+    uint32_t count, const VkBindImageMemoryInfo *infos)
+{
+    if (!device || !device->bind_memory2_enabled || (count && !infos)) return VK_ERROR_INITIALIZATION_FAILED;
+    for (uint32_t i = 0; i < count; ++i) {
+        const auto &info = infos[i];
+        if (info.sType != VK_STRUCTURE_TYPE_BIND_IMAGE_MEMORY_INFO || info.pNext)
+            return VK_ERROR_FEATURE_NOT_PRESENT;
+        const VkResult result = bind_image_memory(device, info.image, info.memory, info.memoryOffset);
+        if (result != VK_SUCCESS) return result;
+    }
+    return VK_SUCCESS;
+}
 
 static VKAPI_ATTR VkResult VKAPI_CALL bind_image_memory(VkDevice device,
     VkImage image, VkDeviceMemory memory, VkDeviceSize offset)
@@ -3133,13 +3204,21 @@ static VKAPI_ATTR VkResult VKAPI_CALL create_device(
         (info->enabledExtensionCount && !info->ppEnabledExtensionNames))
         return VK_ERROR_INITIALIZATION_FAILED;
     bool maintenance1_enabled = false;
+    bool bind_memory2_enabled = false;
+    bool memory_requirements2_enabled = false;
     for (uint32_t i = 0; i < info->enabledExtensionCount; ++i) {
         const char *extension = info->ppEnabledExtensionNames[i];
         if (!extension) return VK_ERROR_INITIALIZATION_FAILED;
-        if (std::strcmp(extension, VK_KHR_MAINTENANCE1_EXTENSION_NAME))
-            return VK_ERROR_EXTENSION_NOT_PRESENT;
-        if (maintenance1_enabled) return VK_ERROR_INITIALIZATION_FAILED;
-        maintenance1_enabled = true;
+        bool *enabled = nullptr;
+        if (!std::strcmp(extension, VK_KHR_MAINTENANCE1_EXTENSION_NAME))
+            enabled = &maintenance1_enabled;
+        else if (!std::strcmp(extension, VK_KHR_BIND_MEMORY_2_EXTENSION_NAME))
+            enabled = &bind_memory2_enabled;
+        else if (!std::strcmp(extension, VK_KHR_GET_MEMORY_REQUIREMENTS_2_EXTENSION_NAME))
+            enabled = &memory_requirements2_enabled;
+        else return VK_ERROR_EXTENSION_NOT_PRESENT;
+        if (*enabled) return VK_ERROR_INITIALIZATION_FAILED;
+        *enabled = true;
     }
     const VkDeviceQueueCreateInfo &q = info->pQueueCreateInfos[0];
     if (q.sType != VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO || q.pNext || q.flags ||
@@ -3167,6 +3246,8 @@ static VKAPI_ATTR VkResult VKAPI_CALL create_device(
     device->transfer = transfer;
     device->queue.owner = device;
     device->maintenance1_enabled = maintenance1_enabled;
+    device->bind_memory2_enabled = bind_memory2_enabled;
+    device->memory_requirements2_enabled = memory_requirements2_enabled;
     if (allocator) device->allocator = *allocator;
     if (!retain_transfer_module()) {
         destroy_device(device, allocator);
@@ -3306,6 +3387,16 @@ static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL get_device_proc_addr(
         return reinterpret_cast<PFN_vkVoidFunction>(get_image_memory_requirements);
     if (!std::strcmp(name, "vkBindImageMemory"))
         return reinterpret_cast<PFN_vkVoidFunction>(bind_image_memory);
+    if (!std::strcmp(name, "vkGetBufferMemoryRequirements2KHR"))
+        return device->memory_requirements2_enabled ? reinterpret_cast<PFN_vkVoidFunction>(get_buffer_memory_requirements2) : nullptr;
+    if (!std::strcmp(name, "vkGetImageMemoryRequirements2KHR"))
+        return device->memory_requirements2_enabled ? reinterpret_cast<PFN_vkVoidFunction>(get_image_memory_requirements2) : nullptr;
+    if (!std::strcmp(name, "vkBindBufferMemory2KHR"))
+        return device->bind_memory2_enabled ? reinterpret_cast<PFN_vkVoidFunction>(bind_buffer_memory2) : nullptr;
+    if (!std::strcmp(name, "vkBindImageMemory2KHR"))
+        return device->bind_memory2_enabled ? reinterpret_cast<PFN_vkVoidFunction>(bind_image_memory2) : nullptr;
+    if (!std::strcmp(name, "vkGetImageSparseMemoryRequirements2KHR"))
+        return device->memory_requirements2_enabled ? reinterpret_cast<PFN_vkVoidFunction>(get_image_sparse_memory_requirements2) : nullptr;
     if (!std::strcmp(name, "vkGetImageSubresourceLayout"))
         return reinterpret_cast<PFN_vkVoidFunction>(get_image_subresource_layout);
     if (!std::strcmp(name, "vkDestroyBuffer"))
@@ -3415,6 +3506,11 @@ vk_icdGetInstanceProcAddr(VkInstance instance, const char *name)
     PROC(vkCreateDevice, create_device);
     PROC(vkGetDeviceProcAddr, get_device_proc_addr);
 #ifdef _WIN32
+    PROC(vkGetBufferMemoryRequirements2KHR, get_buffer_memory_requirements2);
+    PROC(vkGetImageMemoryRequirements2KHR, get_image_memory_requirements2);
+    PROC(vkGetImageSparseMemoryRequirements2KHR, get_image_sparse_memory_requirements2);
+    PROC(vkBindBufferMemory2KHR, bind_buffer_memory2);
+    PROC(vkBindImageMemory2KHR, bind_image_memory2);
     PROC(vkDestroyDevice, destroy_device);
     PROC(vkGetDeviceQueue, get_device_queue);
     PROC(vkCreateCommandPool, create_command_pool);

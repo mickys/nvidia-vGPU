@@ -517,6 +517,10 @@ static void test_public_buffer_memory(PFN_vkGetInstanceProcAddr gipa,
     const auto allocate_memory = reinterpret_cast<PFN_vkAllocateMemory>(gdpa(device, "vkAllocateMemory"));
     const auto free_memory = reinterpret_cast<PFN_vkFreeMemory>(gdpa(device, "vkFreeMemory"));
     const auto bind_memory = reinterpret_cast<PFN_vkBindBufferMemory>(gdpa(device, "vkBindBufferMemory"));
+    const auto get_req2 = reinterpret_cast<PFN_vkGetBufferMemoryRequirements2KHR>(gdpa(device, "vkGetBufferMemoryRequirements2KHR"));
+    const auto bind2 = reinterpret_cast<PFN_vkBindBufferMemory2KHR>(gdpa(device, "vkBindBufferMemory2KHR"));
+    assert(get_req2 && bind2 && !gdpa(device, "vkGetBufferMemoryRequirements2") &&
+        !gdpa(device, "vkBindBufferMemory2"));
     const auto map_memory = reinterpret_cast<PFN_vkMapMemory>(gdpa(device, "vkMapMemory"));
     const auto unmap_memory = reinterpret_cast<PFN_vkUnmapMemory>(gdpa(device, "vkUnmapMemory"));
     const auto flush = reinterpret_cast<PFN_vkFlushMappedMemoryRanges>(
@@ -593,6 +597,16 @@ static void test_public_buffer_memory(PFN_vkGetInstanceProcAddr gipa,
     get_requirements(device, source, &requirements);
     assert(requirements.size == 73728 && requirements.alignment == 4096 &&
         requirements.memoryTypeBits == 1);
+    VkMemoryRequirements2 requirements2{};
+    requirements2.sType = VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2;
+    requirements2.pNext = nullptr;
+    VkBufferMemoryRequirementsInfo2 requirements_info{};
+    requirements_info.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_REQUIREMENTS_INFO_2;
+    requirements_info.buffer = source;
+    get_req2(device, &requirements_info, &requirements2);
+    assert(requirements2.memoryRequirements.size == requirements.size &&
+        requirements2.memoryRequirements.alignment == requirements.alignment &&
+        requirements2.memoryRequirements.memoryTypeBits == requirements.memoryTypeBits);
     VkMemoryAllocateInfo allocation_info{};
     allocation_info.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
     allocation_info.allocationSize = requirements.size * 2;
@@ -618,9 +632,13 @@ static void test_public_buffer_memory(PFN_vkGetInstanceProcAddr gipa,
     partial_buffer_create = false;
     assert(api_resource_count == before_partial + 1 && !api_resources[before_partial].live);
     destroy_buffer(device, partial, &callbacks);
-    assert(bind_memory(device, source, memory, 0) == VK_SUCCESS);
+    VkBindBufferMemoryInfo bind_infos[2]{};
+    for (auto &bind_info : bind_infos) bind_info.sType = VK_STRUCTURE_TYPE_BIND_BUFFER_MEMORY_INFO;
+    bind_infos[0].buffer = source; bind_infos[0].memory = memory;
+    bind_infos[1].buffer = destination; bind_infos[1].memory = memory;
+    bind_infos[1].memoryOffset = requirements.size;
+    assert(bind2(device, 2, bind_infos) == VK_SUCCESS);
     assert(bind_memory(device, source, memory, 0) == VK_ERROR_MEMORY_MAP_FAILED);
-    assert(bind_memory(device, destination, memory, requirements.size) == VK_SUCCESS);
 
     VkMappedMemoryRange range{};
     range.sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE;
@@ -1350,6 +1368,10 @@ static void test_public_linear_images(PFN_vkGetInstanceProcAddr gipa,
     const auto get_image_req = reinterpret_cast<PFN_vkGetImageMemoryRequirements>(
         gdpa(device, "vkGetImageMemoryRequirements"));
     const auto bind_image = reinterpret_cast<PFN_vkBindImageMemory>(gdpa(device, "vkBindImageMemory"));
+    const auto get_image_req2 = reinterpret_cast<PFN_vkGetImageMemoryRequirements2KHR>(gdpa(device, "vkGetImageMemoryRequirements2KHR"));
+    const auto get_sparse_req2 = reinterpret_cast<PFN_vkGetImageSparseMemoryRequirements2KHR>(gdpa(device, "vkGetImageSparseMemoryRequirements2KHR"));
+    const auto bind_image2 = reinterpret_cast<PFN_vkBindImageMemory2KHR>(gdpa(device, "vkBindImageMemory2KHR"));
+    assert(get_image_req2 && get_sparse_req2 && bind_image2);
     const auto get_layout = reinterpret_cast<PFN_vkGetImageSubresourceLayout>(
         gdpa(device, "vkGetImageSubresourceLayout"));
     const auto create_pool = reinterpret_cast<PFN_vkCreateCommandPool>(gdpa(device, "vkCreateCommandPool"));
@@ -1408,8 +1430,33 @@ static void test_public_linear_images(PFN_vkGetInstanceProcAddr gipa,
     VkImage destination_image{};
     assert(create_image(device, &image_info, &image_allocator, &destination_image) == VK_SUCCESS &&
         destination_image);
+    VkImageSparseMemoryRequirementsInfo2 sparse_info{};
+    sparse_info.sType = VK_STRUCTURE_TYPE_IMAGE_SPARSE_MEMORY_REQUIREMENTS_INFO_2;
+    sparse_info.image = source_image;
+    VkSparseImageMemoryRequirements2 sparse_results[2]{};
+    std::memset(sparse_results, 0xa5, sizeof(sparse_results));
+    uint32_t sparse_count = 2;
+    get_sparse_req2(device, &sparse_info, &sparse_count, sparse_results);
+    assert(sparse_count == 0);
+    for (const auto &item : sparse_results) {
+        const auto *bytes = reinterpret_cast<const unsigned char *>(&item);
+        for (size_t i = 0; i < sizeof(item); ++i) assert(bytes[i] == 0xa5);
+    }
+    sparse_count = 2;
+    get_sparse_req2(device, &sparse_info, &sparse_count, nullptr);
+    assert(sparse_count == 0);
     VkMemoryRequirements source_image_req{}, destination_image_req{};
     get_image_req(device, source_image, &source_image_req);
+    VkImageMemoryRequirementsInfo2 image_req_info{};
+    image_req_info.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_REQUIREMENTS_INFO_2;
+    image_req_info.image = source_image;
+    VkMemoryRequirements2 image_req2{};
+    image_req2.sType = VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2;
+    image_req2.pNext = nullptr;
+    get_image_req2(device, &image_req_info, &image_req2);
+    assert(image_req2.memoryRequirements.size == source_image_req.size &&
+        image_req2.memoryRequirements.alignment == source_image_req.alignment &&
+        image_req2.memoryRequirements.memoryTypeBits == source_image_req.memoryTypeBits);
     get_image_req(device, destination_image, &destination_image_req);
     assert(source_image_req.size == 4096 && destination_image_req.size == 4096 &&
         source_image_req.alignment == 4096 && source_image_req.memoryTypeBits == 1);
@@ -1464,10 +1511,19 @@ static void test_public_linear_images(PFN_vkGetInstanceProcAddr gipa,
     assert(bind_image(device, source_image, source_image_memory, source_image_req.alignment) ==
         VK_ERROR_OUT_OF_DEVICE_MEMORY);
     partial_buffer_create = false;
-    assert(bind_image(device, source_image, source_image_memory, source_image_req.alignment) ==
-        VK_SUCCESS);
-    assert(bind_image(device, destination_image, destination_image_memory, 0) == VK_SUCCESS);
-    assert(bind_image(device, one_d_image, one_d_memory, 0) == VK_SUCCESS);
+    VkBindImageMemoryInfo invalid_image_bind{};
+    invalid_image_bind.sType = VK_STRUCTURE_TYPE_BIND_IMAGE_MEMORY_INFO;
+    invalid_image_bind.pNext = &image_req_info;
+    invalid_image_bind.image = source_image;
+    invalid_image_bind.memory = source_image_memory;
+    assert(bind_image2(device, 1, &invalid_image_bind) == VK_ERROR_FEATURE_NOT_PRESENT);
+    VkBindImageMemoryInfo image_binds[3]{};
+    for (auto &bind_info : image_binds) bind_info.sType = VK_STRUCTURE_TYPE_BIND_IMAGE_MEMORY_INFO;
+    image_binds[0].image = source_image; image_binds[0].memory = source_image_memory;
+    image_binds[0].memoryOffset = source_image_req.alignment;
+    image_binds[1].image = destination_image; image_binds[1].memory = destination_image_memory;
+    image_binds[2].image = one_d_image; image_binds[2].memory = one_d_memory;
+    assert(bind_image2(device, 3, image_binds) == VK_SUCCESS);
 
     void *mapped{};
     assert(map_memory(device, source_buffer_memory, 0, VK_WHOLE_SIZE, 0, &mapped) == VK_SUCCESS);
@@ -1930,23 +1986,40 @@ int main()
     assert(enumerate_device_extensions);
     uint32_t extension_count = 0;
     assert(enumerate_device_extensions(physical, nullptr, &extension_count, nullptr) ==
-        VK_SUCCESS && extension_count == 1);
-    VkExtensionProperties extension{};
-    extension_count = 1;
-    assert(enumerate_device_extensions(physical, nullptr, &extension_count, &extension) ==
-        VK_SUCCESS && extension_count == 1 &&
-        std::strcmp(extension.extensionName, VK_KHR_MAINTENANCE1_EXTENSION_NAME) == 0 &&
-        extension.specVersion == VK_KHR_MAINTENANCE1_SPEC_VERSION);
-    const char *device_extensions[] = {VK_KHR_MAINTENANCE1_EXTENSION_NAME};
+        VK_SUCCESS && extension_count == 3);
+    VkExtensionProperties extensions[3]{};
+    extension_count = 3;
+    assert(enumerate_device_extensions(physical, nullptr, &extension_count, extensions) ==
+        VK_SUCCESS && extension_count == 3 &&
+        std::strcmp(extensions[0].extensionName, VK_KHR_MAINTENANCE1_EXTENSION_NAME) == 0 &&
+        std::strcmp(extensions[1].extensionName, VK_KHR_BIND_MEMORY_2_EXTENSION_NAME) == 0 &&
+        std::strcmp(extensions[2].extensionName, VK_KHR_GET_MEMORY_REQUIREMENTS_2_EXTENSION_NAME) == 0);
+    const char *device_extensions[] = {VK_KHR_MAINTENANCE1_EXTENSION_NAME,
+        VK_KHR_BIND_MEMORY_2_EXTENSION_NAME, VK_KHR_GET_MEMORY_REQUIREMENTS_2_EXTENSION_NAME};
     VkDeviceCreateInfo device_info{};
     device_info.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
     device_info.queueCreateInfoCount = 1;
     device_info.pQueueCreateInfos = &queue_info;
-    device_info.enabledExtensionCount = 1;
+    device_info.enabledExtensionCount = 3;
     device_info.ppEnabledExtensionNames = device_extensions;
+    const char *maintenance_only[] = { VK_KHR_MAINTENANCE1_EXTENSION_NAME };
+    VkDeviceCreateInfo gated_info = device_info;
+    gated_info.enabledExtensionCount = 1;
+    gated_info.ppEnabledExtensionNames = maintenance_only;
+    VkDevice gated_device{};
+    assert(create_device_api(physical, &gated_info, nullptr, &gated_device) == VK_SUCCESS);
+    assert(!gdpa(gated_device, "vkBindBufferMemory2KHR") &&
+        !gdpa(gated_device, "vkBindImageMemory2KHR") &&
+        !gdpa(gated_device, "vkGetBufferMemoryRequirements2KHR") &&
+        !gdpa(gated_device, "vkGetImageMemoryRequirements2KHR"));
     const auto destroy_device_for_memory = reinterpret_cast<PFN_vkDestroyDevice>(
         gipa(instance, "vkDestroyDevice"));
     assert(destroy_device_for_memory);
+    const char *extension_commands[] = { "vkGetBufferMemoryRequirements2KHR",
+        "vkGetImageMemoryRequirements2KHR", "vkGetImageSparseMemoryRequirements2KHR",
+        "vkBindBufferMemory2KHR", "vkBindImageMemory2KHR" };
+    for (const char *name : extension_commands) assert(gipa(instance, name));
+    destroy_device_for_memory(gated_device, nullptr);
     test_public_buffer_memory(gipa, gdpa, create_device_api, destroy_device_for_memory,
         instance, physical, device_info);
     test_public_linear_images(gipa, gdpa, create_device_api, destroy_device_for_memory,
