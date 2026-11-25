@@ -124,7 +124,7 @@
     {
       "api": "Vulkan",
       "name": "vkQueueSubmit",
-      "description": "Queue Submit · VK_BASE_VERSION_1_0 (queue, submitCount, pSubmits, fence) The ICD exposes zero physical devices. Project evidence: Controlled typed queue has no vkQueueSubmit dispatch; native GPU execution remains unqualified."
+      "description": "Queue Submit · VK_BASE_VERSION_1_0 (queue, submitCount, pSubmits, fence) Public physical-device enumeration remains zero and public queue submission is blocked. The controlled internal profile verifies zero batches, empty batches and empty executable buffers, with prevalidated metadata and sticky device-loss handling; see the offline profile row."
     },
     {
       "api": "OpenCL",
@@ -865,6 +865,16 @@
       "api": "Vulkan",
       "name": "Vulkan controlled single-pool free-array profile",
       "description": "The controlled offline single-primary-buffer profile verifies vkFreeCommandBuffers with positive-count arrays containing null elements and the live buffer at each of three positions. All-null arrays preserve active recording; freeing the live handle clears stale dispatch/recording state and permits fresh allocation, valid loader magic and byte-verified rerecording. Host frees add no backend callbacks and leave source/destination bytes unchanged. Current combined reset+free production DLL, controlled fixture and direct-loader fixture built with Werror; actual combined controlled callback-byte and production direct DLL Wine replays exited 0. The controlled run includes reset initial/recording/executable/invalid transitions, loader-prefix preservation, reset flags, idle/device-loss recovery, and the free-array cases. Independent review approved the exact free-array patch and its standalone BASE replay plus two negative controls. A sentence in the original verdict incorrectly said recorded BASE included reset263; the clarification and archived tree/logs show the review was standalone. The merger separately replayed and passed combined reset+free behavior before commit. VUID-vkFreeCommandBuffers-pCommandBuffers-00048 permits null elements; count must be positive. Pool/device ownership, external host synchronization and no pending command buffers remain preconditions. Secondary buffers, broader allocation, public physical-device/device admission, installed public ICD, native Windows and physical GPU behavior remain unqualified. No count-zero or public ICD conformance claim is made."
+    },
+    {
+      "api": "Vulkan",
+      "name": "vkEndCommandBuffer",
+      "description": "End Command Buffer · VK_BASE_VERSION_1_0 (commandBuffer) The controlled internal fixture accepts a valid no-command recording. Public physical-device enumeration remains zero; public vkEndCommandBuffer behavior is unqualified."
+    },
+    {
+      "api": "Vulkan",
+      "name": "Vulkan controlled empty-recording and no-work submission profile",
+      "description": "The controlled offline single-pool/primary-buffer fixture verifies that vkEndCommandBuffer accepts a valid recording with no commands and vkQueueSubmit accepts zero batches, empty batches and empty executable buffers. It validates all batch metadata before backend work, preserves ordered byte-verified copies around empty batches, avoids stale-copy replay after reset/rerecord, performs no backend allocation/work for empty submissions, and returns sticky VK_ERROR_DEVICE_LOST before no-work success. Current combined reset+free production ICD and both Vulkan fixtures built with Werror; actual controlled callback/byte and production direct DLL-loader Wine replays exited 0. Combined coverage includes reset state/flags and loader-prefix preservation, positive-count mixed-null frees with live-buffer position cases, guarded source/destination bytes, idle completion/device-loss checks, and the three expected-assertion negatives (pre-change BASE, old EndCommandBuffer predicate, and stale copy-size replay). This is internal offline evidence only. Public physical-device enumeration remains zero, so public vkEndCommandBuffer and vkQueueSubmit are unqualified/blocked. The profile uses one primary buffer and one pool; fences, semaphores, wait/signal submissions, generic resource allocation, public logical-device admission, installed public ICD routing, native applications and physical GPU behavior remain unqualified."
     }
   ]
 }

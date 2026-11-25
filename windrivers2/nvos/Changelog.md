@@ -1,5 +1,13 @@
 # Changelog
 
+## Vulkan · internal empty-recording and no-work submission profile
+
+Commit timestamp: 2026-11-25T16:50:32+02:00 · 2026-11-25 16:50:32 EET (UTC+02:00) · `162b5ea`
+
+The controlled one-pool/primary-buffer profile now accepts valid no-command recordings and zero-batch, empty-batch, and empty-executable-buffer submissions. All batch metadata is checked before backend work; empty records do not replay stale copy state; ordered byte-verified transfer remains intact; no-work cases make no backend calls or allocations; sticky device loss precedes no-work success. Current combined reset+free production ICD and both Vulkan fixtures built with Werror, and controlled callback-byte plus direct DLL-loader Wine replays passed. Three negative controls failed at their intended assertions. The profile also retains reset state/flag and loader-prefix checks, positive-count mixed-null free-array cases, and device-loss/idle tests. This is internal offline evidence only. Public device enumeration remains zero, so public Vulkan calls remain blocked/unqualified; public logical-device admission, fences/semaphores, generic allocation, installed ICD routing, native applications and physical GPU behavior remain open.
+
+Exact patch 62b35968a2668454b2e19ceae3fa03d8e953710418883bec0619b43ee79f6f8b; independent review `plan5-vulkan-empty-review-274`; current-source qualification `plan5-vulkan-empty-merge-278`.
+
 ## Vulkan · controlled command-buffer free arrays
 
 Commit timestamp: 2026-11-25T16:34:13+02:00 · 2026-11-25 16:34:13 EET (UTC+02:00) · `ae45ea8`
@@ -472,7 +480,7 @@ Affected catalog row: [OpenGL · glGetIntegerv](https://nowlive.ro/nvos/#row=Ope
 
 ## OpenCL · No-device compiler unload and Direct3D 11 · Stream-output admission
 
-Commit timestamp: 2026-11-25T00:59:10+02:00 · `349a19d`; 2026-11-25T01:01:13+02:00 · `a7c36c5`
+Commit timestamp: 2026-11-25T00:59:10+02:00 · 2026-11-25 00:59:10 EET (UTC+02:00) · `349a19d`; 2026-11-25T01:01:13+02:00 · 2026-11-25 01:01:13 EET (UTC+02:00) · `a7c36c5`
 
 Reviewed OpenCL patch `38f11d497d74880e5a34391728e367c3985750f687390c1f64f433159064dbe1` passed current-head Werror Linux and MinGW builds, direct and real Linux loader unload, discovery controls, and a private Wine Windows fixture that printed the repeated valid unload, invalid-platform and no-device context result. Device/compiler resources and GPU execution remain unqualified.
 
