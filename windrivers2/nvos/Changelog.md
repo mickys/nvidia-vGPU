@@ -1,5 +1,13 @@
 # Changelog
 
+## OpenGL · aliased line width and stipple phase
+
+Commit timestamp: 2026-11-25T11:47:47+02:00 · 2026-11-25 11:47:47 EET (UTC+02:00) · `80ee357`
+
+Implemented glLineWidth at ICD ordinal 168 with raw requested-width query, display-list replay and GL_LINE_BIT state. Aliased raster width rounds and clamps to 1..4, clips the full line center before expansion, then replicates the minor axis. Stipple is evaluated before widening so every replica shares the correct phase, including assembled polygon boundaries; floor(along) keeps integer-endpoint phase at zero. Current-source Werror build and twelve private Wine fixtures passed, including retained point-size regressions. Scope is aliased lines and internal D3D11 replay; smooth lines, native public ICD pixels, and physical GPU behavior remain unverified. Function status remains Partial.
+
+Exact patch 097a83af05aab195f7f79a2c23b4657283f248a1768be9cf5f993ee2c2553e5c; independent review plan5-wide-stipple-review-187; current-source qualification plan5-wide-stipple-point-186.
+
 ## OpenGL · aliased point size and internal pixel qualification
 
 Commit timestamp: 2026-11-25T11:32:27+02:00 · 2026-11-25 11:32:27 EET (UTC+02:00) · `4e74318`

@@ -665,6 +665,16 @@
       "api": "OpenGL",
       "name": "GL 1.1 point size internal D3D11 pixels",
       "description": "Internal D3D11/Wine exact-pixel fixture passed aliased point sizes, odd/even and fractional centers, center/user-plane clipping, culling and polygon-state isolation with line and polygon masks set to zero. Offline internal replay only; smooth points, native public ICD pixels and physical GPU behavior remain unverified."
+    },
+    {
+      "api": "OpenGL",
+      "name": "glLineWidth",
+      "description": "Implemented glLineWidth at ICD ordinal 168 with raw requested-width query, display-list replay and GL_LINE_BIT state. Aliased raster width rounds and clamps to 1..4, clips the full line center before expansion, then replicates the minor axis. Stipple is evaluated before widening so every replica shares the correct phase, including assembled polygon boundaries; floor(along) keeps integer-endpoint phase at zero. Current-source Werror build and twelve private Wine fixtures passed, including retained point-size regressions. Scope is aliased lines and internal D3D11 replay; smooth lines, native public ICD pixels, and physical GPU behavior remain unverified. Function status remains Partial."
+    },
+    {
+      "api": "OpenGL",
+      "name": "GL 1.1 line width and stipple internal D3D11 pixels",
+      "description": "Internal D3D11/Wine exact-pixel fixtures passed aliased widths 1..4, minor-axis replication, full center-line clipping, single-decision stipple phase across replicas, assembled polygon boundaries and integer-endpoint forward/reverse floor(along) controls. Point-size regressions remained passing. Offline internal replay only; smooth lines, native public ICD pixels and physical GPU behavior remain unverified."
     }
   ]
 }
