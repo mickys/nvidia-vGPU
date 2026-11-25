@@ -1,5 +1,13 @@
 # Changelog
 
+## OpenGL · logical texture-level component metadata
+
+Commit timestamp: 2026-11-25T14:51:00+02:00 · 2026-11-25 14:51:00 EET (UTC+02:00) · `28b39c9`
+
+Corrected logical component-size metadata for currently allocated, supported 8-bit copied textures. The standalone CPU/Wine resource fixture passed 714 dispatch-level iv/fv component, dimension, internal-format, and proxy-default queries. ALPHA, LUMINANCE, LUMINANCE_ALPHA, INTENSITY, RGB, and RGBA report their GL 1.1 logical components rather than the shared RGBA storage layout; unallocated proxy components remain zero. The current production ICD built with Werror; six focused fixtures passed, including 4,256 CopyTex logical-format queries and 263 rendered-copy cases, retained readback/GetTexImage, pixel-transfer, line-width, and color-attribute regressions. This qualifies internal metadata behavior only. glGetTexLevelParameteriv/fv remain Partial; ordinary uploads, border=1 images, front-buffer reads, native/public ICD routing, and physical GPU behavior remain open.
+
+Exact patch f092198258b8ca114e77011240dd32698885b8cca1625e85b2114fd705ea28be; independent review `plan5-texlevel-components-review-250`; current-source qualification `plan5-texlevel-merge-253`. The standalone fixture avoids modifying the shared CopyTex format fixture.
+
 ## OpenGL · logical texture readback component mapping
 
 Commit timestamp: 2026-11-25T14:36:22+02:00 · 2026-11-25 14:36:22 EET (UTC+02:00) · `2626c75`
