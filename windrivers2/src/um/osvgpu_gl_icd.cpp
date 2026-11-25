@@ -320,7 +320,7 @@ using StipplePattern = std::array<GLuint, 32>;
 enum class ListOp { front_face, depth_range, polygon_offset, polygon_mode, edge_flag, polygon_stipple, begin, end, vertex, rectangle, raster_position, bitmap, translate, normal, color, material, shade, call, call_offset, list_base, enable, disable, alpha_func, blend_func,
                     tex_coord, bind_texture, tex_env, texture_upload, array_draw, fog, hint,
                     fog_coord, push_attrib, pop_attrib, color_material, light_model, light, clip_plane, tex_gen_mode,
-                    clear, clear_index, clear_color, clear_depth, clear_stencil, depth_mask, stencil_mask, scissor, stencil_func, stencil_op, color_mask, draw_buffer, read_buffer, scale, push_matrix, pop_matrix, matrix_mode, load_identity, load_matrix, mult_matrix, prioritize_textures, map_grid1, map_grid2, map1, map2, eval1, eval2, eval_point1, eval_mesh1, tex_parameter, tex_border, index, index_mask, pixel_transfer_f, pixel_transfer_i, pixel_map, pixel_zoom };
+                    clear, clear_index, clear_color, clear_depth, clear_stencil, depth_mask, stencil_mask, scissor, stencil_func, stencil_op, color_mask, draw_buffer, read_buffer, scale, push_matrix, pop_matrix, matrix_mode, load_identity, load_matrix, mult_matrix, prioritize_textures, map_grid1, map_grid2, map1, map2, eval1, eval2, eval_point1, eval_mesh1, eval_point2, eval_mesh2, tex_parameter, tex_border, index, index_mask, pixel_transfer_f, pixel_transfer_i, pixel_map, pixel_zoom };
 
 struct PixelStoreState {
     GLint alignment = 4, row_length = 0, skip_rows = 0, skip_pixels = 0;
@@ -6098,6 +6098,56 @@ void APIENTRY eval_mesh1(GLenum mode, GLint first, GLint last)
     current->compiling = compiling;
 }
 
+void APIENTRY eval_point2(GLint i, GLint j)
+{
+    ListCommand command{ListOp::eval_point2};
+    command.plane[0] = i; command.plane[1] = j;
+    if (record_list_command(std::move(command))) return;
+    const auto compiling = std::exchange(current->compiling, GLuint(0));
+    eval_coord2d(eval_grid_coordinate(current->grid2[0], i),
+                 eval_grid_coordinate(current->grid2[1], j));
+    current->compiling = compiling;
+}
+
+void APIENTRY eval_mesh2(GLenum mode, GLint u1, GLint u2, GLint v1, GLint v2)
+{
+    if (!outside_primitive()) return;
+    if (mode != GL_POINT && mode != GL_LINE && mode != GL_FILL) { set_error(GL_INVALID_ENUM); return; }
+    ListCommand command{ListOp::eval_mesh2, mode};
+    command.plane[0] = u1; command.plane[1] = u2;
+    command.plane[2] = v1; command.plane[3] = v2;
+    if (record_list_command(std::move(command))) return;
+    if (u2 < u1 || v2 < v1 || (!current->maps2[7].enabled && !current->maps2[8].enabled)) return;
+    const auto compiling = std::exchange(current->compiling, GLuint(0));
+    const auto ucoord = [&](int64_t i) { return eval_grid_coordinate(current->grid2[0], static_cast<GLint>(i)); };
+    const auto vcoord = [&](int64_t j) { return eval_grid_coordinate(current->grid2[1], static_cast<GLint>(j)); };
+    const auto point = [&](int64_t i, int64_t j) { eval_coord2d(ucoord(i), vcoord(j)); };
+    const auto line = [&](bool along_u, int64_t fixed, int64_t first, int64_t last) {
+        begin_draw(GL_LINE_STRIP);
+        for (int64_t k = first; k <= last; ++k)
+            along_u ? point(k, fixed) : point(fixed, k);
+        end_draw();
+    };
+    if (mode == GL_POINT) {
+        begin_draw(GL_POINTS);
+        for (int64_t j = v1; j <= static_cast<int64_t>(v2); ++j)
+            for (int64_t i = u1; i <= static_cast<int64_t>(u2); ++i) point(i,j);
+        end_draw();
+    } else if (mode == GL_LINE) {
+        for (int64_t j = v1; j <= static_cast<int64_t>(v2); ++j) line(true,j,u1,u2);
+        for (int64_t i = u1; i <= static_cast<int64_t>(u2); ++i) line(false,i,v1,v2);
+    } else {
+        for (int64_t j = v1; j < static_cast<int64_t>(v2); ++j) {
+            begin_draw(GL_QUAD_STRIP);
+            for (int64_t i = u1; i <= static_cast<int64_t>(u2); ++i) {
+                point(i,j); point(i,j+1);
+            }
+            end_draw();
+        }
+    }
+    current->compiling = compiling;
+}
+
 void APIENTRY rectangle(GLfloat x1, GLfloat y1, GLfloat x2, GLfloat y2)
 {
     if (!outside_primitive() || record_list_command({ListOp::rectangle, 0, 0, {x1, y1, x2, y2}}))
@@ -7517,6 +7567,8 @@ void replay_list(GLuint name)
         case ListOp::eval_point1: eval_point1(static_cast<GLint>(command.plane[0])); break;
         case ListOp::eval_mesh1: eval_mesh1(command.first, static_cast<GLint>(command.plane[0]),
                                          static_cast<GLint>(command.plane[1])); break;
+        case ListOp::eval_point2: eval_point2(static_cast<GLint>(command.plane[0]), static_cast<GLint>(command.plane[1])); break;
+        case ListOp::eval_mesh2: eval_mesh2(command.first, static_cast<GLint>(command.plane[0]), static_cast<GLint>(command.plane[1]), static_cast<GLint>(command.plane[2]), static_cast<GLint>(command.plane[3])); break;
         case ListOp::pixel_zoom: pixel_zoom(v[0], v[1]); break;
         case ListOp::pixel_transfer_f: pixel_transfer_f(command.first, v[0]); break;
         case ListOp::pixel_transfer_i: pixel_transfer_i(command.first, static_cast<GLint>(command.plane[0])); break;
@@ -8044,6 +8096,8 @@ const osvgpu_gl_dispatch &dispatch()
         entries.slots[223] = surface_guarded_proc<map2f>();
         entries.slots[OSVGPU_GL_EVAL_POINT1] = surface_guarded_proc<eval_point1>();
         entries.slots[OSVGPU_GL_EVAL_MESH1] = surface_guarded_proc<eval_mesh1>();
+        entries.slots[OSVGPU_GL_EVAL_MESH2] = surface_guarded_proc<eval_mesh2>();
+        entries.slots[OSVGPU_GL_EVAL_POINT2] = surface_guarded_proc<eval_point2>();
         entries.slots[232] = surface_guarded_proc<eval_coord2d>();
         entries.slots[233] = surface_guarded_proc<eval_coord2v<GLdouble>>();
         entries.slots[234] = surface_guarded_proc<eval_coord2f>();
