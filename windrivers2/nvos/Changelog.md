@@ -1,5 +1,13 @@
 # Changelog
 
+## Vulkan · bounded Y8 byte-copy command encoder
+
+Commit timestamp: 2026-11-25T17:28:38+02:00 · 2026-11-25 17:28:38 EET (UTC+02:00) · `5a9b515`
+
+Added internal NV902D Y8 command encoding for arbitrary byte offsets using 64-byte-aligned/padded allocation views and chunks of 1..65472 bytes. Inclusive 40-bit address endpoints through the final byte at 2^40-1, allocation bounds, geometry, output capacity and overlap are checked; disjoint same-allocation ranges are allowed. Existing RGBA rectangle API signature and format selection are unchanged, and the legacy RGBA endpoint is covered. The independent CPU method decoder/guarded-byte oracle passed 28,680 cases; test_wire, ASan/UBSan and MinGW x64 wire.c Werror object build passed. The original287 endpoint and wrong-format negative controls failed at their expected assertions. This is command encoding evidence only: vkCmdCopyBuffer/full buffer APIs remain Blocked, public physical-device enumeration stays zero, and allocation validity, Vulkan/KMD integration, scheduling, completion, native Y8 and GPU behavior remain open.
+
+Exact final full patch 49f67b371f128fe26e101f5673f952e9aea6d1c0aa8c8379249d96853722d945; independent review `plan5-twod-boundary-review-290`; current-source qualification `plan5-twod-bytes-merge-292`.
+
 ## Vulkan · internal empty-recording and no-work submission profile
 
 Commit timestamp: 2026-11-25T16:50:32+02:00 · 2026-11-25 16:50:32 EET (UTC+02:00) · `162b5ea`
