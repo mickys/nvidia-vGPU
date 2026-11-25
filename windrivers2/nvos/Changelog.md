@@ -1,5 +1,13 @@
 # Changelog
 
+## OpenGL · Float pixel-store state and addressing
+
+Commit timestamp: 2026-11-25T04:32:49+02:00 · 2026-11-25 04:32:49 EET (UTC+02:00) · `4b9c1fd`
+
+Current-source Werror builds and independent private Wine replay passed ordinal 249 conversion for all 12 pack/unpack pnames, guarded RGB unpack and bitmap bit-order dataflow, overflow rejection, client-stack restore and immediate display-list behavior. Residency and texture-level regressions and default/override DLL paths passed. A producer Windows CPU-state harness passed. Exact positive framebuffer pack destination was skipped because backend readback returned DXGI_ERROR_NOT_FOUND. Native WGL context setup remains blocked before handler dispatch; no native pixel pass is claimed.
+
+Accepted current-source patch SHA-256 `c08118c53b4f841f5bfea10f7fb5715293318baf3c3a41a00dc9a2e218c78812`; independent review and probe adaptation `plan5-pixelstore-review-043`. Original producer patch `50b8464d51ca29f60b31c81357582a412ec4ca5f849e65bc15349b93cd9664a5` was adapted to current options. Normal probe DLL loading is restored; optional OSVGPU_GL_ICD_PATH allows uniquely named native candidates.
+
 ## OpenGL · Bounded integer texture parameter query
 
 Commit timestamp: 2026-11-25T04:17:16+02:00 · 2026-11-25 04:17:16 EET (UTC+02:00) · `d5d31e5`

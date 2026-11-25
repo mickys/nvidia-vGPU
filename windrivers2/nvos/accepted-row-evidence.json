@@ -305,6 +305,16 @@
       "api": "OpenGL",
       "name": "glGetTexParameteriv",
       "description": "Current-source Werror ICD and fixture builds and independent private Wine replay passed ordinal 283 queries for 2D min/mag filter, S/T wrap, rounded priority and virtual residency, plus validation and unchanged-output controls. The float-query regression passed. A producer fresh Windows source-included CPU-state fixture passed; this is separate from public WGL. Legal 1D and border-color queries remain unsupported. Native ICD context setup remains blocked before query dispatch because GetPixelFormat returns zero; native pixels remain unqualified."
+    },
+    {
+      "api": "OpenGL",
+      "name": "glPixelStoref",
+      "description": "Current-source Werror builds and independent private Wine replay passed ordinal 249 conversion for all 12 pack/unpack pnames, guarded RGB unpack and bitmap bit-order dataflow, overflow rejection, client-stack restore and immediate display-list behavior. Residency and texture-level regressions and default/override DLL paths passed. A producer Windows CPU-state harness passed. Exact positive framebuffer pack destination was skipped because backend readback returned DXGI_ERROR_NOT_FOUND. Native WGL context setup remains blocked before handler dispatch; no native pixel pass is claimed."
+    },
+    {
+      "api": "OpenGL",
+      "name": "glReadPixels",
+      "description": "Read Pixels · GL_VERSION_1_0 (x, y, width, height, format, type, pixels) Project evidence: A new client pack-span overflow guard rejects invalid addressing before backend setup. This replay skipped exact positive pack destination due unavailable backend; it does not establish native pixel readback."
     }
   ]
 }
