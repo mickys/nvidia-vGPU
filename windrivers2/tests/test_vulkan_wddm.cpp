@@ -11,6 +11,8 @@
 #include <vulkan/vk_icd.h>
 
 #include <cassert>
+#include <cstdint>
+#include <cstdlib>
 #include <cstdio>
 #include <cstring>
 #include <malloc.h>
@@ -177,6 +179,109 @@ static VKAPI_ATTR void VKAPI_CALL compatible_device_free(void *context, void *me
 {
     device_free(context, memory);
 }
+
+struct aligned_allocator_state {
+    size_t allocation_calls, allocated, freed, reallocated;
+    size_t scope_allocations[5];
+    bool fail_next_allocation, fail_next_reallocation;
+};
+struct aligned_allocation_header {
+    void *base;
+    size_t size;
+    size_t alignment;
+    uint64_t magic;
+};
+static constexpr uint64_t aligned_allocation_magic = UINT64_C(0x41a19edc0ffee123);
+
+static VKAPI_ATTR void *VKAPI_CALL aligned_allocate(void *context, size_t bytes,
+    size_t alignment, VkSystemAllocationScope scope)
+{
+    assert(alignment && !(alignment & (alignment - 1)) &&
+        static_cast<unsigned>(scope) < 5);
+    auto &state = *static_cast<aligned_allocator_state *>(context);
+    ++state.allocation_calls;
+    if (state.fail_next_allocation) {
+        state.fail_next_allocation = false;
+        return nullptr;
+    }
+    const size_t actual_alignment = alignment < alignof(aligned_allocation_header)
+        ? alignof(aligned_allocation_header) : alignment;
+    if (actual_alignment > SIZE_MAX - sizeof(aligned_allocation_header) + 1)
+        return nullptr;
+    const size_t extra = sizeof(aligned_allocation_header) + actual_alignment - 1;
+    if (bytes > SIZE_MAX - extra) return nullptr;
+    void *base = std::malloc(bytes + extra);
+    if (!base) return nullptr;
+    const uintptr_t start = reinterpret_cast<uintptr_t>(base) +
+        sizeof(aligned_allocation_header);
+    const uintptr_t aligned = (start + actual_alignment - 1) &
+        ~(static_cast<uintptr_t>(actual_alignment) - 1);
+    auto *header = reinterpret_cast<aligned_allocation_header *>(aligned) - 1;
+    header->base = base;
+    header->size = bytes;
+    header->alignment = alignment;
+    header->magic = aligned_allocation_magic;
+    ++state.allocated;
+    ++state.scope_allocations[static_cast<unsigned>(scope)];
+    assert(!(aligned & (alignment - 1)));
+    return reinterpret_cast<void *>(aligned);
+}
+
+static VKAPI_ATTR void VKAPI_CALL aligned_free(void *context, void *memory)
+{
+    if (!memory) return;
+    auto &state = *static_cast<aligned_allocator_state *>(context);
+    auto *header = reinterpret_cast<aligned_allocation_header *>(memory) - 1;
+    assert(header->magic == aligned_allocation_magic);
+    void *base = header->base;
+    header->magic = 0;
+    ++state.freed;
+    std::free(base);
+}
+
+static VKAPI_ATTR void *VKAPI_CALL aligned_reallocate(void *context, void *original,
+    size_t bytes, size_t alignment, VkSystemAllocationScope scope)
+{
+    assert(alignment && !(alignment & (alignment - 1)) &&
+        static_cast<unsigned>(scope) < 5);
+    if (!bytes) {
+        aligned_free(context, original);
+        return nullptr;
+    }
+    if (!original) return aligned_allocate(context, bytes, alignment, scope);
+    auto *old_header = reinterpret_cast<aligned_allocation_header *>(original) - 1;
+    assert(old_header->magic == aligned_allocation_magic &&
+        old_header->alignment == alignment);
+    auto &state = *static_cast<aligned_allocator_state *>(context);
+    if (state.fail_next_reallocation) {
+        state.fail_next_reallocation = false;
+        return nullptr;
+    }
+    const size_t old_size = old_header->size;
+    auto *replacement = static_cast<unsigned char *>(aligned_allocate(context, bytes,
+        alignment, scope));
+    if (!replacement) return nullptr;
+    std::memcpy(replacement, original, old_size < bytes ? old_size : bytes);
+    aligned_free(context, original);
+    ++state.reallocated;
+    return replacement;
+}
+
+static size_t aligned_allocation_size(const void *memory)
+{
+    const auto *header = reinterpret_cast<const aligned_allocation_header *>(memory) - 1;
+    assert(header->magic == aligned_allocation_magic);
+    return header->size;
+}
+
+static VKAPI_ATTR void *VKAPI_CALL compatible_aligned_allocate(void *context,
+    size_t bytes, size_t alignment, VkSystemAllocationScope scope)
+{ return aligned_allocate(context, bytes, alignment, scope); }
+static VKAPI_ATTR void *VKAPI_CALL compatible_aligned_reallocate(void *context,
+    void *original, size_t bytes, size_t alignment, VkSystemAllocationScope scope)
+{ return aligned_reallocate(context, original, bytes, alignment, scope); }
+static VKAPI_ATTR void VKAPI_CALL compatible_aligned_free(void *context, void *memory)
+{ aligned_free(context, memory); }
 
 struct shader_module_allocator_state {
     uint32_t allocation_count, free_count, fail_at;
@@ -889,6 +994,30 @@ static void test_public_buffer_memory(PFN_vkGetInstanceProcAddr gipa,
     assert(reset_buffer(command, 0) == VK_SUCCESS);
     const unsigned char tiny_update[4] = {1, 2, 3, 4};
     assert(begin(command, &begin_info) == VK_SUCCESS);
+    aligned_allocator_state callback_state{};
+    constexpr size_t over_pointer_alignment = 256;
+    auto *callback_memory = static_cast<unsigned char *>(aligned_allocate(&callback_state,
+        32, over_pointer_alignment, VK_SYSTEM_ALLOCATION_SCOPE_OBJECT));
+    assert(callback_memory && !(reinterpret_cast<uintptr_t>(callback_memory) &
+        (over_pointer_alignment - 1)) && aligned_allocation_size(callback_memory) == 32);
+    std::memset(callback_memory, 0x5a, 32);
+    callback_state.fail_next_reallocation = true;
+    auto *failed_reallocation = static_cast<unsigned char *>(aligned_reallocate(
+        &callback_state, callback_memory, 64, over_pointer_alignment,
+        VK_SYSTEM_ALLOCATION_SCOPE_OBJECT));
+    assert(!failed_reallocation && callback_state.freed == 0 &&
+        aligned_allocation_size(callback_memory) == 32);
+    for (size_t i = 0; i < 32; ++i) assert(callback_memory[i] == 0x5a);
+    callback_memory = static_cast<unsigned char *>(aligned_reallocate(&callback_state,
+        callback_memory, 64, over_pointer_alignment, VK_SYSTEM_ALLOCATION_SCOPE_OBJECT));
+    assert(callback_memory && !(reinterpret_cast<uintptr_t>(callback_memory) &
+        (over_pointer_alignment - 1)) && aligned_allocation_size(callback_memory) == 64 &&
+        callback_state.freed == 1 && callback_state.reallocated == 1);
+    for (size_t i = 0; i < 32; ++i) assert(callback_memory[i] == 0x5a);
+    assert(aligned_reallocate(&callback_state, callback_memory, 0,
+        over_pointer_alignment, VK_SYSTEM_ALLOCATION_SCOPE_OBJECT) == nullptr &&
+        callback_state.freed == 2 && callback_state.allocated == 2 &&
+        callback_state.scope_allocations[VK_SYSTEM_ALLOCATION_SCOPE_OBJECT] == 2);
     fail_device_allocation = true;
     update(command, destination, 0, sizeof(tiny_update), tiny_update);
     fail_device_allocation = false;
@@ -1653,15 +1782,39 @@ static void test_public_host_events(PFN_vkGetInstanceProcAddr gipa,
         VK_ERROR_INITIALIZATION_FAILED && !rejected);
     assert(create(device, &create_info, nullptr, nullptr) == VK_ERROR_INITIALIZATION_FAILED);
 
-    device_allocator_state event_allocator_state{};
+    aligned_allocator_state event_allocator_state{};
     VkAllocationCallbacks event_allocator{};
     event_allocator.pUserData = &event_allocator_state;
-    event_allocator.pfnAllocation = device_allocate;
-    event_allocator.pfnFree = device_free;
-    fail_device_allocation = true;
+    event_allocator.pfnAllocation = aligned_allocate;
+    event_allocator.pfnReallocation = aligned_reallocate;
+    event_allocator.pfnFree = aligned_free;
+    aligned_allocator_state callback_state{};
+    constexpr size_t over_pointer_alignment = 256;
+    auto *callback_memory = static_cast<unsigned char *>(aligned_allocate(&callback_state,
+        32, over_pointer_alignment, VK_SYSTEM_ALLOCATION_SCOPE_OBJECT));
+    assert(callback_memory && !(reinterpret_cast<uintptr_t>(callback_memory) &
+        (over_pointer_alignment - 1)) && aligned_allocation_size(callback_memory) == 32);
+    std::memset(callback_memory, 0x5a, 32);
+    callback_state.fail_next_reallocation = true;
+    auto *failed_reallocation = static_cast<unsigned char *>(aligned_reallocate(
+        &callback_state, callback_memory, 64, over_pointer_alignment,
+        VK_SYSTEM_ALLOCATION_SCOPE_OBJECT));
+    assert(!failed_reallocation && callback_state.freed == 0 &&
+        aligned_allocation_size(callback_memory) == 32);
+    for (size_t i = 0; i < 32; ++i) assert(callback_memory[i] == 0x5a);
+    callback_memory = static_cast<unsigned char *>(aligned_reallocate(&callback_state,
+        callback_memory, 64, over_pointer_alignment, VK_SYSTEM_ALLOCATION_SCOPE_OBJECT));
+    assert(callback_memory && !(reinterpret_cast<uintptr_t>(callback_memory) &
+        (over_pointer_alignment - 1)) && aligned_allocation_size(callback_memory) == 64 &&
+        callback_state.freed == 1 && callback_state.reallocated == 1);
+    for (size_t i = 0; i < 32; ++i) assert(callback_memory[i] == 0x5a);
+    assert(aligned_reallocate(&callback_state, callback_memory, 0,
+        over_pointer_alignment, VK_SYSTEM_ALLOCATION_SCOPE_OBJECT) == nullptr &&
+        callback_state.freed == 2 && callback_state.allocated == 2 &&
+        callback_state.scope_allocations[VK_SYSTEM_ALLOCATION_SCOPE_OBJECT] == 2);
+    event_allocator_state.fail_next_allocation = true;
     assert(create(device, &create_info, &event_allocator, &rejected) ==
         VK_ERROR_OUT_OF_HOST_MEMORY && !rejected);
-    fail_device_allocation = false;
     VkEvent tracked{};
     assert(create(device, &create_info, &event_allocator, &tracked) == VK_SUCCESS && tracked &&
         get(device, tracked) == VK_EVENT_RESET);
@@ -1695,17 +1848,18 @@ static void test_public_host_events(PFN_vkGetInstanceProcAddr gipa,
     assert(get(device, tracked) == VK_EVENT_RESET && event_allocator_state.freed == 0);
     destroy_device_api(other_device, nullptr);
 
-    VkAllocationCallbacks wrong_allocator = event_allocator;
-    uintptr_t wrong_user_data = 5;
-    wrong_allocator.pUserData = &wrong_user_data;
+    aligned_allocator_state compatible_allocator_state{};
+    VkAllocationCallbacks compatible_allocator{};
+    compatible_allocator.pUserData = &compatible_allocator_state;
+    compatible_allocator.pfnAllocation = compatible_aligned_allocate;
+    compatible_allocator.pfnReallocation = compatible_aligned_reallocate;
+    compatible_allocator.pfnFree = compatible_aligned_free;
     assert(set(device, tracked) == VK_SUCCESS);
-    destroy(device, tracked, &wrong_allocator);
-    assert(get(device, tracked) == VK_EVENT_SET && event_allocator_state.freed == 0);
-    assert(reset(device, tracked) == VK_SUCCESS && get(device, tracked) == VK_EVENT_RESET);
-    destroy(device, tracked, &event_allocator);
+    destroy(device, tracked, &compatible_allocator);
     assert(get(device, tracked) == VK_ERROR_INITIALIZATION_FAILED &&
         set(device, tracked) == VK_ERROR_INITIALIZATION_FAILED &&
-        reset(device, tracked) == VK_ERROR_INITIALIZATION_FAILED);
+        reset(device, tracked) == VK_ERROR_INITIALIZATION_FAILED &&
+        event_allocator_state.freed == 1 && compatible_allocator_state.freed == 0);
     destroy(device, event, nullptr);
     destroy(device, VK_NULL_HANDLE, nullptr);
 
@@ -1713,7 +1867,100 @@ static void test_public_host_events(PFN_vkGetInstanceProcAddr gipa,
     assert(create(device, &create_info, &event_allocator, &device_teardown_event) == VK_SUCCESS &&
         device_teardown_event);
     destroy_device_api(device, nullptr);
-    assert(event_allocator_state.allocated == 3 && event_allocator_state.freed == 2);
+    assert(event_allocator_state.allocation_calls == 3 &&
+        event_allocator_state.allocated == 2 && event_allocator_state.freed == 2 &&
+        compatible_allocator_state.freed == 0);
+    // A null object allocator inherits the device allocator for allocation,
+    // but null must still be supplied at destruction because creation itself
+    // did not explicitly provide an allocator.
+    aligned_allocator_state inherited_device_state{};
+    VkAllocationCallbacks inherited_device_allocator{};
+    inherited_device_allocator.pUserData = &inherited_device_state;
+    inherited_device_allocator.pfnAllocation = aligned_allocate;
+    inherited_device_allocator.pfnReallocation = aligned_reallocate;
+    inherited_device_allocator.pfnFree = aligned_free;
+    VkDevice inherited_device{};
+    assert(create_device_api(physical, &device_info, &inherited_device_allocator,
+        &inherited_device) == VK_SUCCESS && inherited_device &&
+        inherited_device_state.scope_allocations[VK_SYSTEM_ALLOCATION_SCOPE_DEVICE] == 1);
+    const auto inherited_create = reinterpret_cast<PFN_vkCreateEvent>(
+        gdpa(inherited_device, "vkCreateEvent"));
+    const auto inherited_destroy = reinterpret_cast<PFN_vkDestroyEvent>(
+        gdpa(inherited_device, "vkDestroyEvent"));
+    const auto inherited_get = reinterpret_cast<PFN_vkGetEventStatus>(
+        gdpa(inherited_device, "vkGetEventStatus"));
+    const UINT device_allocations_before_event = inherited_device_state.allocated;
+    const UINT device_frees_before_event = inherited_device_state.freed;
+    VkEvent inherited_device_event{};
+    assert(inherited_create(inherited_device, &create_info, nullptr,
+        &inherited_device_event) == VK_SUCCESS && inherited_device_event &&
+        inherited_device_state.allocated == device_allocations_before_event + 1 &&
+        inherited_device_state.scope_allocations[VK_SYSTEM_ALLOCATION_SCOPE_OBJECT] == 1);
+    inherited_destroy(inherited_device, inherited_device_event, &compatible_allocator);
+    assert(inherited_get(inherited_device, inherited_device_event) == VK_EVENT_RESET &&
+        inherited_device_state.freed == device_frees_before_event);
+    inherited_destroy(inherited_device, inherited_device_event, nullptr);
+    assert(inherited_get(inherited_device, inherited_device_event) ==
+        VK_ERROR_INITIALIZATION_FAILED &&
+        inherited_device_state.freed == device_frees_before_event + 1);
+    destroy_device_api(inherited_device, &inherited_device_allocator);
+
+    // With no object or device allocator, an object-scope event allocation
+    // inherits the parent instance allocator and still requires null at destroy.
+    const auto create_instance_api = reinterpret_cast<PFN_vkCreateInstance>(
+        gipa(VK_NULL_HANDLE, "vkCreateInstance"));
+    const auto enumerate_adapter = reinterpret_cast<VkResult (VKAPI_PTR *)(
+        VkInstance, LUID, uint32_t *, VkPhysicalDevice *)>(
+            gipa(VK_NULL_HANDLE, "vk_icdEnumerateAdapterPhysicalDevices"));
+    assert(create_instance_api && enumerate_adapter);
+    aligned_allocator_state inherited_instance_state{};
+    VkAllocationCallbacks inherited_instance_allocator{};
+    inherited_instance_allocator.pUserData = &inherited_instance_state;
+    inherited_instance_allocator.pfnAllocation = aligned_allocate;
+    inherited_instance_allocator.pfnReallocation = aligned_reallocate;
+    inherited_instance_allocator.pfnFree = aligned_free;
+    VkInstanceCreateInfo inherited_instance_info{};
+    inherited_instance_info.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
+    VkInstance inherited_instance{};
+    assert(create_instance_api(&inherited_instance_info, &inherited_instance_allocator,
+        &inherited_instance) == VK_SUCCESS && inherited_instance &&
+        inherited_instance_state.allocated == 1 &&
+        inherited_instance_state.scope_allocations[VK_SYSTEM_ALLOCATION_SCOPE_INSTANCE] == 1);
+    uint32_t inherited_physical_count = 1;
+    VkPhysicalDevice inherited_physical{};
+    assert(enumerate_adapter(inherited_instance, luid, &inherited_physical_count,
+        &inherited_physical) == VK_SUCCESS && inherited_physical_count == 1 &&
+        inherited_physical);
+    VkDevice instance_inherited_device{};
+    assert(create_device_api(inherited_physical, &device_info, nullptr,
+        &instance_inherited_device) == VK_SUCCESS && instance_inherited_device);
+    const auto instance_inherited_create = reinterpret_cast<PFN_vkCreateEvent>(
+        gdpa(instance_inherited_device, "vkCreateEvent"));
+    const auto instance_inherited_destroy = reinterpret_cast<PFN_vkDestroyEvent>(
+        gdpa(instance_inherited_device, "vkDestroyEvent"));
+    const auto instance_inherited_get = reinterpret_cast<PFN_vkGetEventStatus>(
+        gdpa(instance_inherited_device, "vkGetEventStatus"));
+    const UINT instance_allocations_before_event = inherited_instance_state.allocated;
+    const UINT instance_frees_before_event = inherited_instance_state.freed;
+    VkEvent instance_inherited_event{};
+    assert(instance_inherited_create(instance_inherited_device, &create_info, nullptr,
+        &instance_inherited_event) == VK_SUCCESS && instance_inherited_event &&
+        inherited_instance_state.allocated == instance_allocations_before_event + 1 &&
+        inherited_instance_state.scope_allocations[VK_SYSTEM_ALLOCATION_SCOPE_OBJECT] == 1);
+    instance_inherited_destroy(instance_inherited_device, instance_inherited_event,
+        &compatible_allocator);
+    assert(instance_inherited_get(instance_inherited_device, instance_inherited_event) ==
+        VK_EVENT_RESET && inherited_instance_state.freed == instance_frees_before_event);
+    instance_inherited_destroy(instance_inherited_device, instance_inherited_event, nullptr);
+    assert(instance_inherited_get(instance_inherited_device, instance_inherited_event) ==
+        VK_ERROR_INITIALIZATION_FAILED &&
+        inherited_instance_state.freed == instance_frees_before_event + 1);
+    destroy_device_api(instance_inherited_device, nullptr);
+    const auto destroy_instance_api = reinterpret_cast<PFN_vkDestroyInstance>(
+        gipa(inherited_instance, "vkDestroyInstance"));
+    assert(destroy_instance_api);
+    destroy_instance_api(inherited_instance, &inherited_instance_allocator);
+    assert(inherited_instance_state.freed == instance_frees_before_event + 2);
     std::puts("PASS Vulkan host events: dispatch, unsignaled/set/reset states, idempotence, concurrent query visibility, allocator failure/compatibility, owner and device teardown");
 }
 

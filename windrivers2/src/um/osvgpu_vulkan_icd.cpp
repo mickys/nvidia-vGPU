@@ -165,6 +165,7 @@ struct VkEvent_T {
     VkDevice_T *owner;
     VkEvent_T *next;
     VkAllocationCallbacks allocator;
+    bool has_explicit_allocator;
     bool signaled;
 };
 struct VkPipelineCache_T {
@@ -1139,16 +1140,30 @@ static VkEvent find_event(VkDevice device, VkEvent event)
     return VK_NULL_HANDLE;
 }
 
-static bool event_allocator_compatible(const VkAllocationCallbacks &created,
+static bool event_allocator_valid(const VkAllocationCallbacks *allocator)
+{
+    return !allocator || (allocator->pfnAllocation && allocator->pfnReallocation &&
+        allocator->pfnFree &&
+        (!!allocator->pfnInternalAllocation == !!allocator->pfnInternalFree));
+}
+
+static VkAllocationCallbacks effective_event_allocator(VkDevice device,
+    const VkAllocationCallbacks *allocator)
+{
+    if (allocator) return *allocator;
+    if (device && device->allocator.pfnAllocation) return device->allocator;
+    if (device && device->physical && device->physical->instance)
+        return device->physical->instance->allocator;
+    return {};
+}
+
+static bool event_destroy_allocator_valid(bool has_explicit_allocator,
     const VkAllocationCallbacks *provided)
 {
-    if (!created.pfnAllocation) return provided == nullptr;
-    return provided && provided->pUserData == created.pUserData &&
-        provided->pfnAllocation == created.pfnAllocation &&
-        provided->pfnReallocation == created.pfnReallocation &&
-        provided->pfnFree == created.pfnFree &&
-        provided->pfnInternalAllocation == created.pfnInternalAllocation &&
-        provided->pfnInternalFree == created.pfnInternalFree;
+    // Compatibility means reciprocal cross-free ability and is an application
+    // contract; callback and pUserData identity cannot establish it.
+    return has_explicit_allocator ? provided && event_allocator_valid(provided) :
+        provided == nullptr;
 }
 
 static bool valid_shader_module_allocator(const VkAllocationCallbacks *allocator);
@@ -1242,14 +1257,19 @@ static VKAPI_ATTR VkResult VKAPI_CALL create_event(VkDevice device,
     if (!out) return VK_ERROR_INITIALIZATION_FAILED;
     *out = VK_NULL_HANDLE;
     if (!device || !info || info->sType != VK_STRUCTURE_TYPE_EVENT_CREATE_INFO ||
-        info->pNext || info->flags || !valid_object_allocator(allocator))
+        info->pNext || info->flags || !event_allocator_valid(allocator))
         return VK_ERROR_INITIALIZATION_FAILED;
-    auto *event = allocate_vulkan_object<VkEvent_T>(allocator,
+    const VkAllocationCallbacks effective_allocator =
+        effective_event_allocator(device, allocator);
+    const VkAllocationCallbacks *event_allocator = effective_allocator.pfnAllocation
+        ? &effective_allocator : nullptr;
+    auto *event = allocate_vulkan_object<VkEvent_T>(event_allocator,
         VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
     if (!event) return VK_ERROR_OUT_OF_HOST_MEMORY;
     event->owner = device;
     event->signaled = false;
-    if (allocator) event->allocator = *allocator;
+    event->allocator = effective_allocator;
+    event->has_explicit_allocator = allocator != nullptr;
     AcquireSRWLockExclusive(&device->sync_lock);
     event->next = device->events;
     device->events = event;
@@ -1264,7 +1284,8 @@ static VKAPI_ATTR void VKAPI_CALL destroy_event(VkDevice device, VkEvent event,
     if (!device || !event) return;
     AcquireSRWLockExclusive(&device->sync_lock);
     VkEvent found = find_event(device, event);
-    if (!found || !event_allocator_compatible(found->allocator, allocator)) {
+    if (!found || !event_destroy_allocator_valid(found->has_explicit_allocator,
+            allocator)) {
         ReleaseSRWLockExclusive(&device->sync_lock);
         return;
     }
