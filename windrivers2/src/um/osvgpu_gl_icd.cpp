@@ -3853,6 +3853,32 @@ void APIENTRY get_tex_parameter_fv(GLenum target, GLenum parameter, GLfloat *val
         parameter == GL_TEXTURE_MAG_FILTER ? texture.mag_filter : GL_REPEAT);
 }
 
+void APIENTRY get_tex_parameter_iv(GLenum target, GLenum parameter, GLint *value)
+{
+    if (!outside_primitive())
+        return;
+    if (target != GL_TEXTURE_2D) {
+        set_error(GL_INVALID_ENUM);
+        return;
+    }
+    if (parameter != GL_TEXTURE_MIN_FILTER && parameter != GL_TEXTURE_MAG_FILTER &&
+        parameter != GL_TEXTURE_WRAP_S && parameter != GL_TEXTURE_WRAP_T &&
+        parameter != GL_TEXTURE_PRIORITY && parameter != GL_TEXTURE_RESIDENT) {
+        set_error(GL_INVALID_ENUM);
+        return;
+    }
+    if (!value) {
+        set_error(GL_INVALID_VALUE);
+        return;
+    }
+    ListLock<false> lock(current->list_space->texture_lock);
+    const auto &texture = current->texture();
+    *value = parameter == GL_TEXTURE_PRIORITY ? static_cast<GLint>(std::lround(texture.priority)) :
+        parameter == GL_TEXTURE_RESIDENT ? GL_TRUE :
+        parameter == GL_TEXTURE_MIN_FILTER ? texture.min_filter :
+        parameter == GL_TEXTURE_MAG_FILTER ? texture.mag_filter : GL_REPEAT;
+}
+
 template<typename Scalar>
 void APIENTRY tex_env_vector(GLenum target, GLenum parameter, const Scalar *values)
 {
@@ -7200,6 +7226,7 @@ const osvgpu_gl_dispatch &dispatch()
         entries.slots[OSVGPU_GL_GET_DOUBLEV] = surface_guarded_proc<get_state<GLdouble>>();
         entries.slots[OSVGPU_GL_GET_FLOATV] = surface_guarded_proc<get_state<GLfloat>>();
         entries.slots[OSVGPU_GL_GET_TEX_PARAMETER_FV] = surface_guarded_proc<get_tex_parameter_fv>();
+        entries.slots[OSVGPU_GL_GET_TEX_PARAMETER_IV] = surface_guarded_proc<get_tex_parameter_iv>();
         entries.slots[OSVGPU_GL_GET_TEX_LEVEL_PARAMETER_FV] = surface_guarded_proc<get_tex_level_parameter<GLfloat>>();
         entries.slots[OSVGPU_GL_GET_TEX_LEVEL_PARAMETER_IV] = surface_guarded_proc<get_tex_level_parameter<GLint>>();
         entries.slots[OSVGPU_GL_GET_INTEGERV] = surface_guarded_proc<get_state<GLint>>();
