@@ -531,7 +531,7 @@ static SIZE_T APIENTRY osvgpu_calc_uav_11(D3D10DDI_HDEVICE handle,
         return (SIZE_T)-1;
     UINT element_bytes = (args->Format == DXGI_FORMAT_R32_UINT ||
         args->Format == DXGI_FORMAT_R32_FLOAT) ? 4u :
-        args->Format == DXGI_FORMAT_R32G32_UINT ? 8u :
+        (args->Format == DXGI_FORMAT_R32G32_UINT || args->Format == DXGI_FORMAT_R32G32_FLOAT) ? 8u :
         args->Format == DXGI_FORMAT_R32G32B32A32_UINT ? 16u :
         osvgpu_buffer_format_bytes(args->Format);
     UINT64 end = ((UINT64)args->Buffer.FirstElement + args->Buffer.NumElements) * element_bytes;
@@ -582,7 +582,7 @@ static UINT osvgpu_uav_uint_element_bytes(DXGI_FORMAT format)
 {
     switch (format) {
     case DXGI_FORMAT_R32_UINT: case DXGI_FORMAT_R32_FLOAT: return sizeof(UINT);
-    case DXGI_FORMAT_R32G32_UINT: return 2u * sizeof(UINT);
+    case DXGI_FORMAT_R32G32_UINT: case DXGI_FORMAT_R32G32_FLOAT: return 2u * sizeof(UINT);
     case DXGI_FORMAT_R8_UINT: return sizeof(BYTE);
     case DXGI_FORMAT_R32G32B32A32_UINT:
     case DXGI_FORMAT_R32G32B32A32_FLOAT: return 4u * sizeof(UINT);
@@ -643,7 +643,8 @@ static void APIENTRY osvgpu_clear_uav_uint_11(D3D10DDI_HDEVICE handle,
             } else if (view->format == DXGI_FORMAT_R32_UINT ||
                        view->format == DXGI_FORMAT_R32_FLOAT) {
                 memcpy(element, &values[0], sizeof(values[0]));
-            } else if (view->format == DXGI_FORMAT_R32G32_UINT) {
+            } else if (view->format == DXGI_FORMAT_R32G32_UINT ||
+                       view->format == DXGI_FORMAT_R32G32_FLOAT) {
                 memcpy(element, values, 2u * sizeof(values[0]));
             } else {
                 /* Typed UINT and FLOAT clears both preserve supplied channel bits. */
@@ -686,6 +687,7 @@ static void APIENTRY osvgpu_clear_uav_float_11(D3D10DDI_HDEVICE handle,
     while (owned && owned != view) owned = owned->next;
     if (!owned || view->device != device || !view->resource) goto failed;
     element_bytes = view->format == DXGI_FORMAT_R32_FLOAT ? sizeof(FLOAT) :
+        view->format == DXGI_FORMAT_R32G32_FLOAT ? 2u * sizeof(FLOAT) :
         view->format == DXGI_FORMAT_R32G32B32A32_FLOAT ? 4u * sizeof(FLOAT) : 0u;
     if (!element_bytes) goto failed;
     resource = view->resource;

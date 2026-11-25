@@ -428,6 +428,61 @@ static void test_d3d11_clear_uav_float(void)
     resource.desc.width = 64;
     funcs.pfnDestroyUnorderedAccessView(handle, pair_handle);
     assert(!pair_state.device && device.uav_list == &view);
+    osvgpu_umd_uav pair_float_state = {0};
+    D3D11DDI_HUNORDEREDACCESSVIEW pair_float_handle = {&pair_float_state};
+    D3D11DDIARG_CREATEUNORDEREDACCESSVIEW pair_float_desc = single_desc;
+    pair_float_desc.Format = DXGI_FORMAT_R32G32_FLOAT;
+    pair_float_desc.Buffer.FirstElement = 1;
+    pair_float_desc.Buffer.NumElements = 2;
+    assert(funcs.pfnCalcPrivateUnorderedAccessViewSize(handle, &pair_float_desc) == sizeof(pair_float_state));
+    funcs.pfnCreateUnorderedAccessView(handle, &pair_float_desc, pair_float_handle,
+        (D3D11DDI_HRTUNORDEREDACCESSVIEW){0});
+    assert(pair_float_state.device == &device && pair_float_state.resource == &resource &&
+        pair_float_state.format == DXGI_FORMAT_R32G32_FLOAT && device.uav_list == &pair_float_state);
+    const UINT pair_patterns[][4] = {
+        {0x80000000u,0x7fc12345u,0xdeadbeefu,0x01234567u},
+        {0x7f800000u,0xff800000u,0x7fc54321u,0x3f800000u},
+        {0x3fa00000u,0xc0200000u,0u,~0u},
+    };
+    for (UINT p = 0; p < ARRAYSIZE(pair_patterns); ++p) {
+        FLOAT pair_float_values[4];
+        memcpy(pair_float_values, pair_patterns[p], sizeof(pair_float_values));
+        UINT locks = uav_clear_locks, unlocks = uav_clear_unlocks;
+        memset(uav_clear_bytes, 0xa5, sizeof(uav_clear_bytes));
+        funcs.pfnClearUnorderedAccessViewFloat(handle, pair_float_handle, pair_float_values);
+        assert(device.last_error == S_OK && uav_clear_locks == locks + 1 && uav_clear_unlocks == unlocks + 1);
+        for (UINT i = 0; i < sizeof(uav_clear_bytes); ++i)
+            assert(uav_clear_bytes[i] == (i >= 8 && i < 24 ?
+                ((const BYTE *)pair_patterns[p])[(i - 8) % 8] : 0xa5));
+        memset(uav_clear_bytes, 0xa5, sizeof(uav_clear_bytes));
+        funcs.pfnClearUnorderedAccessViewUint(handle, pair_float_handle, pair_patterns[p]);
+        assert(device.last_error == S_OK && uav_clear_locks == locks + 2 && uav_clear_unlocks == unlocks + 2);
+        for (UINT i = 0; i < sizeof(uav_clear_bytes); ++i)
+            assert(uav_clear_bytes[i] == (i >= 8 && i < 24 ?
+                ((const BYTE *)pair_patterns[p])[(i - 8) % 8] : 0xa5));
+    }
+    pair_float_state.first_element = 7; pair_float_state.element_count = 1;
+    UINT float_locks = uav_clear_locks;
+    FLOAT final_values[4];memcpy(final_values,pair_patterns[0],sizeof(final_values));
+    memset(uav_clear_bytes,0xa5,sizeof(uav_clear_bytes));
+    funcs.pfnClearUnorderedAccessViewFloat(handle,pair_float_handle,final_values);
+    assert(device.last_error==S_OK && uav_clear_locks==float_locks+1);
+    for(UINT i=0;i<sizeof(uav_clear_bytes);++i)
+        assert(uav_clear_bytes[i]==(i>=56 && i<64 ? ((const BYTE *)pair_patterns[0])[i-56] : 0xa5));
+    memcpy(before,uav_clear_bytes,sizeof(before));
+    pair_float_state.element_count=2;
+    funcs.pfnClearUnorderedAccessViewFloat(handle,pair_float_handle,final_values);
+    assert(device.last_error==E_INVALIDARG && uav_clear_locks==float_locks+1 && !memcmp(before,uav_clear_bytes,sizeof(before)));
+    pair_float_state.element_count=1;resource.desc.allocation_bytes=63;
+    funcs.pfnClearUnorderedAccessViewFloat(handle,pair_float_handle,final_values);
+    assert(device.last_error==E_INVALIDARG && uav_clear_locks==float_locks+1 && !memcmp(before,uav_clear_bytes,sizeof(before)));
+    pair_float_state.first_element=0;
+    funcs.pfnClearUnorderedAccessViewFloat(handle,pair_float_handle,final_values);
+    assert(device.last_error==S_OK && uav_clear_locks==float_locks+2);
+    resource.desc.allocation_bytes=64;
+    funcs.pfnDestroyUnorderedAccessView(handle,pair_float_handle);
+    assert(!pair_float_state.device && device.uav_list==&view);
+    puts("D3D11 R32G32_FLOAT created-view Float/Uint clears: pair bits, guards, final element and independent limits passed");
     puts("D3D11 R32G32_UINT created-view Uint clear: two channels, guards, final element and rejection passed");
     puts("D3D11 R32_FLOAT created-view Float/Uint clears: first component bits, guards and failures passed");
     puts("D3D11 ClearUnorderedAccessViewFloat: typed FLOAT bits, ownership, range guards, callback failures and render ordering passed");
