@@ -318,7 +318,7 @@ using StipplePattern = std::array<GLuint, 32>;
 enum class ListOp { front_face, depth_range, polygon_offset, polygon_mode, edge_flag, polygon_stipple, begin, end, vertex, rectangle, raster_position, bitmap, translate, normal, color, material, shade, call, call_offset, list_base, enable, disable, alpha_func, blend_func,
                     tex_coord, bind_texture, tex_env, texture_upload, array_draw, fog, hint,
                     fog_coord, push_attrib, pop_attrib, color_material, light_model, light, clip_plane, tex_gen_mode,
-                    clear, clear_index, clear_color, clear_depth, clear_stencil, depth_mask, stencil_mask, scissor, stencil_func, stencil_op, color_mask, draw_buffer, read_buffer, scale, push_matrix, pop_matrix, matrix_mode, load_identity, load_matrix, mult_matrix, prioritize_textures };
+                    clear, clear_index, clear_color, clear_depth, clear_stencil, depth_mask, stencil_mask, scissor, stencil_func, stencil_op, color_mask, draw_buffer, read_buffer, scale, push_matrix, pop_matrix, matrix_mode, load_identity, load_matrix, mult_matrix, prioritize_textures, map_grid1, map_grid2 };
 
 struct PixelStoreState {
     GLint alignment = 4, row_length = 0, skip_rows = 0, skip_pixels = 0;
@@ -525,7 +525,13 @@ struct PolygonOffset {
     bool enabled = false;
 };
 
+struct EvaluatorGrid {
+    GLint segments = 1;
+    GLdouble first = 0, last = 1;
+};
+
 struct ServerAttrib {
+    EvaluatorGrid grid1, grid2[2];
     GLuint list_base;
     std::array<GLclampd, 2> depth_range;
     GLfloat clear_index;
@@ -960,6 +966,7 @@ struct SurfaceSetup {
 SurfaceSetup *SurfaceSetup::slots = nullptr;
 
 struct Context {
+    EvaluatorGrid grid1, grid2[2];
     HDC dc;
     const int pixel_format;
     osvgpu_gl_context_handle handle = 0;
@@ -2171,7 +2178,7 @@ void APIENTRY get_state(GLenum name, Scalar *values)
         else
             values[index] = static_cast<Scalar>(value);
     };
-    const auto store_rounded_scalar = [&store](GLfloat value, unsigned index = 0) {
+    const auto store_rounded_scalar = [&store](auto value, unsigned index = 0) {
         if constexpr (std::is_same_v<Scalar, GLint>) {
             const double bounded = std::clamp(static_cast<double>(value),
                                               static_cast<double>(INT_MIN),
@@ -2195,6 +2202,17 @@ void APIENTRY get_state(GLenum name, Scalar *values)
     case GL_MAX_ATTRIB_STACK_DEPTH: store(0, max_attrib_depth); break;
     case GL_FOG_COORDINATE_ARRAY_TYPE_EXT: store(0, arrays.fog.type); break;
     case GL_FOG_COORDINATE_ARRAY_STRIDE_EXT: store(0, arrays.fog.specified_stride); break;
+    case GL_MAP1_GRID_SEGMENTS: store(0, current->grid1.segments); break;
+    case GL_MAP2_GRID_SEGMENTS:
+        store(0, current->grid2[0].segments); store(1, current->grid2[1].segments); break;
+    case GL_MAP1_GRID_DOMAIN:
+        store_rounded_scalar(current->grid1.first, 0);
+        store_rounded_scalar(current->grid1.last, 1); break;
+    case GL_MAP2_GRID_DOMAIN:
+        store_rounded_scalar(current->grid2[0].first, 0);
+        store_rounded_scalar(current->grid2[0].last, 1);
+        store_rounded_scalar(current->grid2[1].first, 2);
+        store_rounded_scalar(current->grid2[1].last, 3); break;
     case GL_CURRENT_FOG_COORDINATE_EXT: store_rounded_scalar(current->fog_coord); break;
     case GL_FOG_COORDINATE_SOURCE_EXT: store(0, current->fog.source); break;
     case GL_CLIENT_ATTRIB_STACK_DEPTH: store(0, current->client_attrib_depth); break;
@@ -2798,6 +2816,41 @@ void APIENTRY normal3v(const Scalar *value)
         normal3(value[0], value[1], value[2]);
     else
         set_error(GL_INVALID_VALUE);
+}
+
+void APIENTRY map_grid1d(GLint count, GLdouble first, GLdouble last)
+{
+    if (!outside_primitive()) return;
+    if (count <= 0) { set_error(GL_INVALID_VALUE); return; }
+    ListCommand command{ListOp::map_grid1, static_cast<GLenum>(count)};
+    command.plane[0] = first; command.plane[1] = last;
+    if (!record_list_command(std::move(command)))
+        current->grid1 = {count, first, last};
+}
+
+void APIENTRY map_grid1f(GLint count, GLfloat first, GLfloat last)
+{
+    map_grid1d(count, first, last);
+}
+
+void APIENTRY map_grid2d(GLint ucount, GLdouble ufirst, GLdouble ulast,
+                        GLint vcount, GLdouble vfirst, GLdouble vlast)
+{
+    if (!outside_primitive()) return;
+    if (ucount <= 0 || vcount <= 0) { set_error(GL_INVALID_VALUE); return; }
+    ListCommand command{ListOp::map_grid2, static_cast<GLenum>(ucount), static_cast<GLenum>(vcount)};
+    command.plane[0] = ufirst; command.plane[1] = ulast;
+    command.plane[2] = vfirst; command.plane[3] = vlast;
+    if (!record_list_command(std::move(command))) {
+        current->grid2[0] = {ucount, ufirst, ulast};
+        current->grid2[1] = {vcount, vfirst, vlast};
+    }
+}
+
+void APIENTRY map_grid2f(GLint ucount, GLfloat ufirst, GLfloat ulast,
+                        GLint vcount, GLfloat vfirst, GLfloat vlast)
+{
+    map_grid2d(ucount, ufirst, ulast, vcount, vfirst, vlast);
 }
 
 void APIENTRY shade_model(GLenum mode)
@@ -6289,6 +6342,10 @@ void APIENTRY push_attrib(GLbitfield mask)
     // Save the groups this ICD implements, including when selected by GL_ALL_ATTRIB_BITS.
     auto &saved = current->attribs[current->attrib_depth++];
     saved.mask = mask;
+    if (mask & GL_EVAL_BIT) {
+        saved.grid1 = current->grid1;
+        std::copy_n(current->grid2, 2, saved.grid2);
+    }
     if (mask & GL_LIST_BIT)
         saved.list_base = current->list_base;
     if (mask & GL_VIEWPORT_BIT)
@@ -6371,6 +6428,10 @@ void APIENTRY pop_attrib()
         return;
     }
     const auto &saved = current->attribs[--current->attrib_depth];
+    if (saved.mask & GL_EVAL_BIT) {
+        current->grid1 = saved.grid1;
+        std::copy_n(saved.grid2, 2, current->grid2);
+    }
     if (saved.mask & GL_LIST_BIT)
         current->list_base = saved.list_base;
     if (saved.mask & GL_VIEWPORT_BIT)
@@ -6516,6 +6577,8 @@ void replay_list(GLuint name)
         case ListOp::tex_gen_mode: tex_gen_mode(command.first, GL_TEXTURE_GEN_MODE, command.second); break;
         case ListOp::clip_plane: clip_plane(command.first, command.plane); break;
         case ListOp::color_material: color_material(command.first, command.second); break;
+        case ListOp::map_grid1: map_grid1d(command.first, command.plane[0], command.plane[1]); break;
+        case ListOp::map_grid2: map_grid2d(command.first, command.plane[0], command.plane[1], command.second, command.plane[2], command.plane[3]); break;
         case ListOp::shade: shade_model(command.first); break;
         case ListOp::fog_coord: fog_coord_scalar(v[0]); break;
         case ListOp::push_attrib: push_attrib(command.first); break;
@@ -7015,6 +7078,10 @@ const osvgpu_gl_dispatch &dispatch()
         osvgpu_gl_dispatch entries = {OSVGPU_GL_DISPATCH_COUNT, {}};
         for (PROC &slot : entries.slots)
             slot = surface_guarded_proc<unsupported>();
+        entries.slots[OSVGPU_GL_MAP_GRID1D] = surface_guarded_proc<map_grid1d>();
+        entries.slots[OSVGPU_GL_MAP_GRID1F] = surface_guarded_proc<map_grid1f>();
+        entries.slots[OSVGPU_GL_MAP_GRID2D] = surface_guarded_proc<map_grid2d>();
+        entries.slots[OSVGPU_GL_MAP_GRID2F] = surface_guarded_proc<map_grid2f>();
         entries.slots[OSVGPU_GL_POLYGON_MODE] = surface_guarded_proc<polygon_mode>();
         entries.slots[OSVGPU_GL_EDGE_FLAG] = surface_guarded_proc<edge_flag>();
         entries.slots[OSVGPU_GL_EDGE_FLAGV] = surface_guarded_proc<edge_flag_vector>();
