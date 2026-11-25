@@ -27,3 +27,4 @@ Independently of WoW64 deployment, report x64 ANGLE EGL context creation, GLES d
 
 - GL signed integer color queries: exact reviewed digest `dca316ab…`, integrated `000d1e7`; current-source offline ICD and four private Wine state/lighting/clip controls passed. Public routing and native pixels remain open.
 - SO02 declaration validation: exact reviewed digest `bf6538ee…` integrated `715d9dd` after SO01 `a7c36c5`; current-source Werror build, typed callback and real DXBC geometry fixture passed offline. Capture, public COM and native execution remain open.
+- GL 2D texture parameter float query: exact reviewed digest `528d9cf2…` integrated `6520ee9`; current-source Werror build, private Wine direct ICD query and texture-level regression passed. Legal 1D, border color, priority, resident, public WGL and native pixels remain open.

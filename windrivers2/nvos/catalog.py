@@ -301,6 +301,9 @@ for name in ('glGetFloatv','glGetDoublev','glGetBooleanv','glGetIntegerv'):
 row=catalog['OpenGL']['rows']['glGetIntegerv']
 row[2]='Offline pass'
 row[5:]=['Direct ICD bounded color-state replay','./evidence.html#accepted-patches']
+row=catalog['OpenGL']['rows']['glGetTexParameterfv']
+row[2]='Offline pass'
+row[5:]=['Direct ICD bounded 2D scalar replay','./evidence.html#accepted-patches']
 # Texture-level and proxy results were checked through direct ICD state replay.
 checkpoint('OpenGL','Texture level and proxy query direct ICD replay','Direct ICD fixture passed defined and undefined texture levels, proxy success and failure, integer and float dimensions and component-size queries, and invalid input errors. Native texture pixels are unverified.','Offline pass')
 row=catalog['OpenGL']['rows']['Texture level and proxy query direct ICD replay']

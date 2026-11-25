@@ -1,5 +1,13 @@
 # Changelog
 
+## OpenGL · Bounded 2D texture parameter float query
+
+Integration commit `6520ee9`; reviewed patch `528d9cf2fcec110bfc6dc277a9496d48418762bd5da0ef9ed2edd3b2ccf2c4d5`.
+
+Current-source Werror ICD and fixture builds passed. Private Wine direct ICD replay passed 2D scalar MIN/MAG filter and S/T wrap defaults, changed values, and rejected-call output guards; texture-level regression passed. Legal 1D, border color, priority and resident queries remain unsupported. Public WGL routing and native pixels remain open.
+
+Affected catalog row: [OpenGL · glGetTexParameterfv](https://nowlive.ro/nvos/#row=OpenGL/glGetTexParameterfv).
+
 ## Direct3D 10/11 · Bounded stream-output declaration validation
 
 Integration commit `715d9dd`; reviewed SO02 patch `bf6538ee9863daff34d392838bdc758afc4249489fec3a46fd043b872770fc4b`, after the SO01 binding prerequisite `a7c36c5`.

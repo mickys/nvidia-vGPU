@@ -220,6 +220,11 @@
       "api": "Direct3D 11",
       "name": "ID3D11Device::CreateGeometryShaderWithStreamOutput",
       "description": "Private WDK-typed DDI replay validated bounded stream-output declaration copies, masks and strides for this API family; typed callback and real VS/GS/PS DXBC fixture controls passed. Active stream capture, public COM behavior and native GPU writes remain unqualified."
+    },
+    {
+      "api": "OpenGL",
+      "name": "glGetTexParameterfv",
+      "description": "Direct ICD replay passed bounded GL_TEXTURE_2D scalar MIN_FILTER, MAG_FILTER, WRAP_S and WRAP_T float queries, defaults and changed values, invalid input and unchanged-output guards. Legal GL_TEXTURE_1D, BORDER_COLOR, PRIORITY and RESIDENT remain unsupported; public WGL routing and native pixels remain unqualified."
     }
   ]
 }
