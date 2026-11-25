@@ -480,6 +480,31 @@
       "api": "OpenGL",
       "name": "glMap2f",
       "description": "Private ICD CPU fixture passed all nine Map2 targets, orders 1\u20138, strided copied coefficients, validation, copied display lists and GL_EVAL_BIT state. Current-source Werror and independent Wine replays passed; EvalCoord2 execution and native Windows rendering remain unqualified."
+    },
+    {
+      "api": "OpenGL",
+      "name": "glDrawArrays",
+      "description": "Private ICD CPU fixtures passed index-array descriptor queries, ArrayElement copied list values and DrawArrays/DrawElements index snapshots on RGBA formats. This result covers index-client state only; broader rendering behavior and native qualification remain incomplete."
+    },
+    {
+      "api": "OpenGL",
+      "name": "glDrawElements",
+      "description": "Private ICD CPU fixtures passed index-array descriptor queries, ArrayElement copied list values and DrawArrays/DrawElements index snapshots on RGBA formats. This result covers index-client state only; broader rendering behavior and native qualification remain incomplete."
+    },
+    {
+      "api": "OpenGL",
+      "name": "glGetPointerv",
+      "description": "Private ICD CPU fixtures passed index-array descriptor queries, ArrayElement copied list values and DrawArrays/DrawElements index snapshots on RGBA formats. This result covers index-client state only; broader rendering behavior and native qualification remain incomplete."
+    },
+    {
+      "api": "OpenGL",
+      "name": "glArrayElement",
+      "description": "Private ICD CPU fixtures passed index-array descriptor queries, ArrayElement copied list values and DrawArrays/DrawElements index snapshots on RGBA formats. This result covers index-client state only; broader rendering behavior and native qualification remain incomplete."
+    },
+    {
+      "api": "OpenGL",
+      "name": "glIndexPointer",
+      "description": "Private ICD CPU fixture passed all five scalar types, packed/strided and unaligned reads, pointer bounds, descriptor queries, client attribute restore and immediate client-state behavior in display lists. Current-source Werror and independent Wine replays passed. RGBA formats only; native and indexed-framebuffer qualification remain open."
     }
   ]
 }

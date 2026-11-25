@@ -1,5 +1,13 @@
 # Changelog
 
+## OpenGL · Color-index client arrays
+
+Commit timestamp: 2026-11-25T06:23:15+02:00 · 2026-11-25 06:23:15 EET (UTC+02:00) · `545f367`
+
+Current-source Werror production and five fixture builds and private Wine replays passed IndexPointer ordinal 314, all five legal scalar types, packed and strided unaligned reads, pointer guards, typed queries, client attribute restore, ArrayElement list capture and draw index snapshots. Independent controls and adjacent array, index-state, vertex-value and call-list regressions passed. Exposed formats remain RGBA; public indexed-framebuffer rendering and native qualification remain open.
+
+Exact accepted patch `d4ba6252e05771ef0d451743a82968e8d931abcdf9bb6b17c53b3ee64f1906f5`; independent review `plan5-index-pointer-review-080`, fresh current-source merger `plan5-index-merge-083`. Client state executes immediately during list compilation; ArrayElement records copied index values.
+
 ## OpenGL · Two-dimensional evaluator maps and server enable lists
 
 Commit timestamp: 2026-11-25T06:16:25+02:00 · 2026-11-25 06:16:25 EET (UTC+02:00) · `fe7b527`
