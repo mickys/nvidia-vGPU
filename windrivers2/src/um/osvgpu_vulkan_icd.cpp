@@ -123,6 +123,12 @@ struct VkSemaphore_T {
     bool planning;
     bool planned_signaled;
 };
+struct VkEvent_T {
+    VkDevice_T *owner;
+    VkEvent_T *next;
+    VkAllocationCallbacks allocator;
+    bool signaled;
+};
 struct VkCommandPool_T {
     VkDevice_T *owner;
     VkCommandPool_T *next;
@@ -160,6 +166,7 @@ struct VkDevice_T {
     VkCommandPool command_pools;
     VkFence_T *fences;
     VkSemaphore_T *semaphores;
+    VkEvent_T *events;
     bool maintenance1_enabled;
     SRWLOCK sync_lock;
     CONDITION_VARIABLE sync_changed;
@@ -963,6 +970,97 @@ static VKAPI_ATTR void VKAPI_CALL destroy_semaphore(VkDevice device,
     *link = found->next;
     ReleaseSRWLockExclusive(&device->sync_lock);
     free_vulkan_object(found, found->allocator);
+}
+
+static VkEvent find_event(VkDevice device, VkEvent event)
+{
+    for (VkEvent item = device ? device->events : VK_NULL_HANDLE; item; item = item->next)
+        if (item == event) return item;
+    return VK_NULL_HANDLE;
+}
+
+static bool event_allocator_compatible(const VkAllocationCallbacks &created,
+    const VkAllocationCallbacks *provided)
+{
+    if (!created.pfnAllocation) return provided == nullptr;
+    return provided && provided->pUserData == created.pUserData &&
+        provided->pfnAllocation == created.pfnAllocation &&
+        provided->pfnReallocation == created.pfnReallocation &&
+        provided->pfnFree == created.pfnFree &&
+        provided->pfnInternalAllocation == created.pfnInternalAllocation &&
+        provided->pfnInternalFree == created.pfnInternalFree;
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL create_event(VkDevice device,
+    const VkEventCreateInfo *info, const VkAllocationCallbacks *allocator,
+    VkEvent *out)
+{
+    if (!out) return VK_ERROR_INITIALIZATION_FAILED;
+    *out = VK_NULL_HANDLE;
+    if (!device || !info || info->sType != VK_STRUCTURE_TYPE_EVENT_CREATE_INFO ||
+        info->pNext || info->flags || !valid_object_allocator(allocator))
+        return VK_ERROR_INITIALIZATION_FAILED;
+    auto *event = allocate_vulkan_object<VkEvent_T>(allocator,
+        VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
+    if (!event) return VK_ERROR_OUT_OF_HOST_MEMORY;
+    event->owner = device;
+    event->signaled = false;
+    if (allocator) event->allocator = *allocator;
+    AcquireSRWLockExclusive(&device->sync_lock);
+    event->next = device->events;
+    device->events = event;
+    ReleaseSRWLockExclusive(&device->sync_lock);
+    *out = event;
+    return VK_SUCCESS;
+}
+
+static VKAPI_ATTR void VKAPI_CALL destroy_event(VkDevice device, VkEvent event,
+    const VkAllocationCallbacks *allocator)
+{
+    if (!device || !event) return;
+    AcquireSRWLockExclusive(&device->sync_lock);
+    VkEvent found = find_event(device, event);
+    if (!found || !event_allocator_compatible(found->allocator, allocator)) {
+        ReleaseSRWLockExclusive(&device->sync_lock);
+        return;
+    }
+    auto **link = &device->events;
+    while (*link != found) link = &(*link)->next;
+    *link = found->next;
+    ReleaseSRWLockExclusive(&device->sync_lock);
+    free_vulkan_object(found, found->allocator);
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL get_event_status(VkDevice device, VkEvent event)
+{
+    if (!device || !event) return VK_ERROR_INITIALIZATION_FAILED;
+    AcquireSRWLockShared(&device->sync_lock);
+    VkEvent found = find_event(device, event);
+    const VkResult status = !found ? VK_ERROR_INITIALIZATION_FAILED :
+        device->lost ? VK_ERROR_DEVICE_LOST :
+        found->signaled ? VK_EVENT_SET : VK_EVENT_RESET;
+    ReleaseSRWLockShared(&device->sync_lock);
+    return status;
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL set_event(VkDevice device, VkEvent event)
+{
+    if (!device || !event) return VK_ERROR_INITIALIZATION_FAILED;
+    AcquireSRWLockExclusive(&device->sync_lock);
+    VkEvent found = find_event(device, event);
+    if (found) found->signaled = true;
+    ReleaseSRWLockExclusive(&device->sync_lock);
+    return found ? VK_SUCCESS : VK_ERROR_INITIALIZATION_FAILED;
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL reset_event(VkDevice device, VkEvent event)
+{
+    if (!device || !event) return VK_ERROR_INITIALIZATION_FAILED;
+    AcquireSRWLockExclusive(&device->sync_lock);
+    VkEvent found = find_event(device, event);
+    if (found) found->signaled = false;
+    ReleaseSRWLockExclusive(&device->sync_lock);
+    return found ? VK_SUCCESS : VK_ERROR_INITIALIZATION_FAILED;
 }
 
 static bool transfer_wait_stage_mask_valid(VkPipelineStageFlags stages)
@@ -2310,7 +2408,14 @@ static VKAPI_ATTR void VKAPI_CALL destroy_device(VkDevice device,
         free_vulkan_object(semaphore, semaphore->allocator);
         semaphore = next;
     }
+    VkEvent event = device->events;
+    device->events = nullptr;
     ReleaseSRWLockExclusive(&device->sync_lock);
+    while (event) {
+        VkEvent next = event->next;
+        free_vulkan_object(event, event->allocator);
+        event = next;
+    }
     while (device->owned_buffers) {
         VkBuffer buffer = device->owned_buffers;
         NTSTATUS status = STATUS_SUCCESS;
@@ -2558,6 +2663,16 @@ static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL get_device_proc_addr(
         return reinterpret_cast<PFN_vkVoidFunction>(create_semaphore);
     if (!std::strcmp(name, "vkDestroySemaphore"))
         return reinterpret_cast<PFN_vkVoidFunction>(destroy_semaphore);
+    if (!std::strcmp(name, "vkCreateEvent"))
+        return reinterpret_cast<PFN_vkVoidFunction>(create_event);
+    if (!std::strcmp(name, "vkDestroyEvent"))
+        return reinterpret_cast<PFN_vkVoidFunction>(destroy_event);
+    if (!std::strcmp(name, "vkGetEventStatus"))
+        return reinterpret_cast<PFN_vkVoidFunction>(get_event_status);
+    if (!std::strcmp(name, "vkSetEvent"))
+        return reinterpret_cast<PFN_vkVoidFunction>(set_event);
+    if (!std::strcmp(name, "vkResetEvent"))
+        return reinterpret_cast<PFN_vkVoidFunction>(reset_event);
 #else
     (void)device; (void)name;
 #endif
@@ -2647,6 +2762,11 @@ vk_icdGetInstanceProcAddr(VkInstance instance, const char *name)
     PROC(vkWaitForFences, wait_for_fences);
     PROC(vkCreateSemaphore, create_semaphore);
     PROC(vkDestroySemaphore, destroy_semaphore);
+    PROC(vkCreateEvent, create_event);
+    PROC(vkDestroyEvent, destroy_event);
+    PROC(vkGetEventStatus, get_event_status);
+    PROC(vkSetEvent, set_event);
+    PROC(vkResetEvent, reset_event);
     PROC(vkCreateBuffer, create_buffer);
     PROC(vkDestroyBuffer, destroy_buffer);
     PROC(vkGetBufferMemoryRequirements, get_buffer_memory_requirements);

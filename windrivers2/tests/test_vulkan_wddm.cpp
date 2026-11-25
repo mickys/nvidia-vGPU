@@ -50,6 +50,38 @@ static UINT api_resource_count;
 struct api_expected_copy { UINT source_offset, destination_offset, bytes; };
 static api_expected_copy api_expected_copies[16];
 static UINT api_expected_copy_count, api_expected_copy_index;
+struct event_thread_args {
+    VkDevice device;
+    VkEvent event;
+    PFN_vkSetEvent set;
+    PFN_vkResetEvent reset;
+    PFN_vkGetEventStatus get;
+    volatile LONG done;
+    volatile LONG failures;
+};
+
+static DWORD WINAPI event_writer_thread(void *context)
+{
+    auto *args = static_cast<event_thread_args *>(context);
+    for (unsigned i = 0; i < 20000; ++i) {
+        if (args->set(args->device, args->event) != VK_SUCCESS ||
+            args->reset(args->device, args->event) != VK_SUCCESS)
+            InterlockedIncrement(&args->failures);
+    }
+    InterlockedExchange(&args->done, 1);
+    return 0;
+}
+
+static DWORD WINAPI event_reader_thread(void *context)
+{
+    auto *args = static_cast<event_thread_args *>(context);
+    do {
+        const VkResult status = args->get(args->device, args->event);
+        if (status != VK_EVENT_SET && status != VK_EVENT_RESET)
+            InterlockedIncrement(&args->failures);
+    } while (!InterlockedCompareExchange(&args->done, 0, 0));
+    return 0;
+}
 
 static api_resource *find_api_resource(D3DKMT_HANDLE handle)
 {
@@ -1164,6 +1196,103 @@ static void test_public_buffer_memory(PFN_vkGetInstanceProcAddr gipa,
     std::puts("PASS public Vulkan memory/buffer entrypoints: truthful coherent heap, nonzero map offset, exact shared-allocation and in-place byte copies, 3-byte guards, chunking, lifetime and retry retention");
 }
 
+static void test_public_host_events(PFN_vkGetInstanceProcAddr gipa,
+    PFN_vkGetDeviceProcAddr gdpa, PFN_vkCreateDevice create_device_api,
+    PFN_vkDestroyDevice destroy_device_api, VkInstance instance,
+    VkPhysicalDevice physical, const VkDeviceCreateInfo &device_info)
+{
+    VkDevice device{};
+    assert(create_device_api(physical, &device_info, nullptr, &device) == VK_SUCCESS && device);
+    const auto create = reinterpret_cast<PFN_vkCreateEvent>(gdpa(device, "vkCreateEvent"));
+    const auto destroy = reinterpret_cast<PFN_vkDestroyEvent>(gdpa(device, "vkDestroyEvent"));
+    const auto get = reinterpret_cast<PFN_vkGetEventStatus>(gdpa(device, "vkGetEventStatus"));
+    const auto set = reinterpret_cast<PFN_vkSetEvent>(gdpa(device, "vkSetEvent"));
+    const auto reset = reinterpret_cast<PFN_vkResetEvent>(gdpa(device, "vkResetEvent"));
+    assert(create && destroy && get && set && reset);
+    const char *names[] = {"vkCreateEvent", "vkDestroyEvent", "vkGetEventStatus",
+        "vkSetEvent", "vkResetEvent"};
+    for (const char *name : names) assert(gipa(instance, name) == gdpa(device, name));
+    assert(!gdpa(device, "vkCmdSetEvent") && !gdpa(device, "vkCmdResetEvent") &&
+        !gdpa(device, "vkCmdWaitEvents") && !gipa(instance, "vkCmdSetEvent") &&
+        !gipa(instance, "vkCmdResetEvent") && !gipa(instance, "vkCmdWaitEvents"));
+
+    VkEventCreateInfo create_info{};
+    create_info.sType = VK_STRUCTURE_TYPE_EVENT_CREATE_INFO;
+    VkEvent rejected = reinterpret_cast<VkEvent>(static_cast<uintptr_t>(1));
+    VkEventCreateInfo invalid = create_info;
+    invalid.flags = 1;
+    assert(create(device, &invalid, nullptr, &rejected) ==
+        VK_ERROR_INITIALIZATION_FAILED && !rejected);
+    invalid = create_info;
+    invalid.pNext = &invalid;
+    assert(create(device, &invalid, nullptr, &rejected) ==
+        VK_ERROR_INITIALIZATION_FAILED && !rejected);
+    assert(create(device, &create_info, nullptr, nullptr) == VK_ERROR_INITIALIZATION_FAILED);
+
+    device_allocator_state event_allocator_state{};
+    VkAllocationCallbacks event_allocator{};
+    event_allocator.pUserData = &event_allocator_state;
+    event_allocator.pfnAllocation = device_allocate;
+    event_allocator.pfnFree = device_free;
+    fail_device_allocation = true;
+    assert(create(device, &create_info, &event_allocator, &rejected) ==
+        VK_ERROR_OUT_OF_HOST_MEMORY && !rejected);
+    fail_device_allocation = false;
+    VkEvent tracked{};
+    assert(create(device, &create_info, &event_allocator, &tracked) == VK_SUCCESS && tracked &&
+        get(device, tracked) == VK_EVENT_RESET);
+    VkEvent event{};
+    assert(create(device, &create_info, nullptr, &event) == VK_SUCCESS && event &&
+        get(device, event) == VK_EVENT_RESET);
+    assert(get(device, VK_NULL_HANDLE) == VK_ERROR_INITIALIZATION_FAILED &&
+        set(device, VK_NULL_HANDLE) == VK_ERROR_INITIALIZATION_FAILED &&
+        reset(device, VK_NULL_HANDLE) == VK_ERROR_INITIALIZATION_FAILED);
+    assert(set(device, event) == VK_SUCCESS && set(device, event) == VK_SUCCESS &&
+        get(device, event) == VK_EVENT_SET);
+    assert(reset(device, event) == VK_SUCCESS && reset(device, event) == VK_SUCCESS &&
+        get(device, event) == VK_EVENT_RESET);
+
+    event_thread_args args{device, event, set, reset, get, 0, 0};
+    HANDLE writer = CreateThread(nullptr, 0, event_writer_thread, &args, 0, nullptr);
+    HANDLE reader = CreateThread(nullptr, 0, event_reader_thread, &args, 0, nullptr);
+    assert(writer && reader);
+    assert(WaitForSingleObject(writer, INFINITE) == WAIT_OBJECT_0 &&
+        WaitForSingleObject(reader, INFINITE) == WAIT_OBJECT_0);
+    CloseHandle(writer);
+    CloseHandle(reader);
+    assert(args.failures == 0 && get(device, event) == VK_EVENT_RESET);
+
+    VkDevice other_device{};
+    assert(create_device_api(physical, &device_info, nullptr, &other_device) == VK_SUCCESS);
+    assert(get(other_device, event) == VK_ERROR_INITIALIZATION_FAILED &&
+        set(other_device, event) == VK_ERROR_INITIALIZATION_FAILED &&
+        reset(other_device, event) == VK_ERROR_INITIALIZATION_FAILED);
+    destroy(other_device, tracked, &event_allocator);
+    assert(get(device, tracked) == VK_EVENT_RESET && event_allocator_state.freed == 0);
+    destroy_device_api(other_device, nullptr);
+
+    VkAllocationCallbacks wrong_allocator = event_allocator;
+    uintptr_t wrong_user_data = 5;
+    wrong_allocator.pUserData = &wrong_user_data;
+    assert(set(device, tracked) == VK_SUCCESS);
+    destroy(device, tracked, &wrong_allocator);
+    assert(get(device, tracked) == VK_EVENT_SET && event_allocator_state.freed == 0);
+    assert(reset(device, tracked) == VK_SUCCESS && get(device, tracked) == VK_EVENT_RESET);
+    destroy(device, tracked, &event_allocator);
+    assert(get(device, tracked) == VK_ERROR_INITIALIZATION_FAILED &&
+        set(device, tracked) == VK_ERROR_INITIALIZATION_FAILED &&
+        reset(device, tracked) == VK_ERROR_INITIALIZATION_FAILED);
+    destroy(device, event, nullptr);
+    destroy(device, VK_NULL_HANDLE, nullptr);
+
+    VkEvent device_teardown_event{};
+    assert(create(device, &create_info, &event_allocator, &device_teardown_event) == VK_SUCCESS &&
+        device_teardown_event);
+    destroy_device_api(device, nullptr);
+    assert(event_allocator_state.allocated == 3 && event_allocator_state.freed == 2);
+    std::puts("PASS Vulkan host events: dispatch, unsignaled/set/reset states, idempotence, concurrent query visibility, allocator failure/compatibility, owner and device teardown");
+}
+
 int main()
 {
     DXGI_ADAPTER_DESC1 desc{};
@@ -1400,6 +1529,8 @@ int main()
         gipa(instance, "vkDestroyDevice"));
     assert(destroy_device_for_memory);
     test_public_buffer_memory(gipa, gdpa, create_device_api, destroy_device_for_memory,
+        instance, physical, device_info);
+    test_public_host_events(gipa, gdpa, create_device_api, destroy_device_for_memory,
         instance, physical, device_info);
     VkDevice vk_device{};
     queue_info.queueFamilyIndex = 1;
@@ -1663,6 +1794,16 @@ int main()
             gdpa(lost_device, "vkWaitForFences"));
         const auto lost_create_semaphore = reinterpret_cast<PFN_vkCreateSemaphore>(
             gdpa(lost_device, "vkCreateSemaphore"));
+        const auto lost_create_event = reinterpret_cast<PFN_vkCreateEvent>(
+            gdpa(lost_device, "vkCreateEvent"));
+        const auto lost_destroy_event = reinterpret_cast<PFN_vkDestroyEvent>(
+            gdpa(lost_device, "vkDestroyEvent"));
+        const auto lost_get_event_status = reinterpret_cast<PFN_vkGetEventStatus>(
+            gdpa(lost_device, "vkGetEventStatus"));
+        const auto lost_set_event = reinterpret_cast<PFN_vkSetEvent>(
+            gdpa(lost_device, "vkSetEvent"));
+        const auto lost_reset_event = reinterpret_cast<PFN_vkResetEvent>(
+            gdpa(lost_device, "vkResetEvent"));
         const auto lost_destroy_fence = reinterpret_cast<PFN_vkDestroyFence>(
             gdpa(lost_device, "vkDestroyFence"));
         const auto lost_destroy_semaphore = reinterpret_cast<PFN_vkDestroySemaphore>(
@@ -1671,6 +1812,11 @@ int main()
         lost_fence_info.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
         VkFence lost_fence{};
         assert(lost_create_fence(lost_device, &lost_fence_info, nullptr, &lost_fence) == VK_SUCCESS);
+        VkEventCreateInfo lost_event_info{};
+        lost_event_info.sType = VK_STRUCTURE_TYPE_EVENT_CREATE_INFO;
+        VkEvent lost_event{};
+        assert(lost_create_event(lost_device, &lost_event_info, nullptr, &lost_event) ==
+            VK_SUCCESS && lost_get_event_status(lost_device, lost_event) == VK_EVENT_RESET);
         VkSemaphoreCreateInfo lost_semaphore_info{};
         lost_semaphore_info.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO;
         VkSemaphore lost_semaphore{};
@@ -1707,6 +1853,10 @@ int main()
         skip_signal = false;
         const auto failed_trace = trace;
         assert(lost_get_fence_status(lost_device, lost_fence) == VK_ERROR_DEVICE_LOST &&
+            lost_get_event_status(lost_device, lost_event) == VK_ERROR_DEVICE_LOST &&
+            lost_set_event(lost_device, lost_event) == VK_SUCCESS &&
+            lost_reset_event(lost_device, lost_event) == VK_SUCCESS &&
+            lost_get_event_status(lost_device, lost_event) == VK_ERROR_DEVICE_LOST &&
             lost_wait_fences(lost_device, 1, &lost_fence, VK_TRUE, 0) == VK_ERROR_DEVICE_LOST &&
             wait_queue(lost_queue) == VK_ERROR_DEVICE_LOST &&
             wait_device(lost_device) == VK_ERROR_DEVICE_LOST &&
@@ -1714,6 +1864,7 @@ int main()
             submit(lost_queue, 0, nullptr, VK_NULL_HANDLE) == VK_ERROR_DEVICE_LOST &&
             trace == failed_trace);
         destroy_pool(lost_device, lost_pool, nullptr);
+        lost_destroy_event(lost_device, lost_event, nullptr);
         lost_destroy_semaphore(lost_device, lost_semaphore, nullptr);
         lost_destroy_fence(lost_device, lost_fence, nullptr);
         destroy_device_api(lost_device, nullptr);
