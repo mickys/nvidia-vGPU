@@ -274,8 +274,14 @@ struct osvgpu_submission_staging {
     UINT bytes;
     osvgpu_pending_staging *pending;
 };
+struct osvgpu_submission_layout {
+    osvgpu_submission_layout *next;
+    VkImage image;
+    VkImageLayout layout;
+};
 struct osvgpu_submission {
     osvgpu_submission_staging *head, *tail, *cursor;
+    osvgpu_submission_layout *layouts;
 };
 struct osvgpu_transfer_owner {
     osvgpu_wddm_probe_state backend;
@@ -330,9 +336,7 @@ struct VkImage_T {
     VkImageTiling tiling;
     VkImageUsageFlags usage;
     VkImageLayout layout;
-    VkImageLayout planned_layout;
     VkDeviceSize row_pitch, size;
-    bool layout_planning;
     bool live;
 };
 struct VkImageView_T {
@@ -5254,7 +5258,6 @@ static VKAPI_ATTR VkResult VKAPI_CALL create_image(VkDevice device,
     image->tiling = info->tiling;
     image->usage = info->usage;
     image->layout = info->initialLayout;
-    image->planned_layout = info->initialLayout;
     image->row_pitch = info->extent.width;
     image->size = rounded;
     image->live = true;
@@ -6818,16 +6821,15 @@ static osvgpu_submission_staging *take_staging(osvgpu_submission &submission,
     return staging;
 }
 
+static void release_submission_layouts(osvgpu_submission &submission, bool retire);
+
 static VkResult fail_submission_after_work(VkDevice device, VkFence fence,
     osvgpu_submission &submission, uint32_t count, const VkSubmitInfo *submits)
 {
     release_submission_staging(device, submission);
     AcquireSRWLockExclusive(&device->sync_lock);
     device->lost = true;
-    for (VkImage image = device->images; image; image = image->next) {
-        image->layout_planning = false;
-        image->planned_layout = image->layout;
-    }
+    release_submission_layouts(submission, false);
     if (fence) fence->in_flight = false;
     release_submit_reservations(device, count, submits);
     device->queue_busy = false;
@@ -7014,9 +7016,6 @@ static NTSTATUS execute_command_stream(VkDevice device, osvgpu_submission &submi
             status = execute_staged_command(device, command,
                 command->size ? take_staging(submission, command) : nullptr);
         } else {
-            for (uint32_t i = 0; i < command->image_barrier_count; ++i)
-                command->image_barriers[i].image->layout =
-                    command->image_barriers[i].newLayout;
             MemoryBarrier();
         }
         if (status != STATUS_SUCCESS) return status;
@@ -7040,11 +7039,46 @@ static bool image_rows_disjoint(VkDeviceSize a_base, VkDeviceSize a_pitch,
     return true;
 }
 
-static bool validate_recorded_stream(VkDevice device, VkCommandBuffer buffer)
+#ifdef OSVGPU_WDDM_FIXTURE
+static int fixture_layout_allocations_before_failure = -1;
+extern "C" void osvgpu_vulkan_fixture_fail_layout_allocation_after(int count)
+{
+    fixture_layout_allocations_before_failure = count;
+}
+#endif
+
+static osvgpu_submission_layout *submission_layout(osvgpu_submission &submission, VkImage image)
+{
+    for (auto *entry = submission.layouts; entry; entry = entry->next)
+        if (entry->image == image) return entry;
+#ifdef OSVGPU_WDDM_FIXTURE
+    if (fixture_layout_allocations_before_failure == 0) return nullptr;
+    if (fixture_layout_allocations_before_failure > 0) --fixture_layout_allocations_before_failure;
+#endif
+    auto *entry = static_cast<osvgpu_submission_layout *>(std::calloc(1, sizeof(osvgpu_submission_layout)));
+    if (!entry) return nullptr;
+    entry->image = image;
+    entry->layout = image->layout;
+    entry->next = submission.layouts;
+    submission.layouts = entry;
+    return entry;
+}
+
+static void release_submission_layouts(osvgpu_submission &submission, bool retire)
+{
+    while (submission.layouts) {
+        auto *entry = submission.layouts;
+        submission.layouts = entry->next;
+        if (retire) entry->image->layout = entry->layout;
+        std::free(entry);
+    }
+}
+
+static VkResult validate_recorded_stream(VkDevice device, osvgpu_submission &submission, VkCommandBuffer buffer)
 {
     for (VkRecordedCommand *command = buffer->commands; command; command = command->next) {
         if (command->type == osvgpu_recorded_command_type::execute) {
-            if (!command->secondary_count || !command->secondary_buffers) return false;
+            if (!command->secondary_count || !command->secondary_buffers) return VK_ERROR_INITIALIZATION_FAILED;
             for (uint32_t i = 0; i < command->secondary_count; ++i) {
                 VkCommandBuffer secondary = command->secondary_buffers[i];
                 if (!secondary || !secondary->live || secondary->owner != device ||
@@ -7052,8 +7086,9 @@ static bool validate_recorded_stream(VkDevice device, VkCommandBuffer buffer)
                     secondary->level != VK_COMMAND_BUFFER_LEVEL_SECONDARY ||
                     secondary->state != osvgpu_command_state::executable ||
                     (secondary->usage & VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT &&
-                        secondary->submitted_once) ||
-                    !validate_recorded_stream(device, secondary)) return false;
+                        secondary->submitted_once)) return VK_ERROR_INITIALIZATION_FAILED;
+                const VkResult result = validate_recorded_stream(device, submission, secondary);
+                if (result != VK_SUCCESS) return result;
             }
             continue;
         }
@@ -7071,41 +7106,45 @@ static bool validate_recorded_stream(VkDevice device, VkCommandBuffer buffer)
                 source->destroy_requested || destination->destroy_requested ||
                 !source->memory || !destination->memory || source->memory->freed ||
                 destination->memory->freed || !source->allocation ||
-                !destination->allocation) return false;
+                !destination->allocation) return VK_ERROR_INITIALIZATION_FAILED;
             if (copy_backing_ranges_overlap(source, destination,
                     command->region_count, command->regions))
-                return false;
+                return VK_ERROR_INITIALIZATION_FAILED;
         } else if (command->type == osvgpu_recorded_command_type::update ||
             command->type == osvgpu_recorded_command_type::fill) {
             if (!valid_destination(command->destination) ||
                 command->offset > command->destination->size ||
                 command->size > command->destination->size - command->offset ||
                 (command->type == osvgpu_recorded_command_type::update &&
-                    (!command->payload || !command->size))) return false;
+                    (!command->payload || !command->size))) return VK_ERROR_INITIALIZATION_FAILED;
         } else if (command->type == osvgpu_recorded_command_type::buffer_to_image ||
             command->type == osvgpu_recorded_command_type::image_to_buffer) {
             VkImage image = command->image;
             VkBuffer buffer_resource = command->type ==
                 osvgpu_recorded_command_type::buffer_to_image ? command->source :
                     command->destination;
+            auto *planned = image && image->owner == device && image->live ?
+                submission_layout(submission, image) : nullptr;
+            if (image && image->owner == device && image->live && !planned)
+                return VK_ERROR_OUT_OF_HOST_MEMORY;
             if (!image || image->owner != device || !image->live || !image->storage ||
                 !image->storage->live || image->storage->destroy_requested ||
                 !image->storage->allocation || !image->memory || image->memory->freed ||
-                !image->layout_planning || image->planned_layout != command->image_layout ||
+                !planned || planned->layout != command->image_layout ||
                 !buffer_resource || buffer_resource->owner != device ||
                 !buffer_resource->live || buffer_resource->destroy_requested ||
                 !buffer_resource->memory || buffer_resource->memory->freed ||
-                !buffer_resource->allocation) return false;
+                !buffer_resource->allocation) return VK_ERROR_INITIALIZATION_FAILED;
             if ((command->type == osvgpu_recorded_command_type::buffer_to_image &&
                     (command->image_layout != VK_IMAGE_LAYOUT_GENERAL &&
                         command->image_layout != VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL)) ||
                 (command->type == osvgpu_recorded_command_type::image_to_buffer &&
                     (command->image_layout != VK_IMAGE_LAYOUT_GENERAL &&
                         command->image_layout != VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL)))
-                return false;
+                return VK_ERROR_INITIALIZATION_FAILED;
             for (uint32_t i = 0; i < command->region_count; ++i) {
                 const auto &region = command->image_regions[i];
-                if (!valid_buffer_image_region(buffer_resource, image, region)) return false;
+                if (!valid_buffer_image_region(buffer_resource, image, region)) return VK_ERROR_INITIALIZATION_FAILED;
                 if (buffer_resource->memory == image->memory) {
                     const VkDeviceSize buffer_base = buffer_resource->memory_offset +
                         region.bufferOffset;
@@ -7117,15 +7156,22 @@ static bool validate_recorded_stream(VkDevice device, VkCommandBuffer buffer)
                     if (command->type == osvgpu_recorded_command_type::buffer_to_image) {
                         if (!image_rows_disjoint(buffer_base, row_pitch, image_base,
                                 image->row_pitch, region.imageExtent.width,
-                                region.imageExtent.height)) return false;
+                                region.imageExtent.height)) return VK_ERROR_INITIALIZATION_FAILED;
                     } else if (!image_rows_disjoint(image_base, image->row_pitch,
                             buffer_base, row_pitch, region.imageExtent.width,
-                            region.imageExtent.height)) return false;
+                            region.imageExtent.height)) return VK_ERROR_INITIALIZATION_FAILED;
                 }
             }
         } else if (command->type == osvgpu_recorded_command_type::image_copy) {
             VkImage source = command->image;
             VkImage destination = command->image2;
+            auto *source_plan = source && source->owner == device && source->live ?
+                submission_layout(submission, source) : nullptr;
+            auto *destination_plan = destination && destination->owner == device && destination->live ?
+                submission_layout(submission, destination) : nullptr;
+            if ((source && source->owner == device && source->live && !source_plan) ||
+                (destination && destination->owner == device && destination->live && !destination_plan))
+                return VK_ERROR_OUT_OF_HOST_MEMORY;
             if (!source || !destination || source->owner != device ||
                 destination->owner != device || !source->live || !destination->live ||
                 !source->storage || !destination->storage ||
@@ -7133,17 +7179,17 @@ static bool validate_recorded_stream(VkDevice device, VkCommandBuffer buffer)
                 !source->storage->allocation || !destination->storage->allocation ||
                 !source->memory || !destination->memory ||
                 source->memory->freed || destination->memory->freed ||
-                !source->layout_planning || !destination->layout_planning ||
-                source->planned_layout != command->image_layout ||
-                destination->planned_layout != command->image_layout2 ||
+                !source_plan || !destination_plan ||
+                source_plan->layout != command->image_layout ||
+                destination_plan->layout != command->image_layout2 ||
                 (command->image_layout != VK_IMAGE_LAYOUT_GENERAL &&
                     command->image_layout != VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL) ||
                 (command->image_layout2 != VK_IMAGE_LAYOUT_GENERAL &&
                     command->image_layout2 != VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL))
-                return false;
+                return VK_ERROR_INITIALIZATION_FAILED;
             for (uint32_t i = 0; i < command->region_count; ++i) {
                 const auto &region = command->image_copy_regions[i];
-                if (!valid_image_copy_region(source, destination, region)) return false;
+                if (!valid_image_copy_region(source, destination, region)) return VK_ERROR_INITIALIZATION_FAILED;
                 if (source->memory == destination->memory) {
                     const VkDeviceSize source_base = source->storage->memory_offset +
                         static_cast<VkDeviceSize>(region.srcOffset.y) * source->row_pitch +
@@ -7154,43 +7200,31 @@ static bool validate_recorded_stream(VkDevice device, VkCommandBuffer buffer)
                         static_cast<uint32_t>(region.dstOffset.x);
                     if (!image_rows_disjoint(source_base, source->row_pitch,
                             destination_base, destination->row_pitch,
-                            region.extent.width, region.extent.height)) return false;
+                            region.extent.width, region.extent.height)) return VK_ERROR_INITIALIZATION_FAILED;
                 }
             }
         } else if (command->type == osvgpu_recorded_command_type::barrier) {
             for (uint32_t i = 0; i < command->buffer_barrier_count; ++i) {
                 VkBuffer b = command->buffer_barriers[i].buffer;
                 if (!b || b->owner != device || !b->live || b->destroy_requested ||
-                    !b->memory || b->memory->freed || !b->allocation) return false;
+                    !b->memory || b->memory->freed || !b->allocation) return VK_ERROR_INITIALIZATION_FAILED;
             }
             for (uint32_t i = 0; i < command->image_barrier_count; ++i) {
                 const VkImageMemoryBarrier &barrier = command->image_barriers[i];
                 VkImage image = barrier.image;
+                auto *planned = image && image->owner == device && image->live ?
+                    submission_layout(submission, image) : nullptr;
+                if (image && image->owner == device && image->live && !planned)
+                    return VK_ERROR_OUT_OF_HOST_MEMORY;
                 if (!image || image->owner != device || !image->live || !image->storage ||
-                    !image->storage->allocation || !image->layout_planning ||
+                    !image->storage->allocation || !planned ||
                     (barrier.oldLayout != VK_IMAGE_LAYOUT_UNDEFINED &&
-                        image->planned_layout != barrier.oldLayout)) return false;
-                image->planned_layout = barrier.newLayout;
+                        planned->layout != barrier.oldLayout)) return VK_ERROR_INITIALIZATION_FAILED;
+                planned->layout = barrier.newLayout;
             }
-        } else return false;
+        } else return VK_ERROR_INITIALIZATION_FAILED;
     }
-    return true;
-}
-
-static void begin_image_layout_planning(VkDevice device)
-{
-    for (VkImage image = device->images; image; image = image->next) {
-        image->planned_layout = image->layout;
-        image->layout_planning = true;
-    }
-}
-
-static void clear_image_layout_planning(VkDevice device)
-{
-    for (VkImage image = device->images; image; image = image->next) {
-        image->planned_layout = image->layout;
-        image->layout_planning = false;
-    }
+    return VK_SUCCESS;
 }
 
 static void mark_one_time_stream_submitted(VkCommandBuffer buffer)
@@ -7231,8 +7265,9 @@ static VKAPI_ATTR VkResult VKAPI_CALL queue_submit(VkQueue queue, uint32_t count
         return VK_ERROR_INITIALIZATION_FAILED;
     }
     device->queue_busy = true;
-    begin_image_layout_planning(device);
+    osvgpu_submission submission{};
     bool valid = true;
+    VkResult validation_result = VK_SUCCESS;
     VkFence submit_fence = VK_NULL_HANDLE;
     if (fence) {
         submit_fence = find_fence(device, fence);
@@ -7281,8 +7316,13 @@ static VKAPI_ATTR VkResult VKAPI_CALL queue_submit(VkQueue queue, uint32_t count
                 buffer->level != VK_COMMAND_BUFFER_LEVEL_PRIMARY ||
                 buffer->state != osvgpu_command_state::executable ||
                 ((buffer->usage & VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT) &&
-                    buffer->submitted_once) || !validate_recorded_stream(device, buffer))
+                    buffer->submitted_once))
             {
+                valid = false;
+                break;
+            }
+            validation_result = validate_recorded_stream(device, submission, buffer);
+            if (validation_result != VK_SUCCESS) {
                 valid = false;
                 break;
             }
@@ -7299,21 +7339,20 @@ static VKAPI_ATTR VkResult VKAPI_CALL queue_submit(VkQueue queue, uint32_t count
         if (!valid) break;
     }
     if (!valid) {
-        clear_image_layout_planning(device);
+        release_submission_layouts(submission, false);
         release_submit_reservations(device, count, submits);
         device->queue_busy = false;
         WakeAllConditionVariable(&device->sync_changed);
         ReleaseSRWLockExclusive(&device->sync_lock);
-        return VK_ERROR_INITIALIZATION_FAILED;
+        return validation_result == VK_SUCCESS ? VK_ERROR_INITIALIZATION_FAILED : validation_result;
     }
     if (submit_fence) submit_fence->in_flight = true;
     ReleaseSRWLockExclusive(&device->sync_lock);
 
-    osvgpu_submission submission{};
     const VkResult staging_result = prepare_all_staged_commands(device, submission, count, submits);
     if (staging_result != VK_SUCCESS) {
         AcquireSRWLockExclusive(&device->sync_lock);
-        clear_image_layout_planning(device);
+        release_submission_layouts(submission, false);
         if (submit_fence) submit_fence->in_flight = false;
         release_submit_reservations(device, count, submits);
         device->queue_busy = false;
@@ -7351,7 +7390,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL queue_submit(VkQueue queue, uint32_t count
             mark_one_time_stream_submitted(submits[i].pCommandBuffers[j]);
 
     AcquireSRWLockExclusive(&device->sync_lock);
-    clear_image_layout_planning(device);
+    release_submission_layouts(submission, true);
     if (submit_fence) {
         submit_fence->signaled = true;
         submit_fence->in_flight = false;

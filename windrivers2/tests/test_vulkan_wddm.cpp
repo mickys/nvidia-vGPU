@@ -21,6 +21,7 @@
 #include <thread>
 #include <vector>
 
+extern "C" void osvgpu_vulkan_fixture_fail_layout_allocation_after(int);
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL osvgpu_vulkan_fixture_create_buffer_view(
     VkDevice, const VkBufferViewCreateInfo *, const VkAllocationCallbacks *, VkBufferView *);
 extern "C" VKAPI_ATTR void VKAPI_CALL osvgpu_vulkan_fixture_destroy_buffer_view(
@@ -5568,6 +5569,98 @@ static void test_public_linear_images(PFN_vkGetInstanceProcAddr gipa,
             1, &image_barrier);
     };
 
+    // Fail the second image plan inside a secondary after a primary transition.
+    const auto execute = reinterpret_cast<PFN_vkCmdExecuteCommands>(gdpa(device, "vkCmdExecuteCommands"));
+    const auto create_fence = reinterpret_cast<PFN_vkCreateFence>(gdpa(device, "vkCreateFence"));
+    const auto fence_status = reinterpret_cast<PFN_vkGetFenceStatus>(gdpa(device, "vkGetFenceStatus"));
+    const auto destroy_fence = reinterpret_cast<PFN_vkDestroyFence>(gdpa(device, "vkDestroyFence"));
+    const auto create_semaphore = reinterpret_cast<PFN_vkCreateSemaphore>(gdpa(device, "vkCreateSemaphore"));
+    const auto destroy_semaphore = reinterpret_cast<PFN_vkDestroySemaphore>(gdpa(device, "vkDestroySemaphore"));
+    assert(execute && create_fence && fence_status && destroy_fence && create_semaphore && destroy_semaphore);
+    VkFenceCreateInfo fi{}; fi.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
+    VkFence allocation_fence{};
+    assert(create_fence(device, &fi, nullptr, &allocation_fence) == VK_SUCCESS);
+    VkSemaphoreCreateInfo si{}; si.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO;
+    VkSemaphore allocation_semaphore{};
+    assert(create_semaphore(device, &si, nullptr, &allocation_semaphore) == VK_SUCCESS);
+    command_info.level = VK_COMMAND_BUFFER_LEVEL_SECONDARY;
+    VkCommandBuffer secondary{};
+    assert(allocate_commands(device, &command_info, &secondary) == VK_SUCCESS);
+    VkCommandBufferInheritanceInfo inheritance{};
+    inheritance.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_INHERITANCE_INFO;
+    VkCommandBufferBeginInfo secondary_begin = begin_info;
+    secondary_begin.pInheritanceInfo = &inheritance;
+    assert(begin(secondary, &secondary_begin) == VK_SUCCESS);
+    barrier_image(secondary, destination_image, VK_IMAGE_LAYOUT_UNDEFINED,
+        VK_IMAGE_LAYOUT_GENERAL, 0, 0, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+        VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT);
+    assert(end(secondary) == VK_SUCCESS);
+    assert(begin(command, &begin_info) == VK_SUCCESS);
+    barrier_image(command, source_image, VK_IMAGE_LAYOUT_PREINITIALIZED,
+        VK_IMAGE_LAYOUT_GENERAL, 0, 0, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+        VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT);
+    execute(command, 1, &secondary);
+    assert(end(command) == VK_SUCCESS);
+    VkSubmitInfo allocation_submit{}; allocation_submit.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+    allocation_submit.commandBufferCount = 1; allocation_submit.pCommandBuffers = &command;
+    allocation_submit.signalSemaphoreCount = 1; allocation_submit.pSignalSemaphores = &allocation_semaphore;
+    osvgpu_vulkan_fixture_fail_layout_allocation_after(1);
+    assert(submit(queue, 1, &allocation_submit, allocation_fence) == VK_ERROR_OUT_OF_HOST_MEMORY);
+    assert(fence_status(device, allocation_fence) == VK_NOT_READY);
+    osvgpu_vulkan_fixture_fail_layout_allocation_after(-1);
+    // Success requires the first transition not to have retired, and the fence and
+    // semaphore reservations and queue to have been released by the failed submit.
+    assert(submit(queue, 1, &allocation_submit, allocation_fence) == VK_SUCCESS);
+    assert(fence_status(device, allocation_fence) == VK_SUCCESS);
+    assert(reset(command, 0) == VK_SUCCESS);
+    assert(begin(command, &begin_info) == VK_SUCCESS);
+    barrier_image(command, source_image, VK_IMAGE_LAYOUT_GENERAL,
+        VK_IMAGE_LAYOUT_GENERAL, 0, 0, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+        VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT);
+    assert(end(command) == VK_SUCCESS);
+    VkPipelineStageFlags wait_stage = VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT;
+    VkSubmitInfo restore_submit{}; restore_submit.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+    restore_submit.commandBufferCount = 1; restore_submit.pCommandBuffers = &command;
+    restore_submit.waitSemaphoreCount = 1; restore_submit.pWaitSemaphores = &allocation_semaphore;
+    restore_submit.pWaitDstStageMask = &wait_stage;
+    assert(submit(queue, 1, &restore_submit, VK_NULL_HANDLE) == VK_SUCCESS);
+    assert(reset(command, 0) == VK_SUCCESS);
+    free_commands(device, pool, 1, &secondary);
+    destroy_semaphore(device, allocation_semaphore, nullptr);
+    destroy_fence(device, allocation_fence, nullptr);
+
+    // Reject after a valid transition has already changed the submission plan.
+    // A subsequent submission must start from the retired GENERAL layout.
+    assert(begin(command, &begin_info) == VK_SUCCESS);
+    barrier_image(command, source_image, VK_IMAGE_LAYOUT_GENERAL,
+        VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0, VK_ACCESS_TRANSFER_WRITE_BIT,
+        VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+    barrier_image(command, source_image, VK_IMAGE_LAYOUT_GENERAL,
+        VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, 0, VK_ACCESS_TRANSFER_READ_BIT,
+        VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+    assert(end(command) == VK_SUCCESS);
+    VkSubmitInfo rollback_submit{};
+    rollback_submit.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+    rollback_submit.commandBufferCount = 1;
+    rollback_submit.pCommandBuffers = &command;
+    assert(submit(queue, 1, &rollback_submit, VK_NULL_HANDLE) ==
+        VK_ERROR_INITIALIZATION_FAILED);
+    assert(reset(command, 0) == VK_SUCCESS);
+    assert(begin(command, &begin_info) == VK_SUCCESS);
+    barrier_image(command, source_image, VK_IMAGE_LAYOUT_GENERAL,
+        VK_IMAGE_LAYOUT_GENERAL, 0, 0, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+        VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT);
+    assert(end(command) == VK_SUCCESS);
+    assert(submit(queue, 1, &rollback_submit, VK_NULL_HANDLE) == VK_SUCCESS);
+    assert(reset(command, 0) == VK_SUCCESS);
+    assert(begin(command, &begin_info) == VK_SUCCESS);
+    barrier_image(command, source_image, VK_IMAGE_LAYOUT_GENERAL,
+        VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, 0, 0, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+        VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT);
+    assert(end(command) == VK_SUCCESS);
+    assert(submit(queue, 1, &rollback_submit, VK_NULL_HANDLE) == VK_SUCCESS);
+    assert(reset(command, 0) == VK_SUCCESS);
+
     // A layout mismatch is rejected before any callback-backed byte operation.
     assert(begin(command, &begin_info) == VK_SUCCESS);
     barrier_image(command, source_image, VK_IMAGE_LAYOUT_GENERAL,
@@ -5593,7 +5686,7 @@ static void test_public_linear_images(PFN_vkGetInstanceProcAddr gipa,
     host_source.size = VK_WHOLE_SIZE;
     barrier(command, VK_PIPELINE_STAGE_HOST_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
         0, 0, nullptr, 1, &host_source, 0, nullptr);
-    barrier_image(command, source_image, VK_IMAGE_LAYOUT_PREINITIALIZED,
+    barrier_image(command, source_image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
         VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_ACCESS_HOST_WRITE_BIT,
         VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_HOST_BIT,
         VK_PIPELINE_STAGE_TRANSFER_BIT);
