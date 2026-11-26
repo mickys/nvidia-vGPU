@@ -1898,3 +1898,14 @@ Code commit: `fd38d8574ee7bab2c8543ed2a0896b31c8923f4c` · 2026-11-26T13:49:00+0
 Strict production ICD, WDDM fixture and direct ICD builds passed with `-Wall -Wextra -Werror`; both private Wine replays passed. The fixture simulates WDDM allocation descriptor VA provenance for a bound buffer. A highest-page-aligned address case verifies overflow rejection when buffer size exceeds the remaining address range. This is not native WDDM descriptor copy-back. Public buffer-device-address and capture/replay remain gated; no native KMD, shader or public dispatch behavior is claimed. Catalog statuses are unchanged.
 
 Evidence: `./evidence.html#vulkan-bda-fixture-fd38d857`; logs: `../tmp/runs/merger/sprint-bda-stack-merge-01/`.
+
+
+## Vulkan · fixture host image-to-image destination overlap
+
+Code commit: `cf52e1e4411cff0c54f4f3452c89420230ccf049` · 2026-11-26T14:01:57+02:00. Approved patch SHA-256: `f07575044ce78503a6dc26f7f302ddcefd23bfcdf2b6ec5f0410eee75821d392`. Independent review `vulkan-review-host-image-dst-overlap-f0757504` approved the exact patch.
+
+Strict production ICD, WDDM fixture and direct ICD builds passed with `-Wall -Wextra -Werror`; both private Wine replays passed. The WDDM fixture covers both core and EXT aliases and verifies atomic rejection of destination-overlapping regions by checking the destination snapshot after each alias rejects.
+
+Fixture coverage only; public host image copy capability and dispatch remain gated. The related catalog rows remain Unassessed. No native guest or GPU qualification is claimed.
+
+Evidence: `./evidence.html#vulkan-host-image-dst-overlap-cf52e1e4`; logs: `../tmp/runs/merger/sprint-host-image-dst-overlap-merge-01/`.
