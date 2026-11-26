@@ -393,6 +393,11 @@ struct VkDescriptorPool_T {
     uint64_t capacity[osvgpu_descriptor_type_count];
     uint64_t used[osvgpu_descriptor_type_count];
 };
+union osvgpu_descriptor_payload {
+    VkDescriptorImageInfo image;
+    VkDescriptorBufferInfo buffer;
+    VkBufferView texel_buffer_view;
+};
 struct VkDescriptorSet_T {
     VkDevice_T *owner;
     VkDescriptorPool pool;
@@ -401,6 +406,8 @@ struct VkDescriptorSet_T {
     uint32_t binding_count;
     VkDescriptorSetLayoutBinding *bindings;
     uint64_t descriptor_counts[osvgpu_descriptor_type_count];
+    osvgpu_descriptor_payload *payloads;
+    size_t payload_count;
 };
 struct osvgpu_descriptor_set_layout_snapshot {
     VkDescriptorSetLayoutCreateFlags flags;
@@ -3496,6 +3503,7 @@ static void release_descriptor_set(VkDescriptorSet set,
     const VkAllocationCallbacks &allocator)
 {
     if (!set) return;
+    free_vulkan_array(set->payloads, allocator);
     free_vulkan_array(set->bindings, allocator);
     free_vulkan_object(set, allocator);
 }
@@ -4022,6 +4030,25 @@ static VKAPI_ATTR VkResult VKAPI_CALL allocate_descriptor_sets(VkDevice device,
             std::memcpy(set->bindings, snapshot.bindings,
                 sizeof(*set->bindings) * snapshot.binding_count);
         }
+        size_t payload_count = 0;
+        for (size_t type = 0; type < osvgpu_descriptor_type_count; ++type) {
+            if (snapshot.descriptor_counts[type] > SIZE_MAX - payload_count) {
+                allocation_result = VK_ERROR_OUT_OF_HOST_MEMORY;
+                break;
+            }
+            payload_count += static_cast<size_t>(snapshot.descriptor_counts[type]);
+        }
+        if (allocation_result == VK_SUCCESS && payload_count) {
+            set->payloads = allocate_vulkan_array<osvgpu_descriptor_payload>(
+                set_allocator_ptr, payload_count);
+            if (!set->payloads) allocation_result = VK_ERROR_OUT_OF_HOST_MEMORY;
+            else std::memset(set->payloads, 0, payload_count * sizeof(*set->payloads));
+        }
+        if (allocation_result != VK_SUCCESS) {
+            release_descriptor_set(set, set_allocator);
+            break;
+        }
+        set->payload_count = payload_count;
         set->owner = device;
         set->pool = pool;
         set->layout_flags = snapshot.flags;

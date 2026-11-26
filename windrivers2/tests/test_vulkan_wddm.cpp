@@ -3682,8 +3682,8 @@ static void test_public_descriptor_pool_lifecycle(PFN_vkGetInstanceProcAddr gipa
     assert(free_sets(device, pool, 2, free_after_layout_destroy) == VK_SUCCESS);
     destroy_pool(device, pool, nullptr);
 
-    // An allocation failure after one set and its binding copy were built rolls
-    // the whole batch back, nulls every output, and leaves the pool reusable.
+    // Failing the second set payload after the first is complete rolls the
+    // whole batch back, nulls every output, and leaves the pool reusable.
     device_allocator_state explicit_state{};
     explicit_state.lock_probe_device = device;
     VkAllocationCallbacks explicit_allocator{};
@@ -3714,11 +3714,11 @@ static void test_public_descriptor_pool_lifecycle(PFN_vkGetInstanceProcAddr gipa
     VkDescriptorSet oom_batch[2] = {
         reinterpret_cast<VkDescriptorSet>(static_cast<uintptr_t>(3)),
         reinterpret_cast<VkDescriptorSet>(static_cast<uintptr_t>(4))};
-    device_allocation_fail_countdown = 3;
+    device_allocation_fail_countdown = 5;
     assert(allocate_sets(device, &allocate_info, oom_batch) ==
         VK_ERROR_OUT_OF_HOST_MEMORY && !oom_batch[0] && !oom_batch[1]);
     device_allocation_fail_countdown = -1;
-    assert(explicit_state.allocated == 5 && explicit_state.freed == 3 &&
+    assert(explicit_state.allocated == 7 && explicit_state.freed == 5 &&
         explicit_state.callbacks_under_device_lock == 0);
     assert(allocate_sets(device, &allocate_info, oom_batch) == VK_SUCCESS &&
         oom_batch[0] && oom_batch[1]);
