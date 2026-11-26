@@ -6975,6 +6975,101 @@ static void test_public_linear_images(PFN_vkGetInstanceProcAddr gipa,
         }
     }
     api_expected_copy_index = 20;
+    // Region one's buffer row overlaps region zero's second image row,
+    // while each paired region is disjoint.
+    shared_buffer_regions[0].bufferOffset = 0;
+    shared_buffer_regions[0].bufferRowLength = 8;
+    shared_buffer_regions[0].imageOffset = {0, 4, 0};
+    shared_buffer_regions[0].imageExtent = {2, 2, 1};
+    shared_buffer_regions[1].bufferOffset = 20;
+    shared_buffer_regions[1].bufferRowLength = 8;
+    shared_buffer_regions[1].imageOffset = {0, 7, 0};
+    shared_buffer_regions[1].imageExtent = {2, 1, 1};
+    const UINT saved_copy_index = api_expected_copy_index;
+    const UINT saved_copy_count = api_expected_copy_count;
+    api_expected_copy saved_copies[std::size(api_expected_copies)];
+    std::memcpy(saved_copies, api_expected_copies, sizeof(saved_copies));
+    const bool saved_simulate_ranged_copy = simulate_ranged_copy;
+    for (int direction = 0; direction < 2; ++direction) {
+        for (int alias = 0; alias < 2; ++alias) {
+            assert(map_memory(device, source_image_memory, 0, VK_WHOLE_SIZE, 0, &mapped) == VK_SUCCESS);
+            shared_bytes = static_cast<unsigned char *>(mapped);
+            std::memcpy(shared_bytes + 4096, "0123456789abcdefghijklmnopqrstuv", 32);
+            unmap_memory(device, source_image_memory);
+            assert(begin(command, &begin_info) == VK_SUCCESS);
+            if (!direction && !alias) osvgpu_vulkan_fixture_cmd_copy_buffer_to_image2(command, &shared_upload);
+            if (!direction && alias) osvgpu_vulkan_fixture_cmd_copy_buffer_to_image2_khr(command, &shared_upload);
+            if (direction && !alias) osvgpu_vulkan_fixture_cmd_copy_image_to_buffer2(command, &shared_download);
+            if (direction && alias) osvgpu_vulkan_fixture_cmd_copy_image_to_buffer2_khr(command, &shared_download);
+            assert(end(command) == VK_SUCCESS);
+            const UINT before = api_expected_copy_index;
+            assert(submit(queue, 1, &submit_info, VK_NULL_HANDLE) == VK_ERROR_INITIALIZATION_FAILED &&
+                api_expected_copy_index == before);
+            assert(map_memory(device, source_image_memory, 0, VK_WHOLE_SIZE, 0, &mapped) == VK_SUCCESS);
+            shared_bytes = static_cast<unsigned char *>(mapped);
+            assert(!std::memcmp(shared_bytes + 4096, "0123456789abcdefghijklmnopqrstuv", 32));
+            unmap_memory(device, source_image_memory);
+            assert(reset(command, 0) == VK_SUCCESS);
+        }
+    }
+    // The buffer spans below live entirely in each row's padding. Their
+    // enclosing row-stride ranges intersect, but the copied byte intervals do
+    // not; both directions and aliases must accept the transfer and preserve
+    // the surrounding backing bytes.
+    shared_buffer_regions[0].bufferOffset = 8;
+    shared_buffer_regions[0].bufferRowLength = 12;
+    shared_buffer_regions[0].imageOffset = {0, 3, 0};
+    shared_buffer_regions[0].imageExtent = {2, 2, 1};
+    shared_buffer_regions[1].bufferOffset = 0;
+    shared_buffer_regions[1].bufferRowLength = 4;
+    shared_buffer_regions[1].imageOffset = {0, 7, 0};
+    shared_buffer_regions[1].imageExtent = {2, 1, 1};
+    for (int direction = 0; direction < 2; ++direction) {
+        for (int alias = 0; alias < 2; ++alias) {
+            api_expected_copy_index = 22;
+            api_expected_copy_count = 25;
+            api_expected_copies[22] = direction ? api_expected_copy{12, 8, 2} : api_expected_copy{8, 12, 2};
+            api_expected_copies[23] = direction ? api_expected_copy{16, 20, 2} : api_expected_copy{20, 16, 2};
+            api_expected_copies[24] = direction ? api_expected_copy{28, 0, 2} : api_expected_copy{0, 28, 2};
+            assert(map_memory(device, source_image_memory, 0, VK_WHOLE_SIZE, 0, &mapped) == VK_SUCCESS);
+            shared_bytes = static_cast<unsigned char *>(mapped);
+            std::memcpy(shared_bytes + 4096, "0123456789abcdefghijklmnopqrstuv", 32);
+            unmap_memory(device, source_image_memory);
+            assert(begin(command, &begin_info) == VK_SUCCESS);
+            if (!direction && !alias) osvgpu_vulkan_fixture_cmd_copy_buffer_to_image2(command, &shared_upload);
+            if (!direction && alias) osvgpu_vulkan_fixture_cmd_copy_buffer_to_image2_khr(command, &shared_upload);
+            if (direction && !alias) osvgpu_vulkan_fixture_cmd_copy_image_to_buffer2(command, &shared_download);
+            if (direction && alias) osvgpu_vulkan_fixture_cmd_copy_image_to_buffer2_khr(command, &shared_download);
+            assert(end(command) == VK_SUCCESS);
+            simulate_ranged_copy = true;
+            assert(submit(queue, 1, &submit_info, VK_NULL_HANDLE) == VK_SUCCESS && api_expected_copy_index == 25);
+            simulate_ranged_copy = false;
+            assert(map_memory(device, source_image_memory, 0, VK_WHOLE_SIZE, 0, &mapped) == VK_SUCCESS);
+            shared_bytes = static_cast<unsigned char *>(mapped);
+            for (unsigned i = 0; i < 32; ++i) {
+                unsigned char expected = static_cast<unsigned char>("0123456789abcdefghijklmnopqrstuv"[i]);
+                if (!direction) {
+                    if (i >= 12 && i < 14) expected = static_cast<unsigned char>("0123456789abcdefghijklmnopqrstuv"[8 + i - 12]);
+                    if (i >= 16 && i < 18) expected = static_cast<unsigned char>("0123456789abcdefghijklmnopqrstuv"[20 + i - 16]);
+                    if (i >= 28 && i < 30) expected = static_cast<unsigned char>("0123456789abcdefghijklmnopqrstuv"[i - 28]);
+                } else {
+                    if (i >= 8 && i < 10) expected = static_cast<unsigned char>("0123456789abcdefghijklmnopqrstuv"[12 + i - 8]);
+                    if (i >= 20 && i < 22) expected = static_cast<unsigned char>("0123456789abcdefghijklmnopqrstuv"[16 + i - 20]);
+                    if (i < 2) expected = static_cast<unsigned char>("0123456789abcdefghijklmnopqrstuv"[28 + i]);
+                }
+                assert(shared_bytes[4096 + i] == expected);
+            }
+            for (unsigned i = 32; i < 4096; ++i) assert(shared_bytes[i] == 0xcc);
+            for (unsigned i = 4128; i < 8192; ++i) assert(shared_bytes[i] == 0xcc);
+            unmap_memory(device, source_image_memory);
+            assert(reset(command, 0) == VK_SUCCESS);
+        }
+    }
+    api_expected_copy_index = saved_copy_index;
+    api_expected_copy_count = saved_copy_count;
+    std::memcpy(api_expected_copies, saved_copies, sizeof(saved_copies));
+    simulate_ranged_copy = saved_simulate_ranged_copy;
+    std::puts("PASS buffer/image copy2 shared backing: padded rows overlap rejection and disjoint byte guards");
     destroy_buffer(device, shared_buffer, nullptr);
     destroy_image(device, shared_image, nullptr);
 
