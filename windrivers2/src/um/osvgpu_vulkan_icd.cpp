@@ -252,10 +252,6 @@ struct VkRecordedCommand {
     VkImageMemoryBarrier *image_barriers;
     VkCommandBuffer *secondary_buffers;
     uint32_t secondary_count;
-    D3DKMT_HANDLE staged_allocation;
-    void *staged_backing;
-    UINT staged_bytes;
-    osvgpu_pending_staging *staging_node;
 };
 struct VkQueue_T {
     VK_LOADER_DATA loader;
@@ -269,6 +265,17 @@ struct osvgpu_pending_staging {
     osvgpu_pending_staging *next;
     D3DKMT_HANDLE allocation;
     void *backing;
+};
+struct osvgpu_submission_staging {
+    osvgpu_submission_staging *next;
+    VkRecordedCommand *command;
+    D3DKMT_HANDLE allocation;
+    void *backing;
+    UINT bytes;
+    osvgpu_pending_staging *pending;
+};
+struct osvgpu_submission {
+    osvgpu_submission_staging *head, *tail, *cursor;
 };
 struct osvgpu_transfer_owner {
     osvgpu_wddm_probe_state backend;
@@ -6707,132 +6714,114 @@ static VKAPI_ATTR VkResult VKAPI_CALL end_command_buffer(VkCommandBuffer buffer)
             buffer->recording_error : VK_ERROR_INITIALIZATION_FAILED;
 }
 
-static void release_staged_command(VkDevice device, VkRecordedCommand *command)
+static void release_submission_staging(VkDevice device, osvgpu_submission &submission)
 {
-    if (!command->staging_node) return;
-    auto *staging = command->staging_node;
-    if (command->staged_allocation && osvgpu_destroy_wddm_buffer(
-            device->transfer->backend.device, command->staged_allocation,
-            transfer_calls()) != STATUS_SUCCESS) {
-        staging->allocation = command->staged_allocation;
-        staging->backing = command->staged_backing;
-        staging->next = device->transfer->pending_staging;
-        device->transfer->pending_staging = staging;
-    } else {
-        if (command->staged_backing)
-            VirtualFree(command->staged_backing, 0, MEM_RELEASE);
+    while (submission.head) {
+        auto *staging = submission.head;
+        submission.head = staging->next;
+        if (staging->allocation && osvgpu_destroy_wddm_buffer(
+                device->transfer->backend.device, staging->allocation,
+                transfer_calls()) != STATUS_SUCCESS) {
+            staging->pending->allocation = staging->allocation;
+            staging->pending->backing = staging->backing;
+            staging->pending->next = device->transfer->pending_staging;
+            device->transfer->pending_staging = staging->pending;
+        } else {
+            if (staging->backing) VirtualFree(staging->backing, 0, MEM_RELEASE);
+            std::free(staging->pending);
+        }
         std::free(staging);
     }
-    command->staging_node = nullptr;
-    command->staged_allocation = 0;
-    command->staged_backing = nullptr;
-    command->staged_bytes = 0;
+    submission.tail = submission.cursor = nullptr;
 }
 
-static VkResult prepare_staged_command(VkDevice device, VkRecordedCommand *command)
+static VkResult prepare_staged_command(VkDevice device, osvgpu_submission &submission,
+    VkRecordedCommand *command)
 {
     const bool self_image_copy = command->type == osvgpu_recorded_command_type::image_copy &&
         command->image == command->image2;
-    if (command->type != osvgpu_recorded_command_type::update &&
-        command->type != osvgpu_recorded_command_type::fill && !self_image_copy)
-        return VK_SUCCESS;
-    if (!command->size) return VK_SUCCESS;
+    if ((command->type != osvgpu_recorded_command_type::update &&
+        command->type != osvgpu_recorded_command_type::fill && !self_image_copy) ||
+        !command->size) return VK_SUCCESS;
     const VkDeviceSize rounded = (command->size + 4095u) & ~VkDeviceSize(4095u);
     if (rounded > osvgpu_wddm_max_buffer_bytes || rounded > UINT_MAX)
         return VK_ERROR_OUT_OF_DEVICE_MEMORY;
-    auto *staging = static_cast<osvgpu_pending_staging *>(
-        std::calloc(1, sizeof(osvgpu_pending_staging)));
+    auto *staging = static_cast<osvgpu_submission_staging *>(
+        std::calloc(1, sizeof(osvgpu_submission_staging)));
     if (!staging) return VK_ERROR_OUT_OF_HOST_MEMORY;
-    command->staged_backing = VirtualAlloc(nullptr, static_cast<SIZE_T>(rounded),
+    staging->pending = static_cast<osvgpu_pending_staging *>(
+        std::calloc(1, sizeof(osvgpu_pending_staging)));
+    if (!staging->pending) { std::free(staging); return VK_ERROR_OUT_OF_HOST_MEMORY; }
+    staging->command = command;
+    if (submission.tail) submission.tail->next = staging;
+    else submission.head = staging;
+    submission.tail = staging;
+    staging->backing = VirtualAlloc(nullptr, static_cast<SIZE_T>(rounded),
         MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
-    if (!command->staged_backing) {
-        std::free(staging);
-        return VK_ERROR_OUT_OF_HOST_MEMORY;
-    }
-    command->staging_node = staging;
-    command->staged_bytes = static_cast<UINT>(rounded);
-    auto *bytes = static_cast<unsigned char *>(command->staged_backing);
-    if (self_image_copy) {
-        // Each region is snapshotted before writing so a disjoint in-place
-        // image copy can use the same allocation without source clobbering.
-    } else if (command->type == osvgpu_recorded_command_type::update) {
+    if (!staging->backing) return VK_ERROR_OUT_OF_HOST_MEMORY;
+    staging->bytes = static_cast<UINT>(rounded);
+    auto *bytes = static_cast<unsigned char *>(staging->backing);
+    if (command->type == osvgpu_recorded_command_type::update)
         std::memcpy(bytes, command->payload, static_cast<size_t>(command->size));
-    } else {
+    else if (!self_image_copy)
         for (VkDeviceSize offset = 0; offset < command->size; offset += sizeof(uint32_t))
             std::memcpy(bytes + offset, &command->fill_value, sizeof(uint32_t));
-    }
     bool owned = false;
     const NTSTATUS status = osvgpu_create_wddm_buffer(
-        device->transfer->backend.device, command->staged_backing,
-        command->staged_bytes, command->staged_allocation, owned, transfer_calls());
-    if (status != STATUS_SUCCESS || !owned || !command->staged_allocation) {
-        if (!owned) {
-            VirtualFree(command->staged_backing, 0, MEM_RELEASE);
-            std::free(command->staging_node);
-            command->staged_backing = nullptr;
-            command->staging_node = nullptr;
-            command->staged_bytes = 0;
-            return VK_ERROR_OUT_OF_DEVICE_MEMORY;
-        }
-        release_staged_command(device, command);
+        device->transfer->backend.device, staging->backing, staging->bytes,
+        staging->allocation, owned, transfer_calls());
+    if (!owned) staging->allocation = 0;
+    if (status != STATUS_SUCCESS || !owned || !staging->allocation)
         return VK_ERROR_OUT_OF_DEVICE_MEMORY;
-    }
     MemoryBarrier();
     return VK_SUCCESS;
 }
 
-static void release_staged_stream(VkDevice device, VkCommandBuffer buffer)
-{
-    for (VkRecordedCommand *command = buffer->commands; command; command = command->next) {
-        if (command->type == osvgpu_recorded_command_type::execute) {
-            for (uint32_t i = 0; i < command->secondary_count; ++i)
-                release_staged_stream(device, command->secondary_buffers[i]);
-        } else release_staged_command(device, command);
-    }
-}
-
-static void release_all_staged_commands(VkDevice device, uint32_t count,
-    const VkSubmitInfo *submits)
-{
-    for (uint32_t i = 0; i < count; ++i)
-        for (uint32_t j = 0; j < submits[i].commandBufferCount; ++j)
-            release_staged_stream(device, submits[i].pCommandBuffers[j]);
-}
-
-static VkResult prepare_staged_stream(VkDevice device, VkCommandBuffer buffer)
+static VkResult prepare_staged_stream(VkDevice device, osvgpu_submission &submission,
+    VkCommandBuffer buffer)
 {
     for (VkRecordedCommand *command = buffer->commands; command; command = command->next) {
         if (command->type == osvgpu_recorded_command_type::execute) {
             for (uint32_t i = 0; i < command->secondary_count; ++i) {
-                const VkResult result = prepare_staged_stream(device,
+                const VkResult result = prepare_staged_stream(device, submission,
                     command->secondary_buffers[i]);
                 if (result != VK_SUCCESS) return result;
             }
         } else {
-            const VkResult result = prepare_staged_command(device, command);
+            const VkResult result = prepare_staged_command(device, submission, command);
             if (result != VK_SUCCESS) return result;
         }
     }
     return VK_SUCCESS;
 }
 
-static VkResult prepare_all_staged_commands(VkDevice device, uint32_t count,
-    const VkSubmitInfo *submits)
+static VkResult prepare_all_staged_commands(VkDevice device, osvgpu_submission &submission,
+    uint32_t count, const VkSubmitInfo *submits)
 {
     for (uint32_t i = 0; i < count; ++i)
         for (uint32_t j = 0; j < submits[i].commandBufferCount; ++j)
-            if (const VkResult result = prepare_staged_stream(device,
+            if (const VkResult result = prepare_staged_stream(device, submission,
                     submits[i].pCommandBuffers[j]); result != VK_SUCCESS) {
-                release_all_staged_commands(device, count, submits);
+                release_submission_staging(device, submission);
                 return result;
             }
+    submission.cursor = submission.head;
     return VK_SUCCESS;
 }
 
-static VkResult fail_submission_after_work(VkDevice device, VkFence fence,
-    uint32_t count, const VkSubmitInfo *submits)
+static osvgpu_submission_staging *take_staging(osvgpu_submission &submission,
+    VkRecordedCommand *command)
 {
-    release_all_staged_commands(device, count, submits);
+    auto *staging = submission.cursor;
+    if (!staging || staging->command != command) return nullptr;
+    submission.cursor = staging->next;
+    return staging;
+}
+
+static VkResult fail_submission_after_work(VkDevice device, VkFence fence,
+    osvgpu_submission &submission, uint32_t count, const VkSubmitInfo *submits)
+{
+    release_submission_staging(device, submission);
     AcquireSRWLockExclusive(&device->sync_lock);
     device->lost = true;
     for (VkImage image = device->images; image; image = image->next) {
@@ -6847,11 +6836,12 @@ static VkResult fail_submission_after_work(VkDevice device, VkFence fence,
     return VK_ERROR_DEVICE_LOST;
 }
 
-static NTSTATUS execute_staged_command(VkDevice device, VkRecordedCommand *command)
+static NTSTATUS execute_staged_command(VkDevice device, VkRecordedCommand *command,
+    osvgpu_submission_staging *staging)
 {
     if (!command->size) return STATUS_SUCCESS;
     if (!command->destination || !command->destination->allocation ||
-        !command->staged_allocation || !command->staged_backing)
+        !staging || !staging->allocation || !staging->backing)
         return STATUS_INVALID_HANDLE;
     VkDeviceSize destination_bytes = 0;
     if (!round_buffer_requirements(command->destination->size, destination_bytes) ||
@@ -6864,8 +6854,8 @@ static NTSTATUS execute_staged_command(VkDevice device, VkRecordedCommand *comma
         if (completed > UINT_MAX || command->offset > UINT_MAX - completed)
             return STATUS_INVALID_PARAMETER;
         const NTSTATUS status = osvgpu_submit_wddm_buffer_copy(
-            device->transfer->backend, transfer_calls(), command->staged_allocation,
-            command->staged_bytes, command->destination->allocation,
+            device->transfer->backend, transfer_calls(), staging->allocation,
+            staging->bytes, command->destination->allocation,
             static_cast<UINT>(destination_bytes), static_cast<UINT>(completed),
             static_cast<UINT>(command->offset + completed), chunk);
         if (status != STATUS_SUCCESS) return status;
@@ -6922,7 +6912,8 @@ static NTSTATUS execute_buffer_image_copy(VkDevice device, VkRecordedCommand *co
     return STATUS_SUCCESS;
 }
 
-static NTSTATUS execute_image_copy(VkDevice device, VkRecordedCommand *command)
+static NTSTATUS execute_image_copy(VkDevice device, VkRecordedCommand *command,
+    osvgpu_submission_staging *staging)
 {
     VkImage source_image = command->image;
     VkImage destination_image = command->image2;
@@ -6948,22 +6939,22 @@ static NTSTATUS execute_image_copy(VkDevice device, VkRecordedCommand *command)
             }
             continue;
         }
-        if (!command->staged_allocation || !command->staged_backing ||
-            !command->staged_bytes) return STATUS_INVALID_HANDLE;
+        if (!staging || !staging->allocation || !staging->backing ||
+            !staging->bytes) return STATUS_INVALID_HANDLE;
         VkBuffer_T staging_storage{};
-        VkBuffer staging = &staging_storage;
-        staging->owner = device;
-        staging->size = command->staged_bytes;
-        staging->allocation = command->staged_allocation;
+        VkBuffer staging_buffer = &staging_storage;
+        staging_buffer->owner = device;
+        staging_buffer->size = staging->bytes;
+        staging_buffer->allocation = staging->allocation;
         for (uint32_t y = 0; y < region.extent.height; ++y) {
             const NTSTATUS status = submit_copy_line(device, source,
                 source_base + static_cast<VkDeviceSize>(y) * source_image->row_pitch,
-                staging, static_cast<VkDeviceSize>(y) * region.extent.width,
+                staging_buffer, static_cast<VkDeviceSize>(y) * region.extent.width,
                 region.extent.width);
             if (status != STATUS_SUCCESS) return status;
         }
         for (uint32_t y = 0; y < region.extent.height; ++y) {
-            const NTSTATUS status = submit_copy_line(device, staging,
+            const NTSTATUS status = submit_copy_line(device, staging_buffer,
                 static_cast<VkDeviceSize>(y) * region.extent.width, destination,
                 destination_base + static_cast<VkDeviceSize>(y) * destination_image->row_pitch,
                 region.extent.width);
@@ -6971,16 +6962,16 @@ static NTSTATUS execute_image_copy(VkDevice device, VkRecordedCommand *command)
         }
         MemoryBarrier();
     }
-    release_staged_command(device, command);
     return STATUS_SUCCESS;
 }
 
-static NTSTATUS execute_command_stream(VkDevice device, VkCommandBuffer buffer)
+static NTSTATUS execute_command_stream(VkDevice device, osvgpu_submission &submission,
+    VkCommandBuffer buffer)
 {
     for (VkRecordedCommand *command = buffer->commands; command; command = command->next) {
         if (command->type == osvgpu_recorded_command_type::execute) {
             for (uint32_t i = 0; i < command->secondary_count; ++i) {
-                const NTSTATUS status = execute_command_stream(device,
+                const NTSTATUS status = execute_command_stream(device, submission,
                     command->secondary_buffers[i]);
                 if (status != STATUS_SUCCESS) return status;
             }
@@ -7015,11 +7006,13 @@ static NTSTATUS execute_command_stream(VkDevice device, VkCommandBuffer buffer)
             command->type == osvgpu_recorded_command_type::image_to_buffer) {
             status = execute_buffer_image_copy(device, command);
         } else if (command->type == osvgpu_recorded_command_type::image_copy) {
-            status = execute_image_copy(device, command);
+            status = execute_image_copy(device, command,
+                command->image == command->image2 && command->size ?
+                    take_staging(submission, command) : nullptr);
         } else if (command->type == osvgpu_recorded_command_type::update ||
             command->type == osvgpu_recorded_command_type::fill) {
-            status = execute_staged_command(device, command);
-            release_staged_command(device, command);
+            status = execute_staged_command(device, command,
+                command->size ? take_staging(submission, command) : nullptr);
         } else {
             for (uint32_t i = 0; i < command->image_barrier_count; ++i)
                 command->image_barriers[i].image->layout =
@@ -7316,7 +7309,8 @@ static VKAPI_ATTR VkResult VKAPI_CALL queue_submit(VkQueue queue, uint32_t count
     if (submit_fence) submit_fence->in_flight = true;
     ReleaseSRWLockExclusive(&device->sync_lock);
 
-    const VkResult staging_result = prepare_all_staged_commands(device, count, submits);
+    osvgpu_submission submission{};
+    const VkResult staging_result = prepare_all_staged_commands(device, submission, count, submits);
     if (staging_result != VK_SUCCESS) {
         AcquireSRWLockExclusive(&device->sync_lock);
         clear_image_layout_planning(device);
@@ -7340,9 +7334,9 @@ static VKAPI_ATTR VkResult VKAPI_CALL queue_submit(VkQueue queue, uint32_t count
 
         for (uint32_t j = 0; j < batch.commandBufferCount; ++j) {
             auto *buffer = batch.pCommandBuffers[j];
-            const NTSTATUS status = execute_command_stream(device, buffer);
+            const NTSTATUS status = execute_command_stream(device, submission, buffer);
             if (status != STATUS_SUCCESS)
-                return fail_submission_after_work(device, submit_fence, count, submits);
+                return fail_submission_after_work(device, submit_fence, submission, count, submits);
         }
         AcquireSRWLockExclusive(&device->sync_lock);
         for (uint32_t j = 0; j < batch.signalSemaphoreCount; ++j)
@@ -7351,6 +7345,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL queue_submit(VkQueue queue, uint32_t count
         ReleaseSRWLockExclusive(&device->sync_lock);
     }
 
+    release_submission_staging(device, submission);
     for (uint32_t i = 0; i < count; ++i)
         for (uint32_t j = 0; j < submits[i].commandBufferCount; ++j)
             mark_one_time_stream_submitted(submits[i].pCommandBuffers[j]);

@@ -2631,7 +2631,9 @@ static void test_public_buffer_memory(PFN_vkGetInstanceProcAddr gipa,
     small_update[0] = 0xee;
     assert(end(command) == VK_SUCCESS);
 
+    begin_info.flags = VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT;
     assert(begin(second_command, &begin_info) == VK_SUCCESS);
+    begin_info.flags = 0;
     unsigned char later_update[8] = {0x80,0x81,0x82,0x83,0x84,0x85,0x86,0x87};
     update(second_command, destination, 104, sizeof(later_update), later_update);
     later_update[0] = 0xee;
@@ -2657,13 +2659,16 @@ static void test_public_buffer_memory(PFN_vkGetInstanceProcAddr gipa,
     api_expected_copies[5] = {0, 100, 8};
     api_expected_copies[6] = {0, 104, 8};
     api_expected_copies[7] = {0, 116, 12};
-    api_expected_copy_count = 8;
+    api_expected_copies[8] = {0, 104, 8};
+    api_expected_copies[9] = {0, 116, 12};
+    api_expected_copy_count = 10;
     api_expected_copy_index = 0;
     partial_buffer_create = true;
     const UINT before_staging_failure = api_resource_count;
     const VkFence transfer_fence = copy_fence;
-    submit_info.commandBufferCount = 2;
-    submit_info.pCommandBuffers = command_buffers;
+    VkCommandBuffer repeated_staging_commands[] = {command, second_command, second_command};
+    submit_info.commandBufferCount = 3;
+    submit_info.pCommandBuffers = repeated_staging_commands;
     submit_info.signalSemaphoreCount = 0;
     submit_info.pSignalSemaphores = nullptr;
     assert(get_fence_status(device, transfer_fence) == VK_NOT_READY);
@@ -2683,7 +2688,7 @@ static void test_public_buffer_memory(PFN_vkGetInstanceProcAddr gipa,
     assert(submit(queue, 1, &submit_info, transfer_fence) == VK_SUCCESS &&
         wait_for_fences(device, 1, &transfer_fence, VK_TRUE, UINT64_MAX) == VK_SUCCESS &&
         api_expected_copy_index == api_expected_copy_count &&
-        api_resource_count == first_staging_resource + 5);
+        api_resource_count == first_staging_resource + 7);
     simulate_ranged_copy = false;
     for (UINT i = first_staging_resource; i < api_resource_count; ++i)
         assert(api_resources[i].live);
@@ -2861,7 +2866,7 @@ static void test_public_buffer_memory(PFN_vkGetInstanceProcAddr gipa,
     assert(callbacks_state.allocated == callbacks_state.freed + 1 &&
         callbacks_state.callbacks_under_device_lock == 0 &&
         command_allocator_state.allocated == command_allocator_state.freed + 2 &&
-        api_resource_count == 16);
+        api_resource_count == 18);
     for (UINT i = 0; i < api_resource_count; ++i) assert(!api_resources[i].live);
 
     VkDevice teardown_device{};
