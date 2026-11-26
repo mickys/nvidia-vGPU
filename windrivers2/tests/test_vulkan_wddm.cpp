@@ -947,10 +947,338 @@ static NTSTATUS discovery_probe(void *, LUID candidate)
     return osvgpu_probe_wddm_queue(candidate, probe, fixture_wddm_calls);
 }
 
+static bool discovery_identity(void *, LUID candidate, unsigned char device_uuid[16],
+    unsigned char driver_uuid[16])
+{
+    // These explicit fixture identities model a stable platform identity
+    // source. They are intentionally unrelated to the synthetic runtime LUID.
+    static const unsigned char first_device[16] = {
+        0x91,0x31,0x72,0x14,0x55,0x26,0x87,0x38,0x49,0x5a,0x6b,0x7c,0x8d,0x9e,0xaf,0xb0};
+    static const unsigned char second_device[16] = {
+        0x02,0x43,0x64,0x85,0xa6,0xc7,0xe8,0x19,0x2a,0x3b,0x4c,0x5d,0x6e,0x7f,0x80,0x91};
+    static const unsigned char driver[16] = {
+        0x76,0x6b,0x64,0x72,0x2d,0x75,0x75,0x69,0x64,0x2d,0x76,0x31,0x00,0x00,0x00,0x01};
+    const unsigned char *device = nullptr;
+    if (candidate.LowPart == luid.LowPart && candidate.HighPart == luid.HighPart)
+        device = first_device;
+    else if (candidate.LowPart == second_luid.LowPart && candidate.HighPart == second_luid.HighPart)
+        device = second_device;
+    if (!device) return false;
+    std::memcpy(device_uuid, device, 16);
+    std::memcpy(driver_uuid, driver, 16);
+    return true;
+}
+
 static const osvgpu_vulkan_discovery_backend fixture_discovery_backend{
-    nullptr, discovery_adapter_at, discovery_probe};
+    nullptr, discovery_adapter_at, discovery_probe, discovery_identity};
 
 using enumerate_luid_fn = VkResult (VKAPI_PTR *)(VkInstance, LUID, uint32_t *, VkPhysicalDevice *);
+using test_properties2_fn = void (WINAPI *)(VkPhysicalDevice, VkPhysicalDeviceProperties2 *);
+using enable_external_fixture_fn = VkResult (WINAPI *)(VkInstance, VkPhysicalDevice);
+using physical_device_proc_addr_fn = PFN_GetPhysicalDeviceProcAddr;
+
+static void test_stable_physical_device_identity(PFN_vkGetInstanceProcAddr gipa,
+    void (WINAPI *set_backend)(VkInstance, const osvgpu_vulkan_discovery_backend *),
+    test_properties2_fn get_properties2_for_test,
+    enable_external_fixture_fn enable_external_fixture)
+{
+    const auto create = reinterpret_cast<PFN_vkCreateInstance>(gipa(nullptr, "vkCreateInstance"));
+    const auto enumerate_luid = reinterpret_cast<enumerate_luid_fn>(
+        gipa(nullptr, "vk_icdEnumerateAdapterPhysicalDevices"));
+    assert(create && enumerate_luid && set_backend && get_properties2_for_test &&
+        enable_external_fixture);
+    const char *enabled[] = {VK_KHR_GET_PHYSICAL_DEVICE_PROPERTIES_2_EXTENSION_NAME};
+    VkInstanceCreateInfo create_info{};
+    create_info.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
+    create_info.enabledExtensionCount = 1;
+    create_info.ppEnabledExtensionNames = enabled;
+    VkPhysicalDeviceIDProperties ids[2]{};
+    const bool old_multi_adapter = fixture_multi_adapter;
+    fixture_multi_adapter = true;
+    VkPhysicalDeviceIDProperties other_adapter_ids{};
+    for (uint32_t scan = 0; scan < 2; ++scan) {
+        VkInstance instance{};
+        assert(create(&create_info, nullptr, &instance) == VK_SUCCESS && instance);
+        const auto destroy = reinterpret_cast<PFN_vkDestroyInstance>(
+            gipa(instance, "vkDestroyInstance"));
+        assert(destroy);
+        set_backend(instance, &fixture_discovery_backend);
+        VkPhysicalDevice physical{};
+        uint32_t count = 1;
+        assert(enumerate_luid(instance, luid, &count, &physical) == VK_SUCCESS &&
+            count == 1 && physical);
+        ids[scan].sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES;
+        VkBaseOutStructure unknown{VK_STRUCTURE_TYPE_APPLICATION_INFO, nullptr};
+        ids[scan].pNext = &unknown;
+        VkPhysicalDeviceProperties2 properties{};
+        properties.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+        properties.pNext = &ids[scan];
+        get_properties2_for_test(physical, &properties);
+        assert(ids[scan].pNext == &unknown && unknown.sType == VK_STRUCTURE_TYPE_APPLICATION_INFO &&
+            unknown.pNext == nullptr);
+        if (!scan) {
+            VkPhysicalDevice other{};
+            count = 1;
+            assert(enumerate_luid(instance, second_luid, &count, &other) == VK_SUCCESS &&
+                count == 1 && other);
+            other_adapter_ids.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES;
+            VkPhysicalDeviceProperties2 other_properties{};
+            other_properties.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+            other_properties.pNext = &other_adapter_ids;
+            get_properties2_for_test(other, &other_properties);
+        }
+        destroy(instance, nullptr);
+    }
+    fixture_multi_adapter = old_multi_adapter;
+    static const unsigned char expected_device[16] = {
+        0x91,0x31,0x72,0x14,0x55,0x26,0x87,0x38,0x49,0x5a,0x6b,0x7c,0x8d,0x9e,0xaf,0xb0};
+    static const unsigned char expected_driver[16] = {
+        0x76,0x6b,0x64,0x72,0x2d,0x75,0x75,0x69,0x64,0x2d,0x76,0x31,0x00,0x00,0x00,0x01};
+    assert(std::memcmp(ids[0].deviceUUID, expected_device, 16) == 0);
+    assert(std::memcmp(ids[1].deviceUUID, expected_device, 16) == 0);
+    assert(std::memcmp(ids[0].driverUUID, expected_driver, 16) == 0);
+    assert(std::memcmp(ids[1].driverUUID, expected_driver, 16) == 0);
+    assert(std::memcmp(ids[0].deviceUUID, other_adapter_ids.deviceUUID, 16) != 0);
+    assert(ids[0].deviceLUIDValid == VK_TRUE && ids[1].deviceLUIDValid == VK_TRUE);
+    unsigned char expected_luid[VK_LUID_SIZE]{};
+    std::memcpy(expected_luid, &luid, sizeof(luid));
+    assert(std::memcmp(ids[0].deviceLUID, expected_luid, VK_LUID_SIZE) == 0);
+    assert(std::memcmp(ids[1].deviceLUID, expected_luid, VK_LUID_SIZE) == 0);
+    assert(ids[0].deviceNodeMask == 1 && ids[1].deviceNodeMask == 1);
+    VkInstance no_identity_instance{};
+    assert(create(&create_info, nullptr, &no_identity_instance) == VK_SUCCESS &&
+        no_identity_instance);
+    auto no_identity_backend = fixture_discovery_backend;
+    no_identity_backend.identity = nullptr;
+    set_backend(no_identity_instance, &no_identity_backend);
+    VkPhysicalDevice no_identity_physical{};
+    uint32_t no_identity_count = 1;
+    assert(enumerate_luid(no_identity_instance, luid, &no_identity_count,
+        &no_identity_physical) == VK_SUCCESS && no_identity_count == 1 && no_identity_physical);
+    VkPhysicalDeviceIDProperties no_identity{};
+    no_identity.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES;
+    VkPhysicalDeviceProperties2 no_identity_properties{};
+    no_identity_properties.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+    no_identity_properties.pNext = &no_identity;
+    get_properties2_for_test(no_identity_physical, &no_identity_properties);
+    static const unsigned char zero_uuid[VK_UUID_SIZE]{};
+    assert(!std::memcmp(no_identity.deviceUUID, zero_uuid, sizeof(zero_uuid)) &&
+        !std::memcmp(no_identity.driverUUID, zero_uuid, sizeof(zero_uuid)) &&
+        no_identity.deviceLUIDValid == VK_TRUE &&
+        !std::memcmp(no_identity.deviceLUID, expected_luid, sizeof(expected_luid)));
+    assert(enable_external_fixture(no_identity_instance, no_identity_physical) ==
+        VK_ERROR_INITIALIZATION_FAILED);
+    assert(!gipa(no_identity_instance, "vkGetPhysicalDeviceExternalBufferPropertiesKHR"));
+    const auto destroy_no_identity = reinterpret_cast<PFN_vkDestroyInstance>(
+        gipa(no_identity_instance, "vkDestroyInstance"));
+    assert(destroy_no_identity);
+    destroy_no_identity(no_identity_instance, nullptr);
+    std::puts("PASS Vulkan physical-device identity fixture is stable across instance scans and reports resolved LUID");
+}
+
+static void test_external_capability_handlers(VkInstance instance, VkPhysicalDevice physical,
+    PFN_vkGetInstanceProcAddr gipa, physical_device_proc_addr_fn pdpa,
+    enable_external_fixture_fn enable_fixture)
+{
+    assert(instance && physical && gipa && pdpa && enable_fixture);
+    const char *commands[] = {
+        "vkGetPhysicalDeviceExternalBufferPropertiesKHR",
+        "vkGetPhysicalDeviceExternalFencePropertiesKHR",
+        "vkGetPhysicalDeviceExternalSemaphorePropertiesKHR"};
+    const char *core_commands[] = {
+        "vkGetPhysicalDeviceExternalBufferProperties",
+        "vkGetPhysicalDeviceExternalFenceProperties",
+        "vkGetPhysicalDeviceExternalSemaphoreProperties"};
+    for (uint32_t i = 0; i < 3; ++i)
+        assert(!gipa(instance, commands[i]) && !pdpa(instance, commands[i]));
+    assert(enable_fixture(instance, physical) == VK_SUCCESS);
+    for (uint32_t i = 0; i < 3; ++i) {
+        const auto from_gipa = gipa(instance, commands[i]);
+        assert(from_gipa && from_gipa == pdpa(instance, commands[i]));
+        assert(!gipa(instance, core_commands[i]) && !pdpa(instance, core_commands[i]));
+    }
+
+    const VkExternalMemoryHandleTypeFlagBits memory_types[] = {
+        VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_BIT,
+        VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_KMT_BIT,
+        VK_EXTERNAL_MEMORY_HANDLE_TYPE_D3D11_TEXTURE_BIT,
+        VK_EXTERNAL_MEMORY_HANDLE_TYPE_D3D12_RESOURCE_BIT};
+    const auto get_buffer = reinterpret_cast<PFN_vkGetPhysicalDeviceExternalBufferPropertiesKHR>(
+        gipa(instance, commands[0]));
+    for (const auto handle_type : memory_types) {
+        // Canary nodes intentionally exercise write bounds beyond valid-use
+        // chains; this is fixture robustness evidence, not API conformance.
+        VkBaseInStructure in_tail{VK_STRUCTURE_TYPE_APPLICATION_INFO, nullptr};
+        VkBaseOutStructure out_tail{VK_STRUCTURE_TYPE_APPLICATION_INFO, nullptr};
+        VkPhysicalDeviceExternalBufferInfo info{};
+        info.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_BUFFER_INFO;
+        info.pNext = &in_tail;
+        info.handleType = handle_type;
+        VkExternalBufferProperties out{};
+        out.sType = VK_STRUCTURE_TYPE_EXTERNAL_BUFFER_PROPERTIES;
+        out.pNext = &out_tail;
+        out.externalMemoryProperties.externalMemoryFeatures = 0xffffffffu;
+        out.externalMemoryProperties.exportFromImportedHandleTypes = 0xffffffffu;
+        out.externalMemoryProperties.compatibleHandleTypes = 0;
+        get_buffer(physical, &info, &out);
+        assert(info.pNext == &in_tail && out.sType == VK_STRUCTURE_TYPE_EXTERNAL_BUFFER_PROPERTIES &&
+            out.pNext == &out_tail && in_tail.sType == VK_STRUCTURE_TYPE_APPLICATION_INFO &&
+            out_tail.sType == VK_STRUCTURE_TYPE_APPLICATION_INFO);
+        assert(out.externalMemoryProperties.externalMemoryFeatures == 0 &&
+            out.externalMemoryProperties.exportFromImportedHandleTypes == 0 &&
+            out.externalMemoryProperties.compatibleHandleTypes ==
+                static_cast<VkExternalMemoryHandleTypeFlags>(handle_type));
+    }
+
+    const VkExternalFenceHandleTypeFlagBits fence_types[] = {
+        VK_EXTERNAL_FENCE_HANDLE_TYPE_OPAQUE_WIN32_BIT,
+        VK_EXTERNAL_FENCE_HANDLE_TYPE_OPAQUE_WIN32_KMT_BIT};
+    const auto get_fence = reinterpret_cast<PFN_vkGetPhysicalDeviceExternalFencePropertiesKHR>(
+        gipa(instance, commands[1]));
+    for (const auto handle_type : fence_types) {
+        VkBaseInStructure in_tail{VK_STRUCTURE_TYPE_APPLICATION_INFO, nullptr};
+        VkBaseOutStructure out_tail{VK_STRUCTURE_TYPE_APPLICATION_INFO, nullptr};
+        VkPhysicalDeviceExternalFenceInfo info{};
+        info.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_FENCE_INFO;
+        info.pNext = &in_tail;
+        info.handleType = handle_type;
+        VkExternalFenceProperties out{};
+        out.sType = VK_STRUCTURE_TYPE_EXTERNAL_FENCE_PROPERTIES;
+        out.pNext = &out_tail;
+        out.exportFromImportedHandleTypes = 0xffffffffu;
+        out.compatibleHandleTypes = 0xffffffffu;
+        out.externalFenceFeatures = 0xffffffffu;
+        get_fence(physical, &info, &out);
+        assert(info.pNext == &in_tail && out.sType == VK_STRUCTURE_TYPE_EXTERNAL_FENCE_PROPERTIES &&
+            out.pNext == &out_tail && in_tail.sType == VK_STRUCTURE_TYPE_APPLICATION_INFO &&
+            out_tail.sType == VK_STRUCTURE_TYPE_APPLICATION_INFO);
+        assert(!out.exportFromImportedHandleTypes && !out.compatibleHandleTypes &&
+            !out.externalFenceFeatures);
+    }
+
+    const VkExternalSemaphoreHandleTypeFlagBits semaphore_types[] = {
+        VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_WIN32_BIT,
+        VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_WIN32_KMT_BIT,
+        VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_D3D12_FENCE_BIT};
+    const auto get_semaphore = reinterpret_cast<PFN_vkGetPhysicalDeviceExternalSemaphorePropertiesKHR>(
+        gipa(instance, commands[2]));
+    for (const auto handle_type : semaphore_types) {
+        VkBaseInStructure in_tail{VK_STRUCTURE_TYPE_APPLICATION_INFO, nullptr};
+        VkBaseOutStructure out_tail{VK_STRUCTURE_TYPE_APPLICATION_INFO, nullptr};
+        VkPhysicalDeviceExternalSemaphoreInfo info{};
+        info.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_SEMAPHORE_INFO;
+        info.pNext = &in_tail;
+        info.handleType = handle_type;
+        VkExternalSemaphoreProperties out{};
+        out.sType = VK_STRUCTURE_TYPE_EXTERNAL_SEMAPHORE_PROPERTIES;
+        out.pNext = &out_tail;
+        out.exportFromImportedHandleTypes = 0xffffffffu;
+        out.compatibleHandleTypes = 0xffffffffu;
+        out.externalSemaphoreFeatures = 0xffffffffu;
+        get_semaphore(physical, &info, &out);
+        assert(info.pNext == &in_tail && out.sType == VK_STRUCTURE_TYPE_EXTERNAL_SEMAPHORE_PROPERTIES &&
+            out.pNext == &out_tail && in_tail.sType == VK_STRUCTURE_TYPE_APPLICATION_INFO &&
+            out_tail.sType == VK_STRUCTURE_TYPE_APPLICATION_INFO);
+        assert(!out.exportFromImportedHandleTypes && !out.compatibleHandleTypes &&
+            !out.externalSemaphoreFeatures);
+    }
+
+    const auto get_image = reinterpret_cast<PFN_vkGetPhysicalDeviceImageFormatProperties2KHR>(
+        gipa(instance, "vkGetPhysicalDeviceImageFormatProperties2KHR"));
+    assert(get_image);
+    VkPhysicalDeviceImageFormatInfo2 image_info{};
+    image_info.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_FORMAT_INFO_2;
+    image_info.format = VK_FORMAT_R8_UNORM;
+    image_info.type = VK_IMAGE_TYPE_2D;
+    image_info.tiling = VK_IMAGE_TILING_LINEAR;
+    image_info.usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+    VkBaseOutStructure ordinary_tail{VK_STRUCTURE_TYPE_APPLICATION_INFO, nullptr};
+    VkImageFormatProperties2 image_out{};
+    image_out.sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_PROPERTIES_2;
+    image_out.pNext = &ordinary_tail;
+    assert(get_image(physical, &image_info, &image_out) == VK_SUCCESS);
+    assert(image_out.sType == VK_STRUCTURE_TYPE_IMAGE_FORMAT_PROPERTIES_2 &&
+        image_out.pNext == &ordinary_tail && ordinary_tail.sType == VK_STRUCTURE_TYPE_APPLICATION_INFO &&
+        image_out.imageFormatProperties.maxExtent.width == osvgpu_wddm_max_buffer_bytes &&
+        image_out.imageFormatProperties.maxExtent.height == osvgpu_wddm_max_buffer_bytes &&
+        image_out.imageFormatProperties.maxMipLevels == 1 &&
+        image_out.imageFormatProperties.sampleCounts == VK_SAMPLE_COUNT_1_BIT);
+
+    VkBaseInStructure zero_input_tail{VK_STRUCTURE_TYPE_APPLICATION_INFO, nullptr};
+    VkPhysicalDeviceExternalImageFormatInfo external_image_info{};
+    external_image_info.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_IMAGE_FORMAT_INFO;
+    external_image_info.pNext = &zero_input_tail;
+    external_image_info.handleType = static_cast<VkExternalMemoryHandleTypeFlagBits>(0);
+    image_info.pNext = &external_image_info;
+    VkBaseOutStructure zero_image_tail{VK_STRUCTURE_TYPE_APPLICATION_INFO, nullptr};
+    VkExternalImageFormatProperties zero_external_out{};
+    zero_external_out.sType = VK_STRUCTURE_TYPE_EXTERNAL_IMAGE_FORMAT_PROPERTIES;
+    zero_external_out.pNext = &zero_image_tail;
+    zero_external_out.externalMemoryProperties.externalMemoryFeatures = 0xffffffffu;
+    zero_external_out.externalMemoryProperties.exportFromImportedHandleTypes = 0xffffffffu;
+    zero_external_out.externalMemoryProperties.compatibleHandleTypes = 0x55u;
+    image_out = {};
+    image_out.sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_PROPERTIES_2;
+    image_out.pNext = &zero_external_out;
+    assert(get_image(physical, &image_info, &image_out) == VK_SUCCESS);
+    assert(image_info.pNext == &external_image_info && external_image_info.pNext == &zero_input_tail &&
+        image_out.sType == VK_STRUCTURE_TYPE_IMAGE_FORMAT_PROPERTIES_2 &&
+        image_out.pNext == &zero_external_out && zero_external_out.sType ==
+            VK_STRUCTURE_TYPE_EXTERNAL_IMAGE_FORMAT_PROPERTIES &&
+        zero_external_out.pNext == &zero_image_tail && zero_image_tail.sType ==
+            VK_STRUCTURE_TYPE_APPLICATION_INFO &&
+        image_out.imageFormatProperties.maxExtent.width == osvgpu_wddm_max_buffer_bytes);
+    assert(zero_external_out.externalMemoryProperties.externalMemoryFeatures == 0xffffffffu &&
+        zero_external_out.externalMemoryProperties.exportFromImportedHandleTypes == 0xffffffffu &&
+        zero_external_out.externalMemoryProperties.compatibleHandleTypes == 0x55u);
+
+    for (const auto handle_type : memory_types) {
+        external_image_info.handleType = handle_type;
+        image_out = {};
+        image_out.sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_PROPERTIES_2;
+        image_out.pNext = &zero_external_out;
+        image_out.imageFormatProperties.maxExtent = {9, 8, 7};
+        zero_external_out.externalMemoryProperties.externalMemoryFeatures = 0xffffffffu;
+        zero_external_out.externalMemoryProperties.exportFromImportedHandleTypes = 0xffffffffu;
+        zero_external_out.externalMemoryProperties.compatibleHandleTypes = 0;
+        assert(get_image(physical, &image_info, &image_out) == VK_ERROR_FORMAT_NOT_SUPPORTED);
+        assert(image_info.pNext == &external_image_info && external_image_info.pNext == &zero_input_tail &&
+            image_out.sType == VK_STRUCTURE_TYPE_IMAGE_FORMAT_PROPERTIES_2 &&
+            image_out.pNext == &zero_external_out && zero_external_out.pNext == &zero_image_tail &&
+            zero_external_out.sType == VK_STRUCTURE_TYPE_EXTERNAL_IMAGE_FORMAT_PROPERTIES &&
+            zero_image_tail.sType == VK_STRUCTURE_TYPE_APPLICATION_INFO &&
+            image_out.imageFormatProperties.maxExtent.width == 0 &&
+            image_out.imageFormatProperties.maxExtent.height == 0 &&
+            image_out.imageFormatProperties.maxExtent.depth == 0 &&
+            image_out.imageFormatProperties.maxMipLevels == 0 &&
+            image_out.imageFormatProperties.maxArrayLayers == 0 &&
+            image_out.imageFormatProperties.sampleCounts == 0 &&
+            image_out.imageFormatProperties.maxResourceSize == 0);
+        assert(zero_external_out.externalMemoryProperties.externalMemoryFeatures == 0 &&
+            zero_external_out.externalMemoryProperties.exportFromImportedHandleTypes == 0 &&
+            zero_external_out.externalMemoryProperties.compatibleHandleTypes ==
+                static_cast<VkExternalMemoryHandleTypeFlags>(handle_type));
+    }
+
+    image_info.pNext = nullptr;
+    image_info.format = VK_FORMAT_R8G8B8A8_UNORM;
+    image_out = {};
+    image_out.sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_PROPERTIES_2;
+    image_out.pNext = &ordinary_tail;
+    assert(get_image(physical, &image_info, &image_out) == VK_ERROR_FORMAT_NOT_SUPPORTED);
+    assert(image_out.sType == VK_STRUCTURE_TYPE_IMAGE_FORMAT_PROPERTIES_2 &&
+        image_out.pNext == &ordinary_tail && ordinary_tail.sType == VK_STRUCTURE_TYPE_APPLICATION_INFO &&
+        image_out.imageFormatProperties.maxExtent.width == 0 &&
+        image_out.imageFormatProperties.maxExtent.height == 0 &&
+        image_out.imageFormatProperties.maxExtent.depth == 0 &&
+        image_out.imageFormatProperties.maxMipLevels == 0 &&
+        image_out.imageFormatProperties.maxArrayLayers == 0 &&
+        image_out.imageFormatProperties.sampleCounts == 0 &&
+        image_out.imageFormatProperties.maxResourceSize == 0);
+    std::puts("PASS fixture-only external buffer/fence/semaphore dispatch: valid handle types, conservative masks, output fields and pNext preservation");
+    std::puts("PASS fixture-only external image-format query: ordinary/zero-handle support, unsupported external masks, invalid format and chain preservation");
+}
+
 struct discovery_thread_args {
     VkInstance instance;
     PFN_vkEnumeratePhysicalDevices enumerate;
@@ -5051,7 +5379,17 @@ int main()
     const auto set_backend = reinterpret_cast<void (WINAPI *)(
         VkInstance, const osvgpu_vulkan_discovery_backend *)>(
         reinterpret_cast<void *>(GetProcAddress(module, "osvgpu_vulkan_set_discovery_backend")));
-    assert(probe && gipa && set_backend);
+    const auto get_properties2_for_test = reinterpret_cast<test_properties2_fn>(
+        reinterpret_cast<void *>(GetProcAddress(module, "osvgpu_vulkan_test_get_properties2")));
+    const auto enable_external_fixture = reinterpret_cast<enable_external_fixture_fn>(
+        reinterpret_cast<void *>(GetProcAddress(module,
+            "osvgpu_vulkan_test_enable_external_capabilities")));
+    const auto pdpa = reinterpret_cast<physical_device_proc_addr_fn>(
+        reinterpret_cast<void *>(GetProcAddress(module, "vk_icdGetPhysicalDeviceProcAddr")));
+    assert(probe && gipa && set_backend && get_properties2_for_test &&
+        enable_external_fixture && pdpa);
+    test_stable_physical_device_identity(gipa, set_backend, get_properties2_for_test,
+        enable_external_fixture);
     test_debug_utils_lifecycle(gipa);
     test_debug_utils_object_metadata(gipa, set_backend);
     test_debug_utils_queue_labels(gipa, set_backend);
@@ -5136,6 +5474,8 @@ int main()
     physical_count = 1;
     assert(adapter_devices(instance, luid, &physical_count, &physical) == VK_SUCCESS &&
         physical_count == 1 && physical && valid_loader_magic_value(physical));
+    test_external_capability_handlers(instance, physical, gipa, pdpa,
+        enable_external_fixture);
     VkPhysicalDevice generic_physical{};
     physical_count = 1;
     assert(enumerate(instance, &physical_count, &generic_physical) == VK_SUCCESS &&

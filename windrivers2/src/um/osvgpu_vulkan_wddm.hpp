@@ -11,6 +11,10 @@ struct osvgpu_vulkan_discovery_backend {
     void *context;
     bool (*adapter_at)(void *, uint32_t, LUID *, bool *, bool *);
     NTSTATUS (*probe)(void *, LUID);
+    // Optional stable identity source. The LUID remains a separate runtime
+    // identifier and must never be used to synthesize either UUID.
+    bool (*identity)(void *, LUID, unsigned char device_uuid[16],
+        unsigned char driver_uuid[16]);
 };
 
 struct osvgpu_wddm_calls {

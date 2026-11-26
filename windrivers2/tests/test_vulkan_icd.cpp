@@ -212,10 +212,16 @@ int main(int argc, char **argv)
         CHECK(!gipa(instance, "vkGetPhysicalDeviceProperties2KHR"));
         CHECK(!gipa(instance, "vkEnumeratePhysicalDeviceGroupsKHR"));
         CHECK(!gipa(instance, "vkGetPhysicalDeviceToolPropertiesEXT"));
+        CHECK(!gipa(instance, "vkGetPhysicalDeviceExternalBufferPropertiesKHR"));
+        CHECK(!gipa(instance, "vkGetPhysicalDeviceExternalFencePropertiesKHR"));
+        CHECK(!gipa(instance, "vkGetPhysicalDeviceExternalSemaphorePropertiesKHR"));
         const auto pdpa = GET(vk_icdGetPhysicalDeviceProcAddr, nullptr,
                               "vk_icdGetPhysicalDeviceProcAddr");
         CHECK(pdpa && !pdpa(instance, "vkGetPhysicalDeviceProperties2"));
         CHECK(!pdpa(instance, "vkGetPhysicalDeviceProperties2KHR"));
+        CHECK(!pdpa(instance, "vkGetPhysicalDeviceExternalBufferPropertiesKHR"));
+        CHECK(!pdpa(instance, "vkGetPhysicalDeviceExternalFencePropertiesKHR"));
+        CHECK(!pdpa(instance, "vkGetPhysicalDeviceExternalSemaphorePropertiesKHR"));
 #ifdef _WIN32
         const auto enumerate_adapter = GET(vk_icdEnumerateAdapterPhysicalDevices, nullptr,
                                            "vk_icdEnumerateAdapterPhysicalDevices");
@@ -265,6 +271,12 @@ int main(int argc, char **argv)
         KHR_GET(vkGetPhysicalDeviceQueueFamilyProperties2KHR);
         KHR_GET(vkGetPhysicalDeviceMemoryProperties2KHR);
         KHR_GET(vkGetPhysicalDeviceSparseImageFormatProperties2KHR);
+        CHECK(!GET(vkGetPhysicalDeviceExternalBufferPropertiesKHR, instance,
+                   "vkGetPhysicalDeviceExternalBufferPropertiesKHR"));
+        CHECK(!GET(vkGetPhysicalDeviceExternalFencePropertiesKHR, instance,
+                   "vkGetPhysicalDeviceExternalFencePropertiesKHR"));
+        CHECK(!GET(vkGetPhysicalDeviceExternalSemaphorePropertiesKHR, instance,
+                   "vkGetPhysicalDeviceExternalSemaphorePropertiesKHR"));
         CHECK(!GET(vkGetPhysicalDeviceFeatures2, instance, "vkGetPhysicalDeviceFeatures2"));
         CHECK(!GET(vkGetPhysicalDeviceProperties2, instance, "vkGetPhysicalDeviceProperties2"));
 #undef KHR_GET
@@ -357,6 +369,42 @@ int main(int argc, char **argv)
         group_count = 1;
         CHECK(enumerate_groups(instance, &group_count, &group) == VK_SUCCESS && group_count == 0);
         CHECK(group.sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_GROUP_PROPERTIES);
+        destroy(instance, nullptr);
+        instance = nullptr;
+        const char *capability_names[] = {
+            VK_KHR_EXTERNAL_MEMORY_CAPABILITIES_EXTENSION_NAME,
+            VK_KHR_EXTERNAL_FENCE_CAPABILITIES_EXTENSION_NAME,
+            VK_KHR_EXTERNAL_SEMAPHORE_CAPABILITIES_EXTENSION_NAME};
+        const char *capability_commands[] = {
+            "vkGetPhysicalDeviceExternalBufferPropertiesKHR",
+            "vkGetPhysicalDeviceExternalFencePropertiesKHR",
+            "vkGetPhysicalDeviceExternalSemaphorePropertiesKHR"};
+        const char *core_commands[] = {
+            "vkGetPhysicalDeviceExternalBufferProperties",
+            "vkGetPhysicalDeviceExternalFenceProperties",
+            "vkGetPhysicalDeviceExternalSemaphoreProperties"};
+        info.enabledExtensionCount = 1;
+        info.ppEnabledExtensionNames = &properties2;
+        CHECK(create(&info, nullptr, &instance) == VK_SUCCESS && instance);
+        for (uint32_t enabled = 0; enabled < 3; ++enabled) {
+            VkInstance rejected{};
+            info.enabledExtensionCount = 1;
+            info.ppEnabledExtensionNames = &capability_names[enabled];
+            CHECK(create(&info, nullptr, &rejected) == VK_ERROR_EXTENSION_NOT_PRESENT && !rejected);
+            const char *enabled_extensions[] = {
+                VK_KHR_GET_PHYSICAL_DEVICE_PROPERTIES_2_EXTENSION_NAME,
+                capability_names[enabled]};
+            info.enabledExtensionCount = 2;
+            info.ppEnabledExtensionNames = enabled_extensions;
+            CHECK(create(&info, nullptr, &rejected) == VK_ERROR_EXTENSION_NOT_PRESENT && !rejected);
+            for (uint32_t command = 0; command < 3; ++command) {
+                const auto from_gipa = gipa(instance, capability_commands[command]);
+                const auto from_pdpa = pdpa(instance, capability_commands[command]);
+                CHECK(!from_gipa && !from_pdpa);
+                CHECK(!gipa(instance, core_commands[command]));
+                CHECK(!pdpa(instance, core_commands[command]));
+            }
+        }
         destroy(instance, nullptr);
         info.enabledExtensionCount = 0;
         info.ppEnabledExtensionNames = nullptr;

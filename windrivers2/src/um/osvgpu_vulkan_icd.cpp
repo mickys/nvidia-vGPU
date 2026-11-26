@@ -36,6 +36,9 @@ struct VkPhysicalDevice_T {
     std::atomic<bool> published;
     uint64_t seen_generation;
     uint64_t pending_generation;
+    unsigned char device_uuid[VK_UUID_SIZE];
+    unsigned char driver_uuid[VK_UUID_SIZE];
+    bool stable_identity_valid;
 #ifdef _WIN32
     LUID luid;
 #endif
@@ -49,6 +52,9 @@ struct VkInstance_T {
     bool debug_utils_enabled;
     bool properties2_enabled;
     bool device_group_creation_enabled;
+    bool external_memory_capabilities_enabled;
+    bool external_fence_capabilities_enabled;
+    bool external_semaphore_capabilities_enabled;
     std::atomic<bool> tooling_info_available;
     VkPhysicalDevice_T **physical_devices;
     uint32_t physical_count;
@@ -693,6 +699,9 @@ static VKAPI_ATTR VkResult VKAPI_CALL enumerate_instance_extensions(
 {
     if (layer)
         return VK_ERROR_LAYER_NOT_PRESENT;
+    // The implementation has no production source for Vulkan's stable
+    // per-adapter deviceUUID yet. Keep the three extensions unavailable
+    // until that identity can be obtained and validated across reboots.
     constexpr uint32_t extension_count = 2;
     if (!out) {
         *count = extension_count;
@@ -1431,6 +1440,9 @@ static VkResult create_instance_internal(const VkInstanceCreateInfo *info,
         return VK_ERROR_LAYER_NOT_PRESENT;
     bool properties2_enabled = false;
     bool device_group_creation_enabled = false;
+    bool external_memory_capabilities_enabled = false;
+    bool external_fence_capabilities_enabled = false;
+    bool external_semaphore_capabilities_enabled = false;
     bool debug_utils_enabled = false;
     for (uint32_t i = 0; i < info->enabledExtensionCount; ++i) {
         if (!info->ppEnabledExtensionNames || !info->ppEnabledExtensionNames[i])
@@ -1440,12 +1452,25 @@ static VkResult create_instance_internal(const VkInstanceCreateInfo *info,
             properties2_enabled = true;
         else if (!std::strcmp(name, VK_KHR_DEVICE_GROUP_CREATION_EXTENSION_NAME))
             device_group_creation_enabled = true;
+        else if (!std::strcmp(name, VK_KHR_EXTERNAL_MEMORY_CAPABILITIES_EXTENSION_NAME))
+            external_memory_capabilities_enabled = true;
+        else if (!std::strcmp(name, VK_KHR_EXTERNAL_FENCE_CAPABILITIES_EXTENSION_NAME))
+            external_fence_capabilities_enabled = true;
+        else if (!std::strcmp(name, VK_KHR_EXTERNAL_SEMAPHORE_CAPABILITIES_EXTENSION_NAME))
+            external_semaphore_capabilities_enabled = true;
         else if (fixture_enable_debug_utils &&
             !std::strcmp(name, VK_EXT_DEBUG_UTILS_EXTENSION_NAME))
             debug_utils_enabled = true;
         else
             return VK_ERROR_EXTENSION_NOT_PRESENT;
     }
+    // The ICD profile is Vulkan 1.0, so each promoted capability extension
+    // requires its Vulkan 1.0 dependency to be explicitly enabled.
+    // Their identities are currently fixture-only; extension enumeration is
+    // the public qualification gate until production provides stable UUIDs.
+    if (external_memory_capabilities_enabled || external_fence_capabilities_enabled ||
+        external_semaphore_capabilities_enabled)
+        return VK_ERROR_EXTENSION_NOT_PRESENT;
     if (info->flags)
         return VK_ERROR_INITIALIZATION_FAILED;
 
@@ -1472,6 +1497,9 @@ static VkResult create_instance_internal(const VkInstanceCreateInfo *info,
 #endif
     instance->properties2_enabled = properties2_enabled;
     instance->device_group_creation_enabled = device_group_creation_enabled;
+    instance->external_memory_capabilities_enabled = external_memory_capabilities_enabled;
+    instance->external_fence_capabilities_enabled = external_fence_capabilities_enabled;
+    instance->external_semaphore_capabilities_enabled = external_semaphore_capabilities_enabled;
     if (allocator)
         instance->allocator = *allocator;
     auto **callback_link = &instance->instance_debug_utils_callbacks;
@@ -1506,7 +1534,7 @@ static VkResult create_instance_internal(const VkInstanceCreateInfo *info,
     CreateDXGIFactory1(IID_IDXGIFactory1, reinterpret_cast<void **>(&instance->factory));
     if (instance->factory) instance->factory_generation = 1;
 #ifdef OSVGPU_ENABLE_PUBLIC_WDDM_DISCOVERY
-    instance->discovery_backend = {instance, production_adapter_at, production_probe};
+    instance->discovery_backend = {instance, production_adapter_at, production_probe, nullptr};
     instance->has_discovery_backend = true;
 #endif
 #endif
@@ -1826,6 +1854,24 @@ static VkResult add_discovered_luid(VkInstance instance, LUID luid,
     set_loader_magic_value(physical);
     physical->instance = instance;
     physical->luid = luid;
+    if (instance->discovery_backend.identity) {
+        unsigned char device_uuid[VK_UUID_SIZE]{};
+        unsigned char driver_uuid[VK_UUID_SIZE]{};
+        if (instance->discovery_backend.identity(instance->discovery_backend.context, luid,
+                device_uuid, driver_uuid)) {
+            unsigned char device_or = 0;
+            unsigned char driver_or = 0;
+            for (uint32_t i = 0; i < VK_UUID_SIZE; ++i) {
+                device_or |= device_uuid[i];
+                driver_or |= driver_uuid[i];
+            }
+            if (device_or && driver_or) {
+                std::memcpy(physical->device_uuid, device_uuid, VK_UUID_SIZE);
+                std::memcpy(physical->driver_uuid, driver_uuid, VK_UUID_SIZE);
+                physical->stable_identity_valid = true;
+            }
+        }
+    }
     physical->pending_generation = generation;
     instance->physical_devices[instance->physical_count++] = physical;
     return VK_SUCCESS;
@@ -5884,8 +5930,86 @@ static VKAPI_ATTR VkResult VKAPI_CALL create_device(
 static VKAPI_ATTR void VKAPI_CALL get_features2(VkPhysicalDevice device, VkPhysicalDeviceFeatures2 *out)
 { get_features(device, &out->features); }
 
+static void get_unsupported_external_memory_properties(
+    VkExternalMemoryHandleTypeFlagBits handle_type, VkExternalMemoryProperties *out)
+{
+    out->externalMemoryFeatures = 0;
+    out->exportFromImportedHandleTypes = 0;
+    // The Vulkan contract requires the queried memory handle type in this
+    // compatibility mask even when no import/export feature is supported.
+    out->compatibleHandleTypes = static_cast<VkExternalMemoryHandleTypeFlags>(handle_type);
+}
+
+static VKAPI_ATTR void VKAPI_CALL get_external_buffer_properties(
+    VkPhysicalDevice physical, const VkPhysicalDeviceExternalBufferInfo *info,
+    VkExternalBufferProperties *out)
+{
+    (void)physical;
+    get_unsupported_external_memory_properties(info->handleType,
+        &out->externalMemoryProperties);
+}
+
+static VKAPI_ATTR void VKAPI_CALL get_external_fence_properties(
+    VkPhysicalDevice physical, const VkPhysicalDeviceExternalFenceInfo *,
+    VkExternalFenceProperties *out)
+{
+    (void)physical;
+    out->exportFromImportedHandleTypes = 0;
+    out->compatibleHandleTypes = 0;
+    out->externalFenceFeatures = 0;
+}
+
+static VKAPI_ATTR void VKAPI_CALL get_external_semaphore_properties(
+    VkPhysicalDevice physical, const VkPhysicalDeviceExternalSemaphoreInfo *,
+    VkExternalSemaphoreProperties *out)
+{
+    (void)physical;
+    out->exportFromImportedHandleTypes = 0;
+    out->compatibleHandleTypes = 0;
+    out->externalSemaphoreFeatures = 0;
+}
+
+#if defined(OSVGPU_WDDM_FIXTURE)
+extern "C" ICD_EXPORT VkResult WINAPI osvgpu_vulkan_test_enable_external_capabilities(
+    VkInstance instance, VkPhysicalDevice physical)
+{
+    if (!instance || !owns_physical(physical) || physical->instance != instance ||
+        !physical->stable_identity_valid)
+        return VK_ERROR_INITIALIZATION_FAILED;
+    instance->external_memory_capabilities_enabled = true;
+    instance->external_fence_capabilities_enabled = true;
+    instance->external_semaphore_capabilities_enabled = true;
+    return VK_SUCCESS;
+}
+#endif
+
 static VKAPI_ATTR void VKAPI_CALL get_properties2(VkPhysicalDevice device, VkPhysicalDeviceProperties2 *out)
-{ get_properties(device, &out->properties); }
+{
+    get_properties(device, &out->properties);
+    if (!owns_physical(device)) return;
+    for (auto *chain = static_cast<VkBaseOutStructure *>(out->pNext); chain;
+         chain = chain->pNext) {
+        if (chain->sType != VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES) continue;
+        auto *identity = reinterpret_cast<VkPhysicalDeviceIDProperties *>(chain);
+        if (device->stable_identity_valid) {
+            std::memcpy(identity->deviceUUID, device->device_uuid, VK_UUID_SIZE);
+            std::memcpy(identity->driverUUID, device->driver_uuid, VK_UUID_SIZE);
+        }
+#ifdef _WIN32
+        std::memcpy(identity->deviceLUID, &device->luid, sizeof(identity->deviceLUID));
+        identity->deviceNodeMask = 1;
+        identity->deviceLUIDValid = VK_TRUE;
+#endif
+    }
+}
+
+#if defined(OSVGPU_WDDM_FIXTURE)
+// Fixture-only access validates identity-chain handling without making the
+// gated Vulkan extension or command visible to applications.
+extern "C" ICD_EXPORT void WINAPI osvgpu_vulkan_test_get_properties2(
+    VkPhysicalDevice device, VkPhysicalDeviceProperties2 *out)
+{ get_properties2(device, out); }
+#endif
 
 static VKAPI_ATTR void VKAPI_CALL get_format_properties2(
     VkPhysicalDevice device, VkFormat format, VkFormatProperties2 *out)
@@ -5895,6 +6019,27 @@ static VKAPI_ATTR VkResult VKAPI_CALL get_image_format_properties2(
     VkPhysicalDevice device, const VkPhysicalDeviceImageFormatInfo2 *info,
     VkImageFormatProperties2 *out)
 {
+    const VkPhysicalDeviceExternalImageFormatInfo *external_info = nullptr;
+    for (auto *chain = static_cast<const VkBaseInStructure *>(info->pNext); chain;
+         chain = chain->pNext) {
+        if (chain->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_IMAGE_FORMAT_INFO) {
+            external_info = reinterpret_cast<const VkPhysicalDeviceExternalImageFormatInfo *>(chain);
+            break;
+        }
+    }
+    if (external_info && external_info->handleType != 0) {
+        for (auto *chain = static_cast<VkBaseOutStructure *>(out->pNext); chain;
+             chain = chain->pNext) {
+            if (chain->sType == VK_STRUCTURE_TYPE_EXTERNAL_IMAGE_FORMAT_PROPERTIES) {
+                auto *external_out = reinterpret_cast<VkExternalImageFormatProperties *>(chain);
+                get_unsupported_external_memory_properties(external_info->handleType,
+                    &external_out->externalMemoryProperties);
+                break;
+            }
+        }
+        out->imageFormatProperties = {};
+        return VK_ERROR_FORMAT_NOT_SUPPORTED;
+    }
     return get_image_format_properties(device, info->format, info->type, info->tiling,
                                        info->usage, info->flags, &out->imageFormatProperties);
 }
@@ -6108,6 +6253,13 @@ vk_icdGetPhysicalDeviceProcAddr(VkInstance instance, const char *name)
         PDPROC(vkGetPhysicalDeviceMemoryProperties2KHR, get_memory_properties2);
         PDPROC(vkGetPhysicalDeviceSparseImageFormatProperties2KHR, get_sparse_image_format_properties2);
     }
+    if (instance->external_memory_capabilities_enabled)
+        PDPROC(vkGetPhysicalDeviceExternalBufferPropertiesKHR, get_external_buffer_properties);
+    if (instance->external_fence_capabilities_enabled)
+        PDPROC(vkGetPhysicalDeviceExternalFencePropertiesKHR, get_external_fence_properties);
+    if (instance->external_semaphore_capabilities_enabled)
+        PDPROC(vkGetPhysicalDeviceExternalSemaphorePropertiesKHR,
+            get_external_semaphore_properties);
     // VK_EXT_tooling_info is a device extension. Its physical-device command is
     // eligible only after a device supporting it is enumerated and properties2 is enabled.
     if (instance->properties2_enabled &&
