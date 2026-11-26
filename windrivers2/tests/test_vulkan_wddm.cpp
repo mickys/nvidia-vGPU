@@ -27,6 +27,10 @@ extern "C" VKAPI_ATTR void VKAPI_CALL osvgpu_vulkan_fixture_cmd_copy_image2(
     VkCommandBuffer, const VkCopyImageInfo2 *);
 extern "C" VKAPI_ATTR void VKAPI_CALL osvgpu_vulkan_fixture_cmd_copy_image2_khr(
     VkCommandBuffer, const VkCopyImageInfo2KHR *);
+extern "C" VKAPI_ATTR void VKAPI_CALL osvgpu_vulkan_fixture_cmd_blit_image2(
+    VkCommandBuffer, const VkBlitImageInfo2 *);
+extern "C" VKAPI_ATTR void VKAPI_CALL osvgpu_vulkan_fixture_cmd_blit_image2_khr(
+    VkCommandBuffer, const VkBlitImageInfo2KHR *);
 extern "C" void osvgpu_vulkan_fixture_fail_semaphore_allocation_after(int);
 extern "C" void osvgpu_vulkan_fixture_fail_command_allocation_after(int);
 extern "C" void osvgpu_vulkan_fixture_fail_submit_allocation_after(int);
@@ -232,7 +236,7 @@ struct api_resource { D3DKMT_HANDLE handle; unsigned char *backing; UINT bytes; 
 static api_resource api_resources[64];
 static UINT api_resource_count;
 struct api_expected_copy { UINT source_offset, destination_offset, bytes; };
-static api_expected_copy api_expected_copies[32];
+static api_expected_copy api_expected_copies[256];
 static UINT api_expected_copy_count, api_expected_copy_index;
 static bool copy2_payload_mode;
 struct copy2_payload_expectation {
@@ -6337,6 +6341,7 @@ static void test_public_linear_images(PFN_vkGetInstanceProcAddr gipa,
     const auto copy_image_to_buffer = reinterpret_cast<PFN_vkCmdCopyImageToBuffer>(
         gdpa(device, "vkCmdCopyImageToBuffer"));
     const auto copy_image = reinterpret_cast<PFN_vkCmdCopyImage>(gdpa(device, "vkCmdCopyImage"));
+    const auto blit_image = reinterpret_cast<PFN_vkCmdBlitImage>(gdpa(device, "vkCmdBlitImage"));
     assert(!gipa(instance, "vkCmdCopyBufferToImage2") &&
         !gipa(instance, "vkCmdCopyBufferToImage2KHR") &&
         !gipa(instance, "vkCmdCopyImageToBuffer2") &&
@@ -6354,11 +6359,11 @@ static void test_public_linear_images(PFN_vkGetInstanceProcAddr gipa,
         create_image_view && destroy_image_view &&
         get_image_req && bind_image && get_layout && create_pool && destroy_pool &&
         allocate_commands && free_commands && begin && end && reset && barrier &&
-        copy_buffer_to_image && copy_image_to_buffer && copy_image && get_queue && submit);
+        copy_buffer_to_image && copy_image_to_buffer && copy_image && blit_image && get_queue && submit);
     const char *core_names[] = {"vkCreateImage", "vkDestroyImage", "vkCreateImageView",
         "vkDestroyImageView", "vkGetImageMemoryRequirements",
         "vkBindImageMemory", "vkGetImageSubresourceLayout", "vkCmdCopyBufferToImage",
-        "vkCmdCopyImageToBuffer", "vkCmdCopyImage"};
+        "vkCmdCopyImageToBuffer", "vkCmdCopyImage", "vkCmdBlitImage"};
     for (const char *name : core_names) assert(gipa(instance, name) == gdpa(device, name));
 
     device_allocator_state image_allocator_state{};
@@ -6636,7 +6641,9 @@ static void test_public_linear_images(PFN_vkGetInstanceProcAddr gipa,
     buffer_info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
     VkBuffer source_buffer{}, destination_buffer{};
     assert(create_buffer(device, &buffer_info, nullptr, &source_buffer) == VK_SUCCESS && source_buffer);
-    assert(create_buffer(device, &buffer_info, nullptr, &destination_buffer) == VK_SUCCESS && destination_buffer);
+    VkBufferCreateInfo destination_buffer_info = buffer_info;
+    destination_buffer_info.size = 80;
+    assert(create_buffer(device, &destination_buffer_info, nullptr, &destination_buffer) == VK_SUCCESS && destination_buffer);
     VkMemoryRequirements source_buffer_req{}, destination_buffer_req{};
     get_buffer_req(device, source_buffer, &source_buffer_req);
     get_buffer_req(device, destination_buffer, &destination_buffer_req);
@@ -6923,6 +6930,7 @@ static void test_public_linear_images(PFN_vkGetInstanceProcAddr gipa,
     between_info.regionCount = 2;
     between_info.pRegions = between_regions;
     osvgpu_vulkan_fixture_cmd_copy_image2(command, &between_info);
+
     barrier_image(command, destination_image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
         VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_ACCESS_TRANSFER_WRITE_BIT,
         VK_ACCESS_TRANSFER_READ_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
@@ -7098,6 +7106,204 @@ static void test_public_linear_images(PFN_vkGetInstanceProcAddr gipa,
     }
     for (unsigned i = 40; i < 4096; ++i) assert(output[i] == 0xd3);
     unmap_memory(device, destination_buffer_memory);
+
+    // Run blits after the legacy image bytes and readback have been checked.
+    // The new output occupies only the expanded destination buffer tail.
+    api_expected_copy_count = 100;
+    api_expected_copy_index = 0;
+    for (unsigned pass = 0; pass < 3; ++pass) {
+        const bool flipped = pass != 1;
+        for (UINT y = 0; y < 4; ++y) for (UINT x = 0; x < 8; ++x) {
+            const UINT sx = flipped ? 3 - x / 2 : x / 2;
+            const UINT sy = y / 2;
+            api_expected_copies[pass * 32 + y * 8 + x] = {sy * 8 + sx, y * 8 + x, 1};
+        }
+    }
+    api_expected_copies[96] = {0, 40, 8};
+    api_expected_copies[97] = {8, 48, 8};
+    api_expected_copies[98] = {16, 56, 8};
+    api_expected_copies[99] = {24, 64, 8};
+    assert(reset(command, 0) == VK_SUCCESS && begin(command, &begin_info) == VK_SUCCESS);
+    barrier_image(command, destination_image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+        VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_ACCESS_TRANSFER_READ_BIT,
+        VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+        VK_PIPELINE_STAGE_TRANSFER_BIT);
+    VkImageBlit legacy_blit{};
+    legacy_blit.srcSubresource = legacy_blit.dstSubresource =
+        {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    legacy_blit.srcOffsets[0] = {4, 0, 0}; legacy_blit.srcOffsets[1] = {0, 2, 1};
+    legacy_blit.dstOffsets[0] = {0, 0, 0}; legacy_blit.dstOffsets[1] = {8, 4, 1};
+    blit_image(command, source_image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+        destination_image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &legacy_blit,
+        VK_FILTER_NEAREST);
+    legacy_blit.srcOffsets[0] = {-1, 0, 0};
+    VkImageBlit2 blit2_region{};
+    blit2_region.sType = VK_STRUCTURE_TYPE_IMAGE_BLIT_2;
+    blit2_region.srcSubresource = blit2_region.dstSubresource =
+        {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    blit2_region.srcOffsets[0] = {0, 0, 0}; blit2_region.srcOffsets[1] = {4, 2, 1};
+    blit2_region.dstOffsets[0] = {0, 0, 0}; blit2_region.dstOffsets[1] = {8, 4, 1};
+    VkBlitImageInfo2 blit2_info{};
+    blit2_info.sType = VK_STRUCTURE_TYPE_BLIT_IMAGE_INFO_2;
+    blit2_info.srcImage = source_image;
+    blit2_info.srcImageLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+    blit2_info.dstImage = destination_image;
+    blit2_info.dstImageLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    blit2_info.regionCount = 1; blit2_info.pRegions = &blit2_region;
+    blit2_info.filter = VK_FILTER_NEAREST;
+    osvgpu_vulkan_fixture_cmd_blit_image2(command, &blit2_info);
+    blit2_region.srcOffsets[1] = {0, 2, 1};
+    VkImageBlit2KHR blit2_khr_region{};
+    blit2_khr_region.sType = VK_STRUCTURE_TYPE_IMAGE_BLIT_2_KHR;
+    blit2_khr_region.srcSubresource = blit2_khr_region.dstSubresource =
+        {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    blit2_khr_region.srcOffsets[0] = {4, 0, 0}; blit2_khr_region.srcOffsets[1] = {0, 2, 1};
+    blit2_khr_region.dstOffsets[0] = {0, 0, 0}; blit2_khr_region.dstOffsets[1] = {8, 4, 1};
+    VkBlitImageInfo2KHR blit2_khr_info{};
+    blit2_khr_info.sType = VK_STRUCTURE_TYPE_BLIT_IMAGE_INFO_2_KHR;
+    blit2_khr_info.srcImage = source_image;
+    blit2_khr_info.srcImageLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+    blit2_khr_info.dstImage = destination_image;
+    blit2_khr_info.dstImageLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    blit2_khr_info.regionCount = 1; blit2_khr_info.pRegions = &blit2_khr_region;
+    blit2_khr_info.filter = VK_FILTER_NEAREST;
+    osvgpu_vulkan_fixture_cmd_blit_image2_khr(command, &blit2_khr_info);
+    blit2_khr_region.srcOffsets[0] = {-1, 0, 0};
+    barrier_image(command, destination_image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+        VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_ACCESS_TRANSFER_WRITE_BIT,
+        VK_ACCESS_TRANSFER_READ_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+        VK_PIPELINE_STAGE_TRANSFER_BIT);
+    VkBufferImageCopy blit_read{};
+    blit_read.bufferOffset = 40;
+    blit_read.bufferRowLength = 8;
+    blit_read.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    blit_read.imageExtent = {8, 4, 1};
+    copy_image_to_buffer(command, destination_image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+        destination_buffer, 1, &blit_read);
+    VkBufferMemoryBarrier blit_host_destination{};
+    blit_host_destination.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER;
+    blit_host_destination.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    blit_host_destination.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+    blit_host_destination.srcQueueFamilyIndex = blit_host_destination.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    blit_host_destination.buffer = destination_buffer;
+    blit_host_destination.size = VK_WHOLE_SIZE;
+    barrier(command, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT,
+        0, 0, nullptr, 1, &blit_host_destination, 0, nullptr);
+    assert(end(command) == VK_SUCCESS);
+    VkSubmitInfo blit_submit{};
+    blit_submit.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+    blit_submit.commandBufferCount = 1;
+    blit_submit.pCommandBuffers = &command;
+    assert(submit(queue, 1, &blit_submit, VK_NULL_HANDLE) == VK_SUCCESS &&
+        api_expected_copy_index == api_expected_copy_count);
+    assert(map_memory(device, destination_buffer_memory, 0, VK_WHOLE_SIZE, 0, &mapped) == VK_SUCCESS);
+    output = static_cast<unsigned char *>(mapped);
+    for (unsigned y = 0; y < 4; ++y) for (unsigned x = 0; x < 8; ++x) {
+        const unsigned sx = 3 - x / 2;
+        const unsigned sy = y / 2;
+        assert(output[40 + y * 8 + x] == static_cast<unsigned char>(((sy * 10 + sx) * 7 + 3) & 0xff));
+    }
+    for (unsigned i = 72; i < 4096; ++i) assert(output[i] == 0xd3);
+    unmap_memory(device, destination_buffer_memory);
+    std::puts("PASS nearest R8 blit scaling/flips, legacy/core/KHR snapshots, exact readback and guards");
+
+    // A separate readback observes a non-integral downscale with source Y
+    // and destination X reversed. Preserve the destination bytes outside it.
+    assert(reset(command, 0) == VK_SUCCESS && begin(command, &begin_info) == VK_SUCCESS);
+    barrier_image(command, destination_image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+        VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_ACCESS_TRANSFER_READ_BIT,
+        VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+        VK_PIPELINE_STAGE_TRANSFER_BIT);
+    VkImageBlit downscale{};
+    downscale.srcSubresource = downscale.dstSubresource =
+        {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    downscale.srcOffsets[0] = {0, 2, 0};
+    downscale.srcOffsets[1] = {4, 0, 1};
+    downscale.dstOffsets[0] = {3, 0, 0};
+    downscale.dstOffsets[1] = {0, 2, 1};
+    blit_image(command, source_image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+        destination_image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &downscale,
+        VK_FILTER_NEAREST);
+    barrier_image(command, destination_image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+        VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_ACCESS_TRANSFER_WRITE_BIT,
+        VK_ACCESS_TRANSFER_READ_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+        VK_PIPELINE_STAGE_TRANSFER_BIT);
+    blit_read.imageExtent = {8, 4, 1};
+    copy_image_to_buffer(command, destination_image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+        destination_buffer, 1, &blit_read);
+    barrier(command, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT,
+        0, 0, nullptr, 1, &blit_host_destination, 0, nullptr);
+    const UINT downscale_source_x[] = {0, 2, 3};
+    api_expected_copy_count = 10;
+    api_expected_copy_index = 0;
+    for (UINT y = 0; y < 2; ++y)
+        for (UINT x = 0; x < 3; ++x)
+            api_expected_copies[y * 3 + x] = {(1 - y) * 8 + downscale_source_x[x],
+                y * 8 + 2 - x, 1};
+    for (UINT y = 0; y < 4; ++y)
+        api_expected_copies[6 + y] = {y * 8, 40 + y * 8, 8};
+    assert(end(command) == VK_SUCCESS);
+    assert(submit(queue, 1, &blit_submit, VK_NULL_HANDLE) == VK_SUCCESS &&
+        api_expected_copy_index == api_expected_copy_count);
+    assert(map_memory(device, destination_buffer_memory, 0, VK_WHOLE_SIZE, 0, &mapped) == VK_SUCCESS);
+    output = static_cast<unsigned char *>(mapped);
+    for (unsigned y = 0; y < 4; ++y) for (unsigned x = 0; x < 8; ++x) {
+        const bool downscaled = y < 2 && x < 3;
+        const unsigned sx = downscaled ? downscale_source_x[2 - x] : 3 - x / 2;
+        const unsigned sy = downscaled ? 1 - y : y / 2;
+        assert(output[40 + y * 8 + x] == static_cast<unsigned char>(((sy * 10 + sx) * 7 + 3) & 0xff));
+    }
+    for (unsigned i = 72; i < 4096; ++i) assert(output[i] == 0xd3);
+    unmap_memory(device, destination_buffer_memory);
+    std::puts("PASS nearest R8 blit non-integral downscale and reversed source Y/destination X");
+
+    // Each adapter allocation and the saved command storage must unwind on failure.
+    blit2_region.srcOffsets[1] = {4, 2, 1};
+    for (int alias = 0; alias < 2; ++alias) {
+        for (int failure = 0; failure < 3; ++failure) {
+            assert(reset(command, 0) == VK_SUCCESS && begin(command, &begin_info) == VK_SUCCESS);
+            const UINT allocated = image_allocator_state.allocated;
+            const UINT freed = image_allocator_state.freed;
+            device_allocation_fail_countdown = failure;
+            if (alias) osvgpu_vulkan_fixture_cmd_blit_image2_khr(command, &blit2_info);
+            else osvgpu_vulkan_fixture_cmd_blit_image2(command, &blit2_info);
+            device_allocation_fail_countdown = -1;
+            assert(end(command) == VK_ERROR_OUT_OF_HOST_MEMORY);
+            const UINT before = api_expected_copy_index;
+            assert(submit(queue, 1, &blit_submit, VK_NULL_HANDLE) ==
+                VK_ERROR_INITIALIZATION_FAILED && api_expected_copy_index == before);
+            assert(reset(command, 0) == VK_SUCCESS);
+            assert(image_allocator_state.allocated - allocated ==
+                image_allocator_state.freed - freed + 1);
+        }
+    }
+
+    // Reject out-of-bounds endpoints and same-image overlap while recording.
+    assert(reset(command, 0) == VK_SUCCESS && begin(command, &begin_info) == VK_SUCCESS);
+    VkImageBlit bad_blit{};
+    bad_blit.srcSubresource = bad_blit.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    bad_blit.srcOffsets[0] = {0, 0, 0}; bad_blit.srcOffsets[1] = {9, 2, 1};
+    bad_blit.dstOffsets[0] = {0, 0, 0}; bad_blit.dstOffsets[1] = {8, 4, 1};
+    blit_image(command, source_image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+        destination_image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &bad_blit, VK_FILTER_NEAREST);
+    assert(end(command) == VK_ERROR_INITIALIZATION_FAILED);
+    assert(reset(command, 0) == VK_SUCCESS && begin(command, &begin_info) == VK_SUCCESS);
+    bad_blit.srcOffsets[1] = {4, 2, 1};
+    bad_blit.dstOffsets[0] = {2, 0, 0}; bad_blit.dstOffsets[1] = {6, 4, 1};
+    blit_image(command, destination_image, VK_IMAGE_LAYOUT_GENERAL,
+        destination_image, VK_IMAGE_LAYOUT_GENERAL, 1, &bad_blit, VK_FILTER_NEAREST);
+    assert(end(command) == VK_ERROR_INITIALIZATION_FAILED);
+    assert(reset(command, 0) == VK_SUCCESS && begin(command, &begin_info) == VK_SUCCESS);
+    bad_blit.srcOffsets[0] = {0, 0, 0}; bad_blit.srcOffsets[1] = {4, 2, 1};
+    bad_blit.dstOffsets[0] = {0, 0, 0}; bad_blit.dstOffsets[1] = {8, 4, 1};
+    blit_image(command, source_image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+        destination_image, VK_IMAGE_LAYOUT_GENERAL, 1, &bad_blit, VK_FILTER_NEAREST);
+    assert(end(command) == VK_SUCCESS);
+    const UINT copies_before_bad_layout = api_expected_copy_index;
+    assert(submit(queue, 1, &blit_submit, VK_NULL_HANDLE) == VK_ERROR_INITIALIZATION_FAILED &&
+        api_expected_copy_index == copies_before_bad_layout);
+    assert(reset(command, 0) == VK_SUCCESS);
+    api_expected_copy_count = api_expected_copy_index = 0;
 
     // Copy Commands 2 buffer/image adapters are fixture-only and reuse the
     // existing legacy transfer recorder while preserving independent bytes.
@@ -7338,6 +7544,91 @@ static void test_public_linear_images(PFN_vkGetInstanceProcAddr gipa,
     unmap_memory(device, source_image_memory);
     // Buffer and image share the same backing. Each paired region is
     // disjoint, but region zero's image rows overlap region one's buffer.
+    // Pitches differ (8 and 4 bytes). Both bindings start at byte 4096
+    // of the allocation. The first destination touches the second source
+    // only in the rejected submission.
+    VkImageBlit shared_blits[2]{};
+    for (auto &region : shared_blits)
+        region.srcSubresource = region.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    shared_blits[0].srcOffsets[1] = {2, 1, 1};
+    shared_blits[0].dstOffsets[0] = {0, 1, 0};
+    shared_blits[0].dstOffsets[1] = {2, 2, 1};
+    shared_blits[1].srcOffsets[0] = {4, 0, 0};
+    shared_blits[1].srcOffsets[1] = {5, 2, 1};
+    shared_blits[1].dstOffsets[0] = {0, 6, 0};
+    shared_blits[1].dstOffsets[1] = {1, 8, 1};
+    unsigned char before_blit[32];
+    assert(map_memory(device, source_image_memory, 0, VK_WHOLE_SIZE, 0, &mapped) == VK_SUCCESS);
+    std::memcpy(before_blit, static_cast<unsigned char *>(mapped) + 4096, sizeof(before_blit));
+    unmap_memory(device, source_image_memory);
+    const UINT blit_trace_start = api_expected_copy_index;
+    assert(begin(command, &begin_info) == VK_SUCCESS);
+    blit_image(command, source_image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+        shared_image, VK_IMAGE_LAYOUT_GENERAL, 2, shared_blits, VK_FILTER_NEAREST);
+    assert(end(command) == VK_SUCCESS);
+    assert(submit(queue, 1, &submit_info, VK_NULL_HANDLE) == VK_ERROR_INITIALIZATION_FAILED &&
+        api_expected_copy_index == blit_trace_start);
+    assert(reset(command, 0) == VK_SUCCESS);
+    assert(map_memory(device, source_image_memory, 0, VK_WHOLE_SIZE, 0, &mapped) == VK_SUCCESS);
+    assert(std::memcmp(static_cast<unsigned char *>(mapped) + 4096, before_blit, sizeof(before_blit)) == 0);
+    unmap_memory(device, source_image_memory);
+
+    shared_blits[0].dstOffsets[0] = {2, 4, 0};
+    shared_blits[0].dstOffsets[1] = {4, 5, 1};
+    shared_blits[1].dstOffsets[0].x = 1;
+    shared_blits[1].dstOffsets[1].x = 2;
+    api_expected_copies[blit_trace_start] = {0, 18, 1};
+    api_expected_copies[blit_trace_start + 1] = {1, 19, 1};
+    api_expected_copies[blit_trace_start + 2] = {4, 25, 1};
+    api_expected_copies[blit_trace_start + 3] = {12, 29, 1};
+    api_expected_copy_count = blit_trace_start + 4;
+    assert(begin(command, &begin_info) == VK_SUCCESS);
+    blit_image(command, source_image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+        shared_image, VK_IMAGE_LAYOUT_GENERAL, 2, shared_blits, VK_FILTER_NEAREST);
+    assert(end(command) == VK_SUCCESS);
+    assert(submit(queue, 1, &submit_info, VK_NULL_HANDLE) == VK_SUCCESS &&
+        api_expected_copy_index == api_expected_copy_count);
+    assert(reset(command, 0) == VK_SUCCESS);
+    assert(map_memory(device, source_image_memory, 0, VK_WHOLE_SIZE, 0, &mapped) == VK_SUCCESS);
+    shared_bytes = static_cast<unsigned char *>(mapped);
+    for (unsigned i = 0; i < sizeof(before_blit); ++i) {
+        unsigned source = i;
+        if (i == 18) source = 0;
+        if (i == 19) source = 1;
+        if (i == 25) source = 4;
+        if (i == 29) source = 12;
+        assert(shared_bytes[4096 + i] == before_blit[source]);
+    }
+    std::memcpy(shared_bytes + 4096, before_blit, sizeof(before_blit));
+    unmap_memory(device, source_image_memory);
+    api_expected_copy_count = api_expected_copy_index = blit_trace_start;
+    std::puts("PASS nearest R8 blit shared backing: cross-region rejection and disjoint byte guards");
+
+    VkImageBlit same_image_blit{};
+    same_image_blit.srcSubresource = same_image_blit.dstSubresource =
+        {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    same_image_blit.srcOffsets[1] = {2, 1, 1};
+    same_image_blit.dstOffsets[0] = {2, 7, 0};
+    same_image_blit.dstOffsets[1] = {4, 8, 1};
+    api_expected_copies[blit_trace_start] = {0, 30, 1};
+    api_expected_copies[blit_trace_start + 1] = {1, 31, 1};
+    api_expected_copy_count = blit_trace_start + 2;
+    assert(begin(command, &begin_info) == VK_SUCCESS);
+    blit_image(command, shared_image, VK_IMAGE_LAYOUT_GENERAL,
+        shared_image, VK_IMAGE_LAYOUT_GENERAL, 1, &same_image_blit, VK_FILTER_NEAREST);
+    assert(end(command) == VK_SUCCESS);
+    assert(submit(queue, 1, &submit_info, VK_NULL_HANDLE) == VK_SUCCESS &&
+        api_expected_copy_index == api_expected_copy_count);
+    assert(reset(command, 0) == VK_SUCCESS);
+    assert(map_memory(device, source_image_memory, 0, VK_WHOLE_SIZE, 0, &mapped) == VK_SUCCESS);
+    shared_bytes = static_cast<unsigned char *>(mapped) + 4096;
+    assert(std::memcmp(shared_bytes, before_blit, 30) == 0);
+    assert(shared_bytes[30] == before_blit[0] && shared_bytes[31] == before_blit[1]);
+    std::memcpy(shared_bytes, before_blit, sizeof(before_blit));
+    unmap_memory(device, source_image_memory);
+    api_expected_copy_count = api_expected_copy_index = blit_trace_start;
+    std::puts("PASS nearest R8 blit disjoint same-image regions");
+
     VkBuffer shared_buffer{};
     assert(create_buffer(device, &buffer_info, nullptr, &shared_buffer) == VK_SUCCESS);
     assert(bind_buffer(device, shared_buffer, source_image_memory, 4096) == VK_SUCCESS);
@@ -7500,7 +7791,7 @@ static void test_public_linear_images(PFN_vkGetInstanceProcAddr gipa,
     destroy_pool(device, pool, &image_allocator);
     destroy_device_api(device, nullptr); // also retires the still-live 1D image and memory
     assert(api_expected_copy_index == 20 && image_allocator_state.allocated ==
-        image_allocator_state.freed + 20); // eight existing failures and twelve injected buffer-image copy failures
+        image_allocator_state.freed + 26); // includes six injected blit adapter failures
     std::puts("PASS public vkDestroyImageView: creation allocator pairing and device teardown");
     for (UINT i = 0; i < api_resource_count; ++i) assert(!api_resources[i].live);
     buffer_api_mode = false;

@@ -227,7 +227,7 @@ struct VkImage_T;
 struct VkDeviceMemory_T;
 struct VkDebugUtilsLabelRecord_T;
 union osvgpu_descriptor_payload;
-enum class osvgpu_recorded_command_type { copy, buffer_to_image, image_to_buffer, image_copy, update, fill, barrier, set_event, reset_event, wait_events, push_constants, push_descriptor_set, execute, bind_descriptor_sets };
+enum class osvgpu_recorded_command_type { copy, buffer_to_image, image_to_buffer, image_copy, image_blit, update, fill, barrier, set_event, reset_event, wait_events, push_constants, push_descriptor_set, execute, bind_descriptor_sets };
 struct osvgpu_pending_staging;
 struct VkRecordedCommand {
     VkRecordedCommand *next;
@@ -244,6 +244,7 @@ struct VkRecordedCommand {
     VkBufferCopy *regions;
     VkBufferImageCopy *image_regions;
     VkImageCopy *image_copy_regions;
+    VkImageBlit *image_blit_regions;
     VkImageLayout image_layout;
     VkImageLayout image_layout2;
     VkDeviceSize offset, size;
@@ -719,6 +720,7 @@ static void free_recorded_commands(VkCommandBuffer buffer)
         free_command_storage(buffer->pool, command->regions);
         free_command_storage(buffer->pool, command->image_regions);
         free_command_storage(buffer->pool, command->image_copy_regions);
+        free_command_storage(buffer->pool, command->image_blit_regions);
         free_command_storage(buffer->pool, command->payload);
         free_command_storage(buffer->pool, command->push_data);
         free_command_storage(buffer->pool, command->memory_barriers);
@@ -7631,6 +7633,140 @@ static VKAPI_ATTR void VKAPI_CALL cmd_copy_image(VkCommandBuffer command_buffer,
 
 /* WDDM fixture proc lookup only: these test-only entry points are neither
  * production dispatch nor advertised through a public version/extension. */
+static bool valid_blit_subresource(const VkImageSubresourceLayers &subresource)
+{
+    return valid_r8_subresource(subresource);
+}
+
+static bool valid_blit_endpoint(const VkImage image, const VkOffset3D &a,
+    const VkOffset3D &b)
+{
+    if (!image || a.z != 0 || b.z != 1 || a.x == b.x || a.y == b.y) return false;
+    const int32_t min_x = a.x < b.x ? a.x : b.x;
+    const int32_t max_x = a.x > b.x ? a.x : b.x;
+    const int32_t min_y = a.y < b.y ? a.y : b.y;
+    const int32_t max_y = a.y > b.y ? a.y : b.y;
+    return min_x >= 0 && min_y >= 0 &&
+        static_cast<uint32_t>(max_x) <= image->extent.width &&
+        static_cast<uint32_t>(max_y) <= image->extent.height;
+}
+
+static bool valid_image_blit_region(VkImage source, VkImage destination,
+    const VkImageBlit &region)
+{
+    return valid_blit_subresource(region.srcSubresource) &&
+        valid_blit_subresource(region.dstSubresource) &&
+        valid_blit_endpoint(source, region.srcOffsets[0], region.srcOffsets[1]) &&
+        valid_blit_endpoint(destination, region.dstOffsets[0], region.dstOffsets[1]);
+}
+
+[[maybe_unused]] static VKAPI_ATTR void VKAPI_CALL cmd_blit_image(VkCommandBuffer command_buffer,
+    VkImage source, VkImageLayout source_layout, VkImage destination,
+    VkImageLayout destination_layout, uint32_t count, const VkImageBlit *regions,
+    VkFilter filter)
+{
+    if (!command_buffer_recording(command_buffer) || !source || !destination ||
+        !count || !regions || filter != VK_FILTER_NEAREST ||
+        source->owner != command_buffer->owner || destination->owner != command_buffer->owner ||
+        !source->live || !destination->live || source->format != VK_FORMAT_R8_UNORM ||
+        destination->format != VK_FORMAT_R8_UNORM ||
+        !(source->usage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) ||
+        !(destination->usage & VK_IMAGE_USAGE_TRANSFER_DST_BIT) ||
+        !valid_copy_image_layout(source_layout) || !valid_copy_image_layout(destination_layout) ||
+        count > SIZE_MAX / sizeof(VkImageBlit)) {
+        if (command_buffer && command_buffer->state == osvgpu_command_state::recording) {
+
+            command_buffer->bad_command = true;
+        }
+        return;
+    }
+    for (uint32_t i = 0; i < count; ++i) {
+        if (!valid_image_blit_region(source, destination, regions[i])) {
+
+            command_buffer->bad_command = true;
+            return;
+        }
+    }
+    if (source == destination) {
+        for (uint32_t i = 0; i < count; ++i) for (uint32_t j = 0; j < count; ++j) {
+            const auto &src = regions[i];
+            const auto &dst = regions[j];
+            const int32_t sx0 = src.srcOffsets[0].x < src.srcOffsets[1].x ? src.srcOffsets[0].x : src.srcOffsets[1].x;
+            const int32_t sx1 = src.srcOffsets[0].x > src.srcOffsets[1].x ? src.srcOffsets[0].x : src.srcOffsets[1].x;
+            const int32_t sy0 = src.srcOffsets[0].y < src.srcOffsets[1].y ? src.srcOffsets[0].y : src.srcOffsets[1].y;
+            const int32_t sy1 = src.srcOffsets[0].y > src.srcOffsets[1].y ? src.srcOffsets[0].y : src.srcOffsets[1].y;
+            const int32_t dx0 = dst.dstOffsets[0].x < dst.dstOffsets[1].x ? dst.dstOffsets[0].x : dst.dstOffsets[1].x;
+            const int32_t dx1 = dst.dstOffsets[0].x > dst.dstOffsets[1].x ? dst.dstOffsets[0].x : dst.dstOffsets[1].x;
+            const int32_t dy0 = dst.dstOffsets[0].y < dst.dstOffsets[1].y ? dst.dstOffsets[0].y : dst.dstOffsets[1].y;
+            const int32_t dy1 = dst.dstOffsets[0].y > dst.dstOffsets[1].y ? dst.dstOffsets[0].y : dst.dstOffsets[1].y;
+            if (sx0 < dx1 && dx0 < sx1 && sy0 < dy1 && dy0 < sy1) {
+                command_buffer->bad_command = true;
+                return;
+            }
+        }
+    }
+    const size_t bytes = static_cast<size_t>(count) * sizeof(VkImageBlit);
+    auto *saved = static_cast<VkImageBlit *>(allocate_command_storage(
+        command_buffer->pool, bytes, alignof(VkImageBlit)));
+    if (!saved) {
+
+        command_buffer->bad_command = true;
+        command_buffer->recording_error = VK_ERROR_OUT_OF_HOST_MEMORY;
+        return;
+    }
+    std::memcpy(saved, regions, bytes);
+    auto *command = allocate_recorded_command(command_buffer,
+        osvgpu_recorded_command_type::image_blit);
+    if (!command) {  free_command_storage(command_buffer->pool, saved); return; }
+    command->image = source;
+    command->image2 = destination;
+    command->image_layout = source_layout;
+    command->image_layout2 = destination_layout;
+    command->region_count = count;
+    command->image_blit_regions = saved;
+}
+
+static NTSTATUS submit_copy_line(VkDevice, VkBuffer, VkDeviceSize, VkBuffer, VkDeviceSize, VkDeviceSize);
+
+static NTSTATUS execute_image_blit(VkDevice device, VkRecordedCommand *command)
+{
+    VkImage source_image = command->image;
+    VkImage destination_image = command->image2;
+    VkBuffer source = source_image ? source_image->storage : nullptr;
+    VkBuffer destination = destination_image ? destination_image->storage : nullptr;
+    if (!source || !destination || !source->allocation || !destination->allocation)
+        return STATUS_INVALID_HANDLE;
+    for (uint32_t r = 0; r < command->region_count; ++r) {
+        const auto &region = command->image_blit_regions[r];
+        const int32_t sx0 = region.srcOffsets[0].x, sy0 = region.srcOffsets[0].y;
+        const int32_t sx1 = region.srcOffsets[1].x, sy1 = region.srcOffsets[1].y;
+        const int32_t dx0 = region.dstOffsets[0].x, dy0 = region.dstOffsets[0].y;
+        const int32_t dx1 = region.dstOffsets[1].x, dy1 = region.dstOffsets[1].y;
+        const int32_t dw = dx1 > dx0 ? dx1 - dx0 : dx0 - dx1;
+        const int32_t dh = dy1 > dy0 ? dy1 - dy0 : dy0 - dy1;
+        const int32_t sw = sx1 - sx0, sh = sy1 - sy0;
+        for (int32_t y = 0; y < dh; ++y) {
+            const int32_t dy = dy0 < dy1 ? dy0 + y : dy0 - 1 - y;
+            const int64_t y_numerator = static_cast<int64_t>(2*y + 1) * sh;
+            const int64_t y_denominator = 2*dh;
+            const int32_t sy = sy0 + static_cast<int32_t>(y_numerator >= 0 ?
+                y_numerator / y_denominator : -((-y_numerator + y_denominator - 1) / y_denominator));
+            for (int32_t x = 0; x < dw; ++x) {
+                const int32_t dx = dx0 < dx1 ? dx0 + x : dx0 - 1 - x;
+                const int64_t x_numerator = static_cast<int64_t>(2*x + 1) * sw;
+                const int64_t x_denominator = 2*dw;
+                const int32_t sx = sx0 + static_cast<int32_t>(x_numerator >= 0 ?
+                    x_numerator / x_denominator : -((-x_numerator + x_denominator - 1) / x_denominator));
+                const VkDeviceSize so = static_cast<VkDeviceSize>(sy) * source_image->row_pitch + static_cast<uint32_t>(sx);
+                const VkDeviceSize doff = static_cast<VkDeviceSize>(dy) * destination_image->row_pitch + static_cast<uint32_t>(dx);
+                const NTSTATUS status = submit_copy_line(device, source, so, destination, doff, 1);
+                if (status != STATUS_SUCCESS) return status;
+            }
+        }
+    }
+    return STATUS_SUCCESS;
+}
+
 #ifdef OSVGPU_WDDM_FIXTURE
 static VKAPI_ATTR void VKAPI_CALL cmd_copy_image2(VkCommandBuffer command_buffer,
     const VkCopyImageInfo2 *info)
@@ -7675,6 +7811,35 @@ osvgpu_vulkan_fixture_cmd_copy_image2_khr(VkCommandBuffer buffer, const VkCopyIm
 {
     cmd_copy_image2(buffer, info);
 }
+
+static void cmd_blit_image2(VkCommandBuffer command_buffer, const VkBlitImageInfo2 *info)
+{
+    if (!command_buffer_recording(command_buffer)) return;
+    if (!info || info->sType != VK_STRUCTURE_TYPE_BLIT_IMAGE_INFO_2 || info->pNext ||
+        !info->regionCount || !info->pRegions ||
+        info->regionCount > SIZE_MAX / sizeof(VkImageBlit)) {
+
+        command_buffer->bad_command = true;
+        return;
+    }
+    const size_t bytes = static_cast<size_t>(info->regionCount) * sizeof(VkImageBlit);
+    auto *regions = static_cast<VkImageBlit *>(allocate_command_storage(
+        command_buffer->pool, bytes, alignof(VkImageBlit)));
+    if (!regions) { command_buffer->bad_command = true; command_buffer->recording_error = VK_ERROR_OUT_OF_HOST_MEMORY; return; }
+    for (uint32_t i=0; i<info->regionCount; ++i) {
+        if (info->pRegions[i].sType != VK_STRUCTURE_TYPE_IMAGE_BLIT_2 || info->pRegions[i].pNext) {
+
+            free_command_storage(command_buffer->pool, regions); command_buffer->bad_command = true; return;
+        }
+        regions[i] = {info->pRegions[i].srcSubresource, {info->pRegions[i].srcOffsets[0], info->pRegions[i].srcOffsets[1]},
+            info->pRegions[i].dstSubresource, {info->pRegions[i].dstOffsets[0], info->pRegions[i].dstOffsets[1]}};
+    }
+    cmd_blit_image(command_buffer, info->srcImage, info->srcImageLayout,
+        info->dstImage, info->dstImageLayout, info->regionCount, regions, info->filter);
+    free_command_storage(command_buffer->pool, regions);
+}
+extern "C" VKAPI_ATTR void VKAPI_CALL osvgpu_vulkan_fixture_cmd_blit_image2(VkCommandBuffer b, const VkBlitImageInfo2 *i) { cmd_blit_image2(b, i); }
+extern "C" VKAPI_ATTR void VKAPI_CALL osvgpu_vulkan_fixture_cmd_blit_image2_khr(VkCommandBuffer b, const VkBlitImageInfo2KHR *i) { cmd_blit_image2(b, i); }
 
 static void cmd_copy_buffer_to_image2(VkCommandBuffer command_buffer,
     const VkCopyBufferToImageInfo2 *info)
@@ -8403,6 +8568,8 @@ static NTSTATUS execute_command_stream(VkDevice device, osvgpu_submission &submi
             status = execute_image_copy(device, command,
                 command->image == command->image2 && command->size ?
                     take_staging(submission, command) : nullptr);
+        } else if (command->type == osvgpu_recorded_command_type::image_blit) {
+            status = execute_image_blit(device, command);
         } else if (command->type == osvgpu_recorded_command_type::update ||
             command->type == osvgpu_recorded_command_type::fill) {
             status = execute_staged_command(device, command,
@@ -8732,6 +8899,31 @@ static VkResult validate_recorded_stream(VkDevice device, osvgpu_submission &sub
                             src.extent.width, src.extent.height, dst.extent.width,
                             dst.extent.height)) return VK_ERROR_INITIALIZATION_FAILED;
                   }
+                }
+            }
+        } else if (command->type == osvgpu_recorded_command_type::image_blit) {
+            VkImage source = command->image, destination = command->image2;
+            auto *source_plan = source && source->owner == device && source->live ? submission_layout(submission, source) : nullptr;
+            auto *destination_plan = destination && destination->owner == device && destination->live ? submission_layout(submission, destination) : nullptr;
+            if ((source && source->owner == device && source->live && !source_plan) || (destination && destination->owner == device && destination->live && !destination_plan)) return VK_ERROR_OUT_OF_HOST_MEMORY;
+            if (!source || !destination || source->owner != device || destination->owner != device || !source->live || !destination->live ||
+                !source->storage || !destination->storage || source->storage->destroy_requested || destination->storage->destroy_requested ||
+                !source->storage->allocation || !destination->storage->allocation || !source->memory || !destination->memory ||
+                source->memory->freed || destination->memory->freed || !source_plan || !destination_plan ||
+                source_plan->layout != command->image_layout || destination_plan->layout != command->image_layout2 ||
+                (command->image_layout != VK_IMAGE_LAYOUT_GENERAL && command->image_layout != VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL) ||
+                (command->image_layout2 != VK_IMAGE_LAYOUT_GENERAL && command->image_layout2 != VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL)) return VK_ERROR_INITIALIZATION_FAILED;
+            for (uint32_t i=0; i<command->region_count; ++i) if (!valid_image_blit_region(source, destination, command->image_blit_regions[i])) return VK_ERROR_INITIALIZATION_FAILED;
+            if (source->memory == destination->memory) {
+                for (uint32_t i=0; i<command->region_count; ++i) for (uint32_t j=0; j<command->region_count; ++j) {
+                    const auto &src=command->image_blit_regions[i]; const auto &dst=command->image_blit_regions[j];
+                    const int32_t sx0=src.srcOffsets[0].x<src.srcOffsets[1].x?src.srcOffsets[0].x:src.srcOffsets[1].x, sx1=src.srcOffsets[0].x>src.srcOffsets[1].x?src.srcOffsets[0].x:src.srcOffsets[1].x;
+                    const int32_t sy0=src.srcOffsets[0].y<src.srcOffsets[1].y?src.srcOffsets[0].y:src.srcOffsets[1].y, sy1=src.srcOffsets[0].y>src.srcOffsets[1].y?src.srcOffsets[0].y:src.srcOffsets[1].y;
+                    const int32_t dx0=dst.dstOffsets[0].x<dst.dstOffsets[1].x?dst.dstOffsets[0].x:dst.dstOffsets[1].x, dx1=dst.dstOffsets[0].x>dst.dstOffsets[1].x?dst.dstOffsets[0].x:dst.dstOffsets[1].x;
+                    const int32_t dy0=dst.dstOffsets[0].y<dst.dstOffsets[1].y?dst.dstOffsets[0].y:dst.dstOffsets[1].y, dy1=dst.dstOffsets[0].y>dst.dstOffsets[1].y?dst.dstOffsets[0].y:dst.dstOffsets[1].y;
+                    const VkDeviceSize sb=source->storage->memory_offset+static_cast<VkDeviceSize>(sy0)*source->row_pitch+sx0;
+                    const VkDeviceSize db=destination->storage->memory_offset+static_cast<VkDeviceSize>(dy0)*destination->row_pitch+dx0;
+                    if (!image_rows_disjoint(sb, source->row_pitch, db, destination->row_pitch, sx1-sx0, sy1-sy0, dx1-dx0, dy1-dy0)) return VK_ERROR_INITIALIZATION_FAILED;
                 }
             }
         } else if (command->type == osvgpu_recorded_command_type::barrier ||
@@ -9588,6 +9780,10 @@ static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL get_device_proc_addr(
         return reinterpret_cast<PFN_vkVoidFunction>(cmd_copy_image_to_buffer);
     if (!std::strcmp(name, "vkCmdCopyImage"))
         return reinterpret_cast<PFN_vkVoidFunction>(cmd_copy_image);
+#ifdef OSVGPU_WDDM_FIXTURE
+    if (!std::strcmp(name, "vkCmdBlitImage"))
+        return reinterpret_cast<PFN_vkVoidFunction>(cmd_blit_image);
+#endif
     if (!std::strcmp(name, "vkCmdUpdateBuffer"))
         return reinterpret_cast<PFN_vkVoidFunction>(cmd_update_buffer);
     if (!std::strcmp(name, "vkCmdFillBuffer"))
@@ -9857,6 +10053,9 @@ vk_icdGetInstanceProcAddr(VkInstance instance, const char *name)
     PROC(vkCmdCopyBufferToImage, cmd_copy_buffer_to_image);
     PROC(vkCmdCopyImageToBuffer, cmd_copy_image_to_buffer);
     PROC(vkCmdCopyImage, cmd_copy_image);
+#ifdef OSVGPU_WDDM_FIXTURE
+    PROC(vkCmdBlitImage, cmd_blit_image);
+#endif
     PROC(vkCmdUpdateBuffer, cmd_update_buffer);
     PROC(vkCmdFillBuffer, cmd_fill_buffer);
     PROC(vkCmdPipelineBarrier, cmd_pipeline_barrier);
