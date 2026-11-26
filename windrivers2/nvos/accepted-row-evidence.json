@@ -1625,6 +1625,11 @@
       "api": "Vulkan",
       "name": "vkUpdateDescriptorSetWithTemplateKHR",
       "description": "The WDDM fixture verified KHR extension gating, template lifetime, strided writes across compatible bindings, and allocator failure rollback. Strict production ICD, WDDM and direct ICD builds passed, and both isolated Wine replays exited zero. Core aliases, push-descriptor templates and native GPU descriptor consumption remain open. Code commit 887f7103524f8cf901220a364080888e86b524dc at 2026-11-26T05:18:36Z. Approved patch SHA-256 28c88897ad2f305f6facb4111422e26693eb394a05e160b09e47f7f3612fee56. Independent review vulkan-review-template-equivalence-28c88897. Evidence: ./evidence.html#vulkan-descriptor-templates-887f710. Build and replay checksums: /root/.t3/worktrees/vgpu-drivers/tmp/runs/merger/sprint-descriptor-template-merge-01/SHA256SUMS."
+    },
+    {
+      "api": "Vulkan",
+      "name": "vkCmdWaitEvents",
+      "description": "Strict Werror production ICD, WDDM fixture and direct ICD builds passed; both private Wine replays passed. The controlled fixture observes host-event wake after wait registration and checks wait-event image-layout retirement, old-layout rejection and subsequent readback. This is fixture evidence only; production queue-event commands and asynchronous GPU loss are not qualified. Code commit 82b226157e4c07a48d13dd07d3a49568b6b9219c at 2026-11-26T05:52:47Z; approved patch SHA-256 c61a74386efca75aa1db5044d0515af26ffba6a5d8b95e2db9f9c180ff852da4. Build log SHA-256 f62e2830485e0c52012e732b26c0129e76c96c67e4c3d8fdc6b5bb7a5f602c12; private Wine WDDM replay log SHA-256 abce8ad7b2b05a33e353d3828fac06c68f38ddce3fda93fd1f8c34a07c057180; private direct ICD replay log SHA-256 86bed59c39fab2f92898af5c1c395b9c2a1f9f3e20812a25660d31e90f234fb5. Independent review: vulkan-review-events-copy-semaphore-c61a7438. Evidence: ./evidence.html#vulkan-events-observed-wake-82b2261."
     }
   ]
 }

@@ -1,3 +1,9 @@
+## Vulkan · deterministic event wait and layout retirement fixture
+
+Normalized UTC commit timestamp: 2026-11-26T05:52:47Z · `82b2261`
+
+Strict Werror production ICD, WDDM fixture and direct ICD builds passed; both private Wine replays passed. The controlled fixture observes host-event wake after wait registration and checks wait-event image-layout retirement, old-layout rejection and subsequent readback. This is fixture evidence only; production queue-event commands and asynchronous GPU loss are not qualified. Code commit 82b226157e4c07a48d13dd07d3a49568b6b9219c at 2026-11-26T05:52:47Z; approved patch SHA-256 c61a74386efca75aa1db5044d0515af26ffba6a5d8b95e2db9f9c180ff852da4. Build log SHA-256 f62e2830485e0c52012e732b26c0129e76c96c67e4c3d8fdc6b5bb7a5f602c12; private Wine WDDM replay log SHA-256 abce8ad7b2b05a33e353d3828fac06c68f38ddce3fda93fd1f8c34a07c057180; private direct ICD replay log SHA-256 86bed59c39fab2f92898af5c1c395b9c2a1f9f3e20812a25660d31e90f234fb5. Independent review: vulkan-review-events-copy-semaphore-c61a7438. Evidence: ./evidence.html#vulkan-events-observed-wake-82b2261.
+
 ## Vulkan · submission semaphore ownership
 
 Normalized UTC commit timestamp: 2026-11-26T05:49:39Z · `f93f547`
