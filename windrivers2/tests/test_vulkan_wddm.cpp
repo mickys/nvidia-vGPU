@@ -21,6 +21,7 @@
 #include <malloc.h>
 #include <string>
 #include <thread>
+#include <type_traits>
 #include <vector>
 
 extern "C" void osvgpu_vulkan_fixture_fail_layout_allocation_after(int);
@@ -77,6 +78,14 @@ extern "C" VKAPI_ATTR void VKAPI_CALL osvgpu_vulkan_fixture_cmd_blit_image2_khr(
 extern "C" void osvgpu_vulkan_fixture_fail_semaphore_allocation_after(int);
 extern "C" void osvgpu_vulkan_fixture_fail_command_allocation_after(int);
 extern "C" void osvgpu_vulkan_fixture_fail_command_record_allocation_after(int);
+extern "C" void VKAPI_CALL osvgpu_vulkan_fixture_cmd_pipeline_barrier2(
+    VkCommandBuffer, const VkDependencyInfo *);
+extern "C" void VKAPI_CALL osvgpu_vulkan_fixture_cmd_pipeline_barrier2_khr(
+    VkCommandBuffer, const VkDependencyInfoKHR *);
+extern "C" uint32_t osvgpu_vulkan_fixture_barrier2_record_count(VkCommandBuffer);
+extern "C" bool osvgpu_vulkan_fixture_barrier2_scope_matches(VkCommandBuffer,
+    uint32_t, VkPipelineStageFlags2, VkPipelineStageFlags2, VkAccessFlags2, VkAccessFlags2,
+    VkStructureType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2);
 extern "C" void osvgpu_vulkan_fixture_fail_submit_allocation_after(int);
 extern "C" void osvgpu_vulkan_fixture_fail_timeline_snapshot_allocation_after(int);
 extern "C" void osvgpu_vulkan_fixture_timeline_observer(
@@ -1572,6 +1581,56 @@ static void test_timeline_host_semaphores(PFN_vkGetInstanceProcAddr gipa,
     backing_pages[0] = saved_blit_backing_pages[0];
     backing_pages[1] = saved_blit_backing_pages[1];
     std::puts("PASS deferred image blit retention: images pinned until wait, exact blit readback and fence retirement");
+
+    VkImage barrier_only_image{};
+    assert(create_blit_image(device, &blit_image_info, nullptr,
+        &barrier_only_image) == VK_SUCCESS);
+    VkMemoryRequirements barrier_memory_requirements{};
+    blit_image_requirements(device, barrier_only_image, &barrier_memory_requirements);
+    VkMemoryAllocateInfo barrier_allocation{};
+    barrier_allocation.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+    barrier_allocation.allocationSize = barrier_memory_requirements.size;
+    VkDeviceMemory barrier_memory{};
+    assert(blit_allocate_memory(device, &barrier_allocation, nullptr, &barrier_memory) == VK_SUCCESS);
+    assert(blit_bind_image(device, barrier_only_image, barrier_memory, 0) == VK_SUCCESS);
+    VkCommandBuffer barrier_command{};
+    assert(allocate_commands(device, &deferred_allocate, &barrier_command) == VK_SUCCESS);
+    assert(begin_command(barrier_command, &deferred_begin) == VK_SUCCESS);
+    VkImageMemoryBarrier2 barrier_only{};
+    barrier_only.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
+    barrier_only.oldLayout = barrier_only.newLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    barrier_only.srcQueueFamilyIndex = barrier_only.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    barrier_only.image = barrier_only_image;
+    barrier_only.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    VkDependencyInfo barrier_dependency{};
+    barrier_dependency.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
+    barrier_dependency.imageMemoryBarrierCount = 1;
+    barrier_dependency.pImageMemoryBarriers = &barrier_only;
+    osvgpu_vulkan_fixture_cmd_pipeline_barrier2(barrier_command, &barrier_dependency);
+    assert(end_command(barrier_command) == VK_SUCCESS);
+    const uint64_t barrier_wait_value = 2;
+    blit_timeline.pWaitSemaphoreValues = &barrier_wait_value;
+    blit_submit.pCommandBuffers = &barrier_command;
+    VkFence barrier_fence{};
+    assert(create_deferred_fence(device, &deferred_fence_info, nullptr, &barrier_fence) == VK_SUCCESS);
+    const auto barrier_render_round = render_round;
+    assert(queue_submit(queue, 1, &blit_submit, barrier_fence) == VK_SUCCESS);
+    assert(deferred_fence_status(device, barrier_fence) == VK_NOT_READY);
+    destroy_blit_image(device, barrier_only_image, nullptr);
+    assert(osvgpu_vulkan_fixture_resource_live(device, VK_NULL_HANDLE,
+        barrier_only_image, VK_NULL_HANDLE));
+    signal_info.semaphore = blit_wait;
+    signal_info.value = barrier_wait_value;
+    assert(signal(device, &signal_info) == VK_SUCCESS);
+    assert(deferred_fence_status(device, barrier_fence) == VK_SUCCESS &&
+        render_round == barrier_render_round);
+    assert(!osvgpu_vulkan_fixture_resource_live(device, VK_NULL_HANDLE,
+        barrier_only_image, VK_NULL_HANDLE));
+    blit_free_memory(device, barrier_memory, nullptr);
+    destroy_deferred_fence(device, barrier_fence, nullptr);
+    backing_pages[0] = saved_blit_backing_pages[0];
+    backing_pages[1] = saved_blit_backing_pages[1];
+    std::puts("PASS deferred Pipeline Barrier 2 image lifetime: barrier-only pin and fence retirement");
 
     VkDevice other{};
     assert(create_device(physical, &info, nullptr, &other) == VK_SUCCESS && other);
@@ -3740,6 +3799,60 @@ static void test_public_buffer_memory(PFN_vkGetInstanceProcAddr gipa,
         VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 0, nullptr);
     assert(end(command) == VK_ERROR_INITIALIZATION_FAILED && reset_buffer(command, 0) == VK_SUCCESS);
     assert(begin(command, &begin_info) == VK_SUCCESS);
+    VkMemoryBarrier2 barrier2_scopes[2]{};
+    barrier2_scopes[0].sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2;
+    barrier2_scopes[0].srcStageMask = VK_PIPELINE_STAGE_2_COPY_BIT;
+    barrier2_scopes[0].srcAccessMask = VK_ACCESS_2_TRANSFER_READ_BIT;
+    barrier2_scopes[0].dstStageMask = VK_PIPELINE_STAGE_2_CLEAR_BIT;
+    barrier2_scopes[0].dstAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+    barrier2_scopes[1].sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2;
+    barrier2_scopes[1].srcStageMask = VK_PIPELINE_STAGE_2_NONE;
+    barrier2_scopes[1].srcAccessMask = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT;
+    barrier2_scopes[1].dstStageMask = VK_PIPELINE_STAGE_2_HOST_BIT;
+    barrier2_scopes[1].dstAccessMask = VK_ACCESS_2_HOST_READ_BIT;
+    VkDependencyInfo barrier2_info{};
+    barrier2_info.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
+    barrier2_info.memoryBarrierCount = 2;
+    barrier2_info.pMemoryBarriers = barrier2_scopes;
+    osvgpu_vulkan_fixture_cmd_pipeline_barrier2_khr(command, &barrier2_info);
+    assert(end(command) == VK_SUCCESS && osvgpu_vulkan_fixture_barrier2_record_count(command) == 2 &&
+        osvgpu_vulkan_fixture_barrier2_scope_matches(command, 0,
+            VK_PIPELINE_STAGE_2_COPY_BIT, VK_PIPELINE_STAGE_2_CLEAR_BIT,
+            VK_ACCESS_2_TRANSFER_READ_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT) &&
+        osvgpu_vulkan_fixture_barrier2_scope_matches(command, 1,
+            VK_PIPELINE_STAGE_2_NONE, VK_PIPELINE_STAGE_2_HOST_BIT,
+            VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT, VK_ACCESS_2_HOST_READ_BIT));
+    assert(reset_buffer(command, 0) == VK_SUCCESS && begin(command, &begin_info) == VK_SUCCESS);
+    VkMemoryBarrier2 invalid_scopes[2] = {barrier2_scopes[0], barrier2_scopes[0]};
+    invalid_scopes[1].srcStageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT;
+    barrier2_info.pMemoryBarriers = invalid_scopes;
+    osvgpu_vulkan_fixture_cmd_pipeline_barrier2(command, &barrier2_info);
+    assert(osvgpu_vulkan_fixture_barrier2_record_count(command) == 0 &&
+        end(command) == VK_ERROR_INITIALIZATION_FAILED && reset_buffer(command, 0) == VK_SUCCESS);
+    // Specific accesses still require a compatible stage on each side.
+    for (unsigned side = 0; side < 2; ++side) {
+        for (unsigned kind = 0; kind < 2; ++kind) {
+            VkMemoryBarrier2 invalid = barrier2_scopes[0];
+            VkPipelineStageFlags2 stage = kind == 0 ? VK_PIPELINE_STAGE_2_CLEAR_BIT : VK_PIPELINE_STAGE_2_NONE;
+            VkAccessFlags2 access = VK_ACCESS_2_TRANSFER_READ_BIT;
+            if (side == 0) { invalid.srcStageMask = stage; invalid.srcAccessMask = access; }
+            else { invalid.dstStageMask = stage; invalid.dstAccessMask = access; }
+            barrier2_info.memoryBarrierCount = 1; barrier2_info.pMemoryBarriers = &invalid;
+            assert(begin(command, &begin_info) == VK_SUCCESS);
+            osvgpu_vulkan_fixture_cmd_pipeline_barrier2(command, &barrier2_info);
+            assert(end(command) == VK_ERROR_INITIALIZATION_FAILED && reset_buffer(command, 0) == VK_SUCCESS);
+        }
+    }
+    barrier2_info.memoryBarrierCount = 2;
+    assert(begin(command, &begin_info) == VK_SUCCESS);
+    barrier2_info.pMemoryBarriers = barrier2_scopes;
+    osvgpu_vulkan_fixture_fail_command_record_allocation_after(3);
+    osvgpu_vulkan_fixture_cmd_pipeline_barrier2(command, &barrier2_info);
+    osvgpu_vulkan_fixture_fail_command_record_allocation_after(-1);
+    assert(osvgpu_vulkan_fixture_barrier2_record_count(command) == 0);
+    assert(end(command) == VK_ERROR_OUT_OF_HOST_MEMORY);
+    assert(reset_buffer(command, 0) == VK_SUCCESS);
+    assert(begin(command, &begin_info) == VK_SUCCESS);
     const VkBufferCopy regions[] = {{1, 5, 3}, {1000, 2000, 65480}};
     copy(command, source, destination, 2, regions);
     const VkBufferCopy self_disjoint{68000, 69000, 3};
@@ -3993,6 +4106,8 @@ static void test_public_buffer_memory(PFN_vkGetInstanceProcAddr gipa,
     pipeline_barrier(command, VK_PIPELINE_STAGE_HOST_BIT,
         VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &host_to_transfer,
         0, nullptr, 0, nullptr);
+    barrier2_info.pMemoryBarriers = barrier2_scopes;
+    osvgpu_vulkan_fixture_cmd_pipeline_barrier2(command, &barrier2_info);
     VkMemoryBarrier transfer_read_barrier{};
     transfer_read_barrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
     transfer_read_barrier.srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
@@ -4033,18 +4148,21 @@ static void test_public_buffer_memory(PFN_vkGetInstanceProcAddr gipa,
     update(second_command, destination, 104, sizeof(later_update), later_update);
     later_update[0] = 0xee;
     fill(second_command, destination, 116, 12, 0x01020304u);
-    VkBufferMemoryBarrier transfer_to_host{};
-    transfer_to_host.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER;
-    transfer_to_host.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-    transfer_to_host.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+    VkBufferMemoryBarrier2 transfer_to_host{};
+    transfer_to_host.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2;
+    transfer_to_host.srcStageMask = VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT;
+    transfer_to_host.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+    transfer_to_host.dstStageMask = VK_PIPELINE_STAGE_2_HOST_BIT;
+    transfer_to_host.dstAccessMask = VK_ACCESS_2_HOST_READ_BIT;
     transfer_to_host.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
     transfer_to_host.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
     transfer_to_host.buffer = destination;
-    transfer_to_host.offset = 0;
     transfer_to_host.size = VK_WHOLE_SIZE;
-    pipeline_barrier(second_command, VK_PIPELINE_STAGE_TRANSFER_BIT,
-        VK_PIPELINE_STAGE_HOST_BIT, 0, 0, nullptr,
-        1, &transfer_to_host, 0, nullptr);
+    VkDependencyInfo buffer_dependency{};
+    buffer_dependency.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
+    buffer_dependency.bufferMemoryBarrierCount = 1;
+    buffer_dependency.pBufferMemoryBarriers = &transfer_to_host;
+    osvgpu_vulkan_fixture_cmd_pipeline_barrier2(second_command, &buffer_dependency);
     assert(end(second_command) == VK_SUCCESS);
     api_expected_copies[0] = {0, 0, 65472};
     api_expected_copies[1] = {65472, 65472, 64};
@@ -9047,6 +9165,69 @@ static void test_public_linear_images(PFN_vkGetInstanceProcAddr gipa,
     destroy_semaphore(device, allocation_semaphore, nullptr);
     destroy_fence(device, allocation_fence, nullptr);
 
+    // Equal synchronization2 layouts do not transition or match the tracked layout.
+    assert(begin(command, &begin_info) == VK_SUCCESS);
+    barrier_image(command, source_image, VK_IMAGE_LAYOUT_GENERAL,
+        VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0, VK_ACCESS_TRANSFER_WRITE_BIT,
+        VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+    VkImageMemoryBarrier2 equal_image{};
+    equal_image.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
+    equal_image.srcQueueFamilyIndex = equal_image.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    equal_image.image = source_image;
+    equal_image.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    equal_image.oldLayout = equal_image.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+    VkBufferMemoryBarrier2 buffer_scope{};
+    buffer_scope.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2;
+    buffer_scope.srcQueueFamilyIndex = buffer_scope.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    buffer_scope.buffer = source_buffer; buffer_scope.size = VK_WHOLE_SIZE;
+    VkDependencyInfo equal_info{}; equal_info.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
+    equal_info.bufferMemoryBarrierCount = 1; equal_info.pBufferMemoryBarriers = &buffer_scope;
+    equal_info.imageMemoryBarrierCount = 1; equal_info.pImageMemoryBarriers = &equal_image;
+    osvgpu_vulkan_fixture_cmd_pipeline_barrier2(command, &equal_info);
+    equal_image.oldLayout = equal_image.newLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    osvgpu_vulkan_fixture_cmd_pipeline_barrier2(command, &equal_info);
+    barrier_image(command, source_image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+        VK_IMAGE_LAYOUT_GENERAL, 0, 0, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+    assert(end(command) == VK_SUCCESS);
+    VkSubmitInfo equal_submit{}; equal_submit.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+    equal_submit.commandBufferCount = 1; equal_submit.pCommandBuffers = &command;
+    assert(submit(queue, 1, &equal_submit, VK_NULL_HANDLE) == VK_SUCCESS);
+    assert(reset(command, 0) == VK_SUCCESS);
+
+    // Reject a second invalid resource barrier before retaining the first.
+    for (bool source_scope : {false, true}) {
+        const auto reject_scope = [&](auto first, VkDependencyInfo dependency) {
+            auto invalid = first;
+            const VkAccessFlags2 read = VK_ACCESS_2_TRANSFER_READ_BIT;
+            if (source_scope) {
+                invalid.srcStageMask = VK_PIPELINE_STAGE_2_CLEAR_BIT;
+                invalid.srcAccessMask = read;
+            } else {
+                invalid.dstStageMask = VK_PIPELINE_STAGE_2_NONE;
+                invalid.dstAccessMask = VK_ACCESS_2_TRANSFER_READ_BIT;
+            }
+            const decltype(first) barriers[] = {first, invalid};
+            if constexpr (std::is_same_v<decltype(first), VkBufferMemoryBarrier2>) {
+                dependency.imageMemoryBarrierCount = 0;
+                dependency.pImageMemoryBarriers = nullptr;
+                dependency.bufferMemoryBarrierCount = 2;
+                dependency.pBufferMemoryBarriers = barriers;
+            } else {
+                dependency.bufferMemoryBarrierCount = 0;
+                dependency.pBufferMemoryBarriers = nullptr;
+                dependency.imageMemoryBarrierCount = 2;
+                dependency.pImageMemoryBarriers = barriers;
+            }
+            assert(begin(command, &begin_info) == VK_SUCCESS);
+            osvgpu_vulkan_fixture_cmd_pipeline_barrier2_khr(command, &dependency);
+            assert(osvgpu_vulkan_fixture_barrier2_record_count(command) == 0);
+            assert(end(command) == VK_ERROR_INITIALIZATION_FAILED);
+            assert(reset(command, 0) == VK_SUCCESS);
+        };
+        reject_scope(buffer_scope, equal_info);
+        reject_scope(equal_image, equal_info);
+    }
+
     // Reject after a valid transition has already changed the submission plan.
     // A subsequent submission must start from the retired GENERAL layout.
     assert(begin(command, &begin_info) == VK_SUCCESS);
@@ -9205,10 +9386,44 @@ static void test_public_linear_images(PFN_vkGetInstanceProcAddr gipa,
     in_place_info.regionCount = 2;
     in_place_info.pRegions = in_place_regions;
     osvgpu_vulkan_fixture_cmd_copy_image2_khr(command, &in_place_info);
-    barrier_image(command, destination_image, VK_IMAGE_LAYOUT_GENERAL,
-        VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_ACCESS_TRANSFER_WRITE_BIT,
-        VK_ACCESS_TRANSFER_READ_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
-        VK_PIPELINE_STAGE_TRANSFER_BIT);
+    VkImageMemoryBarrier2 readback_transition{};
+    readback_transition.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
+    readback_transition.srcStageMask = VK_PIPELINE_STAGE_2_COPY_BIT;
+    readback_transition.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+    readback_transition.dstStageMask = VK_PIPELINE_STAGE_2_COPY_BIT;
+    readback_transition.dstAccessMask = VK_ACCESS_2_TRANSFER_READ_BIT;
+    readback_transition.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    readback_transition.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    readback_transition.oldLayout = VK_IMAGE_LAYOUT_GENERAL;
+    readback_transition.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+    readback_transition.image = destination_image;
+    readback_transition.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    VkBufferMemoryBarrier2 readback_buffer_scope{};
+    readback_buffer_scope.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2;
+    readback_buffer_scope.srcStageMask = VK_PIPELINE_STAGE_2_CLEAR_BIT;
+    readback_buffer_scope.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+    readback_buffer_scope.dstStageMask = VK_PIPELINE_STAGE_2_NONE;
+    readback_buffer_scope.dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT;
+    readback_buffer_scope.srcQueueFamilyIndex = readback_buffer_scope.dstQueueFamilyIndex =
+        VK_QUEUE_FAMILY_IGNORED;
+    readback_buffer_scope.buffer = destination_buffer;
+    readback_buffer_scope.size = VK_WHOLE_SIZE;
+    VkDependencyInfo image_dependency{};
+    image_dependency.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
+    image_dependency.imageMemoryBarrierCount = 1;
+    image_dependency.pImageMemoryBarriers = &readback_transition;
+    image_dependency.bufferMemoryBarrierCount = 1;
+    image_dependency.pBufferMemoryBarriers = &readback_buffer_scope;
+    const uint32_t mixed_scope_index = osvgpu_vulkan_fixture_barrier2_record_count(command);
+    osvgpu_vulkan_fixture_cmd_pipeline_barrier2_khr(command, &image_dependency);
+    assert(osvgpu_vulkan_fixture_barrier2_record_count(command) == mixed_scope_index + 2);
+    assert(osvgpu_vulkan_fixture_barrier2_scope_matches(command, mixed_scope_index,
+        VK_PIPELINE_STAGE_2_CLEAR_BIT, VK_PIPELINE_STAGE_2_NONE, VK_ACCESS_2_TRANSFER_WRITE_BIT,
+        VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT,
+        VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2));
+    assert(osvgpu_vulkan_fixture_barrier2_scope_matches(command, mixed_scope_index + 1,
+        VK_PIPELINE_STAGE_2_COPY_BIT, VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
+        VK_ACCESS_2_TRANSFER_READ_BIT, VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2));
     VkBufferImageCopy in_place_read{};
     in_place_read.bufferOffset = 20;
     in_place_read.bufferRowLength = 4;

@@ -344,6 +344,8 @@ struct VkRecordedCommand {
     void *payload;
     uint32_t fill_value;
     VkPipelineStageFlags src_stage, dst_stage;
+    VkPipelineStageFlags2 src_stage2, dst_stage2;
+    bool barrier2_no_layout_transition;
     VkDependencyFlags dependency_flags;
     uint32_t memory_barrier_count, buffer_barrier_count;
     VkMemoryBarrier *memory_barriers;
@@ -9704,6 +9706,232 @@ static VKAPI_ATTR void VKAPI_CALL cmd_pipeline_barrier(VkCommandBuffer command_b
 }
 
 #ifdef OSVGPU_WDDM_FIXTURE
+// Private fixture entry point only. Synchronization2 records one legacy
+// recorder node per dependency so unrelated barrier scopes never get ORed.
+// The WDDM callback model has no native pipeline barrier packet; the recorder
+// preserves order, resources and image layout plans for the supported subset.
+static bool barrier2_stage(VkPipelineStageFlags2 stage, VkPipelineStageFlags &legacy)
+{
+    constexpr VkPipelineStageFlags2 supported = VK_PIPELINE_STAGE_2_NONE |
+        VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT | VK_PIPELINE_STAGE_2_TRANSFER_BIT |
+        VK_PIPELINE_STAGE_2_HOST_BIT | VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT |
+        VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_2_COPY_BIT |
+        VK_PIPELINE_STAGE_2_RESOLVE_BIT | VK_PIPELINE_STAGE_2_BLIT_BIT |
+        VK_PIPELINE_STAGE_2_CLEAR_BIT;
+    if (stage & ~supported) return false;
+    legacy = 0;
+    if (stage & (VK_PIPELINE_STAGE_2_TRANSFER_BIT | VK_PIPELINE_STAGE_2_COPY_BIT |
+        VK_PIPELINE_STAGE_2_RESOLVE_BIT | VK_PIPELINE_STAGE_2_BLIT_BIT |
+        VK_PIPELINE_STAGE_2_CLEAR_BIT)) legacy |= VK_PIPELINE_STAGE_TRANSFER_BIT;
+    if (stage & VK_PIPELINE_STAGE_2_HOST_BIT) legacy |= VK_PIPELINE_STAGE_HOST_BIT;
+    if (stage & VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT) legacy |= VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT;
+    if (stage & VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT) legacy |= VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT;
+    if (stage & VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT) legacy |= VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+    return true;
+}
+
+static bool barrier2_access(VkAccessFlags2 access, VkAccessFlags &legacy,
+    VkPipelineStageFlags2 stage)
+{
+    constexpr VkAccessFlags2 supported = VK_ACCESS_2_TRANSFER_READ_BIT |
+        VK_ACCESS_2_TRANSFER_WRITE_BIT | VK_ACCESS_2_HOST_READ_BIT |
+        VK_ACCESS_2_HOST_WRITE_BIT | VK_ACCESS_2_MEMORY_READ_BIT |
+        VK_ACCESS_2_MEMORY_WRITE_BIT;
+    if (access & ~supported) return false;
+    constexpr VkPipelineStageFlags2 transfer_read_stages = VK_PIPELINE_STAGE_2_TRANSFER_BIT |
+        VK_PIPELINE_STAGE_2_COPY_BIT | VK_PIPELINE_STAGE_2_RESOLVE_BIT |
+        VK_PIPELINE_STAGE_2_BLIT_BIT | VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+    if ((access & VK_ACCESS_2_TRANSFER_READ_BIT) && !(stage & transfer_read_stages)) return false;
+    if ((access & VK_ACCESS_2_TRANSFER_WRITE_BIT) &&
+        !(stage & (transfer_read_stages | VK_PIPELINE_STAGE_2_CLEAR_BIT))) return false;
+    // Generic memory bits are valid even when the effective scope is empty.
+    if ((access & (VK_ACCESS_2_HOST_READ_BIT | VK_ACCESS_2_HOST_WRITE_BIT)) &&
+        !(stage & VK_PIPELINE_STAGE_2_HOST_BIT)) return false;
+    legacy = static_cast<VkAccessFlags>(access);
+    return true;
+}
+
+static void rollback_barrier2_recording(VkCommandBuffer cb, VkRecordedCommand *old_tail,
+    bool old_bad, VkResult old_error)
+{
+    VkRecordedCommand *first = old_tail ? old_tail->next : cb->commands;
+    if (old_tail) old_tail->next = nullptr; else cb->commands = nullptr;
+    while (first) {
+        VkRecordedCommand *next = first->next;
+        free_command_storage(cb->pool, first->memory_barriers);
+        free_command_storage(cb->pool, first->buffer_barriers);
+        free_command_storage(cb->pool, first->image_barriers);
+        first->~VkRecordedCommand();
+        free_command_storage(cb->pool, first);
+        first = next;
+    }
+    cb->bad_command = true;
+    cb->recording_error = old_bad ? old_error : VK_ERROR_OUT_OF_HOST_MEMORY;
+}
+
+static void cmd_pipeline_barrier2_fixture(VkCommandBuffer cb, const VkDependencyInfo *info)
+{
+    if (!command_buffer_recording(cb) || cb->bad_command || !info ||
+        info->sType != VK_STRUCTURE_TYPE_DEPENDENCY_INFO || info->pNext ||
+        (info->dependencyFlags & ~VK_DEPENDENCY_BY_REGION_BIT) ||
+        (info->memoryBarrierCount && !info->pMemoryBarriers) ||
+        (info->bufferMemoryBarrierCount && !info->pBufferMemoryBarriers) ||
+        (info->imageMemoryBarrierCount && !info->pImageMemoryBarriers) ||
+        info->memoryBarrierCount > SIZE_MAX / sizeof(VkMemoryBarrier2) ||
+        info->bufferMemoryBarrierCount > SIZE_MAX / sizeof(VkBufferMemoryBarrier2) ||
+        info->imageMemoryBarrierCount > SIZE_MAX / sizeof(VkImageMemoryBarrier2) ||
+        info->memoryBarrierCount > UINT32_MAX - info->bufferMemoryBarrierCount ||
+        info->memoryBarrierCount + info->bufferMemoryBarrierCount >
+            UINT32_MAX - info->imageMemoryBarrierCount) {
+        if (cb && cb->state == osvgpu_command_state::recording) cb->bad_command = true;
+        return;
+    }
+    auto validate_stages = [](VkPipelineStageFlags2 src, VkPipelineStageFlags2 dst) {
+        VkPipelineStageFlags a{}, b{};
+        return barrier2_stage(src, a) && barrier2_stage(dst, b);
+    };
+    // Validate the complete dependency before appending any command.
+    for (uint32_t i = 0; i < info->memoryBarrierCount; ++i) {
+        const auto &b = info->pMemoryBarriers[i];
+        VkAccessFlags a{}, z{};
+        if (b.sType != VK_STRUCTURE_TYPE_MEMORY_BARRIER_2 || b.pNext ||
+            !validate_stages(b.srcStageMask, b.dstStageMask) ||
+            !barrier2_access(b.srcAccessMask, a, b.srcStageMask) ||
+            !barrier2_access(b.dstAccessMask, z, b.dstStageMask)) goto invalid;
+    }
+    for (uint32_t i = 0; i < info->bufferMemoryBarrierCount; ++i) {
+        const auto &b = info->pBufferMemoryBarriers[i]; VkAccessFlags a{}, z{};
+        VkBuffer buffer = b.buffer;
+        bool family = (b.srcQueueFamilyIndex == VK_QUEUE_FAMILY_IGNORED &&
+            b.dstQueueFamilyIndex == VK_QUEUE_FAMILY_IGNORED) ||
+            (b.srcQueueFamilyIndex == 0 && b.dstQueueFamilyIndex == 0);
+        VkDeviceSize size = b.size == VK_WHOLE_SIZE && buffer && b.offset < buffer->size ?
+            buffer->size - b.offset : b.size;
+        if (b.sType != VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2 || b.pNext || !family ||
+            !buffer || buffer->owner != cb->owner || !buffer->live || buffer->destroy_requested ||
+            b.offset >= buffer->size || !size || size > buffer->size - b.offset ||
+            !validate_stages(b.srcStageMask, b.dstStageMask) ||
+            !barrier2_access(b.srcAccessMask, a, b.srcStageMask) ||
+            !barrier2_access(b.dstAccessMask, z, b.dstStageMask)) goto invalid;
+    }
+    for (uint32_t i = 0; i < info->imageMemoryBarrierCount; ++i) {
+        const auto &b = info->pImageMemoryBarriers[i]; VkAccessFlags a{}, z{};
+        VkImage image = b.image; const auto &r = b.subresourceRange;
+        bool family = (b.srcQueueFamilyIndex == VK_QUEUE_FAMILY_IGNORED &&
+            b.dstQueueFamilyIndex == VK_QUEUE_FAMILY_IGNORED) ||
+            (b.srcQueueFamilyIndex == 0 && b.dstQueueFamilyIndex == 0);
+        if (b.sType != VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2 || b.pNext || !family ||
+            !image || image->owner != cb->owner || !image->live || image->destroy_requested ||
+            (b.oldLayout != b.newLayout &&
+                ((b.newLayout == VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL && !(image->usage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT)) ||
+                 (b.newLayout == VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL && !(image->usage & VK_IMAGE_USAGE_TRANSFER_DST_BIT)))) ||
+            r.aspectMask != VK_IMAGE_ASPECT_COLOR_BIT || r.baseMipLevel || r.levelCount != 1 ||
+            r.baseArrayLayer || r.layerCount != 1 || !valid_image_layout(b.oldLayout, false) ||
+            !(b.oldLayout == b.newLayout ? valid_image_layout(b.newLayout, false) :
+                valid_image_layout(b.newLayout, true)) ||
+            !validate_stages(b.srcStageMask, b.dstStageMask) ||
+            !barrier2_access(b.srcAccessMask, a, b.srcStageMask) ||
+            !barrier2_access(b.dstAccessMask, z, b.dstStageMask)) goto invalid;
+    }
+    {
+        VkRecordedCommand *tail = cb->commands; while (tail && tail->next) tail = tail->next;
+        VkRecordedCommand *const initial_tail = tail;
+        const bool old_bad = cb->bad_command; const VkResult old_error = cb->recording_error;
+        const uint32_t total = info->memoryBarrierCount + info->bufferMemoryBarrierCount +
+            info->imageMemoryBarrierCount;
+        for (uint32_t n = 0; n < (total ? total : 1); ++n) {
+            VkMemoryBarrier mb{}; VkBufferMemoryBarrier bb{}; VkImageMemoryBarrier ib{};
+            VkPipelineStageFlags src = VK_PIPELINE_STAGE_TRANSFER_BIT, dst = VK_PIPELINE_STAGE_TRANSFER_BIT;
+            uint32_t mc = 0, bc = 0, ic = 0;
+            if (n < info->memoryBarrierCount) {
+                const auto &s = info->pMemoryBarriers[n]; VkAccessFlags a{}, z{};
+                barrier2_stage(s.srcStageMask, src); barrier2_stage(s.dstStageMask, dst);
+                barrier2_access(s.srcAccessMask, a, s.srcStageMask); barrier2_access(s.dstAccessMask, z, s.dstStageMask);
+                mb.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER; mb.srcAccessMask = a; mb.dstAccessMask = z; mc = 1;
+            } else if (n < info->memoryBarrierCount + info->bufferMemoryBarrierCount) {
+                const auto &s = info->pBufferMemoryBarriers[n - info->memoryBarrierCount]; VkAccessFlags a{}, z{};
+                barrier2_stage(s.srcStageMask, src); barrier2_stage(s.dstStageMask, dst);
+                barrier2_access(s.srcAccessMask, a, s.srcStageMask); barrier2_access(s.dstAccessMask, z, s.dstStageMask);
+                bb.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER; bb.srcAccessMask = a; bb.dstAccessMask = z;
+                bb.srcQueueFamilyIndex = s.srcQueueFamilyIndex; bb.dstQueueFamilyIndex = s.dstQueueFamilyIndex;
+                bb.buffer = s.buffer; bb.offset = s.offset; bb.size = s.size; bc = 1;
+            } else if (total) {
+                const auto &s = info->pImageMemoryBarriers[n - info->memoryBarrierCount - info->bufferMemoryBarrierCount]; VkAccessFlags a{}, z{};
+                barrier2_stage(s.srcStageMask, src); barrier2_stage(s.dstStageMask, dst);
+                barrier2_access(s.srcAccessMask, a, s.srcStageMask); barrier2_access(s.dstAccessMask, z, s.dstStageMask);
+                ib.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER; ib.srcAccessMask = a; ib.dstAccessMask = z;
+                ib.oldLayout = s.oldLayout; ib.newLayout = s.newLayout;
+                if (s.oldLayout == s.newLayout) ib.oldLayout = ib.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+                ib.srcQueueFamilyIndex = s.srcQueueFamilyIndex;
+                ib.dstQueueFamilyIndex = s.dstQueueFamilyIndex; ib.image = s.image; ib.subresourceRange = s.subresourceRange; ic = 1;
+            }
+            cmd_pipeline_barrier(cb, src ? src : static_cast<VkPipelineStageFlags>(VK_PIPELINE_STAGE_TRANSFER_BIT),
+                dst ? dst : static_cast<VkPipelineStageFlags>(VK_PIPELINE_STAGE_TRANSFER_BIT), info->dependencyFlags,
+                mc, mc ? &mb : nullptr, bc, bc ? &bb : nullptr, ic, ic ? &ib : nullptr);
+            VkRecordedCommand *created = tail ? tail->next : cb->commands;
+            if (created) {
+                created->src_stage = src; created->dst_stage = dst;
+                if (n < info->memoryBarrierCount) {
+                    created->src_stage2 = info->pMemoryBarriers[n].srcStageMask;
+                    created->dst_stage2 = info->pMemoryBarriers[n].dstStageMask;
+                } else if (n < info->memoryBarrierCount + info->bufferMemoryBarrierCount) {
+                    const auto &scope = info->pBufferMemoryBarriers[n - info->memoryBarrierCount];
+                    created->src_stage2 = scope.srcStageMask; created->dst_stage2 = scope.dstStageMask;
+                } else if (total) {
+                    const auto &scope = info->pImageMemoryBarriers[n - info->memoryBarrierCount - info->bufferMemoryBarrierCount];
+                    created->src_stage2 = scope.srcStageMask; created->dst_stage2 = scope.dstStageMask;
+                    created->barrier2_no_layout_transition = scope.oldLayout == scope.newLayout;
+                }
+            }
+            if (cb->bad_command) { rollback_barrier2_recording(cb, initial_tail, old_bad, old_error); return; }
+            tail = created;
+        }
+        return;
+    }
+invalid:
+    if (cb && cb->state == osvgpu_command_state::recording) cb->bad_command = true;
+}
+extern "C" VKAPI_ATTR void VKAPI_CALL osvgpu_vulkan_fixture_cmd_pipeline_barrier2(
+    VkCommandBuffer cb, const VkDependencyInfo *info) { cmd_pipeline_barrier2_fixture(cb, info); }
+extern "C" VKAPI_ATTR void VKAPI_CALL osvgpu_vulkan_fixture_cmd_pipeline_barrier2_khr(
+    VkCommandBuffer cb, const VkDependencyInfoKHR *info) { cmd_pipeline_barrier2_fixture(cb, info); }
+extern "C" uint32_t osvgpu_vulkan_fixture_barrier2_record_count(VkCommandBuffer cb)
+{
+    uint32_t count = 0;
+    for (auto *command = cb ? cb->commands : nullptr; command; command = command->next)
+        if (command->type == osvgpu_recorded_command_type::barrier) ++count;
+    return count;
+}
+extern "C" bool osvgpu_vulkan_fixture_barrier2_scope_matches(VkCommandBuffer cb,
+    uint32_t index, VkPipelineStageFlags2 src, VkPipelineStageFlags2 dst,
+    VkAccessFlags2 src_access, VkAccessFlags2 dst_access, VkStructureType type)
+{
+    for (auto *command = cb ? cb->commands : nullptr; command; command = command->next) {
+        if (command->type != osvgpu_recorded_command_type::barrier) continue;
+        if (index--) continue;
+        if (command->src_stage2 != src || command->dst_stage2 != dst) return false;
+        switch (type) {
+        case VK_STRUCTURE_TYPE_MEMORY_BARRIER_2:
+            return command->memory_barrier_count == 1 &&
+                command->memory_barriers[0].srcAccessMask == src_access &&
+                command->memory_barriers[0].dstAccessMask == dst_access;
+        case VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2:
+            return command->buffer_barrier_count == 1 &&
+                command->buffer_barriers[0].srcAccessMask == src_access &&
+                command->buffer_barriers[0].dstAccessMask == dst_access;
+        case VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2:
+            return command->image_barrier_count == 1 &&
+                command->image_barriers[0].srcAccessMask == src_access &&
+                command->image_barriers[0].dstAccessMask == dst_access;
+        default:
+            return false;
+        }
+    }
+    return false;
+}
+#endif
+
+#ifdef OSVGPU_WDDM_FIXTURE
 extern "C" VKAPI_ATTR void VKAPI_CALL osvgpu_vulkan_fixture_cmd_wait_events(VkCommandBuffer command_buffer,
     uint32_t event_count, const VkEvent *events, VkPipelineStageFlags src_stage,
     VkPipelineStageFlags dst_stage, uint32_t memory_barrier_count,
@@ -10853,9 +11081,9 @@ static VkResult validate_recorded_stream(VkDevice device, osvgpu_submission &sub
                     return VK_ERROR_OUT_OF_HOST_MEMORY;
                 if (!image || image->owner != device || !image->live || !image->storage ||
                     !image->storage->allocation || !planned ||
-                    (barrier.oldLayout != VK_IMAGE_LAYOUT_UNDEFINED &&
+                    (!command->barrier2_no_layout_transition && barrier.oldLayout != VK_IMAGE_LAYOUT_UNDEFINED &&
                         planned->layout != barrier.oldLayout)) return VK_ERROR_INITIALIZATION_FAILED;
-                planned->layout = barrier.newLayout;
+                if (!command->barrier2_no_layout_transition) planned->layout = barrier.newLayout;
             }
         } else if (command->type == osvgpu_recorded_command_type::set_event ||
             command->type == osvgpu_recorded_command_type::reset_event) {
