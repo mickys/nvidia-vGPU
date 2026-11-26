@@ -1757,3 +1757,13 @@ Affected catalog rows:
 Current-source strict production ICD, WDDM and direct ICD builds passed, and both private Wine replays passed. The repeated simultaneous-use primary buffer fixture verified ordered copies with one staging entry per occurrence, plus failed destruction and retry. This remains synchronous submission-owned staging. Semaphore reservations and signal state, queue busy state, image layout planning, and fence and command-buffer lifetimes remain shared; deferred timeline execution is not implemented. The review noted that partial create failure after earlier entries and multi-entry execution failure still need targeted coverage. Native GPU qualification remains open.
 
 Code commit: 0d63b3debeb7076664acdb00c7e830b578433b6c. Approved patch SHA-256: 09a60958b1bd98316886b5407aaa37b3dbfa30c0d2f716b1d44ad27b819abec6. Independent review: vulkan-review-submission-ownership-09a60958. Evidence: ./evidence.html#vulkan-descriptor-templates-887f710. Run records: /root/.t3/worktrees/vgpu-drivers/tmp/runs/merger/sprint-submission-staging-merge-01/.
+
+## Vulkan · push descriptor 2 recorder metadata and atomic rollback fixture
+
+Commit timestamp: 2026-11-26T12:00:00+02:00 · code commit pending
+
+The strict WDDM fixture records exact requested stage masks as recorder metadata, preserves graphics and compute bind-point records, and verifies that an allocation failure after graphics preparation removes every record added by that call, reports `VK_ERROR_OUT_OF_HOST_MEMORY`, and frees temporary storage. Failure injection covers each of the three compute allocations following graphics preparation. Existing commands are outside the rollback tail by inspection. Strict production ICD, WDDM fixture and direct ICD builds passed; both private Wine replays exited zero.
+
+These records do not demonstrate narrowed execution: `VkPushDescriptorSetInfo` graphics subsets still affect the entire graphics bind point at execution. This fixture has no shader consumption. The four core/KHR push2 rows remain Blocked; production dispatch, public exposure, shader consumption and native GPU qualification are not established.
+
+Approved patch SHA-256 `d4732a18872ee658a213b3bc86fba7b63be8751c7621681b757cc667f42c52b9`; independent review `vulkan-review-push-descriptors2-d4732a18` (approved). Evidence: [push descriptor 2 atomic rollback fixture](./evidence.html#vulkan-push-descriptors2-atomic-EDC884C). Run: `/root/.t3/worktrees/vgpu-drivers/tmp/runs/merger/sprint-push-descriptors2-merge-01`.
