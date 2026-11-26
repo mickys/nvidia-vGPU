@@ -270,6 +270,7 @@ struct VkRecordedCommand {
     uint32_t *dynamic_offsets;
     uint32_t descriptor_set;
     uint32_t push_descriptor_write_count;
+    VkShaderStageFlags push_descriptor_stage_flags;
     VkWriteDescriptorSet *push_descriptor_writes;
     uint8_t *push_descriptor_payloads;
     size_t push_descriptor_payload_count;
@@ -827,6 +828,21 @@ extern "C" bool osvgpu_vulkan_fixture_push_descriptor_state(
         }
     }
     return records == expected_records;
+}
+
+extern "C" bool osvgpu_vulkan_fixture_push_descriptor_stage_state(
+    VkCommandBuffer buffer, uint32_t expected_records,
+    VkShaderStageFlags expected_stage_flags)
+{
+    if (!buffer || !command_buffer_recording(buffer)) return false;
+    uint32_t records = 0;
+    VkShaderStageFlags stages = 0;
+    for (auto *command = buffer->commands; command; command = command->next) {
+        if (command->type != osvgpu_recorded_command_type::push_descriptor_set) continue;
+        ++records;
+        stages |= command->push_descriptor_stage_flags;
+    }
+    return records == expected_records && stages == expected_stage_flags;
 }
 #endif
 
@@ -6967,8 +6983,21 @@ static VKAPI_ATTR void VKAPI_CALL cmd_push_constants(VkCommandBuffer buffer,
     command->push_data = payload;
 }
 
-static VKAPI_ATTR void VKAPI_CALL cmd_push_descriptor_set(VkCommandBuffer buffer,
-    VkPipelineBindPoint bind_point, VkPipelineLayout pipeline_layout, uint32_t set_index,
+static int fixture_push_allocation_failure = -1;
+extern "C" void osvgpu_vulkan_fixture_fail_push_allocation_after(int count)
+{
+    fixture_push_allocation_failure = count;
+}
+static bool fixture_fail_push_allocation()
+{
+    if (fixture_push_allocation_failure == 0) return true;
+    if (fixture_push_allocation_failure > 0) --fixture_push_allocation_failure;
+    return false;
+}
+
+static VKAPI_ATTR void VKAPI_CALL cmd_push_descriptor_set_common(VkCommandBuffer buffer,
+    VkPipelineBindPoint bind_point, VkShaderStageFlags stage_flags,
+    VkPipelineLayout pipeline_layout, uint32_t set_index,
     uint32_t write_count, const VkWriteDescriptorSet *writes)
 {
     if (!command_buffer_recording(buffer)) {
@@ -7037,10 +7066,10 @@ static VKAPI_ATTR void VKAPI_CALL cmd_push_descriptor_set(VkCommandBuffer buffer
         buffer->bad_command = true;
         return;
     }
-    auto *saved_writes = static_cast<VkWriteDescriptorSet *>(allocate_command_storage(
+    auto *saved_writes = fixture_fail_push_allocation() ? nullptr : static_cast<VkWriteDescriptorSet *>(allocate_command_storage(
         buffer->pool, static_cast<size_t>(write_count) * sizeof(VkWriteDescriptorSet),
         alignof(VkWriteDescriptorSet)));
-    auto *saved_payloads = static_cast<uint8_t *>(
+    auto *saved_payloads = fixture_fail_push_allocation() ? nullptr : static_cast<uint8_t *>(
         allocate_command_storage(buffer->pool,
             static_cast<size_t>(payload_bytes), alignof(osvgpu_descriptor_payload)));
     if (!saved_writes || (descriptor_count && !saved_payloads)) {
@@ -7079,9 +7108,11 @@ static VKAPI_ATTR void VKAPI_CALL cmd_push_descriptor_set(VkCommandBuffer buffer
         else write.pBufferInfo = reinterpret_cast<const VkDescriptorBufferInfo *>(destination);
         payload_offset += static_cast<uint64_t>(write.descriptorCount) * element_size;
     }
-    auto *command = allocate_recorded_command(buffer,
+    auto *command = fixture_fail_push_allocation() ? nullptr : allocate_recorded_command(buffer,
         osvgpu_recorded_command_type::push_descriptor_set);
     if (!command) {
+        buffer->bad_command = true;
+        buffer->recording_error = VK_ERROR_OUT_OF_HOST_MEMORY;
         free_command_storage(buffer->pool, saved_writes);
         free_command_storage(buffer->pool, saved_payloads);
         return;
@@ -7091,10 +7122,61 @@ static VKAPI_ATTR void VKAPI_CALL cmd_push_descriptor_set(VkCommandBuffer buffer
     command->descriptor_layout_generation = layout_generation;
     command->descriptor_set = set_index;
     command->push_descriptor_write_count = write_count;
+    command->push_descriptor_stage_flags = stage_flags;
     command->push_descriptor_writes = saved_writes;
     command->push_descriptor_payloads = saved_payloads;
     command->push_descriptor_payload_count = static_cast<size_t>(descriptor_count);
     command->push_descriptor_payload_bytes = static_cast<uint32_t>(payload_bytes);
+}
+
+static VKAPI_ATTR void VKAPI_CALL cmd_push_descriptor_set(VkCommandBuffer buffer,
+    VkPipelineBindPoint bind_point, VkPipelineLayout pipeline_layout, uint32_t set_index,
+    uint32_t write_count, const VkWriteDescriptorSet *writes)
+{
+    const VkShaderStageFlags stages = bind_point == VK_PIPELINE_BIND_POINT_COMPUTE ?
+        VK_SHADER_STAGE_COMPUTE_BIT : VK_SHADER_STAGE_ALL_GRAPHICS;
+    cmd_push_descriptor_set_common(buffer, bind_point, stages, pipeline_layout,
+        set_index, write_count, writes);
+}
+
+static VKAPI_ATTR void VKAPI_CALL cmd_push_descriptor_set2(
+    VkCommandBuffer buffer, const VkPushDescriptorSetInfo *info)
+{
+    if (!command_buffer_recording(buffer)) {
+        if (buffer && buffer->state == osvgpu_command_state::recording)
+            buffer->bad_command = true;
+        return;
+    }
+    const VkShaderStageFlags supported = VK_SHADER_STAGE_ALL_GRAPHICS |
+        VK_SHADER_STAGE_COMPUTE_BIT;
+    if (!info || info->sType != VK_STRUCTURE_TYPE_PUSH_DESCRIPTOR_SET_INFO ||
+        info->pNext || !info->stageFlags || (info->stageFlags & ~supported) ||
+        !info->layout || !info->descriptorWriteCount || !info->pDescriptorWrites) {
+        buffer->bad_command = true;
+        return;
+    }
+    const VkShaderStageFlags graphics = info->stageFlags & VK_SHADER_STAGE_ALL_GRAPHICS;
+    const VkShaderStageFlags compute = info->stageFlags & VK_SHADER_STAGE_COMPUTE_BIT;
+    auto **tail = &buffer->commands;
+    while (*tail) tail = &(*tail)->next;
+    if (graphics)
+        cmd_push_descriptor_set_common(buffer, VK_PIPELINE_BIND_POINT_GRAPHICS,
+            graphics, info->layout, info->set,
+            info->descriptorWriteCount, info->pDescriptorWrites);
+    if (compute && !buffer->bad_command)
+        cmd_push_descriptor_set_common(buffer, VK_PIPELINE_BIND_POINT_COMPUTE,
+            VK_SHADER_STAGE_COMPUTE_BIT, info->layout, info->set,
+            info->descriptorWriteCount, info->pDescriptorWrites);
+    if (buffer->bad_command) {
+        while (*tail) {
+            auto *command = *tail;
+            *tail = command->next;
+            free_command_storage(buffer->pool, command->push_descriptor_writes);
+            free_command_storage(buffer->pool, command->push_descriptor_payloads);
+            command->~VkRecordedCommand();
+            free_command_storage(buffer->pool, command);
+        }
+    }
 }
 
 static VKAPI_ATTR void VKAPI_CALL cmd_push_descriptor_set_with_template(
@@ -7168,6 +7250,41 @@ static VKAPI_ATTR void VKAPI_CALL cmd_push_descriptor_set_with_template(
     std::free(entries);
     std::free(bindings);
 }
+
+static VKAPI_ATTR void VKAPI_CALL cmd_push_descriptor_set_with_template2(
+    VkCommandBuffer buffer, const VkPushDescriptorSetWithTemplateInfo *info)
+{
+    if (!command_buffer_recording(buffer)) {
+        if (buffer && buffer->state == osvgpu_command_state::recording)
+            buffer->bad_command = true;
+        return;
+    }
+    if (!info || info->sType !=
+            VK_STRUCTURE_TYPE_PUSH_DESCRIPTOR_SET_WITH_TEMPLATE_INFO || info->pNext) {
+        buffer->bad_command = true;
+        return;
+    }
+    cmd_push_descriptor_set_with_template(buffer, info->descriptorUpdateTemplate,
+        info->layout, info->set, info->pData);
+}
+
+// Private fixture entry points exercise the recorder without advertising
+// maintenance6 or Vulkan 1.4 commands through Vulkan dispatch.
+extern "C" void WINAPI osvgpu_vulkan_test_push_descriptor_set2_khr(
+    VkCommandBuffer buffer, const VkPushDescriptorSetInfo *info)
+{ cmd_push_descriptor_set2(buffer, info); }
+
+extern "C" void WINAPI osvgpu_vulkan_test_push_descriptor_set2_core(
+    VkCommandBuffer buffer, const VkPushDescriptorSetInfo *info)
+{ cmd_push_descriptor_set2(buffer, info); }
+
+extern "C" void WINAPI osvgpu_vulkan_test_push_descriptor_template2_khr(
+    VkCommandBuffer buffer, const VkPushDescriptorSetWithTemplateInfo *info)
+{ cmd_push_descriptor_set_with_template2(buffer, info); }
+
+extern "C" void WINAPI osvgpu_vulkan_test_push_descriptor_template2_core(
+    VkCommandBuffer buffer, const VkPushDescriptorSetWithTemplateInfo *info)
+{ cmd_push_descriptor_set_with_template2(buffer, info); }
 #endif
 
 [[maybe_unused]] static VKAPI_ATTR void VKAPI_CALL cmd_bind_descriptor_sets(VkCommandBuffer buffer,

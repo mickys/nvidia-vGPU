@@ -142,6 +142,17 @@ extern "C" bool osvgpu_vulkan_fixture_descriptor_binding_state(VkCommandBuffer,
 extern "C" bool osvgpu_vulkan_fixture_push_descriptor_state(VkCommandBuffer,
     uint32_t, VkPipelineLayout, VkPipelineBindPoint, uint32_t,
     const VkWriteDescriptorSet *, uint32_t);
+extern "C" void osvgpu_vulkan_fixture_fail_push_allocation_after(int);
+extern "C" bool osvgpu_vulkan_fixture_push_descriptor_stage_state(
+    VkCommandBuffer, uint32_t, VkShaderStageFlags);
+extern "C" void WINAPI osvgpu_vulkan_test_push_descriptor_set2_khr(
+    VkCommandBuffer, const VkPushDescriptorSetInfo *);
+extern "C" void WINAPI osvgpu_vulkan_test_push_descriptor_set2_core(
+    VkCommandBuffer, const VkPushDescriptorSetInfo *);
+extern "C" void WINAPI osvgpu_vulkan_test_push_descriptor_template2_khr(
+    VkCommandBuffer, const VkPushDescriptorSetWithTemplateInfo *);
+extern "C" void WINAPI osvgpu_vulkan_test_push_descriptor_template2_core(
+    VkCommandBuffer, const VkPushDescriptorSetWithTemplateInfo *);
 extern "C" VkResult WINAPI osvgpu_vulkan_fixture_set_debug_utils_object_name(
     VkDevice, const VkDebugUtilsObjectNameInfoEXT *);
 extern "C" VkResult WINAPI osvgpu_vulkan_fixture_set_debug_utils_object_tag(
@@ -5349,6 +5360,14 @@ static void test_public_descriptor_pool_lifecycle(PFN_vkGetInstanceProcAddr gipa
     const auto push_descriptor_set = reinterpret_cast<PFN_vkCmdPushDescriptorSetKHR>(
         gdpa(device, "vkCmdPushDescriptorSetKHR"));
     assert(push_descriptor_set && gipa(instance, "vkCmdPushDescriptorSetKHR") == nullptr);
+    assert(!gdpa(device, "vkCmdPushDescriptorSet2KHR") &&
+        !gdpa(device, "vkCmdPushDescriptorSet2") &&
+        !gipa(instance, "vkCmdPushDescriptorSet2KHR") &&
+        !gipa(instance, "vkCmdPushDescriptorSet2"));
+    assert(!gdpa(device, "vkCmdPushDescriptorSetWithTemplate2KHR") &&
+        !gdpa(device, "vkCmdPushDescriptorSetWithTemplate2") &&
+        !gipa(instance, "vkCmdPushDescriptorSetWithTemplate2KHR") &&
+        !gipa(instance, "vkCmdPushDescriptorSetWithTemplate2"));
     VkDescriptorSetLayoutBinding push_bindings[2]{};
     push_bindings[0].binding = 0;
     push_bindings[0].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
@@ -5482,7 +5501,93 @@ static void test_public_descriptor_pool_lifecycle(PFN_vkGetInstanceProcAddr gipa
         push_pipeline, VK_PIPELINE_BIND_POINT_COMPUTE, 0, nullptr, 0));
     assert(end_command_buffer(command_buffer) == VK_SUCCESS);
     assert(reset_command_pool(device, command_pool, 0) == VK_SUCCESS);
-    std::puts("PASS vkCmdPushDescriptorSetKHR fixture: unique push layout, compatible bind point, shared write validation, normalized caller-owned payload snapshot, rejection and reset rollback; shader consumption remains unimplemented");
+    expected_push_writes[0].dstArrayElement = 0;
+    VkDescriptorBufferInfo push2_buffers[2] = {
+        {reinterpret_cast<VkBuffer>(0x6161), 16, 80},
+        {reinterpret_cast<VkBuffer>(0x6262), 32, 96}};
+    VkDescriptorImageInfo push2_image{VK_NULL_HANDLE,
+        reinterpret_cast<VkImageView>(0x6363), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+    VkWriteDescriptorSet push2_writes[2];
+    std::memcpy(push2_writes, expected_push_writes, sizeof(push2_writes));
+    push2_writes[0].pBufferInfo = push2_buffers;
+    push2_writes[1].pImageInfo = &push2_image;
+    VkWriteDescriptorSet expected_push2_writes[2];
+    std::memcpy(expected_push2_writes, push2_writes, sizeof(push2_writes));
+    VkDescriptorBufferInfo expected_push2_buffers[2];
+    std::memcpy(expected_push2_buffers, push2_buffers, sizeof(push2_buffers));
+    VkDescriptorImageInfo expected_push2_image = push2_image;
+    expected_push2_writes[0].pBufferInfo = expected_push2_buffers;
+    expected_push2_writes[1].pImageInfo = &expected_push2_image;
+    VkPushDescriptorSetInfo push_set2_info{};
+    push_set2_info.sType = VK_STRUCTURE_TYPE_PUSH_DESCRIPTOR_SET_INFO;
+    push_set2_info.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+    push_set2_info.layout = push_pipeline;
+    push_set2_info.set = 0;
+    push_set2_info.descriptorWriteCount = 2;
+    push_set2_info.pDescriptorWrites = push2_writes;
+    assert(begin_command_buffer(command_buffer, &command_begin_info) == VK_SUCCESS);
+    osvgpu_vulkan_test_push_descriptor_set2_khr(command_buffer, &push_set2_info);
+    push2_buffers[0].offset = 700;
+    push2_image.imageView = VK_NULL_HANDLE;
+    push2_writes[0].dstBinding = 99;
+    assert(osvgpu_vulkan_fixture_push_descriptor_state(command_buffer, 1,
+        push_pipeline, VK_PIPELINE_BIND_POINT_COMPUTE, 0, expected_push2_writes, 2));
+    assert(osvgpu_vulkan_fixture_push_descriptor_stage_state(command_buffer, 1,
+        VK_SHADER_STAGE_COMPUTE_BIT));
+    assert(end_command_buffer(command_buffer) == VK_SUCCESS);
+    assert(reset_command_pool(device, command_pool, 0) == VK_SUCCESS);
+    push2_buffers[0].offset = expected_push2_buffers[0].offset;
+    push2_image.imageView = expected_push2_image.imageView;
+    push2_writes[0].dstBinding = expected_push2_writes[0].dstBinding;
+    push_set2_info.stageFlags = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_COMPUTE_BIT;
+    assert(begin_command_buffer(command_buffer, &command_begin_info) == VK_SUCCESS);
+    osvgpu_vulkan_test_push_descriptor_set2_core(command_buffer, &push_set2_info);
+    assert(osvgpu_vulkan_fixture_push_descriptor_stage_state(command_buffer, 2,
+        VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_COMPUTE_BIT));
+    assert(end_command_buffer(command_buffer) == VK_SUCCESS);
+    assert(reset_command_pool(device, command_pool, 0) == VK_SUCCESS);
+    const VkShaderStageFlags graphics_masks[] = { VK_SHADER_STAGE_VERTEX_BIT,
+        VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT, VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT,
+        VK_SHADER_STAGE_GEOMETRY_BIT, VK_SHADER_STAGE_FRAGMENT_BIT,
+        VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT };
+    for (auto mask : graphics_masks) {
+        for (auto mixed : {false, true}) {
+            push_set2_info.stageFlags = mask | (mixed ? VK_SHADER_STAGE_COMPUTE_BIT : 0);
+            assert(begin_command_buffer(command_buffer, &command_begin_info) == VK_SUCCESS);
+            osvgpu_vulkan_test_push_descriptor_set2_core(command_buffer, &push_set2_info);
+            assert(osvgpu_vulkan_fixture_push_descriptor_stage_state(command_buffer,
+                mixed ? 2 : 1, push_set2_info.stageFlags));
+            assert(end_command_buffer(command_buffer) == VK_SUCCESS);
+            assert(reset_command_pool(device, command_pool, 0) == VK_SUCCESS);
+        }
+    }
+    push_set2_info.stageFlags = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_COMPUTE_BIT;
+    for (int failure = 3; failure < 6; ++failure) {
+        assert(begin_command_buffer(command_buffer, &command_begin_info) == VK_SUCCESS);
+        osvgpu_vulkan_fixture_fail_push_allocation_after(failure);
+        osvgpu_vulkan_test_push_descriptor_set2_core(command_buffer, &push_set2_info);
+        osvgpu_vulkan_fixture_fail_push_allocation_after(-1);
+        assert(osvgpu_vulkan_fixture_push_descriptor_stage_state(command_buffer, 0, 0));
+        assert(end_command_buffer(command_buffer) == VK_ERROR_OUT_OF_HOST_MEMORY);
+        assert(reset_command_pool(device, command_pool, 0) == VK_SUCCESS);
+    }
+    VkBaseInStructure unsupported_push_set2_chain{};
+    unsupported_push_set2_chain.sType = VK_STRUCTURE_TYPE_MAX_ENUM;
+    push_set2_info.pNext = &unsupported_push_set2_chain;
+    assert(begin_command_buffer(command_buffer, &command_begin_info) == VK_SUCCESS);
+    osvgpu_vulkan_test_push_descriptor_set2_khr(command_buffer, &push_set2_info);
+    assert(osvgpu_vulkan_fixture_push_descriptor_stage_state(command_buffer, 0, 0));
+    assert(end_command_buffer(command_buffer) == VK_ERROR_INITIALIZATION_FAILED);
+    assert(reset_command_pool(device, command_pool, 0) == VK_SUCCESS);
+    push_set2_info.pNext = nullptr;
+    push_set2_info.stageFlags = 0x80000000u;
+    assert(begin_command_buffer(command_buffer, &command_begin_info) == VK_SUCCESS);
+    osvgpu_vulkan_test_push_descriptor_set2_khr(command_buffer, &push_set2_info);
+    assert(osvgpu_vulkan_fixture_push_descriptor_stage_state(command_buffer, 0, 0));
+    assert(end_command_buffer(command_buffer) == VK_ERROR_INITIALIZATION_FAILED);
+    assert(reset_command_pool(device, command_pool, 0) == VK_SUCCESS);
+    push_set2_info.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+    std::puts("PASS private push-descriptor-2 recorder adapters: stage-mask semantics, payload snapshot, pNext rejection and rollback; transfer-only fixture queue prevents public command qualification");
 
     const auto push_template_command = reinterpret_cast<PFN_vkCmdPushDescriptorSetWithTemplateKHR>(
         gdpa(device, "vkCmdPushDescriptorSetWithTemplateKHR"));
@@ -5579,6 +5684,41 @@ static void test_public_descriptor_pool_lifecycle(PFN_vkGetInstanceProcAddr gipa
         expected_template_writes, 3));
     assert(end_command_buffer(command_buffer) == VK_SUCCESS);
     assert(reset_command_pool(device, command_pool, 0) == VK_SUCCESS);
+    std::memcpy(push_template_data + 8, &push_template_buffers[0],
+        sizeof(push_template_buffers[0]));
+    std::memcpy(push_template_data + 8 + push_buffer_stride, &push_template_buffers[1],
+        sizeof(push_template_buffers[1]));
+    std::memcpy(push_template_data + push_image_offset, &push_template_image,
+        sizeof(push_template_image));
+    VkPushDescriptorSetWithTemplateInfo push_template2_info{};
+    push_template2_info.sType =
+        VK_STRUCTURE_TYPE_PUSH_DESCRIPTOR_SET_WITH_TEMPLATE_INFO;
+    push_template2_info.descriptorUpdateTemplate = push_template;
+    push_template2_info.layout = compatible_push_pipeline;
+    push_template2_info.set = 0;
+    push_template2_info.pData = push_template_data;
+    assert(begin_command_buffer(command_buffer, &command_begin_info) == VK_SUCCESS);
+    osvgpu_vulkan_test_push_descriptor_template2_khr(command_buffer, &push_template2_info);
+    std::memset(push_template_data, 0, sizeof(push_template_data));
+    assert(osvgpu_vulkan_fixture_push_descriptor_state(command_buffer, 1,
+        compatible_push_pipeline, VK_PIPELINE_BIND_POINT_COMPUTE, 0,
+        expected_template_writes, 3));
+    assert(end_command_buffer(command_buffer) == VK_SUCCESS);
+    assert(reset_command_pool(device, command_pool, 0) == VK_SUCCESS);
+    std::memcpy(push_template_data + 8, &push_template_buffers[0],
+        sizeof(push_template_buffers[0]));
+    std::memcpy(push_template_data + 8 + push_buffer_stride, &push_template_buffers[1],
+        sizeof(push_template_buffers[1]));
+    std::memcpy(push_template_data + push_image_offset, &push_template_image,
+        sizeof(push_template_image));
+    assert(begin_command_buffer(command_buffer, &command_begin_info) == VK_SUCCESS);
+    osvgpu_vulkan_test_push_descriptor_template2_core(command_buffer, &push_template2_info);
+    std::memset(push_template_data, 0, sizeof(push_template_data));
+    assert(osvgpu_vulkan_fixture_push_descriptor_state(command_buffer, 1,
+        compatible_push_pipeline, VK_PIPELINE_BIND_POINT_COMPUTE, 0,
+        expected_template_writes, 3));
+    assert(end_command_buffer(command_buffer) == VK_SUCCESS);
+    assert(reset_command_pool(device, command_pool, 0) == VK_SUCCESS);
     destroy_template(device, push_template, nullptr);
     destroy_pipeline_layout(device, reused_template_layout, &template_reuse_allocator);
 
@@ -5590,21 +5730,34 @@ static void test_public_descriptor_pool_lifecycle(PFN_vkGetInstanceProcAddr gipa
     VkDescriptorUpdateTemplate invalid_offset_template{};
     assert(create_template(device, &push_template_info, nullptr,
         &invalid_offset_template) == VK_SUCCESS && invalid_offset_template);
+    push_template2_info.descriptorUpdateTemplate = invalid_offset_template;
+    push_template2_info.layout = push_pipeline;
+    push_template2_info.pData = push_template_data;
     assert(begin_command_buffer(command_buffer, &command_begin_info) == VK_SUCCESS);
-    push_template_command(command_buffer, invalid_offset_template, push_pipeline, 0,
-        push_template_data);
+    osvgpu_vulkan_test_push_descriptor_template2_khr(command_buffer, &push_template2_info);
+    assert(osvgpu_vulkan_fixture_push_descriptor_stage_state(command_buffer, 0, 0));
     assert(end_command_buffer(command_buffer) == VK_ERROR_INITIALIZATION_FAILED);
     assert(reset_command_pool(device, command_pool, 0) == VK_SUCCESS);
     destroy_template(device, invalid_offset_template, nullptr);
+    push_template2_info.descriptorUpdateTemplate = reinterpret_cast<VkDescriptorUpdateTemplate>(
+        static_cast<uintptr_t>(1));
     assert(begin_command_buffer(command_buffer, &command_begin_info) == VK_SUCCESS);
-    push_template_command(command_buffer, reinterpret_cast<VkDescriptorUpdateTemplate>(
-        static_cast<uintptr_t>(1)), push_pipeline, 0, push_template_data);
+    osvgpu_vulkan_test_push_descriptor_template2_core(command_buffer, &push_template2_info);
+    assert(osvgpu_vulkan_fixture_push_descriptor_stage_state(command_buffer, 0, 0));
     assert(end_command_buffer(command_buffer) == VK_ERROR_INITIALIZATION_FAILED);
     assert(reset_command_pool(device, command_pool, 0) == VK_SUCCESS);
+    push_template2_info.descriptorUpdateTemplate = push_template;
+    push_template2_info.pNext = &unsupported_push_set2_chain;
+    assert(begin_command_buffer(command_buffer, &command_begin_info) == VK_SUCCESS);
+    osvgpu_vulkan_test_push_descriptor_template2_khr(command_buffer, &push_template2_info);
+    assert(osvgpu_vulkan_fixture_push_descriptor_stage_state(command_buffer, 0, 0));
+    assert(end_command_buffer(command_buffer) == VK_ERROR_INITIALIZATION_FAILED);
+    assert(reset_command_pool(device, command_pool, 0) == VK_SUCCESS);
+    push_template2_info.pNext = nullptr;
     push_template_info.set = 1;
     assert(create_template(device, &push_template_info, nullptr,
         &invalid_offset_template) == VK_ERROR_VALIDATION_FAILED && !invalid_offset_template);
-    std::puts("PASS vkCmdPushDescriptorSetWithTemplateKHR fixture: compatible push layout, ignored descriptorSetLayout, shared strided decode and owned payload snapshot, invalid template/offset rejection and rollback; shader consumption remains unimplemented");
+    std::puts("PASS private push-template-2 recorder adapters: retained-template compatibility, shared strided decode and owned payload snapshots, invalid template/offset/pNext rejection and rollback; transfer-only fixture queue prevents public command qualification");
 
     VkDescriptorSetLayoutBinding dynamic_binding{};
     dynamic_binding.binding = 0;
