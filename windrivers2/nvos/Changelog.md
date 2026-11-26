@@ -1,3 +1,13 @@
+## Vulkan · private sampler descriptor encoding fixture
+
+Code commit: `a6394510b5b260d8d4b14e25f0cce361cc15b515` · 2026-11-26T16:10:02+02:00. Approved patch SHA-256: `7ad5596672f8b8b0b7185c82819093b85405530934e6302d5dd91dc5e384e709`. Independent review `vulkan-review-sampler-after-binding-7ad55966` approved the exact target tree.
+
+Strict production ICD, WDDM fixture and direct ICD builds passed with `-Wall -Wextra -Werror`; both private Wine replays exited zero. The fixture validates a private 28-byte sampler-only representation, default and active encoded state, two-element layout stride, invalid input rejection, and destination preservation.
+
+Private fixture representation only. Public descriptor-buffer extension exposure, descriptor property/size reporting, public descriptor-writing APIs, shader consumption and hardware execution remain unqualified. Catalog statuses are unchanged.
+
+Evidence: `./evidence.html#vulkan-sampler-descriptor-private-a6394510`; logs: `../tmp/runs/merger/sprint-sampler-after-binding-merge-01/`.
+
 ## Vulkan · zero-batch fence and FIFO follower fixture
 
 Commit timestamp: 2026-11-26T13:02:44+02:00 · code commit `9e5889d7f0ae0a31f16727d0f7f00c719a0e8bc3`
