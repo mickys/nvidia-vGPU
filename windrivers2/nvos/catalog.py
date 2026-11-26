@@ -388,6 +388,9 @@ for item in overlay['rows']:
     except KeyError as exc:
         raise ValueError(f'Missing accepted evidence row: {key}') from exc
     row[1] = item['description']
+for name in ('vkCreateDebugReportCallbackEXT', 'vkDestroyDebugReportCallbackEXT', 'vkDebugReportMessageEXT'):
+    row = catalog['Vulkan']['rows'][name]
+    row[5:] = ['Offline debug-report callback fixture', './evidence.html#vulkan-debug-report-26e9e4e']
 for data in catalog.values():data['rows']=list(data['rows'].values())
 destination.write_text(json.dumps(dict(sorted(catalog.items())),ensure_ascii=False,separators=(',',':')))
 print({api:len(data['rows']) for api,data in catalog.items()})

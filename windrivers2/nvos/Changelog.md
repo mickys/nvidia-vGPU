@@ -1,3 +1,11 @@
+## Vulkan · debug-report callback fixture evidence
+
+Code commit: `26e9e4e` at 2026-11-26T04:58:12+02:00; exact approved patch SHA-256 `c085aa324df90ecc492e093ca5873860471293d6e26d45ec19939b36e43257c5`. Current-source Werror gate-off/gate-on ICD builds, WDDM fixture, direct ICD fixture, host fixture and pinned-loader checks passed. The independent review `vulkan-review-debug-report-c085aa32` approved the exact patch.
+
+The controlled WDDM fixture covered two concurrent Windows submit threads, callback-thread attribution and a bounded rendezvous. Vulkan loader 1.4.363 delivered one ICD-origin create and destroy event each. For an application message, the loader produced two matching application deliveries while the ICD recorded one message entry and one callback invocation; the complete payload was preserved. Muted-control and direct ICD fixtures passed. These are offline Wine/synthetic-backend observations. The three catalog rows remain Unassessed because production physical-device discovery is zero; no native guest, KMD, application-device or GPU qualification is claimed.
+
+Run: `/root/.t3/worktrees/vgpu-drivers/tmp/runs/merger/sprint-resume-approved-series-01/candidate-01-debug-report`. WDDM log SHA-256 `9ac59ae837b6c9bf07072432cf77ddc40718f51217480d7a4dc4da70a14aba68`; direct log SHA-256 `86bed59c39fab2f92898af5c1c395b9c2a1f9f3e20812a25660d31e90f234fb5`; loader-origin log SHA-256 `30ed2040ca5831028784e6db08d35cf28a985a4a77b069c347e903c3c8e40de3`; loader-submit log SHA-256 `d047188d25d3f179a4a75c7ba165042737580e117b0e5581d47ddc91273590ca`.
+
 ## Vulkan · external image-format capability fixture evidence
 
 Commit timestamp: 2026-11-26T04:46:50+02:00 · `5908ee2` · evidence-only checklist update

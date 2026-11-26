@@ -1495,6 +1495,21 @@
       "api": "Vulkan",
       "name": "vkCmdUpdateBuffer",
       "description": "Cmd Update Buffer · VK_BASE_VERSION_1_0 (commandBuffer, dstBuffer, dstOffset, dataSize, pData) The ICD exposes zero physical devices. Project evidence: In a controlled Wine WDDM fixture, a 65,536-byte update and two 8-byte updates were recorded before their source arrays were changed; expected copy calls and final destination bytes including the surviving first maximum-update byte and small-update regions were checked. Review source commit 84ec77a1438c0bbe45084e2880558b734d8b7169 (tree 95cc63ce0ddbda83b4c4e53e10aa7dcd2f73e187); WDDM log SHA-256 21808b18e827b538f74b05e16f773e8854a86140a043447e1c23510e797ede7f; controlled Wine WDDM with synthetic backend, not native hardware or GPU qualification."
+    },
+    {
+      "api": "Vulkan",
+      "name": "vkCreateDebugReportCallbackEXT",
+      "description": "Controlled offline Wine WDDM and Vulkan loader 1.4.363 fixtures verified one ICD-origin instance-created callback with the expected flags, object type, handle, layer and message. This exercises a synthetic fixture, not production-device callback support; physical-device discovery remains zero. No native, KMD, application or GPU qualification. Evidence: ./evidence.html#vulkan-debug-report-26e9e4e."
+    },
+    {
+      "api": "Vulkan",
+      "name": "vkDestroyDebugReportCallbackEXT",
+      "description": "Controlled offline Vulkan loader 1.4.363 fixture verified one ICD-origin instance-destroyed callback after instance teardown with the expected event payload. This exercises a synthetic fixture, not production-device callback support; physical-device discovery remains zero. No native, KMD, application or GPU qualification. Evidence: ./evidence.html#vulkan-debug-report-26e9e4e."
+    },
+    {
+      "api": "Vulkan",
+      "name": "vkDebugReportMessageEXT",
+      "description": "Controlled offline Vulkan loader 1.4.363 fixture preserved report flags, object type/handle, location, code, layer and message. The loader delivered two application callbacks while the ICD recorded one message entry and one callback invocation; this loader-specific synthetic observation does not establish production-device support. Physical-device discovery remains zero. No native, KMD, application or GPU qualification. Evidence: ./evidence.html#vulkan-debug-report-26e9e4e."
     }
   ]
 }
