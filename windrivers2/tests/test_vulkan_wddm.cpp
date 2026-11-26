@@ -38,6 +38,14 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL osvgpu_vulkan_fixture_copy_image_to_me
     VkDevice, VkImage, VkImageLayout, uint32_t, const VkImageToMemoryCopy *);
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL osvgpu_vulkan_fixture_copy_image_to_memory_ext(
     VkDevice, VkImage, VkImageLayout, uint32_t, const VkImageToMemoryCopyEXT *);
+extern "C" VKAPI_ATTR VkResult VKAPI_CALL osvgpu_vulkan_fixture_copy_memory_to_image_info(
+    VkDevice, const VkCopyMemoryToImageInfo *);
+extern "C" VKAPI_ATTR VkResult VKAPI_CALL osvgpu_vulkan_fixture_copy_memory_to_image_info_ext(
+    VkDevice, const VkCopyMemoryToImageInfoEXT *);
+extern "C" VKAPI_ATTR VkResult VKAPI_CALL osvgpu_vulkan_fixture_copy_image_to_memory_info(
+    VkDevice, const VkCopyImageToMemoryInfo *);
+extern "C" VKAPI_ATTR VkResult VKAPI_CALL osvgpu_vulkan_fixture_copy_image_to_memory_info_ext(
+    VkDevice, const VkCopyImageToMemoryInfoEXT *);
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL osvgpu_vulkan_fixture_copy_image_to_image(
     VkDevice, const VkCopyImageToImageInfo *);
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL osvgpu_vulkan_fixture_copy_image_to_image_ext(
@@ -8775,6 +8783,194 @@ static void test_public_linear_images(PFN_vkGetInstanceProcAddr gipa,
     assert(osvgpu_vulkan_fixture_copy_memory_to_image(device, host_image,
         VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, 1, &host_upload_region) ==
         VK_ERROR_INITIALIZATION_FAILED);
+
+    // Exercise the typed Vulkan 1.4 / EXT ingress, including its info-level
+    // flags and all-region preflight, while keeping production dispatch gated.
+    VkCopyMemoryToImageInfo typed_upload{};
+    typed_upload.sType = VK_STRUCTURE_TYPE_COPY_MEMORY_TO_IMAGE_INFO;
+    typed_upload.dstImage = host_image;
+    typed_upload.dstImageLayout = VK_IMAGE_LAYOUT_GENERAL;
+    typed_upload.regionCount = 1;
+    typed_upload.pRegions = &host_upload_region;
+    assert(osvgpu_vulkan_fixture_copy_memory_to_image_info(device,
+        &typed_upload) == VK_SUCCESS);
+    std::vector<uint8_t> typed_memcpy_bytes(32);
+    for (uint32_t i = 0; i < typed_memcpy_bytes.size(); ++i)
+        typed_memcpy_bytes[i] = static_cast<uint8_t>(0x31 + i);
+    VkMemoryToImageCopy typed_memcpy_region = host_upload_region;
+    typed_memcpy_region.pHostPointer = typed_memcpy_bytes.data();
+    typed_memcpy_region.memoryRowLength = 0;
+    typed_memcpy_region.memoryImageHeight = 0;
+    typed_upload.flags = VK_HOST_IMAGE_COPY_MEMCPY_BIT;
+    typed_upload.pRegions = &typed_memcpy_region;
+    assert(osvgpu_vulkan_fixture_copy_memory_to_image_info_ext(device,
+        reinterpret_cast<const VkCopyMemoryToImageInfoEXT *>(&typed_upload)) == VK_SUCCESS);
+    std::vector<uint8_t> tight_output(32, 0x5a);
+    VkImageToMemoryCopy tight_region{};
+    tight_region.imageSubresource = typed_memcpy_region.imageSubresource;
+    tight_region.imageExtent = typed_memcpy_region.imageExtent;
+    tight_region.sType = VK_STRUCTURE_TYPE_IMAGE_TO_MEMORY_COPY;
+    tight_region.pHostPointer = tight_output.data();
+    VkCopyImageToMemoryInfo tight_info{};
+    tight_info.sType = VK_STRUCTURE_TYPE_COPY_IMAGE_TO_MEMORY_INFO;
+    tight_info.srcImage = host_image;
+    tight_info.srcImageLayout = VK_IMAGE_LAYOUT_GENERAL;
+    tight_info.regionCount = 1;
+    tight_info.pRegions = &tight_region;
+    assert(osvgpu_vulkan_fixture_copy_image_to_memory_info(device,
+        &tight_info) == VK_SUCCESS);
+    assert(tight_output == typed_memcpy_bytes);
+    std::vector<uint8_t> typed_memcpy_output(32, 0x5a);
+    VkImageToMemoryCopy typed_memcpy_read{};
+    typed_memcpy_read.sType = VK_STRUCTURE_TYPE_IMAGE_TO_MEMORY_COPY;
+    typed_memcpy_read.pHostPointer = typed_memcpy_output.data();
+    typed_memcpy_read.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    typed_memcpy_read.imageExtent = {8, 4, 1};
+    VkCopyImageToMemoryInfo typed_download{};
+    typed_download.sType = VK_STRUCTURE_TYPE_COPY_IMAGE_TO_MEMORY_INFO;
+    typed_download.flags = VK_HOST_IMAGE_COPY_MEMCPY_BIT;
+    typed_download.srcImage = host_image;
+    typed_download.srcImageLayout = VK_IMAGE_LAYOUT_GENERAL;
+    typed_download.regionCount = 1;
+    typed_download.pRegions = &typed_memcpy_read;
+    assert(osvgpu_vulkan_fixture_copy_image_to_memory_info(device,
+        &typed_download) == VK_SUCCESS);
+    assert(typed_memcpy_output == typed_memcpy_bytes);
+    VkImageToMemoryCopy padded_typed_region = typed_memcpy_read;
+    padded_typed_region.pHostPointer = host_download.data() + 4;
+    padded_typed_region.memoryRowLength = 12;
+    padded_typed_region.memoryImageHeight = 5;
+    VkCopyImageToMemoryInfo padded_typed_download = typed_download;
+    padded_typed_download.flags = 0;
+    padded_typed_download.pRegions = &padded_typed_region;
+    std::fill(host_download.begin(), host_download.end(), 0x5a);
+    assert(osvgpu_vulkan_fixture_copy_image_to_memory_info_ext(device,
+        reinterpret_cast<const VkCopyImageToMemoryInfoEXT *>(
+            &padded_typed_download)) == VK_SUCCESS);
+    for (uint32_t y = 0; y < 4; ++y) {
+        for (uint32_t x = 0; x < 8; ++x)
+            assert(host_download[4 + y * 12 + x] == typed_memcpy_bytes[y * 8 + x]);
+        for (uint32_t x = 8; x < 12; ++x)
+            assert(host_download[4 + y * 12 + x] == 0x5a);
+    }
+    // Interleave two disjoint row spans inside overlapping padded envelopes.
+    constexpr uint32_t interleaved_pitch = 20;
+    constexpr uint32_t interleaved_start = 4;
+    constexpr uint32_t interleaved_width = 8;
+    std::vector<uint8_t> padded_disjoint_output(120, 0x5a);
+    VkImageToMemoryCopy padded_disjoint_regions[2] = {
+        padded_typed_region, padded_typed_region};
+    for (uint32_t region = 0; region < 2; ++region) {
+        padded_disjoint_regions[region].memoryRowLength = interleaved_pitch;
+        padded_disjoint_regions[region].pHostPointer = padded_disjoint_output.data() +
+            interleaved_start + region * interleaved_width;
+    }
+    padded_typed_download.regionCount = 2;
+    padded_typed_download.pRegions = padded_disjoint_regions;
+    assert(osvgpu_vulkan_fixture_copy_image_to_memory_info(device,
+        &padded_typed_download) == VK_SUCCESS);
+    auto interleaved_expected = std::vector<uint8_t>(padded_disjoint_output.size(), 0x5a);
+    for (uint32_t y = 0; y < 4; ++y)
+        for (uint32_t region = 0; region < 2; ++region)
+            std::memcpy(interleaved_expected.data() + interleaved_start +
+                    y * interleaved_pitch + region * interleaved_width,
+                typed_memcpy_bytes.data() + y * interleaved_width, interleaved_width);
+    assert(padded_disjoint_output == interleaved_expected);
+
+    VkCopyMemoryToImageInfo invalid_typed_upload = typed_upload;
+    invalid_typed_upload.flags = 0x80000000u;
+    assert(osvgpu_vulkan_fixture_copy_memory_to_image_info(device,
+        &invalid_typed_upload) == VK_ERROR_INITIALIZATION_FAILED);
+    invalid_typed_upload = typed_upload;
+    invalid_typed_upload.pNext = &host_upload_region;
+    assert(osvgpu_vulkan_fixture_copy_memory_to_image_info(device,
+        &invalid_typed_upload) == VK_ERROR_INITIALIZATION_FAILED);
+    invalid_typed_upload = typed_upload;
+    invalid_typed_upload.sType = VK_STRUCTURE_TYPE_COPY_IMAGE_TO_MEMORY_INFO;
+    assert(osvgpu_vulkan_fixture_copy_memory_to_image_info_ext(device,
+        reinterpret_cast<const VkCopyMemoryToImageInfoEXT *>(&invalid_typed_upload)) ==
+        VK_ERROR_INITIALIZATION_FAILED);
+    VkMemoryToImageCopy invalid_memcpy_region = typed_memcpy_region;
+    invalid_memcpy_region.pNext = &host_upload_region;
+    invalid_typed_upload = typed_upload;
+    invalid_typed_upload.flags = 0;
+    invalid_typed_upload.pRegions = &invalid_memcpy_region;
+    assert(osvgpu_vulkan_fixture_copy_memory_to_image_info(device,
+        &invalid_typed_upload) == VK_ERROR_INITIALIZATION_FAILED);
+    invalid_memcpy_region = typed_memcpy_region;
+    invalid_memcpy_region.imageOffset.x = 1;
+    invalid_typed_upload = typed_upload;
+    invalid_typed_upload.pRegions = &invalid_memcpy_region;
+    assert(osvgpu_vulkan_fixture_copy_memory_to_image_info(device,
+        &invalid_typed_upload) == VK_ERROR_INITIALIZATION_FAILED);
+    invalid_memcpy_region = typed_memcpy_region;
+    invalid_memcpy_region.memoryRowLength = 8;
+    invalid_typed_upload = typed_upload;
+    invalid_typed_upload.pRegions = &invalid_memcpy_region;
+    assert(osvgpu_vulkan_fixture_copy_memory_to_image_info(device,
+        &invalid_typed_upload) == VK_ERROR_INITIALIZATION_FAILED);
+    invalid_memcpy_region = typed_memcpy_region;
+    invalid_memcpy_region.memoryRowLength = static_cast<uint32_t>(INT32_MAX) + 1u;
+    invalid_typed_upload = typed_upload;
+    invalid_typed_upload.flags = 0;
+    invalid_typed_upload.pRegions = &invalid_memcpy_region;
+    assert(osvgpu_vulkan_fixture_copy_memory_to_image_info(device,
+        &invalid_typed_upload) == VK_ERROR_INITIALIZATION_FAILED);
+    invalid_memcpy_region = typed_memcpy_region;
+    invalid_memcpy_region.imageExtent.width = 7;
+    invalid_typed_upload = typed_upload;
+    invalid_typed_upload.pRegions = &invalid_memcpy_region;
+    assert(osvgpu_vulkan_fixture_copy_memory_to_image_info(device,
+        &invalid_typed_upload) == VK_ERROR_INITIALIZATION_FAILED);
+
+    VkMemoryToImageCopy overlapping_upload[2] = {typed_memcpy_region,
+        typed_memcpy_region};
+    std::fill(typed_memcpy_bytes.begin(), typed_memcpy_bytes.end(), 0x71);
+    typed_upload.flags = 0;
+    typed_upload.regionCount = 2;
+    typed_upload.pRegions = overlapping_upload;
+    assert(osvgpu_vulkan_fixture_copy_memory_to_image_info(device,
+        &typed_upload) == VK_ERROR_INITIALIZATION_FAILED);
+    typed_download.flags = VK_HOST_IMAGE_COPY_MEMCPY_BIT;
+    typed_download.regionCount = 1;
+    typed_download.pRegions = &typed_memcpy_read;
+    std::fill(typed_memcpy_output.begin(), typed_memcpy_output.end(), 0x5a);
+    assert(osvgpu_vulkan_fixture_copy_image_to_memory_info_ext(device,
+        reinterpret_cast<const VkCopyImageToMemoryInfoEXT *>(&typed_download)) == VK_SUCCESS);
+    for (uint32_t i = 0; i < typed_memcpy_bytes.size(); ++i)
+        assert(typed_memcpy_output[i] == static_cast<uint8_t>(0x31 + i));
+    VkImageToMemoryCopy overlapping_download[2] = {typed_memcpy_read,
+        typed_memcpy_read};
+    std::vector<uint8_t> overlap_guard(64, 0xa9);
+    overlapping_download[0].pHostPointer = overlap_guard.data() + 4;
+    overlapping_download[1].pHostPointer = overlap_guard.data() + 4;
+    typed_download.flags = 0;
+    typed_download.regionCount = 2;
+    typed_download.pRegions = overlapping_download;
+    assert(osvgpu_vulkan_fixture_copy_image_to_memory_info(device,
+        &typed_download) == VK_ERROR_INITIALIZATION_FAILED);
+    for (uint8_t byte : overlap_guard) assert(byte == 0xa9);
+    VkCopyImageToMemoryInfo invalid_typed_download = typed_download;
+    invalid_typed_download.pNext = &typed_memcpy_read;
+    assert(osvgpu_vulkan_fixture_copy_image_to_memory_info(device,
+        &invalid_typed_download) == VK_ERROR_INITIALIZATION_FAILED);
+    VkImageToMemoryCopy chained_download_region = typed_memcpy_read;
+    chained_download_region.pNext = &typed_memcpy_region;
+    std::fill(typed_memcpy_output.begin(), typed_memcpy_output.end(), 0xa9);
+    invalid_typed_download = typed_download;
+    invalid_typed_download.flags = 0;
+    invalid_typed_download.regionCount = 1;
+    invalid_typed_download.pRegions = &chained_download_region;
+    assert(osvgpu_vulkan_fixture_copy_image_to_memory_info_ext(device,
+        reinterpret_cast<const VkCopyImageToMemoryInfoEXT *>(
+            &invalid_typed_download)) == VK_ERROR_INITIALIZATION_FAILED);
+    for (uint8_t byte : typed_memcpy_output) assert(byte == 0xa9);
+    typed_upload.regionCount = 1;
+    typed_upload.pRegions = &host_upload_region;
+    typed_upload.flags = 0;
+    assert(osvgpu_vulkan_fixture_copy_memory_to_image_info(device,
+        &typed_upload) == VK_SUCCESS);
+    std::puts("PASS private typed host memory-copy ingress: core/EXT info, structure/region chains, flags, zero strides, full-subresource memcpy, batch atomicity and row-byte overlap; public dispatch gated");
     VkImageToMemoryCopy host_download_region{};
     host_download_region.sType = VK_STRUCTURE_TYPE_IMAGE_TO_MEMORY_COPY;
     host_download_region.pHostPointer = host_download.data() + 4;

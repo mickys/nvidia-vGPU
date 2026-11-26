@@ -7189,7 +7189,8 @@ static bool fixture_host_copy_region_valid(VkImage image,
         return false;
     row_length = region->memoryRowLength ? region->memoryRowLength : region->imageExtent.width;
     image_height = region->memoryImageHeight ? region->memoryImageHeight : region->imageExtent.height;
-    if (row_length < region->imageExtent.width || image_height < region->imageExtent.height ||
+    if (row_length < region->imageExtent.width || row_length > INT32_MAX ||
+        image_height < region->imageExtent.height ||
         row_length > UINT64_MAX / image_height)
         return false;
     row_bytes = region->imageExtent.width;
@@ -7204,11 +7205,30 @@ static bool fixture_host_copy_region_valid(VkImage image,
         reinterpret_cast<uintptr_t>(region->pHostPointer) <= UINTPTR_MAX - source_end;
 }
 
+static bool fixture_host_copy_ranges_overlap(const void *a, VkDeviceSize a_pitch,
+    VkDeviceSize a_width, VkDeviceSize a_rows, const void *b,
+    VkDeviceSize b_pitch, VkDeviceSize b_width, VkDeviceSize b_rows)
+{
+    const uintptr_t ap = reinterpret_cast<uintptr_t>(a);
+    const uintptr_t bp = reinterpret_cast<uintptr_t>(b);
+    for (VkDeviceSize ay = 0; ay < a_rows; ++ay) {
+        const uintptr_t ab = ap + ay * a_pitch;
+        const uintptr_t ae = ab + a_width;
+        for (VkDeviceSize by = 0; by < b_rows; ++by) {
+            const uintptr_t bb = bp + by * b_pitch;
+            const uintptr_t be = bb + b_width;
+            if (ab < be && bb < ae) return true;
+        }
+    }
+    return false;
+}
+
 static VKAPI_ATTR VkResult VKAPI_CALL copy_memory_to_image(VkDevice device,
-    VkImage image, VkImageLayout layout, uint32_t count,
+    VkImage image, VkImageLayout layout, VkHostImageCopyFlags flags, uint32_t count,
     const VkMemoryToImageCopy *regions)
 {
-    if (!device || !count || !regions) return VK_ERROR_INITIALIZATION_FAILED;
+    if (!device || !count || !regions ||
+        (flags & ~VK_HOST_IMAGE_COPY_MEMCPY_BIT)) return VK_ERROR_INITIALIZATION_FAILED;
     AcquireSRWLockExclusive(&device->sync_lock);
     if (device->lost || device->queue_busy || device->timeline_head ||
         device->timeline_progressing) {
@@ -7228,12 +7248,38 @@ static VKAPI_ATTR VkResult VKAPI_CALL copy_memory_to_image(VkDevice device,
     for (uint32_t i = 0; i < count; ++i) {
         VkDeviceSize pitch, height, bytes, rows, end;
         if (!fixture_host_copy_region_valid(image, &regions[i], pitch, height, bytes, rows, end) ||
-            reinterpret_cast<uintptr_t>(regions[i].pHostPointer) > UINTPTR_MAX - end) {
+            reinterpret_cast<uintptr_t>(regions[i].pHostPointer) > UINTPTR_MAX - end ||
+            ((flags & VK_HOST_IMAGE_COPY_MEMCPY_BIT) &&
+                (regions[i].memoryRowLength || regions[i].memoryImageHeight))) {
+            ReleaseSRWLockExclusive(&device->sync_lock);
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
+    }
+    // This supported profile copies the entire same subresource for every
+    // region, so two regions necessarily write the same image bytes.
+    if (count > 1) {
+        ReleaseSRWLockExclusive(&device->sync_lock);
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    if (flags & VK_HOST_IMAGE_COPY_MEMCPY_BIT) {
+        VkSubresourceLayout layout{};
+        const VkImageSubresource subresource{VK_IMAGE_ASPECT_COLOR_BIT, 0, 0};
+        linear_image_subresource_layout(image->row_pitch, image->extent.height,
+            &subresource, &layout);
+        if (image->row_pitch != image->extent.width ||
+            layout.size != static_cast<VkDeviceSize>(image->row_pitch) * image->extent.height) {
             ReleaseSRWLockExclusive(&device->sync_lock);
             return VK_ERROR_INITIALIZATION_FAILED;
         }
     }
     auto *dst = static_cast<unsigned char *>(image->memory->backing) + image->storage->memory_offset;
+    if (fixture_host_copy_ranges_overlap(regions[0].pHostPointer,
+            regions[0].memoryRowLength ? regions[0].memoryRowLength : regions[0].imageExtent.width,
+            regions[0].imageExtent.width, regions[0].imageExtent.height, dst,
+            image->row_pitch, image->extent.width, image->extent.height)) {
+        ReleaseSRWLockExclusive(&device->sync_lock);
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
     for (uint32_t i = 0; i < count; ++i) {
         VkDeviceSize pitch, height, bytes, rows, end;
         fixture_host_copy_region_valid(image, &regions[i], pitch, height, bytes, rows, end);
@@ -7246,10 +7292,11 @@ static VKAPI_ATTR VkResult VKAPI_CALL copy_memory_to_image(VkDevice device,
 }
 
 static VKAPI_ATTR VkResult VKAPI_CALL copy_image_to_memory(VkDevice device,
-    VkImage image, VkImageLayout layout, uint32_t count,
+    VkImage image, VkImageLayout layout, VkHostImageCopyFlags flags, uint32_t count,
     const VkImageToMemoryCopy *regions)
 {
-    if (!device || !count || !regions) return VK_ERROR_INITIALIZATION_FAILED;
+    if (!device || !count || !regions ||
+        (flags & ~VK_HOST_IMAGE_COPY_MEMCPY_BIT)) return VK_ERROR_INITIALIZATION_FAILED;
     AcquireSRWLockExclusive(&device->sync_lock);
     if (device->lost || device->queue_busy || device->timeline_head || device->timeline_progressing) {
         const VkResult result = device->lost ? VK_ERROR_DEVICE_LOST : VK_ERROR_INITIALIZATION_FAILED;
@@ -7278,12 +7325,45 @@ static VKAPI_ATTR VkResult VKAPI_CALL copy_image_to_memory(VkDevice device,
         VkDeviceSize pitch, height, bytes, rows, end;
         if (!fixture_host_copy_region_valid(image, &region, pitch, height, bytes, rows, end) ||
             regions[i].sType != VK_STRUCTURE_TYPE_IMAGE_TO_MEMORY_COPY || regions[i].pNext ||
-            !regions[i].pHostPointer || reinterpret_cast<uintptr_t>(regions[i].pHostPointer) > UINTPTR_MAX - end) {
+            !regions[i].pHostPointer || reinterpret_cast<uintptr_t>(regions[i].pHostPointer) > UINTPTR_MAX - end ||
+            ((flags & VK_HOST_IMAGE_COPY_MEMCPY_BIT) &&
+                (regions[i].memoryRowLength || regions[i].memoryImageHeight))) {
             ReleaseSRWLockExclusive(&device->sync_lock);
             return VK_ERROR_INITIALIZATION_FAILED;
         }
     }
     const auto *src = static_cast<const unsigned char *>(image->memory->backing) + image->storage->memory_offset;
+    if (flags & VK_HOST_IMAGE_COPY_MEMCPY_BIT) {
+        VkSubresourceLayout layout{};
+        const VkImageSubresource subresource{VK_IMAGE_ASPECT_COLOR_BIT, 0, 0};
+        linear_image_subresource_layout(image->row_pitch, image->extent.height,
+            &subresource, &layout);
+        if (image->row_pitch != image->extent.width ||
+            layout.size != static_cast<VkDeviceSize>(image->row_pitch) * image->extent.height) {
+            ReleaseSRWLockExclusive(&device->sync_lock);
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
+    }
+    for (uint32_t i = 0; i < count; ++i) {
+        const auto &a = regions[i];
+        const VkDeviceSize ap = a.memoryRowLength ? a.memoryRowLength : a.imageExtent.width;
+        if (fixture_host_copy_ranges_overlap(a.pHostPointer, ap, a.imageExtent.width,
+                a.imageExtent.height, src, image->row_pitch, image->extent.width,
+                image->extent.height)) {
+            ReleaseSRWLockExclusive(&device->sync_lock);
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
+        for (uint32_t j = 0; j < i; ++j) {
+            const auto &b = regions[j];
+            const VkDeviceSize bp = b.memoryRowLength ? b.memoryRowLength : b.imageExtent.width;
+            if (fixture_host_copy_ranges_overlap(a.pHostPointer, ap, a.imageExtent.width,
+                    a.imageExtent.height, b.pHostPointer, bp, b.imageExtent.width,
+                    b.imageExtent.height)) {
+                ReleaseSRWLockExclusive(&device->sync_lock);
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
+        }
+    }
     for (uint32_t i = 0; i < count; ++i) {
         const auto &region = regions[i];
         const VkDeviceSize pitch = region.memoryRowLength ? region.memoryRowLength : region.imageExtent.width;
@@ -7402,21 +7482,47 @@ static VKAPI_ATTR VkResult VKAPI_CALL copy_image_to_image(VkDevice device,
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL osvgpu_vulkan_fixture_copy_memory_to_image(
     VkDevice device, VkImage image, VkImageLayout layout, uint32_t count,
     const VkMemoryToImageCopy *regions)
-{ return copy_memory_to_image(device, image, layout, count, regions); }
+{ return copy_memory_to_image(device, image, layout, 0, count, regions); }
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL osvgpu_vulkan_fixture_copy_memory_to_image_ext(
     VkDevice device, VkImage image, VkImageLayout layout, uint32_t count,
     const VkMemoryToImageCopyEXT *regions)
-{ return copy_memory_to_image(device, image, layout, count,
+{ return copy_memory_to_image(device, image, layout, 0, count,
     reinterpret_cast<const VkMemoryToImageCopy *>(regions)); }
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL osvgpu_vulkan_fixture_copy_image_to_memory(
     VkDevice device, VkImage image, VkImageLayout layout, uint32_t count,
     const VkImageToMemoryCopy *regions)
-{ return copy_image_to_memory(device, image, layout, count, regions); }
+{ return copy_image_to_memory(device, image, layout, 0, count, regions); }
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL osvgpu_vulkan_fixture_copy_image_to_memory_ext(
     VkDevice device, VkImage image, VkImageLayout layout, uint32_t count,
     const VkImageToMemoryCopyEXT *regions)
-{ return copy_image_to_memory(device, image, layout, count,
+{ return copy_image_to_memory(device, image, layout, 0, count,
     reinterpret_cast<const VkImageToMemoryCopy *>(regions)); }
+extern "C" VKAPI_ATTR VkResult VKAPI_CALL osvgpu_vulkan_fixture_copy_memory_to_image_info(
+    VkDevice device, const VkCopyMemoryToImageInfo *info)
+{
+    if (!info || info->sType != VK_STRUCTURE_TYPE_COPY_MEMORY_TO_IMAGE_INFO ||
+        info->pNext || (info->flags & ~VK_HOST_IMAGE_COPY_MEMCPY_BIT))
+        return VK_ERROR_INITIALIZATION_FAILED;
+    return copy_memory_to_image(device, info->dstImage, info->dstImageLayout,
+        info->flags, info->regionCount, info->pRegions);
+}
+extern "C" VKAPI_ATTR VkResult VKAPI_CALL osvgpu_vulkan_fixture_copy_memory_to_image_info_ext(
+    VkDevice device, const VkCopyMemoryToImageInfoEXT *info)
+{ return osvgpu_vulkan_fixture_copy_memory_to_image_info(device,
+    reinterpret_cast<const VkCopyMemoryToImageInfo *>(info)); }
+extern "C" VKAPI_ATTR VkResult VKAPI_CALL osvgpu_vulkan_fixture_copy_image_to_memory_info(
+    VkDevice device, const VkCopyImageToMemoryInfo *info)
+{
+    if (!info || info->sType != VK_STRUCTURE_TYPE_COPY_IMAGE_TO_MEMORY_INFO ||
+        info->pNext || (info->flags & ~VK_HOST_IMAGE_COPY_MEMCPY_BIT))
+        return VK_ERROR_INITIALIZATION_FAILED;
+    return copy_image_to_memory(device, info->srcImage, info->srcImageLayout,
+        info->flags, info->regionCount, info->pRegions);
+}
+extern "C" VKAPI_ATTR VkResult VKAPI_CALL osvgpu_vulkan_fixture_copy_image_to_memory_info_ext(
+    VkDevice device, const VkCopyImageToMemoryInfoEXT *info)
+{ return osvgpu_vulkan_fixture_copy_image_to_memory_info(device,
+    reinterpret_cast<const VkCopyImageToMemoryInfo *>(info)); }
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL osvgpu_vulkan_fixture_copy_image_to_image(
     VkDevice device, const VkCopyImageToImageInfo *info)
 { return copy_image_to_image(device, info); }
