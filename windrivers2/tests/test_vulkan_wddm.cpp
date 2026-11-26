@@ -1947,6 +1947,46 @@ static void test_public_buffer_memory(PFN_vkGetInstanceProcAddr gipa,
         VK_ERROR_INITIALIZATION_FAILED && !rejected_semaphore);
     semaphore_info.flags = 0;
 
+    // A binary semaphore belongs to its creating device. Rejected use from a
+    // peer queue must leave the peer's semaphore intact and usable.
+    VkDevice peer_device{};
+    assert(create_device_api(physical, &device_info, nullptr, &peer_device) ==
+        VK_SUCCESS && peer_device);
+    const auto peer_get_queue = reinterpret_cast<PFN_vkGetDeviceQueue>(
+        gdpa(peer_device, "vkGetDeviceQueue"));
+    const auto peer_create_semaphore = reinterpret_cast<PFN_vkCreateSemaphore>(
+        gdpa(peer_device, "vkCreateSemaphore"));
+    const auto peer_destroy_semaphore = reinterpret_cast<PFN_vkDestroySemaphore>(
+        gdpa(peer_device, "vkDestroySemaphore"));
+    assert(peer_get_queue && peer_create_semaphore && peer_destroy_semaphore);
+    VkQueue peer_queue{};
+    peer_get_queue(peer_device, 0, 0, &peer_queue);
+    VkSemaphore peer_semaphore{};
+    assert(peer_queue && peer_create_semaphore(peer_device, &semaphore_info,
+        nullptr, &peer_semaphore) == VK_SUCCESS && peer_semaphore);
+    const auto before_cross_device = trace;
+    VkSubmitInfo foreign_signal{};
+    foreign_signal.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+    foreign_signal.signalSemaphoreCount = 1;
+    foreign_signal.pSignalSemaphores = &peer_semaphore;
+    assert(submit(queue, 1, &foreign_signal, VK_NULL_HANDLE) ==
+        VK_ERROR_INITIALIZATION_FAILED && trace == before_cross_device);
+    assert(submit(peer_queue, 1, &foreign_signal, VK_NULL_HANDLE) == VK_SUCCESS &&
+        trace == before_cross_device);
+    VkSubmitInfo foreign_wait{};
+    foreign_wait.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+    foreign_wait.waitSemaphoreCount = 1;
+    foreign_wait.pWaitSemaphores = &peer_semaphore;
+    const VkPipelineStageFlags transfer_stage = VK_PIPELINE_STAGE_TRANSFER_BIT;
+    foreign_wait.pWaitDstStageMask = &transfer_stage;
+    assert(submit(queue, 1, &foreign_wait, VK_NULL_HANDLE) ==
+        VK_ERROR_INITIALIZATION_FAILED && trace == before_cross_device);
+    assert(submit(peer_queue, 1, &foreign_wait, VK_NULL_HANDLE) == VK_SUCCESS &&
+        trace == before_cross_device);
+    peer_destroy_semaphore(peer_device, peer_semaphore, nullptr);
+    destroy_device_api(peer_device, nullptr);
+    std::puts("PASS binary semaphore cross-device signal/wait rejection preserves owner state");
+
     api_expected_copies[0] = {1, 5, 3};
     api_expected_copies[1] = {1000, 2000, 65472};
     api_expected_copies[2] = {66472, 67472, 8};
@@ -1965,7 +2005,6 @@ static void test_public_buffer_memory(PFN_vkGetInstanceProcAddr gipa,
     // Binary signal/wait state follows VkSubmitInfo batch order. The prior
     // signal is consumed once, and each new signal becomes available only on
     // successful completion of its batch.
-    const VkPipelineStageFlags transfer_stage = VK_PIPELINE_STAGE_TRANSFER_BIT;
     VkSubmitInfo semaphore_batches[2]{};
     for (auto &batch : semaphore_batches)
         batch.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
@@ -5917,6 +5956,17 @@ int main()
         std::strcmp(extensions[2].extensionName, VK_KHR_GET_MEMORY_REQUIREMENTS_2_EXTENSION_NAME) == 0 &&
         std::strcmp(extensions[3].extensionName, VK_EXT_TOOLING_INFO_EXTENSION_NAME) == 0 &&
         extensions[3].specVersion == VK_EXT_TOOLING_INFO_SPEC_VERSION);
+    const char *timeline_extension[] = {VK_KHR_TIMELINE_SEMAPHORE_EXTENSION_NAME};
+    VkDeviceCreateInfo timeline_info{};
+    timeline_info.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
+    timeline_info.queueCreateInfoCount = 1;
+    timeline_info.pQueueCreateInfos = &queue_info;
+    timeline_info.enabledExtensionCount = 1;
+    timeline_info.ppEnabledExtensionNames = timeline_extension;
+    VkDevice timeline_device{};
+    assert(create_device_api(physical, &timeline_info, nullptr, &timeline_device) ==
+        VK_ERROR_EXTENSION_NOT_PRESENT && !timeline_device);
+    std::puts("PASS timeline semaphores remain unadvertised and device creation rejects the extension");
     const char *device_extensions[] = {VK_KHR_MAINTENANCE1_EXTENSION_NAME,
         VK_KHR_BIND_MEMORY_2_EXTENSION_NAME, VK_KHR_GET_MEMORY_REQUIREMENTS_2_EXTENSION_NAME,
         VK_EXT_TOOLING_INFO_EXTENSION_NAME};
