@@ -1,3 +1,13 @@
+## Vulkan · overlapping debug-utils callback fixture
+
+Commit timestamp: 2026-11-26T02:43:41+02:00 · `a734caa`
+
+Integrated exact independently approved fixture-only patch `66a900b1e4db5194df95a0972672ec3b064106cce6e0f8218a5dd563356d33cb` on current source. Current-source MinGW C++17 Werror WDDM fixture build passed and isolated private Wine replay exited zero. The fixture ran two worker threads with 1,000 submissions each and observed 2,000 callbacks, a peak of two active callbacks, and zero rendezvous failures. Worker threads joined before messenger and event teardown.
+
+This demonstrates overlap within callback invocations only. It does not claim deterministic scheduling, concurrent object mutation, or production extension exposure. `vkSubmitDebugUtilsMessageEXT` remains Unassessed; physical-device discovery is closed and the extension gate remains closed. No native, public-loader, application or GPU qualification is claimed.
+
+Independent review: `vulkan-review-overlap-66a900b1-private` (PASS). Current-source integration: `vulkan-sprint-merge-overlap-66a900b1`.
+
 ## Vulkan · descriptor and pipeline layout locking stress
 
 Commit timestamp: 2026-11-26T02:30:36+02:00 · `1c0b72a`
