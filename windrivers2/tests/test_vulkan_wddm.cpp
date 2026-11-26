@@ -1445,6 +1445,84 @@ static void test_free_command_arrays(PFN_vkGetDeviceProcAddr gdpa,
     std::puts("PASS FreeCommandBuffers null arrays, valid handle in each position, recording preservation and fresh allocation without backend work");
 }
 
+struct memory_lifecycle_shared {
+    HANDLE start;
+    HANDLE allocations_ready;
+    HANDLE release_allocations;
+    volatile LONG workers_ready;
+    volatile LONG failures;
+    LONG worker_count;
+};
+struct memory_lifecycle_worker {
+    memory_lifecycle_shared *shared;
+    PFN_vkAllocateMemory allocate_memory;
+    PFN_vkFreeMemory free_memory;
+    VkDevice device;
+    uint32_t allocated_count;
+    VkDeviceMemory memories[64];
+};
+static DWORD WINAPI memory_lifecycle_worker_thread(void *context)
+{
+    auto *args = static_cast<memory_lifecycle_worker *>(context);
+    if (WaitForSingleObject(args->shared->start, 30000) != WAIT_OBJECT_0) {
+        InterlockedIncrement(&args->shared->failures);
+    } else {
+        VkMemoryAllocateInfo info{};
+        info.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+        info.allocationSize = 4096;
+        for (uint32_t i = 0; i < 64; ++i) {
+            if (args->allocate_memory(args->device, &info, nullptr,
+                    &args->memories[i]) != VK_SUCCESS || !args->memories[i]) {
+                InterlockedIncrement(&args->shared->failures);
+                break;
+            }
+            ++args->allocated_count;
+        }
+    }
+    if (InterlockedIncrement(&args->shared->workers_ready) ==
+        args->shared->worker_count)
+        SetEvent(args->shared->allocations_ready);
+    if (WaitForSingleObject(args->shared->release_allocations, 30000) != WAIT_OBJECT_0)
+        InterlockedIncrement(&args->shared->failures);
+    for (uint32_t i = 0; i < args->allocated_count; ++i)
+        args->free_memory(args->device, args->memories[i], nullptr);
+    return 0;
+}
+static void test_concurrent_memory_lifecycle(VkDevice device,
+    PFN_vkAllocateMemory allocate_memory, PFN_vkFreeMemory free_memory)
+{
+    constexpr LONG worker_count = 8;
+    memory_lifecycle_shared shared{};
+    shared.worker_count = worker_count;
+    shared.start = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    shared.allocations_ready = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    shared.release_allocations = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    assert(shared.start && shared.allocations_ready && shared.release_allocations);
+    memory_lifecycle_worker args[worker_count]{};
+    HANDLE workers[worker_count]{};
+    for (LONG i = 0; i < worker_count; ++i) {
+        args[i].shared = &shared;
+        args[i].allocate_memory = allocate_memory;
+        args[i].free_memory = free_memory;
+        args[i].device = device;
+        workers[i] = CreateThread(nullptr, 0, memory_lifecycle_worker_thread,
+            &args[i], 0, nullptr);
+        assert(workers[i]);
+    }
+    assert(SetEvent(shared.start));
+    assert(WaitForSingleObject(shared.allocations_ready, 30000) == WAIT_OBJECT_0);
+    assert(InterlockedCompareExchange(&shared.failures, 0, 0) == 0);
+    for (const auto &worker : args) assert(worker.allocated_count == 64);
+    assert(SetEvent(shared.release_allocations));
+    assert(WaitForMultipleObjects(worker_count, workers, TRUE, 30000) == WAIT_OBJECT_0);
+    assert(InterlockedCompareExchange(&shared.failures, 0, 0) == 0);
+    for (HANDLE worker : workers) CloseHandle(worker);
+    CloseHandle(shared.start);
+    CloseHandle(shared.allocations_ready);
+    CloseHandle(shared.release_allocations);
+    std::puts("PASS same-device concurrent memory lifecycle: 8 workers hold 512 distinct allocations, then free concurrently");
+}
+
 static void test_public_buffer_memory(PFN_vkGetInstanceProcAddr gipa,
     PFN_vkGetDeviceProcAddr gdpa, PFN_vkCreateDevice create_device_api,
     PFN_vkDestroyDevice destroy_device_api, VkInstance instance,
@@ -1458,11 +1536,11 @@ static void test_public_buffer_memory(PFN_vkGetInstanceProcAddr gipa,
     VkPhysicalDeviceProperties properties{};
     get_properties(physical, &properties);
     assert(properties.limits.minMemoryMapAlignment == 64 &&
-        properties.limits.maxMemoryAllocationCount == 64);
+        properties.limits.maxMemoryAllocationCount == 4096);
     VkPhysicalDeviceMemoryProperties memory_properties{};
     get_memory_properties(physical, &memory_properties);
     assert(memory_properties.memoryHeapCount == 1 && memory_properties.memoryHeaps[0].size ==
-        64ull * 1024 * 1024 && memory_properties.memoryHeaps[0].flags == 0 &&
+        (1ull << 30) && memory_properties.memoryHeaps[0].flags == 0 &&
         memory_properties.memoryTypeCount == 1 &&
         memory_properties.memoryTypes[0].heapIndex == 0 &&
         memory_properties.memoryTypes[0].propertyFlags ==
@@ -1529,6 +1607,7 @@ static void test_public_buffer_memory(PFN_vkGetInstanceProcAddr gipa,
         update && fill && pipeline_barrier && execute_commands && trim_pool && end && submit &&
         create_fence && destroy_fence && get_fence_status && reset_fences && wait_for_fences &&
         create_semaphore && destroy_semaphore);
+    test_concurrent_memory_lifecycle(device, allocate_memory, free_memory);
     const char *device_commands[] = {"vkCreateBuffer", "vkDestroyBuffer",
         "vkGetBufferMemoryRequirements", "vkAllocateMemory", "vkFreeMemory",
         "vkBindBufferMemory", "vkMapMemory", "vkUnmapMemory",
@@ -1573,19 +1652,104 @@ static void test_public_buffer_memory(PFN_vkGetInstanceProcAddr gipa,
     assert(requirements2.memoryRequirements.size == requirements.size &&
         requirements2.memoryRequirements.alignment == requirements.alignment &&
         requirements2.memoryRequirements.memoryTypeBits == requirements.memoryTypeBits);
-    VkMemoryAllocateInfo allocation_info{};
-    allocation_info.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
-    allocation_info.allocationSize = requirements.size * 2;
-    allocation_info.memoryTypeIndex = 0;
-    VkDeviceMemory memory{};
     device_allocator_state callbacks_state{};
     VkAllocationCallbacks callbacks{};
     callbacks.pUserData = &callbacks_state;
     callbacks.pfnAllocation = device_allocate;
     callbacks.pfnFree = device_free;
+    callbacks_state.lock_probe_device = device;
+    VkMemoryAllocateInfo allocation_info{};
+    allocation_info.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+    allocation_info.allocationSize = 1ull << 30;
+    allocation_info.memoryTypeIndex = 0;
+    fail_device_allocation = true;
+    VkDeviceMemory callback_failed_memory{};
+    assert(allocate_memory(device, &allocation_info, &callbacks,
+        &callback_failed_memory) == VK_ERROR_OUT_OF_HOST_MEMORY &&
+        !callback_failed_memory);
+    fail_device_allocation = false;
+    VkDeviceMemory large_memory{};
+    assert(allocate_memory(device, &allocation_info, &callbacks, &large_memory) ==
+        VK_SUCCESS && large_memory);
+    void *large_mapping = nullptr;
+    assert(map_memory(device, large_memory, 0, VK_WHOLE_SIZE, 0, &large_mapping) ==
+        VK_SUCCESS && large_mapping);
+    auto *large_bytes = static_cast<volatile unsigned char *>(large_mapping);
+    large_bytes[0] = 0x5a;
+    large_bytes[(1ull << 30) - 1] = 0xa5;
+    assert(large_bytes[0] == 0x5a && large_bytes[(1ull << 30) - 1] == 0xa5);
+    unmap_memory(device, large_memory);
+    VkMemoryAllocateInfo one_page_info{};
+    one_page_info.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+    one_page_info.allocationSize = 4096;
+    one_page_info.memoryTypeIndex = 0;
+    VkDeviceMemory small_while_full{};
+    assert(allocate_memory(device, &one_page_info, nullptr, &small_while_full) ==
+        VK_ERROR_OUT_OF_DEVICE_MEMORY && !small_while_full);
+    VkDeviceMemory beyond_heap{};
+    VkMemoryAllocateInfo too_large_info = allocation_info;
+    too_large_info.allocationSize++;
+    assert(allocate_memory(device, &too_large_info, &callbacks, &beyond_heap) ==
+        VK_ERROR_OUT_OF_DEVICE_MEMORY && !beyond_heap);
+    free_memory(device, large_memory, &callbacks);
+    VkDeviceMemory rounding_page{};
+    assert(allocate_memory(device, &one_page_info, nullptr, &rounding_page) ==
+        VK_SUCCESS && rounding_page);
+    VkMemoryAllocateInfo rounded_to_heap_info{};
+    rounded_to_heap_info.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+    rounded_to_heap_info.allocationSize = (1ull << 30) - 4095;
+    rounded_to_heap_info.memoryTypeIndex = 0;
+    VkDeviceMemory rounded_while_page_live{};
+    assert(allocate_memory(device, &rounded_to_heap_info, nullptr,
+        &rounded_while_page_live) == VK_ERROR_OUT_OF_DEVICE_MEMORY &&
+        !rounded_while_page_live);
+    free_memory(device, rounding_page, nullptr);
+    VkDeviceMemory rounded_heap{};
+    assert(allocate_memory(device, &rounded_to_heap_info, &callbacks, &rounded_heap) ==
+        VK_SUCCESS && rounded_heap);
+    void *rounded_mapping = nullptr;
+    assert(map_memory(device, rounded_heap, 0, VK_WHOLE_SIZE, 0, &rounded_mapping) ==
+        VK_SUCCESS && rounded_mapping);
+    auto *rounded_bytes = static_cast<volatile unsigned char *>(rounded_mapping);
+    rounded_bytes[rounded_to_heap_info.allocationSize - 1] = 0x3c;
+    assert(rounded_bytes[rounded_to_heap_info.allocationSize - 1] == 0x3c);
+    unmap_memory(device, rounded_heap);
+    assert(allocate_memory(device, &one_page_info, nullptr, &small_while_full) ==
+        VK_ERROR_OUT_OF_DEVICE_MEMORY && !small_while_full);
+    free_memory(device, rounded_heap, &callbacks);
+    VkDeviceMemory reused_memory{};
+    assert(allocate_memory(device, &allocation_info, &callbacks, &reused_memory) ==
+        VK_SUCCESS && reused_memory);
+    free_memory(device, reused_memory, &callbacks);
+
+    VkDeviceMemory *allocation_limit_handles = new VkDeviceMemory[4096]{};
+    VkMemoryAllocateInfo minimum_allocation{};
+    minimum_allocation.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+    minimum_allocation.allocationSize = 4096;
+    minimum_allocation.memoryTypeIndex = 0;
+    for (uint32_t i = 0; i < 4096; ++i)
+        assert(allocate_memory(device, &minimum_allocation, nullptr,
+            &allocation_limit_handles[i]) == VK_SUCCESS && allocation_limit_handles[i]);
+    VkDeviceMemory beyond_count{};
+    assert(allocate_memory(device, &minimum_allocation, nullptr, &beyond_count) ==
+        VK_ERROR_OUT_OF_DEVICE_MEMORY && !beyond_count);
+    free_memory(device, allocation_limit_handles[2048], nullptr);
+    allocation_limit_handles[2048] = VK_NULL_HANDLE;
+    assert(allocate_memory(device, &minimum_allocation, nullptr,
+        &allocation_limit_handles[2048]) == VK_SUCCESS &&
+        allocation_limit_handles[2048]);
+    for (uint32_t i = 0; i < 4096; ++i)
+        free_memory(device, allocation_limit_handles[i], nullptr);
+    delete[] allocation_limit_handles;
+
+    allocation_info = {};
+    allocation_info.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+    allocation_info.allocationSize = requirements.size * 2;
+    allocation_info.memoryTypeIndex = 0;
+    VkDeviceMemory memory{};
     assert(allocate_memory(device, &allocation_info, &callbacks, &memory) == VK_SUCCESS && memory);
     VkMemoryAllocateInfo over_heap = allocation_info;
-    over_heap.allocationSize = 64ull * 1024 * 1024 + 1;
+    over_heap.allocationSize = (1ull << 30) + 1;
     VkDeviceMemory rejected_memory{};
     assert(allocate_memory(device, &over_heap, &callbacks, &rejected_memory) ==
         VK_ERROR_OUT_OF_DEVICE_MEMORY && !rejected_memory);
@@ -2160,7 +2324,8 @@ static void test_public_buffer_memory(PFN_vkGetInstanceProcAddr gipa,
     destroy_fence(device, copy_fence, &sync_allocator);
     assert(sync_allocator_state.allocated == sync_allocator_state.freed + 1);
     destroy_device_api(device, nullptr);
-    assert(callbacks_state.allocated == callbacks_state.freed &&
+    assert(callbacks_state.allocated == callbacks_state.freed + 1 &&
+        callbacks_state.callbacks_under_device_lock == 0 &&
         command_allocator_state.allocated == command_allocator_state.freed + 2 &&
         api_resource_count == 14);
     for (UINT i = 0; i < api_resource_count; ++i) assert(!api_resources[i].live);
@@ -2210,7 +2375,7 @@ static void test_public_buffer_memory(PFN_vkGetInstanceProcAddr gipa,
     assert(VirtualQuery(pending_base, &page, sizeof(page)) && page.State == MEM_FREE);
     destroy_device_api(retry_device, nullptr);
     buffer_api_mode = false;
-    std::puts("PASS public Vulkan memory/buffer entrypoints: truthful coherent heap, nonzero map offset, exact shared-allocation and in-place byte copies, 3-byte guards, chunking, lifetime and retry retention");
+    std::puts("PASS public Vulkan memory/buffer entrypoints: 1 GiB final-byte mapping, full-heap small-page rejection, rounded exhaustion/reuse, 4096th-slot reuse, callback rollback/unlocked callbacks, exact copies, guards, lifetime and retry");
 }
 
 static void test_shader_module_lifecycle(PFN_vkGetInstanceProcAddr gipa,

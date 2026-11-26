@@ -483,6 +483,8 @@ struct VkDevice_T {
     VkImage_T *images;
     uint32_t memory_allocation_count;
     VkDeviceSize allocated_memory_bytes;
+    uint32_t memory_operations_in_flight;
+    bool memory_tearing_down;
     VkCommandPool command_pools;
     VkFence_T *fences;
     VkSemaphore_T *semaphores;
@@ -648,41 +650,96 @@ static void unlink_memory(VkDevice device, VkDeviceMemory memory)
     memory->next = nullptr;
 }
 
-static void release_memory_object(VkDeviceMemory memory)
+// The caller holds device->sync_lock. Keeping accounting charged until backing
+// is physically released prevents concurrent reservations from exceeding the
+// advertised heap while a free is in progress.
+static bool detach_memory_if_unused_locked(VkDevice device, VkDeviceMemory memory)
 {
-    if (!memory) return;
-    if (memory->owner) {
-        VkDevice device = memory->owner;
-        debug_utils_clear_object_metadata(device, VK_OBJECT_TYPE_DEVICE_MEMORY,
-            static_cast<uint64_t>(reinterpret_cast<uintptr_t>(memory)));
-        unlink_memory(device, memory);
-        if (memory->committed_size <= device->allocated_memory_bytes)
-            device->allocated_memory_bytes -= memory->committed_size;
-        else
-            device->allocated_memory_bytes = 0;
-        if (!memory->freed && device->memory_allocation_count)
-            --device->memory_allocation_count;
-    }
-    if (memory->backing && memory->owns_backing)
-        VirtualFree(memory->backing, 0, MEM_RELEASE);
-    free_vulkan_object(memory, memory->allocator);
+    if (!device || !memory || memory->owner != device || !memory->freed ||
+        memory->buffer_refs || memory->image_refs)
+        return false;
+    unlink_memory(device, memory);
+    memory->owner = nullptr;
+    return true;
 }
 
-static void release_memory_if_unused(VkDeviceMemory memory)
+static void finish_memory_operation(VkDevice device)
 {
-    if (!memory || !memory->freed || memory->buffer_refs || memory->image_refs) return;
-    if (memory->owner) unlink_memory(memory->owner, memory);
-    release_memory_object(memory);
+    if (!device) return;
+    AcquireSRWLockExclusive(&device->sync_lock);
+    if (device->memory_operations_in_flight)
+        --device->memory_operations_in_flight;
+    WakeAllConditionVariable(&device->sync_changed);
+    ReleaseSRWLockExclusive(&device->sync_lock);
+}
+
+static void release_memory_object(VkDevice accounting_device,
+    VkDeviceMemory memory, bool account_bytes, bool tracked_operation)
+{
+    if (!memory) return;
+    const uint64_t key = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(memory));
+    if (accounting_device)
+        debug_utils_clear_object_metadata(accounting_device,
+            VK_OBJECT_TYPE_DEVICE_MEMORY, key);
+    if (memory->backing && memory->owns_backing)
+        VirtualFree(memory->backing, 0, MEM_RELEASE);
+    if (account_bytes && accounting_device) {
+        AcquireSRWLockExclusive(&accounting_device->sync_lock);
+        if (memory->committed_size <= accounting_device->allocated_memory_bytes)
+            accounting_device->allocated_memory_bytes -= memory->committed_size;
+        else
+            accounting_device->allocated_memory_bytes = 0;
+        ReleaseSRWLockExclusive(&accounting_device->sync_lock);
+    }
+    free_vulkan_object(memory, memory->allocator);
+    if (tracked_operation) finish_memory_operation(accounting_device);
+}
+
+static void release_memory_reference(VkDevice device, VkDeviceMemory memory,
+    bool image_reference)
+{
+    if (!memory) return;
+    bool dispose = false;
+    bool account_bytes = false;
+    bool tracked_operation = false;
+    VkDevice metadata_device = nullptr;
+    if (device) {
+        AcquireSRWLockExclusive(&device->sync_lock);
+        if (memory->owner == device) {
+            uint32_t &refs = image_reference ? memory->image_refs : memory->buffer_refs;
+            if (refs) --refs;
+            if (detach_memory_if_unused_locked(device, memory)) {
+                dispose = true;
+                account_bytes = true;
+                tracked_operation = true;
+                metadata_device = device;
+                ++device->memory_operations_in_flight;
+            }
+        } else if (!memory->owner) {
+            uint32_t &refs = image_reference ? memory->image_refs : memory->buffer_refs;
+            if (refs) --refs;
+            dispose = memory->freed && !memory->buffer_refs && !memory->image_refs;
+        }
+        ReleaseSRWLockExclusive(&device->sync_lock);
+    } else {
+        // Device teardown has detached retained objects from the registry. Such
+        // objects are only reachable through serialized pending-buffer retries.
+        uint32_t &refs = image_reference ? memory->image_refs : memory->buffer_refs;
+        if (refs) --refs;
+        dispose = memory->freed && !memory->buffer_refs && !memory->image_refs;
+    }
+    if (dispose)
+        release_memory_object(metadata_device, memory, account_bytes, tracked_operation);
 }
 
 static void release_buffer_object(VkBuffer buffer)
 {
     if (!buffer) return;
     VkDeviceMemory memory = buffer->memory;
-    if (memory && memory->buffer_refs) --memory->buffer_refs;
+    VkDevice device = buffer->owner;
     const VkAllocationCallbacks allocator = buffer->allocator;
     free_vulkan_object(buffer, allocator);
-    release_memory_if_unused(memory);
+    release_memory_reference(device, memory, false);
 }
 
 static void retry_pending_buffer_destroys(osvgpu_transfer_owner *owner)
@@ -790,9 +847,9 @@ static constexpr uint32_t min_interface = 6;
 static constexpr uint32_t min_interface = 5;
 #endif
 static constexpr uint32_t max_interface = 7;
-static constexpr VkDeviceSize osvgpu_memory_heap_bytes = 64ull * 1024ull * 1024ull;
+static constexpr VkDeviceSize osvgpu_memory_heap_bytes = 1ull << 30;
 static constexpr VkDeviceSize osvgpu_page_bytes = 4096;
-static constexpr uint32_t osvgpu_max_memory_allocations = 64;
+static constexpr uint32_t osvgpu_max_memory_allocations = 4096;
 static constexpr uint8_t osvgpu_pipeline_cache_uuid[VK_UUID_SIZE] = {
     0x6f, 0x73, 0x76, 0x67, 0x70, 0x75, 0x2d, 0x76,
     0x6b, 0x2d, 0x63, 0x61, 0x63, 0x68, 0x65, 0x01
@@ -1118,12 +1175,14 @@ static void debug_utils_clear_object_metadata(VkDevice device, VkObjectType type
     auto **link = &device->debug_utils_metadata;
     while (*link && ((*link)->type != type || (*link)->handle != key))
         link = &(*link)->next;
+    VkDebugUtilsObjectMetadata_T *item = nullptr;
     if (*link) {
-        auto *item = *link;
+        item = *link;
         *link = item->next;
-        debug_utils_free_metadata(device, item);
     }
     ReleaseSRWLockExclusive(&device->sync_lock);
+    // User allocator callbacks must not run under the device registry lock.
+    if (item) debug_utils_free_metadata(device, item);
 }
 
 static bool debug_utils_device_enabled(VkDevice device)
@@ -4341,22 +4400,38 @@ static VKAPI_ATTR VkResult VKAPI_CALL bind_image_memory2(VkDevice device,
     return VK_SUCCESS;
 }
 
+static VKAPI_ATTR void VKAPI_CALL destroy_buffer(VkDevice, VkBuffer,
+    const VkAllocationCallbacks *);
+
 static VKAPI_ATTR VkResult VKAPI_CALL bind_image_memory(VkDevice device,
     VkImage image, VkDeviceMemory memory, VkDeviceSize offset)
 {
     if (!device || !image || image->owner != device || !image->live || image->storage ||
-        !memory || memory->owner != device || memory->freed ||
-        (offset & (osvgpu_page_bytes - 1)))
+        !memory || (offset & (osvgpu_page_bytes - 1)))
         return VK_ERROR_MEMORY_MAP_FAILED;
-    if (offset > memory->size || image->size > memory->size - offset)
-        return VK_ERROR_OUT_OF_DEVICE_MEMORY;
-    if (memory->image_refs >= osvgpu_max_memory_allocations)
+    AcquireSRWLockExclusive(&device->sync_lock);
+    const bool range_invalid = offset > memory->size ||
+        image->size > memory->size - offset;
+    if (device->memory_tearing_down || memory->owner != device || memory->freed ||
+        range_invalid) {
+        ReleaseSRWLockExclusive(&device->sync_lock);
+        return range_invalid ? VK_ERROR_OUT_OF_DEVICE_MEMORY : VK_ERROR_MEMORY_MAP_FAILED;
+    }
+    if (memory->image_refs >= osvgpu_max_memory_allocations) {
+        ReleaseSRWLockExclusive(&device->sync_lock);
         return VK_ERROR_TOO_MANY_OBJECTS;
+    }
+    ++memory->image_refs;
+    ReleaseSRWLockExclusive(&device->sync_lock);
+
     const VkAllocationCallbacks *allocator = image->allocator.pfnAllocation
         ? &image->allocator : nullptr;
     VkBuffer storage = allocate_vulkan_object<VkBuffer_T>(allocator,
         VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
-    if (!storage) return VK_ERROR_OUT_OF_HOST_MEMORY;
+    if (!storage) {
+        release_memory_reference(device, memory, true);
+        return VK_ERROR_OUT_OF_HOST_MEMORY;
+    }
     storage->owner = device;
     storage->slot = UINT32_MAX;
     storage->size = image->size;
@@ -4371,11 +4446,22 @@ static VKAPI_ATTR VkResult VKAPI_CALL bind_image_memory(VkDevice device,
             unlink_buffer(device, storage);
             free_vulkan_object(storage, storage->allocator);
         }
+        release_memory_reference(device, memory, true);
         return result;
     }
-    image->storage = storage;
-    image->memory = memory;
-    ++memory->image_refs;
+    AcquireSRWLockExclusive(&device->sync_lock);
+    const bool memory_was_freed = memory->owner != device || memory->freed ||
+        device->memory_tearing_down;
+    if (!memory_was_freed) {
+        image->storage = storage;
+        image->memory = memory;
+    }
+    ReleaseSRWLockExclusive(&device->sync_lock);
+    if (memory_was_freed) {
+        destroy_buffer(device, storage, nullptr);
+        release_memory_reference(device, memory, true);
+        return VK_ERROR_MEMORY_MAP_FAILED;
+    }
     return VK_SUCCESS;
 }
 
@@ -4395,6 +4481,20 @@ static VKAPI_ATTR void VKAPI_CALL get_image_subresource_layout(VkDevice device,
     out->depthPitch = out->size;
 }
 
+static void rollback_memory_reservation(VkDevice device, VkDeviceSize committed)
+{
+    AcquireSRWLockExclusive(&device->sync_lock);
+    if (device->memory_allocation_count) --device->memory_allocation_count;
+    if (committed <= device->allocated_memory_bytes)
+        device->allocated_memory_bytes -= committed;
+    else
+        device->allocated_memory_bytes = 0;
+    if (device->memory_operations_in_flight)
+        --device->memory_operations_in_flight;
+    WakeAllConditionVariable(&device->sync_changed);
+    ReleaseSRWLockExclusive(&device->sync_lock);
+}
+
 static VKAPI_ATTR VkResult VKAPI_CALL allocate_memory(VkDevice device,
     const VkMemoryAllocateInfo *info, const VkAllocationCallbacks *allocator,
     VkDeviceMemory *out)
@@ -4407,20 +4507,36 @@ static VKAPI_ATTR VkResult VKAPI_CALL allocate_memory(VkDevice device,
         return VK_ERROR_FEATURE_NOT_PRESENT;
     const VkDeviceSize committed = (info->allocationSize + osvgpu_page_bytes - 1) &
         ~(osvgpu_page_bytes - 1);
-    if (committed < info->allocationSize || committed > osvgpu_memory_heap_bytes ||
-        device->memory_allocation_count >= osvgpu_max_memory_allocations ||
-        committed > osvgpu_memory_heap_bytes - device->allocated_memory_bytes)
+    if (committed < info->allocationSize || committed > osvgpu_memory_heap_bytes)
         return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+    AcquireSRWLockExclusive(&device->sync_lock);
+    const bool tearing_down = device->memory_tearing_down;
+    if (tearing_down ||
+        device->memory_allocation_count >= osvgpu_max_memory_allocations ||
+        device->allocated_memory_bytes > osvgpu_memory_heap_bytes ||
+        committed > osvgpu_memory_heap_bytes - device->allocated_memory_bytes) {
+        ReleaseSRWLockExclusive(&device->sync_lock);
+        return tearing_down ? VK_ERROR_DEVICE_LOST : VK_ERROR_OUT_OF_DEVICE_MEMORY;
+    }
+    // Reserve both advertised limits before invoking reentrant user callbacks.
+    ++device->memory_allocation_count;
+    device->allocated_memory_bytes += committed;
+    ++device->memory_operations_in_flight;
+    ReleaseSRWLockExclusive(&device->sync_lock);
+
     auto *memory = allocate_vulkan_object<VkDeviceMemory_T>(allocator,
         VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
-    if (!memory) return VK_ERROR_OUT_OF_HOST_MEMORY;
-    memory->allocator = {};
+    if (!memory) {
+        rollback_memory_reservation(device, committed);
+        return VK_ERROR_OUT_OF_HOST_MEMORY;
+    }
     memory->backing = VirtualAlloc(nullptr, static_cast<SIZE_T>(committed),
         MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
     if (!memory->backing) {
         VkAllocationCallbacks saved{};
         if (allocator) saved = *allocator;
         free_vulkan_object(memory, saved);
+        rollback_memory_reservation(device, committed);
         return VK_ERROR_OUT_OF_DEVICE_MEMORY;
     }
     memory->owner = device;
@@ -4428,11 +4544,24 @@ static VKAPI_ATTR VkResult VKAPI_CALL allocate_memory(VkDevice device,
     memory->size = info->allocationSize;
     memory->committed_size = committed;
     if (allocator) memory->allocator = *allocator;
+
+    AcquireSRWLockExclusive(&device->sync_lock);
+    if (device->memory_tearing_down) {
+        ReleaseSRWLockExclusive(&device->sync_lock);
+        VirtualFree(memory->backing, 0, MEM_RELEASE);
+        VkAllocationCallbacks saved{};
+        if (allocator) saved = *allocator;
+        free_vulkan_object(memory, saved);
+        rollback_memory_reservation(device, committed);
+        return VK_ERROR_DEVICE_LOST;
+    }
     memory->next = device->memories;
     device->memories = memory;
-    ++device->memory_allocation_count;
-    device->allocated_memory_bytes += committed;
     *out = memory;
+    if (device->memory_operations_in_flight)
+        --device->memory_operations_in_flight;
+    WakeAllConditionVariable(&device->sync_changed);
+    ReleaseSRWLockExclusive(&device->sync_lock);
     return VK_SUCCESS;
 }
 
@@ -4440,15 +4569,25 @@ static VKAPI_ATTR VkResult VKAPI_CALL bind_buffer_memory(VkDevice device,
     VkBuffer buffer, VkDeviceMemory memory, VkDeviceSize offset)
 {
     if (!device || !buffer || !memory || buffer->owner != device ||
-        memory->owner != device || !buffer->live || buffer->destroy_requested ||
-        buffer->memory || memory->freed || (offset & (osvgpu_page_bytes - 1)))
+        !buffer->live || buffer->destroy_requested || buffer->memory ||
+        (offset & (osvgpu_page_bytes - 1)))
         return VK_ERROR_MEMORY_MAP_FAILED;
     VkDeviceSize requirements_size = 0;
     if (!round_buffer_requirements(buffer->size, requirements_size) ||
         offset > memory->size || requirements_size > memory->size - offset)
         return VK_ERROR_OUT_OF_DEVICE_MEMORY;
-    if (memory->buffer_refs >= osvgpu_max_memory_allocations)
+    AcquireSRWLockExclusive(&device->sync_lock);
+    if (device->memory_tearing_down || memory->owner != device || memory->freed) {
+        ReleaseSRWLockExclusive(&device->sync_lock);
+        return VK_ERROR_MEMORY_MAP_FAILED;
+    }
+    if (memory->buffer_refs >= osvgpu_max_memory_allocations) {
+        ReleaseSRWLockExclusive(&device->sync_lock);
         return VK_ERROR_TOO_MANY_OBJECTS;
+    }
+    ++memory->buffer_refs; // Holds backing through the unlocked WDDM call.
+    ReleaseSRWLockExclusive(&device->sync_lock);
+
     const auto *base = static_cast<const unsigned char *>(memory->backing);
     void *backing = const_cast<unsigned char *>(base + offset);
     D3DKMT_HANDLE allocation = 0;
@@ -4456,35 +4595,66 @@ static VKAPI_ATTR VkResult VKAPI_CALL bind_buffer_memory(VkDevice device,
     const NTSTATUS status = osvgpu_create_wddm_buffer(device->transfer->backend.device,
         backing, static_cast<UINT>(requirements_size), allocation, owned, transfer_calls());
     if (status != STATUS_SUCCESS || !owned || !allocation) {
+        bool retained = false;
         if (owned && allocation) {
             const NTSTATUS cleanup = osvgpu_destroy_wddm_buffer(
                 device->transfer->backend.device, allocation, transfer_calls());
             if (cleanup != STATUS_SUCCESS) {
+                AcquireSRWLockExclusive(&device->sync_lock);
                 buffer->memory = memory;
                 buffer->memory_offset = offset;
                 buffer->allocation = allocation;
                 buffer->destroy_requested = true;
-                ++memory->buffer_refs;
+                ReleaseSRWLockExclusive(&device->sync_lock);
+                retained = true;
             }
         }
+        if (!retained) release_memory_reference(device, memory, false);
         return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+    }
+
+    AcquireSRWLockExclusive(&device->sync_lock);
+    if (memory->owner != device || memory->freed || device->memory_tearing_down) {
+        ReleaseSRWLockExclusive(&device->sync_lock);
+        const NTSTATUS cleanup = osvgpu_destroy_wddm_buffer(
+            device->transfer->backend.device, allocation, transfer_calls());
+        if (cleanup != STATUS_SUCCESS) {
+            AcquireSRWLockExclusive(&device->sync_lock);
+            buffer->memory = memory;
+            buffer->memory_offset = offset;
+            buffer->allocation = allocation;
+            buffer->destroy_requested = true;
+            ReleaseSRWLockExclusive(&device->sync_lock);
+            return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+        }
+        release_memory_reference(device, memory, false);
+        return VK_ERROR_MEMORY_MAP_FAILED;
     }
     buffer->memory = memory;
     buffer->memory_offset = offset;
     buffer->allocation = allocation;
-    ++memory->buffer_refs;
+    ReleaseSRWLockExclusive(&device->sync_lock);
     return VK_SUCCESS;
 }
 
 static VKAPI_ATTR void VKAPI_CALL free_memory(VkDevice device, VkDeviceMemory memory,
     const VkAllocationCallbacks *)
 {
-    if (!device || !memory || memory->owner != device || memory->freed) return;
+    if (!device || !memory) return;
+    bool dispose = false;
+    AcquireSRWLockExclusive(&device->sync_lock);
+    if (memory->owner != device || memory->freed) {
+        ReleaseSRWLockExclusive(&device->sync_lock);
+        return;
+    }
     memory->freed = true;
     memory->mapped = false;
     memory->mapped_offset = memory->mapped_size = 0;
     if (device->memory_allocation_count) --device->memory_allocation_count;
-    release_memory_if_unused(memory);
+    dispose = detach_memory_if_unused_locked(device, memory);
+    if (dispose) ++device->memory_operations_in_flight;
+    ReleaseSRWLockExclusive(&device->sync_lock);
+    if (dispose) release_memory_object(device, memory, true, true);
 }
 
 static VKAPI_ATTR VkResult VKAPI_CALL map_memory(VkDevice device, VkDeviceMemory memory,
@@ -4492,45 +4662,63 @@ static VKAPI_ATTR VkResult VKAPI_CALL map_memory(VkDevice device, VkDeviceMemory
 {
     if (!out) return VK_ERROR_MEMORY_MAP_FAILED;
     *out = nullptr;
-    if (!device || !memory || memory->owner != device || memory->freed ||
-        memory->mapped || flags || offset >= memory->size || !size)
+    if (!device || !memory) return VK_ERROR_MEMORY_MAP_FAILED;
+    AcquireSRWLockExclusive(&device->sync_lock);
+    if (memory->owner != device || memory->freed || memory->mapped || flags ||
+        offset >= memory->size || !size) {
+        ReleaseSRWLockExclusive(&device->sync_lock);
         return VK_ERROR_MEMORY_MAP_FAILED;
+    }
     const VkDeviceSize resolved = size == VK_WHOLE_SIZE ? memory->size - offset : size;
-    if (!resolved || resolved > memory->size - offset)
+    if (!resolved || resolved > memory->size - offset) {
+        ReleaseSRWLockExclusive(&device->sync_lock);
         return VK_ERROR_MEMORY_MAP_FAILED;
+    }
     memory->mapped = true;
     memory->mapped_offset = offset;
     memory->mapped_size = resolved;
     *out = static_cast<unsigned char *>(memory->backing) + offset;
+    ReleaseSRWLockExclusive(&device->sync_lock);
     return VK_SUCCESS;
 }
 
 static VKAPI_ATTR void VKAPI_CALL unmap_memory(VkDevice device, VkDeviceMemory memory)
 {
-    if (!device || !memory || memory->owner != device || !memory->mapped) return;
-    memory->mapped = false;
-    memory->mapped_offset = memory->mapped_size = 0;
+    if (!device || !memory) return;
+    AcquireSRWLockExclusive(&device->sync_lock);
+    if (memory->owner == device && memory->mapped) {
+        memory->mapped = false;
+        memory->mapped_offset = memory->mapped_size = 0;
+    }
+    ReleaseSRWLockExclusive(&device->sync_lock);
 }
 
 static VkResult validate_mapped_ranges(VkDevice device, uint32_t count,
     const VkMappedMemoryRange *ranges)
 {
     if (count && !ranges) return VK_ERROR_MEMORY_MAP_FAILED;
+    AcquireSRWLockShared(&device->sync_lock);
+    VkResult result = VK_SUCCESS;
     for (uint32_t i = 0; i < count; ++i) {
         const auto &range = ranges[i];
         if (range.sType != VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE || range.pNext ||
             !range.memory || range.memory->owner != device || range.memory->freed ||
-            !range.memory->mapped || range.offset > range.memory->size)
-            return VK_ERROR_MEMORY_MAP_FAILED;
+            !range.memory->mapped || range.offset > range.memory->size) {
+            result = VK_ERROR_MEMORY_MAP_FAILED;
+            break;
+        }
         const VkDeviceSize size = range.size == VK_WHOLE_SIZE ?
             range.memory->size - range.offset : range.size;
         const VkDeviceSize mapped_end = range.memory->mapped_offset + range.memory->mapped_size;
         if (!size || size > range.memory->size - range.offset ||
             range.offset < range.memory->mapped_offset || range.offset > mapped_end ||
-            size > mapped_end - range.offset)
-            return VK_ERROR_MEMORY_MAP_FAILED;
+            size > mapped_end - range.offset) {
+            result = VK_ERROR_MEMORY_MAP_FAILED;
+            break;
+        }
     }
-    return VK_SUCCESS;
+    ReleaseSRWLockShared(&device->sync_lock);
+    return result;
 }
 
 static VKAPI_ATTR VkResult VKAPI_CALL flush_mapped_ranges(VkDevice device,
@@ -4585,8 +4773,7 @@ static VKAPI_ATTR void VKAPI_CALL destroy_image(VkDevice device, VkImage image,
     if (image->storage) {
         VkDeviceMemory memory = image->memory;
         destroy_buffer(device, image->storage, nullptr);
-        if (memory && memory->image_refs) --memory->image_refs;
-        release_memory_if_unused(memory);
+        release_memory_reference(device, memory, true);
     }
     image->live = false;
     debug_utils_clear_object_metadata(device, VK_OBJECT_TYPE_IMAGE,
@@ -6073,6 +6260,12 @@ static VKAPI_ATTR void VKAPI_CALL destroy_device(VkDevice device,
     const VkAllocationCallbacks *)
 {
     if (!device) return;
+    AcquireSRWLockExclusive(&device->sync_lock);
+    device->memory_tearing_down = true;
+    while (device->memory_operations_in_flight)
+        SleepConditionVariableSRW(&device->sync_changed, &device->sync_lock,
+            INFINITE, 0);
+    ReleaseSRWLockExclusive(&device->sync_lock);
     clear_queue_debug_labels(&device->queue);
     AcquireSRWLockExclusive(&device->sync_lock);
     VkDescriptorPool descriptor_pools = device->descriptor_pools;
@@ -6178,16 +6371,23 @@ static VKAPI_ATTR void VKAPI_CALL destroy_device(VkDevice device,
             device->transfer->pending_buffers = buffer;
         }
     }
+    AcquireSRWLockExclusive(&device->sync_lock);
     VkDeviceMemory memory = device->memories;
     device->memories = nullptr;
+    device->memory_allocation_count = 0;
+    device->allocated_memory_bytes = 0;
+    for (VkDeviceMemory item = memory; item; item = item->next) {
+        item->owner = nullptr;
+        item->freed = true;
+        item->mapped = false;
+        item->mapped_offset = item->mapped_size = 0;
+    }
+    ReleaseSRWLockExclusive(&device->sync_lock);
     while (memory) {
         VkDeviceMemory next = memory->next;
         memory->next = nullptr;
-        memory->owner = nullptr;
-        memory->freed = true;
-        memory->mapped = false;
-        if (!memory->buffer_refs)
-            release_memory_object(memory);
+        if (!memory->buffer_refs && !memory->image_refs)
+            release_memory_object(nullptr, memory, false, false);
         memory = next;
     }
     retire_transfer(device->transfer);
