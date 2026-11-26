@@ -49,6 +49,10 @@ static void finish_fence_wait(HANDLE thread, HANDLE entered, fence_wait_args *ar
     CloseHandle(thread);
     CloseHandle(entered);
 }
+extern "C" VKAPI_ATTR void VKAPI_CALL osvgpu_vulkan_fixture_cmd_copy_buffer2(
+    VkCommandBuffer, const VkCopyBufferInfo2 *);
+extern "C" VKAPI_ATTR void VKAPI_CALL osvgpu_vulkan_fixture_cmd_copy_buffer2_khr(
+    VkCommandBuffer, const VkCopyBufferInfo2 *);
 
 extern "C" NTSTATUS osvgpu_vulkan_fixture_attach_buffers(VkDevice, void *, void *,
     VkBuffer *, VkBuffer *);
@@ -1617,6 +1621,8 @@ static void test_public_buffer_memory(PFN_vkGetInstanceProcAddr gipa,
     const auto reset_buffer = reinterpret_cast<PFN_vkResetCommandBuffer>(
         gdpa(device, "vkResetCommandBuffer"));
     const auto copy = reinterpret_cast<PFN_vkCmdCopyBuffer>(gdpa(device, "vkCmdCopyBuffer"));
+    const auto copy2 = osvgpu_vulkan_fixture_cmd_copy_buffer2;
+    const auto copy2_khr = osvgpu_vulkan_fixture_cmd_copy_buffer2_khr;
     const auto update = reinterpret_cast<PFN_vkCmdUpdateBuffer>(gdpa(device, "vkCmdUpdateBuffer"));
     const auto fill = reinterpret_cast<PFN_vkCmdFillBuffer>(gdpa(device, "vkCmdFillBuffer"));
     const auto pipeline_barrier = reinterpret_cast<PFN_vkCmdPipelineBarrier>(
@@ -1639,7 +1645,9 @@ static void test_public_buffer_memory(PFN_vkGetInstanceProcAddr gipa,
         create_pool && destroy_pool && allocate_commands && release_commands && begin && reset_buffer && copy &&
         update && fill && pipeline_barrier && execute_commands && trim_pool && end && submit &&
         create_fence && destroy_fence && get_fence_status && reset_fences && wait_for_fences &&
-        create_semaphore && destroy_semaphore);
+        create_semaphore && destroy_semaphore && copy2 && copy2_khr &&
+        !gdpa(device, "vkCmdCopyBuffer2") && !gdpa(device, "vkCmdCopyBuffer2KHR") &&
+        !gipa(instance, "vkCmdCopyBuffer2") && !gipa(instance, "vkCmdCopyBuffer2KHR"));
     test_concurrent_memory_lifecycle(device, allocate_memory, free_memory);
     const char *device_commands[] = {"vkCreateBuffer", "vkDestroyBuffer",
         "vkGetBufferMemoryRequirements", "vkAllocateMemory", "vkFreeMemory",
@@ -1851,6 +1859,113 @@ static void test_public_buffer_memory(PFN_vkGetInstanceProcAddr gipa,
     copy(command, source, source, 1, &overlapping);
     assert(end(command) == VK_ERROR_INITIALIZATION_FAILED);
     assert(reset_buffer(command, 0) == VK_SUCCESS);
+    assert(begin(command, &begin_info) == VK_SUCCESS);
+    VkBufferCopy2 regions2[] = {
+        {VK_STRUCTURE_TYPE_BUFFER_COPY_2, nullptr, 32, 64, 5},
+        {VK_STRUCTURE_TYPE_BUFFER_COPY_2, nullptr, 128, 256, 7},
+    };
+    VkCopyBufferInfo2 copy_info2{};
+    copy_info2.sType = VK_STRUCTURE_TYPE_COPY_BUFFER_INFO_2;
+    copy_info2.srcBuffer = source;
+    copy_info2.dstBuffer = destination;
+    copy_info2.regionCount = 2;
+    copy_info2.pRegions = regions2;
+    copy2(command, &copy_info2);
+    regions2[0].srcOffset = regions2[0].dstOffset = regions2[0].size = 0;
+    regions2[1].srcOffset = regions2[1].dstOffset = regions2[1].size = 0;
+    const auto trace_before_empty_copy = trace;
+    copy_info2.regionCount = 0;
+    copy_info2.pRegions = nullptr;
+    copy2_khr(command, &copy_info2);
+    assert(trace == trace_before_empty_copy);
+    assert(end(command) == VK_SUCCESS);
+    api_expected_copies[0] = {32, 64, 5};
+    api_expected_copies[1] = {128, 256, 7};
+    api_expected_copy_count = 2;
+    api_expected_copy_index = 0;
+    VkSubmitInfo copy2_submit{};
+    copy2_submit.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+    copy2_submit.commandBufferCount = 1;
+    copy2_submit.pCommandBuffers = &command;
+    VkQueue copy2_queue{};
+    get_queue(device, 0, 0, &copy2_queue);
+    simulate_ranged_copy = true;
+    assert(copy2_queue && submit(copy2_queue, 1, &copy2_submit, VK_NULL_HANDLE) == VK_SUCCESS &&
+        api_expected_copy_index == 2);
+    simulate_ranged_copy = false;
+    assert(map_memory(device, memory, 0, VK_WHOLE_SIZE, 0, &mapped) == VK_SUCCESS && mapped);
+    base = static_cast<unsigned char *>(mapped) + 73728;
+    for (size_t i = 0; i < 73728; ++i) {
+        const unsigned char expected = i >= 64 && i < 69 ?
+            static_cast<unsigned char>(((32 + i - 64) * 37 + 11) & 0xff) :
+            i >= 256 && i < 263 ?
+            static_cast<unsigned char>(((128 + i - 256) * 37 + 11) & 0xff) : 0xcc;
+        assert(base[i] == expected);
+    }
+    // Restore the destination sentinel for the subsequent independent copy test.
+    std::memset(base, 0xcc, 73728);
+    unmap_memory(device, memory);
+    assert(reset_buffer(command, 0) == VK_SUCCESS && begin(command, &begin_info) == VK_SUCCESS);
+    VkBufferCopy2 bad_regions2[] = {
+        {VK_STRUCTURE_TYPE_BUFFER_COPY_2, nullptr, 0, 512, 4},
+        {VK_STRUCTURE_TYPE_BUFFER_COPY_2, nullptr, 0, 510, 4},
+    };
+    copy_info2.regionCount = 2;
+    copy_info2.pRegions = bad_regions2;
+    const auto before_bad_copy2 = trace;
+    copy2_khr(command, &copy_info2);
+    assert(end(command) == VK_ERROR_INITIALIZATION_FAILED && trace == before_bad_copy2);
+    assert(reset_buffer(command, 0) == VK_SUCCESS && begin(command, &begin_info) == VK_SUCCESS);
+    VkBufferCopy2 shared_backing_regions[] = {
+        {VK_STRUCTURE_TYPE_BUFFER_COPY_2, nullptr, 0, 16, 4},
+        {VK_STRUCTURE_TYPE_BUFFER_COPY_2, nullptr, 32, 0, 4},
+    };
+    copy_info2.dstBuffer = source;
+    copy_info2.pRegions = shared_backing_regions;
+    copy2(command, &copy_info2);
+    assert(end(command) == VK_ERROR_INITIALIZATION_FAILED);
+    assert(submit(copy2_queue, 1, &copy2_submit, VK_NULL_HANDLE) ==
+        VK_ERROR_INITIALIZATION_FAILED && trace == before_bad_copy2);
+    VkBuffer late_destination{};
+    assert(create_buffer(device, &buffer_info, nullptr, &late_destination) == VK_SUCCESS);
+    copy_info2.dstBuffer = late_destination;
+
+    assert(reset_buffer(command, 0) == VK_SUCCESS && begin(command, &begin_info) == VK_SUCCESS);
+    copy2(command, &copy_info2);
+    assert(end(command) == VK_SUCCESS);
+
+    VkBufferCopy2 late_valid_region{VK_STRUCTURE_TYPE_BUFFER_COPY_2, nullptr, 0, 16, 4};
+    copy_info2.regionCount = 1;
+    copy_info2.pRegions = &late_valid_region;
+    assert(begin(second_command, &begin_info) == VK_SUCCESS);
+    copy2_khr(second_command, &copy_info2);
+    assert(end(second_command) == VK_SUCCESS);
+
+    assert(bind_memory(device, late_destination, memory, 0) == VK_SUCCESS);
+    const auto before_late_submit = trace;
+    assert(submit(copy2_queue, 1, &copy2_submit, VK_NULL_HANDLE) ==
+        VK_ERROR_INITIALIZATION_FAILED && trace == before_late_submit);
+
+    api_expected_copies[0] = {0, 16, 4};
+    api_expected_copy_count = 1;
+    api_expected_copy_index = 0;
+    copy2_submit.pCommandBuffers = &second_command;
+    simulate_ranged_copy = true;
+    assert(submit(copy2_queue, 1, &copy2_submit, VK_NULL_HANDLE) == VK_SUCCESS);
+    simulate_ranged_copy = false;
+    assert(api_expected_copy_index == 1);
+    assert(map_memory(device, memory, 0, VK_WHOLE_SIZE, 0, &mapped) == VK_SUCCESS && mapped);
+    base = static_cast<unsigned char *>(mapped);
+    for (size_t i = 0; i < 64; ++i) {
+        const size_t source_index = i >= 16 && i < 20 ? i - 16 : i;
+        assert(base[i] == static_cast<unsigned char>((source_index * 37 + 11) & 0xff));
+    }
+    for (size_t i = 16; i < 20; ++i)
+        base[i] = static_cast<unsigned char>((i * 37 + 11) & 0xff);
+    unmap_memory(device, memory);
+    assert(reset_buffer(second_command, 0) == VK_SUCCESS);
+    assert(reset_buffer(command, 0) == VK_SUCCESS);
+    destroy_buffer(device, late_destination, nullptr);
     const unsigned char tiny_update[4] = {1, 2, 3, 4};
     assert(begin(command, &begin_info) == VK_SUCCESS);
     aligned_allocator_state callback_state{};
@@ -2018,6 +2133,10 @@ static void test_public_buffer_memory(PFN_vkGetInstanceProcAddr gipa,
         trace == before_cross_device);
     peer_destroy_semaphore(peer_device, peer_semaphore, nullptr);
     destroy_device_api(peer_device, nullptr);
+    // The peer context replaced the fixture globals; resume the original
+    // context with the command and allocation buffers returned by its submit.
+    active_command = &command_final;
+    active_refs = refs_final;
     std::puts("PASS binary semaphore cross-device signal/wait rejection preserves owner state");
 
     api_expected_copies[0] = {1, 5, 3};
@@ -2414,7 +2533,7 @@ static void test_public_buffer_memory(PFN_vkGetInstanceProcAddr gipa,
     assert(callbacks_state.allocated == callbacks_state.freed + 1 &&
         callbacks_state.callbacks_under_device_lock == 0 &&
         command_allocator_state.allocated == command_allocator_state.freed + 2 &&
-        api_resource_count == 14);
+        api_resource_count == 15);
     for (UINT i = 0; i < api_resource_count; ++i) assert(!api_resources[i].live);
 
     VkDevice teardown_device{};

@@ -5572,8 +5572,26 @@ static VKAPI_ATTR void VKAPI_CALL cmd_execute_commands(VkCommandBuffer primary,
             invalidate_secondary_dependents(primary->owner, secondaries[i], primary);
 }
 
-static VKAPI_ATTR void VKAPI_CALL cmd_copy_buffer(VkCommandBuffer buffer,
-    VkBuffer source, VkBuffer destination, uint32_t count, const VkBufferCopy *regions)
+static bool copy_backing_ranges_overlap(VkBuffer source, VkBuffer destination,
+    uint32_t count, const VkBufferCopy *regions)
+{
+    if (!source->memory || source->memory != destination->memory)
+        return false;
+    for (uint32_t i = 0; i < count; ++i) {
+        const VkDeviceSize source_begin = source->memory_offset + regions[i].srcOffset;
+        for (uint32_t j = 0; j < count; ++j) {
+            const VkDeviceSize destination_begin =
+                destination->memory_offset + regions[j].dstOffset;
+            if (source_begin < destination_begin + regions[j].size &&
+                destination_begin < source_begin + regions[i].size)
+                return true;
+        }
+    }
+    return false;
+}
+
+static void record_copy_buffer(VkCommandBuffer buffer, VkBuffer source,
+    VkBuffer destination, uint32_t count, const VkBufferCopy *regions)
 {
     if (!command_buffer_recording(buffer) ||
         !source || !destination || !regions || !count || source->owner != buffer->owner ||
@@ -5594,15 +5612,6 @@ static VKAPI_ATTR void VKAPI_CALL cmd_copy_buffer(VkCommandBuffer buffer,
             buffer->bad_command = true;
             return;
         }
-        if (source->memory && source->memory == destination->memory) {
-            const VkDeviceSize source_begin = source->memory_offset + region.srcOffset;
-            const VkDeviceSize destination_begin = destination->memory_offset + region.dstOffset;
-            if (source_begin < destination_begin + region.size &&
-                destination_begin < source_begin + region.size) {
-                buffer->bad_command = true;
-                return;
-            }
-        }
         for (uint32_t j = 0; j < i; ++j) {
             const auto &prior = regions[j];
             if (region.dstOffset < prior.dstOffset + prior.size &&
@@ -5611,6 +5620,10 @@ static VKAPI_ATTR void VKAPI_CALL cmd_copy_buffer(VkCommandBuffer buffer,
                 return;
             }
         }
+    }
+    if (copy_backing_ranges_overlap(source, destination, count, regions)) {
+        buffer->bad_command = true;
+        return;
     }
     if (count > SIZE_MAX / sizeof(VkBufferCopy)) {
         buffer->bad_command = true;
@@ -5636,6 +5649,62 @@ static VKAPI_ATTR void VKAPI_CALL cmd_copy_buffer(VkCommandBuffer buffer,
     record->region_count = count;
     record->regions = saved_regions;
 }
+
+static VKAPI_ATTR void VKAPI_CALL cmd_copy_buffer(VkCommandBuffer buffer,
+    VkBuffer source, VkBuffer destination, uint32_t count, const VkBufferCopy *regions)
+{
+    record_copy_buffer(buffer, source, destination, count, regions);
+}
+
+#ifdef OSVGPU_WDDM_FIXTURE
+static VKAPI_ATTR void VKAPI_CALL cmd_copy_buffer2(VkCommandBuffer buffer,
+    const VkCopyBufferInfo2 *info)
+{
+    if (!command_buffer_recording(buffer)) return;
+    if (!info || info->sType != VK_STRUCTURE_TYPE_COPY_BUFFER_INFO_2 || info->pNext ||
+        (info->regionCount && !info->pRegions)) {
+        buffer->bad_command = true;
+        return;
+    }
+    if (!info->regionCount) return;
+    if (info->regionCount > SIZE_MAX / sizeof(VkBufferCopy)) {
+        buffer->bad_command = true;
+        return;
+    }
+    auto *regions = static_cast<VkBufferCopy *>(allocate_command_storage(
+        buffer->pool, static_cast<size_t>(info->regionCount) * sizeof(VkBufferCopy),
+        alignof(VkBufferCopy)));
+    if (!regions) {
+        buffer->bad_command = true;
+        buffer->recording_error = VK_ERROR_OUT_OF_HOST_MEMORY;
+        return;
+    }
+    for (uint32_t i = 0; i < info->regionCount; ++i) {
+        const auto &region = info->pRegions[i];
+        if (region.sType != VK_STRUCTURE_TYPE_BUFFER_COPY_2 || region.pNext) {
+            free_command_storage(buffer->pool, regions);
+            buffer->bad_command = true;
+            return;
+        }
+        regions[i] = {region.srcOffset, region.dstOffset, region.size};
+    }
+    record_copy_buffer(buffer, info->srcBuffer, info->dstBuffer,
+        info->regionCount, regions);
+    free_command_storage(buffer->pool, regions);
+}
+
+// Internal WDDM fixture dispatch only. These commands are intentionally not
+// returned by the public ICD device/instance proc-address paths.
+extern "C" VKAPI_ATTR void VKAPI_CALL
+osvgpu_vulkan_fixture_cmd_copy_buffer2(VkCommandBuffer buffer,
+    const VkCopyBufferInfo2 *info)
+{ cmd_copy_buffer2(buffer, info); }
+
+extern "C" VKAPI_ATTR void VKAPI_CALL
+osvgpu_vulkan_fixture_cmd_copy_buffer2_khr(VkCommandBuffer buffer,
+    const VkCopyBufferInfo2 *info)
+{ cmd_copy_buffer2(buffer, info); }
+#endif
 
 static bool valid_copy_image_layout(VkImageLayout layout)
 {
@@ -6409,14 +6478,9 @@ static bool validate_recorded_stream(VkDevice device, VkCommandBuffer buffer)
                 !source->memory || !destination->memory || source->memory->freed ||
                 destination->memory->freed || !source->allocation ||
                 !destination->allocation) return false;
-            for (uint32_t i = 0; i < command->region_count; ++i) {
-                const auto &region = command->regions[i];
-                if (source->memory == destination->memory) {
-                    const VkDeviceSize sb = source->memory_offset + region.srcOffset;
-                    const VkDeviceSize db = destination->memory_offset + region.dstOffset;
-                    if (sb < db + region.size && db < sb + region.size) return false;
-                }
-            }
+            if (copy_backing_ranges_overlap(source, destination,
+                    command->region_count, command->regions))
+                return false;
         } else if (command->type == osvgpu_recorded_command_type::update ||
             command->type == osvgpu_recorded_command_type::fill) {
             if (!valid_destination(command->destination) ||
