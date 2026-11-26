@@ -1,3 +1,13 @@
+## Vulkan · descriptor layout support fixture
+
+Normalized UTC commit timestamp: 2026-11-26T06:57:14Z · `e6194c4` · current-source checklist/evidence update
+
+Strict current-source -Wall -Wextra -Werror builds passed for the production ICD, WDDM fixture and direct ICD fixture; both private Wine replays exited zero. The WDDM fixture checks descriptor-layout support for enabled VK_KHR_maintenance3 through the properties2 chain, shared query and creation validation, duplicate bindings, and KHR device dispatch gating. Fixture maintenance3 enablement is test-only: production does not advertise maintenance3, and the promoted core alias remains unavailable. This does not establish public runtime support or native GPU qualification.
+
+Exact approved patch SHA-256 `b22cde70f638e61887589617ae8611a6e0c7546b205c45803650c7d5f3f395f2`; code commit `e6194c4993075b2b8e3fdb8cb48b84a96cfb3008`; independent review `vulkan-review-descriptor-layout-b22cde70` (approved). Build log `32a18862d4f978321cfb3904a59c2d9d2deda190326dc8d5790def5671ac69a0`; WDDM executable `865f53b7f66aea37590af63b3a846d05d043eb8ce86d06a2cda7634c925a999a`; direct ICD executable `6e01dff661657fbf53359091a334ac4d936daad9d8d6c3c88488c0445a806c54`; production ICD DLL `05cfba5321841f56fc230c4f9c5fe2fd05accda4e9122962c02fef29f6beadc5`; private Wine WDDM replay `c6782bf81190de6b0d55009dab3d43d34a8f2724dfc3a2a839bd67b138493b16`; direct replay `86bed59c39fab2f92898af5c1c395b9c2a1f9f3e20812a25660d31e90f234fb5`.
+
+Run: `/root/.t3/worktrees/vgpu-drivers/tmp/runs/merger/sprint-snapshots-layout-series-01/candidate-02`.
+
 ## Vulkan · submission input ownership
 
 Normalized UTC commit timestamp: 2026-11-26T06:50:59Z · `c67d66f` · current-source checklist/evidence update
