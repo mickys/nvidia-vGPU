@@ -1,3 +1,13 @@
+## Vulkan · fixture R8 image blit scaling and overlap guards
+
+Commit timestamp: 2026-11-26T11:02:01+02:00 · code commit `498cab5471fee0d69045b9f145118c0e4856e01c`
+
+The controlled WDDM fixture exercises CPU-backed R8_UNORM nearest blits through the legacy, core2 and KHR2 fixture entry points. It verifies scaling and flips, non-integral downscale, disjoint same-image regions, shared-backing overlap rejection and byte guards. Strict current-source production ICD, WDDM fixture and direct ICD builds passed; both private Wine replays exited zero. Fixture-only evidence: production dispatch and native GPU blit qualification remain open.
+
+`vkCmdBlitImage`, `vkCmdBlitImage2` and `vkCmdBlitImage2KHR` remain Blocked because the ICD exposes zero physical devices. Native GPU behavior is not qualified.
+
+Approved rebased patch SHA-256 `8e6fa3c9866bf0068f540412fc83e66091a2c9fceaa6519c1aae2ca20e00acf0`; independent review `vulkan-review-blit-rebase-8e6fa3c9` (approved). Evidence: [fixture R8 image blit](./evidence.html#vulkan-image-blit-fixture-498cab5). Run: `/root/.t3/worktrees/vgpu-drivers/tmp/runs/merger/sprint-blit-merge-01`.
+
 ## Vulkan · push descriptor template pipeline-layout lifetime fixture
 
 Commit timestamp: 2026-11-26T10:45:57+02:00 · code commit `7393a0c24bf5aaea14b7c03c1905b89f475e13a8`

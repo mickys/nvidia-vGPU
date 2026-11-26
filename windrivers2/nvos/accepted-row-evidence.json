@@ -1685,6 +1685,21 @@
       "api": "Vulkan",
       "name": "vkCmdPushDescriptorSetWithTemplateKHR",
       "description": "The WDDM synthetic fixture creates a push-descriptor update template, destroys its pipeline layout, forces an incompatible replacement at the same address, then records the template with a compatible layout. It also checks five injected allocation failures and releases, strided payload ownership, invalid template/offset rejection, and rollback. Strict current-source production ICD, WDDM fixture and direct ICD builds passed; both private Wine replays exited zero on binaries hash-verified against those builds. This is fixture evidence only: the public Vulkan device count remains zero, shader consumption is unimplemented, and native execution is unqualified. Code commit 7393a0c24bf5aaea14b7c03c1905b89f475e13a8 at 2026-11-26T10:45:57+02:00; approved patch SHA-256 650773f15b4018c42bcadd67471ba71c38726b19baf8966aefcff2cbddace193; independent review vulkan-review-push-template-lifetime-650773f1. Evidence: ./evidence.html#vulkan-push-template-lifetime-7393a0c."
+    },
+    {
+      "api": "Vulkan",
+      "name": "vkCmdBlitImage",
+      "description": "The controlled WDDM fixture exercises CPU-backed R8_UNORM nearest blits through the legacy, core2 and KHR2 fixture entry points. It verifies scaling and flips, non-integral downscale, disjoint same-image regions, shared-backing overlap rejection and byte guards. Strict current-source production ICD, WDDM fixture and direct ICD builds passed; both private Wine replays exited zero. Fixture-only evidence: production dispatch and native GPU blit qualification remain open. The public API row remains Blocked because the ICD exposes zero physical devices. Code commit 498cab5471fee0d69045b9f145118c0e4856e01c at 2026-11-26T11:02:01+02:00; approved patch SHA-256 8e6fa3c9866bf0068f540412fc83e66091a2c9fceaa6519c1aae2ca20e00acf0; independent review vulkan-review-blit-rebase-8e6fa3c9 (approved). Evidence: ./evidence.html#vulkan-image-blit-fixture-498cab5."
+    },
+    {
+      "api": "Vulkan",
+      "name": "vkCmdBlitImage2",
+      "description": "The controlled WDDM fixture exercises CPU-backed R8_UNORM nearest blits through the legacy, core2 and KHR2 fixture entry points. It verifies scaling and flips, non-integral downscale, disjoint same-image regions, shared-backing overlap rejection and byte guards. Strict current-source production ICD, WDDM fixture and direct ICD builds passed; both private Wine replays exited zero. Fixture-only evidence: production dispatch and native GPU blit qualification remain open. The public API row remains Blocked because the ICD exposes zero physical devices. Code commit 498cab5471fee0d69045b9f145118c0e4856e01c at 2026-11-26T11:02:01+02:00; approved patch SHA-256 8e6fa3c9866bf0068f540412fc83e66091a2c9fceaa6519c1aae2ca20e00acf0; independent review vulkan-review-blit-rebase-8e6fa3c9 (approved). Evidence: ./evidence.html#vulkan-image-blit-fixture-498cab5."
+    },
+    {
+      "api": "Vulkan",
+      "name": "vkCmdBlitImage2KHR",
+      "description": "The controlled WDDM fixture exercises CPU-backed R8_UNORM nearest blits through the legacy, core2 and KHR2 fixture entry points. It verifies scaling and flips, non-integral downscale, disjoint same-image regions, shared-backing overlap rejection and byte guards. Strict current-source production ICD, WDDM fixture and direct ICD builds passed; both private Wine replays exited zero. Fixture-only evidence: production dispatch and native GPU blit qualification remain open. The public API row remains Blocked because the ICD exposes zero physical devices. Code commit 498cab5471fee0d69045b9f145118c0e4856e01c at 2026-11-26T11:02:01+02:00; approved patch SHA-256 8e6fa3c9866bf0068f540412fc83e66091a2c9fceaa6519c1aae2ca20e00acf0; independent review vulkan-review-blit-rebase-8e6fa3c9 (approved). Evidence: ./evidence.html#vulkan-image-blit-fixture-498cab5."
     }
   ]
 }
