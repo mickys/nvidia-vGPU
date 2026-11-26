@@ -1,3 +1,11 @@
+## Vulkan · descriptor payload backing allocation
+
+Code commit `72eb0c8` at 2026-11-26T05:10:30+02:00; exact approved patch SHA-256 `09503c001a94c6b6315c356a7d31a077838218b86d4bfbeb861b3fea88eacc62`. Current-source MinGW WDDM fixture build passed with `-Wall -Wextra -Werror`. The built test executable SHA-256 is `3391081609cd85f8214e299f5afde451b52b5956320002b1c3a4244fddfb61fb`; checksummed current-source Wine replay exited zero (log SHA-256 `dc9d298708c32e22b6646b2888e5f4c63df690005817d60b4c040a164e4c4ebd`). Build log SHA-256 `ecbdcdec3f10bdf406cb506ed7c75c22c0b5d912367877755740818fda2a8b87`. Independent review: `vulkan-review-descriptor-storage-09503c00` (APPROVE).
+
+Descriptor sets now reserve zero-initialized per-descriptor payload backing. The fixture fails the second payload allocation after the first set is complete, checks batch rollback, null outputs, allocator allocation/free pairing and quota reuse, then retries successfully. Individual free, pool reset and pool/device destruction release the backing through the shared release path. `vkUpdateDescriptorSets` and publicly observable payload contents remain unimplemented. `vkAllocateDescriptorSets` remains Blocked because production physical-device discovery is zero; other affected public rows retain their existing status. This is synthetic offline Wine evidence, not native, KMD, application-device or GPU qualification.
+
+Source run: `/root/.t3/worktrees/vgpu-drivers/tmp/runs/merger/sprint-resume-approved-series-01/candidate-02-descriptor-storage`. Sealed replay fixture: `/root/.t3/worktrees/vgpu-drivers/tmp/qualification-queue/sprint-resume-G02-descriptor-storage-01/current-source-replay`.
+
 ## Vulkan · debug-report callback fixture evidence
 
 Code commit: `26e9e4e` at 2026-11-26T04:58:12+02:00; exact approved patch SHA-256 `c085aa324df90ecc492e093ca5873860471293d6e26d45ec19939b36e43257c5`. Current-source Werror gate-off/gate-on ICD builds, WDDM fixture, direct ICD fixture, host fixture and pinned-loader checks passed. The independent review `vulkan-review-debug-report-c085aa32` approved the exact patch.

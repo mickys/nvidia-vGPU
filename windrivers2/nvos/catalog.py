@@ -391,6 +391,9 @@ for item in overlay['rows']:
 for name in ('vkCreateDebugReportCallbackEXT', 'vkDestroyDebugReportCallbackEXT', 'vkDebugReportMessageEXT'):
     row = catalog['Vulkan']['rows'][name]
     row[5:] = ['Offline debug-report callback fixture', './evidence.html#vulkan-debug-report-26e9e4e']
+for name in ('vkAllocateDescriptorSets', 'vkFreeDescriptorSets', 'vkResetDescriptorPool', 'vkDestroyDescriptorPool'):
+    row = catalog['Vulkan']['rows'][name]
+    row[5:] = ['Offline descriptor payload backing fixture', './evidence.html#vulkan-descriptor-storage-72eb0c8']
 for data in catalog.values():data['rows']=list(data['rows'].values())
 destination.write_text(json.dumps(dict(sorted(catalog.items())),ensure_ascii=False,separators=(',',':')))
 print({api:len(data['rows']) for api,data in catalog.items()})
