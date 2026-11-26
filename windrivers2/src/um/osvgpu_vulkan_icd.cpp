@@ -7728,6 +7728,85 @@ static VkResult validate_recorded_stream(VkDevice device, osvgpu_submission &sub
     return VK_SUCCESS;
 }
 
+#ifdef OSVGPU_WDDM_FIXTURE
+static int fixture_submit_allocations_before_failure = -1;
+extern "C" void osvgpu_vulkan_fixture_fail_submit_allocation_after(int count)
+{
+    fixture_submit_allocations_before_failure = count;
+}
+#endif
+
+template <typename T>
+static T *allocate_submit_array(uint32_t count)
+{
+#ifdef OSVGPU_WDDM_FIXTURE
+    if (fixture_submit_allocations_before_failure == 0) return nullptr;
+    if (fixture_submit_allocations_before_failure > 0)
+        --fixture_submit_allocations_before_failure;
+#endif
+    return allocate_vulkan_array<T>(nullptr, count);
+}
+
+template <typename T>
+static const T *copy_submit_array(const T *values, uint32_t count)
+{
+    if (!count) return nullptr;
+    auto *copy = allocate_submit_array<T>(count);
+    if (copy) std::memcpy(copy, values, sizeof(T) * count);
+    return copy;
+}
+
+// Submit metadata is independent of caller storage. The submission still
+// reserves and releases the objects referred to by these copied handles.
+struct osvgpu_submit_inputs {
+    VkSubmitInfo *batches = nullptr;
+    uint32_t initialized = 0;
+
+    osvgpu_submit_inputs() = default;
+    osvgpu_submit_inputs(const osvgpu_submit_inputs &) = delete;
+    osvgpu_submit_inputs &operator=(const osvgpu_submit_inputs &) = delete;
+
+    ~osvgpu_submit_inputs()
+    {
+        for (uint32_t i = 0; i < initialized; ++i) {
+            const auto &batch = batches[i];
+            std::free(const_cast<VkSemaphore *>(batch.pWaitSemaphores));
+            std::free(const_cast<VkPipelineStageFlags *>(batch.pWaitDstStageMask));
+            std::free(const_cast<VkCommandBuffer *>(batch.pCommandBuffers));
+            std::free(const_cast<VkSemaphore *>(batch.pSignalSemaphores));
+        }
+        std::free(batches);
+    }
+
+    VkResult copy(uint32_t count, const VkSubmitInfo *source)
+    {
+        if (!count) return VK_SUCCESS;
+        batches = allocate_submit_array<VkSubmitInfo>(count);
+        if (!batches) return VK_ERROR_OUT_OF_HOST_MEMORY;
+        for (uint32_t i = 0; i < count; ++i) {
+            const auto &src = source[i];
+            if (src.sType != VK_STRUCTURE_TYPE_SUBMIT_INFO || src.pNext ||
+                (src.waitSemaphoreCount && (!src.pWaitSemaphores || !src.pWaitDstStageMask)) ||
+                (src.commandBufferCount && !src.pCommandBuffers) ||
+                (src.signalSemaphoreCount && !src.pSignalSemaphores))
+                return VK_ERROR_INITIALIZATION_FAILED;
+
+            auto &dst = batches[i];
+            dst = src;
+            dst.pWaitSemaphores = copy_submit_array(src.pWaitSemaphores, src.waitSemaphoreCount);
+            dst.pWaitDstStageMask = copy_submit_array(src.pWaitDstStageMask, src.waitSemaphoreCount);
+            dst.pCommandBuffers = copy_submit_array(src.pCommandBuffers, src.commandBufferCount);
+            dst.pSignalSemaphores = copy_submit_array(src.pSignalSemaphores, src.signalSemaphoreCount);
+            ++initialized;
+            if ((src.waitSemaphoreCount && (!dst.pWaitSemaphores || !dst.pWaitDstStageMask)) ||
+                (src.commandBufferCount && !dst.pCommandBuffers) ||
+                (src.signalSemaphoreCount && !dst.pSignalSemaphores))
+                return VK_ERROR_OUT_OF_HOST_MEMORY;
+        }
+        return VK_SUCCESS;
+    }
+};
+
 static VKAPI_ATTR VkResult VKAPI_CALL queue_submit(VkQueue queue, uint32_t count,
     const VkSubmitInfo *submits, VkFence fence)
 {
@@ -7747,6 +7826,18 @@ static VKAPI_ATTR VkResult VKAPI_CALL queue_submit(VkQueue queue, uint32_t count
         return VK_ERROR_INITIALIZATION_FAILED;
     }
     device->queue_busy = true;
+    ReleaseSRWLockExclusive(&device->sync_lock);
+    osvgpu_submit_inputs inputs;
+    const VkResult input_result = inputs.copy(count, submits);
+    AcquireSRWLockExclusive(&device->sync_lock);
+    if (input_result != VK_SUCCESS || device->lost) {
+        const VkResult result = device->lost ? VK_ERROR_DEVICE_LOST : input_result;
+        device->queue_busy = false;
+        WakeAllConditionVariable(&device->sync_changed);
+        ReleaseSRWLockExclusive(&device->sync_lock);
+        return result;
+    }
+    submits = inputs.batches;
     osvgpu_submission submission{};
     bool valid = true;
     VkResult validation_result = VK_SUCCESS;
@@ -7762,14 +7853,6 @@ static VKAPI_ATTR VkResult VKAPI_CALL queue_submit(VkQueue queue, uint32_t count
     // later batch, while ensuring every wait has one available prior signal.
     for (uint32_t i = 0; i < count; ++i) {
         const auto &batch = submits[i];
-        if (batch.sType != VK_STRUCTURE_TYPE_SUBMIT_INFO || batch.pNext ||
-            (batch.waitSemaphoreCount &&
-                (!batch.pWaitSemaphores || !batch.pWaitDstStageMask)) ||
-            (batch.signalSemaphoreCount && !batch.pSignalSemaphores) ||
-            (batch.commandBufferCount && !batch.pCommandBuffers)) {
-            valid = false;
-            break;
-        }
         for (uint32_t j = 0; j < batch.waitSemaphoreCount; ++j) {
             osvgpu_submission_semaphore *semaphore = nullptr;
             if (transfer_wait_stage_mask_valid(batch.pWaitDstStageMask[j]))

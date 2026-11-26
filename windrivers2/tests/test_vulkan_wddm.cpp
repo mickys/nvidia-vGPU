@@ -29,9 +29,11 @@ extern "C" VKAPI_ATTR void VKAPI_CALL osvgpu_vulkan_fixture_cmd_copy_image2_khr(
     VkCommandBuffer, const VkCopyImageInfo2KHR *);
 extern "C" void osvgpu_vulkan_fixture_fail_semaphore_allocation_after(int);
 extern "C" void osvgpu_vulkan_fixture_fail_command_allocation_after(int);
+extern "C" void osvgpu_vulkan_fixture_fail_submit_allocation_after(int);
 extern "C" uint32_t osvgpu_vulkan_fixture_pending_occurrences(VkCommandBuffer);
 extern "C" bool osvgpu_vulkan_fixture_fence_in_flight(VkFence);
 static VkCommandBuffer observed_primary, observed_repeated;
+static VkCommandBuffer *submit_input_to_clear;
 static VkFence observed_fence;
 static unsigned observed_pending_calls, observed_repeated_count;
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL osvgpu_vulkan_fixture_create_buffer_view(
@@ -954,6 +956,10 @@ static NTSTATUS APIENTRY create_allocation(D3DKMT_CREATEALLOCATION *args)
             assert(osvgpu_vulkan_fixture_pending_occurrences(observed_repeated) == observed_repeated_count);
             if (observed_fence) assert(osvgpu_vulkan_fixture_fence_in_flight(observed_fence));
             ++observed_pending_calls;
+            if (submit_input_to_clear) {
+                *submit_input_to_clear = VK_NULL_HANDLE;
+                submit_input_to_clear = nullptr;
+            }
         }
         assert(args->hDevice == fixture_device_handle && args->NumAllocations == 1 && api_resource_count < 64);
         assert(!args->Flags.CreateResource && !args->Flags.CreateShared && !args->hResource);
@@ -2759,6 +2765,21 @@ static void test_public_buffer_memory(PFN_vkGetInstanceProcAddr gipa,
     const std::vector<unsigned char> destination_before_failure(base, base + requirements.size);
     unmap_memory(device, memory);
     simulate_ranged_copy = true;
+    const VkPipelineStageFlags submit_wait_stage = VK_PIPELINE_STAGE_TRANSFER_BIT;
+    VkSubmitInfo allocation_probe = submit_info;
+    allocation_probe.waitSemaphoreCount = 1;
+    allocation_probe.pWaitSemaphores = &ready_semaphore;
+    allocation_probe.pWaitDstStageMask = &submit_wait_stage;
+    allocation_probe.signalSemaphoreCount = 1;
+    allocation_probe.pSignalSemaphores = &ready_semaphore;
+    for (int allocation = 0; allocation < 5; ++allocation) {
+        osvgpu_vulkan_fixture_fail_submit_allocation_after(allocation);
+        assert(submit(queue, 1, &allocation_probe, transfer_fence) == VK_ERROR_OUT_OF_HOST_MEMORY);
+        assert(api_resource_count == before_staging_failure && api_expected_copy_index == 0 &&
+            osvgpu_vulkan_fixture_pending_occurrences(command) == 0 &&
+            !osvgpu_vulkan_fixture_fence_in_flight(transfer_fence));
+    }
+    osvgpu_vulkan_fixture_fail_submit_allocation_after(-1);
     osvgpu_vulkan_fixture_fail_command_allocation_after(2);
     assert(submit(queue, 1, &submit_info, transfer_fence) == VK_ERROR_OUT_OF_HOST_MEMORY);
     osvgpu_vulkan_fixture_fail_command_allocation_after(-1);
@@ -2904,8 +2925,15 @@ static void test_public_buffer_memory(PFN_vkGetInstanceProcAddr gipa,
     observed_repeated_count = 1;
     observed_fence = VK_NULL_HANDLE;
     observed_pending_calls = 0;
+    VkCommandBuffer caller_command = command;
+    submit_info.pCommandBuffers = &caller_command;
+    // The fixture callback changes the caller array after validation, during
+    // staging. Execution must still use the original reserved command.
+    submit_input_to_clear = &caller_command;
     assert(submit(queue, 1, &submit_info, VK_NULL_HANDLE) == VK_SUCCESS &&
         api_expected_copy_index == api_expected_copy_count);
+    assert(!submit_input_to_clear && caller_command == VK_NULL_HANDLE);
+    submit_info.pCommandBuffers = &command;
     assert(observed_pending_calls && osvgpu_vulkan_fixture_pending_occurrences(command) == 0 &&
         osvgpu_vulkan_fixture_pending_occurrences(secondary) == 0);
     observed_primary = nullptr;
