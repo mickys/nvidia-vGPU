@@ -135,6 +135,9 @@ extern "C" bool osvgpu_vulkan_fixture_descriptor_update_template_state(
 extern "C" bool osvgpu_vulkan_fixture_descriptor_binding_state(VkCommandBuffer,
     uint32_t, VkPipelineLayout, VkPipelineBindPoint, uint32_t, uint32_t,
     const VkDescriptorSet *, uint32_t, const uint32_t *);
+extern "C" bool osvgpu_vulkan_fixture_push_descriptor_state(VkCommandBuffer,
+    uint32_t, VkPipelineLayout, VkPipelineBindPoint, uint32_t,
+    const VkWriteDescriptorSet *, uint32_t);
 extern "C" VkResult WINAPI osvgpu_vulkan_fixture_set_debug_utils_object_name(
     VkDevice, const VkDebugUtilsObjectNameInfoEXT *);
 extern "C" VkResult WINAPI osvgpu_vulkan_fixture_set_debug_utils_object_tag(
@@ -4371,7 +4374,7 @@ static void test_public_pipeline_layouts(PFN_vkGetInstanceProcAddr gipa,
     assert(create_set_layout(device, &invalid_set, nullptr, &rejected) ==
         VK_ERROR_VALIDATION_FAILED && !rejected);
     invalid_set = set_info;
-    invalid_set.flags = 1;
+    invalid_set.flags = 2;
     assert(create_set_layout(device, &invalid_set, nullptr, &rejected) ==
         VK_ERROR_VALIDATION_FAILED && !rejected);
     invalid_set = set_info;
@@ -5272,6 +5275,145 @@ static void test_public_descriptor_pool_lifecycle(PFN_vkGetInstanceProcAddr gipa
         1, 1, &first, 0, nullptr);
     assert(end_command_buffer(command_buffer) == VK_ERROR_INITIALIZATION_FAILED);
     assert(reset_command_pool(device, command_pool, 0) == VK_SUCCESS);
+
+    const auto push_descriptor_set = reinterpret_cast<PFN_vkCmdPushDescriptorSetKHR>(
+        gdpa(device, "vkCmdPushDescriptorSetKHR"));
+    assert(push_descriptor_set && gipa(instance, "vkCmdPushDescriptorSetKHR") == nullptr);
+    VkDescriptorSetLayoutBinding push_bindings[2]{};
+    push_bindings[0].binding = 0;
+    push_bindings[0].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+    push_bindings[0].descriptorCount = 2;
+    push_bindings[0].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+    push_bindings[1].binding = 1;
+    push_bindings[1].descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
+    push_bindings[1].descriptorCount = 1;
+    push_bindings[1].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+    VkDescriptorSetLayoutCreateInfo push_layout_info{};
+    push_layout_info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
+    push_layout_info.flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT;
+    push_layout_info.bindingCount = 2;
+    push_layout_info.pBindings = push_bindings;
+    VkDescriptorSetLayout push_layout{};
+    assert(create_set_layout(device, &push_layout_info, nullptr, &push_layout) ==
+        VK_SUCCESS && push_layout);
+    VkDescriptorSetLayoutBinding dynamic_push_binding{};
+    dynamic_push_binding.binding = 0;
+    dynamic_push_binding.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC;
+    dynamic_push_binding.descriptorCount = 1;
+    dynamic_push_binding.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+    VkDescriptorSetLayoutCreateInfo dynamic_push_info = push_layout_info;
+    dynamic_push_info.bindingCount = 1;
+    dynamic_push_info.pBindings = &dynamic_push_binding;
+    VkDescriptorSetLayout rejected_push_layout{};
+    assert(create_set_layout(device, &dynamic_push_info, nullptr,
+        &rejected_push_layout) == VK_ERROR_VALIDATION_FAILED && !rejected_push_layout);
+    VkPipelineLayoutCreateInfo push_pipeline_info{};
+    push_pipeline_info.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+    push_pipeline_info.setLayoutCount = 1;
+    push_pipeline_info.pSetLayouts = &push_layout;
+    VkPipelineLayout push_pipeline{};
+    assert(create_pipeline_layout(device, &push_pipeline_info, nullptr,
+        &push_pipeline) == VK_SUCCESS && push_pipeline);
+    // An ordinary set with identical bindings is incompatible with a push slot.
+    VkDescriptorSetLayoutCreateInfo ordinary_layout_info = push_layout_info;
+    ordinary_layout_info.flags = 0;
+    VkDescriptorSetLayout ordinary_push_match_layout{};
+    assert(create_set_layout(device, &ordinary_layout_info, nullptr,
+        &ordinary_push_match_layout) == VK_SUCCESS && ordinary_push_match_layout);
+    const VkDescriptorPoolSize ordinary_push_match_sizes[] = {
+        {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 2}, {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1}};
+    VkDescriptorPoolCreateInfo ordinary_push_match_pool_info{};
+    ordinary_push_match_pool_info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
+    ordinary_push_match_pool_info.maxSets = 1;
+    ordinary_push_match_pool_info.poolSizeCount = std::size(ordinary_push_match_sizes);
+    ordinary_push_match_pool_info.pPoolSizes = ordinary_push_match_sizes;
+    VkDescriptorPool ordinary_push_match_pool{};
+    assert(create_pool(device, &ordinary_push_match_pool_info, nullptr,
+        &ordinary_push_match_pool) == VK_SUCCESS && ordinary_push_match_pool);
+    VkDescriptorSetAllocateInfo ordinary_push_match_allocate{};
+    ordinary_push_match_allocate.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+    ordinary_push_match_allocate.descriptorPool = ordinary_push_match_pool;
+    ordinary_push_match_allocate.descriptorSetCount = 1;
+    ordinary_push_match_allocate.pSetLayouts = &ordinary_push_match_layout;
+    VkDescriptorSet ordinary_push_match{};
+    assert(allocate_sets(device, &ordinary_push_match_allocate,
+        &ordinary_push_match) == VK_SUCCESS && ordinary_push_match);
+    assert(begin_command_buffer(command_buffer, &command_begin_info) == VK_SUCCESS);
+    bind_descriptor_sets(command_buffer, VK_PIPELINE_BIND_POINT_COMPUTE,
+        push_pipeline, 0, 1, &ordinary_push_match, 0, nullptr);
+    assert(end_command_buffer(command_buffer) == VK_ERROR_INITIALIZATION_FAILED);
+    assert(reset_command_pool(device, command_pool, 0) == VK_SUCCESS);
+    destroy_pool(device, ordinary_push_match_pool, nullptr);
+    destroy_set_layout(device, ordinary_push_match_layout, nullptr);
+    std::puts("PASS ordinary descriptor bind rejects matching push layout");
+    VkDescriptorBufferInfo caller_buffers[2] = {
+        {reinterpret_cast<VkBuffer>(0x1111), 16, 80},
+        {reinterpret_cast<VkBuffer>(0x2222), 32, 96}};
+    VkDescriptorBufferInfo expected_buffers[2];
+    std::memcpy(expected_buffers, caller_buffers, sizeof(caller_buffers));
+    VkDescriptorImageInfo caller_image{VK_NULL_HANDLE,
+        reinterpret_cast<VkImageView>(0x3333), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+    const VkDescriptorImageInfo expected_image = caller_image;
+    VkWriteDescriptorSet push_writes[2]{};
+    push_writes[0].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+    push_writes[0].dstSet = reinterpret_cast<VkDescriptorSet>(0x4444);
+    push_writes[0].dstBinding = 0;
+    push_writes[0].descriptorCount = 2;
+    push_writes[0].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+    push_writes[0].pBufferInfo = caller_buffers;
+    push_writes[1].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+    push_writes[1].dstBinding = 1;
+    push_writes[1].descriptorCount = 1;
+    push_writes[1].descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
+    push_writes[1].pImageInfo = &caller_image;
+    VkWriteDescriptorSet expected_push_writes[2];
+    std::memcpy(expected_push_writes, push_writes, sizeof(push_writes));
+    expected_push_writes[0].pBufferInfo = expected_buffers;
+    expected_push_writes[1].pImageInfo = &expected_image;
+    assert(begin_command_buffer(command_buffer, &command_begin_info) == VK_SUCCESS);
+    push_descriptor_set(command_buffer, VK_PIPELINE_BIND_POINT_COMPUTE,
+        push_pipeline, 0, 2, push_writes);
+    caller_buffers[0].offset = 700;
+    caller_image.imageView = VK_NULL_HANDLE;
+    push_writes[0].dstBinding = 99;
+    assert(osvgpu_vulkan_fixture_push_descriptor_state(command_buffer, 1,
+        push_pipeline, VK_PIPELINE_BIND_POINT_COMPUTE, 0,
+        expected_push_writes, 2));
+    assert(end_command_buffer(command_buffer) == VK_SUCCESS);
+    assert(reset_command_pool(device, command_pool, 0) == VK_SUCCESS);
+    assert(begin_command_buffer(command_buffer, &command_begin_info) == VK_SUCCESS);
+    push_descriptor_set(command_buffer, VK_PIPELINE_BIND_POINT_GRAPHICS,
+        push_pipeline, 0, 2, expected_push_writes);
+    assert(osvgpu_vulkan_fixture_push_descriptor_state(command_buffer, 1,
+        push_pipeline, VK_PIPELINE_BIND_POINT_GRAPHICS, 0,
+        expected_push_writes, 2));
+    assert(end_command_buffer(command_buffer) == VK_SUCCESS);
+    assert(reset_command_pool(device, command_pool, 0) == VK_SUCCESS);
+    assert(begin_command_buffer(command_buffer, &command_begin_info) == VK_SUCCESS);
+    push_descriptor_set(command_buffer, VK_PIPELINE_BIND_POINT_COMPUTE,
+        pipeline_layout, 0, 2, expected_push_writes);
+    assert(end_command_buffer(command_buffer) == VK_ERROR_INITIALIZATION_FAILED);
+    assert(reset_command_pool(device, command_pool, 0) == VK_SUCCESS);
+    assert(begin_command_buffer(command_buffer, &command_begin_info) == VK_SUCCESS);
+    expected_push_writes[0].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+    push_descriptor_set(command_buffer, VK_PIPELINE_BIND_POINT_COMPUTE,
+        push_pipeline, 0, 1, expected_push_writes);
+    assert(end_command_buffer(command_buffer) == VK_ERROR_INITIALIZATION_FAILED);
+    assert(reset_command_pool(device, command_pool, 0) == VK_SUCCESS);
+    assert(begin_command_buffer(command_buffer, &command_begin_info) == VK_SUCCESS);
+    expected_push_writes[0].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+    expected_push_writes[0].dstArrayElement = 2;
+    push_descriptor_set(command_buffer, VK_PIPELINE_BIND_POINT_COMPUTE,
+        push_pipeline, 0, 1, expected_push_writes);
+    assert(end_command_buffer(command_buffer) == VK_ERROR_INITIALIZATION_FAILED);
+    assert(reset_command_pool(device, command_pool, 0) == VK_SUCCESS);
+    assert(begin_command_buffer(command_buffer, &command_begin_info) == VK_SUCCESS);
+    assert(osvgpu_vulkan_fixture_push_descriptor_state(command_buffer, 0,
+        push_pipeline, VK_PIPELINE_BIND_POINT_COMPUTE, 0, nullptr, 0));
+    assert(end_command_buffer(command_buffer) == VK_SUCCESS);
+    assert(reset_command_pool(device, command_pool, 0) == VK_SUCCESS);
+    std::puts("PASS vkCmdPushDescriptorSetKHR fixture: unique push layout, compatible bind point, shared write validation, normalized caller-owned payload snapshot, rejection and reset rollback; shader consumption remains unimplemented");
+
     VkDescriptorSetLayoutBinding dynamic_binding{};
     dynamic_binding.binding = 0;
     dynamic_binding.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC;

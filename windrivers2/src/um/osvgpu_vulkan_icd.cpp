@@ -226,7 +226,8 @@ struct VkBufferView_T;
 struct VkImage_T;
 struct VkDeviceMemory_T;
 struct VkDebugUtilsLabelRecord_T;
-enum class osvgpu_recorded_command_type { copy, buffer_to_image, image_to_buffer, image_copy, update, fill, barrier, set_event, reset_event, wait_events, push_constants, execute, bind_descriptor_sets };
+union osvgpu_descriptor_payload;
+enum class osvgpu_recorded_command_type { copy, buffer_to_image, image_to_buffer, image_copy, update, fill, barrier, set_event, reset_event, wait_events, push_constants, push_descriptor_set, execute, bind_descriptor_sets };
 struct osvgpu_pending_staging;
 struct VkRecordedCommand {
     VkRecordedCommand *next;
@@ -266,6 +267,12 @@ struct VkRecordedCommand {
     uint64_t descriptor_layout_generation;
     uint64_t descriptor_set_generations[4];
     uint32_t *dynamic_offsets;
+    uint32_t descriptor_set;
+    uint32_t push_descriptor_write_count;
+    VkWriteDescriptorSet *push_descriptor_writes;
+    uint8_t *push_descriptor_payloads;
+    size_t push_descriptor_payload_count;
+    uint32_t push_descriptor_payload_bytes;
 };
 static VkRecordedCommand *allocate_recorded_command(VkCommandBuffer,
     osvgpu_recorded_command_type);
@@ -463,6 +470,7 @@ struct VkDescriptorUpdateTemplate_T {
     bool has_explicit_allocator;
 };
 struct osvgpu_pipeline_set_layout {
+    VkDescriptorSetLayoutCreateFlags flags;
     uint32_t binding_count;
     VkDescriptorSetLayoutBinding *bindings;
 };
@@ -712,6 +720,8 @@ static void free_recorded_commands(VkCommandBuffer buffer)
         free_command_storage(buffer->pool, command->secondary_buffers);
         free_command_storage(buffer->pool, command->descriptor_sets);
         free_command_storage(buffer->pool, command->dynamic_offsets);
+        free_command_storage(buffer->pool, command->push_descriptor_writes);
+        free_command_storage(buffer->pool, command->push_descriptor_payloads);
         command->~VkRecordedCommand();
         free_command_storage(buffer->pool, command);
         command = next;
@@ -723,6 +733,9 @@ static bool command_buffer_recording(VkCommandBuffer buffer);
 static VkDescriptorSet find_device_descriptor_set(VkDevice device, VkDescriptorSet set);
 
 static bool descriptor_dependencies_live(VkDevice device, const VkRecordedCommand &command);
+static bool push_descriptor_dependencies_live(VkDevice device,
+    const VkRecordedCommand &command);
+static bool descriptor_payload_type(VkDescriptorType type, size_t &size);
 
 static bool command_buffer_descriptor_dependencies_live(VkDevice device,
     VkCommandBuffer buffer);
@@ -754,6 +767,54 @@ extern "C" bool osvgpu_vulkan_fixture_descriptor_binding_state(
         const bool live = descriptor_dependencies_live(buffer->owner, *command);
         ReleaseSRWLockShared(&buffer->owner->sync_lock);
         if (!live) return false;
+    }
+    return records == expected_records;
+}
+
+extern "C" bool osvgpu_vulkan_fixture_push_descriptor_state(
+    VkCommandBuffer buffer, uint32_t expected_records, VkPipelineLayout layout,
+    VkPipelineBindPoint bind_point, uint32_t set_index,
+    const VkWriteDescriptorSet *expected_writes, uint32_t expected_write_count)
+{
+    if (!buffer || !command_buffer_recording(buffer) ||
+        (expected_write_count && !expected_writes)) return false;
+    uint32_t records = 0;
+    for (auto *command = buffer->commands; command; command = command->next) {
+        if (command->type != osvgpu_recorded_command_type::push_descriptor_set) continue;
+        ++records;
+        if (command->pipeline_layout != layout || command->bind_point != bind_point ||
+            command->descriptor_set != set_index ||
+            command->push_descriptor_write_count != expected_write_count ||
+            !push_descriptor_dependencies_live(buffer->owner, *command)) return false;
+        uint64_t payload_offset = 0;
+        for (uint32_t i = 0; i < expected_write_count; ++i) {
+            const auto &actual = command->push_descriptor_writes[i];
+            const auto &expected = expected_writes[i];
+            size_t size = 0;
+            if (!descriptor_payload_type(expected.descriptorType, size) ||
+                actual.dstBinding != expected.dstBinding ||
+                actual.dstArrayElement != expected.dstArrayElement ||
+                actual.descriptorCount != expected.descriptorCount ||
+                actual.descriptorType != expected.descriptorType) return false;
+            payload_offset = (payload_offset + alignof(osvgpu_descriptor_payload) - 1) &
+                ~(static_cast<uint64_t>(alignof(osvgpu_descriptor_payload)) - 1);
+            const bool image_type = expected.descriptorType == VK_DESCRIPTOR_TYPE_SAMPLER ||
+                expected.descriptorType == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER ||
+                expected.descriptorType == VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE ||
+                expected.descriptorType == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE ||
+                expected.descriptorType == VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT;
+            const bool texel_type = expected.descriptorType == VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER ||
+                expected.descriptorType == VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER;
+            const void *expected_data = image_type ? static_cast<const void *>(expected.pImageInfo) :
+                texel_type ? static_cast<const void *>(expected.pTexelBufferView) :
+                    static_cast<const void *>(expected.pBufferInfo);
+            const void *actual_data = image_type ? static_cast<const void *>(actual.pImageInfo) :
+                texel_type ? static_cast<const void *>(actual.pTexelBufferView) :
+                    static_cast<const void *>(actual.pBufferInfo);
+            if (!expected_data || !actual_data || std::memcmp(actual_data, expected_data,
+                static_cast<size_t>(expected.descriptorCount) * size)) return false;
+            payload_offset += static_cast<uint64_t>(expected.descriptorCount) * size;
+        }
     }
     return records == expected_records;
 }
@@ -4257,7 +4318,8 @@ static VkDescriptorSet find_device_descriptor_set(VkDevice device, VkDescriptorS
 static bool descriptor_set_layout_compatible(const osvgpu_pipeline_set_layout &layout,
     VkDescriptorSet set)
 {
-    if (!set || layout.binding_count != set->binding_count) return false;
+    if ((layout.flags & VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT) ||
+        !set || layout.binding_count != set->binding_count) return false;
     for (uint32_t i = 0; i < layout.binding_count; ++i) {
         const auto &expected = layout.bindings[i];
         const auto &actual = set->bindings[i];
@@ -4549,6 +4611,7 @@ static bool valid_core_descriptor_type(VkDescriptorType type)
 }
 
 struct osvgpu_descriptor_layout_snapshot {
+    VkDescriptorSetLayoutCreateFlags flags;
     uint32_t binding_count;
     VkDescriptorSetLayoutBinding *bindings;
 };
@@ -4568,10 +4631,22 @@ static bool descriptor_set_layout_info_supported(
     const VkDescriptorSetLayoutCreateInfo *info)
 {
     if (!info || info->sType != VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO ||
-        info->pNext || info->flags || (info->bindingCount && !info->pBindings))
+        info->pNext || (info->bindingCount && !info->pBindings))
         return false;
+#ifdef OSVGPU_WDDM_FIXTURE
+    if (info->flags & ~VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT)
+        return false;
+#else
+    if (info->flags) return false;
+#endif
     for (uint32_t i = 0; i < info->bindingCount; ++i) {
         const auto &binding = info->pBindings[i];
+#ifdef OSVGPU_WDDM_FIXTURE
+        if ((info->flags & VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT) &&
+            (binding.descriptorType == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC ||
+             binding.descriptorType == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC))
+            return false;
+#endif
         if (!valid_core_descriptor_type(binding.descriptorType) ||
             !valid_core_shader_stages(binding.stageFlags) ||
             (binding.descriptorType == VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT &&
@@ -4894,6 +4969,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL create_pipeline_layout(VkDevice device,
             return VK_ERROR_VALIDATION_FAILED;
         }
         auto &snapshot = snapshots.sets[i];
+        snapshot.flags = source->flags;
         snapshot.binding_count = source->binding_count;
         if (snapshot.binding_count) {
             snapshot.bindings = static_cast<VkDescriptorSetLayoutBinding *>(
@@ -4950,6 +5026,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL create_pipeline_layout(VkDevice device,
             const auto &source = snapshots.sets[i];
             if (!info->pSetLayouts[i]) continue;
             auto &copy = layout->set_layouts[i];
+            copy.flags = source.flags;
             copy.binding_count = source.binding_count;
             for (uint32_t j = 0; j < source.binding_count; ++j) {
                 const auto &binding = source.bindings[j];
@@ -5017,6 +5094,24 @@ static VKAPI_ATTR VkResult VKAPI_CALL create_pipeline_layout(VkDevice device,
                     sizeof(*copy.bindings) * copy.binding_count);
             }
         }
+    }
+    uint32_t push_descriptor_sets = 0;
+    for (uint32_t i = 0; i < info->setLayoutCount; ++i) {
+        if (!(layout->set_layouts[i].flags &
+                VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT)) continue;
+        ++push_descriptor_sets;
+        for (uint32_t j = 0; j < layout->set_layouts[i].binding_count; ++j) {
+            const auto type = layout->set_layouts[i].bindings[j].descriptorType;
+            if (type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC ||
+                type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC) {
+                release_pipeline_layout(layout, layout->allocator);
+                return VK_ERROR_VALIDATION_FAILED;
+            }
+        }
+    }
+    if (push_descriptor_sets > 1) {
+        release_pipeline_layout(layout, layout->allocator);
+        return VK_ERROR_VALIDATION_FAILED;
     }
     if (info->pushConstantRangeCount) {
         layout->push_constant_ranges = allocate_vulkan_array<VkPushConstantRange>(
@@ -5185,6 +5280,11 @@ static VKAPI_ATTR VkResult VKAPI_CALL allocate_descriptor_sets(VkDevice device,
             return VK_ERROR_VALIDATION_FAILED;
         }
         snapshot.flags = layout->flags;
+        if (snapshot.flags & VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT) {
+            ReleaseSRWLockExclusive(&device->sync_lock);
+            release_descriptor_layout_snapshots(snapshots, info->descriptorSetCount);
+            return VK_ERROR_VALIDATION_FAILED;
+        }
         snapshot.binding_count = layout->binding_count;
         if (snapshot.binding_count) {
             snapshot.bindings = static_cast<VkDescriptorSetLayoutBinding *>(
@@ -6527,6 +6627,136 @@ static VKAPI_ATTR void VKAPI_CALL cmd_push_constants(VkCommandBuffer buffer,
     command->push_size = size;
     command->push_data = payload;
 }
+
+static VKAPI_ATTR void VKAPI_CALL cmd_push_descriptor_set(VkCommandBuffer buffer,
+    VkPipelineBindPoint bind_point, VkPipelineLayout pipeline_layout, uint32_t set_index,
+    uint32_t write_count, const VkWriteDescriptorSet *writes)
+{
+    if (!command_buffer_recording(buffer)) {
+        if (buffer && buffer->state == osvgpu_command_state::recording)
+            buffer->bad_command = true;
+        return;
+    }
+    bool valid = (bind_point == VK_PIPELINE_BIND_POINT_GRAPHICS ||
+        bind_point == VK_PIPELINE_BIND_POINT_COMPUTE) && pipeline_layout &&
+        write_count && writes;
+    uint64_t descriptor_count = 0;
+    uint64_t payload_bytes = 0;
+    uint64_t layout_generation = 0;
+    AcquireSRWLockShared(&buffer->owner->sync_lock);
+    VkPipelineLayout found = valid ? find_pipeline_layout(buffer->owner,
+        pipeline_layout) : VK_NULL_HANDLE;
+    valid = valid && found && set_index < found->set_layout_count &&
+        (found->set_layouts[set_index].flags &
+            VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT);
+    if (found) layout_generation = found->generation;
+    for (uint32_t i = 0; valid && i < write_count; ++i) {
+        const auto &write = writes[i];
+        size_t element_size = 0;
+        const auto &set_layout = found->set_layouts[set_index];
+        const bool image_type = write.descriptorType == VK_DESCRIPTOR_TYPE_SAMPLER ||
+            write.descriptorType == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER ||
+            write.descriptorType == VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE ||
+            write.descriptorType == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE ||
+            write.descriptorType == VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT;
+        const bool texel_type = write.descriptorType == VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER ||
+            write.descriptorType == VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER;
+        if (write.sType != VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET || write.pNext ||
+            !write.descriptorCount || !descriptor_payload_type(write.descriptorType,
+                element_size) ||
+            write.descriptorType == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC ||
+            write.descriptorType == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC ||
+            (image_type && !write.pImageInfo) ||
+            (texel_type && !write.pTexelBufferView) ||
+            (!image_type && !texel_type && !write.pBufferInfo)) {
+            valid = false;
+            break;
+        }
+        for (uint32_t n = 0; n < write.descriptorCount; ++n) {
+            uint32_t target_binding = 0, target_element = 0;
+            if (!descriptor_range_binding(set_layout.bindings,
+                    set_layout.binding_count, write.dstBinding, write.dstArrayElement,
+                    n, write.descriptorType, target_binding, target_element)) {
+                valid = false;
+                break;
+            }
+        }
+        const uint64_t alignment = alignof(osvgpu_descriptor_payload);
+        payload_bytes = (payload_bytes + alignment - 1) & ~(alignment - 1);
+        if (write.descriptorCount > UINT32_MAX - descriptor_count ||
+            write.descriptorCount > (UINT64_MAX - payload_bytes) / element_size) {
+            valid = false;
+            break;
+        }
+        descriptor_count += write.descriptorCount;
+        payload_bytes += static_cast<uint64_t>(write.descriptorCount) * element_size;
+    }
+    ReleaseSRWLockShared(&buffer->owner->sync_lock);
+    if (!valid || payload_bytes > UINT32_MAX ||
+        write_count > SIZE_MAX / sizeof(VkWriteDescriptorSet) ||
+        descriptor_count > SIZE_MAX / sizeof(osvgpu_descriptor_payload)) {
+        buffer->bad_command = true;
+        return;
+    }
+    auto *saved_writes = static_cast<VkWriteDescriptorSet *>(allocate_command_storage(
+        buffer->pool, static_cast<size_t>(write_count) * sizeof(VkWriteDescriptorSet),
+        alignof(VkWriteDescriptorSet)));
+    auto *saved_payloads = static_cast<uint8_t *>(
+        allocate_command_storage(buffer->pool,
+            static_cast<size_t>(payload_bytes), alignof(osvgpu_descriptor_payload)));
+    if (!saved_writes || (descriptor_count && !saved_payloads)) {
+        free_command_storage(buffer->pool, saved_writes);
+        free_command_storage(buffer->pool, saved_payloads);
+        buffer->bad_command = true;
+        buffer->recording_error = VK_ERROR_OUT_OF_HOST_MEMORY;
+        return;
+    }
+    std::memcpy(saved_writes, writes,
+        static_cast<size_t>(write_count) * sizeof(VkWriteDescriptorSet));
+    uint64_t payload_offset = 0;
+    for (uint32_t i = 0; i < write_count; ++i) {
+        auto &write = saved_writes[i];
+        size_t element_size = 0;
+        (void)descriptor_payload_type(write.descriptorType, element_size);
+        const bool image_type = write.descriptorType == VK_DESCRIPTOR_TYPE_SAMPLER ||
+            write.descriptorType == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER ||
+            write.descriptorType == VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE ||
+            write.descriptorType == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE ||
+            write.descriptorType == VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT;
+        const bool texel_type = write.descriptorType == VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER ||
+            write.descriptorType == VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER;
+        const void *source = image_type ? static_cast<const void *>(write.pImageInfo) :
+            texel_type ? static_cast<const void *>(write.pTexelBufferView) :
+                static_cast<const void *>(write.pBufferInfo);
+        const uint64_t alignment = alignof(osvgpu_descriptor_payload);
+        payload_offset = (payload_offset + alignment - 1) & ~(alignment - 1);
+        auto *destination = saved_payloads + payload_offset;
+        std::memcpy(destination, source,
+            static_cast<size_t>(write.descriptorCount) * element_size);
+        write.dstSet = VK_NULL_HANDLE;
+        write.pNext = nullptr;
+        if (image_type) write.pImageInfo = reinterpret_cast<const VkDescriptorImageInfo *>(destination);
+        else if (texel_type) write.pTexelBufferView = reinterpret_cast<const VkBufferView *>(destination);
+        else write.pBufferInfo = reinterpret_cast<const VkDescriptorBufferInfo *>(destination);
+        payload_offset += static_cast<uint64_t>(write.descriptorCount) * element_size;
+    }
+    auto *command = allocate_recorded_command(buffer,
+        osvgpu_recorded_command_type::push_descriptor_set);
+    if (!command) {
+        free_command_storage(buffer->pool, saved_writes);
+        free_command_storage(buffer->pool, saved_payloads);
+        return;
+    }
+    command->bind_point = bind_point;
+    command->pipeline_layout = pipeline_layout;
+    command->descriptor_layout_generation = layout_generation;
+    command->descriptor_set = set_index;
+    command->push_descriptor_write_count = write_count;
+    command->push_descriptor_writes = saved_writes;
+    command->push_descriptor_payloads = saved_payloads;
+    command->push_descriptor_payload_count = static_cast<size_t>(descriptor_count);
+    command->push_descriptor_payload_bytes = static_cast<uint32_t>(payload_bytes);
+}
 #endif
 
 [[maybe_unused]] static VKAPI_ATTR void VKAPI_CALL cmd_bind_descriptor_sets(VkCommandBuffer buffer,
@@ -7396,6 +7626,16 @@ static bool descriptor_dependencies_live(VkDevice device, const VkRecordedComman
     return true;
 }
 
+static bool push_descriptor_dependencies_live(VkDevice device,
+    const VkRecordedCommand &command)
+{
+    const auto layout = find_pipeline_layout(device, command.pipeline_layout);
+    return layout && layout->generation == command.descriptor_layout_generation &&
+        command.descriptor_set < layout->set_layout_count &&
+        (layout->set_layouts[command.descriptor_set].flags &
+            VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT);
+}
+
 // Call with sync_lock held. Secondary streams are retained by execute records;
 // walk them here so a primary cannot become executable with stale dependencies.
 static bool command_buffer_descriptor_dependencies_live(VkDevice device,
@@ -7405,6 +7645,8 @@ static bool command_buffer_descriptor_dependencies_live(VkDevice device,
     for (auto *command = buffer->commands; command; command = command->next) {
         if (command->type == osvgpu_recorded_command_type::bind_descriptor_sets &&
             !descriptor_dependencies_live(device, *command)) return false;
+        if (command->type == osvgpu_recorded_command_type::push_descriptor_set &&
+            !push_descriptor_dependencies_live(device, *command)) return false;
         if (command->type == osvgpu_recorded_command_type::execute) {
             for (uint32_t i = 0; i < command->secondary_count; ++i)
                 if (!command_buffer_descriptor_dependencies_live(device,
@@ -7940,8 +8182,11 @@ static VkResult validate_recorded_stream(VkDevice device, osvgpu_submission &sub
     const VkResult reservation = reserve_command_occurrence(submission, buffer);
     if (reservation != VK_SUCCESS) return reservation;
     for (VkRecordedCommand *command = buffer->commands; command; command = command->next) {
-        if (command->type == osvgpu_recorded_command_type::bind_descriptor_sets &&
-            !descriptor_dependencies_live(device, *command)) return VK_ERROR_INITIALIZATION_FAILED;
+        if ((command->type == osvgpu_recorded_command_type::bind_descriptor_sets &&
+             !descriptor_dependencies_live(device, *command)) ||
+            (command->type == osvgpu_recorded_command_type::push_descriptor_set &&
+             !push_descriptor_dependencies_live(device, *command)))
+            return VK_ERROR_INITIALIZATION_FAILED;
         if (command->type == osvgpu_recorded_command_type::execute) {
             if (!command->secondary_count || !command->secondary_buffers) return VK_ERROR_INITIALIZATION_FAILED;
             for (uint32_t i = 0; i < command->secondary_count; ++i) {
@@ -8906,6 +9151,8 @@ static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL get_device_proc_addr(
 #ifdef OSVGPU_WDDM_FIXTURE
     if (!std::strcmp(name, "vkCmdBindDescriptorSets"))
         return reinterpret_cast<PFN_vkVoidFunction>(cmd_bind_descriptor_sets);
+    if (!std::strcmp(name, "vkCmdPushDescriptorSetKHR"))
+        return reinterpret_cast<PFN_vkVoidFunction>(cmd_push_descriptor_set);
 #endif
     if (!std::strcmp(name, "vkCmdCopyBufferToImage"))
         return reinterpret_cast<PFN_vkVoidFunction>(cmd_copy_buffer_to_image);
