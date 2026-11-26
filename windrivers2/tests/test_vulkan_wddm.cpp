@@ -3444,6 +3444,56 @@ static VKAPI_ATTR VkBool32 VKAPI_CALL capture_debug_utils_message(
     return VK_FALSE;
 }
 
+struct debug_utils_concurrent_capture {
+    volatile LONG calls;
+    volatile LONG active_callbacks;
+    volatile LONG peak_active_callbacks;
+    volatile LONG first_callbacks;
+    volatile LONG rendezvous_failures;
+    HANDLE rendezvous;
+};
+struct debug_utils_submit_thread_args {
+    VkInstance instance;
+    const VkDebugUtilsMessengerCallbackDataEXT *data;
+    uint32_t iterations;
+};
+static VKAPI_ATTR VkBool32 VKAPI_CALL capture_concurrent_debug_utils_message(
+    VkDebugUtilsMessageSeverityFlagBitsEXT, VkDebugUtilsMessageTypeFlagsEXT,
+    const VkDebugUtilsMessengerCallbackDataEXT *, void *user_data)
+{
+    auto *capture = static_cast<debug_utils_concurrent_capture *>(user_data);
+    static thread_local bool first_callback_on_thread = true;
+    const LONG active = InterlockedIncrement(&capture->active_callbacks);
+    LONG peak = InterlockedCompareExchange(&capture->peak_active_callbacks, 0, 0);
+    while (active > peak) {
+        const LONG previous = InterlockedCompareExchange(
+            &capture->peak_active_callbacks, active, peak);
+        if (previous == peak) break;
+        peak = previous;
+    }
+    if (first_callback_on_thread) {
+        first_callback_on_thread = false;
+        if (InterlockedIncrement(&capture->first_callbacks) == 2) {
+            if (!SetEvent(capture->rendezvous))
+                InterlockedIncrement(&capture->rendezvous_failures);
+        } else if (WaitForSingleObject(capture->rendezvous, 5000) != WAIT_OBJECT_0) {
+            InterlockedIncrement(&capture->rendezvous_failures);
+        }
+    }
+    InterlockedIncrement(&capture->calls);
+    InterlockedDecrement(&capture->active_callbacks);
+    return VK_FALSE;
+}
+static DWORD WINAPI submit_debug_utils_messages_from_thread(void *context)
+{
+    auto *args = static_cast<debug_utils_submit_thread_args *>(context);
+    for (uint32_t i = 0; i < args->iterations; ++i)
+        osvgpu_vulkan_fixture_submit_debug_utils_message(args->instance,
+            VK_DEBUG_UTILS_MESSAGE_SEVERITY_INFO_BIT_EXT,
+            VK_DEBUG_UTILS_MESSAGE_TYPE_GENERAL_BIT_EXT, args->data);
+    return 0;
+}
+
 static void test_debug_utils_lifecycle(PFN_vkGetInstanceProcAddr gipa)
 {
     assert(gipa);
@@ -3660,6 +3710,41 @@ static void test_debug_utils_lifecycle(PFN_vkGetInstanceProcAddr gipa)
         VK_DEBUG_UTILS_MESSAGE_TYPE_GENERAL_BIT_EXT, &message_data);
     assert(messenger_capture_a.count == 4);
     osvgpu_vulkan_fixture_destroy_debug_utils_messenger(instance, default_messenger, nullptr);
+
+    debug_utils_concurrent_capture concurrent_capture{};
+    VkDebugUtilsMessengerCreateInfoEXT concurrent_info{};
+    concurrent_info.sType = VK_STRUCTURE_TYPE_DEBUG_UTILS_MESSENGER_CREATE_INFO_EXT;
+    concurrent_info.messageSeverity = VK_DEBUG_UTILS_MESSAGE_SEVERITY_INFO_BIT_EXT;
+    concurrent_info.messageType = VK_DEBUG_UTILS_MESSAGE_TYPE_GENERAL_BIT_EXT;
+    concurrent_info.pfnUserCallback = capture_concurrent_debug_utils_message;
+    concurrent_info.pUserData = &concurrent_capture;
+    concurrent_capture.rendezvous = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    assert(concurrent_capture.rendezvous);
+    VkDebugUtilsMessengerEXT concurrent_messenger{};
+    assert(osvgpu_vulkan_fixture_create_debug_utils_messenger(instance, &concurrent_info,
+        nullptr, &concurrent_messenger) == VK_SUCCESS && concurrent_messenger);
+    debug_utils_submit_thread_args submit_args{instance, &message_data, 1000};
+    HANDLE submit_threads[2] = {
+        CreateThread(nullptr, 0, submit_debug_utils_messages_from_thread, &submit_args, 0,
+            nullptr),
+        CreateThread(nullptr, 0, submit_debug_utils_messages_from_thread, &submit_args, 0,
+            nullptr)};
+    assert(submit_threads[0] && submit_threads[1]);
+    assert(WaitForMultipleObjects(2, submit_threads, TRUE, 10000) == WAIT_OBJECT_0);
+    CloseHandle(submit_threads[0]);
+    CloseHandle(submit_threads[1]);
+    std::printf("debug-utils concurrent callbacks=%ld peak=%ld rendezvous_failures=%ld\n",
+        concurrent_capture.calls, concurrent_capture.peak_active_callbacks,
+        concurrent_capture.rendezvous_failures);
+    assert(concurrent_capture.calls == 2000 &&
+        concurrent_capture.peak_active_callbacks == 2 &&
+        concurrent_capture.first_callbacks == 2 &&
+        concurrent_capture.rendezvous_failures == 0);
+    osvgpu_vulkan_fixture_destroy_debug_utils_messenger(instance, concurrent_messenger,
+        nullptr);
+    assert(CloseHandle(concurrent_capture.rendezvous));
+    std::puts("PASS debug-utils concurrent callback overlap: peak active callbacks=2; 2 threads x 1000 submissions");
+
     reinterpret_cast<PFN_vkDestroyInstance>(gipa(other_instance, "vkDestroyInstance"))(
         other_instance, nullptr);
 
