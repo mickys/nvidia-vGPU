@@ -4108,6 +4108,9 @@ static void test_public_pipeline_layouts(PFN_vkGetInstanceProcAddr gipa,
     auto support = reinterpret_cast<PFN_vkGetDescriptorSetLayoutSupportKHR>(
         gdpa(maintenance3_device, "vkGetDescriptorSetLayoutSupportKHR"));
     assert(support && !gdpa(maintenance3_device, "vkGetDescriptorSetLayoutSupport"));
+    assert(gipa(instance, "vkGetDescriptorSetLayoutSupportKHR") ==
+        gdpa(maintenance3_device, "vkGetDescriptorSetLayoutSupportKHR"));
+    assert(!gipa(instance, "vkGetDescriptorSetLayoutSupport"));
     auto properties2 = reinterpret_cast<PFN_vkGetPhysicalDeviceProperties2KHR>(
         gipa(instance, "vkGetPhysicalDeviceProperties2KHR"));
     VkPhysicalDeviceMaintenance3Properties maintenance_properties{};
@@ -4138,6 +4141,22 @@ static void test_public_pipeline_layouts(PFN_vkGetInstanceProcAddr gipa,
     VkDescriptorSetLayout query_layout{};
     assert(fixture_create(maintenance3_device, &query_info, nullptr, &query_layout) == VK_SUCCESS);
     fixture_destroy(maintenance3_device, query_layout, nullptr);
+    query_layout = VK_NULL_HANDLE;
+    query_binding.descriptorCount = 1025;
+    support(maintenance3_device, &query_info, &query_result);
+    // Above the advertised guarantee, the implementation can choose support.
+    if (query_result.supported) {
+        assert(fixture_create(maintenance3_device, &query_info, nullptr,
+            &query_layout) == VK_SUCCESS && query_layout);
+        fixture_destroy(maintenance3_device, query_layout, nullptr);
+        query_layout = VK_NULL_HANDLE;
+    }
+    query_binding.descriptorCount = 1024;
+    query_info.pBindings = nullptr;
+    query_result.supported = VK_TRUE;
+    support(maintenance3_device, &query_info, &query_result);
+    assert(!query_result.supported);
+    query_info.pBindings = &query_binding;
     VkDescriptorSetLayoutBinding duplicate[] = {query_binding, query_binding};
     query_info.bindingCount = 2;
     query_info.pBindings = duplicate;
