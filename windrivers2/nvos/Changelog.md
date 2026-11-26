@@ -1,3 +1,13 @@
+## Vulkan · offline SM89 physical-store compiler lowering fixture
+
+Code commit: `808a83870afb241e0d2dba94569247bf5da3a373` · 2026-11-26T16:24:31+02:00. Approved patch SHA-256: `590922d6c52f7d8a23d7c7743767fecc6a9477055041c30fa452747324f1aad7`. Independent review `vulkan-review-physical-lowering-590922d6` found no blocking source findings.
+
+Fresh Windows bridge rebuild used the read-only Mesa seed and `rebuild-bridge.py`. Strict logical and physical MinGW tests passed with `-Wall -Wextra -Werror`; both fixtures passed SPIR-V validation for Vulkan 1.1 and both private Wine tests exited zero. Three logical SM89 machine-code outputs match the reviewed baseline byte-for-byte. The fresh NAK trace matches the reviewed 80-byte physical code and shows CB0 loads at offsets 0/4 followed by one aligned 32-bit strong global store; 24 GPRs, no spills.
+
+Offline SM89 compiler evidence only. The isolated compiler export does not add Vulkan BDA/native dispatch; no GPU or guest execution, public feature/extension availability, or capture/replay is qualified. Public BDA catalog statuses remain Unassessed.
+
+Evidence: `./evidence.html#vulkan-bda-physical-lowering-808a8387`; logs: `../tmp/runs/merger/sprint-bda-physical-lowering-merge-01/`.
+
 ## Vulkan · private sampler descriptor encoding fixture
 
 Code commit: `a6394510b5b260d8d4b14e25f0cce361cc15b515` · 2026-11-26T16:10:02+02:00. Approved patch SHA-256: `7ad5596672f8b8b0b7185c82819093b85405530934e6302d5dd91dc5e384e709`. Independent review `vulkan-review-sampler-after-binding-7ad55966` approved the exact target tree.
