@@ -1,3 +1,13 @@
+## Vulkan · submission ownership after push constants
+
+Normalized UTC commit timestamp: 2026-11-26T06:32:09Z · `f8fb610` · current-source checklist/evidence update
+
+Strict -Wall -Wextra -Werror builds passed for the production ICD, WDDM fixture and direct ICD fixture; both private Wine replays exited zero. Submission ownership reserves each primary and secondary command buffer under the device sync lock, rejects duplicate use without simultaneous-use, unwinds validation/staging failures, reserves/releases fences, signals successful retirement and invalidates one-time recordings. The WDDM fixture observes ownership during staging and tests allocator/staging rollback. Production API rows remain Blocked because no physical Vulkan devices are exposed. Coverage limitations: competing concurrent submission and post-work transport-failure occurrence/fence state are not directly exercised; invalid simultaneous reuse of one-time secondary recordings is outside valid Vulkan use.
+
+Exact approved patch SHA-256 `aee43bf80a0f856f31a0fc888a75b3b0e2b9fa1ee027c84ef56b1fa63ef4a1ea`; code commit `f8fb610576b5321ee4f2e23ca70a5e4362766171`; independent review `vulkan-review-submission-ownership-aee43bf8` (approved). Build log `f32385f133a7ad0874d8bfecf9edfdb989ecb379fa2c5ff8f84432d563df6c6d`; WDDM executable `d9f4968815b9fca1cf874a2356e34e3a46a0860efb4d9b290683d6f466f341b0`; direct ICD executable `6e01dff661657fbf53359091a334ac4d936daad9d8d6c3c88488c0445a806c54`; production ICD DLL `acf6af08365175d7e400511ab9694898feb4f4d40cc96009d1981cde68a23f45`; private Wine WDDM replay `6c86c2f269951dfe422ac4455ba5ab5c2fb0323cf88e3b2e5905dde18b08b7cf`; direct replay `86bed59c39fab2f92898af5c1c395b9c2a1f9f3e20812a25660d31e90f234fb5`.
+
+Run: `/root/.t3/worktrees/vgpu-drivers/tmp/runs/merger/sprint-submission-ownership-merge-02`.
+
 ## Vulkan · buffer/image Copy Commands 2 overlap validation
 
 Normalized UTC commit timestamp: 2026-11-26T06:18:48Z · `5492265` · current-source checklist/evidence update
