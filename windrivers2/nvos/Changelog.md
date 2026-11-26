@@ -1,3 +1,15 @@
+## Vulkan · gated WDDM discovery refresh
+
+Commit timestamp: 2026-11-26T03:12:21+02:00 · `84ec77a`
+
+Integrated exact independently approved patch `1c824c581a84e5e4e38c565298c86e82212bec4aed22d2740ffe347518b71d93` on current source `97b7ed144135c2d054eb14d239a1bb59f219ad1f`; private replay produced tree `95cc63ce0ddbda83b4c4e53e10aa7dcd2f73e187`. Windows C++17 Werror builds passed for the default gate-off production ICD, a separate gate-on macro build, WDDM fixture and direct ICD test. Host shimmed direct and loader-direct tests passed; private Wine WDDM and direct ICD tests passed for both gate-off and gate-on DLL variants.
+
+The fixture uses an injected synthetic backend for generic/group/LUID enumeration, failed-probe omission, count and bounds handling, tooling gates, transaction rollback, repeated and concurrent queries, and allocator-failure rollback. The host runner uses the packet’s Windows compatibility shim. Wine and host fixture passes do not demonstrate real adapter discovery. The production default WDDM discovery gate remains disabled.
+
+Evidence was added to the individual physical-device enumeration, group enumeration and tooling rows. Their public statuses remain unchanged and Unassessed. No native device, native KMD, public-loader device, application or GPU qualification is claimed.
+
+Independent review: `vulkan-review-discovery-1c824c58` (APPROVE). Current-source integration: `vulkan-sprint-merge-discovery-1c824c58`.
+
 ## Vulkan · descriptor pool and set lifecycle
 
 Commit timestamp: 2026-11-26T03:02:45+02:00 · `a2274d4`
