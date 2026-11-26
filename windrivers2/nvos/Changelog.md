@@ -1,3 +1,13 @@
+## Vulkan · push descriptor template pipeline-layout lifetime fixture
+
+Commit timestamp: 2026-11-26T10:45:57+02:00 · code commit `7393a0c24bf5aaea14b7c03c1905b89f475e13a8`
+
+The WDDM synthetic fixture creates a push-descriptor update template, destroys its pipeline layout, forces an incompatible replacement at the same address, then records the template with a compatible layout. It also checks five injected allocation failures and releases, strided payload ownership, invalid template/offset rejection, and rollback. Strict current-source production ICD, WDDM fixture and direct ICD builds passed; both private Wine replays exited zero on binaries hash-verified against those builds. This is fixture evidence only: the public Vulkan device count remains zero, shader consumption is unimplemented, and native execution is unqualified.
+
+The `vkCmdPushDescriptorSetWithTemplateKHR` row remains Blocked because the ICD exposes zero physical devices; the supporting `vkCreateDescriptorUpdateTemplateKHR` and `vkDestroyDescriptorUpdateTemplateKHR` rows remain Unassessed. No shader consumption, native guest execution or GPU behavior is claimed.
+
+Approved patch SHA-256 `650773f15b4018c42bcadd67471ba71c38726b19baf8966aefcff2cbddace193`; independent review `vulkan-review-push-template-lifetime-650773f1` (approved). Evidence: [push descriptor template lifetime fixture](./evidence.html#vulkan-push-template-lifetime-7393a0c). Run: `/root/.t3/worktrees/vgpu-drivers/tmp/runs/merger/sprint-push-template-merge-01`.
+
 ## Vulkan · fixture timeline FIFO predecessor waits
 
 Commit timestamp: 2026-11-26T10:15:00+02:00 · code commit `e481be2207c1b64b4fa8b9584a5c54c4a9e7a080`
