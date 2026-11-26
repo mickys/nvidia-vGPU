@@ -110,6 +110,60 @@ static DWORD WINAPI event_reader_thread(void *context)
     return 0;
 }
 
+struct layout_registry_thread_args {
+    VkDevice device;
+    VkDescriptorSetLayout stable_layout;
+    PFN_vkCreateDescriptorSetLayout create_set_layout;
+    PFN_vkDestroyDescriptorSetLayout destroy_set_layout;
+    PFN_vkCreatePipelineLayout create_pipeline_layout;
+    PFN_vkDestroyPipelineLayout destroy_pipeline_layout;
+    HANDLE start;
+    LONG failures;
+    bool pipeline;
+};
+
+static DWORD WINAPI layout_registry_thread(void *context)
+{
+    auto *args = static_cast<layout_registry_thread_args *>(context);
+    if (WaitForSingleObject(args->start, 30000) != WAIT_OBJECT_0) {
+        InterlockedIncrement(&args->failures);
+        return 0;
+    }
+    for (unsigned i = 0; i < 1000; ++i) {
+        if (args->pipeline) {
+            VkPipelineLayoutCreateInfo info{};
+            info.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+            info.setLayoutCount = 1;
+            info.pSetLayouts = &args->stable_layout;
+            VkPipelineLayout layout{};
+            if (args->create_pipeline_layout(args->device, &info, nullptr, &layout) !=
+                    VK_SUCCESS || !layout) {
+                InterlockedIncrement(&args->failures);
+                continue;
+            }
+            args->destroy_pipeline_layout(args->device, layout, nullptr);
+        } else {
+            VkDescriptorSetLayoutBinding binding{};
+            binding.binding = 0;
+            binding.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+            binding.descriptorCount = 1;
+            binding.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+            VkDescriptorSetLayoutCreateInfo info{};
+            info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
+            info.bindingCount = 1;
+            info.pBindings = &binding;
+            VkDescriptorSetLayout layout{};
+            if (args->create_set_layout(args->device, &info, nullptr, &layout) !=
+                    VK_SUCCESS || !layout) {
+                InterlockedIncrement(&args->failures);
+                continue;
+            }
+            args->destroy_set_layout(args->device, layout, nullptr);
+        }
+    }
+    return 0;
+}
+
 static api_resource *find_api_resource(D3DKMT_HANDLE handle)
 {
     for (UINT i = 0; i < api_resource_count; ++i)
@@ -2472,6 +2526,34 @@ static void test_public_pipeline_layouts(PFN_vkGetInstanceProcAddr gipa,
     assert(create_set_layout(device, &set_info, &set_allocator, &set_layout) ==
         VK_SUCCESS && set_layout && set_allocator_state.allocated == 5);
 
+    // Stress distinct descriptor- and pipeline-layout registry operations in
+    // parallel while pipeline layouts snapshot a stable input layout.
+    HANDLE layout_start = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    assert(layout_start);
+    layout_registry_thread_args layout_threads[3]{};
+    HANDLE layout_workers[3]{};
+    for (unsigned i = 0; i < 3; ++i) {
+        auto &args = layout_threads[i];
+        args.device = device;
+        args.stable_layout = set_layout;
+        args.create_set_layout = create_set_layout;
+        args.destroy_set_layout = destroy_set_layout;
+        args.create_pipeline_layout = create_pipeline_layout;
+        args.destroy_pipeline_layout = destroy_pipeline_layout;
+        args.start = layout_start;
+        args.pipeline = i != 0;
+        layout_workers[i] = CreateThread(nullptr, 0, layout_registry_thread, &args,
+            0, nullptr);
+        assert(layout_workers[i]);
+    }
+    assert(SetEvent(layout_start));
+    assert(WaitForMultipleObjects(3, layout_workers, TRUE, 30000) == WAIT_OBJECT_0);
+    for (unsigned i = 0; i < 3; ++i) {
+        assert(layout_threads[i].failures == 0);
+        CloseHandle(layout_workers[i]);
+    }
+    CloseHandle(layout_start);
+
     VkPushConstantRange ranges[] = {
         {VK_SHADER_STAGE_COMPUTE_BIT, 0, 16},
         {VK_SHADER_STAGE_VERTEX_BIT, 8, 8}
@@ -2876,7 +2958,7 @@ static void test_public_pipeline_layouts(PFN_vkGetInstanceProcAddr gipa,
     destroy_instance(inherited_instance, &inherited_instance_allocator);
     assert(inherited_instance_state.freed == inherited_instance_frees + 6);
 
-    std::puts("PASS Vulkan descriptor/pipeline layouts: dispatch, copied bindings and push ranges, early input-layout destruction, limits, validation, allocator rollback/compatibility and ownership");
+    std::puts("PASS Vulkan descriptor/pipeline layouts: dispatch, copied bindings and push ranges, early input-layout destruction, concurrent distinct-object registry mutation/snapshot, limits, validation, allocator rollback/compatibility and ownership");
 }
 
 

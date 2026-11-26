@@ -2445,6 +2445,19 @@ static bool valid_core_descriptor_type(VkDescriptorType type)
         type <= VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT;
 }
 
+struct osvgpu_descriptor_layout_snapshot {
+    uint32_t binding_count;
+    VkDescriptorSetLayoutBinding *bindings;
+};
+
+struct osvgpu_descriptor_layout_snapshots {
+    osvgpu_descriptor_layout_snapshot sets[4];
+    ~osvgpu_descriptor_layout_snapshots()
+    {
+        for (auto &set : sets) std::free(set.bindings);
+    }
+};
+
 static VKAPI_ATTR VkResult VKAPI_CALL create_descriptor_set_layout(VkDevice device,
     const VkDescriptorSetLayoutCreateInfo *info, const VkAllocationCallbacks *allocator,
     VkDescriptorSetLayout *out)
@@ -2508,8 +2521,10 @@ static VKAPI_ATTR VkResult VKAPI_CALL create_descriptor_set_layout(VkDevice devi
     layout->owner = device;
     layout->flags = info->flags;
     layout->binding_count = info->bindingCount;
+    AcquireSRWLockExclusive(&device->sync_lock);
     layout->next = device->descriptor_set_layouts;
     device->descriptor_set_layouts = layout;
+    ReleaseSRWLockExclusive(&device->sync_lock);
     *out = layout;
     return VK_SUCCESS;
 }
@@ -2518,13 +2533,19 @@ static VKAPI_ATTR void VKAPI_CALL destroy_descriptor_set_layout(VkDevice device,
     VkDescriptorSetLayout layout, const VkAllocationCallbacks *allocator)
 {
     if (!device || !layout) return;
+    AcquireSRWLockExclusive(&device->sync_lock);
     VkDescriptorSetLayout found = find_descriptor_set_layout(device, layout);
     if (!found || !layout_destroy_allocator_valid(found->has_explicit_allocator,
-            allocator)) return;
+            allocator)) {
+        ReleaseSRWLockExclusive(&device->sync_lock);
+        return;
+    }
     auto **link = &device->descriptor_set_layouts;
     while (*link != found) link = &(*link)->next;
     *link = found->next;
+    found->next = nullptr;
     const VkAllocationCallbacks destroy_allocator = allocator ? *allocator : found->allocator;
+    ReleaseSRWLockExclusive(&device->sync_lock);
     release_descriptor_set_layout(found, destroy_allocator);
 }
 
@@ -2541,6 +2562,30 @@ static VKAPI_ATTR VkResult VKAPI_CALL create_pipeline_layout(VkDevice device,
         return VK_ERROR_VALIDATION_FAILED;
     if (info->flags || info->setLayoutCount > 4)
         return VK_ERROR_VALIDATION_FAILED;
+    osvgpu_descriptor_layout_snapshots snapshots{};
+    AcquireSRWLockShared(&device->sync_lock);
+    for (uint32_t i = 0; i < info->setLayoutCount; ++i) {
+        VkDescriptorSetLayout source = info->pSetLayouts[i];
+        if (!source) continue;
+        source = find_descriptor_set_layout(device, source);
+        if (!source) {
+            ReleaseSRWLockShared(&device->sync_lock);
+            return VK_ERROR_VALIDATION_FAILED;
+        }
+        auto &snapshot = snapshots.sets[i];
+        snapshot.binding_count = source->binding_count;
+        if (snapshot.binding_count) {
+            snapshot.bindings = static_cast<VkDescriptorSetLayoutBinding *>(
+                std::malloc(sizeof(*snapshot.bindings) * snapshot.binding_count));
+            if (!snapshot.bindings) {
+                ReleaseSRWLockShared(&device->sync_lock);
+                return VK_ERROR_OUT_OF_HOST_MEMORY;
+            }
+            std::memcpy(snapshot.bindings, source->bindings,
+                sizeof(*snapshot.bindings) * snapshot.binding_count);
+        }
+    }
+    ReleaseSRWLockShared(&device->sync_lock);
     uint64_t descriptors_per_stage[6]{};
     uint64_t descriptor_buckets[8]{};
     const VkShaderStageFlags core_stages[] = {
@@ -2581,17 +2626,12 @@ static VKAPI_ATTR VkResult VKAPI_CALL create_pipeline_layout(VkDevice device,
         std::memset(layout->set_layouts, 0,
             sizeof(*layout->set_layouts) * info->setLayoutCount);
         for (uint32_t i = 0; i < info->setLayoutCount; ++i) {
-            VkDescriptorSetLayout source = info->pSetLayouts[i];
-            if (!source) continue;
-            source = find_descriptor_set_layout(device, source);
-            if (!source) {
-                release_pipeline_layout(layout, layout->allocator);
-                return VK_ERROR_VALIDATION_FAILED;
-            }
+            const auto &source = snapshots.sets[i];
+            if (!info->pSetLayouts[i]) continue;
             auto &copy = layout->set_layouts[i];
-            copy.binding_count = source->binding_count;
-            for (uint32_t j = 0; j < source->binding_count; ++j) {
-                const auto &binding = source->bindings[j];
+            copy.binding_count = source.binding_count;
+            for (uint32_t j = 0; j < source.binding_count; ++j) {
+                const auto &binding = source.bindings[j];
                 const uint64_t count = binding.descriptorCount;
                 switch (binding.descriptorType) {
                 case VK_DESCRIPTOR_TYPE_SAMPLER:
@@ -2652,7 +2692,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL create_pipeline_layout(VkDevice device,
                     release_pipeline_layout(layout, layout->allocator);
                     return VK_ERROR_OUT_OF_HOST_MEMORY;
                 }
-                std::memcpy(copy.bindings, source->bindings,
+                std::memcpy(copy.bindings, source.bindings,
                     sizeof(*copy.bindings) * copy.binding_count);
             }
         }
@@ -2669,8 +2709,10 @@ static VKAPI_ATTR VkResult VKAPI_CALL create_pipeline_layout(VkDevice device,
     }
     layout->owner = device;
     layout->flags = info->flags;
+    AcquireSRWLockExclusive(&device->sync_lock);
     layout->next = device->pipeline_layouts;
     device->pipeline_layouts = layout;
+    ReleaseSRWLockExclusive(&device->sync_lock);
     *out = layout;
     return VK_SUCCESS;
 }
@@ -2679,13 +2721,19 @@ static VKAPI_ATTR void VKAPI_CALL destroy_pipeline_layout(VkDevice device,
     VkPipelineLayout layout, const VkAllocationCallbacks *allocator)
 {
     if (!device || !layout) return;
+    AcquireSRWLockExclusive(&device->sync_lock);
     VkPipelineLayout found = find_pipeline_layout(device, layout);
     if (!found || !layout_destroy_allocator_valid(found->has_explicit_allocator,
-            allocator)) return;
+            allocator)) {
+        ReleaseSRWLockExclusive(&device->sync_lock);
+        return;
+    }
     auto **link = &device->pipeline_layouts;
     while (*link != found) link = &(*link)->next;
     *link = found->next;
+    found->next = nullptr;
     const VkAllocationCallbacks destroy_allocator = allocator ? *allocator : found->allocator;
+    ReleaseSRWLockExclusive(&device->sync_lock);
     release_pipeline_layout(found, destroy_allocator);
 }
 
@@ -2695,16 +2743,25 @@ extern "C" bool osvgpu_vulkan_fixture_pipeline_layout_state(
     const VkDescriptorSetLayoutBinding *binding, uint32_t expected_ranges,
     const VkPushConstantRange *range)
 {
+    if (!device) return false;
+    AcquireSRWLockShared(&device->sync_lock);
     VkPipelineLayout found = find_pipeline_layout(device, layout);
     if (!found || found->set_layout_count != expected_sets ||
-        found->push_constant_range_count != expected_ranges)
+        found->push_constant_range_count != expected_ranges) {
+        ReleaseSRWLockShared(&device->sync_lock);
         return false;
+    }
     if (expected_sets && (!binding || found->set_layouts[0].binding_count != 1 ||
-        std::memcmp(found->set_layouts[0].bindings, binding, sizeof(*binding))))
+        std::memcmp(found->set_layouts[0].bindings, binding, sizeof(*binding)))) {
+        ReleaseSRWLockShared(&device->sync_lock);
         return false;
+    }
     if (expected_ranges && (!range || std::memcmp(found->push_constant_ranges,
-        range, sizeof(*range) * expected_ranges)))
+        range, sizeof(*range) * expected_ranges))) {
+        ReleaseSRWLockShared(&device->sync_lock);
         return false;
+    }
+    ReleaseSRWLockShared(&device->sync_lock);
     return true;
 }
 #endif
@@ -4608,14 +4665,20 @@ static VKAPI_ATTR void VKAPI_CALL destroy_device(VkDevice device,
     const VkAllocationCallbacks *)
 {
     if (!device) return;
-    while (device->pipeline_layouts) {
-        VkPipelineLayout layout = device->pipeline_layouts;
-        device->pipeline_layouts = layout->next;
+    AcquireSRWLockExclusive(&device->sync_lock);
+    VkPipelineLayout pipeline_layouts = device->pipeline_layouts;
+    VkDescriptorSetLayout descriptor_set_layouts = device->descriptor_set_layouts;
+    device->pipeline_layouts = nullptr;
+    device->descriptor_set_layouts = nullptr;
+    ReleaseSRWLockExclusive(&device->sync_lock);
+    while (pipeline_layouts) {
+        VkPipelineLayout layout = pipeline_layouts;
+        pipeline_layouts = layout->next;
         release_pipeline_layout(layout, layout->allocator);
     }
-    while (device->descriptor_set_layouts) {
-        VkDescriptorSetLayout layout = device->descriptor_set_layouts;
-        device->descriptor_set_layouts = layout->next;
+    while (descriptor_set_layouts) {
+        VkDescriptorSetLayout layout = descriptor_set_layouts;
+        descriptor_set_layouts = layout->next;
         release_descriptor_set_layout(layout, layout->allocator);
     }
     VkCommandPool pool = device->command_pools;
