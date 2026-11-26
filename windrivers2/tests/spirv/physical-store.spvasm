@@ -1,0 +1,33 @@
+OpCapability Shader
+OpCapability Int64
+OpCapability PhysicalStorageBufferAddresses
+OpExtension "SPV_KHR_physical_storage_buffer"
+OpMemoryModel PhysicalStorageBuffer64 GLSL450
+OpEntryPoint GLCompute %main "main"
+OpExecutionMode %main LocalSize 1 1 1
+OpDecorate %Push Block
+OpMemberDecorate %Push 0 Offset 0
+OpDecorate %Output Block
+OpMemberDecorate %Output 0 Offset 0
+%void = OpTypeVoid
+%fn = OpTypeFunction %void
+%u32 = OpTypeInt 32 0
+%u64 = OpTypeInt 64 0
+%Push = OpTypeStruct %u64
+%Output = OpTypeStruct %u32
+%push_ptr = OpTypePointer PushConstant %Push
+%push_u64 = OpTypePointer PushConstant %u64
+%output_ptr = OpTypePointer PhysicalStorageBuffer %Output
+%physical_u32 = OpTypePointer PhysicalStorageBuffer %u32
+%pc = OpVariable %push_ptr PushConstant
+%zero = OpConstant %u32 0
+%value = OpConstant %u32 305419896
+%main = OpFunction %void None %fn
+%entry = OpLabel
+%addr_member = OpAccessChain %push_u64 %pc %zero
+%addr = OpLoad %u64 %addr_member
+%base = OpConvertUToPtr %output_ptr %addr
+%dest = OpAccessChain %physical_u32 %base %zero
+OpStore %dest %value Aligned 4
+OpReturn
+OpFunctionEnd

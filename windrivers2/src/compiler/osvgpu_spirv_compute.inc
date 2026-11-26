@@ -1,3 +1,5 @@
+#include "osvgpu_spirv_physical_probe.inc"
+
 /* MIT. Closed SPIR-V 1.0 compute profile. The single entry has one block
  * with uint32 constants, IAdd/ISub/IMul and one store through member zero.
  * The fixed set 0/binding 0 BufferBlock contains one aligned uint32 at
@@ -155,10 +157,44 @@ OSVGPU_COMPILER_API int osvgpu_compiler_compile_spirv_compute(
 
     const char *reason = NULL;
     status = compile_native(in->code, in->dwords, name, OSVGPU_SHADER_COMPUTE, 0, false, NULL,
-        &result.program, NULL, NULL, &reason, &result);
+        &result.program, NULL, NULL, &reason, &result, false);
     if (status)
         return fail(error, error_bytes, status, reason ? reason : "SPIR-V compute compilation failed");
     *out = result;
+    if (error && error_bytes) error[0] = 0;
+    return 0;
+}
+
+OSVGPU_COMPILER_API int osvgpu_compiler_compile_spirv_physical_store(
+    const struct osvgpu_spirv_request *in, struct osvgpu_compiled_program *out,
+    char *error, uint32_t error_bytes)
+{
+    if (!in || !out || in->size != sizeof(*in) || in->abi != OSVGPU_SPIRV_ABI ||
+        out->size != sizeof(*out) || out->abi != OSVGPU_COMPILER_ABI || out->code ||
+        !in->code || (uintptr_t)in->code % sizeof(*in->code) ||
+        in->dwords < 5 || !in->entry || !in->entry_bytes ||
+        in->entry_bytes > SPV_MAX_NAME || memchr(in->entry, 0, in->entry_bytes))
+        return fail(error, error_bytes, OSVGPU_COMPILE_INVALID, "Invalid physical store compiler request");
+
+    struct osvgpu_spirv_compute result = {
+        .program = { .size = sizeof(result.program), .abi = OSVGPU_COMPILER_ABI },
+    };
+    *out = result.program;
+    char name[SPV_MAX_NAME + 1] = {0};
+    memcpy(name, in->entry, in->entry_bytes);
+    if (in->sm != 89 || in->stage != OSVGPU_SPIRV_COMPUTE || in->dwords > SPV_MAX_WORDS ||
+        !osvgpu_physical_store_probe(in->code, in->dwords, name))
+        return fail(error, error_bytes, OSVGPU_COMPILE_UNSUPPORTED,
+            "SPIR-V outside the bounded physical store profile");
+
+    const char *reason = NULL;
+    const int status = compile_native(in->code, in->dwords, name,
+        OSVGPU_SHADER_COMPUTE, 0, false, NULL, &result.program, NULL, NULL,
+        &reason, &result, true);
+    if (status)
+        return fail(error, error_bytes, status,
+            reason ? reason : "Physical store compilation failed");
+    *out = result.program;
     if (error && error_bytes) error[0] = 0;
     return 0;
 }

@@ -476,7 +476,7 @@ static bool tessellation_guard_patch_stores(nir_shader *nir)
 static int compile_native(const uint32_t *words, size_t word_count, const char *entry,
     uint32_t stage, uint32_t flags, bool leaf, const struct pixel_interpolation *pixel_modes,
     struct osvgpu_compiled_program *out, uint32_t *array_mask, uint32_t *cube_mask,
-    const char **lowering_error, struct osvgpu_spirv_compute *compute)
+    const char **lowering_error, struct osvgpu_spirv_compute *compute, bool physical_store)
 {
     const bool geometry = stage == OSVGPU_SHADER_GEOMETRY;
     const bool hull = stage == OSVGPU_TESS_HULL;
@@ -546,7 +546,9 @@ static int compile_native(const uint32_t *words, size_t word_count, const char *
     nak_preprocess_nir(nir, nak);
     uint32_t cb_mask=0;
     if (compute) {
-        if (!osvgpu_lower_compute_storage(nir, compute)) {
+        const bool lowered = physical_store ?
+            lower_physical_store_shader(nir) : osvgpu_lower_compute_storage(nir, compute);
+        if (!lowered) {
             *lowering_error = "Could not lower the validated compute storage store";
             status = OSVGPU_COMPILE_UNSUPPORTED; goto native_done;
         }
@@ -730,7 +732,7 @@ static int osvgpu_compile(const struct osvgpu_compile_request *in,
     if (status < 0) { status = OSVGPU_COMPILE_FAILED; goto done; }
     spirv_owned = 1;
     status = compile_native(spirv.code, spirv.size / 4, "main", stage, in->flags,
-        leaf, &pixel_modes, out, array_mask, cube_mask, &lowering_error, NULL);
+        leaf, &pixel_modes, out, array_mask, cube_mask, &lowering_error, NULL, false);
 done:
     if (status) fail(error, error_bytes, status, lowering_error ? lowering_error :
         messages ? messages : "Shader lowering unsupported or compilation failed");

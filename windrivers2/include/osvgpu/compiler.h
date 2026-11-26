@@ -124,6 +124,12 @@ OSVGPU_COMPILER_API int osvgpu_compiler_compile_spirv_graphics(
 OSVGPU_COMPILER_API int osvgpu_compiler_compile_spirv_compute(
     const struct osvgpu_spirv_request *, struct osvgpu_spirv_compute *,
     char *, uint32_t);
+/* Offline SM89 physical-store profile. The entry point reads a runtime
+ * little-endian GPU address from CB0 bytes 0–7. One invocation stores a uint32
+ * at that address. The returned code is not a descriptor-backed dispatch. */
+OSVGPU_COMPILER_API int osvgpu_compiler_compile_spirv_physical_store(
+    const struct osvgpu_spirv_request *, struct osvgpu_compiled_program *,
+    char *, uint32_t);
 OSVGPU_COMPILER_API void osvgpu_compiler_free(struct osvgpu_compiled_program *);
 #ifdef __cplusplus
 }

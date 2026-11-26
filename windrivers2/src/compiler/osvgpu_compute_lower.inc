@@ -48,3 +48,45 @@ static bool osvgpu_lower_compute_storage(nir_shader *nir, const struct osvgpu_sp
     nir_remove_dead_derefs(nir);
     return true;
 }
+
+struct physical_store_lowering {
+    unsigned loads;
+    unsigned stores;
+};
+
+static bool lower_physical_store(nir_builder *b, nir_intrinsic_instr *intrinsic, void *data)
+{
+    struct physical_store_lowering *state = data;
+    if (intrinsic->intrinsic == nir_intrinsic_store_global) {
+        if (intrinsic->src[0].ssa->bit_size == 32 &&
+            intrinsic->src[0].ssa->num_components == 1 &&
+            intrinsic->src[1].ssa->bit_size == 64 &&
+            nir_intrinsic_write_mask(intrinsic) == 1)
+            ++state->stores;
+        return false;
+    }
+    if (intrinsic->intrinsic != nir_intrinsic_load_push_constant ||
+        intrinsic->def.num_components != 1 || intrinsic->def.bit_size != 64 ||
+        nir_intrinsic_base(intrinsic) != 0 ||
+        !nir_src_is_const(intrinsic->src[0]) || nir_src_as_uint(intrinsic->src[0]))
+        return false;
+    b->cursor = nir_before_instr(&intrinsic->instr);
+    nir_def *words = nir_ldc_nv(b, 2, 32, nir_imm_int(b, 0), nir_imm_int(b, 0),
+        .align_mul = 8);
+    nir_def_rewrite_uses(&intrinsic->def, nir_pack_64_2x32(b, words));
+    nir_instr_remove(&intrinsic->instr);
+    ++state->loads;
+    return true;
+}
+
+static bool lower_physical_store_shader(nir_shader *nir)
+{
+    nir_lower_explicit_io(nir, nir_var_mem_push_const, nir_address_format_32bit_offset);
+    nir_lower_explicit_io(nir, nir_var_mem_global, nir_address_format_64bit_global);
+    nir_opt_constant_folding(nir);
+    struct physical_store_lowering state = {0};
+    nir_shader_intrinsics_pass(nir, lower_physical_store, nir_metadata_control_flow, &state);
+    nir_opt_dce(nir);
+    nir_remove_dead_derefs(nir);
+    return state.loads == 1 && state.stores == 1;
+}
