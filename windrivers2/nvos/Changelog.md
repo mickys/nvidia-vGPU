@@ -1,3 +1,13 @@
+## Vulkan · Copy Buffer 2 fixture late binding and overlap validation
+
+Commit timestamp: 2026-11-26T06:40:46+02:00 · `4b142ef` · current checklist/evidence update
+
+Current-source strict -Wall -Wextra -Werror builds passed for the production ICD, WDDM fixture and direct ICD fixture; both private Wine replays exited zero. The controlled WDDM fixture exercised internal core and KHR Copy Buffer 2 adapters that are not exposed through public ICD proc-address dispatch. It checked exact bytes for non-overlapping multi-region copies, zero-region no-op behavior, cross-region overlap rejection, and submission-time rejection after late destination binding creates overlapping backing ranges. The legacy vkCmdCopyBuffer recorder and submit validator share the backing-range overlap check. This is synthetic fixture evidence only; public vkCmdCopyBuffer, vkCmdCopyBuffer2 and vkCmdCopyBuffer2KHR remain Blocked because physical-device discovery is zero. No native KMD or GPU qualification is claimed.
+
+Exact approved patch SHA-256 `e149b0bbcf4d9e4941c991e1454864436e8bb4945511f024e06f5592fc7670cd`; code commit `4b142ef4b205954ba11a37b6d80a9a9602b36626`; independent review `vulkan-review-copy-buffer2-late-bind-e149b0bb` (PASS). Current-source Werror build log `5a06ede6360592c10ff53e68561de8b9af70a8aed4c445a454ddb40fdc8d89b9`; WDDM executable `6b4409d483fb8f38d562138c9d61f4ce977af6bc13473bff97bf3968e08e7590`; direct ICD executable `6e01dff661657fbf53359091a334ac4d936daad9d8d6c3c88488c0445a806c54`; production ICD DLL `e2cfa2af001b5b374012ebb1c36a89f9964ebd4ef3303442e4ddf726532141a4`; private Wine WDDM replay `e7966d717f109eecb2be299d8b3b3e0a46854622b31d448ce4836f45fc293f70`; private Wine direct ICD replay `1ab523602244626aab22b8f048c3e18089d1694db60009be111a521662e57fa2`.
+
+Run: `/root/.t3/worktrees/vgpu-drivers/tmp/runs/merger/sprint-copy-buffer2-merge-01`.
+
 ## Vulkan · image-view lifecycle synchronization
 
 Commit timestamp: 2026-11-26T06:30:27+02:00 · `0da97bc` · code evidence record
