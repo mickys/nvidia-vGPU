@@ -1920,3 +1920,14 @@ Strict production ICD, WDDM fixture and direct ICD builds passed with `-Wall -We
 Public Submit2 proc lookup remains absent, synchronization2 reports false, and the extension remains unadvertised. Public command rows remain Blocked; extension and feature rows remain Unassessed. No public sync2 capability or conformance is claimed. The review did not include a deterministic parked-translation concurrency test.
 
 Evidence: `./evidence.html#vulkan-submit2-private-59f10a7c`; logs: `../tmp/runs/merger/sprint-submit2-private-merge-01/`.
+
+
+## Vulkan · private descriptor-buffer binding lock fixture
+
+Code commit: `906074d83cb6fc371bdf02649a8d3ce6ce450cab` · 2026-11-26T15:51:48+02:00. Approved patch SHA-256: `0776ceece876eda3198c121ef718ce2fe752b5df5279775a74654de3adc770e4`. Independent review `vulkan-review-descriptor-binding-0776ceec` approved the exact patch.
+
+Strict production ICD, WDDM fixture and direct ICD builds passed with `-Wall -Wextra -Werror`; both private Wine replays passed. The fixture checks owned buffer identity, layout identity/generation, bind/offset recording under shared locks, and the end dependency walk. Both bind allocations and all three offset allocations have injected-failure coverage with partial-record cleanup, preservation of prior records and host OOM reporting. The stale-layout regression reaches the intended lifetime check after recording a live buffer bind and offsets.
+
+Private recorder functionality only. Public descriptor-buffer commands and extension remain gated; shader consumption and native execution are not established. Same-address generation reuse, buffer-handle reuse and a specific concurrent interleaving are not forced by this test. Catalog statuses are unchanged.
+
+Evidence: `./evidence.html#vulkan-descriptor-binding-lock-906074d8`; logs: `../tmp/runs/merger/sprint-descriptor-binding-lock-merge-01/`.
