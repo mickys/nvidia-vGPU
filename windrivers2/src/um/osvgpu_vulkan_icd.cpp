@@ -226,7 +226,7 @@ struct VkBufferView_T;
 struct VkImage_T;
 struct VkDeviceMemory_T;
 struct VkDebugUtilsLabelRecord_T;
-enum class osvgpu_recorded_command_type { copy, buffer_to_image, image_to_buffer, image_copy, update, fill, barrier, execute };
+enum class osvgpu_recorded_command_type { copy, buffer_to_image, image_to_buffer, image_copy, update, fill, barrier, set_event, reset_event, wait_events, execute };
 struct osvgpu_pending_staging;
 struct VkRecordedCommand {
     VkRecordedCommand *next;
@@ -234,6 +234,10 @@ struct VkRecordedCommand {
     VkBuffer source, destination;
     VkImage image;
     VkImage image2;
+    VkEvent event;
+    VkEvent *wait_events;
+    uint32_t wait_event_count;
+    VkPipelineStageFlags event_stage;
     uint32_t region_count;
     VkBufferCopy *regions;
     VkBufferImageCopy *image_regions;
@@ -253,6 +257,9 @@ struct VkRecordedCommand {
     VkCommandBuffer *secondary_buffers;
     uint32_t secondary_count;
 };
+static VkRecordedCommand *allocate_recorded_command(VkCommandBuffer,
+    osvgpu_recorded_command_type);
+static bool command_buffer_recording(VkCommandBuffer);
 struct VkQueue_T {
     VK_LOADER_DATA loader;
     VkDevice_T *owner;
@@ -564,6 +571,9 @@ struct VkDevice_T {
     CONDITION_VARIABLE sync_changed;
     bool queue_busy;
     bool lost;
+#ifdef OSVGPU_WDDM_FIXTURE
+    HANDLE event_wait_entered;
+#endif
 };
 static void debug_utils_clear_object_metadata(VkDevice device, VkObjectType type,
     uint64_t key);
@@ -653,6 +663,7 @@ static void free_recorded_commands(VkCommandBuffer buffer)
         free_command_storage(buffer->pool, command->memory_barriers);
         free_command_storage(buffer->pool, command->buffer_barriers);
         free_command_storage(buffer->pool, command->image_barriers);
+        free_command_storage(buffer->pool, command->wait_events);
         free_command_storage(buffer->pool, command->secondary_buffers);
         command->~VkRecordedCommand();
         free_command_storage(buffer->pool, command);
@@ -3736,7 +3747,10 @@ static VKAPI_ATTR VkResult VKAPI_CALL set_event(VkDevice device, VkEvent event)
     if (!device || !event) return VK_ERROR_INITIALIZATION_FAILED;
     AcquireSRWLockExclusive(&device->sync_lock);
     VkEvent found = find_event(device, event);
-    if (found) found->signaled = true;
+    if (found) {
+        found->signaled = true;
+        WakeAllConditionVariable(&device->sync_changed);
+    }
     ReleaseSRWLockExclusive(&device->sync_lock);
     return found ? VK_SUCCESS : VK_ERROR_INITIALIZATION_FAILED;
 }
@@ -3750,6 +3764,63 @@ static VKAPI_ATTR VkResult VKAPI_CALL reset_event(VkDevice device, VkEvent event
     ReleaseSRWLockExclusive(&device->sync_lock);
     return found ? VK_SUCCESS : VK_ERROR_INITIALIZATION_FAILED;
 }
+
+#ifdef OSVGPU_WDDM_FIXTURE
+// The transfer fixture exercises internal event ordering. Public event
+// commands require a queue family with an eligible execution capability.
+static bool event_stage_mask_valid(VkPipelineStageFlags stages)
+{
+    return stages == VK_PIPELINE_STAGE_TRANSFER_BIT;
+}
+
+extern "C" VKAPI_ATTR void VKAPI_CALL osvgpu_vulkan_fixture_cmd_set_event(VkCommandBuffer command_buffer,
+    VkEvent event, VkPipelineStageFlags stage_mask)
+{
+    if (!command_buffer_recording(command_buffer) || !event ||
+        !event_stage_mask_valid(stage_mask)) {
+        if (command_buffer && command_buffer->state == osvgpu_command_state::recording)
+            command_buffer->bad_command = true;
+        return;
+    }
+    VkDevice device = command_buffer->owner;
+    AcquireSRWLockShared(&device->sync_lock);
+    const bool owned = find_event(device, event) != VK_NULL_HANDLE;
+    ReleaseSRWLockShared(&device->sync_lock);
+    if (!owned) {
+        command_buffer->bad_command = true;
+        return;
+    }
+    auto *command = allocate_recorded_command(command_buffer,
+        osvgpu_recorded_command_type::set_event);
+    if (!command) return;
+    command->event = event;
+    command->event_stage = stage_mask;
+}
+
+extern "C" VKAPI_ATTR void VKAPI_CALL osvgpu_vulkan_fixture_cmd_reset_event(VkCommandBuffer command_buffer,
+    VkEvent event, VkPipelineStageFlags stage_mask)
+{
+    if (!command_buffer_recording(command_buffer) || !event ||
+        !event_stage_mask_valid(stage_mask)) {
+        if (command_buffer && command_buffer->state == osvgpu_command_state::recording)
+            command_buffer->bad_command = true;
+        return;
+    }
+    VkDevice device = command_buffer->owner;
+    AcquireSRWLockShared(&device->sync_lock);
+    const bool owned = find_event(device, event) != VK_NULL_HANDLE;
+    ReleaseSRWLockShared(&device->sync_lock);
+    if (!owned) {
+        command_buffer->bad_command = true;
+        return;
+    }
+    auto *command = allocate_recorded_command(command_buffer,
+        osvgpu_recorded_command_type::reset_event);
+    if (!command) return;
+    command->event = event;
+    command->event_stage = stage_mask;
+}
+#endif
 
 static bool transfer_wait_stage_mask_valid(VkPipelineStageFlags stages)
 {
@@ -6768,6 +6839,63 @@ static VKAPI_ATTR void VKAPI_CALL cmd_pipeline_barrier(VkCommandBuffer command_b
     }
 }
 
+#ifdef OSVGPU_WDDM_FIXTURE
+extern "C" VKAPI_ATTR void VKAPI_CALL osvgpu_vulkan_fixture_cmd_wait_events(VkCommandBuffer command_buffer,
+    uint32_t event_count, const VkEvent *events, VkPipelineStageFlags src_stage,
+    VkPipelineStageFlags dst_stage, uint32_t memory_barrier_count,
+    const VkMemoryBarrier *memory_barriers, uint32_t buffer_barrier_count,
+    const VkBufferMemoryBarrier *buffer_barriers, uint32_t image_barrier_count,
+    const VkImageMemoryBarrier *image_barriers)
+{
+    if (!command_buffer_recording(command_buffer) || !event_count || !events ||
+        event_count > SIZE_MAX / sizeof(VkEvent) ||
+        src_stage != VK_PIPELINE_STAGE_TRANSFER_BIT ||
+        dst_stage != VK_PIPELINE_STAGE_TRANSFER_BIT) {
+        if (command_buffer && command_buffer->state == osvgpu_command_state::recording)
+            command_buffer->bad_command = true;
+        return;
+    }
+    VkDevice device = command_buffer->owner;
+    AcquireSRWLockShared(&device->sync_lock);
+    bool owned = true;
+    for (uint32_t i = 0; i < event_count; ++i)
+        if (!events[i] || find_event(device, events[i]) != events[i]) {
+            owned = false;
+            break;
+        }
+    ReleaseSRWLockShared(&device->sync_lock);
+    if (!owned) {
+        command_buffer->bad_command = true;
+        return;
+    }
+
+    VkRecordedCommand *previous_tail = command_buffer->commands;
+    while (previous_tail && previous_tail->next) previous_tail = previous_tail->next;
+    cmd_pipeline_barrier(command_buffer, src_stage, dst_stage, 0,
+        memory_barrier_count, memory_barriers, buffer_barrier_count,
+        buffer_barriers, image_barrier_count, image_barriers);
+    if (command_buffer->bad_command) return;
+    VkRecordedCommand *command = previous_tail ? previous_tail->next :
+        command_buffer->commands;
+    if (!command || command->type != osvgpu_recorded_command_type::barrier) {
+        command_buffer->bad_command = true;
+        return;
+    }
+    command->type = osvgpu_recorded_command_type::wait_events;
+    command->wait_events = static_cast<VkEvent *>(allocate_command_storage(
+        command_buffer->pool, static_cast<size_t>(event_count) * sizeof(VkEvent),
+        alignof(VkEvent)));
+    if (!command->wait_events) {
+        command_buffer->bad_command = true;
+        command_buffer->recording_error = VK_ERROR_OUT_OF_HOST_MEMORY;
+        return;
+    }
+    std::memcpy(command->wait_events, events,
+        static_cast<size_t>(event_count) * sizeof(VkEvent));
+    command->wait_event_count = event_count;
+}
+#endif
+
 static VKAPI_ATTR VkResult VKAPI_CALL end_command_buffer(VkCommandBuffer buffer)
 {
     if (!buffer || !buffer->live || buffer->state != osvgpu_command_state::recording)
@@ -7029,6 +7157,15 @@ static NTSTATUS execute_image_copy(VkDevice device, VkRecordedCommand *command,
     return STATUS_SUCCESS;
 }
 
+#ifdef OSVGPU_WDDM_FIXTURE
+extern "C" void osvgpu_vulkan_fixture_observe_event_wait(VkDevice device, HANDLE entered)
+{
+    AcquireSRWLockExclusive(&device->sync_lock);
+    device->event_wait_entered = entered;
+    ReleaseSRWLockExclusive(&device->sync_lock);
+}
+#endif
+
 static NTSTATUS execute_command_stream(VkDevice device, osvgpu_submission &submission,
     VkCommandBuffer buffer)
 {
@@ -7077,6 +7214,41 @@ static NTSTATUS execute_command_stream(VkDevice device, osvgpu_submission &submi
             command->type == osvgpu_recorded_command_type::fill) {
             status = execute_staged_command(device, command,
                 command->size ? take_staging(submission, command) : nullptr);
+        } else if (command->type == osvgpu_recorded_command_type::set_event ||
+            command->type == osvgpu_recorded_command_type::reset_event) {
+            AcquireSRWLockExclusive(&device->sync_lock);
+            VkEvent event = find_event(device, command->event);
+            if (event) event->signaled =
+                command->type == osvgpu_recorded_command_type::set_event;
+            ReleaseSRWLockExclusive(&device->sync_lock);
+            if (!event) status = STATUS_INVALID_HANDLE;
+        } else if (command->type == osvgpu_recorded_command_type::wait_events) {
+            AcquireSRWLockExclusive(&device->sync_lock);
+            for (uint32_t i = 0; i < command->wait_event_count; ++i) {
+                for (;;) {
+                    VkEvent event = find_event(device, command->wait_events[i]);
+                    if (!event) {
+                        status = STATUS_INVALID_HANDLE;
+                        break;
+                    }
+                    if (event->signaled) break;
+                    if (device->lost) {
+                        status = STATUS_UNSUCCESSFUL;
+                        break;
+                    }
+#ifdef OSVGPU_WDDM_FIXTURE
+                    if (device->event_wait_entered) SetEvent(device->event_wait_entered);
+#endif
+                    if (!SleepConditionVariableSRW(&device->sync_changed,
+                            &device->sync_lock, INFINITE, 0)) {
+                        status = STATUS_UNSUCCESSFUL;
+                        break;
+                    }
+                }
+                if (status != STATUS_SUCCESS) break;
+            }
+            ReleaseSRWLockExclusive(&device->sync_lock);
+            if (status == STATUS_SUCCESS) MemoryBarrier();
         } else {
             MemoryBarrier();
         }
@@ -7275,7 +7447,17 @@ static VkResult validate_recorded_stream(VkDevice device, osvgpu_submission &sub
                   }
                 }
             }
-        } else if (command->type == osvgpu_recorded_command_type::barrier) {
+        } else if (command->type == osvgpu_recorded_command_type::barrier ||
+            command->type == osvgpu_recorded_command_type::wait_events) {
+            if (command->type == osvgpu_recorded_command_type::wait_events) {
+                if (!command->wait_event_count || !command->wait_events ||
+                    command->src_stage != VK_PIPELINE_STAGE_TRANSFER_BIT ||
+                    command->dst_stage != VK_PIPELINE_STAGE_TRANSFER_BIT) return VK_ERROR_INITIALIZATION_FAILED;
+                for (uint32_t i = 0; i < command->wait_event_count; ++i)
+                    if (!command->wait_events[i] ||
+                        find_event(device, command->wait_events[i]) !=
+                            command->wait_events[i]) return VK_ERROR_INITIALIZATION_FAILED;
+            }
             for (uint32_t i = 0; i < command->buffer_barrier_count; ++i) {
                 VkBuffer b = command->buffer_barriers[i].buffer;
                 if (!b || b->owner != device || !b->live || b->destroy_requested ||
@@ -7294,6 +7476,10 @@ static VkResult validate_recorded_stream(VkDevice device, osvgpu_submission &sub
                         planned->layout != barrier.oldLayout)) return VK_ERROR_INITIALIZATION_FAILED;
                 planned->layout = barrier.newLayout;
             }
+        } else if (command->type == osvgpu_recorded_command_type::set_event ||
+            command->type == osvgpu_recorded_command_type::reset_event) {
+            if (!command->event || find_event(device, command->event) != command->event ||
+                command->event_stage != VK_PIPELINE_STAGE_TRANSFER_BIT) return VK_ERROR_INITIALIZATION_FAILED;
         } else return VK_ERROR_INITIALIZATION_FAILED;
     }
     return VK_SUCCESS;

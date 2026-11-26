@@ -31,7 +31,16 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL osvgpu_vulkan_fixture_create_buffer_vi
     VkDevice, const VkBufferViewCreateInfo *, const VkAllocationCallbacks *, VkBufferView *);
 extern "C" VKAPI_ATTR void VKAPI_CALL osvgpu_vulkan_fixture_destroy_buffer_view(
     VkDevice, VkBufferView, const VkAllocationCallbacks *);
+extern "C" VKAPI_ATTR void VKAPI_CALL osvgpu_vulkan_fixture_cmd_set_event(
+    VkCommandBuffer, VkEvent, VkPipelineStageFlags);
+extern "C" VKAPI_ATTR void VKAPI_CALL osvgpu_vulkan_fixture_cmd_reset_event(
+    VkCommandBuffer, VkEvent, VkPipelineStageFlags);
+extern "C" VKAPI_ATTR void VKAPI_CALL osvgpu_vulkan_fixture_cmd_wait_events(
+    VkCommandBuffer, uint32_t, const VkEvent *, VkPipelineStageFlags, VkPipelineStageFlags,
+    uint32_t, const VkMemoryBarrier *, uint32_t, const VkBufferMemoryBarrier *,
+    uint32_t, const VkImageMemoryBarrier *);
 extern "C" void osvgpu_vulkan_fixture_observe_fence_wait(HANDLE);
+extern "C" void osvgpu_vulkan_fixture_observe_event_wait(VkDevice, HANDLE);
 struct fence_wait_args {
     PFN_vkWaitForFences wait;
     VkDevice device;
@@ -397,6 +406,20 @@ static void test_timeline_host_semaphores(PFN_vkGetInstanceProcAddr gipa,
     destroy_semaphore(device, second, nullptr);
     destroy_device(device, nullptr);
     std::puts("PASS fixture-only VK_KHR_timeline_semaphore host state: monotonicity, zero-timeout wait-all/any, blocking wake, ownership, queue signal gate");
+}
+
+struct event_wait_submit_args {
+    VkQueue queue;
+    PFN_vkQueueSubmit submit;
+    VkSubmitInfo info;
+    VkResult result;
+};
+
+static DWORD WINAPI event_wait_submit_thread(void *context)
+{
+    auto *args = static_cast<event_wait_submit_args *>(context);
+    args->result = args->submit(args->queue, 1, &args->info, VK_NULL_HANDLE);
+    return 0;
 }
 
 struct layout_registry_thread_args {
@@ -3321,13 +3344,16 @@ static void test_public_host_events(PFN_vkGetInstanceProcAddr gipa,
     const auto get = reinterpret_cast<PFN_vkGetEventStatus>(gdpa(device, "vkGetEventStatus"));
     const auto set = reinterpret_cast<PFN_vkSetEvent>(gdpa(device, "vkSetEvent"));
     const auto reset = reinterpret_cast<PFN_vkResetEvent>(gdpa(device, "vkResetEvent"));
-    assert(create && destroy && get && set && reset);
+    const auto cmd_set = osvgpu_vulkan_fixture_cmd_set_event;
+    const auto cmd_reset = osvgpu_vulkan_fixture_cmd_reset_event;
+    const auto cmd_wait = osvgpu_vulkan_fixture_cmd_wait_events;
+    const auto get_queue = reinterpret_cast<PFN_vkGetDeviceQueue>(gdpa(device, "vkGetDeviceQueue"));
+    const auto submit = reinterpret_cast<PFN_vkQueueSubmit>(gdpa(device, "vkQueueSubmit"));
+    assert(create && destroy && get && set && reset && cmd_set && cmd_reset && cmd_wait &&
+        get_queue && submit);
     const char *names[] = {"vkCreateEvent", "vkDestroyEvent", "vkGetEventStatus",
         "vkSetEvent", "vkResetEvent"};
     for (const char *name : names) assert(gipa(instance, name) == gdpa(device, name));
-    assert(!gdpa(device, "vkCmdSetEvent") && !gdpa(device, "vkCmdResetEvent") &&
-        !gdpa(device, "vkCmdWaitEvents") && !gipa(instance, "vkCmdSetEvent") &&
-        !gipa(instance, "vkCmdResetEvent") && !gipa(instance, "vkCmdWaitEvents"));
 
     VkEventCreateInfo create_info{};
     create_info.sType = VK_STRUCTURE_TYPE_EVENT_CREATE_INFO;
@@ -3404,6 +3430,75 @@ static void test_public_host_events(PFN_vkGetInstanceProcAddr gipa,
     assert(get(other_device, event) == VK_ERROR_INITIALIZATION_FAILED &&
         set(other_device, event) == VK_ERROR_INITIALIZATION_FAILED &&
         reset(other_device, event) == VK_ERROR_INITIALIZATION_FAILED);
+    VkEvent foreign_event{};
+    assert(create(other_device, &create_info, nullptr, &foreign_event) == VK_SUCCESS &&
+        foreign_event);
+    const auto create_pool = reinterpret_cast<PFN_vkCreateCommandPool>(
+        gdpa(device, "vkCreateCommandPool"));
+    const auto destroy_pool = reinterpret_cast<PFN_vkDestroyCommandPool>(
+        gdpa(device, "vkDestroyCommandPool"));
+    const auto allocate_commands = reinterpret_cast<PFN_vkAllocateCommandBuffers>(
+        gdpa(device, "vkAllocateCommandBuffers"));
+    const auto free_commands = reinterpret_cast<PFN_vkFreeCommandBuffers>(
+        gdpa(device, "vkFreeCommandBuffers"));
+    const auto begin = reinterpret_cast<PFN_vkBeginCommandBuffer>(
+        gdpa(device, "vkBeginCommandBuffer"));
+    const auto end = reinterpret_cast<PFN_vkEndCommandBuffer>(gdpa(device, "vkEndCommandBuffer"));
+    assert(create_pool && destroy_pool && allocate_commands && free_commands && begin && end);
+    VkCommandPoolCreateInfo pool_info{};
+    pool_info.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
+    pool_info.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
+    VkCommandPool pool{};
+    assert(create_pool(device, &pool_info, nullptr, &pool) == VK_SUCCESS && pool);
+    VkCommandBufferAllocateInfo command_info{};
+    command_info.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+    command_info.commandPool = pool;
+    command_info.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+    command_info.commandBufferCount = 1;
+    VkCommandBuffer command{};
+    assert(allocate_commands(device, &command_info, &command) == VK_SUCCESS && command);
+    VkCommandBufferBeginInfo begin_info{};
+    begin_info.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+    assert(begin(command, &begin_info) == VK_SUCCESS);
+    cmd_set(command, foreign_event, VK_PIPELINE_STAGE_TRANSFER_BIT);
+    assert(end(command) == VK_ERROR_INITIALIZATION_FAILED);
+    free_commands(device, pool, 1, &command);
+    destroy(other_device, foreign_event, nullptr);
+
+    assert(allocate_commands(device, &command_info, &command) == VK_SUCCESS && command);
+    assert(begin(command, &begin_info) == VK_SUCCESS);
+    VkMemoryBarrier event_wait_barrier{};
+    event_wait_barrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+    event_wait_barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    event_wait_barrier.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+    cmd_wait(command, 1, &event, VK_PIPELINE_STAGE_TRANSFER_BIT,
+        VK_PIPELINE_STAGE_TRANSFER_BIT, 1, &event_wait_barrier, 0, nullptr, 0, nullptr);
+    assert(end(command) == VK_SUCCESS && get(device, event) == VK_EVENT_RESET);
+    VkQueue queue{};
+    get_queue(device, 0, 0, &queue);
+    assert(queue);
+    VkSubmitInfo submit_info{};
+    submit_info.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+    submit_info.commandBufferCount = 1;
+    submit_info.pCommandBuffers = &command;
+    HANDLE entered = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    assert(entered);
+    osvgpu_vulkan_fixture_observe_event_wait(device, entered);
+    event_wait_submit_args wait_args{queue, submit, submit_info, VK_ERROR_UNKNOWN};
+    HANDLE waiter = CreateThread(nullptr, 0, event_wait_submit_thread,
+        &wait_args, 0, nullptr);
+    assert(waiter && WaitForSingleObject(entered, 10000) == WAIT_OBJECT_0);
+    assert(WaitForSingleObject(waiter, 0) == WAIT_TIMEOUT);
+    assert(set(device, event) == VK_SUCCESS);
+    assert(WaitForSingleObject(waiter, 30000) == WAIT_OBJECT_0 &&
+        wait_args.result == VK_SUCCESS && get(device, event) == VK_EVENT_SET);
+    std::puts("PASS Vulkan vkCmdWaitEvents: transfer memory barrier waits for public host event signal");
+    CloseHandle(waiter);
+    osvgpu_vulkan_fixture_observe_event_wait(device, nullptr);
+    CloseHandle(entered);
+    assert(reset(device, event) == VK_SUCCESS && get(device, event) == VK_EVENT_RESET);
+    free_commands(device, pool, 1, &command);
+    destroy_pool(device, pool, nullptr);
     destroy(other_device, tracked, &event_allocator);
     assert(get(device, tracked) == VK_EVENT_RESET && event_allocator_state.freed == 0);
     destroy_device_api(other_device, nullptr);
@@ -5682,12 +5777,31 @@ static void test_public_linear_images(PFN_vkGetInstanceProcAddr gipa,
     assert(submit(queue, 1, &rollback_submit, VK_NULL_HANDLE) == VK_SUCCESS);
     assert(reset(command, 0) == VK_SUCCESS);
     assert(begin(command, &begin_info) == VK_SUCCESS);
-    barrier_image(command, source_image, VK_IMAGE_LAYOUT_GENERAL,
-        VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, 0, 0, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
-        VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT);
+    const auto create_transition_event = reinterpret_cast<PFN_vkCreateEvent>(
+        gdpa(device, "vkCreateEvent"));
+    const auto destroy_transition_event = reinterpret_cast<PFN_vkDestroyEvent>(
+        gdpa(device, "vkDestroyEvent"));
+    assert(create_transition_event && destroy_transition_event);
+    VkEventCreateInfo transition_event_info{};
+    transition_event_info.sType = VK_STRUCTURE_TYPE_EVENT_CREATE_INFO;
+    VkEvent transition_event{};
+    assert(create_transition_event(device, &transition_event_info, nullptr, &transition_event) ==
+        VK_SUCCESS);
+    VkImageMemoryBarrier transition{};
+    transition.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+    transition.oldLayout = VK_IMAGE_LAYOUT_GENERAL;
+    transition.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+    transition.srcQueueFamilyIndex = transition.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    transition.image = source_image;
+    transition.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    osvgpu_vulkan_fixture_cmd_set_event(command, transition_event, VK_PIPELINE_STAGE_TRANSFER_BIT);
+    osvgpu_vulkan_fixture_cmd_wait_events(command, 1, &transition_event,
+        VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+        0, nullptr, 0, nullptr, 1, &transition);
     assert(end(command) == VK_SUCCESS);
     assert(submit(queue, 1, &rollback_submit, VK_NULL_HANDLE) == VK_SUCCESS);
     assert(reset(command, 0) == VK_SUCCESS);
+    destroy_transition_event(device, transition_event, nullptr);
 
     // A layout mismatch is rejected before any callback-backed byte operation.
     assert(begin(command, &begin_info) == VK_SUCCESS);
@@ -7649,11 +7763,21 @@ int main()
         gdpa(transfer_device, "vkBeginCommandBuffer"));
     const auto copy = reinterpret_cast<PFN_vkCmdCopyBuffer>(
         gdpa(transfer_device, "vkCmdCopyBuffer"));
+    const auto set_event = osvgpu_vulkan_fixture_cmd_set_event;
+    const auto reset_event = osvgpu_vulkan_fixture_cmd_reset_event;
+    const auto wait_events = osvgpu_vulkan_fixture_cmd_wait_events;
+    const auto create_event = reinterpret_cast<PFN_vkCreateEvent>(
+        gdpa(transfer_device, "vkCreateEvent"));
+    const auto destroy_event = reinterpret_cast<PFN_vkDestroyEvent>(
+        gdpa(transfer_device, "vkDestroyEvent"));
+    const auto get_event_status = reinterpret_cast<PFN_vkGetEventStatus>(
+        gdpa(transfer_device, "vkGetEventStatus"));
     const auto end = reinterpret_cast<PFN_vkEndCommandBuffer>(
         gdpa(transfer_device, "vkEndCommandBuffer"));
     const auto submit = reinterpret_cast<PFN_vkQueueSubmit>(
         gdpa(transfer_device, "vkQueueSubmit"));
-    assert(create_pool && destroy_pool && allocate_commands && begin && copy && end &&
+    assert(create_pool && destroy_pool && allocate_commands && begin && copy && set_event &&
+        reset_event && wait_events && create_event && destroy_event && get_event_status && end &&
         submit && gipa(instance, "vkQueueSubmit") && gipa(instance, "vkCmdCopyBuffer"));
     const auto wait_queue = reinterpret_cast<PFN_vkQueueWaitIdle>(
         gdpa(transfer_device, "vkQueueWaitIdle"));
@@ -7691,6 +7815,82 @@ int main()
     submit_info.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
     submit_info.commandBufferCount = 1;
     submit_info.pCommandBuffers = &recorded;
+    VkEventCreateInfo event_info{};
+    event_info.sType = VK_STRUCTURE_TYPE_EVENT_CREATE_INFO;
+    VkEvent command_event{};
+    assert(create_event(transfer_device, &event_info, nullptr, &command_event) == VK_SUCCESS &&
+        command_event && get_event_status(transfer_device, command_event) == VK_EVENT_RESET);
+    for (const char *name : {"vkCmdSetEvent", "vkCmdResetEvent", "vkCmdWaitEvents"})
+        assert(!gipa(instance, name) && !gdpa(transfer_device, name));
+    assert(begin(recorded, &begin_info) == VK_SUCCESS);
+    set_event(recorded, command_event, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT);
+    assert(end(recorded) == VK_ERROR_INITIALIZATION_FAILED &&
+        get_event_status(transfer_device, command_event) == VK_EVENT_RESET);
+    assert(reset_pool(transfer_device, pool, 0) == VK_SUCCESS);
+    assert(begin(recorded, &begin_info) == VK_SUCCESS);
+    reset_event(recorded, command_event, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT);
+    assert(end(recorded) == VK_ERROR_INITIALIZATION_FAILED &&
+        get_event_status(transfer_device, command_event) == VK_EVENT_RESET);
+    assert(reset_pool(transfer_device, pool, 0) == VK_SUCCESS);
+    assert(begin(recorded, &begin_info) == VK_SUCCESS);
+    wait_events(recorded, 1, &command_event, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+        VK_PIPELINE_STAGE_TRANSFER_BIT, 0, nullptr, 0, nullptr, 0, nullptr);
+    assert(end(recorded) == VK_ERROR_INITIALIZATION_FAILED &&
+        get_event_status(transfer_device, command_event) == VK_EVENT_RESET);
+    assert(reset_pool(transfer_device, pool, 0) == VK_SUCCESS);
+    simulate_ranged_copy = true;
+    const VkBufferCopy event_copy{512, 1024, 13};
+    expected_source_offset = static_cast<UINT>(event_copy.srcOffset);
+    expected_destination_offset = static_cast<UINT>(event_copy.dstOffset);
+    expected_copy_bytes = static_cast<UINT>(event_copy.size);
+    assert(begin(recorded, &begin_info) == VK_SUCCESS);
+    copy(recorded, source_buffer, destination_buffer, 1, &event_copy);
+    set_event(recorded, command_event, VK_PIPELINE_STAGE_TRANSFER_BIT);
+    assert(end(recorded) == VK_SUCCESS &&
+        get_event_status(transfer_device, command_event) == VK_EVENT_RESET);
+    VkSemaphore invalid_wait = reinterpret_cast<VkSemaphore>(static_cast<uintptr_t>(1));
+    const VkPipelineStageFlags wait_stage = VK_PIPELINE_STAGE_TRANSFER_BIT;
+    VkSubmitInfo rejected_event_submit = submit_info;
+    rejected_event_submit.waitSemaphoreCount = 1;
+    rejected_event_submit.pWaitSemaphores = &invalid_wait;
+    rejected_event_submit.pWaitDstStageMask = &wait_stage;
+    const auto before_rejected_event_submit = trace;
+    assert(submit(transfer_queue, 1, &rejected_event_submit, VK_NULL_HANDLE) ==
+        VK_ERROR_INITIALIZATION_FAILED && trace == before_rejected_event_submit &&
+        get_event_status(transfer_device, command_event) == VK_EVENT_RESET);
+    assert(submit(transfer_queue, 1, &submit_info, VK_NULL_HANDLE) == VK_SUCCESS &&
+        get_event_status(transfer_device, command_event) == VK_EVENT_SET &&
+        destination_bytes[event_copy.dstOffset] == source_bytes[event_copy.srcOffset]);
+    for (uint32_t i = 0; i < event_copy.size; ++i)
+        destination_bytes[event_copy.dstOffset + i] = static_cast<unsigned char>(
+            ~osvgpu_probe_pattern(static_cast<UINT>(event_copy.dstOffset + i)));
+    assert(reset_pool(transfer_device, pool, 0) == VK_SUCCESS &&
+        begin(recorded, &begin_info) == VK_SUCCESS);
+    VkMemoryBarrier transfer_event_barrier{};
+    transfer_event_barrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+    transfer_event_barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    transfer_event_barrier.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+    wait_events(recorded, 1, &command_event, VK_PIPELINE_STAGE_TRANSFER_BIT,
+        VK_PIPELINE_STAGE_TRANSFER_BIT, 1, &transfer_event_barrier, 0, nullptr,
+        0, nullptr);
+    assert(end(recorded) == VK_SUCCESS &&
+        get_event_status(transfer_device, command_event) == VK_EVENT_SET);
+    const auto before_event_wait_submit = trace;
+    assert(submit(transfer_queue, 1, &submit_info, VK_NULL_HANDLE) == VK_SUCCESS &&
+        trace == before_event_wait_submit &&
+        get_event_status(transfer_device, command_event) == VK_EVENT_SET);
+    assert(reset_pool(transfer_device, pool, 0) == VK_SUCCESS &&
+        begin(recorded, &begin_info) == VK_SUCCESS);
+    reset_event(recorded, command_event, VK_PIPELINE_STAGE_TRANSFER_BIT);
+    assert(end(recorded) == VK_SUCCESS &&
+        get_event_status(transfer_device, command_event) == VK_EVENT_SET);
+    const auto before_event_reset_submit = trace;
+    assert(submit(transfer_queue, 1, &submit_info, VK_NULL_HANDLE) == VK_SUCCESS &&
+        trace == before_event_reset_submit &&
+        get_event_status(transfer_device, command_event) == VK_EVENT_RESET);
+    assert(reset_pool(transfer_device, pool, 0) == VK_SUCCESS);
+    simulate_ranged_copy = false;
+    destroy_event(transfer_device, command_event, nullptr);
     assert(submit(transfer_queue, 0, nullptr, VK_NULL_HANDLE) == VK_SUCCESS);
     assert(begin(recorded, &begin_info) == VK_SUCCESS);
     const VkBufferCopy overflowing{4080, 32, 32};
@@ -7790,7 +7990,7 @@ int main()
     expected_copy_bytes = osvgpu_probe_buffer_bytes;
     destroy_pool(transfer_device, pool, nullptr);
     destroy_device_api(transfer_device, nullptr);
-    assert(trace == "AQDCSTRFRFtscda");
+    assert(trace == "AQDCSTRFRFRFtscda");
 
     // Backend render, signal and completion-timeout failures must never turn
     // into successful idle returns or permit later work on the lost device.
