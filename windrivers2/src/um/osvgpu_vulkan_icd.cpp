@@ -226,12 +226,13 @@ struct VkBufferView_T;
 struct VkImage_T;
 struct VkDeviceMemory_T;
 struct VkDebugUtilsLabelRecord_T;
-enum class osvgpu_recorded_command_type { copy, buffer_to_image, image_to_buffer, image_copy, update, fill, barrier, set_event, reset_event, wait_events, execute };
+enum class osvgpu_recorded_command_type { copy, buffer_to_image, image_to_buffer, image_copy, update, fill, barrier, set_event, reset_event, wait_events, push_constants, execute };
 struct osvgpu_pending_staging;
 struct VkRecordedCommand {
     VkRecordedCommand *next;
     osvgpu_recorded_command_type type;
     VkBuffer source, destination;
+    VkShaderStageFlags push_stages;
     VkImage image;
     VkImage image2;
     VkEvent event;
@@ -245,6 +246,7 @@ struct VkRecordedCommand {
     VkImageLayout image_layout;
     VkImageLayout image_layout2;
     VkDeviceSize offset, size;
+    uint32_t push_offset, push_size;
     void *payload;
     uint32_t fill_value;
     VkPipelineStageFlags src_stage, dst_stage;
@@ -256,6 +258,7 @@ struct VkRecordedCommand {
     VkImageMemoryBarrier *image_barriers;
     VkCommandBuffer *secondary_buffers;
     uint32_t secondary_count;
+    uint8_t *push_data;
 };
 static VkRecordedCommand *allocate_recorded_command(VkCommandBuffer,
     osvgpu_recorded_command_type);
@@ -504,6 +507,8 @@ struct VkCommandBuffer_T {
     VkCommandBufferLevel level;
     VkCommandBufferUsageFlags usage;
     bool submitted_once;
+    uint8_t push_constant_stage_state[6][128];
+    bool push_constant_stage_valid[6][128];
     VkRecordedCommand *commands;
     VkDebugUtilsLabelRecord_T *debug_label_stack;
     uint64_t debug_label_suppressed_depth;
@@ -660,6 +665,7 @@ static void free_recorded_commands(VkCommandBuffer buffer)
         free_command_storage(buffer->pool, command->image_regions);
         free_command_storage(buffer->pool, command->image_copy_regions);
         free_command_storage(buffer->pool, command->payload);
+        free_command_storage(buffer->pool, command->push_data);
         free_command_storage(buffer->pool, command->memory_barriers);
         free_command_storage(buffer->pool, command->buffer_barriers);
         free_command_storage(buffer->pool, command->image_barriers);
@@ -6122,6 +6128,8 @@ static void reset_recording(VkCommandBuffer_T &buffer)
     buffer.state = osvgpu_command_state::initial;
     buffer.usage = 0;
     buffer.submitted_once = false;
+    std::memset(buffer.push_constant_stage_state, 0, sizeof(buffer.push_constant_stage_state));
+    std::memset(buffer.push_constant_stage_valid, 0, sizeof(buffer.push_constant_stage_valid));
 }
 
 static VKAPI_ATTR VkResult VKAPI_CALL reset_command_pool(VkDevice device,
@@ -6208,6 +6216,49 @@ static bool command_buffer_recording(VkCommandBuffer buffer)
     return buffer && buffer->live && buffer->owner && buffer->pool &&
         buffer->pool->live && buffer->state == osvgpu_command_state::recording;
 }
+
+#ifdef OSVGPU_WDDM_FIXTURE
+static VKAPI_ATTR void VKAPI_CALL cmd_push_constants(VkCommandBuffer buffer,
+    VkPipelineLayout layout, VkShaderStageFlags stages, uint32_t offset,
+    uint32_t size, const void *values)
+{
+    VkPipelineLayout owned_layout = command_buffer_recording(buffer) && layout ?
+        find_pipeline_layout(buffer->owner, layout) : VK_NULL_HANDLE;
+    if (!command_buffer_recording(buffer) || !owned_layout || !values || !stages ||
+        !size || (offset & 3u) || (size & 3u) || offset > 128 || size > 128 - offset ||
+        !valid_core_shader_stages(stages)) {
+        if (buffer && buffer->state == osvgpu_command_state::recording)
+            buffer->bad_command = true;
+        return;
+    }
+    bool covered = true;
+    for (uint32_t byte = offset; byte < offset + size; byte += 4) {
+        VkShaderStageFlags covered_stages = 0;
+        for (uint32_t i = 0; i < owned_layout->push_constant_range_count; ++i) {
+            const auto &range = owned_layout->push_constant_ranges[i];
+            if (byte >= range.offset && byte + 4 <= range.offset + range.size)
+                covered_stages |= range.stageFlags;
+        }
+        if (covered_stages != stages) { covered = false; break; }
+    }
+    if (!covered) { buffer->bad_command = true; return; }
+    auto *payload = static_cast<uint8_t *>(allocate_command_storage(buffer->pool,
+        size, alignof(uint32_t)));
+    if (!payload) {
+        buffer->bad_command = true;
+        buffer->recording_error = VK_ERROR_OUT_OF_HOST_MEMORY;
+        return;
+    }
+    std::memcpy(payload, values, size);
+    auto *command = allocate_recorded_command(buffer,
+        osvgpu_recorded_command_type::push_constants);
+    if (!command) { free_command_storage(buffer->pool, payload); return; }
+    command->push_stages = stages;
+    command->push_offset = offset;
+    command->push_size = size;
+    command->push_data = payload;
+}
+#endif
 
 static VKAPI_ATTR void VKAPI_CALL cmd_execute_commands(VkCommandBuffer primary,
     uint32_t count, const VkCommandBuffer *secondaries)
@@ -7178,6 +7229,22 @@ static NTSTATUS execute_command_stream(VkDevice device, osvgpu_submission &submi
             }
             continue;
         }
+        if (command->type == osvgpu_recorded_command_type::push_constants) {
+            static const VkShaderStageFlags stage_bits[6] = {
+                VK_SHADER_STAGE_VERTEX_BIT, VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT,
+                VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT, VK_SHADER_STAGE_GEOMETRY_BIT,
+                VK_SHADER_STAGE_FRAGMENT_BIT, VK_SHADER_STAGE_COMPUTE_BIT
+            };
+            for (uint32_t stage = 0; stage < 6; ++stage) {
+                if (!(command->push_stages & stage_bits[stage])) continue;
+                for (uint32_t i = 0; i < command->push_size; ++i) {
+                    const uint32_t at = command->push_offset + i;
+                    buffer->push_constant_stage_state[stage][at] = command->push_data[i];
+                    buffer->push_constant_stage_valid[stage][at] = true;
+                }
+            }
+            continue;
+        }
         NTSTATUS status = STATUS_SUCCESS;
         if (command->type == osvgpu_recorded_command_type::copy) {
             for (uint32_t r = 0; r < command->region_count && status == STATUS_SUCCESS; ++r) {
@@ -7256,6 +7323,34 @@ static NTSTATUS execute_command_stream(VkDevice device, osvgpu_submission &submi
     }
     return STATUS_SUCCESS;
 }
+
+#ifdef OSVGPU_WDDM_FIXTURE
+extern "C" bool osvgpu_vulkan_fixture_execute_push_constants(VkCommandBuffer buffer)
+{
+    if (!buffer || !buffer->live || buffer->state != osvgpu_command_state::executable)
+        return false;
+    for (VkRecordedCommand *command = buffer->commands; command; command = command->next)
+        if (command->type != osvgpu_recorded_command_type::push_constants) return false;
+    osvgpu_submission submission{};
+    return execute_command_stream(buffer->owner, submission, buffer) == STATUS_SUCCESS;
+}
+
+extern "C" bool osvgpu_vulkan_fixture_push_constant_state(VkCommandBuffer buffer,
+    VkShaderStageFlagBits stage, uint32_t offset, uint32_t size, void *out)
+{
+    if (!buffer || !out || !size || offset > 128 || size > 128 - offset) return false;
+    uint32_t index = 6;
+    const VkShaderStageFlagBits bits[] = {VK_SHADER_STAGE_VERTEX_BIT,
+        VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT, VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT,
+        VK_SHADER_STAGE_GEOMETRY_BIT, VK_SHADER_STAGE_FRAGMENT_BIT, VK_SHADER_STAGE_COMPUTE_BIT};
+    for (uint32_t i = 0; i < 6; ++i) if (stage == bits[i]) index = i;
+    if (index == 6) return false;
+    for (uint32_t i = 0; i < size; ++i)
+        if (!buffer->push_constant_stage_valid[index][offset + i]) return false;
+    std::memcpy(out, &buffer->push_constant_stage_state[index][offset], size);
+    return true;
+}
+#endif
 
 static bool image_rows_disjoint(VkDeviceSize a_base, VkDeviceSize a_pitch,
     VkDeviceSize b_base, VkDeviceSize b_pitch, VkDeviceSize a_bytes, uint32_t a_rows,
@@ -8211,6 +8306,10 @@ static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL get_device_proc_addr(
         return reinterpret_cast<PFN_vkVoidFunction>(cmd_pipeline_barrier);
     if (!std::strcmp(name, "vkCmdExecuteCommands"))
         return reinterpret_cast<PFN_vkVoidFunction>(cmd_execute_commands);
+#ifdef OSVGPU_WDDM_FIXTURE
+    if (!std::strcmp(name, "vkCmdPushConstants"))
+        return reinterpret_cast<PFN_vkVoidFunction>(cmd_push_constants);
+#endif
     if (!std::strcmp(name, "vkEndCommandBuffer"))
         return reinterpret_cast<PFN_vkVoidFunction>(end_command_buffer);
     if (!std::strcmp(name, "vkQueueWaitIdle"))
@@ -8469,6 +8568,9 @@ vk_icdGetInstanceProcAddr(VkInstance instance, const char *name)
     PROC(vkCmdFillBuffer, cmd_fill_buffer);
     PROC(vkCmdPipelineBarrier, cmd_pipeline_barrier);
     PROC(vkCmdExecuteCommands, cmd_execute_commands);
+#ifdef OSVGPU_WDDM_FIXTURE
+    PROC(vkCmdPushConstants, cmd_push_constants);
+#endif
     PROC(vkEndCommandBuffer, end_command_buffer);
     PROC(vkQueueWaitIdle, queue_wait_idle);
     PROC(vkDeviceWaitIdle, device_wait_idle);

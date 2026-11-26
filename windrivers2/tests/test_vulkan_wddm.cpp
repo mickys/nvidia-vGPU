@@ -126,6 +126,9 @@ extern "C" bool WINAPI osvgpu_vulkan_fixture_copy_queue_active_label(
 extern "C" bool osvgpu_vulkan_fixture_device_lock_available(VkDevice);
 extern "C" bool osvgpu_vulkan_fixture_copy_descriptor_payload(VkDevice,
     VkDescriptorSet, uint32_t, uint32_t, VkDescriptorType *, void *, size_t *);
+extern "C" bool osvgpu_vulkan_fixture_execute_push_constants(VkCommandBuffer);
+extern "C" bool osvgpu_vulkan_fixture_push_constant_state(VkCommandBuffer,
+    VkShaderStageFlagBits, uint32_t, uint32_t, void *);
 
 static constexpr LUID luid{0x12ab3456, -37};
 static constexpr LUID second_luid{0x12ab4567, -37};
@@ -4409,6 +4412,110 @@ static void test_public_pipeline_layouts(PFN_vkGetInstanceProcAddr gipa,
     VkDescriptorSetLayoutBinding copied_binding = binding;
     assert(osvgpu_vulkan_fixture_pipeline_layout_state(device, pipeline_layout, 1,
         &copied_binding, 2, ranges));
+
+    const auto create_command_pool = reinterpret_cast<PFN_vkCreateCommandPool>(
+        gdpa(device, "vkCreateCommandPool"));
+    const auto destroy_command_pool = reinterpret_cast<PFN_vkDestroyCommandPool>(
+        gdpa(device, "vkDestroyCommandPool"));
+    const auto allocate_commands = reinterpret_cast<PFN_vkAllocateCommandBuffers>(
+        gdpa(device, "vkAllocateCommandBuffers"));
+    const auto free_commands = reinterpret_cast<PFN_vkFreeCommandBuffers>(
+        gdpa(device, "vkFreeCommandBuffers"));
+    const auto begin_command = reinterpret_cast<PFN_vkBeginCommandBuffer>(
+        gdpa(device, "vkBeginCommandBuffer"));
+    const auto end_command = reinterpret_cast<PFN_vkEndCommandBuffer>(
+        gdpa(device, "vkEndCommandBuffer"));
+    const auto reset_command = reinterpret_cast<PFN_vkResetCommandBuffer>(
+        gdpa(device, "vkResetCommandBuffer"));
+    const auto push_constants = reinterpret_cast<PFN_vkCmdPushConstants>(
+        gdpa(device, "vkCmdPushConstants"));
+    assert(create_command_pool && destroy_command_pool && allocate_commands &&
+        free_commands && begin_command && end_command && reset_command && push_constants &&
+        gipa(instance, "vkCmdPushConstants") == gdpa(device, "vkCmdPushConstants"));
+    VkCommandPoolCreateInfo push_pool_info{};
+    push_pool_info.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
+    push_pool_info.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
+    push_pool_info.queueFamilyIndex = 0;
+    VkCommandPool push_pool{};
+    assert(create_command_pool(device, &push_pool_info, nullptr, &push_pool) == VK_SUCCESS);
+    VkCommandBufferAllocateInfo push_alloc{};
+    push_alloc.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+    push_alloc.commandPool = push_pool;
+    push_alloc.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+    push_alloc.commandBufferCount = 1;
+    VkCommandBuffer push_command{};
+    assert(allocate_commands(device, &push_alloc, &push_command) == VK_SUCCESS);
+    VkCommandBufferBeginInfo push_begin{};
+    push_begin.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+    uint8_t compute_values[16], vertex_values[8];
+    VkPipelineLayoutCreateInfo compatible_push_info{};
+    compatible_push_info.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+    compatible_push_info.pushConstantRangeCount = 2;
+    compatible_push_info.pPushConstantRanges = ranges;
+    VkPipelineLayout compatible_push_layout{};
+    assert(create_pipeline_layout(device, &compatible_push_info, nullptr,
+        &compatible_push_layout) == VK_SUCCESS);
+    for (uint32_t i = 0; i < sizeof(compute_values); ++i)
+        compute_values[i] = static_cast<uint8_t>(0x30 + i);
+    for (uint32_t i = 0; i < sizeof(vertex_values); ++i)
+        vertex_values[i] = static_cast<uint8_t>(0x70 + i);
+    assert(begin_command(push_command, &push_begin) == VK_SUCCESS);
+    push_constants(push_command, pipeline_layout, VK_SHADER_STAGE_COMPUTE_BIT,
+        0, 8, compute_values);
+    push_constants(push_command, compatible_push_layout,
+        VK_SHADER_STAGE_COMPUTE_BIT | VK_SHADER_STAGE_VERTEX_BIT,
+        8, sizeof(vertex_values), vertex_values);
+    std::memset(compute_values, 0, sizeof(compute_values));
+    assert(end_command(push_command) == VK_SUCCESS);
+    assert(osvgpu_vulkan_fixture_execute_push_constants(push_command));
+    uint8_t observed_compute[16]{}, observed_vertex[8]{};
+    assert(osvgpu_vulkan_fixture_push_constant_state(push_command,
+        VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(observed_compute), observed_compute));
+    assert(osvgpu_vulkan_fixture_push_constant_state(push_command,
+        VK_SHADER_STAGE_VERTEX_BIT, 8, sizeof(observed_vertex), observed_vertex));
+    for (uint32_t i = 0; i < sizeof(observed_compute); ++i)
+        assert(observed_compute[i] == static_cast<uint8_t>(i < 8 ? 0x30 + i : 0x70 + i - 8));
+    for (uint32_t i = 0; i < sizeof(observed_vertex); ++i)
+        assert(observed_vertex[i] == static_cast<uint8_t>(0x70 + i));
+    destroy_pipeline_layout(device, compatible_push_layout, nullptr);
+    assert(reset_command(push_command, 0) == VK_SUCCESS);
+    assert(!osvgpu_vulkan_fixture_push_constant_state(push_command,
+        VK_SHADER_STAGE_COMPUTE_BIT, 0, 4, observed_compute));
+    assert(begin_command(push_command, &push_begin) == VK_SUCCESS);
+    push_constants(push_command, pipeline_layout, VK_SHADER_STAGE_VERTEX_BIT, 0, 4,
+        vertex_values); // outside this layout's vertex range
+    assert(end_command(push_command) == VK_ERROR_INITIALIZATION_FAILED);
+    assert(reset_command(push_command, 0) == VK_SUCCESS);
+    auto expect_rejected_push = [&](VkPipelineLayout use_layout,
+        VkShaderStageFlags use_stages, uint32_t use_offset, uint32_t use_size) {
+        assert(begin_command(push_command, &push_begin) == VK_SUCCESS);
+        push_constants(push_command, use_layout, use_stages, use_offset, use_size,
+            vertex_values);
+        assert(end_command(push_command) == VK_ERROR_INITIALIZATION_FAILED);
+        assert(reset_command(push_command, 0) == VK_SUCCESS);
+    };
+    expect_rejected_push(pipeline_layout, VK_SHADER_STAGE_COMPUTE_BIT, 8, 4);
+    expect_rejected_push(pipeline_layout, VK_SHADER_STAGE_VERTEX_BIT, 8, 4);
+    expect_rejected_push(pipeline_layout, VK_SHADER_STAGE_VERTEX_BIT, 9, 4);
+    expect_rejected_push(pipeline_layout, VK_SHADER_STAGE_VERTEX_BIT, 8, 3);
+    expect_rejected_push(pipeline_layout, VK_SHADER_STAGE_VERTEX_BIT, 8, 0);
+    expect_rejected_push(pipeline_layout, VK_SHADER_STAGE_FRAGMENT_BIT, 8, 4);
+    VkDevice foreign_device{};
+    assert(create_device_api(physical, &device_info, nullptr, &foreign_device) == VK_SUCCESS);
+    const auto foreign_create_layout = reinterpret_cast<PFN_vkCreatePipelineLayout>(
+        gdpa(foreign_device, "vkCreatePipelineLayout"));
+    const auto foreign_destroy_layout = reinterpret_cast<PFN_vkDestroyPipelineLayout>(
+        gdpa(foreign_device, "vkDestroyPipelineLayout"));
+    VkPipelineLayout foreign_layout{};
+    assert(foreign_create_layout && foreign_destroy_layout &&
+        foreign_create_layout(foreign_device, &compatible_push_info, nullptr,
+            &foreign_layout) == VK_SUCCESS);
+    expect_rejected_push(foreign_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, 4);
+    foreign_destroy_layout(foreign_device, foreign_layout, nullptr);
+    destroy_device_api(foreign_device, nullptr);
+    free_commands(device, push_pool, 1, &push_command);
+    destroy_command_pool(device, push_pool, nullptr);
+    std::puts("PASS vkCmdPushConstants: stage/range validation, owned data, compatible layouts, execution state and reset");
 
     device_allocator_state compatible_allocator_state{};
     VkAllocationCallbacks compatible_allocator{};
