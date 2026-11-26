@@ -1,3 +1,13 @@
+## Vulkan · fixture-only timeline semaphore host behavior
+
+Normalized UTC commit timestamp: 2026-11-26T04:56:57Z · `5072073` · current-source checklist/evidence update
+
+Strict current-source -Wall -Wextra -Werror builds passed for the production ICD, WDDM fixture and direct ICD fixture; both private Wine replays exited zero. The controlled WDDM fixture exercised VK_KHR_timeline_semaphore host state: initial values, monotonic host signals, counter reads, wait-all/wait-any, zero and finite timeouts, blocking wake, cross-device ownership rejection, and feature/extension gating. A queue submission that signals a timeline semaphore was rejected before backend work. Queue timeline ordering and completion semantics remain deliberately unsupported. This does not establish production/public extension exposure, queue execution, native behavior or GPU support.
+
+Exact approved patch SHA-256 `378ce7b97440d22ea90982fa01b813ce17ea095263ce9c2a8f3d4cb36716eefc`; code commit `50720737a220f58cd0fb9df47a483869271a94cc`; independent review `vulkan-review-timeline-host-post-sampler-378ce7b9` (approved). Build log `2bed96cfec1f57bbc3e8bfd9a13c005bc46a84019a0f0de41ea822146a1b94d4`; WDDM executable `3c01fad30603899506e1c90ca8120280d89b25f19615f6a18b73e4f63d787678`; direct ICD executable `6e01dff661657fbf53359091a334ac4d936daad9d8d6c3c88488c0445a806c54`; production ICD DLL `a0942b7926322e78d5c80d683a926bf1014f48794efd071e821f06053f1d846d`; private Wine WDDM replay `c299198b1a9851b7be81ea4e8567ea23aaca93408aa42d0b8804292845aca765`; direct replay `86bed59c39fab2f92898af5c1c395b9c2a1f9f3e20812a25660d31e90f234fb5`.
+
+Run: `/root/.t3/worktrees/vgpu-drivers/tmp/runs/merger/sprint-timeline-host-merge-01`.
+
 ## Vulkan · fixture-only buffer view range and teardown evidence
 
 Normalized UTC commit timestamp: 2026-11-26T04:50:18Z · `9adddec` · current-source checklist/evidence update
