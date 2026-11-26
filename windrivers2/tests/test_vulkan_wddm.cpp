@@ -24,6 +24,8 @@
 #include <vector>
 
 extern "C" void osvgpu_vulkan_fixture_fail_layout_allocation_after(int);
+extern "C" bool osvgpu_vulkan_fixture_descriptor_buffer_layout(
+    VkDescriptorSetLayout, const VkDeviceSize *, VkDeviceSize *, uint32_t, VkDeviceSize *);
 extern "C" VKAPI_ATTR void VKAPI_CALL osvgpu_vulkan_fixture_cmd_clear_color_image(
     VkCommandBuffer, VkImage, VkImageLayout, const VkClearColorValue *, uint32_t, const VkImageSubresourceRange *);
 extern "C" VKAPI_ATTR void VKAPI_CALL osvgpu_vulkan_fixture_get_image_subresource_layout2(
@@ -5153,6 +5155,10 @@ static void test_public_pipeline_layouts(PFN_vkGetInstanceProcAddr gipa,
     assert(create_device_api(physical, &device_info, nullptr, &device) == VK_SUCCESS && device);
     assert(!gdpa(device, "vkGetDescriptorSetLayoutSupport") &&
         !gdpa(device, "vkGetDescriptorSetLayoutSupportKHR"));
+    assert(!gdpa(device, "vkGetDescriptorSetLayoutSizeEXT") &&
+        !gdpa(device, "vkGetDescriptorSetLayoutBindingOffsetEXT") &&
+        !gipa(instance, "vkGetDescriptorSetLayoutSizeEXT") &&
+        !gipa(instance, "vkGetDescriptorSetLayoutBindingOffsetEXT"));
     const char *maintenance3_extensions[] = { VK_KHR_MAINTENANCE3_EXTENSION_NAME };
     VkDeviceCreateInfo maintenance3_info = device_info;
     maintenance3_info.enabledExtensionCount = 1;
@@ -5231,6 +5237,42 @@ static void test_public_pipeline_layouts(PFN_vkGetInstanceProcAddr gipa,
     const char *names[] = {"vkCreateDescriptorSetLayout", "vkDestroyDescriptorSetLayout",
         "vkCreatePipelineLayout", "vkDestroyPipelineLayout"};
     for (const char *name : names) assert(gipa(instance, name) == gdpa(device, name));
+
+    // Concrete prerequisite for descriptor-buffer queries: stable byte offsets
+    // from explicit encoded sizes, with sparse bindings and zero-count entries.
+    VkDescriptorSetLayoutBinding layout_bindings[3]{};
+    layout_bindings[0].binding = 1;
+    layout_bindings[0].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+    layout_bindings[0].descriptorCount = 2;
+    layout_bindings[1].binding = 7;
+    layout_bindings[1].descriptorType = VK_DESCRIPTOR_TYPE_SAMPLER;
+    layout_bindings[1].descriptorCount = 0;
+    layout_bindings[2].binding = 42;
+    layout_bindings[2].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+    layout_bindings[2].descriptorCount = 3;
+    for (auto &item : layout_bindings) item.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+    VkDescriptorSetLayoutCreateInfo buffer_layout_info{};
+    buffer_layout_info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
+    buffer_layout_info.bindingCount = 3;
+    buffer_layout_info.pBindings = layout_bindings;
+    VkDescriptorSetLayout buffer_layout{};
+    assert(create_set_layout(device, &buffer_layout_info, nullptr, &buffer_layout) == VK_SUCCESS);
+    VkDeviceSize encoded_sizes[VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT + 1]{};
+    encoded_sizes[VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER] = 16;
+    encoded_sizes[VK_DESCRIPTOR_TYPE_STORAGE_BUFFER] = 16;
+    encoded_sizes[VK_DESCRIPTOR_TYPE_SAMPLER] = 8;
+    VkDeviceSize layout_size = 0, binding_offset = 0;
+    assert(osvgpu_vulkan_fixture_descriptor_buffer_layout(buffer_layout, encoded_sizes,
+        &layout_size, 1, &binding_offset) && layout_size == 80 && binding_offset == 0);
+    assert(osvgpu_vulkan_fixture_descriptor_buffer_layout(buffer_layout, encoded_sizes,
+        &layout_size, 7, &binding_offset) && layout_size == 80 && binding_offset == 32);
+    assert(osvgpu_vulkan_fixture_descriptor_buffer_layout(buffer_layout, encoded_sizes,
+        &layout_size, 42, &binding_offset) && layout_size == 80 && binding_offset == 32);
+    encoded_sizes[VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER] = UINT64_MAX;
+    assert(!osvgpu_vulkan_fixture_descriptor_buffer_layout(buffer_layout, encoded_sizes,
+        &layout_size, 1, &binding_offset));
+    std::puts("PASS descriptor-buffer layout prerequisite: sparse bindings 1/7/42, zero count, size 80, offsets 0/32/32 and overflow rejection");
+    destroy_set_layout(device, buffer_layout, nullptr);
 
     VkDescriptorSetLayoutBinding binding{};
     binding.binding = 2;

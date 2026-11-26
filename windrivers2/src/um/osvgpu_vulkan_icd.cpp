@@ -567,6 +567,10 @@ struct VkDescriptorSetLayout_T {
     VkDescriptorSetLayoutCreateFlags flags;
     uint32_t binding_count;
     VkDescriptorSetLayoutBinding *bindings;
+#ifdef OSVGPU_WDDM_FIXTURE
+    VkDeviceSize *descriptor_buffer_binding_offsets;
+    VkDeviceSize descriptor_buffer_size;
+#endif
     VkAllocationCallbacks allocator;
     bool has_explicit_allocator;
 };
@@ -4718,6 +4722,9 @@ static void release_descriptor_set_layout(VkDescriptorSetLayout layout,
     const VkAllocationCallbacks &allocator)
 {
     if (!layout) return;
+#ifdef OSVGPU_WDDM_FIXTURE
+    free_vulkan_array(layout->descriptor_buffer_binding_offsets, allocator);
+#endif
     free_vulkan_array(layout->bindings, allocator);
     free_vulkan_object(layout, allocator);
 }
@@ -5209,6 +5216,47 @@ static bool valid_core_descriptor_type(VkDescriptorType type)
     return type >= VK_DESCRIPTOR_TYPE_SAMPLER &&
         type <= VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT;
 }
+
+#ifdef OSVGPU_WDDM_FIXTURE
+// Build a stable per-layout offset table from implementation-selected encoded
+// descriptor byte sizes. vkGetDescriptorEXT and descriptor properties are not
+// exposed yet, so production does not call this until its byte encoder and
+// reported sizes share this same representation.
+static bool descriptor_buffer_layout_calculate(VkDescriptorSetLayout layout,
+    const VkDeviceSize *descriptor_sizes)
+{
+    if (!layout || !descriptor_sizes ||
+        (layout->binding_count && !layout->bindings)) return false;
+    VkDeviceSize total = 0;
+    for (uint32_t i = 0; i < layout->binding_count; ++i) {
+        const auto &binding = layout->bindings[i];
+        if (!valid_core_descriptor_type(binding.descriptorType)) return false;
+        const VkDeviceSize element_size = descriptor_sizes[binding.descriptorType];
+        if (!element_size || (binding.descriptorCount &&
+            element_size > (UINT64_MAX - total) / binding.descriptorCount))
+            return false;
+        total += element_size * binding.descriptorCount;
+    }
+    VkDeviceSize *offsets = nullptr;
+    if (layout->binding_count) {
+        offsets = allocate_vulkan_array<VkDeviceSize>(
+            layout->allocator.pfnAllocation ? &layout->allocator : nullptr,
+            layout->binding_count);
+        if (!offsets) return false;
+    }
+    VkDeviceSize cursor = 0;
+    for (uint32_t i = 0; i < layout->binding_count; ++i) {
+        offsets[i] = cursor;
+        cursor += descriptor_sizes[layout->bindings[i].descriptorType] *
+            layout->bindings[i].descriptorCount;
+    }
+    free_vulkan_array(layout->descriptor_buffer_binding_offsets,
+        layout->allocator);
+    layout->descriptor_buffer_binding_offsets = offsets;
+    layout->descriptor_buffer_size = total;
+    return true;
+}
+#endif
 
 struct osvgpu_descriptor_layout_snapshot {
     VkDescriptorSetLayoutCreateFlags flags;
@@ -9369,6 +9417,22 @@ extern "C" uint32_t osvgpu_vulkan_fixture_pending_occurrences(VkCommandBuffer bu
 {
     return buffer->pending_occurrences;
 }
+#ifdef OSVGPU_WDDM_FIXTURE
+extern "C" bool osvgpu_vulkan_fixture_descriptor_buffer_layout(
+    VkDescriptorSetLayout layout, const VkDeviceSize *sizes, VkDeviceSize *size,
+    uint32_t binding, VkDeviceSize *offset)
+{
+    if (!size || !offset || !descriptor_buffer_layout_calculate(layout, sizes))
+        return false;
+    uint32_t i = 0;
+    while (i < layout->binding_count && layout->bindings[i].binding != binding) ++i;
+    if (i == layout->binding_count) return false;
+    *size = layout->descriptor_buffer_size;
+    *offset = layout->descriptor_buffer_binding_offsets[i];
+    return true;
+}
+#endif
+
 extern "C" bool osvgpu_vulkan_fixture_fence_in_flight(VkFence fence)
 {
     return fence->in_flight;
