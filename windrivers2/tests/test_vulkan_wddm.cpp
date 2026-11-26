@@ -43,6 +43,7 @@ extern "C" bool WINAPI osvgpu_vulkan_fixture_copy_debug_utils_object_name(
     VkDevice, VkObjectType, uint64_t, char *, size_t *);
 extern "C" bool WINAPI osvgpu_vulkan_fixture_copy_debug_utils_object_tag(
     VkDevice, VkObjectType, uint64_t, uint64_t, void *, size_t *);
+extern "C" bool osvgpu_vulkan_fixture_device_lock_available(VkDevice);
 
 static constexpr LUID luid{0x12ab3456, -37};
 static std::string trace;
@@ -67,7 +68,11 @@ static bool simulate_ranged_copy;
 static bool fail_module_pin;
 static UINT module_pin_attempts;
 static unsigned char cpu_mapping[osvgpu_probe_buffer_bytes];
-struct device_allocator_state { UINT allocated, freed, cache_scope_allocated; };
+struct device_allocator_state {
+    UINT allocated, freed, cache_scope_allocated;
+    VkDevice lock_probe_device;
+    UINT callbacks_under_device_lock;
+};
 static bool buffer_api_mode, fail_buffer_destroy, invalid_buffer_destroy, partial_buffer_create;
 static bool fail_device_allocation;
 static int device_allocation_fail_countdown = -1;
@@ -215,6 +220,9 @@ static VKAPI_ATTR void *VKAPI_CALL device_allocate(void *context, size_t bytes,
         scope == VK_SYSTEM_ALLOCATION_SCOPE_COMMAND ||
         scope == VK_SYSTEM_ALLOCATION_SCOPE_CACHE) && alignment <= alignof(void *));
     auto &state = *static_cast<device_allocator_state *>(context);
+    if (state.lock_probe_device &&
+        !osvgpu_vulkan_fixture_device_lock_available(state.lock_probe_device))
+        ++state.callbacks_under_device_lock;
     ++state.allocated;
     if (scope == VK_SYSTEM_ALLOCATION_SCOPE_CACHE) ++state.cache_scope_allocated;
     if (fail_device_allocation) return nullptr;
@@ -225,7 +233,7 @@ static VKAPI_ATTR void *VKAPI_CALL device_allocate(void *context, size_t bytes,
     if (device_allocation_fail_countdown > 0) --device_allocation_fail_countdown;
     return std::malloc(bytes);
 }
-static VKAPI_ATTR void *VKAPI_CALL device_reallocate(void *, void *original,
+static VKAPI_ATTR void *VKAPI_CALL device_reallocate(void *context, void *original,
     size_t bytes, size_t alignment, VkSystemAllocationScope scope)
 {
     assert((scope == VK_SYSTEM_ALLOCATION_SCOPE_INSTANCE ||
@@ -233,11 +241,21 @@ static VKAPI_ATTR void *VKAPI_CALL device_reallocate(void *, void *original,
         scope == VK_SYSTEM_ALLOCATION_SCOPE_OBJECT ||
         scope == VK_SYSTEM_ALLOCATION_SCOPE_COMMAND ||
         scope == VK_SYSTEM_ALLOCATION_SCOPE_CACHE) && alignment <= alignof(void *));
+    if (context) {
+        auto &state = *static_cast<device_allocator_state *>(context);
+        if (state.lock_probe_device &&
+            !osvgpu_vulkan_fixture_device_lock_available(state.lock_probe_device))
+            ++state.callbacks_under_device_lock;
+    }
     return std::realloc(original, bytes);
 }
 static VKAPI_ATTR void VKAPI_CALL device_free(void *context, void *memory)
 {
-    ++static_cast<device_allocator_state *>(context)->freed;
+    auto &state = *static_cast<device_allocator_state *>(context);
+    if (state.lock_probe_device &&
+        !osvgpu_vulkan_fixture_device_lock_available(state.lock_probe_device))
+        ++state.callbacks_under_device_lock;
+    ++state.freed;
     std::free(memory);
 }
 static VKAPI_ATTR void *VKAPI_CALL compatible_device_allocate(void *context,
@@ -2962,6 +2980,278 @@ static void test_public_pipeline_layouts(PFN_vkGetInstanceProcAddr gipa,
 }
 
 
+static void test_public_descriptor_pool_lifecycle(PFN_vkGetInstanceProcAddr gipa,
+    PFN_vkGetDeviceProcAddr gdpa, PFN_vkCreateDevice create_device_api,
+    PFN_vkDestroyDevice destroy_device_api, VkInstance instance,
+    VkPhysicalDevice physical, const VkDeviceCreateInfo &device_info)
+{
+    const char *maintenance1[] = {VK_KHR_MAINTENANCE1_EXTENSION_NAME};
+    VkDeviceCreateInfo maintenance_info = device_info;
+    maintenance_info.enabledExtensionCount = 1;
+    maintenance_info.ppEnabledExtensionNames = maintenance1;
+    VkDevice device{};
+    assert(create_device_api(physical, &maintenance_info, nullptr, &device) ==
+        VK_SUCCESS && device);
+    const auto create_set_layout = reinterpret_cast<PFN_vkCreateDescriptorSetLayout>(
+        gdpa(device, "vkCreateDescriptorSetLayout"));
+    const auto destroy_set_layout = reinterpret_cast<PFN_vkDestroyDescriptorSetLayout>(
+        gdpa(device, "vkDestroyDescriptorSetLayout"));
+    const auto create_pool = reinterpret_cast<PFN_vkCreateDescriptorPool>(
+        gdpa(device, "vkCreateDescriptorPool"));
+    const auto destroy_pool = reinterpret_cast<PFN_vkDestroyDescriptorPool>(
+        gdpa(device, "vkDestroyDescriptorPool"));
+    const auto reset_pool = reinterpret_cast<PFN_vkResetDescriptorPool>(
+        gdpa(device, "vkResetDescriptorPool"));
+    const auto allocate_sets = reinterpret_cast<PFN_vkAllocateDescriptorSets>(
+        gdpa(device, "vkAllocateDescriptorSets"));
+    const auto free_sets = reinterpret_cast<PFN_vkFreeDescriptorSets>(
+        gdpa(device, "vkFreeDescriptorSets"));
+    assert(create_set_layout && destroy_set_layout && create_pool && destroy_pool &&
+        reset_pool && allocate_sets && free_sets);
+    const char *commands[] = {"vkCreateDescriptorPool", "vkDestroyDescriptorPool",
+        "vkResetDescriptorPool", "vkAllocateDescriptorSets", "vkFreeDescriptorSets"};
+    for (const char *name : commands) assert(gipa(instance, name) == gdpa(device, name));
+
+    VkDescriptorSetLayoutBinding bindings[2]{};
+    bindings[0].binding = 0;
+    bindings[0].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+    bindings[0].descriptorCount = 2;
+    bindings[0].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+    bindings[1].binding = 1;
+    bindings[1].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+    bindings[1].descriptorCount = 1;
+    bindings[1].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+    VkDescriptorSetLayoutCreateInfo layout_info{};
+    layout_info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
+    layout_info.bindingCount = 2;
+    layout_info.pBindings = bindings;
+    VkDescriptorSetLayout layout{};
+    assert(create_set_layout(device, &layout_info, nullptr, &layout) ==
+        VK_SUCCESS && layout);
+
+    VkDescriptorPoolSize duplicate_sizes[3]{};
+    duplicate_sizes[0] = {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1};
+    duplicate_sizes[1] = {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1};
+    duplicate_sizes[2] = {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1};
+    VkDescriptorPoolCreateInfo pool_info{};
+    pool_info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
+    pool_info.flags = VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT;
+    pool_info.maxSets = 3;
+    pool_info.poolSizeCount = 3;
+    pool_info.pPoolSizes = duplicate_sizes;
+    VkDescriptorPool pool{};
+    assert(create_pool(device, &pool_info, nullptr, &pool) == VK_SUCCESS && pool);
+
+    VkDescriptorSetAllocateInfo allocate_info{};
+    allocate_info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+    allocate_info.descriptorPool = pool;
+    allocate_info.descriptorSetCount = 1;
+    allocate_info.pSetLayouts = &layout;
+    VkDescriptorSet first{};
+    assert(allocate_sets(device, &allocate_info, &first) == VK_SUCCESS && first);
+    // Duplicate pool-size entries sum to the exact two-uniform/one-storage quota.
+    VkDescriptorSetLayout batch_layouts[2] = {layout, layout};
+    allocate_info.descriptorSetCount = 2;
+    allocate_info.pSetLayouts = batch_layouts;
+    VkDescriptorSet quota_batch[2] = {
+        reinterpret_cast<VkDescriptorSet>(static_cast<uintptr_t>(1)),
+        reinterpret_cast<VkDescriptorSet>(static_cast<uintptr_t>(2))};
+    assert(allocate_sets(device, &allocate_info, quota_batch) ==
+        VK_ERROR_OUT_OF_POOL_MEMORY && !quota_batch[0] && !quota_batch[1]);
+    const VkDescriptorSet with_nulls[3] = {VK_NULL_HANDLE, first, VK_NULL_HANDLE};
+    assert(free_sets(device, pool, 3, with_nulls) == VK_SUCCESS);
+    allocate_info.descriptorSetCount = 1;
+    allocate_info.pSetLayouts = &layout;
+    assert(allocate_sets(device, &allocate_info, &first) == VK_SUCCESS && first);
+    // Descriptor sets own copied layout definitions, not a borrowed layout handle.
+    destroy_set_layout(device, layout, nullptr);
+    const VkDescriptorSet free_after_layout_destroy[2] = {VK_NULL_HANDLE, first};
+    assert(free_sets(device, pool, 2, free_after_layout_destroy) == VK_SUCCESS);
+    destroy_pool(device, pool, nullptr);
+
+    // An allocation failure after one set and its binding copy were built rolls
+    // the whole batch back, nulls every output, and leaves the pool reusable.
+    device_allocator_state explicit_state{};
+    explicit_state.lock_probe_device = device;
+    VkAllocationCallbacks explicit_allocator{};
+    explicit_allocator.pUserData = &explicit_state;
+    explicit_allocator.pfnAllocation = device_allocate;
+    explicit_allocator.pfnReallocation = device_reallocate;
+    explicit_allocator.pfnFree = device_free;
+    VkDescriptorSetLayout oom_layout{};
+    assert(create_set_layout(device, &layout_info, nullptr, &oom_layout) ==
+        VK_SUCCESS && oom_layout);
+    VkDescriptorPoolCreateInfo oom_pool_info = pool_info;
+    oom_pool_info.maxSets = 2;
+    VkDescriptorPoolSize oom_sizes[2] = {
+        {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 4},
+        {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 2}};
+    oom_pool_info.poolSizeCount = 2;
+    oom_pool_info.pPoolSizes = oom_sizes;
+    VkDescriptorPool oom_pool{};
+    assert(create_pool(device, &oom_pool_info, &explicit_allocator, &oom_pool) ==
+        VK_SUCCESS && oom_pool && explicit_state.allocated == 1);
+    // A null destroy allocator does not destroy an explicitly allocated pool.
+    destroy_pool(device, oom_pool, nullptr);
+    assert(reset_pool(device, oom_pool, 0) == VK_SUCCESS && explicit_state.freed == 0);
+    VkDescriptorSetLayout oom_layouts[2] = {oom_layout, oom_layout};
+    allocate_info.descriptorPool = oom_pool;
+    allocate_info.descriptorSetCount = 2;
+    allocate_info.pSetLayouts = oom_layouts;
+    VkDescriptorSet oom_batch[2] = {
+        reinterpret_cast<VkDescriptorSet>(static_cast<uintptr_t>(3)),
+        reinterpret_cast<VkDescriptorSet>(static_cast<uintptr_t>(4))};
+    device_allocation_fail_countdown = 3;
+    assert(allocate_sets(device, &allocate_info, oom_batch) ==
+        VK_ERROR_OUT_OF_HOST_MEMORY && !oom_batch[0] && !oom_batch[1]);
+    device_allocation_fail_countdown = -1;
+    assert(explicit_state.allocated == 5 && explicit_state.freed == 3 &&
+        explicit_state.callbacks_under_device_lock == 0);
+    assert(allocate_sets(device, &allocate_info, oom_batch) == VK_SUCCESS &&
+        oom_batch[0] && oom_batch[1]);
+    destroy_set_layout(device, oom_layout, nullptr);
+    const VkDescriptorSet partial_free[2] = {oom_batch[0], VK_NULL_HANDLE};
+    assert(free_sets(device, oom_pool, 2, partial_free) == VK_SUCCESS);
+    // Destroying the pool implicitly frees its remaining live descriptor set.
+    VkAllocationCallbacks compatible_allocator = explicit_allocator;
+    compatible_allocator.pfnAllocation = compatible_device_allocate;
+    compatible_allocator.pfnReallocation = compatible_device_reallocate;
+    compatible_allocator.pfnFree = compatible_device_free;
+    destroy_pool(device, oom_pool, &compatible_allocator);
+    assert(explicit_state.allocated == explicit_state.freed + 1 &&
+        explicit_state.callbacks_under_device_lock == 0);
+
+    // maxSets exhaustion and reset/reuse are legal here because maintenance1 is
+    // explicitly enabled on this Vulkan 1.0 device.
+    VkDescriptorSetLayout reset_layout{};
+    assert(create_set_layout(device, &layout_info, nullptr, &reset_layout) ==
+        VK_SUCCESS && reset_layout);
+    VkDescriptorPoolCreateInfo reset_info{};
+    reset_info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
+    reset_info.maxSets = 1;
+    reset_info.poolSizeCount = 2;
+    VkDescriptorPoolSize reset_sizes[2] = {
+        {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 4},
+        {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 2}};
+    reset_info.pPoolSizes = reset_sizes;
+    VkDescriptorPool reset_test_pool{};
+    assert(create_pool(device, &reset_info, nullptr, &reset_test_pool) ==
+        VK_SUCCESS && reset_test_pool);
+    allocate_info.descriptorPool = reset_test_pool;
+    allocate_info.descriptorSetCount = 1;
+    allocate_info.pSetLayouts = &reset_layout;
+    VkDescriptorSet old_set{};
+    assert(allocate_sets(device, &allocate_info, &old_set) == VK_SUCCESS && old_set);
+    VkDescriptorSet max_sets_overflow{};
+    assert(allocate_sets(device, &allocate_info, &max_sets_overflow) ==
+        VK_ERROR_OUT_OF_POOL_MEMORY && !max_sets_overflow);
+    destroy_set_layout(device, reset_layout, nullptr);
+    assert(reset_pool(device, reset_test_pool, 0) == VK_SUCCESS);
+    VkDescriptorSetLayout reused_layout{};
+    assert(create_set_layout(device, &layout_info, nullptr, &reused_layout) ==
+        VK_SUCCESS && reused_layout);
+    allocate_info.pSetLayouts = &reused_layout;
+    VkDescriptorSet reused_set{};
+    assert(allocate_sets(device, &allocate_info, &reused_set) == VK_SUCCESS && reused_set);
+    destroy_set_layout(device, reused_layout, nullptr);
+    destroy_pool(device, reset_test_pool, nullptr);
+    destroy_device_api(device, nullptr);
+
+    // Null pool allocators inherit from the device; set storage is released by
+    // reset and pool destruction, then the device allocation is released too.
+    device_allocator_state device_state{};
+    VkAllocationCallbacks device_allocator{};
+    device_allocator.pUserData = &device_state;
+    device_allocator.pfnAllocation = device_allocate;
+    device_allocator.pfnReallocation = device_reallocate;
+    device_allocator.pfnFree = device_free;
+    VkDevice device_inherited{};
+    assert(create_device_api(physical, &maintenance_info, &device_allocator,
+        &device_inherited) == VK_SUCCESS && device_inherited);
+    device_state.lock_probe_device = device_inherited;
+    VkDescriptorSetLayoutCreateInfo empty_layout_info{};
+    empty_layout_info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
+    VkDescriptorSetLayout device_layout{};
+    assert(create_set_layout(device_inherited, &empty_layout_info, nullptr,
+        &device_layout) == VK_SUCCESS && device_layout);
+    VkDescriptorPoolCreateInfo empty_pool_info{};
+    empty_pool_info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
+    empty_pool_info.maxSets = 1;
+    VkDescriptorPool device_pool{};
+    assert(create_pool(device_inherited, &empty_pool_info, nullptr, &device_pool) ==
+        VK_SUCCESS && device_pool);
+    allocate_info.descriptorPool = device_pool;
+    allocate_info.pSetLayouts = &device_layout;
+    VkDescriptorSet device_set{};
+    assert(allocate_sets(device_inherited, &allocate_info, &device_set) ==
+        VK_SUCCESS && device_set);
+    destroy_set_layout(device_inherited, device_layout, nullptr);
+    assert(reset_pool(device_inherited, device_pool, 0) == VK_SUCCESS);
+    destroy_pool(device_inherited, device_pool, nullptr);
+    assert(device_state.callbacks_under_device_lock == 0);
+    destroy_device_api(device_inherited, &device_allocator);
+    assert(device_state.allocated == device_state.freed &&
+        device_state.callbacks_under_device_lock == 0);
+
+    // With no device allocator, pool and set storage inherits from the instance.
+    auto create_instance = reinterpret_cast<PFN_vkCreateInstance>(
+        gipa(VK_NULL_HANDLE, "vkCreateInstance"));
+    auto enumerate_adapter = reinterpret_cast<VkResult (VKAPI_PTR *)(
+        VkInstance, LUID, uint32_t *, VkPhysicalDevice *)>(
+            gipa(VK_NULL_HANDLE, "vk_icdEnumerateAdapterPhysicalDevices"));
+    assert(create_instance && enumerate_adapter);
+    device_allocator_state instance_state{};
+    VkAllocationCallbacks instance_allocator{};
+    instance_allocator.pUserData = &instance_state;
+    instance_allocator.pfnAllocation = device_allocate;
+    instance_allocator.pfnReallocation = device_reallocate;
+    instance_allocator.pfnFree = device_free;
+    VkInstanceCreateInfo instance_info{};
+    instance_info.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
+    VkInstance inherited_instance{};
+    assert(create_instance(&instance_info, &instance_allocator, &inherited_instance) ==
+        VK_SUCCESS && inherited_instance);
+    auto destroy_instance = reinterpret_cast<PFN_vkDestroyInstance>(
+        gipa(inherited_instance, "vkDestroyInstance"));
+    assert(destroy_instance);
+    uint32_t physical_count = 1;
+    VkPhysicalDevice inherited_physical{};
+    assert(enumerate_adapter(inherited_instance, luid, &physical_count,
+        &inherited_physical) == VK_SUCCESS && physical_count == 1 && inherited_physical);
+    VkDevice instance_inherited{};
+    assert(create_device_api(inherited_physical, &maintenance_info, nullptr,
+        &instance_inherited) == VK_SUCCESS && instance_inherited);
+    instance_state.lock_probe_device = instance_inherited;
+    const auto inherited_create_pool = reinterpret_cast<PFN_vkCreateDescriptorPool>(
+        gdpa(instance_inherited, "vkCreateDescriptorPool"));
+    const auto inherited_destroy_pool = reinterpret_cast<PFN_vkDestroyDescriptorPool>(
+        gdpa(instance_inherited, "vkDestroyDescriptorPool"));
+    const auto inherited_allocate_sets = reinterpret_cast<PFN_vkAllocateDescriptorSets>(
+        gdpa(instance_inherited, "vkAllocateDescriptorSets"));
+    assert(inherited_create_pool && inherited_destroy_pool && inherited_allocate_sets);
+    VkDescriptorSetLayout instance_layout{};
+    assert(create_set_layout(instance_inherited, &empty_layout_info, nullptr,
+        &instance_layout) == VK_SUCCESS && instance_layout);
+    VkDescriptorPool instance_pool{};
+    assert(inherited_create_pool(instance_inherited, &empty_pool_info, nullptr,
+        &instance_pool) == VK_SUCCESS && instance_pool);
+    allocate_info.descriptorPool = instance_pool;
+    allocate_info.pSetLayouts = &instance_layout;
+    VkDescriptorSet instance_set{};
+    assert(inherited_allocate_sets(instance_inherited, &allocate_info, &instance_set) ==
+        VK_SUCCESS && instance_set);
+    destroy_set_layout(instance_inherited, instance_layout, nullptr);
+    assert(reset_pool(instance_inherited, instance_pool, 0) == VK_SUCCESS);
+    inherited_destroy_pool(instance_inherited, instance_pool, nullptr);
+    assert(instance_state.callbacks_under_device_lock == 0);
+    instance_state.lock_probe_device = VK_NULL_HANDLE;
+    destroy_device_api(instance_inherited, nullptr);
+    destroy_instance(inherited_instance, &instance_allocator);
+    assert(instance_state.allocated == instance_state.freed);
+
+    std::puts("PASS Vulkan descriptor pools/sets: maintenance1 quotas, duplicate pool sizes, batch rollback/retry, reset reuse, FREE bit/null frees, borrowed layouts, allocator inheritance and callbacks outside device lock");
+}
+
 static void test_public_linear_images(PFN_vkGetInstanceProcAddr gipa,
     PFN_vkGetDeviceProcAddr gdpa, PFN_vkCreateDevice create_device_api,
     PFN_vkDestroyDevice destroy_device_api, VkInstance instance,
@@ -4375,6 +4665,8 @@ int main()
         instance, physical, device_info);
     test_public_pipeline_layouts(gipa, gdpa, create_device_api, destroy_device_for_memory,
         instance, physical, device_info);
+    test_public_descriptor_pool_lifecycle(gipa, gdpa, create_device_api,
+        destroy_device_for_memory, instance, physical, device_info);
     VkDevice vk_device{};
     queue_info.queueFamilyIndex = 1;
     assert(create_device_api(physical, &device_info, nullptr, &vk_device) ==

@@ -27,6 +27,7 @@
 struct VkInstance_T;
 struct VkDebugUtilsMessengerEXT_T;
 struct VkInstanceDebugUtilsCallback_T;
+struct VkDescriptorPool_T;
 struct VkPhysicalDevice_T {
     VK_LOADER_DATA loader;
     VkInstance_T *instance;
@@ -218,6 +219,43 @@ struct VkPipelineLayout_T {
     VkAllocationCallbacks allocator;
     bool has_explicit_allocator;
 };
+static constexpr size_t osvgpu_descriptor_type_count =
+    static_cast<size_t>(VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT) + 1;
+struct VkDescriptorPool_T {
+    VkDevice_T *owner;
+    VkDescriptorPool_T *next;
+    VkDescriptorSet sets;
+    VkAllocationCallbacks allocator;
+    bool has_explicit_allocator;
+    VkDescriptorPoolCreateFlags flags;
+    uint32_t max_sets;
+    uint32_t allocated_sets;
+    uint64_t capacity[osvgpu_descriptor_type_count];
+    uint64_t used[osvgpu_descriptor_type_count];
+};
+struct VkDescriptorSet_T {
+    VkDevice_T *owner;
+    VkDescriptorPool pool;
+    VkDescriptorSet next;
+    VkDescriptorSetLayoutCreateFlags layout_flags;
+    uint32_t binding_count;
+    VkDescriptorSetLayoutBinding *bindings;
+    uint64_t descriptor_counts[osvgpu_descriptor_type_count];
+};
+struct osvgpu_descriptor_set_layout_snapshot {
+    VkDescriptorSetLayoutCreateFlags flags;
+    uint32_t binding_count;
+    VkDescriptorSetLayoutBinding *bindings;
+    uint64_t descriptor_counts[osvgpu_descriptor_type_count];
+};
+
+static void release_descriptor_layout_snapshots(
+    osvgpu_descriptor_set_layout_snapshot *snapshots, uint32_t count)
+{
+    if (!snapshots) return;
+    for (uint32_t i = 0; i < count; ++i) std::free(snapshots[i].bindings);
+    std::free(snapshots);
+}
 struct VkCommandPool_T {
     VkDevice_T *owner;
     VkCommandPool_T *next;
@@ -274,6 +312,7 @@ struct VkDevice_T {
     VkShaderModule_T *shader_modules;
     VkDescriptorSetLayout_T *descriptor_set_layouts;
     VkPipelineLayout_T *pipeline_layouts;
+    VkDescriptorPool_T *descriptor_pools;
     VkDebugUtilsObjectMetadata_T *debug_utils_metadata;
     bool maintenance1_enabled;
     bool bind_memory2_enabled;
@@ -2429,6 +2468,88 @@ static void release_pipeline_layout(VkPipelineLayout layout,
     free_vulkan_object(layout, allocator);
 }
 
+static bool descriptor_type_index(VkDescriptorType type, size_t &index)
+{
+    switch (type) {
+    case VK_DESCRIPTOR_TYPE_SAMPLER: index = VK_DESCRIPTOR_TYPE_SAMPLER; return true;
+    case VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER:
+        index = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER; return true;
+    case VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE: index = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE; return true;
+    case VK_DESCRIPTOR_TYPE_STORAGE_IMAGE: index = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE; return true;
+    case VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER:
+        index = VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER; return true;
+    case VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER:
+        index = VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER; return true;
+    case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER: index = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER; return true;
+    case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER: index = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER; return true;
+    case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC:
+        index = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC; return true;
+    case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC:
+        index = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC; return true;
+    case VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT:
+        index = VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT; return true;
+    default: return false;
+    }
+}
+
+static bool descriptor_layout_counts(VkDescriptorSetLayout layout,
+    uint64_t *counts)
+{
+    if (!layout || !counts) return false;
+    std::memset(counts, 0, sizeof(uint64_t) * osvgpu_descriptor_type_count);
+    for (uint32_t i = 0; i < layout->binding_count; ++i) {
+        size_t index = 0;
+        const auto &binding = layout->bindings[i];
+        if (!descriptor_type_index(binding.descriptorType, index) ||
+            binding.descriptorCount > UINT64_MAX - counts[index])
+            return false;
+        counts[index] += binding.descriptorCount;
+    }
+    return true;
+}
+
+static VkDescriptorPool find_descriptor_pool(VkDevice device, VkDescriptorPool pool)
+{
+    for (VkDescriptorPool item = device ? device->descriptor_pools : nullptr;
+         item; item = item->next)
+        if (item == pool) return item;
+    return nullptr;
+}
+
+static VkDescriptorSet find_descriptor_set(VkDescriptorPool pool, VkDescriptorSet set)
+{
+    for (VkDescriptorSet item = pool ? pool->sets : nullptr; item; item = item->next)
+        if (item == set) return item;
+    return nullptr;
+}
+
+static void release_descriptor_set(VkDescriptorSet set,
+    const VkAllocationCallbacks &allocator)
+{
+    if (!set) return;
+    free_vulkan_array(set->bindings, allocator);
+    free_vulkan_object(set, allocator);
+}
+
+static void release_descriptor_set_list(VkDescriptorSet sets,
+    const VkAllocationCallbacks &allocator)
+{
+    while (sets) {
+        VkDescriptorSet next = sets->next;
+        release_descriptor_set(sets, allocator);
+        sets = next;
+    }
+}
+
+static void release_descriptor_pool(VkDescriptorPool pool,
+    const VkAllocationCallbacks &pool_allocator,
+    const VkAllocationCallbacks &object_allocator)
+{
+    if (!pool) return;
+    release_descriptor_set_list(pool->sets, pool_allocator);
+    free_vulkan_object(pool, object_allocator);
+}
+
 static bool valid_core_shader_stages(VkShaderStageFlags stages)
 {
     if (stages == VK_SHADER_STAGE_ALL) return true;
@@ -2737,7 +2858,286 @@ static VKAPI_ATTR void VKAPI_CALL destroy_pipeline_layout(VkDevice device,
     release_pipeline_layout(found, destroy_allocator);
 }
 
+
+static VKAPI_ATTR VkResult VKAPI_CALL create_descriptor_pool(VkDevice device,
+    const VkDescriptorPoolCreateInfo *info, const VkAllocationCallbacks *allocator,
+    VkDescriptorPool *out)
+{
+    if (!out) return VK_ERROR_VALIDATION_FAILED;
+    *out = VK_NULL_HANDLE;
+    if (!device || !info || info->sType != VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO ||
+        info->pNext || !layout_allocator_valid(allocator) || !info->maxSets ||
+        (info->poolSizeCount && !info->pPoolSizes) ||
+        (info->flags & ~VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT))
+        return VK_ERROR_VALIDATION_FAILED;
+    for (uint32_t i = 0; i < info->poolSizeCount; ++i) {
+        size_t index = 0;
+        if (!descriptor_type_index(info->pPoolSizes[i].type, index) ||
+            !info->pPoolSizes[i].descriptorCount)
+            return VK_ERROR_VALIDATION_FAILED;
+    }
+
+    const VkAllocationCallbacks effective_allocator =
+        effective_pipeline_cache_allocator(device, allocator);
+    if (!layout_allocator_valid(effective_allocator.pfnAllocation ?
+            &effective_allocator : nullptr))
+        return VK_ERROR_VALIDATION_FAILED;
+    const VkAllocationCallbacks *pool_allocator = effective_allocator.pfnAllocation
+        ? &effective_allocator : nullptr;
+    auto *pool = allocate_vulkan_object<VkDescriptorPool_T>(pool_allocator,
+        VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
+    if (!pool) return VK_ERROR_OUT_OF_HOST_MEMORY;
+    pool->owner = device;
+    pool->allocator = effective_allocator;
+    pool->has_explicit_allocator = allocator != nullptr;
+    pool->flags = info->flags;
+    pool->max_sets = info->maxSets;
+    for (uint32_t i = 0; i < info->poolSizeCount; ++i) {
+        size_t index = 0;
+        (void)descriptor_type_index(info->pPoolSizes[i].type, index);
+        pool->capacity[index] += info->pPoolSizes[i].descriptorCount;
+    }
+    AcquireSRWLockExclusive(&device->sync_lock);
+    pool->next = device->descriptor_pools;
+    device->descriptor_pools = pool;
+    ReleaseSRWLockExclusive(&device->sync_lock);
+    *out = pool;
+    return VK_SUCCESS;
+}
+
+static VKAPI_ATTR void VKAPI_CALL destroy_descriptor_pool(VkDevice device,
+    VkDescriptorPool pool, const VkAllocationCallbacks *allocator)
+{
+    if (!device || !pool) return;
+    AcquireSRWLockExclusive(&device->sync_lock);
+    VkDescriptorPool found = find_descriptor_pool(device, pool);
+    if (!found || !layout_destroy_allocator_valid(found->has_explicit_allocator,
+            allocator)) {
+        ReleaseSRWLockExclusive(&device->sync_lock);
+        return;
+    }
+    auto **link = &device->descriptor_pools;
+    while (*link != found) link = &(*link)->next;
+    *link = found->next;
+    VkDescriptorSet sets = found->sets;
+    found->sets = nullptr;
+    const VkAllocationCallbacks set_allocator = found->allocator;
+    const VkAllocationCallbacks object_allocator = allocator ? *allocator : found->allocator;
+    ReleaseSRWLockExclusive(&device->sync_lock);
+    found->sets = sets;
+    release_descriptor_pool(found, set_allocator, object_allocator);
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL reset_descriptor_pool(VkDevice device,
+    VkDescriptorPool pool, VkDescriptorPoolResetFlags flags)
+{
+    if (!device || flags) return VK_ERROR_VALIDATION_FAILED;
+    AcquireSRWLockExclusive(&device->sync_lock);
+    VkDescriptorPool found = find_descriptor_pool(device, pool);
+    if (!found) {
+        ReleaseSRWLockExclusive(&device->sync_lock);
+        return VK_ERROR_VALIDATION_FAILED;
+    }
+    VkDescriptorSet sets = found->sets;
+    found->sets = nullptr;
+    found->allocated_sets = 0;
+    std::memset(found->used, 0, sizeof(found->used));
+    const VkAllocationCallbacks set_allocator = found->allocator;
+    ReleaseSRWLockExclusive(&device->sync_lock);
+    release_descriptor_set_list(sets, set_allocator);
+    return VK_SUCCESS;
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL allocate_descriptor_sets(VkDevice device,
+    const VkDescriptorSetAllocateInfo *info, VkDescriptorSet *out_sets)
+{
+    if (!info || !out_sets) return VK_ERROR_VALIDATION_FAILED;
+    for (uint32_t i = 0; i < info->descriptorSetCount; ++i)
+        out_sets[i] = VK_NULL_HANDLE;
+    if (!device || info->sType != VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO ||
+        info->pNext || !info->descriptorSetCount || !info->pSetLayouts)
+        return VK_ERROR_VALIDATION_FAILED;
+
+    if (info->descriptorSetCount > SIZE_MAX /
+        sizeof(osvgpu_descriptor_set_layout_snapshot))
+        return VK_ERROR_OUT_OF_HOST_MEMORY;
+    auto *snapshots = static_cast<osvgpu_descriptor_set_layout_snapshot *>(
+        std::calloc(info->descriptorSetCount,
+            sizeof(osvgpu_descriptor_set_layout_snapshot)));
+    if (!snapshots) return VK_ERROR_OUT_OF_HOST_MEMORY;
+
+    uint64_t requested[osvgpu_descriptor_type_count]{};
+    AcquireSRWLockExclusive(&device->sync_lock);
+    VkDescriptorPool pool = find_descriptor_pool(device, info->descriptorPool);
+    if (!pool) {
+        ReleaseSRWLockExclusive(&device->sync_lock);
+        release_descriptor_layout_snapshots(snapshots, info->descriptorSetCount);
+        return VK_ERROR_VALIDATION_FAILED;
+    }
+    for (uint32_t i = 0; i < info->descriptorSetCount; ++i) {
+        VkDescriptorSetLayout layout = find_descriptor_set_layout(device,
+            info->pSetLayouts[i]);
+        auto &snapshot = snapshots[i];
+        if (!layout || !descriptor_layout_counts(layout, snapshot.descriptor_counts)) {
+            ReleaseSRWLockExclusive(&device->sync_lock);
+            release_descriptor_layout_snapshots(snapshots, info->descriptorSetCount);
+            return VK_ERROR_VALIDATION_FAILED;
+        }
+        snapshot.flags = layout->flags;
+        snapshot.binding_count = layout->binding_count;
+        if (snapshot.binding_count) {
+            snapshot.bindings = static_cast<VkDescriptorSetLayoutBinding *>(
+                std::malloc(sizeof(*snapshot.bindings) * snapshot.binding_count));
+            if (!snapshot.bindings) {
+                ReleaseSRWLockExclusive(&device->sync_lock);
+                release_descriptor_layout_snapshots(snapshots, info->descriptorSetCount);
+                return VK_ERROR_OUT_OF_HOST_MEMORY;
+            }
+            std::memcpy(snapshot.bindings, layout->bindings,
+                sizeof(*snapshot.bindings) * snapshot.binding_count);
+        }
+        for (size_t type = 0; type < osvgpu_descriptor_type_count; ++type) {
+            if (snapshot.descriptor_counts[type] > UINT64_MAX - requested[type]) {
+                ReleaseSRWLockExclusive(&device->sync_lock);
+                release_descriptor_layout_snapshots(snapshots,
+                    info->descriptorSetCount);
+                return VK_ERROR_OUT_OF_POOL_MEMORY;
+            }
+            requested[type] += snapshot.descriptor_counts[type];
+        }
+    }
+    if (static_cast<uint64_t>(pool->allocated_sets) + info->descriptorSetCount >
+        pool->max_sets) {
+        ReleaseSRWLockExclusive(&device->sync_lock);
+        release_descriptor_layout_snapshots(snapshots, info->descriptorSetCount);
+        return VK_ERROR_OUT_OF_POOL_MEMORY;
+    }
+    for (size_t type = 0; type < osvgpu_descriptor_type_count; ++type) {
+        if (requested[type] > pool->capacity[type] ||
+            pool->used[type] > pool->capacity[type] - requested[type]) {
+            ReleaseSRWLockExclusive(&device->sync_lock);
+            release_descriptor_layout_snapshots(snapshots, info->descriptorSetCount);
+            return VK_ERROR_OUT_OF_POOL_MEMORY;
+        }
+    }
+
+    const VkAllocationCallbacks set_allocator = pool->allocator;
+    const VkAllocationCallbacks *set_allocator_ptr = set_allocator.pfnAllocation
+        ? &set_allocator : nullptr;
+    // Reserve quotas before invoking application callbacks. Vulkan externally
+    // synchronizes calls that access this pool; the reservation also keeps
+    // accounting valid while object storage is built without sync_lock.
+    pool->allocated_sets += info->descriptorSetCount;
+    for (size_t type = 0; type < osvgpu_descriptor_type_count; ++type)
+        pool->used[type] += requested[type];
+    ReleaseSRWLockExclusive(&device->sync_lock);
+
+    VkDescriptorSet created = nullptr, tail = nullptr;
+    VkResult allocation_result = VK_SUCCESS;
+    for (uint32_t i = 0; i < info->descriptorSetCount; ++i) {
+        const auto &snapshot = snapshots[i];
+        auto *set = allocate_vulkan_object<VkDescriptorSet_T>(set_allocator_ptr,
+            VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
+        if (!set) {
+            allocation_result = VK_ERROR_OUT_OF_HOST_MEMORY;
+            break;
+        }
+        if (snapshot.binding_count) {
+            set->bindings = allocate_vulkan_array<VkDescriptorSetLayoutBinding>(
+                set_allocator_ptr, snapshot.binding_count);
+            if (!set->bindings) {
+                free_vulkan_object(set, set_allocator);
+                allocation_result = VK_ERROR_OUT_OF_HOST_MEMORY;
+                break;
+            }
+            std::memcpy(set->bindings, snapshot.bindings,
+                sizeof(*set->bindings) * snapshot.binding_count);
+        }
+        set->owner = device;
+        set->pool = pool;
+        set->layout_flags = snapshot.flags;
+        set->binding_count = snapshot.binding_count;
+        std::memcpy(set->descriptor_counts, snapshot.descriptor_counts,
+            sizeof(set->descriptor_counts));
+        if (tail) tail->next = set;
+        else created = set;
+        tail = set;
+    }
+
+    if (allocation_result != VK_SUCCESS) {
+        release_descriptor_set_list(created, set_allocator);
+        AcquireSRWLockExclusive(&device->sync_lock);
+        pool->allocated_sets -= info->descriptorSetCount;
+        for (size_t type = 0; type < osvgpu_descriptor_type_count; ++type)
+            pool->used[type] -= requested[type];
+        ReleaseSRWLockExclusive(&device->sync_lock);
+        release_descriptor_layout_snapshots(snapshots, info->descriptorSetCount);
+        return allocation_result;
+    }
+
+    AcquireSRWLockExclusive(&device->sync_lock);
+    tail->next = pool->sets;
+    pool->sets = created;
+    ReleaseSRWLockExclusive(&device->sync_lock);
+    VkDescriptorSet set = created;
+    for (uint32_t i = 0; i < info->descriptorSetCount; ++i) {
+        out_sets[i] = set;
+        set = set->next;
+    }
+    release_descriptor_layout_snapshots(snapshots, info->descriptorSetCount);
+    return VK_SUCCESS;
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL free_descriptor_sets(VkDevice device,
+    VkDescriptorPool pool, uint32_t set_count, const VkDescriptorSet *sets)
+{
+    if (!device || !set_count || !sets) return VK_ERROR_VALIDATION_FAILED;
+    AcquireSRWLockExclusive(&device->sync_lock);
+    VkDescriptorPool found = find_descriptor_pool(device, pool);
+    if (!found || !(found->flags & VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT)) {
+        ReleaseSRWLockExclusive(&device->sync_lock);
+        return VK_ERROR_VALIDATION_FAILED;
+    }
+    for (uint32_t i = 0; i < set_count; ++i) {
+        if (sets[i] && !find_descriptor_set(found, sets[i])) {
+            ReleaseSRWLockExclusive(&device->sync_lock);
+            return VK_ERROR_VALIDATION_FAILED;
+        }
+    }
+    VkDescriptorSet released = nullptr, tail = nullptr;
+    for (uint32_t i = 0; i < set_count; ++i) {
+        VkDescriptorSet set = sets[i];
+        if (!set) continue;
+        bool duplicate = false;
+        for (uint32_t j = 0; j < i; ++j)
+            if (sets[j] == set) { duplicate = true; break; }
+        if (duplicate) continue;
+        auto **link = &found->sets;
+        while (*link && *link != set) link = &(*link)->next;
+        if (!*link) continue;
+        *link = set->next;
+        set->next = nullptr;
+        if (found->allocated_sets) --found->allocated_sets;
+        for (size_t type = 0; type < osvgpu_descriptor_type_count; ++type)
+            found->used[type] -= set->descriptor_counts[type];
+        if (tail) tail->next = set;
+        else released = set;
+        tail = set;
+    }
+    const VkAllocationCallbacks set_allocator = found->allocator;
+    ReleaseSRWLockExclusive(&device->sync_lock);
+    release_descriptor_set_list(released, set_allocator);
+    return VK_SUCCESS;
+}
+
 #ifdef OSVGPU_WDDM_FIXTURE
+extern "C" bool osvgpu_vulkan_fixture_device_lock_available(VkDevice device)
+{
+    if (!device || !TryAcquireSRWLockExclusive(&device->sync_lock)) return false;
+    ReleaseSRWLockExclusive(&device->sync_lock);
+    return true;
+}
+
 extern "C" bool osvgpu_vulkan_fixture_pipeline_layout_state(
     VkDevice device, VkPipelineLayout layout, uint32_t expected_sets,
     const VkDescriptorSetLayoutBinding *binding, uint32_t expected_ranges,
@@ -4678,11 +5078,18 @@ static VKAPI_ATTR void VKAPI_CALL destroy_device(VkDevice device,
 {
     if (!device) return;
     AcquireSRWLockExclusive(&device->sync_lock);
+    VkDescriptorPool descriptor_pools = device->descriptor_pools;
     VkPipelineLayout pipeline_layouts = device->pipeline_layouts;
     VkDescriptorSetLayout descriptor_set_layouts = device->descriptor_set_layouts;
+    device->descriptor_pools = nullptr;
     device->pipeline_layouts = nullptr;
     device->descriptor_set_layouts = nullptr;
     ReleaseSRWLockExclusive(&device->sync_lock);
+    while (descriptor_pools) {
+        VkDescriptorPool pool = descriptor_pools;
+        descriptor_pools = pool->next;
+        release_descriptor_pool(pool, pool->allocator, pool->allocator);
+    }
     while (pipeline_layouts) {
         VkPipelineLayout layout = pipeline_layouts;
         pipeline_layouts = layout->next;
@@ -4995,6 +5402,16 @@ static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL get_device_proc_addr(
         return reinterpret_cast<PFN_vkVoidFunction>(create_pipeline_layout);
     if (!std::strcmp(name, "vkDestroyPipelineLayout"))
         return reinterpret_cast<PFN_vkVoidFunction>(destroy_pipeline_layout);
+    if (!std::strcmp(name, "vkCreateDescriptorPool"))
+        return reinterpret_cast<PFN_vkVoidFunction>(create_descriptor_pool);
+    if (!std::strcmp(name, "vkDestroyDescriptorPool"))
+        return reinterpret_cast<PFN_vkVoidFunction>(destroy_descriptor_pool);
+    if (!std::strcmp(name, "vkResetDescriptorPool"))
+        return reinterpret_cast<PFN_vkVoidFunction>(reset_descriptor_pool);
+    if (!std::strcmp(name, "vkAllocateDescriptorSets"))
+        return reinterpret_cast<PFN_vkVoidFunction>(allocate_descriptor_sets);
+    if (!std::strcmp(name, "vkFreeDescriptorSets"))
+        return reinterpret_cast<PFN_vkVoidFunction>(free_descriptor_sets);
     if (!std::strcmp(name, "vkCreateImage"))
         return reinterpret_cast<PFN_vkVoidFunction>(create_image);
     if (!std::strcmp(name, "vkDestroyImage"))
@@ -5195,6 +5612,11 @@ vk_icdGetInstanceProcAddr(VkInstance instance, const char *name)
     PROC(vkDestroyDescriptorSetLayout, destroy_descriptor_set_layout);
     PROC(vkCreatePipelineLayout, create_pipeline_layout);
     PROC(vkDestroyPipelineLayout, destroy_pipeline_layout);
+    PROC(vkCreateDescriptorPool, create_descriptor_pool);
+    PROC(vkDestroyDescriptorPool, destroy_descriptor_pool);
+    PROC(vkResetDescriptorPool, reset_descriptor_pool);
+    PROC(vkAllocateDescriptorSets, allocate_descriptor_sets);
+    PROC(vkFreeDescriptorSets, free_descriptor_sets);
     PROC(vkCreateImage, create_image);
     PROC(vkDestroyImage, destroy_image);
     PROC(vkGetImageMemoryRequirements, get_image_memory_requirements);
