@@ -1,3 +1,13 @@
+## Vulkan · fixture timeline FIFO predecessor waits
+
+Commit timestamp: 2026-11-26T10:15:00+02:00 · code commit `e481be2207c1b64b4fa8b9584a5c54c4a9e7a080`
+
+The WDDM fixture rejects a later lower signal when an earlier pending wait exists, both across pending submissions and within earlier candidate batches. It checks fence and allocation rollback, then demonstrates host unblocking and FIFO retirement. Strict current-source production ICD, WDDM fixture and direct ICD builds passed; both private Wine replays exited zero.
+
+Scope is timeline-only fixture submissions without command buffers. Production timeline scheduling and exposure are unchanged; public `vkQueueSubmit` remains Blocked because physical-device enumeration is zero. No native guest or GPU qualification is claimed.
+
+Approved patch SHA-256 `3ddcdf19ab38932e6a16be0d8cfedb03dcf566c8116db9123d1e5e0b866ee528`; independent review `vulkan-review-timeline-fifo-3ddcdf19` (approved). Evidence: [fixture timeline FIFO](./evidence.html#vulkan-timeline-fifo-3ddcdf19). Run: `/root/.t3/worktrees/vgpu-drivers/tmp/runs/merger/sprint-timeline-fifo-05-merge-01`.
+
 ## Vulkan · push descriptor layout compatibility fixture
 
 Commit timestamp: 2026-11-26T10:01:35+02:00 · evidence-only update for code commit `9c1884c5`
