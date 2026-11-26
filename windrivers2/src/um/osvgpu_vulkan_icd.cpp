@@ -534,6 +534,7 @@ struct VkDevice_T {
     bool memory_requirements2_enabled;
     bool timeline_semaphore_extension_enabled;
     bool timeline_semaphore_enabled;
+    bool device_memory_requirements_fixture_enabled;
     SRWLOCK sync_lock;
     CONDITION_VARIABLE sync_changed;
     bool queue_busy;
@@ -4827,24 +4828,24 @@ extern "C" bool osvgpu_vulkan_fixture_pipeline_layout_state(
 }
 #endif
 
+static constexpr VkBufferUsageFlags supported_buffer_usage =
+    VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT
+#ifdef OSVGPU_WDDM_FIXTURE
+    | VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT
+#endif
+    ;
+
 static VKAPI_ATTR VkResult VKAPI_CALL create_buffer(VkDevice device,
     const VkBufferCreateInfo *info, const VkAllocationCallbacks *allocator, VkBuffer *out)
 {
     if (!out) return VK_ERROR_INITIALIZATION_FAILED;
     *out = VK_NULL_HANDLE;
     VkDeviceSize requirements_size = 0;
-    const VkBufferUsageFlags supported = VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
-        VK_BUFFER_USAGE_TRANSFER_DST_BIT;
-#ifdef OSVGPU_WDDM_FIXTURE
-    const VkBufferUsageFlags fixture_texel_usage = VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT;
-#else
-    const VkBufferUsageFlags fixture_texel_usage = 0;
-#endif
     if (!device || !info || info->sType != VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO ||
         info->pNext || info->flags || !valid_object_allocator(allocator) ||
         info->sharingMode != VK_SHARING_MODE_EXCLUSIVE || info->queueFamilyIndexCount ||
         info->pQueueFamilyIndices || !info->usage ||
-        (info->usage & ~(supported | fixture_texel_usage)))
+        (info->usage & ~supported_buffer_usage))
         return VK_ERROR_FEATURE_NOT_PRESENT;
     if (!round_buffer_requirements(info->size, requirements_size))
         return VK_ERROR_OUT_OF_DEVICE_MEMORY;
@@ -5068,6 +5069,71 @@ static VKAPI_ATTR void VKAPI_CALL get_image_memory_requirements(VkDevice device,
     out->alignment = osvgpu_page_bytes;
     out->memoryTypeBits = 1u;
 }
+
+#ifdef OSVGPU_DEVICE_MEMORY_REQUIREMENTS_FIXTURE
+static VKAPI_ATTR void VKAPI_CALL get_device_buffer_memory_requirements(
+    VkDevice device, const VkDeviceBufferMemoryRequirements *info,
+    VkMemoryRequirements2 *out)
+{
+    if (!out) return;
+    out->memoryRequirements = {};
+    if (!device || !device->device_memory_requirements_fixture_enabled || !info || info->sType !=
+        VK_STRUCTURE_TYPE_DEVICE_BUFFER_MEMORY_REQUIREMENTS || info->pNext ||
+        !info->pCreateInfo || info->pCreateInfo->sType !=
+        VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO || info->pCreateInfo->pNext ||
+        info->pCreateInfo->flags ||
+        info->pCreateInfo->sharingMode != VK_SHARING_MODE_EXCLUSIVE ||
+        info->pCreateInfo->queueFamilyIndexCount || info->pCreateInfo->pQueueFamilyIndices ||
+        !info->pCreateInfo->usage || (info->pCreateInfo->usage &
+        ~supported_buffer_usage)) return;
+    VkDeviceSize rounded = 0;
+    if (!round_buffer_requirements(info->pCreateInfo->size, rounded)) return;
+    out->memoryRequirements = {rounded, osvgpu_page_bytes, 1u};
+    for (auto *chain = static_cast<const VkBaseInStructure *>(out->pNext); chain;
+         chain = chain->pNext) {
+        if (chain->sType == VK_STRUCTURE_TYPE_MEMORY_DEDICATED_REQUIREMENTS) {
+            auto *dedicated = reinterpret_cast<VkMemoryDedicatedRequirements *>(
+                const_cast<VkBaseInStructure *>(chain));
+            dedicated->prefersDedicatedAllocation = VK_FALSE;
+            dedicated->requiresDedicatedAllocation = VK_FALSE;
+        }
+    }
+}
+
+static VKAPI_ATTR void VKAPI_CALL get_device_image_memory_requirements(
+    VkDevice device, const VkDeviceImageMemoryRequirements *info,
+    VkMemoryRequirements2 *out)
+{
+    if (!out) return;
+    out->memoryRequirements = {};
+    if (!device || !device->device_memory_requirements_fixture_enabled ||
+        !device->maintenance1_enabled || !info || info->sType !=
+        VK_STRUCTURE_TYPE_DEVICE_IMAGE_MEMORY_REQUIREMENTS || info->pNext ||
+        !info->pCreateInfo || info->pCreateInfo->sType != VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO ||
+        info->pCreateInfo->pNext || info->planeAspect) return;
+    const VkImageCreateInfo &create = *info->pCreateInfo;
+    if (create.flags || create.format != VK_FORMAT_R8_UNORM ||
+        (create.imageType != VK_IMAGE_TYPE_1D && create.imageType != VK_IMAGE_TYPE_2D) ||
+        create.tiling != VK_IMAGE_TILING_LINEAR || !create.usage ||
+        (create.usage & ~supported_image_usage) || create.mipLevels != 1 ||
+        create.arrayLayers != 1 || create.samples != VK_SAMPLE_COUNT_1_BIT ||
+        create.sharingMode != VK_SHARING_MODE_EXCLUSIVE || create.queueFamilyIndexCount ||
+        create.pQueueFamilyIndices || (create.initialLayout != VK_IMAGE_LAYOUT_UNDEFINED &&
+        create.initialLayout != VK_IMAGE_LAYOUT_PREINITIALIZED)) return;
+    VkDeviceSize size = 0, rounded = 0;
+    if (!image_storage_requirements(create, size, rounded)) return;
+    out->memoryRequirements = {rounded, osvgpu_page_bytes, 1u};
+    for (auto *chain = static_cast<const VkBaseInStructure *>(out->pNext); chain;
+         chain = chain->pNext) {
+        if (chain->sType == VK_STRUCTURE_TYPE_MEMORY_DEDICATED_REQUIREMENTS) {
+            auto *dedicated = reinterpret_cast<VkMemoryDedicatedRequirements *>(
+                const_cast<VkBaseInStructure *>(chain));
+            dedicated->prefersDedicatedAllocation = VK_FALSE;
+            dedicated->requiresDedicatedAllocation = VK_FALSE;
+        }
+    }
+}
+#endif
 
 static VKAPI_ATTR VkResult VKAPI_CALL bind_buffer_memory(VkDevice, VkBuffer,
     VkDeviceMemory, VkDeviceSize);
@@ -7334,6 +7400,8 @@ static VKAPI_ATTR VkResult VKAPI_CALL create_device(
     device->timeline_semaphore_extension_enabled = timeline_extension_enabled;
     device->timeline_semaphore_enabled = timeline_extension_enabled && timeline_feature_enabled;
 #endif
+    device->device_memory_requirements_fixture_enabled =
+        memory_requirements2_enabled && maintenance1_enabled;
     if (allocator) device->allocator = *allocator;
     if (!retain_transfer_module()) {
         destroy_device(device, allocator);
@@ -7605,6 +7673,20 @@ static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL get_device_proc_addr(
         return reinterpret_cast<PFN_vkVoidFunction>(destroy_image_view);
     if (!std::strcmp(name, "vkGetImageMemoryRequirements"))
         return reinterpret_cast<PFN_vkVoidFunction>(get_image_memory_requirements);
+#ifdef OSVGPU_DEVICE_MEMORY_REQUIREMENTS_FIXTURE
+    if (!std::strcmp(name, "vkGetDeviceBufferMemoryRequirements"))
+        return device->device_memory_requirements_fixture_enabled ?
+            reinterpret_cast<PFN_vkVoidFunction>(get_device_buffer_memory_requirements) : nullptr;
+    if (!std::strcmp(name, "vkGetDeviceBufferMemoryRequirementsKHR"))
+        return device->device_memory_requirements_fixture_enabled ?
+            reinterpret_cast<PFN_vkVoidFunction>(get_device_buffer_memory_requirements) : nullptr;
+    if (!std::strcmp(name, "vkGetDeviceImageMemoryRequirements"))
+        return device->device_memory_requirements_fixture_enabled ?
+            reinterpret_cast<PFN_vkVoidFunction>(get_device_image_memory_requirements) : nullptr;
+    if (!std::strcmp(name, "vkGetDeviceImageMemoryRequirementsKHR"))
+        return device->device_memory_requirements_fixture_enabled ?
+            reinterpret_cast<PFN_vkVoidFunction>(get_device_image_memory_requirements) : nullptr;
+#endif
     if (!std::strcmp(name, "vkBindImageMemory"))
         return reinterpret_cast<PFN_vkVoidFunction>(bind_image_memory);
     if (!std::strcmp(name, "vkGetBufferMemoryRequirements2KHR"))
