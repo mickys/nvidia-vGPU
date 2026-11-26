@@ -1,3 +1,13 @@
+## Vulkan · private compute pipeline lifetime fixture
+
+Code commit: `80a3039f32b7b4ce03201b192c444fb73f2a4843` · 2026-11-26T20:29:09+02:00. Approved patch SHA-256: `771a6cdd53a68938d88187ab1b37bf650d9c77319d8b3ba13f1f31120687b764`. Independent review `vulkan-review-compute-lifetime-771a6cdd` approved the exact replacement.
+
+Strict WDDM fixture, direct ICD fixture, production ICD and compiler-backed pipeline builds passed with `-Wall -Wextra -Werror`; controlled WDDM, direct-loader and compiler-backed Wine replays exited zero using hash-verified compiler inputs and a real SPIR-V specimen. The test checks partial batch success, unsupported specialization/base-pipeline inputs, allocation-failure cleanup, and compiled-program lifetime after destruction of the source shader module.
+
+Fixture evidence only. Production compute pipeline and dispatch entry points remain gated; the ICD exposes zero physical devices. No compute queue, GPU execution, public compute capability or native completion is claimed. The `vkCreateComputePipelines` catalog status remains Blocked.
+
+Evidence: `./evidence.html#vulkan-compute-pipeline-lifetime-80a3039f`; qualification: `../tmp/runs/merger/sprint-compute-pipeline-lifetime-publish-01/`.
+
 ## Vulkan · private Ada QMD completion encoder
 
 Code commit: `e77dd4f9f551d29ba0bc0e5a1cad08513568ff92` · 2026-11-26T16:59:23+02:00. Approved patch SHA-256: `f1d799241357aa7a20464b5f9b70f0507809b99758d70383a2e457a08d2947db`. Independent review `vulkan-review-qmd-completion-f1d79924` approved the encoder and native C tests. The strict native C11 target passed with `-O2 -Wall -Wextra -Werror`.

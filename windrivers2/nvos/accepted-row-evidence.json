@@ -1700,6 +1700,11 @@
       "api": "Vulkan",
       "name": "vkCmdBlitImage2KHR",
       "description": "The controlled WDDM fixture exercises CPU-backed R8_UNORM nearest blits through the legacy, core2 and KHR2 fixture entry points. It verifies scaling and flips, non-integral downscale, disjoint same-image regions, shared-backing overlap rejection and byte guards. Strict current-source production ICD, WDDM fixture and direct ICD builds passed; both private Wine replays exited zero. Fixture-only evidence: production dispatch and native GPU blit qualification remain open. The public API row remains Blocked because the ICD exposes zero physical devices. Code commit 498cab5471fee0d69045b9f145118c0e4856e01c at 2026-11-26T11:02:01+02:00; approved patch SHA-256 8e6fa3c9866bf0068f540412fc83e66091a2c9fceaa6519c1aae2ca20e00acf0; independent review vulkan-review-blit-rebase-8e6fa3c9 (approved). Evidence: ./evidence.html#vulkan-image-blit-fixture-498cab5."
+    },
+    {
+      "api": "Vulkan",
+      "name": "vkCreateComputePipelines",
+      "description": "A private WDDM fixture passed strict Windows builds and compiler-backed Wine replay for bounded compute-pipeline lifetime handling. It exercises real shader-module create/destroy, partial batch success, unsupported specialization/base-pipeline inputs, pipeline-allocation failure cleanup, and compiled-program retention after source shader destruction. Compute pipeline and dispatch entry points remain unavailable in the production ICD; the ICD still enumerates zero physical devices. No GPU execution or native completion is qualified."
     }
   ]
 }
