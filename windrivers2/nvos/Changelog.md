@@ -1909,3 +1909,14 @@ Strict production ICD, WDDM fixture and direct ICD builds passed with `-Wall -We
 Fixture coverage only; public host image copy capability and dispatch remain gated. The related catalog rows remain Unassessed. No native guest or GPU qualification is claimed.
 
 Evidence: `./evidence.html#vulkan-host-image-dst-overlap-cf52e1e4`; logs: `../tmp/runs/merger/sprint-host-image-dst-overlap-merge-01/`.
+
+
+## Vulkan · private Queue Submit 2 adapters
+
+Code commit: `59f10a7c21dd67217b43ea7aa6c976996eccff7e` · 2026-11-26T15:40:22+02:00. Approved patch SHA-256: `e0e67cad0466a0ff1a080b08e66a1e6ce53203aa200f2eed71fe2bff7892c4da`. Independent review `vulkan-review-submit2-private-e0e67cad` approved the exact patch.
+
+Strict production ICD, WDDM fixture and direct ICD builds passed with `-Wall -Wextra -Werror`; both private Wine replays passed. Private core/KHR adapters translate the supported fixture subset into owned legacy/timeline arrays and call the unchanged `queue_submit` ownership path. Eight injected translation-allocation failures left fence, semaphore and destination state unchanged before retry.
+
+Public Submit2 proc lookup remains absent, synchronization2 reports false, and the extension remains unadvertised. Public command rows remain Blocked; extension and feature rows remain Unassessed. No public sync2 capability or conformance is claimed. The review did not include a deterministic parked-translation concurrency test.
+
+Evidence: `./evidence.html#vulkan-submit2-private-59f10a7c`; logs: `../tmp/runs/merger/sprint-submit2-private-merge-01/`.
