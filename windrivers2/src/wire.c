@@ -1440,6 +1440,44 @@ int osvgpu_encode_alloc_channel(uint8_t *dst, size_t dst_bytes,
     return OSVGPU_OK;
 }
 
+int osvgpu_encode_alloc_compute_channel(uint8_t *dst, size_t dst_bytes,
+    const osvgpu_alloc_channel *channel, uint32_t sequence)
+{
+    uint8_t *payload;
+    if (!dst || !channel) return OSVGPU_ERR_ARGUMENT;
+    if (channel->h_client != 0xc1d00001u ||
+        channel->h_parent != OSVGPU_TSG_H_OBJECT ||
+        channel->h_object != OSVGPU_COMPUTE_CHANNEL_H_OBJECT ||
+        channel->h_class != OSVGPU_AMPERE_CHANNEL_GPFIFO_A ||
+        channel->h_object_error != OSVGPU_NOTIFIER_H_CTX ||
+        channel->h_context_share != OSVGPU_CTXSHARE_H_OBJECT ||
+        channel->h_userd != OSVGPU_COMPUTE_USERD_H_MEMORY ||
+        channel->engine_type != OSVGPU_ENGINE_TYPE_GRAPHICS)
+        return OSVGPU_ERR_FORMAT;
+    if (!channel->gp_fifo_offset ||
+        (channel->gp_fifo_offset & (OSVGPU_PAGE_BYTES - 1u)) ||
+        channel->gp_fifo_entries != OSVGPU_CHANNEL_ENTRIES ||
+        channel->flags != OSVGPU_CHANNEL_FLAGS)
+        return OSVGPU_ERR_RANGE;
+    if (dst_bytes < OSVGPU_CHANNEL_MESSAGE) return OSVGPU_ERR_RANGE;
+    memset(dst, 0, OSVGPU_CHANNEL_MESSAGE);
+    osvgpu_header_write(dst, OSVGPU_FN_ALLOC_CHANNEL_DMA,
+        OSVGPU_CHANNEL_MESSAGE, sequence);
+    payload = dst + OSVGPU_RPC_HEADER_BYTES;
+    put_u32(payload + 0x00, channel->h_client);
+    put_u32(payload + 0x04, channel->h_parent);
+    put_u32(payload + 0x08, channel->h_object);
+    put_u32(payload + 0x0c, channel->h_class);
+    put_u32(payload + 0x18, channel->h_object_error);
+    put_u64(payload + 0x20, channel->gp_fifo_offset);
+    put_u32(payload + 0x28, channel->gp_fifo_entries);
+    put_u32(payload + 0x2c, channel->flags);
+    put_u32(payload + 0x30, channel->h_context_share);
+    put_u32(payload + 0x38, channel->h_userd);
+    put_u32(payload + 0x48, channel->engine_type);
+    return OSVGPU_OK;
+}
+
 int osvgpu_encode_alloc_ce_channel(uint8_t *dst, size_t dst_bytes,
                                    const osvgpu_alloc_channel *channel,
                                    uint32_t sequence)
@@ -1509,6 +1547,27 @@ int osvgpu_encode_schedule(uint8_t *dst, size_t dst_bytes,
     return OSVGPU_OK;
 }
 
+int osvgpu_encode_compute_schedule(uint8_t *dst, size_t dst_bytes,
+    const osvgpu_schedule *sched, uint32_t sequence)
+{
+    uint8_t *payload;
+    if (!dst || !sched) return OSVGPU_ERR_ARGUMENT;
+    if (sched->h_client != 0xc1d00001u ||
+        sched->h_object != OSVGPU_COMPUTE_CHANNEL_H_OBJECT ||
+        sched->cmd != OSVGPU_CTRL_CMD_GPFIFO_SCHEDULE || sched->b_enable > 1u)
+        return OSVGPU_ERR_FORMAT;
+    if (dst_bytes < OSVGPU_SCHEDULE_MESSAGE) return OSVGPU_ERR_RANGE;
+    memset(dst, 0, OSVGPU_SCHEDULE_MESSAGE);
+    osvgpu_header_write(dst, OSVGPU_FN_CTRL_GPFIFO_SCHEDULE,
+        OSVGPU_SCHEDULE_MESSAGE, sequence);
+    payload = dst + OSVGPU_RPC_HEADER_BYTES;
+    put_u32(payload + 0x00, sched->h_client);
+    put_u32(payload + 0x04, sched->h_object);
+    put_u32(payload + 0x08, sched->cmd);
+    payload[0x0c] = (uint8_t)sched->b_enable;
+    return OSVGPU_OK;
+}
+
 int osvgpu_encode_ce_schedule(uint8_t *dst, size_t dst_bytes,
                               const osvgpu_schedule *sched, uint32_t sequence)
 {
@@ -1552,6 +1611,24 @@ int osvgpu_encode_work_token(uint8_t *dst, size_t dst_bytes,
     memset(dst, 0, OSVGPU_TOKEN_MESSAGE);
     osvgpu_header_write(dst, OSVGPU_FN_CTRL_GET_WORK_SUBMIT_TOKEN,
                         OSVGPU_TOKEN_MESSAGE, sequence);
+    payload = dst + OSVGPU_RPC_HEADER_BYTES;
+    put_u32(payload + 0x00, token->h_client);
+    put_u32(payload + 0x04, token->h_object);
+    return OSVGPU_OK;
+}
+
+int osvgpu_encode_compute_work_token(uint8_t *dst, size_t dst_bytes,
+    const osvgpu_work_token *token, uint32_t sequence)
+{
+    uint8_t *payload;
+    if (!dst || !token) return OSVGPU_ERR_ARGUMENT;
+    if (token->h_client != 0xc1d00001u ||
+        token->h_object != OSVGPU_COMPUTE_CHANNEL_H_OBJECT)
+        return OSVGPU_ERR_FORMAT;
+    if (dst_bytes < OSVGPU_TOKEN_MESSAGE) return OSVGPU_ERR_RANGE;
+    memset(dst, 0, OSVGPU_TOKEN_MESSAGE);
+    osvgpu_header_write(dst, OSVGPU_FN_CTRL_GET_WORK_SUBMIT_TOKEN,
+        OSVGPU_TOKEN_MESSAGE, sequence);
     payload = dst + OSVGPU_RPC_HEADER_BYTES;
     put_u32(payload + 0x00, token->h_client);
     put_u32(payload + 0x04, token->h_object);
@@ -2178,6 +2255,30 @@ int osvgpu_encode_alloc_gr(uint8_t *dst, size_t dst_bytes,
     put_u32(payload + 0x1c, gr->flags);
     put_u32(payload + 0x20, gr->size);
     put_u32(payload + 0x24, gr->caps);
+    return OSVGPU_OK;
+}
+
+int osvgpu_encode_alloc_compute_class(uint8_t *dst, size_t dst_bytes,
+    uint32_t h_client, uint32_t h_parent, uint32_t h_object,
+    uint32_t sequence)
+{
+    uint8_t *payload;
+    if (!dst) return OSVGPU_ERR_ARGUMENT;
+    if (h_client != 0xc1d00001u ||
+        h_parent != OSVGPU_COMPUTE_CHANNEL_H_OBJECT ||
+        h_object != OSVGPU_COMPUTE_CLASS_H_OBJECT)
+        return OSVGPU_ERR_FORMAT;
+    if (dst_bytes < OSVGPU_ALLOC_OBJECT_MESSAGE) return OSVGPU_ERR_RANGE;
+    memset(dst, 0, OSVGPU_ALLOC_OBJECT_MESSAGE);
+    osvgpu_header_write(dst, OSVGPU_FN_ALLOC_OBJECT,
+        OSVGPU_ALLOC_OBJECT_MESSAGE, sequence);
+    payload = dst + OSVGPU_RPC_HEADER_BYTES;
+    put_u32(payload + 0x00, h_client);
+    put_u32(payload + 0x04, h_parent);
+    put_u32(payload + 0x08, h_object);
+    put_u32(payload + 0x0c, OSVGPU_ADA_COMPUTE_A);
+    /* This class has no guest-supplied allocation parameter block. */
+    put_u32(payload + 0x10, 0);
     return OSVGPU_OK;
 }
 

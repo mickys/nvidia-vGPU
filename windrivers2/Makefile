@@ -191,6 +191,16 @@ wddm-check:
 	mkdir -p $(BUILD)
 	$(CLANG) $(WDDM_CFLAGS) -c -o $(BUILD)/wddm.o src/kmd/wddm.c
 
+# Offline encoder check for the first Ada compute QMD/PCAS packet. This checks
+# serialization and input rejection; it does not submit work to a GPU.
+.PHONY: test-compute-dispatch-encoding
+test-compute-dispatch-encoding: $(BUILD)/test_compute_dispatch_encoding
+	$<
+
+$(BUILD)/test_compute_dispatch_encoding: tests/test_compute_dispatch_encoding.c include/osvgpu/compute_qmd.h include/osvgpu/wire.h
+	mkdir -p $(BUILD)
+	$(CC) -std=c11 -O2 -Wall -Wextra -Werror -Iinclude -o $@ $<
+
 # User-mode CPU harness for the real allocation-cleanup MPO callback. It uses
 # WDK ABI types but imports no kernel services and never opens a GPU device.
 WIN_KERNEL32_IMPORT ?= /usr/x86_64-w64-mingw32/lib/libkernel32.a

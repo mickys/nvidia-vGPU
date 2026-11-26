@@ -6,6 +6,17 @@ import re
 import sys
 
 source = Path(sys.argv[1]).read_text()
+# Keep the production compute-channel lifecycle and its dynamic mapping helpers
+# in the controlled WDDM fixture so its RPC trace exercises the real encoders.
+for name in (
+    "osvgpu_wddm_alloc_system_page",
+    "osvgpu_wddm_map_dynamic_system_page",
+    "osvgpu_wddm_setup_compute_channel",
+):
+    match = re.search(r"^static [^\n]*\b" + name + r"\([^;]+?\n\{", source, re.M)
+    if not match:
+        raise SystemExit(f"missing production callback {name}")
+    print(source[match.start():source.index("\n}", match.end()) + 2])
 for name in (
     "osvgpu_wddm_twod_surface", "osvgpu_wddm_copy_surface", "osvgpu_wddm_describe_allocation", "osvgpu_wddm_rg32_render_slice",
     "osvgpu_wddm_render_clear_only", "osvgpu_wddm_emit_draw",

@@ -2533,6 +2533,16 @@
 #define OSVGPU_NVC9B7_VIDEO_ENCODER 0xc9b7u
 #define OSVGPU_NVENC_H_OBJECT 0xc1df0001u
 #define OSVGPU_NVENC_PARAM_LEN 0xcu
+
+/* Private Ada compute channel. It shares the graphics TSG/context-share
+ * engine lifecycle but owns separate USERD, GPFIFO, push, and class handles. */
+#define OSVGPU_COMPUTE_CHANNEL_H_OBJECT 0xc1d50004u
+#define OSVGPU_COMPUTE_USERD_H_MEMORY 0xc1d30020u
+#define OSVGPU_COMPUTE_GPFIFO_H_MEMORY 0xc1d30021u
+#define OSVGPU_COMPUTE_PUSH_H_MEMORY 0xc1d30022u
+#define OSVGPU_COMPUTE_GPFIFO_VIRT_H_MEMORY 0xc1d9001bu
+#define OSVGPU_COMPUTE_PUSH_VIRT_H_MEMORY 0xc1d9001cu
+#define OSVGPU_COMPUTE_CLASS_H_OBJECT 0xc1db0002u
 /* Probe on the NVENC0 channel: a host semaphore release, SET_OBJECT of
  * the encoder class on subchannel 4, then a second release. Both markers
  * land in the push page, clear of the methods at byte 0. */
@@ -2671,6 +2681,7 @@
  * parameters. That block is NV_GR_ALLOCATION_PARAMETERS: version 2,
  * flags 0, size 0x10, caps 0. The parent is the channel. */
 #define OSVGPU_ADA_A 0xc997u
+#define OSVGPU_ADA_COMPUTE_A 0xc9c0u
 #define OSVGPU_GR_H_OBJECT 0xc1db0001u
 #define OSVGPU_GR_VERSION 2u
 #define OSVGPU_GR_PARAM_LEN 0x10u
@@ -3518,6 +3529,8 @@ typedef struct osvgpu_alloc_channel {
 int osvgpu_encode_alloc_channel(uint8_t *dst, size_t dst_bytes,
                                 const osvgpu_alloc_channel *channel,
                                 uint32_t sequence);
+int osvgpu_encode_alloc_compute_channel(uint8_t *dst, size_t dst_bytes,
+    const osvgpu_alloc_channel *channel, uint32_t sequence);
 int osvgpu_encode_alloc_ce_channel(uint8_t *dst, size_t dst_bytes,
                                    const osvgpu_alloc_channel *channel,
                                    uint32_t sequence);
@@ -3531,6 +3544,8 @@ typedef struct osvgpu_schedule {
 
 int osvgpu_encode_schedule(uint8_t *dst, size_t dst_bytes,
                            const osvgpu_schedule *sched, uint32_t sequence);
+int osvgpu_encode_compute_schedule(uint8_t *dst, size_t dst_bytes,
+    const osvgpu_schedule *sched, uint32_t sequence);
 
 /* Same function 97 message as osvgpu_encode_schedule. The object must
  * be the COPY0 channel. The graphics channel is rejected. */
@@ -3544,6 +3559,8 @@ typedef struct osvgpu_work_token {
 
 int osvgpu_encode_work_token(uint8_t *dst, size_t dst_bytes,
                              const osvgpu_work_token *token, uint32_t sequence);
+int osvgpu_encode_compute_work_token(uint8_t *dst, size_t dst_bytes,
+    const osvgpu_work_token *token, uint32_t sequence);
 
 /* Same function 186 message. The object must be the COPY0 channel.
  * The token dword stays 0. The graphics channel and token 0x58 are
@@ -3652,6 +3669,10 @@ typedef struct osvgpu_alloc_gr {
 
 int osvgpu_encode_alloc_gr(uint8_t *dst, size_t dst_bytes,
                            const osvgpu_alloc_gr *gr, uint32_t sequence);
+
+int osvgpu_encode_alloc_compute_class(uint8_t *dst, size_t dst_bytes,
+    uint32_t h_client, uint32_t h_parent, uint32_t h_object,
+    uint32_t sequence);
 
 typedef struct osvgpu_alloc_ce {
     uint32_t h_client;

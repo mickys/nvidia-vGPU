@@ -105,7 +105,142 @@ static NTSTATUS osvgpu_wddm_prepare_texture_backing(osvgpu_wddm_adapter *adapter
 
 enum { STAGE_OK, STAGE_NO_MDL, STAGE_SHORT_MDL, STAGE_NO_SYSTEM_VA };
 static NTSTATUS osvgpu_wddm_setup_graphics_channel(osvgpu_wddm_adapter *a)
-{ return a ? STATUS_SUCCESS : STATUS_INVALID_PARAMETER; }
+{
+    if (!a) return STATUS_INVALID_PARAMETER;
+    a->graphics_stage = 12;
+    return STATUS_SUCCESS;
+}
+
+static UCHAR compute_mock_pages[3][PAGE_SIZE];
+static UCHAR compute_mock_message[PAGE_SIZE];
+static ULONG compute_mock_page_count, compute_mock_calls;
+static ULONG compute_mock_fail_at, compute_mock_reject_at, compute_mock_bad_va_at;
+static BOOLEAN compute_mock_enabled;
+
+static PVOID osvgpu_wddm_alloc_page(void)
+{
+    CHECK(compute_mock_page_count < RTL_NUMBER_OF(compute_mock_pages));
+    PVOID page = compute_mock_pages[compute_mock_page_count++];
+    memset(page, 0, PAGE_SIZE);
+    return page;
+}
+
+static PHYSICAL_ADDRESS compute_mock_physical_address(PVOID address)
+{
+    UNREFERENCED_PARAMETER(address);
+    return (PHYSICAL_ADDRESS){.QuadPart = 0x12345000u +
+        (ULONGLONG)compute_mock_page_count * PAGE_SIZE};
+}
+#undef MmGetPhysicalAddress
+#define MmGetPhysicalAddress compute_mock_physical_address
+
+static ULONG osvgpu_wddm_next_rpc_sequence(osvgpu_wddm_adapter *a)
+{ return ++a->rpc_sequence; }
+
+static ULONG compute_mock_u32(const UCHAR *p)
+{
+    ULONG value;
+    memcpy(&value, p, sizeof(value));
+    return value;
+}
+
+static ULONGLONG compute_mock_u64(const UCHAR *p)
+{
+    ULONGLONG value;
+    memcpy(&value, p, sizeof(value));
+    return value;
+}
+
+static NTSTATUS osvgpu_wddm_rpc_exchange(osvgpu_wddm_adapter *a,
+    ULONG function, ULONG length, ULONG sequence)
+{
+    static const ULONG expected[] = {
+        OSVGPU_FN_ALLOC_MEMORY, OSVGPU_FN_ALLOC_MEMORY,
+        OSVGPU_FN_ALLOC_VIRTMEM, OSVGPU_FN_MAP_MEMORY_DMA,
+        OSVGPU_FN_ALLOC_MEMORY, OSVGPU_FN_ALLOC_VIRTMEM,
+        OSVGPU_FN_MAP_MEMORY_DMA, OSVGPU_FN_ALLOC_CHANNEL_DMA,
+        OSVGPU_FN_CTRL_GPFIFO_SCHEDULE,
+        OSVGPU_FN_CTRL_GET_WORK_SUBMIT_TOKEN, OSVGPU_FN_ALLOC_OBJECT,
+    };
+    if (!compute_mock_enabled) return STATUS_DEVICE_NOT_READY;
+    CHECK(compute_mock_calls < RTL_NUMBER_OF(expected));
+    CHECK(function == expected[compute_mock_calls]);
+    CHECK(compute_mock_u32((const UCHAR *)a->message_page + 24) == sequence);
+    ++compute_mock_calls;
+    if (compute_mock_fail_at == compute_mock_calls) {
+        a->rpc_poisoned = TRUE;
+        return STATUS_UNSUCCESSFUL;
+    }
+    if (compute_mock_reject_at == compute_mock_calls)
+        return STATUS_UNSUCCESSFUL; /* definitive host rejection, no transport poison */
+    const UCHAR *payload = (const UCHAR *)a->message_page +
+        OSVGPU_RPC_HEADER_BYTES;
+    switch (function) {
+    case OSVGPU_FN_ALLOC_MEMORY:
+        CHECK(length == OSVGPU_ALLOC_MEMORY_MESSAGE);
+        CHECK(compute_mock_u32(payload + 8) ==
+            (compute_mock_calls == 1 ? OSVGPU_COMPUTE_USERD_H_MEMORY :
+             compute_mock_calls == 2 ? OSVGPU_COMPUTE_GPFIFO_H_MEMORY :
+                                       OSVGPU_COMPUTE_PUSH_H_MEMORY));
+        break;
+    case OSVGPU_FN_ALLOC_VIRTMEM: {
+        CHECK(length == OSVGPU_VIRTMEM_MESSAGE);
+        ULONG handle = compute_mock_u32(payload + 12);
+        CHECK(handle == (compute_mock_calls == 3 ?
+            OSVGPU_COMPUTE_GPFIFO_VIRT_H_MEMORY :
+            OSVGPU_COMPUTE_PUSH_VIRT_H_MEMORY));
+        ULONGLONG gpu_va = compute_mock_calls == 3 ?
+            0x2200000000ull : 0x2200001000ull;
+        if (compute_mock_bad_va_at == compute_mock_calls) gpu_va = 1;
+        memcpy((UCHAR *)a->message_page + OSVGPU_RPC_HEADER_BYTES + 0x40,
+               &gpu_va, sizeof(gpu_va));
+        break;
+    }
+    case OSVGPU_FN_MAP_MEMORY_DMA:
+        CHECK(length == OSVGPU_MAP_DMA_MESSAGE);
+        CHECK(compute_mock_u32(payload + 8) ==
+            (compute_mock_calls == 4 ? OSVGPU_COMPUTE_GPFIFO_VIRT_H_MEMORY :
+                                      OSVGPU_COMPUTE_PUSH_VIRT_H_MEMORY));
+        CHECK(compute_mock_u32(payload + 12) ==
+            (compute_mock_calls == 4 ? OSVGPU_COMPUTE_GPFIFO_H_MEMORY :
+                                      OSVGPU_COMPUTE_PUSH_H_MEMORY));
+        CHECK(compute_mock_u64(payload + 0x28) ==
+            (compute_mock_calls == 4 ? 0x2200000000ull : 0x2200001000ull));
+        break;
+    case OSVGPU_FN_ALLOC_CHANNEL_DMA:
+        CHECK(length == OSVGPU_CHANNEL_MESSAGE);
+        CHECK(compute_mock_u32(payload + 4) == OSVGPU_TSG_H_OBJECT &&
+            compute_mock_u32(payload + 8) == OSVGPU_COMPUTE_CHANNEL_H_OBJECT &&
+            compute_mock_u32(payload + 12) == OSVGPU_AMPERE_CHANNEL_GPFIFO_A &&
+            compute_mock_u64(payload + 0x20) == 0x2200000000ull &&
+            compute_mock_u32(payload + 0x30) == OSVGPU_CTXSHARE_H_OBJECT &&
+            compute_mock_u32(payload + 0x38) == OSVGPU_COMPUTE_USERD_H_MEMORY &&
+            compute_mock_u32(payload + 0x48) == OSVGPU_ENGINE_TYPE_GRAPHICS);
+        break;
+    case OSVGPU_FN_CTRL_GPFIFO_SCHEDULE:
+        CHECK(length == OSVGPU_SCHEDULE_MESSAGE &&
+            compute_mock_u32(payload + 4) == OSVGPU_COMPUTE_CHANNEL_H_OBJECT &&
+            compute_mock_u32(payload + 8) == OSVGPU_CTRL_CMD_GPFIFO_SCHEDULE &&
+            payload[12] == 1);
+        break;
+    case OSVGPU_FN_CTRL_GET_WORK_SUBMIT_TOKEN:
+        CHECK(length == OSVGPU_TOKEN_MESSAGE &&
+            compute_mock_u32(payload + 4) == OSVGPU_COMPUTE_CHANNEL_H_OBJECT);
+        *(volatile ULONG *)((UCHAR *)a->message_page + 0x28) = 0x5au;
+        break;
+    case OSVGPU_FN_ALLOC_OBJECT:
+        CHECK(length == OSVGPU_ALLOC_OBJECT_MESSAGE &&
+            compute_mock_u32(payload + 4) == OSVGPU_COMPUTE_CHANNEL_H_OBJECT &&
+            compute_mock_u32(payload + 8) == OSVGPU_COMPUTE_CLASS_H_OBJECT &&
+            compute_mock_u32(payload + 12) == OSVGPU_ADA_COMPUTE_A &&
+            compute_mock_u32(payload + 16) == 0);
+        break;
+    default:
+        CHECK(FALSE);
+    }
+    return STATUS_SUCCESS;
+}
+
 static void osvgpu_wddm_record_binary(PCWSTR name, const void *data, SIZE_T bytes)
 { (void)name; (void)data; (void)bytes; }
 static NTSTATUS osvgpu_wddm_mode_result(UINT op, NTSTATUS status)
@@ -837,6 +972,12 @@ static void vulkan_buffer_copy(void)
 
 static void compute_prepare_gate(void)
 {
+    adapter.message_page = compute_mock_message;
+    adapter.memory_stage = 3;
+    adapter.compute_stage = 0;
+    adapter.rpc_sequence = 0;
+    compute_mock_page_count = compute_mock_calls = compute_mock_fail_at = 0;
+    compute_mock_enabled = TRUE;
     struct test_submission *submission = &packets[published];
     MDL pages[2] = {{.ByteCount = 512}, {.ByteCount = 512}};
     struct osvgpu_wddm_compute_prepare packet = {
@@ -877,6 +1018,15 @@ static void compute_prepare_gate(void)
     };
     CHECK(osvgpu_validate_wddm_compute_prepare(&packet, sizeof(packet)) == OSVGPU_OK);
     check_render_failure(&args, STATUS_NOT_SUPPORTED);
+    CHECK(adapter.compute_stage == 9 && adapter.compute_work_token == 0x5a &&
+          adapter.compute_gpfifo_gpu_va == 0x2200000000ull &&
+          adapter.compute_push_gpu_va == 0x2200001000ull &&
+          adapter.compute_userd_page && adapter.compute_gpfifo_page &&
+          adapter.compute_push_page && adapter.compute_userd_page != adapter.compute_gpfifo_page &&
+          adapter.compute_gpfifo_page != adapter.compute_push_page &&
+          compute_mock_calls == 11);
+    CHECK(osvgpu_wddm_setup_compute_channel(&adapter) == STATUS_SUCCESS &&
+          compute_mock_calls == 11);
     packet.group_count[2] = 2;
     check_render_failure(&args, STATUS_INVALID_PARAMETER);
     packet.group_count[2] = 1;
@@ -891,7 +1041,39 @@ static void compute_prepare_gate(void)
     allocations[1].gpu_virtual_address = 0x3500000000ull;
     packet.code_bytes = 15;
     CHECK(osvgpu_validate_wddm_compute_prepare(&packet, sizeof(packet)) == OSVGPU_ERR_RANGE);
-    printf("Compute prepare KMD boundary: valid typed packet rejected as NOT_SUPPORTED without DMA mutation; malformed dispatch, ranges and allocation roles rejected\n");
+    static osvgpu_wddm_adapter failed;
+    failed.message_page = compute_mock_message;
+    failed.memory_stage = 3;
+    compute_mock_page_count = compute_mock_calls = 0;
+    compute_mock_fail_at = 11;
+    CHECK(osvgpu_wddm_setup_compute_channel(&failed) == STATUS_UNSUCCESSFUL &&
+          failed.compute_stage == 8 && failed.rpc_poisoned &&
+          compute_mock_calls == 11);
+    CHECK(osvgpu_wddm_setup_compute_channel(&failed) == STATUS_DEVICE_NOT_READY &&
+          compute_mock_calls == 11);
+    /* Both mappings: allocation succeeds, then invalid VA or map rejection.
+     * A second prepare must not emit any RPC or allocate the handle again. */
+    for (ULONG which = 0; which < 2; ++which) {
+        for (ULONG bad_va = 0; bad_va < 2; ++bad_va) {
+            static osvgpu_wddm_adapter partial;
+            memset(&partial, 0, sizeof(partial));
+            partial.message_page = compute_mock_message;
+            partial.memory_stage = 3;
+            compute_mock_page_count = compute_mock_calls = 0;
+            compute_mock_fail_at = 0;
+            compute_mock_reject_at = bad_va ? 0 : (which ? 7 : 4);
+            compute_mock_bad_va_at = bad_va ? (which ? 6 : 3) : 0;
+            NTSTATUS expected = bad_va ? STATUS_DEVICE_PROTOCOL_ERROR : STATUS_UNSUCCESSFUL;
+            CHECK(osvgpu_wddm_setup_compute_channel(&partial) == expected &&
+                  partial.rpc_poisoned && compute_mock_calls == (which ? (bad_va ? 6 : 7) : (bad_va ? 3 : 4)));
+            ULONG calls = compute_mock_calls;
+            CHECK(osvgpu_wddm_setup_compute_channel(&partial) == STATUS_DEVICE_NOT_READY &&
+                  compute_mock_calls == calls);
+        }
+    }
+    compute_mock_reject_at = compute_mock_bad_va_at = 0;
+    compute_mock_enabled = FALSE;
+    printf("Compute prepare KMD boundary: valid typed packet remains NOT_SUPPORTED without DMA mutation; compute USERD/GPFIFO/push mappings, channel schedule/token and Ada class RPCs passed; ambiguous final RPC poisons and prevents duplicate setup; validator negatives reject\n");
 }
 
 void mainCRTStartup(void)

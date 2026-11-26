@@ -306,6 +306,14 @@ typedef struct osvgpu_wddm_adapter {
     ULONGLONG graphics_push_gpu_va;
     ULONGLONG graphics_target_gpu_va;
     BOOLEAN graphics_target_mapped;
+    /* Compute owns a separate GPFIFO, USERD, push page and channel object. */
+    ULONG compute_stage;
+    ULONG compute_work_token;
+    PVOID compute_userd_page;
+    PVOID compute_gpfifo_page;
+    PVOID compute_push_page;
+    ULONGLONG compute_gpfifo_gpu_va;
+    ULONGLONG compute_push_gpu_va;
     LIST_ENTRY allocations;
 #ifdef OSVGPU_OFFLINE_PROGRAM_CALLBACK_CHECK
     LIST_ENTRY program_allocations;
@@ -553,6 +561,8 @@ static const ULONG osvgpu_start_copy_data[4] = {
 };
 
 static NTSTATUS osvgpu_wddm_setup_graphics_channel(
+    osvgpu_wddm_adapter *adapter);
+static NTSTATUS osvgpu_wddm_setup_compute_channel(
     osvgpu_wddm_adapter *adapter);
 static NTSTATUS osvgpu_wddm_submit_graphics_probe(
     osvgpu_wddm_adapter *adapter);
@@ -2082,8 +2092,11 @@ static NTSTATUS osvgpu_wddm_map_dynamic_system_page(
     *gpu_va = *(volatile ULONGLONG *)((PUCHAR)adapter->message_page +
         OSVGPU_RPC_HEADER_BYTES + 0x40);
     if (*gpu_va == 0 || (*gpu_va & (PAGE_SIZE - 1u)) != 0 ||
-        *gpu_va > MAXULONGLONG - PAGE_SIZE)
+        *gpu_va > MAXULONGLONG - PAGE_SIZE) {
+        /* The virtual handle already exists; never allocate it again. */
+        adapter->rpc_poisoned = TRUE;
         return STATUS_DEVICE_PROTOCOL_ERROR;
+    }
 
     map.h_client = 0xc1d00001u;
     map.h_device = 0xc1d10001u;
@@ -2094,11 +2107,17 @@ static NTSTATUS osvgpu_wddm_map_dynamic_system_page(
     map.dma_offset = *gpu_va;
     sequence = osvgpu_wddm_next_rpc_sequence(adapter);
     if (osvgpu_encode_map_dma_page(adapter->message_page, PAGE_SIZE,
-            &map, sequence) != OSVGPU_OK)
+            &map, sequence) != OSVGPU_OK) {
+        adapter->rpc_poisoned = TRUE;
         return STATUS_DATA_ERROR;
+    }
     KeMemoryBarrier();
-    return osvgpu_wddm_rpc_exchange(adapter, OSVGPU_FN_MAP_MEMORY_DMA,
+    status = osvgpu_wddm_rpc_exchange(adapter, OSVGPU_FN_MAP_MEMORY_DMA,
         OSVGPU_MAP_DMA_MESSAGE, sequence);
+    /* Acknowledged allocation cannot be retried after a failed map. */
+    if (!NT_SUCCESS(status))
+        adapter->rpc_poisoned = TRUE;
+    return status;
 }
 
 static NTSTATUS osvgpu_wddm_setup_graphics_channel(
@@ -2288,6 +2307,163 @@ graphics_failed:
 graphics_done:
 #undef OSVGPU_GRAPHICS_ENCODE
 #undef OSVGPU_GRAPHICS_RPC
+    return status;
+}
+
+/* Create a compute GPFIFO alongside the existing graphics channel. The
+ * graphics TSG/context-share selects the GR runlist; this channel owns
+ * distinct USERD, GPFIFO, push mappings, work token and Ada compute object.
+ * Each stage advances only after its RPC is acknowledged. An ambiguous RPC
+ * poisons the adapter, so a retry cannot duplicate host objects. */
+static NTSTATUS osvgpu_wddm_setup_compute_channel(
+    osvgpu_wddm_adapter *adapter)
+{
+    osvgpu_alloc_channel channel = {0};
+    osvgpu_schedule schedule = {0};
+    osvgpu_work_token token = {0};
+    ULONG sequence;
+    NTSTATUS status;
+
+    if (adapter == NULL || adapter->rpc_poisoned ||
+        adapter->message_page == NULL || adapter->memory_stage < 3)
+        return STATUS_DEVICE_NOT_READY;
+    if (adapter->compute_stage == 9)
+        return STATUS_SUCCESS;
+    if (adapter->compute_stage > 9)
+        return STATUS_DEVICE_CONFIGURATION_ERROR;
+    status = osvgpu_wddm_setup_graphics_channel(adapter);
+    if (!NT_SUCCESS(status))
+        return status;
+    if (adapter->graphics_stage != 12 && adapter->graphics_stage != 13)
+        return STATUS_DEVICE_NOT_READY;
+
+#define OSVGPU_COMPUTE_RPC(function, message_bytes, request_sequence) \
+    do { \
+        KeMemoryBarrier(); \
+        status = osvgpu_wddm_rpc_exchange(adapter, function, message_bytes, \
+                                          request_sequence); \
+        if (!NT_SUCCESS(status)) goto compute_done; \
+    } while (0)
+#define OSVGPU_COMPUTE_ENCODE(expression) \
+    do { \
+        if ((expression) != OSVGPU_OK) { \
+            status = STATUS_DATA_ERROR; \
+            goto compute_done; \
+        } \
+    } while (0)
+
+    if (adapter->compute_stage == 0) {
+        sequence = osvgpu_wddm_next_rpc_sequence(adapter);
+        status = osvgpu_wddm_alloc_system_page(adapter,
+            &adapter->compute_userd_page, OSVGPU_COMPUTE_USERD_H_MEMORY,
+            sequence);
+        if (!NT_SUCCESS(status)) goto compute_done;
+        adapter->compute_stage = 1;
+    }
+    if (adapter->compute_stage == 1) {
+        sequence = osvgpu_wddm_next_rpc_sequence(adapter);
+        status = osvgpu_wddm_alloc_system_page(adapter,
+            &adapter->compute_gpfifo_page, OSVGPU_COMPUTE_GPFIFO_H_MEMORY,
+            sequence);
+        if (!NT_SUCCESS(status)) goto compute_done;
+        adapter->compute_stage = 2;
+    }
+    if (adapter->compute_stage == 2) {
+        status = osvgpu_wddm_map_dynamic_system_page(adapter,
+            OSVGPU_COMPUTE_GPFIFO_H_MEMORY,
+            OSVGPU_COMPUTE_GPFIFO_VIRT_H_MEMORY,
+            &adapter->compute_gpfifo_gpu_va);
+        if (!NT_SUCCESS(status)) goto compute_done;
+        adapter->compute_stage = 3;
+    }
+    if (adapter->compute_stage == 3) {
+        sequence = osvgpu_wddm_next_rpc_sequence(adapter);
+        status = osvgpu_wddm_alloc_system_page(adapter,
+            &adapter->compute_push_page, OSVGPU_COMPUTE_PUSH_H_MEMORY,
+            sequence);
+        if (!NT_SUCCESS(status)) goto compute_done;
+        adapter->compute_stage = 4;
+    }
+    if (adapter->compute_stage == 4) {
+        status = osvgpu_wddm_map_dynamic_system_page(adapter,
+            OSVGPU_COMPUTE_PUSH_H_MEMORY, OSVGPU_COMPUTE_PUSH_VIRT_H_MEMORY,
+            &adapter->compute_push_gpu_va);
+        if (!NT_SUCCESS(status)) goto compute_done;
+        adapter->compute_stage = 5;
+    }
+    if (adapter->compute_stage == 5) {
+        channel.h_client = 0xc1d00001u;
+        channel.h_parent = OSVGPU_TSG_H_OBJECT;
+        channel.h_object = OSVGPU_COMPUTE_CHANNEL_H_OBJECT;
+        channel.h_class = OSVGPU_AMPERE_CHANNEL_GPFIFO_A;
+        channel.h_object_error = OSVGPU_NOTIFIER_H_CTX;
+        channel.gp_fifo_offset = adapter->compute_gpfifo_gpu_va;
+        channel.gp_fifo_entries = OSVGPU_CHANNEL_ENTRIES;
+        channel.flags = OSVGPU_CHANNEL_FLAGS;
+        channel.h_context_share = OSVGPU_CTXSHARE_H_OBJECT;
+        channel.h_userd = OSVGPU_COMPUTE_USERD_H_MEMORY;
+        channel.engine_type = OSVGPU_ENGINE_TYPE_GRAPHICS;
+        sequence = osvgpu_wddm_next_rpc_sequence(adapter);
+        OSVGPU_COMPUTE_ENCODE(osvgpu_encode_alloc_compute_channel(
+            adapter->message_page, PAGE_SIZE, &channel, sequence));
+        OSVGPU_COMPUTE_RPC(OSVGPU_FN_ALLOC_CHANNEL_DMA,
+            OSVGPU_CHANNEL_MESSAGE, sequence);
+        adapter->compute_stage = 6;
+    }
+    if (adapter->compute_stage == 6) {
+        schedule.h_client = 0xc1d00001u;
+        schedule.h_object = OSVGPU_COMPUTE_CHANNEL_H_OBJECT;
+        schedule.cmd = OSVGPU_CTRL_CMD_GPFIFO_SCHEDULE;
+        schedule.b_enable = 1;
+        sequence = osvgpu_wddm_next_rpc_sequence(adapter);
+        OSVGPU_COMPUTE_ENCODE(osvgpu_encode_compute_schedule(
+            adapter->message_page, PAGE_SIZE, &schedule, sequence));
+        OSVGPU_COMPUTE_RPC(OSVGPU_FN_CTRL_GPFIFO_SCHEDULE,
+            OSVGPU_SCHEDULE_MESSAGE, sequence);
+        adapter->compute_stage = 7;
+    }
+    if (adapter->compute_stage == 7) {
+        token.h_client = 0xc1d00001u;
+        token.h_object = OSVGPU_COMPUTE_CHANNEL_H_OBJECT;
+        sequence = osvgpu_wddm_next_rpc_sequence(adapter);
+        OSVGPU_COMPUTE_ENCODE(osvgpu_encode_compute_work_token(
+            adapter->message_page, PAGE_SIZE, &token, sequence));
+        OSVGPU_COMPUTE_RPC(OSVGPU_FN_CTRL_GET_WORK_SUBMIT_TOKEN,
+            OSVGPU_TOKEN_MESSAGE, sequence);
+        adapter->compute_work_token = *(volatile ULONG *)
+            ((PUCHAR)adapter->message_page + 0x28);
+        if (adapter->compute_work_token == 0 ||
+            adapter->compute_work_token > 0xffu) {
+            status = STATUS_DEVICE_PROTOCOL_ERROR;
+            goto compute_done;
+        }
+        adapter->compute_stage = 8;
+    }
+    if (adapter->compute_stage == 8) {
+        sequence = osvgpu_wddm_next_rpc_sequence(adapter);
+        OSVGPU_COMPUTE_ENCODE(osvgpu_encode_alloc_compute_class(
+            adapter->message_page, PAGE_SIZE, 0xc1d00001u,
+            OSVGPU_COMPUTE_CHANNEL_H_OBJECT,
+            OSVGPU_COMPUTE_CLASS_H_OBJECT, sequence));
+        OSVGPU_COMPUTE_RPC(OSVGPU_FN_ALLOC_OBJECT,
+            OSVGPU_ALLOC_OBJECT_MESSAGE, sequence);
+        adapter->compute_stage = 9;
+    }
+    status = STATUS_SUCCESS;
+
+compute_done:
+    osvgpu_wddm_record_qword(L"ComputeChannelStageTrace",
+                             adapter->compute_stage);
+    osvgpu_wddm_record_qword(L"ComputeChannelTokenTrace",
+                             adapter->compute_work_token);
+    osvgpu_wddm_record_qword(L"ComputeGpfifoGpuVaTrace",
+                             adapter->compute_gpfifo_gpu_va);
+    osvgpu_wddm_record_qword(L"ComputePushGpuVaTrace",
+                             adapter->compute_push_gpu_va);
+    osvgpu_wddm_record_qword(L"ComputeChannelStatusTrace",
+                             (ULONGLONG)(ULONG)status);
+#undef OSVGPU_COMPUTE_ENCODE
+#undef OSVGPU_COMPUTE_RPC
     return status;
 }
 
@@ -8628,9 +8804,15 @@ static NTSTATUS osvgpu_wddm_render_compute_prepare(
          storage->gpu_virtual_address < code->gpu_virtual_address + code->desc.allocation_bytes))
         return STATUS_INVALID_PARAMETER;
 
-    /* The current channel creates ADA_A (0xc997), but no ADA_COMPUTE_A
-     * (0xc9c0) object or QMD launch path. A valid envelope is recognized and
-     * rejected as unsupported until that backend is implemented. */
+    /* Set up the distinct compute channel and Ada class before accepting a
+     * future launch. This is only channel preparation: no QMD is submitted
+     * and the validated command still reports unsupported. */
+    ExAcquireFastMutex(&context->device->adapter->escape_mutex);
+    NTSTATUS setup_status = osvgpu_wddm_setup_compute_channel(
+        context->device->adapter);
+    ExReleaseFastMutex(&context->device->adapter->escape_mutex);
+    if (!NT_SUCCESS(setup_status))
+        return setup_status;
     return STATUS_NOT_SUPPORTED;
 }
 
