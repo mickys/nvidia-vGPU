@@ -1,3 +1,15 @@
+## Vulkan · vkQueueSubmit timeline value snapshot preflight
+
+Commit timestamp: 2026-11-26T09:09:00+02:00
+
+`954e852a` · fixture-only current-source evidence update
+
+Strict C++17 -Wall -Wextra -Werror builds passed for the production ICD, WDDM fixture and direct ICD fixture; both private Wine replays exited zero. Public vkQueueSubmit fixture preflight snapshots distinct timeline wait and signal values, ignores inaccessible binary slots, checks caller-array mutation isolation and allocation rollback/teardown. Timeline queue execution remains gated. Public vkQueueSubmit remains Blocked because public physical-device enumeration is zero. This is not vkQueueSubmit2 evidence and establishes no production timeline, native, guest or GPU support.
+
+Approved source patch SHA-256 `fdd3d20516dda43413c190ddeead4d821dad90597b4e72b5a0600da833b28150`; independent review `vulkan-review-timeline-observable-fdd3d205` (approved). Build log SHA-256 `8999677ae0b9a35c546a250e1ddbba95c422e40b72a7eb6c2a0c2a6a1f89b0d6`; WDDM replay log SHA-256 `58cdf23a56fa482744bf5bdd0c9b874add27fb12bf3a952d120c23afe47a2c2a`; direct ICD replay log SHA-256 `273d99cdb84d766301af2ca42a48e3685cea830060bac840e9948b4f9291c214`. Exact new regression marker is present as a CRLF-terminated line.
+
+Run: `/root/.t3/worktrees/vgpu-drivers/tmp/runs/merger/sprint-timeline-observable-values-merge-01`.
+
 ## Vulkan · descriptor layout optional count regression
 
 Normalized UTC commit timestamp: 2026-11-26T07:00:41Z · `6b32e47` · current-source test/evidence update
