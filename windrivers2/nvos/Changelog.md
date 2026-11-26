@@ -1,3 +1,15 @@
+## Vulkan · descriptor pool and set lifecycle
+
+Commit timestamp: 2026-11-26T03:02:45+02:00 · `a2274d4`
+
+Integrated exact independently approved patch `bb54244e8c8122eb9dd1a697fe13148d195302680912f8779a55d4e0600c3655` on current source `6b13799179c24ba23cc50193a1b16c1fd962ad44`; private replay produced tree `824e38c075d1bf0bfab2fd2d469a99b40661deb2`. MinGW C++17 Werror production ICD, WDDM fixture and direct ICD fixture builds passed. Private Wine WDDM fixture and production direct ICD replays exited zero.
+
+The controlled fixture covers maintenance1 pool/set quotas, duplicate pool-size aggregation, partial-batch allocation OOM rollback and retry, reset/reuse, FREE-bit and null-handle frees, borrowed layout ownership, allocator inheritance, compatible callbacks and callbacks outside the device lock. Independent evidence was added to each of the five individual command rows. The fixture did not exercise simultaneous operations on distinct pools; that case is based on lock/ownership inspection only.
+
+`vkAllocateDescriptorSets` remains Blocked because production physical-device discovery is zero. The other four public rows remain Unassessed. No native KMD, application, public-device or GPU qualification is claimed.
+
+Independent review: `vulkan-review-pools-bb54244e` (no blocking defect; distinct-pool concurrency not replayed). Current-source integration: `vulkan-sprint-merge-pools-bb54244e`.
+
 ## Vulkan · core sparse image requirements query
 
 Commit timestamp: 2026-11-26T02:57:33+02:00 · `61b4e66`

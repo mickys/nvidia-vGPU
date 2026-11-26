@@ -1280,6 +1280,31 @@
       "api": "Vulkan",
       "name": "vkGetImageSparseMemoryRequirements",
       "description": "Current-source MinGW C++17 Werror production ICD, WDDM fixture and direct ICD fixture builds passed; private Wine WDDM and production direct ICD replays exited zero. The controlled fixture verifies core vkGetImageSparseMemoryRequirements dispatch through GIPA and GDPA, including on a device without VK_KHR_get_memory_requirements2; count-only and non-null canary queries return zero and preserve caller output for valid non-sparse images. Sparse-binding plus sparse-residency image creation is rejected by this profile. The requirements2 KHR regression remains independently covered. This is offline fixture evidence only; production physical-device discovery is zero, public status remains Unassessed, and no sparse-resident backing/requirements, native KMD, application or GPU support is claimed. Exact approved patch df363784e039ea7309061e2d495b9457dff79b687db96a72eb35447404f8d383; review vulkan-review-core-sparse-df363784; code commit 61b4e66bd5bcd8c0f3b16d1fd6c34dc661e818f6."
+    },
+    {
+      "api": "Vulkan",
+      "name": "vkCreateDescriptorPool",
+      "description": "Controlled WDDM calls verify descriptor-pool dispatch, successful pool creation, duplicate pool-size entries and pool quotas, plus explicit and inherited allocation-callback paths. Current-source MinGW C++17 Werror production ICD, WDDM fixture and direct ICD builds passed; private Wine WDDM fixture and production direct ICD replays exited zero. WDDM fixture log SHA-256 2c3498d2ef90652e4e0ad36f87db954ad9f28bdcac5cb60736f0983fcad576a3. The controlled fixture covers maintenance1 quotas, duplicate pool sizes, partial-batch OOM rollback/retry, reset reuse, FREE-bit and null frees, borrowed layout ownership, allocator inheritance and callbacks outside the device lock. It did not exercise simultaneous operations on distinct pools. Public device discovery remains zero; no native KMD, application or GPU qualification. Public status remains Unassessed."
+    },
+    {
+      "api": "Vulkan",
+      "name": "vkDestroyDescriptorPool",
+      "description": "Controlled WDDM calls verify pool-destroy dispatch, destruction after partial frees, implicit release of remaining live sets, compatible allocator handling and callbacks outside the device lock. Current-source MinGW C++17 Werror production ICD, WDDM fixture and direct ICD builds passed; private Wine WDDM fixture and production direct ICD replays exited zero. WDDM fixture log SHA-256 2c3498d2ef90652e4e0ad36f87db954ad9f28bdcac5cb60736f0983fcad576a3. The controlled fixture covers maintenance1 quotas, duplicate pool sizes, partial-batch OOM rollback/retry, reset reuse, FREE-bit and null frees, borrowed layout ownership, allocator inheritance and callbacks outside the device lock. It did not exercise simultaneous operations on distinct pools. Public device discovery remains zero; no native KMD, application or GPU qualification. Public status remains Unassessed."
+    },
+    {
+      "api": "Vulkan",
+      "name": "vkResetDescriptorPool",
+      "description": "Controlled WDDM calls verify reset dispatch, descriptor-set release, maxSets exhaustion followed by successful reset and reuse, plus callback lock boundaries. Current-source MinGW C++17 Werror production ICD, WDDM fixture and direct ICD builds passed; private Wine WDDM fixture and production direct ICD replays exited zero. WDDM fixture log SHA-256 2c3498d2ef90652e4e0ad36f87db954ad9f28bdcac5cb60736f0983fcad576a3. The controlled fixture covers maintenance1 quotas, duplicate pool sizes, partial-batch OOM rollback/retry, reset reuse, FREE-bit and null frees, borrowed layout ownership, allocator inheritance and callbacks outside the device lock. It did not exercise simultaneous operations on distinct pools. Public device discovery remains zero; no native KMD, application or GPU qualification. Public status remains Unassessed."
+    },
+    {
+      "api": "Vulkan",
+      "name": "vkAllocateDescriptorSets",
+      "description": "Controlled WDDM calls verify allocation dispatch, summed duplicate pool-size quotas, pool/maxSets exhaustion, layout definitions retained after input-layout destruction, rollback after partial allocation OOM and successful retry, allocator inheritance, and callbacks outside the device lock. Current-source MinGW C++17 Werror production ICD, WDDM fixture and direct ICD builds passed; private Wine WDDM fixture and production direct ICD replays exited zero. WDDM fixture log SHA-256 2c3498d2ef90652e4e0ad36f87db954ad9f28bdcac5cb60736f0983fcad576a3. The controlled fixture covers maintenance1 quotas, duplicate pool sizes, partial-batch OOM rollback/retry, reset reuse, FREE-bit and null frees, borrowed layout ownership, allocator inheritance and callbacks outside the device lock. It did not exercise simultaneous operations on distinct pools. Public device discovery remains zero; no native KMD, application or GPU qualification. Public status remains Blocked because production physical-device discovery is zero."
+    },
+    {
+      "api": "Vulkan",
+      "name": "vkFreeDescriptorSets",
+      "description": "Controlled WDDM calls verify free dispatch, VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT behavior, partial free with VK_NULL_HANDLE entries, and cleanup of remaining sets at pool destruction. Current-source MinGW C++17 Werror production ICD, WDDM fixture and direct ICD builds passed; private Wine WDDM fixture and production direct ICD replays exited zero. WDDM fixture log SHA-256 2c3498d2ef90652e4e0ad36f87db954ad9f28bdcac5cb60736f0983fcad576a3. The controlled fixture covers maintenance1 quotas, duplicate pool sizes, partial-batch OOM rollback/retry, reset reuse, FREE-bit and null frees, borrowed layout ownership, allocator inheritance and callbacks outside the device lock. It did not exercise simultaneous operations on distinct pools. Public device discovery remains zero; no native KMD, application or GPU qualification. Public status remains Unassessed."
     }
   ]
 }
