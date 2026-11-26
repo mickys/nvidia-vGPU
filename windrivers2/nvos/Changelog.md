@@ -1,3 +1,9 @@
+## Vulkan · fixture device memory requirements
+
+Normalized UTC commit timestamp: 2026-11-26T05:13:12Z · `2141ba5`
+
+The WDDM fixture compared pre-creation buffer and image requirements with created-object requirements. Both buffer aliases matched the size, alignment, and memory type bits of a created uniform texel buffer. Strict production ICD, WDDM and direct ICD builds passed, and both isolated Wine replays exited zero. The query paths remain fixture-only. Production maintenance4 and native GPU qualification remain open. Code commit 2141ba5148277075a104be0a63cec12b7e3f1cf6 at 2026-11-26T05:13:12Z. Approved patch SHA-256 4beac211a99101a19becd2c9d6703734a3164553ae004c4eabe74b0f78ae57ff. Independent review vulkan-review-device-req-texel-4beac211. Evidence: ./evidence.html#vulkan-device-memory-requirements-2141ba5. Build and replay checksums: /root/.t3/worktrees/vgpu-drivers/tmp/runs/orchestrator/texel-current-source-verify-01/SHA256SUMS.
+
 ## Vulkan · fixture-only timeline semaphore host behavior
 
 Normalized UTC commit timestamp: 2026-11-26T04:56:57Z · `5072073` · current-source checklist/evidence update
