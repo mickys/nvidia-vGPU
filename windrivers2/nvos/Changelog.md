@@ -1,3 +1,15 @@
+## Vulkan · private linear-image subresource layout 2 chain fixture
+
+Commit timestamp: 2026-11-26T12:15:04+02:00 · code commit `33c1ec2365f9d8b9c26848b63f6420bf7598acb2`
+
+A private synthetic WDDM fixture checks only output-chain size and offset for a linear `R8_UNORM` image of size 8×4. The output chain reports `VkSubresourceHostMemcpySize.size` as 32 bytes, the existing subresource size. The image is bound at its nonzero 4096-byte requirement alignment, while the reported `VkSubresourceLayout.offset` remains zero relative to the image, not the allocation.
+
+The Vulkan 1.0 fixture does not enable `VK_EXT_host_image_copy`, so this is not a legal public host-copy query. Core, KHR and EXT layout-2 production aliases remain withheld; the catalog status is unchanged. No public support or native GPU behavior is claimed.
+
+Strict current-source `-Wall -Wextra -Werror` builds passed for the WDDM fixture, direct ICD fixture and production ICD DLL; both private Wine replays exited zero.
+
+Approved rebased patch SHA-256 `ca34f9f3939178c3eb8a88ac7f8813cbb65c559940228e73e0f0ee190ddd3186`; independent review `vulkan-review-image-layout2-ca34f9f3` (approved for private fixture scope). Evidence: [private layout-2 size and offset fixture](./evidence.html#vulkan-image-layout2-private-33c1ec2). Run: `/root/.t3/worktrees/vgpu-drivers/tmp/runs/merger/sprint-image-layout2-merge-01`.
+
 ## Vulkan · deferred timeline command streams after clear-color
 
 Commit timestamp: 2026-11-26T12:04:26+02:00 · code commit `b8bc40b86977907109df6099c6ef526fa03446b8`
