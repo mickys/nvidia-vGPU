@@ -4245,6 +4245,7 @@ static void test_public_linear_images(PFN_vkGetInstanceProcAddr gipa,
     VkDeviceMemory source_buffer_memory = alloc(source_buffer_req.size);
     VkDeviceMemory destination_buffer_memory = alloc(destination_buffer_req.size);
     VkDeviceMemory source_image_memory = alloc(source_image_req.size * 2);
+    VkDeviceMemory undersized_image_memory = alloc(source_image_req.size - 1);
     VkDeviceMemory destination_image_memory = alloc(destination_image_req.size);
     VkDeviceMemory one_d_memory = alloc(one_d_req.size);
     assert(bind_buffer(device, source_buffer, source_buffer_memory, 0) == VK_SUCCESS);
@@ -4253,6 +4254,10 @@ static void test_public_linear_images(PFN_vkGetInstanceProcAddr gipa,
     assert(bind_image(device, source_image, source_image_memory, source_image_req.alignment) ==
         VK_ERROR_OUT_OF_DEVICE_MEMORY);
     partial_buffer_create = false;
+    assert(bind_image(device, source_image, source_image_memory, 1) ==
+        VK_ERROR_MEMORY_MAP_FAILED);
+    assert(bind_image(device, source_image, undersized_image_memory, 0) ==
+        VK_ERROR_OUT_OF_DEVICE_MEMORY);
     VkBindImageMemoryInfo invalid_image_bind{};
     invalid_image_bind.sType = VK_STRUCTURE_TYPE_BIND_IMAGE_MEMORY_INFO;
     invalid_image_bind.pNext = &image_req_info;
@@ -4497,6 +4502,7 @@ static void test_public_linear_images(PFN_vkGetInstanceProcAddr gipa,
     free_memory(device, source_buffer_memory, nullptr);
     free_memory(device, destination_buffer_memory, nullptr);
     free_memory(device, source_image_memory, nullptr);
+    free_memory(device, undersized_image_memory, nullptr);
     free_memory(device, destination_image_memory, nullptr);
     free_commands(device, pool, 1, &command);
     destroy_pool(device, pool, nullptr);
