@@ -1,3 +1,13 @@
+## Vulkan · buffer/image Copy Commands 2 padded-region fixtures
+
+Normalized UTC commit timestamp: 2026-11-26T07:24:26Z · `1dea984` · current-source fixture evidence update
+
+Current-source strict -Wall -Wextra -Werror builds passed for the production ICD, WDDM fixture and direct ICD fixture; both private Wine replays exited zero. The WDDM fixture exercised the demonstrated core and KHR fixture aliases in both transfer directions. Multi-row padded regions whose bytes overlap only across different regions are rejected before any expected-copy callback and leave all shared backing bytes unchanged. Disjoint image rows placed in buffer row padding are accepted; exact callback offsets, all 32 backing bytes and surrounding guards are checked. This is controlled fixture evidence only. The four API rows remain Blocked because production exposes zero physical devices; no production support, native guest or GPU qualification is claimed.
+
+Exact approved patch SHA-256 `7d8faa00c108efe32eb2caaf70b622a258e9c90db9eabe7a28d1f8a1bcab8da8`; code commit `1dea98482d5d1b39d7a72d94e545bf313055b51f`; independent review `vulkan-review-copy2-padded-7d8faa00` (approved). Build log `01fb20f21b49d0359b774f814b769798c5a470ac5f54edd5c362f111c3142730`; WDDM executable `da14c75da6cb2ddc5c62abc49785e6ddadaac111a840f72b51dff72937b5fcda`; direct ICD executable `6e01dff661657fbf53359091a334ac4d936daad9d8d6c3c88488c0445a806c54`; production ICD DLL `13a8db131a1351f2b61f7ac9b422923438d2653b809835d15ae95cfdb815d089`; private Wine WDDM replay `85b1823cff1045b381dea2508b366ac052ce1acf86936fda0b08893026bcf7fa`; direct replay `86bed59c39fab2f92898af5c1c395b9c2a1f9f3e20812a25660d31e90f234fb5`.
+
+Run: `/root/.t3/worktrees/vgpu-drivers/tmp/runs/merger/sprint-padded-copy2-merge-01`.
+
 ## Vulkan · descriptor binding inspection lifetime lock
 
 Commit timestamp: 2026-11-26T09:18:18+02:00
