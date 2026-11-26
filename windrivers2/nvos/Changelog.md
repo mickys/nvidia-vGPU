@@ -1931,3 +1931,14 @@ Strict production ICD, WDDM fixture and direct ICD builds passed with `-Wall -We
 Private recorder functionality only. Public descriptor-buffer commands and extension remain gated; shader consumption and native execution are not established. Same-address generation reuse, buffer-handle reuse and a specific concurrent interleaving are not forced by this test. Catalog statuses are unchanged.
 
 Evidence: `./evidence.html#vulkan-descriptor-binding-lock-906074d8`; logs: `../tmp/runs/merger/sprint-descriptor-binding-lock-merge-01/`.
+
+
+## Vulkan · simulated KMD BDA descriptor copy-back fixture
+
+Code commit: `87d0f4f725b0f6e91dc4187ae7709dc4e8ac69e2` · 2026-11-26T16:00:38+02:00. Approved patch SHA-256: `66053e2f91b8f0e61976a55a073108548e393e2b5c05d3a0a557ed81411175b0`. Independent runtime verdict `vulkan-review-bda-kmd-runtime-66053e2f` passed within limited scope.
+
+Current-source WDK `wddm-check` passed with 20 warnings; the extracted callback fixture compiled with `-Werror=incompatible-function-pointer-types` and 16 other warnings; private Wine callback replay passed. The test executes extracted current KMD callback bodies and checks simulated VA copy-back for create/create-open descriptors, handle acquire/release accounting, external backing flags, and invalid-parameter rejection without address/handle publication.
+
+VA publication, MDL operations and handle lookup are mocked. No real DxgKrnl marshalling, GPU mapping, UMD-to-KMD integration, shader address use, hardware/guest behavior or failed GPU publication is established. Public BDA exposure remains outside this verdict; catalog statuses are unchanged.
+
+Evidence: `./evidence.html#vulkan-bda-kmd-copyback-87d0f4f7`; logs: `../tmp/runs/merger/sprint-bda-kmd-copyback-merge-01/`.
