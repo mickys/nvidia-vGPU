@@ -12,6 +12,9 @@ struct osvgpu_compute_qmd_input {
     uint64_t qmd_gpu_va, program_gpu_va, cb0_gpu_va;
     uint32_t program_bytes, cb0_bytes, gprs;
     uint16_t smem_min_kb, smem_target_kb, smem_max_kb;
+    /* Zero address disables release; otherwise write one 32-bit payload. */
+    uint64_t completion_gpu_va;
+    uint32_t completion_payload;
 };
 
 static inline int osvgpu_ada_smem_carveout(uint16_t size_kb)
@@ -60,7 +63,26 @@ static inline int osvgpu_encode_ada_compute_qmd(
          input->cb0_gpu_va < input->program_gpu_va + input->program_bytes))
         return OSVGPU_ERR_RANGE;
 
+    if (input->completion_gpu_va &&
+        ((input->completion_gpu_va & 3u) ||
+         input->completion_gpu_va >= limit ||
+         4u > limit - input->completion_gpu_va ||
+         (input->completion_gpu_va < input->qmd_gpu_va + 256u &&
+          input->qmd_gpu_va < input->completion_gpu_va + 4u) ||
+         (input->completion_gpu_va < input->program_gpu_va + input->program_bytes &&
+          input->program_gpu_va < input->completion_gpu_va + 4u) ||
+         (input->completion_gpu_va < input->cb0_gpu_va + input->cb0_bytes &&
+          input->cb0_gpu_va < input->completion_gpu_va + 4u)))
+        return OSVGPU_ERR_RANGE;
+
     uint32_t words[64] = {0};
+    if (input->completion_gpu_va) {
+        osvgpu_qmd_set_bits(words, 768, 40, input->completion_gpu_va);
+        osvgpu_qmd_set_bits(words, 819, 1, 1); /* FE_SYSMEMBAR */
+        osvgpu_qmd_set_bits(words, 823, 1, 1); /* release enable */
+        osvgpu_qmd_set_bits(words, 830, 2, 1); /* one word */
+        osvgpu_qmd_set_bits(words, 832, 32, input->completion_payload);
+    }
     osvgpu_qmd_set_bits(words, 580, 4, 3); /* QMDV03_00 */
     osvgpu_qmd_set_bits(words, 378, 1, 1); /* no API-visible call limit */
     osvgpu_qmd_set_bits(words, 134, 1, 1); /* global caching */

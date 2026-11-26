@@ -75,6 +75,45 @@ int main(void)
     check(bits(qmd, 1536, 49) == input.program_gpu_va,
           "program address");
 
+    check(qmd[24] == 0 && qmd[25] == 0 && qmd[26] == 0 && qmd[27] == 0,
+          "disabled completion leaves release words zero");
+    input.completion_payload = 0x12345678u;
+    check(osvgpu_encode_ada_compute_qmd(&input, qmd) == OSVGPU_OK &&
+          qmd[24] == 0 && qmd[25] == 0 && qmd[26] == 0 && qmd[27] == 0,
+          "disabled completion ignores payload");
+    struct osvgpu_compute_qmd_input release = input;
+    release.completion_gpu_va = UINT64_C(0xab12345678);
+    release.completion_payload = 0xdeadbeefu;
+    check(osvgpu_encode_ada_compute_qmd(&release, qmd) == OSVGPU_OK &&
+          qmd[24] == 0x12345678u && qmd[25] == 0x408800abu &&
+          qmd[26] == 0xdeadbeefu && qmd[27] == 0 &&
+          bits(qmd, 768, 40) == release.completion_gpu_va &&
+          bits(qmd, 819, 1) == 1 && bits(qmd, 823, 1) == 1 &&
+          bits(qmd, 830, 2) == 1 && bits(qmd, 832, 64) == 0xdeadbeefu,
+          "completion release exact words and field decode");
+    static const uint64_t invalid_completion[] = {
+        UINT64_C(0xab12345679), UINT64_C(0x10000000000),
+        UINT64_C(0x100100000), UINT64_C(0x1001000fc),
+        UINT64_C(0x100102000), UINT64_C(0x1001021fc),
+        UINT64_C(0x100103000), UINT64_C(0x10010300c),
+    };
+    for (unsigned i = 0; i < sizeof(invalid_completion) / sizeof(invalid_completion[0]); ++i) {
+        uint32_t before[64];
+        memset(qmd, 0x6d, sizeof(qmd));
+        memcpy(before, qmd, sizeof(qmd));
+        release.completion_gpu_va = invalid_completion[i];
+        check(osvgpu_encode_ada_compute_qmd(&release, qmd) == OSVGPU_ERR_RANGE &&
+              memcmp(qmd, before, sizeof(qmd)) == 0,
+              "invalid completion rejected without output mutation");
+    }
+    release.completion_gpu_va = UINT64_C(0xfffffffffc);
+    check(osvgpu_encode_ada_compute_qmd(&release, qmd) == OSVGPU_OK &&
+          bits(qmd, 768, 40) == release.completion_gpu_va,
+          "last representable aligned completion word");
+    release.completion_gpu_va = input.qmd_gpu_va + 256;
+    check(osvgpu_encode_ada_compute_qmd(&release, qmd) == OSVGPU_OK,
+          "adjacent completion is accepted after rejected attempts");
+
     static const uint16_t supported_smem[] = {0, 8, 16, 32, 64, 100};
     for (unsigned i = 0; i < sizeof(supported_smem) / sizeof(supported_smem[0]); ++i) {
         struct osvgpu_compute_qmd_input boundary = input;
