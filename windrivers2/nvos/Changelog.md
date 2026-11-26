@@ -1,3 +1,15 @@
+## Vulkan · command-pool trim regression coverage
+
+Commit timestamp: 2026-11-26T02:12:22+02:00 · `985e3fb`
+
+Integrated the exact independently approved test-only patch `3d9074870dec93f07c9186e88582bdcc050471f6ee530fd3c3a3448d239df414` on current source. MinGW C++17 `-Wall -Wextra -Werror` WDDM fixture build passed, and the isolated private Wine WDDM replay exited zero with the `vkTrimCommandPoolKHR` pass marker. No production ICD implementation was changed.
+
+The controlled maintenance1 fixture enables `VK_KHR_maintenance1`, uses a command pool created with `RESET_COMMAND_BUFFER_BIT`, resets a completed recorded primary and verifies this implementation’s allocator free counter increases, then records another executable primary and trims with flags zero. It checks allocator counters, ordered transport copies, resulting bytes and adjacent canaries after submission. The counter assertions capture this implementation’s immediate release behavior, not a Vulkan requirement that reset with flags zero must release allocations.
+
+Individual evidence was added for `vkResetCommandBuffer` (public status remains Blocked) and `vkTrimCommandPoolKHR` (public status remains Unassessed). Physical-device discovery remains closed. This is offline CPU/Wine evidence only; no native driver, public device, Vulkan 1.1 core alias, application or GPU qualification is claimed.
+
+Independent review: `vulkan-review-trim-3d907487` (PASS for this test-only patch). Current-source integration: `vulkan-sprint-merge-trim-3d907487`.
+
 ## Vulkan · descriptor and pipeline layouts
 
 Commit timestamp: 2026-11-26T01:56:26+02:00 · `4572dae`

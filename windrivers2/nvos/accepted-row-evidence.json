@@ -849,7 +849,7 @@
     {
       "api": "Vulkan",
       "name": "vkResetCommandBuffer",
-      "description": "The controlled private primary-buffer fixture verified per-buffer reset routing, enforcement of the pool RESET_COMMAND_BUFFER creation flag, loader-prefix/live handle ownership preservation, stale-record clearing and byte-verified rerecording. Public physical-device enumeration remains zero, so public vkResetCommandBuffer is blocked and unqualified."
+      "description": "Controlled trim WDDM fixture resets the completed recorded command buffer and checks its allocator free counter increases before rerecording. This is this implementation’s immediate release behavior, not a general Vulkan requirement. Public status remains Blocked because physical-device discovery is closed. Current-source MinGW C++17 Werror WDDM fixture build passed and private Wine WDDM replay exited zero. The controlled maintenance1 fixture enables VK_KHR_maintenance1, uses a RESET_COMMAND_BUFFER_BIT pool, confirms reset of a completed recorded buffer and then trims while a newly recorded primary is executable. It checks allocator counters, ordered transport copies, output bytes and canaries after submission. The allocator counter assertions document this implementation’s immediate release behavior only; they are not general Vulkan requirements. Physical-device discovery remains closed; no native KMD, Vulkan 1.1 core-alias, public-device or GPU qualification is claimed."
     },
     {
       "api": "Vulkan",
@@ -1260,6 +1260,11 @@
       "api": "Vulkan",
       "name": "vkDestroyPipelineLayout",
       "description": "Destroys pipeline layouts with allocator pairing and ownership checks in the controlled WDDM fixture. Current-source MinGW Werror production ICD and controlled WDDM fixture builds passed; private Wine WDDM replay passed with the accepted debug-utils fixture also active, and the direct ICD fixture exited zero. Covers copied descriptor bindings and immutable samplers, push-constant ranges, compatibility/limits validation, output initialization, allocator rollback and ownership checks. Public status remains Unassessed because physical-device discovery is closed; no native/public device, application or GPU qualification is claimed."
+    },
+    {
+      "api": "Vulkan",
+      "name": "vkTrimCommandPoolKHR",
+      "description": "Controlled WDDM fixture calls vkTrimCommandPoolKHR with flags zero on a pool containing a newly executable primary. Allocator counters remain unchanged through trim; the command then submits exact ordered copies and preserves output bytes and adjacent canaries. Counter behavior describes this implementation, not a general Vulkan requirement. Public status remains Unassessed because physical-device discovery is closed. Current-source MinGW C++17 Werror WDDM fixture build passed and private Wine WDDM replay exited zero. The controlled maintenance1 fixture enables VK_KHR_maintenance1, uses a RESET_COMMAND_BUFFER_BIT pool, confirms reset of a completed recorded buffer and then trims while a newly recorded primary is executable. It checks allocator counters, ordered transport copies, output bytes and canaries after submission. The allocator counter assertions document this implementation’s immediate release behavior only; they are not general Vulkan requirements. Physical-device discovery remains closed; no native KMD, Vulkan 1.1 core-alias, public-device or GPU qualification is claimed."
     }
   ]
 }
