@@ -1,3 +1,13 @@
+## Vulkan · fixture-only buffer view range and teardown evidence
+
+Normalized UTC commit timestamp: 2026-11-26T04:50:18Z · `9adddec` · current-source checklist/evidence update
+
+Current-source strict -Wall -Wextra -Werror builds passed for the production ICD, WDDM fixture and direct ICD fixture; both private Wine replays exited zero. The WDDM fixture-only buffer-view entrypoints accepted an odd three-byte R8_UNORM range and a VK_WHOLE_SIZE range, rejected invalid ranges and incomplete callbacks, checked exact allocator pairing and callbacks outside the device lock, and verified device teardown released the view and backing resource. Public GIPA/GDPA still omit vkCreateBufferView and vkDestroyBufferView; R8_UNORM uniform texel buffer features remain unadvertised. This evidence does not establish shader consumption, native behavior or GPU support.
+
+Exact approved patch SHA-256 `c067a23d873b4e1b2bcf976f4390ce345c5784765c90c70ee501e9cb6d2284dd`; code commit `9adddec87f0773add4f68773fc3dd1930e796420`; independent review `vulkan-review-buffer-view-teardown-c067a23d` (no blocking findings). Build log `e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855`; WDDM executable `d6962f0cb60cb3ef95729d4154de890cf0611dd12a7983d0b86c5d93f2a14f27`; direct executable `6e01dff661657fbf53359091a334ac4d936daad9d8d6c3c88488c0445a806c54`; production ICD DLL `e8de06b7f8086e0d319f795d43be1f09c831ba12f58a4192e212795a144ef5d3`; private Wine WDDM replay `3d18696c8149b5bea24e2c59df306ab9774d3ccaeb2587daddb05010ac068af2`; direct replay `662d87ad8f4a00a341348c3c0ef96da6a7c7cc7142f2b6a2dabe66c899231a40`.
+
+Run: `/root/.t3/worktrees/vgpu-drivers/tmp/runs/merger/sprint-buffer-view-merge-01`.
+
 ## Vulkan · Copy Buffer 2 fixture late binding and overlap validation
 
 Commit timestamp: 2026-11-26T06:40:46+02:00 · `4b142ef` · current checklist/evidence update
