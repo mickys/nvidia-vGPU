@@ -1,3 +1,13 @@
+## Vulkan · secondary descriptor dependency validation
+
+Normalized UTC code commit timestamp: 2026-11-26T07:43:02Z · `8b42d379` · fixture-only evidence update
+
+Strict current-source C++17 `-Wall -Wextra -Werror` builds passed for the WDDM fixture, direct ICD fixture and production ICD. Both private Wine replays exited zero. The WDDM fixture recorded a descriptor bind in a secondary, then verified that ending the executing primary returns `VK_ERROR_INITIALIZATION_FAILED` after the descriptor set is freed. A separate allocator callback case destroyed the referenced pipeline layout, forced a replacement at the exact same address, and verified that ending the primary still fails. These are defensive invalid-usage checks; graphics and compute descriptor execution remain outside the evidence.
+
+Exact approved patch SHA-256 `c4ce5f0df0b708f8af23a3b6c69a15a08bad09f52bcc73f0e138c9a8e99d45d2`; code commit `8b42d379f64349b2c421f2e8f5aaeb501a8efa51`; independent review `vulkan-review-descriptor-secondary-c4ce5f0d` (approved). The review's recorded negative controls independently removed secondary-execution traversal; the set-free and same-address layout-reuse cases each failed at the expected primary-end assertion. Current-source build log SHA-256 `5dae9a508c38b4512c6a5b158588b06004b6cc2592655669e2ec55ceb9e04f29`; WDDM executable `3a7a187b8252220bb57beb4cc710b5b14b1d6e6acb4a4486faf2c58fe22974a2`; direct ICD executable `6e01dff661657fbf53359091a334ac4d936daad9d8d6c3c88488c0445a806c54`; production ICD DLL `c8ddfd60f50e82afdcc17f28763acda17d36936132a3461985282a353cb1764d`; private Wine WDDM replay `a2f73db2eb1e912fef2e94b9e4671dfabe425b62f4545e9618188e4a4c146a75`; direct ICD replay `273d99cdb84d766301af2ca42a48e3685cea830060bac840e9948b4f9291c214`.
+
+`vkCmdBindDescriptorSets` and `vkCmdExecuteCommands` catalog rows remain Blocked; `vkEndCommandBuffer` remains Unassessed. No status promotion, native qualification, production descriptor execution, or GPU claim. Run: `/root/.t3/worktrees/vgpu-drivers/tmp/runs/merger/sprint-descriptor-secondary-correction-merge-01`.
+
 ## Vulkan · synchronous vkQueueSubmit input lifetime prerequisite
 
 Normalized UTC commit timestamp: 2026-11-26T07:33:19Z · `40b4787` · current-source fixture evidence update
