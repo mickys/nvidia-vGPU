@@ -358,6 +358,11 @@ static DWORD WINAPI event_reader_thread(void *context)
     return 0;
 }
 
+extern "C" VKAPI_ATTR VkResult VKAPI_CALL osvgpu_vulkan_fixture_queue_submit2(
+    VkQueue, uint32_t, const VkSubmitInfo2 *, VkFence);
+extern "C" VKAPI_ATTR VkResult VKAPI_CALL osvgpu_vulkan_fixture_queue_submit2_khr(
+    VkQueue, uint32_t, const VkSubmitInfo2KHR *, VkFence);
+
 static void test_timeline_host_semaphores(PFN_vkGetInstanceProcAddr gipa,
     VkInstance instance, VkPhysicalDevice physical, VkDeviceQueueCreateInfo *queue_info,
     PFN_vkCreateDevice create_device, PFN_vkDestroyDevice destroy_device)
@@ -376,6 +381,12 @@ static void test_timeline_host_semaphores(PFN_vkGetInstanceProcAddr gipa,
     features.pNext = &supported;
     get_features2(physical, &features);
     assert(supported.timelineSemaphore == VK_TRUE);
+    VkPhysicalDeviceSynchronization2Features supported_sync2{};
+    supported_sync2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SYNCHRONIZATION_2_FEATURES;
+    supported_sync2.synchronization2 = VK_TRUE;
+    features.pNext = &supported_sync2;
+    get_features2(physical, &features);
+    assert(supported_sync2.synchronization2 == VK_FALSE);
 
     const char *timeline_extension[] = { VK_KHR_TIMELINE_SEMAPHORE_EXTENSION_NAME,
         VK_KHR_MAINTENANCE1_EXTENSION_NAME };
@@ -401,6 +412,7 @@ static void test_timeline_host_semaphores(PFN_vkGetInstanceProcAddr gipa,
         VK_SUCCESS && rejected);
     assert(gdpa(rejected, "vkGetSemaphoreCounterValueKHR") &&
         gdpa(rejected, "vkSignalSemaphoreKHR") && gdpa(rejected, "vkWaitSemaphoresKHR"));
+    assert(!gdpa(rejected, "vkQueueSubmit2") && !gdpa(rejected, "vkQueueSubmit2KHR"));
     const auto rejected_create = reinterpret_cast<PFN_vkCreateSemaphore>(
         gdpa(rejected, "vkCreateSemaphore"));
     VkSemaphoreTypeCreateInfo rejected_type{};
@@ -433,7 +445,11 @@ static void test_timeline_host_semaphores(PFN_vkGetInstanceProcAddr gipa,
         gdpa(device, "vkWaitSemaphoresKHR"));
     const auto queue_submit = reinterpret_cast<PFN_vkQueueSubmit>(
         gdpa(device, "vkQueueSubmit"));
+    const auto queue_submit2 = osvgpu_vulkan_fixture_queue_submit2_khr;
+    const auto queue_submit2_core = osvgpu_vulkan_fixture_queue_submit2;
     assert(create_semaphore && destroy_semaphore && get_counter && signal && wait && queue_submit);
+    assert(!gdpa(device, "vkQueueSubmit2") && !gdpa(device, "vkQueueSubmit2KHR"));
+    assert(!gipa(instance, "vkQueueSubmit2") && !gipa(instance, "vkQueueSubmit2KHR"));
 
     VkSemaphoreTypeCreateInfo type{};
     type.sType = VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO;
@@ -505,6 +521,75 @@ static void test_timeline_host_semaphores(PFN_vkGetInstanceProcAddr gipa,
         device, 0, 0, &queue);
     assert(queue && queue_submit(queue, 1, &submit, VK_NULL_HANDLE) ==
         VK_ERROR_INITIALIZATION_FAILED);
+    VkSemaphoreSubmitInfo sync2_signal{};
+    sync2_signal.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO;
+    sync2_signal.semaphore = second;
+    sync2_signal.value = 3;
+    sync2_signal.stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+    VkSubmitInfo2 sync2_submit{};
+    sync2_submit.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2;
+    sync2_submit.signalSemaphoreInfoCount = 1;
+    sync2_submit.pSignalSemaphoreInfos = &sync2_signal;
+    assert(queue_submit2(queue, 1, &sync2_submit, VK_NULL_HANDLE) == VK_SUCCESS);
+    assert(get_counter(device, second, &value) == VK_SUCCESS && value == 3);
+    VkSemaphoreSubmitInfo sync2_wait = sync2_signal;
+    sync2_wait.value = 3;
+    sync2_wait.stageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT;
+    sync2_submit.signalSemaphoreInfoCount = 0;
+    sync2_submit.pSignalSemaphoreInfos = nullptr;
+    sync2_submit.waitSemaphoreInfoCount = 1;
+    sync2_submit.pWaitSemaphoreInfos = &sync2_wait;
+    assert(queue_submit2(queue, 1, &sync2_submit, VK_NULL_HANDLE) == VK_SUCCESS);
+    sync2_signal.value = 4;
+    sync2_wait.value = 4;
+    VkSubmitInfo2 future_batches[2]{};
+    future_batches[0].sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2;
+    future_batches[0].signalSemaphoreInfoCount = 1;
+    future_batches[0].pSignalSemaphoreInfos = &sync2_signal;
+    future_batches[1].sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2;
+    future_batches[1].waitSemaphoreInfoCount = 1;
+    future_batches[1].pWaitSemaphoreInfos = &sync2_wait;
+    assert(queue_submit2(queue, 2, future_batches, VK_NULL_HANDLE) == VK_SUCCESS);
+    assert(get_counter(device, second, &value) == VK_SUCCESS && value == 4);
+    sync2_signal.value = 5;
+    sync2_submit.waitSemaphoreInfoCount = 0;
+    sync2_submit.pWaitSemaphoreInfos = nullptr;
+    sync2_submit.signalSemaphoreInfoCount = 1;
+    sync2_submit.pSignalSemaphoreInfos = &sync2_signal;
+    assert(queue_submit2(queue, 1, &sync2_submit, VK_NULL_HANDLE) == VK_SUCCESS);
+    assert(get_counter(device, second, &value) == VK_SUCCESS && value == 5);
+    sync2_submit.signalSemaphoreInfoCount = 0;
+    sync2_submit.pSignalSemaphoreInfos = nullptr;
+    sync2_submit.waitSemaphoreInfoCount = 1;
+    sync2_submit.pWaitSemaphoreInfos = &sync2_wait;
+    sync2_wait.stageMask = UINT64_C(1) << 63;
+    assert(queue_submit2(queue, 1, &sync2_submit, VK_NULL_HANDLE) ==
+        VK_ERROR_INITIALIZATION_FAILED);
+    assert(get_counter(device, second, &value) == VK_SUCCESS && value == 5);
+    sync2_wait.stageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT;
+    sync2_wait.deviceIndex = 1;
+    assert(queue_submit2(queue, 1, &sync2_submit, VK_NULL_HANDLE) ==
+        VK_ERROR_INITIALIZATION_FAILED);
+    sync2_wait.deviceIndex = 0;
+    sync2_submit.flags = VK_SUBMIT_PROTECTED_BIT;
+    assert(queue_submit2(queue, 1, &sync2_submit, VK_NULL_HANDLE) ==
+        VK_ERROR_INITIALIZATION_FAILED);
+    sync2_submit.flags = 0;
+    assert(get_counter(device, second, &value) == VK_SUCCESS && value == 5);
+    sync2_signal.value = 6;
+    sync2_submit.waitSemaphoreInfoCount = 0;
+    sync2_submit.pWaitSemaphoreInfos = nullptr;
+    sync2_submit.signalSemaphoreInfoCount = 1;
+    sync2_submit.pSignalSemaphoreInfos = &sync2_signal;
+    assert(queue_submit2_core(queue, 1, &sync2_submit, VK_NULL_HANDLE) == VK_SUCCESS);
+    assert(get_counter(device, second, &value) == VK_SUCCESS && value == 6);
+    sync2_wait.value = 6;
+    sync2_wait.stageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT;
+    sync2_submit.signalSemaphoreInfoCount = 0;
+    sync2_submit.pSignalSemaphoreInfos = nullptr;
+    sync2_submit.waitSemaphoreInfoCount = 1;
+    sync2_submit.pWaitSemaphoreInfos = &sync2_wait;
+    assert(queue_submit2_core(queue, 1, &sync2_submit, VK_NULL_HANDLE) == VK_SUCCESS);
 
     // A command-bearing timeline submit owns its command and resources while
     // deferred. The same-thread host signal must run the existing executor only
@@ -606,6 +691,53 @@ static void test_timeline_host_semaphores(PFN_vkGetInstanceProcAddr gipa,
     expected_source_offset = expected_destination_offset = 0;
     expected_copy_bytes = osvgpu_probe_buffer_bytes;
     std::puts("PASS deferred timeline command submit: no early execution, exact copy, and fence retirement");
+
+    VkCommandBufferSubmitInfo sync2_command{};
+    sync2_command.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO;
+    sync2_command.commandBuffer = deferred_command;
+    sync2_command.deviceMask = 1;
+    VkSubmitInfo2 sync2_command_submit{};
+    sync2_command_submit.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2;
+    sync2_command_submit.commandBufferInfoCount = 1;
+    sync2_command_submit.pCommandBufferInfos = &sync2_command;
+    VkFence sync2_fence{};
+    assert(create_deferred_fence(device, &deferred_fence_info, nullptr, &sync2_fence) == VK_SUCCESS);
+    std::memset(deferred_destination, 0x5a, 64);
+    VkSemaphoreSubmitInfo allocation_wait{};
+    allocation_wait.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO;
+    allocation_wait.semaphore = deferred_wait;
+    allocation_wait.value = 1;
+    allocation_wait.stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+    VkSemaphoreSubmitInfo allocation_signal = allocation_wait;
+    allocation_signal.semaphore = deferred_done;
+    allocation_signal.value = 2;
+    auto allocation_submit = sync2_command_submit;
+    allocation_submit.waitSemaphoreInfoCount = 1;
+    allocation_submit.pWaitSemaphoreInfos = &allocation_wait;
+    allocation_submit.signalSemaphoreInfoCount = 1;
+    allocation_submit.pSignalSemaphoreInfos = &allocation_signal;
+    // Two batch arrays, three wait arrays, a command array and two signal arrays.
+    for (int failure = 0; failure < 8; ++failure) {
+        osvgpu_vulkan_fixture_fail_submit_allocation_after(failure);
+        assert(queue_submit2(queue, 1, &allocation_submit, sync2_fence) ==
+            VK_ERROR_OUT_OF_HOST_MEMORY);
+        assert(deferred_fence_status(device, sync2_fence) == VK_NOT_READY);
+        assert(get_counter(device, deferred_done, &deferred_done_value) == VK_SUCCESS &&
+            deferred_done_value == 1);
+        for (uint32_t i = 0; i < 64; ++i) assert(deferred_destination[i] == 0x5a);
+    }
+    osvgpu_vulkan_fixture_fail_submit_allocation_after(-1);
+    expected_copy_bytes = 64;
+    simulate_ranged_copy = true;
+    assert(queue_submit2(queue, 1, &sync2_command_submit, sync2_fence) == VK_SUCCESS);
+    assert(deferred_fence_status(device, sync2_fence) == VK_SUCCESS &&
+        std::memcmp(deferred_destination, deferred_source, 64) == 0);
+    const auto destroy_sync2_fence = reinterpret_cast<PFN_vkDestroyFence>(
+        gdpa(device, "vkDestroyFence"));
+    assert(destroy_sync2_fence);
+    destroy_sync2_fence(device, sync2_fence, nullptr);
+    simulate_ranged_copy = false;
+    expected_copy_bytes = osvgpu_probe_buffer_bytes;
 
     // Park the sole executor inside its first WDDM render callback. A second
     // host signal on an unrelated timeline semaphore must return without
@@ -1200,6 +1332,11 @@ static void test_timeline_host_semaphores(PFN_vkGetInstanceProcAddr gipa,
     unresolved_head.pSignalSemaphores = &projected_signal;
     assert(queue_submit(queue, 1, &unresolved_head, head_fence) == VK_SUCCESS);
     assert(fence_status(device, head_fence) == VK_NOT_READY);
+    VkFence zero_sync2_fence{};
+    assert(create_fence(device, &fence_info, nullptr, &zero_sync2_fence) == VK_SUCCESS);
+    assert(queue_submit2(queue, 0, nullptr, zero_sync2_fence) == VK_SUCCESS);
+    assert(queue_submit2(queue, 0, nullptr, VK_NULL_HANDLE) == VK_SUCCESS);
+    assert(fence_status(device, zero_sync2_fence) == VK_NOT_READY);
     for (uint32_t i = 0; i < 64; ++i) deferred_destination[i] = 0xa5;
     VkSubmitInfo binary_follower{};
     binary_follower.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
@@ -1240,6 +1377,7 @@ static void test_timeline_host_semaphores(PFN_vkGetInstanceProcAddr gipa,
     assert(fence_status(device, binary_follower_fence) == VK_SUCCESS);
     assert(fence_status(device, empty_follower_fence) == VK_SUCCESS);
     assert(fence_status(device, zero_follower_fence) == VK_SUCCESS);
+    assert(fence_status(device, zero_sync2_fence) == VK_SUCCESS);
     assert(fence_status(device, rejected_fence) == VK_NOT_READY);
     assert(std::memcmp(deferred_destination, deferred_source, 64) == 0);
     assert(queue_submit(queue, 1, &invalid_follower, VK_NULL_HANDLE) ==
@@ -1247,6 +1385,7 @@ static void test_timeline_host_semaphores(PFN_vkGetInstanceProcAddr gipa,
     destroy_fence(device, zero_follower_fence, nullptr);
     destroy_fence(device, rejected_fence, nullptr);
     destroy_fence(device, empty_follower_fence, nullptr);
+    destroy_fence(device, zero_sync2_fence, nullptr);
     destroy_fence(device, binary_follower_fence, nullptr);
     destroy_fence(device, head_fence, nullptr);
     destroy_semaphore(device, unavailable_wait, nullptr);

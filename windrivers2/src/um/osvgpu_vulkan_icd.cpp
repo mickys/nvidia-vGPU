@@ -10672,6 +10672,117 @@ static VKAPI_ATTR VkResult VKAPI_CALL queue_submit(VkQueue queue, uint32_t count
 }
 
 #ifdef OSVGPU_WDDM_FIXTURE
+struct osvgpu_submit2_inputs {
+    osvgpu_submit_inputs legacy{};
+    VkTimelineSemaphoreSubmitInfo *timeline = nullptr;
+    uint32_t initialized_timeline = 0;
+
+    ~osvgpu_submit2_inputs()
+    {
+        for (uint32_t i = 0; i < initialized_timeline; ++i) {
+            std::free(const_cast<uint64_t *>(timeline[i].pWaitSemaphoreValues));
+            std::free(const_cast<uint64_t *>(timeline[i].pSignalSemaphoreValues));
+        }
+        std::free(timeline);
+    }
+};
+
+extern "C" VKAPI_ATTR VkResult VKAPI_CALL osvgpu_vulkan_fixture_queue_submit2(VkQueue queue, uint32_t count,
+    const VkSubmitInfo2 *submits, VkFence fence)
+{
+    if (!queue || !queue->owner || (count && !submits))
+        return VK_ERROR_INITIALIZATION_FAILED;
+
+    // This fixture models one unprotected device. Validate those submit
+    // properties before adapting to the shared legacy ownership path.
+    if (!count) return queue_submit(queue, 0, nullptr, fence);
+    osvgpu_submit2_inputs inputs{};
+    inputs.legacy.batches = allocate_submit_array<VkSubmitInfo>(count);
+    if (!inputs.legacy.batches) return VK_ERROR_OUT_OF_HOST_MEMORY;
+    inputs.timeline = allocate_submit_array<VkTimelineSemaphoreSubmitInfo>(count);
+    if (!inputs.timeline) return VK_ERROR_OUT_OF_HOST_MEMORY;
+    for (uint32_t i = 0; i < count; ++i) {
+        const auto &src = submits[i];
+        if (src.sType != VK_STRUCTURE_TYPE_SUBMIT_INFO_2 || src.pNext ||
+            src.flags != 0 ||
+            (src.waitSemaphoreInfoCount && !src.pWaitSemaphoreInfos) ||
+            (src.commandBufferInfoCount && !src.pCommandBufferInfos) ||
+            (src.signalSemaphoreInfoCount && !src.pSignalSemaphoreInfos))
+            return VK_ERROR_INITIALIZATION_FAILED;
+        const uint32_t wait_count = src.waitSemaphoreInfoCount;
+        const uint32_t command_count = src.commandBufferInfoCount;
+        const uint32_t signal_count = src.signalSemaphoreInfoCount;
+        auto *waits = wait_count ? allocate_submit_array<VkSemaphore>(wait_count) : nullptr;
+        auto *wait_stages = wait_count ?
+            allocate_submit_array<VkPipelineStageFlags>(wait_count) : nullptr;
+        auto *wait_values = wait_count ? allocate_submit_array<uint64_t>(wait_count) : nullptr;
+        auto *commands = command_count ?
+            allocate_submit_array<VkCommandBuffer>(command_count) : nullptr;
+        auto *signals = signal_count ? allocate_submit_array<VkSemaphore>(signal_count) : nullptr;
+        auto *signal_values = signal_count ? allocate_submit_array<uint64_t>(signal_count) : nullptr;
+        auto &dst = inputs.legacy.batches[i];
+        dst = {};
+        dst.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+        dst.waitSemaphoreCount = wait_count;
+        dst.pWaitSemaphores = waits;
+        dst.pWaitDstStageMask = wait_stages;
+        dst.commandBufferCount = command_count;
+        dst.pCommandBuffers = commands;
+        dst.signalSemaphoreCount = signal_count;
+        dst.pSignalSemaphores = signals;
+        ++inputs.legacy.initialized;
+        auto &timeline = inputs.timeline[i];
+        timeline = {};
+        timeline.sType = VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO;
+        timeline.waitSemaphoreValueCount = wait_count;
+        timeline.pWaitSemaphoreValues = wait_values;
+        timeline.signalSemaphoreValueCount = signal_count;
+        timeline.pSignalSemaphoreValues = signal_values;
+        ++inputs.initialized_timeline;
+        dst.pNext = &timeline;
+        if ((wait_count && (!waits || !wait_stages || !wait_values)) ||
+            (command_count && !commands) || (signal_count && (!signals || !signal_values)))
+            return VK_ERROR_OUT_OF_HOST_MEMORY;
+        for (uint32_t j = 0; j < src.waitSemaphoreInfoCount; ++j) {
+            const auto &sem = src.pWaitSemaphoreInfos[j];
+            if (sem.sType != VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO || sem.pNext ||
+                sem.deviceIndex != 0 || !transfer_wait_stage_mask_valid(
+                    static_cast<VkPipelineStageFlags>(sem.stageMask)) ||
+                static_cast<uint64_t>(static_cast<VkPipelineStageFlags>(sem.stageMask)) != sem.stageMask)
+                return VK_ERROR_INITIALIZATION_FAILED;
+            waits[j] = sem.semaphore;
+            wait_stages[j] = static_cast<VkPipelineStageFlags>(sem.stageMask);
+            wait_values[j] = sem.value;
+        }
+        for (uint32_t j = 0; j < src.commandBufferInfoCount; ++j) {
+            const auto &cmd = src.pCommandBufferInfos[j];
+            if (cmd.sType != VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO || cmd.pNext ||
+                cmd.deviceMask != 1)
+                return VK_ERROR_INITIALIZATION_FAILED;
+            commands[j] = cmd.commandBuffer;
+        }
+        for (uint32_t j = 0; j < src.signalSemaphoreInfoCount; ++j) {
+            const auto &sem = src.pSignalSemaphoreInfos[j];
+            if (sem.sType != VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO || sem.pNext ||
+                sem.deviceIndex != 0 || !transfer_wait_stage_mask_valid(
+                    static_cast<VkPipelineStageFlags>(sem.stageMask)) ||
+                static_cast<uint64_t>(static_cast<VkPipelineStageFlags>(sem.stageMask)) != sem.stageMask ||
+                sem.stageMask != VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT)
+                return VK_ERROR_INITIALIZATION_FAILED;
+            signals[j] = sem.semaphore;
+            signal_values[j] = sem.value;
+        }
+    }
+    return queue_submit(queue, count, inputs.legacy.batches, fence);
+}
+extern "C" VKAPI_ATTR VkResult VKAPI_CALL osvgpu_vulkan_fixture_queue_submit2_khr(
+    VkQueue queue, uint32_t count, const VkSubmitInfo2KHR *submits, VkFence fence)
+{
+    return osvgpu_vulkan_fixture_queue_submit2(queue, count, submits, fence);
+}
+#endif
+
+#ifdef OSVGPU_WDDM_FIXTURE
 extern "C" ICD_EXPORT void WINAPI osvgpu_vulkan_fixture_set_buffer_gpu_address(
     VkBuffer buffer, uint64_t address)
 {
@@ -11046,6 +11157,9 @@ static VKAPI_ATTR void VKAPI_CALL get_features2(VkPhysicalDevice device, VkPhysi
         if (chain->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES) {
             auto *timeline = reinterpret_cast<VkPhysicalDeviceTimelineSemaphoreFeatures *>(chain);
             timeline->timelineSemaphore = VK_TRUE;
+        } else if (chain->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SYNCHRONIZATION_2_FEATURES) {
+            auto *sync2 = reinterpret_cast<VkPhysicalDeviceSynchronization2Features *>(chain);
+            sync2->synchronization2 = VK_FALSE;
         }
     }
 #endif
