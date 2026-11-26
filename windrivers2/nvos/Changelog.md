@@ -1,3 +1,15 @@
+## Vulkan · private Push Constants 2 recorder ownership fixture
+
+Commit timestamp: 2026-11-26T12:23:42+02:00 · code commit `dc43bbd7b21bf10e822dc9bd2e951c6ce9faaefb`
+
+The private WDDM fixture exercises separate internal adapters for the core and KHR Push Constants 2 command forms. For each adapter, it records an 8-byte payload with overlapping compute and vertex stage flags, mutates the caller's buffer, and checks the retained values independently for both stages. Failure injection covers each of the two command-pool callback allocations and checks out-of-host-memory reporting, partial-allocation release, payload rollback, reset behavior and final allocator pairing.
+
+Both public command names remain unavailable through instance and device dispatch. The fixture adapters reuse the legacy recorder and the transfer-only fixture queue does not qualify public graphics or compute command execution. `vkCmdPushConstants2` and `vkCmdPushConstants2KHR` remain **Blocked** because production exposes zero physical devices. No public exposure, native guest or GPU qualification is claimed.
+
+Strict current-source `-Wall -Wextra -Werror` builds passed for the WDDM fixture, direct ICD fixture and production ICD DLL; both private Wine replays exited zero.
+
+Approved patch SHA-256 `fbad3b2c65a81513554a2db0dd4df2b4cc86b4c5017d3c943fb225bdd664a2d8`; review `vulkan-review-push-constants2-fbad3b2c` (approved). Evidence: [private Push Constants 2 ownership fixture](./evidence.html#vulkan-push-constants2-private-dc43bbd). Run: `/root/.t3/worktrees/vgpu-drivers/tmp/runs/merger/sprint-push-constants2-merge-01`.
+
 ## Vulkan · private linear-image subresource layout 2 chain fixture
 
 Commit timestamp: 2026-11-26T12:15:04+02:00 · code commit `33c1ec2365f9d8b9c26848b63f6420bf7598acb2`
