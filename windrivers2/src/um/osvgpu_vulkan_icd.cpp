@@ -496,6 +496,7 @@ struct VkImage_T {
     VkAllocationCallbacks allocator;
     VkImageType type;
     VkFormat format;
+    VkImageLayout create_initial_layout;
     VkExtent3D extent;
     VkImageTiling tiling;
     VkImageUsageFlags usage;
@@ -6409,6 +6410,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL create_image(VkDevice device,
     image->owner = device;
     image->type = info->imageType;
     image->format = info->format;
+    image->create_initial_layout = info->initialLayout;
     image->extent = info->extent;
     image->tiling = info->tiling;
     image->usage = info->usage;
@@ -6844,6 +6846,109 @@ static VKAPI_ATTR VkResult VKAPI_CALL copy_image_to_memory(VkDevice device,
     return VK_SUCCESS;
 }
 
+static VKAPI_ATTR VkResult VKAPI_CALL copy_image_to_image(VkDevice device,
+    const VkCopyImageToImageInfo *info)
+{
+    if (!device || !info || info->sType != VK_STRUCTURE_TYPE_COPY_IMAGE_TO_IMAGE_INFO ||
+        info->pNext || info->flags || !info->regionCount || !info->pRegions)
+        return VK_ERROR_INITIALIZATION_FAILED;
+    AcquireSRWLockExclusive(&device->sync_lock);
+    VkImage src = info->srcImage, dst = info->dstImage;
+    const auto supported_image = [&](VkImage image, VkImageUsageFlags usage,
+        VkImageLayout layout) {
+        return image && image->owner == device && image->live && !image->destroy_requested &&
+            !image->destroying && image->storage && image->storage->allocation && image->memory &&
+            !image->memory->freed && (image->usage & VK_IMAGE_USAGE_HOST_TRANSFER_BIT) &&
+            (image->usage & usage) && !image->pending_uses && image->layout == layout &&
+            (layout == VK_IMAGE_LAYOUT_GENERAL ||
+                (layout == VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL && usage == VK_IMAGE_USAGE_TRANSFER_SRC_BIT) ||
+                (layout == VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL && usage == VK_IMAGE_USAGE_TRANSFER_DST_BIT)) &&
+            image->type == VK_IMAGE_TYPE_2D && image->format == VK_FORMAT_R8_UNORM &&
+            image->tiling == VK_IMAGE_TILING_LINEAR && image->extent.depth == 1;
+    };
+    if (device->lost || device->queue_busy || device->timeline_head || device->timeline_progressing ||
+        !supported_image(src, VK_IMAGE_USAGE_TRANSFER_SRC_BIT, info->srcImageLayout) ||
+        !supported_image(dst, VK_IMAGE_USAGE_TRANSFER_DST_BIT, info->dstImageLayout) ||
+        src->format != dst->format || src->extent.width != dst->extent.width ||
+        src->extent.height != dst->extent.height || src->extent.depth != dst->extent.depth ||
+        src->tiling != dst->tiling || src->usage != dst->usage ||
+        src->create_initial_layout != dst->create_initial_layout) {
+        const VkResult result = device->lost ? VK_ERROR_DEVICE_LOST : VK_ERROR_INITIALIZATION_FAILED;
+        ReleaseSRWLockExclusive(&device->sync_lock);
+        return result;
+    }
+    // Validate all regions and reject any read/write intersection when images
+    // share a backing allocation. This makes the entire batch safe to execute
+    // in order without exposing partial results for invalid input.
+    for (uint32_t i = 0; i < info->regionCount; ++i) {
+        const auto &r = info->pRegions[i];
+        if (r.sType != VK_STRUCTURE_TYPE_IMAGE_COPY_2 || r.pNext ||
+            r.srcSubresource.aspectMask != VK_IMAGE_ASPECT_COLOR_BIT ||
+            r.dstSubresource.aspectMask != VK_IMAGE_ASPECT_COLOR_BIT ||
+            r.srcSubresource.mipLevel || r.dstSubresource.mipLevel ||
+            r.srcSubresource.baseArrayLayer || r.dstSubresource.baseArrayLayer ||
+            r.srcSubresource.layerCount != 1 || r.dstSubresource.layerCount != 1 ||
+            r.srcOffset.x < 0 || r.srcOffset.y < 0 || r.srcOffset.z ||
+            r.dstOffset.x < 0 || r.dstOffset.y < 0 || r.dstOffset.z ||
+            !r.extent.width || !r.extent.height || r.extent.depth != 1 ||
+            static_cast<uint64_t>(r.srcOffset.x) + r.extent.width > src->extent.width ||
+            static_cast<uint64_t>(r.srcOffset.y) + r.extent.height > src->extent.height ||
+            static_cast<uint64_t>(r.dstOffset.x) + r.extent.width > dst->extent.width ||
+            static_cast<uint64_t>(r.dstOffset.y) + r.extent.height > dst->extent.height) {
+            ReleaseSRWLockExclusive(&device->sync_lock);
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
+    }
+    // Every destination region addresses the same linear subresource.
+    for (uint32_t i = 0; i < info->regionCount; ++i) {
+        const auto &a = info->pRegions[i];
+        for (uint32_t j = 0; j < i; ++j) {
+            const auto &b = info->pRegions[j];
+            if (static_cast<uint64_t>(a.dstOffset.x) < static_cast<uint64_t>(b.dstOffset.x) + b.extent.width &&
+                static_cast<uint64_t>(b.dstOffset.x) < static_cast<uint64_t>(a.dstOffset.x) + a.extent.width &&
+                static_cast<uint64_t>(a.dstOffset.y) < static_cast<uint64_t>(b.dstOffset.y) + b.extent.height &&
+                static_cast<uint64_t>(b.dstOffset.y) < static_cast<uint64_t>(a.dstOffset.y) + a.extent.height) {
+                ReleaseSRWLockExclusive(&device->sync_lock);
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
+        }
+    }
+    if (src->memory->backing == dst->memory->backing) {
+        for (uint32_t si = 0; si < info->regionCount; ++si) {
+            const auto &srgn = info->pRegions[si];
+            for (uint32_t di = 0; di < info->regionCount; ++di) {
+                const auto &drgn = info->pRegions[di];
+                const VkDeviceSize src_base = src->storage->memory_offset +
+                    static_cast<VkDeviceSize>(srgn.srcOffset.y) * src->row_pitch + srgn.srcOffset.x;
+                const VkDeviceSize dst_base = dst->storage->memory_offset +
+                    static_cast<VkDeviceSize>(drgn.dstOffset.y) * dst->row_pitch + drgn.dstOffset.x;
+                for (uint32_t sy = 0; sy < srgn.extent.height; ++sy) {
+                    const VkDeviceSize sr = src_base + static_cast<VkDeviceSize>(sy) * src->row_pitch;
+                    for (uint32_t dy = 0; dy < drgn.extent.height; ++dy) {
+                        const VkDeviceSize dr = dst_base + static_cast<VkDeviceSize>(dy) * dst->row_pitch;
+                        if (sr < dr + drgn.extent.width && dr < sr + srgn.extent.width) {
+                            ReleaseSRWLockExclusive(&device->sync_lock);
+                            return VK_ERROR_INITIALIZATION_FAILED;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    auto *src_bytes = static_cast<const unsigned char *>(src->memory->backing) + src->storage->memory_offset;
+    auto *dst_bytes = static_cast<unsigned char *>(dst->memory->backing) + dst->storage->memory_offset;
+    for (uint32_t i = 0; i < info->regionCount; ++i) {
+        const auto &r = info->pRegions[i];
+        for (uint32_t y = 0; y < r.extent.height; ++y) {
+            const auto *s = src_bytes + static_cast<VkDeviceSize>(r.srcOffset.y + static_cast<int32_t>(y)) * src->row_pitch + r.srcOffset.x;
+            auto *d = dst_bytes + static_cast<VkDeviceSize>(r.dstOffset.y + static_cast<int32_t>(y)) * dst->row_pitch + r.dstOffset.x;
+            std::memcpy(d, s, r.extent.width);
+        }
+    }
+    ReleaseSRWLockExclusive(&device->sync_lock);
+    return VK_SUCCESS;
+}
+
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL osvgpu_vulkan_fixture_copy_memory_to_image(
     VkDevice device, VkImage image, VkImageLayout layout, uint32_t count,
     const VkMemoryToImageCopy *regions)
@@ -6862,6 +6967,20 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL osvgpu_vulkan_fixture_copy_image_to_me
     const VkImageToMemoryCopyEXT *regions)
 { return copy_image_to_memory(device, image, layout, count,
     reinterpret_cast<const VkImageToMemoryCopy *>(regions)); }
+extern "C" VKAPI_ATTR VkResult VKAPI_CALL osvgpu_vulkan_fixture_copy_image_to_image(
+    VkDevice device, const VkCopyImageToImageInfo *info)
+{ return copy_image_to_image(device, info); }
+extern "C" VKAPI_ATTR VkResult VKAPI_CALL osvgpu_vulkan_fixture_copy_image_to_image_ext(
+    VkDevice device, const VkCopyImageToImageInfoEXT *info)
+{ return copy_image_to_image(device, reinterpret_cast<const VkCopyImageToImageInfo *>(info)); }
+extern "C" void VKAPI_CALL osvgpu_vulkan_fixture_set_queue_busy_for_test(
+    VkDevice device, VkBool32 busy)
+{
+    if (!device) return;
+    AcquireSRWLockExclusive(&device->sync_lock);
+    device->queue_busy = busy != VK_FALSE;
+    ReleaseSRWLockExclusive(&device->sync_lock);
+}
 
 // The fixture models the host-image-copy layout subset accepted by this
 // private image profile. Production remains gated on hostImageCopy capability.
