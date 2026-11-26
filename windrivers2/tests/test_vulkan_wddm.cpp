@@ -18,6 +18,8 @@
 #include <cstring>
 #include <malloc.h>
 #include <string>
+#include <thread>
+#include <vector>
 
 extern "C" void osvgpu_vulkan_fixture_observe_fence_wait(HANDLE);
 struct fence_wait_args {
@@ -2565,6 +2567,133 @@ static void test_shader_module_lifecycle(PFN_vkGetInstanceProcAddr gipa,
     assert_shader_module_allocations_released(compatible_state);
     destroy_device_api(other, nullptr);
     std::puts("PASS Vulkan shader modules: device dispatch, SPIR-V byte ownership, create contract, allocator OOM/pairing, owner checks and device teardown");
+}
+
+static void test_sampler_lifecycle(PFN_vkGetInstanceProcAddr gipa,
+    PFN_vkGetDeviceProcAddr gdpa, PFN_vkCreateDevice create_device_api,
+    PFN_vkDestroyDevice destroy_device_api, VkInstance instance,
+    VkPhysicalDevice physical, const VkDeviceCreateInfo &device_info)
+{
+    VkDevice device{};
+    assert(create_device_api(physical, &device_info, nullptr, &device) == VK_SUCCESS && device);
+    const auto create = reinterpret_cast<PFN_vkCreateSampler>(gdpa(device, "vkCreateSampler"));
+    const auto destroy = reinterpret_cast<PFN_vkDestroySampler>(gdpa(device, "vkDestroySampler"));
+    assert(create && destroy &&
+        gipa(instance, "vkCreateSampler") == gdpa(device, "vkCreateSampler") &&
+        gipa(instance, "vkDestroySampler") == gdpa(device, "vkDestroySampler"));
+    const auto get_features = reinterpret_cast<PFN_vkGetPhysicalDeviceFeatures>(
+        gipa(instance, "vkGetPhysicalDeviceFeatures"));
+    VkPhysicalDeviceFeatures features{};
+    get_features(physical, &features);
+    assert(!features.samplerAnisotropy);
+    VkSamplerCreateInfo info{};
+    info.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO;
+    info.magFilter = VK_FILTER_LINEAR;
+    info.minFilter = VK_FILTER_LINEAR;
+    info.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
+    info.addressModeU = info.addressModeV = info.addressModeW =
+        VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+    info.maxAnisotropy = 1.0f;
+    info.maxLod = 0.0f;
+    info.compareOp = VK_COMPARE_OP_MAX_ENUM;
+    info.borderColor = VK_BORDER_COLOR_MAX_ENUM;
+    VkSampler sampler = reinterpret_cast<VkSampler>(static_cast<uintptr_t>(1));
+    assert(create(device, &info, nullptr, nullptr) == VK_ERROR_INITIALIZATION_FAILED);
+    VkSamplerCreateInfo invalid = info;
+    invalid.sType = VK_STRUCTURE_TYPE_EVENT_CREATE_INFO;
+    assert(create(device, &invalid, nullptr, &sampler) == VK_ERROR_INITIALIZATION_FAILED && !sampler);
+    invalid = info; invalid.flags = 1;
+    assert(create(device, &invalid, nullptr, &sampler) == VK_ERROR_INITIALIZATION_FAILED && !sampler);
+    invalid = info; invalid.pNext = &invalid;
+    assert(create(device, &invalid, nullptr, &sampler) == VK_ERROR_INITIALIZATION_FAILED && !sampler);
+    invalid = info; invalid.minLod = 1.0f; invalid.maxLod = 0.0f;
+    assert(create(device, &invalid, nullptr, &sampler) == VK_ERROR_INITIALIZATION_FAILED && !sampler);
+    invalid = info; invalid.anisotropyEnable = VK_TRUE; invalid.maxAnisotropy = 4.0f;
+    assert(create(device, &invalid, nullptr, &sampler) == VK_ERROR_FEATURE_NOT_PRESENT && !sampler);
+    invalid = info; invalid.addressModeU = VK_SAMPLER_ADDRESS_MODE_MIRROR_CLAMP_TO_EDGE;
+    assert(create(device, &invalid, nullptr, &sampler) == VK_ERROR_FEATURE_NOT_PRESENT && !sampler);
+    invalid = info; invalid.mipLodBias = 0.25f;
+    assert(create(device, &invalid, nullptr, &sampler) == VK_ERROR_INITIALIZATION_FAILED && !sampler);
+    invalid = info; invalid.unnormalizedCoordinates = VK_TRUE;
+    invalid.mipmapMode = VK_SAMPLER_MIPMAP_MODE_LINEAR;
+    assert(create(device, &invalid, nullptr, &sampler) == VK_ERROR_INITIALIZATION_FAILED && !sampler);
+
+    shader_module_allocator_state state{};
+    state.fail_at = UINT32_MAX;
+    VkAllocationCallbacks allocator{};
+    allocator.pUserData = &state;
+    allocator.pfnAllocation = shader_module_allocate;
+    allocator.pfnReallocation = shader_module_reallocate;
+    allocator.pfnFree = shader_module_free;
+    VkAllocationCallbacks malformed = allocator;
+    malformed.pfnReallocation = nullptr;
+    assert(create(device, &info, &malformed, &sampler) == VK_ERROR_INITIALIZATION_FAILED && !sampler);
+    state.fail_at = 0;
+    assert(create(device, &info, &allocator, &sampler) == VK_ERROR_OUT_OF_HOST_MEMORY && !sampler);
+    state.fail_at = UINT32_MAX;
+    assert(create(device, &info, &allocator, &sampler) == VK_SUCCESS && sampler);
+    VkDevice other{};
+    assert(create_device_api(physical, &device_info, nullptr, &other) == VK_SUCCESS && other);
+    const auto other_destroy = reinterpret_cast<PFN_vkDestroySampler>(
+        gdpa(other, "vkDestroySampler"));
+    other_destroy(other, sampler, &allocator);
+    destroy(device, sampler, nullptr);
+    assert(state.free_count == 0);
+    destroy(device, sampler, &malformed);
+    assert(state.free_count == 0);
+    destroy(device, sampler, &allocator);
+    assert(state.free_count == 1);
+    destroy(device, sampler, &allocator);
+    assert(state.free_count == 1);
+    const auto get_properties = reinterpret_cast<PFN_vkGetPhysicalDeviceProperties>(
+        gipa(instance, "vkGetPhysicalDeviceProperties"));
+    assert(get_properties);
+    VkPhysicalDeviceProperties properties{};
+    get_properties(physical, &properties);
+    const uint32_t sampler_limit = properties.limits.maxSamplerAllocationCount;
+    assert(sampler_limit == 4000);
+    VkAllocationCallbacks concurrent_allocator{};
+    concurrent_allocator.pfnAllocation = [](void *, size_t bytes, size_t alignment,
+        VkSystemAllocationScope) -> void * { return _aligned_malloc(bytes, alignment); };
+    concurrent_allocator.pfnReallocation = [](void *, void *memory, size_t bytes,
+        size_t alignment, VkSystemAllocationScope) -> void * {
+        return _aligned_realloc(memory, bytes, alignment);
+    };
+    concurrent_allocator.pfnFree = [](void *, void *memory) { _aligned_free(memory); };
+    std::vector<VkSampler> samplers(sampler_limit);
+    constexpr uint32_t worker_count = 8;
+    std::thread workers[worker_count];
+    for (uint32_t worker = 0; worker < worker_count; ++worker) {
+        workers[worker] = std::thread([&, worker] {
+            for (uint32_t i = worker; i < sampler_limit; i += worker_count) {
+                assert(create(device, &info, &concurrent_allocator, &samplers[i]) == VK_SUCCESS);
+                assert(samplers[i]);
+            }
+        });
+    }
+    for (auto &worker : workers) worker.join();
+
+    assert(create(device, &info, &allocator, &sampler) ==
+        VK_ERROR_OUT_OF_DEVICE_MEMORY && !sampler);
+    assert_shader_module_allocations_released(state);
+    destroy(device, samplers.back(), &concurrent_allocator);
+    assert(create(device, &info, &concurrent_allocator, &samplers.back()) == VK_SUCCESS);
+
+    for (uint32_t worker = 0; worker < worker_count; ++worker) {
+        workers[worker] = std::thread([&, worker] {
+            for (uint32_t i = worker; i < sampler_limit; i += worker_count)
+                destroy(device, samplers[i], &concurrent_allocator);
+        });
+    }
+    for (auto &worker : workers) worker.join();
+
+    VkSampler teardown{};
+    assert(create(device, &info, &allocator, &teardown) == VK_SUCCESS && teardown);
+    destroy_device_api(device, nullptr);
+    assert(state.free_count == 3);
+    assert_shader_module_allocations_released(state);
+    destroy_device_api(other, nullptr);
+    std::puts("PASS Vulkan samplers: device dispatch, create validation, unsupported anisotropy gate, allocator rollback/pairing, owner checks and device teardown; GPU sampling remains unadvertised");
 }
 
 static void test_shader_module_device_allocator_inheritance(PFN_vkGetDeviceProcAddr gdpa,
@@ -5492,6 +5621,29 @@ static void test_debug_utils_object_metadata(PFN_vkGetInstanceProcAddr gipa,
     assert(!osvgpu_vulkan_fixture_copy_debug_utils_object_tag(device,
         VK_OBJECT_TYPE_DEVICE, device_key, tag.tagName, tag_out, &tag_size));
 
+    const auto create_sampler = reinterpret_cast<PFN_vkCreateSampler>(gdpa(device, "vkCreateSampler"));
+    const auto destroy_sampler = reinterpret_cast<PFN_vkDestroySampler>(gdpa(device, "vkDestroySampler"));
+    assert(create_sampler && destroy_sampler);
+    VkSamplerCreateInfo sampler_info{};
+    sampler_info.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO;
+    VkSampler sampler{};
+    assert(create_sampler(device, &sampler_info, nullptr, &sampler) == VK_SUCCESS);
+    const auto sampler_key = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(sampler));
+    name.objectType = tag.objectType = VK_OBJECT_TYPE_SAMPLER;
+    name.objectHandle = tag.objectHandle = sampler_key;
+    name.pObjectName = "sampler-lifetime";
+    tag.pTag = tag_bytes;
+    tag.tagSize = sizeof(tag_bytes);
+    assert(osvgpu_vulkan_fixture_set_debug_utils_object_name(device, &name) == VK_SUCCESS);
+    assert(osvgpu_vulkan_fixture_set_debug_utils_object_tag(device, &tag) == VK_SUCCESS);
+    destroy_sampler(device, sampler, nullptr);
+    name_size = sizeof(name_out);
+    tag_size = sizeof(tag_out);
+    assert(!osvgpu_vulkan_fixture_copy_debug_utils_object_name(device,
+        VK_OBJECT_TYPE_SAMPLER, sampler_key, name_out, &name_size));
+    assert(!osvgpu_vulkan_fixture_copy_debug_utils_object_tag(device,
+        VK_OBJECT_TYPE_SAMPLER, sampler_key, tag.tagName, tag_out, &tag_size));
+
     destroy_event(device, event, nullptr);
     name_size = sizeof(name_out);
     assert(!osvgpu_vulkan_fixture_copy_debug_utils_object_name(device,
@@ -6202,6 +6354,8 @@ int main()
     test_public_linear_images(gipa, gdpa, create_device_api, destroy_device_for_memory,
         instance, physical, device_info);
     test_shader_module_lifecycle(gipa, gdpa, create_device_api, destroy_device_for_memory,
+        instance, physical, device_info);
+    test_sampler_lifecycle(gipa, gdpa, create_device_api, destroy_device_for_memory,
         instance, physical, device_info);
     test_shader_module_device_allocator_inheritance(gdpa, create_device_api,
         destroy_device_for_memory, physical, device_info);

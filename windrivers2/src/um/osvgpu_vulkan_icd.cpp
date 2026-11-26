@@ -340,6 +340,13 @@ struct VkShaderModule_T {
     uint32_t *code;
     size_t code_size;
 };
+struct VkSampler_T {
+    VkDevice_T *owner;
+    VkSampler_T *next;
+    VkAllocationCallbacks allocator;
+    bool allocator_explicit;
+    VkSamplerCreateInfo create_info;
+};
 struct VkEvent_T {
     VkDevice_T *owner;
     VkEvent_T *next;
@@ -491,6 +498,8 @@ struct VkDevice_T {
     VkEvent_T *events;
     VkPipelineCache_T *pipeline_caches;
     VkShaderModule_T *shader_modules;
+    VkSampler_T *samplers;
+    uint32_t sampler_count;
     VkDescriptorSetLayout_T *descriptor_set_layouts;
     VkPipelineLayout_T *pipeline_layouts;
     VkDescriptorPool_T *descriptor_pools;
@@ -850,6 +859,9 @@ static constexpr uint32_t max_interface = 7;
 static constexpr VkDeviceSize osvgpu_memory_heap_bytes = 1ull << 30;
 static constexpr VkDeviceSize osvgpu_page_bytes = 4096;
 static constexpr uint32_t osvgpu_max_memory_allocations = 4096;
+#ifdef OSVGPU_WDDM_FIXTURE
+static constexpr uint32_t osvgpu_max_sampler_allocations = 4000;
+#endif
 static constexpr uint8_t osvgpu_pipeline_cache_uuid[VK_UUID_SIZE] = {
     0x6f, 0x73, 0x76, 0x67, 0x70, 0x75, 0x2d, 0x76,
     0x6b, 0x2d, 0x63, 0x61, 0x63, 0x68, 0x65, 0x01
@@ -997,6 +1009,10 @@ static bool debug_utils_object_owned(VkDevice device, VkObjectType type, uint64_
     case VK_OBJECT_TYPE_SHADER_MODULE:
         for (VkShaderModule m = device->shader_modules; m; m = m->next)
             if (key == debug_utils_handle_key(m)) return true;
+        return false;
+    case VK_OBJECT_TYPE_SAMPLER:
+        for (VkSampler sampler = device->samplers; sampler; sampler = sampler->next)
+            if (key == debug_utils_handle_key(sampler)) return true;
         return false;
     case VK_OBJECT_TYPE_PIPELINE_CACHE:
         for (VkPipelineCache c = device->pipeline_caches; c; c = c->next)
@@ -2473,6 +2489,9 @@ static VKAPI_ATTR void VKAPI_CALL get_properties(VkPhysicalDevice physical, VkPh
         out->deviceType = VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU;
         std::strcpy(out->deviceName, "Open Source vGPU controlled transfer fixture");
         out->limits.maxMemoryAllocationCount = osvgpu_max_memory_allocations;
+#ifdef OSVGPU_WDDM_FIXTURE
+        out->limits.maxSamplerAllocationCount = osvgpu_max_sampler_allocations;
+#endif
         out->limits.minMemoryMapAlignment = 64;
         out->limits.nonCoherentAtomSize = 1;
         // Controlled object-model limits. They bound the layouts retained by
@@ -2911,6 +2930,118 @@ static bool event_destroy_allocator_valid(bool has_explicit_allocator,
 
 static bool valid_shader_module_allocator(const VkAllocationCallbacks *allocator);
 
+#ifdef OSVGPU_WDDM_FIXTURE
+static bool sampler_info_valid(const VkSamplerCreateInfo *info)
+{
+    if (!info || info->sType != VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO ||
+        info->pNext || info->flags ||
+        info->magFilter < VK_FILTER_NEAREST || info->magFilter > VK_FILTER_LINEAR ||
+        info->minFilter < VK_FILTER_NEAREST || info->minFilter > VK_FILTER_LINEAR ||
+        (info->mipmapMode != VK_SAMPLER_MIPMAP_MODE_NEAREST &&
+            info->mipmapMode != VK_SAMPLER_MIPMAP_MODE_LINEAR) ||
+        info->addressModeU < VK_SAMPLER_ADDRESS_MODE_REPEAT ||
+        info->addressModeU > VK_SAMPLER_ADDRESS_MODE_MIRROR_CLAMP_TO_EDGE ||
+        info->addressModeV < VK_SAMPLER_ADDRESS_MODE_REPEAT ||
+        info->addressModeV > VK_SAMPLER_ADDRESS_MODE_MIRROR_CLAMP_TO_EDGE ||
+        info->addressModeW < VK_SAMPLER_ADDRESS_MODE_REPEAT ||
+        info->addressModeW > VK_SAMPLER_ADDRESS_MODE_MIRROR_CLAMP_TO_EDGE ||
+        (info->compareEnable && (info->compareOp < VK_COMPARE_OP_NEVER ||
+            info->compareOp > VK_COMPARE_OP_ALWAYS)) ||
+        ((info->addressModeU == VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER ||
+            info->addressModeV == VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER ||
+            info->addressModeW == VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER) &&
+            (info->borderColor < VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK ||
+                info->borderColor > VK_BORDER_COLOR_INT_OPAQUE_WHITE)) ||
+        (info->anisotropyEnable != VK_FALSE && info->anisotropyEnable != VK_TRUE) ||
+        (info->compareEnable != VK_FALSE && info->compareEnable != VK_TRUE) ||
+        (info->unnormalizedCoordinates != VK_FALSE &&
+            info->unnormalizedCoordinates != VK_TRUE) ||
+        info->minLod > info->maxLod || info->mipLodBias != 0.0f ||
+        info->mipLodBias != info->mipLodBias ||
+        info->minLod != info->minLod || info->maxLod != info->maxLod ||
+        (info->anisotropyEnable && (info->maxAnisotropy < 1.0f ||
+            info->maxAnisotropy != info->maxAnisotropy)) ||
+        (info->unnormalizedCoordinates && (info->minFilter != info->magFilter ||
+            info->mipmapMode != VK_SAMPLER_MIPMAP_MODE_NEAREST ||
+            info->minLod != 0.0f || info->maxLod != 0.0f || info->anisotropyEnable ||
+            info->compareEnable ||
+            (info->addressModeU != VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE &&
+                info->addressModeU != VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER) ||
+            (info->addressModeV != VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE &&
+                info->addressModeV != VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER))))
+        return false;
+    return true;
+}
+
+static bool sampler_destroy_allocator_valid(bool explicit_allocator,
+    const VkAllocationCallbacks *provided)
+{
+    return explicit_allocator ? provided && event_allocator_valid(provided) :
+        provided == nullptr;
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL create_sampler(VkDevice device,
+    const VkSamplerCreateInfo *info, const VkAllocationCallbacks *allocator,
+    VkSampler *out)
+{
+    if (!out) return VK_ERROR_INITIALIZATION_FAILED;
+    *out = VK_NULL_HANDLE;
+    if (!device || !sampler_info_valid(info) || !event_allocator_valid(allocator))
+        return VK_ERROR_INITIALIZATION_FAILED;
+    // The fixture reports samplerAnisotropy as false and performs transfer-only
+    // submissions. Keep the state object useful to descriptor plumbing without
+    // advertising or accepting GPU sampling capabilities it does not implement.
+    if (info->anisotropyEnable ||
+        info->addressModeU == VK_SAMPLER_ADDRESS_MODE_MIRROR_CLAMP_TO_EDGE ||
+        info->addressModeV == VK_SAMPLER_ADDRESS_MODE_MIRROR_CLAMP_TO_EDGE ||
+        info->addressModeW == VK_SAMPLER_ADDRESS_MODE_MIRROR_CLAMP_TO_EDGE)
+        return VK_ERROR_FEATURE_NOT_PRESENT;
+    const VkAllocationCallbacks callbacks = effective_event_allocator(device, allocator);
+    if (!event_allocator_valid(&callbacks)) return VK_ERROR_INITIALIZATION_FAILED;
+    auto *sampler = allocate_vulkan_object<VkSampler_T>(callbacks.pfnAllocation ?
+        &callbacks : nullptr, VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
+    if (!sampler) return VK_ERROR_OUT_OF_HOST_MEMORY;
+    sampler->owner = device;
+    sampler->allocator = callbacks;
+    sampler->allocator_explicit = allocator != nullptr;
+    sampler->create_info = *info;
+    sampler->create_info.pNext = nullptr;
+    AcquireSRWLockExclusive(&device->sync_lock);
+    if (device->sampler_count >= osvgpu_max_sampler_allocations) {
+        ReleaseSRWLockExclusive(&device->sync_lock);
+        free_vulkan_object(sampler, callbacks);
+        return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+    }
+    ++device->sampler_count;
+    sampler->next = device->samplers;
+    device->samplers = sampler;
+    ReleaseSRWLockExclusive(&device->sync_lock);
+    *out = sampler;
+    return VK_SUCCESS;
+}
+
+static VKAPI_ATTR void VKAPI_CALL destroy_sampler(VkDevice device,
+    VkSampler sampler, const VkAllocationCallbacks *allocator)
+{
+    if (!device || !sampler || !event_allocator_valid(allocator)) return;
+    AcquireSRWLockExclusive(&device->sync_lock);
+    auto **link = &device->samplers;
+    while (*link && *link != sampler) link = &(*link)->next;
+    if (!*link || !sampler_destroy_allocator_valid((*link)->allocator_explicit,
+            allocator)) {
+        ReleaseSRWLockExclusive(&device->sync_lock);
+        return;
+    }
+    VkSampler found = *link;
+    *link = found->next;
+    --device->sampler_count;
+    ReleaseSRWLockExclusive(&device->sync_lock);
+    debug_utils_clear_object_metadata(device, VK_OBJECT_TYPE_SAMPLER,
+        debug_utils_handle_key(found));
+    free_vulkan_object(found, found->allocator);
+}
+
+#endif
 static bool shader_module_allocator_compatible(bool allocator_explicit,
     const VkAllocationCallbacks *provided)
 {
@@ -6593,6 +6724,9 @@ static VKAPI_ATTR void VKAPI_CALL destroy_device(VkDevice device,
     }
     VkShaderModule module = device->shader_modules;
     device->shader_modules = nullptr;
+    VkSampler sampler = device->samplers;
+    device->samplers = nullptr;
+    device->sampler_count = 0;
     VkEvent event = device->events;
     device->events = nullptr;
     VkPipelineCache cache = device->pipeline_caches;
@@ -6605,6 +6739,11 @@ static VKAPI_ATTR void VKAPI_CALL destroy_device(VkDevice device,
         else std::free(module->code);
         free_vulkan_object(module, allocator);
         module = next;
+    }
+    while (sampler) {
+        VkSampler next = sampler->next;
+        free_vulkan_object(sampler, sampler->allocator);
+        sampler = next;
     }
     while (event) {
         VkEvent next = event->next;
@@ -7039,6 +7178,12 @@ static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL get_device_proc_addr(
         return reinterpret_cast<PFN_vkVoidFunction>(destroy_semaphore);
     if (!std::strcmp(name, "vkCreateShaderModule"))
         return reinterpret_cast<PFN_vkVoidFunction>(create_shader_module);
+#ifdef OSVGPU_WDDM_FIXTURE
+    if (!std::strcmp(name, "vkCreateSampler"))
+        return reinterpret_cast<PFN_vkVoidFunction>(create_sampler);
+    if (!std::strcmp(name, "vkDestroySampler"))
+        return reinterpret_cast<PFN_vkVoidFunction>(destroy_sampler);
+#endif
     if (!std::strcmp(name, "vkDestroyShaderModule"))
         return reinterpret_cast<PFN_vkVoidFunction>(destroy_shader_module);
     if (!std::strcmp(name, "vkCreateEvent"))
@@ -7182,6 +7327,10 @@ vk_icdGetInstanceProcAddr(VkInstance instance, const char *name)
     PROC(vkDestroySemaphore, destroy_semaphore);
     PROC(vkCreateShaderModule, create_shader_module);
     PROC(vkDestroyShaderModule, destroy_shader_module);
+#ifdef OSVGPU_WDDM_FIXTURE
+    PROC(vkCreateSampler, create_sampler);
+    PROC(vkDestroySampler, destroy_sampler);
+#endif
     PROC(vkCreateEvent, create_event);
     PROC(vkDestroyEvent, destroy_event);
     PROC(vkGetEventStatus, get_event_status);
