@@ -298,12 +298,22 @@ struct osvgpu_submission_command {
     osvgpu_submission_command *next;
     VkCommandBuffer buffer;
 };
+#ifdef OSVGPU_WDDM_FIXTURE
+struct osvgpu_submission_timeline_values {
+    osvgpu_submission_timeline_values *next;
+    uint32_t wait_count, signal_count;
+    uint64_t *wait_values, *signal_values;
+};
+#endif
 struct osvgpu_submission {
     osvgpu_submission_staging *head, *tail, *cursor;
     osvgpu_submission_layout *layouts;
     osvgpu_submission_semaphore *semaphores;
     osvgpu_submission_command *commands;
     VkFence fence;
+#ifdef OSVGPU_WDDM_FIXTURE
+    osvgpu_submission_timeline_values *timeline_values;
+#endif
 };
 struct osvgpu_transfer_owner {
     osvgpu_wddm_probe_state backend;
@@ -3844,6 +3854,10 @@ static bool transfer_wait_stage_mask_valid(VkPipelineStageFlags stages)
     return stages && (stages & ~supported) == 0;
 }
 
+#ifdef OSVGPU_WDDM_FIXTURE
+static void release_timeline_submit_values(osvgpu_submission &submission);
+#endif
+
 static void release_submit_reservations(osvgpu_submission &submission)
 {
     while (submission.semaphores) {
@@ -3852,7 +3866,131 @@ static void release_submit_reservations(osvgpu_submission &submission)
         entry->semaphore->reservation = nullptr;
         std::free(entry);
     }
+#ifdef OSVGPU_WDDM_FIXTURE
+    release_timeline_submit_values(submission);
+#endif
 }
+
+#ifdef OSVGPU_WDDM_FIXTURE
+static int fixture_timeline_snapshot_allocations_before_failure = -1;
+static int fixture_timeline_live_arrays = 0;
+static void (*fixture_timeline_observer)(const uint64_t *, uint32_t, const uint64_t *, uint32_t) = nullptr;
+extern "C" void osvgpu_vulkan_fixture_timeline_observer(
+    void (*observer)(const uint64_t *, uint32_t, const uint64_t *, uint32_t))
+{
+    fixture_timeline_observer = observer;
+}
+extern "C" int osvgpu_vulkan_fixture_timeline_live_arrays() { return fixture_timeline_live_arrays; }
+static void free_timeline_array(void *p)
+{
+    if (p) --fixture_timeline_live_arrays;
+    std::free(p);
+}
+extern "C" void osvgpu_vulkan_fixture_fail_timeline_snapshot_allocation_after(int count)
+{
+    fixture_timeline_snapshot_allocations_before_failure = count;
+}
+
+static void release_timeline_submit_values(osvgpu_submission &submission)
+{
+    while (submission.timeline_values) {
+        auto *entry = submission.timeline_values;
+        submission.timeline_values = entry->next;
+        free_timeline_array(entry->wait_values);
+        free_timeline_array(entry->signal_values);
+        std::free(entry);
+    }
+}
+
+static void *allocate_timeline_submit_values(size_t bytes)
+{
+    if (fixture_timeline_snapshot_allocations_before_failure == 0) return nullptr;
+    if (fixture_timeline_snapshot_allocations_before_failure > 0)
+        --fixture_timeline_snapshot_allocations_before_failure;
+    void *p = std::malloc(bytes);
+    if (p) ++fixture_timeline_live_arrays;
+    return p;
+}
+
+static VkResult snapshot_timeline_submit_values(VkDevice device,
+    osvgpu_submission &submission, const VkSubmitInfo &batch)
+{
+    const VkTimelineSemaphoreSubmitInfo *timeline_info = nullptr;
+    for (auto *chain = static_cast<const VkBaseInStructure *>(batch.pNext);
+        chain; chain = chain->pNext) {
+        if (chain->sType == VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO) {
+            if (timeline_info) return VK_ERROR_INITIALIZATION_FAILED;
+            timeline_info = reinterpret_cast<const VkTimelineSemaphoreSubmitInfo *>(chain);
+        } else return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    if (!timeline_info) return VK_SUCCESS;
+    if (timeline_info->pNext) return VK_ERROR_INITIALIZATION_FAILED;
+
+    bool timeline_wait = false;
+    bool timeline_signal = false;
+    for (uint32_t i = 0; i < batch.waitSemaphoreCount; ++i) {
+        auto *semaphore = find_semaphore(device, batch.pWaitSemaphores[i]);
+        if (!semaphore) return VK_ERROR_INITIALIZATION_FAILED;
+        timeline_wait = timeline_wait || semaphore->timeline;
+    }
+    for (uint32_t i = 0; i < batch.signalSemaphoreCount; ++i) {
+        auto *semaphore = find_semaphore(device, batch.pSignalSemaphores[i]);
+        if (!semaphore) return VK_ERROR_INITIALIZATION_FAILED;
+        timeline_signal = timeline_signal || semaphore->timeline;
+    }
+    if ((timeline_wait && (timeline_info->waitSemaphoreValueCount !=
+                batch.waitSemaphoreCount || (batch.waitSemaphoreCount &&
+                !timeline_info->pWaitSemaphoreValues))) ||
+        (timeline_signal && (timeline_info->signalSemaphoreValueCount !=
+                batch.signalSemaphoreCount || (batch.signalSemaphoreCount &&
+                !timeline_info->pSignalSemaphoreValues))))
+        return VK_ERROR_INITIALIZATION_FAILED;
+
+    auto *snapshot = static_cast<osvgpu_submission_timeline_values *>(
+        std::calloc(1, sizeof(osvgpu_submission_timeline_values)));
+    if (!snapshot) return VK_ERROR_OUT_OF_HOST_MEMORY;
+    snapshot->wait_count = timeline_wait ? batch.waitSemaphoreCount : 0;
+    snapshot->signal_count = timeline_signal ? batch.signalSemaphoreCount : 0;
+    if (snapshot->wait_count) {
+        if (snapshot->wait_count > SIZE_MAX / sizeof(uint64_t) ||
+            !(snapshot->wait_values = static_cast<uint64_t *>(allocate_timeline_submit_values(
+                static_cast<size_t>(snapshot->wait_count) * sizeof(uint64_t))))) {
+            std::free(snapshot);
+            return VK_ERROR_OUT_OF_HOST_MEMORY;
+        }
+        for (uint32_t i = 0; i < snapshot->wait_count; ++i) {
+            const auto *semaphore = find_semaphore(device, batch.pWaitSemaphores[i]);
+            snapshot->wait_values[i] = semaphore->timeline ?
+                timeline_info->pWaitSemaphoreValues[i] : 0;
+        }
+    }
+    if (snapshot->signal_count) {
+        if (snapshot->signal_count > SIZE_MAX / sizeof(uint64_t) ||
+            !(snapshot->signal_values = static_cast<uint64_t *>(allocate_timeline_submit_values(
+                static_cast<size_t>(snapshot->signal_count) * sizeof(uint64_t))))) {
+            free_timeline_array(snapshot->wait_values);
+            std::free(snapshot);
+            return VK_ERROR_OUT_OF_HOST_MEMORY;
+        }
+        for (uint32_t i = 0; i < snapshot->signal_count; ++i) {
+            const auto *semaphore = find_semaphore(device, batch.pSignalSemaphores[i]);
+            snapshot->signal_values[i] = semaphore->timeline ?
+                timeline_info->pSignalSemaphoreValues[i] : 0;
+        }
+    }
+    if (fixture_timeline_observer)
+        fixture_timeline_observer(snapshot->wait_values, snapshot->wait_count,
+            snapshot->signal_values, snapshot->signal_count);
+    snapshot->next = submission.timeline_values;
+    submission.timeline_values = snapshot;
+
+    // Fixture coverage snapshots applicable timeline values at preflight;
+    // queue execution remains binary-only until deferred waits and lifetimes
+    // can be scheduled safely.
+    if (timeline_wait || timeline_signal) return VK_ERROR_INITIALIZATION_FAILED;
+    return VK_SUCCESS;
+}
+#endif
 
 #ifdef OSVGPU_WDDM_FIXTURE
 static int fixture_semaphore_allocations_before_failure = -1;
@@ -7797,11 +7935,23 @@ struct osvgpu_submit_inputs {
         if (!batches) return VK_ERROR_OUT_OF_HOST_MEMORY;
         for (uint32_t i = 0; i < count; ++i) {
             const auto &src = source[i];
-            if (src.sType != VK_STRUCTURE_TYPE_SUBMIT_INFO || src.pNext ||
+            if (src.sType != VK_STRUCTURE_TYPE_SUBMIT_INFO ||
                 (src.waitSemaphoreCount && (!src.pWaitSemaphores || !src.pWaitDstStageMask)) ||
                 (src.commandBufferCount && !src.pCommandBuffers) ||
                 (src.signalSemaphoreCount && !src.pSignalSemaphores))
                 return VK_ERROR_INITIALIZATION_FAILED;
+#ifdef OSVGPU_WDDM_FIXTURE
+            if (src.pNext) {
+                const auto *timeline_info =
+                    static_cast<const VkBaseInStructure *>(src.pNext);
+                if (timeline_info->sType !=
+                        VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO ||
+                    reinterpret_cast<const VkTimelineSemaphoreSubmitInfo *>(timeline_info)->pNext)
+                    return VK_ERROR_INITIALIZATION_FAILED;
+            }
+#else
+            if (src.pNext) return VK_ERROR_INITIALIZATION_FAILED;
+#endif
 
             auto &dst = batches[i];
             dst = src;
@@ -7865,6 +8015,13 @@ static VKAPI_ATTR VkResult VKAPI_CALL queue_submit(VkQueue queue, uint32_t count
     // later batch, while ensuring every wait has one available prior signal.
     for (uint32_t i = 0; i < count; ++i) {
         const auto &batch = submits[i];
+#ifdef OSVGPU_WDDM_FIXTURE
+        validation_result = snapshot_timeline_submit_values(device, submission, batch);
+        if (validation_result != VK_SUCCESS) {
+            valid = false;
+            break;
+        }
+#endif
         for (uint32_t j = 0; j < batch.waitSemaphoreCount; ++j) {
             osvgpu_submission_semaphore *semaphore = nullptr;
             if (transfer_wait_stage_mask_valid(batch.pWaitDstStageMask[j]))

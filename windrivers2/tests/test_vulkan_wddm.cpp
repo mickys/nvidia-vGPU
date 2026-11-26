@@ -30,6 +30,24 @@ extern "C" VKAPI_ATTR void VKAPI_CALL osvgpu_vulkan_fixture_cmd_copy_image2_khr(
 extern "C" void osvgpu_vulkan_fixture_fail_semaphore_allocation_after(int);
 extern "C" void osvgpu_vulkan_fixture_fail_command_allocation_after(int);
 extern "C" void osvgpu_vulkan_fixture_fail_submit_allocation_after(int);
+extern "C" void osvgpu_vulkan_fixture_fail_timeline_snapshot_allocation_after(int);
+extern "C" void osvgpu_vulkan_fixture_timeline_observer(
+    void (*)(const uint64_t *, uint32_t, const uint64_t *, uint32_t));
+extern "C" int osvgpu_vulkan_fixture_timeline_live_arrays();
+static uint64_t *observed_wait_source;
+static uint64_t *observed_signal_source;
+static int observed_snapshots;
+static void observe_timeline_snapshot(const uint64_t *wait, uint32_t wc,
+    const uint64_t *signal, uint32_t sc)
+{
+    assert(wc == 2 && sc == 2 && wait && signal);
+    assert(wait[0] == 0 && wait[1] == 41 && signal[0] == 0 && signal[1] == 73);
+    observed_wait_source[1] = 111;
+    observed_signal_source[1] = 222;
+    assert(wait[1] == 41 && signal[1] == 73);
+    ++observed_snapshots;
+}
+
 extern "C" uint32_t osvgpu_vulkan_fixture_pending_occurrences(VkCommandBuffer);
 extern "C" bool osvgpu_vulkan_fixture_fence_in_flight(VkFence);
 static VkCommandBuffer observed_primary, observed_repeated;
@@ -411,6 +429,140 @@ static void test_timeline_host_semaphores(PFN_vkGetInstanceProcAddr gipa,
     assert(queue && queue_submit(queue, 1, &submit, VK_NULL_HANDLE) ==
         VK_ERROR_INITIALIZATION_FAILED);
 
+    // Binary-only sides ignore the timeline value counts and value slots.
+    // Exercise the public queue-submit entry point with a signal then wait.
+    type.semaphoreType = VK_SEMAPHORE_TYPE_BINARY;
+    type.initialValue = 0;
+    semaphore_info.pNext = nullptr;
+    VkSemaphore binary{};
+    assert(create_semaphore(device, &semaphore_info, nullptr, &binary) ==
+        VK_SUCCESS && binary);
+    VkTimelineSemaphoreSubmitInfo binary_values{};
+    binary_values.sType = VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO;
+    // A zero value count is legal here even though each binary side has one
+    // semaphore; the value array is unused without a timeline semaphore.
+    submit.pNext = &binary_values;
+    submit.pSignalSemaphores = &binary;
+    assert(queue_submit(queue, 1, &submit, VK_NULL_HANDLE) == VK_SUCCESS);
+    const VkPipelineStageFlags transfer_stage = VK_PIPELINE_STAGE_TRANSFER_BIT;
+    submit.waitSemaphoreCount = 1;
+    submit.pWaitSemaphores = &binary;
+    submit.pWaitDstStageMask = &transfer_stage;
+    submit.signalSemaphoreCount = 0;
+    submit.pSignalSemaphores = nullptr;
+    assert(queue_submit(queue, 1, &submit, VK_NULL_HANDLE) == VK_SUCCESS);
+
+    // A mixed signal side enforces its total count because it contains a
+    // timeline semaphore, while the binary slot's value is ignored.
+    VkSemaphore mixed_signals[] = { binary, first };
+    uint64_t mixed_values[] = { UINT64_MAX, 12 };
+    VkTimelineSemaphoreSubmitInfo mixed_timeline{};
+    mixed_timeline.sType = VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO;
+    mixed_timeline.signalSemaphoreValueCount = 2;
+    mixed_timeline.pSignalSemaphoreValues = mixed_values;
+    submit = {};
+    submit.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+    submit.pNext = &mixed_timeline;
+    submit.signalSemaphoreCount = 2;
+    submit.pSignalSemaphores = mixed_signals;
+    osvgpu_vulkan_fixture_fail_timeline_snapshot_allocation_after(0);
+    assert(queue_submit(queue, 1, &submit, VK_NULL_HANDLE) ==
+        VK_ERROR_OUT_OF_HOST_MEMORY);
+    mixed_timeline.signalSemaphoreValueCount = 1;
+    assert(queue_submit(queue, 1, &submit, VK_NULL_HANDLE) ==
+        VK_ERROR_INITIALIZATION_FAILED);
+    mixed_timeline.signalSemaphoreValueCount = 2;
+    osvgpu_vulkan_fixture_fail_timeline_snapshot_allocation_after(-1);
+    assert(queue_submit(queue, 1, &submit, VK_NULL_HANDLE) ==
+        VK_ERROR_INITIALIZATION_FAILED);
+
+    // Put each unused binary value on an inaccessible page. Any read of it
+    // faults; the timeline value occupies the next, readable page.
+    SYSTEM_INFO page_info{};
+    GetSystemInfo(&page_info);
+    const SIZE_T page = page_info.dwPageSize;
+    auto *wait_pages = static_cast<unsigned char *>(VirtualAlloc(nullptr, page * 2,
+        MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+    auto *signal_pages = static_cast<unsigned char *>(VirtualAlloc(nullptr, page * 2,
+        MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+    assert(wait_pages && signal_pages);
+    auto *wait_guarded = reinterpret_cast<uint64_t *>(wait_pages + page) - 1;
+    auto *signal_guarded = reinterpret_cast<uint64_t *>(signal_pages + page) - 1;
+    wait_guarded[1] = 41;
+    signal_guarded[1] = 73;
+    DWORD old_protect;
+    assert(VirtualProtect(wait_pages, page, PAGE_NOACCESS, &old_protect));
+    assert(VirtualProtect(signal_pages, page, PAGE_NOACCESS, &old_protect));
+    VkSemaphore observed_semaphores[] = { binary, first };
+    VkPipelineStageFlags observed_stages[] = { transfer_stage, transfer_stage };
+    VkTimelineSemaphoreSubmitInfo observed_info{};
+    observed_info.sType = VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO;
+    observed_info.waitSemaphoreValueCount = observed_info.signalSemaphoreValueCount = 2;
+    observed_info.pWaitSemaphoreValues = wait_guarded;
+    observed_info.pSignalSemaphoreValues = signal_guarded;
+    VkSubmitInfo observed_submit{};
+    observed_submit.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+    observed_submit.pNext = &observed_info;
+    observed_submit.waitSemaphoreCount = observed_submit.signalSemaphoreCount = 2;
+    observed_submit.pWaitSemaphores = observed_submit.pSignalSemaphores = observed_semaphores;
+    observed_submit.pWaitDstStageMask = observed_stages;
+    observed_wait_source = wait_guarded;
+    observed_signal_source = signal_guarded;
+    osvgpu_vulkan_fixture_timeline_observer(observe_timeline_snapshot);
+    assert(queue_submit(queue, 1, &observed_submit, VK_NULL_HANDLE) == VK_ERROR_INITIALIZATION_FAILED);
+    osvgpu_vulkan_fixture_timeline_observer(nullptr);
+    assert(observed_snapshots == 1 && osvgpu_vulkan_fixture_timeline_live_arrays() == 0);
+    assert(VirtualFree(wait_pages, 0, MEM_RELEASE));
+    assert(VirtualFree(signal_pages, 0, MEM_RELEASE));
+
+    uint64_t unresolved_value = UINT64_MAX;
+    VkTimelineSemaphoreSubmitInfo rollback_values{};
+    rollback_values.sType = VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO;
+    rollback_values.waitSemaphoreValueCount = 1;
+    rollback_values.pWaitSemaphoreValues = &unresolved_value;
+    rollback_values.signalSemaphoreValueCount = 1;
+    rollback_values.pSignalSemaphoreValues = &unresolved_value;
+    submit.pNext = &rollback_values;
+    submit.waitSemaphoreCount = 1;
+    submit.pWaitSemaphores = &first;
+    submit.pWaitDstStageMask = &transfer_stage;
+    submit.signalSemaphoreCount = 1;
+    submit.pSignalSemaphores = &first;
+    osvgpu_vulkan_fixture_fail_timeline_snapshot_allocation_after(1);
+    assert(queue_submit(queue, 1, &submit, VK_NULL_HANDLE) ==
+        VK_ERROR_OUT_OF_HOST_MEMORY);
+    assert(osvgpu_vulkan_fixture_timeline_live_arrays() == 0);
+    osvgpu_vulkan_fixture_fail_timeline_snapshot_allocation_after(-1);
+    assert(queue_submit(queue, 1, &submit, VK_NULL_HANDLE) ==
+        VK_ERROR_INITIALIZATION_FAILED);
+    assert(osvgpu_vulkan_fixture_timeline_live_arrays() == 0);
+
+    VkTimelineSemaphoreSubmitInfo future_wait{};
+    future_wait.sType = VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO;
+    VkSemaphore mixed_waits[] = { binary, first };
+    VkPipelineStageFlags mixed_stages[] = { transfer_stage, transfer_stage };
+    uint64_t mixed_wait_values[] = { UINT64_MAX, unresolved_value };
+    future_wait.waitSemaphoreValueCount = 2;
+    future_wait.pWaitSemaphoreValues = mixed_wait_values;
+    submit = {};
+    submit.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+    submit.pNext = &future_wait;
+    submit.waitSemaphoreCount = 2;
+    submit.pWaitSemaphores = mixed_waits;
+    submit.pWaitDstStageMask = mixed_stages;
+    const ULONGLONG submit_start = GetTickCount64();
+    osvgpu_vulkan_fixture_fail_timeline_snapshot_allocation_after(0);
+    future_wait.waitSemaphoreValueCount = 1;
+    assert(queue_submit(queue, 1, &submit, VK_NULL_HANDLE) ==
+        VK_ERROR_INITIALIZATION_FAILED);
+    future_wait.waitSemaphoreValueCount = 2;
+    assert(queue_submit(queue, 1, &submit, VK_NULL_HANDLE) ==
+        VK_ERROR_OUT_OF_HOST_MEMORY);
+    osvgpu_vulkan_fixture_fail_timeline_snapshot_allocation_after(-1);
+    assert(queue_submit(queue, 1, &submit, VK_NULL_HANDLE) ==
+        VK_ERROR_INITIALIZATION_FAILED && GetTickCount64() - submit_start < 1000);
+    destroy_semaphore(device, binary, nullptr);
+
     VkDevice other{};
     assert(create_device(physical, &info, nullptr, &other) == VK_SUCCESS && other);
     const auto other_counter = reinterpret_cast<PFN_vkGetSemaphoreCounterValueKHR>(
@@ -432,7 +584,7 @@ static void test_timeline_host_semaphores(PFN_vkGetInstanceProcAddr gipa,
     destroy_semaphore(device, first, nullptr);
     destroy_semaphore(device, second, nullptr);
     destroy_device(device, nullptr);
-    std::puts("PASS fixture-only VK_KHR_timeline_semaphore host state: monotonicity, zero-timeout wait-all/any, blocking wake, ownership, queue signal gate");
+    std::puts("PASS fixture-only timeline submit preflight: conditional mixed-side counts, ignored binary values, owned snapshot rollback, deferred wait rejection");
 }
 
 struct event_wait_submit_args {
