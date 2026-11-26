@@ -15,6 +15,7 @@ for name in (
     "osvgpu_wddm_render_textured_draw", "osvgpu_wddm_render_spirv",
     "osvgpu_wddm_buffer_view", "osvgpu_wddm_render_copy",
     "osvgpu_wddm_render_rect_fill",
+    "osvgpu_wddm_render_compute_prepare",
     "osvgpu_wddm_render_clear",
     "osvgpu_wddm_patch_dma_buffer",
 ):

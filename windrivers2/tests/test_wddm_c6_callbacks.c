@@ -4,6 +4,7 @@
 #include <dispmprt.h>
 #include "osvgpu/draw.h"
 #include "osvgpu/spirv_graphics.h"
+#include "osvgpu/spirv_compute.h"
 #include "osvgpu/escape.h"
 #include "osvgpu/wire.h"
 #include "osvgpu/texture.h"
@@ -834,6 +835,65 @@ static void vulkan_buffer_copy(void)
     printf("Vulkan copy offline: %lu DMA bytes, overwritten Render DMA, submission ranges and scheduler fence 57 passed\n", p->bytes);
 }
 
+static void compute_prepare_gate(void)
+{
+    struct test_submission *submission = &packets[published];
+    MDL pages[2] = {{.ByteCount = 512}, {.ByteCount = 512}};
+    struct osvgpu_wddm_compute_prepare packet = {
+        .magic = OSVGPU_WDDM_COMMAND_MAGIC,
+        .version = OSVGPU_WDDM_COMMAND_VERSION,
+        .size = sizeof(packet),
+        .operation = OSVGPU_WDDM_COMMAND_COMPUTE_PREPARE,
+        .code_bytes = 16,
+        .gprs = 8,
+        .storage_offset = 0,
+        .storage_min_bytes = 4,
+        .first_element = 1,
+        .element_count = 4,
+        .format = OSVGPU_COMPUTE_DXGI_FORMAT_R32_UINT,
+        .group_count = {1, 1, 1},
+    };
+    osvgpu_wddm_allocation allocations[2] = {
+        {.magic = OSVGPU_WDDM_ALLOCATION_MAGIC, .backing_mdl = &pages[0],
+         .gpu_virtual_address = 0x3400000000ull,
+         .desc = {.width = 512, .height = 1, .pitch = 512,
+             .flags = OSVGPU_UMD_RESOURCE_BUFFER, .allocation_bytes = 512}},
+        {.magic = OSVGPU_WDDM_ALLOCATION_MAGIC, .backing_mdl = &pages[1],
+         .gpu_virtual_address = 0x3500000000ull,
+         .desc = {.width = 512, .height = 1, .pitch = 512,
+             .flags = OSVGPU_UMD_RESOURCE_BUFFER, .allocation_bytes = 512}},
+    };
+    DXGK_ALLOCATIONLIST references[2] = {
+        {.hDeviceSpecificAllocation = &allocations[0]},
+        {.hDeviceSpecificAllocation = &allocations[1], .WriteOperation = 1},
+    };
+    DXGKARG_RENDER args = {
+        .pCommand = &packet, .CommandLength = sizeof(packet),
+        .pDmaBuffer = submission->dma, .DmaSize = sizeof(submission->dma),
+        .pDmaBufferPrivateData = &submission->private,
+        .DmaBufferPrivateDataSize = sizeof(submission->private),
+        .pAllocationList = references, .AllocationListSize = 2,
+        .pPatchLocationListOut = sites, .PatchLocationListOutSize = RTL_NUMBER_OF(sites),
+    };
+    CHECK(osvgpu_validate_wddm_compute_prepare(&packet, sizeof(packet)) == OSVGPU_OK);
+    check_render_failure(&args, STATUS_NOT_SUPPORTED);
+    packet.group_count[2] = 2;
+    check_render_failure(&args, STATUS_INVALID_PARAMETER);
+    packet.group_count[2] = 1;
+    packet.storage_min_bytes = 8;
+    check_render_failure(&args, STATUS_INVALID_PARAMETER);
+    packet.storage_min_bytes = 4;
+    references[1].WriteOperation = 0;
+    check_render_failure(&args, STATUS_INVALID_PARAMETER);
+    references[1].WriteOperation = 1;
+    allocations[1].gpu_virtual_address = allocations[0].gpu_virtual_address;
+    check_render_failure(&args, STATUS_INVALID_PARAMETER);
+    allocations[1].gpu_virtual_address = 0x3500000000ull;
+    packet.code_bytes = 15;
+    CHECK(osvgpu_validate_wddm_compute_prepare(&packet, sizeof(packet)) == OSVGPU_ERR_RANGE);
+    printf("Compute prepare KMD boundary: valid typed packet rejected as NOT_SUPPORTED without DMA mutation; malformed dispatch, ranges and allocation roles rejected\n");
+}
+
 void mainCRTStartup(void)
 {
     adapter.dxgk.DxgkCbSynchronizeExecution=synchronize;
@@ -854,5 +914,6 @@ void mainCRTStartup(void)
     spirv_draw();
     rectangle_fill();
     vulkan_buffer_copy();
+    compute_prepare_gate();
     ExitProcess(0);
 }

@@ -5,6 +5,7 @@
 #include "osvgpu/compiler.h"
 #include "osvgpu/shader.h"
 #include "osvgpu/wire.h"
+#include "osvgpu/umd_protocol.h"
 
 /* Resolved by the caller from live GPU mappings in the same address space.
  * identity is the allocation identity, not a GPU address or descriptor slot.
@@ -23,6 +24,36 @@ struct osvgpu_wddm_compute_prepare {
     uint32_t code_bytes, gprs, storage_offset, storage_min_bytes;
     uint32_t first_element, element_count, format, group_count[3];
 };
+
+#define OSVGPU_COMPUTE_DXGI_FORMAT_R32_UINT 42u
+
+/* Validate the pointer-free UMD-to-KMD envelope before looking up WDDM
+ * allocation references. This is validation only; KMD still needs an Ada
+ * compute-class channel and QMD launch/completion path before accepting work. */
+static inline int osvgpu_validate_wddm_compute_prepare(
+    const struct osvgpu_wddm_compute_prepare *packet, size_t bytes)
+{
+    if (!packet) return OSVGPU_ERR_ARGUMENT;
+    if (bytes != sizeof(*packet) || packet->size != sizeof(*packet))
+        return OSVGPU_ERR_RANGE;
+    if (packet->magic != OSVGPU_WDDM_COMMAND_MAGIC ||
+        packet->version != OSVGPU_WDDM_COMMAND_VERSION ||
+        packet->operation != OSVGPU_WDDM_COMMAND_COMPUTE_PREPARE)
+        return OSVGPU_ERR_FORMAT;
+    if (!packet->code_bytes || packet->code_bytes % 16 ||
+        !packet->gprs || packet->gprs > 255 ||
+        packet->storage_offset > 252 || packet->storage_offset % 4 ||
+        packet->storage_min_bytes != packet->storage_offset + 4 ||
+        !packet->element_count ||
+        packet->format != OSVGPU_COMPUTE_DXGI_FORMAT_R32_UINT ||
+        packet->group_count[0] != 1 || packet->group_count[1] != 1 ||
+        packet->group_count[2] != 1 ||
+        (uint64_t)packet->first_element + packet->element_count >
+            UINT32_MAX / 4u ||
+        packet->storage_min_bytes > (uint64_t)packet->element_count * 4u)
+        return OSVGPU_ERR_RANGE;
+    return OSVGPU_OK;
+}
 
 /* Shared bounded one-store metadata contract for CB0 and typed dispatch. */
 static inline int osvgpu_validate_spirv_compute_metadata(

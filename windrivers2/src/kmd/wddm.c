@@ -6,6 +6,7 @@
 #include "osvgpu/wire.h"
 #include "osvgpu/draw.h"
 #include "osvgpu/spirv_graphics.h"
+#include "osvgpu/spirv_compute.h"
 #include "osvgpu/texture.h"
 
 #define OSVGPU_WDDM_TAG '2gvO'
@@ -8578,6 +8579,61 @@ static NTSTATUS osvgpu_wddm_render_rect_fill(HANDLE context_handle,
     return STATUS_SUCCESS;
 }
 
+static NTSTATUS osvgpu_wddm_render_compute_prepare(
+    HANDLE context_handle, INOUT_PDXGKARG_RENDER args)
+{
+    osvgpu_wddm_context *context = context_handle;
+    struct osvgpu_wddm_compute_prepare packet;
+    if (!context || context->magic != OSVGPU_WDDM_CONTEXT_MAGIC ||
+        !context->device || context->device->magic != OSVGPU_WDDM_DEVICE_MAGIC ||
+        !context->device->adapter || !args || !args->pCommand ||
+        args->CommandLength != sizeof(packet) || args->MultipassOffset ||
+        !args->pDmaBuffer || !args->pDmaBufferPrivateData ||
+        args->DmaBufferPrivateDataSize < sizeof(osvgpu_wddm_dma_private) ||
+        !args->pAllocationList || args->AllocationListSize != 2)
+        return STATUS_INVALID_PARAMETER;
+    __try {
+        RtlCopyMemory(&packet, args->pCommand, sizeof(packet));
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    if (osvgpu_validate_wddm_compute_prepare(&packet, sizeof(packet)) != OSVGPU_OK)
+        return STATUS_INVALID_PARAMETER;
+
+    osvgpu_wddm_allocation *code = args->pAllocationList[0].hDeviceSpecificAllocation;
+    osvgpu_wddm_allocation *storage = args->pAllocationList[1].hDeviceSpecificAllocation;
+    if (args->pAllocationList[0].WriteOperation ||
+        !args->pAllocationList[1].WriteOperation || !code || !storage || code == storage ||
+        code->magic != OSVGPU_WDDM_ALLOCATION_MAGIC ||
+        storage->magic != OSVGPU_WDDM_ALLOCATION_MAGIC ||
+        !code->backing_mdl || !storage->backing_mdl ||
+        code->is_primary || code->is_standard || storage->is_primary || storage->is_standard ||
+        code->desc.flags != OSVGPU_UMD_RESOURCE_BUFFER ||
+        storage->desc.flags != OSVGPU_UMD_RESOURCE_BUFFER ||
+        MmGetMdlByteCount(code->backing_mdl) != code->desc.allocation_bytes ||
+        MmGetMdlByteCount(storage->backing_mdl) != storage->desc.allocation_bytes ||
+        packet.code_bytes > code->desc.width ||
+        packet.code_bytes > code->desc.allocation_bytes ||
+        ((uint64_t)packet.first_element + packet.element_count) * 4u >
+            storage->desc.width ||
+        ((uint64_t)packet.first_element + packet.element_count) * 4u >
+            storage->desc.allocation_bytes ||
+        !code->gpu_virtual_address || code->gpu_virtual_address % 16 ||
+        !storage->gpu_virtual_address || storage->gpu_virtual_address % 4 ||
+        code->gpu_virtual_address >= OSVGPU_GPFIFO_GPU_VA_LIMIT ||
+        storage->gpu_virtual_address >= OSVGPU_GPFIFO_GPU_VA_LIMIT ||
+        code->desc.allocation_bytes > OSVGPU_GPFIFO_GPU_VA_LIMIT - code->gpu_virtual_address ||
+        storage->desc.allocation_bytes > OSVGPU_GPFIFO_GPU_VA_LIMIT - storage->gpu_virtual_address ||
+        (code->gpu_virtual_address < storage->gpu_virtual_address + storage->desc.allocation_bytes &&
+         storage->gpu_virtual_address < code->gpu_virtual_address + code->desc.allocation_bytes))
+        return STATUS_INVALID_PARAMETER;
+
+    /* The current channel creates ADA_A (0xc997), but no ADA_COMPUTE_A
+     * (0xc9c0) object or QMD launch path. A valid envelope is recognized and
+     * rejected as unsupported until that backend is implemented. */
+    return STATUS_NOT_SUPPORTED;
+}
+
 static NTSTATUS APIENTRY osvgpu_wddm_render_clear(
     HANDLE context_handle, INOUT_PDXGKARG_RENDER args)
 {
@@ -8589,6 +8645,8 @@ static NTSTATUS APIENTRY osvgpu_wddm_render_clear(
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         return STATUS_INVALID_PARAMETER;
     }
+    if (header[3] == OSVGPU_WDDM_COMMAND_COMPUTE_PREPARE)
+        return osvgpu_wddm_render_compute_prepare(context_handle, args);
     if (header[3] == OSVGPU_WDDM_COMMAND_TEXTURED_DRAW ||
         header[3] == OSVGPU_WDDM_COMMAND_INDEXED_DRAW ||
         header[3] == OSVGPU_WDDM_COMMAND_TEXTURED_MRT_DRAW)
