@@ -1,3 +1,15 @@
+## Vulkan · descriptor binding inspection lifetime lock
+
+Commit timestamp: 2026-11-26T09:18:18+02:00
+
+`601feeff` · fixture-only current-source evidence update
+
+Strict C++17 `-Wall -Wextra -Werror` builds passed for the production ICD, WDDM fixture and direct ICD fixture. Both private Wine replays exited zero. The WDDM fixture emitted `PASS descriptor binding lifetime: stale submit rejected and concurrent recording survives unrelated set teardown`. Fixture inspection takes the shared device lock and uses generation-aware pipeline-layout and descriptor-set checks; end-of-recording and submission validation use the same dependency check. `vkCmdBindDescriptorSets` remains fixture-only: no native graphics or compute execution is demonstrated. Same-address reuse and stale secondary submission remain untested. Production Vulkan availability/status remains unchanged; public device enumeration is zero.
+
+Approved source patch SHA-256 `32513c2642f1af4e4d32667ad7ab1b67edf45170c0b8760dff1e5cc0f63790cb`; independent review `vulkan-review-bind-inspection-lock-32513c26` (approved). WDDM executable SHA-256 `040c4c9113de8eab8314089fa70949ef989ea5329b3d2a68bc9529e846718851`; direct ICD executable `6e01dff661657fbf53359091a334ac4d936daad9d8d6c3c88488c0445a806c54`; production ICD DLL `2b5401714f6757d6618479b61caab6ffeb70581c9b2c327f1eb5165bb3119d40`; WDDM replay log `158ba789518cada3f8f24c1e21fb629cf4c2b5f1b8e5ec243e6548f9a879fa0b`; direct replay log `273d99cdb84d766301af2ca42a48e3685cea830060bac840e9948b4f9291c214`.
+
+Run: `/root/.t3/worktrees/vgpu-drivers/tmp/runs/merger/sprint-descriptor-inspection-lock-merge-01`.
+
 ## Vulkan · vkQueueSubmit timeline value snapshot preflight
 
 Commit timestamp: 2026-11-26T09:09:00+02:00
