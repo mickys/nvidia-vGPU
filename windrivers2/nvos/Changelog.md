@@ -1,3 +1,13 @@
+## Vulkan · gated debug-utils label fixture evidence
+
+Commit timestamp: 2026-11-26T03:28:07+02:00 · `e5a1355` · evidence-only checklist update
+
+Added individual evidence for the six queue/command debug-utils label functions from the exact approved patch `aaa5d9801fbb1652ce5a56947f3cd9592b7814d96ac3b3eef2badc23f982c1df`. The controlled WDDM test invokes each implementation through its `OSVGPU_WDDM_FIXTURE` wrapper; these calls are fixture-wrapper calls, not public Vulkan dispatch. The fixture checks copied labels, active-region/event behavior, bounds, allocation failures, reset/teardown and 10,000 queue cycles. The test asserts null GIPA/GDPA only for queue-begin and command-begin; it does not assert null lookup for all six, and it does not exercise public debug-label dispatch.
+
+Current-source Werror ICD/WDDM/direct builds passed. Private Wine WDDM and direct ICD replay passed. WDDM log SHA-256: `bc8a66b4f9cf037cff4fd4b7960826e87f0644e196adfe4cc0b97a48ad5a0fdb`; direct log SHA-256: `f6079e2a4a2482118713fcefdbeb3edb25b34d3cee6e8869cf5fb45f6b17b162`. All six public rows remain Blocked because the ICD exposes zero physical devices. No public debug-label availability/use, native device, native KMD, application or GPU qualification is claimed.
+
+Independent review: `vulkan-review-labels-aaa5d980` (PASS). Current-source code commit: `e5a1355`.
+
 ## Vulkan · 24-command offline checklist evidence update
 
 Commit timestamp: 2026-11-26T03:22:32+02:00 · evidence-only documentation batch
