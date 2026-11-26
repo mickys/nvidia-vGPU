@@ -1,3 +1,13 @@
+## Vulkan · fixture R8 clear-color conversion and rollback
+
+Commit timestamp: 2026-11-26T11:50:42+02:00 · code commit `1d1ba6b44e50593b2f56ec7307c426358d422425`
+
+The controlled WDDM fixture records R8_UNORM clears for 1D and 2D images. It checks clamping, nearest-even conversion around a half step, rejection of non-finite values, clear-specific layout validation, and allocation-failure rollback: an earlier staged clear does not modify image bytes, retire copies, signal the fence, or commit layout transitions. It also verifies that the original uploaded 1D image is copied and retired before any clear is recorded, including all eight source bytes, neighboring destination offsets 27 and 36, and tail guards. The later 1D and 2D clear readbacks are checked separately.
+
+Strict current-source `-Wall -Wextra -Werror` builds passed for the WDDM fixture, direct ICD fixture and production ICD DLL; both private read-only-base Wine replays exited zero. This is fixture evidence only. `vkCmdClearColorImage` remains **Blocked** because production exposes zero physical devices. The clear entry point is not publicly dispatched; no native guest or GPU qualification is claimed.
+
+Approved patch SHA-256 `172b884fbcc4effa899a4d9fb2645c5b68900bf92a9fec8d1a757fc18d53f310`; independent review `vulkan-review-clear-color-172b884f` (approved). Evidence: [clear-color fixture](./evidence.html#vulkan-clear-color-fixture-1d1ba6b). Run: `/root/.t3/worktrees/vgpu-drivers/tmp/runs/merger/sprint-clear-color-merge-01`. Producer build and replay artifacts: `/root/.t3/worktrees/vgpu-drivers/tmp/runs/G03/sprint-clear-color-readback-final-01`.
+
 ## Vulkan · fixture R8 image blit scaling and overlap guards
 
 Commit timestamp: 2026-11-26T11:02:01+02:00 · code commit `498cab5471fee0d69045b9f145118c0e4856e01c`
