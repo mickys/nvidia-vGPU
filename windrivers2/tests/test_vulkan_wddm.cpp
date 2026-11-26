@@ -53,6 +53,11 @@ extern "C" void osvgpu_vulkan_fixture_cmd_set_descriptor_buffer_offsets(
 extern "C" bool osvgpu_vulkan_fixture_descriptor_buffer_recording_state(
     VkCommandBuffer, uint32_t, uint32_t, bool, VkPipelineLayout,
     VkPipelineBindPoint, uint32_t, uint32_t, const uint32_t *, const VkDeviceSize *);
+extern "C" size_t osvgpu_vulkan_fixture_sampler_descriptor_size(void);
+extern "C" bool osvgpu_vulkan_fixture_encode_sampler_descriptor(
+    VkDevice, VkSampler, void *, size_t);
+extern "C" bool osvgpu_vulkan_fixture_encode_descriptor(
+    VkDevice, VkDescriptorType, VkSampler, void *, size_t);
 extern "C" VKAPI_ATTR void VKAPI_CALL osvgpu_vulkan_fixture_cmd_clear_color_image(
     VkCommandBuffer, VkImage, VkImageLayout, const VkClearColorValue *, uint32_t, const VkImageSubresourceRange *);
 extern "C" VKAPI_ATTR void VKAPI_CALL osvgpu_vulkan_fixture_get_image_subresource_layout2(
@@ -5522,6 +5527,17 @@ static void test_public_pipeline_layouts(PFN_vkGetInstanceProcAddr gipa,
         &layout_size, 1, &binding_offset));
     std::puts("PASS descriptor-buffer layout prerequisite: sparse bindings 1/7/42, zero count, size 80, offsets 0/32/32 and overflow rejection");
     destroy_set_layout(device, buffer_layout, nullptr);
+    layout_bindings[1].descriptorCount = 2;
+    encoded_sizes[VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER] = 16;
+    assert(create_set_layout(device, &buffer_layout_info, nullptr, &buffer_layout) == VK_SUCCESS);
+    const auto sampler_stride = osvgpu_vulkan_fixture_sampler_descriptor_size();
+    assert(osvgpu_vulkan_fixture_descriptor_buffer_layout(buffer_layout, encoded_sizes,
+        &layout_size, 7, &binding_offset) && binding_offset == 32);
+    assert(osvgpu_vulkan_fixture_descriptor_buffer_layout(buffer_layout, encoded_sizes,
+        &layout_size, 42, &binding_offset) && binding_offset == 32 + 2 * sampler_stride &&
+        layout_size == 80 + 2 * sampler_stride);
+    destroy_set_layout(device, buffer_layout, nullptr);
+
 
     VkDescriptorSetLayoutBinding binding{};
     binding.binding = 2;
@@ -10965,6 +10981,75 @@ static void test_debug_utils_object_metadata(PFN_vkGetInstanceProcAddr gipa,
     sampler_info.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO;
     VkSampler sampler{};
     assert(create_sampler(device, &sampler_info, nullptr, &sampler) == VK_SUCCESS);
+    std::array<unsigned char, 64> descriptor_bytes{};
+    descriptor_bytes.fill(0xa5);
+    const size_t sampler_descriptor_size = osvgpu_vulkan_fixture_sampler_descriptor_size();
+    assert(sampler_descriptor_size > 0 && sampler_descriptor_size <= descriptor_bytes.size());
+    assert(!osvgpu_vulkan_fixture_encode_sampler_descriptor(device, sampler,
+        descriptor_bytes.data(), sampler_descriptor_size - 1));
+    for (const auto byte : descriptor_bytes) assert(byte == 0xa5);
+    assert(!osvgpu_vulkan_fixture_encode_sampler_descriptor(device, sampler,
+        descriptor_bytes.data(), descriptor_bytes.size()));
+    for (const auto byte : descriptor_bytes) assert(byte == 0xa5);
+    assert(!osvgpu_vulkan_fixture_encode_descriptor(device,
+        VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, sampler, descriptor_bytes.data(),
+        sampler_descriptor_size));
+    for (const auto byte : descriptor_bytes) assert(byte == 0xa5);
+    assert(!osvgpu_vulkan_fixture_encode_sampler_descriptor(device, sampler,
+        nullptr, sampler_descriptor_size));
+    assert(osvgpu_vulkan_fixture_encode_sampler_descriptor(device, sampler,
+        descriptor_bytes.data(), sampler_descriptor_size));
+    std::array<uint32_t, 7> words{};
+    assert(sampler_descriptor_size == sizeof(words));
+    std::memcpy(words.data(), descriptor_bytes.data(), sizeof(words));
+    const std::array<uint32_t, 7> default_words{0x53414d50, 1, 0, 0, 0, 0, 0};
+    assert(words == default_words);
+    for (size_t i = sampler_descriptor_size; i < descriptor_bytes.size(); ++i)
+        assert(descriptor_bytes[i] == 0xa5);
+
+    VkSamplerCreateInfo ignored_info = sampler_info;
+    ignored_info.compareOp = static_cast<VkCompareOp>(256);
+    ignored_info.borderColor = static_cast<VkBorderColor>(16);
+    VkSampler ignored{};
+    assert(create_sampler(device, &ignored_info, nullptr, &ignored) == VK_SUCCESS);
+    assert(osvgpu_vulkan_fixture_encode_sampler_descriptor(device, ignored,
+        descriptor_bytes.data(), sampler_descriptor_size));
+    std::memcpy(words.data(), descriptor_bytes.data(), sizeof(words));
+    assert(words == default_words);
+    destroy_sampler(device, ignored, nullptr);
+    descriptor_bytes.fill(0xa5);
+    assert(!osvgpu_vulkan_fixture_encode_sampler_descriptor(device, ignored,
+        descriptor_bytes.data(), sampler_descriptor_size));
+    for (const auto byte : descriptor_bytes) assert(byte == 0xa5);
+
+    assert(create_device(physical, &device_info, nullptr, &other_device) == VK_SUCCESS && other_device);
+    assert(!osvgpu_vulkan_fixture_encode_sampler_descriptor(other_device, sampler,
+        descriptor_bytes.data(), sampler_descriptor_size));
+    for (const auto byte : descriptor_bytes) assert(byte == 0xa5);
+    reinterpret_cast<PFN_vkDestroyDevice>(gdpa(other_device, "vkDestroyDevice"))(
+        other_device, nullptr);
+
+    VkSamplerCreateInfo active_info = sampler_info;
+    active_info.magFilter = VK_FILTER_LINEAR;
+    active_info.mipmapMode = VK_SAMPLER_MIPMAP_MODE_LINEAR;
+    active_info.addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER;
+    active_info.compareEnable = VK_TRUE;
+    active_info.compareOp = VK_COMPARE_OP_GREATER;
+    active_info.borderColor = VK_BORDER_COLOR_INT_OPAQUE_WHITE;
+    active_info.minLod = 1.5f;
+    active_info.maxLod = 3.25f;
+    VkSampler active{};
+    assert(create_sampler(device, &active_info, nullptr, &active) == VK_SUCCESS);
+    assert(osvgpu_vulkan_fixture_encode_descriptor(device, VK_DESCRIPTOR_TYPE_SAMPLER, active,
+        descriptor_bytes.data(), sampler_descriptor_size));
+    std::memcpy(words.data(), descriptor_bytes.data(), sizeof(words));
+    assert(words[0] == 0x53414d50 && words[1] == 1);
+    assert(words[2] == (1u | (1u << 4) | (3u << 10)));
+    assert(words[3] == (1u | (4u << 1) | (5u << 5)));
+    assert(words[4] == 0 && words[5] == 0x3fc00000 && words[6] == 0x40500000);
+    for (size_t i = sampler_descriptor_size; i < descriptor_bytes.size(); ++i)
+        assert(descriptor_bytes[i] == 0xa5);
+    destroy_sampler(device, active, nullptr);
     const auto sampler_key = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(sampler));
     name.objectType = tag.objectType = VK_OBJECT_TYPE_SAMPLER;
     name.objectHandle = tag.objectHandle = sampler_key;

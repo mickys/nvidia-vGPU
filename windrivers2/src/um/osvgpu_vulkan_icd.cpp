@@ -5343,6 +5343,67 @@ static bool valid_core_descriptor_type(VkDescriptorType type)
         type <= VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT;
 }
 
+// Private placeholder representation for the currently supported sampler-only
+// subset. It contains canonical sampler state bytes, never a CPU object address.
+struct osvgpu_sampler_descriptor_bytes {
+    uint32_t magic;
+    uint32_t version;
+    uint32_t filter_address;
+    uint32_t compare_border;
+    uint32_t lod_bits[3];
+};
+static constexpr VkDeviceSize osvgpu_sampler_descriptor_size =
+    sizeof(osvgpu_sampler_descriptor_bytes);
+
+[[maybe_unused]] static bool encode_sampler_descriptor(VkDevice device, VkSampler handle,
+    void *destination, size_t capacity)
+{
+    if (!device || !handle || !destination ||
+        capacity != osvgpu_sampler_descriptor_size) return false;
+    osvgpu_sampler_descriptor_bytes encoded{};
+    AcquireSRWLockShared(&device->sync_lock);
+    VkSampler sampler = device->samplers;
+    while (sampler && sampler != handle) sampler = sampler->next;
+    if (!sampler || sampler->owner != device) {
+        ReleaseSRWLockShared(&device->sync_lock);
+        return false;
+    }
+    const auto &info = sampler->create_info;
+    encoded.magic = 0x53414d50;
+    encoded.version = 1;
+    encoded.filter_address = static_cast<uint32_t>(info.magFilter) |
+        (static_cast<uint32_t>(info.minFilter) << 2) |
+        (static_cast<uint32_t>(info.mipmapMode) << 4) |
+        (static_cast<uint32_t>(info.addressModeU) << 6) |
+        (static_cast<uint32_t>(info.addressModeV) << 10) |
+        (static_cast<uint32_t>(info.addressModeW) << 14);
+    const VkCompareOp compare = info.compareEnable ? info.compareOp : VK_COMPARE_OP_NEVER;
+    const bool uses_border = info.addressModeU == VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER ||
+        info.addressModeV == VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER ||
+        info.addressModeW == VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER;
+    const VkBorderColor border = uses_border ?
+        info.borderColor : VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK;
+    encoded.compare_border = static_cast<uint32_t>(info.compareEnable) |
+        (static_cast<uint32_t>(compare) << 1) |
+        (static_cast<uint32_t>(border) << 5) |
+        (static_cast<uint32_t>(info.unnormalizedCoordinates) << 9);
+    std::memcpy(&encoded.lod_bits[0], &info.mipLodBias, sizeof(float));
+    std::memcpy(&encoded.lod_bits[1], &info.minLod, sizeof(float));
+    std::memcpy(&encoded.lod_bits[2], &info.maxLod, sizeof(float));
+    ReleaseSRWLockShared(&device->sync_lock);
+    std::memcpy(destination, &encoded, sizeof(encoded));
+    return true;
+}
+
+#ifdef OSVGPU_WDDM_FIXTURE
+static bool encode_descriptor_fixture(VkDevice device, VkDescriptorType type,
+    VkSampler sampler, void *destination, size_t capacity)
+{
+    if (type != VK_DESCRIPTOR_TYPE_SAMPLER) return false;
+    return encode_sampler_descriptor(device, sampler, destination, capacity);
+}
+#endif
+
 #ifdef OSVGPU_WDDM_FIXTURE
 // Build a stable per-layout offset table from implementation-selected encoded
 // descriptor byte sizes. vkGetDescriptorEXT and descriptor properties are not
@@ -5357,7 +5418,8 @@ static bool descriptor_buffer_layout_calculate(VkDescriptorSetLayout layout,
     for (uint32_t i = 0; i < layout->binding_count; ++i) {
         const auto &binding = layout->bindings[i];
         if (!valid_core_descriptor_type(binding.descriptorType)) return false;
-        const VkDeviceSize element_size = descriptor_sizes[binding.descriptorType];
+        const VkDeviceSize element_size = binding.descriptorType == VK_DESCRIPTOR_TYPE_SAMPLER
+            ? osvgpu_sampler_descriptor_size : descriptor_sizes[binding.descriptorType];
         if (!element_size || (binding.descriptorCount &&
             element_size > (UINT64_MAX - total) / binding.descriptorCount))
             return false;
@@ -5373,7 +5435,8 @@ static bool descriptor_buffer_layout_calculate(VkDescriptorSetLayout layout,
     VkDeviceSize cursor = 0;
     for (uint32_t i = 0; i < layout->binding_count; ++i) {
         offsets[i] = cursor;
-        cursor += descriptor_sizes[layout->bindings[i].descriptorType] *
+        cursor += (layout->bindings[i].descriptorType == VK_DESCRIPTOR_TYPE_SAMPLER
+            ? osvgpu_sampler_descriptor_size : descriptor_sizes[layout->bindings[i].descriptorType]) *
             layout->bindings[i].descriptorCount;
     }
     free_vulkan_array(layout->descriptor_buffer_binding_offsets,
@@ -10262,6 +10325,20 @@ extern "C" bool osvgpu_vulkan_fixture_descriptor_buffer_layout(
     *size = layout->descriptor_buffer_size;
     *offset = layout->descriptor_buffer_binding_offsets[i];
     return true;
+}
+extern "C" size_t osvgpu_vulkan_fixture_sampler_descriptor_size(void)
+{
+    return static_cast<size_t>(osvgpu_sampler_descriptor_size);
+}
+extern "C" bool osvgpu_vulkan_fixture_encode_sampler_descriptor(
+    VkDevice device, VkSampler sampler, void *destination, size_t capacity)
+{
+    return encode_sampler_descriptor(device, sampler, destination, capacity);
+}
+extern "C" bool osvgpu_vulkan_fixture_encode_descriptor(VkDevice device,
+    VkDescriptorType type, VkSampler sampler, void *destination, size_t capacity)
+{
+    return encode_descriptor_fixture(device, type, sampler, destination, capacity);
 }
 #endif
 
