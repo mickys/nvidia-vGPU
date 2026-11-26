@@ -1,3 +1,11 @@
+## Vulkan · legacy image copy union and Copy Image 2 fixture aliases
+
+Code commit `b0f1592`; approved patch SHA-256 `3cfc7617fe16888062558d60585314394cd196e3ad03176ef100e07896633418`. Independent review `vulkan-review-copy-image2-shared-backing-3cfc7617` approved.
+
+Strict production ICD, WDDM fixture and direct ICD builds passed with `-Wall -Wextra -Werror`; both isolated Wine replays passed. The WDDM fixture verified legacy union validation and shared-allocation copies across differing pitches, disjoint acceptance, cross-region overlap rejection, no backend copy on rejection, and full allocation bytes/guards. Copy Image 2 core/KHR aliases remain fixture-only and unadvertised. Public copy rows remain Blocked because physical-device discovery is zero; no native GPU qualification is claimed.
+
+Evidence: `./evidence.html#vulkan-copy-image2-shared-backing-b0f1592`. Run: `/root/.t3/worktrees/vgpu-drivers/tmp/runs/merger/sprint-copy-image2-shared-backing-merge-01`.
+
 ## Vulkan · full staging rollback regression
 
 Normalized UTC commit timestamp: 2026-11-26T05:35:57Z · `86f4027`

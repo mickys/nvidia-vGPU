@@ -1104,7 +1104,7 @@
     {
       "api": "Vulkan",
       "name": "vkCmdCopyImage",
-      "description": "Offline callback fixture verified image-to-image bytes, disjoint same-image staging, region bounds, guards, layout/usage validation and invalid-layout no-work behavior. Approved patch ceed9341428ab7a4cf332f5b51a8b0c0fe2a6a71e91bee9358768f4bbadbdbdb; current-source Werror and Wine public/C6/direct replays passed. Public status remains Blocked because physical-device discovery is closed. Evidence: ./evidence.html#vulkan-images-370."
+      "description": "Offline WDDM callback fixture verified image-to-image bytes, legacy copy union validation, allocation-coordinate overlap across distinct shared backing images with differing pitches, byte-preserving overlap rejection and allocation guards. Public vkCmdCopyImage remains Blocked because physical-device discovery is closed. Copy Image 2 core and KHR aliases are fixture-only and remain unadvertised. Evidence: ./evidence.html#vulkan-copy-image2-shared-backing-b0f1592."
     },
     {
       "api": "Vulkan",
