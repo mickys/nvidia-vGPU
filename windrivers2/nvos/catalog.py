@@ -394,6 +394,9 @@ for name in ('vkCreateDebugReportCallbackEXT', 'vkDestroyDebugReportCallbackEXT'
 for name in ('vkAllocateDescriptorSets', 'vkFreeDescriptorSets', 'vkResetDescriptorPool', 'vkDestroyDescriptorPool'):
     row = catalog['Vulkan']['rows'][name]
     row[5:] = ['Offline descriptor payload backing fixture', './evidence.html#vulkan-descriptor-storage-72eb0c8']
+for name in ('vkAllocateMemory', 'vkFreeMemory', 'vkMapMemory', 'vkUnmapMemory', 'vkFlushMappedMemoryRanges', 'vkInvalidateMappedMemoryRanges', 'vkBindBufferMemory', 'vkBindImageMemory', 'vkDestroyBuffer', 'vkDestroyImage', 'vkDestroyDevice'):
+    row = catalog['Vulkan']['rows'][name]
+    row[5:] = ['Offline memory backing synchronization fixture', './evidence.html#vulkan-memory-sync-f4d54cc']
 for data in catalog.values():data['rows']=list(data['rows'].values())
 destination.write_text(json.dumps(dict(sorted(catalog.items())),ensure_ascii=False,separators=(',',':')))
 print({api:len(data['rows']) for api,data in catalog.items()})

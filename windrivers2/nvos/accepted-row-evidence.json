@@ -104,7 +104,7 @@
     {
       "api": "Vulkan",
       "name": "vkDestroyDevice",
-      "description": "Destroy Device · VK_BASE_VERSION_1_0 (device, pAllocator) Project evidence: Controlled typed Windows fixture freed each caller device allocation once and retried pending backend cleanup on a later valid create; module-pin failure untested."
+      "description": "Destroy Device · VK_BASE_VERSION_1_0 (device, pAllocator) Project evidence: Controlled typed Windows fixture freed each caller device allocation once and retried pending backend cleanup on a later valid create; module-pin failure untested. Current-source WDDM memory-sync evidence passed deferred backing release and teardown after concurrent allocation lifetimes. Synthetic fixture only; native KMD and GPU behavior remain unqualified. Review: vulkan-review-memory-sync-999461fa (PASS)."
     },
     {
       "api": "Vulkan",
@@ -1074,7 +1074,7 @@
     {
       "api": "Vulkan",
       "name": "vkDestroyImage",
-      "description": "Offline callback fixture verified image destruction, retained allocation lifetime on failed WDDM destroy, retry/teardown cleanup, and default allocator behavior. Approved patch ceed9341428ab7a4cf332f5b51a8b0c0fe2a6a71e91bee9358768f4bbadbdbdb; current-source Werror and Wine public/C6/direct replays passed. Public status remains Blocked because physical-device discovery is closed. Evidence: ./evidence.html#vulkan-images-370."
+      "description": "Offline callback fixture verified image destruction, retained allocation lifetime on failed WDDM destroy, retry/teardown cleanup, and default allocator behavior. Approved patch ceed9341428ab7a4cf332f5b51a8b0c0fe2a6a71e91bee9358768f4bbadbdbdb; current-source Werror and Wine public/C6/direct replays passed. Public status remains Blocked because physical-device discovery is closed. Evidence: ./evidence.html#vulkan-images-370. Current-source WDDM memory-sync fixture passed image backing lifetime and retry paths under the synthetic backend. Public status remains Blocked pending physical-device discovery. Review: vulkan-review-memory-sync-999461fa (PASS)."
     },
     {
       "api": "Vulkan",
@@ -1084,7 +1084,7 @@
     {
       "api": "Vulkan",
       "name": "vkBindImageMemory",
-      "description": "Offline callback fixture verified real host-visible allocation binding, offsets/extent validation, ownership and rollback paths for the bounded image profile. Approved patch ceed9341428ab7a4cf332f5b51a8b0c0fe2a6a71e91bee9358768f4bbadbdbdb; current-source Werror and Wine public/C6/direct replays passed. Public status remains Blocked because physical-device discovery is closed. Evidence: ./evidence.html#vulkan-images-370."
+      "description": "Offline callback fixture verified real host-visible allocation binding, offsets/extent validation, ownership and rollback paths for the bounded image profile. Approved patch ceed9341428ab7a4cf332f5b51a8b0c0fe2a6a71e91bee9358768f4bbadbdbdb; current-source Werror and Wine public/C6/direct replays passed. Public status remains Blocked because physical-device discovery is closed. Evidence: ./evidence.html#vulkan-images-370. Current-source WDDM memory-sync fixture passed image/buffer backing lifetime and retry paths under the synthetic backend. Public status remains Blocked pending physical-device discovery. Review: vulkan-review-memory-sync-999461fa (PASS)."
     },
     {
       "api": "Vulkan",
@@ -1319,12 +1319,12 @@
     {
       "api": "Vulkan",
       "name": "vkAllocateMemory",
-      "description": "Allocates from the fixture coherent heap and rejects a request one byte above its 64 MiB heap limit. Scope: Controlled WDDM Wine fixture with typed private device and fixture backend. Evidence source: windrivers2/tests/test_vulkan_wddm.cpp lines 937, 941, 1540 at historical test commit 4572daec564d06f5ca51c0251c31bc6574a8b95d (tree b02c6696106cdb54a76ac30e9c646ee3822f5c96, source SHA-256 879d5f62b573ba16fb98c1b3181176126e7beae7426e0701c422f1102d387728); fixture log SHA-256 72e70b6aa82e91c690d520e56d743fd6e451c1dda52f8b645c364937d4bae289. Public status remains Blocked. Existing Blocked explanation retained verbatim: Allocate Memory · VK_BASE_VERSION_1_0 (device, pAllocateInfo, pAllocator, pMemory) The ICD exposes zero physical devices."
+      "description": "Allocates from the fixture coherent heap and rejects a request one byte above its 64 MiB heap limit. Scope: Controlled WDDM Wine fixture with typed private device and fixture backend. Evidence source: windrivers2/tests/test_vulkan_wddm.cpp lines 937, 941, 1540 at historical test commit 4572daec564d06f5ca51c0251c31bc6574a8b95d (tree b02c6696106cdb54a76ac30e9c646ee3822f5c96, source SHA-256 879d5f62b573ba16fb98c1b3181176126e7beae7426e0701c422f1102d387728); fixture log SHA-256 72e70b6aa82e91c690d520e56d743fd6e451c1dda52f8b645c364937d4bae289. Public status remains Blocked. Existing Blocked explanation retained verbatim: Allocate Memory · VK_BASE_VERSION_1_0 (device, pAllocateInfo, pAllocator, pMemory) The ICD exposes zero physical devices. Current-source WDDM memory-sync evidence: eight workers held 512 distinct allocations concurrently and then freed them; the fixture also covered the 1 GiB final-byte mapping, full-heap small-page rejection, rounded exhaustion/reuse, 4096th-slot reuse, callback rollback and unlocked callbacks. Public status remains Blocked because physical-device discovery is zero. Review: vulkan-review-memory-sync-999461fa (PASS)."
     },
     {
       "api": "Vulkan",
       "name": "vkBindBufferMemory",
-      "description": "A replacement buffer binds at offset zero; fixture checks reject a misaligned bind and rebinding, and verify cleanup after a simulated partial backend allocation failure. Scope: Controlled WDDM Wine fixture with typed private device and fixture backend. Evidence source: windrivers2/tests/test_vulkan_wddm.cpp lines 943, 948, 958, 1481, 1541 at historical test commit 4572daec564d06f5ca51c0251c31bc6574a8b95d (tree b02c6696106cdb54a76ac30e9c646ee3822f5c96, source SHA-256 879d5f62b573ba16fb98c1b3181176126e7beae7426e0701c422f1102d387728); fixture log SHA-256 72e70b6aa82e91c690d520e56d743fd6e451c1dda52f8b645c364937d4bae289. Public status remains Blocked. Existing Blocked explanation retained verbatim: Bind Buffer Memory · VK_BASE_VERSION_1_0 (device, buffer, memory, memoryOffset) The ICD exposes zero physical devices."
+      "description": "A replacement buffer binds at offset zero; fixture checks reject a misaligned bind and rebinding, and verify cleanup after a simulated partial backend allocation failure. Scope: Controlled WDDM Wine fixture with typed private device and fixture backend. Evidence source: windrivers2/tests/test_vulkan_wddm.cpp lines 943, 948, 958, 1481, 1541 at historical test commit 4572daec564d06f5ca51c0251c31bc6574a8b95d (tree b02c6696106cdb54a76ac30e9c646ee3822f5c96, source SHA-256 879d5f62b573ba16fb98c1b3181176126e7beae7426e0701c422f1102d387728); fixture log SHA-256 72e70b6aa82e91c690d520e56d743fd6e451c1dda52f8b645c364937d4bae289. Public status remains Blocked. Existing Blocked explanation retained verbatim: Bind Buffer Memory · VK_BASE_VERSION_1_0 (device, buffer, memory, memoryOffset) The ICD exposes zero physical devices. Current-source WDDM memory-sync evidence covers concurrent shared-allocation lifetimes, exact guarded copies, binding release/retry and device teardown. Public status remains Blocked pending physical-device discovery. Review: vulkan-review-memory-sync-999461fa (PASS)."
     },
     {
       "api": "Vulkan",
@@ -1349,7 +1349,7 @@
     {
       "api": "Vulkan",
       "name": "vkDestroyBuffer",
-      "description": "After a simulated bind failure, destroys the partial buffer; a simulated synchronous destroy failure retains mapped pages until a later submission retries cleanup and the remaining binding is destroyed. Scope: Controlled WDDM Wine fixture with typed private device and fixture backend. Evidence source: windrivers2/tests/test_vulkan_wddm.cpp lines 951, 1471, 1488, 1495, 1545 at historical test commit 4572daec564d06f5ca51c0251c31bc6574a8b95d (tree b02c6696106cdb54a76ac30e9c646ee3822f5c96, source SHA-256 879d5f62b573ba16fb98c1b3181176126e7beae7426e0701c422f1102d387728); fixture log SHA-256 72e70b6aa82e91c690d520e56d743fd6e451c1dda52f8b645c364937d4bae289. Public status remains Unassessed."
+      "description": "After a simulated bind failure, destroys the partial buffer; a simulated synchronous destroy failure retains mapped pages until a later submission retries cleanup and the remaining binding is destroyed. Scope: Controlled WDDM Wine fixture with typed private device and fixture backend. Evidence source: windrivers2/tests/test_vulkan_wddm.cpp lines 951, 1471, 1488, 1495, 1545 at historical test commit 4572daec564d06f5ca51c0251c31bc6574a8b95d (tree b02c6696106cdb54a76ac30e9c646ee3822f5c96, source SHA-256 879d5f62b573ba16fb98c1b3181176126e7beae7426e0701c422f1102d387728); fixture log SHA-256 72e70b6aa82e91c690d520e56d743fd6e451c1dda52f8b645c364937d4bae289. Public status remains Unassessed. Current-source WDDM memory-sync evidence covers concurrent release of 512 allocations, retained backing, retries and teardown. Synthetic fixture only; no native KMD or GPU behavior is established. Review: vulkan-review-memory-sync-999461fa (PASS)."
     },
     {
       "api": "Vulkan",
@@ -1389,12 +1389,12 @@
     {
       "api": "Vulkan",
       "name": "vkFlushMappedMemoryRanges",
-      "description": "Flush succeeds for the tested mapped range; the fixture returns memory-map failure for a range outside the active mapping. Scope: Controlled WDDM Wine fixture with typed private device and fixture backend. Evidence source: windrivers2/tests/test_vulkan_wddm.cpp lines 970, 973 at historical test commit 4572daec564d06f5ca51c0251c31bc6574a8b95d (tree b02c6696106cdb54a76ac30e9c646ee3822f5c96, source SHA-256 879d5f62b573ba16fb98c1b3181176126e7beae7426e0701c422f1102d387728); fixture log SHA-256 72e70b6aa82e91c690d520e56d743fd6e451c1dda52f8b645c364937d4bae289. Public status remains Unassessed."
+      "description": "Flush succeeds for the tested mapped range; the fixture returns memory-map failure for a range outside the active mapping. Scope: Controlled WDDM Wine fixture with typed private device and fixture backend. Evidence source: windrivers2/tests/test_vulkan_wddm.cpp lines 970, 973 at historical test commit 4572daec564d06f5ca51c0251c31bc6574a8b95d (tree b02c6696106cdb54a76ac30e9c646ee3822f5c96, source SHA-256 879d5f62b573ba16fb98c1b3181176126e7beae7426e0701c422f1102d387728); fixture log SHA-256 72e70b6aa82e91c690d520e56d743fd6e451c1dda52f8b645c364937d4bae289. Public status remains Unassessed. Current-source WDDM memory-sync fixture and direct ICD replay passed with the updated mapped-range validation. This does not establish host/device cache coherency or physical GPU visibility. Review: vulkan-review-memory-sync-999461fa (PASS)."
     },
     {
       "api": "Vulkan",
       "name": "vkFreeMemory",
-      "description": "A free request with retained buffer references and a simulated destroy failure leaves pages committed; subsequent cleanup releases them. Scope: Controlled WDDM Wine fixture with typed private device and fixture backend. Evidence source: windrivers2/tests/test_vulkan_wddm.cpp lines 1489, 1546 at historical test commit 4572daec564d06f5ca51c0251c31bc6574a8b95d (tree b02c6696106cdb54a76ac30e9c646ee3822f5c96, source SHA-256 879d5f62b573ba16fb98c1b3181176126e7beae7426e0701c422f1102d387728); fixture log SHA-256 72e70b6aa82e91c690d520e56d743fd6e451c1dda52f8b645c364937d4bae289. Public status remains Unassessed."
+      "description": "A free request with retained buffer references and a simulated destroy failure leaves pages committed; subsequent cleanup releases them. Scope: Controlled WDDM Wine fixture with typed private device and fixture backend. Evidence source: windrivers2/tests/test_vulkan_wddm.cpp lines 1489, 1546 at historical test commit 4572daec564d06f5ca51c0251c31bc6574a8b95d (tree b02c6696106cdb54a76ac30e9c646ee3822f5c96, source SHA-256 879d5f62b573ba16fb98c1b3181176126e7beae7426e0701c422f1102d387728); fixture log SHA-256 72e70b6aa82e91c690d520e56d743fd6e451c1dda52f8b645c364937d4bae289. Public status remains Unassessed. Current-source WDDM memory-sync evidence: eight workers freed 512 distinct allocations concurrently. Backing release, retained references, retry and device teardown passed in the synthetic fixture; no native KMD or GPU behavior is established. Review: vulkan-review-memory-sync-999461fa (PASS)."
     },
     {
       "api": "Vulkan",
@@ -1409,12 +1409,12 @@
     {
       "api": "Vulkan",
       "name": "vkInvalidateMappedMemoryRanges",
-      "description": "Invalidation succeeds for the tested in-range coherent mapping. Scope: Controlled WDDM Wine fixture with typed private device and fixture backend. Evidence source: windrivers2/tests/test_vulkan_wddm.cpp lines 970 at historical test commit 4572daec564d06f5ca51c0251c31bc6574a8b95d (tree b02c6696106cdb54a76ac30e9c646ee3822f5c96, source SHA-256 879d5f62b573ba16fb98c1b3181176126e7beae7426e0701c422f1102d387728); fixture log SHA-256 72e70b6aa82e91c690d520e56d743fd6e451c1dda52f8b645c364937d4bae289. Public status remains Unassessed."
+      "description": "Invalidation succeeds for the tested in-range coherent mapping. Scope: Controlled WDDM Wine fixture with typed private device and fixture backend. Evidence source: windrivers2/tests/test_vulkan_wddm.cpp lines 970 at historical test commit 4572daec564d06f5ca51c0251c31bc6574a8b95d (tree b02c6696106cdb54a76ac30e9c646ee3822f5c96, source SHA-256 879d5f62b573ba16fb98c1b3181176126e7beae7426e0701c422f1102d387728); fixture log SHA-256 72e70b6aa82e91c690d520e56d743fd6e451c1dda52f8b645c364937d4bae289. Public status remains Unassessed. Current-source WDDM memory-sync fixture and direct ICD replay passed with the updated mapped-range validation. This does not establish host/device cache coherency or physical GPU visibility. Review: vulkan-review-memory-sync-999461fa (PASS)."
     },
     {
       "api": "Vulkan",
       "name": "vkMapMemory",
-      "description": "Maps at offset 37 and checks pointer-minus-offset alignment, rejects a second simultaneous map in the fixture, and remaps with VK_WHOLE_SIZE. Scope: Controlled WDDM Wine fixture with typed private device and fixture backend. Evidence source: windrivers2/tests/test_vulkan_wddm.cpp lines 966, 969, 975, 1216, 1330, 1347, 1439, 1474, 1482, 1490, 1542 at historical test commit 4572daec564d06f5ca51c0251c31bc6574a8b95d (tree b02c6696106cdb54a76ac30e9c646ee3822f5c96, source SHA-256 879d5f62b573ba16fb98c1b3181176126e7beae7426e0701c422f1102d387728); fixture log SHA-256 72e70b6aa82e91c690d520e56d743fd6e451c1dda52f8b645c364937d4bae289. Public status remains Unassessed."
+      "description": "Maps at offset 37 and checks pointer-minus-offset alignment, rejects a second simultaneous map in the fixture, and remaps with VK_WHOLE_SIZE. Scope: Controlled WDDM Wine fixture with typed private device and fixture backend. Evidence source: windrivers2/tests/test_vulkan_wddm.cpp lines 966, 969, 975, 1216, 1330, 1347, 1439, 1474, 1482, 1490, 1542 at historical test commit 4572daec564d06f5ca51c0251c31bc6574a8b95d (tree b02c6696106cdb54a76ac30e9c646ee3822f5c96, source SHA-256 879d5f62b573ba16fb98c1b3181176126e7beae7426e0701c422f1102d387728); fixture log SHA-256 72e70b6aa82e91c690d520e56d743fd6e451c1dda52f8b645c364937d4bae289. Public status remains Unassessed. Current-source WDDM memory-sync evidence: the controlled fixture passed a 1 GiB final-byte mapping, range/offset checks, guard bytes and lifetime/retry cases. Synthetic Wine evidence only; no physical GPU mapping/coherency claim. Review: vulkan-review-memory-sync-999461fa (PASS)."
     },
     {
       "api": "Vulkan",
@@ -1429,7 +1429,7 @@
     {
       "api": "Vulkan",
       "name": "vkUnmapMemory",
-      "description": "Unmaps and remaps the same allocation while checking retained bytes. Scope: Controlled WDDM Wine fixture with typed private device and fixture backend. Evidence source: windrivers2/tests/test_vulkan_wddm.cpp lines 974, 979, 1228, 1333, 1365, 1446, 1478 at historical test commit 4572daec564d06f5ca51c0251c31bc6574a8b95d (tree b02c6696106cdb54a76ac30e9c646ee3822f5c96, source SHA-256 879d5f62b573ba16fb98c1b3181176126e7beae7426e0701c422f1102d387728); fixture log SHA-256 72e70b6aa82e91c690d520e56d743fd6e451c1dda52f8b645c364937d4bae289. Public status remains Unassessed."
+      "description": "Unmaps and remaps the same allocation while checking retained bytes. Scope: Controlled WDDM Wine fixture with typed private device and fixture backend. Evidence source: windrivers2/tests/test_vulkan_wddm.cpp lines 974, 979, 1228, 1333, 1365, 1446, 1478 at historical test commit 4572daec564d06f5ca51c0251c31bc6574a8b95d (tree b02c6696106cdb54a76ac30e9c646ee3822f5c96, source SHA-256 879d5f62b573ba16fb98c1b3181176126e7beae7426e0701c422f1102d387728); fixture log SHA-256 72e70b6aa82e91c690d520e56d743fd6e451c1dda52f8b645c364937d4bae289. Public status remains Unassessed. Current-source WDDM memory-sync evidence: the controlled fixture passed mapping lifetime, guarded byte copies, concurrent allocation release and retry cases. Synthetic Wine evidence only; no physical GPU mapping/coherency claim. Review: vulkan-review-memory-sync-999461fa (PASS)."
     },
     {
       "api": "Vulkan",
