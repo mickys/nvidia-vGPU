@@ -21,6 +21,10 @@
 #include <thread>
 #include <vector>
 
+extern "C" VKAPI_ATTR VkResult VKAPI_CALL osvgpu_vulkan_fixture_create_buffer_view(
+    VkDevice, const VkBufferViewCreateInfo *, const VkAllocationCallbacks *, VkBufferView *);
+extern "C" VKAPI_ATTR void VKAPI_CALL osvgpu_vulkan_fixture_destroy_buffer_view(
+    VkDevice, VkBufferView, const VkAllocationCallbacks *);
 extern "C" void osvgpu_vulkan_fixture_observe_fence_wait(HANDLE);
 struct fence_wait_args {
     PFN_vkWaitForFences wait;
@@ -1593,6 +1597,10 @@ static void test_public_buffer_memory(PFN_vkGetInstanceProcAddr gipa,
 
     const auto create_buffer = reinterpret_cast<PFN_vkCreateBuffer>(gdpa(device, "vkCreateBuffer"));
     const auto destroy_buffer = reinterpret_cast<PFN_vkDestroyBuffer>(gdpa(device, "vkDestroyBuffer"));
+    const auto create_buffer_view = osvgpu_vulkan_fixture_create_buffer_view;
+    const auto destroy_buffer_view = osvgpu_vulkan_fixture_destroy_buffer_view;
+    const auto get_format_properties = reinterpret_cast<PFN_vkGetPhysicalDeviceFormatProperties>(
+        gipa(instance, "vkGetPhysicalDeviceFormatProperties"));
     const auto get_requirements = reinterpret_cast<PFN_vkGetBufferMemoryRequirements>(
         gdpa(device, "vkGetBufferMemoryRequirements"));
     const auto allocate_memory = reinterpret_cast<PFN_vkAllocateMemory>(gdpa(device, "vkAllocateMemory"));
@@ -1640,7 +1648,7 @@ static void test_public_buffer_memory(PFN_vkGetInstanceProcAddr gipa,
     const auto wait_for_fences = reinterpret_cast<PFN_vkWaitForFences>(gdpa(device, "vkWaitForFences"));
     const auto create_semaphore = reinterpret_cast<PFN_vkCreateSemaphore>(gdpa(device, "vkCreateSemaphore"));
     const auto destroy_semaphore = reinterpret_cast<PFN_vkDestroySemaphore>(gdpa(device, "vkDestroySemaphore"));
-    assert(create_buffer && destroy_buffer && get_requirements && allocate_memory && free_memory &&
+    assert(create_buffer && destroy_buffer && get_format_properties && get_requirements && allocate_memory && free_memory &&
         bind_memory && map_memory && unmap_memory && flush && invalidate && get_queue &&
         create_pool && destroy_pool && allocate_commands && release_commands && begin && reset_buffer && copy &&
         update && fill && pipeline_barrier && execute_commands && trim_pool && end && submit &&
@@ -1661,6 +1669,12 @@ static void test_public_buffer_memory(PFN_vkGetInstanceProcAddr gipa,
     for (const char *name : device_commands)
         assert(gipa(instance, name) == gdpa(device, name));
 
+    VkFormatProperties texel_format_properties{};
+    get_format_properties(physical, VK_FORMAT_R8_UNORM, &texel_format_properties);
+    assert(!texel_format_properties.bufferFeatures);
+    assert(!gdpa(device, "vkCreateBufferView") && !gdpa(device, "vkDestroyBufferView") &&
+        !gipa(instance, "vkCreateBufferView") && !gipa(instance, "vkDestroyBufferView"));
+
     VkBufferCreateInfo buffer_info{};
     buffer_info.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
     buffer_info.size = 70003;
@@ -1669,9 +1683,72 @@ static void test_public_buffer_memory(PFN_vkGetInstanceProcAddr gipa,
     VkBuffer source{}, destination{};
     assert(create_buffer(device, &buffer_info, nullptr, &source) == VK_SUCCESS && source);
     assert(create_buffer(device, &buffer_info, nullptr, &destination) == VK_SUCCESS && destination);
-    VkBufferCreateInfo unsupported = buffer_info;
-    unsupported.usage |= VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+    VkBufferCreateInfo texel_info = buffer_info;
+    texel_info.size = 4096;
+    texel_info.usage = VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT;
+    VkBufferCreateInfo unsupported = texel_info;
     VkBuffer rejected{};
+    VkBuffer texel_buffer{};
+    assert(create_buffer(device, &texel_info, nullptr, &texel_buffer) == VK_SUCCESS && texel_buffer);
+    unsupported = texel_info;
+    unsupported.usage |= VK_BUFFER_USAGE_STORAGE_TEXEL_BUFFER_BIT;
+    assert(create_buffer(device, &unsupported, nullptr, &rejected) == VK_ERROR_FEATURE_NOT_PRESENT && !rejected);
+    VkMemoryRequirements texel_requirements{};
+    get_requirements(device, texel_buffer, &texel_requirements);
+    VkMemoryAllocateInfo texel_allocation{};
+    texel_allocation.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+    texel_allocation.allocationSize = texel_requirements.size;
+    texel_allocation.memoryTypeIndex = 0;
+    VkDeviceMemory texel_memory{};
+    assert(allocate_memory(device, &texel_allocation, nullptr, &texel_memory) == VK_SUCCESS && texel_memory);
+    assert(bind_memory(device, texel_buffer, texel_memory, 0) == VK_SUCCESS);
+    VkBufferViewCreateInfo view_info{};
+    view_info.sType = VK_STRUCTURE_TYPE_BUFFER_VIEW_CREATE_INFO;
+    view_info.buffer = texel_buffer;
+    view_info.format = VK_FORMAT_R8_UNORM;
+    view_info.offset = 16;
+    view_info.range = 3;
+    VkBufferView view_a{}, view_b{};
+    device_allocator_state view_allocator_state{};
+    VkAllocationCallbacks view_allocator{};
+    view_allocator.pUserData = &view_allocator_state;
+    view_allocator.pfnAllocation = device_allocate;
+    view_allocator.pfnReallocation = device_reallocate;
+    view_allocator.pfnFree = device_free;
+    view_allocator_state.lock_probe_device = device;
+    assert(create_buffer_view(device, &view_info, &view_allocator, &view_a) == VK_SUCCESS && view_a);
+    view_info.offset = 1024;
+    view_info.range = VK_WHOLE_SIZE;
+    assert(create_buffer_view(device, &view_info, &view_allocator, &view_b) == VK_SUCCESS && view_b && view_a != view_b);
+    assert(api_resources[api_resource_count - 1].live);
+    view_info.offset = 2;
+    VkBufferView invalid_view{};
+    assert(create_buffer_view(device, &view_info, nullptr, &invalid_view) == VK_ERROR_FEATURE_NOT_PRESENT && !invalid_view);
+    view_info.offset = 16;
+    view_info.range = 0;
+    assert(create_buffer_view(device, &view_info, nullptr, &invalid_view) == VK_ERROR_FEATURE_NOT_PRESENT && !invalid_view);
+    view_info.range = 4096;
+    view_info.offset = 8;
+    assert(create_buffer_view(device, &view_info, nullptr, &invalid_view) == VK_ERROR_FEATURE_NOT_PRESENT && !invalid_view);
+    view_info.range = 3;
+    VkAllocationCallbacks incomplete_view_allocator = view_allocator;
+    incomplete_view_allocator.pfnReallocation = nullptr;
+    assert(create_buffer_view(device, &view_info, &incomplete_view_allocator, &invalid_view) ==
+        VK_ERROR_FEATURE_NOT_PRESENT && !invalid_view);
+    destroy_buffer_view(device, view_a, nullptr);
+    destroy_buffer_view(device, view_a, &incomplete_view_allocator);
+    assert(view_allocator_state.freed == 0);
+    destroy_buffer_view(device, view_a, &view_allocator);
+    assert(view_allocator_state.allocated == 2 && view_allocator_state.freed == 1 &&
+        view_allocator_state.callbacks_under_device_lock == 0);
+    destroy_buffer_view(device, view_b, &view_allocator);
+    assert(view_allocator_state.allocated == 2 && view_allocator_state.freed == 2 &&
+        view_allocator_state.callbacks_under_device_lock == 0);
+    destroy_buffer(device, texel_buffer, nullptr);
+    free_memory(device, texel_memory, nullptr);
+    assert(api_resource_count && !api_resources[api_resource_count - 1].live);
+    unsupported = buffer_info;
+    unsupported.usage |= VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
     assert(create_buffer(device, &unsupported, nullptr, &rejected) ==
         VK_ERROR_FEATURE_NOT_PRESENT && !rejected);
     unsupported = buffer_info;
@@ -2533,7 +2610,7 @@ static void test_public_buffer_memory(PFN_vkGetInstanceProcAddr gipa,
     assert(callbacks_state.allocated == callbacks_state.freed + 1 &&
         callbacks_state.callbacks_under_device_lock == 0 &&
         command_allocator_state.allocated == command_allocator_state.freed + 2 &&
-        api_resource_count == 15);
+        api_resource_count == 16);
     for (UINT i = 0; i < api_resource_count; ++i) assert(!api_resources[i].live);
 
     VkDevice teardown_device{};
@@ -2552,7 +2629,27 @@ static void test_public_buffer_memory(PFN_vkGetInstanceProcAddr gipa,
     const VkCommandBuffer teardown_execute[] = {teardown_secondary};
     execute_commands(teardown_primary, 1, teardown_execute);
     assert(end(teardown_primary) == VK_SUCCESS);
+    VkBuffer teardown_texel_buffer{};
+    VkDeviceMemory teardown_texel_memory{};
+    assert(create_buffer(teardown_device, &texel_info, nullptr,
+        &teardown_texel_buffer) == VK_SUCCESS);
+    assert(allocate_memory(teardown_device, &texel_allocation, nullptr,
+        &teardown_texel_memory) == VK_SUCCESS);
+    const UINT teardown_texel_resource = api_resource_count;
+    assert(bind_memory(teardown_device, teardown_texel_buffer, teardown_texel_memory, 0) ==
+        VK_SUCCESS && api_resource_count == teardown_texel_resource + 1);
+    view_info.buffer = teardown_texel_buffer;
+    view_info.offset = 0;
+    view_info.range = VK_WHOLE_SIZE;
+    view_allocator_state.lock_probe_device = teardown_device;
+    VkBufferView teardown_view{};
+    assert(create_buffer_view(teardown_device, &view_info, &view_allocator, &teardown_view) ==
+        VK_SUCCESS && teardown_view);
+    assert(view_allocator_state.allocated == 3 && view_allocator_state.freed == 2);
     destroy_device_api(teardown_device, nullptr);
+    assert(view_allocator_state.freed == 3 &&
+        view_allocator_state.callbacks_under_device_lock == 0 &&
+        !api_resources[teardown_texel_resource].live);
 
     /* A destroy failure survives VkDevice destruction until a retry can prove
      * synchronous release; both the KMT parent and user pages stay retained. */

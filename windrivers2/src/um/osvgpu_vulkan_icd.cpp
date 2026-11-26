@@ -222,6 +222,7 @@ extern "C" NTSTATUS WINAPI osvgpu_vulkan_probe_wddm(VkInstance, LUID);
 struct VkDevice_T;
 struct VkShaderModule_T;
 struct VkBuffer_T;
+struct VkBufferView_T;
 struct VkImage_T;
 struct VkDeviceMemory_T;
 struct VkDebugUtilsLabelRecord_T;
@@ -279,6 +280,7 @@ struct VkBuffer_T {
     VkDevice_T *owner;
     uint32_t slot;
     VkBuffer_T *next;
+    uint32_t view_refs;
     VkDeviceMemory memory;
     VkDeviceSize memory_offset;
     VkDeviceSize size;
@@ -286,6 +288,15 @@ struct VkBuffer_T {
     D3DKMT_HANDLE allocation;
     VkAllocationCallbacks allocator;
     bool live, destroy_requested;
+};
+struct VkBufferView_T {
+    VkDevice_T *owner;
+    VkBufferView_T *next;
+    VkBuffer buffer;
+    VkFormat format;
+    VkDeviceSize offset, range;
+    VkAllocationCallbacks allocator;
+    bool live;
 };
 struct VkDeviceMemory_T {
     VkDevice_T *owner;
@@ -497,6 +508,7 @@ struct VkDevice_T {
     VkBuffer_T buffers[2];
     VkDeviceMemory_T fixture_memories[2];
     VkBuffer_T *owned_buffers;
+    VkBufferView_T *buffer_views;
     VkDeviceMemory_T *memories;
     VkImage_T *images;
     uint32_t memory_allocation_count;
@@ -2502,6 +2514,8 @@ static VKAPI_ATTR void VKAPI_CALL get_properties(VkPhysicalDevice physical, VkPh
         out->limits.maxMemoryAllocationCount = osvgpu_max_memory_allocations;
 #ifdef OSVGPU_WDDM_FIXTURE
         out->limits.maxSamplerAllocationCount = osvgpu_max_sampler_allocations;
+        out->limits.maxTexelBufferElements = osvgpu_wddm_max_buffer_bytes;
+        out->limits.minTexelBufferOffsetAlignment = 4;
 #endif
         out->limits.minMemoryMapAlignment = 64;
         out->limits.nonCoherentAtomSize = 1;
@@ -4644,10 +4658,16 @@ static VKAPI_ATTR VkResult VKAPI_CALL create_buffer(VkDevice device,
     VkDeviceSize requirements_size = 0;
     const VkBufferUsageFlags supported = VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
         VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+#ifdef OSVGPU_WDDM_FIXTURE
+    const VkBufferUsageFlags fixture_texel_usage = VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT;
+#else
+    const VkBufferUsageFlags fixture_texel_usage = 0;
+#endif
     if (!device || !info || info->sType != VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO ||
         info->pNext || info->flags || !valid_object_allocator(allocator) ||
         info->sharingMode != VK_SHARING_MODE_EXCLUSIVE || info->queueFamilyIndexCount ||
-        info->pQueueFamilyIndices || !info->usage || (info->usage & ~supported))
+        info->pQueueFamilyIndices || !info->usage ||
+        (info->usage & ~(supported | fixture_texel_usage)))
         return VK_ERROR_FEATURE_NOT_PRESENT;
     if (!round_buffer_requirements(info->size, requirements_size))
         return VK_ERROR_OUT_OF_DEVICE_MEMORY;
@@ -4665,6 +4685,72 @@ static VKAPI_ATTR VkResult VKAPI_CALL create_buffer(VkDevice device,
     *out = buffer;
     return VK_SUCCESS;
 }
+
+#ifdef OSVGPU_WDDM_FIXTURE
+extern "C" VKAPI_ATTR VkResult VKAPI_CALL osvgpu_vulkan_fixture_create_buffer_view(VkDevice device,
+    const VkBufferViewCreateInfo *info, const VkAllocationCallbacks *allocator,
+    VkBufferView *out)
+{
+    if (!out) return VK_ERROR_INITIALIZATION_FAILED;
+    *out = VK_NULL_HANDLE;
+    if (!device || !info || info->sType != VK_STRUCTURE_TYPE_BUFFER_VIEW_CREATE_INFO ||
+        info->pNext || info->flags || !valid_pipeline_cache_allocator(allocator) ||
+        !info->buffer || info->buffer->owner != device || !info->buffer->live ||
+        !info->buffer->memory || info->buffer->memory->freed ||
+        !(info->buffer->usage & VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT) ||
+        info->format != VK_FORMAT_R8_UNORM || (info->offset & 3u) ||
+        info->offset >= info->buffer->size)
+        return VK_ERROR_FEATURE_NOT_PRESENT;
+    const VkDeviceSize available = info->buffer->size - info->offset;
+    const VkDeviceSize range = info->range == VK_WHOLE_SIZE ? available : info->range;
+    if (!range || range > available || range > osvgpu_wddm_max_buffer_bytes)
+        return VK_ERROR_FEATURE_NOT_PRESENT;
+    auto *view = allocate_vulkan_object<VkBufferView_T>(allocator,
+        VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
+    if (!view) return VK_ERROR_OUT_OF_HOST_MEMORY;
+    view->owner = device;
+    view->buffer = info->buffer;
+    view->format = info->format;
+    view->offset = info->offset;
+    view->range = range;
+    view->live = true;
+    if (allocator) view->allocator = *allocator;
+    AcquireSRWLockExclusive(&device->sync_lock);
+    if (device->memory_tearing_down || !info->buffer->live ||
+        !info->buffer->memory || info->buffer->memory->freed) {
+        ReleaseSRWLockExclusive(&device->sync_lock);
+        free_vulkan_object(view, view->allocator);
+        return VK_ERROR_FEATURE_NOT_PRESENT;
+    }
+    ++info->buffer->view_refs;
+    view->next = device->buffer_views;
+    device->buffer_views = view;
+    ReleaseSRWLockExclusive(&device->sync_lock);
+    *out = view;
+    return VK_SUCCESS;
+}
+
+extern "C" VKAPI_ATTR void VKAPI_CALL osvgpu_vulkan_fixture_destroy_buffer_view(VkDevice device,
+    VkBufferView view, const VkAllocationCallbacks *allocator)
+{
+    if (!device || !view || !valid_pipeline_cache_allocator(allocator)) return;
+    AcquireSRWLockExclusive(&device->sync_lock);
+    auto **link = &device->buffer_views;
+    while (*link && *link != view) link = &(*link)->next;
+    if (*link != view || !view->live ||
+        (!!view->allocator.pfnAllocation != (allocator != nullptr))) {
+        ReleaseSRWLockExclusive(&device->sync_lock);
+        return;
+    }
+    *link = view->next;
+    view->live = false;
+    if (view->buffer && view->buffer->view_refs) --view->buffer->view_refs;
+    ReleaseSRWLockExclusive(&device->sync_lock);
+    debug_utils_clear_object_metadata(device, VK_OBJECT_TYPE_BUFFER_VIEW,
+        debug_utils_handle_key(view));
+    free_vulkan_object(view, view->allocator);
+}
+#endif
 
 static VKAPI_ATTR void VKAPI_CALL get_buffer_memory_requirements(VkDevice device,
     VkBuffer buffer, VkMemoryRequirements *out)
@@ -5225,7 +5311,7 @@ static VKAPI_ATTR void VKAPI_CALL destroy_buffer(VkDevice device, VkBuffer buffe
     const VkAllocationCallbacks *)
 {
     if (!device || !buffer || buffer->owner != device || !buffer->live ||
-        buffer->destroy_requested)
+        buffer->destroy_requested || buffer->view_refs)
         return;
     if (buffer->allocation) {
         const NTSTATUS status = osvgpu_destroy_wddm_buffer(
@@ -6825,8 +6911,19 @@ static VKAPI_ATTR void VKAPI_CALL destroy_device(VkDevice device,
     while (device->memory_operations_in_flight)
         SleepConditionVariableSRW(&device->sync_changed, &device->sync_lock,
             INFINITE, 0);
+    VkBufferView buffer_views = device->buffer_views;
+    device->buffer_views = nullptr;
+    for (auto *view = buffer_views; view; view = view->next)
+        --view->buffer->view_refs;
     ReleaseSRWLockExclusive(&device->sync_lock);
     clear_queue_debug_labels(&device->queue);
+    while (buffer_views) {
+        VkBufferView view = buffer_views;
+        buffer_views = view->next;
+        debug_utils_clear_object_metadata(device, VK_OBJECT_TYPE_BUFFER_VIEW,
+            debug_utils_handle_key(view));
+        free_vulkan_object(view, view->allocator);
+    }
     AcquireSRWLockExclusive(&device->sync_lock);
     VkDescriptorPool descriptor_pools = device->descriptor_pools;
     VkPipelineLayout pipeline_layouts = device->pipeline_layouts;
