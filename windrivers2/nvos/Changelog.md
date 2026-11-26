@@ -2,7 +2,7 @@
 
 Normalized UTC commit timestamp: 2026-11-26T05:18:36Z · `887f710`
 
-The WDDM fixture verified KHR extension gating, template lifetime, strided writes across compatible bindings, and allocator failure rollback. Strict production ICD, WDDM and direct ICD builds passed, and both isolated Wine replays exited zero. Core aliases, push-descriptor templates and native GPU descriptor consumption remain open. Code commit 887f7103524f8cf901220a364080888e86b524dc at 2026-11-26T05:18:36Z. Approved patch SHA-256 28c88897ad2f305f6facb4111422e26693eb394a05e160b09e47f7f3612fee56. Independent review vulkan-review-template-equivalence-28c88897. Evidence: ./evidence.html#vulkan-descriptor-templates-887f710. Build and replay checksums: /root/.t3/worktrees/vgpu-drivers/tmp/runs/merger/sprint-descriptor-template-merge-01/SHA256SUMS.
+The WDDM fixture verified KHR extension gating, template lifetime, strided writes across compatible bindings, and allocator failure rollback. Current-source strict production ICD, WDDM and direct ICD builds passed; both private Wine replays exited zero. This is synchronous submission-owned staging; semaphore reservations, signal state, queue busy state, image layout planning, and fence and command-buffer lifetimes remain shared, so deferred timeline execution is not implemented. Core aliases, push-descriptor templates and native GPU descriptor consumption remain open. Code commit 887f7103524f8cf901220a364080888e86b524dc at 2026-11-26T05:18:36Z. Approved patch SHA-256 28c88897ad2f305f6facb4111422e26693eb394a05e160b09e47f7f3612fee56. Independent review vulkan-review-template-equivalence-28c88897. Evidence: ./evidence.html#vulkan-descriptor-templates-887f710. Build and replay checksums: /root/.t3/worktrees/vgpu-drivers/tmp/runs/merger/sprint-submission-staging-merge-01/SHA256SUMS.
 
 ## Vulkan · fixture device memory requirements
 
@@ -1558,3 +1558,10 @@ pfnBlt gained nearest-neighbor scaling, including overlapping rectangles. The pr
 Affected catalog rows:
 
 - [Direct3D 9 · D3D9 DDI pfnBlt scaled system-memory surfaces](https://nowlive.ro/nvos/#row=Direct3D%209/D3D9%20DDI%20pfnBlt%20scaled%20system-memory%20surfaces)
+
+
+## Vulkan · submission owned descriptor staging
+
+Current-source strict production ICD, WDDM and direct ICD builds passed, and both private Wine replays passed. The repeated simultaneous-use primary buffer fixture verified ordered copies with one staging entry per occurrence, plus failed destruction and retry. This remains synchronous submission-owned staging. Semaphore reservations and signal state, queue busy state, image layout planning, and fence and command-buffer lifetimes remain shared; deferred timeline execution is not implemented. The review noted that partial create failure after earlier entries and multi-entry execution failure still need targeted coverage. Native GPU qualification remains open.
+
+Code commit: 0d63b3debeb7076664acdb00c7e830b578433b6c. Approved patch SHA-256: 09a60958b1bd98316886b5407aaa37b3dbfa30c0d2f716b1d44ad27b819abec6. Independent review: vulkan-review-submission-ownership-09a60958. Evidence: ./evidence.html#vulkan-descriptor-templates-887f710. Run records: /root/.t3/worktrees/vgpu-drivers/tmp/runs/merger/sprint-submission-staging-merge-01/.
