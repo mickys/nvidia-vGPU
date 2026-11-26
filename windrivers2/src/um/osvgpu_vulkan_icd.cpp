@@ -6681,6 +6681,85 @@ osvgpu_vulkan_fixture_cmd_copy_image2_khr(VkCommandBuffer buffer, const VkCopyIm
 {
     cmd_copy_image2(buffer, info);
 }
+
+static void cmd_copy_buffer_to_image2(VkCommandBuffer command_buffer,
+    const VkCopyBufferToImageInfo2 *info)
+{
+    if (!command_buffer_recording(command_buffer)) return;
+    if (!info || info->sType != VK_STRUCTURE_TYPE_COPY_BUFFER_TO_IMAGE_INFO_2 ||
+        info->pNext || (info->regionCount && !info->pRegions) || !info->regionCount ||
+        info->regionCount > SIZE_MAX / sizeof(VkBufferImageCopy)) {
+        command_buffer->bad_command = true;
+        return;
+    }
+    const size_t bytes = static_cast<size_t>(info->regionCount) * sizeof(VkBufferImageCopy);
+    auto *regions = static_cast<VkBufferImageCopy *>(allocate_command_storage(
+        command_buffer->pool, bytes, alignof(VkBufferImageCopy)));
+    if (!regions) {
+        command_buffer->bad_command = true;
+        command_buffer->recording_error = VK_ERROR_OUT_OF_HOST_MEMORY;
+        return;
+    }
+    for (uint32_t i = 0; i < info->regionCount; ++i) {
+        const auto &input = info->pRegions[i];
+        if (input.sType != VK_STRUCTURE_TYPE_BUFFER_IMAGE_COPY_2 || input.pNext) {
+            free_command_storage(command_buffer->pool, regions);
+            command_buffer->bad_command = true;
+            return;
+        }
+        regions[i] = {input.bufferOffset, input.bufferRowLength, input.bufferImageHeight,
+            input.imageSubresource, input.imageOffset, input.imageExtent};
+    }
+    save_buffer_image_copy(command_buffer, osvgpu_recorded_command_type::buffer_to_image,
+        info->srcBuffer, info->dstImage, info->dstImageLayout, info->regionCount, regions);
+    free_command_storage(command_buffer->pool, regions);
+}
+
+static void cmd_copy_image_to_buffer2(VkCommandBuffer command_buffer,
+    const VkCopyImageToBufferInfo2 *info)
+{
+    if (!command_buffer_recording(command_buffer)) return;
+    if (!info || info->sType != VK_STRUCTURE_TYPE_COPY_IMAGE_TO_BUFFER_INFO_2 ||
+        info->pNext || (info->regionCount && !info->pRegions) || !info->regionCount ||
+        info->regionCount > SIZE_MAX / sizeof(VkBufferImageCopy)) {
+        command_buffer->bad_command = true;
+        return;
+    }
+    const size_t bytes = static_cast<size_t>(info->regionCount) * sizeof(VkBufferImageCopy);
+    auto *regions = static_cast<VkBufferImageCopy *>(allocate_command_storage(
+        command_buffer->pool, bytes, alignof(VkBufferImageCopy)));
+    if (!regions) {
+        command_buffer->bad_command = true;
+        command_buffer->recording_error = VK_ERROR_OUT_OF_HOST_MEMORY;
+        return;
+    }
+    for (uint32_t i = 0; i < info->regionCount; ++i) {
+        const auto &input = info->pRegions[i];
+        if (input.sType != VK_STRUCTURE_TYPE_BUFFER_IMAGE_COPY_2 || input.pNext) {
+            free_command_storage(command_buffer->pool, regions);
+            command_buffer->bad_command = true;
+            return;
+        }
+        regions[i] = {input.bufferOffset, input.bufferRowLength, input.bufferImageHeight,
+            input.imageSubresource, input.imageOffset, input.imageExtent};
+    }
+    save_buffer_image_copy(command_buffer, osvgpu_recorded_command_type::image_to_buffer,
+        info->dstBuffer, info->srcImage, info->srcImageLayout, info->regionCount, regions);
+    free_command_storage(command_buffer->pool, regions);
+}
+
+extern "C" VKAPI_ATTR void VKAPI_CALL
+osvgpu_vulkan_fixture_cmd_copy_buffer_to_image2(VkCommandBuffer buffer,
+    const VkCopyBufferToImageInfo2 *info) { cmd_copy_buffer_to_image2(buffer, info); }
+extern "C" VKAPI_ATTR void VKAPI_CALL
+osvgpu_vulkan_fixture_cmd_copy_buffer_to_image2_khr(VkCommandBuffer buffer,
+    const VkCopyBufferToImageInfo2KHR *info) { cmd_copy_buffer_to_image2(buffer, info); }
+extern "C" VKAPI_ATTR void VKAPI_CALL
+osvgpu_vulkan_fixture_cmd_copy_image_to_buffer2(VkCommandBuffer buffer,
+    const VkCopyImageToBufferInfo2 *info) { cmd_copy_image_to_buffer2(buffer, info); }
+extern "C" VKAPI_ATTR void VKAPI_CALL
+osvgpu_vulkan_fixture_cmd_copy_image_to_buffer2_khr(VkCommandBuffer buffer,
+    const VkCopyImageToBufferInfo2KHR *info) { cmd_copy_image_to_buffer2(buffer, info); }
 #endif
 
 static VKAPI_ATTR void VKAPI_CALL cmd_update_buffer(VkCommandBuffer command_buffer,
@@ -7472,26 +7551,26 @@ static VkResult validate_recorded_stream(VkDevice device, osvgpu_submission &sub
                     (command->image_layout != VK_IMAGE_LAYOUT_GENERAL &&
                         command->image_layout != VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL)))
                 return VK_ERROR_INITIALIZATION_FAILED;
-            for (uint32_t i = 0; i < command->region_count; ++i) {
-                const auto &region = command->image_regions[i];
-                if (!valid_buffer_image_region(buffer_resource, image, region)) return VK_ERROR_INITIALIZATION_FAILED;
-                if (buffer_resource->memory == image->memory) {
+            for (uint32_t i = 0; i < command->region_count; ++i)
+                if (!valid_buffer_image_region(buffer_resource, image, command->image_regions[i]))
+                    return VK_ERROR_INITIALIZATION_FAILED;
+            if (buffer_resource->memory == image->memory) {
+                for (uint32_t i = 0; i < command->region_count; ++i) {
+                    const auto &buffer_region = command->image_regions[i];
                     const VkDeviceSize buffer_base = buffer_resource->memory_offset +
-                        region.bufferOffset;
-                    const VkDeviceSize image_base = image->storage->memory_offset +
-                        static_cast<VkDeviceSize>(region.imageOffset.y) * image->row_pitch +
-                        static_cast<uint32_t>(region.imageOffset.x);
-                    const VkDeviceSize row_pitch = region.bufferRowLength ?
-                        region.bufferRowLength : region.imageExtent.width;
-                    if (command->type == osvgpu_recorded_command_type::buffer_to_image) {
+                        buffer_region.bufferOffset;
+                    const VkDeviceSize row_pitch = buffer_region.bufferRowLength ?
+                        buffer_region.bufferRowLength : buffer_region.imageExtent.width;
+                    for (uint32_t j = 0; j < command->region_count; ++j) {
+                        const auto &image_region = command->image_regions[j];
+                        const VkDeviceSize image_base = image->storage->memory_offset +
+                            static_cast<VkDeviceSize>(image_region.imageOffset.y) * image->row_pitch +
+                            static_cast<uint32_t>(image_region.imageOffset.x);
                         if (!image_rows_disjoint(buffer_base, row_pitch, image_base,
-                                image->row_pitch, region.imageExtent.width,
-                                region.imageExtent.height, region.imageExtent.width,
-                                region.imageExtent.height)) return VK_ERROR_INITIALIZATION_FAILED;
-                    } else if (!image_rows_disjoint(image_base, image->row_pitch,
-                            buffer_base, row_pitch, region.imageExtent.width,
-                            region.imageExtent.height, region.imageExtent.width,
-                                region.imageExtent.height)) return VK_ERROR_INITIALIZATION_FAILED;
+                                image->row_pitch, buffer_region.imageExtent.width,
+                                buffer_region.imageExtent.height, image_region.imageExtent.width,
+                                image_region.imageExtent.height)) return VK_ERROR_INITIALIZATION_FAILED;
+                    }
                 }
             }
         } else if (command->type == osvgpu_recorded_command_type::image_copy) {
