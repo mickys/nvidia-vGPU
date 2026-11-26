@@ -1,3 +1,15 @@
+## Vulkan · gated debug-utils object metadata
+
+Commit timestamp: 2026-11-26T02:22:52+02:00 · `61a1051`
+
+Integrated the exact approved patch `e8969d5826713976adbafb2d3bd1f14c3a4a39edc3d2b27c02eef46cd3578750` on current source. Its private-index replay on `6e47570` produced the independently predicted tree `65f0706e67c9e42fddd1e36abeee8b95c4d9f087`; the resulting current-base diff matched the independently regenerated `9fd3f640` comparison exactly. MinGW C++17 Werror production ICD, WDDM fixture and direct ICD fixture builds passed. Private Wine WDDM metadata fixture and production direct ICD replay exited zero.
+
+The WDDM fixture covers copied/replaced/removed names and binary tags, live-object ownership, replacement OOM rollback preserving prior metadata, allocator cleanup, object destruction and device teardown. It exercises device, queue and event, not every supported handle type or all allocation failure sites. Several object list mutations do not use the metadata sync lock, so concurrent object creation/destruction safety is not established. Deferred memory and failed backend buffer destruction may retain metadata until physical release/device teardown.
+
+Individual rows `vkSetDebugUtilsObjectNameEXT` and `vkSetDebugUtilsObjectTagEXT` now carry this offline evidence and remain Unassessed. Production GIPA/GDPA remain closed and `VK_EXT_debug_utils` is not advertised. No public loader, guest, real WDDM driver, native KMD, application or GPU qualification is claimed.
+
+Original approved patch SHA-256: `e8969d5826713976adbafb2d3bd1f14c3a4a39edc3d2b27c02eef46cd3578750`. Independent review: `vulkan-review-metadata-e8969d58` (PASS WITH SCOPE LIMITS). Current-source integration: `vulkan-sprint-merge-metadata-e8969d58`.
+
 ## Vulkan · command-pool trim regression coverage
 
 Commit timestamp: 2026-11-26T02:12:22+02:00 · `985e3fb`
