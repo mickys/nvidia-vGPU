@@ -4375,6 +4375,69 @@ static void test_public_descriptor_pool_lifecycle(PFN_vkGetInstanceProcAddr gipa
     std::puts("PASS Vulkan descriptor pools/sets: maintenance1 quotas, duplicate pool sizes, batch rollback/retry, reset reuse, FREE bit/null frees, borrowed layouts, allocator inheritance and callbacks outside device lock");
 }
 
+struct view_stress_state {
+    VkDevice device;
+    PFN_vkCreateImageView create;
+    PFN_vkDestroyImageView destroy;
+    VkImageViewCreateInfo info;
+    VkAllocationCallbacks allocator;
+    HANDLE start;
+    std::atomic<unsigned> allocated{0}, freed{0}, locked{0};
+    bool probe_lock = false;
+};
+static VKAPI_ATTR void *VKAPI_CALL view_stress_allocate(void *ctx, size_t size,
+    size_t, VkSystemAllocationScope)
+{
+    auto *s = static_cast<view_stress_state *>(ctx);
+    if (s->probe_lock && !osvgpu_vulkan_fixture_device_lock_available(s->device)) ++s->locked;
+    ++s->allocated;
+    return std::malloc(size);
+}
+static VKAPI_ATTR void VKAPI_CALL view_stress_free(void *ctx, void *ptr)
+{
+    auto *s = static_cast<view_stress_state *>(ctx);
+    if (s->probe_lock && !osvgpu_vulkan_fixture_device_lock_available(s->device)) ++s->locked;
+    ++s->freed;
+    std::free(ptr);
+}
+static DWORD WINAPI view_stress_worker(void *ctx)
+{
+    auto *s = static_cast<view_stress_state *>(ctx);
+    assert(WaitForSingleObject(s->start, 30000) == WAIT_OBJECT_0);
+    for (unsigned i = 0; i < 1000; ++i) {
+        VkImageView view{};
+        assert(s->create(s->device, &s->info, &s->allocator, &view) == VK_SUCCESS && view);
+        if (i % 2) s->destroy(s->device, view, nullptr);
+    }
+    return 0;
+}
+static void test_concurrent_views(VkDevice device, VkImageViewCreateInfo info,
+    PFN_vkCreateImageView create, PFN_vkDestroyImageView destroy,
+    PFN_vkDestroyImage destroy_image, VkImage image)
+{
+    view_stress_state s{};
+    s.device = device; s.info = info; s.create = create; s.destroy = destroy;
+    s.allocator.pUserData = &s;
+    s.allocator.pfnAllocation = view_stress_allocate;
+    s.allocator.pfnFree = view_stress_free;
+    s.start = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    assert(s.start);
+    HANDLE workers[8]{};
+    for (auto &worker : workers) {
+        worker = CreateThread(nullptr, 0, view_stress_worker, &s, 0, nullptr);
+        assert(worker);
+    }
+    assert(SetEvent(s.start));
+    assert(WaitForMultipleObjects(8, workers, TRUE, 30000) == WAIT_OBJECT_0);
+    for (auto worker : workers) CloseHandle(worker);
+    CloseHandle(s.start);
+    assert(s.allocated == 8000 && s.freed == 4000);
+    s.probe_lock = true;
+    destroy_image(device, image, nullptr);
+    assert(s.freed == s.allocated && s.locked == 0);
+    std::puts("PASS concurrent image views: 8000 allocations, mixed destruction and parent teardown");
+}
+
 static void test_public_linear_images(PFN_vkGetInstanceProcAddr gipa,
     PFN_vkGetDeviceProcAddr gdpa, PFN_vkCreateDevice create_device_api,
     PFN_vkDestroyDevice destroy_device_api, VkInstance instance,
@@ -4436,6 +4499,10 @@ static void test_public_linear_images(PFN_vkGetInstanceProcAddr gipa,
     const auto unmap_memory = reinterpret_cast<PFN_vkUnmapMemory>(gdpa(device, "vkUnmapMemory"));
     const auto create_image = reinterpret_cast<PFN_vkCreateImage>(gdpa(device, "vkCreateImage"));
     const auto destroy_image = reinterpret_cast<PFN_vkDestroyImage>(gdpa(device, "vkDestroyImage"));
+    const auto create_image_view = reinterpret_cast<PFN_vkCreateImageView>(
+        gdpa(device, "vkCreateImageView"));
+    const auto destroy_image_view = reinterpret_cast<PFN_vkDestroyImageView>(
+        gdpa(device, "vkDestroyImageView"));
     const auto get_image_req = reinterpret_cast<PFN_vkGetImageMemoryRequirements>(
         gdpa(device, "vkGetImageMemoryRequirements"));
     const auto bind_image = reinterpret_cast<PFN_vkBindImageMemory>(gdpa(device, "vkBindImageMemory"));
@@ -4468,10 +4535,12 @@ static void test_public_linear_images(PFN_vkGetInstanceProcAddr gipa,
     const auto submit = reinterpret_cast<PFN_vkQueueSubmit>(gdpa(device, "vkQueueSubmit"));
     assert(create_buffer && destroy_buffer && get_buffer_req && allocate_memory && free_memory &&
         bind_buffer && map_memory && unmap_memory && create_image && destroy_image &&
+        create_image_view && destroy_image_view &&
         get_image_req && bind_image && get_layout && create_pool && destroy_pool &&
         allocate_commands && free_commands && begin && end && reset && barrier &&
         copy_buffer_to_image && copy_image_to_buffer && copy_image && get_queue && submit);
-    const char *core_names[] = {"vkCreateImage", "vkDestroyImage", "vkGetImageMemoryRequirements",
+    const char *core_names[] = {"vkCreateImage", "vkDestroyImage", "vkCreateImageView",
+        "vkDestroyImageView", "vkGetImageMemoryRequirements",
         "vkBindImageMemory", "vkGetImageSubresourceLayout", "vkCmdCopyBufferToImage",
         "vkCmdCopyImageToBuffer", "vkCmdCopyImage"};
     for (const char *name : core_names) assert(gipa(instance, name) == gdpa(device, name));
@@ -4494,9 +4563,114 @@ static void test_public_linear_images(PFN_vkGetInstanceProcAddr gipa,
     image_info.initialLayout = VK_IMAGE_LAYOUT_PREINITIALIZED;
     image_info.usage |= VK_IMAGE_USAGE_SAMPLED_BIT;
     VkImage view_compatible_image{};
-    assert(create_image(device, &image_info, nullptr, &view_compatible_image) == VK_SUCCESS &&
+    assert(create_image(device, &image_info, &image_allocator, &view_compatible_image) == VK_SUCCESS &&
         view_compatible_image);
-    destroy_image(device, view_compatible_image, nullptr);
+    VkImageViewCreateInfo view_info{};
+    view_info.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+    view_info.image = view_compatible_image;
+    view_info.viewType = VK_IMAGE_VIEW_TYPE_2D;
+    view_info.format = VK_FORMAT_R8_UNORM;
+    view_info.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    VkImageView image_view{};
+    assert(create_image_view(device, &view_info, nullptr, &image_view) ==
+        VK_ERROR_FEATURE_NOT_PRESENT && !image_view);
+    VkMemoryRequirements view_req{};
+    get_image_req(device, view_compatible_image, &view_req);
+    VkMemoryAllocateInfo view_alloc{};
+    view_alloc.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+    view_alloc.allocationSize = view_req.size;
+    view_alloc.memoryTypeIndex = 0;
+    VkDeviceMemory view_memory{};
+    assert(allocate_memory(device, &view_alloc, nullptr, &view_memory) == VK_SUCCESS);
+    assert(bind_image(device, view_compatible_image, view_memory, 0) == VK_SUCCESS);
+    view_info.components = {VK_COMPONENT_SWIZZLE_R, VK_COMPONENT_SWIZZLE_G,
+        VK_COMPONENT_SWIZZLE_B, VK_COMPONENT_SWIZZLE_A};
+    const UINT view_allocations_before = image_allocator_state.allocated;
+    assert(create_image_view(device, &view_info, &image_allocator, &image_view) == VK_SUCCESS &&
+        image_view && image_allocator_state.allocated == view_allocations_before + 1);
+    VkImageViewCreateInfo array_view_info = view_info;
+    array_view_info.viewType = VK_IMAGE_VIEW_TYPE_2D_ARRAY;
+    array_view_info.subresourceRange.levelCount = VK_REMAINING_MIP_LEVELS;
+    array_view_info.subresourceRange.layerCount = VK_REMAINING_ARRAY_LAYERS;
+    VkImageView array_view{};
+    const UINT array_view_allocations_before = image_allocator_state.allocated;
+    const UINT array_view_frees_before = image_allocator_state.freed;
+    assert(create_image_view(device, &array_view_info, &image_allocator, &array_view) ==
+        VK_SUCCESS && array_view &&
+        image_allocator_state.allocated == array_view_allocations_before + 1);
+    destroy_image_view(device, array_view, &image_allocator);
+    assert(image_allocator_state.freed == array_view_frees_before + 1);
+    assert(gipa(instance, "vkCreateImageView") == gdpa(device, "vkCreateImageView") &&
+        gipa(instance, "vkDestroyImageView") == gdpa(device, "vkDestroyImageView"));
+    VkDevice other_device{};
+    assert(create_device_api(physical, &device_info, nullptr, &other_device) ==
+        VK_SUCCESS && other_device);
+    const auto other_create_image_view = reinterpret_cast<PFN_vkCreateImageView>(
+        gdpa(other_device, "vkCreateImageView"));
+    const auto other_destroy_image_view = reinterpret_cast<PFN_vkDestroyImageView>(
+        gdpa(other_device, "vkDestroyImageView"));
+    assert(other_create_image_view && other_destroy_image_view);
+    VkImageView foreign_view{};
+    assert(other_create_image_view(other_device, &view_info, nullptr, &foreign_view) ==
+        VK_ERROR_FEATURE_NOT_PRESENT && !foreign_view);
+    other_destroy_image_view(other_device, image_view, nullptr);
+    destroy_device_api(other_device, nullptr);
+
+    VkImageView failed_view = reinterpret_cast<VkImageView>(static_cast<uintptr_t>(1));
+    VkImageViewCreateInfo bad_view_info = view_info;
+    bad_view_info.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+    assert(create_image_view(device, &bad_view_info, nullptr, &failed_view) ==
+        VK_ERROR_INITIALIZATION_FAILED && !failed_view);
+    bad_view_info = view_info;
+    bad_view_info.components.r = static_cast<VkComponentSwizzle>(999);
+    assert(create_image_view(device, &bad_view_info, nullptr, &failed_view) ==
+        VK_ERROR_FEATURE_NOT_PRESENT && !failed_view);
+    bad_view_info.components.r = VK_COMPONENT_SWIZZLE_ZERO;
+    assert(create_image_view(device, &bad_view_info, nullptr, &failed_view) ==
+        VK_ERROR_FEATURE_NOT_PRESENT && !failed_view);
+    bad_view_info = view_info;
+    bad_view_info.viewType = VK_IMAGE_VIEW_TYPE_1D;
+    assert(create_image_view(device, &bad_view_info, nullptr, &failed_view) ==
+        VK_ERROR_FEATURE_NOT_PRESENT && !failed_view);
+    bad_view_info = view_info;
+    bad_view_info.format = VK_FORMAT_R8G8B8A8_UNORM;
+    assert(create_image_view(device, &bad_view_info, nullptr, &failed_view) ==
+        VK_ERROR_FEATURE_NOT_PRESENT && !failed_view);
+    bad_view_info = view_info;
+    bad_view_info.subresourceRange.aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT;
+    assert(create_image_view(device, &bad_view_info, nullptr, &failed_view) ==
+        VK_ERROR_FEATURE_NOT_PRESENT && !failed_view);
+    bad_view_info = view_info;
+    bad_view_info.subresourceRange.baseMipLevel = 1;
+    assert(create_image_view(device, &bad_view_info, nullptr, &failed_view) ==
+        VK_ERROR_FEATURE_NOT_PRESENT && !failed_view);
+    bad_view_info = view_info;
+    bad_view_info.subresourceRange.layerCount = 2;
+    assert(create_image_view(device, &bad_view_info, nullptr, &failed_view) ==
+        VK_ERROR_FEATURE_NOT_PRESENT && !failed_view);
+    bad_view_info = view_info;
+    bad_view_info.image = VK_NULL_HANDLE;
+    assert(create_image_view(device, &bad_view_info, nullptr, &failed_view) ==
+        VK_ERROR_FEATURE_NOT_PRESENT && !failed_view);
+    bad_view_info = view_info;
+    bad_view_info.pNext = reinterpret_cast<const void *>(static_cast<uintptr_t>(1));
+    assert(create_image_view(device, &bad_view_info, nullptr, &failed_view) ==
+        VK_ERROR_INITIALIZATION_FAILED && !failed_view);
+    VkAllocationCallbacks invalid_view_allocator = image_allocator;
+    invalid_view_allocator.pfnFree = nullptr;
+    assert(create_image_view(device, &view_info, &invalid_view_allocator, &failed_view) ==
+        VK_ERROR_INITIALIZATION_FAILED && !failed_view);
+    device_allocation_fail_countdown = 0;
+    assert(create_image_view(device, &view_info, &image_allocator, &failed_view) ==
+        VK_ERROR_OUT_OF_HOST_MEMORY && !failed_view);
+    device_allocation_fail_countdown = -1;
+
+    // Image destruction retires its child views using their creation allocator.
+    test_concurrent_views(device, view_info, create_image_view, destroy_image_view,
+        destroy_image, view_compatible_image);
+    free_memory(device, view_memory, nullptr);
+    assert(image_allocator_state.allocated == image_allocator_state.freed + 1);
+    std::puts("PASS public vkCreateImageView: sampled fixture image, dispatch, ownership, type/format/range validation, OOM and parent image teardown");
     image_info.usage &= ~VK_IMAGE_USAGE_SAMPLED_BIT;
     device_allocation_fail_countdown = 0;
     VkImage failed_image{};
@@ -4565,11 +4739,19 @@ static void test_public_linear_images(PFN_vkGetInstanceProcAddr gipa,
         layout.arrayPitch == 32 && layout.depthPitch == 32);
 
     VkImageCreateInfo one_d_info = image_info;
+    one_d_info.usage |= VK_IMAGE_USAGE_SAMPLED_BIT;
     one_d_info.imageType = VK_IMAGE_TYPE_1D;
     one_d_info.extent = {8, 1, 1};
     one_d_info.initialLayout = VK_IMAGE_LAYOUT_PREINITIALIZED;
     VkImage one_d_image{};
     assert(create_image(device, &one_d_info, nullptr, &one_d_image) == VK_SUCCESS && one_d_image);
+    VkImageViewCreateInfo one_d_view_info{};
+    one_d_view_info.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+    one_d_view_info.image = one_d_image;
+    one_d_view_info.viewType = VK_IMAGE_VIEW_TYPE_1D;
+    one_d_view_info.format = VK_FORMAT_R8_UNORM;
+    one_d_view_info.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    VkImageView device_teardown_view{};
     VkMemoryRequirements one_d_req{};
     get_image_req(device, one_d_image, &one_d_req);
     assert(one_d_req.size == 4096 && one_d_req.alignment == 4096 && one_d_req.memoryTypeBits == 1);
@@ -4627,6 +4809,13 @@ static void test_public_linear_images(PFN_vkGetInstanceProcAddr gipa,
     image_binds[1].image = destination_image; image_binds[1].memory = destination_image_memory;
     image_binds[2].image = one_d_image; image_binds[2].memory = one_d_memory;
     assert(bind_image2(device, 3, image_binds) == VK_SUCCESS);
+    VkImageViewCreateInfo transfer_view_info = view_info;
+    transfer_view_info.image = source_image;
+    VkImageView transfer_view{};
+    assert(create_image_view(device, &transfer_view_info, nullptr, &transfer_view) ==
+        VK_ERROR_FEATURE_NOT_PRESENT && !transfer_view);
+    assert(create_image_view(device, &one_d_view_info, &image_allocator,
+        &device_teardown_view) == VK_SUCCESS && device_teardown_view);
 
     void *mapped{};
     assert(map_memory(device, source_buffer_memory, 0, VK_WHOLE_SIZE, 0, &mapped) == VK_SUCCESS);
@@ -4864,7 +5053,8 @@ static void test_public_linear_images(PFN_vkGetInstanceProcAddr gipa,
     destroy_pool(device, pool, nullptr);
     destroy_device_api(device, nullptr); // also retires the still-live 1D image and memory
     assert(api_expected_copy_index == 16 && image_allocator_state.allocated ==
-        image_allocator_state.freed + 1); // failed callback allocation has no pointer to free
+        image_allocator_state.freed + 2); // failed view and image allocator callbacks
+    std::puts("PASS public vkDestroyImageView: creation allocator pairing and device teardown");
     for (UINT i = 0; i < api_resource_count; ++i) assert(!api_resources[i].live);
     buffer_api_mode = false;
     simulate_ranged_copy = false;

@@ -302,6 +302,7 @@ struct VkDeviceMemory_T {
 struct VkImage_T {
     VkDevice_T *owner;
     VkImage_T *next;
+    struct VkImageView_T *views;
     VkBuffer storage;
     VkDeviceMemory memory;
     VkAllocationCallbacks allocator;
@@ -314,6 +315,16 @@ struct VkImage_T {
     VkImageLayout planned_layout;
     VkDeviceSize row_pitch, size;
     bool layout_planning;
+    bool live;
+};
+struct VkImageView_T {
+    VkDevice_T *owner;
+    VkImage image;
+    VkImageView_T *next;
+    VkAllocationCallbacks allocator;
+    VkImageViewType type;
+    VkFormat format;
+    VkImageSubresourceRange range;
     bool live;
 };
 struct VkFence_T {
@@ -4711,6 +4722,79 @@ static VKAPI_ATTR VkResult VKAPI_CALL create_image(VkDevice device,
     return VK_SUCCESS;
 }
 
+static VKAPI_ATTR VkResult VKAPI_CALL create_image_view(VkDevice device,
+    const VkImageViewCreateInfo *info, const VkAllocationCallbacks *allocator,
+    VkImageView *out)
+{
+    if (!out) return VK_ERROR_INITIALIZATION_FAILED;
+    *out = VK_NULL_HANDLE;
+    if (!device || !info || info->sType != VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO ||
+        info->pNext || info->flags || !valid_object_allocator(allocator))
+        return VK_ERROR_INITIALIZATION_FAILED;
+
+    VkImage image = info->image;
+    if (!image || image->owner != device || !image->live || !image->memory ||
+        !(image->usage & VK_IMAGE_USAGE_SAMPLED_BIT))
+        return VK_ERROR_FEATURE_NOT_PRESENT;
+    // Only identity semantics are implemented; explicit channel selectors are
+    // equivalent to IDENTITY for their respective output components.
+    const VkComponentMapping &c = info->components;
+    if ((c.r != VK_COMPONENT_SWIZZLE_IDENTITY && c.r != VK_COMPONENT_SWIZZLE_R) ||
+        (c.g != VK_COMPONENT_SWIZZLE_IDENTITY && c.g != VK_COMPONENT_SWIZZLE_G) ||
+        (c.b != VK_COMPONENT_SWIZZLE_IDENTITY && c.b != VK_COMPONENT_SWIZZLE_B) ||
+        (c.a != VK_COMPONENT_SWIZZLE_IDENTITY && c.a != VK_COMPONENT_SWIZZLE_A))
+        return VK_ERROR_FEATURE_NOT_PRESENT;
+    const bool compatible_type =
+        (image->type == VK_IMAGE_TYPE_1D &&
+            (info->viewType == VK_IMAGE_VIEW_TYPE_1D ||
+                info->viewType == VK_IMAGE_VIEW_TYPE_1D_ARRAY)) ||
+        (image->type == VK_IMAGE_TYPE_2D &&
+            (info->viewType == VK_IMAGE_VIEW_TYPE_2D ||
+                info->viewType == VK_IMAGE_VIEW_TYPE_2D_ARRAY));
+    const VkImageSubresourceRange &range = info->subresourceRange;
+    if (!compatible_type || info->format != image->format ||
+        range.aspectMask != VK_IMAGE_ASPECT_COLOR_BIT || range.baseMipLevel != 0 ||
+        (range.levelCount != 1 && range.levelCount != VK_REMAINING_MIP_LEVELS) ||
+        range.baseArrayLayer != 0 ||
+        (range.layerCount != 1 && range.layerCount != VK_REMAINING_ARRAY_LAYERS))
+        return VK_ERROR_FEATURE_NOT_PRESENT;
+
+    auto *view = allocate_vulkan_object<VkImageView_T>(allocator,
+        VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
+    if (!view) return VK_ERROR_OUT_OF_HOST_MEMORY;
+    view->owner = device;
+    view->image = image;
+    view->type = info->viewType;
+    view->format = info->format;
+    view->range = range;
+    view->live = true;
+    if (allocator) view->allocator = *allocator;
+    AcquireSRWLockExclusive(&device->sync_lock);
+    view->next = image->views;
+    image->views = view;
+    ReleaseSRWLockExclusive(&device->sync_lock);
+    *out = view;
+    return VK_SUCCESS;
+}
+
+static VKAPI_ATTR void VKAPI_CALL destroy_image_view(VkDevice device,
+    VkImageView view, const VkAllocationCallbacks *)
+{
+    if (!device || !view || view->owner != device || !view->live) return;
+    AcquireSRWLockExclusive(&device->sync_lock);
+    if (view->image) {
+        auto **link = &view->image->views;
+        while (*link && *link != view) link = &(*link)->next;
+        if (*link == view) *link = view->next;
+    }
+    view->live = false;
+    ReleaseSRWLockExclusive(&device->sync_lock);
+    debug_utils_clear_object_metadata(device, VK_OBJECT_TYPE_IMAGE_VIEW,
+        debug_utils_handle_key(view));
+    const VkAllocationCallbacks allocator = view->allocator;
+    free_vulkan_object(view, allocator);
+}
+
 static VKAPI_ATTR void VKAPI_CALL get_image_memory_requirements(VkDevice device,
     VkImage image, VkMemoryRequirements *out)
 {
@@ -5171,6 +5255,16 @@ static VKAPI_ATTR void VKAPI_CALL destroy_image(VkDevice device, VkImage image,
     const VkAllocationCallbacks *)
 {
     if (!device || !image || image->owner != device || !image->live) return;
+    AcquireSRWLockExclusive(&device->sync_lock);
+    VkImageView views = image->views;
+    image->views = nullptr;
+    ReleaseSRWLockExclusive(&device->sync_lock);
+    while (views) {
+        VkImageView next = views->next;
+        views->image = nullptr;
+        destroy_image_view(device, views, nullptr);
+        views = next;
+    }
     unlink_image(device, image);
     if (image->storage) {
         VkDeviceMemory memory = image->memory;
@@ -7124,6 +7218,10 @@ static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL get_device_proc_addr(
         return reinterpret_cast<PFN_vkVoidFunction>(create_image);
     if (!std::strcmp(name, "vkDestroyImage"))
         return reinterpret_cast<PFN_vkVoidFunction>(destroy_image);
+    if (!std::strcmp(name, "vkCreateImageView"))
+        return reinterpret_cast<PFN_vkVoidFunction>(create_image_view);
+    if (!std::strcmp(name, "vkDestroyImageView"))
+        return reinterpret_cast<PFN_vkVoidFunction>(destroy_image_view);
     if (!std::strcmp(name, "vkGetImageMemoryRequirements"))
         return reinterpret_cast<PFN_vkVoidFunction>(get_image_memory_requirements);
     if (!std::strcmp(name, "vkBindImageMemory"))
@@ -7353,6 +7451,8 @@ vk_icdGetInstanceProcAddr(VkInstance instance, const char *name)
     PROC(vkUpdateDescriptorSets, update_descriptor_sets);
     PROC(vkCreateImage, create_image);
     PROC(vkDestroyImage, destroy_image);
+    PROC(vkCreateImageView, create_image_view);
+    PROC(vkDestroyImageView, destroy_image_view);
     PROC(vkGetImageMemoryRequirements, get_image_memory_requirements);
     PROC(vkBindImageMemory, bind_image_memory);
     PROC(vkGetImageSubresourceLayout, get_image_subresource_layout);
