@@ -28,6 +28,10 @@ extern "C" VKAPI_ATTR void VKAPI_CALL osvgpu_vulkan_fixture_cmd_clear_color_imag
     VkCommandBuffer, VkImage, VkImageLayout, const VkClearColorValue *, uint32_t, const VkImageSubresourceRange *);
 extern "C" VKAPI_ATTR void VKAPI_CALL osvgpu_vulkan_fixture_get_image_subresource_layout2(
     VkDevice, VkImage, const VkImageSubresource2 *, VkSubresourceLayout2 *);
+extern "C" VKAPI_ATTR void VKAPI_CALL osvgpu_vulkan_fixture_get_device_image_subresource_layout(
+    VkDevice, const VkDeviceImageSubresourceInfo *, VkSubresourceLayout2 *);
+extern "C" VKAPI_ATTR void VKAPI_CALL osvgpu_vulkan_fixture_get_device_image_subresource_layout_khr(
+    VkDevice, const VkDeviceImageSubresourceInfoKHR *, VkSubresourceLayout2KHR *);
 extern "C" VKAPI_ATTR void VKAPI_CALL osvgpu_vulkan_fixture_cmd_copy_image2(
     VkCommandBuffer, const VkCopyImageInfo2 *);
 extern "C" VKAPI_ATTR void VKAPI_CALL osvgpu_vulkan_fixture_cmd_copy_image2_khr(
@@ -7212,6 +7216,10 @@ static void test_public_linear_images(PFN_vkGetInstanceProcAddr gipa,
         !gdpa(device, "vkGetImageSubresourceLayout2") &&
         !gdpa(device, "vkGetImageSubresourceLayout2KHR") &&
         !gdpa(device, "vkGetImageSubresourceLayout2EXT"));
+    assert(!gipa(instance, "vkGetDeviceImageSubresourceLayout") &&
+        !gipa(instance, "vkGetDeviceImageSubresourceLayoutKHR") &&
+        !gdpa(device, "vkGetDeviceImageSubresourceLayout") &&
+        !gdpa(device, "vkGetDeviceImageSubresourceLayoutKHR"));
     const auto get_queue = reinterpret_cast<PFN_vkGetDeviceQueue>(gdpa(device, "vkGetDeviceQueue"));
     const auto submit = reinterpret_cast<PFN_vkQueueSubmit>(gdpa(device, "vkQueueSubmit"));
     assert(create_buffer && destroy_buffer && get_buffer_req && allocate_memory && free_memory &&
@@ -7552,6 +7560,105 @@ static void test_public_linear_images(PFN_vkGetInstanceProcAddr gipa,
         &subresource2, &layout2);
     assert(!std::memcmp(&layout2.subresourceLayout, &empty_layout, sizeof(empty_layout)) &&
         layout2.pNext == &untouched_chain && untouched_chain.value == 0x12345678);
+
+    VkDeviceImageSubresourceInfo device_subresource_info{};
+    device_subresource_info.sType = VK_STRUCTURE_TYPE_DEVICE_IMAGE_SUBRESOURCE_INFO;
+    device_subresource_info.pCreateInfo = &image_info;
+    device_subresource_info.pSubresource = &subresource2;
+    subresource2.pNext = nullptr;
+    VkSubresourceLayout2 queried_layout{};
+    queried_layout.sType = VK_STRUCTURE_TYPE_SUBRESOURCE_LAYOUT_2;
+    queried_layout.pNext = &untouched_chain;
+    osvgpu_vulkan_fixture_get_device_image_subresource_layout(device,
+        &device_subresource_info, &queried_layout);
+    assert(queried_layout.subresourceLayout.offset == layout.offset &&
+        queried_layout.subresourceLayout.rowPitch == layout.rowPitch &&
+        queried_layout.subresourceLayout.size == layout.size &&
+        queried_layout.subresourceLayout.arrayPitch == layout.arrayPitch &&
+        queried_layout.subresourceLayout.depthPitch == layout.depthPitch &&
+        queried_layout.pNext == &untouched_chain && untouched_chain.value == 0x12345678);
+    VkSubresourceLayout2KHR queried_layout_khr{};
+    queried_layout_khr.sType = VK_STRUCTURE_TYPE_SUBRESOURCE_LAYOUT_2_KHR;
+    queried_layout_khr.pNext = &untouched_chain;
+    osvgpu_vulkan_fixture_get_device_image_subresource_layout_khr(device,
+        reinterpret_cast<const VkDeviceImageSubresourceInfoKHR *>(&device_subresource_info),
+        &queried_layout_khr);
+    assert(!std::memcmp(&queried_layout_khr.subresourceLayout,
+        &queried_layout.subresourceLayout, sizeof(VkSubresourceLayout)) &&
+        queried_layout_khr.pNext == &untouched_chain);
+    device_subresource_info.pCreateInfo = &one_d_info;
+    queried_layout.subresourceLayout = {};
+    osvgpu_vulkan_fixture_get_device_image_subresource_layout(device,
+        &device_subresource_info, &queried_layout);
+    assert(queried_layout.subresourceLayout.offset == one_d_layout.offset &&
+        queried_layout.subresourceLayout.rowPitch == one_d_layout.rowPitch &&
+        queried_layout.subresourceLayout.size == one_d_layout.size &&
+        queried_layout.subresourceLayout.arrayPitch == one_d_layout.arrayPitch &&
+        queried_layout.subresourceLayout.depthPitch == one_d_layout.depthPitch);
+    queried_layout_khr.subresourceLayout = {};
+    osvgpu_vulkan_fixture_get_device_image_subresource_layout_khr(device,
+        reinterpret_cast<const VkDeviceImageSubresourceInfoKHR *>(&device_subresource_info),
+        &queried_layout_khr);
+    assert(!std::memcmp(&queried_layout_khr.subresourceLayout,
+        &queried_layout.subresourceLayout, sizeof(VkSubresourceLayout)));
+    device_subresource_info.pCreateInfo = &image_info;
+
+    VkSubresourceHostMemcpySize queried_host_size{};
+    queried_host_size.sType = VK_STRUCTURE_TYPE_SUBRESOURCE_HOST_MEMCPY_SIZE;
+    queried_host_size.size = ~VkDeviceSize{0};
+    untouched_chain.pNext = &queried_host_size;
+    osvgpu_vulkan_fixture_get_device_image_subresource_layout(device,
+        &device_subresource_info, &queried_layout);
+    assert(queried_host_size.size == layout.size &&
+        queried_layout.pNext == &untouched_chain && untouched_chain.pNext == &queried_host_size &&
+        untouched_chain.value == 0x12345678);
+    untouched_chain.pNext = nullptr;
+
+    VkDeviceImageSubresourceInfo invalid_device_info = device_subresource_info;
+    invalid_device_info.pNext = &untouched_chain;
+    queried_layout.subresourceLayout = layout;
+    osvgpu_vulkan_fixture_get_device_image_subresource_layout(device,
+        &invalid_device_info, &queried_layout);
+    assert(!std::memcmp(&queried_layout.subresourceLayout, &empty_layout, sizeof(empty_layout)) &&
+        queried_layout.pNext == &untouched_chain);
+    invalid_device_info = device_subresource_info;
+    invalid_device_info.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO;
+    queried_layout.subresourceLayout = layout;
+    osvgpu_vulkan_fixture_get_device_image_subresource_layout(device,
+        &invalid_device_info, &queried_layout);
+    assert(!std::memcmp(&queried_layout.subresourceLayout, &empty_layout, sizeof(empty_layout)));
+    invalid_device_info = device_subresource_info;
+    VkImageCreateInfo invalid_layout_create = image_info;
+    invalid_layout_create.format = VK_FORMAT_R8G8B8A8_UNORM;
+    invalid_device_info.pCreateInfo = &invalid_layout_create;
+    queried_layout.subresourceLayout = layout;
+    osvgpu_vulkan_fixture_get_device_image_subresource_layout(device,
+        &invalid_device_info, &queried_layout);
+    assert(!std::memcmp(&queried_layout.subresourceLayout, &empty_layout, sizeof(empty_layout)));
+    invalid_device_info = device_subresource_info;
+    VkImageSubresource2 invalid_layout_subresource = subresource2;
+    invalid_layout_subresource.imageSubresource.mipLevel = 1;
+    invalid_device_info.pSubresource = &invalid_layout_subresource;
+    queried_layout.subresourceLayout = layout;
+    osvgpu_vulkan_fixture_get_device_image_subresource_layout(device,
+        &invalid_device_info, &queried_layout);
+    assert(!std::memcmp(&queried_layout.subresourceLayout, &empty_layout, sizeof(empty_layout)));
+    invalid_layout_subresource = subresource2;
+    invalid_layout_subresource.pNext = &untouched_chain;
+    invalid_device_info.pSubresource = &invalid_layout_subresource;
+    queried_layout.subresourceLayout = layout;
+    osvgpu_vulkan_fixture_get_device_image_subresource_layout(device,
+        &invalid_device_info, &queried_layout);
+    assert(!std::memcmp(&queried_layout.subresourceLayout, &empty_layout, sizeof(empty_layout)));
+    queried_layout.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO;
+    queried_layout.subresourceLayout = layout;
+    osvgpu_vulkan_fixture_get_device_image_subresource_layout(device,
+        &device_subresource_info, &queried_layout);
+    assert(!std::memcmp(&queried_layout.subresourceLayout, &empty_layout, sizeof(empty_layout)));
+    queried_layout.sType = VK_STRUCTURE_TYPE_SUBRESOURCE_LAYOUT_2;
+    queried_layout.subresourceLayout = layout;
+    osvgpu_vulkan_fixture_get_device_image_subresource_layout(device, nullptr, &queried_layout);
+    assert(!std::memcmp(&queried_layout.subresourceLayout, &empty_layout, sizeof(empty_layout)));
 
     VkBufferCreateInfo buffer_info{};
     buffer_info.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;

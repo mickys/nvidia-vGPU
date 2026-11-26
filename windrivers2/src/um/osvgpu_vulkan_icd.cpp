@@ -4515,6 +4515,37 @@ static bool image_storage_requirements(const VkImageCreateInfo &info,
     return round_buffer_requirements(size, rounded);
 }
 
+static bool supported_linear_image_create_info(const VkImageCreateInfo *info)
+{
+    if (!info || info->sType != VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO || info->pNext ||
+        info->flags || info->format != VK_FORMAT_R8_UNORM ||
+        (info->imageType != VK_IMAGE_TYPE_1D && info->imageType != VK_IMAGE_TYPE_2D) ||
+        info->tiling != VK_IMAGE_TILING_LINEAR || !info->usage ||
+        (info->usage & ~supported_image_usage) || info->mipLevels != 1 ||
+        info->arrayLayers != 1 || info->samples != VK_SAMPLE_COUNT_1_BIT ||
+        info->sharingMode != VK_SHARING_MODE_EXCLUSIVE ||
+        info->queueFamilyIndexCount || info->pQueueFamilyIndices ||
+        (info->initialLayout != VK_IMAGE_LAYOUT_UNDEFINED &&
+            info->initialLayout != VK_IMAGE_LAYOUT_PREINITIALIZED))
+        return false;
+    return true;
+}
+
+static void linear_image_subresource_layout(uint32_t width, uint32_t height,
+    const VkImageSubresource *subresource, VkSubresourceLayout *out)
+{
+    if (!out) return;
+    *out = {};
+    if (!subresource || subresource->aspectMask != VK_IMAGE_ASPECT_COLOR_BIT ||
+        subresource->mipLevel || subresource->arrayLayer || !width || !height ||
+        width > UINT64_MAX / height)
+        return;
+    out->rowPitch = width;
+    out->size = static_cast<VkDeviceSize>(width) * height;
+    out->arrayPitch = out->size;
+    out->depthPitch = out->size;
+}
+
 static void unlink_buffer(VkDevice device, VkBuffer buffer)
 {
     AcquireSRWLockExclusive(&device->sync_lock);
@@ -6156,18 +6187,8 @@ static VKAPI_ATTR VkResult VKAPI_CALL create_image(VkDevice device,
     if (!out) return VK_ERROR_INITIALIZATION_FAILED;
     *out = VK_NULL_HANDLE;
     VkDeviceSize size = 0, rounded = 0;
-    if (!device || !device->maintenance1_enabled || !info ||
-        info->sType != VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO ||
-        info->pNext || info->flags || !valid_object_allocator(allocator) ||
-        info->format != VK_FORMAT_R8_UNORM ||
-        (info->imageType != VK_IMAGE_TYPE_1D && info->imageType != VK_IMAGE_TYPE_2D) ||
-        info->tiling != VK_IMAGE_TILING_LINEAR || !info->usage ||
-        (info->usage & ~supported_image_usage) || info->mipLevels != 1 ||
-        info->arrayLayers != 1 || info->samples != VK_SAMPLE_COUNT_1_BIT ||
-        info->sharingMode != VK_SHARING_MODE_EXCLUSIVE ||
-        info->queueFamilyIndexCount || info->pQueueFamilyIndices ||
-        (info->initialLayout != VK_IMAGE_LAYOUT_UNDEFINED &&
-            info->initialLayout != VK_IMAGE_LAYOUT_PREINITIALIZED))
+    if (!device || !device->maintenance1_enabled ||
+        !supported_linear_image_create_info(info) || !valid_object_allocator(allocator))
         return VK_ERROR_FEATURE_NOT_PRESENT;
     if (!image_storage_requirements(*info, size, rounded))
         return VK_ERROR_OUT_OF_DEVICE_MEMORY;
@@ -6497,10 +6518,8 @@ static VKAPI_ATTR void VKAPI_CALL get_image_subresource_layout(VkDevice device,
         subresource->aspectMask != VK_IMAGE_ASPECT_COLOR_BIT ||
         subresource->mipLevel || subresource->arrayLayer)
         return;
-    out->rowPitch = image->row_pitch;
-    out->size = image->row_pitch * image->extent.height;
-    out->arrayPitch = out->size;
-    out->depthPitch = out->size;
+    linear_image_subresource_layout(image->row_pitch, image->extent.height,
+        subresource, out);
 }
 
 // Shared implementation for the Vulkan 1.4 / maintenance5 / host-image-copy
@@ -6530,6 +6549,39 @@ extern "C" VKAPI_ATTR void VKAPI_CALL
 osvgpu_vulkan_fixture_get_image_subresource_layout2(VkDevice device, VkImage image,
     const VkImageSubresource2 *subresource, VkSubresourceLayout2 *out)
 { get_image_subresource_layout2(device, image, subresource, out); }
+
+[[maybe_unused]] static VKAPI_ATTR void VKAPI_CALL get_device_image_subresource_layout(
+    VkDevice device, const VkDeviceImageSubresourceInfo *info, VkSubresourceLayout2 *out)
+{
+    if (!out) return;
+    out->subresourceLayout = {};
+    if (out->sType != VK_STRUCTURE_TYPE_SUBRESOURCE_LAYOUT_2 || !device || !info ||
+        info->sType != VK_STRUCTURE_TYPE_DEVICE_IMAGE_SUBRESOURCE_INFO || info->pNext ||
+        !supported_linear_image_create_info(info->pCreateInfo) || !info->pSubresource ||
+        info->pSubresource->sType != VK_STRUCTURE_TYPE_IMAGE_SUBRESOURCE_2 ||
+        info->pSubresource->pNext)
+        return;
+    VkDeviceSize size = 0, rounded = 0;
+    if (!image_storage_requirements(*info->pCreateInfo, size, rounded)) return;
+    linear_image_subresource_layout(info->pCreateInfo->extent.width,
+        info->pCreateInfo->extent.height, &info->pSubresource->imageSubresource,
+        &out->subresourceLayout);
+    for (auto *next = static_cast<VkBaseOutStructure *>(out->pNext); next; next = next->pNext) {
+        if (next->sType == VK_STRUCTURE_TYPE_SUBRESOURCE_HOST_MEMCPY_SIZE)
+            reinterpret_cast<VkSubresourceHostMemcpySize *>(next)->size = out->subresourceLayout.size;
+    }
+}
+
+#ifdef OSVGPU_WDDM_FIXTURE
+extern "C" VKAPI_ATTR void VKAPI_CALL
+osvgpu_vulkan_fixture_get_device_image_subresource_layout(
+    VkDevice device, const VkDeviceImageSubresourceInfo *info, VkSubresourceLayout2 *out)
+{ get_device_image_subresource_layout(device, info, out); }
+extern "C" VKAPI_ATTR void VKAPI_CALL
+osvgpu_vulkan_fixture_get_device_image_subresource_layout_khr(
+    VkDevice device, const VkDeviceImageSubresourceInfoKHR *info, VkSubresourceLayout2KHR *out)
+{ get_device_image_subresource_layout(device, info, out); }
+#endif
 #endif
 
 static void rollback_memory_reservation(VkDevice device, VkDeviceSize committed)
