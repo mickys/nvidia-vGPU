@@ -1,3 +1,9 @@
+## Vulkan · submission image layout ownership
+
+Normalized UTC commit timestamp: 2026-11-26T05:31:33Z · `7472c08`
+
+Synchronous submissions retain their own image layout plans. The WDDM fixture injects allocation failure while validating a secondary command buffer, checks host-memory error reporting, and retries with the same fence and semaphore without retiring the rejected transition. Strict production ICD, WDDM and direct ICD builds and both private Wine replays passed. Deferred timeline scheduling and native GPU qualification remain open. Code commit 7472c08145b039f9fbc161ad079cf0bb013fb36a at 2026-11-26T05:31:33Z. Approved patch SHA-256 b4e476b0a5f64d63abb168d3d867edd53ac76ce5b50b59251acff4ed6931b77c. Independent review vulkan-review-layout-allocation-fix-01. Evidence: ./evidence.html#vulkan-submission-layout-7472c08. Build and replay checksums: /root/.t3/worktrees/vgpu-drivers/tmp/runs/merger/sprint-submission-layout-merge-01/SHA256SUMS.
+
 ## Vulkan · descriptor set update templates
 
 Normalized UTC commit timestamp: 2026-11-26T05:18:36Z · `887f710`
