@@ -1,3 +1,13 @@
+## Vulkan · typed host-copy corrected padding guards
+
+Code commit: `2d57156d72d5dc96713b6938ab88763fae924097` · 2026-11-26T16:41:02+02:00. Approved patch SHA-256: `49b740abab0e9762942b9a26938df403d92bfb1b8c9bb59eeaf9d3bb4dd96a8e`. Independent review `vulkan-review-host-copy-padding-49b740ab` approved the exact patch and reviewed tree. Strict production ICD, WDDM fixture and direct-loader builds passed with `-Wall -Wextra -Werror`; both private Wine replays exited zero.
+
+The private typed fixture now covers genuinely interleaved row padding: two four-row regions have width 8, pitch 20 and starts 4 and 12. Their enclosing padded ranges overlap, but copied row bytes are disjoint. Whole-buffer comparison checks copied bytes and all guards across 120 bytes.
+
+Fixture evidence only. Public host-copy capability and dispatch remain gated; catalog statuses are unchanged, with no native guest or GPU qualification.
+
+Evidence: `./evidence.html#vulkan-host-copy-padding-guards-2d57156d`; logs: `../tmp/runs/merger/sprint-host-copy-padding-merge-01/`.
+
 ## Vulkan · private mixed-scope Pipeline Barrier 2 fixture
 
 Code commit: `3aa098fb031074872a0094c35b3a92561ca3ee21` · 2026-11-26T16:31:32+02:00. Approved patch SHA-256: `da122a9c9f4c24257ae91c4850e5fd22919fcd7b6244ca49cb5141d1f7c94a53`. Independent review `vulkan-review-barrier2-mixed-da122a9c` approved the exact target tree.
