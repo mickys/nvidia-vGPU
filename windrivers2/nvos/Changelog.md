@@ -1,3 +1,7 @@
+## Vulkan · image binding negative coverage
+
+Code commit `a354a8c` at 2026-11-26T05:35:46+02:00; exact approved patch SHA-256 `d7caf9a761638759c5d5a1cd139a1132ff170fb5d78bd04975450881c4980d30`. Current-source Werror WDDM fixture build and private Wine replay passed. Replay log SHA-256 `f7b616fed0af297470e253aef59584b9bed53e9df7149a304ea3bbd33459b0ae`. Independent review `vulkan-review-image-binding-d7caf9a7` (PASS). The fixture rejects a page-misaligned image-memory offset and an allocation one byte below the rounded requirement. These are offline synthetic callback checks only; `vkBindImageMemory` remains Blocked because physical-device discovery is closed. No native KMD, application-device or GPU qualification. Run: `/root/.t3/worktrees/vgpu-drivers/tmp/runs/merger/sprint-resume-approved-fixtures-02/candidate-01-image-binding`.
+
 ## Vulkan · C6 compute mapping retry boundary
 
 Code commit `1f34d85` at 2026-11-26T05:25:16+02:00; exact approved patch SHA-256 `5d19be95160b7632baa9493baf3421f7e18dfa9300cc9d9f8076796c56b73fd8`. Current-source QMD encoding test passed (log SHA-256 `ebec8f1152ec3cdabc460091d364c6182573ad8c6a2d462baeb5a69720774865`). Clang `-Werror` C6 KMD fixture built successfully (build log SHA-256 `41de5306bac5fd34a3336b243a9b50c25d7708c38fe5e754f6a2630087df9cbc`; executable SHA-256 `174a6f6d2dc771f845470e2cb1e222fa3f0322d84b7a8037f28ffd090ad63fd9`), and the private Wine KMD fixture exited zero (log SHA-256 `abb2efe8c7f809c1a3a35db42bdcddd39229cba49b026a23c9268dc7bec06124`). Independent review `vulkan-review-compute-5d19be95` (PASS).
