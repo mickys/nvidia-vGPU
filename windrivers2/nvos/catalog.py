@@ -406,6 +406,8 @@ row[5:] = ['Sampled-image fixture prerequisite', './evidence.html#vulkan-sampled
 for name in ('Vulkan controlled fence and binary semaphore synchronization profile', 'vkQueueSubmit'):
     row = catalog['Vulkan']['rows'][name]
     row[5:] = ['Binary semaphore owner/lifecycle fixture', './evidence.html#vulkan-semaphore-owner-330ef09']
+row = catalog['Vulkan']['rows']['vkUpdateDescriptorSets']
+row[5:] = ['Offline descriptor update/payload fixture', './evidence.html#vulkan-descriptor-updates-99a1d72']
 row = catalog['Vulkan']['rows']['vkCmdDispatch']
 row[5:] = ['Offline C6 mapping retry prerequisite', './evidence.html#vulkan-compute-retry-1f34d85']
 for data in catalog.values():data['rows']=list(data['rows'].values())

@@ -1515,6 +1515,11 @@
       "api": "Vulkan",
       "name": "vkCmdDispatch",
       "description": "The ICD exposes zero physical devices. Internal C6 mapping prerequisite evidence only: current-source QMD encoding and Clang -Werror KMD fixture builds passed; private Wine replay passed. The fixture verified a valid typed compute-prepare packet remains NOT_SUPPORTED without DMA mutation; invalid returned VA and definitive map rejection at both compute mappings poison the adapter and retries issue no duplicate RPC. An ambiguous final RPC also poisons the adapter. Map-encoding failure was inspected but not separately injected. This does not qualify vkCmdDispatch or compute execution; no public capability, guest, native KMD or GPU behavior is established. Review: vulkan-review-compute-5d19be95 (PASS). Evidence: ./evidence.html#vulkan-compute-retry-1f34d85."
+    },
+    {
+      "api": "Vulkan",
+      "name": "vkUpdateDescriptorSets",
+      "description": "Update Descriptor Sets · VK_COMPUTE_VERSION_1_0 (device, descriptorWriteCount, pDescriptorWrites, descriptorCopyCount, pDescriptorCopies) Current-source Werror production ICD/WDDM builds passed (build log SHA-256 ac213caf52f524e731673def9c151306c38e2e032680ad3af2d6434086d9e739); private Wine WDDM replay exited zero (log SHA-256 748b59b45e9eca3164a6e345629f6e814715b4dbd0d82305029cf3a40be70157). Exact approved patch SHA-256 b76ed486860e1a96af9daa791c6e593efefe43f6fcf4d405f7413502d0667643; independent review vulkan-review-descriptor-allocator-b76ed486 (PASS). The fixture verified uniform-buffer descriptor writes and copies across compatible bindings, including a zero-count binding and omitted binding number, ordered write/copy updates, stored payload bytes, command-scope allocator pairing, and out-of-memory atomicity with no partial payload mutation. This is offline synthetic callback evidence. Public vkUpdateDescriptorSets remains Unassessed while physical-device discovery is zero; no native KMD or GPU behavior is qualified. Evidence: ./evidence.html#vulkan-descriptor-updates-99a1d72."
     }
   ]
 }
