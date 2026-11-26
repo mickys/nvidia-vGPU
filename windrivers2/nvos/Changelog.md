@@ -1,3 +1,15 @@
+## Vulkan · deferred timeline command streams after clear-color
+
+Commit timestamp: 2026-11-26T12:04:26+02:00 · code commit `b8bc40b86977907109df6099c6ef526fa03446b8`
+
+The controlled WDDM fixture queues command-bearing `vkQueueSubmit` work behind an unsatisfied timeline wait. It verifies that the submit returns without executing the copy or signaling its fence, then host signaling releases the queue, performs the exact copy, signals the completion semaphore and retires the fence. Additional cases exercise one queue drainer under concurrent signals, event/resource lifetime through deferred retirement, cleanup ownership when a ready signal races cleanup, device-loss cleanup, and deferred image-blit retention with exact readback. The inherited clear-color conversion guard also passes.
+
+The tested deferred path accepts executable primary command streams and recursively validates secondary streams; descriptor-set bind and push-descriptor commands are excluded. Evidence covers the controlled WDDM fixture and direct loader fixture only. `VK_KHR_timeline_semaphore` remains unadvertised, this is not `vkQueueSubmit2` coverage, and public `vkQueueSubmit` remains **Blocked** because physical-device enumeration is zero. No native guest or GPU qualification is claimed.
+
+Strict current-source `-Wall -Wextra -Werror` builds passed for the WDDM fixture, direct ICD fixture and production ICD DLL; both private Wine replays exited zero.
+
+Approved patch SHA-256 `fff8350381b21b1670557047c5e6e6d2a21eed8af9ae335e5291fbe5cf86858c`; independent recheck `vulkan-review-timeline-after-clear-fff83503` (approved). Evidence: [deferred timeline command fixture](./evidence.html#vulkan-timeline-command-after-clear-b8bc40b). Run: `/root/.t3/worktrees/vgpu-drivers/tmp/runs/merger/sprint-timeline-after-clear-merge-01`.
+
 ## Vulkan · fixture R8 clear-color conversion and rollback
 
 Commit timestamp: 2026-11-26T11:50:42+02:00 · code commit `1d1ba6b44e50593b2f56ec7307c426358d422425`
