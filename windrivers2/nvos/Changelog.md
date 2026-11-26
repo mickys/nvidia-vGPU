@@ -1,3 +1,13 @@
+## Vulkan · private mixed-scope Pipeline Barrier 2 fixture
+
+Code commit: `3aa098fb031074872a0094c35b3a92561ca3ee21` · 2026-11-26T16:31:32+02:00. Approved patch SHA-256: `da122a9c9f4c24257ae91c4850e5fd22919fcd7b6244ca49cb5141d1f7c94a53`. Independent review `vulkan-review-barrier2-mixed-da122a9c` approved the exact target tree.
+
+Strict production ICD, WDDM fixture and direct-loader builds passed with `-Wall -Wextra -Werror`; both private Wine replays exited zero. The WDDM fixture checks distinct 64-bit mixed buffer/image scopes, generic access at `NONE`, incompatible scope rejection and rollback, equal-layout barriers, and deferred barrier-only image retention through fence retirement.
+
+Private fixture coverage only. No native barrier packet or GPU execution is established. Public core/KHR Pipeline Barrier 2 dispatch and synchronization2 capability remain gated; command rows stay Blocked and extension status remains Unassessed.
+
+Evidence: `./evidence.html#vulkan-barrier2-mixed-scopes-3aa098fb`; logs: `../tmp/runs/merger/sprint-barrier2-mixed-scopes-merge-01/`.
+
 ## Vulkan · offline SM89 physical-store compiler lowering fixture
 
 Code commit: `808a83870afb241e0d2dba94569247bf5da3a373` · 2026-11-26T16:24:31+02:00. Approved patch SHA-256: `590922d6c52f7d8a23d7c7743767fecc6a9477055041c30fa452747324f1aad7`. Independent review `vulkan-review-physical-lowering-590922d6` found no blocking source findings.
