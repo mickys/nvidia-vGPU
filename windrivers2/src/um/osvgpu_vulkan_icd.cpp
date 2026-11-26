@@ -469,6 +469,10 @@ struct VkDescriptorUpdateTemplate_T {
     VkDescriptorUpdateTemplate_T *next;
     VkDescriptorUpdateTemplateEntry *entries;
     uint32_t entry_count;
+    VkDescriptorUpdateTemplateType template_type;
+    VkPipelineBindPoint pipeline_bind_point;
+    VkPipelineLayout pipeline_layout;
+    uint32_t set;
     VkAllocationCallbacks allocator;
     bool has_explicit_allocator;
 };
@@ -4415,11 +4419,15 @@ static void release_descriptor_set_layout(VkDescriptorSetLayout layout,
     free_vulkan_object(layout, allocator);
 }
 
+static void release_pipeline_layout(VkPipelineLayout layout,
+    const VkAllocationCallbacks &allocator);
+
 static void release_descriptor_update_template(VkDescriptorUpdateTemplate handle,
     const VkAllocationCallbacks &allocator)
 {
     if (!handle) return;
     free_vulkan_array(handle->entries, allocator);
+    release_pipeline_layout(handle->pipeline_layout, allocator);
     free_vulkan_object(handle, allocator);
 }
 
@@ -4584,6 +4592,112 @@ static bool descriptor_range_binding(const VkDescriptorSetLayoutBinding *binding
     }
     result_binding = current->binding;
     result_element = static_cast<uint32_t>(position);
+    return true;
+}
+
+#ifdef OSVGPU_WDDM_FIXTURE
+static bool descriptor_template_layout_compatible(VkPipelineLayout first,
+    VkPipelineLayout second, uint32_t set)
+{
+    if (!first || !second || set >= first->set_layout_count ||
+        set >= second->set_layout_count ||
+        first->push_constant_range_count != second->push_constant_range_count)
+        return false;
+    if (first->push_constant_range_count && std::memcmp(first->push_constant_ranges,
+            second->push_constant_ranges,
+            static_cast<size_t>(first->push_constant_range_count) *
+                sizeof(VkPushConstantRange))) return false;
+    for (uint32_t i = 0; i <= set; ++i) {
+        const auto &a = first->set_layouts[i];
+        const auto &b = second->set_layouts[i];
+        if (a.flags != b.flags || a.binding_count != b.binding_count) return false;
+        for (uint32_t j = 0; j < a.binding_count; ++j) {
+            const auto &binding = a.bindings[j];
+            const VkDescriptorSetLayoutBinding *match = nullptr;
+            for (uint32_t k = 0; k < b.binding_count; ++k)
+                if (b.bindings[k].binding == binding.binding) {
+                    match = &b.bindings[k];
+                    break;
+                }
+            if (!match || match->descriptorType != binding.descriptorType ||
+                match->descriptorCount != binding.descriptorCount ||
+                match->stageFlags != binding.stageFlags ||
+                match->pImmutableSamplers != binding.pImmutableSamplers)
+                return false;
+        }
+    }
+    return true;
+}
+#endif
+
+static bool decode_descriptor_template(const VkDescriptorUpdateTemplateEntry *entries,
+    uint32_t entry_count, const VkDescriptorSetLayoutBinding *bindings,
+    uint32_t binding_count, const void *data, VkDescriptorSet destination,
+    VkWriteDescriptorSet **out_writes, uint32_t *out_write_count)
+{
+    if (!out_writes || !out_write_count) return false;
+    *out_writes = nullptr;
+    *out_write_count = 0;
+    uint64_t descriptor_count = 0;
+    for (uint32_t i = 0; i < entry_count; ++i) {
+        if (!entries[i].descriptorCount ||
+            entries[i].descriptorCount > UINT32_MAX - descriptor_count)
+            return false;
+        descriptor_count += entries[i].descriptorCount;
+    }
+    if ((descriptor_count && !data) || descriptor_count > SIZE_MAX / sizeof(VkWriteDescriptorSet))
+        return false;
+    auto *writes = static_cast<VkWriteDescriptorSet *>(std::calloc(
+        static_cast<size_t>(descriptor_count), sizeof(VkWriteDescriptorSet)));
+    if (descriptor_count && !writes) return false;
+    const uintptr_t base = reinterpret_cast<uintptr_t>(data);
+    size_t write_count = 0;
+    for (uint32_t i = 0; i < entry_count; ++i) {
+        const auto &entry = entries[i];
+        size_t element_size = 0;
+        if (!descriptor_payload_type(entry.descriptorType, element_size)) {
+            std::free(writes);
+            return false;
+        }
+        const size_t stride = entry.stride;
+        for (uint32_t n = 0; n < entry.descriptorCount; ++n) {
+            if (stride && n > (SIZE_MAX - entry.offset) / stride) {
+                std::free(writes);
+                return false;
+            }
+            const size_t offset = entry.offset + stride * n;
+            uint32_t target_binding = 0, target_element = 0;
+            if (offset > UINTPTR_MAX - base ||
+                element_size > UINTPTR_MAX - (base + offset) ||
+                !descriptor_range_binding(bindings, binding_count, entry.dstBinding,
+                    entry.dstArrayElement, n, entry.descriptorType, target_binding,
+                    target_element)) {
+                std::free(writes);
+                return false;
+            }
+            const void *source = reinterpret_cast<const void *>(base + offset);
+            auto &write = writes[write_count++];
+            write.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+            write.dstSet = destination;
+            write.dstBinding = target_binding;
+            write.dstArrayElement = target_element;
+            write.descriptorCount = 1;
+            write.descriptorType = entry.descriptorType;
+            if (entry.descriptorType == VK_DESCRIPTOR_TYPE_SAMPLER ||
+                entry.descriptorType == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER ||
+                entry.descriptorType == VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE ||
+                entry.descriptorType == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE ||
+                entry.descriptorType == VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT)
+                write.pImageInfo = static_cast<const VkDescriptorImageInfo *>(source);
+            else if (entry.descriptorType == VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER ||
+                entry.descriptorType == VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER)
+                write.pTexelBufferView = static_cast<const VkBufferView *>(source);
+            else
+                write.pBufferInfo = static_cast<const VkDescriptorBufferInfo *>(source);
+        }
+    }
+    *out_writes = writes;
+    *out_write_count = static_cast<uint32_t>(write_count);
     return true;
 }
 
@@ -4927,25 +5041,56 @@ static VKAPI_ATTR void VKAPI_CALL destroy_descriptor_set_layout(VkDevice device,
 {
     if (!out) return VK_ERROR_VALIDATION_FAILED;
     *out = VK_NULL_HANDLE;
-    if (!device || !info ||
-        info->sType != VK_STRUCTURE_TYPE_DESCRIPTOR_UPDATE_TEMPLATE_CREATE_INFO ||
-        info->pNext || info->flags || info->templateType !=
-            VK_DESCRIPTOR_UPDATE_TEMPLATE_TYPE_DESCRIPTOR_SET ||
-        !info->descriptorSetLayout ||
+    if (!device || !info || info->sType !=
+            VK_STRUCTURE_TYPE_DESCRIPTOR_UPDATE_TEMPLATE_CREATE_INFO ||
+        info->pNext || info->flags ||
         (info->descriptorUpdateEntryCount && !info->pDescriptorUpdateEntries) ||
         !layout_allocator_valid(allocator))
         return VK_ERROR_VALIDATION_FAILED;
 
     AcquireSRWLockShared(&device->sync_lock);
-    VkDescriptorSetLayout layout = find_descriptor_set_layout(device,
-        info->descriptorSetLayout);
-    bool valid = layout != nullptr;
+    VkDescriptorSetLayoutBinding *template_bindings = nullptr;
+    uint32_t template_binding_count = 0;
+    VkPipelineLayout template_pipeline_layout = VK_NULL_HANDLE;
+    bool is_push_template = false;
+    uint64_t template_layout_generation = 0;
+    bool valid = false;
+    if (info->templateType == VK_DESCRIPTOR_UPDATE_TEMPLATE_TYPE_DESCRIPTOR_SET &&
+        info->descriptorSetLayout) {
+        VkDescriptorSetLayout layout = find_descriptor_set_layout(device,
+            info->descriptorSetLayout);
+        valid = layout != nullptr;
+        if (layout) {
+            template_bindings = layout->bindings;
+            template_binding_count = layout->binding_count;
+        }
+    }
+#ifdef OSVGPU_WDDM_FIXTURE
+    else if (info->templateType == VK_DESCRIPTOR_UPDATE_TEMPLATE_TYPE_PUSH_DESCRIPTORS_KHR &&
+        (info->pipelineBindPoint == VK_PIPELINE_BIND_POINT_GRAPHICS ||
+         info->pipelineBindPoint == VK_PIPELINE_BIND_POINT_COMPUTE)) {
+        template_pipeline_layout = find_pipeline_layout(device, info->pipelineLayout);
+        valid = template_pipeline_layout && info->set < template_pipeline_layout->set_layout_count &&
+            (template_pipeline_layout->set_layouts[info->set].flags &
+                VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT);
+        if (valid) {
+            auto &set_layout = template_pipeline_layout->set_layouts[info->set];
+            template_bindings = set_layout.bindings;
+            template_binding_count = set_layout.binding_count;
+            is_push_template = true;
+            template_layout_generation = template_pipeline_layout->generation;
+        }
+    }
+#endif
     for (uint32_t i = 0; valid && i < info->descriptorUpdateEntryCount; ++i) {
         const auto &entry = info->pDescriptorUpdateEntries[i];
         uint32_t binding = 0, element = 0;
         valid = entry.descriptorCount &&
             valid_core_descriptor_type(entry.descriptorType) &&
-            descriptor_range_binding(layout->bindings, layout->binding_count,
+            (!is_push_template ||
+                (entry.descriptorType != VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC &&
+                 entry.descriptorType != VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC)) &&
+            descriptor_range_binding(template_bindings, template_binding_count,
                 entry.dstBinding, entry.dstArrayElement, entry.descriptorCount - 1,
                 entry.descriptorType, binding, element);
         const size_t stride = entry.stride;
@@ -4963,6 +5108,11 @@ static VKAPI_ATTR void VKAPI_CALL destroy_descriptor_set_layout(VkDevice device,
     if (!handle) return VK_ERROR_OUT_OF_HOST_MEMORY;
     handle->owner = device;
     handle->entry_count = info->descriptorUpdateEntryCount;
+    handle->template_type = info->templateType;
+    handle->pipeline_bind_point = is_push_template ? info->pipelineBindPoint :
+        VK_PIPELINE_BIND_POINT_MAX_ENUM;
+    handle->pipeline_layout = VK_NULL_HANDLE;
+    handle->set = is_push_template ? info->set : 0;
     handle->allocator = effective;
     handle->has_explicit_allocator = allocator != nullptr;
     if (handle->entry_count) {
@@ -4977,10 +5127,63 @@ static VKAPI_ATTR void VKAPI_CALL destroy_descriptor_set_layout(VkDevice device,
     }
     AcquireSRWLockExclusive(&device->sync_lock);
     // Revalidate the layout under the mutation lock before publishing the object.
-    if (!find_descriptor_set_layout(device, info->descriptorSetLayout)) {
+    const bool still_valid = is_push_template ?
+        find_pipeline_layout(device, info->pipelineLayout) == template_pipeline_layout &&
+            template_pipeline_layout->generation == template_layout_generation :
+        find_descriptor_set_layout(device, info->descriptorSetLayout) != nullptr;
+    if (!still_valid) {
         ReleaseSRWLockExclusive(&device->sync_lock);
         release_descriptor_update_template(handle, handle->allocator);
         return VK_ERROR_VALIDATION_FAILED;
+    }
+    if (is_push_template) {
+        auto *copy = allocate_vulkan_object<VkPipelineLayout_T>(object_allocator,
+            VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
+        bool copy_complete = true;
+        if (copy) {
+            handle->pipeline_layout = copy;
+            copy->set_layout_count = template_pipeline_layout->set_layout_count;
+            copy->push_constant_range_count = template_pipeline_layout->push_constant_range_count;
+            if (copy->set_layout_count) {
+                copy->set_layouts = allocate_vulkan_array<osvgpu_pipeline_set_layout>(
+                    object_allocator, copy->set_layout_count);
+                if (copy->set_layouts) {
+                    std::memset(copy->set_layouts, 0,
+                        sizeof(*copy->set_layouts) * copy->set_layout_count);
+                    for (uint32_t i = 0; i < copy->set_layout_count; ++i) {
+                        const auto &source = template_pipeline_layout->set_layouts[i];
+                        auto &dest = copy->set_layouts[i];
+                        dest.flags = source.flags;
+                        dest.binding_count = source.binding_count;
+                        if (dest.binding_count) {
+                            dest.bindings = allocate_vulkan_array<VkDescriptorSetLayoutBinding>(
+                                object_allocator, dest.binding_count);
+                            if (!dest.bindings) { copy_complete = false; break; }
+                            std::memcpy(dest.bindings, source.bindings,
+                                sizeof(*dest.bindings) * dest.binding_count);
+                        }
+                    }
+                }
+            }
+            if (copy->push_constant_range_count) {
+                copy->push_constant_ranges = allocate_vulkan_array<VkPushConstantRange>(
+                    object_allocator, copy->push_constant_range_count);
+                if (copy->push_constant_ranges)
+                    std::memcpy(copy->push_constant_ranges,
+                        template_pipeline_layout->push_constant_ranges,
+                        sizeof(*copy->push_constant_ranges) * copy->push_constant_range_count);
+            }
+        }
+        bool complete = copy && copy_complete && (!copy->set_layout_count || copy->set_layouts) &&
+            (!copy->push_constant_range_count || copy->push_constant_ranges);
+        for (uint32_t i = 0; complete && i < copy->set_layout_count; ++i)
+            complete = copy->set_layouts[i].binding_count == 0 ||
+                copy->set_layouts[i].bindings != nullptr;
+        if (!complete) {
+            ReleaseSRWLockExclusive(&device->sync_lock);
+            release_descriptor_update_template(handle, handle->allocator);
+            return VK_ERROR_OUT_OF_HOST_MEMORY;
+        }
     }
     handle->next = device->descriptor_update_templates;
     device->descriptor_update_templates = handle;
@@ -5027,7 +5230,8 @@ static VKAPI_ATTR void VKAPI_CALL update_descriptor_set_with_template(
     VkDescriptorUpdateTemplate found = nullptr;
     for (auto item = device->descriptor_update_templates; item; item = item->next)
         if (item == handle) { found = item; break; }
-    bool valid = live_set && live_set->owner == device && found && found->owner == device;
+    bool valid = live_set && live_set->owner == device && found && found->owner == device &&
+        found->template_type == VK_DESCRIPTOR_UPDATE_TEMPLATE_TYPE_DESCRIPTOR_SET;
     if (valid) {
         entry_count = found->entry_count;
         set_binding_count = live_set->binding_count;
@@ -5068,61 +5272,11 @@ static VKAPI_ATTR void VKAPI_CALL update_descriptor_set_with_template(
         return;
     }
 
-    auto *writes = static_cast<VkWriteDescriptorSet *>(
-        std::calloc(static_cast<size_t>(descriptor_count), sizeof(VkWriteDescriptorSet)));
-    if (descriptor_count && !writes) {
-        std::free(entries);
-        std::free(set_bindings);
-        return;
-    }
-    const uintptr_t base = reinterpret_cast<uintptr_t>(data);
-    size_t write_count = 0;
-    for (uint32_t i = 0; i < entry_count; ++i) {
-        const auto &entry = entries[i];
-        size_t element_size = 0;
-        if (!descriptor_payload_type(entry.descriptorType, element_size)) {
-            valid = false;
-            break;
-        }
-        const size_t stride = entry.stride;
-        for (uint32_t n = 0; n < entry.descriptorCount; ++n) {
-            if (stride && n > (SIZE_MAX - entry.offset) / stride) {
-                valid = false;
-                break;
-            }
-            const size_t offset = entry.offset + stride * n;
-            uint32_t target_binding = 0, target_element = 0;
-            if (offset > UINTPTR_MAX - base ||
-                element_size > UINTPTR_MAX - (base + offset) ||
-                !descriptor_range_binding(set_bindings, set_binding_count,
-                    entry.dstBinding, entry.dstArrayElement, n, entry.descriptorType,
-                    target_binding, target_element)) {
-                valid = false;
-                break;
-            }
-            const void *source = reinterpret_cast<const void *>(base + offset);
-            VkWriteDescriptorSet &write = writes[write_count++];
-            write.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-            write.dstSet = set;
-            write.dstBinding = target_binding;
-            write.dstArrayElement = target_element;
-            write.descriptorCount = 1;
-            write.descriptorType = entry.descriptorType;
-            if (entry.descriptorType == VK_DESCRIPTOR_TYPE_SAMPLER ||
-                entry.descriptorType == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER ||
-                entry.descriptorType == VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE ||
-                entry.descriptorType == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE ||
-                entry.descriptorType == VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT)
-                write.pImageInfo = static_cast<const VkDescriptorImageInfo *>(source);
-            else if (entry.descriptorType == VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER ||
-                     entry.descriptorType == VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER)
-                write.pTexelBufferView = static_cast<const VkBufferView *>(source);
-            else
-                write.pBufferInfo = static_cast<const VkDescriptorBufferInfo *>(source);
-        }
-        if (!valid) break;
-    }
-    if (valid) update_descriptor_sets(device, static_cast<uint32_t>(write_count), writes, 0, nullptr);
+    VkWriteDescriptorSet *writes = nullptr;
+    uint32_t write_count = 0;
+    valid = decode_descriptor_template(entries, entry_count, set_bindings,
+        set_binding_count, data, set, &writes, &write_count);
+    if (valid) update_descriptor_sets(device, write_count, writes, 0, nullptr);
     std::free(writes);
     std::free(entries);
     std::free(set_bindings);
@@ -6939,6 +7093,78 @@ static VKAPI_ATTR void VKAPI_CALL cmd_push_descriptor_set(VkCommandBuffer buffer
     command->push_descriptor_payloads = saved_payloads;
     command->push_descriptor_payload_count = static_cast<size_t>(descriptor_count);
     command->push_descriptor_payload_bytes = static_cast<uint32_t>(payload_bytes);
+}
+
+static VKAPI_ATTR void VKAPI_CALL cmd_push_descriptor_set_with_template(
+    VkCommandBuffer buffer, VkDescriptorUpdateTemplate handle,
+    VkPipelineLayout layout, uint32_t set, const void *data)
+{
+    if (!command_buffer_recording(buffer)) {
+        if (buffer && buffer->state == osvgpu_command_state::recording)
+            buffer->bad_command = true;
+        return;
+    }
+    auto *device = buffer->owner;
+    VkDescriptorUpdateTemplateEntry *entries = nullptr;
+    VkDescriptorSetLayoutBinding *bindings = nullptr;
+    uint32_t entry_count = 0;
+    uint32_t binding_count = 0;
+    VkPipelineBindPoint bind_point = VK_PIPELINE_BIND_POINT_MAX_ENUM;
+    bool valid = false;
+    AcquireSRWLockShared(&device->sync_lock);
+    VkDescriptorUpdateTemplate found_template = nullptr;
+    for (auto item = device->descriptor_update_templates; item; item = item->next)
+        if (item == handle) { found_template = item; break; }
+    VkPipelineLayout target_layout = find_pipeline_layout(device, layout);
+    VkPipelineLayout source_layout = found_template ?
+        found_template->pipeline_layout : VK_NULL_HANDLE;
+    valid = found_template && found_template->owner == device &&
+        found_template->template_type == VK_DESCRIPTOR_UPDATE_TEMPLATE_TYPE_PUSH_DESCRIPTORS_KHR &&
+        source_layout && target_layout && set == found_template->set &&
+        descriptor_template_layout_compatible(source_layout, target_layout, set) &&
+        (found_template->pipeline_bind_point == VK_PIPELINE_BIND_POINT_GRAPHICS ||
+         found_template->pipeline_bind_point == VK_PIPELINE_BIND_POINT_COMPUTE);
+    if (valid) {
+        const auto &target_set = target_layout->set_layouts[set];
+        valid = (target_set.flags & VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT) != 0;
+        entry_count = found_template->entry_count;
+        binding_count = target_set.binding_count;
+        bind_point = found_template->pipeline_bind_point;
+        if (valid && entry_count) {
+            if (entry_count > SIZE_MAX / sizeof(*entries)) valid = false;
+            else {
+                entries = static_cast<VkDescriptorUpdateTemplateEntry *>(
+                    std::malloc(static_cast<size_t>(entry_count) * sizeof(*entries)));
+                if (!entries) valid = false;
+                else std::memcpy(entries, found_template->entries,
+                    static_cast<size_t>(entry_count) * sizeof(*entries));
+            }
+        }
+        if (valid && binding_count) {
+            if (binding_count > SIZE_MAX / sizeof(*bindings)) valid = false;
+            else {
+                bindings = static_cast<VkDescriptorSetLayoutBinding *>(
+                    std::malloc(static_cast<size_t>(binding_count) * sizeof(*bindings)));
+                if (!bindings) valid = false;
+                else std::memcpy(bindings, target_set.bindings,
+                    static_cast<size_t>(binding_count) * sizeof(*bindings));
+            }
+        }
+    }
+    ReleaseSRWLockShared(&device->sync_lock);
+
+    VkWriteDescriptorSet *writes = nullptr;
+    uint32_t write_count = 0;
+    if (valid)
+        valid = decode_descriptor_template(entries, entry_count, bindings,
+            binding_count, data, VK_NULL_HANDLE, &writes, &write_count);
+    if (valid)
+        cmd_push_descriptor_set(buffer, bind_point, layout, set, write_count, writes);
+    else
+        buffer->bad_command = true;
+    std::free(writes);
+    std::free(entries);
+    std::free(bindings);
 }
 #endif
 
@@ -9353,6 +9579,8 @@ static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL get_device_proc_addr(
         return reinterpret_cast<PFN_vkVoidFunction>(cmd_bind_descriptor_sets);
     if (!std::strcmp(name, "vkCmdPushDescriptorSetKHR"))
         return reinterpret_cast<PFN_vkVoidFunction>(cmd_push_descriptor_set);
+    if (!std::strcmp(name, "vkCmdPushDescriptorSetWithTemplateKHR"))
+        return reinterpret_cast<PFN_vkVoidFunction>(cmd_push_descriptor_set_with_template);
 #endif
     if (!std::strcmp(name, "vkCmdCopyBufferToImage"))
         return reinterpret_cast<PFN_vkVoidFunction>(cmd_copy_buffer_to_image);

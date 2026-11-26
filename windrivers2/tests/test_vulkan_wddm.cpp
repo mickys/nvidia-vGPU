@@ -5480,6 +5480,128 @@ static void test_public_descriptor_pool_lifecycle(PFN_vkGetInstanceProcAddr gipa
     assert(reset_command_pool(device, command_pool, 0) == VK_SUCCESS);
     std::puts("PASS vkCmdPushDescriptorSetKHR fixture: unique push layout, compatible bind point, shared write validation, normalized caller-owned payload snapshot, rejection and reset rollback; shader consumption remains unimplemented");
 
+    const auto push_template_command = reinterpret_cast<PFN_vkCmdPushDescriptorSetWithTemplateKHR>(
+        gdpa(device, "vkCmdPushDescriptorSetWithTemplateKHR"));
+    assert(push_template_command &&
+        gipa(instance, "vkCmdPushDescriptorSetWithTemplateKHR") == nullptr);
+    VkDescriptorUpdateTemplateEntry push_template_entries[2]{};
+    push_template_entries[0] = {0, 0, 2, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 8,
+        sizeof(VkDescriptorBufferInfo) + 8};
+    constexpr size_t push_buffer_stride = sizeof(VkDescriptorBufferInfo) + 8;
+    constexpr size_t push_image_offset = 8 + 2 * push_buffer_stride;
+    push_template_entries[1] = {1, 0, 1, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
+        push_image_offset, sizeof(VkDescriptorImageInfo)};
+    VkDescriptorUpdateTemplateCreateInfo push_template_info{};
+    push_template_info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_UPDATE_TEMPLATE_CREATE_INFO;
+    push_template_info.templateType = VK_DESCRIPTOR_UPDATE_TEMPLATE_TYPE_PUSH_DESCRIPTORS_KHR;
+    push_template_info.pipelineBindPoint = VK_PIPELINE_BIND_POINT_COMPUTE;
+    device_allocator_state template_reuse_state{};
+    VkAllocationCallbacks template_reuse_allocator{};
+    template_reuse_allocator.pUserData = &template_reuse_state;
+    template_reuse_allocator.pfnAllocation = device_allocate;
+    template_reuse_allocator.pfnReallocation = device_reallocate;
+    template_reuse_allocator.pfnFree = device_free;
+    VkPipelineLayout template_creation_pipeline{};
+    assert(create_pipeline_layout(device, &push_pipeline_info, &template_reuse_allocator,
+        &template_creation_pipeline) == VK_SUCCESS && template_creation_pipeline);
+    template_reuse_state.reuse_target = reinterpret_cast<void *>(template_creation_pipeline);
+    template_reuse_state.reuse_size = template_reuse_state.first_allocation_size;
+    push_template_info.pipelineLayout = template_creation_pipeline;
+    push_template_info.set = 0;
+    push_template_info.descriptorUpdateEntryCount = 2;
+    push_template_info.pDescriptorUpdateEntries = push_template_entries;
+    push_template_info.descriptorSetLayout = reinterpret_cast<VkDescriptorSetLayout>(
+        static_cast<uintptr_t>(1)); // ignored for push descriptor templates
+    for (uint32_t fail = 0; fail < 5; ++fail) {
+        shader_module_allocator_state allocation_state{};
+        allocation_state.fail_at = fail;
+        VkAllocationCallbacks allocation_callbacks{};
+        allocation_callbacks.pUserData = &allocation_state;
+        allocation_callbacks.pfnAllocation = shader_module_allocate;
+        allocation_callbacks.pfnReallocation = shader_module_reallocate;
+        allocation_callbacks.pfnFree = shader_module_free;
+        VkDescriptorUpdateTemplate failed_template{};
+        assert(create_template(device, &push_template_info, &allocation_callbacks,
+            &failed_template) == VK_ERROR_OUT_OF_HOST_MEMORY && !failed_template);
+        assert_shader_module_allocations_released(allocation_state);
+    }
+    VkDescriptorUpdateTemplate push_template{};
+    assert(create_template(device, &push_template_info, nullptr, &push_template) ==
+        VK_SUCCESS && push_template);
+    template_reuse_state.reuse_enabled = true;
+    destroy_pipeline_layout(device, template_creation_pipeline, &template_reuse_allocator);
+    assert(template_reuse_state.reuse_address == template_reuse_state.reuse_target);
+    VkPipelineLayoutCreateInfo incompatible_pipeline_info{};
+    incompatible_pipeline_info.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+    VkPipelineLayout reused_template_layout{};
+    assert(create_pipeline_layout(device, &incompatible_pipeline_info, &template_reuse_allocator,
+        &reused_template_layout) == VK_SUCCESS &&
+        reinterpret_cast<void *>(reused_template_layout) == template_reuse_state.reuse_target);
+    template_reuse_state.reuse_enabled = false;
+    push_template_info.pipelineLayout = push_pipeline;
+    VkPipelineLayout compatible_push_pipeline{};
+    assert(create_pipeline_layout(device, &push_pipeline_info, nullptr,
+        &compatible_push_pipeline) == VK_SUCCESS && compatible_push_pipeline);
+    uint8_t push_template_data[push_image_offset + sizeof(VkDescriptorImageInfo)]{};
+    const VkDescriptorBufferInfo push_template_buffers[2] = {
+        {reinterpret_cast<VkBuffer>(0x5151), 16, 64},
+        {reinterpret_cast<VkBuffer>(0x5252), 32, 96}};
+    const VkDescriptorImageInfo push_template_image{VK_NULL_HANDLE,
+        reinterpret_cast<VkImageView>(0x5353), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+    std::memcpy(push_template_data + 8, &push_template_buffers[0],
+        sizeof(push_template_buffers[0]));
+    std::memcpy(push_template_data + 8 + push_buffer_stride, &push_template_buffers[1],
+        sizeof(push_template_buffers[1]));
+    std::memcpy(push_template_data + push_image_offset, &push_template_image,
+        sizeof(push_template_image));
+    VkWriteDescriptorSet expected_template_writes[3]{};
+    expected_template_writes[0].dstBinding = 0;
+    expected_template_writes[0].descriptorCount = 1;
+    expected_template_writes[0].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+    expected_template_writes[0].pBufferInfo = &push_template_buffers[0];
+    expected_template_writes[1] = expected_template_writes[0];
+    expected_template_writes[1].dstArrayElement = 1;
+    expected_template_writes[1].pBufferInfo = &push_template_buffers[1];
+    expected_template_writes[2].dstBinding = 1;
+    expected_template_writes[2].descriptorCount = 1;
+    expected_template_writes[2].descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
+    expected_template_writes[2].pImageInfo = &push_template_image;
+    assert(begin_command_buffer(command_buffer, &command_begin_info) == VK_SUCCESS);
+    push_template_command(command_buffer, push_template, compatible_push_pipeline, 0,
+        push_template_data);
+    std::memset(push_template_data, 0, sizeof(push_template_data));
+    assert(osvgpu_vulkan_fixture_push_descriptor_state(command_buffer, 1,
+        compatible_push_pipeline, VK_PIPELINE_BIND_POINT_COMPUTE, 0,
+        expected_template_writes, 3));
+    assert(end_command_buffer(command_buffer) == VK_SUCCESS);
+    assert(reset_command_pool(device, command_pool, 0) == VK_SUCCESS);
+    destroy_template(device, push_template, nullptr);
+    destroy_pipeline_layout(device, reused_template_layout, &template_reuse_allocator);
+
+    VkDescriptorUpdateTemplateEntry invalid_offset_entry = push_template_entries[0];
+    invalid_offset_entry.descriptorCount = 1;
+    invalid_offset_entry.offset = SIZE_MAX;
+    push_template_info.descriptorUpdateEntryCount = 1;
+    push_template_info.pDescriptorUpdateEntries = &invalid_offset_entry;
+    VkDescriptorUpdateTemplate invalid_offset_template{};
+    assert(create_template(device, &push_template_info, nullptr,
+        &invalid_offset_template) == VK_SUCCESS && invalid_offset_template);
+    assert(begin_command_buffer(command_buffer, &command_begin_info) == VK_SUCCESS);
+    push_template_command(command_buffer, invalid_offset_template, push_pipeline, 0,
+        push_template_data);
+    assert(end_command_buffer(command_buffer) == VK_ERROR_INITIALIZATION_FAILED);
+    assert(reset_command_pool(device, command_pool, 0) == VK_SUCCESS);
+    destroy_template(device, invalid_offset_template, nullptr);
+    assert(begin_command_buffer(command_buffer, &command_begin_info) == VK_SUCCESS);
+    push_template_command(command_buffer, reinterpret_cast<VkDescriptorUpdateTemplate>(
+        static_cast<uintptr_t>(1)), push_pipeline, 0, push_template_data);
+    assert(end_command_buffer(command_buffer) == VK_ERROR_INITIALIZATION_FAILED);
+    assert(reset_command_pool(device, command_pool, 0) == VK_SUCCESS);
+    push_template_info.set = 1;
+    assert(create_template(device, &push_template_info, nullptr,
+        &invalid_offset_template) == VK_ERROR_VALIDATION_FAILED && !invalid_offset_template);
+    std::puts("PASS vkCmdPushDescriptorSetWithTemplateKHR fixture: compatible push layout, ignored descriptorSetLayout, shared strided decode and owned payload snapshot, invalid template/offset rejection and rollback; shader consumption remains unimplemented");
+
     VkDescriptorSetLayoutBinding dynamic_binding{};
     dynamic_binding.binding = 0;
     dynamic_binding.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC;
