@@ -1,3 +1,9 @@
+## Vulkan · descriptor set update templates
+
+Normalized UTC commit timestamp: 2026-11-26T05:18:36Z · `887f710`
+
+The WDDM fixture verified KHR extension gating, template lifetime, strided writes across compatible bindings, and allocator failure rollback. Strict production ICD, WDDM and direct ICD builds passed, and both isolated Wine replays exited zero. Core aliases, push-descriptor templates and native GPU descriptor consumption remain open. Code commit 887f7103524f8cf901220a364080888e86b524dc at 2026-11-26T05:18:36Z. Approved patch SHA-256 28c88897ad2f305f6facb4111422e26693eb394a05e160b09e47f7f3612fee56. Independent review vulkan-review-template-equivalence-28c88897. Evidence: ./evidence.html#vulkan-descriptor-templates-887f710. Build and replay checksums: /root/.t3/worktrees/vgpu-drivers/tmp/runs/merger/sprint-descriptor-template-merge-01/SHA256SUMS.
+
 ## Vulkan · fixture device memory requirements
 
 Normalized UTC commit timestamp: 2026-11-26T05:13:12Z · `2141ba5`
