@@ -1,3 +1,13 @@
+## Vulkan · mixed binary/timeline FIFO submit fixture
+
+Commit timestamp: 2026-11-26T12:44:33+02:00 · code commit `48425739a9f9c3101e2b19901929477cdbf157b6`
+
+The controlled WDDM fixture combines a binary signal with a command-bearing wait on that binary semaphore and a future timeline value. It verifies no early copy, projected-state rejection, timeline release, exact copy and fence retirement, and binary wait consumption. Strict WDDM, direct ICD and production ICD builds passed; both private Wine replays exited zero.
+
+Known limitation: binary-only submits are still rejected while a timeline FIFO head is pending; that case remains open. Mixed-specific destruction during pending work, device loss after mixed wait consumption, and native guest/GPU qualification are also open. `vkQueueSubmit` remains **Blocked**; production exposure is unchanged.
+
+Approved patch SHA-256 `de84481cace35816e0acd4d4af2387b7b90b78efef9c1755e6291d71938047ec`; independent review `vulkan-review-mixed-timeline-de84481c` (approved within stated fixture scope). Evidence: [mixed binary/timeline FIFO fixture](./evidence.html#vulkan-mixed-timeline-binary-48425739). Run: `/root/.t3/worktrees/vgpu-drivers/tmp/runs/merger/sprint-mixed-timeline-binary-merge-01`.
+
 ## Vulkan · private device image subresource layout query fixture
 
 Commit timestamp: 2026-11-26T12:35:06+02:00 · code commit `133b3770937245be7bbc4a51f495dea595d1417b`
