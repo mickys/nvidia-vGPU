@@ -2344,6 +2344,19 @@ static void test_external_capability_handlers(VkInstance instance, VkPhysicalDev
         "vkGetPhysicalDeviceExternalSemaphoreProperties"};
     for (uint32_t i = 0; i < 3; ++i)
         assert(!gipa(instance, commands[i]) && !pdpa(instance, commands[i]));
+    const auto create_instance = reinterpret_cast<PFN_vkCreateInstance>(
+        gipa(nullptr, "vkCreateInstance"));
+    assert(create_instance);
+    VkInstance unrelated_instance{};
+    VkInstanceCreateInfo unrelated_info{};
+    unrelated_info.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
+    assert(create_instance(&unrelated_info, nullptr, &unrelated_instance) == VK_SUCCESS &&
+        unrelated_instance);
+    assert(enable_fixture(unrelated_instance, physical) == VK_ERROR_INITIALIZATION_FAILED);
+    const auto destroy_unrelated = reinterpret_cast<PFN_vkDestroyInstance>(
+        gipa(unrelated_instance, "vkDestroyInstance"));
+    assert(destroy_unrelated);
+    destroy_unrelated(unrelated_instance, nullptr);
     assert(enable_fixture(instance, physical) == VK_SUCCESS);
     for (uint32_t i = 0; i < 3; ++i) {
         const auto from_gipa = gipa(instance, commands[i]);
@@ -2374,7 +2387,8 @@ static void test_external_capability_handlers(VkInstance instance, VkPhysicalDev
         out.externalMemoryProperties.exportFromImportedHandleTypes = 0xffffffffu;
         out.externalMemoryProperties.compatibleHandleTypes = 0;
         get_buffer(physical, &info, &out);
-        assert(info.pNext == &in_tail && out.sType == VK_STRUCTURE_TYPE_EXTERNAL_BUFFER_PROPERTIES &&
+        assert(info.sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_BUFFER_INFO &&
+            info.pNext == &in_tail && out.sType == VK_STRUCTURE_TYPE_EXTERNAL_BUFFER_PROPERTIES &&
             out.pNext == &out_tail && in_tail.sType == VK_STRUCTURE_TYPE_APPLICATION_INFO &&
             out_tail.sType == VK_STRUCTURE_TYPE_APPLICATION_INFO);
         assert(out.externalMemoryProperties.externalMemoryFeatures == 0 &&
@@ -2402,7 +2416,8 @@ static void test_external_capability_handlers(VkInstance instance, VkPhysicalDev
         out.compatibleHandleTypes = 0xffffffffu;
         out.externalFenceFeatures = 0xffffffffu;
         get_fence(physical, &info, &out);
-        assert(info.pNext == &in_tail && out.sType == VK_STRUCTURE_TYPE_EXTERNAL_FENCE_PROPERTIES &&
+        assert(info.sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_FENCE_INFO &&
+            info.pNext == &in_tail && out.sType == VK_STRUCTURE_TYPE_EXTERNAL_FENCE_PROPERTIES &&
             out.pNext == &out_tail && in_tail.sType == VK_STRUCTURE_TYPE_APPLICATION_INFO &&
             out_tail.sType == VK_STRUCTURE_TYPE_APPLICATION_INFO);
         assert(!out.exportFromImportedHandleTypes && !out.compatibleHandleTypes &&
@@ -2429,7 +2444,8 @@ static void test_external_capability_handlers(VkInstance instance, VkPhysicalDev
         out.compatibleHandleTypes = 0xffffffffu;
         out.externalSemaphoreFeatures = 0xffffffffu;
         get_semaphore(physical, &info, &out);
-        assert(info.pNext == &in_tail && out.sType == VK_STRUCTURE_TYPE_EXTERNAL_SEMAPHORE_PROPERTIES &&
+        assert(info.sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_SEMAPHORE_INFO &&
+            info.pNext == &in_tail && out.sType == VK_STRUCTURE_TYPE_EXTERNAL_SEMAPHORE_PROPERTIES &&
             out.pNext == &out_tail && in_tail.sType == VK_STRUCTURE_TYPE_APPLICATION_INFO &&
             out_tail.sType == VK_STRUCTURE_TYPE_APPLICATION_INFO);
         assert(!out.exportFromImportedHandleTypes && !out.compatibleHandleTypes &&

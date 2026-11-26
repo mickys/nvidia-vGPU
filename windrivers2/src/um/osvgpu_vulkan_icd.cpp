@@ -1161,8 +1161,9 @@ static VKAPI_ATTR VkResult VKAPI_CALL enumerate_instance_extensions(
     if (layer)
         return VK_ERROR_LAYER_NOT_PRESENT;
     // The implementation has no production source for Vulkan's stable
-    // per-adapter deviceUUID yet. Keep the three extensions unavailable
-    // until that identity can be obtained and validated across reboots.
+    // per-adapter deviceUUID yet. Keep external capability extensions
+    // unavailable until identity and the actual import/export profile are
+    // qualified. Fixture-only handlers exercise their required zero support.
 #ifdef OSVGPU_DEBUG_REPORT_MUTED_FIXTURE
     constexpr uint32_t extension_count = 2;
 #else
@@ -1950,10 +1951,9 @@ static VkResult create_instance_internal(const VkInstanceCreateInfo *info,
         else
             return VK_ERROR_EXTENSION_NOT_PRESENT;
     }
-    // The ICD profile is Vulkan 1.0, so each promoted capability extension
-    // requires its Vulkan 1.0 dependency to be explicitly enabled.
-    // Their identities are currently fixture-only; extension enumeration is
-    // the public qualification gate until production provides stable UUIDs.
+    // External capability extensions require the properties2 dependency in
+    // Vulkan 1.0. The ICD does not advertise these extensions yet, so reject
+    // them even when the caller supplies the dependency.
     if (external_memory_capabilities_enabled || external_fence_capabilities_enabled ||
         external_semaphore_capabilities_enabled)
         return VK_ERROR_EXTENSION_NOT_PRESENT;
