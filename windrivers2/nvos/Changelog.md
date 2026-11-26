@@ -1880,3 +1880,12 @@ Code commit: `29a8c48da730ec49fe8a9963a6f7d19471a833aa` · 2026-11-26T13:34:09+0
 Strict production ICD, WDDM fixture and direct ICD builds passed with `-Wall -Wextra -Werror`; both private Wine replays passed. The corrected fixture snapshots the reallocated live set, checks exactly graphics-then-compute records, and verifies each injected allocation failure preserves earlier bind points and offsets with exact out-of-host-memory reporting. This covers private recorder metadata only; shader consumption is absent. Maintenance6 stays unadvertised, public core/KHR command dispatch remains absent, and both catalog rows remain Blocked.
 
 Evidence: `./evidence.html#vulkan-bind2-deterministic-29a8c48d`; logs: `../tmp/runs/merger/sprint-bind2-deterministic-merge-01/`.
+
+
+## Vulkan · fixture host-copy Z-offset and transition validation
+
+Code commit: `3158fb7332934055b55defeecf548ed428a0ec32` · 2026-11-26T13:41:09+02:00. Approved rebased patch SHA-256: `bf87c6bbc2b8217fc9840578caacc2bca6e9f2a3931f334eee9fb7787fe7db0d`. Independent verdict `vulkan-review-host-copy-stack-bf87c6bb` approved the exact stack patch; original semantics and coverage limitations remain in `vulkan-review-host-copy-z-f595be40`.
+
+Strict production ICD, WDDM fixture and direct ICD builds passed with `-Wall -Wextra -Werror`; both private Wine replays passed. The fixture rejects nonzero Z image offsets and validates complete batches before writing. Transition usage checks validate both old and new layouts before commit. Host-copy helpers remain fixture-gated, the production DLL contains no fixture copy/transition symbols, and public host-image-copy capability and dispatch remain gated. Catalog statuses remain unchanged; no native guest or GPU behavior is claimed.
+
+Evidence: `./evidence.html#vulkan-host-copy-z-fix-3158fb73`; logs: `../tmp/runs/merger/sprint-host-copy-z-fix-merge-01/`.
