@@ -315,6 +315,11 @@ struct osvgpu_submission_command {
     osvgpu_submission_command *next;
     VkCommandBuffer buffer;
 };
+struct osvgpu_submission_resource {
+    osvgpu_submission_resource *next;
+    void *object;
+    bool image, event;
+};
 #ifdef OSVGPU_WDDM_FIXTURE
 struct osvgpu_submission_timeline_values {
     osvgpu_submission_timeline_values *next;
@@ -339,6 +344,7 @@ struct osvgpu_submission {
     osvgpu_submission_layout *layouts;
     osvgpu_submission_semaphore *semaphores;
     osvgpu_submission_command *commands;
+    osvgpu_submission_resource *resources;
     VkFence fence;
 #ifdef OSVGPU_WDDM_FIXTURE
     osvgpu_submission_timeline_values *timeline_values;
@@ -356,6 +362,7 @@ struct VkBuffer_T {
     VkDevice_T *owner;
     uint32_t slot;
     VkBuffer_T *next;
+    VkBuffer_T *retry_next;
     uint32_t view_refs;
     VkDeviceMemory memory;
     VkDeviceSize memory_offset;
@@ -363,7 +370,8 @@ struct VkBuffer_T {
     VkBufferUsageFlags usage;
     D3DKMT_HANDLE allocation;
     VkAllocationCallbacks allocator;
-    bool live, destroy_requested;
+    uint32_t pending_uses;
+    bool live, destroy_requested, destroying;
 };
 struct VkBufferView_T {
     VkDevice_T *owner;
@@ -389,6 +397,7 @@ struct VkDeviceMemory_T {
 struct VkImage_T {
     VkDevice_T *owner;
     VkImage_T *next;
+    VkImage_T *retry_next;
     struct VkImageView_T *views;
     VkBuffer storage;
     VkDeviceMemory memory;
@@ -400,7 +409,8 @@ struct VkImage_T {
     VkImageUsageFlags usage;
     VkImageLayout layout;
     VkDeviceSize row_pitch, size;
-    bool live;
+    uint32_t pending_uses;
+    bool live, destroy_requested, destroying;
 };
 struct VkImageView_T {
     VkDevice_T *owner;
@@ -448,6 +458,8 @@ struct VkEvent_T {
     VkEvent_T *next;
     VkAllocationCallbacks allocator;
     bool has_explicit_allocator;
+    uint32_t pending_uses;
+    bool destroy_requested;
     bool signaled;
 };
 struct VkPipelineCache_T {
@@ -636,6 +648,8 @@ struct VkDevice_T {
 #ifdef OSVGPU_WDDM_FIXTURE
     HANDLE event_wait_entered;
     osvgpu_submission *timeline_head, *timeline_tail;
+    bool timeline_progressing;
+    bool timeline_progress_requested;
 #endif
 };
 static void debug_utils_clear_object_metadata(VkDevice device, VkObjectType type,
@@ -1027,22 +1041,39 @@ static void retry_pending_staging(osvgpu_transfer_owner *owner)
 
 static void retry_device_buffer_destroys(VkDevice device)
 {
-    auto **link = &device->owned_buffers;
-    while (*link) {
-        VkBuffer buffer = *link;
-        if (!buffer->destroy_requested || !buffer->allocation) {
-            link = &buffer->next;
-            continue;
-        }
+    VkBuffer candidates = VK_NULL_HANDLE;
+    AcquireSRWLockExclusive(&device->sync_lock);
+    for (VkBuffer buffer = device->owned_buffers; buffer; buffer = buffer->next) {
+        if (!buffer->destroy_requested || !buffer->allocation || buffer->pending_uses ||
+            buffer->view_refs || buffer->destroying) continue;
+        buffer->destroying = true;
+        buffer->retry_next = candidates;
+        candidates = buffer;
+    }
+    ReleaseSRWLockExclusive(&device->sync_lock);
+    while (candidates) {
+        VkBuffer buffer = candidates;
+        candidates = buffer->retry_next;
+        buffer->retry_next = VK_NULL_HANDLE;
         const NTSTATUS status = osvgpu_destroy_wddm_buffer(
             device->transfer->backend.device, buffer->allocation, transfer_calls());
         if (status != STATUS_SUCCESS) {
-            link = &buffer->next;
+            AcquireSRWLockExclusive(&device->sync_lock);
+            buffer->destroying = false;
+            ReleaseSRWLockExclusive(&device->sync_lock);
             continue;
         }
-        *link = buffer->next;
+        AcquireSRWLockExclusive(&device->sync_lock);
+        auto **link = &device->owned_buffers;
+        while (*link && *link != buffer) link = &(*link)->next;
+        if (*link == buffer) *link = buffer->next;
+        buffer->next = VK_NULL_HANDLE;
         buffer->allocation = 0;
         buffer->live = false;
+        buffer->destroying = false;
+        ReleaseSRWLockExclusive(&device->sync_lock);
+        debug_utils_clear_object_metadata(device, VK_OBJECT_TYPE_BUFFER,
+            static_cast<uint64_t>(reinterpret_cast<uintptr_t>(buffer)));
         release_buffer_object(buffer);
     }
 }
@@ -3176,6 +3207,18 @@ static VKAPI_ATTR VkResult VKAPI_CALL get_semaphore_counter_value(
 static void progress_timeline_queue(VkDevice device);
 static uint64_t next_queued_timeline_signal(VkDevice device, VkSemaphore semaphore);
 static bool timeline_semaphore_pending(VkDevice device, VkSemaphore semaphore);
+static void release_submission_layouts(osvgpu_submission &submission, bool retire);
+static void release_submission_commands(osvgpu_submission &submission, bool retire);
+static void release_submission_staging(VkDevice device, osvgpu_submission &submission);
+static VkResult validate_recorded_stream(VkDevice device, osvgpu_submission &submission,
+    VkCommandBuffer buffer);
+static VkResult pin_recorded_stream_resources(osvgpu_submission &submission,
+    VkCommandBuffer buffer);
+#ifdef OSVGPU_WDDM_FIXTURE
+static void retry_device_image_destroys(VkDevice device);
+static void retry_device_event_destroys(VkDevice device);
+static void finish_timeline_progress(VkDevice device);
+#endif
 
 static VKAPI_ATTR VkResult VKAPI_CALL signal_semaphore(
     VkDevice device, const VkSemaphoreSignalInfo *info)
@@ -3202,11 +3245,15 @@ static VKAPI_ATTR VkResult VKAPI_CALL signal_semaphore(
         ReleaseSRWLockExclusive(&device->sync_lock);
         return VK_ERROR_VALIDATION_FAILED;
     }
+    const bool owns_timeline_progress = !device->queue_busy &&
+        !device->timeline_progressing;
     found->value = info->value;
     progress_timeline_queue(device);
     WakeAllConditionVariable(&device->sync_changed);
+    const VkResult result = device->lost ? VK_ERROR_DEVICE_LOST : VK_SUCCESS;
+    if (owns_timeline_progress) finish_timeline_progress(device);
     ReleaseSRWLockExclusive(&device->sync_lock);
-    return VK_SUCCESS;
+    return result;
 }
 
 static bool timeline_wait_condition(VkDevice device, const VkSemaphoreWaitInfo *info,
@@ -3595,6 +3642,11 @@ static VKAPI_ATTR void VKAPI_CALL destroy_event(VkDevice device, VkEvent event,
         ReleaseSRWLockExclusive(&device->sync_lock);
         return;
     }
+    if (found->pending_uses) {
+        found->destroy_requested = true;
+        ReleaseSRWLockExclusive(&device->sync_lock);
+        return;
+    }
     auto **link = &device->events;
     while (*link != found) link = &(*link)->next;
     *link = found->next;
@@ -3603,6 +3655,34 @@ static VKAPI_ATTR void VKAPI_CALL destroy_event(VkDevice device, VkEvent event,
         debug_utils_handle_key(found));
     free_vulkan_object(found, found->allocator);
 }
+
+#ifdef OSVGPU_WDDM_FIXTURE
+static void retry_device_event_destroys(VkDevice device)
+{
+    VkEvent retired = VK_NULL_HANDLE;
+    AcquireSRWLockExclusive(&device->sync_lock);
+    auto **link = &device->events;
+    while (*link) {
+        VkEvent event = *link;
+        if (!event->destroy_requested || event->pending_uses) {
+            link = &event->next;
+            continue;
+        }
+        *link = event->next;
+        event->next = retired;
+        retired = event;
+    }
+    ReleaseSRWLockExclusive(&device->sync_lock);
+    while (retired) {
+        VkEvent event = retired;
+        retired = event->next;
+        event->next = VK_NULL_HANDLE;
+        debug_utils_clear_object_metadata(device, VK_OBJECT_TYPE_EVENT,
+            debug_utils_handle_key(event));
+        free_vulkan_object(event, event->allocator);
+    }
+}
+#endif
 
 static VkPipelineCache find_pipeline_cache(VkDevice device, VkPipelineCache cache)
 {
@@ -4042,6 +4122,14 @@ static void release_submit_reservations(osvgpu_submission &submission)
 static int fixture_timeline_snapshot_allocations_before_failure = -1;
 static int fixture_timeline_live_arrays = 0;
 static void (*fixture_timeline_observer)(const uint64_t *, uint32_t, const uint64_t *, uint32_t) = nullptr;
+static HANDLE fixture_timeline_cleanup_entered = nullptr;
+static HANDLE fixture_timeline_cleanup_release = nullptr;
+extern "C" void osvgpu_vulkan_fixture_timeline_cleanup_observer(HANDLE entered,
+    HANDLE release)
+{
+    fixture_timeline_cleanup_entered = entered;
+    fixture_timeline_cleanup_release = release;
+}
 extern "C" void osvgpu_vulkan_fixture_timeline_observer(
     void (*observer)(const uint64_t *, uint32_t, const uint64_t *, uint32_t))
 {
@@ -4202,6 +4290,9 @@ static void retire_timeline_front(VkDevice device, bool completed)
     auto *entry = device->timeline_head;
     device->timeline_head = entry->timeline_next;
     if (!device->timeline_head) device->timeline_tail = nullptr;
+    release_submission_layouts(*entry, completed);
+    release_submission_commands(*entry, completed);
+    release_submission_staging(device, *entry);
     if (entry->fence) {
         entry->fence->in_flight = false;
         entry->fence->signaled = completed;
@@ -4211,38 +4302,22 @@ static void retire_timeline_front(VkDevice device, bool completed)
     WakeAllConditionVariable(&device->sync_changed);
 }
 
-static void progress_timeline_queue(VkDevice device)
-{
-    while (auto *entry = device->timeline_head) {
-        while (!device->lost && entry->timeline_cursor < entry->inputs.initialized) {
-            const uint32_t i = entry->timeline_cursor;
-            const auto &batch = entry->inputs.batches[i];
-            const auto *values = timeline_batch_values(*entry, i);
-            for (uint32_t j = 0; j < batch.waitSemaphoreCount; ++j)
-                if (batch.pWaitSemaphores[j]->value < values->wait_values[j]) return;
-            for (uint32_t j = 0; j < batch.signalSemaphoreCount; ++j)
-                batch.pSignalSemaphores[j]->value = values->signal_values[j];
-            ++entry->timeline_cursor;
-            WakeAllConditionVariable(&device->sync_changed);
-        }
-        retire_timeline_front(device, !device->lost);
-    }
-}
-
 static bool timeline_only_submit(VkDevice device, uint32_t count, const VkSubmitInfo *submits)
 {
     if (!device->timeline_semaphore_enabled || !count) return false;
     bool has_timeline = false;
     for (uint32_t i = 0; i < count; ++i) {
         const auto &batch = submits[i];
-        if (batch.commandBufferCount ||
-            (batch.waitSemaphoreCount && !batch.pWaitSemaphores) ||
+        if ((batch.commandBufferCount && !batch.pCommandBuffers) ||
+            (batch.waitSemaphoreCount && (!batch.pWaitSemaphores || !batch.pWaitDstStageMask)) ||
             (batch.signalSemaphoreCount && !batch.pSignalSemaphores)) return false;
         for (uint32_t j = 0; j < batch.waitSemaphoreCount; ++j) {
             const auto *sem = find_semaphore(device, batch.pWaitSemaphores[j]);
             if (!sem || !sem->timeline) return false;
             has_timeline = true;
         }
+        for (uint32_t j = 0; j < batch.commandBufferCount; ++j)
+            if (!batch.pCommandBuffers[j]) return false;
         for (uint32_t j = 0; j < batch.signalSemaphoreCount; ++j) {
             const auto *sem = find_semaphore(device, batch.pSignalSemaphores[j]);
             if (!sem || !sem->timeline) return false;
@@ -4250,6 +4325,23 @@ static bool timeline_only_submit(VkDevice device, uint32_t count, const VkSubmit
         }
     }
     return has_timeline;
+}
+
+static bool timeline_deferred_stream_supported(VkCommandBuffer buffer)
+{
+    for (auto *command = buffer->commands; command; command = command->next) {
+        if (command->type == osvgpu_recorded_command_type::execute) {
+            for (uint32_t i = 0; i < command->secondary_count; ++i)
+                if (!timeline_deferred_stream_supported(command->secondary_buffers[i]))
+                    return false;
+        } else if (command->type == osvgpu_recorded_command_type::bind_descriptor_sets ||
+            command->type == osvgpu_recorded_command_type::push_descriptor_set) {
+            // The executor has no deferred descriptor ownership or descriptor
+            // execution contract, so these commands are not admitted here.
+            return false;
+        }
+    }
+    return true;
 }
 
 static uint64_t timeline_predecessor_limit(const osvgpu_submission &entry, uint32_t batch_limit,
@@ -4291,6 +4383,22 @@ static VkResult enqueue_timeline_submit(VkDevice device, uint32_t count,
         for (uint32_t j = 0; j < batch.waitSemaphoreCount; ++j)
             if (!transfer_wait_stage_mask_valid(batch.pWaitDstStageMask[j]))
                 result = VK_ERROR_INITIALIZATION_FAILED;
+        for (uint32_t j = 0; result == VK_SUCCESS && j < batch.commandBufferCount; ++j) {
+            VkCommandBuffer buffer = batch.pCommandBuffers[j];
+            if (!buffer || !buffer->live || buffer->owner != device || !buffer->pool ||
+                buffer->pool->owner != device || !buffer->pool->live ||
+                buffer->level != VK_COMMAND_BUFFER_LEVEL_PRIMARY ||
+                buffer->state != osvgpu_command_state::executable ||
+                !timeline_deferred_stream_supported(buffer) ||
+                ((buffer->usage & VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT) &&
+                    buffer->submitted_once)) {
+                result = VK_ERROR_INITIALIZATION_FAILED;
+                break;
+            }
+            result = validate_recorded_stream(device, *entry, buffer);
+            if (result == VK_SUCCESS)
+                result = pin_recorded_stream_resources(*entry, buffer);
+        }
         for (uint32_t j = 0; result == VK_SUCCESS && j < batch.signalSemaphoreCount; ++j) {
             VkSemaphore sem = batch.pSignalSemaphores[j];
             uint64_t limit = sem->value;
@@ -4306,6 +4414,8 @@ static VkResult enqueue_timeline_submit(VkDevice device, uint32_t count,
         }
     }
     if (result != VK_SUCCESS) {
+        release_submission_layouts(*entry, false);
+        release_submission_commands(*entry, false);
         release_timeline_submit_values(*entry);
         delete entry;
         return result;
@@ -4316,7 +4426,7 @@ static VkResult enqueue_timeline_submit(VkDevice device, uint32_t count,
     else device->timeline_head = entry;
     device->timeline_tail = entry;
     progress_timeline_queue(device);
-    return VK_SUCCESS;
+    return device->lost ? VK_ERROR_DEVICE_LOST : VK_SUCCESS;
 }
 #endif
 
@@ -4407,10 +4517,12 @@ static bool image_storage_requirements(const VkImageCreateInfo &info,
 
 static void unlink_buffer(VkDevice device, VkBuffer buffer)
 {
+    AcquireSRWLockExclusive(&device->sync_lock);
     auto **link = &device->owned_buffers;
     while (*link && *link != buffer) link = &(*link)->next;
     if (*link == buffer) *link = buffer->next;
     buffer->next = nullptr;
+    ReleaseSRWLockExclusive(&device->sync_lock);
 }
 
 static VkDescriptorSetLayout find_descriptor_set_layout(VkDevice device,
@@ -5950,8 +6062,10 @@ static VKAPI_ATTR VkResult VKAPI_CALL create_buffer(VkDevice device,
     buffer->usage = info->usage;
     buffer->live = true;
     if (allocator) buffer->allocator = *allocator;
+    AcquireSRWLockExclusive(&device->sync_lock);
     buffer->next = device->owned_buffers;
     device->owned_buffers = buffer;
+    ReleaseSRWLockExclusive(&device->sync_lock);
     *out = buffer;
     return VK_SUCCESS;
 }
@@ -6071,8 +6185,10 @@ static VKAPI_ATTR VkResult VKAPI_CALL create_image(VkDevice device,
     image->size = rounded;
     image->live = true;
     if (allocator) image->allocator = *allocator;
+    AcquireSRWLockExclusive(&device->sync_lock);
     image->next = device->images;
     device->images = image;
+    ReleaseSRWLockExclusive(&device->sync_lock);
     *out = image;
     return VK_SUCCESS;
 }
@@ -6644,20 +6760,40 @@ static VKAPI_ATTR VkResult VKAPI_CALL invalidate_mapped_ranges(VkDevice device,
 static VKAPI_ATTR void VKAPI_CALL destroy_buffer(VkDevice device, VkBuffer buffer,
     const VkAllocationCallbacks *)
 {
-    if (!device || !buffer || buffer->owner != device || !buffer->live ||
-        buffer->destroy_requested || buffer->view_refs)
+    if (!device || !buffer) return;
+    AcquireSRWLockExclusive(&device->sync_lock);
+    if (buffer->owner != device || !buffer->live || buffer->destroy_requested ||
+        buffer->destroying || buffer->view_refs) {
+        ReleaseSRWLockExclusive(&device->sync_lock);
         return;
-    if (buffer->allocation) {
+    }
+    if (buffer->pending_uses) {
+        buffer->destroy_requested = true;
+        ReleaseSRWLockExclusive(&device->sync_lock);
+        return;
+    }
+    buffer->destroying = true;
+    const D3DKMT_HANDLE allocation = buffer->allocation;
+    ReleaseSRWLockExclusive(&device->sync_lock);
+    if (allocation) {
         const NTSTATUS status = osvgpu_destroy_wddm_buffer(
-            device->transfer->backend.device, buffer->allocation, transfer_calls());
+            device->transfer->backend.device, allocation, transfer_calls());
         if (status != STATUS_SUCCESS) {
+            AcquireSRWLockExclusive(&device->sync_lock);
             buffer->destroy_requested = true;
+            buffer->destroying = false;
+            ReleaseSRWLockExclusive(&device->sync_lock);
             return;
         }
+    }
+    unlink_buffer(device, buffer);
+    AcquireSRWLockExclusive(&device->sync_lock);
+    if (buffer->allocation == allocation) {
         buffer->allocation = 0;
     }
     buffer->live = false;
-    unlink_buffer(device, buffer);
+    buffer->destroying = false;
+    ReleaseSRWLockExclusive(&device->sync_lock);
     debug_utils_clear_object_metadata(device, VK_OBJECT_TYPE_BUFFER,
         debug_utils_handle_key(buffer));
     release_buffer_object(buffer);
@@ -6665,17 +6801,22 @@ static VKAPI_ATTR void VKAPI_CALL destroy_buffer(VkDevice device, VkBuffer buffe
 
 static void unlink_image(VkDevice device, VkImage image)
 {
+    AcquireSRWLockExclusive(&device->sync_lock);
     auto **link = &device->images;
     while (*link && *link != image) link = &(*link)->next;
     if (*link == image) *link = image->next;
     image->next = nullptr;
+    ReleaseSRWLockExclusive(&device->sync_lock);
 }
 
-static VKAPI_ATTR void VKAPI_CALL destroy_image(VkDevice device, VkImage image,
-    const VkAllocationCallbacks *)
+static void finish_destroy_image(VkDevice device, VkImage image)
 {
-    if (!device || !image || image->owner != device || !image->live) return;
     AcquireSRWLockExclusive(&device->sync_lock);
+    if (image->pending_uses) {
+        image->destroy_requested = true;
+        ReleaseSRWLockExclusive(&device->sync_lock);
+        return;
+    }
     VkImageView views = image->views;
     image->views = nullptr;
     ReleaseSRWLockExclusive(&device->sync_lock);
@@ -6697,6 +6838,47 @@ static VKAPI_ATTR void VKAPI_CALL destroy_image(VkDevice device, VkImage image,
     const VkAllocationCallbacks allocator = image->allocator;
     free_vulkan_object(image, allocator);
 }
+
+static VKAPI_ATTR void VKAPI_CALL destroy_image(VkDevice device, VkImage image,
+    const VkAllocationCallbacks *)
+{
+    if (!device || !image) return;
+    AcquireSRWLockExclusive(&device->sync_lock);
+    if (image->owner != device || !image->live || image->destroying) {
+        ReleaseSRWLockExclusive(&device->sync_lock);
+        return;
+    }
+    if (image->pending_uses) {
+        image->destroy_requested = true;
+        ReleaseSRWLockExclusive(&device->sync_lock);
+        return;
+    }
+    image->destroying = true;
+    ReleaseSRWLockExclusive(&device->sync_lock);
+    finish_destroy_image(device, image);
+}
+
+#ifdef OSVGPU_WDDM_FIXTURE
+static void retry_device_image_destroys(VkDevice device)
+{
+    VkImage candidates = VK_NULL_HANDLE;
+    AcquireSRWLockExclusive(&device->sync_lock);
+    for (VkImage image = device->images; image; image = image->next) {
+        if (!image->destroy_requested || image->pending_uses || image->destroying)
+            continue;
+        image->destroying = true;
+        image->retry_next = candidates;
+        candidates = image;
+    }
+    ReleaseSRWLockExclusive(&device->sync_lock);
+    while (candidates) {
+        VkImage image = candidates;
+        candidates = image->retry_next;
+        image->retry_next = VK_NULL_HANDLE;
+        finish_destroy_image(device, image);
+    }
+}
+#endif
 
 static VKAPI_ATTR VkResult VKAPI_CALL create_command_pool(VkDevice device,
     const VkCommandPoolCreateInfo *info, const VkAllocationCallbacks *allocator,
@@ -8564,14 +8746,18 @@ static VkResult fail_submission_after_work(VkDevice device, osvgpu_submission &s
     release_submission_staging(device, submission);
     AcquireSRWLockExclusive(&device->sync_lock);
     device->lost = true;
+    device->queue_busy = false;
 #ifdef OSVGPU_WDDM_FIXTURE
+    const bool owns_timeline_progress = !device->timeline_progressing;
     progress_timeline_queue(device);
 #endif
     release_submission_layouts(submission, false);
     release_submission_commands(submission, false);
     release_submit_reservations(submission);
-    device->queue_busy = false;
     WakeAllConditionVariable(&device->sync_changed);
+#ifdef OSVGPU_WDDM_FIXTURE
+    if (owns_timeline_progress) finish_timeline_progress(device);
+#endif
     ReleaseSRWLockExclusive(&device->sync_lock);
     return VK_ERROR_DEVICE_LOST;
 }
@@ -8939,6 +9125,20 @@ extern "C" bool osvgpu_vulkan_fixture_fence_in_flight(VkFence fence)
 {
     return fence->in_flight;
 }
+extern "C" bool osvgpu_vulkan_fixture_resource_live(VkDevice device,
+    VkBuffer buffer, VkImage image, VkEvent event)
+{
+    bool buffer_live = !buffer;
+    bool image_live = !image;
+    bool event_live = !event;
+    for (VkBuffer item = device->owned_buffers; item; item = item->next)
+        if (item == buffer) buffer_live = item->live;
+    for (VkImage item = device->images; item; item = item->next)
+        if (item == image) image_live = item->live;
+    for (VkEvent item = device->events; item; item = item->next)
+        if (item == event) event_live = true;
+    return buffer_live && image_live && event_live;
+}
 #endif
 
 static VkResult reserve_command_occurrence(osvgpu_submission &submission, VkCommandBuffer buffer)
@@ -8977,12 +9177,232 @@ static void release_submission_commands(osvgpu_submission &submission, bool reti
         }
         std::free(entry);
     }
+    while (submission.resources) {
+        auto *entry = submission.resources;
+        submission.resources = entry->next;
+        if (entry->event) --static_cast<VkEvent>(entry->object)->pending_uses;
+        else if (entry->image) --static_cast<VkImage>(entry->object)->pending_uses;
+        else --static_cast<VkBuffer>(entry->object)->pending_uses;
+        std::free(entry);
+    }
     if (submission.fence) {
         if (retire) submission.fence->signaled = true;
         submission.fence->in_flight = false;
         submission.fence = VK_NULL_HANDLE;
     }
 }
+
+static VkResult pin_submission_buffer(osvgpu_submission &submission, VkBuffer buffer)
+{
+    if (!buffer) return VK_SUCCESS;
+    if (buffer->destroying) return VK_ERROR_INITIALIZATION_FAILED;
+    if (buffer->pending_uses == UINT32_MAX) return VK_ERROR_OUT_OF_HOST_MEMORY;
+    auto *entry = static_cast<osvgpu_submission_resource *>(
+        std::calloc(1, sizeof(osvgpu_submission_resource)));
+    if (!entry) return VK_ERROR_OUT_OF_HOST_MEMORY;
+    entry->object = buffer;
+    entry->next = submission.resources;
+    submission.resources = entry;
+    ++buffer->pending_uses;
+    return VK_SUCCESS;
+}
+
+static VkResult pin_submission_image(osvgpu_submission &submission, VkImage image)
+{
+    if (!image) return VK_SUCCESS;
+    if (image->destroying) return VK_ERROR_INITIALIZATION_FAILED;
+    if (image->pending_uses == UINT32_MAX) return VK_ERROR_OUT_OF_HOST_MEMORY;
+    auto *entry = static_cast<osvgpu_submission_resource *>(
+        std::calloc(1, sizeof(osvgpu_submission_resource)));
+    if (!entry) return VK_ERROR_OUT_OF_HOST_MEMORY;
+    entry->object = image;
+    entry->image = true;
+    entry->next = submission.resources;
+    submission.resources = entry;
+    ++image->pending_uses;
+    return VK_SUCCESS;
+}
+
+static VkResult pin_submission_event(osvgpu_submission &submission, VkEvent event)
+{
+    if (!event) return VK_SUCCESS;
+    if (event->pending_uses == UINT32_MAX) return VK_ERROR_OUT_OF_HOST_MEMORY;
+    auto *entry = static_cast<osvgpu_submission_resource *>(
+        std::calloc(1, sizeof(osvgpu_submission_resource)));
+    if (!entry) return VK_ERROR_OUT_OF_HOST_MEMORY;
+    entry->object = event;
+    entry->event = true;
+    entry->next = submission.resources;
+    submission.resources = entry;
+    ++event->pending_uses;
+    return VK_SUCCESS;
+}
+
+static VkResult pin_recorded_stream_resources(osvgpu_submission &submission,
+    VkCommandBuffer buffer)
+{
+    for (auto *command = buffer->commands; command; command = command->next) {
+        VkResult result = VK_SUCCESS;
+        if (command->type == osvgpu_recorded_command_type::execute) {
+            for (uint32_t i = 0; i < command->secondary_count; ++i) {
+                result = pin_recorded_stream_resources(submission,
+                    command->secondary_buffers[i]);
+                if (result != VK_SUCCESS) return result;
+            }
+            continue;
+        }
+        switch (command->type) {
+        case osvgpu_recorded_command_type::copy:
+            result = pin_submission_buffer(submission, command->source);
+            if (result == VK_SUCCESS) result = pin_submission_buffer(submission, command->destination);
+            break;
+        case osvgpu_recorded_command_type::buffer_to_image:
+        case osvgpu_recorded_command_type::image_to_buffer:
+            result = pin_submission_buffer(submission, command->source ? command->source : command->destination);
+            if (result == VK_SUCCESS) result = pin_submission_image(submission, command->image);
+            if (result == VK_SUCCESS && command->image)
+                result = pin_submission_buffer(submission, command->image->storage);
+            break;
+        case osvgpu_recorded_command_type::image_copy:
+            result = pin_submission_image(submission, command->image);
+            if (result == VK_SUCCESS) result = pin_submission_image(submission, command->image2);
+            if (result == VK_SUCCESS && command->image)
+                result = pin_submission_buffer(submission, command->image->storage);
+            if (result == VK_SUCCESS && command->image2)
+                result = pin_submission_buffer(submission, command->image2->storage);
+            break;
+        case osvgpu_recorded_command_type::image_blit:
+            result = pin_submission_image(submission, command->image);
+            if (result == VK_SUCCESS) result = pin_submission_image(submission, command->image2);
+            if (result == VK_SUCCESS && command->image)
+                result = pin_submission_buffer(submission, command->image->storage);
+            if (result == VK_SUCCESS && command->image2)
+                result = pin_submission_buffer(submission, command->image2->storage);
+            break;
+        case osvgpu_recorded_command_type::update:
+        case osvgpu_recorded_command_type::fill:
+            result = pin_submission_buffer(submission, command->destination);
+            break;
+        case osvgpu_recorded_command_type::barrier:
+            for (uint32_t i = 0; result == VK_SUCCESS && i < command->buffer_barrier_count; ++i)
+                result = pin_submission_buffer(submission, command->buffer_barriers[i].buffer);
+            for (uint32_t i = 0; result == VK_SUCCESS && i < command->image_barrier_count; ++i) {
+                VkImage image = command->image_barriers[i].image;
+                result = pin_submission_image(submission, image);
+                if (result == VK_SUCCESS && image)
+                    result = pin_submission_buffer(submission, image->storage);
+            }
+            break;
+        case osvgpu_recorded_command_type::set_event:
+        case osvgpu_recorded_command_type::reset_event:
+            result = pin_submission_event(submission, command->event);
+            break;
+        case osvgpu_recorded_command_type::wait_events:
+            for (uint32_t i = 0; result == VK_SUCCESS && i < command->wait_event_count; ++i)
+                result = pin_submission_event(submission, command->wait_events[i]);
+            break;
+        default:
+            break;
+        }
+        if (result != VK_SUCCESS) return result;
+    }
+    return VK_SUCCESS;
+}
+
+#ifdef OSVGPU_WDDM_FIXTURE
+// Called with sync_lock held. Keep execution outside the lock so callbacks and
+// WDDM waits cannot run while semaphore state is locked. Batch staging is also
+// delayed until its timeline waits are satisfied.
+static void progress_timeline_queue(VkDevice device)
+{
+    // Host signals may enter while execution is outside sync_lock. One drainer
+    // owns the FIFO until it either blocks on a wait or empties the queue.
+    if (device->queue_busy) return;
+    if (device->timeline_progressing) {
+        device->timeline_progress_requested = true;
+        return;
+    }
+    device->timeline_progressing = true;
+    device->timeline_progress_requested = false;
+    while (auto *entry = device->timeline_head) {
+        if (device->lost) {
+            retire_timeline_front(device, false);
+            continue;
+        }
+        if (entry->timeline_cursor >= entry->inputs.initialized) {
+            retire_timeline_front(device, true);
+            continue;
+        }
+        const uint32_t i = entry->timeline_cursor;
+        auto &batch = entry->inputs.batches[i];
+        const auto *values = timeline_batch_values(*entry, i);
+        bool ready = true;
+        for (uint32_t j = 0; j < batch.waitSemaphoreCount; ++j)
+            if (batch.pWaitSemaphores[j]->value < values->wait_values[j]) ready = false;
+        if (!ready) {
+            WakeAllConditionVariable(&device->sync_changed);
+            return;
+        }
+
+        if (batch.commandBufferCount) {
+            device->queue_busy = true;
+            ReleaseSRWLockExclusive(&device->sync_lock);
+            VkResult result = prepare_all_staged_commands(device, *entry, 1, &batch);
+            if (result == VK_SUCCESS) {
+                for (uint32_t j = 0; j < batch.commandBufferCount; ++j)
+                    if (execute_command_stream(device, *entry, batch.pCommandBuffers[j]) != STATUS_SUCCESS) {
+                        result = VK_ERROR_DEVICE_LOST;
+                        break;
+                    }
+            }
+            release_submission_staging(device, *entry);
+            AcquireSRWLockExclusive(&device->sync_lock);
+            device->queue_busy = false;
+            if (result != VK_SUCCESS) device->lost = true;
+        }
+        if (device->lost) {
+            WakeAllConditionVariable(&device->sync_changed);
+            continue;
+        }
+        for (uint32_t j = 0; j < batch.signalSemaphoreCount; ++j)
+            batch.pSignalSemaphores[j]->value = values->signal_values[j];
+        ++entry->timeline_cursor;
+        WakeAllConditionVariable(&device->sync_changed);
+    }
+    WakeAllConditionVariable(&device->sync_changed);
+}
+
+// Caller enters with sync_lock held and owns timeline_progressing. Retain that
+// ownership while callbacks and resource-list traversal run outside the lock.
+static void finish_timeline_progress(VkDevice device)
+{
+    for (;;) {
+        ReleaseSRWLockExclusive(&device->sync_lock);
+#ifdef OSVGPU_WDDM_FIXTURE
+        if (fixture_timeline_cleanup_entered && fixture_timeline_cleanup_release) {
+            SetEvent(fixture_timeline_cleanup_entered);
+            WaitForSingleObject(fixture_timeline_cleanup_release, INFINITE);
+        }
+#endif
+        retry_pending_staging(device->transfer);
+        retry_device_buffer_destroys(device);
+        retry_device_image_destroys(device);
+        retry_device_event_destroys(device);
+        AcquireSRWLockExclusive(&device->sync_lock);
+        if (device->timeline_progress_requested && !device->queue_busy) {
+            device->timeline_progress_requested = false;
+            // Hand ownership directly back to the existing drainer while the
+            // lock is held; no competing signal can acquire it in this gap.
+            device->timeline_progressing = false;
+            progress_timeline_queue(device);
+            continue;
+        }
+        device->timeline_progressing = false;
+        WakeAllConditionVariable(&device->sync_changed);
+        return;
+    }
+}
+#endif
 
 static VkResult validate_recorded_stream(VkDevice device, osvgpu_submission &submission, VkCommandBuffer buffer)
 {
@@ -9297,21 +9717,26 @@ static VKAPI_ATTR VkResult VKAPI_CALL queue_submit(VkQueue queue, uint32_t count
     if (!queue || !queue->owner || (count && !submits))
         return VK_ERROR_INITIALIZATION_FAILED;
     VkDevice device = queue->owner;
-    retry_device_buffer_destroys(device);
-    retry_pending_staging(device->transfer);
 
     AcquireSRWLockExclusive(&device->sync_lock);
     if (device->lost) {
         ReleaseSRWLockExclusive(&device->sync_lock);
         return VK_ERROR_DEVICE_LOST;
     }
-    if (device->queue_busy) {
+    if (device->queue_busy
+#ifdef OSVGPU_WDDM_FIXTURE
+        || device->timeline_progressing
+#endif
+        ) {
         ReleaseSRWLockExclusive(&device->sync_lock);
         return VK_ERROR_INITIALIZATION_FAILED;
     }
 #ifdef OSVGPU_WDDM_FIXTURE
     if (timeline_only_submit(device, count, submits)) {
+        const bool owns_timeline_progress = !device->queue_busy &&
+            !device->timeline_progressing;
         const VkResult result = enqueue_timeline_submit(device, count, submits, fence);
+        if (owns_timeline_progress) finish_timeline_progress(device);
         ReleaseSRWLockExclusive(&device->sync_lock);
         return result;
     }
@@ -9320,8 +9745,18 @@ static VKAPI_ATTR VkResult VKAPI_CALL queue_submit(VkQueue queue, uint32_t count
         return VK_ERROR_INITIALIZATION_FAILED;
     }
 #endif
+    // Reserve the cleanup owner before dropping sync_lock. Host signals that
+    // arrive while the reaper walks device lists request a second drain pass.
+#ifdef OSVGPU_WDDM_FIXTURE
+    device->timeline_progressing = true;
+    finish_timeline_progress(device);
+#endif
     device->queue_busy = true;
     ReleaseSRWLockExclusive(&device->sync_lock);
+#ifndef OSVGPU_WDDM_FIXTURE
+    retry_pending_staging(device->transfer);
+    retry_device_buffer_destroys(device);
+#endif
     osvgpu_submission submission{};
     const VkResult input_result = submission.inputs.copy(count, submits);
     AcquireSRWLockExclusive(&device->sync_lock);
@@ -9514,6 +9949,9 @@ static VKAPI_ATTR void VKAPI_CALL destroy_device(VkDevice device,
     AcquireSRWLockExclusive(&device->sync_lock);
     device->memory_tearing_down = true;
 #ifdef OSVGPU_WDDM_FIXTURE
+    while (device->timeline_progressing)
+        SleepConditionVariableSRW(&device->sync_changed, &device->sync_lock,
+            INFINITE, 0);
     while (device->timeline_head) retire_timeline_front(device, false);
 #endif
     while (device->memory_operations_in_flight)

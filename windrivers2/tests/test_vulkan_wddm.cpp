@@ -57,6 +57,8 @@ static void observe_timeline_snapshot(const uint64_t *wait, uint32_t wc,
 
 extern "C" uint32_t osvgpu_vulkan_fixture_pending_occurrences(VkCommandBuffer);
 extern "C" bool osvgpu_vulkan_fixture_fence_in_flight(VkFence);
+extern "C" bool osvgpu_vulkan_fixture_resource_live(VkDevice, VkBuffer, VkImage, VkEvent);
+extern "C" void osvgpu_vulkan_fixture_timeline_cleanup_observer(HANDLE, HANDLE);
 static VkCommandBuffer observed_primary, observed_repeated;
 static VkCommandBuffer *submit_input_to_clear;
 static VkFence observed_fence;
@@ -156,6 +158,8 @@ extern "C" void WINAPI osvgpu_vulkan_test_push_descriptor_template2_khr(
     VkCommandBuffer, const VkPushDescriptorSetWithTemplateInfo *);
 extern "C" void WINAPI osvgpu_vulkan_test_push_descriptor_template2_core(
     VkCommandBuffer, const VkPushDescriptorSetWithTemplateInfo *);
+extern "C" void osvgpu_vulkan_fixture_cmd_set_event(VkCommandBuffer, VkEvent,
+    VkPipelineStageFlags);
 extern "C" VkResult WINAPI osvgpu_vulkan_fixture_set_debug_utils_object_name(
     VkDevice, const VkDebugUtilsObjectNameInfoEXT *);
 extern "C" VkResult WINAPI osvgpu_vulkan_fixture_set_debug_utils_object_tag(
@@ -229,9 +233,12 @@ static bool short_next_buffers;
 static UINT expected_source_offset, expected_destination_offset;
 static UINT expected_copy_bytes = osvgpu_probe_buffer_bytes;
 static bool simulate_ranged_copy;
+static HANDLE timeline_render_entered, timeline_render_release;
+static volatile LONG timeline_render_count;
 static bool fail_module_pin;
 static UINT module_pin_attempts;
 static unsigned char cpu_mapping[osvgpu_probe_buffer_bytes];
+static const void *backing_pages[2];
 struct device_allocator_state {
     UINT allocated, freed, cache_scope_allocated;
     VkDevice lock_probe_device;
@@ -274,6 +281,7 @@ struct timeline_signal_thread_args {
     VkSemaphore semaphore;
     PFN_vkSignalSemaphoreKHR signal;
     VkResult result;
+    uint64_t value;
 };
 
 static DWORD WINAPI timeline_signal_thread(void *context)
@@ -283,7 +291,7 @@ static DWORD WINAPI timeline_signal_thread(void *context)
     VkSemaphoreSignalInfo info{};
     info.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SIGNAL_INFO;
     info.semaphore = args->semaphore;
-    info.value = 9;
+    info.value = args->value;
     args->result = args->signal(args->device, &info);
     return 0;
 }
@@ -330,7 +338,8 @@ static void test_timeline_host_semaphores(PFN_vkGetInstanceProcAddr gipa,
     get_features2(physical, &features);
     assert(supported.timelineSemaphore == VK_TRUE);
 
-    const char *timeline_extension[] = { VK_KHR_TIMELINE_SEMAPHORE_EXTENSION_NAME };
+    const char *timeline_extension[] = { VK_KHR_TIMELINE_SEMAPHORE_EXTENSION_NAME,
+        VK_KHR_MAINTENANCE1_EXTENSION_NAME };
     VkPhysicalDeviceTimelineSemaphoreFeatures enabled{};
     enabled.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES;
     enabled.timelineSemaphore = VK_TRUE;
@@ -339,7 +348,7 @@ static void test_timeline_host_semaphores(PFN_vkGetInstanceProcAddr gipa,
     info.pNext = &enabled;
     info.queueCreateInfoCount = 1;
     info.pQueueCreateInfos = queue_info;
-    info.enabledExtensionCount = 1;
+    info.enabledExtensionCount = 2;
     info.ppEnabledExtensionNames = timeline_extension;
     VkDevice rejected{};
     VkDeviceCreateInfo no_extension = info;
@@ -436,7 +445,7 @@ static void test_timeline_host_semaphores(PFN_vkGetInstanceProcAddr gipa,
 
     values[0] = 9;
     values[1] = 0;
-    timeline_signal_thread_args thread_args{ device, first, signal, VK_ERROR_UNKNOWN };
+    timeline_signal_thread_args thread_args{ device, first, signal, VK_ERROR_UNKNOWN, 9 };
     HANDLE thread = CreateThread(nullptr, 0, timeline_signal_thread, &thread_args, 0, nullptr);
     assert(thread);
     wait_info.semaphoreCount = 1;
@@ -457,6 +466,387 @@ static void test_timeline_host_semaphores(PFN_vkGetInstanceProcAddr gipa,
         device, 0, 0, &queue);
     assert(queue && queue_submit(queue, 1, &submit, VK_NULL_HANDLE) ==
         VK_ERROR_INITIALIZATION_FAILED);
+
+    // A command-bearing timeline submit owns its command and resources while
+    // deferred. The same-thread host signal must run the existing executor only
+    // after the wait becomes ready, and retire its fence after exact readback.
+    auto *deferred_source = static_cast<unsigned char *>(VirtualAlloc(nullptr,
+        osvgpu_probe_buffer_bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+    auto *deferred_destination = static_cast<unsigned char *>(VirtualAlloc(nullptr,
+        osvgpu_probe_buffer_bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+    assert(deferred_source && deferred_destination);
+    for (uint32_t i = 0; i < osvgpu_probe_buffer_bytes; ++i)
+        deferred_source[i] = static_cast<unsigned char>((i * 37u + 11u) & 0xffu);
+    std::memset(deferred_destination, 0xa5, osvgpu_probe_buffer_bytes);
+    VkBuffer deferred_buffers[2]{};
+    assert(osvgpu_vulkan_fixture_attach_buffers(device, deferred_source,
+        deferred_destination, &deferred_buffers[0], &deferred_buffers[1]) == STATUS_SUCCESS);
+    const auto create_pool = reinterpret_cast<PFN_vkCreateCommandPool>(
+        gdpa(device, "vkCreateCommandPool"));
+    const auto allocate_commands = reinterpret_cast<PFN_vkAllocateCommandBuffers>(
+        gdpa(device, "vkAllocateCommandBuffers"));
+    const auto begin_command = reinterpret_cast<PFN_vkBeginCommandBuffer>(
+        gdpa(device, "vkBeginCommandBuffer"));
+    const auto copy_buffer = reinterpret_cast<PFN_vkCmdCopyBuffer>(
+        gdpa(device, "vkCmdCopyBuffer"));
+    const auto end_command = reinterpret_cast<PFN_vkEndCommandBuffer>(
+        gdpa(device, "vkEndCommandBuffer"));
+    const auto create_deferred_fence = reinterpret_cast<PFN_vkCreateFence>(
+        gdpa(device, "vkCreateFence"));
+    const auto deferred_fence_status = reinterpret_cast<PFN_vkGetFenceStatus>(
+        gdpa(device, "vkGetFenceStatus"));
+    assert(create_pool && allocate_commands && begin_command && copy_buffer &&
+        end_command && create_deferred_fence && deferred_fence_status);
+    VkCommandPoolCreateInfo deferred_pool_info{};
+    deferred_pool_info.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
+    VkCommandPool deferred_pool{};
+    assert(create_pool(device, &deferred_pool_info, nullptr, &deferred_pool) == VK_SUCCESS);
+    VkCommandBufferAllocateInfo deferred_allocate{};
+    deferred_allocate.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+    deferred_allocate.commandPool = deferred_pool;
+    deferred_allocate.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+    deferred_allocate.commandBufferCount = 1;
+    VkCommandBuffer deferred_command{};
+    assert(allocate_commands(device, &deferred_allocate, &deferred_command) == VK_SUCCESS);
+    VkCommandBufferBeginInfo deferred_begin{};
+    deferred_begin.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+    assert(begin_command(deferred_command, &deferred_begin) == VK_SUCCESS);
+    const VkBufferCopy deferred_region{0, 0, 64};
+    copy_buffer(deferred_command, deferred_buffers[0], deferred_buffers[1], 1,
+        &deferred_region);
+    assert(end_command(deferred_command) == VK_SUCCESS);
+    VkSemaphore deferred_wait{}, deferred_done{};
+    type.initialValue = 0;
+    assert(create_semaphore(device, &semaphore_info, nullptr, &deferred_wait) == VK_SUCCESS);
+    assert(create_semaphore(device, &semaphore_info, nullptr, &deferred_done) == VK_SUCCESS);
+    VkFence deferred_command_fence{};
+    VkFenceCreateInfo deferred_fence_info{};
+    deferred_fence_info.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
+    assert(create_deferred_fence(device, &deferred_fence_info, nullptr,
+        &deferred_command_fence) == VK_SUCCESS);
+    const uint64_t deferred_wait_value = 1, deferred_signal_value = 1;
+    VkTimelineSemaphoreSubmitInfo deferred_command_timeline{};
+    deferred_command_timeline.sType = VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO;
+    deferred_command_timeline.waitSemaphoreValueCount = 1;
+    deferred_command_timeline.pWaitSemaphoreValues = &deferred_wait_value;
+    deferred_command_timeline.signalSemaphoreValueCount = 1;
+    deferred_command_timeline.pSignalSemaphoreValues = &deferred_signal_value;
+    const VkPipelineStageFlags deferred_stage = VK_PIPELINE_STAGE_TRANSFER_BIT;
+    VkSubmitInfo deferred_command_submit{};
+    deferred_command_submit.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+    deferred_command_submit.pNext = &deferred_command_timeline;
+    deferred_command_submit.waitSemaphoreCount = 1;
+    deferred_command_submit.pWaitSemaphores = &deferred_wait;
+    deferred_command_submit.pWaitDstStageMask = &deferred_stage;
+    deferred_command_submit.commandBufferCount = 1;
+    deferred_command_submit.pCommandBuffers = &deferred_command;
+    deferred_command_submit.signalSemaphoreCount = 1;
+    deferred_command_submit.pSignalSemaphores = &deferred_done;
+    assert(queue_submit(queue, 1, &deferred_command_submit,
+        deferred_command_fence) == VK_SUCCESS);
+    assert(deferred_fence_status(device, deferred_command_fence) == VK_NOT_READY);
+    for (uint32_t i = 0; i < 64; ++i) assert(deferred_destination[i] == 0xa5);
+    render_round = 0;
+    active_command = &command;
+    active_refs = refs;
+    expected_source_offset = expected_destination_offset = 0;
+    expected_copy_bytes = 64;
+    simulate_ranged_copy = true;
+    signal_info.semaphore = deferred_wait;
+    signal_info.value = 1;
+    assert(signal(device, &signal_info) == VK_SUCCESS);
+    assert(deferred_fence_status(device, deferred_command_fence) == VK_SUCCESS);
+    assert(std::memcmp(deferred_destination, deferred_source, 64) == 0);
+    uint64_t deferred_done_value = 0;
+    assert(get_counter(device, deferred_done, &deferred_done_value) == VK_SUCCESS &&
+        deferred_done_value == 1);
+    simulate_ranged_copy = false;
+    render_round = 0;
+    active_command = &command;
+    active_refs = refs;
+    expected_source_offset = expected_destination_offset = 0;
+    expected_copy_bytes = osvgpu_probe_buffer_bytes;
+    std::puts("PASS deferred timeline command submit: no early execution, exact copy, and fence retirement");
+
+    // Park the sole executor inside its first WDDM render callback. A second
+    // host signal on an unrelated timeline semaphore must return without
+    // entering the same FIFO head a second time.
+    const auto destroy_deferred_fence = reinterpret_cast<PFN_vkDestroyFence>(
+        gdpa(device, "vkDestroyFence"));
+    assert(destroy_deferred_fence);
+    VkFence concurrent_fence{};
+    assert(create_deferred_fence(device, &deferred_fence_info, nullptr,
+        &concurrent_fence) == VK_SUCCESS);
+    const uint64_t concurrent_wait_value = 2, concurrent_signal_value = 2;
+    deferred_command_timeline.pWaitSemaphoreValues = &concurrent_wait_value;
+    deferred_command_timeline.pSignalSemaphoreValues = &concurrent_signal_value;
+    std::memset(deferred_destination, 0x5a, 64);
+    assert(queue_submit(queue, 1, &deferred_command_submit, concurrent_fence) == VK_SUCCESS);
+    timeline_render_entered = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    timeline_render_release = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    assert(timeline_render_entered && timeline_render_release);
+    InterlockedExchange(&timeline_render_count, 0);
+    render_round = 0;
+    active_command = &command;
+    active_refs = refs;
+    expected_source_offset = expected_destination_offset = 0;
+    expected_copy_bytes = 64;
+    simulate_ranged_copy = true;
+    timeline_signal_thread_args first_drainer{device, deferred_wait, signal,
+        VK_ERROR_UNKNOWN, 2};
+    HANDLE first_drainer_thread = CreateThread(nullptr, 0,
+        timeline_signal_thread, &first_drainer, 0, nullptr);
+    assert(first_drainer_thread && WaitForSingleObject(timeline_render_entered,
+        30000) == WAIT_OBJECT_0);
+    VkSemaphore unrelated_signal{};
+    assert(create_semaphore(device, &semaphore_info, nullptr,
+        &unrelated_signal) == VK_SUCCESS);
+    timeline_signal_thread_args concurrent_signaler{device, unrelated_signal,
+        signal, VK_ERROR_UNKNOWN, 1};
+    HANDLE concurrent_signal_thread = CreateThread(nullptr, 0,
+        timeline_signal_thread, &concurrent_signaler, 0, nullptr);
+    assert(concurrent_signal_thread);
+    const DWORD concurrent_returned = WaitForSingleObject(concurrent_signal_thread, 1000);
+    assert(deferred_fence_status(device, concurrent_fence) == VK_NOT_READY);
+    assert(SetEvent(timeline_render_release));
+    assert(WaitForSingleObject(first_drainer_thread, 30000) == WAIT_OBJECT_0);
+    assert(WaitForSingleObject(concurrent_signal_thread, 30000) == WAIT_OBJECT_0);
+    assert(concurrent_returned == WAIT_OBJECT_0 && first_drainer.result == VK_SUCCESS &&
+        concurrent_signaler.result == VK_SUCCESS &&
+        InterlockedCompareExchange(&timeline_render_count, 0, 0) == 1);
+    assert(deferred_fence_status(device, concurrent_fence) == VK_SUCCESS &&
+        osvgpu_vulkan_fixture_pending_occurrences(deferred_command) == 0);
+    assert(std::memcmp(deferred_destination, deferred_source, 64) == 0);
+    assert(get_counter(device, deferred_done, &deferred_done_value) == VK_SUCCESS &&
+        deferred_done_value == 2);
+    CloseHandle(first_drainer_thread);
+    CloseHandle(concurrent_signal_thread);
+    CloseHandle(timeline_render_entered);
+    CloseHandle(timeline_render_release);
+    timeline_render_entered = timeline_render_release = nullptr;
+    simulate_ranged_copy = false;
+    render_round = 0;
+    active_command = &command;
+    active_refs = refs;
+    expected_copy_bytes = osvgpu_probe_buffer_bytes;
+    destroy_deferred_fence(device, concurrent_fence, nullptr);
+    destroy_semaphore(device, unrelated_signal, nullptr);
+    std::puts("PASS timeline queue single drainer: concurrent signal caused one copy and one retirement");
+
+    // Event handles are retained until deferred command retirement. Descriptor
+    // bind and push-descriptor commands are explicitly rejected by the deferred
+    // path because it has no descriptor ownership contract.
+    const auto create_event = reinterpret_cast<PFN_vkCreateEvent>(
+        gdpa(device, "vkCreateEvent"));
+    const auto destroy_event = reinterpret_cast<PFN_vkDestroyEvent>(
+        gdpa(device, "vkDestroyEvent"));
+    const auto get_event_status = reinterpret_cast<PFN_vkGetEventStatus>(
+        gdpa(device, "vkGetEventStatus"));
+    assert(create_event && destroy_event && get_event_status);
+    VkEventCreateInfo deferred_event_info{};
+    deferred_event_info.sType = VK_STRUCTURE_TYPE_EVENT_CREATE_INFO;
+    VkEvent deferred_event{};
+    assert(create_event(device, &deferred_event_info, nullptr,
+        &deferred_event) == VK_SUCCESS);
+    VkCommandBuffer event_command{};
+    assert(allocate_commands(device, &deferred_allocate, &event_command) == VK_SUCCESS);
+    assert(begin_command(event_command, &deferred_begin) == VK_SUCCESS);
+    osvgpu_vulkan_fixture_cmd_set_event(event_command, deferred_event,
+        VK_PIPELINE_STAGE_TRANSFER_BIT);
+    assert(end_command(event_command) == VK_SUCCESS);
+    VkSemaphore event_wait_sem{};
+    assert(create_semaphore(device, &semaphore_info, nullptr,
+        &event_wait_sem) == VK_SUCCESS);
+    const uint64_t event_wait_value = 1;
+    VkTimelineSemaphoreSubmitInfo event_timeline{};
+    event_timeline.sType = VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO;
+    event_timeline.waitSemaphoreValueCount = 1;
+    event_timeline.pWaitSemaphoreValues = &event_wait_value;
+    VkSubmitInfo event_submit{};
+    event_submit.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+    event_submit.pNext = &event_timeline;
+    event_submit.waitSemaphoreCount = 1;
+    event_submit.pWaitSemaphores = &event_wait_sem;
+    event_submit.pWaitDstStageMask = &deferred_stage;
+    event_submit.commandBufferCount = 1;
+    event_submit.pCommandBuffers = &event_command;
+    VkFence event_fence{};
+    assert(create_deferred_fence(device, &deferred_fence_info, nullptr,
+        &event_fence) == VK_SUCCESS);
+    assert(queue_submit(queue, 1, &event_submit, event_fence) == VK_SUCCESS);
+    destroy_event(device, deferred_event, nullptr);
+    assert(get_event_status(device, deferred_event) == VK_EVENT_RESET);
+    signal_info.semaphore = event_wait_sem;
+    signal_info.value = 1;
+    assert(signal(device, &signal_info) == VK_SUCCESS);
+    assert(get_event_status(device, deferred_event) == VK_ERROR_INITIALIZATION_FAILED &&
+        deferred_fence_status(device, event_fence) == VK_SUCCESS);
+    destroy_deferred_fence(device, event_fence, nullptr);
+    destroy_semaphore(device, event_wait_sem, nullptr);
+    std::puts("PASS deferred event lifetime: destroy deferred until command retirement");
+
+    // Park the drainer in post-retirement cleanup. A second signal makes the
+    // already queued next head ready while ownership is retained. It must be
+    // drained by the original owner after cleanup, without a third API call.
+    const auto destroy_buffer_api = reinterpret_cast<PFN_vkDestroyBuffer>(
+        gdpa(device, "vkDestroyBuffer"));
+    const auto create_cleanup_buffer = reinterpret_cast<PFN_vkCreateBuffer>(
+        gdpa(device, "vkCreateBuffer"));
+    const auto cleanup_buffer_requirements = reinterpret_cast<PFN_vkGetBufferMemoryRequirements>(
+        gdpa(device, "vkGetBufferMemoryRequirements"));
+    const auto cleanup_allocate_memory = reinterpret_cast<PFN_vkAllocateMemory>(
+        gdpa(device, "vkAllocateMemory"));
+    const auto cleanup_free_memory = reinterpret_cast<PFN_vkFreeMemory>(
+        gdpa(device, "vkFreeMemory"));
+    const auto cleanup_bind_buffer = reinterpret_cast<PFN_vkBindBufferMemory>(
+        gdpa(device, "vkBindBufferMemory"));
+    const auto cleanup_map_memory = reinterpret_cast<PFN_vkMapMemory>(
+        gdpa(device, "vkMapMemory"));
+    const auto cleanup_unmap_memory = reinterpret_cast<PFN_vkUnmapMemory>(
+        gdpa(device, "vkUnmapMemory"));
+    assert(destroy_buffer_api && create_cleanup_buffer && cleanup_buffer_requirements &&
+        cleanup_allocate_memory && cleanup_free_memory && cleanup_bind_buffer &&
+        cleanup_map_memory && cleanup_unmap_memory);
+    const void *saved_backing_pages[2] = {backing_pages[0], backing_pages[1]};
+    VkBuffer cleanup_buffers[2]{};
+    VkDeviceMemory cleanup_memories[2]{};
+    void *cleanup_maps[2]{};
+    for (uint32_t i = 0; i < 2; ++i) {
+        VkBufferCreateInfo cleanup_buffer_info{};
+        cleanup_buffer_info.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+        cleanup_buffer_info.size = 64;
+        cleanup_buffer_info.usage = i ? VK_BUFFER_USAGE_TRANSFER_DST_BIT :
+            VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
+        cleanup_buffer_info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+        assert(create_cleanup_buffer(device, &cleanup_buffer_info, nullptr,
+            &cleanup_buffers[i]) == VK_SUCCESS);
+        VkMemoryRequirements cleanup_requirements{};
+        cleanup_buffer_requirements(device, cleanup_buffers[i], &cleanup_requirements);
+        VkMemoryAllocateInfo cleanup_allocation{};
+        cleanup_allocation.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+        cleanup_allocation.allocationSize = cleanup_requirements.size;
+        cleanup_allocation.memoryTypeIndex = 0;
+        assert(cleanup_allocate_memory(device, &cleanup_allocation, nullptr,
+            &cleanup_memories[i]) == VK_SUCCESS);
+        assert(cleanup_bind_buffer(device, cleanup_buffers[i], cleanup_memories[i],
+            0) == VK_SUCCESS);
+        assert(cleanup_map_memory(device, cleanup_memories[i], 0, 64, 0,
+            &cleanup_maps[i]) == VK_SUCCESS);
+        std::memset(cleanup_maps[i], i ? 0xa5 : 0x39, 64);
+        cleanup_unmap_memory(device, cleanup_memories[i]);
+    }
+    VkCommandBuffer cleanup_command{};
+    assert(allocate_commands(device, &deferred_allocate, &cleanup_command) == VK_SUCCESS);
+    assert(begin_command(cleanup_command, &deferred_begin) == VK_SUCCESS);
+    const VkBufferCopy cleanup_region{0, 0, 64};
+    copy_buffer(cleanup_command, cleanup_buffers[0], cleanup_buffers[1], 1,
+        &cleanup_region);
+    assert(end_command(cleanup_command) == VK_SUCCESS);
+    VkEvent cleanup_event{};
+    assert(create_event(device, &deferred_event_info, nullptr, &cleanup_event) == VK_SUCCESS);
+    VkCommandBuffer cleanup_event_command{};
+    assert(allocate_commands(device, &deferred_allocate, &cleanup_event_command) == VK_SUCCESS);
+    assert(begin_command(cleanup_event_command, &deferred_begin) == VK_SUCCESS);
+    osvgpu_vulkan_fixture_cmd_set_event(cleanup_event_command, cleanup_event,
+        VK_PIPELINE_STAGE_TRANSFER_BIT);
+    assert(end_command(cleanup_event_command) == VK_SUCCESS);
+    VkSemaphore cleanup_gate{}, cleanup_pending{}, cleanup_done{};
+    assert(create_semaphore(device, &semaphore_info, nullptr, &cleanup_gate) == VK_SUCCESS);
+    assert(create_semaphore(device, &semaphore_info, nullptr, &cleanup_pending) == VK_SUCCESS);
+    assert(create_semaphore(device, &semaphore_info, nullptr, &cleanup_done) == VK_SUCCESS);
+    VkFence cleanup_first_fence{}, cleanup_pending_fence{};
+    assert(create_deferred_fence(device, &deferred_fence_info, nullptr,
+        &cleanup_first_fence) == VK_SUCCESS);
+    assert(create_deferred_fence(device, &deferred_fence_info, nullptr,
+        &cleanup_pending_fence) == VK_SUCCESS);
+    const uint64_t cleanup_wait_one = 1, cleanup_signal_one = 1;
+    VkTimelineSemaphoreSubmitInfo cleanup_timeline{};
+    cleanup_timeline.sType = VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO;
+    cleanup_timeline.waitSemaphoreValueCount = cleanup_timeline.signalSemaphoreValueCount = 1;
+    cleanup_timeline.pWaitSemaphoreValues = &cleanup_wait_one;
+    cleanup_timeline.pSignalSemaphoreValues = &cleanup_signal_one;
+    VkCommandBuffer cleanup_commands[] = {cleanup_command, cleanup_event_command};
+    VkSubmitInfo cleanup_submit{};
+    cleanup_submit.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+    cleanup_submit.pNext = &cleanup_timeline;
+    cleanup_submit.waitSemaphoreCount = 1;
+    cleanup_submit.pWaitSemaphores = &cleanup_gate;
+    cleanup_submit.pWaitDstStageMask = &deferred_stage;
+    cleanup_submit.commandBufferCount = 2;
+    cleanup_submit.pCommandBuffers = cleanup_commands;
+    cleanup_submit.signalSemaphoreCount = 1;
+    cleanup_submit.pSignalSemaphores = &cleanup_done;
+    assert(queue_submit(queue, 1, &cleanup_submit, cleanup_first_fence) == VK_SUCCESS);
+    for (uint32_t i = 0; i < 2; ++i) {
+        destroy_buffer_api(device, cleanup_buffers[i], nullptr);
+        cleanup_free_memory(device, cleanup_memories[i], nullptr);
+    }
+    destroy_event(device, cleanup_event, nullptr);
+    VkTimelineSemaphoreSubmitInfo pending_timeline{};
+    pending_timeline.sType = VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO;
+    pending_timeline.waitSemaphoreValueCount = 1;
+    pending_timeline.pWaitSemaphoreValues = &cleanup_wait_one;
+    VkSubmitInfo pending_submit{};
+    pending_submit.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+    pending_submit.pNext = &pending_timeline;
+    pending_submit.waitSemaphoreCount = 1;
+    pending_submit.pWaitSemaphores = &cleanup_pending;
+    pending_submit.pWaitDstStageMask = &deferred_stage;
+    assert(queue_submit(queue, 1, &pending_submit, cleanup_pending_fence) == VK_SUCCESS);
+    HANDLE cleanup_entered = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    HANDLE cleanup_release = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    assert(cleanup_entered && cleanup_release);
+    render_round = 0;
+    active_command = &command;
+    active_refs = refs;
+    expected_source_offset = expected_destination_offset = 0;
+    expected_copy_bytes = 64;
+    simulate_ranged_copy = true;
+    osvgpu_vulkan_fixture_timeline_cleanup_observer(cleanup_entered, cleanup_release);
+    timeline_signal_thread_args cleanup_first_signal{device, cleanup_gate, signal,
+        VK_ERROR_UNKNOWN, 1};
+    HANDLE cleanup_first_thread = CreateThread(nullptr, 0, timeline_signal_thread,
+        &cleanup_first_signal, 0, nullptr);
+    assert(cleanup_first_thread && WaitForSingleObject(cleanup_entered, 30000) == WAIT_OBJECT_0);
+    assert(osvgpu_vulkan_fixture_resource_live(device, cleanup_buffers[0],
+        VK_NULL_HANDLE, cleanup_event));
+    assert(osvgpu_vulkan_fixture_resource_live(device, cleanup_buffers[1],
+        VK_NULL_HANDLE, cleanup_event));
+    timeline_signal_thread_args cleanup_second_signal{device, cleanup_pending, signal,
+        VK_ERROR_UNKNOWN, 1};
+    HANDLE cleanup_second_thread = CreateThread(nullptr, 0, timeline_signal_thread,
+        &cleanup_second_signal, 0, nullptr);
+    assert(cleanup_second_thread && WaitForSingleObject(cleanup_second_thread,
+        30000) == WAIT_OBJECT_0 && cleanup_second_signal.result == VK_SUCCESS);
+    assert(deferred_fence_status(device, cleanup_pending_fence) == VK_NOT_READY);
+    assert(SetEvent(cleanup_release));
+    assert(WaitForSingleObject(cleanup_first_thread, 30000) == WAIT_OBJECT_0 &&
+        cleanup_first_signal.result == VK_SUCCESS);
+    assert(deferred_fence_status(device, cleanup_first_fence) == VK_SUCCESS &&
+        deferred_fence_status(device, cleanup_pending_fence) == VK_SUCCESS);
+    assert(!osvgpu_vulkan_fixture_resource_live(device, cleanup_buffers[0],
+        VK_NULL_HANDLE, cleanup_event));
+    assert(!osvgpu_vulkan_fixture_resource_live(device, cleanup_buffers[1],
+        VK_NULL_HANDLE, cleanup_event));
+    osvgpu_vulkan_fixture_timeline_cleanup_observer(nullptr, nullptr);
+    backing_pages[0] = saved_backing_pages[0];
+    backing_pages[1] = saved_backing_pages[1];
+    simulate_ranged_copy = false;
+    render_round = 0;
+    active_command = &command;
+    active_refs = refs;
+    expected_source_offset = expected_destination_offset = 0;
+    expected_copy_bytes = osvgpu_probe_buffer_bytes;
+    CloseHandle(cleanup_first_thread);
+    CloseHandle(cleanup_second_thread);
+    CloseHandle(cleanup_entered);
+    CloseHandle(cleanup_release);
+    destroy_deferred_fence(device, cleanup_first_fence, nullptr);
+    destroy_deferred_fence(device, cleanup_pending_fence, nullptr);
+    destroy_semaphore(device, cleanup_gate, nullptr);
+    destroy_semaphore(device, cleanup_pending, nullptr);
+    destroy_semaphore(device, cleanup_done, nullptr);
+    std::puts("PASS timeline cleanup ownership: concurrent ready signal drained after cleanup; resources freed once");
 
     // Binary-only sides ignore the timeline value counts and value slots.
     // Exercise the public queue-submit entry point with a signal then wait.
@@ -658,6 +1048,157 @@ static void test_timeline_host_semaphores(PFN_vkGetInstanceProcAddr gipa,
     destroy_fence(device, deferred_fence, nullptr);
     std::puts("PASS fixture timeline FIFO: same-thread signal, owned values and fence retirement");
 
+    // A deferred blit must retain both image objects and their bound storage
+    // until the timeline wait resolves or device teardown retires the queue.
+    const void *saved_blit_backing_pages[2] = {backing_pages[0], backing_pages[1]};
+    const auto create_blit_image = reinterpret_cast<PFN_vkCreateImage>(
+        gdpa(device, "vkCreateImage"));
+    const auto destroy_blit_image = reinterpret_cast<PFN_vkDestroyImage>(
+        gdpa(device, "vkDestroyImage"));
+    const auto blit_image_requirements = reinterpret_cast<PFN_vkGetImageMemoryRequirements>(
+        gdpa(device, "vkGetImageMemoryRequirements"));
+    const auto blit_allocate_memory = reinterpret_cast<PFN_vkAllocateMemory>(
+        gdpa(device, "vkAllocateMemory"));
+    const auto blit_free_memory = reinterpret_cast<PFN_vkFreeMemory>(
+        gdpa(device, "vkFreeMemory"));
+    const auto blit_map_memory = reinterpret_cast<PFN_vkMapMemory>(
+        gdpa(device, "vkMapMemory"));
+    const auto blit_unmap_memory = reinterpret_cast<PFN_vkUnmapMemory>(
+        gdpa(device, "vkUnmapMemory"));
+    const auto blit_bind_image = reinterpret_cast<PFN_vkBindImageMemory>(
+        gdpa(device, "vkBindImageMemory"));
+    const auto record_blit = reinterpret_cast<PFN_vkCmdBlitImage>(
+        gdpa(device, "vkCmdBlitImage"));
+    const auto record_blit_barrier = reinterpret_cast<PFN_vkCmdPipelineBarrier>(
+        gdpa(device, "vkCmdPipelineBarrier"));
+    assert(create_blit_image && destroy_blit_image && blit_image_requirements &&
+        blit_allocate_memory && blit_free_memory && blit_map_memory &&
+        blit_unmap_memory && blit_bind_image && record_blit && record_blit_barrier);
+    VkImageCreateInfo blit_image_info{};
+    blit_image_info.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+    blit_image_info.imageType = VK_IMAGE_TYPE_2D;
+    blit_image_info.format = VK_FORMAT_R8_UNORM;
+    blit_image_info.extent = {1, 1, 1};
+    blit_image_info.mipLevels = blit_image_info.arrayLayers = 1;
+    blit_image_info.samples = VK_SAMPLE_COUNT_1_BIT;
+    blit_image_info.tiling = VK_IMAGE_TILING_LINEAR;
+    blit_image_info.usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    blit_image_info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    blit_image_info.initialLayout = VK_IMAGE_LAYOUT_PREINITIALIZED;
+    VkImage retained_images[2]{};
+    VkDeviceMemory retained_image_memory[2]{};
+    for (uint32_t i = 0; i < 2; ++i) {
+        assert(create_blit_image(device, &blit_image_info, nullptr,
+            &retained_images[i]) == VK_SUCCESS);
+        VkMemoryRequirements req{};
+        blit_image_requirements(device, retained_images[i], &req);
+        VkMemoryAllocateInfo allocation{};
+        allocation.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+        allocation.allocationSize = req.size;
+        allocation.memoryTypeIndex = 0;
+        assert(blit_allocate_memory(device, &allocation, nullptr,
+            &retained_image_memory[i]) == VK_SUCCESS);
+        assert(blit_bind_image(device, retained_images[i], retained_image_memory[i],
+            0) == VK_SUCCESS);
+    }
+    void *blit_map[2]{};
+    assert(blit_map_memory(device, retained_image_memory[0], 0, 1, 0,
+        &blit_map[0]) == VK_SUCCESS);
+    assert(blit_map_memory(device, retained_image_memory[1], 0, 1, 0,
+        &blit_map[1]) == VK_SUCCESS);
+    *static_cast<unsigned char *>(blit_map[0]) = 0x6d;
+    *static_cast<unsigned char *>(blit_map[1]) = 0xa5;
+    blit_unmap_memory(device, retained_image_memory[0]);
+    blit_unmap_memory(device, retained_image_memory[1]);
+    VkImageBlit retained_region{};
+    retained_region.srcSubresource = retained_region.dstSubresource =
+        {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    retained_region.srcOffsets[1] = {1, 1, 1};
+    retained_region.dstOffsets[1] = {1, 1, 1};
+    VkCommandBuffer retained_blit_command{};
+    assert(allocate_commands(device, &deferred_allocate, &retained_blit_command) == VK_SUCCESS);
+    assert(begin_command(retained_blit_command, &deferred_begin) == VK_SUCCESS);
+    VkImageMemoryBarrier retained_barriers[2]{};
+    for (uint32_t i = 0; i < 2; ++i) {
+        retained_barriers[i].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+        retained_barriers[i].oldLayout = VK_IMAGE_LAYOUT_PREINITIALIZED;
+        retained_barriers[i].newLayout = i ? VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL :
+            VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+        retained_barriers[i].srcQueueFamilyIndex = retained_barriers[i].dstQueueFamilyIndex =
+            VK_QUEUE_FAMILY_IGNORED;
+        retained_barriers[i].image = retained_images[i];
+        retained_barriers[i].subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    }
+    record_blit_barrier(retained_blit_command, VK_PIPELINE_STAGE_HOST_BIT,
+        VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 2,
+        retained_barriers);
+    record_blit(retained_blit_command, retained_images[0],
+        VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, retained_images[1],
+        VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &retained_region, VK_FILTER_NEAREST);
+    assert(end_command(retained_blit_command) == VK_SUCCESS);
+    type.semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE;
+    type.initialValue = 0;
+    semaphore_info.pNext = &type;
+    VkSemaphore blit_wait{};
+    assert(create_semaphore(device, &semaphore_info, nullptr, &blit_wait) == VK_SUCCESS);
+    type.semaphoreType = VK_SEMAPHORE_TYPE_BINARY;
+    semaphore_info.pNext = nullptr;
+    VkTimelineSemaphoreSubmitInfo blit_timeline{};
+    blit_timeline.sType = VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO;
+    blit_timeline.waitSemaphoreValueCount = 1;
+    blit_timeline.pWaitSemaphoreValues = &cleanup_wait_one;
+    VkSubmitInfo blit_submit{};
+    blit_submit.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+    blit_submit.pNext = &blit_timeline;
+    blit_submit.waitSemaphoreCount = 1;
+    blit_submit.pWaitSemaphores = &blit_wait;
+    blit_submit.pWaitDstStageMask = &deferred_stage;
+    blit_submit.commandBufferCount = 1;
+    blit_submit.pCommandBuffers = &retained_blit_command;
+    VkFence blit_fence{};
+    assert(create_deferred_fence(device, &deferred_fence_info, nullptr,
+        &blit_fence) == VK_SUCCESS);
+    const VkResult blit_submit_result = queue_submit(queue, 1, &blit_submit, blit_fence);
+    if (blit_submit_result != VK_SUCCESS)
+        std::printf("deferred blit submit result=%d\n", static_cast<int>(blit_submit_result));
+    assert(blit_submit_result == VK_SUCCESS &&
+        deferred_fence_status(device, blit_fence) == VK_NOT_READY);
+    destroy_blit_image(device, retained_images[0], nullptr);
+    destroy_blit_image(device, retained_images[1], nullptr);
+    assert(osvgpu_vulkan_fixture_resource_live(device, VK_NULL_HANDLE,
+        retained_images[0], VK_NULL_HANDLE) &&
+        osvgpu_vulkan_fixture_resource_live(device, VK_NULL_HANDLE,
+        retained_images[1], VK_NULL_HANDLE));
+    render_round = 0;
+    active_command = &command;
+    active_refs = refs;
+    expected_source_offset = expected_destination_offset = 0;
+    expected_copy_bytes = 64;
+    simulate_ranged_copy = true;
+    signal_info.semaphore = blit_wait;
+    signal_info.value = 1;
+    assert(signal(device, &signal_info) == VK_SUCCESS &&
+        deferred_fence_status(device, blit_fence) == VK_SUCCESS);
+    simulate_ranged_copy = false;
+    assert(!osvgpu_vulkan_fixture_resource_live(device, VK_NULL_HANDLE,
+        retained_images[0], VK_NULL_HANDLE) &&
+        !osvgpu_vulkan_fixture_resource_live(device, VK_NULL_HANDLE,
+        retained_images[1], VK_NULL_HANDLE));
+    assert(blit_map_memory(device, retained_image_memory[1], 0, 1, 0,
+        &blit_map[1]) == VK_SUCCESS && *static_cast<unsigned char *>(blit_map[1]) == 0x6d);
+    blit_unmap_memory(device, retained_image_memory[1]);
+    blit_free_memory(device, retained_image_memory[0], nullptr);
+    blit_free_memory(device, retained_image_memory[1], nullptr);
+    destroy_deferred_fence(device, blit_fence, nullptr);
+    render_round = 0;
+    active_command = &command;
+    active_refs = refs;
+    expected_source_offset = expected_destination_offset = 0;
+    expected_copy_bytes = osvgpu_probe_buffer_bytes;
+    backing_pages[0] = saved_blit_backing_pages[0];
+    backing_pages[1] = saved_blit_backing_pages[1];
+    std::puts("PASS deferred image blit retention: images pinned until wait, exact blit readback and fence retirement");
+
     VkDevice other{};
     assert(create_device(physical, &info, nullptr, &other) == VK_SUCCESS && other);
     const auto other_counter = reinterpret_cast<PFN_vkGetSemaphoreCounterValueKHR>(
@@ -676,6 +1217,50 @@ static void test_timeline_host_semaphores(PFN_vkGetInstanceProcAddr gipa,
     wait_info.pValues = values;
     assert(other_wait(other, &wait_info, 0) == VK_ERROR_INITIALIZATION_FAILED);
     destroy_device(other, nullptr);
+    type.semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE;
+    type.initialValue = 0;
+    semaphore_info.pNext = &type;
+    VkSemaphore lost_wait{}, lost_done{};
+    assert(create_semaphore(device, &semaphore_info, nullptr, &lost_wait) == VK_SUCCESS);
+    assert(create_semaphore(device, &semaphore_info, nullptr, &lost_done) == VK_SUCCESS);
+    VkFence lost_command_fence{};
+    assert(create_deferred_fence(device, &deferred_fence_info, nullptr,
+        &lost_command_fence) == VK_SUCCESS);
+    const uint64_t lost_wait_value = 1, lost_signal_value = 1;
+    deferred_command_timeline.waitSemaphoreValueCount = 1;
+    deferred_command_timeline.pWaitSemaphoreValues = &lost_wait_value;
+    deferred_command_timeline.signalSemaphoreValueCount = 1;
+    deferred_command_timeline.pSignalSemaphoreValues = &lost_signal_value;
+    deferred_command_submit.pWaitSemaphores = &lost_wait;
+    deferred_command_submit.pSignalSemaphores = &lost_done;
+    assert(queue_submit(queue, 1, &deferred_command_submit,
+        lost_command_fence) == VK_SUCCESS);
+    assert(osvgpu_vulkan_fixture_pending_occurrences(deferred_command) == 1 &&
+        osvgpu_vulkan_fixture_fence_in_flight(lost_command_fence));
+    render_round = 0;
+    active_command = &command;
+    active_refs = refs;
+    expected_source_offset = expected_destination_offset = 0;
+    expected_copy_bytes = 64;
+    simulate_ranged_copy = true;
+    fail = 'R';
+    signal_info.semaphore = lost_wait;
+    signal_info.value = 1;
+    assert(signal(device, &signal_info) == VK_ERROR_DEVICE_LOST);
+    fail = 0;
+    simulate_ranged_copy = false;
+    assert(osvgpu_vulkan_fixture_pending_occurrences(deferred_command) == 0 &&
+        !osvgpu_vulkan_fixture_fence_in_flight(lost_command_fence));
+    assert(deferred_fence_status(device, lost_command_fence) == VK_ERROR_DEVICE_LOST);
+    render_round = 0;
+    active_command = &command;
+    active_refs = refs;
+    expected_source_offset = expected_destination_offset = 0;
+    expected_copy_bytes = osvgpu_probe_buffer_bytes;
+    destroy_fence(device, lost_command_fence, nullptr);
+    destroy_semaphore(device, lost_wait, nullptr);
+    destroy_semaphore(device, lost_done, nullptr);
+    std::puts("PASS deferred timeline command device loss: pending command and fence cleanup");
     destroy_semaphore(device, first, nullptr);
     destroy_semaphore(device, second, nullptr);
     destroy_device(device, nullptr);
@@ -1195,8 +1780,6 @@ static NTSTATUS APIENTRY create_context(D3DKMT_CREATECONTEXT *args)
     return fail == 'C' ? STATUS_ACCESS_DENIED : STATUS_SUCCESS;
 }
 
-static const void *backing_pages[2];
-
 static void check_backing(unsigned index, DWORD expected)
 {
     MEMORY_BASIC_INFORMATION memory{};
@@ -1321,6 +1904,11 @@ static NTSTATUS APIENTRY close_adapter(const D3DKMT_CLOSEADAPTER *args)
 
 static NTSTATUS APIENTRY render(D3DKMT_RENDER *args)
 {
+    if (timeline_render_release) {
+        assert(InterlockedIncrement(&timeline_render_count) == 1);
+        assert(SetEvent(timeline_render_entered));
+        assert(WaitForSingleObject(timeline_render_release, 30000) == WAIT_OBJECT_0);
+    }
     trace += 'R';
     assert(args->hContext == fixture_context_handle && args->AllocationCount == 2 && !args->PatchLocationCount);
     const D3DKMT_RENDERFLAGS flags{};
@@ -1365,6 +1953,14 @@ static NTSTATUS APIENTRY render(D3DKMT_RENDER *args)
         active_refs = args->pNewAllocationList;
         return STATUS_SUCCESS;
     }
+    if (active_command->source_offset != expected_source_offset ||
+        active_command->destination_offset != expected_destination_offset ||
+        active_command->bytes != expected_copy_bytes)
+        std::printf("render copy got %u/%u/%u expected %u/%u/%u\n",
+            active_command->source_offset, active_command->destination_offset,
+            active_command->bytes, expected_source_offset,
+            expected_destination_offset, expected_copy_bytes);
+    std::fflush(stdout);
     assert(active_command->source_offset == expected_source_offset &&
         active_command->destination_offset == expected_destination_offset &&
         active_command->bytes == expected_copy_bytes);
