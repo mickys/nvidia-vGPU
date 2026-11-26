@@ -1705,6 +1705,21 @@
       "api": "Vulkan",
       "name": "vkCreateComputePipelines",
       "description": "A private WDDM fixture passed strict Windows builds and compiler-backed Wine replay for bounded compute-pipeline lifetime handling. It exercises real shader-module create/destroy, partial batch success, unsupported specialization/base-pipeline inputs, pipeline-allocation failure cleanup, and compiled-program retention after source shader destruction. Compute pipeline and dispatch entry points remain unavailable in the production ICD; the ICD still enumerates zero physical devices. No GPU execution or native completion is qualified."
+    },
+    {
+      "api": "Vulkan",
+      "name": "vkGetPhysicalDeviceProperties2",
+      "description": "Private WDDM fixture only: internal fixture wrappers exercised host-image-copy property, format-property, and image-format performance-query chains, plus typed and image-to-image copy validation. It checked GENERAL and transfer-specific layouts, HOST_TRANSFER usage rules, reported layout arrays, and copied data. Strict production ICD, WDDM fixture, direct ICD and compiler-backed fixture builds passed with -Wall -Wextra -Werror; direct, WDDM and compiler-backed private Wine fixture replays exited zero. Production device discovery remains zero and host-copy entry points/extensions remain unadvertised. No public host-copy capability, native GPU or guest qualification is established. Public status remains Unassessed."
+    },
+    {
+      "api": "Vulkan",
+      "name": "vkGetPhysicalDeviceFormatProperties2",
+      "description": "Private WDDM fixture only: internal fixture wrappers exercised host-image-copy property, format-property, and image-format performance-query chains, plus typed and image-to-image copy validation. It checked GENERAL and transfer-specific layouts, HOST_TRANSFER usage rules, reported layout arrays, and copied data. Strict production ICD, WDDM fixture, direct ICD and compiler-backed fixture builds passed with -Wall -Wextra -Werror; direct, WDDM and compiler-backed private Wine fixture replays exited zero. Production device discovery remains zero and host-copy entry points/extensions remain unadvertised. No public host-copy capability, native GPU or guest qualification is established. The R8 linear feature result came from a fixture-only internal wrapper. Public status remains Unassessed."
+    },
+    {
+      "api": "Vulkan",
+      "name": "vkGetPhysicalDeviceImageFormatProperties2",
+      "description": "Private WDDM fixture only: internal fixture wrappers exercised host-image-copy property, format-property, and image-format performance-query chains, plus typed and image-to-image copy validation. It checked GENERAL and transfer-specific layouts, HOST_TRANSFER usage rules, reported layout arrays, and copied data. Strict production ICD, WDDM fixture, direct ICD and compiler-backed fixture builds passed with -Wall -Wextra -Werror; direct, WDDM and compiler-backed private Wine fixture replays exited zero. Production device discovery remains zero and host-copy entry points/extensions remain unadvertised. No public host-copy capability, native GPU or guest qualification is established. Device-performance results were produced by fixture-only internal wrappers. Public status remains Unassessed."
     }
   ]
 }
