@@ -902,8 +902,8 @@ static void test_timeline_host_semaphores(PFN_vkGetInstanceProcAddr gipa,
         VK_ERROR_INITIALIZATION_FAILED);
     mixed_timeline.signalSemaphoreValueCount = 2;
     osvgpu_vulkan_fixture_fail_timeline_snapshot_allocation_after(-1);
-    assert(queue_submit(queue, 1, &submit, VK_NULL_HANDLE) ==
-        VK_ERROR_INITIALIZATION_FAILED);
+    assert(queue_submit(queue, 1, &submit, VK_NULL_HANDLE) == VK_SUCCESS);
+    assert(get_counter(device, first, &value) == VK_SUCCESS && value == 12);
 
     // Put each unused binary value on an inaccessible page. Any read of it
     // faults; the timeline value occupies the next, readable page.
@@ -938,9 +938,14 @@ static void test_timeline_host_semaphores(PFN_vkGetInstanceProcAddr gipa,
     observed_wait_source = wait_guarded;
     observed_signal_source = signal_guarded;
     osvgpu_vulkan_fixture_timeline_observer(observe_timeline_snapshot);
-    assert(queue_submit(queue, 1, &observed_submit, VK_NULL_HANDLE) == VK_ERROR_INITIALIZATION_FAILED);
+    assert(queue_submit(queue, 1, &observed_submit, VK_NULL_HANDLE) == VK_SUCCESS);
     osvgpu_vulkan_fixture_timeline_observer(nullptr);
-    assert(observed_snapshots == 1 && osvgpu_vulkan_fixture_timeline_live_arrays() == 0);
+    assert(observed_snapshots == 1 && osvgpu_vulkan_fixture_timeline_live_arrays() == 2);
+    signal_info.semaphore = first;
+    signal_info.value = 41;
+    assert(signal(device, &signal_info) == VK_SUCCESS);
+    assert(get_counter(device, first, &value) == VK_SUCCESS && value == 73);
+    assert(osvgpu_vulkan_fixture_timeline_live_arrays() == 0);
     assert(VirtualFree(wait_pages, 0, MEM_RELEASE));
     assert(VirtualFree(signal_pages, 0, MEM_RELEASE));
 
@@ -970,7 +975,8 @@ static void test_timeline_host_semaphores(PFN_vkGetInstanceProcAddr gipa,
     future_wait.sType = VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO;
     VkSemaphore mixed_waits[] = { binary, first };
     VkPipelineStageFlags mixed_stages[] = { transfer_stage, transfer_stage };
-    uint64_t mixed_wait_values[] = { UINT64_MAX, unresolved_value };
+    const uint64_t future_wait_value = 500;
+    uint64_t mixed_wait_values[] = { UINT64_MAX, future_wait_value };
     future_wait.waitSemaphoreValueCount = 2;
     future_wait.pWaitSemaphoreValues = mixed_wait_values;
     submit = {};
@@ -988,8 +994,14 @@ static void test_timeline_host_semaphores(PFN_vkGetInstanceProcAddr gipa,
     assert(queue_submit(queue, 1, &submit, VK_NULL_HANDLE) ==
         VK_ERROR_OUT_OF_HOST_MEMORY);
     osvgpu_vulkan_fixture_fail_timeline_snapshot_allocation_after(-1);
-    assert(queue_submit(queue, 1, &submit, VK_NULL_HANDLE) ==
-        VK_ERROR_INITIALIZATION_FAILED && GetTickCount64() - submit_start < 1000);
+    assert(queue_submit(queue, 1, &submit, VK_NULL_HANDLE) == VK_SUCCESS &&
+        GetTickCount64() - submit_start < 1000);
+    assert(osvgpu_vulkan_fixture_timeline_live_arrays() > 0);
+    signal_info.semaphore = first;
+    signal_info.value = future_wait_value;
+    assert(signal(device, &signal_info) == VK_SUCCESS);
+    assert(get_counter(device, first, &value) == VK_SUCCESS && value == future_wait_value &&
+        osvgpu_vulkan_fixture_timeline_live_arrays() == 0);
     destroy_semaphore(device, binary, nullptr);
 
     const auto create_fence = reinterpret_cast<PFN_vkCreateFence>(gdpa(device, "vkCreateFence"));
@@ -1057,6 +1069,72 @@ static void test_timeline_host_semaphores(PFN_vkGetInstanceProcAddr gipa,
     destroy_fence(device, following_fence, nullptr);
     destroy_fence(device, deferred_fence, nullptr);
     std::puts("PASS fixture timeline FIFO: same-thread signal, owned values and fence retirement");
+
+    // Mixed binary/timeline submits use the same FIFO. A preceding binary
+    // signal is projected for validation, then consumed when the later batch
+    // becomes ready after a same-thread host timeline signal.
+    type.semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE;
+    type.initialValue = 0;
+    semaphore_info.pNext = &type;
+    VkSemaphore mixed_gate{};
+    assert(create_semaphore(device, &semaphore_info, nullptr, &mixed_gate) == VK_SUCCESS);
+    type.semaphoreType = VK_SEMAPHORE_TYPE_BINARY;
+    semaphore_info.pNext = nullptr;
+    VkSemaphore fifo_binary{};
+    assert(create_semaphore(device, &semaphore_info, nullptr, &fifo_binary) == VK_SUCCESS);
+    VkFence mixed_fence{};
+    assert(create_fence(device, &fence_info, nullptr, &mixed_fence) == VK_SUCCESS);
+    for (uint32_t i = 0; i < 64; ++i) deferred_destination[i] = 0xa5;
+    VkSubmitInfo mixed_batches[2]{};
+    mixed_batches[0].sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+    mixed_batches[0].signalSemaphoreCount = 1;
+    mixed_batches[0].pSignalSemaphores = &fifo_binary;
+    VkSemaphore mixed_fifo_waits[] = { fifo_binary, mixed_gate };
+    VkPipelineStageFlags mixed_fifo_stages[] = { transfer_stage, transfer_stage };
+    uint64_t mixed_fifo_values[] = { UINT64_MAX, 1 };
+    VkTimelineSemaphoreSubmitInfo mixed_fifo_info{};
+    mixed_fifo_info.sType = VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO;
+    mixed_fifo_info.waitSemaphoreValueCount = 2;
+    mixed_fifo_info.pWaitSemaphoreValues = mixed_fifo_values;
+    mixed_batches[1].sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+    mixed_batches[1].pNext = &mixed_fifo_info;
+    mixed_batches[1].waitSemaphoreCount = 2;
+    mixed_batches[1].pWaitSemaphores = mixed_fifo_waits;
+    mixed_batches[1].pWaitDstStageMask = mixed_fifo_stages;
+    mixed_batches[1].commandBufferCount = 1;
+    mixed_batches[1].pCommandBuffers = &deferred_command;
+    assert(queue_submit(queue, 2, mixed_batches, mixed_fence) == VK_SUCCESS);
+    assert(fence_status(device, mixed_fence) == VK_NOT_READY);
+    for (uint32_t i = 0; i < 64; ++i) assert(deferred_destination[i] == 0xa5);
+    const auto mixed_pending_arrays = osvgpu_vulkan_fixture_timeline_live_arrays();
+    assert(mixed_pending_arrays > 0);
+    assert(queue_submit(queue, 1, &mixed_batches[1], VK_NULL_HANDLE) ==
+        VK_ERROR_INITIALIZATION_FAILED);
+    assert(fence_status(device, mixed_fence) == VK_NOT_READY &&
+        osvgpu_vulkan_fixture_timeline_live_arrays() == mixed_pending_arrays);
+    active_command = &command;
+    active_refs = refs;
+    expected_source_offset = expected_destination_offset = 0;
+    expected_copy_bytes = 64;
+    simulate_ranged_copy = true;
+    signal_info.semaphore = mixed_gate;
+    signal_info.value = 1;
+    assert(signal(device, &signal_info) == VK_SUCCESS);
+    simulate_ranged_copy = false;
+    assert(fence_status(device, mixed_fence) == VK_SUCCESS);
+    assert(std::memcmp(deferred_destination, deferred_source, 64) == 0);
+    VkSubmitInfo consumed_binary_wait{};
+    consumed_binary_wait.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+    consumed_binary_wait.waitSemaphoreCount = 1;
+    consumed_binary_wait.pWaitSemaphores = &fifo_binary;
+    consumed_binary_wait.pWaitDstStageMask = &transfer_stage;
+    assert(queue_submit(queue, 1, &consumed_binary_wait, VK_NULL_HANDLE) ==
+        VK_ERROR_INITIALIZATION_FAILED);
+    assert(osvgpu_vulkan_fixture_timeline_live_arrays() == 0);
+    destroy_fence(device, mixed_fence, nullptr);
+    destroy_semaphore(device, fifo_binary, nullptr);
+    destroy_semaphore(device, mixed_gate, nullptr);
+    std::puts("PASS fixture mixed binary/timeline FIFO: projected reservations, execution consumption, rollback and fence retirement");
 
     // A deferred blit must retain both image objects and their bound storage
     // until the timeline wait resolves or device teardown retires the queue.

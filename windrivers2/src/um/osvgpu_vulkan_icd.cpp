@@ -4274,12 +4274,14 @@ static uint64_t next_queued_timeline_signal(VkDevice device, VkSemaphore semapho
 
 static bool timeline_semaphore_pending(VkDevice device, VkSemaphore semaphore)
 {
-    if (next_queued_timeline_signal(device, semaphore)) return true;
+    if (semaphore->timeline && next_queued_timeline_signal(device, semaphore)) return true;
     for (auto *entry = device->timeline_head; entry; entry = entry->timeline_next) {
         for (uint32_t i = entry->timeline_cursor; i < entry->inputs.initialized; ++i) {
             const auto &batch = entry->inputs.batches[i];
             for (uint32_t j = 0; j < batch.waitSemaphoreCount; ++j)
                 if (batch.pWaitSemaphores[j] == semaphore) return true;
+            for (uint32_t j = 0; j < batch.signalSemaphoreCount; ++j)
+                if (batch.pSignalSemaphores[j] == semaphore) return true;
         }
     }
     return false;
@@ -4302,7 +4304,7 @@ static void retire_timeline_front(VkDevice device, bool completed)
     WakeAllConditionVariable(&device->sync_changed);
 }
 
-static bool timeline_only_submit(VkDevice device, uint32_t count, const VkSubmitInfo *submits)
+static bool timeline_fifo_submit(VkDevice device, uint32_t count, const VkSubmitInfo *submits)
 {
     if (!device->timeline_semaphore_enabled || !count) return false;
     bool has_timeline = false;
@@ -4313,15 +4315,15 @@ static bool timeline_only_submit(VkDevice device, uint32_t count, const VkSubmit
             (batch.signalSemaphoreCount && !batch.pSignalSemaphores)) return false;
         for (uint32_t j = 0; j < batch.waitSemaphoreCount; ++j) {
             const auto *sem = find_semaphore(device, batch.pWaitSemaphores[j]);
-            if (!sem || !sem->timeline) return false;
-            has_timeline = true;
+            if (!sem) return false;
+            has_timeline = has_timeline || sem->timeline;
         }
         for (uint32_t j = 0; j < batch.commandBufferCount; ++j)
             if (!batch.pCommandBuffers[j]) return false;
         for (uint32_t j = 0; j < batch.signalSemaphoreCount; ++j) {
             const auto *sem = find_semaphore(device, batch.pSignalSemaphores[j]);
-            if (!sem || !sem->timeline) return false;
-            has_timeline = true;
+            if (!sem) return false;
+            has_timeline = has_timeline || sem->timeline;
         }
     }
     return has_timeline;
@@ -4353,13 +4355,32 @@ static uint64_t timeline_predecessor_limit(const osvgpu_submission &entry, uint3
         const auto &batch = entry.inputs.batches[i];
         // The host must be able to satisfy a predecessor wait before this signal.
         for (uint32_t j = 0; j < batch.waitSemaphoreCount; ++j)
-            if (batch.pWaitSemaphores[j] == semaphore)
+            if (batch.pWaitSemaphores[j] == semaphore && semaphore->timeline)
                 value = std::max(value, values->wait_values[j]);
         for (uint32_t j = 0; j < batch.signalSemaphoreCount; ++j)
-            if (batch.pSignalSemaphores[j] == semaphore)
+            if (batch.pSignalSemaphores[j] == semaphore && semaphore->timeline)
                 value = std::max(value, values->signal_values[j]);
     }
     return value;
+}
+
+static bool projected_binary_state(VkDevice device, VkSemaphore semaphore,
+    const osvgpu_submission *candidate, uint32_t candidate_batches)
+{
+    bool state = semaphore->signaled;
+    auto apply = [&](const osvgpu_submission &submission, uint32_t first, uint32_t limit) {
+        for (uint32_t i = first; i < limit; ++i) {
+            const auto &batch = submission.inputs.batches[i];
+            for (uint32_t j = 0; j < batch.waitSemaphoreCount; ++j)
+                if (batch.pWaitSemaphores[j] == semaphore) state = false;
+            for (uint32_t j = 0; j < batch.signalSemaphoreCount; ++j)
+                if (batch.pSignalSemaphores[j] == semaphore) state = true;
+        }
+    };
+    for (auto *pending = device->timeline_head; pending; pending = pending->timeline_next)
+        apply(*pending, pending->timeline_cursor, pending->inputs.initialized);
+    if (candidate) apply(*candidate, 0, candidate_batches);
+    return state;
 }
 
 static VkResult enqueue_timeline_submit(VkDevice device, uint32_t count,
@@ -4376,13 +4397,37 @@ static VkResult enqueue_timeline_submit(VkDevice device, uint32_t count,
         result = snapshot_timeline_submit_values(device, *entry, i, true);
         if (result != VK_SUCCESS) break;
         const auto *values = timeline_batch_values(*entry, i);
-        if (!values && (batch.waitSemaphoreCount || batch.signalSemaphoreCount)) {
-            result = VK_ERROR_INITIALIZATION_FAILED;
-            break;
-        }
+        for (uint32_t j = 0; j < batch.waitSemaphoreCount; ++j)
+            if (!batch.pWaitSemaphores[j] || batch.pWaitSemaphores[j]->owner != device ||
+                (batch.pWaitSemaphores[j]->timeline && (!values || !values->wait_values)))
+                result = VK_ERROR_INITIALIZATION_FAILED;
+        for (uint32_t j = 0; result == VK_SUCCESS && j < batch.signalSemaphoreCount; ++j)
+            if (!batch.pSignalSemaphores[j] || batch.pSignalSemaphores[j]->owner != device ||
+                (batch.pSignalSemaphores[j]->timeline && (!values || !values->signal_values)))
+                result = VK_ERROR_INITIALIZATION_FAILED;
         for (uint32_t j = 0; j < batch.waitSemaphoreCount; ++j)
             if (!transfer_wait_stage_mask_valid(batch.pWaitDstStageMask[j]))
                 result = VK_ERROR_INITIALIZATION_FAILED;
+        for (uint32_t j = 0; result == VK_SUCCESS && j < batch.waitSemaphoreCount; ++j) {
+            VkSemaphore sem = batch.pWaitSemaphores[j];
+            if (sem->timeline) continue;
+            if (!projected_binary_state(device, sem, entry, i)) {
+                // Signals earlier in this same batch are not visible to waits.
+                result = VK_ERROR_INITIALIZATION_FAILED;
+            }
+            for (uint32_t k = 0; k < j; ++k)
+                if (batch.pWaitSemaphores[k] == sem) result = VK_ERROR_INITIALIZATION_FAILED;
+        }
+        for (uint32_t j = 0; result == VK_SUCCESS && j < batch.signalSemaphoreCount; ++j) {
+            VkSemaphore sem = batch.pSignalSemaphores[j];
+            if (sem->timeline) continue;
+            bool projected = projected_binary_state(device, sem, entry, i);
+            for (uint32_t k = 0; k < batch.waitSemaphoreCount; ++k)
+                if (batch.pWaitSemaphores[k] == sem) projected = false;
+            for (uint32_t k = 0; k < j; ++k)
+                if (batch.pSignalSemaphores[k] == sem) projected = true;
+            if (projected) result = VK_ERROR_INITIALIZATION_FAILED;
+        }
         for (uint32_t j = 0; result == VK_SUCCESS && j < batch.commandBufferCount; ++j) {
             VkCommandBuffer buffer = batch.pCommandBuffers[j];
             if (!buffer || !buffer->live || buffer->owner != device || !buffer->pool ||
@@ -4401,6 +4446,7 @@ static VkResult enqueue_timeline_submit(VkDevice device, uint32_t count,
         }
         for (uint32_t j = 0; result == VK_SUCCESS && j < batch.signalSemaphoreCount; ++j) {
             VkSemaphore sem = batch.pSignalSemaphores[j];
+            if (!sem->timeline) continue;
             uint64_t limit = sem->value;
             for (auto *pending = device->timeline_head; pending; pending = pending->timeline_next)
                 limit = timeline_predecessor_limit(*pending, pending->inputs.initialized, sem, limit);
@@ -9444,12 +9490,22 @@ static void progress_timeline_queue(VkDevice device)
         auto &batch = entry->inputs.batches[i];
         const auto *values = timeline_batch_values(*entry, i);
         bool ready = true;
-        for (uint32_t j = 0; j < batch.waitSemaphoreCount; ++j)
-            if (batch.pWaitSemaphores[j]->value < values->wait_values[j]) ready = false;
+        for (uint32_t j = 0; j < batch.waitSemaphoreCount; ++j) {
+            VkSemaphore semaphore = batch.pWaitSemaphores[j];
+            if (semaphore->timeline) {
+                const uint64_t wait_value = values ? values->wait_values[j] : 0;
+                if (semaphore->value < wait_value) ready = false;
+            } else if (!semaphore->signaled) ready = false;
+        }
         if (!ready) {
             WakeAllConditionVariable(&device->sync_changed);
             return;
         }
+
+        // Binary waits are consumed only when their FIFO batch becomes ready.
+        for (uint32_t j = 0; j < batch.waitSemaphoreCount; ++j)
+            if (!batch.pWaitSemaphores[j]->timeline)
+                batch.pWaitSemaphores[j]->signaled = false;
 
         if (batch.commandBufferCount) {
             device->queue_busy = true;
@@ -9471,8 +9527,12 @@ static void progress_timeline_queue(VkDevice device)
             WakeAllConditionVariable(&device->sync_changed);
             continue;
         }
-        for (uint32_t j = 0; j < batch.signalSemaphoreCount; ++j)
-            batch.pSignalSemaphores[j]->value = values->signal_values[j];
+        for (uint32_t j = 0; j < batch.signalSemaphoreCount; ++j) {
+            VkSemaphore semaphore = batch.pSignalSemaphores[j];
+            if (semaphore->timeline)
+                semaphore->value = values->signal_values[j];
+            else semaphore->signaled = true;
+        }
         ++entry->timeline_cursor;
         WakeAllConditionVariable(&device->sync_changed);
     }
@@ -9839,7 +9899,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL queue_submit(VkQueue queue, uint32_t count
         return VK_ERROR_INITIALIZATION_FAILED;
     }
 #ifdef OSVGPU_WDDM_FIXTURE
-    if (timeline_only_submit(device, count, submits)) {
+    if (timeline_fifo_submit(device, count, submits)) {
         const bool owns_timeline_progress = !device->queue_busy &&
             !device->timeline_progressing;
         const VkResult result = enqueue_timeline_submit(device, count, submits, fence);
