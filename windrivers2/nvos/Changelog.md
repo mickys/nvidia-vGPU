@@ -1,3 +1,23 @@
+## Vulkan · push descriptor layout compatibility fixture
+
+Commit timestamp: 2026-11-26T10:01:35+02:00 · evidence-only update for code commit `9c1884c5`
+
+The current-source WDDM synthetic fixture passed an ordinary `vkCmdBindDescriptorSets` compatibility check against an otherwise matching push-enabled pipeline layout after recording a `vkCmdPushDescriptorSetKHR` write. The independently reviewed negative control removed the compatibility guard and failed at the expected end-command-buffer assertion.
+
+The `vkCmdBindDescriptorSets` catalog row remains Blocked because the ICD exposes zero physical devices. Evidence is limited to fixture recording and ordinary bind rejection. Shader consumption, native qualification, production feature exposure, and GPU behavior are not established.
+
+Approved patch SHA-256 `092a344bcde7ebd87e681393abd6b0ac1230cea8b7f20f14cea6c6023045802a`; code commit `9c1884c5`. Independent review: `vulkan-review-push-descriptor-092a344b` (approved). Strict production ICD, WDDM fixture, and direct ICD builds passed. Both private Wine fixture replays exited zero. Run: `/root/.t3/worktrees/vgpu-drivers/tmp/runs/merger/sprint-push-descriptor-merge-01`.
+
+## Vulkan · push descriptor layout compatibility fixture
+
+Commit timestamp: 2026-11-26T10:00:00+02:00 · evidence-only documentation update
+
+The current-source WDDM synthetic fixture passed an ordinary `vkCmdBindDescriptorSets` compatibility check against an otherwise matching push-enabled pipeline layout after recording a `vkCmdPushDescriptorSetKHR` write. The independently reviewed negative control removed the compatibility guard and failed at the expected end-command-buffer assertion.
+
+The `vkCmdBindDescriptorSets` catalog row remains Blocked because the ICD exposes zero physical devices. Evidence is limited to fixture recording and ordinary bind rejection. Shader consumption, native qualification, production feature exposure, and GPU behavior are not established.
+
+Approved patch SHA-256 `092a344bcde7ebd87e681393abd6b0ac1230cea8b7f20f14cea6c6023045802a`; code commit `9c1884c5`. Independent review: `vulkan-review-push-descriptor-092a344b` (approved). Strict production ICD, WDDM fixture, and direct ICD builds passed. Both private Wine fixture replays exited zero. Run: `/root/.t3/worktrees/vgpu-drivers/tmp/runs/merger/sprint-push-descriptor-merge-01`.
+
 ## Vulkan · secondary descriptor dependency validation
 
 Normalized UTC code commit timestamp: 2026-11-26T07:43:02Z · `8b42d379` · fixture-only evidence update
