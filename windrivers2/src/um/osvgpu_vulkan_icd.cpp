@@ -349,7 +349,9 @@ struct VkSemaphore_T {
     VkDevice_T *owner;
     VkSemaphore_T *next;
     VkAllocationCallbacks allocator;
+    bool timeline;
     bool signaled;
+    uint64_t value;
     bool reserved;
     bool planning;
     bool planned_signaled;
@@ -530,6 +532,8 @@ struct VkDevice_T {
     bool maintenance1_enabled;
     bool bind_memory2_enabled;
     bool memory_requirements2_enabled;
+    bool timeline_semaphore_extension_enabled;
+    bool timeline_semaphore_enabled;
     SRWLOCK sync_lock;
     CONDITION_VARIABLE sync_changed;
     bool queue_busy;
@@ -2651,19 +2655,31 @@ static VKAPI_ATTR VkResult VKAPI_CALL enumerate_device_extensions(
     if (!count) return VK_ERROR_INITIALIZATION_FAILED;
     if (layer) return VK_ERROR_LAYER_NOT_PRESENT;
     if (!physical) return VK_ERROR_INITIALIZATION_FAILED;
-    constexpr uint32_t extension_count = 4;
+    constexpr uint32_t extension_count = 4
+#ifdef OSVGPU_WDDM_FIXTURE
+        + 1
+#endif
+        ;
     if (!out) {
         *count = extension_count;
         return VK_SUCCESS;
     }
     const uint32_t capacity = *count;
     const uint32_t written = capacity < extension_count ? capacity : extension_count;
-    const char *names[] = { VK_KHR_MAINTENANCE1_EXTENSION_NAME,
-        VK_KHR_BIND_MEMORY_2_EXTENSION_NAME, VK_KHR_GET_MEMORY_REQUIREMENTS_2_EXTENSION_NAME,
-        VK_EXT_TOOLING_INFO_EXTENSION_NAME };
     const uint32_t versions[] = { VK_KHR_MAINTENANCE1_SPEC_VERSION,
         VK_KHR_BIND_MEMORY_2_SPEC_VERSION, VK_KHR_GET_MEMORY_REQUIREMENTS_2_SPEC_VERSION,
-        VK_EXT_TOOLING_INFO_SPEC_VERSION };
+        VK_EXT_TOOLING_INFO_SPEC_VERSION
+#ifdef OSVGPU_WDDM_FIXTURE
+        , VK_KHR_TIMELINE_SEMAPHORE_SPEC_VERSION
+#endif
+    };
+    const char *names[] = { VK_KHR_MAINTENANCE1_EXTENSION_NAME,
+        VK_KHR_BIND_MEMORY_2_EXTENSION_NAME, VK_KHR_GET_MEMORY_REQUIREMENTS_2_EXTENSION_NAME,
+        VK_EXT_TOOLING_INFO_EXTENSION_NAME
+#ifdef OSVGPU_WDDM_FIXTURE
+        , VK_KHR_TIMELINE_SEMAPHORE_EXTENSION_NAME
+#endif
+    };
     for (uint32_t i = 0; i < written; ++i) {
         out[i] = {};
         std::strcpy(out[i].extensionName, names[i]);
@@ -2886,12 +2902,36 @@ static VKAPI_ATTR VkResult VKAPI_CALL create_semaphore(VkDevice device,
     if (!out) return VK_ERROR_INITIALIZATION_FAILED;
     *out = VK_NULL_HANDLE;
     if (!device || !info || info->sType != VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO ||
-        info->pNext || info->flags || !valid_object_allocator(allocator))
+        info->flags || !valid_object_allocator(allocator))
         return VK_ERROR_INITIALIZATION_FAILED;
+    bool timeline = false;
+    uint64_t initial_value = 0;
+    if (info->pNext) {
+#ifdef OSVGPU_WDDM_FIXTURE
+        const auto *type = static_cast<const VkSemaphoreTypeCreateInfo *>(info->pNext);
+        if (type->sType != VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO ||
+            type->pNext || (type->semaphoreType != VK_SEMAPHORE_TYPE_BINARY &&
+            type->semaphoreType != VK_SEMAPHORE_TYPE_TIMELINE))
+            return VK_ERROR_INITIALIZATION_FAILED;
+        timeline = type->semaphoreType == VK_SEMAPHORE_TYPE_TIMELINE;
+        initial_value = type->initialValue;
+        if (!device->timeline_semaphore_extension_enabled)
+            return VK_ERROR_EXTENSION_NOT_PRESENT;
+        if (timeline && !device->timeline_semaphore_enabled)
+            return VK_ERROR_FEATURE_NOT_PRESENT;
+        if (!timeline && initial_value)
+            return VK_ERROR_VALIDATION_FAILED;
+#else
+        return VK_ERROR_INITIALIZATION_FAILED;
+#endif
+    }
     auto *semaphore = allocate_vulkan_object<VkSemaphore_T>(allocator,
         VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
     if (!semaphore) return VK_ERROR_OUT_OF_HOST_MEMORY;
     semaphore->owner = device;
+    semaphore->timeline = timeline;
+    semaphore->value = initial_value;
+    semaphore->signaled = false;
     if (allocator) semaphore->allocator = *allocator;
     AcquireSRWLockExclusive(&device->sync_lock);
     semaphore->next = device->semaphores;
@@ -2900,6 +2940,141 @@ static VKAPI_ATTR VkResult VKAPI_CALL create_semaphore(VkDevice device,
     *out = semaphore;
     return VK_SUCCESS;
 }
+
+#ifdef OSVGPU_WDDM_FIXTURE
+static VKAPI_ATTR VkResult VKAPI_CALL get_semaphore_counter_value(
+    VkDevice device, VkSemaphore semaphore, uint64_t *value)
+{
+    if (!value) return VK_ERROR_INITIALIZATION_FAILED;
+    *value = 0;
+    if (!device || !semaphore) return VK_ERROR_INITIALIZATION_FAILED;
+    AcquireSRWLockShared(&device->sync_lock);
+    VkSemaphore found = find_semaphore(device, semaphore);
+    const VkResult result = !found || !found->timeline ?
+        VK_ERROR_INITIALIZATION_FAILED : device->lost ? VK_ERROR_DEVICE_LOST : VK_SUCCESS;
+    if (result == VK_SUCCESS) *value = found->value;
+    ReleaseSRWLockShared(&device->sync_lock);
+    return result;
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL signal_semaphore(
+    VkDevice device, const VkSemaphoreSignalInfo *info)
+{
+    if (!device || !info || info->sType != VK_STRUCTURE_TYPE_SEMAPHORE_SIGNAL_INFO ||
+        info->pNext || !info->semaphore)
+        return VK_ERROR_INITIALIZATION_FAILED;
+    AcquireSRWLockExclusive(&device->sync_lock);
+    VkSemaphore found = find_semaphore(device, info->semaphore);
+    if (!found || !found->timeline || found->reserved) {
+        ReleaseSRWLockExclusive(&device->sync_lock);
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    if (device->lost) {
+        ReleaseSRWLockExclusive(&device->sync_lock);
+        return VK_ERROR_DEVICE_LOST;
+    }
+    if (info->value <= found->value) {
+        ReleaseSRWLockExclusive(&device->sync_lock);
+        return VK_ERROR_VALIDATION_FAILED;
+    }
+    found->value = info->value;
+    WakeAllConditionVariable(&device->sync_changed);
+    ReleaseSRWLockExclusive(&device->sync_lock);
+    return VK_SUCCESS;
+}
+
+static bool timeline_wait_condition(VkDevice device, const VkSemaphoreWaitInfo *info,
+    bool wait_all)
+{
+    uint32_t reached = 0;
+    for (uint32_t i = 0; i < info->semaphoreCount; ++i) {
+        VkSemaphore semaphore = find_semaphore(device, info->pSemaphores[i]);
+        if (semaphore->value >= info->pValues[i]) ++reached;
+    }
+    return wait_all ? reached == info->semaphoreCount : reached != 0;
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL wait_semaphores(VkDevice device,
+    const VkSemaphoreWaitInfo *info, uint64_t timeout_ns)
+{
+    if (!device || !info || info->sType != VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO ||
+        info->pNext || !info->semaphoreCount || !info->pSemaphores || !info->pValues ||
+        (info->flags & ~VK_SEMAPHORE_WAIT_ANY_BIT))
+        return VK_ERROR_INITIALIZATION_FAILED;
+    const bool wait_all = (info->flags & VK_SEMAPHORE_WAIT_ANY_BIT) == 0;
+    AcquireSRWLockExclusive(&device->sync_lock);
+    for (uint32_t i = 0; i < info->semaphoreCount; ++i) {
+        VkSemaphore semaphore = find_semaphore(device, info->pSemaphores[i]);
+        if (!semaphore || !semaphore->timeline) {
+            ReleaseSRWLockExclusive(&device->sync_lock);
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
+        for (uint32_t j = 0; j < i; ++j) {
+            if (info->pSemaphores[j] == info->pSemaphores[i]) {
+                ReleaseSRWLockExclusive(&device->sync_lock);
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
+        }
+    }
+    if (timeline_wait_condition(device, info, wait_all)) {
+        ReleaseSRWLockExclusive(&device->sync_lock);
+        return VK_SUCCESS;
+    }
+    if (device->lost) {
+        ReleaseSRWLockExclusive(&device->sync_lock);
+        return VK_ERROR_DEVICE_LOST;
+    }
+    if (!timeout_ns) {
+        ReleaseSRWLockExclusive(&device->sync_lock);
+        return VK_TIMEOUT;
+    }
+    const bool infinite = timeout_ns == UINT64_MAX;
+    const ULONGLONG start_ms = GetTickCount64();
+    for (;;) {
+        DWORD wait_ms = INFINITE;
+        if (!infinite) {
+            const ULONGLONG elapsed_ms = GetTickCount64() - start_ms;
+            if (elapsed_ms > timeout_ns / 1000000ull) {
+                ReleaseSRWLockExclusive(&device->sync_lock);
+                return VK_TIMEOUT;
+            }
+            const uint64_t elapsed_ns = static_cast<uint64_t>(elapsed_ms) * 1000000ull;
+            const uint64_t remaining_ns = timeout_ns - elapsed_ns;
+            if (!remaining_ns) {
+                ReleaseSRWLockExclusive(&device->sync_lock);
+                return VK_TIMEOUT;
+            }
+            uint64_t remaining_ms = remaining_ns / 1000000ull +
+                ((remaining_ns % 1000000ull) != 0);
+            if (remaining_ms >= INFINITE) remaining_ms = INFINITE - 1u;
+            wait_ms = static_cast<DWORD>(remaining_ms);
+        }
+        const BOOL awakened = SleepConditionVariableSRW(&device->sync_changed,
+            &device->sync_lock, wait_ms, 0);
+        const DWORD error = awakened ? ERROR_SUCCESS : GetLastError();
+        if (!awakened && error != ERROR_TIMEOUT) {
+            ReleaseSRWLockExclusive(&device->sync_lock);
+            return VK_ERROR_UNKNOWN;
+        }
+        if (timeline_wait_condition(device, info, wait_all)) {
+            ReleaseSRWLockExclusive(&device->sync_lock);
+            return VK_SUCCESS;
+        }
+        if (device->lost) {
+            ReleaseSRWLockExclusive(&device->sync_lock);
+            return VK_ERROR_DEVICE_LOST;
+        }
+        if (!awakened && !infinite) {
+            const ULONGLONG elapsed_ms = GetTickCount64() - start_ms;
+            if (elapsed_ms > timeout_ns / 1000000ull ||
+                static_cast<uint64_t>(elapsed_ms) * 1000000ull >= timeout_ns) {
+                ReleaseSRWLockExclusive(&device->sync_lock);
+                return VK_TIMEOUT;
+            }
+        }
+    }
+}
+#endif
 
 static VKAPI_ATTR void VKAPI_CALL destroy_semaphore(VkDevice device,
     VkSemaphore semaphore, const VkAllocationCallbacks *)
@@ -3584,7 +3759,9 @@ static bool reserve_planned_semaphore(VkDevice device, VkSemaphore handle,
     VkSemaphore &semaphore)
 {
     semaphore = find_semaphore(device, handle);
-    if (!semaphore) return false;
+    // Queue timeline signaling is intentionally unsupported until queue
+    // ordering and completion semantics are qualified.
+    if (!semaphore || semaphore->timeline) return false;
     if (!semaphore->reserved) {
         semaphore->reserved = true;
         semaphore->planning = true;
@@ -7072,7 +7249,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL create_device(
 #ifdef _WIN32
     if (!physical || !physical->instance ||
         !owns_physical(physical) ||
-        !info || info->sType != VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO || info->pNext ||
+        !info || info->sType != VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO ||
         info->flags || info->enabledLayerCount ||
         info->queueCreateInfoCount != 1 || !info->pQueueCreateInfos ||
         (info->enabledExtensionCount && !info->ppEnabledExtensionNames))
@@ -7081,6 +7258,24 @@ static VKAPI_ATTR VkResult VKAPI_CALL create_device(
     bool bind_memory2_enabled = false;
     bool memory_requirements2_enabled = false;
     bool tooling_info_enabled = false;
+#ifdef OSVGPU_WDDM_FIXTURE
+    bool timeline_extension_enabled = false;
+    bool timeline_feature_present = false;
+    bool timeline_feature_enabled = false;
+    for (auto *feature = static_cast<const VkBaseInStructure *>(info->pNext);
+         feature; feature = feature->pNext) {
+        if (feature->sType != VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES ||
+            timeline_feature_present)
+            return VK_ERROR_FEATURE_NOT_PRESENT;
+        const auto *timeline = reinterpret_cast<const VkPhysicalDeviceTimelineSemaphoreFeatures *>(feature);
+        timeline_feature_present = true;
+        timeline_feature_enabled = timeline->timelineSemaphore == VK_TRUE;
+        if (timeline->timelineSemaphore != VK_TRUE && timeline->timelineSemaphore != VK_FALSE)
+            return VK_ERROR_FEATURE_NOT_PRESENT;
+    }
+#else
+    if (info->pNext) return VK_ERROR_INITIALIZATION_FAILED;
+#endif
     for (uint32_t i = 0; i < info->enabledExtensionCount; ++i) {
         const char *extension = info->ppEnabledExtensionNames[i];
         if (!extension) return VK_ERROR_INITIALIZATION_FAILED;
@@ -7093,10 +7288,20 @@ static VKAPI_ATTR VkResult VKAPI_CALL create_device(
             enabled = &memory_requirements2_enabled;
         else if (!std::strcmp(extension, VK_EXT_TOOLING_INFO_EXTENSION_NAME))
             enabled = &tooling_info_enabled;
+#ifdef OSVGPU_WDDM_FIXTURE
+        else if (!std::strcmp(extension, VK_KHR_TIMELINE_SEMAPHORE_EXTENSION_NAME))
+            enabled = &timeline_extension_enabled;
+#endif
         else return VK_ERROR_EXTENSION_NOT_PRESENT;
         if (*enabled) return VK_ERROR_INITIALIZATION_FAILED;
         *enabled = true;
     }
+#ifdef OSVGPU_WDDM_FIXTURE
+    if (timeline_feature_present && !timeline_extension_enabled)
+        return VK_ERROR_EXTENSION_NOT_PRESENT;
+    if (timeline_feature_enabled && !timeline_extension_enabled)
+        return VK_ERROR_EXTENSION_NOT_PRESENT;
+#endif
     const VkDeviceQueueCreateInfo &q = info->pQueueCreateInfos[0];
     if (q.sType != VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO || q.pNext || q.flags ||
         q.queueFamilyIndex || q.queueCount != 1 || !q.pQueuePriorities ||
@@ -7125,6 +7330,10 @@ static VKAPI_ATTR VkResult VKAPI_CALL create_device(
     device->maintenance1_enabled = maintenance1_enabled;
     device->bind_memory2_enabled = bind_memory2_enabled;
     device->memory_requirements2_enabled = memory_requirements2_enabled;
+#ifdef OSVGPU_WDDM_FIXTURE
+    device->timeline_semaphore_extension_enabled = timeline_extension_enabled;
+    device->timeline_semaphore_enabled = timeline_extension_enabled && timeline_feature_enabled;
+#endif
     if (allocator) device->allocator = *allocator;
     if (!retain_transfer_module()) {
         destroy_device(device, allocator);
@@ -7148,7 +7357,18 @@ static VKAPI_ATTR VkResult VKAPI_CALL create_device(
 // These wrappers preserve caller-owned sType/pNext chains. There are no
 // qualified devices yet, so no device-specific extension structures apply.
 static VKAPI_ATTR void VKAPI_CALL get_features2(VkPhysicalDevice device, VkPhysicalDeviceFeatures2 *out)
-{ get_features(device, &out->features); }
+{
+    get_features(device, &out->features);
+#ifdef OSVGPU_WDDM_FIXTURE
+    for (auto *chain = static_cast<VkBaseOutStructure *>(out->pNext); chain;
+         chain = chain->pNext) {
+        if (chain->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES) {
+            auto *timeline = reinterpret_cast<VkPhysicalDeviceTimelineSemaphoreFeatures *>(chain);
+            timeline->timelineSemaphore = VK_TRUE;
+        }
+    }
+#endif
+}
 
 static void get_unsupported_external_memory_properties(
     VkExternalMemoryHandleTypeFlagBits handle_type, VkExternalMemoryProperties *out)
@@ -7435,6 +7655,16 @@ static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL get_device_proc_addr(
         return reinterpret_cast<PFN_vkVoidFunction>(create_semaphore);
     if (!std::strcmp(name, "vkDestroySemaphore"))
         return reinterpret_cast<PFN_vkVoidFunction>(destroy_semaphore);
+#ifdef OSVGPU_WDDM_FIXTURE
+    if (device->timeline_semaphore_extension_enabled) {
+        if (!std::strcmp(name, "vkGetSemaphoreCounterValueKHR"))
+            return reinterpret_cast<PFN_vkVoidFunction>(get_semaphore_counter_value);
+        if (!std::strcmp(name, "vkSignalSemaphoreKHR"))
+            return reinterpret_cast<PFN_vkVoidFunction>(signal_semaphore);
+        if (!std::strcmp(name, "vkWaitSemaphoresKHR"))
+            return reinterpret_cast<PFN_vkVoidFunction>(wait_semaphores);
+    }
+#endif
     if (!std::strcmp(name, "vkCreateShaderModule"))
         return reinterpret_cast<PFN_vkVoidFunction>(create_shader_module);
 #ifdef OSVGPU_WDDM_FIXTURE
@@ -7584,6 +7814,11 @@ vk_icdGetInstanceProcAddr(VkInstance instance, const char *name)
     PROC(vkWaitForFences, wait_for_fences);
     PROC(vkCreateSemaphore, create_semaphore);
     PROC(vkDestroySemaphore, destroy_semaphore);
+#ifdef OSVGPU_WDDM_FIXTURE
+    PROC(vkGetSemaphoreCounterValueKHR, get_semaphore_counter_value);
+    PROC(vkSignalSemaphoreKHR, signal_semaphore);
+    PROC(vkWaitSemaphoresKHR, wait_semaphores);
+#endif
     PROC(vkCreateShaderModule, create_shader_module);
     PROC(vkDestroyShaderModule, destroy_shader_module);
 #ifdef OSVGPU_WDDM_FIXTURE

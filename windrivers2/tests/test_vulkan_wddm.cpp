@@ -172,6 +172,25 @@ struct event_thread_args {
     volatile LONG failures;
 };
 
+struct timeline_signal_thread_args {
+    VkDevice device;
+    VkSemaphore semaphore;
+    PFN_vkSignalSemaphoreKHR signal;
+    VkResult result;
+};
+
+static DWORD WINAPI timeline_signal_thread(void *context)
+{
+    auto *args = static_cast<timeline_signal_thread_args *>(context);
+    Sleep(10);
+    VkSemaphoreSignalInfo info{};
+    info.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SIGNAL_INFO;
+    info.semaphore = args->semaphore;
+    info.value = 9;
+    args->result = args->signal(args->device, &info);
+    return 0;
+}
+
 static DWORD WINAPI event_writer_thread(void *context)
 {
     auto *args = static_cast<event_thread_args *>(context);
@@ -193,6 +212,177 @@ static DWORD WINAPI event_reader_thread(void *context)
             InterlockedIncrement(&args->failures);
     } while (!InterlockedCompareExchange(&args->done, 0, 0));
     return 0;
+}
+
+static void test_timeline_host_semaphores(PFN_vkGetInstanceProcAddr gipa,
+    VkInstance instance, VkPhysicalDevice physical, VkDeviceQueueCreateInfo *queue_info,
+    PFN_vkCreateDevice create_device, PFN_vkDestroyDevice destroy_device)
+{
+    const auto gdpa = reinterpret_cast<PFN_vkGetDeviceProcAddr>(
+        gipa(instance, "vkGetDeviceProcAddr"));
+    assert(gdpa && gipa(instance, "vkGetSemaphoreCounterValueKHR") &&
+        gipa(instance, "vkSignalSemaphoreKHR") && gipa(instance, "vkWaitSemaphoresKHR"));
+    const auto get_features2 = reinterpret_cast<PFN_vkGetPhysicalDeviceFeatures2KHR>(
+        gipa(instance, "vkGetPhysicalDeviceFeatures2KHR"));
+    assert(get_features2);
+    VkPhysicalDeviceTimelineSemaphoreFeatures supported{};
+    supported.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES;
+    VkPhysicalDeviceFeatures2 features{};
+    features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+    features.pNext = &supported;
+    get_features2(physical, &features);
+    assert(supported.timelineSemaphore == VK_TRUE);
+
+    const char *timeline_extension[] = { VK_KHR_TIMELINE_SEMAPHORE_EXTENSION_NAME };
+    VkPhysicalDeviceTimelineSemaphoreFeatures enabled{};
+    enabled.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES;
+    enabled.timelineSemaphore = VK_TRUE;
+    VkDeviceCreateInfo info{};
+    info.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
+    info.pNext = &enabled;
+    info.queueCreateInfoCount = 1;
+    info.pQueueCreateInfos = queue_info;
+    info.enabledExtensionCount = 1;
+    info.ppEnabledExtensionNames = timeline_extension;
+    VkDevice rejected{};
+    VkDeviceCreateInfo no_extension = info;
+    no_extension.enabledExtensionCount = 0;
+    no_extension.ppEnabledExtensionNames = nullptr;
+    assert(create_device(physical, &no_extension, nullptr, &rejected) ==
+        VK_ERROR_EXTENSION_NOT_PRESENT && !rejected);
+    VkDeviceCreateInfo extension_without_feature = info;
+    extension_without_feature.pNext = nullptr;
+    assert(create_device(physical, &extension_without_feature, nullptr, &rejected) ==
+        VK_SUCCESS && rejected);
+    assert(gdpa(rejected, "vkGetSemaphoreCounterValueKHR") &&
+        gdpa(rejected, "vkSignalSemaphoreKHR") && gdpa(rejected, "vkWaitSemaphoresKHR"));
+    const auto rejected_create = reinterpret_cast<PFN_vkCreateSemaphore>(
+        gdpa(rejected, "vkCreateSemaphore"));
+    VkSemaphoreTypeCreateInfo rejected_type{};
+    rejected_type.sType = VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO;
+    rejected_type.semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE;
+    VkSemaphoreCreateInfo rejected_info{};
+    rejected_info.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO;
+    rejected_info.pNext = &rejected_type;
+    VkSemaphore rejected_semaphore{};
+    assert(rejected_create && rejected_create(rejected, &rejected_info, nullptr,
+        &rejected_semaphore) == VK_ERROR_FEATURE_NOT_PRESENT && !rejected_semaphore);
+    destroy_device(rejected, nullptr);
+    VkDeviceCreateInfo neither = no_extension;
+    neither.pNext = nullptr;
+    assert(create_device(physical, &neither, nullptr, &rejected) == VK_SUCCESS && rejected);
+    assert(!gdpa(rejected, "vkGetSemaphoreCounterValueKHR") &&
+        !gdpa(rejected, "vkSignalSemaphoreKHR") && !gdpa(rejected, "vkWaitSemaphoresKHR"));
+    destroy_device(rejected, nullptr);
+    VkDevice device{};
+    assert(create_device(physical, &info, nullptr, &device) == VK_SUCCESS && device);
+    const auto create_semaphore = reinterpret_cast<PFN_vkCreateSemaphore>(
+        gdpa(device, "vkCreateSemaphore"));
+    const auto destroy_semaphore = reinterpret_cast<PFN_vkDestroySemaphore>(
+        gdpa(device, "vkDestroySemaphore"));
+    const auto get_counter = reinterpret_cast<PFN_vkGetSemaphoreCounterValueKHR>(
+        gdpa(device, "vkGetSemaphoreCounterValueKHR"));
+    const auto signal = reinterpret_cast<PFN_vkSignalSemaphoreKHR>(
+        gdpa(device, "vkSignalSemaphoreKHR"));
+    const auto wait = reinterpret_cast<PFN_vkWaitSemaphoresKHR>(
+        gdpa(device, "vkWaitSemaphoresKHR"));
+    const auto queue_submit = reinterpret_cast<PFN_vkQueueSubmit>(
+        gdpa(device, "vkQueueSubmit"));
+    assert(create_semaphore && destroy_semaphore && get_counter && signal && wait && queue_submit);
+
+    VkSemaphoreTypeCreateInfo type{};
+    type.sType = VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO;
+    type.semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE;
+    type.initialValue = 5;
+    VkSemaphoreCreateInfo semaphore_info{};
+    semaphore_info.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO;
+    semaphore_info.pNext = &type;
+    VkSemaphore first{}, second{};
+    assert(create_semaphore(device, &semaphore_info, nullptr, &first) == VK_SUCCESS && first);
+    type.initialValue = 0;
+    assert(create_semaphore(device, &semaphore_info, nullptr, &second) == VK_SUCCESS && second);
+    uint64_t value = 0;
+    assert(get_counter(device, first, &value) == VK_SUCCESS && value == 5);
+    VkSemaphoreSignalInfo signal_info{};
+    signal_info.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SIGNAL_INFO;
+    signal_info.semaphore = first;
+    signal_info.value = 5;
+    assert(signal(device, &signal_info) == VK_ERROR_VALIDATION_FAILED);
+    signal_info.value = 4;
+    assert(signal(device, &signal_info) == VK_ERROR_VALIDATION_FAILED);
+    signal_info.value = 6;
+    assert(signal(device, &signal_info) == VK_SUCCESS);
+    assert(get_counter(device, first, &value) == VK_SUCCESS && value == 6);
+
+    VkSemaphore semaphores[] = { first, second };
+    uint64_t values[] = { 7, 2 };
+    VkSemaphoreWaitInfo wait_info{};
+    wait_info.sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO;
+    wait_info.semaphoreCount = 2;
+    wait_info.pSemaphores = semaphores;
+    wait_info.pValues = values;
+    assert(wait(device, &wait_info, 0) == VK_TIMEOUT);
+    const ULONGLONG timeout_start = GetTickCount64();
+    assert(wait(device, &wait_info, 20000000ull) == VK_TIMEOUT);
+    assert(GetTickCount64() - timeout_start >= 20);
+    wait_info.flags = VK_SEMAPHORE_WAIT_ANY_BIT;
+    values[0] = 6;
+    assert(wait(device, &wait_info, 0) == VK_SUCCESS);
+    wait_info.flags = 0;
+    values[0] = 7;
+    assert(wait(device, &wait_info, 0) == VK_TIMEOUT);
+    signal_info.semaphore = second;
+    signal_info.value = 2;
+    assert(signal(device, &signal_info) == VK_SUCCESS);
+    values[0] = 6;
+    assert(wait(device, &wait_info, 0) == VK_SUCCESS);
+
+    values[0] = 9;
+    values[1] = 0;
+    timeline_signal_thread_args thread_args{ device, first, signal, VK_ERROR_UNKNOWN };
+    HANDLE thread = CreateThread(nullptr, 0, timeline_signal_thread, &thread_args, 0, nullptr);
+    assert(thread);
+    wait_info.semaphoreCount = 1;
+    wait_info.pSemaphores = &semaphores[0];
+    wait_info.pValues = values;
+    assert(wait(device, &wait_info, 1000000000ull) == VK_SUCCESS);
+    assert(WaitForSingleObject(thread, 30000) == WAIT_OBJECT_0 &&
+        thread_args.result == VK_SUCCESS);
+    CloseHandle(thread);
+    assert(get_counter(device, first, &value) == VK_SUCCESS && value == 9);
+
+    VkSubmitInfo submit{};
+    submit.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+    submit.signalSemaphoreCount = 1;
+    submit.pSignalSemaphores = &first;
+    VkQueue queue{};
+    reinterpret_cast<PFN_vkGetDeviceQueue>(gdpa(device, "vkGetDeviceQueue"))(
+        device, 0, 0, &queue);
+    assert(queue && queue_submit(queue, 1, &submit, VK_NULL_HANDLE) ==
+        VK_ERROR_INITIALIZATION_FAILED);
+
+    VkDevice other{};
+    assert(create_device(physical, &info, nullptr, &other) == VK_SUCCESS && other);
+    const auto other_counter = reinterpret_cast<PFN_vkGetSemaphoreCounterValueKHR>(
+        gdpa(other, "vkGetSemaphoreCounterValueKHR"));
+    const auto other_signal = reinterpret_cast<PFN_vkSignalSemaphoreKHR>(
+        gdpa(other, "vkSignalSemaphoreKHR"));
+    const auto other_wait = reinterpret_cast<PFN_vkWaitSemaphoresKHR>(
+        gdpa(other, "vkWaitSemaphoresKHR"));
+    assert(other_counter && other_signal && other_wait);
+    assert(other_counter(other, first, &value) == VK_ERROR_INITIALIZATION_FAILED);
+    signal_info.semaphore = first;
+    signal_info.value = 10;
+    assert(other_signal(other, &signal_info) == VK_ERROR_INITIALIZATION_FAILED);
+    wait_info.semaphoreCount = 1;
+    wait_info.pSemaphores = &first;
+    wait_info.pValues = values;
+    assert(other_wait(other, &wait_info, 0) == VK_ERROR_INITIALIZATION_FAILED);
+    destroy_device(other, nullptr);
+    destroy_semaphore(device, first, nullptr);
+    destroy_semaphore(device, second, nullptr);
+    destroy_device(device, nullptr);
+    std::puts("PASS fixture-only VK_KHR_timeline_semaphore host state: monotonicity, zero-timeout wait-all/any, blocking wake, ownership, queue signal gate");
 }
 
 struct layout_registry_thread_args {
@@ -6665,31 +6855,22 @@ int main()
     assert(enumerate_device_extensions);
     uint32_t extension_count = 0;
     assert(enumerate_device_extensions(physical, nullptr, &extension_count, nullptr) ==
-        VK_SUCCESS && extension_count == 4);
-    VkExtensionProperties extensions[4]{};
+        VK_SUCCESS && extension_count == 5);
+    VkExtensionProperties extensions[5]{};
     extension_count = 1;
     assert(enumerate_device_extensions(physical, nullptr, &extension_count, extensions) ==
         VK_INCOMPLETE && extension_count == 1 &&
         std::strcmp(extensions[0].extensionName, VK_KHR_MAINTENANCE1_EXTENSION_NAME) == 0);
-    extension_count = 4;
+    extension_count = 5;
     assert(enumerate_device_extensions(physical, nullptr, &extension_count, extensions) ==
-        VK_SUCCESS && extension_count == 4 &&
+        VK_SUCCESS && extension_count == 5 &&
         std::strcmp(extensions[0].extensionName, VK_KHR_MAINTENANCE1_EXTENSION_NAME) == 0 &&
         std::strcmp(extensions[1].extensionName, VK_KHR_BIND_MEMORY_2_EXTENSION_NAME) == 0 &&
         std::strcmp(extensions[2].extensionName, VK_KHR_GET_MEMORY_REQUIREMENTS_2_EXTENSION_NAME) == 0 &&
         std::strcmp(extensions[3].extensionName, VK_EXT_TOOLING_INFO_EXTENSION_NAME) == 0 &&
-        extensions[3].specVersion == VK_EXT_TOOLING_INFO_SPEC_VERSION);
-    const char *timeline_extension[] = {VK_KHR_TIMELINE_SEMAPHORE_EXTENSION_NAME};
-    VkDeviceCreateInfo timeline_info{};
-    timeline_info.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
-    timeline_info.queueCreateInfoCount = 1;
-    timeline_info.pQueueCreateInfos = &queue_info;
-    timeline_info.enabledExtensionCount = 1;
-    timeline_info.ppEnabledExtensionNames = timeline_extension;
-    VkDevice timeline_device{};
-    assert(create_device_api(physical, &timeline_info, nullptr, &timeline_device) ==
-        VK_ERROR_EXTENSION_NOT_PRESENT && !timeline_device);
-    std::puts("PASS timeline semaphores remain unadvertised and device creation rejects the extension");
+        extensions[3].specVersion == VK_EXT_TOOLING_INFO_SPEC_VERSION &&
+        std::strcmp(extensions[4].extensionName, VK_KHR_TIMELINE_SEMAPHORE_EXTENSION_NAME) == 0 &&
+        extensions[4].specVersion == VK_KHR_TIMELINE_SEMAPHORE_SPEC_VERSION);
     const char *device_extensions[] = {VK_KHR_MAINTENANCE1_EXTENSION_NAME,
         VK_KHR_BIND_MEMORY_2_EXTENSION_NAME, VK_KHR_GET_MEMORY_REQUIREMENTS_2_EXTENSION_NAME,
         VK_EXT_TOOLING_INFO_EXTENSION_NAME};
@@ -6699,6 +6880,9 @@ int main()
     device_info.pQueueCreateInfos = &queue_info;
     device_info.enabledExtensionCount = 4;
     device_info.ppEnabledExtensionNames = device_extensions;
+    test_timeline_host_semaphores(gipa, instance, physical, &queue_info,
+        create_device_api, reinterpret_cast<PFN_vkDestroyDevice>(
+            gipa(instance, "vkDestroyDevice")));
     const char *maintenance_only[] = { VK_KHR_MAINTENANCE1_EXTENSION_NAME };
     VkDeviceCreateInfo gated_info = device_info;
     gated_info.enabledExtensionCount = 1;
