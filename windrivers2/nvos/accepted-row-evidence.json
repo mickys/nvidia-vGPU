@@ -1514,7 +1514,7 @@
     {
       "api": "Vulkan",
       "name": "vkCmdDispatch",
-      "description": "The ICD exposes zero physical devices. Internal C6 mapping prerequisite evidence only: current-source QMD encoding and Clang -Werror KMD fixture builds passed; private Wine replay passed. The fixture verified a valid typed compute-prepare packet remains NOT_SUPPORTED without DMA mutation; invalid returned VA and definitive map rejection at both compute mappings poison the adapter and retries issue no duplicate RPC. An ambiguous final RPC also poisons the adapter. Map-encoding failure was inspected but not separately injected. This does not qualify vkCmdDispatch or compute execution; no public capability, guest, native KMD or GPU behavior is established. Review: vulkan-review-compute-5d19be95 (PASS). Evidence: ./evidence.html#vulkan-compute-retry-1f34d85."
+      "description": "The ICD exposes zero physical devices. Internal C6 mapping prerequisite evidence only: current-source QMD encoding and Clang -Werror KMD fixture builds passed; private Wine replay passed. The fixture verified a valid typed compute-prepare packet remains NOT_SUPPORTED without DMA mutation; invalid returned VA and definitive map rejection at both compute mappings poison the adapter and retries issue no duplicate RPC. An ambiguous final RPC also poisons the adapter. Map-encoding failure was inspected but not separately injected. This does not qualify vkCmdDispatch or compute execution; no public capability, guest, native KMD or GPU behavior is established. Review: vulkan-review-compute-5d19be95 (PASS). Evidence: ./evidence.html#vulkan-compute-retry-1f34d85. Current-source private WDDM fixture evidence: strict production, WDDM, direct and compiler-backed builds and all three private Wine replays passed. The compiler-backed fixture checked exact-name lookup for vkCreateComputePipelines, vkDestroyPipeline, vkCmdBindPipeline and vkCmdDispatch; all four names were absent from the production DLL and present in the fixture. Command recording validates the command buffer and its own live pool/owner, retains the bound pipeline, rolls back bind/dispatch allocation failures, and releases retained references on reset. Submission still rejects both new command types. No production runtime proc lookup, DispatchBase, public compute dispatch or GPU execution is qualified."
     },
     {
       "api": "Vulkan",
@@ -1704,7 +1704,7 @@
     {
       "api": "Vulkan",
       "name": "vkCreateComputePipelines",
-      "description": "A private WDDM fixture passed strict Windows builds and compiler-backed Wine replay for bounded compute-pipeline lifetime handling. It exercises real shader-module create/destroy, partial batch success, unsupported specialization/base-pipeline inputs, pipeline-allocation failure cleanup, and compiled-program retention after source shader destruction. Compute pipeline and dispatch entry points remain unavailable in the production ICD; the ICD still enumerates zero physical devices. No GPU execution or native completion is qualified."
+      "description": "A private WDDM fixture passed strict Windows builds and compiler-backed Wine replay for bounded compute-pipeline lifetime handling. It exercises real shader-module create/destroy, partial batch success, unsupported specialization/base-pipeline inputs, pipeline-allocation failure cleanup, and compiled-program retention after source shader destruction. Compute pipeline and dispatch entry points remain unavailable in the production ICD; the ICD still enumerates zero physical devices. No GPU execution or native completion is qualified. Current-source private WDDM fixture evidence: strict production, WDDM, direct and compiler-backed builds and all three private Wine replays passed. The compiler-backed fixture checked exact-name lookup for vkCreateComputePipelines, vkDestroyPipeline, vkCmdBindPipeline and vkCmdDispatch; all four names were absent from the production DLL and present in the fixture. Command recording validates the command buffer and its own live pool/owner, retains the bound pipeline, rolls back bind/dispatch allocation failures, and releases retained references on reset. Submission still rejects both new command types. No production runtime proc lookup, DispatchBase, public compute dispatch or GPU execution is qualified."
     },
     {
       "api": "Vulkan",
@@ -1720,6 +1720,16 @@
       "api": "Vulkan",
       "name": "vkGetPhysicalDeviceImageFormatProperties2",
       "description": "Private WDDM fixture only: internal fixture wrappers exercised host-image-copy property, format-property, and image-format performance-query chains, plus typed and image-to-image copy validation. It checked GENERAL and transfer-specific layouts, HOST_TRANSFER usage rules, reported layout arrays, and copied data. Strict production ICD, WDDM fixture, direct ICD and compiler-backed fixture builds passed with -Wall -Wextra -Werror; direct, WDDM and compiler-backed private Wine fixture replays exited zero. Production device discovery remains zero and host-copy entry points/extensions remain unadvertised. No public host-copy capability, native GPU or guest qualification is established. Device-performance results were produced by fixture-only internal wrappers. Public status remains Unassessed."
+    },
+    {
+      "api": "Vulkan",
+      "name": "vkCmdBindPipeline",
+      "description": "Current-source private WDDM fixture evidence: strict production, WDDM, direct and compiler-backed builds and all three private Wine replays passed. The compiler-backed fixture checked exact-name lookup for vkCreateComputePipelines, vkDestroyPipeline, vkCmdBindPipeline and vkCmdDispatch; all four names were absent from the production DLL and present in the fixture. Command recording validates the command buffer and its own live pool/owner, retains the bound pipeline, rolls back bind/dispatch allocation failures, and releases retained references on reset. Submission still rejects both new command types. No production runtime proc lookup, DispatchBase, public compute dispatch or GPU execution is qualified."
+    },
+    {
+      "api": "Vulkan",
+      "name": "vkDestroyPipeline",
+      "description": "Current-source private WDDM fixture evidence: strict production, WDDM, direct and compiler-backed builds and all three private Wine replays passed. The compiler-backed fixture checked exact-name lookup for vkCreateComputePipelines, vkDestroyPipeline, vkCmdBindPipeline and vkCmdDispatch; all four names were absent from the production DLL and present in the fixture. Command recording validates the command buffer and its own live pool/owner, retains the bound pipeline, rolls back bind/dispatch allocation failures, and releases retained references on reset. Submission still rejects both new command types. No production runtime proc lookup, DispatchBase, public compute dispatch or GPU execution is qualified."
     }
   ]
 }

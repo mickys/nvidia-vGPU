@@ -1,3 +1,13 @@
+## Vulkan · private compute pipeline bind and dispatch fixture
+
+Code commit: `61fc2090f9682ea8387acf946b12d595cb2627b1` · 2026-11-26T21:19:56+02:00. Approved patch SHA-256: `422326939b4bcd490f295ecdf26ba0762cf0d56046327f32ab0abf6e980ba4fe`. Independent review `vulkan-review-compute-dispatch-42232693` approved the exact patch.
+
+Fresh strict production ICD, WDDM fixture, direct fixture and compiler-backed pipeline builds passed with `-Wall -Wextra -Werror`; direct, WDDM and compiler-backed private Wine replays exited zero. Production DLL exact-name checks excluded vkCreateComputePipelines, vkDestroyPipeline, vkCmdBindPipeline and vkCmdDispatch; the private fixture exposed those names. The fixture covers command-buffer/pool ownership, pipeline retention, allocation rollback, reset cleanup and dispatch-dimension validation. Submission rejects both new command types.
+
+Fixture evidence only. Production compute entry points remain gated and device discovery stays zero. No public compute dispatch, DispatchBase, GPU execution or native qualification is claimed. Catalog statuses are unchanged.
+
+Evidence: `./evidence.html#vulkan-compute-bind-dispatch-61fc2090`; qualification: `../tmp/runs/merger/sprint-compute-bind-dispatch-publish-01/`.
+
 ## Vulkan · private host-copy capability fixture
 
 Code commit: `619ada93dcdce4de5f269f265176b6d2e7281995` · 2026-11-26T21:05:32+02:00. Approved patch SHA-256: `6e9b80bdcfc6debf293c53434ce6a932a9ab48c8dbd314dba2b61f36bc59a377`. Independent review `vulkan-review-host-copy-capability-6e9b80bd` approved the exact patch.
