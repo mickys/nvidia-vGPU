@@ -403,6 +403,9 @@ row = catalog['Vulkan']['rows']['vkQueueSubmit']
 row[5:] = ['Offline fence preflight rejection fixture', './evidence.html#vulkan-fence-preflight-055671e']
 row = catalog['Vulkan']['rows']['Vulkan linear R8 image transfer offline profile']
 row[5:] = ['Sampled-image fixture prerequisite', './evidence.html#vulkan-sampled-image-fixture-1da46c0']
+for name in ('Vulkan controlled fence and binary semaphore synchronization profile', 'vkQueueSubmit'):
+    row = catalog['Vulkan']['rows'][name]
+    row[5:] = ['Binary semaphore owner/lifecycle fixture', './evidence.html#vulkan-semaphore-owner-330ef09']
 row = catalog['Vulkan']['rows']['vkCmdDispatch']
 row[5:] = ['Offline C6 mapping retry prerequisite', './evidence.html#vulkan-compute-retry-1f34d85']
 for data in catalog.values():data['rows']=list(data['rows'].values())
