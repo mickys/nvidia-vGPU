@@ -1164,7 +1164,7 @@
     {
       "api": "Vulkan",
       "name": "vkGetPhysicalDeviceImageFormatProperties2KHR",
-      "description": "Direct ICD replay verified the gated KHR lookup matched the physical-device proc-address route with VK_KHR_get_physical_device_properties2 enabled; the null-handle zero-device check returned VK_ERROR_FORMAT_NOT_SUPPORTED and preserved pNext. The controlled private WDDM fixture covers discovery gates, but no public physical-device result or guest behavior is qualified. Production enumeration remains zero; native KMD, guest, application and GPU qualification remain open."
+      "description": "Private Wine WDDM fixture evidence for the enabled vkGetPhysicalDeviceImageFormatProperties2KHR path: the ordinary R8 linear query passed; a zero external handle followed ordinary query behavior and left the external output untouched; nonzero Win32, Win32 KMT, D3D11 texture and D3D12 resource handle cases returned VK_ERROR_FORMAT_NOT_SUPPORTED with zero feature/export masks, the queried handle in the compatible mask, zeroed image properties and preserved pNext. Invalid-format output was also checked. Host direct/loader-direct and Wine gate-off direct replays passed. These are synthetic callback/offline fixtures; production external-capability extensions and Vulkan 1.1 entry points remain gated, and physical-device enumeration remains zero. Native guest, KMD, external import/export and GPU behavior are not qualified."
     },
     {
       "api": "Vulkan",

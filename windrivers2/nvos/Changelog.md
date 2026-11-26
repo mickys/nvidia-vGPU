@@ -1,3 +1,15 @@
+## Vulkan · external image-format capability fixture evidence
+
+Commit timestamp: 2026-11-26T04:46:50+02:00 · `5908ee2` · evidence-only checklist update
+
+Added row-scoped evidence for `vkGetPhysicalDeviceImageFormatProperties2KHR` from the exact independently reviewed patch (SHA-256 `c06707f0591df5d086000f63e23d2dbf5cbbbf4c8efba9ef6d773d38e85726ce`). Current-source Werror builds passed for gate-off and discovery-gated ICDs, the direct ICD test, the WDDM fixture, and host ICD/test with the documented compatibility shim. Host direct and loader-direct replay passed; the loader's no-physical-device control returned the expected `VK_ERROR_INITIALIZATION_FAILED`. Private Wine WDDM and gate-off direct replays passed.
+
+The fixture covers ordinary R8 linear queries, zero external handle behavior with untouched external output, nonzero Win32, Win32 KMT, D3D11 texture and D3D12 resource handle cases, `VK_ERROR_FORMAT_NOT_SUPPORTED`, zero feature/export masks, compatible-handle output, zeroed image properties, invalid format and pNext preservation. It uses a synthetic backend and does not establish production adapter identity or physical-device results. The row remains Unassessed; external-capability extensions and Vulkan 1.1 entry points remain gated. No native guest, KMD, external import/export, application or GPU qualification is claimed.
+
+Build log SHA-256: `268d233eb935709c9d81a8d7801b40c18b4e384daceda96e0861acadb8aff005`. Host direct: `2417fc46ab04ba1c053382cd3d3d99443834c9ba9bcfdcf153cf9face5a082c8`. Host loader-direct: `d82e3e3a157280d6c58f1eb8fe949ec337df55c8ada0bd08771321c5b4a2dce8`. Wine WDDM: `7b96b2c3f388764a05a854f5f7dcc79745761682068c74c90f6c68511d6f8287`. Wine direct: `2be1970ecb2909f64aae7424dd52f84cbc13d6f9dd5d1271390e652650bc0871`.
+
+Independent review: `vulkan-sprint-merge-external-image-c06707f0` (PASS).
+
 ## Vulkan · C6 compute-prepare validation prerequisite
 
 Commit timestamp: 2026-11-26T03:56:05+02:00 · `cfe6eb2` · prerequisite evidence only
