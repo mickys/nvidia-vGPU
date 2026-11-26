@@ -315,6 +315,7 @@ struct osvgpu_submission_command {
 #ifdef OSVGPU_WDDM_FIXTURE
 struct osvgpu_submission_timeline_values {
     osvgpu_submission_timeline_values *next;
+    uint32_t batch_index;
     uint32_t wait_count, signal_count;
     uint64_t *wait_values, *signal_values;
 };
@@ -338,6 +339,8 @@ struct osvgpu_submission {
     VkFence fence;
 #ifdef OSVGPU_WDDM_FIXTURE
     osvgpu_submission_timeline_values *timeline_values;
+    osvgpu_submission *timeline_next;
+    uint32_t timeline_cursor;
 #endif
 };
 struct osvgpu_transfer_owner {
@@ -625,6 +628,7 @@ struct VkDevice_T {
     bool lost;
 #ifdef OSVGPU_WDDM_FIXTURE
     HANDLE event_wait_entered;
+    osvgpu_submission *timeline_head, *timeline_tail;
 #endif
 };
 static void debug_utils_clear_object_metadata(VkDevice device, VkObjectType type,
@@ -3146,6 +3150,10 @@ static VKAPI_ATTR VkResult VKAPI_CALL get_semaphore_counter_value(
     return result;
 }
 
+static void progress_timeline_queue(VkDevice device);
+static uint64_t next_queued_timeline_signal(VkDevice device, VkSemaphore semaphore);
+static bool timeline_semaphore_pending(VkDevice device, VkSemaphore semaphore);
+
 static VKAPI_ATTR VkResult VKAPI_CALL signal_semaphore(
     VkDevice device, const VkSemaphoreSignalInfo *info)
 {
@@ -3166,7 +3174,13 @@ static VKAPI_ATTR VkResult VKAPI_CALL signal_semaphore(
         ReleaseSRWLockExclusive(&device->sync_lock);
         return VK_ERROR_VALIDATION_FAILED;
     }
+    const uint64_t queued_signal = next_queued_timeline_signal(device, found);
+    if (queued_signal && info->value >= queued_signal) {
+        ReleaseSRWLockExclusive(&device->sync_lock);
+        return VK_ERROR_VALIDATION_FAILED;
+    }
     found->value = info->value;
+    progress_timeline_queue(device);
     WakeAllConditionVariable(&device->sync_changed);
     ReleaseSRWLockExclusive(&device->sync_lock);
     return VK_SUCCESS;
@@ -3271,7 +3285,11 @@ static VKAPI_ATTR void VKAPI_CALL destroy_semaphore(VkDevice device,
     if (!device || !semaphore) return;
     AcquireSRWLockExclusive(&device->sync_lock);
     VkSemaphore found = find_semaphore(device, semaphore);
-    if (!found || found->reservation) {
+    if (!found || found->reservation
+#ifdef OSVGPU_WDDM_FIXTURE
+        || timeline_semaphore_pending(device, found)
+#endif
+        ) {
         ReleaseSRWLockExclusive(&device->sync_lock);
         return;
     }
@@ -4039,8 +4057,9 @@ static void *allocate_timeline_submit_values(size_t bytes)
 }
 
 static VkResult snapshot_timeline_submit_values(VkDevice device,
-    osvgpu_submission &submission, const VkSubmitInfo &batch)
+    osvgpu_submission &submission, uint32_t batch_index, bool allow_timeline = false)
 {
+    auto &batch = submission.inputs.batches[batch_index];
     const VkTimelineSemaphoreSubmitInfo *timeline_info = nullptr;
     for (auto *chain = static_cast<const VkBaseInStructure *>(batch.pNext);
         chain; chain = chain->pNext) {
@@ -4075,6 +4094,7 @@ static VkResult snapshot_timeline_submit_values(VkDevice device,
     auto *snapshot = static_cast<osvgpu_submission_timeline_values *>(
         std::calloc(1, sizeof(osvgpu_submission_timeline_values)));
     if (!snapshot) return VK_ERROR_OUT_OF_HOST_MEMORY;
+    snapshot->batch_index = batch_index;
     snapshot->wait_count = timeline_wait ? batch.waitSemaphoreCount : 0;
     snapshot->signal_count = timeline_signal ? batch.signalSemaphoreCount : 0;
     if (snapshot->wait_count) {
@@ -4109,11 +4129,170 @@ static VkResult snapshot_timeline_submit_values(VkDevice device,
             snapshot->signal_values, snapshot->signal_count);
     snapshot->next = submission.timeline_values;
     submission.timeline_values = snapshot;
+    // Queue execution may outlive the caller once timeline waits are deferred.
+    batch.pNext = nullptr;
 
     // Fixture coverage snapshots applicable timeline values at preflight;
     // queue execution remains binary-only until deferred waits and lifetimes
     // can be scheduled safely.
-    if (timeline_wait || timeline_signal) return VK_ERROR_INITIALIZATION_FAILED;
+    if (!allow_timeline && (timeline_wait || timeline_signal))
+        return VK_ERROR_INITIALIZATION_FAILED;
+    return VK_SUCCESS;
+}
+// The device sync lock protects pending batches, their handles, and counters.
+static const osvgpu_submission_timeline_values *timeline_batch_values(
+    const osvgpu_submission &submission, uint32_t index)
+{
+    for (auto *entry = submission.timeline_values; entry; entry = entry->next)
+        if (entry->batch_index == index) return entry;
+    return nullptr;
+}
+
+static uint64_t next_queued_timeline_signal(VkDevice device, VkSemaphore semaphore)
+{
+    for (auto *entry = device->timeline_head; entry; entry = entry->timeline_next) {
+        for (uint32_t i = entry->timeline_cursor; i < entry->inputs.initialized; ++i) {
+            const auto &batch = entry->inputs.batches[i];
+            for (uint32_t j = 0; j < batch.signalSemaphoreCount; ++j)
+                if (batch.pSignalSemaphores[j] == semaphore)
+                    return timeline_batch_values(*entry, i)->signal_values[j];
+        }
+    }
+    return 0;
+}
+
+static bool timeline_semaphore_pending(VkDevice device, VkSemaphore semaphore)
+{
+    if (next_queued_timeline_signal(device, semaphore)) return true;
+    for (auto *entry = device->timeline_head; entry; entry = entry->timeline_next) {
+        for (uint32_t i = entry->timeline_cursor; i < entry->inputs.initialized; ++i) {
+            const auto &batch = entry->inputs.batches[i];
+            for (uint32_t j = 0; j < batch.waitSemaphoreCount; ++j)
+                if (batch.pWaitSemaphores[j] == semaphore) return true;
+        }
+    }
+    return false;
+}
+
+static void retire_timeline_front(VkDevice device, bool completed)
+{
+    auto *entry = device->timeline_head;
+    device->timeline_head = entry->timeline_next;
+    if (!device->timeline_head) device->timeline_tail = nullptr;
+    if (entry->fence) {
+        entry->fence->in_flight = false;
+        entry->fence->signaled = completed;
+    }
+    release_timeline_submit_values(*entry);
+    delete entry;
+    WakeAllConditionVariable(&device->sync_changed);
+}
+
+static void progress_timeline_queue(VkDevice device)
+{
+    while (auto *entry = device->timeline_head) {
+        while (!device->lost && entry->timeline_cursor < entry->inputs.initialized) {
+            const uint32_t i = entry->timeline_cursor;
+            const auto &batch = entry->inputs.batches[i];
+            const auto *values = timeline_batch_values(*entry, i);
+            for (uint32_t j = 0; j < batch.waitSemaphoreCount; ++j)
+                if (batch.pWaitSemaphores[j]->value < values->wait_values[j]) return;
+            for (uint32_t j = 0; j < batch.signalSemaphoreCount; ++j)
+                batch.pSignalSemaphores[j]->value = values->signal_values[j];
+            ++entry->timeline_cursor;
+            WakeAllConditionVariable(&device->sync_changed);
+        }
+        retire_timeline_front(device, !device->lost);
+    }
+}
+
+static bool timeline_only_submit(VkDevice device, uint32_t count, const VkSubmitInfo *submits)
+{
+    if (!device->timeline_semaphore_enabled || !count) return false;
+    bool has_timeline = false;
+    for (uint32_t i = 0; i < count; ++i) {
+        const auto &batch = submits[i];
+        if (batch.commandBufferCount ||
+            (batch.waitSemaphoreCount && !batch.pWaitSemaphores) ||
+            (batch.signalSemaphoreCount && !batch.pSignalSemaphores)) return false;
+        for (uint32_t j = 0; j < batch.waitSemaphoreCount; ++j) {
+            const auto *sem = find_semaphore(device, batch.pWaitSemaphores[j]);
+            if (!sem || !sem->timeline) return false;
+            has_timeline = true;
+        }
+        for (uint32_t j = 0; j < batch.signalSemaphoreCount; ++j) {
+            const auto *sem = find_semaphore(device, batch.pSignalSemaphores[j]);
+            if (!sem || !sem->timeline) return false;
+            has_timeline = true;
+        }
+    }
+    return has_timeline;
+}
+
+static uint64_t timeline_predecessor_limit(const osvgpu_submission &entry, uint32_t batch_limit,
+    VkSemaphore semaphore, uint64_t value)
+{
+    for (auto *values = entry.timeline_values; values; values = values->next) {
+        const uint32_t i = values->batch_index;
+        if (i < entry.timeline_cursor || i >= batch_limit) continue;
+        const auto &batch = entry.inputs.batches[i];
+        // The host must be able to satisfy a predecessor wait before this signal.
+        for (uint32_t j = 0; j < batch.waitSemaphoreCount; ++j)
+            if (batch.pWaitSemaphores[j] == semaphore)
+                value = std::max(value, values->wait_values[j]);
+        for (uint32_t j = 0; j < batch.signalSemaphoreCount; ++j)
+            if (batch.pSignalSemaphores[j] == semaphore)
+                value = std::max(value, values->signal_values[j]);
+    }
+    return value;
+}
+
+static VkResult enqueue_timeline_submit(VkDevice device, uint32_t count,
+    const VkSubmitInfo *submits, VkFence fence)
+{
+    const auto submit_fence = fence ? find_fence(device, fence) : VK_NULL_HANDLE;
+    if (fence && (!submit_fence || submit_fence->signaled || submit_fence->in_flight))
+        return VK_ERROR_INITIALIZATION_FAILED;
+    auto *entry = new (std::nothrow) osvgpu_submission{};
+    if (!entry) return VK_ERROR_OUT_OF_HOST_MEMORY;
+    VkResult result = entry->inputs.copy(count, submits);
+    for (uint32_t i = 0; result == VK_SUCCESS && i < count; ++i) {
+        const auto &batch = entry->inputs.batches[i];
+        result = snapshot_timeline_submit_values(device, *entry, i, true);
+        if (result != VK_SUCCESS) break;
+        const auto *values = timeline_batch_values(*entry, i);
+        if (!values && (batch.waitSemaphoreCount || batch.signalSemaphoreCount)) {
+            result = VK_ERROR_INITIALIZATION_FAILED;
+            break;
+        }
+        for (uint32_t j = 0; j < batch.waitSemaphoreCount; ++j)
+            if (!transfer_wait_stage_mask_valid(batch.pWaitDstStageMask[j]))
+                result = VK_ERROR_INITIALIZATION_FAILED;
+        for (uint32_t j = 0; result == VK_SUCCESS && j < batch.signalSemaphoreCount; ++j) {
+            VkSemaphore sem = batch.pSignalSemaphores[j];
+            uint64_t limit = sem->value;
+            for (auto *pending = device->timeline_head; pending; pending = pending->timeline_next)
+                limit = timeline_predecessor_limit(*pending, pending->inputs.initialized, sem, limit);
+            limit = timeline_predecessor_limit(*entry, i, sem, limit);
+            for (uint32_t k = 0; k < batch.waitSemaphoreCount; ++k)
+                if (batch.pWaitSemaphores[k] == sem)
+                    limit = std::max(limit, values->wait_values[k]);
+            for (uint32_t k = 0; k < j; ++k)
+                if (batch.pSignalSemaphores[k] == sem) result = VK_ERROR_INITIALIZATION_FAILED;
+            if (values->signal_values[j] <= limit) result = VK_ERROR_INITIALIZATION_FAILED;
+        }
+    }
+    if (result != VK_SUCCESS) {
+        release_timeline_submit_values(*entry);
+        delete entry;
+        return result;
+    }
+    entry->fence = submit_fence;
+    if (submit_fence) submit_fence->in_flight = true;
+    if (device->timeline_tail) device->timeline_tail->timeline_next = entry;
+    else device->timeline_head = entry;
+    device->timeline_tail = entry;
+    progress_timeline_queue(device);
     return VK_SUCCESS;
 }
 #endif
@@ -4161,7 +4340,11 @@ static VKAPI_ATTR VkResult VKAPI_CALL queue_wait_idle(VkQueue queue)
         return VK_ERROR_INITIALIZATION_FAILED;
     VkDevice device = queue->owner;
     AcquireSRWLockExclusive(&device->sync_lock);
-    while (device->queue_busy && !device->lost) {
+    while ((device->queue_busy
+#ifdef OSVGPU_WDDM_FIXTURE
+        || device->timeline_head
+#endif
+        ) && !device->lost) {
         if (!SleepConditionVariableSRW(&device->sync_changed,
                 &device->sync_lock, INFINITE, 0)) {
             ReleaseSRWLockExclusive(&device->sync_lock);
@@ -7784,6 +7967,9 @@ static VkResult fail_submission_after_work(VkDevice device, osvgpu_submission &s
     release_submission_staging(device, submission);
     AcquireSRWLockExclusive(&device->sync_lock);
     device->lost = true;
+#ifdef OSVGPU_WDDM_FIXTURE
+    progress_timeline_queue(device);
+#endif
     release_submission_layouts(submission, false);
     release_submission_commands(submission, false);
     release_submit_reservations(submission);
@@ -8458,6 +8644,17 @@ static VKAPI_ATTR VkResult VKAPI_CALL queue_submit(VkQueue queue, uint32_t count
         ReleaseSRWLockExclusive(&device->sync_lock);
         return VK_ERROR_INITIALIZATION_FAILED;
     }
+#ifdef OSVGPU_WDDM_FIXTURE
+    if (timeline_only_submit(device, count, submits)) {
+        const VkResult result = enqueue_timeline_submit(device, count, submits, fence);
+        ReleaseSRWLockExclusive(&device->sync_lock);
+        return result;
+    }
+    if (device->timeline_head) {
+        ReleaseSRWLockExclusive(&device->sync_lock);
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+#endif
     device->queue_busy = true;
     ReleaseSRWLockExclusive(&device->sync_lock);
     osvgpu_submission submission{};
@@ -8486,7 +8683,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL queue_submit(VkQueue queue, uint32_t count
     for (uint32_t i = 0; i < count; ++i) {
         const auto &batch = submits[i];
 #ifdef OSVGPU_WDDM_FIXTURE
-        validation_result = snapshot_timeline_submit_values(device, submission, batch);
+        validation_result = snapshot_timeline_submit_values(device, submission, i);
         if (validation_result != VK_SUCCESS) {
             valid = false;
             break;
@@ -8651,6 +8848,9 @@ static VKAPI_ATTR void VKAPI_CALL destroy_device(VkDevice device,
     if (!device) return;
     AcquireSRWLockExclusive(&device->sync_lock);
     device->memory_tearing_down = true;
+#ifdef OSVGPU_WDDM_FIXTURE
+    while (device->timeline_head) retire_timeline_front(device, false);
+#endif
     while (device->memory_operations_in_flight)
         SleepConditionVariableSRW(&device->sync_changed, &device->sync_lock,
             INFINITE, 0);

@@ -574,6 +574,72 @@ static void test_timeline_host_semaphores(PFN_vkGetInstanceProcAddr gipa,
         VK_ERROR_INITIALIZATION_FAILED && GetTickCount64() - submit_start < 1000);
     destroy_semaphore(device, binary, nullptr);
 
+    const auto create_fence = reinterpret_cast<PFN_vkCreateFence>(gdpa(device, "vkCreateFence"));
+    const auto fence_status = reinterpret_cast<PFN_vkGetFenceStatus>(gdpa(device, "vkGetFenceStatus"));
+    const auto destroy_fence = reinterpret_cast<PFN_vkDestroyFence>(gdpa(device, "vkDestroyFence"));
+    assert(create_fence && fence_status && destroy_fence);
+    VkFenceCreateInfo fence_info{};
+    fence_info.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
+    VkFence deferred_fence{}, following_fence{};
+    assert(create_fence(device, &fence_info, nullptr, &deferred_fence) == VK_SUCCESS);
+    assert(create_fence(device, &fence_info, nullptr, &following_fence) == VK_SUCCESS);
+    uint64_t wait_for_host = 1000;
+    uint64_t signal_from_queue = 1001;
+    VkTimelineSemaphoreSubmitInfo deferred_info{};
+    deferred_info.sType = VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO;
+    deferred_info.waitSemaphoreValueCount = 1;
+    deferred_info.pWaitSemaphoreValues = &wait_for_host;
+    deferred_info.signalSemaphoreValueCount = 1;
+    deferred_info.pSignalSemaphoreValues = &signal_from_queue;
+    submit = {};
+    submit.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+    submit.pNext = &deferred_info;
+    submit.waitSemaphoreCount = 1;
+    submit.pWaitSemaphores = &first;
+    submit.pWaitDstStageMask = &transfer_stage;
+    submit.signalSemaphoreCount = 1;
+    submit.pSignalSemaphores = &second;
+    uint64_t premature_value = 999;
+    VkTimelineSemaphoreSubmitInfo premature_info{};
+    premature_info.sType = VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO;
+    premature_info.signalSemaphoreValueCount = 1;
+    premature_info.pSignalSemaphoreValues = &premature_value;
+    VkSubmitInfo premature_submit{};
+    premature_submit.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+    premature_submit.pNext = &premature_info;
+    premature_submit.signalSemaphoreCount = 1;
+    premature_submit.pSignalSemaphores = &first;
+    const VkSubmitInfo rejected_batches[] = {submit, premature_submit};
+    assert(queue_submit(queue, 2, rejected_batches, deferred_fence) ==
+        VK_ERROR_INITIALIZATION_FAILED);
+    assert(fence_status(device, deferred_fence) == VK_NOT_READY);
+    assert(osvgpu_vulkan_fixture_timeline_live_arrays() == 0);
+    assert(queue_submit(queue, 1, &submit, deferred_fence) == VK_SUCCESS);
+    assert(fence_status(device, deferred_fence) == VK_NOT_READY);
+
+    const auto pending_arrays = osvgpu_vulkan_fixture_timeline_live_arrays();
+    assert(queue_submit(queue, 1, &premature_submit, following_fence) ==
+        VK_ERROR_INITIALIZATION_FAILED);
+    assert(fence_status(device, following_fence) == VK_NOT_READY);
+    assert(osvgpu_vulkan_fixture_timeline_live_arrays() == pending_arrays);
+    wait_for_host = UINT64_MAX;
+    signal_from_queue = 1002;
+    deferred_info.waitSemaphoreValueCount = 0;
+    submit.waitSemaphoreCount = 0;
+    assert(queue_submit(queue, 1, &submit, following_fence) == VK_SUCCESS);
+    assert(fence_status(device, following_fence) == VK_NOT_READY);
+    signal_from_queue = UINT64_MAX;
+    signal_info.semaphore = first;
+    signal_info.value = 1000;
+    assert(signal(device, &signal_info) == VK_SUCCESS);
+    assert(fence_status(device, deferred_fence) == VK_SUCCESS);
+    assert(fence_status(device, following_fence) == VK_SUCCESS);
+    assert(get_counter(device, second, &value) == VK_SUCCESS && value == 1002);
+    assert(osvgpu_vulkan_fixture_timeline_live_arrays() == 0);
+    destroy_fence(device, following_fence, nullptr);
+    destroy_fence(device, deferred_fence, nullptr);
+    std::puts("PASS fixture timeline FIFO: same-thread signal, owned values and fence retirement");
+
     VkDevice other{};
     assert(create_device(physical, &info, nullptr, &other) == VK_SUCCESS && other);
     const auto other_counter = reinterpret_cast<PFN_vkGetSemaphoreCounterValueKHR>(
