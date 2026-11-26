@@ -623,13 +623,13 @@ static bool layout_destroy_allocator_valid(bool has_explicit_allocator,
 }
 
 template <typename T>
-static T *allocate_vulkan_array(const VkAllocationCallbacks *allocator, size_t count)
+static T *allocate_vulkan_array(const VkAllocationCallbacks *allocator, size_t count,
+    VkSystemAllocationScope scope = VK_SYSTEM_ALLOCATION_SCOPE_OBJECT)
 {
     if (!count || count > SIZE_MAX / sizeof(T)) return nullptr;
     const size_t bytes = count * sizeof(T);
     void *storage = allocator
-        ? allocator->pfnAllocation(allocator->pUserData, bytes, alignof(T),
-            VK_SYSTEM_ALLOCATION_SCOPE_OBJECT)
+        ? allocator->pfnAllocation(allocator->pUserData, bytes, alignof(T), scope)
         : std::malloc(bytes);
     return static_cast<T *>(storage);
 }
@@ -3575,6 +3575,207 @@ static VkDescriptorSet find_descriptor_set(VkDescriptorPool pool, VkDescriptorSe
     return nullptr;
 }
 
+static bool descriptor_payload_index(VkDescriptorSet set, uint32_t binding,
+    uint32_t element, uint64_t &index)
+{
+    if (!set) return false;
+    for (uint32_t i = 0; i < set->binding_count; ++i) {
+        const auto &definition = set->bindings[i];
+        if (definition.binding != binding) continue;
+        if (element >= definition.descriptorCount) return false;
+        size_t type_index = 0;
+        if (!descriptor_type_index(definition.descriptorType, type_index)) return false;
+        uint64_t base = 0;
+        for (size_t j = 0; j < type_index; ++j)
+            base += set->descriptor_counts[j];
+        for (uint32_t j = 0; j < i; ++j)
+            if (set->bindings[j].descriptorType == definition.descriptorType)
+                base += set->bindings[j].descriptorCount;
+        index = base + element;
+        return index < set->payload_count;
+    }
+    return false;
+}
+
+static bool descriptor_range_index(VkDescriptorSet set, uint32_t binding_number,
+    uint32_t element, uint32_t offset, VkDescriptorType type, uint64_t &index)
+{
+    const VkDescriptorSetLayoutBinding *first = nullptr;
+    for (uint32_t i = 0; i < set->binding_count; ++i)
+        if (set->bindings[i].binding == binding_number) first = &set->bindings[i];
+    if (!first || first->descriptorType != type || element >= first->descriptorCount)
+        return false;
+    uint64_t position = static_cast<uint64_t>(element) + offset;
+    const auto *current = first;
+    while (position >= current->descriptorCount) {
+        position -= current->descriptorCount;
+        const uint32_t previous_number = current->binding;
+        current = nullptr;
+        for (uint32_t i = 0; i < set->binding_count; ++i)
+            if (set->bindings[i].binding > previous_number &&
+                (!current || set->bindings[i].binding < current->binding))
+                current = &set->bindings[i];
+        if (!current) return false;
+        if (current->descriptorCount &&
+            (current->descriptorType != type || current->stageFlags != first->stageFlags ||
+             current->pImmutableSamplers != first->pImmutableSamplers)) return false;
+    }
+    return descriptor_payload_index(set, current->binding, static_cast<uint32_t>(position), index);
+}
+
+static bool descriptor_payload_type(VkDescriptorType type, size_t &size)
+{
+    switch (type) {
+    case VK_DESCRIPTOR_TYPE_SAMPLER:
+        size = sizeof(VkDescriptorImageInfo); return true;
+    case VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER:
+        size = sizeof(VkDescriptorImageInfo); return true;
+    case VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE:
+    case VK_DESCRIPTOR_TYPE_STORAGE_IMAGE:
+    case VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT:
+        size = sizeof(VkDescriptorImageInfo); return true;
+    case VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER:
+    case VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER:
+        size = sizeof(VkBufferView); return true;
+    case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER:
+    case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER:
+    case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC:
+    case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC:
+        size = sizeof(VkDescriptorBufferInfo); return true;
+    default:
+        return false;
+    }
+}
+
+struct osvgpu_descriptor_update {
+    VkDescriptorSet set;
+    uint64_t index;
+    const void *bytes;
+    size_t size;
+    uint8_t *prepared;
+};
+
+static VKAPI_ATTR void VKAPI_CALL update_descriptor_sets(VkDevice device,
+    uint32_t write_count, const VkWriteDescriptorSet *writes,
+    uint32_t copy_count, const VkCopyDescriptorSet *copies)
+{
+    if (!device || (write_count && !writes) || (copy_count && !copies)) return;
+    uint64_t update_count = 0;
+    for (uint32_t i = 0; i < write_count; ++i)
+        update_count += writes[i].descriptorCount;
+    for (uint32_t i = 0; i < copy_count; ++i)
+        update_count += copies[i].descriptorCount;
+    if (update_count > SIZE_MAX / sizeof(osvgpu_descriptor_update)) return;
+    auto *updates = static_cast<osvgpu_descriptor_update *>(
+        std::calloc(static_cast<size_t>(update_count), sizeof(osvgpu_descriptor_update)));
+    if (update_count && !updates) return;
+    size_t count = 0;
+    bool valid = true;
+    AcquireSRWLockExclusive(&device->sync_lock);
+    for (uint32_t i = 0; valid && i < write_count; ++i) {
+        const auto &write = writes[i];
+        if (write.sType != VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET || write.pNext ||
+            !write.descriptorCount || !write.dstSet) {
+            valid = false; break;
+        }
+        VkDescriptorSet set = nullptr;
+        for (VkDescriptorPool pool = device->descriptor_pools; pool && !set;
+             pool = pool->next)
+            set = find_descriptor_set(pool, write.dstSet);
+        size_t element_size = 0;
+        if (!set || set->owner != device ||
+            !descriptor_payload_type(write.descriptorType, element_size)) {
+            valid = false; break;
+        }
+        const bool image_type = write.descriptorType == VK_DESCRIPTOR_TYPE_SAMPLER ||
+            write.descriptorType == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER ||
+            write.descriptorType == VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE ||
+            write.descriptorType == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE ||
+            write.descriptorType == VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT;
+        const bool texel_type = write.descriptorType == VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER ||
+            write.descriptorType == VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER;
+        if ((image_type && !write.pImageInfo) || (texel_type && !write.pTexelBufferView) ||
+            (!image_type && !texel_type && !write.pBufferInfo)) {
+            valid = false; break;
+        }
+        const void *source = image_type ? static_cast<const void *>(write.pImageInfo) :
+            texel_type ? static_cast<const void *>(write.pTexelBufferView) :
+            static_cast<const void *>(write.pBufferInfo);
+        for (uint32_t n = 0; n < write.descriptorCount; ++n) {
+            uint64_t index = 0;
+            if (!descriptor_range_index(set, write.dstBinding,
+                    write.dstArrayElement, n, write.descriptorType, index)) { valid = false; break; }
+            updates[count++] = {set, index,
+                static_cast<const uint8_t *>(source) + element_size * n, element_size, nullptr};
+        }
+    }
+    for (uint32_t i = 0; valid && i < copy_count; ++i) {
+        const auto &copy = copies[i];
+        if (copy.sType != VK_STRUCTURE_TYPE_COPY_DESCRIPTOR_SET || copy.pNext ||
+            !copy.descriptorCount || !copy.srcSet || !copy.dstSet) {
+            valid = false; break;
+        }
+        VkDescriptorSet src = nullptr, dst = nullptr;
+        for (VkDescriptorPool pool = device->descriptor_pools; pool; pool = pool->next) {
+            if (!src) src = find_descriptor_set(pool, copy.srcSet);
+            if (!dst) dst = find_descriptor_set(pool, copy.dstSet);
+        }
+        const VkDescriptorSetLayoutBinding *source_binding = nullptr, *destination_binding = nullptr;
+        if (src) for (uint32_t b = 0; b < src->binding_count; ++b)
+            if (src->bindings[b].binding == copy.srcBinding) source_binding = &src->bindings[b];
+        if (dst) for (uint32_t b = 0; b < dst->binding_count; ++b)
+            if (dst->bindings[b].binding == copy.dstBinding) destination_binding = &dst->bindings[b];
+        if (!src || !dst || src->owner != device || dst->owner != device ||
+            !source_binding || !destination_binding ||
+            source_binding->descriptorType != destination_binding->descriptorType) {
+            valid = false; break;
+        }
+        for (uint32_t n = 0; n < copy.descriptorCount; ++n) {
+            uint64_t src_index = 0, dst_index = 0;
+            if (!descriptor_range_index(src, copy.srcBinding, copy.srcArrayElement, n,
+                    source_binding->descriptorType, src_index) ||
+                !descriptor_range_index(dst, copy.dstBinding, copy.dstArrayElement, n,
+                    destination_binding->descriptorType, dst_index)) { valid = false; break; }
+            size_t payload_size = 0;
+            if (!descriptor_payload_type(source_binding->descriptorType, payload_size)) {
+                valid = false; break;
+            }
+            const void *source = &src->payloads[src_index];
+            for (size_t j = count; j > 0; --j) {
+                if (updates[j - 1].set == src && updates[j - 1].index == src_index) {
+                    source = updates[j - 1].bytes;
+                    break;
+                }
+            }
+            updates[count++] = {dst, dst_index, source, payload_size, nullptr};
+        }
+    }
+    for (size_t i = 0; valid && i < count; ++i) {
+        auto &update = updates[i];
+        if (!update.bytes || !update.size) continue;
+        auto *prepared = allocate_vulkan_array<osvgpu_descriptor_payload>(
+            update.set->pool->allocator.pfnAllocation ? &update.set->pool->allocator : nullptr,
+            1, VK_SYSTEM_ALLOCATION_SCOPE_COMMAND);
+        if (!prepared) { valid = false; break; }
+        std::memset(prepared, 0, sizeof(*prepared));
+        std::memcpy(prepared, update.bytes, update.size);
+        update.prepared = reinterpret_cast<uint8_t *>(prepared);
+    }
+    if (valid) {
+        for (size_t i = 0; i < count; ++i) {
+            auto &update = updates[i];
+            if (!update.prepared) continue;
+            update.set->payloads[update.index] = *reinterpret_cast<osvgpu_descriptor_payload *>(
+                update.prepared);
+        }
+    }
+    for (size_t i = 0; i < count; ++i)
+        free_vulkan_array(reinterpret_cast<osvgpu_descriptor_payload *>(updates[i].prepared),
+            updates[i].set->pool->allocator);
+    ReleaseSRWLockExclusive(&device->sync_lock);
+    std::free(updates);
+}
+
 static void release_descriptor_set(VkDescriptorSet set,
     const VkAllocationCallbacks &allocator)
 {
@@ -4203,6 +4404,50 @@ static VKAPI_ATTR VkResult VKAPI_CALL free_descriptor_sets(VkDevice device,
 }
 
 #ifdef OSVGPU_WDDM_FIXTURE
+extern "C" bool osvgpu_vulkan_fixture_copy_descriptor_payload(VkDevice device,
+    VkDescriptorSet set, uint32_t binding, uint32_t element, VkDescriptorType *type,
+    void *output, size_t *size)
+{
+    if (!device || !size) return false;
+    AcquireSRWLockShared(&device->sync_lock);
+    VkDescriptorSet found = nullptr;
+    for (VkDescriptorPool pool = device->descriptor_pools; pool && !found; pool = pool->next)
+        found = find_descriptor_set(pool, set);
+    uint64_t index = 0;
+    const VkDescriptorSetLayoutBinding *definition = nullptr;
+    if (found) for (uint32_t i = 0; i < found->binding_count; ++i)
+        if (found->bindings[i].binding == binding) definition = &found->bindings[i];
+    size_t required = 0;
+    if (definition) (void)descriptor_payload_type(definition->descriptorType, required);
+    if (!found || found->owner != device || !definition || !required ||
+        !descriptor_payload_index(found, binding, element, index) ||
+        (output && *size < required)) {
+        ReleaseSRWLockShared(&device->sync_lock);
+        return false;
+    }
+    if (type) *type = definition->descriptorType;
+    if (!output) { *size = required; ReleaseSRWLockShared(&device->sync_lock); return false; }
+    const void *payload = nullptr;
+    switch (definition->descriptorType) {
+    case VK_DESCRIPTOR_TYPE_SAMPLER:
+        payload = &found->payloads[index].image.sampler; break;
+    case VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER:
+    case VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE:
+    case VK_DESCRIPTOR_TYPE_STORAGE_IMAGE:
+    case VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT:
+        payload = &found->payloads[index].image; break;
+    case VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER:
+    case VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER:
+        payload = &found->payloads[index].texel_buffer_view; break;
+    default:
+        payload = &found->payloads[index].buffer; break;
+    }
+    std::memcpy(output, payload, required);
+    *size = required;
+    ReleaseSRWLockShared(&device->sync_lock);
+    return true;
+}
+
 extern "C" bool osvgpu_vulkan_fixture_device_lock_available(VkDevice device)
 {
     if (!device || !TryAcquireSRWLockExclusive(&device->sync_lock)) return false;
@@ -6723,6 +6968,8 @@ static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL get_device_proc_addr(
         return reinterpret_cast<PFN_vkVoidFunction>(allocate_descriptor_sets);
     if (!std::strcmp(name, "vkFreeDescriptorSets"))
         return reinterpret_cast<PFN_vkVoidFunction>(free_descriptor_sets);
+    if (!std::strcmp(name, "vkUpdateDescriptorSets"))
+        return reinterpret_cast<PFN_vkVoidFunction>(update_descriptor_sets);
     if (!std::strcmp(name, "vkCreateImage"))
         return reinterpret_cast<PFN_vkVoidFunction>(create_image);
     if (!std::strcmp(name, "vkDestroyImage"))
@@ -6943,6 +7190,7 @@ vk_icdGetInstanceProcAddr(VkInstance instance, const char *name)
     PROC(vkResetDescriptorPool, reset_descriptor_pool);
     PROC(vkAllocateDescriptorSets, allocate_descriptor_sets);
     PROC(vkFreeDescriptorSets, free_descriptor_sets);
+    PROC(vkUpdateDescriptorSets, update_descriptor_sets);
     PROC(vkCreateImage, create_image);
     PROC(vkDestroyImage, destroy_image);
     PROC(vkGetImageMemoryRequirements, get_image_memory_requirements);

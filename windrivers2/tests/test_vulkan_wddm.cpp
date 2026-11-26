@@ -63,6 +63,8 @@ extern "C" uint32_t WINAPI osvgpu_vulkan_fixture_cmd_label_suppressed_depth(VkCo
 extern "C" bool WINAPI osvgpu_vulkan_fixture_copy_queue_active_label(
     VkQueue, uint32_t, char *, size_t *, float [4]);
 extern "C" bool osvgpu_vulkan_fixture_device_lock_available(VkDevice);
+extern "C" bool osvgpu_vulkan_fixture_copy_descriptor_payload(VkDevice,
+    VkDescriptorSet, uint32_t, uint32_t, VkDescriptorType *, void *, size_t *);
 
 static constexpr LUID luid{0x12ab3456, -37};
 static constexpr LUID second_luid{0x12ab4567, -37};
@@ -3833,10 +3835,13 @@ static void test_public_descriptor_pool_lifecycle(PFN_vkGetInstanceProcAddr gipa
         gdpa(device, "vkAllocateDescriptorSets"));
     const auto free_sets = reinterpret_cast<PFN_vkFreeDescriptorSets>(
         gdpa(device, "vkFreeDescriptorSets"));
+    const auto update_sets = reinterpret_cast<PFN_vkUpdateDescriptorSets>(
+        gdpa(device, "vkUpdateDescriptorSets"));
     assert(create_set_layout && destroy_set_layout && create_pool && destroy_pool &&
-        reset_pool && allocate_sets && free_sets);
+        reset_pool && allocate_sets && free_sets && update_sets);
     const char *commands[] = {"vkCreateDescriptorPool", "vkDestroyDescriptorPool",
-        "vkResetDescriptorPool", "vkAllocateDescriptorSets", "vkFreeDescriptorSets"};
+        "vkResetDescriptorPool", "vkAllocateDescriptorSets", "vkFreeDescriptorSets",
+        "vkUpdateDescriptorSets"};
     for (const char *name : commands) assert(gipa(instance, name) == gdpa(device, name));
 
     VkDescriptorSetLayoutBinding bindings[2]{};
@@ -3876,6 +3881,53 @@ static void test_public_descriptor_pool_lifecycle(PFN_vkGetInstanceProcAddr gipa
     allocate_info.pSetLayouts = &layout;
     VkDescriptorSet first{};
     assert(allocate_sets(device, &allocate_info, &first) == VK_SUCCESS && first);
+    VkDescriptorBufferInfo buffer_infos[2] = {
+        {reinterpret_cast<VkBuffer>(0x1234), 16, 64},
+        {reinterpret_cast<VkBuffer>(0x5678), 32, 96}};
+    VkWriteDescriptorSet write{};
+    write.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+    write.dstSet = first;
+    write.dstBinding = 0;
+    write.descriptorCount = 2;
+    write.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+    write.pBufferInfo = buffer_infos;
+    update_sets(device, 1, &write, 0, nullptr);
+    VkDescriptorBufferInfo stored_buffer{};
+    VkDescriptorType stored_type{};
+    size_t stored_size = sizeof(stored_buffer);
+    assert(osvgpu_vulkan_fixture_copy_descriptor_payload(device, first, 0, 1,
+        &stored_type, &stored_buffer, &stored_size) &&
+        stored_type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER &&
+        !std::memcmp(&stored_buffer, &buffer_infos[1], sizeof(stored_buffer)));
+    write.dstBinding = 1;
+    write.descriptorCount = 1;
+    write.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+    write.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+    update_sets(device, 1, &write, 0, nullptr);
+    stored_size = sizeof(stored_buffer);
+    assert(osvgpu_vulkan_fixture_copy_descriptor_payload(device, first, 1, 0,
+        &stored_type, &stored_buffer, &stored_size) &&
+        stored_type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER &&
+        stored_buffer.buffer == VK_NULL_HANDLE && stored_buffer.offset == 0 &&
+        stored_buffer.range == 0);
+    write.dstBinding = 99;
+    update_sets(device, 1, &write, 0, nullptr);
+    write.dstSet = reinterpret_cast<VkDescriptorSet>(static_cast<uintptr_t>(1));
+    update_sets(device, 1, &write, 0, nullptr);
+    VkCopyDescriptorSet descriptor_copy{};
+    descriptor_copy.sType = VK_STRUCTURE_TYPE_COPY_DESCRIPTOR_SET;
+    descriptor_copy.srcSet = first;
+    descriptor_copy.srcBinding = 0;
+    descriptor_copy.dstSet = first;
+    descriptor_copy.dstBinding = 0;
+    descriptor_copy.dstArrayElement = 1;
+    descriptor_copy.descriptorCount = 1;
+    update_sets(device, 0, nullptr, 1, &descriptor_copy);
+    stored_buffer = {};
+    stored_size = sizeof(stored_buffer);
+    assert(osvgpu_vulkan_fixture_copy_descriptor_payload(device, first, 0, 1,
+        &stored_type, &stored_buffer, &stored_size) &&
+        !std::memcmp(&stored_buffer, &buffer_infos[0], sizeof(stored_buffer)));
     // Duplicate pool-size entries sum to the exact two-uniform/one-storage quota.
     VkDescriptorSetLayout batch_layouts[2] = {layout, layout};
     allocate_info.descriptorSetCount = 2;
@@ -3895,6 +3947,85 @@ static void test_public_descriptor_pool_lifecycle(PFN_vkGetInstanceProcAddr gipa
     const VkDescriptorSet free_after_layout_destroy[2] = {VK_NULL_HANDLE, first};
     assert(free_sets(device, pool, 2, free_after_layout_destroy) == VK_SUCCESS);
     destroy_pool(device, pool, nullptr);
+
+    // Exercise ordered writes and copies over consecutive compatible bindings,
+    // including a zero-count binding and an omitted binding number.
+    VkDescriptorSetLayoutBinding span_bindings[4]{};
+    span_bindings[0] = {0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
+    span_bindings[1] = {1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 0, 0, nullptr};
+    span_bindings[2] = {3, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
+    span_bindings[3] = {4, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
+    VkDescriptorSetLayoutCreateInfo span_info{};
+    span_info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
+    span_info.bindingCount = 4; span_info.pBindings = span_bindings;
+    VkDescriptorSetLayout span_layout{};
+    assert(create_set_layout(device, &span_info, nullptr, &span_layout) == VK_SUCCESS);
+    VkDescriptorPoolSize span_size{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 6};
+    VkDescriptorPoolCreateInfo span_pool_info{};
+    span_pool_info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
+    span_pool_info.maxSets = 2; span_pool_info.poolSizeCount = 1;
+    span_pool_info.pPoolSizes = &span_size;
+    device_allocator_state span_state{};
+    VkAllocationCallbacks span_allocator{};
+    span_allocator.pUserData = &span_state; span_allocator.pfnAllocation = device_allocate;
+    span_allocator.pfnReallocation = device_reallocate; span_allocator.pfnFree = device_free;
+    VkDescriptorPool span_pool{};
+    assert(create_pool(device, &span_pool_info, &span_allocator, &span_pool) == VK_SUCCESS);
+    VkDescriptorSetAllocateInfo span_alloc{};
+    span_alloc.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+    span_alloc.descriptorPool = span_pool; span_alloc.descriptorSetCount = 1;
+    span_alloc.pSetLayouts = &span_layout;
+    VkDescriptorSet span_set{};
+    assert(allocate_sets(device, &span_alloc, &span_set) == VK_SUCCESS);
+    VkDescriptorBufferInfo span_data[3] = {{reinterpret_cast<VkBuffer>(1), 1, 10},
+        {reinterpret_cast<VkBuffer>(2), 2, 20}, {reinterpret_cast<VkBuffer>(3), 3, 30}};
+    VkWriteDescriptorSet span_write{};
+    span_write.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET; span_write.dstSet = span_set;
+    span_write.dstBinding = 0; span_write.descriptorCount = 3;
+    span_write.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER; span_write.pBufferInfo = span_data;
+    span_write.pImageInfo = reinterpret_cast<const VkDescriptorImageInfo *>(1);
+    span_write.pTexelBufferView = reinterpret_cast<const VkBufferView *>(1);
+    const UINT alloc_before = span_state.allocated, free_before = span_state.freed;
+    for (int n = 0; n < 8; ++n) update_sets(device, 1, &span_write, 0, nullptr);
+    assert(span_state.allocated - alloc_before == span_state.freed - free_before);
+    auto check_span = [&](uint32_t binding, const VkDescriptorBufferInfo &expected) {
+        VkDescriptorBufferInfo value{}; VkDescriptorType type{}; size_t size = sizeof(value);
+        assert(osvgpu_vulkan_fixture_copy_descriptor_payload(device, span_set, binding, 0,
+            &type, &value, &size) && !std::memcmp(&value, &expected, sizeof(value)));
+    };
+    check_span(0, span_data[0]); check_span(3, span_data[1]); check_span(4, span_data[2]);
+    VkDescriptorSet span_destination{};
+    assert(allocate_sets(device, &span_alloc, &span_destination) == VK_SUCCESS);
+    VkCopyDescriptorSet span_copy{};
+    span_copy.sType = VK_STRUCTURE_TYPE_COPY_DESCRIPTOR_SET;
+    span_copy.srcSet = span_set; span_copy.dstSet = span_destination;
+    span_copy.srcBinding = 0; span_copy.dstBinding = 0; span_copy.descriptorCount = 3;
+    update_sets(device, 0, nullptr, 1, &span_copy);
+    for (uint32_t n = 0; n < 3; ++n) {
+        const uint32_t binding = n == 0 ? 0 : n + 2;
+        VkDescriptorBufferInfo value{}; VkDescriptorType type{}; size_t size = sizeof(value);
+        assert(osvgpu_vulkan_fixture_copy_descriptor_payload(device, span_destination,
+            binding, 0, &type, &value, &size) &&
+            !std::memcmp(&value, &span_data[n], sizeof(value)));
+    }
+    VkDescriptorBufferInfo replacement{reinterpret_cast<VkBuffer>(4), 4, 40};
+    span_write.descriptorCount = 1; span_write.pBufferInfo = &replacement;
+    VkCopyDescriptorSet ordered[2]{};
+    for (auto &copy : ordered) { copy.sType = VK_STRUCTURE_TYPE_COPY_DESCRIPTOR_SET;
+        copy.srcSet = span_set; copy.dstSet = span_set; copy.descriptorCount = 1; }
+    ordered[0].srcBinding = 0; ordered[0].dstBinding = 3;
+    ordered[1].srcBinding = 3; ordered[1].dstBinding = 4;
+    update_sets(device, 1, &span_write, 2, ordered);
+    check_span(0, replacement); check_span(3, replacement); check_span(4, replacement);
+    span_write.descriptorCount = 3; span_write.pBufferInfo = span_data;
+    const UINT fail_alloc = span_state.allocated, fail_free = span_state.freed;
+    device_allocation_fail_countdown = 1;
+    update_sets(device, 1, &span_write, 0, nullptr);
+    assert(span_state.allocated - fail_alloc == span_state.freed - fail_free + 1);
+    check_span(0, replacement); check_span(3, replacement); check_span(4, replacement);
+    destroy_pool(device, span_pool, &span_allocator);
+    destroy_set_layout(device, span_layout, nullptr);
+    assert(span_state.allocated == span_state.freed + 1);
 
     // Failing the second set payload after the first is complete rolls the
     // whole batch back, nulls every output, and leaves the pool reusable.
