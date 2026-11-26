@@ -280,6 +280,10 @@ int main(int argc, char **argv)
         CHECK(std::strcmp(extension_list[2].extensionName, VK_EXT_DEBUG_REPORT_EXTENSION_NAME) == 0);
         CHECK(extension_list[2].specVersion == VK_EXT_DEBUG_REPORT_SPEC_VERSION);
         value = 1;
+        CHECK(extensions(nullptr, &value, extension_list) == VK_INCOMPLETE && value == 1);
+        CHECK(std::strcmp(extension_list[0].extensionName,
+            VK_KHR_GET_PHYSICAL_DEVICE_PROPERTIES_2_EXTENSION_NAME) == 0);
+        value = 1;
         CHECK(layers(&value, nullptr) == VK_SUCCESS && value == 0);
         for (uint32_t version_request : {
                  VK_API_VERSION_1_1, VK_MAKE_API_VERSION(1, 1, 0, 0),
@@ -326,6 +330,12 @@ int main(int argc, char **argv)
         const auto pdpa = GET(vk_icdGetPhysicalDeviceProcAddr, nullptr,
                               "vk_icdGetPhysicalDeviceProcAddr");
         CHECK(pdpa && !pdpa(instance, "vkGetPhysicalDeviceProperties2"));
+        for (const char *name : {"vkGetPhysicalDeviceCalibrateableTimeDomainsKHR",
+                "vkGetPhysicalDeviceCalibrateableTimeDomainsEXT",
+                "vkGetCalibratedTimestampsKHR", "vkGetCalibratedTimestampsEXT"}) {
+            CHECK(!gipa(instance, name));
+            CHECK(!pdpa(instance, name));
+        }
         CHECK(!pdpa(instance, "vkGetPhysicalDeviceProperties2KHR"));
         CHECK(!pdpa(instance, "vkGetPhysicalDeviceExternalBufferPropertiesKHR"));
         CHECK(!pdpa(instance, "vkGetPhysicalDeviceExternalFencePropertiesKHR"));

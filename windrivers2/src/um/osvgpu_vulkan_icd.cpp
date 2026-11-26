@@ -204,6 +204,97 @@ static bool owns_physical(VkPhysicalDevice physical)
     return physical && physical->published.load(std::memory_order_acquire) && physical->instance;
 }
 
+/* VK_KHR_calibrated_timestamps cannot be advertised until this ICD has a
+ * monotonic device timestamp producer.  Keep the host half independently
+ * testable so QPC semantics and bounded sampling are ready for that gate. */
+struct osvgpu_qpc_sample {
+    uint64_t value;
+    uint64_t frequency;
+};
+
+#ifdef _WIN32
+[[maybe_unused]] static bool osvgpu_sample_qpc(osvgpu_qpc_sample &sample)
+{
+    LARGE_INTEGER frequency{}, counter{};
+    if (!QueryPerformanceFrequency(&frequency) || frequency.QuadPart <= 0 ||
+        !QueryPerformanceCounter(&counter) || counter.QuadPart < 0)
+        return false;
+    sample.value = static_cast<uint64_t>(counter.QuadPart);
+    sample.frequency = static_cast<uint64_t>(frequency.QuadPart);
+    return true;
+}
+#endif
+
+/* Bracket one host sample with QPC reads.  This is the Khronos-prescribed
+ * deviation bound shape; the returned QPC value remains in counter ticks. */
+[[maybe_unused]] static bool osvgpu_calibrate_qpc(uint64_t &timestamp, uint64_t &max_deviation_ns,
+    bool (*sample)(osvgpu_qpc_sample &))
+{
+    if (!sample) return false;
+    osvgpu_qpc_sample before{}, middle{}, after{};
+    if (!sample(before) || !sample(middle) || !sample(after) ||
+        !before.frequency || before.frequency != middle.frequency ||
+        before.frequency != after.frequency || after.value < before.value ||
+        middle.value < before.value || middle.value > after.value)
+        return false;
+    const uint64_t ticks = after.value - before.value;
+    const uint64_t frequency = before.frequency;
+    const uint64_t scale = UINT64_C(1000000000);
+    const uint64_t whole = ticks / frequency;
+    if (whole > std::numeric_limits<uint64_t>::max() / scale) return false;
+    uint64_t result = whole * scale;
+    // Compute (ticks % frequency) * scale / frequency without forming
+    // the potentially overflowing product. Each step maintains remainder < frequency.
+    const uint64_t fraction = ticks % frequency;
+    uint64_t remainder = 0, quotient = 0;
+    for (int bit = 29; bit >= 0; --bit) {
+        quotient *= 2;
+        if (remainder >= frequency - remainder) {
+            remainder -= frequency - remainder;
+            ++quotient;
+        } else remainder += remainder;
+        if (scale & (UINT64_C(1) << bit)) {
+            if (remainder >= frequency - fraction) {
+                remainder -= frequency - fraction;
+                ++quotient;
+            } else remainder += fraction;
+        }
+    }
+    if (remainder) ++quotient;
+    if (quotient > std::numeric_limits<uint64_t>::max() - result) return false;
+    max_deviation_ns = result + quotient;
+    if (!max_deviation_ns) max_deviation_ns = 1;
+    timestamp = middle.value;
+    return true;
+}
+
+#if defined(OSVGPU_WDDM_FIXTURE)
+static osvgpu_qpc_sample osvgpu_qpc_fixture_samples[3];
+static uint32_t osvgpu_qpc_fixture_count, osvgpu_qpc_fixture_cursor;
+static bool osvgpu_qpc_fixture_read(osvgpu_qpc_sample &sample)
+{
+    if (osvgpu_qpc_fixture_cursor >= osvgpu_qpc_fixture_count) return false;
+    sample = osvgpu_qpc_fixture_samples[osvgpu_qpc_fixture_cursor++];
+    return true;
+}
+extern "C" ICD_EXPORT void WINAPI osvgpu_vulkan_fixture_qpc_samples(
+    const osvgpu_qpc_sample *samples, uint32_t count)
+{
+    osvgpu_qpc_fixture_count = samples && count <= 3 ? count : 0;
+    osvgpu_qpc_fixture_cursor = 0;
+    if (samples && osvgpu_qpc_fixture_count)
+        std::memcpy(osvgpu_qpc_fixture_samples, samples,
+            sizeof(osvgpu_qpc_sample) * osvgpu_qpc_fixture_count);
+}
+extern "C" ICD_EXPORT VkResult WINAPI osvgpu_vulkan_fixture_calibrate_qpc(
+    uint64_t *timestamp, uint64_t *deviation)
+{
+    if (!timestamp || !deviation) return VK_ERROR_INITIALIZATION_FAILED;
+    return osvgpu_calibrate_qpc(*timestamp, *deviation, osvgpu_qpc_fixture_read)
+        ? VK_SUCCESS : VK_ERROR_UNKNOWN;
+}
+#endif
+
 #ifdef _WIN32
 struct discovery_lock_guard {
     SRWLOCK *lock;
@@ -1158,6 +1249,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL enumerate_instance_version(uint32_t *versi
 static VKAPI_ATTR VkResult VKAPI_CALL enumerate_instance_extensions(
     const char *layer, uint32_t *count, VkExtensionProperties *out)
 {
+    if (!count) return VK_ERROR_INITIALIZATION_FAILED;
     if (layer)
         return VK_ERROR_LAYER_NOT_PRESENT;
     // The implementation has no production source for Vulkan's stable

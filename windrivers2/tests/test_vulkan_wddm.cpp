@@ -47,6 +47,9 @@ extern "C" void osvgpu_vulkan_fixture_fail_timeline_snapshot_allocation_after(in
 extern "C" void osvgpu_vulkan_fixture_timeline_observer(
     void (*)(const uint64_t *, uint32_t, const uint64_t *, uint32_t));
 extern "C" int osvgpu_vulkan_fixture_timeline_live_arrays();
+struct qpc_fixture_sample { uint64_t value, frequency; };
+extern "C" void osvgpu_vulkan_fixture_qpc_samples(const qpc_fixture_sample *, uint32_t);
+extern "C" VkResult osvgpu_vulkan_fixture_calibrate_qpc(uint64_t *, uint64_t *);
 static uint64_t *observed_wait_source;
 static uint64_t *observed_signal_source;
 static int observed_snapshots;
@@ -10301,6 +10304,39 @@ static void test_debug_utils_queue_labels(PFN_vkGetInstanceProcAddr gipa,
 
 int main()
 {
+    const uint64_t max = UINT64_MAX;
+    auto check_qpc = [](uint64_t before, uint64_t middle, uint64_t after,
+                        uint64_t frequency, VkResult expected, uint64_t deviation) {
+        const qpc_fixture_sample samples[] = {{before, frequency}, {middle, frequency}, {after, frequency}};
+        osvgpu_vulkan_fixture_qpc_samples(samples, 3);
+        uint64_t value = 77, result = 88;
+        assert(osvgpu_vulkan_fixture_calibrate_qpc(&value, &result) == expected);
+        if (expected == VK_SUCCESS) assert(value == middle && result == deviation);
+        else assert(value == 77 && result == 88);
+    };
+    check_qpc(100, 103, 110, 10000000, VK_SUCCESS, 1000);
+    check_qpc(0, 1, 1, 3, VK_SUCCESS, 333333334);
+    check_qpc(2, 2, 2, 1, VK_SUCCESS, 1);
+    check_qpc(0, 1, 1, max, VK_SUCCESS, 1);
+    check_qpc(0, max, max, 1000000000, VK_SUCCESS, max);
+    check_qpc(0, max, max, 999999999, VK_ERROR_UNKNOWN, 0);
+    check_qpc(0, 0, 0, 0, VK_ERROR_UNKNOWN, 0);
+    check_qpc(2, 2, 1, 1, VK_ERROR_UNKNOWN, 0);
+    check_qpc(2, 1, 3, 1, VK_ERROR_UNKNOWN, 0);
+    check_qpc(2, 4, 3, 1, VK_ERROR_UNKNOWN, 0);
+    const qpc_fixture_sample qpc[] = {{100, 10}, {101, 10}, {102, 10}};
+    uint64_t qpc_value = 77, qpc_deviation = 88;
+    for (uint32_t count = 0; count < 3; ++count) {
+        osvgpu_vulkan_fixture_qpc_samples(qpc, count);
+        assert(osvgpu_vulkan_fixture_calibrate_qpc(&qpc_value, &qpc_deviation) == VK_ERROR_UNKNOWN);
+    }
+    osvgpu_vulkan_fixture_qpc_samples(nullptr, 3);
+    assert(osvgpu_vulkan_fixture_calibrate_qpc(&qpc_value, &qpc_deviation) == VK_ERROR_UNKNOWN);
+    assert(osvgpu_vulkan_fixture_calibrate_qpc(nullptr, &qpc_deviation) == VK_ERROR_INITIALIZATION_FAILED);
+    assert(osvgpu_vulkan_fixture_calibrate_qpc(&qpc_value, nullptr) == VK_ERROR_INITIALIZATION_FAILED);
+    const qpc_fixture_sample bad_frequency[] = {{100, 10}, {101, 11}, {102, 10}};
+    osvgpu_vulkan_fixture_qpc_samples(bad_frequency, 3);
+    assert(osvgpu_vulkan_fixture_calibrate_qpc(&qpc_value, &qpc_deviation) == VK_ERROR_UNKNOWN);
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     DXGI_ADAPTER_DESC1 desc{};
     std::wcscpy(desc.Description, L"Open Source vGPU");
@@ -10625,6 +10661,14 @@ int main()
         extensions[4].specVersion == VK_KHR_DESCRIPTOR_UPDATE_TEMPLATE_SPEC_VERSION &&
         std::strcmp(extensions[5].extensionName, VK_KHR_TIMELINE_SEMAPHORE_EXTENSION_NAME) == 0 &&
         extensions[5].specVersion == VK_KHR_TIMELINE_SEMAPHORE_SPEC_VERSION);
+    for (const auto &extension : extensions) {
+        assert(std::strcmp(extension.extensionName, VK_KHR_CALIBRATED_TIMESTAMPS_EXTENSION_NAME) &&
+            std::strcmp(extension.extensionName, VK_EXT_CALIBRATED_TIMESTAMPS_EXTENSION_NAME));
+    }
+    /* The host calibration helper is fixture-only. Without a monotonic device
+     * timer neither KHR nor EXT may be advertised or resolved publicly. */
+    assert(!pdpa(instance, "vkGetPhysicalDeviceCalibrateableTimeDomainsKHR") &&
+        !pdpa(instance, "vkGetPhysicalDeviceCalibrateableTimeDomainsEXT"));
     const char *device_extensions[] = {VK_KHR_MAINTENANCE1_EXTENSION_NAME,
         VK_KHR_BIND_MEMORY_2_EXTENSION_NAME, VK_KHR_GET_MEMORY_REQUIREMENTS_2_EXTENSION_NAME,
         VK_EXT_TOOLING_INFO_EXTENSION_NAME,
@@ -10811,6 +10855,9 @@ int main()
     destroy_device_api(sibling, nullptr);
     assert(device_memory.freed == 3 && trace == "cdaAQDCcdacda");
 
+    for (const char *name : {"vkGetCalibratedTimestampsKHR", "vkGetCalibratedTimestampsEXT"}) {
+        assert(!gipa(instance, name) && !gdpa(vk_device, name));
+    }
     test_empty_submissions(gdpa,create_device_api,destroy_device_api,physical,device_info);
     trace.clear();
     VkDevice transfer_device{};
