@@ -4097,6 +4097,54 @@ static void test_public_pipeline_layouts(PFN_vkGetInstanceProcAddr gipa,
 
     VkDevice device{};
     assert(create_device_api(physical, &device_info, nullptr, &device) == VK_SUCCESS && device);
+    assert(!gdpa(device, "vkGetDescriptorSetLayoutSupport") &&
+        !gdpa(device, "vkGetDescriptorSetLayoutSupportKHR"));
+    const char *maintenance3_extensions[] = { VK_KHR_MAINTENANCE3_EXTENSION_NAME };
+    VkDeviceCreateInfo maintenance3_info = device_info;
+    maintenance3_info.enabledExtensionCount = 1;
+    maintenance3_info.ppEnabledExtensionNames = maintenance3_extensions;
+    VkDevice maintenance3_device{};
+    assert(create_device_api(physical, &maintenance3_info, nullptr, &maintenance3_device) == VK_SUCCESS);
+    auto support = reinterpret_cast<PFN_vkGetDescriptorSetLayoutSupportKHR>(
+        gdpa(maintenance3_device, "vkGetDescriptorSetLayoutSupportKHR"));
+    assert(support && !gdpa(maintenance3_device, "vkGetDescriptorSetLayoutSupport"));
+    auto properties2 = reinterpret_cast<PFN_vkGetPhysicalDeviceProperties2KHR>(
+        gipa(instance, "vkGetPhysicalDeviceProperties2KHR"));
+    VkPhysicalDeviceMaintenance3Properties maintenance_properties{};
+    maintenance_properties.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_3_PROPERTIES;
+    VkPhysicalDeviceProperties2 properties2_info{};
+    properties2_info.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+    properties2_info.pNext = &maintenance_properties;
+    assert(properties2);
+    properties2(physical, &properties2_info);
+    assert(maintenance_properties.maxPerSetDescriptors == 1024 &&
+        maintenance_properties.maxMemoryAllocationSize == (1ull << 30));
+    auto fixture_create = reinterpret_cast<PFN_vkCreateDescriptorSetLayout>(
+        gdpa(maintenance3_device, "vkCreateDescriptorSetLayout"));
+    auto fixture_destroy = reinterpret_cast<PFN_vkDestroyDescriptorSetLayout>(
+        gdpa(maintenance3_device, "vkDestroyDescriptorSetLayout"));
+    VkDescriptorSetLayoutBinding query_binding{};
+    query_binding.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+    query_binding.descriptorCount = 1024;
+    query_binding.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+    VkDescriptorSetLayoutCreateInfo query_info{};
+    query_info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
+    query_info.bindingCount = 1;
+    query_info.pBindings = &query_binding;
+    VkDescriptorSetLayoutSupport query_result{};
+    query_result.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_SUPPORT;
+    support(maintenance3_device, &query_info, &query_result);
+    assert(query_result.supported);
+    VkDescriptorSetLayout query_layout{};
+    assert(fixture_create(maintenance3_device, &query_info, nullptr, &query_layout) == VK_SUCCESS);
+    fixture_destroy(maintenance3_device, query_layout, nullptr);
+    VkDescriptorSetLayoutBinding duplicate[] = {query_binding, query_binding};
+    query_info.bindingCount = 2;
+    query_info.pBindings = duplicate;
+    support(maintenance3_device, &query_info, &query_result);
+    assert(!query_result.supported);
+    assert(fixture_create(maintenance3_device, &query_info, nullptr, &query_layout) == VK_ERROR_VALIDATION_FAILED);
+    destroy_device_api(maintenance3_device, nullptr);
     const auto create_set_layout = reinterpret_cast<PFN_vkCreateDescriptorSetLayout>(
         gdpa(device, "vkCreateDescriptorSetLayout"));
     const auto destroy_set_layout = reinterpret_cast<PFN_vkDestroyDescriptorSetLayout>(

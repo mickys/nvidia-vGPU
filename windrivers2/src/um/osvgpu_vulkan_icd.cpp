@@ -573,6 +573,7 @@ struct VkDevice_T {
     VkDescriptorPool_T *descriptor_pools;
     VkDebugUtilsObjectMetadata_T *debug_utils_metadata;
     bool maintenance1_enabled;
+    bool maintenance3_enabled;
     bool bind_memory2_enabled;
     bool memory_requirements2_enabled;
     bool timeline_semaphore_extension_enabled;
@@ -4313,35 +4314,50 @@ struct osvgpu_descriptor_layout_snapshots {
     }
 };
 
+// Keep query support and creation decisions in lockstep. This validation is
+// intentionally side-effect free: callers can query a candidate without
+// allocating an object or claiming ownership of it.
+static bool descriptor_set_layout_info_supported(
+    const VkDescriptorSetLayoutCreateInfo *info)
+{
+    if (!info || info->sType != VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO ||
+        info->pNext || info->flags || (info->bindingCount && !info->pBindings))
+        return false;
+    for (uint32_t i = 0; i < info->bindingCount; ++i) {
+        const auto &binding = info->pBindings[i];
+        if (!valid_core_descriptor_type(binding.descriptorType) ||
+            !valid_core_shader_stages(binding.stageFlags) ||
+            (binding.descriptorType == VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT &&
+             binding.descriptorCount && binding.stageFlags &&
+             binding.stageFlags != VK_SHADER_STAGE_FRAGMENT_BIT) ||
+            ((binding.descriptorType == VK_DESCRIPTOR_TYPE_SAMPLER ||
+              binding.descriptorType == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER) &&
+             binding.pImmutableSamplers))
+            return false;
+        for (uint32_t j = 0; j < i; ++j)
+            if (info->pBindings[j].binding == binding.binding) return false;
+    }
+    return true;
+}
+
+static VKAPI_ATTR void VKAPI_CALL get_descriptor_set_layout_support(
+    VkDevice, const VkDescriptorSetLayoutCreateInfo *info,
+    VkDescriptorSetLayoutSupport *support)
+{
+    if (!support || support->sType != VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_SUPPORT)
+        return;
+    support->supported = descriptor_set_layout_info_supported(info) ? VK_TRUE : VK_FALSE;
+}
+
 static VKAPI_ATTR VkResult VKAPI_CALL create_descriptor_set_layout(VkDevice device,
     const VkDescriptorSetLayoutCreateInfo *info, const VkAllocationCallbacks *allocator,
     VkDescriptorSetLayout *out)
 {
     if (!out) return VK_ERROR_VALIDATION_FAILED;
     *out = VK_NULL_HANDLE;
-    if (!device || !info || info->sType != VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO ||
-        info->pNext || !layout_allocator_valid(allocator) ||
-        (info->bindingCount && !info->pBindings))
+    if (!device || !layout_allocator_valid(allocator) ||
+        !descriptor_set_layout_info_supported(info))
         return VK_ERROR_VALIDATION_FAILED;
-    if (info->flags)
-        return VK_ERROR_VALIDATION_FAILED;
-    for (uint32_t i = 0; i < info->bindingCount; ++i) {
-        const auto &binding = info->pBindings[i];
-        if (!valid_core_descriptor_type(binding.descriptorType) ||
-            !valid_core_shader_stages(binding.stageFlags))
-            return VK_ERROR_VALIDATION_FAILED;
-        if (binding.descriptorType == VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT &&
-            binding.descriptorCount && binding.stageFlags &&
-            binding.stageFlags != VK_SHADER_STAGE_FRAGMENT_BIT)
-            return VK_ERROR_VALIDATION_FAILED;
-        // The transfer-only profile has no sampler objects. Ignore the member
-        // for other descriptor types as required by Vulkan; reject immutable
-        // sampler state for the two descriptor types where it is meaningful.
-        if ((binding.descriptorType == VK_DESCRIPTOR_TYPE_SAMPLER ||
-             binding.descriptorType == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER) &&
-            binding.pImmutableSamplers)
-            return VK_ERROR_VALIDATION_FAILED;
-    }
 
     const VkAllocationCallbacks effective_allocator =
         effective_pipeline_cache_allocator(device, allocator);
@@ -4366,10 +4382,6 @@ static VKAPI_ATTR VkResult VKAPI_CALL create_descriptor_set_layout(VkDevice devi
                 return left.binding < right.binding;
             });
         for (uint32_t i = 0; i < info->bindingCount; ++i) {
-            if (i && layout->bindings[i - 1].binding == layout->bindings[i].binding) {
-                release_descriptor_set_layout(layout, layout->allocator);
-                return VK_ERROR_VALIDATION_FAILED;
-            }
             layout->bindings[i].pImmutableSamplers = nullptr;
         }
     }
@@ -8189,6 +8201,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL create_device(
         (info->enabledExtensionCount && !info->ppEnabledExtensionNames))
         return VK_ERROR_INITIALIZATION_FAILED;
     bool maintenance1_enabled = false;
+    bool maintenance3_enabled = false;
     bool bind_memory2_enabled = false;
     bool memory_requirements2_enabled = false;
     bool tooling_info_enabled = false;
@@ -8217,6 +8230,10 @@ static VKAPI_ATTR VkResult VKAPI_CALL create_device(
         bool *enabled = nullptr;
         if (!std::strcmp(extension, VK_KHR_MAINTENANCE1_EXTENSION_NAME))
             enabled = &maintenance1_enabled;
+#if defined(OSVGPU_WDDM_FIXTURE)
+        else if (!std::strcmp(extension, VK_KHR_MAINTENANCE3_EXTENSION_NAME))
+            enabled = &maintenance3_enabled;
+#endif
         else if (!std::strcmp(extension, VK_KHR_BIND_MEMORY_2_EXTENSION_NAME))
             enabled = &bind_memory2_enabled;
         else if (!std::strcmp(extension, VK_KHR_GET_MEMORY_REQUIREMENTS_2_EXTENSION_NAME))
@@ -8239,6 +8256,8 @@ static VKAPI_ATTR VkResult VKAPI_CALL create_device(
     if (timeline_feature_enabled && !timeline_extension_enabled)
         return VK_ERROR_EXTENSION_NOT_PRESENT;
 #endif
+    if (maintenance3_enabled && !physical->instance->properties2_enabled)
+        return VK_ERROR_EXTENSION_NOT_PRESENT;
     const VkDeviceQueueCreateInfo &q = info->pQueueCreateInfos[0];
     if (q.sType != VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO || q.pNext || q.flags ||
         q.queueFamilyIndex || q.queueCount != 1 || !q.pQueuePriorities ||
@@ -8265,6 +8284,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL create_device(
     device->transfer = transfer;
     device->queue.owner = device;
     device->maintenance1_enabled = maintenance1_enabled;
+    device->maintenance3_enabled = maintenance3_enabled;
     device->bind_memory2_enabled = bind_memory2_enabled;
     device->memory_requirements2_enabled = memory_requirements2_enabled;
 #ifdef OSVGPU_WDDM_FIXTURE
@@ -8369,6 +8389,14 @@ static VKAPI_ATTR void VKAPI_CALL get_properties2(VkPhysicalDevice device, VkPhy
     if (!owns_physical(device)) return;
     for (auto *chain = static_cast<VkBaseOutStructure *>(out->pNext); chain;
          chain = chain->pNext) {
+#if defined(OSVGPU_WDDM_FIXTURE)
+        if (chain->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_3_PROPERTIES) {
+            auto *maintenance = reinterpret_cast<VkPhysicalDeviceMaintenance3Properties *>(chain);
+            maintenance->maxPerSetDescriptors = 1024;
+            maintenance->maxMemoryAllocationSize = osvgpu_memory_heap_bytes;
+            continue;
+        }
+#endif
         if (chain->sType != VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES) continue;
         auto *identity = reinterpret_cast<VkPhysicalDeviceIDProperties *>(chain);
         if (device->stable_identity_valid) {
@@ -8521,6 +8549,9 @@ static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL get_device_proc_addr(
         return reinterpret_cast<PFN_vkVoidFunction>(create_buffer);
     if (!std::strcmp(name, "vkCreateDescriptorSetLayout"))
         return reinterpret_cast<PFN_vkVoidFunction>(create_descriptor_set_layout);
+    if (!std::strcmp(name, "vkGetDescriptorSetLayoutSupportKHR"))
+        return device->maintenance3_enabled ?
+            reinterpret_cast<PFN_vkVoidFunction>(get_descriptor_set_layout_support) : nullptr;
     if (!std::strcmp(name, "vkDestroyDescriptorSetLayout"))
         return reinterpret_cast<PFN_vkVoidFunction>(destroy_descriptor_set_layout);
     if (!std::strcmp(name, "vkCreatePipelineLayout"))
@@ -8804,6 +8835,9 @@ vk_icdGetInstanceProcAddr(VkInstance instance, const char *name)
     PROC(vkSetEvent, set_event);
     PROC(vkResetEvent, reset_event);
     PROC(vkCreateBuffer, create_buffer);
+#if defined(OSVGPU_WDDM_FIXTURE)
+    PROC(vkGetDescriptorSetLayoutSupportKHR, get_descriptor_set_layout_support);
+#endif
     PROC(vkCreateDescriptorSetLayout, create_descriptor_set_layout);
     PROC(vkDestroyDescriptorSetLayout, destroy_descriptor_set_layout);
     PROC(vkCreatePipelineLayout, create_pipeline_layout);
