@@ -102,6 +102,7 @@ struct VkShaderModule_T;
 struct VkBuffer_T;
 struct VkImage_T;
 struct VkDeviceMemory_T;
+struct VkDebugUtilsLabelRecord_T;
 enum class osvgpu_recorded_command_type { copy, buffer_to_image, image_to_buffer, image_copy, update, fill, barrier, execute };
 struct osvgpu_pending_staging;
 struct VkRecordedCommand {
@@ -137,6 +138,9 @@ struct VkQueue_T {
     VK_LOADER_DATA loader;
     VkDevice_T *owner;
     uint32_t family, index;
+    VkDebugUtilsLabelRecord_T *debug_label_stack;
+    uint32_t debug_label_depth;
+    uint64_t debug_label_suppressed_depth;
 };
 struct osvgpu_pending_staging {
     osvgpu_pending_staging *next;
@@ -311,6 +315,18 @@ struct VkCommandBuffer_T {
     VkCommandBufferUsageFlags usage;
     bool submitted_once;
     VkRecordedCommand *commands;
+    VkDebugUtilsLabelRecord_T *debug_label_stack;
+    uint64_t debug_label_suppressed_depth;
+    VkDebugUtilsLabelRecord_T *debug_label_head;
+    VkDebugUtilsLabelRecord_T *debug_label_tail;
+};
+enum class osvgpu_debug_label_action : uint32_t { begin, end, insert };
+struct VkDebugUtilsLabelRecord_T {
+    VkDebugUtilsLabelRecord_T *next;
+    VkDebugUtilsLabelRecord_T *parent;
+    osvgpu_debug_label_action action;
+    char *name;
+    float color[4];
 };
 struct VkDebugUtilsObjectTag_T {
     VkDebugUtilsObjectTag_T *next;
@@ -358,6 +374,7 @@ struct VkDevice_T {
 };
 static void debug_utils_clear_object_metadata(VkDevice device, VkObjectType type,
     uint64_t key);
+static void clear_command_buffer_debug_labels(VkCommandBuffer buffer);
 
 #ifdef OSVGPU_WDDM_FIXTURE
 extern bool fixture_wddm_candidate(LUID);
@@ -432,6 +449,7 @@ static void free_command_storage(VkCommandPool pool, void *storage)
 
 static void free_recorded_commands(VkCommandBuffer buffer)
 {
+    clear_command_buffer_debug_labels(buffer);
     VkRecordedCommand *command = buffer->commands;
     while (command) {
         VkRecordedCommand *next = command->next;
@@ -963,6 +981,186 @@ static void debug_utils_clear_object_metadata(VkDevice device, VkObjectType type
     ReleaseSRWLockExclusive(&device->sync_lock);
 }
 
+static bool debug_utils_device_enabled(VkDevice device)
+{
+    return device && device->physical && device->physical->instance &&
+        device->physical->instance->debug_utils_enabled;
+}
+
+static bool valid_debug_utils_label_info(const VkDebugUtilsLabelEXT *info)
+{
+    return info && info->sType == VK_STRUCTURE_TYPE_DEBUG_UTILS_LABEL_EXT &&
+        !info->pNext && info->pLabelName;
+}
+
+static constexpr uint32_t max_active_queue_debug_labels = 128;
+
+static void suppress_queue_debug_label(VkQueue queue)
+{
+    if (queue->debug_label_suppressed_depth != UINT64_MAX)
+        ++queue->debug_label_suppressed_depth;
+}
+
+static VkDebugUtilsLabelRecord_T *allocate_queue_debug_label(VkQueue queue,
+    const VkDebugUtilsLabelEXT *info)
+{
+    const size_t name_bytes = std::strlen(info->pLabelName) + 1;
+    if (name_bytes > SIZE_MAX - sizeof(VkDebugUtilsLabelRecord_T)) return nullptr;
+    const size_t bytes = sizeof(VkDebugUtilsLabelRecord_T) + name_bytes;
+    auto *record = static_cast<VkDebugUtilsLabelRecord_T *>(debug_utils_allocate(
+        queue->owner, bytes, alignof(VkDebugUtilsLabelRecord_T)));
+    if (!record) return nullptr;
+    new (record) VkDebugUtilsLabelRecord_T{};
+    record->action = osvgpu_debug_label_action::begin;
+    record->parent = queue->debug_label_stack;
+    record->name = reinterpret_cast<char *>(record + 1);
+    std::memcpy(record->name, info->pLabelName, name_bytes);
+    std::memcpy(record->color, info->color, sizeof(record->color));
+    queue->debug_label_stack = record;
+    ++queue->debug_label_depth;
+    return record;
+}
+
+static VkDebugUtilsLabelRecord_T *allocate_command_debug_label(VkCommandBuffer buffer,
+    const VkDebugUtilsLabelEXT *info, osvgpu_debug_label_action action)
+{
+    auto *record = static_cast<VkDebugUtilsLabelRecord_T *>(allocate_command_storage(
+        buffer->pool, sizeof(VkDebugUtilsLabelRecord_T), alignof(VkDebugUtilsLabelRecord_T)));
+    if (!record) return nullptr;
+    new (record) VkDebugUtilsLabelRecord_T{};
+    record->action = action;
+    if (info) {
+        const size_t bytes = std::strlen(info->pLabelName) + 1;
+        record->name = static_cast<char *>(allocate_command_storage(buffer->pool, bytes,
+            alignof(char)));
+        if (!record->name) {
+            record->~VkDebugUtilsLabelRecord_T();
+            free_command_storage(buffer->pool, record);
+            return nullptr;
+        }
+        std::memcpy(record->name, info->pLabelName, bytes);
+        std::memcpy(record->color, info->color, sizeof(record->color));
+    }
+    record->parent = buffer->debug_label_stack;
+    if (buffer->debug_label_tail) buffer->debug_label_tail->next = record;
+    else buffer->debug_label_head = record;
+    buffer->debug_label_tail = record;
+    if (action == osvgpu_debug_label_action::begin) buffer->debug_label_stack = record;
+    else if (action == osvgpu_debug_label_action::end)
+        buffer->debug_label_stack = buffer->debug_label_stack->parent;
+    return record;
+}
+
+static void clear_queue_debug_labels(VkQueue queue)
+{
+    if (!queue || !queue->owner) return;
+    while (queue->debug_label_stack) {
+        auto *record = queue->debug_label_stack;
+        queue->debug_label_stack = record->parent;
+        debug_utils_free(queue->owner, record);
+    }
+    queue->debug_label_depth = 0;
+    queue->debug_label_suppressed_depth = 0;
+}
+
+static void clear_command_buffer_debug_labels(VkCommandBuffer buffer)
+{
+    if (!buffer || !buffer->pool) return;
+    while (buffer->debug_label_head) {
+        auto *record = buffer->debug_label_head;
+        buffer->debug_label_head = record->next;
+        free_command_storage(buffer->pool, record->name);
+        record->~VkDebugUtilsLabelRecord_T();
+        free_command_storage(buffer->pool, record);
+    }
+    buffer->debug_label_tail = buffer->debug_label_stack = nullptr;
+    buffer->debug_label_suppressed_depth = 0;
+}
+
+[[maybe_unused]] static VKAPI_ATTR void VKAPI_CALL vkQueueBeginDebugUtilsLabelEXT(
+    VkQueue queue, const VkDebugUtilsLabelEXT *info)
+{
+    if (!queue || !queue->owner || !debug_utils_device_enabled(queue->owner) ||
+        !valid_debug_utils_label_info(info)) return;
+    if (queue->debug_label_suppressed_depth ||
+        queue->debug_label_depth >= max_active_queue_debug_labels ||
+        !allocate_queue_debug_label(queue, info))
+        suppress_queue_debug_label(queue);
+}
+
+[[maybe_unused]] static VKAPI_ATTR void VKAPI_CALL vkQueueEndDebugUtilsLabelEXT(VkQueue queue)
+{
+    if (!queue || !queue->owner || !debug_utils_device_enabled(queue->owner)) return;
+    if (queue->debug_label_suppressed_depth) {
+        --queue->debug_label_suppressed_depth;
+        return;
+    }
+    if (!queue->debug_label_stack) return;
+    auto *record = queue->debug_label_stack;
+    queue->debug_label_stack = record->parent;
+    if (queue->debug_label_depth) --queue->debug_label_depth;
+    debug_utils_free(queue->owner, record);
+}
+
+[[maybe_unused]] static VKAPI_ATTR void VKAPI_CALL vkQueueInsertDebugUtilsLabelEXT(
+    VkQueue queue, const VkDebugUtilsLabelEXT *info)
+{
+    // Queue insertions have no consumer until queue submission owns a label
+    // snapshot. Ignore valid annotations rather than retaining device-lifetime data.
+    if (!queue || !queue->owner || !debug_utils_device_enabled(queue->owner) ||
+        !valid_debug_utils_label_info(info)) return;
+}
+
+static void fail_command_label_recording(VkCommandBuffer buffer)
+{
+    buffer->bad_command = true;
+    buffer->recording_error = VK_ERROR_OUT_OF_HOST_MEMORY;
+}
+
+[[maybe_unused]] static VKAPI_ATTR void VKAPI_CALL vkCmdBeginDebugUtilsLabelEXT(
+    VkCommandBuffer buffer, const VkDebugUtilsLabelEXT *info)
+{
+    if (!buffer || !buffer->owner || !debug_utils_device_enabled(buffer->owner) ||
+        !buffer->live || buffer->state != osvgpu_command_state::recording ||
+        !valid_debug_utils_label_info(info)) return;
+    if (buffer->debug_label_suppressed_depth) {
+        if (buffer->debug_label_suppressed_depth != UINT64_MAX)
+            ++buffer->debug_label_suppressed_depth;
+        return;
+    }
+    if (!allocate_command_debug_label(buffer, info, osvgpu_debug_label_action::begin)) {
+        fail_command_label_recording(buffer);
+        buffer->debug_label_suppressed_depth = 1;
+    }
+}
+
+[[maybe_unused]] static VKAPI_ATTR void VKAPI_CALL vkCmdEndDebugUtilsLabelEXT(
+    VkCommandBuffer buffer)
+{
+    if (!buffer || !buffer->owner || !debug_utils_device_enabled(buffer->owner) ||
+        !buffer->live || buffer->state != osvgpu_command_state::recording) return;
+    if (buffer->debug_label_suppressed_depth) {
+        --buffer->debug_label_suppressed_depth;
+        return;
+    }
+    if (!buffer->debug_label_stack) return;
+    auto *parent = buffer->debug_label_stack->parent;
+    if (!allocate_command_debug_label(buffer, nullptr, osvgpu_debug_label_action::end)) {
+        buffer->debug_label_stack = parent;
+        fail_command_label_recording(buffer);
+    }
+}
+
+[[maybe_unused]] static VKAPI_ATTR void VKAPI_CALL vkCmdInsertDebugUtilsLabelEXT(
+    VkCommandBuffer buffer, const VkDebugUtilsLabelEXT *info)
+{
+    if (!buffer || !buffer->owner || !debug_utils_device_enabled(buffer->owner) ||
+        !buffer->live || buffer->state != osvgpu_command_state::recording ||
+        !valid_debug_utils_label_info(info)) return;
+    if (!allocate_command_debug_label(buffer, info, osvgpu_debug_label_action::insert))
+        fail_command_label_recording(buffer);
+}
+
 #ifdef OSVGPU_WDDM_FIXTURE
 extern "C" ICD_EXPORT VkResult WINAPI osvgpu_vulkan_fixture_set_debug_utils_object_name(
     VkDevice device, const VkDebugUtilsObjectNameInfoEXT *info)
@@ -998,6 +1196,78 @@ extern "C" ICD_EXPORT bool WINAPI osvgpu_vulkan_fixture_copy_debug_utils_object_
     std::memcpy(output, tag->bytes, tag->size);
     *size = tag->size;
     ReleaseSRWLockShared(&device->sync_lock);
+    return true;
+}
+extern "C" ICD_EXPORT void WINAPI osvgpu_vulkan_fixture_queue_begin_label(
+    VkQueue queue, const VkDebugUtilsLabelEXT *info)
+{ vkQueueBeginDebugUtilsLabelEXT(queue, info); }
+extern "C" ICD_EXPORT void WINAPI osvgpu_vulkan_fixture_queue_end_label(VkQueue queue)
+{ vkQueueEndDebugUtilsLabelEXT(queue); }
+extern "C" ICD_EXPORT void WINAPI osvgpu_vulkan_fixture_queue_insert_label(
+    VkQueue queue, const VkDebugUtilsLabelEXT *info)
+{ vkQueueInsertDebugUtilsLabelEXT(queue, info); }
+extern "C" ICD_EXPORT void WINAPI osvgpu_vulkan_fixture_cmd_begin_label(
+    VkCommandBuffer buffer, const VkDebugUtilsLabelEXT *info)
+{ vkCmdBeginDebugUtilsLabelEXT(buffer, info); }
+extern "C" ICD_EXPORT void WINAPI osvgpu_vulkan_fixture_cmd_end_label(VkCommandBuffer buffer)
+{ vkCmdEndDebugUtilsLabelEXT(buffer); }
+extern "C" ICD_EXPORT void WINAPI osvgpu_vulkan_fixture_cmd_insert_label(
+    VkCommandBuffer buffer, const VkDebugUtilsLabelEXT *info)
+{ vkCmdInsertDebugUtilsLabelEXT(buffer, info); }
+extern "C" ICD_EXPORT uint32_t WINAPI osvgpu_vulkan_fixture_label_stack_depth(
+    VkDevice device, VkObjectType type, uint64_t handle)
+{
+    if (!device) return 0;
+    VkDebugUtilsLabelRecord_T *stack = nullptr;
+    if (type == VK_OBJECT_TYPE_QUEUE && handle == debug_utils_handle_key(&device->queue))
+        return device->queue.debug_label_depth;
+    if (type == VK_OBJECT_TYPE_COMMAND_BUFFER) {
+        for (VkCommandPool pool = device->command_pools; pool; pool = pool->next)
+            for (VkCommandBuffer buffer = pool->buffers; buffer; buffer = buffer->next)
+                if (handle == debug_utils_handle_key(buffer)) stack = buffer->debug_label_stack;
+    }
+    uint32_t depth = 0;
+    while (stack && depth != UINT32_MAX) { ++depth; stack = stack->parent; }
+    return depth;
+}
+extern "C" ICD_EXPORT uint32_t WINAPI osvgpu_vulkan_fixture_queue_label_suppressed_depth(
+    VkQueue queue)
+{ return queue ? static_cast<uint32_t>(queue->debug_label_suppressed_depth) : 0; }
+extern "C" ICD_EXPORT uint32_t WINAPI osvgpu_vulkan_fixture_cmd_label_suppressed_depth(
+    VkCommandBuffer buffer)
+{ return buffer ? static_cast<uint32_t>(buffer->debug_label_suppressed_depth) : 0; }
+extern "C" ICD_EXPORT bool WINAPI osvgpu_vulkan_fixture_copy_queue_active_label(
+    VkQueue queue, uint32_t index, char *name, size_t *name_size, float color[4])
+{
+    if (!queue || !name_size) return false;
+    auto *record = queue->debug_label_stack;
+    while (record && index--) record = record->parent;
+    if (!record) return false;
+    const size_t required = std::strlen(record->name) + 1;
+    if (!name || *name_size < required) { *name_size = required; return false; }
+    std::memcpy(name, record->name, required);
+    *name_size = required;
+    if (color) std::memcpy(color, record->color, sizeof(record->color));
+    return true;
+}
+extern "C" ICD_EXPORT bool WINAPI osvgpu_vulkan_fixture_copy_label_event(
+    VkDevice device, VkObjectType type, uint64_t handle, uint32_t index,
+    uint32_t *action, char *name, size_t *name_size, float color[4])
+{
+    if (!device || type != VK_OBJECT_TYPE_COMMAND_BUFFER || !action || !name_size)
+        return false;
+    VkDebugUtilsLabelRecord_T *record = nullptr;
+    for (VkCommandPool pool = device->command_pools; pool && !record; pool = pool->next)
+        for (VkCommandBuffer buffer = pool->buffers; buffer; buffer = buffer->next)
+            if (handle == debug_utils_handle_key(buffer)) record = buffer->debug_label_head;
+    while (record && index--) record = record->next;
+    if (!record) return false;
+    *action = static_cast<uint32_t>(record->action);
+    const size_t required = record->name ? std::strlen(record->name) + 1 : 0;
+    if (required && (!name || *name_size < required)) { *name_size = required; return false; }
+    if (required) std::memcpy(name, record->name, required);
+    *name_size = required;
+    if (color) std::memcpy(color, record->color, sizeof(record->color));
     return true;
 }
 #endif
@@ -5402,6 +5672,7 @@ static VKAPI_ATTR void VKAPI_CALL destroy_device(VkDevice device,
     const VkAllocationCallbacks *)
 {
     if (!device) return;
+    clear_queue_debug_labels(&device->queue);
     AcquireSRWLockExclusive(&device->sync_lock);
     VkDescriptorPool descriptor_pools = device->descriptor_pools;
     VkPipelineLayout pipeline_layouts = device->pipeline_layouts;

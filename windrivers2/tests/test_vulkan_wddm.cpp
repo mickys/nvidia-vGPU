@@ -44,6 +44,24 @@ extern "C" bool WINAPI osvgpu_vulkan_fixture_copy_debug_utils_object_name(
     VkDevice, VkObjectType, uint64_t, char *, size_t *);
 extern "C" bool WINAPI osvgpu_vulkan_fixture_copy_debug_utils_object_tag(
     VkDevice, VkObjectType, uint64_t, uint64_t, void *, size_t *);
+extern "C" void WINAPI osvgpu_vulkan_fixture_queue_begin_label(
+    VkQueue, const VkDebugUtilsLabelEXT *);
+extern "C" void WINAPI osvgpu_vulkan_fixture_queue_end_label(VkQueue);
+extern "C" void WINAPI osvgpu_vulkan_fixture_queue_insert_label(
+    VkQueue, const VkDebugUtilsLabelEXT *);
+extern "C" void WINAPI osvgpu_vulkan_fixture_cmd_begin_label(
+    VkCommandBuffer, const VkDebugUtilsLabelEXT *);
+extern "C" void WINAPI osvgpu_vulkan_fixture_cmd_end_label(VkCommandBuffer);
+extern "C" void WINAPI osvgpu_vulkan_fixture_cmd_insert_label(
+    VkCommandBuffer, const VkDebugUtilsLabelEXT *);
+extern "C" uint32_t WINAPI osvgpu_vulkan_fixture_label_stack_depth(
+    VkDevice, VkObjectType, uint64_t);
+extern "C" bool WINAPI osvgpu_vulkan_fixture_copy_label_event(
+    VkDevice, VkObjectType, uint64_t, uint32_t, uint32_t *, char *, size_t *, float [4]);
+extern "C" uint32_t WINAPI osvgpu_vulkan_fixture_queue_label_suppressed_depth(VkQueue);
+extern "C" uint32_t WINAPI osvgpu_vulkan_fixture_cmd_label_suppressed_depth(VkCommandBuffer);
+extern "C" bool WINAPI osvgpu_vulkan_fixture_copy_queue_active_label(
+    VkQueue, uint32_t, char *, size_t *, float [4]);
 extern "C" bool osvgpu_vulkan_fixture_device_lock_available(VkDevice);
 
 static constexpr LUID luid{0x12ab3456, -37};
@@ -4565,6 +4583,302 @@ static void test_debug_utils_object_metadata(PFN_vkGetInstanceProcAddr gipa,
     std::puts("PASS VK_EXT_debug_utils gated object metadata fixture: owned handles, copied/replaced/removed names and binary tags, OOM rollback, allocator cleanup, lifetime");
 }
 
+static void test_debug_utils_queue_labels(PFN_vkGetInstanceProcAddr gipa,
+    void (WINAPI *set_backend)(VkInstance, const osvgpu_vulkan_discovery_backend *))
+{
+    const char *extensions[] = {VK_EXT_DEBUG_UTILS_EXTENSION_NAME};
+    VkInstanceCreateInfo instance_info{};
+    instance_info.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
+    instance_info.enabledExtensionCount = 1;
+    instance_info.ppEnabledExtensionNames = extensions;
+    VkInstance instance{};
+    assert(osvgpu_vulkan_fixture_create_debug_utils_instance(&instance_info, nullptr,
+        &instance) == VK_SUCCESS && instance);
+    assert(set_backend);
+    set_backend(instance, &fixture_discovery_backend);
+    const auto adapter_devices = reinterpret_cast<VkResult (VKAPI_PTR *)(
+        VkInstance, LUID, uint32_t *, VkPhysicalDevice *)>(
+        gipa(VK_NULL_HANDLE, "vk_icdEnumerateAdapterPhysicalDevices"));
+    const auto create_device = reinterpret_cast<PFN_vkCreateDevice>(
+        gipa(instance, "vkCreateDevice"));
+    const auto gdpa = reinterpret_cast<PFN_vkGetDeviceProcAddr>(
+        gipa(instance, "vkGetDeviceProcAddr"));
+    assert(adapter_devices && create_device && gdpa);
+    uint32_t physical_count = 1;
+    VkPhysicalDevice physical{};
+    assert(adapter_devices(instance, luid, &physical_count, &physical) == VK_SUCCESS &&
+        physical_count == 1 && physical);
+    const auto get_families = reinterpret_cast<PFN_vkGetPhysicalDeviceQueueFamilyProperties>(
+        gipa(instance, "vkGetPhysicalDeviceQueueFamilyProperties"));
+    assert(get_families);
+    uint32_t family_count = 1;
+    VkQueueFamilyProperties family{};
+    get_families(physical, &family_count, &family);
+    assert(family_count == 1 && family.queueCount == 1 &&
+        family.queueFlags == VK_QUEUE_TRANSFER_BIT);
+    const float priority = 1.0f;
+    VkDeviceQueueCreateInfo queue_info{};
+    queue_info.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
+    queue_info.queueCount = 1;
+    queue_info.pQueuePriorities = &priority;
+    VkDeviceCreateInfo device_info{};
+    device_info.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
+    device_info.queueCreateInfoCount = 1;
+    device_info.pQueueCreateInfos = &queue_info;
+    debug_utils_metadata_allocator_state allocations{};
+    VkAllocationCallbacks callbacks{};
+    callbacks.pUserData = &allocations;
+    callbacks.pfnAllocation = debug_utils_metadata_allocate;
+    callbacks.pfnReallocation = debug_utils_metadata_reallocate;
+    callbacks.pfnFree = debug_utils_metadata_free;
+    VkDevice device{};
+    assert(create_device(physical, &device_info, &callbacks, &device) == VK_SUCCESS && device);
+    const auto destroy_device = reinterpret_cast<PFN_vkDestroyDevice>(
+        gdpa(device, "vkDestroyDevice"));
+    const auto get_queue = reinterpret_cast<PFN_vkGetDeviceQueue>(
+        gdpa(device, "vkGetDeviceQueue"));
+    const auto create_pool = reinterpret_cast<PFN_vkCreateCommandPool>(
+        gdpa(device, "vkCreateCommandPool"));
+    const auto destroy_pool = reinterpret_cast<PFN_vkDestroyCommandPool>(
+        gdpa(device, "vkDestroyCommandPool"));
+    const auto allocate_buffers = reinterpret_cast<PFN_vkAllocateCommandBuffers>(
+        gdpa(device, "vkAllocateCommandBuffers"));
+    const auto begin_buffer = reinterpret_cast<PFN_vkBeginCommandBuffer>(
+        gdpa(device, "vkBeginCommandBuffer"));
+    const auto end_buffer = reinterpret_cast<PFN_vkEndCommandBuffer>(
+        gdpa(device, "vkEndCommandBuffer"));
+    const auto reset_buffer = reinterpret_cast<PFN_vkResetCommandBuffer>(
+        gdpa(device, "vkResetCommandBuffer"));
+    const auto destroy_instance = reinterpret_cast<PFN_vkDestroyInstance>(
+        gipa(instance, "vkDestroyInstance"));
+    assert(destroy_device && get_queue && create_pool && destroy_pool &&
+        allocate_buffers && begin_buffer && end_buffer && reset_buffer && destroy_instance);
+    assert(!gipa(instance, "vkQueueBeginDebugUtilsLabelEXT") &&
+        !gipa(instance, "vkCmdBeginDebugUtilsLabelEXT") &&
+        !gdpa(device, "vkQueueBeginDebugUtilsLabelEXT") &&
+        !gdpa(device, "vkCmdBeginDebugUtilsLabelEXT"));
+
+    VkQueue queue{};
+    get_queue(device, 0, 0, &queue);
+    assert(queue);
+    const uint64_t queue_key = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(queue));
+    auto make_label = [](const char *name, float r, float g, float b, float a) {
+        VkDebugUtilsLabelEXT info{};
+        info.sType = VK_STRUCTURE_TYPE_DEBUG_UTILS_LABEL_EXT;
+        info.pLabelName = name;
+        info.color[0] = r; info.color[1] = g; info.color[2] = b; info.color[3] = a;
+        return info;
+    };
+    char outer_name[] = "queue-outer";
+    VkDebugUtilsLabelEXT label = make_label(outer_name, 0.1f, 0.2f, 0.3f, 0.4f);
+    osvgpu_vulkan_fixture_queue_begin_label(queue, &label);
+    std::strcpy(outer_name, "changed");
+    assert(osvgpu_vulkan_fixture_label_stack_depth(device, VK_OBJECT_TYPE_QUEUE,
+        queue_key) == 1);
+    label = make_label("queue-inner", 0.4f, 0.3f, 0.2f, 0.1f);
+    osvgpu_vulkan_fixture_queue_begin_label(queue, &label);
+    label = make_label("queue-marker", 1.0f, 0.5f, 0.25f, 1.0f);
+    osvgpu_vulkan_fixture_queue_insert_label(queue, &label);
+    assert(osvgpu_vulkan_fixture_label_stack_depth(device, VK_OBJECT_TYPE_QUEUE,
+        queue_key) == 2);
+    char active_name[64]{};
+    size_t active_name_size = sizeof(active_name);
+    float active_color[4]{};
+    assert(osvgpu_vulkan_fixture_copy_queue_active_label(queue, 0, active_name,
+        &active_name_size, active_color) && std::strcmp(active_name, "queue-inner") == 0);
+    assert(osvgpu_vulkan_fixture_copy_queue_active_label(queue, 1, active_name,
+        &active_name_size, active_color) && std::strcmp(active_name, "queue-outer") == 0);
+    assert(active_color[0] == 0.1f && active_color[1] == 0.2f &&
+        active_color[2] == 0.3f && active_color[3] == 0.4f);
+    const uint32_t queue_alloc_before_end = allocations.allocated;
+    osvgpu_vulkan_fixture_queue_end_label(queue);
+    assert(allocations.allocated == queue_alloc_before_end &&
+        osvgpu_vulkan_fixture_label_stack_depth(device, VK_OBJECT_TYPE_QUEUE,
+            queue_key) == 1);
+    osvgpu_vulkan_fixture_queue_end_label(queue);
+    osvgpu_vulkan_fixture_queue_end_label(queue);
+    assert(osvgpu_vulkan_fixture_label_stack_depth(device, VK_OBJECT_TYPE_QUEUE,
+        queue_key) == 0);
+    assert(osvgpu_vulkan_fixture_queue_label_suppressed_depth(queue) == 0);
+
+    osvgpu_vulkan_fixture_queue_begin_label(queue, &label);
+    assert(osvgpu_vulkan_fixture_label_stack_depth(device, VK_OBJECT_TYPE_QUEUE,
+        queue_key) == 1);
+    allocations.fail_next = true;
+    label = make_label("failed-inner", 0, 0, 0, 0);
+    osvgpu_vulkan_fixture_queue_begin_label(queue, &label);
+    assert(osvgpu_vulkan_fixture_label_stack_depth(device, VK_OBJECT_TYPE_QUEUE,
+        queue_key) == 1 && osvgpu_vulkan_fixture_queue_label_suppressed_depth(queue) == 1);
+    label = make_label("failed-child", 0, 0, 0, 0);
+    osvgpu_vulkan_fixture_queue_begin_label(queue, &label);
+    assert(osvgpu_vulkan_fixture_queue_label_suppressed_depth(queue) == 2);
+    osvgpu_vulkan_fixture_queue_end_label(queue);
+    assert(osvgpu_vulkan_fixture_queue_label_suppressed_depth(queue) == 1 &&
+        osvgpu_vulkan_fixture_label_stack_depth(device, VK_OBJECT_TYPE_QUEUE,
+            queue_key) == 1);
+    osvgpu_vulkan_fixture_queue_end_label(queue);
+    assert(osvgpu_vulkan_fixture_queue_label_suppressed_depth(queue) == 0 &&
+        osvgpu_vulkan_fixture_label_stack_depth(device, VK_OBJECT_TYPE_QUEUE,
+            queue_key) == 1);
+    osvgpu_vulkan_fixture_queue_end_label(queue);
+    assert(osvgpu_vulkan_fixture_label_stack_depth(device, VK_OBJECT_TYPE_QUEUE,
+        queue_key) == 0);
+
+    const uint32_t loop_alloc_before = allocations.allocated;
+    const uint32_t loop_free_before = allocations.freed;
+    for (uint32_t i = 0; i < 10000; ++i) {
+        label = make_label("queue-loop", 0, 0, 0, 0);
+        osvgpu_vulkan_fixture_queue_begin_label(queue, &label);
+        osvgpu_vulkan_fixture_queue_insert_label(queue, &label);
+        osvgpu_vulkan_fixture_queue_end_label(queue);
+    }
+    assert(allocations.allocated - loop_alloc_before == 10000 &&
+        allocations.freed - loop_free_before == 10000 &&
+        osvgpu_vulkan_fixture_label_stack_depth(device, VK_OBJECT_TYPE_QUEUE,
+            queue_key) == 0);
+    for (uint32_t i = 0; i < 140; ++i)
+        osvgpu_vulkan_fixture_queue_begin_label(queue, &label);
+    assert(osvgpu_vulkan_fixture_label_stack_depth(device, VK_OBJECT_TYPE_QUEUE,
+        queue_key) == 128 && osvgpu_vulkan_fixture_queue_label_suppressed_depth(queue) == 12);
+    for (uint32_t i = 0; i < 140; ++i) osvgpu_vulkan_fixture_queue_end_label(queue);
+    assert(osvgpu_vulkan_fixture_label_stack_depth(device, VK_OBJECT_TYPE_QUEUE,
+        queue_key) == 0 && osvgpu_vulkan_fixture_queue_label_suppressed_depth(queue) == 0);
+    const auto check_event = [](VkDevice target, VkObjectType type, uint64_t handle,
+        uint32_t index, uint32_t expected_action, const char *expected_name,
+        const float *expected_color) {
+        uint32_t action = UINT32_MAX;
+        char copied_name[64]{};
+        size_t copied_size = sizeof(copied_name);
+        float color[4]{};
+        assert(osvgpu_vulkan_fixture_copy_label_event(target, type, handle, index,
+            &action, copied_name, &copied_size, color));
+        assert(action == expected_action);
+        if (expected_name) assert(std::strcmp(copied_name, expected_name) == 0);
+        else assert(copied_size == 0);
+        if (expected_color)
+            for (uint32_t i = 0; i < 4; ++i) assert(color[i] == expected_color[i]);
+    };
+    const uint32_t insert_alloc_before = allocations.allocated;
+    label = make_label("queue-marker", 1.0f, 0.5f, 0.25f, 1.0f);
+    osvgpu_vulkan_fixture_queue_insert_label(queue, &label);
+    assert(allocations.allocated == insert_alloc_before &&
+        osvgpu_vulkan_fixture_label_stack_depth(device, VK_OBJECT_TYPE_QUEUE,
+            queue_key) == 0);
+
+    VkCommandPoolCreateInfo pool_info{};
+    pool_info.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
+    pool_info.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
+    VkCommandPool pool{};
+    assert(create_pool(device, &pool_info, &callbacks, &pool) == VK_SUCCESS && pool);
+    VkCommandBufferAllocateInfo allocate_info{};
+    allocate_info.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+    allocate_info.commandPool = pool;
+    allocate_info.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+    allocate_info.commandBufferCount = 1;
+    VkCommandBuffer command_buffer{};
+    assert(allocate_buffers(device, &allocate_info, &command_buffer) == VK_SUCCESS &&
+        command_buffer);
+    const uint64_t command_key = static_cast<uint64_t>(
+        reinterpret_cast<uintptr_t>(command_buffer));
+    label = make_label("not-recording", 0, 0, 0, 0);
+    osvgpu_vulkan_fixture_cmd_begin_label(command_buffer, &label);
+    assert(osvgpu_vulkan_fixture_label_stack_depth(device, VK_OBJECT_TYPE_COMMAND_BUFFER,
+        command_key) == 0);
+    VkCommandBufferBeginInfo begin_info{};
+    begin_info.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+    assert(begin_buffer(command_buffer, &begin_info) == VK_SUCCESS);
+    char command_outer[] = "command-outer";
+    label = make_label(command_outer, 0.15f, 0.25f, 0.35f, 0.45f);
+    osvgpu_vulkan_fixture_cmd_begin_label(command_buffer, &label);
+    std::strcpy(command_outer, "modified");
+    label = make_label("command-marker", 0.5f, 0.6f, 0.7f, 0.8f);
+    osvgpu_vulkan_fixture_cmd_insert_label(command_buffer, &label);
+    label = make_label("command-inner", 0.9f, 0.8f, 0.7f, 0.6f);
+    osvgpu_vulkan_fixture_cmd_begin_label(command_buffer, &label);
+    assert(osvgpu_vulkan_fixture_label_stack_depth(device, VK_OBJECT_TYPE_COMMAND_BUFFER,
+        command_key) == 2);
+    osvgpu_vulkan_fixture_cmd_end_label(command_buffer);
+    osvgpu_vulkan_fixture_cmd_end_label(command_buffer);
+    assert(osvgpu_vulkan_fixture_label_stack_depth(device, VK_OBJECT_TYPE_COMMAND_BUFFER,
+        command_key) == 0);
+    assert(end_buffer(command_buffer) == VK_SUCCESS);
+    label = make_label("after-end", 0, 0, 0, 0);
+    osvgpu_vulkan_fixture_cmd_insert_label(command_buffer, &label);
+    check_event(device, VK_OBJECT_TYPE_COMMAND_BUFFER, command_key, 0, 0,
+        "command-outer", nullptr);
+    check_event(device, VK_OBJECT_TYPE_COMMAND_BUFFER, command_key, 1, 2,
+        "command-marker", nullptr);
+    check_event(device, VK_OBJECT_TYPE_COMMAND_BUFFER, command_key, 2, 0,
+        "command-inner", nullptr);
+    check_event(device, VK_OBJECT_TYPE_COMMAND_BUFFER, command_key, 3, 1, nullptr, nullptr);
+    check_event(device, VK_OBJECT_TYPE_COMMAND_BUFFER, command_key, 4, 1, nullptr, nullptr);
+    uint32_t action = 0;
+    char event_name[8]{};
+    size_t event_name_size = sizeof(event_name);
+    assert(!osvgpu_vulkan_fixture_copy_label_event(device, VK_OBJECT_TYPE_COMMAND_BUFFER,
+        command_key, 5, &action, event_name, &event_name_size, nullptr));
+    const float command_color[4] = {0.15f, 0.25f, 0.35f, 0.45f};
+    check_event(device, VK_OBJECT_TYPE_COMMAND_BUFFER, command_key, 0, 0,
+        "command-outer", command_color);
+    assert(reset_buffer(command_buffer, 0) == VK_SUCCESS);
+    assert(osvgpu_vulkan_fixture_label_stack_depth(device, VK_OBJECT_TYPE_COMMAND_BUFFER,
+        command_key) == 0);
+    event_name_size = sizeof(event_name);
+    assert(!osvgpu_vulkan_fixture_copy_label_event(device, VK_OBJECT_TYPE_COMMAND_BUFFER,
+        command_key, 0, &action, event_name, &event_name_size, nullptr));
+    assert(begin_buffer(command_buffer, &begin_info) == VK_SUCCESS);
+    label = make_label("rerecord-insert", 0, 0, 0, 0);
+    osvgpu_vulkan_fixture_cmd_insert_label(command_buffer, &label);
+    assert(end_buffer(command_buffer) == VK_SUCCESS);
+    check_event(device, VK_OBJECT_TYPE_COMMAND_BUFFER, command_key, 0, 2,
+        "rerecord-insert", nullptr);
+
+    assert(begin_buffer(command_buffer, &begin_info) == VK_SUCCESS);
+    label = make_label("command-parent", 0, 0, 0, 0);
+    osvgpu_vulkan_fixture_cmd_begin_label(command_buffer, &label);
+    assert(osvgpu_vulkan_fixture_label_stack_depth(device, VK_OBJECT_TYPE_COMMAND_BUFFER,
+        command_key) == 1);
+    allocations.fail_next = true;
+    label = make_label("command-failed-child", 0, 0, 0, 0);
+    osvgpu_vulkan_fixture_cmd_begin_label(command_buffer, &label);
+    assert(osvgpu_vulkan_fixture_label_stack_depth(device, VK_OBJECT_TYPE_COMMAND_BUFFER,
+        command_key) == 1 &&
+        osvgpu_vulkan_fixture_cmd_label_suppressed_depth(command_buffer) == 1);
+    label = make_label("command-suppressed-grandchild", 0, 0, 0, 0);
+    osvgpu_vulkan_fixture_cmd_begin_label(command_buffer, &label);
+    assert(osvgpu_vulkan_fixture_cmd_label_suppressed_depth(command_buffer) == 2);
+    osvgpu_vulkan_fixture_cmd_end_label(command_buffer);
+    osvgpu_vulkan_fixture_cmd_end_label(command_buffer);
+    assert(osvgpu_vulkan_fixture_cmd_label_suppressed_depth(command_buffer) == 0 &&
+        osvgpu_vulkan_fixture_label_stack_depth(device, VK_OBJECT_TYPE_COMMAND_BUFFER,
+            command_key) == 1);
+    osvgpu_vulkan_fixture_cmd_end_label(command_buffer);
+    assert(osvgpu_vulkan_fixture_label_stack_depth(device, VK_OBJECT_TYPE_COMMAND_BUFFER,
+        command_key) == 0);
+    assert(end_buffer(command_buffer) == VK_ERROR_OUT_OF_HOST_MEMORY);
+    assert(reset_buffer(command_buffer, 0) == VK_SUCCESS);
+
+    assert(begin_buffer(command_buffer, &begin_info) == VK_SUCCESS);
+    label = make_label("command-end-oom", 0, 0, 0, 0);
+    osvgpu_vulkan_fixture_cmd_begin_label(command_buffer, &label);
+    allocations.fail_next = true;
+    osvgpu_vulkan_fixture_cmd_end_label(command_buffer);
+    assert(osvgpu_vulkan_fixture_label_stack_depth(device, VK_OBJECT_TYPE_COMMAND_BUFFER,
+        command_key) == 0);
+    assert(end_buffer(command_buffer) == VK_ERROR_OUT_OF_HOST_MEMORY);
+    assert(reset_buffer(command_buffer, 0) == VK_SUCCESS);
+    assert(osvgpu_vulkan_fixture_label_stack_depth(device, VK_OBJECT_TYPE_COMMAND_BUFFER,
+        command_key) == 0);
+
+    destroy_pool(device, pool, nullptr);
+    assert(osvgpu_vulkan_fixture_label_stack_depth(device, VK_OBJECT_TYPE_COMMAND_BUFFER,
+        command_key) == 0);
+    destroy_device(device, nullptr);
+    assert(allocations.allocated == allocations.freed);
+    destroy_instance(instance, nullptr);
+    std::puts("PASS VK_EXT_debug_utils gated labels: bounded queue active regions, allocation-free queue pop, 10000 cycles, nested OOM suppression, command recording OOM, insert no-retention, reset/teardown; transfer queue only");
+}
+
 int main()
 {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
@@ -4740,6 +5054,7 @@ int main()
     assert(probe && gipa && set_backend);
     test_debug_utils_lifecycle(gipa);
     test_debug_utils_object_metadata(gipa, set_backend);
+    test_debug_utils_queue_labels(gipa, set_backend);
     const auto create = reinterpret_cast<PFN_vkCreateInstance>(gipa(nullptr, "vkCreateInstance"));
     const char *instance_extensions[] = {
         VK_KHR_GET_PHYSICAL_DEVICE_PROPERTIES_2_EXTENSION_NAME,
