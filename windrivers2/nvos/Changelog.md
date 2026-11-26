@@ -1,3 +1,15 @@
+## Vulkan · core sparse image requirements query
+
+Commit timestamp: 2026-11-26T02:57:33+02:00 · `61b4e66`
+
+Integrated exact independently approved patch `df363784e039ea7309061e2d495b9457dff79b687db96a72eb35447404f8d383` on current source `6cec667ea819fd520c7ea3794b375981e3f429e3`; private replay produced tree `cacb379dfa601c025415e4929ce790173398bc21`. MinGW C++17 Werror production ICD, WDDM fixture and direct ICD fixture builds passed. Private Wine WDDM and production direct ICD replays exited zero.
+
+The controlled fixture exercises core `vkGetImageSparseMemoryRequirements` through GIPA and GDPA, including an extension-disabled device. Count-only and non-null canary queries on valid non-sparse images report zero requirements and preserve caller output. Sparse-binding plus sparse-residency image creation remains rejected by the current profile. Existing `vkGetImageSparseMemoryRequirements2KHR` coverage remains separate.
+
+The individual core row remains Unassessed because production physical-device discovery is zero. This does not implement sparse-resident image creation, backing memory or nonzero sparse requirements, and makes no native KMD, application or GPU qualification claim.
+
+Independent review: `vulkan-review-core-sparse-df363784` (PASS, with stated positive-capacity test limitation). Current-source integration: `vulkan-sprint-merge-sparse-df363784`.
+
 ## Vulkan · overlapping debug-utils callback fixture
 
 Commit timestamp: 2026-11-26T02:43:41+02:00 · `a734caa`
