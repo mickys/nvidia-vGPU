@@ -1,3 +1,13 @@
+## Vulkan · private device image subresource layout query fixture
+
+Commit timestamp: 2026-11-26T12:35:06+02:00 · code commit `133b3770937245be7bbc4a51f495dea595d1417b`
+
+The private WDDM fixture implements core `vkGetDeviceImageSubresourceLayout` and the KHR maintenance5 alias for the supported linear `R8_UNORM` profile. Tests compare layout values against created 1D and 2D images, check core/KHR parity, invalid inputs and output-chain behavior. Strict WDDM, direct ICD and production ICD builds passed; both private Wine replays exited zero.
+
+Production dispatch remains withheld, Vulkan 1.4 and `VK_KHR_maintenance5` remain unadvertised, and both catalog rows remain Unassessed. Fixture evidence only; no public support or native GPU qualification is claimed.
+
+Approved patch SHA-256 `2120fbcc265f1843ba7cfa69e34445a2580f34b8e8cec8fe2c22a74f668e561e`; independent review `vulkan-review-device-image-layout-2120fbcc` (approved for fixture-only scope). Evidence: [device image subresource layout fixture](./evidence.html#vulkan-device-image-layout-private-133b3770). Run: `/root/.t3/worktrees/vgpu-drivers/tmp/runs/merger/sprint-device-image-layout-merge-01`.
+
 ## Vulkan · private Push Constants 2 recorder ownership fixture
 
 Commit timestamp: 2026-11-26T12:23:42+02:00 · code commit `dc43bbd7b21bf10e822dc9bd2e951c6ce9faaefb`
