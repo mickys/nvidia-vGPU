@@ -1,3 +1,15 @@
+## Vulkan · descriptor and pipeline layout locking stress
+
+Commit timestamp: 2026-11-26T02:30:36+02:00 · `1c0b72a`
+
+Integrated exact independently approved patch `4c1129d6b66b67b34a924f908875872a2aef1b208fed6feb0993562bdf2c1624` on current source. Applying it after metadata release commit `66c8eba` produced tree `ac4266896f4b10878098012b0c65ddaea939a977`, matching the independently predicted current tree. MinGW C++17 Werror production ICD, WDDM fixture and direct ICD fixture builds passed; private Wine WDDM stress and direct ICD replay exited zero.
+
+The WDDM fixture runs three workers on distinct handles: one creates/destroys descriptor-set layouts and two create/destroy pipeline layouts while snapshotting a stable input. A common event releases them together and waits are bounded. Layout registry insertion, lookup, unlink and teardown detachment use the device SRW lock; allocator callbacks run after unlocking.
+
+This is stress coverage, not proof of a deterministic interleaving or a negative-control failure. It does not test destruction of the input while in use, concurrent device teardown, or system-malloc failure injection. Vulkan device-destruction external synchronization still applies. The four individual layout rows remain Unassessed because physical-device discovery is closed. No native, public-device, application or GPU qualification is claimed.
+
+Independent review: `vulkan-review-layout-locking-4c1129d6` (no blocking findings). Current-source integration: `vulkan-sprint-merge-locking-4c1129d6`.
+
 ## Vulkan · gated debug-utils object metadata
 
 Commit timestamp: 2026-11-26T02:22:52+02:00 · `61a1051`
