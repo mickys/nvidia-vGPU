@@ -26,6 +26,17 @@
 extern "C" void osvgpu_vulkan_fixture_fail_layout_allocation_after(int);
 extern "C" bool osvgpu_vulkan_fixture_descriptor_buffer_layout(
     VkDescriptorSetLayout, const VkDeviceSize *, VkDeviceSize *, uint32_t, VkDeviceSize *);
+extern "C" VKAPI_ATTR VkResult VKAPI_CALL
+osvgpu_vulkan_fixture_transition_image_layout(VkDevice, uint32_t,
+    const VkHostImageLayoutTransitionInfo *);
+extern "C" VKAPI_ATTR VkResult VKAPI_CALL osvgpu_vulkan_fixture_copy_memory_to_image(
+    VkDevice, VkImage, VkImageLayout, uint32_t, const VkMemoryToImageCopy *);
+extern "C" VKAPI_ATTR VkResult VKAPI_CALL osvgpu_vulkan_fixture_copy_memory_to_image_ext(
+    VkDevice, VkImage, VkImageLayout, uint32_t, const VkMemoryToImageCopyEXT *);
+extern "C" VKAPI_ATTR VkResult VKAPI_CALL osvgpu_vulkan_fixture_copy_image_to_memory(
+    VkDevice, VkImage, VkImageLayout, uint32_t, const VkImageToMemoryCopy *);
+extern "C" VKAPI_ATTR VkResult VKAPI_CALL osvgpu_vulkan_fixture_copy_image_to_memory_ext(
+    VkDevice, VkImage, VkImageLayout, uint32_t, const VkImageToMemoryCopyEXT *);
 extern "C" VKAPI_ATTR void VKAPI_CALL osvgpu_vulkan_fixture_cmd_clear_color_image(
     VkCommandBuffer, VkImage, VkImageLayout, const VkClearColorValue *, uint32_t, const VkImageSubresourceRange *);
 extern "C" VKAPI_ATTR void VKAPI_CALL osvgpu_vulkan_fixture_get_image_subresource_layout2(
@@ -1274,7 +1285,8 @@ static void test_timeline_host_semaphores(PFN_vkGetInstanceProcAddr gipa,
     blit_image_info.mipLevels = blit_image_info.arrayLayers = 1;
     blit_image_info.samples = VK_SAMPLE_COUNT_1_BIT;
     blit_image_info.tiling = VK_IMAGE_TILING_LINEAR;
-    blit_image_info.usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    blit_image_info.usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
+        VK_IMAGE_USAGE_HOST_TRANSFER_BIT;
     blit_image_info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
     blit_image_info.initialLayout = VK_IMAGE_LAYOUT_PREINITIALIZED;
     VkImage retained_images[2]{};
@@ -1355,6 +1367,14 @@ static void test_timeline_host_semaphores(PFN_vkGetInstanceProcAddr gipa,
         std::printf("deferred blit submit result=%d\n", static_cast<int>(blit_submit_result));
     assert(blit_submit_result == VK_SUCCESS &&
         deferred_fence_status(device, blit_fence) == VK_NOT_READY);
+    VkHostImageLayoutTransitionInfo concurrent_host_transition{};
+    concurrent_host_transition.sType = VK_STRUCTURE_TYPE_HOST_IMAGE_LAYOUT_TRANSITION_INFO;
+    concurrent_host_transition.image = retained_images[0];
+    concurrent_host_transition.oldLayout = VK_IMAGE_LAYOUT_PREINITIALIZED;
+    concurrent_host_transition.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+    concurrent_host_transition.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    assert(osvgpu_vulkan_fixture_transition_image_layout(device, 1,
+        &concurrent_host_transition) == VK_ERROR_INITIALIZATION_FAILED);
     destroy_blit_image(device, retained_images[0], nullptr);
     destroy_blit_image(device, retained_images[1], nullptr);
     assert(osvgpu_vulkan_fixture_resource_live(device, VK_NULL_HANDLE,
@@ -7565,6 +7585,13 @@ static void test_public_linear_images(PFN_vkGetInstanceProcAddr gipa,
     const auto copy_image_to_buffer = reinterpret_cast<PFN_vkCmdCopyImageToBuffer>(
         gdpa(device, "vkCmdCopyImageToBuffer"));
     const auto copy_image = reinterpret_cast<PFN_vkCmdCopyImage>(gdpa(device, "vkCmdCopyImage"));
+    assert(!gipa(instance, "vkTransitionImageLayout") &&
+        !gipa(instance, "vkTransitionImageLayoutEXT") &&
+        !gdpa(device, "vkTransitionImageLayout") &&
+        !gdpa(device, "vkTransitionImageLayoutEXT"));
+    const auto transition_core = osvgpu_vulkan_fixture_transition_image_layout;
+    const auto transition_ext = osvgpu_vulkan_fixture_transition_image_layout;
+
     const auto blit_image = reinterpret_cast<PFN_vkCmdBlitImage>(gdpa(device, "vkCmdBlitImage"));
     assert(!gipa(instance, "vkCmdCopyBufferToImage2") &&
         !gipa(instance, "vkCmdCopyBufferToImage2KHR") &&
@@ -7605,6 +7632,8 @@ static void test_public_linear_images(PFN_vkGetInstanceProcAddr gipa,
     image_allocator.pUserData = &image_allocator_state;
     image_allocator.pfnAllocation = device_allocate;
     image_allocator.pfnFree = device_free;
+    // Host transitions are exercised only through the private fixture entry
+    // point. The public EXT profile remains unadvertised until capabilities exist.
     VkImageCreateInfo image_info{};
     image_info.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
     image_info.imageType = VK_IMAGE_TYPE_2D;
@@ -8078,6 +8107,191 @@ static void test_public_linear_images(PFN_vkGetInstanceProcAddr gipa,
     image_binds[1].image = destination_image; image_binds[1].memory = destination_image_memory;
     image_binds[2].image = one_d_image; image_binds[2].memory = one_d_memory;
     assert(bind_image2(device, 3, image_binds) == VK_SUCCESS);
+
+    // Create a host-transfer-enabled image only in the private WDDM fixture.
+    VkImageCreateInfo host_image_info = image_info;
+    host_image_info.initialLayout = VK_IMAGE_LAYOUT_PREINITIALIZED;
+    host_image_info.usage |= VK_IMAGE_USAGE_HOST_TRANSFER_BIT;
+    VkImage host_image{};
+    assert(create_image(device, &host_image_info, nullptr, &host_image) == VK_SUCCESS && host_image);
+    VkMemoryRequirements host_image_req{};
+    get_image_req(device, host_image, &host_image_req);
+    VkDeviceMemory host_image_memory = alloc(host_image_req.size);
+    assert(bind_image(device, host_image, host_image_memory, 0) == VK_SUCCESS);
+
+    // Both aliases share the transactional host transition implementation.
+    // Undefined may discard prior contents; subsequent oldLayout values must
+    // exactly match the tracked layout for the selected range.
+    VkHostImageLayoutTransitionInfo host_transition{};
+    host_transition.sType = VK_STRUCTURE_TYPE_HOST_IMAGE_LAYOUT_TRANSITION_INFO;
+    host_transition.image = host_image;
+    host_transition.oldLayout = VK_IMAGE_LAYOUT_PREINITIALIZED;
+    host_transition.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+    host_transition.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    const VkResult host_initial_result = transition_core(device, 1, &host_transition);
+    if (host_initial_result != VK_SUCCESS)
+        std::printf("host image initial transition result=%d\n", static_cast<int>(host_initial_result));
+    assert(host_initial_result == VK_SUCCESS);
+    host_transition.oldLayout = VK_IMAGE_LAYOUT_GENERAL;
+    host_transition.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+    assert(transition_ext(device, 1, reinterpret_cast<const VkHostImageLayoutTransitionInfoEXT *>(
+        &host_transition)) == VK_SUCCESS);
+    host_transition.oldLayout = VK_IMAGE_LAYOUT_PREINITIALIZED; // no longer current
+    host_transition.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    assert(transition_core(device, 1, &host_transition) == VK_ERROR_INITIALIZATION_FAILED);
+    host_transition.oldLayout = VK_IMAGE_LAYOUT_GENERAL; // stale old layout
+    host_transition.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    assert(transition_core(device, 1, &host_transition) == VK_ERROR_INITIALIZATION_FAILED);
+    host_transition.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+    host_transition.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+    VkHostImageLayoutTransitionInfo invalid_host_transition = host_transition;
+    invalid_host_transition.subresourceRange.baseMipLevel = 1;
+    VkHostImageLayoutTransitionInfo batch[2] = {host_transition, invalid_host_transition};
+    assert(transition_ext(device, 2, batch) == VK_ERROR_INITIALIZATION_FAILED);
+    // Reapplying the original oldLayout proves the failed batch did not commit.
+    assert(transition_core(device, 1, &host_transition) == VK_SUCCESS);
+    host_transition.oldLayout = VK_IMAGE_LAYOUT_GENERAL;
+    host_transition.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    assert(transition_ext(device, 1, &host_transition) == VK_SUCCESS);
+    host_transition.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    host_transition.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+    host_transition.subresourceRange.levelCount = VK_REMAINING_MIP_LEVELS;
+    host_transition.subresourceRange.layerCount = VK_REMAINING_ARRAY_LAYERS;
+    assert(transition_core(device, 1, &host_transition) == VK_SUCCESS);
+    // Copy aliases share the linear R8 implementation. Padded host rows,
+    // nonuniform bytes and guards exercise both directions and batch rollback.
+    std::vector<uint8_t> host_upload(4 + 4 * 10 + 8, 0xc7);
+    std::vector<uint8_t> host_download(4 + 4 * 12 + 8, 0x5a);
+    VkMemoryToImageCopy host_upload_region{};
+    host_upload_region.sType = VK_STRUCTURE_TYPE_MEMORY_TO_IMAGE_COPY;
+    host_upload_region.pHostPointer = host_upload.data() + 4;
+    host_upload_region.memoryRowLength = 10;
+    host_upload_region.memoryImageHeight = 6;
+    host_upload_region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    host_upload_region.imageExtent = {8, 4, 1};
+    for (uint32_t y = 0; y < 4; ++y)
+        for (uint32_t x = 0; x < 8; ++x)
+            host_upload[4 + y * 10 + x] = static_cast<uint8_t>(11 + y * 23 + x * 3);
+    assert(osvgpu_vulkan_fixture_copy_memory_to_image(device, host_image,
+        VK_IMAGE_LAYOUT_GENERAL, 1, &host_upload_region) == VK_SUCCESS);
+    assert(osvgpu_vulkan_fixture_copy_memory_to_image(device, host_image,
+        VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, 1, &host_upload_region) ==
+        VK_ERROR_INITIALIZATION_FAILED);
+    VkImageToMemoryCopy host_download_region{};
+    host_download_region.sType = VK_STRUCTURE_TYPE_IMAGE_TO_MEMORY_COPY;
+    host_download_region.pHostPointer = host_download.data() + 4;
+    host_download_region.memoryRowLength = 12;
+    host_download_region.memoryImageHeight = 5;
+    host_download_region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    host_download_region.imageExtent = {8, 4, 1};
+    assert(osvgpu_vulkan_fixture_copy_image_to_memory_ext(device, host_image,
+        VK_IMAGE_LAYOUT_GENERAL, 1, reinterpret_cast<const VkImageToMemoryCopyEXT *>(
+            &host_download_region)) == VK_SUCCESS);
+    for (uint32_t y = 0; y < 4; ++y) {
+        for (uint32_t x = 0; x < 8; ++x)
+            assert(host_download[4 + y * 12 + x] == static_cast<uint8_t>(11 + y * 23 + x * 3));
+        for (uint32_t x = 8; x < 12; ++x) assert(host_download[4 + y * 12 + x] == 0x5a);
+    }
+    for (uint32_t i = 0; i < 4; ++i) assert(host_download[i] == 0x5a);
+    for (uint32_t i = 4 + 4 * 12; i < host_download.size(); ++i) assert(host_download[i] == 0x5a);
+    VkMemoryToImageCopy bad_host_upload = host_upload_region;
+    bad_host_upload.memoryRowLength = 7;
+    VkMemoryToImageCopy host_upload_batch[2] = {host_upload_region, bad_host_upload};
+    assert(osvgpu_vulkan_fixture_copy_memory_to_image_ext(device, host_image,
+        VK_IMAGE_LAYOUT_GENERAL, 2, reinterpret_cast<const VkMemoryToImageCopyEXT *>(
+            host_upload_batch)) == VK_ERROR_INITIALIZATION_FAILED);
+    VkImageToMemoryCopy bad_host_download = host_download_region;
+    bad_host_download.imageExtent.width = 9;
+    std::array<uint8_t, 8> rejected_output{};
+    rejected_output.fill(0xa9);
+    bad_host_download.pHostPointer = rejected_output.data();
+    assert(osvgpu_vulkan_fixture_copy_image_to_memory(device, host_image,
+        VK_IMAGE_LAYOUT_GENERAL, 1, &bad_host_download) == VK_ERROR_INITIALIZATION_FAILED);
+    for (uint8_t byte : rejected_output) assert(byte == 0xa9);
+    // An invalid Z in the second region must reject the entire batch before
+    // the first region can change image data or write to a host destination.
+    auto alternate_upload = host_upload;
+    std::fill(alternate_upload.begin(), alternate_upload.end(), 0x3c);
+    host_upload_batch[0].pHostPointer = alternate_upload.data() + 4;
+    host_upload_batch[1] = host_upload_batch[0];
+    host_upload_batch[1].imageOffset.z = 1;
+    assert(osvgpu_vulkan_fixture_copy_memory_to_image(device, host_image,
+        VK_IMAGE_LAYOUT_GENERAL, 2, host_upload_batch) == VK_ERROR_INITIALIZATION_FAILED);
+    auto guarded_download = host_download;
+    std::fill(guarded_download.begin(), guarded_download.end(), 0xa9);
+    VkImageToMemoryCopy host_download_batch[2] = {host_download_region, host_download_region};
+    for (auto &region : host_download_batch)
+        region.pHostPointer = guarded_download.data() + 4;
+    host_download_batch[1].imageOffset.z = -1;
+    assert(osvgpu_vulkan_fixture_copy_image_to_memory(device, host_image,
+        VK_IMAGE_LAYOUT_GENERAL, 2, host_download_batch) == VK_ERROR_INITIALIZATION_FAILED);
+    for (uint8_t byte : guarded_download) assert(byte == 0xa9);
+    std::fill(guarded_download.begin(), guarded_download.end(), 0x5a);
+    assert(osvgpu_vulkan_fixture_copy_image_to_memory(device, host_image,
+        VK_IMAGE_LAYOUT_GENERAL, 1, host_download_batch) == VK_SUCCESS);
+    assert(guarded_download == host_download);
+    VkMemoryToImageCopy null_host_pointer = host_upload_region;
+    null_host_pointer.pHostPointer = nullptr;
+    assert(osvgpu_vulkan_fixture_copy_memory_to_image_ext(device, host_image,
+        VK_IMAGE_LAYOUT_GENERAL, 1, reinterpret_cast<const VkMemoryToImageCopyEXT *>(
+            &null_host_pointer)) == VK_ERROR_INITIALIZATION_FAILED);
+    assert(!gipa(instance, "vkCopyMemoryToImage") && !gipa(instance, "vkCopyMemoryToImageEXT") &&
+        !gipa(instance, "vkCopyImageToMemory") && !gipa(instance, "vkCopyImageToMemoryEXT") &&
+        !gdpa(device, "vkCopyMemoryToImage") && !gdpa(device, "vkCopyMemoryToImageEXT") &&
+        !gdpa(device, "vkCopyImageToMemory") && !gdpa(device, "vkCopyImageToMemoryEXT"));
+    host_transition.oldLayout = VK_IMAGE_LAYOUT_GENERAL;
+    VkHostImageLayoutTransitionInfo bad_s_type = host_transition;
+    bad_s_type.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+    assert(transition_core(device, 1, &bad_s_type) == VK_ERROR_INITIALIZATION_FAILED);
+    VkHostImageLayoutTransitionInfo no_host_usage = host_transition;
+    no_host_usage.image = source_image;
+    assert(transition_core(device, 1, &no_host_usage) == VK_ERROR_INITIALIZATION_FAILED);
+    VkDevice foreign_device{};
+    assert(create_device_api(physical, &device_info, nullptr, &foreign_device) == VK_SUCCESS && foreign_device);
+    const auto foreign_create_image = reinterpret_cast<PFN_vkCreateImage>(gdpa(foreign_device, "vkCreateImage"));
+    const auto foreign_destroy_image = reinterpret_cast<PFN_vkDestroyImage>(gdpa(foreign_device, "vkDestroyImage"));
+    VkImage foreign_image{};
+    assert(foreign_create_image(foreign_device, &host_image_info, nullptr, &foreign_image) == VK_SUCCESS && foreign_image);
+    VkHostImageLayoutTransitionInfo foreign_transition = host_transition;
+    foreign_transition.image = foreign_image;
+    assert(transition_ext(device, 1, &foreign_transition) == VK_ERROR_INITIALIZATION_FAILED);
+    foreign_destroy_image(foreign_device, foreign_image, nullptr);
+    destroy_device_api(foreign_device, nullptr);
+    VkImageCreateInfo host_only_info = host_image_info;
+    host_only_info.usage = VK_IMAGE_USAGE_HOST_TRANSFER_BIT;
+    VkImage host_only_image{};
+    assert(create_image(device, &host_only_info, nullptr, &host_only_image) == VK_SUCCESS);
+    VkMemoryRequirements host_only_req{};
+    get_image_req(device, host_only_image, &host_only_req);
+    VkDeviceMemory host_only_memory = alloc(host_only_req.size);
+    assert(bind_image(device, host_only_image, host_only_memory, 0) == VK_SUCCESS);
+    VkHostImageLayoutTransitionInfo bad_src_layout = host_transition;
+    bad_src_layout.image = host_only_image;
+    bad_src_layout.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    bad_src_layout.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+    assert(transition_core(device, 1, &bad_src_layout) == VK_ERROR_INITIALIZATION_FAILED);
+    VkHostImageLayoutTransitionInfo bad_dst_layout = bad_src_layout;
+    bad_dst_layout.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    assert(transition_ext(device, 1, &bad_dst_layout) == VK_ERROR_INITIALIZATION_FAILED);
+    VkHostImageLayoutTransitionInfo rollback_batch[2] = {host_transition, bad_src_layout};
+    rollback_batch[0].image = host_image;
+    rollback_batch[0].oldLayout = VK_IMAGE_LAYOUT_GENERAL;
+    rollback_batch[0].newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    assert(transition_core(device, 2, rollback_batch) == VK_ERROR_INITIALIZATION_FAILED);
+    host_transition.oldLayout = VK_IMAGE_LAYOUT_GENERAL;
+    host_transition.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+    assert(transition_core(device, 1, &host_transition) == VK_SUCCESS);
+    host_transition.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+    host_transition.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+    assert(transition_core(device, 1, &host_transition) == VK_SUCCESS);
+    assert(transition_ext(device, 1, &bad_dst_layout) == VK_ERROR_INITIALIZATION_FAILED);
+    assert(transition_ext(device, 1, &bad_src_layout) == VK_ERROR_INITIALIZATION_FAILED);
+    assert(osvgpu_vulkan_fixture_copy_memory_to_image(device, host_only_image,
+        VK_IMAGE_LAYOUT_PREINITIALIZED, 1, &null_host_pointer) == VK_ERROR_INITIALIZATION_FAILED);
+    destroy_image(device, host_only_image, nullptr);
+    assert(osvgpu_vulkan_fixture_copy_memory_to_image(device, host_only_image,
+        VK_IMAGE_LAYOUT_PREINITIALIZED, 1, &host_upload_region) == VK_ERROR_INITIALIZATION_FAILED);
+    std::puts("PASS private host image layout transition fixture: core/EXT aliases, exact layouts, remaining subresource range, ownership, whole-batch rollback and deferred-use exclusion; public capability/dispatch gated");
     // This private synthetic chain exercises the linear helper; the profile does
     // not enable host image copy, so it is not a legal public extension query.
     VkSubresourceHostMemcpySize host_size{};
