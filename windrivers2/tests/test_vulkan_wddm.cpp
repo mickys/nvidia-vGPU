@@ -75,6 +75,13 @@ extern "C" VkResult WINAPI osvgpu_vulkan_fixture_create_debug_utils_instance(
 extern "C" bool osvgpu_vulkan_fixture_pipeline_layout_state(VkDevice,
     VkPipelineLayout, uint32_t, const VkDescriptorSetLayoutBinding *, uint32_t,
     const VkPushConstantRange *);
+extern "C" VkResult osvgpu_vulkan_fixture_create_descriptor_update_template(
+    VkDevice, const VkDescriptorUpdateTemplateCreateInfo *, const VkAllocationCallbacks *,
+    VkDescriptorUpdateTemplate *);
+extern "C" void osvgpu_vulkan_fixture_destroy_descriptor_update_template(
+    VkDevice, VkDescriptorUpdateTemplate, const VkAllocationCallbacks *);
+extern "C" bool osvgpu_vulkan_fixture_descriptor_update_template_state(
+    VkDevice, VkDescriptorUpdateTemplate, const VkDescriptorUpdateTemplateEntry *, uint32_t);
 extern "C" VkResult WINAPI osvgpu_vulkan_fixture_set_debug_utils_object_name(
     VkDevice, const VkDebugUtilsObjectNameInfoEXT *);
 extern "C" VkResult WINAPI osvgpu_vulkan_fixture_set_debug_utils_object_tag(
@@ -4437,9 +4444,10 @@ static void test_public_descriptor_pool_lifecycle(PFN_vkGetInstanceProcAddr gipa
     VkInstance instance,
     VkPhysicalDevice physical, const VkDeviceCreateInfo &device_info)
 {
-    const char *maintenance1[] = {VK_KHR_MAINTENANCE1_EXTENSION_NAME};
+    const char *maintenance1[] = {VK_KHR_MAINTENANCE1_EXTENSION_NAME,
+        VK_KHR_DESCRIPTOR_UPDATE_TEMPLATE_EXTENSION_NAME};
     VkDeviceCreateInfo maintenance_info = device_info;
-    maintenance_info.enabledExtensionCount = 1;
+    maintenance_info.enabledExtensionCount = 2;
     maintenance_info.ppEnabledExtensionNames = maintenance1;
     VkDevice device{};
     assert(create_device_api(physical, &maintenance_info, nullptr, &device) ==
@@ -4484,6 +4492,89 @@ static void test_public_descriptor_pool_lifecycle(PFN_vkGetInstanceProcAddr gipa
     assert(create_set_layout(device, &layout_info, nullptr, &layout) ==
         VK_SUCCESS && layout);
 
+    const auto apply_template = reinterpret_cast<PFN_vkUpdateDescriptorSetWithTemplateKHR>(
+        gdpa(device, "vkUpdateDescriptorSetWithTemplateKHR"));
+    const auto create_template = reinterpret_cast<PFN_vkCreateDescriptorUpdateTemplateKHR>(
+        gdpa(device, "vkCreateDescriptorUpdateTemplateKHR"));
+    const auto destroy_template = reinterpret_cast<PFN_vkDestroyDescriptorUpdateTemplateKHR>(
+        gdpa(device, "vkDestroyDescriptorUpdateTemplateKHR"));
+    assert(apply_template && create_template && destroy_template &&
+        !gdpa(device, "vkUpdateDescriptorSetWithTemplate") &&
+        gipa(instance, "vkUpdateDescriptorSetWithTemplateKHR") == nullptr);
+    const auto enumerate_device_extensions =
+        reinterpret_cast<PFN_vkEnumerateDeviceExtensionProperties>(
+            gipa(instance, "vkEnumerateDeviceExtensionProperties"));
+    assert(enumerate_device_extensions);
+    uint32_t supported_extension_count = 0;
+    assert(enumerate_device_extensions(physical, nullptr, &supported_extension_count,
+        nullptr) == VK_SUCCESS);
+    VkExtensionProperties supported_extensions[16]{};
+    assert(supported_extension_count <= 16);
+    assert(enumerate_device_extensions(physical, nullptr, &supported_extension_count,
+        supported_extensions) == VK_SUCCESS);
+    bool template_extension_advertised = false;
+    for (uint32_t i = 0; i < supported_extension_count; ++i)
+        template_extension_advertised |= std::strcmp(supported_extensions[i].extensionName,
+            VK_KHR_DESCRIPTOR_UPDATE_TEMPLATE_EXTENSION_NAME) == 0;
+    assert(template_extension_advertised);
+    device_allocator_state template_state{};
+    template_state.lock_probe_device = device;
+    VkAllocationCallbacks template_allocator{};
+    template_allocator.pUserData = &template_state;
+    template_allocator.pfnAllocation = device_allocate;
+    template_allocator.pfnReallocation = device_reallocate;
+    template_allocator.pfnFree = device_free;
+    VkDescriptorUpdateTemplateEntry template_entry{};
+    template_entry.dstBinding = 0;
+    template_entry.dstArrayElement = 1;
+    template_entry.descriptorCount = 1;
+    template_entry.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+    template_entry.offset = 8;
+    template_entry.stride = sizeof(VkDescriptorBufferInfo);
+    VkDescriptorUpdateTemplateCreateInfo template_info{};
+    template_info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_UPDATE_TEMPLATE_CREATE_INFO;
+    template_info.descriptorUpdateEntryCount = 1;
+    template_info.pDescriptorUpdateEntries = &template_entry;
+    template_info.templateType = VK_DESCRIPTOR_UPDATE_TEMPLATE_TYPE_DESCRIPTOR_SET;
+    template_info.descriptorSetLayout = layout;
+    template_info.pipelineBindPoint = static_cast<VkPipelineBindPoint>(~0u);
+    template_info.pipelineLayout = reinterpret_cast<VkPipelineLayout>(
+        static_cast<uintptr_t>(1));
+    template_info.set = ~uint32_t(0);
+    VkDescriptorUpdateTemplate template_handle{};
+    device_allocation_fail_countdown = 0;
+    assert(osvgpu_vulkan_fixture_create_descriptor_update_template(device,
+        &template_info, &template_allocator, &template_handle) ==
+        VK_ERROR_OUT_OF_HOST_MEMORY && !template_handle);
+    device_allocation_fail_countdown = 1;
+    assert(osvgpu_vulkan_fixture_create_descriptor_update_template(device,
+        &template_info, &template_allocator, &template_handle) ==
+        VK_ERROR_OUT_OF_HOST_MEMORY && !template_handle);
+    device_allocation_fail_countdown = -1;
+    assert(osvgpu_vulkan_fixture_create_descriptor_update_template(device,
+        &template_info, &template_allocator, &template_handle) == VK_SUCCESS &&
+        template_handle && template_state.allocated == 5 && template_state.freed == 1);
+    template_entry.dstBinding = 1;
+    const VkDescriptorUpdateTemplateEntry expected_template_entry{0, 1, 1,
+        VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 8, sizeof(VkDescriptorBufferInfo)};
+    assert(osvgpu_vulkan_fixture_descriptor_update_template_state(device,
+        template_handle, &expected_template_entry, 1));
+    VkDescriptorUpdateTemplateEntry bad_entry = template_entry;
+    bad_entry.dstBinding = 1;
+    bad_entry.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+    template_info.pDescriptorUpdateEntries = &bad_entry;
+    VkDescriptorUpdateTemplate rejected = reinterpret_cast<VkDescriptorUpdateTemplate>(
+        static_cast<uintptr_t>(1));
+    assert(osvgpu_vulkan_fixture_create_descriptor_update_template(device,
+        &template_info, nullptr, &rejected) == VK_ERROR_VALIDATION_FAILED && !rejected);
+    osvgpu_vulkan_fixture_destroy_descriptor_update_template(device, template_handle,
+        nullptr);
+    assert(template_state.freed == 1);
+    osvgpu_vulkan_fixture_destroy_descriptor_update_template(device, template_handle,
+        &template_allocator);
+    assert(template_state.freed == 3 && template_state.callbacks_under_device_lock == 0);
+    std::puts("PASS descriptor update-template object lifecycle: copied entries, layout/type/range validation, allocator ownership, extension-gated dispatch");
+
     VkDescriptorPoolSize duplicate_sizes[3]{};
     duplicate_sizes[0] = {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1};
     duplicate_sizes[1] = {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1};
@@ -4504,6 +4595,29 @@ static void test_public_descriptor_pool_lifecycle(PFN_vkGetInstanceProcAddr gipa
     allocate_info.pSetLayouts = &layout;
     VkDescriptorSet first{};
     assert(allocate_sets(device, &allocate_info, &first) == VK_SUCCESS && first);
+    template_entry.dstBinding = 0;
+    template_entry.dstArrayElement = 1;
+    template_entry.descriptorCount = 1;
+    template_entry.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+    template_entry.offset = 8;
+    template_entry.stride = sizeof(VkDescriptorBufferInfo);
+    template_info.pDescriptorUpdateEntries = &template_entry;
+    VkDescriptorUpdateTemplate public_template{};
+    assert(create_template(device, &template_info, nullptr, &public_template) == VK_SUCCESS &&
+        public_template);
+    uint8_t template_bytes[8 + sizeof(VkDescriptorBufferInfo)]{};
+    const VkDescriptorBufferInfo template_buffer{
+        reinterpret_cast<VkBuffer>(0x9abc), 40, 128};
+    std::memcpy(template_bytes + 8, &template_buffer, sizeof(template_buffer));
+    apply_template(device, first, public_template, template_bytes);
+    VkDescriptorBufferInfo stored_template_buffer{};
+    VkDescriptorType stored_template_type{};
+    size_t stored_template_size = sizeof(stored_template_buffer);
+    assert(osvgpu_vulkan_fixture_copy_descriptor_payload(device, first, 0, 1,
+        &stored_template_type, &stored_template_buffer, &stored_template_size) &&
+        stored_template_type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER &&
+        !std::memcmp(&stored_template_buffer, &template_buffer, sizeof(template_buffer)));
+    destroy_template(device, public_template, nullptr);
     VkDescriptorBufferInfo buffer_infos[2] = {
         {reinterpret_cast<VkBuffer>(0x1234), 16, 64},
         {reinterpret_cast<VkBuffer>(0x5678), 32, 96}};
@@ -4583,6 +4697,34 @@ static void test_public_descriptor_pool_lifecycle(PFN_vkGetInstanceProcAddr gipa
     span_info.bindingCount = 4; span_info.pBindings = span_bindings;
     VkDescriptorSetLayout span_layout{};
     assert(create_set_layout(device, &span_info, nullptr, &span_layout) == VK_SUCCESS);
+    VkDescriptorUpdateTemplateEntry span_entry{0, 0, 3,
+        VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 0, sizeof(VkDescriptorBufferInfo)};
+    VkDescriptorUpdateTemplateCreateInfo span_template_info{};
+    span_template_info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_UPDATE_TEMPLATE_CREATE_INFO;
+    span_template_info.templateType = VK_DESCRIPTOR_UPDATE_TEMPLATE_TYPE_DESCRIPTOR_SET;
+    span_template_info.descriptorSetLayout = span_layout;
+    span_template_info.descriptorUpdateEntryCount = 1;
+    span_template_info.pDescriptorUpdateEntries = &span_entry;
+    VkDescriptorUpdateTemplate span_template{};
+    assert(osvgpu_vulkan_fixture_create_descriptor_update_template(device,
+        &span_template_info, nullptr, &span_template) == VK_SUCCESS);
+    osvgpu_vulkan_fixture_destroy_descriptor_update_template(device, span_template, nullptr);
+    span_entry.descriptorCount = 4;
+    assert(osvgpu_vulkan_fixture_create_descriptor_update_template(device,
+        &span_template_info, nullptr, &span_template) == VK_ERROR_VALIDATION_FAILED);
+    span_bindings[2].stageFlags = VK_SHADER_STAGE_VERTEX_BIT;
+    VkDescriptorSetLayout incompatible_layout{};
+    assert(create_set_layout(device, &span_info, nullptr, &incompatible_layout) == VK_SUCCESS);
+    span_template_info.descriptorSetLayout = incompatible_layout;
+    span_entry.descriptorCount = 2;
+    assert(osvgpu_vulkan_fixture_create_descriptor_update_template(device,
+        &span_template_info, nullptr, &span_template) == VK_ERROR_VALIDATION_FAILED);
+    destroy_set_layout(device, incompatible_layout, nullptr);
+    span_bindings[2].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+    span_template_info.descriptorSetLayout = span_layout;
+    span_entry.descriptorCount = 3;
+    assert(create_template(device, &span_template_info, nullptr, &span_template) ==
+        VK_SUCCESS && span_template);
     VkDescriptorPoolSize span_size{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 6};
     VkDescriptorPoolCreateInfo span_pool_info{};
     span_pool_info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
@@ -4617,6 +4759,22 @@ static void test_public_descriptor_pool_lifecycle(PFN_vkGetInstanceProcAddr gipa
             &type, &value, &size) && !std::memcmp(&value, &expected, sizeof(value)));
     };
     check_span(0, span_data[0]); check_span(3, span_data[1]); check_span(4, span_data[2]);
+    VkDescriptorBufferInfo template_span_data[3] = {
+        {reinterpret_cast<VkBuffer>(11), 11, 110},
+        {reinterpret_cast<VkBuffer>(12), 12, 120},
+        {reinterpret_cast<VkBuffer>(13), 13, 130}};
+    const UINT template_alloc_before = span_state.allocated;
+    const UINT template_free_before = span_state.freed;
+    device_allocation_fail_countdown = 1;
+    apply_template(device, span_set, span_template, template_span_data);
+    device_allocation_fail_countdown = -1;
+    assert(span_state.allocated - template_alloc_before ==
+        span_state.freed - template_free_before + 1);
+    check_span(0, span_data[0]); check_span(3, span_data[1]); check_span(4, span_data[2]);
+    apply_template(device, span_set, span_template, template_span_data);
+    check_span(0, template_span_data[0]); check_span(3, template_span_data[1]);
+    check_span(4, template_span_data[2]);
+    std::memcpy(span_data, template_span_data, sizeof(span_data));
     VkDescriptorSet span_destination{};
     assert(allocate_sets(device, &span_alloc, &span_destination) == VK_SUCCESS);
     VkCopyDescriptorSet span_copy{};
@@ -4648,7 +4806,11 @@ static void test_public_descriptor_pool_lifecycle(PFN_vkGetInstanceProcAddr gipa
     check_span(0, replacement); check_span(3, replacement); check_span(4, replacement);
     destroy_pool(device, span_pool, &span_allocator);
     destroy_set_layout(device, span_layout, nullptr);
-    assert(span_state.allocated == span_state.freed + 1);
+    destroy_template(device, span_template, nullptr);
+    // The counter includes the rejected callback once for each injected OOM:
+    // one template batch and one ordinary update batch.
+    assert(span_state.allocated == span_state.freed + 2);
+    std::puts("PASS Vulkan descriptor update templates: KHR device gating, strided writes across compatible bindings, transactional allocator rollback and owned template lifecycle");
 
     // Failing the second set payload after the first is complete rolls the
     // whole batch back, nulls every output, and leaves the pool reusable.
@@ -4770,6 +4932,16 @@ static void test_public_descriptor_pool_lifecycle(PFN_vkGetInstanceProcAddr gipa
     assert(reset_pool(device_inherited, device_pool, 0) == VK_SUCCESS);
     destroy_pool(device_inherited, device_pool, nullptr);
     assert(device_state.callbacks_under_device_lock == 0);
+    assert(create_set_layout(device_inherited, &empty_layout_info, nullptr,
+        &device_layout) == VK_SUCCESS && device_layout);
+    VkDescriptorUpdateTemplateCreateInfo teardown_template_info{};
+    teardown_template_info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_UPDATE_TEMPLATE_CREATE_INFO;
+    teardown_template_info.templateType = VK_DESCRIPTOR_UPDATE_TEMPLATE_TYPE_DESCRIPTOR_SET;
+    teardown_template_info.descriptorSetLayout = device_layout;
+    VkDescriptorUpdateTemplate teardown_template{};
+    assert(osvgpu_vulkan_fixture_create_descriptor_update_template(device_inherited,
+        &teardown_template_info, nullptr, &teardown_template) == VK_SUCCESS &&
+        teardown_template);
     destroy_device_api(device_inherited, &device_allocator);
     assert(device_state.allocated == device_state.freed &&
         device_state.callbacks_under_device_lock == 0);
@@ -6969,30 +7141,34 @@ int main()
     assert(enumerate_device_extensions);
     uint32_t extension_count = 0;
     assert(enumerate_device_extensions(physical, nullptr, &extension_count, nullptr) ==
-        VK_SUCCESS && extension_count == 5);
-    VkExtensionProperties extensions[5]{};
+        VK_SUCCESS && extension_count == 6);
+    VkExtensionProperties extensions[6]{};
     extension_count = 1;
     assert(enumerate_device_extensions(physical, nullptr, &extension_count, extensions) ==
         VK_INCOMPLETE && extension_count == 1 &&
         std::strcmp(extensions[0].extensionName, VK_KHR_MAINTENANCE1_EXTENSION_NAME) == 0);
-    extension_count = 5;
+    extension_count = 6;
     assert(enumerate_device_extensions(physical, nullptr, &extension_count, extensions) ==
-        VK_SUCCESS && extension_count == 5 &&
+        VK_SUCCESS && extension_count == 6 &&
         std::strcmp(extensions[0].extensionName, VK_KHR_MAINTENANCE1_EXTENSION_NAME) == 0 &&
         std::strcmp(extensions[1].extensionName, VK_KHR_BIND_MEMORY_2_EXTENSION_NAME) == 0 &&
         std::strcmp(extensions[2].extensionName, VK_KHR_GET_MEMORY_REQUIREMENTS_2_EXTENSION_NAME) == 0 &&
         std::strcmp(extensions[3].extensionName, VK_EXT_TOOLING_INFO_EXTENSION_NAME) == 0 &&
         extensions[3].specVersion == VK_EXT_TOOLING_INFO_SPEC_VERSION &&
-        std::strcmp(extensions[4].extensionName, VK_KHR_TIMELINE_SEMAPHORE_EXTENSION_NAME) == 0 &&
-        extensions[4].specVersion == VK_KHR_TIMELINE_SEMAPHORE_SPEC_VERSION);
+        std::strcmp(extensions[4].extensionName,
+            VK_KHR_DESCRIPTOR_UPDATE_TEMPLATE_EXTENSION_NAME) == 0 &&
+        extensions[4].specVersion == VK_KHR_DESCRIPTOR_UPDATE_TEMPLATE_SPEC_VERSION &&
+        std::strcmp(extensions[5].extensionName, VK_KHR_TIMELINE_SEMAPHORE_EXTENSION_NAME) == 0 &&
+        extensions[5].specVersion == VK_KHR_TIMELINE_SEMAPHORE_SPEC_VERSION);
     const char *device_extensions[] = {VK_KHR_MAINTENANCE1_EXTENSION_NAME,
         VK_KHR_BIND_MEMORY_2_EXTENSION_NAME, VK_KHR_GET_MEMORY_REQUIREMENTS_2_EXTENSION_NAME,
-        VK_EXT_TOOLING_INFO_EXTENSION_NAME};
+        VK_EXT_TOOLING_INFO_EXTENSION_NAME,
+        VK_KHR_DESCRIPTOR_UPDATE_TEMPLATE_EXTENSION_NAME};
     VkDeviceCreateInfo device_info{};
     device_info.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
     device_info.queueCreateInfoCount = 1;
     device_info.pQueueCreateInfos = &queue_info;
-    device_info.enabledExtensionCount = 4;
+    device_info.enabledExtensionCount = 5;
     device_info.ppEnabledExtensionNames = device_extensions;
     test_timeline_host_semaphores(gipa, instance, physical, &queue_info,
         create_device_api, reinterpret_cast<PFN_vkDestroyDevice>(
@@ -7006,7 +7182,10 @@ int main()
     assert(!gdpa(gated_device, "vkBindBufferMemory2KHR") &&
         !gdpa(gated_device, "vkBindImageMemory2KHR") &&
         !gdpa(gated_device, "vkGetBufferMemoryRequirements2KHR") &&
-        !gdpa(gated_device, "vkGetImageMemoryRequirements2KHR"));
+        !gdpa(gated_device, "vkGetImageMemoryRequirements2KHR") &&
+        !gdpa(gated_device, "vkCreateDescriptorUpdateTemplateKHR") &&
+        !gdpa(gated_device, "vkDestroyDescriptorUpdateTemplateKHR") &&
+        !gdpa(gated_device, "vkUpdateDescriptorSetWithTemplateKHR"));
 #ifdef OSVGPU_DEVICE_MEMORY_REQUIREMENTS_FIXTURE
     assert(!gdpa(gated_device, "vkGetDeviceBufferMemoryRequirements") &&
         !gdpa(gated_device, "vkGetDeviceBufferMemoryRequirementsKHR") &&
