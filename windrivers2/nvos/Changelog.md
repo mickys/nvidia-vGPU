@@ -10,25 +10,37 @@ Run: `/root/.t3/worktrees/vgpu-drivers/tmp/runs/merger/sprint-fence-wakeup-merge
 
 ## Vulkan · descriptor write/copy payload updates
 
+Commit timestamp: 2026-11-26T05:55:16+02:00 · `99a1d72` · code evidence record
+
 Code commit `99a1d72` at 2026-11-26T05:55:16+02:00; exact approved patch SHA-256 `b76ed486860e1a96af9daa791c6e593efefe43f6fcf4d405f7413502d0667643`. Current-source Werror production ICD and WDDM builds passed; private Wine WDDM replay passed (build log SHA-256 `ac213caf52f524e731673def9c151306c38e2e032680ad3af2d6434086d9e739`, replay log SHA-256 `748b59b45e9eca3164a6e345629f6e814715b4dbd0d82305029cf3a40be70157`). Independent review `vulkan-review-descriptor-allocator-b76ed486` (PASS). The controlled fixture verifies uniform-buffer writes and copies across compatible bindings, including zero-count and omitted binding numbers, ordered write/copy behavior, stored payload bytes, command-scope allocator pairing, and out-of-memory atomicity without partial mutation. Descriptor payload preparation initializes its full temporary object before copying member bytes. This is offline synthetic callback evidence; public vkUpdateDescriptorSets remains Unassessed because physical-device discovery is zero. No native KMD or GPU qualification. Run: `/root/.t3/worktrees/vgpu-drivers/tmp/runs/merger/sprint-resume-approved-fixtures-02/candidate-06-descriptor-allocator-fix`.
 
 ## Vulkan · binary semaphore ownership and timeline-extension rejection
+
+Commit timestamp: 2026-11-26T05:49:36+02:00 · `330ef09` · code evidence record
 
 Code commit `330ef09` at 2026-11-26T05:49:36+02:00; exact approved patch SHA-256 `1f442afe3181cb1ff35d1b288406514fa6bc0b363b1f4c06200eac026036f0d3`. Current-source Werror WDDM build and private Wine replay passed (build log SHA-256 `5ee17efc1de2789371dfc940563f77edb1dc51db1b180042b5e2890e5288c922`, replay log SHA-256 `519c23b2473f3d3948f2409edb04589dfbc3989bb00064331e489d2a7a910686`). Independent review `vulkan-review-semaphore-lifecycle-1f442afe` (PASS). The fixture created a peer device and binary semaphore, verified foreign-queue signal and wait rejection without backend work or owner-state mutation, then verified matching owner-queue signal/wait succeeds. It also confirmed VK_KHR_timeline_semaphore remains unadvertised and device creation rejects that extension. Offline synthetic callback evidence only; vkQueueSubmit and vkCreateDevice remain Blocked, with no timeline semaphore support or native/GPU qualification. Run: `/root/.t3/worktrees/vgpu-drivers/tmp/runs/merger/sprint-resume-approved-fixtures-02/candidate-04-semaphore-lifecycle`.
 
 ## Vulkan · sampled-image fixture prerequisite
 
+Commit timestamp: 2026-11-26T05:45:36+02:00 · `1da46c0` · code evidence record
+
 Code commit `1da46c0` at 2026-11-26T05:45:36+02:00; exact approved patch SHA-256 `7a775f9be0d389c7274006db37154203a5d56d5592f601ebd96f00d3a1754603`. Current-source Werror production ICD, WDDM fixture and direct ICD fixture builds passed. Private Wine WDDM and direct ICD replays passed (build log SHA-256 `361bede35778f766ea98e782a07fb21d80e6ebf0b351c8ea5d712031d1dc1eca`; replay logs `58aa7a372957b73c835280dfb3ba470790861216a7093b29beff41f1c64fd5db` and `86bed59c39fab2f92898af5c1c395b9c2a1f9f3e20812a25660d31e90f234fb5`). Independent review `vulkan-review-fixture-image-usage-7a775f9b-final` (PASS). The controlled fixture advertises sampled usage only for its test profile, queries it, and creates/destroys a sampled-usage image as a prerequisite for later view lifecycle coverage. Production keeps sampled usage disabled by compile-time assertion. This adds no image-view or sampling implementation; public image API rows remain Blocked where applicable. Offline synthetic callback evidence only; no native KMD or GPU qualification. Run: `/root/.t3/worktrees/vgpu-drivers/tmp/runs/merger/sprint-resume-approved-fixtures-02/candidate-03-sampled-image-fixture`.
 
 ## Vulkan · rejected submit fence preflight
+
+Commit timestamp: 2026-11-26T05:40:59+02:00 · `055671e` · code evidence record
 
 Code commit `055671e` at 2026-11-26T05:40:59+02:00; exact approved patch SHA-256 `e7cd06f1d0ac21b487584a3866112001486093537a7b2505720f07b6b537308a`. Current-source Werror WDDM build and private Wine replay passed (build log SHA-256 `af352134f3cfc98a5a957adddd8cec223b161af5a8b03197351eb4c9ebf4c925`, replay log SHA-256 `f7b616fed0af297470e253aef59584b9bed53e9df7149a304ea3bbd33459b0ae`). Independent review `vulkan-review-fence-preflight-e7cd06f1` (PASS). The fixture rejected an invalid HOST wait stage while a fence was supplied, verified the fence remained unsignaled and resettable, then signaled it with a successful empty submission without backend work. Offline synthetic callback evidence only; public vkQueueSubmit remains Blocked because physical-device discovery is closed. No native KMD or GPU qualification. Run: `/root/.t3/worktrees/vgpu-drivers/tmp/runs/merger/sprint-resume-approved-fixtures-02/candidate-02-fence-preflight`.
 
 ## Vulkan · image binding negative coverage
 
+Commit timestamp: 2026-11-26T05:35:46+02:00 · `a354a8c` · code evidence record
+
 Code commit `a354a8c` at 2026-11-26T05:35:46+02:00; exact approved patch SHA-256 `d7caf9a761638759c5d5a1cd139a1132ff170fb5d78bd04975450881c4980d30`. Current-source Werror WDDM fixture build and private Wine replay passed. Replay log SHA-256 `f7b616fed0af297470e253aef59584b9bed53e9df7149a304ea3bbd33459b0ae`. Independent review `vulkan-review-image-binding-d7caf9a7` (PASS). The fixture rejects a page-misaligned image-memory offset and an allocation one byte below the rounded requirement. These are offline synthetic callback checks only; `vkBindImageMemory` remains Blocked because physical-device discovery is closed. No native KMD, application-device or GPU qualification. Run: `/root/.t3/worktrees/vgpu-drivers/tmp/runs/merger/sprint-resume-approved-fixtures-02/candidate-01-image-binding`.
 
 ## Vulkan · C6 compute mapping retry boundary
+
+Commit timestamp: 2026-11-26T05:25:16+02:00 · `1f34d85` · code evidence record
 
 Code commit `1f34d85` at 2026-11-26T05:25:16+02:00; exact approved patch SHA-256 `5d19be95160b7632baa9493baf3421f7e18dfa9300cc9d9f8076796c56b73fd8`. Current-source QMD encoding test passed (log SHA-256 `ebec8f1152ec3cdabc460091d364c6182573ad8c6a2d462baeb5a69720774865`). Clang `-Werror` C6 KMD fixture built successfully (build log SHA-256 `41de5306bac5fd34a3336b243a9b50c25d7708c38fe5e754f6a2630087df9cbc`; executable SHA-256 `174a6f6d2dc771f845470e2cb1e222fa3f0322d84b7a8037f28ffd090ad63fd9`), and the private Wine KMD fixture exited zero (log SHA-256 `abb2efe8c7f809c1a3a35db42bdcddd39229cba49b026a23c9268dc7bec06124`). Independent review `vulkan-review-compute-5d19be95` (PASS).
 
@@ -38,6 +50,8 @@ This is a KMD mapping prerequisite only: a valid typed compute-prepare packet re
 
 ## Vulkan · memory backing synchronization and lifetime
 
+Commit timestamp: 2026-11-26T05:17:09+02:00 · `f4d54cc` · code evidence record
+
 Code commit `f4d54cc` at 2026-11-26T05:17:09+02:00; exact approved patch SHA-256 `999461fa0c07735e780fe04017ace563a7fd76d3ab7431943576f8a148cfb806`. The accepted source tree was `11824650763d645f3eb67b570976dd2900374d3e`, matching the approved patch on parent `01017c5`. Current-source Werror builds passed for the ICD DLL, ICD fixture and WDDM fixture. Binary SHA-256: ICD DLL `51b3253fd4aab4734d677740a3223f64e2896c0b5897ff72f656618ab65e0edb`, ICD fixture `6e01dff661657fbf53359091a334ac4d936daad9d8d6c3c88488c0445a806c54`, WDDM fixture `223fc8f91e435840d39c25300122bcef6fe0a4114ea27bcb8fc2b8f54bf4cb8f`. Checksummed private Wine WDDM and direct ICD replays both exited zero (log SHA-256 `d395111e5e9fe97700401301f52a80feef1681ba232d1be9ee7606795041fe5e` and `86bed59c39fab2f92898af5c1c395b9c2a1f9f3e20812a25660d31e90f234fb5`). Build log SHA-256 `5c0d76dec2e43176b23efd274a52bca95a045d707af0f4bf2ac2d105de75c154`. Independent review `vulkan-review-memory-sync-999461fa` (PASS).
 
 The controlled WDDM fixture passed eight concurrent workers holding 512 distinct allocations and freeing them concurrently, a 1 GiB final-byte mapping, full-heap small-page rejection, rounded exhaustion/reuse, 4096th-slot reuse, callback rollback/unlocked callbacks, guarded copies, backing lifetime and retry. These are host fixture observations with a synthetic backend. They do not establish device memory visibility, cache coherency, native KMD behavior, a public physical device or GPU qualification. Existing catalog statuses remain unchanged: `vkAllocateMemory`, `vkBindBufferMemory`, `vkBindImageMemory` and `vkDestroyImage` remain Blocked; other affected rows retain their existing status.
@@ -46,6 +60,8 @@ Source run: `/root/.t3/worktrees/vgpu-drivers/tmp/runs/merger/sprint-resume-appr
 
 ## Vulkan · descriptor payload backing allocation
 
+Commit timestamp: 2026-11-26T05:10:30+02:00 · `72eb0c8` · code evidence record
+
 Code commit `72eb0c8` at 2026-11-26T05:10:30+02:00; exact approved patch SHA-256 `09503c001a94c6b6315c356a7d31a077838218b86d4bfbeb861b3fea88eacc62`. Current-source MinGW WDDM fixture build passed with `-Wall -Wextra -Werror`. The built test executable SHA-256 is `3391081609cd85f8214e299f5afde451b52b5956320002b1c3a4244fddfb61fb`; checksummed current-source Wine replay exited zero (log SHA-256 `dc9d298708c32e22b6646b2888e5f4c63df690005817d60b4c040a164e4c4ebd`). Build log SHA-256 `ecbdcdec3f10bdf406cb506ed7c75c22c0b5d912367877755740818fda2a8b87`. Independent review: `vulkan-review-descriptor-storage-09503c00` (APPROVE).
 
 Descriptor sets now reserve zero-initialized per-descriptor payload backing. The fixture fails the second payload allocation after the first set is complete, checks batch rollback, null outputs, allocator allocation/free pairing and quota reuse, then retries successfully. Individual free, pool reset and pool/device destruction release the backing through the shared release path. `vkUpdateDescriptorSets` and publicly observable payload contents remain unimplemented. `vkAllocateDescriptorSets` remains Blocked because production physical-device discovery is zero; other affected public rows retain their existing status. This is synthetic offline Wine evidence, not native, KMD, application-device or GPU qualification.
@@ -53,6 +69,8 @@ Descriptor sets now reserve zero-initialized per-descriptor payload backing. The
 Source run: `/root/.t3/worktrees/vgpu-drivers/tmp/runs/merger/sprint-resume-approved-series-01/candidate-02-descriptor-storage`. Sealed replay fixture: `/root/.t3/worktrees/vgpu-drivers/tmp/qualification-queue/sprint-resume-G02-descriptor-storage-01/current-source-replay`.
 
 ## Vulkan · debug-report callback fixture evidence
+
+Commit timestamp: 2026-11-26T04:58:12+02:00 · `26e9e4e` · code evidence record
 
 Code commit: `26e9e4e` at 2026-11-26T04:58:12+02:00; exact approved patch SHA-256 `c085aa324df90ecc492e093ca5873860471293d6e26d45ec19939b36e43257c5`. Current-source Werror gate-off/gate-on ICD builds, WDDM fixture, direct ICD fixture, host fixture and pinned-loader checks passed. The independent review `vulkan-review-debug-report-c085aa32` approved the exact patch.
 
