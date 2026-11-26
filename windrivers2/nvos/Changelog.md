@@ -1,3 +1,15 @@
+## Vulkan · command and transfer evidence additions
+
+Commit timestamp: 2026-11-26T03:40:47+02:00 · evidence-only checklist update
+
+Added six individually scoped, independently approved observations to the existing Vulkan row descriptions. The exact approved wording is also recorded in `accepted-row-evidence.json`; statuses and existing Blocked explanations were preserved. The four command-pool/buffer observations share one controlled Wine WDDM fixture replay, and the two transfer observations share one replay. They are not six independent runs.
+
+Evidence is tied to test source commit `84ec77a1438c0bbe45084e2880558b734d8b7169` and tree `95cc63ce0ddbda83b4c4e53e10aa7dcd2f73e187`; the archived WDDM log SHA-256 is `21808b18e827b538f74b05e16f773e8854a86140a043447e1c23510e797ede7f`. The reviewed source fixture ran under Wine with a synthetic backend, not native hardware. Current source adds the separate debug-utils label fixture as a pure insertion; the reviewed command/transfer fixture text remains unchanged. The pool and transfer observations do not independently prove resource reclamation. For `vkCmdUpdateBuffer`, the intervening fill overwrites most of the maximum update, so the final byte check verifies only the surviving first maximum-update byte and the small-update regions, not the full maximum-update payload.
+
+`vkAllocateCommandBuffers`, `vkCmdFillBuffer` and `vkCmdUpdateBuffer` remain Blocked with their existing zero-physical-device explanation. The other three rows remain Unassessed. No native device, native KMD, public-device or GPU qualification is claimed.
+
+Independent review: `vulkan-review-command-transfer-six-84ec77a` (all six additions approved).
+
 ## Vulkan · gated debug-utils label fixture evidence
 
 Commit timestamp: 2026-11-26T03:28:07+02:00 · `e5a1355` · evidence-only checklist update

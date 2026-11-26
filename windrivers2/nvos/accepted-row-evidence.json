@@ -1465,6 +1465,36 @@
       "api": "Vulkan",
       "name": "vkCmdInsertDebugUtilsLabelEXT",
       "description": "The controlled WDDM test calls this implementation through OSVGPU_WDDM_FIXTURE wrapper `osvgpu_vulkan_fixture_cmd_insert_label` (ICD lines 1214–1216), not public Vulkan dispatch. It verifies command-buffer marker recording, event name capture without changing active-region depth, recording-state behavior, reset, and re-recording. The fixture separately asserts null GIPA/GDPA only for queue-begin and command-begin; this insert command has no lookup assertion, and public debug-label dispatch was not exercised. Production physical-device discovery remains zero. The ICD exposes zero physical devices. Evidence: exact approved label patch aaa5d9801fbb1652ce5a56947f3cd9592b7814d96ac3b3eef2badc23f982c1df; current-source Werror build and private Wine WDDM/direct ICD replays passed. WDDM log SHA-256 bc8a66b4f9cf037cff4fd4b7960826e87f0644e196adfe4cc0b97a48ad5a0fdb; direct log SHA-256 f6079e2a4a2482118713fcefdbeb3edb25b34d3cee6e8869cf5fb45f6b17b162. Review: vulkan-review-labels-aaa5d980. Status remains Blocked."
+    },
+    {
+      "api": "Vulkan",
+      "name": "vkCreateCommandPool",
+      "description": "Create Command Pool · VK_BASE_VERSION_1_0 (device, pCreateInfo, pAllocator, pCommandPool) Project evidence: In a controlled Wine WDDM fixture, two queue-family-0 command pools were created successfully, the second after destruction of the first. Review source commit 84ec77a1438c0bbe45084e2880558b734d8b7169 (tree 95cc63ce0ddbda83b4c4e53e10aa7dcd2f73e187); WDDM log SHA-256 21808b18e827b538f74b05e16f773e8854a86140a043447e1c23510e797ede7f; controlled Wine WDDM with synthetic backend, not native hardware or GPU qualification."
+    },
+    {
+      "api": "Vulkan",
+      "name": "vkDestroyCommandPool",
+      "description": "Destroy Command Pool · VK_BASE_VERSION_1_0 (device, commandPool, pAllocator) Project evidence: In a controlled Wine WDDM fixture, a command pool containing an allocated primary buffer was destroyed, and a new pool was subsequently created and used. Review source commit 84ec77a1438c0bbe45084e2880558b734d8b7169 (tree 95cc63ce0ddbda83b4c4e53e10aa7dcd2f73e187); WDDM log SHA-256 21808b18e827b538f74b05e16f773e8854a86140a043447e1c23510e797ede7f; controlled Wine WDDM with synthetic backend, not native hardware or GPU qualification."
+    },
+    {
+      "api": "Vulkan",
+      "name": "vkAllocateCommandBuffers",
+      "description": "Allocate Command Buffers · VK_BASE_VERSION_1_0 (device, pAllocateInfo, pCommandBuffers) The ICD exposes zero physical devices. Project evidence: In a controlled Wine WDDM fixture, one primary command buffer was allocated from each of two successive pools, with non-null handles and valid loader magic. Review source commit 84ec77a1438c0bbe45084e2880558b734d8b7169 (tree 95cc63ce0ddbda83b4c4e53e10aa7dcd2f73e187); WDDM log SHA-256 21808b18e827b538f74b05e16f773e8854a86140a043447e1c23510e797ede7f; controlled Wine WDDM with synthetic backend, not native hardware or GPU qualification."
+    },
+    {
+      "api": "Vulkan",
+      "name": "vkBeginCommandBuffer",
+      "description": "Begin Command Buffer · VK_BASE_VERSION_1_0 (commandBuffer, pBeginInfo) Project evidence: In a controlled Wine WDDM fixture, initial and reset primary buffers began successfully; Begin was rejected after a failed recording in a pool without individual reset and while a recording was already open. Review source commit 84ec77a1438c0bbe45084e2880558b734d8b7169 (tree 95cc63ce0ddbda83b4c4e53e10aa7dcd2f73e187); WDDM log SHA-256 21808b18e827b538f74b05e16f773e8854a86140a043447e1c23510e797ede7f; controlled Wine WDDM with synthetic backend, not native hardware or GPU qualification."
+    },
+    {
+      "api": "Vulkan",
+      "name": "vkCmdFillBuffer",
+      "description": "Cmd Fill Buffer · VK_BASE_VERSION_1_0 (commandBuffer, dstBuffer, dstOffset, size, data) The ICD exposes zero physical devices. Project evidence: In a controlled Wine WDDM fixture, whole-size and 12-byte explicit-range fills were recorded and submitted; expected copy calls and final destination bytes including guards were checked. Review source commit 84ec77a1438c0bbe45084e2880558b734d8b7169 (tree 95cc63ce0ddbda83b4c4e53e10aa7dcd2f73e187); WDDM log SHA-256 21808b18e827b538f74b05e16f773e8854a86140a043447e1c23510e797ede7f; controlled Wine WDDM with synthetic backend, not native hardware or GPU qualification."
+    },
+    {
+      "api": "Vulkan",
+      "name": "vkCmdUpdateBuffer",
+      "description": "Cmd Update Buffer · VK_BASE_VERSION_1_0 (commandBuffer, dstBuffer, dstOffset, dataSize, pData) The ICD exposes zero physical devices. Project evidence: In a controlled Wine WDDM fixture, a 65,536-byte update and two 8-byte updates were recorded before their source arrays were changed; expected copy calls and final destination bytes including the surviving first maximum-update byte and small-update regions were checked. Review source commit 84ec77a1438c0bbe45084e2880558b734d8b7169 (tree 95cc63ce0ddbda83b4c4e53e10aa7dcd2f73e187); WDDM log SHA-256 21808b18e827b538f74b05e16f773e8854a86140a043447e1c23510e797ede7f; controlled Wine WDDM with synthetic backend, not native hardware or GPU qualification."
     }
   ]
 }
