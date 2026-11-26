@@ -1,3 +1,13 @@
+## Vulkan · sampler fixture dispatch and quota
+
+Commit timestamp: 2026-11-26T06:17:42+02:00 · `bd8330a` · code evidence record
+
+Strict Werror current-source builds passed for the WDDM fixture, direct ICD fixture, production ICD and public-discovery production DLL; private Wine WDDM and direct ICD replays passed. The controlled WDDM fixture reports maxSamplerAllocationCount=4000, creates all 4000 samplers concurrently across eight workers, rejects the next create with VK_ERROR_OUT_OF_DEVICE_MEMORY, and reuses a freed slot. Fixture checks cover sampler dispatch, validation, unsupported anisotropy, allocator rollback and pairing, owner checks and device teardown. Both production DLLs contain no vkCreateSampler or vkDestroySampler dispatch strings. This is fixture-only allocation and dispatch evidence: public sampler rows remain Unassessed, GPU sampling remains unadvertised, and native GPU coverage remains open. The public `vkCreateSampler` and `vkDestroySampler` rows stay Unassessed.
+
+Strict Werror build log SHA-256 `4dbcce83e09b5395c65a024194164039e20fa959a4d4ab12d28627cf03364fb2`; WDDM executable `643513d0ed0968925a4ac64ec310e2ea926d92d84627c93fb1968ec4fba4cc68`, direct ICD fixture executable `6e01dff661657fbf53359091a334ac4d936daad9d8d6c3c88488c0445a806c54`, production ICD DLL `a827c9ac80b57df90cd7b16bd1c7b5cc4dedb1b5b94a433afa5f1d2192aa50ff`, and public-discovery DLL `9227ff402f361bb5966e387fc23b97e68e4f1b1f1616c6135f458b4f47e84e44`. Private Wine WDDM replay SHA-256 `6f4d4983c42e8fae93752b29f8073c650a239720d88b080a7aa7e2c249e3d79e`; direct ICD replay SHA-256 `86bed59c39fab2f92898af5c1c395b9c2a1f9f3e20812a25660d31e90f234fb5`. Exact approved code patch SHA-256 `bfc4a293e67113335413d576b4ab57d96d36dd368f7d4fcdf46df773afcd6d0b`; code commit `bd8330ac688cb1fd7e5e93e65be8ee42751580b8`.
+
+Run: `/root/.t3/worktrees/vgpu-drivers/tmp/runs/merger/sprint-sampler-merge-01`.
+
 ## Vulkan · fence waiter wakeup fixture
 
 Commit timestamp: 2026-11-26T06:04:10+02:00 · `75c096f` · incremental checklist/evidence update
