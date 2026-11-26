@@ -1,3 +1,9 @@
+## Vulkan · submission semaphore ownership
+
+Normalized UTC commit timestamp: 2026-11-26T05:49:39Z · `f93f547`
+
+Synchronous Vulkan submissions own their binary semaphore reservations and planned state. The WDDM fixture checks rollback after an allocation failure and a later-batch rejection, followed by semaphore reuse. Strict builds and both private Wine replays passed. Deferred timeline scheduling and native GPU qualification remain open. Code commit f93f5479b4df0007c47a20ecebf23825ebc0a0b0 at 2026-11-26T05:49:39Z. Approved patch SHA-256 926f56567dd572c7f93a92da41849ae43afbfb0bb6cc4468e092655cc77c8a12. Independent review vulkan-review-semaphore-after-image-copy-926f5656. Evidence at ./evidence.html#vulkan-semaphore-ownership-f93f547.
+
 ## Vulkan · legacy image copy union and Copy Image 2 fixture aliases
 
 Code commit `b0f1592`; approved patch SHA-256 `3cfc7617fe16888062558d60585314394cd196e3ad03176ef100e07896633418`. Independent review `vulkan-review-copy-image2-shared-backing-3cfc7617` approved.
