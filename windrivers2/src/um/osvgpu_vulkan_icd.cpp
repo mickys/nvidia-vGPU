@@ -6456,16 +6456,23 @@ static VKAPI_ATTR void VKAPI_CALL cmd_copy_image(VkCommandBuffer command_buffer,
             command_buffer->bad_command = true;
             return;
         }
-        if (source == destination) {
-            const auto &r = regions[i];
-            const uint64_t sx0 = static_cast<uint32_t>(r.srcOffset.x);
-            const uint64_t sy0 = static_cast<uint32_t>(r.srcOffset.y);
-            const uint64_t dx0 = static_cast<uint32_t>(r.dstOffset.x);
-            const uint64_t dy0 = static_cast<uint32_t>(r.dstOffset.y);
-            if (sx0 < dx0 + r.extent.width && dx0 < sx0 + r.extent.width &&
-                sy0 < dy0 + r.extent.height && dy0 < sy0 + r.extent.height) {
-                command_buffer->bad_command = true;
-                return;
+    }
+    // The source union must be disjoint from the destination union, including
+    // rectangles belonging to different regions.
+    if (source == destination) {
+        for (uint32_t i = 0; i < count; ++i) {
+            for (uint32_t j = 0; j < count; ++j) {
+                const auto &src = regions[i];
+                const auto &dst = regions[j];
+                const uint64_t sx = static_cast<uint32_t>(src.srcOffset.x);
+                const uint64_t sy = static_cast<uint32_t>(src.srcOffset.y);
+                const uint64_t dx = static_cast<uint32_t>(dst.dstOffset.x);
+                const uint64_t dy = static_cast<uint32_t>(dst.dstOffset.y);
+                if (sx < dx + dst.extent.width && dx < sx + src.extent.width &&
+                    sy < dy + dst.extent.height && dy < sy + src.extent.height) {
+                    command_buffer->bad_command = true;
+                    return;
+                }
             }
         }
     }
@@ -6498,6 +6505,54 @@ static VKAPI_ATTR void VKAPI_CALL cmd_copy_image(VkCommandBuffer command_buffer,
         }
     }
 }
+
+/* WDDM fixture proc lookup only: these test-only entry points are neither
+ * production dispatch nor advertised through a public version/extension. */
+#ifdef OSVGPU_WDDM_FIXTURE
+static VKAPI_ATTR void VKAPI_CALL cmd_copy_image2(VkCommandBuffer command_buffer,
+    const VkCopyImageInfo2 *info)
+{
+    if (!command_buffer_recording(command_buffer)) return;
+    if (!info || info->sType != VK_STRUCTURE_TYPE_COPY_IMAGE_INFO_2 || info->pNext ||
+        !info->regionCount || !info->pRegions ||
+        info->regionCount > SIZE_MAX / sizeof(VkImageCopy)) {
+        command_buffer->bad_command = true;
+        return;
+    }
+    const size_t bytes = static_cast<size_t>(info->regionCount) * sizeof(VkImageCopy);
+    auto *regions = static_cast<VkImageCopy *>(allocate_command_storage(
+        command_buffer->pool, bytes, alignof(VkImageCopy)));
+    if (!regions) {
+        command_buffer->bad_command = true;
+        command_buffer->recording_error = VK_ERROR_OUT_OF_HOST_MEMORY;
+        return;
+    }
+    for (uint32_t i = 0; i < info->regionCount; ++i) {
+        const auto &input = info->pRegions[i];
+        if (input.sType != VK_STRUCTURE_TYPE_IMAGE_COPY_2 || input.pNext) {
+            free_command_storage(command_buffer->pool, regions);
+            command_buffer->bad_command = true;
+            return;
+        }
+        regions[i] = {input.srcSubresource, input.srcOffset, input.dstSubresource,
+            input.dstOffset, input.extent};
+    }
+    cmd_copy_image(command_buffer, info->srcImage, info->srcImageLayout,
+        info->dstImage, info->dstImageLayout, info->regionCount, regions);
+    free_command_storage(command_buffer->pool, regions);
+}
+extern "C" VKAPI_ATTR void VKAPI_CALL
+osvgpu_vulkan_fixture_cmd_copy_image2(VkCommandBuffer buffer, const VkCopyImageInfo2 *info)
+{
+    cmd_copy_image2(buffer, info);
+}
+
+extern "C" VKAPI_ATTR void VKAPI_CALL
+osvgpu_vulkan_fixture_cmd_copy_image2_khr(VkCommandBuffer buffer, const VkCopyImageInfo2KHR *info)
+{
+    cmd_copy_image2(buffer, info);
+}
+#endif
 
 static VKAPI_ATTR void VKAPI_CALL cmd_update_buffer(VkCommandBuffer command_buffer,
     VkBuffer destination, VkDeviceSize destination_offset, VkDeviceSize data_size,
@@ -7024,14 +7079,15 @@ static NTSTATUS execute_command_stream(VkDevice device, osvgpu_submission &submi
 }
 
 static bool image_rows_disjoint(VkDeviceSize a_base, VkDeviceSize a_pitch,
-    VkDeviceSize b_base, VkDeviceSize b_pitch, VkDeviceSize row_bytes, uint32_t rows)
+    VkDeviceSize b_base, VkDeviceSize b_pitch, VkDeviceSize a_bytes, uint32_t a_rows,
+    VkDeviceSize b_bytes, uint32_t b_rows)
 {
     uint32_t a = 0, b = 0;
-    while (a < rows && b < rows) {
+    while (a < a_rows && b < b_rows) {
         const VkDeviceSize a_start = a_base + static_cast<VkDeviceSize>(a) * a_pitch;
         const VkDeviceSize b_start = b_base + static_cast<VkDeviceSize>(b) * b_pitch;
-        const VkDeviceSize a_end = a_start + row_bytes;
-        const VkDeviceSize b_end = b_start + row_bytes;
+        const VkDeviceSize a_end = a_start + a_bytes;
+        const VkDeviceSize b_end = b_start + b_bytes;
         if (a_start < b_end && b_start < a_end) return false;
         if (a_end <= b_start) ++a;
         else ++b;
@@ -7156,10 +7212,12 @@ static VkResult validate_recorded_stream(VkDevice device, osvgpu_submission &sub
                     if (command->type == osvgpu_recorded_command_type::buffer_to_image) {
                         if (!image_rows_disjoint(buffer_base, row_pitch, image_base,
                                 image->row_pitch, region.imageExtent.width,
+                                region.imageExtent.height, region.imageExtent.width,
                                 region.imageExtent.height)) return VK_ERROR_INITIALIZATION_FAILED;
                     } else if (!image_rows_disjoint(image_base, image->row_pitch,
                             buffer_base, row_pitch, region.imageExtent.width,
-                            region.imageExtent.height)) return VK_ERROR_INITIALIZATION_FAILED;
+                            region.imageExtent.height, region.imageExtent.width,
+                                region.imageExtent.height)) return VK_ERROR_INITIALIZATION_FAILED;
                 }
             }
         } else if (command->type == osvgpu_recorded_command_type::image_copy) {
@@ -7190,17 +7248,24 @@ static VkResult validate_recorded_stream(VkDevice device, osvgpu_submission &sub
             for (uint32_t i = 0; i < command->region_count; ++i) {
                 const auto &region = command->image_copy_regions[i];
                 if (!valid_image_copy_region(source, destination, region)) return VK_ERROR_INITIALIZATION_FAILED;
-                if (source->memory == destination->memory) {
+            }
+            if (source->memory == destination->memory) {
+                for (uint32_t i = 0; i < command->region_count; ++i) {
+                  const auto &src = command->image_copy_regions[i];
+                  for (uint32_t j = 0; j < command->region_count; ++j) {
+                    const auto &dst = command->image_copy_regions[j];
                     const VkDeviceSize source_base = source->storage->memory_offset +
-                        static_cast<VkDeviceSize>(region.srcOffset.y) * source->row_pitch +
-                        static_cast<uint32_t>(region.srcOffset.x);
+                        static_cast<VkDeviceSize>(src.srcOffset.y) * source->row_pitch +
+                        static_cast<uint32_t>(src.srcOffset.x);
                     const VkDeviceSize destination_base =
                         destination->storage->memory_offset +
-                        static_cast<VkDeviceSize>(region.dstOffset.y) * destination->row_pitch +
-                        static_cast<uint32_t>(region.dstOffset.x);
+                        static_cast<VkDeviceSize>(dst.dstOffset.y) * destination->row_pitch +
+                        static_cast<uint32_t>(dst.dstOffset.x);
                     if (!image_rows_disjoint(source_base, source->row_pitch,
                             destination_base, destination->row_pitch,
-                            region.extent.width, region.extent.height)) return VK_ERROR_INITIALIZATION_FAILED;
+                            src.extent.width, src.extent.height, dst.extent.width,
+                            dst.extent.height)) return VK_ERROR_INITIALIZATION_FAILED;
+                  }
                 }
             }
         } else if (command->type == osvgpu_recorded_command_type::barrier) {

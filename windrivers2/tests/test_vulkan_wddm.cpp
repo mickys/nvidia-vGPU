@@ -22,6 +22,10 @@
 #include <vector>
 
 extern "C" void osvgpu_vulkan_fixture_fail_layout_allocation_after(int);
+extern "C" VKAPI_ATTR void VKAPI_CALL osvgpu_vulkan_fixture_cmd_copy_image2(
+    VkCommandBuffer, const VkCopyImageInfo2 *);
+extern "C" VKAPI_ATTR void VKAPI_CALL osvgpu_vulkan_fixture_cmd_copy_image2_khr(
+    VkCommandBuffer, const VkCopyImageInfo2KHR *);
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL osvgpu_vulkan_fixture_create_buffer_view(
     VkDevice, const VkBufferViewCreateInfo *, const VkAllocationCallbacks *, VkBufferView *);
 extern "C" VKAPI_ATTR void VKAPI_CALL osvgpu_vulkan_fixture_destroy_buffer_view(
@@ -169,7 +173,7 @@ struct api_resource { D3DKMT_HANDLE handle; unsigned char *backing; UINT bytes; 
 static api_resource api_resources[64];
 static UINT api_resource_count;
 struct api_expected_copy { UINT source_offset, destination_offset, bytes; };
-static api_expected_copy api_expected_copies[16];
+static api_expected_copy api_expected_copies[32];
 static UINT api_expected_copy_count, api_expected_copy_index;
 struct event_thread_args {
     VkDevice device;
@@ -5123,12 +5127,12 @@ static void test_public_linear_images(PFN_vkGetInstanceProcAddr gipa,
     buffer_api_mode = true;
     simulate_ranged_copy = true;
     api_resource_count = 0;
-    api_expected_copy_count = 16;
+    api_expected_copy_count = 17;
     api_expected_copy_index = 0;
     const api_expected_copy expected[] = {
         {0, 0, 8}, {10, 8, 8}, {20, 16, 8}, {30, 24, 8},
-        {9, 2, 4}, {17, 10, 4}, {2, 4, 4}, {10, 12, 4},
-        {2, 0, 2}, {10, 2, 2}, {0, 22, 2}, {2, 30, 2},
+        {0, 24, 1}, {9, 2, 4}, {17, 10, 4}, {2, 4, 4}, {10, 12, 4},
+        {2, 0, 2}, {0, 22, 2}, {10, 0, 2}, {0, 30, 2},
         {22, 20, 2}, {30, 24, 2}, {0, 0, 8}, {0, 28, 8}
     };
     std::memcpy(api_expected_copies, expected, sizeof(expected));
@@ -5184,6 +5188,8 @@ static void test_public_linear_images(PFN_vkGetInstanceProcAddr gipa,
     const auto copy_image_to_buffer = reinterpret_cast<PFN_vkCmdCopyImageToBuffer>(
         gdpa(device, "vkCmdCopyImageToBuffer"));
     const auto copy_image = reinterpret_cast<PFN_vkCmdCopyImage>(gdpa(device, "vkCmdCopyImage"));
+    assert(!gipa(instance, "vkCmdCopyImage2") && !gipa(instance, "vkCmdCopyImage2KHR") &&
+        !gdpa(device, "vkCmdCopyImage2") && !gdpa(device, "vkCmdCopyImage2KHR"));
     const auto get_queue = reinterpret_cast<PFN_vkGetDeviceQueue>(gdpa(device, "vkGetDeviceQueue"));
     const auto submit = reinterpret_cast<PFN_vkQueueSubmit>(gdpa(device, "vkQueueSubmit"));
     assert(create_buffer && destroy_buffer && get_buffer_req && allocate_memory && free_memory &&
@@ -5551,7 +5557,7 @@ static void test_public_linear_images(PFN_vkGetInstanceProcAddr gipa,
     pool_info.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
     pool_info.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
     VkCommandPool pool{};
-    assert(create_pool(device, &pool_info, nullptr, &pool) == VK_SUCCESS && pool);
+    assert(create_pool(device, &pool_info, &image_allocator, &pool) == VK_SUCCESS && pool);
     VkCommandBufferAllocateInfo command_info{};
     command_info.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
     command_info.commandPool = pool;
@@ -5713,14 +5719,33 @@ static void test_public_linear_images(PFN_vkGetInstanceProcAddr gipa,
     barrier_image(command, destination_image, VK_IMAGE_LAYOUT_UNDEFINED,
         VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0, VK_ACCESS_TRANSFER_WRITE_BIT,
         VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
-    VkImageCopy between{};
+    VkImageCopy2 between{};
+    between.sType = VK_STRUCTURE_TYPE_IMAGE_COPY_2;
     between.srcSubresource = between.dstSubresource =
         {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
     between.srcOffset = {1, 1, 0};
     between.dstOffset = {2, 0, 0};
     between.extent = {4, 2, 1};
+    VkCopyImageInfo2 between_info{};
+    between_info.sType = VK_STRUCTURE_TYPE_COPY_IMAGE_INFO_2;
+    between_info.srcImage = source_image;
+    between_info.srcImageLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+    between_info.dstImage = destination_image;
+    between_info.dstImageLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    between_info.regionCount = 1;
+    between_info.pRegions = &between;
+    VkImageCopy legacy{between.srcSubresource, between.srcOffset, between.dstSubresource,
+        between.dstOffset, between.extent};
+    legacy.srcOffset = {0, 0, 0}; legacy.dstOffset = {0, 3, 0}; legacy.extent = {1, 1, 1};
     copy_image(command, source_image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-        destination_image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &between);
+        destination_image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &legacy);
+    VkImageCopy2 between_regions[2] = {between, between};
+    between_regions[0].extent.height = between_regions[1].extent.height = 1;
+    ++between_regions[1].srcOffset.y;
+    ++between_regions[1].dstOffset.y;
+    between_info.regionCount = 2;
+    between_info.pRegions = between_regions;
+    osvgpu_vulkan_fixture_cmd_copy_image2(command, &between_info);
     barrier_image(command, destination_image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
         VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_ACCESS_TRANSFER_WRITE_BIT,
         VK_ACCESS_TRANSFER_READ_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
@@ -5736,13 +5761,27 @@ static void test_public_linear_images(PFN_vkGetInstanceProcAddr gipa,
     barrier_image(command, destination_image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
         VK_IMAGE_LAYOUT_GENERAL, VK_ACCESS_TRANSFER_READ_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
         VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
-    VkImageCopy in_place{};
+    VkImageCopy2 in_place{};
+    in_place.sType = VK_STRUCTURE_TYPE_IMAGE_COPY_2;
     in_place.srcSubresource = in_place.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
     in_place.srcOffset = {2, 0, 0};
     in_place.dstOffset = {6, 2, 0};
     in_place.extent = {2, 2, 1};
-    copy_image(command, destination_image, VK_IMAGE_LAYOUT_GENERAL,
-        destination_image, VK_IMAGE_LAYOUT_GENERAL, 1, &in_place);
+    VkCopyImageInfo2 in_place_info{};
+    in_place_info.sType = VK_STRUCTURE_TYPE_COPY_IMAGE_INFO_2;
+    in_place_info.srcImage = destination_image;
+    in_place_info.srcImageLayout = VK_IMAGE_LAYOUT_GENERAL;
+    in_place_info.dstImage = destination_image;
+    in_place_info.dstImageLayout = VK_IMAGE_LAYOUT_GENERAL;
+    in_place_info.regionCount = 1;
+    in_place_info.pRegions = &in_place;
+    VkImageCopy2 in_place_regions[2] = {in_place, in_place};
+    in_place_regions[0].extent.height = in_place_regions[1].extent.height = 1;
+    ++in_place_regions[1].srcOffset.y;
+    ++in_place_regions[1].dstOffset.y;
+    in_place_info.regionCount = 2;
+    in_place_info.pRegions = in_place_regions;
+    osvgpu_vulkan_fixture_cmd_copy_image2_khr(command, &in_place_info);
     barrier_image(command, destination_image, VK_IMAGE_LAYOUT_GENERAL,
         VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_ACCESS_TRANSFER_WRITE_BIT,
         VK_ACCESS_TRANSFER_READ_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
@@ -5792,6 +5831,54 @@ static void test_public_linear_images(PFN_vkGetInstanceProcAddr gipa,
     assert(submit(queue, 1, &submit_info, VK_NULL_HANDLE) == VK_SUCCESS &&
         api_expected_copy_index == api_expected_copy_count);
 
+    // Validate the full region list before recording any work.  The valid
+    // first region must not survive the malformed second region.
+    assert(reset(command, 0) == VK_SUCCESS && begin(command, &begin_info) == VK_SUCCESS);
+    VkImageCopy2 invalid_regions[2]{};
+    invalid_regions[0] = between;
+    invalid_regions[1] = between;
+    invalid_regions[1].sType = VK_STRUCTURE_TYPE_IMAGE_COPY_2;
+    invalid_regions[1].pNext = &between;
+    VkCopyImageInfo2 invalid_info = between_info;
+    invalid_info.regionCount = 2;
+    invalid_info.pRegions = invalid_regions;
+    osvgpu_vulkan_fixture_cmd_copy_image2(command, &invalid_info);
+    assert(end(command) == VK_ERROR_INITIALIZATION_FAILED);
+    const UINT before_invalid_image2_submit = api_expected_copy_index;
+    assert(submit(queue, 1, &submit_info, VK_NULL_HANDLE) == VK_ERROR_INITIALIZATION_FAILED &&
+        api_expected_copy_index == before_invalid_image2_submit);
+    assert(reset(command, 0) == VK_SUCCESS);
+
+    const auto aliases = {osvgpu_vulkan_fixture_cmd_copy_image2,
+        osvgpu_vulkan_fixture_cmd_copy_image2_khr};
+    for (auto alias : aliases) {
+        for (int failure = -1; failure < 4; ++failure) {
+            assert(begin(command, &begin_info) == VK_SUCCESS);
+            VkCopyImageInfo2 test = between_info;
+            VkImageCopy2 overlap[2] = {in_place_regions[0], in_place_regions[1]};
+            if (failure == -1) test.regionCount = 0;
+            if (failure == 3) {
+                test = in_place_info;
+                overlap[0].srcOffset = {0, 0, 0}; overlap[0].dstOffset = {4, 0, 0};
+                overlap[1].srcOffset = {4, 0, 0}; overlap[1].dstOffset = {6, 2, 0};
+                test.pRegions = overlap;
+            }
+            const UINT allocated = image_allocator_state.allocated;
+            const UINT freed = image_allocator_state.freed;
+            if (failure >= 0 && failure < 3) device_allocation_fail_countdown = failure;
+            alias(command, &test);
+            device_allocation_fail_countdown = -1;
+            assert(end(command) == (failure >= 0 && failure < 3 ?
+                VK_ERROR_OUT_OF_HOST_MEMORY : VK_ERROR_INITIALIZATION_FAILED));
+            const UINT before = api_expected_copy_index;
+            assert(submit(queue, 1, &submit_info, VK_NULL_HANDLE) ==
+                VK_ERROR_INITIALIZATION_FAILED && api_expected_copy_index == before);
+            assert(reset(command, 0) == VK_SUCCESS);
+            assert(image_allocator_state.allocated - allocated == image_allocator_state.freed - freed +
+                (failure >= 0 && failure < 3 ? 1u : 0u));
+        }
+    }
+
     assert(map_memory(device, source_image_memory, 0, VK_WHOLE_SIZE, 0, &mapped) == VK_SUCCESS);
     auto *source_image_base = static_cast<unsigned char *>(mapped) + 4096;
     for (unsigned y = 0; y < 4; ++y)
@@ -5805,7 +5892,7 @@ static void test_public_linear_images(PFN_vkGetInstanceProcAddr gipa,
     auto *destination_image_base = static_cast<unsigned char *>(mapped);
     for (unsigned y = 0; y < 4; ++y) {
         for (unsigned x = 0; x < 8; ++x) {
-            unsigned char value = 0xcc;
+            unsigned char value = (y == 3 && x == 0) ? 3 : 0xcc;
             if (y < 2 && x >= 2 && x < 6)
                 value = static_cast<unsigned char>((((y + 1) * 10 + (x - 1)) * 7 + 3) & 0xff);
             if (y >= 2 && x >= 6)
@@ -5839,6 +5926,71 @@ static void test_public_linear_images(PFN_vkGetInstanceProcAddr gipa,
     for (unsigned i = 40; i < 4096; ++i) assert(source_bytes[i] == 0xa7);
     unmap_memory(device, source_buffer_memory);
 
+    // Distinct images sharing an allocation must compare all source rows with
+    // all destination rows, even when their pitches and region sizes differ.
+    VkImageCreateInfo alias_info = image_info;
+    alias_info.extent = {4, 8, 1};
+    VkImage shared_image{};
+    assert(create_image(device, &alias_info, nullptr, &shared_image) == VK_SUCCESS);
+    assert(bind_image(device, shared_image, source_image_memory, 4096) == VK_SUCCESS);
+    assert(map_memory(device, source_image_memory, 0, VK_WHOLE_SIZE, 0, &mapped) == VK_SUCCESS);
+    auto *shared_bytes = static_cast<unsigned char *>(mapped);
+    for (unsigned i = 0; i < 32; ++i) shared_bytes[4096 + i] = static_cast<unsigned char>(i + 1);
+    unmap_memory(device, source_image_memory);
+    assert(begin(command, &begin_info) == VK_SUCCESS);
+    barrier_image(command, shared_image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL,
+        0, 0, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT);
+    assert(end(command) == VK_SUCCESS);
+    assert(submit(queue, 1, &submit_info, VK_NULL_HANDLE) == VK_SUCCESS);
+    assert(reset(command, 0) == VK_SUCCESS);
+    VkImageCopy2 shared_regions[2]{};
+    for (auto &region : shared_regions) {
+        region.sType = VK_STRUCTURE_TYPE_IMAGE_COPY_2;
+        region.srcSubresource = region.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    }
+    shared_regions[0].srcOffset = {0, 0, 0};
+    shared_regions[0].dstOffset = {0, 4, 0};
+    shared_regions[0].extent = {2, 1, 1};
+    shared_regions[1].srcOffset = {4, 0, 0};
+    shared_regions[1].dstOffset = {0, 6, 0};
+    shared_regions[1].extent = {1, 2, 1};
+    VkCopyImageInfo2 shared_info = between_info;
+    shared_info.srcImage = source_image;
+    shared_info.dstImage = shared_image;
+    shared_info.dstImageLayout = VK_IMAGE_LAYOUT_GENERAL;
+    shared_info.pRegions = shared_regions;
+    api_expected_copies[17] = {0, 16, 2};
+    api_expected_copies[18] = {4, 24, 1};
+    api_expected_copies[19] = {12, 28, 1};
+    api_expected_copy_count = 20;
+    assert(begin(command, &begin_info) == VK_SUCCESS);
+    osvgpu_vulkan_fixture_cmd_copy_image2(command, &shared_info);
+    assert(end(command) == VK_SUCCESS);
+    assert(submit(queue, 1, &submit_info, VK_NULL_HANDLE) == VK_SUCCESS);
+    assert(reset(command, 0) == VK_SUCCESS);
+    // Region 0 writes bytes that region 1 reads; individual pairs are disjoint.
+    shared_regions[0].dstOffset = {0, 1, 0};
+    const UINT before_shared_reject = api_expected_copy_index;
+    assert(begin(command, &begin_info) == VK_SUCCESS);
+    osvgpu_vulkan_fixture_cmd_copy_image2_khr(command, &shared_info);
+    assert(end(command) == VK_SUCCESS);
+    assert(submit(queue, 1, &submit_info, VK_NULL_HANDLE) == VK_ERROR_INITIALIZATION_FAILED &&
+        api_expected_copy_index == before_shared_reject);
+    assert(reset(command, 0) == VK_SUCCESS);
+    assert(map_memory(device, source_image_memory, 0, VK_WHOLE_SIZE, 0, &mapped) == VK_SUCCESS);
+    shared_bytes = static_cast<unsigned char *>(mapped);
+    for (unsigned i = 0; i < 8192; ++i) {
+        unsigned char expected_byte = 0xcc;
+        if (i >= 4096 && i < 4128) expected_byte = static_cast<unsigned char>(i - 4096 + 1);
+        if (i == 4112) expected_byte = 1;
+        if (i == 4113) expected_byte = 2;
+        if (i == 4120) expected_byte = 5;
+        if (i == 4124) expected_byte = 13;
+        assert(shared_bytes[i] == expected_byte);
+    }
+    unmap_memory(device, source_image_memory);
+    destroy_image(device, shared_image, nullptr);
+
     destroy_image(device, source_image, &image_allocator);
     destroy_image(device, destination_image, &image_allocator);
     destroy_buffer(device, source_buffer, nullptr);
@@ -5851,8 +6003,8 @@ static void test_public_linear_images(PFN_vkGetInstanceProcAddr gipa,
     free_commands(device, pool, 1, &command);
     destroy_pool(device, pool, nullptr);
     destroy_device_api(device, nullptr); // also retires the still-live 1D image and memory
-    assert(api_expected_copy_index == 16 && image_allocator_state.allocated ==
-        image_allocator_state.freed + 2); // failed view and image allocator callbacks
+    assert(api_expected_copy_index == 20 && image_allocator_state.allocated ==
+        image_allocator_state.freed + 8); // two existing failures and six injected copy failures
     std::puts("PASS public vkDestroyImageView: creation allocator pairing and device teardown");
     for (UINT i = 0; i < api_resource_count; ++i) assert(!api_resources[i].live);
     buffer_api_mode = false;
