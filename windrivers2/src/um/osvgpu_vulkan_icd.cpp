@@ -28,6 +28,7 @@
 #include <limits>
 #include <cmath>
 #include <new>
+#include "osvgpu/compiler.h"
 
 class osvgpu_recursive_mutex {
 #ifdef _WIN32
@@ -550,6 +551,15 @@ struct VkShaderModule_T {
     uint32_t *code;
     size_t code_size;
 };
+struct VkPipeline_T {
+    VkDevice_T *owner;
+    VkPipeline_T *next;
+    VkAllocationCallbacks allocator;
+    bool has_explicit_allocator;
+    HMODULE compiler_module;
+    osvgpu_compiler_free_fn compiler_free;
+    struct osvgpu_compiled_program program;
+};
 struct VkSampler_T {
     VkDevice_T *owner;
     VkSampler_T *next;
@@ -740,6 +750,7 @@ struct VkDevice_T {
     VkEvent_T *events;
     VkPipelineCache_T *pipeline_caches;
     VkShaderModule_T *shader_modules;
+    VkPipeline pipelines;
     VkSampler_T *samplers;
     uint32_t sampler_count;
     VkDescriptorSetLayout_T *descriptor_set_layouts;
@@ -770,6 +781,14 @@ struct VkDevice_T {
 static void debug_utils_clear_object_metadata(VkDevice device, VkObjectType type,
     uint64_t key);
 static void clear_command_buffer_debug_labels(VkCommandBuffer buffer);
+#ifdef _WIN32
+static VkPipelineLayout find_pipeline_layout(VkDevice, VkPipelineLayout);
+static VkPipelineCache find_pipeline_cache(VkDevice, VkPipelineCache);
+static VkAllocationCallbacks effective_pipeline_cache_allocator(VkDevice,
+    const VkAllocationCallbacks *);
+static VKAPI_ATTR void VKAPI_CALL destroy_shader_module(VkDevice, VkShaderModule,
+    const VkAllocationCallbacks *);
+#endif
 
 #ifdef OSVGPU_WDDM_FIXTURE
 extern bool fixture_wddm_candidate(LUID);
@@ -3755,6 +3774,276 @@ static bool valid_shader_module_allocator(const VkAllocationCallbacks *allocator
         allocator->pfnFree && (!!allocator->pfnInternalAllocation ==
             !!allocator->pfnInternalFree));
 }
+
+static VkShaderModule find_shader_module(VkDevice device, VkShaderModule module)
+{
+    for (VkShaderModule item = device ? device->shader_modules : nullptr;
+         item; item = item->next)
+        if (item == module) return item;
+    return VK_NULL_HANDLE;
+}
+
+static VkPipeline find_pipeline(VkDevice device, VkPipeline pipeline)
+{
+    for (VkPipeline item = device ? device->pipelines : nullptr;
+         item; item = item->next)
+        if (item == pipeline) return item;
+    return VK_NULL_HANDLE;
+}
+
+static bool pipeline_allocator_compatible(bool explicit_allocator,
+    const VkAllocationCallbacks *provided)
+{
+    return explicit_allocator ? valid_pipeline_cache_allocator(provided) : provided == nullptr;
+}
+
+static HMODULE load_pipeline_compiler()
+{
+    static const WCHAR compiler_name[] = L"osvgpu-shader-compiler.dll";
+    WCHAR path[32768]{};
+    HMODULE owner = nullptr;
+    if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+            GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+            reinterpret_cast<LPCWSTR>(&load_pipeline_compiler), &owner))
+        return nullptr;
+    const DWORD length = GetModuleFileNameW(owner, path, ARRAYSIZE(path));
+    if (!length || length >= ARRAYSIZE(path)) return nullptr;
+    DWORD directory = 0;
+    for (DWORD i = 0; i < length; ++i)
+        if (path[i] == L'\\') directory = i + 1;
+    if (!directory || directory + ARRAYSIZE(compiler_name) > ARRAYSIZE(path)) return nullptr;
+    std::memcpy(path + directory, compiler_name, sizeof(compiler_name));
+    return LoadLibraryExW(path, nullptr,
+        LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32);
+}
+
+static void release_pipeline(VkPipeline pipeline)
+{
+    if (!pipeline) return;
+    if (pipeline->compiler_free && pipeline->program.code)
+        pipeline->compiler_free(&pipeline->program);
+    if (pipeline->compiler_module) FreeLibrary(pipeline->compiler_module);
+    free_vulkan_object(pipeline, pipeline->allocator);
+}
+
+[[maybe_unused]] static VKAPI_ATTR VkResult VKAPI_CALL create_compute_pipelines(VkDevice device,
+    VkPipelineCache cache, uint32_t count, const VkComputePipelineCreateInfo *infos,
+    const VkAllocationCallbacks *allocator, VkPipeline *out)
+{
+    if (!device || (count && (!infos || !out)) ||
+        !valid_pipeline_cache_allocator(allocator))
+        return VK_ERROR_INITIALIZATION_FAILED;
+    if (cache && !find_pipeline_cache(device, cache))
+        return VK_ERROR_INITIALIZATION_FAILED;
+    for (uint32_t i = 0; i < count; ++i) out[i] = VK_NULL_HANDLE;
+    VkResult first_error = VK_SUCCESS;
+    for (uint32_t i = 0; i < count; ++i) {
+        const VkComputePipelineCreateInfo &info = infos[i];
+        if (info.sType != VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO || info.pNext ||
+            info.flags || info.stage.sType != VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO ||
+            info.stage.pNext || info.stage.flags || info.stage.stage != VK_SHADER_STAGE_COMPUTE_BIT ||
+            info.stage.pSpecializationInfo || !info.stage.pName || !info.layout ||
+            info.basePipelineHandle || info.basePipelineIndex != -1) {
+            if (first_error == VK_SUCCESS) first_error = VK_ERROR_FEATURE_NOT_PRESENT;
+            continue;
+        }
+        size_t entry_bytes = std::strlen(info.stage.pName);
+        VkShaderModule module = find_shader_module(device, info.stage.module);
+        VkPipelineLayout layout = find_pipeline_layout(device, info.layout);
+        if (!module || !layout || !entry_bytes || entry_bytes > 255 ||
+            module->code_size / sizeof(uint32_t) > UINT32_MAX) {
+            if (first_error == VK_SUCCESS) first_error = VK_ERROR_INITIALIZATION_FAILED;
+            continue;
+        }
+        /* The current compiler profile accepts exactly set 0/binding 0 as a
+         * storage buffer. Do not create a pipeline for a layout the runtime
+         * could not bind, even though dispatch remains unavailable. */
+        bool storage_binding = false;
+        if (layout->set_layout_count) {
+            const auto &set0 = layout->set_layouts[0];
+            for (uint32_t b = 0; b < set0.binding_count; ++b) {
+                const auto &binding = set0.bindings[b];
+                if (binding.binding == 0 && binding.descriptorCount == 1 &&
+                    binding.descriptorType == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER &&
+                    (binding.stageFlags & VK_SHADER_STAGE_COMPUTE_BIT))
+                    storage_binding = true;
+            }
+        }
+        if (!storage_binding) {
+            if (first_error == VK_SUCCESS) first_error = VK_ERROR_FEATURE_NOT_PRESENT;
+            continue;
+        }
+        HMODULE compiler = load_pipeline_compiler();
+        if (!compiler) {
+            if (first_error == VK_SUCCESS) first_error = VK_ERROR_INITIALIZATION_FAILED;
+            continue;
+        }
+        FARPROC compile_proc = GetProcAddress(compiler, "osvgpu_compiler_compile_spirv_compute");
+        FARPROC free_proc = GetProcAddress(compiler, "osvgpu_compiler_free");
+        osvgpu_compiler_free_fn compiler_free = nullptr;
+        int (*compile_compute)(const osvgpu_spirv_request *, osvgpu_spirv_compute *,
+            char *, uint32_t) = nullptr;
+        std::memcpy(&compile_compute, &compile_proc, sizeof(compile_compute));
+        std::memcpy(&compiler_free, &free_proc, sizeof(compiler_free));
+        if (!compile_compute || !compiler_free) {
+            FreeLibrary(compiler);
+            if (first_error == VK_SUCCESS) first_error = VK_ERROR_INITIALIZATION_FAILED;
+            continue;
+        }
+        osvgpu_spirv_compute compiled{};
+        compiled.program.size = sizeof(compiled.program);
+        compiled.program.abi = OSVGPU_COMPILER_ABI;
+        const osvgpu_spirv_request request{
+            sizeof(request), OSVGPU_SPIRV_ABI, OSVGPU_SPIRV_COMPUTE, 89,
+            static_cast<uint32_t>(module->code_size / sizeof(uint32_t)),
+            static_cast<uint32_t>(entry_bytes), module->code, info.stage.pName,
+        };
+        char error[256]{};
+        const int status = compile_compute(&request, &compiled, error, sizeof(error));
+        if (status != 0 || !compiled.program.code || !compiled.program.code_bytes) {
+            FreeLibrary(compiler);
+            const VkResult result = status == OSVGPU_COMPILE_NOMEM ? VK_ERROR_OUT_OF_HOST_MEMORY :
+                status == OSVGPU_COMPILE_INVALID ? VK_ERROR_INVALID_SHADER_NV : VK_ERROR_FEATURE_NOT_PRESENT;
+            if (first_error == VK_SUCCESS) first_error = result;
+            continue;
+        }
+        const VkAllocationCallbacks effective = effective_pipeline_cache_allocator(device, allocator);
+        const VkAllocationCallbacks *object_allocator = effective.pfnAllocation ? &effective : nullptr;
+        auto *pipeline = allocate_vulkan_object<VkPipeline_T>(object_allocator,
+            VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
+        if (!pipeline) {
+            compiler_free(&compiled.program);
+            FreeLibrary(compiler);
+            if (first_error == VK_SUCCESS) first_error = VK_ERROR_OUT_OF_HOST_MEMORY;
+            continue;
+        }
+        pipeline->owner = device;
+        pipeline->allocator = effective;
+        pipeline->has_explicit_allocator = allocator != nullptr;
+        pipeline->compiler_module = compiler;
+        pipeline->compiler_free = compiler_free;
+        pipeline->program = compiled.program;
+        AcquireSRWLockExclusive(&device->sync_lock);
+        pipeline->next = device->pipelines;
+        device->pipelines = pipeline;
+        ReleaseSRWLockExclusive(&device->sync_lock);
+        out[i] = pipeline;
+    }
+    return first_error;
+}
+
+[[maybe_unused]] static VKAPI_ATTR void VKAPI_CALL destroy_pipeline(VkDevice device, VkPipeline pipeline,
+    const VkAllocationCallbacks *allocator)
+{
+    if (!device || !pipeline) return;
+    AcquireSRWLockExclusive(&device->sync_lock);
+    VkPipeline found = find_pipeline(device, pipeline);
+    if (!found || !pipeline_allocator_compatible(found->has_explicit_allocator, allocator)) {
+        ReleaseSRWLockExclusive(&device->sync_lock);
+        return;
+    }
+    auto **link = &device->pipelines;
+    while (*link != found) link = &(*link)->next;
+    *link = found->next;
+    ReleaseSRWLockExclusive(&device->sync_lock);
+    debug_utils_clear_object_metadata(device, VK_OBJECT_TYPE_PIPELINE,
+        debug_utils_handle_key(found));
+    release_pipeline(found);
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL create_shader_module(VkDevice,
+    const VkShaderModuleCreateInfo *, const VkAllocationCallbacks *, VkShaderModule *);
+
+#ifdef OSVGPU_WDDM_FIXTURE
+extern "C" bool osvgpu_vulkan_fixture_compute_pipeline(const uint32_t *code,
+    size_t code_bytes)
+{
+    if (!code || code_bytes < 20 || (code_bytes & 3u)) return false;
+    VkDevice_T device{};
+    InitializeSRWLock(&device.sync_lock);
+    VkShaderModuleCreateInfo shader_info{};
+    shader_info.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
+    shader_info.codeSize = code_bytes;
+    shader_info.pCode = code;
+    VkShaderModule module = VK_NULL_HANDLE;
+    if (create_shader_module(&device, &shader_info, nullptr, &module) != VK_SUCCESS)
+        return false;
+    VkDescriptorSetLayoutBinding binding{0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1,
+        VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
+    osvgpu_pipeline_set_layout set{};
+    set.binding_count = 1;
+    set.bindings = &binding;
+    VkPipelineLayout_T layout{};
+    layout.owner = &device;
+    layout.set_layout_count = 1;
+    layout.set_layouts = &set;
+    device.pipeline_layouts = &layout;
+    VkComputePipelineCreateInfo good{};
+    good.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
+    good.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+    good.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+    good.stage.module = module;
+    good.stage.pName = "writeResult";
+    good.layout = &layout;
+    good.basePipelineIndex = -1;
+    VkPipeline pipelines[3]{};
+    VkPipeline first_pipeline = VK_NULL_HANDLE;
+    VkPipeline third_pipeline = VK_NULL_HANDLE;
+    VkComputePipelineCreateInfo batch[3] = {good, good, good};
+    batch[1].flags = VK_PIPELINE_CREATE_DISABLE_OPTIMIZATION_BIT;
+    const VkResult partial = create_compute_pipelines(&device, VK_NULL_HANDLE, 3,
+        batch, nullptr, pipelines);
+    first_pipeline = pipelines[0];
+    third_pipeline = pipelines[2];
+    pipelines[0] = pipelines[2] = VK_NULL_HANDLE;
+    if (partial != VK_ERROR_FEATURE_NOT_PRESENT || !first_pipeline || pipelines[1] ||
+        !third_pipeline) goto fail;
+    {
+        VkSpecializationInfo specialization{};
+        batch[0] = good;
+        batch[0].stage.pSpecializationInfo = &specialization;
+        if (create_compute_pipelines(&device, VK_NULL_HANDLE, 1, batch, nullptr,
+                pipelines) != VK_ERROR_FEATURE_NOT_PRESENT || pipelines[0]) goto fail;
+        batch[0] = good;
+        batch[0].basePipelineHandle = first_pipeline;
+        if (create_compute_pipelines(&device, VK_NULL_HANDLE, 1, batch, nullptr,
+                pipelines) != VK_ERROR_FEATURE_NOT_PRESENT || pipelines[0]) goto fail;
+        batch[0] = good;
+        batch[0].basePipelineIndex = 0;
+        if (create_compute_pipelines(&device, VK_NULL_HANDLE, 1, batch, nullptr,
+                pipelines) != VK_ERROR_FEATURE_NOT_PRESENT || pipelines[0]) goto fail;
+    }
+    {
+        VkAllocationCallbacks fail_allocation{};
+        fail_allocation.pfnAllocation = [](void *, size_t, size_t,
+                VkSystemAllocationScope) -> void * { return nullptr; };
+        fail_allocation.pfnReallocation = [](void *, void *, size_t, size_t,
+                VkSystemAllocationScope) -> void * { return nullptr; };
+        fail_allocation.pfnFree = [](void *, void *) {};
+        batch[0] = good;
+        if (create_compute_pipelines(&device, VK_NULL_HANDLE, 1, batch,
+                &fail_allocation, pipelines) != VK_ERROR_OUT_OF_HOST_MEMORY || pipelines[0])
+            goto fail;
+    }
+    if (!first_pipeline || !third_pipeline || !first_pipeline->program.code ||
+        !third_pipeline->program.code) goto fail;
+    destroy_shader_module(&device, module, nullptr);
+    module = VK_NULL_HANDLE;
+    if (device.shader_modules || !first_pipeline->program.code ||
+        !third_pipeline->program.code) goto fail;
+    destroy_pipeline(&device, first_pipeline, nullptr);
+    destroy_pipeline(&device, third_pipeline, nullptr);
+    first_pipeline = third_pipeline = VK_NULL_HANDLE;
+    return true;
+fail:
+    for (auto pipeline : pipelines)
+        if (pipeline) destroy_pipeline(&device, pipeline, nullptr);
+    if (first_pipeline) destroy_pipeline(&device, first_pipeline, nullptr);
+    if (third_pipeline) destroy_pipeline(&device, third_pipeline, nullptr);
+    if (module) destroy_shader_module(&device, module, nullptr);
+    return false;
+}
+#endif
 
 static VKAPI_ATTR VkResult VKAPI_CALL create_shader_module(VkDevice device,
     const VkShaderModuleCreateInfo *info, const VkAllocationCallbacks *allocator,
@@ -11671,14 +11960,21 @@ static VKAPI_ATTR void VKAPI_CALL destroy_device(VkDevice device,
     }
     AcquireSRWLockExclusive(&device->sync_lock);
     VkDescriptorPool descriptor_pools = device->descriptor_pools;
+    VkPipeline pipelines = device->pipelines;
     VkDescriptorUpdateTemplate descriptor_templates = device->descriptor_update_templates;
     VkPipelineLayout pipeline_layouts = device->pipeline_layouts;
     VkDescriptorSetLayout descriptor_set_layouts = device->descriptor_set_layouts;
     device->descriptor_pools = nullptr;
+    device->pipelines = VK_NULL_HANDLE;
     device->descriptor_update_templates = nullptr;
     device->pipeline_layouts = nullptr;
     device->descriptor_set_layouts = nullptr;
     ReleaseSRWLockExclusive(&device->sync_lock);
+    while (pipelines) {
+        VkPipeline pipeline = pipelines;
+        pipelines = pipeline->next;
+        release_pipeline(pipeline);
+    }
     while (descriptor_pools) {
         VkDescriptorPool pool = descriptor_pools;
         descriptor_pools = pool->next;
@@ -12130,6 +12426,12 @@ static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL get_device_proc_addr(
     if (!device || !name) return nullptr;
     if (!std::strcmp(name, "vkDestroyDevice"))
         return reinterpret_cast<PFN_vkVoidFunction>(destroy_device);
+#ifdef OSVGPU_WDDM_FIXTURE
+    if (!std::strcmp(name, "vkCreateComputePipelines"))
+        return reinterpret_cast<PFN_vkVoidFunction>(create_compute_pipelines);
+    if (!std::strcmp(name, "vkDestroyPipeline"))
+        return reinterpret_cast<PFN_vkVoidFunction>(destroy_pipeline);
+#endif
     if (!std::strcmp(name, "vkGetDeviceQueue"))
         return reinterpret_cast<PFN_vkVoidFunction>(get_device_queue);
     if (!std::strcmp(name, "vkGetDeviceQueue2"))
