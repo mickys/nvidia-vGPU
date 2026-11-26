@@ -2,7 +2,7 @@
 
 Implement and test every Vulkan function listed in the Plan5 API catalog at windrivers2/nvos/catalog.json. Track each function separately, including aliases, dispatch, prerequisites, and test evidence. Keep missing functionality and native qualification gaps open until verified.
 
-Run four concurrent implementation lanes G01–G04 with GPT-6-Luna low, one independent GPT-6.1-Terra low reviewer, and one serial GPT-6-Luna low merger. Follow AGENTS.md and the shared CPU and memory limits. Use each lane’s assigned Windows VM for authorized native qualification.
+Run four concurrent implementation lanes G01–G04 with GPT-6-Luna low, one independent GPT-6.1-Terra low reviewer, and one serial GPT-6-Luna low merger. Assign a GPT-6.1-Terra low fixer when a function is blocked. Fixers take over an available lane and follow the same patch, test, and handoff rules as implementers. Follow AGENTS.md and the shared 50% CPU and memory limits across all project jobs. Use Windows guests for native qualification when the exact guest operation has been reviewed.
 
 Each implementer hands off a binary full-index patch, exact base and tree, SHA-256, reproducible tests, and limitations. Verify the patch in a private index and remove the disposable run after sealing its evidence. Preserve reusable lanes and unrelated edits.
 
