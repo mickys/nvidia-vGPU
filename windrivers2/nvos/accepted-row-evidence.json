@@ -1510,6 +1510,11 @@
       "api": "Vulkan",
       "name": "vkDebugReportMessageEXT",
       "description": "Controlled offline Vulkan loader 1.4.363 fixture preserved report flags, object type/handle, location, code, layer and message. The loader delivered two application callbacks while the ICD recorded one message entry and one callback invocation; this loader-specific synthetic observation does not establish production-device support. Physical-device discovery remains zero. No native, KMD, application or GPU qualification. Evidence: ./evidence.html#vulkan-debug-report-26e9e4e."
+    },
+    {
+      "api": "Vulkan",
+      "name": "vkCmdDispatch",
+      "description": "The ICD exposes zero physical devices. Internal C6 mapping prerequisite evidence only: current-source QMD encoding and Clang -Werror KMD fixture builds passed; private Wine replay passed. The fixture verified a valid typed compute-prepare packet remains NOT_SUPPORTED without DMA mutation; invalid returned VA and definitive map rejection at both compute mappings poison the adapter and retries issue no duplicate RPC. An ambiguous final RPC also poisons the adapter. Map-encoding failure was inspected but not separately injected. This does not qualify vkCmdDispatch or compute execution; no public capability, guest, native KMD or GPU behavior is established. Review: vulkan-review-compute-5d19be95 (PASS). Evidence: ./evidence.html#vulkan-compute-retry-1f34d85."
     }
   ]
 }

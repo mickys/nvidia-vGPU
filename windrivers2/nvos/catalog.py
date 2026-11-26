@@ -397,6 +397,8 @@ for name in ('vkAllocateDescriptorSets', 'vkFreeDescriptorSets', 'vkResetDescrip
 for name in ('vkAllocateMemory', 'vkFreeMemory', 'vkMapMemory', 'vkUnmapMemory', 'vkFlushMappedMemoryRanges', 'vkInvalidateMappedMemoryRanges', 'vkBindBufferMemory', 'vkBindImageMemory', 'vkDestroyBuffer', 'vkDestroyImage', 'vkDestroyDevice'):
     row = catalog['Vulkan']['rows'][name]
     row[5:] = ['Offline memory backing synchronization fixture', './evidence.html#vulkan-memory-sync-f4d54cc']
+row = catalog['Vulkan']['rows']['vkCmdDispatch']
+row[5:] = ['Offline C6 mapping retry prerequisite', './evidence.html#vulkan-compute-retry-1f34d85']
 for data in catalog.values():data['rows']=list(data['rows'].values())
 destination.write_text(json.dumps(dict(sorted(catalog.items())),ensure_ascii=False,separators=(',',':')))
 print({api:len(data['rows']) for api,data in catalog.items()})
