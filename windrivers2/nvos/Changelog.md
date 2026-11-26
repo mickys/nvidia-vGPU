@@ -1862,3 +1862,12 @@ Code commit: `ef10cc6cf2178429e5598566ff016b5223532cbc` · 2026-11-26T13:12:00+0
 Strict Windows production and discovery-enabled DLL builds, Windows direct and WDDM fixture builds, host ICD/test builds, host direct and loader-direct checks, and both private Wine replays passed. The fixture covers QPC bracketing, deviation rounding, overflow boundaries, changing frequencies, ordered samples and failure without output mutation. The private helper is not connected to Vulkan dispatch. Calibrated timestamp extensions and aliases remain unavailable pending a native device-domain source and cross-queue guarantee; the host QPC sample does not establish device correlation. Public `vkQueueSubmit` remains Blocked and physical-device enumeration remains zero.
 
 Evidence: `./evidence.html#vulkan-qpc-boundaries-ef10cc6c`; logs: `../tmp/runs/merger/sprint-qpc-boundaries-merge-01/`.
+
+
+## Vulkan · private descriptor-buffer layout arithmetic prerequisite
+
+Code commit: `b2a945374f63ba9b811f790a78110d8117fdac76` · 2026-11-26T13:24:41+02:00. Approved patch SHA-256: `04bb9e3bf9d345e1b26153fc8b20a4f94b7834cf7fa26ec1b040103f275e8bd9`. Independent review `vulkan-review-descriptor-buffer-layout-04bb9e3b` approved the exact patch.
+
+Strict production ICD, WDDM fixture and direct ICD builds passed with `-Wall -Wextra -Werror`; both private Wine replays passed. The WDDM-only checked calculator covers sparse bindings 1/7/42, a zero-count binding, total size 80, offsets 0/32/32 and multiplication overflow. It retains no public descriptor byte ABI. `VK_EXT_descriptor_buffer`, layout size/offset commands, descriptor encoding and descriptor-size property reporting remain gated; the encoded sizes and encoder representation remain outstanding. Catalog statuses are unchanged.
+
+Evidence: `./evidence.html#vulkan-descriptor-buffer-layout-b2a94537`; logs: `../tmp/runs/merger/sprint-descriptor-buffer-layout-merge-01/`.
