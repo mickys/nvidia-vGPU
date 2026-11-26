@@ -162,6 +162,7 @@ struct device_allocator_state {
     UINT callbacks_under_device_lock;
 };
 static bool buffer_api_mode, fail_buffer_destroy, invalid_buffer_destroy, partial_buffer_create;
+static UINT fail_buffer_create_at_count;
 static bool fail_device_allocation;
 static int device_allocation_fail_countdown = -1;
 struct api_resource { D3DKMT_HANDLE handle; unsigned char *backing; UINT bytes; bool live; };
@@ -911,7 +912,7 @@ static NTSTATUS APIENTRY create_allocation(D3DKMT_CREATEALLOCATION *args)
         api_resources[api_resource_count++] = api_resource{handle,
             const_cast<unsigned char *>(static_cast<const unsigned char *>(info.pSystemMem)),
             desc->allocation_bytes, true};
-        if (partial_buffer_create) {
+        if (partial_buffer_create || api_resource_count == fail_buffer_create_at_count) {
             info.hAllocation = handle;
             return STATUS_ACCESS_DENIED;
         }
@@ -2664,8 +2665,10 @@ static void test_public_buffer_memory(PFN_vkGetInstanceProcAddr gipa,
     api_expected_copies[9] = {0, 116, 12};
     api_expected_copy_count = 10;
     api_expected_copy_index = 0;
-    partial_buffer_create = true;
     const UINT before_staging_failure = api_resource_count;
+    constexpr UINT staging_failure_attempt = 3;
+    // Fail after two successful allocations, including one in a later command buffer.
+    fail_buffer_create_at_count = before_staging_failure + staging_failure_attempt;
     const VkFence transfer_fence = copy_fence;
     VkCommandBuffer repeated_staging_commands[] = {command, second_command, second_command};
     submit_info.commandBufferCount = 3;
@@ -2673,16 +2676,21 @@ static void test_public_buffer_memory(PFN_vkGetInstanceProcAddr gipa,
     submit_info.signalSemaphoreCount = 0;
     submit_info.pSignalSemaphores = nullptr;
     assert(get_fence_status(device, transfer_fence) == VK_NOT_READY);
+    assert(map_memory(device, memory, 0, VK_WHOLE_SIZE, 0, &mapped) == VK_SUCCESS && mapped);
+    base = static_cast<unsigned char *>(mapped) + requirements.size;
+    const std::vector<unsigned char> destination_before_failure(base, base + requirements.size);
+    unmap_memory(device, memory);
     simulate_ranged_copy = true;
     assert(submit(queue, 1, &submit_info, transfer_fence) ==
         VK_ERROR_OUT_OF_DEVICE_MEMORY &&
         get_fence_status(device, transfer_fence) == VK_NOT_READY &&
-        api_expected_copy_index == 0 && api_resource_count == before_staging_failure + 1 &&
-        !api_resources[before_staging_failure].live);
-    partial_buffer_create = false;
+        api_expected_copy_index == 0 && api_resource_count == before_staging_failure + staging_failure_attempt);
+    fail_buffer_create_at_count = 0;
+    for (UINT i = before_staging_failure; i < api_resource_count; ++i)
+        assert(!api_resources[i].live);
     assert(map_memory(device, memory, 0, VK_WHOLE_SIZE, 0, &mapped) == VK_SUCCESS && mapped);
-    base = static_cast<unsigned char *>(mapped) + 73728;
-    assert(base[0] == 0xcc && base[4] == 0xcc);
+    base = static_cast<unsigned char *>(mapped) + requirements.size;
+    assert(std::memcmp(base, destination_before_failure.data(), destination_before_failure.size()) == 0);
     unmap_memory(device, memory);
     const UINT first_staging_resource = api_resource_count;
     fail_buffer_destroy = true;
@@ -2690,6 +2698,7 @@ static void test_public_buffer_memory(PFN_vkGetInstanceProcAddr gipa,
         wait_for_fences(device, 1, &transfer_fence, VK_TRUE, UINT64_MAX) == VK_SUCCESS &&
         api_expected_copy_index == api_expected_copy_count &&
         api_resource_count == first_staging_resource + 7);
+    std::puts("PASS Vulkan staging rollback after two prepared allocations");
     simulate_ranged_copy = false;
     for (UINT i = first_staging_resource; i < api_resource_count; ++i)
         assert(api_resources[i].live);
@@ -2867,7 +2876,7 @@ static void test_public_buffer_memory(PFN_vkGetInstanceProcAddr gipa,
     assert(callbacks_state.allocated == callbacks_state.freed + 1 &&
         callbacks_state.callbacks_under_device_lock == 0 &&
         command_allocator_state.allocated == command_allocator_state.freed + 2 &&
-        api_resource_count == 18);
+        api_resource_count == 17 + staging_failure_attempt);
     for (UINT i = 0; i < api_resource_count; ++i) assert(!api_resources[i].live);
 
     VkDevice teardown_device{};
