@@ -1889,3 +1889,12 @@ Code commit: `3158fb7332934055b55defeecf548ed428a0ec32` · 2026-11-26T13:41:09+0
 Strict production ICD, WDDM fixture and direct ICD builds passed with `-Wall -Wextra -Werror`; both private Wine replays passed. The fixture rejects nonzero Z image offsets and validates complete batches before writing. Transition usage checks validate both old and new layouts before commit. Host-copy helpers remain fixture-gated, the production DLL contains no fixture copy/transition symbols, and public host-image-copy capability and dispatch remain gated. Catalog statuses remain unchanged; no native guest or GPU behavior is claimed.
 
 Evidence: `./evidence.html#vulkan-host-copy-z-fix-3158fb73`; logs: `../tmp/runs/merger/sprint-host-copy-z-fix-merge-01/`.
+
+
+## Vulkan · fixture buffer device address provenance
+
+Code commit: `fd38d8574ee7bab2c8543ed2a0896b31c8923f4c` · 2026-11-26T13:49:00+02:00. Approved patch SHA-256: `49656a1c481c1688f484702bf8384edc1f3bec8839ab86b54e0d87271d130bfb`. Independent review `vulkan-review-bda-stack-49656a1c` approved the combined fixture scope.
+
+Strict production ICD, WDDM fixture and direct ICD builds passed with `-Wall -Wextra -Werror`; both private Wine replays passed. The fixture simulates WDDM allocation descriptor VA provenance for a bound buffer. A highest-page-aligned address case verifies overflow rejection when buffer size exceeds the remaining address range. This is not native WDDM descriptor copy-back. Public buffer-device-address and capture/replay remain gated; no native KMD, shader or public dispatch behavior is claimed. Catalog statuses are unchanged.
+
+Evidence: `./evidence.html#vulkan-bda-fixture-fd38d857`; logs: `../tmp/runs/merger/sprint-bda-stack-merge-01/`.
