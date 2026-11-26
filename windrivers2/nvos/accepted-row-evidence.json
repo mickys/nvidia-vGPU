@@ -124,7 +124,7 @@
     {
       "api": "Vulkan",
       "name": "vkQueueSubmit",
-      "description": "Queue Submit · VK_BASE_VERSION_1_0 (queue, submitCount, pSubmits, fence) Public physical-device enumeration remains zero and public queue submission is blocked. The controlled internal profile verifies zero batches, empty batches and empty executable buffers, with prevalidated metadata and sticky device-loss handling; see the offline profile row."
+      "description": "Queue Submit · VK_BASE_VERSION_1_0 (queue, submitCount, pSubmits, fence) Public physical-device enumeration remains zero and public queue submission is blocked. The controlled internal profile verifies zero batches, empty batches and empty executable buffers, with prevalidated metadata and sticky device-loss handling; see the offline profile row. Current-source WDDM Wine fixture passed a rejected vkQueueSubmit preflight with an unsignaled fence: the fence remained VK_NOT_READY and resettable, then a valid empty submit signaled it; no backend work was issued. Werror build log SHA-256 af352134f3cfc98a5a957adddd8cec223b161af5a8b03197351eb4c9ebf4c925; replay log SHA-256 f7b616fed0af297470e253aef59584b9bed53e9df7149a304ea3bbd33459b0ae. Exact approved patch SHA-256 e7cd06f1d0ac21b487584a3866112001486093537a7b2505720f07b6b537308a; independent review vulkan-review-fence-preflight-e7cd06f1 (PASS). Offline synthetic callback evidence only; public vkQueueSubmit remains Blocked because physical-device discovery is closed. No native KMD or GPU qualification. Evidence: ./evidence.html#vulkan-fence-preflight-055671e."
     },
     {
       "api": "OpenCL",

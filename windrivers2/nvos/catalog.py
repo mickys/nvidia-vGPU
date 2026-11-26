@@ -399,6 +399,8 @@ for name in ('vkAllocateMemory', 'vkFreeMemory', 'vkMapMemory', 'vkUnmapMemory',
     row[5:] = ['Offline memory backing synchronization fixture', './evidence.html#vulkan-memory-sync-f4d54cc']
 row = catalog['Vulkan']['rows']['vkBindImageMemory']
 row[5:] = ['Offline image binding negative fixture', './evidence.html#vulkan-image-bind-negative-a354a8c']
+row = catalog['Vulkan']['rows']['vkQueueSubmit']
+row[5:] = ['Offline fence preflight rejection fixture', './evidence.html#vulkan-fence-preflight-055671e']
 row = catalog['Vulkan']['rows']['vkCmdDispatch']
 row[5:] = ['Offline C6 mapping retry prerequisite', './evidence.html#vulkan-compute-retry-1f34d85']
 for data in catalog.values():data['rows']=list(data['rows'].values())
