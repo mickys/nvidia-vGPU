@@ -4055,7 +4055,8 @@ static void test_public_linear_images(PFN_vkGetInstanceProcAddr gipa,
     VkFormatProperties format_props{};
     get_format(physical, VK_FORMAT_R8_UNORM, &format_props);
     assert(format_props.linearTilingFeatures == (VK_FORMAT_FEATURE_TRANSFER_SRC_BIT |
-        VK_FORMAT_FEATURE_TRANSFER_DST_BIT) && !format_props.optimalTilingFeatures);
+        VK_FORMAT_FEATURE_TRANSFER_DST_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT) &&
+        !format_props.optimalTilingFeatures);
     VkImageFormatProperties image_props{};
     assert(get_image_format(physical, VK_FORMAT_R8_UNORM, VK_IMAGE_TYPE_2D,
         VK_IMAGE_TILING_LINEAR, VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
@@ -4063,6 +4064,12 @@ static void test_public_linear_images(PFN_vkGetInstanceProcAddr gipa,
         image_props.maxMipLevels == 1 && image_props.maxArrayLayers == 1 &&
         image_props.sampleCounts == VK_SAMPLE_COUNT_1_BIT &&
         image_props.maxResourceSize == osvgpu_wddm_max_buffer_bytes);
+    assert(get_image_format(physical, VK_FORMAT_R8_UNORM, VK_IMAGE_TYPE_2D,
+        VK_IMAGE_TILING_LINEAR, VK_IMAGE_USAGE_SAMPLED_BIT, 0,
+        &image_props) == VK_SUCCESS);
+    assert(get_image_format(physical, VK_FORMAT_R8_UNORM, VK_IMAGE_TYPE_2D,
+        VK_IMAGE_TILING_LINEAR, VK_IMAGE_USAGE_STORAGE_BIT, 0,
+        &image_props) == VK_ERROR_FORMAT_NOT_SUPPORTED);
     assert(get_image_format(physical, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_TYPE_2D,
         VK_IMAGE_TILING_LINEAR, VK_IMAGE_USAGE_TRANSFER_SRC_BIT, 0,
         &image_props) == VK_ERROR_FORMAT_NOT_SUPPORTED);
@@ -4152,6 +4159,12 @@ static void test_public_linear_images(PFN_vkGetInstanceProcAddr gipa,
     image_info.usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
     image_info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
     image_info.initialLayout = VK_IMAGE_LAYOUT_PREINITIALIZED;
+    image_info.usage |= VK_IMAGE_USAGE_SAMPLED_BIT;
+    VkImage view_compatible_image{};
+    assert(create_image(device, &image_info, nullptr, &view_compatible_image) == VK_SUCCESS &&
+        view_compatible_image);
+    destroy_image(device, view_compatible_image, nullptr);
+    image_info.usage &= ~VK_IMAGE_USAGE_SAMPLED_BIT;
     device_allocation_fail_countdown = 0;
     VkImage failed_image{};
     assert(create_image(device, &image_info, &image_allocator, &failed_image) ==

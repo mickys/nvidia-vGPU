@@ -2503,6 +2503,22 @@ static VKAPI_ATTR void VKAPI_CALL get_properties(VkPhysicalDevice physical, VkPh
 #endif
 }
 
+// The private WDDM fixture can create view-compatible images for object
+// lifecycle tests. It does not establish a production sampling backend.
+static constexpr VkImageUsageFlags supported_image_usage =
+    VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT
+#ifdef OSVGPU_WDDM_FIXTURE
+    | VK_IMAGE_USAGE_SAMPLED_BIT
+#endif
+    ;
+#ifdef OSVGPU_WDDM_FIXTURE
+static_assert(supported_image_usage & VK_IMAGE_USAGE_SAMPLED_BIT,
+    "fixture image usage must support view lifecycle tests");
+#else
+static_assert(!(supported_image_usage & VK_IMAGE_USAGE_SAMPLED_BIT),
+    "production image usage requires a qualified sampling backend");
+#endif
+
 static VKAPI_ATTR void VKAPI_CALL get_format_properties(
     VkPhysicalDevice, VkFormat format, VkFormatProperties *out)
 {
@@ -2510,6 +2526,9 @@ static VKAPI_ATTR void VKAPI_CALL get_format_properties(
     if (format == VK_FORMAT_R8_UNORM) {
         out->linearTilingFeatures = VK_FORMAT_FEATURE_TRANSFER_SRC_BIT |
             VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
+#ifdef OSVGPU_WDDM_FIXTURE
+        out->linearTilingFeatures |= VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT;
+#endif
     }
 }
 
@@ -2518,13 +2537,11 @@ static VKAPI_ATTR VkResult VKAPI_CALL get_image_format_properties(
     VkImageUsageFlags usage, VkImageCreateFlags flags, VkImageFormatProperties *out)
 {
     *out = {};
-    const VkImageUsageFlags transfer_usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
-        VK_IMAGE_USAGE_TRANSFER_DST_BIT;
     if (!physical || !physical->instance ||
         !owns_physical(physical) ||
         format != VK_FORMAT_R8_UNORM ||
         (type != VK_IMAGE_TYPE_1D && type != VK_IMAGE_TYPE_2D) ||
-        tiling != VK_IMAGE_TILING_LINEAR || !usage || (usage & ~transfer_usage) || flags)
+        tiling != VK_IMAGE_TILING_LINEAR || !usage || (usage & ~supported_image_usage) || flags)
         return VK_ERROR_FORMAT_NOT_SUPPORTED;
     out->maxExtent = {static_cast<uint32_t>(osvgpu_wddm_max_buffer_bytes),
         static_cast<uint32_t>(osvgpu_wddm_max_buffer_bytes), 1};
@@ -4270,8 +4287,6 @@ static VKAPI_ATTR VkResult VKAPI_CALL create_image(VkDevice device,
 {
     if (!out) return VK_ERROR_INITIALIZATION_FAILED;
     *out = VK_NULL_HANDLE;
-    const VkImageUsageFlags transfer_usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
-        VK_IMAGE_USAGE_TRANSFER_DST_BIT;
     VkDeviceSize size = 0, rounded = 0;
     if (!device || !device->maintenance1_enabled || !info ||
         info->sType != VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO ||
@@ -4279,7 +4294,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL create_image(VkDevice device,
         info->format != VK_FORMAT_R8_UNORM ||
         (info->imageType != VK_IMAGE_TYPE_1D && info->imageType != VK_IMAGE_TYPE_2D) ||
         info->tiling != VK_IMAGE_TILING_LINEAR || !info->usage ||
-        (info->usage & ~transfer_usage) || info->mipLevels != 1 ||
+        (info->usage & ~supported_image_usage) || info->mipLevels != 1 ||
         info->arrayLayers != 1 || info->samples != VK_SAMPLE_COUNT_1_BIT ||
         info->sharingMode != VK_SHARING_MODE_EXCLUSIVE ||
         info->queueFamilyIndexCount || info->pQueueFamilyIndices ||
