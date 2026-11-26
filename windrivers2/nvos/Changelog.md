@@ -1871,3 +1871,12 @@ Code commit: `b2a945374f63ba9b811f790a78110d8117fdac76` · 2026-11-26T13:24:41+0
 Strict production ICD, WDDM fixture and direct ICD builds passed with `-Wall -Wextra -Werror`; both private Wine replays passed. The WDDM-only checked calculator covers sparse bindings 1/7/42, a zero-count binding, total size 80, offsets 0/32/32 and multiplication overflow. It retains no public descriptor byte ABI. `VK_EXT_descriptor_buffer`, layout size/offset commands, descriptor encoding and descriptor-size property reporting remain gated; the encoded sizes and encoder representation remain outstanding. Catalog statuses are unchanged.
 
 Evidence: `./evidence.html#vulkan-descriptor-buffer-layout-b2a94537`; logs: `../tmp/runs/merger/sprint-descriptor-buffer-layout-merge-01/`.
+
+
+## Vulkan · deterministic BindDescriptorSets2 recorder fixture
+
+Code commit: `29a8c48da730ec49fe8a9963a6f7d19471a833aa` · 2026-11-26T13:34:09+02:00. Approved patch SHA-256: `c36840af912829d0b9e70d38186527e4ce1ae79fa2a08dff3dc7f01165dc90e9`. Independent review `vulkan-review-bind2-c36840af` approved the exact patch.
+
+Strict production ICD, WDDM fixture and direct ICD builds passed with `-Wall -Wextra -Werror`; both private Wine replays passed. The corrected fixture snapshots the reallocated live set, checks exactly graphics-then-compute records, and verifies each injected allocation failure preserves earlier bind points and offsets with exact out-of-host-memory reporting. This covers private recorder metadata only; shader consumption is absent. Maintenance6 stays unadvertised, public core/KHR command dispatch remains absent, and both catalog rows remain Blocked.
+
+Evidence: `./evidence.html#vulkan-bind2-deterministic-29a8c48d`; logs: `../tmp/runs/merger/sprint-bind2-deterministic-merge-01/`.
