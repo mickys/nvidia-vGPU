@@ -7,6 +7,12 @@
 
 #include "osvgpu/umd_protocol.h"
 
+struct osvgpu_vulkan_discovery_backend {
+    void *context;
+    bool (*adapter_at)(void *, uint32_t, LUID *, bool *, bool *);
+    NTSTATUS (*probe)(void *, LUID);
+};
+
 struct osvgpu_wddm_calls {
     decltype(&D3DKMTOpenAdapterFromLuid) open_adapter;
     decltype(&D3DKMTQueryAdapterInfo) query_adapter;

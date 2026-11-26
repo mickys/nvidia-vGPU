@@ -22,6 +22,8 @@
 #include <cstdlib>
 #include <cstddef>
 #include <cstring>
+#include <atomic>
+#include <limits>
 #include <new>
 
 struct VkInstance_T;
@@ -31,6 +33,9 @@ struct VkDescriptorPool_T;
 struct VkPhysicalDevice_T {
     VK_LOADER_DATA loader;
     VkInstance_T *instance;
+    std::atomic<bool> published;
+    uint64_t seen_generation;
+    uint64_t pending_generation;
 #ifdef _WIN32
     LUID luid;
 #endif
@@ -44,10 +49,19 @@ struct VkInstance_T {
     bool debug_utils_enabled;
     bool properties2_enabled;
     bool device_group_creation_enabled;
-    bool tooling_info_available;
-    VkPhysicalDevice_T controlled_physical;
+    std::atomic<bool> tooling_info_available;
+    VkPhysicalDevice_T **physical_devices;
+    uint32_t physical_count;
+    uint32_t physical_capacity;
+    uint32_t active_physical_count;
+    uint64_t adapter_generation;
 #ifdef _WIN32
     IDXGIFactory1 *factory;
+    osvgpu_vulkan_discovery_backend discovery_backend;
+    std::atomic<bool> has_discovery_backend;
+    uint64_t factory_generation;
+    uint64_t factory_scan_generation;
+    SRWLOCK discovery_lock;
 #endif
 };
 struct VkDebugUtilsMessengerEXT_T {
@@ -61,6 +75,26 @@ struct VkInstanceDebugUtilsCallback_T {
     VkInstanceDebugUtilsCallback_T *next;
     VkDebugUtilsMessengerCreateInfoEXT create_info;
 };
+
+static bool owns_physical(VkPhysicalDevice physical)
+{
+    return physical && physical->published.load(std::memory_order_acquire) && physical->instance;
+}
+
+#ifdef _WIN32
+struct discovery_lock_guard {
+    SRWLOCK *lock;
+    explicit discovery_lock_guard(SRWLOCK &value) : lock(&value)
+    { AcquireSRWLockExclusive(lock); }
+    ~discovery_lock_guard() { ReleaseSRWLockExclusive(lock); }
+};
+#endif
+
+#if defined(_WIN32) && defined(OSVGPU_ENABLE_PUBLIC_WDDM_DISCOVERY)
+static bool production_adapter_at(void *, uint32_t, LUID *, bool *, bool *);
+static NTSTATUS production_probe(void *, LUID);
+extern "C" NTSTATUS WINAPI osvgpu_vulkan_probe_wddm(VkInstance, LUID);
+#endif
 
 #ifdef _WIN32
 struct VkDevice_T;
@@ -1115,7 +1149,9 @@ static VkResult create_instance_internal(const VkInstanceCreateInfo *info,
     if (!out) return VK_ERROR_INITIALIZATION_FAILED;
     *out = VK_NULL_HANDLE;
     if (!info || info->sType != VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO ||
-        !valid_object_allocator(allocator))
+        !valid_object_allocator(allocator) ||
+        (allocator && (!allocator->pfnReallocation ||
+            (!!allocator->pfnInternalAllocation != !!allocator->pfnInternalFree))))
         return VK_ERROR_INITIALIZATION_FAILED;
     const uint32_t api = info->pApplicationInfo ? info->pApplicationInfo->apiVersion : 0;
     if (api && (VK_API_VERSION_VARIANT(api) || VK_API_VERSION_MAJOR(api) != 1 ||
@@ -1160,9 +1196,10 @@ static VkResult create_instance_internal(const VkInstanceCreateInfo *info,
 
     auto *instance = new (storage) VkInstance_T{};
     set_loader_magic_value(instance);
-    set_loader_magic_value(&instance->controlled_physical);
-    instance->controlled_physical.instance = instance;
     instance->debug_utils_enabled = debug_utils_enabled;
+#ifdef _WIN32
+    InitializeSRWLock(&instance->discovery_lock);
+#endif
     instance->properties2_enabled = properties2_enabled;
     instance->device_group_creation_enabled = device_group_creation_enabled;
     if (allocator)
@@ -1197,6 +1234,11 @@ static VkResult create_instance_internal(const VkInstanceCreateInfo *info,
 #ifdef _WIN32
     // An unavailable DXGI factory leaves the instance with no WDDM candidates.
     CreateDXGIFactory1(IID_IDXGIFactory1, reinterpret_cast<void **>(&instance->factory));
+    if (instance->factory) instance->factory_generation = 1;
+#ifdef OSVGPU_ENABLE_PUBLIC_WDDM_DISCOVERY
+    instance->discovery_backend = {instance, production_adapter_at, production_probe};
+    instance->has_discovery_backend = true;
+#endif
 #endif
     if (instance->instance_debug_utils_callbacks)
         dispatch_instance_debug_utils_lifecycle(instance,
@@ -1240,6 +1282,17 @@ static VKAPI_ATTR void VKAPI_CALL destroy_instance(VkInstance instance, const Vk
         free_vulkan_object(callback, instance->allocator);
     }
 #ifdef _WIN32
+    AcquireSRWLockExclusive(&instance->discovery_lock);
+    instance->has_discovery_backend.store(false, std::memory_order_release);
+    for (uint32_t i = 0; i < instance->physical_count; ++i)
+        free_vulkan_object(instance->physical_devices[i], instance->allocator);
+    if (instance->physical_devices) {
+        if (instance->allocator.pfnFree)
+            instance->allocator.pfnFree(instance->allocator.pUserData, instance->physical_devices);
+        else
+            std::free(instance->physical_devices);
+    }
+    ReleaseSRWLockExclusive(&instance->discovery_lock);
     if (instance->factory)
         instance->factory->Release();
 #endif
@@ -1251,13 +1304,23 @@ static VKAPI_ATTR void VKAPI_CALL destroy_instance(VkInstance instance, const Vk
         std::free(instance);
 }
 
+#if defined(OSVGPU_WDDM_FIXTURE) || defined(OSVGPU_ENABLE_PUBLIC_WDDM_DISCOVERY)
+static VkResult discover_instance_adapters(VkInstance instance);
+static VkPhysicalDevice active_physical_at(VkInstance instance, uint32_t ordinal);
+#endif
+
 static VKAPI_ATTR VkResult VKAPI_CALL enumerate_physical_devices(
     VkInstance instance, uint32_t *count, VkPhysicalDevice *devices)
 {
     if (!instance || !count)
         return VK_ERROR_INITIALIZATION_FAILED;
-#if defined(_WIN32) && defined(OSVGPU_WDDM_FIXTURE)
-    const uint32_t available = instance->tooling_info_available ? 1u : 0u;
+    const uint32_t capacity = devices ? *count : 0;
+#if defined(_WIN32) && (defined(OSVGPU_WDDM_FIXTURE) || defined(OSVGPU_ENABLE_PUBLIC_WDDM_DISCOVERY))
+    discovery_lock_guard guard(instance->discovery_lock);
+    *count = 0;
+    const VkResult discovery = discover_instance_adapters(instance);
+    if (discovery != VK_SUCCESS) return discovery;
+    const uint32_t available = instance->active_physical_count;
 #else
     const uint32_t available = 0;
 #endif
@@ -1265,11 +1328,10 @@ static VKAPI_ATTR VkResult VKAPI_CALL enumerate_physical_devices(
         *count = available;
         return VK_SUCCESS;
     }
-    const uint32_t capacity = *count;
     const uint32_t written = capacity < available ? capacity : available;
-#if defined(_WIN32) && defined(OSVGPU_WDDM_FIXTURE)
-    if (written)
-        devices[0] = &instance->controlled_physical;
+#if defined(_WIN32) && (defined(OSVGPU_WDDM_FIXTURE) || defined(OSVGPU_ENABLE_PUBLIC_WDDM_DISCOVERY))
+    for (uint32_t i = 0; i < written; ++i)
+        devices[i] = active_physical_at(instance, i);
 #endif
     *count = written;
     return written < available ? VK_INCOMPLETE : VK_SUCCESS;
@@ -1280,8 +1342,13 @@ static VKAPI_ATTR VkResult VKAPI_CALL enumerate_physical_device_groups(
 {
     if (!instance || !count)
         return VK_ERROR_INITIALIZATION_FAILED;
-#if defined(_WIN32) && defined(OSVGPU_WDDM_FIXTURE)
-    const uint32_t available = instance->tooling_info_available ? 1u : 0u;
+    const uint32_t capacity = groups ? *count : 0;
+#if defined(_WIN32) && (defined(OSVGPU_WDDM_FIXTURE) || defined(OSVGPU_ENABLE_PUBLIC_WDDM_DISCOVERY))
+    discovery_lock_guard guard(instance->discovery_lock);
+    *count = 0;
+    const VkResult discovery = discover_instance_adapters(instance);
+    if (discovery != VK_SUCCESS) return discovery;
+    const uint32_t available = instance->active_physical_count;
 #else
     const uint32_t available = 0;
 #endif
@@ -1289,13 +1356,14 @@ static VKAPI_ATTR VkResult VKAPI_CALL enumerate_physical_device_groups(
         *count = available;
         return VK_SUCCESS;
     }
-    const uint32_t capacity = *count;
     const uint32_t written = capacity < available ? capacity : available;
-#if defined(_WIN32) && defined(OSVGPU_WDDM_FIXTURE)
+#if defined(_WIN32) && (defined(OSVGPU_WDDM_FIXTURE) || defined(OSVGPU_ENABLE_PUBLIC_WDDM_DISCOVERY))
     if (written) {
-        groups[0].physicalDeviceCount = 1;
-        groups[0].physicalDevices[0] = &instance->controlled_physical;
-        groups[0].subsetAllocation = VK_FALSE;
+        for (uint32_t i = 0; i < written; ++i) {
+            groups[i].physicalDeviceCount = 1;
+            groups[i].physicalDevices[0] = active_physical_at(instance, i);
+            groups[i].subsetAllocation = VK_FALSE;
+        }
     }
 #endif
     *count = written;
@@ -1306,7 +1374,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL get_tool_properties(
     VkPhysicalDevice physical, uint32_t *count, VkPhysicalDeviceToolProperties *properties)
 {
     if (!physical || !physical->instance || !physical->instance->properties2_enabled ||
-        !physical->instance->tooling_info_available || !count)
+        !physical->instance->tooling_info_available.load(std::memory_order_acquire) || !count)
         return VK_ERROR_INITIALIZATION_FAILED;
     // No tools are injected by this ICD. For a valid device the list is empty.
     *count = 0;
@@ -1334,6 +1402,66 @@ static IDXGIAdapter1 *find_wddm_candidate(IDXGIFactory1 *factory, LUID luid)
 }
 #endif
 
+#ifdef OSVGPU_ENABLE_PUBLIC_WDDM_DISCOVERY
+static bool refresh_production_factory(VkInstance instance)
+{
+    if (instance->factory && instance->factory->IsCurrent()) return true;
+    if (instance->factory) {
+        instance->factory->Release();
+        instance->factory = nullptr;
+    }
+    if (FAILED(CreateDXGIFactory1(IID_IDXGIFactory1,
+            reinterpret_cast<void **>(&instance->factory))) || !instance->factory)
+        return false;
+    if (++instance->factory_generation == 0) ++instance->factory_generation;
+    return true;
+}
+
+static bool production_adapter_at(void *context, uint32_t index, LUID *luid,
+    bool *candidate, bool *failed)
+{
+    if (!context || !luid || !candidate || !failed) return false;
+    *failed = false;
+    auto *instance = static_cast<VkInstance>(context);
+    if (!refresh_production_factory(instance)) { *failed = true; return false; }
+    if (!index)
+        instance->factory_scan_generation = instance->factory_generation;
+    else if (instance->factory_scan_generation != instance->factory_generation) {
+        *failed = true;
+        return false;
+    }
+    IDXGIAdapter1 *adapter = nullptr;
+    const HRESULT enumeration = instance->factory->EnumAdapters1(index, &adapter);
+    if (enumeration == DXGI_ERROR_NOT_FOUND) return false;
+    if (enumeration != S_OK) {
+        *failed = true;
+        return false;
+    }
+    if (!adapter) { *failed = true; return false; }
+    DXGI_ADAPTER_DESC1 desc{};
+    const HRESULT status = adapter->GetDesc1(&desc);
+    adapter->Release();
+    if (FAILED(status)) {
+        *luid = {};
+        *candidate = false;
+        return true;
+    }
+    *luid = desc.AdapterLuid;
+    *candidate = osvgpu_wddm_candidate(desc, *luid);
+    return true;
+}
+
+static NTSTATUS production_probe(void *context, LUID luid)
+{
+    if (!context) return STATUS_INVALID_PARAMETER;
+    auto *instance = static_cast<VkInstance>(context);
+    if (!refresh_production_factory(instance)) return STATUS_NOT_SUPPORTED;
+    // The private probe rechecks the same real DXGI adapter identity before it
+    // opens KMT, then verifies WDDM queue copy execution and CPU readback.
+    return osvgpu_vulkan_probe_wddm(instance, luid);
+}
+#endif
+
 // Keep pending cleanup independent of the Vulkan instance used to start it.
 static SRWLOCK wddm_probe_lock = SRWLOCK_INIT;
 static osvgpu_wddm_probe_state wddm_probe_state{};
@@ -1341,6 +1469,183 @@ static osvgpu_wddm_probe_state wddm_probe_state{};
 #ifdef OSVGPU_WDDM_FIXTURE
 extern bool fixture_wddm_candidate(LUID);
 extern const osvgpu_wddm_calls fixture_wddm_calls;
+#endif
+
+#if defined(OSVGPU_WDDM_FIXTURE) || defined(OSVGPU_ENABLE_PUBLIC_WDDM_DISCOVERY)
+static VkPhysicalDevice active_physical_at(VkInstance instance, uint32_t ordinal)
+{
+    for (uint32_t i = 0; i < instance->physical_count; ++i) {
+        auto *physical = instance->physical_devices[i];
+        if (physical->seen_generation != instance->adapter_generation) continue;
+        if (!ordinal--) return physical;
+    }
+    return VK_NULL_HANDLE;
+}
+
+struct adapter_scan_transaction {
+    VkPhysicalDevice_T **original_devices;
+    uint32_t original_capacity;
+    uint32_t original_count;
+};
+
+static void free_physical_device_array(VkInstance instance,
+    VkPhysicalDevice_T **devices)
+{
+    if (!devices) return;
+    if (instance->allocator.pfnFree)
+        instance->allocator.pfnFree(instance->allocator.pUserData, devices);
+    else
+        std::free(devices);
+}
+
+static VkResult add_discovered_luid(VkInstance instance, LUID luid,
+    uint64_t generation, uint64_t previous_generation,
+    const adapter_scan_transaction &transaction)
+{
+    VkPhysicalDevice_T *known = nullptr;
+    for (uint32_t i = 0; i < instance->physical_count; ++i) {
+        auto *physical = instance->physical_devices[i];
+        if (physical->luid.LowPart == luid.LowPart &&
+            physical->luid.HighPart == luid.HighPart) {
+            known = physical;
+            break;
+        }
+    }
+    if (known && known->pending_generation == generation) return VK_SUCCESS;
+    if (known && previous_generation &&
+        known->seen_generation == previous_generation) {
+        known->pending_generation = generation;
+        return VK_SUCCESS;
+    }
+    if (!instance->has_discovery_backend.load(std::memory_order_acquire) ||
+        !instance->discovery_backend.probe ||
+        instance->discovery_backend.probe(instance->discovery_backend.context, luid) != STATUS_SUCCESS)
+        return VK_NOT_READY;
+    if (known) {
+        known->pending_generation = generation;
+        return VK_SUCCESS;
+    }
+
+    if (instance->physical_count == instance->physical_capacity) {
+        if (instance->physical_capacity > std::numeric_limits<uint32_t>::max() / 2)
+            return VK_ERROR_OUT_OF_HOST_MEMORY;
+        const uint32_t next_capacity = instance->physical_capacity
+            ? instance->physical_capacity * 2 : 4;
+        if (next_capacity > std::numeric_limits<size_t>::max() / sizeof(*instance->physical_devices))
+            return VK_ERROR_OUT_OF_HOST_MEMORY;
+        const size_t bytes = static_cast<size_t>(next_capacity) * sizeof(*instance->physical_devices);
+        auto **next = static_cast<VkPhysicalDevice_T **>(instance->allocator.pfnAllocation
+            ? instance->allocator.pfnAllocation(instance->allocator.pUserData, bytes,
+                alignof(VkPhysicalDevice_T *), VK_SYSTEM_ALLOCATION_SCOPE_INSTANCE)
+            : std::malloc(bytes));
+        if (!next) return VK_ERROR_OUT_OF_HOST_MEMORY;
+        if (instance->physical_count)
+            std::memcpy(next, instance->physical_devices,
+                static_cast<size_t>(instance->physical_count) * sizeof(*next));
+        if (instance->physical_devices != transaction.original_devices)
+            free_physical_device_array(instance, instance->physical_devices);
+        instance->physical_devices = next;
+        instance->physical_capacity = next_capacity;
+    }
+
+    const VkAllocationCallbacks *const allocator = instance->allocator.pfnAllocation
+        ? &instance->allocator : nullptr;
+    auto *physical = allocate_vulkan_object<VkPhysicalDevice_T>(
+        allocator, VK_SYSTEM_ALLOCATION_SCOPE_INSTANCE);
+    if (!physical) return VK_ERROR_OUT_OF_HOST_MEMORY;
+    set_loader_magic_value(physical);
+    physical->instance = instance;
+    physical->luid = luid;
+    physical->pending_generation = generation;
+    instance->physical_devices[instance->physical_count++] = physical;
+    return VK_SUCCESS;
+}
+
+static void rollback_adapter_scan(VkInstance instance,
+    const adapter_scan_transaction &transaction, uint64_t generation)
+{
+    for (uint32_t i = 0; i < transaction.original_count; ++i) {
+        auto *physical = instance->physical_devices[i];
+        if (physical->pending_generation == generation)
+            physical->pending_generation = 0;
+    }
+    for (uint32_t i = transaction.original_count; i < instance->physical_count; ++i)
+        free_vulkan_object(instance->physical_devices[i], instance->allocator);
+    instance->physical_count = transaction.original_count;
+    if (instance->physical_devices != transaction.original_devices) {
+        free_physical_device_array(instance, instance->physical_devices);
+        instance->physical_devices = transaction.original_devices;
+        instance->physical_capacity = transaction.original_capacity;
+    }
+}
+
+static VkResult discover_instance_adapters(VkInstance instance)
+{
+    const uint64_t previous_generation = instance->adapter_generation;
+    if (previous_generation == std::numeric_limits<uint64_t>::max())
+        return VK_ERROR_INITIALIZATION_FAILED;
+    const uint64_t generation = previous_generation + 1;
+    const adapter_scan_transaction transaction{
+        instance->physical_devices, instance->physical_capacity, instance->physical_count};
+    if (!instance->has_discovery_backend.load(std::memory_order_acquire) ||
+        !instance->discovery_backend.adapter_at) {
+        instance->adapter_generation = generation;
+        instance->active_physical_count = 0;
+        return VK_SUCCESS;
+    }
+    for (uint32_t index = 0;; ++index) {
+        LUID luid{};
+        bool candidate = false;
+        bool failed = false;
+        if (!instance->discovery_backend.adapter_at(instance->discovery_backend.context,
+                index, &luid, &candidate, &failed)) {
+            if (failed) {
+                rollback_adapter_scan(instance, transaction, generation);
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
+            break;
+        }
+        if (candidate) {
+            const VkResult result = add_discovered_luid(
+                instance, luid, generation, previous_generation, transaction);
+            if (result == VK_ERROR_OUT_OF_HOST_MEMORY) {
+                rollback_adapter_scan(instance, transaction, generation);
+                return result;
+            }
+        }
+        if (index == std::numeric_limits<uint32_t>::max()) break;
+    }
+#ifdef OSVGPU_ENABLE_PUBLIC_WDDM_DISCOVERY
+    // IsCurrent becomes false when DXGI's adapter topology changes. Do not
+    // publish a mixed scan; the next enumeration recreates and rescans.
+    if (instance->factory && !instance->factory->IsCurrent())
+    {
+        rollback_adapter_scan(instance, transaction, generation);
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+#endif
+    bool any_published = false;
+    for (uint32_t i = 0; i < instance->physical_count; ++i) {
+        auto *physical = instance->physical_devices[i];
+        if (physical->pending_generation == generation) {
+            physical->seen_generation = generation;
+            physical->pending_generation = 0;
+            physical->published.store(true, std::memory_order_release);
+        }
+        if (physical->published.load(std::memory_order_acquire))
+            any_published = true;
+    }
+    instance->adapter_generation = generation;
+    instance->active_physical_count = 0;
+    for (uint32_t i = 0; i < instance->physical_count; ++i)
+        if (instance->physical_devices[i]->seen_generation == generation)
+            ++instance->active_physical_count;
+    if (any_published)
+        instance->tooling_info_available.store(true, std::memory_order_release);
+    if (instance->physical_devices != transaction.original_devices)
+        free_physical_device_array(instance, transaction.original_devices);
+    return VK_SUCCESS;
+}
 #endif
 
 // Private qualification entry. It is deliberately outside Vulkan dispatch.
@@ -1391,20 +1696,23 @@ vk_icdEnumerateAdapterPhysicalDevices(VkInstance instance, LUID luid,
                                      uint32_t *count, VkPhysicalDevice *devices)
 {
     if (!instance || !count) return VK_ERROR_INITIALIZATION_FAILED;
-    const uint32_t capacity = *count;
+    discovery_lock_guard guard(instance->discovery_lock);
+    const uint32_t capacity = devices ? *count : 0;
     *count = 0;
-#ifdef OSVGPU_WDDM_FIXTURE
-    if (!fixture_wddm_candidate(luid)) return VK_SUCCESS;
-    // Publish the controlled fixture only after its WDDM copy probe succeeds.
-    osvgpu_wddm_probe_state probe{};
-    if (osvgpu_probe_wddm_queue(luid, probe, transfer_calls()) != STATUS_SUCCESS)
+#if defined(OSVGPU_WDDM_FIXTURE) || defined(OSVGPU_ENABLE_PUBLIC_WDDM_DISCOVERY)
+    const VkResult discovery = discover_instance_adapters(instance);
+    if (discovery != VK_SUCCESS) return discovery;
+    for (uint32_t i = 0; i < instance->physical_count; ++i) {
+        const auto *known = instance->physical_devices[i];
+        if (known->seen_generation != instance->adapter_generation ||
+            known->luid.LowPart != luid.LowPart || known->luid.HighPart != luid.HighPart)
+            continue;
+        if (!devices) { *count = 1; return VK_SUCCESS; }
+        if (!capacity) return VK_INCOMPLETE;
+        devices[0] = instance->physical_devices[i];
+        *count = 1;
         return VK_SUCCESS;
-    instance->controlled_physical.luid = luid;
-    instance->tooling_info_available = true;
-    if (!devices) { *count = 1; return VK_SUCCESS; }
-    if (!capacity) return VK_INCOMPLETE;
-    devices[0] = &instance->controlled_physical;
-    *count = 1;
+    }
     return VK_SUCCESS;
 #else
     (void)capacity;
@@ -1413,6 +1721,23 @@ vk_icdEnumerateAdapterPhysicalDevices(VkInstance instance, LUID luid,
         candidate->Release();
     return enumerate_physical_devices(instance, count, devices);
 #endif
+}
+#endif
+
+#ifdef OSVGPU_WDDM_FIXTURE
+extern "C" ICD_EXPORT void WINAPI osvgpu_vulkan_set_discovery_backend(
+    VkInstance instance, const osvgpu_vulkan_discovery_backend *backend)
+{
+    if (!instance) return;
+    AcquireSRWLockExclusive(&instance->discovery_lock);
+    if (backend) {
+        instance->discovery_backend = *backend;
+        instance->has_discovery_backend.store(true, std::memory_order_release);
+    } else {
+        instance->has_discovery_backend.store(false, std::memory_order_release);
+        instance->discovery_backend = {};
+    }
+    ReleaseSRWLockExclusive(&instance->discovery_lock);
 }
 #endif
 
@@ -1428,7 +1753,7 @@ static VKAPI_ATTR void VKAPI_CALL get_properties(VkPhysicalDevice physical, VkPh
     *out = {};
 #ifdef _WIN32
     if (physical && physical->instance &&
-        physical == &physical->instance->controlled_physical) {
+        owns_physical(physical)) {
         out->apiVersion = VK_API_VERSION_1_0;
         out->driverVersion = 1;
         out->vendorID = 0x10de;
@@ -1486,7 +1811,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL get_image_format_properties(
     const VkImageUsageFlags transfer_usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
         VK_IMAGE_USAGE_TRANSFER_DST_BIT;
     if (!physical || !physical->instance ||
-        physical != &physical->instance->controlled_physical ||
+        !owns_physical(physical) ||
         format != VK_FORMAT_R8_UNORM ||
         (type != VK_IMAGE_TYPE_1D && type != VK_IMAGE_TYPE_2D) ||
         tiling != VK_IMAGE_TILING_LINEAR || !usage || (usage & ~transfer_usage) || flags)
@@ -1504,8 +1829,8 @@ static VKAPI_ATTR VkResult VKAPI_CALL get_image_format_properties(
 static VKAPI_ATTR void VKAPI_CALL get_queue_family_properties(
     VkPhysicalDevice physical, uint32_t *count, VkQueueFamilyProperties *out)
 {
-#if defined(_WIN32) && defined(OSVGPU_WDDM_FIXTURE)
-    if (physical && physical == &physical->instance->controlled_physical) {
+#if defined(_WIN32) && (defined(OSVGPU_WDDM_FIXTURE) || defined(OSVGPU_ENABLE_PUBLIC_WDDM_DISCOVERY))
+    if (owns_physical(physical)) {
         if (!out) { *count = 1; return; }
         if (!*count) return;
         out[0] = {};
@@ -1527,7 +1852,7 @@ static VKAPI_ATTR void VKAPI_CALL get_memory_properties(
     *out = {};
 #ifdef _WIN32
     if (physical && physical->instance &&
-        physical == &physical->instance->controlled_physical) {
+        owns_physical(physical)) {
         out->memoryTypeCount = 1;
         out->memoryTypes[0].propertyFlags = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
             VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
@@ -5209,7 +5534,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL create_device(
     *out = VK_NULL_HANDLE;
 #ifdef _WIN32
     if (!physical || !physical->instance ||
-        physical != &physical->instance->controlled_physical ||
+        !owns_physical(physical) ||
         !info || info->sType != VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO || info->pNext ||
         info->flags || info->enabledLayerCount ||
         info->queueCreateInfoCount != 1 || !info->pQueueCreateInfos ||
@@ -5514,7 +5839,8 @@ vk_icdGetPhysicalDeviceProcAddr(VkInstance instance, const char *name)
     }
     // VK_EXT_tooling_info is a device extension. Its physical-device command is
     // eligible only after a device supporting it is enumerated and properties2 is enabled.
-    if (instance->properties2_enabled && instance->tooling_info_available)
+    if (instance->properties2_enabled &&
+        instance->tooling_info_available.load(std::memory_order_acquire))
         PDPROC(vkGetPhysicalDeviceToolPropertiesEXT, get_tool_properties);
 #undef PDPROC
     return nullptr;

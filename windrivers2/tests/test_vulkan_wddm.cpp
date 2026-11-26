@@ -11,6 +11,7 @@
 #include <vulkan/vk_icd.h>
 
 #include <cassert>
+#include <atomic>
 #include <cstdint>
 #include <cstdlib>
 #include <cstdio>
@@ -46,6 +47,26 @@ extern "C" bool WINAPI osvgpu_vulkan_fixture_copy_debug_utils_object_tag(
 extern "C" bool osvgpu_vulkan_fixture_device_lock_available(VkDevice);
 
 static constexpr LUID luid{0x12ab3456, -37};
+static constexpr LUID second_luid{0x12ab4567, -37};
+static bool fixture_multi_adapter;
+static bool fixture_hide_second_adapter;
+static bool fixture_fail_first_probe;
+static bool fixture_fail_second_probe;
+static bool fixture_distinct_discovery_luids;
+static bool fixture_fail_after_distinct_luid;
+static uint32_t fixture_distinct_discovery_luid_index;
+static uint32_t fixture_distinct_discovery_success_luid;
+static uint32_t fixture_discovery_probe_calls;
+static D3DKMT_HANDLE fixture_adapter_handle = 11;
+static D3DKMT_HANDLE fixture_device_handle = 22;
+static D3DKMT_HANDLE fixture_context_handle = 33;
+static uint32_t fixture_discovery_failure_index = ~uint32_t(0);
+static uint32_t fixture_discovery_adapter_calls;
+static void discovery_checkpoint(const char *name)
+{
+    std::fprintf(stderr, "DISCOVERY CHECKPOINT: %s\n", name);
+    std::fflush(stderr);
+}
 static std::string trace;
 static char fail;
 static char invalid_teardown;
@@ -546,17 +567,24 @@ static const uint32_t shader_module_fixture[] = {
 static NTSTATUS APIENTRY open_adapter(const D3DKMT_OPENADAPTERFROMLUID *args)
 {
     trace += 'A';
-    assert(args->AdapterLuid.LowPart == luid.LowPart && args->AdapterLuid.HighPart == luid.HighPart);
+    const bool second = fixture_multi_adapter &&
+        args->AdapterLuid.LowPart == second_luid.LowPart &&
+        args->AdapterLuid.HighPart == second_luid.HighPart;
+    assert((second || (args->AdapterLuid.LowPart == luid.LowPart &&
+        args->AdapterLuid.HighPart == luid.HighPart)));
+    fixture_adapter_handle = second ? 111 : 11;
+    fixture_device_handle = second ? 222 : 22;
+    fixture_context_handle = second ? 333 : 33;
     assert(args->hAdapter == 0);
     if (missing_handle != 'A')
-        const_cast<D3DKMT_OPENADAPTERFROMLUID *>(args)->hAdapter = 11;
+        const_cast<D3DKMT_OPENADAPTERFROMLUID *>(args)->hAdapter = fixture_adapter_handle;
     return fail == 'A' ? STATUS_ACCESS_DENIED : STATUS_SUCCESS;
 }
 
 static NTSTATUS APIENTRY query_adapter(const D3DKMT_QUERYADAPTERINFO *args)
 {
     trace += 'Q';
-    assert(args->hAdapter == 11 && args->Type == KMTQAITYPE_UMDRIVERPRIVATE);
+    assert(args->hAdapter == fixture_adapter_handle && args->Type == KMTQAITYPE_UMDRIVERPRIVATE);
     assert(args->PrivateDriverDataSize == sizeof(osvgpu_umd_adapter_info));
     auto *info = static_cast<osvgpu_umd_adapter_info *>(args->pPrivateDriverData);
     assert(info && !info->magic && !info->features);
@@ -571,22 +599,22 @@ static NTSTATUS APIENTRY query_adapter(const D3DKMT_QUERYADAPTERINFO *args)
 static NTSTATUS APIENTRY create_device(D3DKMT_CREATEDEVICE *args)
 {
     trace += 'D';
-    assert(args->hAdapter == 11 && args->hDevice == 0);
+    assert(args->hAdapter == fixture_adapter_handle && args->hDevice == 0);
     assert(!args->Flags.LegacyMode && !args->Flags.DisableGpuTimeout);
     if (missing_handle != 'D')
-        args->hDevice = 22;
+        args->hDevice = fixture_device_handle;
     return fail == 'D' ? STATUS_ACCESS_DENIED : STATUS_SUCCESS;
 }
 
 static NTSTATUS APIENTRY create_context(D3DKMT_CREATECONTEXT *args)
 {
     trace += 'C';
-    assert(args->hDevice == 22 && args->hContext == 0);
+    assert(args->hDevice == fixture_device_handle && args->hContext == 0);
     assert(args->ClientHint == D3DKMT_CLIENTHINT_VULKAN);
     assert(args->NodeOrdinal == 0 && args->EngineAffinity == 0 && args->Flags.Value == 0);
     assert(!args->pPrivateDriverData && !args->PrivateDriverDataSize);
     if (missing_handle != 'C')
-        args->hContext = 33;
+        args->hContext = fixture_context_handle;
     active_command = &command;
     active_refs = refs;
     render_round = 0;
@@ -610,7 +638,7 @@ static NTSTATUS APIENTRY create_allocation(D3DKMT_CREATEALLOCATION *args)
 {
     if (buffer_api_mode) {
         trace += 'B';
-        assert(args->hDevice == 22 && args->NumAllocations == 1 && api_resource_count < 64);
+        assert(args->hDevice == fixture_device_handle && args->NumAllocations == 1 && api_resource_count < 64);
         assert(!args->Flags.CreateResource && !args->Flags.CreateShared && !args->hResource);
         auto &info = args->pAllocationInfo[0];
         const auto *desc = static_cast<const osvgpu_umd_resource_desc *>(info.pPrivateDriverData);
@@ -636,7 +664,7 @@ static NTSTATUS APIENTRY create_allocation(D3DKMT_CREATEALLOCATION *args)
     const bool second = trace.back() == 'S';
     const char step = second ? 'T' : 'S';
     trace += step;
-    assert(args->hDevice == 22 && args->NumAllocations == 1);
+    assert(args->hDevice == fixture_device_handle && args->NumAllocations == 1);
     assert(!args->Flags.CreateResource && !args->Flags.CreateShared && !args->hResource);
     auto &info = args->pAllocationInfo[0];
     const auto *desc = static_cast<const osvgpu_umd_resource_desc *>(info.pPrivateDriverData);
@@ -659,7 +687,7 @@ static NTSTATUS APIENTRY create_allocation(D3DKMT_CREATEALLOCATION *args)
 
 static NTSTATUS APIENTRY destroy_allocation(const D3DKMT_DESTROYALLOCATION2 *args)
 {
-    assert(args->hDevice == 22 && args->AllocationCount == 1 && !args->hResource);
+    assert(args->hDevice == fixture_device_handle && args->AllocationCount == 1 && !args->hResource);
     const auto allocation = *args->phAllocationList;
     if (buffer_api_mode) {
         trace += 'b';
@@ -687,7 +715,7 @@ static NTSTATUS APIENTRY destroy_allocation(const D3DKMT_DESTROYALLOCATION2 *arg
 static NTSTATUS APIENTRY destroy_context(const D3DKMT_DESTROYCONTEXT *args)
 {
     trace += 'c';
-    assert(args->hContext == 33);
+    assert(args->hContext == fixture_context_handle);
     if (invalid_teardown == 'c')
         return STATUS_INVALID_HANDLE;
     return fail == 'c' ? STATUS_ACCESS_DENIED : STATUS_SUCCESS;
@@ -696,7 +724,7 @@ static NTSTATUS APIENTRY destroy_context(const D3DKMT_DESTROYCONTEXT *args)
 static NTSTATUS APIENTRY destroy_device(const D3DKMT_DESTROYDEVICE *args)
 {
     trace += 'd';
-    assert(args->hDevice == 22);
+    assert(args->hDevice == fixture_device_handle);
     if (invalid_teardown == 'd')
         return STATUS_INVALID_HANDLE;
     return fail == 'd' || fail_cleanup ? STATUS_DEVICE_BUSY : STATUS_SUCCESS;
@@ -705,7 +733,7 @@ static NTSTATUS APIENTRY destroy_device(const D3DKMT_DESTROYDEVICE *args)
 static NTSTATUS APIENTRY close_adapter(const D3DKMT_CLOSEADAPTER *args)
 {
     trace += 'a';
-    assert(args->hAdapter == 11);
+    assert(args->hAdapter == fixture_adapter_handle);
     if (invalid_teardown == 'a')
         return STATUS_INVALID_HANDLE;
     return fail == 'a' || fail_cleanup ? STATUS_DEVICE_BUSY : STATUS_SUCCESS;
@@ -714,7 +742,7 @@ static NTSTATUS APIENTRY close_adapter(const D3DKMT_CLOSEADAPTER *args)
 static NTSTATUS APIENTRY render(D3DKMT_RENDER *args)
 {
     trace += 'R';
-    assert(args->hContext == 33 && args->AllocationCount == 2 && !args->PatchLocationCount);
+    assert(args->hContext == fixture_context_handle && args->AllocationCount == 2 && !args->PatchLocationCount);
     const D3DKMT_RENDERFLAGS flags{};
     assert(!std::memcmp(&args->Flags, &flags, sizeof(flags)));
     assert(!args->CommandOffset && args->CommandLength == sizeof(command));
@@ -782,7 +810,7 @@ static NTSTATUS APIENTRY signal(const D3DKMT_SIGNALSYNCHRONIZATIONOBJECTFROMGPU2
 {
     trace += 'F';
     assert(!args->ObjectCount && !args->ObjectHandleArray && args->BroadcastContextCount == 1);
-    assert(args->BroadcastContextArray && *args->BroadcastContextArray == 33);
+    assert(args->BroadcastContextArray && *args->BroadcastContextArray == fixture_context_handle);
     assert(args->Flags.EnqueueCpuEvent && !args->Flags.SignalAtSubmission && args->CpuEventHandle);
     if (fail == 'F')
         return STATUS_NOT_SUPPORTED;
@@ -795,7 +823,7 @@ static NTSTATUS APIENTRY signal(const D3DKMT_SIGNALSYNCHRONIZATIONOBJECTFROMGPU2
 static NTSTATUS APIENTRY lock(D3DKMT_LOCK *args)
 {
     trace += 'L';
-    assert(args->hDevice == 22 && args->hAllocation == 45);
+    assert(args->hDevice == fixture_device_handle && args->hAllocation == 45);
     assert(args->Flags.ReadOnly && args->Flags.LockEntire && !args->Flags.IgnoreSync);
     if (fail == 'L')
         return STATUS_ACCESS_DENIED;
@@ -810,7 +838,7 @@ static NTSTATUS APIENTRY lock(D3DKMT_LOCK *args)
 static NTSTATUS APIENTRY unlock(const D3DKMT_UNLOCK *args)
 {
     trace += 'U';
-    assert(args->hDevice == 22 && args->NumAllocations == 1 && *args->phAllocations == 45);
+    assert(args->hDevice == fixture_device_handle && args->NumAllocations == 1 && *args->phAllocations == 45);
     check_backing(0, MEM_COMMIT);
     check_backing(1, MEM_COMMIT);
     return fail == 'U' ? STATUS_DEVICE_BUSY : STATUS_SUCCESS;
@@ -822,7 +850,202 @@ extern const osvgpu_wddm_calls fixture_wddm_calls{open_adapter, query_adapter, c
 
 bool fixture_wddm_candidate(LUID candidate)
 {
-    return candidate.LowPart == luid.LowPart && candidate.HighPart == luid.HighPart;
+    return (candidate.LowPart == luid.LowPart && candidate.HighPart == luid.HighPart) ||
+        (fixture_multi_adapter && candidate.LowPart == second_luid.LowPart &&
+         candidate.HighPart == second_luid.HighPart);
+}
+
+bool fixture_wddm_adapter_at(uint32_t index, LUID *out, bool *candidate)
+{
+    if (!fixture_multi_adapter) {
+        if (index) return false;
+        *out = luid;
+        *candidate = true;
+        return true;
+    }
+    if (!index) {
+        *out = luid;
+        *candidate = true;
+        return true;
+    }
+    if (index < 11) {
+        *out = {0x30000000u + index, 42};
+        *candidate = false;
+        return true;
+    }
+    if (index == 11) {
+        if (fixture_hide_second_adapter) return false;
+        *out = second_luid;
+        *candidate = true;
+        return true;
+    }
+    return false;
+}
+
+bool fixture_wddm_probe_enabled(LUID candidate)
+{
+    const bool first = candidate.LowPart == luid.LowPart && candidate.HighPart == luid.HighPart;
+    const bool second = candidate.LowPart == second_luid.LowPart &&
+        candidate.HighPart == second_luid.HighPart;
+    return !(fixture_fail_first_probe && first) && !(fixture_fail_second_probe && second);
+}
+
+static bool discovery_adapter_at(void *, uint32_t index, LUID *out, bool *candidate,
+    bool *failed)
+{
+    ++fixture_discovery_adapter_calls;
+    *failed = false;
+    if (fixture_distinct_discovery_luids) {
+        if (!index) {
+            const uint32_t low_part = fixture_fail_after_distinct_luid
+                ? 0x70000000u + fixture_distinct_discovery_luid_index++
+                : fixture_distinct_discovery_success_luid;
+            *out = {low_part, 77};
+            *candidate = true;
+            return true;
+        }
+        if (index == 1 && fixture_fail_after_distinct_luid) {
+            *failed = true;
+            return false;
+        }
+        return false;
+    }
+    if (index == fixture_discovery_failure_index) {
+        *failed = true;
+        return false;
+    }
+    return fixture_wddm_adapter_at(index, out, candidate);
+}
+
+static NTSTATUS discovery_probe(void *, LUID candidate)
+{
+    ++fixture_discovery_probe_calls;
+    if (fixture_distinct_discovery_luids && candidate.HighPart == 77 &&
+        candidate.LowPart >= 0x70000000u)
+        return STATUS_SUCCESS; // Discovery-only synthetic probe; no WDDM/GPU claim.
+    if (!fixture_wddm_candidate(candidate) || !fixture_wddm_probe_enabled(candidate))
+        return STATUS_NOT_SUPPORTED;
+    osvgpu_wddm_probe_state probe{};
+    return osvgpu_probe_wddm_queue(candidate, probe, fixture_wddm_calls);
+}
+
+static const osvgpu_vulkan_discovery_backend fixture_discovery_backend{
+    nullptr, discovery_adapter_at, discovery_probe};
+
+using enumerate_luid_fn = VkResult (VKAPI_PTR *)(VkInstance, LUID, uint32_t *, VkPhysicalDevice *);
+struct discovery_thread_args {
+    VkInstance instance;
+    PFN_vkEnumeratePhysicalDevices enumerate;
+    PFN_vkEnumeratePhysicalDeviceGroupsKHR groups;
+    enumerate_luid_fn enumerate_luid;
+    LONG failed;
+    VkPhysicalDevice handles[2];
+};
+
+static DWORD WINAPI enumerate_generic_thread(void *context)
+{
+    auto *args = static_cast<discovery_thread_args *>(context);
+    discovery_checkpoint("worker generic entered");
+    for (unsigned iteration = 0; iteration < 16; ++iteration) {
+        uint32_t count = 0;
+        const VkResult status = args->enumerate(args->instance, &count, nullptr);
+        if (status != VK_SUCCESS || count != 2) {
+            std::fprintf(stderr, "DISCOVERY GENERIC FAILURE: status=%d count=%u\n", status, count);
+            std::fflush(stderr);
+            InterlockedExchange(&args->failed, 1);
+            return 0;
+        }
+        count = 2;
+        VkPhysicalDevice devices[2]{};
+        if (args->enumerate(args->instance, &count, devices) != VK_SUCCESS || count != 2 ||
+            (args->handles[0] && args->handles[0] != devices[0]) ||
+            (args->handles[1] && args->handles[1] != devices[1])) {
+            InterlockedExchange(&args->failed, 1);
+            return 0;
+        }
+        args->handles[0] = devices[0];
+        args->handles[1] = devices[1];
+    }
+    return 0;
+}
+
+static DWORD WINAPI enumerate_groups_thread(void *context)
+{
+    auto *args = static_cast<discovery_thread_args *>(context);
+    discovery_checkpoint("worker groups entered");
+    for (unsigned iteration = 0; iteration < 16; ++iteration) {
+        uint32_t count = 0;
+        const VkResult status = args->groups(args->instance, &count, nullptr);
+        if (status != VK_SUCCESS || count != 2) {
+            std::fprintf(stderr, "DISCOVERY GROUP FAILURE: status=%d count=%u\n", status, count);
+            std::fflush(stderr);
+            InterlockedExchange(&args->failed, 1);
+            return 0;
+        }
+        VkPhysicalDeviceGroupProperties groups[2]{};
+        for (auto &group : groups)
+            group.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_GROUP_PROPERTIES;
+        count = 2;
+        if (args->groups(args->instance, &count, groups) != VK_SUCCESS || count != 2 ||
+            groups[0].physicalDeviceCount != 1 || groups[1].physicalDeviceCount != 1 ||
+            (args->handles[0] && args->handles[0] != groups[0].physicalDevices[0]) ||
+            (args->handles[1] && args->handles[1] != groups[1].physicalDevices[0])) {
+            InterlockedExchange(&args->failed, 1);
+            return 0;
+        }
+        args->handles[0] = groups[0].physicalDevices[0];
+        args->handles[1] = groups[1].physicalDevices[0];
+    }
+    return 0;
+}
+
+static DWORD WINAPI enumerate_luid_thread(void *context)
+{
+    auto *args = static_cast<discovery_thread_args *>(context);
+    discovery_checkpoint("worker LUID entered");
+    for (unsigned iteration = 0; iteration < 16; ++iteration) {
+        uint32_t count = 0;
+        const VkResult status = args->enumerate_luid(args->instance, second_luid, &count, nullptr);
+        if (status != VK_SUCCESS || count != 1) {
+            std::fprintf(stderr, "DISCOVERY LUID FAILURE: status=%d count=%u\n", status, count);
+            std::fflush(stderr);
+            InterlockedExchange(&args->failed, 1);
+            return 0;
+        }
+        count = 1;
+        VkPhysicalDevice device{};
+        if (args->enumerate_luid(args->instance, second_luid, &count, &device) != VK_SUCCESS ||
+            count != 1 || !device || (args->handles[0] && args->handles[0] != device)) {
+            InterlockedExchange(&args->failed, 1);
+            return 0;
+        }
+        args->handles[0] = device;
+    }
+    return 0;
+}
+
+struct discovery_allocator_state { UINT allocations, frees, fail_at; };
+
+static void *VKAPI_CALL discovery_allocate(void *context, size_t bytes, size_t alignment,
+    VkSystemAllocationScope)
+{
+    (void)alignment;
+    auto *state = static_cast<discovery_allocator_state *>(context);
+    if (++state->allocations == state->fail_at) return nullptr;
+    return std::malloc(bytes);
+}
+
+static void *VKAPI_CALL discovery_reallocate(void *context, void *original, size_t bytes,
+    size_t alignment, VkSystemAllocationScope)
+{
+    (void)context; (void)alignment;
+    return std::realloc(original, bytes);
+}
+
+static void VKAPI_CALL discovery_free(void *context, void *memory)
+{
+    ++static_cast<discovery_allocator_state *>(context)->frees;
+    std::free(memory);
 }
 
 bool fixture_wddm_pin_module()
@@ -1790,6 +2013,7 @@ static void test_shader_module_device_allocator_inheritance(PFN_vkGetDeviceProcA
 
 static void test_shader_module_instance_allocator_inheritance(PFN_vkGetInstanceProcAddr gipa,
     PFN_vkCreateDevice create_device_api, PFN_vkDestroyDevice destroy_device_api,
+    void (WINAPI *set_backend)(VkInstance, const osvgpu_vulkan_discovery_backend *),
     const VkDeviceCreateInfo &device_info)
 {
     shader_module_allocator_state state{};
@@ -1810,11 +2034,15 @@ static void test_shader_module_instance_allocator_inheritance(PFN_vkGetInstanceP
     const auto enumerate_adapter = reinterpret_cast<VkResult (VKAPI_PTR *)(
         VkInstance, LUID, uint32_t *, VkPhysicalDevice *)>(
         gipa(VK_NULL_HANDLE, "vk_icdEnumerateAdapterPhysicalDevices"));
-    assert(enumerate_adapter);
+    assert(enumerate_adapter && set_backend);
+    set_backend(instance, &fixture_discovery_backend);
     VkPhysicalDevice physical{};
     uint32_t count = 1;
     assert(enumerate_adapter(instance, luid, &count, &physical) == VK_SUCCESS &&
         count == 1 && physical);
+    const uint32_t discovery_allocations = state.allocation_count;
+    const uint32_t discovery_frees = state.free_count;
+    assert(discovery_allocations == 3 && discovery_frees == 0);
     VkDevice device{};
     assert(create_device_api(physical, &device_info, nullptr, &device) == VK_SUCCESS && device);
     const auto gdpa = reinterpret_cast<PFN_vkGetDeviceProcAddr>(
@@ -1832,28 +2060,34 @@ static void test_shader_module_instance_allocator_inheritance(PFN_vkGetInstanceP
     VkShaderModule module{};
     state.fail_at = state.allocation_count;
     assert(create(device, &info, nullptr, &module) == VK_ERROR_OUT_OF_HOST_MEMORY && !module);
-    assert(state.allocation_count == 2 && state.free_count == 0);
+    assert(state.allocation_count == discovery_allocations + 1 &&
+        state.free_count == discovery_frees);
     state.fail_at = state.allocation_count + 1;
     assert(create(device, &info, nullptr, &module) == VK_ERROR_OUT_OF_HOST_MEMORY && !module);
-    assert(state.allocation_count == 4 && state.free_count == 1);
+    assert(state.allocation_count == discovery_allocations + 3 &&
+        state.free_count == discovery_frees + 1);
     state.fail_at = UINT32_MAX;
     assert(create(device, &info, nullptr, &module) == VK_SUCCESS && module);
-    assert(state.allocation_count == 6 && state.free_count == 1);
+    assert(state.allocation_count == discovery_allocations + 5 &&
+        state.free_count == discovery_frees + 1);
     destroy(device, module, nullptr);
-    assert(state.free_count == 3);
+    assert(state.free_count == discovery_frees + 3);
     destroy_device_api(device, nullptr);
     const auto destroy_instance = reinterpret_cast<PFN_vkDestroyInstance>(
         gipa(instance, "vkDestroyInstance"));
     assert(destroy_instance);
     destroy_instance(instance, &allocator);
-    assert(state.free_count == 4);
+    assert(state.allocation_count == discovery_allocations + 5 &&
+        state.free_count == discovery_frees + 6);
     assert_shader_module_allocations_released(state);
     std::puts("PASS Vulkan shader modules: null object allocator inherits instance callbacks through device, OOM rollback and frees");
 }
 
 static void test_public_host_events(PFN_vkGetInstanceProcAddr gipa,
     PFN_vkGetDeviceProcAddr gdpa, PFN_vkCreateDevice create_device_api,
-    PFN_vkDestroyDevice destroy_device_api, VkInstance instance,
+    PFN_vkDestroyDevice destroy_device_api,
+    void (WINAPI *set_backend)(VkInstance, const osvgpu_vulkan_discovery_backend *),
+    VkInstance instance,
     VkPhysicalDevice physical, const VkDeviceCreateInfo &device_info)
 {
     VkDevice device{};
@@ -2014,7 +2248,7 @@ static void test_public_host_events(PFN_vkGetInstanceProcAddr gipa,
     const auto enumerate_adapter = reinterpret_cast<VkResult (VKAPI_PTR *)(
         VkInstance, LUID, uint32_t *, VkPhysicalDevice *)>(
             gipa(VK_NULL_HANDLE, "vk_icdEnumerateAdapterPhysicalDevices"));
-    assert(create_instance_api && enumerate_adapter);
+    assert(create_instance_api && enumerate_adapter && set_backend);
     aligned_allocator_state inherited_instance_state{};
     VkAllocationCallbacks inherited_instance_allocator{};
     inherited_instance_allocator.pUserData = &inherited_instance_state;
@@ -2028,11 +2262,15 @@ static void test_public_host_events(PFN_vkGetInstanceProcAddr gipa,
         &inherited_instance) == VK_SUCCESS && inherited_instance &&
         inherited_instance_state.allocated == 1 &&
         inherited_instance_state.scope_allocations[VK_SYSTEM_ALLOCATION_SCOPE_INSTANCE] == 1);
+    set_backend(inherited_instance, &fixture_discovery_backend);
     uint32_t inherited_physical_count = 1;
     VkPhysicalDevice inherited_physical{};
     assert(enumerate_adapter(inherited_instance, luid, &inherited_physical_count,
         &inherited_physical) == VK_SUCCESS && inherited_physical_count == 1 &&
         inherited_physical);
+    const UINT discovery_allocations = inherited_instance_state.allocated;
+    const UINT discovery_frees = inherited_instance_state.freed;
+    assert(discovery_allocations == 3 && discovery_frees == 0);
     VkDevice instance_inherited_device{};
     assert(create_device_api(inherited_physical, &device_info, nullptr,
         &instance_inherited_device) == VK_SUCCESS && instance_inherited_device);
@@ -2058,18 +2296,24 @@ static void test_public_host_events(PFN_vkGetInstanceProcAddr gipa,
         VK_ERROR_INITIALIZATION_FAILED &&
         inherited_instance_state.freed == instance_frees_before_event + 1);
     destroy_device_api(instance_inherited_device, nullptr);
+    const UINT discovery_frees_before_instance_destroy = inherited_instance_state.freed;
+    assert(discovery_frees_before_instance_destroy == discovery_frees + 1);
     const auto destroy_instance_api = reinterpret_cast<PFN_vkDestroyInstance>(
         gipa(inherited_instance, "vkDestroyInstance"));
     assert(destroy_instance_api);
     destroy_instance_api(inherited_instance, &inherited_instance_allocator);
-    assert(inherited_instance_state.freed == instance_frees_before_event + 2);
+    assert(inherited_instance_state.allocated == discovery_allocations + 1 &&
+        inherited_instance_state.freed == discovery_frees_before_instance_destroy +
+            (discovery_allocations - discovery_frees) &&
+        inherited_instance_state.freed == inherited_instance_state.allocated);
     std::puts("PASS Vulkan host events: dispatch, unsignaled/set/reset states, idempotence, concurrent query visibility, allocator failure/compatibility, owner and device teardown");
 }
 
 static void test_public_pipeline_caches(PFN_vkGetInstanceProcAddr gipa,
     PFN_vkGetDeviceProcAddr gdpa, PFN_vkCreateDevice create_device_api,
     PFN_vkDestroyDevice destroy_device_api, VkInstance instance,
-    VkPhysicalDevice physical, const VkDeviceCreateInfo &device_info)
+    VkPhysicalDevice physical, const VkDeviceCreateInfo &device_info,
+    void (WINAPI *set_backend)(VkInstance, const osvgpu_vulkan_discovery_backend *))
 {
     VkDevice device{};
     assert(create_device_api(physical, &device_info, nullptr, &device) == VK_SUCCESS && device);
@@ -2337,6 +2581,8 @@ static void test_public_pipeline_caches(PFN_vkGetInstanceProcAddr gipa,
     VkInstance inherited_instance{};
     assert(create_instance_api(&inherited_instance_info, &instance_allocator,
         &inherited_instance) == VK_SUCCESS && inherited_instance);
+    assert(set_backend);
+    set_backend(inherited_instance, &fixture_discovery_backend);
     const auto enumerate_adapter = reinterpret_cast<VkResult (VKAPI_PTR *)(
         VkInstance, LUID, uint32_t *, VkPhysicalDevice *)>(
             gipa(VK_NULL_HANDLE, "vk_icdEnumerateAdapterPhysicalDevices"));
@@ -2346,10 +2592,13 @@ static void test_public_pipeline_caches(PFN_vkGetInstanceProcAddr gipa,
     assert(enumerate_adapter(inherited_instance, luid, &inherited_physical_count,
         &inherited_physical) == VK_SUCCESS && inherited_physical_count == 1 &&
         inherited_physical);
+    const UINT discovery_allocations = instance_allocator_state.allocated;
+    const UINT discovery_frees = instance_allocator_state.freed;
+    assert(discovery_allocations == 3 && discovery_frees == 0);
     const auto destroy_instance_api = reinterpret_cast<PFN_vkDestroyInstance>(
         gipa(inherited_instance, "vkDestroyInstance"));
-    assert(destroy_instance_api && instance_allocator_state.allocated == 1 &&
-        instance_allocator_state.freed == 0);
+    assert(destroy_instance_api && instance_allocator_state.allocated == discovery_allocations &&
+        instance_allocator_state.freed == discovery_frees);
 
     VkAllocationCallbacks inherited_device_allocator{};
     device_allocator_state inherited_device_state{};
@@ -2385,7 +2634,7 @@ static void test_public_pipeline_caches(PFN_vkGetInstanceProcAddr gipa,
         &inherited_cache) == VK_SUCCESS && inherited_cache);
     assert(inherited_device_state.allocated == 3 && inherited_device_state.freed == 0 &&
         inherited_device_state.cache_scope_allocated == 2 &&
-        instance_allocator_state.allocated == 1);
+        instance_allocator_state.allocated == discovery_allocations);
     inherited_destroy(inherited_device, inherited_cache, nullptr);
     assert(inherited_device_state.freed == 2);
     destroy_device_api(inherited_device, &inherited_device_allocator);
@@ -2398,24 +2647,31 @@ static void test_public_pipeline_caches(PFN_vkGetInstanceProcAddr gipa,
         gdpa(instance_inherited_device, "vkCreatePipelineCache"));
     inherited_destroy = reinterpret_cast<PFN_vkDestroyPipelineCache>(
         gdpa(instance_inherited_device, "vkDestroyPipelineCache"));
+    const UINT cache_allocations_before = instance_allocator_state.allocated;
+    const UINT cache_frees_before = instance_allocator_state.freed;
+    const UINT cache_scope_before = instance_allocator_state.cache_scope_allocated;
     VkPipelineCache instance_inherited_cache{};
     assert(inherited_create(instance_inherited_device, &inherited_info, nullptr,
         &instance_inherited_cache) == VK_SUCCESS && instance_inherited_cache);
-    assert(instance_allocator_state.allocated == 3 && instance_allocator_state.freed == 0 &&
-        instance_allocator_state.cache_scope_allocated == 2);
+    assert(instance_allocator_state.allocated == cache_allocations_before + 2 &&
+        instance_allocator_state.freed == cache_frees_before &&
+        instance_allocator_state.cache_scope_allocated == cache_scope_before + 2);
     inherited_destroy(instance_inherited_device, instance_inherited_cache, nullptr);
-    assert(instance_allocator_state.freed == 2);
+    assert(instance_allocator_state.freed == cache_frees_before + 2);
     destroy_device_api(instance_inherited_device, nullptr);
     destroy_instance_api(inherited_instance, &instance_allocator);
-    assert(instance_allocator_state.freed == 3);
+    assert(instance_allocator_state.freed == instance_allocator_state.allocated &&
+        instance_allocator_state.freed == discovery_allocations + 2 &&
+        discovery_frees == 0);
 
     std::puts("PASS Vulkan pipeline caches: cache-scope allocation, explicit/device/instance allocator precedence, compatible cache data, short reads, merge size, OOM and teardown");
 }
 
 static void test_public_pipeline_layouts(PFN_vkGetInstanceProcAddr gipa,
     PFN_vkGetDeviceProcAddr gdpa, PFN_vkCreateDevice create_device_api,
-    PFN_vkDestroyDevice destroy_device_api, VkInstance instance,
-    VkPhysicalDevice physical, const VkDeviceCreateInfo &device_info)
+    PFN_vkDestroyDevice destroy_device_api,
+    void (WINAPI *set_backend)(VkInstance, const osvgpu_vulkan_discovery_backend *),
+    VkInstance instance, VkPhysicalDevice physical, const VkDeviceCreateInfo &device_info)
 {
     const auto get_properties = reinterpret_cast<PFN_vkGetPhysicalDeviceProperties>(
         gipa(instance, "vkGetPhysicalDeviceProperties"));
@@ -2924,18 +3180,22 @@ static void test_public_pipeline_layouts(PFN_vkGetInstanceProcAddr gipa,
     auto enumerate_adapter = reinterpret_cast<VkResult (VKAPI_PTR *)(
         VkInstance, LUID, uint32_t *, VkPhysicalDevice *)>(
             gipa(VK_NULL_HANDLE, "vk_icdEnumerateAdapterPhysicalDevices"));
-    assert(create_instance && enumerate_adapter);
+    assert(create_instance && enumerate_adapter && set_backend);
     VkInstanceCreateInfo inherited_instance_info{};
     inherited_instance_info.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
     VkInstance inherited_instance{};
     assert(create_instance(&inherited_instance_info, &inherited_instance_allocator,
         &inherited_instance) == VK_SUCCESS && inherited_instance &&
         inherited_instance_state.allocated == 1);
+    set_backend(inherited_instance, &fixture_discovery_backend);
     uint32_t inherited_physical_count = 1;
     VkPhysicalDevice inherited_physical{};
     assert(enumerate_adapter(inherited_instance, luid, &inherited_physical_count,
         &inherited_physical) == VK_SUCCESS && inherited_physical_count == 1 &&
         inherited_physical);
+    const UINT discovery_allocations = inherited_instance_state.allocated;
+    const UINT discovery_frees = inherited_instance_state.freed;
+    assert(discovery_allocations == 3 && discovery_frees == 0);
     VkDevice instance_inherited_device{};
     assert(create_device_api(inherited_physical, &device_info, nullptr,
         &instance_inherited_device) == VK_SUCCESS && instance_inherited_device);
@@ -2970,11 +3230,16 @@ static void test_public_pipeline_layouts(PFN_vkGetInstanceProcAddr gipa,
         nullptr);
     assert(inherited_instance_state.freed == inherited_instance_frees + 5);
     destroy_device_api(instance_inherited_device, nullptr);
+    const UINT discovery_frees_before_destroy = inherited_instance_state.freed;
+    assert(discovery_frees_before_destroy == inherited_instance_frees + 5);
     auto destroy_instance = reinterpret_cast<PFN_vkDestroyInstance>(
         gipa(inherited_instance, "vkDestroyInstance"));
     assert(destroy_instance);
     destroy_instance(inherited_instance, &inherited_instance_allocator);
-    assert(inherited_instance_state.freed == inherited_instance_frees + 6);
+    assert(inherited_instance_state.allocated == discovery_allocations + 5 &&
+        inherited_instance_state.freed == discovery_frees_before_destroy +
+            (discovery_allocations - discovery_frees) &&
+        inherited_instance_state.freed == inherited_instance_state.allocated);
 
     std::puts("PASS Vulkan descriptor/pipeline layouts: dispatch, copied bindings and push ranges, early input-layout destruction, concurrent distinct-object registry mutation/snapshot, limits, validation, allocator rollback/compatibility and ownership");
 }
@@ -2982,7 +3247,9 @@ static void test_public_pipeline_layouts(PFN_vkGetInstanceProcAddr gipa,
 
 static void test_public_descriptor_pool_lifecycle(PFN_vkGetInstanceProcAddr gipa,
     PFN_vkGetDeviceProcAddr gdpa, PFN_vkCreateDevice create_device_api,
-    PFN_vkDestroyDevice destroy_device_api, VkInstance instance,
+    PFN_vkDestroyDevice destroy_device_api,
+    void (WINAPI *set_backend)(VkInstance, const osvgpu_vulkan_discovery_backend *),
+    VkInstance instance,
     VkPhysicalDevice physical, const VkDeviceCreateInfo &device_info)
 {
     const char *maintenance1[] = {VK_KHR_MAINTENANCE1_EXTENSION_NAME};
@@ -3211,6 +3478,8 @@ static void test_public_descriptor_pool_lifecycle(PFN_vkGetInstanceProcAddr gipa
     VkInstance inherited_instance{};
     assert(create_instance(&instance_info, &instance_allocator, &inherited_instance) ==
         VK_SUCCESS && inherited_instance);
+    assert(set_backend);
+    set_backend(inherited_instance, &fixture_discovery_backend);
     auto destroy_instance = reinterpret_cast<PFN_vkDestroyInstance>(
         gipa(inherited_instance, "vkDestroyInstance"));
     assert(destroy_instance);
@@ -4122,7 +4391,8 @@ static VKAPI_ATTR void VKAPI_CALL debug_utils_metadata_free(void *context, void 
     std::free(memory);
 }
 
-static void test_debug_utils_object_metadata(PFN_vkGetInstanceProcAddr gipa)
+static void test_debug_utils_object_metadata(PFN_vkGetInstanceProcAddr gipa,
+    void (WINAPI *set_backend)(VkInstance, const osvgpu_vulkan_discovery_backend *))
 {
     const char *extensions[] = {VK_EXT_DEBUG_UTILS_EXTENSION_NAME};
     VkInstanceCreateInfo instance_info{};
@@ -4132,6 +4402,7 @@ static void test_debug_utils_object_metadata(PFN_vkGetInstanceProcAddr gipa)
     VkInstance instance{};
     assert(osvgpu_vulkan_fixture_create_debug_utils_instance(&instance_info, nullptr,
         &instance) == VK_SUCCESS && instance);
+    set_backend(instance, &fixture_discovery_backend);
     const auto adapter_devices = reinterpret_cast<VkResult (VKAPI_PTR *)(
         VkInstance, LUID, uint32_t *, VkPhysicalDevice *)>(
         gipa(VK_NULL_HANDLE, "vk_icdEnumerateAdapterPhysicalDevices"));
@@ -4463,9 +4734,12 @@ int main()
         reinterpret_cast<void *>(GetProcAddress(module, "osvgpu_vulkan_probe_wddm")));
     const auto gipa = reinterpret_cast<PFN_vkGetInstanceProcAddr>(
         reinterpret_cast<void *>(GetProcAddress(module, "vk_icdGetInstanceProcAddr")));
-    assert(probe && gipa);
+    const auto set_backend = reinterpret_cast<void (WINAPI *)(
+        VkInstance, const osvgpu_vulkan_discovery_backend *)>(
+        reinterpret_cast<void *>(GetProcAddress(module, "osvgpu_vulkan_set_discovery_backend")));
+    assert(probe && gipa && set_backend);
     test_debug_utils_lifecycle(gipa);
-    test_debug_utils_object_metadata(gipa);
+    test_debug_utils_object_metadata(gipa, set_backend);
     const auto create = reinterpret_cast<PFN_vkCreateInstance>(gipa(nullptr, "vkCreateInstance"));
     const char *instance_extensions[] = {
         VK_KHR_GET_PHYSICAL_DEVICE_PROPERTIES_2_EXTENSION_NAME,
@@ -4476,6 +4750,9 @@ int main()
     create_info.ppEnabledExtensionNames = instance_extensions;
     VkInstance instance{};
     assert(create && create(&create_info, nullptr, &instance) == VK_SUCCESS);
+    discovery_checkpoint("primary backend registration begins");
+    set_backend(instance, &fixture_discovery_backend);
+    discovery_checkpoint("primary backend registration complete");
     assert(!gipa(instance, "vkGetPhysicalDeviceToolPropertiesEXT"));
     const auto destroy = reinterpret_cast<PFN_vkDestroyInstance>(gipa(instance, "vkDestroyInstance"));
     assert(destroy);
@@ -4492,19 +4769,31 @@ int main()
         gipa(instance, "vkEnumeratePhysicalDeviceGroupsKHR"));
     assert(adapter_devices && enumerate && create_device_api && gdpa && enumerate_groups);
     uint32_t physical_count = 7;
+    disable_copy = true;
+    discovery_checkpoint("primary generic count enumeration begins");
     assert(enumerate(instance, &physical_count, nullptr) == VK_SUCCESS && !physical_count);
+    discovery_checkpoint("primary generic count enumeration complete");
     const LUID wrong_luid{luid.LowPart + 1, luid.HighPart};
+    discovery_checkpoint("wrong-LUID count-only enumeration begins");
     assert(adapter_devices(instance, wrong_luid, &physical_count, nullptr) == VK_SUCCESS &&
         !physical_count);
-    disable_copy = true;
+    discovery_checkpoint("wrong-LUID count-only enumeration complete");
+    discovery_checkpoint("failed-probe LUID count-only enumeration begins");
     assert(adapter_devices(instance, luid, &physical_count, nullptr) == VK_SUCCESS &&
         !physical_count);
+    discovery_checkpoint("failed-probe LUID count-only enumeration complete");
+    discovery_checkpoint("repeat generic count enumeration begins");
     assert(enumerate(instance, &physical_count, nullptr) == VK_SUCCESS && !physical_count);
+    discovery_checkpoint("repeat generic count enumeration complete");
+    discovery_checkpoint("zero-device groups count enumeration begins");
     assert(enumerate_groups(instance, &physical_count, nullptr) == VK_SUCCESS && !physical_count);
+    discovery_checkpoint("zero-device groups count enumeration complete");
     assert(!gipa(instance, "vkGetPhysicalDeviceToolPropertiesEXT"));
     disable_copy = false;
+    discovery_checkpoint("successful LUID count-only enumeration begins");
     assert(adapter_devices(instance, luid, &physical_count, nullptr) == VK_SUCCESS &&
         physical_count == 1);
+    discovery_checkpoint("successful LUID count-only enumeration complete");
     const auto get_tools = reinterpret_cast<PFN_vkGetPhysicalDeviceToolPropertiesEXT>(
         gipa(instance, "vkGetPhysicalDeviceToolPropertiesEXT"));
     assert(get_tools); // count-only per-LUID discovery advertises the available device extension command
@@ -4658,15 +4947,15 @@ int main()
     test_shader_module_device_allocator_inheritance(gdpa, create_device_api,
         destroy_device_for_memory, physical, device_info);
     test_shader_module_instance_allocator_inheritance(gipa, create_device_api,
-        destroy_device_for_memory, device_info);
+        destroy_device_for_memory, set_backend, device_info);
     test_public_host_events(gipa, gdpa, create_device_api, destroy_device_for_memory,
-        instance, physical, device_info);
+        set_backend, instance, physical, device_info);
     test_public_pipeline_caches(gipa, gdpa, create_device_api, destroy_device_for_memory,
-        instance, physical, device_info);
+        instance, physical, device_info, set_backend);
     test_public_pipeline_layouts(gipa, gdpa, create_device_api, destroy_device_for_memory,
-        instance, physical, device_info);
+        set_backend, instance, physical, device_info);
     test_public_descriptor_pool_lifecycle(gipa, gdpa, create_device_api,
-        destroy_device_for_memory, instance, physical, device_info);
+        destroy_device_for_memory, set_backend, instance, physical, device_info);
     VkDevice vk_device{};
     queue_info.queueFamilyIndex = 1;
     assert(create_device_api(physical, &device_info, nullptr, &vk_device) ==
@@ -5080,6 +5369,339 @@ int main()
     check_backing(0, MEM_FREE);
     check_backing(1, MEM_FREE);
     bad_readback = false;
+    fixture_multi_adapter = true;
+    discovery_checkpoint("bounded-error backend registration begins");
+    fixture_discovery_failure_index = 1;
+    fixture_discovery_adapter_calls = 0;
+    VkInstance failed_enumeration_instance{};
+    assert(create(&create_info, nullptr, &failed_enumeration_instance) == VK_SUCCESS);
+    set_backend(failed_enumeration_instance, &fixture_discovery_backend);
+    discovery_checkpoint("bounded-error generic enumeration begins");
+    const auto failed_enumeration_proc = reinterpret_cast<PFN_vkEnumeratePhysicalDevices>(
+        gipa(failed_enumeration_instance, "vkEnumeratePhysicalDevices"));
+    uint32_t failed_enumeration_count = 9;
+    assert(failed_enumeration_proc &&
+        failed_enumeration_proc(failed_enumeration_instance, &failed_enumeration_count, nullptr) ==
+            VK_ERROR_INITIALIZATION_FAILED && failed_enumeration_count == 0 &&
+        fixture_discovery_adapter_calls == 2);
+    discovery_checkpoint("bounded-error generic enumeration complete");
+    destroy(failed_enumeration_instance, nullptr);
+    fixture_discovery_failure_index = ~uint32_t(0);
+
+    // A failed refresh must preserve the last committed adapter while leaving
+    // newly accepted LUIDs tentative until a complete retry commits them.
+    VkInstance committed_instance{};
+    fixture_multi_adapter = false;
+    assert(create(&create_info, nullptr, &committed_instance) == VK_SUCCESS);
+    set_backend(committed_instance, &fixture_discovery_backend);
+    const auto transaction_enum = reinterpret_cast<PFN_vkEnumeratePhysicalDevices>(
+        gipa(committed_instance, "vkEnumeratePhysicalDevices"));
+    const auto transaction_luid_enum = reinterpret_cast<enumerate_luid_fn>(
+        gipa(nullptr, "vk_icdEnumerateAdapterPhysicalDevices"));
+    assert(transaction_enum && transaction_luid_enum);
+    uint32_t transaction_count = 0;
+    assert(transaction_enum(committed_instance, &transaction_count, nullptr) == VK_SUCCESS &&
+        transaction_count == 1);
+    VkPhysicalDevice committed_first{};
+    transaction_count = 1;
+    assert(transaction_enum(committed_instance, &transaction_count, &committed_first) ==
+        VK_SUCCESS && transaction_count == 1);
+    const uint32_t probes_before_failed_refresh = fixture_discovery_probe_calls;
+    fixture_multi_adapter = true;
+    fixture_discovery_failure_index = 12; // second LUID accepted, then backend fails.
+    transaction_count = 7;
+    assert(transaction_enum(committed_instance, &transaction_count, nullptr) ==
+        VK_ERROR_INITIALIZATION_FAILED && transaction_count == 0);
+    assert(gipa(committed_instance, "vkGetPhysicalDeviceToolPropertiesEXT"));
+    fixture_discovery_failure_index = ~uint32_t(0);
+    fixture_fail_second_probe = true;
+    transaction_count = 0;
+    assert(transaction_enum(committed_instance, &transaction_count, nullptr) == VK_SUCCESS &&
+        transaction_count == 1 && fixture_discovery_probe_calls > probes_before_failed_refresh);
+    VkPhysicalDevice retry_first{};
+    transaction_count = 1;
+    assert(transaction_enum(committed_instance, &transaction_count, &retry_first) == VK_SUCCESS &&
+        transaction_count == 1 && retry_first == committed_first);
+    transaction_count = 9;
+    assert(transaction_luid_enum(committed_instance, second_luid, &transaction_count, nullptr) ==
+        VK_SUCCESS && transaction_count == 0);
+    fixture_fail_second_probe = false;
+    destroy(committed_instance, nullptr);
+
+    // A failed first scan must not make a tentative handle or tooling command
+    // visible. On retry the first probe fails and the independent second LUID
+    // is committed; the tentative first handle is not reused as qualified.
+    VkInstance tentative_instance{};
+    assert(create(&create_info, nullptr, &tentative_instance) == VK_SUCCESS);
+    set_backend(tentative_instance, &fixture_discovery_backend);
+    const auto tentative_enum = reinterpret_cast<PFN_vkEnumeratePhysicalDevices>(
+        gipa(tentative_instance, "vkEnumeratePhysicalDevices"));
+    assert(tentative_enum &&
+        !gipa(tentative_instance, "vkGetPhysicalDeviceToolPropertiesEXT"));
+    fixture_multi_adapter = true;
+    fixture_discovery_failure_index = 1; // first candidate accepted, then scan fails.
+    transaction_count = 5;
+    assert(tentative_enum(tentative_instance, &transaction_count, nullptr) ==
+        VK_ERROR_INITIALIZATION_FAILED && transaction_count == 0 &&
+        !gipa(tentative_instance, "vkGetPhysicalDeviceToolPropertiesEXT"));
+    fixture_discovery_failure_index = ~uint32_t(0);
+    fixture_fail_first_probe = true;
+    transaction_count = 0;
+    assert(tentative_enum(tentative_instance, &transaction_count, nullptr) == VK_SUCCESS &&
+        transaction_count == 1 && gipa(tentative_instance,
+            "vkGetPhysicalDeviceToolPropertiesEXT"));
+    transaction_count = 4;
+    assert(transaction_luid_enum(tentative_instance, luid, &transaction_count, nullptr) ==
+        VK_SUCCESS && transaction_count == 0);
+    transaction_count = 4;
+    assert(transaction_luid_enum(tentative_instance, second_luid, &transaction_count, nullptr) ==
+        VK_SUCCESS && transaction_count == 1);
+    fixture_fail_first_probe = false;
+    transaction_count = 0;
+    assert(tentative_enum(tentative_instance, &transaction_count, nullptr) == VK_SUCCESS &&
+        transaction_count == 2);
+    destroy(tentative_instance, nullptr);
+    fixture_multi_adapter = true;
+
+    VkInstance concurrent_instance{};
+    assert(create(&create_info, nullptr, &concurrent_instance) == VK_SUCCESS);
+    discovery_checkpoint("concurrent backend registration begins");
+    set_backend(concurrent_instance, &fixture_discovery_backend);
+    discovery_checkpoint("concurrent backend registration complete");
+    const auto concurrent_gipa = reinterpret_cast<PFN_vkGetInstanceProcAddr>(
+        reinterpret_cast<void *>(GetProcAddress(module, "vk_icdGetInstanceProcAddr")));
+    discovery_thread_args concurrent[3]{};
+    for (auto &args : concurrent) {
+        args.instance = concurrent_instance;
+        args.enumerate = reinterpret_cast<PFN_vkEnumeratePhysicalDevices>(
+            concurrent_gipa(concurrent_instance, "vkEnumeratePhysicalDevices"));
+        args.groups = reinterpret_cast<PFN_vkEnumeratePhysicalDeviceGroupsKHR>(
+            concurrent_gipa(concurrent_instance, "vkEnumeratePhysicalDeviceGroupsKHR"));
+        args.enumerate_luid = reinterpret_cast<enumerate_luid_fn>(
+            concurrent_gipa(nullptr, "vk_icdEnumerateAdapterPhysicalDevices"));
+        assert(args.enumerate && args.groups && args.enumerate_luid);
+    }
+    discovery_checkpoint("worker creation begins");
+    HANDLE workers[3] = {
+        CreateThread(nullptr, 0, enumerate_generic_thread, &concurrent[0], 0, nullptr),
+        CreateThread(nullptr, 0, enumerate_groups_thread, &concurrent[1], 0, nullptr),
+        CreateThread(nullptr, 0, enumerate_luid_thread, &concurrent[2], 0, nullptr)};
+    discovery_checkpoint("worker creation complete");
+    assert(workers[0] && workers[1] && workers[2]);
+    assert(WaitForMultipleObjects(3, workers, TRUE, INFINITE) == WAIT_OBJECT_0);
+    for (HANDLE worker : workers) CloseHandle(worker);
+    std::fprintf(stderr, "DISCOVERY CONCURRENCY: failed=%ld/%ld/%ld generic=%p,%p groups=%p,%p LUID=%p\n",
+        concurrent[0].failed, concurrent[1].failed, concurrent[2].failed,
+        static_cast<void *>(concurrent[0].handles[0]),
+        static_cast<void *>(concurrent[0].handles[1]),
+        static_cast<void *>(concurrent[1].handles[0]),
+        static_cast<void *>(concurrent[1].handles[1]),
+        static_cast<void *>(concurrent[2].handles[0]));
+    std::fflush(stderr);
+    const bool luid_matches_generic = concurrent[2].handles[0] == concurrent[0].handles[0] ||
+        concurrent[2].handles[0] == concurrent[0].handles[1];
+    assert(!concurrent[0].failed && !concurrent[1].failed && !concurrent[2].failed &&
+        concurrent[0].handles[0] && concurrent[0].handles[1] &&
+        concurrent[0].handles[0] != concurrent[0].handles[1] &&
+        concurrent[0].handles[0] == concurrent[1].handles[0] &&
+        concurrent[0].handles[1] == concurrent[1].handles[1] && luid_matches_generic);
+    destroy(concurrent_instance, nullptr);
+
+    discovery_allocator_state allocation_state{};
+    VkAllocationCallbacks discovery_callbacks{};
+    discovery_callbacks.pUserData = &allocation_state;
+    discovery_callbacks.pfnAllocation = discovery_allocate;
+    discovery_callbacks.pfnReallocation = discovery_reallocate;
+    discovery_callbacks.pfnFree = discovery_free;
+    VkInstance allocation_instance{};
+    assert(create(&create_info, &discovery_callbacks, &allocation_instance) == VK_SUCCESS);
+    set_backend(allocation_instance, &fixture_discovery_backend);
+    const auto allocation_enum = reinterpret_cast<PFN_vkEnumeratePhysicalDevices>(
+        concurrent_gipa(allocation_instance, "vkEnumeratePhysicalDevices"));
+    uint32_t allocation_count = 9;
+    allocation_state.fail_at = 2; // Pointer-cache allocation.
+    assert(allocation_enum(allocation_instance, &allocation_count, nullptr) ==
+        VK_ERROR_OUT_OF_HOST_MEMORY && allocation_count == 0);
+    allocation_state.fail_at = 4; // Stable physical-handle allocation.
+    assert(allocation_enum(allocation_instance, &allocation_count, nullptr) ==
+        VK_ERROR_OUT_OF_HOST_MEMORY && allocation_count == 0);
+    allocation_state.fail_at = 0;
+    assert(allocation_enum(allocation_instance, &allocation_count, nullptr) == VK_SUCCESS &&
+        allocation_count == 2);
+    destroy(allocation_instance, &discovery_callbacks);
+    assert(allocation_state.allocations == 7 && allocation_state.frees == 5);
+
+    // Failed scans must release both the tentative handle and any cache array
+    // growth, so unique candidates across retries cannot accumulate.
+    discovery_allocator_state rollback_state{};
+    VkAllocationCallbacks rollback_callbacks{};
+    rollback_callbacks.pUserData = &rollback_state;
+    rollback_callbacks.pfnAllocation = discovery_allocate;
+    rollback_callbacks.pfnReallocation = discovery_reallocate;
+    rollback_callbacks.pfnFree = discovery_free;
+    VkInstance rollback_instance{};
+    assert(create(&create_info, &rollback_callbacks, &rollback_instance) == VK_SUCCESS);
+    set_backend(rollback_instance, &fixture_discovery_backend);
+    const auto rollback_enum = reinterpret_cast<PFN_vkEnumeratePhysicalDevices>(
+        concurrent_gipa(rollback_instance, "vkEnumeratePhysicalDevices"));
+    assert(rollback_enum);
+    fixture_distinct_discovery_luids = true;
+    fixture_fail_after_distinct_luid = true;
+    fixture_distinct_discovery_luid_index = 0;
+    fixture_distinct_discovery_success_luid = 0;
+    const uint32_t rollback_probes_before = fixture_discovery_probe_calls;
+    constexpr uint32_t failed_distinct_scans = 8;
+    discovery_checkpoint("allocator rollback repeated-failure suite begins");
+    for (uint32_t retry = 0; retry < failed_distinct_scans; ++retry) {
+        uint32_t rollback_count = 5;
+        assert(rollback_enum(rollback_instance, &rollback_count, nullptr) ==
+            VK_ERROR_INITIALIZATION_FAILED && rollback_count == 0);
+        assert(rollback_state.allocations == 1 + 2 * (retry + 1) &&
+            rollback_state.frees == 2 * (retry + 1) &&
+            rollback_state.allocations - rollback_state.frees == 1 &&
+            fixture_discovery_probe_calls == rollback_probes_before + retry + 1);
+    }
+    fixture_distinct_discovery_success_luid =
+        0x70000000u + fixture_distinct_discovery_luid_index++;
+    fixture_fail_after_distinct_luid = false;
+    uint32_t rollback_count = 0;
+    assert(rollback_enum(rollback_instance, &rollback_count, nullptr) == VK_SUCCESS &&
+        rollback_count == 1 &&
+        fixture_discovery_probe_calls == rollback_probes_before + failed_distinct_scans + 1);
+    assert(fixture_distinct_discovery_luid_index == failed_distinct_scans + 1);
+    assert(gipa(rollback_instance, "vkGetPhysicalDeviceToolPropertiesEXT"));
+    VkPhysicalDevice rollback_device{};
+    rollback_count = 1;
+    assert(rollback_enum(rollback_instance, &rollback_count, &rollback_device) == VK_SUCCESS &&
+        rollback_count == 1 && rollback_device && valid_loader_magic_value(rollback_device));
+    VkPhysicalDevice rollback_device_again{};
+    rollback_count = 1;
+    assert(rollback_enum(rollback_instance, &rollback_count, &rollback_device_again) ==
+        VK_SUCCESS && rollback_count == 1 && rollback_device_again == rollback_device);
+    destroy(rollback_instance, &rollback_callbacks);
+    assert(rollback_state.allocations == 2 * (failed_distinct_scans + 1) + 1 &&
+        rollback_state.frees == rollback_state.allocations);
+    fixture_distinct_discovery_luids = false;
+    fixture_fail_after_distinct_luid = false;
+    discovery_checkpoint("allocator rollback repeated-failure suite complete");
+
+    VkInstance multi_instance{};
+    assert(create(&create_info, nullptr, &multi_instance) == VK_SUCCESS);
+    set_backend(multi_instance, &fixture_discovery_backend);
+    const auto multi_gipa = reinterpret_cast<PFN_vkGetInstanceProcAddr>(
+        reinterpret_cast<void *>(GetProcAddress(module, "vk_icdGetInstanceProcAddr")));
+    const auto multi_enum = reinterpret_cast<PFN_vkEnumeratePhysicalDevices>(
+        multi_gipa(multi_instance, "vkEnumeratePhysicalDevices"));
+    const auto multi_adapter_enum = reinterpret_cast<VkResult (VKAPI_PTR *)(
+        VkInstance, LUID, uint32_t *, VkPhysicalDevice *)>(
+        multi_gipa(nullptr, "vk_icdEnumerateAdapterPhysicalDevices"));
+    const auto multi_groups = reinterpret_cast<PFN_vkEnumeratePhysicalDeviceGroupsKHR>(
+        multi_gipa(multi_instance, "vkEnumeratePhysicalDeviceGroupsKHR"));
+    assert(multi_enum && multi_adapter_enum && multi_groups);
+    uint32_t discovered_count = 0;
+    assert(multi_enum(multi_instance, &discovered_count, nullptr) == VK_SUCCESS &&
+        discovered_count == 2);
+    discovered_count = 0;
+    assert(multi_adapter_enum(multi_instance, second_luid, &discovered_count, nullptr) ==
+        VK_SUCCESS && discovered_count == 1);
+    VkPhysicalDevice bounded_devices[2] = {
+        reinterpret_cast<VkPhysicalDevice>(uintptr_t(0x9876)),
+        reinterpret_cast<VkPhysicalDevice>(uintptr_t(0x8765))};
+    discovered_count = 0;
+    assert(multi_enum(multi_instance, &discovered_count, bounded_devices) == VK_INCOMPLETE &&
+        discovered_count == 0 &&
+        bounded_devices[0] == reinterpret_cast<VkPhysicalDevice>(uintptr_t(0x9876)) &&
+        bounded_devices[1] == reinterpret_cast<VkPhysicalDevice>(uintptr_t(0x8765)));
+    discovered_count = 1;
+    assert(multi_enum(multi_instance, &discovered_count, bounded_devices) == VK_INCOMPLETE &&
+        discovered_count == 1 && bounded_devices[0] &&
+        bounded_devices[0] != reinterpret_cast<VkPhysicalDevice>(uintptr_t(0x9876)) &&
+        bounded_devices[1] == reinterpret_cast<VkPhysicalDevice>(uintptr_t(0x8765)));
+    VkPhysicalDevice discovered[2]{};
+    discovered_count = 2;
+    assert(multi_enum(multi_instance, &discovered_count, discovered) == VK_SUCCESS &&
+        discovered_count == 2 && discovered[0] != discovered[1]);
+    VkPhysicalDevice discovered_again[2]{};
+    discovered_count = 2;
+    assert(multi_enum(multi_instance, &discovered_count, discovered_again) == VK_SUCCESS &&
+        discovered_count == 2 && discovered_again[0] == discovered[0] &&
+        discovered_again[1] == discovered[1]);
+    VkPhysicalDevice by_luid{};
+    discovered_count = 1;
+    assert(multi_adapter_enum(multi_instance, second_luid, &discovered_count, &by_luid) ==
+        VK_SUCCESS && discovered_count == 1 && by_luid == discovered[1]);
+    VkPhysicalDeviceGroupProperties discovered_groups[2]{};
+    uint32_t discovered_group_count = 0;
+    discovered_group_count = 0;
+    assert(multi_groups(multi_instance, &discovered_group_count, nullptr) == VK_SUCCESS &&
+        discovered_group_count == 2);
+    for (auto &entry : discovered_groups)
+        entry.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_GROUP_PROPERTIES;
+    discovered_groups[1].physicalDeviceCount = 77;
+    discovered_group_count = 1;
+    assert(multi_groups(multi_instance, &discovered_group_count, discovered_groups) ==
+        VK_INCOMPLETE && discovered_group_count == 1 &&
+        discovered_groups[1].physicalDeviceCount == 77);
+    discovered_group_count = 2;
+    assert(multi_groups(multi_instance, &discovered_group_count, discovered_groups) == VK_SUCCESS &&
+        discovered_group_count == 2 && discovered_groups[0].physicalDeviceCount == 1 &&
+        discovered_groups[0].physicalDevices[0] == discovered[0] &&
+        discovered_groups[1].physicalDevices[0] == discovered[1]);
+
+    const uint32_t probes_before_removal = fixture_discovery_probe_calls;
+    fixture_hide_second_adapter = true;
+    discovered_count = 0;
+    assert(multi_enum(multi_instance, &discovered_count, nullptr) == VK_SUCCESS &&
+        discovered_count == 1);
+    VkPhysicalDevice active_device{};
+    discovered_count = 1;
+    assert(multi_enum(multi_instance, &discovered_count, &active_device) == VK_SUCCESS &&
+        discovered_count == 1 && active_device == discovered[0]);
+    discovered_count = 9;
+    assert(multi_adapter_enum(multi_instance, second_luid, &discovered_count, nullptr) ==
+        VK_SUCCESS && discovered_count == 0);
+    VkPhysicalDeviceGroupProperties active_group{};
+    active_group.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_GROUP_PROPERTIES;
+    discovered_group_count = 1;
+    assert(multi_groups(multi_instance, &discovered_group_count, &active_group) == VK_SUCCESS &&
+        discovered_group_count == 1 && active_group.physicalDeviceCount == 1 &&
+        active_group.physicalDevices[0] == discovered[0]);
+    assert(fixture_discovery_probe_calls == probes_before_removal);
+    fixture_hide_second_adapter = false;
+    discovered_count = 0;
+    assert(multi_enum(multi_instance, &discovered_count, nullptr) == VK_SUCCESS &&
+        discovered_count == 2);
+    VkPhysicalDevice reappeared[2]{};
+    discovered_count = 2;
+    assert(multi_enum(multi_instance, &discovered_count, reappeared) == VK_SUCCESS &&
+        discovered_count == 2 && reappeared[0] == discovered[0] &&
+        reappeared[1] == discovered[1] &&
+        fixture_discovery_probe_calls == probes_before_removal + 1);
+    fixture_fail_second_probe = true;
+    VkInstance failed_probe_instance{};
+    assert(create(&create_info, nullptr, &failed_probe_instance) == VK_SUCCESS);
+    set_backend(failed_probe_instance, &fixture_discovery_backend);
+    discovered_count = 0;
+    assert(multi_enum(failed_probe_instance, &discovered_count, nullptr) == VK_SUCCESS &&
+        discovered_count == 1);
+    fixture_fail_second_probe = false;
+    destroy(failed_probe_instance, nullptr);
+    VkInstance other_instance{};
+    assert(create(&create_info, nullptr, &other_instance) == VK_SUCCESS);
+    set_backend(other_instance, &fixture_discovery_backend);
+    discovered_count = 0;
+    assert(multi_enum(other_instance, &discovered_count, nullptr) == VK_SUCCESS &&
+        discovered_count == 2);
+    VkPhysicalDevice other_devices[2]{};
+    discovered_count = 2;
+    assert(multi_enum(other_instance, &discovered_count, other_devices) == VK_SUCCESS &&
+        other_devices[0] != discovered[0] && other_devices[1] != discovered[1]);
+    destroy(multi_instance, nullptr);
+    discovered_count = 0;
+    assert(multi_enum(other_instance, &discovered_count, nullptr) == VK_SUCCESS &&
+        discovered_count == 2);
+    destroy(other_instance, nullptr);
+    fixture_multi_adapter = false;
     fail = 'A';
     run(STATUS_ACCESS_DENIED, "A");
     fail = 'Q';
