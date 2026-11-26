@@ -1,3 +1,13 @@
+## Vulkan · descriptor layout optional count regression
+
+Normalized UTC commit timestamp: 2026-11-26T07:00:41Z · `6b32e47` · current-source test/evidence update
+
+Strict current-source -Wall -Wextra -Werror builds passed for the production ICD, WDDM fixture and direct ICD fixture; both private Wine replays exited zero. The WDDM fixture retains the 1024-descriptor guarantee check. For 1025 descriptors it queries layout support and creates the layout only when support is true, matching the creation valid-usage requirement beyond the reported limit. The test also retains KHR instance/device dispatch checks, core alias gates, null-bindings query and malformed-input checks. This patch changes tests only; production source, production exposure and catalog statuses are unchanged.
+
+Exact approved patch SHA-256 `f64d22b18e0731e2c828918739cd36e123cd8cebed076f901245d9da2b3579b9`; test code commit `6b32e47d8eba361601330e54fdb271185313acbd`; independent review `vulkan-review-descriptor-layout-optional-f64d22b1` (approved). Build log `8a83508e76e232f9c3c69f9a5fd4c59718c6f63c2262cedb41abb27b8a488ca7`; WDDM executable `abe4c2647fd2404b94b76b069a15e104858190e01485b2c9757624243c684315`; direct ICD executable `6e01dff661657fbf53359091a334ac4d936daad9d8d6c3c88488c0445a806c54`; production ICD DLL `67c6a7dbacef9023e2f36374639a633d7a291332e50357d3d980b2bde1dc74d7`; private Wine WDDM replay `2233527c31439616cd6cd920aad3de1717405b04e6c6e802c3e8becaad5da704`; direct replay `86bed59c39fab2f92898af5c1c395b9c2a1f9f3e20812a25660d31e90f234fb5`.
+
+Run: `/root/.t3/worktrees/vgpu-drivers/tmp/runs/merger/sprint-snapshots-layout-series-01/candidate-03`.
+
 ## Vulkan · descriptor layout support fixture
 
 Normalized UTC commit timestamp: 2026-11-26T06:57:14Z · `e6194c4` · current-source checklist/evidence update
