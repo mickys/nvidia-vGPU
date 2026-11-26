@@ -1,3 +1,13 @@
+## Vulkan · private Ada QMD completion encoder
+
+Code commit: `e77dd4f9f551d29ba0bc0e5a1cad08513568ff92` · 2026-11-26T16:59:23+02:00. Approved patch SHA-256: `f1d799241357aa7a20464b5f9b70f0507809b99758d70383a2e457a08d2947db`. Independent review `vulkan-review-qmd-completion-f1d79924` approved the encoder and native C tests. The strict native C11 target passed with `-O2 -Wall -Wextra -Werror`.
+
+The offline test checks QMDV03_00 completion release-field encoding, zero-address behavior, address alignment and 40-bit bounds, overlap with QMD/program/CB0 ranges, rejection without output mutation, the last aligned address, and adjacent ranges.
+
+Offline encoder evidence only. No public visibility, compute execution, ordering or hardware behavior is claimed; the FE_SYSMEMBAR field name does not establish native visibility.
+
+Evidence: `./evidence.html#vulkan-qmd-completion-e77dd4f9`; logs: `../tmp/runs/merger/sprint-qmd-completion-merge-01/`.
+
 ## Vulkan · typed host-copy corrected padding guards
 
 Code commit: `2d57156d72d5dc96713b6938ab88763fae924097` · 2026-11-26T16:41:02+02:00. Approved patch SHA-256: `49b740abab0e9762942b9a26938df403d92bfb1b8c9bb59eeaf9d3bb4dd96a8e`. Independent review `vulkan-review-host-copy-padding-49b740ab` approved the exact patch and reviewed tree. Strict production ICD, WDDM fixture and direct-loader builds passed with `-Wall -Wextra -Werror`; both private Wine replays exited zero.
