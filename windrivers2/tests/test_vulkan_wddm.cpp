@@ -1413,7 +1413,9 @@ static void test_public_buffer_memory(PFN_vkGetInstanceProcAddr gipa,
     device_allocation_fail_countdown = -1;
     assert(end(second_command) == VK_ERROR_OUT_OF_HOST_MEMORY &&
         reset_buffer(second_command, 0) == VK_SUCCESS);
+    const UINT frees_before_reset = command_allocator_state.freed;
     assert(reset_buffer(command, 0) == VK_SUCCESS);
+    assert(command_allocator_state.freed > frees_before_reset);
     assert(begin(command, &begin_info) == VK_SUCCESS);
     update(command, destination, 300, 4, primary_first);
     VkCommandBuffer execute_array[1] = {secondary};
@@ -1421,6 +1423,11 @@ static void test_public_buffer_memory(PFN_vkGetInstanceProcAddr gipa,
     execute_array[0] = VK_NULL_HANDLE;
     update(command, destination, 300, 4, primary_last);
     assert(end(command) == VK_SUCCESS);
+    const UINT allocations_before_trim = command_allocator_state.allocated;
+    const UINT frees_before_trim = command_allocator_state.freed;
+    trim_pool(device, pool, 0);
+    assert(command_allocator_state.allocated == allocations_before_trim &&
+        command_allocator_state.freed == frees_before_trim);
     api_expected_copies[0] = {0, 300, 4};
     api_expected_copies[1] = {0, 300, 4};
     api_expected_copies[2] = {0, 304, 4};
@@ -1444,6 +1451,8 @@ static void test_public_buffer_memory(PFN_vkGetInstanceProcAddr gipa,
         assert(base[i] == static_cast<unsigned char>(((10 + i - 308) * 37 + 11) & 0xff));
     assert(base[299] == 0xa1 && base[312] == 0xd4);
     unmap_memory(device, memory);
+
+    std::puts("PASS vkTrimCommandPoolKHR: reset releases recording storage and trim preserves executable commands and guard bytes");
 
     // Resetting a referenced secondary invalidates its primary before any
     // transport work. Direct queue submission of the secondary is rejected.
