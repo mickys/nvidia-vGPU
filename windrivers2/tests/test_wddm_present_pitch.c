@@ -179,7 +179,7 @@ static void probe_external(PMDL mdl, KPROCESSOR_MODE mode, LOCK_OPERATION operat
     ++probe_calls;
 }
 
-static ULONGLONG pool[42][128];
+static ULONGLONG pool[44][128];
 static unsigned pool_count;
 
 static PVOID allocate_pool(SIZE_T bytes)
@@ -1809,6 +1809,56 @@ static void check_primary_rebind(osvgpu_wddm_device *device,
         widths[0], height, count);
 }
 
+/* Exercise the Vulkan buffer descriptor through the extracted KMD callbacks. */
+static void check_buffer_va_copyback(void)
+{
+    ULONG message[8] = {0}, send[4] = {0};
+    osvgpu_wddm_adapter adapter = {.message_page = message, .send_page = send};
+    osvgpu_wddm_device device = {.magic = OSVGPU_WDDM_DEVICE_MAGIC, .adapter = &adapter};
+    adapter.dxgk.DxgkCbAcquireHandleData = acquire_data;
+    adapter.dxgk.DxgkCbReleaseHandleData = release_data;
+    InitializeListHead(&adapter.allocations);
+    osvgpu_umd_resource_desc desc = {
+        .magic = OSVGPU_UMD_RESOURCE_MAGIC, .version = OSVGPU_UMD_RESOURCE_VERSION,
+        .size = sizeof(desc), .width = PAGE_SIZE, .height = 1, .pitch = PAGE_SIZE,
+        .flags = OSVGPU_UMD_RESOURCE_BUFFER, .allocation_bytes = PAGE_SIZE,
+        .user_address = (ULONG_PTR)external_storage,
+    };
+    DXGK_ALLOCATIONINFO info = {.pPrivateDriverData = &desc, .PrivateDriverDataSize = sizeof(desc)};
+    DXGKARG_CREATEALLOCATION create = {.NumAllocations = 1, .pAllocationInfo = &info};
+    CHECK(osvgpu_wddm_create_allocation(&adapter, &create) == STATUS_SUCCESS);
+    osvgpu_wddm_allocation *allocation = info.hAllocation;
+    const ULONGLONG mapped = 0x100000ull * published;
+    CHECK(allocation && mapped && allocation->gpu_virtual_address == mapped);
+    CHECK(desc.gpu_virtual_address == mapped && allocation->desc.gpu_virtual_address == mapped);
+    CHECK(!allocation->owns_backing_pages && info.FlagsWddm2.ExistingSysMem);
+    opening = allocation;
+    osvgpu_umd_resource_desc opened = desc;
+    opened.gpu_virtual_address = 0;
+    DXGK_OPENALLOCATIONINFO open_info = {.hAllocation = published,
+        .pPrivateDriverData = &opened, .PrivateDriverDataSize = sizeof(opened)};
+    DXGKARG_OPENALLOCATION open = {.NumAllocations = 1, .pOpenAllocation = &open_info};
+    open.Flags.Create = TRUE;
+    const unsigned before_acquired = acquired, before_released = released;
+    CHECK(osvgpu_wddm_open_allocation(&device, &open) == STATUS_SUCCESS);
+    CHECK(opened.gpu_virtual_address == mapped && open_info.hDeviceSpecificAllocation == allocation);
+    CHECK(acquired == before_acquired + 1 && released == before_released + 1);
+    opened.gpu_virtual_address = 0;
+    open_info.PrivateDriverDataSize--;
+    CHECK(osvgpu_wddm_open_allocation(&device, &open) == STATUS_INVALID_PARAMETER);
+    CHECK(!opened.gpu_virtual_address && released == before_released + 2);
+    retiring = allocation;
+    DXGKARG_DESTROYALLOCATION destroy = {.NumAllocations = 1, .pAllocationList = &info.hAllocation};
+    CHECK(osvgpu_wddm_destroy_allocation(&adapter, &destroy) == STATUS_SUCCESS);
+    CHECK(IsListEmpty(&adapter.allocations));
+    desc.gpu_virtual_address = 0;
+    desc.pitch = 0; /* Rejection must not invent a returned address or handle. */
+    info.hAllocation = NULL;
+    CHECK(osvgpu_wddm_create_allocation(&adapter, &create) == STATUS_INVALID_PARAMETER);
+    CHECK(!desc.gpu_virtual_address && !info.hAllocation && IsListEmpty(&adapter.allocations));
+    puts("Vulkan buffer callback VA copy-back and rejection pass");
+}
+
 static void check_fp16_cube_allocation(void)
 {
     ULONG message[8] = {0}, send[4] = {0};
@@ -1861,6 +1911,7 @@ static void check_fp16_cube_allocation(void)
 
 void mainCRTStartup(void)
 {
+    check_buffer_va_copyback();
     check_bc1_draw_allocation();
     check_bc3_srgb_draw_gate();
     ULONG message[8] = {0}, send[4] = {0};

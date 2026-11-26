@@ -43,7 +43,7 @@ for name in (
     "begin_allocation_trace", "emit_allocation_trace",
     "create_allocation_impl", "create_allocation",
     "destroy_allocation", "open_allocation",
-    "close_allocation", "copy_surface", "control_etw_logging", "present_rect_valid",
+    "close_allocation", "twod_surface", "copy_surface", "control_etw_logging", "present_rect_valid",
     "present_describe", "present_kind", "present_mmio_flip", "present",
     "bc1_draw_allocation", "bc3_srgb_draw_allowed", "patch_dma_buffer", "cache_source_identity", "open_source_identity", "set_vidpn_source_address", "system_display_write", "report_vsync",
 ):
