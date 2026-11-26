@@ -7528,7 +7528,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL copy_memory_to_image(VkDevice device,
     if (!image || image->owner != device || !image->live || image->destroy_requested ||
         image->destroying || !image->storage || !image->storage->allocation || !image->memory ||
         image->memory->freed || !(image->usage & VK_IMAGE_USAGE_HOST_TRANSFER_BIT) ||
-        !(image->usage & VK_IMAGE_USAGE_TRANSFER_DST_BIT) || image->pending_uses ||
+        (layout == VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL && !(image->usage & VK_IMAGE_USAGE_TRANSFER_DST_BIT)) || image->pending_uses ||
         image->layout != layout || (layout != VK_IMAGE_LAYOUT_GENERAL &&
             layout != VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL)) {
         ReleaseSRWLockExclusive(&device->sync_lock);
@@ -7595,7 +7595,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL copy_image_to_memory(VkDevice device,
     if (!image || image->owner != device || !image->live || image->destroy_requested ||
         image->destroying || !image->storage || !image->storage->allocation || !image->memory ||
         image->memory->freed || !(image->usage & VK_IMAGE_USAGE_HOST_TRANSFER_BIT) ||
-        !(image->usage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) || image->pending_uses ||
+        (layout == VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL && !(image->usage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT)) || image->pending_uses ||
         image->layout != layout || (layout != VK_IMAGE_LAYOUT_GENERAL &&
             layout != VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL)) {
         ReleaseSRWLockExclusive(&device->sync_lock);
@@ -7678,7 +7678,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL copy_image_to_image(VkDevice device,
         return image && image->owner == device && image->live && !image->destroy_requested &&
             !image->destroying && image->storage && image->storage->allocation && image->memory &&
             !image->memory->freed && (image->usage & VK_IMAGE_USAGE_HOST_TRANSFER_BIT) &&
-            (image->usage & usage) && !image->pending_uses && image->layout == layout &&
+            (layout == VK_IMAGE_LAYOUT_GENERAL || (image->usage & usage)) && !image->pending_uses && image->layout == layout &&
             (layout == VK_IMAGE_LAYOUT_GENERAL ||
                 (layout == VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL && usage == VK_IMAGE_USAGE_TRANSFER_SRC_BIT) ||
                 (layout == VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL && usage == VK_IMAGE_USAGE_TRANSFER_DST_BIT)) &&
@@ -12325,6 +12325,35 @@ static VKAPI_ATTR void VKAPI_CALL get_properties2(VkPhysicalDevice device, VkPhy
             continue;
         }
 #endif
+        if (chain->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_HOST_IMAGE_COPY_PROPERTIES) {
+            auto *host_copy = reinterpret_cast<VkPhysicalDeviceHostImageCopyProperties *>(chain);
+            static constexpr VkImageLayout copy_src_layouts[] = {
+                VK_IMAGE_LAYOUT_GENERAL,
+                VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+            };
+            static constexpr VkImageLayout copy_dst_layouts[] = {
+                VK_IMAGE_LAYOUT_GENERAL,
+                VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+            };
+            const uint32_t src_capacity = host_copy->copySrcLayoutCount;
+            const uint32_t dst_capacity = host_copy->copyDstLayoutCount;
+            host_copy->copySrcLayoutCount = static_cast<uint32_t>(sizeof(copy_src_layouts) / sizeof(copy_src_layouts[0]));
+            host_copy->copyDstLayoutCount = static_cast<uint32_t>(sizeof(copy_dst_layouts) / sizeof(copy_dst_layouts[0]));
+            if (host_copy->pCopySrcLayouts) {
+                const uint32_t written = src_capacity < host_copy->copySrcLayoutCount ? src_capacity : host_copy->copySrcLayoutCount;
+                std::memcpy(host_copy->pCopySrcLayouts, copy_src_layouts, written * sizeof(copy_src_layouts[0]));
+                host_copy->copySrcLayoutCount = written;
+            }
+            if (host_copy->pCopyDstLayouts) {
+                const uint32_t written = dst_capacity < host_copy->copyDstLayoutCount ? dst_capacity : host_copy->copyDstLayoutCount;
+                std::memcpy(host_copy->pCopyDstLayouts, copy_dst_layouts, written * sizeof(copy_dst_layouts[0]));
+                host_copy->copyDstLayoutCount = written;
+            }
+            // No optimal-tiled host-copy layout has been qualified, so keep the UUID zero.
+            std::memset(host_copy->optimalTilingLayoutUUID, 0, VK_UUID_SIZE);
+            host_copy->identicalMemoryTypeRequirements = VK_TRUE;
+            continue;
+        }
         if (chain->sType != VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES) continue;
         auto *identity = reinterpret_cast<VkPhysicalDeviceIDProperties *>(chain);
         if (device->stable_identity_valid) {
@@ -12349,12 +12378,34 @@ extern "C" ICD_EXPORT void WINAPI osvgpu_vulkan_test_get_properties2(
 
 static VKAPI_ATTR void VKAPI_CALL get_format_properties2(
     VkPhysicalDevice device, VkFormat format, VkFormatProperties2 *out)
-{ get_format_properties(device, format, &out->formatProperties); }
+{
+    get_format_properties(device, format, &out->formatProperties);
+    for (auto *chain = static_cast<VkBaseOutStructure *>(out->pNext); chain;
+         chain = chain->pNext) {
+        if (chain->sType != VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_3) continue;
+        auto *properties3 = reinterpret_cast<VkFormatProperties3 *>(chain);
+        properties3->linearTilingFeatures = out->formatProperties.linearTilingFeatures;
+        properties3->optimalTilingFeatures = out->formatProperties.optimalTilingFeatures;
+        properties3->bufferFeatures = out->formatProperties.bufferFeatures;
+#if defined(OSVGPU_WDDM_FIXTURE)
+        if (owns_physical(device) && format == VK_FORMAT_R8_UNORM) {
+            properties3->linearTilingFeatures |= VK_FORMAT_FEATURE_2_HOST_IMAGE_TRANSFER_BIT;
+        }
+#endif
+    }
+}
 
 static VKAPI_ATTR VkResult VKAPI_CALL get_image_format_properties2(
     VkPhysicalDevice device, const VkPhysicalDeviceImageFormatInfo2 *info,
     VkImageFormatProperties2 *out)
 {
+    for (auto *chain = static_cast<VkBaseOutStructure *>(out->pNext); chain;
+         chain = chain->pNext) {
+        if (chain->sType != VK_STRUCTURE_TYPE_HOST_IMAGE_COPY_DEVICE_PERFORMANCE_QUERY) continue;
+        auto *performance = reinterpret_cast<VkHostImageCopyDevicePerformanceQuery *>(chain);
+        performance->optimalDeviceAccess = VK_FALSE;
+        performance->identicalMemoryLayout = VK_FALSE;
+    }
     const VkPhysicalDeviceExternalImageFormatInfo *external_info = nullptr;
     for (auto *chain = static_cast<const VkBaseInStructure *>(info->pNext); chain;
          chain = chain->pNext) {
@@ -12376,9 +12427,36 @@ static VKAPI_ATTR VkResult VKAPI_CALL get_image_format_properties2(
         out->imageFormatProperties = {};
         return VK_ERROR_FORMAT_NOT_SUPPORTED;
     }
-    return get_image_format_properties(device, info->format, info->type, info->tiling,
+    const VkResult result = get_image_format_properties(device, info->format, info->type, info->tiling,
                                        info->usage, info->flags, &out->imageFormatProperties);
+#if defined(OSVGPU_WDDM_FIXTURE)
+    if (result == VK_SUCCESS) {
+        for (auto *chain = static_cast<VkBaseOutStructure *>(out->pNext); chain;
+             chain = chain->pNext) {
+            if (chain->sType != VK_STRUCTURE_TYPE_HOST_IMAGE_COPY_DEVICE_PERFORMANCE_QUERY) continue;
+            auto *performance = reinterpret_cast<VkHostImageCopyDevicePerformanceQuery *>(chain);
+            const bool host_transfer = (info->usage & VK_IMAGE_USAGE_HOST_TRANSFER_BIT) != 0;
+            const bool supported_host_image = host_transfer && info->format == VK_FORMAT_R8_UNORM &&
+                info->tiling == VK_IMAGE_TILING_LINEAR &&
+                (info->type == VK_IMAGE_TYPE_1D || info->type == VK_IMAGE_TYPE_2D);
+            // The fixture uses the same linear backing for host and device access.
+            performance->optimalDeviceAccess = VK_TRUE;
+            performance->identicalMemoryLayout = supported_host_image ? VK_TRUE : VK_FALSE;
+        }
+    }
+#endif
+    return result;
 }
+
+#if defined(OSVGPU_WDDM_FIXTURE)
+extern "C" ICD_EXPORT void WINAPI osvgpu_vulkan_test_get_format_properties2(
+    VkPhysicalDevice device, VkFormat format, VkFormatProperties2 *out)
+{ get_format_properties2(device, format, out); }
+extern "C" ICD_EXPORT VkResult WINAPI osvgpu_vulkan_test_get_image_format_properties2(
+    VkPhysicalDevice device, const VkPhysicalDeviceImageFormatInfo2 *info,
+    VkImageFormatProperties2 *out)
+{ return get_image_format_properties2(device, info, out); }
+#endif
 
 static VKAPI_ATTR void VKAPI_CALL get_queue_family_properties2(
     VkPhysicalDevice device, uint32_t *count, VkQueueFamilyProperties2 *out)

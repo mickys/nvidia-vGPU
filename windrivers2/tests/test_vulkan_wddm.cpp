@@ -25,6 +25,12 @@
 #include <vector>
 
 extern "C" void osvgpu_vulkan_fixture_fail_layout_allocation_after(int);
+extern "C" void WINAPI osvgpu_vulkan_test_get_properties2(
+    VkPhysicalDevice, VkPhysicalDeviceProperties2 *);
+extern "C" void WINAPI osvgpu_vulkan_test_get_format_properties2(
+    VkPhysicalDevice, VkFormat, VkFormatProperties2 *);
+extern "C" VkResult WINAPI osvgpu_vulkan_test_get_image_format_properties2(
+    VkPhysicalDevice, const VkPhysicalDeviceImageFormatInfo2 *, VkImageFormatProperties2 *);
 extern "C" bool osvgpu_vulkan_fixture_descriptor_buffer_layout(
     VkDescriptorSetLayout, const VkDeviceSize *, VkDeviceSize *, uint32_t, VkDeviceSize *);
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL
@@ -7847,6 +7853,84 @@ static void test_concurrent_views(VkDevice device, VkImageViewCreateInfo info,
     std::puts("PASS concurrent image views: 8000 allocations, mixed destruction and parent teardown");
 }
 
+static void test_host_copy_capability_queries(VkPhysicalDevice physical)
+{
+    constexpr uint32_t canary = 0xcccccccc;
+    VkImageLayout src[4] = {static_cast<VkImageLayout>(canary), static_cast<VkImageLayout>(canary),
+        static_cast<VkImageLayout>(canary), static_cast<VkImageLayout>(canary)};
+    VkImageLayout dst[4] = {static_cast<VkImageLayout>(canary), static_cast<VkImageLayout>(canary),
+        static_cast<VkImageLayout>(canary), static_cast<VkImageLayout>(canary)};
+    VkPhysicalDeviceHostImageCopyProperties host{};
+    host.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_HOST_IMAGE_COPY_PROPERTIES;
+    host.copySrcLayoutCount = 0;
+    host.pCopySrcLayouts = nullptr;
+    host.copyDstLayoutCount = 0;
+    host.pCopyDstLayouts = nullptr;
+    VkPhysicalDeviceProperties2 properties{};
+    properties.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+    properties.pNext = &host;
+    osvgpu_vulkan_test_get_properties2(physical, &properties);
+    assert(host.copySrcLayoutCount == 2 && host.copyDstLayoutCount == 2);
+    assert(host.identicalMemoryTypeRequirements == VK_TRUE);
+    for (uint32_t i = 0; i < VK_UUID_SIZE; ++i) assert(host.optimalTilingLayoutUUID[i] == 0);
+
+    host.copySrcLayoutCount = 1; host.pCopySrcLayouts = src;
+    host.copyDstLayoutCount = 2; host.pCopyDstLayouts = dst;
+    osvgpu_vulkan_test_get_properties2(physical, &properties);
+    assert(host.copySrcLayoutCount == 1 && host.copyDstLayoutCount == 2);
+    assert(src[0] == VK_IMAGE_LAYOUT_GENERAL && src[1] == static_cast<VkImageLayout>(canary));
+    assert(dst[0] == VK_IMAGE_LAYOUT_GENERAL && dst[1] == VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL &&
+        dst[2] == static_cast<VkImageLayout>(canary));
+    host.copySrcLayoutCount = 4; host.copyDstLayoutCount = 4;
+    osvgpu_vulkan_test_get_properties2(physical, &properties);
+    assert(host.copySrcLayoutCount == 2 && host.copyDstLayoutCount == 2);
+    assert(src[0] == VK_IMAGE_LAYOUT_GENERAL && src[1] == VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL &&
+        src[2] == static_cast<VkImageLayout>(canary));
+    assert(dst[0] == VK_IMAGE_LAYOUT_GENERAL && dst[1] == VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL &&
+        dst[2] == static_cast<VkImageLayout>(canary));
+
+    struct UnknownChain { VkStructureType sType; void *pNext; uint32_t value; } unknown{};
+    unknown.sType = static_cast<VkStructureType>(0x7ffffffe);
+    unknown.value = canary;
+    host.pNext = &unknown;
+    osvgpu_vulkan_test_get_properties2(physical, &properties);
+    assert(host.pNext == &unknown && unknown.value == canary && unknown.sType == static_cast<VkStructureType>(0x7ffffffe));
+
+    VkFormatProperties3 properties3{};
+    properties3.sType = VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_3;
+    VkFormatProperties2 format{};
+    format.sType = VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_2;
+    format.pNext = &properties3;
+    osvgpu_vulkan_test_get_format_properties2(physical, VK_FORMAT_R8_UNORM, &format);
+    assert(properties3.linearTilingFeatures & VK_FORMAT_FEATURE_2_HOST_IMAGE_TRANSFER_BIT);
+    assert(!(properties3.optimalTilingFeatures & VK_FORMAT_FEATURE_2_HOST_IMAGE_TRANSFER_BIT));
+    osvgpu_vulkan_test_get_format_properties2(physical, VK_FORMAT_R8G8B8A8_UNORM, &format);
+    assert(!(properties3.linearTilingFeatures & VK_FORMAT_FEATURE_2_HOST_IMAGE_TRANSFER_BIT));
+
+    VkHostImageCopyDevicePerformanceQuery performance{};
+    performance.sType = VK_STRUCTURE_TYPE_HOST_IMAGE_COPY_DEVICE_PERFORMANCE_QUERY;
+    VkImageFormatProperties2 image_properties{};
+    image_properties.sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_PROPERTIES_2;
+    image_properties.pNext = &performance;
+    VkPhysicalDeviceImageFormatInfo2 info{};
+    info.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_FORMAT_INFO_2;
+    info.format = VK_FORMAT_R8_UNORM;
+    info.type = VK_IMAGE_TYPE_2D;
+    info.tiling = VK_IMAGE_TILING_LINEAR;
+    info.usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_HOST_TRANSFER_BIT;
+    assert(osvgpu_vulkan_test_get_image_format_properties2(physical, &info, &image_properties) == VK_SUCCESS);
+    assert(performance.optimalDeviceAccess && performance.identicalMemoryLayout);
+    info.usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+    assert(osvgpu_vulkan_test_get_image_format_properties2(physical, &info, &image_properties) == VK_SUCCESS);
+    assert(performance.optimalDeviceAccess && !performance.identicalMemoryLayout);
+    info.tiling = VK_IMAGE_TILING_OPTIMAL;
+    info.usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_HOST_TRANSFER_BIT;
+    performance.optimalDeviceAccess = VK_TRUE;
+    performance.identicalMemoryLayout = VK_TRUE;
+    assert(osvgpu_vulkan_test_get_image_format_properties2(physical, &info, &image_properties) == VK_ERROR_FORMAT_NOT_SUPPORTED);
+    assert(!performance.optimalDeviceAccess && !performance.identicalMemoryLayout);
+}
+
 static void test_public_linear_images(PFN_vkGetInstanceProcAddr gipa,
     PFN_vkGetDeviceProcAddr gdpa, PFN_vkCreateDevice create_device_api,
     PFN_vkDestroyDevice destroy_device_api, VkInstance instance,
@@ -9177,6 +9261,32 @@ static void test_public_linear_images(PFN_vkGetInstanceProcAddr gipa,
     assert(transition_ext(device, 1, &foreign_transition) == VK_ERROR_INITIALIZATION_FAILED);
     foreign_destroy_image(foreign_device, foreign_image, nullptr);
     destroy_device_api(foreign_device, nullptr);
+    // Exercise both advertised transfer layouts through typed and image copies.
+    VkHostImageLayoutTransitionInfo src_transfer = dst_transition;
+    src_transfer.image = host_image;
+    src_transfer.oldLayout = VK_IMAGE_LAYOUT_GENERAL;
+    src_transfer.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+    VkHostImageLayoutTransitionInfo dst_transfer = src_transfer;
+    dst_transfer.image = host_dst;
+    dst_transfer.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    assert(transition_core(device, 1, &src_transfer) == VK_SUCCESS);
+    assert(transition_core(device, 1, &dst_transfer) == VK_SUCCESS);
+    typed_upload.flags = 0; typed_upload.dstImage = host_dst;
+    typed_upload.dstImageLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    typed_upload.pRegions = &host_upload_region;
+    assert(osvgpu_vulkan_fixture_copy_memory_to_image_info(device, &typed_upload) == VK_SUCCESS);
+    tight_info.srcImage = host_image;
+    tight_info.srcImageLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+    assert(osvgpu_vulkan_fixture_copy_image_to_memory_info(device, &tight_info) == VK_SUCCESS);
+    image_copy.srcImage = host_image; image_copy.dstImage = host_dst;
+    image_copy.srcImageLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+    image_copy.dstImageLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    assert(osvgpu_vulkan_fixture_copy_image_to_image(device, &image_copy) == VK_SUCCESS);
+    src_transfer.oldLayout = src_transfer.newLayout; src_transfer.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+    dst_transfer.oldLayout = dst_transfer.newLayout; dst_transfer.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+    assert(transition_core(device, 1, &src_transfer) == VK_SUCCESS);
+    assert(transition_core(device, 1, &dst_transfer) == VK_SUCCESS);
+    image_copy.srcImageLayout = image_copy.dstImageLayout = VK_IMAGE_LAYOUT_GENERAL;
     VkImageCreateInfo host_only_info = host_image_info;
     host_only_info.usage = VK_IMAGE_USAGE_HOST_TRANSFER_BIT;
     VkImage host_only_image{};
@@ -9185,13 +9295,39 @@ static void test_public_linear_images(PFN_vkGetInstanceProcAddr gipa,
     get_image_req(device, host_only_image, &host_only_req);
     VkDeviceMemory host_only_memory = alloc(host_only_req.size);
     assert(bind_image(device, host_only_image, host_only_memory, 0) == VK_SUCCESS);
+    VkImage host_only_dst{};
+    assert(create_image(device, &host_only_info, nullptr, &host_only_dst) == VK_SUCCESS);
+    VkMemoryRequirements host_only_dst_req{};
+    get_image_req(device, host_only_dst, &host_only_dst_req);
+    VkDeviceMemory host_only_dst_memory = alloc(host_only_dst_req.size);
+    assert(bind_image(device, host_only_dst, host_only_dst_memory, 0) == VK_SUCCESS);
+    VkHostImageLayoutTransitionInfo host_only_transition = dst_transition;
+    host_only_transition.image = host_only_image;
+    host_only_transition.oldLayout = VK_IMAGE_LAYOUT_PREINITIALIZED;
+    host_only_transition.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+    assert(transition_core(device, 1, &host_only_transition) == VK_SUCCESS);
+    host_only_transition.image = host_only_dst;
+    assert(transition_core(device, 1, &host_only_transition) == VK_SUCCESS);
+    typed_upload.dstImage = host_only_image; typed_upload.dstImageLayout = VK_IMAGE_LAYOUT_GENERAL;
+    assert(osvgpu_vulkan_fixture_copy_memory_to_image_info(device, &typed_upload) == VK_SUCCESS);
+    tight_info.srcImage = host_only_image; tight_info.srcImageLayout = VK_IMAGE_LAYOUT_GENERAL;
+    assert(osvgpu_vulkan_fixture_copy_image_to_memory_info(device, &tight_info) == VK_SUCCESS);
+    image_region.srcOffset = image_region.dstOffset = {0, 0, 0};
+    image_region.extent = {8, 4, 1};
+    image_copy.srcImage = host_only_image; image_copy.dstImage = host_only_dst;
+    assert(osvgpu_vulkan_fixture_copy_image_to_image(device, &image_copy) == VK_SUCCESS);
+    tight_info.srcImage = host_only_dst;
+    assert(osvgpu_vulkan_fixture_copy_image_to_memory_info(device, &tight_info) == VK_SUCCESS);
+    for (uint32_t y = 0; y < 4; ++y) for (uint32_t x = 0; x < 8; ++x)
+        assert(tight_output[y * 8 + x] == host_upload[4 + y * 10 + x]);
+    destroy_image(device, host_only_dst, nullptr);
     image_copy.srcImage = host_only_image;
     image_copy.dstImage = host_dst;
     assert(osvgpu_vulkan_fixture_copy_image_to_image_ext(device,
         reinterpret_cast<const VkCopyImageToImageInfoEXT *>(&image_copy)) == VK_ERROR_INITIALIZATION_FAILED);
     VkHostImageLayoutTransitionInfo bad_src_layout = host_transition;
     bad_src_layout.image = host_only_image;
-    bad_src_layout.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    bad_src_layout.oldLayout = VK_IMAGE_LAYOUT_GENERAL;
     bad_src_layout.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
     assert(transition_core(device, 1, &bad_src_layout) == VK_ERROR_INITIALIZATION_FAILED);
     VkHostImageLayoutTransitionInfo bad_dst_layout = bad_src_layout;
@@ -12085,6 +12221,7 @@ int main()
     physical_count = 1;
     assert(adapter_devices(instance, luid, &physical_count, &physical) == VK_SUCCESS &&
         physical_count == 1 && physical && valid_loader_magic_value(physical));
+    test_host_copy_capability_queries(physical);
     test_external_capability_handlers(instance, physical, gipa, pdpa,
         enable_external_fixture);
     VkPhysicalDevice generic_physical{};
