@@ -1,3 +1,9 @@
+## Vulkan · full staging rollback regression
+
+Normalized UTC commit timestamp: 2026-11-26T05:35:57Z · `86f4027`
+
+The synchronous WDDM fixture fails the third staging allocation after two successful preparations, verifies that all three resources are released and the fence remains unsignaled, compares every destination byte including padding, and retries successfully. Strict builds and both private Wine replays passed. Deferred timeline scheduling and native GPU qualification remain open. Test commit 86f4027444d8d8f71958c7496d8eec1eef382357 at 2026-11-26T05:35:57Z. Approved patch SHA-256 96ef4520531e71a67c5876f863dc5cea7611d0e23abf69c01e0b47c051f13845. Independent review vulkan-review-staging-rollback-payload-96ef4520. Evidence at ./evidence.html#vulkan-staging-rollback-86f4027.
+
 ## Vulkan · submission image layout ownership
 
 Normalized UTC commit timestamp: 2026-11-26T05:31:33Z · `7472c08`
