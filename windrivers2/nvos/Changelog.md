@@ -1,3 +1,9 @@
+## Vulkan · push constant stage coverage fixture
+
+Normalized UTC commit timestamp: 2026-11-26T06:11:46Z · `7897115`
+
+Strict Werror production ICD, WDDM fixture and direct ICD builds passed; both private Wine replays passed. The WDDM fixture validates push-constant stage coverage across overlapping layout ranges, owned command data, compatible layouts, execution state and reset. The production command lookup remains fixture-guarded; public vkCmdPushConstants remains Blocked, and shader consumption is unqualified. Code commit 789711588b5658152a29d3694e03de32f6e080a1 at 2026-11-26T06:11:46Z; approved patch SHA-256 df14ba02fd7b8d51e32a536700fa9eae3e6afe4e9171daba652e41d6108b96b7. Build log SHA-256 eb7622770187e494c5a12bc282908734e1d10ecf814e1dacc11e36baf7364b2b; private Wine WDDM replay log SHA-256 89460c0e591b2b32338d9195afa9d71a9c5280f4e6fa03262c8106af59785ea7; private direct ICD replay log SHA-256 86bed59c39fab2f92898af5c1c395b9c2a1f9f3e20812a25660d31e90f234fb5. Independent review: vulkan-review-push-stage-df14ba02. Evidence: ./evidence.html#vulkan-push-constants-stage-coverage-7897115.
+
 ## Vulkan · deterministic event wait and layout retirement fixture
 
 Normalized UTC commit timestamp: 2026-11-26T05:52:47Z · `82b2261`
