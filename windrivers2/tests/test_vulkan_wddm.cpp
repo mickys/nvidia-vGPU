@@ -132,6 +132,9 @@ extern "C" void osvgpu_vulkan_fixture_destroy_descriptor_update_template(
     VkDevice, VkDescriptorUpdateTemplate, const VkAllocationCallbacks *);
 extern "C" bool osvgpu_vulkan_fixture_descriptor_update_template_state(
     VkDevice, VkDescriptorUpdateTemplate, const VkDescriptorUpdateTemplateEntry *, uint32_t);
+extern "C" bool osvgpu_vulkan_fixture_descriptor_binding_state(VkCommandBuffer,
+    uint32_t, VkPipelineLayout, VkPipelineBindPoint, uint32_t, uint32_t,
+    const VkDescriptorSet *, uint32_t, const uint32_t *);
 extern "C" VkResult WINAPI osvgpu_vulkan_fixture_set_debug_utils_object_name(
     VkDevice, const VkDebugUtilsObjectNameInfoEXT *);
 extern "C" VkResult WINAPI osvgpu_vulkan_fixture_set_debug_utils_object_tag(
@@ -5011,8 +5014,13 @@ static void test_public_descriptor_pool_lifecycle(PFN_vkGetInstanceProcAddr gipa
         gdpa(device, "vkFreeDescriptorSets"));
     const auto update_sets = reinterpret_cast<PFN_vkUpdateDescriptorSets>(
         gdpa(device, "vkUpdateDescriptorSets"));
+    const auto create_pipeline_layout = reinterpret_cast<PFN_vkCreatePipelineLayout>(
+        gdpa(device, "vkCreatePipelineLayout"));
+    const auto destroy_pipeline_layout = reinterpret_cast<PFN_vkDestroyPipelineLayout>(
+        gdpa(device, "vkDestroyPipelineLayout"));
     assert(create_set_layout && destroy_set_layout && create_pool && destroy_pool &&
-        reset_pool && allocate_sets && free_sets && update_sets);
+        reset_pool && allocate_sets && free_sets && update_sets &&
+        create_pipeline_layout && destroy_pipeline_layout);
     const char *commands[] = {"vkCreateDescriptorPool", "vkDestroyDescriptorPool",
         "vkResetDescriptorPool", "vkAllocateDescriptorSets", "vkFreeDescriptorSets",
         "vkUpdateDescriptorSets"};
@@ -5118,15 +5126,16 @@ static void test_public_descriptor_pool_lifecycle(PFN_vkGetInstanceProcAddr gipa
     assert(template_state.freed == 3 && template_state.callbacks_under_device_lock == 0);
     std::puts("PASS descriptor update-template object lifecycle: copied entries, layout/type/range validation, allocator ownership, extension-gated dispatch");
 
-    VkDescriptorPoolSize duplicate_sizes[3]{};
-    duplicate_sizes[0] = {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1};
-    duplicate_sizes[1] = {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1};
+    VkDescriptorPoolSize duplicate_sizes[4]{};
+    duplicate_sizes[0] = {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 2};
+    duplicate_sizes[1] = {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 2};
     duplicate_sizes[2] = {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1};
+    duplicate_sizes[3] = {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 1};
     VkDescriptorPoolCreateInfo pool_info{};
     pool_info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
     pool_info.flags = VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT;
     pool_info.maxSets = 3;
-    pool_info.poolSizeCount = 3;
+    pool_info.poolSizeCount = 4;
     pool_info.pPoolSizes = duplicate_sizes;
     VkDescriptorPool pool{};
     assert(create_pool(device, &pool_info, nullptr, &pool) == VK_SUCCESS && pool);
@@ -5161,6 +5170,196 @@ static void test_public_descriptor_pool_lifecycle(PFN_vkGetInstanceProcAddr gipa
         stored_template_type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER &&
         !std::memcmp(&stored_template_buffer, &template_buffer, sizeof(template_buffer)));
     destroy_template(device, public_template, nullptr);
+    VkPipelineLayoutCreateInfo pipeline_info{};
+    pipeline_info.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+    pipeline_info.setLayoutCount = 1;
+    pipeline_info.pSetLayouts = &layout;
+    VkPipelineLayout pipeline_layout{};
+    assert(create_pipeline_layout(device, &pipeline_info, nullptr, &pipeline_layout) ==
+        VK_SUCCESS && pipeline_layout);
+    const auto create_command_pool = reinterpret_cast<PFN_vkCreateCommandPool>(
+        gdpa(device, "vkCreateCommandPool"));
+    const auto destroy_command_pool = reinterpret_cast<PFN_vkDestroyCommandPool>(
+        gdpa(device, "vkDestroyCommandPool"));
+    const auto allocate_command_buffers = reinterpret_cast<PFN_vkAllocateCommandBuffers>(
+        gdpa(device, "vkAllocateCommandBuffers"));
+    const auto free_command_buffers = reinterpret_cast<PFN_vkFreeCommandBuffers>(
+        gdpa(device, "vkFreeCommandBuffers"));
+    const auto begin_command_buffer = reinterpret_cast<PFN_vkBeginCommandBuffer>(
+        gdpa(device, "vkBeginCommandBuffer"));
+    const auto end_command_buffer = reinterpret_cast<PFN_vkEndCommandBuffer>(
+        gdpa(device, "vkEndCommandBuffer"));
+    const auto reset_command_pool = reinterpret_cast<PFN_vkResetCommandPool>(
+        gdpa(device, "vkResetCommandPool"));
+    const auto bind_descriptor_sets = reinterpret_cast<PFN_vkCmdBindDescriptorSets>(
+        gdpa(device, "vkCmdBindDescriptorSets"));
+    assert(create_command_pool && destroy_command_pool && allocate_command_buffers &&
+        free_command_buffers &&
+        begin_command_buffer && end_command_buffer && reset_command_pool &&
+        bind_descriptor_sets);
+    VkCommandPoolCreateInfo command_pool_info{};
+    command_pool_info.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
+    VkCommandPool command_pool{};
+    assert(create_command_pool(device, &command_pool_info, nullptr, &command_pool) ==
+        VK_SUCCESS && command_pool);
+    VkCommandBufferAllocateInfo command_allocate_info{};
+    command_allocate_info.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+    command_allocate_info.commandPool = command_pool;
+    command_allocate_info.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+    command_allocate_info.commandBufferCount = 1;
+    VkCommandBuffer command_buffer{};
+    assert(allocate_command_buffers(device, &command_allocate_info, &command_buffer) ==
+        VK_SUCCESS && command_buffer);
+    VkCommandBufferBeginInfo command_begin_info{};
+    command_begin_info.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+    assert(begin_command_buffer(command_buffer, &command_begin_info) == VK_SUCCESS);
+    bind_descriptor_sets(command_buffer, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline_layout,
+        0, 1, &first, 0, nullptr);
+    assert(osvgpu_vulkan_fixture_descriptor_binding_state(command_buffer, 1,
+        pipeline_layout, VK_PIPELINE_BIND_POINT_COMPUTE, 0, 1, &first, 0, nullptr));
+    assert(end_command_buffer(command_buffer) == VK_SUCCESS);
+    assert(reset_command_pool(device, command_pool, 0) == VK_SUCCESS);
+    assert(begin_command_buffer(command_buffer, &command_begin_info) == VK_SUCCESS);
+    assert(osvgpu_vulkan_fixture_descriptor_binding_state(command_buffer, 0,
+        pipeline_layout, VK_PIPELINE_BIND_POINT_COMPUTE, 0, 1, &first, 0, nullptr));
+    const auto second_layout = reinterpret_cast<PFN_vkCreateDescriptorSetLayout>(
+        gdpa(device, "vkCreateDescriptorSetLayout"));
+    VkDescriptorSetLayoutCreateInfo incompatible_info = layout_info;
+    VkDescriptorSetLayoutBinding incompatible_binding = bindings[0];
+    incompatible_binding.descriptorCount = 1;
+    incompatible_info.bindingCount = 1;
+    incompatible_info.pBindings = &incompatible_binding;
+    VkDescriptorSetLayout incompatible_layout{};
+    assert(second_layout(device, &incompatible_info, nullptr, &incompatible_layout) ==
+        VK_SUCCESS && incompatible_layout);
+    VkDescriptorSetAllocateInfo incompatible_allocate = allocate_info;
+    incompatible_allocate.pSetLayouts = &incompatible_layout;
+    VkDescriptorSet incompatible_set{};
+    assert(allocate_sets(device, &incompatible_allocate, &incompatible_set) ==
+        VK_SUCCESS && incompatible_set);
+    VkCommandBuffer bad_buffer{};
+    assert(allocate_command_buffers(device, &command_allocate_info, &bad_buffer) ==
+        VK_SUCCESS && bad_buffer);
+    assert(begin_command_buffer(bad_buffer, &command_begin_info) == VK_SUCCESS);
+    bind_descriptor_sets(bad_buffer, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline_layout,
+        0, 1, &incompatible_set, 0, nullptr);
+    assert(end_command_buffer(bad_buffer) == VK_ERROR_INITIALIZATION_FAILED);
+    assert(reset_command_pool(device, command_pool, 0) == VK_SUCCESS);
+    const VkDescriptorSet foreign_set = reinterpret_cast<VkDescriptorSet>(
+        static_cast<uintptr_t>(1));
+    assert(begin_command_buffer(command_buffer, &command_begin_info) == VK_SUCCESS);
+    bind_descriptor_sets(command_buffer, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline_layout,
+        0, 1, &foreign_set, 0, nullptr);
+    assert(end_command_buffer(command_buffer) == VK_ERROR_INITIALIZATION_FAILED);
+    assert(reset_command_pool(device, command_pool, 0) == VK_SUCCESS);
+    assert(begin_command_buffer(command_buffer, &command_begin_info) == VK_SUCCESS);
+    bind_descriptor_sets(command_buffer, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline_layout,
+        1, 1, &first, 0, nullptr);
+    assert(end_command_buffer(command_buffer) == VK_ERROR_INITIALIZATION_FAILED);
+    assert(reset_command_pool(device, command_pool, 0) == VK_SUCCESS);
+    VkDescriptorSetLayoutBinding dynamic_binding{};
+    dynamic_binding.binding = 0;
+    dynamic_binding.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC;
+    dynamic_binding.descriptorCount = 1;
+    dynamic_binding.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+    VkDescriptorSetLayoutCreateInfo dynamic_layout_info{};
+    dynamic_layout_info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
+    dynamic_layout_info.bindingCount = 1;
+    dynamic_layout_info.pBindings = &dynamic_binding;
+    VkDescriptorSetLayout dynamic_layout{};
+    assert(create_set_layout(device, &dynamic_layout_info, nullptr, &dynamic_layout) ==
+        VK_SUCCESS && dynamic_layout);
+    VkPipelineLayoutCreateInfo dynamic_pipeline_info{};
+    dynamic_pipeline_info.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+    dynamic_pipeline_info.setLayoutCount = 1;
+    dynamic_pipeline_info.pSetLayouts = &dynamic_layout;
+    VkPipelineLayout dynamic_pipeline{};
+    assert(create_pipeline_layout(device, &dynamic_pipeline_info, nullptr,
+        &dynamic_pipeline) == VK_SUCCESS && dynamic_pipeline);
+    VkDescriptorSetAllocateInfo dynamic_allocate = allocate_info;
+    dynamic_allocate.pSetLayouts = &dynamic_layout;
+    VkDescriptorSet dynamic_set{};
+    assert(allocate_sets(device, &dynamic_allocate, &dynamic_set) == VK_SUCCESS &&
+        dynamic_set);
+    const uint32_t dynamic_offset = 4;
+    assert(begin_command_buffer(command_buffer, &command_begin_info) == VK_SUCCESS);
+    bind_descriptor_sets(command_buffer, VK_PIPELINE_BIND_POINT_COMPUTE,
+        dynamic_pipeline, 0, 1, &dynamic_set, 1, &dynamic_offset);
+    assert(osvgpu_vulkan_fixture_descriptor_binding_state(command_buffer, 1,
+        dynamic_pipeline, VK_PIPELINE_BIND_POINT_COMPUTE, 0, 1, &dynamic_set,
+        1, &dynamic_offset));
+    assert(end_command_buffer(command_buffer) == VK_SUCCESS);
+    assert(reset_command_pool(device, command_pool, 0) == VK_SUCCESS);
+    assert(begin_command_buffer(command_buffer, &command_begin_info) == VK_SUCCESS);
+    bind_descriptor_sets(command_buffer, VK_PIPELINE_BIND_POINT_COMPUTE,
+        dynamic_pipeline, 0, 1, &dynamic_set, 0, nullptr);
+    assert(end_command_buffer(command_buffer) == VK_ERROR_INITIALIZATION_FAILED);
+    assert(reset_command_pool(device, command_pool, 0) == VK_SUCCESS);
+    const uint32_t misaligned_dynamic_offset = 3;
+    assert(begin_command_buffer(command_buffer, &command_begin_info) == VK_SUCCESS);
+    bind_descriptor_sets(command_buffer, VK_PIPELINE_BIND_POINT_COMPUTE,
+        dynamic_pipeline, 0, 1, &dynamic_set, 1, &misaligned_dynamic_offset);
+    assert(end_command_buffer(command_buffer) == VK_ERROR_INITIALIZATION_FAILED);
+    assert(reset_command_pool(device, command_pool, 0) == VK_SUCCESS);
+    assert(begin_command_buffer(command_buffer, &command_begin_info) == VK_SUCCESS);
+    bind_descriptor_sets(command_buffer, VK_PIPELINE_BIND_POINT_COMPUTE,
+        dynamic_pipeline, 0, 1, &dynamic_set, 1, &dynamic_offset);
+    assert(free_sets(device, pool, 1, &dynamic_set) == VK_SUCCESS);
+    assert(end_command_buffer(command_buffer) == VK_ERROR_INITIALIZATION_FAILED);
+    assert(reset_command_pool(device, command_pool, 0) == VK_SUCCESS);
+    const auto get_binding_queue = reinterpret_cast<PFN_vkGetDeviceQueue>(
+        gdpa(device, "vkGetDeviceQueue"));
+    const auto submit_binding_commands = reinterpret_cast<PFN_vkQueueSubmit>(
+        gdpa(device, "vkQueueSubmit"));
+    assert(get_binding_queue && submit_binding_commands);
+    VkQueue binding_queue{};
+    get_binding_queue(device, 0, 0, &binding_queue);
+    assert(binding_queue && allocate_sets(device, &dynamic_allocate, &dynamic_set) == VK_SUCCESS);
+    assert(begin_command_buffer(command_buffer, &command_begin_info) == VK_SUCCESS);
+    bind_descriptor_sets(command_buffer, VK_PIPELINE_BIND_POINT_COMPUTE,
+        dynamic_pipeline, 0, 1, &dynamic_set, 1, &dynamic_offset);
+    assert(end_command_buffer(command_buffer) == VK_SUCCESS);
+    assert(free_sets(device, pool, 1, &dynamic_set) == VK_SUCCESS);
+    VkSubmitInfo stale_binding{};
+    stale_binding.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+    stale_binding.commandBufferCount = 1;
+    stale_binding.pCommandBuffers = &command_buffer;
+    assert(submit_binding_commands(binding_queue, 1, &stale_binding, VK_NULL_HANDLE) ==
+        VK_ERROR_INITIALIZATION_FAILED);
+    assert(reset_command_pool(device, command_pool, 0) == VK_SUCCESS);
+
+    // Recording into a separate command pool must not be touched by
+    // descriptor-set teardown running on another thread.
+    VkCommandPool recording_pool{};
+    assert(create_command_pool(device, &command_pool_info, nullptr, &recording_pool) == VK_SUCCESS);
+    VkCommandBufferAllocateInfo recording_allocate = command_allocate_info;
+    recording_allocate.commandPool = recording_pool;
+    VkCommandBuffer recording_buffer{};
+    assert(allocate_command_buffers(device, &recording_allocate, &recording_buffer) == VK_SUCCESS);
+    std::thread recording_worker([&] {
+        for (unsigned i = 0; i < 128; ++i) {
+            assert(begin_command_buffer(recording_buffer, &command_begin_info) == VK_SUCCESS);
+            bind_descriptor_sets(recording_buffer, VK_PIPELINE_BIND_POINT_COMPUTE,
+                pipeline_layout, 0, 1, &first, 0, nullptr);
+            assert(end_command_buffer(recording_buffer) == VK_SUCCESS);
+            assert(reset_command_pool(device, recording_pool, 0) == VK_SUCCESS);
+        }
+    });
+    for (unsigned i = 0; i < 128; ++i) {
+        assert(allocate_sets(device, &dynamic_allocate, &dynamic_set) == VK_SUCCESS);
+        assert(free_sets(device, pool, 1, &dynamic_set) == VK_SUCCESS);
+    }
+    recording_worker.join();
+    destroy_command_pool(device, recording_pool, nullptr);
+    std::puts("PASS descriptor binding lifetime: stale submit rejected and concurrent recording survives unrelated set teardown");
+    std::puts("PASS vkCmdBindDescriptorSets fixture: ownership/layout/range checks, dynamic offset count/alignment, handle/offset snapshots, reset and set-free invalidation; no graphics/compute descriptor execution");
+    destroy_pipeline_layout(device, dynamic_pipeline, nullptr);
+    destroy_set_layout(device, dynamic_layout, nullptr);
+    free_command_buffers(device, command_pool, 1, &bad_buffer);
+    destroy_set_layout(device, incompatible_layout, nullptr);
+    assert(free_sets(device, pool, 1, &incompatible_set) == VK_SUCCESS);
+    destroy_command_pool(device, command_pool, nullptr);
+    destroy_pipeline_layout(device, pipeline_layout, nullptr);
     VkDescriptorBufferInfo buffer_infos[2] = {
         {reinterpret_cast<VkBuffer>(0x1234), 16, 64},
         {reinterpret_cast<VkBuffer>(0x5678), 32, 96}};
@@ -5179,6 +5378,18 @@ static void test_public_descriptor_pool_lifecycle(PFN_vkGetInstanceProcAddr gipa
         &stored_type, &stored_buffer, &stored_size) &&
         stored_type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER &&
         !std::memcmp(&stored_buffer, &buffer_infos[1], sizeof(stored_buffer)));
+    write.dstArrayElement = 1;
+    write.descriptorCount = 1;
+    VkDescriptorBufferInfo replacement_info = buffer_infos[1];
+    replacement_info.offset = 48;
+    write.pBufferInfo = &replacement_info;
+    update_sets(device, 1, &write, 0, nullptr);
+    stored_size = sizeof(stored_buffer);
+    assert(osvgpu_vulkan_fixture_copy_descriptor_payload(device, first, 0, 1,
+        &stored_type, &stored_buffer, &stored_size) && stored_buffer.offset == 48);
+    write.dstArrayElement = 0;
+    write.descriptorCount = 2;
+    write.pBufferInfo = buffer_infos;
     write.dstBinding = 1;
     write.descriptorCount = 1;
     write.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
@@ -5256,13 +5467,13 @@ static void test_public_descriptor_pool_lifecycle(PFN_vkGetInstanceProcAddr gipa
     assert(osvgpu_vulkan_fixture_create_descriptor_update_template(device,
         &span_template_info, nullptr, &span_template) == VK_ERROR_VALIDATION_FAILED);
     span_bindings[2].stageFlags = VK_SHADER_STAGE_VERTEX_BIT;
-    VkDescriptorSetLayout incompatible_layout{};
-    assert(create_set_layout(device, &span_info, nullptr, &incompatible_layout) == VK_SUCCESS);
-    span_template_info.descriptorSetLayout = incompatible_layout;
+    VkDescriptorSetLayout incompatible_span_layout{};
+    assert(create_set_layout(device, &span_info, nullptr, &incompatible_span_layout) == VK_SUCCESS);
+    span_template_info.descriptorSetLayout = incompatible_span_layout;
     span_entry.descriptorCount = 2;
     assert(osvgpu_vulkan_fixture_create_descriptor_update_template(device,
         &span_template_info, nullptr, &span_template) == VK_ERROR_VALIDATION_FAILED);
-    destroy_set_layout(device, incompatible_layout, nullptr);
+    destroy_set_layout(device, incompatible_span_layout, nullptr);
     span_bindings[2].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
     span_template_info.descriptorSetLayout = span_layout;
     span_entry.descriptorCount = 3;
