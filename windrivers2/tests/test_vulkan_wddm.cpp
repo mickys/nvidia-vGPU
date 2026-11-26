@@ -3021,8 +3021,11 @@ static void test_public_linear_images(PFN_vkGetInstanceProcAddr gipa,
     const auto bind_image = reinterpret_cast<PFN_vkBindImageMemory>(gdpa(device, "vkBindImageMemory"));
     const auto get_image_req2 = reinterpret_cast<PFN_vkGetImageMemoryRequirements2KHR>(gdpa(device, "vkGetImageMemoryRequirements2KHR"));
     const auto get_sparse_req2 = reinterpret_cast<PFN_vkGetImageSparseMemoryRequirements2KHR>(gdpa(device, "vkGetImageSparseMemoryRequirements2KHR"));
+    const auto get_sparse_req = reinterpret_cast<PFN_vkGetImageSparseMemoryRequirements>(gdpa(device, "vkGetImageSparseMemoryRequirements"));
     const auto bind_image2 = reinterpret_cast<PFN_vkBindImageMemory2KHR>(gdpa(device, "vkBindImageMemory2KHR"));
-    assert(get_image_req2 && get_sparse_req2 && bind_image2);
+    assert(get_image_req2 && get_sparse_req2 && get_sparse_req && bind_image2 &&
+        gipa(instance, "vkGetImageSparseMemoryRequirements") ==
+            reinterpret_cast<PFN_vkVoidFunction>(get_sparse_req));
     const auto get_layout = reinterpret_cast<PFN_vkGetImageSubresourceLayout>(
         gdpa(device, "vkGetImageSubresourceLayout"));
     const auto create_pool = reinterpret_cast<PFN_vkCreateCommandPool>(gdpa(device, "vkCreateCommandPool"));
@@ -3077,6 +3080,12 @@ static void test_public_linear_images(PFN_vkGetInstanceProcAddr gipa,
     VkImage source_image{};
     assert(create_image(device, &image_info, &image_allocator, &source_image) == VK_SUCCESS &&
         source_image);
+    image_info.flags = VK_IMAGE_CREATE_SPARSE_BINDING_BIT |
+        VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT;
+    VkImage sparse_image{};
+    assert(create_image(device, &image_info, nullptr, &sparse_image) ==
+        VK_ERROR_FEATURE_NOT_PRESENT && !sparse_image);
+    image_info.flags = 0;
     image_info.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
     VkImage destination_image{};
     assert(create_image(device, &image_info, &image_allocator, &destination_image) == VK_SUCCESS &&
@@ -3088,6 +3097,18 @@ static void test_public_linear_images(PFN_vkGetInstanceProcAddr gipa,
     std::memset(sparse_results, 0xa5, sizeof(sparse_results));
     uint32_t sparse_count = 2;
     get_sparse_req2(device, &sparse_info, &sparse_count, sparse_results);
+    assert(sparse_count == 0);
+    VkSparseImageMemoryRequirements core_sparse_results[2]{};
+    std::memset(core_sparse_results, 0x5a, sizeof(core_sparse_results));
+    sparse_count = 2;
+    get_sparse_req(device, source_image, &sparse_count, core_sparse_results);
+    assert(sparse_count == 0);
+    for (const auto &item : core_sparse_results) {
+        const auto *bytes = reinterpret_cast<const unsigned char *>(&item);
+        for (size_t i = 0; i < sizeof(item); ++i) assert(bytes[i] == 0x5a);
+    }
+    sparse_count = 9;
+    get_sparse_req(device, source_image, &sparse_count, nullptr);
     assert(sparse_count == 0);
     for (const auto &item : sparse_results) {
         const auto *bytes = reinterpret_cast<const unsigned char *>(&item);
@@ -4292,6 +4313,44 @@ int main()
         !gdpa(gated_device, "vkBindImageMemory2KHR") &&
         !gdpa(gated_device, "vkGetBufferMemoryRequirements2KHR") &&
         !gdpa(gated_device, "vkGetImageMemoryRequirements2KHR"));
+    const auto get_sparse_core_gated = reinterpret_cast<PFN_vkGetImageSparseMemoryRequirements>(
+        gdpa(gated_device, "vkGetImageSparseMemoryRequirements"));
+    assert(get_sparse_core_gated &&
+        !gdpa(gated_device, "vkGetImageSparseMemoryRequirements2KHR") &&
+        gipa(instance, "vkGetImageSparseMemoryRequirements") ==
+            reinterpret_cast<PFN_vkVoidFunction>(get_sparse_core_gated));
+    const auto create_image_gated = reinterpret_cast<PFN_vkCreateImage>(
+        gdpa(gated_device, "vkCreateImage"));
+    const auto destroy_image_gated = reinterpret_cast<PFN_vkDestroyImage>(
+        gdpa(gated_device, "vkDestroyImage"));
+    assert(create_image_gated && destroy_image_gated);
+    VkImageCreateInfo sparse_query_image_info{};
+    sparse_query_image_info.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+    sparse_query_image_info.imageType = VK_IMAGE_TYPE_2D;
+    sparse_query_image_info.format = VK_FORMAT_R8_UNORM;
+    sparse_query_image_info.extent = {4, 2, 1};
+    sparse_query_image_info.mipLevels = sparse_query_image_info.arrayLayers = 1;
+    sparse_query_image_info.samples = VK_SAMPLE_COUNT_1_BIT;
+    sparse_query_image_info.tiling = VK_IMAGE_TILING_LINEAR;
+    sparse_query_image_info.usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+    sparse_query_image_info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    sparse_query_image_info.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    VkImage gated_image{};
+    assert(create_image_gated(gated_device, &sparse_query_image_info, nullptr,
+        &gated_image) == VK_SUCCESS && gated_image);
+    uint32_t gated_sparse_count = 5;
+    get_sparse_core_gated(gated_device, gated_image, &gated_sparse_count, nullptr);
+    assert(gated_sparse_count == 0);
+    VkSparseImageMemoryRequirements gated_sparse_canary{};
+    std::memset(&gated_sparse_canary, 0xc3, sizeof(gated_sparse_canary));
+    get_sparse_core_gated(gated_device, gated_image, &gated_sparse_count,
+        &gated_sparse_canary);
+    assert(gated_sparse_count == 0);
+    const auto *gated_sparse_bytes = reinterpret_cast<const unsigned char *>(
+        &gated_sparse_canary);
+    for (size_t i = 0; i < sizeof(gated_sparse_canary); ++i)
+        assert(gated_sparse_bytes[i] == 0xc3);
+    destroy_image_gated(gated_device, gated_image, nullptr);
     const auto destroy_device_for_memory = reinterpret_cast<PFN_vkDestroyDevice>(
         gipa(instance, "vkDestroyDevice"));
     assert(destroy_device_for_memory);

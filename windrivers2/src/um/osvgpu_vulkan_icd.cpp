@@ -2905,6 +2905,18 @@ static VKAPI_ATTR void VKAPI_CALL get_image_sparse_memory_requirements2(
     // sparse memory requirements and the output array must remain untouched.
 }
 
+static VKAPI_ATTR void VKAPI_CALL get_image_sparse_memory_requirements(
+    VkDevice device, VkImage image, uint32_t *count,
+    VkSparseImageMemoryRequirements *)
+{
+    if (!count) return;
+    *count = 0;
+    if (!device || !image || image->owner != device || !image->live)
+        return;
+    // Sparse image creation is not supported by this profile. Core Vulkan
+    // requires zero requirements and no array writes for non-residency images.
+}
+
 static VKAPI_ATTR VkResult VKAPI_CALL bind_buffer_memory2(VkDevice device,
     uint32_t count, const VkBindBufferMemoryInfo *infos)
 {
@@ -5001,6 +5013,8 @@ static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL get_device_proc_addr(
         return device->bind_memory2_enabled ? reinterpret_cast<PFN_vkVoidFunction>(bind_image_memory2) : nullptr;
     if (!std::strcmp(name, "vkGetImageSparseMemoryRequirements2KHR"))
         return device->memory_requirements2_enabled ? reinterpret_cast<PFN_vkVoidFunction>(get_image_sparse_memory_requirements2) : nullptr;
+    if (!std::strcmp(name, "vkGetImageSparseMemoryRequirements"))
+        return reinterpret_cast<PFN_vkVoidFunction>(get_image_sparse_memory_requirements);
     if (!std::strcmp(name, "vkGetImageSubresourceLayout"))
         return reinterpret_cast<PFN_vkVoidFunction>(get_image_subresource_layout);
     if (!std::strcmp(name, "vkDestroyBuffer"))
@@ -5133,6 +5147,7 @@ vk_icdGetInstanceProcAddr(VkInstance instance, const char *name)
     PROC(vkGetBufferMemoryRequirements2KHR, get_buffer_memory_requirements2);
     PROC(vkGetImageMemoryRequirements2KHR, get_image_memory_requirements2);
     PROC(vkGetImageSparseMemoryRequirements2KHR, get_image_sparse_memory_requirements2);
+    PROC(vkGetImageSparseMemoryRequirements, get_image_sparse_memory_requirements);
     PROC(vkBindBufferMemory2KHR, bind_buffer_memory2);
     PROC(vkBindImageMemory2KHR, bind_image_memory2);
     PROC(vkDestroyDevice, destroy_device);
