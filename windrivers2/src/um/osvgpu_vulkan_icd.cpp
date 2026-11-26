@@ -20,6 +20,7 @@
 
 #include <algorithm>
 #include <cstdlib>
+#include <cstddef>
 #include <cstring>
 #include <new>
 
@@ -239,6 +240,19 @@ struct VkCommandBuffer_T {
     bool submitted_once;
     VkRecordedCommand *commands;
 };
+struct VkDebugUtilsObjectTag_T {
+    VkDebugUtilsObjectTag_T *next;
+    uint64_t tag_name;
+    size_t size;
+    void *bytes;
+};
+struct VkDebugUtilsObjectMetadata_T {
+    VkDebugUtilsObjectMetadata_T *next;
+    VkObjectType type;
+    uint64_t handle;
+    char *name;
+    VkDebugUtilsObjectTag_T *tags;
+};
 struct VkDevice_T {
     VK_LOADER_DATA loader;
     VkPhysicalDevice physical;
@@ -260,6 +274,7 @@ struct VkDevice_T {
     VkShaderModule_T *shader_modules;
     VkDescriptorSetLayout_T *descriptor_set_layouts;
     VkPipelineLayout_T *pipeline_layouts;
+    VkDebugUtilsObjectMetadata_T *debug_utils_metadata;
     bool maintenance1_enabled;
     bool bind_memory2_enabled;
     bool memory_requirements2_enabled;
@@ -268,6 +283,8 @@ struct VkDevice_T {
     bool queue_busy;
     bool lost;
 };
+static void debug_utils_clear_object_metadata(VkDevice device, VkObjectType type,
+    uint64_t key);
 
 #ifdef OSVGPU_WDDM_FIXTURE
 extern bool fixture_wddm_candidate(LUID);
@@ -417,6 +434,8 @@ static void release_memory_object(VkDeviceMemory memory)
     if (!memory) return;
     if (memory->owner) {
         VkDevice device = memory->owner;
+        debug_utils_clear_object_metadata(device, VK_OBJECT_TYPE_DEVICE_MEMORY,
+            static_cast<uint64_t>(reinterpret_cast<uintptr_t>(memory)));
         unlink_memory(device, memory);
         if (memory->committed_size <= device->allocated_memory_bytes)
             device->allocated_memory_bytes -= memory->committed_size;
@@ -620,6 +639,296 @@ static constexpr VkDebugUtilsMessageTypeFlagsEXT supported_debug_utils_types =
     VK_DEBUG_UTILS_MESSAGE_TYPE_GENERAL_BIT_EXT |
     VK_DEBUG_UTILS_MESSAGE_TYPE_VALIDATION_BIT_EXT |
     VK_DEBUG_UTILS_MESSAGE_TYPE_PERFORMANCE_BIT_EXT;
+
+#ifdef _WIN32
+static void *debug_utils_allocate(VkDevice device, size_t size, size_t alignment)
+{
+    const auto &allocator = device->allocator;
+    return allocator.pfnAllocation ? allocator.pfnAllocation(allocator.pUserData,
+        size, alignment, VK_SYSTEM_ALLOCATION_SCOPE_OBJECT) : std::malloc(size);
+}
+
+static void debug_utils_free(VkDevice device, void *storage)
+{
+    if (!storage) return;
+    const auto &allocator = device->allocator;
+    if (allocator.pfnFree) allocator.pfnFree(allocator.pUserData, storage);
+    else std::free(storage);
+}
+
+template <typename T>
+static uint64_t debug_utils_handle_key(T handle)
+{
+    return static_cast<uint64_t>(reinterpret_cast<uintptr_t>(handle));
+}
+
+static bool debug_utils_object_owned(VkDevice device, VkObjectType type, uint64_t key)
+{
+    if (!device || !key) return false;
+    switch (type) {
+    case VK_OBJECT_TYPE_DEVICE: return key == debug_utils_handle_key(device);
+    case VK_OBJECT_TYPE_QUEUE: return key == debug_utils_handle_key(&device->queue);
+    case VK_OBJECT_TYPE_COMMAND_POOL:
+        for (VkCommandPool p = device->command_pools; p; p = p->next)
+            if (key == debug_utils_handle_key(p)) return p->live;
+        return false;
+    case VK_OBJECT_TYPE_COMMAND_BUFFER:
+        for (VkCommandPool p = device->command_pools; p; p = p->next)
+            for (VkCommandBuffer b = p->buffers; b; b = b->next)
+                if (key == debug_utils_handle_key(b)) return b->live;
+        return false;
+    case VK_OBJECT_TYPE_BUFFER:
+        for (VkBuffer b = device->owned_buffers; b; b = b->next)
+            if (key == debug_utils_handle_key(b)) return b->live && !b->destroy_requested;
+        return false;
+    case VK_OBJECT_TYPE_IMAGE:
+        for (VkImage i = device->images; i; i = i->next)
+            if (key == debug_utils_handle_key(i)) return i->live;
+        return false;
+    case VK_OBJECT_TYPE_DEVICE_MEMORY:
+        for (VkDeviceMemory m = device->memories; m; m = m->next)
+            if (key == debug_utils_handle_key(m)) return !m->freed;
+        return false;
+    case VK_OBJECT_TYPE_FENCE:
+        for (VkFence f = device->fences; f; f = f->next)
+            if (key == debug_utils_handle_key(f)) return true;
+        return false;
+    case VK_OBJECT_TYPE_SEMAPHORE:
+        for (VkSemaphore s = device->semaphores; s; s = s->next)
+            if (key == debug_utils_handle_key(s)) return true;
+        return false;
+    case VK_OBJECT_TYPE_EVENT:
+        for (VkEvent e = device->events; e; e = e->next)
+            if (key == debug_utils_handle_key(e)) return true;
+        return false;
+    case VK_OBJECT_TYPE_SHADER_MODULE:
+        for (VkShaderModule m = device->shader_modules; m; m = m->next)
+            if (key == debug_utils_handle_key(m)) return true;
+        return false;
+    case VK_OBJECT_TYPE_PIPELINE_CACHE:
+        for (VkPipelineCache c = device->pipeline_caches; c; c = c->next)
+            if (key == debug_utils_handle_key(c)) return c->owner == device;
+        return false;
+    default: return false;
+    }
+}
+
+static VkDebugUtilsObjectMetadata_T *debug_utils_find_metadata(VkDevice device,
+    VkObjectType type, uint64_t key)
+{
+    for (auto *item = device->debug_utils_metadata; item; item = item->next)
+        if (item->type == type && item->handle == key) return item;
+    return nullptr;
+}
+
+static void debug_utils_free_metadata(VkDevice device, VkDebugUtilsObjectMetadata_T *item)
+{
+    if (item->name) debug_utils_free(device, item->name);
+    while (item->tags) {
+        auto *tag = item->tags;
+        item->tags = tag->next;
+        debug_utils_free(device, tag->bytes);
+        debug_utils_free(device, tag);
+    }
+    debug_utils_free(device, item);
+}
+
+[[maybe_unused]] static VkResult VKAPI_CALL set_debug_utils_object_name(VkDevice device,
+    const VkDebugUtilsObjectNameInfoEXT *info)
+{
+    if (!device || !device->physical || !device->physical->instance->debug_utils_enabled ||
+        !info || info->sType != VK_STRUCTURE_TYPE_DEBUG_UTILS_OBJECT_NAME_INFO_EXT ||
+        info->pNext || info->objectType == VK_OBJECT_TYPE_UNKNOWN || !info->objectHandle)
+        return VK_ERROR_VALIDATION_FAILED_EXT;
+    const auto key = info->objectHandle;
+    AcquireSRWLockExclusive(&device->sync_lock);
+    if (!debug_utils_object_owned(device, info->objectType, key)) {
+        ReleaseSRWLockExclusive(&device->sync_lock);
+        return VK_ERROR_VALIDATION_FAILED_EXT;
+    }
+    auto *item = debug_utils_find_metadata(device, info->objectType, key);
+    const bool remove = !info->pObjectName || !info->pObjectName[0];
+    char *copy = nullptr;
+    if (!remove) {
+        const size_t length = std::strlen(info->pObjectName);
+        if (length == SIZE_MAX) {
+            ReleaseSRWLockExclusive(&device->sync_lock);
+            return VK_ERROR_OUT_OF_HOST_MEMORY;
+        }
+        copy = static_cast<char *>(debug_utils_allocate(device, length + 1, alignof(char)));
+        if (!copy) {
+            ReleaseSRWLockExclusive(&device->sync_lock);
+            return VK_ERROR_OUT_OF_HOST_MEMORY;
+        }
+        std::memcpy(copy, info->pObjectName, length + 1);
+    }
+    if (!item && !remove) {
+        item = static_cast<VkDebugUtilsObjectMetadata_T *>(debug_utils_allocate(device,
+            sizeof(*item), alignof(VkDebugUtilsObjectMetadata_T)));
+        if (!item) {
+            debug_utils_free(device, copy);
+            ReleaseSRWLockExclusive(&device->sync_lock);
+            return VK_ERROR_OUT_OF_HOST_MEMORY;
+        }
+        new (item) VkDebugUtilsObjectMetadata_T{};
+        item->type = info->objectType;
+        item->handle = key;
+        item->next = device->debug_utils_metadata;
+        device->debug_utils_metadata = item;
+    }
+    if (item) {
+        if (item->name) debug_utils_free(device, item->name);
+        item->name = copy;
+        if (remove && !item->tags) {
+            auto **link = &device->debug_utils_metadata;
+            while (*link && *link != item) link = &(*link)->next;
+            if (*link) *link = item->next;
+            debug_utils_free(device, item);
+        }
+    }
+    ReleaseSRWLockExclusive(&device->sync_lock);
+    return VK_SUCCESS;
+}
+
+[[maybe_unused]] static VkResult VKAPI_CALL set_debug_utils_object_tag(VkDevice device,
+    const VkDebugUtilsObjectTagInfoEXT *info)
+{
+    if (!device || !device->physical || !device->physical->instance->debug_utils_enabled ||
+        !info || info->sType != VK_STRUCTURE_TYPE_DEBUG_UTILS_OBJECT_TAG_INFO_EXT ||
+        info->pNext || info->objectType == VK_OBJECT_TYPE_UNKNOWN || !info->objectHandle ||
+        (info->tagSize && !info->pTag)) return VK_ERROR_VALIDATION_FAILED_EXT;
+    const auto key = info->objectHandle;
+    AcquireSRWLockExclusive(&device->sync_lock);
+    if (!debug_utils_object_owned(device, info->objectType, key)) {
+        ReleaseSRWLockExclusive(&device->sync_lock);
+        return VK_ERROR_VALIDATION_FAILED_EXT;
+    }
+    auto *item = debug_utils_find_metadata(device, info->objectType, key);
+    auto **tag_link = item ? &item->tags : nullptr;
+    while (tag_link && *tag_link && (*tag_link)->tag_name != info->tagName)
+        tag_link = &(*tag_link)->next;
+    if (!info->tagSize) {
+        if (tag_link && *tag_link) {
+            auto *old = *tag_link;
+            *tag_link = old->next;
+            debug_utils_free(device, old->bytes);
+            debug_utils_free(device, old);
+        }
+        if (item && !item->name && !item->tags) {
+            auto **link = &device->debug_utils_metadata;
+            while (*link && *link != item) link = &(*link)->next;
+            if (*link) *link = item->next;
+            debug_utils_free(device, item);
+        }
+        ReleaseSRWLockExclusive(&device->sync_lock);
+        return VK_SUCCESS;
+    }
+    void *copy = debug_utils_allocate(device, info->tagSize, alignof(uint64_t));
+    if (!copy) {
+        ReleaseSRWLockExclusive(&device->sync_lock);
+        return VK_ERROR_OUT_OF_HOST_MEMORY;
+    }
+    std::memcpy(copy, info->pTag, info->tagSize);
+    if (!item) {
+        item = static_cast<VkDebugUtilsObjectMetadata_T *>(debug_utils_allocate(device,
+            sizeof(*item), alignof(VkDebugUtilsObjectMetadata_T)));
+        if (!item) {
+            debug_utils_free(device, copy);
+            ReleaseSRWLockExclusive(&device->sync_lock);
+            return VK_ERROR_OUT_OF_HOST_MEMORY;
+        }
+        new (item) VkDebugUtilsObjectMetadata_T{};
+        item->type = info->objectType;
+        item->handle = key;
+        item->next = device->debug_utils_metadata;
+        device->debug_utils_metadata = item;
+        tag_link = &item->tags;
+    }
+    if (*tag_link) {
+        auto *tag = *tag_link;
+        debug_utils_free(device, tag->bytes);
+        tag->bytes = copy;
+        tag->size = info->tagSize;
+    } else {
+        auto *tag = static_cast<VkDebugUtilsObjectTag_T *>(debug_utils_allocate(device,
+            sizeof(VkDebugUtilsObjectTag_T), alignof(VkDebugUtilsObjectTag_T)));
+        if (!tag) {
+            debug_utils_free(device, copy);
+            if (!item->name && !item->tags) {
+                auto **item_link = &device->debug_utils_metadata;
+                while (*item_link && *item_link != item) item_link = &(*item_link)->next;
+                if (*item_link) *item_link = item->next;
+                debug_utils_free(device, item);
+            }
+            ReleaseSRWLockExclusive(&device->sync_lock);
+            return VK_ERROR_OUT_OF_HOST_MEMORY;
+        }
+        new (tag) VkDebugUtilsObjectTag_T{};
+        tag->tag_name = info->tagName;
+        tag->size = info->tagSize;
+        tag->bytes = copy;
+        tag->next = item->tags;
+        item->tags = tag;
+    }
+    ReleaseSRWLockExclusive(&device->sync_lock);
+    return VK_SUCCESS;
+}
+
+static void debug_utils_clear_object_metadata(VkDevice device, VkObjectType type,
+    uint64_t key)
+{
+    if (!device) return;
+    AcquireSRWLockExclusive(&device->sync_lock);
+    auto **link = &device->debug_utils_metadata;
+    while (*link && ((*link)->type != type || (*link)->handle != key))
+        link = &(*link)->next;
+    if (*link) {
+        auto *item = *link;
+        *link = item->next;
+        debug_utils_free_metadata(device, item);
+    }
+    ReleaseSRWLockExclusive(&device->sync_lock);
+}
+
+#ifdef OSVGPU_WDDM_FIXTURE
+extern "C" ICD_EXPORT VkResult WINAPI osvgpu_vulkan_fixture_set_debug_utils_object_name(
+    VkDevice device, const VkDebugUtilsObjectNameInfoEXT *info)
+{ return set_debug_utils_object_name(device, info); }
+extern "C" ICD_EXPORT VkResult WINAPI osvgpu_vulkan_fixture_set_debug_utils_object_tag(
+    VkDevice device, const VkDebugUtilsObjectTagInfoEXT *info)
+{ return set_debug_utils_object_tag(device, info); }
+extern "C" ICD_EXPORT bool WINAPI osvgpu_vulkan_fixture_copy_debug_utils_object_name(
+    VkDevice device, VkObjectType type, uint64_t handle, char *output, size_t *size)
+{
+    if (!device || !size) return false;
+    AcquireSRWLockShared(&device->sync_lock);
+    auto *item = debug_utils_find_metadata(device, type, handle);
+    if (!item || !item->name) { ReleaseSRWLockShared(&device->sync_lock); return false; }
+    const size_t required = std::strlen(item->name) + 1;
+    if (!output || *size < required) { *size = required; ReleaseSRWLockShared(&device->sync_lock); return false; }
+    std::memcpy(output, item->name, required);
+    *size = required;
+    ReleaseSRWLockShared(&device->sync_lock);
+    return true;
+}
+extern "C" ICD_EXPORT bool WINAPI osvgpu_vulkan_fixture_copy_debug_utils_object_tag(
+    VkDevice device, VkObjectType type, uint64_t handle, uint64_t tag_name,
+    void *output, size_t *size)
+{
+    if (!device || !size) return false;
+    AcquireSRWLockShared(&device->sync_lock);
+    auto *item = debug_utils_find_metadata(device, type, handle);
+    auto *tag = item ? item->tags : nullptr;
+    while (tag && tag->tag_name != tag_name) tag = tag->next;
+    if (!tag) { ReleaseSRWLockShared(&device->sync_lock); return false; }
+    if (!output || *size < tag->size) { *size = tag->size; ReleaseSRWLockShared(&device->sync_lock); return false; }
+    std::memcpy(output, tag->bytes, tag->size);
+    *size = tag->size;
+    ReleaseSRWLockShared(&device->sync_lock);
+    return true;
+}
+#endif
+#endif
 
 static bool valid_debug_utils_create_info(
     const VkDebugUtilsMessengerCreateInfoEXT *info)
@@ -1306,6 +1615,8 @@ static VKAPI_ATTR void VKAPI_CALL destroy_fence(VkDevice device, VkFence fence,
     while (*link != found) link = &(*link)->next;
     *link = found->next;
     ReleaseSRWLockExclusive(&device->sync_lock);
+    debug_utils_clear_object_metadata(device, VK_OBJECT_TYPE_FENCE,
+        debug_utils_handle_key(found));
     free_vulkan_object(found, found->allocator);
 }
 
@@ -1458,6 +1769,8 @@ static VKAPI_ATTR void VKAPI_CALL destroy_semaphore(VkDevice device,
     while (*link != found) link = &(*link)->next;
     *link = found->next;
     ReleaseSRWLockExclusive(&device->sync_lock);
+    debug_utils_clear_object_metadata(device, VK_OBJECT_TYPE_SEMAPHORE,
+        debug_utils_handle_key(found));
     free_vulkan_object(found, found->allocator);
 }
 
@@ -1572,6 +1885,8 @@ static VKAPI_ATTR void VKAPI_CALL destroy_shader_module(VkDevice device,
     VkShaderModule found = *link;
     *link = found->next;
     ReleaseSRWLockExclusive(&device->sync_lock);
+    debug_utils_clear_object_metadata(device, VK_OBJECT_TYPE_SHADER_MODULE,
+        debug_utils_handle_key(found));
     const VkAllocationCallbacks callbacks = found->allocator;
     if (callbacks.pfnFree) callbacks.pfnFree(callbacks.pUserData, found->code);
     else std::free(found->code);
@@ -1621,6 +1936,8 @@ static VKAPI_ATTR void VKAPI_CALL destroy_event(VkDevice device, VkEvent event,
     while (*link != found) link = &(*link)->next;
     *link = found->next;
     ReleaseSRWLockExclusive(&device->sync_lock);
+    debug_utils_clear_object_metadata(device, VK_OBJECT_TYPE_EVENT,
+        debug_utils_handle_key(found));
     free_vulkan_object(found, found->allocator);
 }
 
@@ -1809,6 +2126,8 @@ static VKAPI_ATTR void VKAPI_CALL destroy_pipeline_cache(VkDevice device,
     found->owner = nullptr;
     const VkAllocationCallbacks free_allocator = found->allocator;
     ReleaseSRWLockExclusive(&device->sync_lock);
+    debug_utils_clear_object_metadata(device, VK_OBJECT_TYPE_PIPELINE_CACHE,
+        debug_utils_handle_key(found));
     free_pipeline_cache_bytes(free_allocator, found->data);
     free_vulkan_object(found, free_allocator);
 }
@@ -2780,6 +3099,8 @@ static VKAPI_ATTR void VKAPI_CALL destroy_buffer(VkDevice device, VkBuffer buffe
     }
     buffer->live = false;
     unlink_buffer(device, buffer);
+    debug_utils_clear_object_metadata(device, VK_OBJECT_TYPE_BUFFER,
+        debug_utils_handle_key(buffer));
     release_buffer_object(buffer);
 }
 
@@ -2803,6 +3124,8 @@ static VKAPI_ATTR void VKAPI_CALL destroy_image(VkDevice device, VkImage image,
         release_memory_if_unused(memory);
     }
     image->live = false;
+    debug_utils_clear_object_metadata(device, VK_OBJECT_TYPE_IMAGE,
+        debug_utils_handle_key(image));
     const VkAllocationCallbacks allocator = image->allocator;
     free_vulkan_object(image, allocator);
 }
@@ -2870,6 +3193,8 @@ static VKAPI_ATTR void VKAPI_CALL destroy_command_pool(VkDevice device,
     VkCommandBuffer buffer = pool->buffers;
     while (buffer) {
         VkCommandBuffer next = buffer->next;
+        debug_utils_clear_object_metadata(device, VK_OBJECT_TYPE_COMMAND_BUFFER,
+            debug_utils_handle_key(buffer));
         if (buffer->level == VK_COMMAND_BUFFER_LEVEL_SECONDARY)
             invalidate_secondary_dependents(device, buffer);
         free_recorded_commands(buffer);
@@ -2877,6 +3202,8 @@ static VKAPI_ATTR void VKAPI_CALL destroy_command_pool(VkDevice device,
         buffer = next;
     }
     pool->live = false;
+    debug_utils_clear_object_metadata(device, VK_OBJECT_TYPE_COMMAND_POOL,
+        debug_utils_handle_key(pool));
     free_vulkan_object(pool, pool->allocator);
 }
 
@@ -2938,6 +3265,8 @@ static VKAPI_ATTR void VKAPI_CALL free_command_buffers(VkDevice device,
         if (buffer->level == VK_COMMAND_BUFFER_LEVEL_SECONDARY)
             invalidate_secondary_dependents(device, buffer);
         *link = buffer->next;
+        debug_utils_clear_object_metadata(device, VK_OBJECT_TYPE_COMMAND_BUFFER,
+            debug_utils_handle_key(buffer));
         free_recorded_commands(buffer);
         free_vulkan_object(buffer, pool->allocator);
     }
@@ -4345,6 +4674,11 @@ static VKAPI_ATTR void VKAPI_CALL destroy_device(VkDevice device,
         free_pipeline_cache_bytes(cache->allocator, cache->data);
         free_vulkan_object(cache, cache->allocator);
         cache = next;
+    }
+    while (device->debug_utils_metadata) {
+        auto *item = device->debug_utils_metadata;
+        device->debug_utils_metadata = item->next;
+        debug_utils_free_metadata(device, item);
     }
     while (device->owned_buffers) {
         VkBuffer buffer = device->owned_buffers;

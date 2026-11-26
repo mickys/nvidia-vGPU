@@ -35,6 +35,14 @@ extern "C" VkResult WINAPI osvgpu_vulkan_fixture_create_debug_utils_instance(
 extern "C" bool osvgpu_vulkan_fixture_pipeline_layout_state(VkDevice,
     VkPipelineLayout, uint32_t, const VkDescriptorSetLayoutBinding *, uint32_t,
     const VkPushConstantRange *);
+extern "C" VkResult WINAPI osvgpu_vulkan_fixture_set_debug_utils_object_name(
+    VkDevice, const VkDebugUtilsObjectNameInfoEXT *);
+extern "C" VkResult WINAPI osvgpu_vulkan_fixture_set_debug_utils_object_tag(
+    VkDevice, const VkDebugUtilsObjectTagInfoEXT *);
+extern "C" bool WINAPI osvgpu_vulkan_fixture_copy_debug_utils_object_name(
+    VkDevice, VkObjectType, uint64_t, char *, size_t *);
+extern "C" bool WINAPI osvgpu_vulkan_fixture_copy_debug_utils_object_tag(
+    VkDevice, VkObjectType, uint64_t, uint64_t, void *, size_t *);
 
 static constexpr LUID luid{0x12ab3456, -37};
 static std::string trace;
@@ -3610,6 +3618,204 @@ static void test_debug_utils_lifecycle(PFN_vkGetInstanceProcAddr gipa)
     std::puts("PASS VK_EXT_debug_utils gated fixture: two pNext lifecycle callbacks, scope filters, payload preservation, owner checks, OOM, compatible allocators and cleanup");
 }
 
+struct debug_utils_metadata_allocator_state { uint32_t allocated, freed; bool fail_next; };
+static VKAPI_ATTR void *VKAPI_CALL debug_utils_metadata_allocate(void *context,
+    size_t bytes, size_t alignment, VkSystemAllocationScope)
+{
+    auto &state = *static_cast<debug_utils_metadata_allocator_state *>(context);
+    assert(alignment <= alignof(void *));
+    if (state.fail_next) { state.fail_next = false; return nullptr; }
+    ++state.allocated;
+    return std::malloc(bytes);
+}
+static VKAPI_ATTR void *VKAPI_CALL debug_utils_metadata_reallocate(void *context,
+    void *original, size_t bytes, size_t alignment, VkSystemAllocationScope)
+{
+    assert(alignment <= alignof(void *));
+    if (!original) return debug_utils_metadata_allocate(context, bytes, alignment,
+        VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
+    if (!bytes) { std::free(original); return nullptr; }
+    return std::realloc(original, bytes);
+}
+static VKAPI_ATTR void VKAPI_CALL debug_utils_metadata_free(void *context, void *memory)
+{
+    if (!memory) return;
+    ++static_cast<debug_utils_metadata_allocator_state *>(context)->freed;
+    std::free(memory);
+}
+
+static void test_debug_utils_object_metadata(PFN_vkGetInstanceProcAddr gipa)
+{
+    const char *extensions[] = {VK_EXT_DEBUG_UTILS_EXTENSION_NAME};
+    VkInstanceCreateInfo instance_info{};
+    instance_info.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
+    instance_info.enabledExtensionCount = 1;
+    instance_info.ppEnabledExtensionNames = extensions;
+    VkInstance instance{};
+    assert(osvgpu_vulkan_fixture_create_debug_utils_instance(&instance_info, nullptr,
+        &instance) == VK_SUCCESS && instance);
+    const auto adapter_devices = reinterpret_cast<VkResult (VKAPI_PTR *)(
+        VkInstance, LUID, uint32_t *, VkPhysicalDevice *)>(
+        gipa(VK_NULL_HANDLE, "vk_icdEnumerateAdapterPhysicalDevices"));
+    const auto create_device = reinterpret_cast<PFN_vkCreateDevice>(
+        gipa(instance, "vkCreateDevice"));
+    const auto gdpa = reinterpret_cast<PFN_vkGetDeviceProcAddr>(
+        gipa(instance, "vkGetDeviceProcAddr"));
+    assert(adapter_devices && create_device && gdpa);
+    uint32_t physical_count = 1;
+    VkPhysicalDevice physical{};
+    assert(adapter_devices(instance, luid, &physical_count, &physical) == VK_SUCCESS &&
+        physical_count == 1 && physical);
+    const float priority = 1.0f;
+    VkDeviceQueueCreateInfo queue_info{};
+    queue_info.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
+    queue_info.queueCount = 1;
+    queue_info.pQueuePriorities = &priority;
+    VkDeviceCreateInfo device_info{};
+    device_info.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
+    device_info.queueCreateInfoCount = 1;
+    device_info.pQueueCreateInfos = &queue_info;
+    debug_utils_metadata_allocator_state allocations{};
+    VkAllocationCallbacks callbacks{};
+    callbacks.pUserData = &allocations;
+    callbacks.pfnAllocation = debug_utils_metadata_allocate;
+    callbacks.pfnReallocation = debug_utils_metadata_reallocate;
+    callbacks.pfnFree = debug_utils_metadata_free;
+    VkDevice device{};
+    assert(create_device(physical, &device_info, &callbacks, &device) == VK_SUCCESS && device);
+    assert(!gipa(instance, "vkSetDebugUtilsObjectNameEXT") &&
+        !gipa(instance, "vkSetDebugUtilsObjectTagEXT") &&
+        !gdpa(device, "vkSetDebugUtilsObjectNameEXT") &&
+        !gdpa(device, "vkSetDebugUtilsObjectTagEXT"));
+    const auto destroy_device = reinterpret_cast<PFN_vkDestroyDevice>(
+        gdpa(device, "vkDestroyDevice"));
+    const auto get_queue = reinterpret_cast<PFN_vkGetDeviceQueue>(
+        gdpa(device, "vkGetDeviceQueue"));
+    const auto create_event = reinterpret_cast<PFN_vkCreateEvent>(
+        gdpa(device, "vkCreateEvent"));
+    const auto destroy_event = reinterpret_cast<PFN_vkDestroyEvent>(
+        gdpa(device, "vkDestroyEvent"));
+    const auto destroy_instance = reinterpret_cast<PFN_vkDestroyInstance>(
+        gipa(instance, "vkDestroyInstance"));
+    assert(destroy_device && get_queue && create_event && destroy_event && destroy_instance);
+    VkQueue queue{};
+    get_queue(device, 0, 0, &queue);
+    assert(queue);
+    VkEventCreateInfo event_info{};
+    event_info.sType = VK_STRUCTURE_TYPE_EVENT_CREATE_INFO;
+    VkEvent event{};
+    assert(create_event(device, &event_info, nullptr, &event) == VK_SUCCESS && event);
+
+    const uint64_t device_key = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(device));
+    VkDebugUtilsObjectNameInfoEXT name{};
+    name.sType = VK_STRUCTURE_TYPE_DEBUG_UTILS_OBJECT_NAME_INFO_EXT;
+    name.objectType = VK_OBJECT_TYPE_DEVICE;
+    name.objectHandle = device_key;
+    char original_name[] = "device-original";
+    name.pObjectName = original_name;
+    assert(osvgpu_vulkan_fixture_set_debug_utils_object_name(device, &name) == VK_SUCCESS);
+    std::strcpy(original_name, "mutated-input");
+    char name_out[64]{};
+    size_t name_size = sizeof(name_out);
+    assert(osvgpu_vulkan_fixture_copy_debug_utils_object_name(device,
+        VK_OBJECT_TYPE_DEVICE, device_key, name_out, &name_size) &&
+        std::strcmp(name_out, "device-original") == 0);
+    name.pObjectName = "device-replacement";
+    assert(osvgpu_vulkan_fixture_set_debug_utils_object_name(device, &name) == VK_SUCCESS);
+    allocations.fail_next = true;
+    name.pObjectName = "oom-replacement";
+    assert(osvgpu_vulkan_fixture_set_debug_utils_object_name(device, &name) ==
+        VK_ERROR_OUT_OF_HOST_MEMORY);
+    name_size = sizeof(name_out);
+    assert(osvgpu_vulkan_fixture_copy_debug_utils_object_name(device,
+        VK_OBJECT_TYPE_DEVICE, device_key, name_out, &name_size) &&
+        std::strcmp(name_out, "device-replacement") == 0);
+    name.pObjectName = "";
+    assert(osvgpu_vulkan_fixture_set_debug_utils_object_name(device, &name) == VK_SUCCESS);
+    name_size = sizeof(name_out);
+    assert(!osvgpu_vulkan_fixture_copy_debug_utils_object_name(device,
+        VK_OBJECT_TYPE_DEVICE, device_key, name_out, &name_size));
+    name.pObjectName = "remove-by-null";
+    assert(osvgpu_vulkan_fixture_set_debug_utils_object_name(device, &name) == VK_SUCCESS);
+    name.pObjectName = nullptr;
+    assert(osvgpu_vulkan_fixture_set_debug_utils_object_name(device, &name) == VK_SUCCESS);
+
+    const uint64_t event_key = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(event));
+    name.objectType = VK_OBJECT_TYPE_EVENT;
+    name.objectHandle = event_key;
+    name.pObjectName = "event-lifetime";
+    assert(osvgpu_vulkan_fixture_set_debug_utils_object_name(device, &name) == VK_SUCCESS);
+    name.objectHandle = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(queue));
+    name.objectType = VK_OBJECT_TYPE_QUEUE;
+    name.pObjectName = "owned-queue";
+    assert(osvgpu_vulkan_fixture_set_debug_utils_object_name(device, &name) == VK_SUCCESS);
+    name.objectType = VK_OBJECT_TYPE_EVENT;
+    name.objectHandle = event_key;
+    name.pObjectName = "wrong-owner";
+    VkDevice other_device{};
+    assert(create_device(physical, &device_info, nullptr, &other_device) == VK_SUCCESS && other_device);
+    assert(osvgpu_vulkan_fixture_set_debug_utils_object_name(other_device, &name) ==
+        VK_ERROR_VALIDATION_FAILED_EXT);
+    reinterpret_cast<PFN_vkDestroyDevice>(gdpa(other_device, "vkDestroyDevice"))(
+        other_device, nullptr);
+
+    const unsigned char tag_bytes[] = {0, 0x7f, 0x80, 0xff, 0x41};
+    unsigned char tag_input[sizeof(tag_bytes)];
+    std::memcpy(tag_input, tag_bytes, sizeof(tag_bytes));
+    VkDebugUtilsObjectTagInfoEXT tag{};
+    tag.sType = VK_STRUCTURE_TYPE_DEBUG_UTILS_OBJECT_TAG_INFO_EXT;
+    tag.objectType = VK_OBJECT_TYPE_DEVICE;
+    tag.objectHandle = device_key;
+    tag.tagName = UINT64_C(0x123456789abcdef0);
+    tag.tagSize = sizeof(tag_input);
+    tag.pTag = tag_input;
+    assert(osvgpu_vulkan_fixture_set_debug_utils_object_tag(device, &tag) == VK_SUCCESS);
+    std::memset(tag_input, 0x55, sizeof(tag_input));
+    unsigned char tag_out[sizeof(tag_bytes)]{};
+    size_t tag_size = sizeof(tag_out);
+    assert(osvgpu_vulkan_fixture_copy_debug_utils_object_tag(device,
+        VK_OBJECT_TYPE_DEVICE, device_key, tag.tagName, tag_out, &tag_size) &&
+        tag_size == sizeof(tag_bytes) && !std::memcmp(tag_out, tag_bytes, sizeof(tag_bytes)));
+    const unsigned char replacement_tag[] = {9, 8, 7};
+    tag.pTag = replacement_tag;
+    tag.tagSize = sizeof(replacement_tag);
+    assert(osvgpu_vulkan_fixture_set_debug_utils_object_tag(device, &tag) == VK_SUCCESS);
+    unsigned char replacement_out[sizeof(replacement_tag)]{};
+    tag_size = sizeof(replacement_out);
+    assert(osvgpu_vulkan_fixture_copy_debug_utils_object_tag(device,
+        VK_OBJECT_TYPE_DEVICE, device_key, tag.tagName, replacement_out, &tag_size) &&
+        tag_size == sizeof(replacement_tag) &&
+        !std::memcmp(replacement_out, replacement_tag, sizeof(replacement_tag)));
+    const unsigned char failed_tag[] = {1, 2, 3, 4};
+    tag.pTag = failed_tag;
+    tag.tagSize = sizeof(failed_tag);
+    allocations.fail_next = true;
+    assert(osvgpu_vulkan_fixture_set_debug_utils_object_tag(device, &tag) ==
+        VK_ERROR_OUT_OF_HOST_MEMORY);
+    tag_size = sizeof(tag_out);
+    assert(osvgpu_vulkan_fixture_copy_debug_utils_object_tag(device,
+        VK_OBJECT_TYPE_DEVICE, device_key, tag.tagName, tag_out, &tag_size) &&
+        tag_size == sizeof(replacement_tag) &&
+        !std::memcmp(tag_out, replacement_tag, sizeof(replacement_tag)));
+    tag.tagSize = 0;
+    tag.pTag = nullptr;
+    assert(osvgpu_vulkan_fixture_set_debug_utils_object_tag(device, &tag) == VK_SUCCESS);
+    tag_size = sizeof(tag_out);
+    assert(!osvgpu_vulkan_fixture_copy_debug_utils_object_tag(device,
+        VK_OBJECT_TYPE_DEVICE, device_key, tag.tagName, tag_out, &tag_size));
+
+    destroy_event(device, event, nullptr);
+    name_size = sizeof(name_out);
+    assert(!osvgpu_vulkan_fixture_copy_debug_utils_object_name(device,
+        VK_OBJECT_TYPE_EVENT, event_key, name_out, &name_size));
+    destroy_device(device, nullptr);
+    std::printf("debug_utils_allocator_allocated=%u freed=%u\n",
+        allocations.allocated, allocations.freed);
+    assert(allocations.allocated == allocations.freed);
+    destroy_instance(instance, nullptr);
+    std::puts("PASS VK_EXT_debug_utils gated object metadata fixture: owned handles, copied/replaced/removed names and binary tags, OOM rollback, allocator cleanup, lifetime");
+}
+
 int main()
 {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
@@ -3781,6 +3987,7 @@ int main()
         reinterpret_cast<void *>(GetProcAddress(module, "vk_icdGetInstanceProcAddr")));
     assert(probe && gipa);
     test_debug_utils_lifecycle(gipa);
+    test_debug_utils_object_metadata(gipa);
     const auto create = reinterpret_cast<PFN_vkCreateInstance>(gipa(nullptr, "vkCreateInstance"));
     const char *instance_extensions[] = {
         VK_KHR_GET_PHYSICAL_DEVICE_PROPERTIES_2_EXTENSION_NAME,
