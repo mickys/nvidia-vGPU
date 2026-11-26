@@ -279,9 +279,15 @@ struct osvgpu_submission_layout {
     VkImage image;
     VkImageLayout layout;
 };
+struct osvgpu_submission_semaphore {
+    osvgpu_submission_semaphore *next;
+    VkSemaphore semaphore;
+    bool planned_signaled;
+};
 struct osvgpu_submission {
     osvgpu_submission_staging *head, *tail, *cursor;
     osvgpu_submission_layout *layouts;
+    osvgpu_submission_semaphore *semaphores;
 };
 struct osvgpu_transfer_owner {
     osvgpu_wddm_probe_state backend;
@@ -363,9 +369,7 @@ struct VkSemaphore_T {
     bool timeline;
     bool signaled;
     uint64_t value;
-    bool reserved;
-    bool planning;
-    bool planned_signaled;
+    osvgpu_submission *reservation;
 };
 struct VkShaderModule_T {
     VkDevice_T *owner;
@@ -2989,7 +2993,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL signal_semaphore(
         return VK_ERROR_INITIALIZATION_FAILED;
     AcquireSRWLockExclusive(&device->sync_lock);
     VkSemaphore found = find_semaphore(device, info->semaphore);
-    if (!found || !found->timeline || found->reserved) {
+    if (!found || !found->timeline || found->reservation) {
         ReleaseSRWLockExclusive(&device->sync_lock);
         return VK_ERROR_INITIALIZATION_FAILED;
     }
@@ -3106,7 +3110,7 @@ static VKAPI_ATTR void VKAPI_CALL destroy_semaphore(VkDevice device,
     if (!device || !semaphore) return;
     AcquireSRWLockExclusive(&device->sync_lock);
     VkSemaphore found = find_semaphore(device, semaphore);
-    if (!found || found->reserved) {
+    if (!found || found->reservation) {
         ReleaseSRWLockExclusive(&device->sync_lock);
         return;
     }
@@ -3755,45 +3759,48 @@ static bool transfer_wait_stage_mask_valid(VkPipelineStageFlags stages)
     return stages && (stages & ~supported) == 0;
 }
 
-static void release_submit_reservations(VkDevice device, uint32_t count,
-    const VkSubmitInfo *submits)
+static void release_submit_reservations(osvgpu_submission &submission)
 {
-    for (uint32_t i = 0; i < count; ++i) {
-        const auto &batch = submits[i];
-        for (uint32_t j = 0; batch.pWaitSemaphores &&
-             j < batch.waitSemaphoreCount; ++j) {
-            VkSemaphore semaphore = find_semaphore(device, batch.pWaitSemaphores[j]);
-            if (semaphore) {
-                semaphore->reserved = false;
-                semaphore->planning = false;
-            }
-        }
-        for (uint32_t j = 0; batch.pSignalSemaphores &&
-             j < batch.signalSemaphoreCount; ++j) {
-            VkSemaphore semaphore = find_semaphore(device, batch.pSignalSemaphores[j]);
-            if (semaphore) {
-                semaphore->reserved = false;
-                semaphore->planning = false;
-            }
-        }
+    while (submission.semaphores) {
+        auto *entry = submission.semaphores;
+        submission.semaphores = entry->next;
+        entry->semaphore->reservation = nullptr;
+        std::free(entry);
     }
 }
 
-static bool reserve_planned_semaphore(VkDevice device, VkSemaphore handle,
-    VkSemaphore &semaphore)
+#ifdef OSVGPU_WDDM_FIXTURE
+static int fixture_semaphore_allocations_before_failure = -1;
+extern "C" void osvgpu_vulkan_fixture_fail_semaphore_allocation_after(int count)
 {
-    semaphore = find_semaphore(device, handle);
-    // Queue timeline signaling is intentionally unsupported until queue
-    // ordering and completion semantics are qualified.
-    if (!semaphore || semaphore->timeline) return false;
-    if (!semaphore->reserved) {
-        semaphore->reserved = true;
-        semaphore->planning = true;
-        semaphore->planned_signaled = semaphore->signaled;
-    } else if (!semaphore->planning) {
-        return false;
-    }
-    return true;
+    fixture_semaphore_allocations_before_failure = count;
+}
+#endif
+
+static VkResult reserve_planned_semaphore(VkDevice device, osvgpu_submission &submission,
+    VkSemaphore handle, osvgpu_submission_semaphore *&entry)
+{
+    VkSemaphore semaphore = find_semaphore(device, handle);
+    // Queue timeline operations require deferred scheduling and lifetime support.
+    if (!semaphore || semaphore->timeline ||
+        (semaphore->reservation && semaphore->reservation != &submission))
+        return VK_ERROR_INITIALIZATION_FAILED;
+    for (entry = submission.semaphores; entry; entry = entry->next)
+        if (entry->semaphore == semaphore) return VK_SUCCESS;
+#ifdef OSVGPU_WDDM_FIXTURE
+    if (fixture_semaphore_allocations_before_failure == 0) return VK_ERROR_OUT_OF_HOST_MEMORY;
+    if (fixture_semaphore_allocations_before_failure > 0)
+        --fixture_semaphore_allocations_before_failure;
+#endif
+    entry = static_cast<osvgpu_submission_semaphore *>(
+        std::calloc(1, sizeof(osvgpu_submission_semaphore)));
+    if (!entry) return VK_ERROR_OUT_OF_HOST_MEMORY;
+    entry->semaphore = semaphore;
+    entry->planned_signaled = semaphore->signaled;
+    entry->next = submission.semaphores;
+    submission.semaphores = entry;
+    semaphore->reservation = &submission;
+    return VK_SUCCESS;
 }
 
 // The transfer backend waits for its completion event before a successful
@@ -6879,14 +6886,14 @@ static osvgpu_submission_staging *take_staging(osvgpu_submission &submission,
 static void release_submission_layouts(osvgpu_submission &submission, bool retire);
 
 static VkResult fail_submission_after_work(VkDevice device, VkFence fence,
-    osvgpu_submission &submission, uint32_t count, const VkSubmitInfo *submits)
+    osvgpu_submission &submission)
 {
     release_submission_staging(device, submission);
     AcquireSRWLockExclusive(&device->sync_lock);
     device->lost = true;
     release_submission_layouts(submission, false);
     if (fence) fence->in_flight = false;
-    release_submit_reservations(device, count, submits);
+    release_submit_reservations(submission);
     device->queue_busy = false;
     WakeAllConditionVariable(&device->sync_changed);
     ReleaseSRWLockExclusive(&device->sync_lock);
@@ -7354,10 +7361,11 @@ static VKAPI_ATTR VkResult VKAPI_CALL queue_submit(VkQueue queue, uint32_t count
             break;
         }
         for (uint32_t j = 0; j < batch.waitSemaphoreCount; ++j) {
-            VkSemaphore semaphore = nullptr;
+            osvgpu_submission_semaphore *semaphore = nullptr;
+            if (transfer_wait_stage_mask_valid(batch.pWaitDstStageMask[j]))
+                validation_result = reserve_planned_semaphore(device, submission, batch.pWaitSemaphores[j], semaphore);
             if (!transfer_wait_stage_mask_valid(batch.pWaitDstStageMask[j]) ||
-                !reserve_planned_semaphore(device, batch.pWaitSemaphores[j], semaphore) ||
-                !semaphore->planned_signaled) {
+                validation_result != VK_SUCCESS || !semaphore->planned_signaled) {
                 valid = false;
                 break;
             }
@@ -7365,9 +7373,9 @@ static VKAPI_ATTR VkResult VKAPI_CALL queue_submit(VkQueue queue, uint32_t count
         }
         if (!valid) break;
         for (uint32_t j = 0; j < batch.signalSemaphoreCount; ++j) {
-            VkSemaphore semaphore = nullptr;
-            if (!reserve_planned_semaphore(device, batch.pSignalSemaphores[j], semaphore) ||
-                semaphore->planned_signaled) {
+            osvgpu_submission_semaphore *semaphore = nullptr;
+            validation_result = reserve_planned_semaphore(device, submission, batch.pSignalSemaphores[j], semaphore);
+            if (validation_result != VK_SUCCESS || semaphore->planned_signaled) {
                 valid = false;
                 break;
             }
@@ -7405,7 +7413,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL queue_submit(VkQueue queue, uint32_t count
     }
     if (!valid) {
         release_submission_layouts(submission, false);
-        release_submit_reservations(device, count, submits);
+        release_submit_reservations(submission);
         device->queue_busy = false;
         WakeAllConditionVariable(&device->sync_changed);
         ReleaseSRWLockExclusive(&device->sync_lock);
@@ -7419,7 +7427,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL queue_submit(VkQueue queue, uint32_t count
         AcquireSRWLockExclusive(&device->sync_lock);
         release_submission_layouts(submission, false);
         if (submit_fence) submit_fence->in_flight = false;
-        release_submit_reservations(device, count, submits);
+        release_submit_reservations(submission);
         device->queue_busy = false;
         WakeAllConditionVariable(&device->sync_changed);
         ReleaseSRWLockExclusive(&device->sync_lock);
@@ -7440,7 +7448,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL queue_submit(VkQueue queue, uint32_t count
             auto *buffer = batch.pCommandBuffers[j];
             const NTSTATUS status = execute_command_stream(device, submission, buffer);
             if (status != STATUS_SUCCESS)
-                return fail_submission_after_work(device, submit_fence, submission, count, submits);
+                return fail_submission_after_work(device, submit_fence, submission);
         }
         AcquireSRWLockExclusive(&device->sync_lock);
         for (uint32_t j = 0; j < batch.signalSemaphoreCount; ++j)
@@ -7460,7 +7468,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL queue_submit(VkQueue queue, uint32_t count
         submit_fence->signaled = true;
         submit_fence->in_flight = false;
     }
-    release_submit_reservations(device, count, submits);
+    release_submit_reservations(submission);
     device->queue_busy = false;
     WakeAllConditionVariable(&device->sync_changed);
     ReleaseSRWLockExclusive(&device->sync_lock);

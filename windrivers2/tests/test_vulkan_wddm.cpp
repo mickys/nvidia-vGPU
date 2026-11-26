@@ -26,6 +26,7 @@ extern "C" VKAPI_ATTR void VKAPI_CALL osvgpu_vulkan_fixture_cmd_copy_image2(
     VkCommandBuffer, const VkCopyImageInfo2 *);
 extern "C" VKAPI_ATTR void VKAPI_CALL osvgpu_vulkan_fixture_cmd_copy_image2_khr(
     VkCommandBuffer, const VkCopyImageInfo2KHR *);
+extern "C" void osvgpu_vulkan_fixture_fail_semaphore_allocation_after(int);
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL osvgpu_vulkan_fixture_create_buffer_view(
     VkDevice, const VkBufferViewCreateInfo *, const VkAllocationCallbacks *, VkBufferView *);
 extern "C" VKAPI_ATTR void VKAPI_CALL osvgpu_vulkan_fixture_destroy_buffer_view(
@@ -2509,6 +2510,18 @@ static void test_public_buffer_memory(PFN_vkGetInstanceProcAddr gipa,
     semaphore_batches[1].pWaitDstStageMask = &transfer_stage;
     semaphore_batches[1].signalSemaphoreCount = 1;
     semaphore_batches[1].pSignalSemaphores = &ready_semaphore;
+    // Fail in a later batch after both semaphores have been planned. Neither
+    // committed state nor reservations may leak into the next submission.
+    VkSubmitInfo rollback_batches[3] = {semaphore_batches[0], semaphore_batches[1], {}};
+    rollback_batches[2].sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+    rollback_batches[2].signalSemaphoreCount = 1;
+    rollback_batches[2].pSignalSemaphores = &ready_semaphore;
+    osvgpu_vulkan_fixture_fail_semaphore_allocation_after(1);
+    assert(submit(queue, 2, semaphore_batches, VK_NULL_HANDLE) ==
+        VK_ERROR_OUT_OF_HOST_MEMORY);
+    osvgpu_vulkan_fixture_fail_semaphore_allocation_after(-1);
+    assert(submit(queue, 3, rollback_batches, VK_NULL_HANDLE) ==
+        VK_ERROR_INITIALIZATION_FAILED);
     assert(submit(queue, 2, semaphore_batches, VK_NULL_HANDLE) == VK_SUCCESS);
     VkSubmitInfo recycle_semaphore{};
     recycle_semaphore.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
