@@ -1,3 +1,13 @@
+## Vulkan · fence waiter wakeup fixture
+
+Commit timestamp: 2026-11-26T06:04:10+02:00 · `75c096f` · incremental checklist/evidence update
+
+Added the current-source wakeup regression result to the existing `vkWaitForFences` checklist row. The controlled WDDM fixture confirms a waiter is blocked before successful completion and returns `VK_ERROR_DEVICE_LOST` for the existing render, signal and completion-timeout failure injections. The public status stays Unassessed because physical-device discovery is zero.
+
+Strict Werror fixture build passed (build log SHA-256 `6a77d8714fd6d8d6157659aa9202c5b6d4b36cd7c248e2b1f468180ef14c061b`; executable SHA-256 `539c01c7ffc29ab067bf42b19669885e41b91a3a62b308a9e59b830e6696d84f`). Private Wine WDDM replay exited zero (log SHA-256 `779ffd11c0ac2c06c72b004e51d0c0b2722caa7697200bf450e8a58096651a0d`); Wine printed a missing syswow64 rundll32 startup diagnostic before successful completion. Exact code patch SHA-256 `3b524025618c553a284f9c98b605c523930a58f9e55c0a0c2127692732f04ff0`; code commit `75c096f38e601504ffc130ad1171fee9e5485918`. Synthetic callback evidence only: no native KMD, application-device or GPU qualification.
+
+Run: `/root/.t3/worktrees/vgpu-drivers/tmp/runs/merger/sprint-fence-wakeup-merge-02`.
+
 ## Vulkan · descriptor write/copy payload updates
 
 Code commit `99a1d72` at 2026-11-26T05:55:16+02:00; exact approved patch SHA-256 `b76ed486860e1a96af9daa791c6e593efefe43f6fcf4d405f7413502d0667643`. Current-source Werror production ICD and WDDM builds passed; private Wine WDDM replay passed (build log SHA-256 `ac213caf52f524e731673def9c151306c38e2e032680ad3af2d6434086d9e739`, replay log SHA-256 `748b59b45e9eca3164a6e345629f6e814715b4dbd0d82305029cf3a40be70157`). Independent review `vulkan-review-descriptor-allocator-b76ed486` (PASS). The controlled fixture verifies uniform-buffer writes and copies across compatible bindings, including zero-count and omitted binding numbers, ordered write/copy behavior, stored payload bytes, command-scope allocator pairing, and out-of-memory atomicity without partial mutation. Descriptor payload preparation initializes its full temporary object before copying member bytes. This is offline synthetic callback evidence; public vkUpdateDescriptorSets remains Unassessed because physical-device discovery is zero. No native KMD or GPU qualification. Run: `/root/.t3/worktrees/vgpu-drivers/tmp/runs/merger/sprint-resume-approved-fixtures-02/candidate-06-descriptor-allocator-fix`.
