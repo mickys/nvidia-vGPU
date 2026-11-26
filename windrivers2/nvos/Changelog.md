@@ -1,3 +1,13 @@
+## Vulkan · buffer/image Copy Commands 2 overlap validation
+
+Normalized UTC commit timestamp: 2026-11-26T06:18:48Z · `5492265` · current-source checklist/evidence update
+
+Strict -Wall -Wextra -Werror builds passed for the production ICD, WDDM fixture and direct ICD fixture; both private Wine replays exited zero. Submission validation checks buffer and image regions against each other before transfer callbacks for both copy directions and core/KHR aliases. The WDDM fixture checks overlap rejection and disjoint transfer on shared backing for core and KHR aliases, including that rejected submissions issue no transfer callbacks. Shared-backing fixture cases use height one; multi-row padded overlap and padding-only disjoint cases were reviewed from code but not separately replay-tested. Production API rows remain Blocked because the ICD exposes zero physical devices.
+
+Exact approved patch SHA-256 `d686c200056f86e152b13a2fc31487411d64fac323752587a06976ad91dd32df`; code commit `54922656c42bc00dc2dc5bd65dd8202c9ee11b1b`; independent review `vulkan-review-buffer-image-copy2-overlap-d686c200` (approved). Build log `e00cb16775353698c5de2241d726cf40c0bb51e69eeccee0ebfe4df036bce555`; WDDM executable `57f2e8c6f5b1ea76b5c7cbe58557b08e875666faeddbf75e92256f9fc6f9b1ba`; direct ICD executable `6e01dff661657fbf53359091a334ac4d936daad9d8d6c3c88488c0445a806c54`; production ICD DLL `62abad6b786023d0124f827b51a7b277cda0b39a75cddd44bf7965115a691d6f`; private Wine WDDM replay `9a80af83650bc55052d480c01737645db512a425cc5f1982c55cb2b66d31d9bf`; direct replay `86bed59c39fab2f92898af5c1c395b9c2a1f9f3e20812a25660d31e90f234fb5`.
+
+Run: `/root/.t3/worktrees/vgpu-drivers/tmp/runs/merger/sprint-buffer-image-copy2-overlap-merge-01`.
+
 ## Vulkan · push constant stage coverage fixture
 
 Normalized UTC commit timestamp: 2026-11-26T06:11:46Z · `7897115`
