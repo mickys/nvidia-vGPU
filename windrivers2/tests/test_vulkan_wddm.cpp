@@ -17,12 +17,15 @@
 #include <cstdlib>
 #include <cstdio>
 #include <cstring>
+#include <limits>
 #include <malloc.h>
 #include <string>
 #include <thread>
 #include <vector>
 
 extern "C" void osvgpu_vulkan_fixture_fail_layout_allocation_after(int);
+extern "C" VKAPI_ATTR void VKAPI_CALL osvgpu_vulkan_fixture_cmd_clear_color_image(
+    VkCommandBuffer, VkImage, VkImageLayout, const VkClearColorValue *, uint32_t, const VkImageSubresourceRange *);
 extern "C" VKAPI_ATTR void VKAPI_CALL osvgpu_vulkan_fixture_cmd_copy_image2(
     VkCommandBuffer, const VkCopyImageInfo2 *);
 extern "C" VKAPI_ATTR void VKAPI_CALL osvgpu_vulkan_fixture_cmd_copy_image2_khr(
@@ -2147,6 +2150,7 @@ static void test_public_buffer_memory(PFN_vkGetInstanceProcAddr gipa,
         gdpa(device, "vkFlushMappedMemoryRanges"));
     const auto invalidate = reinterpret_cast<PFN_vkInvalidateMappedMemoryRanges>(
         gdpa(device, "vkInvalidateMappedMemoryRanges"));
+    assert(!gipa(instance, "vkCmdClearColorImage") && !gdpa(device, "vkCmdClearColorImage"));
     const auto get_queue = reinterpret_cast<PFN_vkGetDeviceQueue>(gdpa(device, "vkGetDeviceQueue"));
     const auto create_pool = reinterpret_cast<PFN_vkCreateCommandPool>(
         gdpa(device, "vkCreateCommandPool"));
@@ -6433,14 +6437,18 @@ static void test_public_linear_images(PFN_vkGetInstanceProcAddr gipa,
     buffer_api_mode = true;
     simulate_ranged_copy = true;
     api_resource_count = 0;
-    api_expected_copy_count = 17;
     api_expected_copy_index = 0;
     const api_expected_copy expected[] = {
         {0, 0, 8}, {10, 8, 8}, {20, 16, 8}, {30, 24, 8},
         {0, 24, 1}, {9, 2, 4}, {17, 10, 4}, {2, 4, 4}, {10, 12, 4},
         {2, 0, 2}, {0, 22, 2}, {10, 0, 2}, {0, 30, 2},
-        {22, 20, 2}, {30, 24, 2}, {0, 0, 8}, {0, 28, 8}
+        {22, 20, 2}, {30, 24, 2}, {0, 0, 8}, {0, 28, 8},
+        {0, 0, 8}, {8, 8, 8}, {16, 16, 8}, {24, 24, 8}, {0, 36, 1},
+        {0, 0, 8}, {8, 8, 8}, {16, 16, 8}, {24, 24, 8},
+        {0, 0, 8}, {0, 28, 8}
     };
+    api_expected_copy_count = static_cast<UINT>(sizeof(expected) / sizeof(expected[0]));
+    assert(api_expected_copy_count == 28);
     std::memcpy(api_expected_copies, expected, sizeof(expected));
     trace.clear();
     VkDevice device{};
@@ -7132,6 +7140,7 @@ static void test_public_linear_images(PFN_vkGetInstanceProcAddr gipa,
     in_place_read.imageExtent = {2, 2, 1};
     copy_image_to_buffer(command, destination_image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
         destination_buffer, 1, &in_place_read);
+    // Retire and inspect the copy operations before any clear can overwrite them.
     barrier_image(command, one_d_image, VK_IMAGE_LAYOUT_PREINITIALIZED,
         VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_ACCESS_HOST_WRITE_BIT,
         VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_HOST_BIT,
@@ -7151,6 +7160,88 @@ static void test_public_linear_images(PFN_vkGetInstanceProcAddr gipa,
     one_d_download.imageExtent = {8, 1, 1};
     copy_image_to_buffer(command, one_d_image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
         destination_buffer, 1, &one_d_download);
+    barrier_image(command, one_d_image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+        VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_ACCESS_TRANSFER_READ_BIT,
+        VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+        VK_PIPELINE_STAGE_TRANSFER_BIT);
+    assert(end(command) == VK_SUCCESS);
+    VkSubmitInfo submit_info{};
+    submit_info.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+    submit_info.commandBufferCount = 1;
+    submit_info.pCommandBuffers = &command;
+    api_expected_copy_count = 17;
+    assert(submit(queue, 1, &submit_info, VK_NULL_HANDLE) == VK_SUCCESS &&
+        api_expected_copy_index == 17);
+    assert(map_memory(device, destination_image_memory, 0, VK_WHOLE_SIZE, 0, &mapped) == VK_SUCCESS);
+    auto *copied_image = static_cast<unsigned char *>(mapped);
+    for (unsigned y = 0; y < 4; ++y) for (unsigned x = 0; x < 8; ++x) {
+        unsigned char value = (y == 3 && x == 0) ? 3 : 0xcc;
+        if (y < 2 && x >= 2 && x < 6)
+            value = static_cast<unsigned char>((((y + 1) * 10 + (x - 1)) * 7 + 3) & 0xff);
+        if (y >= 2 && x >= 6)
+            value = static_cast<unsigned char>((((y == 2 ? 11 : 21) + (x - 6)) * 7 + 3) & 0xff);
+        assert(copied_image[y * 8 + x] == value);
+    }
+    for (unsigned i = 32; i < 4096; ++i) assert(copied_image[i] == 0xcc);
+    unsigned char before_clear_bytes[4096];
+    std::memcpy(before_clear_bytes, copied_image, sizeof(before_clear_bytes));
+    unmap_memory(device, destination_image_memory);
+    assert(map_memory(device, one_d_memory, 0, VK_WHOLE_SIZE, 0, &mapped) == VK_SUCCESS);
+    const auto *uploaded_one_d = static_cast<const unsigned char *>(mapped);
+    for (unsigned i = 0; i < 8; ++i)
+        assert(uploaded_one_d[i] == static_cast<unsigned char>((i * 7 + 3) & 0xff));
+    for (unsigned i = 8; i < 4096; ++i) assert(uploaded_one_d[i] == 0xcc);
+    unmap_memory(device, one_d_memory);
+    assert(map_memory(device, destination_buffer_memory, 0, VK_WHOLE_SIZE, 0, &mapped) == VK_SUCCESS);
+    const auto *uploaded_readback = static_cast<const unsigned char *>(mapped);
+    for (unsigned i = 0; i < 8; ++i)
+        assert(uploaded_readback[28 + i] == static_cast<unsigned char>((i * 7 + 3) & 0xff));
+    assert(uploaded_readback[27] == 0xd3 && uploaded_readback[36] == 0xd3);
+    unmap_memory(device, destination_buffer_memory);
+    api_expected_copy_count = 28;
+    assert(reset(command, 0) == VK_SUCCESS && begin(command, &begin_info) == VK_SUCCESS);
+    barrier_image(command, destination_image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+        VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_ACCESS_TRANSFER_READ_BIT,
+        VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+        VK_PIPELINE_STAGE_TRANSFER_BIT);
+    const VkImageSubresourceRange clear_range{VK_IMAGE_ASPECT_COLOR_BIT, 0,
+        VK_REMAINING_MIP_LEVELS, 0, VK_REMAINING_ARRAY_LAYERS};
+    const VkClearColorValue tie_clear_value{{0.5f / 255.0f, 0.0f, 0.0f, 1.0f}};
+    barrier_image(command, destination_image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+        VK_IMAGE_LAYOUT_GENERAL, VK_ACCESS_TRANSFER_WRITE_BIT,
+        VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT,
+        VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+    osvgpu_vulkan_fixture_cmd_clear_color_image(command, destination_image, VK_IMAGE_LAYOUT_GENERAL,
+        &tie_clear_value, 1, &clear_range);
+    barrier_image(command, destination_image, VK_IMAGE_LAYOUT_GENERAL,
+        VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_ACCESS_TRANSFER_WRITE_BIT,
+        VK_ACCESS_TRANSFER_READ_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+        VK_PIPELINE_STAGE_TRANSFER_BIT);
+    VkBufferImageCopy tie_read{};
+    tie_read.bufferOffset = 36;
+    tie_read.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    tie_read.imageExtent = {1, 1, 1};
+    copy_image_to_buffer(command, destination_image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+        destination_buffer, 1, &tie_read);
+    barrier_image(command, destination_image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+        VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_ACCESS_TRANSFER_READ_BIT,
+        VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+        VK_PIPELINE_STAGE_TRANSFER_BIT);
+    const VkClearColorValue clear_value{{0.5f, 0.0f, 0.0f, 1.0f}};
+    osvgpu_vulkan_fixture_cmd_clear_color_image(command, destination_image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+        &clear_value, 1, &clear_range);
+    barrier_image(command, destination_image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+        VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_ACCESS_TRANSFER_WRITE_BIT,
+        VK_ACCESS_TRANSFER_READ_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+        VK_PIPELINE_STAGE_TRANSFER_BIT);
+    osvgpu_vulkan_fixture_cmd_clear_color_image(command, one_d_image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+        &clear_value, 1, &clear_range);
+    barrier_image(command, one_d_image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+        VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_ACCESS_TRANSFER_WRITE_BIT,
+        VK_ACCESS_TRANSFER_READ_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+        VK_PIPELINE_STAGE_TRANSFER_BIT);
+    copy_image_to_buffer(command, one_d_image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+        destination_buffer, 1, &one_d_download);
     VkBufferMemoryBarrier host_destination{};
     host_destination.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER;
     host_destination.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
@@ -7162,12 +7253,70 @@ static void test_public_linear_images(PFN_vkGetInstanceProcAddr gipa,
     barrier(command, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT,
         0, 0, nullptr, 1, &host_destination, 0, nullptr);
     assert(end(command) == VK_SUCCESS);
-    VkSubmitInfo submit_info{};
-    submit_info.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
-    submit_info.commandBufferCount = 1;
-    submit_info.pCommandBuffers = &command;
-    assert(submit(queue, 1, &submit_info, VK_NULL_HANDLE) == VK_SUCCESS &&
-        api_expected_copy_index == api_expected_copy_count);
+    // Fail a later clear allocation after an earlier clear was staged.
+    // No copies, fence completion, image writes or layout transitions may retire.
+    VkFence clear_fence{};
+    assert(create_fence(device, &fi, nullptr, &clear_fence) == VK_SUCCESS);
+    const UINT before_clear_failure = api_resource_count;
+    fail_buffer_create_at_count = before_clear_failure + 2;
+    assert(submit(queue, 1, &submit_info, clear_fence) == VK_ERROR_OUT_OF_DEVICE_MEMORY);
+    fail_buffer_create_at_count = 0;
+    assert(fence_status(device, clear_fence) == VK_NOT_READY);
+    assert(api_expected_copy_index == 17 && api_resource_count == before_clear_failure + 2);
+    for (UINT i = before_clear_failure; i < api_resource_count; ++i)
+        assert(!api_resources[i].live);
+    assert(map_memory(device, destination_image_memory, 0, VK_WHOLE_SIZE, 0, &mapped) == VK_SUCCESS);
+    assert(std::memcmp(mapped, before_clear_bytes, sizeof(before_clear_bytes)) == 0);
+    unmap_memory(device, destination_image_memory);
+    assert(submit(queue, 1, &submit_info, clear_fence) == VK_SUCCESS &&
+        api_expected_copy_index == api_expected_copy_count &&
+        fence_status(device, clear_fence) == VK_SUCCESS);
+    destroy_fence(device, clear_fence, nullptr);
+
+    // Clear ranges are validated while recording, including every range in a list.
+    VkImageSubresourceRange invalid_clear_ranges[2] = {clear_range, clear_range};
+    for (unsigned invalid = 0; invalid < 7; ++invalid) {
+        invalid_clear_ranges[1] = clear_range;
+        switch (invalid) {
+        case 0: invalid_clear_ranges[1].aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT; break;
+        case 1: invalid_clear_ranges[1].baseMipLevel = 1; break;
+        case 2: invalid_clear_ranges[1].levelCount = 0; break;
+        case 3: invalid_clear_ranges[1].levelCount = 2; break;
+        case 4: invalid_clear_ranges[1].baseArrayLayer = 1; break;
+        case 5: invalid_clear_ranges[1].layerCount = 0; break;
+        case 6: invalid_clear_ranges[1].layerCount = 2; break;
+        }
+        assert(reset(command, 0) == VK_SUCCESS && begin(command, &begin_info) == VK_SUCCESS);
+        osvgpu_vulkan_fixture_cmd_clear_color_image(command, destination_image,
+            VK_IMAGE_LAYOUT_GENERAL, &clear_value, 2, invalid_clear_ranges);
+        assert(end(command) == VK_ERROR_INITIALIZATION_FAILED);
+        const UINT before = api_expected_copy_index;
+        assert(submit(queue, 1, &submit_info, VK_NULL_HANDLE) == VK_ERROR_INITIALIZATION_FAILED &&
+            api_expected_copy_index == before);
+    }
+    assert(reset(command, 0) == VK_SUCCESS && begin(command, &begin_info) == VK_SUCCESS);
+    osvgpu_vulkan_fixture_cmd_clear_color_image(command, destination_image,
+        VK_IMAGE_LAYOUT_UNDEFINED, &clear_value, 1, &clear_range);
+    assert(end(command) == VK_ERROR_INITIALIZATION_FAILED);
+    assert(reset(command, 0) == VK_SUCCESS);
+
+    // TRANSFER_SRC is accepted at record time but cannot be used for a clear at submit.
+    assert(begin(command, &begin_info) == VK_SUCCESS);
+    osvgpu_vulkan_fixture_cmd_clear_color_image(command, destination_image,
+        VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, &clear_value, 1, &clear_range);
+    assert(end(command) == VK_SUCCESS);
+    const UINT before_bad_clear_layout = api_expected_copy_index;
+    assert(submit(queue, 1, &submit_info, VK_NULL_HANDLE) == VK_ERROR_INITIALIZATION_FAILED &&
+        api_expected_copy_index == before_bad_clear_layout);
+
+    // GENERAL is permitted for clear, but this image is tracked as TRANSFER_SRC.
+    assert(reset(command, 0) == VK_SUCCESS && begin(command, &begin_info) == VK_SUCCESS);
+    osvgpu_vulkan_fixture_cmd_clear_color_image(command, destination_image,
+        VK_IMAGE_LAYOUT_GENERAL, &clear_value, 1, &clear_range);
+    assert(end(command) == VK_SUCCESS);
+    const auto before_layout_mismatch = trace;
+    assert(submit(queue, 1, &submit_info, VK_NULL_HANDLE) == VK_ERROR_INITIALIZATION_FAILED &&
+        api_expected_copy_index == before_bad_clear_layout && trace == before_layout_mismatch);
 
     // Validate the full region list before recording any work.  The valid
     // first region must not survive the malformed second region.
@@ -7230,12 +7379,7 @@ static void test_public_linear_images(PFN_vkGetInstanceProcAddr gipa,
     auto *destination_image_base = static_cast<unsigned char *>(mapped);
     for (unsigned y = 0; y < 4; ++y) {
         for (unsigned x = 0; x < 8; ++x) {
-            unsigned char value = (y == 3 && x == 0) ? 3 : 0xcc;
-            if (y < 2 && x >= 2 && x < 6)
-                value = static_cast<unsigned char>((((y + 1) * 10 + (x - 1)) * 7 + 3) & 0xff);
-            if (y >= 2 && x >= 6)
-                value = static_cast<unsigned char>((((y == 2 ? 11 : 21) + (x - 6)) * 7 + 3) & 0xff);
-            assert(destination_image_base[y * 8 + x] == value);
+            assert(destination_image_base[y * 8 + x] == 128);
         }
     }
     for (unsigned i = 32; i < 4096; ++i) assert(destination_image_base[i] == 0xcc);
@@ -7243,7 +7387,7 @@ static void test_public_linear_images(PFN_vkGetInstanceProcAddr gipa,
     assert(map_memory(device, one_d_memory, 0, VK_WHOLE_SIZE, 0, &mapped) == VK_SUCCESS);
     auto *one_d_base = static_cast<unsigned char *>(mapped);
     for (unsigned i = 0; i < 8; ++i)
-        assert(one_d_base[i] == static_cast<unsigned char>((i * 7 + 3) & 0xff));
+        assert(one_d_base[i] == 128);
     for (unsigned i = 8; i < 4096; ++i) assert(one_d_base[i] == 0xcc);
     unmap_memory(device, one_d_memory);
     assert(map_memory(device, destination_buffer_memory, 0, VK_WHOLE_SIZE, 0, &mapped) == VK_SUCCESS);
@@ -7254,11 +7398,62 @@ static void test_public_linear_images(PFN_vkGetInstanceProcAddr gipa,
         if (i >= 12 && i < 16) value = static_cast<unsigned char>(((21 + i - 12) * 7 + 3) & 0xff);
         if (i >= 20 && i < 22) value = static_cast<unsigned char>(((11 + i - 20) * 7 + 3) & 0xff);
         if (i >= 24 && i < 26) value = static_cast<unsigned char>(((21 + i - 24) * 7 + 3) & 0xff);
-        if (i >= 28 && i < 36) value = static_cast<unsigned char>((i - 28) * 7 + 3);
+        if (i >= 28 && i < 36) value = 128;
+        if (i == 36) value = 1;
         assert(output[i] == value);
     }
     for (unsigned i = 40; i < 4096; ++i) assert(output[i] == 0xd3);
     unmap_memory(device, destination_buffer_memory);
+
+    struct clear_conversion_case {
+        float input;
+        unsigned char expected;
+    };
+    const clear_conversion_case conversion_cases[] = {
+        {-0.25f, 0},
+        {0.49999997f, 127},
+        {0.5f, 128},
+        {0.50000006f, 128},
+        {1.25f, 255},
+    };
+    bool first_clear = true;
+    for (const auto &conversion : conversion_cases) {
+        assert(reset(command, 0) == VK_SUCCESS && begin(command, &begin_info) == VK_SUCCESS);
+        if (first_clear) {
+            barrier_image(command, one_d_image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_ACCESS_TRANSFER_READ_BIT,
+                VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                VK_PIPELINE_STAGE_TRANSFER_BIT);
+            first_clear = false;
+        }
+        const VkClearColorValue input{{conversion.input, 0.0f, 0.0f, 1.0f}};
+        osvgpu_vulkan_fixture_cmd_clear_color_image(command, one_d_image,
+            VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &input, 1, &clear_range);
+        assert(end(command) == VK_SUCCESS);
+        api_expected_copy_count = 1;
+        api_expected_copy_index = 0;
+        api_expected_copies[0] = {0, 0, 8};
+        assert(submit(queue, 1, &submit_info, VK_NULL_HANDLE) == VK_SUCCESS &&
+            api_expected_copy_index == 1);
+        assert(map_memory(device, one_d_memory, 0, VK_WHOLE_SIZE, 0, &mapped) == VK_SUCCESS);
+        const auto *clear_bytes = static_cast<const unsigned char *>(mapped);
+        for (unsigned i = 0; i < 8; ++i) assert(clear_bytes[i] == conversion.expected);
+        for (unsigned i = 8; i < 4096; ++i) assert(clear_bytes[i] == 0xcc);
+        unmap_memory(device, one_d_memory);
+    }
+    for (const float input_value : {std::numeric_limits<float>::quiet_NaN(),
+             std::numeric_limits<float>::infinity(),
+             -std::numeric_limits<float>::infinity()}) {
+        assert(reset(command, 0) == VK_SUCCESS && begin(command, &begin_info) == VK_SUCCESS);
+        const VkClearColorValue input{{input_value, 0.0f, 0.0f, 1.0f}};
+        osvgpu_vulkan_fixture_cmd_clear_color_image(command, one_d_image,
+            VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &input, 1, &clear_range);
+        assert(end(command) == VK_ERROR_INITIALIZATION_FAILED);
+        const auto before = trace;
+        assert(submit(queue, 1, &submit_info, VK_NULL_HANDLE) == VK_ERROR_INITIALIZATION_FAILED &&
+            trace == before);
+    }
+    std::puts("PASS fixture clear-color conversion: clamping, half-step, nonfinite rejection and byte guards");
 
     // Run blits after the legacy image bytes and readback have been checked.
     // The new output occupies only the expanded destination buffer tail.
