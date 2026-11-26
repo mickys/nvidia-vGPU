@@ -724,6 +724,9 @@ static VkDescriptorSet find_device_descriptor_set(VkDevice device, VkDescriptorS
 
 static bool descriptor_dependencies_live(VkDevice device, const VkRecordedCommand &command);
 
+static bool command_buffer_descriptor_dependencies_live(VkDevice device,
+    VkCommandBuffer buffer);
+
 #ifdef OSVGPU_WDDM_FIXTURE
 extern "C" bool osvgpu_vulkan_fixture_descriptor_binding_state(
     VkCommandBuffer buffer, uint32_t expected_records, VkPipelineLayout layout,
@@ -7393,14 +7396,31 @@ static bool descriptor_dependencies_live(VkDevice device, const VkRecordedComman
     return true;
 }
 
+// Call with sync_lock held. Secondary streams are retained by execute records;
+// walk them here so a primary cannot become executable with stale dependencies.
+static bool command_buffer_descriptor_dependencies_live(VkDevice device,
+    VkCommandBuffer buffer)
+{
+    if (!buffer || !buffer->live || buffer->owner != device) return false;
+    for (auto *command = buffer->commands; command; command = command->next) {
+        if (command->type == osvgpu_recorded_command_type::bind_descriptor_sets &&
+            !descriptor_dependencies_live(device, *command)) return false;
+        if (command->type == osvgpu_recorded_command_type::execute) {
+            for (uint32_t i = 0; i < command->secondary_count; ++i)
+                if (!command_buffer_descriptor_dependencies_live(device,
+                        command->secondary_buffers[i])) return false;
+        }
+    }
+    return true;
+}
+
 static VKAPI_ATTR VkResult VKAPI_CALL end_command_buffer(VkCommandBuffer buffer)
 {
     if (!buffer || !buffer->live || buffer->state != osvgpu_command_state::recording)
         return VK_ERROR_INITIALIZATION_FAILED;
     AcquireSRWLockShared(&buffer->owner->sync_lock);
-    for (auto *command = buffer->commands; !buffer->bad_command && command; command = command->next)
-        if (command->type == osvgpu_recorded_command_type::bind_descriptor_sets &&
-            !descriptor_dependencies_live(buffer->owner, *command)) buffer->bad_command = true;
+    if (!buffer->bad_command && !command_buffer_descriptor_dependencies_live(
+            buffer->owner, buffer)) buffer->bad_command = true;
     ReleaseSRWLockShared(&buffer->owner->sync_lock);
     buffer->state = !buffer->bad_command ?
         osvgpu_command_state::executable : osvgpu_command_state::invalid;

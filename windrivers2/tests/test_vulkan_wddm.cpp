@@ -215,6 +215,11 @@ struct device_allocator_state {
     UINT allocated, freed, cache_scope_allocated;
     VkDevice lock_probe_device;
     UINT callbacks_under_device_lock;
+    void *reuse_address;
+    bool reuse_enabled;
+    size_t first_allocation_size;
+    size_t reuse_size;
+    void *reuse_target;
 };
 static bool buffer_api_mode, fail_buffer_destroy, invalid_buffer_destroy, partial_buffer_create;
 static UINT fail_buffer_create_at_count;
@@ -720,6 +725,12 @@ static VKAPI_ATTR void *VKAPI_CALL device_allocate(void *context, size_t bytes,
         return nullptr;
     }
     if (device_allocation_fail_countdown > 0) --device_allocation_fail_countdown;
+    if (!state.first_allocation_size) state.first_allocation_size = bytes;
+    if (state.reuse_enabled && bytes == state.reuse_size && state.reuse_address) {
+        void *result = state.reuse_address;
+        state.reuse_address = nullptr;
+        return result;
+    }
     return std::malloc(bytes);
 }
 static VKAPI_ATTR void *VKAPI_CALL device_reallocate(void *context, void *original,
@@ -745,6 +756,10 @@ static VKAPI_ATTR void VKAPI_CALL device_free(void *context, void *memory)
         !osvgpu_vulkan_fixture_device_lock_available(state.lock_probe_device))
         ++state.callbacks_under_device_lock;
     ++state.freed;
+    if (state.reuse_enabled && memory == state.reuse_target && !state.reuse_address) {
+        state.reuse_address = memory;
+        return;
+    }
     std::free(memory);
 }
 static VKAPI_ATTR void *VKAPI_CALL compatible_device_allocate(void *context,
@@ -5327,6 +5342,75 @@ static void test_public_descriptor_pool_lifecycle(PFN_vkGetInstanceProcAddr gipa
     assert(submit_binding_commands(binding_queue, 1, &stale_binding, VK_NULL_HANDLE) ==
         VK_ERROR_INITIALIZATION_FAILED);
     assert(reset_command_pool(device, command_pool, 0) == VK_SUCCESS);
+
+    // Defensive invalid-usage regression: freeing a set after recording a
+    // secondary bind must make the secondary and its executing primary fail.
+    VkCommandBufferAllocateInfo secondary_allocate = command_allocate_info;
+    secondary_allocate.level = VK_COMMAND_BUFFER_LEVEL_SECONDARY;
+    VkCommandBuffer secondary_buffer{};
+    assert(allocate_command_buffers(device, &secondary_allocate, &secondary_buffer) ==
+        VK_SUCCESS && secondary_buffer);
+    VkCommandBufferBeginInfo secondary_begin_info{};
+    secondary_begin_info.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+    VkCommandBufferInheritanceInfo inheritance{};
+    inheritance.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_INHERITANCE_INFO;
+    secondary_begin_info.pInheritanceInfo = &inheritance;
+    assert(begin_command_buffer(secondary_buffer, &secondary_begin_info) == VK_SUCCESS);
+    assert(allocate_sets(device, &dynamic_allocate, &dynamic_set) == VK_SUCCESS);
+    bind_descriptor_sets(secondary_buffer, VK_PIPELINE_BIND_POINT_COMPUTE,
+        dynamic_pipeline, 0, 1, &dynamic_set, 1, &dynamic_offset);
+    assert(end_command_buffer(secondary_buffer) == VK_SUCCESS);
+    assert(begin_command_buffer(command_buffer, &command_begin_info) == VK_SUCCESS);
+    const auto execute_commands = reinterpret_cast<PFN_vkCmdExecuteCommands>(
+        gdpa(device, "vkCmdExecuteCommands"));
+    assert(execute_commands);
+    execute_commands(command_buffer, 1, &secondary_buffer);
+    assert(free_sets(device, pool, 1, &dynamic_set) == VK_SUCCESS);
+    assert(end_command_buffer(command_buffer) == VK_ERROR_INITIALIZATION_FAILED);
+    const UINT before_stale_secondary_submit = api_expected_copy_index;
+    assert(submit_binding_commands(binding_queue, 1, &stale_binding, VK_NULL_HANDLE) ==
+        VK_ERROR_INITIALIZATION_FAILED &&
+        api_expected_copy_index == before_stale_secondary_submit);
+    assert(reset_command_pool(device, command_pool, 0) == VK_SUCCESS);
+    free_command_buffers(device, command_pool, 1, &secondary_buffer);
+
+    // Defensive regression: replacing a referenced layout at the same address
+    // must not revive a secondary command buffer's dependency.
+    device_allocator_state reuse_state{};
+    VkAllocationCallbacks reuse_allocator{};
+    reuse_allocator.pUserData = &reuse_state;
+    reuse_allocator.pfnAllocation = device_allocate;
+    reuse_allocator.pfnReallocation = device_reallocate;
+    reuse_allocator.pfnFree = device_free;
+    VkPipelineLayout reused_pipeline{};
+    assert(create_pipeline_layout(device, &dynamic_pipeline_info, &reuse_allocator,
+        &reused_pipeline) == VK_SUCCESS && reused_pipeline);
+    reuse_state.reuse_target = reinterpret_cast<void *>(reused_pipeline);
+    // A layout's allocation is the first allocation for this create. Use its
+    // actual callback size instead of mirroring the private layout structure.
+    reuse_state.reuse_size = reuse_state.first_allocation_size;
+    assert(allocate_command_buffers(device, &secondary_allocate, &secondary_buffer) ==
+        VK_SUCCESS && secondary_buffer);
+    assert(begin_command_buffer(secondary_buffer, &secondary_begin_info) == VK_SUCCESS);
+    assert(allocate_sets(device, &dynamic_allocate, &dynamic_set) == VK_SUCCESS);
+    bind_descriptor_sets(secondary_buffer, VK_PIPELINE_BIND_POINT_COMPUTE,
+        reused_pipeline, 0, 1, &dynamic_set, 1, &dynamic_offset);
+    assert(end_command_buffer(secondary_buffer) == VK_SUCCESS);
+    assert(begin_command_buffer(command_buffer, &command_begin_info) == VK_SUCCESS);
+    execute_commands(command_buffer, 1, &secondary_buffer);
+    reuse_state.reuse_enabled = true;
+    destroy_pipeline_layout(device, reused_pipeline, &reuse_allocator);
+    assert(reuse_state.reuse_address == reuse_state.reuse_target);
+    assert(create_pipeline_layout(device, &dynamic_pipeline_info, &reuse_allocator,
+        &reused_pipeline) == VK_SUCCESS &&
+        reinterpret_cast<void *>(reused_pipeline) == reuse_state.reuse_target &&
+        !reuse_state.reuse_address);
+    reuse_state.reuse_enabled = false;
+    assert(end_command_buffer(command_buffer) == VK_ERROR_INITIALIZATION_FAILED);
+    assert(reset_command_pool(device, command_pool, 0) == VK_SUCCESS);
+    free_command_buffers(device, command_pool, 1, &secondary_buffer);
+    destroy_pipeline_layout(device, reused_pipeline, &reuse_allocator);
+    assert(free_sets(device, pool, 1, &dynamic_set) == VK_SUCCESS);
 
     // Recording into a separate command pool must not be touched by
     // descriptor-set teardown running on another thread.
