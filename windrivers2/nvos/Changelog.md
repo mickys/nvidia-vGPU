@@ -1853,3 +1853,12 @@ The strict WDDM fixture records exact requested stage masks as recorder metadata
 These records do not demonstrate narrowed execution: `VkPushDescriptorSetInfo` graphics subsets still affect the entire graphics bind point at execution. This fixture has no shader consumption. The four core/KHR push2 rows remain Blocked; production dispatch, public exposure, shader consumption and native GPU qualification are not established.
 
 Approved patch SHA-256 `d4732a18872ee658a213b3bc86fba7b63be8751c7621681b757cc667f42c52b9`; independent review `vulkan-review-push-descriptors2-d4732a18` (approved). Evidence: [push descriptor 2 atomic rollback fixture](./evidence.html#vulkan-push-descriptors2-atomic-EDC884C). Run: `/root/.t3/worktrees/vgpu-drivers/tmp/runs/merger/sprint-push-descriptors2-merge-01`.
+
+
+## Vulkan · private QPC calibration prerequisite
+
+Code commit: `ef10cc6cf2178429e5598566ff016b5223532cbc` · 2026-11-26T13:12:00+02:00. Approved patch SHA-256: `67e82d01754e7d2b001f790cb2fca2c24e3ac49f5a14d926798e27469389a090`. Independent review `vulkan-review-qpc-boundaries-67e82d01` approved with a discovery limitation.
+
+Strict Windows production and discovery-enabled DLL builds, Windows direct and WDDM fixture builds, host ICD/test builds, host direct and loader-direct checks, and both private Wine replays passed. The fixture covers QPC bracketing, deviation rounding, overflow boundaries, changing frequencies, ordered samples and failure without output mutation. The private helper is not connected to Vulkan dispatch. Calibrated timestamp extensions and aliases remain unavailable pending a native device-domain source and cross-queue guarantee; the host QPC sample does not establish device correlation. Public `vkQueueSubmit` remains Blocked and physical-device enumeration remains zero.
+
+Evidence: `./evidence.html#vulkan-qpc-boundaries-ef10cc6c`; logs: `../tmp/runs/merger/sprint-qpc-boundaries-merge-01/`.
