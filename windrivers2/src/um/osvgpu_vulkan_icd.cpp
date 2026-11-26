@@ -28,6 +28,9 @@
 #include <limits>
 #include <cmath>
 #include <new>
+#ifdef OSVGPU_WDDM_FIXTURE
+#include <cstdio>
+#endif
 #include "osvgpu/compiler.h"
 
 class osvgpu_recursive_mutex {
@@ -320,7 +323,7 @@ struct VkImage_T;
 struct VkDeviceMemory_T;
 struct VkDebugUtilsLabelRecord_T;
 union osvgpu_descriptor_payload;
-enum class osvgpu_recorded_command_type { copy, buffer_to_image, image_to_buffer, image_copy, image_blit, clear_image, update, fill, barrier, set_event, reset_event, wait_events, push_constants, push_descriptor_set, execute, bind_descriptor_sets, bind_descriptor_buffers, set_descriptor_buffer_offsets };
+enum class osvgpu_recorded_command_type { copy, buffer_to_image, image_to_buffer, image_copy, image_blit, clear_image, update, fill, barrier, set_event, reset_event, wait_events, push_constants, push_descriptor_set, execute, bind_descriptor_sets, bind_descriptor_buffers, set_descriptor_buffer_offsets, bind_pipeline, dispatch };
 struct osvgpu_pending_staging;
 struct VkRecordedCommand {
     VkRecordedCommand *next;
@@ -376,6 +379,8 @@ struct VkRecordedCommand {
     uint8_t *push_descriptor_payloads;
     size_t push_descriptor_payload_count;
     uint32_t push_descriptor_payload_bytes;
+    VkPipeline pipeline;
+    uint32_t dispatch_x, dispatch_y, dispatch_z;
 };
 static VkRecordedCommand *allocate_recorded_command(VkCommandBuffer,
     osvgpu_recorded_command_type);
@@ -556,6 +561,8 @@ struct VkPipeline_T {
     VkPipeline_T *next;
     VkAllocationCallbacks allocator;
     bool has_explicit_allocator;
+    uint32_t recording_refs;
+    bool destroy_requested;
     HMODULE compiler_module;
     osvgpu_compiler_free_fn compiler_free;
     struct osvgpu_compiled_program program;
@@ -780,12 +787,24 @@ struct VkDevice_T {
 };
 static void debug_utils_clear_object_metadata(VkDevice device, VkObjectType type,
     uint64_t key);
+template <typename T> static uint64_t debug_utils_handle_key(T handle);
 static void clear_command_buffer_debug_labels(VkCommandBuffer buffer);
+static void release_pipeline(VkPipeline pipeline);
+static VKAPI_ATTR void VKAPI_CALL cmd_bind_pipeline(VkCommandBuffer,
+    VkPipelineBindPoint, VkPipeline);
+static VKAPI_ATTR void VKAPI_CALL cmd_dispatch(VkCommandBuffer, uint32_t, uint32_t, uint32_t);
+static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL get_device_proc_addr(VkDevice, const char *);
+#ifdef OSVGPU_WDDM_FIXTURE
+static bool fixture_compute_recording(VkDevice, VkPipeline);
+#endif
+static void reset_recording(VkCommandBuffer_T &);
 #ifdef _WIN32
 static VkPipelineLayout find_pipeline_layout(VkDevice, VkPipelineLayout);
 static VkPipelineCache find_pipeline_cache(VkDevice, VkPipelineCache);
 static VkAllocationCallbacks effective_pipeline_cache_allocator(VkDevice,
     const VkAllocationCallbacks *);
+static VKAPI_ATTR VkResult VKAPI_CALL create_shader_module(VkDevice,
+    const VkShaderModuleCreateInfo *, const VkAllocationCallbacks *, VkShaderModule *);
 static VKAPI_ATTR void VKAPI_CALL destroy_shader_module(VkDevice, VkShaderModule,
     const VkAllocationCallbacks *);
 #endif
@@ -883,6 +902,24 @@ static void free_recorded_commands(VkCommandBuffer buffer)
     VkRecordedCommand *command = buffer->commands;
     while (command) {
         VkRecordedCommand *next = command->next;
+        if (command->type == osvgpu_recorded_command_type::bind_pipeline && command->pipeline) {
+            VkPipeline pipeline = command->pipeline;
+            VkDevice device = pipeline->owner;
+            bool retire = false;
+            AcquireSRWLockExclusive(&device->sync_lock);
+            if (pipeline->recording_refs) --pipeline->recording_refs;
+            if (pipeline->destroy_requested && !pipeline->recording_refs) {
+                auto **link = &device->pipelines;
+                while (*link && *link != pipeline) link = &(*link)->next;
+                if (*link == pipeline) { *link = pipeline->next; retire = true; }
+            }
+            ReleaseSRWLockExclusive(&device->sync_lock);
+            if (retire) {
+                debug_utils_clear_object_metadata(device, VK_OBJECT_TYPE_PIPELINE,
+                    debug_utils_handle_key(pipeline));
+                release_pipeline(pipeline);
+            }
+        }
         free_command_storage(buffer->pool, command->regions);
         free_command_storage(buffer->pool, command->image_regions);
         free_command_storage(buffer->pool, command->image_copy_regions);
@@ -3942,6 +3979,11 @@ static void release_pipeline(VkPipeline pipeline)
         ReleaseSRWLockExclusive(&device->sync_lock);
         return;
     }
+    if (found->recording_refs) {
+        found->destroy_requested = true;
+        ReleaseSRWLockExclusive(&device->sync_lock);
+        return;
+    }
     auto **link = &device->pipelines;
     while (*link != found) link = &(*link)->next;
     *link = found->next;
@@ -3950,9 +3992,6 @@ static void release_pipeline(VkPipeline pipeline)
         debug_utils_handle_key(found));
     release_pipeline(found);
 }
-
-static VKAPI_ATTR VkResult VKAPI_CALL create_shader_module(VkDevice,
-    const VkShaderModuleCreateInfo *, const VkAllocationCallbacks *, VkShaderModule *);
 
 #ifdef OSVGPU_WDDM_FIXTURE
 extern "C" bool osvgpu_vulkan_fixture_compute_pipeline(const uint32_t *code,
@@ -4031,6 +4070,8 @@ extern "C" bool osvgpu_vulkan_fixture_compute_pipeline(const uint32_t *code,
     module = VK_NULL_HANDLE;
     if (device.shader_modules || !first_pipeline->program.code ||
         !third_pipeline->program.code) goto fail;
+    if (!fixture_compute_recording(&device, first_pipeline)) goto fail;
+    first_pipeline = VK_NULL_HANDLE;
     destroy_pipeline(&device, first_pipeline, nullptr);
     destroy_pipeline(&device, third_pipeline, nullptr);
     first_pipeline = third_pipeline = VK_NULL_HANDLE;
@@ -8626,8 +8667,75 @@ static VkRecordedCommand *allocate_recorded_command(VkCommandBuffer buffer,
 
 static bool command_buffer_recording(VkCommandBuffer buffer)
 {
+    // Vulkan externally synchronizes the command buffer and its own pool.
+    // Do not inspect other pools, which can be modified independently.
     return buffer && buffer->live && buffer->owner && buffer->pool &&
-        buffer->pool->live && buffer->state == osvgpu_command_state::recording;
+        buffer->pool->live && buffer->pool->owner == buffer->owner &&
+        buffer->state == osvgpu_command_state::recording;
+}
+
+[[maybe_unused]] static VKAPI_ATTR void VKAPI_CALL cmd_bind_pipeline(VkCommandBuffer buffer,
+    VkPipelineBindPoint bind_point, VkPipeline pipeline)
+{
+    if (!command_buffer_recording(buffer)) return;
+    if (bind_point != VK_PIPELINE_BIND_POINT_COMPUTE || !pipeline) {
+        buffer->bad_command = true;
+        return;
+    }
+    VkDevice device = buffer->owner;
+    AcquireSRWLockExclusive(&device->sync_lock);
+    VkPipeline found = find_pipeline(device, pipeline);
+    const bool valid = found && !found->destroy_requested;
+    ReleaseSRWLockExclusive(&device->sync_lock);
+    if (!valid) {
+        buffer->bad_command = true;
+        return;
+    }
+    VkRecordedCommand *command = allocate_recorded_command(buffer,
+        osvgpu_recorded_command_type::bind_pipeline);
+    if (!command) return;
+    AcquireSRWLockExclusive(&device->sync_lock);
+    found = find_pipeline(device, pipeline);
+    if (!found || found->destroy_requested || found->recording_refs == UINT32_MAX) {
+        ReleaseSRWLockExclusive(&device->sync_lock);
+        auto **link = &buffer->commands;
+        while (*link && *link != command) link = &(*link)->next;
+        if (*link == command) *link = command->next;
+        command->~VkRecordedCommand();
+        free_command_storage(buffer->pool, command);
+        buffer->bad_command = true;
+        return;
+    }
+    ++found->recording_refs;
+    command->pipeline = found;
+    command->bind_point = bind_point;
+    ReleaseSRWLockExclusive(&device->sync_lock);
+}
+
+[[maybe_unused]] static VKAPI_ATTR void VKAPI_CALL cmd_dispatch(VkCommandBuffer buffer,
+    uint32_t group_x, uint32_t group_y, uint32_t group_z)
+{
+    if (!command_buffer_recording(buffer)) return;
+    if (group_x > 65535u ||
+        group_y > 65535u || group_z > 65535u) {
+        buffer->bad_command = true;
+        return;
+    }
+    VkPipeline bound = VK_NULL_HANDLE;
+    for (VkRecordedCommand *item = buffer->commands; item; item = item->next)
+        if (item->type == osvgpu_recorded_command_type::bind_pipeline)
+            bound = item->pipeline;
+    if (!bound) {
+        buffer->bad_command = true;
+        return;
+    }
+    auto *command = allocate_recorded_command(buffer,
+        osvgpu_recorded_command_type::dispatch);
+    if (!command) return;
+    command->pipeline = bound;
+    command->dispatch_x = group_x;
+    command->dispatch_y = group_y;
+    command->dispatch_z = group_z;
 }
 
 #ifdef OSVGPU_WDDM_FIXTURE
@@ -11970,11 +12078,6 @@ static VKAPI_ATTR void VKAPI_CALL destroy_device(VkDevice device,
     device->pipeline_layouts = nullptr;
     device->descriptor_set_layouts = nullptr;
     ReleaseSRWLockExclusive(&device->sync_lock);
-    while (pipelines) {
-        VkPipeline pipeline = pipelines;
-        pipelines = pipeline->next;
-        release_pipeline(pipeline);
-    }
     while (descriptor_pools) {
         VkDescriptorPool pool = descriptor_pools;
         descriptor_pools = pool->next;
@@ -12008,6 +12111,11 @@ static VKAPI_ATTR void VKAPI_CALL destroy_device(VkDevice device,
         }
         free_vulkan_object(pool, pool->allocator);
         pool = next_pool;
+    }
+    while (pipelines) {
+        VkPipeline pipeline = pipelines;
+        pipelines = pipeline->next;
+        release_pipeline(pipeline);
     }
     while (device->images) destroy_image(device, device->images, nullptr);
     AcquireSRWLockExclusive(&device->sync_lock);
@@ -12534,6 +12642,10 @@ static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL get_device_proc_addr(
     if (!std::strcmp(name, "vkCmdCopyBuffer"))
         return reinterpret_cast<PFN_vkVoidFunction>(cmd_copy_buffer);
 #ifdef OSVGPU_WDDM_FIXTURE
+    if (!std::strcmp(name, "vkCmdBindPipeline"))
+        return reinterpret_cast<PFN_vkVoidFunction>(cmd_bind_pipeline);
+    if (!std::strcmp(name, "vkCmdDispatch"))
+        return reinterpret_cast<PFN_vkVoidFunction>(cmd_dispatch);
     if (!std::strcmp(name, "vkCmdBindDescriptorSets"))
         return reinterpret_cast<PFN_vkVoidFunction>(cmd_bind_descriptor_sets);
     if (!std::strcmp(name, "vkCmdPushDescriptorSetKHR"))
@@ -12719,6 +12831,126 @@ static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL get_device_proc_addr(
 #endif
     return nullptr;
 }
+
+#ifdef OSVGPU_WDDM_FIXTURE
+static bool fixture_compute_recording(VkDevice device, VkPipeline pipeline)
+{
+    auto fail = [](const char *where) { std::fprintf(stderr, "compute recording fixture: %s\n", where); return false; };
+    auto bind = reinterpret_cast<PFN_vkCmdBindPipeline>(
+        get_device_proc_addr(device, "vkCmdBindPipeline"));
+    auto dispatch = reinterpret_cast<PFN_vkCmdDispatch>(
+        get_device_proc_addr(device, "vkCmdDispatch"));
+    auto reset = reinterpret_cast<PFN_vkResetCommandBuffer>(
+        get_device_proc_addr(device, "vkResetCommandBuffer"));
+    if (!bind || !dispatch || !reset ||
+        !get_device_proc_addr(device, "vkCreateComputePipelines") ||
+        !get_device_proc_addr(device, "vkDestroyPipeline")) return fail("public proc gate");
+    VkCommandPool_T pool{};
+    pool.owner = device;
+    pool.live = true;
+    pool.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
+    VkCommandBuffer_T buffer{};
+    buffer.owner = device;
+    buffer.pool = &pool;
+    buffer.live = true;
+    pool.buffers = &buffer;
+    device->command_pools = &pool;
+    VkCommandBufferBeginInfo begin_info{};
+    begin_info.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+    if (begin_command_buffer(&buffer, &begin_info) != VK_SUCCESS)
+        return fail("begin command buffer");
+
+    dispatch(&buffer, 1, 1, 1);
+    if (!buffer.bad_command || buffer.commands) return fail("dispatch without pipeline");
+    if (reset(&buffer, 0) != VK_SUCCESS) return fail("reset after no-pipeline rejection");
+    if (begin_command_buffer(&buffer, &begin_info) != VK_SUCCESS)
+        return fail("restart after no-pipeline rejection");
+    bind(&buffer, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
+    if (!buffer.bad_command || buffer.commands) return fail("graphics bind rejection");
+    if (reset(&buffer, 0) != VK_SUCCESS) return fail("reset after bind-point rejection");
+    if (begin_command_buffer(&buffer, &begin_info) != VK_SUCCESS)
+        return fail("restart after bind-point rejection");
+
+    osvgpu_vulkan_fixture_fail_command_record_allocation_after(0);
+    bind(&buffer, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
+    osvgpu_vulkan_fixture_fail_command_record_allocation_after(-1);
+    if (!buffer.bad_command || buffer.recording_error != VK_ERROR_OUT_OF_HOST_MEMORY ||
+        buffer.commands || pipeline->recording_refs) return fail("bind allocation rollback");
+    if (reset(&buffer, 0) != VK_SUCCESS) return fail("reset after allocation rollback");
+    if (begin_command_buffer(&buffer, &begin_info) != VK_SUCCESS)
+        return fail("restart after allocation rollback");
+
+    bind(&buffer, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
+    osvgpu_vulkan_fixture_fail_command_record_allocation_after(0);
+    dispatch(&buffer, 2, 3, 4);
+    osvgpu_vulkan_fixture_fail_command_record_allocation_after(-1);
+    if (!buffer.bad_command || buffer.recording_error != VK_ERROR_OUT_OF_HOST_MEMORY ||
+        !buffer.commands || buffer.commands->next || pipeline->recording_refs != 1)
+        return fail("dispatch allocation rollback");
+    if (reset(&buffer, 0) != VK_SUCCESS || pipeline->recording_refs)
+        return fail("dispatch rollback reference release");
+    if (begin_command_buffer(&buffer, &begin_info) != VK_SUCCESS)
+        return fail("restart after dispatch allocation rollback");
+
+    bind(&buffer, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
+    dispatch(&buffer, 2, 3, 4);
+    if (buffer.bad_command || !buffer.commands || !buffer.commands->next ||
+        buffer.commands->next->next ||
+        buffer.commands->type != osvgpu_recorded_command_type::bind_pipeline ||
+        buffer.commands->pipeline != pipeline ||
+        buffer.commands->next->type != osvgpu_recorded_command_type::dispatch ||
+        buffer.commands->next->pipeline != pipeline ||
+        buffer.commands->next->dispatch_x != 2 || buffer.commands->next->dispatch_y != 3 ||
+        buffer.commands->next->dispatch_z != 4 || pipeline->recording_refs != 1)
+        return fail("bind and dispatch recording");
+    // Exercise the real submission validator without reaching a transport.
+    buffer.state = osvgpu_command_state::executable;
+    VkQueue_T queue{};
+    queue.owner = device;
+    VkCommandBuffer submitted = &buffer;
+    VkSubmitInfo submit{};
+    submit.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+    submit.commandBufferCount = 1;
+    submit.pCommandBuffers = &submitted;
+    if (queue_submit(&queue, 1, &submit, VK_NULL_HANDLE) != VK_ERROR_INITIALIZATION_FAILED)
+        return fail("bind submission rejection");
+    VkRecordedCommand *bind_command = buffer.commands;
+    buffer.commands = bind_command->next;
+    const VkResult dispatch_submit = queue_submit(&queue, 1, &submit, VK_NULL_HANDLE);
+    buffer.commands = bind_command;
+    if (dispatch_submit != VK_ERROR_INITIALIZATION_FAILED)
+        return fail("dispatch submission rejection");
+    buffer.state = osvgpu_command_state::recording;
+    dispatch(&buffer, 0, 1, 1);
+    if (!buffer.commands->next->next ||
+        buffer.commands->next->next->type != osvgpu_recorded_command_type::dispatch ||
+        buffer.commands->next->next->dispatch_x != 0) return fail("zero-count dispatch recording");
+    dispatch(&buffer, 65536, 1, 1);
+    if (!buffer.bad_command || !buffer.commands->next->next ||
+        buffer.commands->next->next->next) return fail("dimension rejection");
+
+    destroy_pipeline(device, pipeline, nullptr);
+    if (!pipeline->destroy_requested || find_pipeline(device, pipeline) != pipeline)
+        return fail("deferred pipeline destruction");
+    if (reset(&buffer, 0) != VK_SUCCESS) return fail("reset lifetime release");
+    if (find_pipeline(device, pipeline)) return fail("reset lifetime release");
+    if (begin_command_buffer(&buffer, &begin_info) != VK_SUCCESS)
+        return fail("begin after lifetime release");
+    bind(&buffer, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
+    if (!buffer.bad_command || buffer.commands) return fail("stale pipeline rejection");
+    if (reset(&buffer, 0) != VK_SUCCESS) return fail("reset after stale pipeline");
+    device->command_pools = nullptr;
+
+    VkDevice_T other{};
+    InitializeSRWLock(&other.sync_lock);
+    buffer.owner = &other;
+    buffer.pool = &pool;
+    buffer.live = true;
+    buffer.state = osvgpu_command_state::recording;
+    bind(&buffer, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
+    return !buffer.commands || fail("foreign command buffer ownership");
+}
+#endif
 
 extern "C" ICD_EXPORT VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL
 vk_icdGetPhysicalDeviceProcAddr(VkInstance instance, const char *name)

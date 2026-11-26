@@ -27,6 +27,6 @@ int main(int argc, char **argv)
         std::fprintf(stderr, "Vulkan compute pipeline fixture failed\n");
         return 1;
     }
-    std::puts("PASS real compiler-backed compute pipeline creation, batch partial success, gated options, OOM and independent shader ownership");
+    std::puts("PASS compiler-backed pipeline creation, public bind/dispatch recording, validation, rollback, reset lifetime and independent shader ownership; dispatch is not submitted");
     return 0;
 }
