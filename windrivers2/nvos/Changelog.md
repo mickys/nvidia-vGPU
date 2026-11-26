@@ -1,3 +1,15 @@
+## Vulkan · C6 compute-prepare validation prerequisite
+
+Commit timestamp: 2026-11-26T03:56:05+02:00 · `cfe6eb2` · prerequisite evidence only
+
+Integrated the exact reviewed WDDM C6 patch `c4f782c7b6826595d0cebff9d4fbf502887c1faea3e79a06e7993008a18acfd8`. Current-source replay on `0ab54d2ce7f0887131113e7e0e777b2071f37472` produced tree `9d49a339fe3250a58c49a2e5b73a24602f88deec`, matching the approved prediction. The initial build omitted `-Werror`; it is retained separately and is not counted as Werror evidence. A fresh output directory was built with four Clang compile invocations each carrying `-Werror` and the warning suppressions from the reviewed build, then the resulting executable passed the private Wine C6 fixture with a separate prefix.
+
+The controlled fixture confirms a valid typed compute-prepare packet returns `STATUS_NOT_SUPPORTED` without DMA mutation; malformed dispatch, ranges and allocation roles reject. Existing clear and ordinary draw callbacks pass, while geometry, SPIR-V and Vulkan-copy packets remain rejected by their default gates. The Wine setup emitted a syswow64 rundll32 diagnostic before successful exit.
+
+This establishes a KMD validation boundary only. It does not implement compute execution, texel buffers, image views, shader consumption or readback, and makes no public Vulkan capability claim. No Vulkan API function row received credit. The patch does not change execution or public feature gates. The offline tests do not exhaust malformed packets or enabled feature configurations. No native device, KMD hardware, application or GPU behavior is qualified.
+
+Independent review: `vulkan-review-c6-prepare-c4f782c7` (APPROVE, validator boundary only).
+
 ## Vulkan · command and transfer evidence additions
 
 Commit timestamp: 2026-11-26T03:40:47+02:00 · evidence-only checklist update
