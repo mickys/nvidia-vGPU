@@ -1315,6 +1315,126 @@
       "api": "Vulkan",
       "name": "vkGetPhysicalDeviceToolProperties",
       "description": "Controlled fixture exercised the core tool-properties route on a synthetic device, extension gating and empty-tool output behavior. This does not establish native tooling availability.  Supplemental synthetic discovery refresh 1c824c58. Current-source Windows Werror builds passed for production gate-off and separately macro-enabled gate-on ICDs, WDDM fixture and direct ICD test. The macro-enabled build is a test variant only; the production default discovery gate remains disabled. Controlled WDDM Wine fixture used an injected synthetic backend to exercise generic/group/LUID discovery, failure omission, count/bounds handling, repeated and concurrent queries, and repeated allocator rollback. Private Wine direct ICD tests exited zero against both gate-off and gate-on DLLs. Host direct and loader-direct tests used the supplied Windows compatibility shim; the loader reported no physical devices and the direct test passed. These are synthetic/compatibility-shim checks, not physical adapter discovery, native KMD, application or GPU qualification."
+    },
+    {
+      "api": "Vulkan",
+      "name": "vkAllocateMemory",
+      "description": "Allocates from the fixture coherent heap and rejects a request one byte above its 64 MiB heap limit. Scope: Controlled WDDM Wine fixture with typed private device and fixture backend. Evidence source: windrivers2/tests/test_vulkan_wddm.cpp lines 937, 941, 1540 at historical test commit 4572daec564d06f5ca51c0251c31bc6574a8b95d (tree b02c6696106cdb54a76ac30e9c646ee3822f5c96, source SHA-256 879d5f62b573ba16fb98c1b3181176126e7beae7426e0701c422f1102d387728); fixture log SHA-256 72e70b6aa82e91c690d520e56d743fd6e451c1dda52f8b645c364937d4bae289. Public status remains Blocked. Existing Blocked explanation retained verbatim: Allocate Memory · VK_BASE_VERSION_1_0 (device, pAllocateInfo, pAllocator, pMemory) The ICD exposes zero physical devices."
+    },
+    {
+      "api": "Vulkan",
+      "name": "vkBindBufferMemory",
+      "description": "A replacement buffer binds at offset zero; fixture checks reject a misaligned bind and rebinding, and verify cleanup after a simulated partial backend allocation failure. Scope: Controlled WDDM Wine fixture with typed private device and fixture backend. Evidence source: windrivers2/tests/test_vulkan_wddm.cpp lines 943, 948, 958, 1481, 1541 at historical test commit 4572daec564d06f5ca51c0251c31bc6574a8b95d (tree b02c6696106cdb54a76ac30e9c646ee3822f5c96, source SHA-256 879d5f62b573ba16fb98c1b3181176126e7beae7426e0701c422f1102d387728); fixture log SHA-256 72e70b6aa82e91c690d520e56d743fd6e451c1dda52f8b645c364937d4bae289. Public status remains Blocked. Existing Blocked explanation retained verbatim: Bind Buffer Memory · VK_BASE_VERSION_1_0 (device, buffer, memory, memoryOffset) The ICD exposes zero physical devices."
+    },
+    {
+      "api": "Vulkan",
+      "name": "vkCreateBuffer",
+      "description": "Creates transfer buffers and rejects a tested storage-usage request and a request one byte above 16 MiB. Scope: Controlled WDDM Wine fixture with typed private device and fixture backend. Evidence source: windrivers2/tests/test_vulkan_wddm.cpp lines 901, 902, 906, 910, 945, 1480, 1535 at historical test commit 4572daec564d06f5ca51c0251c31bc6574a8b95d (tree b02c6696106cdb54a76ac30e9c646ee3822f5c96, source SHA-256 879d5f62b573ba16fb98c1b3181176126e7beae7426e0701c422f1102d387728); fixture log SHA-256 72e70b6aa82e91c690d520e56d743fd6e451c1dda52f8b645c364937d4bae289. Public status remains Unassessed."
+    },
+    {
+      "api": "Vulkan",
+      "name": "vkCreateFence",
+      "description": "Creates signaled and unsignaled fences, reports a simulated allocator failure, and rejects a tested unsupported flag and pNext chain. Scope: Controlled WDDM Wine fixture with typed private device. Negative robustness checks are not API validity guarantees. Evidence source: windrivers2/tests/test_vulkan_wddm.cpp lines 1094, 1098, 1102, 1106, 1111 at historical test commit 4572daec564d06f5ca51c0251c31bc6574a8b95d (tree b02c6696106cdb54a76ac30e9c646ee3822f5c96, source SHA-256 879d5f62b573ba16fb98c1b3181176126e7beae7426e0701c422f1102d387728); fixture log SHA-256 72e70b6aa82e91c690d520e56d743fd6e451c1dda52f8b645c364937d4bae289. Public status remains Unassessed."
+    },
+    {
+      "api": "Vulkan",
+      "name": "vkCreateInstance",
+      "description": "In direct ICD replay, selected unsupported versions, extensions and a layer are rejected, simulated host allocation failure is reported, and instance creation succeeds. Scope: Production ICD loaded directly under Wine. Native Windows, standalone public loader behavior and full specification coverage remain unverified. Evidence source: windrivers2/tests/test_vulkan_icd.cpp lines 180, 186, 195, 198, 202 at historical test commit 4572daec564d06f5ca51c0251c31bc6574a8b95d (tree b02c6696106cdb54a76ac30e9c646ee3822f5c96, source SHA-256 a287de404f04382de0759b12466f83c5ee54d11807321bd826ada5f4f851e3f1); fixture log SHA-256 23b619bb13bdfd409f0e9ae31991660f6e214a773bb410bb978293cb3ff941c3. Public status remains Unassessed."
+    },
+    {
+      "api": "Vulkan",
+      "name": "vkCreateSemaphore",
+      "description": "Creates two binary semaphores and rejects a tested nonzero flag value. Scope: Controlled WDDM Wine fixture with typed private device. Negative robustness checks are not API validity guarantees. Evidence source: windrivers2/tests/test_vulkan_wddm.cpp lines 1127, 1129, 1133 at historical test commit 4572daec564d06f5ca51c0251c31bc6574a8b95d (tree b02c6696106cdb54a76ac30e9c646ee3822f5c96, source SHA-256 879d5f62b573ba16fb98c1b3181176126e7beae7426e0701c422f1102d387728); fixture log SHA-256 72e70b6aa82e91c690d520e56d743fd6e451c1dda52f8b645c364937d4bae289. Public status remains Unassessed."
+    },
+    {
+      "api": "Vulkan",
+      "name": "vkDestroyBuffer",
+      "description": "After a simulated bind failure, destroys the partial buffer; a simulated synchronous destroy failure retains mapped pages until a later submission retries cleanup and the remaining binding is destroyed. Scope: Controlled WDDM Wine fixture with typed private device and fixture backend. Evidence source: windrivers2/tests/test_vulkan_wddm.cpp lines 951, 1471, 1488, 1495, 1545 at historical test commit 4572daec564d06f5ca51c0251c31bc6574a8b95d (tree b02c6696106cdb54a76ac30e9c646ee3822f5c96, source SHA-256 879d5f62b573ba16fb98c1b3181176126e7beae7426e0701c422f1102d387728); fixture log SHA-256 72e70b6aa82e91c690d520e56d743fd6e451c1dda52f8b645c364937d4bae289. Public status remains Unassessed."
+    },
+    {
+      "api": "Vulkan",
+      "name": "vkDestroyFence",
+      "description": "Destroys two fences using the allocator supplied at creation; the shared synchronization allocator is checked collectively. Scope: Controlled WDDM Wine fixture with typed private device. Negative robustness checks are not API validity guarantees. Evidence source: windrivers2/tests/test_vulkan_wddm.cpp lines 1501, 1502 at historical test commit 4572daec564d06f5ca51c0251c31bc6574a8b95d (tree b02c6696106cdb54a76ac30e9c646ee3822f5c96, source SHA-256 879d5f62b573ba16fb98c1b3181176126e7beae7426e0701c422f1102d387728); fixture log SHA-256 72e70b6aa82e91c690d520e56d743fd6e451c1dda52f8b645c364937d4bae289. Public status remains Unassessed."
+    },
+    {
+      "api": "Vulkan",
+      "name": "vkDestroyInstance",
+      "description": "Instance lookup, paired allocator teardown and null handle destruction. Scope: Production ICD loaded directly under Wine. Native Windows, standalone public loader behavior and full specification coverage remain unverified. Evidence source: windrivers2/tests/test_vulkan_icd.cpp lines 206, 249, 251, 366 at historical test commit 4572daec564d06f5ca51c0251c31bc6574a8b95d (tree b02c6696106cdb54a76ac30e9c646ee3822f5c96, source SHA-256 a287de404f04382de0759b12466f83c5ee54d11807321bd826ada5f4f851e3f1); fixture log SHA-256 23b619bb13bdfd409f0e9ae31991660f6e214a773bb410bb978293cb3ff941c3. Public status remains Unassessed."
+    },
+    {
+      "api": "Vulkan",
+      "name": "vkDestroySemaphore",
+      "description": "Destroys the two binary semaphores with their matching allocator. Scope: Controlled WDDM Wine fixture with typed private device. Negative robustness checks are not API validity guarantees. Evidence source: windrivers2/tests/test_vulkan_wddm.cpp lines 1499, 1500 at historical test commit 4572daec564d06f5ca51c0251c31bc6574a8b95d (tree b02c6696106cdb54a76ac30e9c646ee3822f5c96, source SHA-256 879d5f62b573ba16fb98c1b3181176126e7beae7426e0701c422f1102d387728); fixture log SHA-256 72e70b6aa82e91c690d520e56d743fd6e451c1dda52f8b645c364937d4bae289. Public status remains Unassessed."
+    },
+    {
+      "api": "Vulkan",
+      "name": "vkDeviceWaitIdle",
+      "description": "In the controlled mock-backend replay, device idle succeeds before and after byte-checked transfer submissions without added trace work, and reports sticky device loss after simulated submission failures. Scope: Controlled WDDM Wine replay with mock backend; no native or public physical-device qualification. Evidence source: windrivers2/tests/test_vulkan_wddm.cpp lines 4057, 4158, 4263 at historical test commit 4572daec564d06f5ca51c0251c31bc6574a8b95d (tree b02c6696106cdb54a76ac30e9c646ee3822f5c96, source SHA-256 879d5f62b573ba16fb98c1b3181176126e7beae7426e0701c422f1102d387728); fixture log SHA-256 72e70b6aa82e91c690d520e56d743fd6e451c1dda52f8b645c364937d4bae289. Public status remains Blocked. Existing Blocked explanation retained verbatim: The internal controlled single-queue completion profile passed, but public physical-device enumeration is zero; public vkDeviceWaitIdle remains blocked and unqualified."
+    },
+    {
+      "api": "Vulkan",
+      "name": "vkEnumerateInstanceExtensionProperties",
+      "description": "Count-only query, missing layer, zero and short capacity, full enumeration. Scope: Production ICD loaded directly under Wine. Native Windows, standalone public loader behavior and full specification coverage remain unverified. Evidence source: windrivers2/tests/test_vulkan_icd.cpp lines 157, 158, 161, 163, 168 at historical test commit 4572daec564d06f5ca51c0251c31bc6574a8b95d (tree b02c6696106cdb54a76ac30e9c646ee3822f5c96, source SHA-256 a287de404f04382de0759b12466f83c5ee54d11807321bd826ada5f4f851e3f1); fixture log SHA-256 23b619bb13bdfd409f0e9ae31991660f6e214a773bb410bb978293cb3ff941c3. Public status remains Unassessed."
+    },
+    {
+      "api": "Vulkan",
+      "name": "vkEnumerateInstanceLayerProperties",
+      "description": "Count-only query returns zero ICD layers. Scope: Production ICD loaded directly under Wine. Native Windows, standalone public loader behavior and full specification coverage remain unverified. Evidence source: windrivers2/tests/test_vulkan_icd.cpp lines 153, 154, 175 at historical test commit 4572daec564d06f5ca51c0251c31bc6574a8b95d (tree b02c6696106cdb54a76ac30e9c646ee3822f5c96, source SHA-256 a287de404f04382de0759b12466f83c5ee54d11807321bd826ada5f4f851e3f1); fixture log SHA-256 23b619bb13bdfd409f0e9ae31991660f6e214a773bb410bb978293cb3ff941c3. Public status remains Unassessed."
+    },
+    {
+      "api": "Vulkan",
+      "name": "vkEnumerateInstanceVersion",
+      "description": "Reports Vulkan 1.0 in direct ICD replay. Scope: Production ICD loaded directly under Wine. Native Windows, standalone public loader behavior and full specification coverage remain unverified. Evidence source: windrivers2/tests/test_vulkan_icd.cpp lines 150, 156 at historical test commit 4572daec564d06f5ca51c0251c31bc6574a8b95d (tree b02c6696106cdb54a76ac30e9c646ee3822f5c96, source SHA-256 a287de404f04382de0759b12466f83c5ee54d11807321bd826ada5f4f851e3f1); fixture log SHA-256 23b619bb13bdfd409f0e9ae31991660f6e214a773bb410bb978293cb3ff941c3. Public status remains Unassessed."
+    },
+    {
+      "api": "Vulkan",
+      "name": "vkFlushMappedMemoryRanges",
+      "description": "Flush succeeds for the tested mapped range; the fixture returns memory-map failure for a range outside the active mapping. Scope: Controlled WDDM Wine fixture with typed private device and fixture backend. Evidence source: windrivers2/tests/test_vulkan_wddm.cpp lines 970, 973 at historical test commit 4572daec564d06f5ca51c0251c31bc6574a8b95d (tree b02c6696106cdb54a76ac30e9c646ee3822f5c96, source SHA-256 879d5f62b573ba16fb98c1b3181176126e7beae7426e0701c422f1102d387728); fixture log SHA-256 72e70b6aa82e91c690d520e56d743fd6e451c1dda52f8b645c364937d4bae289. Public status remains Unassessed."
+    },
+    {
+      "api": "Vulkan",
+      "name": "vkFreeMemory",
+      "description": "A free request with retained buffer references and a simulated destroy failure leaves pages committed; subsequent cleanup releases them. Scope: Controlled WDDM Wine fixture with typed private device and fixture backend. Evidence source: windrivers2/tests/test_vulkan_wddm.cpp lines 1489, 1546 at historical test commit 4572daec564d06f5ca51c0251c31bc6574a8b95d (tree b02c6696106cdb54a76ac30e9c646ee3822f5c96, source SHA-256 879d5f62b573ba16fb98c1b3181176126e7beae7426e0701c422f1102d387728); fixture log SHA-256 72e70b6aa82e91c690d520e56d743fd6e451c1dda52f8b645c364937d4bae289. Public status remains Unassessed."
+    },
+    {
+      "api": "Vulkan",
+      "name": "vkGetBufferMemoryRequirements",
+      "description": "For the 70003-byte fixture buffer, checks size 73728, alignment 4096, and memory type bits 1. Scope: Controlled WDDM Wine fixture with typed private device and fixture backend. Evidence source: windrivers2/tests/test_vulkan_wddm.cpp lines 914 at historical test commit 4572daec564d06f5ca51c0251c31bc6574a8b95d (tree b02c6696106cdb54a76ac30e9c646ee3822f5c96, source SHA-256 879d5f62b573ba16fb98c1b3181176126e7beae7426e0701c422f1102d387728); fixture log SHA-256 72e70b6aa82e91c690d520e56d743fd6e451c1dda52f8b645c364937d4bae289. Public status remains Unassessed."
+    },
+    {
+      "api": "Vulkan",
+      "name": "vkGetFenceStatus",
+      "description": "Reports success for an initially signaled fence, not-ready for an unsignaled fence and after reset, and success for a fence following submission. Scope: Controlled WDDM Wine fixture with typed private device. Negative robustness checks are not API validity guarantees. Evidence source: windrivers2/tests/test_vulkan_wddm.cpp lines 1114, 1115, 1119, 1147, 1204, 1206, 1213, 1322, 1326 at historical test commit 4572daec564d06f5ca51c0251c31bc6574a8b95d (tree b02c6696106cdb54a76ac30e9c646ee3822f5c96, source SHA-256 879d5f62b573ba16fb98c1b3181176126e7beae7426e0701c422f1102d387728); fixture log SHA-256 72e70b6aa82e91c690d520e56d743fd6e451c1dda52f8b645c364937d4bae289. Public status remains Unassessed."
+    },
+    {
+      "api": "Vulkan",
+      "name": "vkInvalidateMappedMemoryRanges",
+      "description": "Invalidation succeeds for the tested in-range coherent mapping. Scope: Controlled WDDM Wine fixture with typed private device and fixture backend. Evidence source: windrivers2/tests/test_vulkan_wddm.cpp lines 970 at historical test commit 4572daec564d06f5ca51c0251c31bc6574a8b95d (tree b02c6696106cdb54a76ac30e9c646ee3822f5c96, source SHA-256 879d5f62b573ba16fb98c1b3181176126e7beae7426e0701c422f1102d387728); fixture log SHA-256 72e70b6aa82e91c690d520e56d743fd6e451c1dda52f8b645c364937d4bae289. Public status remains Unassessed."
+    },
+    {
+      "api": "Vulkan",
+      "name": "vkMapMemory",
+      "description": "Maps at offset 37 and checks pointer-minus-offset alignment, rejects a second simultaneous map in the fixture, and remaps with VK_WHOLE_SIZE. Scope: Controlled WDDM Wine fixture with typed private device and fixture backend. Evidence source: windrivers2/tests/test_vulkan_wddm.cpp lines 966, 969, 975, 1216, 1330, 1347, 1439, 1474, 1482, 1490, 1542 at historical test commit 4572daec564d06f5ca51c0251c31bc6574a8b95d (tree b02c6696106cdb54a76ac30e9c646ee3822f5c96, source SHA-256 879d5f62b573ba16fb98c1b3181176126e7beae7426e0701c422f1102d387728); fixture log SHA-256 72e70b6aa82e91c690d520e56d743fd6e451c1dda52f8b645c364937d4bae289. Public status remains Unassessed."
+    },
+    {
+      "api": "Vulkan",
+      "name": "vkQueueWaitIdle",
+      "description": "In the controlled mock-backend replay, queue idle succeeds before and after byte-checked transfer submissions without added trace work, and reports sticky device loss after simulated submission failures. Scope: Controlled WDDM Wine replay with mock backend; no native or public physical-device qualification. Evidence source: windrivers2/tests/test_vulkan_wddm.cpp lines 4057, 4158, 4159, 4262 at historical test commit 4572daec564d06f5ca51c0251c31bc6574a8b95d (tree b02c6696106cdb54a76ac30e9c646ee3822f5c96, source SHA-256 879d5f62b573ba16fb98c1b3181176126e7beae7426e0701c422f1102d387728); fixture log SHA-256 72e70b6aa82e91c690d520e56d743fd6e451c1dda52f8b645c364937d4bae289. Public status remains Blocked. Existing Blocked explanation retained verbatim: The internal controlled single-queue completion profile passed, but public physical-device enumeration is zero; public vkQueueWaitIdle remains blocked and unqualified."
+    },
+    {
+      "api": "Vulkan",
+      "name": "vkResetFences",
+      "description": "Resets one and two fences; the fixture returns initialization failure for a zero-count request. Scope: Controlled WDDM Wine fixture with typed private device. Negative robustness checks are not API validity guarantees. Evidence source: windrivers2/tests/test_vulkan_wddm.cpp lines 1118, 1122, 1210 at historical test commit 4572daec564d06f5ca51c0251c31bc6574a8b95d (tree b02c6696106cdb54a76ac30e9c646ee3822f5c96, source SHA-256 879d5f62b573ba16fb98c1b3181176126e7beae7426e0701c422f1102d387728); fixture log SHA-256 72e70b6aa82e91c690d520e56d743fd6e451c1dda52f8b645c364937d4bae289. Public status remains Unassessed."
+    },
+    {
+      "api": "Vulkan",
+      "name": "vkUnmapMemory",
+      "description": "Unmaps and remaps the same allocation while checking retained bytes. Scope: Controlled WDDM Wine fixture with typed private device and fixture backend. Evidence source: windrivers2/tests/test_vulkan_wddm.cpp lines 974, 979, 1228, 1333, 1365, 1446, 1478 at historical test commit 4572daec564d06f5ca51c0251c31bc6574a8b95d (tree b02c6696106cdb54a76ac30e9c646ee3822f5c96, source SHA-256 879d5f62b573ba16fb98c1b3181176126e7beae7426e0701c422f1102d387728); fixture log SHA-256 72e70b6aa82e91c690d520e56d743fd6e451c1dda52f8b645c364937d4bae289. Public status remains Unassessed."
+    },
+    {
+      "api": "Vulkan",
+      "name": "vkWaitForFences",
+      "description": "A mixed pair succeeds for wait-any and times out for wait-all at zero timeout; an unsignaled fence times out at zero and finite timeouts, and waits succeed after submission. Scope: Controlled WDDM Wine fixture with typed private device. Negative robustness checks are not API validity guarantees. Evidence source: windrivers2/tests/test_vulkan_wddm.cpp lines 1116, 1117, 1120, 1121, 1148, 1208, 1211, 1337 at historical test commit 4572daec564d06f5ca51c0251c31bc6574a8b95d (tree b02c6696106cdb54a76ac30e9c646ee3822f5c96, source SHA-256 879d5f62b573ba16fb98c1b3181176126e7beae7426e0701c422f1102d387728); fixture log SHA-256 72e70b6aa82e91c690d520e56d743fd6e451c1dda52f8b645c364937d4bae289. Public status remains Unassessed."
     }
   ]
 }

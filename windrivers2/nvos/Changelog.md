@@ -1,3 +1,13 @@
+## Vulkan · 24-command offline checklist evidence update
+
+Commit timestamp: 2026-11-26T03:22:32+02:00 · evidence-only documentation batch
+
+Updated 24 existing Vulkan catalog rows using independently reviewed, row-specific descriptions. Seven entries were approved as written and 17 revised descriptions were accepted within the reviewer’s stated scope. The evidence is tied to historical code commit `4572daec564d06f5ca51c0251c31bc6574a8b95d` and tree `b02c6696106cdb54a76ac30e9c646ee3822f5c96`, with exact source and fixture-log hashes retained in the qualification queue. Existing public statuses were preserved, including four Blocked rows and their physical-device-discovery explanations.
+
+The source evidence consists of archived controlled WDDM Wine fixtures and direct-ICD Wine tests. Negative robustness observations are not Vulkan validity guarantees. Native Windows behavior, standalone public-loader behavior where stated, full specification coverage, native KMD, application, GPU, and full API conformance are not established. This is an offline checklist evidence update, not a full API pass.
+
+Independent review: `vulkan-review-checklist-24-97b7ed1` (24 row descriptions scoped; 7 Approve, 17 Revise). Historical source/log integrity and all statuses were checked against the current catalog before updating.
+
 ## Vulkan · gated WDDM discovery refresh
 
 Commit timestamp: 2026-11-26T03:12:21+02:00 · `84ec77a`
