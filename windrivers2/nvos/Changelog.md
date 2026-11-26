@@ -1,3 +1,13 @@
+## Vulkan · synchronous vkQueueSubmit input lifetime prerequisite
+
+Normalized UTC commit timestamp: 2026-11-26T07:33:19Z · `40b4787` · current-source fixture evidence update
+
+Strict C++17 -Wall -Wextra -Werror builds passed for the production ICD, WDDM fixture and direct ICD fixture; both private Wine replays exited zero. The submission synchronously owns copied submit batches, command-buffer arrays and semaphore arrays through validation, staging, execution and return. The owner releases each initialized copy once across success and rollback paths. This is a lifetime prerequisite only and retains synchronous behavior. Deferred timeline execution remains open: pNext/value ownership, queued FIFO scheduling, reservations and retirement semantics are not implemented. Public vkQueueSubmit remains Blocked because no physical Vulkan devices are exposed; no native guest or GPU qualification is claimed.
+
+Exact approved patch SHA-256 `aafc3b10bc374f832f45c37d9d65d50287c5a472293659e39fa6bfc73c6b3fe8`; code commit `40b4787f9c904f277c57c7cb7e666c60d2ab079e`; independent review `vulkan-review-submit-input-lifetime-aafc3b10` (approved). Build log `567d7c1f4c5c7b07dd3d4818c63f1eb5a16881b56e469d593ef1e1c31fa57afe`; WDDM executable `912bc6707d8f4066b0b19b57ac0744e82f3613429ce6e6669ff367593bbaf746`; direct ICD executable `6e01dff661657fbf53359091a334ac4d936daad9d8d6c3c88488c0445a806c54`; production ICD DLL `fa464bc266f97f6219049974f3019060ea6575b7ac2ac985e5a206db9b4308a6`; private Wine WDDM replay `4349fc41d47bb540c69c0aa50034277a0563bb173fd354bd577e9281151da4be`; direct replay `273d99cdb84d766301af2ca42a48e3685cea830060bac840e9948b4f9291c214`.
+
+Run: `/root/.t3/worktrees/vgpu-drivers/tmp/runs/merger/sprint-submit-input-lifetime-merge-01`.
+
 ## Vulkan · buffer/image Copy Commands 2 padded-region fixtures
 
 Normalized UTC commit timestamp: 2026-11-26T07:24:26Z · `1dea984` · current-source fixture evidence update
