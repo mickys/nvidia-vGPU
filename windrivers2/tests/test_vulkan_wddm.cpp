@@ -44,6 +44,7 @@ extern "C" VKAPI_ATTR void VKAPI_CALL osvgpu_vulkan_fixture_cmd_blit_image2_khr(
     VkCommandBuffer, const VkBlitImageInfo2KHR *);
 extern "C" void osvgpu_vulkan_fixture_fail_semaphore_allocation_after(int);
 extern "C" void osvgpu_vulkan_fixture_fail_command_allocation_after(int);
+extern "C" void osvgpu_vulkan_fixture_fail_command_record_allocation_after(int);
 extern "C" void osvgpu_vulkan_fixture_fail_submit_allocation_after(int);
 extern "C" void osvgpu_vulkan_fixture_fail_timeline_snapshot_allocation_after(int);
 extern "C" void osvgpu_vulkan_fixture_timeline_observer(
@@ -154,7 +155,12 @@ extern "C" bool osvgpu_vulkan_fixture_descriptor_update_template_state(
     VkDevice, VkDescriptorUpdateTemplate, const VkDescriptorUpdateTemplateEntry *, uint32_t);
 extern "C" bool osvgpu_vulkan_fixture_descriptor_binding_state(VkCommandBuffer,
     uint32_t, VkPipelineLayout, VkPipelineBindPoint, uint32_t, uint32_t,
-    const VkDescriptorSet *, uint32_t, const uint32_t *);
+    const VkDescriptorSet *, uint32_t, const uint32_t *, VkPipelineBindPoint = VK_PIPELINE_BIND_POINT_MAX_ENUM);
+extern "C" void WINAPI osvgpu_vulkan_test_bind_descriptor_sets2_khr(
+    VkCommandBuffer, const VkBindDescriptorSetsInfo *);
+extern "C" void WINAPI osvgpu_vulkan_test_bind_descriptor_sets2_core(
+    VkCommandBuffer, const VkBindDescriptorSetsInfo *);
+extern "C" void osvgpu_vulkan_fixture_fail_command_allocation_after(int);
 extern "C" bool osvgpu_vulkan_fixture_push_descriptor_state(VkCommandBuffer,
     uint32_t, VkPipelineLayout, VkPipelineBindPoint, uint32_t,
     const VkWriteDescriptorSet *, uint32_t);
@@ -6096,10 +6102,15 @@ static void test_public_descriptor_pool_lifecycle(PFN_vkGetInstanceProcAddr gipa
     assert(enumerate_device_extensions(physical, nullptr, &supported_extension_count,
         supported_extensions) == VK_SUCCESS);
     bool template_extension_advertised = false;
-    for (uint32_t i = 0; i < supported_extension_count; ++i)
+    bool maintenance6_extension_advertised = false;
+    for (uint32_t i = 0; i < supported_extension_count; ++i) {
         template_extension_advertised |= std::strcmp(supported_extensions[i].extensionName,
             VK_KHR_DESCRIPTOR_UPDATE_TEMPLATE_EXTENSION_NAME) == 0;
+        maintenance6_extension_advertised |= std::strcmp(supported_extensions[i].extensionName,
+            VK_KHR_MAINTENANCE_6_EXTENSION_NAME) == 0;
+    }
     assert(template_extension_advertised);
+    assert(!maintenance6_extension_advertised);
     device_allocator_state template_state{};
     template_state.lock_probe_device = device;
     VkAllocationCallbacks template_allocator{};
@@ -6225,6 +6236,10 @@ static void test_public_descriptor_pool_lifecycle(PFN_vkGetInstanceProcAddr gipa
         gdpa(device, "vkResetCommandPool"));
     const auto bind_descriptor_sets = reinterpret_cast<PFN_vkCmdBindDescriptorSets>(
         gdpa(device, "vkCmdBindDescriptorSets"));
+    assert(!gdpa(device, "vkCmdBindDescriptorSets2") &&
+        !gdpa(device, "vkCmdBindDescriptorSets2KHR") &&
+        !gipa(instance, "vkCmdBindDescriptorSets2") &&
+        !gipa(instance, "vkCmdBindDescriptorSets2KHR"));
     assert(create_command_pool && destroy_command_pool && allocate_command_buffers &&
         free_command_buffers &&
         begin_command_buffer && end_command_buffer && reset_command_pool &&
@@ -6251,6 +6266,7 @@ static void test_public_descriptor_pool_lifecycle(PFN_vkGetInstanceProcAddr gipa
         pipeline_layout, VK_PIPELINE_BIND_POINT_COMPUTE, 0, 1, &first, 0, nullptr));
     assert(end_command_buffer(command_buffer) == VK_SUCCESS);
     assert(reset_command_pool(device, command_pool, 0) == VK_SUCCESS);
+
     assert(begin_command_buffer(command_buffer, &command_begin_info) == VK_SUCCESS);
     assert(osvgpu_vulkan_fixture_descriptor_binding_state(command_buffer, 0,
         pipeline_layout, VK_PIPELINE_BIND_POINT_COMPUTE, 0, 1, &first, 0, nullptr));
@@ -6725,6 +6741,124 @@ static void test_public_descriptor_pool_lifecycle(PFN_vkGetInstanceProcAddr gipa
         1, &dynamic_offset));
     assert(end_command_buffer(command_buffer) == VK_SUCCESS);
     assert(reset_command_pool(device, command_pool, 0) == VK_SUCCESS);
+
+    // Both private aliases independently verify the 2-style path. A vertex
+    // subset maps to the full graphics bind point; mixed flags add compute.
+    uint32_t bind2_offsets[] = {0, 256};
+    VkDescriptorSet bind2_sets[] = {dynamic_set};
+    const VkDescriptorSet expected_bind2_sets[] = {dynamic_set};
+    VkBindDescriptorSetsInfo bind2{};
+    bind2.sType = VK_STRUCTURE_TYPE_BIND_DESCRIPTOR_SETS_INFO;
+    bind2.stageFlags = VK_SHADER_STAGE_VERTEX_BIT;
+    bind2.layout = dynamic_pipeline;
+    bind2.firstSet = 0;
+    bind2.descriptorSetCount = 1;
+    bind2.pDescriptorSets = bind2_sets;
+    bind2.dynamicOffsetCount = 1;
+    bind2.pDynamicOffsets = bind2_offsets;
+    assert(begin_command_buffer(command_buffer, &command_begin_info) == VK_SUCCESS);
+    osvgpu_vulkan_test_bind_descriptor_sets2_khr(command_buffer, &bind2);
+    const uint32_t expected_graphics_offset = 0;
+    assert(osvgpu_vulkan_fixture_descriptor_binding_state(command_buffer, 1,
+        dynamic_pipeline, VK_PIPELINE_BIND_POINT_GRAPHICS, 0, 1, expected_bind2_sets,
+        1, &expected_graphics_offset));
+    assert(end_command_buffer(command_buffer) == VK_SUCCESS);
+    assert(reset_command_pool(device, command_pool, 0) == VK_SUCCESS);
+
+    // Invalid structure metadata and unsupported stages are rejected before
+    // any command record is committed.
+    VkBindDescriptorSetsInfo invalid_bind2 = bind2;
+    invalid_bind2.stageFlags = 0;
+    assert(begin_command_buffer(command_buffer, &command_begin_info) == VK_SUCCESS);
+    osvgpu_vulkan_test_bind_descriptor_sets2_core(command_buffer, &invalid_bind2);
+    assert(end_command_buffer(command_buffer) == VK_ERROR_INITIALIZATION_FAILED);
+    assert(reset_command_pool(device, command_pool, 0) == VK_SUCCESS);
+    invalid_bind2 = bind2;
+    invalid_bind2.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO;
+    assert(begin_command_buffer(command_buffer, &command_begin_info) == VK_SUCCESS);
+    osvgpu_vulkan_test_bind_descriptor_sets2_khr(command_buffer, &invalid_bind2);
+    assert(end_command_buffer(command_buffer) == VK_ERROR_INITIALIZATION_FAILED);
+    assert(reset_command_pool(device, command_pool, 0) == VK_SUCCESS);
+
+    bind2.stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT | VK_SHADER_STAGE_COMPUTE_BIT;
+    const uint32_t mixed_offset = 4;
+    bind2.dynamicOffsetCount = 1;
+    bind2.pDynamicOffsets = &mixed_offset;
+    assert(begin_command_buffer(command_buffer, &command_begin_info) == VK_SUCCESS);
+    osvgpu_vulkan_test_bind_descriptor_sets2_core(command_buffer, &bind2);
+    assert(osvgpu_vulkan_fixture_descriptor_binding_state(command_buffer, 2,
+        dynamic_pipeline, VK_PIPELINE_BIND_POINT_GRAPHICS, 0, 1,
+        expected_bind2_sets, 1, &mixed_offset, VK_PIPELINE_BIND_POINT_COMPUTE));
+    assert(end_command_buffer(command_buffer) == VK_SUCCESS);
+    assert(reset_command_pool(device, command_pool, 0) == VK_SUCCESS);
+
+    bind2.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+    bind2.pDescriptorSets = &dynamic_set;
+    bind2.dynamicOffsetCount = 1;
+    bind2.pDynamicOffsets = &dynamic_offset;
+    assert(begin_command_buffer(command_buffer, &command_begin_info) == VK_SUCCESS);
+    osvgpu_vulkan_test_bind_descriptor_sets2_khr(command_buffer, &bind2);
+    const VkDescriptorSet stale_bind2_set = dynamic_set;
+    assert(free_sets(device, pool, 1, &stale_bind2_set) == VK_SUCCESS);
+    assert(end_command_buffer(command_buffer) == VK_ERROR_INITIALIZATION_FAILED);
+    assert(reset_command_pool(device, command_pool, 0) == VK_SUCCESS);
+    dynamic_set = VK_NULL_HANDLE;
+    assert(allocate_sets(device, &dynamic_allocate, &dynamic_set) == VK_SUCCESS && dynamic_set);
+
+    // Handle and offset arrays are snapshotted at record time.
+    bind2.stageFlags = VK_SHADER_STAGE_VERTEX_BIT;
+    bind2.layout = dynamic_pipeline;
+    bind2.dynamicOffsetCount = 1;
+    bind2.pDynamicOffsets = bind2_offsets;
+    bind2.pDescriptorSets = bind2_sets;
+    bind2_sets[0] = dynamic_set;
+    bind2_offsets[0] = 4;
+    assert(begin_command_buffer(command_buffer, &command_begin_info) == VK_SUCCESS);
+    osvgpu_vulkan_test_bind_descriptor_sets2_khr(command_buffer, &bind2);
+    bind2_sets[0] = first;
+    bind2_offsets[0] = 128;
+    const uint32_t copied_offset = 4;
+    assert(osvgpu_vulkan_fixture_descriptor_binding_state(command_buffer, 1,
+        dynamic_pipeline, VK_PIPELINE_BIND_POINT_GRAPHICS, 0, 1, &dynamic_set,
+        1, &copied_offset));
+    assert(end_command_buffer(command_buffer) == VK_SUCCESS);
+    assert(reset_command_pool(device, command_pool, 0) == VK_SUCCESS);
+
+    const VkDescriptorSet bind2_foreign_set = reinterpret_cast<VkDescriptorSet>(
+        static_cast<uintptr_t>(1));
+    bind2.stageFlags = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_COMPUTE_BIT;
+    bind2.layout = pipeline_layout;
+    bind2.dynamicOffsetCount = 0;
+    bind2.pDynamicOffsets = nullptr;
+    bind2.pDescriptorSets = &bind2_foreign_set;
+    assert(begin_command_buffer(bad_buffer, &command_begin_info) == VK_SUCCESS);
+    osvgpu_vulkan_test_bind_descriptor_sets2_core(bad_buffer, &bind2);
+    assert(end_command_buffer(bad_buffer) == VK_ERROR_INITIALIZATION_FAILED);
+    assert(reset_command_pool(device, command_pool, 0) == VK_SUCCESS);
+
+    bind2.stageFlags = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_COMPUTE_BIT;
+    bind2.layout = dynamic_pipeline;
+    bind2.pDescriptorSets = &dynamic_set;
+    bind2.dynamicOffsetCount = 1;
+    bind2.pDynamicOffsets = &dynamic_offset;
+    const int bind2_allocation_failures[] = {1, 3, 4, 5};
+    for (int failure_after : bind2_allocation_failures) {
+        assert(begin_command_buffer(command_buffer, &command_begin_info) == VK_SUCCESS);
+        const uint32_t previous_offset = 0;
+        bind_descriptor_sets(command_buffer, VK_PIPELINE_BIND_POINT_GRAPHICS,
+            dynamic_pipeline, 0, 1, &dynamic_set, 1, &previous_offset);
+        bind_descriptor_sets(command_buffer, VK_PIPELINE_BIND_POINT_COMPUTE,
+            dynamic_pipeline, 0, 1, &dynamic_set, 1, &previous_offset);
+        osvgpu_vulkan_fixture_fail_command_record_allocation_after(failure_after);
+        osvgpu_vulkan_test_bind_descriptor_sets2_khr(command_buffer, &bind2);
+        osvgpu_vulkan_fixture_fail_command_record_allocation_after(-1);
+        assert(osvgpu_vulkan_fixture_descriptor_binding_state(command_buffer, 2,
+            dynamic_pipeline, VK_PIPELINE_BIND_POINT_GRAPHICS, 0, 1,
+            &dynamic_set, 1, &previous_offset, VK_PIPELINE_BIND_POINT_COMPUTE));
+        assert(end_command_buffer(command_buffer) == VK_ERROR_OUT_OF_HOST_MEMORY);
+        assert(reset_command_pool(device, command_pool, 0) == VK_SUCCESS);
+    }
+    std::puts("PASS private vkCmdBindDescriptorSets2 core/KHR fixture: whole-bind-point stage mapping, mixed graphics/compute records, owned handle/offset snapshots, stale-set rejection, allocation rollback at 1/3/4/5 and public capability gates; no shader consumption claim");
     assert(begin_command_buffer(command_buffer, &command_begin_info) == VK_SUCCESS);
     bind_descriptor_sets(command_buffer, VK_PIPELINE_BIND_POINT_COMPUTE,
         dynamic_pipeline, 0, 1, &dynamic_set, 0, nullptr);

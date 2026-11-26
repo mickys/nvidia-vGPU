@@ -805,13 +805,29 @@ static void free_vulkan_object(T *object, const VkAllocationCallbacks &allocator
     else std::free(object);
 }
 
+#ifdef OSVGPU_WDDM_FIXTURE
+static int fixture_command_record_allocations_before_failure = -1;
+#endif
+
 static void *allocate_command_storage(VkCommandPool pool, size_t bytes, size_t alignment)
 {
+#ifdef OSVGPU_WDDM_FIXTURE
+    if (fixture_command_record_allocations_before_failure == 0) return nullptr;
+    if (fixture_command_record_allocations_before_failure > 0)
+        --fixture_command_record_allocations_before_failure;
+#endif
     if (pool->allocator.pfnAllocation)
         return pool->allocator.pfnAllocation(pool->allocator.pUserData, bytes,
             alignment, VK_SYSTEM_ALLOCATION_SCOPE_COMMAND);
     return std::malloc(bytes);
 }
+
+#ifdef OSVGPU_WDDM_FIXTURE
+extern "C" void osvgpu_vulkan_fixture_fail_command_record_allocation_after(int count)
+{
+    fixture_command_record_allocations_before_failure = count;
+}
+#endif
 
 static void free_command_storage(VkCommandPool pool, void *storage)
 {
@@ -866,7 +882,8 @@ extern "C" bool osvgpu_vulkan_fixture_descriptor_binding_state(
     VkCommandBuffer buffer, uint32_t expected_records, VkPipelineLayout layout,
     VkPipelineBindPoint bind_point, uint32_t expected_first_set,
     uint32_t expected_set_count, const VkDescriptorSet *expected_sets,
-    uint32_t expected_dynamic_count, const uint32_t *expected_dynamic_offsets)
+    uint32_t expected_dynamic_count, const uint32_t *expected_dynamic_offsets,
+    VkPipelineBindPoint second_bind_point = VK_PIPELINE_BIND_POINT_MAX_ENUM)
 {
     if (!buffer || !command_buffer_recording(buffer) ||
         (expected_set_count && !expected_sets) ||
@@ -874,8 +891,12 @@ extern "C" bool osvgpu_vulkan_fixture_descriptor_binding_state(
     uint32_t records = 0;
     for (VkRecordedCommand *command = buffer->commands; command; command = command->next) {
         if (command->type != osvgpu_recorded_command_type::bind_descriptor_sets) continue;
+        const VkPipelineBindPoint expected_bind_point =
+            second_bind_point != VK_PIPELINE_BIND_POINT_MAX_ENUM && records == 1 ?
+                second_bind_point : bind_point;
         ++records;
-        if (command->pipeline_layout != layout || command->bind_point != bind_point ||
+        if (command->pipeline_layout != layout ||
+            command->bind_point != expected_bind_point ||
             command->first_set != expected_first_set ||
             command->descriptor_set_count != expected_set_count ||
             command->dynamic_offset_count != expected_dynamic_count ||
@@ -7851,6 +7872,61 @@ extern "C" void WINAPI osvgpu_vulkan_test_push_descriptor_template2_core(
             static_cast<size_t>(dynamic_offset_count) * sizeof(uint32_t));
     }
 }
+
+// VK_KHR_maintenance6 / Vulkan 1.4 selects pipeline bind points by shader
+// stage. Reuse the legacy recorder for validation and snapshots, and make the
+// selected graphics/compute records one transaction.
+static VKAPI_ATTR void VKAPI_CALL cmd_bind_descriptor_sets2(
+    VkCommandBuffer buffer, const VkBindDescriptorSetsInfo *info)
+{
+    if (!command_buffer_recording(buffer)) {
+        if (buffer && buffer->state == osvgpu_command_state::recording)
+            buffer->bad_command = true;
+        return;
+    }
+    const VkShaderStageFlags supported = VK_SHADER_STAGE_ALL_GRAPHICS |
+        VK_SHADER_STAGE_COMPUTE_BIT;
+    if (!info || info->sType != VK_STRUCTURE_TYPE_BIND_DESCRIPTOR_SETS_INFO ||
+        info->pNext || !info->stageFlags || (info->stageFlags & ~supported)) {
+        buffer->bad_command = true;
+        return;
+    }
+    auto **tail = &buffer->commands;
+    while (*tail) tail = &(*tail)->next;
+    const bool was_bad = buffer->bad_command;
+    const VkResult previous_error = buffer->recording_error;
+    const VkShaderStageFlags graphics = info->stageFlags & VK_SHADER_STAGE_ALL_GRAPHICS;
+    const VkShaderStageFlags compute = info->stageFlags & VK_SHADER_STAGE_COMPUTE_BIT;
+    if (graphics)
+        cmd_bind_descriptor_sets(buffer, VK_PIPELINE_BIND_POINT_GRAPHICS,
+            info->layout, info->firstSet, info->descriptorSetCount,
+            info->pDescriptorSets, info->dynamicOffsetCount, info->pDynamicOffsets);
+    if (compute && !buffer->bad_command)
+        cmd_bind_descriptor_sets(buffer, VK_PIPELINE_BIND_POINT_COMPUTE,
+            info->layout, info->firstSet, info->descriptorSetCount,
+            info->pDescriptorSets, info->dynamicOffsetCount, info->pDynamicOffsets);
+    if (buffer->bad_command) {
+        while (*tail) {
+            auto *command = *tail;
+            *tail = command->next;
+            free_command_storage(buffer->pool, command->descriptor_sets);
+            free_command_storage(buffer->pool, command->dynamic_offsets);
+            command->~VkRecordedCommand();
+            free_command_storage(buffer->pool, command);
+        }
+    }
+    if (was_bad) buffer->bad_command = true;
+    if (previous_error != VK_SUCCESS) buffer->recording_error = previous_error;
+}
+
+// Private fixture calls keep maintenance6 and Vulkan 1.4 unadvertised.
+extern "C" void WINAPI osvgpu_vulkan_test_bind_descriptor_sets2_khr(
+    VkCommandBuffer buffer, const VkBindDescriptorSetsInfo *info)
+{ cmd_bind_descriptor_sets2(buffer, info); }
+
+extern "C" void WINAPI osvgpu_vulkan_test_bind_descriptor_sets2_core(
+    VkCommandBuffer buffer, const VkBindDescriptorSetsInfo *info)
+{ cmd_bind_descriptor_sets2(buffer, info); }
 
 static VKAPI_ATTR void VKAPI_CALL cmd_execute_commands(VkCommandBuffer primary,
     uint32_t count, const VkCommandBuffer *secondaries)
