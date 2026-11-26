@@ -1,3 +1,13 @@
+## Vulkan · zero-batch fence and FIFO follower fixture
+
+Commit timestamp: 2026-11-26T13:02:44+02:00 · code commit `9e5889d7f0ae0a31f16727d0f7f00c719a0e8bc3`
+
+The private WDDM fixture queues binary-only and semaphore-free followers behind a pending timeline head. Zero-batch fences retire in FIFO order; duplicate in-flight fence use and unavailable projected binary waits are rejected. The fixture checks no early destination mutation, rollback, exact eventual copy, ordered completion, and that the no-fence empty-submit shortcut does not bypass the ordinary cleanup path when no timeline head is pending. Strict WDDM, direct ICD and production ICD builds passed; both private Wine replays exited zero.
+
+An independent review-only device-loss test also verified that a zero-batch follower fence gets no early render callback and retires with device loss; this test is not in the approved patch. Production gates are unchanged. `vkQueueSubmit` remains **Blocked**; no public or native/GPU qualification is claimed.
+
+Approved patch SHA-256 `d064ae8943708baca7d739bc313a2ffcb7fb4866f4a4406add91eef0b92d2527`; independent review `vulkan-review-zero-batch-d064ae89`. Evidence: [zero-batch fence and FIFO follower fixture](./evidence.html#vulkan-zero-batch-timeline-fence-9e5889d7). Run: `/root/.t3/worktrees/vgpu-drivers/tmp/runs/merger/sprint-zero-batch-fence-merge-01`.
+
 ## Vulkan · external resource capability query fixture coverage
 
 Commit timestamp: 2026-11-26T12:51:19+02:00 · code commit `2518b291c8424cc579cc95e3f91720e60894d08a`
