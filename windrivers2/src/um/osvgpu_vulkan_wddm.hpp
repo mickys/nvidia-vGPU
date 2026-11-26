@@ -79,10 +79,12 @@ static inline NTSTATUS osvgpu_create_probe_buffer(D3DKMT_HANDLE device, void *ba
 /* Create a real buffer allocation over one page-aligned, page-sized backing
  * range. The fixed probe helper above intentionally remains 4096 bytes. */
 static inline NTSTATUS osvgpu_create_wddm_buffer(D3DKMT_HANDLE device, void *backing,
-    UINT bytes, D3DKMT_HANDLE &handle, bool &owned, const osvgpu_wddm_calls &calls)
+    UINT bytes, D3DKMT_HANDLE &handle, bool &owned, const osvgpu_wddm_calls &calls,
+    uint64_t *gpu_virtual_address = nullptr)
 {
     handle = 0;
     owned = false;
+    if (gpu_virtual_address) *gpu_virtual_address = 0;
     if (!device || !backing || !bytes || (bytes & 4095u) ||
         (reinterpret_cast<ULONG_PTR>(backing) & 4095u) ||
         bytes > osvgpu_wddm_max_buffer_bytes)
@@ -115,6 +117,7 @@ static inline NTSTATUS osvgpu_create_wddm_buffer(D3DKMT_HANDLE device, void *bac
     if (status < 0)
         return status;
     if (!owned) return STATUS_INVALID_HANDLE;
+    if (gpu_virtual_address) *gpu_virtual_address = desc.gpu_virtual_address;
     return STATUS_SUCCESS;
 }
 

@@ -457,6 +457,7 @@ struct VkBuffer_T {
     uint32_t view_refs;
     VkDeviceMemory memory;
     VkDeviceSize memory_offset;
+    VkDeviceAddress gpu_address;
     VkDeviceSize size;
     VkBufferUsageFlags usage;
     D3DKMT_HANDLE allocation;
@@ -7130,9 +7131,11 @@ static VKAPI_ATTR VkResult VKAPI_CALL bind_buffer_memory(VkDevice device,
     const auto *base = static_cast<const unsigned char *>(memory->backing);
     void *backing = const_cast<unsigned char *>(base + offset);
     D3DKMT_HANDLE allocation = 0;
+    uint64_t gpu_address = 0;
     bool owned = false;
     const NTSTATUS status = osvgpu_create_wddm_buffer(device->transfer->backend.device,
-        backing, static_cast<UINT>(requirements_size), allocation, owned, transfer_calls());
+        backing, static_cast<UINT>(requirements_size), allocation, owned, transfer_calls(),
+        &gpu_address);
     if (status != STATUS_SUCCESS || !owned || !allocation) {
         bool retained = false;
         if (owned && allocation) {
@@ -7143,6 +7146,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL bind_buffer_memory(VkDevice device,
                 buffer->memory = memory;
                 buffer->memory_offset = offset;
                 buffer->allocation = allocation;
+                buffer->gpu_address = gpu_address;
                 buffer->destroy_requested = true;
                 ReleaseSRWLockExclusive(&device->sync_lock);
                 retained = true;
@@ -7162,6 +7166,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL bind_buffer_memory(VkDevice device,
             buffer->memory = memory;
             buffer->memory_offset = offset;
             buffer->allocation = allocation;
+            buffer->gpu_address = gpu_address;
             buffer->destroy_requested = true;
             ReleaseSRWLockExclusive(&device->sync_lock);
             return VK_ERROR_OUT_OF_DEVICE_MEMORY;
@@ -7172,9 +7177,29 @@ static VKAPI_ATTR VkResult VKAPI_CALL bind_buffer_memory(VkDevice device,
     buffer->memory = memory;
     buffer->memory_offset = offset;
     buffer->allocation = allocation;
+    buffer->gpu_address = gpu_address;
     ReleaseSRWLockExclusive(&device->sync_lock);
     return VK_SUCCESS;
 }
+
+#ifdef OSVGPU_WDDM_FIXTURE
+/* Validate the address returned by this allocation's WDDM descriptor. */
+static bool checked_buffer_device_address(VkDevice device, VkBuffer buffer,
+    VkDeviceAddress &address)
+{
+    address = 0;
+    if (!device || !buffer || buffer->owner != device || !buffer->live ||
+        buffer->destroy_requested || !buffer->memory || buffer->memory->owner != device ||
+        buffer->memory->freed || !buffer->allocation || !buffer->gpu_address ||
+        (buffer->gpu_address & (osvgpu_page_bytes - 1u)))
+        return false;
+    if (buffer->size > UINT64_MAX - buffer->gpu_address) return false;
+    /* The WDDM allocation is created over memory->backing + memoryOffset,
+     * so its returned VA already points at the first byte of this buffer. */
+    address = buffer->gpu_address;
+    return address != 0;
+}
+#endif
 
 static VKAPI_ATTR void VKAPI_CALL free_memory(VkDevice device, VkDeviceMemory memory,
     const VkAllocationCallbacks *)
@@ -10528,6 +10553,19 @@ static VKAPI_ATTR VkResult VKAPI_CALL queue_submit(VkQueue queue, uint32_t count
 }
 
 #ifdef OSVGPU_WDDM_FIXTURE
+extern "C" ICD_EXPORT void WINAPI osvgpu_vulkan_fixture_set_buffer_gpu_address(
+    VkBuffer buffer, uint64_t address)
+{
+    if (buffer) buffer->gpu_address = address;
+}
+
+extern "C" ICD_EXPORT VkDeviceAddress WINAPI osvgpu_vulkan_fixture_buffer_gpu_address(
+    VkDevice device, VkBuffer buffer)
+{
+    VkDeviceAddress address = 0;
+    return checked_buffer_device_address(device, buffer, address) ? address : 0;
+}
+
 extern "C" ICD_EXPORT NTSTATUS osvgpu_vulkan_fixture_attach_buffers(VkDevice device,
     void *source, void *destination, VkBuffer *source_handle, VkBuffer *destination_handle)
 {

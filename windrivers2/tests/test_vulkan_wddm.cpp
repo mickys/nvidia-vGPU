@@ -64,6 +64,8 @@ extern "C" int osvgpu_vulkan_fixture_timeline_live_arrays();
 struct qpc_fixture_sample { uint64_t value, frequency; };
 extern "C" void osvgpu_vulkan_fixture_qpc_samples(const qpc_fixture_sample *, uint32_t);
 extern "C" VkResult osvgpu_vulkan_fixture_calibrate_qpc(uint64_t *, uint64_t *);
+extern "C" void WINAPI osvgpu_vulkan_fixture_set_buffer_gpu_address(VkBuffer, uint64_t);
+extern "C" VkDeviceAddress WINAPI osvgpu_vulkan_fixture_buffer_gpu_address(VkDevice, VkBuffer);
 static uint64_t *observed_wait_source;
 static uint64_t *observed_signal_source;
 static int observed_snapshots;
@@ -285,7 +287,7 @@ static bool buffer_api_mode, fail_buffer_destroy, invalid_buffer_destroy, partia
 static UINT fail_buffer_create_at_count;
 static bool fail_device_allocation;
 static int device_allocation_fail_countdown = -1;
-struct api_resource { D3DKMT_HANDLE handle; unsigned char *backing; UINT bytes; bool live; };
+struct api_resource { D3DKMT_HANDLE handle; unsigned char *backing; UINT bytes; uint64_t gpu_virtual_address; bool live; };
 static api_resource api_resources[64];
 static UINT api_resource_count;
 struct api_expected_copy { UINT source_offset, destination_offset, bytes; };
@@ -2028,12 +2030,17 @@ static NTSTATUS APIENTRY create_allocation(D3DKMT_CREATEALLOCATION *args)
         const D3DKMT_HANDLE handle = static_cast<D3DKMT_HANDLE>(100 + api_resource_count);
         api_resources[api_resource_count++] = api_resource{handle,
             const_cast<unsigned char *>(static_cast<const unsigned char *>(info.pSystemMem)),
-            desc->allocation_bytes, true};
+            desc->allocation_bytes, 0, true};
         if (partial_buffer_create || api_resource_count == fail_buffer_create_at_count) {
             info.hAllocation = handle;
             return STATUS_ACCESS_DENIED;
         }
         info.hAllocation = handle;
+        auto *mutable_desc = static_cast<osvgpu_umd_resource_desc *>(info.pPrivateDriverData);
+        mutable_desc->gpu_virtual_address = 0x10000000ull +
+            static_cast<uint64_t>(api_resource_count - 1) * 0x01000000ull;
+        api_resources[api_resource_count - 1].gpu_virtual_address =
+            mutable_desc->gpu_virtual_address;
         return STATUS_SUCCESS;
     }
     const bool second = trace.back() == 'S';
@@ -2975,6 +2982,12 @@ static void test_public_buffer_memory(PFN_vkGetInstanceProcAddr gipa,
     const auto invalidate = reinterpret_cast<PFN_vkInvalidateMappedMemoryRanges>(
         gdpa(device, "vkInvalidateMappedMemoryRanges"));
     assert(!gipa(instance, "vkCmdClearColorImage") && !gdpa(device, "vkCmdClearColorImage"));
+    assert(!gdpa(device, "vkGetBufferDeviceAddress") &&
+        !gdpa(device, "vkGetBufferDeviceAddressKHR") &&
+        !gdpa(device, "vkGetBufferDeviceAddressEXT") &&
+        !gipa(instance, "vkGetBufferDeviceAddress") &&
+        !gipa(instance, "vkGetBufferDeviceAddressKHR") &&
+        !gipa(instance, "vkGetBufferDeviceAddressEXT"));
     const auto get_queue = reinterpret_cast<PFN_vkGetDeviceQueue>(gdpa(device, "vkGetDeviceQueue"));
     const auto create_pool = reinterpret_cast<PFN_vkCreateCommandPool>(
         gdpa(device, "vkCreateCommandPool"));
@@ -3052,6 +3065,10 @@ static void test_public_buffer_memory(PFN_vkGetInstanceProcAddr gipa,
     unsupported = texel_info;
     unsupported.usage |= VK_BUFFER_USAGE_STORAGE_TEXEL_BUFFER_BIT;
     assert(create_buffer(device, &unsupported, nullptr, &rejected) == VK_ERROR_FEATURE_NOT_PRESENT && !rejected);
+    unsupported = buffer_info;
+    unsupported.usage |= VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
+    assert(create_buffer(device, &unsupported, nullptr, &rejected) ==
+        VK_ERROR_FEATURE_NOT_PRESENT && !rejected);
     VkMemoryRequirements texel_requirements{};
     get_requirements(device, texel_buffer, &texel_requirements);
     VkMemoryAllocateInfo texel_allocation{};
@@ -3187,6 +3204,14 @@ static void test_public_buffer_memory(PFN_vkGetInstanceProcAddr gipa,
     allocation_info.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
     allocation_info.allocationSize = 1ull << 30;
     allocation_info.memoryTypeIndex = 0;
+    VkMemoryAllocateFlagsInfo address_flags{};
+    address_flags.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO;
+    address_flags.flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT;
+    allocation_info.pNext = &address_flags;
+    VkDeviceMemory address_memory{};
+    assert(allocate_memory(device, &allocation_info, &callbacks, &address_memory) ==
+        VK_ERROR_FEATURE_NOT_PRESENT && !address_memory);
+    allocation_info.pNext = nullptr;
     fail_device_allocation = true;
     VkDeviceMemory callback_failed_memory{};
     assert(allocate_memory(device, &allocation_info, &callbacks,
@@ -3279,6 +3304,7 @@ static void test_public_buffer_memory(PFN_vkGetInstanceProcAddr gipa,
     assert(allocate_memory(device, &over_heap, &callbacks, &rejected_memory) ==
         VK_ERROR_OUT_OF_DEVICE_MEMORY && !rejected_memory);
     assert(bind_memory(device, source, memory, 1) == VK_ERROR_MEMORY_MAP_FAILED);
+    assert(osvgpu_vulkan_fixture_buffer_gpu_address(device, source) == 0);
     VkBuffer partial{};
     assert(create_buffer(device, &buffer_info, &callbacks, &partial) == VK_SUCCESS && partial);
     partial_buffer_create = true;
@@ -3286,14 +3312,55 @@ static void test_public_buffer_memory(PFN_vkGetInstanceProcAddr gipa,
     assert(bind_memory(device, partial, memory, 0) == VK_ERROR_OUT_OF_DEVICE_MEMORY);
     partial_buffer_create = false;
     assert(api_resource_count == before_partial + 1 && !api_resources[before_partial].live);
+    assert(osvgpu_vulkan_fixture_buffer_gpu_address(device, partial) == 0);
     destroy_buffer(device, partial, &callbacks);
     VkBindBufferMemoryInfo bind_infos[2]{};
     for (auto &bind_info : bind_infos) bind_info.sType = VK_STRUCTURE_TYPE_BIND_BUFFER_MEMORY_INFO;
     bind_infos[0].buffer = source; bind_infos[0].memory = memory;
     bind_infos[1].buffer = destination; bind_infos[1].memory = memory;
     bind_infos[1].memoryOffset = requirements.size;
+    const UINT source_resource_index = api_resource_count;
     assert(bind2(device, 2, bind_infos) == VK_SUCCESS);
     assert(bind_memory(device, source, memory, 0) == VK_ERROR_MEMORY_MAP_FAILED);
+    const uint64_t source_gpu_address = api_resources[source_resource_index].gpu_virtual_address;
+    const uint64_t destination_gpu_address = api_resources[source_resource_index + 1].gpu_virtual_address;
+    assert(source_gpu_address && destination_gpu_address && !(source_gpu_address & 4095u) &&
+        !(destination_gpu_address & 4095u));
+    assert(osvgpu_vulkan_fixture_buffer_gpu_address(device, source) == source_gpu_address);
+    assert(osvgpu_vulkan_fixture_buffer_gpu_address(device, destination) ==
+        destination_gpu_address);
+    osvgpu_vulkan_fixture_set_buffer_gpu_address(source, 0);
+    assert(osvgpu_vulkan_fixture_buffer_gpu_address(device, source) == 0);
+    osvgpu_vulkan_fixture_set_buffer_gpu_address(source, source_gpu_address);
+    osvgpu_vulkan_fixture_set_buffer_gpu_address(source, 0x200001);
+    assert(osvgpu_vulkan_fixture_buffer_gpu_address(device, source) == 0);
+    osvgpu_vulkan_fixture_set_buffer_gpu_address(source, 0x200004);
+    assert(osvgpu_vulkan_fixture_buffer_gpu_address(device, source) == 0);
+    osvgpu_vulkan_fixture_set_buffer_gpu_address(source, source_gpu_address);
+    constexpr uint64_t highest_page_aligned_address = UINT64_MAX & ~uint64_t{4095};
+    assert(buffer_info.size > UINT64_MAX - highest_page_aligned_address);
+    osvgpu_vulkan_fixture_set_buffer_gpu_address(destination, highest_page_aligned_address);
+    assert(osvgpu_vulkan_fixture_buffer_gpu_address(device, destination) == 0);
+    osvgpu_vulkan_fixture_set_buffer_gpu_address(destination, destination_gpu_address);
+    assert(osvgpu_vulkan_fixture_buffer_gpu_address(device, source) == source_gpu_address);
+    VkDevice other_device{};
+    assert(create_device_api(physical, &device_info, nullptr, &other_device) == VK_SUCCESS &&
+        other_device);
+    assert(osvgpu_vulkan_fixture_buffer_gpu_address(other_device, destination) == 0);
+    reinterpret_cast<PFN_vkDestroyDevice>(gdpa(other_device, "vkDestroyDevice"))(
+        other_device, nullptr);
+
+    void *bound_memory_base = nullptr;
+    assert(map_memory(device, memory, 0, 1, 0, &bound_memory_base) == VK_SUCCESS &&
+        bound_memory_base);
+    assert(api_resources[source_resource_index].backing == bound_memory_base &&
+        api_resources[source_resource_index + 1].backing ==
+            static_cast<unsigned char *>(bound_memory_base) + requirements.size &&
+        api_resources[source_resource_index].bytes == requirements.size &&
+        api_resources[source_resource_index + 1].bytes == requirements.size);
+    assert(osvgpu_vulkan_fixture_buffer_gpu_address(device, destination) ==
+        destination_gpu_address);
+    unmap_memory(device, memory);
 
     VkMappedMemoryRange range{};
     range.sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE;
@@ -4073,6 +4140,7 @@ static void test_public_buffer_memory(PFN_vkGetInstanceProcAddr gipa,
     fail_buffer_destroy = true;
     destroy_buffer(device, replacement, &callbacks);
     free_memory(device, memory, &callbacks);
+    assert(osvgpu_vulkan_fixture_buffer_gpu_address(device, replacement) == 0);
     assert(map_memory(device, memory, 0, 1, 0, &double_map) == VK_ERROR_MEMORY_MAP_FAILED);
     assert(VirtualQuery(base, &page, sizeof(page)) && page.State == MEM_COMMIT);
     fail_buffer_destroy = false;
