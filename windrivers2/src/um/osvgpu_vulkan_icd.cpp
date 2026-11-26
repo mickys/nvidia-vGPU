@@ -7195,6 +7195,32 @@ static VKAPI_ATTR void VKAPI_CALL cmd_push_constants(VkCommandBuffer buffer,
     command->push_data = payload;
 }
 
+static VKAPI_ATTR void VKAPI_CALL cmd_push_constants2(
+    VkCommandBuffer buffer, const VkPushConstantsInfo *info)
+{
+    if (!command_buffer_recording(buffer)) {
+        if (buffer && buffer->state == osvgpu_command_state::recording)
+            buffer->bad_command = true;
+        return;
+    }
+    if (!info || info->sType != VK_STRUCTURE_TYPE_PUSH_CONSTANTS_INFO || info->pNext) {
+        buffer->bad_command = true;
+        return;
+    }
+    // Reuse the legacy recorder so validation, range coverage and payload ownership
+    // stay identical for both command forms.
+    cmd_push_constants(buffer, info->layout, info->stageFlags, info->offset,
+        info->size, info->pValues);
+}
+
+extern "C" void WINAPI osvgpu_vulkan_test_push_constants2_khr(
+    VkCommandBuffer buffer, const VkPushConstantsInfo *info)
+{ cmd_push_constants2(buffer, info); }
+
+extern "C" void WINAPI osvgpu_vulkan_test_push_constants2_core(
+    VkCommandBuffer buffer, const VkPushConstantsInfo *info)
+{ cmd_push_constants2(buffer, info); }
+
 static int fixture_push_allocation_failure = -1;
 extern "C" void osvgpu_vulkan_fixture_fail_push_allocation_after(int count)
 {

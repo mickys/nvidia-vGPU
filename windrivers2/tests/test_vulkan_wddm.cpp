@@ -194,6 +194,10 @@ extern "C" bool osvgpu_vulkan_fixture_copy_descriptor_payload(VkDevice,
 extern "C" bool osvgpu_vulkan_fixture_execute_push_constants(VkCommandBuffer);
 extern "C" bool osvgpu_vulkan_fixture_push_constant_state(VkCommandBuffer,
     VkShaderStageFlagBits, uint32_t, uint32_t, void *);
+extern "C" void WINAPI osvgpu_vulkan_test_push_constants2_khr(
+    VkCommandBuffer, const VkPushConstantsInfo *);
+extern "C" void WINAPI osvgpu_vulkan_test_push_constants2_core(
+    VkCommandBuffer, const VkPushConstantsInfo *);
 
 static constexpr LUID luid{0x12ab3456, -37};
 static constexpr LUID second_luid{0x12ab4567, -37};
@@ -5490,7 +5494,6 @@ static void test_public_pipeline_layouts(PFN_vkGetInstanceProcAddr gipa,
         assert(observed_compute[i] == static_cast<uint8_t>(i < 8 ? 0x30 + i : 0x70 + i - 8));
     for (uint32_t i = 0; i < sizeof(observed_vertex); ++i)
         assert(observed_vertex[i] == static_cast<uint8_t>(0x70 + i));
-    destroy_pipeline_layout(device, compatible_push_layout, nullptr);
     assert(reset_command(push_command, 0) == VK_SUCCESS);
     assert(!osvgpu_vulkan_fixture_push_constant_state(push_command,
         VK_SHADER_STAGE_COMPUTE_BIT, 0, 4, observed_compute));
@@ -5513,6 +5516,98 @@ static void test_public_pipeline_layouts(PFN_vkGetInstanceProcAddr gipa,
     expect_rejected_push(pipeline_layout, VK_SHADER_STAGE_VERTEX_BIT, 8, 3);
     expect_rejected_push(pipeline_layout, VK_SHADER_STAGE_VERTEX_BIT, 8, 0);
     expect_rejected_push(pipeline_layout, VK_SHADER_STAGE_FRAGMENT_BIT, 8, 4);
+    assert(!gdpa(device, "vkCmdPushConstants2") &&
+        !gdpa(device, "vkCmdPushConstants2KHR") &&
+        !gipa(instance, "vkCmdPushConstants2") &&
+        !gipa(instance, "vkCmdPushConstants2KHR"));
+    VkPushConstantsInfo constants2{};
+    constants2.sType = VK_STRUCTURE_TYPE_PUSH_CONSTANTS_INFO;
+    constants2.layout = compatible_push_layout;
+    constants2.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT | VK_SHADER_STAGE_VERTEX_BIT;
+    constants2.offset = 8;
+    constants2.size = sizeof(vertex_values);
+    constants2.pValues = vertex_values;
+    for (unsigned adapter = 0; adapter < 2; ++adapter) {
+        for (uint32_t i = 0; i < sizeof(vertex_values); ++i)
+            vertex_values[i] = static_cast<uint8_t>(0x70 + adapter * 0x30 + i);
+        assert(begin_command(push_command, &push_begin) == VK_SUCCESS);
+        if (adapter) osvgpu_vulkan_test_push_constants2_core(push_command, &constants2);
+        else osvgpu_vulkan_test_push_constants2_khr(push_command, &constants2);
+        std::memset(vertex_values, 0, sizeof(vertex_values));
+        assert(end_command(push_command) == VK_SUCCESS);
+        assert(osvgpu_vulkan_fixture_execute_push_constants(push_command));
+        uint8_t observed_constants2[8]{};
+        for (VkShaderStageFlagBits stage : { VK_SHADER_STAGE_COMPUTE_BIT,
+                VK_SHADER_STAGE_VERTEX_BIT }) {
+            assert(osvgpu_vulkan_fixture_push_constant_state(push_command,
+                stage, 8, sizeof(observed_constants2), observed_constants2));
+            for (uint32_t i = 0; i < sizeof(observed_constants2); ++i)
+                assert(observed_constants2[i] == static_cast<uint8_t>(0x70 + adapter * 0x30 + i));
+        }
+        assert(reset_command(push_command, 0) == VK_SUCCESS);
+    }
+    // Use pool callbacks to fail each actual recorder allocation and account for rollback.
+    for (unsigned adapter = 0; adapter < 2; ++adapter) {
+        for (unsigned failure = 0; failure < 2; ++failure) {
+            shader_module_allocator_state state{};
+            state.fail_at = UINT32_MAX;
+            VkAllocationCallbacks allocator{};
+            allocator.pUserData = &state;
+            allocator.pfnAllocation = shader_module_allocate;
+            allocator.pfnReallocation = shader_module_reallocate;
+            allocator.pfnFree = shader_module_free;
+            VkCommandPool oom_pool{};
+            assert(create_command_pool(device, &push_pool_info, &allocator, &oom_pool) == VK_SUCCESS);
+            VkCommandBufferAllocateInfo oom_alloc = push_alloc;
+            oom_alloc.commandPool = oom_pool;
+            VkCommandBuffer oom_command{};
+            assert(allocate_commands(device, &oom_alloc, &oom_command) == VK_SUCCESS);
+            assert(begin_command(oom_command, &push_begin) == VK_SUCCESS);
+            const uint32_t allocations_before = state.allocation_count;
+            const uint32_t frees_before = state.free_count;
+            state.fail_at = allocations_before + failure;
+            if (adapter) osvgpu_vulkan_test_push_constants2_core(oom_command, &constants2);
+            else osvgpu_vulkan_test_push_constants2_khr(oom_command, &constants2);
+            assert(end_command(oom_command) == VK_ERROR_OUT_OF_HOST_MEMORY);
+            assert(state.allocation_count == allocations_before + failure + 1);
+            assert(state.free_count == frees_before + failure);
+            assert(reset_command(oom_command, 0) == VK_SUCCESS);
+            assert(state.free_count == frees_before + failure);
+            free_commands(device, oom_pool, 1, &oom_command);
+            destroy_command_pool(device, oom_pool, &allocator);
+            assert_shader_module_allocations_released(state);
+        }
+    }
+    auto expect_rejected_constants2 = [&](VkPushConstantsInfo use_info,
+        bool use_core = false) {
+        assert(begin_command(push_command, &push_begin) == VK_SUCCESS);
+        if (use_core) osvgpu_vulkan_test_push_constants2_core(push_command, &use_info);
+        else osvgpu_vulkan_test_push_constants2_khr(push_command, &use_info);
+        assert(end_command(push_command) == VK_ERROR_INITIALIZATION_FAILED);
+        assert(reset_command(push_command, 0) == VK_SUCCESS);
+    };
+    VkPushConstantsInfo invalid_constants2 = constants2;
+    invalid_constants2.offset = 8;
+    invalid_constants2.sType = VK_STRUCTURE_TYPE_PUSH_DESCRIPTOR_SET_INFO;
+    expect_rejected_constants2(invalid_constants2);
+    invalid_constants2 = constants2;
+    invalid_constants2.offset = 8;
+    invalid_constants2.pNext = &push_begin;
+    expect_rejected_constants2(invalid_constants2, true);
+    invalid_constants2 = constants2;
+    invalid_constants2.layout = VK_NULL_HANDLE;
+    expect_rejected_constants2(invalid_constants2);
+    invalid_constants2 = constants2;
+    invalid_constants2.stageFlags = 0;
+    expect_rejected_constants2(invalid_constants2, true);
+    invalid_constants2 = constants2;
+    invalid_constants2.offset = 128;
+    expect_rejected_constants2(invalid_constants2);
+    invalid_constants2 = constants2;
+    invalid_constants2.offset = 8;
+    invalid_constants2.size = 0;
+    expect_rejected_constants2(invalid_constants2, true);
+    destroy_pipeline_layout(device, compatible_push_layout, nullptr);
     VkDevice foreign_device{};
     assert(create_device_api(physical, &device_info, nullptr, &foreign_device) == VK_SUCCESS);
     const auto foreign_create_layout = reinterpret_cast<PFN_vkCreatePipelineLayout>(
@@ -5528,7 +5623,7 @@ static void test_public_pipeline_layouts(PFN_vkGetInstanceProcAddr gipa,
     destroy_device_api(foreign_device, nullptr);
     free_commands(device, push_pool, 1, &push_command);
     destroy_command_pool(device, push_pool, nullptr);
-    std::puts("PASS vkCmdPushConstants: stage/range validation, owned data, compatible layouts, execution state and reset");
+    std::puts("PASS vkCmdPushConstants/2: stage/range validation, owned data, compatible layouts, execution state, rollback, aliases and dispatch gate");
 
     device_allocator_state compatible_allocator_state{};
     VkAllocationCallbacks compatible_allocator{};
