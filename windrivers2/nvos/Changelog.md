@@ -1,3 +1,13 @@
+## Vulkan · image-view lifecycle synchronization
+
+Commit timestamp: 2026-11-26T06:30:27+02:00 · `0da97bc` · code evidence record
+
+Strict current-source -Wall -Wextra -Werror builds passed for the WDDM fixture, direct ICD fixture and production ICD. Both private Wine replays exited zero. The controlled WDDM fixture passed validation, dispatch, allocator pairing and an eight-worker 8,000-view creation/mixed-destruction/parent-teardown stress. The per-device exclusive lock protects view-list insertion, unlink and parent detach; allocation callbacks run outside that lock. This is synthetic fixture evidence only. Production sampled-image usage remains gated, public image-view rows remain Unassessed, and native GPU coverage remains open. Public `vkCreateImageView` and `vkDestroyImageView` rows remain Unassessed.
+
+Strict Werror build log SHA-256 `8422700fd5167a2516c30e53907e05221f24f829703b4221d06844036131464d`; WDDM executable `0da42fe4dbf0adb22478658a1775541dd581bf5f206e0c2945deb45c43bd10f7`, direct ICD executable `6e01dff661657fbf53359091a334ac4d936daad9d8d6c3c88488c0445a806c54`, production ICD DLL `8e52023101aaaa08f2a76c71b7f015fa5cc5c234c02bdcb77b5a75573eb5920d`. Private Wine WDDM replay SHA-256 `ad761cb9f98fb6bb5ffab320d8eaeee8c3f70f34310a37867214f64b12c6f0a7`; direct ICD replay SHA-256 `86bed59c39fab2f92898af5c1c395b9c2a1f9f3e20812a25660d31e90f234fb5`. Exact approved patch SHA-256 `5664db16e0a954af90bbb0115722c4a3cfd5da25bfb7811f3c5526fff061df15`; code commit `0da97bcdddb86a86d9be0eed6ca920fa00875703`; independent review `vulkan-review-image-view-rebase-5664db16` (approved).
+
+Run: `/root/.t3/worktrees/vgpu-drivers/tmp/runs/merger/sprint-image-view-merge-02`.
+
 ## Vulkan · sampler fixture dispatch and quota
 
 Commit timestamp: 2026-11-26T06:17:42+02:00 · `bd8330a` · code evidence record
