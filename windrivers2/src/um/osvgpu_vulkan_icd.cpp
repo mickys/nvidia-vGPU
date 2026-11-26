@@ -319,7 +319,7 @@ struct VkImage_T;
 struct VkDeviceMemory_T;
 struct VkDebugUtilsLabelRecord_T;
 union osvgpu_descriptor_payload;
-enum class osvgpu_recorded_command_type { copy, buffer_to_image, image_to_buffer, image_copy, image_blit, clear_image, update, fill, barrier, set_event, reset_event, wait_events, push_constants, push_descriptor_set, execute, bind_descriptor_sets };
+enum class osvgpu_recorded_command_type { copy, buffer_to_image, image_to_buffer, image_copy, image_blit, clear_image, update, fill, barrier, set_event, reset_event, wait_events, push_constants, push_descriptor_set, execute, bind_descriptor_sets, bind_descriptor_buffers, set_descriptor_buffer_offsets };
 struct osvgpu_pending_staging;
 struct VkRecordedCommand {
     VkRecordedCommand *next;
@@ -360,6 +360,12 @@ struct VkRecordedCommand {
     uint64_t descriptor_layout_generation;
     uint64_t descriptor_set_generations[4];
     uint32_t *dynamic_offsets;
+    VkDescriptorBufferBindingInfoEXT *descriptor_buffer_bindings;
+    uint32_t descriptor_buffer_binding_count;
+    uint32_t first_descriptor_buffer_set;
+    uint32_t descriptor_buffer_set_count;
+    uint32_t *descriptor_buffer_indices;
+    VkDeviceSize *descriptor_buffer_offsets;
     uint32_t descriptor_set;
     uint32_t push_descriptor_write_count;
     VkShaderStageFlags push_descriptor_stage_flags;
@@ -459,6 +465,9 @@ struct VkBuffer_T {
     VkDeviceSize memory_offset;
     VkDeviceAddress gpu_address;
     VkDeviceSize size;
+#ifdef OSVGPU_WDDM_FIXTURE
+    VkDeviceAddress device_address;
+#endif
     VkBufferUsageFlags usage;
     D3DKMT_HANDLE allocation;
     VkAllocationCallbacks allocator;
@@ -592,6 +601,10 @@ struct osvgpu_pipeline_set_layout {
     VkDescriptorSetLayoutCreateFlags flags;
     uint32_t binding_count;
     VkDescriptorSetLayoutBinding *bindings;
+#ifdef OSVGPU_WDDM_FIXTURE
+    VkDeviceSize descriptor_buffer_size;
+    VkDeviceSize *descriptor_buffer_binding_offsets;
+#endif
 };
 struct VkPipelineLayout_T {
     uint64_t generation;
@@ -709,6 +722,9 @@ struct VkDevice_T {
     VkBuffer_T buffers[2];
     VkDeviceMemory_T fixture_memories[2];
     VkBuffer_T *owned_buffers;
+#ifdef OSVGPU_WDDM_FIXTURE
+    VkDeviceAddress next_fixture_buffer_address;
+#endif
     VkBufferView_T *buffer_views;
     VkDeviceMemory_T *memories;
     VkImage_T *images;
@@ -859,6 +875,9 @@ static void free_recorded_commands(VkCommandBuffer buffer)
         free_command_storage(buffer->pool, command->secondary_buffers);
         free_command_storage(buffer->pool, command->descriptor_sets);
         free_command_storage(buffer->pool, command->dynamic_offsets);
+        free_command_storage(buffer->pool, command->descriptor_buffer_bindings);
+        free_command_storage(buffer->pool, command->descriptor_buffer_indices);
+        free_command_storage(buffer->pool, command->descriptor_buffer_offsets);
         free_command_storage(buffer->pool, command->push_descriptor_writes);
         free_command_storage(buffer->pool, command->push_descriptor_payloads);
         command->~VkRecordedCommand();
@@ -870,16 +889,95 @@ static void free_recorded_commands(VkCommandBuffer buffer)
 
 static bool command_buffer_recording(VkCommandBuffer buffer);
 static VkDescriptorSet find_device_descriptor_set(VkDevice device, VkDescriptorSet set);
+#ifdef OSVGPU_WDDM_FIXTURE
+static VkDeviceAddress descriptor_buffer_fixture_address(VkDevice device,
+    VkBuffer_T *buffer);
+static VKAPI_ATTR void VKAPI_CALL cmd_bind_descriptor_buffers_ext(
+    VkCommandBuffer command_buffer, uint32_t buffer_count,
+    const VkDescriptorBufferBindingInfoEXT *binding_infos);
+static VKAPI_ATTR void VKAPI_CALL cmd_set_descriptor_buffer_offsets_ext(
+    VkCommandBuffer command_buffer, VkPipelineBindPoint bind_point,
+    VkPipelineLayout pipeline_layout, uint32_t first_set, uint32_t set_count,
+    const uint32_t *buffer_indices, const VkDeviceSize *offsets);
+#endif
 
 static bool descriptor_dependencies_live(VkDevice device, const VkRecordedCommand &command);
 static bool push_descriptor_dependencies_live(VkDevice device,
     const VkRecordedCommand &command);
 static bool descriptor_payload_type(VkDescriptorType type, size_t &size);
 
+#ifndef OSVGPU_WDDM_FIXTURE
+static bool descriptor_buffer_recording_dependencies_live(VkDevice, VkCommandBuffer)
+{ return true; }
+#endif
+
 static bool command_buffer_descriptor_dependencies_live(VkDevice device,
     VkCommandBuffer buffer);
 
 #ifdef OSVGPU_WDDM_FIXTURE
+static int fixture_descriptor_allocation_failure = -1;
+extern "C" void osvgpu_vulkan_fixture_fail_descriptor_allocation_after(int count)
+{ fixture_descriptor_allocation_failure = count; }
+static bool fixture_fail_descriptor_allocation()
+{
+    if (fixture_descriptor_allocation_failure == 0) return true;
+    if (fixture_descriptor_allocation_failure > 0) --fixture_descriptor_allocation_failure;
+    return false;
+}
+extern "C" VKAPI_ATTR VkDeviceAddress VKAPI_CALL
+osvgpu_vulkan_fixture_register_descriptor_buffer_address(VkDevice device, VkBuffer buffer)
+{
+    if (!device || !buffer) return 0;
+    AcquireSRWLockExclusive(&device->sync_lock);
+    VkDeviceAddress address = 0;
+    for (auto item = device->owned_buffers; item; item = item->next) {
+        if (item == buffer) {
+            address = descriptor_buffer_fixture_address(device, item);
+            break;
+        }
+    }
+    ReleaseSRWLockExclusive(&device->sync_lock);
+    return address;
+}
+extern "C" VKAPI_ATTR void VKAPI_CALL osvgpu_vulkan_fixture_cmd_bind_descriptor_buffers(
+    VkCommandBuffer command_buffer, uint32_t count,
+    const VkDescriptorBufferBindingInfoEXT *infos)
+{ cmd_bind_descriptor_buffers_ext(command_buffer, count, infos); }
+extern "C" VKAPI_ATTR void VKAPI_CALL osvgpu_vulkan_fixture_cmd_set_descriptor_buffer_offsets(
+    VkCommandBuffer command_buffer, VkPipelineBindPoint bind_point,
+    VkPipelineLayout layout, uint32_t first_set, uint32_t count,
+    const uint32_t *indices, const VkDeviceSize *offsets)
+{ cmd_set_descriptor_buffer_offsets_ext(command_buffer, bind_point, layout,
+    first_set, count, indices, offsets); }
+extern "C" bool osvgpu_vulkan_fixture_descriptor_buffer_recording_state(
+    VkCommandBuffer command_buffer, uint32_t expected_bind_count,
+    uint32_t expected_offset_count, bool expected_bad,
+    VkPipelineLayout expected_layout, VkPipelineBindPoint expected_bind_point,
+    uint32_t expected_first_set, uint32_t expected_set_count,
+    const uint32_t *expected_indices, const VkDeviceSize *expected_offsets)
+{
+    if (!command_buffer || !command_buffer_recording(command_buffer) ||
+        command_buffer->bad_command != expected_bad) return false;
+    uint32_t bind_count = 0, offset_count = 0;
+    for (auto command = command_buffer->commands; command; command = command->next) {
+        if (command->type == osvgpu_recorded_command_type::bind_descriptor_buffers)
+            ++bind_count;
+        if (command->type != osvgpu_recorded_command_type::set_descriptor_buffer_offsets)
+            continue;
+        ++offset_count;
+        if (command->pipeline_layout != expected_layout ||
+            command->bind_point != expected_bind_point ||
+            command->first_descriptor_buffer_set != expected_first_set ||
+            command->descriptor_buffer_set_count != expected_set_count ||
+            (expected_set_count && (!expected_indices || !expected_offsets ||
+                std::memcmp(command->descriptor_buffer_indices, expected_indices,
+                    static_cast<size_t>(expected_set_count) * sizeof(uint32_t)) ||
+                std::memcmp(command->descriptor_buffer_offsets, expected_offsets,
+                    static_cast<size_t>(expected_set_count) * sizeof(VkDeviceSize)))))
+            return false;
+    }
+    return bind_count == expected_bind_count && offset_count == expected_offset_count;
+}
 extern "C" bool osvgpu_vulkan_fixture_descriptor_binding_state(
     VkCommandBuffer buffer, uint32_t expected_records, VkPipelineLayout layout,
     VkPipelineBindPoint bind_point, uint32_t expected_first_set,
@@ -4769,8 +4867,13 @@ static void release_pipeline_layout(VkPipelineLayout layout,
 {
     if (!layout) return;
     if (layout->set_layouts)
-        for (uint32_t i = 0; i < layout->set_layout_count; ++i)
+        for (uint32_t i = 0; i < layout->set_layout_count; ++i) {
             free_vulkan_array(layout->set_layouts[i].bindings, allocator);
+#ifdef OSVGPU_WDDM_FIXTURE
+            free_vulkan_array(layout->set_layouts[i].descriptor_buffer_binding_offsets,
+                allocator);
+#endif
+        }
     free_vulkan_array(layout->set_layouts, allocator);
     free_vulkan_array(layout->push_constant_ranges, allocator);
     free_vulkan_object(layout, allocator);
@@ -5279,19 +5382,257 @@ static bool descriptor_buffer_layout_calculate(VkDescriptorSetLayout layout,
     layout->descriptor_buffer_size = total;
     return true;
 }
+
+// Private controlled-address registry for recorder qualification only. These
+// opaque tokens are never advertised as VkDeviceAddress values or used as host
+// pointers; the later encoder/address implementation must replace this source.
+static VkDeviceAddress descriptor_buffer_fixture_address(VkDevice device,
+    VkBuffer_T *buffer)
+{
+    if (!device || !buffer || buffer->owner != device || !buffer->live ||
+        buffer->destroy_requested || !buffer->memory || buffer->memory->freed ||
+        !(buffer->usage & VK_BUFFER_USAGE_RESOURCE_DESCRIPTOR_BUFFER_BIT_EXT))
+        return 0;
+    if (!buffer->device_address) {
+        if (!device->next_fixture_buffer_address)
+            device->next_fixture_buffer_address = UINT64_C(0x100000000);
+        constexpr VkDeviceAddress alignment = 256;
+        const VkDeviceAddress next = device->next_fixture_buffer_address;
+        if (!next || next > UINT64_MAX - (alignment - 1)) return 0;
+        const VkDeviceAddress aligned = (next + alignment - 1) & ~(alignment - 1);
+        if (buffer->size > UINT64_MAX - aligned) return 0;
+        buffer->device_address = aligned;
+        device->next_fixture_buffer_address = aligned + buffer->size;
+    }
+    return buffer->device_address;
+}
+
+static VkDeviceAddress descriptor_buffer_fixture_lookup(VkDevice device, VkBuffer_T *buffer)
+{
+    if (!buffer || buffer->owner != device || !buffer->live ||
+        buffer->destroy_requested || !buffer->memory || buffer->memory->freed ||
+        !(buffer->usage & VK_BUFFER_USAGE_RESOURCE_DESCRIPTOR_BUFFER_BIT_EXT))
+        return 0;
+    return buffer->device_address;
+}
+
+static bool descriptor_buffer_recording_dependencies_live(VkDevice device,
+    VkCommandBuffer command_buffer)
+{
+    VkRecordedCommand *latest_bind = nullptr;
+    for (auto command = command_buffer ? command_buffer->commands : nullptr;
+        command; command = command->next) {
+        if (command->type == osvgpu_recorded_command_type::bind_descriptor_buffers)
+            latest_bind = command;
+        if (command->type == osvgpu_recorded_command_type::set_descriptor_buffer_offsets) {
+            const auto layout = find_pipeline_layout(device, command->pipeline_layout);
+            if (!layout || layout->generation != command->descriptor_layout_generation ||
+                !latest_bind) return false;
+            for (uint32_t i = 0; i < command->descriptor_buffer_set_count; ++i) {
+                if (command->descriptor_buffer_indices[i] >=
+                    latest_bind->descriptor_buffer_binding_count) return false;
+                bool found = false;
+                const auto address = latest_bind->descriptor_buffer_bindings[
+                    command->descriptor_buffer_indices[i]].address;
+                for (auto buffer = device->owned_buffers; buffer; buffer = buffer->next)
+                    if (buffer->live && !buffer->destroy_requested && buffer->memory &&
+                        !buffer->memory->freed &&
+                        descriptor_buffer_fixture_lookup(device, buffer) == address)
+                        found = true;
+                if (!found) return false;
+            }
+        }
+    }
+    return true;
+}
+
+static VKAPI_ATTR void VKAPI_CALL cmd_bind_descriptor_buffers_ext(
+    VkCommandBuffer command_buffer, uint32_t buffer_count,
+    const VkDescriptorBufferBindingInfoEXT *binding_infos)
+{
+    if (!command_buffer_recording(command_buffer)) {
+        if (command_buffer && command_buffer->state == osvgpu_command_state::recording)
+            command_buffer->bad_command = true;
+        return;
+    }
+    if (!buffer_count || buffer_count > 4 || !binding_infos) {
+        command_buffer->bad_command = true;
+        return;
+    }
+    VkDescriptorBufferBindingInfoEXT snapshot[4]{};
+    bool valid = true;
+    AcquireSRWLockShared(&command_buffer->owner->sync_lock);
+    for (uint32_t i = 0; valid && i < buffer_count; ++i) {
+        const auto &info = binding_infos[i];
+        VkBuffer candidate = VK_NULL_HANDLE;
+        for (auto item = command_buffer->owner->owned_buffers; item; item = item->next) {
+            if (descriptor_buffer_fixture_lookup(command_buffer->owner, item) ==
+                info.address && info.address) {
+                candidate = item;
+                break;
+            }
+        }
+        valid = info.sType == VK_STRUCTURE_TYPE_DESCRIPTOR_BUFFER_BINDING_INFO_EXT &&
+            !info.pNext && info.usage &&
+            !(info.usage & ~(VK_BUFFER_USAGE_SAMPLER_DESCRIPTOR_BUFFER_BIT_EXT |
+                VK_BUFFER_USAGE_RESOURCE_DESCRIPTOR_BUFFER_BIT_EXT)) && candidate;
+        if (valid) {
+            const auto required_usage = info.usage &
+                (VK_BUFFER_USAGE_SAMPLER_DESCRIPTOR_BUFFER_BIT_EXT |
+                 VK_BUFFER_USAGE_RESOURCE_DESCRIPTOR_BUFFER_BIT_EXT);
+            valid = (candidate->usage & required_usage) == required_usage;
+        }
+        if (valid) snapshot[i] = info;
+    }
+    ReleaseSRWLockShared(&command_buffer->owner->sync_lock);
+    if (!valid) {
+        command_buffer->bad_command = true;
+        return;
+    }
+    auto *command = fixture_fail_descriptor_allocation() ? nullptr :
+        allocate_recorded_command(command_buffer,
+            osvgpu_recorded_command_type::bind_descriptor_buffers);
+    if (!command && !command_buffer->bad_command) {
+        command_buffer->bad_command = true;
+        command_buffer->recording_error = VK_ERROR_OUT_OF_HOST_MEMORY;
+    }
+    if (!command) return;
+    command->descriptor_buffer_bindings = static_cast<VkDescriptorBufferBindingInfoEXT *>(
+        fixture_fail_descriptor_allocation() ? nullptr : allocate_command_storage(command_buffer->pool,
+            static_cast<size_t>(buffer_count) * sizeof(*snapshot),
+            alignof(VkDescriptorBufferBindingInfoEXT)));
+    if (!command->descriptor_buffer_bindings) {
+        command_buffer->bad_command = true;
+        command_buffer->recording_error = VK_ERROR_OUT_OF_HOST_MEMORY;
+        // Remove the partially allocated record and all storage allocated by
+        // this operation, preserving the command stream that preceded it.
+        auto **link = &command_buffer->commands;
+        while (*link && *link != command) link = &(*link)->next;
+        if (*link == command) *link = command->next;
+        free_command_storage(command_buffer->pool, command->descriptor_buffer_bindings);
+        command->~VkRecordedCommand();
+        free_command_storage(command_buffer->pool, command);
+        return;
+    }
+    std::memcpy(command->descriptor_buffer_bindings, snapshot,
+        static_cast<size_t>(buffer_count) * sizeof(*snapshot));
+    command->descriptor_buffer_binding_count = buffer_count;
+}
+
+static VKAPI_ATTR void VKAPI_CALL cmd_set_descriptor_buffer_offsets_ext(
+    VkCommandBuffer command_buffer, VkPipelineBindPoint bind_point,
+    VkPipelineLayout pipeline_layout, uint32_t first_set, uint32_t set_count,
+    const uint32_t *buffer_indices, const VkDeviceSize *offsets)
+{
+    if (!command_buffer_recording(command_buffer)) {
+        if (command_buffer && command_buffer->state == osvgpu_command_state::recording)
+            command_buffer->bad_command = true;
+        return;
+    }
+    if ((bind_point != VK_PIPELINE_BIND_POINT_GRAPHICS &&
+         bind_point != VK_PIPELINE_BIND_POINT_COMPUTE) || !pipeline_layout ||
+        !set_count || set_count > 4 || !buffer_indices || !offsets) {
+        command_buffer->bad_command = true;
+        return;
+    }
+    bool valid = true;
+    uint64_t layout_generation = 0;
+    AcquireSRWLockShared(&command_buffer->owner->sync_lock);
+    VkPipelineLayout found = find_pipeline_layout(command_buffer->owner, pipeline_layout);
+    valid = found && first_set <= found->set_layout_count &&
+        set_count <= found->set_layout_count - first_set;
+    if (valid) layout_generation = found->generation;
+    VkRecordedCommand *last_bind = nullptr;
+    for (auto item = command_buffer->commands; item; item = item->next)
+        if (item->type == osvgpu_recorded_command_type::bind_descriptor_buffers)
+            last_bind = item;
+    valid = valid && last_bind;
+    for (uint32_t i = 0; valid && i < set_count; ++i) {
+        const uint32_t index = buffer_indices[i];
+            valid = index < last_bind->descriptor_buffer_binding_count &&
+            (offsets[i] & 255u) == 0;
+        VkBuffer_T *buffer = nullptr;
+        if (valid) {
+            const auto address = last_bind->descriptor_buffer_bindings[index].address;
+            for (auto item = command_buffer->owner->owned_buffers; item; item = item->next)
+                if (descriptor_buffer_fixture_lookup(command_buffer->owner, item) == address) {
+                    buffer = item;
+                    break;
+                }
+            // The pipeline layout owns immutable copied layout metadata; the
+            // fixture validates bounds using that set's descriptor footprint.
+            const auto &set = found->set_layouts[first_set + i];
+            VkDeviceSize needed = 0;
+            if (!set.descriptor_buffer_binding_offsets) valid = false;
+            else needed = set.descriptor_buffer_size;
+            valid = valid && buffer && buffer->live && !buffer->destroy_requested &&
+                buffer->memory && !buffer->memory->freed && offsets[i] <= buffer->size &&
+                needed <= buffer->size - offsets[i];
+        }
+    }
+    ReleaseSRWLockShared(&command_buffer->owner->sync_lock);
+    if (!valid) {
+        command_buffer->bad_command = true;
+        return;
+    }
+    auto *command = fixture_fail_descriptor_allocation() ? nullptr :
+        allocate_recorded_command(command_buffer,
+            osvgpu_recorded_command_type::set_descriptor_buffer_offsets);
+    if (!command && !command_buffer->bad_command) {
+        command_buffer->bad_command = true;
+        command_buffer->recording_error = VK_ERROR_OUT_OF_HOST_MEMORY;
+    }
+    if (!command) return;
+    command->descriptor_buffer_indices = static_cast<uint32_t *>(fixture_fail_descriptor_allocation() ? nullptr : allocate_command_storage(
+        command_buffer->pool, static_cast<size_t>(set_count) * sizeof(uint32_t),
+        alignof(uint32_t)));
+    command->descriptor_buffer_offsets = static_cast<VkDeviceSize *>(fixture_fail_descriptor_allocation() ? nullptr : allocate_command_storage(
+        command_buffer->pool, static_cast<size_t>(set_count) * sizeof(VkDeviceSize),
+        alignof(VkDeviceSize)));
+    if (!command->descriptor_buffer_indices || !command->descriptor_buffer_offsets) {
+        command_buffer->bad_command = true;
+        command_buffer->recording_error = VK_ERROR_OUT_OF_HOST_MEMORY;
+        auto **link = &command_buffer->commands;
+        while (*link && *link != command) link = &(*link)->next;
+        if (*link == command) *link = command->next;
+        free_command_storage(command_buffer->pool, command->descriptor_buffer_indices);
+        free_command_storage(command_buffer->pool, command->descriptor_buffer_offsets);
+        command->~VkRecordedCommand();
+        free_command_storage(command_buffer->pool, command);
+        return;
+    }
+    std::memcpy(command->descriptor_buffer_indices, buffer_indices,
+        static_cast<size_t>(set_count) * sizeof(uint32_t));
+    std::memcpy(command->descriptor_buffer_offsets, offsets,
+        static_cast<size_t>(set_count) * sizeof(VkDeviceSize));
+    command->bind_point = bind_point;
+    command->pipeline_layout = pipeline_layout;
+    command->descriptor_layout_generation = layout_generation;
+    command->first_descriptor_buffer_set = first_set;
+    command->descriptor_buffer_set_count = set_count;
+}
 #endif
 
 struct osvgpu_descriptor_layout_snapshot {
     VkDescriptorSetLayoutCreateFlags flags;
     uint32_t binding_count;
     VkDescriptorSetLayoutBinding *bindings;
+#ifdef OSVGPU_WDDM_FIXTURE
+    VkDeviceSize descriptor_buffer_size;
+    VkDeviceSize *descriptor_buffer_binding_offsets;
+#endif
 };
 
 struct osvgpu_descriptor_layout_snapshots {
     osvgpu_descriptor_layout_snapshot sets[4];
     ~osvgpu_descriptor_layout_snapshots()
     {
-        for (auto &set : sets) std::free(set.bindings);
+        for (auto &set : sets) {
+            std::free(set.bindings);
+#ifdef OSVGPU_WDDM_FIXTURE
+            std::free(set.descriptor_buffer_binding_offsets);
+#endif
+        }
     }
 };
 
@@ -5525,10 +5866,25 @@ static VKAPI_ATTR void VKAPI_CALL destroy_descriptor_set_layout(VkDevice device,
                     std::memset(copy->set_layouts, 0,
                         sizeof(*copy->set_layouts) * copy->set_layout_count);
                     for (uint32_t i = 0; i < copy->set_layout_count; ++i) {
-                        const auto &source = template_pipeline_layout->set_layouts[i];
+                const auto &source = template_pipeline_layout->set_layouts[i];
                         auto &dest = copy->set_layouts[i];
                         dest.flags = source.flags;
                         dest.binding_count = source.binding_count;
+#ifdef OSVGPU_WDDM_FIXTURE
+                        dest.descriptor_buffer_size = source.descriptor_buffer_size;
+                        if (source.descriptor_buffer_binding_offsets && dest.binding_count) {
+                            dest.descriptor_buffer_binding_offsets =
+                                allocate_vulkan_array<VkDeviceSize>(object_allocator,
+                                    dest.binding_count);
+                            if (!dest.descriptor_buffer_binding_offsets) {
+                                copy_complete = false;
+                                break;
+                            }
+                            std::memcpy(dest.descriptor_buffer_binding_offsets,
+                                source.descriptor_buffer_binding_offsets,
+                                sizeof(VkDeviceSize) * dest.binding_count);
+                        }
+#endif
                         if (dest.binding_count) {
                             dest.bindings = allocate_vulkan_array<VkDescriptorSetLayoutBinding>(
                                 object_allocator, dest.binding_count);
@@ -5681,6 +6037,20 @@ static VKAPI_ATTR VkResult VKAPI_CALL create_pipeline_layout(VkDevice device,
         }
         auto &snapshot = snapshots.sets[i];
         snapshot.flags = source->flags;
+#ifdef OSVGPU_WDDM_FIXTURE
+        snapshot.descriptor_buffer_size = source->descriptor_buffer_size;
+        if (source->descriptor_buffer_binding_offsets && source->binding_count) {
+            snapshot.descriptor_buffer_binding_offsets = static_cast<VkDeviceSize *>(
+                std::malloc(sizeof(VkDeviceSize) * source->binding_count));
+            if (!snapshot.descriptor_buffer_binding_offsets) {
+                ReleaseSRWLockShared(&device->sync_lock);
+                return VK_ERROR_OUT_OF_HOST_MEMORY;
+            }
+            std::memcpy(snapshot.descriptor_buffer_binding_offsets,
+                source->descriptor_buffer_binding_offsets,
+                sizeof(VkDeviceSize) * source->binding_count);
+        }
+#endif
         snapshot.binding_count = source->binding_count;
         if (snapshot.binding_count) {
             snapshot.bindings = static_cast<VkDescriptorSetLayoutBinding *>(
@@ -5733,12 +6103,26 @@ static VKAPI_ATTR VkResult VKAPI_CALL create_pipeline_layout(VkDevice device,
         }
         std::memset(layout->set_layouts, 0,
             sizeof(*layout->set_layouts) * info->setLayoutCount);
-        for (uint32_t i = 0; i < info->setLayoutCount; ++i) {
+    for (uint32_t i = 0; i < info->setLayoutCount; ++i) {
             const auto &source = snapshots.sets[i];
             if (!info->pSetLayouts[i]) continue;
             auto &copy = layout->set_layouts[i];
             copy.flags = source.flags;
             copy.binding_count = source.binding_count;
+#ifdef OSVGPU_WDDM_FIXTURE
+            copy.descriptor_buffer_size = source.descriptor_buffer_size;
+            if (source.descriptor_buffer_binding_offsets && copy.binding_count) {
+                copy.descriptor_buffer_binding_offsets = allocate_vulkan_array<VkDeviceSize>(
+                    layout_allocator, copy.binding_count);
+                if (!copy.descriptor_buffer_binding_offsets) {
+                    release_pipeline_layout(layout, layout->allocator);
+                    return VK_ERROR_OUT_OF_HOST_MEMORY;
+                }
+                std::memcpy(copy.descriptor_buffer_binding_offsets,
+                    source.descriptor_buffer_binding_offsets,
+                    sizeof(VkDeviceSize) * copy.binding_count);
+            }
+#endif
             for (uint32_t j = 0; j < source.binding_count; ++j) {
                 const auto &binding = source.bindings[j];
                 const uint64_t count = binding.descriptorCount;
@@ -6278,7 +6662,8 @@ extern "C" bool osvgpu_vulkan_fixture_pipeline_layout_state(
 static constexpr VkBufferUsageFlags supported_buffer_usage =
     VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT
 #ifdef OSVGPU_WDDM_FIXTURE
-    | VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT
+    | VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT |
+      VK_BUFFER_USAGE_RESOURCE_DESCRIPTOR_BUFFER_BIT_EXT
 #endif
     ;
 
@@ -9343,6 +9728,7 @@ static bool command_buffer_descriptor_dependencies_live(VkDevice device,
     VkCommandBuffer buffer)
 {
     if (!buffer || !buffer->live || buffer->owner != device) return false;
+    if (!descriptor_buffer_recording_dependencies_live(device, buffer)) return false;
     for (auto *command = buffer->commands; command; command = command->next) {
         if (command->type == osvgpu_recorded_command_type::bind_descriptor_sets &&
             !descriptor_dependencies_live(device, *command)) return false;

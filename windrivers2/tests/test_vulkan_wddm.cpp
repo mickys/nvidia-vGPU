@@ -42,6 +42,17 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL osvgpu_vulkan_fixture_copy_image_to_im
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL osvgpu_vulkan_fixture_copy_image_to_image_ext(
     VkDevice, const VkCopyImageToImageInfoEXT *);
 extern "C" void VKAPI_CALL osvgpu_vulkan_fixture_set_queue_busy_for_test(VkDevice, VkBool32);
+extern "C" void osvgpu_vulkan_fixture_fail_descriptor_allocation_after(int);
+extern "C" VkDeviceAddress osvgpu_vulkan_fixture_register_descriptor_buffer_address(
+    VkDevice, VkBuffer);
+extern "C" void osvgpu_vulkan_fixture_cmd_bind_descriptor_buffers(
+    VkCommandBuffer, uint32_t, const VkDescriptorBufferBindingInfoEXT *);
+extern "C" void osvgpu_vulkan_fixture_cmd_set_descriptor_buffer_offsets(
+    VkCommandBuffer, VkPipelineBindPoint, VkPipelineLayout, uint32_t, uint32_t,
+    const uint32_t *, const VkDeviceSize *);
+extern "C" bool osvgpu_vulkan_fixture_descriptor_buffer_recording_state(
+    VkCommandBuffer, uint32_t, uint32_t, bool, VkPipelineLayout,
+    VkPipelineBindPoint, uint32_t, uint32_t, const uint32_t *, const VkDeviceSize *);
 extern "C" VKAPI_ATTR void VKAPI_CALL osvgpu_vulkan_fixture_cmd_clear_color_image(
     VkCommandBuffer, VkImage, VkImageLayout, const VkClearColorValue *, uint32_t, const VkImageSubresourceRange *);
 extern "C" VKAPI_ATTR void VKAPI_CALL osvgpu_vulkan_fixture_get_image_subresource_layout2(
@@ -8298,6 +8309,247 @@ static void test_public_linear_images(PFN_vkGetInstanceProcAddr gipa,
     VkDeviceMemory one_d_memory = alloc(one_d_req.size);
     assert(bind_buffer(device, source_buffer, source_buffer_memory, 0) == VK_SUCCESS);
     assert(bind_buffer(device, destination_buffer, destination_buffer_memory, 0) == VK_SUCCESS);
+    // Recorder-only descriptor-buffer binding uses a registered address from a
+    // genuinely created and memory-bound resource buffer. It does not expose
+    // buffer-device-address or descriptor-buffer capability through dispatch.
+    VkBufferCreateInfo descriptor_buffer_info{};
+    descriptor_buffer_info.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+    descriptor_buffer_info.size = 4096;
+    descriptor_buffer_info.usage = VK_BUFFER_USAGE_RESOURCE_DESCRIPTOR_BUFFER_BIT_EXT;
+    descriptor_buffer_info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    VkBuffer descriptor_buffer{};
+    assert(create_buffer(device, &descriptor_buffer_info, nullptr, &descriptor_buffer) ==
+        VK_SUCCESS && descriptor_buffer);
+    VkMemoryRequirements descriptor_memory_requirements{};
+    get_buffer_req(device, descriptor_buffer, &descriptor_memory_requirements);
+    VkDeviceMemory descriptor_memory = alloc(descriptor_memory_requirements.size);
+    assert(bind_buffer(device, descriptor_buffer, descriptor_memory, 0) == VK_SUCCESS);
+    VkDevice descriptor_foreign_device{};
+    assert(create_device_api(physical, &device_info, nullptr, &descriptor_foreign_device) == VK_SUCCESS);
+    VkBuffer descriptor_foreign_buffer{};
+    assert(create_buffer(descriptor_foreign_device, &descriptor_buffer_info, nullptr,
+        &descriptor_foreign_buffer) == VK_SUCCESS);
+    assert(osvgpu_vulkan_fixture_register_descriptor_buffer_address(device, descriptor_foreign_buffer) == 0);
+    destroy_buffer(descriptor_foreign_device, descriptor_foreign_buffer, nullptr);
+    destroy_device_api(descriptor_foreign_device, nullptr);
+    const VkDeviceAddress descriptor_address =
+        osvgpu_vulkan_fixture_register_descriptor_buffer_address(device, descriptor_buffer);
+    assert(descriptor_address && (descriptor_address & 255u) == 0);
+    VkDescriptorSetLayoutBinding descriptor_binding{};
+    descriptor_binding.binding = 0;
+    descriptor_binding.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+    descriptor_binding.descriptorCount = 1;
+    descriptor_binding.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+    VkDescriptorSetLayoutCreateInfo descriptor_layout_info{};
+    descriptor_layout_info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
+    descriptor_layout_info.bindingCount = 1;
+    descriptor_layout_info.pBindings = &descriptor_binding;
+    const auto create_set_layout = reinterpret_cast<PFN_vkCreateDescriptorSetLayout>(
+        gdpa(device, "vkCreateDescriptorSetLayout"));
+    const auto destroy_set_layout = reinterpret_cast<PFN_vkDestroyDescriptorSetLayout>(
+        gdpa(device, "vkDestroyDescriptorSetLayout"));
+    const auto create_pipeline_layout = reinterpret_cast<PFN_vkCreatePipelineLayout>(
+        gdpa(device, "vkCreatePipelineLayout"));
+    const auto destroy_pipeline_layout = reinterpret_cast<PFN_vkDestroyPipelineLayout>(
+        gdpa(device, "vkDestroyPipelineLayout"));
+    VkDescriptorSetLayout descriptor_layout{};
+    assert(create_set_layout(device, &descriptor_layout_info, nullptr, &descriptor_layout) ==
+        VK_SUCCESS && descriptor_layout);
+    VkDeviceSize descriptor_sizes[VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT + 1]{};
+    descriptor_sizes[VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER] = 16;
+    VkDeviceSize descriptor_layout_size = 0, descriptor_binding_offset = 0;
+    assert(osvgpu_vulkan_fixture_descriptor_buffer_layout(descriptor_layout,
+        descriptor_sizes, &descriptor_layout_size, 0, &descriptor_binding_offset) &&
+        descriptor_layout_size == 16 && descriptor_binding_offset == 0);
+    VkPipelineLayoutCreateInfo descriptor_pipeline_info{};
+    descriptor_pipeline_info.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+    descriptor_pipeline_info.setLayoutCount = 1;
+    descriptor_pipeline_info.pSetLayouts = &descriptor_layout;
+    VkPipelineLayout descriptor_pipeline{};
+    assert(create_pipeline_layout(device, &descriptor_pipeline_info, nullptr,
+        &descriptor_pipeline) == VK_SUCCESS && descriptor_pipeline);
+    destroy_set_layout(device, descriptor_layout, nullptr);
+    VkDescriptorBufferBindingInfoEXT descriptor_binding_info{};
+    descriptor_binding_info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_BUFFER_BINDING_INFO_EXT;
+    descriptor_binding_info.address = descriptor_address;
+    descriptor_binding_info.usage = VK_BUFFER_USAGE_RESOURCE_DESCRIPTOR_BUFFER_BIT_EXT;
+    const uint32_t descriptor_index = 0;
+    const VkDeviceSize descriptor_offset = 256;
+    VkCommandPool descriptor_command_pool{};
+    const auto reset_descriptor_command_pool = reinterpret_cast<PFN_vkResetCommandPool>(
+        gdpa(device, "vkResetCommandPool"));
+    VkCommandPoolCreateInfo descriptor_command_pool_info{};
+    descriptor_command_pool_info.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
+    assert(create_pool(device, &descriptor_command_pool_info, nullptr,
+        &descriptor_command_pool) == VK_SUCCESS);
+    VkCommandBufferAllocateInfo descriptor_command_allocate{};
+    descriptor_command_allocate.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+    descriptor_command_allocate.commandPool = descriptor_command_pool;
+    descriptor_command_allocate.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+    descriptor_command_allocate.commandBufferCount = 1;
+    VkCommandBuffer descriptor_command{};
+    assert(allocate_commands(device, &descriptor_command_allocate, &descriptor_command) ==
+        VK_SUCCESS);
+    VkCommandBufferBeginInfo descriptor_begin{};
+    descriptor_begin.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+    // Independent pools allow lookup while other threads register distinct buffers.
+    constexpr int registry_workers = 4;
+    VkBuffer registry_buffers[registry_workers]{};
+    VkCommandPool registry_pools[registry_workers]{};
+    VkCommandBuffer registry_commands[registry_workers]{};
+    VkDeviceAddress registry_addresses[registry_workers]{};
+    for (int i = 0; i < registry_workers; ++i) {
+        assert(create_buffer(device, &descriptor_buffer_info, nullptr, &registry_buffers[i]) == VK_SUCCESS);
+        assert(bind_buffer(device, registry_buffers[i], descriptor_memory, 0) == VK_SUCCESS);
+        assert(create_pool(device, &descriptor_command_pool_info, nullptr, &registry_pools[i]) == VK_SUCCESS);
+        auto info = descriptor_command_allocate;
+        info.commandPool = registry_pools[i];
+        assert(allocate_commands(device, &info, &registry_commands[i]) == VK_SUCCESS);
+        assert(begin(registry_commands[i], &descriptor_begin) == VK_SUCCESS);
+    }
+    std::atomic<int> ready{0};
+    std::atomic<bool> start{false};
+    std::thread registry_threads[registry_workers];
+    for (int i = 0; i < registry_workers; ++i) {
+        registry_threads[i] = std::thread([&, i] {
+            ++ready;
+            while (!start.load()) std::this_thread::yield();
+            registry_addresses[i] = osvgpu_vulkan_fixture_register_descriptor_buffer_address(device, registry_buffers[i]);
+            osvgpu_vulkan_fixture_cmd_bind_descriptor_buffers(registry_commands[i], 1, &descriptor_binding_info);
+            osvgpu_vulkan_fixture_cmd_set_descriptor_buffer_offsets(registry_commands[i],
+                VK_PIPELINE_BIND_POINT_COMPUTE, descriptor_pipeline, 0, 1, &descriptor_index, &descriptor_offset);
+        });
+    }
+    while (ready.load() != registry_workers) std::this_thread::yield();
+    start.store(true);
+    for (auto &thread : registry_threads) thread.join();
+    for (int i = 0; i < registry_workers; ++i) {
+        assert(registry_addresses[i] && registry_addresses[i] != descriptor_address);
+        for (int j = 0; j < i; ++j) assert(registry_addresses[i] != registry_addresses[j]);
+        assert(end(registry_commands[i]) == VK_SUCCESS);
+        destroy_pool(device, registry_pools[i], nullptr);
+        destroy_buffer(device, registry_buffers[i], nullptr);
+    }
+    assert(begin(descriptor_command, &descriptor_begin) == VK_SUCCESS);
+    osvgpu_vulkan_fixture_cmd_bind_descriptor_buffers(descriptor_command, 1,
+        &descriptor_binding_info);
+    osvgpu_vulkan_fixture_cmd_set_descriptor_buffer_offsets(descriptor_command,
+        VK_PIPELINE_BIND_POINT_COMPUTE, descriptor_pipeline, 0, 1, &descriptor_index,
+        &descriptor_offset);
+    assert(end(descriptor_command) == VK_SUCCESS);
+    for (int failure = 0; failure < 2; ++failure) {
+        assert(reset_descriptor_command_pool(device, descriptor_command_pool, 0) == VK_SUCCESS);
+        assert(begin(descriptor_command, &descriptor_begin) == VK_SUCCESS);
+        osvgpu_vulkan_fixture_cmd_bind_descriptor_buffers(descriptor_command, 1, &descriptor_binding_info);
+        osvgpu_vulkan_fixture_fail_descriptor_allocation_after(failure);
+        osvgpu_vulkan_fixture_cmd_bind_descriptor_buffers(descriptor_command, 1, &descriptor_binding_info);
+        osvgpu_vulkan_fixture_fail_descriptor_allocation_after(-1);
+        assert(osvgpu_vulkan_fixture_descriptor_buffer_recording_state(descriptor_command,
+            1, 0, true, VK_NULL_HANDLE, VK_PIPELINE_BIND_POINT_COMPUTE, 0, 0, nullptr, nullptr));
+        assert(end(descriptor_command) == VK_ERROR_OUT_OF_HOST_MEMORY);
+    }
+    for (int failure = 0; failure < 3; ++failure) {
+        assert(reset_descriptor_command_pool(device, descriptor_command_pool, 0) == VK_SUCCESS);
+        assert(begin(descriptor_command, &descriptor_begin) == VK_SUCCESS);
+        osvgpu_vulkan_fixture_cmd_bind_descriptor_buffers(descriptor_command, 1, &descriptor_binding_info);
+        osvgpu_vulkan_fixture_fail_descriptor_allocation_after(failure);
+        osvgpu_vulkan_fixture_cmd_set_descriptor_buffer_offsets(descriptor_command,
+            VK_PIPELINE_BIND_POINT_COMPUTE, descriptor_pipeline, 0, 1, &descriptor_index, &descriptor_offset);
+        osvgpu_vulkan_fixture_fail_descriptor_allocation_after(-1);
+        assert(osvgpu_vulkan_fixture_descriptor_buffer_recording_state(descriptor_command,
+            1, 0, true, VK_NULL_HANDLE, VK_PIPELINE_BIND_POINT_COMPUTE, 0, 0, nullptr, nullptr));
+        assert(end(descriptor_command) == VK_ERROR_OUT_OF_HOST_MEMORY);
+    }
+    assert(reset_descriptor_command_pool(device, descriptor_command_pool, 0) == VK_SUCCESS);
+    assert(begin(descriptor_command, &descriptor_begin) == VK_SUCCESS);
+    const VkDeviceSize bad_alignment = 1;
+    osvgpu_vulkan_fixture_cmd_bind_descriptor_buffers(descriptor_command, 1,
+        &descriptor_binding_info);
+    osvgpu_vulkan_fixture_cmd_set_descriptor_buffer_offsets(descriptor_command,
+        VK_PIPELINE_BIND_POINT_COMPUTE, descriptor_pipeline, 0, 1, &descriptor_index,
+        &bad_alignment);
+    assert(end(descriptor_command) == VK_ERROR_INITIALIZATION_FAILED);
+    assert(reset_descriptor_command_pool(device, descriptor_command_pool, 0) == VK_SUCCESS);
+    assert(begin(descriptor_command, &descriptor_begin) == VK_SUCCESS);
+    const VkDeviceSize bad_range = UINT64_MAX - 255;
+    osvgpu_vulkan_fixture_cmd_bind_descriptor_buffers(descriptor_command, 1,
+        &descriptor_binding_info);
+    osvgpu_vulkan_fixture_cmd_set_descriptor_buffer_offsets(descriptor_command,
+        VK_PIPELINE_BIND_POINT_COMPUTE, descriptor_pipeline, 0, 1, &descriptor_index,
+        &bad_range);
+    assert(end(descriptor_command) == VK_ERROR_INITIALIZATION_FAILED);
+    assert(reset_descriptor_command_pool(device, descriptor_command_pool, 0) == VK_SUCCESS);
+    assert(begin(descriptor_command, &descriptor_begin) == VK_SUCCESS);
+    const VkDeviceAddress stale_address = descriptor_address + 0x100000;
+    auto stale_binding_info = descriptor_binding_info;
+    stale_binding_info.address = stale_address;
+    osvgpu_vulkan_fixture_cmd_bind_descriptor_buffers(descriptor_command, 1,
+        &stale_binding_info);
+    assert(end(descriptor_command) == VK_ERROR_INITIALIZATION_FAILED);
+    assert(reset_descriptor_command_pool(device, descriptor_command_pool, 0) == VK_SUCCESS);
+    assert(begin(descriptor_command, &descriptor_begin) == VK_SUCCESS);
+    osvgpu_vulkan_fixture_cmd_bind_descriptor_buffers(descriptor_command, 1,
+        &descriptor_binding_info);
+    osvgpu_vulkan_fixture_cmd_set_descriptor_buffer_offsets(descriptor_command,
+        VK_PIPELINE_BIND_POINT_GRAPHICS, descriptor_pipeline, 0, 1, &descriptor_index,
+        &descriptor_offset);
+    assert(end(descriptor_command) == VK_SUCCESS);
+    assert(reset_descriptor_command_pool(device, descriptor_command_pool, 0) == VK_SUCCESS);
+    assert(begin(descriptor_command, &descriptor_begin) == VK_SUCCESS);
+    osvgpu_vulkan_fixture_cmd_bind_descriptor_buffers(descriptor_command, 1,
+        &descriptor_binding_info);
+    osvgpu_vulkan_fixture_cmd_set_descriptor_buffer_offsets(descriptor_command,
+        VK_PIPELINE_BIND_POINT_COMPUTE,
+        reinterpret_cast<VkPipelineLayout>(static_cast<uintptr_t>(1)), 0, 1,
+        &descriptor_index, &descriptor_offset);
+    assert(osvgpu_vulkan_fixture_descriptor_buffer_recording_state(descriptor_command,
+        1, 0, true, VK_NULL_HANDLE, VK_PIPELINE_BIND_POINT_COMPUTE, 0, 0,
+        nullptr, nullptr));
+    assert(end(descriptor_command) == VK_ERROR_INITIALIZATION_FAILED);
+    assert(reset_descriptor_command_pool(device, descriptor_command_pool, 0) == VK_SUCCESS);
+    // The buffer stays live so the failure below specifically checks layout lifetime.
+    assert(begin(descriptor_command, &descriptor_begin) == VK_SUCCESS);
+    osvgpu_vulkan_fixture_cmd_bind_descriptor_buffers(descriptor_command, 1,
+        &descriptor_binding_info);
+    osvgpu_vulkan_fixture_cmd_set_descriptor_buffer_offsets(descriptor_command,
+        VK_PIPELINE_BIND_POINT_COMPUTE, descriptor_pipeline, 0, 1, &descriptor_index,
+        &descriptor_offset);
+    assert(osvgpu_vulkan_fixture_descriptor_buffer_recording_state(descriptor_command,
+        1, 1, false, descriptor_pipeline, VK_PIPELINE_BIND_POINT_COMPUTE, 0, 1,
+        &descriptor_index, &descriptor_offset));
+    destroy_pipeline_layout(device, descriptor_pipeline, nullptr);
+    // Recreate an equivalent layout before ending to cover possible handle reuse.
+    VkDescriptorSetLayout replacement_set_layout{};
+    assert(create_set_layout(device, &descriptor_layout_info, nullptr, &replacement_set_layout) == VK_SUCCESS);
+    auto replacement_pipeline_info = descriptor_pipeline_info;
+    replacement_pipeline_info.pSetLayouts = &replacement_set_layout;
+    VkPipelineLayout replacement_pipeline{};
+    assert(create_pipeline_layout(device, &replacement_pipeline_info, nullptr, &replacement_pipeline) == VK_SUCCESS);
+    assert(end(descriptor_command) == VK_ERROR_INITIALIZATION_FAILED);
+    destroy_pipeline_layout(device, replacement_pipeline, nullptr);
+    destroy_set_layout(device, replacement_set_layout, nullptr);
+    assert(osvgpu_vulkan_fixture_register_descriptor_buffer_address(device,
+        reinterpret_cast<VkBuffer>(static_cast<uintptr_t>(1))) == 0);
+    destroy_buffer(device, descriptor_buffer, nullptr);
+    assert(osvgpu_vulkan_fixture_register_descriptor_buffer_address(device, descriptor_buffer) == 0);
+    VkBuffer replacement_buffer{};
+    assert(create_buffer(device, &descriptor_buffer_info, nullptr, &replacement_buffer) == VK_SUCCESS);
+    assert(bind_buffer(device, replacement_buffer, descriptor_memory, 0) == VK_SUCCESS);
+    const auto replacement_address = osvgpu_vulkan_fixture_register_descriptor_buffer_address(device, replacement_buffer);
+    assert(replacement_address && replacement_address != descriptor_address);
+    assert(reset_descriptor_command_pool(device, descriptor_command_pool, 0) == VK_SUCCESS);
+    assert(begin(descriptor_command, &descriptor_begin) == VK_SUCCESS);
+    osvgpu_vulkan_fixture_cmd_bind_descriptor_buffers(descriptor_command, 1, &descriptor_binding_info);
+    assert(end(descriptor_command) == VK_ERROR_INITIALIZATION_FAILED);
+    destroy_buffer(device, replacement_buffer, nullptr);
+    assert(reset_descriptor_command_pool(device, descriptor_command_pool, 0) == VK_SUCCESS);
+    destroy_pool(device, descriptor_command_pool, nullptr);
+    free_memory(device, descriptor_memory, nullptr);
+    assert(!gipa(instance, "vkCmdBindDescriptorBuffersEXT") &&
+        !gipa(instance, "vkCmdSetDescriptorBufferOffsetsEXT") &&
+        !gdpa(device, "vkCmdBindDescriptorBuffersEXT") &&
+        !gdpa(device, "vkCmdSetDescriptorBufferOffsetsEXT"));
+    std::puts("PASS private descriptor-buffer bind recorder: registered live address, layout bounds, offset alignment/overflow, stale handles, both bind points, reset and public gates");
     partial_buffer_create = true;
     assert(bind_image(device, source_image, source_image_memory, source_image_req.alignment) ==
         VK_ERROR_OUT_OF_DEVICE_MEMORY);
