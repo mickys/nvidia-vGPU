@@ -11,6 +11,12 @@
 #include <cstdlib>
 #include <cstring>
 #include <initializer_list>
+#if defined(OSVGPU_DEBUG_REPORT_FIXTURE) && !defined(_WIN32)
+#include <condition_variable>
+#include <chrono>
+#include <mutex>
+#include <thread>
+#endif
 
 #define CHECK(expr) do { \
     if (!(expr)) { std::fprintf(stderr, "%d: %s\n", __LINE__, #expr); std::abort(); } \
@@ -21,6 +27,106 @@ struct Allocation {
     unsigned freed;
     bool fail;
 };
+
+struct DebugReportTrace {
+    unsigned calls;
+    VkDebugReportFlagsEXT flags;
+    VkDebugReportObjectTypeEXT type;
+    uint64_t object;
+    size_t location;
+    int32_t code;
+    const char *layer;
+    const char *message;
+    void *user;
+    unsigned allocated;
+    unsigned freed;
+    VkSystemAllocationScope scope;
+    bool fail;
+#if defined(OSVGPU_DEBUG_REPORT_FIXTURE) && !defined(_WIN32)
+    std::thread::id callback_thread;
+#endif
+};
+
+static VKAPI_ATTR VkBool32 VKAPI_CALL trace_debug_report(VkDebugReportFlagsEXT flags,
+    VkDebugReportObjectTypeEXT type, uint64_t object, size_t location, int32_t code,
+    const char *layer, const char *message, void *user)
+{
+    auto &trace = *static_cast<DebugReportTrace *>(user);
+    ++trace.calls;
+    trace.flags = flags; trace.type = type; trace.object = object;
+    trace.location = location; trace.code = code; trace.layer = layer;
+    trace.message = message; trace.user = user;
+#if defined(OSVGPU_DEBUG_REPORT_FIXTURE) && !defined(_WIN32)
+    trace.callback_thread = std::this_thread::get_id();
+#endif
+    return VK_FALSE;
+}
+
+static VKAPI_ATTR void *VKAPI_CALL allocate_debug(void *context, size_t size,
+    size_t alignment, VkSystemAllocationScope scope)
+{
+    auto &trace = *static_cast<DebugReportTrace *>(context);
+    CHECK(alignment <= alignof(max_align_t));
+    trace.scope = scope;
+    if (trace.fail) return nullptr;
+    ++trace.allocated;
+    return std::malloc(size);
+}
+
+static VKAPI_ATTR void *VKAPI_CALL reallocate_debug(void *, void *original, size_t size,
+    size_t alignment, VkSystemAllocationScope)
+{
+    CHECK(alignment <= alignof(max_align_t));
+    if (!original) return std::malloc(size);
+    return std::realloc(original, size);
+}
+
+static VKAPI_ATTR void VKAPI_CALL free_debug(void *context, void *memory)
+{
+    ++static_cast<DebugReportTrace *>(context)->freed;
+    std::free(memory);
+}
+
+#if defined(OSVGPU_DEBUG_REPORT_FIXTURE) && !defined(_WIN32)
+struct ConcurrentDebugTrace {
+    std::mutex mutex;
+    std::condition_variable changed;
+    unsigned entered = 0;
+    bool overlap = false;
+    bool timed_out = false;
+    std::thread::id submit_threads[2];
+    std::thread::id callback_threads[2];
+};
+static VKAPI_ATTR VkBool32 VKAPI_CALL overlap_debug_report(VkDebugReportFlagsEXT,
+    VkDebugReportObjectTypeEXT, uint64_t, size_t, int32_t,
+    const char *, const char *, void *user)
+{
+    auto &trace = *static_cast<ConcurrentDebugTrace *>(user);
+    std::unique_lock<std::mutex> lock(trace.mutex);
+    const unsigned index = trace.entered++;
+    trace.callback_threads[index] = std::this_thread::get_id();
+    if (trace.entered == 2) { trace.overlap = true; trace.changed.notify_all(); }
+    else if (!trace.changed.wait_for(lock, std::chrono::seconds(2), [&] {
+                 return trace.entered == 2;
+             })) trace.timed_out = true;
+    return VK_FALSE;
+}
+using PFN_osvgpu_fixture_debug_report = void (VKAPI_PTR *)(VkInstance,
+    VkDebugReportFlagsEXT, VkDebugReportObjectTypeEXT, uint64_t, size_t, int32_t,
+    const char *, const char *);
+struct DebugReportSubmit {
+    PFN_osvgpu_fixture_debug_report dispatch;
+    VkInstance instance;
+    ConcurrentDebugTrace *trace;
+    unsigned slot;
+};
+static void submit_debug_report(DebugReportSubmit *submit)
+{
+    submit->trace->submit_threads[submit->slot] = std::this_thread::get_id();
+    submit->dispatch(submit->instance, VK_DEBUG_REPORT_DEBUG_BIT_EXT,
+        VK_DEBUG_REPORT_OBJECT_TYPE_INSTANCE_EXT, 0, 0, 0, "threads", "overlap");
+}
+#endif
 
 static VKAPI_ATTR void *VKAPI_CALL allocate(
     void *context, size_t size, size_t alignment, VkSystemAllocationScope scope)
@@ -154,7 +260,7 @@ int main(int argc, char **argv)
                                 "vkEnumerateInstanceLayerProperties");
         CHECK(version && extensions && layers);
         CHECK(version(&value) == VK_SUCCESS && value == VK_API_VERSION_1_0);
-        CHECK(extensions(nullptr, &value, nullptr) == VK_SUCCESS && value == 2);
+        CHECK(extensions(nullptr, &value, nullptr) == VK_SUCCESS && value == 3);
         CHECK(extensions("missing", &value, nullptr) == VK_ERROR_LAYER_NOT_PRESENT);
         VkExtensionProperties extension{};
         value = 0;
@@ -163,14 +269,16 @@ int main(int argc, char **argv)
         CHECK(extensions(nullptr, &value, &extension) == VK_INCOMPLETE && value == 1);
         CHECK(std::strcmp(extension.extensionName,
                           VK_KHR_GET_PHYSICAL_DEVICE_PROPERTIES_2_EXTENSION_NAME) == 0);
-        VkExtensionProperties extension_list[2]{};
-        value = 2;
-        CHECK(extensions(nullptr, &value, extension_list) == VK_SUCCESS && value == 2);
+        VkExtensionProperties extension_list[3]{};
+        value = 3;
+        CHECK(extensions(nullptr, &value, extension_list) == VK_SUCCESS && value == 3);
         CHECK(std::strcmp(extension_list[0].extensionName,
                           VK_KHR_GET_PHYSICAL_DEVICE_PROPERTIES_2_EXTENSION_NAME) == 0);
         CHECK(extension_list[0].specVersion == VK_KHR_GET_PHYSICAL_DEVICE_PROPERTIES_2_SPEC_VERSION);
         CHECK(std::strcmp(extension_list[1].extensionName,
                           VK_KHR_DEVICE_GROUP_CREATION_EXTENSION_NAME) == 0);
+        CHECK(std::strcmp(extension_list[2].extensionName, VK_EXT_DEBUG_REPORT_EXTENSION_NAME) == 0);
+        CHECK(extension_list[2].specVersion == VK_EXT_DEBUG_REPORT_SPEC_VERSION);
         value = 1;
         CHECK(layers(&value, nullptr) == VK_SUCCESS && value == 0);
         for (uint32_t version_request : {
@@ -412,6 +520,146 @@ int main(int argc, char **argv)
         CHECK(create(&info, nullptr, &instance) == VK_SUCCESS && instance);
         destroy(instance, nullptr);
         destroy(nullptr, nullptr);
+
+        DebugReportTrace trace{};
+        const char *debug_extension = VK_EXT_DEBUG_REPORT_EXTENSION_NAME;
+        info.enabledExtensionCount = 1;
+        info.ppEnabledExtensionNames = &debug_extension;
+        VkDebugReportCallbackCreateInfoEXT lifecycle{};
+        lifecycle.sType = VK_STRUCTURE_TYPE_DEBUG_REPORT_CALLBACK_CREATE_INFO_EXT;
+        lifecycle.flags = VK_DEBUG_REPORT_INFORMATION_BIT_EXT;
+        lifecycle.pfnCallback = trace_debug_report;
+        lifecycle.pUserData = &trace;
+        info.pNext = &lifecycle;
+        CHECK(create(&info, nullptr, &instance) == VK_SUCCESS && instance && trace.calls == 1);
+        CHECK(trace.type == VK_DEBUG_REPORT_OBJECT_TYPE_UNKNOWN_EXT && trace.object == 0 &&
+              std::strcmp(trace.layer, "OSVGPU") == 0 &&
+              std::strcmp(trace.message, "instance created") == 0);
+        const auto create_report = GET(vkCreateDebugReportCallbackEXT, instance,
+                                       "vkCreateDebugReportCallbackEXT");
+        const auto destroy_report = GET(vkDestroyDebugReportCallbackEXT, instance,
+                                        "vkDestroyDebugReportCallbackEXT");
+        const auto report_message = GET(vkDebugReportMessageEXT, instance,
+                                        "vkDebugReportMessageEXT");
+        CHECK(create_report && destroy_report && report_message);
+        const unsigned lifecycle_calls_after_create = trace.calls;
+        report_message(instance, VK_DEBUG_REPORT_INFORMATION_BIT_EXT,
+            VK_DEBUG_REPORT_OBJECT_TYPE_UNKNOWN_EXT, 0, 0, 0, "outside-lifecycle",
+            "pNext callback is not persistent");
+        CHECK(trace.calls == lifecycle_calls_after_create);
+        VkDebugReportCallbackCreateInfoEXT callback_info{};
+        callback_info.sType = VK_STRUCTURE_TYPE_DEBUG_REPORT_CALLBACK_CREATE_INFO_EXT;
+        callback_info.flags = VK_DEBUG_REPORT_WARNING_BIT_EXT;
+        callback_info.pfnCallback = trace_debug_report;
+        callback_info.pUserData = &trace;
+        VkDebugReportCallbackEXT callback{};
+        CHECK(create_report(instance, nullptr, nullptr, &callback) ==
+              VK_ERROR_INITIALIZATION_FAILED && !callback);
+        CHECK(create_report(instance, &callback_info, nullptr, nullptr) ==
+              VK_ERROR_INITIALIZATION_FAILED);
+        callback_info.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO;
+        CHECK(create_report(instance, &callback_info, nullptr, &callback) ==
+              VK_ERROR_INITIALIZATION_FAILED && !callback);
+        callback_info.sType = VK_STRUCTURE_TYPE_DEBUG_REPORT_CALLBACK_CREATE_INFO_EXT;
+        callback_info.pfnCallback = nullptr;
+        CHECK(create_report(instance, &callback_info, nullptr, &callback) ==
+              VK_ERROR_INITIALIZATION_FAILED && !callback);
+        callback_info.pfnCallback = trace_debug_report;
+        VkAllocationCallbacks debug_allocator{};
+        debug_allocator.pUserData = &trace;
+        debug_allocator.pfnAllocation = allocate_debug;
+        debug_allocator.pfnReallocation = reallocate_debug;
+        debug_allocator.pfnFree = free_debug;
+        CHECK(create_report(instance, &callback_info, &debug_allocator, &callback) == VK_SUCCESS &&
+              callback && trace.allocated == 1 && trace.scope == VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
+#if defined(OSVGPU_DEBUG_REPORT_FIXTURE) && !defined(_WIN32)
+        const auto dispatch_report = reinterpret_cast<PFN_osvgpu_fixture_debug_report>(
+            report_message);
+        CHECK(dispatch_report);
+        const unsigned before_filtered = trace.calls;
+        dispatch_report(instance, VK_DEBUG_REPORT_DEBUG_BIT_EXT,
+            VK_DEBUG_REPORT_OBJECT_TYPE_BUFFER_EXT, 0x1234, 0x5678, -9, "layer", "filtered");
+        CHECK(trace.calls == before_filtered);
+        dispatch_report(instance, VK_DEBUG_REPORT_WARNING_BIT_EXT | VK_DEBUG_REPORT_ERROR_BIT_EXT,
+            VK_DEBUG_REPORT_OBJECT_TYPE_BUFFER_EXT, 0x1234, 0x5678, -9, "layer", "forwarded");
+        CHECK(trace.calls == before_filtered + 1 &&
+#if defined(OSVGPU_DEBUG_REPORT_FIXTURE) && !defined(_WIN32)
+              trace.callback_thread == std::this_thread::get_id() &&
+#endif
+              trace.flags == (VK_DEBUG_REPORT_WARNING_BIT_EXT | VK_DEBUG_REPORT_ERROR_BIT_EXT) &&
+              trace.type == VK_DEBUG_REPORT_OBJECT_TYPE_BUFFER_EXT && trace.object == 0x1234 &&
+              trace.location == 0x5678 && trace.code == -9 && trace.user == &trace &&
+              std::strcmp(trace.layer, "layer") == 0 &&
+              std::strcmp(trace.message, "forwarded") == 0);
+        ConcurrentDebugTrace concurrent{};
+        VkDebugReportCallbackCreateInfoEXT overlap_info{};
+        overlap_info.sType = VK_STRUCTURE_TYPE_DEBUG_REPORT_CALLBACK_CREATE_INFO_EXT;
+        overlap_info.flags = VK_DEBUG_REPORT_DEBUG_BIT_EXT;
+        overlap_info.pfnCallback = overlap_debug_report;
+        overlap_info.pUserData = &concurrent;
+        VkDebugReportCallbackEXT overlap_callback{};
+        CHECK(create_report(instance, &overlap_info, nullptr, &overlap_callback) == VK_SUCCESS);
+        DebugReportSubmit first{dispatch_report, instance, &concurrent, 0};
+        DebugReportSubmit second{dispatch_report, instance, &concurrent, 1};
+        std::thread first_submit(submit_debug_report, &first);
+        std::thread second_submit(submit_debug_report, &second);
+        first_submit.join(); second_submit.join();
+        const bool callbacks_match_submit_threads =
+            (concurrent.callback_threads[0] == concurrent.submit_threads[0] &&
+             concurrent.callback_threads[1] == concurrent.submit_threads[1]) ||
+            (concurrent.callback_threads[0] == concurrent.submit_threads[1] &&
+             concurrent.callback_threads[1] == concurrent.submit_threads[0]);
+        CHECK(concurrent.entered == 2 && concurrent.overlap && !concurrent.timed_out &&
+              callbacks_match_submit_threads && trace.calls == before_filtered + 1);
+        destroy_report(instance, overlap_callback, nullptr);
+#endif
+        VkDebugReportCallbackCreateInfoEXT ignored{};
+        ignored.sType = VK_STRUCTURE_TYPE_DEBUG_REPORT_CALLBACK_CREATE_INFO_EXT;
+        ignored.flags = 0;
+        ignored.pfnCallback = trace_debug_report;
+        ignored.pUserData = &trace;
+        VkDebugReportCallbackEXT ignored_callback{};
+        CHECK(create_report(instance, &ignored, nullptr, &ignored_callback) == VK_SUCCESS &&
+              ignored_callback);
+        destroy_report(instance, callback, nullptr);
+        CHECK(trace.freed == 1);
+        destroy_report(instance, ignored_callback, nullptr);
+        callback_info.flags = 0x80000000u;
+        CHECK(create_report(instance, &callback_info, nullptr, &callback) ==
+              VK_ERROR_INITIALIZATION_FAILED && !callback);
+        callback_info.flags = VK_DEBUG_REPORT_WARNING_BIT_EXT;
+        debug_allocator.pfnReallocation = nullptr;
+        CHECK(create_report(instance, &callback_info, &debug_allocator, &callback) ==
+              VK_ERROR_INITIALIZATION_FAILED && !callback);
+        debug_allocator.pfnReallocation = reallocate_debug;
+        trace.fail = true;
+        CHECK(create_report(instance, &callback_info, &debug_allocator, &callback) ==
+              VK_ERROR_OUT_OF_HOST_MEMORY && !callback);
+        trace.fail = false;
+        CHECK(create_report(instance, &callback_info, &debug_allocator, &callback) == VK_SUCCESS &&
+              callback);
+        const unsigned before_instance_destroy = trace.calls;
+        destroy(instance, nullptr);
+        CHECK(trace.calls == before_instance_destroy + 1 &&
+              std::strcmp(trace.message, "instance destroyed") == 0 &&
+              trace.freed == 2);
+
+        info.pNext = &lifecycle;
+        info.enabledExtensionCount = 0;
+        info.ppEnabledExtensionNames = nullptr;
+        CHECK(create(&info, nullptr, &instance) == VK_ERROR_EXTENSION_NOT_PRESENT && !instance);
+        info.enabledExtensionCount = 1;
+        info.ppEnabledExtensionNames = &debug_extension;
+        VkDebugReportCallbackCreateInfoEXT duplicate_lifecycle = lifecycle;
+        lifecycle.pNext = &duplicate_lifecycle;
+        CHECK(create(&info, nullptr, &instance) == VK_ERROR_INITIALIZATION_FAILED && !instance);
+        lifecycle.pNext = nullptr;
+        info.pNext = nullptr;
+        info.enabledExtensionCount = 0;
+        info.ppEnabledExtensionNames = nullptr;
+        CHECK(create(&info, nullptr, &instance) == VK_SUCCESS && instance);
+        CHECK(!GET(vkCreateDebugReportCallbackEXT, instance, "vkCreateDebugReportCallbackEXT"));
+        destroy(instance, nullptr);
     }
     std::printf("%s Vulkan instance/dispatch replay passed\n", argv[1]);
 }

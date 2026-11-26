@@ -23,13 +23,97 @@
 #include <cstddef>
 #include <cstring>
 #include <atomic>
+#include <mutex>
+#include <condition_variable>
 #include <limits>
 #include <new>
+
+class osvgpu_recursive_mutex {
+#ifdef _WIN32
+    CRITICAL_SECTION mutex_;
+#else
+    std::recursive_mutex mutex_;
+#endif
+public:
+    osvgpu_recursive_mutex()
+    {
+#ifdef _WIN32
+        InitializeCriticalSection(&mutex_);
+#endif
+    }
+    ~osvgpu_recursive_mutex()
+    {
+#ifdef _WIN32
+        DeleteCriticalSection(&mutex_);
+#endif
+    }
+    void lock()
+    {
+#ifdef _WIN32
+        EnterCriticalSection(&mutex_);
+#else
+        mutex_.lock();
+#endif
+    }
+    void unlock()
+    {
+#ifdef _WIN32
+        LeaveCriticalSection(&mutex_);
+#else
+        mutex_.unlock();
+#endif
+    }
+#ifdef _WIN32
+    CRITICAL_SECTION *native_handle() { return &mutex_; }
+#endif
+};
+
+class osvgpu_condition_variable {
+#ifdef _WIN32
+    CONDITION_VARIABLE condition_;
+#else
+    std::condition_variable_any condition_;
+#endif
+public:
+    osvgpu_condition_variable()
+    {
+#ifdef _WIN32
+        InitializeConditionVariable(&condition_);
+#endif
+    }
+    void wait(std::unique_lock<osvgpu_recursive_mutex> &guard)
+    {
+#ifdef _WIN32
+        SleepConditionVariableCS(&condition_, guard.mutex()->native_handle(), INFINITE);
+#else
+        condition_.wait(guard);
+#endif
+    }
+    void notify_all()
+    {
+#ifdef _WIN32
+        WakeAllConditionVariable(&condition_);
+#else
+        condition_.notify_all();
+#endif
+    }
+};
 
 struct VkInstance_T;
 struct VkDebugUtilsMessengerEXT_T;
 struct VkInstanceDebugUtilsCallback_T;
 struct VkDescriptorPool_T;
+struct VkDebugReportCallbackEXT_T {
+    VkDebugReportCallbackEXT_T *next;
+    VkInstance_T *instance;
+    VkAllocationCallbacks allocator;
+    VkDebugReportFlagsEXT flags;
+    PFN_vkDebugReportCallbackEXT callback;
+    void *user_data;
+    bool lifecycle;
+    unsigned active;
+    uint64_t id;
+};
 struct VkPhysicalDevice_T {
     VK_LOADER_DATA loader;
     VkInstance_T *instance;
@@ -69,6 +153,12 @@ struct VkInstance_T {
     uint64_t factory_scan_generation;
     SRWLOCK discovery_lock;
 #endif
+    bool debug_report_enabled;
+    osvgpu_recursive_mutex debug_report_mutex;
+    osvgpu_condition_variable debug_report_changed;
+    VkDebugReportCallbackEXT_T *debug_report_callbacks;
+    VkDebugReportCallbackEXT_T lifecycle_callback;
+    uint64_t next_debug_report_id;
 };
 struct VkDebugUtilsMessengerEXT_T {
     VkInstance_T *owner;
@@ -81,6 +171,32 @@ struct VkInstanceDebugUtilsCallback_T {
     VkInstanceDebugUtilsCallback_T *next;
     VkDebugUtilsMessengerCreateInfoEXT create_info;
 };
+
+static void dispatch_debug_report_message(VkInstance, VkDebugReportFlagsEXT,
+    VkDebugReportObjectTypeEXT, uint64_t, size_t, int32_t, const char *, const char *);
+static void invoke_debug_report_callback(PFN_vkDebugReportCallbackEXT,
+    VkDebugReportFlagsEXT, VkDebugReportObjectTypeEXT, uint64_t, size_t, int32_t,
+    const char *, const char *, void *);
+
+#if defined(OSVGPU_DEBUG_REPORT_FIXTURE)
+static std::atomic<uint32_t> debug_report_fixture_callback_creations{0};
+static std::atomic<uint32_t> debug_report_fixture_message_entries{0};
+static std::atomic<uint32_t> debug_report_fixture_callback_invocations{0};
+extern "C" ICD_EXPORT void osvgpu_vulkan_fixture_reset_debug_report_counters(void)
+{
+    debug_report_fixture_callback_creations.store(0);
+    debug_report_fixture_message_entries.store(0);
+    debug_report_fixture_callback_invocations.store(0);
+}
+extern "C" ICD_EXPORT void osvgpu_vulkan_fixture_get_debug_report_counters(
+    uint32_t *creations, uint32_t *messages, uint32_t *invocations)
+{
+    if (creations) *creations = debug_report_fixture_callback_creations.load();
+    if (messages) *messages = debug_report_fixture_message_entries.load();
+    if (invocations) *invocations = debug_report_fixture_callback_invocations.load();
+}
+#endif
+
 
 static bool owns_physical(VkPhysicalDevice physical)
 {
@@ -516,7 +632,6 @@ static void free_vulkan_array(T *array, const VkAllocationCallbacks &allocator)
     if (allocator.pfnFree) allocator.pfnFree(allocator.pUserData, array);
     else std::free(array);
 }
-
 static void unlink_memory(VkDevice device, VkDeviceMemory memory)
 {
     if (!device || !memory) return;
@@ -702,17 +817,31 @@ static VKAPI_ATTR VkResult VKAPI_CALL enumerate_instance_extensions(
     // The implementation has no production source for Vulkan's stable
     // per-adapter deviceUUID yet. Keep the three extensions unavailable
     // until that identity can be obtained and validated across reboots.
+#ifdef OSVGPU_DEBUG_REPORT_MUTED_FIXTURE
     constexpr uint32_t extension_count = 2;
+#else
+    constexpr uint32_t extension_count = 3;
+#endif
     if (!out) {
         *count = extension_count;
         return VK_SUCCESS;
     }
     static const char *const names[extension_count] = {
         VK_KHR_GET_PHYSICAL_DEVICE_PROPERTIES_2_EXTENSION_NAME,
-        VK_KHR_DEVICE_GROUP_CREATION_EXTENSION_NAME};
+        VK_KHR_DEVICE_GROUP_CREATION_EXTENSION_NAME,
+#ifndef OSVGPU_DEBUG_REPORT_MUTED_FIXTURE
+        VK_EXT_DEBUG_REPORT_EXTENSION_NAME};
+#else
+        };
+#endif
     static const uint32_t versions[extension_count] = {
         VK_KHR_GET_PHYSICAL_DEVICE_PROPERTIES_2_SPEC_VERSION,
-        VK_KHR_DEVICE_GROUP_CREATION_SPEC_VERSION};
+        VK_KHR_DEVICE_GROUP_CREATION_SPEC_VERSION,
+#ifndef OSVGPU_DEBUG_REPORT_MUTED_FIXTURE
+        VK_EXT_DEBUG_REPORT_SPEC_VERSION};
+#else
+        };
+#endif
     const uint32_t capacity = *count;
     const uint32_t written = capacity < extension_count ? capacity : extension_count;
     for (uint32_t i = 0; i < written; ++i) {
@@ -1425,6 +1554,7 @@ static VkResult create_instance_internal(const VkInstanceCreateInfo *info,
     const VkAllocationCallbacks *allocator, VkInstance *out,
     bool fixture_enable_debug_utils)
 {
+    bool debug_report_enabled = false;
     if (!out) return VK_ERROR_INITIALIZATION_FAILED;
     *out = VK_NULL_HANDLE;
     if (!info || info->sType != VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO ||
@@ -1448,6 +1578,10 @@ static VkResult create_instance_internal(const VkInstanceCreateInfo *info,
         if (!info->ppEnabledExtensionNames || !info->ppEnabledExtensionNames[i])
             return VK_ERROR_EXTENSION_NOT_PRESENT;
         const char *name = info->ppEnabledExtensionNames[i];
+        if (!std::strcmp(name, VK_EXT_DEBUG_REPORT_EXTENSION_NAME)) {
+            debug_report_enabled = true;
+            continue;
+        }
         if (!std::strcmp(name, VK_KHR_GET_PHYSICAL_DEVICE_PROPERTIES_2_EXTENSION_NAME))
             properties2_enabled = true;
         else if (!std::strcmp(name, VK_KHR_DEVICE_GROUP_CREATION_EXTENSION_NAME))
@@ -1474,12 +1608,25 @@ static VkResult create_instance_internal(const VkInstanceCreateInfo *info,
     if (info->flags)
         return VK_ERROR_INITIALIZATION_FAILED;
 
+    const VkDebugReportCallbackCreateInfoEXT *lifecycle_info = nullptr;
     for (auto *chain = static_cast<const VkBaseInStructure *>(info->pNext); chain;
          chain = chain->pNext) {
         if (chain->sType == VK_STRUCTURE_TYPE_DEBUG_UTILS_MESSENGER_CREATE_INFO_EXT &&
             (!debug_utils_enabled || !valid_debug_utils_create_info(
                 reinterpret_cast<const VkDebugUtilsMessengerCreateInfoEXT *>(chain))))
             return VK_ERROR_INITIALIZATION_FAILED;
+        if (chain->sType == VK_STRUCTURE_TYPE_DEBUG_REPORT_CALLBACK_CREATE_INFO_EXT) {
+            constexpr VkDebugReportFlagsEXT valid = VK_DEBUG_REPORT_INFORMATION_BIT_EXT |
+                VK_DEBUG_REPORT_WARNING_BIT_EXT | VK_DEBUG_REPORT_PERFORMANCE_WARNING_BIT_EXT |
+                VK_DEBUG_REPORT_ERROR_BIT_EXT | VK_DEBUG_REPORT_DEBUG_BIT_EXT;
+            if (!debug_report_enabled)
+                return VK_ERROR_EXTENSION_NOT_PRESENT;
+            const auto *report_info = reinterpret_cast<
+                const VkDebugReportCallbackCreateInfoEXT *>(chain);
+            if (lifecycle_info || !report_info->pfnCallback || (report_info->flags & ~valid))
+                return VK_ERROR_INITIALIZATION_FAILED;
+            lifecycle_info = report_info;
+        }
     }
 
     void *storage = allocator
@@ -1502,6 +1649,14 @@ static VkResult create_instance_internal(const VkInstanceCreateInfo *info,
     instance->external_semaphore_capabilities_enabled = external_semaphore_capabilities_enabled;
     if (allocator)
         instance->allocator = *allocator;
+    instance->debug_report_enabled = debug_report_enabled;
+    if (lifecycle_info) {
+        instance->lifecycle_callback.instance = instance;
+        instance->lifecycle_callback.flags = lifecycle_info->flags;
+        instance->lifecycle_callback.callback = lifecycle_info->pfnCallback;
+        instance->lifecycle_callback.user_data = lifecycle_info->pUserData;
+        instance->lifecycle_callback.lifecycle = true;
+    }
     auto **callback_link = &instance->instance_debug_utils_callbacks;
     for (auto *chain = static_cast<const VkBaseInStructure *>(info->pNext); chain;
          chain = chain->pNext) {
@@ -1542,6 +1697,11 @@ static VkResult create_instance_internal(const VkInstanceCreateInfo *info,
         dispatch_instance_debug_utils_lifecycle(instance,
             VK_DEBUG_UTILS_MESSAGE_SEVERITY_INFO_BIT_EXT,
             "OSVGPU-INSTANCE-CREATED", 1, "Vulkan instance created");
+    if (lifecycle_info && (lifecycle_info->flags & VK_DEBUG_REPORT_INFORMATION_BIT_EXT))
+        invoke_debug_report_callback(instance->lifecycle_callback.callback,
+            VK_DEBUG_REPORT_INFORMATION_BIT_EXT,
+            VK_DEBUG_REPORT_OBJECT_TYPE_UNKNOWN_EXT, uint64_t{0},
+            0, 0, "OSVGPU", "instance created", instance->lifecycle_callback.user_data);
     *out = instance;
     return VK_SUCCESS;
 }
@@ -1568,6 +1728,12 @@ static VKAPI_ATTR void VKAPI_CALL destroy_instance(VkInstance instance, const Vk
         dispatch_instance_debug_utils_lifecycle(instance,
             VK_DEBUG_UTILS_MESSAGE_SEVERITY_INFO_BIT_EXT,
             "OSVGPU-INSTANCE-DESTROYED", 2, "Vulkan instance is being destroyed");
+    if (instance->lifecycle_callback.callback &&
+        (instance->lifecycle_callback.flags & VK_DEBUG_REPORT_INFORMATION_BIT_EXT))
+        invoke_debug_report_callback(instance->lifecycle_callback.callback,
+            VK_DEBUG_REPORT_INFORMATION_BIT_EXT,
+            VK_DEBUG_REPORT_OBJECT_TYPE_UNKNOWN_EXT, uint64_t{0},
+            0, 0, "OSVGPU", "instance destroyed", instance->lifecycle_callback.user_data);
     while (instance->debug_utils_messengers) {
         auto *messenger = instance->debug_utils_messengers;
         instance->debug_utils_messengers = messenger->next;
@@ -1578,6 +1744,21 @@ static VKAPI_ATTR void VKAPI_CALL destroy_instance(VkInstance instance, const Vk
         auto *callback = instance->instance_debug_utils_callbacks;
         instance->instance_debug_utils_callbacks = callback->next;
         free_vulkan_object(callback, instance->allocator);
+    }
+    {
+        std::unique_lock<osvgpu_recursive_mutex> guard(instance->debug_report_mutex);
+        auto *callback = instance->debug_report_callbacks;
+        instance->debug_report_callbacks = nullptr;
+        while (callback) {
+            auto *next = callback->next;
+            while (callback->active)
+                instance->debug_report_changed.wait(guard);
+            const VkAllocationCallbacks stored = callback->allocator;
+            callback->~VkDebugReportCallbackEXT_T();
+            if (stored.pfnFree) stored.pfnFree(stored.pUserData, callback);
+            else std::free(callback);
+            callback = next;
+        }
     }
 #ifdef _WIN32
     AcquireSRWLockExclusive(&instance->discovery_lock);
@@ -1601,6 +1782,153 @@ static VKAPI_ATTR void VKAPI_CALL destroy_instance(VkInstance instance, const Vk
     else
         std::free(instance);
 }
+
+[[maybe_unused]] static VKAPI_ATTR VkResult VKAPI_CALL create_debug_report_callback(
+    VkInstance instance, const VkDebugReportCallbackCreateInfoEXT *info,
+    const VkAllocationCallbacks *allocator, VkDebugReportCallbackEXT *out)
+{
+    if (!out) return VK_ERROR_INITIALIZATION_FAILED;
+    *out = VK_NULL_HANDLE;
+    if (!instance || !instance->debug_report_enabled) return VK_ERROR_EXTENSION_NOT_PRESENT;
+    constexpr VkDebugReportFlagsEXT valid = VK_DEBUG_REPORT_INFORMATION_BIT_EXT |
+        VK_DEBUG_REPORT_WARNING_BIT_EXT | VK_DEBUG_REPORT_PERFORMANCE_WARNING_BIT_EXT |
+        VK_DEBUG_REPORT_ERROR_BIT_EXT | VK_DEBUG_REPORT_DEBUG_BIT_EXT;
+    if (!info || info->sType != VK_STRUCTURE_TYPE_DEBUG_REPORT_CALLBACK_CREATE_INFO_EXT ||
+        info->pNext || !info->pfnCallback || (info->flags & ~valid))
+        return VK_ERROR_INITIALIZATION_FAILED;
+    if (allocator && (!allocator->pfnAllocation || !allocator->pfnReallocation || !allocator->pfnFree))
+        return VK_ERROR_INITIALIZATION_FAILED;
+    void *storage = allocator
+        ? allocator->pfnAllocation(allocator->pUserData, sizeof(VkDebugReportCallbackEXT_T),
+              alignof(VkDebugReportCallbackEXT_T), VK_SYSTEM_ALLOCATION_SCOPE_OBJECT)
+        : std::malloc(sizeof(VkDebugReportCallbackEXT_T));
+    if (!storage) return VK_ERROR_OUT_OF_HOST_MEMORY;
+    auto *callback = new (storage) VkDebugReportCallbackEXT_T{};
+    callback->instance = instance;
+    if (allocator) callback->allocator = *allocator;
+    callback->flags = info->flags;
+    callback->callback = info->pfnCallback;
+    callback->user_data = info->pUserData;
+    {
+        std::lock_guard<osvgpu_recursive_mutex> guard(instance->debug_report_mutex);
+        callback->id = ++instance->next_debug_report_id;
+        callback->next = instance->debug_report_callbacks;
+        instance->debug_report_callbacks = callback;
+    }
+#if defined(OSVGPU_DEBUG_REPORT_FIXTURE)
+    debug_report_fixture_callback_creations.fetch_add(1);
+#endif
+    *out = callback;
+    return VK_SUCCESS;
+}
+
+[[maybe_unused]] static VKAPI_ATTR void VKAPI_CALL destroy_debug_report_callback(
+    VkInstance instance, VkDebugReportCallbackEXT handle, const VkAllocationCallbacks *)
+{
+    if (!instance || !handle || !instance->debug_report_enabled) return;
+    auto *callback = reinterpret_cast<VkDebugReportCallbackEXT_T *>(handle);
+    {
+        std::unique_lock<osvgpu_recursive_mutex> guard(instance->debug_report_mutex);
+        auto **link = &instance->debug_report_callbacks;
+        while (*link && *link != callback) link = &(*link)->next;
+        if (!*link || callback->instance != instance || callback->lifecycle) return;
+        *link = callback->next;
+        while (callback->active)
+            instance->debug_report_changed.wait(guard);
+    }
+    const VkAllocationCallbacks stored = callback->allocator;
+    callback->~VkDebugReportCallbackEXT_T();
+    if (stored.pfnFree) stored.pfnFree(stored.pUserData, callback);
+    else std::free(callback);
+}
+
+[[maybe_unused]] static void dispatch_debug_report_message(
+    VkInstance instance, VkDebugReportFlagsEXT flags, VkDebugReportObjectTypeEXT object_type,
+    uint64_t object, size_t location, int32_t message_code, const char *layer_prefix,
+    const char *message)
+{
+    if (!instance || !instance->debug_report_enabled || !flags) return;
+    uint64_t last_id = 0;
+    uint64_t last_visible_id;
+    {
+        std::lock_guard<osvgpu_recursive_mutex> guard(instance->debug_report_mutex);
+        last_visible_id = instance->next_debug_report_id;
+    }
+    for (;;) {
+        VkDebugReportCallbackEXT_T *selected = nullptr;
+        PFN_vkDebugReportCallbackEXT callback_fn = nullptr;
+        void *user_data = nullptr;
+        uint64_t selected_id = 0;
+        {
+            std::lock_guard<osvgpu_recursive_mutex> guard(instance->debug_report_mutex);
+            for (auto *callback = instance->debug_report_callbacks; callback;
+                 callback = callback->next) {
+                if (callback->id > last_id && callback->id <= last_visible_id &&
+                    (callback->flags & flags) &&
+                    (!selected || callback->id < selected->id))
+                    selected = callback;
+            }
+            if (!selected)
+                break;
+            ++selected->active;
+            selected_id = selected->id;
+            callback_fn = selected->callback;
+            user_data = selected->user_data;
+        }
+        invoke_debug_report_callback(callback_fn, flags, object_type, object, location,
+            message_code, layer_prefix, message, user_data);
+        {
+            std::lock_guard<osvgpu_recursive_mutex> guard(instance->debug_report_mutex);
+            --selected->active;
+            instance->debug_report_changed.notify_all();
+        }
+        last_id = selected_id;
+    }
+}
+
+static void invoke_debug_report_callback(PFN_vkDebugReportCallbackEXT callback_fn,
+    VkDebugReportFlagsEXT flags, VkDebugReportObjectTypeEXT object_type, uint64_t object,
+    size_t location, int32_t message_code, const char *layer_prefix,
+    const char *message, void *user_data)
+{
+#if defined(OSVGPU_DEBUG_REPORT_FIXTURE)
+    debug_report_fixture_callback_invocations.fetch_add(1);
+#endif
+    callback_fn(flags, object_type, object, location, message_code,
+                layer_prefix, message, user_data);
+}
+
+[[maybe_unused]] static VKAPI_ATTR void VKAPI_CALL debug_report_message(
+    VkInstance instance, VkDebugReportFlagsEXT flags, VkDebugReportObjectTypeEXT object_type,
+    uint64_t object, size_t location, int32_t message_code, const char *layer_prefix,
+    const char *message)
+{
+    if (!instance)
+        return;
+#if defined(OSVGPU_DEBUG_REPORT_FIXTURE)
+    if (instance->debug_report_enabled)
+        debug_report_fixture_message_entries.fetch_add(1);
+#endif
+    // Khronos' loader registers the application's callback locally and with
+    // each ICD, then forwards vkDebugReportMessageEXT to ICDs and invokes its
+    // local registry. This ICD ABI carries no routing discriminator, so a
+    // forwarded submit can reach both registrations. Keep driver dispatch
+    // intact; do not guess the origin or suppress driver-origin reports.
+    dispatch_debug_report_message(instance, flags, object_type, object, location,
+                                  message_code, layer_prefix, message);
+}
+
+#if defined(OSVGPU_DEBUG_REPORT_FIXTURE) || (defined(_WIN32) && defined(OSVGPU_WDDM_FIXTURE))
+extern "C" ICD_EXPORT void osvgpu_vulkan_fixture_debug_report(
+    VkInstance instance, VkDebugReportFlagsEXT flags, VkDebugReportObjectTypeEXT object_type,
+    uint64_t object, size_t location, int32_t message_code, const char *layer_prefix,
+    const char *message)
+{
+    dispatch_debug_report_message(instance, flags, object_type, object, location,
+                                  message_code, layer_prefix, message);
+}
+#endif
+
 
 #if defined(OSVGPU_WDDM_FIXTURE) || defined(OSVGPU_ENABLE_PUBLIC_WDDM_DISCOVERY)
 static VkResult discover_instance_adapters(VkInstance instance);
@@ -6295,6 +6623,13 @@ vk_icdGetInstanceProcAddr(VkInstance instance, const char *name)
 
     PROC(vkGetInstanceProcAddr, vk_icdGetInstanceProcAddr);
     PROC(vkDestroyInstance, destroy_instance);
+#if !defined(OSVGPU_DEBUG_REPORT_MUTED_FIXTURE)
+    if (instance->debug_report_enabled) {
+        PROC(vkCreateDebugReportCallbackEXT, create_debug_report_callback);
+        PROC(vkDestroyDebugReportCallbackEXT, destroy_debug_report_callback);
+        PROC(vkDebugReportMessageEXT, debug_report_message);
+    }
+#endif
     PROC(vkEnumeratePhysicalDevices, enumerate_physical_devices);
     if (instance->device_group_creation_enabled)
         PROC(vkEnumeratePhysicalDeviceGroupsKHR, enumerate_physical_device_groups);

@@ -4420,12 +4420,207 @@ static DWORD WINAPI submit_debug_utils_messages_from_thread(void *context)
     return 0;
 }
 
+struct debug_report_capture {
+    unsigned calls;
+    VkDebugReportFlagsEXT flags;
+    VkDebugReportObjectTypeEXT object_type;
+    uint64_t object;
+    size_t location;
+    int32_t message_code;
+    const char *layer_prefix;
+    const char *message;
+};
+static VKAPI_ATTR VkBool32 VKAPI_CALL capture_debug_report(VkDebugReportFlagsEXT flags,
+    VkDebugReportObjectTypeEXT object_type, uint64_t object, size_t location,
+    int32_t message_code, const char *layer_prefix, const char *message, void *user)
+{
+    auto &capture = *static_cast<debug_report_capture *>(user);
+    ++capture.calls;
+    capture.flags = flags;
+    capture.object_type = object_type;
+    capture.object = object;
+    capture.location = location;
+    capture.message_code = message_code;
+    capture.layer_prefix = layer_prefix;
+    capture.message = message;
+    return VK_FALSE;
+}
+struct debug_report_overlap {
+    HANDLE rendezvous;
+    volatile LONG entered;
+    volatile LONG failures;
+    DWORD submit_threads[2];
+    DWORD callback_threads[2];
+};
+struct debug_report_submit {
+    VkInstance instance;
+    PFN_vkDebugReportMessageEXT message;
+    debug_report_overlap *overlap;
+    unsigned slot;
+};
+static VKAPI_ATTR VkBool32 VKAPI_CALL overlap_debug_report(VkDebugReportFlagsEXT,
+    VkDebugReportObjectTypeEXT, uint64_t, size_t, int32_t, const char *, const char *,
+    void *user)
+{
+    auto &overlap = *static_cast<debug_report_overlap *>(user);
+    const LONG entered = InterlockedIncrement(&overlap.entered);
+    if (entered > 0 && entered <= 2)
+        overlap.callback_threads[entered - 1] = GetCurrentThreadId();
+    if (entered == 2) SetEvent(overlap.rendezvous);
+    if (WaitForSingleObject(overlap.rendezvous, 2000) != WAIT_OBJECT_0)
+        InterlockedIncrement(&overlap.failures);
+    return VK_FALSE;
+}
+static DWORD WINAPI submit_debug_report(void *context)
+{
+    auto &submit = *static_cast<debug_report_submit *>(context);
+    submit.overlap->submit_threads[submit.slot] = GetCurrentThreadId();
+    submit.message(submit.instance, VK_DEBUG_REPORT_WARNING_BIT_EXT,
+        VK_DEBUG_REPORT_OBJECT_TYPE_INSTANCE_EXT, 0, 0, 0, "concurrency", "overlap");
+    return 0;
+}
+
+extern "C" void osvgpu_vulkan_fixture_debug_report(VkInstance, VkDebugReportFlagsEXT,
+    VkDebugReportObjectTypeEXT, uint64_t, size_t, int32_t, const char *, const char *);
+
+static void test_debug_report_discovery_fixture(PFN_vkGetInstanceProcAddr gipa,
+    void (WINAPI *set_backend)(VkInstance, const osvgpu_vulkan_discovery_backend *))
+{
+    const auto create = reinterpret_cast<PFN_vkCreateInstance>(
+        gipa(VK_NULL_HANDLE, "vkCreateInstance"));
+    const char *extensions[] = {VK_EXT_DEBUG_REPORT_EXTENSION_NAME};
+    VkInstanceCreateInfo info{};
+    info.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
+    info.enabledExtensionCount = 1;
+    info.ppEnabledExtensionNames = extensions;
+    VkInstance instance{};
+    assert(create && create(&info, nullptr, &instance) == VK_SUCCESS && instance);
+    set_backend(instance, &fixture_discovery_backend);
+    const auto enumerate = reinterpret_cast<PFN_vkEnumeratePhysicalDevices>(
+        gipa(instance, "vkEnumeratePhysicalDevices"));
+    assert(enumerate);
+    const uint32_t probes_before = fixture_discovery_probe_calls;
+    uint32_t discovered = 0;
+    assert(enumerate(instance, &discovered, nullptr) == VK_SUCCESS);
+    assert(fixture_discovery_probe_calls > probes_before);
+
+    const auto create_callback = reinterpret_cast<PFN_vkCreateDebugReportCallbackEXT>(
+        gipa(instance, "vkCreateDebugReportCallbackEXT"));
+    const auto destroy_callback = reinterpret_cast<PFN_vkDestroyDebugReportCallbackEXT>(
+        gipa(instance, "vkDestroyDebugReportCallbackEXT"));
+    const auto submit = reinterpret_cast<PFN_vkDebugReportMessageEXT>(
+        gipa(instance, "vkDebugReportMessageEXT"));
+    const auto destroy_instance = reinterpret_cast<PFN_vkDestroyInstance>(
+        gipa(instance, "vkDestroyInstance"));
+    assert(create_callback && destroy_callback && submit && destroy_instance);
+    debug_report_capture capture{};
+    VkDebugReportCallbackCreateInfoEXT callback_info{};
+    callback_info.sType = VK_STRUCTURE_TYPE_DEBUG_REPORT_CALLBACK_CREATE_INFO_EXT;
+    callback_info.flags = VK_DEBUG_REPORT_WARNING_BIT_EXT;
+    callback_info.pfnCallback = capture_debug_report;
+    callback_info.pUserData = &capture;
+    VkDebugReportCallbackEXT callback{};
+    assert(create_callback(instance, &callback_info, nullptr, &callback) == VK_SUCCESS && callback);
+    submit(instance, VK_DEBUG_REPORT_WARNING_BIT_EXT,
+        VK_DEBUG_REPORT_OBJECT_TYPE_INSTANCE_EXT, 0x43, 9, 10, "discovery", "combined fixture");
+    assert(capture.calls == 1 && capture.flags == VK_DEBUG_REPORT_WARNING_BIT_EXT &&
+        capture.object_type == VK_DEBUG_REPORT_OBJECT_TYPE_INSTANCE_EXT &&
+        capture.object == 0x43 && capture.location == 9 && capture.message_code == 10 &&
+        std::strcmp(capture.layer_prefix, "discovery") == 0 &&
+        std::strcmp(capture.message, "combined fixture") == 0);
+    osvgpu_vulkan_fixture_debug_report(instance, VK_DEBUG_REPORT_WARNING_BIT_EXT,
+        VK_DEBUG_REPORT_OBJECT_TYPE_INSTANCE_EXT, 0x44, 11, 12,
+        "discovery", "driver-origin");
+    assert(capture.calls == 2 && capture.object == 0x44 && capture.location == 11 &&
+        capture.message_code == 12 && std::strcmp(capture.message, "driver-origin") == 0);
+    destroy_callback(instance, callback, nullptr);
+
+    debug_report_overlap overlap{};
+    overlap.rendezvous = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    assert(overlap.rendezvous);
+    callback_info.pfnCallback = overlap_debug_report;
+    callback_info.pUserData = &overlap;
+    assert(create_callback(instance, &callback_info, nullptr, &callback) == VK_SUCCESS && callback);
+    debug_report_submit submits[2]{{instance, submit, &overlap, 0},
+        {instance, submit, &overlap, 1}};
+    HANDLE submit_threads[2]{
+        CreateThread(nullptr, 0, submit_debug_report, &submits[0], 0, nullptr),
+        CreateThread(nullptr, 0, submit_debug_report, &submits[1], 0, nullptr)};
+    assert(submit_threads[0] && submit_threads[1]);
+    assert(WaitForMultipleObjects(2, submit_threads, TRUE, 5000) == WAIT_OBJECT_0);
+    const bool callbacks_match_submit_threads =
+        (overlap.callback_threads[0] == overlap.submit_threads[0] &&
+         overlap.callback_threads[1] == overlap.submit_threads[1]) ||
+        (overlap.callback_threads[0] == overlap.submit_threads[1] &&
+         overlap.callback_threads[1] == overlap.submit_threads[0]);
+    assert(InterlockedCompareExchange(&overlap.entered, 0, 0) == 2 &&
+        InterlockedCompareExchange(&overlap.failures, 0, 0) == 0 &&
+        callbacks_match_submit_threads);
+    CloseHandle(submit_threads[0]);
+    CloseHandle(submit_threads[1]);
+    destroy_callback(instance, callback, nullptr);
+    CloseHandle(overlap.rendezvous);
+    std::puts("PASS WDDM debug-report overlap: two Windows submit threads, callback thread attribution, bounded rendezvous");
+    destroy_instance(instance, nullptr);
+    std::puts("PASS combined discovery/debug-report fixture: probe dispatch, API submit and ICD-origin payload");
+}
+
 static void test_debug_utils_lifecycle(PFN_vkGetInstanceProcAddr gipa)
 {
     assert(gipa);
     const auto create_instance_api = reinterpret_cast<PFN_vkCreateInstance>(
         gipa(VK_NULL_HANDLE, "vkCreateInstance"));
     assert(create_instance_api);
+
+    const char *mixed_extensions[] = {
+        VK_EXT_DEBUG_UTILS_EXTENSION_NAME, VK_EXT_DEBUG_REPORT_EXTENSION_NAME};
+    VkDebugReportCallbackCreateInfoEXT mixed_report{};
+    mixed_report.sType = VK_STRUCTURE_TYPE_DEBUG_REPORT_CALLBACK_CREATE_INFO_EXT;
+    mixed_report.flags = VK_DEBUG_REPORT_INFORMATION_BIT_EXT;
+    debug_report_capture report_before_utils{};
+    mixed_report.pfnCallback = capture_debug_report;
+    mixed_report.pUserData = &report_before_utils;
+    VkDebugUtilsMessengerCreateInfoEXT mixed_utils{};
+    mixed_utils.sType = VK_STRUCTURE_TYPE_DEBUG_UTILS_MESSENGER_CREATE_INFO_EXT;
+    mixed_utils.messageSeverity = VK_DEBUG_UTILS_MESSAGE_SEVERITY_INFO_BIT_EXT;
+    mixed_utils.messageType = VK_DEBUG_UTILS_MESSAGE_TYPE_GENERAL_BIT_EXT;
+    debug_utils_callback_capture utils_after_report{};
+    mixed_utils.pfnUserCallback = capture_debug_utils_message;
+    mixed_utils.pUserData = &utils_after_report;
+    VkInstanceCreateInfo mixed_info{};
+    mixed_info.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
+    mixed_info.enabledExtensionCount = 2;
+    mixed_info.ppEnabledExtensionNames = mixed_extensions;
+    VkInstance mixed_instance{};
+    mixed_info.pNext = &mixed_report;
+    mixed_report.pNext = &mixed_utils;
+    assert(osvgpu_vulkan_fixture_create_debug_utils_instance(&mixed_info, nullptr,
+        &mixed_instance) == VK_SUCCESS && mixed_instance);
+    assert(report_before_utils.calls == 1 && utils_after_report.count == 1);
+    auto destroy_mixed = reinterpret_cast<PFN_vkDestroyInstance>(
+        gipa(mixed_instance, "vkDestroyInstance"));
+    assert(destroy_mixed);
+    destroy_mixed(mixed_instance, nullptr);
+    assert(report_before_utils.calls == 2 && utils_after_report.count == 2);
+
+    debug_report_capture report_after_utils{};
+    mixed_report.pUserData = &report_after_utils;
+    debug_utils_callback_capture utils_before_report{};
+    mixed_utils.pUserData = &utils_before_report;
+    mixed_utils.pNext = &mixed_report;
+    mixed_report.pNext = nullptr;
+    mixed_info.pNext = &mixed_utils;
+    mixed_instance = VK_NULL_HANDLE;
+    assert(osvgpu_vulkan_fixture_create_debug_utils_instance(&mixed_info, nullptr,
+        &mixed_instance) == VK_SUCCESS && mixed_instance);
+    assert(report_after_utils.calls == 1 && utils_before_report.count == 1);
+    destroy_mixed = reinterpret_cast<PFN_vkDestroyInstance>(
+        gipa(mixed_instance, "vkDestroyInstance"));
+    assert(destroy_mixed);
+    destroy_mixed(mixed_instance, nullptr);
+    assert(report_after_utils.calls == 2 && utils_before_report.count == 2);
+    std::puts("PASS WDDM mixed debug-report/debug-utils pNext orders: creation and destruction callbacks");
+
     int lifecycle_order = 0;
     debug_utils_callback_capture lifecycle_a{}, lifecycle_b{};
     lifecycle_a.order = &lifecycle_order;
@@ -6457,5 +6652,6 @@ int main()
     invalid_teardown = 0;
     run(STATUS_SUCCESS, "AQDCSTRFLUtscda");
     destroy(instance, nullptr);
+    test_debug_report_discovery_fixture(gipa, set_backend);
     std::puts("WDDM probe render, ordered CPU readback, terminal teardown and retry recovery passed");
 }
