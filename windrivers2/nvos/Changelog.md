@@ -1,3 +1,13 @@
+## Vulkan · submission input ownership
+
+Normalized UTC commit timestamp: 2026-11-26T06:50:59Z · `c67d66f` · current-source checklist/evidence update
+
+Strict current-source -Wall -Wextra -Werror builds passed for the production ICD, WDDM fixture and direct ICD fixture; both private Wine replays exited zero. The synchronous vkQueueSubmit path snapshots caller-owned batch, command-buffer and semaphore arrays before validation, staging and execution. The fixture clears the caller command array during staging and observes the reserved copy sequence. Allocation-failure injection covers the batch array and all four nested allocations and checks submission state rollback. Timeline extensions and deferred queue execution remain unsupported. Public vkQueueSubmit remains Blocked because no physical Vulkan devices are exposed.
+
+Exact approved patch SHA-256 `cbe241636304b1af572f9af875c01c052e03ecf5579abd6832f5f799804f9dbe`; code commit `c67d66f99bb6a2748d1a3854956d95c6606a2bc9`; independent review `vulkan-review-submit-input-ownership-cbe24163` (approved). Build log `d0ae7ea2cf44dda5a912df9a73e35ac22547261fc421dc35923ede3894ec350a`; WDDM executable `294500803870e6f2f80e3ade4a5e578e6082fd3b9eeaf67caf49a5a3f853cf59`; direct ICD executable `6e01dff661657fbf53359091a334ac4d936daad9d8d6c3c88488c0445a806c54`; production ICD DLL `5d8d7f223d1f820a1be3884fb55ef5fab2e27804795ad1bb7af05e663469d77e`; private Wine WDDM replay `abe22ca62e1f5948afcac36240a746addc93bfeec932c633bedc4fe8ec56816d`; direct replay `86bed59c39fab2f92898af5c1c395b9c2a1f9f3e20812a25660d31e90f234fb5`.
+
+Run: `/root/.t3/worktrees/vgpu-drivers/tmp/runs/merger/sprint-snapshots-layout-series-01/candidate-01`.
+
 ## Vulkan · submission ownership after push constants
 
 Normalized UTC commit timestamp: 2026-11-26T06:32:09Z · `f8fb610` · current-source checklist/evidence update
