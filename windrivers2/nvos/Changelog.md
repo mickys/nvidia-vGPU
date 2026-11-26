@@ -1,3 +1,13 @@
+## Vulkan · external resource capability query fixture coverage
+
+Commit timestamp: 2026-11-26T12:51:19+02:00 · code commit `2518b291c8424cc579cc95e3f91720e60894d08a`
+
+The private WDDM fixture strengthens existing KHR external buffer, fence and semaphore capability query coverage. It probes opaque Win32/KMT memory, D3D11/D3D12 memory and D3D12 fence handles; verifies conservative unsupported masks, the required memory self-compatibility bit, input sType/pNext preservation, and foreign-instance ownership rejection. Strict WDDM, direct ICD and production ICD builds passed; both private Wine replays exited zero.
+
+This does not add capability implementation or public availability. The Vulkan 1.0 profile and extension gates remain unchanged; promoted core aliases were not changed, catalog statuses remain Unassessed, and native handle interoperability is unqualified. The invalid pNext canary checks write bounds only.
+
+Approved patch SHA-256 `206c805a04f0d130c513f0ec9266a55bbf6949f9ca1a7ebda37000bd59f18142`; independent review `vulkan-review-external-capabilities-206c805a` (approved for fixture-only scope). Evidence: [external resource capability query fixture](./evidence.html#vulkan-external-resource-capabilities-2518b291). Run: `/root/.t3/worktrees/vgpu-drivers/tmp/runs/merger/sprint-external-resource-capabilities-merge-01`.
+
 ## Vulkan · mixed binary/timeline FIFO submit fixture
 
 Commit timestamp: 2026-11-26T12:44:33+02:00 · code commit `48425739a9f9c3101e2b19901929477cdbf157b6`
