@@ -2751,6 +2751,14 @@ static bool fence_wait_condition(VkDevice device, uint32_t count,
     return wait_all ? signaled == count : signaled != 0;
 }
 
+#ifdef OSVGPU_WDDM_FIXTURE
+static HANDLE fixture_fence_wait_entered;
+extern "C" void osvgpu_vulkan_fixture_observe_fence_wait(HANDLE event)
+{
+    fixture_fence_wait_entered = event;
+}
+#endif
+
 static VKAPI_ATTR VkResult VKAPI_CALL wait_for_fences(VkDevice device,
     uint32_t count, const VkFence *fences, VkBool32 wait_all, uint64_t timeout_ns)
 {
@@ -2798,6 +2806,9 @@ static VKAPI_ATTR VkResult VKAPI_CALL wait_for_fences(VkDevice device,
             if (remaining_ms >= INFINITE) remaining_ms = INFINITE - 1u;
             wait_ms = static_cast<DWORD>(remaining_ms);
         }
+#ifdef OSVGPU_WDDM_FIXTURE
+        if (fixture_fence_wait_entered) SetEvent(fixture_fence_wait_entered);
+#endif
         const BOOL awakened = SleepConditionVariableSRW(&device->sync_changed,
             &device->sync_lock, wait_ms, 0);
         const DWORD error = awakened ? ERROR_SUCCESS : GetLastError();

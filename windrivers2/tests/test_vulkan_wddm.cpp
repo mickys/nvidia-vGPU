@@ -19,6 +19,35 @@
 #include <malloc.h>
 #include <string>
 
+extern "C" void osvgpu_vulkan_fixture_observe_fence_wait(HANDLE);
+struct fence_wait_args {
+    PFN_vkWaitForFences wait;
+    VkDevice device;
+    VkFence fence;
+    VkResult result;
+};
+static DWORD WINAPI fence_wait_thread(void *opaque)
+{
+    auto *args = static_cast<fence_wait_args *>(opaque);
+    args->result = args->wait(args->device, 1, &args->fence, VK_TRUE, UINT64_C(5000000000));
+    return 0;
+}
+static HANDLE start_fence_wait(fence_wait_args *args, HANDLE entered)
+{
+    osvgpu_vulkan_fixture_observe_fence_wait(entered);
+    HANDLE thread = CreateThread(nullptr, 0, fence_wait_thread, args, 0, nullptr);
+    assert(thread && WaitForSingleObject(entered, 3000) == WAIT_OBJECT_0);
+    assert(WaitForSingleObject(thread, 0) == WAIT_TIMEOUT);
+    return thread;
+}
+static void finish_fence_wait(HANDLE thread, HANDLE entered, fence_wait_args *args, VkResult expected)
+{
+    assert(WaitForSingleObject(thread, 3000) == WAIT_OBJECT_0 && args->result == expected);
+    osvgpu_vulkan_fixture_observe_fence_wait(nullptr);
+    CloseHandle(thread);
+    CloseHandle(entered);
+}
+
 extern "C" NTSTATUS osvgpu_vulkan_fixture_attach_buffers(VkDevice, void *, void *,
     VkBuffer *, VkBuffer *);
 extern "C" VkResult osvgpu_vulkan_fixture_append_pipeline_cache_payload(
@@ -1998,7 +2027,12 @@ static void test_public_buffer_memory(PFN_vkGetInstanceProcAddr gipa,
     simulate_ranged_copy = true;
     submit_info.signalSemaphoreCount = 1;
     submit_info.pSignalSemaphores = &ready_semaphore;
+    HANDLE entered = CreateEvent(nullptr, TRUE, FALSE, nullptr);
+    assert(entered);
+    fence_wait_args waiter{wait_for_fences, device, copy_fence, VK_ERROR_UNKNOWN};
+    HANDLE waiter_thread = start_fence_wait(&waiter, entered);
     assert(submit(queue, 1, &submit_info, copy_fence) == VK_SUCCESS);
+    finish_fence_wait(waiter_thread, entered, &waiter, VK_SUCCESS);
     assert(get_fence_status(device, copy_fence) == VK_SUCCESS &&
         wait_for_fences(device, 1, &copy_fence, VK_TRUE, UINT64_MAX) == VK_SUCCESS);
     assert(api_expected_copy_index == api_expected_copy_count);
@@ -6497,7 +6531,12 @@ int main()
         submit_info.pSignalSemaphores = &lost_semaphore;
         fail = failure == 0 ? 'R' : failure == 1 ? 'F' : 0;
         skip_signal = failure == 2;
+        HANDLE lost_entered = CreateEvent(nullptr, TRUE, FALSE, nullptr);
+        assert(lost_entered);
+        fence_wait_args lost_waiter{lost_wait_fences, lost_device, lost_fence, VK_ERROR_UNKNOWN};
+        HANDLE lost_waiter_thread = start_fence_wait(&lost_waiter, lost_entered);
         assert(submit(lost_queue, 1, &submit_info, lost_fence) == VK_ERROR_DEVICE_LOST);
+        finish_fence_wait(lost_waiter_thread, lost_entered, &lost_waiter, VK_ERROR_DEVICE_LOST);
         fail = 0;
         skip_signal = false;
         const auto failed_trace = trace;
