@@ -4306,7 +4306,7 @@ static void retire_timeline_front(VkDevice device, bool completed)
 
 static bool timeline_fifo_submit(VkDevice device, uint32_t count, const VkSubmitInfo *submits)
 {
-    if (!device->timeline_semaphore_enabled || !count) return false;
+    if (!device->timeline_semaphore_enabled) return false;
     bool has_timeline = false;
     for (uint32_t i = 0; i < count; ++i) {
         const auto &batch = submits[i];
@@ -4326,7 +4326,10 @@ static bool timeline_fifo_submit(VkDevice device, uint32_t count, const VkSubmit
             has_timeline = has_timeline || sem->timeline;
         }
     }
-    return has_timeline;
+    // Binary-only and semaphore-free work joins the deferred FIFO only when
+    // there is already a timeline predecessor. With no pending head it keeps
+    // using the normal synchronous queue-submit path.
+    return has_timeline || device->timeline_head != nullptr;
 }
 
 static bool timeline_deferred_stream_supported(VkCommandBuffer buffer)
@@ -9890,6 +9893,12 @@ static VKAPI_ATTR VkResult VKAPI_CALL queue_submit(VkQueue queue, uint32_t count
         ReleaseSRWLockExclusive(&device->sync_lock);
         return VK_ERROR_DEVICE_LOST;
     }
+#ifdef OSVGPU_WDDM_FIXTURE
+    if (!count && !fence && device->timeline_head) {
+        ReleaseSRWLockExclusive(&device->sync_lock);
+        return VK_SUCCESS;
+    }
+#endif
     if (device->queue_busy
 #ifdef OSVGPU_WDDM_FIXTURE
         || device->timeline_progressing

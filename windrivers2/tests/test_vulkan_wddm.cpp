@@ -1136,6 +1136,99 @@ static void test_timeline_host_semaphores(PFN_vkGetInstanceProcAddr gipa,
     destroy_semaphore(device, mixed_gate, nullptr);
     std::puts("PASS fixture mixed binary/timeline FIFO: projected reservations, execution consumption, rollback and fence retirement");
 
+    // Binary-only and semaphore-free followers must remain behind an
+    // unresolved timeline head. The binary wait is valid only because the
+    // predecessor projects its signal into the FIFO; an unavailable wait
+    // rolls back without disturbing either queued fence.
+    type.semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE;
+    type.initialValue = 0;
+    semaphore_info.pNext = &type;
+    VkSemaphore follower_gate{};
+    assert(create_semaphore(device, &semaphore_info, nullptr, &follower_gate) == VK_SUCCESS);
+    type.semaphoreType = VK_SEMAPHORE_TYPE_BINARY;
+    semaphore_info.pNext = nullptr;
+    VkSemaphore projected_signal{}, unavailable_wait{};
+    assert(create_semaphore(device, &semaphore_info, nullptr, &projected_signal) == VK_SUCCESS);
+    assert(create_semaphore(device, &semaphore_info, nullptr, &unavailable_wait) == VK_SUCCESS);
+    VkFence head_fence{}, binary_follower_fence{}, empty_follower_fence{}, zero_follower_fence{}, rejected_fence{};
+    assert(create_fence(device, &fence_info, nullptr, &head_fence) == VK_SUCCESS);
+    assert(create_fence(device, &fence_info, nullptr, &binary_follower_fence) == VK_SUCCESS);
+    assert(create_fence(device, &fence_info, nullptr, &empty_follower_fence) == VK_SUCCESS);
+    assert(create_fence(device, &fence_info, nullptr, &zero_follower_fence) == VK_SUCCESS);
+    assert(create_fence(device, &fence_info, nullptr, &rejected_fence) == VK_SUCCESS);
+    const uint64_t follower_wait_value = 1;
+    VkTimelineSemaphoreSubmitInfo follower_timeline{};
+    follower_timeline.sType = VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO;
+    follower_timeline.waitSemaphoreValueCount = 1;
+    follower_timeline.pWaitSemaphoreValues = &follower_wait_value;
+    VkSubmitInfo unresolved_head{};
+    unresolved_head.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+    unresolved_head.pNext = &follower_timeline;
+    unresolved_head.waitSemaphoreCount = 1;
+    unresolved_head.pWaitSemaphores = &follower_gate;
+    unresolved_head.pWaitDstStageMask = &transfer_stage;
+    unresolved_head.signalSemaphoreCount = 1;
+    unresolved_head.pSignalSemaphores = &projected_signal;
+    assert(queue_submit(queue, 1, &unresolved_head, head_fence) == VK_SUCCESS);
+    assert(fence_status(device, head_fence) == VK_NOT_READY);
+    for (uint32_t i = 0; i < 64; ++i) deferred_destination[i] = 0xa5;
+    VkSubmitInfo binary_follower{};
+    binary_follower.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+    binary_follower.waitSemaphoreCount = 1;
+    binary_follower.pWaitSemaphores = &projected_signal;
+    binary_follower.pWaitDstStageMask = &transfer_stage;
+    binary_follower.commandBufferCount = 1;
+    binary_follower.pCommandBuffers = &deferred_command;
+    assert(queue_submit(queue, 1, &binary_follower, binary_follower_fence) == VK_SUCCESS);
+    VkSubmitInfo invalid_follower = binary_follower;
+    invalid_follower.pWaitSemaphores = &unavailable_wait;
+    assert(queue_submit(queue, 1, &invalid_follower, rejected_fence) ==
+        VK_ERROR_INITIALIZATION_FAILED);
+    VkSubmitInfo semaphore_free_follower{};
+    semaphore_free_follower.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+    assert(queue_submit(queue, 1, &semaphore_free_follower,
+        empty_follower_fence) == VK_SUCCESS);
+    assert(queue_submit(queue, 0, nullptr, zero_follower_fence) == VK_SUCCESS);
+    assert(queue_submit(queue, 0, nullptr, VK_NULL_HANDLE) == VK_SUCCESS);
+    assert(queue_submit(queue, 0, nullptr, zero_follower_fence) ==
+        VK_ERROR_INITIALIZATION_FAILED);
+    assert(fence_status(device, zero_follower_fence) == VK_NOT_READY);
+    assert(fence_status(device, head_fence) == VK_NOT_READY);
+    assert(fence_status(device, binary_follower_fence) == VK_NOT_READY);
+    assert(fence_status(device, empty_follower_fence) == VK_NOT_READY);
+    assert(fence_status(device, rejected_fence) == VK_NOT_READY);
+    for (uint32_t i = 0; i < 64; ++i) assert(deferred_destination[i] == 0xa5);
+    active_command = &command;
+    active_refs = refs;
+    expected_source_offset = expected_destination_offset = 0;
+    expected_copy_bytes = 64;
+    simulate_ranged_copy = true;
+    signal_info.semaphore = follower_gate;
+    signal_info.value = follower_wait_value;
+    assert(signal(device, &signal_info) == VK_SUCCESS);
+    simulate_ranged_copy = false;
+    assert(fence_status(device, head_fence) == VK_SUCCESS);
+    assert(fence_status(device, binary_follower_fence) == VK_SUCCESS);
+    assert(fence_status(device, empty_follower_fence) == VK_SUCCESS);
+    assert(fence_status(device, zero_follower_fence) == VK_SUCCESS);
+    assert(fence_status(device, rejected_fence) == VK_NOT_READY);
+    assert(std::memcmp(deferred_destination, deferred_source, 64) == 0);
+    assert(queue_submit(queue, 1, &invalid_follower, VK_NULL_HANDLE) ==
+        VK_ERROR_INITIALIZATION_FAILED);
+    destroy_fence(device, zero_follower_fence, nullptr);
+    destroy_fence(device, rejected_fence, nullptr);
+    destroy_fence(device, empty_follower_fence, nullptr);
+    destroy_fence(device, binary_follower_fence, nullptr);
+    destroy_fence(device, head_fence, nullptr);
+    destroy_semaphore(device, unavailable_wait, nullptr);
+    destroy_semaphore(device, projected_signal, nullptr);
+    destroy_semaphore(device, follower_gate, nullptr);
+    active_command = &command;
+    active_refs = refs;
+    expected_source_offset = expected_destination_offset = 0;
+    expected_copy_bytes = osvgpu_probe_buffer_bytes;
+    std::puts("PASS fixture timeline FIFO binary and semaphore-free followers: projected wait, ordered fences, exact copy and rollback");
+
     // A deferred blit must retain both image objects and their bound storage
     // until the timeline wait resolves or device teardown retires the queue.
     const void *saved_blit_backing_pages[2] = {backing_pages[0], backing_pages[1]};
