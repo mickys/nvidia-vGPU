@@ -26,6 +26,8 @@
 extern "C" void osvgpu_vulkan_fixture_fail_layout_allocation_after(int);
 extern "C" VKAPI_ATTR void VKAPI_CALL osvgpu_vulkan_fixture_cmd_clear_color_image(
     VkCommandBuffer, VkImage, VkImageLayout, const VkClearColorValue *, uint32_t, const VkImageSubresourceRange *);
+extern "C" VKAPI_ATTR void VKAPI_CALL osvgpu_vulkan_fixture_get_image_subresource_layout2(
+    VkDevice, VkImage, const VkImageSubresource2 *, VkSubresourceLayout2 *);
 extern "C" VKAPI_ATTR void VKAPI_CALL osvgpu_vulkan_fixture_cmd_copy_image2(
     VkCommandBuffer, const VkCopyImageInfo2 *);
 extern "C" VKAPI_ATTR void VKAPI_CALL osvgpu_vulkan_fixture_cmd_copy_image2_khr(
@@ -7109,6 +7111,12 @@ static void test_public_linear_images(PFN_vkGetInstanceProcAddr gipa,
         !gdpa(device, "vkCmdCopyImageToBuffer2KHR"));
     assert(!gipa(instance, "vkCmdCopyImage2") && !gipa(instance, "vkCmdCopyImage2KHR") &&
         !gdpa(device, "vkCmdCopyImage2") && !gdpa(device, "vkCmdCopyImage2KHR"));
+    assert(!gipa(instance, "vkGetImageSubresourceLayout2") &&
+        !gipa(instance, "vkGetImageSubresourceLayout2KHR") &&
+        !gipa(instance, "vkGetImageSubresourceLayout2EXT") &&
+        !gdpa(device, "vkGetImageSubresourceLayout2") &&
+        !gdpa(device, "vkGetImageSubresourceLayout2KHR") &&
+        !gdpa(device, "vkGetImageSubresourceLayout2EXT"));
     const auto get_queue = reinterpret_cast<PFN_vkGetDeviceQueue>(gdpa(device, "vkGetDeviceQueue"));
     const auto submit = reinterpret_cast<PFN_vkQueueSubmit>(gdpa(device, "vkQueueSubmit"));
     assert(create_buffer && destroy_buffer && get_buffer_req && allocate_memory && free_memory &&
@@ -7391,6 +7399,65 @@ static void test_public_linear_images(PFN_vkGetInstanceProcAddr gipa,
     get_layout(device, one_d_image, &subresource, &one_d_layout);
     assert(one_d_layout.rowPitch == 8 && one_d_layout.size == 8);
 
+    // Private fixture parity only. Production dispatch is withheld because
+    // this profile does not advertise Vulkan 1.4 or the relevant extensions.
+    struct UnknownOutput { VkStructureType sType; void *pNext; uint64_t value; };
+    UnknownOutput untouched_chain{static_cast<VkStructureType>(0x7ffffffe), nullptr, 0x12345678};
+    VkImageSubresource2 subresource2{};
+    subresource2.sType = VK_STRUCTURE_TYPE_IMAGE_SUBRESOURCE_2;
+    subresource2.imageSubresource = subresource;
+    VkSubresourceLayout2 layout2{};
+    layout2.sType = VK_STRUCTURE_TYPE_SUBRESOURCE_LAYOUT_2;
+    layout2.pNext = &untouched_chain;
+    osvgpu_vulkan_fixture_get_image_subresource_layout2(device, one_d_image,
+        &subresource2, &layout2);
+    assert(layout2.subresourceLayout.offset == one_d_layout.offset &&
+        layout2.subresourceLayout.rowPitch == one_d_layout.rowPitch &&
+        layout2.subresourceLayout.size == one_d_layout.size &&
+        layout2.subresourceLayout.arrayPitch == one_d_layout.arrayPitch &&
+        layout2.subresourceLayout.depthPitch == one_d_layout.depthPitch &&
+        layout2.pNext == &untouched_chain && untouched_chain.value == 0x12345678);
+
+    VkSubresourceLayout source_layout{};
+    get_layout(device, source_image, &subresource, &source_layout);
+    subresource2.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0};
+    layout2.subresourceLayout = {};
+    osvgpu_vulkan_fixture_get_image_subresource_layout2(device, source_image,
+        &subresource2, &layout2);
+    assert(layout2.subresourceLayout.offset == source_layout.offset &&
+        layout2.subresourceLayout.rowPitch == source_layout.rowPitch &&
+        layout2.subresourceLayout.size == source_layout.size &&
+        layout2.subresourceLayout.arrayPitch == source_layout.arrayPitch &&
+        layout2.subresourceLayout.depthPitch == source_layout.depthPitch &&
+        layout2.pNext == &untouched_chain && untouched_chain.value == 0x12345678);
+
+    const VkSubresourceLayout empty_layout{};
+    subresource2.imageSubresource.aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT;
+    layout2.subresourceLayout = source_layout;
+    osvgpu_vulkan_fixture_get_image_subresource_layout2(device, source_image,
+        &subresource2, &layout2);
+    assert(!std::memcmp(&layout2.subresourceLayout, &empty_layout, sizeof(empty_layout)) &&
+        layout2.pNext == &untouched_chain && untouched_chain.value == 0x12345678);
+    subresource2.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 1, 0};
+    layout2.subresourceLayout = source_layout;
+    osvgpu_vulkan_fixture_get_image_subresource_layout2(device, source_image,
+        &subresource2, &layout2);
+    assert(!std::memcmp(&layout2.subresourceLayout, &empty_layout, sizeof(empty_layout)) &&
+        layout2.pNext == &untouched_chain);
+    subresource2.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1};
+    layout2.subresourceLayout = source_layout;
+    osvgpu_vulkan_fixture_get_image_subresource_layout2(device, source_image,
+        &subresource2, &layout2);
+    assert(!std::memcmp(&layout2.subresourceLayout, &empty_layout, sizeof(empty_layout)) &&
+        layout2.pNext == &untouched_chain);
+    subresource2.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0};
+    subresource2.pNext = &untouched_chain;
+    layout2.subresourceLayout = source_layout;
+    osvgpu_vulkan_fixture_get_image_subresource_layout2(device, source_image,
+        &subresource2, &layout2);
+    assert(!std::memcmp(&layout2.subresourceLayout, &empty_layout, sizeof(empty_layout)) &&
+        layout2.pNext == &untouched_chain && untouched_chain.value == 0x12345678);
+
     VkBufferCreateInfo buffer_info{};
     buffer_info.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
     buffer_info.size = 40;
@@ -7443,6 +7510,25 @@ static void test_public_linear_images(PFN_vkGetInstanceProcAddr gipa,
     image_binds[1].image = destination_image; image_binds[1].memory = destination_image_memory;
     image_binds[2].image = one_d_image; image_binds[2].memory = one_d_memory;
     assert(bind_image2(device, 3, image_binds) == VK_SUCCESS);
+    // This private synthetic chain exercises the linear helper; the profile does
+    // not enable host image copy, so it is not a legal public extension query.
+    VkSubresourceHostMemcpySize host_size{};
+    host_size.sType = VK_STRUCTURE_TYPE_SUBRESOURCE_HOST_MEMCPY_SIZE;
+    host_size.size = ~VkDeviceSize{0};
+    untouched_chain.pNext = &host_size;
+    subresource2.pNext = nullptr;
+    get_layout(device, source_image, &subresource2.imageSubresource, &source_layout);
+    osvgpu_vulkan_fixture_get_image_subresource_layout2(device, source_image, &subresource2, &layout2);
+    assert(source_image_req.alignment != 0 && source_layout.offset == 0 &&
+        layout2.subresourceLayout.offset == source_layout.offset &&
+        layout2.subresourceLayout.rowPitch == source_layout.rowPitch &&
+        layout2.subresourceLayout.size == source_layout.size &&
+        layout2.subresourceLayout.arrayPitch == source_layout.arrayPitch &&
+        layout2.subresourceLayout.depthPitch == source_layout.depthPitch &&
+        host_size.size == source_layout.size && untouched_chain.value == 0x12345678 &&
+        layout2.pNext == &untouched_chain && untouched_chain.pNext == &host_size);
+    untouched_chain.pNext = nullptr;
+
     VkImageViewCreateInfo transfer_view_info = view_info;
     transfer_view_info.image = source_image;
     VkImageView transfer_view{};

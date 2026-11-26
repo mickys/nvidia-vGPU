@@ -6503,6 +6503,35 @@ static VKAPI_ATTR void VKAPI_CALL get_image_subresource_layout(VkDevice device,
     out->depthPitch = out->size;
 }
 
+// Shared implementation for the Vulkan 1.4 / maintenance5 / host-image-copy
+// spellings. Production dispatch remains withheld until those versions or
+// extensions are part of the supported device profile.
+[[maybe_unused]] static VKAPI_ATTR void VKAPI_CALL get_image_subresource_layout2(VkDevice device,
+    VkImage image, const VkImageSubresource2 *subresource, VkSubresourceLayout2 *out)
+{
+    if (!out) return;
+    out->subresourceLayout = {};
+    if (out->sType != VK_STRUCTURE_TYPE_SUBRESOURCE_LAYOUT_2 || !device || !image ||
+        image->owner != device || !image->live || image->tiling != VK_IMAGE_TILING_LINEAR || !subresource ||
+        subresource->sType != VK_STRUCTURE_TYPE_IMAGE_SUBRESOURCE_2 || subresource->pNext ||
+        subresource->imageSubresource.aspectMask != VK_IMAGE_ASPECT_COLOR_BIT ||
+        subresource->imageSubresource.mipLevel || subresource->imageSubresource.arrayLayer)
+        return;
+    get_image_subresource_layout(device, image, &subresource->imageSubresource,
+        &out->subresourceLayout);
+    for (auto *next = static_cast<VkBaseOutStructure *>(out->pNext); next; next = next->pNext) {
+        if (next->sType == VK_STRUCTURE_TYPE_SUBRESOURCE_HOST_MEMCPY_SIZE)
+            reinterpret_cast<VkSubresourceHostMemcpySize *>(next)->size = out->subresourceLayout.size;
+    }
+}
+
+#ifdef OSVGPU_WDDM_FIXTURE
+extern "C" VKAPI_ATTR void VKAPI_CALL
+osvgpu_vulkan_fixture_get_image_subresource_layout2(VkDevice device, VkImage image,
+    const VkImageSubresource2 *subresource, VkSubresourceLayout2 *out)
+{ get_image_subresource_layout2(device, image, subresource, out); }
+#endif
+
 static void rollback_memory_reservation(VkDevice device, VkDeviceSize committed)
 {
     AcquireSRWLockExclusive(&device->sync_lock);
