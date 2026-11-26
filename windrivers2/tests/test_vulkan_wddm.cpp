@@ -28,6 +28,12 @@ extern "C" VKAPI_ATTR void VKAPI_CALL osvgpu_vulkan_fixture_cmd_copy_image2(
 extern "C" VKAPI_ATTR void VKAPI_CALL osvgpu_vulkan_fixture_cmd_copy_image2_khr(
     VkCommandBuffer, const VkCopyImageInfo2KHR *);
 extern "C" void osvgpu_vulkan_fixture_fail_semaphore_allocation_after(int);
+extern "C" void osvgpu_vulkan_fixture_fail_command_allocation_after(int);
+extern "C" uint32_t osvgpu_vulkan_fixture_pending_occurrences(VkCommandBuffer);
+extern "C" bool osvgpu_vulkan_fixture_fence_in_flight(VkFence);
+static VkCommandBuffer observed_primary, observed_repeated;
+static VkFence observed_fence;
+static unsigned observed_pending_calls, observed_repeated_count;
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL osvgpu_vulkan_fixture_create_buffer_view(
     VkDevice, const VkBufferViewCreateInfo *, const VkAllocationCallbacks *, VkBufferView *);
 extern "C" VKAPI_ATTR void VKAPI_CALL osvgpu_vulkan_fixture_destroy_buffer_view(
@@ -943,6 +949,12 @@ static NTSTATUS APIENTRY create_allocation(D3DKMT_CREATEALLOCATION *args)
 {
     if (buffer_api_mode) {
         trace += 'B';
+        if (observed_primary) {
+            assert(osvgpu_vulkan_fixture_pending_occurrences(observed_primary) == 1);
+            assert(osvgpu_vulkan_fixture_pending_occurrences(observed_repeated) == observed_repeated_count);
+            if (observed_fence) assert(osvgpu_vulkan_fixture_fence_in_flight(observed_fence));
+            ++observed_pending_calls;
+        }
         assert(args->hDevice == fixture_device_handle && args->NumAllocations == 1 && api_resource_count < 64);
         assert(!args->Flags.CreateResource && !args->Flags.CreateShared && !args->hResource);
         auto &info = args->pAllocationInfo[0];
@@ -2747,10 +2759,24 @@ static void test_public_buffer_memory(PFN_vkGetInstanceProcAddr gipa,
     const std::vector<unsigned char> destination_before_failure(base, base + requirements.size);
     unmap_memory(device, memory);
     simulate_ranged_copy = true;
+    osvgpu_vulkan_fixture_fail_command_allocation_after(2);
+    assert(submit(queue, 1, &submit_info, transfer_fence) == VK_ERROR_OUT_OF_HOST_MEMORY);
+    osvgpu_vulkan_fixture_fail_command_allocation_after(-1);
+    assert(osvgpu_vulkan_fixture_pending_occurrences(command) == 0 &&
+        osvgpu_vulkan_fixture_pending_occurrences(second_command) == 0 &&
+        !osvgpu_vulkan_fixture_fence_in_flight(transfer_fence));
+    observed_primary = command;
+    observed_repeated = second_command;
+    observed_repeated_count = 2;
+    observed_fence = transfer_fence;
     assert(submit(queue, 1, &submit_info, transfer_fence) ==
         VK_ERROR_OUT_OF_DEVICE_MEMORY &&
         get_fence_status(device, transfer_fence) == VK_NOT_READY &&
         api_expected_copy_index == 0 && api_resource_count == before_staging_failure + staging_failure_attempt);
+    assert(observed_pending_calls && osvgpu_vulkan_fixture_pending_occurrences(command) == 0 &&
+        osvgpu_vulkan_fixture_pending_occurrences(second_command) == 0 &&
+        !osvgpu_vulkan_fixture_fence_in_flight(transfer_fence));
+    observed_primary = nullptr;
     fail_buffer_create_at_count = 0;
     for (UINT i = before_staging_failure; i < api_resource_count; ++i)
         assert(!api_resources[i].live);
@@ -2868,8 +2894,21 @@ static void test_public_buffer_memory(PFN_vkGetInstanceProcAddr gipa,
     submit_info.pCommandBuffers = &command;
     submit_info.signalSemaphoreCount = 0;
     submit_info.pSignalSemaphores = nullptr;
+    osvgpu_vulkan_fixture_fail_command_allocation_after(1);
+    assert(submit(queue, 1, &submit_info, VK_NULL_HANDLE) == VK_ERROR_OUT_OF_HOST_MEMORY);
+    osvgpu_vulkan_fixture_fail_command_allocation_after(-1);
+    assert(osvgpu_vulkan_fixture_pending_occurrences(command) == 0 &&
+        osvgpu_vulkan_fixture_pending_occurrences(secondary) == 0);
+    observed_primary = command;
+    observed_repeated = secondary;
+    observed_repeated_count = 1;
+    observed_fence = VK_NULL_HANDLE;
+    observed_pending_calls = 0;
     assert(submit(queue, 1, &submit_info, VK_NULL_HANDLE) == VK_SUCCESS &&
         api_expected_copy_index == api_expected_copy_count);
+    assert(observed_pending_calls && osvgpu_vulkan_fixture_pending_occurrences(command) == 0 &&
+        osvgpu_vulkan_fixture_pending_occurrences(secondary) == 0);
+    observed_primary = nullptr;
     simulate_ranged_copy = false;
     assert(map_memory(device, memory, 0, VK_WHOLE_SIZE, 0, &mapped) == VK_SUCCESS && mapped);
     base = static_cast<unsigned char *>(mapped) + 73728;

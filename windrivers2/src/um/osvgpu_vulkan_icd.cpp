@@ -294,10 +294,16 @@ struct osvgpu_submission_semaphore {
     VkSemaphore semaphore;
     bool planned_signaled;
 };
+struct osvgpu_submission_command {
+    osvgpu_submission_command *next;
+    VkCommandBuffer buffer;
+};
 struct osvgpu_submission {
     osvgpu_submission_staging *head, *tail, *cursor;
     osvgpu_submission_layout *layouts;
     osvgpu_submission_semaphore *semaphores;
+    osvgpu_submission_command *commands;
+    VkFence fence;
 };
 struct osvgpu_transfer_owner {
     osvgpu_wddm_probe_state backend;
@@ -509,6 +515,7 @@ struct VkCommandBuffer_T {
     bool submitted_once;
     uint8_t push_constant_stage_state[6][128];
     bool push_constant_stage_valid[6][128];
+    uint32_t pending_occurrences;
     VkRecordedCommand *commands;
     VkDebugUtilsLabelRecord_T *debug_label_stack;
     uint64_t debug_label_suppressed_depth;
@@ -7143,14 +7150,15 @@ static osvgpu_submission_staging *take_staging(osvgpu_submission &submission,
 
 static void release_submission_layouts(osvgpu_submission &submission, bool retire);
 
-static VkResult fail_submission_after_work(VkDevice device, VkFence fence,
-    osvgpu_submission &submission)
+static void release_submission_commands(osvgpu_submission &submission, bool retire);
+
+static VkResult fail_submission_after_work(VkDevice device, osvgpu_submission &submission)
 {
     release_submission_staging(device, submission);
     AcquireSRWLockExclusive(&device->sync_lock);
     device->lost = true;
     release_submission_layouts(submission, false);
-    if (fence) fence->in_flight = false;
+    release_submission_commands(submission, false);
     release_submit_reservations(submission);
     device->queue_busy = false;
     WakeAllConditionVariable(&device->sync_changed);
@@ -7483,8 +7491,69 @@ static void release_submission_layouts(osvgpu_submission &submission, bool retir
     }
 }
 
+#ifdef OSVGPU_WDDM_FIXTURE
+static int fixture_command_allocations_before_failure = -1;
+extern "C" void osvgpu_vulkan_fixture_fail_command_allocation_after(int count)
+{
+    fixture_command_allocations_before_failure = count;
+}
+extern "C" uint32_t osvgpu_vulkan_fixture_pending_occurrences(VkCommandBuffer buffer)
+{
+    return buffer->pending_occurrences;
+}
+extern "C" bool osvgpu_vulkan_fixture_fence_in_flight(VkFence fence)
+{
+    return fence->in_flight;
+}
+#endif
+
+static VkResult reserve_command_occurrence(osvgpu_submission &submission, VkCommandBuffer buffer)
+{
+    if (buffer->pending_occurrences &&
+        !(buffer->usage & VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT))
+        return VK_ERROR_INITIALIZATION_FAILED;
+    if (buffer->pending_occurrences == UINT32_MAX) return VK_ERROR_OUT_OF_HOST_MEMORY;
+#ifdef OSVGPU_WDDM_FIXTURE
+    if (fixture_command_allocations_before_failure == 0) return VK_ERROR_OUT_OF_HOST_MEMORY;
+    if (fixture_command_allocations_before_failure > 0)
+        --fixture_command_allocations_before_failure;
+#endif
+    auto *entry = static_cast<osvgpu_submission_command *>(
+        std::calloc(1, sizeof(osvgpu_submission_command)));
+    if (!entry) return VK_ERROR_OUT_OF_HOST_MEMORY;
+    entry->buffer = buffer;
+    entry->next = submission.commands;
+    submission.commands = entry;
+    ++buffer->pending_occurrences;
+    return VK_SUCCESS;
+}
+
+static void release_submission_commands(osvgpu_submission &submission, bool retire)
+{
+    while (submission.commands) {
+        auto *entry = submission.commands;
+        submission.commands = entry->next;
+        VkCommandBuffer buffer = entry->buffer;
+        --buffer->pending_occurrences;
+        if (retire && (buffer->usage & VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT)) {
+            buffer->submitted_once = true;
+            buffer->state = osvgpu_command_state::invalid;
+            if (buffer->level == VK_COMMAND_BUFFER_LEVEL_SECONDARY)
+                invalidate_secondary_dependents(buffer->owner, buffer);
+        }
+        std::free(entry);
+    }
+    if (submission.fence) {
+        if (retire) submission.fence->signaled = true;
+        submission.fence->in_flight = false;
+        submission.fence = VK_NULL_HANDLE;
+    }
+}
+
 static VkResult validate_recorded_stream(VkDevice device, osvgpu_submission &submission, VkCommandBuffer buffer)
 {
+    const VkResult reservation = reserve_command_occurrence(submission, buffer);
+    if (reservation != VK_SUCCESS) return reservation;
     for (VkRecordedCommand *command = buffer->commands; command; command = command->next) {
         if (command->type == osvgpu_recorded_command_type::execute) {
             if (!command->secondary_count || !command->secondary_buffers) return VK_ERROR_INITIALIZATION_FAILED;
@@ -7659,25 +7728,6 @@ static VkResult validate_recorded_stream(VkDevice device, osvgpu_submission &sub
     return VK_SUCCESS;
 }
 
-static void mark_one_time_stream_submitted(VkCommandBuffer buffer)
-{
-    for (VkRecordedCommand *command = buffer->commands; command; command = command->next) {
-        if (command->type != osvgpu_recorded_command_type::execute) continue;
-        for (uint32_t i = 0; i < command->secondary_count; ++i) {
-            VkCommandBuffer secondary = command->secondary_buffers[i];
-            if (secondary->usage & VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT) {
-                secondary->submitted_once = true;
-                secondary->state = osvgpu_command_state::invalid;
-                invalidate_secondary_dependents(secondary->owner, secondary);
-            }
-        }
-    }
-    if (buffer->usage & VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT) {
-        buffer->submitted_once = true;
-        buffer->state = osvgpu_command_state::invalid;
-    }
-}
-
 static VKAPI_ATTR VkResult VKAPI_CALL queue_submit(VkQueue queue, uint32_t count,
     const VkSubmitInfo *submits, VkFence fence)
 {
@@ -7759,34 +7809,30 @@ static VKAPI_ATTR VkResult VKAPI_CALL queue_submit(VkQueue queue, uint32_t count
                 valid = false;
                 break;
             }
-            for (uint32_t prior_batch = 0; prior_batch <= i && valid; ++prior_batch) {
-                const uint32_t limit = prior_batch == i ? j : submits[prior_batch].commandBufferCount;
-                for (uint32_t prior_index = 0; prior_index < limit; ++prior_index)
-                    if (submits[prior_batch].pCommandBuffers[prior_index] == buffer &&
-                        !(buffer->usage & VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT)) {
-                        valid = false;
-                        break;
-                    }
-            }
+
         }
         if (!valid) break;
     }
     if (!valid) {
         release_submission_layouts(submission, false);
+        release_submission_commands(submission, false);
         release_submit_reservations(submission);
         device->queue_busy = false;
         WakeAllConditionVariable(&device->sync_changed);
         ReleaseSRWLockExclusive(&device->sync_lock);
         return validation_result == VK_SUCCESS ? VK_ERROR_INITIALIZATION_FAILED : validation_result;
     }
-    if (submit_fence) submit_fence->in_flight = true;
+    if (submit_fence) {
+        submit_fence->in_flight = true;
+        submission.fence = submit_fence;
+    }
     ReleaseSRWLockExclusive(&device->sync_lock);
 
     const VkResult staging_result = prepare_all_staged_commands(device, submission, count, submits);
     if (staging_result != VK_SUCCESS) {
         AcquireSRWLockExclusive(&device->sync_lock);
         release_submission_layouts(submission, false);
-        if (submit_fence) submit_fence->in_flight = false;
+        release_submission_commands(submission, false);
         release_submit_reservations(submission);
         device->queue_busy = false;
         WakeAllConditionVariable(&device->sync_changed);
@@ -7808,7 +7854,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL queue_submit(VkQueue queue, uint32_t count
             auto *buffer = batch.pCommandBuffers[j];
             const NTSTATUS status = execute_command_stream(device, submission, buffer);
             if (status != STATUS_SUCCESS)
-                return fail_submission_after_work(device, submit_fence, submission);
+                return fail_submission_after_work(device, submission);
         }
         AcquireSRWLockExclusive(&device->sync_lock);
         for (uint32_t j = 0; j < batch.signalSemaphoreCount; ++j)
@@ -7818,16 +7864,9 @@ static VKAPI_ATTR VkResult VKAPI_CALL queue_submit(VkQueue queue, uint32_t count
     }
 
     release_submission_staging(device, submission);
-    for (uint32_t i = 0; i < count; ++i)
-        for (uint32_t j = 0; j < submits[i].commandBufferCount; ++j)
-            mark_one_time_stream_submitted(submits[i].pCommandBuffers[j]);
-
     AcquireSRWLockExclusive(&device->sync_lock);
     release_submission_layouts(submission, true);
-    if (submit_fence) {
-        submit_fence->signaled = true;
-        submit_fence->in_flight = false;
-    }
+    release_submission_commands(submission, true);
     release_submit_reservations(submission);
     device->queue_busy = false;
     WakeAllConditionVariable(&device->sync_changed);
