@@ -2009,6 +2009,16 @@ static void test_public_buffer_memory(PFN_vkGetInstanceProcAddr gipa,
     bad_wait.pWaitDstStageMask = &host_stage;
     assert(submit(queue, 1, &bad_wait, VK_NULL_HANDLE) ==
         VK_ERROR_INITIALIZATION_FAILED && trace == before_invalid_sync);
+    // A rejected preflight must leave an unsignaled submit fence reusable.
+    // In particular, it must not leak the temporary in-flight reservation.
+    assert(reset_fences(device, 1, &copy_fence) == VK_SUCCESS &&
+        get_fence_status(device, copy_fence) == VK_NOT_READY &&
+        submit(queue, 1, &bad_wait, copy_fence) == VK_ERROR_INITIALIZATION_FAILED &&
+        get_fence_status(device, copy_fence) == VK_NOT_READY &&
+        reset_fences(device, 1, &copy_fence) == VK_SUCCESS &&
+        get_fence_status(device, copy_fence) == VK_NOT_READY &&
+        submit(queue, 0, nullptr, copy_fence) == VK_SUCCESS &&
+        get_fence_status(device, copy_fence) == VK_SUCCESS && trace == before_invalid_sync);
     bad_wait.pWaitDstStageMask = &transfer_stage;
     assert(submit(queue, 1, &bad_wait, VK_NULL_HANDLE) == VK_SUCCESS);
     VkSubmitInfo no_work{};
