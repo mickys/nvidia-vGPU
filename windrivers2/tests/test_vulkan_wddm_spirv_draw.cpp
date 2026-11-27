@@ -58,8 +58,70 @@ static NTSTATUS APIENTRY signal(const D3DKMT_SIGNALSYNCHRONIZATIONOBJECTFROMGPU2
     return STATUS_SUCCESS;
 }
 
+static osvgpu_umd_resource_desc allocation_desc;
+static UINT allocations;
+static bool fail_create;
+
+static NTSTATUS APIENTRY create_allocation(D3DKMT_CREATEALLOCATION *args)
+{
+    ++allocations;
+    CHECK(args->hDevice == 7 && args->NumAllocations == 1);
+    const auto &info = args->pAllocationInfo[0];
+    CHECK(info.PrivateDriverDataSize == sizeof(allocation_desc));
+    allocation_desc = *static_cast<const osvgpu_umd_resource_desc *>(info.pPrivateDriverData);
+    CHECK(allocation_desc.user_address == reinterpret_cast<ULONG_PTR>(info.pSystemMem));
+    CHECK(allocation_desc.magic == OSVGPU_UMD_RESOURCE_MAGIC);
+    CHECK(allocation_desc.version == OSVGPU_UMD_RESOURCE_VERSION);
+    CHECK(allocation_desc.size == sizeof(allocation_desc));
+    args->pAllocationInfo[0].hAllocation = 10 + allocations - 1;
+    return fail_create ? STATUS_NO_MEMORY : STATUS_SUCCESS;
+}
+
+static void test_draw_allocations()
+{
+    const auto layout = osvgpu_wddm_rgba8_attachment_layout(32, 24);
+    CHECK(layout.pitch == 256 && layout.bytes == 8192);
+    CHECK(!osvgpu_wddm_rgba8_attachment_layout(0, 24).bytes);
+    CHECK(!osvgpu_wddm_rgba8_attachment_layout(UINT32_MAX, UINT32_MAX).bytes);
+    void *backing = VirtualAlloc(nullptr, layout.bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    CHECK(backing);
+    osvgpu_wddm_calls calls{};
+    calls.create_allocation = create_allocation;
+    D3DKMT_HANDLE handle = 123;
+    bool owned = true;
+    CHECK(osvgpu_create_wddm_rgba8_attachment(7, backing, 4096, 32, 24,
+        handle, owned, calls) == STATUS_INVALID_PARAMETER);
+    CHECK(!handle && !owned && !allocations);
+    CHECK(osvgpu_create_wddm_rgba8_attachment(7, backing, layout.bytes, 32, 24,
+        handle, owned, calls) == STATUS_SUCCESS);
+    CHECK(handle == 10 && owned && allocations == 1);
+    CHECK(allocation_desc.width == 32 && allocation_desc.height == 24);
+    CHECK(allocation_desc.pitch == layout.pitch && allocation_desc.allocation_bytes == layout.bytes);
+    CHECK(!allocation_desc.flags && allocation_desc.format == OSVGPU_ESCAPE_FORMAT_R8G8B8A8_UNORM);
+
+    CHECK(osvgpu_create_wddm_shader_image(7, backing, 4096, 65, handle, owned, calls)
+        == STATUS_INVALID_PARAMETER);
+    CHECK(osvgpu_create_wddm_shader_image(7, backing, 4096, 4096, handle, owned, calls)
+        == STATUS_INVALID_PARAMETER);
+    CHECK(!handle && !owned && allocations == 1);
+    CHECK(osvgpu_create_wddm_shader_image(7, backing, 4096, 64, handle, owned, calls)
+        == STATUS_SUCCESS);
+    CHECK(handle == 11 && owned && allocations == 2);
+    CHECK(allocation_desc.width == 192 && allocation_desc.pitch == 192);
+    CHECK(allocation_desc.height == 1 && allocation_desc.allocation_bytes == 4096);
+    CHECK(allocation_desc.flags == OSVGPU_UMD_RESOURCE_BUFFER && !allocation_desc.format);
+
+    fail_create = true;
+    CHECK(osvgpu_create_wddm_shader_image(7, backing, 8192, 4096, handle, owned, calls)
+        == STATUS_NO_MEMORY);
+    CHECK(handle == 12 && owned && allocations == 3);
+    CHECK(allocation_desc.width == 4224 && allocation_desc.allocation_bytes == 8192);
+    CHECK(VirtualFree(backing, 0, MEM_RELEASE)); // Mock handles do not pin pages.
+}
+
 int main()
 {
+    test_draw_allocations();
     osvgpu_wddm_probe_state state{};
     state.context = 42;
     state.command_buffer = &commands[0];
@@ -107,5 +169,5 @@ int main()
     CHECK(state.command_buffer == &commands[0] && state.allocation_list == refs[0]);
     CHECK(renders == 3 && signals == 2);
 
-    std::puts("Vulkan WDDM draw fixture passed: packet, allocation roles, replacement views and completion");
+    std::puts("Vulkan WDDM draw fixture passed: draw allocation descriptors, packet, allocation roles, replacement views and completion");
 }

@@ -7,6 +7,7 @@
 
 #include "osvgpu/umd_protocol.h"
 #include "osvgpu/spirv_graphics.h"
+#include "osvgpu/shader.h"
 
 struct osvgpu_vulkan_discovery_backend {
     void *context;
@@ -228,28 +229,23 @@ static inline NTSTATUS osvgpu_create_probe_buffer(D3DKMT_HANDLE device, void *ba
     return handle ? STATUS_SUCCESS : STATUS_INVALID_HANDLE;
 }
 
-/* Create a real buffer allocation over one page-aligned, page-sized backing
- * range. The fixed probe helper above intentionally remains 4096 bytes. */
-static inline NTSTATUS osvgpu_create_wddm_buffer(D3DKMT_HANDLE device, void *backing,
-    UINT bytes, D3DKMT_HANDLE &handle, bool &owned, const osvgpu_wddm_calls &calls,
-    uint64_t *gpu_virtual_address = nullptr)
+/* The logical dimensions used by Render can differ from the pinned byte extent. */
+static inline NTSTATUS osvgpu_create_wddm_linear_allocation(D3DKMT_HANDLE device,
+    void *backing, osvgpu_umd_resource_desc desc, D3DKMT_HANDLE &handle, bool &owned,
+    const osvgpu_wddm_calls &calls, uint64_t *gpu_virtual_address = nullptr)
 {
     handle = 0;
     owned = false;
     if (gpu_virtual_address) *gpu_virtual_address = 0;
-    if (!device || !backing || !bytes || (bytes & 4095u) ||
+    if (!device || !backing || !desc.width || !desc.height || !desc.pitch ||
+        (desc.allocation_bytes & 4095u) ||
         (reinterpret_cast<ULONG_PTR>(backing) & 4095u) ||
-        bytes > osvgpu_wddm_max_buffer_bytes)
+        desc.allocation_bytes > osvgpu_wddm_max_buffer_bytes ||
+        static_cast<uint64_t>(desc.pitch) * desc.height > desc.allocation_bytes)
         return STATUS_INVALID_PARAMETER;
-    osvgpu_umd_resource_desc desc{};
     desc.magic = OSVGPU_UMD_RESOURCE_MAGIC;
     desc.version = OSVGPU_UMD_RESOURCE_VERSION;
     desc.size = sizeof(desc);
-    desc.width = bytes;
-    desc.height = 1;
-    desc.pitch = bytes;
-    desc.flags = OSVGPU_UMD_RESOURCE_BUFFER;
-    desc.allocation_bytes = bytes;
     desc.user_address = reinterpret_cast<ULONG_PTR>(backing);
 
     D3DDDI_ALLOCATIONINFO info{};
@@ -271,6 +267,69 @@ static inline NTSTATUS osvgpu_create_wddm_buffer(D3DKMT_HANDLE device, void *bac
     if (!owned) return STATUS_INVALID_HANDLE;
     if (gpu_virtual_address) *gpu_virtual_address = desc.gpu_virtual_address;
     return STATUS_SUCCESS;
+}
+
+static inline NTSTATUS osvgpu_create_wddm_buffer(D3DKMT_HANDLE device, void *backing,
+    UINT bytes, D3DKMT_HANDLE &handle, bool &owned, const osvgpu_wddm_calls &calls,
+    uint64_t *gpu_virtual_address = nullptr)
+{
+    osvgpu_umd_resource_desc desc{};
+    desc.width = bytes;
+    desc.height = 1;
+    desc.pitch = bytes;
+    desc.flags = OSVGPU_UMD_RESOURCE_BUFFER;
+    desc.allocation_bytes = bytes;
+    return osvgpu_create_wddm_linear_allocation(device, backing, desc, handle, owned,
+        calls, gpu_virtual_address);
+}
+
+/* Use the same pitch for the descriptor, Vulkan memory requirements and row copies. */
+struct osvgpu_wddm_rgba8_layout {
+    UINT pitch, bytes;
+};
+
+static inline osvgpu_wddm_rgba8_layout osvgpu_wddm_rgba8_attachment_layout(
+    UINT width, UINT height)
+{
+    if (!width || !height) return {};
+    const uint64_t pitch = (uint64_t{width} * 4 + OSVGPU_UMD_ROW_ALIGNMENT - 1) &
+        ~uint64_t{OSVGPU_UMD_ROW_ALIGNMENT - 1};
+    if (pitch > osvgpu_wddm_max_buffer_bytes / height) return {};
+    const uint64_t bytes = (pitch * height + 4095u) & ~uint64_t{4095};
+    return {static_cast<UINT>(pitch), static_cast<UINT>(bytes)};
+}
+
+static inline NTSTATUS osvgpu_create_wddm_rgba8_attachment(D3DKMT_HANDLE device,
+    void *backing, UINT backing_bytes, UINT width, UINT height, D3DKMT_HANDLE &handle,
+    bool &owned, const osvgpu_wddm_calls &calls)
+{
+    const auto layout = osvgpu_wddm_rgba8_attachment_layout(width, height);
+    osvgpu_umd_resource_desc desc{};
+    desc.width = width;
+    desc.height = height;
+    desc.pitch = layout.pitch;
+    desc.format = OSVGPU_ESCAPE_FORMAT_R8G8B8A8_UNORM;
+    desc.allocation_bytes = layout.bytes <= backing_bytes ? layout.bytes : 0;
+    return osvgpu_create_wddm_linear_allocation(device, backing, desc, handle, owned, calls);
+}
+
+/* Backing must already contain the SPH and native code. The production KMT
+ * callbacks take residency during creation. On failure the caller still owns
+ * any returned handle and must retain its backing until destruction completes. */
+static inline NTSTATUS osvgpu_create_wddm_shader_image(D3DKMT_HANDLE device,
+    void *backing, UINT backing_bytes, UINT code_bytes, D3DKMT_HANDLE &handle,
+    bool &owned, const osvgpu_wddm_calls &calls)
+{
+    const uint64_t image_bytes = uint64_t{OSVGPU_SHADER_HEADER_BYTES} + code_bytes;
+    osvgpu_umd_resource_desc desc{};
+    if (osvgpu_shader_code_is_framed(code_bytes) && image_bytes <= osvgpu_wddm_max_buffer_bytes) {
+        const auto bytes = static_cast<UINT>((image_bytes + 4095u) & ~uint64_t{4095});
+        desc.width = desc.pitch = static_cast<UINT>(image_bytes);
+        desc.allocation_bytes = bytes <= backing_bytes ? bytes : 0;
+    }
+    desc.height = 1;
+    desc.flags = OSVGPU_UMD_RESOURCE_BUFFER;
+    return osvgpu_create_wddm_linear_allocation(device, backing, desc, handle, owned, calls);
 }
 
 static inline NTSTATUS osvgpu_destroy_wddm_buffer(D3DKMT_HANDLE device,
