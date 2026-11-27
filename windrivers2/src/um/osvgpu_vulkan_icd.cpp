@@ -8,6 +8,7 @@
 #include <winternl.h>
 #include <ntstatus.h>
 #include "osvgpu_vulkan_wddm.hpp"
+#include "osvgpu/wddm_compute_store_profile.h"
 #define ICD_EXPORT __declspec(dllexport)
 #if !defined(__x86_64__) && !defined(_M_X64)
 #error "The Windows ICD is x64 only"
@@ -453,6 +454,7 @@ struct VkRecordedCommand {
     VkQueryPool query_pool; // vulkan/events_queries.inc
     uint64_t query_pool_id;
     uint32_t query_first, query_count;
+    const VkRecordedCommand *compute_descriptors;
 };
 static VkRecordedCommand *allocate_recorded_command(VkCommandBuffer,
     osvgpu_recorded_command_type);
@@ -491,6 +493,12 @@ struct osvgpu_submission_semaphore {
 struct osvgpu_submission_command {
     osvgpu_submission_command *next;
     VkCommandBuffer buffer;
+};
+struct osvgpu_submission_dispatch {
+    osvgpu_submission_dispatch *next;
+    const VkRecordedCommand *command;
+    VkBuffer storage;
+    osvgpu_wddm_compute_prepare packet;
 };
 struct osvgpu_submission_resource {
     osvgpu_submission_resource *next;
@@ -551,6 +559,7 @@ struct osvgpu_submission {
     osvgpu_submission_command *commands;
     osvgpu_submission_resource *resources;
     osvgpu_submission_uniform_draw *uniform_draws;
+    osvgpu_submission_dispatch *dispatches;
     VkFence fence;
     osvgpu_submission_events events;
 #ifdef OSVGPU_WDDM_FIXTURE
@@ -3278,6 +3287,13 @@ static constexpr VkExtent3D graphics_max_extent(bool extended)
         VkExtent3D{OSVGPU_SPIRV_LEGACY_WIDTH, OSVGPU_SPIRV_LEGACY_HEIGHT, 1};
 }
 
+static VkQueueFlags physical_shader_queue_flags(VkPhysicalDevice physical,
+    bool indexed = false, bool extended = false, bool attachment_work = false, bool uniform = false);
+static bool compute_enabled(VkDevice device)
+{
+    return device && device->transfer && device->transfer->backend.spirv_compute_store;
+}
+
 static VKAPI_ATTR void VKAPI_CALL get_properties(VkPhysicalDevice physical, VkPhysicalDeviceProperties *out)
 {
     *out = {};
@@ -3293,8 +3309,10 @@ static VKAPI_ATTR void VKAPI_CALL get_properties(VkPhysicalDevice physical, VkPh
         /* A mediated share of the host adapter. The name states the current
          * capability so tools do not present it as a full graphics device. */
         out->deviceType = VK_PHYSICAL_DEVICE_TYPE_VIRTUAL_GPU;
-        const bool graphics = physical_graphics_enabled(physical);
-        std::strcpy(out->deviceName, graphics ? "Open Source vGPU (NVIDIA RTX 6000 Ada, SPIR-V graphics)" :
+        const VkQueueFlags shader_queues = physical_shader_queue_flags(physical);
+        const bool graphics = (shader_queues & VK_QUEUE_GRAPHICS_BIT) != 0;
+        const bool compute = (shader_queues & VK_QUEUE_COMPUTE_BIT) != 0;
+        std::strcpy(out->deviceName, compute ? "Open Source vGPU (RTX 6000 Ada, experimental compute)" : graphics ? "Open Source vGPU (NVIDIA RTX 6000 Ada, SPIR-V graphics)" :
             "Open Source vGPU (NVIDIA RTX 6000 Ada, transfer only)");
         out->limits.maxMemoryAllocationCount = osvgpu_max_memory_allocations;
         out->limits.maxSamplerAllocationCount = osvgpu_max_sampler_allocations;
@@ -3349,8 +3367,30 @@ static VKAPI_ATTR void VKAPI_CALL get_properties(VkPhysicalDevice physical, VkPh
             limits.lineWidthRange[0] = limits.lineWidthRange[1] = 1.0f;
             limits.optimalBufferCopyOffsetAlignment = 4;
             limits.optimalBufferCopyRowPitchAlignment = 4;
-            return;
         }
+        if (compute) {
+            auto &limits = out->limits;
+            limits.maxImageArrayLayers = 1;
+            limits.bufferImageGranularity = 1;
+            limits.minTexelBufferOffsetAlignment = 1;
+            if (!limits.minUniformBufferOffsetAlignment)
+                limits.minUniformBufferOffsetAlignment = 1;
+            limits.minStorageBufferOffsetAlignment = 4;
+            limits.optimalBufferCopyOffsetAlignment = graphics ? 4 : 1;
+            limits.optimalBufferCopyRowPitchAlignment = graphics ? 4 : 1;
+            limits.maxStorageBufferRange = osvgpu_wddm_max_buffer_bytes;
+            limits.maxBoundDescriptorSets = 1;
+            limits.maxPerStageDescriptorStorageBuffers = 1;
+            limits.maxDescriptorSetStorageBuffers = 1;
+            if (!limits.maxPerStageResources) limits.maxPerStageResources = 1;
+            limits.discreteQueuePriorities = 1;
+            limits.maxComputeWorkGroupInvocations = 1;
+            for (unsigned axis = 0; axis < 3; ++axis) {
+                limits.maxComputeWorkGroupCount[axis] = 1;
+                limits.maxComputeWorkGroupSize[axis] = 1;
+            }
+        }
+        if (graphics || compute) return;
         // Object-model limits for the transfer-only implementation.
         out->limits.maxBoundDescriptorSets = 4;
         out->limits.maxPushConstantsSize = 128;
@@ -3397,13 +3437,14 @@ static_assert(!(supported_image_usage & VK_IMAGE_USAGE_SAMPLED_BIT),
     "production image usage requires a qualified sampling backend");
 #endif
 
-static bool physical_graphics_enabled(VkPhysicalDevice physical, bool indexed, bool extended, bool attachment_work, bool uniform)
+static VkQueueFlags physical_shader_queue_flags(VkPhysicalDevice physical, bool indexed,
+    bool extended, bool attachment_work, bool uniform)
 {
-    if (!owns_physical(physical)) return false;
+    if (!owns_physical(physical)) return 0;
     const auto &calls = transfer_calls();
     D3DKMT_OPENADAPTERFROMLUID adapter{};
     adapter.AdapterLuid = physical->luid;
-    if (calls.open_adapter(&adapter) != STATUS_SUCCESS || !adapter.hAdapter) return false;
+    if (calls.open_adapter(&adapter) != STATUS_SUCCESS || !adapter.hAdapter) return 0;
     osvgpu_umd_adapter_info info{};
     D3DKMT_QUERYADAPTERINFO query{};
     query.hAdapter = adapter.hAdapter;
@@ -3413,16 +3454,27 @@ static bool physical_graphics_enabled(VkPhysicalDevice physical, bool indexed, b
     const NTSTATUS status = calls.query_adapter(&query);
     const D3DKMT_CLOSEADAPTER close{adapter.hAdapter};
     const NTSTATUS close_status = calls.close_adapter(&close);
-    if (close_status != STATUS_SUCCESS) return false;
-    return status == STATUS_SUCCESS && info.magic == OSVGPU_UMD_ADAPTER_INFO_MAGIC &&
-        info.version == OSVGPU_UMD_ADAPTER_INFO_VERSION && info.size == sizeof(info) &&
-        info.device_id == 0x26b1 && (info.features & OSVGPU_UMD_FEATURE_SPIRV_RENDER_PASS) &&
+    if (close_status != STATUS_SUCCESS) return 0;
+    if (status != STATUS_SUCCESS || info.magic != OSVGPU_UMD_ADAPTER_INFO_MAGIC ||
+        info.version != OSVGPU_UMD_ADAPTER_INFO_VERSION || info.size != sizeof(info) ||
+        info.device_id != 0x26b1)
+        return 0;
+    VkQueueFlags flags = 0;
+    if ((info.features & OSVGPU_UMD_FEATURE_SPIRV_RENDER_PASS) &&
         (!attachment_work || (info.reserved & OSVGPU_UMD_FEATURE2_SPIRV_ATTACHMENT_WORK &&
             info.reserved & OSVGPU_UMD_FEATURE2_SPIRV_INDEXED &&
             info.reserved & OSVGPU_UMD_FEATURE2_SPIRV_EXTENDED)) &&
         (!uniform || (info.reserved & OSVGPU_UMD_FEATURE2_SPIRV_GRAPHICS_UNIFORM)) &&
         (!indexed || (info.reserved & OSVGPU_UMD_FEATURE2_SPIRV_INDEXED)) &&
-        (!(indexed || extended) || (info.reserved & OSVGPU_UMD_FEATURE2_SPIRV_EXTENDED));
+        (!(indexed || extended) || (info.reserved & OSVGPU_UMD_FEATURE2_SPIRV_EXTENDED)))
+        flags |= VK_QUEUE_GRAPHICS_BIT;
+    if (info.reserved & OSVGPU_UMD_FEATURE2_SPIRV_COMPUTE_STORE) flags |= VK_QUEUE_COMPUTE_BIT;
+    return flags;
+}
+
+static bool physical_graphics_enabled(VkPhysicalDevice physical, bool indexed, bool extended, bool attachment_work, bool uniform)
+{
+    return (physical_shader_queue_flags(physical, indexed, extended, attachment_work, uniform) & VK_QUEUE_GRAPHICS_BIT) != 0;
 }
 
 static constexpr VkImageUsageFlags rgba8_usage =
@@ -3486,7 +3538,7 @@ static VKAPI_ATTR void VKAPI_CALL get_queue_family_properties(
         if (!*count) return;
         out[0] = {};
         out[0].queueFlags = VK_QUEUE_TRANSFER_BIT;
-        if (physical_graphics_enabled(physical)) out[0].queueFlags |= VK_QUEUE_GRAPHICS_BIT;
+        out[0].queueFlags |= physical_shader_queue_flags(physical);
         out[0].queueCount = 1;
         out[0].minImageTransferGranularity = {1, 1, 1};
         *count = 1;
@@ -4258,9 +4310,14 @@ static void release_pipeline(VkPipeline pipeline)
     if (!device || (count && (!infos || !out)) ||
         !valid_pipeline_cache_allocator(allocator))
         return VK_ERROR_INITIALIZATION_FAILED;
-    if (cache && !find_pipeline_cache(device, cache))
-        return VK_ERROR_INITIALIZATION_FAILED;
     for (uint32_t i = 0; i < count; ++i) out[i] = VK_NULL_HANDLE;
+#ifndef OSVGPU_WDDM_FIXTURE
+    if (!compute_enabled(device)) return VK_ERROR_FEATURE_NOT_PRESENT;
+#endif
+    AcquireSRWLockShared(&device->sync_lock);
+    const bool cache_valid = !cache || find_pipeline_cache(device, cache);
+    ReleaseSRWLockShared(&device->sync_lock);
+    if (!cache_valid) return VK_ERROR_INITIALIZATION_FAILED;
     VkResult first_error = VK_SUCCESS;
     for (uint32_t i = 0; i < count; ++i) {
         const VkComputePipelineCreateInfo &info = infos[i];
@@ -4273,8 +4330,11 @@ static void release_pipeline(VkPipeline pipeline)
             continue;
         }
         size_t entry_bytes = std::strlen(info.stage.pName);
+        // The application keeps these immutable inputs alive through creation.
+        AcquireSRWLockShared(&device->sync_lock);
         VkShaderModule module = find_shader_module(device, info.stage.module);
         VkPipelineLayout layout = find_pipeline_layout(device, info.layout);
+        ReleaseSRWLockShared(&device->sync_lock);
         if (!module || !layout || !entry_bytes || entry_bytes > 255 ||
             module->code_size / sizeof(uint32_t) > UINT32_MAX) {
             if (first_error == VK_SUCCESS) first_error = VK_ERROR_INITIALIZATION_FAILED;
@@ -4294,7 +4354,11 @@ static void release_pipeline(VkPipeline pipeline)
                     storage_binding = true;
             }
         }
-        if (!storage_binding) {
+        if (!storage_binding || (compute_enabled(device) &&
+            (layout->set_layout_count != 1 || layout->set_layouts[0].flags ||
+             layout->set_layouts[0].binding_count != 1 ||
+             layout->set_layouts[0].bindings[0].stageFlags != VK_SHADER_STAGE_COMPUTE_BIT ||
+             layout->push_constant_range_count))) {
             if (first_error == VK_SUCCESS) first_error = VK_ERROR_FEATURE_NOT_PRESENT;
             continue;
         }
@@ -4326,6 +4390,8 @@ static void release_pipeline(VkPipeline pipeline)
         char error[256]{};
         const int status = compile_compute(&request, &compiled, error, sizeof(error));
         if (status != 0 || !compiled.program.code || !compiled.program.code_bytes) {
+            if (compiled.program.code) compiler_free(&compiled.program);
+            std::fprintf(stderr, "osvgpu compute: compiler status=%d %s\n", status, error);
             FreeLibrary(compiler);
             const VkResult result = status == OSVGPU_COMPILE_NOMEM ? VK_ERROR_OUT_OF_HOST_MEMORY :
                 status == OSVGPU_COMPILE_INVALID ? VK_ERROR_INVALID_SHADER_NV : VK_ERROR_FEATURE_NOT_PRESENT;
@@ -4348,6 +4414,35 @@ static void release_pipeline(VkPipeline pipeline)
         pipeline->compiler_module = compiler;
         pipeline->compiler_free = compiler_free;
         pipeline->program = compiled.program;
+        if (compute_enabled(device)) {
+            if (!osvgpu_wddm_compute_store_matches(&compiled)) {
+                std::fprintf(stderr, "osvgpu compute: unsupported image (%u bytes, %u GPRs)\n",
+                    compiled.program.code_bytes, compiled.program.gprs);
+                release_pipeline(pipeline);
+                if (first_error == VK_SUCCESS) first_error = VK_ERROR_FEATURE_NOT_PRESENT;
+                continue;
+            }
+            auto *storage = static_cast<osvgpu_pending_staging *>(std::calloc(1, sizeof(osvgpu_pending_staging)));
+            pipeline->graphics_storage[0] = storage;
+            NTSTATUS upload = STATUS_NO_MEMORY;
+            if (storage) {
+                storage->backing = VirtualAlloc(nullptr, osvgpu_page_bytes,
+                    MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+                if (storage->backing) {
+                    std::memcpy(storage->backing, compiled.program.code, compiled.program.code_bytes);
+                    bool owned = false;
+                    upload = osvgpu_create_wddm_buffer(device->transfer->backend.device,
+                        storage->backing, osvgpu_page_bytes, storage->allocation, owned, transfer_calls());
+                }
+            }
+            std::fprintf(stderr, "osvgpu compute: upload NTSTATUS=0x%08lx\n",
+                static_cast<unsigned long>(upload));
+            if (upload != STATUS_SUCCESS) {
+                release_pipeline(pipeline);
+                if (first_error == VK_SUCCESS) first_error = VK_ERROR_OUT_OF_DEVICE_MEMORY;
+                continue;
+            }
+        }
         AcquireSRWLockExclusive(&device->sync_lock);
         pipeline->next = device->pipelines;
         device->pipelines = pipeline;
@@ -5031,12 +5126,13 @@ extern "C" VKAPI_ATTR void VKAPI_CALL osvgpu_vulkan_fixture_cmd_reset_event(VkCo
 }
 #endif
 
-static bool transfer_wait_stage_mask_valid(VkPipelineStageFlags stages)
+static bool graphics_enabled(VkDevice device);
+
+#include "vulkan/compute_sync_scopes.inc"
+
+static bool wddm_wait_stage_mask_valid(VkDevice device, VkPipelineStageFlags stages)
 {
-    constexpr VkPipelineStageFlags supported = VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT |
-        VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT |
-        VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
-    return stages && (stages & ~supported) == 0;
+    return wait_scope_valid(stages, compute_enabled(device), graphics_enabled(device));
 }
 
 #ifdef OSVGPU_WDDM_FIXTURE
@@ -5347,7 +5443,7 @@ static VkResult enqueue_timeline_submit(VkDevice device, uint32_t count,
                 (batch.pSignalSemaphores[j]->timeline && (!values || !values->signal_values)))
                 result = VK_ERROR_INITIALIZATION_FAILED;
         for (uint32_t j = 0; j < batch.waitSemaphoreCount; ++j)
-            if (!transfer_wait_stage_mask_valid(batch.pWaitDstStageMask[j]))
+            if (!wddm_wait_stage_mask_valid(device, batch.pWaitDstStageMask[j]))
                 result = VK_ERROR_INITIALIZATION_FAILED;
         for (uint32_t j = 0; result == VK_SUCCESS && j < batch.waitSemaphoreCount; ++j) {
             VkSemaphore sem = batch.pWaitSemaphores[j];
@@ -7492,7 +7588,8 @@ static VKAPI_ATTR VkResult VKAPI_CALL create_buffer(VkDevice device,
             (graphics_enabled(device) && device->transfer->backend.spirv_indexed ?
                 VK_BUFFER_USAGE_INDEX_BUFFER_BIT : 0) |
             (device->transfer && device->transfer->backend.spirv_graphics_uniform ?
-                VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT : 0))))
+                VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT : 0) | (compute_enabled(device) ?
+                VK_BUFFER_USAGE_STORAGE_BUFFER_BIT : 0))))
         return VK_ERROR_FEATURE_NOT_PRESENT;
     if (!round_buffer_requirements(info->size, requirements_size))
         return VK_ERROR_OUT_OF_DEVICE_MEMORY;
@@ -9205,6 +9302,12 @@ static bool command_buffer_recording(VkCommandBuffer buffer)
         return;
     }
     VkDevice device = buffer->owner;
+#ifndef OSVGPU_WDDM_FIXTURE
+    if (bind_point == VK_PIPELINE_BIND_POINT_COMPUTE && !compute_enabled(device)) {
+        buffer->bad_command = true;
+        return;
+    }
+#endif
     AcquireSRWLockExclusive(&device->sync_lock);
     VkPipeline found = find_pipeline(device, pipeline);
     const bool valid = found && !found->destroy_requested &&
@@ -9245,15 +9348,24 @@ static bool command_buffer_recording(VkCommandBuffer buffer)
     uint32_t group_x, uint32_t group_y, uint32_t group_z)
 {
     if (!command_buffer_recording(buffer)) return;
-    if (group_x > 65535u ||
-        group_y > 65535u || group_z > 65535u) {
+    const bool enabled = compute_enabled(buffer->owner);
+#ifndef OSVGPU_WDDM_FIXTURE
+    if (!enabled) { buffer->bad_command = true; return; }
+#endif
+    const uint32_t limit = enabled ? 1 : 65535;
+    if (group_x > limit || group_y > limit || group_z > limit) {
         buffer->bad_command = true;
         return;
     }
     VkPipeline bound = VK_NULL_HANDLE;
-    for (VkRecordedCommand *item = buffer->commands; item; item = item->next)
+    const VkRecordedCommand *descriptors = nullptr;
+    for (VkRecordedCommand *item = buffer->commands; item; item = item->next) {
+        if (item->bind_point != VK_PIPELINE_BIND_POINT_COMPUTE) continue;
         if (item->type == osvgpu_recorded_command_type::bind_pipeline)
             bound = item->pipeline;
+        if (item->type == osvgpu_recorded_command_type::bind_descriptor_sets)
+            descriptors = item;
+    }
     if (!bound) {
         buffer->bad_command = true;
         return;
@@ -9262,6 +9374,7 @@ static bool command_buffer_recording(VkCommandBuffer buffer)
         osvgpu_recorded_command_type::dispatch);
     if (!command) return;
     command->pipeline = bound;
+    command->compute_descriptors = descriptors;
     command->dispatch_x = group_x;
     command->dispatch_y = group_y;
     command->dispatch_z = group_z;
@@ -9658,6 +9771,10 @@ extern "C" void WINAPI osvgpu_vulkan_test_push_descriptor_template2_core(
         bind_point == VK_PIPELINE_BIND_POINT_COMPUTE) && pipeline_layout &&
         set_count != 0 && set_count <= 4 && sets &&
         (dynamic_offset_count == 0 || dynamic_offsets);
+#ifndef OSVGPU_WDDM_FIXTURE
+    valid = valid && bind_point == VK_PIPELINE_BIND_POINT_COMPUTE &&
+        compute_enabled(buffer->owner);
+#endif
     uint64_t set_generations[4]{};
     AcquireSRWLockShared(&buffer->owner->sync_lock);
     VkPipelineLayout found_layout = valid ? find_pipeline_layout(buffer->owner,
@@ -10656,9 +10773,18 @@ static VKAPI_ATTR void VKAPI_CALL cmd_pipeline_barrier(VkCommandBuffer command_b
     const VkBufferMemoryBarrier *buffer_barriers, uint32_t image_barrier_count,
     const VkImageMemoryBarrier *image_barriers)
 {
-    bool valid = command_buffer_recording(command_buffer) &&
-        valid_transfer_barrier_stage_mask(src_stage) &&
-        valid_transfer_barrier_stage_mask(dst_stage) &&
+    const bool recording = command_buffer_recording(command_buffer);
+    const bool compute = recording && compute_enabled(command_buffer->owner);
+    const bool graphics = recording && graphics_enabled(command_buffer->owner);
+    const auto valid_stages = [compute, graphics](VkPipelineStageFlags stages) {
+        return compute ? wait_scope_valid(stages & ~VK_PIPELINE_STAGE_HOST_BIT, true, graphics) ||
+            stages == VK_PIPELINE_STAGE_HOST_BIT : valid_transfer_barrier_stage_mask(stages);
+    };
+    const auto valid_access = [compute, graphics](VkAccessFlags access, VkPipelineStageFlags stages) {
+        return compute ? compute_barrier_access_valid(access, stages, graphics) :
+            valid_transfer_barrier_access(access, stages);
+    };
+    bool valid = recording && valid_stages(src_stage) && valid_stages(dst_stage) &&
         !(dependency_flags & ~VK_DEPENDENCY_BY_REGION_BIT) &&
         (!memory_barrier_count || memory_barriers) &&
         (!buffer_barrier_count || buffer_barriers) &&
@@ -10669,8 +10795,8 @@ static VKAPI_ATTR void VKAPI_CALL cmd_pipeline_barrier(VkCommandBuffer command_b
     for (uint32_t i = 0; valid && i < memory_barrier_count; ++i) {
         const auto &barrier = memory_barriers[i];
         valid = barrier.sType == VK_STRUCTURE_TYPE_MEMORY_BARRIER && !barrier.pNext &&
-            valid_transfer_barrier_access(barrier.srcAccessMask, src_stage) &&
-            valid_transfer_barrier_access(barrier.dstAccessMask, dst_stage);
+            valid_access(barrier.srcAccessMask, src_stage) &&
+            valid_access(barrier.dstAccessMask, dst_stage);
     }
     for (uint32_t i = 0; valid && i < buffer_barrier_count; ++i) {
         const auto &barrier = buffer_barriers[i];
@@ -10686,8 +10812,8 @@ static VKAPI_ATTR void VKAPI_CALL cmd_pipeline_barrier(VkCommandBuffer command_b
             buffer->owner == command_buffer->owner && buffer->live &&
             !buffer->destroy_requested && barrier.offset < buffer->size && size &&
             size <= buffer->size - barrier.offset &&
-            valid_transfer_barrier_access(barrier.srcAccessMask, src_stage) &&
-            valid_transfer_barrier_access(barrier.dstAccessMask, dst_stage);
+            valid_access(barrier.srcAccessMask, src_stage) &&
+            valid_access(barrier.dstAccessMask, dst_stage);
     }
     for (uint32_t i = 0; valid && i < image_barrier_count; ++i) {
         const auto &barrier = image_barriers[i];
@@ -10704,8 +10830,8 @@ static VKAPI_ATTR void VKAPI_CALL cmd_pipeline_barrier(VkCommandBuffer command_b
             range.levelCount == 1 && !range.baseArrayLayer && range.layerCount == 1 &&
             valid_image_layout(barrier.oldLayout, false) &&
             valid_image_layout(barrier.newLayout, true) &&
-            valid_transfer_barrier_access(barrier.srcAccessMask, src_stage) &&
-            valid_transfer_barrier_access(barrier.dstAccessMask, dst_stage);
+            valid_access(barrier.srcAccessMask, src_stage) &&
+            valid_access(barrier.dstAccessMask, dst_stage);
     }
     if (!valid) {
         if (command_buffer && command_buffer->state == osvgpu_command_state::recording)
@@ -11431,6 +11557,7 @@ extern "C" void osvgpu_vulkan_fixture_observe_event_wait(VkDevice device, HANDLE
 #endif
 
 #include "vulkan/events_queries.inc"
+#include "vulkan/spirv_compute.inc"
 
 static NTSTATUS execute_command_stream(VkDevice device, osvgpu_submission &submission,
     VkCommandBuffer buffer)
@@ -11462,7 +11589,9 @@ static NTSTATUS execute_command_stream(VkDevice device, osvgpu_submission &submi
             continue;
         }
         NTSTATUS status = STATUS_SUCCESS;
-        if (command->type == osvgpu_recorded_command_type::draw) {
+        if (command->type == osvgpu_recorded_command_type::dispatch) {
+            status = execute_compute_dispatch(device, submission, *command);
+        } else if (command->type == osvgpu_recorded_command_type::draw) {
             if (command->draw_layout_transition) continue;
             VkImage image = VK_NULL_HANDLE;
             for (auto *pin = submission.resources; pin; pin = pin->next) {
@@ -11780,6 +11909,11 @@ static void release_submission_commands(osvgpu_submission &submission, bool reti
         else --static_cast<VkBuffer>(entry->object)->pending_uses;
         std::free(entry);
     }
+    while (submission.dispatches) {
+        auto *dispatch = submission.dispatches;
+        submission.dispatches = dispatch->next;
+        std::free(dispatch);
+    }
     if (submission.fence) {
         if (retire) submission.fence->signaled = true;
         submission.fence->in_flight = false;
@@ -12020,6 +12154,7 @@ static void finish_timeline_progress(VkDevice device)
 #include "vulkan/spirv_push_constants.inc"
 #include "vulkan/spirv_resources.inc"
 
+// The caller holds sync_lock while resolving descriptors and pinning their backing.
 static VkResult validate_recorded_stream(VkDevice device, osvgpu_submission &submission, VkCommandBuffer buffer)
 {
     const VkResult reservation = reserve_command_occurrence(submission, buffer);
@@ -12064,6 +12199,21 @@ static VkResult validate_recorded_stream(VkDevice device, osvgpu_submission &sub
             }
             uniform_bind = nullptr;
             push = {};
+            continue;
+        }
+        if (compute_enabled(device) &&
+            command->type == osvgpu_recorded_command_type::bind_descriptor_sets &&
+            command->bind_point == VK_PIPELINE_BIND_POINT_COMPUTE) continue;
+        if (compute_enabled(device) &&
+            command->type == osvgpu_recorded_command_type::bind_pipeline &&
+            command->bind_point == VK_PIPELINE_BIND_POINT_COMPUTE) {
+            if (!command->pipeline || command->pipeline->destroy_requested)
+                return VK_ERROR_INITIALIZATION_FAILED;
+            continue;
+        }
+        if (compute_enabled(device) && command->type == osvgpu_recorded_command_type::dispatch) {
+            const VkResult result = plan_compute_dispatch(device, submission, *command);
+            if (result != VK_SUCCESS) return result;
             continue;
         }
         auto valid_destination = [device](VkBuffer destination) {
@@ -12481,10 +12631,12 @@ static VKAPI_ATTR VkResult VKAPI_CALL queue_submit(VkQueue queue, uint32_t count
 #endif
         for (uint32_t j = 0; j < batch.waitSemaphoreCount; ++j) {
             osvgpu_submission_semaphore *semaphore = nullptr;
-            if (transfer_wait_stage_mask_valid(batch.pWaitDstStageMask[j]))
-                validation_result = reserve_planned_semaphore(device, submission, batch.pWaitSemaphores[j], semaphore);
-            if (!transfer_wait_stage_mask_valid(batch.pWaitDstStageMask[j]) ||
-                validation_result != VK_SUCCESS || !semaphore->planned_signaled) {
+            if (!wddm_wait_stage_mask_valid(device, batch.pWaitDstStageMask[j])) {
+                valid = false;
+                break;
+            }
+            validation_result = reserve_planned_semaphore(device, submission, batch.pWaitSemaphores[j], semaphore);
+            if (validation_result != VK_SUCCESS || !semaphore->planned_signaled) {
                 valid = false;
                 break;
             }
@@ -12658,7 +12810,7 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL osvgpu_vulkan_fixture_queue_submit2(Vk
         for (uint32_t j = 0; j < src.waitSemaphoreInfoCount; ++j) {
             const auto &sem = src.pWaitSemaphoreInfos[j];
             if (sem.sType != VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO || sem.pNext ||
-                sem.deviceIndex != 0 || !transfer_wait_stage_mask_valid(
+                sem.deviceIndex != 0 || !wddm_wait_stage_mask_valid(queue->owner,
                     static_cast<VkPipelineStageFlags>(sem.stageMask)) ||
                 static_cast<uint64_t>(static_cast<VkPipelineStageFlags>(sem.stageMask)) != sem.stageMask)
                 return VK_ERROR_INITIALIZATION_FAILED;
@@ -12676,7 +12828,7 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL osvgpu_vulkan_fixture_queue_submit2(Vk
         for (uint32_t j = 0; j < src.signalSemaphoreInfoCount; ++j) {
             const auto &sem = src.pSignalSemaphoreInfos[j];
             if (sem.sType != VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO || sem.pNext ||
-                sem.deviceIndex != 0 || !transfer_wait_stage_mask_valid(
+                sem.deviceIndex != 0 || !wddm_wait_stage_mask_valid(queue->owner,
                     static_cast<VkPipelineStageFlags>(sem.stageMask)) ||
                 static_cast<uint64_t>(static_cast<VkPipelineStageFlags>(sem.stageMask)) != sem.stageMask ||
                 sem.stageMask != VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT)
@@ -13382,6 +13534,25 @@ static VKAPI_ATTR void VKAPI_CALL get_sparse_image_format_properties2(
 
 #ifdef _WIN32
 #include "vulkan/memory.inc"
+
+static PFN_vkVoidFunction spirv_compute_proc_addr(const char *name)
+{
+    if (!std::strcmp(name, "vkCreateComputePipelines"))
+        return reinterpret_cast<PFN_vkVoidFunction>(create_compute_pipelines);
+    if (!std::strcmp(name, "vkDestroyPipeline"))
+        return reinterpret_cast<PFN_vkVoidFunction>(destroy_pipeline);
+    if (!std::strcmp(name, "vkCmdBindPipeline"))
+        return reinterpret_cast<PFN_vkVoidFunction>(cmd_bind_pipeline);
+    if (!std::strcmp(name, "vkCmdBindDescriptorSets"))
+        return reinterpret_cast<PFN_vkVoidFunction>(cmd_bind_descriptor_sets);
+    if (!std::strcmp(name, "vkCmdDispatch"))
+        return reinterpret_cast<PFN_vkVoidFunction>(cmd_dispatch);
+    return nullptr;
+}
+#endif
+
+#ifdef OSVGPU_WDDM_FIXTURE
+static thread_local bool fixture_native_compute_dispatch;
 #endif
 
 static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL get_device_proc_addr(
@@ -13394,10 +13565,12 @@ static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL get_device_proc_addr(
     if (graphics_enabled(device))
         if (auto command = spirv_graphics_proc_addr(name, device->transfer->backend.spirv_indexed, attachment_work_enabled(device)))
             return command;
+    if (compute_enabled(device))
+        if (auto command = spirv_compute_proc_addr(name)) return command;
     if (!std::strcmp(name, "vkDestroyDevice"))
         return reinterpret_cast<PFN_vkVoidFunction>(destroy_device);
 #ifdef OSVGPU_WDDM_FIXTURE
-    if (!std::strcmp(name, "vkCreateComputePipelines"))
+    if (!fixture_native_compute_dispatch && !std::strcmp(name, "vkCreateComputePipelines"))
         return reinterpret_cast<PFN_vkVoidFunction>(create_compute_pipelines);
     if (!std::strcmp(name, "vkDestroyPipeline"))
         return reinterpret_cast<PFN_vkVoidFunction>(destroy_pipeline);
@@ -13428,7 +13601,7 @@ static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL get_device_proc_addr(
 #ifdef OSVGPU_WDDM_FIXTURE
     if (!std::strcmp(name, "vkCmdBindPipeline"))
         return reinterpret_cast<PFN_vkVoidFunction>(cmd_bind_pipeline);
-    if (!std::strcmp(name, "vkCmdDispatch"))
+    if (!fixture_native_compute_dispatch && !std::strcmp(name, "vkCmdDispatch"))
         return reinterpret_cast<PFN_vkVoidFunction>(cmd_dispatch);
     if (!std::strcmp(name, "vkCmdPushDescriptorSetKHR"))
         return reinterpret_cast<PFN_vkVoidFunction>(cmd_push_descriptor_set);
@@ -13630,6 +13803,15 @@ static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL get_device_proc_addr(
 }
 
 #ifdef OSVGPU_WDDM_FIXTURE
+extern "C" PFN_vkVoidFunction osvgpu_vulkan_fixture_native_compute_proc_addr(
+    VkDevice device, const char *name)
+{
+    fixture_native_compute_dispatch = true;
+    const auto proc = get_device_proc_addr(device, name);
+    fixture_native_compute_dispatch = false;
+    return proc;
+}
+
 static bool fixture_compute_recording(VkDevice device, VkPipeline pipeline)
 {
     auto fail = [](const char *where) { fprintf(stderr, "compute recording fixture: %s\n", where); return false; };
@@ -13854,15 +14036,19 @@ vk_icdGetInstanceProcAddr(VkInstance instance, const char *name)
             }
     }
 #endif
-    if (auto command = spirv_graphics_proc_addr(name, true, true)) {
+    const auto compute_proc = spirv_compute_proc_addr(name);
+    if (auto command = spirv_graphics_proc_addr(name, true, true); command || compute_proc) {
         discovery_lock_guard guard(instance->discovery_lock);
 #if defined(OSVGPU_WDDM_FIXTURE) || defined(OSVGPU_ENABLE_PUBLIC_WDDM_DISCOVERY)
         if (discover_instance_adapters(instance) == VK_SUCCESS)
             for (uint32_t i = 0; i < instance->physical_count; ++i) {
                 auto *physical = instance->physical_devices[i];
-                if (physical->seen_generation == instance->adapter_generation &&
-                    physical_graphics_enabled(physical, indexed_graphics_proc_addr(name) != nullptr,
-                        false, !std::strcmp(name, "vkCmdClearAttachments"))) return command;
+                if (physical->seen_generation != instance->adapter_generation) continue;
+                const auto flags = physical_shader_queue_flags(physical,
+                    indexed_graphics_proc_addr(name) != nullptr, false,
+                    !std::strcmp(name, "vkCmdClearAttachments"));
+                if (command && (flags & VK_QUEUE_GRAPHICS_BIT)) return command;
+                if (compute_proc && (flags & VK_QUEUE_COMPUTE_BIT)) return compute_proc;
             }
 #endif
     }

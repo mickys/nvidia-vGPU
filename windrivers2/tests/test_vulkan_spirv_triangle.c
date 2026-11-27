@@ -70,8 +70,76 @@ static void check_pixels(const unsigned char *image, int dynamic)
     pixel(image, x_origin + 25, y_origin + 7, (const unsigned char[]){255,0,255,255}, 0);
 }
 
+struct compute_store {
+    VkDescriptorSetLayout set_layout;
+    VkPipelineLayout layout;
+    VkPipeline pipeline;
+    VkDescriptorPool pool;
+    VkDescriptorSet set;
+};
+
+static struct compute_store make_compute(VkDevice device, VkBuffer vertex)
+{
+    struct compute_store store;
+    const VkDescriptorSetLayoutBinding binding = {0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+        1, VK_SHADER_STAGE_COMPUTE_BIT, NULL};
+    VK(vkCreateDescriptorSetLayout(device, &(VkDescriptorSetLayoutCreateInfo){
+        .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+        .bindingCount = 1, .pBindings = &binding}, NULL, &store.set_layout));
+    VK(vkCreatePipelineLayout(device, &(VkPipelineLayoutCreateInfo){
+        .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
+        .setLayoutCount = 1, .pSetLayouts = &store.set_layout}, NULL, &store.layout));
+    VkShaderModule cs = shader(device, "compute.spv");
+    VK(vkCreateComputePipelines(device, VK_NULL_HANDLE, 1, &(VkComputePipelineCreateInfo){
+        .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO, .layout = store.layout,
+        .basePipelineIndex = -1, .stage = {
+            .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+            .stage = VK_SHADER_STAGE_COMPUTE_BIT, .module = cs, .pName = "writeResult"}},
+        NULL, &store.pipeline));
+    vkDestroyShaderModule(device, cs, NULL);
+    const VkDescriptorPoolSize pool_size = {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1};
+    VK(vkCreateDescriptorPool(device, &(VkDescriptorPoolCreateInfo){
+        .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, .maxSets = 1,
+        .poolSizeCount = 1, .pPoolSizes = &pool_size}, NULL, &store.pool));
+    VK(vkAllocateDescriptorSets(device, &(VkDescriptorSetAllocateInfo){
+        .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, .descriptorPool = store.pool,
+        .descriptorSetCount = 1, .pSetLayouts = &store.set_layout}, &store.set));
+    vkUpdateDescriptorSets(device, 1, &(VkWriteDescriptorSet){
+        .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = store.set,
+        .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+        .pBufferInfo = &(VkDescriptorBufferInfo){vertex, 36, 16}}, 0, NULL);
+    return store;
+}
+
+static void dispatch_store(VkCommandBuffer command, const struct compute_store *store)
+{
+    vkCmdBindPipeline(command, VK_PIPELINE_BIND_POINT_COMPUTE, store->pipeline);
+    vkCmdBindDescriptorSets(command, VK_PIPELINE_BIND_POINT_COMPUTE, store->layout,
+        0, 1, &store->set, 0, NULL);
+    vkCmdDispatch(command, 1, 1, 1);
+}
+
+static void compute_vertex_barrier(VkCommandBuffer command, VkBuffer vertex,
+    VkBool32 compute_first)
+{
+    const VkPipelineStageFlags compute = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
+    const VkPipelineStageFlags input = VK_PIPELINE_STAGE_VERTEX_INPUT_BIT;
+    const VkAccessFlags store = VK_ACCESS_SHADER_WRITE_BIT;
+    const VkAccessFlags read = VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT;
+    const VkBufferMemoryBarrier barrier = {.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER,
+        .srcAccessMask = compute_first ? store : read, .dstAccessMask = compute_first ? read : store,
+        .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+        .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .buffer = vertex,
+        .offset = 0, .size = VK_WHOLE_SIZE};
+    vkCmdPipelineBarrier(command, compute_first ? compute : input, compute_first ? input : compute,
+        0, 0, NULL, 1, &barrier, 0, NULL);
+}
+
 int main(int argc, char **argv)
 {
+    const VkBool32 compute_first = argc == 2 && !strcmp(argv[1], "--compute-first");
+    const VkBool32 compute_last = argc == 2 && !strcmp(argv[1], "--compute-last");
+    const VkBool32 mixed_compute = compute_first || compute_last;
     setvbuf(stdout, NULL, _IONBF, 0);
     CHECK(argc <= 2);
     const uint32_t first_instance = argc == 2 && !strcmp(argv[1], "indexed16-first-instance");
@@ -97,7 +165,7 @@ int main(int argc, char **argv)
     const int mixed_viewport = !strcmp(mode, "mixed-viewport") || !strcmp(mode, "stale-scissor");
     const int mixed_scissor = !strcmp(mode, "mixed-scissor") || !strcmp(mode, "stale-viewport");
     const int stale = !strncmp(mode, "stale-", 6);
-    const int dynamic = argc == 1 || !strcmp(mode, "odd") || indexed ||
+    const int dynamic = mixed_compute || argc == 1 || !strcmp(mode, "odd") || indexed ||
         tiny_dynamic || mixed_viewport || mixed_scissor || multipass || uniform || push_constants;
     const int odd = argc == 2 && !strcmp(argv[1], "odd");
     CHECK(dynamic || tiny_static || !strcmp(mode, "static"));
@@ -152,11 +220,21 @@ int main(int argc, char **argv)
         limits->discreteQueuePriorities == 1);
     CHECK(limits->optimalBufferCopyOffsetAlignment == 4 &&
         limits->optimalBufferCopyRowPitchAlignment == 4);
-    CHECK(limits->maxBoundDescriptorSets == (limits->maxUniformBufferRange ? 1u : 0u) &&
-        limits->maxPushConstantsSize == 0);
+    CHECK(limits->maxBoundDescriptorSets <= 1 && (!mixed_compute || limits->maxBoundDescriptorSets == 1) && limits->maxPushConstantsSize == 0);
+    if (!mixed_compute)
+        CHECK(limits->maxBoundDescriptorSets == (limits->maxUniformBufferRange ? 1u : 0u));
     if (uniform) CHECK(limits->maxUniformBufferRange == 65536 &&
         limits->minUniformBufferOffsetAlignment == 256 &&
         limits->maxPerStageDescriptorUniformBuffers == 1);
+    if (mixed_compute) {
+        CHECK(limits->maxComputeWorkGroupInvocations == 1 &&
+            limits->maxPerStageDescriptorStorageBuffers == 1 &&
+            limits->maxDescriptorSetStorageBuffers == 1 &&
+            limits->maxStorageBufferRange >= 16 && limits->minStorageBufferOffsetAlignment == 4);
+        for (unsigned axis = 0; axis < 3; ++axis)
+            CHECK(limits->maxComputeWorkGroupCount[axis] == 1 &&
+                limits->maxComputeWorkGroupSize[axis] == 1);
+    }
     vkGetPhysicalDeviceQueueFamilyProperties(physical, &count, NULL);
     VkQueueFamilyProperties *queues = calloc(count, sizeof(*queues));
     CHECK(queues);
@@ -164,9 +242,10 @@ int main(int argc, char **argv)
     uint32_t family = 0;
     while (family < count && !(queues[family].queueFlags & VK_QUEUE_GRAPHICS_BIT)) family++;
     CHECK(count == 1 && family == 0);
-    CHECK(queues[family].queueFlags == (VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_TRANSFER_BIT) &&
+    CHECK(queues[family].queueFlags == (VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_TRANSFER_BIT | (queues[family].queueFlags & VK_QUEUE_COMPUTE_BIT)) &&
         queues[family].queueCount == 1 && queues[family].timestampValidBits == 0);
     printf("Queue family=%u flags=0x%x\n", family, queues[family].queueFlags);
+    CHECK(!mixed_compute || (queues[family].queueFlags & VK_QUEUE_COMPUTE_BIT));
     free(queues);
     const float priority = 1;
     VkDevice device;
@@ -242,7 +321,8 @@ int main(int argc, char **argv)
     VK(vkCreateBuffer(device, &(VkBufferCreateInfo){.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
         .size = short_vertex ? 15 : sizeof(vertices) + (shared_index ? sizeof(indices32) : 0),
         .usage = VK_BUFFER_USAGE_VERTEX_BUFFER_BIT |
-            (shared_index ? VK_BUFFER_USAGE_INDEX_BUFFER_BIT : 0)}, NULL, &vertex));
+            (shared_index ? VK_BUFFER_USAGE_INDEX_BUFFER_BIT : 0) |
+            (mixed_compute ? VK_BUFFER_USAGE_STORAGE_BUFFER_BIT : 0)}, NULL, &vertex));
     vkGetBufferMemoryRequirements(device, vertex, &req);
     VkDeviceMemory vertex_memory = allocate(device, physical, req,
         VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
@@ -251,6 +331,8 @@ int main(int argc, char **argv)
     VK(vkMapMemory(device, vertex_memory, 0, VK_WHOLE_SIZE, 0, &vertex_data));
     CHECK(((uintptr_t)vertex_data % limits->minMemoryMapAlignment) == 0 &&
         (((uintptr_t)mapped - buffer_offset) % limits->minMemoryMapAlignment) == 0);
+    const VkDeviceSize vertex_bytes = req.size;
+    memset(vertex_data, 0xa5, (size_t)vertex_bytes);
     memcpy(vertex_data, vertices, short_vertex ? 15 : sizeof(vertices));
     if (shared_index)
         memcpy((unsigned char *)vertex_data + sizeof(vertices), indices32, sizeof(indices32));
@@ -456,6 +538,9 @@ int main(int argc, char **argv)
             .dynamicStateCount = 1, .pDynamicStates = &component};
         VK(vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1, &pipeline_info, NULL, &mixed));
     }
+    struct compute_store store = {0};
+    if (mixed_compute) store = make_compute(device, vertex);
+
     VkCommandPool pool;
     VK(vkCreateCommandPool(device, &(VkCommandPoolCreateInfo){.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
         .queueFamilyIndex = family}, NULL, &pool));
@@ -482,6 +567,10 @@ int main(int argc, char **argv)
         else
             vkCmdPushConstants(cmd, layout, VK_SHADER_STAGE_FRAGMENT_BIT, 16, 16, stale_color);
         vkCmdExecuteCommands(cmd, 1, &secondary);
+    }
+    if (compute_first) {
+        dispatch_store(cmd, &store);
+        compute_vertex_barrier(cmd, vertex, VK_TRUE);
     }
     vkCmdBeginRenderPass(cmd, &(VkRenderPassBeginInfo){.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
         .renderPass = pass, .framebuffer = framebuffer, .renderArea = {{0,0},{width,height}},
@@ -558,8 +647,8 @@ int main(int argc, char **argv)
         vkCmdDraw(cmd, 3, 1, 4, 0);
     } else {
         printf("draw dynamic=%d vertexCount=%d instanceCount=%d firstVertex=1\n",
-            dynamic, dynamic ? 6 : 3, dynamic ? 2 : 1);
-        vkCmdDraw(cmd, dynamic ? 6 : 3, dynamic ? 2 : 1, 1, 0);
+            dynamic, dynamic && !mixed_compute ? 6 : 3, dynamic && !mixed_compute ? 2 : 1);
+        vkCmdDraw(cmd, dynamic && !mixed_compute ? 6 : 3, dynamic && !mixed_compute ? 2 : 1, 1, 0);
     }
     vkCmdEndRenderPass(cmd);
     if (multipass) {
@@ -579,6 +668,14 @@ int main(int argc, char **argv)
             2, rects);
         vkCmdEndRenderPass(cmd);
     }
+    if (compute_last) {
+        compute_vertex_barrier(cmd, vertex, VK_FALSE);
+        dispatch_store(cmd, &store);
+    }
+    if (mixed_compute) vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+        VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &(VkMemoryBarrier){
+            .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER, .srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT,
+            .dstAccessMask = VK_ACCESS_HOST_READ_BIT}, 0, NULL, 0, NULL);
     vkCmdCopyImageToBuffer(cmd, image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, buffer, 1,
         &(VkBufferImageCopy){.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
             .imageExtent = {width, height, 1}});
@@ -626,7 +723,7 @@ int main(int argc, char **argv)
                 pixel(mapped, 0, 0, magenta, 0);
                 pixel(mapped, x_origin + 7, y_origin + 16, magenta, 0);
             } else {
-                check_pixels(mapped, dynamic);
+                check_pixels(mapped, dynamic && !mixed_compute);
             }
             if (multipass) {
                 const unsigned char blue[] = {0,0,255,255}, magenta[] = {255,0,255,255};
@@ -638,6 +735,23 @@ int main(int argc, char **argv)
                 pixel(mapped, 2, 5, magenta, 0);
             }
         }
+        if (mixed_compute) {
+            // The store changes the third vertex's X coordinate. This pixel is
+            // covered only when the draw reads the original vertex.
+            pixel(mapped, x_origin + 22, y_origin + 13, compute_first ? (const unsigned char[]){255,0,255,255} :
+                (const unsigned char[]){90,40,64,255}, compute_first ? 0 : 1);
+            VK(vkMapMemory(device, vertex_memory, 0, VK_WHOLE_SIZE, 0, &vertex_data));
+            unsigned char expected_vertices[sizeof(vertices)];
+            memcpy(expected_vertices, vertices, sizeof(vertices));
+            memcpy(expected_vertices + 48, (const unsigned char[]){60,0,0,0}, 4);
+            for (VkDeviceSize i = 0; i < vertex_bytes; ++i) {
+                const unsigned char expected = i < sizeof(vertices) ? expected_vertices[i] : 0xa5;
+                CHECK(((const unsigned char *)vertex_data)[i] == expected);
+            }
+            vkUnmapMemory(device, vertex_memory);
+            printf("MIXED_READBACK=PASS order=%s bytes=%llu\n", compute_first ? "compute-draw" :
+                "draw-compute", (unsigned long long)vertex_bytes);
+        }
 
 release_fence:
         vkDestroyFence(device, fence, NULL);
@@ -645,6 +759,12 @@ release_fence:
     vkDestroyCommandPool(device, pool, NULL);
     vkDestroyPipeline(device, second, NULL);
     vkDestroyPipeline(device, mixed, NULL);
+    if (mixed_compute) {
+        vkDestroyPipeline(device, store.pipeline, NULL);
+        vkDestroyPipelineLayout(device, store.layout, NULL);
+        vkDestroyDescriptorPool(device, store.pool, NULL);
+        vkDestroyDescriptorSetLayout(device, store.set_layout, NULL);
+    }
     vkDestroyPipeline(device, pipeline, NULL);
     vkDestroyPipelineLayout(device, layout, NULL);
     if (uniform) {

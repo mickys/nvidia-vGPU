@@ -32,7 +32,7 @@ typedef struct {
 /* PUBLICATION_TYPES */
 typedef unsigned char *PUCHAR;
 typedef void VOID, *PEX_TIMER;
-typedef struct { uint64_t deadline; UINT fence_id; } osvgpu_wddm_submit_packet;
+typedef struct { uint64_t deadline; UINT fence_id, diagnostic_kind; } osvgpu_wddm_submit_packet;
 typedef void *PVOID, *HANDLE;
 typedef struct {
     UINT NodeOrdinal, EngineOrdinal, PreemptionFenceId;
@@ -90,6 +90,7 @@ typedef struct {
     UINT graphics_stop_queue_fences[2];
     int64_t source_identity_start;
     PVOID graphics_push_page, graphics_userd_page;
+    PVOID compute_push_page, compute_userd_page;
     pthread_mutex_t graphics_submit_lock;
     UINT graphics_queue_head, graphics_queue_count;
     osvgpu_wddm_submit_packet graphics_queue[2];
@@ -105,10 +106,14 @@ typedef struct {
 #define DXGK_INTERRUPT_DMA_FAULTED 2
 #define DXGK_INTERRUPT_DMA_PREEMPTED 3
 #define DXGK_INTERRUPT_GPU_ENGINE_TIMEOUT 4
+#define FIELD_OFFSET(type, member) offsetof(type, member)
 #define OSVGPU_HEAD_TIMEOUT_100NS 50000000ull
 #define OSVGPU_HEAD_ESCALATION_ATTEMPTS 3u
 static uint64_t clock_100ns = 1;
 #define STATUS_DEVICE_NOT_READY (-4)
+#undef OSVGPU_GRAPHICS_SEMA_CPU_OFF
+#undef OSVGPU_USERD_GPGET_OFF
+#undef OSVGPU_HOST_SEMA_C
 #define OSVGPU_GRAPHICS_SEMA_CPU_OFF 0
 #define OSVGPU_USERD_GPGET_OFF 0
 #define OSVGPU_HOST_SEMA_C 0xfaceu
@@ -966,6 +971,12 @@ int main(int argc, char **argv)
 
 
 def fixture(source):
+    compute = "\n".join(
+        line for line in source.splitlines()
+        if line.startswith(("#define OSVGPU_COMPUTE_CONTROL_OFFSET ",
+                            "#define OSVGPU_WDDM_COMPUTE_KIND ",
+                            "#define OSVGPU_COMPUTE_RELEASE_VALUE "))
+    )
     state = source.split("typedef enum osvgpu_wddm_completion_state", 1)[1]
     state = "typedef enum osvgpu_wddm_completion_state" + state.split("} osvgpu_wddm_completion_state;", 1)[0] + "} osvgpu_wddm_completion_state;\n"
     stop = source.split("static VOID osvgpu_wddm_stop_graphics_completion(", 1)[1]
@@ -986,7 +997,7 @@ def fixture(source):
     end = source.index("#define OSVGPU_APERTURE_PAGE_COUNT", begin)
     stubs = STUBS.replace("/* PUBLICATION_TYPES */", source[begin:end])
     return (
-        "#include <stdint.h>\n" + state + stubs + stop + "#define IN_CONST_PVOID const void *\n"
+        '#include "osvgpu/wddm_compute_launch.h"\n' + compute + "\n" + state + stubs + stop + "#define IN_CONST_PVOID const void *\n"
         + "static VOID APIENTRY osvgpu_wddm_dpc(" + dpc
         + head + "typedef struct osvgpu_wddm_fault_report" + timer + "typedef struct osvgpu_wddm_fence_report_context" + report
         + "static NTSTATUS osvgpu_wddm_notify_completed_fence(" + notify
@@ -1002,6 +1013,7 @@ if __name__ == "__main__":
         binary = path.with_suffix("")
         compiler = shlex.split(os.environ.get("CC", "cc"))
         subprocess.run(compiler + ["-std=c11", "-D_XOPEN_SOURCE=700", "-pthread", "-Wall", "-Wextra", "-Werror",
+                                   "-I", str(SOURCE.parents[2] / "include"),
                                    str(path), "-o", str(binary)], check=True)
         subprocess.run([binary], check=True)
         subprocess.run([binary, "fail-fault-sync"], check=True)

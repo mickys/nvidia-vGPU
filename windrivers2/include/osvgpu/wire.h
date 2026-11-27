@@ -2537,9 +2537,11 @@
 /* Private Ada compute channel. It shares the graphics TSG/context-share
  * engine lifecycle but owns separate USERD, GPFIFO, push, and class handles. */
 #define OSVGPU_COMPUTE_CHANNEL_H_OBJECT 0xc1d50004u
-#define OSVGPU_COMPUTE_USERD_H_MEMORY 0xc1d30020u
-#define OSVGPU_COMPUTE_GPFIFO_H_MEMORY 0xc1d30021u
-#define OSVGPU_COMPUTE_PUSH_H_MEMORY 0xc1d30022u
+/* Fixed compute pages use the remaining IDs below the runtime resource range. */
+#define OSVGPU_COMPUTE_USERD_H_MEMORY 0xc1d3001du
+#define OSVGPU_COMPUTE_LEGACY_USERD_H_MEMORY 0xc1d30020u
+#define OSVGPU_COMPUTE_GPFIFO_H_MEMORY 0xc1d3001eu
+#define OSVGPU_COMPUTE_PUSH_H_MEMORY 0xc1d3001fu
 #define OSVGPU_COMPUTE_GPFIFO_VIRT_H_MEMORY 0xc1d9001bu
 #define OSVGPU_COMPUTE_PUSH_VIRT_H_MEMORY 0xc1d9001cu
 #define OSVGPU_COMPUTE_CLASS_H_OBJECT 0xc1db0002u

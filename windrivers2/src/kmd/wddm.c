@@ -7,6 +7,7 @@
 #include "osvgpu/draw.h"
 #include "osvgpu/spirv_graphics.h"
 #include "osvgpu/wddm_compute_launch.h"
+#include "osvgpu/wddm_compute_store_profile.h"
 #include "osvgpu/texture.h"
 
 #define OSVGPU_WDDM_TAG '2gvO'
@@ -141,6 +142,23 @@ typedef struct osvgpu_wddm_publication {
 
 #define OSVGPU_APERTURE_PAGE_COUNT 16384u
 
+/* Fixed one-store qualification program from tests/spirv/compute.spvasm.
+ * Keep the executable in kernel-owned backing throughout GPU execution. */
+#define OSVGPU_COMPUTE_CONTROL_OFFSET 256u
+#define OSVGPU_COMPUTE_PROGRAM_OFFSET 768u
+#define OSVGPU_WDDM_COMPUTE_KIND 4u
+#define OSVGPU_COMPUTE_RELEASE_VALUE 1u
+#define OSVGPU_RUNTIME_RESOURCE_HANDLE_BASE 0x20u
+
+C_ASSERT((OSVGPU_COMPUTE_USERD_H_MEMORY & 0xffffu) < OSVGPU_RUNTIME_RESOURCE_HANDLE_BASE);
+C_ASSERT((OSVGPU_COMPUTE_GPFIFO_H_MEMORY & 0xffffu) < OSVGPU_RUNTIME_RESOURCE_HANDLE_BASE);
+C_ASSERT((OSVGPU_COMPUTE_PUSH_H_MEMORY & 0xffffu) < OSVGPU_RUNTIME_RESOURCE_HANDLE_BASE);
+C_ASSERT((OSVGPU_COMPUTE_GPFIFO_VIRT_H_MEMORY & 0xffffu) < OSVGPU_RUNTIME_RESOURCE_HANDLE_BASE);
+C_ASSERT((OSVGPU_COMPUTE_PUSH_VIRT_H_MEMORY & 0xffffu) < OSVGPU_RUNTIME_RESOURCE_HANDLE_BASE);
+C_ASSERT(OSVGPU_COMPUTE_CONTROL_OFFSET + sizeof(struct osvgpu_wddm_compute_control) <=
+    OSVGPU_COMPUTE_PROGRAM_OFFSET);
+C_ASSERT(OSVGPU_COMPUTE_PROGRAM_OFFSET + sizeof(osvgpu_compute_store_fixture) <= PAGE_SIZE);
+
 typedef struct osvgpu_wddm_submit_packet {
     ULONGLONG deadline;
     ULONG fence_id;
@@ -261,6 +279,7 @@ typedef struct osvgpu_wddm_adapter {
     BOOLEAN graphics_timer_running;
     BOOLEAN graphics_restart_pending; /* escape_mutex */
     BOOLEAN graphics_restore_twod; /* escape_mutex */
+    BOOLEAN graphics_restore_compute; /* escape_mutex */
     UINT graphics_last_submitted_fence;
     ULONG graphics_fence_queries;
     BOOLEAN preempt_pending;
@@ -472,6 +491,7 @@ typedef struct osvgpu_wddm_dma_private {
         struct osvgpu_texture_pools textures;
         /* One rectangle, or two for a request above OSVGPU_TWOD_BYTE_RECT_MAX. */
         ULONG buffer_copy_dma[OSVGPU_TWOD_BYTE_COPY_DWORDS];
+        struct osvgpu_wddm_compute_launch compute;
 #if OSVGPU_EXPERIMENTAL_CLEAR_REFERENCE
         struct {
             ULONGLONG generation;
@@ -2336,6 +2356,12 @@ static NTSTATUS osvgpu_wddm_setup_compute_channel(
     osvgpu_alloc_channel channel = {0};
     osvgpu_schedule schedule = {0};
     osvgpu_work_token token = {0};
+    const ULONG compute_userd_handle = OSVGPU_INTERNAL_SPIRV_COMPUTE ?
+        OSVGPU_COMPUTE_USERD_H_MEMORY : OSVGPU_COMPUTE_LEGACY_USERD_H_MEMORY;
+    const ULONG compute_gpfifo_handle = OSVGPU_INTERNAL_SPIRV_COMPUTE ?
+        OSVGPU_COMPUTE_GPFIFO_H_MEMORY : 0xc1d30021u;
+    const ULONG compute_push_handle = OSVGPU_INTERNAL_SPIRV_COMPUTE ?
+        OSVGPU_COMPUTE_PUSH_H_MEMORY : 0xc1d30022u;
     ULONG sequence;
     NTSTATUS status;
 
@@ -2370,7 +2396,7 @@ static NTSTATUS osvgpu_wddm_setup_compute_channel(
     if (adapter->compute_stage == 0) {
         sequence = osvgpu_wddm_next_rpc_sequence(adapter);
         status = osvgpu_wddm_alloc_system_page(adapter,
-            &adapter->compute_userd_page, OSVGPU_COMPUTE_USERD_H_MEMORY,
+            &adapter->compute_userd_page, compute_userd_handle,
             sequence);
         if (!NT_SUCCESS(status)) goto compute_done;
         adapter->compute_stage = 1;
@@ -2378,14 +2404,14 @@ static NTSTATUS osvgpu_wddm_setup_compute_channel(
     if (adapter->compute_stage == 1) {
         sequence = osvgpu_wddm_next_rpc_sequence(adapter);
         status = osvgpu_wddm_alloc_system_page(adapter,
-            &adapter->compute_gpfifo_page, OSVGPU_COMPUTE_GPFIFO_H_MEMORY,
+            &adapter->compute_gpfifo_page, compute_gpfifo_handle,
             sequence);
         if (!NT_SUCCESS(status)) goto compute_done;
         adapter->compute_stage = 2;
     }
     if (adapter->compute_stage == 2) {
         status = osvgpu_wddm_map_dynamic_system_page(adapter,
-            OSVGPU_COMPUTE_GPFIFO_H_MEMORY,
+            compute_gpfifo_handle,
             OSVGPU_COMPUTE_GPFIFO_VIRT_H_MEMORY,
             &adapter->compute_gpfifo_gpu_va);
         if (!NT_SUCCESS(status)) goto compute_done;
@@ -2394,14 +2420,14 @@ static NTSTATUS osvgpu_wddm_setup_compute_channel(
     if (adapter->compute_stage == 3) {
         sequence = osvgpu_wddm_next_rpc_sequence(adapter);
         status = osvgpu_wddm_alloc_system_page(adapter,
-            &adapter->compute_push_page, OSVGPU_COMPUTE_PUSH_H_MEMORY,
+            &adapter->compute_push_page, compute_push_handle,
             sequence);
         if (!NT_SUCCESS(status)) goto compute_done;
         adapter->compute_stage = 4;
     }
     if (adapter->compute_stage == 4) {
         status = osvgpu_wddm_map_dynamic_system_page(adapter,
-            OSVGPU_COMPUTE_PUSH_H_MEMORY, OSVGPU_COMPUTE_PUSH_VIRT_H_MEMORY,
+            compute_push_handle, OSVGPU_COMPUTE_PUSH_VIRT_H_MEMORY,
             &adapter->compute_push_gpu_va);
         if (!NT_SUCCESS(status)) goto compute_done;
         adapter->compute_stage = 5;
@@ -2416,7 +2442,7 @@ static NTSTATUS osvgpu_wddm_setup_compute_channel(
         channel.gp_fifo_entries = OSVGPU_CHANNEL_ENTRIES;
         channel.flags = OSVGPU_CHANNEL_FLAGS;
         channel.h_context_share = OSVGPU_CTXSHARE_H_OBJECT;
-        channel.h_userd = OSVGPU_COMPUTE_USERD_H_MEMORY;
+        channel.h_userd = compute_userd_handle;
         channel.engine_type = OSVGPU_ENGINE_TYPE_GRAPHICS;
         sequence = osvgpu_wddm_next_rpc_sequence(adapter);
         OSVGPU_COMPUTE_ENCODE(osvgpu_encode_alloc_compute_channel(
@@ -2467,16 +2493,13 @@ static NTSTATUS osvgpu_wddm_setup_compute_channel(
     status = STATUS_SUCCESS;
 
 compute_done:
-    osvgpu_wddm_record_qword(L"ComputeChannelStageTrace",
-                             adapter->compute_stage);
-    osvgpu_wddm_record_qword(L"ComputeChannelTokenTrace",
-                             adapter->compute_work_token);
-    osvgpu_wddm_record_qword(L"ComputeGpfifoGpuVaTrace",
-                             adapter->compute_gpfifo_gpu_va);
-    osvgpu_wddm_record_qword(L"ComputePushGpuVaTrace",
-                             adapter->compute_push_gpu_va);
-    osvgpu_wddm_record_qword(L"ComputeChannelStatusTrace",
-                             (ULONGLONG)(ULONG)status);
+    if (!OSVGPU_INTERNAL_SPIRV_COMPUTE) {
+        osvgpu_wddm_record_qword(L"ComputeChannelStageTrace", adapter->compute_stage);
+        osvgpu_wddm_record_qword(L"ComputeChannelTokenTrace", adapter->compute_work_token);
+        osvgpu_wddm_record_qword(L"ComputeGpfifoGpuVaTrace", adapter->compute_gpfifo_gpu_va);
+        osvgpu_wddm_record_qword(L"ComputePushGpuVaTrace", adapter->compute_push_gpu_va);
+        osvgpu_wddm_record_qword(L"ComputeChannelStatusTrace", (ULONG)status);
+    }
 #undef OSVGPU_COMPUTE_ENCODE
 #undef OSVGPU_COMPUTE_RPC
     return status;
@@ -2564,7 +2587,7 @@ static NTSTATUS osvgpu_wddm_submit_graphics_probe(
      * of the command stream; the 0x100 offsets only fit the small probes. */
     semaphore_gpu_va = adapter->graphics_push_gpu_va +
                        OSVGPU_GRAPHICS_SEMA_CPU_OFF;
-    fence_gpu_va = semaphore_gpu_va + 0x20u;
+    fence_gpu_va = semaphore_gpu_va + OSVGPU_RUNTIME_RESOURCE_HANDLE_BASE;
     if (semaphore_gpu_va < adapter->graphics_push_gpu_va ||
         fence_gpu_va < semaphore_gpu_va ||
         fence_gpu_va > MAXULONGLONG - sizeof(ULONG) ||
@@ -2810,7 +2833,7 @@ static NTSTATUS osvgpu_wddm_submit_graphics_clear(
         return STATUS_DEVICE_PROTOCOL_ERROR;
 
     fence_gpu_va = adapter->graphics_push_gpu_va +
-                   OSVGPU_GRAPHICS_SEMA_CPU_OFF + 0x20u;
+                   OSVGPU_GRAPHICS_SEMA_CPU_OFF + OSVGPU_RUNTIME_RESOURCE_HANDLE_BASE;
     if (fence_gpu_va < adapter->graphics_push_gpu_va ||
         fence_gpu_va > MAXULONGLONG - sizeof(ULONG) ||
         (fence_gpu_va >> 32) > 0xffu ||
@@ -3965,6 +3988,8 @@ static NTSTATUS APIENTRY osvgpu_wddm_query_adapter_info(
         }
         if (OSVGPU_INTERNAL_SPIRV_SUBMIT)
             info->features |= OSVGPU_UMD_FEATURE_SPIRV_SUBMIT;
+        if (OSVGPU_INTERNAL_SPIRV_COMPUTE)
+            info->reserved |= OSVGPU_UMD_FEATURE2_SPIRV_COMPUTE_STORE;
         if (OSVGPU_SPIRV_RENDER_PASS_ENABLED) {
             info->features |= OSVGPU_UMD_FEATURE_SPIRV_RENDER_PASS;
             info->reserved |= OSVGPU_UMD_FEATURE2_SPIRV_INDEXED |
@@ -6479,6 +6504,21 @@ static VOID osvgpu_wddm_release_pfn_tables(osvgpu_wddm_allocation *allocation)
     }
 }
 
+/* Zero is the initial sequence. Once the last suffix is issued, leave
+ * the counter at its limit for the lifetime of this namespace. */
+static ULONG osvgpu_wddm_reserve_resource_handle(volatile LONG *sequence)
+{
+    const ULONG limit = 0xffffu - OSVGPU_RUNTIME_RESOURCE_HANDLE_BASE;
+    LONG current = InterlockedCompareExchange(sequence, 0, 0);
+    while ((ULONG)current < limit) {
+        const LONG observed = InterlockedCompareExchange(sequence, current + 1, current);
+        if (observed == current)
+            return OSVGPU_RUNTIME_RESOURCE_HANDLE_BASE + (ULONG)current + 1u;
+        current = observed;
+    }
+    return 0;
+}
+
 static NTSTATUS osvgpu_wddm_allocate_gpu_backing(
     osvgpu_wddm_adapter *adapter, osvgpu_wddm_allocation *allocation)
 {
@@ -6500,9 +6540,11 @@ static NTSTATUS osvgpu_wddm_allocate_gpu_backing(
         allocation->backing_mdl == NULL || allocation->page_count == 0 ||
         allocation->page_count > OSVGPU_RG32_ARRAY_MAX_PAGES)
         return STATUS_DEVICE_PROTOCOL_ERROR;
-    object_id = (ULONG)InterlockedIncrement(&adapter->resource_handle_sequence)
-                + 0x20u;
-    if (object_id > 0xffffu)
+    object_id = OSVGPU_INTERNAL_SPIRV_COMPUTE ?
+        osvgpu_wddm_reserve_resource_handle(&adapter->resource_handle_sequence) :
+        (ULONG)InterlockedIncrement(&adapter->resource_handle_sequence) +
+            OSVGPU_RUNTIME_RESOURCE_HANDLE_BASE;
+    if ((OSVGPU_INTERNAL_SPIRV_COMPUTE && object_id == 0) || object_id > 0xffffu)
         return STATUS_INSUFFICIENT_RESOURCES;
     /* Function 4 memory handles are in c1d3xxxx and VA handles in c1d9xxxx.
      * c1d40001/c1da0001 are other object namespaces, not memory objects. */
@@ -8850,16 +8892,74 @@ static NTSTATUS osvgpu_wddm_render_compute_prepare(
                 storage->gpu_virtual_address, storage->desc.allocation_bytes}))
         return STATUS_INVALID_PARAMETER;
 
-    /* Set up the distinct compute channel and Ada class before accepting a
-     * future launch. This is only channel preparation: no QMD is submitted
-     * and the validated command still reports unsupported. */
-    ExAcquireFastMutex(&context->device->adapter->escape_mutex);
-    NTSTATUS setup_status = osvgpu_wddm_setup_compute_channel(
-        context->device->adapter);
-    ExReleaseFastMutex(&context->device->adapter->escape_mutex);
-    if (!NT_SUCCESS(setup_status))
-        return setup_status;
-    return STATUS_NOT_SUPPORTED;
+    if (!OSVGPU_INTERNAL_SPIRV_COMPUTE) {
+        osvgpu_wddm_adapter *adapter = context->device->adapter;
+        ExAcquireFastMutex(&adapter->escape_mutex);
+        const NTSTATUS status = osvgpu_wddm_setup_compute_channel(adapter);
+        ExReleaseFastMutex(&adapter->escape_mutex);
+        return NT_SUCCESS(status) ? STATUS_NOT_SUPPORTED : status;
+    }
+
+    /* Validate the pinned upload against the allow-list. QMD receives the
+     * validated packet metadata and points only at the kernel's own image. */
+    if (!osvgpu_wddm_compute_store_shape(packet.code_bytes, packet.gprs,
+            packet.storage_offset) ||
+        !osvgpu_wddm_compute_store_code_matches(code->backing_system_address,
+            packet.code_bytes))
+        return STATUS_INVALID_PARAMETER;
+    if (args->DmaSize < sizeof(struct osvgpu_wddm_compute_launch))
+        return STATUS_GRAPHICS_INSUFFICIENT_DMA_BUFFER;
+
+    osvgpu_wddm_adapter *adapter = context->device->adapter;
+    ExAcquireFastMutex(&adapter->escape_mutex);
+    NTSTATUS status = osvgpu_wddm_setup_compute_channel(adapter);
+    const ULONG stage = adapter->compute_stage;
+    const ULONG token = adapter->compute_work_token;
+    const ULONGLONG gpfifo_va = adapter->compute_gpfifo_gpu_va;
+    const ULONGLONG push_va = adapter->compute_push_gpu_va;
+    ULONG rpc_function = 0, rpc_result = 0;
+    if (!NT_SUCCESS(status) && adapter->message_page) {
+        const volatile ULONG *header = adapter->message_page;
+        rpc_function = header[3];
+        rpc_result = header[4];
+    }
+    ExReleaseFastMutex(&adapter->escape_mutex);
+    /* Registry writes require PASSIVE_LEVEL, restored when the mutex is released. */
+    osvgpu_wddm_record_qword(L"ComputeChannelStageTrace", stage);
+    osvgpu_wddm_record_qword(L"ComputeChannelTokenTrace", token);
+    osvgpu_wddm_record_qword(L"ComputeGpfifoGpuVaTrace", gpfifo_va);
+    osvgpu_wddm_record_qword(L"ComputePushGpuVaTrace", push_va);
+    osvgpu_wddm_record_qword(L"ComputeChannelStatusTrace", (ULONG)status);
+    if (!NT_SUCCESS(status)) {
+        osvgpu_wddm_record_qword(L"ComputeChannelLastRpcTrace",
+                                 ((ULONGLONG)rpc_function << 32) | rpc_result);
+    }
+    if (!NT_SUCCESS(status))
+        return status;
+
+    osvgpu_wddm_dma_private *data = args->pDmaBufferPrivateData;
+    if (osvgpu_wddm_build_compute_launch(&packet,
+            (struct osvgpu_wddm_compute_range){
+                adapter->compute_push_gpu_va + OSVGPU_COMPUTE_PROGRAM_OFFSET,
+                sizeof(osvgpu_compute_store_fixture)},
+            (struct osvgpu_wddm_compute_range){
+                storage->gpu_virtual_address, storage->desc.allocation_bytes},
+            (struct osvgpu_wddm_compute_range){
+                adapter->compute_push_gpu_va + OSVGPU_COMPUTE_CONTROL_OFFSET,
+                sizeof(data->compute.control)},
+            OSVGPU_COMPUTE_RELEASE_VALUE, &data->compute) != OSVGPU_OK)
+        return STATUS_INVALID_PARAMETER;
+
+    data->magic = OSVGPU_WDDM_DMA_PRIVATE_MAGIC;
+    data->size = sizeof(*data);
+    data->dma_buffer = NULL;
+    data->dma_bytes = sizeof(data->compute);
+    data->reserved = OSVGPU_WDDM_COMPUTE_KIND;
+    data->has_textures = 0;
+    RtlZeroMemory(args->pDmaBuffer, data->dma_bytes);
+    args->pDmaBuffer = (PUCHAR)args->pDmaBuffer + data->dma_bytes;
+    args->pDmaBufferPrivateData = (PUCHAR)data + sizeof(*data);
+    return STATUS_SUCCESS;
 }
 
 static NTSTATUS APIENTRY osvgpu_wddm_render_clear(
@@ -8873,8 +8973,17 @@ static NTSTATUS APIENTRY osvgpu_wddm_render_clear(
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         return STATUS_INVALID_PARAMETER;
     }
-    if (header[3] == OSVGPU_WDDM_COMMAND_COMPUTE_PREPARE)
-        return osvgpu_wddm_render_compute_prepare(context_handle, args);
+    if (header[3] == OSVGPU_WDDM_COMMAND_COMPUTE_PREPARE) {
+        if (!OSVGPU_INTERNAL_SPIRV_COMPUTE)
+            return osvgpu_wddm_render_compute_prepare(context_handle, args);
+        const BOOLEAN has_allocations = args->AllocationListSize != 0;
+        osvgpu_wddm_record_qword(has_allocations ? L"ComputeRenderEntryTrace" :
+            L"ComputeRenderEmptyListEntryTrace", args->AllocationListSize);
+        NTSTATUS status = osvgpu_wddm_render_compute_prepare(context_handle, args);
+        osvgpu_wddm_record_qword(has_allocations ? L"ComputeRenderStatusTrace" :
+            L"ComputeRenderEmptyListStatusTrace", (ULONG)status);
+        return status;
+    }
     if (header[3] == OSVGPU_WDDM_COMMAND_TEXTURED_DRAW ||
         header[3] == OSVGPU_WDDM_COMMAND_INDEXED_DRAW ||
         header[3] == OSVGPU_WDDM_COMMAND_TEXTURED_MRT_DRAW)
@@ -9395,6 +9504,43 @@ static NTSTATUS osvgpu_wddm_start_graphics_packet(
         status = STATUS_DEVICE_NOT_READY;
         goto submit_done;
     }
+    const BOOLEAN compute = packet->diagnostic_kind == OSVGPU_WDDM_COMPUTE_KIND;
+    if (compute) {
+        struct osvgpu_wddm_compute_launch launch;
+        RtlCopyMemory(&launch, packet->dma, sizeof(launch));
+        if (adapter->compute_stage != 9 || !adapter->compute_push_page ||
+            !adapter->compute_gpfifo_page || !adapter->compute_userd_page ||
+            !adapter->compute_work_token) {
+            status = STATUS_DEVICE_NOT_READY;
+            goto submit_done;
+        }
+        dword_count = (ULONG)launch.push_dwords;
+        if (osvgpu_encode_gpfifo_entry(adapter->compute_push_gpu_va,
+                dword_count, dma_entry) != OSVGPU_OK) {
+            status = STATUS_INVALID_PARAMETER;
+            goto submit_done;
+        }
+        PUCHAR userd = adapter->compute_userd_page;
+        gp_get = *(volatile ULONG *)(userd + OSVGPU_USERD_GPGET_OFF);
+        gp_put = *(volatile ULONG *)(userd + OSVGPU_USERD_GPPUT_OFF);
+        if (osvgpu_gpfifo_ring_reserve(gp_put, gp_get,
+                OSVGPU_CHANNEL_ENTRIES, 1, &next_put) != OSVGPU_OK) {
+            status = STATUS_DEVICE_BUSY;
+            goto submit_done;
+        }
+        PUCHAR push = adapter->compute_push_page;
+        RtlCopyMemory(push, launch.push, dword_count * sizeof(ULONG));
+        RtlCopyMemory(push + OSVGPU_COMPUTE_CONTROL_OFFSET,
+                      &launch.control, sizeof(launch.control));
+        RtlCopyMemory(push + OSVGPU_COMPUTE_PROGRAM_OFFSET,
+                      osvgpu_compute_store_fixture, sizeof(osvgpu_compute_store_fixture));
+        RtlCopyMemory((PUCHAR)adapter->compute_gpfifo_page +
+                      gp_put * sizeof(ULONGLONG), dma_entry, sizeof(dma_entry));
+        InterlockedExchange64(&adapter->graphics_last_submit_gpu_va,
+                              (LONG64)adapter->compute_push_gpu_va);
+        InterlockedExchange(&adapter->graphics_last_submit_dwords, (LONG)dword_count);
+        goto publish;
+    }
     dword_count = packet->dma_bytes / sizeof(ULONG);
     dma_gpu_va = adapter->graphics_push_gpu_va;
     if (dma_gpu_va < adapter->graphics_push_gpu_va ||
@@ -9414,7 +9560,7 @@ static NTSTATUS osvgpu_wddm_start_graphics_packet(
     }
     {
         uint64_t fence_gpu_va = adapter->graphics_push_gpu_va +
-            OSVGPU_GRAPHICS_SEMA_CPU_OFF + 0x20u;
+            OSVGPU_GRAPHICS_SEMA_CPU_OFF + OSVGPU_RUNTIME_RESOURCE_HANDLE_BASE;
         if (fence_gpu_va < adapter->graphics_push_gpu_va ||
             (fence_gpu_va >> 32) > 0xffu) {
             status = STATUS_DEVICE_PROTOCOL_ERROR;
@@ -9455,6 +9601,7 @@ static NTSTATUS osvgpu_wddm_start_graphics_packet(
     RtlCopyMemory((PUCHAR)adapter->graphics_gpfifo_page +
         ((SIZE_T)((gp_put + 1u) % OSVGPU_CHANNEL_ENTRIES) *
             sizeof(ULONGLONG)), fence_entry, sizeof(fence_entry));
+publish:
     /* All fallible preparation is done. Record the attempt before either
      * GPPUT or the doorbell can expose it to the host. */
     adapter->graphics_publication = (osvgpu_wddm_publication){
@@ -9464,11 +9611,11 @@ static NTSTATUS osvgpu_wddm_start_graphics_packet(
         .expected_gpget = next_put,
     };
     KeMemoryBarrier();
-    *(volatile ULONG *)((PUCHAR)adapter->graphics_userd_page +
-        OSVGPU_USERD_GPPUT_OFF) = next_put;
+    PUCHAR userd = compute ? adapter->compute_userd_page : adapter->graphics_userd_page;
+    *(volatile ULONG *)(userd + OSVGPU_USERD_GPPUT_OFF) = next_put;
     KeMemoryBarrier();
-    WRITE_REGISTER_ULONG((PULONG)((PUCHAR)adapter->bar0 +
-        OSVGPU_USERMODE_DOORBELL), adapter->graphics_work_token);
+    WRITE_REGISTER_ULONG((PULONG)((PUCHAR)adapter->bar0 + OSVGPU_USERMODE_DOORBELL),
+        compute ? adapter->compute_work_token : adapter->graphics_work_token);
     /* Last doorbell write recorded by software. A dump taken between the
      * MMIO write and this record can still show the preceding packet. The
      * pending fence, active flag and acceptance record are sampled separately. */
@@ -9560,14 +9707,16 @@ static NTSTATUS APIENTRY osvgpu_wddm_submit_command(
         return STATUS_DEVICE_NOT_READY;
     }
     dma_private = (osvgpu_wddm_dma_private *)args->pDmaBufferPrivateData;
+    const BOOLEAN compute = OSVGPU_INTERNAL_SPIRV_COMPUTE &&
+        dma_private->reserved == OSVGPU_WDDM_COMPUTE_KIND;
     const BOOLEAN buffer_copy = OSVGPU_INTERNAL_VULKAN_BUFFER_COPY &&
         dma_private->reserved == OSVGPU_WDDM_BUFFER_COPY_KIND;
     if (dma_private->magic != OSVGPU_WDDM_DMA_PRIVATE_MAGIC ||
         dma_private->size != sizeof(*dma_private) ||
 #if OSVGPU_EXPERIMENTAL_CLEAR_REFERENCE
-        (!buffer_copy && dma_private->reserved > OSVGPU_WDDM_CLEAR_REFERENCE_KIND) ||
+        (!compute && !buffer_copy && dma_private->reserved > OSVGPU_WDDM_CLEAR_REFERENCE_KIND) ||
 #else
-        (!buffer_copy && dma_private->reserved > 1) ||
+        (!compute && !buffer_copy && dma_private->reserved > 1) ||
 #endif
         dma_private->has_textures > 1 ||
         (dma_private->has_textures && (dma_private->reserved || !adapter->texture_backing ||
@@ -9584,7 +9733,17 @@ static NTSTATUS APIENTRY osvgpu_wddm_submit_command(
     }
 
     const void *dma = dma_private->dma_buffer;
-    if (buffer_copy) {
+    if (compute) {
+        if (args->DmaBufferSubmissionStartOffset != 0 ||
+            args->DmaBufferPrivateDataSubmissionStartOffset != 0 ||
+            args->DmaBufferPrivateDataSubmissionEndOffset < sizeof(*dma_private) ||
+            args->DmaBufferPrivateDataSubmissionEndOffset > args->DmaBufferPrivateDataSize ||
+            dma_private->dma_bytes != sizeof(dma_private->compute)) {
+            KeReleaseSpinLock(&adapter->graphics_submit_lock, old_irql);
+            return osvgpu_wddm_submit_rejected(adapter, args, 3);
+        }
+        dma = &dma_private->compute;
+    } else if (buffer_copy) {
         /* One or two rectangles. The size was already matched against the
          * submitted DMA range above; read it once for the range checks. */
         const UINT copy_bytes = dma_private->dma_bytes;
@@ -9642,6 +9801,8 @@ static NTSTATUS APIENTRY osvgpu_wddm_submit_command(
     packet->dma_bytes = dma_private->dma_bytes;
     packet->has_textures = dma_private->has_textures;
     packet->diagnostic_kind = dma_private->reserved == 1 ? 2u : 1u;
+    if (compute)
+        packet->diagnostic_kind = OSVGPU_WDDM_COMPUTE_KIND;
     if(packet->has_textures)RtlCopyMemory(&packet->textures,&dma_private->textures,sizeof(packet->textures));
     RtlCopyMemory(packet->dma, dma, packet->dma_bytes);
     ++adapter->graphics_queue_count;
@@ -9702,11 +9863,18 @@ typedef struct osvgpu_wddm_completion_markers {
 static BOOLEAN osvgpu_wddm_sample_graphics_completion(
     osvgpu_wddm_adapter *adapter, osvgpu_wddm_completion_markers *markers)
 {
+    const BOOLEAN compute = adapter->graphics_queue[adapter->graphics_queue_head].
+        diagnostic_kind == OSVGPU_WDDM_COMPUTE_KIND;
+    PUCHAR push = compute ? adapter->compute_push_page : adapter->graphics_push_page;
+    PUCHAR userd = compute ? adapter->compute_userd_page : adapter->graphics_userd_page;
+    const ULONG semaphore_offset = compute ? OSVGPU_COMPUTE_CONTROL_OFFSET +
+        FIELD_OFFSET(struct osvgpu_wddm_compute_control, completion) :
+        OSVGPU_GRAPHICS_SEMA_CPU_OFF + 0x20u;
+    const ULONG expected_semaphore = compute ? OSVGPU_COMPUTE_RELEASE_VALUE : OSVGPU_HOST_SEMA_C;
     KeMemoryBarrier();
-    markers->semaphore = *(volatile ULONG *)((PUCHAR)adapter->graphics_push_page +
-        OSVGPU_GRAPHICS_SEMA_CPU_OFF + 0x20u);
-    markers->gp_get = *(volatile ULONG *)((PUCHAR)adapter->graphics_userd_page +
-        OSVGPU_USERD_GPGET_OFF);
+    markers->semaphore = *(volatile ULONG *)(push + semaphore_offset);
+    markers->gp_get = *(volatile ULONG *)(userd + OSVGPU_USERD_GPGET_OFF);
+    KeMemoryBarrier();
     InterlockedExchange(&adapter->graphics_completion_last_semaphore,
                         (LONG)markers->semaphore);
     InterlockedExchange(&adapter->graphics_completion_last_gpget,
@@ -9720,10 +9888,10 @@ static BOOLEAN osvgpu_wddm_sample_graphics_completion(
         publication->sampled = TRUE;
         publication->semaphore = markers->semaphore;
         publication->gpget = markers->gp_get;
-        publication->matched = markers->semaphore == OSVGPU_HOST_SEMA_C &&
+        publication->matched = markers->semaphore == expected_semaphore &&
             markers->gp_get == markers->expected_gpget;
     }
-    if (markers->semaphore != OSVGPU_HOST_SEMA_C ||
+    if (markers->semaphore != expected_semaphore ||
         markers->gp_get != markers->expected_gpget)
         return FALSE;
 
@@ -10654,11 +10822,12 @@ static NTSTATUS APIENTRY osvgpu_wddm_query_engine_status(
 
 /* Keep mappings and backing even on successful FREE. Only the channel and
  * its children are replaced. An unsuccessful FREE proves no quiescence. */
-static NTSTATUS osvgpu_wddm_quiesce_graphics_channel(osvgpu_wddm_adapter *adapter)
+static NTSTATUS osvgpu_wddm_quiesce_scheduled_channel(osvgpu_wddm_adapter *adapter,
+    BOOLEAN compute)
 {
     const osvgpu_free_object channel = {
         .h_client = 0xc1d00001u, .h_parent = OSVGPU_TSG_H_OBJECT,
-        .h_object = OSVGPU_CHANNEL_H_OBJECT,
+        .h_object = compute ? OSVGPU_COMPUTE_CHANNEL_H_OBJECT : OSVGPU_CHANNEL_H_OBJECT,
     };
     if (adapter->message_page == NULL || adapter->rpc_poisoned)
         return STATUS_DEVICE_NOT_READY;
@@ -10671,6 +10840,15 @@ static NTSTATUS osvgpu_wddm_quiesce_graphics_channel(osvgpu_wddm_adapter *adapte
         OSVGPU_FREE_MESSAGE, sequence);
     if (!NT_SUCCESS(status))
         return status;
+    if (compute) {
+        RtlZeroMemory(adapter->compute_userd_page, PAGE_SIZE);
+        RtlZeroMemory(adapter->compute_gpfifo_page, PAGE_SIZE);
+        RtlZeroMemory(adapter->compute_push_page, PAGE_SIZE);
+        adapter->compute_work_token = 0;
+        adapter->compute_stage = 5;
+        adapter->graphics_restore_compute = TRUE;
+        return STATUS_SUCCESS;
+    }
     RtlZeroMemory(adapter->graphics_userd_page, PAGE_SIZE);
     RtlZeroMemory(adapter->graphics_gpfifo_page, PAGE_SIZE);
     RtlZeroMemory(adapter->graphics_push_page, PAGE_SIZE);
@@ -10709,7 +10887,9 @@ static NTSTATUS osvgpu_wddm_reset_scheduled_queue(osvgpu_wddm_adapter *adapter,
         adapter->graphics_publication.matched;
     KeReleaseSpinLock(&adapter->graphics_submit_lock, old_irql);
     if (!quiesced)
-        status = osvgpu_wddm_quiesce_graphics_channel(adapter);
+        status = osvgpu_wddm_quiesce_scheduled_channel(adapter,
+            adapter->graphics_queue[adapter->graphics_queue_head].diagnostic_kind ==
+                OSVGPU_WDDM_COMPUTE_KIND);
     KeAcquireSpinLock(&adapter->graphics_submit_lock, &old_irql);
     if (!NT_SUCCESS(status))
         goto out;
@@ -10752,12 +10932,15 @@ static NTSTATUS APIENTRY osvgpu_wddm_restart_from_timeout(HANDLE adapter_handle)
     if (adapter->graphics_restart_pending) {
         status = adapter->graphics_restore_twod ? osvgpu_wddm_setup_twod_locked(adapter) :
             osvgpu_wddm_setup_graphics_channel(adapter);
+        if (NT_SUCCESS(status) && adapter->graphics_restore_compute)
+            status = osvgpu_wddm_setup_compute_channel(adapter);
         if (NT_SUCCESS(status)) {
             KIRQL old_irql;
             KeAcquireSpinLock(&adapter->graphics_submit_lock, &old_irql);
             if (adapter->graphics_completion_timer != NULL) {
                 adapter->graphics_restart_pending = FALSE;
                 adapter->graphics_restore_twod = FALSE;
+                adapter->graphics_restore_compute = FALSE;
                 adapter->graphics_completion_state = OSVGPU_COMPLETION_POLLING;
                 adapter->graphics_accepting_submissions = TRUE;
             } else {

@@ -7,6 +7,7 @@
 
 #include "osvgpu/umd_protocol.h"
 #include "osvgpu/spirv_graphics.h"
+#include "osvgpu/spirv_compute.h"
 #include "osvgpu/shader.h"
 
 struct osvgpu_vulkan_discovery_backend {
@@ -368,6 +369,7 @@ struct osvgpu_wddm_probe_state {
     bool destination_locked;
     bool spirv_submit, spirv_render_pass, spirv_extended, spirv_indexed;
     bool copy_pitch128, spirv_attachment_work, spirv_graphics_uniform;
+    bool spirv_compute_store;
 
     bool pending() const
     {
@@ -518,6 +520,26 @@ static inline NTSTATUS osvgpu_submit_wddm_copy(osvgpu_wddm_probe_state &state,
     return status;
 }
 
+/* Every replacement view must fit the largest packet allowed on this
+ * context. A small submit can be followed by any other negotiated operation. */
+static inline UINT osvgpu_wddm_command_capacity(const osvgpu_wddm_probe_state &state)
+{
+    if (state.spirv_graphics_uniform) return sizeof(osvgpu_wddm_spirv_uniform_draw);
+    if (state.spirv_indexed || state.spirv_attachment_work) return sizeof(osvgpu_wddm_spirv_indexed_pass);
+    if (state.spirv_extended) return sizeof(osvgpu_wddm_spirv_render_pass);
+    if (state.spirv_render_pass) return sizeof(osvgpu_wddm_spirv_legacy_pass);
+    if (state.spirv_submit) return sizeof(osvgpu_wddm_spirv_draw);
+    if (state.spirv_compute_store) return sizeof(osvgpu_wddm_compute_prepare);
+    return sizeof(osvgpu_wddm_buffer_copy);
+}
+
+static inline UINT osvgpu_wddm_reference_capacity(const osvgpu_wddm_probe_state &state)
+{
+    if (state.spirv_graphics_uniform) return OSVGPU_SPIRV_UNIFORM_MAX_REFS;
+    if (state.spirv_indexed) return 5;
+    return state.spirv_render_pass || state.spirv_submit ? 4 : 2;
+}
+
 /* The caller retains resident allocations and the context through retirement.
  * If submission or completion fails, do not assume the packet was discarded. */
 static inline NTSTATUS osvgpu_submit_wddm_packet(osvgpu_wddm_probe_state &state,
@@ -542,16 +564,20 @@ static inline NTSTATUS osvgpu_submit_wddm_packet(osvgpu_wddm_probe_state &state,
     render.hContext = state.context;
     render.CommandLength = bytes;
     render.AllocationCount = count;
-    render.NewCommandBufferSize = bytes;
-    render.NewAllocationListSize = count;
+    const UINT command_capacity = osvgpu_wddm_command_capacity(state);
+    const UINT reference_capacity = osvgpu_wddm_reference_capacity(state);
+    render.NewCommandBufferSize = bytes > command_capacity ? bytes : command_capacity;
+    render.NewAllocationListSize = count > reference_capacity ? count : reference_capacity;
+    const UINT requested_bytes = render.NewCommandBufferSize;
+    const UINT requested_count = render.NewAllocationListSize;
     NTSTATUS status = calls.render(&render);
     if (status == STATUS_SUCCESS) {
         state.command_buffer = render.pNewCommandBuffer;
         state.command_buffer_bytes = render.NewCommandBufferSize;
         state.allocation_list = render.pNewAllocationList;
         state.allocation_list_size = render.NewAllocationListSize;
-        if (!state.command_buffer || state.command_buffer_bytes < bytes ||
-            !state.allocation_list || state.allocation_list_size < count)
+        if (!state.command_buffer || state.command_buffer_bytes < requested_bytes ||
+            !state.allocation_list || state.allocation_list_size < requested_count)
             status = STATUS_INVALID_HANDLE;
     }
     if (status == STATUS_SUCCESS) {
@@ -794,9 +820,6 @@ static inline NTSTATUS osvgpu_open_wddm_transfer_queue(LUID luid,
     state.context = context.hContext;
     if (!state.context)
         return STATUS_INVALID_HANDLE;
-    if (!context.pCommandBuffer || context.CommandBufferSize < sizeof(osvgpu_wddm_buffer_copy) ||
-        !context.pAllocationList || context.AllocationListSize < 2)
-        return STATUS_NOT_SUPPORTED;
     state.command_buffer = context.pCommandBuffer;
     state.command_buffer_bytes = context.CommandBufferSize;
     state.allocation_list = context.pAllocationList;
@@ -812,6 +835,10 @@ static inline NTSTATUS osvgpu_open_wddm_transfer_queue(LUID luid,
         (info.reserved & OSVGPU_UMD_FEATURE2_SPIRV_ATTACHMENT_WORK);
     state.spirv_graphics_uniform = state.spirv_attachment_work &&
         (info.reserved & OSVGPU_UMD_FEATURE2_SPIRV_GRAPHICS_UNIFORM);
+    state.spirv_compute_store = (info.reserved & OSVGPU_UMD_FEATURE2_SPIRV_COMPUTE_STORE) != 0;
+    if (!state.command_buffer || state.command_buffer_bytes < osvgpu_wddm_command_capacity(state) ||
+        !state.allocation_list || state.allocation_list_size < osvgpu_wddm_reference_capacity(state))
+        return STATUS_NOT_SUPPORTED;
     return STATUS_SUCCESS;
 }
 

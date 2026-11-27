@@ -278,6 +278,8 @@ typedef struct osvgpu_umd_adapter_info {
  * for some offsets and lengths; see osvgpu_vulkan_wddm.hpp. */
 #define OSVGPU_UMD_ADAPTER_BUFFER_COPY_PITCH128 0x00000001u
 
+#define OSVGPU_UMD_FEATURE2_SPIRV_COMPUTE_STORE 0x00000002u
+
 /* Bounded WDDM command stream accepted by DxgkDdiRender. Allocation identity
  * travels in the WDDM allocation list; user mode never supplies a GPU VA. */
 typedef struct osvgpu_wddm_command {

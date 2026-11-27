@@ -39,3 +39,11 @@ for name in (
     print(source[match.start():source.index("\n}", match.end()) + 2])
     if name == "osvgpu_wddm_render_spirv":
         print("#endif")
+
+# Compile the production private-query branch without unrelated WDDM queries.
+query_start = source.index("    if (query->Type == DXGKQAITYPE_UMDRIVERPRIVATE)")
+query_end = source.index("\n    }", query_start) + len("\n    }")
+print("static NTSTATUS c6_query_private(const DXGKARG_QUERYADAPTERINFO *query)")
+print("{\n    const ULONG qai_sequence = 0;")
+print(source[query_start:query_end])
+print("    return STATUS_NOT_SUPPORTED;\n}")

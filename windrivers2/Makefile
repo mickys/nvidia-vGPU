@@ -32,6 +32,7 @@ test: $(BUILD)/test_video_layout $(BUILD)/test_mip_layout $(BUILD)/test_texture 
 	python3 tests/test_firefox_gpu_activity.py
 	python3 tests/test_wddm_release.py
 	python3 tests/test_vgpu_rounds.py
+	python3 tests/test_wddm_adapter_bits.py
 
 $(BUILD)/test_wddm_program_callbacks: tests/test_wddm_program_callbacks.c src/kmd/osvgpu_wddm_program.inc src/shader.c include/osvgpu/program_upload.h include/osvgpu/shader.h
 	mkdir -p $(BUILD)
@@ -143,6 +144,7 @@ OSVGPU_INTERNAL_BC3_SRGB_SRV ?= 0
 OSVGPU_INTERNAL_BC3_SRGB_DRAW ?= 0
 OSVGPU_INTERNAL_GEOMETRY_DRAW ?= 0
 OSVGPU_INTERNAL_SPIRV_SUBMIT ?= 0
+OSVGPU_INTERNAL_SPIRV_COMPUTE ?= 0
 OSVGPU_INTERNAL_VULKAN_BUFFER_COPY ?= 1
 OSVGPU_DDI_TRACE ?= 0
 OSVGPU_EXPERIMENTAL_D3D10_1 ?= 1
@@ -163,7 +165,7 @@ WDDM_DEBUG_LINK := /debug:full /opt:ref /pdb:"$(BUILD)/osvgpu-wddm.pdb" /pdbaltp
 endif
 override SYS_FEATURE_SWITCHES := \
 	OSVGPU_EXPERIMENTAL_CLEAR_REFERENCE OSVGPU_DIAGNOSTIC_FN51_FRAMEBUFFER \
-	OSVGPU_DIAGNOSTIC_FN80_PROFILE OSVGPU_INTERNAL_SPIRV_SUBMIT OSVGPU_INTERNAL_VULKAN_BUFFER_COPY \
+	OSVGPU_DIAGNOSTIC_FN80_PROFILE OSVGPU_INTERNAL_SPIRV_SUBMIT OSVGPU_INTERNAL_SPIRV_COMPUTE OSVGPU_INTERNAL_VULKAN_BUFFER_COPY \
 	OSVGPU_INTERNAL_RG32_ARRAY_STORAGE OSVGPU_INTERNAL_RG32_HORIZONTAL_BLUR \
 	OSVGPU_INTERNAL_BC3_SCENE_DRAW OSVGPU_INTERNAL_RG32_SCENE_DRAW \
 	OSVGPU_INTERNAL_RG32_VERTICAL_BLUR OSVGPU_INTERNAL_FP16_CUBE_STORAGE \
@@ -264,7 +266,7 @@ $(BUILD)/c6-queue.inc: tests/extract_c6_queue.py src/kmd/wddm.c
 
 # Force the opt-in branch even when the normal SYS configuration leaves it off.
 C6_WDDM_CFLAGS = $(WDDM_CFLAGS) -UOSVGPU_EXPERIMENTAL_CLEAR_REFERENCE -DOSVGPU_EXPERIMENTAL_CLEAR_REFERENCE=1 -DOSVGPU_OFFLINE_PROGRAM_CALLBACK_CHECK
-$(BUILD)/test_wddm_c6_callbacks.exe: tests/test_wddm_c6_callbacks.c include/osvgpu/wddm_compute_launch.h include/osvgpu/compute_qmd.h $(BUILD)/c6-types.inc $(BUILD)/c6-render.inc $(BUILD)/c6-queue.inc src/shader.c src/wire.c src/draw.c include/osvgpu/draw.h include/osvgpu/texture.h include/osvgpu/escape.h src/kmd/osvgpu_wddm_primary.inc $(BUILD)/kmd-symbols.config include/osvgpu/spirv_graphics.h include/osvgpu/spirv_compute.h include/osvgpu/compiler.h $(DRAW_INTERNAL_HEADERS)
+$(BUILD)/test_wddm_c6_callbacks.exe: tests/test_wddm_c6_callbacks.c include/osvgpu/wddm_compute_launch.h include/osvgpu/wddm_compute_store_profile.h include/osvgpu/compute_qmd.h $(BUILD)/c6-types.inc $(BUILD)/c6-render.inc $(BUILD)/c6-queue.inc src/shader.c src/wire.c src/draw.c include/osvgpu/draw.h include/osvgpu/texture.h include/osvgpu/escape.h src/kmd/osvgpu_wddm_primary.inc $(BUILD)/kmd-symbols.config include/osvgpu/spirv_graphics.h include/osvgpu/spirv_compute.h include/osvgpu/compiler.h $(DRAW_INTERNAL_HEADERS)
 	$(CLANG) $(C6_WDDM_CFLAGS) -O2 -mno-stack-arg-probe -I$(BUILD) -Isrc/kmd -c -o $(BUILD)/c6-callbacks.obj $<
 	$(CLANG) $(C6_WDDM_CFLAGS) -O2 -mno-stack-arg-probe -c -o $(BUILD)/c6-shader.obj src/shader.c
 	$(CLANG) $(C6_WDDM_CFLAGS) -O2 -mno-stack-arg-probe -c -o $(BUILD)/c6-wire.obj src/wire.c
@@ -309,7 +311,7 @@ $(BUILD)/kmd-symbols.config: FORCE
 	  printf '%s\n' $(call feature_values,OSVGPU_KMD_SYMBOLS $(SYS_FEATURE_SWITCHES)) > "$$tmp"; \
 	  cmp -s "$$tmp" "$@" || mv "$$tmp" "$@"
 
-$(BUILD)/wddm.obj: src/kmd/wddm.c include/osvgpu/wddm_compute_launch.h include/osvgpu/compute_qmd.h include/osvgpu/spirv_compute.h src/kmd/osvgpu_wddm_mpo.inc include/osvgpu/texture.h include/osvgpu/mip_layout.h include/osvgpu/wire.h include/osvgpu/escape.h include/osvgpu/umd_protocol.h include/osvgpu/draw.h $(BUILD)/kmd-symbols.config src/kmd/osvgpu_wddm_primary.inc include/osvgpu/spirv_graphics.h include/osvgpu/compiler.h
+$(BUILD)/wddm.obj: src/kmd/wddm.c include/osvgpu/wddm_compute_launch.h include/osvgpu/wddm_compute_store_profile.h include/osvgpu/compute_qmd.h include/osvgpu/spirv_compute.h src/kmd/osvgpu_wddm_mpo.inc include/osvgpu/texture.h include/osvgpu/mip_layout.h include/osvgpu/wire.h include/osvgpu/escape.h include/osvgpu/umd_protocol.h include/osvgpu/draw.h $(BUILD)/kmd-symbols.config src/kmd/osvgpu_wddm_primary.inc include/osvgpu/spirv_graphics.h include/osvgpu/compiler.h
 	mkdir -p $(BUILD)
 	$(CLANG) $(WDDM_CFLAGS) $(WDDM_DEBUG_CFLAGS) -c -o $@ $<
 
@@ -888,7 +890,7 @@ $(BUILD)/test_umd_spirv.exe: tests/test_umd_spirv.c include/osvgpu/spirv_graphic
 # Path containing vulkan/vk_icd.h from the Khronos Vulkan-Headers SDK.
 VULKAN_HEADERS ?= /usr/include
 # Parts included by osvgpu_vulkan_icd.cpp.
-VULKAN_ICD_PARTS := $(wildcard src/um/vulkan/*)
+VULKAN_ICD_PARTS := $(wildcard src/um/vulkan/*) include/osvgpu/wddm_compute_store_profile.h include/osvgpu/spirv_compute.h
 
 .PHONY: vulkan-icd
 vulkan-icd: $(BUILD)/osvgpu-vulkan-icd.dll $(BUILD)/osvgpu-vulkan-x64.json

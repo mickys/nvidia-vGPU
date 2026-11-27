@@ -5,7 +5,7 @@
 #include <string.h>
 #include <windows.h>
 #include "osvgpu/compiler.h"
-#include "osvgpu/spirv_compute.h"
+#include "osvgpu/wddm_compute_store_profile.h"
 
 #define CHECK(condition) do { if (!(condition)) { \
     fprintf(stderr, "check failed at %s:%d: %s\n", __FILE__, __LINE__, #condition); \
@@ -122,8 +122,28 @@ static void dump(const char *name, const struct osvgpu_compiled_program *program
     CHECK(!fclose(file));
 }
 
-int main(void)
+static void check_wddm_store_profile(const struct osvgpu_spirv_compute *compiled)
 {
+    uint8_t code[sizeof(osvgpu_compute_store_fixture)];
+    memcpy(code, osvgpu_compute_store_fixture, sizeof(code));
+    struct osvgpu_spirv_compute fixed = *compiled;
+    fixed.program.code = code;
+    fixed.program.code_bytes = sizeof(code);
+    fixed.program.gprs = OSVGPU_COMPUTE_STORE_GPRS;
+    CHECK(osvgpu_wddm_compute_store_matches(&fixed));
+    code[sizeof(code) - 1] ^= 1;
+    CHECK(!osvgpu_wddm_compute_store_matches(&fixed));
+    code[sizeof(code) - 1] ^= 1;
+    ++fixed.program.gprs;
+    CHECK(!osvgpu_wddm_compute_store_matches(&fixed));
+    --fixed.program.gprs;
+    ++fixed.local_size[0];
+    CHECK(!osvgpu_wddm_compute_store_matches(&fixed));
+}
+
+int main(int argc, char **argv)
+{
+    CHECK(argc == 1 || (argc == 2 && !strcmp(argv[1], "--require-wddm-profile")));
     HMODULE dll = LoadLibraryA("osvgpu-shader-compiler.dll");
     CHECK(dll);
     FARPROC addr = GetProcAddress(dll, "osvgpu_compiler_compile_spirv_compute");
@@ -149,12 +169,20 @@ int main(void)
     release(&again.program);
     CHECK(compile(&in, &a, NULL, 0) == OSVGPU_COMPILE_INVALID && a.program.code);
     check_cb0(&a);
+    check_wddm_store_profile(&a);
+    const int matches = osvgpu_wddm_compute_store_matches(&a);
+    printf("WDDM fixed store profile: %s (expected %zu bytes, %u GPRs)\n",
+        matches ? "match" : "mismatch", sizeof(osvgpu_compute_store_fixture),
+        OSVGPU_COMPUTE_STORE_GPRS);
+    const int require_match = argc == 2;
+    if (require_match) CHECK(matches);
     dump("compute.code", &a.program);
 
     uint32_t *constant = instruction(in.dwords, 43, 2);
     CHECK(constant[3] == 7);
     constant[3] = 8;
     struct osvgpu_spirv_compute b = run(&in, 0, 12, "different value");
+    CHECK(!osvgpu_wddm_compute_store_matches(&b));
     dump("compute-value.code", &b.program);
     CHECK(a.program.code_bytes != b.program.code_bytes ||
         memcmp(a.program.code, b.program.code, a.program.code_bytes));
@@ -164,6 +192,7 @@ int main(void)
     member[4] = 252;
     b = run(&in, 0, 252, "last supported offset");
     check_cb0(&b);
+    CHECK(!osvgpu_wddm_compute_store_matches(&b));
     dump("compute-offset.code", &b.program);
     CHECK(a.program.code_bytes != b.program.code_bytes ||
         memcmp(a.program.code, b.program.code, a.program.code_bytes));

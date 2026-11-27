@@ -2190,6 +2190,7 @@ static NTSTATUS APIENTRY open_adapter(const D3DKMT_OPENADAPTERFROMLUID *args)
 static UINT extra_graphics_features, extra_graphics_features2;
 static bool legacy_copy_pitch;
 static UINT expected_graphics_buffer_width;
+static const osvgpu_umd_adapter_info *query_override;
 
 static NTSTATUS APIENTRY query_adapter(const D3DKMT_QUERYADAPTERINFO *args)
 {
@@ -2198,6 +2199,10 @@ static NTSTATUS APIENTRY query_adapter(const D3DKMT_QUERYADAPTERINFO *args)
     assert(args->PrivateDriverDataSize == sizeof(osvgpu_umd_adapter_info));
     auto *info = static_cast<osvgpu_umd_adapter_info *>(args->pPrivateDriverData);
     assert(info && !info->magic && !info->features);
+    if (query_override) {
+        *info = *query_override;
+        return STATUS_SUCCESS;
+    }
     info->magic = wrong_identity ? 0 : OSVGPU_UMD_ADAPTER_INFO_MAGIC;
     info->version = OSVGPU_UMD_ADAPTER_INFO_VERSION;
     info->size = sizeof(*info);
@@ -2245,6 +2250,17 @@ static NTSTATUS APIENTRY create_context(D3DKMT_CREATECONTEXT *args)
     args->CommandBufferSize = short_context ? sizeof(command) - 1 : sizeof(command);
     args->pAllocationList = refs;
     args->AllocationListSize = allocation_slots;
+    if (fixture_graphics_capable || extra_graphics_features || (query_override &&
+        ((query_override->reserved & OSVGPU_UMD_FEATURE2_SPIRV_COMPUTE_STORE) ||
+         (query_override->features & (OSVGPU_UMD_FEATURE_SPIRV_SUBMIT |
+             OSVGPU_UMD_FEATURE_SPIRV_RENDER_PASS))))) {
+        static osvgpu_wddm_spirv_uniform_draw cap_command;
+        static D3DDDI_ALLOCATIONLIST cap_refs[OSVGPU_SPIRV_UNIFORM_MAX_REFS];
+        args->pCommandBuffer = &cap_command;
+        args->CommandBufferSize = sizeof(cap_command);
+        args->pAllocationList = cap_refs;
+        args->AllocationListSize = RTL_NUMBER_OF(cap_refs);
+    }
     return fail == 'C' ? STATUS_ACCESS_DENIED : STATUS_SUCCESS;
 }
 
@@ -12260,6 +12276,9 @@ struct TransferRunnerFixture {
     void cleanup() { cleanup_called = true; }
 };
 
+extern "C" bool osvgpu_vulkan_fixture_compute_view();
+extern "C" PFN_vkVoidFunction osvgpu_vulkan_fixture_native_compute_proc_addr(VkDevice, const char *);
+
 int main()
 {
     {
@@ -12361,7 +12380,7 @@ int main()
     };
     const uint32_t feature_word2[] = {
         OSVGPU_UMD_ADAPTER_BUFFER_COPY_PITCH128,
-        0x2u, // Reserved for F02 SPIR-V compute store.
+        OSVGPU_UMD_FEATURE2_SPIRV_COMPUTE_STORE,
         OSVGPU_UMD_FEATURE2_SPIRV_INDEXED,
         OSVGPU_UMD_FEATURE2_SPIRV_EXTENDED,
         OSVGPU_UMD_FEATURE2_SPIRV_ATTACHMENT_WORK,
@@ -12667,6 +12686,93 @@ int main()
     families(physical, &family_count, &family);
     assert(family_count == 1 && family.queueFlags == VK_QUEUE_TRANSFER_BIT &&
         family.queueCount == 1);
+    if (const char *wire = std::getenv("OSVGPU_C6_ADAPTER_INFO")) {
+        const char *expected = std::getenv("OSVGPU_EXPECT_COMPUTE");
+        assert(expected && (std::strcmp(expected, "0") == 0 ||
+            std::strcmp(expected, "1") == 0));
+        const bool enabled = std::strcmp(expected, "1") == 0;
+        osvgpu_umd_adapter_info adapter_info{};
+        assert(std::strlen(wire) == 2 * sizeof(adapter_info));
+        auto *bytes = reinterpret_cast<uint8_t *>(&adapter_info);
+        for (size_t i = 0; i < sizeof(adapter_info); ++i) {
+            const char octet[] = {wire[2 * i], wire[2 * i + 1], '\0'};
+            char *end = nullptr;
+            const auto value = std::strtoul(octet, &end, 16);
+            assert(end == octet + 2 && value <= UINT8_MAX);
+            bytes[i] = static_cast<uint8_t>(value);
+        }
+        const char *pitch_value = std::getenv("OSVGPU_EXPECT_COPY_PITCH128");
+        assert(pitch_value && (std::strcmp(pitch_value, "0") == 0 ||
+            std::strcmp(pitch_value, "1") == 0));
+        const bool pitch128 = std::strcmp(pitch_value, "1") == 0;
+        // Assert the actual byte-20 wire assignment independently of the macros.
+        static_assert(sizeof(adapter_info) == 24 && offsetof(osvgpu_umd_adapter_info, reserved) == 20);
+        assert((adapter_info.reserved & 3u) == (pitch128 ? 1u : 0u) + (enabled ? 2u : 0u));
+        assert(!!(adapter_info.features & OSVGPU_UMD_FEATURE_VULKAN_BUFFER_COPY) == pitch128);
+
+        // A build without the copy switch lacks physical-device discovery.
+        // First exercise its exact query through the context consumer, then
+        // model old copy support with the same unmodified sixth word.
+        query_override = &adapter_info;
+        if (!pitch128) {
+            osvgpu_wddm_probe_state disabled{};
+            D3DKMT_CREATECONTEXT context_info{};
+            assert(osvgpu_open_wddm_transfer_queue(luid, disabled, context_info,
+                fixture_wddm_calls) == STATUS_NOT_SUPPORTED);
+            assert(osvgpu_cleanup_wddm_probe(disabled, fixture_wddm_calls) == STATUS_SUCCESS);
+            adapter_info.features |= OSVGPU_UMD_FEATURE_VULKAN_BUFFER_COPY;
+        }
+        const auto create = reinterpret_cast<PFN_vkCreateDevice>(gipa(instance, "vkCreateDevice"));
+        const auto gdpa = reinterpret_cast<PFN_vkGetDeviceProcAddr>(
+            gipa(instance, "vkGetDeviceProcAddr"));
+        const auto properties = reinterpret_cast<PFN_vkGetPhysicalDeviceProperties>(
+            gipa(instance, "vkGetPhysicalDeviceProperties"));
+        assert(create && gdpa && properties);
+        const float priority = 1.0f;
+        const VkDeviceQueueCreateInfo queue{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
+            nullptr, 0, 0, 1, &priority};
+        VkDeviceCreateInfo info{};
+        info.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
+        info.queueCreateInfoCount = 1;
+        info.pQueueCreateInfos = &queue;
+        const bool native_graphics =
+            (adapter_info.features & OSVGPU_UMD_FEATURE_SPIRV_RENDER_PASS) != 0;
+        for (bool graphics : {native_graphics, !native_graphics}) {
+            if (graphics) adapter_info.features |= OSVGPU_UMD_FEATURE_SPIRV_RENDER_PASS;
+            else adapter_info.features &= ~OSVGPU_UMD_FEATURE_SPIRV_RENDER_PASS;
+            family_count = 1;
+            families(physical, &family_count, &family);
+            assert(family_count == 1 && family.queueCount == 1 &&
+                !!(family.queueFlags & VK_QUEUE_COMPUTE_BIT) == enabled &&
+                !!(family.queueFlags & VK_QUEUE_GRAPHICS_BIT) == graphics);
+            assert(!!gipa(instance, "vkCmdDispatch") == enabled &&
+                !!gipa(instance, "vkCreateComputePipelines") == enabled);
+            osvgpu_wddm_probe_state negotiated{};
+            D3DKMT_CREATECONTEXT context_info{};
+            assert(osvgpu_open_wddm_transfer_queue(luid, negotiated, context_info,
+                fixture_wddm_calls) == STATUS_SUCCESS);
+            assert(negotiated.spirv_compute_store == enabled && negotiated.copy_pitch128 == pitch128);
+            assert(osvgpu_cleanup_wddm_probe(negotiated, fixture_wddm_calls) == STATUS_SUCCESS);
+            VkDevice device = VK_NULL_HANDLE;
+            assert(create(physical, &info, nullptr, &device) == VK_SUCCESS);
+            assert(!!osvgpu_vulkan_fixture_native_compute_proc_addr(device, "vkCmdDispatch") == enabled &&
+                !!osvgpu_vulkan_fixture_native_compute_proc_addr(device, "vkCreateComputePipelines") == enabled);
+            const auto destroy_device = reinterpret_cast<PFN_vkDestroyDevice>(
+                gdpa(device, "vkDestroyDevice"));
+            assert(destroy_device);
+            destroy_device(device, nullptr);
+            if (enabled) {
+                VkPhysicalDeviceProperties observed{};
+                properties(physical, &observed);
+                assert(observed.limits.optimalBufferCopyOffsetAlignment == (graphics ? 4 : 1) &&
+                    observed.limits.optimalBufferCopyRowPitchAlignment == (graphics ? 4 : 1));
+            }
+        }
+        query_override = nullptr;
+        std::printf("C6_TO_ICD_COMPUTE_CAPABILITY=PASS enabled=%d pitch128=%d\n", enabled, pitch128);
+        assert(osvgpu_vulkan_fixture_compute_view());
+        std::puts("COMPUTE_DESCRIPTOR_PACKET=PASS");
+    }
     const float priority = 1.0f;
     VkDeviceQueueCreateInfo queue_info{};
     queue_info.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;

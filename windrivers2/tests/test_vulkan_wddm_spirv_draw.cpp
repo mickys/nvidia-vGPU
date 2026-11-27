@@ -30,7 +30,7 @@ static NTSTATUS APIENTRY render(D3DKMT_RENDER *args)
     const UINT count = with_vertices ? 4 : 3;
     CHECK(args->hContext == 42);
     CHECK(args->CommandLength == sizeof(packet) && args->NewCommandBufferSize == sizeof(packet));
-    CHECK(args->AllocationCount == count && args->NewAllocationListSize == count);
+    CHECK(args->AllocationCount == count && args->NewAllocationListSize == 4);
     CHECK(packet.magic == OSVGPU_WDDM_COMMAND_MAGIC);
     CHECK(packet.version == OSVGPU_WDDM_COMMAND_VERSION);
     CHECK(packet.size == sizeof(packet) && packet.operation == OSVGPU_WDDM_COMMAND_SPIRV_DRAW);
@@ -172,6 +172,70 @@ static void test_legacy_miniport()
     std::puts("New ICD to legacy miniport: exact legacy clear and triangle, extended draw rejected");
 }
 
+// The KMT fixture gives back exactly the sizes requested. Use two
+// distinct views so the second submit cannot accidentally use the old view.
+static osvgpu_wddm_spirv_render_pass mixed_commands[2];
+static D3DDDI_ALLOCATIONLIST mixed_refs[2][4];
+static unsigned mixed_round;
+static bool mixed_compute_first;
+
+static NTSTATUS APIENTRY render_mixed(D3DKMT_RENDER *args)
+{
+    const unsigned current = mixed_round++, next = 1 - current;
+    CHECK(current < 2 && args->hContext == 42);
+    const bool compute = (current == 0) == mixed_compute_first;
+    uint32_t header[4];
+    std::memcpy(header, &mixed_commands[current], sizeof(header));
+    CHECK(header[3] == (compute ? OSVGPU_WDDM_COMMAND_COMPUTE_PREPARE :
+        OSVGPU_WDDM_COMMAND_SPIRV_EXTENDED_PASS));
+    CHECK(args->CommandLength == (compute ? sizeof(osvgpu_wddm_compute_prepare) :
+        sizeof(osvgpu_wddm_spirv_render_pass)));
+    CHECK(args->AllocationCount == (compute ? 2u : 4u));
+    for (unsigned i = 0; i < args->AllocationCount; ++i) {
+        CHECK(mixed_refs[current][i].hAllocation == (compute ? 20 : 10) + i);
+        CHECK(mixed_refs[current][i].WriteOperation == (i == (compute ? 1u : 0u)));
+    }
+    CHECK(args->NewCommandBufferSize == sizeof(osvgpu_wddm_spirv_render_pass) &&
+        args->NewAllocationListSize == 4);
+    args->pNewCommandBuffer = &mixed_commands[next];
+    args->pNewAllocationList = mixed_refs[next];
+    return STATUS_SUCCESS;
+}
+
+static void check_mixed_replacement_views(bool compute_first)
+{
+    mixed_round = 0;
+    mixed_compute_first = compute_first;
+    fail_signal = false;
+    osvgpu_wddm_calls calls{};
+    calls.render = render_mixed;
+    calls.signal = signal;
+    osvgpu_wddm_probe_state state{};
+    state.context = 42;
+    state.spirv_compute_store = state.spirv_render_pass = state.spirv_extended = true;
+    state.command_buffer = &mixed_commands[0];
+    state.command_buffer_bytes = sizeof(mixed_commands[0]);
+    state.allocation_list = mixed_refs[0];
+    state.allocation_list_size = 4;
+    const UINT prev_signals = signals;
+    for (unsigned i = 0; i < 2; ++i) {
+        if ((i == 0) == compute_first) {
+            osvgpu_wddm_compute_prepare compute{};
+            compute.operation = OSVGPU_WDDM_COMMAND_COMPUTE_PREPARE;
+            const D3DKMT_HANDLE allocations[] = {20, 21};
+            CHECK(osvgpu_submit_wddm_packet(state, calls, &compute, sizeof(compute),
+                allocations, 2, 1) == STATUS_SUCCESS);
+        } else {
+            osvgpu_wddm_spirv_render_pass draw{};
+            draw.draw.state.vertex_count = 3;
+            draw.instances = 1;
+            CHECK(osvgpu_submit_wddm_spirv_render_pass(state, calls, draw, 10, 11, 12, 13)
+                == STATUS_SUCCESS);
+        }
+    }
+    CHECK(mixed_round == 2 && signals == prev_signals + 2);
+}
+
 int main()
 {
     test_draw_allocations();
@@ -224,5 +288,8 @@ int main()
 
     fail_signal = false;
     test_legacy_miniport();
+    check_mixed_replacement_views(true);
+    check_mixed_replacement_views(false);
+    std::puts("Vulkan WDDM minimal replacement views: compute-draw and draw-compute passed");
     std::puts("Vulkan WDDM draw fixture passed: draw allocation descriptors, packet, allocation roles, replacement views and completion");
 }

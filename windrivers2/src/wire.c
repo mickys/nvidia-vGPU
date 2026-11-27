@@ -1451,7 +1451,8 @@ int osvgpu_encode_alloc_compute_channel(uint8_t *dst, size_t dst_bytes,
         channel->h_class != OSVGPU_AMPERE_CHANNEL_GPFIFO_A ||
         channel->h_object_error != OSVGPU_NOTIFIER_H_CTX ||
         channel->h_context_share != OSVGPU_CTXSHARE_H_OBJECT ||
-        channel->h_userd != OSVGPU_COMPUTE_USERD_H_MEMORY ||
+        (channel->h_userd != OSVGPU_COMPUTE_USERD_H_MEMORY &&
+         channel->h_userd != OSVGPU_COMPUTE_LEGACY_USERD_H_MEMORY) ||
         channel->engine_type != OSVGPU_ENGINE_TYPE_GRAPHICS)
         return OSVGPU_ERR_FORMAT;
     if (!channel->gp_fifo_offset ||
