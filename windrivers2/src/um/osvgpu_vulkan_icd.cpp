@@ -7121,7 +7121,7 @@ extern "C" bool osvgpu_vulkan_fixture_pipeline_layout_state(
 static constexpr VkBufferUsageFlags supported_buffer_usage =
     VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT
 #ifdef OSVGPU_WDDM_FIXTURE
-    | VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT |
+    | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT |
       VK_BUFFER_USAGE_RESOURCE_DESCRIPTOR_BUFFER_BIT_EXT
 #endif
     ;

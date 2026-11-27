@@ -3289,6 +3289,40 @@ static void test_public_buffer_memory(PFN_vkGetInstanceProcAddr gipa,
     VkBuffer source{}, destination{};
     assert(create_buffer(device, &buffer_info, nullptr, &source) == VK_SUCCESS && source);
     assert(create_buffer(device, &buffer_info, nullptr, &destination) == VK_SUCCESS && destination);
+    // Exercise the backing that a compute storage descriptor will reference.
+    VkBufferCreateInfo storage_info = buffer_info;
+    storage_info.size = 64;
+    storage_info.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+    VkBuffer storage_buffer{};
+    assert(create_buffer(device, &storage_info, nullptr, &storage_buffer) == VK_SUCCESS &&
+        storage_buffer);
+    VkMemoryRequirements storage_requirements{};
+    get_requirements(device, storage_buffer, &storage_requirements);
+    assert(storage_requirements.size == 4096 && storage_requirements.alignment == 4096 &&
+        storage_requirements.memoryTypeBits == 1);
+    VkMemoryAllocateInfo storage_allocation{};
+    storage_allocation.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+    storage_allocation.allocationSize = 2 * storage_requirements.size;
+    VkDeviceMemory storage_memory{};
+    assert(allocate_memory(device, &storage_allocation, nullptr, &storage_memory) == VK_SUCCESS);
+    const UINT storage_index = api_resource_count;
+    assert(bind_memory(device, storage_buffer, storage_memory, storage_requirements.alignment) ==
+        VK_SUCCESS);
+    assert(api_resource_count == storage_index + 1 && api_resources[storage_index].live);
+    void *storage_mapping = nullptr;
+    assert(map_memory(device, storage_memory, 0, VK_WHOLE_SIZE, 0, &storage_mapping) == VK_SUCCESS);
+    assert(api_resources[storage_index].backing ==
+        static_cast<unsigned char *>(storage_mapping) + storage_requirements.alignment);
+    assert(api_resources[storage_index].bytes == storage_requirements.size);
+    assert(osvgpu_vulkan_fixture_buffer_gpu_address(device, storage_buffer) ==
+        api_resources[storage_index].gpu_virtual_address);
+    assert(api_resources[storage_index].gpu_virtual_address != 0);
+    unmap_memory(device, storage_memory);
+    destroy_buffer(device, storage_buffer, nullptr);
+    assert(!api_resources[storage_index].live);
+    free_memory(device, storage_memory, nullptr);
+    std::puts("PASS storage-buffer creation, nonzero-offset WDDM backing, mapping and teardown");
+
     VkBufferCreateInfo texel_info = buffer_info;
     texel_info.size = 4096;
     texel_info.usage = VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT;
@@ -3358,7 +3392,7 @@ static void test_public_buffer_memory(PFN_vkGetInstanceProcAddr gipa,
     free_memory(device, texel_memory, nullptr);
     assert(api_resource_count && !api_resources[api_resource_count - 1].live);
     unsupported = buffer_info;
-    unsupported.usage |= VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+    unsupported.usage |= VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT;
     assert(create_buffer(device, &unsupported, nullptr, &rejected) ==
         VK_ERROR_FEATURE_NOT_PRESENT && !rejected);
     unsupported = buffer_info;
@@ -3410,8 +3444,15 @@ static void test_public_buffer_memory(PFN_vkGetInstanceProcAddr gipa,
     assert(!invalid_query.memoryRequirements.size && !invalid_query.memoryRequirements.alignment &&
         !invalid_query.memoryRequirements.memoryTypeBits);
     device_buffer_info.pNext = nullptr;
+    device_buffer_info.pCreateInfo = &storage_info;
+    VkMemoryRequirements2 storage_query{};
+    storage_query.sType = VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2;
+    get_device_buffer_requirements(device, &device_buffer_info, &storage_query);
+    assert(storage_query.memoryRequirements.size == storage_requirements.size &&
+        storage_query.memoryRequirements.alignment == storage_requirements.alignment &&
+        storage_query.memoryRequirements.memoryTypeBits == storage_requirements.memoryTypeBits);
     VkBufferCreateInfo rejected_buffer_info = buffer_info;
-    rejected_buffer_info.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+    rejected_buffer_info.usage = VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT;
     device_buffer_info.pCreateInfo = &rejected_buffer_info;
     invalid_query.memoryRequirements = {99, 99, 99};
     get_device_buffer_requirements(device, &device_buffer_info, &invalid_query);
@@ -4452,7 +4493,7 @@ static void test_public_buffer_memory(PFN_vkGetInstanceProcAddr gipa,
     assert(callbacks_state.allocated == callbacks_state.freed + 1 &&
         callbacks_state.callbacks_under_device_lock == 0 &&
         command_allocator_state.allocated == command_allocator_state.freed + 2 &&
-        api_resource_count == 17 + staging_failure_attempt);
+        api_resource_count == 18 + staging_failure_attempt);
     for (UINT i = 0; i < api_resource_count; ++i) assert(!api_resources[i].live);
 
     VkDevice teardown_device{};
