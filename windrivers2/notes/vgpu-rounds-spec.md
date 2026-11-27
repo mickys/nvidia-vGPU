@@ -13,7 +13,8 @@ This document specifies the single host tool (`vgpu-rounds`) that creates and re
 - GPU `0000:0e:00.0`: an RTX 4090 (24 GB) presented to the vGPU manager as an RTX 6000 Ada. The type names assume 48 GB, so only half the advertised instances are usable. Rounds use 4 slots of type `nvidia-945` (6Q).
 - 8 `nvidia-945` mdevs are defined. 4 were attached to W11-01..04, which are retired; the slots reuse these UUIDs, and the other 4 definitions stay unused.
 - `/mnt/ssd4tb1`: ext4, 3.6 TB, 641 GB free, shared with unrelated guests.
-- 32 CPUs, 125 GB RAM. The owner's dev desktop is capped at 64 GB, which leaves 64 GB for guests; 4 slots at 8 GB use 32 GB.
+- Each 6Q slot gets 6 GB of the card's 24 GB framebuffer (4 x 6 GB).
+- 32 CPUs, 125 GB RAM. The owner's dev desktop is capped at 64 GB, which leaves 64 GB for guests; 4 slots at 8 GB of guest RAM use 32 GB.
 
 ## Rules
 
@@ -103,6 +104,16 @@ A slot is the permanent pairing of one domain, one mdev, one MAC and one directo
 
 Every mutating command prints the exact paths it will touch before acting.
 
+## Cold boot only
+
+A reboot inside the guest keeps the same QEMU process, so the host vGPU manager never sees a new start and the driver comes back with Code 43 (seen on the seed, 2026-11-27). Every boot must be a fresh QEMU process:
+
+- Slot domains set `<on_reboot>destroy</on_reboot>`; `child start` then powers the slot on again. A guest-initiated reboot therefore becomes power-off plus cold start.
+- Bases disable automatic Windows Update installs and reboots.
+- Workers restart a child with `child stop` / `child start`, never `virsh reboot` or an in-guest restart.
+
+`swtpm` exits when the guest disconnects. `child start` starts the slot's TPM unit before the domain on every boot.
+
 ## Lifecycles
 
 **Child.** `round open` creates `disk.qcow2` with `qemu-img create -f qcow2 -F qcow2 -b <base>` and copies NVRAM. The worker starts the slot through a systemd transient unit `vgpu-round-cNN.service`; its `ExecStopPost` runs `child release`, so a crash, timeout or cancelled worker ends in the same cleanup as a success. After release the slot's domain and mdev remain and its directory holds only `slot.json`.
@@ -148,18 +159,18 @@ Source in `src/windrivers2/tools/vgpu_rounds.py` (Python standard library only),
 
 ## Seed base
 
-Base `b0001` comes from a fresh Windows 11 install, not from an earlier development disk. Before import it gets:
+Base `b0001` (2026-11-27) is W11-01's disk, flattened out of its 7-layer chain and cleaned:
 
-- the test root and signer from `windrivers2/keys/` in the machine Root and TrustedPublisher stores;
-- `bcdedit /set testsigning on`;
-- automatic logon to the desktop for a local test account;
-- the current released driver package, installed and showing Code 0.
+- removed: 25 test scheduled tasks, the Q6 agent, the NVIDIA GRID 539.72 leftovers, USBip, WAEagle, the qualification trees, crash dumps and live kernel reports, temp files, event logs, and the older `osvgpu` driver packages and test certificates;
+- kept: only the pinned test root `0674905b…` and signer `5f6cfb55…`; test signing on; automatic logon as `micky`; computer name `VGPU-BASE`; the Windows SDK and debuggers; the QEMU guest agent;
+- installed: driver 2026.11.27.357 (`oem6.inf`) from the 357c release ISO, the only `osvgpu` package in the driver store;
+- set: hibernation and sleep off; automatic Windows Update installs and reboots off.
 
-The gate for `b0001` is the same as for every later base: cold boot with Secure Boot as configured, automatic logon reaches the desktop, the driver loads, no bugcheck.
+The gate for `b0001` is the same as for every later base: cold boot, no bugcheck, driver Code 0 with its service running, automatic logon reaches the desktop. `base.json` records the result.
 
 ## Decisions (2026-11-27)
 
 - 4 slots; W11-01..04 retired.
-- 8 GB per child.
+- 6 GB vGPU framebuffer (6Q) and 8 GB guest RAM per child.
 - Old clone directories on `edi` removed before the first round.
 - Soft budget enforced by the tool; a hard cap is still open.
