@@ -85,6 +85,10 @@ int main(int argc, char **argv)
     const int multipass = !strcmp(mode, "multipass");
     const int vertex_uniform = !strcmp(mode, "vertex-uniform");
     const int template_uniform = !strcmp(mode, "template-uniform");
+    const int secondary_stale_push = !strcmp(mode, "secondary-stale-push");
+    const int secondary_push = secondary_stale_push || !strcmp(mode, "secondary-repush");
+    const int push_incomplete = secondary_stale_push || !strcmp(mode, "push-incomplete");
+    const int push_constants = secondary_push || push_incomplete || !strcmp(mode, "push-constants");
     const int uniform = vertex_uniform || template_uniform || !strcmp(mode, "uniform");
     const int tiny_static = !strcmp(mode, "tiny-static");
     const int tiny_dynamic = !strcmp(mode, "tiny-dynamic");
@@ -92,7 +96,7 @@ int main(int argc, char **argv)
     const int mixed_scissor = !strcmp(mode, "mixed-scissor") || !strcmp(mode, "stale-viewport");
     const int stale = !strncmp(mode, "stale-", 6);
     const int dynamic = argc == 1 || !strcmp(mode, "odd") || indexed ||
-        tiny_dynamic || mixed_viewport || mixed_scissor || multipass || uniform;
+        tiny_dynamic || mixed_viewport || mixed_scissor || multipass || uniform || push_constants;
     const int odd = argc == 2 && !strcmp(argv[1], "odd");
     CHECK(dynamic || tiny_static || !strcmp(mode, "static"));
     width = odd ? 257 : MAX_DIMENSION;
@@ -376,7 +380,7 @@ int main(int argc, char **argv)
     }
     VkShaderModule vs = shader(device, vertex_uniform ? "uniform-vertex.spv" : "vertex.spv");
     VkShaderModule fs = shader(device, vertex_uniform ? "varying-color.spv" :
-        uniform ? "uniform.spv" : "fragment.spv");
+        uniform ? "uniform.spv" : push_constants ? "push-constant.spv" : "fragment.spv");
     const VkPipelineShaderStageCreateInfo stages[] = {
         {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
             .stage = VK_SHADER_STAGE_VERTEX_BIT, .module = vs, .pName = "copyPosition"},
@@ -386,7 +390,10 @@ int main(int argc, char **argv)
     VkPipelineLayout layout;
     VK(vkCreatePipelineLayout(device, &(VkPipelineLayoutCreateInfo){
         .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, .setLayoutCount = uniform,
-        .pSetLayouts = uniform ? &uniform_layout : NULL}, NULL, &layout));
+        .pSetLayouts = uniform ? &uniform_layout : NULL,
+        .pushConstantRangeCount = push_constants,
+        .pPushConstantRanges = push_constants ? &(VkPushConstantRange){
+            VK_SHADER_STAGE_FRAGMENT_BIT, 16, 16} : NULL}, NULL, &layout));
     VkPipeline pipeline;
     VkGraphicsPipelineCreateInfo pipeline_info = {
         .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, .layout = layout,
@@ -448,7 +455,23 @@ int main(int argc, char **argv)
     VK(vkAllocateCommandBuffers(device, &(VkCommandBufferAllocateInfo){
         .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, .commandPool = pool,
         .commandBufferCount = 1}, &cmd));
+    VkCommandBuffer secondary = VK_NULL_HANDLE;
+    if (secondary_push) {
+        VK(vkAllocateCommandBuffers(device, &(VkCommandBufferAllocateInfo){
+            .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, .commandPool = pool,
+            .level = VK_COMMAND_BUFFER_LEVEL_SECONDARY, .commandBufferCount = 1}, &secondary));
+        VK(vkBeginCommandBuffer(secondary, &(VkCommandBufferBeginInfo){
+            .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+            .pInheritanceInfo = &(VkCommandBufferInheritanceInfo){
+                .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_INHERITANCE_INFO}}));
+        VK(vkEndCommandBuffer(secondary));
+    }
     VK(vkBeginCommandBuffer(cmd, &(VkCommandBufferBeginInfo){.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO}));
+    if (secondary_push) {
+        const float stale_color[] = {1,0,0,1};
+        vkCmdPushConstants(cmd, layout, VK_SHADER_STAGE_FRAGMENT_BIT, 16, 16, stale_color);
+        vkCmdExecuteCommands(cmd, 1, &secondary);
+    }
     vkCmdBeginRenderPass(cmd, &(VkRenderPassBeginInfo){.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
         .renderPass = pass, .framebuffer = framebuffer, .renderArea = {{0,0},{width,height}},
         .clearValueCount = 1, .pClearValues = &(VkClearValue){.color.float32 = {1,0,1,1}}},
@@ -486,6 +509,22 @@ int main(int argc, char **argv)
         bind_index(cmd, index, index_offset, indexed16 ? VK_INDEX_TYPE_UINT16 : VK_INDEX_TYPE_UINT32);
         draw_indexed(cmd, 6, 1, 1, base, first_instance);
         draw_indexed(cmd, 6, 0, 1, base, 0);
+    } else if (push_constants) {
+        CHECK(vkGetInstanceProcAddr(instance, "vkCmdPushConstants"));
+        PFN_vkCmdPushConstants push = (PFN_vkCmdPushConstants)
+            vkGetDeviceProcAddr(device, "vkCmdPushConstants");
+        CHECK(push);
+        float green[] = {0,1,0,1};
+        const float blue[] = {0,0,1,1};
+        push(cmd, layout, VK_SHADER_STAGE_FRAGMENT_BIT, 16, 12, green);
+        if (!push_incomplete)
+            push(cmd, layout, VK_SHADER_STAGE_FRAGMENT_BIT, 28, 4, &green[3]);
+        memset(green, 0, sizeof(green));
+        vkCmdDraw(cmd, 3, 1, 1, 0);
+        if (!push_incomplete) {
+            push(cmd, layout, VK_SHADER_STAGE_FRAGMENT_BIT, 16, 12, blue);
+            vkCmdDraw(cmd, 3, 1, 4, 0);
+        }
     } else if (multipass) {
         vkCmdDraw(cmd, 3, 1, 1, 0);
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, second);
@@ -530,8 +569,15 @@ int main(int argc, char **argv)
         VK(vkEndCommandBuffer(cmd));
         VkFence fence;
         VK(vkCreateFence(device, &(VkFenceCreateInfo){.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO}, NULL, &fence));
-        VK(vkQueueSubmit(queue, 1, &(VkSubmitInfo){.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
-            .commandBufferCount = 1, .pCommandBuffers = &cmd}, fence));
+        const VkSubmitInfo submit = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+            .commandBufferCount = 1, .pCommandBuffers = &cmd};
+        if (push_incomplete) {
+            CHECK(vkQueueSubmit(queue, 1, &submit, fence) == VK_ERROR_INITIALIZATION_FAILED);
+            CHECK(vkGetFenceStatus(device, fence) == VK_NOT_READY);
+            puts("Incomplete push range rejected at queue validation");
+            goto release_fence;
+        }
+        VK(vkQueueSubmit(queue, 1, &submit, fence));
         VK(vkWaitForFences(device, 1, &fence, VK_TRUE, UINT64_C(5000000000)));
         if (tiny_static || tiny_dynamic) {
             const unsigned char magenta[] = {255,0,255,255};
@@ -539,7 +585,14 @@ int main(int argc, char **argv)
             pixel(mapped, x_origin + 18, y_origin + 7, magenta, 0);
             pixel(mapped, x_origin + 6, y_origin + 14, magenta, 0);
         } else {
-            if (uniform) {
+            if (push_constants) {
+                const unsigned char green[] = {0,255,0,255}, blue[] = {0,0,255,255};
+                const unsigned char magenta[] = {255,0,255,255};
+                pixel(mapped, x_origin + 18, y_origin + 7, green, 0);
+                pixel(mapped, x_origin + 6, y_origin + 14, blue, 0);
+                pixel(mapped, 0, 0, magenta, 0);
+                pixel(mapped, x_origin + 7, y_origin + 16, magenta, 0);
+            } else if (uniform) {
                 const unsigned char green[] = {0,255,0,255}, magenta[] = {255,0,255,255};
                 pixel(mapped, x_origin + 18, y_origin + 7, green, 0);
                 pixel(mapped, x_origin + 6, y_origin + 14, green, 0);
@@ -559,6 +612,7 @@ int main(int argc, char **argv)
             }
         }
 
+release_fence:
         vkDestroyFence(device, fence, NULL);
     }
     vkDestroyCommandPool(device, pool, NULL);

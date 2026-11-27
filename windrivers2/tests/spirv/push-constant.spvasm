@@ -1,0 +1,27 @@
+; Valid SPIR-V 1.0 fragment shader that reads a push constant at byte 16.
+OpCapability Shader
+OpMemoryModel Logical GLSL450
+OpEntryPoint Fragment %shade "shade" %color
+OpExecutionMode %shade OriginUpperLeft
+OpDecorate %color Location 0
+OpDecorate %block Block
+OpMemberDecorate %block 0 Offset 16
+%void = OpTypeVoid
+%fn = OpTypeFunction %void
+%uint = OpTypeInt 32 0
+%float = OpTypeFloat 32
+%vec = OpTypeVector %float 4
+%block = OpTypeStruct %vec
+%pblock = OpTypePointer PushConstant %block
+%pvalue = OpTypePointer PushConstant %vec
+%pout = OpTypePointer Output %vec
+%push = OpVariable %pblock PushConstant
+%color = OpVariable %pout Output
+%zero = OpConstant %uint 0
+%shade = OpFunction %void None %fn
+%label = OpLabel
+%ptr = OpAccessChain %pvalue %push %zero
+%x = OpLoad %vec %ptr
+OpStore %color %x
+OpReturn
+OpFunctionEnd
