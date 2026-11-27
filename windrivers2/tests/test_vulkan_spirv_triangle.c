@@ -83,13 +83,14 @@ int main(int argc, char **argv)
     const int indexed = indexed16 || indexed32;
     const char *mode = argc == 2 ? argv[1] : "dynamic";
     const int multipass = !strcmp(mode, "multipass");
+    const int uniform = !strcmp(mode, "uniform");
     const int tiny_static = !strcmp(mode, "tiny-static");
     const int tiny_dynamic = !strcmp(mode, "tiny-dynamic");
     const int mixed_viewport = !strcmp(mode, "mixed-viewport") || !strcmp(mode, "stale-scissor");
     const int mixed_scissor = !strcmp(mode, "mixed-scissor") || !strcmp(mode, "stale-viewport");
     const int stale = !strncmp(mode, "stale-", 6);
     const int dynamic = argc == 1 || !strcmp(mode, "odd") || indexed ||
-        tiny_dynamic || mixed_viewport || mixed_scissor || multipass;
+        tiny_dynamic || mixed_viewport || mixed_scissor || multipass || uniform;
     const int odd = argc == 2 && !strcmp(argv[1], "odd");
     CHECK(dynamic || tiny_static || !strcmp(mode, "static"));
     width = odd ? 257 : MAX_DIMENSION;
@@ -134,7 +135,7 @@ int main(int argc, char **argv)
         limits->maxVertexInputAttributeOffset == 0 && limits->maxVertexInputBindingStride == sizeof(vertices[0]));
     CHECK(limits->maxVertexOutputComponents == 68 && limits->maxFragmentInputComponents == 64);
     CHECK(limits->maxFragmentOutputAttachments == 1 && limits->maxFragmentCombinedOutputResources == 1 &&
-        limits->maxPerStageResources == 1);
+        limits->maxPerStageResources == (limits->maxUniformBufferRange ? 2u : 1u));
     CHECK(limits->lineWidthRange[0] == 1 && limits->lineWidthRange[1] == 1 &&
         limits->lineWidthGranularity == 0);
     CHECK(limits->subPixelPrecisionBits == 4 && limits->viewportSubPixelBits == 4);
@@ -143,7 +144,11 @@ int main(int argc, char **argv)
         limits->discreteQueuePriorities == 1);
     CHECK(limits->optimalBufferCopyOffsetAlignment == 4 &&
         limits->optimalBufferCopyRowPitchAlignment == 4);
-    CHECK(limits->maxBoundDescriptorSets == 0 && limits->maxPushConstantsSize == 0);
+    CHECK(limits->maxBoundDescriptorSets == (limits->maxUniformBufferRange ? 1u : 0u) &&
+        limits->maxPushConstantsSize == 0);
+    if (uniform) CHECK(limits->maxUniformBufferRange == 65536 &&
+        limits->minUniformBufferOffsetAlignment == 256 &&
+        limits->maxPerStageDescriptorUniformBuffers == 1);
     vkGetPhysicalDeviceQueueFamilyProperties(physical, &count, NULL);
     VkQueueFamilyProperties *queues = calloc(count, sizeof(*queues));
     CHECK(queues);
@@ -303,7 +308,40 @@ int main(int argc, char **argv)
         VK(vkCreateRenderPass(device, &load_info, NULL, &load_pass));
     }
 
-    VkShaderModule vs = shader(device, "vertex.spv"), fs = shader(device, "fragment.spv");
+    VkBuffer uniform_buffer = VK_NULL_HANDLE;
+    VkDeviceMemory uniform_memory = VK_NULL_HANDLE;
+    VkDescriptorSetLayout uniform_layout = VK_NULL_HANDLE;
+    VkDescriptorPool uniform_pool = VK_NULL_HANDLE;
+    VkDescriptorSet uniform_set = VK_NULL_HANDLE;
+    if (uniform) {
+        VK(vkCreateBuffer(device, &(VkBufferCreateInfo){.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+            .size = 272, .usage = VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT}, NULL, &uniform_buffer));
+        vkGetBufferMemoryRequirements(device, uniform_buffer, &req);
+        uniform_memory = allocate(device, physical, req,
+            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+        VK(vkBindBufferMemory(device, uniform_buffer, uniform_memory, 0));
+        void *data;
+        VK(vkMapMemory(device, uniform_memory, 0, VK_WHOLE_SIZE, 0, &data));
+        memcpy(data, (const float[]){1,0,0,1}, 16);
+        memcpy((unsigned char *)data + 256, (const float[]){0,1,0,1}, 16);
+        vkUnmapMemory(device, uniform_memory);
+        VK(vkCreateDescriptorSetLayout(device, &(VkDescriptorSetLayoutCreateInfo){
+            .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, .bindingCount = 1,
+            .pBindings = &(VkDescriptorSetLayoutBinding){0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+                1, VK_SHADER_STAGE_FRAGMENT_BIT, NULL}}, NULL, &uniform_layout));
+        VK(vkCreateDescriptorPool(device, &(VkDescriptorPoolCreateInfo){
+            .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, .maxSets = 1, .poolSizeCount = 1,
+            .pPoolSizes = &(VkDescriptorPoolSize){VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1}}, NULL, &uniform_pool));
+        VK(vkAllocateDescriptorSets(device, &(VkDescriptorSetAllocateInfo){
+            .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, .descriptorPool = uniform_pool,
+            .descriptorSetCount = 1, .pSetLayouts = &uniform_layout}, &uniform_set));
+        vkUpdateDescriptorSets(device, 1, &(VkWriteDescriptorSet){
+            .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = uniform_set,
+            .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+            .pBufferInfo = &(VkDescriptorBufferInfo){uniform_buffer, 256, 16}}, 0, NULL);
+    }
+    VkShaderModule vs = shader(device, "vertex.spv");
+    VkShaderModule fs = shader(device, uniform ? "uniform.spv" : "fragment.spv");
     const VkPipelineShaderStageCreateInfo stages[] = {
         {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
             .stage = VK_SHADER_STAGE_VERTEX_BIT, .module = vs, .pName = "copyPosition"},
@@ -312,7 +350,8 @@ int main(int argc, char **argv)
     };
     VkPipelineLayout layout;
     VK(vkCreatePipelineLayout(device, &(VkPipelineLayoutCreateInfo){
-        .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO}, NULL, &layout));
+        .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, .setLayoutCount = uniform,
+        .pSetLayouts = uniform ? &uniform_layout : NULL}, NULL, &layout));
     VkPipeline pipeline;
     VkGraphicsPipelineCreateInfo pipeline_info = {
         .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, .layout = layout,
@@ -386,6 +425,13 @@ int main(int argc, char **argv)
     }
     if (mixed) vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, mixed);
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
+    if (uniform) {
+        CHECK(vkGetInstanceProcAddr(instance, "vkCmdBindDescriptorSets"));
+        PFN_vkCmdBindDescriptorSets bind_set = (PFN_vkCmdBindDescriptorSets)
+            vkGetDeviceProcAddr(device, "vkCmdBindDescriptorSets");
+        CHECK(bind_set);
+        bind_set(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, 1, &uniform_set, 0, NULL);
+    }
     if (!stale && mixed_viewport) vkCmdSetScissor(cmd, 0, 1, &scissor);
     if (!stale && mixed_scissor) vkCmdSetViewport(cmd, 0, 1, &viewport);
     if (indexed) {
@@ -458,7 +504,15 @@ int main(int argc, char **argv)
             pixel(mapped, x_origin + 18, y_origin + 7, magenta, 0);
             pixel(mapped, x_origin + 6, y_origin + 14, magenta, 0);
         } else {
-            check_pixels(mapped, dynamic);
+            if (uniform) {
+                const unsigned char green[] = {0,255,0,255}, magenta[] = {255,0,255,255};
+                pixel(mapped, x_origin + 18, y_origin + 7, green, 0);
+                pixel(mapped, x_origin + 6, y_origin + 14, green, 0);
+                pixel(mapped, 0, 0, magenta, 0);
+                pixel(mapped, x_origin + 7, y_origin + 16, magenta, 0);
+            } else {
+                check_pixels(mapped, dynamic);
+            }
             if (multipass) {
                 const unsigned char blue[] = {0,0,255,255}, magenta[] = {255,0,255,255};
                 pixel(mapped, 2, 3, blue, 0);
@@ -477,6 +531,12 @@ int main(int argc, char **argv)
     vkDestroyPipeline(device, mixed, NULL);
     vkDestroyPipeline(device, pipeline, NULL);
     vkDestroyPipelineLayout(device, layout, NULL);
+    if (uniform) {
+        vkDestroyDescriptorPool(device, uniform_pool, NULL);
+        vkDestroyDescriptorSetLayout(device, uniform_layout, NULL);
+        vkDestroyBuffer(device, uniform_buffer, NULL);
+        vkFreeMemory(device, uniform_memory, NULL);
+    }
     vkDestroyShaderModule(device, fs, NULL);
     vkDestroyShaderModule(device, vs, NULL);
     vkUnmapMemory(device, shared_memory);

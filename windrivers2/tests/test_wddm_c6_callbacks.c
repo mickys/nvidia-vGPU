@@ -828,6 +828,39 @@ static void spirv_draw(void)
     indexed.pass.draw.operation = OSVGPU_WDDM_COMMAND_SPIRV_INDEXED_PASS;
     CHECK(osvgpu_encode_c997_spirv_submission(&indexed.pass.draw, sizeof(indexed),
         indexed_views, 5, 1, p->expected, RTL_NUMBER_OF(p->expected), &words) == OSVGPU_OK);
+    struct osvgpu_draw_allocation uniform_views[5];
+    memcpy(uniform_views, indexed_views, sizeof(uniform_views));
+    uniform_views[4].width = 272;
+    uniform_views[4].pitch = 4096;
+    struct osvgpu_wddm_spirv_uniform_draw uniform = {
+        .work.pass = instanced, .draw_refs = 4,
+        .uniform[1] = {.allocation = 4, .slot = 0, .offset = 256, .range = 16},
+    };
+    uniform.work.pass.draw.operation = OSVGPU_WDDM_COMMAND_SPIRV_UNIFORM_DRAW;
+    uniform.work.pass.draw.size = sizeof(uniform);
+    CHECK(osvgpu_encode_c997_spirv_submission(&uniform.work.pass.draw, sizeof(uniform),
+        uniform_views, 5, 1, p->expected, RTL_NUMBER_OF(p->expected), &words) == OSVGPU_OK);
+    const uint64_t uniform_va = uniform_views[4].gpu_va + 256;
+    BOOL found_selector = FALSE, found_binding = FALSE;
+    for (size_t i = 0; i + 3 < words; ++i) {
+        if (p->expected[i] == (0x20030000u | (0x2380u >> 2)))
+            found_selector |= p->expected[i + 1] == 256 &&
+                p->expected[i + 2] == (UINT)(uniform_va >> 32) &&
+                p->expected[i + 3] == (UINT)uniform_va;
+        found_binding |= p->expected[i] == (0x80010000u | (0x2490u >> 2));
+    }
+    CHECK(found_selector && found_binding);
+    uniform.uniform[1].range++;
+    CHECK(osvgpu_encode_c997_spirv_submission(&uniform.work.pass.draw, sizeof(uniform),
+        uniform_views, 5, 1, p->expected, RTL_NUMBER_OF(p->expected), &words) ==
+        OSVGPU_DRAW_INVALID && !words);
+    uniform.uniform[1].range--;
+    uniform.uniform[1].allocation = 3;
+    CHECK(osvgpu_encode_c997_spirv_submission(&uniform.work.pass.draw, sizeof(uniform),
+        uniform_views, 5, 1, p->expected, RTL_NUMBER_OF(p->expected), &words) ==
+        OSVGPU_DRAW_INVALID && !words);
+    CHECK(osvgpu_encode_c997_spirv_submission(&indexed.pass.draw, sizeof(indexed),
+        indexed_views, 5, 1, p->expected, RTL_NUMBER_OF(p->expected), &words) == OSVGPU_OK);
     BOOL found_index = FALSE, found_base = FALSE, found_range = FALSE, found_size = FALSE;
     for (size_t i = 0; i + 2 < words; ++i) {
         if (p->expected[i] == (0x20020000u | (0x0268u >> 2)))

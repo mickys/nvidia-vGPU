@@ -3953,7 +3953,8 @@ static NTSTATUS APIENTRY osvgpu_wddm_query_adapter_info(
         if (OSVGPU_SPIRV_RENDER_PASS_ENABLED) {
             info->features |= OSVGPU_UMD_FEATURE_SPIRV_RENDER_PASS;
             info->reserved |= OSVGPU_UMD_FEATURE2_SPIRV_INDEXED |
-                OSVGPU_UMD_FEATURE2_SPIRV_EXTENDED | OSVGPU_UMD_FEATURE2_SPIRV_ATTACHMENT_WORK;
+                OSVGPU_UMD_FEATURE2_SPIRV_EXTENDED | OSVGPU_UMD_FEATURE2_SPIRV_ATTACHMENT_WORK |
+                OSVGPU_UMD_FEATURE2_SPIRV_GRAPHICS_UNIFORM;
         }
         if (OSVGPU_INTERNAL_GEOMETRY_DRAW)
             info->features |= OSVGPU_UMD_FEATURE_GEOMETRY_DRAW;
@@ -8661,8 +8662,8 @@ static NTSTATUS osvgpu_wddm_render_copy(HANDLE context_handle,
 static NTSTATUS osvgpu_wddm_render_spirv(HANDLE context_handle, INOUT_PDXGKARG_RENDER args)
 {
     osvgpu_wddm_context *context = context_handle;
-    struct osvgpu_wddm_spirv_indexed_pass packet;
-    struct osvgpu_draw_allocation views[5];
+    struct osvgpu_wddm_spirv_uniform_draw packet;
+    struct osvgpu_draw_allocation views[OSVGPU_SPIRV_UNIFORM_MAX_REFS];
     uint64_t write_mask = 0;
     size_t words = 0;
     const size_t capacity = OSVGPU_C997_DRAW_MAX_DWORDS + OSVGPU_NV9097_CLEAR_DWORDS;
@@ -8670,7 +8671,7 @@ static NTSTATUS osvgpu_wddm_render_spirv(HANDLE context_handle, INOUT_PDXGKARG_R
         sizeof(ULONG) <= OSVGPU_GRAPHICS_SEMA_CPU_OFF);
     if (!context || context->magic != OSVGPU_WDDM_CONTEXT_MAGIC ||
         !context->device || context->device->magic != OSVGPU_WDDM_DEVICE_MAGIC ||
-        !context->device->adapter || args->CommandLength < sizeof(packet.pass.draw) || args->CommandLength > sizeof(packet) ||
+        !context->device->adapter || args->CommandLength < sizeof(packet.work.pass.draw) || args->CommandLength > sizeof(packet) ||
         !args->pAllocationList || !args->AllocationListSize ||
         args->AllocationListSize > RTL_NUMBER_OF(views) ||
         !args->pDmaBuffer || !args->pDmaBufferPrivateData ||
@@ -8701,7 +8702,7 @@ static NTSTATUS osvgpu_wddm_render_spirv(HANDLE context_handle, INOUT_PDXGKARG_R
     uint32_t *push = ExAllocatePool2(POOL_FLAG_NON_PAGED,
         capacity * sizeof(*push), OSVGPU_WDDM_CONTEXT_TAG);
     if (!push) return STATUS_INSUFFICIENT_RESOURCES;
-    int result = osvgpu_encode_c997_spirv_submission(&packet.pass.draw, args->CommandLength, views,
+    int result = osvgpu_encode_c997_spirv_submission(&packet.work.pass.draw, args->CommandLength, views,
         args->AllocationListSize, write_mask, push, capacity, &words);
     NTSTATUS status = STATUS_INVALID_PARAMETER;
     if (result == OSVGPU_OK) {

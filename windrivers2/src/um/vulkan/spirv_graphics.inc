@@ -123,12 +123,32 @@ static NTSTATUS upload_graphics_program(VkDevice device, const osvgpu_compiled_p
 // Pipeline creation reads immutable objects that the caller keeps live.
 // Lock their registries while resolving handles, then compile outside the lock.
 static VkResult graphics_shader_requests(VkDevice device, VkPipelineCache cache,
-    const VkGraphicsPipelineCreateInfo &info, osvgpu_spirv_request (&requests)[2])
+    const VkGraphicsPipelineCreateInfo &info, osvgpu_spirv_request (&requests)[2],
+    VkDescriptorSetLayoutBinding (&uniform_layout)[2], uint32_t &uniform_layout_count)
 {
     VkPipelineLayout layout = find_pipeline_layout(device, info.layout);
     if (!single_rgba8_subpass(find_render_pass(device, info.renderPass)) || !layout ||
-        layout->set_layout_count || (cache && !find_pipeline_cache(device, cache)))
+        (cache && !find_pipeline_cache(device, cache)))
         return VK_ERROR_FEATURE_NOT_PRESENT;
+    if (layout->set_layout_count) {
+        if (!device->transfer->backend.spirv_graphics_uniform ||
+            layout->set_layout_count != 1 || layout->push_constant_range_count || layout->flags)
+            return VK_ERROR_FEATURE_NOT_PRESENT;
+        const auto &set = layout->set_layouts[0];
+        if (set.flags || !set.binding_count || set.binding_count > 2)
+            return VK_ERROR_FEATURE_NOT_PRESENT;
+        VkShaderStageFlags occupied = 0;
+        for (uint32_t i = 0; i < set.binding_count; ++i) {
+            const auto &binding = set.bindings[i];
+            if (binding.descriptorType != VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER ||
+                binding.descriptorCount != 1 || (occupied & binding.stageFlags) ||
+                (binding.stageFlags & ~(VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT)))
+                return VK_ERROR_FEATURE_NOT_PRESENT;
+            occupied |= binding.stageFlags;
+            uniform_layout[i] = binding;
+        }
+        uniform_layout_count = set.binding_count;
+    }
     for (uint32_t i = 0; i < 2; ++i) {
         const auto &stage = info.pStages[i];
         const bool vertex = stage.stage == VK_SHADER_STAGE_VERTEX_BIT;
@@ -157,8 +177,11 @@ static VkResult create_spirv_pipeline(VkDevice device, VkPipelineCache cache,
             packet, dynamic_viewport, dynamic_scissor))
         return VK_ERROR_FEATURE_NOT_PRESENT;
     osvgpu_spirv_request requests[2]{};
+    VkDescriptorSetLayoutBinding uniform_layout[2]{};
+    uint32_t uniform_layout_count = 0;
     AcquireSRWLockShared(&device->sync_lock);
-    const VkResult lookup = graphics_shader_requests(device, cache, info, requests);
+    const VkResult lookup = graphics_shader_requests(device, cache, info, requests,
+        uniform_layout, uniform_layout_count);
     ReleaseSRWLockShared(&device->sync_lock);
     if (lookup != VK_SUCCESS) return lookup;
     auto effective = effective_pipeline_cache_allocator(device, allocator);
@@ -169,6 +192,8 @@ static VkResult create_spirv_pipeline(VkDevice device, VkPipelineCache cache,
     pipeline->allocator = effective;
     pipeline->has_explicit_allocator = allocator != nullptr;
     pipeline->graphics = true;
+    pipeline->uniform_layout_count = uniform_layout_count;
+    std::memcpy(pipeline->uniform_layout, uniform_layout, sizeof(uniform_layout));
     pipeline->compiler_module = load_pipeline_compiler();
     VkResult result = VK_ERROR_INITIALIZATION_FAILED;
     if (pipeline->compiler_module) {
@@ -181,11 +206,48 @@ static VkResult create_spirv_pipeline(VkDevice device, VkPipelineCache cache,
         std::memcpy(&compile, &compile_address, sizeof(compile));
         std::memcpy(&pipeline->compiler_free, &free_address, sizeof(free_address));
         if (compile && pipeline->compiler_free) {
-            osvgpu_spirv_graphics pair{};
+            osvgpu_spirv_graphics_resources compiled{};
+            auto &pair = compiled.graphics;
             pair.vertex.size = pair.fragment.size = sizeof(pair.vertex);
             pair.vertex.abi = pair.fragment.abi = OSVGPU_COMPILER_ABI;
             char error[256]{};
-            const int compile_status = compile(&requests[0], &requests[1], &pair, error, sizeof(error));
+            using resource_compile_fn = int (*)(const osvgpu_spirv_request *,
+                const osvgpu_spirv_request *, osvgpu_spirv_graphics_resources *, char *, uint32_t);
+            auto resource_address = uniform_layout_count ? GetProcAddress(pipeline->compiler_module,
+                "osvgpu_compiler_compile_spirv_graphics_resources") : nullptr;
+            resource_compile_fn compile_resources;
+            std::memcpy(&compile_resources, &resource_address, sizeof(compile_resources));
+            int compile_status = uniform_layout_count ?
+                (compile_resources ? compile_resources(&requests[0], &requests[1], &compiled,
+                    error, sizeof(error)) : OSVGPU_COMPILE_UNSUPPORTED) :
+                compile(&requests[0], &requests[1], &pair, error, sizeof(error));
+            const osvgpu_spirv_resources *stages[] = {&compiled.vertex, &compiled.fragment};
+            for (uint32_t stage = 0; compile_status == 0 && stage < 2; ++stage) {
+                const auto &resources = *stages[stage];
+                const auto flag = stage ? VK_SHADER_STAGE_FRAGMENT_BIT : VK_SHADER_STAGE_VERTEX_BIT;
+                if (resources.draw_ids || (stage == 0 && uniform_layout_count &&
+                        (resources.inputs[0].components != 4 ||
+                         resources.inputs[0].format != OSVGPU_SPIRV_INPUT_FLOAT)))
+                    compile_status = OSVGPU_COMPILE_UNSUPPORTED;
+                const uint32_t mask = stage ? pair.fragment.cb_mask : pair.vertex.cb_mask;
+                for (uint32_t slot = 0; slot < OSVGPU_SPIRV_GRAPHICS_CBUFS; ++slot) {
+                    if (!(mask & (1u << slot))) continue;
+                    const auto &uniform = resources.slot[slot];
+                    bool found = false;
+                    for (uint32_t i = 0; i < uniform_layout_count; ++i)
+                        found |= uniform_layout[i].binding == uniform.binding &&
+                            (uniform_layout[i].stageFlags & flag);
+                    if (!found || uniform.set || uniform.push_constant || !uniform.bytes ||
+                        uniform.offset > OSVGPU_SPIRV_UNIFORM_MAX_BYTES ||
+                        uniform.bytes > OSVGPU_SPIRV_UNIFORM_MAX_BYTES - uniform.offset ||
+                        pipeline->uniforms[stage].bytes) {
+                        compile_status = OSVGPU_COMPILE_UNSUPPORTED;
+                        break;
+                    }
+                    pipeline->uniforms[stage] = uniform;
+                    pipeline->uniform_slots[stage] = slot;
+                }
+            }
             result = VK_ERROR_INVALID_SHADER_NV;
             if (!compile_status && pair.vertex_inputs == 1) {
                 NTSTATUS status = upload_graphics_program(device, pair.vertex, pipeline->graphics_storage[0]);

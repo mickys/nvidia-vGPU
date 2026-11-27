@@ -33,6 +33,7 @@ struct osvgpu_wddm_spirv_draw {
  * clears the rectangle in state.scissor. Zero element_bytes selects a draw
  * without an index allocation. */
 #define OSVGPU_WDDM_COMMAND_SPIRV_ATTACHMENT_WORK 24u
+#define OSVGPU_WDDM_COMMAND_SPIRV_UNIFORM_DRAW 28u
 #define OSVGPU_SPIRV_LEGACY_WIDTH 32u
 #define OSVGPU_SPIRV_LEGACY_HEIGHT 24u
 #define OSVGPU_SPIRV_RENDER_PASS_MAX_DIMENSION 1024u
@@ -66,6 +67,20 @@ struct osvgpu_wddm_spirv_indexed_pass {
     struct osvgpu_spirv_index_binding index;
 };
 
+/* One uniform binding per shader stage. References 0-4 are reserved for
+ * the attachment and draw inputs. Uniform references follow those inputs. */
+#define OSVGPU_SPIRV_UNIFORM_MAX_BYTES 65536u
+#define OSVGPU_SPIRV_UNIFORM_ALIGNMENT 256u
+#define OSVGPU_SPIRV_UNIFORM_MAX_REFS 7u
+struct osvgpu_spirv_uniform_binding {
+    uint32_t allocation, slot, offset, range;
+};
+struct osvgpu_wddm_spirv_uniform_draw {
+    struct osvgpu_wddm_spirv_indexed_pass work;
+    uint32_t draw_refs;
+    struct osvgpu_spirv_uniform_binding uniform[2];
+};
+
 /* Called by both the Render dispatcher and encoder. Each operation has
  * exactly one wire size. The pass operations share the advertised build gate. */
 static inline size_t osvgpu_spirv_packet_size(uint32_t operation)
@@ -76,6 +91,8 @@ static inline size_t osvgpu_spirv_packet_size(uint32_t operation)
     switch (operation) {
     case OSVGPU_WDDM_COMMAND_SPIRV_RENDER_PASS:
         return sizeof(struct osvgpu_wddm_spirv_legacy_pass);
+    case OSVGPU_WDDM_COMMAND_SPIRV_UNIFORM_DRAW:
+        return sizeof(struct osvgpu_wddm_spirv_uniform_draw);
     case OSVGPU_WDDM_COMMAND_SPIRV_EXTENDED_PASS:
         return sizeof(struct osvgpu_wddm_spirv_render_pass);
     case OSVGPU_WDDM_COMMAND_SPIRV_ATTACHMENT_WORK:

@@ -993,7 +993,7 @@ int osvgpu_encode_c997_draw(const struct osvgpu_wddm_draw *d,
 static int osvgpu_encode_c997_spirv_draw_internal(const struct osvgpu_spirv_graphics *pipeline,
     const struct osvgpu_spirv_draw *state, const struct osvgpu_draw_allocation *alloc,
     size_t allocation_count, uint32_t instances, const struct osvgpu_draw_index *index,
-    uint32_t *push, size_t capacity, size_t *written)
+    const struct osvgpu_wddm_spirv_uniform_draw *uniform, uint32_t *push, size_t capacity, size_t *written)
 {
     if (written) *written = 0;
     if (!pipeline || !state || !alloc ||
@@ -1003,7 +1003,8 @@ static int osvgpu_encode_c997_spirv_draw_internal(const struct osvgpu_spirv_grap
         pipeline->vertex.local_bytes || pipeline->fragment.local_bytes ||
         pipeline->vertex_inputs > 0xffffu || pipeline->vertex_outputs > 0xffffu ||
         (pipeline->fragment_inputs & ~pipeline->vertex_outputs) ||
-        allocation_count != (pipeline->vertex_inputs ? 4u : 3u) + (index && index->allocation != 3))
+        (uniform ? uniform->draw_refs : allocation_count) !=
+            (pipeline->vertex_inputs ? 4u : 3u) + (index && index->allocation != 3))
         return OSVGPU_DRAW_INVALID;
     if (alloc[0].flags || alloc[0].format != OSVGPU_ESCAPE_FORMAT_R8G8B8A8_UNORM)
         return OSVGPU_DRAW_UNSUPPORTED;
@@ -1054,6 +1055,31 @@ static int osvgpu_encode_c997_spirv_draw_internal(const struct osvgpu_spirv_grap
                 return OSVGPU_DRAW_INVALID;
         }
     }
+    if (uniform) {
+        uint32_t used = (1u << uniform->draw_refs) - 1u;
+        for (uint32_t stage = 0; stage < 2; ++stage) {
+            const struct osvgpu_spirv_uniform_binding *binding = &uniform->uniform[stage];
+            if (!binding->range) {
+                if (!zero(binding, sizeof(*binding))) return OSVGPU_DRAW_INVALID;
+                continue;
+            }
+            if (binding->allocation < uniform->draw_refs ||
+                binding->allocation >= allocation_count || binding->slot >= OSVGPU_DRAW_CBUF_SLOTS)
+                return OSVGPU_DRAW_INVALID;
+            const struct osvgpu_draw_allocation *buffer = &alloc[binding->allocation];
+            if (binding->offset >= buffer->width || binding->range > buffer->width - binding->offset ||
+                buffer->width > OSVGPU_SPIRV_UNIFORM_MAX_BYTES)
+                return OSVGPU_DRAW_INVALID;
+            used |= 1u << binding->allocation;
+            draw.cb_mask[stage] = 1u << binding->slot;
+            draw.cbufs[stage][binding->slot] = (struct osvgpu_draw_cbuf){
+                .allocation = binding->allocation, .offset = binding->offset,
+                .bytes = (buffer->width - binding->offset + 255u) & ~255u,
+            };
+        }
+        if (!(draw.cb_mask[0] | draw.cb_mask[1]) || used != (1u << allocation_count) - 1u)
+            return OSVGPU_DRAW_INVALID;
+    }
     const uint32_t first = draw.first, count = draw.count;
     if (index) {
         if (validate_index(&draw, index, alloc, allocation_count, NULL))
@@ -1075,7 +1101,7 @@ int osvgpu_encode_c997_spirv_draw(const struct osvgpu_spirv_graphics *pipeline,
         return OSVGPU_DRAW_INVALID;
     }
     return osvgpu_encode_c997_spirv_draw_internal(pipeline, state, alloc,
-        allocation_count, 1, NULL, push, capacity, written);
+        allocation_count, 1, NULL, NULL, push, capacity, written);
 }
 
 int osvgpu_encode_c997_spirv_submission(const struct osvgpu_wddm_spirv_draw *packet,
@@ -1090,14 +1116,21 @@ int osvgpu_encode_c997_spirv_submission(const struct osvgpu_wddm_spirv_draw *pac
         osvgpu_spirv_packet_size(packet->operation) != bytes ||
         write_mask != 1)
         return OSVGPU_DRAW_INVALID;
-    const int attachment_work = packet->operation == OSVGPU_WDDM_COMMAND_SPIRV_ATTACHMENT_WORK;
+    const struct osvgpu_wddm_spirv_uniform_draw *uniform =
+        packet->operation == OSVGPU_WDDM_COMMAND_SPIRV_UNIFORM_DRAW ? (const void *)packet : NULL;
+    if (uniform && (count > OSVGPU_SPIRV_UNIFORM_MAX_REFS || uniform->draw_refs < 4 ||
+        uniform->draw_refs > 5 || uniform->draw_refs >= count || !packet->state.vertex_count ||
+        packet->vertex_inputs != 1))
+        return OSVGPU_DRAW_INVALID;
+    const size_t draw_refs = uniform ? uniform->draw_refs : count;
+    const int attachment_work = uniform || packet->operation == OSVGPU_WDDM_COMMAND_SPIRV_ATTACHMENT_WORK;
     const struct osvgpu_wddm_spirv_indexed_pass *work = attachment_work ? (const void *)packet : NULL;
     const uint32_t magenta[4] = {0x3f800000u, 0, 0x3f800000u, 0x3f800000u};
     const uint32_t *color = magenta;
     uint32_t instances = 1;
     struct osvgpu_draw_index index;
     const struct osvgpu_draw_index *indexed = NULL;
-    struct osvgpu_draw_allocation bounded[5];
+    struct osvgpu_draw_allocation bounded[OSVGPU_SPIRV_UNIFORM_MAX_REFS];
     if (packet->operation != OSVGPU_WDDM_COMMAND_SPIRV_DRAW) {
         const int legacy = packet->operation == OSVGPU_WDDM_COMMAND_SPIRV_RENDER_PASS;
         const uint32_t max_width = legacy ? OSVGPU_SPIRV_LEGACY_WIDTH : OSVGPU_SPIRV_RENDER_PASS_MAX_DIMENSION;
@@ -1119,15 +1152,16 @@ int osvgpu_encode_c997_spirv_submission(const struct osvgpu_wddm_spirv_draw *pac
             (work && work->index.element_bytes)) {
             const struct osvgpu_wddm_spirv_indexed_pass *indexed_pass = (const void *)packet;
             const struct osvgpu_spirv_index_binding *binding = &indexed_pass->index;
-            if ((count != 4 && count != 5) || packet->vertex_inputs != 1 ||
+            if ((draw_refs != 4 && draw_refs != 5) || packet->vertex_inputs != 1 ||
                 !packet->state.vertex_count)
                 return OSVGPU_DRAW_INVALID;
-            const uint32_t index_slot = count == 4 ? 3 : 4;
+            const uint32_t index_slot = draw_refs == 4 ? 3 : 4;
             if (!binding->vertex_bytes || binding->vertex_bytes > alloc[3].width ||
                 !binding->index_bytes || binding->index_bytes > alloc[index_slot].width ||
                 (index_slot == 3 && binding->vertex_bytes != binding->index_bytes) ||
                 (binding->element_bytes != 2 && binding->element_bytes != 4))
                 return OSVGPU_DRAW_INVALID;
+            if (count > sizeof(bounded) / sizeof(bounded[0])) return OSVGPU_DRAW_INVALID;
             memcpy(bounded, alloc, count * sizeof(*alloc));
             bounded[3].width = binding->vertex_bytes;
             bounded[index_slot].width = binding->index_bytes;
@@ -1151,7 +1185,7 @@ int osvgpu_encode_c997_spirv_submission(const struct osvgpu_wddm_spirv_draw *pac
     } else if (packet->state.first_vertex || packet->state.vertex_count != 3) {
         return OSVGPU_DRAW_INVALID;
     }
-    if (count != (packet->vertex_inputs ? 4u : 3u) + (indexed && indexed->allocation != 3))
+    if (draw_refs != (packet->vertex_inputs ? 4u : 3u) + (indexed && indexed->allocation != 3))
         return OSVGPU_DRAW_INVALID;
     for (size_t i = 1; i < count; ++i) {
         if (alloc[i].flags != OSVGPU_UMD_RESOURCE_BUFFER)
@@ -1174,7 +1208,7 @@ int osvgpu_encode_c997_spirv_submission(const struct osvgpu_wddm_spirv_draw *pac
     };
     if (attachment_work)
         return osvgpu_encode_c997_spirv_draw_internal(&pipeline, &packet->state,
-            alloc, count, instances, indexed, push, capacity, written);
+            alloc, count, instances, indexed, uniform, push, capacity, written);
     size_t draw_words, clear_words;
     uint32_t clear[OSVGPU_NV9097_CLEAR_DWORDS];
     int result = osvgpu_encode_c997_linear_color_clear(alloc[0].gpu_va,
@@ -1183,7 +1217,7 @@ int osvgpu_encode_c997_spirv_submission(const struct osvgpu_wddm_spirv_draw *pac
     if (result != OSVGPU_OK) return OSVGPU_DRAW_INVALID;
     if (clear_words > capacity) return OSVGPU_DRAW_NO_SPACE;
     result = osvgpu_encode_c997_spirv_draw_internal(&pipeline, &packet->state,
-        alloc, count, instances, indexed, push + clear_words, capacity - clear_words, &draw_words);
+        alloc, count, instances, indexed, NULL, push + clear_words, capacity - clear_words, &draw_words);
     if (result != OSVGPU_OK) return result;
     memcpy(push, clear, clear_words * sizeof(*push));
     *written = clear_words + draw_words;

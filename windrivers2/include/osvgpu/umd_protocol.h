@@ -271,6 +271,7 @@ typedef struct osvgpu_umd_adapter_info {
 #define OSVGPU_UMD_FEATURE2_SPIRV_INDEXED 4u
 #define OSVGPU_UMD_FEATURE2_SPIRV_EXTENDED 8u
 #define OSVGPU_UMD_FEATURE2_SPIRV_ATTACHMENT_WORK 16u
+#define OSVGPU_UMD_FEATURE2_SPIRV_GRAPHICS_UNIFORM 64u
 
 /* In reserved. COPY_BUFFER surfaces use 128-byte aligned bases and pitches.
  * Zero on 2026.11.27.357 and earlier, whose 64-byte geometry stops Windows
