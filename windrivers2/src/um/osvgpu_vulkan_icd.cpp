@@ -815,6 +815,8 @@ struct VkDevice_T {
     VkDescriptorUpdateTemplate_T *descriptor_update_templates;
     VkPipelineLayout_T *pipeline_layouts;
     VkDescriptorPool_T *descriptor_pools;
+    VkRenderPass render_passes;
+    VkFramebuffer framebuffers;
     uint64_t descriptor_generation;
     VkDebugUtilsObjectMetadata_T *debug_utils_metadata;
     bool maintenance1_enabled;
@@ -3081,6 +3083,11 @@ static VKAPI_ATTR void VKAPI_CALL get_features(VkPhysicalDevice, VkPhysicalDevic
     *out = {};
 }
 
+// Bounds on render pass and framebuffer objects (vulkan/render_pass.inc).
+static constexpr uint32_t osvgpu_max_color_attachments = 8;
+static constexpr uint32_t osvgpu_max_framebuffer_dimension = 4096;
+static constexpr uint32_t osvgpu_max_framebuffer_layers = 256;
+
 static VKAPI_ATTR void VKAPI_CALL get_properties(VkPhysicalDevice physical, VkPhysicalDeviceProperties *out)
 {
     *out = {};
@@ -3110,6 +3117,10 @@ static VKAPI_ATTR void VKAPI_CALL get_properties(VkPhysicalDevice physical, VkPh
         // advertised or implemented by these values.
         out->limits.maxBoundDescriptorSets = 4;
         out->limits.maxPushConstantsSize = 128;
+        out->limits.maxColorAttachments = osvgpu_max_color_attachments;
+        out->limits.maxFramebufferWidth = osvgpu_max_framebuffer_dimension;
+        out->limits.maxFramebufferHeight = osvgpu_max_framebuffer_dimension;
+        out->limits.maxFramebufferLayers = osvgpu_max_framebuffer_layers;
         out->limits.minUniformBufferOffsetAlignment = 4;
         out->limits.minStorageBufferOffsetAlignment = 4;
         out->limits.maxPerStageDescriptorSamplers = 64;
@@ -7005,6 +7016,8 @@ static VKAPI_ATTR VkResult VKAPI_CALL free_descriptor_sets(VkDevice device,
     release_descriptor_set_list(released, set_allocator);
     return VK_SUCCESS;
 }
+
+#include "vulkan/render_pass.inc"
 
 #ifdef OSVGPU_WDDM_FIXTURE
 extern "C" bool osvgpu_vulkan_fixture_copy_descriptor_payload(VkDevice device,
@@ -12162,6 +12175,7 @@ static VKAPI_ATTR void VKAPI_CALL destroy_device(VkDevice device,
         descriptor_set_layouts = layout->next;
         release_descriptor_set_layout(layout, layout->allocator);
     }
+    release_device_render_objects(device);
     VkCommandPool pool = device->command_pools;
     device->command_pools = nullptr;
     while (pool) {
@@ -12917,6 +12931,8 @@ static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL get_device_proc_addr(
         return reinterpret_cast<PFN_vkVoidFunction>(set_event);
     if (!std::strcmp(name, "vkResetEvent"))
         return reinterpret_cast<PFN_vkVoidFunction>(reset_event);
+    if (auto command = render_object_proc_addr(name))
+        return command;
 #else
     (void)device; (void)name;
 #endif
@@ -13214,6 +13230,8 @@ vk_icdGetInstanceProcAddr(VkInstance instance, const char *name)
     PROC(vkUnmapMemory, unmap_memory);
     PROC(vkFlushMappedMemoryRanges, flush_mapped_ranges);
     PROC(vkInvalidateMappedMemoryRanges, invalidate_mapped_ranges);
+    if (auto command = render_object_proc_addr(name))
+        return command;
 #endif
 #undef PROC
     return nullptr;

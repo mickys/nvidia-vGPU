@@ -1,0 +1,424 @@
+// SPDX-License-Identifier: MIT
+// Render pass and framebuffer objects. Included by osvgpu_vulkan_icd.cpp.
+//
+// These are host-side objects. The ICD keeps its own copy of the render pass
+// description for a later graphics backend; nothing here records or submits
+// rendering. Framebuffers keep their attachment handles and dimensions, and do
+// not keep the render pass, which an application may destroy first.
+
+struct osvgpu_subpass {
+    VkSubpassDescriptionFlags flags;
+    VkPipelineBindPoint bind_point;
+    uint32_t input_count, color_count, preserve_count;
+    const VkAttachmentReference *inputs;
+    const VkAttachmentReference *colors;
+    const VkAttachmentReference *resolves;      // null, or color_count entries
+    const VkAttachmentReference *depth_stencil; // null, or one entry
+    const uint32_t *preserves;
+};
+
+struct VkRenderPass_T {
+    VkDevice_T *owner;
+    VkRenderPass_T *next;
+    VkAllocationCallbacks allocator;
+    bool has_explicit_allocator;
+    uint32_t attachment_count, subpass_count, dependency_count;
+    // One allocation holds every array below and every array a subpass names.
+    uint8_t *storage;
+    const osvgpu_subpass *subpasses;
+    const VkAttachmentDescription *attachments;
+    const VkSubpassDependency *dependencies;
+};
+
+struct VkFramebuffer_T {
+    VkDevice_T *owner;
+    VkFramebuffer_T *next;
+    VkAllocationCallbacks allocator;
+    bool has_explicit_allocator;
+    uint32_t attachment_count;
+    VkImageView *attachments;
+    uint32_t width, height, layers;
+};
+
+// Keeps every size computation below far from size_t overflow.
+static constexpr uint32_t osvgpu_max_render_pass_elements = 4096;
+
+static bool valid_attachment_references(const VkAttachmentReference *references,
+    uint32_t count, uint32_t attachment_count)
+{
+    if (count && !references) return false;
+    for (uint32_t i = 0; i < count; ++i)
+        if (references[i].attachment != VK_ATTACHMENT_UNUSED &&
+            references[i].attachment >= attachment_count)
+            return false;
+    return true;
+}
+
+static VkResult validate_render_pass_info(const VkRenderPassCreateInfo *info)
+{
+    if (!info || info->sType != VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO ||
+        info->flags || !info->subpassCount || !info->pSubpasses ||
+        (info->attachmentCount && !info->pAttachments) ||
+        (info->dependencyCount && !info->pDependencies))
+        return VK_ERROR_VALIDATION_FAILED;
+    if (info->attachmentCount > osvgpu_max_render_pass_elements ||
+        info->subpassCount > osvgpu_max_render_pass_elements ||
+        info->dependencyCount > osvgpu_max_render_pass_elements)
+        return VK_ERROR_OUT_OF_HOST_MEMORY;
+    for (uint32_t i = 0; i < info->subpassCount; ++i) {
+        const VkSubpassDescription &subpass = info->pSubpasses[i];
+        if (subpass.flags || subpass.pipelineBindPoint != VK_PIPELINE_BIND_POINT_GRAPHICS ||
+            subpass.colorAttachmentCount > osvgpu_max_color_attachments ||
+            subpass.inputAttachmentCount > osvgpu_max_render_pass_elements ||
+            subpass.preserveAttachmentCount > osvgpu_max_render_pass_elements ||
+            !valid_attachment_references(subpass.pInputAttachments,
+                subpass.inputAttachmentCount, info->attachmentCount) ||
+            !valid_attachment_references(subpass.pColorAttachments,
+                subpass.colorAttachmentCount, info->attachmentCount) ||
+            (subpass.pResolveAttachments && !valid_attachment_references(
+                subpass.pResolveAttachments, subpass.colorAttachmentCount,
+                info->attachmentCount)) ||
+            (subpass.pDepthStencilAttachment && !valid_attachment_references(
+                subpass.pDepthStencilAttachment, 1, info->attachmentCount)) ||
+            (subpass.preserveAttachmentCount && !subpass.pPreserveAttachments))
+            return VK_ERROR_VALIDATION_FAILED;
+        for (uint32_t j = 0; j < subpass.preserveAttachmentCount; ++j)
+            if (subpass.pPreserveAttachments[j] >= info->attachmentCount)
+                return VK_ERROR_VALIDATION_FAILED;
+    }
+    for (uint32_t i = 0; i < info->dependencyCount; ++i) {
+        const VkSubpassDependency &dependency = info->pDependencies[i];
+        const bool source_external = dependency.srcSubpass == VK_SUBPASS_EXTERNAL;
+        const bool destination_external = dependency.dstSubpass == VK_SUBPASS_EXTERNAL;
+        if ((source_external && destination_external) ||
+            (!source_external && dependency.srcSubpass >= info->subpassCount) ||
+            (!destination_external && dependency.dstSubpass >= info->subpassCount) ||
+            (!source_external && !destination_external &&
+                dependency.srcSubpass > dependency.dstSubpass))
+            return VK_ERROR_VALIDATION_FAILED;
+    }
+    return VK_SUCCESS;
+}
+
+template <typename T>
+static const T *copy_render_pass_array(uint8_t *&cursor, const T *source, size_t count)
+{
+    if (!source || !count) return nullptr;
+    T *destination = reinterpret_cast<T *>(cursor);
+    std::memcpy(destination, source, count * sizeof(T));
+    cursor += count * sizeof(T);
+    return destination;
+}
+
+static void release_render_pass(VkRenderPass render_pass,
+    const VkAllocationCallbacks &allocator)
+{
+    free_vulkan_array(render_pass->storage, allocator);
+    free_vulkan_object(render_pass, allocator);
+}
+
+static VkRenderPass find_render_pass(VkDevice device, VkRenderPass render_pass)
+{
+    for (VkRenderPass item = device->render_passes; item; item = item->next)
+        if (item == render_pass) return item;
+    return VK_NULL_HANDLE;
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL create_render_pass(VkDevice device,
+    const VkRenderPassCreateInfo *info, const VkAllocationCallbacks *allocator,
+    VkRenderPass *out)
+{
+    if (!out) return VK_ERROR_VALIDATION_FAILED;
+    *out = VK_NULL_HANDLE;
+    if (!device || !layout_allocator_valid(allocator)) return VK_ERROR_VALIDATION_FAILED;
+    const VkResult validation = validate_render_pass_info(info);
+    if (validation != VK_SUCCESS) return validation;
+
+    // Subpass records hold pointers and go first; the rest is 4-byte aligned.
+    static_assert(alignof(VkAttachmentDescription) == 4 &&
+        alignof(VkSubpassDependency) == 4 && alignof(VkAttachmentReference) == 4,
+        "render pass storage layout assumes 4-byte aligned trailing arrays");
+    size_t bytes = info->subpassCount * sizeof(osvgpu_subpass) +
+        info->attachmentCount * sizeof(VkAttachmentDescription) +
+        info->dependencyCount * sizeof(VkSubpassDependency);
+    for (uint32_t i = 0; i < info->subpassCount; ++i) {
+        const VkSubpassDescription &subpass = info->pSubpasses[i];
+        const size_t references = static_cast<size_t>(subpass.inputAttachmentCount) +
+            subpass.colorAttachmentCount +
+            (subpass.pResolveAttachments ? subpass.colorAttachmentCount : 0) +
+            (subpass.pDepthStencilAttachment ? 1 : 0);
+        bytes += references * sizeof(VkAttachmentReference) +
+            subpass.preserveAttachmentCount * sizeof(uint32_t);
+    }
+
+    const VkAllocationCallbacks effective =
+        effective_pipeline_cache_allocator(device, allocator);
+    const VkAllocationCallbacks *callbacks = effective.pfnAllocation ? &effective : nullptr;
+    auto *render_pass = allocate_vulkan_object<VkRenderPass_T>(callbacks,
+        VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
+    if (!render_pass) return VK_ERROR_OUT_OF_HOST_MEMORY;
+    render_pass->allocator = effective;
+    render_pass->has_explicit_allocator = allocator != nullptr;
+    // uint64_t elements give the storage the alignment the subpass records need.
+    render_pass->storage = reinterpret_cast<uint8_t *>(allocate_vulkan_array<uint64_t>(
+        callbacks, (bytes + sizeof(uint64_t) - 1) / sizeof(uint64_t)));
+    if (!render_pass->storage) {
+        release_render_pass(render_pass, effective);
+        return VK_ERROR_OUT_OF_HOST_MEMORY;
+    }
+
+    uint8_t *cursor = render_pass->storage;
+    auto *subpasses = reinterpret_cast<osvgpu_subpass *>(cursor);
+    cursor += info->subpassCount * sizeof(osvgpu_subpass);
+    render_pass->attachments = copy_render_pass_array(cursor, info->pAttachments,
+        info->attachmentCount);
+    render_pass->dependencies = copy_render_pass_array(cursor, info->pDependencies,
+        info->dependencyCount);
+    for (uint32_t i = 0; i < info->subpassCount; ++i) {
+        const VkSubpassDescription &source = info->pSubpasses[i];
+        osvgpu_subpass &subpass = subpasses[i];
+        subpass = {};
+        subpass.flags = source.flags;
+        subpass.bind_point = source.pipelineBindPoint;
+        subpass.input_count = source.inputAttachmentCount;
+        subpass.color_count = source.colorAttachmentCount;
+        subpass.preserve_count = source.preserveAttachmentCount;
+        subpass.inputs = copy_render_pass_array(cursor, source.pInputAttachments,
+            source.inputAttachmentCount);
+        subpass.colors = copy_render_pass_array(cursor, source.pColorAttachments,
+            source.colorAttachmentCount);
+        subpass.resolves = copy_render_pass_array(cursor, source.pResolveAttachments,
+            source.colorAttachmentCount);
+        subpass.depth_stencil = copy_render_pass_array(cursor,
+            source.pDepthStencilAttachment, 1);
+        subpass.preserves = copy_render_pass_array(cursor, source.pPreserveAttachments,
+            source.preserveAttachmentCount);
+    }
+    render_pass->subpasses = subpasses;
+    render_pass->attachment_count = info->attachmentCount;
+    render_pass->subpass_count = info->subpassCount;
+    render_pass->dependency_count = info->dependencyCount;
+    render_pass->owner = device;
+    AcquireSRWLockExclusive(&device->sync_lock);
+    render_pass->next = device->render_passes;
+    device->render_passes = render_pass;
+    ReleaseSRWLockExclusive(&device->sync_lock);
+    *out = render_pass;
+    return VK_SUCCESS;
+}
+
+static VKAPI_ATTR void VKAPI_CALL destroy_render_pass(VkDevice device,
+    VkRenderPass render_pass, const VkAllocationCallbacks *allocator)
+{
+    if (!device || !render_pass) return;
+    AcquireSRWLockExclusive(&device->sync_lock);
+    VkRenderPass found = find_render_pass(device, render_pass);
+    if (!found || !layout_destroy_allocator_valid(found->has_explicit_allocator,
+            allocator)) {
+        ReleaseSRWLockExclusive(&device->sync_lock);
+        return;
+    }
+    auto **link = &device->render_passes;
+    while (*link != found) link = &(*link)->next;
+    *link = found->next;
+    const VkAllocationCallbacks destroy_allocator = allocator ? *allocator : found->allocator;
+    ReleaseSRWLockExclusive(&device->sync_lock);
+    debug_utils_clear_object_metadata(device, VK_OBJECT_TYPE_RENDER_PASS,
+        debug_utils_handle_key(found));
+    release_render_pass(found, destroy_allocator);
+}
+
+static void release_framebuffer(VkFramebuffer framebuffer,
+    const VkAllocationCallbacks &allocator)
+{
+    free_vulkan_array(framebuffer->attachments, allocator);
+    free_vulkan_object(framebuffer, allocator);
+}
+
+// The caller holds device->sync_lock.
+static VkImageView find_live_image_view(VkDevice device, VkImageView view)
+{
+    for (VkImage image = device->images; image; image = image->next)
+        for (VkImageView item = image->views; item; item = item->next)
+            if (item == view) return item;
+    return VK_NULL_HANDLE;
+}
+
+// The caller holds device->sync_lock.
+static bool framebuffer_matches_render_pass(VkDevice device,
+    const VkFramebufferCreateInfo *info)
+{
+    VkRenderPass render_pass = find_render_pass(device, info->renderPass);
+    if (!render_pass || render_pass->attachment_count != info->attachmentCount)
+        return false;
+    for (uint32_t i = 0; i < info->attachmentCount; ++i) {
+        VkImageView view = find_live_image_view(device, info->pAttachments[i]);
+        if (!view || view->format != render_pass->attachments[i].format) return false;
+    }
+    return true;
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL create_framebuffer(VkDevice device,
+    const VkFramebufferCreateInfo *info, const VkAllocationCallbacks *allocator,
+    VkFramebuffer *out)
+{
+    if (!out) return VK_ERROR_VALIDATION_FAILED;
+    *out = VK_NULL_HANDLE;
+    // No flag is supported: imageless framebuffers need a feature the device lacks.
+    if (!device || !layout_allocator_valid(allocator) || !info ||
+        info->sType != VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO || info->flags ||
+        !info->renderPass || (info->attachmentCount && !info->pAttachments) ||
+        info->attachmentCount > osvgpu_max_render_pass_elements ||
+        !info->width || info->width > osvgpu_max_framebuffer_dimension ||
+        !info->height || info->height > osvgpu_max_framebuffer_dimension ||
+        !info->layers || info->layers > osvgpu_max_framebuffer_layers)
+        return VK_ERROR_VALIDATION_FAILED;
+
+    const VkAllocationCallbacks effective =
+        effective_pipeline_cache_allocator(device, allocator);
+    const VkAllocationCallbacks *callbacks = effective.pfnAllocation ? &effective : nullptr;
+    auto *framebuffer = allocate_vulkan_object<VkFramebuffer_T>(callbacks,
+        VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
+    if (!framebuffer) return VK_ERROR_OUT_OF_HOST_MEMORY;
+    framebuffer->allocator = effective;
+    framebuffer->has_explicit_allocator = allocator != nullptr;
+    if (info->attachmentCount) {
+        framebuffer->attachments = allocate_vulkan_array<VkImageView>(callbacks,
+            info->attachmentCount);
+        if (!framebuffer->attachments) {
+            release_framebuffer(framebuffer, effective);
+            return VK_ERROR_OUT_OF_HOST_MEMORY;
+        }
+        std::memcpy(framebuffer->attachments, info->pAttachments,
+            info->attachmentCount * sizeof(VkImageView));
+    }
+    framebuffer->attachment_count = info->attachmentCount;
+    framebuffer->width = info->width;
+    framebuffer->height = info->height;
+    framebuffer->layers = info->layers;
+    framebuffer->owner = device;
+    AcquireSRWLockExclusive(&device->sync_lock);
+    if (!framebuffer_matches_render_pass(device, info)) {
+        ReleaseSRWLockExclusive(&device->sync_lock);
+        release_framebuffer(framebuffer, effective);
+        return VK_ERROR_VALIDATION_FAILED;
+    }
+    framebuffer->next = device->framebuffers;
+    device->framebuffers = framebuffer;
+    ReleaseSRWLockExclusive(&device->sync_lock);
+    *out = framebuffer;
+    return VK_SUCCESS;
+}
+
+static VKAPI_ATTR void VKAPI_CALL destroy_framebuffer(VkDevice device,
+    VkFramebuffer framebuffer, const VkAllocationCallbacks *allocator)
+{
+    if (!device || !framebuffer) return;
+    AcquireSRWLockExclusive(&device->sync_lock);
+    auto **link = &device->framebuffers;
+    while (*link && *link != framebuffer) link = &(*link)->next;
+    VkFramebuffer found = *link;
+    if (!found || !layout_destroy_allocator_valid(found->has_explicit_allocator,
+            allocator)) {
+        ReleaseSRWLockExclusive(&device->sync_lock);
+        return;
+    }
+    *link = found->next;
+    const VkAllocationCallbacks destroy_allocator = allocator ? *allocator : found->allocator;
+    ReleaseSRWLockExclusive(&device->sync_lock);
+    debug_utils_clear_object_metadata(device, VK_OBJECT_TYPE_FRAMEBUFFER,
+        debug_utils_handle_key(found));
+    release_framebuffer(found, destroy_allocator);
+}
+
+// Device teardown. No other thread may use the device here.
+static void release_device_render_objects(VkDevice device)
+{
+    while (device->framebuffers) {
+        VkFramebuffer framebuffer = device->framebuffers;
+        device->framebuffers = framebuffer->next;
+        release_framebuffer(framebuffer, framebuffer->allocator);
+    }
+    while (device->render_passes) {
+        VkRenderPass render_pass = device->render_passes;
+        device->render_passes = render_pass->next;
+        release_render_pass(render_pass, render_pass->allocator);
+    }
+}
+
+static PFN_vkVoidFunction render_object_proc_addr(const char *name)
+{
+    if (!std::strcmp(name, "vkCreateRenderPass"))
+        return reinterpret_cast<PFN_vkVoidFunction>(create_render_pass);
+    if (!std::strcmp(name, "vkDestroyRenderPass"))
+        return reinterpret_cast<PFN_vkVoidFunction>(destroy_render_pass);
+    if (!std::strcmp(name, "vkCreateFramebuffer"))
+        return reinterpret_cast<PFN_vkVoidFunction>(create_framebuffer);
+    if (!std::strcmp(name, "vkDestroyFramebuffer"))
+        return reinterpret_cast<PFN_vkVoidFunction>(destroy_framebuffer);
+    return nullptr;
+}
+
+#ifdef OSVGPU_WDDM_FIXTURE
+// Compares the retained copy with a description the caller still holds.
+extern "C" bool osvgpu_vulkan_fixture_render_pass_matches(VkDevice device,
+    VkRenderPass handle, const VkRenderPassCreateInfo *expected)
+{
+    if (!device || !expected) return false;
+    const auto same = [](const void *left, const void *right, size_t bytes) {
+        if (!bytes) return true;
+        return left && right && !std::memcmp(left, right, bytes);
+    };
+    AcquireSRWLockShared(&device->sync_lock);
+    VkRenderPass found = find_render_pass(device, handle);
+    bool matches = found && found->attachment_count == expected->attachmentCount &&
+        found->subpass_count == expected->subpassCount &&
+        found->dependency_count == expected->dependencyCount &&
+        same(found->attachments, expected->pAttachments,
+            expected->attachmentCount * sizeof(VkAttachmentDescription)) &&
+        same(found->dependencies, expected->pDependencies,
+            expected->dependencyCount * sizeof(VkSubpassDependency));
+    for (uint32_t i = 0; matches && i < expected->subpassCount; ++i) {
+        const osvgpu_subpass &a = found->subpasses[i];
+        const VkSubpassDescription &b = expected->pSubpasses[i];
+        matches = a.flags == b.flags && a.bind_point == b.pipelineBindPoint &&
+            a.input_count == b.inputAttachmentCount &&
+            a.color_count == b.colorAttachmentCount &&
+            a.preserve_count == b.preserveAttachmentCount &&
+            same(a.inputs, b.pInputAttachments,
+                a.input_count * sizeof(VkAttachmentReference)) &&
+            same(a.colors, b.pColorAttachments,
+                a.color_count * sizeof(VkAttachmentReference)) &&
+            !a.resolves == !(b.pResolveAttachments && b.colorAttachmentCount) &&
+            (!a.resolves || same(a.resolves, b.pResolveAttachments,
+                a.color_count * sizeof(VkAttachmentReference))) &&
+            !a.depth_stencil == !b.pDepthStencilAttachment &&
+            (!a.depth_stencil || same(a.depth_stencil, b.pDepthStencilAttachment,
+                sizeof(VkAttachmentReference))) &&
+            same(a.preserves, b.pPreserveAttachments,
+                a.preserve_count * sizeof(uint32_t));
+    }
+    ReleaseSRWLockShared(&device->sync_lock);
+    return matches;
+}
+
+// Compares the retained attachment handles and size with expected values.
+extern "C" bool osvgpu_vulkan_fixture_framebuffer_matches(VkDevice device,
+    VkFramebuffer handle, const VkFramebufferCreateInfo *expected)
+{
+    if (!device || !expected) return false;
+    bool matches = false;
+    AcquireSRWLockShared(&device->sync_lock);
+    for (VkFramebuffer item = device->framebuffers; item; item = item->next) {
+        if (item != handle) continue;
+        matches = item->attachment_count == expected->attachmentCount &&
+            item->width == expected->width && item->height == expected->height &&
+            item->layers == expected->layers;
+        for (uint32_t i = 0; matches && i < expected->attachmentCount; ++i)
+            matches = item->attachments[i] == expected->pAttachments[i];
+        break;
+    }
+    ReleaseSRWLockShared(&device->sync_lock);
+    return matches;
+}
+#endif
