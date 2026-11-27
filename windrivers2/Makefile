@@ -927,6 +927,31 @@ $(BUILD)/osvgpu-vulkan-wddm-diag.exe: src/um/osvgpu_vulkan_wddm_diag.cpp src/um/
 	$(WINCXX) -std=c++17 -Wall -Wextra -Werror -Wno-ignored-attributes -O2 -Iinclude -Isrc/um -idirafter "$(SDK_SHARED)" \
 	  -static -Wl,--no-insert-timestamp -o "$@" "$<" -lgdi32 -ldxgi -ldxguid
 
+# vkCmdSet* dynamic state recording: a loader program for the target, and three
+# fixtures. The stock one keeps the shipped command lookup; the other two also
+# advertise the extended dynamic state extensions, on a 1.0 and a 1.3 device.
+VULKAN_DYNAMIC_STATE_FIXTURES := $(BUILD)/test_vulkan_dynamic_state_stock_fixture.exe \
+  $(BUILD)/test_vulkan_dynamic_state_fixture.exe \
+  $(BUILD)/test_vulkan_dynamic_state_core13_fixture.exe
+
+.PHONY: vulkan-dynamic-state-test
+vulkan-dynamic-state-test: $(BUILD)/test_vulkan_dynamic_state.exe $(VULKAN_DYNAMIC_STATE_FIXTURES)
+
+$(BUILD)/test_vulkan_dynamic_state.exe: tests/test_vulkan_dynamic_state.cpp src/um/vulkan/dynamic_state.hpp Makefile
+	mkdir -p "$(BUILD)"
+	$(WINCXX) -std=c++17 -Wall -Wextra -Werror -O2 -idirafter "$(VULKAN_HEADERS)" \
+	  -static -Wl,--no-insert-timestamp -o "$@" "$<"
+
+$(BUILD)/test_vulkan_dynamic_state_fixture.exe: DYNAMIC_STATE_DEFINES := -DOSVGPU_DYNAMIC_STATE_FIXTURE
+$(BUILD)/test_vulkan_dynamic_state_core13_fixture.exe: DYNAMIC_STATE_DEFINES := -DOSVGPU_DYNAMIC_STATE_FIXTURE \
+  -DOSVGPU_FIXTURE_DEVICE_API_VERSION=VK_API_VERSION_1_3
+
+$(VULKAN_DYNAMIC_STATE_FIXTURES): tests/test_vulkan_dynamic_state.cpp src/um/osvgpu_vulkan_icd.cpp src/um/osvgpu_vulkan_wddm.hpp include/osvgpu/shader.h include/osvgpu/umd_protocol.h include/osvgpu/compiler.h include/osvgpu/spirv_graphics.h $(VULKAN_ICD_PARTS) Makefile
+	mkdir -p "$(BUILD)"
+	$(WINCXX) -std=c++17 -Wall -Wextra -Werror -O2 -Iinclude -idirafter "$(SDK_SHARED)" \
+	  -idirafter "$(VULKAN_HEADERS)" -DOSVGPU_WDDM_FIXTURE $(DYNAMIC_STATE_DEFINES) -static \
+	  -Wl,--no-insert-timestamp -o "$@" "$<" src/um/osvgpu_vulkan_icd.cpp -ldxgi -ldxguid
+
 .PHONY: vulkan-copy-probe
 vulkan-copy-probe: $(BUILD)/osvgpu-vulkan-copy-probe.exe
 

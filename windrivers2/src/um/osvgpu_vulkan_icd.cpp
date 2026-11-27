@@ -32,6 +32,7 @@
 #include <cstdio>
 #endif
 #include "osvgpu/compiler.h"
+#include "vulkan/dynamic_state.hpp"
 
 #if defined(_WIN32) && !defined(OSVGPU_WDDM_FIXTURE)
 /* Set OSVGPU_VULKAN_DEBUG to any value to have the driver name the check
@@ -745,6 +746,7 @@ enum class osvgpu_command_state { initial, recording, executable, invalid };
 struct VkCommandBuffer_T {
     VK_LOADER_DATA loader;
     VkDevice_T *owner;
+    osvgpu_dynamic_state *dynamic_state; // vulkan/dynamic_state.inc
     VkCommandPool pool;
     VkCommandBuffer_T *next;
     bool live, bad_command;
@@ -821,6 +823,7 @@ struct VkDevice_T {
     VkDebugUtilsObjectMetadata_T *debug_utils_metadata;
     bool maintenance1_enabled;
     bool maintenance3_enabled;
+    uint32_t dynamic_state_groups; // vulkan/dynamic_state.inc
     bool bind_memory2_enabled;
     bool memory_requirements2_enabled;
     bool timeline_semaphore_extension_enabled;
@@ -920,7 +923,8 @@ static void free_vulkan_object(T *object, const VkAllocationCallbacks &allocator
 static int fixture_command_record_allocations_before_failure = -1;
 #endif
 
-static void *allocate_command_storage(VkCommandPool pool, size_t bytes, size_t alignment)
+static void *allocate_command_storage(VkCommandPool pool, size_t bytes, size_t alignment,
+    VkSystemAllocationScope scope = VK_SYSTEM_ALLOCATION_SCOPE_COMMAND)
 {
 #ifdef OSVGPU_WDDM_FIXTURE
     if (fixture_command_record_allocations_before_failure == 0) return nullptr;
@@ -929,7 +933,7 @@ static void *allocate_command_storage(VkCommandPool pool, size_t bytes, size_t a
 #endif
     if (pool->allocator.pfnAllocation)
         return pool->allocator.pfnAllocation(pool->allocator.pUserData, bytes,
-            alignment, VK_SYSTEM_ALLOCATION_SCOPE_COMMAND);
+            alignment, scope);
     return std::malloc(bytes);
 }
 
@@ -952,6 +956,8 @@ static void free_command_storage(VkCommandPool pool, void *storage)
 static void free_recorded_commands(VkCommandBuffer buffer)
 {
     clear_command_buffer_debug_labels(buffer);
+    free_command_storage(buffer->pool, buffer->dynamic_state);
+    buffer->dynamic_state = nullptr;
     VkRecordedCommand *command = buffer->commands;
     while (command) {
         VkRecordedCommand *next = command->next;
@@ -1475,6 +1481,18 @@ vk_icdNegotiateLoaderICDInterfaceVersion(uint32_t *version)
         *version = max_interface;
     return VK_SUCCESS;
 }
+
+// The API version the physical device reports. Command lookup that depends on
+// the version (vulkan/dynamic_state.inc) uses the same value. Only a fixture
+// build may report another one.
+#ifdef OSVGPU_FIXTURE_DEVICE_API_VERSION
+#ifndef OSVGPU_WDDM_FIXTURE
+#error "OSVGPU_FIXTURE_DEVICE_API_VERSION is only for fixture builds"
+#endif
+static constexpr uint32_t osvgpu_device_api_version = OSVGPU_FIXTURE_DEVICE_API_VERSION;
+#else
+static constexpr uint32_t osvgpu_device_api_version = VK_API_VERSION_1_0;
+#endif
 
 static VKAPI_ATTR VkResult VKAPI_CALL enumerate_instance_version(uint32_t *version)
 {
@@ -3094,7 +3112,7 @@ static VKAPI_ATTR void VKAPI_CALL get_properties(VkPhysicalDevice physical, VkPh
 #ifdef _WIN32
     if (physical && physical->instance &&
         owns_physical(physical)) {
-        out->apiVersion = VK_API_VERSION_1_0;
+        out->apiVersion = osvgpu_device_api_version;
         out->driverVersion = 1;
         out->vendorID = 0x10de;
         out->deviceID = 0x26b1;
@@ -3254,6 +3272,9 @@ static VKAPI_ATTR VkResult VKAPI_CALL enumerate_device_extensions(
 #ifdef OSVGPU_WDDM_FIXTURE
         + 1
 #endif
+#ifdef OSVGPU_DYNAMIC_STATE_FIXTURE
+        + 3
+#endif
         ;
     if (!out) {
         *count = extension_count;
@@ -3268,6 +3289,11 @@ static VKAPI_ATTR VkResult VKAPI_CALL enumerate_device_extensions(
 #ifdef OSVGPU_WDDM_FIXTURE
         , VK_KHR_TIMELINE_SEMAPHORE_SPEC_VERSION
 #endif
+#ifdef OSVGPU_DYNAMIC_STATE_FIXTURE
+        , VK_EXT_EXTENDED_DYNAMIC_STATE_SPEC_VERSION,
+        VK_EXT_EXTENDED_DYNAMIC_STATE_2_SPEC_VERSION,
+        VK_EXT_EXTENDED_DYNAMIC_STATE_3_SPEC_VERSION
+#endif
     };
     const char *names[] = { VK_KHR_MAINTENANCE1_EXTENSION_NAME,
         VK_KHR_BIND_MEMORY_2_EXTENSION_NAME, VK_KHR_GET_MEMORY_REQUIREMENTS_2_EXTENSION_NAME,
@@ -3275,6 +3301,11 @@ static VKAPI_ATTR VkResult VKAPI_CALL enumerate_device_extensions(
         VK_KHR_DESCRIPTOR_UPDATE_TEMPLATE_EXTENSION_NAME
 #ifdef OSVGPU_WDDM_FIXTURE
         , VK_KHR_TIMELINE_SEMAPHORE_EXTENSION_NAME
+#endif
+#ifdef OSVGPU_DYNAMIC_STATE_FIXTURE
+        , VK_EXT_EXTENDED_DYNAMIC_STATE_EXTENSION_NAME,
+        VK_EXT_EXTENDED_DYNAMIC_STATE_2_EXTENSION_NAME,
+        VK_EXT_EXTENDED_DYNAMIC_STATE_3_EXTENSION_NAME
 #endif
     };
     for (uint32_t i = 0; i < written; ++i) {
@@ -9328,6 +9359,8 @@ extern "C" void WINAPI osvgpu_vulkan_test_bind_descriptor_sets2_core(
     VkCommandBuffer buffer, const VkBindDescriptorSetsInfo *info)
 { cmd_bind_descriptor_sets2(buffer, info); }
 
+#include "vulkan/dynamic_state.inc"
+
 static VKAPI_ATTR void VKAPI_CALL cmd_execute_commands(VkCommandBuffer primary,
     uint32_t count, const VkCommandBuffer *secondaries)
 {
@@ -9378,6 +9411,8 @@ static VKAPI_ATTR void VKAPI_CALL cmd_execute_commands(VkCommandBuffer primary,
     for (uint32_t i = 0; i < count; ++i)
         if (!(secondaries[i]->usage & VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT))
             invalidate_secondary_dependents(primary->owner, secondaries[i], primary);
+    // The primary's dynamic state is undefined after executing secondaries.
+    discard_dynamic_state(primary);
 }
 
 static bool copy_backing_ranges_overlap(VkBuffer source, VkBuffer destination,
@@ -12352,6 +12387,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL create_device(
     }
 #endif
     bool descriptor_update_template_enabled = false;
+    bool dynamic_state_enabled[3] = {};
     for (uint32_t i = 0; i < info->enabledExtensionCount; ++i) {
         const char *extension = info->ppEnabledExtensionNames[i];
         if (!extension) return VK_ERROR_INITIALIZATION_FAILED;
@@ -12374,6 +12410,14 @@ static VKAPI_ATTR VkResult VKAPI_CALL create_device(
 #endif
         else if (!std::strcmp(extension, VK_KHR_DESCRIPTOR_UPDATE_TEMPLATE_EXTENSION_NAME))
             enabled = &descriptor_update_template_enabled;
+#ifdef OSVGPU_DYNAMIC_STATE_FIXTURE
+        else if (!std::strcmp(extension, VK_EXT_EXTENDED_DYNAMIC_STATE_EXTENSION_NAME))
+            enabled = &dynamic_state_enabled[0];
+        else if (!std::strcmp(extension, VK_EXT_EXTENDED_DYNAMIC_STATE_2_EXTENSION_NAME))
+            enabled = &dynamic_state_enabled[1];
+        else if (!std::strcmp(extension, VK_EXT_EXTENDED_DYNAMIC_STATE_3_EXTENSION_NAME))
+            enabled = &dynamic_state_enabled[2];
+#endif
         else {
             osvgpu_icd_debug(extension, i);
             osvgpu_icd_debug("create_device: extension above is not supported", i);
@@ -12390,6 +12434,11 @@ static VKAPI_ATTR VkResult VKAPI_CALL create_device(
 #endif
     if (maintenance3_enabled && !physical->instance->properties2_enabled)
         return VK_ERROR_EXTENSION_NOT_PRESENT;
+#ifdef OSVGPU_DYNAMIC_STATE_FIXTURE
+    if ((dynamic_state_enabled[0] || dynamic_state_enabled[1] || dynamic_state_enabled[2]) &&
+        !physical->instance->properties2_enabled)
+        return VK_ERROR_EXTENSION_NOT_PRESENT;
+#endif
     const VkDeviceQueueCreateInfo &q = info->pQueueCreateInfos[0];
     if (q.sType != VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO || q.pNext || q.flags ||
         q.queueFamilyIndex || q.queueCount != 1 || !q.pQueuePriorities ||
@@ -12421,6 +12470,8 @@ static VKAPI_ATTR VkResult VKAPI_CALL create_device(
     device->queue.owner = device;
     device->maintenance1_enabled = maintenance1_enabled;
     device->maintenance3_enabled = maintenance3_enabled;
+    device->dynamic_state_groups = dynamic_state_groups_for(osvgpu_device_api_version,
+        dynamic_state_enabled[0], dynamic_state_enabled[1], dynamic_state_enabled[2]);
     device->bind_memory2_enabled = bind_memory2_enabled;
     device->memory_requirements2_enabled = memory_requirements2_enabled;
 #ifdef OSVGPU_WDDM_FIXTURE
@@ -12772,6 +12823,8 @@ static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL get_device_proc_addr(
         return reinterpret_cast<PFN_vkVoidFunction>(cmd_update_buffer);
     if (!std::strcmp(name, "vkCmdFillBuffer"))
         return reinterpret_cast<PFN_vkVoidFunction>(cmd_fill_buffer);
+    if (auto command = dynamic_state_proc(name, device->dynamic_state_groups))
+        return command;
     if (!std::strcmp(name, "vkCmdPipelineBarrier"))
         return reinterpret_cast<PFN_vkVoidFunction>(cmd_pipeline_barrier);
     if (!std::strcmp(name, "vkCmdExecuteCommands"))
@@ -13164,6 +13217,8 @@ vk_icdGetInstanceProcAddr(VkInstance instance, const char *name)
 #endif
     PROC(vkCmdUpdateBuffer, cmd_update_buffer);
     PROC(vkCmdFillBuffer, cmd_fill_buffer);
+    if (auto command = dynamic_state_proc(name, dynamic_state_instance_groups()))
+        return command;
     PROC(vkCmdPipelineBarrier, cmd_pipeline_barrier);
     PROC(vkCmdExecuteCommands, cmd_execute_commands);
 #ifdef OSVGPU_WDDM_FIXTURE
