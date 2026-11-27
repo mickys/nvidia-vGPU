@@ -1,3 +1,19 @@
+## WDDM · private D16 depth draw packets with tiled color copy-back; unblocks Vulkan depth attachments (no Vulkan command status change)
+
+Code commit: `5b81f41565e5d315c2fc16a35cfb4fd02970f145` · 2026-11-28T00:29:35+02:00. Approved patch SHA-256: `0279f2b854e685f92309d9cf97f6537274ee0a76a1506ddeb50a353dfc8d92da`. Independent review `F01-10b review` approved the exact patch.
+
+The WDDM miniport gains private `D16_UNORM` depth draw packets (draw operations 29 and 30): a D16 depth backing is cleared to 1.0 and a draw is run with depth compare (all eight compare encodings) and independent depth-write state, into tiled RGBA8 color backing that is copied in before and copied back after the draw in a fixed order. Word two bit 8 (mask 0x100) of the SPIR-V submission flags is reserved for depth draw; the public record stays 24 bytes. The path is behind the internal switch `OSVGPU_INTERNAL_SPIRV_SUBMIT` and capability negotiation; the disabled path and its capability report are unchanged. Each depth packet is bounded to one instance and one backed triangle (three vertices, backed location-zero input); the encoder rejects anything else before emitting words. Miniport and shared encoder only (`src/kmd/wddm.c`, `src/draw.c`, `include/osvgpu/spirv_graphics.h`, `include/osvgpu/umd_protocol.h`); no ICD change and no public Vulkan depth support.
+
+Native (private WDDM packets, not Vulkan commands): signed trial miniport 2026.11.27.9418 on round child `vgpu-round-c03` (loaded SYS SHA-256 matched the signed package) cleared D16 to 1.0 and drew LESS with writes at 32×24: far alone (44,0,96,255), both draw orders (44,0,32,255), all guards magenta. Other compare encodings, admission bounds, copy order, backing size and write roles have offline evidence (`tests/test_draw.c` `test_spirv_depth_draw`, `tests/test_wddm_c6_callbacks.c`).
+
+The patch applied to the then-current `main` with a three-way index application and no conflict (merged tree `0e56067b35fb5c7c08d8059c13b1ac836af5e7a4`, the reviewed tree plus the intervening checklist commit). On the merged tree the default, graphics-switch (`OSVGPU_INTERNAL_SPIRV_SUBMIT=1`), graphics+compute and all-internal-switch builds added no warning; the C6 callback, WDDM, SPIR-V draw, compute pipeline, events and queries, host objects (private data), WSI/debug instance, debug chains and unsupported-sweep fixtures and the production descriptor bind-point test (10 of 10) exited zero under Wine in all four configurations; the scheduler property test and its four probes passed in five builds; `test_draw` passed in the default, graphics, graphics+compute+copy and submit-only profiles, and removing each of the instance, vertex-count and input admission checks separately failed it; host `make test` passed.
+
+Unblocks: Vulkan depth attachments in the ICD (separate handoff, in rework).
+
+Unchanged: no Vulkan catalog rows change.
+
+Qualification: `../tmp/qualification-queue/goal3/F01-10b-d16-depth-packets/`.
+
 ## Vulkan · vkCreateShaderModule accepts an ignorable pNext chain and refuses a looping chain (offline)
 
 Code commit: `14443dcb1013d29627ade741ab8e3944c4485c51` · 2026-11-28T00:17:28+02:00. Approved patch SHA-256: `28723d64e0552dd0e97b8c55f6a98c3fde1ccff09608c79b2dff189bd13e1d4a`. Independent review `F02-13b review` approved the exact patch.
