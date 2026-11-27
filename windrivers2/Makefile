@@ -1025,7 +1025,7 @@ $(BUILD)/test_vulkan_objects.exe: tests/test_vulkan_objects.cpp Makefile
 	$(WINCXX) -std=c++17 -Wall -Wextra -Werror -O2 -idirafter "$(VULKAN_HEADERS)" \
 	  -static -Wl,--no-insert-timestamp -o "$@" "$<"
 
-$(BUILD)/test_vulkan_objects_fixture.exe: tests/test_vulkan_objects.cpp src/um/osvgpu_vulkan_icd.cpp src/um/osvgpu_vulkan_wddm.hpp include/osvgpu/shader.h include/osvgpu/umd_protocol.h include/osvgpu/compiler.h include/osvgpu/spirv_graphics.h $(VULKAN_ICD_PARTS) Makefile
+$(BUILD)/test_vulkan_objects_fixture.exe: tests/test_vulkan_objects.cpp src/um/osvgpu_vulkan_icd.cpp src/um/osvgpu_vulkan_wddm.hpp include/osvgpu/shader.h include/osvgpu/umd_protocol.h include/osvgpu/compiler.h include/osvgpu/spirv_graphics.h $(VULKAN_ICD_PARTS) Makefile src/shader.c
 	mkdir -p "$(BUILD)"
 	$(WINCXX) -std=c++17 -Wall -Wextra -Werror -O2 -Iinclude -idirafter "$(SDK_SHARED)" \
 	  -idirafter "$(VULKAN_HEADERS)" -DOSVGPU_WDDM_FIXTURE -DOSVGPU_OBJECTS_FIXTURE -static \

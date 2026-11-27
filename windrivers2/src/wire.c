@@ -1783,10 +1783,10 @@ int osvgpu_encode_c997_program(uint64_t header_gpu_va, uint32_t stage,
         gprs, code_bytes, push, capacity, written_dwords);
 }
 
-static int osvgpu_encode_nv9097_clear_format(
+static int encode_color_clear_rect(
     uint64_t target_gpu_va, uint32_t pitch_bytes, uint32_t width,
     uint32_t height, uint32_t target_format, uint32_t texel_bytes, uint32_t tiled_bytes,
-    uint32_t aa_mode, uint32_t sample_height,
+    uint32_t aa_mode, uint32_t sample_height, const int32_t bounds[4],
     const uint32_t rgba[4], uint32_t *push,
     size_t push_dwords, size_t *written_dwords)
 {
@@ -1846,6 +1846,14 @@ static int osvgpu_encode_nv9097_clear_format(
         return OSVGPU_ERR_RANGE;
     rect[0] = width << 16;
     rect[1] = height << 16;
+    if (bounds) {
+        if (bounds[0] < 0 || bounds[1] < 0 || bounds[2] <= bounds[0] ||
+            bounds[3] <= bounds[1] || (uint32_t)bounds[2] > width ||
+            (uint32_t)bounds[3] > height)
+            return OSVGPU_ERR_RANGE;
+        rect[0] = ((uint32_t)bounds[2] << 16) | (uint32_t)bounds[0];
+        rect[1] = ((uint32_t)bounds[3] << 16) | (uint32_t)bounds[1];
+    }
     push[0] = 0x20010000u;
     push[1] = OSVGPU_ADA_A;
 
@@ -1903,6 +1911,24 @@ static int osvgpu_encode_nv9097_clear_format(
 #undef EMIT
     *written_dwords = cursor;
     return OSVGPU_OK;
+}
+
+static int osvgpu_encode_nv9097_clear_format(
+    uint64_t va, uint32_t pitch, uint32_t width, uint32_t height,
+    uint32_t format, uint32_t texel_bytes, uint32_t tiled_bytes, uint32_t aa_mode,
+    uint32_t sample_height, const uint32_t rgba[4], uint32_t *push,
+    size_t capacity, size_t *written)
+{
+    return encode_color_clear_rect(va, pitch, width, height, format, texel_bytes,
+        tiled_bytes, aa_mode, sample_height, NULL, rgba, push, capacity, written);
+}
+
+int osvgpu_encode_c997_rgba8_clear_rect(uint64_t va, uint32_t pitch,
+    uint32_t width, uint32_t height, const int32_t rect[4], const uint32_t rgba[4],
+    uint32_t *push, size_t capacity, size_t *written)
+{
+    return encode_color_clear_rect(va, pitch, width, height, 0xd5u, 4, 0, 0,
+        height, rect, rgba, push, capacity, written);
 }
 
 int osvgpu_encode_nv9097_clear_b8g8r8a8(

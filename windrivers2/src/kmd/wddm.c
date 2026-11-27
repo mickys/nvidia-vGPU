@@ -3950,8 +3950,11 @@ static NTSTATUS APIENTRY osvgpu_wddm_query_adapter_info(
         }
         if (OSVGPU_INTERNAL_SPIRV_SUBMIT)
             info->features |= OSVGPU_UMD_FEATURE_SPIRV_SUBMIT;
-        if (OSVGPU_SPIRV_RENDER_PASS_ENABLED)
+        if (OSVGPU_SPIRV_RENDER_PASS_ENABLED) {
             info->features |= OSVGPU_UMD_FEATURE_SPIRV_RENDER_PASS;
+            info->reserved |= OSVGPU_UMD_FEATURE2_SPIRV_INDEXED |
+                OSVGPU_UMD_FEATURE2_SPIRV_EXTENDED | OSVGPU_UMD_FEATURE2_SPIRV_ATTACHMENT_WORK;
+        }
         if (OSVGPU_INTERNAL_GEOMETRY_DRAW)
             info->features |= OSVGPU_UMD_FEATURE_GEOMETRY_DRAW;
         if (OSVGPU_INTERNAL_BC3_SRGB_DRAW)
@@ -8527,8 +8530,8 @@ static BOOLEAN osvgpu_wddm_buffer_view(const osvgpu_wddm_allocation *allocation,
         allocation->is_primary || allocation->is_standard || !allocation->backing_mdl ||
         allocation->desc.flags != OSVGPU_UMD_RESOURCE_BUFFER ||
         allocation->desc.format || allocation->desc.height != 1 ||
-        allocation->desc.pitch != allocation->desc.width ||
-        allocation->desc.allocation_bytes != allocation->desc.width ||
+        !allocation->desc.width || allocation->desc.width > allocation->desc.pitch ||
+        allocation->desc.pitch != allocation->desc.allocation_bytes ||
         !allocation->backing_system_address ||
         allocation->desc.allocation_bytes != MmGetMdlByteCount(allocation->backing_mdl) ||
         !allocation->desc.allocation_bytes ||
@@ -8584,10 +8587,10 @@ static NTSTATUS osvgpu_wddm_render_copy(HANDLE context_handle,
             buffer.size != sizeof(buffer) || buffer.operation != OSVGPU_WDDM_COMMAND_COPY_BUFFER ||
             !osvgpu_wddm_buffer_view(source, &src) ||
             !osvgpu_wddm_buffer_view(destination, &dst) ||
-            !buffer.bytes || buffer.source_offset > src.allocation_bytes ||
-            buffer.bytes > src.allocation_bytes - buffer.source_offset ||
-            buffer.destination_offset > dst.allocation_bytes ||
-            buffer.bytes > dst.allocation_bytes - buffer.destination_offset ||
+            !buffer.bytes || buffer.source_offset > source->desc.width ||
+            buffer.bytes > source->desc.width - buffer.source_offset ||
+            buffer.destination_offset > destination->desc.width ||
+            buffer.bytes > destination->desc.width - buffer.destination_offset ||
             source->desc.user_address > MAXULONGLONG - buffer.source_offset ||
             destination->desc.user_address > MAXULONGLONG - buffer.destination_offset) {
                 if (buffer_copy) osvgpu_wddm_record_qword(L"RenderBufferCopyRejectStageTrace", 2u);
@@ -8658,8 +8661,8 @@ static NTSTATUS osvgpu_wddm_render_copy(HANDLE context_handle,
 static NTSTATUS osvgpu_wddm_render_spirv(HANDLE context_handle, INOUT_PDXGKARG_RENDER args)
 {
     osvgpu_wddm_context *context = context_handle;
-    struct osvgpu_wddm_spirv_render_pass packet;
-    struct osvgpu_draw_allocation views[4];
+    struct osvgpu_wddm_spirv_indexed_pass packet;
+    struct osvgpu_draw_allocation views[5];
     uint64_t write_mask = 0;
     size_t words = 0;
     const size_t capacity = OSVGPU_C997_DRAW_MAX_DWORDS + OSVGPU_NV9097_CLEAR_DWORDS;
@@ -8667,8 +8670,7 @@ static NTSTATUS osvgpu_wddm_render_spirv(HANDLE context_handle, INOUT_PDXGKARG_R
         sizeof(ULONG) <= OSVGPU_GRAPHICS_SEMA_CPU_OFF);
     if (!context || context->magic != OSVGPU_WDDM_CONTEXT_MAGIC ||
         !context->device || context->device->magic != OSVGPU_WDDM_DEVICE_MAGIC ||
-        !context->device->adapter || (args->CommandLength != sizeof(packet) &&
-            args->CommandLength != sizeof(packet.draw)) ||
+        !context->device->adapter || args->CommandLength < sizeof(packet.pass.draw) || args->CommandLength > sizeof(packet) ||
         !args->pAllocationList || !args->AllocationListSize ||
         args->AllocationListSize > RTL_NUMBER_OF(views) ||
         !args->pDmaBuffer || !args->pDmaBufferPrivateData ||
@@ -8699,7 +8701,7 @@ static NTSTATUS osvgpu_wddm_render_spirv(HANDLE context_handle, INOUT_PDXGKARG_R
     uint32_t *push = ExAllocatePool2(POOL_FLAG_NON_PAGED,
         capacity * sizeof(*push), OSVGPU_WDDM_CONTEXT_TAG);
     if (!push) return STATUS_INSUFFICIENT_RESOURCES;
-    int result = osvgpu_encode_c997_spirv_submission(&packet.draw, args->CommandLength, views,
+    int result = osvgpu_encode_c997_spirv_submission(&packet.pass.draw, args->CommandLength, views,
         args->AllocationListSize, write_mask, push, capacity, &words);
     NTSTATUS status = STATUS_INVALID_PARAMETER;
     if (result == OSVGPU_OK) {
@@ -8857,8 +8859,7 @@ static NTSTATUS APIENTRY osvgpu_wddm_render_clear(
         header[3] == OSVGPU_WDDM_COMMAND_TEXTURED_MRT_DRAW)
         return osvgpu_wddm_render_textured_draw(context_handle,args,header[3]);
 #if OSVGPU_INTERNAL_SPIRV_SUBMIT
-    if (header[3] == OSVGPU_WDDM_COMMAND_SPIRV_DRAW ||
-        (OSVGPU_SPIRV_RENDER_PASS_ENABLED && header[3] == OSVGPU_WDDM_COMMAND_SPIRV_RENDER_PASS))
+    if (osvgpu_spirv_packet_size(header[3]))
         return osvgpu_wddm_render_spirv(context_handle, args);
 #endif
     if (OSVGPU_INTERNAL_VULKAN_BUFFER_COPY && header[3] == OSVGPU_WDDM_COMMAND_COPY_BUFFER) {

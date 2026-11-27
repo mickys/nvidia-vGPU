@@ -754,15 +754,13 @@ static void spirv_draw(void)
     CHECK(notified_fence == 2 && !faulted_fence && !adapter.graphics_queue_count);
     printf("SPIR-V offline: %lu DMA bytes, identity controls and fence 2 passed\n", p->bytes);
 
-    struct osvgpu_wddm_spirv_render_pass pass = {
+    struct osvgpu_wddm_spirv_legacy_pass pass = {
         .draw = {
             .magic = OSVGPU_WDDM_COMMAND_MAGIC, .version = OSVGPU_WDDM_COMMAND_VERSION,
             .size = sizeof(pass), .operation = OSVGPU_WDDM_COMMAND_SPIRV_RENDER_PASS,
         },
         .rgba = {0, 0x3f800000, 0, 0x3f800000},
     };
-    backing[0].desc.width = 16;
-    backing[0].desc.height = 12;
     args.pCommand = &pass;
     args.CommandLength = sizeof(pass);
     args.AllocationListSize = 1;
@@ -770,6 +768,176 @@ static void spirv_draw(void)
     args.DmaSize = sizeof(p->dma);
     args.pDmaBufferPrivateData = &p->private;
 #if OSVGPU_SPIRV_RENDER_PASS_ENABLED
+    /* Replay the merged ICD's operation-21 triangle on the new adapter. */
+    struct osvgpu_wddm_spirv_legacy_pass legacy_triangle = {
+        .draw = packet, .rgba = {0x3f800000, 0, 0x3f800000, 0x3f800000},
+    };
+    C_ASSERT(sizeof(legacy_triangle) == 176);
+    legacy_triangle.draw.size = sizeof(legacy_triangle);
+    legacy_triangle.draw.operation = 21;
+    args.pCommand = &legacy_triangle;
+    args.CommandLength = sizeof(legacy_triangle);
+    args.AllocationListSize = 4;
+    CHECK(osvgpu_wddm_render_clear(&context, &args) == STATUS_SUCCESS);
+    CHECK(p->private.dma_bytes == p->bytes && !memcmp(p->dma, p->expected, p->bytes));
+    args.pCommand = &pass;
+    args.CommandLength = sizeof(pass);
+    args.AllocationListSize = 1;
+    args.pDmaBuffer = p->dma;
+    args.pDmaBufferPrivateData = &p->private;
+
+    struct osvgpu_wddm_spirv_render_pass instanced = {
+        .draw = packet, .rgba = {0, 0, 0, 0x3f800000}, .instances = 2,
+    };
+    instanced.draw.size = sizeof(instanced);
+    instanced.draw.operation = OSVGPU_WDDM_COMMAND_SPIRV_RENDER_PASS;
+    CHECK(osvgpu_encode_c997_spirv_submission(&instanced.draw, sizeof(instanced),
+        views, 4, 1, p->expected, RTL_NUMBER_OF(p->expected), &words) == OSVGPU_DRAW_INVALID && !words);
+    instanced.draw.operation = OSVGPU_WDDM_COMMAND_SPIRV_EXTENDED_PASS;
+    instanced.draw.state.first_vertex = 1;
+    instanced.draw.state.vertex_count = 6;
+    CHECK(osvgpu_encode_c997_spirv_submission(&instanced.draw, sizeof(instanced),
+        views, 4, 1, p->expected, RTL_NUMBER_OF(p->expected), &words) != OSVGPU_OK);
+    views[3].width = views[3].pitch = 7 * 16;
+    CHECK(osvgpu_encode_c997_spirv_submission(&instanced.draw, sizeof(instanced),
+        views, 4, 1, p->expected, RTL_NUMBER_OF(p->expected), &words) == OSVGPU_OK);
+    instanced.instances = 0;
+    CHECK(osvgpu_encode_c997_spirv_submission(&instanced.draw, sizeof(instanced),
+        views, 4, 1, p->expected, RTL_NUMBER_OF(p->expected), &words) == OSVGPU_DRAW_INVALID && !words);
+    instanced.instances = 2;
+    CHECK(osvgpu_encode_c997_spirv_submission(&instanced.draw, sizeof(instanced),
+        views, 4, 1, p->expected, RTL_NUMBER_OF(p->expected), &words) == OSVGPU_OK);
+    BOOL found_instances = FALSE, found_vertices = FALSE;
+    for (size_t i = 0; i + 2 < words; ++i) {
+        if (p->expected[i] == (0x20020000u | (0x0260u >> 2)))
+            found_instances = p->expected[i + 2] == 2;
+        if (p->expected[i] == (0x20020000u | (0x0270u >> 2)))
+            found_vertices = p->expected[i + 1] == 1 && p->expected[i + 2] == 6;
+    }
+    CHECK(found_instances && found_vertices);
+    struct osvgpu_draw_allocation indexed_views[5];
+    memcpy(indexed_views, views, 4 * sizeof(views[0]));
+    indexed_views[4] = views[3];
+    indexed_views[4].gpu_va += views[3].bytes;
+    struct osvgpu_wddm_spirv_indexed_pass indexed = {
+        .pass = instanced,
+        .index = {.offset = 4, .element_bytes = 4, .index_bytes = 32,
+            .vertex_bytes = 96, .vertex_offset = -1},
+    };
+    indexed.pass.draw.size = sizeof(indexed);
+    indexed.pass.draw.operation = OSVGPU_WDDM_COMMAND_SPIRV_INDEXED_PASS;
+    CHECK(osvgpu_encode_c997_spirv_submission(&indexed.pass.draw, sizeof(indexed),
+        indexed_views, 5, 1, p->expected, RTL_NUMBER_OF(p->expected), &words) == OSVGPU_OK);
+    BOOL found_index = FALSE, found_base = FALSE, found_range = FALSE, found_size = FALSE;
+    for (size_t i = 0; i + 2 < words; ++i) {
+        if (p->expected[i] == (0x20020000u | (0x0268u >> 2)))
+            found_index = p->expected[i + 1] == 1 && p->expected[i + 2] == 6;
+        if (p->expected[i] == (0x20020000u | (0x1434u >> 2)))
+            found_base = p->expected[i + 1] == UINT32_MAX;
+        if (p->expected[i] == (0x20020000u | (0x0238u >> 2)))
+            found_range = p->expected[i + 1] == 0 && p->expected[i + 2] == 28;
+        if (p->expected[i] == (0x20020000u | (0x0600u >> 2)))
+            found_size = p->expected[i + 1] == 0 && p->expected[i + 2] == 96;
+    }
+    CHECK(found_index && found_base && found_range && found_size);
+    indexed.pass.instances = 0;
+    CHECK(osvgpu_encode_c997_spirv_submission(&indexed.pass.draw, sizeof(indexed),
+        indexed_views, 5, 1, p->expected, RTL_NUMBER_OF(p->expected), &words) ==
+        OSVGPU_DRAW_INVALID && !words);
+    indexed.pass.instances = 2;
+    struct osvgpu_wddm_spirv_indexed_pass shared = indexed;
+    shared.index.offset = 84;
+    shared.index.index_bytes = shared.index.vertex_bytes = views[3].width;
+    backing[3].desc.width = views[3].width;
+    backing[3].desc.pitch = 4096;
+    DXGKARG_RENDER shared_args = args;
+    shared_args.pCommand = &shared;
+    shared_args.CommandLength = sizeof(shared);
+    shared_args.AllocationListSize = 4;
+    CHECK(osvgpu_wddm_render_clear(&context, &shared_args) == STATUS_SUCCESS);
+    shared_args.pDmaBuffer = p->dma;
+    shared_args.pDmaBufferPrivateData = &p->private;
+    shared.index.index_bytes += 4;
+    shared.index.vertex_bytes += 4;
+    shared.index.offset += 4;
+    check_render_failure(&shared_args, STATUS_INVALID_PARAMETER);
+    shared_args.pCommand = &instanced;
+    shared_args.CommandLength = sizeof(instanced);
+    CHECK(osvgpu_wddm_render_clear(&context, &shared_args) == STATUS_SUCCESS);
+    shared_args.pDmaBuffer = p->dma;
+    shared_args.pDmaBufferPrivateData = &p->private;
+    ++instanced.draw.state.vertex_count;
+    check_render_failure(&shared_args, STATUS_INVALID_PARAMETER);
+    --instanced.draw.state.vertex_count;
+    --indexed.index.index_bytes;
+    CHECK(osvgpu_encode_c997_spirv_submission(&indexed.pass.draw, sizeof(indexed),
+        indexed_views, 5, 1, p->expected, RTL_NUMBER_OF(p->expected), &words) ==
+        OSVGPU_DRAW_INVALID && !words);
+    ++indexed.index.index_bytes;
+    indexed.index.vertex_bytes = views[3].width + 1;
+    CHECK(osvgpu_encode_c997_spirv_submission(&indexed.pass.draw, sizeof(indexed),
+        indexed_views, 5, 1, p->expected, RTL_NUMBER_OF(p->expected), &words) ==
+        OSVGPU_DRAW_INVALID && !words);
+    printf("SPIR-V offline: indexed first=1 count=6 base=-1 and logical buffer bounds passed\n");
+
+    struct osvgpu_wddm_spirv_render_pass extended_clear = {
+        .draw = pass.draw, .rgba = {0, 0x3f800000, 0, 0x3f800000},
+    };
+    extended_clear.draw.size = sizeof(extended_clear);
+    extended_clear.draw.operation = OSVGPU_WDDM_COMMAND_SPIRV_EXTENDED_PASS;
+    struct osvgpu_draw_allocation boundary = views[0];
+    boundary.width = OSVGPU_SPIRV_RENDER_PASS_MAX_DIMENSION;
+    boundary.height = 1;
+    boundary.pitch = (boundary.width * 4 + 255) & ~255u;
+    boundary.bytes = 8192;
+    CHECK(osvgpu_encode_c997_spirv_submission(&extended_clear.draw, sizeof(extended_clear),
+        &boundary, 1, 1, p->expected, RTL_NUMBER_OF(p->expected), &words) == OSVGPU_OK);
+    CHECK(osvgpu_encode_c997_spirv_submission(&pass.draw, sizeof(pass),
+        &boundary, 1, 1, p->expected, RTL_NUMBER_OF(p->expected), &words) == OSVGPU_DRAW_INVALID && !words);
+    ++boundary.width;
+    boundary.pitch = (boundary.width * 4 + 255) & ~255u;
+    CHECK(osvgpu_encode_c997_spirv_submission(&extended_clear.draw, sizeof(extended_clear),
+        &boundary, 1, 1, p->expected, RTL_NUMBER_OF(p->expected), &words) == OSVGPU_DRAW_INVALID && !words);
+    printf("SPIR-V offline: first vertex 1, vertex count 6, instance count 2 and bounds passed\n");
+
+    struct osvgpu_wddm_spirv_indexed_pass work = {.pass = extended_clear};
+    work.pass.draw.size = sizeof(work);
+    work.pass.draw.operation = OSVGPU_WDDM_COMMAND_SPIRV_ATTACHMENT_WORK;
+    work.pass.draw.state.scissor[0] = 2;
+    work.pass.draw.state.scissor[1] = 3;
+    work.pass.draw.state.scissor[2] = 5;
+    work.pass.draw.state.scissor[3] = 7;
+    CHECK(osvgpu_encode_c997_spirv_submission(&work.pass.draw, sizeof(work),
+        views, 1, 1, p->expected, RTL_NUMBER_OF(p->expected), &words) == OSVGPU_OK);
+    BOOL found_rect = FALSE;
+    for (size_t i = 0; i + 2 < words; ++i)
+        if (p->expected[i] == (0x20020000u | (0x0d6cu >> 2)))
+            found_rect = p->expected[i + 1] == 0x00050002u &&
+                p->expected[i + 2] == 0x00070003u;
+    CHECK(found_rect);
+    work.pass.draw.state.scissor[3] = INT32_MAX;
+    CHECK(osvgpu_encode_c997_spirv_submission(&work.pass.draw, sizeof(work),
+        views, 1, 1, p->expected, RTL_NUMBER_OF(p->expected), &words) != OSVGPU_OK && !words);
+    work.pass.draw.state.scissor[3] = 7;
+    CHECK(osvgpu_encode_c997_spirv_submission(&work.pass.draw, sizeof(work),
+        views, 1, 0, p->expected, RTL_NUMBER_OF(p->expected), &words) != OSVGPU_OK && !words);
+    work.pass.draw.operation = OSVGPU_WDDM_COMMAND_SPIRV_EXTENDED_PASS;
+    CHECK(osvgpu_encode_c997_spirv_submission(&work.pass.draw, sizeof(work),
+        views, 1, 1, p->expected, RTL_NUMBER_OF(p->expected), &words) != OSVGPU_OK && !words);
+    work.pass = instanced;
+    work.pass.draw.size = sizeof(work);
+    work.pass.draw.operation = OSVGPU_WDDM_COMMAND_SPIRV_ATTACHMENT_WORK;
+    CHECK(osvgpu_encode_c997_spirv_submission(&work.pass.draw, sizeof(work),
+        views, 4, 1, p->expected, RTL_NUMBER_OF(p->expected), &words) == OSVGPU_OK);
+    for (size_t i = 0; i < words; ++i)
+        CHECK(p->expected[i] != (0x20020000u | (0x0d6cu >> 2)));
+    work.pass.instances = 0;
+    CHECK(osvgpu_encode_c997_spirv_submission(&work.pass.draw, sizeof(work),
+        views, 4, 1, p->expected, RTL_NUMBER_OF(p->expected), &words) ==
+        OSVGPU_DRAW_INVALID && !words);
+    printf("SPIR-V offline: independent clear rectangle, no implicit draw clear, and negative controls passed\n");
+
+    backing[0].desc.width = 16;
     backing[0].desc.height = 40;
     check_render_failure(&args, STATUS_INVALID_PARAMETER);
     backing[0].desc.height = 12;
@@ -780,7 +948,7 @@ static void spirv_draw(void)
         !memcmp(p->dma, p->expected, p->private.dma_bytes));
     CHECK((const BYTE *)args.pDmaBufferPrivateData ==
         (const BYTE *)&p->private + sizeof(p->private));
-    printf("SPIR-V offline: 16x12 green clear-only packet and backing bounds passed\n");
+    printf("SPIR-V offline: merged ICD triangle and 16x12 green clear-only packets accepted; backing bounds passed\n");
 #else
     CHECK(osvgpu_encode_c997_spirv_submission(&pass.draw, sizeof(pass), views, 1, 1,
         p->expected, RTL_NUMBER_OF(p->expected), &words) == OSVGPU_DRAW_INVALID && !words);
@@ -935,6 +1103,23 @@ static void vulkan_buffer_copy(void)
     copy.destination_offset = 8192 - 4;
     check_render_failure(&args, STATUS_INVALID_PARAMETER);
     copy.destination_offset = 128;
+    /* Graphics and transfer buffers can have logical width below pitch. */
+    buffers[0].desc.width = buffers[1].desc.width = 112;
+    copy.source_offset = copy.destination_offset = 108;
+    copy.bytes = 4;
+    CHECK(osvgpu_wddm_render_clear(&context, &args) == STATUS_SUCCESS);
+    args.pDmaBuffer = p->dma;
+    args.pDmaBufferPrivateData = &p->private;
+    ++copy.source_offset;
+    check_render_failure(&args, STATUS_INVALID_PARAMETER);
+    --copy.source_offset;
+    ++copy.destination_offset;
+    check_render_failure(&args, STATUS_INVALID_PARAMETER);
+    buffers[0].desc.width = buffers[1].desc.width = 8192;
+    copy.source_offset = 64;
+    copy.destination_offset = 128;
+    copy.bytes = 256;
+    printf("Vulkan copy offline: logical width permits final in-range copy and rejects padding\n");
     args.MultipassOffset = 1;
     check_render_failure(&args, STATUS_INVALID_PARAMETER);
     args.MultipassOffset = 0;

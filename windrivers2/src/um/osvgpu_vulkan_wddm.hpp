@@ -271,10 +271,11 @@ static inline NTSTATUS osvgpu_create_wddm_linear_allocation(D3DKMT_HANDLE device
 
 static inline NTSTATUS osvgpu_create_wddm_buffer(D3DKMT_HANDLE device, void *backing,
     UINT bytes, D3DKMT_HANDLE &handle, bool &owned, const osvgpu_wddm_calls &calls,
-    uint64_t *gpu_virtual_address = nullptr)
+    uint64_t *gpu_virtual_address = nullptr, UINT logical_bytes = 0)
 {
+    if (logical_bytes > bytes) return STATUS_INVALID_PARAMETER;
     osvgpu_umd_resource_desc desc{};
-    desc.width = bytes;
+    desc.width = logical_bytes ? logical_bytes : bytes;
     desc.height = 1;
     desc.pitch = bytes;
     desc.flags = OSVGPU_UMD_RESOURCE_BUFFER;
@@ -365,8 +366,8 @@ struct osvgpu_wddm_probe_state {
     D3DDDI_ALLOCATIONLIST *allocation_list;
     UINT allocation_list_size;
     bool destination_locked;
-    bool spirv_submit, spirv_render_pass;
-    bool copy_pitch128; /* OSVGPU_UMD_ADAPTER_BUFFER_COPY_PITCH128 */
+    bool spirv_submit, spirv_render_pass, spirv_extended, spirv_indexed;
+    bool copy_pitch128, spirv_attachment_work;
 
     bool pending() const
     {
@@ -640,9 +641,11 @@ static inline NTSTATUS osvgpu_submit_wddm_spirv_draw(osvgpu_wddm_probe_state &st
 static inline NTSTATUS osvgpu_submit_wddm_spirv_render_pass(osvgpu_wddm_probe_state &state,
     const osvgpu_wddm_calls &calls, osvgpu_wddm_spirv_render_pass packet,
     D3DKMT_HANDLE color, D3DKMT_HANDLE vertex_program,
-    D3DKMT_HANDLE fragment_program, D3DKMT_HANDLE vertex_buffer)
+    D3DKMT_HANDLE fragment_program, D3DKMT_HANDLE vertex_buffer,
+    D3DKMT_HANDLE index_buffer = 0, osvgpu_spirv_index_binding index = {},
+    bool attachment_work = false)
 {
-    if (!state.spirv_render_pass) return STATUS_NOT_SUPPORTED;
+    if (!state.spirv_render_pass || (index_buffer && !state.spirv_indexed)) return STATUS_NOT_SUPPORTED;
     if (!color || (packet.draw.state.vertex_count &&
             (!vertex_program || !fragment_program || !vertex_buffer)))
         return STATUS_INVALID_PARAMETER;
@@ -651,6 +654,39 @@ static inline NTSTATUS osvgpu_submit_wddm_spirv_render_pass(osvgpu_wddm_probe_st
     packet.draw.size = sizeof(packet);
     packet.draw.operation = OSVGPU_WDDM_COMMAND_SPIRV_RENDER_PASS;
     const D3DKMT_HANDLE allocations[] = {color, vertex_program, fragment_program, vertex_buffer};
+    // A single scheduler reference can serve both read roles.
+    const UINT indexed_refs = vertex_buffer == index_buffer ? 4 : 5;
+    if (attachment_work) {
+        if (!state.spirv_attachment_work) return STATUS_NOT_SUPPORTED;
+        packet.draw.operation = OSVGPU_WDDM_COMMAND_SPIRV_ATTACHMENT_WORK;
+        packet.draw.size = sizeof(osvgpu_wddm_spirv_indexed_pass);
+        const osvgpu_wddm_spirv_indexed_pass work{packet, index_buffer ? index : osvgpu_spirv_index_binding{}};
+        const D3DKMT_HANDLE handles[] = {color, vertex_program, fragment_program, vertex_buffer, index_buffer};
+        return osvgpu_submit_wddm_packet(state, calls, &work, sizeof(work),
+            handles, index_buffer ? indexed_refs : packet.draw.state.vertex_count ? 4 : 1, 0);
+    }
+    if (!state.spirv_extended) {
+        if (index_buffer || packet.draw.state.first_vertex ||
+            (packet.draw.state.vertex_count &&
+                (packet.draw.state.vertex_count != 3 || packet.instances != 1)))
+            return STATUS_NOT_SUPPORTED;
+        osvgpu_wddm_spirv_legacy_pass legacy{};
+        legacy.draw = packet.draw;
+        legacy.draw.size = sizeof(legacy);
+        std::memcpy(legacy.rgba, packet.rgba, sizeof(legacy.rgba));
+        return osvgpu_submit_wddm_packet(state, calls, &legacy, sizeof(legacy),
+            allocations, legacy.draw.state.vertex_count ? 4 : 1, 0);
+    }
+    packet.draw.operation = OSVGPU_WDDM_COMMAND_SPIRV_EXTENDED_PASS;
+    if (index_buffer && packet.draw.state.vertex_count) {
+        packet.draw.operation = OSVGPU_WDDM_COMMAND_SPIRV_INDEXED_PASS;
+        const D3DKMT_HANDLE indexed_allocations[] = {
+            color, vertex_program, fragment_program, vertex_buffer, index_buffer};
+        packet.draw.size = sizeof(osvgpu_wddm_spirv_indexed_pass);
+        const osvgpu_wddm_spirv_indexed_pass indexed{packet, index};
+        return osvgpu_submit_wddm_packet(state, calls, &indexed, sizeof(indexed),
+            indexed_allocations, indexed_refs, 0);
+    }
     return osvgpu_submit_wddm_packet(state, calls, &packet, sizeof(packet),
         allocations, packet.draw.state.vertex_count ? 4 : 1, 0);
 }
@@ -744,6 +780,12 @@ static inline NTSTATUS osvgpu_open_wddm_transfer_queue(LUID luid,
     state.spirv_submit = (info.features & OSVGPU_UMD_FEATURE_SPIRV_SUBMIT) != 0;
     state.spirv_render_pass = (info.features & OSVGPU_UMD_FEATURE_SPIRV_RENDER_PASS) != 0;
     state.copy_pitch128 = (info.reserved & OSVGPU_UMD_ADAPTER_BUFFER_COPY_PITCH128) != 0;
+    state.spirv_extended = state.spirv_render_pass &&
+        (info.reserved & OSVGPU_UMD_FEATURE2_SPIRV_EXTENDED);
+    state.spirv_indexed = state.spirv_extended &&
+        (info.reserved & OSVGPU_UMD_FEATURE2_SPIRV_INDEXED);
+    state.spirv_attachment_work = state.spirv_indexed &&
+        (info.reserved & OSVGPU_UMD_FEATURE2_SPIRV_ATTACHMENT_WORK);
     return STATUS_SUCCESS;
 }
 

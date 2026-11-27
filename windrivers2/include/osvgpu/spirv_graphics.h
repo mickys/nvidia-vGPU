@@ -27,16 +27,67 @@ struct osvgpu_wddm_spirv_draw {
 /* Vulkan supplies the clear color. A zero vertex count encodes a clear-only
  * pass with only the color allocation. The original D3D packet stays intact. */
 #define OSVGPU_WDDM_COMMAND_SPIRV_RENDER_PASS 21u
+#define OSVGPU_WDDM_COMMAND_SPIRV_EXTENDED_PASS 22u
+#define OSVGPU_WDDM_COMMAND_SPIRV_INDEXED_PASS 23u
+/* Indexed-pass wire struct, with no implicit clear. Zero vertex count instead
+ * clears the rectangle in state.scissor. Zero element_bytes selects a draw
+ * without an index allocation. */
+#define OSVGPU_WDDM_COMMAND_SPIRV_ATTACHMENT_WORK 24u
+#define OSVGPU_SPIRV_LEGACY_WIDTH 32u
+#define OSVGPU_SPIRV_LEGACY_HEIGHT 24u
+#define OSVGPU_SPIRV_RENDER_PASS_MAX_DIMENSION 1024u
 #if defined(OSVGPU_INTERNAL_SPIRV_SUBMIT) && OSVGPU_INTERNAL_SPIRV_SUBMIT && \
     defined(OSVGPU_INTERNAL_VULKAN_BUFFER_COPY) && OSVGPU_INTERNAL_VULKAN_BUFFER_COPY
 #define OSVGPU_SPIRV_RENDER_PASS_ENABLED 1
 #else
 #define OSVGPU_SPIRV_RENDER_PASS_ENABLED 0
 #endif
-struct osvgpu_wddm_spirv_render_pass {
+struct osvgpu_wddm_spirv_legacy_pass {
     struct osvgpu_wddm_spirv_draw draw;
     uint32_t rgba[4];
 };
+
+struct osvgpu_wddm_spirv_render_pass {
+    struct osvgpu_wddm_spirv_draw draw;
+    uint32_t rgba[4];
+    uint32_t instances;
+};
+
+/* The indexed variant keeps the original render-pass packet as a prefix.
+ * With five allocation references the fifth is the index buffer. With
+ * four the vertex buffer also supplies indices. Byte counts exclude padding. */
+#define OSVGPU_SPIRV_MAX_INDEX 0xffffffu
+struct osvgpu_spirv_index_binding {
+    uint32_t offset, element_bytes, index_bytes, vertex_bytes;
+    int32_t vertex_offset;
+};
+struct osvgpu_wddm_spirv_indexed_pass {
+    struct osvgpu_wddm_spirv_render_pass pass;
+    struct osvgpu_spirv_index_binding index;
+};
+
+/* Called by both the Render dispatcher and encoder. Each operation has
+ * exactly one wire size. The pass operations share the advertised build gate. */
+static inline size_t osvgpu_spirv_packet_size(uint32_t operation)
+{
+    if (operation == OSVGPU_WDDM_COMMAND_SPIRV_DRAW)
+        return sizeof(struct osvgpu_wddm_spirv_draw);
+    if (!OSVGPU_SPIRV_RENDER_PASS_ENABLED) return 0;
+    switch (operation) {
+    case OSVGPU_WDDM_COMMAND_SPIRV_RENDER_PASS:
+        return sizeof(struct osvgpu_wddm_spirv_legacy_pass);
+    case OSVGPU_WDDM_COMMAND_SPIRV_EXTENDED_PASS:
+        return sizeof(struct osvgpu_wddm_spirv_render_pass);
+    case OSVGPU_WDDM_COMMAND_SPIRV_ATTACHMENT_WORK:
+    case OSVGPU_WDDM_COMMAND_SPIRV_INDEXED_PASS:
+        return sizeof(struct osvgpu_wddm_spirv_indexed_pass);
+    default: return 0;
+    }
+}
+
+int osvgpu_encode_c997_rgba8_clear_rect(uint64_t gpu_va, uint32_t pitch,
+    uint32_t width, uint32_t height, const int32_t rect[4], const uint32_t rgba[4],
+    uint32_t *push, size_t capacity, size_t *written);
 
 int osvgpu_encode_c997_spirv_submission(const struct osvgpu_wddm_spirv_draw *,
     size_t bytes, const struct osvgpu_draw_allocation *, size_t allocation_count,

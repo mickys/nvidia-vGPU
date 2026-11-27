@@ -2184,6 +2184,10 @@ static NTSTATUS APIENTRY open_adapter(const D3DKMT_OPENADAPTERFROMLUID *args)
     return fail == 'A' ? STATUS_ACCESS_DENIED : STATUS_SUCCESS;
 }
 
+static UINT extra_graphics_features, extra_graphics_features2;
+static bool legacy_copy_pitch;
+static UINT expected_graphics_buffer_width;
+
 static NTSTATUS APIENTRY query_adapter(const D3DKMT_QUERYADAPTERINFO *args)
 {
     trace += 'Q';
@@ -2196,7 +2200,10 @@ static NTSTATUS APIENTRY query_adapter(const D3DKMT_QUERYADAPTERINFO *args)
     info->size = sizeof(*info);
     info->device_id = 0x26b1;
     info->features = disable_copy ? 0 : OSVGPU_UMD_FEATURE_VULKAN_BUFFER_COPY;
-    info->reserved = disable_copy ? 0 : OSVGPU_UMD_ADAPTER_BUFFER_COPY_PITCH128;
+    info->features |= extra_graphics_features;
+    info->reserved = extra_graphics_features2;
+    if (!disable_copy && !legacy_copy_pitch)
+        info->reserved |= OSVGPU_UMD_ADAPTER_BUFFER_COPY_PITCH128;
     return fail == 'Q' ? STATUS_ACCESS_DENIED : STATUS_SUCCESS;
 }
 
@@ -2258,8 +2265,10 @@ static NTSTATUS APIENTRY create_allocation(D3DKMT_CREATEALLOCATION *args)
         assert(desc->magic == OSVGPU_UMD_RESOURCE_MAGIC &&
             desc->version == OSVGPU_UMD_RESOURCE_VERSION && desc->size == sizeof(*desc));
         assert(desc->flags == OSVGPU_UMD_RESOURCE_BUFFER && !desc->format &&
-            desc->height == 1 && desc->width == desc->pitch &&
-            desc->allocation_bytes == desc->width && !(desc->width & 4095u));
+            desc->height == 1 && desc->pitch == desc->allocation_bytes &&
+            !(desc->pitch & 4095u));
+        assert(desc->width == (expected_graphics_buffer_width ?
+            expected_graphics_buffer_width : desc->pitch));
         assert(desc->user_address == reinterpret_cast<ULONG_PTR>(info.pSystemMem) &&
             !(desc->user_address & 4095u));
         const D3DKMT_HANDLE handle = static_cast<D3DKMT_HANDLE>(100 + api_resource_count);
@@ -3156,6 +3165,47 @@ static void test_concurrent_memory_lifecycle(VkDevice device,
     CloseHandle(shared.allocations_ready);
     CloseHandle(shared.release_allocations);
     std::puts("PASS same-device concurrent memory lifecycle: 8 workers hold 512 distinct allocations, then free concurrently");
+}
+
+static void test_graphics_buffer_binding(PFN_vkGetDeviceProcAddr gdpa,
+    PFN_vkCreateDevice create_device_api, PFN_vkDestroyDevice destroy_device_api,
+    VkPhysicalDevice physical, const VkDeviceCreateInfo &device_info)
+{
+    extra_graphics_features = OSVGPU_UMD_FEATURE_SPIRV_SUBMIT |
+        OSVGPU_UMD_FEATURE_SPIRV_RENDER_PASS;
+    extra_graphics_features2 = 0x1cu;
+    VkDevice device{};
+    assert(create_device_api(physical, &device_info, nullptr, &device) == VK_SUCCESS);
+    extra_graphics_features = extra_graphics_features2 = 0;
+    const auto create = reinterpret_cast<PFN_vkCreateBuffer>(gdpa(device, "vkCreateBuffer"));
+    const auto destroy = reinterpret_cast<PFN_vkDestroyBuffer>(gdpa(device, "vkDestroyBuffer"));
+    const auto allocate = reinterpret_cast<PFN_vkAllocateMemory>(gdpa(device, "vkAllocateMemory"));
+    const auto free = reinterpret_cast<PFN_vkFreeMemory>(gdpa(device, "vkFreeMemory"));
+    const auto bind = reinterpret_cast<PFN_vkBindBufferMemory>(gdpa(device, "vkBindBufferMemory"));
+    assert(create && destroy && allocate && free && bind);
+    VkBuffer buffer{};
+    VkBufferCreateInfo buffer_info{};
+    buffer_info.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+    buffer_info.size = 112;
+    buffer_info.usage = VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT |
+        VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+    assert(create(device, &buffer_info, nullptr, &buffer) == VK_SUCCESS);
+    VkDeviceMemory memory{};
+    VkMemoryAllocateInfo memory_info{};
+    memory_info.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+    memory_info.allocationSize = 4096;
+    assert(allocate(device, &memory_info, nullptr, &memory) == VK_SUCCESS);
+    api_resource_count = 0;
+    buffer_api_mode = true;
+    expected_graphics_buffer_width = static_cast<UINT>(buffer_info.size);
+    assert(bind(device, buffer, memory, 0) == VK_SUCCESS && api_resource_count == 1);
+    expected_graphics_buffer_width = 0;
+    destroy(device, buffer, nullptr);
+    free(device, memory, nullptr);
+    assert(!api_resources[0].live);
+    buffer_api_mode = false;
+    destroy_device_api(device, nullptr);
+    puts("PASS combined graphics buffer bind sends logical width 112 with 4096-byte pitch and backing");
 }
 
 static void test_public_buffer_memory(PFN_vkGetInstanceProcAddr gipa,
@@ -12060,6 +12110,74 @@ int main()
     // Exercise queue opening independently of the private copy probe.
     osvgpu_wddm_probe_state queue{};
     D3DKMT_CREATECONTEXT queue_context{};
+    const uint32_t feature_word1[] = {
+        OSVGPU_UMD_FEATURE_ALPHA_COVERAGE_1X,
+        OSVGPU_UMD_FEATURE_ARRAY_SAMPLE,
+        OSVGPU_UMD_FEATURE_BC1_PITCH_ANISO,
+        OSVGPU_UMD_FEATURE_BC1_SRGB_SAMPLE,
+        OSVGPU_UMD_FEATURE_BC1_SRGB_STORAGE,
+        OSVGPU_UMD_FEATURE_BC3_MIP_SAMPLE,
+        OSVGPU_UMD_FEATURE_BC3_SAMPLE,
+        OSVGPU_UMD_FEATURE_BC3_SCENE_DRAW,
+        OSVGPU_UMD_FEATURE_BC3_SRGB_DRAW,
+        OSVGPU_UMD_FEATURE_BC3_SRGB_STORAGE,
+        OSVGPU_UMD_FEATURE_BGRA_SRGB_ARRAY,
+        OSVGPU_UMD_FEATURE_BGRA_SRGB_ARRAY_SAMPLE,
+        OSVGPU_UMD_FEATURE_COPY_PAGE,
+        OSVGPU_UMD_FEATURE_DISPLAY_ONLY,
+        OSVGPU_UMD_FEATURE_FP16_CUBE_STORAGE,
+        OSVGPU_UMD_FEATURE_GEOMETRY_DRAW,
+        OSVGPU_UMD_FEATURE_GRAPHICS_CLEAR,
+        OSVGPU_UMD_FEATURE_PITCH_2D_ANISO_16,
+        OSVGPU_UMD_FEATURE_RG32_ARRAY_STORAGE,
+        OSVGPU_UMD_FEATURE_RG32_FLOAT,
+        OSVGPU_UMD_FEATURE_RG32_HORIZONTAL_BLUR,
+        OSVGPU_UMD_FEATURE_RG32_SCENE_DRAW,
+        OSVGPU_UMD_FEATURE_RG32_VERTICAL_BLUR,
+        OSVGPU_UMD_FEATURE_SCENE_SAMPLER,
+        OSVGPU_UMD_FEATURE_SPIRV_RENDER_PASS,
+        OSVGPU_UMD_FEATURE_SPIRV_SUBMIT,
+        OSVGPU_UMD_FEATURE_TEXTURE_2D_ANISO,
+        OSVGPU_UMD_FEATURE_TILED_ARRAY,
+        OSVGPU_UMD_FEATURE_TILED_BC1_SRGB,
+        OSVGPU_UMD_FEATURE_TILED_BC3,
+        OSVGPU_UMD_FEATURE_TILED_RGBA32_1D,
+        OSVGPU_UMD_FEATURE_VULKAN_BUFFER_COPY,
+    };
+    const uint32_t feature_word2[] = {
+        OSVGPU_UMD_ADAPTER_BUFFER_COPY_PITCH128,
+        0x2u, // Reserved for F02 SPIR-V compute store.
+        OSVGPU_UMD_FEATURE2_SPIRV_INDEXED,
+        OSVGPU_UMD_FEATURE2_SPIRV_EXTENDED,
+        OSVGPU_UMD_FEATURE2_SPIRV_ATTACHMENT_WORK,
+    };
+    const auto check_unique_bits = [](const auto &word) {
+        uint32_t seen = 0;
+        for (uint32_t bit : word) {
+            assert(bit && !(bit & (bit - 1)) && !(seen & bit));
+            seen |= bit;
+        }
+    };
+    check_unique_bits(feature_word1);
+    check_unique_bits(feature_word2);
+    assert(OSVGPU_UMD_ADAPTER_BUFFER_COPY_PITCH128 == 1u);
+    const UINT graphics_bits = OSVGPU_UMD_FEATURE_SPIRV_SUBMIT |
+        OSVGPU_UMD_FEATURE_SPIRV_RENDER_PASS;
+    for (unsigned profile = 0; profile < 4; ++profile) {
+        extra_graphics_features = profile ? graphics_bits : 0;
+        extra_graphics_features2 = profile >= 2 ? 0x1cu : 0;
+        legacy_copy_pitch = profile == 1 || profile == 2;
+        trace.clear();
+        assert(osvgpu_open_wddm_transfer_queue(luid, queue, queue_context,
+            fixture_wddm_calls) == STATUS_SUCCESS && trace == "AQDC");
+        assert(queue.copy_pitch128 == !legacy_copy_pitch);
+        assert(queue.spirv_submit == (profile != 0) && queue.spirv_render_pass == (profile != 0));
+        assert(queue.spirv_extended == (profile >= 2) && queue.spirv_indexed == (profile >= 2) &&
+            queue.spirv_attachment_work == (profile >= 2));
+        assert(osvgpu_cleanup_wddm_probe(queue, fixture_wddm_calls) == STATUS_SUCCESS);
+    }
+    extra_graphics_features = extra_graphics_features2 = 0;
+    legacy_copy_pitch = false;
     trace.clear();
     assert(osvgpu_open_wddm_transfer_queue(luid, queue, queue_context,
         fixture_wddm_calls) == STATUS_SUCCESS && trace == "AQDC");
@@ -12465,6 +12583,8 @@ int main()
         "vkBindBufferMemory2KHR", "vkBindImageMemory2KHR" };
     for (const char *name : extension_commands) assert(gipa(instance, name));
     destroy_device_for_memory(gated_device, nullptr);
+    test_graphics_buffer_binding(gdpa, create_device_api, destroy_device_for_memory,
+        physical, device_info);
     test_public_buffer_memory(gipa, gdpa, create_device_api, destroy_device_for_memory,
         instance, physical, device_info);
     test_public_linear_images(gipa, gdpa, create_device_api, destroy_device_for_memory,

@@ -1,4 +1,5 @@
 /* MIT. Native Vulkan loader test for the WDDM SPIR-V graphics profile. */
+#include <float.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -11,7 +12,8 @@
     fprintf(stderr, "%s:%d: %s returned %d\n", __FILE__, __LINE__, #call, result); exit(1); \
 } } while (0)
 
-enum { WIDTH = 32, HEIGHT = 24, PIXEL_BYTES = WIDTH * HEIGHT * 4 };
+enum { MAX_DIMENSION = 1024 };
+static unsigned width, height, x_origin, y_origin;
 
 static VkShaderModule shader(VkDevice device, const char *path)
 {
@@ -51,24 +53,58 @@ static VkDeviceMemory allocate(VkDevice device, VkPhysicalDevice physical,
 static void pixel(const unsigned char *image, unsigned x, unsigned y,
     const unsigned char expected[4], int tolerance)
 {
-    const unsigned char *actual = image + (y * WIDTH + x) * 4;
+    const unsigned char *actual = image + (y * width + x) * 4;
     printf("pixel (%u,%u) = %u %u %u %u\n", x, y, actual[0], actual[1], actual[2], actual[3]);
     for (unsigned i = 0; i < 4; i++)
         CHECK(abs(actual[i] - expected[i]) <= tolerance);
 }
 
-static void check_pixels(const unsigned char *image)
+static void check_pixels(const unsigned char *image, int dynamic)
 {
-    pixel(image, 18, 7, (const unsigned char[]){48,0,64,255}, 1);
-    pixel(image, 7, 16, (const unsigned char[]){255,0,255,255}, 0);
-    pixel(image, 24, 3, (const unsigned char[]){255,0,255,255}, 0);
-    pixel(image, 25, 7, (const unsigned char[]){255,0,255,255}, 0);
+    pixel(image, 0, 0, (const unsigned char[]){255,0,255,255}, 0);
+    pixel(image, x_origin + 18, y_origin + 7, (const unsigned char[]){48,0,64,255}, 1);
+    pixel(image, x_origin + 6, y_origin + 14, dynamic ?
+        (const unsigned char[]){0,56,64,255} : (const unsigned char[]){255,0,255,255}, 1);
+    pixel(image, x_origin + 7, y_origin + 16, (const unsigned char[]){255,0,255,255}, 0);
+    pixel(image, x_origin + 24, y_origin + 3, (const unsigned char[]){255,0,255,255}, 0);
+    pixel(image, x_origin + 25, y_origin + 7, (const unsigned char[]){255,0,255,255}, 0);
 }
 
-int main(void)
+int main(int argc, char **argv)
 {
     setvbuf(stdout, NULL, _IONBF, 0);
-    static const float vertices[][4] = {{-1,-1,0.5,1}, {1,-1,0.5,1}, {1,1,0.5,1}};
+    CHECK(argc <= 2);
+    const uint32_t first_instance = argc == 2 && !strcmp(argv[1], "indexed16-first-instance");
+    const int indexed16 = first_instance || (argc == 2 && !strcmp(argv[1], "indexed16"));
+    const int shared_index = argc == 2 && !strcmp(argv[1], "shared-index");
+    const int short_vertex = argc == 2 && !strcmp(argv[1], "short-vertex");
+    const int indexed32 = shared_index || short_vertex ||
+        (argc == 2 && !strcmp(argv[1], "indexed32"));
+    const int indexed = indexed16 || indexed32;
+    const char *mode = argc == 2 ? argv[1] : "dynamic";
+    const int multipass = !strcmp(mode, "multipass");
+    const int tiny_static = !strcmp(mode, "tiny-static");
+    const int tiny_dynamic = !strcmp(mode, "tiny-dynamic");
+    const int mixed_viewport = !strcmp(mode, "mixed-viewport") || !strcmp(mode, "stale-scissor");
+    const int mixed_scissor = !strcmp(mode, "mixed-scissor") || !strcmp(mode, "stale-viewport");
+    const int stale = !strncmp(mode, "stale-", 6);
+    const int dynamic = argc == 1 || !strcmp(mode, "odd") || indexed ||
+        tiny_dynamic || mixed_viewport || mixed_scissor || multipass;
+    const int odd = argc == 2 && !strcmp(argv[1], "odd");
+    CHECK(dynamic || tiny_static || !strcmp(mode, "static"));
+    width = odd ? 257 : MAX_DIMENSION;
+    height = odd ? 129 : MAX_DIMENSION;
+    x_origin = width - 32;
+    y_origin = height - 24;
+    const unsigned pixel_bytes = width * height * 4;
+    printf("Target extent %ux%u\n", width, height);
+    static const float vertices[][4] = {
+        {0,0,0,1}, {-1,-1,0.5,1}, {1,-1,0.5,1}, {1,1,0.5,1},
+        {-0.75,0.25,0.5,1}, {-0.25,0.25,0.5,1}, {-0.75,0.75,0.5,1}};
+    VkViewport viewport = {x_origin+2,y_origin+3,24,16,0,1};
+    if (tiny_static) viewport.width = FLT_TRUE_MIN;
+    if (tiny_dynamic) viewport.height = FLT_TRUE_MIN;
+    const VkRect2D scissor = {{x_origin+3,y_origin+4},{22,14}};
     VkInstance instance;
     VK(vkCreateInstance(&(VkInstanceCreateInfo){.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
         .pApplicationInfo = &(VkApplicationInfo){.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO,
@@ -82,25 +118,26 @@ int main(void)
     CHECK(device_info.vendorID == 0x10de && device_info.deviceID == 0x26b1);
     printf("Vulkan device: %s\n", device_info.deviceName);
     const VkPhysicalDeviceLimits *limits = &device_info.limits;
+    if (indexed) CHECK(limits->maxDrawIndexedIndexValue == UINT32_C(0xffffff));
     printf("Vertex outputs=%u fragment inputs=%u color outputs=%u combined outputs=%u layers=%u\n",
         limits->maxVertexOutputComponents, limits->maxFragmentInputComponents,
         limits->maxFragmentOutputAttachments, limits->maxFragmentCombinedOutputResources,
         limits->maxImageArrayLayers);
-    CHECK(limits->maxImageDimension2D >= WIDTH && limits->maxImageArrayLayers == 1);
-    CHECK(limits->maxFramebufferWidth == WIDTH && limits->maxFramebufferHeight == HEIGHT &&
+    CHECK(limits->maxImageDimension2D >= MAX_DIMENSION && limits->maxImageArrayLayers == 1);
+    CHECK(limits->maxFramebufferWidth == MAX_DIMENSION && limits->maxFramebufferHeight == MAX_DIMENSION &&
         limits->maxFramebufferLayers == 1 && limits->maxColorAttachments == 1);
     CHECK(limits->framebufferColorSampleCounts == VK_SAMPLE_COUNT_1_BIT);
-    CHECK(limits->maxViewports == 1 && limits->maxViewportDimensions[0] == WIDTH &&
-        limits->maxViewportDimensions[1] == HEIGHT && limits->viewportBoundsRange[0] == 0 &&
-        limits->viewportBoundsRange[1] == WIDTH);
+    CHECK(limits->maxViewports == 1 && limits->maxViewportDimensions[0] == MAX_DIMENSION &&
+        limits->maxViewportDimensions[1] == MAX_DIMENSION && limits->viewportBoundsRange[0] == 0 &&
+        limits->viewportBoundsRange[1] == MAX_DIMENSION);
     CHECK(limits->maxVertexInputAttributes == 1 && limits->maxVertexInputBindings == 1 &&
         limits->maxVertexInputAttributeOffset == 0 && limits->maxVertexInputBindingStride == sizeof(vertices[0]));
-    CHECK(limits->maxVertexOutputComponents >= 8 && limits->maxFragmentInputComponents >= 4);
+    CHECK(limits->maxVertexOutputComponents == 68 && limits->maxFragmentInputComponents == 64);
     CHECK(limits->maxFragmentOutputAttachments == 1 && limits->maxFragmentCombinedOutputResources == 1 &&
         limits->maxPerStageResources == 1);
     CHECK(limits->lineWidthRange[0] == 1 && limits->lineWidthRange[1] == 1 &&
         limits->lineWidthGranularity == 0);
-    CHECK(limits->subPixelPrecisionBits >= 4 && limits->viewportSubPixelBits >= 4);
+    CHECK(limits->subPixelPrecisionBits == 4 && limits->viewportSubPixelBits == 4);
     CHECK(limits->maxMemoryAllocationCount >= 2 && limits->minMemoryMapAlignment == 64 &&
         limits->bufferImageGranularity == 1 && limits->nonCoherentAtomSize == 1 &&
         limits->discreteQueuePriorities == 1);
@@ -132,22 +169,28 @@ int main(void)
     VkFormatProperties format_info;
     vkGetPhysicalDeviceFormatProperties(physical, format, &format_info);
     CHECK(format_info.linearTilingFeatures ==
-        (VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT | VK_FORMAT_FEATURE_TRANSFER_SRC_BIT) &&
-        !format_info.optimalTilingFeatures && !format_info.bufferFeatures);
+        (VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT | VK_FORMAT_FEATURE_TRANSFER_SRC_BIT));
+    CHECK(!format_info.optimalTilingFeatures && !format_info.bufferFeatures);
     vkGetPhysicalDeviceFormatProperties(physical, VK_FORMAT_R32G32B32A32_SFLOAT, &format_info);
     CHECK(format_info.bufferFeatures == VK_FORMAT_FEATURE_VERTEX_BUFFER_BIT &&
         !format_info.linearTilingFeatures && !format_info.optimalTilingFeatures);
+    const VkImageUsageFlags usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
     VkImageFormatProperties image_info;
     VK(vkGetPhysicalDeviceImageFormatProperties(physical, format, VK_IMAGE_TYPE_2D,
-        VK_IMAGE_TILING_LINEAR, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
-        0, &image_info));
-    CHECK(image_info.maxExtent.width == WIDTH && image_info.maxExtent.height == HEIGHT &&
-        image_info.maxExtent.depth == 1 && image_info.maxMipLevels == 1 && image_info.maxArrayLayers == 1 &&
-        image_info.sampleCounts == VK_SAMPLE_COUNT_1_BIT && image_info.maxResourceSize == 8192);
+        VK_IMAGE_TILING_LINEAR, usage, 0, &image_info));
+    CHECK(image_info.maxExtent.width == MAX_DIMENSION && image_info.maxExtent.height == MAX_DIMENSION &&
+        image_info.maxExtent.depth == 1 && image_info.maxMipLevels == 1 &&
+        image_info.maxArrayLayers == 1 && image_info.sampleCounts == VK_SAMPLE_COUNT_1_BIT &&
+        image_info.maxResourceSize == MAX_DIMENSION * MAX_DIMENSION * 4);
+    CHECK(vkGetPhysicalDeviceImageFormatProperties(physical, format, VK_IMAGE_TYPE_2D,
+        VK_IMAGE_TILING_OPTIMAL, usage, 0, &image_info) == VK_ERROR_FORMAT_NOT_SUPPORTED);
+    CHECK(vkGetPhysicalDeviceImageFormatProperties(physical, format, VK_IMAGE_TYPE_2D,
+        VK_IMAGE_TILING_LINEAR, usage | VK_IMAGE_USAGE_TRANSFER_DST_BIT, 0, &image_info) ==
+        VK_ERROR_FORMAT_NOT_SUPPORTED);
     const VkImageSubresourceRange range = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
     VkImage image;
     VK(vkCreateImage(device, &(VkImageCreateInfo){.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
-        .imageType = VK_IMAGE_TYPE_2D, .format = format, .tiling = VK_IMAGE_TILING_LINEAR, .extent = {WIDTH, HEIGHT, 1},
+        .imageType = VK_IMAGE_TYPE_2D, .format = format, .tiling = VK_IMAGE_TILING_LINEAR, .extent = {width, height, 1},
         .mipLevels = 1, .arrayLayers = 1, .samples = VK_SAMPLE_COUNT_1_BIT,
         .usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT},
         NULL, &image));
@@ -156,13 +199,15 @@ int main(void)
     vkGetImageMemoryRequirements(device, image, &image_req);
     VkBuffer buffer;
     VK(vkCreateBuffer(device, &(VkBufferCreateInfo){.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
-        .size = PIXEL_BYTES,
+        .size = pixel_bytes,
         .usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT}, NULL, &buffer));
     vkGetBufferMemoryRequirements(device, buffer, &req);
     const VkDeviceSize buffer_offset = (image_req.size + req.alignment - 1) &
         ~(req.alignment - 1);
+    const VkDeviceSize image_pitch = (width * 4 + 255u) & ~255u;
+    const VkDeviceSize expected_image_size = (image_pitch * height + 4095u) & ~(VkDeviceSize)4095u;
     CHECK(image_req.alignment == 4096 && req.alignment == 4096 &&
-        image_req.size == image_info.maxResourceSize && buffer_offset % limits->bufferImageGranularity == 0);
+        image_req.size == expected_image_size && buffer_offset % limits->bufferImageGranularity == 0);
     req.size += buffer_offset;
     req.memoryTypeBits &= image_req.memoryTypeBits;
     VkDeviceMemory shared_memory = allocate(device, physical, req,
@@ -176,9 +221,12 @@ int main(void)
         NULL, &view));
     void *mapped;
     VK(vkMapMemory(device, shared_memory, buffer_offset, VK_WHOLE_SIZE, 0, &mapped));
+    const uint32_t indices32[] = {1, 1, 4, 2, 3, 7, 5, 6};
     VkBuffer vertex;
     VK(vkCreateBuffer(device, &(VkBufferCreateInfo){.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
-        .size = sizeof(vertices), .usage = VK_BUFFER_USAGE_VERTEX_BUFFER_BIT}, NULL, &vertex));
+        .size = short_vertex ? 15 : sizeof(vertices) + (shared_index ? sizeof(indices32) : 0),
+        .usage = VK_BUFFER_USAGE_VERTEX_BUFFER_BIT |
+            (shared_index ? VK_BUFFER_USAGE_INDEX_BUFFER_BIT : 0)}, NULL, &vertex));
     vkGetBufferMemoryRequirements(device, vertex, &req);
     VkDeviceMemory vertex_memory = allocate(device, physical, req,
         VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
@@ -187,10 +235,42 @@ int main(void)
     VK(vkMapMemory(device, vertex_memory, 0, VK_WHOLE_SIZE, 0, &vertex_data));
     CHECK(((uintptr_t)vertex_data % limits->minMemoryMapAlignment) == 0 &&
         (((uintptr_t)mapped - buffer_offset) % limits->minMemoryMapAlignment) == 0);
-    memcpy(vertex_data, vertices, sizeof(vertices));
+    memcpy(vertex_data, vertices, short_vertex ? 15 : sizeof(vertices));
+    if (shared_index)
+        memcpy((unsigned char *)vertex_data + sizeof(vertices), indices32, sizeof(indices32));
     vkUnmapMemory(device, vertex_memory);
 
+    VkBuffer index = VK_NULL_HANDLE;
+    VkDeviceMemory index_memory = VK_NULL_HANDLE;
+    const uint16_t indices16[] = {0, 0, 2, 0, 1, 5, 3, 4};
+    if (shared_index) index = vertex;
+    else if (indexed) {
+        const size_t bytes = indexed16 ? sizeof(indices16) : sizeof(indices32);
+        VK(vkCreateBuffer(device, &(VkBufferCreateInfo){.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+            .size = bytes, .usage = VK_BUFFER_USAGE_INDEX_BUFFER_BIT}, NULL, &index));
+        vkGetBufferMemoryRequirements(device, index, &req);
+        index_memory = allocate(device, physical, req,
+            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+        VK(vkBindBufferMemory(device, index, index_memory, 0));
+        void *data;
+        VK(vkMapMemory(device, index_memory, 0, VK_WHOLE_SIZE, 0, &data));
+        memcpy(data, indexed16 ? (const void *)indices16 : (const void *)indices32, bytes);
+        vkUnmapMemory(device, index_memory);
+    }
+
     VkRenderPass pass, framebuffer_pass;
+    const VkSubpassDependency pass_dependencies[] = {
+        {.srcSubpass = 0, .dstSubpass = VK_SUBPASS_EXTERNAL,
+         .srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+         .dstStageMask = VK_PIPELINE_STAGE_TRANSFER_BIT,
+         .srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+         .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT},
+        {.srcSubpass = VK_SUBPASS_EXTERNAL, .dstSubpass = 0,
+         .srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+         .dstStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+         .srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+         .dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT},
+    };
     const VkRenderPassCreateInfo pass_info = {
         .sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO,
         .attachmentCount = 1, .pAttachments = &(VkAttachmentDescription){
@@ -202,21 +282,26 @@ int main(void)
         .subpassCount = 1, .pSubpasses = &(VkSubpassDescription){
             .pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS, .colorAttachmentCount = 1,
             .pColorAttachments = &(VkAttachmentReference){0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL}},
-        .dependencyCount = 1, .pDependencies = &(VkSubpassDependency){
-            .srcSubpass = 0, .dstSubpass = VK_SUBPASS_EXTERNAL,
-            .srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
-            .dstStageMask = VK_PIPELINE_STAGE_TRANSFER_BIT,
-            .srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
-            .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT},
+        .dependencyCount = multipass ? 2 : 1, .pDependencies = pass_dependencies,
     };
     VK(vkCreateRenderPass(device, &pass_info, NULL, &pass));
     VK(vkCreateRenderPass(device, &pass_info, NULL, &framebuffer_pass));
     VkFramebuffer framebuffer;
     VK(vkCreateFramebuffer(device, &(VkFramebufferCreateInfo){
         .sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO, .renderPass = framebuffer_pass,
-        .attachmentCount = 1, .pAttachments = &view, .width = WIDTH, .height = HEIGHT, .layers = 1,
+        .attachmentCount = 1, .pAttachments = &view, .width = width, .height = height, .layers = 1,
     }, NULL, &framebuffer));
     vkDestroyRenderPass(device, framebuffer_pass, NULL);
+
+    VkRenderPass load_pass = VK_NULL_HANDLE;
+    if (multipass) {
+        VkAttachmentDescription attachment = *pass_info.pAttachments;
+        attachment.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+        attachment.initialLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+        VkRenderPassCreateInfo load_info = pass_info;
+        load_info.pAttachments = &attachment;
+        VK(vkCreateRenderPass(device, &load_info, NULL, &load_pass));
+    }
 
     VkShaderModule vs = shader(device, "vertex.spv"), fs = shader(device, "fragment.spv");
     const VkPipelineShaderStageCreateInfo stages[] = {
@@ -229,7 +314,7 @@ int main(void)
     VK(vkCreatePipelineLayout(device, &(VkPipelineLayoutCreateInfo){
         .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO}, NULL, &layout));
     VkPipeline pipeline;
-    VK(vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1, &(VkGraphicsPipelineCreateInfo){
+    VkGraphicsPipelineCreateInfo pipeline_info = {
         .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, .layout = layout,
         .renderPass = pass, .basePipelineIndex = -1,
         .stageCount = 2, .pStages = stages,
@@ -243,8 +328,12 @@ int main(void)
             .topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST},
         .pViewportState = &(VkPipelineViewportStateCreateInfo){
             .sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO,
-            .viewportCount = 1, .pViewports = &(VkViewport){2,3,24,16,0,1},
-            .scissorCount = 1, .pScissors = &(VkRect2D){{3,4},{22,14}}},
+            .viewportCount = 1, .pViewports = dynamic ? NULL : &viewport,
+            .scissorCount = 1, .pScissors = dynamic ? NULL : &scissor},
+        .pDynamicState = dynamic ? &(VkPipelineDynamicStateCreateInfo){
+            .sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO,
+            .dynamicStateCount = 2,
+            .pDynamicStates = (const VkDynamicState[]){VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR}} : NULL,
         .pRasterizationState = &(VkPipelineRasterizationStateCreateInfo){
             .sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO, .lineWidth = 1},
         .pMultisampleState = &(VkPipelineMultisampleStateCreateInfo){
@@ -253,7 +342,31 @@ int main(void)
         .pColorBlendState = &(VkPipelineColorBlendStateCreateInfo){
             .sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO, .attachmentCount = 1,
             .pAttachments = &(VkPipelineColorBlendAttachmentState){.colorWriteMask = 15}},
-    }, NULL, &pipeline));
+    };
+    VK(vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1, &pipeline_info, NULL, &pipeline));
+    VkPipeline second = VK_NULL_HANDLE;
+    if (multipass) {
+        VkGraphicsPipelineCreateInfo second_info = pipeline_info;
+        second_info.renderPass = load_pass;
+        second_info.pDynamicState = NULL;
+        VkPipelineViewportStateCreateInfo static_viewport = *pipeline_info.pViewportState;
+        static_viewport.pViewports = &viewport;
+        static_viewport.pScissors = &scissor;
+        second_info.pViewportState = &static_viewport;
+        VK(vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1, &second_info, NULL, &second));
+    }
+    VkPipeline mixed = VK_NULL_HANDLE;
+    if (mixed_viewport || mixed_scissor) {
+        VkPipelineViewportStateCreateInfo viewport_state = *pipeline_info.pViewportState;
+        viewport_state.pViewports = mixed_viewport ? NULL : &viewport;
+        viewport_state.pScissors = mixed_scissor ? NULL : &scissor;
+        const VkDynamicState component = mixed_viewport ? VK_DYNAMIC_STATE_VIEWPORT : VK_DYNAMIC_STATE_SCISSOR;
+        pipeline_info.pViewportState = &viewport_state;
+        pipeline_info.pDynamicState = &(VkPipelineDynamicStateCreateInfo){
+            .sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO,
+            .dynamicStateCount = 1, .pDynamicStates = &component};
+        VK(vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1, &pipeline_info, NULL, &mixed));
+    }
     VkCommandPool pool;
     VK(vkCreateCommandPool(device, &(VkCommandPoolCreateInfo){.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
         .queueFamilyIndex = family}, NULL, &pool));
@@ -263,30 +376,105 @@ int main(void)
         .commandBufferCount = 1}, &cmd));
     VK(vkBeginCommandBuffer(cmd, &(VkCommandBufferBeginInfo){.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO}));
     vkCmdBeginRenderPass(cmd, &(VkRenderPassBeginInfo){.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
-        .renderPass = pass, .framebuffer = framebuffer, .renderArea = {{0,0},{WIDTH,HEIGHT}},
+        .renderPass = pass, .framebuffer = framebuffer, .renderArea = {{0,0},{width,height}},
         .clearValueCount = 1, .pClearValues = &(VkClearValue){.color.float32 = {1,0,1,1}}},
         VK_SUBPASS_CONTENTS_INLINE);
-    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
     vkCmdBindVertexBuffers(cmd, 0, 1, &vertex, (const VkDeviceSize[]){0});
-    vkCmdDraw(cmd, 3, 1, 0, 0);
+    if (dynamic) {
+        vkCmdSetViewport(cmd, 0, 1, &viewport);
+        vkCmdSetScissor(cmd, 0, 1, &scissor);
+    }
+    if (mixed) vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, mixed);
+    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
+    if (!stale && mixed_viewport) vkCmdSetScissor(cmd, 0, 1, &scissor);
+    if (!stale && mixed_scissor) vkCmdSetViewport(cmd, 0, 1, &viewport);
+    if (indexed) {
+        const unsigned element = indexed16 ? 2 : 4;
+        const int32_t base = indexed16 ? 1 : -1;
+        CHECK(vkGetInstanceProcAddr(instance, "vkCmdBindIndexBuffer") &&
+            vkGetInstanceProcAddr(instance, "vkCmdDrawIndexed"));
+        PFN_vkCmdBindIndexBuffer bind_index = (PFN_vkCmdBindIndexBuffer)
+            vkGetDeviceProcAddr(device, "vkCmdBindIndexBuffer");
+        PFN_vkCmdDrawIndexed draw_indexed = (PFN_vkCmdDrawIndexed)
+            vkGetDeviceProcAddr(device, "vkCmdDrawIndexed");
+        CHECK(bind_index && draw_indexed);
+        printf("draw indexBits=%u indexCount=6 bindOffset=%u firstIndex=1 vertexOffset=%d firstInstance=%u\n",
+            element * 8, element, base, first_instance);
+        const VkDeviceSize index_offset = element + (shared_index ? sizeof(vertices) : 0);
+        printf("actualIndexOffset=%llu shared=%d\n", (unsigned long long)index_offset, shared_index);
+        bind_index(cmd, index, index_offset, indexed16 ? VK_INDEX_TYPE_UINT16 : VK_INDEX_TYPE_UINT32);
+        draw_indexed(cmd, 6, 1, 1, base, first_instance);
+        draw_indexed(cmd, 6, 0, 1, base, 0);
+    } else if (multipass) {
+        vkCmdDraw(cmd, 3, 1, 1, 0);
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, second);
+        vkCmdDraw(cmd, 3, 1, 4, 0);
+    } else {
+        printf("draw dynamic=%d vertexCount=%d instanceCount=%d firstVertex=1\n",
+            dynamic, dynamic ? 6 : 3, dynamic ? 2 : 1);
+        vkCmdDraw(cmd, dynamic ? 6 : 3, dynamic ? 2 : 1, 1, 0);
+    }
     vkCmdEndRenderPass(cmd);
+    if (multipass) {
+        CHECK(vkGetInstanceProcAddr(instance, "vkCmdClearAttachments"));
+        PFN_vkCmdClearAttachments clear_attachments = (PFN_vkCmdClearAttachments)
+            vkGetDeviceProcAddr(device, "vkCmdClearAttachments");
+        CHECK(clear_attachments);
+        vkCmdBeginRenderPass(cmd, &(VkRenderPassBeginInfo){
+            .sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
+            .renderPass = load_pass, .framebuffer = framebuffer,
+            .renderArea = {{1,1},{width-1,height-1}}},
+            VK_SUBPASS_CONTENTS_INLINE);
+        const VkClearRect rects[] = {{{{2,3},{3,2}}, 0, 1}, {{{8,9},{1,1}}, 0, 1}};
+        clear_attachments(cmd, 1, &(VkClearAttachment){
+            .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT, .colorAttachment = 0,
+            .clearValue.color.float32 = {0,0,1,1}},
+            2, rects);
+        vkCmdEndRenderPass(cmd);
+    }
     vkCmdCopyImageToBuffer(cmd, image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, buffer, 1,
         &(VkBufferImageCopy){.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
-            .imageExtent = {WIDTH, HEIGHT, 1}});
+            .imageExtent = {width, height, 1}});
     vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT,
         0, 1, &(VkMemoryBarrier){.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
             .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT, .dstAccessMask = VK_ACCESS_HOST_READ_BIT},
         0, NULL, 0, NULL);
-    VK(vkEndCommandBuffer(cmd));
-    VkFence fence;
-    VK(vkCreateFence(device, &(VkFenceCreateInfo){.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO}, NULL, &fence));
-    VK(vkQueueSubmit(queue, 1, &(VkSubmitInfo){.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
-        .commandBufferCount = 1, .pCommandBuffers = &cmd}, fence));
-    VK(vkWaitForFences(device, 1, &fence, VK_TRUE, UINT64_C(5000000000)));
-    check_pixels(mapped);
+    if (stale || short_vertex) {
+        // Deliberate valid-usage violation. The static bind invalidates just
+        // one component; the recorder must catch its missing setter.
+        const VkResult end = vkEndCommandBuffer(cmd);
+        printf("Expected recording rejection %s vkEndCommandBuffer=%d\n", mode, end);
+        CHECK(end == VK_ERROR_INITIALIZATION_FAILED);
+    } else {
+        VK(vkEndCommandBuffer(cmd));
+        VkFence fence;
+        VK(vkCreateFence(device, &(VkFenceCreateInfo){.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO}, NULL, &fence));
+        VK(vkQueueSubmit(queue, 1, &(VkSubmitInfo){.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+            .commandBufferCount = 1, .pCommandBuffers = &cmd}, fence));
+        VK(vkWaitForFences(device, 1, &fence, VK_TRUE, UINT64_C(5000000000)));
+        if (tiny_static || tiny_dynamic) {
+            const unsigned char magenta[] = {255,0,255,255};
+            pixel(mapped, 0, 0, magenta, 0);
+            pixel(mapped, x_origin + 18, y_origin + 7, magenta, 0);
+            pixel(mapped, x_origin + 6, y_origin + 14, magenta, 0);
+        } else {
+            check_pixels(mapped, dynamic);
+            if (multipass) {
+                const unsigned char blue[] = {0,0,255,255}, magenta[] = {255,0,255,255};
+                pixel(mapped, 2, 3, blue, 0);
+                pixel(mapped, 4, 4, blue, 0);
+                pixel(mapped, 8, 9, blue, 0);
+                pixel(mapped, 1, 3, magenta, 0);
+                pixel(mapped, 5, 4, magenta, 0);
+                pixel(mapped, 2, 5, magenta, 0);
+            }
+        }
 
-    vkDestroyFence(device, fence, NULL);
+        vkDestroyFence(device, fence, NULL);
+    }
     vkDestroyCommandPool(device, pool, NULL);
+    vkDestroyPipeline(device, second, NULL);
+    vkDestroyPipeline(device, mixed, NULL);
     vkDestroyPipeline(device, pipeline, NULL);
     vkDestroyPipelineLayout(device, layout, NULL);
     vkDestroyShaderModule(device, fs, NULL);
@@ -295,7 +483,12 @@ int main(void)
     vkDestroyBuffer(device, buffer, NULL);
     vkDestroyBuffer(device, vertex, NULL);
     vkFreeMemory(device, vertex_memory, NULL);
+    if (indexed && !shared_index) {
+        vkDestroyBuffer(device, index, NULL);
+        vkFreeMemory(device, index_memory, NULL);
+    }
     vkDestroyFramebuffer(device, framebuffer, NULL);
+    vkDestroyRenderPass(device, load_pass, NULL);
     vkDestroyRenderPass(device, pass, NULL);
     vkDestroyImageView(device, view, NULL);
     vkDestroyImage(device, image, NULL);

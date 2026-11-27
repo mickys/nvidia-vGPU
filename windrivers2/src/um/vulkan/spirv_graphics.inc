@@ -5,8 +5,45 @@ static uint32_t graphics_float_bits(float value)
     return bits;
 }
 
+static bool graphics_viewport_axis(float origin, float size, uint32_t limit)
+{
+    // Subtract the larger operand from the bound. This also catches an
+    // arbitrarily small positive operand when the larger equals the bound.
+    return origin >= 0 && size > 0 &&
+        double(std::min(origin, size)) <= double(limit) - std::max(origin, size);
+}
+
+static bool graphics_viewport(const VkViewport &vp, VkExtent3D extent, osvgpu_spirv_draw &state)
+{
+    // The reported viewport coordinate bound is shared by both axes.
+    if (vp.width > extent.width || vp.height > extent.height ||
+        !graphics_viewport_axis(vp.x, vp.width, extent.width) ||
+        !graphics_viewport_axis(vp.y, vp.height, extent.width) ||
+        vp.minDepth != 0 || vp.maxDepth != 1)
+        return false;
+    state.scale[0] = graphics_float_bits(vp.width / 2);
+    state.scale[1] = graphics_float_bits(vp.height / 2);
+    state.scale[2] = graphics_float_bits(1);
+    state.offset[0] = graphics_float_bits(vp.x + vp.width / 2);
+    state.offset[1] = graphics_float_bits(vp.y + vp.height / 2);
+    return true;
+}
+
+static bool graphics_scissor(const VkRect2D &sc, osvgpu_spirv_draw &state)
+{
+    const auto right = uint64_t(sc.offset.x) + sc.extent.width;
+    const auto bottom = uint64_t(sc.offset.y) + sc.extent.height;
+    if (sc.offset.x < 0 || sc.offset.y < 0 || right > INT32_MAX || bottom > INT32_MAX)
+        return false;
+    state.scissor[0] = sc.offset.x;
+    state.scissor[1] = sc.offset.y;
+    state.scissor[2] = static_cast<int32_t>(right);
+    state.scissor[3] = static_cast<int32_t>(bottom);
+    return true;
+}
+
 static bool graphics_pipeline_state(const VkGraphicsPipelineCreateInfo &info,
-    osvgpu_wddm_spirv_draw &packet)
+    bool extended, osvgpu_wddm_spirv_draw &packet, bool &dynamic_viewport, bool &dynamic_scissor)
 {
     const auto *v = info.pVertexInputState;
     const auto *i = info.pInputAssemblyState;
@@ -15,7 +52,7 @@ static bool graphics_pipeline_state(const VkGraphicsPipelineCreateInfo &info,
     const auto *m = info.pMultisampleState;
     const auto *b = info.pColorBlendState;
     if (info.pNext || info.flags || info.stageCount != 2 || info.subpass ||
-        info.pDynamicState || info.pDepthStencilState || info.pTessellationState ||
+        info.pDepthStencilState || info.pTessellationState ||
         !v || v->pNext || v->flags || v->vertexBindingDescriptionCount != 1 ||
         v->vertexAttributeDescriptionCount != 1 || !i || i->pNext || i->flags ||
         i->topology != VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST || i->primitiveRestartEnable ||
@@ -30,26 +67,37 @@ static bool graphics_pipeline_state(const VkGraphicsPipelineCreateInfo &info,
         return false;
     const auto &binding = v->pVertexBindingDescriptions[0];
     const auto &attr = v->pVertexAttributeDescriptions[0];
-    const auto &vp = p->pViewports[0];
-    const auto &sc = p->pScissors[0];
     if (binding.binding || binding.stride != 16 || binding.inputRate != VK_VERTEX_INPUT_RATE_VERTEX ||
-        attr.binding || attr.location || attr.offset || attr.format != VK_FORMAT_R32G32B32A32_SFLOAT ||
-        !(vp.x >= 0 && vp.y >= 0 && vp.width > 0 && vp.height > 0 &&
-          vp.x + vp.width <= 32 && vp.y + vp.height <= 24) ||
-        vp.minDepth != 0 || vp.maxDepth != 1 || sc.offset.x < 0 || sc.offset.y < 0 ||
-        uint64_t(sc.offset.x) + sc.extent.width > 32 || uint64_t(sc.offset.y) + sc.extent.height > 24 ||
-        !sc.extent.width || !sc.extent.height)
+        attr.binding || attr.location || attr.offset || attr.format != VK_FORMAT_R32G32B32A32_SFLOAT)
         return false;
-    packet.state.scale[0] = graphics_float_bits(vp.width / 2);
-    packet.state.scale[1] = graphics_float_bits(vp.height / 2);
-    packet.state.scale[2] = graphics_float_bits(1);
-    packet.state.offset[0] = graphics_float_bits(vp.x + vp.width / 2);
-    packet.state.offset[1] = graphics_float_bits(vp.y + vp.height / 2);
-    packet.state.scissor[0] = sc.offset.x;
-    packet.state.scissor[1] = sc.offset.y;
-    packet.state.scissor[2] = sc.offset.x + sc.extent.width;
-    packet.state.scissor[3] = sc.offset.y + sc.extent.height;
-    packet.state.vertex_count = 3;
+    const auto extent = graphics_max_extent(extended);
+    if (const auto *dynamic = info.pDynamicState) {
+        if (!extended) return false;
+        if (dynamic->pNext || dynamic->flags || dynamic->dynamicStateCount > 2 ||
+            (dynamic->dynamicStateCount && !dynamic->pDynamicStates))
+            return false;
+        for (uint32_t i = 0; i < dynamic->dynamicStateCount; ++i) {
+            switch (dynamic->pDynamicStates[i]) {
+            case VK_DYNAMIC_STATE_VIEWPORT:
+                if (dynamic_viewport) return false;
+                dynamic_viewport = true;
+                break;
+            case VK_DYNAMIC_STATE_SCISSOR:
+                if (dynamic_scissor) return false;
+                dynamic_scissor = true;
+                break;
+            default: return false;
+            }
+        }
+    }
+    if ((!dynamic_viewport && (!p->pViewports || !graphics_viewport(p->pViewports[0], extent, packet.state))) ||
+        (!dynamic_scissor && (!p->pScissors || !graphics_scissor(p->pScissors[0], packet.state))))
+        return false;
+    if (!extended && (packet.state.scissor[2] > static_cast<int32_t>(extent.width) ||
+        packet.state.scissor[3] > static_cast<int32_t>(extent.height) ||
+        packet.state.scissor[0] == packet.state.scissor[2] ||
+        packet.state.scissor[1] == packet.state.scissor[3]))
+        return false;
     packet.state.stride = 16;
     return true;
 }
@@ -104,7 +152,9 @@ static VkResult create_spirv_pipeline(VkDevice device, VkPipelineCache cache,
     const VkGraphicsPipelineCreateInfo &info, const VkAllocationCallbacks *allocator, VkPipeline *out)
 {
     osvgpu_wddm_spirv_draw packet{};
-    if (!info.pStages || !graphics_pipeline_state(info, packet))
+    bool dynamic_viewport = false, dynamic_scissor = false;
+    if (!info.pStages || !graphics_pipeline_state(info, device->transfer->backend.spirv_extended,
+            packet, dynamic_viewport, dynamic_scissor))
         return VK_ERROR_FEATURE_NOT_PRESENT;
     osvgpu_spirv_request requests[2]{};
     AcquireSRWLockShared(&device->sync_lock);
@@ -162,6 +212,8 @@ static VkResult create_spirv_pipeline(VkDevice device, VkPipelineCache cache,
         return result;
     }
     pipeline->draw_packet = packet;
+    pipeline->dynamic_viewport = dynamic_viewport;
+    pipeline->dynamic_scissor = dynamic_scissor;
     AcquireSRWLockExclusive(&device->sync_lock);
     pipeline->next = device->pipelines;
     device->pipelines = pipeline;
@@ -200,24 +252,41 @@ static VkImage find_graphics_image(VkDevice device, const VkRecordedCommand &com
     return VK_NULL_HANDLE;
 }
 
+static bool graphics_rect_inside(const VkRect2D &rect, uint32_t width, uint32_t height)
+{
+    return rect.offset.x >= 0 && rect.offset.y >= 0 &&
+        rect.extent.width && rect.extent.height &&
+        uint64_t(rect.offset.x) + rect.extent.width <= width &&
+        uint64_t(rect.offset.y) + rect.extent.height <= height;
+}
+
 // Caller holds sync_lock.
 static VkImage render_pass_target(VkDevice device, const VkRenderPassBeginInfo &info,
-    uint64_t &framebuffer_id)
+    uint64_t &framebuffer_id, VkAttachmentDescription &attachment, bool attachment_work)
 {
     auto pass = find_render_pass(device, info.renderPass);
     if (!single_rgba8_subpass(pass)) return VK_NULL_HANDLE;
-    const auto &attachment = pass->attachments[0];
-    if (attachment.loadOp != VK_ATTACHMENT_LOAD_OP_CLEAR ||
-        attachment.storeOp != VK_ATTACHMENT_STORE_OP_STORE ||
-        attachment.initialLayout != VK_IMAGE_LAYOUT_UNDEFINED ||
-        attachment.finalLayout != VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL ||
-        pass->subpasses[0].colors[0].layout != VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL)
+    attachment = pass->attachments[0];
+    const bool clear = attachment.loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR;
+    const bool load = attachment_work && attachment.loadOp == VK_ATTACHMENT_LOAD_OP_LOAD;
+    const auto color_layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+    if ((!clear && !load) || attachment.storeOp != VK_ATTACHMENT_STORE_OP_STORE ||
+        (attachment.initialLayout != VK_IMAGE_LAYOUT_UNDEFINED &&
+            (!attachment_work || (attachment.initialLayout != color_layout &&
+                attachment.initialLayout != VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL))) ||
+        (load && attachment.initialLayout == VK_IMAGE_LAYOUT_UNDEFINED) ||
+        (attachment.finalLayout != VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL &&
+            (!attachment_work || attachment.finalLayout != color_layout)) ||
+        pass->subpasses[0].colors[0].layout != color_layout)
         return VK_NULL_HANDLE;
     for (auto *framebuffer = device->framebuffers; framebuffer; framebuffer = framebuffer->next) {
         if (framebuffer != info.framebuffer) continue;
         if (!framebuffer->single_rgba8_id || framebuffer->layers != 1 ||
-            framebuffer->width != info.renderArea.extent.width ||
-            framebuffer->height != info.renderArea.extent.height) return VK_NULL_HANDLE;
+            (attachment_work ?
+                !graphics_rect_inside(info.renderArea, framebuffer->width, framebuffer->height) :
+                (info.renderArea.offset.x || info.renderArea.offset.y ||
+                 framebuffer->width != info.renderArea.extent.width ||
+                 framebuffer->height != info.renderArea.extent.height))) return VK_NULL_HANDLE;
         const auto view = find_live_image_view(device, framebuffer->attachments[0]);
         if (!view || view->type != VK_IMAGE_VIEW_TYPE_2D) return VK_NULL_HANDLE;
         auto image = view->image;
@@ -231,28 +300,9 @@ static VkImage render_pass_target(VkDevice device, const VkRenderPassBeginInfo &
     return VK_NULL_HANDLE;
 }
 
-static VKAPI_ATTR void VKAPI_CALL cmd_begin_render_pass(VkCommandBuffer buffer,
-    const VkRenderPassBeginInfo *info, VkSubpassContents contents)
+static bool attachment_work_enabled(VkDevice device)
 {
-    if (!command_buffer_recording(buffer)) return;
-    if (!graphics_enabled(buffer->owner) || buffer->graphics_target || !info || info->pNext ||
-        info->sType != VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO ||
-        contents != VK_SUBPASS_CONTENTS_INLINE || info->renderArea.offset.x ||
-        info->renderArea.offset.y || !info->clearValueCount || !info->pClearValues) {
-        buffer->bad_command = true;
-        return;
-    }
-    AcquireSRWLockShared(&buffer->owner->sync_lock);
-    const auto image = render_pass_target(buffer->owner, *info, buffer->graphics_framebuffer);
-    if (image) buffer->graphics_target = image->graphics_id;
-    ReleaseSRWLockShared(&buffer->owner->sync_lock);
-    if (!buffer->graphics_target) {
-        buffer->bad_command = true;
-        return;
-    }
-    for (unsigned i = 0; i < 4; ++i)
-        buffer->graphics_clear[i] = graphics_float_bits(info->pClearValues[0].color.float32[i]);
-    buffer->graphics_drew = false;
+    return graphics_enabled(device) && device->transfer->backend.spirv_attachment_work;
 }
 
 static VkRecordedCommand *record_render_pass_work(VkCommandBuffer buffer)
@@ -266,10 +316,94 @@ static VkRecordedCommand *record_render_pass_work(VkCommandBuffer buffer)
     return command;
 }
 
+static void record_attachment_layout(VkCommandBuffer buffer, VkImageLayout old_layout,
+    VkImageLayout new_layout)
+{
+    auto *command = record_render_pass_work(buffer);
+    if (!command) return;
+    command->draw_layout_transition = true;
+    command->draw_old_layout = old_layout;
+    command->draw_new_layout = new_layout;
+}
+
+static void record_attachment_clear(VkCommandBuffer buffer, const VkRect2D &rect,
+    const VkClearColorValue &color)
+{
+    auto *command = record_render_pass_work(buffer);
+    if (!command) return;
+    graphics_scissor(rect, command->draw_state);
+    for (unsigned i = 0; i < 4; ++i)
+        command->draw_clear[i] = graphics_float_bits(color.float32[i]);
+}
+
+static VKAPI_ATTR void VKAPI_CALL cmd_begin_render_pass(VkCommandBuffer buffer,
+    const VkRenderPassBeginInfo *info, VkSubpassContents contents)
+{
+    if (!command_buffer_recording(buffer)) return;
+    if (!graphics_enabled(buffer->owner) || buffer->graphics_target || !info || info->pNext ||
+        info->sType != VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO ||
+        contents != VK_SUBPASS_CONTENTS_INLINE) {
+        buffer->bad_command = true;
+        return;
+    }
+    const bool attachment_work = attachment_work_enabled(buffer->owner);
+    VkAttachmentDescription attachment{};
+    AcquireSRWLockShared(&buffer->owner->sync_lock);
+    const auto image = render_pass_target(buffer->owner, *info, buffer->graphics_framebuffer,
+        attachment, attachment_work);
+    const bool clear = attachment.loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR;
+    if (image && (!clear || (info->clearValueCount && info->pClearValues)))
+        buffer->graphics_target = image->graphics_id;
+    ReleaseSRWLockShared(&buffer->owner->sync_lock);
+    if (!buffer->graphics_target) {
+        buffer->bad_command = true;
+        return;
+    }
+    buffer->graphics_render_area = info->renderArea;
+    buffer->graphics_drew = false;
+    if (attachment_work) {
+        buffer->graphics_final_layout = attachment.finalLayout;
+        record_attachment_layout(buffer, attachment.initialLayout, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+        if (clear) record_attachment_clear(buffer, info->renderArea, info->pClearValues[0].color);
+    } else {
+        for (unsigned i = 0; i < 4; ++i)
+            buffer->graphics_clear[i] = graphics_float_bits(info->pClearValues[0].color.float32[i]);
+    }
+}
+
+static VKAPI_ATTR void VKAPI_CALL cmd_clear_attachments(VkCommandBuffer buffer,
+    uint32_t attachment_count, const VkClearAttachment *attachments,
+    uint32_t rect_count, const VkClearRect *rects)
+{
+    if (!command_buffer_recording(buffer)) return;
+    if (!attachment_work_enabled(buffer->owner) || !buffer->graphics_target ||
+        attachment_count != 1 || !attachments || !rect_count || !rects ||
+        attachments[0].aspectMask != VK_IMAGE_ASPECT_COLOR_BIT || attachments[0].colorAttachment) {
+        buffer->bad_command = true;
+        return;
+    }
+    const auto &area = buffer->graphics_render_area;
+    for (uint32_t i = 0; i < rect_count; ++i) {
+        const auto &rect = rects[i];
+        if (rect.baseArrayLayer || rect.layerCount != 1 ||
+            rect.rect.offset.x < area.offset.x || rect.rect.offset.y < area.offset.y ||
+            !graphics_rect_inside({{rect.rect.offset.x - area.offset.x,
+                rect.rect.offset.y - area.offset.y}, rect.rect.extent},
+                area.extent.width, area.extent.height)) {
+            buffer->bad_command = true;
+            return;
+        }
+    }
+    for (uint32_t i = 0; i < rect_count; ++i)
+        record_attachment_clear(buffer, rects[i].rect, attachments[0].clearValue.color);
+}
+
 static VKAPI_ATTR void VKAPI_CALL cmd_end_render_pass(VkCommandBuffer buffer)
 {
     if (!command_buffer_recording(buffer)) return;
     if (!buffer->graphics_target) buffer->bad_command = true;
+    else if (attachment_work_enabled(buffer->owner))
+        record_attachment_layout(buffer, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, buffer->graphics_final_layout);
     else if (!buffer->graphics_drew) record_render_pass_work(buffer);
     buffer->graphics_target = 0;
 }
@@ -278,8 +412,8 @@ static VKAPI_ATTR void VKAPI_CALL cmd_bind_vertex_buffers(VkCommandBuffer buffer
     uint32_t first, uint32_t count, const VkBuffer *vertices, const VkDeviceSize *offsets)
 {
     if (!command_buffer_recording(buffer)) return;
-    if (first || count != 1 || !vertices[0] || offsets[0] ||
-        vertices[0]->owner != buffer->owner || vertices[0]->size != 48 ||
+    if (first || count != 1 || !vertices || !offsets || !vertices[0] || offsets[0] ||
+        vertices[0]->owner != buffer->owner ||
         !(vertices[0]->usage & VK_BUFFER_USAGE_VERTEX_BUFFER_BIT)) {
         buffer->bad_command = true;
         return;
@@ -287,29 +421,114 @@ static VKAPI_ATTR void VKAPI_CALL cmd_bind_vertex_buffers(VkCommandBuffer buffer
     buffer->graphics_vertices = vertices[0];
 }
 
-static VKAPI_ATTR void VKAPI_CALL cmd_draw(VkCommandBuffer buffer,
-    uint32_t vertices, uint32_t instances, uint32_t first, uint32_t first_instance)
+static void record_graphics_draw(VkCommandBuffer buffer, uint32_t vertices,
+    uint32_t instances, uint32_t first, uint32_t first_instance,
+    VkBuffer indices, int32_t vertex_offset)
 {
     if (!command_buffer_recording(buffer)) return;
+    if (!vertices || !instances) return;
     VkPipeline pipeline = nullptr;
     for (auto *item = buffer->commands; item; item = item->next)
         if (item->type == osvgpu_recorded_command_type::bind_pipeline &&
             item->bind_point == VK_PIPELINE_BIND_POINT_GRAPHICS) pipeline = item->pipeline;
-    if (!buffer->graphics_target || buffer->graphics_drew || !buffer->graphics_vertices ||
-        !pipeline || vertices != 3 || instances != 1 || first || first_instance) {
+    // The command buffer is externally synchronized for this private stream.
+    const bool extended = buffer->owner->transfer->backend.spirv_extended;
+    const uint64_t end = uint64_t(first) + vertices;
+    // This pipeline profile accepts only per-vertex input and uses the
+    // resource-free compiler export, which does not expose InstanceIndex.
+    if (!buffer->graphics_target ||
+        (buffer->graphics_drew && !attachment_work_enabled(buffer->owner)) || !buffer->graphics_vertices ||
+        buffer->graphics_vertices->size < 16 || !pipeline ||
+        (!extended && (indices || first || first_instance || vertices != 3 || instances != 1)) ||
+        (indices ? buffer->graphics_index_offset + end * buffer->graphics_index_element_bytes > indices->size
+                 : end * 16 > buffer->graphics_vertices->size)) {
         buffer->bad_command = true;
         return;
     }
+    auto state = pipeline->draw_packet.state;
+    const auto *dynamic = buffer->dynamic_state;
+    if ((pipeline->dynamic_viewport &&
+            (!dynamic || !(dynamic->viewport_mask & 1) || !graphics_viewport(dynamic->viewports[0], graphics_max_extent(extended), state))) ||
+        (pipeline->dynamic_scissor &&
+            (!dynamic || !(dynamic->scissor_mask & 1) || !graphics_scissor(dynamic->scissors[0], state)))) {
+        buffer->bad_command = true;
+        return;
+    }
+    if (attachment_work_enabled(buffer->owner)) {
+        osvgpu_spirv_draw area{};
+        graphics_scissor(buffer->graphics_render_area, area);
+        state.scissor[0] = std::max(state.scissor[0], area.scissor[0]);
+        state.scissor[1] = std::max(state.scissor[1], area.scissor[1]);
+        state.scissor[2] = std::min(state.scissor[2], area.scissor[2]);
+        state.scissor[3] = std::min(state.scissor[3], area.scissor[3]);
+    }
+    state.first_vertex = first;
+    state.vertex_count = vertices;
     auto *command = record_render_pass_work(buffer);
     if (!command) return;
+    command->draw_state = state;
+    command->draw_instances = instances;
     command->source = buffer->graphics_vertices;
+    if (indices) {
+        command->draw_indices = indices;
+        command->draw_index = {static_cast<uint32_t>(buffer->graphics_index_offset),
+            buffer->graphics_index_element_bytes, static_cast<uint32_t>(indices->size),
+            static_cast<uint32_t>(command->source->size), vertex_offset};
+    }
     command->pipeline = pipeline; // The preceding bind record holds the reference.
     buffer->graphics_drew = true;
 }
 
 
-static PFN_vkVoidFunction spirv_graphics_proc_addr(const char *name)
+static VKAPI_ATTR void VKAPI_CALL cmd_draw(VkCommandBuffer buffer,
+    uint32_t vertices, uint32_t instances, uint32_t first, uint32_t first_instance)
 {
+    record_graphics_draw(buffer, vertices, instances, first, first_instance, nullptr, 0);
+}
+
+static VKAPI_ATTR void VKAPI_CALL cmd_bind_index_buffer(VkCommandBuffer buffer,
+    VkBuffer indices, VkDeviceSize offset, VkIndexType type)
+{
+    if (!command_buffer_recording(buffer)) return;
+    const uint32_t element = type == VK_INDEX_TYPE_UINT16 ? 2 :
+        type == VK_INDEX_TYPE_UINT32 ? 4 : 0;
+    if (!indices || indices->owner != buffer->owner ||
+        !(indices->usage & VK_BUFFER_USAGE_INDEX_BUFFER_BIT) ||
+        !element || offset >= indices->size || offset % element) {
+        buffer->bad_command = true;
+        return;
+    }
+    buffer->graphics_indices = indices;
+    buffer->graphics_index_offset = offset;
+    buffer->graphics_index_element_bytes = element;
+}
+
+static VKAPI_ATTR void VKAPI_CALL cmd_draw_indexed(VkCommandBuffer buffer,
+    uint32_t count, uint32_t instances, uint32_t first, int32_t offset, uint32_t first_instance)
+{
+    if (!command_buffer_recording(buffer)) return;
+    if (!buffer->graphics_indices) {
+        buffer->bad_command = true;
+        return;
+    }
+    record_graphics_draw(buffer, count, instances, first, first_instance, buffer->graphics_indices, offset);
+}
+
+static PFN_vkVoidFunction indexed_graphics_proc_addr(const char *name)
+{
+    if (!std::strcmp(name, "vkCmdBindIndexBuffer"))
+        return reinterpret_cast<PFN_vkVoidFunction>(cmd_bind_index_buffer);
+    if (!std::strcmp(name, "vkCmdDrawIndexed"))
+        return reinterpret_cast<PFN_vkVoidFunction>(cmd_draw_indexed);
+    return nullptr;
+}
+
+static PFN_vkVoidFunction spirv_graphics_proc_addr(const char *name, bool indexed, bool attachment_work)
+{
+    if (attachment_work && !std::strcmp(name, "vkCmdClearAttachments"))
+        return reinterpret_cast<PFN_vkVoidFunction>(cmd_clear_attachments);
+    if (indexed)
+        if (auto command = indexed_graphics_proc_addr(name)) return command;
 #define GRAPHICS_PROC(vk_name, function) \
     if (!std::strcmp(name, #vk_name)) return reinterpret_cast<PFN_vkVoidFunction>(function)
     GRAPHICS_PROC(vkCreateGraphicsPipelines, create_graphics_pipelines);

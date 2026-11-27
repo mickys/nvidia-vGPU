@@ -119,6 +119,59 @@ static void test_draw_allocations()
     CHECK(VirtualFree(backing, 0, MEM_RELEASE)); // Mock handles do not pin pages.
 }
 
+// Model the merged miniport's exact opcode, length and draw-count checks.
+static osvgpu_wddm_spirv_indexed_pass pass_command;
+static D3DDDI_ALLOCATIONLIST pass_refs[4];
+static UINT legacy_passes;
+
+static NTSTATUS APIENTRY legacy_render(D3DKMT_RENDER *args)
+{
+    constexpr UINT old_packet_bytes = 176;
+    const auto &packet = pass_command.pass;
+    const UINT vertices = packet.draw.state.vertex_count;
+    if (args->CommandLength != old_packet_bytes || packet.draw.size != old_packet_bytes ||
+        packet.draw.magic != OSVGPU_WDDM_COMMAND_MAGIC ||
+        packet.draw.version != OSVGPU_WDDM_COMMAND_VERSION || packet.draw.operation != 21 ||
+        packet.draw.state.first_vertex || (vertices && vertices != 3) ||
+        args->AllocationCount != (vertices ? 4u : 1u))
+        return STATUS_INVALID_PARAMETER;
+    CHECK(packet.rgba[1] == 0x3f800000u);
+    for (UINT i = 0; i < args->AllocationCount; ++i) {
+        CHECK(pass_refs[i].hAllocation == 10 + i);
+        CHECK(pass_refs[i].WriteOperation == (i == 0));
+    }
+    ++legacy_passes;
+    args->pNewCommandBuffer = &pass_command;
+    args->pNewAllocationList = pass_refs;
+    args->NewCommandBufferSize = sizeof(pass_command);
+    args->NewAllocationListSize = 4;
+    return STATUS_SUCCESS;
+}
+
+static void test_legacy_miniport()
+{
+    osvgpu_wddm_probe_state state{};
+    state.context = 42;
+    state.command_buffer = &pass_command;
+    state.command_buffer_bytes = sizeof(pass_command);
+    state.allocation_list = pass_refs;
+    state.allocation_list_size = 4;
+    state.spirv_render_pass = true;
+    osvgpu_wddm_calls calls{};
+    calls.render = legacy_render;
+    calls.signal = signal;
+    osvgpu_wddm_spirv_render_pass packet{};
+    packet.rgba[1] = 0x3f800000u;
+    CHECK(osvgpu_submit_wddm_spirv_render_pass(state, calls, packet, 10, 0, 0, 0) == STATUS_SUCCESS);
+    packet.draw.state.vertex_count = 3;
+    packet.instances = 1;
+    CHECK(osvgpu_submit_wddm_spirv_render_pass(state, calls, packet, 10, 11, 12, 13) == STATUS_SUCCESS);
+    packet.instances = 2;
+    CHECK(osvgpu_submit_wddm_spirv_render_pass(state, calls, packet, 10, 11, 12, 13) == STATUS_NOT_SUPPORTED);
+    CHECK(legacy_passes == 2);
+    std::puts("New ICD to legacy miniport: exact legacy clear and triangle, extended draw rejected");
+}
+
 int main()
 {
     test_draw_allocations();
@@ -169,5 +222,7 @@ int main()
     CHECK(state.command_buffer == &commands[0] && state.allocation_list == refs[0]);
     CHECK(renders == 3 && signals == 2);
 
+    fail_signal = false;
+    test_legacy_miniport();
     std::puts("Vulkan WDDM draw fixture passed: draw allocation descriptors, packet, allocation roles, replacement views and completion");
 }
