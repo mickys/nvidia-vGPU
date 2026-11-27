@@ -964,6 +964,23 @@ $(BUILD)/test_vulkan_core_lifetime.exe: tests/test_vulkan_core_lifetime.cpp test
 	  -idirafter "$(VULKAN_HEADERS)" -DOSVGPU_WDDM_FIXTURE -static -Wl,--no-insert-timestamp \
 	  -o "$@" "$<" src/um/osvgpu_vulkan_icd.cpp -x c++ src/shader.c -ldxgi -ldxguid
 
+# VK_EXT_private_data, deferred host operations and the names a 1.0 device must
+# not resolve: a loader program for the target, and a fixture that links the ICD
+# with controlled WDDM callbacks.
+.PHONY: vulkan-host-objects-test
+vulkan-host-objects-test: $(BUILD)/test_vulkan_host_objects.exe $(BUILD)/test_vulkan_host_objects_fixture.exe
+
+$(BUILD)/test_vulkan_host_objects.exe: tests/test_vulkan_host_objects.cpp Makefile
+	mkdir -p "$(BUILD)"
+	$(WINCXX) -std=c++17 -Wall -Wextra -Werror -Wno-missing-field-initializers -O2 -idirafter "$(VULKAN_HEADERS)" \
+	  -static -Wl,--no-insert-timestamp -o "$@" "$<"
+
+$(BUILD)/test_vulkan_host_objects_fixture.exe: tests/test_vulkan_host_objects.cpp src/um/osvgpu_vulkan_icd.cpp src/shader.c src/um/osvgpu_vulkan_wddm.hpp include/osvgpu/shader.h include/osvgpu/umd_protocol.h include/osvgpu/compiler.h include/osvgpu/spirv_graphics.h $(VULKAN_ICD_PARTS) Makefile
+	mkdir -p "$(BUILD)"
+	$(WINCXX) -std=c++17 -Wall -Wextra -Werror -Wno-missing-field-initializers -O2 -Iinclude -idirafter "$(SDK_SHARED)" \
+	  -idirafter "$(VULKAN_HEADERS)" -DOSVGPU_WDDM_FIXTURE -static -Wl,--no-insert-timestamp \
+	  -o "$@" "$<" src/um/osvgpu_vulkan_icd.cpp -x c++ src/shader.c -ldxgi -ldxguid
+
 # Memory, buffer and buffer-transfer commands. The native runner takes a
 # Khronos loader and an ICD path; the fixture links the ICD with a fake KMT.
 .PHONY: vulkan-memory-test

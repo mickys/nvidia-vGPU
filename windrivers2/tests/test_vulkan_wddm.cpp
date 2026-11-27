@@ -25,6 +25,7 @@
 #include <type_traits>
 #include <vector>
 
+extern "C" PFN_vkGetDeviceQueue2 osvgpu_vulkan_fixture_device_queue2();
 extern "C" void osvgpu_vulkan_fixture_fail_layout_allocation_after(int);
 extern "C" void WINAPI osvgpu_vulkan_test_get_properties2(
     VkPhysicalDevice, VkPhysicalDeviceProperties2 *);
@@ -12783,15 +12784,15 @@ int main()
     assert(enumerate_device_extensions);
     uint32_t extension_count = 0;
     assert(enumerate_device_extensions(physical, nullptr, &extension_count, nullptr) ==
-        VK_SUCCESS && extension_count == 7);
-    VkExtensionProperties extensions[7]{};
+        VK_SUCCESS && extension_count == 9);
+    VkExtensionProperties extensions[9]{};
     extension_count = 1;
     assert(enumerate_device_extensions(physical, nullptr, &extension_count, extensions) ==
         VK_INCOMPLETE && extension_count == 1 &&
         std::strcmp(extensions[0].extensionName, VK_KHR_MAINTENANCE1_EXTENSION_NAME) == 0);
-    extension_count = 7;
+    extension_count = 9;
     assert(enumerate_device_extensions(physical, nullptr, &extension_count, extensions) ==
-        VK_SUCCESS && extension_count == 7 &&
+        VK_SUCCESS && extension_count == 9 &&
         std::strcmp(extensions[0].extensionName, VK_KHR_MAINTENANCE1_EXTENSION_NAME) == 0 &&
         std::strcmp(extensions[1].extensionName, VK_KHR_BIND_MEMORY_2_EXTENSION_NAME) == 0 &&
         std::strcmp(extensions[2].extensionName, VK_KHR_GET_MEMORY_REQUIREMENTS_2_EXTENSION_NAME) == 0 &&
@@ -12802,8 +12803,13 @@ int main()
         extensions[4].specVersion == VK_KHR_DESCRIPTOR_UPDATE_TEMPLATE_SPEC_VERSION &&
         std::strcmp(extensions[5].extensionName, VK_KHR_MAP_MEMORY_2_EXTENSION_NAME) == 0 &&
         extensions[5].specVersion == VK_KHR_MAP_MEMORY_2_SPEC_VERSION &&
-        std::strcmp(extensions[6].extensionName, VK_KHR_TIMELINE_SEMAPHORE_EXTENSION_NAME) == 0 &&
-        extensions[6].specVersion == VK_KHR_TIMELINE_SEMAPHORE_SPEC_VERSION);
+        std::strcmp(extensions[6].extensionName, VK_EXT_PRIVATE_DATA_EXTENSION_NAME) == 0 &&
+        extensions[6].specVersion == VK_EXT_PRIVATE_DATA_SPEC_VERSION &&
+        std::strcmp(extensions[7].extensionName,
+            VK_KHR_DEFERRED_HOST_OPERATIONS_EXTENSION_NAME) == 0 &&
+        extensions[7].specVersion == VK_KHR_DEFERRED_HOST_OPERATIONS_SPEC_VERSION &&
+        std::strcmp(extensions[8].extensionName, VK_KHR_TIMELINE_SEMAPHORE_EXTENSION_NAME) == 0 &&
+        extensions[8].specVersion == VK_KHR_TIMELINE_SEMAPHORE_SPEC_VERSION);
     for (const auto &extension : extensions) {
         assert(std::strcmp(extension.extensionName, VK_KHR_CALIBRATED_TIMESTAMPS_EXTENSION_NAME) &&
             std::strcmp(extension.extensionName, VK_EXT_CALIBRATED_TIMESTAMPS_EXTENSION_NAME));
@@ -12961,7 +12967,9 @@ int main()
         gipa(instance, "vkDestroyDevice"));
     const auto gdpa_instance_route = reinterpret_cast<PFN_vkGetDeviceProcAddr>(
         gipa(instance, "vkGetDeviceProcAddr"));
-    const auto get_queue2 = reinterpret_cast<PFN_vkGetDeviceQueue2>(gdpa(vk_device, "vkGetDeviceQueue2"));
+    // A Vulkan 1.1 name does not resolve on the 1.0 device.
+    assert(!gdpa(vk_device, "vkGetDeviceQueue2"));
+    const auto get_queue2 = osvgpu_vulkan_fixture_device_queue2();
     const auto destroy_device_api = reinterpret_cast<PFN_vkDestroyDevice>(
         gdpa(vk_device, "vkDestroyDevice"));
     assert(get_queue && get_queue_instance && get_queue2 && destroy_device_api &&

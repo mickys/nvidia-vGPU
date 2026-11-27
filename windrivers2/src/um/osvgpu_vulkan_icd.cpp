@@ -32,6 +32,7 @@
 #include <new>
 #include "osvgpu/compiler.h"
 #include "vulkan/dynamic_state.hpp"
+#include "vulkan/host_objects.hpp"
 
 #if defined(_WIN32) && !defined(OSVGPU_WDDM_FIXTURE)
 /* Set OSVGPU_VULKAN_DEBUG to any value to have the driver name the check
@@ -956,6 +957,14 @@ struct VkDevice_T {
     SRWLOCK command_pool_lock;
     bool queue_busy;
     bool lost;
+    // vulkan/host_objects.inc. private_data_lock is a leaf lock.
+    SRWLOCK private_data_lock;
+    VkPrivateDataSlot_T *private_data_slots;
+    // Slot storage reserved at device creation, and the unused part of it.
+    VkPrivateDataSlot_T *private_data_reservation, *private_data_unused;
+    VkDeferredOperationKHR_T *deferred_operations; // guarded by sync_lock
+    bool private_data_enabled;
+    bool deferred_host_operations_enabled;
 #ifdef OSVGPU_WDDM_FIXTURE
     HANDLE event_wait_entered;
     osvgpu_submission *timeline_head, *timeline_tail;
@@ -965,6 +974,10 @@ struct VkDevice_T {
 };
 static void debug_utils_clear_object_metadata(VkDevice device, VkObjectType type,
     uint64_t key);
+static void private_data_forget(VkDevice device, VkObjectType type, uint64_t handle);
+static void release_device_host_objects(VkDevice device);
+static void fill_host_object_features(void *chain);
+static PFN_vkVoidFunction host_object_proc_addr(VkDevice device, const char *name);
 template <typename T> static uint64_t debug_utils_handle_key(T handle);
 static void clear_command_buffer_debug_labels(VkCommandBuffer buffer);
 static void release_pipeline(VkPipeline pipeline);
@@ -1961,6 +1974,8 @@ static void debug_utils_clear_object_metadata(VkDevice device, VkObjectType type
     uint64_t key)
 {
     if (!device) return;
+    // Every caller is retiring the handle, so its private data goes too.
+    private_data_forget(device, type, key);
     AcquireSRWLockExclusive(&device->sync_lock);
     auto **link = &device->debug_utils_metadata;
     while (*link && ((*link)->type != type || (*link)->handle != key))
@@ -3586,7 +3601,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL enumerate_device_extensions(
     if (!count) return VK_ERROR_INITIALIZATION_FAILED;
     if (layer) return VK_ERROR_LAYER_NOT_PRESENT;
     if (!physical) return VK_ERROR_INITIALIZATION_FAILED;
-    constexpr uint32_t extension_count = 6
+    constexpr uint32_t extension_count = 8
 #ifdef OSVGPU_WDDM_FIXTURE
         + 1
 #endif
@@ -3603,7 +3618,8 @@ static VKAPI_ATTR VkResult VKAPI_CALL enumerate_device_extensions(
     const uint32_t versions[] = { VK_KHR_MAINTENANCE1_SPEC_VERSION,
         VK_KHR_BIND_MEMORY_2_SPEC_VERSION, VK_KHR_GET_MEMORY_REQUIREMENTS_2_SPEC_VERSION,
         VK_EXT_TOOLING_INFO_SPEC_VERSION,
-        VK_KHR_DESCRIPTOR_UPDATE_TEMPLATE_SPEC_VERSION, VK_KHR_MAP_MEMORY_2_SPEC_VERSION
+        VK_KHR_DESCRIPTOR_UPDATE_TEMPLATE_SPEC_VERSION, VK_KHR_MAP_MEMORY_2_SPEC_VERSION,
+        VK_EXT_PRIVATE_DATA_SPEC_VERSION, VK_KHR_DEFERRED_HOST_OPERATIONS_SPEC_VERSION
 #ifdef OSVGPU_WDDM_FIXTURE
         , VK_KHR_TIMELINE_SEMAPHORE_SPEC_VERSION
 #endif
@@ -3616,7 +3632,9 @@ static VKAPI_ATTR VkResult VKAPI_CALL enumerate_device_extensions(
     const char *names[] = { VK_KHR_MAINTENANCE1_EXTENSION_NAME,
         VK_KHR_BIND_MEMORY_2_EXTENSION_NAME, VK_KHR_GET_MEMORY_REQUIREMENTS_2_EXTENSION_NAME,
         VK_EXT_TOOLING_INFO_EXTENSION_NAME,
-        VK_KHR_DESCRIPTOR_UPDATE_TEMPLATE_EXTENSION_NAME, VK_KHR_MAP_MEMORY_2_EXTENSION_NAME
+        VK_KHR_DESCRIPTOR_UPDATE_TEMPLATE_EXTENSION_NAME, VK_KHR_MAP_MEMORY_2_EXTENSION_NAME,
+        VK_EXT_PRIVATE_DATA_EXTENSION_NAME,
+        VK_KHR_DEFERRED_HOST_OPERATIONS_EXTENSION_NAME
 #ifdef OSVGPU_WDDM_FIXTURE
         , VK_KHR_TIMELINE_SEMAPHORE_EXTENSION_NAME
 #endif
@@ -3658,6 +3676,14 @@ static VKAPI_ATTR void VKAPI_CALL get_device_queue2(VkDevice device,
         !info->pNext && !info->flags)
         get_device_queue(device, info->queueFamilyIndex, info->queueIndex, out);
 }
+
+#ifdef OSVGPU_WDDM_FIXTURE
+// The 1.0 device does not dispatch vkGetDeviceQueue2; tests call it directly.
+extern "C" PFN_vkGetDeviceQueue2 osvgpu_vulkan_fixture_device_queue2()
+{
+    return get_device_queue2;
+}
+#endif
 
 static VkFence find_fence(VkDevice device, VkFence fence)
 {
@@ -6136,6 +6162,8 @@ static void release_descriptor_set(VkDescriptorSet set,
     const VkAllocationCallbacks &allocator)
 {
     if (!set) return;
+    private_data_forget(set->owner, VK_OBJECT_TYPE_DESCRIPTOR_SET,
+        static_cast<uint64_t>(reinterpret_cast<uintptr_t>(set)));
     free_vulkan_array(set->payloads, allocator);
     free_vulkan_array(set->bindings, allocator);
     free_vulkan_object(set, allocator);
@@ -6643,6 +6671,8 @@ static VKAPI_ATTR void VKAPI_CALL destroy_descriptor_set_layout(VkDevice device,
     found->next = nullptr;
     const VkAllocationCallbacks destroy_allocator = allocator ? *allocator : found->allocator;
     ReleaseSRWLockExclusive(&device->sync_lock);
+    private_data_forget(device, VK_OBJECT_TYPE_DESCRIPTOR_SET_LAYOUT,
+        debug_utils_handle_key(found));
     release_descriptor_set_layout(found, destroy_allocator);
 }
 
@@ -6834,6 +6864,8 @@ static VKAPI_ATTR void VKAPI_CALL destroy_descriptor_set_layout(VkDevice device,
     *link = handle->next;
     handle->next = nullptr;
     ReleaseSRWLockExclusive(&device->sync_lock);
+    private_data_forget(device, VK_OBJECT_TYPE_DESCRIPTOR_UPDATE_TEMPLATE,
+        debug_utils_handle_key(handle));
     release_descriptor_update_template(handle, handle->allocator);
 }
 
@@ -7143,6 +7175,8 @@ static VKAPI_ATTR void VKAPI_CALL destroy_pipeline_layout(VkDevice device,
     found->next = nullptr;
     const VkAllocationCallbacks destroy_allocator = allocator ? *allocator : found->allocator;
     ReleaseSRWLockExclusive(&device->sync_lock);
+    private_data_forget(device, VK_OBJECT_TYPE_PIPELINE_LAYOUT,
+        debug_utils_handle_key(found));
     release_pipeline_layout(found, destroy_allocator);
 }
 
@@ -7213,6 +7247,8 @@ static VKAPI_ATTR void VKAPI_CALL destroy_descriptor_pool(VkDevice device,
     const VkAllocationCallbacks object_allocator = allocator ? *allocator : found->allocator;
     ReleaseSRWLockExclusive(&device->sync_lock);
     found->sets = sets;
+    private_data_forget(device, VK_OBJECT_TYPE_DESCRIPTOR_POOL,
+        debug_utils_handle_key(found));
     release_descriptor_pool(found, set_allocator, object_allocator);
 }
 
@@ -7445,6 +7481,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL free_descriptor_sets(VkDevice device,
 }
 
 #include "vulkan/render_pass.inc"
+#include "vulkan/host_objects.inc"
 
 #ifdef OSVGPU_WDDM_FIXTURE
 extern "C" bool osvgpu_vulkan_fixture_copy_descriptor_payload(VkDevice device,
@@ -12970,6 +13007,7 @@ static VKAPI_ATTR void VKAPI_CALL destroy_device(VkDevice device,
     }
     release_device_render_objects(device);
     release_device_query_pools(device);
+    release_device_host_objects(device);
     AcquireSRWLockExclusive(&device->command_pool_lock);
     VkCommandPool pool = device->command_pools;
     device->command_pools = nullptr;
@@ -13120,39 +13158,58 @@ static VKAPI_ATTR VkResult VKAPI_CALL create_device(
     bool memory_requirements2_enabled = false;
     bool map_memory2_enabled = false;
     bool tooling_info_enabled = false;
+    bool private_data_enabled = false;
+    bool private_data_feature_requested = false;
+    bool deferred_host_operations_enabled = false;
 #ifdef OSVGPU_WDDM_FIXTURE
     bool timeline_extension_enabled = false;
     bool timeline_feature_present = false;
     bool timeline_feature_enabled = false;
-    for (auto *feature = static_cast<const VkBaseInStructure *>(info->pNext);
-         feature; feature = feature->pNext) {
-        if (feature->sType != VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES ||
-            timeline_feature_present)
-            return VK_ERROR_FEATURE_NOT_PRESENT;
-        const auto *timeline = reinterpret_cast<const VkPhysicalDeviceTimelineSemaphoreFeatures *>(feature);
-        timeline_feature_present = true;
-        timeline_feature_enabled = timeline->timelineSemaphore == VK_TRUE;
-        if (timeline->timelineSemaphore != VK_TRUE && timeline->timelineSemaphore != VK_FALSE)
-            return VK_ERROR_FEATURE_NOT_PRESENT;
-    }
-#else
+#endif
+    // VkDevicePrivateDataCreateInfo may appear more than once, and the sum of
+    // the requested slots is reserved. The sum is 64 bits wide so that large
+    // requests cannot wrap around to a small one.
+    uint64_t private_data_slots_requested = 0;
     /* The loader links its own VkLayerDeviceCreateInfo records into this
      * chain before it reaches the driver, and the specification requires
-     * unrecognised structures to be skipped. Only a recognised request for
-     * a feature this device lacks is an error. */
-    for (auto *chain = static_cast<const VkBaseInStructure *>(info->pNext);
-         chain; chain = chain->pNext) {
-        if (chain->sType != VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2)
-            continue;
-        const VkPhysicalDeviceFeatures no_features{};
-        const auto *features = reinterpret_cast<const VkPhysicalDeviceFeatures2 *>(chain);
-        if (info->pEnabledFeatures ||
-            std::memcmp(&features->features, &no_features, sizeof(no_features))) {
-            osvgpu_icd_debug("create_device: unsupported features requested", 0);
-            return VK_ERROR_FEATURE_NOT_PRESENT;
-        }
-    }
+     * unrecognised structures to be skipped. VkDeviceGroupDeviceCreateInfo
+     * is skipped too: the only group has one device, and such a group makes
+     * the same device as no group. Only a recognised request for something
+     * this device lacks is an error. */
+    const VkResult chain_result = walk_create_info_chain(info->pNext,
+        [&](const VkBaseInStructure &node) {
+            if (node.sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2) {
+                const VkPhysicalDeviceFeatures no_features{};
+                if (info->pEnabledFeatures || std::memcmp(&reinterpret_cast<
+                        const VkPhysicalDeviceFeatures2 &>(node).features, &no_features,
+                        sizeof(no_features))) {
+                    osvgpu_icd_debug("create_device: unsupported features requested", 0);
+                    return VK_ERROR_FEATURE_NOT_PRESENT;
+                }
+            } else if (node.sType ==
+                    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRIVATE_DATA_FEATURES) {
+                private_data_feature_requested = reinterpret_cast<
+                    const VkPhysicalDevicePrivateDataFeatures &>(node).privateData == VK_TRUE;
+            } else if (node.sType == VK_STRUCTURE_TYPE_DEVICE_PRIVATE_DATA_CREATE_INFO) {
+                private_data_slots_requested += reinterpret_cast<
+                    const VkDevicePrivateDataCreateInfo &>(node).privateDataSlotRequestCount;
+            }
+#ifdef OSVGPU_WDDM_FIXTURE
+            else if (node.sType ==
+                    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES) {
+                if (timeline_feature_present) return VK_ERROR_FEATURE_NOT_PRESENT;
+                const auto &timeline = reinterpret_cast<
+                    const VkPhysicalDeviceTimelineSemaphoreFeatures &>(node);
+                timeline_feature_present = true;
+                timeline_feature_enabled = timeline.timelineSemaphore == VK_TRUE;
+                if (timeline.timelineSemaphore != VK_TRUE &&
+                    timeline.timelineSemaphore != VK_FALSE)
+                    return VK_ERROR_FEATURE_NOT_PRESENT;
+            }
 #endif
+            return VK_SUCCESS;
+        });
+    if (chain_result != VK_SUCCESS) return chain_result;
     bool descriptor_update_template_enabled = false;
     bool dynamic_state_enabled[3] = {};
     for (uint32_t i = 0; i < info->enabledExtensionCount; ++i) {
@@ -13179,6 +13236,10 @@ static VKAPI_ATTR VkResult VKAPI_CALL create_device(
 #endif
         else if (!std::strcmp(extension, VK_KHR_DESCRIPTOR_UPDATE_TEMPLATE_EXTENSION_NAME))
             enabled = &descriptor_update_template_enabled;
+        else if (!std::strcmp(extension, VK_EXT_PRIVATE_DATA_EXTENSION_NAME))
+            enabled = &private_data_enabled;
+        else if (!std::strcmp(extension, VK_KHR_DEFERRED_HOST_OPERATIONS_EXTENSION_NAME))
+            enabled = &deferred_host_operations_enabled;
 #ifdef OSVGPU_DYNAMIC_STATE_FIXTURE
         else if (!std::strcmp(extension, VK_EXT_EXTENDED_DYNAMIC_STATE_EXTENSION_NAME))
             enabled = &dynamic_state_enabled[0];
@@ -13203,6 +13264,10 @@ static VKAPI_ATTR VkResult VKAPI_CALL create_device(
 #endif
     if (maintenance3_enabled && !physical->instance->properties2_enabled)
         return VK_ERROR_EXTENSION_NOT_PRESENT;
+    if (private_data_enabled && !physical->instance->properties2_enabled)
+        return VK_ERROR_EXTENSION_NOT_PRESENT;
+    if (private_data_feature_requested && !private_data_enabled)
+        return VK_ERROR_FEATURE_NOT_PRESENT;
 #ifdef OSVGPU_DYNAMIC_STATE_FIXTURE
     if ((dynamic_state_enabled[0] || dynamic_state_enabled[1] || dynamic_state_enabled[2]) &&
         !physical->instance->properties2_enabled)
@@ -13234,6 +13299,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL create_device(
     set_loader_magic_value(&device->queue);
     InitializeSRWLock(&device->sync_lock);
     InitializeSRWLock(&device->command_pool_lock);
+    InitializeSRWLock(&device->private_data_lock);
     InitializeConditionVariable(&device->sync_changed);
     device->physical = physical;
     device->transfer = transfer;
@@ -13252,6 +13318,8 @@ static VKAPI_ATTR VkResult VKAPI_CALL create_device(
     device->device_memory_requirements_fixture_enabled =
         memory_requirements2_enabled && maintenance1_enabled;
     device->descriptor_update_template_enabled = descriptor_update_template_enabled;
+    device->private_data_enabled = private_data_enabled;
+    device->deferred_host_operations_enabled = deferred_host_operations_enabled;
     if (allocator) device->allocator = *allocator;
     if (!retain_transfer_module()) {
         osvgpu_icd_debug("create_device: module pin failed", GetLastError());
@@ -13266,6 +13334,12 @@ static VKAPI_ATTR VkResult VKAPI_CALL create_device(
         destroy_device(device, allocator);
         return VK_ERROR_INITIALIZATION_FAILED;
     }
+    // Last, so that a failure here takes the ordinary destroy path.
+    if (private_data_enabled &&
+        !reserve_private_data_slots(device, private_data_slots_requested)) {
+        destroy_device(device, allocator);
+        return VK_ERROR_OUT_OF_HOST_MEMORY;
+    }
     *out = device;
 #else
     (void)physical; (void)info; (void)allocator;
@@ -13279,6 +13353,9 @@ static VKAPI_ATTR VkResult VKAPI_CALL create_device(
 static VKAPI_ATTR void VKAPI_CALL get_features2(VkPhysicalDevice device, VkPhysicalDeviceFeatures2 *out)
 {
     get_features(device, &out->features);
+#ifdef _WIN32
+    if (owns_physical(device)) fill_host_object_features(out->pNext);
+#endif
 #ifdef OSVGPU_WDDM_FIXTURE
     for (auto *chain = static_cast<VkBaseOutStructure *>(out->pNext); chain;
          chain = chain->pNext) {
@@ -13577,8 +13654,10 @@ static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL get_device_proc_addr(
 #endif
     if (!std::strcmp(name, "vkGetDeviceQueue"))
         return reinterpret_cast<PFN_vkVoidFunction>(get_device_queue);
+    // Vulkan 1.1 names resolve only on a device that reports 1.1 or later.
     if (!std::strcmp(name, "vkGetDeviceQueue2"))
-        return reinterpret_cast<PFN_vkVoidFunction>(get_device_queue2);
+        return osvgpu_device_api_version >= VK_API_VERSION_1_1 ?
+            reinterpret_cast<PFN_vkVoidFunction>(get_device_queue2) : nullptr;
     if (!std::strcmp(name, "vkCreateCommandPool"))
         return reinterpret_cast<PFN_vkVoidFunction>(create_command_pool);
     if (!std::strcmp(name, "vkDestroyCommandPool"))
@@ -13796,6 +13875,8 @@ static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL get_device_proc_addr(
     if (auto command = render_object_proc_addr(name))
         return command;
     if (auto proc = osvgpu_memory_device_proc(device, name)) return proc;
+    if (auto command = host_object_proc_addr(device, name))
+        return command;
 #else
     (void)device; (void)name;
 #endif
@@ -14142,6 +14223,8 @@ vk_icdGetInstanceProcAddr(VkInstance instance, const char *name)
     if (auto command = render_object_proc_addr(name))
         return command;
     if (auto proc = osvgpu_memory_instance_proc(name)) return proc;
+    if (auto command = host_object_proc_addr(VK_NULL_HANDLE, name))
+        return command;
 #endif
 #undef PROC
     return nullptr;
