@@ -6794,10 +6794,32 @@ int osvgpu_encode_twod_rect(const osvgpu_twod_surface *source,
 static int osvgpu_twod_buffer_valid(const osvgpu_twod_buffer *buffer)
 {
     const uint64_t limit = 0xffffffffffull;
+    const uint64_t align = OSVGPU_TWOD_BYTE_PITCH_ALIGNMENT - 1u;
     return buffer && buffer->gpu_va && buffer->gpu_va <= limit &&
-        !(buffer->gpu_va & 63u) && buffer->allocation_bytes &&
-        !(buffer->allocation_bytes & 63u) &&
+        !(buffer->gpu_va & align) && buffer->allocation_bytes &&
+        !(buffer->allocation_bytes & align) &&
         buffer->allocation_bytes <= limit - buffer->gpu_va + 1u;
+}
+
+/* The one-row surface that addresses `bytes` bytes at `offset` in `buffer`.
+ * Because the view's base and size are aligned, the surface never starts
+ * before the view and base + pitch never passes its end. backing_bytes is what
+ * really remains from that base, so the rectangle encoder checks the pitch
+ * against it. */
+static osvgpu_twod_surface osvgpu_twod_byte_view(const osvgpu_twod_buffer *buffer,
+    uint64_t offset, uint32_t bytes, uint32_t *x)
+{
+    const uint64_t align = OSVGPU_TWOD_BYTE_PITCH_ALIGNMENT - 1u;
+    const uint64_t address = buffer->gpu_va + offset;
+    const uint64_t base = address & ~align;
+    const uint64_t remaining = buffer->gpu_va + buffer->allocation_bytes - base;
+    *x = (uint32_t)(address - base);
+    return (osvgpu_twod_surface){
+        .gpu_va = base,
+        .pitch = (uint32_t)((*x + bytes + align) & ~align),
+        .width = *x + bytes, .height = 1, .rgba_order = 0, .tiled = 0,
+        .backing_bytes = remaining > UINT32_MAX ? UINT32_MAX : (uint32_t)remaining,
+    };
 }
 
 int osvgpu_encode_twod_bytes(const osvgpu_twod_buffer *source,
@@ -6814,29 +6836,38 @@ int osvgpu_encode_twod_bytes(const osvgpu_twod_buffer *source,
         bytes > source->allocation_bytes - source_offset ||
         destination_offset > destination->allocation_bytes ||
         bytes > destination->allocation_bytes - destination_offset ||
-        capacity < OSVGPU_TWOD_COPY_DWORDS)
+        capacity < osvgpu_twod_bytes_dwords(bytes))
         return OSVGPU_ERR_RANGE;
     const uint64_t src = source->gpu_va + source_offset;
     const uint64_t dst = destination->gpu_va + destination_offset;
     if (src < dst + bytes && dst < src + bytes)
         return OSVGPU_ERR_RANGE;
-    const uint32_t sx = (uint32_t)(src & 63u), dx = (uint32_t)(dst & 63u);
-    /* NV902D Y8 format 0xf3 copies one byte per pixel. Keep the GPU bases
-     * aligned and express arbitrary byte addresses as integer X coordinates.
-     * A bounded chunk fits 16-bit geometry including either 63-byte prefix.
-     * Padded allocation extents guarantee the final pitch remains backed. */
-    const osvgpu_twod_surface src_view = {
-        .gpu_va = src & ~63ull, .pitch = (sx + bytes + 63u) & ~63u,
-        .width = sx + bytes, .height = 1, .rgba_order = 0, .tiled = 0,
-        .backing_bytes = (sx + bytes + 63u) & ~63u,
-    };
-    const osvgpu_twod_surface dst_view = {
-        .gpu_va = dst & ~63ull, .pitch = (dx + bytes + 63u) & ~63u,
-        .width = dx + bytes, .height = 1, .rgba_order = 0, .tiled = 0,
-        .backing_bytes = (dx + bytes + 63u) & ~63u,
-    };
-    return osvgpu_encode_twod_rect_format(&src_view, &dst_view, sx, 0, dx, 0,
-        bytes, 1, 0, push, capacity, written, 1u);
+    /* Build into private words: a refused request leaves `push` untouched.
+     * NV902D Y8 format 0xf3 copies one byte per pixel; arbitrary byte
+     * addresses become integer X coordinates. The second rectangle starts a
+     * multiple of 128 bytes later, so it keeps both prefixes. */
+    uint32_t words[OSVGPU_TWOD_BYTE_COPY_DWORDS];
+    size_t total = 0;
+    for (uint32_t done = 0; done < bytes;) {
+        const uint32_t left = bytes - done;
+        const uint32_t count = left > OSVGPU_TWOD_BYTE_RECT_MAX ?
+            OSVGPU_TWOD_BYTE_RECT_MAX : left;
+        uint32_t sx, dx;
+        const osvgpu_twod_surface src_view =
+            osvgpu_twod_byte_view(source, source_offset + done, count, &sx);
+        const osvgpu_twod_surface dst_view =
+            osvgpu_twod_byte_view(destination, destination_offset + done, count, &dx);
+        size_t emitted = 0;
+        const int result = osvgpu_encode_twod_rect_format(&src_view, &dst_view,
+            sx, 0, dx, 0, count, 1, 0, words + total,
+            OSVGPU_TWOD_BYTE_COPY_DWORDS - total, &emitted, 1u);
+        if (result != OSVGPU_OK) return result;
+        total += emitted;
+        done += count;
+    }
+    memcpy(push, words, total * sizeof(*push));
+    *written = total;
+    return OSVGPU_OK;
 }
 
 int osvgpu_encode_alloc_nvenc_tsg(uint8_t *dst, size_t dst_bytes,

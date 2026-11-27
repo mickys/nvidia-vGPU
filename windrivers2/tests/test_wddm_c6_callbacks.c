@@ -349,7 +349,7 @@ static struct test_submission {
     uint32_t dma[MAX_WORDS], expected[MAX_WORDS];
     osvgpu_wddm_dma_private private, expected_private;
     ULONG bytes;
-} packets[5];
+} packets[8];
 static struct osvgpu_texture_pools pool_image;
 static osvgpu_wddm_allocation texture={
     .backing_system_address=&pool_image,.owns_backing_pages=TRUE,
@@ -364,7 +364,7 @@ static D3DDDI_PATCHLOCATIONLIST sites[12], sentinel[12];
 static UINT published;
 static void doorbell(void)
 {
-    CHECK(published<5);
+    CHECK(published<RTL_NUMBER_OF(packets));
     const struct test_submission *p=&packets[published++];
     CHECK(p->bytes && !memcmp(push,p->expected,p->bytes));
     if(p->expected_private.has_textures)
@@ -976,7 +976,7 @@ static void vulkan_buffer_copy(void)
         .DmaBufferPrivateDataSubmissionEndOffset = sizeof(p->private), .SubmissionFenceId = 57,
     };
     const UINT copy_end = FIELD_OFFSET(osvgpu_wddm_dma_private, buffer_copy_dma) +
-        sizeof(p->private.buffer_copy_dma);
+        p->bytes;
     submit.DmaBufferPrivateDataSubmissionEndOffset = copy_end - 1;
     CHECK(osvgpu_wddm_submit_command(&adapter, &submit) == STATUS_INVALID_PARAMETER);
     submit.DmaBufferPrivateDataSubmissionEndOffset = sizeof(p->private) + 1;
@@ -1009,6 +1009,146 @@ static void vulkan_buffer_copy(void)
     complete();
     CHECK(!adapter.graphics_queue_count && notified_fence == 57 && !faulted_fence);
     printf("Vulkan copy offline: %lu DMA bytes, overwritten Render DMA, submission ranges and scheduler fence 57 passed\n", p->bytes);
+}
+
+/* ICDs up to 2026.11.27.357 put as many as 65472 bytes in one COPY_BUFFER
+ * packet. This miniport must keep accepting every such packet, emit it as
+ * surfaces on a 128-byte grid inside both allocations, and schedule it. This
+ * is the "older ICD, this miniport" pairing through the production Render and
+ * SubmitCommand callbacks. */
+static void vulkan_buffer_copy_legacy(void)
+{
+    if (!OSVGPU_INTERNAL_VULKAN_BUFFER_COPY) return;
+    enum { BYTES = 20 * 4096, RECT = OSVGPU_TWOD_COPY_DWORDS };
+    struct test_submission *p = &packets[published];
+    osvgpu_wddm_buffer_copy copy = {
+        OSVGPU_WDDM_COMMAND_MAGIC, OSVGPU_WDDM_COMMAND_VERSION, sizeof(copy),
+        OSVGPU_WDDM_COMMAND_COPY_BUFFER, 0, 0, 0,
+    };
+    MDL pages[2] = {{.ByteCount = BYTES}, {.ByteCount = BYTES}};
+    osvgpu_wddm_allocation buffers[2] = {
+        {.magic = OSVGPU_WDDM_ALLOCATION_MAGIC, .backing_mdl = &pages[0],
+         .backing_system_address = (PVOID)(ULONG_PTR)0x100000,
+         .gpu_virtual_address = 0x3200000000ull,
+         .desc = {.width = BYTES, .height = 1, .pitch = BYTES,
+             .flags = OSVGPU_UMD_RESOURCE_BUFFER, .allocation_bytes = BYTES,
+             .user_address = 0x100000}},
+        {.magic = OSVGPU_WDDM_ALLOCATION_MAGIC, .backing_mdl = &pages[1],
+         .backing_system_address = (PVOID)(ULONG_PTR)0x200000,
+         .gpu_virtual_address = 0x3300000000ull,
+         .desc = {.width = BYTES, .height = 1, .pitch = BYTES,
+             .flags = OSVGPU_UMD_RESOURCE_BUFFER, .allocation_bytes = BYTES,
+             .user_address = 0x200000}},
+    };
+    DXGK_ALLOCATIONLIST list[2] = {{.hDeviceSpecificAllocation = &buffers[0]},
+        {.hDeviceSpecificAllocation = &buffers[1], .WriteOperation = 1}};
+    DXGKARG_RENDER args = {
+        .pCommand = &copy, .CommandLength = sizeof(copy),
+        .pDmaBuffer = p->dma, .DmaSize = sizeof(p->dma),
+        .pDmaBufferPrivateData = &p->private, .DmaBufferPrivateDataSize = sizeof(p->private),
+        .pAllocationList = list, .AllocationListSize = 2,
+        .pPatchLocationListOut = sites, .PatchLocationListOutSize = RTL_NUMBER_OF(sites),
+    };
+    static const ULONG sizes[] = {65280, 65281, 65408, 65471, 65472};
+    static const ULONG offsets[][2] = {{0, 0}, {1, 0}, {0, 127}, {63, 5}, {64, 192},
+        {127, 127}, {BYTES - 65472, BYTES - 65472}, {BYTES - 65472, 0}};
+    ULONG packets_checked = 0;
+    for (UINT i = 0; i < RTL_NUMBER_OF(sizes); ++i)
+        for (UINT j = 0; j < RTL_NUMBER_OF(offsets); ++j) {
+            copy.bytes = sizes[i];
+            copy.source_offset = offsets[j][0];
+            copy.destination_offset = offsets[j][1];
+            memset(&p->private, 0, sizeof(p->private));
+            memset(p->dma, 0xa5, sizeof(p->dma));
+            args.pDmaBuffer = p->dma;
+            args.pDmaBufferPrivateData = &p->private;
+            CHECK(osvgpu_wddm_render_clear(&context, &args) == STATUS_SUCCESS);
+            const UINT rects = copy.bytes > OSVGPU_TWOD_BYTE_RECT_MAX ? 2u : 1u;
+            const UINT words = rects * RECT;
+            CHECK(p->private.dma_bytes == words * sizeof(ULONG) &&
+                args.pDmaBuffer == p->dma + words && p->dma[words] == 0xa5a5a5a5 &&
+                !memcmp(p->private.buffer_copy_dma, p->dma, p->private.dma_bytes));
+            ULONG done = 0;
+            for (UINT r = 0; r < rects; ++r) {
+                ULONG regs[0x900 / 4];
+                memset(regs, 0, sizeof(regs));
+                const uint32_t *stream = p->dma + r * RECT;
+                for (UINT at = 0; at < RECT;) {
+                    const uint32_t header = stream[at++];
+                    const UINT method = (header & 0x1fffu), count = (header >> 16) & 0x1fffu;
+                    CHECK(method + count <= RTL_NUMBER_OF(regs) && count <= RECT - at);
+                    for (UINT k = 0; k < count; ++k) regs[method + k] = stream[at++];
+                }
+                const ULONGLONG source_base = ((ULONGLONG)regs[0x250 / 4] << 32) | regs[0x254 / 4];
+                const ULONGLONG destination_base =
+                    ((ULONGLONG)regs[0x220 / 4] << 32) | regs[0x224 / 4];
+                const ULONG source_pitch = regs[0x244 / 4], destination_pitch = regs[0x214 / 4];
+                const ULONG count = regs[0x8b8 / 4];
+                CHECK(source_base + regs[0x8d4 / 4] ==
+                    buffers[0].gpu_virtual_address + copy.source_offset + done);
+                CHECK(destination_base + regs[0x8b0 / 4] ==
+                    buffers[1].gpu_virtual_address + copy.destination_offset + done);
+                CHECK(!(source_base & 127) && !(destination_base & 127) &&
+                    !(source_pitch & 127) && !(destination_pitch & 127) &&
+                    source_pitch <= 65408 && destination_pitch <= 65408);
+                CHECK(source_base >= buffers[0].gpu_virtual_address &&
+                    source_base + source_pitch <= buffers[0].gpu_virtual_address + BYTES &&
+                    destination_base >= buffers[1].gpu_virtual_address &&
+                    destination_base + destination_pitch <=
+                        buffers[1].gpu_virtual_address + BYTES);
+                done += count;
+            }
+            CHECK(done == copy.bytes);
+            ++packets_checked;
+        }
+    /* The protocol limit is unchanged: one byte more is still refused. */
+    copy.source_offset = copy.destination_offset = 0;
+    copy.bytes = 65473;
+    args.pDmaBuffer = p->dma;
+    args.pDmaBufferPrivateData = &p->private;
+    check_render_failure(&args, STATUS_INVALID_PARAMETER);
+    /* A DMA buffer that holds one rectangle cannot take a two-rectangle copy. */
+    copy.bytes = 65472;
+    args.DmaSize = RECT * sizeof(ULONG);
+    check_render_failure(&args, STATUS_GRAPHICS_INSUFFICIENT_DMA_BUFFER);
+
+    const osvgpu_twod_buffer source = {buffers[0].gpu_virtual_address, BYTES};
+    const osvgpu_twod_buffer destination = {buffers[1].gpu_virtual_address, BYTES};
+    size_t words = 0;
+    copy.source_offset = 63;
+    copy.destination_offset = 5;
+    memset(p, 0, sizeof(*p));
+    CHECK(osvgpu_encode_twod_bytes(&source, &destination, 63, 5, 65472, p->expected,
+        RTL_NUMBER_OF(p->expected), &words) == OSVGPU_OK && words == 2 * RECT);
+    p->bytes = (ULONG)(words * sizeof(ULONG));
+    args.pDmaBuffer = p->dma;
+    args.pDmaBufferPrivateData = &p->private;
+    args.DmaSize = p->bytes;
+    CHECK(osvgpu_wddm_render_clear(&context, &args) == STATUS_SUCCESS);
+    CHECK(p->private.dma_bytes == p->bytes && !memcmp(p->dma, p->expected, p->bytes));
+    memset(p->dma, 0x6b, sizeof(p->dma)); /* SubmitCommand uses the private copy. */
+    DXGKARG_SUBMITCOMMAND submit = {
+        .hContext = &context, .DmaBufferSize = p->bytes,
+        .DmaBufferSubmissionEndOffset = p->bytes,
+        .pDmaBufferPrivateData = &p->private, .DmaBufferPrivateDataSize = sizeof(p->private),
+        .SubmissionFenceId = 58,
+    };
+    const UINT copy_end = FIELD_OFFSET(osvgpu_wddm_dma_private, buffer_copy_dma) + p->bytes;
+    CHECK(copy_end <= sizeof(p->private));
+    submit.DmaBufferPrivateDataSubmissionEndOffset = copy_end - 1;
+    CHECK(osvgpu_wddm_submit_command(&adapter, &submit) == STATUS_INVALID_PARAMETER);
+    submit.DmaBufferPrivateDataSubmissionEndOffset = sizeof(p->private);
+    /* Neither one nor two rectangles. */
+    p->private.dma_bytes = submit.DmaBufferSubmissionEndOffset = p->bytes - sizeof(ULONG);
+    CHECK(osvgpu_wddm_submit_command(&adapter, &submit) == STATUS_INVALID_PARAMETER);
+    p->private.dma_bytes = submit.DmaBufferSubmissionEndOffset = p->bytes;
+    CHECK(!adapter.graphics_queue_count);
+    CHECK(osvgpu_wddm_submit_command(&adapter, &submit) == STATUS_SUCCESS);
+    CHECK(adapter.graphics_queue_count == 1);
+    complete();
+    CHECK(!adapter.graphics_queue_count && notified_fence == 58 && !faulted_fence);
+    printf("Vulkan copy offline: %lu packets of an older ICD (65280..65472 bytes) accepted inside both allocations; 65473 refused; a %lu-byte two-rectangle DMA completed fence 58\n",
+        packets_checked, p->bytes);
 }
 
 static void compute_prepare_gate(void)
@@ -1137,6 +1277,7 @@ void mainCRTStartup(void)
     spirv_draw();
     rectangle_fill();
     vulkan_buffer_copy();
+    vulkan_buffer_copy_legacy();
     compute_prepare_gate();
     ExitProcess(0);
 }

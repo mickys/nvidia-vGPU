@@ -366,6 +366,7 @@ struct osvgpu_wddm_probe_state {
     UINT allocation_list_size;
     bool destination_locked;
     bool spirv_submit, spirv_render_pass;
+    bool copy_pitch128; /* OSVGPU_UMD_ADAPTER_BUFFER_COPY_PITCH128 */
 
     bool pending() const
     {
@@ -569,6 +570,24 @@ static inline NTSTATUS osvgpu_submit_wddm_packet(osvgpu_wddm_probe_state &state,
     return status;
 }
 
+/* A miniport without OSVGPU_UMD_ADAPTER_BUFFER_COPY_PITCH128 describes each
+ * side of a copy from the address rounded down to 64 to its end rounded up to
+ * 64. Some of those surfaces fault the 2D engine and stop Windows (Xid 69,
+ * bugcheck 0x116). This accepts exactly the packets for which that miniport
+ * builds the same surfaces as a fixed one: both bases and both pitches are
+ * multiples of 128. Allocations are page aligned, so offsets decide it. */
+static inline bool osvgpu_copy_safe_without_pitch128(UINT source_offset,
+    UINT destination_offset, UINT bytes)
+{
+    if (!bytes || bytes > OSVGPU_VULKAN_COPY_CHUNK_BYTES) return false;
+    const UINT offsets[] = {source_offset, destination_offset};
+    for (const UINT offset : offsets) {
+        if (offset & 64u) return false;
+        if (((offset & 63u) + bytes + 63u) & 64u) return false;
+    }
+    return true;
+}
+
 /* General buffer path: handles and byte extents come from real VkBuffer
  * bindings. Unlike the discovery probe, this does not assume two 4096-byte
  * slots and permits identical allocation handles when the KMD validates the
@@ -582,6 +601,11 @@ static inline NTSTATUS osvgpu_submit_wddm_buffer_copy(osvgpu_wddm_probe_state &s
         destination_offset > destination_bytes || bytes > source_bytes - source_offset ||
         bytes > destination_bytes - destination_offset)
         return STATUS_INVALID_PARAMETER;
+    /* Nothing reaches the GPU for a packet an unfixed miniport cannot carry:
+     * the submission fails and the ICD reports a lost device. */
+    if (!state.copy_pitch128 &&
+        !osvgpu_copy_safe_without_pitch128(source_offset, destination_offset, bytes))
+        return STATUS_NOT_SUPPORTED;
     const osvgpu_wddm_buffer_copy copy{
         OSVGPU_WDDM_COMMAND_MAGIC, OSVGPU_WDDM_COMMAND_VERSION,
         sizeof(osvgpu_wddm_buffer_copy), OSVGPU_WDDM_COMMAND_COPY_BUFFER,
@@ -719,6 +743,7 @@ static inline NTSTATUS osvgpu_open_wddm_transfer_queue(LUID luid,
     state.allocation_list_size = context.AllocationListSize;
     state.spirv_submit = (info.features & OSVGPU_UMD_FEATURE_SPIRV_SUBMIT) != 0;
     state.spirv_render_pass = (info.features & OSVGPU_UMD_FEATURE_SPIRV_RENDER_PASS) != 0;
+    state.copy_pitch128 = (info.reserved & OSVGPU_UMD_ADAPTER_BUFFER_COPY_PITCH128) != 0;
     return STATUS_SUCCESS;
 }
 

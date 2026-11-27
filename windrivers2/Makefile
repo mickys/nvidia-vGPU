@@ -933,6 +933,39 @@ $(BUILD)/test_vulkan_core_lifetime.exe: tests/test_vulkan_core_lifetime.cpp test
 	  -idirafter "$(VULKAN_HEADERS)" -DOSVGPU_WDDM_FIXTURE -static -Wl,--no-insert-timestamp \
 	  -o "$@" "$<" src/um/osvgpu_vulkan_icd.cpp -x c++ src/shader.c -ldxgi -ldxguid
 
+# Memory, buffer and buffer-transfer commands. The native runner takes a
+# Khronos loader and an ICD path; the fixture links the ICD with a fake KMT.
+.PHONY: vulkan-memory-test
+vulkan-memory-test: $(BUILD)/test_vulkan_memory.exe $(BUILD)/test_vulkan_memory_fixture.exe $(BUILD)/test_vulkan_copy_compat.exe
+
+$(BUILD)/test_vulkan_memory.exe: tests/test_vulkan_memory.cpp Makefile
+	mkdir -p "$(BUILD)"
+	$(WINCXX) -std=c++17 -Wall -Wextra -Werror -Wno-missing-field-initializers -O2 -idirafter "$(VULKAN_HEADERS)" \
+	  -static -Wl,--no-insert-timestamp -o "$@" "$<"
+
+# The fake KMT's copy engine: this tree's 2D encoder and a model of the
+# geometry of miniport 2026.11.27.357.
+VULKAN_FAKE_MINIPORT := $(BUILD)/vulkan_fake_miniport.o $(BUILD)/vulkan_fake_wire.o
+
+$(BUILD)/vulkan_fake_miniport.o: tests/vulkan_fake_miniport.c tests/vulkan_fake_miniport.h include/osvgpu/wire.h Makefile
+	mkdir -p "$(BUILD)"
+	$(WINCC) -std=c11 -Wall -Wextra -Werror -O2 -Iinclude -c -o "$@" "$<"
+
+$(BUILD)/vulkan_fake_wire.o: src/wire.c include/osvgpu/wire.h include/osvgpu/mip_layout.h include/osvgpu/escape.h $(DRAW_INTERNAL_HEADERS) Makefile
+	mkdir -p "$(BUILD)"
+	$(WINCC) -std=c11 -O2 -Iinclude -c -o "$@" "$<"
+
+$(BUILD)/test_vulkan_memory_fixture.exe $(BUILD)/test_vulkan_copy_compat.exe: $(BUILD)/%.exe: tests/vulkan_fake_kmt.hpp tests/vulkan_fake_miniport.h $(VULKAN_FAKE_MINIPORT) src/um/osvgpu_vulkan_icd.cpp src/shader.c $(VULKAN_ICD_PARTS) src/um/osvgpu_vulkan_wddm.hpp include/osvgpu/shader.h include/osvgpu/umd_protocol.h include/osvgpu/compiler.h include/osvgpu/spirv_graphics.h Makefile
+	mkdir -p "$(BUILD)"
+	$(WINCXX) -std=c++17 -Wall -Wextra -Werror -Wno-missing-field-initializers -O2 -Iinclude -idirafter "$(SDK_SHARED)" \
+	  -idirafter "$(VULKAN_HEADERS)" -DOSVGPU_WDDM_FIXTURE -DOSVGPU_TEST_FAKE_KMT -static -Wl,--no-insert-timestamp \
+	  -o "$@" "$(VULKAN_FAKE_TEST_SOURCE)" $(VULKAN_FAKE_MINIPORT) src/um/osvgpu_vulkan_icd.cpp -x c++ src/shader.c -ldxgi -ldxguid
+
+$(BUILD)/test_vulkan_memory_fixture.exe: VULKAN_FAKE_TEST_SOURCE := tests/test_vulkan_memory.cpp
+$(BUILD)/test_vulkan_memory_fixture.exe: tests/test_vulkan_memory.cpp
+$(BUILD)/test_vulkan_copy_compat.exe: VULKAN_FAKE_TEST_SOURCE := tests/test_vulkan_copy_compat.cpp
+$(BUILD)/test_vulkan_copy_compat.exe: tests/test_vulkan_copy_compat.cpp
+
 # Native diagnosis helpers: what a loader enumerates, and the discovery probe
 # with every KMT call logged.
 .PHONY: vulkan-tools

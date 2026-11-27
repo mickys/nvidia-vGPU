@@ -2196,6 +2196,7 @@ static NTSTATUS APIENTRY query_adapter(const D3DKMT_QUERYADAPTERINFO *args)
     info->size = sizeof(*info);
     info->device_id = 0x26b1;
     info->features = disable_copy ? 0 : OSVGPU_UMD_FEATURE_VULKAN_BUFFER_COPY;
+    info->reserved = disable_copy ? 0 : OSVGPU_UMD_ADAPTER_BUFFER_COPY_PITCH128;
     return fail == 'Q' ? STATUS_ACCESS_DENIED : STATUS_SUCCESS;
 }
 
@@ -3174,11 +3175,12 @@ static void test_public_buffer_memory(PFN_vkGetInstanceProcAddr gipa,
     VkPhysicalDeviceMemoryProperties memory_properties{};
     get_memory_properties(physical, &memory_properties);
     assert(memory_properties.memoryHeapCount == 1 && memory_properties.memoryHeaps[0].size ==
-        (1ull << 30) && memory_properties.memoryHeaps[0].flags == 0 &&
+        (1ull << 30) && memory_properties.memoryHeaps[0].flags == VK_MEMORY_HEAP_DEVICE_LOCAL_BIT &&
         memory_properties.memoryTypeCount == 1 &&
         memory_properties.memoryTypes[0].heapIndex == 0 &&
         memory_properties.memoryTypes[0].propertyFlags ==
-            (VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT));
+            (VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+             VK_MEMORY_PROPERTY_HOST_COHERENT_BIT));
 
     trace.clear();
     api_resource_count = 0;
@@ -4020,8 +4022,8 @@ static void test_public_buffer_memory(PFN_vkGetInstanceProcAddr gipa,
     std::puts("PASS binary semaphore cross-device signal/wait rejection preserves owner state");
 
     api_expected_copies[0] = {1, 5, 3};
-    api_expected_copies[1] = {1000, 2000, 65472};
-    api_expected_copies[2] = {66472, 67472, 8};
+    api_expected_copies[1] = {1000, 2000, 65280};
+    api_expected_copies[2] = {66280, 67280, 200};
     api_expected_copies[3] = {68000, 69000, 3};
     api_expected_copy_count = 4;
     api_expected_copy_index = 0;
@@ -4220,10 +4222,10 @@ static void test_public_buffer_memory(PFN_vkGetInstanceProcAddr gipa,
     buffer_dependency.pBufferMemoryBarriers = &transfer_to_host;
     osvgpu_vulkan_fixture_cmd_pipeline_barrier2(second_command, &buffer_dependency);
     assert(end(second_command) == VK_SUCCESS);
-    api_expected_copies[0] = {0, 0, 65472};
-    api_expected_copies[1] = {65472, 65472, 64};
-    api_expected_copies[2] = {0, 4, 65472};
-    api_expected_copies[3] = {65472, 65476, 4524};
+    api_expected_copies[0] = {0, 0, 65280};
+    api_expected_copies[1] = {65280, 65280, 256};
+    api_expected_copies[2] = {0, 4, 65280};
+    api_expected_copies[3] = {65280, 65284, 4716};
     api_expected_copies[4] = {20, 1, 3};
     api_expected_copies[5] = {0, 100, 8};
     api_expected_copies[6] = {0, 104, 8};
@@ -12342,15 +12344,15 @@ int main()
     assert(enumerate_device_extensions);
     uint32_t extension_count = 0;
     assert(enumerate_device_extensions(physical, nullptr, &extension_count, nullptr) ==
-        VK_SUCCESS && extension_count == 6);
-    VkExtensionProperties extensions[6]{};
+        VK_SUCCESS && extension_count == 7);
+    VkExtensionProperties extensions[7]{};
     extension_count = 1;
     assert(enumerate_device_extensions(physical, nullptr, &extension_count, extensions) ==
         VK_INCOMPLETE && extension_count == 1 &&
         std::strcmp(extensions[0].extensionName, VK_KHR_MAINTENANCE1_EXTENSION_NAME) == 0);
-    extension_count = 6;
+    extension_count = 7;
     assert(enumerate_device_extensions(physical, nullptr, &extension_count, extensions) ==
-        VK_SUCCESS && extension_count == 6 &&
+        VK_SUCCESS && extension_count == 7 &&
         std::strcmp(extensions[0].extensionName, VK_KHR_MAINTENANCE1_EXTENSION_NAME) == 0 &&
         std::strcmp(extensions[1].extensionName, VK_KHR_BIND_MEMORY_2_EXTENSION_NAME) == 0 &&
         std::strcmp(extensions[2].extensionName, VK_KHR_GET_MEMORY_REQUIREMENTS_2_EXTENSION_NAME) == 0 &&
@@ -12359,8 +12361,10 @@ int main()
         std::strcmp(extensions[4].extensionName,
             VK_KHR_DESCRIPTOR_UPDATE_TEMPLATE_EXTENSION_NAME) == 0 &&
         extensions[4].specVersion == VK_KHR_DESCRIPTOR_UPDATE_TEMPLATE_SPEC_VERSION &&
-        std::strcmp(extensions[5].extensionName, VK_KHR_TIMELINE_SEMAPHORE_EXTENSION_NAME) == 0 &&
-        extensions[5].specVersion == VK_KHR_TIMELINE_SEMAPHORE_SPEC_VERSION);
+        std::strcmp(extensions[5].extensionName, VK_KHR_MAP_MEMORY_2_EXTENSION_NAME) == 0 &&
+        extensions[5].specVersion == VK_KHR_MAP_MEMORY_2_SPEC_VERSION &&
+        std::strcmp(extensions[6].extensionName, VK_KHR_TIMELINE_SEMAPHORE_EXTENSION_NAME) == 0 &&
+        extensions[6].specVersion == VK_KHR_TIMELINE_SEMAPHORE_SPEC_VERSION);
     for (const auto &extension : extensions) {
         assert(std::strcmp(extension.extensionName, VK_KHR_CALIBRATED_TIMESTAMPS_EXTENSION_NAME) &&
             std::strcmp(extension.extensionName, VK_EXT_CALIBRATED_TIMESTAMPS_EXTENSION_NAME));

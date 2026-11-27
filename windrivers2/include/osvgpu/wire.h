@@ -3988,12 +3988,35 @@ int osvgpu_encode_twod_rect(const osvgpu_twod_surface *source,
     uint32_t height, uint32_t argb_fill, uint32_t *push, size_t capacity,
     size_t *written);
 
-/* One byte-exact linear Y8 copy on the existing 2D subchannel. Allocation
- * views name real, 64-byte-aligned/padded GPU backing. Offsets and lengths are
- * byte quantities; disjoint ranges of the same allocation are supported.
- * The caller chunks longer transfers and owns scheduling/completion. This
- * encoder does not establish Vulkan resource validity or hardware admission. */
+/* Byte-exact linear Y8 copy on the existing 2D subchannel. A view names real
+ * GPU backing: gpu_va and allocation_bytes are multiples of
+ * OSVGPU_TWOD_BYTE_PITCH_ALIGNMENT (other views are refused). Offsets and
+ * lengths are byte quantities; disjoint ranges of the same allocation are
+ * supported. Every emitted surface, from its aligned base to base + pitch,
+ * lies inside the view: the base is the accessed address rounded down and the
+ * pitch ends at the accessed end rounded up, both to that alignment.
+ *
+ * With a 64-byte pitch FERMI_TWOD_A raises a class error (Xid 69) on Ada, the
+ * channel dies and Windows stops with bugcheck 0x116, so both pitch-linear
+ * views use 128-byte aligned bases and pitches.
+ *
+ * OSVGPU_TWOD_BYTE_COPY_MAX is the largest request, unchanged from the first
+ * COPY_BUFFER protocol (user mode up to 2026.11.27.357 sends this much in one
+ * packet). One rectangle carries at most OSVGPU_TWOD_BYTE_RECT_MAX bytes,
+ * which keeps its pitch at or below 65408 with either 127-byte prefix; a
+ * longer request is emitted as two rectangles. `capacity` must hold
+ * osvgpu_twod_bytes_dwords(bytes) words. The caller chunks longer transfers
+ * and owns scheduling/completion. This encoder does not establish Vulkan
+ * resource validity or hardware admission. */
+#define OSVGPU_TWOD_BYTE_PITCH_ALIGNMENT 128u
+#define OSVGPU_TWOD_BYTE_RECT_MAX 65280u
 #define OSVGPU_TWOD_BYTE_COPY_MAX (65535u - 63u)
+#define OSVGPU_TWOD_BYTE_COPY_DWORDS (2u * OSVGPU_TWOD_COPY_DWORDS)
+static inline uint32_t osvgpu_twod_bytes_dwords(uint32_t bytes)
+{
+    return bytes > OSVGPU_TWOD_BYTE_RECT_MAX ?
+        OSVGPU_TWOD_BYTE_COPY_DWORDS : OSVGPU_TWOD_COPY_DWORDS;
+}
 typedef struct osvgpu_twod_buffer {
     uint64_t gpu_va, allocation_bytes;
 } osvgpu_twod_buffer;

@@ -83,6 +83,7 @@ static NTSTATUS APIENTRY query_adapter(const D3DKMT_QUERYADAPTERINFO *args)
     info->size = sizeof(*info);
     info->device_id = 0x26b1;
     info->features = OSVGPU_UMD_FEATURE_VULKAN_BUFFER_COPY;
+    info->reserved = OSVGPU_UMD_ADAPTER_BUFFER_COPY_PITCH128;
     return STATUS_SUCCESS;
 }
 static NTSTATUS APIENTRY create_device(D3DKMT_CREATEDEVICE *args)

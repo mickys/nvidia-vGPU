@@ -179,6 +179,11 @@ static inline uint32_t osvgpu_umd_layer_count(uint32_t flags)
 #define OSVGPU_WDDM_COMMAND_COPY_BUFFER 18u
 #define OSVGPU_WDDM_COMMAND_FILL_RECT 19u
 #define OSVGPU_VULKAN_COPY_PAGE_BYTES 4096u
+/* Bytes the Vulkan ICD puts in one COPY_BUFFER packet; longer transfers are
+ * split. Every miniport accepts it. The miniport's own limit stays
+ * OSVGPU_TWOD_BYTE_COPY_MAX (wire.h, 65472), which ICDs up to 2026.11.27.357
+ * send. */
+#define OSVGPU_VULKAN_COPY_CHUNK_BYTES 65280u
 
 typedef struct osvgpu_wddm_buffer_copy {
     uint32_t magic, version, size, operation;
@@ -260,8 +265,13 @@ typedef struct osvgpu_umd_adapter_info {
     uint32_t size;
     uint32_t device_id;
     uint32_t features;
-    uint32_t reserved;
+    uint32_t reserved; /* second capability word, OSVGPU_UMD_ADAPTER_* */
 } osvgpu_umd_adapter_info;
+
+/* In reserved. COPY_BUFFER surfaces use 128-byte aligned bases and pitches.
+ * Zero on 2026.11.27.357 and earlier, whose 64-byte geometry stops Windows
+ * for some offsets and lengths; see osvgpu_vulkan_wddm.hpp. */
+#define OSVGPU_UMD_ADAPTER_BUFFER_COPY_PITCH128 0x00000001u
 
 /* Bounded WDDM command stream accepted by DxgkDdiRender. Allocation identity
  * travels in the WDDM allocation list; user mode never supplies a GPU VA. */

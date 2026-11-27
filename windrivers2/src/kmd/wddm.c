@@ -456,7 +456,8 @@ typedef struct osvgpu_wddm_dma_private {
     ULONG has_textures;
     union {
         struct osvgpu_texture_pools textures;
-        ULONG buffer_copy_dma[OSVGPU_TWOD_COPY_DWORDS];
+        /* One rectangle, or two for a request above OSVGPU_TWOD_BYTE_RECT_MAX. */
+        ULONG buffer_copy_dma[OSVGPU_TWOD_BYTE_COPY_DWORDS];
 #if OSVGPU_EXPERIMENTAL_CLEAR_REFERENCE
         struct {
             ULONGLONG generation;
@@ -3943,8 +3944,10 @@ static NTSTATUS APIENTRY osvgpu_wddm_query_adapter_info(
                          OSVGPU_UMD_FEATURE_PITCH_2D_ANISO_16 |
                          OSVGPU_UMD_FEATURE_TEXTURE_2D_ANISO |
                          OSVGPU_UMD_FEATURE_RG32_FLOAT;
-        if (OSVGPU_INTERNAL_VULKAN_BUFFER_COPY)
+        if (OSVGPU_INTERNAL_VULKAN_BUFFER_COPY) {
             info->features |= OSVGPU_UMD_FEATURE_VULKAN_BUFFER_COPY;
+            info->reserved |= OSVGPU_UMD_ADAPTER_BUFFER_COPY_PITCH128;
+        }
         if (OSVGPU_INTERNAL_SPIRV_SUBMIT)
             info->features |= OSVGPU_UMD_FEATURE_SPIRV_SUBMIT;
         if (OSVGPU_SPIRV_RENDER_PASS_ENABLED)
@@ -8549,7 +8552,8 @@ static NTSTATUS osvgpu_wddm_render_copy(HANDLE context_handle,
     osvgpu_wddm_dma_private *private_data;
     osvgpu_twod_buffer src, dst;
     osvgpu_twod_surface color_src, color_dst;
-    uint32_t push[OSVGPU_TWOD_COPY_DWORDS];
+    uint32_t push[OSVGPU_TWOD_BYTE_COPY_DWORDS];
+    C_ASSERT(OSVGPU_TWOD_BYTE_COPY_DWORDS >= OSVGPU_TWOD_COPY_DWORDS);
     size_t words;
 
     if (!context || context->magic != OSVGPU_WDDM_CONTEXT_MAGIC ||
@@ -9544,13 +9548,17 @@ static NTSTATUS APIENTRY osvgpu_wddm_submit_command(
 
     const void *dma = dma_private->dma_buffer;
     if (buffer_copy) {
+        /* One or two rectangles. The size was already matched against the
+         * submitted DMA range above; read it once for the range checks. */
+        const UINT copy_bytes = dma_private->dma_bytes;
         const UINT copy_end = FIELD_OFFSET(osvgpu_wddm_dma_private, buffer_copy_dma) +
-            sizeof(dma_private->buffer_copy_dma);
-        if (args->DmaBufferSubmissionStartOffset != 0 ||
+            copy_bytes;
+        if ((copy_bytes != OSVGPU_TWOD_COPY_DWORDS * sizeof(ULONG) &&
+             copy_bytes != sizeof(dma_private->buffer_copy_dma)) ||
+            args->DmaBufferSubmissionStartOffset != 0 ||
             args->DmaBufferPrivateDataSubmissionStartOffset != 0 ||
             args->DmaBufferPrivateDataSubmissionEndOffset < copy_end ||
-            args->DmaBufferPrivateDataSubmissionEndOffset > args->DmaBufferPrivateDataSize ||
-            dma_private->dma_bytes != sizeof(dma_private->buffer_copy_dma)) {
+            args->DmaBufferPrivateDataSubmissionEndOffset > args->DmaBufferPrivateDataSize) {
             KeReleaseSpinLock(&adapter->graphics_submit_lock, old_irql);
             osvgpu_wddm_record_qword(L"SubmitBufferCopyRejectPrivateRangeTrace",
                 ((ULONGLONG)args->DmaBufferPrivateDataSubmissionStartOffset << 32) |

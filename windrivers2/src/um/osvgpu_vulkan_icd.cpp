@@ -844,6 +844,7 @@ struct VkDevice_T {
     uint32_t dynamic_state_groups; // vulkan/dynamic_state.inc
     bool bind_memory2_enabled;
     bool memory_requirements2_enabled;
+    bool map_memory2_enabled;
     bool timeline_semaphore_extension_enabled;
     bool timeline_semaphore_enabled;
     bool device_memory_requirements_fixture_enabled;
@@ -3406,12 +3407,14 @@ static VKAPI_ATTR void VKAPI_CALL get_memory_properties(
     if (physical && physical->instance &&
         owns_physical(physical)) {
         out->memoryTypeCount = 1;
-        out->memoryTypes[0].propertyFlags = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
-            VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+        /* One snooped system-memory type. Vulkan requires a DEVICE_LOCAL type
+         * and heap; this is the only (hence most device-efficient) one. */
+        out->memoryTypes[0].propertyFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT |
+            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
         out->memoryTypes[0].heapIndex = 0;
         out->memoryHeapCount = 1;
         out->memoryHeaps[0].size = osvgpu_memory_heap_bytes;
-        out->memoryHeaps[0].flags = 0;
+        out->memoryHeaps[0].flags = VK_MEMORY_HEAP_DEVICE_LOCAL_BIT;
     }
 #else
     (void)physical;
@@ -3432,7 +3435,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL enumerate_device_extensions(
     if (!count) return VK_ERROR_INITIALIZATION_FAILED;
     if (layer) return VK_ERROR_LAYER_NOT_PRESENT;
     if (!physical) return VK_ERROR_INITIALIZATION_FAILED;
-    constexpr uint32_t extension_count = 5
+    constexpr uint32_t extension_count = 6
 #ifdef OSVGPU_WDDM_FIXTURE
         + 1
 #endif
@@ -3449,7 +3452,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL enumerate_device_extensions(
     const uint32_t versions[] = { VK_KHR_MAINTENANCE1_SPEC_VERSION,
         VK_KHR_BIND_MEMORY_2_SPEC_VERSION, VK_KHR_GET_MEMORY_REQUIREMENTS_2_SPEC_VERSION,
         VK_EXT_TOOLING_INFO_SPEC_VERSION,
-        VK_KHR_DESCRIPTOR_UPDATE_TEMPLATE_SPEC_VERSION
+        VK_KHR_DESCRIPTOR_UPDATE_TEMPLATE_SPEC_VERSION, VK_KHR_MAP_MEMORY_2_SPEC_VERSION
 #ifdef OSVGPU_WDDM_FIXTURE
         , VK_KHR_TIMELINE_SEMAPHORE_SPEC_VERSION
 #endif
@@ -3462,7 +3465,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL enumerate_device_extensions(
     const char *names[] = { VK_KHR_MAINTENANCE1_EXTENSION_NAME,
         VK_KHR_BIND_MEMORY_2_EXTENSION_NAME, VK_KHR_GET_MEMORY_REQUIREMENTS_2_EXTENSION_NAME,
         VK_EXT_TOOLING_INFO_EXTENSION_NAME,
-        VK_KHR_DESCRIPTOR_UPDATE_TEMPLATE_EXTENSION_NAME
+        VK_KHR_DESCRIPTOR_UPDATE_TEMPLATE_EXTENSION_NAME, VK_KHR_MAP_MEMORY_2_EXTENSION_NAME
 #ifdef OSVGPU_WDDM_FIXTURE
         , VK_KHR_TIMELINE_SEMAPHORE_EXTENSION_NAME
 #endif
@@ -7342,6 +7345,8 @@ static bool graphics_enabled(VkDevice device)
     return device && device->transfer && device->transfer->backend.spirv_render_pass;
 }
 
+static bool buffer_create_chain_supported(const void *next);
+
 static constexpr VkBufferUsageFlags supported_buffer_usage =
     VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT
 #ifdef OSVGPU_WDDM_FIXTURE
@@ -7357,9 +7362,9 @@ static VKAPI_ATTR VkResult VKAPI_CALL create_buffer(VkDevice device,
     *out = VK_NULL_HANDLE;
     VkDeviceSize requirements_size = 0;
     if (!device || !info || info->sType != VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO ||
-        info->pNext || info->flags || !valid_object_allocator(allocator) ||
-        info->sharingMode != VK_SHARING_MODE_EXCLUSIVE || info->queueFamilyIndexCount ||
-        info->pQueueFamilyIndices || !info->usage ||
+        !buffer_create_chain_supported(info->pNext) || info->flags ||
+        !valid_object_allocator(allocator) ||
+        info->sharingMode != VK_SHARING_MODE_EXCLUSIVE || !info->usage ||
         (info->usage & ~(supported_buffer_usage | (graphics_enabled(device) ?
             VK_BUFFER_USAGE_VERTEX_BUFFER_BIT : 0))))
         return VK_ERROR_FEATURE_NOT_PRESENT;
@@ -7677,7 +7682,7 @@ static VKAPI_ATTR void VKAPI_CALL get_buffer_memory_requirements2(VkDevice devic
     out->memoryRequirements = {};
     if (!device || !device->memory_requirements2_enabled || !info ||
         info->sType != VK_STRUCTURE_TYPE_BUFFER_MEMORY_REQUIREMENTS_INFO_2 ||
-        !info->buffer || info->pNext) return;
+        !info->buffer) return;
     get_buffer_memory_requirements(device, info->buffer, &out->memoryRequirements);
 }
 
@@ -7724,7 +7729,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL bind_buffer_memory2(VkDevice device,
     if (!device || !device->bind_memory2_enabled || (count && !infos)) return VK_ERROR_INITIALIZATION_FAILED;
     for (uint32_t i = 0; i < count; ++i) {
         const auto &info = infos[i];
-        if (info.sType != VK_STRUCTURE_TYPE_BIND_BUFFER_MEMORY_INFO || info.pNext)
+        if (info.sType != VK_STRUCTURE_TYPE_BIND_BUFFER_MEMORY_INFO)
             return VK_ERROR_FEATURE_NOT_PRESENT;
         const VkResult result = bind_buffer_memory(device, info.buffer, info.memory, info.memoryOffset);
         if (result != VK_SUCCESS) return result;
@@ -8340,6 +8345,33 @@ osvgpu_vulkan_fixture_get_device_image_subresource_layout_khr(
 #endif
 #endif
 
+/* Skip structures the driver does not recognise, as the specification asks.
+ * Requests for capabilities this device lacks (allocation flags, external
+ * handle export or import) are still refused. */
+static bool memory_allocate_chain_supported(const void *next)
+{
+    for (auto *chain = static_cast<const VkBaseInStructure *>(next); chain;
+         chain = chain->pNext) {
+        if (chain->sType == VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO &&
+            reinterpret_cast<const VkMemoryAllocateFlagsInfo *>(chain)->flags)
+            return false;
+        if (chain->sType == VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO &&
+            reinterpret_cast<const VkExportMemoryAllocateInfo *>(chain)->handleTypes)
+            return false;
+    }
+    return true;
+}
+
+static bool buffer_create_chain_supported(const void *next)
+{
+    for (auto *chain = static_cast<const VkBaseInStructure *>(next); chain;
+         chain = chain->pNext)
+        if (chain->sType == VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO &&
+            reinterpret_cast<const VkExternalMemoryBufferCreateInfo *>(chain)->handleTypes)
+            return false;
+    return true;
+}
+
 static void rollback_memory_reservation(VkDevice device, VkDeviceSize committed)
 {
     AcquireSRWLockExclusive(&device->sync_lock);
@@ -8361,8 +8393,8 @@ static VKAPI_ATTR VkResult VKAPI_CALL allocate_memory(VkDevice device,
     if (!out) return VK_ERROR_INITIALIZATION_FAILED;
     *out = VK_NULL_HANDLE;
     if (!device || !info || info->sType != VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO ||
-        info->pNext || info->memoryTypeIndex != 0 || !info->allocationSize ||
-        !valid_object_allocator(allocator))
+        info->memoryTypeIndex != 0 || !info->allocationSize ||
+        !valid_object_allocator(allocator) || !memory_allocate_chain_supported(info->pNext))
         return VK_ERROR_FEATURE_NOT_PRESENT;
     const VkDeviceSize committed = (info->allocationSize + osvgpu_page_bytes - 1) &
         ~(osvgpu_page_bytes - 1);
@@ -8590,15 +8622,15 @@ static VkResult validate_mapped_ranges(VkDevice device, uint32_t count,
     VkResult result = VK_SUCCESS;
     for (uint32_t i = 0; i < count; ++i) {
         const auto &range = ranges[i];
-        if (range.sType != VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE || range.pNext ||
+        if (range.sType != VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE ||
             !range.memory || range.memory->owner != device || range.memory->freed ||
             !range.memory->mapped || range.offset > range.memory->size) {
             result = VK_ERROR_MEMORY_MAP_FAILED;
             break;
         }
-        const VkDeviceSize size = range.size == VK_WHOLE_SIZE ?
-            range.memory->size - range.offset : range.size;
         const VkDeviceSize mapped_end = range.memory->mapped_offset + range.memory->mapped_size;
+        const VkDeviceSize size = range.size != VK_WHOLE_SIZE ? range.size :
+            (range.offset < mapped_end ? mapped_end - range.offset : 0);
         if (!size || size > range.memory->size - range.offset ||
             range.offset < range.memory->mapped_offset || range.offset > mapped_end ||
             size > mapped_end - range.offset) {
@@ -11055,7 +11087,8 @@ static NTSTATUS execute_staged_command(VkDevice device, VkRecordedCommand *comma
     VkDeviceSize completed = 0;
     while (completed < command->size) {
         const VkDeviceSize remaining = command->size - completed;
-        const UINT chunk = static_cast<UINT>(remaining > 65472 ? 65472 : remaining);
+        const UINT chunk = static_cast<UINT>(remaining > OSVGPU_VULKAN_COPY_CHUNK_BYTES ?
+            OSVGPU_VULKAN_COPY_CHUNK_BYTES : remaining);
         if (completed > UINT_MAX || command->offset > UINT_MAX - completed)
             return STATUS_INVALID_PARAMETER;
         const NTSTATUS status = osvgpu_submit_wddm_buffer_copy(
@@ -11075,7 +11108,8 @@ static NTSTATUS submit_copy_line(VkDevice device, VkBuffer source, VkDeviceSize 
     while (bytes) {
         if (source_offset > UINT_MAX || destination_offset > UINT_MAX)
             return STATUS_INVALID_PARAMETER;
-        const UINT chunk = static_cast<UINT>(bytes > 65472 ? 65472 : bytes);
+        const UINT chunk = static_cast<UINT>(bytes > OSVGPU_VULKAN_COPY_CHUNK_BYTES ?
+            OSVGPU_VULKAN_COPY_CHUNK_BYTES : bytes);
         const NTSTATUS status = osvgpu_submit_wddm_buffer_copy(device->transfer->backend,
             transfer_calls(), source->allocation, static_cast<UINT>(source->size),
             destination->allocation, static_cast<UINT>(destination->size),
@@ -11299,7 +11333,8 @@ static NTSTATUS execute_command_stream(VkDevice device, osvgpu_submission &submi
                 VkDeviceSize completed = 0;
                 while (completed < region.size) {
                     const VkDeviceSize left = region.size - completed;
-                    const UINT chunk = static_cast<UINT>(left > 65472 ? 65472 : left);
+                    const UINT chunk = static_cast<UINT>(left > OSVGPU_VULKAN_COPY_CHUNK_BYTES ?
+                        OSVGPU_VULKAN_COPY_CHUNK_BYTES : left);
                     const VkDeviceSize source_offset = region.srcOffset + completed;
                     const VkDeviceSize destination_offset = region.dstOffset + completed;
                     if (source_offset > UINT_MAX || destination_offset > UINT_MAX) {
@@ -12689,6 +12724,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL create_device(
     bool maintenance3_enabled = false;
     bool bind_memory2_enabled = false;
     bool memory_requirements2_enabled = false;
+    bool map_memory2_enabled = false;
     bool tooling_info_enabled = false;
 #ifdef OSVGPU_WDDM_FIXTURE
     bool timeline_extension_enabled = false;
@@ -12739,6 +12775,8 @@ static VKAPI_ATTR VkResult VKAPI_CALL create_device(
             enabled = &bind_memory2_enabled;
         else if (!std::strcmp(extension, VK_KHR_GET_MEMORY_REQUIREMENTS_2_EXTENSION_NAME))
             enabled = &memory_requirements2_enabled;
+        else if (!std::strcmp(extension, VK_KHR_MAP_MEMORY_2_EXTENSION_NAME))
+            enabled = &map_memory2_enabled;
         else if (!std::strcmp(extension, VK_EXT_TOOLING_INFO_EXTENSION_NAME))
             enabled = &tooling_info_enabled;
 #ifdef OSVGPU_WDDM_FIXTURE
@@ -12812,6 +12850,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL create_device(
         dynamic_state_enabled[0], dynamic_state_enabled[1], dynamic_state_enabled[2]);
     device->bind_memory2_enabled = bind_memory2_enabled;
     device->memory_requirements2_enabled = memory_requirements2_enabled;
+    device->map_memory2_enabled = map_memory2_enabled;
 #ifdef OSVGPU_WDDM_FIXTURE
     device->timeline_semaphore_extension_enabled = timeline_extension_enabled;
     device->timeline_semaphore_enabled = timeline_extension_enabled && timeline_feature_enabled;
@@ -13099,6 +13138,10 @@ static VKAPI_ATTR void VKAPI_CALL get_sparse_image_format_properties2(
     *count = written;
 }
 
+#ifdef _WIN32
+#include "vulkan/memory.inc"
+#endif
+
 static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL get_device_proc_addr(
     VkDevice device, const char *name)
 {
@@ -13328,6 +13371,7 @@ static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL get_device_proc_addr(
         return reinterpret_cast<PFN_vkVoidFunction>(reset_event);
     if (auto command = render_object_proc_addr(name))
         return command;
+    if (auto proc = osvgpu_memory_device_proc(device, name)) return proc;
 #else
     (void)device; (void)name;
 #endif
@@ -13644,6 +13688,7 @@ vk_icdGetInstanceProcAddr(VkInstance instance, const char *name)
     PROC(vkInvalidateMappedMemoryRanges, invalidate_mapped_ranges);
     if (auto command = render_object_proc_addr(name))
         return command;
+    if (auto proc = osvgpu_memory_instance_proc(name)) return proc;
 #endif
 #undef PROC
     return nullptr;
