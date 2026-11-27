@@ -5,67 +5,90 @@
 // {name, instance extension, provides a listed command,
 //  core 1.x minor its dependencies still need (0: none), dependencies}
 static const UnsupportedExtension unsupported_extensions[] = {
-    /*  0 */ {"VK_AMDX_shader_enqueue", false, true, 1, 9, {12, 31, 33, 38, 49, 54, 58, 59, 60}},
-    /*  1 */ {"VK_EXT_attachment_feedback_loop_dynamic_state", false, true, 0, 2, {43, 2}},
-    /*  2 */ {"VK_EXT_attachment_feedback_loop_layout", false, false, 0, 1, {43}},
-    /*  3 */ {"VK_EXT_color_write_enable", false, true, 0, 1, {43}},
-    /*  4 */ {"VK_EXT_conditional_rendering", false, true, 0, 1, {43}},
-    /*  5 */ {"VK_EXT_depth_bias_control", false, true, 0, 1, {43}},
-    /*  6 */ {"VK_EXT_depth_clamp_control", false, true, 0, 1, {43}},
-    /*  7 */ {"VK_EXT_descriptor_buffer", false, true, 0, 7, {43, 48, 9, 36, 35, 29, 60}},
-    /*  8 */ {"VK_EXT_descriptor_heap", false, true, 0, 5, {36, 35, 43, 29, 40}},
-    /*  9 */ {"VK_EXT_descriptor_indexing", false, false, 0, 2, {43, 48}},
-    /* 10 */ {"VK_EXT_device_generated_commands", false, true, 0, 5, {36, 35, 43, 29, 40}},
-    /* 11 */ {"VK_EXT_discard_rectangles", false, true, 0, 1, {43}},
-    /* 12 */ {"VK_EXT_extended_dynamic_state", false, false, 0, 1, {43}},
-    /* 13 */ {"VK_EXT_fragment_density_map", false, false, 0, 1, {43}},
-    /* 14 */ {"VK_EXT_fragment_density_map_offset", false, true, 0, 7, {43, 13, 47, 51, 31, 33, 38}},
-    /* 15 */ {"VK_EXT_line_rasterization", false, true, 0, 1, {43}},
-    /* 16 */ {"VK_EXT_memory_decompression", false, true, 0, 4, {36, 35, 43, 29}},
-    /* 17 */ {"VK_EXT_mesh_shader", false, true, 1, 2, {58, 59}},
-    /* 18 */ {"VK_EXT_multi_draw", false, true, 0, 1, {43}},
-    /* 19 */ {"VK_EXT_pipeline_creation_cache_control", false, false, 0, 1, {43}},
-    /* 20 */ {"VK_EXT_pipeline_properties", false, true, 0, 1, {43}},
-    /* 21 */ {"VK_EXT_primitive_restart_index", false, true, 0, 1, {43}},
-    /* 22 */ {"VK_EXT_sample_locations", false, true, 0, 1, {43}},
-    /* 23 */ {"VK_EXT_shader_module_identifier", false, true, 0, 2, {43, 19}},
-    /* 24 */ {"VK_EXT_shader_object", false, true, 0, 6, {43, 47, 51, 31, 33, 38}},
-    /* 25 */ {"VK_EXT_transform_feedback", false, true, 0, 1, {43}},
-    /* 26 */ {"VK_EXT_vertex_input_dynamic_state", false, true, 0, 1, {43}},
-    /* 27 */ {"VK_KHR_acceleration_structure", false, false, 1, 3, {9, 29, 32}},
-    /* 28 */ {"VK_KHR_bind_memory2", false, false, 0, 0, {0}},
-    /* 29 */ {"VK_KHR_buffer_device_address", false, false, 0, 3, {36, 35, 43}},
-    /* 30 */ {"VK_KHR_copy_memory_indirect", false, true, 0, 4, {36, 35, 43, 29}},
-    /* 31 */ {"VK_KHR_create_renderpass2", false, false, 0, 3, {43, 47, 51}},
-    /* 32 */ {"VK_KHR_deferred_host_operations", false, false, 0, 0, {0}},
-    /* 33 */ {"VK_KHR_depth_stencil_resolve", false, false, 0, 4, {43, 47, 51, 31}},
-    /* 34 */ {"VK_KHR_device_address_commands", false, true, 0, 6, {43, 12, 36, 35, 29, 60}},
-    /* 35 */ {"VK_KHR_device_group", false, true, 0, 1, {36}},
-    /* 36 */ {"VK_KHR_device_group_creation", true, false, 0, 0, {0}},
-    /* 37 */ {"VK_KHR_draw_indirect_count", false, true, 0, 0, {0}},
-    /* 38 */ {"VK_KHR_dynamic_rendering", false, false, 0, 5, {43, 47, 51, 31, 33}},
-    /* 39 */ {"VK_KHR_dynamic_rendering_local_read", false, true, 0, 6, {43, 47, 51, 31, 33, 38}},
-    /* 40 */ {"VK_KHR_extended_flags", false, false, 0, 1, {43}},
-    /* 41 */ {"VK_KHR_fragment_shading_rate", false, true, 0, 4, {43, 47, 51, 31}},
-    /* 42 */ {"VK_KHR_get_memory_requirements2", false, false, 0, 0, {0}},
-    /* 43 */ {"VK_KHR_get_physical_device_properties2", true, false, 0, 0, {0}},
-    /* 44 */ {"VK_KHR_line_rasterization", false, true, 0, 1, {43}},
-    /* 45 */ {"VK_KHR_maintenance1", false, false, 0, 0, {0}},
-    /* 46 */ {"VK_KHR_maintenance10", false, true, 0, 1, {43}},
-    /* 47 */ {"VK_KHR_maintenance2", false, false, 0, 0, {0}},
-    /* 48 */ {"VK_KHR_maintenance3", false, false, 0, 1, {43}},
-    /* 49 */ {"VK_KHR_maintenance5", false, true, 1, 3, {31, 33, 38}},
-    /* 50 */ {"VK_KHR_maintenance6", false, true, 1, 0, {0}},
-    /* 51 */ {"VK_KHR_multiview", false, false, 0, 1, {43}},
-    /* 52 */ {"VK_KHR_pipeline_binary", false, true, 0, 2, {43, 40}},
-    /* 53 */ {"VK_KHR_pipeline_executable_properties", false, true, 0, 1, {43}},
-    /* 54 */ {"VK_KHR_pipeline_library", false, false, 0, 0, {0}},
-    /* 55 */ {"VK_KHR_ray_tracing_maintenance1", false, true, 1, 4, {9, 29, 32, 27}},
-    /* 56 */ {"VK_KHR_ray_tracing_pipeline", false, true, 1, 6, {9, 29, 32, 27, 58, 59}},
-    /* 57 */ {"VK_KHR_sampler_ycbcr_conversion", false, true, 0, 4, {28, 42, 43, 45}},
-    /* 58 */ {"VK_KHR_shader_float_controls", false, false, 0, 1, {43}},
-    /* 59 */ {"VK_KHR_spirv_1_4", false, false, 1, 1, {58}},
-    /* 60 */ {"VK_KHR_synchronization2", false, true, 0, 1, {43}},
+    /*  0 */ {"VK_AMDX_shader_enqueue", false, true, 1, 9, {16, 41, 43, 48, 64, 69, 73, 74, 75}},
+    /*  1 */ {"VK_AMD_buffer_marker", false, true, 0, 0, {0}},
+    /*  2 */ {"VK_AMD_gpa_interface", false, true, 0, 1, {57}},
+    /*  3 */ {"VK_EXT_attachment_feedback_loop_dynamic_state", false, true, 0, 2, {57, 4}},
+    /*  4 */ {"VK_EXT_attachment_feedback_loop_layout", false, false, 0, 1, {57}},
+    /*  5 */ {"VK_EXT_buffer_device_address", false, true, 0, 1, {57}},
+    /*  6 */ {"VK_EXT_color_write_enable", false, true, 0, 1, {57}},
+    /*  7 */ {"VK_EXT_conditional_rendering", false, true, 0, 1, {57}},
+    /*  8 */ {"VK_EXT_custom_resolve", false, true, 0, 1, {57}},
+    /*  9 */ {"VK_EXT_depth_bias_control", false, true, 0, 1, {57}},
+    /* 10 */ {"VK_EXT_depth_clamp_control", false, true, 0, 1, {57}},
+    /* 11 */ {"VK_EXT_descriptor_buffer", false, true, 0, 7, {57, 62, 13, 46, 45, 38, 75}},
+    /* 12 */ {"VK_EXT_descriptor_heap", false, true, 0, 5, {46, 45, 57, 38, 50}},
+    /* 13 */ {"VK_EXT_descriptor_indexing", false, false, 0, 2, {57, 62}},
+    /* 14 */ {"VK_EXT_device_generated_commands", false, true, 0, 5, {46, 45, 57, 38, 50}},
+    /* 15 */ {"VK_EXT_discard_rectangles", false, true, 0, 1, {57}},
+    /* 16 */ {"VK_EXT_extended_dynamic_state", false, false, 0, 1, {57}},
+    /* 17 */ {"VK_EXT_external_memory_host", false, true, 0, 3, {57, 52, 51}},
+    /* 18 */ {"VK_EXT_fragment_density_map", false, false, 0, 1, {57}},
+    /* 19 */ {"VK_EXT_fragment_density_map_offset", false, true, 0, 7, {57, 18, 61, 66, 41, 43, 48}},
+    /* 20 */ {"VK_EXT_host_image_copy", false, true, 0, 3, {57, 39, 54}},
+    /* 21 */ {"VK_EXT_image_compression_control", false, true, 0, 1, {57}},
+    /* 22 */ {"VK_EXT_line_rasterization", false, true, 0, 1, {57}},
+    /* 23 */ {"VK_EXT_memory_decompression", false, true, 0, 4, {46, 45, 57, 38}},
+    /* 24 */ {"VK_EXT_memory_priority", false, false, 0, 1, {57}},
+    /* 25 */ {"VK_EXT_mesh_shader", false, true, 1, 2, {73, 74}},
+    /* 26 */ {"VK_EXT_multi_draw", false, true, 0, 1, {57}},
+    /* 27 */ {"VK_EXT_pageable_device_local_memory", false, true, 0, 2, {57, 24}},
+    /* 28 */ {"VK_EXT_pipeline_creation_cache_control", false, false, 0, 1, {57}},
+    /* 29 */ {"VK_EXT_pipeline_properties", false, true, 0, 1, {57}},
+    /* 30 */ {"VK_EXT_primitive_restart_index", false, true, 0, 1, {57}},
+    /* 31 */ {"VK_EXT_sample_locations", false, true, 0, 1, {57}},
+    /* 32 */ {"VK_EXT_shader_module_identifier", false, true, 0, 2, {57, 28}},
+    /* 33 */ {"VK_EXT_shader_object", false, true, 0, 6, {57, 61, 66, 41, 43, 48}},
+    /* 34 */ {"VK_EXT_transform_feedback", false, true, 0, 1, {57}},
+    /* 35 */ {"VK_EXT_vertex_input_dynamic_state", false, true, 0, 1, {57}},
+    /* 36 */ {"VK_KHR_acceleration_structure", false, false, 1, 3, {13, 38, 42}},
+    /* 37 */ {"VK_KHR_bind_memory2", false, false, 0, 0, {0}},
+    /* 38 */ {"VK_KHR_buffer_device_address", false, true, 0, 3, {46, 45, 57}},
+    /* 39 */ {"VK_KHR_copy_commands2", false, false, 0, 1, {57}},
+    /* 40 */ {"VK_KHR_copy_memory_indirect", false, true, 0, 4, {46, 45, 57, 38}},
+    /* 41 */ {"VK_KHR_create_renderpass2", false, false, 0, 3, {57, 61, 66}},
+    /* 42 */ {"VK_KHR_deferred_host_operations", false, false, 0, 0, {0}},
+    /* 43 */ {"VK_KHR_depth_stencil_resolve", false, false, 0, 4, {57, 61, 66, 41}},
+    /* 44 */ {"VK_KHR_device_address_commands", false, true, 0, 6, {57, 16, 46, 45, 38, 75}},
+    /* 45 */ {"VK_KHR_device_group", false, true, 0, 1, {46}},
+    /* 46 */ {"VK_KHR_device_group_creation", true, false, 0, 0, {0}},
+    /* 47 */ {"VK_KHR_draw_indirect_count", false, true, 0, 0, {0}},
+    /* 48 */ {"VK_KHR_dynamic_rendering", false, false, 0, 5, {57, 61, 66, 41, 43}},
+    /* 49 */ {"VK_KHR_dynamic_rendering_local_read", false, true, 0, 6, {57, 61, 66, 41, 43, 48}},
+    /* 50 */ {"VK_KHR_extended_flags", false, false, 0, 1, {57}},
+    /* 51 */ {"VK_KHR_external_memory", false, false, 0, 2, {57, 52}},
+    /* 52 */ {"VK_KHR_external_memory_capabilities", true, true, 0, 1, {57}},
+    /* 53 */ {"VK_KHR_external_memory_fd", false, true, 0, 3, {57, 52, 51}},
+    /* 54 */ {"VK_KHR_format_feature_flags2", false, false, 0, 1, {57}},
+    /* 55 */ {"VK_KHR_fragment_shading_rate", false, true, 0, 4, {57, 61, 66, 41}},
+    /* 56 */ {"VK_KHR_get_memory_requirements2", false, false, 0, 0, {0}},
+    /* 57 */ {"VK_KHR_get_physical_device_properties2", true, false, 0, 0, {0}},
+    /* 58 */ {"VK_KHR_line_rasterization", false, true, 0, 1, {57}},
+    /* 59 */ {"VK_KHR_maintenance1", false, false, 0, 0, {0}},
+    /* 60 */ {"VK_KHR_maintenance10", false, true, 0, 1, {57}},
+    /* 61 */ {"VK_KHR_maintenance2", false, false, 0, 0, {0}},
+    /* 62 */ {"VK_KHR_maintenance3", false, false, 0, 1, {57}},
+    /* 63 */ {"VK_KHR_maintenance4", false, true, 1, 0, {0}},
+    /* 64 */ {"VK_KHR_maintenance5", false, true, 1, 3, {41, 43, 48}},
+    /* 65 */ {"VK_KHR_maintenance6", false, true, 1, 0, {0}},
+    /* 66 */ {"VK_KHR_multiview", false, false, 0, 1, {57}},
+    /* 67 */ {"VK_KHR_pipeline_binary", false, true, 0, 2, {57, 50}},
+    /* 68 */ {"VK_KHR_pipeline_executable_properties", false, true, 0, 1, {57}},
+    /* 69 */ {"VK_KHR_pipeline_library", false, false, 0, 0, {0}},
+    /* 70 */ {"VK_KHR_ray_tracing_maintenance1", false, true, 1, 4, {13, 38, 42, 36}},
+    /* 71 */ {"VK_KHR_ray_tracing_pipeline", false, true, 1, 6, {13, 38, 42, 36, 73, 74}},
+    /* 72 */ {"VK_KHR_sampler_ycbcr_conversion", false, true, 0, 4, {37, 56, 57, 59}},
+    /* 73 */ {"VK_KHR_shader_float_controls", false, false, 0, 1, {57}},
+    /* 74 */ {"VK_KHR_spirv_1_4", false, false, 1, 1, {73}},
+    /* 75 */ {"VK_KHR_synchronization2", false, true, 0, 1, {57}},
+    /* 76 */ {"VK_NVX_image_view_handle", false, true, 0, 0, {0}},
+    /* 77 */ {"VK_NV_device_generated_commands", false, true, 1, 1, {38}},
+    /* 78 */ {"VK_NV_external_memory_capabilities", true, true, 0, 0, {0}},
+    /* 79 */ {"VK_NV_external_memory_rdma", false, true, 0, 3, {57, 52, 51}},
+    /* 80 */ {"VK_NV_memory_decompression", false, true, 0, 4, {46, 45, 57, 38}},
+    /* 81 */ {"VK_QCOM_tile_memory_heap", false, true, 0, 2, {56, 57}},
+    /* 82 */ {"VK_QCOM_tile_properties", false, false, 0, 1, {57}},
+    /* 83 */ {"VK_QCOM_tile_shading", false, true, 0, 2, {57, 82}},
 };
 
 // {name, physical-device command, core 1.x minor (0: extension only),
@@ -78,99 +101,158 @@ static const UnsupportedCommand unsupported_commands[] = {
     {"vkGetRenderingAreaGranularity", false, 4, 0, {0}}, // Vulkan 1.4
     {"vkCmdSetRenderingAttachmentLocations", false, 4, 0, {0}}, // Vulkan 1.4
     {"vkCmdSetRenderingInputAttachmentIndices", false, 4, 0, {0}}, // Vulkan 1.4
-    {"vkCmdBindTransformFeedbackBuffersEXT", false, 0, 1, {25}}, // VK_EXT_transform_feedback
-    {"vkCmdBeginTransformFeedbackEXT", false, 0, 1, {25}}, // VK_EXT_transform_feedback
-    {"vkCmdEndTransformFeedbackEXT", false, 0, 1, {25}}, // VK_EXT_transform_feedback
-    {"vkCmdDrawIndirectByteCountEXT", false, 0, 1, {25}}, // VK_EXT_transform_feedback
-    {"vkCmdDispatchBaseKHR", false, 0, 1, {35}}, // VK_KHR_device_group
-    {"vkCmdBeginConditionalRenderingEXT", false, 0, 1, {4}}, // VK_EXT_conditional_rendering
-    {"vkCmdEndConditionalRenderingEXT", false, 0, 1, {4}}, // VK_EXT_conditional_rendering
-    {"vkCmdSetDiscardRectangleEXT", false, 0, 1, {11}}, // VK_EXT_discard_rectangles
-    {"vkCmdSetDiscardRectangleEnableEXT", false, 0, 1, {11}}, // VK_EXT_discard_rectangles
-    {"vkCmdSetDiscardRectangleModeEXT", false, 0, 1, {11}}, // VK_EXT_discard_rectangles
+    {"vkCmdBindTransformFeedbackBuffersEXT", false, 0, 1, {34}}, // VK_EXT_transform_feedback
+    {"vkCmdBeginTransformFeedbackEXT", false, 0, 1, {34}}, // VK_EXT_transform_feedback
+    {"vkCmdEndTransformFeedbackEXT", false, 0, 1, {34}}, // VK_EXT_transform_feedback
+    {"vkCmdDrawIndirectByteCountEXT", false, 0, 1, {34}}, // VK_EXT_transform_feedback
+    {"vkCmdDispatchBaseKHR", false, 0, 1, {45}}, // VK_KHR_device_group
+    {"vkCmdBeginConditionalRenderingEXT", false, 0, 1, {7}}, // VK_EXT_conditional_rendering
+    {"vkCmdEndConditionalRenderingEXT", false, 0, 1, {7}}, // VK_EXT_conditional_rendering
+    {"vkCmdSetDiscardRectangleEXT", false, 0, 1, {15}}, // VK_EXT_discard_rectangles
+    {"vkCmdSetDiscardRectangleEnableEXT", false, 0, 1, {15}}, // VK_EXT_discard_rectangles
+    {"vkCmdSetDiscardRectangleModeEXT", false, 0, 1, {15}}, // VK_EXT_discard_rectangles
     {"vkCreateExecutionGraphPipelinesAMDX", false, 0, 1, {0}}, // VK_AMDX_shader_enqueue
     {"vkGetExecutionGraphPipelineScratchSizeAMDX", false, 0, 1, {0}}, // VK_AMDX_shader_enqueue
     {"vkGetExecutionGraphPipelineNodeIndexAMDX", false, 0, 1, {0}}, // VK_AMDX_shader_enqueue
     {"vkCmdDispatchGraphAMDX", false, 0, 1, {0}}, // VK_AMDX_shader_enqueue
     {"vkCmdDispatchGraphIndirectAMDX", false, 0, 1, {0}}, // VK_AMDX_shader_enqueue
     {"vkCmdDispatchGraphIndirectCountAMDX", false, 0, 1, {0}}, // VK_AMDX_shader_enqueue
-    {"vkWriteSamplerDescriptorsEXT", false, 0, 1, {8}}, // VK_EXT_descriptor_heap
-    {"vkWriteResourceDescriptorsEXT", false, 0, 1, {8}}, // VK_EXT_descriptor_heap
-    {"vkCmdBindSamplerHeapEXT", false, 0, 1, {8}}, // VK_EXT_descriptor_heap
-    {"vkGetPhysicalDeviceDescriptorSizeEXT", true, 0, 1, {8}}, // VK_EXT_descriptor_heap
-    {"vkCmdSetSampleLocationsEXT", false, 0, 1, {22}}, // VK_EXT_sample_locations
-    {"vkCmdTraceRaysIndirectKHR", false, 0, 1, {56}}, // VK_KHR_ray_tracing_pipeline
-    {"vkCreateSamplerYcbcrConversionKHR", false, 0, 1, {57}}, // VK_KHR_sampler_ycbcr_conversion
-    {"vkDestroySamplerYcbcrConversionKHR", false, 0, 1, {57}}, // VK_KHR_sampler_ycbcr_conversion
-    {"vkCmdDrawIndirectCountKHR", false, 0, 1, {37}}, // VK_KHR_draw_indirect_count
-    {"vkCmdDrawIndexedIndirectCountKHR", false, 0, 1, {37}}, // VK_KHR_draw_indirect_count
-    {"vkGetPhysicalDeviceFragmentShadingRatesKHR", true, 0, 1, {41}}, // VK_KHR_fragment_shading_rate
-    {"vkCmdSetFragmentShadingRateKHR", false, 0, 1, {41}}, // VK_KHR_fragment_shading_rate
-    {"vkCmdSetRenderingAttachmentLocationsKHR", false, 0, 1, {39}}, // VK_KHR_dynamic_rendering_local_read
-    {"vkCmdSetRenderingInputAttachmentIndicesKHR", false, 0, 1, {39}}, // VK_KHR_dynamic_rendering_local_read
-    {"vkCmdSetLineStippleEXT", false, 0, 1, {15}}, // VK_EXT_line_rasterization
-    {"vkGetPipelineExecutablePropertiesKHR", false, 0, 1, {53}}, // VK_KHR_pipeline_executable_properties
-    {"vkGetPipelineExecutableStatisticsKHR", false, 0, 1, {53}}, // VK_KHR_pipeline_executable_properties
-    {"vkGetPipelineExecutableInternalRepresentationsKHR", false, 0, 1, {53}}, // VK_KHR_pipeline_executable_properties
-    {"vkCmdSetDepthBias2EXT", false, 0, 1, {5}}, // VK_EXT_depth_bias_control
-    {"vkCmdPipelineBarrier2KHR", false, 0, 1, {60}}, // VK_KHR_synchronization2
-    {"vkGetDescriptorSetLayoutSizeEXT", false, 0, 1, {7}}, // VK_EXT_descriptor_buffer
-    {"vkGetDescriptorSetLayoutBindingOffsetEXT", false, 0, 1, {7}}, // VK_EXT_descriptor_buffer
-    {"vkGetDescriptorEXT", false, 0, 1, {7}}, // VK_EXT_descriptor_buffer
-    {"vkCmdBindDescriptorBuffersEXT", false, 0, 1, {7}}, // VK_EXT_descriptor_buffer
-    {"vkCmdSetDescriptorBufferOffsetsEXT", false, 0, 1, {7}}, // VK_EXT_descriptor_buffer
-    {"vkCmdBindDescriptorBufferEmbeddedSamplersEXT", false, 0, 1, {7}}, // VK_EXT_descriptor_buffer
-    {"vkGetBufferOpaqueCaptureDescriptorDataEXT", false, 0, 1, {7}}, // VK_EXT_descriptor_buffer
-    {"vkGetImageOpaqueCaptureDescriptorDataEXT", false, 0, 1, {7}}, // VK_EXT_descriptor_buffer
-    {"vkGetImageViewOpaqueCaptureDescriptorDataEXT", false, 0, 1, {7}}, // VK_EXT_descriptor_buffer
-    {"vkGetSamplerOpaqueCaptureDescriptorDataEXT", false, 0, 1, {7}}, // VK_EXT_descriptor_buffer
-    {"vkCmdBindIndexBuffer3KHR", false, 0, 1, {34}}, // VK_KHR_device_address_commands
-    {"vkCmdBindVertexBuffers3KHR", false, 0, 1, {34}}, // VK_KHR_device_address_commands
-    {"vkCmdDrawIndirect2KHR", false, 0, 1, {34}}, // VK_KHR_device_address_commands
-    {"vkCmdDrawIndexedIndirect2KHR", false, 0, 1, {34}}, // VK_KHR_device_address_commands
-    {"vkCmdDispatchIndirect2KHR", false, 0, 1, {34}}, // VK_KHR_device_address_commands
-    {"vkCmdDrawIndirectCount2KHR", false, 0, 1, {34}}, // VK_KHR_device_address_commands
-    {"vkCmdDrawIndexedIndirectCount2KHR", false, 0, 1, {34}}, // VK_KHR_device_address_commands
-    {"vkCmdBeginConditionalRendering2EXT", false, 0, 1, {34}}, // VK_KHR_device_address_commands
-    {"vkCmdBindTransformFeedbackBuffers2EXT", false, 0, 1, {34}}, // VK_KHR_device_address_commands
-    {"vkCmdBeginTransformFeedback2EXT", false, 0, 1, {34}}, // VK_KHR_device_address_commands
-    {"vkCmdEndTransformFeedback2EXT", false, 0, 1, {34}}, // VK_KHR_device_address_commands
-    {"vkCmdDrawIndirectByteCount2EXT", false, 0, 1, {34}}, // VK_KHR_device_address_commands
-    {"vkCmdDrawMeshTasksIndirect2EXT", false, 0, 1, {34}}, // VK_KHR_device_address_commands
-    {"vkCmdDrawMeshTasksIndirectCount2EXT", false, 0, 1, {34}}, // VK_KHR_device_address_commands
-    {"vkCmdDrawMeshTasksEXT", false, 0, 1, {17}}, // VK_EXT_mesh_shader
-    {"vkCmdDrawMeshTasksIndirectEXT", false, 0, 1, {17}}, // VK_EXT_mesh_shader
-    {"vkCmdDrawMeshTasksIndirectCountEXT", false, 0, 1, {17}}, // VK_EXT_mesh_shader
-    {"vkCmdSetVertexInputEXT", false, 0, 2, {26, 24}}, // VK_EXT_vertex_input_dynamic_state VK_EXT_shader_object
-    {"vkGetPipelinePropertiesEXT", false, 0, 1, {20}}, // VK_EXT_pipeline_properties
-    {"vkCmdSetColorWriteEnableEXT", false, 0, 1, {3}}, // VK_EXT_color_write_enable
-    {"vkCmdTraceRaysIndirect2KHR", false, 0, 1, {55}}, // VK_KHR_ray_tracing_maintenance1
-    {"vkCmdDrawMultiEXT", false, 0, 1, {18}}, // VK_EXT_multi_draw
-    {"vkCmdDrawMultiIndexedEXT", false, 0, 1, {18}}, // VK_EXT_multi_draw
-    {"vkGetShaderModuleIdentifierEXT", false, 0, 1, {23}}, // VK_EXT_shader_module_identifier
-    {"vkGetShaderModuleCreateInfoIdentifierEXT", false, 0, 1, {23}}, // VK_EXT_shader_module_identifier
-    {"vkGetRenderingAreaGranularityKHR", false, 0, 1, {49}}, // VK_KHR_maintenance5
-    {"vkCreateShadersEXT", false, 0, 1, {24}}, // VK_EXT_shader_object
-    {"vkDestroyShaderEXT", false, 0, 1, {24}}, // VK_EXT_shader_object
-    {"vkGetShaderBinaryDataEXT", false, 0, 1, {24}}, // VK_EXT_shader_object
-    {"vkCmdBindShadersEXT", false, 0, 1, {24}}, // VK_EXT_shader_object
-    {"vkCmdSetDepthClampRangeEXT", false, 0, 2, {24, 6}}, // VK_EXT_shader_object VK_EXT_depth_clamp_control
-    {"vkGetPipelineKeyKHR", false, 0, 1, {52}}, // VK_KHR_pipeline_binary
-    {"vkReleaseCapturedPipelineDataKHR", false, 0, 1, {52}}, // VK_KHR_pipeline_binary
-    {"vkCmdSetAttachmentFeedbackLoopEnableEXT", false, 0, 1, {1}}, // VK_EXT_attachment_feedback_loop_dynamic_state
-    {"vkCmdSetLineStippleKHR", false, 0, 1, {44}}, // VK_KHR_line_rasterization
-    {"vkCmdSetDescriptorBufferOffsets2EXT", false, 0, 1, {50}}, // VK_KHR_maintenance6
-    {"vkCmdBindDescriptorBufferEmbeddedSamplers2EXT", false, 0, 1, {50}}, // VK_KHR_maintenance6
-    {"vkCmdCopyMemoryIndirectKHR", false, 0, 1, {30}}, // VK_KHR_copy_memory_indirect
-    {"vkCmdCopyMemoryToImageIndirectKHR", false, 0, 1, {30}}, // VK_KHR_copy_memory_indirect
-    {"vkCmdDecompressMemoryIndirectCountEXT", false, 0, 1, {16}}, // VK_EXT_memory_decompression
-    {"vkCreateIndirectCommandsLayoutEXT", false, 0, 1, {10}}, // VK_EXT_device_generated_commands
-    {"vkDestroyIndirectCommandsLayoutEXT", false, 0, 1, {10}}, // VK_EXT_device_generated_commands
-    {"vkCreateIndirectExecutionSetEXT", false, 0, 1, {10}}, // VK_EXT_device_generated_commands
-    {"vkDestroyIndirectExecutionSetEXT", false, 0, 1, {10}}, // VK_EXT_device_generated_commands
-    {"vkUpdateIndirectExecutionSetPipelineEXT", false, 0, 1, {10}}, // VK_EXT_device_generated_commands
-    {"vkUpdateIndirectExecutionSetShaderEXT", false, 0, 1, {10}}, // VK_EXT_device_generated_commands
-    {"vkCmdEndRendering2EXT", false, 0, 1, {14}}, // VK_EXT_fragment_density_map_offset
-    {"vkCmdEndRendering2KHR", false, 0, 1, {46}}, // VK_KHR_maintenance10
-    {"vkCmdSetPrimitiveRestartIndexEXT", false, 0, 1, {21}}, // VK_EXT_primitive_restart_index
+    {"vkWriteSamplerDescriptorsEXT", false, 0, 1, {12}}, // VK_EXT_descriptor_heap
+    {"vkWriteResourceDescriptorsEXT", false, 0, 1, {12}}, // VK_EXT_descriptor_heap
+    {"vkCmdBindSamplerHeapEXT", false, 0, 1, {12}}, // VK_EXT_descriptor_heap
+    {"vkGetPhysicalDeviceDescriptorSizeEXT", true, 0, 1, {12}}, // VK_EXT_descriptor_heap
+    {"vkCmdSetSampleLocationsEXT", false, 0, 1, {31}}, // VK_EXT_sample_locations
+    {"vkCmdTraceRaysIndirectKHR", false, 0, 1, {71}}, // VK_KHR_ray_tracing_pipeline
+    {"vkCreateSamplerYcbcrConversionKHR", false, 0, 1, {72}}, // VK_KHR_sampler_ycbcr_conversion
+    {"vkDestroySamplerYcbcrConversionKHR", false, 0, 1, {72}}, // VK_KHR_sampler_ycbcr_conversion
+    {"vkCmdDrawIndirectCountKHR", false, 0, 1, {47}}, // VK_KHR_draw_indirect_count
+    {"vkCmdDrawIndexedIndirectCountKHR", false, 0, 1, {47}}, // VK_KHR_draw_indirect_count
+    {"vkGetPhysicalDeviceFragmentShadingRatesKHR", true, 0, 1, {55}}, // VK_KHR_fragment_shading_rate
+    {"vkCmdSetFragmentShadingRateKHR", false, 0, 1, {55}}, // VK_KHR_fragment_shading_rate
+    {"vkCmdSetRenderingAttachmentLocationsKHR", false, 0, 1, {49}}, // VK_KHR_dynamic_rendering_local_read
+    {"vkCmdSetRenderingInputAttachmentIndicesKHR", false, 0, 1, {49}}, // VK_KHR_dynamic_rendering_local_read
+    {"vkCmdSetLineStippleEXT", false, 0, 1, {22}}, // VK_EXT_line_rasterization
+    {"vkGetPipelineExecutablePropertiesKHR", false, 0, 1, {68}}, // VK_KHR_pipeline_executable_properties
+    {"vkGetPipelineExecutableStatisticsKHR", false, 0, 1, {68}}, // VK_KHR_pipeline_executable_properties
+    {"vkGetPipelineExecutableInternalRepresentationsKHR", false, 0, 1, {68}}, // VK_KHR_pipeline_executable_properties
+    {"vkCmdSetDepthBias2EXT", false, 0, 1, {9}}, // VK_EXT_depth_bias_control
+    {"vkCmdPipelineBarrier2KHR", false, 0, 1, {75}}, // VK_KHR_synchronization2
+    {"vkGetDescriptorSetLayoutSizeEXT", false, 0, 1, {11}}, // VK_EXT_descriptor_buffer
+    {"vkGetDescriptorSetLayoutBindingOffsetEXT", false, 0, 1, {11}}, // VK_EXT_descriptor_buffer
+    {"vkGetDescriptorEXT", false, 0, 1, {11}}, // VK_EXT_descriptor_buffer
+    {"vkCmdBindDescriptorBuffersEXT", false, 0, 1, {11}}, // VK_EXT_descriptor_buffer
+    {"vkCmdSetDescriptorBufferOffsetsEXT", false, 0, 1, {11}}, // VK_EXT_descriptor_buffer
+    {"vkCmdBindDescriptorBufferEmbeddedSamplersEXT", false, 0, 1, {11}}, // VK_EXT_descriptor_buffer
+    {"vkGetBufferOpaqueCaptureDescriptorDataEXT", false, 0, 1, {11}}, // VK_EXT_descriptor_buffer
+    {"vkGetImageOpaqueCaptureDescriptorDataEXT", false, 0, 1, {11}}, // VK_EXT_descriptor_buffer
+    {"vkGetImageViewOpaqueCaptureDescriptorDataEXT", false, 0, 1, {11}}, // VK_EXT_descriptor_buffer
+    {"vkGetSamplerOpaqueCaptureDescriptorDataEXT", false, 0, 1, {11}}, // VK_EXT_descriptor_buffer
+    {"vkCmdBindIndexBuffer3KHR", false, 0, 1, {44}}, // VK_KHR_device_address_commands
+    {"vkCmdBindVertexBuffers3KHR", false, 0, 1, {44}}, // VK_KHR_device_address_commands
+    {"vkCmdDrawIndirect2KHR", false, 0, 1, {44}}, // VK_KHR_device_address_commands
+    {"vkCmdDrawIndexedIndirect2KHR", false, 0, 1, {44}}, // VK_KHR_device_address_commands
+    {"vkCmdDispatchIndirect2KHR", false, 0, 1, {44}}, // VK_KHR_device_address_commands
+    {"vkCmdDrawIndirectCount2KHR", false, 0, 1, {44}}, // VK_KHR_device_address_commands
+    {"vkCmdDrawIndexedIndirectCount2KHR", false, 0, 1, {44}}, // VK_KHR_device_address_commands
+    {"vkCmdBeginConditionalRendering2EXT", false, 0, 1, {44}}, // VK_KHR_device_address_commands
+    {"vkCmdBindTransformFeedbackBuffers2EXT", false, 0, 1, {44}}, // VK_KHR_device_address_commands
+    {"vkCmdBeginTransformFeedback2EXT", false, 0, 1, {44}}, // VK_KHR_device_address_commands
+    {"vkCmdEndTransformFeedback2EXT", false, 0, 1, {44}}, // VK_KHR_device_address_commands
+    {"vkCmdDrawIndirectByteCount2EXT", false, 0, 1, {44}}, // VK_KHR_device_address_commands
+    {"vkCmdDrawMeshTasksIndirect2EXT", false, 0, 1, {44}}, // VK_KHR_device_address_commands
+    {"vkCmdDrawMeshTasksIndirectCount2EXT", false, 0, 1, {44}}, // VK_KHR_device_address_commands
+    {"vkCmdDrawMeshTasksEXT", false, 0, 1, {25}}, // VK_EXT_mesh_shader
+    {"vkCmdDrawMeshTasksIndirectEXT", false, 0, 1, {25}}, // VK_EXT_mesh_shader
+    {"vkCmdDrawMeshTasksIndirectCountEXT", false, 0, 1, {25}}, // VK_EXT_mesh_shader
+    {"vkCmdSetVertexInputEXT", false, 0, 2, {35, 33}}, // VK_EXT_vertex_input_dynamic_state VK_EXT_shader_object
+    {"vkGetPipelinePropertiesEXT", false, 0, 1, {29}}, // VK_EXT_pipeline_properties
+    {"vkCmdSetColorWriteEnableEXT", false, 0, 1, {6}}, // VK_EXT_color_write_enable
+    {"vkCmdTraceRaysIndirect2KHR", false, 0, 1, {70}}, // VK_KHR_ray_tracing_maintenance1
+    {"vkCmdDrawMultiEXT", false, 0, 1, {26}}, // VK_EXT_multi_draw
+    {"vkCmdDrawMultiIndexedEXT", false, 0, 1, {26}}, // VK_EXT_multi_draw
+    {"vkGetShaderModuleIdentifierEXT", false, 0, 1, {32}}, // VK_EXT_shader_module_identifier
+    {"vkGetShaderModuleCreateInfoIdentifierEXT", false, 0, 1, {32}}, // VK_EXT_shader_module_identifier
+    {"vkGetRenderingAreaGranularityKHR", false, 0, 1, {64}}, // VK_KHR_maintenance5
+    {"vkCreateShadersEXT", false, 0, 1, {33}}, // VK_EXT_shader_object
+    {"vkDestroyShaderEXT", false, 0, 1, {33}}, // VK_EXT_shader_object
+    {"vkGetShaderBinaryDataEXT", false, 0, 1, {33}}, // VK_EXT_shader_object
+    {"vkCmdBindShadersEXT", false, 0, 1, {33}}, // VK_EXT_shader_object
+    {"vkCmdSetDepthClampRangeEXT", false, 0, 2, {33, 10}}, // VK_EXT_shader_object VK_EXT_depth_clamp_control
+    {"vkGetPipelineKeyKHR", false, 0, 1, {67}}, // VK_KHR_pipeline_binary
+    {"vkReleaseCapturedPipelineDataKHR", false, 0, 1, {67}}, // VK_KHR_pipeline_binary
+    {"vkCmdSetAttachmentFeedbackLoopEnableEXT", false, 0, 1, {3}}, // VK_EXT_attachment_feedback_loop_dynamic_state
+    {"vkCmdSetLineStippleKHR", false, 0, 1, {58}}, // VK_KHR_line_rasterization
+    {"vkCmdSetDescriptorBufferOffsets2EXT", false, 0, 1, {65}}, // VK_KHR_maintenance6
+    {"vkCmdBindDescriptorBufferEmbeddedSamplers2EXT", false, 0, 1, {65}}, // VK_KHR_maintenance6
+    {"vkCmdCopyMemoryIndirectKHR", false, 0, 1, {40}}, // VK_KHR_copy_memory_indirect
+    {"vkCmdCopyMemoryToImageIndirectKHR", false, 0, 1, {40}}, // VK_KHR_copy_memory_indirect
+    {"vkCmdDecompressMemoryIndirectCountEXT", false, 0, 1, {23}}, // VK_EXT_memory_decompression
+    {"vkCreateIndirectCommandsLayoutEXT", false, 0, 1, {14}}, // VK_EXT_device_generated_commands
+    {"vkDestroyIndirectCommandsLayoutEXT", false, 0, 1, {14}}, // VK_EXT_device_generated_commands
+    {"vkCreateIndirectExecutionSetEXT", false, 0, 1, {14}}, // VK_EXT_device_generated_commands
+    {"vkDestroyIndirectExecutionSetEXT", false, 0, 1, {14}}, // VK_EXT_device_generated_commands
+    {"vkUpdateIndirectExecutionSetPipelineEXT", false, 0, 1, {14}}, // VK_EXT_device_generated_commands
+    {"vkUpdateIndirectExecutionSetShaderEXT", false, 0, 1, {14}}, // VK_EXT_device_generated_commands
+    {"vkCmdEndRendering2EXT", false, 0, 1, {19}}, // VK_EXT_fragment_density_map_offset
+    {"vkCmdEndRendering2KHR", false, 0, 1, {60}}, // VK_KHR_maintenance10
+    {"vkCmdSetPrimitiveRestartIndexEXT", false, 0, 1, {30}}, // VK_EXT_primitive_restart_index
+    {"vkGetImageViewHandleNVX", false, 0, 1, {76}}, // VK_NVX_image_view_handle
+    {"vkGetImageViewHandle64NVX", false, 0, 1, {76}}, // VK_NVX_image_view_handle
+    {"vkGetImageViewAddressNVX", false, 0, 1, {76}}, // VK_NVX_image_view_handle
+    {"vkGetPhysicalDeviceExternalImageFormatPropertiesNV", true, 0, 1, {78}}, // VK_NV_external_memory_capabilities
+    {"vkGetDeviceGroupPeerMemoryFeaturesKHR", false, 0, 1, {45}}, // VK_KHR_device_group
+    {"vkGetPhysicalDeviceExternalBufferPropertiesKHR", true, 0, 1, {52}}, // VK_KHR_external_memory_capabilities
+    {"vkGetMemoryFdKHR", false, 0, 1, {53}}, // VK_KHR_external_memory_fd
+    {"vkGetMemoryFdPropertiesKHR", false, 0, 1, {53}}, // VK_KHR_external_memory_fd
+    {"vkCmdCopyGpaSessionResultsAMD", false, 0, 1, {2}}, // VK_AMD_gpa_interface
+    {"vkCmdInitializeGraphScratchMemoryAMDX", false, 0, 1, {0}}, // VK_AMDX_shader_enqueue
+    {"vkGetImageOpaqueCaptureDataEXT", false, 0, 1, {12}}, // VK_EXT_descriptor_heap
+    {"vkGetMemoryHostPointerPropertiesEXT", false, 0, 1, {17}}, // VK_EXT_external_memory_host
+    {"vkCmdWriteBufferMarkerAMD", false, 0, 1, {1}}, // VK_AMD_buffer_marker
+    {"vkCmdWriteBufferMarker2AMD", false, 0, 1, {1}}, // VK_AMD_buffer_marker
+    {"vkGetBufferDeviceAddressEXT", false, 0, 1, {5}}, // VK_EXT_buffer_device_address
+    {"vkGetBufferDeviceAddressKHR", false, 0, 1, {38}}, // VK_KHR_buffer_device_address
+    {"vkGetBufferOpaqueCaptureAddressKHR", false, 0, 1, {38}}, // VK_KHR_buffer_device_address
+    {"vkGetDeviceMemoryOpaqueCaptureAddressKHR", false, 0, 1, {38}}, // VK_KHR_buffer_device_address
+    {"vkCopyMemoryToImageEXT", false, 0, 1, {20}}, // VK_EXT_host_image_copy
+    {"vkCopyImageToMemoryEXT", false, 0, 1, {20}}, // VK_EXT_host_image_copy
+    {"vkCopyImageToImageEXT", false, 0, 1, {20}}, // VK_EXT_host_image_copy
+    {"vkTransitionImageLayoutEXT", false, 0, 1, {20}}, // VK_EXT_host_image_copy
+    {"vkGetImageSubresourceLayout2EXT", false, 0, 2, {20, 21}}, // VK_EXT_host_image_copy VK_EXT_image_compression_control
+    {"vkGetGeneratedCommandsMemoryRequirementsNV", false, 0, 1, {77}}, // VK_NV_device_generated_commands
+    {"vkCmdBeginPerTileExecutionQCOM", false, 0, 1, {83}}, // VK_QCOM_tile_shading
+    {"vkCmdEndPerTileExecutionQCOM", false, 0, 1, {83}}, // VK_QCOM_tile_shading
+    {"vkCmdCopyMemoryKHR", false, 0, 1, {44}}, // VK_KHR_device_address_commands
+    {"vkCmdCopyMemoryToImageKHR", false, 0, 1, {44}}, // VK_KHR_device_address_commands
+    {"vkCmdCopyImageToMemoryKHR", false, 0, 1, {44}}, // VK_KHR_device_address_commands
+    {"vkCmdUpdateMemoryKHR", false, 0, 1, {44}}, // VK_KHR_device_address_commands
+    {"vkCmdFillMemoryKHR", false, 0, 1, {44}}, // VK_KHR_device_address_commands
+    {"vkCmdCopyQueryPoolResultsToMemoryKHR", false, 0, 1, {44}}, // VK_KHR_device_address_commands
+    {"vkCmdWriteMarkerToMemoryAMD", false, 0, 1, {44}}, // VK_KHR_device_address_commands
+    {"vkGetMemoryRemoteAddressNV", false, 0, 1, {79}}, // VK_NV_external_memory_rdma
+    {"vkSetDeviceMemoryPriorityEXT", false, 0, 1, {27}}, // VK_EXT_pageable_device_local_memory
+    {"vkGetDeviceBufferMemoryRequirementsKHR", false, 0, 1, {63}}, // VK_KHR_maintenance4
+    {"vkGetDeviceImageMemoryRequirementsKHR", false, 0, 1, {63}}, // VK_KHR_maintenance4
+    {"vkGetDeviceImageSparseMemoryRequirementsKHR", false, 0, 1, {63}}, // VK_KHR_maintenance4
+    {"vkCmdDecompressMemoryNV", false, 0, 1, {80}}, // VK_NV_memory_decompression
+    {"vkGetDeviceImageSubresourceLayoutKHR", false, 0, 1, {64}}, // VK_KHR_maintenance5
+    {"vkGetImageSubresourceLayout2KHR", false, 0, 1, {64}}, // VK_KHR_maintenance5
+    {"vkCmdBindTileMemoryQCOM", false, 0, 1, {81}}, // VK_QCOM_tile_memory_heap
+    {"vkCmdDecompressMemoryEXT", false, 0, 1, {23}}, // VK_EXT_memory_decompression
+    {"vkGetGeneratedCommandsMemoryRequirementsEXT", false, 0, 1, {14}}, // VK_EXT_device_generated_commands
+    {"vkCmdBeginCustomResolveEXT", false, 0, 1, {8}}, // VK_EXT_custom_resolve
+    {"vkGetDeviceGroupPeerMemoryFeatures", false, 1, 0, {0}}, // Vulkan 1.1
+    {"vkGetPhysicalDeviceExternalBufferProperties", true, 1, 0, {0}}, // Vulkan 1.1
+    {"vkGetBufferDeviceAddress", false, 2, 0, {0}}, // Vulkan 1.2
+    {"vkGetBufferOpaqueCaptureAddress", false, 2, 0, {0}}, // Vulkan 1.2
+    {"vkGetDeviceMemoryOpaqueCaptureAddress", false, 2, 0, {0}}, // Vulkan 1.2
+    {"vkGetDeviceBufferMemoryRequirements", false, 3, 0, {0}}, // Vulkan 1.3
+    {"vkGetDeviceImageMemoryRequirements", false, 3, 0, {0}}, // Vulkan 1.3
+    {"vkGetDeviceImageSparseMemoryRequirements", false, 3, 0, {0}}, // Vulkan 1.3
+    {"vkGetDeviceImageSubresourceLayout", false, 4, 0, {0}}, // Vulkan 1.4
+    {"vkGetImageSubresourceLayout2", false, 4, 0, {0}}, // Vulkan 1.4
+    {"vkCopyMemoryToImage", false, 4, 0, {0}}, // Vulkan 1.4
+    {"vkCopyImageToMemory", false, 4, 0, {0}}, // Vulkan 1.4
+    {"vkCopyImageToImage", false, 4, 0, {0}}, // Vulkan 1.4
+    {"vkTransitionImageLayout", false, 4, 0, {0}}, // Vulkan 1.4
 };

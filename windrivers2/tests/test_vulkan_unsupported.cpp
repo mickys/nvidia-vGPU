@@ -19,7 +19,13 @@
 //   * adding the extension, followed by its unadvertised dependencies, gives
 //     VK_ERROR_EXTENSION_NOT_PRESENT. The extension precedes the missing ones,
 //     so the refusal is "isolated" to it when nothing else is missing and no
-//     core version is needed.
+//     core version is needed. It is a "closure" refusal when other unadvertised
+//     device extensions are in the request too.
+// An instance extension is requested the same way from vkCreateInstance.
+// A device extension whose dependencies need a core version above 1.0, or an
+// instance extension this driver lacks, cannot be requested validly at all.
+// Those requests are still made, but only as robustness checks: they have their
+// own counters and never decide a command's result.
 // For every listed command, vkGetDeviceProcAddr returns NULL on a plain device,
 // on a device with every advertised extension enabled and on each control
 // device. On the ICD itself vk_icdGetInstanceProcAddr (with and without an
@@ -81,6 +87,30 @@ static constexpr size_t command_total =
 } while (0)
 
 static unsigned checks, failures;
+static unsigned robustness_checks, robustness_failures;
+
+// How enabling a providing extension was judged on one path.
+enum class Refusal { none, isolated, closure, robustness_only };
+
+static const char *refusal_label(Refusal kind)
+{
+    switch (kind) {
+    case Refusal::isolated: return "isolated";
+    case Refusal::closure: return "closure";
+    case Refusal::robustness_only: return "no-valid-request";
+    default: return "not-requested";
+    }
+}
+
+// A request that no application can make validly.
+static void robustness(bool ok, const char *path, const char *extension, VkResult result)
+{
+    ++robustness_checks;
+    if (ok) return;
+    ++robustness_failures;
+    std::printf("ROBUSTNESS FAIL path=%s device creation with %s returned %d\n", path,
+        extension, result);
+}
 
 // One judged assertion. A failure is reported and the run continues, so that
 // one wrong name cannot hide another.
@@ -331,23 +361,42 @@ static void run_path(const Path &path)
         if (extension.provides && !expect(!listed(instance_list, extension.name),
                 "path=%s %s is in the instance extension list", path.label, extension.name))
             extension_ok[i] = false;
-        if (extension.instance && listed(instance_list, extension.name))
+        // Only dependencies are enabled. A listed provider has already failed.
+        if (extension.instance && !extension.provides && listed(instance_list, extension.name))
             instance_enabled.push_back(extension.name);
     }
 
-    // Unadvertised instance extensions among the dependencies are refused.
+    // Unadvertised instance extensions, providers included, are refused. A plain
+    // instance with the advertised ones is the control, created below.
+    std::vector<Refusal> refusals(extension_total, Refusal::none);
+    unsigned instance_refused_count = 0;
     for (size_t i = 0; i < extension_total; ++i) {
         const UnsupportedExtension &extension = unsupported_extensions[i];
         if (!extension.instance || listed(instance_list, extension.name)) continue;
+        CHECK(!extension.core_minor);
         std::vector<const char *> request = instance_enabled;
         request.push_back(extension.name);
+        std::vector<const char *> missing;
+        for (unsigned d = 0; d < extension.dependency_count; ++d) {
+            const UnsupportedExtension &other =
+                unsupported_extensions[extension.dependencies[d]];
+            CHECK(other.instance);
+            if (!listed(instance_list, other.name)) missing.push_back(other.name);
+        }
+        request.insert(request.end(), missing.begin(), missing.end());
         VkInstance refused = VK_NULL_HANDLE;
         const VkResult result = create_instance(path, request, &refused);
-        expect(result == VK_ERROR_EXTENSION_NOT_PRESENT,
-            "path=%s instance creation with %s returned %d", path.label, extension.name,
-            result);
-        std::printf("path=%s instance extension %s refused with %d\n", path.label,
-            extension.name, result);
+        if (!expect(result == VK_ERROR_EXTENSION_NOT_PRESENT,
+                "path=%s instance creation with %s returned %d", path.label,
+                extension.name, result))
+            extension_ok[i] = false;
+        if (result == VK_SUCCESS && refused)
+            lookup<PFN_vkDestroyInstance>(path.gipa, refused, "vkDestroyInstance")(
+                refused, nullptr);
+        refusals[i] = missing.empty() ? Refusal::isolated : Refusal::closure;
+        ++instance_refused_count;
+        std::printf("path=%s instance extension %s refused with %d refusal=%s\n",
+            path.label, extension.name, result, refusal_label(refusals[i]));
     }
 
     Driver driver;
@@ -441,7 +490,7 @@ static void run_path(const Path &path)
     if (path.direct) check_driver_lookups(driver, states);
 
     // Enabling each unadvertised device extension is refused.
-    unsigned refused_count = 0, isolated_count = 0;
+    unsigned refused_count = 0, isolated_count = 0, no_valid_count = 0;
     for (size_t i = 0; i < extension_total; ++i) {
         const UnsupportedExtension &extension = unsupported_extensions[i];
         if (extension.instance) continue;
@@ -492,27 +541,35 @@ static void run_path(const Path &path)
             std::printf("NOTE fixture build accepts unlisted %s\n", extension.name);
         }
 #endif
-        if (!expect(result == wanted && (result == VK_SUCCESS || !device),
-                "path=%s device creation with %s returned %d", path.label, extension.name,
-                result))
-            extension_ok[i] = false;
+        const bool refused_ok = result == wanted && (result == VK_SUCCESS || !device);
+        if (!missing_instance.empty() || extension.core_minor) {
+            refusals[i] = Refusal::robustness_only;
+            robustness(refused_ok, path.label, extension.name, result);
+            ++no_valid_count;
+        } else {
+            refusals[i] = missing.empty() ? Refusal::isolated : Refusal::closure;
+            if (!expect(refused_ok, "path=%s device creation with %s returned %d",
+                    path.label, extension.name, result))
+                extension_ok[i] = false;
+            ++refused_count;
+            isolated_count += refusals[i] == Refusal::isolated;
+        }
         if (result == VK_SUCCESS && device) destroy_device(driver, device);
-        const bool isolated = missing.empty() && missing_instance.empty() &&
-            !extension.core_minor;
-        ++refused_count;
-        isolated_count += isolated;
-        std::printf("path=%s extension %s provider=%d control(%s)=%d refused=%d "
-            "isolated=%s needs_core=%s%u also_missing=%s\n", path.label, extension.name,
-            extension.provides, joined(advertised).c_str(), control, result,
-            isolated ? "yes" : "no", extension.core_minor ? "1." : "",
-            extension.core_minor, joined(missing).c_str());
+        std::printf("path=%s extension %s provider=%d control(%s)=%d result=%d "
+            "refusal=%s needs_core=%s%u also_missing=%s missing_instance=%s\n",
+            path.label, extension.name, extension.provides, joined(advertised).c_str(),
+            control, result, refusal_label(refusals[i]), extension.core_minor ? "1." : "",
+            extension.core_minor, joined(missing).c_str(),
+            joined(missing_instance).c_str());
     }
 
     unsigned passed = 0;
     for (size_t i = 0; i < command_total; ++i) {
         const UnsupportedCommand &command = unsupported_commands[i];
-        std::string providers;
+        std::string providers, how;
         for (unsigned p = 0; p < command.provider_count; ++p) {
+            if (p) how += '+';
+            how += refusal_label(refusals[command.providers[p]]);
             if (p) providers += '+';
             providers += unsupported_extensions[command.providers[p]].name;
             if (!extension_ok[command.providers[p]]) states[i].ok = false;
@@ -525,15 +582,19 @@ static void run_path(const Path &path)
         if (!path.direct)
             loader_answer = path.gipa(driver.instance, command.name) ?
                 " loader_gipa=trampoline(not judged)" : " loader_gipa=NULL(not judged)";
-        std::printf("path=%s command %s level=%s provided_by=%s lookups_null=%u%s %s\n",
+        std::printf("path=%s command %s level=%s provided_by=%s refusal=%s "
+            "lookups_null=%u%s %s\n",
             path.label, command.name, command.physical ? "physical-device" : "device",
-            providers.c_str(), states[i].lookups, loader_answer,
+            providers.c_str(), how.empty() ? "-" : how.c_str(), states[i].lookups,
+            loader_answer,
             states[i].ok ? "PASS" : "FAIL");
         passed += states[i].ok;
     }
-    std::printf("path=%s commands_passed=%u/%zu extensions_refused=%u isolated=%u "
+    std::printf("path=%s commands_passed=%u/%zu device_extensions_refused=%u "
+        "isolated=%u instance_extensions_refused=%u no_valid_request=%u "
         "new_failures=%u\n", path.label, passed, command_total, refused_count,
-        isolated_count, failures - failures_before);
+        isolated_count, instance_refused_count, no_valid_count,
+        failures - failures_before);
 
     lookup<PFN_vkDestroyInstance>(path.gipa, driver.instance, "vkDestroyInstance")(
         driver.instance, nullptr);
@@ -596,6 +657,9 @@ int main(int argc, char **argv)
     run_path(direct);
 #endif
     std::printf("checks=%u failures=%u\n", checks, failures);
-    std::puts(failures ? "RESULT FAIL" : "RESULT PASS");
-    return failures ? 1 : 0;
+    std::printf("robustness (no valid request exists) checks=%u failures=%u\n",
+        robustness_checks, robustness_failures);
+    const bool failed = failures || robustness_failures;
+    std::puts(failed ? "RESULT FAIL" : "RESULT PASS");
+    return failed ? 1 : 0;
 }
