@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: MIT
 """Create, track and remove vGPU round resources on the host.
 
-Every file lives under one root (default /mnt/ssd4tb1/vgpu-rounds). Every
+Every file lives under one root (default /mnt/vgpu, on the host NVMe). Every
 resource is written to an append-only ledger before it is created and after it
 is removed, so `audit` can name anything left behind. Removal only ever acts
 on exact paths recorded in the ledger. See windrivers2/notes/vgpu-rounds-spec.md.
@@ -25,7 +25,7 @@ import subprocess
 import sys
 import time
 
-DEFAULT_ROOT = "/mnt/ssd4tb1/vgpu-rounds"
+DEFAULT_ROOT = "/mnt/vgpu"
 PREFIX = "vgpu-round-"
 CONTROL = {"ledger.jsonl", "ledger.jsonl.1", "ledger.lock", "config.json", "bases", "slots", "evidence", "dumps"}
 LIVE_OPS = {"created", "published"}
@@ -51,7 +51,7 @@ DEFAULT_CONFIG = {
     "nvram_template": "/opt/qemu-11.1.2/share/qemu/edk2-i386-vars.fd",
     "swtpm_root": "/mnt/ssd4tb1/machines/testing/Windows-11-grid/tpm-runtime",
     "budget_gib": 200,
-    "min_free_gib": 300,
+    "min_free_gib": 100,
     "base_reserve_gib": 40,
     "overlay_reserve_gib": 8,
     "work_disk_gib": 20,
