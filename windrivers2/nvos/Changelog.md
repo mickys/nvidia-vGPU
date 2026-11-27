@@ -1,3 +1,15 @@
+## Vulkan · graphics push constants and push layouts: 6 native passes on c03 trial miniports
+
+Code commits: `e13ad282a6128a31904a272f946d8ac21bc1f238` · 2026-11-27T19:58:44+02:00 (F01-09b) and `57482dd7d99c61c47ab3537acbeabf116d3f74ce` · 2026-11-27T20:07:59+02:00 (F01-11b). Approved patch SHA-256: `2983b0d731183770670b4d1f513e928aace57eb3bbd77ccd6eb89a90472f9b43` and `beff883f9a7c9dae446a6cc6c7cbd94455845ddd66107eaf46630c46293f8a93`. Independent reviews approved both exact patches.
+
+The ICD gains push constants on the graphics queue path (new `src/um/vulkan/spirv_push_constants.inc`, `spirv_push_upload.inc` and `spirv_push_layout.inc`, with hooks in `osvgpu_vulkan_icd.cpp`, `spirv_graphics.inc`, `spirv_resources.inc` and `spirv_uniform.inc`): per-stage push ranges in pipeline layouts (up to six disjoint stage ranges, zero-stage ranges refused), per-draw push snapshots uploaded with the draw, and invalidation of push data, descriptor and graphics state after secondary execution. Tests: new SPIR-V shaders, loader modes in `tests/test_vulkan_spirv_triangle.c` and `tests/test_vulkan_graphics_push_layout.cpp`. Two stacked handoffs were merged one at a time: F01-09b applied directly to `f22a557b` (merged tree `dade5518bec27df976c488dbb1a0c051c35ea990`), F01-11b applied with a three-way index application that Git resolved automatically (no manual resolution; both `f09eb624` query hooks retained; merged tree `06655293f45a4ff6121a572859a08390a6f90e88`). For each merged tree: the all-Vulkan-target build with `-Werror` had no warnings; 15 offline Wine runs (including the events and queries fixture and the unsupported sweep 242/242) exited zero; the default, mixed and all-switch builds had no new warning compared with the previous commit and their fixtures exited zero; the handoff fixtures and negative controls passed; host `make test` passed.
+
+Native pass (6): `vkCmdExecuteCommands`, `vkCreatePipelineLayout`, `vkCmdBindDescriptorSets`, `vkCmdPushConstants`, `vkCreateGraphicsPipelines`, `vkCmdDraw`. Trial miniports 2026.11.27.9131 and 9132 with both internal switches on, round child `vgpu-round-c03` on host edi, adapter Code 0, loaded SYS hashes matching the signed media; ten and twelve loader modes exited 0 with checked interior and guard pixels. `vkCmdExecuteCommands` is credited for the secondary-execution boundary only and keeps its released-driver evidence as primary. This is the trial miniport with internal switches, not the released driver 2026.11.27.357.
+
+Newly stronger: `vkCmdPushConstants`. Other rows keep their status.
+
+Remaining: core 1.4 and maintenance6 push aliases; more than one constant resource per graphics stage; graphics queues in a released driver.
+
 ## Vulkan · events, query pools and render area granularity: 7 native passes, 1 offline pass, 23 verified absent on a c01 trial miniport; 5 host event commands blocked on the released driver, 3 blocked
 
 Code commit: `f09eb624f0278f783f872e9c3ecf89bf6d6a5230` · 2026-11-27T19:29:39+02:00. Approved patch SHA-256: `ee2c85b989d8abc70b1a9a6705614a1fe46e64fbf0033d497d5a05d86bcef6bd`. Independent review `G01-03c review` approved the exact patch.
