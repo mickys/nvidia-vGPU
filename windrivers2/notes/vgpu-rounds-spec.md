@@ -18,7 +18,7 @@ This document specifies the single host tool (`vgpu-rounds`) that creates and re
 
 ## Rules
 
-1. Every file the system creates lives under `/mnt/ssd4tb1/vgpu-rounds/`.
+1. Every file the system creates lives under `/mnt/vgpu/`.
 2. Only `vgpu-rounds` creates or removes resources. Workers never call `qemu-img`, `virsh` or `mdevctl` directly.
 3. The tool writes a ledger entry before it creates a resource and after it removes one.
 4. Domains and mdevs are a fixed set of slots. They persist across rounds; their disks do not.
@@ -28,7 +28,7 @@ This document specifies the single host tool (`vgpu-rounds`) that creates and re
 ## Layout
 
 ```
-/mnt/ssd4tb1/vgpu-rounds/
+/mnt/vgpu/
   ledger.jsonl            append-only event log
   ledger.lock             flock target for every mutating command
   config.json             slot count, mdev type, budget, retention
@@ -74,7 +74,7 @@ A slot is the permanent pairing of one domain, one mdev, one MAC and one directo
 
 ```json
 {"seq": 412, "ts": "2026-11-27T14:02:11Z", "op": "intent", "kind": "overlay",
- "id": "r0012/c01/disk", "path": "/mnt/ssd4tb1/vgpu-rounds/slots/c01/disk.qcow2",
+ "id": "r0012/c01/disk", "path": "/mnt/vgpu/slots/c01/disk.qcow2",
  "round": "r0012", "slot": "c01", "base": "b0007", "owner": "worker-G02"}
 ```
 
@@ -178,6 +178,6 @@ The gate for `b0001` is the same as for every later base: cold boot, no bugcheck
 - Old clone directories on `edi` removed before the first round.
 - Soft budget enforced by the tool; a hard cap is still open.
 
-## Open issue: starting several children at once
+## Storage
 
-Measured 2026-11-27 on `b0002`: one VM alone reaches a responding agent in 35-50 s; one child reset while three others run took 100 s; four children started together took 330 s, with the driver announcing itself to the vGPU manager 4 minutes after VM start in all four at the same second. Cause not yet known. Until it is, start children one at a time.
+The root lives on the host's root NVMe (`/mnt/vgpu`), moved from `/mnt/ssd4tb1` on 2026-11-27. On the shared SATA SSD, four children started together took 330 s to a responding guest: the SSD ran at 100% busy while writing under 20 MB/s, shared with other guests. On the NVMe, one child takes 32 s and four together take 37 s, each with driver 357 at Code 0, its desktop up and `W:` present. The free-space floor is 100 GiB (`min_free_gib`).

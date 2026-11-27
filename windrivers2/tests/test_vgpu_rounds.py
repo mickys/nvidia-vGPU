@@ -277,7 +277,7 @@ class RoundsTest(unittest.TestCase):
     def test_budget(self):
         seed_base(self.t, self.root)
         self.t.slot_define(2)
-        self.host.free = 301 * vr.GIB
+        self.host.free = 101 * vr.GIB
         with self.assertRaises(vr.Refused) as cm:
             self.t.round_open()
         self.assertIn("free space", str(cm.exception))
