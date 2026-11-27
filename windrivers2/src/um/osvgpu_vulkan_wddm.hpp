@@ -6,6 +6,7 @@
 #include <cstring>
 
 #include "osvgpu/umd_protocol.h"
+#include "osvgpu/spirv_graphics.h"
 
 struct osvgpu_vulkan_discovery_backend {
     void *context;
@@ -305,6 +306,7 @@ struct osvgpu_wddm_probe_state {
     D3DDDI_ALLOCATIONLIST *allocation_list;
     UINT allocation_list_size;
     bool destination_locked;
+    bool spirv_submit;
 
     bool pending() const
     {
@@ -455,52 +457,40 @@ static inline NTSTATUS osvgpu_submit_wddm_copy(osvgpu_wddm_probe_state &state,
     return status;
 }
 
-/* General buffer path: handles and byte extents come from real VkBuffer
- * bindings. Unlike the discovery probe, this does not assume two 4096-byte
- * slots and permits identical allocation handles when the KMD validates the
- * accessed byte ranges as disjoint. */
-static inline NTSTATUS osvgpu_submit_wddm_buffer_copy(osvgpu_wddm_probe_state &state,
-    const osvgpu_wddm_calls &calls, D3DKMT_HANDLE source, UINT source_bytes,
-    D3DKMT_HANDLE destination, UINT destination_bytes, UINT source_offset,
-    UINT destination_offset, UINT bytes)
+/* The caller retains resident allocations and the context through retirement.
+ * If submission or completion fails, do not assume the packet was discarded. */
+static inline NTSTATUS osvgpu_submit_wddm_packet(osvgpu_wddm_probe_state &state,
+    const osvgpu_wddm_calls &calls, const void *packet, UINT bytes,
+    const D3DKMT_HANDLE *allocations, UINT count, UINT write_index)
 {
-    if (!source || !destination || !bytes || source_offset > source_bytes ||
-        destination_offset > destination_bytes || bytes > source_bytes - source_offset ||
-        bytes > destination_bytes - destination_offset)
-        return STATUS_INVALID_PARAMETER;
-    if (!state.context || !state.command_buffer ||
-        state.command_buffer_bytes < sizeof(osvgpu_wddm_buffer_copy) ||
-        !state.allocation_list || state.allocation_list_size < 2)
+    if (!state.context || !state.command_buffer || state.command_buffer_bytes < bytes ||
+        !state.allocation_list || state.allocation_list_size < count)
         return STATUS_NOT_SUPPORTED;
-    const osvgpu_wddm_buffer_copy copy{
-        OSVGPU_WDDM_COMMAND_MAGIC, OSVGPU_WDDM_COMMAND_VERSION,
-        sizeof(osvgpu_wddm_buffer_copy), OSVGPU_WDDM_COMMAND_COPY_BUFFER,
-        source_offset, destination_offset, bytes
-    };
     HANDLE event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
     if (!event)
         return STATUS_UNSUCCESSFUL;
-    std::memcpy(state.command_buffer, &copy, sizeof(copy));
-    state.allocation_list[0] = {};
-    state.allocation_list[0].hAllocation = source;
-    state.allocation_list[1] = {};
-    state.allocation_list[1].hAllocation = destination;
-    state.allocation_list[1].WriteOperation = 1;
+    std::memcpy(state.command_buffer, packet, bytes);
+    for (UINT i = 0; i < count; ++i) {
+        auto &ref = state.allocation_list[i];
+        ref = {};
+        ref.hAllocation = allocations[i];
+        ref.WriteOperation = i == write_index;
+    }
 
     D3DKMT_RENDER render{};
     render.hContext = state.context;
-    render.CommandLength = sizeof(copy);
-    render.AllocationCount = 2;
-    render.NewCommandBufferSize = sizeof(copy);
-    render.NewAllocationListSize = 2;
+    render.CommandLength = bytes;
+    render.AllocationCount = count;
+    render.NewCommandBufferSize = bytes;
+    render.NewAllocationListSize = count;
     NTSTATUS status = calls.render(&render);
     if (status == STATUS_SUCCESS) {
         state.command_buffer = render.pNewCommandBuffer;
         state.command_buffer_bytes = render.NewCommandBufferSize;
         state.allocation_list = render.pNewAllocationList;
         state.allocation_list_size = render.NewAllocationListSize;
-        if (!state.command_buffer || state.command_buffer_bytes < sizeof(copy) ||
-            !state.allocation_list || state.allocation_list_size < 2)
+        if (!state.command_buffer || state.command_buffer_bytes < bytes ||
+            !state.allocation_list || state.allocation_list_size < count)
             status = STATUS_INVALID_HANDLE;
     }
     if (status == STATUS_SUCCESS) {
@@ -518,6 +508,50 @@ static inline NTSTATUS osvgpu_submit_wddm_buffer_copy(osvgpu_wddm_probe_state &s
     }
     CloseHandle(event);
     return status;
+}
+
+/* General buffer path: handles and byte extents come from real VkBuffer
+ * bindings. Unlike the discovery probe, this does not assume two 4096-byte
+ * slots and permits identical allocation handles when the KMD validates the
+ * accessed byte ranges as disjoint. */
+static inline NTSTATUS osvgpu_submit_wddm_buffer_copy(osvgpu_wddm_probe_state &state,
+    const osvgpu_wddm_calls &calls, D3DKMT_HANDLE source, UINT source_bytes,
+    D3DKMT_HANDLE destination, UINT destination_bytes, UINT source_offset,
+    UINT destination_offset, UINT bytes)
+{
+    if (!source || !destination || !bytes || source_offset > source_bytes ||
+        destination_offset > destination_bytes || bytes > source_bytes - source_offset ||
+        bytes > destination_bytes - destination_offset)
+        return STATUS_INVALID_PARAMETER;
+    const osvgpu_wddm_buffer_copy copy{
+        OSVGPU_WDDM_COMMAND_MAGIC, OSVGPU_WDDM_COMMAND_VERSION,
+        sizeof(osvgpu_wddm_buffer_copy), OSVGPU_WDDM_COMMAND_COPY_BUFFER,
+        source_offset, destination_offset, bytes
+    };
+    const D3DKMT_HANDLE allocations[] = {source, destination};
+    return osvgpu_submit_wddm_packet(state, calls, &copy, sizeof(copy),
+        allocations, 2, 1);
+}
+
+/* The miniport consumes the same allocation order as the D3D runtime caller.
+ * Program metadata and draw state must correspond to the resident uploads. */
+static inline NTSTATUS osvgpu_submit_wddm_spirv_draw(osvgpu_wddm_probe_state &state,
+    const osvgpu_wddm_calls &calls, osvgpu_wddm_spirv_draw packet,
+    D3DKMT_HANDLE color, D3DKMT_HANDLE vertex_program,
+    D3DKMT_HANDLE fragment_program, D3DKMT_HANDLE vertex_buffer)
+{
+    if (!state.spirv_submit)
+        return STATUS_NOT_SUPPORTED;
+    if (!color || !vertex_program || !fragment_program ||
+        (!!packet.vertex_inputs != !!vertex_buffer))
+        return STATUS_INVALID_PARAMETER;
+    packet.magic = OSVGPU_WDDM_COMMAND_MAGIC;
+    packet.version = OSVGPU_WDDM_COMMAND_VERSION;
+    packet.size = sizeof(packet);
+    packet.operation = OSVGPU_WDDM_COMMAND_SPIRV_DRAW;
+    const D3DKMT_HANDLE allocations[] = {color, vertex_program, fragment_program, vertex_buffer};
+    return osvgpu_submit_wddm_packet(state, calls, &packet, sizeof(packet),
+        allocations, vertex_buffer ? 4 : 3, 0);
 }
 
 static inline NTSTATUS osvgpu_submit_probe_copy(osvgpu_wddm_probe_state &state,
@@ -606,6 +640,7 @@ static inline NTSTATUS osvgpu_open_wddm_transfer_queue(LUID luid,
     state.command_buffer_bytes = context.CommandBufferSize;
     state.allocation_list = context.pAllocationList;
     state.allocation_list_size = context.AllocationListSize;
+    state.spirv_submit = (info.features & OSVGPU_UMD_FEATURE_SPIRV_SUBMIT) != 0;
     return STATUS_SUCCESS;
 }
 

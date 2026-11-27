@@ -738,12 +738,15 @@ static void spirv_draw(void)
     CHECK(osvgpu_wddm_render_clear(&context, &args) == STATUS_SUCCESS);
     CHECK(p->private.dma_bytes == p->bytes && !memcmp(p->dma, p->expected, p->bytes));
     CHECK(args.pDmaBuffer == p->dma + words && notified_fence == 1 && doorbells == 1);
+    const UINT private_bytes = (UINT)((const BYTE *)args.pDmaBufferPrivateData -
+        (const BYTE *)&p->private);
+    CHECK(private_bytes == sizeof(p->private));
     memset(&p->expected_private, 0, sizeof(p->expected_private));
     DXGKARG_SUBMITCOMMAND submit = {
         .hContext = &context, .DmaBufferSize = p->bytes,
         .DmaBufferSubmissionEndOffset = p->bytes,
         .pDmaBufferPrivateData = &p->private, .DmaBufferPrivateDataSize = sizeof(p->private),
-        .DmaBufferPrivateDataSubmissionEndOffset = sizeof(p->private), .SubmissionFenceId = 2,
+        .DmaBufferPrivateDataSubmissionEndOffset = private_bytes, .SubmissionFenceId = 2,
     };
     CHECK(osvgpu_wddm_submit_command(&adapter, &submit) == STATUS_SUCCESS);
     CHECK(doorbells == 2 && adapter.graphics_queue_count == 1 && notified_fence == 1);

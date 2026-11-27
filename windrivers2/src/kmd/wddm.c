@@ -8709,6 +8709,8 @@ static NTSTATUS osvgpu_wddm_render_spirv(HANDLE context_handle, INOUT_PDXGKARG_R
                 dma->dma_buffer = args->pDmaBuffer;
                 dma->dma_bytes = (ULONG)(words * sizeof(*push));
                 args->pDmaBuffer = (PUCHAR)args->pDmaBuffer + dma->dma_bytes;
+                /* Report the private record written by this Render call. */
+                args->pDmaBufferPrivateData = (PUCHAR)dma + sizeof(*dma);
             }
         }
     }
