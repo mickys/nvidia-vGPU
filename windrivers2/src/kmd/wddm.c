@@ -8554,8 +8554,10 @@ static NTSTATUS osvgpu_wddm_render_copy(HANDLE context_handle,
         (buffer_copy && args->MultipassOffset) || !args->pDmaBuffer || !args->pDmaBufferPrivateData ||
         args->DmaBufferPrivateDataSize < sizeof(*private_data) ||
         !args->pAllocationList || args->AllocationListSize != 2 ||
-        args->pAllocationList[0].WriteOperation || !args->pAllocationList[1].WriteOperation)
-        return STATUS_INVALID_PARAMETER;
+        args->pAllocationList[0].WriteOperation || !args->pAllocationList[1].WriteOperation) {
+            if (buffer_copy) osvgpu_wddm_record_qword(L"RenderBufferCopyRejectStageTrace", 1u);
+            return STATUS_INVALID_PARAMETER;
+        }
 
     const osvgpu_wddm_allocation *source = args->pAllocationList[0].hDeviceSpecificAllocation;
     const osvgpu_wddm_allocation *destination = args->pAllocationList[1].hDeviceSpecificAllocation;
@@ -8578,15 +8580,19 @@ static NTSTATUS osvgpu_wddm_render_copy(HANDLE context_handle,
             buffer.destination_offset > dst.allocation_bytes ||
             buffer.bytes > dst.allocation_bytes - buffer.destination_offset ||
             source->desc.user_address > MAXULONGLONG - buffer.source_offset ||
-            destination->desc.user_address > MAXULONGLONG - buffer.destination_offset)
-            return STATUS_INVALID_PARAMETER;
+            destination->desc.user_address > MAXULONGLONG - buffer.destination_offset) {
+                if (buffer_copy) osvgpu_wddm_record_qword(L"RenderBufferCopyRejectStageTrace", 2u);
+                return STATUS_INVALID_PARAMETER;
+            }
         const ULONGLONG source_begin = source->desc.user_address + buffer.source_offset;
         const ULONGLONG destination_begin = destination->desc.user_address + buffer.destination_offset;
         if (source_begin > MAXULONGLONG - buffer.bytes ||
             destination_begin > MAXULONGLONG - buffer.bytes ||
             (source_begin < destination_begin + buffer.bytes &&
-             destination_begin < source_begin + buffer.bytes))
-            return STATUS_INVALID_PARAMETER;
+             destination_begin < source_begin + buffer.bytes)) {
+                if (buffer_copy) osvgpu_wddm_record_qword(L"RenderBufferCopyRejectStageTrace", 3u);
+                return STATUS_INVALID_PARAMETER;
+            }
     } else {
         if (command.magic != OSVGPU_WDDM_COMMAND_MAGIC ||
             command.version != OSVGPU_WDDM_COMMAND_VERSION ||
@@ -8600,8 +8606,10 @@ static NTSTATUS osvgpu_wddm_render_copy(HANDLE context_handle,
         if (buffer.bytes > OSVGPU_TWOD_BYTE_COPY_MAX ||
             osvgpu_encode_twod_bytes(&src, &dst, buffer.source_offset,
                 buffer.destination_offset, buffer.bytes, push,
-                RTL_NUMBER_OF(push), &words) != OSVGPU_OK)
-            return STATUS_INVALID_PARAMETER;
+                RTL_NUMBER_OF(push), &words) != OSVGPU_OK) {
+                if (buffer_copy) osvgpu_wddm_record_qword(L"RenderBufferCopyRejectStageTrace", 4u);
+                return STATUS_INVALID_PARAMETER;
+            }
     } else if (osvgpu_encode_twod_rect(&color_src, &color_dst, command.source_x, command.source_y,
         command.destination_x, command.destination_y, command.width,
         command.height, 0, push, RTL_NUMBER_OF(push), &words) != OSVGPU_OK) {
@@ -8611,7 +8619,10 @@ static NTSTATUS osvgpu_wddm_render_copy(HANDLE context_handle,
         return STATUS_GRAPHICS_INSUFFICIENT_DMA_BUFFER;
 
     NTSTATUS status = osvgpu_wddm_setup_twod(context->device->adapter);
-    if (!NT_SUCCESS(status)) return status;
+    if (!NT_SUCCESS(status)) {
+        if (buffer_copy) osvgpu_wddm_record_qword(L"RenderBufferCopyRejectStageTrace", 5u);
+        return status;
+    }
 
     private_data = args->pDmaBufferPrivateData;
     private_data->magic = OSVGPU_WDDM_DMA_PRIVATE_MAGIC;
@@ -8624,6 +8635,12 @@ static NTSTATUS osvgpu_wddm_render_copy(HANDLE context_handle,
         RtlCopyMemory(private_data->buffer_copy_dma, push, private_data->dma_bytes);
     RtlCopyMemory(args->pDmaBuffer, push, private_data->dma_bytes);
     args->pDmaBuffer = (PUCHAR)args->pDmaBuffer + private_data->dma_bytes;
+    /* SubmitCommand takes the copy's words from the private record and checks
+     * that the record lies inside the submitted private-data range. DxgKrnl
+     * derives that range from how far Render advanced this pointer; left
+     * alone, the range is empty and the submission is refused. */
+    if (buffer_copy)
+        args->pDmaBufferPrivateData = (PUCHAR)args->pDmaBufferPrivateData + sizeof(*private_data);
     osvgpu_wddm_record_qword(L"WddmColorCopyDmaBytesTrace", private_data->dma_bytes);
     return STATUS_SUCCESS;
 }
@@ -8837,8 +8854,11 @@ static NTSTATUS APIENTRY osvgpu_wddm_render_clear(
     if (header[3] == OSVGPU_WDDM_COMMAND_SPIRV_DRAW)
         return osvgpu_wddm_render_spirv(context_handle, args);
 #endif
-    if (OSVGPU_INTERNAL_VULKAN_BUFFER_COPY && header[3] == OSVGPU_WDDM_COMMAND_COPY_BUFFER)
-        return osvgpu_wddm_render_copy(context_handle, args, TRUE);
+    if (OSVGPU_INTERNAL_VULKAN_BUFFER_COPY && header[3] == OSVGPU_WDDM_COMMAND_COPY_BUFFER) {
+        const NTSTATUS copy_status = osvgpu_wddm_render_copy(context_handle, args, TRUE);
+        osvgpu_wddm_record_qword(L"RenderBufferCopyStatusTrace", (ULONG)copy_status);
+        return copy_status;
+    }
     if (header[3] == OSVGPU_WDDM_COMMAND_FILL_RECT)
         return osvgpu_wddm_render_rect_fill(context_handle, args);
     if (header[3] == OSVGPU_WDDM_COMMAND_COPY_COLOR)
@@ -9529,6 +9549,10 @@ static NTSTATUS APIENTRY osvgpu_wddm_submit_command(
             args->DmaBufferPrivateDataSubmissionEndOffset > args->DmaBufferPrivateDataSize ||
             dma_private->dma_bytes != sizeof(dma_private->buffer_copy_dma)) {
             KeReleaseSpinLock(&adapter->graphics_submit_lock, old_irql);
+            osvgpu_wddm_record_qword(L"SubmitBufferCopyRejectPrivateRangeTrace",
+                ((ULONGLONG)args->DmaBufferPrivateDataSubmissionStartOffset << 32) |
+                args->DmaBufferPrivateDataSubmissionEndOffset);
+            osvgpu_wddm_record_qword(L"SubmitBufferCopyRejectDmaBytesTrace", dma_private->dma_bytes);
             return osvgpu_wddm_submit_rejected(adapter, args, 3);
         }
         dma = dma_private->buffer_copy_dma;

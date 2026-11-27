@@ -853,6 +853,7 @@ static void vulkan_buffer_copy(void)
     copy.destination_offset = 128;
     copy.destination_offset = 100;
     args.pDmaBuffer = p->dma;
+    args.pDmaBufferPrivateData = &p->private;
     memset(p->dma, 0x6b, sizeof(p->dma));
     check_render_failure(&args, STATUS_INVALID_PARAMETER);
     copy.destination_offset = 128;
@@ -879,6 +880,7 @@ static void vulkan_buffer_copy(void)
     copy.source_offset = 0;
     copy.destination_offset = 0;
     args.pDmaBuffer = p->dma;
+    args.pDmaBufferPrivateData = &p->private;
     memset(p->dma, 0x6b, sizeof(p->dma));
     check_render_failure(&args, STATUS_INVALID_PARAMETER);
     buffers[1].desc.user_address = 0x102000;
@@ -921,7 +923,9 @@ static void vulkan_buffer_copy(void)
     CHECK(osvgpu_wddm_render_clear(&context, &args) == STATUS_SUCCESS);
     CHECK(args.pDmaBuffer == p->dma + words && p->private.dma_bytes == p->bytes &&
         !memcmp(p->dma, p->expected, p->bytes) && !p->private.dma_buffer &&
-        args.pDmaBufferPrivateData == &p->private &&
+        /* Render hands DxgKrnl the end of the private record; that is what
+         * makes the submitted private-data range cover the copy's words. */
+        args.pDmaBufferPrivateData == (PVOID)(&p->private + 1) &&
         args.DmaBufferPrivateDataSize == sizeof(p->private) &&
         args.DmaSize == p->bytes && !args.MultipassOffset &&
         args.pPatchLocationListOut == sites && !memcmp(sites, sentinel, sizeof(sites)) &&

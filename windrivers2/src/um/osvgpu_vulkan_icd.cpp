@@ -33,6 +33,43 @@
 #endif
 #include "osvgpu/compiler.h"
 
+#if defined(_WIN32) && !defined(OSVGPU_WDDM_FIXTURE)
+/* Set OSVGPU_VULKAN_DEBUG to any value to have the driver name the check
+ * that made device creation fail, on stderr and the debugger channel. */
+static void osvgpu_icd_debug(const char *what, unsigned long value)
+{
+    static std::atomic<int> enabled{-1};
+    int state = enabled.load(std::memory_order_relaxed);
+    if (state < 0) {
+        char probe[2];
+        state = GetEnvironmentVariableA("OSVGPU_VULKAN_DEBUG", probe, sizeof(probe)) ||
+            GetLastError() != ERROR_ENVVAR_NOT_FOUND ? 1 : 0;
+        enabled.store(state, std::memory_order_relaxed);
+    }
+    if (!state) return;
+    char line[160];
+    size_t used = 0;
+    for (const char *prefix = "osvgpu-vulkan: "; *prefix && used < sizeof(line) - 16; ++prefix)
+        line[used++] = *prefix;
+    for (; *what && used < sizeof(line) - 16; ++what)
+        line[used++] = *what;
+    line[used++] = ' ';
+    line[used++] = '0';
+    line[used++] = 'x';
+    for (int shift = 28; shift >= 0; shift -= 4)
+        line[used++] = "0123456789abcdef"[(value >> shift) & 15u];
+    line[used++] = '\n';
+    line[used] = 0;
+    OutputDebugStringA(line);
+    DWORD written = 0;
+    const HANDLE error = GetStdHandle(STD_ERROR_HANDLE);
+    if (error && error != INVALID_HANDLE_VALUE)
+        WriteFile(error, line, static_cast<DWORD>(used), &written, nullptr);
+}
+#else
+static inline void osvgpu_icd_debug(const char *, unsigned long) {}
+#endif
+
 class osvgpu_recursive_mutex {
 #ifdef _WIN32
     CRITICAL_SECTION mutex_;
@@ -309,6 +346,20 @@ struct discovery_lock_guard {
 #endif
 
 #if defined(_WIN32) && defined(OSVGPU_ENABLE_PUBLIC_WDDM_DISCOVERY)
+// Optional, process-local qualification constraint. It cannot be changed after
+// configuration or after any instance creation begins.
+static SRWLOCK exact_luid_lock = SRWLOCK_INIT;
+static bool exact_luid_configured = false;
+static bool instance_creation_started = false;
+static LUID exact_luid{};
+extern "C" ICD_EXPORT BOOL WINAPI osvgpu_vulkan_configure_exact_luid(LUID luid)
+{
+    discovery_lock_guard guard(exact_luid_lock);
+    if (exact_luid_configured || instance_creation_started) return FALSE;
+    exact_luid = luid;
+    exact_luid_configured = true;
+    return TRUE;
+}
 static bool production_adapter_at(void *, uint32_t, LUID *, bool *, bool *);
 static NTSTATUS production_probe(void *, LUID);
 extern "C" NTSTATUS WINAPI osvgpu_vulkan_probe_wddm(VkInstance, LUID);
@@ -834,8 +885,8 @@ static const osvgpu_wddm_calls &transfer_calls()
 #else
     static const osvgpu_wddm_calls calls{
         D3DKMTOpenAdapterFromLuid, D3DKMTQueryAdapterInfo, D3DKMTCreateDevice,
-        D3DKMTCreateContext, D3DKMTCreateAllocation, D3DKMTDestroyAllocation2,
-        D3DKMTDestroyContext, D3DKMTDestroyDevice, D3DKMTCloseAdapter,
+        D3DKMTCreateContext, osvgpu_kmt_create_allocation, osvgpu_kmt_destroy_allocation,
+        D3DKMTDestroyContext, osvgpu_kmt_destroy_device, D3DKMTCloseAdapter,
         D3DKMTRender, D3DKMTSignalSynchronizationObjectFromGpu2, D3DKMTLock, D3DKMTUnlock
     };
     return calls;
@@ -2182,6 +2233,12 @@ static VkResult create_instance_internal(const VkInstanceCreateInfo *info,
     const VkAllocationCallbacks *allocator, VkInstance *out,
     bool fixture_enable_debug_utils)
 {
+#if defined(_WIN32) && defined(OSVGPU_ENABLE_PUBLIC_WDDM_DISCOVERY)
+    {
+        discovery_lock_guard guard(exact_luid_lock);
+        instance_creation_started = true;
+    }
+#endif
     bool debug_report_enabled = false;
     if (!out) return VK_ERROR_INITIALIZATION_FAILED;
     *out = VK_NULL_HANDLE;
@@ -2701,6 +2758,11 @@ static bool production_adapter_at(void *context, uint32_t index, LUID *luid,
     }
     *luid = desc.AdapterLuid;
     *candidate = osvgpu_wddm_candidate(desc, *luid);
+    {
+        discovery_lock_guard guard(exact_luid_lock);
+        if (exact_luid_configured && (luid->LowPart != exact_luid.LowPart ||
+                luid->HighPart != exact_luid.HighPart)) *candidate = false;
+    }
     return true;
 }
 
@@ -2929,8 +2991,8 @@ extern "C" ICD_EXPORT NTSTATUS WINAPI osvgpu_vulkan_probe_wddm(VkInstance instan
 #else
     const osvgpu_wddm_calls calls{
         D3DKMTOpenAdapterFromLuid, D3DKMTQueryAdapterInfo, D3DKMTCreateDevice,
-        D3DKMTCreateContext, D3DKMTCreateAllocation, D3DKMTDestroyAllocation2,
-        D3DKMTDestroyContext, D3DKMTDestroyDevice, D3DKMTCloseAdapter,
+        D3DKMTCreateContext, osvgpu_kmt_create_allocation, osvgpu_kmt_destroy_allocation,
+        D3DKMTDestroyContext, osvgpu_kmt_destroy_device, D3DKMTCloseAdapter,
         D3DKMTRender, D3DKMTSignalSynchronizationObjectFromGpu2, D3DKMTLock, D3DKMTUnlock
     };
 #endif
@@ -3031,8 +3093,10 @@ static VKAPI_ATTR void VKAPI_CALL get_properties(VkPhysicalDevice physical, VkPh
         out->deviceID = 0x26b1;
         std::memcpy(out->pipelineCacheUUID, osvgpu_pipeline_cache_uuid,
             sizeof(osvgpu_pipeline_cache_uuid));
-        out->deviceType = VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU;
-        std::strcpy(out->deviceName, "Open Source vGPU controlled transfer fixture");
+        /* A mediated share of the host adapter. The name states the current
+         * capability so tools do not present it as a full graphics device. */
+        out->deviceType = VK_PHYSICAL_DEVICE_TYPE_VIRTUAL_GPU;
+        std::strcpy(out->deviceName, "Open Source vGPU (NVIDIA RTX 6000 Ada, transfer only)");
         out->limits.maxMemoryAllocationCount = osvgpu_max_memory_allocations;
 #ifdef OSVGPU_WDDM_FIXTURE
         out->limits.maxSamplerAllocationCount = osvgpu_max_sampler_allocations;
@@ -12231,8 +12295,10 @@ static VKAPI_ATTR VkResult VKAPI_CALL create_device(
         !info || info->sType != VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO ||
         info->flags || info->enabledLayerCount ||
         info->queueCreateInfoCount != 1 || !info->pQueueCreateInfos ||
-        (info->enabledExtensionCount && !info->ppEnabledExtensionNames))
+        (info->enabledExtensionCount && !info->ppEnabledExtensionNames)) {
+        osvgpu_icd_debug("create_device: create info rejected, queue infos", info ? info->queueCreateInfoCount : ~0ul);
         return VK_ERROR_INITIALIZATION_FAILED;
+    }
     bool maintenance1_enabled = false;
     bool maintenance3_enabled = false;
     bool bind_memory2_enabled = false;
@@ -12254,7 +12320,22 @@ static VKAPI_ATTR VkResult VKAPI_CALL create_device(
             return VK_ERROR_FEATURE_NOT_PRESENT;
     }
 #else
-    if (info->pNext) return VK_ERROR_INITIALIZATION_FAILED;
+    /* The loader links its own VkLayerDeviceCreateInfo records into this
+     * chain before it reaches the driver, and the specification requires
+     * unrecognised structures to be skipped. Only a recognised request for
+     * a feature this device lacks is an error. */
+    for (auto *chain = static_cast<const VkBaseInStructure *>(info->pNext);
+         chain; chain = chain->pNext) {
+        if (chain->sType != VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2)
+            continue;
+        const VkPhysicalDeviceFeatures no_features{};
+        const auto *features = reinterpret_cast<const VkPhysicalDeviceFeatures2 *>(chain);
+        if (info->pEnabledFeatures ||
+            std::memcmp(&features->features, &no_features, sizeof(no_features))) {
+            osvgpu_icd_debug("create_device: unsupported features requested", 0);
+            return VK_ERROR_FEATURE_NOT_PRESENT;
+        }
+    }
 #endif
     bool descriptor_update_template_enabled = false;
     for (uint32_t i = 0; i < info->enabledExtensionCount; ++i) {
@@ -12279,7 +12360,11 @@ static VKAPI_ATTR VkResult VKAPI_CALL create_device(
 #endif
         else if (!std::strcmp(extension, VK_KHR_DESCRIPTOR_UPDATE_TEMPLATE_EXTENSION_NAME))
             enabled = &descriptor_update_template_enabled;
-        else return VK_ERROR_EXTENSION_NOT_PRESENT;
+        else {
+            osvgpu_icd_debug(extension, i);
+            osvgpu_icd_debug("create_device: extension above is not supported", i);
+            return VK_ERROR_EXTENSION_NOT_PRESENT;
+        }
         if (*enabled) return VK_ERROR_INITIALIZATION_FAILED;
         *enabled = true;
     }
@@ -12294,11 +12379,15 @@ static VKAPI_ATTR VkResult VKAPI_CALL create_device(
     const VkDeviceQueueCreateInfo &q = info->pQueueCreateInfos[0];
     if (q.sType != VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO || q.pNext || q.flags ||
         q.queueFamilyIndex || q.queueCount != 1 || !q.pQueuePriorities ||
-        !(q.pQueuePriorities[0] >= 0.0f && q.pQueuePriorities[0] <= 1.0f))
+        !(q.pQueuePriorities[0] >= 0.0f && q.pQueuePriorities[0] <= 1.0f)) {
+        osvgpu_icd_debug("create_device: queue request rejected, family", q.queueFamilyIndex);
         return VK_ERROR_INITIALIZATION_FAILED;
+    }
     const VkPhysicalDeviceFeatures none{};
-    if (info->pEnabledFeatures && std::memcmp(info->pEnabledFeatures, &none, sizeof(none)))
+    if (info->pEnabledFeatures && std::memcmp(info->pEnabledFeatures, &none, sizeof(none))) {
+        osvgpu_icd_debug("create_device: unsupported pEnabledFeatures", 0);
         return VK_ERROR_FEATURE_NOT_PRESENT;
+    }
     if (allocator && (!allocator->pfnAllocation || !allocator->pfnFree))
         return VK_ERROR_INITIALIZATION_FAILED;
     retry_pending_transfers();
@@ -12329,6 +12418,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL create_device(
     device->descriptor_update_template_enabled = descriptor_update_template_enabled;
     if (allocator) device->allocator = *allocator;
     if (!retain_transfer_module()) {
+        osvgpu_icd_debug("create_device: module pin failed", GetLastError());
         destroy_device(device, allocator);
         return VK_ERROR_INITIALIZATION_FAILED;
     }
@@ -12336,6 +12426,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL create_device(
     const NTSTATUS status = osvgpu_open_wddm_transfer_queue(physical->luid,
         transfer->backend, context, transfer_calls());
     if (status != STATUS_SUCCESS) {
+        osvgpu_icd_debug("create_device: transfer queue NTSTATUS", static_cast<unsigned long>(status));
         destroy_device(device, allocator);
         return VK_ERROR_INITIALIZATION_FAILED;
     }

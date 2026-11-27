@@ -1,3 +1,4 @@
+#include "vulkan_transfer_qualification_logic.hpp"
 // SPDX-License-Identifier: MIT
 #define WIN32_NO_STATUS
 #include <dxgi1_2.h>
@@ -11921,8 +11922,46 @@ static void test_debug_utils_queue_labels(PFN_vkGetInstanceProcAddr gipa,
     std::puts("PASS VK_EXT_debug_utils gated labels: bounded queue active regions, allocation-free queue pop, 10000 cycles, nested OOM suppression, command recording OOM, insert no-retention, reset/teardown; transfer queue only");
 }
 
+struct TransferRunnerFixture {
+    bool zero_devices = false;
+    bool cleanup_called = false;
+    uint8_t expected[64]{};
+    uint8_t source[64]{};
+    uint8_t destination[64]{};
+    bool select_exact_nonsoftware_osvgpu() {
+        using namespace osvgpu_transfer_qualification;
+        if (zero_devices) { Identity none{}; return exact_candidate(none, 0x1234, -7); }
+        Identity candidate{0x1234, -7, false, true};
+        return exact_candidate(candidate, 0x1234, -7);
+    }
+    bool query_coherent_transfer_profile() { return !zero_devices; }
+    bool create_write_bind_buffers() {
+        std::memset(source, 0xa1, sizeof(source));
+        std::memset(destination, 0x5c, sizeof(destination));
+        using namespace osvgpu_transfer_qualification;
+        make_payload(expected + 8, 48, 0x21);
+        std::memcpy(source + 8, expected + 8, 48);
+        return true;
+    }
+    bool record_copy_submit_and_wait() { std::memcpy(destination + 8, source + 8, 48); return true; }
+    bool verify_all_bytes_and_guards() {
+        std::memset(expected, 0x5c, 8); std::memset(expected + 56, 0x5c, 8);
+        return osvgpu_transfer_qualification::verify_guarded_copy(
+            destination, expected, sizeof(expected), 8, 48);
+    }
+    void cleanup() { cleanup_called = true; }
+};
+
 int main()
 {
+    {
+        TransferRunnerFixture controlled{};
+        assert(osvgpu_transfer_qualification::run_copy(controlled));
+        assert(controlled.cleanup_called);
+        TransferRunnerFixture zero{}; zero.zero_devices = true;
+        assert(!osvgpu_transfer_qualification::run_copy(zero));
+        assert(zero.cleanup_called);
+    }
     const uint64_t max = UINT64_MAX;
     auto check_qpc = [](uint64_t before, uint64_t middle, uint64_t after,
                         uint64_t frequency, VkResult expected, uint64_t deviation) {

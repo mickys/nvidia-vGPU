@@ -18,6 +18,8 @@ OsVgpuUmd.Files=13
 [SourceDisksFiles]
 osvgpu-wddm.sys=1
 osvgpu-wddm-umd.dll=1
+osvgpu-vulkan-icd.dll=1
+osvgpu-vulkan-x64.json=1
 osvgpu-shader-compiler.dll=1
 libvkd3d-shader-1.dll=1
 libgcc_s_seh-1.dll=1
@@ -52,6 +54,8 @@ osvgpu-wddm.sys
 
 [OsVgpuUmd.Files]
 osvgpu-wddm-umd.dll
+osvgpu-vulkan-icd.dll
+osvgpu-vulkan-x64.json
 osvgpu-shader-compiler.dll
 libvkd3d-shader-1.dll
 libgcc_s_seh-1.dll
@@ -59,6 +63,7 @@ libwinpthread-1.dll
 osvgpu-compiler-notices.txt
 
 [OsVgpu.Software]
+HKR,,VulkanDriverName,0x00000000,"%13%\osvgpu-vulkan-x64.json"
 HKR,,InstalledDisplayDrivers,%REG_MULTI_SZ%,osvgpu-wddm-umd,osvgpu-wddm-umd,osvgpu-wddm-umd,osvgpu-wddm-umd
 HKR,,UserModeDriverName,%REG_MULTI_SZ%,"%13%\osvgpu-wddm-umd.dll","%13%\osvgpu-wddm-umd.dll","%13%\osvgpu-wddm-umd.dll","%13%\osvgpu-wddm-umd.dll"
 

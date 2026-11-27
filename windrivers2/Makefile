@@ -133,7 +133,7 @@ OSVGPU_INTERNAL_BC3_SRGB_SRV ?= 0
 OSVGPU_INTERNAL_BC3_SRGB_DRAW ?= 0
 OSVGPU_INTERNAL_GEOMETRY_DRAW ?= 0
 OSVGPU_INTERNAL_SPIRV_SUBMIT ?= 0
-OSVGPU_INTERNAL_VULKAN_BUFFER_COPY ?= 0
+OSVGPU_INTERNAL_VULKAN_BUFFER_COPY ?= 1
 OSVGPU_DDI_TRACE ?= 0
 OSVGPU_EXPERIMENTAL_D3D10_1 ?= 1
 WDK_SHARED ?=
@@ -385,7 +385,7 @@ release-build-flags: $(BUILD)/kmd-symbols.config $(BUILD)/umd-trace.config
 	@printf '%s\n' 'OSVGPU_KMD_SYMBOLS $(SYS_FEATURE_SWITCHES)' > "$(BUILD)/sys-release-switches"
 	@printf '%s\n' 'OSVGPU_D3D_UMD_INTERFACE_VERSION $(UMD_FEATURE_SWITCHES)' > "$(BUILD)/umd-release-switches"
 
-wddm-package: $(WDDM_OUTPUTS) $(BUILD)/osvgpu-wddm-umd.dll $(BUILD)/osvgpu-install-wddm.exe $(BUILD)/osvgpu-wddm-status.exe $(BUILD)/osvgpu-copy-escape.exe $(BUILD)/osvgpu-graphics-clear-test.exe $(BUILD)/osvgpu-d3d10-clear-test.exe $(BUILD)/osvgpu-d3d10-present-test.exe verify-package-certs src/kmd/osvgpu-wddm.inf tools/stage_shader_compiler.py tools/check_umd_exports.py tools/check_miniport_sections.py
+wddm-package: vulkan-icd $(WDDM_OUTPUTS) $(BUILD)/osvgpu-wddm-umd.dll $(BUILD)/osvgpu-install-wddm.exe $(BUILD)/osvgpu-wddm-status.exe $(BUILD)/osvgpu-copy-escape.exe $(BUILD)/osvgpu-graphics-clear-test.exe $(BUILD)/osvgpu-d3d10-clear-test.exe $(BUILD)/osvgpu-d3d10-present-test.exe verify-package-certs src/kmd/osvgpu-wddm.inf tools/stage_shader_compiler.py tools/check_umd_exports.py tools/check_miniport_sections.py
 	python3 tools/check_miniport_sections.py $(BUILD)/osvgpu-wddm.sys
 	python3 tools/check_umd_exports.py $(BUILD)/osvgpu-wddm-umd.dll
 	test -x "$(OSVGPU_CATGEN)"
@@ -402,6 +402,9 @@ wddm-package: $(WDDM_OUTPUTS) $(BUILD)/osvgpu-wddm-umd.dll $(BUILD)/osvgpu-insta
 	    "$$strip_tool" --strip-all -o "$(OSVGPU_PACKAGE_DIR)/$$helper" "$(BUILD)/$$helper" || exit 1; \
 	  done
 	cp $(BUILD)/osvgpu-wddm-umd.dll "$(OSVGPU_PACKAGE_DIR)/osvgpu-wddm-umd.dll"
+	cp "$(BUILD)/osvgpu-vulkan-x64.json" "$(OSVGPU_PACKAGE_DIR)/osvgpu-vulkan-x64.json"
+	rm -f "$(OSVGPU_PACKAGE_DIR)/osvgpu-vulkan-icd.dll"
+	$(OSVGPU_SIGN) sign -certs "$(OSVGPU_CERT)" -key "$(OSVGPU_KEY)" -ac "$(OSVGPU_CA_CERT)" -h sha256 -n "osvgpu Vulkan ICD" -in "$(BUILD)/osvgpu-vulkan-icd.dll" -out "$(OSVGPU_PACKAGE_DIR)/osvgpu-vulkan-icd.dll"
 	python3 tools/stage_shader_compiler.py --destination "$(OSVGPU_PACKAGE_DIR)" $(OSVGPU_COMPILER_STAGE_ARGS)
 	cp "$(OSVGPU_CERT_DER)" "$(OSVGPU_PACKAGE_DIR)/osvgpu-test-publisher.cer"
 	cp "$(OSVGPU_CA_DER)" "$(OSVGPU_PACKAGE_DIR)/osvgpu-test-root.cer"
@@ -415,14 +418,14 @@ wddm-package: $(WDDM_OUTPUTS) $(BUILD)/osvgpu-wddm-umd.dll $(BUILD)/osvgpu-insta
 	  $(OSVGPU_SIGN) sign -certs "$(OSVGPU_CERT)" -key "$(OSVGPU_KEY)" -ac "$(OSVGPU_CA_CERT)" -h sha256 -n "osvgpu shader compiler dependency" -in "$(OSVGPU_PACKAGE_DIR)/$$dll" -out "$(OSVGPU_PACKAGE_DIR)/$$dll.signed" && \
 	  mv "$(OSVGPU_PACKAGE_DIR)/$$dll.signed" "$(OSVGPU_PACKAGE_DIR)/$$dll" || exit 1; \
 	done
-	cd "$(OSVGPU_PACKAGE_DIR)" && "$(abspath $(OSVGPU_CATGEN))" -o osvgpu-wddm.cat.unsigned -h '$(OSVGPU_HARDWARE_ID)' -O '$(OSVGPU_CAT_OS)' -A '$(OSVGPU_CAT_OS_ATTR)' osvgpu-wddm.inf osvgpu-wddm.sys osvgpu-wddm-umd.dll $(OSVGPU_COMPILER_DLLS) osvgpu-compiler-notices.txt osvgpu-graphics-clear-test.exe $(OSVGPU_D3D10_PACKAGE_HELPERS)
+	cd "$(OSVGPU_PACKAGE_DIR)" && "$(abspath $(OSVGPU_CATGEN))" -o osvgpu-wddm.cat.unsigned -h '$(OSVGPU_HARDWARE_ID)' -O '$(OSVGPU_CAT_OS)' -A '$(OSVGPU_CAT_OS_ATTR)' osvgpu-wddm.inf osvgpu-wddm.sys osvgpu-wddm-umd.dll osvgpu-vulkan-icd.dll osvgpu-vulkan-x64.json $(OSVGPU_COMPILER_DLLS) osvgpu-compiler-notices.txt osvgpu-graphics-clear-test.exe $(OSVGPU_D3D10_PACKAGE_HELPERS)
 	$(OSVGPU_SIGN) sign -certs "$(OSVGPU_CERT)" -key "$(OSVGPU_KEY)" -ac "$(OSVGPU_CA_CERT)" -h sha256 -n "osvgpu experimental WDDM catalog" -in "$(OSVGPU_PACKAGE_DIR)/osvgpu-wddm.cat.unsigned" -out "$(OSVGPU_PACKAGE_DIR)/osvgpu-wddm.cat"
 	rm "$(OSVGPU_PACKAGE_DIR)/osvgpu-wddm.cat.unsigned"
 	python3 tools/check_wddm_media.py "$(OSVGPU_PACKAGE_DIR)/osvgpu-wddm.inf"
 	$(OSVGPU_SIGN) verify -CAfile "$(OSVGPU_CA_CERT)" -in "$(OSVGPU_PACKAGE_DIR)/osvgpu-wddm.cat"
 	$(OSVGPU_SIGN) verify -CAfile "$(OSVGPU_CA_CERT)" -in "$(OSVGPU_PACKAGE_DIR)/osvgpu-wddm.sys" -catalog "$(OSVGPU_PACKAGE_DIR)/osvgpu-wddm.cat"
 	$(OSVGPU_SIGN) verify -CAfile "$(OSVGPU_CA_CERT)" -in "$(OSVGPU_PACKAGE_DIR)/osvgpu-wddm-umd.dll" -catalog "$(OSVGPU_PACKAGE_DIR)/osvgpu-wddm.cat"
-	for member in $(OSVGPU_COMPILER_DLLS) $(OSVGPU_D3D10_PACKAGE_HELPERS); do \
+	for member in osvgpu-vulkan-icd.dll osvgpu-vulkan-x64.json $(OSVGPU_COMPILER_DLLS) $(OSVGPU_D3D10_PACKAGE_HELPERS); do \
 	  $(OSVGPU_SIGN) verify -CAfile "$(OSVGPU_CA_CERT)" -in "$(OSVGPU_PACKAGE_DIR)/$$member" -catalog "$(OSVGPU_PACKAGE_DIR)/osvgpu-wddm.cat" || exit 1; \
 	done
 ifeq ($(strip $(OSVGPU_KMD_SYMBOLS)),1)
@@ -861,14 +864,30 @@ vulkan-icd: $(BUILD)/osvgpu-vulkan-icd.dll $(BUILD)/osvgpu-vulkan-x64.json
 $(BUILD)/osvgpu-vulkan-icd.dll: src/um/osvgpu_vulkan_icd.cpp src/um/osvgpu_vulkan_wddm.hpp include/osvgpu/umd_protocol.h include/osvgpu/compiler.h Makefile
 	mkdir -p "$(BUILD)"
 	$(WINCXX) -std=c++17 -Wall -Wextra -Werror -O2 -fno-exceptions -fno-rtti \
-	  -Iinclude -idirafter "$(SDK_SHARED)" -idirafter "$(VULKAN_HEADERS)" -shared -static-libgcc -static-libstdc++ \
-	  -Wl,--no-insert-timestamp -o "$@" "$<" -ldxgi -ldxguid -lgdi32
+	  -DOSVGPU_ENABLE_PUBLIC_WDDM_DISCOVERY -Iinclude -idirafter "$(SDK_SHARED)" -idirafter "$(VULKAN_HEADERS)" -shared -static-libgcc -static-libstdc++ \
+	  -Wl,--no-insert-timestamp -o "$@" "$<" -lgdi32 -ldxgi -ldxguid
 
 $(BUILD)/osvgpu-vulkan-x64.json: src/um/osvgpu-vulkan-x64.json
 	mkdir -p "$(BUILD)"
 	cp "$<" "$@"
 
 $(BUILD)/test_vulkan_icd.exe: tests/test_vulkan_icd.cpp Makefile
+	mkdir -p "$(BUILD)"
+	$(WINCXX) -std=c++17 -Wall -Wextra -Werror -O2 -idirafter "$(VULKAN_HEADERS)" \
+	  -static-libgcc -static-libstdc++ -Wl,--no-insert-timestamp -o "$@" "$<"
+
+# Loader-dispatch qualification build: the same discovery-enabled ICD under a
+# separate name, with the runner that drives it through a Vulkan loader.
+.PHONY: vulkan-transfer-qualification
+vulkan-transfer-qualification: $(BUILD)/osvgpu-vulkan-transfer-qualification-icd.dll $(BUILD)/test_vulkan_transfer_qualification.exe
+
+$(BUILD)/osvgpu-vulkan-transfer-qualification-icd.dll: src/um/osvgpu_vulkan_icd.cpp src/um/osvgpu_vulkan_wddm.hpp include/osvgpu/umd_protocol.h Makefile
+	mkdir -p "$(BUILD)"
+	$(WINCXX) -std=c++17 -Wall -Wextra -Werror -O2 -fno-exceptions -fno-rtti \
+	  -DOSVGPU_ENABLE_PUBLIC_WDDM_DISCOVERY -Iinclude -idirafter "$(SDK_SHARED)" -idirafter "$(VULKAN_HEADERS)" -shared -static-libgcc -static-libstdc++ \
+	  -Wl,--no-insert-timestamp -o "$@" "$<" -lgdi32 -ldxgi -ldxguid
+
+$(BUILD)/test_vulkan_transfer_qualification.exe: tests/test_vulkan_transfer_qualification.cpp tests/vulkan_transfer_qualification_logic.hpp Makefile
 	mkdir -p "$(BUILD)"
 	$(WINCXX) -std=c++17 -Wall -Wextra -Werror -O2 -idirafter "$(VULKAN_HEADERS)" \
 	  -static-libgcc -static-libstdc++ -Wl,--no-insert-timestamp -o "$@" "$<"
@@ -885,6 +904,21 @@ $(BUILD)/test_vulkan_compute_pipeline.exe: tests/test_vulkan_compute_pipeline.cp
 	  -idirafter "$(VULKAN_HEADERS)" -DOSVGPU_WDDM_FIXTURE -static -Wl,--no-insert-timestamp \
 	  -o "$@" "$<" tests/vulkan_wddm_pipeline_stubs.cpp src/um/osvgpu_vulkan_icd.cpp -ldxgi -ldxguid
 
+# Native diagnosis helpers: what a loader enumerates, and the discovery probe
+# with every KMT call logged.
+.PHONY: vulkan-tools
+vulkan-tools: $(BUILD)/osvgpu-vulkan-enum.exe $(BUILD)/osvgpu-vulkan-wddm-diag.exe
+
+$(BUILD)/osvgpu-vulkan-enum.exe: src/um/osvgpu_vulkan_enum.cpp Makefile
+	mkdir -p "$(BUILD)"
+	$(WINCXX) -std=c++17 -Wall -Wextra -Werror -O2 -idirafter "$(VULKAN_HEADERS)" \
+	  -static -Wl,--no-insert-timestamp -o "$@" "$<" -ldxgi -ldxguid
+
+$(BUILD)/osvgpu-vulkan-wddm-diag.exe: src/um/osvgpu_vulkan_wddm_diag.cpp src/um/osvgpu_vulkan_wddm.hpp include/osvgpu/umd_protocol.h Makefile
+	mkdir -p "$(BUILD)"
+	$(WINCXX) -std=c++17 -Wall -Wextra -Werror -Wno-ignored-attributes -O2 -Iinclude -Isrc/um -idirafter "$(SDK_SHARED)" \
+	  -static -Wl,--no-insert-timestamp -o "$@" "$<" -lgdi32 -ldxgi -ldxguid
+
 .PHONY: vulkan-copy-probe
 vulkan-copy-probe: $(BUILD)/osvgpu-vulkan-copy-probe.exe
 
@@ -892,7 +926,7 @@ $(BUILD)/osvgpu-vulkan-copy-probe.exe: src/um/osvgpu_vulkan_copy_probe.cpp src/u
 	mkdir -p "$(BUILD)"
 	$(WINCXX) -std=c++17 -Wall -Wextra -Werror -O2 -Iinclude -idirafter "$(SDK_SHARED)" \
 	  -idirafter "$(VULKAN_HEADERS)" -municode -static -Wl,--no-insert-timestamp \
-	  -o "$@" "$<" -ldxgi -ldxguid -lgdi32 -lsetupapi -lpsapi -lbcrypt -ladvapi32
+	  -o "$@" "$<" -lgdi32 -ldxgi -ldxguid -lsetupapi -lpsapi -lbcrypt -ladvapi32
 
 # Opt-in OpenCL ICD discovery build. Supply private extracted Khronos headers and loader.
 OPENCL_CC ?= cc
@@ -953,7 +987,7 @@ $(BUILD)/production_gl_fragment.h: tools/extract_gl_fragment.py src/um/osvgpu_gl
 
 $(BUILD)/test_gl_texlevel_components.exe: tests/test_gl_texlevel_components.cpp src/um/osvgpu_gl_icd.cpp src/um/osvgpu_gl_icd_abi.h
 	mkdir -p "$(BUILD)"
-	$(WINCXX) -std=c++17 -O2 -Wall -Wextra -Werror -Wno-cast-function-type -static -o "$@" "$<" -ld3d11 -ldxgi -ldxguid -lgdi32 -luser32
+	$(WINCXX) -std=c++17 -O2 -Wall -Wextra -Werror -Wno-cast-function-type -static -o "$@" "$<" -ld3d11 -lgdi32 -ldxgi -ldxguid -luser32
 
 $(BUILD)/test_gl_fragment_compile.exe: tests/test_gl_fragment_compile.cpp src/um/osvgpu_gl_icd.cpp src/um/osvgpu_gl_icd_abi.h $(BUILD)/production_gl_fragment.h
 	$(WINCXX) -std=c++17 -Wall -Wextra -Werror -Wno-cast-function-type -static -fno-exceptions -fno-rtti -I$(BUILD) -o $@ $< -ld3d11 -ldxgi -lgdi32 -ldxguid
@@ -976,11 +1010,11 @@ $(BUILD)/test_gl_texture1d.exe: tests/test_gl_texture1d.cpp src/um/osvgpu_gl_icd
 
 $(BUILD)/test_gl_texture1d_pixels.exe: tests/test_gl_texture1d_pixels.cpp src/um/osvgpu_gl_icd.cpp src/um/osvgpu_gl_icd_abi.h
 	mkdir -p "$(BUILD)"
-	$(WINCXX) -std=c++17 -O2 -Wall -Wextra -Werror -Wno-cast-function-type -static -fno-exceptions -fno-rtti -o "$@" "$<" -ld3d11 -ldxgi -ldxguid -lgdi32 -luser32
+	$(WINCXX) -std=c++17 -O2 -Wall -Wextra -Werror -Wno-cast-function-type -static -fno-exceptions -fno-rtti -o "$@" "$<" -ld3d11 -lgdi32 -ldxgi -ldxguid -luser32
 
 $(BUILD)/test_gl_copytex_formats.exe: tests/test_gl_copytex_formats.cpp src/um/osvgpu_gl_icd.cpp src/um/osvgpu_gl_icd_abi.h
 	mkdir -p "$(BUILD)"
-	$(WINCXX) -std=c++17 -O2 -Wall -Wextra -Werror -Wno-cast-function-type -static -o "$@" "$<" -ld3d11 -ldxgi -ldxguid -lgdi32 -luser32
+	$(WINCXX) -std=c++17 -O2 -Wall -Wextra -Werror -Wno-cast-function-type -static -o "$@" "$<" -ld3d11 -lgdi32 -ldxgi -ldxguid -luser32
 
 .PHONY: test-gl-texgen
 test-gl-texgen: $(BUILD)/test_gl_texgen_state.exe $(BUILD)/test_gl_texgen_pixels.exe
@@ -998,3 +1032,9 @@ $(BUILD)/test_gl_texgen_pixels.exe: tests/test_gl_texgen_pixels.cpp src/um/osvgp
 
 # Independent test rules avoid parallel additions at the same Makefile location.
 -include $(sort $(wildcard tests/gl_rules/*.mk))
+
+# Private loader-dispatch control; never installed as a driver.
+$(BUILD)/vulkan-transfer-control-icd.dll: tests/vulkan_transfer_control_icd.cpp Makefile
+	mkdir -p "$(BUILD)"
+	$(WINCXX) -std=c++17 -Wall -Wextra -Werror -O2 -idirafter "$(VULKAN_HEADERS)" \
+	  -shared -static-libgcc -static-libstdc++ -Wl,--no-insert-timestamp -o "$@" "$<"

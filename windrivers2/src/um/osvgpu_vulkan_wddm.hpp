@@ -33,6 +33,157 @@ struct osvgpu_wddm_calls {
     decltype(&D3DKMTUnlock) unlock;
 };
 
+/* WDDM 2.x residency. DxgKrnl rejects D3DKMTRender with STATUS_UNSUCCESSFUL,
+ * before the miniport's Render callback, when the allocation list names an
+ * allocation that holds no residency reference. The Direct3D driver takes
+ * that reference through the runtime's MakeResident callback; a client that
+ * calls the KMT entry points itself has to do the same. These wrappers keep
+ * one paging queue per KMT device and give every allocation its reference
+ * as part of creation, so callers of the table see the pre-2.0 contract. */
+struct osvgpu_kmt_paging_slot {
+    D3DKMT_HANDLE device, queue, sync;
+};
+static inline SRWLOCK osvgpu_kmt_paging_lock = SRWLOCK_INIT;
+static inline osvgpu_kmt_paging_slot osvgpu_kmt_paging_slots[16]{};
+
+static inline NTSTATUS osvgpu_kmt_paging_queue(D3DKMT_HANDLE device,
+    D3DKMT_HANDLE &queue, D3DKMT_HANDLE &sync)
+{
+    NTSTATUS status = STATUS_INSUFFICIENT_RESOURCES;
+    osvgpu_kmt_paging_slot *free_slot = nullptr;
+    AcquireSRWLockExclusive(&osvgpu_kmt_paging_lock);
+    for (auto &slot : osvgpu_kmt_paging_slots) {
+        if (slot.device == device) {
+            queue = slot.queue;
+            sync = slot.sync;
+            ReleaseSRWLockExclusive(&osvgpu_kmt_paging_lock);
+            return STATUS_SUCCESS;
+        }
+        if (!slot.device && !free_slot)
+            free_slot = &slot;
+    }
+    if (free_slot) {
+        D3DKMT_CREATEPAGINGQUEUE create{};
+        create.hDevice = device;
+        create.Priority = D3DDDI_PAGINGQUEUE_PRIORITY_NORMAL;
+        status = D3DKMTCreatePagingQueue(&create);
+        if (status >= 0 && (!create.hPagingQueue || !create.hSyncObject)) {
+            if (create.hPagingQueue) {
+                D3DDDI_DESTROYPAGINGQUEUE destroy{create.hPagingQueue};
+                (void)!D3DKMTDestroyPagingQueue(&destroy);
+            }
+            status = STATUS_INVALID_HANDLE;
+        }
+        if (status >= 0) {
+            *free_slot = {device, create.hPagingQueue, create.hSyncObject};
+            queue = create.hPagingQueue;
+            sync = create.hSyncObject;
+            status = STATUS_SUCCESS;
+        }
+    }
+    ReleaseSRWLockExclusive(&osvgpu_kmt_paging_lock);
+    return status;
+}
+
+static inline NTSTATUS osvgpu_kmt_make_resident(D3DKMT_HANDLE device,
+    D3DKMT_HANDLE allocation)
+{
+    D3DKMT_HANDLE queue = 0, sync = 0;
+    NTSTATUS status = osvgpu_kmt_paging_queue(device, queue, sync);
+    if (status < 0)
+        return status;
+    D3DDDI_MAKERESIDENT resident{};
+    resident.hPagingQueue = queue;
+    resident.NumAllocations = 1;
+    resident.AllocationList = &allocation;
+    status = D3DKMTMakeResident(&resident);
+    if (status < 0)
+        return status;
+    if (resident.NumAllocations != 1)
+        return STATUS_NO_MEMORY;
+    if (status != STATUS_PENDING && !resident.PagingFenceValue)
+        return STATUS_SUCCESS;
+    /* The reference exists from here on. Wait for the paging work before the
+     * allocation can appear in a submitted allocation list. */
+    D3DKMT_WAITFORSYNCHRONIZATIONOBJECTFROMCPU wait{};
+    wait.hDevice = device;
+    wait.ObjectCount = 1;
+    wait.ObjectHandleArray = &sync;
+    wait.FenceValueArray = &resident.PagingFenceValue;
+    status = D3DKMTWaitForSynchronizationObjectFromCpu(&wait);
+    if (status < 0) {
+        D3DKMT_EVICT evict{};
+        evict.hDevice = device;
+        evict.NumAllocations = 1;
+        evict.AllocationList = &allocation;
+        (void)!D3DKMTEvict(&evict);
+        return status;
+    }
+    return STATUS_SUCCESS;
+}
+
+static inline NTSTATUS APIENTRY osvgpu_kmt_create_allocation(D3DKMT_CREATEALLOCATION *args)
+{
+    NTSTATUS status = D3DKMTCreateAllocation(args);
+    if (status < 0 || !args || !args->pAllocationInfo)
+        return status;
+    for (UINT i = 0; i < args->NumAllocations && status >= 0; ++i)
+        if (args->pAllocationInfo[i].hAllocation)
+            status = osvgpu_kmt_make_resident(args->hDevice, args->pAllocationInfo[i].hAllocation);
+    if (status >= 0)
+        return status;
+    /* Nothing may reference an allocation without residency. Hand back a
+     * handle only if the kernel refuses to destroy it, so the owner retries. */
+    for (UINT i = 0; i < args->NumAllocations; ++i) {
+        D3DKMT_HANDLE handle = args->pAllocationInfo[i].hAllocation;
+        if (!handle)
+            continue;
+        D3DKMT_DESTROYALLOCATION2 destroy{};
+        destroy.hDevice = args->hDevice;
+        destroy.phAllocationList = &handle;
+        destroy.AllocationCount = 1;
+        destroy.Flags.SynchronousDestroy = 1;
+        const NTSTATUS destroyed = D3DKMTDestroyAllocation2(&destroy);
+        if (destroyed == STATUS_SUCCESS || destroyed == static_cast<NTSTATUS>(STATUS_INVALID_HANDLE))
+            args->pAllocationInfo[i].hAllocation = 0;
+    }
+    return status;
+}
+
+static inline NTSTATUS APIENTRY osvgpu_kmt_destroy_allocation(CONST D3DKMT_DESTROYALLOCATION2 *args)
+{
+    /* Drop the creation-time residency reference first, as the Direct3D
+     * driver does. A repeated call after a failed destroy finds no reference
+     * and the eviction status carries no information for the caller. */
+    if (args && args->phAllocationList && args->AllocationCount) {
+        D3DKMT_EVICT evict{};
+        evict.hDevice = args->hDevice;
+        evict.NumAllocations = args->AllocationCount;
+        evict.AllocationList = args->phAllocationList;
+        (void)!D3DKMTEvict(&evict);
+    }
+    return D3DKMTDestroyAllocation2(args);
+}
+
+static inline NTSTATUS APIENTRY osvgpu_kmt_destroy_device(CONST D3DKMT_DESTROYDEVICE *args)
+{
+    if (args) {
+        D3DKMT_HANDLE queue = 0;
+        AcquireSRWLockExclusive(&osvgpu_kmt_paging_lock);
+        for (auto &slot : osvgpu_kmt_paging_slots)
+            if (slot.device == args->hDevice) {
+                queue = slot.queue;
+                slot = {};
+            }
+        ReleaseSRWLockExclusive(&osvgpu_kmt_paging_lock);
+        if (queue) {
+            D3DDDI_DESTROYPAGINGQUEUE destroy{queue};
+            (void)!D3DKMTDestroyPagingQueue(&destroy);
+        }
+    }
+    return D3DKMTDestroyDevice(args);
+}
+
 static inline bool osvgpu_wddm_candidate(const DXGI_ADAPTER_DESC1 &desc, LUID luid)
 {
     return desc.AdapterLuid.LowPart == luid.LowPart &&

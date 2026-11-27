@@ -33,10 +33,11 @@ a shared object and substitutes an ELF library path in the manifest.
 DXGI enumerates WDDM adapter candidates for the loader's LUID-specific
 callback. Candidates must match both LUID halves and the OSVGPU PCI
 identity, exclude software adapters, and carry the OSVGPU description.
-Both ordinary Vulkan enumeration paths return zero devices even on a matching
-adapter. The ICD advertises VK_KHR_get_physical_device_properties2 as an
-instance extension and no instance layers; this metadata does not expose a
-physical device.
+A candidate becomes a physical device once the private copy probe below
+succeeds on it; without a miniport that advertises the copy feature both
+enumeration paths return zero devices. The ICD advertises
+VK_KHR_get_physical_device_properties2 as an instance extension and no
+instance layers.
 
 Before exposing a physical device, implement and qualify the Vulkan 1.0
 device and queue contract on the selected WDDM LUID. The first execution
@@ -116,7 +117,7 @@ unmatched LUID.
 
 The private copy probe requires a miniport built with
 `OSVGPU_INTERNAL_VULKAN_BUFFER_COPY=1` and the matching adapter feature bit.
-The switch defaults to zero. The selected LUID's node-zero context must
+The switch defaults to one since the native result below. The selected LUID's node-zero context must
 return writable command and allocation lists. The probe submits one 4096-byte
 copy through `D3DKMTRender`, with the source as a read reference and the
 destination as a write reference. The miniport checks both kernel allocation
@@ -138,14 +139,57 @@ cleanup returns `STATUS_RETRY`.
 
 The ICD callback replay checks the real export and models event signaling and
 mapped readback. The C6 replay exercises the miniport's Render and Submit
-bodies with modeled hardware fence completion. Native qualification still
-requires confirming that DxgKrnl supplies usable legacy lists on the Vulkan
-context, hands SubmitCommand the supported zero-start DMA mapping, processes
-the queued event after retirement, and exposes the same host-written bytes
-through the destination lock. The same-format linear SRCCOPY must preserve
-every byte on the native engine. The private probe propagates the actual KMT
-status if submission, signaling, or mapping is unavailable. The public Vulkan
-device count remains zero.
+bodies with modeled hardware fence completion. The private probe propagates
+the actual KMT status if submission, signaling, or mapping is unavailable.
+
+## Native result on G03 (2026-11-27)
+
+A G03 trial clone booted a miniport built with the copy switch on and the
+package's ICD registered through `VulkanDriverName`. The Khronos loader built
+for the tests finds the manifest through that registry value, with no
+`VK_DRIVER_FILES` override, and enumerates one physical device (`10de:26b1`,
+virtual GPU). The guest's own `System32\vulkan-1.dll` was not exercised: the
+enumeration tool loads the loader that sits next to it first. Then
+`test_vulkan_transfer_qualification.exe native` passes every stage through
+the loader: device creation, two host-coherent buffers, `vkCmdCopyBuffer`,
+`vkQueueSubmit`, the fence wait and the byte-exact readback with both guards.
+The device exposes one transfer-only queue family. Graphics and compute queue
+families are not implemented, so applications that need them still skip it.
+
+Three defects kept the device count at zero and were only visible natively:
+
+- **Residency.** This is a WDDM 2.x miniport. DxgKrnl fails `D3DKMTRender`
+  with `STATUS_UNSUCCESSFUL`, before the miniport's Render callback, when the
+  allocation list names an allocation that holds no residency reference
+  (`D3DKMTQueryAllocationResidency` still reports it resident in shared
+  memory). The Direct3D driver takes the reference through the runtime's
+  MakeResident callback. The ICD now creates a paging queue per KMT device
+  and calls `D3DKMTMakeResident` as part of allocation creation, waits for
+  the paging fence when one is returned, and evicts before destruction. A
+  render with an empty allocation list reaches the miniport either way, which
+  is how the cause was isolated.
+- **Private-data range.** SubmitCommand reads the copy's words from the DMA
+  private record and requires the record to lie inside the submitted
+  private-data range. DxgKrnl derives that range from how far Render advanced
+  `pDmaBufferPrivateData`. Render left the pointer alone, the range was empty,
+  SubmitCommand returned `STATUS_INVALID_PARAMETER` and Windows stopped with
+  bugcheck `0x119` (parameter 1 = 2). Render now advances the pointer past
+  the record for buffer copies.
+- **Loader chain records.** The loader links its own `VkLayerDeviceCreateInfo`
+  records into `VkDeviceCreateInfo::pNext`. Device creation rejected any
+  non-null chain, so `vkCreateDevice` failed through a real loader while
+  direct calls passed. Unrecognised structures are now skipped, as the
+  specification requires; a `VkPhysicalDeviceFeatures2` that requests a
+  feature is still refused.
+
+`make vulkan-tools` builds two helpers used for this work:
+`osvgpu-vulkan-enum.exe [vulkan-1.dll]` lists the DXGI adapters and the
+devices a loader reports, and `osvgpu-vulkan-wddm-diag.exe` runs the discovery
+probe with every KMT call and status printed. Set `OSVGPU_VULKAN_DEBUG` in the
+environment to have the ICD name the check that fails device creation.
+
+[Driver residency in WDDM 2.0](https://learn.microsoft.com/en-us/windows-hardware/drivers/display/driver-residency-in-wddm-2-0)
+[D3DKMTRender](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/d3dkmthk/nf-d3dkmthk-d3dkmtrender)
 
 [Queued CPU event flags](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/d3dukmdt/ns-d3dukmdt-_d3dddicb_signalflags)
 [GPU queue signal](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/d3dkmthk/nf-d3dkmthk-d3dkmtsignalsynchronizationobjectfromgpu2)
@@ -202,3 +246,40 @@ all bytes matched through the synchronized KMT mapping, and teardown
 succeeded. Every other status fails qualification, including `STATUS_RETRY`.
 Offline runs using injected adapter identity and KMT callbacks identify
 themselves as `Execution=offline-fixture`.
+
+## Experimental loader-level transfer qualification
+
+`make BUILD=<absolute-output-directory> SDK_SHARED=<sdk-shared-directory> \\
+  vulkan-transfer-qualification` builds an opt-in ICD with
+`OSVGPU_ENABLE_PUBLIC_WDDM_DISCOVERY` and a loader-dispatch transfer runner.
+The ordinary ICD target and default discovery gate are unchanged. Run
+`test_vulkan_transfer_qualification.exe` with absolute paths to the matched
+Khronos `vulkan-1.dll` and qualification ICD, the caller-provided LUID low and
+high halves in hexadecimal, and a bounded fence timeout in milliseconds. The
+runner creates the instance through the loader's exclusive direct-driver path,
+selects only a nonsoftware OSVGPU device with the exact supplied LUID, confirms
+a transfer queue family and host-visible coherent memory, then copies a
+pattern bracketed by distinct guard bytes and checks every destination byte.
+Receipts identify the failed stage and relevant adapter/profile information.
+The runner requires a transfer-only queue family and memory types that are both
+host visible and host coherent and compatible with each buffer's requirements.
+It uses `TRANSFER_SRC`/`TRANSFER_DST` buffers, writes a deterministic 192-byte
+payload between 32-byte guards, records `vkCmdCopyBuffer`, submits with a fence,
+and uses a bounded `vkWaitForFences` before checking the entire mapped result.
+The coherent memory choice avoids explicit flush/invalidate operations; fence
+completion supplies the device-to-host synchronization dependency for readback.
+The API review follows Khronos' rules for [buffer copy commands](https://registry.khronos.org/vulkan/specs/latest/man/html/vkCmdCopyBuffer.html),
+[queue submission](https://registry.khronos.org/vulkan/specs/latest/man/html/vkQueueSubmit.html),
+and [fence waits](https://registry.khronos.org/vulkan/specs/latest/man/html/vkWaitForFences.html),
+along with the [loader/driver interface](https://github.com/KhronosGroup/Vulkan-Loader/blob/main/docs/LoaderDriverInterface.md).
+The `offline-negative` mode verifies the shared selection runner rejects a
+zero-device control; the WDDM fixture exercises the same staged runner through
+controlled callbacks. Neither claims native loader behavior.
+
+The transfer-only device is experimental. Vulkan queue-family requirements
+include graphics, compute or video capability; a transfer-only queue is not
+sufficient for a generally usable Vulkan physical device. The package ICD is
+built with the same discovery switch and is registered by the INF, so the
+device is visible to every Vulkan application on a guest that runs this
+driver. No native test is run by the offline build/replay workflow; the native
+result is recorded above.
