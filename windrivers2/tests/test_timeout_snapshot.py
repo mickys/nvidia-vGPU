@@ -43,9 +43,9 @@ def fixture(source):
     markers = source.split("typedef struct osvgpu_wddm_completion_markers", 1)[1].split(
         "/* Caller holds graphics_submit_lock", 1
     )[0]
-    terminal = source.split("    if (polls >= 5000) {", 1)[1].split(
-        "\n    (void)ExSetTimer(timer, -10000, 0, NULL);", 1
-    )[0]
+    terminal = source.split("    if (adapter->graphics_escalation_attempts++ == 0) {", 1)[1]
+    terminal = terminal.split("    const BOOLEAN unpublished", 1)[0]
+
 
     for name in ("stop_device", "remove_device"):
         path = source.split(f"static NTSTATUS NTAPI osvgpu_wddm_{name}(", 1)[1]
@@ -153,19 +153,14 @@ static void osvgpu_wddm_record_binary(const wchar_t *name, const void *data,
 """ + workers + r"""
 static void terminal_poll(osvgpu_wddm_adapter *adapter)
 {
-    int old_irql = 0;
     ULONG polls = 5000;
-    BOOLEAN markers_matched = FALSE;
-    /* A hardware timeout must leave the timer disarmed. */
-    #define ExSetTimer(timer, due, period, params) (assert(0))
-
     osvgpu_wddm_completion_markers markers = {
         .semaphore = 0xfeed, .gp_get = 10, .expected_gpget = 12,
     };
     locked = 1;
-    if (polls >= 5000) {
-""" + terminal.replace("&adapter->graphics_submit_lock", "&locked") + r"""
-    assert(0);
+    if (adapter->graphics_escalation_attempts++ == 0) {
+""" + terminal + r"""
+    KeReleaseSpinLock(&locked, 0);
 }
 
 int main(void)
@@ -194,7 +189,7 @@ int main(void)
         assert(adapter.graphics_submit_active == 1);
         assert(adapter.graphics_queue_count == 3);
         assert(adapter.graphics_completion_timeout_count == 1);
-        assert(adapter.graphics_completion_state == OSVGPU_COMPLETION_HARDWARE_TIMEOUT);
+        assert(adapter.graphics_escalation_attempts == 1);
 
         /* Simulate stop changing live state before draining the queued write. */
         adapter.graphics_submit_active = 0;

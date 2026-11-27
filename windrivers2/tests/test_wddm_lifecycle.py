@@ -125,6 +125,7 @@ typedef struct {
     int preempt_report_inflight;
     struct { int enabled, stopped; } preempt_capture;
     int graphics_completion_state;
+    uint64_t graphics_report_deadline;
     unsigned graphics_queue_head, graphics_queue_count;
     void *graphics_snapshot_work_item, *graphics_timeout_work_item;
     DXGKRNL_INTERFACE dxgk;

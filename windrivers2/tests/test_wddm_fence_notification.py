@@ -32,7 +32,7 @@ typedef struct {
 /* PUBLICATION_TYPES */
 typedef unsigned char *PUCHAR;
 typedef void VOID, *PEX_TIMER;
-typedef struct { UINT fence_id; } osvgpu_wddm_submit_packet;
+typedef struct { uint64_t deadline; UINT fence_id; } osvgpu_wddm_submit_packet;
 typedef void *PVOID, *HANDLE;
 typedef struct {
     UINT NodeOrdinal, EngineOrdinal, PreemptionFenceId;
@@ -44,6 +44,7 @@ typedef struct {
     UINT InterruptType;
     struct { UINT SubmissionFenceId, NodeOrdinal, EngineOrdinal; } DmaCompleted;
     struct { UINT PreemptionFenceId, LastCompletedFenceId, NodeOrdinal, EngineOrdinal; } DmaPreempted;
+    struct { UINT NodeOrdinal, EngineOrdinal; } GpuEngineTimeout;
     struct { UINT FaultedFenceId, NodeOrdinal, EngineOrdinal; NTSTATUS Status; } DmaFaulted;
 } DXGKARGCB_NOTIFY_INTERRUPT_DATA;
 
@@ -77,6 +78,11 @@ typedef struct {
     osvgpu_wddm_completion_state graphics_completion_state;
     uint64_t graphics_completion_generation;
     int graphics_restart_blocked, graphics_accepting_submissions;
+    uint64_t graphics_report_deadline;
+    LONG64 graphics_report_fence;
+    BOOLEAN graphics_escalation_delivered;
+    UINT graphics_escalation_attempts, graphics_fence_queries;
+    int graphics_timer_running;
     osvgpu_wddm_publication graphics_publication, graphics_stop_publication;
     BOOLEAN graphics_stop_publication_valid;
     osvgpu_wddm_stop_preempt_receipt graphics_stop_preempt_receipt;
@@ -98,6 +104,10 @@ typedef struct {
 #define DXGK_INTERRUPT_DMA_COMPLETED 1
 #define DXGK_INTERRUPT_DMA_FAULTED 2
 #define DXGK_INTERRUPT_DMA_PREEMPTED 3
+#define DXGK_INTERRUPT_GPU_ENGINE_TIMEOUT 4
+#define OSVGPU_HEAD_TIMEOUT_100NS 50000000ull
+#define OSVGPU_HEAD_ESCALATION_ATTEMPTS 3u
+static uint64_t clock_100ns = 1;
 #define STATUS_DEVICE_NOT_READY (-4)
 #define OSVGPU_GRAPHICS_SEMA_CPU_OFF 0
 #define OSVGPU_USERD_GPGET_OFF 0
@@ -130,6 +140,7 @@ static void osvgpu_wddm_preempt_event(osvgpu_wddm_adapter *a, unsigned e,
 { (void)a; (void)e; (void)g; (void)f; (void)c; (void)s; (void)id; }
 #define RtlZeroMemory(address, size) memset(address, 0, size)
 #define osvgpu_wddm_record_qword(name, value) ((void)(value))
+static uint64_t KeQueryInterruptTimePrecise(uint64_t *qpc) { *qpc = clock_100ns; return clock_100ns; }
 static void KeQuerySystemTimePrecise(LARGE_INTEGER *time) { time->QuadPart = 1; }
 
 static pthread_mutex_t irq_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -235,7 +246,7 @@ static void KeReleaseSpinLock(pthread_mutex_t *lock, KIRQL previous)
 
 static void ExSetTimer(PEX_TIMER timer, int due, int period, PVOID params)
 {
-    assert(irql == 2 && timer && (due == -10000 || due == -100000) && period == 0 && params == NULL);
+    assert(irql == 2 && timer && (due == -10000 || due == -100000 || due == -1000000) && period == 0 && params == NULL);
     if (due == -100000)
         ++preempt_rearms;
     else
@@ -262,7 +273,6 @@ static NTSTATUS osvgpu_wddm_start_graphics_packet(
         ++adapter->graphics_completion_generation;
         adapter->graphics_completion_state = OSVGPU_COMPLETION_POLLING;
         adapter->graphics_submit_poll_count = 0;
-        ExSetTimer(adapter->graphics_completion_timer, -10000, 0, NULL);
         return STATUS_SUCCESS;
     }
     assert(irql == 2 && !adapter->graphics_submit_active && next->fence_id == 9);
@@ -283,7 +293,7 @@ static void osvgpu_wddm_queue_graphics_timeout_snapshot(
     osvgpu_wddm_adapter *adapter, ULONG polls, ULONG semaphore, ULONG gp_get,
     ULONG expected, ULONG count)
 {
-    assert(irql == 2 && adapter->graphics_submit_active && polls == 5000);
+    assert(irql == 2 && adapter->graphics_queue_count && polls);
     assert((semaphore == 0 || semaphore == OSVGPU_HOST_SEMA_C) &&
            (gp_get == 0 || gp_get == expected) && count == 1);
     ++timeout_snapshots;
@@ -426,8 +436,8 @@ static void query_between_polls(osvgpu_wddm_adapter *adapter, ULONG *push, ULONG
     assert(query.CurrentFence == 7 && interrupts == 1 && requests == 1);
     fail_sync = 1;
     tick(adapter);
-    assert(adapter->graphics_queue_count == 1 && adapter->graphics_submit_active);
-    assert(timer_rearms == 1 && interrupts == 1);
+    assert(!adapter->graphics_queue_count && !adapter->graphics_submit_active);
+    assert(timer_rearms == 0 && interrupts == 1);
     fail_sync = 0;
     tick(adapter);
     assert(!adapter->graphics_queue_count && !adapter->graphics_submit_active);
@@ -533,10 +543,13 @@ static void query_before_markers(osvgpu_wddm_adapter *adapter, ULONG *push, int 
         pthread_barrier_wait(&resume_timer);
         assert(!pthread_join(late_timer, NULL));
         fail_sync = pause_timer = 0;
+    } else {
+        tick(adapter);
     }
-    assert(timeout_snapshots == 1 && timer_rearms == 1 && !next_start_calls);
+    assert(!timeout_snapshots && timer_rearms == 1 + !query_first && next_start_calls == 1);
     assert(osvgpu_wddm_query_fence(adapter, &query) == STATUS_SUCCESS);
-    assert(timer_rearms == 1 && query.CurrentFence == 7 && requests == 1);
+    assert(query.CurrentFence == 7 && requests == 1);
+    clock_100ns = adapter->graphics_queue[adapter->graphics_queue_head].deadline;
     tick(adapter);
     assert(next_start_calls == 1 && adapter->graphics_queue_count == 1);
     assert(faulted_fence == 9 && requests == 2 && interrupts == 2);
@@ -619,7 +632,8 @@ static void late_report(osvgpu_wddm_adapter *adapter, ULONG *push, ULONG *get,
     const int stop_before = !strcmp(mode, "late-stop-before");
     const int stop_after = !strcmp(mode, "late-stop-after");
 
-    adapter->graphics_submit_poll_count = penultimate ? 4998 : 4999;
+    if (!penultimate)
+        clock_100ns = adapter->graphics_queue[adapter->graphics_queue_head].deadline;
     adapter->graphics_queue_count = 2;
     adapter->graphics_queue[1].fence_id = 9;
     if (!strcmp(mode, "late-no-semaphore"))
@@ -643,41 +657,36 @@ static void late_report(osvgpu_wddm_adapter *adapter, ULONG *push, ULONG *get,
         skip_sync = !fail_sync;
         tick(adapter);
     }
-    assert(timeout_snapshots == !penultimate);
-    assert(timer_rearms == (penultimate || overlap));
-    assert(adapter->graphics_queue_count == 2 && !next_start_calls);
+    assert(timer_rearms == 1);
+    assert(timeout_snapshots == (!penultimate && !overlap));
+    assert(next_start_calls == (!penultimate && !missing));
     if (stop_before)
         osvgpu_wddm_stop_graphics_completion(adapter);
     assert(osvgpu_wddm_query_fence(adapter, &query) == STATUS_UNSUCCESSFUL);
-    assert(timer_rearms == (penultimate || overlap));
     fail_sync = skip_sync = 0;
     if (missing) {
         assert(osvgpu_wddm_query_fence(adapter, &query) == STATUS_SUCCESS);
-        assert(query.CurrentFence == 0 && !requests && !timer_rearms);
+        assert(query.CurrentFence == 0 && !requests);
     }
     push[8] = OSVGPU_HOST_SEMA_C;
     *get = 3;
     for (int i = 0; i < 3; ++i) {
         assert(osvgpu_wddm_query_fence(adapter, &query) == STATUS_SUCCESS);
-        assert(query.CurrentFence == 7);
-        assert(interrupts == 1 && requests == 1 && !next_start_calls);
-        assert(timer_rearms == !(missing || stop_before));
+        assert(query.CurrentFence == 7 && interrupts == 1 && requests == 1);
     }
     if (stop_after)
         osvgpu_wddm_stop_graphics_completion(adapter);
     if (stop_before || stop_after) {
+        const int starts = next_start_calls;
         irql = 2;
         osvgpu_wddm_graphics_completion_timer(timer, adapter);
         irql = 0;
-        assert(timer_deleted == 1 && adapter->graphics_restart_blocked && !next_start_calls);
-    } else if (!missing) {
+        assert(timer_deleted == 1 && adapter->graphics_restart_blocked);
+        assert(next_start_calls == starts);
+    } else {
         tick(adapter);
         assert(next_start_calls == 1 && adapter->graphics_queue_count == 1);
-        assert(interrupts == 2 && requests == 2 && notified_fence == 7 && faulted_fence == 9);
-    } else {
-        assert(!next_start_calls && adapter->graphics_queue_count == 2);
     }
-    assert(timeout_snapshots == !penultimate);
     puts(mode);
 }
 
@@ -738,18 +747,19 @@ static void combined(osvgpu_wddm_adapter *adapter, ULONG *push, ULONG *get,
     } else {
         fail_sync = 1;
         tick(adapter);
-        assert(!timer_rearms && !preempt_rearms && !requests);
+        assert(timer_rearms == 1 && !preempt_rearms && !requests);
     }
     fail_sync = 0;
     for (int i = 0; i < 2; ++i) {
         assert(osvgpu_wddm_query_fence(adapter, &query) == STATUS_SUCCESS);
         assert(query.CurrentFence == 7 && requests == 1);
     }
-    assert(timer_rearms == 1 && !preempt_rearms && timeout_snapshots == 1);
-    assert(!next_start_calls && !preempted_fence);
+    assert(timer_rearms == 1 && !preempt_rearms && !timeout_snapshots);
+    const int started = overlap || early_query_first;
+    assert(next_start_calls == started && !preempted_fence);
     if (!stop_dma) {
-        tick(adapter);
-        assert(timer_rearms == 2 && next_start_calls == 1 && requests == 1);
+        if (!started) tick(adapter);
+        assert(timer_rearms == 2 - started && next_start_calls == 1 && requests == 1);
         assert(!preempt_rearms && !preempted_fence && adapter->graphics_queue_count == 1);
         assert(osvgpu_wddm_query_fence(adapter, &query) == STATUS_SUCCESS);
         assert(query.CurrentFence == 7 && requests == 1);
@@ -819,6 +829,8 @@ int main(int argc, char **argv)
         .graphics_submit_expected_gpget = 3, .graphics_queue_count = 1,
         .graphics_submit_lock = PTHREAD_MUTEX_INITIALIZER,
         .graphics_accepting_submissions = TRUE,
+        .graphics_queue = {{.deadline = OSVGPU_HEAD_TIMEOUT_100NS + 1},
+                           {.deadline = 2 * OSVGPU_HEAD_TIMEOUT_100NS + 1}},
     };
     QUERY_FENCE query = {0};
     pthread_t timer;
@@ -929,8 +941,11 @@ int main(int argc, char **argv)
     adapter.graphics_submit_active = 1;
     adapter.graphics_queue_count = 2;
     adapter.graphics_queue[0].fence_id = 9;
+    adapter.graphics_queue[0].deadline = clock_100ns + OSVGPU_HEAD_TIMEOUT_100NS;
     tick(&adapter);
-    assert(next_start_calls == 1 && snapshots == 1 && notified_fence == 8);
+    assert(next_start_calls == 1 && notified_fence == 8);
+    clock_100ns = adapter.graphics_queue[adapter.graphics_queue_head].deadline;
+    tick(&adapter);
     assert(adapter.graphics_queued_fault_fence == 9 && adapter.graphics_queue_count == 1);
     if (fail_fault_sync) {
         assert(interrupts == 2 && requests == 2 && faulted_fence == 0);
@@ -944,15 +959,8 @@ int main(int argc, char **argv)
     fail_fault_sync = 0;
     assert(osvgpu_wddm_query_fence(&adapter, &query) == STATUS_SUCCESS);
     assert(query.CurrentFence == 8 && drain_count == 2 && !queued);
-
-    fail_sync = 1;
-    adapter.graphics_pending_fence_id = 10;
-    adapter.graphics_submit_active = 1;
-    adapter.graphics_submit_poll_count = 4999;
-    tick(&adapter);
-    assert(timeout_snapshots == 1 && timer_rearms == 2);
-    assert(adapter.graphics_queue_count == 1 && adapter.graphics_submit_active);
-    assert(!queued && notified_fence == 8);
+    assert(timeout_snapshots == 1 && adapter.graphics_queue_count == 1 &&
+           !adapter.graphics_submit_active);
 }
 """
 
@@ -967,7 +975,9 @@ def fixture(source):
     report = source.split("typedef struct osvgpu_wddm_fence_report_context", 1)[1]
     report = report.split("static NTSTATUS osvgpu_wddm_notify_completed_fence(", 1)[0]
     notify = source.rsplit("static NTSTATUS osvgpu_wddm_notify_completed_fence(", 1)[1]
-    notify = notify.split("static NTSTATUS APIENTRY osvgpu_wddm_reset_timeout_unavailable", 1)[0]
+    notify = notify.split("static NTSTATUS APIENTRY osvgpu_wddm_get_standard_allocation_driver_data", 1)[0]
+    head = source.split("static ULONGLONG osvgpu_wddm_head_time(", 1)[1]
+    head = "static ULONGLONG osvgpu_wddm_head_time(" + head.split("static NTSTATUS osvgpu_wddm_start_graphics_packet(", 1)[0]
     timer = source.split("typedef struct osvgpu_wddm_fault_report", 1)[1]
     timer = timer.split("static NTSTATUS APIENTRY osvgpu_wddm_submit_virtual_unavailable", 1)[0]
     dpc = source.rsplit("static VOID APIENTRY osvgpu_wddm_dpc(", 1)[1]
@@ -978,7 +988,7 @@ def fixture(source):
     return (
         "#include <stdint.h>\n" + state + stubs + stop + "#define IN_CONST_PVOID const void *\n"
         + "static VOID APIENTRY osvgpu_wddm_dpc(" + dpc
-        + "typedef struct osvgpu_wddm_fault_report" + timer + "typedef struct osvgpu_wddm_fence_report_context" + report
+        + head + "typedef struct osvgpu_wddm_fault_report" + timer + "typedef struct osvgpu_wddm_fence_report_context" + report
         + "static NTSTATUS osvgpu_wddm_notify_completed_fence(" + notify
         + "static NTSTATUS APIENTRY osvgpu_wddm_preempt_command(" + preempt + "\n}\n"
         + REPLAY

@@ -15,7 +15,13 @@ int __cdecl printf(const char *, ...);
 #include "c6-types.inc"
 
 static UINT locks, allocations, frees, doorbells, deletions, notifications, rearms;
-static BOOLEAN fail_notify;
+static BOOLEAN fail_notify, fail_fault, scheduler_matrix;
+static UINT fault_notifications, timeouts, host_frees, channel_setups;
+static UINT reported_in_case;
+static BOOLEAN fail_host_free;
+static void (*before_fault_sync)(void);
+static ULONGLONG now;
+static volatile LONG osvgpu_wddm_engine_status_call_count;
 static UINT sync_calls, notified_fence, faulted_fence;
 static LONG64 breadcrumbs[3];
 static ULONG timeout_events;
@@ -54,6 +60,13 @@ static void query_system_time(PLARGE_INTEGER time)
     time->QuadPart = 2;
 }
 
+static ULONGLONG query_interrupt_time(PULONGLONG qpc)
+{
+    *qpc = now;
+    return now;
+}
+#define KeQueryInterruptTimePrecise query_interrupt_time
+#define KeDelayExecutionThread(mode,alertable,delay) (ExitProcess(1), 0)
 #define KeQueryPerformanceCounter query_performance_counter
 #define KeQuerySystemTimePrecise query_system_time
 #undef KeGetCurrentIrql
@@ -66,18 +79,26 @@ static void osvgpu_wddm_queue_graphics_snapshot(osvgpu_wddm_adapter *adapter)
 static void osvgpu_wddm_queue_graphics_timeout_snapshot(osvgpu_wddm_adapter *adapter,
     ULONG polls,ULONG sema,ULONG gpget,ULONG expected,ULONG count)
 {
-    CHECK(locks && polls==5000 && count==1 && sema==OSVGPU_HOST_SEMA_C && gpget==expected);
+    CHECK(locks && polls && count && adapter->graphics_queue_count <= 2);
+    (void)sema; (void)gpget; (void)expected;
     breadcrumbs[0]=adapter->graphics_last_accepted_packet;
     breadcrumbs[1]=adapter->graphics_last_published_packet;
     breadcrumbs[2]=adapter->graphics_last_completed_packet;
     ++timeout_events;
 }
+static BOOLEAN osvgpu_wddm_report_completed_fence(PVOID context);
 static NTSTATUS APIENTRY synchronize(HANDLE h,PKSYNCHRONIZE_ROUTINE callback,PVOID context,
     ULONG message,PBOOLEAN ran)
 {
     CHECK(!h && !locks && !message);
     ++sync_calls;
-    if (fail_notify) return STATUS_UNSUCCESSFUL;
+    if (callback != osvgpu_wddm_report_completed_fence && before_fault_sync) {
+        void (*hook)(void) = before_fault_sync;
+        before_fault_sync = NULL;
+        hook();
+    }
+    if (callback == osvgpu_wddm_report_completed_fence ? fail_notify : fail_fault)
+        return STATUS_UNSUCCESSFUL;
     *ran=callback(context);
     return STATUS_SUCCESS;
 }
@@ -87,8 +108,17 @@ static VOID APIENTRY notify(HANDLE h,DXGKARGCB_NOTIFY_INTERRUPT_DATA *data)
     if (data->InterruptType == DXGK_INTERRUPT_DMA_COMPLETED) {
         ++notifications;
         notified_fence=data->DmaCompleted.SubmissionFenceId;
+        if (scheduler_matrix) {
+            CHECK(notified_fence >= 63 && notified_fence <= 65);
+            const UINT bit = 1u << (notified_fence - 63);
+            CHECK(!(reported_in_case & bit));
+            reported_in_case |= bit;
+        }
+    } else if (data->InterruptType == DXGK_INTERRUPT_GPU_ENGINE_TIMEOUT) {
+        ++timeouts;
     } else {
         CHECK(data->InterruptType==DXGK_INTERRUPT_DMA_FAULTED);
+        ++fault_notifications;
         faulted_fence=data->DmaFaulted.FaultedFenceId;
     }
 }
@@ -106,6 +136,13 @@ static NTSTATUS osvgpu_wddm_prepare_texture_backing(osvgpu_wddm_adapter *adapter
 enum { STAGE_OK, STAGE_NO_MDL, STAGE_SHORT_MDL, STAGE_NO_SYSTEM_VA };
 static NTSTATUS osvgpu_wddm_setup_graphics_channel(osvgpu_wddm_adapter *a)
 {
+    if (scheduler_matrix) {
+        CHECK(!locks && a->graphics_stage >= 7);
+        ++channel_setups;
+        a->graphics_stage = 12;
+        a->graphics_work_token = 1;
+        return STATUS_SUCCESS;
+    }
     if (!a) return STATUS_INVALID_PARAMETER;
     a->graphics_stage = 12;
     return STATUS_SUCCESS;
@@ -162,6 +199,14 @@ static NTSTATUS osvgpu_wddm_rpc_exchange(osvgpu_wddm_adapter *a,
         OSVGPU_FN_CTRL_GPFIFO_SCHEDULE,
         OSVGPU_FN_CTRL_GET_WORK_SUBMIT_TOKEN, OSVGPU_FN_ALLOC_OBJECT,
     };
+    if (scheduler_matrix) {
+        const UCHAR *payload = (const UCHAR *)a->message_page + OSVGPU_RPC_HEADER_BYTES;
+        CHECK(!locks && function == OSVGPU_FN_FREE && length == OSVGPU_FREE_MESSAGE &&
+              compute_mock_u32((const UCHAR *)a->message_page + 24) == sequence &&
+              compute_mock_u32(payload + 8) == OSVGPU_CHANNEL_H_OBJECT);
+        ++host_frees;
+        return fail_host_free ? STATUS_UNSUCCESSFUL : STATUS_SUCCESS;
+    }
     if (!compute_mock_enabled) return STATUS_DEVICE_NOT_READY;
     CHECK(compute_mock_calls < RTL_NUMBER_OF(expected));
     CHECK(function == expected[compute_mock_calls]);
@@ -364,6 +409,7 @@ static D3DDDI_PATCHLOCATIONLIST sites[12], sentinel[12];
 static UINT published;
 static void doorbell(void)
 {
+    if (scheduler_matrix) { ++doorbells; return; }
     CHECK(published<RTL_NUMBER_OF(packets));
     const struct test_submission *p=&packets[published++];
     CHECK(p->bytes && !memcmp(push,p->expected,p->bytes));
@@ -376,6 +422,286 @@ static void complete(void)
     *sema=OSVGPU_HOST_SEMA_C;
     *gpget=*gpput;
     osvgpu_wddm_graphics_completion_timer(timer,&adapter);
+}
+static DXGKARG_SUBMITCOMMAND scheduler_submit_head(UINT kind)
+{
+    static ULONG message[PAGE_SIZE / sizeof(ULONG)];
+    static osvgpu_wddm_dma_private dma;
+    scheduler_matrix = TRUE;
+    dma.magic = OSVGPU_WDDM_DMA_PRIVATE_MAGIC;
+    dma.size = sizeof(dma);
+    dma.dma_bytes = 2 * sizeof(ULONG);
+    dma.dma_buffer = dma.buffer_copy_dma;
+    reported_in_case = 0;
+    memset(&adapter, 0, sizeof(adapter));
+    adapter.graphics_completion_timer = timer;
+    adapter.graphics_accepting_submissions = TRUE;
+    adapter.graphics_push_page = push;
+    adapter.graphics_userd_page = userd;
+    adapter.graphics_gpfifo_page = fifo;
+    adapter.graphics_push_gpu_va = 0x3200000000ULL;
+    adapter.graphics_work_token = 1;
+    adapter.graphics_stage = 12;
+    adapter.message_page = message;
+    adapter.bar0 = (PVOID)1;
+    adapter.dxgk.DxgkCbSynchronizeExecution = synchronize;
+    adapter.dxgk.DxgkCbNotifyInterrupt = notify;
+    adapter.dxgk.DxgkCbQueueDpc = queue_dpc;
+    *gpget = *gpput = *sema = 0;
+    now = 1;
+    fail_notify = fail_fault = FALSE;
+    const UINT bytes = kind == 2 ? sizeof(dma.buffer_copy_dma) : 2 * sizeof(ULONG);
+    dma.reserved = kind == 2 ? OSVGPU_WDDM_BUFFER_COPY_KIND : kind;
+    dma.dma_bytes = bytes;
+    DXGKARG_SUBMITCOMMAND submit = {
+        .hContext = &context, .DmaBufferSize = bytes,
+        .DmaBufferSubmissionEndOffset = bytes, .pDmaBufferPrivateData = &dma,
+        .DmaBufferPrivateDataSize = sizeof(dma),
+        .DmaBufferPrivateDataSubmissionEndOffset = sizeof(dma),
+        .SubmissionFenceId = 63,
+    };
+    CHECK(osvgpu_wddm_submit_command(&adapter, &submit) == STATUS_SUCCESS);
+    return submit;
+}
+
+static BOOLEAN scheduler_responsive(void)
+{
+    DXGKARG_QUERYENGINESTATUS query = {0};
+    CHECK(osvgpu_wddm_query_engine_status(&adapter, &query) == STATUS_SUCCESS);
+    return query.EngineStatus.Responsive;
+}
+
+static void scheduler_report_during_escalation(void)
+{
+    DXGKARG_QUERYCURRENTFENCE query = {0};
+    if (adapter.graphics_submit_active && adapter.graphics_pending_fence_id == 63) {
+        *sema = OSVGPU_HOST_SEMA_C;
+        *gpget = *gpput;
+    }
+    fail_notify = FALSE;
+    CHECK(osvgpu_wddm_query_fence(&adapter, &query) == STATUS_SUCCESS);
+    CHECK(query.CurrentFence == 63);
+}
+
+static void scheduler_review_probes(const char *probe)
+{
+    const ULONGLONG deadline = 1 + OSVGPU_HEAD_TIMEOUT_100NS;
+    for (UINT kind = 0; kind < (OSVGPU_INTERNAL_VULKAN_BUFFER_COPY ? 3u : 2u); ++kind) {
+        if (!strcmp(probe, "acceptance-deadline") || !strcmp(probe, "unpublished-reset")) {
+            for (UINT publish = 0; publish < 2; ++publish) {
+                if (publish && !strcmp(probe, "unpublished-reset"))
+                    continue;
+                for (UINT paid = 0; paid < 2; ++paid) {
+                    if (!paid && !strcmp(probe, "acceptance-deadline"))
+                        continue;
+                    DXGKARG_SUBMITCOMMAND submit = scheduler_submit_head(kind);
+                    submit.SubmissionFenceId = 64;
+                    CHECK(osvgpu_wddm_submit_command(&adapter, &submit) == STATUS_SUCCESS);
+                    if (!publish)
+                        adapter.graphics_gpfifo_page = NULL;
+                    fail_notify = !paid;
+                    now = deadline - paid;
+                    complete();
+                    adapter.graphics_gpfifo_page = fifo;
+                    CHECK(adapter.graphics_queue_count == 1);
+                    CHECK(!!adapter.graphics_submit_active == !!publish);
+                    if (!strcmp(probe, "acceptance-deadline")) {
+                        CHECK(adapter.graphics_last_reported_fence_id == 63);
+                        for (; now <= deadline + 1; ++now)
+                            CHECK(scheduler_responsive() == (now < deadline));
+                    } else {
+                        DXGKARG_RESETENGINE reset = {0};
+                        const UINT free_before = host_frees, notify_before = notifications;
+                        CHECK(osvgpu_wddm_reset_engine(&adapter, &reset) == STATUS_SUCCESS);
+                        CHECK(reset.LastAbortedFenceId == 63 && host_frees == free_before);
+                        CHECK(notifications == notify_before);
+                    }
+                }
+            }
+        } else if (!strcmp(probe, "concurrent-report")) {
+            for (UINT markers = 0; markers < 4; ++markers)
+            for (UINT delivery = 0; delivery < 2; ++delivery)
+            for (UINT successor = 0; successor < 2; ++successor) {
+                DXGKARG_SUBMITCOMMAND submit = scheduler_submit_head(kind);
+                if (successor) {
+                    submit.SubmissionFenceId = 64;
+                    CHECK(osvgpu_wddm_submit_command(&adapter, &submit) == STATUS_SUCCESS);
+                }
+                if (markers & 1) *sema = OSVGPU_HOST_SEMA_C;
+                if (markers & 2) *gpget = *gpput;
+                fail_notify = fail_fault = TRUE;
+                now = deadline;
+                const UINT notify_before = notifications;
+                for (UINT attempt = 1; attempt < OSVGPU_HEAD_ESCALATION_ATTEMPTS; ++attempt) {
+                    CHECK(!scheduler_responsive());
+                    osvgpu_wddm_graphics_completion_timer(timer, &adapter);
+                    CHECK(adapter.graphics_accepting_submissions);
+                }
+                fail_fault = !delivery;
+                before_fault_sync = scheduler_report_during_escalation;
+                osvgpu_wddm_graphics_completion_timer(timer, &adapter);
+                CHECK(!before_fault_sync && notifications == notify_before + 1);
+                CHECK(adapter.graphics_accepting_submissions);
+                CHECK(adapter.graphics_queue_count == successor);
+                CHECK(!!adapter.graphics_submit_active == !!successor);
+                CHECK(scheduler_responsive() == !successor);
+                if (successor) {
+                    /* The outcome for 63 cannot close the queue for overdue 64.
+                     * Give 64 its own escalation attempt on the next tick. */
+                    const UINT timeout_before = timeouts;
+                    fail_fault = FALSE;
+                    osvgpu_wddm_graphics_completion_timer(timer, &adapter);
+                    CHECK(timeouts == timeout_before + 1 && !adapter.graphics_accepting_submissions);
+                }
+            }
+        } else {
+            CHECK(!strcmp(probe, "terminal-query"));
+            for (UINT markers = 0; markers < 2; ++markers) {
+                (void)scheduler_submit_head(kind);
+                if (markers) {
+                    *sema = OSVGPU_HOST_SEMA_C;
+                    *gpget = *gpput;
+                }
+                now = deadline;
+                fail_notify = TRUE;
+                osvgpu_wddm_graphics_completion_timer(timer, &adapter);
+                CHECK(!adapter.graphics_accepting_submissions);
+                const UINT arms = rearms, notify_before = notifications;
+                scheduler_report_during_escalation();
+                CHECK(notifications == notify_before + 1 && scheduler_responsive());
+                CHECK(rearms == arms && !adapter.graphics_accepting_submissions);
+            }
+        }
+    }
+    printf("scheduler review probe %s: PASS\n", probe);
+    ExitProcess(0);
+}
+
+/* Marker bits represent neither, either proof alone, and both. An
+ * unpublished head can only have zero relevant markers. A successor
+ * publication failure is reachable only after the head has both. */
+static void scheduler_stall_matrix(void)
+{
+    UINT cases = 0;
+    for (UINT kind = 0; kind < (OSVGPU_INTERNAL_VULKAN_BUFFER_COPY ? 3u : 2u); ++kind)
+    for (UINT active = 0; active < 2; ++active)
+    for (UINT markers = 0; markers < 4; ++markers)
+    for (UINT report = 0; report < 3; ++report)
+    for (UINT successor = 0; successor < 3; ++successor)
+    for (UINT sync_ok = 0; sync_ok < 2; ++sync_ok) {
+        if ((!active && markers) || (successor == 2 && (!active || markers != 3)))
+            continue;
+
+        const UINT alloc_before = allocations, free_before = frees;
+        const UINT notify_before = notifications, fault_before = fault_notifications;
+        const UINT timeout_before = timeouts;
+        const UINT host_before = host_frees;
+        DXGKARG_SUBMITCOMMAND submit = scheduler_submit_head(kind);
+        submit.SubmissionFenceId = 64;
+        if (!active || successor)
+            CHECK(osvgpu_wddm_submit_command(&adapter, &submit) == STATUS_SUCCESS);
+        if (!active) {
+            /* First reproduction: fence 63 retires but GPFIFO reservation
+             * for fence 64 fails before GPPUT. Inject with the page absent. */
+            PVOID page = adapter.graphics_gpfifo_page;
+            adapter.graphics_gpfifo_page = NULL;
+            fail_fault = !sync_ok;
+            complete();
+            adapter.graphics_gpfifo_page = page;
+            CHECK(adapter.graphics_queue_count == 1 && !adapter.graphics_submit_active);
+            if (successor) {
+                submit.SubmissionFenceId = 65;
+                CHECK(osvgpu_wddm_submit_command(&adapter, &submit) == STATUS_SUCCESS);
+            }
+        } else {
+            if (markers & 1) *sema = OSVGPU_HOST_SEMA_C;
+            if (markers & 2) *gpget = *gpput;
+            if (successor == 2) adapter.graphics_gpfifo_page = NULL;
+        }
+
+        /* Second reproduction: both completion markers are visible, but
+         * synchronization refuses to deliver the notification persistently. */
+        fail_notify = report != 1;
+        fail_fault = !sync_ok || report == 2;
+        if (!sync_ok) adapter.dxgk.DxgkCbSynchronizeExecution = NULL;
+        const ULONGLONG step = OSVGPU_HEAD_TIMEOUT_100NS / 10;
+        const ULONGLONG deadline = 1 + OSVGPU_HEAD_TIMEOUT_100NS;
+        const UINT budget = 10 + OSVGPU_HEAD_ESCALATION_ATTEMPTS + 2;
+        for (UINT tick = 0; tick < budget; ++tick) {
+            now += step;
+            osvgpu_wddm_graphics_completion_timer(timer, &adapter);
+            const BOOLEAN unpaid = adapter.graphics_queue_count != 0 ||
+                adapter.graphics_completed_fence_id != adapter.graphics_last_reported_fence_id;
+            CHECK(scheduler_responsive() == (now < deadline || !unpaid));
+            if (now == deadline && report == 2) {
+                if (active && markers == 3 && sync_ok) {
+                    CHECK(adapter.graphics_report_deadline &&
+                          adapter.graphics_completed_fence_id == 63 &&
+                          adapter.graphics_last_reported_fence_id != 63);
+                }
+                fail_notify = FALSE;
+                fail_fault = !sync_ok;
+            }
+            if (active && markers == 3 && successor == 1 &&
+                adapter.graphics_submit_active && adapter.graphics_pending_fence_id == 64) {
+                *sema = OSVGPU_HOST_SEMA_C;
+                *gpget = *gpput;
+            }
+        }
+        adapter.graphics_gpfifo_page = fifo;
+        DXGKARG_QUERYENGINESTATUS query = {0};
+        CHECK(osvgpu_wddm_query_engine_status(&adapter, &query) == STATUS_SUCCESS);
+        const BOOLEAN progressed = active && markers == 3 && report && sync_ok && successor != 2;
+        if (progressed) {
+            CHECK(notified_fence == (successor ? 64 : 63));
+            CHECK(!adapter.graphics_report_deadline);
+        }
+        if (progressed) {
+            CHECK(query.EngineStatus.Responsive && !adapter.graphics_queue_count &&
+                  !adapter.graphics_submit_active && adapter.graphics_accepting_submissions);
+        } else {
+            CHECK(!query.EngineStatus.Responsive && !adapter.graphics_accepting_submissions);
+            const UINT arms = rearms;
+            for (UINT tick = 0; tick < 8; ++tick)
+                osvgpu_wddm_graphics_completion_timer(timer, &adapter);
+            CHECK(rearms == arms && !adapter.graphics_timer_running);
+            CHECK(osvgpu_wddm_submit_command(&adapter, &submit) == STATUS_DEVICE_NOT_READY);
+            CHECK(adapter.graphics_push_page == push && adapter.graphics_gpfifo_page == fifo);
+            if (active && markers == 3)
+                CHECK(adapter.graphics_completed_fence_id == 63 ||
+                      adapter.graphics_completed_fence_id == 64);
+        }
+        CHECK(!adapter.graphics_submit_active || adapter.graphics_queue_count != 0);
+        CHECK(notifications - notify_before <= 2 && fault_notifications - fault_before <= 1 &&
+              timeouts - timeout_before <= 1);
+
+        /* Graphics-head TDR: failed FREE keeps the live head and pages.
+         * Adapter retry must accept the same head and restart can reopen. */
+        DXGKARG_RESETENGINE reset = {0};
+        if (adapter.graphics_submit_active && !adapter.graphics_publication.matched &&
+            *sema != OSVGPU_HOST_SEMA_C) {
+            fail_host_free = TRUE;
+            CHECK(osvgpu_wddm_reset_engine(&adapter, &reset) == STATUS_UNSUCCESSFUL);
+            CHECK(!adapter.graphics_accepting_submissions && adapter.graphics_queue_count &&
+                  adapter.graphics_submit_active && host_frees == host_before + 1);
+            fail_host_free = FALSE;
+            CHECK(osvgpu_wddm_reset_from_timeout(&adapter) == STATUS_SUCCESS);
+            CHECK(osvgpu_wddm_restart_from_timeout(&adapter) == STATUS_SUCCESS);
+        } else {
+            CHECK(osvgpu_wddm_reset_engine(&adapter, &reset) == STATUS_SUCCESS);
+        }
+        const UINT after_reset = notifications;
+        fail_notify = fail_fault = FALSE;
+        adapter.dxgk.DxgkCbSynchronizeExecution = synchronize;
+        CHECK(osvgpu_wddm_notify_completed_fence(&adapter, NULL) == STATUS_SUCCESS);
+        CHECK(notifications == after_reset && allocations == alloc_before &&
+              frees == free_before && !adapter.graphics_queue_count &&
+              !adapter.graphics_submit_active && adapter.graphics_accepting_submissions);
+        ++cases;
+    }
+    printf("scheduler stall matrix: %u reachable cases\n", cases);
+    printf("accepted-unpublished successor, markers-matched report failure, graphics-head TDR: PASS\n");
+    ExitProcess(0);
 }
 static void ordinary(void)
 {
@@ -1497,6 +1823,9 @@ void mainCRTStartup(void)
     adapter.dxgk.DxgkCbSynchronizeExecution=synchronize;
     adapter.dxgk.DxgkCbNotifyInterrupt=notify;
     adapter.dxgk.DxgkCbQueueDpc=queue_dpc;
+    const char *review_probe = getenv("OSVGPU_C6_SCHEDULER_REVIEW");
+    if (review_probe) scheduler_review_probes(review_probe);
+    if (getenv("OSVGPU_C6_SCHEDULER_STALLS")) scheduler_stall_matrix();
     adapter.graphics_completion_timer=timer;
     adapter.graphics_userd_page=userd;
     adapter.graphics_gpfifo_page=fifo;
