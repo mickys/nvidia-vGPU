@@ -373,7 +373,7 @@ struct VkImage_T;
 struct VkDeviceMemory_T;
 struct VkDebugUtilsLabelRecord_T;
 struct osvgpu_descriptor_payload;
-enum class osvgpu_recorded_command_type { copy, buffer_to_image, image_to_buffer, image_copy, image_blit, clear_image, update, fill, barrier, set_event, reset_event, wait_events, push_constants, push_descriptor_set, execute, bind_descriptor_sets, bind_descriptor_buffers, set_descriptor_buffer_offsets, bind_pipeline, dispatch, draw };
+enum class osvgpu_recorded_command_type { copy, buffer_to_image, image_to_buffer, image_copy, image_blit, clear_image, update, fill, barrier, set_event, reset_event, wait_events, push_constants, push_descriptor_set, execute, bind_descriptor_sets, bind_descriptor_buffers, set_descriptor_buffer_offsets, bind_pipeline, dispatch, draw, reset_query_pool, begin_query, end_query };
 struct osvgpu_pending_staging;
 struct VkRecordedCommand {
     VkRecordedCommand *next;
@@ -441,6 +441,9 @@ struct VkRecordedCommand {
     uint32_t push_descriptor_payload_bytes;
     VkPipeline pipeline;
     uint32_t dispatch_x, dispatch_y, dispatch_z;
+    VkQueryPool query_pool; // vulkan/events_queries.inc
+    uint64_t query_pool_id;
+    uint32_t query_first, query_count;
 };
 static VkRecordedCommand *allocate_recorded_command(VkCommandBuffer,
     osvgpu_recorded_command_type);
@@ -493,6 +496,27 @@ struct osvgpu_submission_timeline_values {
     uint64_t *wait_values, *signal_values;
 };
 #endif
+// Event states in queue order while a submission is checked
+// (vulkan/events_queries.inc).
+struct osvgpu_submission_event {
+    osvgpu_submission_event *next;
+    VkEvent event;
+    bool signaled;
+};
+struct osvgpu_submission_events {
+    osvgpu_submission_event *head = nullptr;
+    osvgpu_submission_events() = default;
+    osvgpu_submission_events(const osvgpu_submission_events &) = delete;
+    osvgpu_submission_events &operator=(const osvgpu_submission_events &) = delete;
+    ~osvgpu_submission_events()
+    {
+        while (head) {
+            auto *next = head->next;
+            std::free(head);
+            head = next;
+        }
+    }
+};
 // Copied submit inputs share the submission's lifetime, including rollback.
 struct osvgpu_submit_inputs {
     VkSubmitInfo *batches = nullptr;
@@ -518,6 +542,7 @@ struct osvgpu_submission {
     osvgpu_submission_resource *resources;
     osvgpu_submission_uniform_draw *uniform_draws;
     VkFence fence;
+    osvgpu_submission_events events;
 #ifdef OSVGPU_WDDM_FIXTURE
     osvgpu_submission_timeline_values *timeline_values;
     osvgpu_submission *timeline_next;
@@ -802,6 +827,11 @@ struct VkCommandBuffer_T {
     bool graphics_drew;
     VkRect2D graphics_render_area;
     VkImageLayout graphics_final_layout;
+    // The active occlusion query (vulkan/events_queries.inc).
+    VkQueryPool query_pool;
+    uint32_t query_index;
+    uint64_t query_render_target;
+    bool query_saw_work;
     VkDebugUtilsLabelRecord_T *debug_label_stack;
     uint64_t debug_label_suppressed_depth;
     VkDebugUtilsLabelRecord_T *debug_label_head;
@@ -852,6 +882,8 @@ struct VkDevice_T {
     VkFence_T *fences;
     VkSemaphore_T *semaphores;
     VkEvent_T *events;
+    VkQueryPool query_pools; // guarded by sync_lock
+    uint64_t next_query_pool_id;
     VkPipelineCache_T *pipeline_caches;
     VkShaderModule_T *shader_modules;
     VkPipeline pipelines;
@@ -916,6 +948,8 @@ static void debug_utils_clear_object_metadata(VkDevice device, VkObjectType type
 template <typename T> static uint64_t debug_utils_handle_key(T handle);
 static void clear_command_buffer_debug_labels(VkCommandBuffer buffer);
 static void release_pipeline(VkPipeline pipeline);
+static bool owns_query_pool(VkDevice device, uint64_t key); // sync_lock held
+static PFN_vkVoidFunction event_query_proc_addr(const char *name);
 static VKAPI_ATTR void VKAPI_CALL cmd_bind_pipeline(VkCommandBuffer,
     VkPipelineBindPoint, VkPipeline);
 static VKAPI_ATTR void VKAPI_CALL cmd_dispatch(VkCommandBuffer, uint32_t, uint32_t, uint32_t);
@@ -1082,6 +1116,8 @@ static void free_recorded_commands(VkCommandBuffer buffer)
     buffer->graphics_vertices = nullptr;
     buffer->graphics_indices = nullptr;
     buffer->graphics_drew = false;
+    buffer->query_pool = VK_NULL_HANDLE;
+    buffer->query_saw_work = false;
 }
 
 static bool command_buffer_recording(VkCommandBuffer buffer);
@@ -1722,6 +1758,8 @@ static bool debug_utils_object_owned(VkDevice device, VkObjectType type, uint64_
         for (VkEvent e = device->events; e; e = e->next)
             if (key == debug_utils_handle_key(e)) return true;
         return false;
+    case VK_OBJECT_TYPE_QUERY_POOL:
+        return owns_query_pool(device, key);
     case VK_OBJECT_TYPE_SHADER_MODULE:
         for (VkShaderModule m = device->shader_modules; m; m = m->next)
             if (key == debug_utils_handle_key(m)) return true;
@@ -4498,7 +4536,8 @@ static VKAPI_ATTR VkResult VKAPI_CALL create_event(VkDevice device,
     if (!out) return VK_ERROR_INITIALIZATION_FAILED;
     *out = VK_NULL_HANDLE;
     if (!device || !info || info->sType != VK_STRUCTURE_TYPE_EVENT_CREATE_INFO ||
-        info->pNext || info->flags || !event_allocator_valid(allocator))
+        !skip_create_info_chain(info->pNext) || info->flags ||
+        !event_allocator_valid(allocator))
         return VK_ERROR_INITIALIZATION_FAILED;
     const VkAllocationCallbacks effective_allocator =
         effective_event_allocator(device, allocator);
@@ -11032,7 +11071,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL end_command_buffer(VkCommandBuffer buffer)
     if (!buffer || !buffer->live || buffer->state != osvgpu_command_state::recording)
         return VK_ERROR_INITIALIZATION_FAILED;
     AcquireSRWLockShared(&buffer->owner->sync_lock);
-    if (buffer->graphics_target) buffer->bad_command = true;
+    if (buffer->graphics_target || buffer->query_pool) buffer->bad_command = true;
     if (!buffer->bad_command && !command_buffer_descriptor_dependencies_live(
             buffer->owner, buffer)) buffer->bad_command = true;
     ReleaseSRWLockShared(&buffer->owner->sync_lock);
@@ -11370,6 +11409,8 @@ extern "C" void osvgpu_vulkan_fixture_observe_event_wait(VkDevice device, HANDLE
 }
 #endif
 
+#include "vulkan/events_queries.inc"
+
 static NTSTATUS execute_command_stream(VkDevice device, osvgpu_submission &submission,
     VkCommandBuffer buffer)
 {
@@ -11518,6 +11559,8 @@ static NTSTATUS execute_command_stream(VkDevice device, osvgpu_submission &submi
             }
             ReleaseSRWLockExclusive(&device->sync_lock);
             if (status == STATUS_SUCCESS) MemoryBarrier();
+        } else if (query_command(*command)) {
+            status = execute_query_command(device, *command);
         } else {
             MemoryBarrier();
         }
@@ -12192,7 +12235,11 @@ static VkResult validate_recorded_stream(VkDevice device, osvgpu_submission &sub
             }
         } else if (command->type == osvgpu_recorded_command_type::barrier ||
             command->type == osvgpu_recorded_command_type::wait_events) {
-            if (command->type == osvgpu_recorded_command_type::wait_events) {
+            if (command->type == osvgpu_recorded_command_type::wait_events &&
+                graphics_enabled(device)) {
+                const VkResult waits = validate_event_command(device, submission, *command);
+                if (waits != VK_SUCCESS) return waits;
+            } else if (command->type == osvgpu_recorded_command_type::wait_events) {
                 if (!command->wait_event_count || !command->wait_events ||
                     command->src_stage != VK_PIPELINE_STAGE_TRANSFER_BIT ||
                     command->dst_stage != VK_PIPELINE_STAGE_TRANSFER_BIT) return VK_ERROR_INITIALIZATION_FAILED;
@@ -12219,10 +12266,18 @@ static VkResult validate_recorded_stream(VkDevice device, osvgpu_submission &sub
                         planned->layout != barrier.oldLayout)) return VK_ERROR_INITIALIZATION_FAILED;
                 if (!command->barrier2_no_layout_transition) planned->layout = barrier.newLayout;
             }
+        } else if ((command->type == osvgpu_recorded_command_type::set_event ||
+            command->type == osvgpu_recorded_command_type::reset_event) &&
+            graphics_enabled(device)) {
+            const VkResult result = validate_event_command(device, submission, *command);
+            if (result != VK_SUCCESS) return result;
         } else if (command->type == osvgpu_recorded_command_type::set_event ||
             command->type == osvgpu_recorded_command_type::reset_event) {
             if (!command->event || find_event(device, command->event) != command->event ||
                 command->event_stage != VK_PIPELINE_STAGE_TRANSFER_BIT) return VK_ERROR_INITIALIZATION_FAILED;
+        } else if (query_command(*command)) {
+            if (!graphics_enabled(device) || !recorded_query_pool(device, *command))
+                return VK_ERROR_INITIALIZATION_FAILED;
         } else return VK_ERROR_INITIALIZATION_FAILED;
     }
     return VK_SUCCESS;
@@ -12730,6 +12785,7 @@ static VKAPI_ATTR void VKAPI_CALL destroy_device(VkDevice device,
         release_descriptor_set_layout(layout, layout->allocator);
     }
     release_device_render_objects(device);
+    release_device_query_pools(device);
     AcquireSRWLockExclusive(&device->command_pool_lock);
     VkCommandPool pool = device->command_pools;
     device->command_pools = nullptr;

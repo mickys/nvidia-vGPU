@@ -12989,8 +12989,13 @@ int main()
     VkEvent command_event{};
     assert(create_event(transfer_device, &event_info, nullptr, &command_event) == VK_SUCCESS &&
         command_event && get_event_status(transfer_device, command_event) == VK_EVENT_RESET);
+    // The instance lookup of a graphics queue command asks the adapter for its
+    // capability: one open, query and close each, and nothing else.
+    const auto before_event_lookups = trace;
     for (const char *name : {"vkCmdSetEvent", "vkCmdResetEvent", "vkCmdWaitEvents"})
         assert(!gipa(instance, name) && !gdpa(transfer_device, name));
+    assert(trace == before_event_lookups + "AQaAQaAQa");
+    trace = before_event_lookups;
     assert(begin(recorded, &begin_info) == VK_SUCCESS);
     set_event(recorded, command_event, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT);
     assert(end(recorded) == VK_ERROR_INITIALIZATION_FAILED &&

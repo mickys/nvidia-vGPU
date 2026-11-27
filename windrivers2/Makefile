@@ -995,6 +995,25 @@ $(BUILD)/test_vulkan_memory_fixture.exe: tests/test_vulkan_memory.cpp
 $(BUILD)/test_vulkan_copy_compat.exe: VULKAN_FAKE_TEST_SOURCE := tests/test_vulkan_copy_compat.cpp
 $(BUILD)/test_vulkan_copy_compat.exe: tests/test_vulkan_copy_compat.cpp
 
+# Event commands, query pools, render area granularity and the synchronization
+# names that must not resolve, on a graphics-capable device: a loader program
+# for the target, and a fixture that links the ICD with controlled WDDM
+# callbacks (it needs vertex.spv, fragment.spv and the shader compiler DLLs
+# next to it).
+.PHONY: vulkan-events-queries-test
+vulkan-events-queries-test: $(BUILD)/test_vulkan_events_queries.exe $(BUILD)/test_vulkan_events_queries_fixture.exe
+
+$(BUILD)/test_vulkan_events_queries.exe: tests/test_vulkan_events_queries.cpp Makefile
+	mkdir -p "$(BUILD)"
+	$(WINCXX) -std=c++17 -Wall -Wextra -Werror -Wno-missing-field-initializers -O2 -idirafter "$(VULKAN_HEADERS)" \
+	  -static -Wl,--no-insert-timestamp -o "$@" "$<"
+
+$(BUILD)/test_vulkan_events_queries_fixture.exe: tests/test_vulkan_events_queries.cpp src/um/osvgpu_vulkan_icd.cpp src/shader.c src/um/osvgpu_vulkan_wddm.hpp include/osvgpu/shader.h include/osvgpu/umd_protocol.h include/osvgpu/compiler.h include/osvgpu/spirv_graphics.h $(VULKAN_ICD_PARTS) Makefile
+	mkdir -p "$(BUILD)"
+	$(WINCXX) -std=c++17 -Wall -Wextra -Werror -Wno-missing-field-initializers -O2 -Iinclude -idirafter "$(SDK_SHARED)" \
+	  -idirafter "$(VULKAN_HEADERS)" -DOSVGPU_WDDM_FIXTURE -static -Wl,--no-insert-timestamp \
+	  -o "$@" "$<" src/um/osvgpu_vulkan_icd.cpp -x c++ src/shader.c -ldxgi -ldxguid
+
 # Native diagnosis helpers: what a loader enumerates, and the discovery probe
 # with every KMT call logged.
 .PHONY: vulkan-tools

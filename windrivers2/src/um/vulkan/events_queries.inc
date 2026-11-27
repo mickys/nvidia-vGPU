@@ -1,0 +1,533 @@
+// SPDX-License-Identifier: MIT
+// Event commands, query pools and render area granularity for the
+// graphics-capable device. Included by osvgpu_vulkan_icd.cpp. The event object
+// itself and its four host commands live in the main file.
+//
+// Execution model. vkQueueSubmit runs every command on the calling thread and
+// returns after the last one, so events change state in queue order. Valid
+// usage never needs the queue to wait for a later action of the application:
+// an event a command buffer waits on must be signaled by an earlier command,
+// or by the host before the submission (queue forward progress), and the host
+// must not set an event that a pending command buffer waits on
+// (VUID-vkSetEvent-event-09543). The submission is therefore checked before it
+// starts: if a wait could not be satisfied in queue order it fails, instead of
+// blocking vkQueueSubmit for ever.
+//
+// Queries. This driver has no GPU sample counter and no GPU timestamp. Query
+// pools, reset, availability and waiting are real. An occlusion query is
+// accepted only while no render pass work (a draw, or the clear of a pass with
+// no draw) is recorded inside it, where zero is a correct count. Otherwise the
+// command buffer fails; no count is ever guessed.
+// vkCmdWriteTimestamp is not implemented (timestampValidBits is zero).
+//
+// Locking: query_pools, VkQueryPool_T::slots and the event list are guarded by
+// VkDevice_T::sync_lock; state changes wake sync_changed.
+
+enum class osvgpu_query_state : uint8_t { uninitialized, reset, active, available };
+
+struct osvgpu_query_slot {
+    uint64_t value;
+    osvgpu_query_state state;
+};
+
+struct VkQueryPool_T {
+    VkDevice_T *owner;
+    VkQueryPool_T *next;
+    VkAllocationCallbacks allocator;
+    bool has_explicit_allocator;
+    VkQueryType type;
+    uint32_t count;
+    // Handles are heap addresses. A recorded command keeps the id too, so a
+    // pool that was destroyed and recycled is not mistaken for the recorded one.
+    uint64_t id;
+    osvgpu_query_slot *slots;
+};
+
+// Every stage a graphics and transfer queue supports on a device with no
+// geometry or tessellation features. There is no compute queue.
+static constexpr VkPipelineStageFlags osvgpu_graphics_queue_stages =
+    VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT | VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT |
+    VK_PIPELINE_STAGE_VERTEX_INPUT_BIT | VK_PIPELINE_STAGE_VERTEX_SHADER_BIT |
+    VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT |
+    VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT |
+    VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT |
+    VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT |
+    VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT |
+    VK_PIPELINE_STAGE_HOST_BIT | VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT |
+    VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+
+static bool graphics_queue_stage_mask(VkPipelineStageFlags stages,
+    bool host_allowed)
+{
+    return stages && !(stages & ~osvgpu_graphics_queue_stages) &&
+        (host_allowed || !(stages & VK_PIPELINE_STAGE_HOST_BIT));
+}
+
+static void reject_recording(VkCommandBuffer buffer)
+{
+    if (buffer && buffer->state == osvgpu_command_state::recording)
+        buffer->bad_command = true;
+}
+
+static bool owned_event(VkDevice device, VkEvent event)
+{
+    AcquireSRWLockShared(&device->sync_lock);
+    const bool owned = event && find_event(device, event) != VK_NULL_HANDLE;
+    ReleaseSRWLockShared(&device->sync_lock);
+    return owned;
+}
+
+static void record_event_operation(VkCommandBuffer buffer, VkEvent event,
+    VkPipelineStageFlags stages, osvgpu_recorded_command_type type)
+{
+    // Set and reset are recorded outside render passes only.
+    if (!command_buffer_recording(buffer) || !graphics_enabled(buffer->owner) ||
+        buffer->graphics_target || !graphics_queue_stage_mask(stages, false) ||
+        !owned_event(buffer->owner, event)) {
+        reject_recording(buffer);
+        return;
+    }
+    auto *command = allocate_recorded_command(buffer, type);
+    if (!command) return;
+    command->event = event;
+    command->event_stage = stages;
+}
+
+static VKAPI_ATTR void VKAPI_CALL cmd_set_event(VkCommandBuffer buffer,
+    VkEvent event, VkPipelineStageFlags stages)
+{
+    record_event_operation(buffer, event, stages,
+        osvgpu_recorded_command_type::set_event);
+}
+
+static VKAPI_ATTR void VKAPI_CALL cmd_reset_event(VkCommandBuffer buffer,
+    VkEvent event, VkPipelineStageFlags stages)
+{
+    record_event_operation(buffer, event, stages,
+        osvgpu_recorded_command_type::reset_event);
+}
+
+static VKAPI_ATTR void VKAPI_CALL cmd_wait_events(VkCommandBuffer buffer,
+    uint32_t event_count, const VkEvent *events, VkPipelineStageFlags src_stage,
+    VkPipelineStageFlags dst_stage, uint32_t memory_barrier_count,
+    const VkMemoryBarrier *memory_barriers, uint32_t buffer_barrier_count,
+    const VkBufferMemoryBarrier *buffer_barriers, uint32_t image_barrier_count,
+    const VkImageMemoryBarrier *image_barriers)
+{
+    const bool barriers = memory_barrier_count || buffer_barrier_count ||
+        image_barrier_count;
+    // Inside a render pass this driver accepts a wait without barriers.
+    if (!command_buffer_recording(buffer) || !graphics_enabled(buffer->owner) ||
+        !event_count || !events || event_count > SIZE_MAX / sizeof(VkEvent) ||
+        !graphics_queue_stage_mask(src_stage, !buffer->graphics_target) ||
+        !graphics_queue_stage_mask(dst_stage, true) ||
+        (buffer->graphics_target && barriers)) {
+        reject_recording(buffer);
+        return;
+    }
+    for (uint32_t i = 0; i < event_count; ++i)
+        if (!owned_event(buffer->owner, events[i])) {
+            reject_recording(buffer);
+            return;
+        }
+    auto *list = static_cast<VkEvent *>(allocate_command_storage(buffer->pool,
+        static_cast<size_t>(event_count) * sizeof(VkEvent), alignof(VkEvent)));
+    if (!list) {
+        buffer->bad_command = true;
+        buffer->recording_error = VK_ERROR_OUT_OF_HOST_MEMORY;
+        return;
+    }
+    std::memcpy(list, events, static_cast<size_t>(event_count) * sizeof(VkEvent));
+    VkRecordedCommand *tail = buffer->commands;
+    while (tail && tail->next) tail = tail->next;
+    VkRecordedCommand *command = nullptr;
+    if (barriers) {
+        // The barriers take the same checks and copies as
+        // vkCmdPipelineBarrier, which knows transfer, host and generic
+        // accesses only. These masks admit every one of those.
+        constexpr VkPipelineStageFlags barrier_stages =
+            VK_PIPELINE_STAGE_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_HOST_BIT;
+        const bool was_bad = buffer->bad_command;
+        cmd_pipeline_barrier(buffer, barrier_stages, barrier_stages, 0,
+            memory_barrier_count, memory_barriers, buffer_barrier_count,
+            buffer_barriers, image_barrier_count, image_barriers);
+        if (!was_bad && !buffer->bad_command)
+            command = tail ? tail->next : buffer->commands;
+    } else {
+        command = allocate_recorded_command(buffer,
+            osvgpu_recorded_command_type::barrier);
+    }
+    if (!command) {
+        free_command_storage(buffer->pool, list);
+        return;
+    }
+    command->type = osvgpu_recorded_command_type::wait_events;
+    command->src_stage = src_stage;
+    command->dst_stage = dst_stage;
+    command->wait_events = list;
+    command->wait_event_count = event_count;
+}
+
+// Submit-time model of event states, in queue order. Caller holds sync_lock.
+static osvgpu_submission_event *plan_event(VkDevice device,
+    osvgpu_submission &submission, VkEvent event)
+{
+    for (auto *item = submission.events.head; item; item = item->next)
+        if (item->event == event) return item;
+    auto *item = static_cast<osvgpu_submission_event *>(
+        std::calloc(1, sizeof(osvgpu_submission_event)));
+    if (!item) return nullptr;
+    item->event = event;
+    item->signaled = find_event(device, event)->signaled;
+    item->next = submission.events.head;
+    submission.events.head = item;
+    return item;
+}
+
+static VkResult validate_event_command(VkDevice device,
+    osvgpu_submission &submission, const VkRecordedCommand &command)
+{
+    if (command.type == osvgpu_recorded_command_type::wait_events) {
+        if (!command.wait_event_count || !command.wait_events)
+            return VK_ERROR_INITIALIZATION_FAILED;
+        for (uint32_t i = 0; i < command.wait_event_count; ++i) {
+            if (!find_event(device, command.wait_events[i]))
+                return VK_ERROR_INITIALIZATION_FAILED;
+            auto *plan = plan_event(device, submission, command.wait_events[i]);
+            if (!plan) return VK_ERROR_OUT_OF_HOST_MEMORY;
+            if (!plan->signaled) return VK_ERROR_INITIALIZATION_FAILED;
+        }
+        return VK_SUCCESS;
+    }
+    if (!find_event(device, command.event)) return VK_ERROR_INITIALIZATION_FAILED;
+    auto *plan = plan_event(device, submission, command.event);
+    if (!plan) return VK_ERROR_OUT_OF_HOST_MEMORY;
+    plan->signaled = command.type == osvgpu_recorded_command_type::set_event;
+    return VK_SUCCESS;
+}
+
+static VkQueryPool find_query_pool(VkDevice device, VkQueryPool pool)
+{
+    for (VkQueryPool item = device ? device->query_pools : nullptr; item;
+         item = item->next)
+        if (item == pool) return item;
+    return VK_NULL_HANDLE;
+}
+
+static bool owns_query_pool(VkDevice device, uint64_t key)
+{
+    for (VkQueryPool item = device->query_pools; item; item = item->next)
+        if (key == debug_utils_handle_key(item)) return true;
+    return false;
+}
+
+static void free_query_pool_object(VkQueryPool pool)
+{
+    const VkAllocationCallbacks allocator = pool->allocator;
+    if (allocator.pfnFree) allocator.pfnFree(allocator.pUserData, pool->slots);
+    else std::free(pool->slots);
+    free_vulkan_object(pool, allocator);
+}
+
+static void release_device_query_pools(VkDevice device)
+{
+    AcquireSRWLockExclusive(&device->sync_lock);
+    VkQueryPool pool = device->query_pools;
+    device->query_pools = nullptr;
+    ReleaseSRWLockExclusive(&device->sync_lock);
+    while (pool) {
+        VkQueryPool next = pool->next;
+        free_query_pool_object(pool);
+        pool = next;
+    }
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL create_query_pool(VkDevice device,
+    const VkQueryPoolCreateInfo *info, const VkAllocationCallbacks *allocator,
+    VkQueryPool *out)
+{
+    if (!out) return VK_ERROR_INITIALIZATION_FAILED;
+    *out = VK_NULL_HANDLE;
+    if (!device || !graphics_enabled(device) || !info ||
+        info->sType != VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO ||
+        !skip_create_info_chain(info->pNext) || info->flags ||
+        !info->queryCount || !valid_object_allocator(allocator))
+        return VK_ERROR_INITIALIZATION_FAILED;
+    // pipelineStatisticsQuery is not a supported feature, and no extension
+    // that adds a query type is advertised.
+    if (info->queryType != VK_QUERY_TYPE_OCCLUSION &&
+        info->queryType != VK_QUERY_TYPE_TIMESTAMP)
+        return VK_ERROR_FEATURE_NOT_PRESENT;
+    const VkAllocationCallbacks effective =
+        effective_pipeline_cache_allocator(device, allocator);
+    const VkAllocationCallbacks *callbacks =
+        effective.pfnAllocation ? &effective : nullptr;
+    auto *pool = allocate_vulkan_object<VkQueryPool_T>(callbacks,
+        VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
+    if (!pool) return VK_ERROR_OUT_OF_HOST_MEMORY;
+    const size_t bytes = static_cast<size_t>(info->queryCount) *
+        sizeof(osvgpu_query_slot);
+    void *slots = callbacks ? callbacks->pfnAllocation(callbacks->pUserData,
+        bytes, alignof(osvgpu_query_slot), VK_SYSTEM_ALLOCATION_SCOPE_OBJECT) :
+        std::malloc(bytes);
+    if (!slots) {
+        free_vulkan_object(pool, effective);
+        return VK_ERROR_OUT_OF_HOST_MEMORY;
+    }
+    std::memset(slots, 0, bytes); // every query starts uninitialized
+    pool->owner = device;
+    pool->allocator = effective;
+    pool->has_explicit_allocator = allocator != nullptr;
+    pool->type = info->queryType;
+    pool->count = info->queryCount;
+    pool->slots = static_cast<osvgpu_query_slot *>(slots);
+    AcquireSRWLockExclusive(&device->sync_lock);
+    pool->id = ++device->next_query_pool_id;
+    pool->next = device->query_pools;
+    device->query_pools = pool;
+    ReleaseSRWLockExclusive(&device->sync_lock);
+    *out = pool;
+    return VK_SUCCESS;
+}
+
+static VKAPI_ATTR void VKAPI_CALL destroy_query_pool(VkDevice device,
+    VkQueryPool pool, const VkAllocationCallbacks *allocator)
+{
+    if (!device || !pool) return;
+    AcquireSRWLockExclusive(&device->sync_lock);
+    VkQueryPool found = find_query_pool(device, pool);
+    if (!found || !event_destroy_allocator_valid(found->has_explicit_allocator,
+            allocator)) {
+        ReleaseSRWLockExclusive(&device->sync_lock);
+        return;
+    }
+    VkQueryPool *link = &device->query_pools;
+    while (*link != found) link = &(*link)->next;
+    *link = found->next;
+    ReleaseSRWLockExclusive(&device->sync_lock);
+    debug_utils_clear_object_metadata(device, VK_OBJECT_TYPE_QUERY_POOL,
+        debug_utils_handle_key(found));
+    free_query_pool_object(found);
+}
+
+static bool query_range(VkQueryPool pool, uint32_t first, uint32_t count)
+{
+    return first < pool->count && count <= pool->count - first;
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL get_query_pool_results(VkDevice device,
+    VkQueryPool handle, uint32_t first, uint32_t count, size_t data_size,
+    void *data, VkDeviceSize stride, VkQueryResultFlags flags)
+{
+    constexpr VkQueryResultFlags known = VK_QUERY_RESULT_64_BIT |
+        VK_QUERY_RESULT_WAIT_BIT | VK_QUERY_RESULT_WITH_AVAILABILITY_BIT |
+        VK_QUERY_RESULT_PARTIAL_BIT;
+    if (!device || !handle || !data || !data_size || (flags & ~known))
+        return VK_ERROR_INITIALIZATION_FAILED;
+    const size_t element = (flags & VK_QUERY_RESULT_64_BIT) ? 8 : 4;
+    const bool availability = flags & VK_QUERY_RESULT_WITH_AVAILABILITY_BIT;
+    const size_t query_bytes = element * (availability ? 2 : 1);
+    // An empty range is valid: it writes nothing, so it needs no room for a
+    // result. The stride matters only between two results.
+    if (reinterpret_cast<uintptr_t>(data) % element ||
+        (count && data_size < query_bytes) ||
+        (count > 1 && (!stride || stride % element ||
+            (availability && stride < query_bytes) ||
+            stride > (data_size - query_bytes) / (count - 1))))
+        return VK_ERROR_INITIALIZATION_FAILED;
+    AcquireSRWLockExclusive(&device->sync_lock);
+    VkQueryPool pool = VK_NULL_HANDLE;
+    for (;;) {
+        pool = find_query_pool(device, handle);
+        if (!pool || !query_range(pool, first, count) ||
+            (pool->type == VK_QUERY_TYPE_TIMESTAMP &&
+                (flags & VK_QUERY_RESULT_PARTIAL_BIT))) {
+            ReleaseSRWLockExclusive(&device->sync_lock);
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
+        if (device->lost) {
+            ReleaseSRWLockExclusive(&device->sync_lock);
+            return VK_ERROR_DEVICE_LOST;
+        }
+        if (!(flags & VK_QUERY_RESULT_WAIT_BIT)) break;
+        uint32_t ready = 0;
+        while (ready < count &&
+            pool->slots[first + ready].state == osvgpu_query_state::available)
+            ++ready;
+        if (ready == count) break;
+        if (!SleepConditionVariableSRW(&device->sync_changed, &device->sync_lock,
+                INFINITE, 0)) {
+            ReleaseSRWLockExclusive(&device->sync_lock);
+            return VK_ERROR_UNKNOWN;
+        }
+    }
+    VkResult result = VK_SUCCESS;
+    for (uint32_t i = 0; i < count; ++i) {
+        const auto &slot = pool->slots[first + i];
+        const bool ready = slot.state == osvgpu_query_state::available;
+        if (!ready) result = VK_NOT_READY;
+        uint8_t *out = static_cast<uint8_t *>(data) + stride * i;
+        const auto put = [&](size_t index, uint64_t value) {
+            if (element == 8) {
+                std::memcpy(out + index * 8, &value, 8);
+            } else {
+                const uint32_t narrow = static_cast<uint32_t>(value);
+                std::memcpy(out + index * 4, &narrow, 4);
+            }
+        };
+        // An unavailable result is left untouched, or zero with PARTIAL.
+        if (ready) put(0, slot.value);
+        else if (flags & VK_QUERY_RESULT_PARTIAL_BIT) put(0, 0);
+        if (availability) put(1, ready ? 1 : 0);
+    }
+    ReleaseSRWLockExclusive(&device->sync_lock);
+    return result;
+}
+
+static bool owned_query_range(VkDevice device, VkQueryPool handle, uint32_t first,
+    uint32_t count, uint64_t &id, VkQueryType &type)
+{
+    AcquireSRWLockShared(&device->sync_lock);
+    VkQueryPool pool = handle ? find_query_pool(device, handle) : VK_NULL_HANDLE;
+    const bool valid = pool && query_range(pool, first, count);
+    if (valid) {
+        id = pool->id;
+        type = pool->type;
+    }
+    ReleaseSRWLockShared(&device->sync_lock);
+    return valid;
+}
+
+static VkRecordedCommand *record_query_command(VkCommandBuffer buffer,
+    osvgpu_recorded_command_type type, VkQueryPool pool, uint64_t id,
+    uint32_t first, uint32_t count)
+{
+    auto *command = allocate_recorded_command(buffer, type);
+    if (!command) return nullptr;
+    command->query_pool = pool;
+    command->query_pool_id = id;
+    command->query_first = first;
+    command->query_count = count;
+    return command;
+}
+
+static VKAPI_ATTR void VKAPI_CALL cmd_reset_query_pool(VkCommandBuffer buffer,
+    VkQueryPool pool, uint32_t first, uint32_t count)
+{
+    uint64_t id = 0;
+    VkQueryType type{};
+    if (!command_buffer_recording(buffer) || !graphics_enabled(buffer->owner) ||
+        buffer->graphics_target ||
+        !owned_query_range(buffer->owner, pool, first, count, id, type) ||
+        (buffer->query_pool == pool && buffer->query_index >= first &&
+            buffer->query_index - first < count)) {
+        reject_recording(buffer);
+        return;
+    }
+    record_query_command(buffer, osvgpu_recorded_command_type::reset_query_pool,
+        pool, id, first, count);
+}
+
+static VKAPI_ATTR void VKAPI_CALL cmd_begin_query(VkCommandBuffer buffer,
+    VkQueryPool pool, uint32_t query, VkQueryControlFlags flags)
+{
+    uint64_t id = 0;
+    VkQueryType type{};
+    // occlusionQueryPrecise is not supported, so no flag is valid.
+    if (!command_buffer_recording(buffer) || !graphics_enabled(buffer->owner) ||
+        flags || buffer->query_pool ||
+        !owned_query_range(buffer->owner, pool, query, 1, id, type) ||
+        type != VK_QUERY_TYPE_OCCLUSION) {
+        reject_recording(buffer);
+        return;
+    }
+    if (!record_query_command(buffer, osvgpu_recorded_command_type::begin_query,
+            pool, id, query, 1))
+        return;
+    buffer->query_pool = pool;
+    buffer->query_index = query;
+    buffer->query_render_target = buffer->graphics_target;
+    buffer->query_saw_work = false;
+}
+
+static VKAPI_ATTR void VKAPI_CALL cmd_end_query(VkCommandBuffer buffer,
+    VkQueryPool pool, uint32_t query)
+{
+    uint64_t id = 0;
+    VkQueryType type{};
+    // The query must end in the scope (render pass or not) it began in. With
+    // rendering inside, the count is unknown without a GPU counter: fail.
+    if (!command_buffer_recording(buffer) || !pool || buffer->query_pool != pool ||
+        buffer->query_index != query ||
+        buffer->query_render_target != buffer->graphics_target ||
+        buffer->query_saw_work ||
+        !owned_query_range(buffer->owner, pool, query, 1, id, type)) {
+        reject_recording(buffer);
+        return;
+    }
+    if (record_query_command(buffer, osvgpu_recorded_command_type::end_query,
+            pool, id, query, 1))
+        buffer->query_pool = VK_NULL_HANDLE;
+}
+
+static bool query_command(const VkRecordedCommand &command)
+{
+    return command.type == osvgpu_recorded_command_type::reset_query_pool ||
+        command.type == osvgpu_recorded_command_type::begin_query ||
+        command.type == osvgpu_recorded_command_type::end_query;
+}
+
+// Caller holds sync_lock.
+static VkQueryPool recorded_query_pool(VkDevice device,
+    const VkRecordedCommand &command)
+{
+    VkQueryPool pool = find_query_pool(device, command.query_pool);
+    return pool && pool->id == command.query_pool_id &&
+        query_range(pool, command.query_first, command.query_count) ?
+        pool : VK_NULL_HANDLE;
+}
+
+static NTSTATUS execute_query_command(VkDevice device,
+    const VkRecordedCommand &command)
+{
+    AcquireSRWLockExclusive(&device->sync_lock);
+    VkQueryPool pool = recorded_query_pool(device, command);
+    if (pool) {
+        const osvgpu_query_state state =
+            command.type == osvgpu_recorded_command_type::reset_query_pool ?
+                osvgpu_query_state::reset :
+            command.type == osvgpu_recorded_command_type::begin_query ?
+                osvgpu_query_state::active : osvgpu_query_state::available;
+        for (uint32_t i = 0; i < command.query_count; ++i)
+            pool->slots[command.query_first + i] = {0, state};
+        WakeAllConditionVariable(&device->sync_changed);
+    }
+    ReleaseSRWLockExclusive(&device->sync_lock);
+    return pool ? STATUS_SUCCESS : STATUS_INVALID_HANDLE;
+}
+
+// The driver renders whole framebuffers, so no render area is better aligned
+// than another.
+static VKAPI_ATTR void VKAPI_CALL get_render_area_granularity(VkDevice,
+    VkRenderPass, VkExtent2D *granularity)
+{
+    if (granularity) *granularity = {1, 1};
+}
+
+static PFN_vkVoidFunction event_query_proc_addr(const char *name)
+{
+#define EVENT_QUERY_PROC(vk_name, function) \
+    if (!std::strcmp(name, #vk_name)) return reinterpret_cast<PFN_vkVoidFunction>(function)
+    EVENT_QUERY_PROC(vkCmdSetEvent, cmd_set_event);
+    EVENT_QUERY_PROC(vkCmdResetEvent, cmd_reset_event);
+    EVENT_QUERY_PROC(vkCmdWaitEvents, cmd_wait_events);
+    EVENT_QUERY_PROC(vkCreateQueryPool, create_query_pool);
+    EVENT_QUERY_PROC(vkDestroyQueryPool, destroy_query_pool);
+    EVENT_QUERY_PROC(vkGetQueryPoolResults, get_query_pool_results);
+    EVENT_QUERY_PROC(vkCmdResetQueryPool, cmd_reset_query_pool);
+    EVENT_QUERY_PROC(vkCmdBeginQuery, cmd_begin_query);
+    EVENT_QUERY_PROC(vkCmdEndQuery, cmd_end_query);
+    EVENT_QUERY_PROC(vkGetRenderAreaGranularity, get_render_area_granularity);
+#undef EVENT_QUERY_PROC
+    return nullptr;
+}

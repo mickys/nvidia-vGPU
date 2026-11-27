@@ -369,6 +369,10 @@ static bool attachment_work_enabled(VkDevice device)
 
 static VkRecordedCommand *record_render_pass_work(VkCommandBuffer buffer)
 {
+    // Every draw, attachment clear and attachment layout record passes here.
+    // Rendering work inside an occlusion query has no known sample count: see
+    // vulkan/events_queries.inc.
+    if (buffer->query_pool) buffer->query_saw_work = true;
     auto *command = allocate_recorded_command(buffer, osvgpu_recorded_command_type::draw);
     if (command) {
         command->draw_image_id = buffer->graphics_target;
@@ -601,5 +605,5 @@ static PFN_vkVoidFunction spirv_graphics_proc_addr(const char *name, bool indexe
     GRAPHICS_PROC(vkCmdBindVertexBuffers, cmd_bind_vertex_buffers);
     GRAPHICS_PROC(vkCmdDraw, cmd_draw);
 #undef GRAPHICS_PROC
-    return nullptr;
+    return event_query_proc_addr(name);
 }
