@@ -9,6 +9,10 @@ Apply this layout to every delegated build, replay, review, and merge. Check the
 
 Keep the combined resource use of all project jobs within 50% of the machine. Apply the CPU and memory limits to the jobs together. Check disk space before large runs and clean up after them.
 
+## Active plan
+
+Work follows `windrivers2/PLAN6.md`: Windows guests are disposable children on a gated base image, managed with `vgpu-rounds` on `edi` (root `/mnt/vgpu`). Lanes G01–G04 map to slots `vgpu-round-c01`..`c04`; the old `windrivers-w11-*` guests are retired.
+
 ## Operating safeguards
 
 - Treat paths outside `~/.t3/worktrees/vgpu-drivers/` as read-only unless the user reviews the exact operation first.
@@ -23,7 +27,7 @@ Keep the combined resource use of all project jobs within 50% of the machine. Ap
 
 ## Lane checkout and patch handoff
 
-1. Give each lane one reusable Git worktree at `tmp/lanes/G01` through `tmp/lanes/G04`, with one writer at a time. Every successor takes over the same directory. Use a detached checkout of the current `src` HEAD and record its full commit ID as the test base. Keep run output in a separate per-run directory under `tmp/`.
+1. Give each lane one reusable Git worktree at `tmp/lanes/G01` through `tmp/lanes/G04` (lane G0N tests on slot `vgpu-round-c0N`), with one writer at a time. Every successor takes over the same directory. Use a detached checkout of the current `src` HEAD and record its full commit ID as the test base. Keep run output in a separate per-run directory under `tmp/`.
 2. Test one logical change. Stage the exact files to keep, including new files and deletions. From the lane's repository root, inspect `git status --short` and the staged diff. Account for any unstaged files that affected the test. Export the source change with `git diff --cached --binary --full-index "$base" --` to a patch outside the lane, in the qualification queue under `tmp/`. Record the base, staged tree ID (`git write-tree`), patch SHA-256, prerequisites, test commands and results. Include any replay fixture needed to reproduce the result in the handoff.
 3. Verify that applying the exported patch to its recorded base reproduces the staged tree ID. Publish the verified handoff, route it through independent review, and give the sole merger the queue path and patch digest. Review and merge operate on this handoff after the lane is released. The merger applies approved changes individually to current `src` HEAD and reruns the relevant checks before committing. A conflict or changed patch goes back through testing and review.
 4. Once the patch and handoff are safely queued, release the lane for reuse without waiting for merge. For evidence-only work, publish the required evidence first. Stop lane processes and check for unfinished files. In the lane checkout, run `git reset --hard "$current_head"`, where `current_head=$(git -C "$workspace/src" rev-parse HEAD)`. Inspect `git clean -ndx`, then run `git clean -fdx` only after confirming the listed ignored and untracked files are disposable. Verify `git rev-parse HEAD` equals `$current_head` and `git status --porcelain --ignored` is empty. Keep all run output outside the lane under `tmp/runs/<lane>/<run-id>/` and delete it at completion.

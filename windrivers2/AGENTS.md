@@ -3,29 +3,11 @@
 This tree is the open-source vGPU guest driver. Another agent owns `windrivers/`.
 Do not edit that tree, `windows/`, `linux/`, `macos/`, or the host plugin.
 
-## Guest
+## Plan and guests
 
-Use only the guest assigned in the qualification brief. The four Windows
-lanes on `edi` have these domain and mdev identities:
+The active plan is `PLAN6.md`. Earlier plans (`PLAN.md` to `PLAN5.md`, `planV3.md`) are history.
 
-| Lane | Domain | Domain UUID | mdev UUID |
-| --- | --- | --- | --- |
-| G01 | `windrivers-w11-01` | `0e6aa2c7-7e00-4c6b-ac83-a61f17fffff9` | `8de4b9d9-50d8-413d-82e6-1562d3f03743` |
-| G02 | `windrivers-w11-02-current-diag` | `b176ece4-ad80-4d0b-89ca-a30e72058c39` | `d09191a1-9f2a-4b1e-aa85-1eb870637d73` |
-| G03 | `windrivers-w11-03` | `db5dbac5-665e-4250-a037-07d8acc6e558` | `6f73ca47-45cd-4d06-ba4c-318e9c42bacc` |
-| G04 | `windrivers-w11-04` | `afccf089-a738-40e1-8f22-e7538e140be9` | `c8db2323-c8d4-41c7-9995-c81c73ac0b44` |
-
-G02's unsuffixed domain, UUID `63d151a0-a3d4-406c-923e-5867c75aa280`, is
-the powered-off parent. Keep a backing parent shut down while a child
-uses its disk. On G04 preserve the original backing overlay
-`.../guests/G05/alternative-g04-20261109T190301Z-c085c15b.qcow2`.
-
-Before a guest change, verify the live UUID, mdev, active disk and backing
-chain, private EFI and TPM, and rollback against the lane brief or `PLAN.md`.
-Use the saved live boot definition when the persistent definition points to a
-different disk. Preserve other guests, shared services and guest security
-settings. Follow the authorization in the lane brief or `PLAN.md` for
-reboots and driver installs. Direct BAR0 writes require specific authorization.
+Guests are disposable children made by `vgpu-rounds` on `edi` (`PLAN6.md`, `notes/vgpu-rounds-spec.md`). Use only the slot assigned to you (`vgpu-round-c01`..`c04`). Create, reset and delete guests only through `vgpu-rounds`. Always cold boot (`child reset --start` or `child stop` + `child start`), never reboot inside Windows. The old guests `windrivers-w11-01`..`04` are retired; do not start them. Preserve other guests, shared services and guest security settings on `edi`. Follow the authorization in your brief or `PLAN6.md` for reboots and driver installs. Direct BAR0 writes require specific authorization.
 
 ## Code
 
