@@ -38,8 +38,20 @@ the driver.
 
 ## Where they are enrolled
 
-- G03 (`windrivers-w11-03`) baseline disk: enrolled on 2026-11-27, next to the
-  earlier identity (`c5d744c7…` root, `eda0d872…` signer), whose private keys
-  no longer exist.
-- Other guests still trust only the earlier identity and need the two commands
-  above before they accept a newly built package.
+Both certificates were verified present on 2026-11-27 in all four running test
+guests, each with `testsigning` on:
+
+| Lane | libvirt domain on `edi` | Computer name |
+| --- | --- | --- |
+| W11-01 | `windrivers-w11-01` | `WD-W11-01` |
+| W11-02 | `windrivers-w11-02-current-diag` | `WINDOWS-11-GRID` |
+| W11-03 | `windrivers-w11-03` | `WD-W11-03` |
+| W11-04 | `windrivers-w11-04` | `WD-W11-04` |
+
+Enrolment lives on the disk each guest was running from that day. A guest that
+is moved back to an earlier disk or a different overlay needs the two commands
+above again. The shut-off `windrivers-w11-02` domain was not enrolled.
+
+The earlier certificates stay in the stores so already-installed drivers keep
+validating. The private keys of the `c5d744c7…` / `eda0d872…` identity no
+longer exist.
