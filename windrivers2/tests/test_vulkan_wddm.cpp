@@ -301,6 +301,9 @@ static bool wrong_identity;
 static UINT allocation_slots = 2;
 static bool fail_cleanup;
 static bool disable_copy, short_context, bad_readback, skip_signal, busy_destination;
+// The adapter reports a graphics miniport. Sampler and image view lifetimes
+// need a graphics or compute queue to be valid usage.
+static bool fixture_graphics_capable;
 static osvgpu_wddm_buffer_copy command;
 static D3DDDI_ALLOCATIONLIST refs[2];
 static osvgpu_wddm_buffer_copy command_next, command_final;
@@ -2207,6 +2210,15 @@ static NTSTATUS APIENTRY query_adapter(const D3DKMT_QUERYADAPTERINFO *args)
     return fail == 'Q' ? STATUS_ACCESS_DENIED : STATUS_SUCCESS;
 }
 
+static NTSTATUS APIENTRY query_adapter_profile(const D3DKMT_QUERYADAPTERINFO *args)
+{
+    const NTSTATUS status = query_adapter(args);
+    if (fixture_graphics_capable)
+        static_cast<osvgpu_umd_adapter_info *>(args->pPrivateDriverData)->features |=
+            OSVGPU_UMD_FEATURE_SPIRV_SUBMIT | OSVGPU_UMD_FEATURE_SPIRV_RENDER_PASS;
+    return status;
+}
+
 static NTSTATUS APIENTRY create_device(D3DKMT_CREATEDEVICE *args)
 {
     trace += 'D';
@@ -2264,11 +2276,18 @@ static NTSTATUS APIENTRY create_allocation(D3DKMT_CREATEALLOCATION *args)
         assert(info.pSystemMem && desc && info.PrivateDriverDataSize == sizeof(*desc));
         assert(desc->magic == OSVGPU_UMD_RESOURCE_MAGIC &&
             desc->version == OSVGPU_UMD_RESOURCE_VERSION && desc->size == sizeof(*desc));
-        assert(desc->flags == OSVGPU_UMD_RESOURCE_BUFFER && !desc->format &&
-            desc->height == 1 && desc->pitch == desc->allocation_bytes &&
-            !(desc->pitch & 4095u));
-        assert(desc->width == (expected_graphics_buffer_width ?
-            expected_graphics_buffer_width : desc->pitch));
+        if (fixture_graphics_capable && desc->format == OSVGPU_ESCAPE_FORMAT_R8G8B8A8_UNORM)
+            assert(!desc->flags && desc->width == 32 && desc->height == 24 &&
+                desc->pitch >= desc->width * 4 &&
+                desc->pitch * desc->height <= desc->allocation_bytes &&
+                !(desc->allocation_bytes & 4095u));
+        else {
+            assert(desc->flags == OSVGPU_UMD_RESOURCE_BUFFER && !desc->format &&
+                desc->height == 1 && desc->pitch == desc->allocation_bytes &&
+                !(desc->pitch & 4095u));
+            assert(desc->width == (expected_graphics_buffer_width ?
+                expected_graphics_buffer_width : desc->pitch));
+        }
         assert(desc->user_address == reinterpret_cast<ULONG_PTR>(info.pSystemMem) &&
             !(desc->user_address & 4095u));
         const D3DKMT_HANDLE handle = static_cast<D3DKMT_HANDLE>(100 + api_resource_count);
@@ -2490,7 +2509,7 @@ static NTSTATUS APIENTRY unlock(const D3DKMT_UNLOCK *args)
     return fail == 'U' ? STATUS_DEVICE_BUSY : STATUS_SUCCESS;
 }
 
-extern const osvgpu_wddm_calls fixture_wddm_calls{open_adapter, query_adapter, create_device,
+extern const osvgpu_wddm_calls fixture_wddm_calls{open_adapter, query_adapter_profile, create_device,
     create_context, create_allocation, destroy_allocation,
     destroy_context, destroy_device, close_adapter, render, signal, lock, unlock};
 
@@ -3208,6 +3227,60 @@ static void test_graphics_buffer_binding(PFN_vkGetDeviceProcAddr gdpa,
     puts("PASS combined graphics buffer bind sends logical width 112 with 4096-byte pitch and backing");
 }
 
+// A structure no registry defines, standing for one that an enabled layer adds
+// to a create info for its own use.
+struct layer_private_create_info {
+    VkStructureType sType;
+    const void *pNext;
+    uint64_t payload;
+};
+static constexpr VkStructureType layer_private_stype =
+    static_cast<VkStructureType>(0x7ffff001);
+
+static void test_buffer_view_create_chain(VkDevice device,
+    VkBufferViewCreateInfo info, PFN_vkCreateBufferView create,
+    PFN_vkDestroyBufferView destroy)
+{
+    device_allocator_state state{};
+    state.lock_probe_device = device;
+    VkAllocationCallbacks allocator{};
+    allocator.pUserData = &state;
+    allocator.pfnAllocation = device_allocate;
+    allocator.pfnReallocation = device_reallocate;
+    allocator.pfnFree = device_free;
+
+    // An acyclic chain of structures the device does not support is skipped:
+    // one private to a layer, then one from Vulkan 1.4.
+    VkBufferUsageFlags2CreateInfo usage2{};
+    usage2.sType = VK_STRUCTURE_TYPE_BUFFER_USAGE_FLAGS_2_CREATE_INFO;
+    usage2.usage = VK_BUFFER_USAGE_2_STORAGE_TEXEL_BUFFER_BIT;
+    layer_private_create_info layer{layer_private_stype, &usage2, 0x5a5a5a5a5a5a5a5aull};
+    info.pNext = &layer;
+    VkBufferView view{};
+    assert(create(device, &info, &allocator, &view) == VK_SUCCESS && view);
+    assert(state.allocated == 1 && state.freed == 0);
+    destroy(device, view, &allocator);
+    assert(state.allocated == 1 && state.freed == 1 &&
+        state.callbacks_under_device_lock == 0);
+    assert(layer.sType == layer_private_stype && layer.pNext == &usage2 &&
+        layer.payload == 0x5a5a5a5a5a5a5a5aull && !usage2.pNext);
+
+    // A looping chain is refused before anything is allocated, including a
+    // loop that does not return to the first node.
+    layer_private_create_info loop_tail{layer_private_stype, nullptr, 0};
+    layer_private_create_info loop_head{layer_private_stype, &loop_tail, 0};
+    loop_tail.pNext = &loop_head;
+    layer.pNext = &loop_head;
+    view = reinterpret_cast<VkBufferView>(static_cast<uintptr_t>(1));
+    assert(create(device, &info, &allocator, &view) ==
+        VK_ERROR_FEATURE_NOT_PRESENT && !view);
+    layer.pNext = &layer;
+    assert(create(device, &info, &allocator, &view) ==
+        VK_ERROR_FEATURE_NOT_PRESENT && !view);
+    assert(state.allocated == 1 && state.freed == 1);
+    std::puts("PASS Vulkan buffer view pNext: unsupported structures skipped, loops refused, allocator balanced");
+}
+
 static void test_public_buffer_memory(PFN_vkGetInstanceProcAddr gipa,
     PFN_vkGetDeviceProcAddr gdpa, PFN_vkCreateDevice create_device_api,
     PFN_vkDestroyDevice destroy_device_api, VkInstance instance,
@@ -3330,8 +3403,10 @@ static void test_public_buffer_memory(PFN_vkGetInstanceProcAddr gipa,
     VkFormatProperties texel_format_properties{};
     get_format_properties(physical, VK_FORMAT_R8_UNORM, &texel_format_properties);
     assert(!texel_format_properties.bufferFeatures);
-    assert(!gdpa(device, "vkCreateBufferView") && !gdpa(device, "vkDestroyBufferView") &&
-        !gipa(instance, "vkCreateBufferView") && !gipa(instance, "vkDestroyBufferView"));
+    // Core 1.0 commands resolve even though no format offers texel buffers.
+    assert(gdpa(device, "vkCreateBufferView") && gdpa(device, "vkDestroyBufferView") &&
+        gipa(instance, "vkCreateBufferView") == gdpa(device, "vkCreateBufferView") &&
+        gipa(instance, "vkDestroyBufferView") == gdpa(device, "vkDestroyBufferView"));
 
     VkBufferCreateInfo buffer_info{};
     buffer_info.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
@@ -3440,6 +3515,8 @@ static void test_public_buffer_memory(PFN_vkGetInstanceProcAddr gipa,
     destroy_buffer_view(device, view_b, &view_allocator);
     assert(view_allocator_state.allocated == 2 && view_allocator_state.freed == 2 &&
         view_allocator_state.callbacks_under_device_lock == 0);
+    test_buffer_view_create_chain(device, view_info, create_buffer_view,
+        destroy_buffer_view);
     destroy_buffer(device, texel_buffer, nullptr);
     free_memory(device, texel_memory, nullptr);
     assert(api_resource_count && !api_resources[api_resource_count - 1].live);
@@ -4720,6 +4797,63 @@ static void test_shader_module_lifecycle(PFN_vkGetInstanceProcAddr gipa,
     std::puts("PASS Vulkan shader modules: device dispatch, SPIR-V byte ownership, create contract, allocator OOM/pairing, owner checks and device teardown");
 }
 
+static void test_sampler_create_chain(VkDevice device, VkSamplerCreateInfo info,
+    PFN_vkCreateSampler create, PFN_vkDestroySampler destroy)
+{
+    shader_module_allocator_state state{};
+    state.fail_at = UINT32_MAX;
+    VkAllocationCallbacks allocator{};
+    allocator.pUserData = &state;
+    allocator.pfnAllocation = shader_module_allocate;
+    allocator.pfnReallocation = shader_module_reallocate;
+    allocator.pfnFree = shader_module_free;
+
+    // An acyclic chain of structures the device does not support is skipped:
+    // one private to a layer, then one asking for min-reduction filtering,
+    // which needs an extension the device does not offer.
+    VkSamplerReductionModeCreateInfo reduction{};
+    reduction.sType = VK_STRUCTURE_TYPE_SAMPLER_REDUCTION_MODE_CREATE_INFO;
+    reduction.reductionMode = VK_SAMPLER_REDUCTION_MODE_MIN;
+    layer_private_create_info layer{layer_private_stype, nullptr, 0x5a5a5a5a5a5a5a5aull};
+    for (const void *second : {static_cast<const void *>(nullptr),
+            static_cast<const void *>(&reduction)}) {
+        layer.pNext = second;
+        info.pNext = &layer;
+        const unsigned allocated = state.allocation_count;
+        const unsigned freed = state.free_count;
+        VkSampler sampler{};
+        assert(create(device, &info, &allocator, &sampler) == VK_SUCCESS && sampler);
+        assert(state.allocation_count == allocated + 1 && state.free_count == freed);
+        destroy(device, sampler, &allocator);
+        assert(state.free_count == freed + 1);
+        assert(info.pNext == &layer && layer.sType == layer_private_stype &&
+            layer.pNext == second && layer.payload == 0x5a5a5a5a5a5a5a5aull);
+    }
+    assert_shader_module_allocations_released(state);
+
+    // Skipping does not weaken the checks on the sampler state itself.
+    info.pNext = &layer;
+    VkSamplerCreateInfo anisotropic = info;
+    anisotropic.anisotropyEnable = VK_TRUE;
+    anisotropic.maxAnisotropy = 4.0f;
+    const unsigned allocated = state.allocation_count;
+    VkSampler sampler = reinterpret_cast<VkSampler>(static_cast<uintptr_t>(1));
+    assert(create(device, &anisotropic, &allocator, &sampler) ==
+        VK_ERROR_FEATURE_NOT_PRESENT && !sampler);
+
+    // A looping chain is refused before anything is allocated, here with a
+    // loop that does not return to the first node.
+    layer_private_create_info loop_tail{layer_private_stype, nullptr, 0};
+    layer_private_create_info loop_head{layer_private_stype, &loop_tail, 0};
+    loop_tail.pNext = &loop_head;
+    layer.pNext = &loop_head;
+    sampler = reinterpret_cast<VkSampler>(static_cast<uintptr_t>(1));
+    assert(create(device, &info, &allocator, &sampler) ==
+        VK_ERROR_INITIALIZATION_FAILED && !sampler);
+    assert(state.allocation_count == allocated);
+    std::puts("PASS Vulkan sampler pNext: unsupported structures skipped, loops refused, allocator balanced");
+}
+
 static void test_sampler_lifecycle(PFN_vkGetInstanceProcAddr gipa,
     PFN_vkGetDeviceProcAddr gdpa, PFN_vkCreateDevice create_device_api,
     PFN_vkDestroyDevice destroy_device_api, VkInstance instance,
@@ -4732,6 +4866,12 @@ static void test_sampler_lifecycle(PFN_vkGetInstanceProcAddr gipa,
     assert(create && destroy &&
         gipa(instance, "vkCreateSampler") == gdpa(device, "vkCreateSampler") &&
         gipa(instance, "vkDestroySampler") == gdpa(device, "vkDestroySampler"));
+    const auto get_families = reinterpret_cast<PFN_vkGetPhysicalDeviceQueueFamilyProperties>(
+        gipa(instance, "vkGetPhysicalDeviceQueueFamilyProperties"));
+    uint32_t families = 1;
+    VkQueueFamilyProperties family{};
+    get_families(physical, &families, &family);
+    assert(families == 1 && (family.queueFlags & VK_QUEUE_GRAPHICS_BIT));
     const auto get_features = reinterpret_cast<PFN_vkGetPhysicalDeviceFeatures>(
         gipa(instance, "vkGetPhysicalDeviceFeatures"));
     VkPhysicalDeviceFeatures features{};
@@ -4763,11 +4903,13 @@ static void test_sampler_lifecycle(PFN_vkGetInstanceProcAddr gipa,
     assert(create(device, &invalid, nullptr, &sampler) == VK_ERROR_FEATURE_NOT_PRESENT && !sampler);
     invalid = info; invalid.addressModeU = VK_SAMPLER_ADDRESS_MODE_MIRROR_CLAMP_TO_EDGE;
     assert(create(device, &invalid, nullptr, &sampler) == VK_ERROR_FEATURE_NOT_PRESENT && !sampler);
-    invalid = info; invalid.mipLodBias = 0.25f;
+    invalid = info; invalid.mipLodBias = 2.25f; // beyond maxSamplerLodBias
     assert(create(device, &invalid, nullptr, &sampler) == VK_ERROR_INITIALIZATION_FAILED && !sampler);
     invalid = info; invalid.unnormalizedCoordinates = VK_TRUE;
     invalid.mipmapMode = VK_SAMPLER_MIPMAP_MODE_LINEAR;
     assert(create(device, &invalid, nullptr, &sampler) == VK_ERROR_INITIALIZATION_FAILED && !sampler);
+
+    test_sampler_create_chain(device, info, create, destroy);
 
     shader_module_allocator_state state{};
     state.fail_at = UINT32_MAX;
@@ -7892,6 +8034,8 @@ struct view_stress_state {
     VkAllocationCallbacks allocator;
     HANDLE start;
     std::atomic<unsigned> allocated{0}, freed{0}, locked{0};
+    std::atomic<unsigned> kept_count{0};
+    VkImageView kept[4000]{};
     bool probe_lock = false;
 };
 static VKAPI_ATTR void *VKAPI_CALL view_stress_allocate(void *ctx, size_t size,
@@ -7917,6 +8061,7 @@ static DWORD WINAPI view_stress_worker(void *ctx)
         VkImageView view{};
         assert(s->create(s->device, &s->info, &s->allocator, &view) == VK_SUCCESS && view);
         if (i % 2) s->destroy(s->device, view, nullptr);
+        else s->kept[s->kept_count++] = view;
     }
     return 0;
 }
@@ -7942,9 +8087,80 @@ static void test_concurrent_views(VkDevice device, VkImageViewCreateInfo info,
     CloseHandle(s.start);
     assert(s.allocated == 8000 && s.freed == 4000);
     s.probe_lock = true;
+    // The image goes first; its views stay valid until the application
+    // destroys them.
     destroy_image(device, image, nullptr);
+    assert(s.freed == 4000 && s.kept_count == 4000);
+    for (VkImageView view : s.kept) destroy(device, view, nullptr);
     assert(s.freed == s.allocated && s.locked == 0);
-    std::puts("PASS concurrent image views: 8000 allocations, mixed destruction and parent teardown");
+    std::puts("PASS concurrent image views: 8000 allocations, mixed destruction, image destroyed before 4000 views");
+}
+
+// View lifetimes on a graphics-capable profile, with a linear RGBA8 color
+// attachment that the format query reports as supported.
+static void test_graphics_view_lifetimes(PFN_vkGetInstanceProcAddr gipa,
+    PFN_vkGetDeviceProcAddr gdpa, PFN_vkCreateDevice create_device_api,
+    PFN_vkDestroyDevice destroy_device_api, VkInstance instance,
+    VkPhysicalDevice physical, const VkDeviceCreateInfo &device_info)
+{
+    fixture_graphics_capable = true;
+    buffer_api_mode = true;
+    api_resource_count = 0;
+    const auto get_families = reinterpret_cast<PFN_vkGetPhysicalDeviceQueueFamilyProperties>(
+        gipa(instance, "vkGetPhysicalDeviceQueueFamilyProperties"));
+    const auto get_format = reinterpret_cast<PFN_vkGetPhysicalDeviceFormatProperties>(
+        gipa(instance, "vkGetPhysicalDeviceFormatProperties"));
+    uint32_t families = 1;
+    VkQueueFamilyProperties family{};
+    get_families(physical, &families, &family);
+    assert(families == 1 && (family.queueFlags & VK_QUEUE_GRAPHICS_BIT));
+    VkFormatProperties features{};
+    get_format(physical, VK_FORMAT_R8G8B8A8_UNORM, &features);
+    assert(features.linearTilingFeatures & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT);
+    VkDevice device{};
+    assert(create_device_api(physical, &device_info, nullptr, &device) == VK_SUCCESS && device);
+#define DEVICE_PROC(variable, name) \
+    const auto variable = reinterpret_cast<PFN_##name>(gdpa(device, #name)); assert(variable)
+    DEVICE_PROC(create_image, vkCreateImage);
+    DEVICE_PROC(destroy_image, vkDestroyImage);
+    DEVICE_PROC(requirements_of, vkGetImageMemoryRequirements);
+    DEVICE_PROC(allocate_memory, vkAllocateMemory);
+    DEVICE_PROC(free_memory, vkFreeMemory);
+    DEVICE_PROC(bind_image, vkBindImageMemory);
+    DEVICE_PROC(create_view, vkCreateImageView);
+    DEVICE_PROC(destroy_view, vkDestroyImageView);
+#undef DEVICE_PROC
+    VkImageCreateInfo info{};
+    info.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+    info.imageType = VK_IMAGE_TYPE_2D;
+    info.format = VK_FORMAT_R8G8B8A8_UNORM;
+    info.extent = {32, 24, 1};
+    info.mipLevels = info.arrayLayers = 1;
+    info.samples = VK_SAMPLE_COUNT_1_BIT;
+    info.tiling = VK_IMAGE_TILING_LINEAR;
+    info.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+    info.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    VkImage image{};
+    assert(create_image(device, &info, nullptr, &image) == VK_SUCCESS && image);
+    VkMemoryRequirements requirements{};
+    requirements_of(device, image, &requirements);
+    VkMemoryAllocateInfo allocation{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, nullptr,
+        requirements.size, 0};
+    VkDeviceMemory memory{};
+    assert(allocate_memory(device, &allocation, nullptr, &memory) == VK_SUCCESS);
+    assert(bind_image(device, image, memory, 0) == VK_SUCCESS);
+    VkImageViewCreateInfo view_info{};
+    view_info.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+    view_info.image = image;
+    view_info.viewType = VK_IMAGE_VIEW_TYPE_2D;
+    view_info.format = info.format;
+    view_info.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    // Views outlive their image and keep their creation allocator.
+    test_concurrent_views(device, view_info, create_view, destroy_view, destroy_image, image);
+    free_memory(device, memory, nullptr);
+    destroy_device_api(device, nullptr);
+    buffer_api_mode = false;
+    fixture_graphics_capable = false;
 }
 
 static void test_host_copy_capability_queries(VkPhysicalDevice physical)
@@ -8292,12 +8508,11 @@ static void test_public_linear_images(PFN_vkGetInstanceProcAddr gipa,
         VK_ERROR_OUT_OF_HOST_MEMORY && !failed_view);
     device_allocation_fail_countdown = -1;
 
-    // Image destruction retires its child views using their creation allocator.
-    test_concurrent_views(device, view_info, create_image_view, destroy_image_view,
-        destroy_image, view_compatible_image);
+    destroy_image_view(device, image_view, &image_allocator);
+    destroy_image(device, view_compatible_image, nullptr);
     free_memory(device, view_memory, nullptr);
     assert(image_allocator_state.allocated == image_allocator_state.freed + 1);
-    std::puts("PASS public vkCreateImageView: sampled fixture image, dispatch, ownership, type/format/range validation, OOM and parent image teardown");
+    std::puts("PASS public vkCreateImageView: sampled fixture image, dispatch, ownership, type/format/range validation and OOM");
     image_info.usage &= ~VK_IMAGE_USAGE_SAMPLED_BIT;
     device_allocation_fail_countdown = 0;
     VkImage failed_image{};
@@ -12591,8 +12806,12 @@ int main()
         instance, physical, device_info);
     test_shader_module_lifecycle(gipa, gdpa, create_device_api, destroy_device_for_memory,
         instance, physical, device_info);
+    test_graphics_view_lifetimes(gipa, gdpa, create_device_api, destroy_device_for_memory,
+        instance, physical, device_info);
+    fixture_graphics_capable = true;
     test_sampler_lifecycle(gipa, gdpa, create_device_api, destroy_device_for_memory,
         instance, physical, device_info);
+    fixture_graphics_capable = false;
     test_shader_module_device_allocator_inheritance(gdpa, create_device_api,
         destroy_device_for_memory, physical, device_info);
     test_shader_module_instance_allocator_inheritance(gipa, create_device_api,

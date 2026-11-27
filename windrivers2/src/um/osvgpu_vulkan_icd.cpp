@@ -1553,9 +1553,7 @@ static constexpr uint32_t max_interface = 7;
 static constexpr VkDeviceSize osvgpu_memory_heap_bytes = 1ull << 30;
 static constexpr VkDeviceSize osvgpu_page_bytes = 4096;
 static constexpr uint32_t osvgpu_max_memory_allocations = 4096;
-#ifdef OSVGPU_WDDM_FIXTURE
 static constexpr uint32_t osvgpu_max_sampler_allocations = 4000;
-#endif
 static constexpr uint8_t osvgpu_pipeline_cache_uuid[VK_UUID_SIZE] = {
     0x6f, 0x73, 0x76, 0x67, 0x70, 0x75, 0x2d, 0x76,
     0x6b, 0x2d, 0x63, 0x61, 0x63, 0x68, 0x65, 0x01
@@ -3250,8 +3248,9 @@ static VKAPI_ATTR void VKAPI_CALL get_properties(VkPhysicalDevice physical, VkPh
         std::strcpy(out->deviceName, graphics ? "Open Source vGPU (NVIDIA RTX 6000 Ada, SPIR-V graphics)" :
             "Open Source vGPU (NVIDIA RTX 6000 Ada, transfer only)");
         out->limits.maxMemoryAllocationCount = osvgpu_max_memory_allocations;
-#ifdef OSVGPU_WDDM_FIXTURE
         out->limits.maxSamplerAllocationCount = osvgpu_max_sampler_allocations;
+        out->limits.maxSamplerLodBias = 2.0f; /* osvgpu_max_sampler_lod_bias */
+#ifdef OSVGPU_WDDM_FIXTURE
         out->limits.maxTexelBufferElements = osvgpu_wddm_max_buffer_bytes;
         out->limits.minTexelBufferOffsetAlignment = 4;
 #endif
@@ -4006,11 +4005,15 @@ static bool event_destroy_allocator_valid(bool has_explicit_allocator,
 
 static bool valid_shader_module_allocator(const VkAllocationCallbacks *allocator);
 
-#ifdef OSVGPU_WDDM_FIXTURE
+// Largest accepted |mipLodBias|; the Vulkan required limit.
+static constexpr float osvgpu_max_sampler_lod_bias = 2.0f;
+
+#include "vulkan/create_chain.inc"
+
 static bool sampler_info_valid(const VkSamplerCreateInfo *info)
 {
     if (!info || info->sType != VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO ||
-        info->pNext || info->flags ||
+        !skip_create_info_chain(info->pNext) || info->flags ||
         info->magFilter < VK_FILTER_NEAREST || info->magFilter > VK_FILTER_LINEAR ||
         info->minFilter < VK_FILTER_NEAREST || info->minFilter > VK_FILTER_LINEAR ||
         (info->mipmapMode != VK_SAMPLER_MIPMAP_MODE_NEAREST &&
@@ -4032,8 +4035,9 @@ static bool sampler_info_valid(const VkSamplerCreateInfo *info)
         (info->compareEnable != VK_FALSE && info->compareEnable != VK_TRUE) ||
         (info->unnormalizedCoordinates != VK_FALSE &&
             info->unnormalizedCoordinates != VK_TRUE) ||
-        info->minLod > info->maxLod || info->mipLodBias != 0.0f ||
-        info->mipLodBias != info->mipLodBias ||
+        info->minLod > info->maxLod || info->mipLodBias != info->mipLodBias ||
+        info->mipLodBias > osvgpu_max_sampler_lod_bias ||
+        info->mipLodBias < -osvgpu_max_sampler_lod_bias ||
         info->minLod != info->minLod || info->maxLod != info->maxLod ||
         (info->anisotropyEnable && (info->maxAnisotropy < 1.0f ||
             info->maxAnisotropy != info->maxAnisotropy)) ||
@@ -4064,16 +4068,17 @@ static VKAPI_ATTR VkResult VKAPI_CALL create_sampler(VkDevice device,
     *out = VK_NULL_HANDLE;
     if (!device || !sampler_info_valid(info) || !event_allocator_valid(allocator))
         return VK_ERROR_INITIALIZATION_FAILED;
-    // The fixture reports samplerAnisotropy as false and performs transfer-only
-    // submissions. Keep the state object useful to descriptor plumbing without
-    // advertising or accepting GPU sampling capabilities it does not implement.
+    // samplerAnisotropy is not supported and VK_KHR_sampler_mirror_clamp_to_edge
+    // is not offered. A sampler is retained host state; no queue samples yet.
     if (info->anisotropyEnable ||
         info->addressModeU == VK_SAMPLER_ADDRESS_MODE_MIRROR_CLAMP_TO_EDGE ||
         info->addressModeV == VK_SAMPLER_ADDRESS_MODE_MIRROR_CLAMP_TO_EDGE ||
         info->addressModeW == VK_SAMPLER_ADDRESS_MODE_MIRROR_CLAMP_TO_EDGE)
         return VK_ERROR_FEATURE_NOT_PRESENT;
     const VkAllocationCallbacks callbacks = effective_event_allocator(device, allocator);
-    if (!event_allocator_valid(&callbacks)) return VK_ERROR_INITIALIZATION_FAILED;
+    // An empty record selects the default host allocator.
+    if (callbacks.pfnAllocation && !event_allocator_valid(&callbacks))
+        return VK_ERROR_INITIALIZATION_FAILED;
     auto *sampler = allocate_vulkan_object<VkSampler_T>(callbacks.pfnAllocation ?
         &callbacks : nullptr, VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
     if (!sampler) return VK_ERROR_OUT_OF_HOST_MEMORY;
@@ -4117,7 +4122,6 @@ static VKAPI_ATTR void VKAPI_CALL destroy_sampler(VkDevice device,
     free_vulkan_object(found, found->allocator);
 }
 
-#endif
 static bool shader_module_allocator_compatible(bool allocator_explicit,
     const VkAllocationCallbacks *provided)
 {
@@ -7459,15 +7463,18 @@ static VKAPI_ATTR VkResult VKAPI_CALL create_buffer(VkDevice device,
     return VK_SUCCESS;
 }
 
-#ifdef OSVGPU_WDDM_FIXTURE
-extern "C" VKAPI_ATTR VkResult VKAPI_CALL osvgpu_vulkan_fixture_create_buffer_view(VkDevice device,
+// No format reports a texel-buffer feature in the production profile and
+// vkCreateBuffer refuses texel-buffer usage there, so creation only succeeds in
+// the fixture. The entry points are core 1.0 and always resolve.
+static VKAPI_ATTR VkResult VKAPI_CALL create_buffer_view(VkDevice device,
     const VkBufferViewCreateInfo *info, const VkAllocationCallbacks *allocator,
     VkBufferView *out)
 {
     if (!out) return VK_ERROR_INITIALIZATION_FAILED;
     *out = VK_NULL_HANDLE;
     if (!device || !info || info->sType != VK_STRUCTURE_TYPE_BUFFER_VIEW_CREATE_INFO ||
-        info->pNext || info->flags || !valid_pipeline_cache_allocator(allocator) ||
+        !skip_create_info_chain(info->pNext) || info->flags ||
+        !valid_pipeline_cache_allocator(allocator) ||
         !info->buffer || info->buffer->owner != device || !info->buffer->live ||
         !info->buffer->memory || info->buffer->memory->freed ||
         !(info->buffer->usage & VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT) ||
@@ -7503,7 +7510,7 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL osvgpu_vulkan_fixture_create_buffer_vi
     return VK_SUCCESS;
 }
 
-extern "C" VKAPI_ATTR void VKAPI_CALL osvgpu_vulkan_fixture_destroy_buffer_view(VkDevice device,
+static VKAPI_ATTR void VKAPI_CALL destroy_buffer_view(VkDevice device,
     VkBufferView view, const VkAllocationCallbacks *allocator)
 {
     if (!device || !view || !valid_pipeline_cache_allocator(allocator)) return;
@@ -7523,6 +7530,16 @@ extern "C" VKAPI_ATTR void VKAPI_CALL osvgpu_vulkan_fixture_destroy_buffer_view(
         debug_utils_handle_key(view));
     free_vulkan_object(view, view->allocator);
 }
+
+#ifdef OSVGPU_WDDM_FIXTURE
+extern "C" VKAPI_ATTR VkResult VKAPI_CALL osvgpu_vulkan_fixture_create_buffer_view(VkDevice device,
+    const VkBufferViewCreateInfo *info, const VkAllocationCallbacks *allocator,
+    VkBufferView *out)
+{ return create_buffer_view(device, info, allocator, out); }
+
+extern "C" VKAPI_ATTR void VKAPI_CALL osvgpu_vulkan_fixture_destroy_buffer_view(VkDevice device,
+    VkBufferView view, const VkAllocationCallbacks *allocator)
+{ destroy_buffer_view(device, view, allocator); }
 #endif
 
 static VKAPI_ATTR void VKAPI_CALL get_buffer_memory_requirements(VkDevice device,
@@ -7539,12 +7556,19 @@ static VKAPI_ATTR void VKAPI_CALL get_buffer_memory_requirements(VkDevice device
     out->memoryTypeBits = 1u;
 }
 
+#include "vulkan/image_objects.inc"
+
 static VKAPI_ATTR VkResult VKAPI_CALL create_image(VkDevice device,
     const VkImageCreateInfo *info, const VkAllocationCallbacks *allocator, VkImage *out)
 {
     if (!out) return VK_ERROR_INITIALIZATION_FAILED;
     *out = VK_NULL_HANDLE;
     VkDeviceSize size = 0, rounded = 0;
+    VkImageCreateInfo normalized{};
+    if (info) {
+        normalized = normalized_image_create_info(*info);
+        info = &normalized;
+    }
     const auto graphics_extent = graphics_max_extent(graphics_enabled(device) &&
         device->transfer->backend.spirv_extended);
     const bool rgba8 = graphics_enabled(device) && info &&
@@ -7555,6 +7579,10 @@ static VKAPI_ATTR VkResult VKAPI_CALL create_image(VkDevice device,
         info->extent.height && info->extent.height <= graphics_extent.height && info->extent.depth == 1 &&
         info->mipLevels == 1 && info->arrayLayers == 1 && info->samples == VK_SAMPLE_COUNT_1_BIT &&
         info->sharingMode == VK_SHARING_MODE_EXCLUSIVE && info->initialLayout == VK_IMAGE_LAYOUT_UNDEFINED;
+    // Transfer images keep requiring maintenance1 although the format query
+    // reports them without it. Transfer copies of some narrow shapes stop the
+    // guest on the released miniport, and no adapter capability reports a
+    // fixed encoder yet. Lift this together with such a capability.
     if (!device || (!rgba8 && (!device->maintenance1_enabled ||
         !supported_linear_image_create_info(info))) || !valid_object_allocator(allocator))
         return VK_ERROR_FEATURE_NOT_PRESENT;
@@ -8793,15 +8821,8 @@ static void finish_destroy_image(VkDevice device, VkImage image)
         ReleaseSRWLockExclusive(&device->sync_lock);
         return;
     }
-    VkImageView views = image->views;
-    image->views = nullptr;
+    orphan_image_views(image);
     ReleaseSRWLockExclusive(&device->sync_lock);
-    while (views) {
-        VkImageView next = views->next;
-        views->image = nullptr;
-        destroy_image_view(device, views, nullptr);
-        views = next;
-    }
     unlink_image(device, image);
     if (image->storage) {
         VkDeviceMemory memory = image->memory;
@@ -12730,7 +12751,12 @@ static VKAPI_ATTR void VKAPI_CALL destroy_device(VkDevice device,
         pipelines = pipeline->next;
         release_pipeline(pipeline);
     }
-    while (device->images) destroy_image(device, device->images, nullptr);
+    while (device->images) {
+        // Views the application leaked together with their image.
+        while (device->images->views)
+            destroy_image_view(device, device->images->views, nullptr);
+        destroy_image(device, device->images, nullptr);
+    }
     AcquireSRWLockExclusive(&device->sync_lock);
     VkFence fence = device->fences;
     device->fences = nullptr;
@@ -13477,12 +13503,14 @@ static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL get_device_proc_addr(
 #endif
     if (!std::strcmp(name, "vkCreateShaderModule"))
         return reinterpret_cast<PFN_vkVoidFunction>(create_shader_module);
-#ifdef OSVGPU_WDDM_FIXTURE
     if (!std::strcmp(name, "vkCreateSampler"))
         return reinterpret_cast<PFN_vkVoidFunction>(create_sampler);
     if (!std::strcmp(name, "vkDestroySampler"))
         return reinterpret_cast<PFN_vkVoidFunction>(destroy_sampler);
-#endif
+    if (!std::strcmp(name, "vkCreateBufferView"))
+        return reinterpret_cast<PFN_vkVoidFunction>(create_buffer_view);
+    if (!std::strcmp(name, "vkDestroyBufferView"))
+        return reinterpret_cast<PFN_vkVoidFunction>(destroy_buffer_view);
     if (!std::strcmp(name, "vkDestroyShaderModule"))
         return reinterpret_cast<PFN_vkVoidFunction>(destroy_shader_module);
     if (!std::strcmp(name, "vkCreateEvent"))
@@ -13790,10 +13818,10 @@ vk_icdGetInstanceProcAddr(VkInstance instance, const char *name)
 #endif
     PROC(vkCreateShaderModule, create_shader_module);
     PROC(vkDestroyShaderModule, destroy_shader_module);
-#ifdef OSVGPU_WDDM_FIXTURE
     PROC(vkCreateSampler, create_sampler);
     PROC(vkDestroySampler, destroy_sampler);
-#endif
+    PROC(vkCreateBufferView, create_buffer_view);
+    PROC(vkDestroyBufferView, destroy_buffer_view);
     PROC(vkCreateEvent, create_event);
     PROC(vkDestroyEvent, destroy_event);
     PROC(vkGetEventStatus, get_event_status);
