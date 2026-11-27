@@ -27,12 +27,12 @@ Set 2026-11-27.
 - Each function is tracked separately. A row moves to a passing status only with evidence of its class (offline fixture, or native on a round child); gaps stay open.
 - Native tests run on the lane's own slot only, always from a cold boot (`PLAN6.md`).
 
-## Status (2026-11-27 20:20)
+## Status (2026-11-27 20:50)
 
-Checklist (`windrivers2/nvos/catalog.json`, 804 `vk*` commands): Native pass 400, Offline pass 4, Blocked 177, Unassessed 223. About half of the Native passes are verified absence (the command is proven not exposed), not implementations.
+Checklist (`windrivers2/nvos/catalog.json`, 804 `vk*` commands): Native pass 402, Offline pass 4, Blocked 175, Unassessed 223. About half of the Native passes are verified absence (the command is proven not exposed), not implementations.
 
-- Merged: graphics queue on a capable miniport (triangle, indexed draws, ordered color attachments, uniform buffers, push constants), device memory and buffer copies, images, samplers and views, events and query pools, the SPIR-V compiler resource stack, the registry-driven sweep of unsupported commands (242 names), trial-package tooling.
-- Approved, merging: scheduler stall recovery (F02-12b), then the Vulkan compute queue (F02-09h).
-- Open blockers and owners: swapchain and present (F03); copy shapes on the released miniport (F04); device reports Vulkan 1.0, so core 1.1+ names stay blocked (F05, preview queued; multiview and layered attachments missing); depth, instancing, raster state (F01, G01).
+- Merged: graphics queue on a capable miniport (triangle, indexed draws, ordered color attachments, uniform buffers, push constants), the Vulkan compute queue behind its default-off switch (one pinned shader, 1x1x1 dispatch), scheduler stall recovery, device memory and buffer copies, images, samplers and views, events and query pools, the SPIR-V compiler resource stack, the registry-driven sweep of unsupported commands (242 names), trial-package tooling.
+- Open blockers and owners: wider compute dispatch and general compute shaders (F02, rejected once, rework pending); swapchain and present (F03); copy shapes on the released miniport (F04); device reports Vulkan 1.0, so core 1.1+ names stay blocked (F05, preview queued; multiview and layered attachments missing); depth, instancing, raster state (F01, G01).
+- Operational blocker: since about 20:10 new fixer sessions cannot write to the workspace (session runtime mode `auto`); fixer work is paused until access is restored.
 - Not reachable on this device: about 150 commands for other vendors' hardware, ray tracing and video decode/encode. They can only be recorded as verified absent.
 - Queue, reviews and per-command inventory: `tmp/qualification-queue/goal3/` and `tmp/runs/COORD/goal3/` (`STATE.md`, `inventory-all.md`).
