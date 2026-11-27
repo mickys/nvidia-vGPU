@@ -68,6 +68,52 @@ struct osvgpu_spirv_graphics {
     struct osvgpu_compiled_program vertex, fragment;
     uint32_t vertex_inputs, vertex_outputs, fragment_inputs;
 };
+/* Per-stage C997 slots. Uniform descriptors and push bytes are bound at
+ * offset zero of their respective slot. [offset, offset + bytes) bounds
+ * all reads conservatively, including loads the optimizer can remove. */
+#define OSVGPU_SPIRV_GRAPHICS_CBUFS 14u
+struct osvgpu_spirv_cbuf {
+    uint32_t set, binding, offset, bytes;
+    uint32_t push_constant;
+};
+#define OSVGPU_SPIRV_DRAW_CBUF 13u
+#define OSVGPU_SPIRV_VERTEX_INDEX 1u
+#define OSVGPU_SPIRV_INSTANCE_INDEX 2u
+#define OSVGPU_SPIRV_INPUT_FLOAT 1u
+#define OSVGPU_SPIRV_INPUT_SINT 2u
+#define OSVGPU_SPIRV_INPUT_UINT 3u
+struct osvgpu_spirv_input {
+    uint8_t components, format; /* Each component occupies 32 bits. */
+};
+struct osvgpu_spirv_resources {
+    struct osvgpu_spirv_cbuf slot[OSVGPU_SPIRV_GRAPHICS_CBUFS];
+    struct osvgpu_spirv_input inputs[16];
+    /* Nonzero mask reserves slot 13 for two little-endian dwords. Dword 0
+     * is firstVertex or the bit pattern of vertexOffset (indexed). Dword 1
+     * is firstInstance. Hardware must supply draw-relative VertexIndex
+     * (raw index for indexed draws) and zero-based InstanceIndex. */
+    uint32_t draw_ids;
+};
+struct osvgpu_spirv_graphics_resources {
+    struct osvgpu_spirv_graphics graphics;
+    struct osvgpu_spirv_resources vertex, fragment;
+};
+/* The program's srv_mask and sampler_mask identify populated slots.
+ * Fragment TIC indices are 128 + image slot and TSC indices are 16 +
+ * sampler slot. A combined descriptor appears in both arrays. */
+#define OSVGPU_SPIRV_IMAGE_SLOTS 128u
+#define OSVGPU_SPIRV_SAMPLER_SLOTS 16u
+struct osvgpu_spirv_descriptor {
+    uint32_t set, binding;
+};
+struct osvgpu_spirv_sampled_resources {
+    struct osvgpu_spirv_descriptor images[OSVGPU_SPIRV_IMAGE_SLOTS];
+    struct osvgpu_spirv_descriptor samplers[OSVGPU_SPIRV_SAMPLER_SLOTS];
+};
+struct osvgpu_spirv_graphics_sampled {
+    struct osvgpu_spirv_graphics_resources resources;
+    struct osvgpu_spirv_sampled_resources fragment;
+};
 /* Private compute result. Initialize program.size/abi and zero the rest.
  * The dispatcher must validate a writable GPU mapping of at least
  * storage_min_bytes, with a 4-byte-aligned base and no address overflow.
@@ -79,6 +125,26 @@ struct osvgpu_spirv_compute {
     uint32_t storage_set, storage_binding, storage_offset, storage_min_bytes;
     uint32_t address_cb, address_cb_offset;
     uint32_t shared_bytes, call_stack_bytes_per_warp, control_barriers;
+};
+#define OSVGPU_SPIRV_COMPUTE_PROFILE_ABI 1u
+#define OSVGPU_SPIRV_COMPUTE_STORAGE_SLOTS 16u
+#define OSVGPU_SPIRV_COMPUTE_ACCESSES 64u
+#define OSVGPU_SPIRV_COMPUTE_READ 1u
+#define OSVGPU_SPIRV_COMPUTE_WRITE 2u
+#define OSVGPU_SPIRV_COMPUTE_DYNAMIC_ADDRESS 1u
+#define OSVGPU_SPIRV_COMPUTE_GROUP_COUNT_OFFSET 128u
+
+struct osvgpu_spirv_storage_access {
+    uint32_t slot, access, offset, bytes, stride;
+};
+
+struct osvgpu_spirv_compute_profile {
+    uint32_t size, abi;
+    struct osvgpu_spirv_compute native;
+    struct osvgpu_spirv_resources constants;
+    uint32_t storage_count, access_count, flags, reads_num_workgroups;
+    struct osvgpu_spirv_descriptor storage[OSVGPU_SPIRV_COMPUTE_STORAGE_SLOTS];
+    struct osvgpu_spirv_storage_access accesses[OSVGPU_SPIRV_COMPUTE_ACCESSES];
 };
 typedef int (*osvgpu_compiler_compile_fn)(const struct osvgpu_compile_request *,
     struct osvgpu_compiled_program *, char *, uint32_t);
@@ -119,8 +185,26 @@ OSVGPU_COMPILER_API int osvgpu_compiler_compile_spirv(const struct osvgpu_spirv_
 OSVGPU_COMPILER_API int osvgpu_compiler_compile_spirv_graphics(
     const struct osvgpu_spirv_request *vertex, const struct osvgpu_spirv_request *fragment,
     struct osvgpu_spirv_graphics *, char *, uint32_t);
+/* Resource-aware pair. Initialize graphics as for the original pair.
+ * Each stage's cb_mask indexes its slot array and includes the draw-ID
+ * slot if draw_ids is nonzero. Zero bytes means no application resource.
+ * Set and binding are Vulkan descriptor coordinates, independent of the slot.
+ * Push constants have push_constant == 1 and ignore set and binding. */
+OSVGPU_COMPILER_API int osvgpu_compiler_compile_spirv_graphics_resources(
+    const struct osvgpu_spirv_request *, const struct osvgpu_spirv_request *,
+    struct osvgpu_spirv_graphics_resources *, char *, uint32_t);
+/* Resource-aware pair with fragment Texture2D sampling. Initialize
+ * resources.graphics as for the original pair. */
+OSVGPU_COMPILER_API int osvgpu_compiler_compile_spirv_graphics_sampled(
+    const struct osvgpu_spirv_request *, const struct osvgpu_spirv_request *,
+    struct osvgpu_spirv_graphics_sampled *, char *, uint32_t);
 /* Compile a single-invocation SPIR-V 1.0 shader with one scalar uint32
  * storage-buffer store. Uses the existing program ownership contract. */
+/* Initialize size/abi and native.program.size/abi. See the compute profile
+ * specification before consuming the returned code or metadata. */
+OSVGPU_COMPILER_API int osvgpu_compiler_compile_spirv_compute_profile(
+    const struct osvgpu_spirv_request *, struct osvgpu_spirv_compute_profile *,
+    char *, uint32_t);
 OSVGPU_COMPILER_API int osvgpu_compiler_compile_spirv_compute(
     const struct osvgpu_spirv_request *, struct osvgpu_spirv_compute *,
     char *, uint32_t);

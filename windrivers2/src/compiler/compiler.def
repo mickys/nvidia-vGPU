@@ -8,3 +8,6 @@ EXPORTS
     osvgpu_compiler_compile_spirv_graphics @6
     osvgpu_compiler_compile_spirv_compute @7
     osvgpu_compiler_compile_spirv_physical_store @8
+    osvgpu_compiler_compile_spirv_graphics_resources @9
+    osvgpu_compiler_compile_spirv_graphics_sampled @10
+    osvgpu_compiler_compile_spirv_compute_profile @11

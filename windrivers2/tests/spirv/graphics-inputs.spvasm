@@ -1,0 +1,63 @@
+; SPIR-V 1.0 vertex shader using mixed component widths and both draw IDs.
+OpCapability Shader
+OpMemoryModel Logical GLSL450
+OpEntryPoint Vertex %main "draw" %in2 %in3 %in4 %sint %uints %vid %iid %pos
+OpDecorate %in2 Location 0
+OpDecorate %in3 Location 1
+OpDecorate %in4 Location 2
+OpDecorate %sint Location 3
+OpDecorate %uints Location 4
+OpDecorate %vid BuiltIn VertexIndex
+OpDecorate %iid BuiltIn InstanceIndex
+OpDecorate %pos BuiltIn Position
+%void = OpTypeVoid
+%fn = OpTypeFunction %void
+%float = OpTypeFloat 32
+%i32 = OpTypeInt 32 1
+%u32 = OpTypeInt 32 0
+%vec2 = OpTypeVector %float 2
+%vec3 = OpTypeVector %float 3
+%vec4 = OpTypeVector %float 4
+%uvec4 = OpTypeVector %u32 4
+%p2 = OpTypePointer Input %vec2
+%p3 = OpTypePointer Input %vec3
+%p4 = OpTypePointer Input %vec4
+%pi = OpTypePointer Input %i32
+%pu4 = OpTypePointer Input %uvec4
+%pout = OpTypePointer Output %vec4
+%in2 = OpVariable %p2 Input
+%in3 = OpVariable %p3 Input
+%in4 = OpVariable %p4 Input
+%sint = OpVariable %pi Input
+%uints = OpVariable %pu4 Input
+%vid = OpVariable %pi Input
+%iid = OpVariable %pi Input
+%pos = OpVariable %pout Output
+%main = OpFunction %void None %fn
+%label = OpLabel
+%a = OpLoad %vec2 %in2
+%b = OpLoad %vec3 %in3
+%c = OpLoad %vec4 %in4
+%d = OpLoad %i32 %sint
+%e = OpLoad %uvec4 %uints
+%v = OpLoad %i32 %vid
+%i = OpLoad %i32 %iid
+%ax = OpCompositeExtract %float %a 0
+%ay = OpCompositeExtract %float %a 1
+%bx = OpCompositeExtract %float %b 0
+%by = OpCompositeExtract %float %b 1
+%bz = OpCompositeExtract %float %b 2
+%df = OpConvertSToF %float %d
+%vf = OpConvertSToF %float %v
+%inf = OpConvertSToF %float %i
+%ef = OpConvertUToF %vec4 %e
+%x = OpFAdd %float %ax %bx
+%y = OpFAdd %float %ay %by
+%z = OpFAdd %float %bz %vf
+%w = OpFAdd %float %df %inf
+%p = OpCompositeConstruct %vec4 %x %y %z %w
+%q = OpFAdd %vec4 %p %c
+%r = OpFAdd %vec4 %q %ef
+OpStore %pos %r
+OpReturn
+OpFunctionEnd

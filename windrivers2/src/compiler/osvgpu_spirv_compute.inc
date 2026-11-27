@@ -157,7 +157,7 @@ OSVGPU_COMPILER_API int osvgpu_compiler_compile_spirv_compute(
 
     const char *reason = NULL;
     status = compile_native(in->code, in->dwords, name, OSVGPU_SHADER_COMPUTE, 0, false, NULL,
-        &result.program, NULL, NULL, &reason, &result, false);
+        &result.program, NULL, NULL, &reason, &result, false, NULL, NULL, NULL);
     if (status)
         return fail(error, error_bytes, status, reason ? reason : "SPIR-V compute compilation failed");
     *out = result;
@@ -190,11 +190,51 @@ OSVGPU_COMPILER_API int osvgpu_compiler_compile_spirv_physical_store(
     const char *reason = NULL;
     const int status = compile_native(in->code, in->dwords, name,
         OSVGPU_SHADER_COMPUTE, 0, false, NULL, &result.program, NULL, NULL,
-        &reason, &result, true);
+        &reason, &result, true, NULL, NULL, NULL);
     if (status)
         return fail(error, error_bytes, status,
             reason ? reason : "Physical store compilation failed");
     *out = result.program;
+    if (error && error_bytes) error[0] = 0;
+    return 0;
+}
+
+OSVGPU_COMPILER_API int osvgpu_compiler_compile_spirv_compute_profile(
+    const struct osvgpu_spirv_request *in, struct osvgpu_spirv_compute_profile *out,
+    char *error, uint32_t error_bytes)
+{
+    if (!in || !out || in->size != sizeof(*in) || in->abi != OSVGPU_SPIRV_ABI ||
+        out->size != sizeof(*out) || out->abi != OSVGPU_SPIRV_COMPUTE_PROFILE_ABI ||
+        out->native.program.size != sizeof(out->native.program) ||
+        out->native.program.abi != OSVGPU_COMPILER_ABI || out->native.program.code ||
+        !in->code || (uintptr_t)in->code % sizeof(*in->code) ||
+        in->dwords < 5 || !in->entry || !in->entry_bytes ||
+        in->entry_bytes > SPV_MAX_NAME || memchr(in->entry, 0, in->entry_bytes))
+        return fail(error, error_bytes, OSVGPU_COMPILE_INVALID, "Invalid compute profile request");
+
+    struct osvgpu_spirv_compute_profile result = {
+        .size = sizeof(result), .abi = OSVGPU_SPIRV_COMPUTE_PROFILE_ABI,
+        .native.program = {.size = sizeof(result.native.program), .abi = OSVGPU_COMPILER_ABI},
+    };
+    *out = result;
+    if (in->sm != 89 || in->stage != OSVGPU_SPIRV_COMPUTE || in->dwords > SPV_MAX_WORDS)
+        return fail(error, error_bytes, OSVGPU_COMPILE_UNSUPPORTED,
+            "Unsupported compute stage, target or size");
+    char name[SPV_MAX_NAME + 1] = {0};
+    memcpy(name, in->entry, in->entry_bytes);
+    uint32_t inputs, outputs;
+    int status = validate_direct_spirv(in, name, &inputs, &outputs, &result.constants,
+        false, NULL, &result);
+    if (status)
+        return fail(error, error_bytes, status, "SPIR-V outside the compute resource profile");
+
+    const char *reason = NULL;
+    status = compile_native(in->code, in->dwords, name, OSVGPU_SHADER_COMPUTE, 0, false, NULL,
+        &result.native.program, NULL, NULL, &reason, &result.native, false, &result.constants,
+        NULL, &result);
+    if (status)
+        return fail(error, error_bytes, status, reason ? reason : "Compute profile compilation failed");
+    *out = result;
     if (error && error_bytes) error[0] = 0;
     return 0;
 }

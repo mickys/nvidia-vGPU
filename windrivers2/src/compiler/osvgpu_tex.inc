@@ -4,6 +4,8 @@
 struct osvgpu_texture_usage {
     uint32_t resources[4], buffers[4], arrays[4], cubes[4];
     uint32_t samplers;
+    struct osvgpu_spirv_sampled_resources *sampled;
+    unsigned image_count, sampler_count;
     bool invalid, allow_buffers, allow_array_sample, allow_cube_sample, require_scene_pairs;
 };
 
@@ -61,6 +63,23 @@ static bool osvgpu_sample_xyz_supported(nir_builder *b, const nir_tex_instr *tex
            tex->src[coord].src.ssa->bit_size == 32;
 }
 
+static unsigned osvgpu_texture_slot(const nir_variable *var,
+    struct osvgpu_spirv_descriptor *slots, unsigned *count, unsigned capacity)
+{
+    unsigned slot;
+    for (slot = 0; slot < *count; slot++)
+        if (slots[slot].set == var->data.descriptor_set &&
+            slots[slot].binding == var->data.binding)
+            return slot;
+    if (slot < capacity) {
+        slots[slot] = (struct osvgpu_spirv_descriptor){
+            var->data.descriptor_set, var->data.binding,
+        };
+        ++*count;
+    }
+    return slot;
+}
+
 static bool osvgpu_lower_texture(nir_builder *b,nir_instr *instr,void *data)
 {
     struct osvgpu_texture_usage *usage=data;
@@ -90,11 +109,31 @@ static bool osvgpu_lower_texture(nir_builder *b,nir_instr *instr,void *data)
     }
     nir_variable *tv=nir_deref_instr_get_variable(td);
     nir_variable *sv=sd?nir_deref_instr_get_variable(sd):NULL;
-    if(tv->data.descriptor_set!=1 || tv->data.binding>=128 ||
-       (sv && (sv->data.descriptor_set!=2 || sv->data.binding>=16))){
-        usage->invalid=true;return false;
+    unsigned t, s;
+    if (usage->sampled) {
+        if (!sv || buffer || cube || tex->is_array ||
+            b->shader->info.stage != MESA_SHADER_FRAGMENT ||
+            (tex->op != nir_texop_tex && tex->op != nir_texop_txl)) {
+            usage->invalid = true;
+            return false;
+        }
+        t = osvgpu_texture_slot(tv, usage->sampled->images, &usage->image_count,
+            OSVGPU_SPIRV_IMAGE_SLOTS);
+        s = osvgpu_texture_slot(sv, usage->sampled->samplers, &usage->sampler_count,
+            OSVGPU_SPIRV_SAMPLER_SLOTS);
+        if (t >= OSVGPU_SPIRV_IMAGE_SLOTS || s >= OSVGPU_SPIRV_SAMPLER_SLOTS) {
+            usage->invalid = true;
+            return false;
+        }
+    } else {
+        if (tv->data.descriptor_set != 1 || tv->data.binding >= 128 ||
+            (sv && (sv->data.descriptor_set != 2 || sv->data.binding >= 16))) {
+            usage->invalid = true;
+            return false;
+        }
+        t = tv->data.binding;
+        s = sv ? sv->data.binding : 0;
     }
-    unsigned t=tv->data.binding,s=sv?sv->data.binding:0;
     if (usage->require_scene_pairs) {
         const bool material = t == 0 && s == 0 && !tex->is_array && !buffer &&
             tex->op == nir_texop_tex && b->shader->info.stage == MESA_SHADER_FRAGMENT;
@@ -149,9 +188,11 @@ static bool osvgpu_lower_texture(nir_builder *b,nir_instr *instr,void *data)
         nir_imm_int(b,(t+stage*128)|((s+stage*16)<<20)));
     return true;
 }
-static bool osvgpu_lower_textures(nir_shader *nir,struct osvgpu_texture_usage *usage,uint32_t flags)
+static bool osvgpu_lower_textures(nir_shader *nir, struct osvgpu_texture_usage *usage,
+    uint32_t flags, struct osvgpu_spirv_sampled_resources *sampled)
 {
     memset(usage,0,sizeof(*usage));
+    usage->sampled = sampled;
     usage->allow_buffers=(flags&OSVGPU_COMPILE_BUFFER_LOADS)!=0;
     usage->allow_array_sample=(flags&OSVGPU_COMPILE_ARRAY_SAMPLE)!=0;
     usage->allow_cube_sample = (flags & OSVGPU_COMPILE_CUBE_SAMPLE) != 0;

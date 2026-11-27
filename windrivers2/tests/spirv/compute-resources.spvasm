@@ -1,0 +1,92 @@
+; SPDX-License-Identifier: MIT
+OpCapability Shader
+OpMemoryModel Logical GLSL450
+OpEntryPoint GLCompute %main "main" %global %local %group %count
+OpExecutionMode %main LocalSize 8 2 1
+OpDecorate %global BuiltIn GlobalInvocationId
+OpDecorate %local BuiltIn LocalInvocationId
+OpDecorate %group BuiltIn WorkgroupId
+OpDecorate %count BuiltIn NumWorkgroups
+OpDecorate %array ArrayStride 16
+OpDecorate %source_type Block
+OpMemberDecorate %source_type 0 Offset 16
+OpDecorate %dest_type Block
+OpMemberDecorate %dest_type 0 Offset 0
+OpMemberDecorate %dest_type 1 Offset 16
+OpMemberDecorate %dest_type 2 Offset 24
+OpDecorate %src DescriptorSet 2
+OpDecorate %src Binding 7
+OpDecorate %dst DescriptorSet 3
+OpDecorate %dst Binding 7
+OpDecorate %ubo_type Block
+OpMemberDecorate %ubo_type 0 Offset 32
+OpDecorate %ubo DescriptorSet 1
+OpDecorate %ubo Binding 10
+OpDecorate %push_type Block
+OpMemberDecorate %push_type 0 Offset 12
+%void = OpTypeVoid
+%fn = OpTypeFunction %void
+%uint = OpTypeInt 32 0
+%int = OpTypeInt 32 1
+%float = OpTypeFloat 32
+%uvec3 = OpTypeVector %uint 3
+%vec2 = OpTypeVector %float 2
+%ivec2 = OpTypeVector %int 2
+%array = OpTypeRuntimeArray %vec2
+%source_type = OpTypeStruct %array
+%dest_type = OpTypeStruct %vec2 %ivec2 %uint
+%ubo_type = OpTypeStruct %ivec2
+%push_type = OpTypeStruct %uint
+%input_scalar = OpTypePointer Input %uint
+%input_ptr = OpTypePointer Input %uvec3
+%src_ptr = OpTypePointer StorageBuffer %source_type
+%dst_ptr = OpTypePointer StorageBuffer %dest_type
+%float_ptr = OpTypePointer StorageBuffer %vec2
+%int_ptr = OpTypePointer StorageBuffer %ivec2
+%uint_ptr = OpTypePointer StorageBuffer %uint
+%ubo_ptr = OpTypePointer Uniform %ubo_type
+%ubo_member = OpTypePointer Uniform %ivec2
+%push_ptr = OpTypePointer PushConstant %push_type
+%push_member = OpTypePointer PushConstant %uint
+%zero = OpConstant %uint 0
+%one = OpConstant %uint 1
+%two = OpConstant %uint 2
+%global = OpVariable %input_ptr Input
+%local = OpVariable %input_ptr Input
+%group = OpVariable %input_ptr Input
+%count = OpVariable %input_ptr Input
+%src = OpVariable %src_ptr StorageBuffer
+%dst = OpVariable %dst_ptr StorageBuffer
+%ubo = OpVariable %ubo_ptr Uniform
+%push = OpVariable %push_ptr PushConstant
+%main = OpFunction %void None %fn
+%entry = OpLabel
+%gx_ptr = OpAccessChain %input_scalar %global %zero
+%gx = OpLoad %uint %gx_ptr
+%l = OpLoad %uvec3 %local
+%w = OpLoad %uvec3 %group
+%n = OpLoad %uvec3 %count
+%ly = OpCompositeExtract %uint %l 1
+%wy = OpCompositeExtract %uint %w 1
+%nz = OpCompositeExtract %uint %n 2
+%index = OpIAdd %uint %gx %ly
+%read_ptr = OpAccessChain %float_ptr %src %zero %index
+%float_value = OpLoad %vec2 %read_ptr
+%static_ptr = OpAccessChain %float_ptr %src %zero %two
+%static_value = OpLoad %vec2 %static_ptr
+%sum = OpFAdd %vec2 %float_value %static_value
+%float_out = OpAccessChain %float_ptr %dst %zero
+OpStore %float_out %sum
+OpStore %read_ptr %sum
+%u = OpAccessChain %ubo_member %ubo %zero
+%signed_value = OpLoad %ivec2 %u
+%int_out = OpAccessChain %int_ptr %dst %one
+OpStore %int_out %signed_value
+%p = OpAccessChain %push_member %push %zero
+%push_value = OpLoad %uint %p
+%work = OpIAdd %uint %wy %nz
+%value = OpIAdd %uint %work %push_value
+%uint_out = OpAccessChain %uint_ptr %dst %two
+OpStore %uint_out %value
+OpReturn
+OpFunctionEnd

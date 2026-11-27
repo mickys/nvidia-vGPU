@@ -11,7 +11,15 @@
 #include "compiler/nir/nir_deref.h"
 #include "compiler/spirv/nir_spirv.h"
 #include "nouveau/headers/nv_device_info.h"
+/* Mesa applies gcc_struct to a packed enum, where MinGW GCC ignores it. */
+#if defined(__MINGW32__) && defined(__GNUC__) && !defined(__clang__)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wattributes"
+#endif
 #include "nouveau/compiler/nak.h"
+#if defined(__MINGW32__) && defined(__GNUC__) && !defined(__clang__)
+#pragma GCC diagnostic pop
+#endif
 #include "util/mesa-blake3.h"
 #include "util/ralloc.h"
 
@@ -473,10 +481,30 @@ static bool tessellation_guard_patch_stores(nir_shader *nir)
     return true;
 }
 
+static bool osvgpu_lower_spirv_draw_ids(nir_builder *b, nir_intrinsic_instr *load, void *data)
+{
+    const struct osvgpu_spirv_resources *resources = data;
+    const bool vertex = load->intrinsic == nir_intrinsic_load_vertex_id;
+    if (vertex ? !(resources->draw_ids & OSVGPU_SPIRV_VERTEX_INDEX) :
+        load->intrinsic != nir_intrinsic_load_base_instance)
+        return false;
+
+    b->cursor = nir_before_instr(&load->instr);
+    nir_def *value = nir_ldc_nv(b, 1, 32, nir_imm_int(b, OSVGPU_SPIRV_DRAW_CBUF),
+        nir_imm_int(b, vertex ? 0 : 4), .align_mul = 4, .align_offset = 0);
+    if (vertex)
+        value = nir_iadd(b, nir_load_vertex_id(b), value);
+    nir_def_rewrite_uses(&load->def, value);
+    return true;
+}
+
 static int compile_native(const uint32_t *words, size_t word_count, const char *entry,
     uint32_t stage, uint32_t flags, bool leaf, const struct pixel_interpolation *pixel_modes,
     struct osvgpu_compiled_program *out, uint32_t *array_mask, uint32_t *cube_mask,
-    const char **lowering_error, struct osvgpu_spirv_compute *compute, bool physical_store)
+    const char **lowering_error, struct osvgpu_spirv_compute *compute, bool physical_store,
+    const struct osvgpu_spirv_resources *resources,
+    struct osvgpu_spirv_sampled_resources *sampled,
+    const struct osvgpu_spirv_compute_profile *profile)
 {
     const bool geometry = stage == OSVGPU_SHADER_GEOMETRY;
     const bool hull = stage == OSVGPU_TESS_HULL;
@@ -539,26 +567,40 @@ static int compile_native(const uint32_t *words, size_t word_count, const char *
     nir_foreach_variable_with_modes(var, nir,
         nir_var_uniform | nir_var_mem_ubo | nir_var_mem_ssbo | nir_var_image) {
         if(compute && var->data.mode==nir_var_mem_ssbo)continue;
-        if(var->data.mode==nir_var_mem_ubo && (flags&OSVGPU_COMPILE_BOUND_CBUFS))continue;
-        if(var->data.mode==nir_var_uniform && (flags&OSVGPU_COMPILE_BOUND_TEXTURES))continue;
+        if(var->data.mode==nir_var_mem_ubo && (resources || (flags&OSVGPU_COMPILE_BOUND_CBUFS)))continue;
+        if(var->data.mode==nir_var_uniform && (sampled || (flags&OSVGPU_COMPILE_BOUND_TEXTURES)))continue;
         status = OSVGPU_COMPILE_UNSUPPORTED; goto native_done;
     }
     nak_preprocess_nir(nir, nak);
     uint32_t cb_mask=0;
     if (compute) {
         const bool lowered = physical_store ?
-            lower_physical_store_shader(nir) : osvgpu_lower_compute_storage(nir, compute);
+            lower_physical_store_shader(nir) : profile ?
+            osvgpu_lower_profile_storage(nir, profile) : osvgpu_lower_compute_storage(nir, compute);
         if (!lowered) {
             *lowering_error = "Could not lower the validated compute storage store";
             status = OSVGPU_COMPILE_UNSUPPORTED; goto native_done;
         }
-        cb_mask = 1u << compute->address_cb;
+        if (!profile || profile->storage_count || profile->reads_num_workgroups)
+            cb_mask = 1u << compute->address_cb;
     }
-    if((flags&OSVGPU_COMPILE_BOUND_CBUFS) && !osvgpu_lower_ubos(nir,&cb_mask)){
-        status=OSVGPU_COMPILE_UNSUPPORTED;goto native_done;
+    if (resources || (flags & OSVGPU_COMPILE_BOUND_CBUFS)) {
+        uint32_t uniform_mask;
+        if (!osvgpu_lower_ubos(nir, &uniform_mask, resources)) {
+            status = OSVGPU_COMPILE_UNSUPPORTED; goto native_done;
+        }
+        cb_mask |= uniform_mask;
+    }
+    if (resources && resources->draw_ids) {
+        nir_shader_intrinsics_pass(nir, osvgpu_lower_spirv_draw_ids, nir_metadata_control_flow,
+            (void *)resources);
+        nir_opt_dce(nir);
+        cb_mask |= 1u << (OSVGPU_SPIRV_DRAW_CBUF);
     }
     struct osvgpu_texture_usage textures={0};
-    if((flags&OSVGPU_COMPILE_BOUND_TEXTURES) && !osvgpu_lower_textures(nir,&textures,flags)){
+    if ((sampled || (flags & OSVGPU_COMPILE_BOUND_TEXTURES)) &&
+        !osvgpu_lower_textures(nir, &textures, flags, sampled)) {
+        *lowering_error = "Could not map texture and sampler slots";
         status=OSVGPU_COMPILE_UNSUPPORTED;goto native_done;
     }
     if(stage==OSVGPU_SHADER_VERTEX && (flags&OSVGPU_COMPILE_ZERO_BASED_VERTEX_ID)){
@@ -612,8 +654,9 @@ static int compile_native(const uint32_t *words, size_t word_count, const char *
     if (compute) {
         const struct nak_shader_info *info = &binary->info;
         if (info->stage != MESA_SHADER_COMPUTE || info->sm != 89 ||
-            info->cs.local_size[0] != 1 || info->cs.local_size[1] != 1 ||
-            info->cs.local_size[2] != 1 || info->cs.smem_size ||
+            info->cs.local_size[0] != (profile ? compute->local_size[0] : 1) ||
+            info->cs.local_size[1] != (profile ? compute->local_size[1] : 1) ||
+            info->cs.local_size[2] != (profile ? compute->local_size[2] : 1) || info->cs.smem_size ||
             info->crs_size || info->slm_size || info->num_control_barriers) {
             *lowering_error = "Native compute metadata is outside the supported dispatch profile";
             status = OSVGPU_COMPILE_UNSUPPORTED; goto native_done;
@@ -732,7 +775,7 @@ static int osvgpu_compile(const struct osvgpu_compile_request *in,
     if (status < 0) { status = OSVGPU_COMPILE_FAILED; goto done; }
     spirv_owned = 1;
     status = compile_native(spirv.code, spirv.size / 4, "main", stage, in->flags,
-        leaf, &pixel_modes, out, array_mask, cube_mask, &lowering_error, NULL, false);
+        leaf, &pixel_modes, out, array_mask, cube_mask, &lowering_error, NULL, false, NULL, NULL, NULL);
 done:
     if (status) fail(error, error_bytes, status, lowering_error ? lowering_error :
         messages ? messages : "Shader lowering unsupported or compilation failed");

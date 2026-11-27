@@ -1,0 +1,69 @@
+; SPIR-V 1.0 fragment shader using two descriptor sets and push constants.
+OpCapability Shader
+OpMemoryModel Logical GLSL450
+OpEntryPoint Fragment %main "shade" %color
+OpEntryPoint Fragment %pushOnly "pushOnly" %color
+OpExecutionMode %main OriginUpperLeft
+OpExecutionMode %pushOnly OriginUpperLeft
+OpDecorate %color Location 0
+OpDecorate %block Block
+OpMemberDecorate %block 0 Offset 16
+OpMemberDecorate %block 1 Offset 32
+OpMemberDecorate %block 1 ColMajor
+OpMemberDecorate %block 1 MatrixStride 16
+OpMemberDecorate %block 2 Offset 96
+OpDecorate %pushblock Block
+OpMemberDecorate %pushblock 0 Offset 112
+OpDecorate %ubo DescriptorSet 3
+OpDecorate %ubo Binding 29
+OpDecorate %other DescriptorSet 2
+OpDecorate %other Binding 29
+%void = OpTypeVoid
+%fn = OpTypeFunction %void
+%uint = OpTypeInt 32 0
+%float = OpTypeFloat 32
+%vec = OpTypeVector %float 4
+%mat = OpTypeMatrix %vec 4
+%block = OpTypeStruct %vec %mat %float
+%pushblock = OpTypeStruct %vec
+%pblock = OpTypePointer Uniform %block
+%puvec = OpTypePointer Uniform %vec
+%pumat = OpTypePointer Uniform %mat
+%pufloat = OpTypePointer Uniform %float
+%ppblock = OpTypePointer PushConstant %pushblock
+%ppvec = OpTypePointer PushConstant %vec
+%pout = OpTypePointer Output %vec
+%ubo = OpVariable %pblock Uniform
+%other = OpVariable %pblock Uniform
+%push = OpVariable %ppblock PushConstant
+%color = OpVariable %pout Output
+%zero = OpConstant %uint 0
+%one = OpConstant %uint 1
+%two = OpConstant %uint 2
+%main = OpFunction %void None %fn
+%label = OpLabel
+%ptr = OpAccessChain %puvec %ubo %zero
+%vecval = OpLoad %vec %ptr
+%mptr = OpAccessChain %pumat %ubo %one
+%matrix = OpLoad %mat %mptr
+%product = OpMatrixTimesVector %vec %matrix %vecval
+%fptr = OpAccessChain %pufloat %ubo %two
+%scalar = OpLoad %float %fptr
+%splat = OpCompositeConstruct %vec %scalar %scalar %scalar %scalar
+%optr = OpAccessChain %puvec %other %one %two
+%oval = OpLoad %vec %optr
+%pptr = OpAccessChain %ppvec %push %zero
+%pval = OpLoad %vec %pptr
+%a = OpFAdd %vec %product %splat
+%b = OpFAdd %vec %a %oval
+%c = OpFAdd %vec %b %pval
+OpStore %color %c
+OpReturn
+OpFunctionEnd
+%pushOnly = OpFunction %void None %fn
+%pushLabel = OpLabel
+%onlyPtr = OpAccessChain %ppvec %push %zero
+%onlyColor = OpLoad %vec %onlyPtr
+OpStore %color %onlyColor
+OpReturn
+OpFunctionEnd
