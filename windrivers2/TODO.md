@@ -17,6 +17,10 @@
 - [ ] **Vulkan compute queue.** Not implemented. The compute launch image is
   checked only in the offline fixture; there is no public compute queue and no
   native `vkCmdDispatch` result.
+- [ ] **Release a driver with the 2D byte-copy fix.** The released driver
+  2026.11.27.357 hangs the 2D engine on byte copies with a 64-byte surface
+  pitch; code commit `5a58ec0e` fixes it. Release a new driver version from
+  that commit (bump the INF version) and rebuild the round base.
 
 Background: `notes/windows-vulkan-loader.md`.
 
