@@ -1333,6 +1333,53 @@ static void spirv_draw(void)
         OSVGPU_DRAW_INVALID && !words);
     printf("SPIR-V offline: independent clear rectangle, no implicit draw clear, and negative controls passed\n");
 
+    struct osvgpu_wddm_spirv_depth_draw depth_draw = {
+        .draw = packet, .instances = 1, .compare = 2, .depth_write = 1,
+    };
+    depth_draw.draw.operation = OSVGPU_WDDM_COMMAND_SPIRV_DEPTH_DRAW;
+    depth_draw.draw.size = sizeof(depth_draw);
+    osvgpu_wddm_allocation tiled = backing[0], depth = backing[0], linear = backing[0];
+    tiled.desc.flags = OSVGPU_UMD_RESOURCE_TILED_MIPS | (1u << OSVGPU_UMD_RESOURCE_MIP_SHIFT);
+    depth.desc.flags = OSVGPU_UMD_RESOURCE_DEPTH;
+    depth.desc.pitch = 64;
+    depth.desc.format = OSVGPU_DXGI_FORMAT_D16_UNORM;
+    depth.gpu_virtual_address += 4 * 4096;
+    linear.gpu_virtual_address += 5 * 4096;
+    DXGK_ALLOCATIONLIST depth_refs[] = {
+        { .hDeviceSpecificAllocation = &tiled, .WriteOperation = 1 },
+        refs[1], refs[2], refs[3],
+        { .hDeviceSpecificAllocation = &depth, .WriteOperation = 1 },
+        { .hDeviceSpecificAllocation = &linear, .WriteOperation = 1 },
+    };
+    DXGKARG_RENDER depth_args = args;
+    depth_args.pCommand = &depth_draw;
+    depth_args.CommandLength = sizeof(depth_draw);
+    depth_args.pAllocationList = depth_refs;
+    depth_args.AllocationListSize = RTL_NUMBER_OF(depth_refs);
+    depth_refs[4].WriteOperation = 0;
+    check_render_failure(&depth_args, STATUS_INVALID_PARAMETER);
+    depth_refs[4].WriteOperation = 1;
+    twod_status = STATUS_DEVICE_NOT_READY;
+    check_render_failure(&depth_args, STATUS_DEVICE_NOT_READY);
+    twod_status = STATUS_SUCCESS;
+    CHECK(osvgpu_wddm_render_clear(&context, &depth_args) == STATUS_SUCCESS);
+    CHECK(p->private.dma_bytes > 0 && depth_args.pDmaBuffer ==
+        (BYTE *)p->dma + p->private.dma_bytes);
+    CHECK((const BYTE *)depth_args.pDmaBufferPrivateData ==
+        (const BYTE *)&p->private + sizeof(p->private));
+    struct osvgpu_wddm_spirv_depth_clear depth_clear = {
+        OSVGPU_WDDM_COMMAND_MAGIC, OSVGPU_WDDM_COMMAND_VERSION, sizeof(depth_clear),
+        OSVGPU_WDDM_COMMAND_SPIRV_DEPTH_CLEAR, 0x3f800000u
+    };
+    depth_args = args;
+    depth_args.pCommand = &depth_clear;
+    depth_args.CommandLength = sizeof(depth_clear);
+    depth_args.pAllocationList = &depth_refs[4];
+    depth_args.AllocationListSize = 1;
+    CHECK(osvgpu_wddm_render_clear(&context, &depth_args) == STATUS_SUCCESS);
+    CHECK(p->dma[5] == 0x13 && p->dma[36] == depth_clear.value);
+    printf("SPIR-V offline: D16 clear/draw dispatch, mandatory writes and 2D setup checked\n");
+
     backing[0].desc.width = 16;
     backing[0].desc.height = 40;
     check_render_failure(&args, STATUS_INVALID_PARAMETER);

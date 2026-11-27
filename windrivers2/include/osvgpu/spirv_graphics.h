@@ -34,6 +34,8 @@ struct osvgpu_wddm_spirv_draw {
  * without an index allocation. */
 #define OSVGPU_WDDM_COMMAND_SPIRV_ATTACHMENT_WORK 24u
 #define OSVGPU_WDDM_COMMAND_SPIRV_UNIFORM_DRAW 28u
+#define OSVGPU_WDDM_COMMAND_SPIRV_DEPTH_DRAW 29u
+#define OSVGPU_WDDM_COMMAND_SPIRV_DEPTH_CLEAR 30u
 #define OSVGPU_SPIRV_LEGACY_WIDTH 32u
 #define OSVGPU_SPIRV_LEGACY_HEIGHT 24u
 #define OSVGPU_SPIRV_RENDER_PASS_MAX_DIMENSION 1024u
@@ -81,6 +83,19 @@ struct osvgpu_wddm_spirv_uniform_draw {
     struct osvgpu_spirv_uniform_binding uniform[2];
 };
 
+/* Ordinals are tiled RGBA8, VS, FS, optional vertices, D16, linear RGBA8.
+ * The depth compare uses the C997 enum (1 through 8). */
+struct osvgpu_wddm_spirv_depth_draw {
+    struct osvgpu_wddm_spirv_draw draw;
+    uint32_t instances, compare, depth_write;
+};
+
+/* A full-surface D16 clear with the depth allocation as its sole reference. */
+struct osvgpu_wddm_spirv_depth_clear {
+    uint32_t magic, version, size, operation;
+    uint32_t value;
+};
+
 /* Called by both the Render dispatcher and encoder. Each operation has
  * exactly one wire size. The pass operations share the advertised build gate. */
 static inline size_t osvgpu_spirv_packet_size(uint32_t operation)
@@ -91,6 +106,10 @@ static inline size_t osvgpu_spirv_packet_size(uint32_t operation)
     switch (operation) {
     case OSVGPU_WDDM_COMMAND_SPIRV_RENDER_PASS:
         return sizeof(struct osvgpu_wddm_spirv_legacy_pass);
+    case OSVGPU_WDDM_COMMAND_SPIRV_DEPTH_CLEAR:
+        return sizeof(struct osvgpu_wddm_spirv_depth_clear);
+    case OSVGPU_WDDM_COMMAND_SPIRV_DEPTH_DRAW:
+        return sizeof(struct osvgpu_wddm_spirv_depth_draw);
     case OSVGPU_WDDM_COMMAND_SPIRV_UNIFORM_DRAW:
         return sizeof(struct osvgpu_wddm_spirv_uniform_draw);
     case OSVGPU_WDDM_COMMAND_SPIRV_EXTENDED_PASS:
@@ -106,7 +125,7 @@ int osvgpu_encode_c997_rgba8_clear_rect(uint64_t gpu_va, uint32_t pitch,
     uint32_t width, uint32_t height, const int32_t rect[4], const uint32_t rgba[4],
     uint32_t *push, size_t capacity, size_t *written);
 
-int osvgpu_encode_c997_spirv_submission(const struct osvgpu_wddm_spirv_draw *,
+int osvgpu_encode_c997_spirv_submission(const void *packet,
     size_t bytes, const struct osvgpu_draw_allocation *, size_t allocation_count,
     uint64_t write_mask, uint32_t *push, size_t capacity, size_t *written);
 

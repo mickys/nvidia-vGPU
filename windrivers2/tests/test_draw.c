@@ -1,5 +1,6 @@
 #include "osvgpu/draw.h"
 #include "osvgpu/mip_layout.h"
+#include "osvgpu/spirv_graphics.h"
 #include "osvgpu/texture.h"
 #include <assert.h>
 #include <stdio.h>
@@ -734,8 +735,114 @@ static void test_textured_mrt_draw(void)
     assert(osvgpu_textured_mrt_draw_validate(&packet,sizeof(packet),alloc,6,&reason)==OSVGPU_DRAW_INVALID);
 }
 
+static void test_spirv_depth_draw(void)
+{
+    struct osvgpu_wddm_spirv_depth_draw packet = {
+        .draw = {
+            .magic = OSVGPU_WDDM_COMMAND_MAGIC, .version = OSVGPU_WDDM_COMMAND_VERSION,
+            .size = sizeof(packet), .operation = OSVGPU_WDDM_COMMAND_SPIRV_DEPTH_DRAW,
+            .vertex_bytes = 64, .fragment_bytes = 288, .vertex_gprs = 8, .fragment_gprs = 8,
+            .vertex_inputs = 1, .vertex_outputs = 1, .fragment_inputs = 1,
+            .state = {
+                .scale = {0x41800000, 0x41400000, 0x3f800000},
+                .offset = {0x41800000, 0x41400000},
+                .scissor = {3, 4, 25, 18}, .vertex_count = 3, .stride = 16,
+            },
+        },
+        .instances = 1, .compare = 2, .depth_write = 1,
+    };
+    const uint32_t tiled = OSVGPU_UMD_RESOURCE_TILED_MIPS |
+        (1u << OSVGPU_UMD_RESOURCE_MIP_SHIFT);
+    struct osvgpu_draw_allocation refs[] = {
+        {0x100000, 4096, tiled, 32, 24, 128, OSVGPU_ESCAPE_FORMAT_R8G8B8A8_UNORM},
+        {0x110000, 4096, OSVGPU_UMD_RESOURCE_BUFFER, 192, 1, 192, 0},
+        {0x120000, 4096, OSVGPU_UMD_RESOURCE_BUFFER, 416, 1, 416, 0},
+        {0x130000, 4096, OSVGPU_UMD_RESOURCE_BUFFER, 48, 1, 48, 0},
+        {0x140000, 4096, OSVGPU_UMD_RESOURCE_DEPTH, 32, 24, 64, OSVGPU_DXGI_FORMAT_D16_UNORM},
+        {0x150000, 4096, 0, 32, 24, 128, OSVGPU_ESCAPE_FORMAT_R8G8B8A8_UNORM},
+    };
+    uint32_t push[OSVGPU_C997_BACKED_DRAW_MAX_DWORDS];
+    const size_t capacity = sizeof(push) / sizeof(push[0]);
+    size_t words;
+    if (!OSVGPU_SPIRV_RENDER_PASS_ENABLED) {
+        assert(osvgpu_encode_c997_spirv_submission(&packet.draw, sizeof(packet),
+            refs, 6, 0x31, push, capacity, &words) == OSVGPU_DRAW_INVALID && !words);
+        return;
+    }
+
+    packet.instances = 2;
+    assert(osvgpu_encode_c997_spirv_submission(&packet.draw, sizeof(packet),
+        refs, 6, 0x31, push, capacity, &words) == OSVGPU_DRAW_INVALID && !words);
+    packet.instances = 1;
+    packet.draw.state.vertex_count = 2;
+    assert(osvgpu_encode_c997_spirv_submission(&packet.draw, sizeof(packet),
+        refs, 6, 0x31, push, capacity, &words) == OSVGPU_DRAW_INVALID && !words);
+    packet.draw.state.vertex_count = 4;
+    refs[3].width = refs[3].pitch = 64;
+    assert(osvgpu_encode_c997_spirv_submission(&packet.draw, sizeof(packet),
+        refs, 6, 0x31, push, capacity, &words) == OSVGPU_DRAW_INVALID && !words);
+    refs[3].width = refs[3].pitch = 48;
+    packet.draw.state.vertex_count = 3;
+    packet.draw.vertex_inputs = 0;
+    packet.draw.state.stride = 0;
+    struct osvgpu_draw_allocation no_vertex_refs[] = {
+        refs[0], refs[1], refs[2], refs[4], refs[5],
+    };
+    assert(osvgpu_encode_c997_spirv_submission(&packet.draw, sizeof(packet),
+        no_vertex_refs, 5, 0x19, push, capacity, &words) == OSVGPU_DRAW_INVALID && !words);
+    packet.draw.vertex_inputs = 1;
+    packet.draw.state.stride = 16;
+
+    for (uint32_t compare = 1; compare <= 8; ++compare) {
+        packet.compare = compare;
+        packet.depth_write = compare & 1;
+        assert(osvgpu_encode_c997_spirv_submission(&packet.draw, sizeof(packet),
+            refs, 6, packet.depth_write ? 0x31 : 0x21, push, capacity, &words) == OSVGPU_OK);
+        size_t copy_in_wait = 0, copy_out_wait = 0, compare_method = 0, write_method = 0;
+        for (size_t i = 0; i + 1 < words; ++i) {
+            if (push[i] == 0x20016044u && !push[i + 1]) copy_in_wait = i;
+            if (push[i] == 0x20010044u && !push[i + 1]) copy_out_wait = i;
+            if (push[i] == (0x20010000u | (0x130cu >> 2)) &&
+                push[i + 1] == 0x200u + compare - 1u) compare_method = i;
+            if (push[i] == (0x20010000u | (0x12e8u >> 2)) &&
+                push[i + 1] == packet.depth_write) write_method = i;
+        }
+        assert(copy_in_wait && copy_in_wait < write_method && write_method < compare_method);
+        assert(compare_method < copy_out_wait && copy_out_wait + 2 < words);
+        const size_t limit = words - 1;
+        assert(osvgpu_encode_c997_spirv_submission(&packet.draw, sizeof(packet),
+            refs, 6, packet.depth_write ? 0x31 : 0x21, push, limit, &words) == OSVGPU_DRAW_NO_SPACE && !words);
+    }
+    assert(osvgpu_encode_c997_spirv_submission(&packet.draw, sizeof(packet), refs,
+        6, 0x31, push, capacity, &words) == OSVGPU_DRAW_INVALID && !words);
+    refs[5].gpu_va = refs[4].gpu_va;
+    assert(osvgpu_encode_c997_spirv_submission(&packet.draw, sizeof(packet), refs,
+        6, 0x21, push, capacity, &words) == OSVGPU_DRAW_INVALID && !words);
+    refs[5].gpu_va = 0x150000;
+    refs[4].format = OSVGPU_DXGI_FORMAT_D24_UNORM_S8_UINT;
+    assert(osvgpu_encode_c997_spirv_submission(&packet.draw, sizeof(packet), refs,
+        6, 0x21, push, capacity, &words) == OSVGPU_DRAW_INVALID && !words);
+    const struct osvgpu_wddm_spirv_depth_clear clear = {
+        OSVGPU_WDDM_COMMAND_MAGIC, OSVGPU_WDDM_COMMAND_VERSION, sizeof(clear),
+        OSVGPU_WDDM_COMMAND_SPIRV_DEPTH_CLEAR, 0x3f800000u
+    };
+    const struct osvgpu_draw_allocation d16 = {
+        0x140000, 4096, OSVGPU_UMD_RESOURCE_DEPTH, 32, 24, 64, OSVGPU_DXGI_FORMAT_D16_UNORM
+    };
+    assert(osvgpu_encode_c997_spirv_submission(&clear, sizeof(clear), &d16,
+        1, 1, push, capacity, &words) == OSVGPU_OK);
+    assert(words == OSVGPU_C997_DEPTH_CLEAR_DWORDS - 2 && push[5] == 0x13 &&
+        push[36] == clear.value);
+    assert(osvgpu_encode_c997_spirv_submission(&clear, sizeof(clear), &d16,
+        1, 0, push, capacity, &words) == OSVGPU_DRAW_INVALID && !words);
+    assert(osvgpu_encode_c997_spirv_submission(&clear, sizeof(clear), &refs[4],
+        1, 1, push, capacity, &words) == OSVGPU_DRAW_INVALID && !words);
+    puts("SPIR-V depth draw: D16 clear, compare/write, ordered color copies, and rejection checks passed");
+}
+
 int main(void)
 {
+    test_spirv_depth_draw();
     test_target_blend_equation();
     test_window_srgb_blend();
     test_color_attachments();
