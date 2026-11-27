@@ -8,6 +8,7 @@ from tempfile import TemporaryDirectory
 
 from check_umd_exports import check
 from check_wddm_media import required_files
+from check_wddm_version import check_version
 from package_wddm_release import publish
 from stage_shader_compiler import REQUIRED_EXPORTS, SYSTEM, inspect_dll
 
@@ -72,7 +73,7 @@ def check_closure(path, objdump, arch, name, allowed):
     return set(map(str.lower, imports))
 
 
-def prepare(native, x86, output, objdump, catgen, mingw_notice):
+def prepare(native, x86, output, objdump, catgen, mingw_notice, windres="x86_64-w64-mingw32-windres"):
     if output.exists():
         raise ValueError(f'destination already exists: {output}')
     if (native / INF.name).read_bytes() != INF.read_bytes():
@@ -127,6 +128,7 @@ def prepare(native, x86, output, objdump, catgen, mingw_notice):
                     raise ValueError(f'{path}: rebinding changed unexpected imports')
         check(wow / NAMES[UMD], 'WoW64 UMD')
         (output / INF.name).write_text(wow64_inf(), encoding='ascii')
+        check_version(output / INF.name, output / "osvgpu-wddm.sys", windres)
         members = sorted((required_files(output / INF.name) - {CAT}) | set(HELPERS))
         subprocess.run([str(catgen.resolve()), '-o', CAT + '.unsigned',
                         '-h', r'PCI\VEN_10DE&DEV_26B1&SUBSYS_170E10DE',
@@ -142,6 +144,7 @@ def main():
         parser.add_argument('--' + name, type=Path, required=True)
     parser.add_argument('--mingw-notice', type=Path, required=True)
     parser.add_argument('--objdump', default='objdump')
+    parser.add_argument('--windres', default='x86_64-w64-mingw32-windres')
     args = parser.parse_args()
     try:
         prepare(**vars(args))

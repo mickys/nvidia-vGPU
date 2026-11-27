@@ -4,7 +4,8 @@
  * The miniport cannot survive a live restart or a warm reboot: the host vGPU
  * worker keeps the previous ring buffers and the next start fails with Code 43.
  * This tool selects the package for the next cold boot. Stage the package with
- * "pnputil /add-driver" first, run this, then power the guest off and on.
+ * "pnputil /add-driver" first, run this, disable Fast Startup, then
+ * shut the guest down cleanly and cold start it.
  *
  * usage: osvgpu-select-deferred <device-instance-id> <published-inf> <version>
  *   e.g. "PCI\VEN_10DE&...\4&..." C:\Windows\INF\oem9.inf 2026.11.27.357

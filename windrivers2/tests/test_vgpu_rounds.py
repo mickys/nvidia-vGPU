@@ -8,11 +8,14 @@ import json
 import os
 from pathlib import Path
 import sys
+import subprocess
 import tempfile
 import unittest
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
 import vgpu_rounds as vr  # noqa: E402
+from check_wddm_version import check_version  # noqa: E402
 
 GATE_OK = {"Computer": "VGPU-BASE", "Boot": "2026-11-27T07:00:00", "Version": "2026.11.27.358", "Oem": "oem7.inf",
            "Code": 0, "Service": "Running", "Explorer": ["VGPU-BASE\\micky"], "TestSigning": True, "Bugchecks": 0,
@@ -30,10 +33,14 @@ class FakeHost:
         self.mdevctl = "\n".join(s["mdev"] for s in vr.DEFAULT_CONFIG["slots"].values())
         self.gate = dict(GATE_OK)
         self.procs = []
+        self.clock = 0
 
     # Host interface
     def sleep(self, s):
-        pass
+        self.clock += s
+
+    def monotonic(self):
+        return self.clock
 
     def exists(self, path):
         return True
@@ -45,9 +52,9 @@ class FakeHost:
         return list(self.procs)
 
     def domains(self):
-        return {n: d["state"] for n, d in self.doms.items()}
+        return {n: self.domstate(n) for n in self.doms}
 
-    def domstate(self, name):
+    def domstate(self, name, timeout=600):
         d = self.doms.get(name)
         return d["state"] if d else None
 
@@ -68,6 +75,7 @@ class FakeHost:
         if command == "guest-exec":
             script = base64.b64decode(arguments["arg"][-1]).decode("utf-16le")
             self.last_script = script
+            self.log.append(["guest-exec", script])
             return {"pid": 7}
         if command == "guest-exec-status":
             s = self.last_script
@@ -311,10 +319,175 @@ class RoundsTest(unittest.TestCase):
         self.assertEqual(self.host.domstate("vgpu-round-c00"), "shut off", "builder stays defined")
         self.assertFalse([a for a in self.host.log if a[:2] in (["virsh", "create"], ["virsh", "undefine"])])
         starts = [a for a in self.host.log if a[:2] == ["virsh", "start"]]
-        self.assertEqual(len(starts), 3, "install, tidy and gate each run on a fresh cold boot")
+        self.assertEqual(len(starts), 2, "install and gate use separate cold boots")
+        install = next(i for i, entry in enumerate(self.host.log)
+                       if entry[0] == "guest-exec" and "INSTALLED" in entry[1])
+        install_script = self.host.log[install][1]
+        self.assertIn("package version mismatch", install_script)
+        self.assertIn("-Name HiberbootEnabled -PropertyType DWord -Value 0", install_script)
+        self.assertEqual([entry[:2] for entry in self.host.log[install+1:]
+                          if entry[:2] in (["virsh", "shutdown"], ["virsh", "start"], ["virsh", "destroy"])],
+                         [["virsh", "shutdown"], ["virsh", "start"], ["virsh", "destroy"]])
+        gate = self.host.log.index(["guest-exec", vr.GATE_PS])
+        self.assertGreater(gate, self.host.log.index(starts[1], install))
+        self.assertLess(gate, self.host.log.index(["guest-exec", vr.TIDY_PS]))
         self.assertTrue((d / "work.qcow2").exists())
         self.assertIsNone(self.host.backing.get(str(d / "work.qcow2")))
         self.assertEqual(self.t.audit(quiet=True), [])
+
+    def test_base_build_rejects_shutdown_timeout_after_install(self):
+        seed_base(self.t, self.root)
+        iso, pins = self._pins()
+        run = self.host.run
+
+        def ignore_shutdown(argv, *args, **kwargs):
+            if argv[:2] == ["virsh", "shutdown"]:
+                self.host.log.append(argv)
+                return None
+            return run(argv, *args, **kwargs)
+
+        self.host.run = ignore_shutdown
+        with self.assertRaisesRegex(RuntimeError, "deferred install requires a clean shutdown"):
+            self.t.base_build(iso, pins, publish=True)
+        self.assertNotIn(["guest-exec", vr.GATE_PS], self.host.log)
+        self.assertEqual(self.t.current_base()["id"], "base/b0001")
+
+    def test_trial_version_guard_rejects_mismatched_fixed_resource(self):
+        inf = self.root / "trial.inf"
+        inf.write_text("[Version]\nDriverVer=11/27/2026,2026.11.27.9032\n")
+        sys_file = self.root / "trial.sys"
+        with patch("check_wddm_version.subprocess.run") as windres:
+            windres.return_value.stdout = " FILEVERSION 2026, 11, 27, 357\n"
+            with self.assertRaisesRegex(ValueError, "9032 differs from SYS FILEVERSION .*357"):
+                check_version(inf, sys_file, "windres")
+            windres.return_value.stdout = " FILEVERSION 2026, 11, 27, 9032\n"
+            self.assertEqual(check_version(inf, sys_file, "windres"), "2026.11.27.9032")
+
+    def test_base_build_shutdown_command_failure(self):
+        seed_base(self.t, self.root)
+        run = self.host.run
+
+        def fail_shutdown(argv, check=True, timeout=600):
+            if argv[:2] == ["virsh", "shutdown"]:
+                self.assertTrue(check)
+                raise RuntimeError("shutdown request failed")
+            return run(argv, check, timeout)
+
+        self.host.run = fail_shutdown
+        with self.assertRaisesRegex(RuntimeError, "shutdown request failed"):
+            self.t.base_build(*self._pins())
+        self.assertNotIn(["guest-exec", vr.GATE_PS], self.host.log)
+
+    def test_base_build_rejects_already_off_and_unknown_shutdown_state(self):
+        builder = "vgpu-round-c00"
+        for state, message in (("shut off", "expected a running domain"),
+                               (None, "shutdown state is unknown")):
+            with self.subTest(state=state):
+                self.host.doms[builder] = {"state": state or "running", "persistent": True}
+                if state is None:
+                    run = self.host.run
+
+                    def lose_state(argv, *args, **kwargs):
+                        result = run(argv, *args, **kwargs)
+                        if argv[:2] == ["virsh", "shutdown"]:
+                            self.host.doms[builder]["state"] = None
+                        return result
+
+                    self.host.run = lose_state
+                with self.assertRaisesRegex(RuntimeError, message):
+                    self.t._clean_install_shutdown(builder)
+
+    def test_child_stop_require_clean_uses_confirmed_shutdown(self):
+        seed_base(self.t, self.root)
+        self.t.slot_define(1)
+        self.t.round_open()
+        with self.assertRaisesRegex(RuntimeError, "expected a running domain"):
+            self.t.child_stop("c01", require_clean=True)
+        self.t.child_start("c01")
+        self.t.child_stop("c01", require_clean=True)
+        self.assertEqual(self.host.domstate("vgpu-round-c01"), "shut off")
+        self.assertNotIn(["virsh", "destroy", "vgpu-round-c01"], self.host.log)
+
+    def test_shutdown_deadline_includes_virsh_time(self):
+        builder = "vgpu-round-c00"
+        self.host.doms[builder] = {"state": "running"}
+        limit = self.t.cfg["shutdown_timeout_s"]
+        timeouts = []
+
+        def state(name, timeout):
+            timeouts.append(timeout)
+            self.host.clock += timeout / 2
+            return "running"
+
+        def slow_request(argv, check=True, timeout=600):
+            timeouts.append(timeout)
+            raise subprocess.TimeoutExpired(argv, timeout)
+
+        self.host.domstate = state
+        self.host.run = slow_request
+        with self.assertRaisesRegex(RuntimeError, "timed out"):
+            self.t._clean_install_shutdown(builder)
+        self.assertEqual(timeouts, [limit, limit / 2])
+
+    def test_gc_keeps_builder_files_when_active_or_state_unknown(self):
+        seed_base(self.t, self.root)
+        builder = "vgpu-round-c00"
+        run = self.host.run
+
+        def fail_cleanup(argv, check=True, timeout=600):
+            if argv[:2] == ["virsh", "destroy"]:
+                self.assertTrue(check)
+                raise RuntimeError("destroy failed")
+            return run(argv, check, timeout)
+
+        self.host.run = fail_cleanup
+        self.host.gate["Code"] = 43
+        with self.assertRaisesRegex(RuntimeError, "cleanup failed.*destroy failed"):
+            self.t.base_build(*self._pins())
+        build = "build/b0002"
+        self.assertEqual(self.t.ledger.state()[build]["op"], "created")
+        work = self.root / "slots/c00/disk.qcow2"
+        for state in ("running", "paused", None):
+            self.host.doms[builder]["state"] = state
+            self.assertTrue(any(build in p for p in self.t.audit(quiet=True)))
+            # Exercise a retained failure from an earlier tool as well.
+            for op in ("created", "failed", "intent", "removing"):
+                self.t.ledger.append(op, "build", build, keep=(op == "failed"))
+                self.t.gc(apply=True)
+                self.assertTrue(work.exists())
+                self.assertEqual(self.t.ledger.state()[build]["op"], op)
+        self.host.doms[builder]["state"] = "shut off"
+        self.t.gc(apply=True)
+        self.assertFalse(work.exists())
+
+    def test_interrupted_define_xml_is_ledgered_and_collectible(self):
+        seed_base(self.t, self.root)
+        run = self.host.run
+
+        def interrupt_define(argv, *args, **kwargs):
+            result = run(argv, *args, **kwargs)
+            if argv[:2] == ["virsh", "define"]:
+                raise KeyboardInterrupt()
+            return result
+
+        self.host.run = interrupt_define
+        with self.assertRaises(KeyboardInterrupt):
+            self.t.base_build(*self._pins())
+        xml = self.root / "slots/c00/domain.xml.tmp"
+        self.assertTrue(xml.exists())
+        self.assertIn(str(xml), self.t.ledger.state()["build/b0002"]["paths"])
+        self.assertFalse(any(p.startswith("orphan:") for p in self.t.audit(quiet=True)))
+        self.t.gc(apply=True)
+        self.assertFalse(xml.exists())
+        self.assertEqual(self.t.audit(quiet=True), [])
+
+    def test_base_build_gate_rejects_wrong_published_inf(self):
+        seed_base(self.t, self.root)
+        iso, pins = self._pins()
+        self.host.gate["Oem"] = "oem8.inf"
+        with self.assertRaisesRegex(RuntimeError, "INF oem8.inf != oem7.inf"):
+            self.t.base_build(iso, pins, publish=True)
+        self.assertEqual(self.t.current_base()["id"], "base/b0001")
 
     def test_base_build_gate_failure_keeps_work_until_gc(self):
         seed_base(self.t, self.root)
@@ -326,10 +499,15 @@ class RoundsTest(unittest.TestCase):
         self.assertTrue(work.exists())
         self.assertEqual(self.t.current_base()["id"], "base/b0001")
         self.assertEqual(self.host.domstate("vgpu-round-c00"), "shut off")
-        self.assertEqual(self.t.audit(quiet=True), [])
+        self.t.ledger.compact()
+        self.assertTrue(any("retained failed build: build/b0002" in p for p in self.t.audit(quiet=True)))
+        with self.assertRaisesRegex(vr.Refused, "build/b0002.*gc --apply"):
+            self.t.base_build(iso, pins)
         self.t.gc(apply=True)
         self.assertFalse(work.exists())
         self.assertEqual(self.t.audit(quiet=True), [])
+        self.host.gate["Code"] = 0
+        self.assertEqual(self.t.base_build(iso, pins), "b0002")
 
     def test_base_build_refuses_borrowed_mdev_in_use(self):
         seed_base(self.t, self.root)
@@ -390,7 +568,7 @@ class RoundsTest(unittest.TestCase):
         self.host.backing[str(work)] = str(self.root / "bases/b0001/disk.qcow2")
         self.t.ledger.append("intent", "build", "build/b0002", paths=[str(work)])
         self.t.ledger.append("created", "build", "build/b0002")
-        self.assertTrue(any(p.startswith("abandoned build") for p in self.t.audit(quiet=True)))
+        self.assertTrue(any(p.startswith("unfinished build") for p in self.t.audit(quiet=True)))
         self.t.gc(apply=True)
         self.assertFalse(work.exists())
         self.assertEqual(self.t.audit(quiet=True), [])

@@ -43,7 +43,7 @@ b0002 ──overlay──► c01 c02 c03 c04      (round r0003)
 ## Rules
 
 1. **Cold boots only.** A reboot inside Windows keeps the QEMU process, the vGPU is not reset, and our driver comes back with Code 43. Restart a child with `child reset --start` or `child stop` + `child start`; never `virsh reboot`, never an in-guest restart. Windows Update is set not to install or reboot on its own.
-2. **Kill, don't shut down.** A disposable child or builder is destroyed, not shut down through Windows (shutdowns take minutes and gain nothing). Copy results out first.
+2. **Power off disposable guests.** A reset or release can discard the child immediately. After selecting a replacement package, disable Windows Fast Startup and let the guest shut down cleanly so Windows persists the new binding. Copy results out before resetting or releasing a child.
 3. **Only the tool creates or deletes round resources.** No hand-made overlays, domains or mdevs; no `virsh undefine` of slots. Domains are only started and destroyed.
 4. **Hardware layout is pinned.** Slot domains copy the base's PCI and drive addresses. Changing them makes Windows reinstall the vGPU driver on every boot.
 5. **Results live outside the child.** `W:` survives `child reset` but not `release` or `round close`. Anything needed later goes into `--evidence` or the workspace `tmp/runs/<lane>/<run-id>/`.
@@ -51,8 +51,8 @@ b0002 ──overlay──► c01 c02 c03 c04      (round r0003)
 ## Worker loop
 
 1. Take a slot (`c01`–`c04`) and a lane checkout (`tmp/lanes/<slot>`), detached at current `src` HEAD.
-2. Build the candidate package in the lane (`mktrial.sh` or `make wddm-package`) with output under `tmp/runs/<slot>/<run-id>/`.
-3. Insert the candidate ISO into the child's empty CD drive (`virsh change-media vgpu-round-cNN sdb <iso> --live`) and install it the way `base build` does: `pnputil /add-driver`, then `select.exe`. Then `child stop` + `child start` so the driver loads on a cold boot.
+2. Build the candidate package in the lane (`make wddm-trial-package` with `OSVGPU_PACKAGE_DIR` set to the trial media directory’s `wddm` child) with output under `tmp/runs/<slot>/<run-id>/`. Set `WDDM_DRIVER_VER` to the trial date and version. The target builds, signs, and checks the package and writes the selector, version and hash manifest for the ISO.
+3. Insert the candidate ISO into the child's empty CD drive (`virsh change-media vgpu-round-cNN sdb <iso> --live`) and install it the way `base build` does: `pnputil /add-driver`, then `select.exe`. Disable Fast Startup with `HiberbootEnabled=0`, use `child stop --require-clean` and confirm success, then run `child start` and verify the bound package and Code 0.
 4. Run the test. On a bugcheck or a bad result, `child reset cNN --start` and try again; the child is back on the clean base in about 40 s.
 5. When the change works, export the patch and handoff exactly as in the workspace `AGENTS.md`, copy the evidence out, and `child release`.
 6. The merger applies accepted patches to `src`, builds one release package, and runs `base build --publish`. The next `round open` uses it.

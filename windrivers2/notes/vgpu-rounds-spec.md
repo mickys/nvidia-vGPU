@@ -95,7 +95,7 @@ A slot is the permanent pairing of one domain, one mdev, one MAC and one directo
 | `base build --package <iso> --pins <pins.json> [--publish]` | Build the next base from the current one (see Lifecycles). |
 | `base publish bNNNN` | Mark the gated base current and apply retention. |
 | `round open` | Run the audit, then create overlays and NVRAM for every slot on the current base. |
-| `child start cNN` / `child stop cNN` | Start or shut down the slot's domain. |
+| `child start cNN` / `child stop cNN [--require-clean]` | Start or shut down the slot's domain. Use `--require-clean` after a deferred install. |
 | `child release cNN [--failed]` | Copy evidence out, stop the domain, remove the overlay, NVRAM and media, reset TPM state. |
 | `round close` | Release every slot still held, verify no overlay remains. |
 | `audit` | Read-only. Compare ledger, root tree, `virsh list --all`, `mdevctl list -d` and backing chains. Exit non-zero on any difference. |
@@ -122,7 +122,7 @@ A reboot inside the guest keeps the same QEMU process, so the host vGPU manager 
 
 **Child.** `round open` gives every slot a system overlay, NVRAM and TPM copy from the base, plus a work-disk overlay (`W:`, 20 GiB) on the base's formatted template. `child reset cNN [--start]` destroys the VM and recreates the system overlay, NVRAM and TPM from the base; the work disk is kept. `child release` and `round close` destroy the VM and remove everything including the work disk, so copy results out first (`--evidence`). Reset and release never wait for a Windows shutdown. Domains are only started and destroyed, never undefined.
 
-**Base.** `base build [--package <iso> --pins <pins.json>] [--skip-tidy] [--publish]` starts the permanent builder domain `vgpu-round-c00` (files in `slots/c00/`, borrowed `c01` mdev) on an overlay of the current base. It installs the package if one is given, makes sure the `W:` work disk is formatted, cold boots again for the gate, and writes a standalone `bases/bNNNN/` with `disk.qcow2` and the `work.qcow2` template. The builder is never shut down through Windows: the tool flushes the guest's volumes and destroys the VM, so the gate fails only on a real bugcheck. A failed build keeps its files in `slots/c00/` until `gc --apply`.
+**Base.** `base build [--package <iso> --pins <pins.json>] [--skip-tidy] [--publish]` starts the permanent builder domain `vgpu-round-c00` (files in `slots/c00/`, borrowed `c01` mdev) on an overlay of the current base. If a package is given, the builder checks the INF and miniport versions, stages and selects the package, disables Windows Fast Startup, then shuts down cleanly and cold starts. The gate requires the selected INF and version, Code 0, a running service, and the desktop. The builder prepares the W: work disk and writes a standalone bases/bNNNN/ with disk.qcow2 and the work.qcow2 template. After the gate and optional tidy, it flushes the guest volumes and powers off to finalize the image. An unfinished or failed build keeps its exact ledgered paths in `slots/c00/`. Audit reports the build ID and a new build refuses until `gc --apply` has collected those paths. GC requires a confirmed shut-off builder or a successful domain listing showing it absent. A rejected destroy or unknown state leaves the build pending.
 
 **Round.** One round is open at a time. `round close` must succeed before `base publish` retires anything.
 

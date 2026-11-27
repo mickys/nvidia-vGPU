@@ -1,6 +1,15 @@
 CC ?= gcc
 CFLAGS ?= -std=c11 -Wall -Wextra -Werror -Iinclude
 BUILD := build
+
+OSVGPU_PACKAGE_DIR ?= out/osvgpu-wddm
+
+# Make splits target paths on whitespace, and package recipes use shell paths.
+# Validate before Make parses BUILD targets or runs any trial prerequisites.
+ifneq ($(filter wddm-trial-package,$(MAKECMDGOALS)),)
+trial_path_invalid_bytes = $(shell printf '%s' '$(subst ','"'"',$(1))' | LC_ALL=C tr -d 'a-zA-Z0-9_./-' | wc -c)
+$(foreach path,BUILD OSVGPU_PACKAGE_DIR,$(if $(and $($(path)),$(filter 0,$(call trial_path_invalid_bytes,$($(path))))),,$(error $(path) must be a nonempty path using only letters, digits, underscore, dot, slash or hyphen for wddm-trial-package (no whitespace))))
+endif
 DRAW_INTERNAL_HEADERS := src/osvgpu_tessellation_draw.h src/compiler/osvgpu_tessellation.h include/osvgpu/compiler.h
 
 .PHONY: native-etw-collector test test-umd test-gl-selection test-gl-client-array-types win wddm-check wddm wddm-package wddm-release wgl-extension-package verify-package-certs wddm-status wddm-umd-probe clean FORCE
@@ -269,8 +278,14 @@ $(BUILD)/test_wddm_c6_callbacks.exe: tests/test_wddm_c6_callbacks.c include/osvg
 wddm: $(WDDM_OUTPUTS)
 
 WINRC ?= x86_64-w64-mingw32-windres
+WDDM_DRIVER_VER ?=
 
-$(BUILD)/%-version.rc: src/kmd/osvgpu-wddm.inf tools/gen_windows_version.py
+$(BUILD)/wddm-version.inf: src/kmd/osvgpu-wddm.inf tools/gen_windows_version.py FORCE
+	@set -e; mkdir -p "$(BUILD)"; tmp="$@.tmp.$$$$"; trap 'rm -f "$$tmp"' 0; \
+	  python3 tools/gen_windows_version.py --inf "$<" --kind inf --output "$$tmp" $(if $(strip $(WDDM_DRIVER_VER)),--driver-ver $(call release_shell_quote,$(WDDM_DRIVER_VER))); \
+	  cmp -s "$$tmp" "$@" || mv "$$tmp" "$@"
+
+$(BUILD)/%-version.rc: $(BUILD)/wddm-version.inf tools/gen_windows_version.py
 	python3 tools/gen_windows_version.py --inf $< --kind $* --output $@
 
 $(BUILD)/wgl-version.rc: src/kmd/osvgpu-wgl.inf tools/gen_windows_version.py
@@ -324,7 +339,6 @@ OSVGPU_CA_CERT ?= $(BUILD)/osvgpu-test-ca.pem
 OSVGPU_CA_KEY ?= $(BUILD)/osvgpu-test-ca-key.pem
 OSVGPU_CA_DER ?= $(BUILD)/osvgpu-test-ca.cer
 OSVGPU_SIGN ?= osslsigncode
-OSVGPU_PACKAGE_DIR ?= out/osvgpu-wddm
 OSVGPU_COMPILER_DLLS = osvgpu-shader-compiler.dll libvkd3d-shader-1.dll libgcc_s_seh-1.dll libwinpthread-1.dll
 OSVGPU_D3D10_PACKAGE_HELPERS = osvgpu-d3d10-clear-test.exe osvgpu-d3d10-present-test.exe
 OSVGPU_COMPILER_STAGE_ARGS ?=
@@ -386,12 +400,26 @@ release-build-flags: $(BUILD)/kmd-symbols.config $(BUILD)/umd-trace.config
 	@printf '%s\n' 'OSVGPU_KMD_SYMBOLS $(SYS_FEATURE_SWITCHES)' > "$(BUILD)/sys-release-switches"
 	@printf '%s\n' 'OSVGPU_D3D_UMD_INTERFACE_VERSION $(UMD_FEATURE_SWITCHES)' > "$(BUILD)/umd-release-switches"
 
-wddm-package: vulkan-icd $(WDDM_OUTPUTS) $(BUILD)/osvgpu-wddm-umd.dll $(BUILD)/osvgpu-install-wddm.exe $(BUILD)/osvgpu-wddm-status.exe $(BUILD)/osvgpu-copy-escape.exe $(BUILD)/osvgpu-graphics-clear-test.exe $(BUILD)/osvgpu-d3d10-clear-test.exe $(BUILD)/osvgpu-d3d10-present-test.exe verify-package-certs src/kmd/osvgpu-wddm.inf tools/stage_shader_compiler.py tools/check_umd_exports.py tools/check_miniport_sections.py
+# Prepare PLAN6 trial media through the same signing and version guard as releases.
+# Use a fresh media directory. Receipts and the selector sit beside the package.
+.PHONY: wddm-trial-package
+wddm-trial-package: wddm-package $(BUILD)/select.exe
+	cd "$(dir $(abspath $(OSVGPU_PACKAGE_DIR)))" && \
+	  package="$(notdir $(abspath $(OSVGPU_PACKAGE_DIR)))" && \
+	  cp "$(abspath $(BUILD)/select.exe)" select.exe && \
+	  sed -n 's/^DriverVer=//p' "$$package/osvgpu-wddm.inf" > DRIVER-VER && \
+	  sha256sum DRIVER-VER select.exe "$$package"/* > SHA256SUMS
+
+$(BUILD)/select.exe: tools/select_wddm_deferred.c
+	mkdir -p "$(BUILD)"
+	$(WINCC) -std=c11 -Wall -Wextra -Werror -municode -o "$@" "$<" -lsetupapi
+
+wddm-package: vulkan-icd $(WDDM_OUTPUTS) $(BUILD)/osvgpu-wddm-umd.dll $(BUILD)/osvgpu-install-wddm.exe $(BUILD)/osvgpu-wddm-status.exe $(BUILD)/osvgpu-copy-escape.exe $(BUILD)/osvgpu-graphics-clear-test.exe $(BUILD)/osvgpu-d3d10-clear-test.exe $(BUILD)/osvgpu-d3d10-present-test.exe verify-package-certs $(BUILD)/wddm-version.inf tools/stage_shader_compiler.py tools/check_umd_exports.py tools/check_miniport_sections.py
 	python3 tools/check_miniport_sections.py $(BUILD)/osvgpu-wddm.sys
 	python3 tools/check_umd_exports.py $(BUILD)/osvgpu-wddm-umd.dll
 	test -x "$(OSVGPU_CATGEN)"
 	mkdir -p "$(OSVGPU_PACKAGE_DIR)"
-	cp src/kmd/osvgpu-wddm.inf "$(OSVGPU_PACKAGE_DIR)/osvgpu-wddm.inf"
+	cp "$(BUILD)/wddm-version.inf" "$(OSVGPU_PACKAGE_DIR)/osvgpu-wddm.inf"
 	cp $(BUILD)/osvgpu-install-wddm.exe "$(OSVGPU_PACKAGE_DIR)/osvgpu-install-wddm.exe"
 	cp $(BUILD)/osvgpu-wddm-status.exe "$(OSVGPU_PACKAGE_DIR)/osvgpu-wddm-status.exe"
 	cp $(BUILD)/osvgpu-copy-escape.exe "$(OSVGPU_PACKAGE_DIR)/osvgpu-copy-escape.exe"
@@ -419,6 +447,7 @@ wddm-package: vulkan-icd $(WDDM_OUTPUTS) $(BUILD)/osvgpu-wddm-umd.dll $(BUILD)/o
 	  $(OSVGPU_SIGN) sign -certs "$(OSVGPU_CERT)" -key "$(OSVGPU_KEY)" -ac "$(OSVGPU_CA_CERT)" -h sha256 -n "osvgpu shader compiler dependency" -in "$(OSVGPU_PACKAGE_DIR)/$$dll" -out "$(OSVGPU_PACKAGE_DIR)/$$dll.signed" && \
 	  mv "$(OSVGPU_PACKAGE_DIR)/$$dll.signed" "$(OSVGPU_PACKAGE_DIR)/$$dll" || exit 1; \
 	done
+	python3 tools/check_wddm_version.py --windres "$(WINRC)" "$(OSVGPU_PACKAGE_DIR)/osvgpu-wddm.inf" "$(OSVGPU_PACKAGE_DIR)/osvgpu-wddm.sys"
 	cd "$(OSVGPU_PACKAGE_DIR)" && "$(abspath $(OSVGPU_CATGEN))" -o osvgpu-wddm.cat.unsigned -h '$(OSVGPU_HARDWARE_ID)' -O '$(OSVGPU_CAT_OS)' -A '$(OSVGPU_CAT_OS_ATTR)' osvgpu-wddm.inf osvgpu-wddm.sys osvgpu-wddm-umd.dll osvgpu-vulkan-icd.dll osvgpu-vulkan-x64.json $(OSVGPU_COMPILER_DLLS) osvgpu-compiler-notices.txt osvgpu-graphics-clear-test.exe $(OSVGPU_D3D10_PACKAGE_HELPERS)
 	$(OSVGPU_SIGN) sign -certs "$(OSVGPU_CERT)" -key "$(OSVGPU_KEY)" -ac "$(OSVGPU_CA_CERT)" -h sha256 -n "osvgpu experimental WDDM catalog" -in "$(OSVGPU_PACKAGE_DIR)/osvgpu-wddm.cat.unsigned" -out "$(OSVGPU_PACKAGE_DIR)/osvgpu-wddm.cat"
 	rm "$(OSVGPU_PACKAGE_DIR)/osvgpu-wddm.cat.unsigned"
