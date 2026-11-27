@@ -12844,15 +12844,15 @@ int main()
     assert(enumerate_device_extensions);
     uint32_t extension_count = 0;
     assert(enumerate_device_extensions(physical, nullptr, &extension_count, nullptr) ==
-        VK_SUCCESS && extension_count == 9);
-    VkExtensionProperties extensions[9]{};
+        VK_SUCCESS && extension_count == 10);
+    VkExtensionProperties extensions[10]{};
     extension_count = 1;
     assert(enumerate_device_extensions(physical, nullptr, &extension_count, extensions) ==
         VK_INCOMPLETE && extension_count == 1 &&
         std::strcmp(extensions[0].extensionName, VK_KHR_MAINTENANCE1_EXTENSION_NAME) == 0);
-    extension_count = 9;
+    extension_count = 10;
     assert(enumerate_device_extensions(physical, nullptr, &extension_count, extensions) ==
-        VK_SUCCESS && extension_count == 9 &&
+        VK_SUCCESS && extension_count == 10 &&
         std::strcmp(extensions[0].extensionName, VK_KHR_MAINTENANCE1_EXTENSION_NAME) == 0 &&
         std::strcmp(extensions[1].extensionName, VK_KHR_BIND_MEMORY_2_EXTENSION_NAME) == 0 &&
         std::strcmp(extensions[2].extensionName, VK_KHR_GET_MEMORY_REQUIREMENTS_2_EXTENSION_NAME) == 0 &&
@@ -12868,8 +12868,10 @@ int main()
         std::strcmp(extensions[7].extensionName,
             VK_KHR_DEFERRED_HOST_OPERATIONS_EXTENSION_NAME) == 0 &&
         extensions[7].specVersion == VK_KHR_DEFERRED_HOST_OPERATIONS_SPEC_VERSION &&
-        std::strcmp(extensions[8].extensionName, VK_KHR_TIMELINE_SEMAPHORE_EXTENSION_NAME) == 0 &&
-        extensions[8].specVersion == VK_KHR_TIMELINE_SEMAPHORE_SPEC_VERSION);
+        std::strcmp(extensions[8].extensionName, VK_KHR_MAINTENANCE3_EXTENSION_NAME) == 0 &&
+        extensions[8].specVersion == VK_KHR_MAINTENANCE3_SPEC_VERSION &&
+        std::strcmp(extensions[9].extensionName, VK_KHR_TIMELINE_SEMAPHORE_EXTENSION_NAME) == 0 &&
+        extensions[9].specVersion == VK_KHR_TIMELINE_SEMAPHORE_SPEC_VERSION);
     for (const auto &extension : extensions) {
         assert(std::strcmp(extension.extensionName, VK_KHR_CALIBRATED_TIMESTAMPS_EXTENSION_NAME) &&
             std::strcmp(extension.extensionName, VK_EXT_CALIBRATED_TIMESTAMPS_EXTENSION_NAME));

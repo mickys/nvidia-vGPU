@@ -50,8 +50,12 @@ static constexpr uint32_t dynamic_state_groups_for(uint32_t api_version,
 static constexpr uint32_t dynamic_state_instance_groups()
 {
     return dynamic_state_groups_for(osvgpu_device_api_version,
-        osvgpu_dynamic_extensions_available, osvgpu_dynamic_extensions_available,
-        osvgpu_dynamic_extensions_available);
+#ifdef OSVGPU_RECORDING_FIXTURE
+        true, // its VK_EXT_extended_dynamic_state
+#else
+        osvgpu_dynamic_extensions_available,
+#endif
+        osvgpu_dynamic_extensions_available, osvgpu_dynamic_extensions_available);
 }
 
 static void discard_dynamic_state(VkCommandBuffer buffer)
@@ -69,6 +73,8 @@ static void reject_dynamic_state(VkCommandBuffer buffer)
 static osvgpu_dynamic_state *dynamic_state_for(VkCommandBuffer buffer, bool arguments_valid)
 {
     if (!command_buffer_recording(buffer)) return nullptr;
+    // These setters append no record, so the stream gate does not see them.
+    if (!admit_command(buffer, osvgpu_command_class::state)) return nullptr;
     if (!arguments_valid) {
         reject_dynamic_state(buffer);
         return nullptr;

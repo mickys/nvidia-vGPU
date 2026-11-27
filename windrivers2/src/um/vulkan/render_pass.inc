@@ -15,6 +15,7 @@ struct osvgpu_subpass {
     const VkAttachmentReference *resolves;      // null, or color_count entries
     const VkAttachmentReference *depth_stencil; // null, or one entry
     const uint32_t *preserves;
+    const VkImageAspectFlags *input_aspects; // null unless made by vkCreateRenderPass2
 };
 
 struct VkRenderPass_T {
@@ -141,9 +142,10 @@ static VkRenderPass find_render_pass(VkDevice device, VkRenderPass render_pass)
     return VK_NULL_HANDLE;
 }
 
-static VKAPI_ATTR VkResult VKAPI_CALL create_render_pass(VkDevice device,
-    const VkRenderPassCreateInfo *info, const VkAllocationCallbacks *allocator,
-    VkRenderPass *out)
+// input_aspects is null, or one array per subpass (null without inputs).
+static VkResult create_render_pass_object(VkDevice device,
+    const VkRenderPassCreateInfo *info, const VkImageAspectFlags *const *input_aspects,
+    const VkAllocationCallbacks *allocator, VkRenderPass *out)
 {
     if (!out) return VK_ERROR_VALIDATION_FAILED;
     *out = VK_NULL_HANDLE;
@@ -165,7 +167,8 @@ static VKAPI_ATTR VkResult VKAPI_CALL create_render_pass(VkDevice device,
             (subpass.pResolveAttachments ? subpass.colorAttachmentCount : 0) +
             (subpass.pDepthStencilAttachment ? 1 : 0);
         bytes += references * sizeof(VkAttachmentReference) +
-            subpass.preserveAttachmentCount * sizeof(uint32_t);
+            subpass.preserveAttachmentCount * sizeof(uint32_t) +
+            (input_aspects ? subpass.inputAttachmentCount * sizeof(VkImageAspectFlags) : 0);
     }
 
     const VkAllocationCallbacks effective =
@@ -210,6 +213,9 @@ static VKAPI_ATTR VkResult VKAPI_CALL create_render_pass(VkDevice device,
             source.pDepthStencilAttachment, 1);
         subpass.preserves = copy_render_pass_array(cursor, source.pPreserveAttachments,
             source.preserveAttachmentCount);
+        if (input_aspects)
+            subpass.input_aspects = copy_render_pass_array(cursor, input_aspects[i],
+                source.inputAttachmentCount);
     }
     render_pass->subpasses = subpasses;
     render_pass->attachment_count = info->attachmentCount;
@@ -222,6 +228,24 @@ static VKAPI_ATTR VkResult VKAPI_CALL create_render_pass(VkDevice device,
     ReleaseSRWLockExclusive(&device->sync_lock);
     *out = render_pass;
     return VK_SUCCESS;
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL create_render_pass(VkDevice device,
+    const VkRenderPassCreateInfo *info, const VkAllocationCallbacks *allocator,
+    VkRenderPass *out)
+{
+#ifdef OSVGPU_RECORDING_FIXTURE
+    // VUID-VkAttachmentDescription-format-06699, which only the version 2 path
+    // checks. Every format of the fixture has a colour component.
+    if (info && info->pAttachments)
+        for (uint32_t i = 0; i < info->attachmentCount; ++i)
+            if (info->pAttachments[i].loadOp == VK_ATTACHMENT_LOAD_OP_LOAD &&
+                info->pAttachments[i].initialLayout == VK_IMAGE_LAYOUT_UNDEFINED) {
+                if (out) *out = VK_NULL_HANDLE;
+                return VK_ERROR_VALIDATION_FAILED;
+            }
+#endif
+    return create_render_pass_object(device, info, nullptr, allocator, out);
 }
 
 static VKAPI_ATTR void VKAPI_CALL destroy_render_pass(VkDevice device,

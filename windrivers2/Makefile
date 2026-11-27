@@ -1191,6 +1191,24 @@ $(BUILD)/debug-chains/test_vulkan_debug_chains.exe: tests/test_vulkan_debug_chai
 	  -idirafter "$(VULKAN_HEADERS)" -DOSVGPU_WDDM_FIXTURE -static \
 	  -Wl,--no-insert-timestamp -o "$@" "$<" src/um/osvgpu_vulkan_icd.cpp -x c++ src/shader.c -ldxgi -ldxguid
 
+# Command recording tests. The _fixture build links the ICD with controlled WDDM
+# callbacks and OSVGPU_RECORDING_FIXTURE, an offline device with a graphics
+# queue; the other build goes through a loader to the released ICD.
+.PHONY: vulkan-recording-test
+vulkan-recording-test: $(BUILD)/test_vulkan_recording.exe $(BUILD)/test_vulkan_recording_fixture.exe
+
+$(BUILD)/test_vulkan_recording.exe: tests/test_vulkan_recording.cpp Makefile
+	mkdir -p "$(BUILD)"
+	$(WINCXX) -std=c++17 -Wall -Wextra -Werror -O2 -idirafter "$(VULKAN_HEADERS)" \
+	  -static -Wl,--no-insert-timestamp -o "$@" "$<"
+
+$(BUILD)/test_vulkan_recording_fixture.exe: tests/test_vulkan_recording.cpp src/um/osvgpu_vulkan_icd.cpp src/um/osvgpu_vulkan_wddm.hpp include/osvgpu/shader.h include/osvgpu/umd_protocol.h include/osvgpu/compiler.h include/osvgpu/spirv_graphics.h $(VULKAN_ICD_PARTS) Makefile src/shader.c
+	mkdir -p "$(BUILD)"
+	$(WINCXX) -std=c++17 -Wall -Wextra -Werror -O2 -Iinclude -idirafter "$(SDK_SHARED)" \
+	  -idirafter "$(VULKAN_HEADERS)" -DOSVGPU_WDDM_FIXTURE -DOSVGPU_RECORDING_FIXTURE \
+	  -DOSVGPU_RECORDING_TEST_FIXTURE -static \
+	  -Wl,--no-insert-timestamp -o "$@" "$<" src/um/osvgpu_vulkan_icd.cpp -x c++ src/shader.c -ldxgi -ldxguid
+
 # Opt-in OpenCL ICD discovery build. Supply private extracted Khronos headers and loader.
 OPENCL_CC ?= cc
 OPENCL_WINCC ?= x86_64-w64-mingw32-gcc

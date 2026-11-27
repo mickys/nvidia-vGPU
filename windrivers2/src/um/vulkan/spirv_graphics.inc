@@ -375,6 +375,13 @@ static VkImage render_pass_target(VkDevice device, const VkRenderPassBeginInfo &
             !(image->usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) ||
             framebuffer->width != image->extent.width ||
             framebuffer->height != image->extent.height) return VK_NULL_HANDLE;
+#ifdef OSVGPU_RECORDING_FIXTURE
+        // VUID-vkCmdBeginRenderPass-initialLayout-00898: checked by the recording
+        // fixture, like the references in recording_reference_checks.inc.
+        if ((attachment.initialLayout == VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL ||
+                attachment.finalLayout == VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL) &&
+            !(image->usage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT)) return VK_NULL_HANDLE;
+#endif
         framebuffer_id = framebuffer->single_rgba8_id;
         return image;
     }
@@ -421,7 +428,10 @@ static void record_attachment_clear(VkCommandBuffer buffer, const VkRect2D &rect
         command->draw_clear[i] = graphics_float_bits(color.float32[i]);
 }
 
-static VKAPI_ATTR void VKAPI_CALL cmd_begin_render_pass(VkCommandBuffer buffer,
+// The spirv_ prefix separates these from the general recorders of the same
+// commands (vulkan/draw_recording.inc). spirv_graphics_proc_addr is consulted
+// first, so a graphics-capable device resolves these.
+static VKAPI_ATTR void VKAPI_CALL spirv_cmd_begin_render_pass(VkCommandBuffer buffer,
     const VkRenderPassBeginInfo *info, VkSubpassContents contents)
 {
     if (!command_buffer_recording(buffer)) return;
@@ -483,7 +493,7 @@ static VKAPI_ATTR void VKAPI_CALL cmd_clear_attachments(VkCommandBuffer buffer,
         record_attachment_clear(buffer, rects[i].rect, attachments[0].clearValue.color);
 }
 
-static VKAPI_ATTR void VKAPI_CALL cmd_end_render_pass(VkCommandBuffer buffer)
+static VKAPI_ATTR void VKAPI_CALL spirv_cmd_end_render_pass(VkCommandBuffer buffer)
 {
     if (!command_buffer_recording(buffer)) return;
     if (!buffer->graphics_target) buffer->bad_command = true;
@@ -493,7 +503,7 @@ static VKAPI_ATTR void VKAPI_CALL cmd_end_render_pass(VkCommandBuffer buffer)
     buffer->graphics_target = 0;
 }
 
-static VKAPI_ATTR void VKAPI_CALL cmd_bind_vertex_buffers(VkCommandBuffer buffer,
+static VKAPI_ATTR void VKAPI_CALL spirv_cmd_bind_vertex_buffers(VkCommandBuffer buffer,
     uint32_t first, uint32_t count, const VkBuffer *vertices, const VkDeviceSize *offsets)
 {
     if (!command_buffer_recording(buffer)) return;
@@ -575,7 +585,7 @@ static VKAPI_ATTR void VKAPI_CALL cmd_draw(VkCommandBuffer buffer,
     record_graphics_draw(buffer, vertices, instances, first, first_instance, nullptr, 0);
 }
 
-static VKAPI_ATTR void VKAPI_CALL cmd_bind_index_buffer(VkCommandBuffer buffer,
+static VKAPI_ATTR void VKAPI_CALL spirv_cmd_bind_index_buffer(VkCommandBuffer buffer,
     VkBuffer indices, VkDeviceSize offset, VkIndexType type)
 {
     if (!command_buffer_recording(buffer)) return;
@@ -606,7 +616,7 @@ static VKAPI_ATTR void VKAPI_CALL cmd_draw_indexed(VkCommandBuffer buffer,
 static PFN_vkVoidFunction indexed_graphics_proc_addr(const char *name)
 {
     if (!std::strcmp(name, "vkCmdBindIndexBuffer"))
-        return reinterpret_cast<PFN_vkVoidFunction>(cmd_bind_index_buffer);
+        return reinterpret_cast<PFN_vkVoidFunction>(spirv_cmd_bind_index_buffer);
     if (!std::strcmp(name, "vkCmdDrawIndexed"))
         return reinterpret_cast<PFN_vkVoidFunction>(cmd_draw_indexed);
     return nullptr;
@@ -623,9 +633,9 @@ static PFN_vkVoidFunction spirv_graphics_proc_addr(const char *name, bool indexe
     GRAPHICS_PROC(vkCreateGraphicsPipelines, create_graphics_pipelines);
     GRAPHICS_PROC(vkDestroyPipeline, destroy_pipeline);
     GRAPHICS_PROC(vkCmdBindPipeline, cmd_bind_pipeline);
-    GRAPHICS_PROC(vkCmdBeginRenderPass, cmd_begin_render_pass);
-    GRAPHICS_PROC(vkCmdEndRenderPass, cmd_end_render_pass);
-    GRAPHICS_PROC(vkCmdBindVertexBuffers, cmd_bind_vertex_buffers);
+    GRAPHICS_PROC(vkCmdBeginRenderPass, spirv_cmd_begin_render_pass);
+    GRAPHICS_PROC(vkCmdEndRenderPass, spirv_cmd_end_render_pass);
+    GRAPHICS_PROC(vkCmdBindVertexBuffers, spirv_cmd_bind_vertex_buffers);
     GRAPHICS_PROC(vkCmdDraw, cmd_draw);
 #undef GRAPHICS_PROC
     return event_query_proc_addr(name);
