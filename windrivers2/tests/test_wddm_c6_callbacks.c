@@ -850,6 +850,23 @@ static void spirv_draw(void)
         found_binding |= p->expected[i] == (0x80010000u | (0x2490u >> 2));
     }
     CHECK(found_selector && found_binding);
+    uniform.uniform[0] = uniform.uniform[1];
+    uniform.uniform[1] = (struct osvgpu_spirv_uniform_binding){0};
+    CHECK(osvgpu_encode_c997_spirv_submission(&uniform.work.pass.draw, sizeof(uniform),
+        uniform_views, 5, 1, p->expected, RTL_NUMBER_OF(p->expected), &words) == OSVGPU_OK);
+    BOOL found_vertex = FALSE, found_fragment = FALSE;
+    found_selector = FALSE;
+    for (size_t i = 0; i + 3 < words; ++i) {
+        if (p->expected[i] == (0x20030000u | (0x2380u >> 2)))
+            found_selector |= p->expected[i + 1] == 256 &&
+                p->expected[i + 2] == (UINT)(uniform_va >> 32) &&
+                p->expected[i + 3] == (UINT)uniform_va;
+        found_vertex |= p->expected[i] == (0x80010000u | (0x2410u >> 2));
+        found_fragment |= p->expected[i] == (0x80010000u | (0x2490u >> 2));
+    }
+    CHECK(found_selector && found_vertex && !found_fragment);
+    uniform.uniform[1] = uniform.uniform[0];
+    uniform.uniform[0] = (struct osvgpu_spirv_uniform_binding){0};
     uniform.uniform[1].range++;
     CHECK(osvgpu_encode_c997_spirv_submission(&uniform.work.pass.draw, sizeof(uniform),
         uniform_views, 5, 1, p->expected, RTL_NUMBER_OF(p->expected), &words) ==

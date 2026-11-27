@@ -83,7 +83,9 @@ int main(int argc, char **argv)
     const int indexed = indexed16 || indexed32;
     const char *mode = argc == 2 ? argv[1] : "dynamic";
     const int multipass = !strcmp(mode, "multipass");
-    const int uniform = !strcmp(mode, "uniform");
+    const int vertex_uniform = !strcmp(mode, "vertex-uniform");
+    const int template_uniform = !strcmp(mode, "template-uniform");
+    const int uniform = vertex_uniform || template_uniform || !strcmp(mode, "uniform");
     const int tiny_static = !strcmp(mode, "tiny-static");
     const int tiny_dynamic = !strcmp(mode, "tiny-dynamic");
     const int mixed_viewport = !strcmp(mode, "mixed-viewport") || !strcmp(mode, "stale-scissor");
@@ -164,6 +166,9 @@ int main(int argc, char **argv)
     VkDevice device;
     VK(vkCreateDevice(physical, &(VkDeviceCreateInfo){
         .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
+        .enabledExtensionCount = template_uniform,
+        .ppEnabledExtensionNames = template_uniform ?
+            (const char *const[]){VK_KHR_DESCRIPTOR_UPDATE_TEMPLATE_EXTENSION_NAME} : NULL,
         .queueCreateInfoCount = 1,
         .pQueueCreateInfos = &(VkDeviceQueueCreateInfo){.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
             .queueFamilyIndex = family, .queueCount = 1, .pQueuePriorities = &priority},
@@ -328,20 +333,50 @@ int main(int argc, char **argv)
         VK(vkCreateDescriptorSetLayout(device, &(VkDescriptorSetLayoutCreateInfo){
             .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, .bindingCount = 1,
             .pBindings = &(VkDescriptorSetLayoutBinding){0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
-                1, VK_SHADER_STAGE_FRAGMENT_BIT, NULL}}, NULL, &uniform_layout));
+                1, vertex_uniform ? VK_SHADER_STAGE_VERTEX_BIT : VK_SHADER_STAGE_FRAGMENT_BIT,
+                NULL}}, NULL, &uniform_layout));
         VK(vkCreateDescriptorPool(device, &(VkDescriptorPoolCreateInfo){
             .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, .maxSets = 1, .poolSizeCount = 1,
             .pPoolSizes = &(VkDescriptorPoolSize){VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1}}, NULL, &uniform_pool));
         VK(vkAllocateDescriptorSets(device, &(VkDescriptorSetAllocateInfo){
             .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, .descriptorPool = uniform_pool,
             .descriptorSetCount = 1, .pSetLayouts = &uniform_layout}, &uniform_set));
-        vkUpdateDescriptorSets(device, 1, &(VkWriteDescriptorSet){
-            .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = uniform_set,
-            .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
-            .pBufferInfo = &(VkDescriptorBufferInfo){uniform_buffer, 256, 16}}, 0, NULL);
+        const VkDescriptorBufferInfo descriptor = {uniform_buffer, 256, 16};
+        if (template_uniform) {
+            const char *const names[] = {"vkCreateDescriptorUpdateTemplateKHR",
+                "vkUpdateDescriptorSetWithTemplateKHR", "vkDestroyDescriptorUpdateTemplateKHR"};
+            for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); ++i) {
+                CHECK(vkGetInstanceProcAddr(instance, names[i]));
+                CHECK(vkGetDeviceProcAddr(device, names[i]));
+            }
+            PFN_vkCreateDescriptorUpdateTemplateKHR create_template =
+                (PFN_vkCreateDescriptorUpdateTemplateKHR)vkGetDeviceProcAddr(device, names[0]);
+            PFN_vkUpdateDescriptorSetWithTemplateKHR update_template =
+                (PFN_vkUpdateDescriptorSetWithTemplateKHR)vkGetDeviceProcAddr(device, names[1]);
+            PFN_vkDestroyDescriptorUpdateTemplateKHR destroy_template =
+                (PFN_vkDestroyDescriptorUpdateTemplateKHR)vkGetDeviceProcAddr(device, names[2]);
+            VkDescriptorUpdateTemplate update;
+            const VkDescriptorBufferInfo payload[] = {{uniform_buffer, 0, 16}, descriptor};
+            const VkDescriptorUpdateTemplateEntry entry = {
+                .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+                .offset = sizeof(payload[0]), .stride = sizeof(payload[0])};
+            VK(create_template(device, &(VkDescriptorUpdateTemplateCreateInfo){
+                .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_UPDATE_TEMPLATE_CREATE_INFO,
+                .descriptorUpdateEntryCount = 1, .pDescriptorUpdateEntries = &entry,
+                .templateType = VK_DESCRIPTOR_UPDATE_TEMPLATE_TYPE_DESCRIPTOR_SET,
+                .descriptorSetLayout = uniform_layout}, NULL, &update));
+            update_template(device, uniform_set, update, payload);
+            destroy_template(device, update, NULL);
+        } else {
+            vkUpdateDescriptorSets(device, 1, &(VkWriteDescriptorSet){
+                .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = uniform_set,
+                .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+                .pBufferInfo = &descriptor}, 0, NULL);
+        }
     }
-    VkShaderModule vs = shader(device, "vertex.spv");
-    VkShaderModule fs = shader(device, uniform ? "uniform.spv" : "fragment.spv");
+    VkShaderModule vs = shader(device, vertex_uniform ? "uniform-vertex.spv" : "vertex.spv");
+    VkShaderModule fs = shader(device, vertex_uniform ? "varying-color.spv" :
+        uniform ? "uniform.spv" : "fragment.spv");
     const VkPipelineShaderStageCreateInfo stages[] = {
         {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
             .stage = VK_SHADER_STAGE_VERTEX_BIT, .module = vs, .pName = "copyPosition"},
