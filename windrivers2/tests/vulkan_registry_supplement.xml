@@ -1,0 +1,48 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+Copyright 2015-2026 The Khronos Group Inc.
+SPDX-License-Identifier: Apache-2.0 OR MIT
+
+Excerpt of xml/vk.xml, header version 369, from github.com/KhronosGroup/Vulkan-Docs
+(main branch, file SHA-256 d564790fd4580c2be3fd01e68d134df6e5210feb555f9445586105469248fe76,
+read 2026-11-27): only what the pinned registry (header version 363) lacks for names
+in vulkan_unsupported_commands.txt. tools/gen_vulkan_unsupported.py adds an entry
+only when the registry it is given does not have it.
+-->
+<registry>
+    <commands>
+        <command>
+            <proto><type>void</type> <name>vkGetPhysicalDeviceInternalHandleNV</name></proto>
+            <param><type>VkPhysicalDevice</type> <name>physicalDevice</name></param>
+            <param><type>VkInternalHandleNV</type>* <name>pHandle</name></param>
+        </command>
+        <command>
+            <proto><type>void</type> <name>vkGetDeviceInternalHandleNV</name></proto>
+            <param><type>VkDevice</type> <name>device</name></param>
+            <param><type>VkInternalHandleNV</type>* <name>pHandle</name></param>
+        </command>
+        <command>
+            <proto><type>void</type> <name>vkGetQueueInternalHandleNV</name></proto>
+            <param><type>VkQueue</type> <name>queue</name></param>
+            <param><type>VkInternalHandleNV</type>* <name>pHandle</name></param>
+        </command>
+        <command>
+            <proto><type>void</type> <name>vkGetCommandBufferInternalHandleNV</name></proto>
+            <param><type>VkCommandBuffer</type> <name>commandBuffer</name></param>
+            <param><type>VkInternalHandleNV</type>* <name>pHandle</name></param>
+        </command>
+    </commands>
+    <extensions>
+        <extension name="VK_NV_internal_handle" number="668" type="device" depends="VK_KHR_get_physical_device_properties2,VK_VERSION_1_1" author="NV" contact="Chris Lentini @clentini" supported="vulkan" nofeatures="true">
+            <require>
+                <enum value="1" name="VK_NV_INTERNAL_HANDLE_SPEC_VERSION" />
+                <enum value="&quot;VK_NV_internal_handle&quot;" name="VK_NV_INTERNAL_HANDLE_EXTENSION_NAME" />
+                <type name="VkInternalHandleNV" />
+                <command name="vkGetPhysicalDeviceInternalHandleNV" />
+                <command name="vkGetDeviceInternalHandleNV" />
+                <command name="vkGetQueueInternalHandleNV" />
+                <command name="vkGetCommandBufferInternalHandleNV" />
+            </require>
+        </extension>
+    </extensions>
+</registry>
