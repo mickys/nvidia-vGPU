@@ -1,3 +1,13 @@
+## Vulkan · private WDDM SPIR-V draw submission fixture
+
+Code commit: `2b8bba163c968fc457b0a58487f3184563356150` · 2026-11-27T12:16:10+02:00. Approved patch SHA-256: `b4a8e4f1bcabb5fd530657bcf3bd0fe84abf379b3c1f33a052dfa065a7657f1d`. Independent review `F01-01 independent review` approved the exact patch.
+
+The patch applied cleanly to current source with a 3-way apply and matched the reviewed change. The production ICD, test_vulkan_wddm_spirv_draw.exe, test_wddm_c6_callbacks.exe and test_vulkan_wddm.exe rebuilt on the merged tree with the internal SPIR-V submit switch, and all three Wine replays exited zero. The private ICD helper records the miniport SPIR-V feature at context open and submits the D3D SPIR-V packet with allocations in D3D order (target, VS, FS, optional vertices), the target as the sole write reference; it shares Render and ordered CPU-event completion with the buffer-copy path. The fixture checks both allocation layouts, capability and short-list rejection, replacement views, ordered event flags, Render and signal errors. The miniport Render callback now advances the DMA private-data cursor past the draw record; the callback replay submitted the cursor-derived extent with 2,864 DMA bytes and retired fence 2. Buffer-copy regression coverage passed.
+
+Private fixture evidence only, through mocked WDDM callbacks. The public queue still reports transfer only and the helper has no public Vulkan caller. No native GPU, guest, public draw or pixel-output qualification is claimed. Catalog statuses are unchanged.
+
+Evidence: `./evidence.html#vulkan-wddm-spirv-draw-2b8bba16`; qualification: `../tmp/qualification-queue/goal3/F01-01-wddm-spirv-draw/`.
+
 ## Vulkan · private storage-buffer backing fixture
 
 Code commit: `d464ef907edfedd610cf22facb1c497ebf3298ff` · 2026-11-27T12:12:13+02:00. Approved patch SHA-256: `e3c3c543df528fb35ad7a3095554ca5e748500508fecf809e8bf0aa6fc32959f`. Independent review `F02-01 independent review` approved the exact patch.
