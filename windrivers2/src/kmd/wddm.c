@@ -3461,7 +3461,10 @@ static NTSTATUS NTAPI osvgpu_wddm_add_device(
     PVOID *miniport_context)
 {
     osvgpu_wddm_adapter *adapter;
+    LARGE_INTEGER time;
 
+    KeQuerySystemTimePrecise(&time);
+    osvgpu_wddm_record_qword(L"AddDeviceTime100nsTrace", (ULONGLONG)time.QuadPart);
     if (physical_device == NULL || miniport_context == NULL) {
         osvgpu_wddm_record_qword(L"AddDeviceStatusTrace",
                                  STATUS_INVALID_PARAMETER);
@@ -3944,6 +3947,8 @@ static NTSTATUS APIENTRY osvgpu_wddm_query_adapter_info(
             info->features |= OSVGPU_UMD_FEATURE_VULKAN_BUFFER_COPY;
         if (OSVGPU_INTERNAL_SPIRV_SUBMIT)
             info->features |= OSVGPU_UMD_FEATURE_SPIRV_SUBMIT;
+        if (OSVGPU_SPIRV_RENDER_PASS_ENABLED)
+            info->features |= OSVGPU_UMD_FEATURE_SPIRV_RENDER_PASS;
         if (OSVGPU_INTERNAL_GEOMETRY_DRAW)
             info->features |= OSVGPU_UMD_FEATURE_GEOMETRY_DRAW;
         if (OSVGPU_INTERNAL_BC3_SRGB_DRAW)
@@ -8649,7 +8654,7 @@ static NTSTATUS osvgpu_wddm_render_copy(HANDLE context_handle,
 static NTSTATUS osvgpu_wddm_render_spirv(HANDLE context_handle, INOUT_PDXGKARG_RENDER args)
 {
     osvgpu_wddm_context *context = context_handle;
-    struct osvgpu_wddm_spirv_draw packet;
+    struct osvgpu_wddm_spirv_render_pass packet;
     struct osvgpu_draw_allocation views[4];
     uint64_t write_mask = 0;
     size_t words = 0;
@@ -8658,15 +8663,16 @@ static NTSTATUS osvgpu_wddm_render_spirv(HANDLE context_handle, INOUT_PDXGKARG_R
         sizeof(ULONG) <= OSVGPU_GRAPHICS_SEMA_CPU_OFF);
     if (!context || context->magic != OSVGPU_WDDM_CONTEXT_MAGIC ||
         !context->device || context->device->magic != OSVGPU_WDDM_DEVICE_MAGIC ||
-        !context->device->adapter || args->CommandLength != sizeof(packet) ||
-        !args->pAllocationList || args->AllocationListSize < 3 ||
+        !context->device->adapter || (args->CommandLength != sizeof(packet) &&
+            args->CommandLength != sizeof(packet.draw)) ||
+        !args->pAllocationList || !args->AllocationListSize ||
         args->AllocationListSize > RTL_NUMBER_OF(views) ||
         !args->pDmaBuffer || !args->pDmaBufferPrivateData ||
         args->DmaBufferPrivateDataSize < sizeof(osvgpu_wddm_dma_private) ||
         args->MultipassOffset)
         return STATUS_INVALID_PARAMETER;
     __try {
-        RtlCopyMemory(&packet, args->pCommand, sizeof(packet));
+        RtlCopyMemory(&packet, args->pCommand, args->CommandLength);
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         return STATUS_INVALID_PARAMETER;
     }
@@ -8689,7 +8695,7 @@ static NTSTATUS osvgpu_wddm_render_spirv(HANDLE context_handle, INOUT_PDXGKARG_R
     uint32_t *push = ExAllocatePool2(POOL_FLAG_NON_PAGED,
         capacity * sizeof(*push), OSVGPU_WDDM_CONTEXT_TAG);
     if (!push) return STATUS_INSUFFICIENT_RESOURCES;
-    int result = osvgpu_encode_c997_spirv_submission(&packet, sizeof(packet), views,
+    int result = osvgpu_encode_c997_spirv_submission(&packet.draw, args->CommandLength, views,
         args->AllocationListSize, write_mask, push, capacity, &words);
     NTSTATUS status = STATUS_INVALID_PARAMETER;
     if (result == OSVGPU_OK) {
@@ -8847,7 +8853,8 @@ static NTSTATUS APIENTRY osvgpu_wddm_render_clear(
         header[3] == OSVGPU_WDDM_COMMAND_TEXTURED_MRT_DRAW)
         return osvgpu_wddm_render_textured_draw(context_handle,args,header[3]);
 #if OSVGPU_INTERNAL_SPIRV_SUBMIT
-    if (header[3] == OSVGPU_WDDM_COMMAND_SPIRV_DRAW)
+    if (header[3] == OSVGPU_WDDM_COMMAND_SPIRV_DRAW ||
+        (OSVGPU_SPIRV_RENDER_PASS_ENABLED && header[3] == OSVGPU_WDDM_COMMAND_SPIRV_RENDER_PASS))
         return osvgpu_wddm_render_spirv(context_handle, args);
 #endif
     if (OSVGPU_INTERNAL_VULKAN_BUFFER_COPY && header[3] == OSVGPU_WDDM_COMMAND_COPY_BUFFER) {
@@ -10718,6 +10725,11 @@ NTSTATUS NTAPI DriverEntry(
      * with VidMm before their output allocation policy is established. */
     return STATUS_NOT_SUPPORTED;
 #else
-    return DxgkInitialize(driver_object, registry_path, &initialization);
+    LARGE_INTEGER time;
+    KeQuerySystemTimePrecise(&time);
+    osvgpu_wddm_record_qword(L"DriverEntryTime100nsTrace", (ULONGLONG)time.QuadPart);
+    const NTSTATUS status = DxgkInitialize(driver_object, registry_path, &initialization);
+    osvgpu_wddm_record_qword(L"DriverEntryStatusTrace", (ULONG)status);
+    return status;
 #endif
 }

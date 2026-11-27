@@ -752,7 +752,41 @@ static void spirv_draw(void)
     CHECK(doorbells == 2 && adapter.graphics_queue_count == 1 && notified_fence == 1);
     complete();
     CHECK(notified_fence == 2 && !faulted_fence && !adapter.graphics_queue_count);
-    printf("SPIR-V offline: %u DMA bytes, identity controls and fence 2 passed\n", p->bytes);
+    printf("SPIR-V offline: %lu DMA bytes, identity controls and fence 2 passed\n", p->bytes);
+
+    struct osvgpu_wddm_spirv_render_pass pass = {
+        .draw = {
+            .magic = OSVGPU_WDDM_COMMAND_MAGIC, .version = OSVGPU_WDDM_COMMAND_VERSION,
+            .size = sizeof(pass), .operation = OSVGPU_WDDM_COMMAND_SPIRV_RENDER_PASS,
+        },
+        .rgba = {0, 0x3f800000, 0, 0x3f800000},
+    };
+    backing[0].desc.width = 16;
+    backing[0].desc.height = 12;
+    args.pCommand = &pass;
+    args.CommandLength = sizeof(pass);
+    args.AllocationListSize = 1;
+    args.pDmaBuffer = p->dma;
+    args.DmaSize = sizeof(p->dma);
+    args.pDmaBufferPrivateData = &p->private;
+#if OSVGPU_SPIRV_RENDER_PASS_ENABLED
+    backing[0].desc.height = 40;
+    check_render_failure(&args, STATUS_INVALID_PARAMETER);
+    backing[0].desc.height = 12;
+    CHECK(osvgpu_encode_c997_linear_color_clear(backing[0].gpu_virtual_address, 128,
+        16, 12, 28, pass.rgba, p->expected, RTL_NUMBER_OF(p->expected), &words) == OSVGPU_OK);
+    CHECK(osvgpu_wddm_render_clear(&context, &args) == STATUS_SUCCESS);
+    CHECK(p->private.dma_bytes == words * sizeof(UINT) &&
+        !memcmp(p->dma, p->expected, p->private.dma_bytes));
+    CHECK((const BYTE *)args.pDmaBufferPrivateData ==
+        (const BYTE *)&p->private + sizeof(p->private));
+    printf("SPIR-V offline: 16x12 green clear-only packet and backing bounds passed\n");
+#else
+    CHECK(osvgpu_encode_c997_spirv_submission(&pass.draw, sizeof(pass), views, 1, 1,
+        p->expected, RTL_NUMBER_OF(p->expected), &words) == OSVGPU_DRAW_INVALID && !words);
+    check_render_failure(&args, STATUS_INVALID_PARAMETER);
+    printf("SPIR-V offline: mixed switches rejected the extended packet in dispatcher and decoder\n");
+#endif
 #else
     check_render_failure(&args, STATUS_INVALID_PARAMETER);
     printf("SPIR-V offline: default gate rejected the packet\n");

@@ -365,7 +365,7 @@ struct osvgpu_wddm_probe_state {
     D3DDDI_ALLOCATIONLIST *allocation_list;
     UINT allocation_list_size;
     bool destination_locked;
-    bool spirv_submit;
+    bool spirv_submit, spirv_render_pass;
 
     bool pending() const
     {
@@ -613,6 +613,24 @@ static inline NTSTATUS osvgpu_submit_wddm_spirv_draw(osvgpu_wddm_probe_state &st
         allocations, vertex_buffer ? 4 : 3, 0);
 }
 
+static inline NTSTATUS osvgpu_submit_wddm_spirv_render_pass(osvgpu_wddm_probe_state &state,
+    const osvgpu_wddm_calls &calls, osvgpu_wddm_spirv_render_pass packet,
+    D3DKMT_HANDLE color, D3DKMT_HANDLE vertex_program,
+    D3DKMT_HANDLE fragment_program, D3DKMT_HANDLE vertex_buffer)
+{
+    if (!state.spirv_render_pass) return STATUS_NOT_SUPPORTED;
+    if (!color || (packet.draw.state.vertex_count &&
+            (!vertex_program || !fragment_program || !vertex_buffer)))
+        return STATUS_INVALID_PARAMETER;
+    packet.draw.magic = OSVGPU_WDDM_COMMAND_MAGIC;
+    packet.draw.version = OSVGPU_WDDM_COMMAND_VERSION;
+    packet.draw.size = sizeof(packet);
+    packet.draw.operation = OSVGPU_WDDM_COMMAND_SPIRV_RENDER_PASS;
+    const D3DKMT_HANDLE allocations[] = {color, vertex_program, fragment_program, vertex_buffer};
+    return osvgpu_submit_wddm_packet(state, calls, &packet, sizeof(packet),
+        allocations, packet.draw.state.vertex_count ? 4 : 1, 0);
+}
+
 static inline NTSTATUS osvgpu_submit_probe_copy(osvgpu_wddm_probe_state &state,
     const osvgpu_wddm_calls &calls)
 {
@@ -700,6 +718,7 @@ static inline NTSTATUS osvgpu_open_wddm_transfer_queue(LUID luid,
     state.allocation_list = context.pAllocationList;
     state.allocation_list_size = context.AllocationListSize;
     state.spirv_submit = (info.features & OSVGPU_UMD_FEATURE_SPIRV_SUBMIT) != 0;
+    state.spirv_render_pass = (info.features & OSVGPU_UMD_FEATURE_SPIRV_RENDER_PASS) != 0;
     return STATUS_SUCCESS;
 }
 

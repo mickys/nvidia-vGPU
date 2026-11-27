@@ -24,6 +24,20 @@ struct osvgpu_wddm_spirv_draw {
     struct osvgpu_spirv_draw state;
 };
 
+/* Vulkan supplies the clear color. A zero vertex count encodes a clear-only
+ * pass with only the color allocation. The original D3D packet stays intact. */
+#define OSVGPU_WDDM_COMMAND_SPIRV_RENDER_PASS 21u
+#if defined(OSVGPU_INTERNAL_SPIRV_SUBMIT) && OSVGPU_INTERNAL_SPIRV_SUBMIT && \
+    defined(OSVGPU_INTERNAL_VULKAN_BUFFER_COPY) && OSVGPU_INTERNAL_VULKAN_BUFFER_COPY
+#define OSVGPU_SPIRV_RENDER_PASS_ENABLED 1
+#else
+#define OSVGPU_SPIRV_RENDER_PASS_ENABLED 0
+#endif
+struct osvgpu_wddm_spirv_render_pass {
+    struct osvgpu_wddm_spirv_draw draw;
+    uint32_t rgba[4];
+};
+
 int osvgpu_encode_c997_spirv_submission(const struct osvgpu_wddm_spirv_draw *,
     size_t bytes, const struct osvgpu_draw_allocation *, size_t allocation_count,
     uint64_t write_mask, uint32_t *push, size_t capacity, size_t *written);

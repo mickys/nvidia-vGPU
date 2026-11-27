@@ -864,11 +864,11 @@ VULKAN_ICD_PARTS := $(wildcard src/um/vulkan/*)
 .PHONY: vulkan-icd
 vulkan-icd: $(BUILD)/osvgpu-vulkan-icd.dll $(BUILD)/osvgpu-vulkan-x64.json
 
-$(BUILD)/osvgpu-vulkan-icd.dll: src/um/osvgpu_vulkan_icd.cpp src/um/osvgpu_vulkan_wddm.hpp include/osvgpu/shader.h include/osvgpu/umd_protocol.h include/osvgpu/compiler.h include/osvgpu/spirv_graphics.h $(VULKAN_ICD_PARTS) Makefile
+$(BUILD)/osvgpu-vulkan-icd.dll: src/um/osvgpu_vulkan_icd.cpp src/um/osvgpu_vulkan_wddm.hpp include/osvgpu/shader.h include/osvgpu/umd_protocol.h include/osvgpu/compiler.h include/osvgpu/spirv_graphics.h $(VULKAN_ICD_PARTS) Makefile src/shader.c
 	mkdir -p "$(BUILD)"
 	$(WINCXX) -std=c++17 -Wall -Wextra -Werror -O2 -fno-exceptions -fno-rtti \
 	  -DOSVGPU_ENABLE_PUBLIC_WDDM_DISCOVERY -Iinclude -idirafter "$(SDK_SHARED)" -idirafter "$(VULKAN_HEADERS)" -shared -static-libgcc -static-libstdc++ \
-	  -Wl,--no-insert-timestamp -o "$@" "$<" -lgdi32 -ldxgi -ldxguid
+	  -Wl,--no-insert-timestamp -o "$@" "$<" -lgdi32 -x c++ src/shader.c -ldxgi -ldxguid
 
 $(BUILD)/osvgpu-vulkan-x64.json: src/um/osvgpu-vulkan-x64.json
 	mkdir -p "$(BUILD)"
@@ -884,33 +884,33 @@ $(BUILD)/test_vulkan_icd.exe: tests/test_vulkan_icd.cpp Makefile
 .PHONY: vulkan-transfer-qualification
 vulkan-transfer-qualification: $(BUILD)/osvgpu-vulkan-transfer-qualification-icd.dll $(BUILD)/test_vulkan_transfer_qualification.exe
 
-$(BUILD)/osvgpu-vulkan-transfer-qualification-icd.dll: src/um/osvgpu_vulkan_icd.cpp src/um/osvgpu_vulkan_wddm.hpp include/osvgpu/shader.h include/osvgpu/umd_protocol.h include/osvgpu/spirv_graphics.h $(VULKAN_ICD_PARTS) Makefile
+$(BUILD)/osvgpu-vulkan-transfer-qualification-icd.dll: src/um/osvgpu_vulkan_icd.cpp src/um/osvgpu_vulkan_wddm.hpp include/osvgpu/shader.h include/osvgpu/umd_protocol.h include/osvgpu/spirv_graphics.h $(VULKAN_ICD_PARTS) Makefile src/shader.c
 	mkdir -p "$(BUILD)"
 	$(WINCXX) -std=c++17 -Wall -Wextra -Werror -O2 -fno-exceptions -fno-rtti \
 	  -DOSVGPU_ENABLE_PUBLIC_WDDM_DISCOVERY -Iinclude -idirafter "$(SDK_SHARED)" -idirafter "$(VULKAN_HEADERS)" -shared -static-libgcc -static-libstdc++ \
-	  -Wl,--no-insert-timestamp -o "$@" "$<" -lgdi32 -ldxgi -ldxguid
+	  -Wl,--no-insert-timestamp -o "$@" "$<" -lgdi32 -x c++ src/shader.c -ldxgi -ldxguid
 
 $(BUILD)/test_vulkan_transfer_qualification.exe: tests/test_vulkan_transfer_qualification.cpp tests/vulkan_transfer_qualification_logic.hpp Makefile
 	mkdir -p "$(BUILD)"
 	$(WINCXX) -std=c++17 -Wall -Wextra -Werror -O2 -idirafter "$(VULKAN_HEADERS)" \
 	  -static-libgcc -static-libstdc++ -Wl,--no-insert-timestamp -o "$@" "$<"
 
-$(BUILD)/test_vulkan_wddm.exe: tests/test_vulkan_wddm.cpp src/um/osvgpu_vulkan_icd.cpp src/um/osvgpu_vulkan_wddm.hpp include/osvgpu/shader.h include/osvgpu/umd_protocol.h include/osvgpu/compiler.h include/osvgpu/spirv_graphics.h $(VULKAN_ICD_PARTS) Makefile
+$(BUILD)/test_vulkan_wddm.exe: tests/test_vulkan_wddm.cpp src/um/osvgpu_vulkan_icd.cpp src/um/osvgpu_vulkan_wddm.hpp include/osvgpu/shader.h include/osvgpu/umd_protocol.h include/osvgpu/compiler.h include/osvgpu/spirv_graphics.h $(VULKAN_ICD_PARTS) Makefile src/shader.c
 	mkdir -p "$(BUILD)"
 	$(WINCXX) -std=c++17 -Wall -Wextra -Werror -O2 -Iinclude -idirafter "$(SDK_SHARED)" \
 	  -idirafter "$(VULKAN_HEADERS)" -DOSVGPU_WDDM_FIXTURE -DOSVGPU_DEVICE_MEMORY_REQUIREMENTS_FIXTURE -static -Wl,--no-insert-timestamp \
-	  -o "$@" "$<" src/um/osvgpu_vulkan_icd.cpp -ldxgi -ldxguid
+	  -o "$@" "$<" src/um/osvgpu_vulkan_icd.cpp -x c++ src/shader.c -ldxgi -ldxguid
 
 $(BUILD)/test_vulkan_wddm_spirv_draw.exe: tests/test_vulkan_wddm_spirv_draw.cpp src/um/osvgpu_vulkan_wddm.hpp include/osvgpu/shader.h include/osvgpu/umd_protocol.h include/osvgpu/spirv_graphics.h Makefile
 	mkdir -p "$(BUILD)"
 	$(WINCXX) -std=c++17 -Wall -Wextra -Werror -O2 -Iinclude -idirafter "$(SDK_SHARED)" \
 	  -static -Wl,--no-insert-timestamp -o "$@" "$<"
 
-$(BUILD)/test_vulkan_compute_pipeline.exe: tests/test_vulkan_compute_pipeline.cpp tests/vulkan_wddm_pipeline_stubs.cpp src/um/osvgpu_vulkan_icd.cpp src/um/osvgpu_vulkan_wddm.hpp include/osvgpu/shader.h include/osvgpu/umd_protocol.h include/osvgpu/compiler.h include/osvgpu/spirv_graphics.h $(VULKAN_ICD_PARTS) Makefile
+$(BUILD)/test_vulkan_compute_pipeline.exe: tests/test_vulkan_compute_pipeline.cpp tests/vulkan_wddm_pipeline_stubs.cpp src/um/osvgpu_vulkan_icd.cpp src/um/osvgpu_vulkan_wddm.hpp include/osvgpu/shader.h include/osvgpu/umd_protocol.h include/osvgpu/compiler.h include/osvgpu/spirv_graphics.h $(VULKAN_ICD_PARTS) Makefile src/shader.c
 	mkdir -p "$(BUILD)"
 	$(WINCXX) -std=c++17 -Wall -Wextra -Werror -O2 -Iinclude -idirafter "$(SDK_SHARED)" \
 	  -idirafter "$(VULKAN_HEADERS)" -DOSVGPU_WDDM_FIXTURE -static -Wl,--no-insert-timestamp \
-	  -o "$@" "$<" tests/vulkan_wddm_pipeline_stubs.cpp src/um/osvgpu_vulkan_icd.cpp -ldxgi -ldxguid
+	  -o "$@" "$<" tests/vulkan_wddm_pipeline_stubs.cpp src/um/osvgpu_vulkan_icd.cpp -x c++ src/shader.c -ldxgi -ldxguid
 
 # Instance, device, queue, command-buffer and synchronization basics through a
 # Vulkan loader on a real adapter; "offline" mode needs no adapter.
@@ -927,11 +927,11 @@ $(BUILD)/test_vulkan_core_basics.exe: tests/test_vulkan_core_basics.cpp tests/vu
 .PHONY: vulkan-core-lifetime-test
 vulkan-core-lifetime-test: $(BUILD)/test_vulkan_core_lifetime.exe
 
-$(BUILD)/test_vulkan_core_lifetime.exe: tests/test_vulkan_core_lifetime.cpp tests/vulkan_pool_lifetime.hpp src/um/osvgpu_vulkan_icd.cpp src/um/osvgpu_vulkan_wddm.hpp include/osvgpu/shader.h include/osvgpu/umd_protocol.h include/osvgpu/compiler.h include/osvgpu/spirv_graphics.h $(VULKAN_ICD_PARTS) Makefile
+$(BUILD)/test_vulkan_core_lifetime.exe: tests/test_vulkan_core_lifetime.cpp tests/vulkan_pool_lifetime.hpp src/um/osvgpu_vulkan_icd.cpp src/shader.c src/um/osvgpu_vulkan_wddm.hpp include/osvgpu/shader.h include/osvgpu/umd_protocol.h include/osvgpu/compiler.h include/osvgpu/spirv_graphics.h $(VULKAN_ICD_PARTS) Makefile
 	mkdir -p "$(BUILD)"
 	$(WINCXX) -std=c++17 -Wall -Wextra -Werror -O2 -Iinclude -idirafter "$(SDK_SHARED)" \
 	  -idirafter "$(VULKAN_HEADERS)" -DOSVGPU_WDDM_FIXTURE -static -Wl,--no-insert-timestamp \
-	  -o "$@" "$<" src/um/osvgpu_vulkan_icd.cpp -ldxgi -ldxguid
+	  -o "$@" "$<" src/um/osvgpu_vulkan_icd.cpp -x c++ src/shader.c -ldxgi -ldxguid
 
 # Native diagnosis helpers: what a loader enumerates, and the discovery probe
 # with every KMT call logged.
@@ -967,11 +967,11 @@ $(BUILD)/test_vulkan_dynamic_state_fixture.exe: DYNAMIC_STATE_DEFINES := -DOSVGP
 $(BUILD)/test_vulkan_dynamic_state_core13_fixture.exe: DYNAMIC_STATE_DEFINES := -DOSVGPU_DYNAMIC_STATE_FIXTURE \
   -DOSVGPU_FIXTURE_DEVICE_API_VERSION=VK_API_VERSION_1_3
 
-$(VULKAN_DYNAMIC_STATE_FIXTURES): tests/test_vulkan_dynamic_state.cpp src/um/osvgpu_vulkan_icd.cpp src/um/osvgpu_vulkan_wddm.hpp include/osvgpu/shader.h include/osvgpu/umd_protocol.h include/osvgpu/compiler.h include/osvgpu/spirv_graphics.h $(VULKAN_ICD_PARTS) Makefile
+$(VULKAN_DYNAMIC_STATE_FIXTURES): tests/test_vulkan_dynamic_state.cpp src/um/osvgpu_vulkan_icd.cpp src/um/osvgpu_vulkan_wddm.hpp include/osvgpu/shader.h include/osvgpu/umd_protocol.h include/osvgpu/compiler.h include/osvgpu/spirv_graphics.h $(VULKAN_ICD_PARTS) Makefile src/shader.c
 	mkdir -p "$(BUILD)"
 	$(WINCXX) -std=c++17 -Wall -Wextra -Werror -O2 -Iinclude -idirafter "$(SDK_SHARED)" \
 	  -idirafter "$(VULKAN_HEADERS)" -DOSVGPU_WDDM_FIXTURE $(DYNAMIC_STATE_DEFINES) -static \
-	  -Wl,--no-insert-timestamp -o "$@" "$<" src/um/osvgpu_vulkan_icd.cpp -ldxgi -ldxguid
+	  -Wl,--no-insert-timestamp -o "$@" "$<" src/um/osvgpu_vulkan_icd.cpp -x c++ src/shader.c -ldxgi -ldxguid
 
 .PHONY: vulkan-copy-probe
 vulkan-copy-probe: $(BUILD)/osvgpu-vulkan-copy-probe.exe
@@ -996,7 +996,7 @@ $(BUILD)/test_vulkan_objects_fixture.exe: tests/test_vulkan_objects.cpp src/um/o
 	mkdir -p "$(BUILD)"
 	$(WINCXX) -std=c++17 -Wall -Wextra -Werror -O2 -Iinclude -idirafter "$(SDK_SHARED)" \
 	  -idirafter "$(VULKAN_HEADERS)" -DOSVGPU_WDDM_FIXTURE -DOSVGPU_OBJECTS_FIXTURE -static \
-	  -Wl,--no-insert-timestamp -o "$@" "$<" src/um/osvgpu_vulkan_icd.cpp -ldxgi -ldxguid
+	  -Wl,--no-insert-timestamp -o "$@" "$<" src/um/osvgpu_vulkan_icd.cpp -x c++ src/shader.c -ldxgi -ldxguid
 
 # Opt-in OpenCL ICD discovery build. Supply private extracted Khronos headers and loader.
 OPENCL_CC ?= cc
