@@ -945,6 +945,16 @@ $(BUILD)/test_vulkan_wddm.exe: tests/test_vulkan_wddm.cpp src/um/osvgpu_vulkan_i
 	  -idirafter "$(VULKAN_HEADERS)" -DOSVGPU_WDDM_FIXTURE -DOSVGPU_DEVICE_MEMORY_REQUIREMENTS_FIXTURE -static -Wl,--no-insert-timestamp \
 	  -o "$@" "$<" src/um/osvgpu_vulkan_icd.cpp -x c++ src/shader.c -ldxgi -ldxguid
 
+# Exercise the production capability gate without a native adapter.
+.PHONY: vulkan-descriptor-bind-points-test
+vulkan-descriptor-bind-points-test: $(BUILD)/test_vulkan_descriptor_bind_points.exe
+
+$(BUILD)/test_vulkan_descriptor_bind_points.exe: tests/test_vulkan_descriptor_bind_points.cpp src/um/osvgpu_vulkan_icd.cpp src/um/osvgpu_vulkan_wddm.hpp $(VULKAN_ICD_PARTS) Makefile src/shader.c
+	mkdir -p "$(BUILD)"
+	$(WINCXX) -std=c++17 -Wall -Wextra -Werror -O2 -DOSVGPU_ENABLE_PUBLIC_WDDM_DISCOVERY \
+	  -Iinclude -idirafter "$(SDK_SHARED)" -idirafter "$(VULKAN_HEADERS)" \
+	  -static -Wl,--no-insert-timestamp -o "$@" "$<" -x c++ src/shader.c -lgdi32 -ldxgi -ldxguid
+
 $(BUILD)/test_vulkan_wddm_spirv_draw.exe: tests/test_vulkan_wddm_spirv_draw.cpp src/um/osvgpu_vulkan_wddm.hpp include/osvgpu/shader.h include/osvgpu/umd_protocol.h include/osvgpu/spirv_graphics.h Makefile
 	mkdir -p "$(BUILD)"
 	$(WINCXX) -std=c++17 -Wall -Wextra -Werror -O2 -Iinclude -idirafter "$(SDK_SHARED)" \

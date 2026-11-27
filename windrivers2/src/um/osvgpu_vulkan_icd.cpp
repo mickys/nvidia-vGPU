@@ -9889,8 +9889,11 @@ extern "C" void WINAPI osvgpu_vulkan_test_push_descriptor_template2_core(
         set_count != 0 && set_count <= 4 && sets &&
         (dynamic_offset_count == 0 || dynamic_offsets);
 #ifndef OSVGPU_WDDM_FIXTURE
-    valid = valid && bind_point == VK_PIPELINE_BIND_POINT_COMPUTE &&
-        compute_enabled(buffer->owner);
+    // Each bind point needs the path that consumes its descriptors.
+    valid = valid && (bind_point == VK_PIPELINE_BIND_POINT_COMPUTE ?
+        compute_enabled(buffer->owner) :
+        graphics_enabled(buffer->owner) &&
+            buffer->owner->transfer->backend.spirv_graphics_uniform);
 #endif
     uint64_t set_generations[4]{};
     AcquireSRWLockShared(&buffer->owner->sync_lock);
