@@ -71,7 +71,11 @@ class FakeHost:
             return {"pid": 7}
         if command == "guest-exec-status":
             s = self.last_script
-            if "INSTALLED" in s:
+            if "FLUSHED" in s:
+                out = "FLUSHED\n"
+            elif "WORKDISK" in s:
+                out = "WORKDISK W: 20G\n"
+            elif "INSTALLED" in s:
                 out = "INSTALLED oem7.inf 2026.11.27.358\n"
             elif "TIDY" in s:
                 out = "TIDY oem7.inf\n"
@@ -95,9 +99,12 @@ class FakeHost:
         if cmd == "mdevctl":
             p.stdout = self.mdevctl
         elif cmd == "qemu-img" and argv[1] == "create":
-            img = argv[-1]
+            if "-b" in argv:
+                img = argv[-1]
+                self.backing[img] = argv[argv.index("-b") + 1]
+            else:
+                img = argv[-2]
             Path(img).write_bytes(b"QFI")
-            self.backing[img] = argv[argv.index("-b") + 1]
         elif cmd == "qemu-img" and argv[1] == "convert":
             Path(argv[-1]).write_bytes(b"QFI-flat")
         elif cmd == "sha256sum":
@@ -123,6 +130,8 @@ class FakeHost:
                         d["state"] = "shut off"
                     else:
                         del self.doms[argv[2]]
+            elif sub == "domuuid":
+                p.stdout = "11111111-2222-3333-4444-555555555555\n"
             elif sub == "undefine":
                 self.doms.pop(argv[2], None)
         elif cmd == "systemd-run":
@@ -145,6 +154,7 @@ def seed_base(t, root, bid="b0001", version="2026.11.27.357"):
     d = root / "bases" / bid
     d.mkdir(parents=True)
     (d / "disk.qcow2").write_bytes(b"QFI-base")
+    (d / "work.qcow2").write_bytes(b"QFI-work")
     (d / "nvram.fd").write_bytes(b"\0" * 16)
     (d / "tpm-state").mkdir()
     (d / "tpm-state" / "tpm2-00.permall").write_bytes(b"tpm")
@@ -295,12 +305,15 @@ class RoundsTest(unittest.TestCase):
         d = self.root / "bases/b0002"
         self.assertTrue((d / "disk.qcow2").exists())
         self.assertIsNone(self.host.backing.get(str(d / "disk.qcow2")))
-        self.assertFalse((self.root / "bases/b0002.build").exists())
+        self.assertFalse((self.root / "slots/c00/disk.qcow2").exists())
         self.assertEqual(json.loads((d / "base.json").read_text())["driver_version"], "2026.11.27.358")
         self.assertEqual(self.t.current_base()["id"], "base/b0002")
-        self.assertNotIn("vgpu-round-c00", self.host.doms)
-        starts = [a for a in self.host.log if a[:2] == ["virsh", "create"]]
+        self.assertEqual(self.host.domstate("vgpu-round-c00"), "shut off", "builder stays defined")
+        self.assertFalse([a for a in self.host.log if a[:2] in (["virsh", "create"], ["virsh", "undefine"])])
+        starts = [a for a in self.host.log if a[:2] == ["virsh", "start"]]
         self.assertEqual(len(starts), 3, "install, tidy and gate each run on a fresh cold boot")
+        self.assertTrue((d / "work.qcow2").exists())
+        self.assertIsNone(self.host.backing.get(str(d / "work.qcow2")))
         self.assertEqual(self.t.audit(quiet=True), [])
 
     def test_base_build_gate_failure_keeps_work_until_gc(self):
@@ -309,10 +322,10 @@ class RoundsTest(unittest.TestCase):
         self.host.gate["Code"] = 43
         with self.assertRaises(RuntimeError):
             self.t.base_build(iso, pins)
-        work = self.root / "bases/b0002.build"
+        work = self.root / "slots/c00/disk.qcow2"
         self.assertTrue(work.exists())
         self.assertEqual(self.t.current_base()["id"], "base/b0001")
-        self.assertNotIn("vgpu-round-c00", self.host.doms)
+        self.assertEqual(self.host.domstate("vgpu-round-c00"), "shut off")
         self.assertEqual(self.t.audit(quiet=True), [])
         self.t.gc(apply=True)
         self.assertFalse(work.exists())
@@ -325,7 +338,72 @@ class RoundsTest(unittest.TestCase):
                                    "mdevs": [vr.DEFAULT_CONFIG["slots"]["c01"]["mdev"]]}
         with self.assertRaises(vr.Refused):
             self.t.base_build(iso, pins)
-        self.assertFalse((self.root / "bases/b0002.build").exists())
+        self.assertFalse((self.root / "slots/c00").exists())
+
+    def test_child_reset_reverts_system_and_keeps_work_disk(self):
+        seed_base(self.t, self.root)
+        self.t.slot_define(1)
+        self.t.round_open()
+        d = self.root / "slots/c01"
+        (d / "disk.qcow2").write_bytes(b"dirty system")
+        (d / "work.qcow2").write_bytes(b"my traces")
+        self.t.child_start("c01")
+        self.t.child_reset("c01", start=True)
+        self.assertEqual((d / "disk.qcow2").read_bytes(), b"QFI")
+        self.assertEqual((d / "work.qcow2").read_bytes(), b"my traces")
+        self.assertEqual(self.host.domstate("vgpu-round-c01"), "running")
+        self.assertEqual(self.t.ledger.live("child")["child/r0001/c01"]["resets"], 1)
+        self.t.round_close()
+        self.assertFalse((d / "work.qcow2").exists())
+        self.assertEqual(self.t.audit(quiet=True), [])
+
+    def test_refresh_build_without_package_adds_work_template(self):
+        seed_base(self.t, self.root)
+        (self.root / "bases/b0001/work.qcow2").unlink()
+        self.t.slot_define(1)
+        with self.assertRaises(vr.Refused):
+            self.t.round_open()
+        self.host.gate["Version"] = "2026.11.27.357"
+        bid = self.t.base_build(publish=True)
+        self.assertTrue((self.root / "bases" / bid / "work.qcow2").exists())
+        self.assertEqual(len([a for a in self.host.log if a[:2] == ["virsh", "start"]]), 2)
+        self.t.round_open()
+        self.assertEqual(self.t.audit(quiet=True), [])
+
+    def test_slot_layout_matches_base_and_redefine_keeps_uuid(self):
+        seed_base(self.t, self.root)
+        self.t.slot_define(1)
+        self.t.slot_define(1)
+        text = vr.domain_xml(self.t.cfg, "n", self.root / "slots/c01", "u", "m", 1, uuid="U", work="/w")
+        self.assertIn("<uuid>U</uuid>", text)
+        hostdev = text.split("<hostdev")[1].split("</hostdev>")[0]
+        self.assertIn("bus='0x03'", hostdev)
+        serial = text.split("<controller type='virtio-serial'")[1].split("</controller>")[0]
+        self.assertIn("bus='0x04'", serial)
+        self.assertIn(["virsh", "domuuid", "vgpu-round-c01"], self.host.log)
+
+    def test_killed_build_is_reported_and_collected(self):
+        seed_base(self.t, self.root)
+        work = self.root / "slots/c00/disk.qcow2"
+        work.parent.mkdir()
+        work.write_bytes(b"x")
+        self.host.backing[str(work)] = str(self.root / "bases/b0001/disk.qcow2")
+        self.t.ledger.append("intent", "build", "build/b0002", paths=[str(work)])
+        self.t.ledger.append("created", "build", "build/b0002")
+        self.assertTrue(any(p.startswith("abandoned build") for p in self.t.audit(quiet=True)))
+        self.t.gc(apply=True)
+        self.assertFalse(work.exists())
+        self.assertEqual(self.t.audit(quiet=True), [])
+
+    def test_reset_and_release_skip_the_guest_shutdown(self):
+        seed_base(self.t, self.root)
+        self.t.slot_define(1)
+        self.t.round_open()
+        self.t.child_start("c01")
+        self.host.log.clear()
+        self.t.child_reset("c01")
+        self.assertIn(["virsh", "destroy", "vgpu-round-c01"], self.host.log)
+        self.assertNotIn(["virsh", "shutdown", "vgpu-round-c01"], self.host.log)
 
     def test_ledger_compact_keeps_live_state(self):
         seed_base(self.t, self.root)

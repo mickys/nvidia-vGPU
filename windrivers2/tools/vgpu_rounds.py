@@ -54,10 +54,11 @@ DEFAULT_CONFIG = {
     "min_free_gib": 300,
     "base_reserve_gib": 40,
     "overlay_reserve_gib": 8,
+    "work_disk_gib": 20,
     "evidence_cap_mib": 50,
     "evidence_rounds": 10,
     "keep_bases": 2,
-    "shutdown_timeout_s": 120,
+    "shutdown_timeout_s": 300,
     "agent_timeout_s": 900,
 }
 
@@ -233,18 +234,28 @@ def next_id(prefix, existing):
     return f"{prefix}{(max(nums) + 1) if nums else 1:04d}"
 
 
-def domain_xml(cfg, name, slot_dir: Path, mdev, mac, vnc, media=None):
-    cdrom = ""
-    if media:
-        cdrom = f"""
-    <disk type='file' device='cdrom'>
-      <driver name='qemu' type='raw'/>
-      <source file='{media}'/>
-      <target dev='sdb' bus='sata'/>
-      <readonly/>
+def domain_xml(cfg, name, slot_dir: Path, mdev, mac, vnc, media=None, uuid=None, work=None):
+    """Slot hardware. The PCI and drive addresses are pinned to the layout the
+    base was installed on; any change makes Windows reinstall devices (and our
+    driver) on every fresh overlay."""
+    source = f"\n      <source file='{media}'/>" if media else ""
+    ident = f"\n  <uuid>{uuid}</uuid>" if uuid else ""
+    workdisk = ""
+    if work:
+        workdisk = f"""
+    <disk type='file' device='disk'>
+      <driver name='qemu' type='qcow2' discard='unmap' detect_zeroes='unmap'/>
+      <source file='{work}'/>
+      <target dev='sdc' bus='sata'/>
+      <serial>VGPUWORK</serial>
+      <address type='drive' controller='0' bus='0' target='0' unit='2'/>
     </disk>"""
+    ports = "".join(f"""
+    <controller type='pci' index='{i}' model='pcie-root-port'>
+      <address type='pci' domain='0x0000' bus='0x00' slot='0x02' function='0x{i - 1}'{" multifunction='on'" if i == 1 else ""}/>
+    </controller>""" for i in range(1, 5))
     return f"""<domain type='kvm' xmlns:qemu='http://libvirt.org/schemas/domain/qemu/1.0'>
-  <name>{name}</name>
+  <name>{name}</name>{ident}
   <memory unit='MiB'>{cfg['memory_mib']}</memory>
   <vcpu placement='static'>{cfg['vcpus']}</vcpu>
   <os>
@@ -267,26 +278,53 @@ def domain_xml(cfg, name, slot_dir: Path, mdev, mac, vnc, media=None):
       <source file='{slot_dir}/disk.qcow2'/>
       <target dev='sda' bus='sata'/>
       <boot order='1'/>
-    </disk>{cdrom}
-    <controller type='usb' model='qemu-xhci'/>
-    <controller type='virtio-serial'/>
+      <address type='drive' controller='0' bus='0' target='0' unit='0'/>
+    </disk>
+    <disk type='file' device='cdrom'>
+      <driver name='qemu' type='raw'/>{source}
+      <target dev='sdb' bus='sata'/>
+      <readonly/>
+      <address type='drive' controller='0' bus='0' target='0' unit='1'/>
+    </disk>{workdisk}
+    <controller type='pci' index='0' model='pcie-root'/>{ports}
+    <controller type='sata' index='0'>
+      <address type='pci' domain='0x0000' bus='0x00' slot='0x1f' function='0x2'/>
+    </controller>
+    <controller type='usb' index='0' model='qemu-xhci'>
+      <address type='pci' domain='0x0000' bus='0x02' slot='0x00' function='0x0'/>
+    </controller>
+    <controller type='virtio-serial' index='0'>
+      <address type='pci' domain='0x0000' bus='0x04' slot='0x00' function='0x0'/>
+    </controller>
     <interface type='bridge'>
       <mac address='{mac}'/>
       <source bridge='{cfg['bridge']}'/>
       <model type='e1000e'/>
+      <address type='pci' domain='0x0000' bus='0x01' slot='0x00' function='0x0'/>
     </interface>
-    <channel type='unix'><target type='virtio' name='org.qemu.guest_agent.0'/></channel>
-    <input type='tablet' bus='usb'/>
+    <channel type='unix'>
+      <target type='virtio' name='org.qemu.guest_agent.0'/>
+      <address type='virtio-serial' controller='0' bus='0' port='1'/>
+    </channel>
+    <input type='tablet' bus='usb'><address type='usb' bus='0' port='1'/></input>
+    <input type='mouse' bus='ps2'/>
+    <input type='keyboard' bus='ps2'/>
     <graphics type='vnc' port='{vnc}' autoport='no' listen='{cfg['vnc_listen']}' sharePolicy='ignore'>
       <listen type='address' address='{cfg['vnc_listen']}'/>
     </graphics>
-    <video><model type='vga' vram='16384' heads='1' primary='yes'/></video>
+    <video>
+      <model type='vga' vram='16384' heads='1' primary='yes'/>
+      <address type='pci' domain='0x0000' bus='0x00' slot='0x01' function='0x0'/>
+    </video>
     <hostdev mode='subsystem' type='mdev' managed='no' model='vfio-pci' display='off'>
       <source><address uuid='{mdev}'/></source>
+      <address type='pci' domain='0x0000' bus='0x03' slot='0x00' function='0x0'/>
     </hostdev>
     <memballoon model='none'/>
   </devices>
   <qemu:commandline>
+    <qemu:arg value='-set'/>
+    <qemu:arg value='device.sata0-0-0.rotation_rate=1'/>
     <qemu:arg value='-chardev'/>
     <qemu:arg value='socket,id=chrtpm,path=/run/{name}-tpm/swtpm.sock'/>
     <qemu:arg value='-tpmdev'/>
@@ -310,8 +348,7 @@ if($d.Count -eq 1){ $r.Version=$d[0].DriverVersion; $r.Oem=$d[0].InfName; $r.Cod
 $r.Service=(Get-CimInstance Win32_SystemDriver -Filter "Name='osvgpu-wddm'").State
 $r.Explorer=@(Get-Process explorer -IncludeUserName -ErrorAction SilentlyContinue | ForEach-Object UserName)
 $r.TestSigning=[bool](bcdedit /enum '{current}' | Select-String 'testsigning\s+Yes')
-$r.Bugchecks=@(Get-WinEvent -FilterHashtable @{LogName='System';Id=1001,41,6008;StartTime=$os.LastBootUpTime} -ErrorAction SilentlyContinue).Count
-$r.Store=@(Get-WindowsDriver -Online | Where-Object { (Split-Path -Leaf $_.OriginalFileName) -eq 'osvgpu-wddm.inf' } | ForEach-Object { "$($_.Driver):$($_.Version)" })
+$r.Bugchecks=@(Get-WinEvent -FilterHashtable @{LogName='System';ProviderName='Microsoft-Windows-WER-SystemErrorReporting';Id=1001} -ErrorAction SilentlyContinue).Count
 $r | ConvertTo-Json -Compress
 """
 
@@ -337,12 +374,33 @@ if($LASTEXITCODE -ne 0){throw "select $LASTEXITCODE"}
 "INSTALLED $($added[0].Driver) $version"
 """
 
+WORK_PS = r"""$ErrorActionPreference='Stop'
+$d=@(Get-Disk | Where-Object SerialNumber -match 'VGPUWORK')
+if($d.Count -ne 1){throw "work disk not found ($($d.Count))"}
+if($d[0].IsOffline){ Set-Disk -Number $d[0].Number -IsOffline $false }
+if($d[0].IsReadOnly){ Set-Disk -Number $d[0].Number -IsReadOnly $false }
+if($d[0].PartitionStyle -eq 'RAW'){
+  Initialize-Disk -Number $d[0].Number -PartitionStyle GPT
+  New-Partition -DiskNumber $d[0].Number -UseMaximumSize -DriveLetter W | Out-Null
+  Format-Volume -DriveLetter W -FileSystem NTFS -NewFileSystemLabel WORK -Confirm:$false | Out-Null
+}
+$v=Get-Volume -DriveLetter W
+if($v.FileSystemLabel -ne 'WORK'){throw 'W: is not the work volume'}
+& icacls W:\ /grant '*S-1-5-32-545:(OI)(CI)M' | Out-Null
+"WORKDISK W: $([int]($v.Size/1GB))G"
+"""
+
+FLUSH_PS = r"""$ErrorActionPreference='Stop'
+foreach($l in 'C','W'){ if(Get-Volume -DriveLetter $l -ErrorAction SilentlyContinue){ Write-VolumeCache -DriveLetter $l } }
+"FLUSHED"
+"""
+
 TIDY_PS = r"""$ErrorActionPreference='Continue'; $ProgressPreference='SilentlyContinue'
 $active=(Get-CimInstance Win32_PnPSignedDriver | Where-Object DeviceID -like 'PCI\VEN_10DE&DEV_26B1*').InfName
 Get-WindowsDriver -Online | Where-Object { (Split-Path -Leaf $_.OriginalFileName) -eq 'osvgpu-wddm.inf' -and $_.Driver -ne $active } | ForEach-Object { & pnputil.exe /delete-driver $_.Driver | Out-Null; "deleted $($_.Driver)" }
 foreach($p in 'C:\Windows\MEMORY.DMP','C:\Windows\Minidump','C:\Windows\LiveKernelReports'){ if(Test-Path $p){ Remove-Item -LiteralPath $p -Recurse -Force -ErrorAction SilentlyContinue } }
 Get-ChildItem C:\Windows\Temp -Force -ErrorAction SilentlyContinue | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
-wevtutil el | ForEach-Object { wevtutil cl "$_" 2>$null }
+foreach($l in 'System','Application','Setup','Security','Microsoft-Windows-Kernel-PnP/Configuration'){ wevtutil cl $l 2>$null }
 Optimize-Volume -DriveLetter C -ReTrim | Out-Null
 "TIDY $active"
 """
@@ -364,7 +422,10 @@ class Rounds:
     @property
     def cfg(self):
         p = self.root / "config.json"
-        return json.loads(p.read_text()) if p.exists() else dict(DEFAULT_CONFIG)
+        cfg = dict(DEFAULT_CONFIG)
+        if p.exists():
+            cfg.update(json.loads(p.read_text()))
+        return cfg
 
     def slot_dir(self, slot):
         return self.root / "slots" / slot
@@ -431,25 +492,31 @@ class Rounds:
                 dom = self.domain_name(slot)
                 d = self.slot_dir(slot)
                 xml_path = f"/etc/libvirt/qemu/{dom}.xml"
-                if f"slot/{slot}" in live and f"domain/{dom}" in live:
-                    self.say(f"{slot}: already defined")
-                    continue
-                if dom in domains and f"domain/{dom}" not in live:
+                known = f"slot/{slot}" in live and f"domain/{dom}" in live
+                if dom in domains and not known:
                     raise Refused(f"{dom} exists in libvirt but not in the ledger")
-                self.say(f"{slot}: define {dom} at {xml_path}, dir {d}, mdev {sc['mdev']}")
-                self.ledger.append("intent", "slot", f"slot/{slot}", path=str(d / "slot.json"), mdev=sc["mdev"])
-                d.mkdir(parents=True, exist_ok=True)
-                (d / "slot.json").write_text(json.dumps(dict(slot=slot, domain=dom, **sc), indent=1) + "\n")
-                self.ledger.append("created", "slot", f"slot/{slot}")
-                self.ledger.append("intent", "domain", f"domain/{dom}", path=xml_path, external=True)
-                xml = domain_xml(cfg, dom, d, sc["mdev"], sc["mac"], sc["vnc"])
+                uuid = None
+                if known:
+                    if domains.get(dom) != "shut off":
+                        raise Refused(f"{dom} must be shut off to redefine")
+                    uuid = self.host.run(["virsh", "domuuid", dom]).stdout.strip() or None
+                    self.say(f"{slot}: redefine {dom} (uuid {uuid})")
+                else:
+                    self.say(f"{slot}: define {dom} at {xml_path}, dir {d}, mdev {sc['mdev']}")
+                    self.ledger.append("intent", "slot", f"slot/{slot}", path=str(d / "slot.json"), mdev=sc["mdev"])
+                    d.mkdir(parents=True, exist_ok=True)
+                    (d / "slot.json").write_text(json.dumps(dict(slot=slot, domain=dom, **sc), indent=1) + "\n")
+                    self.ledger.append("created", "slot", f"slot/{slot}")
+                    self.ledger.append("intent", "domain", f"domain/{dom}", path=xml_path, external=True)
+                xml = domain_xml(cfg, dom, d, sc["mdev"], sc["mac"], sc["vnc"], uuid=uuid, work=d / "work.qcow2")
                 tmp = d / "domain.xml.tmp"
                 tmp.write_text(xml)
                 try:
                     self.host.run(["virsh", "define", str(tmp)])
                 finally:
                     tmp.unlink()
-                self.ledger.append("created", "domain", f"domain/{dom}")
+                if not known:
+                    self.ledger.append("created", "domain", f"domain/{dom}")
 
     def slot_undefine(self, slot):
         self.require_initialised()
@@ -541,13 +608,15 @@ class Rounds:
         return users
 
     # ---- base build (builder slot c00 on the borrowed mdev)
-    def base_build(self, package_iso, pins_json, publish=False):
+    def base_build(self, package_iso=None, pins_json=None, publish=False, tidy=True):
         self.require_initialised()
         cfg = self.cfg
-        pins = json.loads(Path(pins_json).read_text())
-        iso = Path(package_iso)
-        if self.host.run(["sha256sum", str(iso)]).stdout.split()[0] != pins["iso_sha256"]:
-            raise Refused("package ISO does not match pins.json")
+        pins = iso = None
+        if package_iso:
+            pins = json.loads(Path(pins_json).read_text())
+            iso = Path(package_iso)
+            if self.host.run(["sha256sum", str(iso)]).stdout.split()[0] != pins["iso_sha256"]:
+                raise Refused("package ISO does not match pins.json")
         with self.ledger.lock():
             if self.open_round():
                 raise Refused("a round is open; the builder borrows a slot mdev")
@@ -561,35 +630,72 @@ class Rounds:
                     raise Refused(f"mdev {mdev} is in use by {name}")
             self.check_budget((cfg["base_reserve_gib"] + cfg["overlay_reserve_gib"]) * GIB)
             bid = next_id("b", [k.split("/")[1] for k in self.ledger.state() if k.startswith("base/")])
-            work = self.root / "bases" / f"{bid}.build"
-            self.ledger.append("intent", "build", f"build/{bid}", path=str(work), parent=parent["id"])
-            work.mkdir(parents=True)
+            # The builder is a persistent domain with a fixed directory, like a slot.
+            work = self.slot_dir("c00")
+            build_paths = [str(work / n) for n in ("disk.qcow2", "nvram.fd", "tpm-state", "work.qcow2")]
+            if iso:
+                build_paths.append(str(work / "media"))
+            if any(Path(p).exists() for p in build_paths + [str(work / "media")]):
+                raise Refused(f"leftover builder state in {work}; run gc --apply")
+            self.ledger.append("intent", "build", f"build/{bid}", paths=build_paths, parent=parent["id"])
+            work.mkdir(parents=True, exist_ok=True)
             pdir = Path(parent["path"])
-            self._make_child_state(pdir, work)
-            (work / "media").mkdir()
-            shutil.copy2(iso, work / "media" / "package.iso")
+            self._make_child_state(pdir, work, with_work=False)
+            # The builder's work disk becomes the next base's template.
+            if (pdir / "work.qcow2").exists():
+                self.host.run(["qemu-img", "convert", "-O", "qcow2", str(pdir / "work.qcow2"), str(work / "work.qcow2")])
+            else:
+                self.host.run(["qemu-img", "create", "-q", "-f", "qcow2", str(work / "work.qcow2"), f"{cfg['work_disk_gib']}G"])
+            self.host.run(["chown", "libvirt-qemu:libvirt-qemu", str(work / "work.qcow2")])
+            media = None
+            if iso:
+                (work / "media").mkdir()
+                media = work / "media" / "package.iso"
+                shutil.copy2(iso, media)
             self.ledger.append("created", "build", f"build/{bid}")
         dom = PREFIX + "c00"
-        xml = domain_xml(cfg, dom, work, mdev, cfg["builder"]["mac"], cfg["builder"]["vnc"], media=work / "media" / "package.iso")
-        (work / "domain.xml").write_text(xml)
+        with self.ledger.lock():
+            # Define once, then only update the definition: the domain is never undefined.
+            uuid = None
+            if self.host.domstate(dom) is not None:
+                uuid = self.host.run(["virsh", "domuuid", dom]).stdout.strip() or None
+            if f"domain/{dom}" not in self.ledger.live():
+                self.ledger.append("intent", "domain", f"domain/{dom}", path=f"/etc/libvirt/qemu/{dom}.xml", external=True)
+            xml = domain_xml(cfg, dom, work, mdev, cfg["builder"]["mac"], cfg["builder"]["vnc"], media=media,
+                             uuid=uuid, work=work / "work.qcow2")
+            tmp = work / "domain.xml.tmp"
+            tmp.write_text(xml)
+            try:
+                self.host.run(["virsh", "define", str(tmp)])
+            finally:
+                tmp.unlink()
+            if f"domain/{dom}" not in self.ledger.live():
+                self.ledger.append("created", "domain", f"domain/{dom}")
+        version = None
         try:
-            self._cold_start(dom, work, transient=True)
-            hashes = "\n".join(f" '{k}'='{v}'" for k, v in pins["members"].items())
-            out = self._guest_ps(dom, INSTALL_PS.replace("@MANIFEST@", pins["manifest_sha256"]).replace("@HASHES@", hashes))
-            m = re.search(r"INSTALLED (oem\d+\.inf) (\S+)", out)
-            if not m:
-                raise RuntimeError(f"install did not report success: {out[-400:]}")
-            version = m.group(2)
-            self.say(f"installed {m.group(1)} {version}")
-            self._cold_stop(dom)
-            self._cold_start(dom, work, transient=True)
-            self.say(self._guest_ps(dom, TIDY_PS).strip())
-            self._cold_stop(dom)
-            self._cold_start(dom, work, transient=True)
+            self._cold_start(dom, work)
+            if iso:
+                hashes = "\n".join(f" '{k}'='{v}'" for k, v in pins["members"].items())
+                out = self._guest_ps(dom, INSTALL_PS.replace("@MANIFEST@", pins["manifest_sha256"]).replace("@HASHES@", hashes))
+                m = re.search(r"INSTALLED (oem\d+\.inf) (\S+)", out)
+                if not m:
+                    raise RuntimeError(f"install did not report success: {out[-400:]}")
+                version = m.group(2)
+                self.say(f"installed {m.group(1)} {version}")
+                self._flush_and_kill(dom)
+                self._cold_start(dom, work)
+            out = self._guest_ps(dom, WORK_PS)
+            if "WORKDISK W:" not in out:
+                raise RuntimeError(f"work disk not ready: {out[-300:]}")
+            if tidy:
+                self.say(self._guest_ps(dom, TIDY_PS).strip())
+            self._flush_and_kill(dom)
+            self._cold_start(dom, work)
             gate = self._gate(dom, version)
-            self._cold_stop(dom)
+            version = gate["Version"]
+            self._flush_and_kill(dom)
         except Exception:
-            self._cold_stop(dom, quiet=True)
+            self._cold_stop(dom, quiet=True, discard=True)
             self.say(f"build failed; {work} kept for inspection, remove with gc --apply")
             with self.ledger.lock():
                 self.ledger.append("failed", "build", f"build/{bid}", keep=True)
@@ -600,22 +706,34 @@ class Rounds:
             dest.mkdir()
             self.host.run(["nice", "-n", "19", "ionice", "-c2", "-n7", "qemu-img", "convert", "-O", "qcow2",
                            str(work / "disk.qcow2"), str(dest / "disk.qcow2")], timeout=7200)
+            self.host.run(["qemu-img", "convert", "-O", "qcow2", str(work / "work.qcow2"), str(dest / "work.qcow2")])
             shutil.copy2(work / "nvram.fd", dest / "nvram.fd")
             shutil.copytree(work / "tpm-state", dest / "tpm-state", symlinks=True)
+            self.host.run(["chown", "-R", "libvirt-qemu:libvirt-qemu", str(dest)])
             meta = {"id": bid, "parent": parent["id"], "driver_version": version,
-                    "package_iso_sha256": pins["iso_sha256"], "gate": {"result": "pass", "ts": gate["Boot"], "detail": gate}}
+                    "package_iso_sha256": pins["iso_sha256"] if pins else None, "gate": {"result": "pass", "ts": gate["Boot"], "detail": gate}}
             (dest / "base.json").write_text(json.dumps(meta, indent=1) + "\n")
             os.chmod(dest / "disk.qcow2", 0o444)
+            os.chmod(dest / "work.qcow2", 0o444)
             self.ledger.append("created", "base", f"base/{bid}", driver_version=version)
             self.ledger.append("removing", "build", f"build/{bid}")
-            remove_exact(work, self.root)
+            for bp in build_paths:
+                if Path(bp).exists():
+                    remove_exact(Path(bp), self.root)
             self.ledger.append("removed", "build", f"build/{bid}")
         self.say(f"built {bid} from {parent['id']} with driver {version}")
         if publish:
             self.base_publish(bid)
         return bid
 
-    def _make_child_state(self, base_dir: Path, dest: Path):
+    def _make_child_state(self, base_dir: Path, dest: Path, with_work=True):
+        """System overlay, NVRAM and TPM from the base. The work disk is a
+        separate overlay on the base's formatted template; `child reset`
+        recreates the system state and leaves the work disk alone."""
+        if with_work and not (dest / "work.qcow2").exists():
+            self.host.run(["qemu-img", "create", "-q", "-f", "qcow2", "-F", "qcow2", "-b",
+                           str(base_dir / "work.qcow2"), str(dest / "work.qcow2")])
+            self.host.run(["chown", "libvirt-qemu:libvirt-qemu", str(dest / "work.qcow2")])
         self.host.run(["qemu-img", "create", "-q", "-f", "qcow2", "-F", "qcow2", "-b",
                        str(base_dir / "disk.qcow2"), str(dest / "disk.qcow2")])
         shutil.copy2(base_dir / "nvram.fd", dest / "nvram.fd")
@@ -650,14 +768,11 @@ class Rounds:
         self.host.run(["systemctl", "stop", unit], check=False)
         self.host.run(["systemctl", "reset-failed", unit], check=False)
 
-    def _cold_start(self, dom, state_dir: Path, transient=False):
+    def _cold_start(self, dom, state_dir: Path):
         if self.host.domstate(dom) == "running":
             raise Refused(f"{dom} is already running")
         self._start_tpm(dom, state_dir)
-        if transient:
-            self.host.run(["virsh", "create", str(state_dir / "domain.xml")])
-        else:
-            self.host.run(["virsh", "start", dom])
+        self.host.run(["virsh", "start", dom])
         limit = self.cfg["agent_timeout_s"]
         waited = 0
         while waited < limit:
@@ -668,9 +783,13 @@ class Rounds:
             waited += 5
         raise RuntimeError(f"{dom}: guest agent not up after {limit}s")
 
-    def _cold_stop(self, dom, quiet=False):
+    def _cold_stop(self, dom, quiet=False, discard=False):
+        """Power the guest off. `discard` skips the Windows shutdown: use it
+        only when the system overlay is about to be thrown away."""
         state = self.host.domstate(dom)
-        if state not in (None, "shut off"):
+        if discard and state not in (None, "shut off"):
+            self.host.run(["virsh", "destroy", dom], check=False)
+        elif state not in (None, "shut off"):
             self.host.run(["virsh", "shutdown", dom], check=False)
             waited = 0
             while waited < self.cfg["shutdown_timeout_s"] and self.host.domstate(dom) not in (None, "shut off"):
@@ -680,7 +799,14 @@ class Rounds:
                 if not quiet:
                     self.say(f"{dom}: no clean shutdown after {waited}s, destroying")
                 self.host.run(["virsh", "destroy", dom], check=False)
+            elif not quiet:
+                self.say(f"{dom}: clean shutdown in {waited}s")
         self._stop_tpm(dom)
+
+    def _flush_and_kill(self, dom):
+        """Write the guest's disk caches out, then power off without a Windows shutdown."""
+        self._guest_ps(dom, FLUSH_PS, limit=120)
+        self._cold_stop(dom, quiet=True, discard=True)
 
     def _guest_ps(self, dom, script, limit=900):
         args = ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-EncodedCommand",
@@ -702,7 +828,7 @@ class Rounds:
         raise RuntimeError(f"{dom}: script did not finish in {limit}s")
 
     def _gate(self, dom, version=None):
-        self.host.sleep(30)
+        self.host.sleep(15)
         out = self._guest_ps(dom, GATE_PS)
         g = json.loads(out.strip().splitlines()[-1])
         problems = []
@@ -717,7 +843,7 @@ class Rounds:
         if not g.get("TestSigning"):
             problems.append("testsigning off")
         if g.get("Bugchecks"):
-            problems.append(f"{g['Bugchecks']} bugcheck/dirty-shutdown events")
+            problems.append(f"{g['Bugchecks']} bugcheck events")
         if problems:
             raise RuntimeError(f"{dom}: gate failed: {'; '.join(problems)}")
         self.say(f"{dom}: gate pass {g.get('Version')} code 0, desktop {','.join(g['Explorer'])}")
@@ -739,6 +865,8 @@ class Rounds:
             slots = sorted(k.split("/")[1] for k in self.ledger.live("slot"))
             if not slots:
                 raise Refused("no slots defined")
+            if not (Path(base["path"]) / "work.qcow2").exists():
+                raise Refused(f"{base['id']} has no work disk template; run base build to refresh it")
             self.check_budget(len(slots) * cfg["overlay_reserve_gib"] * GIB)
             rid = next_id("r", [k.split("/")[1] for k in self.ledger.state() if k.startswith("round/")])
             self._expire_evidence(rid)
@@ -747,7 +875,7 @@ class Rounds:
             for slot in slots:
                 d = self.slot_dir(slot)
                 key = f"child/{rid}/{slot}"
-                paths = [str(d / "disk.qcow2"), str(d / "nvram.fd"), str(d / "tpm-state")]
+                paths = [str(d / "disk.qcow2"), str(d / "nvram.fd"), str(d / "tpm-state"), str(d / "work.qcow2")]
                 if any(Path(p).exists() for p in paths):
                     raise Refused(f"{slot}: leftover child state in {d}")
                 self.ledger.append("intent", "child", key, paths=paths, slot=slot, round=rid, base=base["id"])
@@ -779,10 +907,28 @@ class Rounds:
     def child_stop(self, slot):
         self._cold_stop(self.domain_name(slot))
 
+    def child_reset(self, slot, start=False):
+        """Revert the system disk, NVRAM and TPM to the round's base. The work disk is kept."""
+        rnd, child = self._child(slot)
+        self._cold_stop(self.domain_name(slot), discard=True)
+        with self.ledger.lock():
+            base = self.ledger.live("base")[rnd["base"]]
+            d = self.slot_dir(slot)
+            n = child.get("resets", 0) + 1
+            self.ledger.append("created", "child", child["id"], resets=n, resetting=True)
+            for name in ("disk.qcow2", "nvram.fd", "tpm-state"):
+                if (d / name).exists():
+                    remove_exact(d / name, self.root)
+            self._make_child_state(Path(base["path"]), d)
+            self.ledger.append("created", "child", child["id"], resetting=False)
+        self.say(f"reset {child['id']} to {rnd['base']} (reset {n}); work disk kept")
+        if start:
+            self.child_start(slot)
+
     def child_release(self, slot, evidence=(), failed=False):
         rnd, child = self._child(slot)
         rid = rnd["id"].split("/")[1]
-        self._cold_stop(self.domain_name(slot))
+        self._cold_stop(self.domain_name(slot), discard=True)
         with self.ledger.lock():
             files = [Path(e) for e in evidence]
             if files:
@@ -841,7 +987,7 @@ class Rounds:
             owned += [Path(p) for p in paths_of(v) if not v.get("external")]
         for v in state.values():
             if v["op"] == "failed" and v.get("keep"):
-                owned.append(Path(v["path"]))
+                owned += [Path(p) for p in paths_of(v)]
         owned_set = set(owned)
 
         def covered(p: Path):
@@ -853,6 +999,8 @@ class Rounds:
                 rel = p.relative_to(self.root)
                 if len(rel.parts) == 1 and rel.parts[0] in CONTROL:
                     continue
+                if rel.parts == ("slots", "c00"):
+                    continue  # the builder's permanent directory
                 if not covered(p):
                     problems.append(f"orphan: {p}")
                     dirs[:] = [d for d in dirs if d != name]
@@ -866,9 +1014,13 @@ class Rounds:
             if v["op"] in ("intent", "removing"):
                 problems.append(f"unresolved {v['op']}: {v['id']}")
         domains = self.host.domains()
+        if domains.get(PREFIX + "c00") != "running":
+            for v in live.values():
+                if v["kind"] == "build":
+                    problems.append(f"abandoned build: {v['id']} (no builder running; gc --apply removes it)")
         ours = {k.split("/", 1)[1] for k in live if k.startswith("domain/")}
         for name, st in domains.items():
-            if name.startswith(PREFIX) and name not in ours and not (name == PREFIX + "c00" and st == "running"):
+            if name.startswith(PREFIX) and name not in ours:
                 problems.append(f"unledgered domain: {name} ({st})")
         for name in ours:
             if name not in domains:
@@ -880,23 +1032,32 @@ class Rounds:
                 for u in self.host.domain_mdevs(name) & set(slot_mdevs):
                     problems.append(f"slot {slot_mdevs[u]} mdev {u} attached to running {name}")
         bases = {str(Path(v["path"]) / "disk.qcow2") for v in live.values() if v["kind"] == "base"}
+        templates = {str(Path(v["path"]) / "work.qcow2") for v in live.values() if v["kind"] == "base"}
+        for v in live.values():
+            if v["kind"] == "child":
+                if v.get("resetting"):
+                    problems.append(f"{v['id']}: reset was interrupted; run child reset again")
+                w = [p for p in paths_of(v) if p.endswith("/work.qcow2")]
+                if w and Path(w[0]).exists() and self.host.backing_file(w[0]) not in templates:
+                    problems.append(f"{v['id']}: work disk backing is not a live base template")
         for v in live.values():
             if v["kind"] in ("child", "build"):
-                disk = paths_of(v)[0] if v["kind"] == "child" else str(Path(v["path"]) / "disk.qcow2")
+                disk = paths_of(v)[0]
                 if Path(disk).exists():
                     b = self.host.backing_file(disk)
                     if b not in bases:
                         problems.append(f"{v['id']}: backing {b} is not a live base")
         for v in live.values():
             if v["kind"] == "base":
-                b = self.host.backing_file(str(Path(v["path"]) / "disk.qcow2"))
-                if b:
-                    problems.append(f"{v['id']}: base has a backing file {b}")
+                for f in ("disk.qcow2", "work.qcow2"):
+                    b = self.host.backing_file(str(Path(v["path"]) / f))
+                    if b:
+                        problems.append(f"{v['id']}: {f} has a backing file {b}")
         for cmd in self.host.processes():
             m = re.search(r"tpmstate dir=(\S+?)/tpm-state", cmd)
             if m and str(self.root) in m.group(1):
                 d = Path(m.group(1))
-                dom = PREFIX + ("c00" if d.name.endswith(".build") else d.name)
+                dom = PREFIX + d.name
                 if domains.get(dom) != "running":
                     problems.append(f"swtpm running for {d} while {dom} is not running")
         used = tree_size(self.root)
@@ -918,6 +1079,8 @@ class Rounds:
                     actions.append(("discard", v))
                 elif v["op"] == "removing":
                     actions.append(("finish-remove", v))
+                elif v["kind"] == "build" and v["op"] == "created" and self.host.domstate(PREFIX + "c00") != "running":
+                    actions.append(("discard", v))
             for kind, v in actions:
                 ps = [p for p in paths_of(v) if Path(p).exists() and not v.get("external")]
                 self.say(f"{kind} {v['id']}: {' '.join(ps) or '(nothing on disk)'}")
@@ -963,13 +1126,15 @@ def main(argv=None):
     b = sub.add_parser("base"); bs = b.add_subparsers(dest="sub", required=True)
     x = bs.add_parser("import"); x.add_argument("dir"); x.add_argument("--src", required=True); x.add_argument("--note", default="")
     x = bs.add_parser("publish"); x.add_argument("id")
-    x = bs.add_parser("build"); x.add_argument("--package", required=True); x.add_argument("--pins", required=True)
+    x = bs.add_parser("build"); x.add_argument("--package"); x.add_argument("--pins")
+    x.add_argument("--skip-tidy", action="store_true")
     x.add_argument("--publish", action="store_true")
     r = sub.add_parser("round"); rs = r.add_subparsers(dest="sub", required=True)
     rs.add_parser("open"); rs.add_parser("close")
     c = sub.add_parser("child"); cs = c.add_subparsers(dest="sub", required=True)
     for n in ("start", "stop"):
         x = cs.add_parser(n); x.add_argument("slot")
+    x = cs.add_parser("reset"); x.add_argument("slot"); x.add_argument("--start", action="store_true")
     x = cs.add_parser("release"); x.add_argument("slot"); x.add_argument("--evidence", nargs="*", default=[])
     x.add_argument("--failed", action="store_true")
     sub.add_parser("audit")
@@ -985,11 +1150,12 @@ def main(argv=None):
         elif a.cmd == "slot": t.slot_undefine(a.slot)
         elif a.cmd == "base" and a.sub == "import": t.base_import(a.dir, a.src, a.note)
         elif a.cmd == "base" and a.sub == "publish": t.base_publish(a.id)
-        elif a.cmd == "base": t.base_build(a.package, a.pins, a.publish)
+        elif a.cmd == "base": t.base_build(a.package, a.pins, a.publish, tidy=not a.skip_tidy)
         elif a.cmd == "round" and a.sub == "open": t.round_open()
         elif a.cmd == "round": t.round_close()
         elif a.cmd == "child" and a.sub == "start": t.child_start(a.slot)
         elif a.cmd == "child" and a.sub == "stop": t.child_stop(a.slot)
+        elif a.cmd == "child" and a.sub == "reset": t.child_reset(a.slot, a.start)
         elif a.cmd == "child": t.child_release(a.slot, a.evidence, a.failed)
         elif a.cmd == "audit": return 1 if t.audit() else 0
         elif a.cmd == "gc": t.gc(a.apply)

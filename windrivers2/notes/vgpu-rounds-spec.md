@@ -104,6 +104,10 @@ A slot is the permanent pairing of one domain, one mdev, one MAC and one directo
 
 Every mutating command prints the exact paths it will touch before acting.
 
+## Slot hardware
+
+Slot and builder domains use one fixed layout with pinned PCI and drive addresses, identical to the one the base was installed on. A different layout makes Windows treat the vGPU as a new device and reinstall the driver on every fresh overlay (seen 2026-11-27: 85-90 s boots and a new device instance). With the pinned layout a child keeps the base's device instance.
+
 ## Cold boot only
 
 A reboot inside the guest keeps the same QEMU process, so the host vGPU manager never sees a new start and the driver comes back with Code 43 (seen on the seed, 2026-11-27). Every boot must be a fresh QEMU process:
@@ -116,9 +120,9 @@ A reboot inside the guest keeps the same QEMU process, so the host vGPU manager 
 
 ## Lifecycles
 
-**Child.** `round open` creates `disk.qcow2` with `qemu-img create -f qcow2 -F qcow2 -b <base>` and copies NVRAM. A worker runs `child start`, does its work, and always ends with `child release` (from a `trap` or the unit's `ExecStopPost`), so a crash, timeout or cancelled worker ends in the same cleanup as a success. `round close` releases any child a worker left behind. After release the slot's domain and mdev remain and its directory holds only `slot.json`.
+**Child.** `round open` gives every slot a system overlay, NVRAM and TPM copy from the base, plus a work-disk overlay (`W:`, 20 GiB) on the base's formatted template. `child reset cNN [--start]` destroys the VM and recreates the system overlay, NVRAM and TPM from the base; the work disk is kept. `child release` and `round close` destroy the VM and remove everything including the work disk, so copy results out first (`--evidence`). Reset and release never wait for a Windows shutdown. Domains are only started and destroyed, never undefined.
 
-**Base.** `base build --package <iso> --pins <pins.json>` boots a builder overlay of the current base as transient domain `vgpu-round-c00` on the borrowed `c01` mdev. It installs the package, then cold boots to tidy (old `osvgpu` packages, dumps, temp, logs, trim), then cold boots again for the gate. It converts the overlay into a standalone `bases/bNNNN/disk.qcow2`. Bases never have backing files, so there is no chain to flatten. `base publish` requires a recorded gate pass. A failed build keeps `bases/bNNNN.build/` for inspection until `gc --apply` removes it.
+**Base.** `base build [--package <iso> --pins <pins.json>] [--skip-tidy] [--publish]` starts the permanent builder domain `vgpu-round-c00` (files in `slots/c00/`, borrowed `c01` mdev) on an overlay of the current base. It installs the package if one is given, makes sure the `W:` work disk is formatted, cold boots again for the gate, and writes a standalone `bases/bNNNN/` with `disk.qcow2` and the `work.qcow2` template. The builder is never shut down through Windows: the tool flushes the guest's volumes and destroys the VM, so the gate fails only on a real bugcheck. A failed build keeps its files in `slots/c00/` until `gc --apply`.
 
 **Round.** One round is open at a time. `round close` must succeed before `base publish` retires anything.
 
@@ -173,3 +177,7 @@ The gate for `b0001` is the same as for every later base: cold boot, no bugcheck
 - 6 GB vGPU framebuffer (6Q) and 8 GB guest RAM per child.
 - Old clone directories on `edi` removed before the first round.
 - Soft budget enforced by the tool; a hard cap is still open.
+
+## Open issue: starting several children at once
+
+Measured 2026-11-27 on `b0002`: one VM alone reaches a responding agent in 35-50 s; one child reset while three others run took 100 s; four children started together took 330 s, with the driver announcing itself to the vGPU manager 4 minutes after VM start in all four at the same second. Cause not yet known. Until it is, start children one at a time.
