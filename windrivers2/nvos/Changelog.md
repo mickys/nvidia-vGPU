@@ -1,3 +1,13 @@
+## Tooling · signed WDDM trial packages with a version guard; clean builder shutdown and failure recovery in `vgpu-rounds` (no Vulkan command status change)
+
+Code commit: `0660b2e96b6be0404fc87a7ec473fe8bdca04b76` · 2026-11-27T16:34:34+02:00. Approved patch SHA-256: `70d62f5455752a8af926a1d9fe514b25471ffb64e6a5af83b4ba9cca6ac7c197`. Independent review `F05-01d review` approved the exact patch.
+
+The patch applied cleanly to current source; the merged tree equals the reviewed tree `bf79e070122c4134e7bf1ccab380e23b1600e9a4`. Tooling only, no driver code changes. The new `make wddm-trial-package` target builds the shared signed WDDM package and checks, before catalog generation, that the staged INF `DriverVer` matches the signed SYS `FILEVERSION` in the selected package. It then writes the deferred selector, a `DRIVER-VER` receipt and `SHA256SUMS` at the media root derived from `OSVGPU_PACKAGE_DIR`. An explicit trial request rejects empty `BUILD` and package paths and paths with whitespace or quote characters. The WoW64 draft packager runs the same guard. In `vgpu_rounds.py`, the deferred install waits for a confirmed clean shutdown (active domain, successful shutdown command, verified shut-off within a bounded deadline). Trial users can request the same behavior with `child stop --require-clean`. Builder failures are retained through ledger compaction and block new builds until GC. Cleanup verifies destroy and shut-off, and GC reconciles interrupted defines. On the merged tree, 28 rounds, 16 delivery and 6 release unit tests and `make test` passed. The signed package replay built .9032 packages with the default `out/osvgpu-wddm` and a custom package beside a stale sibling. Both receipts matched the selected package exactly. Injecting the signed .357 SYS stopped the build before any catalog or receipt was written. The new `vgpu-rounds` is not yet installed on host edi.
+
+Unchanged: no Vulkan catalog rows change.
+
+Qualification: `../tmp/qualification-queue/goal3/F05-01d-trial-version-and-cold-install/`.
+
 ## Vulkan · render extents, indexed draws and ordered color attachments: 24 native passes on a c03 trial miniport (6 newly native), off by default in the released driver
 
 Code commit: `b5fdcec496a9e5b9acf5d349dbc2b0c27c742dab` · 2026-11-27T16:06:04+02:00. Approved patch SHA-256: `d6afd2d0c739c829b97712eddb799128ab7eab1224f991633f6986338535d3f0`. Independent review `F01-06c review` approved the exact patch.
