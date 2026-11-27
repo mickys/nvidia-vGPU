@@ -1,3 +1,21 @@
+## Vulkan · Win32 surfaces, VK_EXT_debug_utils and debug report: 15 native passes, 3 verified existing, 193 verified absent, 14 blocked by no swapchain or present path (c04, driver 357)
+
+Code commit: `4a7dc565630260999b4ad23856a890a0f4f2fefb` · 2026-11-28T00:01:39+02:00. Approved patch SHA-256: `fde25d93943512213130b7e1d26e64f48172be18e860fe049dd253e44bb8a63d`. Independent review `G04-01e review` approved the exact patch.
+
+The ICD advertises `VK_KHR_surface` and `VK_KHR_win32_surface` (surfaces are created and destroyed; support queries report VK_FALSE because nothing is presentable) and `VK_EXT_debug_utils` (object names and tags, queue and command buffer labels including labels split across primaries, messengers, creation-time sampler names), in new `src/um/vulkan/surface.inc`, `debug_utils_dispatch.inc` and `wsi_state.hpp` with small hooks in `osvgpu_vulkan_icd.cpp`; the existing debug report path is unchanged. The debug-name lookup for sampler and shader-stage creation chains is a visitor over the shared `walk_create_info_chain` in `vulkan/create_chain.inc`. Tests: `tests/test_vulkan_wsi_debug.cpp` (native and offline), `tests/test_vulkan_debug_chains.cpp`, a WDDM fixture section, and a sweep of 204 further unsupported commands. The patch applied cleanly to the reviewed base with a three-way index application and produced the reviewed tree `d5cf33f10dbf6c7f988191e46ae5616377266bfc`. On the merged tree the handoff build had no warnings, its offline Wine runs (WSI/debug instance runs direct and through the loader, debug chains, WDDM, host objects three times, events and queries, images, unsupported sweep 242/242, and the other fixtures) exited zero, the default-configuration build had no new warning compared with the base, and its graphics, compute and events and queries fixtures passed; the unsupported-command table check matched and host `make test` passed. `objects-loader-discovery`, `dynstate-loader-discovery` and `test_vulkan_compute_pipeline.exe` fail identically on the base under Wine and are not counted.
+
+Native pass (15): `vkDestroySurfaceKHR`, `vkGetPhysicalDeviceSurfaceSupportKHR`, `vkCreateWin32SurfaceKHR`, `vkGetPhysicalDeviceWin32PresentationSupportKHR`, `vkSetDebugUtilsObjectNameEXT`, `vkSetDebugUtilsObjectTagEXT`, `vkQueueBeginDebugUtilsLabelEXT`, `vkQueueEndDebugUtilsLabelEXT`, `vkQueueInsertDebugUtilsLabelEXT`, `vkCmdBeginDebugUtilsLabelEXT`, `vkCmdEndDebugUtilsLabelEXT`, `vkCmdInsertDebugUtilsLabelEXT`, `vkCreateDebugUtilsMessengerEXT`, `vkDestroyDebugUtilsMessengerEXT`, `vkSubmitDebugUtilsMessageEXT`. Released driver 2026.11.27.357 on round child `vgpu-round-c04`, direct and through the Khronos loader 1.4.363; the unmodified-base ICD fails natively. Creation-time debug names were tested offline only; label event contents are read back offline only.
+
+Native pass, verified existing behaviour with no driver change (3): `vkCreateDebugReportCallbackEXT`, `vkDestroyDebugReportCallbackEXT`, `vkDebugReportMessageEXT`.
+
+Native pass, unsupported dispatch only (193): the providing extensions are not advertised and the names are not dispatchable; unsupported dispatch with no implementation.
+
+Blocked, no swapchain or present path (14): `vkGetPhysicalDeviceSurfaceCapabilitiesKHR`, `vkGetPhysicalDeviceSurfaceFormatsKHR`, `vkGetPhysicalDeviceSurfacePresentModesKHR`, `vkCreateSwapchainKHR`, `vkDestroySwapchainKHR`, `vkGetSwapchainImagesKHR`, `vkAcquireNextImageKHR`, `vkQueuePresentKHR`, `vkGetDeviceGroupPresentCapabilitiesKHR`, `vkGetDeviceGroupSurfacePresentModesKHR`, `vkGetPhysicalDevicePresentRectanglesKHR`, `vkAcquireNextImage2KHR`, `vkGetPhysicalDeviceSurfaceCapabilities2KHR`, `vkGetPhysicalDeviceSurfaceFormats2KHR`.
+
+Newly stronger: 224 rows. No row was lowered.
+
+Remaining: a swapchain and present path (presentable images, acquire, image-to-HWND present); native evidence for creation-time debug names.
+
 ## Vulkan · private data (EXT) and deferred host operations (KHR): 9 native passes, 15 verified absent, 23 core names blocked by device API 1.0 (c01, driver 357)
 
 Code commit: `56ae556d216cd69d043bc2b7c16fa4883072ac7f` · 2026-11-27T20:52:41+02:00. Approved patch SHA-256: `e934a35addf24c5b7819a761c14893c01ad1486372fbbd7b2f386890b5d077ae`. Independent review `G01-02d review` approved the exact patch.
