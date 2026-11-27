@@ -13,7 +13,7 @@ Keep the combined resource use of all project jobs within 50% of the machine. Ap
 
 - Treat paths outside `~/.t3/worktrees/vgpu-drivers/` as read-only unless the user reviews the exact operation first.
 - Resolve and print every output path before a build or replay. Stop if any generated output would be written outside `tmp/`.
-- Run one lane at a time until the user changes this limit. Run every project process within the shared 50% CPU and memory limit.
+- Lanes may run in parallel. Run every project process within the shared 50% CPU and memory limit.
 - Give each run a directory under `tmp/runs/<lane>/<run-id>/`. Set `TMPDIR`, `TMP`, `TEMP`, `WINEPREFIX`, compiler caches, build directories, logs, captures, and evidence paths inside that run directory.
 - Before each run, record available disk space and the size of `tmp/`. Stop if the run exceeds 10 GiB or available space falls below 100 GiB, unless the user reviews a different limit first.
 - Cleanup may remove only the exact run directory created for that run. Do not use broad globs, filesystem-wide deletion, shared-directory cleanup, hard-link deduplication, or mass worktree removal.

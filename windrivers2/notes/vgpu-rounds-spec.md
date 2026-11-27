@@ -1,0 +1,165 @@
+# vGPU rounds: host tool and ledger
+
+Status: draft for review, 2026-11-27. Nothing here is built or applied on `edi` yet.
+
+## Purpose
+
+Run driver development in rounds. A master publishes a base Windows disk holding the latest working driver. Each worker gets a child guest whose disk is a qcow2 overlay on that base. A successful worker hands off a patch; the master builds the next base and the next round starts from it.
+
+This document specifies the single host tool (`vgpu-rounds`) that creates and removes everything on `edi`, and the ledger that makes leftovers detectable.
+
+## Host facts (read from `edi` on 2026-11-27)
+
+- GPU `0000:0e:00.0`: an RTX 4090 (24 GB) presented to the vGPU manager as an RTX 6000 Ada. The type names assume 48 GB, so only half the advertised instances are usable. Rounds use 4 slots of type `nvidia-945` (6Q).
+- 8 `nvidia-945` mdevs are defined. 4 were attached to W11-01..04, which are retired; the slots reuse these UUIDs, and the other 4 definitions stay unused.
+- `/mnt/ssd4tb1`: ext4, 3.6 TB, 641 GB free, shared with unrelated guests.
+- 32 CPUs, 125 GB RAM. The owner's dev desktop is capped at 64 GB, which leaves 64 GB for guests; 4 slots at 8 GB use 32 GB.
+
+## Rules
+
+1. Every file the system creates lives under `/mnt/ssd4tb1/vgpu-rounds/`.
+2. Only `vgpu-rounds` creates or removes resources. Workers never call `qemu-img`, `virsh` or `mdevctl` directly.
+3. The tool writes a ledger entry before it creates a resource and after it removes one.
+4. Domains and mdevs are a fixed set of slots. They persist across rounds; their disks do not.
+5. Removal targets exact ledger paths only. No globs, no recursive delete of a path the ledger does not name.
+6. A round does not open while the audit reports an orphan, a missing resource or a budget overrun.
+
+## Layout
+
+```
+/mnt/ssd4tb1/vgpu-rounds/
+  ledger.jsonl            append-only event log
+  ledger.lock             flock target for every mutating command
+  config.json             slot count, mdev type, budget, retention
+  bases/
+    b0007/disk.qcow2      read-only (0444), may itself back onto an older base
+    b0007/base.json       parent base, src commit, driver version, package SHA-256, gate result
+  slots/
+    c01/slot.json         domain name, domain UUID, mdev UUID, MAC
+    c01/disk.qcow2        overlay for the current round; absent between rounds
+    c01/nvram.fd          per-round copy of the base's UEFI variables
+    c01/media/            candidate ISO for this child
+  evidence/
+    r0012/c01/            small bundle copied out before release
+  dumps/
+    r0012/c01/MEMORY.DMP  at most one per failed child
+```
+
+### Resources outside the root
+
+Persistent domains put three things outside the root. Each is fixed in number (one per slot), recorded in the ledger with its exact path, and checked by the audit.
+
+| Resource | Location | Owner |
+|---|---|---|
+| Domain definition | `/etc/libvirt/qemu/vgpu-round-cNN.xml` | libvirt |
+| TPM state | `/var/lib/libvirt/swtpm/<domain-uuid>/` | libvirt |
+| mdev definition | `/etc/mdevctl.d/0000:0e:00.0/<mdev-uuid>` | mdevctl |
+
+Domain logs under `/var/log/libvirt/qemu/vgpu-round-cNN.log` are rotated by libvirt and are not ledgered.
+
+## Slots
+
+A slot is the permanent pairing of one domain, one mdev, one MAC and one directory.
+
+- Domain name `vgpu-round-cNN`, defined once with `virsh define`, never autostarted.
+- The domain XML names `slots/cNN/disk.qcow2`, `slots/cNN/nvram.fd` and the slot's mdev UUID. It does not change between rounds.
+- Slot count and mdev type come from `config.json`. Changing either is a `slot` operation that requires all slots idle.
+- Slots `c01`..`c04` are worker children; the builder slot `c00` borrows a worker slot's mdev while no round is open, so the card never carries more than 4 active instances.
+- W11-01..04 are retired and are not slots.
+
+## Ledger
+
+`ledger.jsonl` holds one JSON object per line. Mutating commands take an exclusive `flock` on `ledger.lock`, append, then `fsync`.
+
+```json
+{"seq": 412, "ts": "2026-11-27T14:02:11Z", "op": "intent", "kind": "overlay",
+ "id": "r0012/c01/disk", "path": "/mnt/ssd4tb1/vgpu-rounds/slots/c01/disk.qcow2",
+ "round": "r0012", "slot": "c01", "base": "b0007", "owner": "worker-G02"}
+```
+
+- `op`: `intent` (about to create), `created`, `removing`, `removed`, `failed`.
+- `kind`: `base`, `overlay`, `nvram`, `media`, `evidence`, `dump`, `domain`, `tpm`, `mdev`, `round`.
+- `path` is absolute and is the only thing a removal may act on.
+- Current state is the last event per `id`. An `intent` without a later `created` or `failed` marks an interrupted creation; the audit reports it and `gc` resolves it.
+- The log is never rewritten. `vgpu-rounds ledger compact` writes a snapshot line and rotates the old file to `ledger.jsonl.1`, keeping one generation.
+
+## Commands
+
+| Command | Effect |
+|---|---|
+| `init` | Create the root, empty ledger and `config.json`. Refuses if the root exists. |
+| `slot define N` | Define slots up to `cN`: mdev, domain, directory. Idempotent. |
+| `slot undefine cNN` | Remove one idle slot's domain, TPM state, mdev definition and directory. |
+| `base import <qcow2> --src <commit>` | Copy a disk in as the first base. |
+| `base build --from bNNNN --package <dir>` | Boot a builder overlay on slot `c00`, install the package, run the gate, shut down, commit as a new base. |
+| `base publish bNNNN` | Mark the gated base current and apply retention. |
+| `round open` | Run the audit, then create overlays and NVRAM for every slot on the current base. |
+| `child start cNN` / `child stop cNN` | Start or shut down the slot's domain. |
+| `child release cNN [--failed]` | Copy evidence out, stop the domain, remove the overlay, NVRAM and media, reset TPM state. |
+| `round close` | Release every slot still held, verify no overlay remains. |
+| `audit` | Read-only. Compare ledger, root tree, `virsh list --all`, `mdevctl list -d` and backing chains. Exit non-zero on any difference. |
+| `gc [--apply]` | Print the removals that would bring disk and ledger into agreement. Acts only with `--apply`. |
+| `status` | Rounds, slots, bases, sizes, budget use. |
+
+Every mutating command prints the exact paths it will touch before acting.
+
+## Lifecycles
+
+**Child.** `round open` creates `disk.qcow2` with `qemu-img create -f qcow2 -F qcow2 -b <base>` and copies NVRAM. The worker starts the slot through a systemd transient unit `vgpu-round-cNN.service`; its `ExecStopPost` runs `child release`, so a crash, timeout or cancelled worker ends in the same cleanup as a success. After release the slot's domain and mdev remain and its directory holds only `slot.json`.
+
+**Base.** `base build` uses a reserved builder slot so the base never contains a worker's test state. The new base is an overlay committed on top of its parent, which gives the chain `b0001 <- b0002 <- ...`. `base publish` requires a recorded gate pass.
+
+**Round.** One round is open at a time. `round close` must succeed before `base publish` retires anything.
+
+## Retention and flattening
+
+- Keep the current base and the one before it.
+- Before removing a base, the tool reads the backing chain of every qcow2 under the root (`qemu-img info --backing-chain`) and refuses if any file still references it.
+- Because bases chain, an old base can only be removed after the surviving bases no longer depend on it. `base flatten bNNNN` rewrites a base as a standalone image (`qemu-img convert`) into a new directory, verifies it with `qemu-img check` and `compare`, then switches the pointer. Flatten runs with no round open, automatically when the chain reaches 5 links.
+- Evidence bundles are capped at 50 MB per child and kept for 10 rounds. Dumps are removed when the next round opens unless marked `keep`.
+
+## Budget
+
+`config.json` carries `budget_gib` (proposed 200). `round open`, `base build` and `base flatten` measure the root and refuse to start if the operation's worst case would exceed it or leave the filesystem under 300 GiB free.
+
+This is a check by the tool, not a kernel limit. A hard cap needs either ext4 project quota (requires unmounting `/mnt/ssd4tb1`, which other guests use) or a fixed-size filesystem image mounted at the root. Either is a host change for the owner to approve; not assumed here.
+
+## Audit checks
+
+1. Every file and directory under the root appears in the ledger as live, or is one of the fixed control files.
+2. Every live ledger entry exists at its path.
+3. `virsh list --all` shows exactly the defined slot domains under the `vgpu-round-` prefix.
+4. `mdevctl list -d` shows the slot mdevs active only while their slot runs, and no other active `nvidia-945` instance.
+5. Every overlay's backing file is a live base; no base backs a file outside the root.
+6. No `swtpm` or `qemu` process references a slot whose domain is shut off.
+7. No `intent` or `removing` entry is unresolved.
+8. Root size is within budget.
+
+## Failure handling
+
+- **Tool killed mid-create:** the `intent` entry remains. `gc` removes the partial file at that exact path and appends `failed`.
+- **Tool killed mid-remove:** the `removing` entry remains. `gc` repeats the removal, which is safe because the path is exact.
+- **Host reboot:** domains stay defined and shut off; overlays persist. `audit` reports slots held by a round with no running unit, and `round close` releases them.
+- **Guest will not shut down:** `child release` waits 120 s, then uses `virsh destroy`.
+
+## Where the tool lives
+
+Source in `src/windrivers2/tools/vgpu_rounds.py` (Python standard library only), with unit tests that run against a temporary root and stubbed `virsh`, `qemu-img` and `mdevctl`. Installed on `edi` as one file under `/usr/local/sbin/`. The existing G03 trial kit keeps working until it is ported onto slots.
+
+## Seed base
+
+Base `b0001` comes from a fresh Windows 11 install, not from an earlier development disk. Before import it gets:
+
+- the test root and signer from `windrivers2/keys/` in the machine Root and TrustedPublisher stores;
+- `bcdedit /set testsigning on`;
+- automatic logon to the desktop for a local test account;
+- the current released driver package, installed and showing Code 0.
+
+The gate for `b0001` is the same as for every later base: cold boot with Secure Boot as configured, automatic logon reaches the desktop, the driver loads, no bugcheck.
+
+## Decisions (2026-11-27)
+
+- 4 slots; W11-01..04 retired.
+- 8 GB per child.
+- Old clone directories on `edi` removed before the first round.
+- Soft budget enforced by the tool; a hard cap is still open.
