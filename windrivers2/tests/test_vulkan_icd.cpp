@@ -261,7 +261,7 @@ int main(int argc, char **argv)
                                 "vkEnumerateInstanceLayerProperties");
         CHECK(version && extensions && layers);
         CHECK(version(&value) == VK_SUCCESS && value == VK_API_VERSION_1_0);
-        CHECK(extensions(nullptr, &value, nullptr) == VK_SUCCESS && value == 3);
+        CHECK(extensions(nullptr, &value, nullptr) == VK_SUCCESS && value == 6);
         CHECK(extensions("missing", &value, nullptr) == VK_ERROR_LAYER_NOT_PRESENT);
         VkExtensionProperties extension{};
         value = 0;
@@ -270,9 +270,9 @@ int main(int argc, char **argv)
         CHECK(extensions(nullptr, &value, &extension) == VK_INCOMPLETE && value == 1);
         CHECK(std::strcmp(extension.extensionName,
                           VK_KHR_GET_PHYSICAL_DEVICE_PROPERTIES_2_EXTENSION_NAME) == 0);
-        VkExtensionProperties extension_list[3]{};
-        value = 3;
-        CHECK(extensions(nullptr, &value, extension_list) == VK_SUCCESS && value == 3);
+        VkExtensionProperties extension_list[6]{};
+        value = 6;
+        CHECK(extensions(nullptr, &value, extension_list) == VK_SUCCESS && value == 6);
         CHECK(std::strcmp(extension_list[0].extensionName,
                           VK_KHR_GET_PHYSICAL_DEVICE_PROPERTIES_2_EXTENSION_NAME) == 0);
         CHECK(extension_list[0].specVersion == VK_KHR_GET_PHYSICAL_DEVICE_PROPERTIES_2_SPEC_VERSION);
@@ -293,7 +293,7 @@ int main(int argc, char **argv)
             CHECK(create(&info, nullptr, &instance) == VK_ERROR_INCOMPATIBLE_DRIVER && !instance);
         }
         app.apiVersion = VK_MAKE_API_VERSION(0, 1, 0, 99);
-        const char *unsupported = "VK_KHR_surface";
+        const char *unsupported = "VK_KHR_display";
         info.enabledExtensionCount = 1;
         info.ppEnabledExtensionNames = &unsupported;
         CHECK(create(&info, nullptr, &instance) == VK_ERROR_EXTENSION_NOT_PRESENT && !instance);

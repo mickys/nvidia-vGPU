@@ -1,0 +1,20 @@
+// SPDX-License-Identifier: MIT
+// Instance state for the window-system extensions (see surface.inc).
+#pragma once
+
+#ifdef _WIN32
+struct VkSurfaceKHR_T {
+    VkIcdSurfaceWin32 icd; // loader-visible layout stays first
+    VkSurfaceKHR_T *next;
+    VkAllocationCallbacks allocator;
+};
+#endif
+
+struct osvgpu_wsi_state {
+    bool surface_enabled;
+    bool win32_surface_enabled;
+#ifdef _WIN32
+    osvgpu_recursive_mutex mutex; // guards the surface list
+    VkSurfaceKHR_T *surfaces;
+#endif
+};

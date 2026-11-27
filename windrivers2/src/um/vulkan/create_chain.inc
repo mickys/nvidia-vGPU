@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Input pNext rule for vkCreateDevice, vkCreateSampler, vkCreateBufferView,
-// vkCreateEvent and vkCreateQueryPool. Included by osvgpu_vulkan_icd.cpp before
+// vkCreateEvent, vkCreateQueryPool and the shader stages of compute and
+// graphics pipelines. Included by osvgpu_vulkan_icd.cpp before
 // sampler_info_valid.
 
 // Hands every node of an input chain to visit, once and in order, and returns
@@ -27,12 +28,29 @@ static VkResult walk_create_info_chain(const void *next, Visit visit)
 // defined by a core version or extension it supports. That covers structures
 // private to a layer and structures of versions and extensions this device
 // does not offer, whatever feature they ask for. The production device offers
-// nothing that gives a sampler, buffer view, event or query pool create info a
-// structure to act on, so every node of theirs is skipped. Handle a structure
-// for them here when its provider is added; create_device reads the ones it
-// knows in its own visitor.
-static bool skip_create_info_chain(const void *next)
+// nothing that gives a buffer view, event or query pool create info a structure
+// to act on, so every node of theirs is skipped, as is every node of a sampler
+// or shader stage chain except the one named below. Handle a structure for them
+// here when its provider is added; create_device reads the ones it knows in its
+// own visitor.
+//
+// One provider is offered: VK_EXT_debug_utils, whose
+// VkDebugUtilsObjectNameInfoEXT may extend VkSamplerCreateInfo and
+// VkPipelineShaderStageCreateInfo. A caller that has an object for the name to
+// apply to passes debug_name; for a chain that does not loop it receives the
+// first such structure if the instance of device enabled the extension, else
+// null. A shader stage has no handle, and the driver keeps no per-stage record,
+// so the stage callers skip the name too.
+static bool skip_create_info_chain(const void *next, VkDevice device = VK_NULL_HANDLE,
+    const VkDebugUtilsObjectNameInfoEXT **debug_name = nullptr)
 {
-    return walk_create_info_chain(next,
-        [](const VkBaseInStructure &) { return VK_SUCCESS; }) == VK_SUCCESS;
+    const VkDebugUtilsObjectNameInfoEXT *name = nullptr;
+    if (walk_create_info_chain(next, [&name](const VkBaseInStructure &node) {
+            if (!name && node.sType == VK_STRUCTURE_TYPE_DEBUG_UTILS_OBJECT_NAME_INFO_EXT)
+                name = reinterpret_cast<const VkDebugUtilsObjectNameInfoEXT *>(&node);
+            return VK_SUCCESS;
+        }) != VK_SUCCESS)
+        return false;
+    if (debug_name) *debug_name = debug_utils_device_enabled(device) ? name : nullptr;
+    return true;
 }

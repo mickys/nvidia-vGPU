@@ -887,6 +887,19 @@ $(BUILD)/test_umd_spirv.exe: tests/test_umd_spirv.c include/osvgpu/spirv_graphic
 	  -idirafter "$(WDK_SHARED)" -idirafter "$(SDK_SHARED)" \
 	  -o $@ $< src/draw.c src/wire.c src/shader.c
 
+# Surface and debug extension checks. These add prerequisites without editing
+# the other Vulkan rules' prerequisite lines.
+VULKAN_WSI_CHECKS = tests/vulkan_debug_alloc.hpp tests/vulkan_debug_race_checks.hpp tests/vulkan_debug_report_checks.hpp \
+  tests/vulkan_wsi_debug_checks.hpp tests/vulkan_unsupported_checks.hpp tests/vulkan_unsupported_commands.inc \
+  tests/vulkan_debug_split_label_checks.hpp
+
+$(BUILD)/test_vulkan_wddm.exe: $(VULKAN_WSI_CHECKS) tests/vulkan_wsi_debug_fixture.inc
+
+$(BUILD)/test_vulkan_wsi_debug.exe: tests/test_vulkan_wsi_debug.cpp $(VULKAN_WSI_CHECKS) Makefile
+	mkdir -p "$(BUILD)"
+	$(WINCXX) -std=c++17 -Wall -Wextra -Werror -O2 -idirafter "$(VULKAN_HEADERS)" \
+	  -static -Wl,--no-insert-timestamp -o "$@" "$<"
+
 # Path containing vulkan/vk_icd.h from the Khronos Vulkan-Headers SDK.
 VULKAN_HEADERS ?= /usr/include
 # Parts included by osvgpu_vulkan_icd.cpp.
@@ -1147,6 +1160,26 @@ $(BUILD)/test_vulkan_images_fixture.exe: tests/test_vulkan_images.cpp tests/vulk
 	$(WINCXX) -std=c++17 -Wall -Wextra -Werror -Wno-missing-field-initializers -O2 -Iinclude -idirafter "$(SDK_SHARED)" \
 	  -idirafter "$(VULKAN_HEADERS)" -DOSVGPU_WDDM_FIXTURE -DOSVGPU_TEST_FAKE_KMT -static -Wl,--no-insert-timestamp \
 	  -o "$@" "$<" src/um/osvgpu_vulkan_icd.cpp -x c++ src/shader.c -ldxgi -ldxguid
+
+# Debug names on creation chains and label regions that cross command buffers,
+# on the fixture ICD. The stub compiler gets its own directory so that it cannot
+# be mistaken for the real one.
+VULKAN_DEBUG_CHAINS := $(BUILD)/debug-chains/test_vulkan_debug_chains.exe \
+  $(BUILD)/debug-chains/osvgpu-shader-compiler.dll
+
+.PHONY: vulkan-debug-chains-test
+vulkan-debug-chains-test: $(VULKAN_DEBUG_CHAINS)
+
+$(BUILD)/debug-chains/osvgpu-shader-compiler.dll: tests/vulkan_stub_compiler.cpp include/osvgpu/compiler.h include/osvgpu/spirv_graphics.h Makefile
+	mkdir -p "$(@D)"
+	$(WINCXX) -std=c++17 -Wall -Wextra -Werror -O2 -Iinclude -shared -static \
+	  -Wl,--no-insert-timestamp -o "$@" "$<"
+
+$(BUILD)/debug-chains/test_vulkan_debug_chains.exe: tests/test_vulkan_debug_chains.cpp tests/vulkan_debug_split_label_checks.hpp tests/vulkan_debug_alloc.hpp src/um/osvgpu_vulkan_icd.cpp src/um/osvgpu_vulkan_wddm.hpp include/osvgpu/shader.h include/osvgpu/umd_protocol.h include/osvgpu/compiler.h include/osvgpu/spirv_graphics.h $(VULKAN_ICD_PARTS) Makefile src/shader.c
+	mkdir -p "$(@D)"
+	$(WINCXX) -std=c++17 -Wall -Wextra -Werror -O2 -Iinclude -idirafter "$(SDK_SHARED)" \
+	  -idirafter "$(VULKAN_HEADERS)" -DOSVGPU_WDDM_FIXTURE -static \
+	  -Wl,--no-insert-timestamp -o "$@" "$<" src/um/osvgpu_vulkan_icd.cpp -x c++ src/shader.c -ldxgi -ldxguid
 
 # Opt-in OpenCL ICD discovery build. Supply private extracted Khronos headers and loader.
 OPENCL_CC ?= cc

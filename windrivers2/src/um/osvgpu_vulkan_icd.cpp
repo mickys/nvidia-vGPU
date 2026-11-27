@@ -27,6 +27,7 @@
 #include <atomic>
 #include <mutex>
 #include <condition_variable>
+#include <iterator>
 #include <limits>
 #include <cmath>
 #include <new>
@@ -111,6 +112,27 @@ public:
 #endif
 };
 
+// Zero-initialised reader/writer lock: message submission shares it so
+// callbacks may run concurrently; messenger creation and destruction exclude
+// them. Callbacks may not call Vulkan, so recursion cannot occur.
+class osvgpu_shared_mutex {
+#ifdef _WIN32
+    SRWLOCK lock_ = SRWLOCK_INIT;
+public:
+    void lock() { AcquireSRWLockExclusive(&lock_); }
+    void unlock() { ReleaseSRWLockExclusive(&lock_); }
+    void lock_shared() { AcquireSRWLockShared(&lock_); }
+    void unlock_shared() { ReleaseSRWLockShared(&lock_); }
+#else
+    std::mutex lock_;
+public:
+    void lock() { lock_.lock(); }
+    void unlock() { lock_.unlock(); }
+    void lock_shared() { lock_.lock(); }
+    void unlock_shared() { lock_.unlock(); }
+#endif
+};
+
 class osvgpu_condition_variable {
 #ifdef _WIN32
     CONDITION_VARIABLE condition_;
@@ -157,6 +179,8 @@ struct VkDebugReportCallbackEXT_T {
     unsigned active;
     uint64_t id;
 };
+#include "vulkan/wsi_state.hpp"
+
 struct VkPhysicalDevice_T {
     VK_LOADER_DATA loader;
     VkInstance_T *instance;
@@ -177,6 +201,8 @@ struct VkInstance_T {
     VkDebugUtilsMessengerEXT_T *debug_utils_messengers;
     VkInstanceDebugUtilsCallback_T *instance_debug_utils_callbacks;
     bool debug_utils_enabled;
+    osvgpu_shared_mutex debug_utils_lock; // guards debug_utils_messengers
+    osvgpu_wsi_state wsi;
     bool properties2_enabled;
     bool device_group_creation_enabled;
     bool external_memory_capabilities_enabled;
@@ -466,6 +492,9 @@ struct VkQueue_T {
     uint32_t family, index;
     VkDebugUtilsLabelRecord_T *debug_label_stack;
     uint32_t debug_label_depth;
+    // The latest vkQueueInsertDebugUtilsLabelEXT, kept until the next queue
+    // label operation.
+    VkDebugUtilsLabelRecord_T *debug_label_inserted;
     uint64_t debug_label_suppressed_depth;
 };
 struct osvgpu_pending_staging {
@@ -1668,37 +1697,28 @@ static VKAPI_ATTR VkResult VKAPI_CALL enumerate_instance_extensions(
     // per-adapter deviceUUID yet. Keep external capability extensions
     // unavailable until identity and the actual import/export profile are
     // qualified. Fixture-only handlers exercise their required zero support.
-#ifdef OSVGPU_DEBUG_REPORT_MUTED_FIXTURE
-    constexpr uint32_t extension_count = 2;
-#else
-    constexpr uint32_t extension_count = 3;
+    static const VkExtensionProperties extensions[] = {
+        {VK_KHR_GET_PHYSICAL_DEVICE_PROPERTIES_2_EXTENSION_NAME,
+            VK_KHR_GET_PHYSICAL_DEVICE_PROPERTIES_2_SPEC_VERSION},
+        {VK_KHR_DEVICE_GROUP_CREATION_EXTENSION_NAME,
+            VK_KHR_DEVICE_GROUP_CREATION_SPEC_VERSION},
+#ifndef OSVGPU_DEBUG_REPORT_MUTED_FIXTURE
+        {VK_EXT_DEBUG_REPORT_EXTENSION_NAME, VK_EXT_DEBUG_REPORT_SPEC_VERSION},
 #endif
+#ifdef _WIN32
+        {VK_KHR_SURFACE_EXTENSION_NAME, VK_KHR_SURFACE_SPEC_VERSION},
+        {VK_KHR_WIN32_SURFACE_EXTENSION_NAME, VK_KHR_WIN32_SURFACE_SPEC_VERSION},
+        {VK_EXT_DEBUG_UTILS_EXTENSION_NAME, VK_EXT_DEBUG_UTILS_SPEC_VERSION},
+#endif
+    };
+    constexpr uint32_t extension_count = static_cast<uint32_t>(std::size(extensions));
     if (!out) {
         *count = extension_count;
         return VK_SUCCESS;
     }
-    static const char *const names[extension_count] = {
-        VK_KHR_GET_PHYSICAL_DEVICE_PROPERTIES_2_EXTENSION_NAME,
-        VK_KHR_DEVICE_GROUP_CREATION_EXTENSION_NAME,
-#ifndef OSVGPU_DEBUG_REPORT_MUTED_FIXTURE
-        VK_EXT_DEBUG_REPORT_EXTENSION_NAME};
-#else
-        };
-#endif
-    static const uint32_t versions[extension_count] = {
-        VK_KHR_GET_PHYSICAL_DEVICE_PROPERTIES_2_SPEC_VERSION,
-        VK_KHR_DEVICE_GROUP_CREATION_SPEC_VERSION,
-#ifndef OSVGPU_DEBUG_REPORT_MUTED_FIXTURE
-        VK_EXT_DEBUG_REPORT_SPEC_VERSION};
-#else
-        };
-#endif
     const uint32_t capacity = *count;
     const uint32_t written = capacity < extension_count ? capacity : extension_count;
-    for (uint32_t i = 0; i < written; ++i) {
-        std::strcpy(out[i].extensionName, names[i]);
-        out[i].specVersion = versions[i];
-    }
+    for (uint32_t i = 0; i < written; ++i) out[i] = extensions[i];
     *count = written;
     return written < extension_count ? VK_INCOMPLETE : VK_SUCCESS;
 }
@@ -1809,6 +1829,22 @@ static bool debug_utils_object_owned(VkDevice device, VkObjectType type, uint64_
     }
 }
 
+// Object types debug_utils_object_owned can verify. Annotations on any other
+// type are accepted and dropped: nothing in the driver reads them back.
+static bool debug_utils_object_tracked(VkObjectType type)
+{
+    switch (type) {
+    case VK_OBJECT_TYPE_DEVICE: case VK_OBJECT_TYPE_QUEUE:
+    case VK_OBJECT_TYPE_COMMAND_POOL: case VK_OBJECT_TYPE_COMMAND_BUFFER:
+    case VK_OBJECT_TYPE_BUFFER: case VK_OBJECT_TYPE_IMAGE:
+    case VK_OBJECT_TYPE_DEVICE_MEMORY: case VK_OBJECT_TYPE_FENCE:
+    case VK_OBJECT_TYPE_SEMAPHORE: case VK_OBJECT_TYPE_EVENT:
+    case VK_OBJECT_TYPE_SHADER_MODULE: case VK_OBJECT_TYPE_SAMPLER:
+    case VK_OBJECT_TYPE_PIPELINE_CACHE: case VK_OBJECT_TYPE_QUERY_POOL: return true;
+    default: return false;
+    }
+}
+
 static VkDebugUtilsObjectMetadata_T *debug_utils_find_metadata(VkDevice device,
     VkObjectType type, uint64_t key)
 {
@@ -1837,6 +1873,7 @@ static void debug_utils_free_metadata(VkDevice device, VkDebugUtilsObjectMetadat
         info->pNext || info->objectType == VK_OBJECT_TYPE_UNKNOWN || !info->objectHandle)
         return VK_ERROR_VALIDATION_FAILED_EXT;
     const auto key = info->objectHandle;
+    if (!debug_utils_object_tracked(info->objectType)) return VK_SUCCESS;
     AcquireSRWLockExclusive(&device->sync_lock);
     if (!debug_utils_object_owned(device, info->objectType, key)) {
         ReleaseSRWLockExclusive(&device->sync_lock);
@@ -1894,6 +1931,7 @@ static void debug_utils_free_metadata(VkDevice device, VkDebugUtilsObjectMetadat
         info->pNext || info->objectType == VK_OBJECT_TYPE_UNKNOWN || !info->objectHandle ||
         (info->tagSize && !info->pTag)) return VK_ERROR_VALIDATION_FAILED_EXT;
     const auto key = info->objectHandle;
+    if (!debug_utils_object_tracked(info->objectType)) return VK_SUCCESS;
     AcquireSRWLockExclusive(&device->sync_lock);
     if (!debug_utils_object_owned(device, info->objectType, key)) {
         ReleaseSRWLockExclusive(&device->sync_lock);
@@ -2010,8 +2048,9 @@ static void suppress_queue_debug_label(VkQueue queue)
         ++queue->debug_label_suppressed_depth;
 }
 
-static VkDebugUtilsLabelRecord_T *allocate_queue_debug_label(VkQueue queue,
-    const VkDebugUtilsLabelEXT *info)
+// Copies a label into the device allocator without linking it to the queue.
+static VkDebugUtilsLabelRecord_T *copy_queue_debug_label(VkQueue queue,
+    const VkDebugUtilsLabelEXT *info, osvgpu_debug_label_action action)
 {
     const size_t name_bytes = std::strlen(info->pLabelName) + 1;
     if (name_bytes > SIZE_MAX - sizeof(VkDebugUtilsLabelRecord_T)) return nullptr;
@@ -2020,14 +2059,28 @@ static VkDebugUtilsLabelRecord_T *allocate_queue_debug_label(VkQueue queue,
         queue->owner, bytes, alignof(VkDebugUtilsLabelRecord_T)));
     if (!record) return nullptr;
     new (record) VkDebugUtilsLabelRecord_T{};
-    record->action = osvgpu_debug_label_action::begin;
-    record->parent = queue->debug_label_stack;
+    record->action = action;
     record->name = reinterpret_cast<char *>(record + 1);
     std::memcpy(record->name, info->pLabelName, name_bytes);
     std::memcpy(record->color, info->color, sizeof(record->color));
+    return record;
+}
+
+static VkDebugUtilsLabelRecord_T *allocate_queue_debug_label(VkQueue queue,
+    const VkDebugUtilsLabelEXT *info)
+{
+    auto *record = copy_queue_debug_label(queue, info, osvgpu_debug_label_action::begin);
+    if (!record) return nullptr;
+    record->parent = queue->debug_label_stack;
     queue->debug_label_stack = record;
     ++queue->debug_label_depth;
     return record;
+}
+
+static void release_queue_inserted_label(VkQueue queue)
+{
+    debug_utils_free(queue->owner, queue->debug_label_inserted);
+    queue->debug_label_inserted = nullptr;
 }
 
 static VkDebugUtilsLabelRecord_T *allocate_command_debug_label(VkCommandBuffer buffer,
@@ -2055,7 +2108,7 @@ static VkDebugUtilsLabelRecord_T *allocate_command_debug_label(VkCommandBuffer b
     else buffer->debug_label_head = record;
     buffer->debug_label_tail = record;
     if (action == osvgpu_debug_label_action::begin) buffer->debug_label_stack = record;
-    else if (action == osvgpu_debug_label_action::end)
+    else if (action == osvgpu_debug_label_action::end && buffer->debug_label_stack)
         buffer->debug_label_stack = buffer->debug_label_stack->parent;
     return record;
 }
@@ -2063,6 +2116,7 @@ static VkDebugUtilsLabelRecord_T *allocate_command_debug_label(VkCommandBuffer b
 static void clear_queue_debug_labels(VkQueue queue)
 {
     if (!queue || !queue->owner) return;
+    release_queue_inserted_label(queue);
     while (queue->debug_label_stack) {
         auto *record = queue->debug_label_stack;
         queue->debug_label_stack = record->parent;
@@ -2091,6 +2145,7 @@ static void clear_command_buffer_debug_labels(VkCommandBuffer buffer)
 {
     if (!queue || !queue->owner || !debug_utils_device_enabled(queue->owner) ||
         !valid_debug_utils_label_info(info)) return;
+    release_queue_inserted_label(queue);
     if (queue->debug_label_suppressed_depth ||
         queue->debug_label_depth >= max_active_queue_debug_labels ||
         !allocate_queue_debug_label(queue, info))
@@ -2100,6 +2155,7 @@ static void clear_command_buffer_debug_labels(VkCommandBuffer buffer)
 [[maybe_unused]] static VKAPI_ATTR void VKAPI_CALL vkQueueEndDebugUtilsLabelEXT(VkQueue queue)
 {
     if (!queue || !queue->owner || !debug_utils_device_enabled(queue->owner)) return;
+    release_queue_inserted_label(queue);
     if (queue->debug_label_suppressed_depth) {
         --queue->debug_label_suppressed_depth;
         return;
@@ -2114,10 +2170,13 @@ static void clear_command_buffer_debug_labels(VkCommandBuffer buffer)
 [[maybe_unused]] static VKAPI_ATTR void VKAPI_CALL vkQueueInsertDebugUtilsLabelEXT(
     VkQueue queue, const VkDebugUtilsLabelEXT *info)
 {
-    // Queue insertions have no consumer until queue submission owns a label
-    // snapshot. Ignore valid annotations rather than retaining device-lifetime data.
     if (!queue || !queue->owner || !debug_utils_device_enabled(queue->owner) ||
         !valid_debug_utils_label_info(info)) return;
+    // At most one inserted label is retained, so insertions cannot accumulate.
+    // The command returns void; without memory the annotation is dropped.
+    release_queue_inserted_label(queue);
+    queue->debug_label_inserted =
+        copy_queue_debug_label(queue, info, osvgpu_debug_label_action::insert);
 }
 
 static void fail_command_label_recording(VkCommandBuffer buffer)
@@ -2152,8 +2211,11 @@ static void fail_command_label_recording(VkCommandBuffer buffer)
         --buffer->debug_label_suppressed_depth;
         return;
     }
-    if (!buffer->debug_label_stack) return;
-    auto *parent = buffer->debug_label_stack->parent;
+    // With no region open here, a primary ends one begun earlier on its queue,
+    // which is valid (VUID-vkCmdEndDebugUtilsLabelEXT-commandBuffer-01912). A
+    // secondary may only end its own (01913), so that call is dropped.
+    if (!buffer->debug_label_stack && buffer->level != VK_COMMAND_BUFFER_LEVEL_PRIMARY) return;
+    auto *parent = buffer->debug_label_stack ? buffer->debug_label_stack->parent : nullptr;
     if (!allocate_command_debug_label(buffer, nullptr, osvgpu_debug_label_action::end)) {
         buffer->debug_label_stack = parent;
         fail_command_label_recording(buffer);
@@ -2357,8 +2419,11 @@ static void dispatch_instance_debug_utils_lifecycle(VkInstance instance,
     messenger->create_info.pNext = nullptr;
     messenger->has_explicit_allocator = allocator != nullptr;
     if (effective_allocator) messenger->allocator = *effective_allocator;
-    messenger->next = instance->debug_utils_messengers;
-    instance->debug_utils_messengers = messenger;
+    {
+        std::lock_guard<osvgpu_shared_mutex> guard(instance->debug_utils_lock);
+        messenger->next = instance->debug_utils_messengers;
+        instance->debug_utils_messengers = messenger;
+    }
     *out = messenger;
     return VK_SUCCESS;
 }
@@ -2380,10 +2445,13 @@ static bool debug_utils_destroy_allocator_compatible(
     if (!instance || !messenger || messenger->owner != instance ||
         !debug_utils_destroy_allocator_compatible(messenger, allocator))
         return;
-    auto **link = &instance->debug_utils_messengers;
-    while (*link && *link != messenger) link = &(*link)->next;
-    if (*link != messenger) return;
-    *link = messenger->next;
+    {
+        std::lock_guard<osvgpu_shared_mutex> guard(instance->debug_utils_lock);
+        auto **link = &instance->debug_utils_messengers;
+        while (*link && *link != messenger) link = &(*link)->next;
+        if (*link != messenger) return;
+        *link = messenger->next;
+    }
     const VkAllocationCallbacks effective_allocator = messenger->allocator;
     free_vulkan_object(messenger, effective_allocator);
 }
@@ -2398,9 +2466,11 @@ static bool debug_utils_destroy_allocator_compatible(
         (types & ~supported_debug_utils_types) || !data ||
         data->sType != VK_STRUCTURE_TYPE_DEBUG_UTILS_MESSENGER_CALLBACK_DATA_EXT)
         return;
+    instance->debug_utils_lock.lock_shared();
     for (auto *messenger = instance->debug_utils_messengers; messenger;
          messenger = messenger->next)
         dispatch_debug_utils(messenger->create_info, severity, types, data);
+    instance->debug_utils_lock.unlock_shared();
 }
 
 #ifdef OSVGPU_WDDM_FIXTURE
@@ -2425,9 +2495,8 @@ extern "C" ICD_EXPORT void WINAPI osvgpu_vulkan_fixture_submit_debug_utils_messa
 }
 #endif
 
-static VkResult create_instance_internal(const VkInstanceCreateInfo *info,
-    const VkAllocationCallbacks *allocator, VkInstance *out,
-    bool fixture_enable_debug_utils)
+static VKAPI_ATTR VkResult VKAPI_CALL create_instance(const VkInstanceCreateInfo *info,
+    const VkAllocationCallbacks *allocator, VkInstance *out)
 {
 #if defined(_WIN32) && defined(OSVGPU_ENABLE_PUBLIC_WDDM_DISCOVERY)
     {
@@ -2455,6 +2524,8 @@ static VkResult create_instance_internal(const VkInstanceCreateInfo *info,
     bool external_fence_capabilities_enabled = false;
     bool external_semaphore_capabilities_enabled = false;
     bool debug_utils_enabled = false;
+    bool surface_enabled = false;
+    bool win32_surface_enabled = false;
     for (uint32_t i = 0; i < info->enabledExtensionCount; ++i) {
         if (!info->ppEnabledExtensionNames || !info->ppEnabledExtensionNames[i])
             return VK_ERROR_EXTENSION_NOT_PRESENT;
@@ -2473,9 +2544,14 @@ static VkResult create_instance_internal(const VkInstanceCreateInfo *info,
             external_fence_capabilities_enabled = true;
         else if (!std::strcmp(name, VK_KHR_EXTERNAL_SEMAPHORE_CAPABILITIES_EXTENSION_NAME))
             external_semaphore_capabilities_enabled = true;
-        else if (fixture_enable_debug_utils &&
-            !std::strcmp(name, VK_EXT_DEBUG_UTILS_EXTENSION_NAME))
+#ifdef _WIN32
+        else if (!std::strcmp(name, VK_EXT_DEBUG_UTILS_EXTENSION_NAME))
             debug_utils_enabled = true;
+        else if (!std::strcmp(name, VK_KHR_SURFACE_EXTENSION_NAME))
+            surface_enabled = true;
+        else if (!std::strcmp(name, VK_KHR_WIN32_SURFACE_EXTENSION_NAME))
+            win32_surface_enabled = true;
+#endif
         else
             return VK_ERROR_EXTENSION_NOT_PRESENT;
     }
@@ -2519,6 +2595,8 @@ static VkResult create_instance_internal(const VkInstanceCreateInfo *info,
     auto *instance = new (storage) VkInstance_T{};
     set_loader_magic_value(instance);
     instance->debug_utils_enabled = debug_utils_enabled;
+    instance->wsi.surface_enabled = surface_enabled;
+    instance->wsi.win32_surface_enabled = win32_surface_enabled;
 #ifdef _WIN32
     InitializeSRWLock(&instance->discovery_lock);
 #endif
@@ -2586,12 +2664,6 @@ static VkResult create_instance_internal(const VkInstanceCreateInfo *info,
     return VK_SUCCESS;
 }
 
-static VKAPI_ATTR VkResult VKAPI_CALL create_instance(
-    const VkInstanceCreateInfo *info, const VkAllocationCallbacks *allocator, VkInstance *out)
-{
-    return create_instance_internal(info, allocator, out, false);
-}
-
 #ifdef OSVGPU_WDDM_FIXTURE
 // For tests/test_vulkan_core_lifetime.cpp: hold the command registry lock to
 // show which commands wait for it, and read a command buffer's state.
@@ -2603,12 +2675,6 @@ extern "C" void osvgpu_vulkan_fixture_hold_command_registry(VkDevice device, boo
 extern "C" uint32_t osvgpu_vulkan_fixture_command_state(VkCommandBuffer buffer)
 {
     return static_cast<uint32_t>(buffer->state.load());
-}
-
-extern "C" ICD_EXPORT VkResult WINAPI osvgpu_vulkan_fixture_create_debug_utils_instance(
-    const VkInstanceCreateInfo *info, const VkAllocationCallbacks *allocator, VkInstance *out)
-{
-    return create_instance_internal(info, allocator, out, true);
 }
 #endif
 
@@ -4137,10 +4203,11 @@ static constexpr float osvgpu_max_sampler_lod_bias = 2.0f;
 
 #include "vulkan/create_chain.inc"
 
-static bool sampler_info_valid(const VkSamplerCreateInfo *info)
+static bool sampler_info_valid(VkDevice device, const VkSamplerCreateInfo *info,
+    const VkDebugUtilsObjectNameInfoEXT **debug_name)
 {
     if (!info || info->sType != VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO ||
-        !skip_create_info_chain(info->pNext) || info->flags ||
+        !skip_create_info_chain(info->pNext, device, debug_name) || info->flags ||
         info->magFilter < VK_FILTER_NEAREST || info->magFilter > VK_FILTER_LINEAR ||
         info->minFilter < VK_FILTER_NEAREST || info->minFilter > VK_FILTER_LINEAR ||
         (info->mipmapMode != VK_SAMPLER_MIPMAP_MODE_NEAREST &&
@@ -4193,7 +4260,9 @@ static VKAPI_ATTR VkResult VKAPI_CALL create_sampler(VkDevice device,
 {
     if (!out) return VK_ERROR_INITIALIZATION_FAILED;
     *out = VK_NULL_HANDLE;
-    if (!device || !sampler_info_valid(info) || !event_allocator_valid(allocator))
+    const VkDebugUtilsObjectNameInfoEXT *debug_name = nullptr;
+    if (!device || !sampler_info_valid(device, info, &debug_name) ||
+        !event_allocator_valid(allocator))
         return VK_ERROR_INITIALIZATION_FAILED;
     // samplerAnisotropy is not supported and VK_KHR_sampler_mirror_clamp_to_edge
     // is not offered. A sampler is retained host state; no queue samples yet.
@@ -4224,6 +4293,16 @@ static VKAPI_ATTR VkResult VKAPI_CALL create_sampler(VkDevice device,
     sampler->next = device->samplers;
     device->samplers = sampler;
     ReleaseSRWLockExclusive(&device->sync_lock);
+    if (debug_name) {
+        // A name chained to the create info names the new sampler, as
+        // vkSetDebugUtilsObjectNameEXT would; its objectType and objectHandle
+        // cannot refer to it yet. A name that cannot be stored is dropped and
+        // does not fail the creation.
+        const VkDebugUtilsObjectNameInfoEXT name{
+            VK_STRUCTURE_TYPE_DEBUG_UTILS_OBJECT_NAME_INFO_EXT, nullptr,
+            VK_OBJECT_TYPE_SAMPLER, debug_utils_handle_key(sampler), debug_name->pObjectName};
+        static_cast<void>(set_debug_utils_object_name(device, &name));
+    }
     *out = sampler;
     return VK_SUCCESS;
 }
@@ -4349,7 +4428,8 @@ static void release_pipeline(VkPipeline pipeline)
         const VkComputePipelineCreateInfo &info = infos[i];
         if (info.sType != VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO || info.pNext ||
             info.flags || info.stage.sType != VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO ||
-            info.stage.pNext || info.stage.flags || info.stage.stage != VK_SHADER_STAGE_COMPUTE_BIT ||
+            !skip_create_info_chain(info.stage.pNext) ||
+            info.stage.flags || info.stage.stage != VK_SHADER_STAGE_COMPUTE_BIT ||
             info.stage.pSpecializationInfo || !info.stage.pName || !info.layout ||
             info.basePipelineHandle || info.basePipelineIndex != -1) {
             if (first_error == VK_SUCCESS) first_error = VK_ERROR_FEATURE_NOT_PRESENT;
@@ -13631,6 +13711,7 @@ static PFN_vkVoidFunction spirv_compute_proc_addr(const char *name)
 #ifdef OSVGPU_WDDM_FIXTURE
 static thread_local bool fixture_native_compute_dispatch;
 #endif
+#include "vulkan/debug_utils_dispatch.inc"
 
 static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL get_device_proc_addr(
     VkDevice device, const char *name)
@@ -13644,6 +13725,8 @@ static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL get_device_proc_addr(
             return command;
     if (compute_enabled(device))
         if (auto command = spirv_compute_proc_addr(name)) return command;
+    if (debug_utils_device_enabled(device))
+        if (auto command = debug_utils_device_command(name)) return command;
     if (!std::strcmp(name, "vkDestroyDevice"))
         return reinterpret_cast<PFN_vkVoidFunction>(destroy_device);
 #ifdef OSVGPU_WDDM_FIXTURE
@@ -14016,11 +14099,15 @@ static bool fixture_compute_recording(VkDevice device, VkPipeline pipeline)
 }
 #endif
 
+#include "vulkan/surface.inc"
+
 extern "C" ICD_EXPORT VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL
 vk_icdGetPhysicalDeviceProcAddr(VkInstance instance, const char *name)
 {
     if (!instance || !name)
         return nullptr;
+    if (auto command = wsi_physical_device_proc(instance, name))
+        return command;
 #define PDPROC(vk_name, function) \
     if (std::strcmp(name, #vk_name) == 0) return reinterpret_cast<PFN_vkVoidFunction>(function)
     if (instance->properties2_enabled) {
@@ -14074,6 +14161,10 @@ vk_icdGetInstanceProcAddr(VkInstance instance, const char *name)
         return command;
 
     PROC(vkDestroyInstance, destroy_instance);
+    if (auto command = wsi_instance_proc(instance, name))
+        return command;
+    if (auto command = debug_utils_instance_proc(instance, name))
+        return command;
 #if !defined(OSVGPU_DEBUG_REPORT_MUTED_FIXTURE)
     if (instance->debug_report_enabled) {
         PROC(vkCreateDebugReportCallbackEXT, create_debug_report_callback);

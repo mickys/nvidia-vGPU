@@ -31,8 +31,6 @@ extern "C" void WINAPI osvgpu_vulkan_set_discovery_backend(VkInstance,
     const osvgpu_vulkan_discovery_backend *);
 extern "C" void osvgpu_vulkan_fixture_hold_command_registry(VkDevice, bool);
 extern "C" uint32_t osvgpu_vulkan_fixture_command_state(VkCommandBuffer);
-extern "C" VkResult WINAPI osvgpu_vulkan_fixture_create_debug_utils_instance(
-    const VkInstanceCreateInfo *, const VkAllocationCallbacks *, VkInstance *);
 extern "C" VkResult WINAPI osvgpu_vulkan_fixture_set_debug_utils_object_name(
     VkDevice, const VkDebugUtilsObjectNameInfoEXT *);
 
@@ -648,7 +646,9 @@ int main(int argc, char **argv)
     info.enabledExtensionCount = 1;
     info.ppEnabledExtensionNames = &debug_utils;
     VkInstance instance = VK_NULL_HANDLE;
-    NEED(osvgpu_vulkan_fixture_create_debug_utils_instance(&info, nullptr, &instance) == VK_SUCCESS);
+    const auto create_instance = reinterpret_cast<PFN_vkCreateInstance>(
+        vk_icdGetInstanceProcAddr(VK_NULL_HANDLE, "vkCreateInstance"));
+    NEED(create_instance && create_instance(&info, nullptr, &instance) == VK_SUCCESS);
     const VkPhysicalDevice physical = enumerate(instance);
 
     if (wanted("idle")) {

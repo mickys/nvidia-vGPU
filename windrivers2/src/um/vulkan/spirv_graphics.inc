@@ -160,7 +160,8 @@ static VkResult graphics_shader_requests(VkDevice device, VkPipelineCache cache,
         const bool vertex = stage.stage == VK_SHADER_STAGE_VERTEX_BIT;
         VkShaderModule module = find_shader_module(device, stage.module);
         if ((!vertex && stage.stage != VK_SHADER_STAGE_FRAGMENT_BIT) || !module ||
-            stage.pNext || stage.flags || stage.pSpecializationInfo || !stage.pName)
+            !skip_create_info_chain(stage.pNext) ||
+            stage.flags || stage.pSpecializationInfo || !stage.pName)
             return VK_ERROR_FEATURE_NOT_PRESENT;
         const size_t name_bytes = std::strlen(stage.pName);
         if (!name_bytes || name_bytes > 255 || module->code_size / 4 > UINT32_MAX)

@@ -200,8 +200,14 @@ extern "C" void WINAPI osvgpu_vulkan_fixture_destroy_debug_utils_messenger(
 extern "C" void WINAPI osvgpu_vulkan_fixture_submit_debug_utils_message(
     VkInstance, VkDebugUtilsMessageSeverityFlagBitsEXT, VkDebugUtilsMessageTypeFlagsEXT,
     const VkDebugUtilsMessengerCallbackDataEXT *);
-extern "C" VkResult WINAPI osvgpu_vulkan_fixture_create_debug_utils_instance(
-    const VkInstanceCreateInfo *, const VkAllocationCallbacks *, VkInstance *);
+extern "C" VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL vk_icdGetInstanceProcAddr(
+    VkInstance, const char *);
+static VkResult create_debug_utils_instance(const VkInstanceCreateInfo *info,
+    const VkAllocationCallbacks *allocator, VkInstance *out)
+{
+    return reinterpret_cast<PFN_vkCreateInstance>(vk_icdGetInstanceProcAddr(
+        VK_NULL_HANDLE, "vkCreateInstance"))(info, allocator, out);
+}
 extern "C" bool osvgpu_vulkan_fixture_pipeline_layout_state(VkDevice,
     VkPipelineLayout, uint32_t, const VkDescriptorSetLayoutBinding *, uint32_t,
     const VkPushConstantRange *);
@@ -3298,6 +3304,39 @@ static void test_buffer_view_create_chain(VkDevice device,
     std::puts("PASS Vulkan buffer view pNext: unsupported structures skipped, loops refused, allocator balanced");
 }
 
+// A debug name cannot extend a buffer view, so the ICD skips it there: alone,
+// and on either side of a structure it does not know.
+static void test_buffer_view_debug_name_chain(VkDevice device,
+    VkBufferViewCreateInfo info, PFN_vkCreateBufferView create,
+    PFN_vkDestroyBufferView destroy)
+{
+    device_allocator_state state{};
+    state.lock_probe_device = device;
+    VkAllocationCallbacks allocator{};
+    allocator.pUserData = &state;
+    allocator.pfnAllocation = device_allocate;
+    allocator.pfnReallocation = device_reallocate;
+    allocator.pfnFree = device_free;
+    VkDebugUtilsObjectNameInfoEXT name{VK_STRUCTURE_TYPE_DEBUG_UTILS_OBJECT_NAME_INFO_EXT,
+        nullptr, VK_OBJECT_TYPE_UNKNOWN, 1, "buffer view"};
+    layer_private_create_info layer{layer_private_stype, nullptr, 0};
+    const auto accept = [&](const void *chain) {
+        info.pNext = chain;
+        const unsigned allocated = state.allocated;
+        VkBufferView view{};
+        assert(create(device, &info, &allocator, &view) == VK_SUCCESS && view);
+        destroy(device, view, &allocator);
+        assert(state.allocated == allocated + 1 && state.freed == state.allocated);
+    };
+    accept(&name);
+    name.pNext = &layer;
+    accept(&name);
+    name.pNext = nullptr;
+    layer.pNext = &name;
+    accept(&layer);
+    std::puts("PASS Vulkan buffer view pNext: debug name skipped, alone and beside an unknown structure");
+}
+
 static void test_public_buffer_memory(PFN_vkGetInstanceProcAddr gipa,
     PFN_vkGetDeviceProcAddr gdpa, PFN_vkCreateDevice create_device_api,
     PFN_vkDestroyDevice destroy_device_api, VkInstance instance,
@@ -3533,6 +3572,8 @@ static void test_public_buffer_memory(PFN_vkGetInstanceProcAddr gipa,
     assert(view_allocator_state.allocated == 2 && view_allocator_state.freed == 2 &&
         view_allocator_state.callbacks_under_device_lock == 0);
     test_buffer_view_create_chain(device, view_info, create_buffer_view,
+        destroy_buffer_view);
+    test_buffer_view_debug_name_chain(device, view_info, create_buffer_view,
         destroy_buffer_view);
     destroy_buffer(device, texel_buffer, nullptr);
     free_memory(device, texel_memory, nullptr);
@@ -11347,7 +11388,7 @@ static void test_debug_utils_lifecycle(PFN_vkGetInstanceProcAddr gipa)
     VkInstance mixed_instance{};
     mixed_info.pNext = &mixed_report;
     mixed_report.pNext = &mixed_utils;
-    assert(osvgpu_vulkan_fixture_create_debug_utils_instance(&mixed_info, nullptr,
+    assert(create_debug_utils_instance(&mixed_info, nullptr,
         &mixed_instance) == VK_SUCCESS && mixed_instance);
     assert(report_before_utils.calls == 1 && utils_after_report.count == 1);
     auto destroy_mixed = reinterpret_cast<PFN_vkDestroyInstance>(
@@ -11364,7 +11405,7 @@ static void test_debug_utils_lifecycle(PFN_vkGetInstanceProcAddr gipa)
     mixed_report.pNext = nullptr;
     mixed_info.pNext = &mixed_utils;
     mixed_instance = VK_NULL_HANDLE;
-    assert(osvgpu_vulkan_fixture_create_debug_utils_instance(&mixed_info, nullptr,
+    assert(create_debug_utils_instance(&mixed_info, nullptr,
         &mixed_instance) == VK_SUCCESS && mixed_instance);
     assert(report_after_utils.calls == 1 && utils_before_report.count == 1);
     destroy_mixed = reinterpret_cast<PFN_vkDestroyInstance>(
@@ -11401,9 +11442,7 @@ static void test_debug_utils_lifecycle(PFN_vkGetInstanceProcAddr gipa)
     instance_info.enabledExtensionCount = 1;
     instance_info.ppEnabledExtensionNames = extensions;
     VkInstance instance{};
-    assert(create_instance_api(&instance_info, nullptr, &instance) ==
-        VK_ERROR_EXTENSION_NOT_PRESENT && !instance);
-    assert(osvgpu_vulkan_fixture_create_debug_utils_instance(&instance_info, nullptr,
+    assert(create_debug_utils_instance(&instance_info, nullptr,
         &instance) == VK_SUCCESS && instance);
     assert(lifecycle_a.count == 1 && lifecycle_b.count == 1 &&
         lifecycle_a.last_order == 1 && lifecycle_b.last_order == 2);
@@ -11420,12 +11459,14 @@ static void test_debug_utils_lifecycle(PFN_vkGetInstanceProcAddr gipa)
     assert(extension_count <= 16);
     uint32_t extension_capacity = 16;
     assert(enumerate_extensions(nullptr, &extension_capacity, extension_properties) == VK_SUCCESS);
+    uint32_t debug_utils_advertised = 0;
     for (uint32_t i = 0; i < extension_capacity; ++i)
-        assert(std::strcmp(extension_properties[i].extensionName,
-            VK_EXT_DEBUG_UTILS_EXTENSION_NAME) != 0);
-    assert(!gipa(instance, "vkCreateDebugUtilsMessengerEXT") &&
-        !gipa(instance, "vkDestroyDebugUtilsMessengerEXT") &&
-        !gipa(instance, "vkSubmitDebugUtilsMessageEXT"));
+        debug_utils_advertised += !std::strcmp(extension_properties[i].extensionName,
+            VK_EXT_DEBUG_UTILS_EXTENSION_NAME);
+    assert(debug_utils_advertised == 1);
+    assert(gipa(instance, "vkCreateDebugUtilsMessengerEXT") &&
+        gipa(instance, "vkDestroyDebugUtilsMessengerEXT") &&
+        gipa(instance, "vkSubmitDebugUtilsMessageEXT"));
 
     device_allocator_state owner_allocator_state{}, compatible_allocator_state{};
     VkAllocationCallbacks owner_allocator{};
@@ -11554,7 +11595,7 @@ static void test_debug_utils_lifecycle(PFN_vkGetInstanceProcAddr gipa)
     other_info.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
     other_info.enabledExtensionCount = 1;
     other_info.ppEnabledExtensionNames = extensions;
-    assert(osvgpu_vulkan_fixture_create_debug_utils_instance(&other_info, nullptr,
+    assert(create_debug_utils_instance(&other_info, nullptr,
         &other_instance) == VK_SUCCESS);
     osvgpu_vulkan_fixture_destroy_debug_utils_messenger(other_instance, messenger_a,
         &compatible_allocator);
@@ -11629,7 +11670,7 @@ static void test_debug_utils_lifecycle(PFN_vkGetInstanceProcAddr gipa)
     inherited_allocator.pfnReallocation = device_reallocate;
     inherited_allocator.pfnFree = device_free;
     VkInstance inherited_instance{};
-    assert(osvgpu_vulkan_fixture_create_debug_utils_instance(&other_info,
+    assert(create_debug_utils_instance(&other_info,
         &inherited_allocator, &inherited_instance) == VK_SUCCESS && inherited_instance);
     const auto destroy_inherited_instance = reinterpret_cast<PFN_vkDestroyInstance>(
         gipa(inherited_instance, "vkDestroyInstance"));
@@ -11694,7 +11735,7 @@ static void test_debug_utils_object_metadata(PFN_vkGetInstanceProcAddr gipa,
     instance_info.enabledExtensionCount = 1;
     instance_info.ppEnabledExtensionNames = extensions;
     VkInstance instance{};
-    assert(osvgpu_vulkan_fixture_create_debug_utils_instance(&instance_info, nullptr,
+    assert(create_debug_utils_instance(&instance_info, nullptr,
         &instance) == VK_SUCCESS && instance);
     set_backend(instance, &fixture_discovery_backend);
     const auto adapter_devices = reinterpret_cast<VkResult (VKAPI_PTR *)(
@@ -11726,10 +11767,10 @@ static void test_debug_utils_object_metadata(PFN_vkGetInstanceProcAddr gipa,
     callbacks.pfnFree = debug_utils_metadata_free;
     VkDevice device{};
     assert(create_device(physical, &device_info, &callbacks, &device) == VK_SUCCESS && device);
-    assert(!gipa(instance, "vkSetDebugUtilsObjectNameEXT") &&
-        !gipa(instance, "vkSetDebugUtilsObjectTagEXT") &&
-        !gdpa(device, "vkSetDebugUtilsObjectNameEXT") &&
-        !gdpa(device, "vkSetDebugUtilsObjectTagEXT"));
+    assert(gipa(instance, "vkSetDebugUtilsObjectNameEXT") &&
+        gipa(instance, "vkSetDebugUtilsObjectTagEXT") &&
+        gdpa(device, "vkSetDebugUtilsObjectNameEXT") &&
+        gdpa(device, "vkSetDebugUtilsObjectTagEXT"));
     const auto destroy_device = reinterpret_cast<PFN_vkDestroyDevice>(
         gdpa(device, "vkDestroyDevice"));
     const auto get_queue = reinterpret_cast<PFN_vkGetDeviceQueue>(
@@ -11948,7 +11989,7 @@ static void test_debug_utils_object_metadata(PFN_vkGetInstanceProcAddr gipa,
         allocations.allocated, allocations.freed);
     assert(allocations.allocated == allocations.freed);
     destroy_instance(instance, nullptr);
-    std::puts("PASS VK_EXT_debug_utils gated object metadata fixture: owned handles, copied/replaced/removed names and binary tags, OOM rollback, allocator cleanup, lifetime");
+    std::puts("PASS VK_EXT_debug_utils object metadata fixture: owned handles, copied/replaced/removed names and binary tags, OOM rollback, allocator cleanup, lifetime");
 }
 
 static void test_debug_utils_queue_labels(PFN_vkGetInstanceProcAddr gipa,
@@ -11960,7 +12001,7 @@ static void test_debug_utils_queue_labels(PFN_vkGetInstanceProcAddr gipa,
     instance_info.enabledExtensionCount = 1;
     instance_info.ppEnabledExtensionNames = extensions;
     VkInstance instance{};
-    assert(osvgpu_vulkan_fixture_create_debug_utils_instance(&instance_info, nullptr,
+    assert(create_debug_utils_instance(&instance_info, nullptr,
         &instance) == VK_SUCCESS && instance);
     assert(set_backend);
     set_backend(instance, &fixture_discovery_backend);
@@ -12021,10 +12062,11 @@ static void test_debug_utils_queue_labels(PFN_vkGetInstanceProcAddr gipa,
         gipa(instance, "vkDestroyInstance"));
     assert(destroy_device && get_queue && create_pool && destroy_pool &&
         allocate_buffers && begin_buffer && end_buffer && reset_buffer && destroy_instance);
-    assert(!gipa(instance, "vkQueueBeginDebugUtilsLabelEXT") &&
-        !gipa(instance, "vkCmdBeginDebugUtilsLabelEXT") &&
-        !gdpa(device, "vkQueueBeginDebugUtilsLabelEXT") &&
-        !gdpa(device, "vkCmdBeginDebugUtilsLabelEXT"));
+    for (const char *label_command : {"vkQueueBeginDebugUtilsLabelEXT",
+             "vkQueueEndDebugUtilsLabelEXT", "vkQueueInsertDebugUtilsLabelEXT",
+             "vkCmdBeginDebugUtilsLabelEXT", "vkCmdEndDebugUtilsLabelEXT",
+             "vkCmdInsertDebugUtilsLabelEXT"})
+        assert(gipa(instance, label_command) && gdpa(device, label_command));
 
     VkQueue queue{};
     get_queue(device, 0, 0, &queue);
@@ -12100,8 +12142,10 @@ static void test_debug_utils_queue_labels(PFN_vkGetInstanceProcAddr gipa,
         osvgpu_vulkan_fixture_queue_insert_label(queue, &label);
         osvgpu_vulkan_fixture_queue_end_label(queue);
     }
-    assert(allocations.allocated - loop_alloc_before == 10000 &&
-        allocations.freed - loop_free_before == 10000 &&
+    // One block per Begin and one per Insert; End releases both, so repeated
+    // insertions cannot accumulate.
+    assert(allocations.allocated - loop_alloc_before == 20000 &&
+        allocations.freed - loop_free_before == 20000 &&
         osvgpu_vulkan_fixture_label_stack_depth(device, VK_OBJECT_TYPE_QUEUE,
             queue_key) == 0);
     for (uint32_t i = 0; i < 140; ++i)
@@ -12126,12 +12170,24 @@ static void test_debug_utils_queue_labels(PFN_vkGetInstanceProcAddr gipa,
         if (expected_color)
             for (uint32_t i = 0; i < 4; ++i) assert(color[i] == expected_color[i]);
     };
+    // An insertion keeps exactly one block however often it repeats, never
+    // changes the label stack, and is dropped when its allocation fails.
     const uint32_t insert_alloc_before = allocations.allocated;
+    const uint32_t insert_free_before = allocations.freed;
     label = make_label("queue-marker", 1.0f, 0.5f, 0.25f, 1.0f);
     osvgpu_vulkan_fixture_queue_insert_label(queue, &label);
-    assert(allocations.allocated == insert_alloc_before &&
+    osvgpu_vulkan_fixture_queue_insert_label(queue, &label);
+    assert(allocations.allocated - insert_alloc_before == 2 &&
+        allocations.freed - insert_free_before == 1 &&
         osvgpu_vulkan_fixture_label_stack_depth(device, VK_OBJECT_TYPE_QUEUE,
             queue_key) == 0);
+    allocations.fail_next = true;
+    osvgpu_vulkan_fixture_queue_insert_label(queue, &label);
+    assert(allocations.allocated - insert_alloc_before == 2 &&
+        allocations.freed - insert_free_before == 2 &&
+        osvgpu_vulkan_fixture_queue_label_suppressed_depth(queue) == 0);
+    // Left for vkDestroyDevice to release; the final balance check covers it.
+    osvgpu_vulkan_fixture_queue_insert_label(queue, &label);
 
     VkCommandPoolCreateInfo pool_info{};
     pool_info.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
@@ -12279,6 +12335,8 @@ struct TransferRunnerFixture {
 
 extern "C" bool osvgpu_vulkan_fixture_compute_view();
 extern "C" PFN_vkVoidFunction osvgpu_vulkan_fixture_native_compute_proc_addr(VkDevice, const char *);
+
+#include "vulkan_wsi_debug_fixture.inc"
 
 int main()
 {
@@ -12575,6 +12633,8 @@ int main()
     test_debug_utils_lifecycle(gipa);
     test_debug_utils_object_metadata(gipa, set_backend);
     test_debug_utils_queue_labels(gipa, set_backend);
+    test_wsi_debug_public(gipa, set_backend,
+        reinterpret_cast<PFN_GetPhysicalDeviceProcAddr>(pdpa));
     const auto create = reinterpret_cast<PFN_vkCreateInstance>(gipa(nullptr, "vkCreateInstance"));
     const char *instance_extensions[] = {
         VK_KHR_GET_PHYSICAL_DEVICE_PROPERTIES_2_EXTENSION_NAME,
