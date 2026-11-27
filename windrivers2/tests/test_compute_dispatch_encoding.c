@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 #include <stdio.h>
 #include <string.h>
-#include "osvgpu/compute_qmd.h"
+#include "osvgpu/wddm_compute_launch.h"
 
 static unsigned failures;
 
@@ -44,6 +44,59 @@ static void reject_smem_field(const struct osvgpu_compute_qmd_input *base,
     memcpy(expected, output, sizeof(expected));
     check(osvgpu_encode_ada_compute_qmd(&bad, output) == OSVGPU_ERR_RANGE &&
           memcmp(output, expected, sizeof(expected)) == 0, name);
+}
+
+static void test_wddm_launch(void)
+{
+    struct osvgpu_wddm_compute_prepare packet = {
+        .magic = OSVGPU_WDDM_COMMAND_MAGIC, .version = OSVGPU_WDDM_COMMAND_VERSION,
+        .size = sizeof(packet), .operation = OSVGPU_WDDM_COMMAND_COMPUTE_PREPARE,
+        .code_bytes = 512, .gprs = 24, .first_element = 3, .element_count = 4,
+        .storage_offset = 4, .storage_min_bytes = 8,
+        .format = OSVGPU_COMPUTE_DXGI_FORMAT_R32_UINT, .group_count = {1, 1, 1},
+    };
+    const struct osvgpu_wddm_compute_range code = {0x100000000ull, 4096};
+    const struct osvgpu_wddm_compute_range storage = {0x100001000ull, 4096};
+    const struct osvgpu_wddm_compute_range control = {0x100002000ull, 4096};
+    const uint32_t payload = 0x23456789u;
+    struct osvgpu_wddm_compute_launch launch;
+    memset(&launch, 0xff, sizeof(launch));
+    const int result = osvgpu_wddm_build_compute_launch(&packet, code, storage,
+        control, payload, &launch);
+    check(result == OSVGPU_OK, "WDDM launch image");
+    if (result != OSVGPU_OK) return;
+
+    const uint8_t expected_cb0[16] = {0x0c, 0x10, 0, 0, 1};
+    check(memcmp(launch.control.cb0, expected_cb0, sizeof(expected_cb0)) == 0,
+        "CB0 contains typed view base without the shader member offset");
+    check(bits(launch.control.qmd, 1024, 49) == control.va + 256 &&
+          bits(launch.control.qmd, 1536, 49) == code.va &&
+          bits(launch.control.qmd, 768, 40) == control.va + 272 &&
+          launch.control.qmd[26] == payload && launch.control.completion == 0,
+        "launch image addresses and initialized completion");
+    check(launch.push_dwords == 6 && launch.push[3] == control.va >> 8,
+        "PCAS points to the launch image QMD");
+
+    unsigned char before[sizeof(launch)];
+    memcpy(before, &launch, sizeof(before));
+    const struct osvgpu_wddm_compute_range bad_control[] = {
+        code, storage, {control.va, 272}, {control.va + 16, control.bytes},
+        {UINT64_C(1) << 40, control.bytes},
+    };
+    for (size_t i = 0; i < sizeof(bad_control) / sizeof(bad_control[0]); ++i)
+        check(osvgpu_wddm_build_compute_launch(&packet, code, storage,
+                  bad_control[i], payload, &launch) == OSVGPU_ERR_RANGE &&
+              memcmp(before, &launch, sizeof(before)) == 0,
+            "reject invalid control range without modifying launch");
+    const struct osvgpu_wddm_compute_range short_storage = {storage.va, 27};
+    check(osvgpu_wddm_build_compute_launch(&packet, code, short_storage,
+              control, payload, &launch) == OSVGPU_ERR_RANGE &&
+          memcmp(before, &launch, sizeof(before)) == 0,
+        "reject typed window outside storage");
+    check(osvgpu_wddm_build_compute_launch(&packet, code, storage,
+              control, 0, &launch) == OSVGPU_ERR_RANGE &&
+          memcmp(before, &launch, sizeof(before)) == 0,
+        "reject payload equal to initialized completion");
 }
 
 int main(void)
@@ -170,6 +223,7 @@ int main(void)
           6, &written) == OSVGPU_ERR_RANGE,
           "unaligned QMD dispatch address rejected");
 
+    test_wddm_launch();
     if (failures) return 1;
     puts("PASS Ada QMD and compute dispatch command encoding; no GPU execution or readback");
     return 0;

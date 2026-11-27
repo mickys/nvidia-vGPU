@@ -6,7 +6,7 @@
 #include "osvgpu/wire.h"
 #include "osvgpu/draw.h"
 #include "osvgpu/spirv_graphics.h"
-#include "osvgpu/spirv_compute.h"
+#include "osvgpu/wddm_compute_launch.h"
 #include "osvgpu/texture.h"
 
 #define OSVGPU_WDDM_TAG '2gvO'
@@ -8808,19 +8808,13 @@ static NTSTATUS osvgpu_wddm_render_compute_prepare(
         MmGetMdlByteCount(code->backing_mdl) != code->desc.allocation_bytes ||
         MmGetMdlByteCount(storage->backing_mdl) != storage->desc.allocation_bytes ||
         packet.code_bytes > code->desc.width ||
-        packet.code_bytes > code->desc.allocation_bytes ||
         ((uint64_t)packet.first_element + packet.element_count) * 4u >
             storage->desc.width ||
-        ((uint64_t)packet.first_element + packet.element_count) * 4u >
-            storage->desc.allocation_bytes ||
-        !code->gpu_virtual_address || code->gpu_virtual_address % 16 ||
-        !storage->gpu_virtual_address || storage->gpu_virtual_address % 4 ||
-        code->gpu_virtual_address >= OSVGPU_GPFIFO_GPU_VA_LIMIT ||
-        storage->gpu_virtual_address >= OSVGPU_GPFIFO_GPU_VA_LIMIT ||
-        code->desc.allocation_bytes > OSVGPU_GPFIFO_GPU_VA_LIMIT - code->gpu_virtual_address ||
-        storage->desc.allocation_bytes > OSVGPU_GPFIFO_GPU_VA_LIMIT - storage->gpu_virtual_address ||
-        (code->gpu_virtual_address < storage->gpu_virtual_address + storage->desc.allocation_bytes &&
-         storage->gpu_virtual_address < code->gpu_virtual_address + code->desc.allocation_bytes))
+        !osvgpu_wddm_compute_validate_backing(&packet,
+            (struct osvgpu_wddm_compute_range){
+                code->gpu_virtual_address, code->desc.allocation_bytes},
+            (struct osvgpu_wddm_compute_range){
+                storage->gpu_virtual_address, storage->desc.allocation_bytes}))
         return STATUS_INVALID_PARAMETER;
 
     /* Set up the distinct compute channel and Ada class before accepting a

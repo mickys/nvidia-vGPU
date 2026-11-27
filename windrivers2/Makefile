@@ -198,7 +198,7 @@ wddm-check:
 test-compute-dispatch-encoding: $(BUILD)/test_compute_dispatch_encoding
 	$<
 
-$(BUILD)/test_compute_dispatch_encoding: tests/test_compute_dispatch_encoding.c include/osvgpu/compute_qmd.h include/osvgpu/wire.h
+$(BUILD)/test_compute_dispatch_encoding: tests/test_compute_dispatch_encoding.c include/osvgpu/compute_qmd.h include/osvgpu/wire.h include/osvgpu/wddm_compute_launch.h include/osvgpu/spirv_compute.h
 	mkdir -p $(BUILD)
 	$(CC) -std=c11 -O2 -Wall -Wextra -Werror -Iinclude -o $@ $<
 
@@ -255,7 +255,7 @@ $(BUILD)/c6-queue.inc: tests/extract_c6_queue.py src/kmd/wddm.c
 
 # Force the opt-in branch even when the normal SYS configuration leaves it off.
 C6_WDDM_CFLAGS = $(WDDM_CFLAGS) -UOSVGPU_EXPERIMENTAL_CLEAR_REFERENCE -DOSVGPU_EXPERIMENTAL_CLEAR_REFERENCE=1 -DOSVGPU_OFFLINE_PROGRAM_CALLBACK_CHECK
-$(BUILD)/test_wddm_c6_callbacks.exe: tests/test_wddm_c6_callbacks.c $(BUILD)/c6-types.inc $(BUILD)/c6-render.inc $(BUILD)/c6-queue.inc src/shader.c src/wire.c src/draw.c include/osvgpu/draw.h include/osvgpu/texture.h include/osvgpu/escape.h src/kmd/osvgpu_wddm_primary.inc $(BUILD)/kmd-symbols.config include/osvgpu/spirv_graphics.h include/osvgpu/spirv_compute.h include/osvgpu/compiler.h $(DRAW_INTERNAL_HEADERS)
+$(BUILD)/test_wddm_c6_callbacks.exe: tests/test_wddm_c6_callbacks.c include/osvgpu/wddm_compute_launch.h include/osvgpu/compute_qmd.h $(BUILD)/c6-types.inc $(BUILD)/c6-render.inc $(BUILD)/c6-queue.inc src/shader.c src/wire.c src/draw.c include/osvgpu/draw.h include/osvgpu/texture.h include/osvgpu/escape.h src/kmd/osvgpu_wddm_primary.inc $(BUILD)/kmd-symbols.config include/osvgpu/spirv_graphics.h include/osvgpu/spirv_compute.h include/osvgpu/compiler.h $(DRAW_INTERNAL_HEADERS)
 	$(CLANG) $(C6_WDDM_CFLAGS) -O2 -mno-stack-arg-probe -I$(BUILD) -Isrc/kmd -c -o $(BUILD)/c6-callbacks.obj $<
 	$(CLANG) $(C6_WDDM_CFLAGS) -O2 -mno-stack-arg-probe -c -o $(BUILD)/c6-shader.obj src/shader.c
 	$(CLANG) $(C6_WDDM_CFLAGS) -O2 -mno-stack-arg-probe -c -o $(BUILD)/c6-wire.obj src/wire.c
@@ -294,7 +294,7 @@ $(BUILD)/kmd-symbols.config: FORCE
 	  printf '%s\n' $(call feature_values,OSVGPU_KMD_SYMBOLS $(SYS_FEATURE_SWITCHES)) > "$$tmp"; \
 	  cmp -s "$$tmp" "$@" || mv "$$tmp" "$@"
 
-$(BUILD)/wddm.obj: src/kmd/wddm.c src/kmd/osvgpu_wddm_mpo.inc include/osvgpu/texture.h include/osvgpu/mip_layout.h include/osvgpu/wire.h include/osvgpu/escape.h include/osvgpu/umd_protocol.h include/osvgpu/draw.h $(BUILD)/kmd-symbols.config src/kmd/osvgpu_wddm_primary.inc include/osvgpu/spirv_graphics.h include/osvgpu/compiler.h
+$(BUILD)/wddm.obj: src/kmd/wddm.c include/osvgpu/wddm_compute_launch.h include/osvgpu/compute_qmd.h include/osvgpu/spirv_compute.h src/kmd/osvgpu_wddm_mpo.inc include/osvgpu/texture.h include/osvgpu/mip_layout.h include/osvgpu/wire.h include/osvgpu/escape.h include/osvgpu/umd_protocol.h include/osvgpu/draw.h $(BUILD)/kmd-symbols.config src/kmd/osvgpu_wddm_primary.inc include/osvgpu/spirv_graphics.h include/osvgpu/compiler.h
 	mkdir -p $(BUILD)
 	$(CLANG) $(WDDM_CFLAGS) $(WDDM_DEBUG_CFLAGS) -c -o $@ $<
 

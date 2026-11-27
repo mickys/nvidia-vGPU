@@ -4,7 +4,7 @@
 #include <dispmprt.h>
 #include "osvgpu/draw.h"
 #include "osvgpu/spirv_graphics.h"
-#include "osvgpu/spirv_compute.h"
+#include "osvgpu/wddm_compute_launch.h"
 #include "osvgpu/escape.h"
 #include "osvgpu/wire.h"
 #include "osvgpu/texture.h"
