@@ -1,3 +1,15 @@
+## Vulkan · native pipeline object lifetimes on c03, render pass and framebuffer objects
+
+Code commit: `ba7198b791b66f05007cfc23d1b3fb86617e94d1` · 2026-11-27T12:42:57+02:00. Approved patch SHA-256: `5fcaf4a6f1734e0176aa6d2efe5d29f127d010843a2118118190124fbe695bb3`. Independent review `G03-01b independent review` approved the exact patch.
+
+The patch applied cleanly to current source with a 3-way apply and the merged tree equals the reviewed tree `87a1ba96bea0629cfcb55b94b799bd7176b1800b`. It adds host-side render pass and framebuffer objects (`render_pass.inc`) and the loader/fixture test `test_vulkan_objects.cpp`. On the merged tree the objects fixture, `test_vulkan_wddm.exe`, the direct ICD replay, the transfer negative control and the SPIR-V draw fixture rebuilt and exited zero under Wine.
+
+Native pass (16): `vkCreateShaderModule`, `vkDestroyShaderModule`, `vkCreatePipelineCache`, `vkDestroyPipelineCache`, `vkGetPipelineCacheData`, `vkCreateDescriptorSetLayout`, `vkDestroyDescriptorSetLayout`, `vkCreatePipelineLayout`, `vkDestroyPipelineLayout`, `vkCreateDescriptorPool`, `vkDestroyDescriptorPool`, `vkResetDescriptorPool`, `vkAllocateDescriptorSets`, `vkFreeDescriptorSets`, `vkCreateDescriptorUpdateTemplateKHR`, `vkDestroyDescriptorUpdateTemplateKHR`. The test ran on round child `vgpu-round-c03` (host edi), Windows 11 with the 2026.11.27.357 miniport, device 10de:26b1, with the ICD from this commit's tree loaded through the Khronos loader (exclusive direct driver loading): `RESULT PASS`, exit 0. The unchanged base ICD failed the same test. Covered: creation, destruction, allocator balance and allocation-failure sweeps, pipeline cache header data and `VK_INCOMPLETE`, descriptor pool quotas and rollback, and update-template extension gating. Limits: host object lifetime only on a transfer-only device; no shader runs, no descriptor is consumed, caches hold only the header, push templates are not covered.
+
+Blocked (7): `vkMergePipelineCaches`, `vkUpdateDescriptorSets`, `vkUpdateDescriptorSetWithTemplateKHR`, `vkCreateRenderPass`, `vkDestroyRenderPass`, `vkCreateFramebuffer`, `vkDestroyFramebuffer`. No graphics queue family (the queue family reports transfer only; fixer F01 is working on it). Render pass and framebuffer creation on this device is invalid usage, the driver never fills a pipeline cache, and no valid descriptor write can be made or observed. Their internal mocked-WDDM fixture checks passed and are recorded as supporting evidence only.
+
+Evidence: `./evidence.html#vulkan-pipeline-objects-native-ba7198b7`; qualification: `../tmp/qualification-queue/goal3/G03-01b-pipeline-object-lifetimes/`.
+
 ## Vulkan · private WDDM draw-allocation helpers fixture
 
 Code commit: `7338848a91cb1d8fbd4f107ebe7d34d19ba9317f` · 2026-11-27T12:26:24+02:00. Approved patch SHA-256: `267c1fbdca5b711fa80c5b132f6fa358046889a3008e7ef8112ab269b62fae74`. Independent review `F01-02 independent review` approved the exact patch.
