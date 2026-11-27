@@ -1,3 +1,13 @@
+## Vulkan · private WDDM draw-allocation helpers fixture
+
+Code commit: `7338848a91cb1d8fbd4f107ebe7d34d19ba9317f` · 2026-11-27T12:26:24+02:00. Approved patch SHA-256: `267c1fbdca5b711fa80c5b132f6fa358046889a3008e7ef8112ab269b62fae74`. Independent review `F01-02 independent review` approved the exact patch.
+
+The patch is cumulative over F01-01 (merged as `2b8bba16`), so only the reviewed increment between trees `3819e8cb` and `1a0c8c02` was applied; it applied cleanly to current source with a 3-way apply and its stable patch ID `5a122fc23f7beaa26ae61426e6c248c463780039` matches the reviewed increment. The production ICD, test_vulkan_wddm_spirv_draw.exe, test_wddm_c6_callbacks.exe and test_vulkan_wddm.exe rebuilt on the merged tree with the internal SPIR-V submit switch, and all three Wine replays exited zero. `osvgpu_create_wddm_rgba8_attachment` (offline pass): the callback received a 32×24 RGBA8 descriptor with zero flags, pitch 256 and 8192 backing bytes; short backing was rejected before the callback. `osvgpu_create_wddm_shader_image` (offline pass): 192 logical bytes against a 4096-byte extent, invalid code length and short backing rejected, and a returned handle and ownership preserved on callback failure for a 4224-byte image. `osvgpu_create_wddm_buffer`, `osvgpu_submit_wddm_spirv_draw` and the miniport SPIR-V Render and Submit (offline pass): regressions passed, including 2,864 DMA bytes and fence 2.
+
+Private fixture evidence only, through mocked WDDM callbacks. The public queue still reports transfer only. Shader contents, real residency, execution, RGBA8 readback and pixel output are not qualified, and no native GPU or guest result is claimed. Catalog statuses are unchanged.
+
+Evidence: `./evidence.html#vulkan-wddm-draw-allocations-7338848a`; qualification: `../tmp/qualification-queue/goal3/F01-02-wddm-draw-allocations/`.
+
 ## Vulkan · private WDDM compute launch-image fixture
 
 Code commit: `174be04cb34ec047a54ac9721e306fa6337f2275` · 2026-11-27T12:21:30+02:00. Approved patch SHA-256: `6e832cfbf16fe56facd7530d204b7b44f527537656309ee95fafbd4ee09dd5ec`. Independent review `F02-02 independent review` approved the exact patch.
