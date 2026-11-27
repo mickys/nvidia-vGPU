@@ -86,10 +86,12 @@ int main(int argc, char **argv)
     const int vertex_uniform = !strcmp(mode, "vertex-uniform");
     const int template_uniform = !strcmp(mode, "template-uniform");
     const int secondary_stale_push = !strcmp(mode, "secondary-stale-push");
-    const int secondary_push = secondary_stale_push || !strcmp(mode, "secondary-repush");
+    const int dual_push = !strcmp(mode, "dual-push");
+    const int mixed_push = !strcmp(mode, "mixed-push");
+    const int secondary_push = secondary_stale_push || mixed_push || !strcmp(mode, "secondary-repush");
     const int push_incomplete = secondary_stale_push || !strcmp(mode, "push-incomplete");
-    const int push_constants = secondary_push || push_incomplete || !strcmp(mode, "push-constants");
-    const int uniform = vertex_uniform || template_uniform || !strcmp(mode, "uniform");
+    const int push_constants = dual_push || secondary_push || push_incomplete || !strcmp(mode, "push-constants");
+    const int uniform = mixed_push || vertex_uniform || template_uniform || !strcmp(mode, "uniform");
     const int tiny_static = !strcmp(mode, "tiny-static");
     const int tiny_dynamic = !strcmp(mode, "tiny-dynamic");
     const int mixed_viewport = !strcmp(mode, "mixed-viewport") || !strcmp(mode, "stale-scissor");
@@ -378,8 +380,11 @@ int main(int argc, char **argv)
                 .pBufferInfo = &descriptor}, 0, NULL);
         }
     }
-    VkShaderModule vs = shader(device, vertex_uniform ? "uniform-vertex.spv" : "vertex.spv");
-    VkShaderModule fs = shader(device, vertex_uniform ? "varying-color.spv" :
+    VkShaderModule vs = shader(device, (dual_push || mixed_push) ? "push-constant-vertex.spv" :
+        vertex_uniform ? "uniform-vertex.spv" : "vertex.spv");
+    VkShaderModule fs = shader(device, mixed_push ? "uniform-combine.spv" :
+        dual_push ? "push-constant-combine.spv" :
+        vertex_uniform ? "varying-color.spv" :
         uniform ? "uniform.spv" : push_constants ? "push-constant.spv" : "fragment.spv");
     const VkPipelineShaderStageCreateInfo stages[] = {
         {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
@@ -387,13 +392,16 @@ int main(int argc, char **argv)
         {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
             .stage = VK_SHADER_STAGE_FRAGMENT_BIT, .module = fs, .pName = "shade"},
     };
+    const VkPushConstantRange push_ranges[] = {
+        {VK_SHADER_STAGE_FRAGMENT_BIT, 16, 16},
+        {VK_SHADER_STAGE_VERTEX_BIT, 0, 16}
+    };
     VkPipelineLayout layout;
     VK(vkCreatePipelineLayout(device, &(VkPipelineLayoutCreateInfo){
         .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, .setLayoutCount = uniform,
         .pSetLayouts = uniform ? &uniform_layout : NULL,
-        .pushConstantRangeCount = push_constants,
-        .pPushConstantRanges = push_constants ? &(VkPushConstantRange){
-            VK_SHADER_STAGE_FRAGMENT_BIT, 16, 16} : NULL}, NULL, &layout));
+        .pushConstantRangeCount = (dual_push || mixed_push) ? 2 : push_constants,
+        .pPushConstantRanges = push_constants ? push_ranges : NULL}, NULL, &layout));
     VkPipeline pipeline;
     VkGraphicsPipelineCreateInfo pipeline_info = {
         .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, .layout = layout,
@@ -469,7 +477,10 @@ int main(int argc, char **argv)
     VK(vkBeginCommandBuffer(cmd, &(VkCommandBufferBeginInfo){.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO}));
     if (secondary_push) {
         const float stale_color[] = {1,0,0,1};
-        vkCmdPushConstants(cmd, layout, VK_SHADER_STAGE_FRAGMENT_BIT, 16, 16, stale_color);
+        if (mixed_push)
+            vkCmdPushConstants(cmd, layout, VK_SHADER_STAGE_VERTEX_BIT, 0, 16, stale_color);
+        else
+            vkCmdPushConstants(cmd, layout, VK_SHADER_STAGE_FRAGMENT_BIT, 16, 16, stale_color);
         vkCmdExecuteCommands(cmd, 1, &secondary);
     }
     vkCmdBeginRenderPass(cmd, &(VkRenderPassBeginInfo){.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
@@ -516,13 +527,29 @@ int main(int argc, char **argv)
         CHECK(push);
         float green[] = {0,1,0,1};
         const float blue[] = {0,0,1,1};
-        push(cmd, layout, VK_SHADER_STAGE_FRAGMENT_BIT, 16, 12, green);
-        if (!push_incomplete)
-            push(cmd, layout, VK_SHADER_STAGE_FRAGMENT_BIT, 28, 4, &green[3]);
+        const float zero[] = {0,0,0,0};
+        if (mixed_push) {
+            push(cmd, layout, VK_SHADER_STAGE_VERTEX_BIT, 0, 16, zero);
+        } else if (dual_push) {
+            push(cmd, layout, VK_SHADER_STAGE_VERTEX_BIT, 0, 16, green);
+            push(cmd, layout, VK_SHADER_STAGE_FRAGMENT_BIT, 16, 16, zero);
+        } else {
+            push(cmd, layout, VK_SHADER_STAGE_FRAGMENT_BIT, 16, 12, green);
+            if (!push_incomplete)
+                push(cmd, layout, VK_SHADER_STAGE_FRAGMENT_BIT, 28, 4, &green[3]);
+        }
         memset(green, 0, sizeof(green));
         vkCmdDraw(cmd, 3, 1, 1, 0);
         if (!push_incomplete) {
-            push(cmd, layout, VK_SHADER_STAGE_FRAGMENT_BIT, 16, 12, blue);
+            if (mixed_push) {
+                const float add_blue[] = {0,0,1,0};
+                push(cmd, layout, VK_SHADER_STAGE_VERTEX_BIT, 0, 16, add_blue);
+            } else if (dual_push) {
+                push(cmd, layout, VK_SHADER_STAGE_VERTEX_BIT, 0, 16, zero);
+                push(cmd, layout, VK_SHADER_STAGE_FRAGMENT_BIT, 16, 16, blue);
+            } else {
+                push(cmd, layout, VK_SHADER_STAGE_FRAGMENT_BIT, 16, 12, blue);
+            }
             vkCmdDraw(cmd, 3, 1, 4, 0);
         }
     } else if (multipass) {
@@ -587,9 +614,9 @@ int main(int argc, char **argv)
         } else {
             if (push_constants) {
                 const unsigned char green[] = {0,255,0,255}, blue[] = {0,0,255,255};
-                const unsigned char magenta[] = {255,0,255,255};
+                const unsigned char magenta[] = {255,0,255,255}, cyan[] = {0,255,255,255};
                 pixel(mapped, x_origin + 18, y_origin + 7, green, 0);
-                pixel(mapped, x_origin + 6, y_origin + 14, blue, 0);
+                pixel(mapped, x_origin + 6, y_origin + 14, mixed_push ? cyan : blue, 0);
                 pixel(mapped, 0, 0, magenta, 0);
                 pixel(mapped, x_origin + 7, y_origin + 16, magenta, 0);
             } else if (uniform) {

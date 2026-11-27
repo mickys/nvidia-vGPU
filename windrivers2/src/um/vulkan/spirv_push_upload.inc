@@ -18,7 +18,8 @@ static osvgpu_submission_staging *allocate_submission_staging(
 static VkResult upload_graphics_push(VkDevice device, osvgpu_submission &submission)
 {
     for (auto *draw = submission.uniform_draws; draw; draw = draw->next) {
-        if (!draw->command->pipeline->graphics_push_range.size) continue;
+        const auto &uniforms = draw->command->pipeline->uniforms;
+        if (!uniforms[0].push_constant && !uniforms[1].push_constant) continue;
         auto *staging = allocate_submission_staging(submission, nullptr);
         if (!staging) return VK_ERROR_OUT_OF_HOST_MEMORY;
         staging->bytes = 4096;
@@ -27,7 +28,7 @@ static VkResult upload_graphics_push(VkDevice device, osvgpu_submission &submiss
         if (!staging->backing) return VK_ERROR_OUT_OF_HOST_MEMORY;
         for (uint32_t stage = 0; stage < 2; ++stage) {
             const auto &binding = draw->bindings[stage];
-            if (!binding.range) continue;
+            if (!uniforms[stage].push_constant) continue;
             std::memcpy(static_cast<uint8_t *>(staging->backing) + binding.offset,
                 draw->push_values[stage], binding.range);
         }
@@ -40,7 +41,7 @@ static VkResult upload_graphics_push(VkDevice device, osvgpu_submission &submiss
             return VK_ERROR_OUT_OF_DEVICE_MEMORY;
         MemoryBarrier();
         for (uint32_t stage = 0; stage < 2; ++stage)
-            if (draw->bindings[stage].range) draw->allocations[stage] = staging->allocation;
+            if (uniforms[stage].push_constant) draw->allocations[stage] = staging->allocation;
     }
     return VK_SUCCESS;
 }

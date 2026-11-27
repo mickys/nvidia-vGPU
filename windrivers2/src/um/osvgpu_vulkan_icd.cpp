@@ -375,6 +375,14 @@ struct VkDebugUtilsLabelRecord_T;
 struct osvgpu_descriptor_payload;
 enum class osvgpu_recorded_command_type { copy, buffer_to_image, image_to_buffer, image_copy, image_blit, clear_image, update, fill, barrier, set_event, reset_event, wait_events, push_constants, push_descriptor_set, execute, bind_descriptor_sets, bind_descriptor_buffers, set_descriptor_buffer_offsets, bind_pipeline, dispatch, draw, reset_query_pool, begin_query, end_query };
 struct osvgpu_pending_staging;
+static constexpr uint32_t osvgpu_max_push_ranges = 6;
+
+struct osvgpu_graphics_push_layout {
+    // A valid layout uses each shader stage in at most one range.
+    VkPushConstantRange ranges[osvgpu_max_push_ranges];
+    uint32_t count;
+};
+
 struct VkRecordedCommand {
     VkRecordedCommand *next;
     osvgpu_recorded_command_type type;
@@ -403,7 +411,7 @@ struct VkRecordedCommand {
     VkImageLayout image_layout2;
     VkDeviceSize offset, size;
     uint32_t push_offset, push_size;
-    VkPushConstantRange graphics_push_range;
+    osvgpu_graphics_push_layout graphics_push_layout;
     void *payload;
     uint32_t fill_value;
     VkPipelineStageFlags src_stage, dst_stage;
@@ -672,7 +680,7 @@ struct VkPipeline_T {
     uint32_t uniform_layout_count;
     osvgpu_spirv_cbuf uniforms[2];
     uint32_t uniform_slots[2];
-    VkPushConstantRange graphics_push_range;
+    osvgpu_graphics_push_layout graphics_push_layout;
 };
 struct VkSampler_T {
     VkDevice_T *owner;
@@ -6815,7 +6823,8 @@ static VKAPI_ATTR VkResult VKAPI_CALL create_pipeline_layout(VkDevice device,
         (info->setLayoutCount && !info->pSetLayouts) ||
         (info->pushConstantRangeCount && !info->pPushConstantRanges))
         return VK_ERROR_VALIDATION_FAILED;
-    if (info->flags || info->setLayoutCount > 4)
+    if (info->flags || info->setLayoutCount > 4 ||
+        info->pushConstantRangeCount > osvgpu_max_push_ranges)
         return VK_ERROR_VALIDATION_FAILED;
     osvgpu_descriptor_layout_snapshots snapshots{};
     AcquireSRWLockShared(&device->sync_lock);
@@ -6866,7 +6875,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL create_pipeline_layout(VkDevice device,
     VkShaderStageFlags used_push_constant_stages = 0;
     for (uint32_t i = 0; i < info->pushConstantRangeCount; ++i) {
         const auto &range = info->pPushConstantRanges[i];
-        if (!valid_core_shader_stages(range.stageFlags) ||
+        if (!range.stageFlags || !valid_core_shader_stages(range.stageFlags) ||
             !range.size || (range.offset & 3u) || (range.size & 3u) ||
             range.offset > 128 || range.size > 128 - range.offset)
             return VK_ERROR_VALIDATION_FAILED;
@@ -9258,6 +9267,8 @@ static bool command_buffer_recording(VkCommandBuffer buffer)
     command->dispatch_z = group_z;
 }
 
+#include "vulkan/spirv_push_layout.inc"
+
 static VKAPI_ATTR void VKAPI_CALL cmd_push_constants(VkCommandBuffer buffer,
     VkPipelineLayout layout, VkShaderStageFlags stages, uint32_t offset,
     uint32_t size, const void *values)
@@ -9271,9 +9282,8 @@ static VKAPI_ATTR void VKAPI_CALL cmd_push_constants(VkCommandBuffer buffer,
     }
     AcquireSRWLockShared(&buffer->owner->sync_lock);
     const auto owned_layout = find_pipeline_layout(buffer->owner, layout);
-    const auto graphics_range = owned_layout && owned_layout->push_constant_range_count == 1 ?
-        owned_layout->push_constant_ranges[0] : VkPushConstantRange{};
-    bool covered = owned_layout != VK_NULL_HANDLE;
+    osvgpu_graphics_push_layout graphics_layout{};
+    bool covered = owned_layout && copy_graphics_push_layout(graphics_layout, *owned_layout);
     for (uint32_t byte = offset; covered && byte < offset + size; byte += 4) {
         VkShaderStageFlags covered_stages = 0;
         for (uint32_t i = 0; i < owned_layout->push_constant_range_count; ++i) {
@@ -9300,7 +9310,7 @@ static VKAPI_ATTR void VKAPI_CALL cmd_push_constants(VkCommandBuffer buffer,
     command->push_offset = offset;
     command->push_size = size;
     command->push_data = payload;
-    command->graphics_push_range = graphics_range;
+    command->graphics_push_layout = graphics_layout;
 }
 
 #ifdef OSVGPU_WDDM_FIXTURE
@@ -12008,6 +12018,7 @@ static void finish_timeline_progress(VkDevice device)
 
 #include "vulkan/spirv_uniform.inc"
 #include "vulkan/spirv_push_constants.inc"
+#include "vulkan/spirv_resources.inc"
 
 static VkResult validate_recorded_stream(VkDevice device, osvgpu_submission &submission, VkCommandBuffer buffer)
 {
@@ -12078,12 +12089,8 @@ static VkResult validate_recorded_stream(VkDevice device, osvgpu_submission &sub
             if (pin == VK_SUCCESS && vertex) pin = pin_submission_buffer(submission, vertex);
             if (pin == VK_SUCCESS && index) pin = pin_submission_buffer(submission, index);
             if (pin != VK_SUCCESS) return pin;
-            if (command->pipeline && command->pipeline->uniform_layout_count) {
-                pin = resolve_graphics_uniforms(device, submission, *command, uniform_bind);
-                if (pin != VK_SUCCESS) return pin;
-            }
-            if (command->pipeline && command->pipeline->graphics_push_range.size) {
-                pin = snapshot_graphics_push(submission, *command, push);
+            if (command->pipeline) {
+                pin = resolve_graphics_resources(device, submission, *command, uniform_bind, push);
                 if (pin != VK_SUCCESS) return pin;
             }
             auto *planned = submission_layout(submission, image);

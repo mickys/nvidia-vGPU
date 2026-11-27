@@ -1,0 +1,33 @@
+; Preserve vertex position and pass the first push constant to the fragment shader.
+OpCapability Shader
+OpMemoryModel Logical GLSL450
+OpEntryPoint Vertex %shade "copyPosition" %in %pos %color
+OpDecorate %in Location 0
+OpDecorate %pos BuiltIn Position
+OpDecorate %color Location 0
+OpDecorate %block Block
+OpMemberDecorate %block 0 Offset 0
+%void = OpTypeVoid
+%fn = OpTypeFunction %void
+%uint = OpTypeInt 32 0
+%float = OpTypeFloat 32
+%vec = OpTypeVector %float 4
+%block = OpTypeStruct %vec
+%pblock = OpTypePointer PushConstant %block
+%puniform = OpTypePointer PushConstant %vec
+%pout = OpTypePointer Output %vec
+%pin = OpTypePointer Input %vec
+%in = OpVariable %pin Input
+%pos = OpVariable %pout Output
+%push = OpVariable %pblock PushConstant
+%color = OpVariable %pout Output
+%zero = OpConstant %uint 0
+%shade = OpFunction %void None %fn
+%label = OpLabel
+%ptr = OpAccessChain %puniform %push %zero
+%x = OpLoad %vec %ptr
+%position = OpLoad %vec %in
+OpStore %pos %position
+OpStore %color %x
+OpReturn
+OpFunctionEnd

@@ -1,23 +1,33 @@
 // Resolve descriptors under sync_lock and keep the buffers pinned for the submission.
 static VkResult resolve_graphics_uniforms(VkDevice device, osvgpu_submission &submission,
-    const VkRecordedCommand &draw, const VkRecordedCommand *bind)
+    const VkRecordedCommand &draw, const VkRecordedCommand *bind,
+    osvgpu_submission_uniform_draw &resolved)
 {
     const auto pipeline = draw.pipeline;
-    const bool used = pipeline->uniforms[0].bytes || pipeline->uniforms[1].bytes;
+    const auto &vertex = pipeline->uniforms[0];
+    const auto &fragment = pipeline->uniforms[1];
+    const bool used = (vertex.bytes && !vertex.push_constant) ||
+        (fragment.bytes && !fragment.push_constant);
     if (!used) return VK_SUCCESS;
     if (!bind || bind->first_set || bind->descriptor_set_count != 1 ||
         bind->dynamic_offset_count) return VK_ERROR_INITIALIZATION_FAILED;
+    const auto layout = find_pipeline_layout(device, bind->pipeline_layout);
+    if (!layout || layout->generation != bind->descriptor_layout_generation)
+        return VK_ERROR_INITIALIZATION_FAILED;
+    osvgpu_graphics_push_layout push_layout{};
+    copy_graphics_push_layout(push_layout, *layout);
+    if (!graphics_push_layouts_match(push_layout, pipeline->graphics_push_layout))
+        return VK_ERROR_INITIALIZATION_FAILED;
     auto *set = find_device_descriptor_set(device, bind->descriptor_sets[0]);
     osvgpu_pipeline_set_layout expected{};
     expected.binding_count = pipeline->uniform_layout_count;
     expected.bindings = pipeline->uniform_layout;
-    if (!descriptor_set_layout_compatible(expected, set) || set->layout_flags)
+    if (!set || set->generation != bind->descriptor_set_generations[0] ||
+        !descriptor_set_layout_compatible(expected, set) || set->layout_flags)
         return VK_ERROR_INITIALIZATION_FAILED;
-    osvgpu_submission_uniform_draw resolved{};
-    resolved.command = &draw;
     for (uint32_t stage = 0; stage < 2; ++stage) {
         const auto &required = pipeline->uniforms[stage];
-        if (!required.bytes) continue;
+        if (!required.bytes || required.push_constant) continue;
         uint64_t index = 0;
         if (!descriptor_payload_index(set, required.binding, 0, index) || index >= set->payload_count)
             return VK_ERROR_INITIALIZATION_FAILED;
@@ -43,10 +53,5 @@ static VkResult resolve_graphics_uniforms(VkDevice device, osvgpu_submission &su
             static_cast<uint32_t>(descriptor.offset), static_cast<uint32_t>(range)};
         resolved.allocations[stage] = buffer->allocation;
     }
-    auto *entry = static_cast<osvgpu_submission_uniform_draw *>(std::malloc(sizeof(resolved)));
-    if (!entry) return VK_ERROR_OUT_OF_HOST_MEMORY;
-    resolved.next = submission.uniform_draws;
-    *entry = resolved;
-    submission.uniform_draws = entry;
     return VK_SUCCESS;
 }

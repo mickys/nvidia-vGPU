@@ -125,23 +125,20 @@ static NTSTATUS upload_graphics_program(VkDevice device, const osvgpu_compiled_p
 static VkResult graphics_shader_requests(VkDevice device, VkPipelineCache cache,
     const VkGraphicsPipelineCreateInfo &info, osvgpu_spirv_request (&requests)[2],
     VkDescriptorSetLayoutBinding (&uniform_layout)[2], uint32_t &uniform_layout_count,
-    VkPushConstantRange &push_range)
+    osvgpu_graphics_push_layout &push_layout)
 {
     VkPipelineLayout layout = find_pipeline_layout(device, info.layout);
     if (!single_rgba8_subpass(find_render_pass(device, info.renderPass)) || !layout ||
         (cache && !find_pipeline_cache(device, cache)))
         return VK_ERROR_FEATURE_NOT_PRESENT;
     if (layout->push_constant_range_count) {
-        if (!device->transfer->backend.spirv_graphics_uniform || layout->set_layout_count ||
-            layout->flags || layout->push_constant_range_count != 1)
-            return VK_ERROR_FEATURE_NOT_PRESENT;
-        push_range = layout->push_constant_ranges[0];
-        if (push_range.stageFlags & ~(VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT))
+        if (!device->transfer->backend.spirv_graphics_uniform || layout->flags ||
+            !copy_graphics_push_layout(push_layout, *layout))
             return VK_ERROR_FEATURE_NOT_PRESENT;
     }
     if (layout->set_layout_count) {
         if (!device->transfer->backend.spirv_graphics_uniform ||
-            layout->set_layout_count != 1 || layout->push_constant_range_count || layout->flags)
+            layout->set_layout_count != 1 || layout->flags)
             return VK_ERROR_FEATURE_NOT_PRESENT;
         const auto &set = layout->set_layouts[0];
         if (set.flags || !set.binding_count || set.binding_count > 2)
@@ -188,10 +185,10 @@ static VkResult create_spirv_pipeline(VkDevice device, VkPipelineCache cache,
     osvgpu_spirv_request requests[2]{};
     VkDescriptorSetLayoutBinding uniform_layout[2]{};
     uint32_t uniform_layout_count = 0;
-    VkPushConstantRange push_range{};
+    osvgpu_graphics_push_layout push_layout{};
     AcquireSRWLockShared(&device->sync_lock);
     const VkResult lookup = graphics_shader_requests(device, cache, info, requests,
-        uniform_layout, uniform_layout_count, push_range);
+        uniform_layout, uniform_layout_count, push_layout);
     ReleaseSRWLockShared(&device->sync_lock);
     if (lookup != VK_SUCCESS) return lookup;
     auto effective = effective_pipeline_cache_allocator(device, allocator);
@@ -203,7 +200,7 @@ static VkResult create_spirv_pipeline(VkDevice device, VkPipelineCache cache,
     pipeline->has_explicit_allocator = allocator != nullptr;
     pipeline->graphics = true;
     pipeline->uniform_layout_count = uniform_layout_count;
-    pipeline->graphics_push_range = push_range;
+    pipeline->graphics_push_layout = push_layout;
     std::memcpy(pipeline->uniform_layout, uniform_layout, sizeof(uniform_layout));
     pipeline->compiler_module = load_pipeline_compiler();
     VkResult result = VK_ERROR_INITIALIZATION_FAILED;
@@ -224,7 +221,7 @@ static VkResult create_spirv_pipeline(VkDevice device, VkPipelineCache cache,
             char error[256]{};
             using resource_compile_fn = int (*)(const osvgpu_spirv_request *,
                 const osvgpu_spirv_request *, osvgpu_spirv_graphics_resources *, char *, uint32_t);
-            const bool resource_pipeline = uniform_layout_count || push_range.size;
+            const bool resource_pipeline = uniform_layout_count || push_layout.count;
             auto resource_address = resource_pipeline ? GetProcAddress(pipeline->compiler_module,
                 "osvgpu_compiler_compile_spirv_graphics_resources") : nullptr;
             resource_compile_fn compile_resources;
@@ -251,8 +248,14 @@ static VkResult create_spirv_pipeline(VkDevice device, VkPipelineCache cache,
                             (uniform_layout[i].stageFlags & flag);
                     uint32_t end = OSVGPU_SPIRV_UNIFORM_MAX_BYTES;
                     if (uniform.push_constant) {
-                        end = push_range.offset + push_range.size;
-                        found = (push_range.stageFlags & flag) && uniform.offset >= push_range.offset;
+                        found = false;
+                        for (uint32_t i = 0; i < push_layout.count; ++i) {
+                            const auto &range = push_layout.ranges[i];
+                            if (!(range.stageFlags & flag)) continue;
+                            end = range.offset + range.size;
+                            found = uniform.offset >= range.offset;
+                            break;
+                        }
                     }
                     if (!found || uniform.set || !uniform.bytes || uniform.offset > end ||
                         uniform.bytes > end - uniform.offset || pipeline->uniforms[stage].bytes) {
