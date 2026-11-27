@@ -1031,6 +1031,40 @@ $(BUILD)/test_vulkan_objects_fixture.exe: tests/test_vulkan_objects.cpp src/um/o
 	  -idirafter "$(VULKAN_HEADERS)" -DOSVGPU_WDDM_FIXTURE -DOSVGPU_OBJECTS_FIXTURE -static \
 	  -Wl,--no-insert-timestamp -o "$@" "$<" src/um/osvgpu_vulkan_icd.cpp -x c++ src/shader.c -ldxgi -ldxguid
 
+# Commands the shipped ICD must not resolve: unadvertised extensions and core
+# 1.1-1.4 names, from a table generated from vk.xml. test_vulkan_transfer_commands
+# runs vkCmdPipelineBarrier and vkCmdExecuteCommands on the real transfer queue.
+VK_REGISTRY ?= /usr/share/vulkan/registry/vk.xml
+VULKAN_UNSUPPORTED_TABLE := tests/vulkan_unsupported_table.inc
+
+.PHONY: vulkan-unsupported-table vulkan-unsupported-table-check vulkan-unsupported-test
+vulkan-unsupported-table:
+	python3 tools/gen_vulkan_unsupported.py "$(VK_REGISTRY)" tests/vulkan_unsupported_commands.txt $(VULKAN_UNSUPPORTED_TABLE)
+
+vulkan-unsupported-table-check:
+	python3 tools/gen_vulkan_unsupported.py --check "$(VK_REGISTRY)" tests/vulkan_unsupported_commands.txt $(VULKAN_UNSUPPORTED_TABLE)
+
+vulkan-unsupported-test: $(BUILD)/test_vulkan_unsupported.exe $(BUILD)/test_vulkan_unsupported_fixture.exe
+
+$(BUILD)/test_vulkan_unsupported.exe: tests/test_vulkan_unsupported.cpp $(VULKAN_UNSUPPORTED_TABLE) Makefile
+	@mkdir -p "$(@D)"
+	$(WINCXX) -std=c++17 -Wall -Wextra -Werror -O2 -idirafter "$(VULKAN_HEADERS)" \
+	  -static -Wl,--no-insert-timestamp -o "$@" "$<"
+
+$(BUILD)/test_vulkan_unsupported_fixture.exe: tests/test_vulkan_unsupported.cpp $(VULKAN_UNSUPPORTED_TABLE) src/um/osvgpu_vulkan_icd.cpp src/um/osvgpu_vulkan_wddm.hpp include/osvgpu/shader.h include/osvgpu/umd_protocol.h include/osvgpu/compiler.h include/osvgpu/spirv_graphics.h $(VULKAN_ICD_PARTS) Makefile src/shader.c
+	@mkdir -p "$(@D)"
+	$(WINCXX) -std=c++17 -Wall -Wextra -Werror -O2 -Iinclude -idirafter "$(SDK_SHARED)" \
+	  -idirafter "$(VULKAN_HEADERS)" -DOSVGPU_WDDM_FIXTURE -static \
+	  -Wl,--no-insert-timestamp -o "$@" "$<" src/um/osvgpu_vulkan_icd.cpp -x c++ src/shader.c -ldxgi -ldxguid
+
+.PHONY: vulkan-transfer-commands-test
+vulkan-transfer-commands-test: $(BUILD)/test_vulkan_transfer_commands.exe
+
+$(BUILD)/test_vulkan_transfer_commands.exe: tests/test_vulkan_transfer_commands.cpp Makefile
+	@mkdir -p "$(@D)"
+	$(WINCXX) -std=c++17 -Wall -Wextra -Werror -O2 -idirafter "$(VULKAN_HEADERS)" \
+	  -static -Wl,--no-insert-timestamp -o "$@" "$<"
+
 # Opt-in OpenCL ICD discovery build. Supply private extracted Khronos headers and loader.
 OPENCL_CC ?= cc
 OPENCL_WINCC ?= x86_64-w64-mingw32-gcc
