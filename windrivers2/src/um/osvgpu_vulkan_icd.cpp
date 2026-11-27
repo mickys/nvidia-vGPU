@@ -4682,7 +4682,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL create_shader_module(VkDevice device,
     if (!out) return VK_ERROR_INITIALIZATION_FAILED;
     *out = VK_NULL_HANDLE;
     if (!device || !info || info->sType != VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO ||
-        info->pNext || info->flags || !info->codeSize || (info->codeSize & 3u) ||
+        !skip_create_info_chain(info->pNext) || info->flags || !info->codeSize || (info->codeSize & 3u) ||
         !info->pCode || !valid_shader_module_allocator(allocator))
         return VK_ERROR_INITIALIZATION_FAILED;
     const VkAllocationCallbacks *effective_allocator = allocator;

@@ -1709,6 +1709,62 @@ void loader_lookup_report(const Instance &instance)
     cast<PFN_vkDestroyDevice>(GetDeviceProcAddr(device, "vkDestroyDevice"))(device, nullptr);
 }
 
+#ifdef OSVGPU_WDDM_FIXTURE
+void shader_module_chain_checks(const Instance &instance)
+{
+    section("shader-module-layer-pnext");
+    const char *row = "shader-module-validation-layer";
+    VkDevice device = VK_NULL_HANDLE;
+    NEED(row, try_create_device(instance, {}, nullptr, nullptr, &device) == VK_SUCCESS);
+    IGET(instance, GetDeviceProcAddr);
+    const auto create = cast<PFN_vkCreateShaderModule>(
+        GetDeviceProcAddr(device, "vkCreateShaderModule"));
+    const auto destroy = cast<PFN_vkDestroyShaderModule>(
+        GetDeviceProcAddr(device, "vkDestroyShaderModule"));
+    const auto destroy_device = cast<PFN_vkDestroyDevice>(
+        GetDeviceProcAddr(device, "vkDestroyDevice"));
+    // SPIR-V 1.0, an empty vertex entry point named main.
+    const uint32_t code[] = {
+        0x07230203, 0x00010000, 0, 5, 0,
+        0x00020011, 1,
+        0x0003000e, 0, 1,
+        0x0005000f, 0, 3, 0x6e69616d, 0,
+        0x00020013, 1,
+        0x00030021, 2, 1,
+        0x00050036, 1, 3, 0, 2,
+        0x000200f8, 4,
+        0x000100fd,
+        0x00010038,
+    };
+    // An upstream layer owns this extension and consumes the structure.
+    VkValidationFeaturesEXT validation{VK_STRUCTURE_TYPE_VALIDATION_FEATURES_EXT};
+    VkShaderModuleCreateInfo info{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
+    info.codeSize = sizeof(code);
+    info.pCode = code;
+    for (const void *chain : {static_cast<const void *>(nullptr),
+            static_cast<const void *>(&validation)}) {
+        info.pNext = chain;
+        VkShaderModule module = VK_NULL_HANDLE;
+        const VkResult result = create(device, &info, nullptr, &module);
+        say("%s chained=%d result=%d\n", row, chain != nullptr, result);
+        CHECK(row, result == VK_SUCCESS && module != VK_NULL_HANDLE);
+        if (module) destroy(device, module, nullptr);
+    }
+    const char *cycle_row = "shader-module-chain-cycle";
+    validation.pNext = &validation;
+    info.pNext = &validation;
+    Allocator allocator;
+    VkShaderModule module = reinterpret_cast<VkShaderModule>(uintptr_t{1});
+    const VkResult result = create(device, &info, &allocator.callbacks, &module);
+    say("%s result=%d live=%d allocations=%ld\n",
+        cycle_row, result, module != VK_NULL_HANDLE, allocator.requests.load());
+    CHECK(cycle_row, result == VK_ERROR_INITIALIZATION_FAILED && module == VK_NULL_HANDLE);
+    CHECK(cycle_row, allocator.requests == 0 && allocator.live == 0);
+    if (result == VK_SUCCESS && module) destroy(device, module, &allocator.callbacks);
+    destroy_device(device, nullptr);
+}
+#endif
+
 void run()
 {
     absent_name_checks();
@@ -1748,6 +1804,7 @@ void run()
     reservation_checks(instance);
 #ifdef OSVGPU_WDDM_FIXTURE
     // Last: a walk that never ends takes the run with it.
+    shader_module_chain_checks(instance);
     looping_device_chain_checks(instance);
 #endif
     if (through_loader) loader_lookup_report(instance);
