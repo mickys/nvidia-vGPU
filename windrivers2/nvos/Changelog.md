@@ -1,3 +1,13 @@
+## Vulkan · private storage-buffer backing fixture
+
+Code commit: `d464ef907edfedd610cf22facb1c497ebf3298ff` · 2026-11-27T12:12:13+02:00. Approved patch SHA-256: `e3c3c543df528fb35ad7a3095554ca5e748500508fecf809e8bf0aa6fc32959f`. Independent review `F02-01 independent review` approved the exact patch.
+
+The production ICD and test_vulkan_wddm.exe rebuilt on the merged tree and the WDDM Wine replay exited zero. Under the private WDDM fixture the buffer usage validator admits storage buffers. A 64-byte storage buffer is created, its requirements checked, bound at one page into a two-page allocation, mapped, destroyed and freed; mock KMT sees the expected backing slice, span and a nonzero GPU address. The private pre-creation requirements query matches, and indirect-buffer usage is still rejected.
+
+Fixture evidence only. GPU addresses and backing come from mock KMT. No native GPU, guest, public compute or pre-creation KHR qualification is claimed. Catalog statuses are unchanged.
+
+Evidence: `./evidence.html#vulkan-storage-buffer-backing-d464ef90`; qualification: `../tmp/qualification-queue/goal3/F02-01-storage-buffer-backing/`.
+
 ## Vulkan · private compute pipeline bind and dispatch fixture
 
 Code commit: `61fc2090f9682ea8387acf946b12d595cb2627b1` · 2026-11-26T21:19:56+02:00. Approved patch SHA-256: `422326939b4bcd490f295ecdf26ba0762cf0d56046327f32ab0abf6e980ba4fe`. Independent review `vulkan-review-compute-dispatch-42232693` approved the exact patch.
