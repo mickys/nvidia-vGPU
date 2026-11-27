@@ -22,6 +22,7 @@ test: $(BUILD)/test_video_layout $(BUILD)/test_mip_layout $(BUILD)/test_texture 
 	CC="$(CC)" python3 tests/test_sampler_lod.py
 	python3 tests/test_firefox_gpu_activity.py
 	python3 tests/test_wddm_release.py
+	python3 tests/test_vgpu_rounds.py
 
 $(BUILD)/test_wddm_program_callbacks: tests/test_wddm_program_callbacks.c src/kmd/osvgpu_wddm_program.inc src/shader.c include/osvgpu/program_upload.h include/osvgpu/shader.h
 	mkdir -p $(BUILD)

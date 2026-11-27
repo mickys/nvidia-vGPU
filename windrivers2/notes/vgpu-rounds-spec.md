@@ -91,8 +91,8 @@ A slot is the permanent pairing of one domain, one mdev, one MAC and one directo
 | `init` | Create the root, empty ledger and `config.json`. Refuses if the root exists. |
 | `slot define N` | Define slots up to `cN`: mdev, domain, directory. Idempotent. |
 | `slot undefine cNN` | Remove one idle slot's domain, TPM state, mdev definition and directory. |
-| `base import <qcow2> --src <commit>` | Copy a disk in as the first base. |
-| `base build --from bNNNN --package <dir>` | Boot a builder overlay on slot `c00`, install the package, run the gate, shut down, commit as a new base. |
+| `base import <dir> --src <commit>` | Register a gated standalone base already placed at `bases/bNNNN/`. |
+| `base build --package <iso> --pins <pins.json> [--publish]` | Build the next base from the current one (see Lifecycles). |
 | `base publish bNNNN` | Mark the gated base current and apply retention. |
 | `round open` | Run the audit, then create overlays and NVRAM for every slot on the current base. |
 | `child start cNN` / `child stop cNN` | Start or shut down the slot's domain. |
@@ -116,22 +116,21 @@ A reboot inside the guest keeps the same QEMU process, so the host vGPU manager 
 
 ## Lifecycles
 
-**Child.** `round open` creates `disk.qcow2` with `qemu-img create -f qcow2 -F qcow2 -b <base>` and copies NVRAM. The worker starts the slot through a systemd transient unit `vgpu-round-cNN.service`; its `ExecStopPost` runs `child release`, so a crash, timeout or cancelled worker ends in the same cleanup as a success. After release the slot's domain and mdev remain and its directory holds only `slot.json`.
+**Child.** `round open` creates `disk.qcow2` with `qemu-img create -f qcow2 -F qcow2 -b <base>` and copies NVRAM. A worker runs `child start`, does its work, and always ends with `child release` (from a `trap` or the unit's `ExecStopPost`), so a crash, timeout or cancelled worker ends in the same cleanup as a success. `round close` releases any child a worker left behind. After release the slot's domain and mdev remain and its directory holds only `slot.json`.
 
-**Base.** `base build` uses a reserved builder slot so the base never contains a worker's test state. The new base is an overlay committed on top of its parent, which gives the chain `b0001 <- b0002 <- ...`. `base publish` requires a recorded gate pass.
+**Base.** `base build --package <iso> --pins <pins.json>` boots a builder overlay of the current base as transient domain `vgpu-round-c00` on the borrowed `c01` mdev. It installs the package, then cold boots to tidy (old `osvgpu` packages, dumps, temp, logs, trim), then cold boots again for the gate. It converts the overlay into a standalone `bases/bNNNN/disk.qcow2`. Bases never have backing files, so there is no chain to flatten. `base publish` requires a recorded gate pass. A failed build keeps `bases/bNNNN.build/` for inspection until `gc --apply` removes it.
 
 **Round.** One round is open at a time. `round close` must succeed before `base publish` retires anything.
 
-## Retention and flattening
+## Retention
 
-- Keep the current base and the one before it.
-- Before removing a base, the tool reads the backing chain of every qcow2 under the root (`qemu-img info --backing-chain`) and refuses if any file still references it.
-- Because bases chain, an old base can only be removed after the surviving bases no longer depend on it. `base flatten bNNNN` rewrites a base as a standalone image (`qemu-img convert`) into a new directory, verifies it with `qemu-img check` and `compare`, then switches the pointer. Flatten runs with no round open, automatically when the chain reaches 5 links.
+- Keep the current base and the one before it (`keep_bases`, about 34 GiB each).
+- Before removing a base, the tool reads the backing file of every qcow2 under the root and keeps the base if anything still references it.
 - Evidence bundles are capped at 50 MB per child and kept for 10 rounds. Dumps are removed when the next round opens unless marked `keep`.
 
 ## Budget
 
-`config.json` carries `budget_gib` (proposed 200). `round open`, `base build` and `base flatten` measure the root and refuse to start if the operation's worst case would exceed it or leave the filesystem under 300 GiB free.
+`config.json` carries `budget_gib` (proposed 200). `round open` and `base build` measure the root and refuse to start if the operation's worst case would exceed it or leave the filesystem under 300 GiB free.
 
 This is a check by the tool, not a kernel limit. A hard cap needs either ext4 project quota (requires unmounting `/mnt/ssd4tb1`, which other guests use) or a fixed-size filesystem image mounted at the root. Either is a host change for the owner to approve; not assumed here.
 

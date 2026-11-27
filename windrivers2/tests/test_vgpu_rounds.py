@@ -1,0 +1,343 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
+"""Exercise vgpu_rounds against a temporary root and a simulated host."""
+
+import base64
+import io
+import json
+import os
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
+import vgpu_rounds as vr  # noqa: E402
+
+GATE_OK = {"Computer": "VGPU-BASE", "Boot": "2026-11-27T07:00:00", "Version": "2026.11.27.358", "Oem": "oem7.inf",
+           "Code": 0, "Service": "Running", "Explorer": ["VGPU-BASE\\micky"], "TestSigning": True, "Bugchecks": 0,
+           "Store": ["oem7.inf:2026.11.27.358"]}
+
+
+class FakeHost:
+    def __init__(self, root):
+        self.root = Path(root)
+        self.doms = {}          # name -> {"state", "mdevs", "persistent"}
+        self.backing = {}       # image path -> backing path
+        self.units = set()
+        self.log = []
+        self.free = 1000 * vr.GIB
+        self.mdevctl = "\n".join(s["mdev"] for s in vr.DEFAULT_CONFIG["slots"].values())
+        self.gate = dict(GATE_OK)
+        self.procs = []
+
+    # Host interface
+    def sleep(self, s):
+        pass
+
+    def exists(self, path):
+        return True
+
+    def free_bytes(self, path):
+        return self.free
+
+    def processes(self):
+        return list(self.procs)
+
+    def domains(self):
+        return {n: d["state"] for n, d in self.doms.items()}
+
+    def domstate(self, name):
+        d = self.doms.get(name)
+        return d["state"] if d else None
+
+    def domain_mdevs(self, name):
+        return set(self.doms[name]["mdevs"])
+
+    def backing_file(self, image):
+        return self.backing.get(str(image))
+
+    def unit_active(self, unit):
+        return unit in self.units
+
+    def agent(self, domain, command, arguments=None, timeout=30):
+        if self.domstate(domain) != "running":
+            return None
+        if command == "guest-ping":
+            return {}
+        if command == "guest-exec":
+            script = base64.b64decode(arguments["arg"][-1]).decode("utf-16le")
+            self.last_script = script
+            return {"pid": 7}
+        if command == "guest-exec-status":
+            s = self.last_script
+            if "INSTALLED" in s:
+                out = "INSTALLED oem7.inf 2026.11.27.358\n"
+            elif "TIDY" in s:
+                out = "TIDY oem7.inf\n"
+            else:
+                out = json.dumps(self.gate) + "\n"
+            return {"exited": True, "exitcode": 0, "out-data": base64.b64encode(out.encode()).decode()}
+        raise AssertionError(command)
+
+    def run(self, argv, check=True, timeout=600):
+        self.log.append(argv)
+
+        class P:
+            returncode = 0
+            stdout = ""
+            stderr = ""
+        p = P()
+        cmd = argv[0]
+        if cmd == "nice":
+            argv = argv[argv.index("qemu-img"):]
+            cmd = "qemu-img"
+        if cmd == "mdevctl":
+            p.stdout = self.mdevctl
+        elif cmd == "qemu-img" and argv[1] == "create":
+            img = argv[-1]
+            Path(img).write_bytes(b"QFI")
+            self.backing[img] = argv[argv.index("-b") + 1]
+        elif cmd == "qemu-img" and argv[1] == "convert":
+            Path(argv[-1]).write_bytes(b"QFI-flat")
+        elif cmd == "sha256sum":
+            p.stdout = "aa" * 32 + "  x\n"
+        elif cmd == "virsh":
+            sub = argv[1]
+            if sub == "define":
+                xml = Path(argv[2]).read_text()
+                name = xml.split("<name>")[1].split("</name>")[0]
+                mdev = xml.split("<address uuid='")[1].split("'")[0]
+                self.doms[name] = {"state": "shut off", "mdevs": [mdev], "persistent": True}
+            elif sub == "create":
+                xml = Path(argv[2]).read_text()
+                name = xml.split("<name>")[1].split("</name>")[0]
+                mdev = xml.split("<address uuid='")[1].split("'")[0]
+                self.doms[name] = {"state": "running", "mdevs": [mdev], "persistent": False}
+            elif sub == "start":
+                self.doms[argv[2]]["state"] = "running"
+            elif sub in ("shutdown", "destroy"):
+                d = self.doms.get(argv[2])
+                if d:
+                    if d["persistent"]:
+                        d["state"] = "shut off"
+                    else:
+                        del self.doms[argv[2]]
+            elif sub == "undefine":
+                self.doms.pop(argv[2], None)
+        elif cmd == "systemd-run":
+            self.units.add(argv[2])
+        elif cmd == "systemctl" and argv[1] == "stop":
+            self.units.discard(argv[2])
+        return p
+
+
+def make(tmp):
+    root = Path(tmp) / "vgpu-rounds"
+    host = FakeHost(root)
+    out = io.StringIO()
+    t = vr.Rounds(root, host=host, out=out)
+    t.init()
+    return t, host, root
+
+
+def seed_base(t, root, bid="b0001", version="2026.11.27.357"):
+    d = root / "bases" / bid
+    d.mkdir(parents=True)
+    (d / "disk.qcow2").write_bytes(b"QFI-base")
+    (d / "nvram.fd").write_bytes(b"\0" * 16)
+    (d / "tpm-state").mkdir()
+    (d / "tpm-state" / "tpm2-00.permall").write_bytes(b"tpm")
+    (d / "base.json").write_text(json.dumps({"id": bid, "driver_version": version, "gate": {"result": "pass"}}))
+    t.base_import(d, "7e9540c2", "test")
+    t.base_publish(bid)
+
+
+class RoundsTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.t, self.host, self.root = make(self.tmp.name)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def everything_under_root(self):
+        return sorted(str(p.relative_to(self.root)) for p in self.root.rglob("*"))
+
+    def test_round_lifecycle_leaves_nothing_behind(self):
+        seed_base(self.t, self.root)
+        self.t.slot_define(3)
+        self.assertEqual(sorted(self.host.doms), ["vgpu-round-c01", "vgpu-round-c02", "vgpu-round-c03"])
+        before = self.everything_under_root()
+        self.assertEqual(self.t.audit(quiet=True), [])
+        rid = self.t.round_open()
+        self.assertEqual(rid, "r0001")
+        for slot in ("c01", "c02", "c03"):
+            disk = self.root / "slots" / slot / "disk.qcow2"
+            self.assertTrue(disk.exists())
+            self.assertEqual(self.host.backing[str(disk)], str(self.root / "bases/b0001/disk.qcow2"))
+        self.assertEqual(self.t.audit(quiet=True), [])
+        self.t.child_start("c01")
+        self.assertEqual(self.host.domstate("vgpu-round-c01"), "running")
+        self.assertIn("vgpu-round-c01-tpm", self.host.units)
+        ev = Path(self.tmp.name) / "result.json"
+        ev.write_text("{}")
+        self.t.child_release("c01", evidence=[ev])
+        self.assertEqual(self.host.domstate("vgpu-round-c01"), "shut off")
+        self.assertNotIn("vgpu-round-c01-tpm", self.host.units)
+        self.assertFalse((self.root / "slots/c01/disk.qcow2").exists())
+        self.assertTrue((self.root / "evidence/r0001/c01/result.json").exists())
+        self.t.round_close()
+        self.assertEqual(self.t.audit(quiet=True), [])
+        after = [p for p in self.everything_under_root() if not p.startswith("evidence/")]
+        self.assertEqual(after, before)
+
+    def test_reboot_is_a_cold_restart(self):
+        seed_base(self.t, self.root)
+        self.t.slot_define(1)
+        xml = [a for a in self.host.log if a[:2] == ["virsh", "define"]]
+        self.assertTrue(xml)
+        text = vr.domain_xml(self.t.cfg, "vgpu-round-c01", self.root / "slots/c01", "u", "m", 1)
+        self.assertIn("<on_reboot>destroy</on_reboot>", text)
+
+    def test_orphans_are_reported_not_removed(self):
+        seed_base(self.t, self.root)
+        self.t.slot_define(1)
+        stray = self.root / "slots" / "c01" / "leftover.qcow2"
+        stray.write_bytes(b"x")
+        top = self.root / "junk.iso"
+        top.write_bytes(b"x")
+        problems = self.t.audit(quiet=True)
+        self.assertIn(f"orphan: {stray}", problems)
+        self.assertIn(f"orphan: {top}", problems)
+        self.t.gc(apply=True)
+        self.assertTrue(stray.exists() and top.exists())
+        with self.assertRaises(vr.Refused):
+            self.t.round_open()
+
+    def test_interrupted_create_is_resolved_by_gc(self):
+        seed_base(self.t, self.root)
+        partial = self.root / "slots" / "c09.partial"
+        partial.mkdir(parents=True)
+        (partial / "disk.qcow2").write_bytes(b"half")
+        self.t.ledger.append("intent", "child", "child/r0009/c09", paths=[str(partial)])
+        self.assertIn("unresolved intent: child/r0009/c09", self.t.audit(quiet=True))
+        self.t.gc(apply=False)
+        self.assertTrue(partial.exists())
+        self.t.gc(apply=True)
+        self.assertFalse(partial.exists())
+        self.assertEqual(self.t.audit(quiet=True), [])
+
+    def test_slot_mdev_in_use_elsewhere_blocks_round(self):
+        seed_base(self.t, self.root)
+        self.t.slot_define(1)
+        self.host.doms["windrivers-w11-01"] = {"state": "running", "persistent": True,
+                                               "mdevs": [vr.DEFAULT_CONFIG["slots"]["c01"]["mdev"]]}
+        with self.assertRaises(vr.Refused) as cm:
+            self.t.round_open()
+        self.assertIn("attached to running windrivers-w11-01", str(cm.exception))
+
+    def test_unledgered_slot_domain_is_reported(self):
+        seed_base(self.t, self.root)
+        self.host.doms["vgpu-round-c07"] = {"state": "shut off", "mdevs": [], "persistent": True}
+        self.assertIn("unledgered domain: vgpu-round-c07 (shut off)", self.t.audit(quiet=True))
+
+    def test_retention_keeps_two_and_respects_backing(self):
+        seed_base(self.t, self.root, "b0001")
+        seed_base(self.t, self.root, "b0002")
+        stray_user = self.root / "bases" / "b0002" / "user.qcow2"
+        self.host.backing[str(stray_user)] = str(self.root / "bases/b0001/disk.qcow2")
+        stray_user.write_bytes(b"x")
+        seed_base(self.t, self.root, "b0003")
+        self.assertTrue((self.root / "bases/b0001").exists(), "b0001 still backs a file")
+        stray_user.unlink()
+        del self.host.backing[str(stray_user)]
+        seed_base(self.t, self.root, "b0004")
+        self.assertFalse((self.root / "bases/b0001").exists())
+        self.assertFalse((self.root / "bases/b0002").exists())
+        self.assertEqual(self.t.current_base()["id"], "base/b0004")
+
+    def test_publish_refused_while_round_open(self):
+        seed_base(self.t, self.root)
+        self.t.slot_define(1)
+        self.t.round_open()
+        with self.assertRaises(vr.Refused):
+            self.t.base_publish("b0001")
+
+    def test_budget(self):
+        seed_base(self.t, self.root)
+        self.t.slot_define(2)
+        self.host.free = 301 * vr.GIB
+        with self.assertRaises(vr.Refused) as cm:
+            self.t.round_open()
+        self.assertIn("free space", str(cm.exception))
+
+    def test_remove_exact_refuses_outside_root(self):
+        with self.assertRaises(vr.Refused):
+            vr.remove_exact(Path(self.tmp.name), self.root)
+        with self.assertRaises(vr.Refused):
+            vr.remove_exact(self.root, self.root)
+
+    def _pins(self):
+        iso = Path(self.tmp.name) / "package.iso"
+        iso.write_bytes(b"iso")
+        pins = Path(self.tmp.name) / "pins.json"
+        pins.write_text(json.dumps({"iso_sha256": "aa" * 32, "manifest_sha256": "bb" * 32,
+                                    "members": {"osvgpu-wddm.inf": "cc" * 32}}))
+        return iso, pins
+
+    def test_base_build_produces_standalone_gated_base(self):
+        seed_base(self.t, self.root)
+        self.t.slot_define(1)
+        iso, pins = self._pins()
+        bid = self.t.base_build(iso, pins, publish=True)
+        self.assertEqual(bid, "b0002")
+        d = self.root / "bases/b0002"
+        self.assertTrue((d / "disk.qcow2").exists())
+        self.assertIsNone(self.host.backing.get(str(d / "disk.qcow2")))
+        self.assertFalse((self.root / "bases/b0002.build").exists())
+        self.assertEqual(json.loads((d / "base.json").read_text())["driver_version"], "2026.11.27.358")
+        self.assertEqual(self.t.current_base()["id"], "base/b0002")
+        self.assertNotIn("vgpu-round-c00", self.host.doms)
+        starts = [a for a in self.host.log if a[:2] == ["virsh", "create"]]
+        self.assertEqual(len(starts), 3, "install, tidy and gate each run on a fresh cold boot")
+        self.assertEqual(self.t.audit(quiet=True), [])
+
+    def test_base_build_gate_failure_keeps_work_until_gc(self):
+        seed_base(self.t, self.root)
+        iso, pins = self._pins()
+        self.host.gate["Code"] = 43
+        with self.assertRaises(RuntimeError):
+            self.t.base_build(iso, pins)
+        work = self.root / "bases/b0002.build"
+        self.assertTrue(work.exists())
+        self.assertEqual(self.t.current_base()["id"], "base/b0001")
+        self.assertNotIn("vgpu-round-c00", self.host.doms)
+        self.assertEqual(self.t.audit(quiet=True), [])
+        self.t.gc(apply=True)
+        self.assertFalse(work.exists())
+        self.assertEqual(self.t.audit(quiet=True), [])
+
+    def test_base_build_refuses_borrowed_mdev_in_use(self):
+        seed_base(self.t, self.root)
+        iso, pins = self._pins()
+        self.host.doms["other"] = {"state": "running", "persistent": True,
+                                   "mdevs": [vr.DEFAULT_CONFIG["slots"]["c01"]["mdev"]]}
+        with self.assertRaises(vr.Refused):
+            self.t.base_build(iso, pins)
+        self.assertFalse((self.root / "bases/b0002.build").exists())
+
+    def test_ledger_compact_keeps_live_state(self):
+        seed_base(self.t, self.root)
+        self.t.slot_define(1)
+        self.t.round_open()
+        self.t.round_close()
+        live_before = self.t.ledger.live()
+        self.t.ledger.compact()
+        self.assertEqual(self.t.ledger.live().keys(), live_before.keys())
+        self.assertTrue((self.root / "ledger.jsonl.1").exists())
+        self.assertEqual(self.t.audit(quiet=True), [])
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=1)
