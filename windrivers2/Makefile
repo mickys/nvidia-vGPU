@@ -912,6 +912,27 @@ $(BUILD)/test_vulkan_compute_pipeline.exe: tests/test_vulkan_compute_pipeline.cp
 	  -idirafter "$(VULKAN_HEADERS)" -DOSVGPU_WDDM_FIXTURE -static -Wl,--no-insert-timestamp \
 	  -o "$@" "$<" tests/vulkan_wddm_pipeline_stubs.cpp src/um/osvgpu_vulkan_icd.cpp -ldxgi -ldxguid
 
+# Instance, device, queue, command-buffer and synchronization basics through a
+# Vulkan loader on a real adapter; "offline" mode needs no adapter.
+.PHONY: vulkan-core-basics
+vulkan-core-basics: vulkan-icd $(BUILD)/test_vulkan_core_basics.exe
+
+$(BUILD)/test_vulkan_core_basics.exe: tests/test_vulkan_core_basics.cpp tests/vulkan_pool_lifetime.hpp Makefile
+	mkdir -p "$(BUILD)"
+	$(WINCXX) -std=c++17 -Wall -Wextra -Werror -Wno-missing-field-initializers -O2 -idirafter "$(VULKAN_HEADERS)" \
+	  -static -Wl,--no-insert-timestamp -o "$@" "$<"
+
+# Command pool lifetimes across threads and idle waits with pending work, on
+# the ICD linked with controlled WDDM callbacks.
+.PHONY: vulkan-core-lifetime-test
+vulkan-core-lifetime-test: $(BUILD)/test_vulkan_core_lifetime.exe
+
+$(BUILD)/test_vulkan_core_lifetime.exe: tests/test_vulkan_core_lifetime.cpp tests/vulkan_pool_lifetime.hpp src/um/osvgpu_vulkan_icd.cpp src/um/osvgpu_vulkan_wddm.hpp include/osvgpu/shader.h include/osvgpu/umd_protocol.h include/osvgpu/compiler.h include/osvgpu/spirv_graphics.h $(VULKAN_ICD_PARTS) Makefile
+	mkdir -p "$(BUILD)"
+	$(WINCXX) -std=c++17 -Wall -Wextra -Werror -O2 -Iinclude -idirafter "$(SDK_SHARED)" \
+	  -idirafter "$(VULKAN_HEADERS)" -DOSVGPU_WDDM_FIXTURE -static -Wl,--no-insert-timestamp \
+	  -o "$@" "$<" src/um/osvgpu_vulkan_icd.cpp -ldxgi -ldxguid
+
 # Native diagnosis helpers: what a loader enumerates, and the discovery probe
 # with every KMT call logged.
 .PHONY: vulkan-tools

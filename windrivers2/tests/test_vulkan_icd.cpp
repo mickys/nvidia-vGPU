@@ -240,7 +240,8 @@ int main(int argc, char **argv)
 #endif
         CHECK(!symbol("vkCreateInstance") && !symbol("vkGetInstanceProcAddr"));
         CHECK(!gipa(nullptr, nullptr));
-        CHECK(!gipa(nullptr, "vkGetInstanceProcAddr"));
+        CHECK(gipa(nullptr, "vkGetInstanceProcAddr") ==
+              reinterpret_cast<PFN_vkVoidFunction>(gipa));
         const auto negotiate = GET(vk_icdNegotiateLoaderICDInterfaceVersion, nullptr,
                                    "vk_icdNegotiateLoaderICDInterfaceVersion");
         CHECK(negotiate);

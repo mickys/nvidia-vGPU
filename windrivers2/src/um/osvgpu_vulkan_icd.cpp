@@ -410,6 +410,8 @@ struct VkRecordedCommand {
     VkImageMemoryBarrier *image_barriers;
     VkCommandBuffer *secondary_buffers;
     uint32_t secondary_count;
+    // Link in the owning primary's published list. See command_pool_lock.
+    VkRecordedCommand *next_execute;
     uint8_t *push_data;
     VkPipelineBindPoint bind_point;
     VkPipelineLayout pipeline_layout;
@@ -751,7 +753,9 @@ struct VkCommandBuffer_T {
     VkCommandBuffer_T *next;
     bool live, bad_command;
     VkResult recording_error;
-    osvgpu_command_state state;
+    // Atomic because resetting or freeing a secondary invalidates the primaries
+    // that refer to it, possibly while another thread owns that primary.
+    std::atomic<osvgpu_command_state> state;
     VkCommandBufferLevel level;
     VkCommandBufferUsageFlags usage;
     bool submitted_once;
@@ -759,6 +763,9 @@ struct VkCommandBuffer_T {
     bool push_constant_stage_valid[6][128];
     uint32_t pending_occurrences;
     VkRecordedCommand *commands;
+    // The execute records of "commands", published for the cross-pool scan.
+    // Guarded by VkDevice_T::command_pool_lock.
+    VkRecordedCommand *executes;
     VkDebugUtilsLabelRecord_T *debug_label_stack;
     uint64_t debug_label_suppressed_depth;
     VkDebugUtilsLabelRecord_T *debug_label_head;
@@ -832,6 +839,31 @@ struct VkDevice_T {
     bool descriptor_update_template_enabled;
     SRWLOCK sync_lock;
     CONDITION_VARIABLE sync_changed;
+    // Command registry lock. Creating and destroying command pools does not
+    // externally synchronize the device, and resetting or freeing a secondary
+    // has to find the primaries of other pools that refer to it. Applications
+    // only synchronize each pool, so those primaries may be in use elsewhere.
+    //
+    // It guards:
+    //   command_pools and VkCommandPool_T::next;
+    //   VkCommandPool_T::buffers and VkCommandBuffer_T::next;
+    //   VkCommandBuffer_T::executes and VkRecordedCommand::next_execute.
+    //
+    // Writers hold it exclusively. A thread that reads another pool's data holds
+    // it at least shared. A pool's buffer list and a buffer's executes list are
+    // written only by the thread that externally synchronizes that pool, so that
+    // thread may read them without the lock, as may whoever has unlinked the
+    // whole pool.
+    //
+    // The cross-pool scan reads only the data above and fields fixed before a
+    // buffer is linked (level), and writes only the atomic state. It never
+    // follows VkCommandBuffer_T::commands. A published execute record and its
+    // secondary array do not change, and the owner withdraws it before freeing
+    // it.
+    //
+    // Lock order: sync_lock, then command_pool_lock. Nothing is acquired and no
+    // application callback runs while command_pool_lock is held.
+    SRWLOCK command_pool_lock;
     bool queue_busy;
     bool lost;
 #ifdef OSVGPU_WDDM_FIXTURE
@@ -958,6 +990,12 @@ static void free_recorded_commands(VkCommandBuffer buffer)
     clear_command_buffer_debug_labels(buffer);
     free_command_storage(buffer->pool, buffer->dynamic_state);
     buffer->dynamic_state = nullptr;
+    // Withdraw the published execute records before any record is freed.
+    if (buffer->executes) {
+        AcquireSRWLockExclusive(&buffer->owner->command_pool_lock);
+        buffer->executes = nullptr;
+        ReleaseSRWLockExclusive(&buffer->owner->command_pool_lock);
+    }
     VkRecordedCommand *command = buffer->commands;
     while (command) {
         VkRecordedCommand *next = command->next;
@@ -1590,15 +1628,25 @@ static bool debug_utils_object_owned(VkDevice device, VkObjectType type, uint64_
     switch (type) {
     case VK_OBJECT_TYPE_DEVICE: return key == debug_utils_handle_key(device);
     case VK_OBJECT_TYPE_QUEUE: return key == debug_utils_handle_key(&device->queue);
-    case VK_OBJECT_TYPE_COMMAND_POOL:
-        for (VkCommandPool p = device->command_pools; p; p = p->next)
-            if (key == debug_utils_handle_key(p)) return p->live;
-        return false;
-    case VK_OBJECT_TYPE_COMMAND_BUFFER:
-        for (VkCommandPool p = device->command_pools; p; p = p->next)
-            for (VkCommandBuffer b = p->buffers; b; b = b->next)
-                if (key == debug_utils_handle_key(b)) return b->live;
-        return false;
+    // Other threads may create, destroy and use their own pools while these
+    // run. The caller holds sync_lock, which orders before command_pool_lock.
+    case VK_OBJECT_TYPE_COMMAND_POOL: {
+        bool owned = false;
+        AcquireSRWLockShared(&device->command_pool_lock);
+        for (VkCommandPool p = device->command_pools; p && !owned; p = p->next)
+            owned = key == debug_utils_handle_key(p) && p->live;
+        ReleaseSRWLockShared(&device->command_pool_lock);
+        return owned;
+    }
+    case VK_OBJECT_TYPE_COMMAND_BUFFER: {
+        bool owned = false;
+        AcquireSRWLockShared(&device->command_pool_lock);
+        for (VkCommandPool p = device->command_pools; p && !owned; p = p->next)
+            for (VkCommandBuffer b = p->buffers; b && !owned; b = b->next)
+                owned = key == debug_utils_handle_key(b) && b->live;
+        ReleaseSRWLockShared(&device->command_pool_lock);
+        return owned;
+    }
     case VK_OBJECT_TYPE_BUFFER:
         for (VkBuffer b = device->owned_buffers; b; b = b->next)
             if (key == debug_utils_handle_key(b)) return b->live && !b->destroy_requested;
@@ -2059,9 +2107,11 @@ extern "C" ICD_EXPORT uint32_t WINAPI osvgpu_vulkan_fixture_label_stack_depth(
     if (type == VK_OBJECT_TYPE_QUEUE && handle == debug_utils_handle_key(&device->queue))
         return device->queue.debug_label_depth;
     if (type == VK_OBJECT_TYPE_COMMAND_BUFFER) {
+        AcquireSRWLockShared(&device->command_pool_lock);
         for (VkCommandPool pool = device->command_pools; pool; pool = pool->next)
             for (VkCommandBuffer buffer = pool->buffers; buffer; buffer = buffer->next)
                 if (handle == debug_utils_handle_key(buffer)) stack = buffer->debug_label_stack;
+        ReleaseSRWLockShared(&device->command_pool_lock);
     }
     uint32_t depth = 0;
     while (stack && depth != UINT32_MAX) { ++depth; stack = stack->parent; }
@@ -2094,9 +2144,11 @@ extern "C" ICD_EXPORT bool WINAPI osvgpu_vulkan_fixture_copy_label_event(
     if (!device || type != VK_OBJECT_TYPE_COMMAND_BUFFER || !action || !name_size)
         return false;
     VkDebugUtilsLabelRecord_T *record = nullptr;
+    AcquireSRWLockShared(&device->command_pool_lock);
     for (VkCommandPool pool = device->command_pools; pool && !record; pool = pool->next)
         for (VkCommandBuffer buffer = pool->buffers; buffer; buffer = buffer->next)
             if (handle == debug_utils_handle_key(buffer)) record = buffer->debug_label_head;
+    ReleaseSRWLockShared(&device->command_pool_lock);
     while (record && index--) record = record->next;
     if (!record) return false;
     *action = static_cast<uint32_t>(record->action);
@@ -2417,6 +2469,18 @@ static VKAPI_ATTR VkResult VKAPI_CALL create_instance(
 }
 
 #ifdef OSVGPU_WDDM_FIXTURE
+// For tests/test_vulkan_core_lifetime.cpp: hold the command registry lock to
+// show which commands wait for it, and read a command buffer's state.
+extern "C" void osvgpu_vulkan_fixture_hold_command_registry(VkDevice device, bool hold)
+{
+    if (hold) AcquireSRWLockExclusive(&device->command_pool_lock);
+    else ReleaseSRWLockExclusive(&device->command_pool_lock);
+}
+extern "C" uint32_t osvgpu_vulkan_fixture_command_state(VkCommandBuffer buffer)
+{
+    return static_cast<uint32_t>(buffer->state.load());
+}
+
 extern "C" ICD_EXPORT VkResult WINAPI osvgpu_vulkan_fixture_create_debug_utils_instance(
     const VkInstanceCreateInfo *info, const VkAllocationCallbacks *allocator, VkInstance *out)
 {
@@ -8553,10 +8617,23 @@ static VKAPI_ATTR VkResult VKAPI_CALL create_command_pool(VkDevice device,
     pool->live = true;
     pool->flags = info->flags;
     if (allocator) pool->allocator = *allocator;
+    AcquireSRWLockExclusive(&device->command_pool_lock);
     pool->next = device->command_pools;
     device->command_pools = pool;
+    ReleaseSRWLockExclusive(&device->command_pool_lock);
     *out = pool;
     return VK_SUCCESS;
+}
+
+// Call with command_pool_lock held.
+static bool command_buffer_executes(const VkCommandBuffer_T &primary,
+    VkCommandBuffer secondary)
+{
+    for (const VkRecordedCommand *command = primary.executes; command;
+         command = command->next_execute)
+        for (uint32_t i = 0; i < command->secondary_count; ++i)
+            if (command->secondary_buffers[i] == secondary) return true;
+    return false;
 }
 
 // Secondary handles are retained by recorded execute commands. Resetting,
@@ -8566,35 +8643,34 @@ static void invalidate_secondary_dependents(VkDevice device, VkCommandBuffer sec
     VkCommandBuffer except = VK_NULL_HANDLE)
 {
     if (!device || !secondary) return;
+    AcquireSRWLockShared(&device->command_pool_lock);
     for (VkCommandPool pool = device->command_pools; pool; pool = pool->next) {
         for (VkCommandBuffer primary = pool->buffers; primary; primary = primary->next) {
             if (primary == secondary || primary == except ||
                 primary->level != VK_COMMAND_BUFFER_LEVEL_PRIMARY ||
-                primary->state == osvgpu_command_state::initial ||
-                primary->state == osvgpu_command_state::invalid) continue;
-            for (VkRecordedCommand *command = primary->commands; command;
-                 command = command->next) {
-                if (command->type != osvgpu_recorded_command_type::execute) continue;
-                for (uint32_t i = 0; i < command->secondary_count; ++i) {
-                    if (command->secondary_buffers[i] == secondary) {
-                        primary->state = osvgpu_command_state::invalid;
-                        break;
-                    }
-                }
-                if (primary->state == osvgpu_command_state::invalid) break;
-            }
+                !command_buffer_executes(*primary, secondary)) continue;
+            // Only a recording or executable buffer becomes invalid.
+            osvgpu_command_state observed = primary->state;
+            while ((observed == osvgpu_command_state::recording ||
+                    observed == osvgpu_command_state::executable) &&
+                !primary->state.compare_exchange_weak(observed,
+                    osvgpu_command_state::invalid)) {}
         }
     }
+    ReleaseSRWLockShared(&device->command_pool_lock);
 }
 
 static VKAPI_ATTR void VKAPI_CALL destroy_command_pool(VkDevice device,
     VkCommandPool pool, const VkAllocationCallbacks *)
 {
     if (!device || !pool || pool->owner != device || !pool->live) return;
+    AcquireSRWLockExclusive(&device->command_pool_lock);
     auto **pool_link = &device->command_pools;
     while (*pool_link && *pool_link != pool) pool_link = &(*pool_link)->next;
-    if (*pool_link != pool) return;
-    *pool_link = pool->next;
+    const bool listed = *pool_link == pool;
+    if (listed) *pool_link = pool->next;
+    ReleaseSRWLockExclusive(&device->command_pool_lock);
+    if (!listed) return;
     VkCommandBuffer buffer = pool->buffers;
     while (buffer) {
         VkCommandBuffer next = buffer->next;
@@ -8638,16 +8714,20 @@ static VKAPI_ATTR VkResult VKAPI_CALL allocate_command_buffers(VkDevice device,
         buffer->live = true;
         buffer->level = info->level;
         buffer->state = osvgpu_command_state::initial;
+        AcquireSRWLockExclusive(&device->command_pool_lock);
         buffer->next = pool->buffers;
         pool->buffers = buffer;
+        ReleaseSRWLockExclusive(&device->command_pool_lock);
         out[allocated] = buffer;
     }
     if (allocated != info->commandBufferCount) {
         for (uint32_t i = 0; i < allocated; ++i) {
             VkCommandBuffer buffer = out[i];
+            AcquireSRWLockExclusive(&device->command_pool_lock);
             auto **link = &pool->buffers;
             while (*link && *link != buffer) link = &(*link)->next;
             if (*link == buffer) *link = buffer->next;
+            ReleaseSRWLockExclusive(&device->command_pool_lock);
             free_command_storage(pool, buffer);
             out[i] = VK_NULL_HANDLE;
         }
@@ -8669,7 +8749,9 @@ static VKAPI_ATTR void VKAPI_CALL free_command_buffers(VkDevice device,
         if (*link != buffer) continue;
         if (buffer->level == VK_COMMAND_BUFFER_LEVEL_SECONDARY)
             invalidate_secondary_dependents(device, buffer);
+        AcquireSRWLockExclusive(&device->command_pool_lock);
         *link = buffer->next;
+        ReleaseSRWLockExclusive(&device->command_pool_lock);
         debug_utils_clear_object_metadata(device, VK_OBJECT_TYPE_COMMAND_BUFFER,
             debug_utils_handle_key(buffer));
         free_recorded_commands(buffer);
@@ -8733,7 +8815,8 @@ static VKAPI_ATTR VkResult VKAPI_CALL begin_command_buffer(VkCommandBuffer buffe
         (info->flags & ~(VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT |
             VK_COMMAND_BUFFER_USAGE_RENDER_PASS_CONTINUE_BIT |
             VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT)) ||
-        (info->flags & VK_COMMAND_BUFFER_USAGE_RENDER_PASS_CONTINUE_BIT) ||
+        (buffer->level == VK_COMMAND_BUFFER_LEVEL_SECONDARY &&
+            (info->flags & VK_COMMAND_BUFFER_USAGE_RENDER_PASS_CONTINUE_BIT)) ||
         ((info->flags & (VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT |
             VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT)) ==
             (VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT |
@@ -8750,7 +8833,8 @@ static VKAPI_ATTR VkResult VKAPI_CALL begin_command_buffer(VkCommandBuffer buffe
          !(buffer->pool->flags & VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT)))
         return VK_ERROR_INITIALIZATION_FAILED;
     reset_recording(*buffer);
-    buffer->usage = info->flags;
+    buffer->usage = info->flags &
+        ~static_cast<VkCommandBufferUsageFlags>(VK_COMMAND_BUFFER_USAGE_RENDER_PASS_CONTINUE_BIT);
     buffer->state = osvgpu_command_state::recording;
     return VK_SUCCESS;
 }
@@ -9408,6 +9492,11 @@ static VKAPI_ATTR void VKAPI_CALL cmd_execute_commands(VkCommandBuffer primary,
     }
     std::memcpy(command->secondary_buffers, secondaries, bytes);
     command->secondary_count = count;
+    // Publish the complete record to the cross-pool scan.
+    AcquireSRWLockExclusive(&primary->owner->command_pool_lock);
+    command->next_execute = primary->executes;
+    primary->executes = command;
+    ReleaseSRWLockExclusive(&primary->owner->command_pool_lock);
     for (uint32_t i = 0; i < count; ++i)
         if (!(secondaries[i]->usage & VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT))
             invalidate_secondary_dependents(primary->owner, secondaries[i], primary);
@@ -10657,11 +10746,14 @@ static VKAPI_ATTR VkResult VKAPI_CALL end_command_buffer(VkCommandBuffer buffer)
     if (!buffer->bad_command && !command_buffer_descriptor_dependencies_live(
             buffer->owner, buffer)) buffer->bad_command = true;
     ReleaseSRWLockShared(&buffer->owner->sync_lock);
-    buffer->state = !buffer->bad_command ?
-        osvgpu_command_state::executable : osvgpu_command_state::invalid;
-    return buffer->state == osvgpu_command_state::executable ?
-        VK_SUCCESS : buffer->recording_error != VK_SUCCESS ?
-            buffer->recording_error : VK_ERROR_INITIALIZATION_FAILED;
+    // Do not overwrite an invalidation made by another pool's thread.
+    osvgpu_command_state expected = osvgpu_command_state::recording;
+    if (buffer->state.compare_exchange_strong(expected, !buffer->bad_command ?
+            osvgpu_command_state::executable : osvgpu_command_state::invalid) &&
+        !buffer->bad_command)
+        return VK_SUCCESS;
+    return buffer->recording_error != VK_SUCCESS ?
+        buffer->recording_error : VK_ERROR_INITIALIZATION_FAILED;
 }
 
 static void release_submission_staging(VkDevice device, osvgpu_submission &submission)
@@ -12211,8 +12303,10 @@ static VKAPI_ATTR void VKAPI_CALL destroy_device(VkDevice device,
         release_descriptor_set_layout(layout, layout->allocator);
     }
     release_device_render_objects(device);
+    AcquireSRWLockExclusive(&device->command_pool_lock);
     VkCommandPool pool = device->command_pools;
     device->command_pools = nullptr;
+    ReleaseSRWLockExclusive(&device->command_pool_lock);
     while (pool) {
         VkCommandPool next_pool = pool->next;
         VkCommandBuffer buffer = pool->buffers;
@@ -12464,6 +12558,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL create_device(
     set_loader_magic_value(device);
     set_loader_magic_value(&device->queue);
     InitializeSRWLock(&device->sync_lock);
+    InitializeSRWLock(&device->command_pool_lock);
     InitializeConditionVariable(&device->sync_changed);
     device->physical = physical;
     device->transfer = transfer;
@@ -12766,6 +12861,8 @@ static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL get_device_proc_addr(
 {
 #ifdef _WIN32
     if (!device || !name) return nullptr;
+    if (!std::strcmp(name, "vkGetDeviceProcAddr"))
+        return reinterpret_cast<PFN_vkVoidFunction>(get_device_proc_addr);
     if (!std::strcmp(name, "vkDestroyDevice"))
         return reinterpret_cast<PFN_vkVoidFunction>(destroy_device);
 #ifdef OSVGPU_WDDM_FIXTURE
@@ -13014,7 +13111,9 @@ static bool fixture_compute_recording(VkDevice device, VkPipeline pipeline)
     buffer.pool = &pool;
     buffer.live = true;
     pool.buffers = &buffer;
+    AcquireSRWLockExclusive(&device->command_pool_lock);
     device->command_pools = &pool;
+    ReleaseSRWLockExclusive(&device->command_pool_lock);
     VkCommandBufferBeginInfo begin_info{};
     begin_info.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
     if (begin_command_buffer(&buffer, &begin_info) != VK_SUCCESS)
@@ -13099,7 +13198,9 @@ static bool fixture_compute_recording(VkDevice device, VkPipeline pipeline)
     bind(&buffer, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
     if (!buffer.bad_command || buffer.commands) return fail("stale pipeline rejection");
     if (reset(&buffer, 0) != VK_SUCCESS) return fail("reset after stale pipeline");
+    AcquireSRWLockExclusive(&device->command_pool_lock);
     device->command_pools = nullptr;
+    ReleaseSRWLockExclusive(&device->command_pool_lock);
 
     VkDevice_T other{};
     InitializeSRWLock(&other.sync_lock);
@@ -13162,13 +13263,13 @@ vk_icdGetInstanceProcAddr(VkInstance instance, const char *name)
     PROC(vkEnumerateInstanceVersion, enumerate_instance_version);
     PROC(vkEnumerateInstanceExtensionProperties, enumerate_instance_extensions);
     PROC(vkEnumerateInstanceLayerProperties, enumerate_instance_layers);
+    PROC(vkGetInstanceProcAddr, vk_icdGetInstanceProcAddr);
     if (!instance)
         return nullptr;
 
     if (auto command = vk_icdGetPhysicalDeviceProcAddr(instance, name))
         return command;
 
-    PROC(vkGetInstanceProcAddr, vk_icdGetInstanceProcAddr);
     PROC(vkDestroyInstance, destroy_instance);
 #if !defined(OSVGPU_DEBUG_REPORT_MUTED_FIXTURE)
     if (instance->debug_report_enabled) {
