@@ -1,3 +1,13 @@
+## Vulkan · private WDDM compute launch-image fixture
+
+Code commit: `174be04cb34ec047a54ac9721e306fa6337f2275` · 2026-11-27T12:21:30+02:00. Approved patch SHA-256: `6e832cfbf16fe56facd7530d204b7b44f527537656309ee95fafbd4ee09dd5ec`. Independent review `F02-02 independent review` approved the exact patch.
+
+The patch applied cleanly to current source with a 3-way apply and matched the reviewed change. test-compute-dispatch-encoding, wddm-check and test_wddm_c6_callbacks.exe rebuilt on the merged tree; the encoding test passed and the C6 Wine replay exited zero. Private WDDM launch-image builder (offline pass): the host encoding fixture checks the typed view base in CB0, QMD addresses, release payload, initial completion and PCAS pointer, and its negative cases check output preservation for overlap, undersized storage and control, misalignment, an out-of-range control address and zero payload. Private WDDM compute preparation (offline pass): the C6 fixture checks scheduler allocation overlap, invalid packets and access flags, mocked channel setup, and STATUS_NOT_SUPPORTED with DMA preserved on valid input. Clear, ordinary draw (2,424 DMA bytes), geometry gate and Vulkan copy (196 DMA bytes, fence 57) regressions passed.
+
+Private fixture evidence only. The image is built in the offline fixture and is not published to a compute GPFIFO. No native compute execution, completion, guest, public compute queue or vkCmdDispatch qualification is claimed. Catalog statuses are unchanged.
+
+Evidence: `./evidence.html#wddm-compute-launch-image-174be04c`; qualification: `../tmp/qualification-queue/goal3/F02-02-compute-launch-image/`.
+
 ## Vulkan · private WDDM SPIR-V draw submission fixture
 
 Code commit: `2b8bba163c968fc457b0a58487f3184563356150` · 2026-11-27T12:16:10+02:00. Approved patch SHA-256: `b4a8e4f1bcabb5fd530657bcf3bd0fe84abf379b3c1f33a052dfa065a7657f1d`. Independent review `F01-01 independent review` approved the exact patch.
