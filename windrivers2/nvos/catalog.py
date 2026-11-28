@@ -174,7 +174,8 @@ for api in ('Direct3D 12','D3D12 Video','Vulkan','NVDEC','D3D11 Video','DirectCo
         device_only=(api=='D3D12 Video' or api=='Direct3D 12' and name.startswith(('ID3D12Device','ID3D12Command','ID3D12Graphics','ID3D12Resource','ID3D12Fence')) or api=='Vulkan' and name.startswith(('vkCmd','vkQueue','vkAllocate','vkBind','vkCreateDevice','vkCreateGraphics','vkCreateCompute')) or api=='NVDEC' and name.startswith('cuvid') or api=='D3D11 Video' and 'Decoder' in name or api=='DirectCompute')
         if device_only:
             row[2]='Blocked'
-            row[1]+=' '+{'Direct3D 12':'Public D3D12 device creation is pending.','D3D12 Video':'Requires a working D3D12 device.','Vulkan':'The ICD exposes zero physical devices.','NVDEC':'Native decoder submission is pending.','D3D11 Video':'No decoder profiles are advertised.','DirectCompute':'Native compute dispatch is pending.'}[api]
+            if api=='Vulkan':continue
+            row[1]+=' '+{'Direct3D 12':'Public D3D12 device creation is pending.','D3D12 Video':'Requires a working D3D12 device.','NVDEC':'Native decoder submission is pending.','D3D11 Video':'No decoder profiles are advertised.','DirectCompute':'Native compute dispatch is pending.'}[api]
 # Historical G03 .344 hardware observations from the ANGLE window probe.
 # Retain the registry row name so counting and searches refer to the same operation.
 for api,name,detail in [
