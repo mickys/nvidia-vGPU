@@ -16195,6 +16195,20 @@ vk_icdGetPhysicalDeviceProcAddr(VkInstance instance, const char *name)
         return command;
 #define PDPROC(vk_name, function) \
     if (std::strcmp(name, #vk_name) == 0) return reinterpret_cast<PFN_vkVoidFunction>(function)
+    if (osvgpu_device_api_version >= VK_API_VERSION_1_1 &&
+        instance->api_version >= VK_API_VERSION_1_1) {
+        PDPROC(vkGetPhysicalDeviceFeatures2, get_features2);
+        PDPROC(vkGetPhysicalDeviceProperties2, get_properties2);
+        PDPROC(vkGetPhysicalDeviceFormatProperties2, get_format_properties2);
+        PDPROC(vkGetPhysicalDeviceImageFormatProperties2, get_image_format_properties2);
+        PDPROC(vkGetPhysicalDeviceQueueFamilyProperties2, get_queue_family_properties2);
+        PDPROC(vkGetPhysicalDeviceMemoryProperties2, get_memory_properties2);
+        PDPROC(vkGetPhysicalDeviceSparseImageFormatProperties2,
+            get_sparse_image_format_properties2);
+        PDPROC(vkGetPhysicalDeviceExternalBufferProperties, get_external_buffer_properties);
+        PDPROC(vkGetPhysicalDeviceExternalFenceProperties, get_external_fence_properties);
+        PDPROC(vkGetPhysicalDeviceExternalSemaphoreProperties, get_external_semaphore_properties);
+    }
     if (instance->properties2_enabled) {
         PDPROC(vkGetPhysicalDeviceFeatures2KHR, get_features2);
         PDPROC(vkGetPhysicalDeviceProperties2KHR, get_properties2);
@@ -16261,6 +16275,9 @@ vk_icdGetInstanceProcAddr(VkInstance instance, const char *name)
     }
 #endif
     PROC(vkEnumeratePhysicalDevices, enumerate_physical_devices);
+    if (osvgpu_device_api_version >= VK_API_VERSION_1_1 &&
+        instance->api_version >= VK_API_VERSION_1_1)
+        PROC(vkEnumeratePhysicalDeviceGroups, enumerate_physical_device_groups);
     if (instance->device_group_creation_enabled)
         PROC(vkEnumeratePhysicalDeviceGroupsKHR, enumerate_physical_device_groups);
     PROC(vkGetPhysicalDeviceFeatures, get_features);
