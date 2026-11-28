@@ -1,3 +1,7 @@
+## Vulkan · transfer and query commands native (c03)
+
+Code commit `26fd3b0c`. Independent review approved native passes for eight transfer and query rows on signed trial drivers 2026.11.28.13002 and 2026.11.28.13007 on round child c03. The change adds installed-driver modes to the transfer2, linear-format and query-copy runners and an explicit --blend expectation; no driver source changed. The runners compared copied buffers, images, cleared and blitted texels and query-copy destinations byte for byte after loader selection of the installed ICD. Limits: linear R8, RGBA8 and BGRA8 2D images, one mip and layer; nearest-filter blits resampled on the CPU; query results written by the CPU, with occlusion values 0 only. Eight checklist rows rise from offline to native pass. See evidence.html#vulkan-transfer-query-native-26fd3b0c.
+
 ## Vulkan · independent review of the integrated native trial
 
 Code commit `54d78517`. Independent review approved the compute constant-cache fix 9a579e49 and 13 of the 14 rows promoted by the integrated native trial. The vkCmdDrawIndexedIndirectCountKHR row now cites the count-alone group, which exercises the indexed KHR count draw. The review rejected the mixed runner's format check in f84d4d05 because it passed a driver that omitted transfer destination or advertised one blit direction; the check now requires both. The stricter runner has not yet been rerun natively. See evidence.html#vulkan-trial-review-54d78517.
