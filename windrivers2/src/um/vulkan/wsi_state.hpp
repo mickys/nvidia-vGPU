@@ -4,7 +4,9 @@
 
 #ifdef _WIN32
 struct VkSurfaceKHR_T {
-    VkIcdSurfaceWin32 icd; // loader-visible layout stays first
+    // The loader-visible layout stays first. A headless surface uses only the
+    // base member, whose platform says which kind of surface this is.
+    VkIcdSurfaceWin32 icd;
     VkSurfaceKHR_T *next;
     VkAllocationCallbacks allocator;
 };
@@ -13,6 +15,7 @@ struct VkSurfaceKHR_T {
 struct osvgpu_wsi_state {
     bool surface_enabled;
     bool win32_surface_enabled;
+    bool headless_surface_enabled;
 #ifdef _WIN32
     osvgpu_recursive_mutex mutex; // guards the surface list
     VkSurfaceKHR_T *surfaces;

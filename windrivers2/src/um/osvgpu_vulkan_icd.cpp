@@ -1791,6 +1791,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL enumerate_instance_extensions(
         {VK_KHR_SURFACE_EXTENSION_NAME, VK_KHR_SURFACE_SPEC_VERSION},
         {VK_KHR_WIN32_SURFACE_EXTENSION_NAME, VK_KHR_WIN32_SURFACE_SPEC_VERSION},
         {VK_EXT_DEBUG_UTILS_EXTENSION_NAME, VK_EXT_DEBUG_UTILS_SPEC_VERSION},
+        {VK_EXT_HEADLESS_SURFACE_EXTENSION_NAME, VK_EXT_HEADLESS_SURFACE_SPEC_VERSION},
 #endif
     };
     constexpr uint32_t extension_count = static_cast<uint32_t>(std::size(extensions));
@@ -2616,6 +2617,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL create_instance(const VkInstanceCreateInfo
     bool debug_utils_enabled = false;
     bool surface_enabled = false;
     bool win32_surface_enabled = false;
+    bool headless_surface_enabled = false;
     for (uint32_t i = 0; i < info->enabledExtensionCount; ++i) {
         if (!info->ppEnabledExtensionNames || !info->ppEnabledExtensionNames[i])
             return VK_ERROR_EXTENSION_NOT_PRESENT;
@@ -2641,6 +2643,8 @@ static VKAPI_ATTR VkResult VKAPI_CALL create_instance(const VkInstanceCreateInfo
             surface_enabled = true;
         else if (!std::strcmp(name, VK_KHR_WIN32_SURFACE_EXTENSION_NAME))
             win32_surface_enabled = true;
+        else if (!std::strcmp(name, VK_EXT_HEADLESS_SURFACE_EXTENSION_NAME))
+            headless_surface_enabled = true;
 #endif
         else
             return VK_ERROR_EXTENSION_NOT_PRESENT;
@@ -2687,6 +2691,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL create_instance(const VkInstanceCreateInfo
     instance->debug_utils_enabled = debug_utils_enabled;
     instance->wsi.surface_enabled = surface_enabled;
     instance->wsi.win32_surface_enabled = win32_surface_enabled;
+    instance->wsi.headless_surface_enabled = headless_surface_enabled;
 #ifdef _WIN32
     InitializeSRWLock(&instance->discovery_lock);
 #endif

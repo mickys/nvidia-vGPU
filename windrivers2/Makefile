@@ -1209,6 +1209,22 @@ $(BUILD)/test_vulkan_recording_fixture.exe: tests/test_vulkan_recording.cpp src/
 	  -DOSVGPU_RECORDING_TEST_FIXTURE -static \
 	  -Wl,--no-insert-timestamp -o "$@" "$<" src/um/osvgpu_vulkan_icd.cpp -x c++ src/shader.c -ldxgi -ldxguid
 
+# VK_EXT_headless_surface: a loader program for the target and a fixture that
+# links the ICD with controlled WDDM callbacks.
+.PHONY: vulkan-headless-surface-test
+vulkan-headless-surface-test: $(BUILD)/test_vulkan_headless_surface.exe $(BUILD)/test_vulkan_headless_surface_fixture.exe
+
+$(BUILD)/test_vulkan_headless_surface.exe: tests/test_vulkan_headless_surface.cpp Makefile
+	mkdir -p "$(BUILD)"
+	$(WINCXX) -std=c++17 -Wall -Wextra -Werror -O2 -idirafter "$(VULKAN_HEADERS)" \
+	  -static -Wl,--no-insert-timestamp -o "$@" "$<" -luser32
+
+$(BUILD)/test_vulkan_headless_surface_fixture.exe: tests/test_vulkan_headless_surface.cpp src/um/osvgpu_vulkan_icd.cpp src/um/osvgpu_vulkan_wddm.hpp include/osvgpu/shader.h include/osvgpu/umd_protocol.h include/osvgpu/compiler.h include/osvgpu/spirv_graphics.h $(VULKAN_ICD_PARTS) Makefile src/shader.c
+	mkdir -p "$(BUILD)"
+	$(WINCXX) -std=c++17 -Wall -Wextra -Werror -O2 -Iinclude -idirafter "$(SDK_SHARED)" \
+	  -idirafter "$(VULKAN_HEADERS)" -DOSVGPU_WDDM_FIXTURE -static \
+	  -Wl,--no-insert-timestamp -o "$@" "$<" src/um/osvgpu_vulkan_icd.cpp -x c++ src/shader.c -ldxgi -ldxguid -luser32
+
 # Opt-in OpenCL ICD discovery build. Supply private extracted Khronos headers and loader.
 OPENCL_CC ?= cc
 OPENCL_WINCC ?= x86_64-w64-mingw32-gcc

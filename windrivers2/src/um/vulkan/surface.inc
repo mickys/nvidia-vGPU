@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: MIT
-// VK_KHR_surface and VK_KHR_win32_surface: surface lifetime and the support
-// queries. Presentation is unsupported on every queue family: VK_KHR_swapchain
-// is not advertised and the ICD has no presentable images or present path.
+// VK_KHR_surface, VK_KHR_win32_surface and VK_EXT_headless_surface: surface
+// lifetime and the support queries. Presentation is unsupported on every queue
+// family: VK_KHR_swapchain is not advertised and the ICD has no presentable
+// images or present path.
 //
 // The capability, format and present-mode queries are valid only for a surface
 // the physical device supports (VUID-vkGetPhysicalDeviceSurface*-06211/06525),
@@ -35,6 +36,36 @@ static VKAPI_ATTR VkResult VKAPI_CALL create_win32_surface(VkInstance instance,
     return VK_SUCCESS;
 }
 
+// A headless surface has no window. It lives in the same list as the Win32
+// surfaces, so destroy_surface releases both kinds.
+static VKAPI_ATTR VkResult VKAPI_CALL create_headless_surface(VkInstance instance,
+    const VkHeadlessSurfaceCreateInfoEXT *info, const VkAllocationCallbacks *allocator,
+    VkSurfaceKHR *out)
+{
+    if (!out) return VK_ERROR_VALIDATION_FAILED_EXT;
+    *out = VK_NULL_HANDLE;
+    // No structure extends the create info: whatever is chained is skipped, and
+    // only a chain that loops is refused.
+    if (!instance || !info ||
+        info->sType != VK_STRUCTURE_TYPE_HEADLESS_SURFACE_CREATE_INFO_EXT || info->flags ||
+        walk_create_info_chain(info->pNext,
+            [](const VkBaseInStructure &) { return VK_SUCCESS; }) != VK_SUCCESS ||
+        !valid_object_allocator(allocator))
+        return VK_ERROR_VALIDATION_FAILED_EXT;
+    const VkAllocationCallbacks *effective = allocator;
+    if (!effective && instance->allocator.pfnAllocation) effective = &instance->allocator;
+    auto *surface = allocate_vulkan_object<VkSurfaceKHR_T>(effective,
+        VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
+    if (!surface) return VK_ERROR_OUT_OF_HOST_MEMORY;
+    surface->icd.base.platform = VK_ICD_WSI_PLATFORM_HEADLESS;
+    if (effective) surface->allocator = *effective;
+    std::lock_guard<osvgpu_recursive_mutex> guard(instance->wsi.mutex);
+    surface->next = instance->wsi.surfaces;
+    instance->wsi.surfaces = surface;
+    *out = surface;
+    return VK_SUCCESS;
+}
+
 static VKAPI_ATTR void VKAPI_CALL destroy_surface(VkInstance instance, VkSurfaceKHR surface,
     const VkAllocationCallbacks *)
 {
@@ -60,7 +91,9 @@ static VKAPI_ATTR VkResult VKAPI_CALL get_surface_support(VkPhysicalDevice physi
     std::lock_guard<osvgpu_recursive_mutex> guard(instance->wsi.mutex);
     for (VkSurfaceKHR_T *item = instance->wsi.surfaces; item; item = item->next)
         if (item == surface)
-            return IsWindow(item->icd.hwnd) ? VK_SUCCESS : VK_ERROR_SURFACE_LOST_KHR;
+            // A headless surface has no window to lose.
+            return item->icd.base.platform == VK_ICD_WSI_PLATFORM_HEADLESS ||
+                IsWindow(item->icd.hwnd) ? VK_SUCCESS : VK_ERROR_SURFACE_LOST_KHR;
     return VK_ERROR_SURFACE_LOST_KHR;
 }
 
@@ -119,6 +152,8 @@ static PFN_vkVoidFunction wsi_instance_proc(VkInstance instance, const char *nam
         WSI_PROC(vkDestroySurfaceKHR, destroy_surface);
     if (instance->wsi.win32_surface_enabled)
         WSI_PROC(vkCreateWin32SurfaceKHR, create_win32_surface);
+    if (instance->wsi.headless_surface_enabled)
+        WSI_PROC(vkCreateHeadlessSurfaceEXT, create_headless_surface);
 #undef WSI_PROC
 #else
     (void)instance; (void)name;

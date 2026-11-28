@@ -6,7 +6,6 @@
 //  {dependency closure at API 1.0 as {name, instance extension}}}
 {"VK_EXT_direct_mode_display", true, false, {{"VK_KHR_surface", true}, {"VK_KHR_display", true}}},
 {"VK_EXT_display_surface_counter", true, false, {{"VK_KHR_surface", true}, {"VK_KHR_display", true}}},
-{"VK_EXT_headless_surface", true, false, {{"VK_KHR_surface", true}}},
 {"VK_KHR_display", true, false, {{"VK_KHR_surface", true}}},
 {"VK_KHR_get_display_properties2", true, false, {{"VK_KHR_surface", true}, {"VK_KHR_display", true}}},
 {"VK_KHR_get_surface_capabilities2", true, false, {{"VK_KHR_surface", true}}},
@@ -66,7 +65,6 @@
 // {command, extension, second providing extension, instance extension}
 {"vkReleaseDisplayEXT", "VK_EXT_direct_mode_display", nullptr, true},
 {"vkGetPhysicalDeviceSurfaceCapabilities2EXT", "VK_EXT_display_surface_counter", nullptr, true},
-{"vkCreateHeadlessSurfaceEXT", "VK_EXT_headless_surface", nullptr, true},
 {"vkGetPhysicalDeviceDisplayPropertiesKHR", "VK_KHR_display", nullptr, true},
 {"vkGetPhysicalDeviceDisplayPlanePropertiesKHR", "VK_KHR_display", nullptr, true},
 {"vkGetDisplayPlaneSupportedDisplaysKHR", "VK_KHR_display", nullptr, true},
