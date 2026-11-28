@@ -1,3 +1,7 @@
+## Vulkan · fragment restrictions and D16 (offline)
+
+Code commit `862d56e8` · 2026-11-28T04:45:22+02:00. Approved patch SHA-256: `50021cb3245929e83206d27fdb5fd7ffed43ce5b647d9647bfedb16ba1d4669a`. Mocked WDDM replay covers the five fragment restriction commands and the graphics create-chain regression, including bounded D16 packet and pixel checks. Native implementation qualification remains open; multi-draw is separate. See evidence.html#vulkan-fragment-restrictions-862d56e8.
+
 ## Vulkan · headless surface creation (offline)
 
 Code commit `64ea9c98` · 2026-11-28T04:31:45+02:00. Approved patch SHA-256: `457b745fe007ad82aa627a5ecde119cf81d2e5c4512ac5e7d7384c46a420f714`. `vkCreateHeadlessSurfaceEXT` is Offline pass: direct ICD fixture passed 152 checks and three robustness checks; controlled loader fixture passed 110 checks. Native implementation qualification remains open. See evidence.html#vulkan-headless-64ea9c98.
