@@ -5285,6 +5285,16 @@
       "api": "Vulkan",
       "name": "VkPhysicalDeviceDepthClipEnableFeaturesEXT.depthClipEnable",
       "description": "Native pass on the default Vulkan 1.0 device with signed trial miniport 2026.11.28.16059 on round child vgpu-round-c04 (host edi), built from the series that includes code commit 7da8e361 with the internal switches OSVGPU_INTERNAL_SPIRV_SUBMIT=1, OSVGPU_INTERNAL_SPIRV_COMPUTE=1, OSVGPU_INTERNAL_SPIRV_RASTER_STATE=1, OSVGPU_INTERNAL_SPIRV_OUTPUT_STATE=1, OSVGPU_INTERNAL_VULKAN_BUFFER_COPY=1 and the draw-feature switches of the F02-19 to F02-23 series; loaded SYS SHA-256 589b8cca, installed DriverStore ICD selected by the system loader; the runner checked the reported limits and RGBA8 image support, ordered colour writes before the transfer read and the transfer before mapped reads, and exited 0. The feature was queried and enabled before the paired pipeline draws, whose coverage differed as expected. Limits: covers the behaviours the runner exercises, not conformance. Evidence: ./evidence.html#vulkan-depth-clip-enable-native-7da8e361."
+    },
+    {
+      "api": "Vulkan",
+      "name": "VK_EXT_depth_clip_control",
+      "description": "Native pass on the default Vulkan 1.0 device with signed trial miniport 2026.11.28.16059 on round child vgpu-round-c04 (host edi), built from the series that includes code commit edbd0426 with the internal switches OSVGPU_INTERNAL_SPIRV_SUBMIT=1, OSVGPU_INTERNAL_SPIRV_COMPUTE=1, OSVGPU_INTERNAL_SPIRV_RASTER_STATE=1, OSVGPU_INTERNAL_SPIRV_OUTPUT_STATE=1, OSVGPU_INTERNAL_VULKAN_BUFFER_COPY=1 and the draw-feature switches of the F02-19 to F02-23 series; loaded SYS SHA-256 589b8cca, installed DriverStore ICD selected by the system loader; the runner checked the reported limits and RGBA8 image support, ordered colour writes before the transfer read and the transfer before mapped reads, and exited 0. With VkPipelineViewportDepthClipControlCreateInfoEXT, a right-hand triangle at Z=-0.5 disappeared under the zero-to-one convention and appeared under negative-one-to-one; at Z=-1.5 it was clipped under negative-one-to-one. Limits: covers the behaviours the runner exercises, not conformance. Evidence: ./evidence.html#vulkan-depth-clip-control-native-edbd0426."
+    },
+    {
+      "api": "Vulkan",
+      "name": "VkPhysicalDeviceDepthClipControlFeaturesEXT.depthClipControl",
+      "description": "Native pass on the default Vulkan 1.0 device with signed trial miniport 2026.11.28.16059 on round child vgpu-round-c04 (host edi), built from the series that includes code commit edbd0426 with the internal switches OSVGPU_INTERNAL_SPIRV_SUBMIT=1, OSVGPU_INTERNAL_SPIRV_COMPUTE=1, OSVGPU_INTERNAL_SPIRV_RASTER_STATE=1, OSVGPU_INTERNAL_SPIRV_OUTPUT_STATE=1, OSVGPU_INTERNAL_VULKAN_BUFFER_COPY=1 and the draw-feature switches of the F02-19 to F02-23 series; loaded SYS SHA-256 589b8cca, installed DriverStore ICD selected by the system loader; the runner checked the reported limits and RGBA8 image support, ordered colour writes before the transfer read and the transfer before mapped reads, and exited 0. The feature was queried and enabled, and pixels were checked under both viewport depth conventions. Limits: covers the behaviours the runner exercises, not conformance. Evidence: ./evidence.html#vulkan-depth-clip-control-native-edbd0426."
     }
   ]
 }

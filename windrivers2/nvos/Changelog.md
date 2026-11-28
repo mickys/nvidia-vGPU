@@ -1,3 +1,7 @@
+## Vulkan · VK_EXT_depth_clip_control native (c04)
+
+Code commit `edbd0426`. The ICD advertises VK_EXT_depth_clip_control with the depthClipControl feature (second-word capability bit 29, SPIRV_DEPTH_CLIP_CONTROL, per the Goal 3.5 allocation) and honours the negative-one-to-one viewport depth convention. Independent review approved native passes on signed trial driver 2026.11.28.16059 on round child c04: a right-hand triangle at Z=-0.5 disappeared under the zero-to-one convention and appeared under negative-one-to-one, and at Z=-1.5 it was clipped under negative-one-to-one. The extension and its feature rise to native pass. See evidence.html#vulkan-depth-clip-control-native-edbd0426.
+
 ## Vulkan · VK_EXT_depth_clip_enable native (c04)
 
 Code commit `7da8e361`. The ICD advertises VK_EXT_depth_clip_enable with the depthClipEnable feature (second-word capability bit 28, SPIRV_DEPTH_CLIP_ENABLE, per the Goal 3.5 allocation) and honours the static depth-clip state on the draw path. Independent review approved native passes on signed trial driver 2026.11.28.16059 on round child c04: drawing the same negative-Z geometry with two static clip states changed the right-hand triangle coverage while the left control was preserved. The extension and its feature rise to native pass. See evidence.html#vulkan-depth-clip-enable-native-7da8e361.
