@@ -1066,6 +1066,17 @@ $(BUILD)/test_vulkan_events_queries_fixture.exe: tests/test_vulkan_events_querie
 	  -idirafter "$(VULKAN_HEADERS)" -DOSVGPU_WDDM_FIXTURE -static -Wl,--no-insert-timestamp \
 	  -o "$@" "$<" src/um/osvgpu_vulkan_icd.cpp -x c++ src/shader.c -ldxgi -ldxguid
 
+# The private synchronization2 barrier recorder, linked with the ICD and a fake
+# GPU that finishes packets late. synchronization2 stays unexposed.
+.PHONY: vulkan-barrier2-test
+vulkan-barrier2-test: $(BUILD)/test_vulkan_barrier2_fixture.exe
+
+$(BUILD)/test_vulkan_barrier2_fixture.exe: tests/test_vulkan_barrier2.cpp src/um/osvgpu_vulkan_icd.cpp src/um/osvgpu_vulkan_wddm.hpp include/osvgpu/shader.h include/osvgpu/umd_protocol.h include/osvgpu/compiler.h include/osvgpu/spirv_graphics.h $(VULKAN_ICD_PARTS) Makefile src/shader.c
+	mkdir -p "$(BUILD)"
+	$(WINCXX) -std=c++17 -Wall -Wextra -Werror -Wno-missing-field-initializers -O2 -Iinclude -idirafter "$(SDK_SHARED)" \
+	  -idirafter "$(VULKAN_HEADERS)" -DOSVGPU_WDDM_FIXTURE -static -Wl,--no-insert-timestamp \
+	  -o "$@" "$<" src/um/osvgpu_vulkan_icd.cpp -x c++ src/shader.c -ldxgi -ldxguid
+
 # VK_EXT_discard_rectangles, VK_EXT_color_write_enable and the sample mask: a
 # loader program for the target, and a fixture that links the ICD with a fake
 # GPU. Both need vertex.spv and fragment.spv in the current directory; the

@@ -469,6 +469,10 @@ struct VkRecordedCommand {
     uint32_t fill_value;
     VkPipelineStageFlags src_stage, dst_stage;
     VkPipelineStageFlags2 src_stage2, dst_stage2;
+#ifdef OSVGPU_WDDM_FIXTURE
+    // The legacy barrier arrays above cannot hold 64-bit access masks.
+    VkAccessFlags2 src_access2, dst_access2;
+#endif
     bool barrier2_no_layout_transition;
     VkDependencyFlags dependency_flags;
     uint32_t memory_barrier_count, buffer_barrier_count;
@@ -11830,52 +11834,132 @@ static VKAPI_ATTR void VKAPI_CALL cmd_pipeline_barrier(VkCommandBuffer command_b
 
 #ifdef OSVGPU_WDDM_FIXTURE
 // Private fixture entry point only. Synchronization2 records one legacy
-// recorder node per dependency so unrelated barrier scopes never get ORed.
+// recorder node per barrier so unrelated barrier scopes never get ORed.
 // The WDDM callback model has no native pipeline barrier packet; the recorder
 // preserves order, resources and image layout plans for the supported subset.
+// A node orders nothing by itself: the queue waits for each GPU packet before it
+// goes on to the next command (osvgpu_submit_wddm_packet_mask), which is at
+// least as strong as any dependency within a submission. A queue that stops
+// doing that must give these nodes a real wait and cache maintenance.
+//
+// Synchronization2 scopes are checked in two steps. First, each access is
+// paired with the stages that perform it (vk.xml <sync>), on the 64-bit masks,
+// before any stage is folded into a coarser legacy one. Then the legacy masks
+// made here go through cmd_pipeline_barrier, which stays the one place that
+// decides which stages and accesses the device's profile has.
 static bool barrier2_stage(VkPipelineStageFlags2 stage, VkPipelineStageFlags &legacy)
 {
-    constexpr VkPipelineStageFlags2 supported = VK_PIPELINE_STAGE_2_NONE |
-        VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT | VK_PIPELINE_STAGE_2_TRANSFER_BIT |
-        VK_PIPELINE_STAGE_2_HOST_BIT | VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT |
-        VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_2_COPY_BIT |
+    // These bits have the same value and meaning as legacy stage flags.
+    constexpr VkPipelineStageFlags2 same = VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT |
+        VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT | VK_PIPELINE_STAGE_2_VERTEX_INPUT_BIT |
+        VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT |
+        VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT |
+        VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT |
+        VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT |
+        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT |
+        VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT | VK_PIPELINE_STAGE_2_HOST_BIT |
+        VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT | VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT |
+        VK_PIPELINE_STAGE_2_CONDITIONAL_RENDERING_BIT_EXT;
+    constexpr VkPipelineStageFlags2 transfer_parts = VK_PIPELINE_STAGE_2_COPY_BIT |
         VK_PIPELINE_STAGE_2_RESOLVE_BIT | VK_PIPELINE_STAGE_2_BLIT_BIT |
         VK_PIPELINE_STAGE_2_CLEAR_BIT;
-    if (stage & ~supported) return false;
-    legacy = 0;
-    if (stage & (VK_PIPELINE_STAGE_2_TRANSFER_BIT | VK_PIPELINE_STAGE_2_COPY_BIT |
-        VK_PIPELINE_STAGE_2_RESOLVE_BIT | VK_PIPELINE_STAGE_2_BLIT_BIT |
-        VK_PIPELINE_STAGE_2_CLEAR_BIT)) legacy |= VK_PIPELINE_STAGE_TRANSFER_BIT;
-    if (stage & VK_PIPELINE_STAGE_2_HOST_BIT) legacy |= VK_PIPELINE_STAGE_HOST_BIT;
-    if (stage & VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT) legacy |= VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT;
-    if (stage & VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT) legacy |= VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT;
-    if (stage & VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT) legacy |= VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+    constexpr VkPipelineStageFlags2 vertex_input_parts =
+        VK_PIPELINE_STAGE_2_INDEX_INPUT_BIT |
+        VK_PIPELINE_STAGE_2_VERTEX_ATTRIBUTE_INPUT_BIT;
+    // Tessellation and geometry shaders are disabled features, so of the
+    // pre-rasterization stages only the vertex shader remains.
+    constexpr VkPipelineStageFlags2 pre_rasterization =
+        VK_PIPELINE_STAGE_2_PRE_RASTERIZATION_SHADERS_BIT;
+    if (stage & ~(same | transfer_parts | vertex_input_parts | pre_rasterization))
+        return false;
+    legacy = static_cast<VkPipelineStageFlags>(stage & same);
+    if (stage & transfer_parts) legacy |= VK_PIPELINE_STAGE_TRANSFER_BIT;
+    if (stage & vertex_input_parts) legacy |= VK_PIPELINE_STAGE_VERTEX_INPUT_BIT;
+    if (stage & pre_rasterization) legacy |= VK_PIPELINE_STAGE_VERTEX_SHADER_BIT;
     return true;
 }
 
 static bool barrier2_access(VkAccessFlags2 access, VkAccessFlags &legacy,
     VkPipelineStageFlags2 stage)
 {
-    constexpr VkAccessFlags2 supported = VK_ACCESS_2_TRANSFER_READ_BIT |
-        VK_ACCESS_2_TRANSFER_WRITE_BIT | VK_ACCESS_2_HOST_READ_BIT |
-        VK_ACCESS_2_HOST_WRITE_BIT | VK_ACCESS_2_MEMORY_READ_BIT |
-        VK_ACCESS_2_MEMORY_WRITE_BIT;
-    if (access & ~supported) return false;
-    constexpr VkPipelineStageFlags2 transfer_read_stages = VK_PIPELINE_STAGE_2_TRANSFER_BIT |
-        VK_PIPELINE_STAGE_2_COPY_BIT | VK_PIPELINE_STAGE_2_RESOLVE_BIT |
-        VK_PIPELINE_STAGE_2_BLIT_BIT | VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
-    if ((access & VK_ACCESS_2_TRANSFER_READ_BIT) && !(stage & transfer_read_stages)) return false;
-    if ((access & VK_ACCESS_2_TRANSFER_WRITE_BIT) &&
-        !(stage & (transfer_read_stages | VK_PIPELINE_STAGE_2_CLEAR_BIT))) return false;
-    // Generic memory bits are valid even when the effective scope is empty.
-    if ((access & (VK_ACCESS_2_HOST_READ_BIT | VK_ACCESS_2_HOST_WRITE_BIT)) &&
-        !(stage & VK_PIPELINE_STAGE_2_HOST_BIT)) return false;
-    legacy = static_cast<VkAccessFlags>(access);
-    return true;
+    constexpr VkPipelineStageFlags2 commands = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+    constexpr VkPipelineStageFlags2 graphics =
+        commands | VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT;
+    constexpr VkPipelineStageFlags2 shader = graphics |
+        VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT |
+        VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT |
+        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT |
+        VK_PIPELINE_STAGE_2_PRE_RASTERIZATION_SHADERS_BIT;
+    constexpr VkPipelineStageFlags2 depth = graphics |
+        VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT |
+        VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT;
+    constexpr VkPipelineStageFlags2 color = graphics |
+        VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
+    constexpr VkPipelineStageFlags2 transfer = commands |
+        VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT | VK_PIPELINE_STAGE_2_COPY_BIT |
+        VK_PIPELINE_STAGE_2_RESOLVE_BIT | VK_PIPELINE_STAGE_2_BLIT_BIT;
+    // ALL_COMMANDS does not include the host.
+    constexpr VkPipelineStageFlags2 host = VK_PIPELINE_STAGE_2_HOST_BIT;
+    // The registry also lets the fragment shader read color and depth
+    // attachments. The legacy validators do not, so this does not either.
+    struct rule {
+        VkAccessFlags2 access;
+        VkPipelineStageFlags2 stages; // zero: any stage mask, even NONE
+        VkAccessFlags legacy;
+    };
+    static constexpr rule rules[] = {
+        {VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT,
+            graphics | VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT,
+            VK_ACCESS_INDIRECT_COMMAND_READ_BIT},
+        {VK_ACCESS_2_INDEX_READ_BIT, graphics | VK_PIPELINE_STAGE_2_VERTEX_INPUT_BIT |
+            VK_PIPELINE_STAGE_2_INDEX_INPUT_BIT, VK_ACCESS_INDEX_READ_BIT},
+        {VK_ACCESS_2_VERTEX_ATTRIBUTE_READ_BIT,
+            graphics | VK_PIPELINE_STAGE_2_VERTEX_INPUT_BIT |
+                VK_PIPELINE_STAGE_2_VERTEX_ATTRIBUTE_INPUT_BIT,
+            VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT},
+        {VK_ACCESS_2_UNIFORM_READ_BIT, shader, VK_ACCESS_UNIFORM_READ_BIT},
+        {VK_ACCESS_2_INPUT_ATTACHMENT_READ_BIT,
+            graphics | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+            VK_ACCESS_INPUT_ATTACHMENT_READ_BIT},
+        {VK_ACCESS_2_SHADER_READ_BIT, shader, VK_ACCESS_SHADER_READ_BIT},
+        {VK_ACCESS_2_SHADER_SAMPLED_READ_BIT, shader, VK_ACCESS_SHADER_READ_BIT},
+        {VK_ACCESS_2_SHADER_STORAGE_READ_BIT, shader, VK_ACCESS_SHADER_READ_BIT},
+        {VK_ACCESS_2_SHADER_WRITE_BIT, shader, VK_ACCESS_SHADER_WRITE_BIT},
+        {VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT, shader, VK_ACCESS_SHADER_WRITE_BIT},
+        {VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT, color,
+            VK_ACCESS_COLOR_ATTACHMENT_READ_BIT},
+        {VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT, color,
+            VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT},
+        {VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT, depth,
+            VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT},
+        {VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT, depth,
+            VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT},
+        {VK_ACCESS_2_TRANSFER_READ_BIT, transfer, VK_ACCESS_TRANSFER_READ_BIT},
+        {VK_ACCESS_2_TRANSFER_WRITE_BIT, transfer | VK_PIPELINE_STAGE_2_CLEAR_BIT,
+            VK_ACCESS_TRANSFER_WRITE_BIT},
+        {VK_ACCESS_2_HOST_READ_BIT, host, VK_ACCESS_HOST_READ_BIT},
+        {VK_ACCESS_2_HOST_WRITE_BIT, host, VK_ACCESS_HOST_WRITE_BIT},
+        // Generic memory bits are valid even when the effective scope is empty.
+        {VK_ACCESS_2_MEMORY_READ_BIT, 0, VK_ACCESS_MEMORY_READ_BIT},
+        {VK_ACCESS_2_MEMORY_WRITE_BIT, 0, VK_ACCESS_MEMORY_WRITE_BIT},
+        {VK_ACCESS_2_CONDITIONAL_RENDERING_READ_BIT_EXT,
+            graphics | VK_PIPELINE_STAGE_2_CONDITIONAL_RENDERING_BIT_EXT,
+            VK_ACCESS_CONDITIONAL_RENDERING_READ_BIT_EXT},
+    };
+    legacy = 0;
+    for (const rule &item : rules) {
+        if (!(access & item.access)) continue;
+        if (item.stages && !(stage & item.stages)) return false;
+        legacy |= item.legacy;
+        access &= ~item.access;
+    }
+    return !access; // nothing without a rule
 }
 
-static void rollback_barrier2_recording(VkCommandBuffer cb, VkRecordedCommand *old_tail,
-    bool old_bad, VkResult old_error)
+// recording_error is left alone: cmd_pipeline_barrier sets it when an
+// allocation fails. A scope the device does not have is not an allocation
+// failure.
+static void rollback_barrier2_recording(VkCommandBuffer cb, VkRecordedCommand *old_tail)
 {
     VkRecordedCommand *first = old_tail ? old_tail->next : cb->commands;
     if (old_tail) old_tail->next = nullptr; else cb->commands = nullptr;
@@ -11889,12 +11973,11 @@ static void rollback_barrier2_recording(VkCommandBuffer cb, VkRecordedCommand *o
         first = next;
     }
     cb->bad_command = true;
-    cb->recording_error = old_bad ? old_error : VK_ERROR_OUT_OF_HOST_MEMORY;
 }
 
 static void cmd_pipeline_barrier2_fixture(VkCommandBuffer cb, const VkDependencyInfo *info)
 {
-    // The rollback below reports host OOM, so ask before recording.
+    // Ask once for the whole dependency, before anything is appended.
     if (command_buffer_recording(cb) && !cb->bad_command &&
         !admit_command(cb, osvgpu_command_class::synchronization)) return;
     if (!command_buffer_recording(cb) || cb->bad_command || !info ||
@@ -11951,8 +12034,11 @@ static void cmd_pipeline_barrier2_fixture(VkCommandBuffer cb, const VkDependency
             (b.oldLayout != b.newLayout &&
                 ((b.newLayout == VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL && !(image->usage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT)) ||
                  (b.newLayout == VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL && !(image->usage & VK_IMAGE_USAGE_TRANSFER_DST_BIT)))) ||
-            !valid_barrier_image_range(image, r) || !valid_image_layout(image, b.oldLayout, false) ||
-            !valid_image_layout(image, b.newLayout, b.oldLayout != b.newLayout) ||
+            !valid_barrier_image_range(image, r) ||
+            // Equal layouts mean no transition, and both values are ignored.
+            (b.oldLayout != b.newLayout &&
+                (!valid_image_layout(image, b.oldLayout, false) ||
+                 !valid_image_layout(image, b.newLayout, true))) ||
             !validate_stages(b.srcStageMask, b.dstStageMask) ||
             !barrier2_access(b.srcAccessMask, a, b.srcStageMask) ||
             !barrier2_access(b.dstAccessMask, z, b.dstStageMask)) goto invalid;
@@ -11960,7 +12046,6 @@ static void cmd_pipeline_barrier2_fixture(VkCommandBuffer cb, const VkDependency
     {
         VkRecordedCommand *tail = cb->commands; while (tail && tail->next) tail = tail->next;
         VkRecordedCommand *const initial_tail = tail;
-        const bool old_bad = cb->bad_command; const VkResult old_error = cb->recording_error;
         const uint32_t total = info->memoryBarrierCount + info->bufferMemoryBarrierCount +
             info->imageMemoryBarrierCount;
         for (uint32_t n = 0; n < (total ? total : 1); ++n) {
@@ -11998,16 +12083,20 @@ static void cmd_pipeline_barrier2_fixture(VkCommandBuffer cb, const VkDependency
                 if (n < info->memoryBarrierCount) {
                     created->src_stage2 = info->pMemoryBarriers[n].srcStageMask;
                     created->dst_stage2 = info->pMemoryBarriers[n].dstStageMask;
+                    created->src_access2 = info->pMemoryBarriers[n].srcAccessMask;
+                    created->dst_access2 = info->pMemoryBarriers[n].dstAccessMask;
                 } else if (n < info->memoryBarrierCount + info->bufferMemoryBarrierCount) {
                     const auto &scope = info->pBufferMemoryBarriers[n - info->memoryBarrierCount];
                     created->src_stage2 = scope.srcStageMask; created->dst_stage2 = scope.dstStageMask;
+                    created->src_access2 = scope.srcAccessMask; created->dst_access2 = scope.dstAccessMask;
                 } else if (total) {
                     const auto &scope = info->pImageMemoryBarriers[n - info->memoryBarrierCount - info->bufferMemoryBarrierCount];
                     created->src_stage2 = scope.srcStageMask; created->dst_stage2 = scope.dstStageMask;
+                    created->src_access2 = scope.srcAccessMask; created->dst_access2 = scope.dstAccessMask;
                     created->barrier2_no_layout_transition = scope.oldLayout == scope.newLayout;
                 }
             }
-            if (cb->bad_command) { rollback_barrier2_recording(cb, initial_tail, old_bad, old_error); return; }
+            if (cb->bad_command) { rollback_barrier2_recording(cb, initial_tail); return; }
             tail = created;
         }
         return;
@@ -12033,20 +12122,16 @@ extern "C" bool osvgpu_vulkan_fixture_barrier2_scope_matches(VkCommandBuffer cb,
     for (auto *command = cb ? cb->commands : nullptr; command; command = command->next) {
         if (command->type != osvgpu_recorded_command_type::barrier) continue;
         if (index--) continue;
-        if (command->src_stage2 != src || command->dst_stage2 != dst) return false;
+        if (command->src_stage2 != src || command->dst_stage2 != dst ||
+            command->src_access2 != src_access || command->dst_access2 != dst_access)
+            return false;
         switch (type) {
         case VK_STRUCTURE_TYPE_MEMORY_BARRIER_2:
-            return command->memory_barrier_count == 1 &&
-                command->memory_barriers[0].srcAccessMask == src_access &&
-                command->memory_barriers[0].dstAccessMask == dst_access;
+            return command->memory_barrier_count == 1;
         case VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2:
-            return command->buffer_barrier_count == 1 &&
-                command->buffer_barriers[0].srcAccessMask == src_access &&
-                command->buffer_barriers[0].dstAccessMask == dst_access;
+            return command->buffer_barrier_count == 1;
         case VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2:
-            return command->image_barrier_count == 1 &&
-                command->image_barriers[0].srcAccessMask == src_access &&
-                command->image_barriers[0].dstAccessMask == dst_access;
+            return command->image_barrier_count == 1;
         default:
             return false;
         }
