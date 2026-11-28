@@ -1012,6 +1012,8 @@ static VkRecordedCommand *record_graphics_draw(VkCommandBuffer buffer, uint32_t 
     auto *command = record_render_pass_work(buffer);
     if (!command) return nullptr;
     command->conditional_applies = true;
+    if (pipeline->raster.output.no_depth_clip)
+        state.stride |= OSVGPU_SPIRV_DRAW_NO_DEPTH_CLIP;
     command->draw_state = state;
     if (deferred && raster.empty) fragment.no_coverage = true;
     command->draw_depth_compare = depth_compare;

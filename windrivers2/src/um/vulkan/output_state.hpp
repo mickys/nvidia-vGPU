@@ -15,11 +15,12 @@ constexpr uint32_t osvgpu_output_ds3_write_mask = 1u << 4;
 constexpr uint32_t osvgpu_output_ds3_polygon_mode = 1u << 5;
 
 constexpr uint32_t osvgpu_output_list_restart = 1u << 6;
+constexpr uint32_t osvgpu_output_depth_clip_enable = 1u << 7;
 
 // The output state a graphics pipeline fixes. A member whose state the pipeline
 // leaves dynamic is unused.
 struct osvgpu_pipeline_output {
-    bool discard, restart;
+    bool discard, restart, no_depth_clip;
     VkPolygonMode polygon_mode;
     VkPipelineColorBlendAttachmentState blend; // The single colour attachment.
     float constants[4];

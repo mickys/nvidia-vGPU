@@ -33,3 +33,24 @@ static void check_limits()
     format(physical, VK_FORMAT_R32G32B32A32_SFLOAT, &vertex_properties);
     NEED(vertex_properties.bufferFeatures & VK_FORMAT_FEATURE_VERTEX_BUFFER_BIT);
 }
+
+// The fragment shader halves the position varying. Only the right triangle
+// uses negative Z, so its covered sample has a clamped blue channel.
+static void check_unclipped_right_triangle()
+{
+    const auto coverage = pair_coverage(true, true);
+    for (const auto &point : samples) {
+        if (std::strcmp(point.name, "b")) {
+            check_pixels(&point, 1, coverage, full_viewport, false);
+            continue;
+        }
+        const unsigned char *actual = pixels + (point.y * extent + point.x) * 4;
+        const int red = static_cast<int>(((point.x + 0.5) / extent * 2 - 1) * 127.5 + 0.5);
+        const bool matches = std::abs(actual[0] - red) <= 1 && !actual[1] &&
+            !actual[2] && actual[3] == 255;
+        CHECK(matches);
+        std::printf("%s %s b (%u,%u) = %u %u %u %u want %d 0 0 255\n",
+            matches ? "pixel" : "BADPIXEL", current_case, point.x, point.y,
+            actual[0], actual[1], actual[2], actual[3], red);
+    }
+}

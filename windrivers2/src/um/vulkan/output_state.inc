@@ -274,6 +274,18 @@ static bool output_pipeline_values(const VkGraphicsPipelineCreateInfo &info,
     const auto &assembly = *info.pInputAssemblyState;
     auto &out = fixed.output;
     out = output_default_pipeline();
+    if (gates.features & osvgpu_output_depth_clip_enable) {
+        if (walk_create_info_chain(raster.pNext, [&](const VkBaseInStructure &node) {
+                if (node.sType != VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_DEPTH_CLIP_STATE_CREATE_INFO_EXT)
+                    return VK_SUCCESS;
+                const auto &clip = reinterpret_cast<
+                    const VkPipelineRasterizationDepthClipStateCreateInfoEXT &>(node);
+                if (clip.flags || clip.depthClipEnable > VK_TRUE) return VK_ERROR_FEATURE_NOT_PRESENT;
+                out.no_depth_clip = clip.depthClipEnable == VK_FALSE;
+                return VK_SUCCESS;
+            }) != VK_SUCCESS)
+            return false;
+    }
     if (!fixed.is_dynamic(OSVGPU_DYN_RASTERIZER_DISCARD_ENABLE))
         out.discard = raster.rasterizerDiscardEnable != VK_FALSE;
     if (!fixed.is_dynamic(OSVGPU_DYN_PRIMITIVE_RESTART_ENABLE) &&

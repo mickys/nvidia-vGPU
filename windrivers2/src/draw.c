@@ -1110,10 +1110,16 @@ static int osvgpu_encode_c997_spirv_draw_internal(const struct osvgpu_spirv_grap
         draw.depth_bias_clamp = bias->clamp;
     }
 
+    uint32_t stride = state->stride;
+    if (stride & OSVGPU_SPIRV_DRAW_NO_DEPTH_CLIP) {
+        if (!OSVGPU_INTERNAL_SPIRV_DEPTH_CLIP_ENABLE) return OSVGPU_DRAW_INVALID;
+        draw.flags |= OSVGPU_DRAW_NO_DEPTH_CLIP;
+        stride &= ~OSVGPU_SPIRV_DRAW_NO_DEPTH_CLIP;
+    }
     if (pipeline->vertex_inputs) {
-        if (state->stride % 4) return OSVGPU_DRAW_INVALID;
+        if (stride % 4) return OSVGPU_DRAW_INVALID;
         draw.buffer_count = 1;
-        draw.buffers[0] = (struct osvgpu_draw_buffer){ .allocation = 3, .stride = state->stride };
+        draw.buffers[0] = (struct osvgpu_draw_buffer){ .allocation = 3, .stride = stride };
         for (uint32_t location = 0; location < 16; location++) {
             if (!(pipeline->vertex_inputs & (1u << location))) continue;
             const uint32_t offset = state->vertex_offsets[location];

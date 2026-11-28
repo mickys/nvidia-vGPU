@@ -667,6 +667,7 @@ struct pipeline_state {
     float depth_bias_constant = 0;
     uint32_t subpass = 0;
     VkBool32 primitive_restart = VK_FALSE;
+    const void *raster_next = nullptr;
 };
 
 static VkResult make_pipeline(const pipeline_state &state, VkPipeline &pipeline)
@@ -705,6 +706,7 @@ static VkResult make_pipeline(const pipeline_state &state, VkPipeline &pipeline)
     views.pScissors = scissor || scissor_count ? nullptr : &full_scissor;
     VkPipelineRasterizationStateCreateInfo raster{
         VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO};
+    raster.pNext = state.raster_next;
     raster.lineWidth = state.line_width;
     raster.depthBiasEnable = state.depth_bias;
     raster.depthBiasConstantFactor = state.depth_bias_constant;
