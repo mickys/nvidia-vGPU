@@ -92,7 +92,7 @@ static blit_rectangle blit_destination(const VkImageBlit &region)
 
 // The texels of one region's destination rectangle in the destination format,
 // row by row without gaps. `texels` is the first byte of the source image.
-static void resample_blit_region(VkImage source, const unsigned char *texels,
+static bool resample_blit_region(VkImage source, const unsigned char *texels,
     const VkImageBlit &region, VkFormat format, unsigned char *out)
 {
     const uint32_t source_texel = linear_texel_bytes(source->format);
@@ -102,15 +102,20 @@ static void resample_blit_region(VkImage source, const unsigned char *texels,
         const int64_t y = blit_source_coordinate(target.y + static_cast<int32_t>(row),
             region.srcOffsets[0].y, region.srcOffsets[1].y,
             region.dstOffsets[0].y, region.dstOffsets[1].y);
-        const unsigned char *line = texels +
-            static_cast<uint64_t>(blit_clamp(y, source->extent.height)) * source->row_pitch;
-        for (uint32_t column = 0; column < target.width; ++column)
-            linear_convert_texel(source->format, line + source_texel *
-                    blit_clamp(blit_source_coordinate(target.x + static_cast<int32_t>(column),
-                        region.srcOffsets[0].x, region.srcOffsets[1].x,
-                        region.dstOffsets[0].x, region.dstOffsets[1].x), source->extent.width),
-                format, out + column * texel);
+        const uint32_t sy = static_cast<uint32_t>(blit_clamp(y, source->extent.height));
+        for (uint32_t column = 0; column < target.width; ++column) {
+            const auto x = blit_source_coordinate(target.x + static_cast<int32_t>(column),
+                region.srcOffsets[0].x, region.srcOffsets[1].x,
+                region.dstOffsets[0].x, region.dstOffsets[1].x);
+            const uint32_t sx = static_cast<uint32_t>(blit_clamp(x, source->extent.width));
+            VkDeviceSize offset = sy * source->row_pitch + sx * source_texel;
+            uint32_t count = 1;
+            if (!color_row_span(source, sx, sy, source_texel, offset, count))
+                return false;
+            linear_convert_texel(source->format, texels + offset, format, out + column * texel);
+        }
     }
+    return true;
 }
 
 static NTSTATUS execute_image_blit(VkDevice device, VkRecordedCommand *command,
@@ -143,25 +148,28 @@ static NTSTATUS execute_image_blit(VkDevice device, VkRecordedCommand *command,
         // One region at a time: resample, then write, so that the staging bytes
         // are complete before the GPU is asked to read them.
         MemoryBarrier();
+        bool resample_ok = false;
         if (source_image->graphics_id) {
             const NTSTATUS status = read_color_attachment(device, source_image,
                 [&](const uint8_t *texels) {
-                    resample_blit_region(source_image, texels, region, format,
+                    resample_ok = resample_blit_region(source_image, texels, region, format,
                         resampled + used);
                 });
             if (status != STATUS_SUCCESS) return status;
         } else {
-            resample_blit_region(source_image, static_cast<const unsigned char *>(
+            resample_ok = resample_blit_region(source_image, static_cast<const unsigned char *>(
                     source_image->memory->backing) + source->memory_offset, region, format,
                 resampled + used);
         }
+        if (!resample_ok) return STATUS_INVALID_PARAMETER;
         MemoryBarrier();
         const UINT row_bytes = static_cast<UINT>(target.width * texel);
         for (uint32_t row = 0; row < target.height; ++row) {
-            const NTSTATUS status = submit_copy_line(device, &rows,
-                used + static_cast<VkDeviceSize>(row) * row_bytes, destination,
-                (static_cast<VkDeviceSize>(target.y) + row) * destination_image->row_pitch +
-                    static_cast<uint32_t>(target.x) * texel, row_bytes);
+            const uint32_t y = target.y + row;
+            const NTSTATUS status = submit_image_row(device,
+                &rows, nullptr, 0, 0, used + static_cast<VkDeviceSize>(row) * row_bytes,
+                destination, destination_image, target.x, y,
+                y * destination_image->row_pitch + target.x * texel, target.width, texel);
             if (status != STATUS_SUCCESS) return status;
         }
         used += bytes;

@@ -3954,9 +3954,13 @@ static VKAPI_ATTR void VKAPI_CALL get_format_properties(
     VkPhysicalDevice physical, VkFormat format, VkFormatProperties *out)
 {
     *out = {};
-    if (optimal_color_storage_format(format) && physical_optimal_color(physical))
+    if (optimal_color_storage_format(format) && physical_optimal_color(physical)) {
         out->optimalTilingFeatures = VK_FORMAT_FEATURE_TRANSFER_SRC_BIT |
             VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
+        if (physical_graphics_enabled(physical) && physical_transfer_capabilities(physical,
+                OSVGPU_UMD_FEATURE2_OPTIMAL_COLOR_BLIT))
+            out->optimalTilingFeatures |= VK_FORMAT_FEATURE_BLIT_SRC_BIT | VK_FORMAT_FEATURE_BLIT_DST_BIT;
+    }
     if (format == VK_FORMAT_D16_UNORM) {
         if (physical_depth_enabled(physical, true))
             out->optimalTilingFeatures |= VK_FORMAT_FEATURE_TRANSFER_SRC_BIT;
@@ -11948,7 +11952,9 @@ static void record_blit_image(VkCommandBuffer command_buffer,
         source->owner != command_buffer->owner || destination->owner != command_buffer->owner ||
         !source->live || !destination->live || !linear_texel_bytes(source->format) ||
         !linear_texel_bytes(destination->format) || destination->graphics_id ||
-        source->optimal_color_layout.count || destination->optimal_color_layout.count ||
+        ((source->optimal_color_layout.count || destination->optimal_color_layout.count) &&
+            (!command_buffer->owner->transfer ||
+             !command_buffer->owner->transfer->backend.optimal_color_blit)) ||
         !(source->usage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) ||
         !(destination->usage & VK_IMAGE_USAGE_TRANSFER_DST_BIT) ||
         !valid_copy_image_layout(source_layout) || !valid_copy_image_layout(destination_layout) ||
@@ -14612,7 +14618,11 @@ static VkResult validate_recorded_stream(VkDevice device, osvgpu_submission &sub
                 (command->image_layout != VK_IMAGE_LAYOUT_GENERAL && command->image_layout != VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL) ||
                 (command->image_layout2 != VK_IMAGE_LAYOUT_GENERAL && command->image_layout2 != VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL)) return VK_ERROR_INITIALIZATION_FAILED;
             for (uint32_t i=0; i<command->region_count; ++i) if (!valid_image_blit_region(source, destination, command->image_blit_regions[i])) return VK_ERROR_INITIALIZATION_FAILED;
-            if (source->memory == destination->memory) {
+            const bool optimal = source->optimal_color_layout.count || destination->optimal_color_layout.count;
+            if (optimal && source != destination && source->memory == destination->memory &&
+                storage_ranges_overlap(source->storage, destination->storage))
+                return VK_ERROR_INITIALIZATION_FAILED;
+            if (!optimal && source->memory == destination->memory) {
                 for (uint32_t i=0; i<command->region_count; ++i) for (uint32_t j=0; j<command->region_count; ++j) {
                     const auto &src=command->image_blit_regions[i]; const auto &dst=command->image_blit_regions[j];
                     const int32_t sx0=src.srcOffsets[0].x<src.srcOffsets[1].x?src.srcOffsets[0].x:src.srcOffsets[1].x, sx1=src.srcOffsets[0].x>src.srcOffsets[1].x?src.srcOffsets[0].x:src.srcOffsets[1].x;

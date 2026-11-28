@@ -4082,8 +4082,11 @@ static NTSTATUS APIENTRY osvgpu_wddm_query_adapter_info(
         if (OSVGPU_INTERNAL_VULKAN_BUFFER_COPY) {
             info->features |= OSVGPU_UMD_FEATURE_VULKAN_BUFFER_COPY;
             info->reserved |= OSVGPU_UMD_ADAPTER_BUFFER_COPY_PITCH128;
-            if (OSVGPU_INTERNAL_VULKAN_OPTIMAL_COLOR)
+            if (OSVGPU_INTERNAL_VULKAN_OPTIMAL_COLOR) {
                 info->reserved |= OSVGPU_UMD_FEATURE2_OPTIMAL_COLOR_COPY;
+                if (OSVGPU_INTERNAL_VULKAN_OPTIMAL_BLIT)
+                    info->reserved |= OSVGPU_UMD_FEATURE2_OPTIMAL_COLOR_BLIT;
+            }
         }
         if (OSVGPU_INTERNAL_SPIRV_SUBMIT)
             info->features |= OSVGPU_UMD_FEATURE_SPIRV_SUBMIT;
