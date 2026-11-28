@@ -280,7 +280,8 @@ static bool output_pipeline_values(const VkGraphicsPipelineCreateInfo &info,
         assembly.primitiveRestartEnable) {
         // Restart of a list topology needs primitiveTopologyListRestart.
         if (assembly.topology == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST &&
-            !fixed.is_dynamic(OSVGPU_DYN_PRIMITIVE_TOPOLOGY))
+            !fixed.is_dynamic(OSVGPU_DYN_PRIMITIVE_TOPOLOGY) &&
+            !(gates.features & osvgpu_output_list_restart))
             return false;
         out.restart = true;
     }
@@ -361,7 +362,8 @@ static bool output_resolve_draw(const osvgpu_dynamic_state *state,
         if (!set(OSVGPU_DYN_PRIMITIVE_RESTART_ENABLE)) return false;
         restart = state->primitive_restart_enable != VK_FALSE;
     }
-    if (restart && topology == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST) {
+    if (restart && topology == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST &&
+        !(features & osvgpu_output_list_restart)) {
         // A dynamic enable must be false for a list (no
         // primitiveTopologyListRestart). A static one, on a pipeline whose
         // dynamic topology a command made a list, restarts nothing.

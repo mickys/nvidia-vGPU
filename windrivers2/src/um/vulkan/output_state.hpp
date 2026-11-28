@@ -14,6 +14,8 @@ constexpr uint32_t osvgpu_output_ds3_blend_equation = 1u << 3;
 constexpr uint32_t osvgpu_output_ds3_write_mask = 1u << 4;
 constexpr uint32_t osvgpu_output_ds3_polygon_mode = 1u << 5;
 
+constexpr uint32_t osvgpu_output_list_restart = 1u << 6;
+
 // The output state a graphics pipeline fixes. A member whose state the pipeline
 // leaves dynamic is unused.
 struct osvgpu_pipeline_output {

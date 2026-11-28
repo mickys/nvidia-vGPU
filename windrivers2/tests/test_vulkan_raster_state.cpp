@@ -666,6 +666,7 @@ struct pipeline_state {
     VkBool32 depth_bias = VK_FALSE;
     float depth_bias_constant = 0;
     uint32_t subpass = 0;
+    VkBool32 primitive_restart = VK_FALSE;
 };
 
 static VkResult make_pipeline(const pipeline_state &state, VkPipeline &pipeline)
@@ -689,6 +690,7 @@ static VkResult make_pipeline(const pipeline_state &state, VkPipeline &pipeline)
     VkPipelineInputAssemblyStateCreateInfo assembly{
         VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO};
     assembly.topology = state.topology;
+    assembly.primitiveRestartEnable = state.primitive_restart;
     bool viewport = false, scissor = false, viewport_count = false, scissor_count = false;
     for (VkDynamicState item : state.dynamic) {
         viewport |= item == VK_DYNAMIC_STATE_VIEWPORT;

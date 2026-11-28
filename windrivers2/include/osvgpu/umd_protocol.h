@@ -309,6 +309,12 @@ typedef struct osvgpu_umd_adapter_info {
 #define OSVGPU_INTERNAL_SPIRV_UINT8_INDEX 0
 #endif
 
+/* The output-state packet can restart indexed triangle lists. */
+#define OSVGPU_UMD_FEATURE2_SPIRV_LIST_RESTART 0x08000000u
+#ifndef OSVGPU_INTERNAL_SPIRV_LIST_RESTART
+#define OSVGPU_INTERNAL_SPIRV_LIST_RESTART 0
+#endif
+
 /* Depth bias on the D16 draw: OSVGPU_WDDM_COMMAND_SPIRV_DEPTH_BIAS_DRAW. */
 #define OSVGPU_UMD_FEATURE2_SPIRV_DEPTH_BIAS 0x00040000u
 #define OSVGPU_UMD_FEATURE2_VULKAN_OCCLUSION 0x00080000u

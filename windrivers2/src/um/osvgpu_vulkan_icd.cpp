@@ -3931,6 +3931,12 @@ static bool physical_graphics_enabled(VkPhysicalDevice physical, bool indexed, b
 #include "vulkan/draw_extensions.inc"
 #include "vulkan/index_type_uint8.inc"
 
+static bool physical_list_restart(VkPhysicalDevice physical)
+{
+    return (physical_shader_queue_flags(physical, true, true, true, true, true, true,
+        false, false, nullptr, OSVGPU_UMD_FEATURE2_SPIRV_LIST_RESTART) & VK_QUEUE_GRAPHICS_BIT) != 0;
+}
+
 static bool physical_depth_enabled(VkPhysicalDevice physical, bool readback)
 {
     return (physical_shader_queue_flags(physical, true, true, true, false, false, false, true, readback) &
@@ -4177,6 +4183,12 @@ static VKAPI_ATTR VkResult VKAPI_CALL enumerate_base_device_extensions(
         if (device_extension_dependencies_met(physical->instance, entry.extensionName))
             append(entry);
     };
+    if (physical_list_restart(physical)) {
+        VkExtensionProperties entry{};
+        std::strcpy(entry.extensionName, VK_EXT_PRIMITIVE_TOPOLOGY_LIST_RESTART_EXTENSION_NAME);
+        entry.specVersion = VK_EXT_PRIMITIVE_TOPOLOGY_LIST_RESTART_SPEC_VERSION;
+        list(entry);
+    }
     if (physical_index_type_uint8(physical)) {
         for (const auto &extension : index_type_uint8_extensions) {
             VkExtensionProperties entry{};
@@ -15460,6 +15472,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL create_device(
     uint32_t output_features = 0; // vulkan/output_state.inc
     VkBool32 index_type_uint8_requested = VK_FALSE;
     uint32_t index_type_uint8_enabled = 0;
+    bool list_restart_extension_enabled = false;
     bool dynamic_state2_requested = false, dynamic_state3_requested = false;
     bool memory_priority_enabled = false;
     bool pageable_memory_enabled = false;
@@ -15505,7 +15518,13 @@ static VKAPI_ATTR VkResult VKAPI_CALL create_device(
                 return VK_ERROR_FEATURE_NOT_PRESENT;
 #endif
 #endif
-            if (node.sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_INDEX_TYPE_UINT8_FEATURES_KHR) {
+            if (node.sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRIMITIVE_TOPOLOGY_LIST_RESTART_FEATURES_EXT) {
+                const auto &feature = reinterpret_cast<
+                    const VkPhysicalDevicePrimitiveTopologyListRestartFeaturesEXT &>(node);
+                if (feature.primitiveTopologyPatchListRestart || feature.primitiveTopologyListRestart > VK_TRUE)
+                    return VK_ERROR_FEATURE_NOT_PRESENT;
+                if (feature.primitiveTopologyListRestart) output_features |= osvgpu_output_list_restart;
+            } else if (node.sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_INDEX_TYPE_UINT8_FEATURES_KHR) {
                 index_type_uint8_requested = reinterpret_cast<
                     const VkPhysicalDeviceIndexTypeUint8FeaturesKHR &>(node).indexTypeUint8;
                 if (index_type_uint8_requested > VK_TRUE)
@@ -15596,6 +15615,12 @@ static VKAPI_ATTR VkResult VKAPI_CALL create_device(
             osvgpu_icd_debug("create_device: instance dependency not enabled, extension", i);
             return VK_ERROR_EXTENSION_NOT_PRESENT;
         }
+        if (!std::strcmp(extension, VK_EXT_PRIMITIVE_TOPOLOGY_LIST_RESTART_EXTENSION_NAME)) {
+            if (!physical_list_restart(physical)) return VK_ERROR_EXTENSION_NOT_PRESENT;
+            if (list_restart_extension_enabled) return VK_ERROR_INITIALIZATION_FAILED;
+            list_restart_extension_enabled = true;
+            continue;
+        }
         if (const uint32_t bit = index_type_uint8_extension_bit(extension)) {
             if (!physical_index_type_uint8(physical)) return VK_ERROR_EXTENSION_NOT_PRESENT;
             if (index_type_uint8_enabled & bit) return VK_ERROR_INITIALIZATION_FAILED;
@@ -15680,6 +15705,8 @@ static VKAPI_ATTR VkResult VKAPI_CALL create_device(
         return VK_ERROR_EXTENSION_NOT_PRESENT;
     if (timeline_feature_enabled && !timeline_extension_enabled)
         return VK_ERROR_EXTENSION_NOT_PRESENT;
+    if ((output_features & osvgpu_output_list_restart) && !list_restart_extension_enabled)
+        return VK_ERROR_FEATURE_NOT_PRESENT;
     if (index_type_uint8_requested && !index_type_uint8_enabled)
         return VK_ERROR_FEATURE_NOT_PRESENT;
     if (private_data_feature_requested && !private_data_enabled)
@@ -15871,7 +15898,11 @@ static VKAPI_ATTR void VKAPI_CALL get_features2(VkPhysicalDevice device, VkPhysi
             osvgpu_fill_draw_features(device, out->pNext);
             for (auto *node = static_cast<VkBaseOutStructure *>(out->pNext); node;
                  node = node->pNext) {
-                if (node->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_INDEX_TYPE_UINT8_FEATURES_KHR)
+                if (node->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRIMITIVE_TOPOLOGY_LIST_RESTART_FEATURES_EXT) {
+                    auto &feature = *reinterpret_cast<VkPhysicalDevicePrimitiveTopologyListRestartFeaturesEXT *>(node);
+                    feature.primitiveTopologyListRestart = physical_list_restart(device) ? VK_TRUE : VK_FALSE;
+                    feature.primitiveTopologyPatchListRestart = VK_FALSE;
+                } else if (node->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_INDEX_TYPE_UINT8_FEATURES_KHR)
                     reinterpret_cast<VkPhysicalDeviceIndexTypeUint8FeaturesKHR *>(node)->
                         indexTypeUint8 = physical_index_type_uint8(device) ? VK_TRUE : VK_FALSE;
             }

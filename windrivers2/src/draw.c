@@ -1182,7 +1182,8 @@ static int osvgpu_encode_c997_spirv_draw_internal(const struct osvgpu_spirv_grap
         const int restart = !!(output->flags & OSVGPU_SPIRV_OUTPUT_PRIMITIVE_RESTART);
         if (!raster || (output->flags & ~OSVGPU_SPIRV_OUTPUT_FLAGS_MASK) || output->reserved ||
             output->polygon_mode > OSVGPU_SPIRV_POLYGON_POINT ||
-            (restart && (!index || raster->topology == OSVGPU_SPIRV_TOPOLOGY_TRIANGLE_LIST)))
+            (restart && (!index || (!OSVGPU_INTERNAL_SPIRV_LIST_RESTART &&
+                raster->topology == OSVGPU_SPIRV_TOPOLOGY_TRIANGLE_LIST))))
             return OSVGPU_DRAW_INVALID;
         /* osvgpu_draw_validate checks the block before any method is written. */
         draw.blend = output->blend;
