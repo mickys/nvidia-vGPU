@@ -10,8 +10,14 @@
 
 int main(int argc, char **argv)
 {
+    const int timeline_mode = argc == 2 && !strcmp(argv[1], "--timeline");
     const int expect_disabled = argc == 2 && !strcmp(argv[1], "--disabled");
     VkInstanceCreateInfo instance_info = INIT(INSTANCE_CREATE_INFO);
+    const char *properties2 = VK_KHR_GET_PHYSICAL_DEVICE_PROPERTIES_2_EXTENSION_NAME;
+    if (timeline_mode) {
+        instance_info.enabledExtensionCount = 1;
+        instance_info.ppEnabledExtensionNames = &properties2;
+    }
     VkInstance instance;
     VK(vkCreateInstance(&instance_info, NULL, &instance));
     uint32_t count = 0;
@@ -34,6 +40,14 @@ int main(int argc, char **argv)
     VkDeviceCreateInfo device_info = INIT(DEVICE_CREATE_INFO);
     device_info.queueCreateInfoCount = 1;
     device_info.pQueueCreateInfos = &queue_info;
+    const char *timeline_extension = VK_KHR_TIMELINE_SEMAPHORE_EXTENSION_NAME;
+    VkPhysicalDeviceTimelineSemaphoreFeatures timeline_feature = INIT(PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES);
+    timeline_feature.timelineSemaphore = VK_TRUE;
+    if (timeline_mode) {
+        device_info.pNext = &timeline_feature;
+        device_info.enabledExtensionCount = 1;
+        device_info.ppEnabledExtensionNames = &timeline_extension;
+    }
     VkDevice device;
     VK(vkCreateDevice(physical, &device_info, NULL, &device));
     PFN_vkCreateComputePipelines create_compute = (PFN_vkCreateComputePipelines)
@@ -159,7 +173,8 @@ int main(int argc, char **argv)
          * cannot finish; each limit is covered alone above. */
         {64, 64, 64}, {65535, 0, 65535},
     };
-    for (size_t i = 0; i < sizeof(scenes) / sizeof(scenes[0]); ++i) {
+    const size_t scene_count = timeline_mode ? 1 : sizeof(scenes) / sizeof(scenes[0]);
+    for (size_t i = 0; i < scene_count; ++i) {
         const uint32_t *groups = scenes[i];
         void *mapping;
         VK(vkMapMemory(device, memory, 0, VK_WHOLE_SIZE, 0, &mapping));
@@ -202,8 +217,41 @@ int main(int argc, char **argv)
         submit.waitSemaphoreCount = 2;
         submit.pWaitSemaphores = semaphores;
         submit.pWaitDstStageMask = wait_stages;
-        const VkSubmitInfo batches[] = {signal, submit};
-        VK(vkQueueSubmit(queue, 2, batches, fence));
+        VkSemaphore gate = VK_NULL_HANDLE;
+        if (timeline_mode) {
+            VkSemaphoreTypeCreateInfo type = INIT(SEMAPHORE_TYPE_CREATE_INFO);
+            type.semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE;
+            VkSemaphoreCreateInfo gate_info = INIT(SEMAPHORE_CREATE_INFO);
+            gate_info.pNext = &type;
+            VK(vkCreateSemaphore(device, &gate_info, NULL, &gate));
+            VkSemaphore waits[] = {semaphores[0], semaphores[1], gate};
+            const VkPipelineStageFlags stages[] = {
+                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT,
+                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT
+            };
+            uint64_t values[] = {0, 0, 5};
+            VkTimelineSemaphoreSubmitInfo timeline = INIT(TIMELINE_SEMAPHORE_SUBMIT_INFO);
+            timeline.waitSemaphoreValueCount = 3;
+            timeline.pWaitSemaphoreValues = values;
+            submit.pNext = &timeline;
+            submit.waitSemaphoreCount = 3;
+            submit.pWaitSemaphores = waits;
+            submit.pWaitDstStageMask = stages;
+            const VkSubmitInfo batches[] = {signal, submit};
+            VK(vkQueueSubmit(queue, 2, batches, fence));
+            CHECK(vkGetFenceStatus(device, fence) == VK_NOT_READY);
+            values[2] = UINT64_MAX;
+            PFN_vkSignalSemaphoreKHR signal_host =
+                (PFN_vkSignalSemaphoreKHR)vkGetDeviceProcAddr(device, "vkSignalSemaphoreKHR");
+            CHECK(signal_host);
+            VkSemaphoreSignalInfo release = INIT(SEMAPHORE_SIGNAL_INFO);
+            release.semaphore = gate;
+            release.value = 5;
+            VK(signal_host(device, &release));
+        } else {
+            const VkSubmitInfo batches[] = {signal, submit};
+            VK(vkQueueSubmit(queue, 2, batches, fence));
+        }
         VK(vkWaitForFences(device, 1, &fence, VK_TRUE, UINT64_C(5000000000)));
         VK(vkMapMemory(device, memory, 0, VK_WHOLE_SIZE, 0, &mapping));
         const VkDeviceSize store = bind_offset + view_offset + 12;
@@ -221,6 +269,7 @@ int main(int argc, char **argv)
         printf("COMPUTE_READBACK=PASS groups=%u,%u,%u bytes=%llu writes=%d\n",
             groups[0], groups[1], groups[2], (unsigned long long)memory_info.allocationSize, writes);
         vkUnmapMemory(device, memory);
+        if (gate) vkDestroySemaphore(device, gate, NULL);
         vkDestroySemaphore(device, semaphores[1], NULL);
         vkDestroySemaphore(device, semaphores[0], NULL);
         vkDestroyFence(device, fence, NULL);
@@ -235,5 +284,6 @@ int main(int argc, char **argv)
     vkDestroyDescriptorSetLayout(device, set_layout, NULL);
     vkDestroyDevice(device, NULL);
     vkDestroyInstance(instance, NULL);
+    if (timeline_mode) puts("PASS timeline deferred descriptor-backed compute");
     return 0;
 }

@@ -590,20 +590,18 @@ struct osvgpu_submission_resource {
     void *object;
     bool image, event;
 };
-#ifdef OSVGPU_WDDM_FIXTURE
 struct osvgpu_submission_timeline_values {
     osvgpu_submission_timeline_values *next;
     uint32_t batch_index;
     uint32_t wait_count, signal_count;
     uint64_t *wait_values, *signal_values;
 };
-#endif
 // Event states in queue order while a submission is checked
 // (vulkan/events_queries.inc).
 struct osvgpu_submission_event {
     osvgpu_submission_event *next;
     VkEvent event;
-    bool signaled;
+    bool signaled, changes_state;
 #ifdef OSVGPU_WDDM_FIXTURE
     osvgpu_event_signal signal;
     const osvgpu_dependency2 *dependency2;
@@ -653,11 +651,10 @@ struct osvgpu_submission {
     uint64_t occlusion_samples;
     VkFence fence;
     osvgpu_submission_events events;
-#ifdef OSVGPU_WDDM_FIXTURE
     osvgpu_submission_timeline_values *timeline_values;
     osvgpu_submission *timeline_next;
+    VkDevice timeline_queue_owner;
     uint32_t timeline_cursor;
-#endif
 };
 struct osvgpu_transfer_owner {
     osvgpu_wddm_probe_state backend;
@@ -1124,9 +1121,13 @@ struct VkDevice_T {
     bool buffer_marker_enabled;
 #ifdef OSVGPU_WDDM_FIXTURE
     HANDLE event_wait_entered;
+#endif
     osvgpu_submission *timeline_head, *timeline_tail;
     bool timeline_progressing;
     bool timeline_progress_requested;
+#ifndef OSVGPU_WDDM_FIXTURE
+    HANDLE timeline_worker;
+    bool timeline_worker_stop;
 #endif
 };
 // What a recorder may use. Only the recording fixture enables these features;
@@ -4114,10 +4115,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL enumerate_base_device_extensions(
     if (!count) return VK_ERROR_INITIALIZATION_FAILED;
     if (layer) return VK_ERROR_LAYER_NOT_PRESENT;
     if (!physical) return VK_ERROR_INITIALIZATION_FAILED;
-    constexpr uint32_t base_extension_count = 12
-#ifdef OSVGPU_WDDM_FIXTURE
-        + 1
-#endif
+    constexpr uint32_t base_extension_count = 13
 #ifdef OSVGPU_DYNAMIC_STATE_FIXTURE
         + 3
 #endif
@@ -4132,9 +4130,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL enumerate_base_device_extensions(
         VK_KHR_MAINTENANCE3_SPEC_VERSION,
         VK_EXT_MEMORY_PRIORITY_SPEC_VERSION,
         VK_EXT_PAGEABLE_DEVICE_LOCAL_MEMORY_SPEC_VERSION, VK_AMD_BUFFER_MARKER_SPEC_VERSION
-#ifdef OSVGPU_WDDM_FIXTURE
         , VK_KHR_TIMELINE_SEMAPHORE_SPEC_VERSION
-#endif
 #ifdef OSVGPU_DYNAMIC_STATE_FIXTURE
         , VK_EXT_EXTENDED_DYNAMIC_STATE_SPEC_VERSION,
         VK_EXT_EXTENDED_DYNAMIC_STATE_2_SPEC_VERSION,
@@ -4153,9 +4149,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL enumerate_base_device_extensions(
         VK_EXT_MEMORY_PRIORITY_EXTENSION_NAME,
         VK_EXT_PAGEABLE_DEVICE_LOCAL_MEMORY_EXTENSION_NAME,
         VK_AMD_BUFFER_MARKER_EXTENSION_NAME
-#ifdef OSVGPU_WDDM_FIXTURE
         , VK_KHR_TIMELINE_SEMAPHORE_EXTENSION_NAME
-#endif
 #ifdef OSVGPU_DYNAMIC_STATE_FIXTURE
         , VK_EXT_EXTENDED_DYNAMIC_STATE_EXTENSION_NAME,
         VK_EXT_EXTENDED_DYNAMIC_STATE_2_EXTENSION_NAME,
@@ -4472,6 +4466,8 @@ static VKAPI_ATTR VkResult VKAPI_CALL wait_for_fences(VkDevice device,
     }
 }
 
+#include "vulkan/create_chain.inc"
+
 static VKAPI_ATTR VkResult VKAPI_CALL create_semaphore(VkDevice device,
     const VkSemaphoreCreateInfo *info, const VkAllocationCallbacks *allocator,
     VkSemaphore *out)
@@ -4483,25 +4479,20 @@ static VKAPI_ATTR VkResult VKAPI_CALL create_semaphore(VkDevice device,
         return VK_ERROR_INITIALIZATION_FAILED;
     bool timeline = false;
     uint64_t initial_value = 0;
-    if (info->pNext) {
-#ifdef OSVGPU_WDDM_FIXTURE
-        const auto *type = static_cast<const VkSemaphoreTypeCreateInfo *>(info->pNext);
-        if (type->sType != VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO ||
-            type->pNext || (type->semaphoreType != VK_SEMAPHORE_TYPE_BINARY &&
-            type->semaphoreType != VK_SEMAPHORE_TYPE_TIMELINE))
+    const auto chain_result = walk_create_info_chain(info->pNext, [&](const VkBaseInStructure &node) {
+        if (node.sType != VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO) return VK_SUCCESS;
+        if (!device->timeline_semaphore_extension_enabled) return VK_ERROR_EXTENSION_NOT_PRESENT;
+        const auto &type = reinterpret_cast<const VkSemaphoreTypeCreateInfo &>(node);
+        if (type.semaphoreType != VK_SEMAPHORE_TYPE_BINARY &&
+            type.semaphoreType != VK_SEMAPHORE_TYPE_TIMELINE)
             return VK_ERROR_INITIALIZATION_FAILED;
-        timeline = type->semaphoreType == VK_SEMAPHORE_TYPE_TIMELINE;
-        initial_value = type->initialValue;
-        if (!device->timeline_semaphore_extension_enabled)
-            return VK_ERROR_EXTENSION_NOT_PRESENT;
+        timeline = type.semaphoreType == VK_SEMAPHORE_TYPE_TIMELINE;
+        initial_value = type.initialValue;
         if (timeline && !device->timeline_semaphore_enabled)
             return VK_ERROR_FEATURE_NOT_PRESENT;
-        if (!timeline && initial_value)
-            return VK_ERROR_VALIDATION_FAILED;
-#else
-        return VK_ERROR_INITIALIZATION_FAILED;
-#endif
-    }
+        return !timeline && initial_value ? VK_ERROR_VALIDATION_FAILED : VK_SUCCESS;
+    });
+    if (chain_result != VK_SUCCESS) return chain_result;
     auto *semaphore = allocate_vulkan_object<VkSemaphore_T>(allocator,
         VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
     if (!semaphore) return VK_ERROR_OUT_OF_HOST_MEMORY;
@@ -4517,8 +4508,6 @@ static VKAPI_ATTR VkResult VKAPI_CALL create_semaphore(VkDevice device,
     *out = semaphore;
     return VK_SUCCESS;
 }
-
-#ifdef OSVGPU_WDDM_FIXTURE
 static VKAPI_ATTR VkResult VKAPI_CALL get_semaphore_counter_value(
     VkDevice device, VkSemaphore semaphore, uint64_t *value)
 {
@@ -4544,11 +4533,9 @@ static VkResult validate_recorded_stream(VkDevice device, osvgpu_submission &sub
     VkCommandBuffer buffer);
 static VkResult pin_recorded_stream_resources(osvgpu_submission &submission,
     VkCommandBuffer buffer);
-#ifdef OSVGPU_WDDM_FIXTURE
 static void retry_device_image_destroys(VkDevice device);
 static void retry_device_event_destroys(VkDevice device);
 static void finish_timeline_progress(VkDevice device);
-#endif
 
 static VKAPI_ATTR VkResult VKAPI_CALL signal_semaphore(
     VkDevice device, const VkSemaphoreSignalInfo *info)
@@ -4575,13 +4562,18 @@ static VKAPI_ATTR VkResult VKAPI_CALL signal_semaphore(
         ReleaseSRWLockExclusive(&device->sync_lock);
         return VK_ERROR_VALIDATION_FAILED;
     }
-    const bool owns_timeline_progress = !device->queue_busy &&
-        !device->timeline_progressing;
     found->value = info->value;
+#ifdef OSVGPU_WDDM_FIXTURE
+    const bool owns_timeline_progress = !device->queue_busy && !device->timeline_progressing;
     progress_timeline_queue(device);
+#else
+    device->timeline_progress_requested = true;
+#endif
     WakeAllConditionVariable(&device->sync_changed);
     const VkResult result = device->lost ? VK_ERROR_DEVICE_LOST : VK_SUCCESS;
+#ifdef OSVGPU_WDDM_FIXTURE
     if (owns_timeline_progress) finish_timeline_progress(device);
+#endif
     ReleaseSRWLockExclusive(&device->sync_lock);
     return result;
 }
@@ -4677,7 +4669,6 @@ static VKAPI_ATTR VkResult VKAPI_CALL wait_semaphores(VkDevice device,
         }
     }
 }
-#endif
 
 static VKAPI_ATTR void VKAPI_CALL destroy_semaphore(VkDevice device,
     VkSemaphore semaphore, const VkAllocationCallbacks *)
@@ -4686,9 +4677,7 @@ static VKAPI_ATTR void VKAPI_CALL destroy_semaphore(VkDevice device,
     AcquireSRWLockExclusive(&device->sync_lock);
     VkSemaphore found = find_semaphore(device, semaphore);
     if (!found || found->reservation
-#ifdef OSVGPU_WDDM_FIXTURE
         || timeline_semaphore_pending(device, found)
-#endif
         ) {
         ReleaseSRWLockExclusive(&device->sync_lock);
         return;
@@ -4740,7 +4729,6 @@ static bool valid_shader_module_allocator(const VkAllocationCallbacks *allocator
 // Largest accepted |mipLodBias|; the Vulkan required limit.
 static constexpr float osvgpu_max_sampler_lod_bias = 2.0f;
 
-#include "vulkan/create_chain.inc"
 #ifndef OSVGPU_RECORDING_FIXTURE
 #include "vulkan/core11_optional_features.inc"
 #endif
@@ -5447,7 +5435,6 @@ static VKAPI_ATTR void VKAPI_CALL destroy_event(VkDevice device, VkEvent event,
     free_vulkan_object(found, found->allocator);
 }
 
-#ifdef OSVGPU_WDDM_FIXTURE
 static void retry_device_event_destroys(VkDevice device)
 {
     VkEvent retired = VK_NULL_HANDLE;
@@ -5470,11 +5457,12 @@ static void retry_device_event_destroys(VkDevice device)
         event->next = VK_NULL_HANDLE;
         debug_utils_clear_object_metadata(device, VK_OBJECT_TYPE_EVENT,
             debug_utils_handle_key(event));
+#ifdef OSVGPU_WDDM_FIXTURE
         release_dependency2(event->dependency2);
+#endif
         free_vulkan_object(event, event->allocator);
     }
 }
-#endif
 
 static VkPipelineCache find_pipeline_cache(VkDevice device, VkPipelineCache cache)
 {
@@ -5915,10 +5903,7 @@ static bool wddm_wait_stage_mask_valid(VkDevice device, VkPipelineStageFlags sta
     if (stages && !rest) return true;
     return wait_scope_valid(rest, compute_enabled(device), graphics_enabled(device));
 }
-
-#ifdef OSVGPU_WDDM_FIXTURE
 static void release_timeline_submit_values(osvgpu_submission &submission);
-#endif
 
 static void release_submit_reservations(osvgpu_submission &submission)
 {
@@ -5928,11 +5913,8 @@ static void release_submit_reservations(osvgpu_submission &submission)
         entry->semaphore->reservation = nullptr;
         std::free(entry);
     }
-#ifdef OSVGPU_WDDM_FIXTURE
     release_timeline_submit_values(submission);
-#endif
 }
-
 #ifdef OSVGPU_WDDM_FIXTURE
 static int fixture_timeline_snapshot_allocations_before_failure = -1;
 static int fixture_timeline_live_arrays = 0;
@@ -5961,6 +5943,10 @@ extern "C" void osvgpu_vulkan_fixture_fail_timeline_snapshot_allocation_after(in
     fixture_timeline_snapshot_allocations_before_failure = count;
 }
 
+#else
+static void free_timeline_array(void *p) { std::free(p); }
+#endif
+
 static void release_timeline_submit_values(osvgpu_submission &submission)
 {
     while (submission.timeline_values) {
@@ -5974,12 +5960,16 @@ static void release_timeline_submit_values(osvgpu_submission &submission)
 
 static void *allocate_timeline_submit_values(size_t bytes)
 {
+#ifndef OSVGPU_WDDM_FIXTURE
+    return std::malloc(bytes);
+#else
     if (fixture_timeline_snapshot_allocations_before_failure == 0) return nullptr;
     if (fixture_timeline_snapshot_allocations_before_failure > 0)
         --fixture_timeline_snapshot_allocations_before_failure;
     void *p = std::malloc(bytes);
     if (p) ++fixture_timeline_live_arrays;
     return p;
+#endif
 }
 
 static VkResult snapshot_timeline_submit_values(VkDevice device,
@@ -6053,9 +6043,11 @@ static VkResult snapshot_timeline_submit_values(VkDevice device,
                 timeline_info->pSignalSemaphoreValues[i] : 0;
         }
     }
+#ifdef OSVGPU_WDDM_FIXTURE
     if (fixture_timeline_observer)
         fixture_timeline_observer(snapshot->wait_values, snapshot->wait_count,
             snapshot->signal_values, snapshot->signal_count);
+#endif
     snapshot->next = submission.timeline_values;
     submission.timeline_values = snapshot;
     // Queue execution may outlive the caller once timeline waits are deferred.
@@ -6122,6 +6114,7 @@ static void retire_timeline_front(VkDevice device, bool completed)
     WakeAllConditionVariable(&device->sync_changed);
 }
 
+#ifdef OSVGPU_WDDM_FIXTURE
 static bool timeline_fifo_submit(VkDevice device, uint32_t count, const VkSubmitInfo *submits)
 {
     if (!device->timeline_semaphore_enabled) return false;
@@ -6166,6 +6159,8 @@ static bool timeline_deferred_stream_supported(VkCommandBuffer buffer)
     }
     return true;
 }
+
+#endif
 
 static uint64_t timeline_predecessor_limit(const osvgpu_submission &entry, uint32_t batch_limit,
     VkSemaphore semaphore, uint64_t value)
@@ -6212,10 +6207,12 @@ static VkResult enqueue_timeline_submit(VkDevice device, uint32_t count,
         return VK_ERROR_INITIALIZATION_FAILED;
     auto *entry = new (std::nothrow) osvgpu_submission{};
     if (!entry) return VK_ERROR_OUT_OF_HOST_MEMORY;
+    entry->timeline_queue_owner = device;
     VkResult result = entry->inputs.copy(count, submits);
     for (uint32_t i = 0; result == VK_SUCCESS && i < count; ++i) {
         const auto &batch = entry->inputs.batches[i];
         result = snapshot_timeline_submit_values(device, *entry, i, true);
+        entry->inputs.batches[i].pNext = nullptr;
         if (result != VK_SUCCESS) break;
         const auto *values = timeline_batch_values(*entry, i);
         for (uint32_t j = 0; j < batch.waitSemaphoreCount; ++j)
@@ -6255,7 +6252,9 @@ static VkResult enqueue_timeline_submit(VkDevice device, uint32_t count,
                 buffer->pool->owner != device || !buffer->pool->live ||
                 buffer->level != VK_COMMAND_BUFFER_LEVEL_PRIMARY ||
                 buffer->state != osvgpu_command_state::executable ||
+#ifdef OSVGPU_WDDM_FIXTURE
                 !timeline_deferred_stream_supported(buffer) ||
+#endif
                 ((buffer->usage & VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT) &&
                     buffer->submitted_once)) {
                 result = VK_ERROR_INITIALIZATION_FAILED;
@@ -6292,10 +6291,14 @@ static VkResult enqueue_timeline_submit(VkDevice device, uint32_t count,
     if (device->timeline_tail) device->timeline_tail->timeline_next = entry;
     else device->timeline_head = entry;
     device->timeline_tail = entry;
+#ifdef OSVGPU_WDDM_FIXTURE
     progress_timeline_queue(device);
+#else
+    device->timeline_progress_requested = true;
+    WakeAllConditionVariable(&device->sync_changed);
+#endif
     return device->lost ? VK_ERROR_DEVICE_LOST : VK_SUCCESS;
 }
-#endif
 
 #ifdef OSVGPU_WDDM_FIXTURE
 static int fixture_semaphore_allocations_before_failure = -1;
@@ -6341,9 +6344,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL queue_wait_idle(VkQueue queue)
     VkDevice device = queue->owner;
     AcquireSRWLockExclusive(&device->sync_lock);
     while ((device->queue_busy
-#ifdef OSVGPU_WDDM_FIXTURE
         || device->timeline_head
-#endif
         ) && !device->lost) {
         if (!SleepConditionVariableSRW(&device->sync_changed,
                 &device->sync_lock, INFINITE, 0)) {
@@ -10166,7 +10167,6 @@ static VKAPI_ATTR void VKAPI_CALL destroy_image(VkDevice device, VkImage image,
     finish_destroy_image(device, image);
 }
 
-#ifdef OSVGPU_WDDM_FIXTURE
 static void retry_device_image_destroys(VkDevice device)
 {
     VkImage candidates = VK_NULL_HANDLE;
@@ -10186,7 +10186,6 @@ static void retry_device_image_destroys(VkDevice device)
         finish_destroy_image(device, image);
     }
 }
-#endif
 
 static VKAPI_ATTR VkResult VKAPI_CALL create_command_pool(VkDevice device,
     const VkCommandPoolCreateInfo *info, const VkAllocationCallbacks *allocator,
@@ -13837,6 +13836,19 @@ static osvgpu_submission_layout *submission_layout(osvgpu_submission &submission
     if (!entry) return nullptr;
     entry->image = image;
     entry->layout = image->layout;
+    // Enqueue validates under sync_lock. A prior queued transition may still
+    // be waiting on its semaphore, and will precede this entry on the queue.
+    if (auto device = submission.timeline_queue_owner) {
+        for (auto *prior = device->timeline_head; prior && prior != &submission;
+             prior = prior->timeline_next) {
+            for (auto *layout = prior->layouts; layout; layout = layout->next) {
+                if (layout->image == image) {
+                    entry->layout = layout->layout;
+                    break;
+                }
+            }
+        }
+    }
     entry->next = submission.layouts;
     submission.layouts = entry;
     return entry;
@@ -14144,8 +14156,6 @@ static VkResult pin_recorded_stream_resources(osvgpu_submission &submission,
     }
     return VK_SUCCESS;
 }
-
-#ifdef OSVGPU_WDDM_FIXTURE
 // Called with sync_lock held. Keep execution outside the lock so callbacks and
 // WDDM waits cannot run while semaphore state is locked. Batch staging is also
 // delayed until its timeline waits are satisfied.
@@ -14251,6 +14261,22 @@ static void finish_timeline_progress(VkDevice device)
         WakeAllConditionVariable(&device->sync_changed);
         return;
     }
+}
+
+#ifndef OSVGPU_WDDM_FIXTURE
+static DWORD WINAPI timeline_worker_main(void *argument)
+{
+    auto device = static_cast<VkDevice>(argument);
+    AcquireSRWLockExclusive(&device->sync_lock);
+    while (!device->timeline_worker_stop) {
+        while (!device->timeline_worker_stop && !device->timeline_progress_requested)
+            SleepConditionVariableSRW(&device->sync_changed, &device->sync_lock, INFINITE, 0);
+        if (device->timeline_worker_stop) break;
+        progress_timeline_queue(device);
+        if (device->timeline_progressing) finish_timeline_progress(device);
+    }
+    ReleaseSRWLockExclusive(&device->sync_lock);
+    return 0;
 }
 #endif
 
@@ -14770,14 +14796,12 @@ VkResult osvgpu_submit_inputs::copy(uint32_t count, const VkSubmitInfo *source)
         const VkDeviceGroupSubmitInfo *group = nullptr;
         const VkResult chain_result = walk_create_info_chain(src.pNext,
             [&](const VkBaseInStructure &node) {
-#ifdef OSVGPU_WDDM_FIXTURE
                 if (node.sType == VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO) {
                     if (osvgpu_device_api_version < VK_API_VERSION_1_1 && node.pNext)
                         return VK_ERROR_INITIALIZATION_FAILED;
                     timeline_present = true;
                     return VK_SUCCESS;
                 }
-#endif
                 if (osvgpu_device_api_version >= VK_API_VERSION_1_1) {
                     if (node.sType == VK_STRUCTURE_TYPE_DEVICE_GROUP_SUBMIT_INFO) {
                         group = &reinterpret_cast<const VkDeviceGroupSubmitInfo &>(node);
@@ -14829,7 +14853,13 @@ static VKAPI_ATTR VkResult VKAPI_CALL queue_submit(VkQueue queue, uint32_t count
         ReleaseSRWLockExclusive(&device->sync_lock);
         return VK_ERROR_DEVICE_LOST;
     }
-#ifdef OSVGPU_WDDM_FIXTURE
+#ifndef OSVGPU_WDDM_FIXTURE
+    if (device->timeline_semaphore_enabled) {
+        const VkResult result = enqueue_timeline_submit(device, count, submits, fence);
+        ReleaseSRWLockExclusive(&device->sync_lock);
+        return result;
+    }
+#else
     if (!count && !fence && device->timeline_head) {
         ReleaseSRWLockExclusive(&device->sync_lock);
         return VK_SUCCESS;
@@ -15188,12 +15218,20 @@ static VKAPI_ATTR void VKAPI_CALL destroy_device(VkDevice device,
     device->memory_tearing_down = true;
     while (compute_tiles_enabled(device) && device->queue_busy)
         SleepConditionVariableSRW(&device->sync_changed, &device->sync_lock, INFINITE, 0);
-#ifdef OSVGPU_WDDM_FIXTURE
+#ifndef OSVGPU_WDDM_FIXTURE
+    if (device->timeline_worker) {
+        device->timeline_worker_stop = true;
+        WakeAllConditionVariable(&device->sync_changed);
+        ReleaseSRWLockExclusive(&device->sync_lock);
+        WaitForSingleObject(device->timeline_worker, INFINITE);
+        CloseHandle(device->timeline_worker);
+        AcquireSRWLockExclusive(&device->sync_lock);
+    }
+#endif
     while (device->timeline_progressing)
         SleepConditionVariableSRW(&device->sync_changed, &device->sync_lock,
             INFINITE, 0);
     while (device->timeline_head) retire_timeline_front(device, false);
-#endif
     while (device->memory_operations_in_flight)
         SleepConditionVariableSRW(&device->sync_changed, &device->sync_lock,
             INFINITE, 0);
@@ -15413,11 +15451,9 @@ static VKAPI_ATTR VkResult VKAPI_CALL create_device(
     bool buffer_marker_enabled = false;
     bool memory_priority_feature_requested = false;
     bool pageable_memory_feature_requested = false;
-#ifdef OSVGPU_WDDM_FIXTURE
     bool timeline_extension_enabled = false;
     bool timeline_feature_present = false;
     bool timeline_feature_enabled = false;
-#endif
     // VkDevicePrivateDataCreateInfo may appear more than once, and the sum of
     // the requested slots is reserved. The sum is 64 bits wide so that large
     // requests cannot wrap around to a small one.
@@ -15504,7 +15540,6 @@ static VKAPI_ATTR VkResult VKAPI_CALL create_device(
                     restriction_features);
                 if (restriction != VK_SUCCESS) return restriction;
             }
-#ifdef OSVGPU_WDDM_FIXTURE
             if (node.sType ==
                     VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES) {
                 if (timeline_feature_present) return VK_ERROR_FEATURE_NOT_PRESENT;
@@ -15516,7 +15551,6 @@ static VKAPI_ATTR VkResult VKAPI_CALL create_device(
                     timeline.timelineSemaphore != VK_FALSE)
                     return VK_ERROR_FEATURE_NOT_PRESENT;
             }
-#endif
             return VK_SUCCESS;
         });
     if (chain_result != VK_SUCCESS) return chain_result;
@@ -15568,10 +15602,8 @@ static VKAPI_ATTR VkResult VKAPI_CALL create_device(
             enabled = &host_image_copy_enabled;
         else if (!std::strcmp(extension, VK_EXT_TOOLING_INFO_EXTENSION_NAME))
             enabled = &tooling_info_enabled;
-#ifdef OSVGPU_WDDM_FIXTURE
         else if (!std::strcmp(extension, VK_KHR_TIMELINE_SEMAPHORE_EXTENSION_NAME))
             enabled = &timeline_extension_enabled;
-#endif
         else if (!std::strcmp(extension, VK_KHR_DESCRIPTOR_UPDATE_TEMPLATE_EXTENSION_NAME))
             enabled = &descriptor_update_template_enabled;
         else if (!std::strcmp(extension, VK_EXT_HOST_QUERY_RESET_EXTENSION_NAME) &&
@@ -15618,12 +15650,10 @@ static VKAPI_ATTR VkResult VKAPI_CALL create_device(
         if (*enabled) return VK_ERROR_INITIALIZATION_FAILED;
         *enabled = true;
     }
-#ifdef OSVGPU_WDDM_FIXTURE
     if (timeline_feature_present && !timeline_extension_enabled)
         return VK_ERROR_EXTENSION_NOT_PRESENT;
     if (timeline_feature_enabled && !timeline_extension_enabled)
         return VK_ERROR_EXTENSION_NOT_PRESENT;
-#endif
     if (private_data_feature_requested && !private_data_enabled)
         return VK_ERROR_FEATURE_NOT_PRESENT;
     if (host_query_reset_feature_requested && !host_query_reset_enabled)
@@ -15733,10 +15763,8 @@ static VKAPI_ATTR VkResult VKAPI_CALL create_device(
     device->copy_commands2_enabled = copy_commands2_enabled;
     device->host_image_copy_enabled = host_image_copy_enabled;
     device->host_image_copy_feature = host_image_copy_feature;
-#ifdef OSVGPU_WDDM_FIXTURE
     device->timeline_semaphore_extension_enabled = timeline_extension_enabled;
     device->timeline_semaphore_enabled = timeline_extension_enabled && timeline_feature_enabled;
-#endif
     device->device_memory_requirements_fixture_enabled =
         memory_requirements2_enabled && maintenance1_enabled;
     device->descriptor_update_template_enabled = descriptor_update_template_enabled;
@@ -15779,6 +15807,15 @@ static VKAPI_ATTR VkResult VKAPI_CALL create_device(
         destroy_device(device, allocator);
         return VK_ERROR_OUT_OF_HOST_MEMORY;
     }
+#ifndef OSVGPU_WDDM_FIXTURE
+    if (device->timeline_semaphore_enabled) {
+        device->timeline_worker = CreateThread(nullptr, 0, timeline_worker_main, device, 0, nullptr);
+        if (!device->timeline_worker) {
+            destroy_device(device, allocator);
+            return VK_ERROR_OUT_OF_HOST_MEMORY;
+        }
+    }
+#endif
     *out = device;
 #else
     (void)physical; (void)info; (void)allocator;
@@ -15822,7 +15859,7 @@ static VKAPI_ATTR void VKAPI_CALL get_features2(VkPhysicalDevice device, VkPhysi
             physical_host_image_copy_supported(device))
             reinterpret_cast<VkPhysicalDeviceHostImageCopyFeaturesEXT *>(chain)->hostImageCopy =
                 VK_TRUE;
-#ifdef OSVGPU_WDDM_FIXTURE
+#ifdef _WIN32
     for (auto *chain = static_cast<VkBaseOutStructure *>(out->pNext); chain;
          chain = chain->pNext) {
 #ifdef OSVGPU_RECORDING_FIXTURE
@@ -15833,7 +15870,12 @@ static VKAPI_ATTR void VKAPI_CALL get_features2(VkPhysicalDevice device, VkPhysi
 #endif
         if (chain->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES) {
             auto *timeline = reinterpret_cast<VkPhysicalDeviceTimelineSemaphoreFeatures *>(chain);
-            timeline->timelineSemaphore = VK_TRUE;
+#ifdef OSVGPU_WDDM_FIXTURE
+            timeline->timelineSemaphore = owns_physical(device) ? VK_TRUE : VK_FALSE;
+#else
+            timeline->timelineSemaphore = owns_physical(device) && device->instance->properties2_enabled
+                ? VK_TRUE : VK_FALSE;
+#endif
         } else if (chain->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SYNCHRONIZATION_2_FEATURES) {
             auto *sync2 = reinterpret_cast<VkPhysicalDeviceSynchronization2Features *>(chain);
             sync2->synchronization2 = VK_FALSE;
@@ -15911,6 +15953,12 @@ static VKAPI_ATTR void VKAPI_CALL get_properties2(VkPhysicalDevice device, VkPhy
         if (osvgpu_draw_property_query(device, chain)) continue;
 #ifdef _WIN32
         output_report_property(device, chain); // vulkan/output_state.inc
+        if (chain->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_PROPERTIES &&
+            device->instance->properties2_enabled) {
+            auto *timeline = reinterpret_cast<VkPhysicalDeviceTimelineSemaphoreProperties *>(chain);
+            timeline->maxTimelineSemaphoreValueDifference = UINT64_MAX;
+            continue;
+        }
 #endif
         if (chain->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_3_PROPERTIES) {
             auto *maintenance = reinterpret_cast<VkPhysicalDeviceMaintenance3Properties *>(chain);
@@ -16413,7 +16461,6 @@ static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL get_device_proc_addr(
         return reinterpret_cast<PFN_vkVoidFunction>(create_semaphore);
     if (!std::strcmp(name, "vkDestroySemaphore"))
         return reinterpret_cast<PFN_vkVoidFunction>(destroy_semaphore);
-#ifdef OSVGPU_WDDM_FIXTURE
     if (device->timeline_semaphore_extension_enabled) {
         if (!std::strcmp(name, "vkGetSemaphoreCounterValueKHR"))
             return reinterpret_cast<PFN_vkVoidFunction>(get_semaphore_counter_value);
@@ -16422,7 +16469,6 @@ static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL get_device_proc_addr(
         if (!std::strcmp(name, "vkWaitSemaphoresKHR"))
             return reinterpret_cast<PFN_vkVoidFunction>(wait_semaphores);
     }
-#endif
     if (!std::strcmp(name, "vkCreateShaderModule"))
         return reinterpret_cast<PFN_vkVoidFunction>(create_shader_module);
     if (!std::strcmp(name, "vkCreateSampler"))
@@ -16856,11 +16902,11 @@ vk_icdGetInstanceProcAddr(VkInstance instance, const char *name)
     PROC(vkWaitForFences, wait_for_fences);
     PROC(vkCreateSemaphore, create_semaphore);
     PROC(vkDestroySemaphore, destroy_semaphore);
-#ifdef OSVGPU_WDDM_FIXTURE
-    PROC(vkGetSemaphoreCounterValueKHR, get_semaphore_counter_value);
-    PROC(vkSignalSemaphoreKHR, signal_semaphore);
-    PROC(vkWaitSemaphoresKHR, wait_semaphores);
-#endif
+    if (instance->properties2_enabled) {
+        PROC(vkGetSemaphoreCounterValueKHR, get_semaphore_counter_value);
+        PROC(vkSignalSemaphoreKHR, signal_semaphore);
+        PROC(vkWaitSemaphoresKHR, wait_semaphores);
+    }
     PROC(vkCreateShaderModule, create_shader_module);
     PROC(vkDestroyShaderModule, destroy_shader_module);
     PROC(vkCreateSampler, create_sampler);

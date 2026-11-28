@@ -192,6 +192,21 @@ static osvgpu_submission_event *plan_event(VkDevice device,
     item->signal = event->signal;
     item->dependency2 = event->dependency2;
 #endif
+    // Only event mutations affect later submissions. A prior wait stores a
+    // validation snapshot but does not change the event.
+    if (submission.timeline_queue_owner) {
+        for (auto *prior = device->timeline_head; prior; prior = prior->timeline_next) {
+            for (auto *state = prior->events.head; state; state = state->next) {
+                if (state->event != event || !state->changes_state) continue;
+                item->signaled = state->signaled;
+#ifdef OSVGPU_WDDM_FIXTURE
+                item->signal = state->signal;
+                item->dependency2 = state->dependency2;
+#endif
+                break;
+            }
+        }
+    }
     item->next = submission.events.head;
     submission.events.head = item;
     return item;
@@ -241,6 +256,7 @@ static VkResult validate_event_command(VkDevice device,
     }
 #endif
     plan->signaled = command.type == osvgpu_recorded_command_type::set_event;
+    plan->changes_state = true;
     return VK_SUCCESS;
 }
 

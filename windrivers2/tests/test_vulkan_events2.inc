@@ -1561,7 +1561,7 @@ void event2_deferred_lifetime()
 }
 
 // A timeline submission is validated when it is queued, before the work ahead of
-// it has run. The wait is checked again when it runs.
+// it has run. Use the queued signal to validate its wait dependency.
 void event2_timeline_recheck(bool signal_changes_ahead)
 {
     Device device(profile::graphics, nullptr, VK_KHR_MAINTENANCE_1_EXTENSION_NAME,
@@ -1586,12 +1586,13 @@ void event2_timeline_recheck(bool signal_changes_ahead)
     CHECK(set2_command, device.EndCommandBuffer(ahead) == VK_SUCCESS);
     CHECK(wait2_command, timeline.submit_blocked(ahead) == VK_SUCCESS);
 
+    VkCommandBuffer later_wait = VK_NULL_HANDLE;
     if (!signal_changes_ahead) {
-        // Known limitation, shared with vkCmdWaitEvents: a signal made by queued
-        // work that has not run is not seen, so valid work is refused.
-        CHECK(wait2_command, SUBMIT(wait2_command, [&](VkCommandBuffer cb) {
-            wait2(cb, later, one);
-        }) == VK_ERROR_INITIALIZATION_FAILED);
+        // Keep the queued wait alive until the predecessor releases it.
+        later_wait = device.begin();
+        wait2(later_wait, later, one);
+        CHECK(wait2_command, device.EndCommandBuffer(later_wait) == VK_SUCCESS);
+        CHECK(wait2_command, device.submit(later_wait) == VK_SUCCESS);
     }
     VkCommandBuffer behind = device.begin();
     const VkBufferCopy region{0, 0, 256};
@@ -1599,20 +1600,22 @@ void event2_timeline_recheck(bool signal_changes_ahead)
     device.CmdCopyBuffer(behind, from.handle, to.handle, 1, &region);
     CHECK(wait2_command, device.EndCommandBuffer(behind) == VK_SUCCESS);
     const unsigned renders = fixture::renders;
-    // Accepted: the event now holds the dependency the wait names.
-    CHECK(wait2_command, device.submit(behind) == VK_SUCCESS &&
-        fixture::renders == renders);
+    // The replacement dependency is already known at submit time.
+    const VkResult submitted = device.submit(behind);
+    CHECK(wait2_command, submitted == (signal_changes_ahead ?
+        VK_ERROR_INITIALIZATION_FAILED : VK_SUCCESS) && fixture::renders == renders);
     timeline.open();
     const VkResult idle = device.QueueSubmit(device.queue, 0, nullptr, VK_NULL_HANDLE);
     if (signal_changes_ahead) {
         check(wait2_command, fixture::renders == renders && !to.data[0] &&
-                idle == VK_ERROR_DEVICE_LOST,
-            "a changed signal stops the queued wait and what follows it", __LINE__);
+                idle == VK_SUCCESS,
+            "an incompatible wait is refused without losing the device", __LINE__);
     } else {
-        check(wait2_command, fixture::renders == renders + 1 && to.data[0] == 0x5a &&
+        check(wait2_command, events.set_state(later) && fixture::renders == renders + 1 && to.data[0] == 0x5a &&
                 idle == VK_SUCCESS,
             "an unchanged signal lets the queued wait pass", __LINE__);
     }
+    if (later_wait) device.release(later_wait);
     device.release(ahead);
     device.release(behind);
     events.destroy(device.handle, event, nullptr);
