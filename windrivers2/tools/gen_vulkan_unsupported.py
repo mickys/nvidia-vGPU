@@ -7,6 +7,9 @@ records, from vk.xml:
   * its level (physical-device or device command, by the first parameter),
   * the lowest core version that provides it, if any, and every extension that
     provides it,
+  * for a provider that has the command only together with something else
+    (<require depends="...">), the extensions named by that condition: the
+    provider alone does not make the command available,
 and, for each of those extensions and everything they depend on, whether it is
 an instance or a device extension, one complete set of extension dependencies,
 and the core version that set still needs (0 if none).
@@ -82,6 +85,9 @@ class Registry:
             self.first_parameter[name] = self.first_parameter[target]
         self.core = {}       # command -> lowest core (major, minor)
         self.providers = {}  # command -> [extension], registry order
+        # (command, extension) -> None if some <require> without 'depends' has
+        # the command, else the extensions the conditions name.
+        self.conditions = {}
         for feature in root.findall("feature"):
             if not vulkan_api(feature.get("api")):
                 continue
@@ -104,6 +110,14 @@ class Registry:
                     found = self.providers.setdefault(command.get("name"), [])
                     if extension.get("name") not in found:
                         found.append(extension.get("name"))
+                    key = (command.get("name"), extension.get("name"))
+                    depends = require.get("depends")
+                    if not depends:
+                        self.conditions[key] = None
+                    elif self.conditions.get(key, set()) is not None:
+                        named = {token for token in re.findall(r"VK_[A-Za-z0-9_]+", depends)
+                                 if not VERSION.match(token)}
+                        self.conditions[key] = self.conditions.get(key, set()) | named
 
     # A 'depends' expression as a list of alternatives, each (minor, set of
     # extensions). '+' is AND, ',' is OR; they bind equally, left to right.
@@ -267,15 +281,23 @@ def generate(xml_path, list_path):
         "};",
         "",
         "// {name, physical-device command, core 1.x minor (0: extension only),",
-        "//  provider count, providers as indices into unsupported_extensions}",
+        "//  provider count, providers as indices into unsupported_extensions,",
+        "//  for each provider that has the command only under a condition, the",
+        "//  extensions that condition names (a core version above 1.0 aside)}",
         "static const UnsupportedCommand unsupported_commands[] = {",
     ]
     for command, physical, minor, providers in rows:
         listed = ", ".join(str(index[p]) for p in providers)
         comment = " ".join(providers) if providers else "Vulkan 1.%d" % minor
-        out.append('    {"%s", %s, %d, %d, {%s}}, // %s' % (
+        conditions = [registry.conditions.get((command, p)) for p in providers]
+        extra = ""
+        if any(c is not None for c in conditions):
+            extra = ", {%s}" % ", ".join(
+                "nullptr" if c is None else '"%s"' % " ".join(sorted(c))
+                for c in conditions)
+        out.append('    {"%s", %s, %d, %d, {%s}%s}, // %s' % (
             command, "true" if physical else "false", minor, len(providers),
-            listed or "0", comment))
+            listed or "0", extra, comment))
     out += ["};", ""]
     return "\n".join(out)
 

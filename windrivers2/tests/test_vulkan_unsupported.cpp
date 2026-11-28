@@ -12,6 +12,18 @@
 //   test_vulkan_unsupported_fixture.exe   (-DOSVGPU_WDDM_FIXTURE)
 //     links the ICD with controlled WDDM callbacks; ICD entry points only.
 //
+// Without a flag this is the check for release driver 357 (transfer only):
+// every extension in the table is absent. --attachment-work (as an extra last
+// argument) is the profile of an adapter with attachment work, whose driver
+// offers VK_EXT_discard_rectangles, VK_EXT_color_write_enable and
+// VK_EXT_extended_dynamic_state3: all three must then be listed. A command in
+// the table is then available if one of the three provides it without a further
+// condition (or with a condition whose extension is listed too). An available
+// command must resolve on a device with the listed extensions enabled and
+// through the ICD's instance lookup, and nowhere else. Every other command,
+// among them the ones VK_EXT_extended_dynamic_state3 provides only together with
+// a further extension, stays unresolved.
+//
 // For every extension that provides a listed command, and every unadvertised
 // extension those depend on:
 //   * it is in neither the instance nor the device extension list;
@@ -70,6 +82,9 @@ struct UnsupportedCommand {
     unsigned core_minor;
     unsigned provider_count;
     unsigned char providers[3];
+    // Null: the provider has the command by itself. Else the extensions the
+    // provider's condition names.
+    const char *conditions[3];
 };
 #include "vulkan_unsupported_table.inc"
 
@@ -87,6 +102,20 @@ static constexpr size_t command_total =
 } while (0)
 
 static unsigned checks, failures;
+
+// The profile under test, and the extensions an adapter with attachment work
+// offers beyond the ones the table covers as unsupported.
+static bool attachment_work;
+static const char *const attachment_work_extensions[] = {"VK_EXT_discard_rectangles",
+    "VK_EXT_color_write_enable", "VK_EXT_extended_dynamic_state3"};
+
+static bool offered(const char *name)
+{
+    if (!attachment_work) return false;
+    for (const char *other : attachment_work_extensions)
+        if (!std::strcmp(name, other)) return true;
+    return false;
+}
 static unsigned robustness_checks, robustness_failures;
 
 // How enabling a providing extension was judged on one path.
@@ -155,6 +184,13 @@ static NTSTATUS APIENTRY query_adapter(const D3DKMT_QUERYADAPTERINFO *args)
     info->size = sizeof(*info);
     info->device_id = 0x26b1;
     info->features = OSVGPU_UMD_FEATURE_VULKAN_BUFFER_COPY;
+    if (attachment_work) {
+        info->features |= OSVGPU_UMD_FEATURE_SPIRV_SUBMIT |
+            OSVGPU_UMD_FEATURE_SPIRV_RENDER_PASS;
+        info->reserved = OSVGPU_UMD_ADAPTER_BUFFER_COPY_PITCH128 |
+            OSVGPU_UMD_FEATURE2_SPIRV_INDEXED | OSVGPU_UMD_FEATURE2_SPIRV_EXTENDED |
+            OSVGPU_UMD_FEATURE2_SPIRV_ATTACHMENT_WORK;
+    }
     return STATUS_SUCCESS;
 }
 static NTSTATUS APIENTRY create_device(D3DKMT_CREATEDEVICE *args)
@@ -227,6 +263,29 @@ static bool listed(const std::vector<VkExtensionProperties> &list, const char *n
     return false;
 }
 
+// Whether a device with every listed extension enabled has the command: an
+// offered provider has it, by itself or with a listed extension its condition
+// names. Only offered providers count; a listed provider that is not offered has
+// already failed.
+static bool available(const UnsupportedCommand &command,
+    const std::vector<VkExtensionProperties> &list)
+{
+    if (command.core_minor) return false;
+    for (unsigned p = 0; p < command.provider_count; ++p) {
+        const char *provider = unsupported_extensions[command.providers[p]].name;
+        if (!offered(provider) || !listed(list, provider)) continue;
+        if (!command.conditions[p]) return true;
+        std::string names = command.conditions[p];
+        for (size_t start = 0; start < names.size();) {
+            size_t end = names.find(' ', start);
+            if (end == std::string::npos) end = names.size();
+            if (listed(list, names.substr(start, end - start).c_str())) return true;
+            start = end + 1;
+        }
+    }
+    return false;
+}
+
 template <typename Function>
 static Function lookup(PFN_vkGetInstanceProcAddr gipa, VkInstance instance, const char *name)
 {
@@ -280,29 +339,35 @@ struct CommandState {
     unsigned lookups = 0;
 };
 
-// The command must not resolve on this device.
+// The command resolves on this device exactly when "wanted" says so.
 static void check_device_lookup(const Driver &driver, VkDevice device, const char *device_label,
-    size_t command, std::vector<CommandState> &states)
+    size_t command, std::vector<CommandState> &states, bool wanted = false)
 {
     const char *name = unsupported_commands[command].name;
     ++states[command].lookups;
-    if (!expect(!driver.gdpa(device, name),
-            "path=%s vkGetDeviceProcAddr(%s device, %s) is not NULL", driver.path->label,
-            device_label, name))
+    if (!expect((driver.gdpa(device, name) != nullptr) == wanted,
+            "path=%s vkGetDeviceProcAddr(%s device, %s) is %sNULL", driver.path->label,
+            device_label, name, wanted ? "" : "not "))
         states[command].ok = false;
 }
 
+// "enabled": the extensions the device enables, whose available commands resolve.
 static void check_device(const Driver &driver, VkDevice device, const char *device_label,
-    std::vector<CommandState> &states)
+    std::vector<CommandState> &states,
+    const std::vector<VkExtensionProperties> &enabled = {})
 {
     // The lookup being judged does resolve a command the device has.
     CHECK(driver.gdpa(device, "vkCmdCopyBuffer"));
     for (size_t i = 0; i < command_total; ++i)
-        check_device_lookup(driver, device, device_label, i, states);
+        check_device_lookup(driver, device, device_label, i, states,
+            available(unsupported_commands[i], enabled));
 }
 
-// On the ICD itself no lookup resolves the name.
-static void check_driver_lookups(const Driver &driver, std::vector<CommandState> &states)
+// On the ICD itself no lookup resolves the name, except that the instance
+// lookup resolves an available device command (the instance enables the
+// dependency of its extension).
+static void check_driver_lookups(const Driver &driver, std::vector<CommandState> &states,
+    const std::vector<VkExtensionProperties> &device_list)
 {
     const Path &path = *driver.path;
     // Positive control for each of the three lookups.
@@ -313,8 +378,10 @@ static void check_driver_lookups(const Driver &driver, std::vector<CommandState>
     for (size_t i = 0; i < command_total; ++i) {
         const char *name = unsupported_commands[i].name;
         states[i].lookups += 3;
-        bool ok = expect(!path.gipa(driver.instance, name),
-            "path=%s vk_icdGetInstanceProcAddr(instance, %s) is not NULL", path.label, name);
+        const bool wanted = available(unsupported_commands[i], device_list);
+        bool ok = expect((path.gipa(driver.instance, name) != nullptr) == wanted,
+            "path=%s vk_icdGetInstanceProcAddr(instance, %s) is %sNULL", path.label, name,
+            wanted ? "" : "not ");
         ok &= expect(!path.gipa(VK_NULL_HANDLE, name),
             "path=%s vk_icdGetInstanceProcAddr(NULL, %s) is not NULL", path.label, name);
         ok &= expect(!path.physical_lookup(driver.instance, name),
@@ -468,8 +535,11 @@ static void run_path(const Path &path)
         all_advertised.push_back(property.extensionName);
     }
     CHECK(listed(device_list, VK_KHR_MAINTENANCE1_EXTENSION_NAME));
+    for (const char *name : attachment_work_extensions)
+        expect(listed(device_list, name) == attachment_work, "path=%s %s is %slisted",
+            path.label, name, attachment_work ? "not " : "");
     for (size_t i = 0; i < extension_total; ++i)
-        if (unsupported_extensions[i].provides &&
+        if (unsupported_extensions[i].provides && !offered(unsupported_extensions[i].name) &&
             !expect(!listed(device_list, unsupported_extensions[i].name),
                 "path=%s %s is in the device extension list", path.label,
                 unsupported_extensions[i].name))
@@ -484,10 +554,10 @@ static void run_path(const Path &path)
     if (expect(everything == VK_SUCCESS,
             "path=%s device with every listed extension returned %d", path.label,
             everything)) {
-        check_device(driver, device, "all-advertised", states);
+        check_device(driver, device, "all-advertised", states, device_list);
         destroy_device(driver, device);
     }
-    if (path.direct) check_driver_lookups(driver, states);
+    if (path.direct) check_driver_lookups(driver, states, device_list);
 
     // Enabling each unadvertised device extension is refused.
     unsigned refused_count = 0, isolated_count = 0, no_valid_count = 0;
@@ -574,6 +644,7 @@ static void run_path(const Path &path)
             providers += unsupported_extensions[command.providers[p]].name;
             if (!extension_ok[command.providers[p]]) states[i].ok = false;
         }
+        if (available(command, device_list)) how += "(available)";
         if (command.core_minor) {
             const std::string core = "core-1." + std::to_string(command.core_minor);
             providers = providers.empty() ? core : core + '+' + providers;
@@ -583,7 +654,7 @@ static void run_path(const Path &path)
             loader_answer = path.gipa(driver.instance, command.name) ?
                 " loader_gipa=trampoline(not judged)" : " loader_gipa=NULL(not judged)";
         std::printf("path=%s command %s level=%s provided_by=%s refusal=%s "
-            "lookups_null=%u%s %s\n",
+            "lookups=%u%s %s\n",
             path.label, command.name, command.physical ? "physical-device" : "device",
             providers.c_str(), how.empty() ? "-" : how.c_str(), states[i].lookups,
             loader_answer,
@@ -603,6 +674,11 @@ static void run_path(const Path &path)
 int main(int argc, char **argv)
 {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
+    if (argc > 1 && !std::strcmp(argv[argc - 1], "--attachment-work")) {
+        attachment_work = true;
+        --argc;
+    }
+    std::printf("profile=%s\n", attachment_work ? "attachment-work" : "release-357");
     unsigned core_commands = 0, providers = 0;
     for (const auto &command : unsupported_commands) core_commands += command.core_minor != 0;
     for (const auto &extension : unsupported_extensions) providers += extension.provides;
@@ -610,7 +686,8 @@ int main(int argc, char **argv)
         "provider_extensions=%u extensions_with_dependencies=%zu\n", command_total,
         core_commands, command_total - core_commands, providers, extension_total);
 #ifdef OSVGPU_WDDM_FIXTURE
-    (void)argc; (void)argv;
+    (void)argv;
+    CHECK(argc == 1);
     std::puts("mode=offline-fixture extensions=as-shipped");
     const Path direct{"icd-fixture",
         reinterpret_cast<PFN_vkGetInstanceProcAddr>(vk_icdGetInstanceProcAddr), true,

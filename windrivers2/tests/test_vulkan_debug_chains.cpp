@@ -1031,6 +1031,19 @@ static void check_graphics_stages(const Device &d, const PipelineObjects &o, con
     WSI_CHECK(vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 2, batch, nullptr, pipelines) ==
         VK_ERROR_FEATURE_NOT_PRESENT && pipelines[0] && !pipelines[1]);
     vkDestroyPipeline(device, pipelines[0], nullptr);
+    {
+        // A shader-stage name is inapplicable to the pipeline's own chain.
+        VkGraphicsPipelineCreateInfo info = base_info;
+        info.pNext = &names[0];
+        stub.clear();
+        VkPipeline pipeline = VK_NULL_HANDLE;
+        WSI_CHECK(vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1, &info, nullptr, &pipeline) ==
+            VK_SUCCESS && pipeline);
+        WSI_CHECK(stub.log() == unnamed);
+        vkDestroyPipeline(device, pipeline, nullptr);
+        std::puts("PASS graphics pipeline chain skips an inapplicable debug name");
+    }
+
     DEVICE_FN(vkCreateRenderPass);
     DEVICE_FN(vkDestroyRenderPass);
     DEVICE_FN(vkCreateFramebuffer);

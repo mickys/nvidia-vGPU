@@ -296,12 +296,15 @@ static void fill_host_object_features(void *chain)
 }
 
 // With a device, only the names of its enabled extensions resolve. Without one
-// (vkGetInstanceProcAddr) both extensions are available.
-static PFN_vkVoidFunction host_object_proc_addr(VkDevice device, const char *name)
+// (vkGetInstanceProcAddr, "instance" given) the extensions the instance can
+// use resolve.
+static PFN_vkVoidFunction host_object_proc_addr(VkDevice device, const char *name,
+    const VkInstance_T *instance)
 {
 #define HOST_PROC(vk_name, function) \
     if (!std::strcmp(name, #vk_name)) return reinterpret_cast<PFN_vkVoidFunction>(function)
-    if (!device || device->private_data_enabled) {
+    if (device ? device->private_data_enabled : device_extension_dependencies_met(instance,
+            VK_EXT_PRIVATE_DATA_EXTENSION_NAME)) {
         HOST_PROC(vkCreatePrivateDataSlotEXT, create_private_data_slot);
         HOST_PROC(vkDestroyPrivateDataSlotEXT, destroy_private_data_slot);
         HOST_PROC(vkSetPrivateDataEXT, set_private_data);

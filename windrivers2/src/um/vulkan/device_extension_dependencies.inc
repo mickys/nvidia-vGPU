@@ -1,0 +1,40 @@
+// SPDX-License-Identifier: MIT
+// Instance-level dependencies of device extensions, in one place. Included by
+// osvgpu_vulkan_icd.cpp after VkInstance_T.
+//
+// The specification: a device extension that has an instance extension
+// dependency which was not enabled by vkCreateInstance is unsupported. It must
+// not be returned by vkEnumerateDeviceExtensionProperties for any physical
+// device of that instance, so it cannot be enabled and its commands do not
+// resolve. vkEnumerateDeviceExtensionProperties, vkCreateDevice and
+// vkGetInstanceProcAddr all ask device_extension_dependencies_met().
+//
+// EVERY device extension this driver can list, whose "depends" in vk.xml names
+// an instance extension, MUST HAVE A ROW HERE. This driver takes only Vulkan
+// 1.0 instances, so "VK_KHR_get_physical_device_properties2,VK_VERSION_1_1"
+// means that the instance extension has to be enabled.
+// Extensions without an instance dependency have no row.
+struct osvgpu_device_extension_dependency {
+    const char *extension;
+    bool VkInstance_T::*instance_enabled;
+};
+
+static const osvgpu_device_extension_dependency osvgpu_device_extension_dependencies[] = {
+    {VK_EXT_PRIVATE_DATA_EXTENSION_NAME, &VkInstance_T::properties2_enabled},
+    // Listed by fixture builds only.
+    {VK_KHR_MAINTENANCE3_EXTENSION_NAME, &VkInstance_T::properties2_enabled},
+    {"VK_KHR_timeline_semaphore", &VkInstance_T::properties2_enabled},
+    {"VK_EXT_extended_dynamic_state", &VkInstance_T::properties2_enabled},
+    {"VK_EXT_extended_dynamic_state2", &VkInstance_T::properties2_enabled},
+    // Listed with attachment work (vulkan/fragment_restriction.inc).
+    {"VK_EXT_extended_dynamic_state3", &VkInstance_T::properties2_enabled},
+    {"VK_EXT_discard_rectangles", &VkInstance_T::properties2_enabled},
+    {"VK_EXT_color_write_enable", &VkInstance_T::properties2_enabled},
+};
+
+static bool device_extension_dependencies_met(const VkInstance_T *instance, const char *name)
+{
+    for (const auto &row : osvgpu_device_extension_dependencies)
+        if (!std::strcmp(name, row.extension)) return instance->*row.instance_enabled;
+    return true;
+}

@@ -640,11 +640,13 @@ int main(int argc, char **argv)
 
     VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO};
     app.apiVersion = VK_API_VERSION_1_0;
-    const char *debug_utils = VK_EXT_DEBUG_UTILS_EXTENSION_NAME;
+    // The timeline semaphore device extension needs the second one.
+    const char *extensions[] = {VK_EXT_DEBUG_UTILS_EXTENSION_NAME,
+        VK_KHR_GET_PHYSICAL_DEVICE_PROPERTIES_2_EXTENSION_NAME};
     VkInstanceCreateInfo info{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
     info.pApplicationInfo = &app;
-    info.enabledExtensionCount = 1;
-    info.ppEnabledExtensionNames = &debug_utils;
+    info.enabledExtensionCount = 2;
+    info.ppEnabledExtensionNames = extensions;
     VkInstance instance = VK_NULL_HANDLE;
     const auto create_instance = reinterpret_cast<PFN_vkCreateInstance>(
         vk_icdGetInstanceProcAddr(VK_NULL_HANDLE, "vkCreateInstance"));

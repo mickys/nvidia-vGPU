@@ -21,13 +21,19 @@
 //   edsN    suffixed names of VK_EXT_extended_dynamic_state{,2,3}: resolved
 //           only on a device that enabled that extension. The device API
 //           version does not unlock them.
-// The shipped ICD reports API 1.0 and advertises none of the three extensions,
-// so it resolves core10 and nothing else.
+//   eds3_base  the part of eds3 that needs no further extension.
+// The shipped ICD reports API 1.0. Of the three extensions it can offer only
+// the third, and only on a device with attachment work, which then resolves
+// core10 and eds3_base.
 static constexpr uint32_t osvgpu_dynamic_group_core10 = 1u << 0;
 static constexpr uint32_t osvgpu_dynamic_group_core13 = 1u << 1;
 static constexpr uint32_t osvgpu_dynamic_group_eds1 = 1u << 2;
 static constexpr uint32_t osvgpu_dynamic_group_eds2 = 1u << 3;
 static constexpr uint32_t osvgpu_dynamic_group_eds3 = 1u << 4;
+// The commands VK_EXT_extended_dynamic_state3 provides without any further
+// extension. A device that offers only that extension resolves these
+// (vulkan/fragment_restriction.inc).
+static constexpr uint32_t osvgpu_dynamic_group_eds3_base = 1u << 5;
 
 #ifdef OSVGPU_DYNAMIC_STATE_FIXTURE
 static constexpr bool osvgpu_dynamic_extensions_available = true;
@@ -527,16 +533,18 @@ static PFN_vkVoidFunction dynamic_state_proc(const char *name, uint32_t groups)
             osvgpu_dynamic_group_eds2),
         DYNAMIC(vkCmdSetLogicOpEXT, cmd_set_logic_op, osvgpu_dynamic_group_eds2),
 #define EDS3(vk_name, function) DYNAMIC(vk_name, function, osvgpu_dynamic_group_eds3)
-        EDS3(vkCmdSetDepthClampEnableEXT, cmd_set_depth_clamp_enable),
-        EDS3(vkCmdSetPolygonModeEXT, cmd_set_polygon_mode),
-        EDS3(vkCmdSetRasterizationSamplesEXT, cmd_set_rasterization_samples),
-        EDS3(vkCmdSetSampleMaskEXT, cmd_set_sample_mask),
-        EDS3(vkCmdSetAlphaToCoverageEnableEXT, cmd_set_alpha_to_coverage_enable),
-        EDS3(vkCmdSetAlphaToOneEnableEXT, cmd_set_alpha_to_one_enable),
-        EDS3(vkCmdSetLogicOpEnableEXT, cmd_set_logic_op_enable),
-        EDS3(vkCmdSetColorBlendEnableEXT, cmd_set_color_blend_enable),
-        EDS3(vkCmdSetColorBlendEquationEXT, cmd_set_color_blend_equation),
-        EDS3(vkCmdSetColorWriteMaskEXT, cmd_set_color_write_mask),
+#define EDS3_BASE(vk_name, function) DYNAMIC(vk_name, function, \
+    osvgpu_dynamic_group_eds3 | osvgpu_dynamic_group_eds3_base)
+        EDS3_BASE(vkCmdSetDepthClampEnableEXT, cmd_set_depth_clamp_enable),
+        EDS3_BASE(vkCmdSetPolygonModeEXT, cmd_set_polygon_mode),
+        EDS3_BASE(vkCmdSetRasterizationSamplesEXT, cmd_set_rasterization_samples),
+        EDS3_BASE(vkCmdSetSampleMaskEXT, cmd_set_sample_mask),
+        EDS3_BASE(vkCmdSetAlphaToCoverageEnableEXT, cmd_set_alpha_to_coverage_enable),
+        EDS3_BASE(vkCmdSetAlphaToOneEnableEXT, cmd_set_alpha_to_one_enable),
+        EDS3_BASE(vkCmdSetLogicOpEnableEXT, cmd_set_logic_op_enable),
+        EDS3_BASE(vkCmdSetColorBlendEnableEXT, cmd_set_color_blend_enable),
+        EDS3_BASE(vkCmdSetColorBlendEquationEXT, cmd_set_color_blend_equation),
+        EDS3_BASE(vkCmdSetColorWriteMaskEXT, cmd_set_color_write_mask),
         EDS3(vkCmdSetTessellationDomainOriginEXT, cmd_set_tessellation_domain_origin),
         EDS3(vkCmdSetRasterizationStreamEXT, cmd_set_rasterization_stream),
         EDS3(vkCmdSetConservativeRasterizationModeEXT,
@@ -550,6 +558,7 @@ static PFN_vkVoidFunction dynamic_state_proc(const char *name, uint32_t groups)
         EDS3(vkCmdSetLineRasterizationModeEXT, cmd_set_line_rasterization_mode),
         EDS3(vkCmdSetLineStippleEnableEXT, cmd_set_line_stipple_enable),
         EDS3(vkCmdSetDepthClipNegativeOneToOneEXT, cmd_set_depth_clip_negative_one_to_one),
+#undef EDS3_BASE
 #undef EDS3
     };
 #undef PROMOTED

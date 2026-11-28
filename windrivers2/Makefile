@@ -1056,6 +1056,24 @@ $(BUILD)/test_vulkan_events_queries_fixture.exe: tests/test_vulkan_events_querie
 	  -idirafter "$(VULKAN_HEADERS)" -DOSVGPU_WDDM_FIXTURE -static -Wl,--no-insert-timestamp \
 	  -o "$@" "$<" src/um/osvgpu_vulkan_icd.cpp -x c++ src/shader.c -ldxgi -ldxguid
 
+# VK_EXT_discard_rectangles, VK_EXT_color_write_enable and the sample mask: a
+# loader program for the target, and a fixture that links the ICD with a fake
+# GPU. Both need vertex.spv and fragment.spv in the current directory; the
+# fixture also needs the shader compiler DLLs next to it.
+.PHONY: vulkan-fragment-restriction-test
+vulkan-fragment-restriction-test: $(BUILD)/test_vulkan_fragment_restriction.exe $(BUILD)/test_vulkan_fragment_restriction_fixture.exe
+
+$(BUILD)/test_vulkan_fragment_restriction.exe: tests/test_vulkan_fragment_restriction.cpp src/um/vulkan/fragment_restriction.hpp Makefile
+	mkdir -p "$(BUILD)"
+	$(WINCXX) -std=c++17 -Wall -Wextra -Werror -Wno-missing-field-initializers -O2 -idirafter "$(VULKAN_HEADERS)" \
+	  -static -Wl,--no-insert-timestamp -o "$@" "$<"
+
+$(BUILD)/test_vulkan_fragment_restriction_fixture.exe: tests/test_vulkan_fragment_restriction.cpp src/um/osvgpu_vulkan_icd.cpp src/shader.c src/um/osvgpu_vulkan_wddm.hpp include/osvgpu/shader.h include/osvgpu/umd_protocol.h include/osvgpu/compiler.h include/osvgpu/spirv_graphics.h $(VULKAN_ICD_PARTS) Makefile
+	mkdir -p "$(BUILD)"
+	$(WINCXX) -std=c++17 -Wall -Wextra -Werror -Wno-missing-field-initializers -O2 -Iinclude -idirafter "$(SDK_SHARED)" \
+	  -idirafter "$(VULKAN_HEADERS)" -DOSVGPU_WDDM_FIXTURE -DOSVGPU_FRAGMENT_RESTRICTION_FIXTURE -static -Wl,--no-insert-timestamp \
+	  -o "$@" "$<" src/um/osvgpu_vulkan_icd.cpp -x c++ src/shader.c -ldxgi -ldxguid
+
 # Native diagnosis helpers: what a loader enumerates, and the discovery probe
 # with every KMT call logged.
 .PHONY: vulkan-tools

@@ -11,6 +11,7 @@
 
 #include <cstdint>
 #include <vulkan/vulkan.h>
+#include "fragment_restriction.hpp"
 
 constexpr uint32_t osvgpu_dynamic_max_viewports = 16;
 constexpr uint32_t osvgpu_dynamic_max_attachments = 8;
@@ -52,6 +53,9 @@ enum osvgpu_dynamic_bit : uint32_t {
     OSVGPU_DYN_LINE_RASTERIZATION_MODE,
     OSVGPU_DYN_LINE_STIPPLE_ENABLE,
     OSVGPU_DYN_DEPTH_CLIP_NEGATIVE_ONE_TO_ONE,
+    OSVGPU_DYN_DISCARD_RECTANGLE_ENABLE,
+    OSVGPU_DYN_DISCARD_RECTANGLE_MODE,
+    OSVGPU_DYN_COLOR_WRITE_ENABLE,
     OSVGPU_DYN_BIT_COUNT,
 };
 static_assert(OSVGPU_DYN_BIT_COUNT <= 64, "dynamic state bits must fit one mask");
@@ -116,6 +120,13 @@ struct osvgpu_dynamic_state {
     VkLineRasterizationModeEXT line_rasterization_mode;
     VkBool32 line_stipple_enable;
     VkBool32 depth_clip_negative_one_to_one;
+
+    // vulkan/fragment_restriction.inc. Bit i of the mask: rectangle i is set.
+    uint32_t discard_rectangle_mask;
+    VkRect2D discard_rectangles[osvgpu_max_discard_rectangles];
+    VkBool32 discard_rectangle_enable;
+    VkDiscardRectangleModeEXT discard_rectangle_mode;
+    VkBool32 color_write_enable; // of the only color attachment
 
     bool is_set(osvgpu_dynamic_bit bit) const { return (valid >> bit) & 1u; }
 };

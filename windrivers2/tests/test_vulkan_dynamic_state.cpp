@@ -21,8 +21,13 @@
 //     (... -DOSVGPU_FIXTURE_DEVICE_API_VERSION=VK_API_VERSION_1_3)
 //     the same, with the device reporting API 1.3 through the same code that
 //     reports 1.0 in the shipped ICD.
-// Note: the device has only a transfer queue family, so recording graphics
-// state on it is not valid application usage. No build changes that.
+// Without a flag the production builds expect release driver 357 (transfer only):
+// none of the three extensions. --attachment-work (an extra last argument, for
+// every build) is the profile of an adapter with attachment work. The fixtures
+// then report it; the production builds expect VK_EXT_extended_dynamic_state3
+// alone, which resolves the ten of its commands that need no further extension.
+// Note: recording graphics state on a transfer queue family is not valid
+// application usage, so on 357 the recording cases show driver behaviour only.
 #pragma GCC diagnostic ignored "-Wmissing-field-initializers"
 #define VK_NO_PROTOTYPES
 #define VK_USE_PLATFORM_WIN32_KHR
@@ -61,6 +66,9 @@ static constexpr bool expected_core13 = expected_api_version >= VK_API_VERSION_1
 
 static const char *current_command = "";
 
+// The profile under test.
+static bool attachment_work;
+
 #define CHECK(expression) do { \
     if (!(expression)) { \
         std::printf("FAIL line %d (%s): %s\n", __LINE__, current_command, #expression); \
@@ -94,6 +102,13 @@ static NTSTATUS APIENTRY query_adapter(const D3DKMT_QUERYADAPTERINFO *args)
     info->size = sizeof(*info);
     info->device_id = 0x26b1;
     info->features = OSVGPU_UMD_FEATURE_VULKAN_BUFFER_COPY;
+    if (attachment_work) {
+        info->features |= OSVGPU_UMD_FEATURE_SPIRV_SUBMIT |
+            OSVGPU_UMD_FEATURE_SPIRV_RENDER_PASS;
+        info->reserved = OSVGPU_UMD_ADAPTER_BUFFER_COPY_PITCH128 |
+            OSVGPU_UMD_FEATURE2_SPIRV_INDEXED | OSVGPU_UMD_FEATURE2_SPIRV_EXTENDED |
+            OSVGPU_UMD_FEATURE2_SPIRV_ATTACHMENT_WORK;
+    }
     return STATUS_SUCCESS;
 }
 static NTSTATUS APIENTRY create_device(D3DKMT_CREATEDEVICE *args)
@@ -526,12 +541,15 @@ static const char *core10_names[] = {"vkCmdSetViewport", "vkCmdSetScissor",
     X(vkCmdSetRasterizerDiscardEnable, 2) X(vkCmdSetDepthBiasEnable, 2) \
     X(vkCmdSetPrimitiveRestartEnable, 2)
 
-#define EDS3_NAMES(X) \
+// The commands VK_EXT_extended_dynamic_state3 provides with no further
+// extension, then the ones it provides only together with another one.
+#define EDS3_BASE_NAMES(X) \
     X(vkCmdSetDepthClampEnableEXT) X(vkCmdSetPolygonModeEXT) \
     X(vkCmdSetRasterizationSamplesEXT) X(vkCmdSetSampleMaskEXT) \
     X(vkCmdSetAlphaToCoverageEnableEXT) X(vkCmdSetAlphaToOneEnableEXT) \
     X(vkCmdSetLogicOpEnableEXT) X(vkCmdSetColorBlendEnableEXT) \
-    X(vkCmdSetColorBlendEquationEXT) X(vkCmdSetColorWriteMaskEXT) \
+    X(vkCmdSetColorBlendEquationEXT) X(vkCmdSetColorWriteMaskEXT)
+#define EDS3_CONDITIONAL_NAMES(X) \
     X(vkCmdSetTessellationDomainOriginEXT) X(vkCmdSetRasterizationStreamEXT) \
     X(vkCmdSetConservativeRasterizationModeEXT) \
     X(vkCmdSetExtraPrimitiveOverestimationSizeEXT) X(vkCmdSetDepthClipEnableEXT) \
@@ -545,20 +563,24 @@ static const char *const dynamic_extensions[3] = {
     VK_EXT_EXTENDED_DYNAMIC_STATE_3_EXTENSION_NAME};
 
 struct Extra { const char *name; unsigned group; };
-// Group 0: Vulkan 1.3 core; 1 to 3: VK_EXT_extended_dynamic_state{,2,3}.
+// Group 0: Vulkan 1.3 core; 1 to 3: VK_EXT_extended_dynamic_state{,2,3}. Group 4:
+// the base commands of the third, which resolve with group 3 and also alone.
 static const Extra extra_names[] = {
 #define PAIR(name, group) {#name, 0}, {#name "EXT", group},
     PROMOTED_NAMES(PAIR)
 #undef PAIR
     {"vkCmdSetLogicOpEXT", 2},
+#define ONE(name) {#name, 4},
+    EDS3_BASE_NAMES(ONE)
+#undef ONE
 #define ONE(name) {#name, 3},
-    EDS3_NAMES(ONE)
+    EDS3_CONDITIONAL_NAMES(ONE)
 #undef ONE
 };
 static_assert(sizeof(extra_names) / sizeof(extra_names[0]) == 50, "14*2 + 1 + 21");
 
 // Lookup groups: bit 0 is the Vulkan 1.3 names, bits 1 to 3 the names of the
-// three extensions. The nine 1.0 commands are expected in every case.
+// three extensions, bit 4 the base commands of the third alone. The nine 1.0 commands are expected in every case.
 static void expect_names(const std::function<bool(const char *)> &resolves,
     const char *kind, unsigned groups)
 {
@@ -573,7 +595,8 @@ static void expect_names(const std::function<bool(const char *)> &resolves,
     unsigned resolved = 0;
     for (const Extra &extra : extra_names) {
         current_command = extra.name;
-        const bool expected = (groups >> extra.group) & 1u;
+        const bool expected = ((groups >> extra.group) & 1u) ||
+            (extra.group == 4 && ((groups >> 3) & 1u));
         CHECK(resolves(extra.name) == expected);
         resolved += expected;
     }
@@ -1126,11 +1149,13 @@ static unsigned advertised_dynamic_extensions(const Api &api)
 }
 
 #ifndef OSVGPU_DYNAMIC_STATE_FIXTURE
-// The production configuration: it advertises none of the three extensions and
-// refuses each, and no extension it does advertise unlocks any of the 50 names.
+// The production configuration. On 357 it advertises none of the three
+// extensions and refuses each, and no extension it does advertise unlocks any of
+// the 50 names. With attachment work it advertises the third alone, and that
+// unlocks exactly its ten base commands.
 static void test_production_extensions(const Api &api)
 {
-    CHECK(advertised_dynamic_extensions(api) == 0);
+    CHECK(advertised_dynamic_extensions(api) == (attachment_work ? 1u : 0u));
     const auto create_device = reinterpret_cast<PFN_vkCreateDevice>(
         api.gipa(api.instance, "vkCreateDevice"));
     CHECK(create_device);
@@ -1145,6 +1170,14 @@ static void test_production_extensions(const Api &api)
         info.enabledExtensionCount = 1;
         info.ppEnabledExtensionNames = &extension;
         VkDevice device = VK_NULL_HANDLE;
+        if (attachment_work && extension == dynamic_extensions[2]) {
+            Device third;
+            open_device(api, third, {extension});
+            expect_dispatch(api, third.handle, 1u << 4);
+            close_device(third);
+            std::printf("PASS %s resolves its ten base commands\n", extension);
+            continue;
+        }
         CHECK(create_device(api.physical, &info, nullptr, &device) ==
             VK_ERROR_EXTENSION_NOT_PRESENT);
         std::printf("PASS device creation refuses %s\n", extension);
@@ -1157,7 +1190,7 @@ static void test_production_extensions(const Api &api)
     }
     Device device;
     open_device(api, device, names);
-    expect_dispatch(api, device.handle, 0);
+    expect_dispatch(api, device.handle, attachment_work ? 1u << 4 : 0u);
     close_device(device);
     std::printf("PASS all %zu advertised extensions enabled, no further name resolves\n",
         names.size());
@@ -1167,13 +1200,19 @@ static void test_production_extensions(const Api &api)
 int main(int argc, char **argv)
 {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
+    if (argc > 1 && !std::strcmp(argv[argc - 1], "--attachment-work")) {
+        attachment_work = true;
+        --argc;
+    }
+    std::printf("profile=%s\n", attachment_work ? "attachment-work" : "release-357");
     Api api;
     std::vector<const char *> instance_extensions;
     VkInstanceCreateInfo instance_info{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
     instance_extensions.push_back(VK_KHR_GET_PHYSICAL_DEVICE_PROPERTIES_2_EXTENSION_NAME);
     PFN_vkGetInstanceProcAddr driver_gipa = nullptr; // the ICD's own lookup
 #ifdef OSVGPU_WDDM_FIXTURE
-    (void)argc; (void)argv;
+    (void)argv;
+    CHECK(argc == 1);
     api.gipa = reinterpret_cast<PFN_vkGetInstanceProcAddr>(vk_icdGetInstanceProcAddr);
     driver_gipa = api.gipa;
 #ifdef OSVGPU_DYNAMIC_STATE_FIXTURE
@@ -1298,15 +1337,25 @@ int main(int argc, char **argv)
 #else
     if (driver_gipa) {
 #ifdef OSVGPU_WDDM_FIXTURE
-        expect_instance_lookup(driver_gipa, api.instance, 0);
+        // This instance enables the dependency of the three extensions.
+        expect_instance_lookup(driver_gipa, api.instance, attachment_work ? 1u << 4 : 0u);
 #else
-        // A second instance, created on the ICD itself.
+        // A second instance, created on the ICD itself, without the dependency
+        // of the extensions: none of their names resolves in either profile.
         VkInstanceCreateInfo plain{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
         const auto create_direct = reinterpret_cast<PFN_vkCreateInstance>(
             driver_gipa(nullptr, "vkCreateInstance"));
         VkInstance direct = VK_NULL_HANDLE;
         CHECK(create_direct && create_direct(&plain, nullptr, &direct) == VK_SUCCESS);
         expect_instance_lookup(driver_gipa, direct, 0);
+        reinterpret_cast<PFN_vkDestroyInstance>(driver_gipa(direct, "vkDestroyInstance"))(
+            direct, nullptr);
+        // And one that enables it.
+        const char *dependency = VK_KHR_GET_PHYSICAL_DEVICE_PROPERTIES_2_EXTENSION_NAME;
+        plain.enabledExtensionCount = 1;
+        plain.ppEnabledExtensionNames = &dependency;
+        CHECK(create_direct(&plain, nullptr, &direct) == VK_SUCCESS);
+        expect_instance_lookup(driver_gipa, direct, attachment_work ? 1u << 4 : 0u);
         reinterpret_cast<PFN_vkDestroyInstance>(driver_gipa(direct, "vkDestroyInstance"))(
             direct, nullptr);
 #endif

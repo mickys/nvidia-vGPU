@@ -1,3 +1,8 @@
+static bool attachment_work_enabled(VkDevice device)
+{
+    return graphics_enabled(device) && device->transfer->backend.spirv_attachment_work;
+}
+
 static uint32_t graphics_float_bits(float value)
 {
     uint32_t bits;
@@ -43,7 +48,9 @@ static bool graphics_scissor(const VkRect2D &sc, osvgpu_spirv_draw &state)
 }
 
 static bool graphics_pipeline_state(const VkGraphicsPipelineCreateInfo &info,
-    bool extended, osvgpu_wddm_spirv_draw &packet, bool &dynamic_viewport, bool &dynamic_scissor)
+    bool extended, bool restrict_draws, uint32_t restriction_enabled,
+    osvgpu_wddm_spirv_draw &packet, bool &dynamic_viewport, bool &dynamic_scissor,
+    osvgpu_pipeline_fragment_state &fragment)
 {
     const auto *v = info.pVertexInputState;
     const auto *i = info.pInputAssemblyState;
@@ -51,7 +58,7 @@ static bool graphics_pipeline_state(const VkGraphicsPipelineCreateInfo &info,
     const auto *r = info.pRasterizationState;
     const auto *m = info.pMultisampleState;
     const auto *b = info.pColorBlendState;
-    if (!skip_create_info_chain(info.pNext) || info.flags || info.stageCount != 2 || info.subpass ||
+    if (info.flags || info.stageCount != 2 || info.subpass ||
         info.pTessellationState ||
         !v || !skip_create_info_chain(v->pNext) || v->flags || v->vertexBindingDescriptionCount != 1 ||
         v->vertexAttributeDescriptionCount != 1 || !i || !skip_create_info_chain(i->pNext) || i->flags ||
@@ -61,9 +68,9 @@ static bool graphics_pipeline_state(const VkGraphicsPipelineCreateInfo &info,
         r->polygonMode != VK_POLYGON_MODE_FILL || r->cullMode || r->depthBiasEnable ||
         r->lineWidth != 1.0f || !m || !skip_create_info_chain(m->pNext) || m->flags ||
         m->rasterizationSamples != VK_SAMPLE_COUNT_1_BIT || m->sampleShadingEnable ||
-        m->pSampleMask || m->alphaToCoverageEnable || m->alphaToOneEnable ||
-        !b || !skip_create_info_chain(b->pNext) || b->flags || b->logicOpEnable || b->attachmentCount != 1 ||
-        b->pAttachments[0].blendEnable || b->pAttachments[0].colorWriteMask != 15)
+        m->alphaToCoverageEnable || m->alphaToOneEnable ||
+        !b || b->flags || b->logicOpEnable || b->attachmentCount != 1 ||
+        b->pAttachments[0].blendEnable)
         return false;
     const auto &binding = v->pVertexBindingDescriptions[0];
     const auto &attr = v->pVertexAttributeDescriptions[0];
@@ -73,7 +80,8 @@ static bool graphics_pipeline_state(const VkGraphicsPipelineCreateInfo &info,
     const auto extent = graphics_max_extent(extended);
     if (const auto *dynamic = info.pDynamicState) {
         if (!extended) return false;
-        if (!skip_create_info_chain(dynamic->pNext) || dynamic->flags || dynamic->dynamicStateCount > 2 ||
+        // Viewport, scissor and the five states of fragment_restriction.inc.
+        if (!skip_create_info_chain(dynamic->pNext) || dynamic->flags || dynamic->dynamicStateCount > 7 ||
             (dynamic->dynamicStateCount && !dynamic->pDynamicStates))
             return false;
         for (uint32_t i = 0; i < dynamic->dynamicStateCount; ++i) {
@@ -86,10 +94,17 @@ static bool graphics_pipeline_state(const VkGraphicsPipelineCreateInfo &info,
                 if (dynamic_scissor) return false;
                 dynamic_scissor = true;
                 break;
-            default: return false;
+            default: {
+                bool handled = false;
+                if (!restriction_dynamic_state(dynamic->pDynamicStates[i],
+                        restriction_enabled, fragment, handled) || !handled)
+                    return false;
+            }
             }
         }
     }
+    if (!restriction_pipeline_state(info, restriction_enabled, restrict_draws, fragment))
+        return false;
     if ((!dynamic_viewport && (!p->pViewports || !graphics_viewport(p->pViewports[0], extent, packet.state))) ||
         (!dynamic_scissor && (!p->pScissors || !graphics_scissor(p->pScissors[0], packet.state))))
         return false;
@@ -107,7 +122,9 @@ extern "C" bool osvgpu_vulkan_fixture_graphics_pipeline_state(const VkGraphicsPi
 {
     osvgpu_wddm_spirv_draw packet{};
     bool dynamic_viewport = false, dynamic_scissor = false;
-    return graphics_pipeline_state(info, true, packet, dynamic_viewport, dynamic_scissor);
+    osvgpu_pipeline_fragment_state fragment{};
+    return graphics_pipeline_state(info, true, false, 0, packet,
+        dynamic_viewport, dynamic_scissor, fragment);
 }
 #endif
 
@@ -188,8 +205,10 @@ static VkResult create_spirv_pipeline(VkDevice device, VkPipelineCache cache,
 {
     osvgpu_wddm_spirv_draw packet{};
     bool dynamic_viewport = false, dynamic_scissor = false;
+    osvgpu_pipeline_fragment_state fragment{};
     if (!info.pStages || !graphics_pipeline_state(info, device->transfer->backend.spirv_extended,
-            packet, dynamic_viewport, dynamic_scissor))
+            attachment_work_enabled(device), device->fragment_restriction,
+            packet, dynamic_viewport, dynamic_scissor, fragment))
         return VK_ERROR_FEATURE_NOT_PRESENT;
     osvgpu_spirv_request requests[2]{};
     VkDescriptorSetLayoutBinding uniform_layout[2]{};
@@ -323,6 +342,7 @@ static VkResult create_spirv_pipeline(VkDevice device, VkPipelineCache cache,
     pipeline->draw_packet = packet;
     pipeline->dynamic_viewport = dynamic_viewport;
     pipeline->dynamic_scissor = dynamic_scissor;
+    pipeline->fragment = fragment;
     AcquireSRWLockExclusive(&device->sync_lock);
     pipeline->next = device->pipelines;
     device->pipelines = pipeline;
@@ -452,11 +472,6 @@ static VkImage render_pass_target(VkDevice device, const VkRenderPassBeginInfo &
         return image;
     }
     return VK_NULL_HANDLE;
-}
-
-static bool attachment_work_enabled(VkDevice device)
-{
-    return graphics_enabled(device) && device->transfer->backend.spirv_attachment_work;
 }
 
 static VkRecordedCommand *record_render_pass_work(VkCommandBuffer buffer)
@@ -678,9 +693,17 @@ static void record_graphics_draw(VkCommandBuffer buffer, uint32_t vertices,
     }
     state.first_vertex = first;
     state.vertex_count = vertices;
+    osvgpu_draw_fragment_state fragment;
+    if (!resolve_draw_fragment_state(dynamic, pipeline->fragment, fragment)) {
+        buffer->bad_command = true;
+        return;
+    }
+    // A draw that cannot change anything is recorded all the same: it is
+    // validated at submission, and a sample count stays unknown.
     auto *command = record_render_pass_work(buffer);
     if (!command) return;
     command->draw_state = state;
+    command->draw_fragment = fragment;
     command->draw_instances = instances;
     command->source = buffer->graphics_vertices;
     if (indices) {
