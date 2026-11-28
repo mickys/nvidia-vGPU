@@ -67,6 +67,9 @@ struct submission {
     int status;
 };
 static std::vector<submission> draws; // Only submissions that draw.
+// The color allocation and vertex count of every submission, clears included.
+// tests/test_vulkan_native_subpass.cpp reads it.
+static std::vector<std::pair<D3DKMT_HANDLE, uint32_t>> targets;
 
 static NTSTATUS APIENTRY open_adapter(const D3DKMT_OPENADAPTERFROMLUID *args)
 { const_cast<D3DKMT_OPENADAPTERFROMLUID *>(args)->hAdapter = 0x11; return STATUS_SUCCESS; }
@@ -150,6 +153,7 @@ static NTSTATUS APIENTRY render(D3DKMT_RENDER *args)
         write_mask, s.push.data(), s.push.size(), &words);
     s.push.resize(words);
     if (draw.state.vertex_count) draws.push_back(s);
+    if (s.count) targets.push_back({refs[0].hAllocation, draw.state.vertex_count});
     if (s.status != OSVGPU_OK) return STATUS_INVALID_PARAMETER;
     // The next buffer has exactly the sizes the ICD asked for, so a request too
     // small for a later packet makes that submission fail.
@@ -629,6 +633,8 @@ struct pipeline_state {
     VkViewport viewport{0, 0, 64, 64, 0, 1}; // The static viewport.
     float line_width = 1;
     VkBool32 depth_bias = VK_FALSE;
+    float depth_bias_constant = 0;
+    uint32_t subpass = 0;
 };
 
 static VkResult make_pipeline(const pipeline_state &state, VkPipeline &pipeline)
@@ -668,6 +674,7 @@ static VkResult make_pipeline(const pipeline_state &state, VkPipeline &pipeline)
         VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO};
     raster.lineWidth = state.line_width;
     raster.depthBiasEnable = state.depth_bias;
+    raster.depthBiasConstantFactor = state.depth_bias_constant;
     raster.cullMode = state.cull;
     raster.frontFace = state.face;
     VkPipelineMultisampleStateCreateInfo samples{
@@ -695,6 +702,7 @@ static VkResult make_pipeline(const pipeline_state &state, VkPipeline &pipeline)
     info.pDynamicState = state.dynamic.empty() ? nullptr : &dynamic;
     info.layout = layout;
     info.renderPass = pass;
+    info.subpass = state.subpass;
     info.basePipelineIndex = -1;
     pipeline = VK_NULL_HANDLE;
     return p_vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1, &info, nullptr, &pipeline);
@@ -1961,12 +1969,18 @@ static void rejection_cases()
 }
 #endif
 
-// No format may take a depth or stencil attachment while the six depth and
-// stencil states have no consumer. If this fails, see vulkan/raster_state.inc.
+// D16 with optimal tiling is the one depth attachment: its draws consume the
+// depth test, write and compare states. D16 with linear tiling, and every other
+// depth or stencil format with either tiling, may not be one: the stencil and
+// depth bounds states have no consumer. If this fails, see
+// vulkan/raster_state.inc.
 static void no_depth_attachment_format()
 {
-    current_case = "no-depth-stencil-attachment";
-    for (VkFormat format : {VK_FORMAT_D16_UNORM, VK_FORMAT_X8_D24_UNORM_PACK32,
+    current_case = "no-other-depth-stencil-attachment";
+    VkFormatProperties d16{};
+    p_vkGetPhysicalDeviceFormatProperties(physical, VK_FORMAT_D16_UNORM, &d16);
+    CHECK(!(d16.linearTilingFeatures & VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT));
+    for (VkFormat format : {VK_FORMAT_X8_D24_UNORM_PACK32,
             VK_FORMAT_D32_SFLOAT, VK_FORMAT_S8_UINT, VK_FORMAT_D16_UNORM_S8_UINT,
             VK_FORMAT_D24_UNORM_S8_UINT, VK_FORMAT_D32_SFLOAT_S8_UINT}) {
         VkFormatProperties properties{};

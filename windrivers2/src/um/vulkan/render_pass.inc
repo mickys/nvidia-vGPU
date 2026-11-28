@@ -50,6 +50,8 @@ static bool rgba8_subpass(VkRenderPass pass, bool depth = false)
         !subpass.preserve_count;
 }
 
+static bool rgba8_color_subpasses(VkRenderPass pass); // vulkan/subpasses.inc
+
 struct VkFramebuffer_T {
     VkDevice_T *owner;
     VkFramebuffer_T *next;
@@ -368,7 +370,11 @@ static VKAPI_ATTR VkResult VKAPI_CALL create_framebuffer(VkDevice device,
     const auto pass = find_render_pass(device, info->renderPass);
     framebuffer->graphics_depth = device->transfer && device->transfer->backend.spirv_depth_draw &&
         rgba8_subpass(pass, true);
-    if (rgba8_subpass(pass) || framebuffer->graphics_depth) {
+    // A pass with several color subpasses needs ordered attachment work
+    // (vulkan/subpasses.inc).
+    if (rgba8_subpass(pass) || framebuffer->graphics_depth ||
+        (device->transfer && device->transfer->backend.spirv_attachment_work &&
+            rgba8_color_subpasses(pass))) {
         if (device->next_graphics_framebuffer_id == UINT64_MAX) {
             ReleaseSRWLockExclusive(&device->sync_lock);
             release_framebuffer(framebuffer, effective);

@@ -3,6 +3,8 @@ static bool attachment_work_enabled(VkDevice device)
     return graphics_enabled(device) && device->transfer->backend.spirv_attachment_work;
 }
 
+static bool graphics_color_subpass(VkDevice device, VkRenderPass pass, uint32_t subpass); // subpasses.inc
+
 static uint32_t graphics_float_bits(float value)
 {
     uint32_t bits;
@@ -97,7 +99,8 @@ static bool graphics_pipeline_state(const VkGraphicsPipelineCreateInfo &info,
     const auto *m = info.pMultisampleState;
     const auto *b = info.pColorBlendState;
     const bool raster = gates.raster;
-    if (!skip_create_info_chain(info.pNext) || info.subpass ||
+    // create_spirv_pipeline judges the subpass against the render pass.
+    if (!skip_create_info_chain(info.pNext) || info.subpass >= osvgpu_max_graphics_subpasses ||
         info.pTessellationState ||
         !v || !skip_create_info_chain(v->pNext) || v->flags || v->vertexBindingDescriptionCount != 1 ||
         v->vertexAttributeDescriptionCount != 1 || !i || !skip_create_info_chain(i->pNext) || i->flags ||
@@ -260,7 +263,9 @@ static VkResult create_discard_pipeline(VkDevice device, VkPipelineCache cache,
     AcquireSRWLockShared(&device->sync_lock);
     const auto layout = find_pipeline_layout(device, info.layout);
     const auto module = find_shader_module(device, vertex->module);
-    const bool objects = rgba8_subpass(find_render_pass(device, info.renderPass)) &&
+    const auto discard_pass = find_render_pass(device, info.renderPass);
+    const uint32_t subpass_count = discard_pass ? discard_pass->subpass_count : 0;
+    const bool objects = graphics_color_subpass(device, discard_pass, info.subpass) &&
         layout && module && (!cache || find_pipeline_cache(device, cache));
     const bool valid_shader = objects && name_bytes && name_bytes <= UINT32_MAX &&
         module->code_size / 4 <= UINT32_MAX;
@@ -281,6 +286,8 @@ static VkResult create_discard_pipeline(VkDevice device, VkPipelineCache cache,
     pipeline->allocator = effective;
     pipeline->has_explicit_allocator = allocator != nullptr;
     pipeline->graphics = true;
+    pipeline->subpass = info.subpass;
+    pipeline->subpass_count = subpass_count;
     pipeline->raster = fixed;
     pipeline->introspection.flags = info.flags;
     std::memcpy(pipeline->introspection.identifier, identifier, VK_UUID_SIZE);
@@ -323,7 +330,9 @@ static VkResult create_spirv_pipeline(VkDevice device, VkPipelineCache cache,
     uint8_t identifier[VK_UUID_SIZE]{};
     AcquireSRWLockShared(&device->sync_lock);
     const auto pass = find_render_pass(device, info.renderPass);
-    const bool depth = rgba8_subpass(pass, true) && device->transfer->backend.spirv_depth_draw;
+    const bool depth = !info.subpass && rgba8_subpass(pass, true) &&
+        device->transfer->backend.spirv_depth_draw;
+    const uint32_t subpass_count = pass ? pass->subpass_count : 0;
     const auto *ds = info.pDepthStencilState;
     const bool dynamic_depth_test = fixed.is_dynamic(OSVGPU_DYN_DEPTH_TEST_ENABLE);
     const bool dynamic_depth_compare = fixed.is_dynamic(OSVGPU_DYN_DEPTH_COMPARE_OP);
@@ -336,7 +345,8 @@ static VkResult create_spirv_pipeline(VkDevice device, VkPipelineCache cache,
         (!can_test_depth || dynamic_depth_compare || (ds->depthCompareOp >= VK_COMPARE_OP_NEVER &&
             ds->depthCompareOp <= VK_COMPARE_OP_ALWAYS)) : true;
     VkResult lookup = VK_ERROR_FEATURE_NOT_PRESENT;
-    if ((depth || (rgba8_subpass(pass) && (!ds || raster_enabled(device)))) && valid_depth_state)
+    if ((depth || (graphics_color_subpass(device, pass, info.subpass) &&
+            (!ds || raster_enabled(device)))) && valid_depth_state)
         lookup = graphics_shader_requests(device, cache, info, requests,
             uniform_layout, uniform_layout_count, push_layout);
     if (lookup == VK_SUCCESS)
@@ -361,6 +371,8 @@ static VkResult create_spirv_pipeline(VkDevice device, VkPipelineCache cache,
     pipeline->has_explicit_allocator = allocator != nullptr;
     pipeline->graphics = true;
     pipeline->depth_attachment = depth;
+    pipeline->subpass = info.subpass;
+    pipeline->subpass_count = subpass_count;
     if (depth) {
         pipeline->depth_test = !dynamic_depth_test && ds->depthTestEnable;
         if (can_test_depth && !dynamic_depth_compare) pipeline->depth_compare = ds->depthCompareOp;
@@ -505,11 +517,18 @@ static VkImage find_graphics_image(VkDevice device, const VkRecordedCommand &com
     for (auto *framebuffer = device->framebuffers; framebuffer; framebuffer = framebuffer->next) {
         if (framebuffer->graphics_id != command.draw_framebuffer_id) continue;
         if (depth && !framebuffer->graphics_depth) return VK_NULL_HANDLE;
-        auto view = find_live_image_view(device, framebuffer->attachments[depth ? 1 : 0]);
-        if (!view) return VK_NULL_HANDLE;
-        auto image = view->image;
-        return image->live && !image->destroy_requested &&
-            image->graphics_id == (depth ? command.draw_depth_id : command.draw_image_id) ? image : VK_NULL_HANDLE;
+        // The depth attachment is the second one. A color target is any
+        // attachment: each subpass names its own.
+        const uint64_t wanted = depth ? command.draw_depth_id : command.draw_image_id;
+        for (uint32_t i = depth ? 1u : 0u; i < framebuffer->attachment_count; ++i) {
+            auto view = find_live_image_view(device, framebuffer->attachments[i]);
+            if (!view) return VK_NULL_HANDLE;
+            auto image = view->image;
+            if (image->graphics_id == wanted)
+                return image->live && !image->destroy_requested ? image : VK_NULL_HANDLE;
+            if (depth) break;
+        }
+        return VK_NULL_HANDLE;
     }
     return VK_NULL_HANDLE;
 }
@@ -658,6 +677,8 @@ static VkRecordedCommand *record_depth_clear(VkCommandBuffer buffer, const VkRec
     return command;
 }
 
+#include "subpasses.inc"
+
 // The spirv_ prefix separates these from the general recorders of the same
 // commands (vulkan/draw_recording.inc). spirv_graphics_proc_addr is consulted
 // first, so a graphics-capable device resolves these.
@@ -675,6 +696,20 @@ static VKAPI_ATTR void VKAPI_CALL spirv_cmd_begin_render_pass(VkCommandBuffer bu
     VkAttachmentDescription attachment{}, depth_attachment{};
     VkImage depth_image = VK_NULL_HANDLE;
     AcquireSRWLockShared(&buffer->owner->sync_lock);
+    const auto pass = find_render_pass(buffer->owner, info->renderPass);
+    if (attachment_work && rgba8_color_subpasses(pass)) {
+        const bool valid = color_subpasses_targets(buffer->owner, pass, *info,
+            buffer->graphics_pass, buffer->graphics_framebuffer);
+        ReleaseSRWLockShared(&buffer->owner->sync_lock);
+        if (!valid) {
+            buffer->bad_command = true;
+            return;
+        }
+        buffer->graphics_render_area = info->renderArea;
+        buffer->graphics_drew = false;
+        start_color_subpass(buffer);
+        return;
+    }
     const auto image = render_pass_target(buffer->owner, *info, buffer->graphics_framebuffer,
         attachment, attachment_work, depth_image, depth_attachment);
     const bool clear = attachment.loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR;
@@ -755,6 +790,7 @@ static VKAPI_ATTR void VKAPI_CALL spirv_cmd_end_render_pass(VkCommandBuffer buff
 {
     if (!command_buffer_recording(buffer)) return;
     if (buffer->conditional == osvgpu_conditional_in_pass) buffer->bad_command = true;
+    if (end_color_subpasses(buffer)) return;
     if (!buffer->graphics_target) buffer->bad_command = true;
     else if (attachment_work_enabled(buffer->owner))
         record_attachment_layout(buffer, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, buffer->graphics_final_layout);
@@ -861,6 +897,7 @@ static VkRecordedCommand *record_graphics_draw(VkCommandBuffer buffer, uint32_t 
     if (!buffer->graphics_target ||
         (buffer->graphics_drew && !attachment_work_enabled(buffer->owner)) || !buffer->graphics_vertices ||
         !pipeline || pipeline->depth_attachment != (buffer->graphics_depth != 0) ||
+        !graphics_pipeline_in_subpass(buffer, pipeline) ||
         !raster_resolve_draw(buffer, pipeline->raster, raster) ||
         (!extended && (indices || first || first_instance || vertices != 3 || instances != 1))) {
         buffer->bad_command = true;
@@ -1037,6 +1074,7 @@ static PFN_vkVoidFunction spirv_graphics_proc_addr(const char *name, bool indexe
     GRAPHICS_PROC(vkDestroyPipeline, destroy_pipeline);
     GRAPHICS_PROC(vkCmdBindPipeline, cmd_bind_pipeline);
     GRAPHICS_PROC(vkCmdBeginRenderPass, spirv_cmd_begin_render_pass);
+    GRAPHICS_PROC(vkCmdNextSubpass, spirv_cmd_next_subpass);
     GRAPHICS_PROC(vkCmdEndRenderPass, spirv_cmd_end_render_pass);
     GRAPHICS_PROC(vkCmdBindVertexBuffers, spirv_cmd_bind_vertex_buffers);
     GRAPHICS_PROC(vkCmdDraw, cmd_draw);

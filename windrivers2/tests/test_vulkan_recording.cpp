@@ -5082,17 +5082,16 @@ static void test_core_names_by_features()
 }
 
 // On a capable adapter the WDDM graphics path (vulkan/spirv_graphics.inc) has
-// its own begin/end render pass and vertex binding. Device and instance lookup
+// its own begin/next/end render pass and vertex binding. Device and instance lookup
 // must both give those precedence over the general recorders, the other
 // recorders must stay, and the path's recording must pass the admission gate.
 static void test_graphics_path_precedence()
 {
     const char *const replaced[] = {"vkCmdBeginRenderPass", "vkCmdEndRenderPass",
-        "vkCmdBindVertexBuffers"};
-    const char *const kept[] = {"vkCmdNextSubpass", "vkCmdBindDescriptorSets",
-        "vkCmdPushConstants"};
-    PFN_vkVoidFunction recorder[3]{};
-    PFN_vkVoidFunction other[3]{};
+        "vkCmdBindVertexBuffers", "vkCmdNextSubpass"};
+    const char *const kept[] = {"vkCmdBindDescriptorSets", "vkCmdPushConstants"};
+    PFN_vkVoidFunction recorder[4]{};
+    PFN_vkVoidFunction other[2]{};
     PFN_vkVoidFunction index_recorder = nullptr, index_graphics = nullptr;
     // The first profile has no graphics path and yields the general recorders.
     // The graphics path takes vkCmdBindIndexBuffer only where the adapter has
@@ -5126,13 +5125,13 @@ static void test_graphics_path_precedence()
         make_instance(w.api, VK_API_VERSION_1_0);
         const char *const maintenance1 = VK_KHR_MAINTENANCE1_EXTENSION_NAME;
         w.api.device = make_device(w.api, nullptr, 1, &maintenance1);
-        for (int i = 0; i < 3; ++i) {
+        for (int i = 0; i < 4; ++i) {
             const PFN_vkVoidFunction device = w.api.gdpa(w.api.device, replaced[i]);
             CHECK(device && w.api.gipa(w.api.instance, replaced[i]) == device);
             if (!graphics) recorder[i] = device;
             else CHECK(device != recorder[i]);
         }
-        for (int i = 0; i < 3; ++i) {
+        for (int i = 0; i < 2; ++i) {
             const PFN_vkVoidFunction device = w.api.gdpa(w.api.device, kept[i]);
             CHECK(device && w.api.gipa(w.api.instance, kept[i]) == device);
             if (!graphics) other[i] = device;
@@ -5269,8 +5268,8 @@ static void test_graphics_path_precedence()
     fixture::spirv_render_pass = false;
     fixture::spirv_capabilities = 0;
     std::puts("PASS (fixture) graphics-capable adapters: the WDDM graphics path keeps "
-        "its begin/end render pass and vertex binding at device and instance lookup, "
-        "and its index binding where indexed; 3 other recorders unchanged, one empty "
+        "its begin/next/end render pass and vertex binding at device and instance lookup, "
+        "and its index binding where indexed; 2 other recorders unchanged, one empty "
         "pass records");
 }
 

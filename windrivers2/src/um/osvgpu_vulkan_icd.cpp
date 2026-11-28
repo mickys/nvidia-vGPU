@@ -38,6 +38,7 @@
 #include "vulkan/host_objects.hpp"
 #include "vulkan/pipeline_introspection.hpp"
 #include "vulkan/raster_state.hpp"
+#include "vulkan/subpasses.hpp"
 
 #if defined(_WIN32) && !defined(OSVGPU_WDDM_FIXTURE)
 /* Set OSVGPU_VULKAN_DEBUG to any value to have the driver name the check
@@ -767,6 +768,7 @@ struct VkPipeline_T {
     struct osvgpu_compiled_program program;
     bool graphics;
     bool depth_attachment, depth_test, depth_write;
+    uint32_t subpass, subpass_count; // Of the graphics pipeline's render pass.
     VkCompareOp depth_compare;
     bool dynamic_viewport, dynamic_scissor;
     osvgpu_pipeline_fragment_state fragment; // graphics pipelines only
@@ -965,6 +967,7 @@ struct VkCommandBuffer_T {
     bool graphics_drew;
     VkRect2D graphics_render_area;
     VkImageLayout graphics_final_layout;
+    osvgpu_graphics_pass graphics_pass; // vulkan/subpasses.hpp
     // The active occlusion query (vulkan/events_queries.inc).
     VkQueryPool query_pool;
     uint32_t query_index;
@@ -1362,6 +1365,7 @@ static void free_recorded_commands(VkCommandBuffer buffer)
     buffer->graphics_binding = {};
     buffer->graphics_indices = nullptr;
     buffer->graphics_drew = false;
+    buffer->graphics_pass = {};
     buffer->query_pool = VK_NULL_HANDLE;
     buffer->query_saw_work = false;
     buffer->conditional = 0;

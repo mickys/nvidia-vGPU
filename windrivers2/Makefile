@@ -1285,6 +1285,24 @@ $(BUILD)/test_vulkan_output_state_fixture.exe: tests/test_vulkan_output_state.cp
 	  -DOSVGPU_INTERNAL_SPIRV_RASTER_STATE=1 -DOSVGPU_INTERNAL_SPIRV_OUTPUT_STATE=1 -static -Wl,--no-insert-timestamp -o "$@" "$<" \
 	  $(BUILD)/output_draw.o $(BUILD)/output_wire.o src/um/osvgpu_vulkan_icd.cpp -x c++ src/shader.c -ldxgi -ldxguid
 
+# vkCmdNextSubpass and vkCmdSetDepthBias: a loader program that compares pixels
+# on the target and a fixture that checks the color target of every packet. Both
+# include test_vulkan_raster_state.cpp for the harness.
+.PHONY: vulkan-native-subpass-test
+vulkan-native-subpass-test: $(BUILD)/test_vulkan_native_subpass.exe $(BUILD)/test_vulkan_native_subpass_fixture.exe
+
+$(BUILD)/test_vulkan_native_subpass.exe: tests/test_vulkan_native_subpass.cpp tests/test_vulkan_raster_state.cpp Makefile
+	@mkdir -p "$(@D)"
+	$(WINCXX) -std=c++17 -Wall -Wextra -Werror -Wno-missing-field-initializers -O2 -idirafter "$(VULKAN_HEADERS)" \
+	  -static -Wl,--no-insert-timestamp -o "$@" "$<"
+
+$(BUILD)/test_vulkan_native_subpass_fixture.exe: tests/test_vulkan_native_subpass.cpp tests/test_vulkan_raster_state.cpp $(BUILD)/raster_draw.o $(BUILD)/raster_wire.o src/um/osvgpu_vulkan_icd.cpp src/um/osvgpu_vulkan_wddm.hpp include/osvgpu/shader.h include/osvgpu/umd_protocol.h include/osvgpu/compiler.h include/osvgpu/spirv_graphics.h $(VULKAN_ICD_PARTS) Makefile src/shader.c
+	@mkdir -p "$(@D)"
+	$(WINCXX) -std=c++17 -Wall -Wextra -Werror -Wno-missing-field-initializers -O2 -Iinclude -idirafter "$(SDK_SHARED)" \
+	  -idirafter "$(VULKAN_HEADERS)" -DOSVGPU_WDDM_FIXTURE $(VULKAN_RASTER_DEFINES) \
+	  -DOSVGPU_INTERNAL_SPIRV_RASTER_STATE=1 -static -Wl,--no-insert-timestamp -o "$@" "$<" \
+	  $(BUILD)/raster_draw.o $(BUILD)/raster_wire.o src/um/osvgpu_vulkan_icd.cpp -x c++ src/shader.c -ldxgi -ldxguid
+
 # Names are raster then output switch: both on, raster only, output without
 # raster (which must leave the packet unknown).
 OUTPUT_ENCODERS := $(BUILD)/test_vulkan_output_encoder_11 $(BUILD)/test_vulkan_output_encoder_10 $(BUILD)/test_vulkan_output_encoder_01
