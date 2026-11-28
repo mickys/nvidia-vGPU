@@ -1,3 +1,7 @@
+## Vulkan · raster and output state with D16 depth bias (offline)
+
+Code commit `cf5484b4`. Approved patch SHA-256 `0fa03ee2601f21ce44dd97b47cfa8a6ac0319eeaaebbb157c81e5e3314638fb2`. Mocked WDDM replay covers per-draw D16 state and bias, raster and output regressions, and pipeline identifiers for static discard and D16 bias. Native GPU depth behavior remains unverified. See evidence.html#vulkan-d16-raster-output-cf5484b4.
+
 ## Vulkan · pipeline introspection on the compute-limits base (offline)
 
 Code commit `5abba0e3` · 2026-11-28T07:08:35+02:00. Approved patch SHA-256: `3b64dfa2c8870830d314644d7ed511007ba78c245775c8faf0953b8e2759bc53`. Mocked WDDM replay covers pipeline executable properties, statistics and internal representations, pipeline properties and shader module identifiers for graphics and compute pipelines, with compute limits, D16 and multi-draw regressions unchanged. The separately reviewed joint fixture exercised multi-draw with introspection on this driver; its patch is not included. Native implementation qualification remains open. See evidence.html#vulkan-pipeline-introspection-5abba0e3.
