@@ -1,3 +1,7 @@
+## Vulkan · Implement Vulkan indirect dispatch with full group counts (G03)
+
+Code commit `0b4b646e`. Patch SHA-256 `287b01c7283479d912e2eacc43378345c391b2ce2f9667ba6f558c98d774b362`. The compute-gated ICD resolves indirect group counts at execution, preserves X/Y/Z through the C6 packet, and accepts empty grids without validating a store that cannot execute. All eight mocked adapter and gate cases passed, along with the C6 callback fixture. Native GPU workgroup execution and visibility remain unverified. See evidence.html#vulkan-indirect-dispatch-0b4b646e.
+
 ## Vulkan · Test Vulkan multi-draw with captured pipeline introspection
 
 Code commit `6088424e`. Patch SHA-256 `d9bf00dc56880b5a2b36757019484eed1452c8934e6a54eb15d285a04738b9cf`. The offline fixture enabled pipeline introspection and multi-draw on the same device, submitted capture-flag pipelines, and matched 84 shader stages per profile across 14 submissions. The full and graphics-only profiles passed. The missing-compiler control refused the joint case as expected. This patch changes test coverage only. Native GPU execution remains unverified. See evidence.html#vulkan-joint-introspection-6088424e.
