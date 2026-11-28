@@ -668,6 +668,7 @@ struct pipeline_state {
     uint32_t subpass = 0;
     VkBool32 primitive_restart = VK_FALSE;
     const void *raster_next = nullptr;
+    const void *viewport_next = nullptr;
 };
 
 static VkResult make_pipeline(const pipeline_state &state, VkPipeline &pipeline)
@@ -700,6 +701,7 @@ static VkResult make_pipeline(const pipeline_state &state, VkPipeline &pipeline)
         scissor_count |= item == VK_DYNAMIC_STATE_SCISSOR_WITH_COUNT;
     }
     VkPipelineViewportStateCreateInfo views{VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO};
+    views.pNext = state.viewport_next;
     views.viewportCount = state.viewports >= 0 ? state.viewports : viewport_count ? 0 : 1;
     views.scissorCount = state.scissors >= 0 ? state.scissors : scissor_count ? 0 : 1;
     views.pViewports = viewport || viewport_count ? nullptr : &state.viewport;

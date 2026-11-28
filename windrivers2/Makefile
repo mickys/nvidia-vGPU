@@ -154,6 +154,7 @@ OSVGPU_INTERNAL_SPIRV_OUTPUT_STATE ?= 0
 OSVGPU_INTERNAL_SPIRV_UINT8_INDEX ?= 0
 OSVGPU_INTERNAL_SPIRV_LIST_RESTART ?= 0
 OSVGPU_INTERNAL_SPIRV_DEPTH_CLIP_ENABLE ?= 0
+OSVGPU_INTERNAL_SPIRV_DEPTH_CLIP_CONTROL ?= 0
 OSVGPU_INTERNAL_VULKAN_BUFFER_COPY ?= 1
 OSVGPU_INTERNAL_VULKAN_OPTIMAL_COLOR ?= 0
 OSVGPU_INTERNAL_VULKAN_OPTIMAL_BLIT ?= 0
@@ -193,6 +194,7 @@ override SYS_FEATURE_SWITCHES := \
 override SYS_FEATURE_SWITCHES += OSVGPU_INTERNAL_SPIRV_UINT8_INDEX
 override SYS_FEATURE_SWITCHES += OSVGPU_INTERNAL_SPIRV_LIST_RESTART
 override SYS_FEATURE_SWITCHES += OSVGPU_INTERNAL_SPIRV_DEPTH_CLIP_ENABLE
+override SYS_FEATURE_SWITCHES += OSVGPU_INTERNAL_SPIRV_DEPTH_CLIP_CONTROL
 override UMD_FEATURE_SWITCHES := \
 	OSVGPU_INTERNAL_SPIRV_SUBMIT \
 	OSVGPU_ENABLE_D3D10_CLEAR OSVGPU_INTERNAL_RGBA8_4X \
@@ -1347,6 +1349,11 @@ $(BUILD)/test_vulkan_list_restart.exe: tests/test_vulkan_list_restart.cpp tests/
 	  -static -Wl,--no-insert-timestamp -o "$@" "$<"
 
 $(BUILD)/test_vulkan_depth_clip_enable.exe: tests/test_vulkan_depth_clip_enable.cpp tests/test_vulkan_raster_state.cpp tests/vulkan_draw_packet_limits.inc Makefile
+	@mkdir -p "$(@D)"
+	$(WINCXX) -std=c++17 -Wall -Wextra -Werror -Wno-missing-field-initializers -O2 -idirafter "$(VULKAN_HEADERS)" \
+	  -static -Wl,--no-insert-timestamp -o "$@" "$<"
+
+$(BUILD)/test_vulkan_depth_clip_control.exe: tests/test_vulkan_depth_clip_control.cpp tests/test_vulkan_raster_state.cpp tests/vulkan_draw_packet_limits.inc Makefile
 	@mkdir -p "$(@D)"
 	$(WINCXX) -std=c++17 -Wall -Wextra -Werror -Wno-missing-field-initializers -O2 -idirafter "$(VULKAN_HEADERS)" \
 	  -static -Wl,--no-insert-timestamp -o "$@" "$<"

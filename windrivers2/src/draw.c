@@ -531,6 +531,7 @@ struct c997_vulkan {
     /* The viewport transform's signed Y and Z scales. The D3D packet that is
      * validated holds their magnitudes with the D3D signs. */
     uint32_t scale_y, scale_z;
+    uint32_t negative_one_to_one;
     /* Nonzero: the index view's bound, where one allocation also holds the
      * vertices and its view width is the vertex bound. */
     uint32_t index_bytes;
@@ -571,7 +572,8 @@ static int encode_viewport_state(const struct osvgpu_wddm_draw *d,
         }
         vertex_method(push,&n,0x0e00+i*16,v,3);
     }
-    v[0]=1;vertex_method(push,&n,0x0d7c,v,1); /* zero to positive W */
+    const uint32_t zero_to_one = !(vulkan && vulkan->negative_one_to_one);
+    v[0]=zero_to_one;vertex_method(push,&n,0x0d7c,v,1);
     v[0]=0;vertex_method(push,&n,0x13ac,v,1); /* upper left, no flip */
     vertex_method(push,&n,0x1924,v,1); /* half-integer pixel centers */
     v[0]=1;vertex_method(push,&n,0x192c,v,1); /* scale/offset enabled */
@@ -582,7 +584,7 @@ static int encode_viewport_state(const struct osvgpu_wddm_draw *d,
     if(d->flags&OSVGPU_DRAW_NO_DEPTH_CLIP)
         v[0]|=(1u<<16)|(2u<<11)|(1u<<1);
     else
-        v[0]|=1u|(3u<<11)|(2u<<1);
+        v[0]|=zero_to_one|(3u<<11)|(2u<<1);
     vertex_method(push,&n,0x193c,v,1);
     v[0]=0;vertex_method(push,&n,0x1004,v,1);
     v[1]=0;vertex_method(push,&n,0x0df8,v,2); /* window offsets */
@@ -1073,10 +1075,15 @@ static int osvgpu_encode_c997_spirv_draw_internal(const struct osvgpu_spirv_grap
     /* The existing packet carries the D3D sign convention. Encode the Vulkan
      * Y scale only on this private pushbuffer path. Without raster state the
      * transform is fixed to a positive height and the [0,1] depth range. */
+    const uint32_t negative_one_to_one = !!(state->stride & OSVGPU_SPIRV_DRAW_NEGATIVE_ONE_TO_ONE);
+    if (negative_one_to_one && !OSVGPU_INTERNAL_SPIRV_DEPTH_CLIP_CONTROL)
+        return OSVGPU_DRAW_INVALID;
+    const uint32_t fixed_z_scale = negative_one_to_one ? 0x3f000000u : 0x3f800000u;
+    const uint32_t fixed_z_offset = negative_one_to_one ? 0x3f000000u : 0;
     if (!state->scale[0] || !(state->scale[1] & UINT32_C(0x7fffffff)) ||
         (state->scale[0] & UINT32_C(0x80000000)) ||
         (!raster && ((state->scale[1] & UINT32_C(0x80000000)) ||
-            state->scale[2] != UINT32_C(0x3f800000) || state->offset[2])))
+            state->scale[2] != fixed_z_scale || state->offset[2] != fixed_z_offset)))
         return OSVGPU_DRAW_INVALID;
 
     struct osvgpu_wddm_draw draw = {
@@ -1110,7 +1117,7 @@ static int osvgpu_encode_c997_spirv_draw_internal(const struct osvgpu_spirv_grap
         draw.depth_bias_clamp = bias->clamp;
     }
 
-    uint32_t stride = state->stride;
+    uint32_t stride = state->stride & ~OSVGPU_SPIRV_DRAW_NEGATIVE_ONE_TO_ONE;
     if (stride & OSVGPU_SPIRV_DRAW_NO_DEPTH_CLIP) {
         if (!OSVGPU_INTERNAL_SPIRV_DEPTH_CLIP_ENABLE) return OSVGPU_DRAW_INVALID;
         draw.flags |= OSVGPU_DRAW_NO_DEPTH_CLIP;
@@ -1163,7 +1170,7 @@ static int osvgpu_encode_c997_spirv_draw_internal(const struct osvgpu_spirv_grap
             return OSVGPU_DRAW_INVALID;
     }
     struct c997_vulkan vulkan = {.scale_y = state->scale[1], .scale_z = state->scale[2],
-        .index_bytes = shared_index_bytes};
+        .negative_one_to_one = negative_one_to_one, .index_bytes = shared_index_bytes};
     if (shared_index_bytes && (!raster || !index))
         return OSVGPU_DRAW_INVALID;
     if (raster) {

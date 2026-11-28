@@ -134,6 +134,18 @@ static bool graphics_pipeline_state(const VkGraphicsPipelineCreateInfo &info,
             m->rasterizationSamples != VK_SAMPLE_COUNT_1_BIT || m->sampleShadingEnable ||
             m->alphaToCoverageEnable || m->alphaToOneEnable))
         return false;
+    if (!discard && (gates.features & osvgpu_output_depth_clip_control)) {
+        if (walk_create_info_chain(p->pNext, [&](const VkBaseInStructure &node) {
+                if (node.sType != VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_DEPTH_CLIP_CONTROL_CREATE_INFO_EXT)
+                    return VK_SUCCESS;
+                const auto &clip = reinterpret_cast<
+                    const VkPipelineViewportDepthClipControlCreateInfoEXT &>(node);
+                if (clip.negativeOneToOne > VK_TRUE) return VK_ERROR_FEATURE_NOT_PRESENT;
+                fixed.output.negative_one_to_one = clip.negativeOneToOne == VK_TRUE;
+                return VK_SUCCESS;
+            }) != VK_SUCCESS)
+            return false;
+    }
     const auto &binding = v->pVertexBindingDescriptions[0];
     const auto &attr = v->pVertexAttributeDescriptions[0];
     // A static stride up to maxVertexInputBindingStride makes a legal pipeline;
@@ -1014,6 +1026,14 @@ static VkRecordedCommand *record_graphics_draw(VkCommandBuffer buffer, uint32_t 
     command->conditional_applies = true;
     if (pipeline->raster.output.no_depth_clip)
         state.stride |= OSVGPU_SPIRV_DRAW_NO_DEPTH_CLIP;
+    if (pipeline->raster.output.negative_one_to_one) {
+        float z_scale, z_offset;
+        std::memcpy(&z_scale, &state.scale[2], sizeof(z_scale));
+        std::memcpy(&z_offset, &state.offset[2], sizeof(z_offset));
+        state.scale[2] = graphics_float_bits(z_scale / 2);
+        state.offset[2] = graphics_float_bits(z_offset + z_scale / 2);
+        state.stride |= OSVGPU_SPIRV_DRAW_NEGATIVE_ONE_TO_ONE;
+    }
     command->draw_state = state;
     if (deferred && raster.empty) fragment.no_coverage = true;
     command->draw_depth_compare = depth_compare;

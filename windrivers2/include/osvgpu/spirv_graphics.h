@@ -12,6 +12,7 @@
 /* The high bits of the stride word carry opt-in Vulkan rasterization state.
  * They preserve the layouts of both the color and D16 draw packets. */
 #define OSVGPU_SPIRV_DRAW_NO_DEPTH_CLIP 0x80000000u
+#define OSVGPU_SPIRV_DRAW_NEGATIVE_ONE_TO_ONE 0x40000000u
 
 struct osvgpu_spirv_draw {
     uint32_t scale[3], offset[3];
