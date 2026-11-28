@@ -2,6 +2,7 @@
 // The EXT and KHR names expose the same index type and feature structure.
 static constexpr osvgpu_draw_extension index_type_uint8_extensions[] = {
     {VK_EXT_INDEX_TYPE_UINT8_EXTENSION_NAME, VK_EXT_INDEX_TYPE_UINT8_SPEC_VERSION, 1u},
+    {VK_KHR_INDEX_TYPE_UINT8_EXTENSION_NAME, VK_KHR_INDEX_TYPE_UINT8_SPEC_VERSION, 2u},
 };
 
 static uint32_t index_type_uint8_extension_bit(const char *name)

@@ -43,6 +43,7 @@ static const osvgpu_device_extension_dependency osvgpu_device_extension_dependen
     // VK_KHR_draw_indirect_count and VK_AMD_draw_indirect_count have no
     // dependency.
     {VK_EXT_INDEX_TYPE_UINT8_EXTENSION_NAME, &VkInstance_T::properties2_enabled},
+    {VK_KHR_INDEX_TYPE_UINT8_EXTENSION_NAME, &VkInstance_T::properties2_enabled},
     {"VK_EXT_multi_draw", &VkInstance_T::properties2_enabled},
     {"VK_EXT_conditional_rendering", &VkInstance_T::properties2_enabled},
 };

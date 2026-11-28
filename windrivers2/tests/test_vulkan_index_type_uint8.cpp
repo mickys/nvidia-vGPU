@@ -102,6 +102,7 @@ int main(int argc, char **argv)
     create_instance(argv[1], nullptr);
     check_limits();
     run_uint8(VK_EXT_INDEX_TYPE_UINT8_EXTENSION_NAME, VK_INDEX_TYPE_UINT8_EXT);
+    run_uint8(VK_KHR_INDEX_TYPE_UINT8_EXTENSION_NAME, VK_INDEX_TYPE_UINT8_KHR);
     p_vkDestroyInstance(instance, nullptr);
     return failures ? 1 : 0;
 }
