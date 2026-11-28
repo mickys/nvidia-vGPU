@@ -135,6 +135,8 @@ int main(void)
     check(bits(qmd, 580, 4) == 3 && bits(qmd, 384, 32) == 1 &&
           bits(qmd, 416, 16) == 1 && bits(qmd, 448, 16) == 1,
           "QMD version and 1x1x1 grid");
+    check(bits(qmd, 134, 1) == 1 && bits(qmd, 191, 1) == 1 && bits(qmd, 186, 5) == 0,
+          "global caching with the constant cache invalidated for the reused CB0");
     check(bits(qmd, 592, 16) == 1 && bits(qmd, 608, 16) == 1 &&
           bits(qmd, 624, 16) == 1 && bits(qmd, 648, 9) == 24,
           "one-thread block and register count");

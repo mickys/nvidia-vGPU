@@ -87,6 +87,9 @@ static inline int osvgpu_encode_ada_compute_grid_qmd(
     osvgpu_qmd_set_bits(words, 580, 4, 3); /* QMDV03_00 */
     osvgpu_qmd_set_bits(words, 378, 1, 1); /* no API-visible call limit */
     osvgpu_qmd_set_bits(words, 134, 1, 1); /* global caching */
+    /* Every launch reuses the CB0 address with new contents. Without this the
+     * GPU keeps the previous launch's constants when no other work intervenes. */
+    osvgpu_qmd_set_bits(words, 191, 1, 1); /* invalidate shader constant cache */
     osvgpu_qmd_set_bits(words, 384, 32, x); /* CTA raster width */
     osvgpu_qmd_set_bits(words, 416, 16, y); /* CTA raster height */
     osvgpu_qmd_set_bits(words, 448, 16, z); /* CTA raster depth */
