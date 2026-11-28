@@ -29,6 +29,10 @@ static unsigned long faults, two_rectangle_packets;
 static UINT largest_packet;
 /* Behave like miniport 2026.11.27.357 instead of this tree's. */
 static bool released_miniport;
+/* Report the graphics queue capability. Only copies are executed. */
+static bool graphics_miniport;
+/* Report the compute queue capability. Only copies are executed. */
+static bool compute_miniport;
 
 static NTSTATUS APIENTRY open_adapter(const D3DKMT_OPENADAPTERFROMLUID *args)
 { const_cast<D3DKMT_OPENADAPTERFROMLUID *>(args)->hAdapter = 0x11; return STATUS_SUCCESS; }
@@ -43,8 +47,10 @@ static NTSTATUS APIENTRY query_adapter(const D3DKMT_QUERYADAPTERINFO *args)
     info->version = OSVGPU_UMD_ADAPTER_INFO_VERSION;
     info->size = sizeof(*info);
     info->device_id = 0x26b1;
-    info->features = OSVGPU_UMD_FEATURE_VULKAN_BUFFER_COPY;
-    info->reserved = released_miniport ? 0 : OSVGPU_UMD_ADAPTER_BUFFER_COPY_PITCH128;
+    info->features = OSVGPU_UMD_FEATURE_VULKAN_BUFFER_COPY |
+        (graphics_miniport ? OSVGPU_UMD_FEATURE_SPIRV_RENDER_PASS : 0u);
+    info->reserved = (released_miniport ? 0 : OSVGPU_UMD_ADAPTER_BUFFER_COPY_PITCH128) |
+        (compute_miniport ? OSVGPU_UMD_FEATURE2_SPIRV_COMPUTE_STORE : 0u);
     return STATUS_SUCCESS;
 }
 

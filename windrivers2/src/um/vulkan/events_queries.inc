@@ -317,25 +317,76 @@ static bool query_range(VkQueryPool pool, uint32_t first, uint32_t count)
     return first < pool->count && count <= pool->count - first;
 }
 
+// The result rules that vkGetQueryPoolResults and vkCmdCopyQueryPoolResults
+// share: flags, layout of the destination and what is written to it.
+static constexpr VkQueryResultFlags osvgpu_query_result_flags =
+    VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT |
+    VK_QUERY_RESULT_WITH_AVAILABILITY_BIT | VK_QUERY_RESULT_PARTIAL_BIT;
+
+static size_t query_result_element(VkQueryResultFlags flags)
+{
+    return (flags & VK_QUERY_RESULT_64_BIT) ? 8 : 4;
+}
+
+// position is the address or buffer offset of the first result and room the
+// bytes from there on. An empty range writes nothing, so it needs no room for a
+// result. The stride matters only between two results.
+static bool query_result_layout_valid(uint64_t position, uint64_t room,
+    uint32_t count, VkDeviceSize stride, VkQueryResultFlags flags)
+{
+    const size_t element = query_result_element(flags);
+    const bool availability = flags & VK_QUERY_RESULT_WITH_AVAILABILITY_BIT;
+    const size_t query_bytes = element * (availability ? 2 : 1);
+    return !(position % element) && !(count && room < query_bytes) &&
+        !(count > 1 && (!stride || stride % element ||
+            (availability && stride < query_bytes) ||
+            stride > (room - query_bytes) / (count - 1)));
+}
+
+static bool query_slots_available(const osvgpu_query_slot *slots, uint32_t count)
+{
+    uint32_t ready = 0;
+    while (ready < count && slots[ready].state == osvgpu_query_state::available)
+        ++ready;
+    return ready == count;
+}
+
+// Returns VK_NOT_READY if any of the queries is unavailable.
+static VkResult write_query_results(const osvgpu_query_slot *slots, uint32_t count,
+    uint8_t *data, VkDeviceSize stride, VkQueryResultFlags flags)
+{
+    const size_t element = query_result_element(flags);
+    const bool availability = flags & VK_QUERY_RESULT_WITH_AVAILABILITY_BIT;
+    VkResult result = VK_SUCCESS;
+    for (uint32_t i = 0; i < count; ++i) {
+        const auto &slot = slots[i];
+        const bool ready = slot.state == osvgpu_query_state::available;
+        if (!ready) result = VK_NOT_READY;
+        uint8_t *out = data + stride * i;
+        const auto put = [&](size_t index, uint64_t value) {
+            if (element == 8) {
+                std::memcpy(out + index * 8, &value, 8);
+            } else {
+                const uint32_t narrow = static_cast<uint32_t>(value);
+                std::memcpy(out + index * 4, &narrow, 4);
+            }
+        };
+        // An unavailable result is left untouched, or zero with PARTIAL.
+        if (ready) put(0, slot.value);
+        else if (flags & VK_QUERY_RESULT_PARTIAL_BIT) put(0, 0);
+        if (availability) put(1, ready ? 1 : 0);
+    }
+    return result;
+}
+
 static VKAPI_ATTR VkResult VKAPI_CALL get_query_pool_results(VkDevice device,
     VkQueryPool handle, uint32_t first, uint32_t count, size_t data_size,
     void *data, VkDeviceSize stride, VkQueryResultFlags flags)
 {
-    constexpr VkQueryResultFlags known = VK_QUERY_RESULT_64_BIT |
-        VK_QUERY_RESULT_WAIT_BIT | VK_QUERY_RESULT_WITH_AVAILABILITY_BIT |
-        VK_QUERY_RESULT_PARTIAL_BIT;
-    if (!device || !handle || !data || !data_size || (flags & ~known))
-        return VK_ERROR_INITIALIZATION_FAILED;
-    const size_t element = (flags & VK_QUERY_RESULT_64_BIT) ? 8 : 4;
-    const bool availability = flags & VK_QUERY_RESULT_WITH_AVAILABILITY_BIT;
-    const size_t query_bytes = element * (availability ? 2 : 1);
-    // An empty range is valid: it writes nothing, so it needs no room for a
-    // result. The stride matters only between two results.
-    if (reinterpret_cast<uintptr_t>(data) % element ||
-        (count && data_size < query_bytes) ||
-        (count > 1 && (!stride || stride % element ||
-            (availability && stride < query_bytes) ||
-            stride > (data_size - query_bytes) / (count - 1))))
+    if (!device || !handle || !data || !data_size ||
+        (flags & ~osvgpu_query_result_flags) ||
+        !query_result_layout_valid(reinterpret_cast<uintptr_t>(data), data_size,
+            count, stride, flags))
         return VK_ERROR_INITIALIZATION_FAILED;
     AcquireSRWLockExclusive(&device->sync_lock);
     VkQueryPool pool = VK_NULL_HANDLE;
@@ -351,37 +402,16 @@ static VKAPI_ATTR VkResult VKAPI_CALL get_query_pool_results(VkDevice device,
             ReleaseSRWLockExclusive(&device->sync_lock);
             return VK_ERROR_DEVICE_LOST;
         }
-        if (!(flags & VK_QUERY_RESULT_WAIT_BIT)) break;
-        uint32_t ready = 0;
-        while (ready < count &&
-            pool->slots[first + ready].state == osvgpu_query_state::available)
-            ++ready;
-        if (ready == count) break;
+        if (!(flags & VK_QUERY_RESULT_WAIT_BIT) ||
+            query_slots_available(pool->slots + first, count)) break;
         if (!SleepConditionVariableSRW(&device->sync_changed, &device->sync_lock,
                 INFINITE, 0)) {
             ReleaseSRWLockExclusive(&device->sync_lock);
             return VK_ERROR_UNKNOWN;
         }
     }
-    VkResult result = VK_SUCCESS;
-    for (uint32_t i = 0; i < count; ++i) {
-        const auto &slot = pool->slots[first + i];
-        const bool ready = slot.state == osvgpu_query_state::available;
-        if (!ready) result = VK_NOT_READY;
-        uint8_t *out = static_cast<uint8_t *>(data) + stride * i;
-        const auto put = [&](size_t index, uint64_t value) {
-            if (element == 8) {
-                std::memcpy(out + index * 8, &value, 8);
-            } else {
-                const uint32_t narrow = static_cast<uint32_t>(value);
-                std::memcpy(out + index * 4, &narrow, 4);
-            }
-        };
-        // An unavailable result is left untouched, or zero with PARTIAL.
-        if (ready) put(0, slot.value);
-        else if (flags & VK_QUERY_RESULT_PARTIAL_BIT) put(0, 0);
-        if (availability) put(1, ready ? 1 : 0);
-    }
+    const VkResult result = write_query_results(pool->slots + first, count,
+        static_cast<uint8_t *>(data), stride, flags);
     ReleaseSRWLockExclusive(&device->sync_lock);
     return result;
 }

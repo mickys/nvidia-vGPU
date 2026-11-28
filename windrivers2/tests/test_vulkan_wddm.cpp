@@ -87,6 +87,9 @@ extern "C" VKAPI_ATTR void VKAPI_CALL osvgpu_vulkan_fixture_cmd_copy_image2(
     VkCommandBuffer, const VkCopyImageInfo2 *);
 extern "C" VKAPI_ATTR void VKAPI_CALL osvgpu_vulkan_fixture_cmd_copy_image2_khr(
     VkCommandBuffer, const VkCopyImageInfo2KHR *);
+extern "C" VKAPI_ATTR void VKAPI_CALL osvgpu_vulkan_fixture_cmd_blit_image(
+    VkCommandBuffer, VkImage, VkImageLayout, VkImage, VkImageLayout, uint32_t,
+    const VkImageBlit *, VkFilter);
 extern "C" VKAPI_ATTR void VKAPI_CALL osvgpu_vulkan_fixture_cmd_blit_image2(
     VkCommandBuffer, const VkBlitImageInfo2 *);
 extern "C" VKAPI_ATTR void VKAPI_CALL osvgpu_vulkan_fixture_cmd_blit_image2_khr(
@@ -328,6 +331,11 @@ static bool fail_module_pin;
 static UINT module_pin_attempts;
 static unsigned char cpu_mapping[osvgpu_probe_buffer_bytes];
 static const void *backing_pages[2];
+// A blit executes through a third, staging allocation. Handle 46 while the
+// deferred blit test asks for it.
+static bool expect_blit_staging;
+static const unsigned char *blit_staging_page;
+static unsigned blit_staging_creates, blit_staging_destroys, blit_staging_renders;
 struct device_allocator_state {
     UINT allocated, freed, cache_scope_allocated;
     VkDevice lock_probe_device;
@@ -1466,8 +1474,9 @@ static void test_timeline_host_semaphores(PFN_vkGetInstanceProcAddr gipa,
         gdpa(device, "vkUnmapMemory"));
     const auto blit_bind_image = reinterpret_cast<PFN_vkBindImageMemory>(
         gdpa(device, "vkBindImageMemory"));
-    const auto record_blit = reinterpret_cast<PFN_vkCmdBlitImage>(
-        gdpa(device, "vkCmdBlitImage"));
+    // This mock device is transfer-only, so the fixture records without the
+    // queue requirement.
+    const PFN_vkCmdBlitImage record_blit = osvgpu_vulkan_fixture_cmd_blit_image;
     const auto record_blit_barrier = reinterpret_cast<PFN_vkCmdPipelineBarrier>(
         gdpa(device, "vkCmdPipelineBarrier"));
     assert(create_blit_image && destroy_blit_image && blit_image_requirements &&
@@ -1558,6 +1567,7 @@ static void test_timeline_host_semaphores(PFN_vkGetInstanceProcAddr gipa,
     VkFence blit_fence{};
     assert(create_deferred_fence(device, &deferred_fence_info, nullptr,
         &blit_fence) == VK_SUCCESS);
+    expect_blit_staging = true;
     const VkResult blit_submit_result = queue_submit(queue, 1, &blit_submit, blit_fence);
     if (blit_submit_result != VK_SUCCESS)
         std::printf("deferred blit submit result=%d\n", static_cast<int>(blit_submit_result));
@@ -1583,6 +1593,16 @@ static void test_timeline_host_semaphores(PFN_vkGetInstanceProcAddr gipa,
     expected_source_offset = expected_destination_offset = 0;
     expected_copy_bytes = 64;
     simulate_ranged_copy = true;
+    osvgpu_wddm_buffer_copy *const buffers[3] = {&command, &command_next, &command_final};
+    D3DDDI_ALLOCATIONLIST *const lists[3] = {refs, refs_next, refs_final};
+    osvgpu_wddm_buffer_copy saved_buffers[3];
+    D3DDDI_ALLOCATIONLIST saved_lists[3][2];
+    for (int i = 0; i < 3; ++i) {
+        saved_buffers[i] = *buffers[i];
+        std::memcpy(saved_lists[i], lists[i], sizeof(saved_lists[i]));
+        *buffers[i] = {};
+        std::memset(lists[i], 0, sizeof(saved_lists[i]));
+    }
     signal_info.semaphore = blit_wait;
     signal_info.value = 1;
     assert(signal(device, &signal_info) == VK_SUCCESS &&
@@ -1595,6 +1615,15 @@ static void test_timeline_host_semaphores(PFN_vkGetInstanceProcAddr gipa,
     assert(blit_map_memory(device, retained_image_memory[1], 0, 1, 0,
         &blit_map[1]) == VK_SUCCESS && *static_cast<unsigned char *>(blit_map[1]) == 0x6d);
     blit_unmap_memory(device, retained_image_memory[1]);
+    assert(blit_staging_creates == 1 && blit_staging_renders == 1 && blit_staging_destroys == 1);
+    expect_blit_staging = false;
+    // Later cases read what earlier packets left behind: put back every buffer
+    // the blit did not write.
+    for (int i = 0; i < 3; ++i) {
+        if (!buffers[i]->magic) *buffers[i] = saved_buffers[i];
+        if (!lists[i][0].hAllocation)
+            std::memcpy(lists[i], saved_lists[i], sizeof(saved_lists[i]));
+    }
     blit_free_memory(device, retained_image_memory[0], nullptr);
     blit_free_memory(device, retained_image_memory[1], nullptr);
     destroy_deferred_fence(device, blit_fence, nullptr);
@@ -2330,6 +2359,14 @@ static NTSTATUS APIENTRY create_allocation(D3DKMT_CREATEALLOCATION *args)
             mutable_desc->gpu_virtual_address;
         return STATUS_SUCCESS;
     }
+    if (expect_blit_staging && blit_staging_creates == 0 && trace.back() == 'T') {
+        auto &staging = args->pAllocationInfo[0];
+        assert(args->NumAllocations == 1 && !staging.hAllocation && staging.pSystemMem);
+        blit_staging_page = static_cast<const unsigned char *>(staging.pSystemMem);
+        staging.hAllocation = 46;
+        ++blit_staging_creates;
+        return STATUS_SUCCESS;
+    }
     const bool second = trace.back() == 'S';
     const char step = second ? 'T' : 'S';
     trace += step;
@@ -2368,6 +2405,13 @@ static NTSTATUS APIENTRY destroy_allocation(const D3DKMT_DESTROYALLOCATION2 *arg
         if (invalid_buffer_destroy) return STATUS_INVALID_HANDLE;
         if (fail_buffer_destroy) return STATUS_DEVICE_BUSY;
         resource->live = false;
+        return STATUS_SUCCESS;
+    }
+    if (allocation == 46) {
+        MEMORY_BASIC_INFORMATION memory{};
+        assert(expect_blit_staging && VirtualQuery(blit_staging_page, &memory, sizeof(memory)) &&
+            memory.State == MEM_COMMIT);
+        ++blit_staging_destroys;
         return STATUS_SUCCESS;
     }
     assert(allocation == 44 || allocation == 45);
@@ -2421,6 +2465,36 @@ static NTSTATUS APIENTRY render(D3DKMT_RENDER *args)
     assert(!std::memcmp(&args->Flags, &flags, sizeof(flags)));
     assert(!args->CommandOffset && args->CommandLength == sizeof(command));
     assert(args->NewCommandBufferSize == sizeof(command) && args->NewAllocationListSize == 2);
+    if (expect_blit_staging) {
+        // The blit test cleared every command buffer and list, so the ones
+        // that are filled in are those the driver wrote for this packet.
+        const osvgpu_wddm_buffer_copy &packet = command.magic ? command :
+            command_next.magic ? command_next : command_final;
+        const D3DDDI_ALLOCATIONLIST *list = refs[0].hAllocation ? refs :
+            refs_next[0].hAllocation ? refs_next : refs_final;
+        assert(packet.magic == OSVGPU_WDDM_COMMAND_MAGIC &&
+            packet.version == OSVGPU_WDDM_COMMAND_VERSION && packet.size == sizeof(packet) &&
+            packet.operation == OSVGPU_WDDM_COMMAND_COPY_BUFFER);
+        assert(list[0].hAllocation == 46 && !list[0].Value && list[1].hAllocation == 45 &&
+            list[1].Value == 1);
+        assert(!packet.source_offset && !packet.destination_offset && packet.bytes == 1);
+        check_backing(1, MEM_COMMIT);
+        *static_cast<unsigned char *>(const_cast<void *>(backing_pages[1])) =
+            blit_staging_page[0];
+        ++blit_staging_renders;
+        if (!render_round++) {
+            args->pNewCommandBuffer = &command_next;
+            args->pNewAllocationList = refs_next;
+        } else {
+            args->pNewCommandBuffer = &command_final;
+            args->pNewAllocationList = refs_final;
+        }
+        args->NewCommandBufferSize = short_next_buffers ? sizeof(command) - 1 : sizeof(command);
+        args->NewAllocationListSize = short_next_buffers ? 1 : 2;
+        active_command = static_cast<osvgpu_wddm_buffer_copy *>(args->pNewCommandBuffer);
+        active_refs = args->pNewAllocationList;
+        return STATUS_SUCCESS;
+    }
     assert(active_command->magic == OSVGPU_WDDM_COMMAND_MAGIC &&
         active_command->version == OSVGPU_WDDM_COMMAND_VERSION);
     assert(active_command->size == sizeof(command) && active_command->operation == OSVGPU_WDDM_COMMAND_COPY_BUFFER);
@@ -2947,8 +3021,9 @@ static void test_external_capability_handlers(VkInstance instance, VkPhysicalDev
                 static_cast<VkExternalMemoryHandleTypeFlags>(handle_type));
     }
 
+    // A format without support. (RGBA8 UNORM is a linear transfer format.)
     image_info.pNext = nullptr;
-    image_info.format = VK_FORMAT_R8G8B8A8_UNORM;
+    image_info.format = VK_FORMAT_R8G8B8A8_SRGB;
     image_out = {};
     image_out.sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_PROPERTIES_2;
     image_out.pNext = &ordinary_tail;
@@ -3397,7 +3472,9 @@ static void test_public_buffer_memory(PFN_vkGetInstanceProcAddr gipa,
         gdpa(device, "vkFlushMappedMemoryRanges"));
     const auto invalidate = reinterpret_cast<PFN_vkInvalidateMappedMemoryRanges>(
         gdpa(device, "vkInvalidateMappedMemoryRanges"));
-    assert(!gipa(instance, "vkCmdClearColorImage") && !gdpa(device, "vkCmdClearColorImage"));
+    // Core 1.0: resolves on every device. Recording is refused without a
+    // graphics queue (tests/test_vulkan_transfer2.cpp).
+    assert(gipa(instance, "vkCmdClearColorImage") && gdpa(device, "vkCmdClearColorImage"));
     assert(!gdpa(device, "vkGetBufferDeviceAddress") &&
         !gdpa(device, "vkGetBufferDeviceAddressKHR") &&
         !gdpa(device, "vkGetBufferDeviceAddressEXT") &&
@@ -3443,7 +3520,7 @@ static void test_public_buffer_memory(PFN_vkGetInstanceProcAddr gipa,
         create_fence && destroy_fence && get_fence_status && reset_fences && wait_for_fences &&
         create_semaphore && destroy_semaphore && copy2 && copy2_khr &&
         !gdpa(device, "vkCmdCopyBuffer2") && !gdpa(device, "vkCmdCopyBuffer2KHR") &&
-        !gipa(instance, "vkCmdCopyBuffer2") && !gipa(instance, "vkCmdCopyBuffer2KHR"));
+        !gipa(instance, "vkCmdCopyBuffer2") && gipa(instance, "vkCmdCopyBuffer2KHR"));
     test_concurrent_memory_lifecycle(device, allocate_memory, free_memory);
     const char *device_commands[] = {"vkCreateBuffer", "vkDestroyBuffer",
         "vkGetBufferMemoryRequirements", "vkAllocateMemory", "vkFreeMemory",
@@ -8239,7 +8316,8 @@ static void test_host_copy_capability_queries(VkPhysicalDevice physical)
     properties.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
     properties.pNext = &host;
     osvgpu_vulkan_test_get_properties2(physical, &properties);
-    assert(host.copySrcLayoutCount == 2 && host.copyDstLayoutCount == 2);
+    // This mock reports the copy fix, so VK_EXT_host_image_copy is offered.
+    assert(host.copySrcLayoutCount == 3 && host.copyDstLayoutCount == 3);
     assert(host.identicalMemoryTypeRequirements == VK_TRUE);
     for (uint32_t i = 0; i < VK_UUID_SIZE; ++i) assert(host.optimalTilingLayoutUUID[i] == 0);
 
@@ -8248,15 +8326,17 @@ static void test_host_copy_capability_queries(VkPhysicalDevice physical)
     osvgpu_vulkan_test_get_properties2(physical, &properties);
     assert(host.copySrcLayoutCount == 1 && host.copyDstLayoutCount == 2);
     assert(src[0] == VK_IMAGE_LAYOUT_GENERAL && src[1] == static_cast<VkImageLayout>(canary));
-    assert(dst[0] == VK_IMAGE_LAYOUT_GENERAL && dst[1] == VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL &&
+    assert(dst[0] == VK_IMAGE_LAYOUT_GENERAL && dst[1] == VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL &&
         dst[2] == static_cast<VkImageLayout>(canary));
     host.copySrcLayoutCount = 4; host.copyDstLayoutCount = 4;
     osvgpu_vulkan_test_get_properties2(physical, &properties);
-    assert(host.copySrcLayoutCount == 2 && host.copyDstLayoutCount == 2);
+    assert(host.copySrcLayoutCount == 3 && host.copyDstLayoutCount == 3);
     assert(src[0] == VK_IMAGE_LAYOUT_GENERAL && src[1] == VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL &&
-        src[2] == static_cast<VkImageLayout>(canary));
-    assert(dst[0] == VK_IMAGE_LAYOUT_GENERAL && dst[1] == VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL &&
-        dst[2] == static_cast<VkImageLayout>(canary));
+        src[2] == VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL &&
+        src[3] == static_cast<VkImageLayout>(canary));
+    assert(dst[0] == VK_IMAGE_LAYOUT_GENERAL && dst[1] == VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL &&
+        dst[2] == VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL &&
+        dst[3] == static_cast<VkImageLayout>(canary));
 
     struct UnknownChain { VkStructureType sType; void *pNext; uint32_t value; } unknown{};
     unknown.sType = static_cast<VkStructureType>(0x7ffffffe);
@@ -8273,7 +8353,11 @@ static void test_host_copy_capability_queries(VkPhysicalDevice physical)
     osvgpu_vulkan_test_get_format_properties2(physical, VK_FORMAT_R8_UNORM, &format);
     assert(properties3.linearTilingFeatures & VK_FORMAT_FEATURE_2_HOST_IMAGE_TRANSFER_BIT);
     assert(!(properties3.optimalTilingFeatures & VK_FORMAT_FEATURE_2_HOST_IMAGE_TRANSFER_BIT));
-    osvgpu_vulkan_test_get_format_properties2(physical, VK_FORMAT_R8G8B8A8_UNORM, &format);
+    for (const VkFormat four_byte : {VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_B8G8R8A8_UNORM}) {
+        osvgpu_vulkan_test_get_format_properties2(physical, four_byte, &format);
+        assert(properties3.linearTilingFeatures & VK_FORMAT_FEATURE_2_HOST_IMAGE_TRANSFER_BIT);
+    }
+    osvgpu_vulkan_test_get_format_properties2(physical, VK_FORMAT_R8G8B8A8_SRGB, &format);
     assert(!(properties3.linearTilingFeatures & VK_FORMAT_FEATURE_2_HOST_IMAGE_TRANSFER_BIT));
 
     VkHostImageCopyDevicePerformanceQuery performance{};
@@ -8328,7 +8412,7 @@ static void test_public_linear_images(PFN_vkGetInstanceProcAddr gipa,
     assert(get_image_format(physical, VK_FORMAT_R8_UNORM, VK_IMAGE_TYPE_2D,
         VK_IMAGE_TILING_LINEAR, VK_IMAGE_USAGE_STORAGE_BIT, 0,
         &image_props) == VK_ERROR_FORMAT_NOT_SUPPORTED);
-    assert(get_image_format(physical, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_TYPE_2D,
+    assert(get_image_format(physical, VK_FORMAT_R8G8B8A8_SRGB, VK_IMAGE_TYPE_2D,
         VK_IMAGE_TILING_LINEAR, VK_IMAGE_USAGE_TRANSFER_SRC_BIT, 0,
         &image_props) == VK_ERROR_FORMAT_NOT_SUPPORTED);
     assert(get_image_format(physical, VK_FORMAT_R8_UNORM, VK_IMAGE_TYPE_2D,
@@ -8403,27 +8487,31 @@ static void test_public_linear_images(PFN_vkGetInstanceProcAddr gipa,
     const auto copy_image_to_buffer = reinterpret_cast<PFN_vkCmdCopyImageToBuffer>(
         gdpa(device, "vkCmdCopyImageToBuffer"));
     const auto copy_image = reinterpret_cast<PFN_vkCmdCopyImage>(gdpa(device, "vkCmdCopyImage"));
+    // This device did not enable VK_EXT_host_image_copy; the instance lookup
+    // still returns the commands of an available extension.
     assert(!gipa(instance, "vkTransitionImageLayout") &&
-        !gipa(instance, "vkTransitionImageLayoutEXT") &&
+        gipa(instance, "vkTransitionImageLayoutEXT") &&
         !gdpa(device, "vkTransitionImageLayout") &&
         !gdpa(device, "vkTransitionImageLayoutEXT"));
     const auto transition_core = osvgpu_vulkan_fixture_transition_image_layout;
     const auto transition_ext = osvgpu_vulkan_fixture_transition_image_layout;
 
-    const auto blit_image = reinterpret_cast<PFN_vkCmdBlitImage>(gdpa(device, "vkCmdBlitImage"));
+    const PFN_vkCmdBlitImage blit_image = osvgpu_vulkan_fixture_cmd_blit_image;
+    // This device did not enable VK_KHR_copy_commands2; the instance lookup
+    // still returns the commands of an available extension.
     assert(!gipa(instance, "vkCmdCopyBufferToImage2") &&
-        !gipa(instance, "vkCmdCopyBufferToImage2KHR") &&
+        gipa(instance, "vkCmdCopyBufferToImage2KHR") &&
         !gipa(instance, "vkCmdCopyImageToBuffer2") &&
-        !gipa(instance, "vkCmdCopyImageToBuffer2KHR") &&
+        gipa(instance, "vkCmdCopyImageToBuffer2KHR") &&
         !gdpa(device, "vkCmdCopyBufferToImage2") &&
         !gdpa(device, "vkCmdCopyBufferToImage2KHR") &&
         !gdpa(device, "vkCmdCopyImageToBuffer2") &&
         !gdpa(device, "vkCmdCopyImageToBuffer2KHR"));
-    assert(!gipa(instance, "vkCmdCopyImage2") && !gipa(instance, "vkCmdCopyImage2KHR") &&
+    assert(!gipa(instance, "vkCmdCopyImage2") && gipa(instance, "vkCmdCopyImage2KHR") &&
         !gdpa(device, "vkCmdCopyImage2") && !gdpa(device, "vkCmdCopyImage2KHR"));
     assert(!gipa(instance, "vkGetImageSubresourceLayout2") &&
         !gipa(instance, "vkGetImageSubresourceLayout2KHR") &&
-        !gipa(instance, "vkGetImageSubresourceLayout2EXT") &&
+        gipa(instance, "vkGetImageSubresourceLayout2EXT") &&
         !gdpa(device, "vkGetImageSubresourceLayout2") &&
         !gdpa(device, "vkGetImageSubresourceLayout2KHR") &&
         !gdpa(device, "vkGetImageSubresourceLayout2EXT"));
@@ -8554,15 +8642,30 @@ static void test_public_linear_images(PFN_vkGetInstanceProcAddr gipa,
     bad_view_info.image = VK_NULL_HANDLE;
     assert(create_image_view(device, &bad_view_info, nullptr, &failed_view) ==
         VK_ERROR_FEATURE_NOT_PRESENT && !failed_view);
-    VkBaseInStructure view_chain{static_cast<VkStructureType>(0x7ffffffe), nullptr};
-    VkImageViewCreateInfo chained_view = view_info;
-    chained_view.pNext = &view_chain;
-    assert(create_image_view(device, &chained_view, nullptr, &failed_view) ==
+    // A structure the device does not support is skipped; a loop is refused.
+    layer_private_create_info view_layer{layer_private_stype, nullptr, 0x77};
+    bad_view_info = view_info;
+    bad_view_info.pNext = &view_layer;
+    VkImageView chained_view{};
+    assert(create_image_view(device, &bad_view_info, &image_allocator, &chained_view) ==
+        VK_SUCCESS && chained_view);
+    destroy_image_view(device, chained_view, &image_allocator);
+    assert(view_layer.sType == layer_private_stype && !view_layer.pNext);
+    view_layer.pNext = &view_layer;
+    assert(create_image_view(device, &bad_view_info, nullptr, &failed_view) ==
         VK_ERROR_INITIALIZATION_FAILED && !failed_view);
-    // Direct fixture only. A cycle is a malformed chain with readable nodes.
-    view_chain.pNext = &view_chain;
-    assert(create_image_view(device, &chained_view, nullptr, &failed_view) ==
-        VK_ERROR_INITIALIZATION_FAILED && !failed_view);
+    VkImageCreateInfo chained_image_info = image_info;
+    layer_private_create_info image_layer{layer_private_stype, nullptr, 0x78};
+    chained_image_info.pNext = &image_layer;
+    VkImage chained_image{};
+    assert(create_image(device, &chained_image_info, &image_allocator, &chained_image) ==
+        VK_SUCCESS && chained_image);
+    destroy_image(device, chained_image, &image_allocator);
+    assert(chained_image_info.pNext == &image_layer && image_layer.sType == layer_private_stype);
+    image_layer.pNext = &image_layer;
+    chained_image = reinterpret_cast<VkImage>(static_cast<uintptr_t>(1));
+    assert(create_image(device, &chained_image_info, &image_allocator, &chained_image) !=
+        VK_SUCCESS && !chained_image);
     VkAllocationCallbacks invalid_view_allocator = image_allocator;
     invalid_view_allocator.pfnFree = nullptr;
     assert(create_image_view(device, &view_info, &invalid_view_allocator, &failed_view) ==
@@ -8846,7 +8949,7 @@ static void test_public_linear_images(PFN_vkGetInstanceProcAddr gipa,
     assert(!std::memcmp(&queried_layout.subresourceLayout, &empty_layout, sizeof(empty_layout)));
     invalid_device_info = device_subresource_info;
     VkImageCreateInfo invalid_layout_create = image_info;
-    invalid_layout_create.format = VK_FORMAT_R8G8B8A8_UNORM;
+    invalid_layout_create.format = VK_FORMAT_R8G8B8A8_SRGB;
     invalid_device_info.pCreateInfo = &invalid_layout_create;
     queried_layout.subresourceLayout = layout;
     osvgpu_vulkan_fixture_get_device_image_subresource_layout(device,
@@ -9605,9 +9708,9 @@ static void test_public_linear_images(PFN_vkGetInstanceProcAddr gipa,
     assert(osvgpu_vulkan_fixture_copy_memory_to_image_ext(device, host_image,
         VK_IMAGE_LAYOUT_GENERAL, 1, reinterpret_cast<const VkMemoryToImageCopyEXT *>(
             &null_host_pointer)) == VK_ERROR_INITIALIZATION_FAILED);
-    assert(!gipa(instance, "vkCopyMemoryToImage") && !gipa(instance, "vkCopyMemoryToImageEXT") &&
-        !gipa(instance, "vkCopyImageToMemory") && !gipa(instance, "vkCopyImageToMemoryEXT") &&
-        !gipa(instance, "vkCopyImageToImage") && !gipa(instance, "vkCopyImageToImageEXT") &&
+    assert(!gipa(instance, "vkCopyMemoryToImage") && gipa(instance, "vkCopyMemoryToImageEXT") &&
+        !gipa(instance, "vkCopyImageToMemory") && gipa(instance, "vkCopyImageToMemoryEXT") &&
+        !gipa(instance, "vkCopyImageToImage") && gipa(instance, "vkCopyImageToImageEXT") &&
         !gdpa(device, "vkCopyMemoryToImage") && !gdpa(device, "vkCopyMemoryToImageEXT") &&
         !gdpa(device, "vkCopyImageToMemory") && !gdpa(device, "vkCopyImageToMemoryEXT") &&
         !gdpa(device, "vkCopyImageToImage") && !gdpa(device, "vkCopyImageToImageEXT"));
@@ -10322,7 +10425,10 @@ static void test_public_linear_images(PFN_vkGetInstanceProcAddr gipa,
     invalid_regions[0] = between;
     invalid_regions[1] = between;
     invalid_regions[1].sType = VK_STRUCTURE_TYPE_IMAGE_COPY_2;
-    invalid_regions[1].pNext = &between;
+    // Legal chains are skipped (test_vulkan_transfer2); a looping one is refused.
+    VkBaseInStructure looping_node{static_cast<VkStructureType>(0x7fff0001), nullptr};
+    looping_node.pNext = &looping_node;
+    invalid_regions[1].pNext = &looping_node;
     VkCopyImageInfo2 invalid_info = between_info;
     invalid_info.regionCount = 2;
     invalid_info.pRegions = invalid_regions;
@@ -10438,36 +10544,44 @@ static void test_public_linear_images(PFN_vkGetInstanceProcAddr gipa,
         for (unsigned i = 8; i < 4096; ++i) assert(clear_bytes[i] == 0xcc);
         unmap_memory(device, one_d_memory);
     }
-    for (const float input_value : {std::numeric_limits<float>::quiet_NaN(),
-             std::numeric_limits<float>::infinity(),
-             -std::numeric_limits<float>::infinity()}) {
+    // Infinities clamp like other values; NaN has no defined conversion and
+    // becomes zero.
+    const struct { float input; unsigned char expected; } nonfinite[] = {
+        {std::numeric_limits<float>::infinity(), 255},
+        {std::numeric_limits<float>::quiet_NaN(), 0},
+        {-std::numeric_limits<float>::infinity(), 0}};
+    for (const auto &conversion : nonfinite) {
         assert(reset(command, 0) == VK_SUCCESS && begin(command, &begin_info) == VK_SUCCESS);
-        const VkClearColorValue input{{input_value, 0.0f, 0.0f, 1.0f}};
+        const VkClearColorValue input{{conversion.input, 0.0f, 0.0f, 1.0f}};
         osvgpu_vulkan_fixture_cmd_clear_color_image(command, one_d_image,
             VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &input, 1, &clear_range);
-        assert(end(command) == VK_ERROR_INITIALIZATION_FAILED);
-        const auto before = trace;
-        assert(submit(queue, 1, &submit_info, VK_NULL_HANDLE) == VK_ERROR_INITIALIZATION_FAILED &&
-            trace == before);
+        assert(end(command) == VK_SUCCESS);
+        api_expected_copy_count = 1;
+        api_expected_copy_index = 0;
+        api_expected_copies[0] = {0, 0, 8};
+        assert(submit(queue, 1, &submit_info, VK_NULL_HANDLE) == VK_SUCCESS &&
+            api_expected_copy_index == 1);
+        assert(map_memory(device, one_d_memory, 0, VK_WHOLE_SIZE, 0, &mapped) == VK_SUCCESS);
+        const auto *clear_bytes = static_cast<const unsigned char *>(mapped);
+        for (unsigned i = 0; i < 8; ++i) assert(clear_bytes[i] == conversion.expected);
+        for (unsigned i = 8; i < 4096; ++i) assert(clear_bytes[i] == 0xcc);
+        unmap_memory(device, one_d_memory);
     }
-    std::puts("PASS fixture clear-color conversion: clamping, half-step, nonfinite rejection and byte guards");
+    std::puts("PASS fixture clear-color conversion: clamping, half-step, nonfinite values and byte guards");
 
     // Run blits after the legacy image bytes and readback have been checked.
     // The new output occupies only the expanded destination buffer tail.
-    api_expected_copy_count = 100;
+    // Three 8x4 blits, each one packet per destination row from its staging
+    // buffer into the destination, then four rows of the readback copy.
+    api_expected_copy_count = 16;
     api_expected_copy_index = 0;
-    for (unsigned pass = 0; pass < 3; ++pass) {
-        const bool flipped = pass != 1;
-        for (UINT y = 0; y < 4; ++y) for (UINT x = 0; x < 8; ++x) {
-            const UINT sx = flipped ? 3 - x / 2 : x / 2;
-            const UINT sy = y / 2;
-            api_expected_copies[pass * 32 + y * 8 + x] = {sy * 8 + sx, y * 8 + x, 1};
-        }
-    }
-    api_expected_copies[96] = {0, 40, 8};
-    api_expected_copies[97] = {8, 48, 8};
-    api_expected_copies[98] = {16, 56, 8};
-    api_expected_copies[99] = {24, 64, 8};
+    for (unsigned pass = 0; pass < 3; ++pass)
+        for (UINT y = 0; y < 4; ++y)
+            api_expected_copies[pass * 4 + y] = {y * 8, y * 8, 8};
+    api_expected_copies[12] = {0, 40, 8};
+    api_expected_copies[13] = {8, 48, 8};
+    api_expected_copies[14] = {16, 56, 8};
+    api_expected_copies[15] = {24, 64, 8};
     assert(reset(command, 0) == VK_SUCCESS && begin(command, &begin_info) == VK_SUCCESS);
     barrier_image(command, destination_image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
         VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_ACCESS_TRANSFER_READ_BIT,
@@ -10579,14 +10693,12 @@ static void test_public_linear_images(PFN_vkGetInstanceProcAddr gipa,
     barrier(command, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT,
         0, 0, nullptr, 1, &blit_host_destination, 0, nullptr);
     const UINT downscale_source_x[] = {0, 2, 3};
-    api_expected_copy_count = 10;
+    api_expected_copy_count = 6;
     api_expected_copy_index = 0;
     for (UINT y = 0; y < 2; ++y)
-        for (UINT x = 0; x < 3; ++x)
-            api_expected_copies[y * 3 + x] = {(1 - y) * 8 + downscale_source_x[x],
-                y * 8 + 2 - x, 1};
+        api_expected_copies[y] = {y * 3, y * 8, 3};
     for (UINT y = 0; y < 4; ++y)
-        api_expected_copies[6 + y] = {y * 8, 40 + y * 8, 8};
+        api_expected_copies[2 + y] = {y * 8, 40 + y * 8, 8};
     assert(end(command) == VK_SUCCESS);
     assert(submit(queue, 1, &blit_submit, VK_NULL_HANDLE) == VK_SUCCESS &&
         api_expected_copy_index == api_expected_copy_count);
@@ -10756,13 +10868,15 @@ static void test_public_linear_images(PFN_vkGetInstanceProcAddr gipa,
     }
     // Invalid top-level and region metadata, a malformed later region, and
     // allocator failure must leave no partially recorded transfer.
+    VkBaseInStructure loop2{static_cast<VkStructureType>(0x7fff0002), nullptr};
+    loop2.pNext = &loop2;
     for (int direction = 0; direction < 2; ++direction) {
         for (int alias = 0; alias < 2; ++alias) {
             assert(reset(command, 0) == VK_SUCCESS && begin(command, &begin_info) == VK_SUCCESS);
             if (direction == 0) {
                 auto info = upload2;
                 auto bad = copy2_regions;
-                bad[1].pNext = &upload2;
+                bad[1].pNext = &loop2;
                 info.pRegions = bad.data();
                 if (!alias) osvgpu_vulkan_fixture_cmd_copy_buffer_to_image2(command, &info);
                 else osvgpu_vulkan_fixture_cmd_copy_buffer_to_image2_khr(command,
@@ -10782,7 +10896,7 @@ static void test_public_linear_images(PFN_vkGetInstanceProcAddr gipa,
                 auto info = upload2; info.sType = VK_STRUCTURE_TYPE_COPY_IMAGE_INFO_2;
                 osvgpu_vulkan_fixture_cmd_copy_buffer_to_image2(command, &info);
             } else if (!alias) {
-                auto info = download2; info.pNext = &upload2;
+                auto info = download2; info.pNext = &loop2;
                 osvgpu_vulkan_fixture_cmd_copy_image_to_buffer2(command, &info);
             } else if (direction == 0) {
                 auto info = upload2; info.regionCount = 2; info.pRegions = nullptr;
@@ -10922,11 +11036,11 @@ static void test_public_linear_images(PFN_vkGetInstanceProcAddr gipa,
     shared_blits[0].dstOffsets[1] = {4, 5, 1};
     shared_blits[1].dstOffsets[0].x = 1;
     shared_blits[1].dstOffsets[1].x = 2;
-    api_expected_copies[blit_trace_start] = {0, 18, 1};
-    api_expected_copies[blit_trace_start + 1] = {1, 19, 1};
-    api_expected_copies[blit_trace_start + 2] = {4, 25, 1};
-    api_expected_copies[blit_trace_start + 3] = {12, 29, 1};
-    api_expected_copy_count = blit_trace_start + 4;
+    // One packet per destination row, from the staging buffer.
+    api_expected_copies[blit_trace_start] = {0, 18, 2};
+    api_expected_copies[blit_trace_start + 1] = {2, 25, 1};
+    api_expected_copies[blit_trace_start + 2] = {3, 29, 1};
+    api_expected_copy_count = blit_trace_start + 3;
     assert(begin(command, &begin_info) == VK_SUCCESS);
     blit_image(command, source_image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
         shared_image, VK_IMAGE_LAYOUT_GENERAL, 2, shared_blits, VK_FILTER_NEAREST);
@@ -10955,9 +11069,8 @@ static void test_public_linear_images(PFN_vkGetInstanceProcAddr gipa,
     same_image_blit.srcOffsets[1] = {2, 1, 1};
     same_image_blit.dstOffsets[0] = {2, 7, 0};
     same_image_blit.dstOffsets[1] = {4, 8, 1};
-    api_expected_copies[blit_trace_start] = {0, 30, 1};
-    api_expected_copies[blit_trace_start + 1] = {1, 31, 1};
-    api_expected_copy_count = blit_trace_start + 2;
+    api_expected_copies[blit_trace_start] = {0, 30, 2};
+    api_expected_copy_count = blit_trace_start + 1;
     assert(begin(command, &begin_info) == VK_SUCCESS);
     blit_image(command, shared_image, VK_IMAGE_LAYOUT_GENERAL,
         shared_image, VK_IMAGE_LAYOUT_GENERAL, 1, &same_image_blit, VK_FILTER_NEAREST);
@@ -12857,15 +12970,15 @@ int main()
     assert(enumerate_device_extensions);
     uint32_t extension_count = 0;
     assert(enumerate_device_extensions(physical, nullptr, &extension_count, nullptr) ==
-        VK_SUCCESS && extension_count == 10);
-    VkExtensionProperties extensions[10]{};
+        VK_SUCCESS && extension_count == 16);
+    VkExtensionProperties extensions[16]{};
     extension_count = 1;
     assert(enumerate_device_extensions(physical, nullptr, &extension_count, extensions) ==
         VK_INCOMPLETE && extension_count == 1 &&
         std::strcmp(extensions[0].extensionName, VK_KHR_MAINTENANCE1_EXTENSION_NAME) == 0);
-    extension_count = 10;
+    extension_count = 16;
     assert(enumerate_device_extensions(physical, nullptr, &extension_count, extensions) ==
-        VK_SUCCESS && extension_count == 10 &&
+        VK_SUCCESS && extension_count == 16 &&
         std::strcmp(extensions[0].extensionName, VK_KHR_MAINTENANCE1_EXTENSION_NAME) == 0 &&
         std::strcmp(extensions[1].extensionName, VK_KHR_BIND_MEMORY_2_EXTENSION_NAME) == 0 &&
         std::strcmp(extensions[2].extensionName, VK_KHR_GET_MEMORY_REQUIREMENTS_2_EXTENSION_NAME) == 0 &&
@@ -12883,8 +12996,22 @@ int main()
         extensions[7].specVersion == VK_KHR_DEFERRED_HOST_OPERATIONS_SPEC_VERSION &&
         std::strcmp(extensions[8].extensionName, VK_KHR_MAINTENANCE3_EXTENSION_NAME) == 0 &&
         extensions[8].specVersion == VK_KHR_MAINTENANCE3_SPEC_VERSION &&
-        std::strcmp(extensions[9].extensionName, VK_KHR_TIMELINE_SEMAPHORE_EXTENSION_NAME) == 0 &&
-        extensions[9].specVersion == VK_KHR_TIMELINE_SEMAPHORE_SPEC_VERSION);
+        std::strcmp(extensions[9].extensionName, VK_EXT_MEMORY_PRIORITY_EXTENSION_NAME) == 0 &&
+        extensions[9].specVersion == VK_EXT_MEMORY_PRIORITY_SPEC_VERSION &&
+        std::strcmp(extensions[10].extensionName,
+            VK_EXT_PAGEABLE_DEVICE_LOCAL_MEMORY_EXTENSION_NAME) == 0 &&
+        extensions[10].specVersion == VK_EXT_PAGEABLE_DEVICE_LOCAL_MEMORY_SPEC_VERSION &&
+        std::strcmp(extensions[11].extensionName, VK_AMD_BUFFER_MARKER_EXTENSION_NAME) == 0 &&
+        extensions[11].specVersion == VK_AMD_BUFFER_MARKER_SPEC_VERSION &&
+        std::strcmp(extensions[12].extensionName, VK_KHR_TIMELINE_SEMAPHORE_EXTENSION_NAME) == 0 &&
+        extensions[12].specVersion == VK_KHR_TIMELINE_SEMAPHORE_SPEC_VERSION &&
+        std::strcmp(extensions[13].extensionName, VK_KHR_COPY_COMMANDS_2_EXTENSION_NAME) == 0 &&
+        extensions[13].specVersion == VK_KHR_COPY_COMMANDS_2_SPEC_VERSION &&
+        std::strcmp(extensions[14].extensionName,
+            VK_KHR_FORMAT_FEATURE_FLAGS_2_EXTENSION_NAME) == 0 &&
+        extensions[14].specVersion == VK_KHR_FORMAT_FEATURE_FLAGS_2_SPEC_VERSION &&
+        std::strcmp(extensions[15].extensionName, VK_EXT_HOST_IMAGE_COPY_EXTENSION_NAME) == 0 &&
+        extensions[15].specVersion == VK_EXT_HOST_IMAGE_COPY_SPEC_VERSION);
     for (const auto &extension : extensions) {
         assert(std::strcmp(extension.extensionName, VK_KHR_CALIBRATED_TIMESTAMPS_EXTENSION_NAME) &&
             std::strcmp(extension.extensionName, VK_EXT_CALIBRATED_TIMESTAMPS_EXTENSION_NAME));

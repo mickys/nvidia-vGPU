@@ -2583,7 +2583,10 @@ static const char *const needs_properties2[] = {"VK_EXT_discard_rectangles",
     "VK_KHR_timeline_semaphore", "VK_KHR_maintenance3", "VK_EXT_conditional_rendering",
     "VK_EXT_multi_draw", "VK_KHR_pipeline_executable_properties",
     "VK_EXT_pipeline_properties", "VK_EXT_pipeline_creation_cache_control",
-    "VK_EXT_shader_module_identifier"};
+    "VK_EXT_shader_module_identifier",
+    "VK_KHR_copy_commands2", "VK_KHR_format_feature_flags2",
+    "VK_EXT_host_image_copy", "VK_EXT_memory_priority",
+    "VK_EXT_pageable_device_local_memory"};
 static const char *const private_data_commands[] = {"vkCreatePrivateDataSlotEXT",
     "vkDestroyPrivateDataSlotEXT", "vkSetPrivateDataEXT", "vkGetPrivateDataEXT"};
 

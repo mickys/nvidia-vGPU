@@ -3,10 +3,13 @@
 // vkCreateImage.
 
 // The queue family list is ignored under exclusive sharing. Clear it before the
-// profile check, which describes exclusive images only.
+// profile check, which describes exclusive images only. The device offers
+// nothing that gives vkCreateImage a structure to act on. The caller has
+// already validated the chain through create_chain.inc.
 static VkImageCreateInfo normalized_image_create_info(const VkImageCreateInfo &info)
 {
     VkImageCreateInfo out = info;
+    out.pNext = nullptr;
     if (out.sharingMode == VK_SHARING_MODE_EXCLUSIVE) {
         out.queueFamilyIndexCount = 0;
         out.pQueueFamilyIndices = nullptr;

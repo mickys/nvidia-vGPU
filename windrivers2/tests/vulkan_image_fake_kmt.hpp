@@ -39,6 +39,19 @@ static allocation last_attachment;
 // Model a miniport that runs every byte-copy shape. Cleared with the released
 // shape selection. Only an ICD that gates shapes on the capability reads it.
 static bool fixed_copy = true;
+// Extra second-word capability bits, for the compute queue profile.
+static UINT extra_adapter_bits;
+// Count and ignore every packet that is not a byte copy (render passes).
+static bool accept_other_packets;
+static unsigned long other_packets;
+// Let a lock return an allocation's backing, for reads of color attachments. No
+// packet writes pixels here, so a test supplies an attachment's contents itself.
+static bool readable_locks;
+static unsigned long locks, unlocks;
+// What the video memory manager would report for each allocation, and how often
+// a priority was set. A new allocation is at the WDDM normal priority.
+static UINT allocation_priority[max_allocations];
+static unsigned long priority_sets;
 
 static NTSTATUS APIENTRY open_adapter(const D3DKMT_OPENADAPTERFROMLUID *args)
 { const_cast<D3DKMT_OPENADAPTERFROMLUID *>(args)->hAdapter = 0x11; return STATUS_SUCCESS; }
@@ -65,6 +78,7 @@ static NTSTATUS APIENTRY query_adapter(const D3DKMT_QUERYADAPTERINFO *args)
 #ifdef OSVGPU_UMD_ADAPTER_BUFFER_COPY_PITCH128
     if (fixed_copy) info->reserved |= OSVGPU_UMD_ADAPTER_BUFFER_COPY_PITCH128;
 #endif
+    info->reserved |= extra_adapter_bits;
     return STATUS_SUCCESS;
 }
 
@@ -109,6 +123,7 @@ static NTSTATUS APIENTRY create_allocation(D3DKMT_CREATEALLOCATION *args)
             desc->allocation_bytes, depth, desc->width, desc->height, desc->pitch};
         info.hAllocation = i;
         desc->gpu_virtual_address = 0x100000000ull + (uint64_t{i} << 24);
+        allocation_priority[i] = 0x78000000u;
         ++live_allocations;
         if (attachment) {
             ++attachment_allocations;
@@ -167,6 +182,7 @@ static NTSTATUS APIENTRY render(D3DKMT_RENDER *args)
         if (depth_clears < ARRAYSIZE(depth_clear_bounds))
             std::memcpy(depth_clear_bounds[depth_clears], packet.bounds, sizeof(packet.bounds));
         ++depth_clears;
+        if (accept_other_packets) ++other_packets;
         args->pNewCommandBuffer = command_buffer;
         args->pNewAllocationList = allocation_list;
         return STATUS_SUCCESS;
@@ -203,8 +219,17 @@ static NTSTATUS APIENTRY render(D3DKMT_RENDER *args)
         for (UINT y = top; y < bottom; ++y)
             for (UINT x = left; x < right; ++x)
                 std::memcpy(target.backing + y * target.pitch + x * 4, rgba, sizeof(rgba));
+        if (accept_other_packets) ++other_packets;
         args->pNewCommandBuffer = command_buffer;
         args->pNewAllocationList = allocation_list;
+        return STATUS_SUCCESS;
+    }
+    if (accept_other_packets && args->CommandLength != sizeof(copy)) {
+        ++other_packets;
+        args->pNewCommandBuffer = command_buffer;
+        args->NewCommandBufferSize = sizeof(command_buffer);
+        args->pNewAllocationList = allocation_list;
+        args->NewAllocationListSize = ARRAYSIZE(allocation_list);
         return STATUS_SUCCESS;
     }
     if (args->CommandLength != sizeof(copy) || args->AllocationCount != 2) {
@@ -249,10 +274,46 @@ static NTSTATUS APIENTRY render(D3DKMT_RENDER *args)
     return STATUS_SUCCESS;
 }
 
+[[maybe_unused]] static NTSTATUS APIENTRY set_priority(const D3DKMT_SETALLOCATIONPRIORITY *args)
+{
+    if (args->hDevice != 0x22 || args->hResource || args->AllocationCount != 1 ||
+        !args->phAllocationList || !args->pPriorities) return STATUS_INVALID_PARAMETER;
+    const D3DKMT_HANDLE handle = args->phAllocationList[0];
+    if (!handle || handle >= max_allocations || !allocations[handle].backing)
+        return STATUS_INVALID_HANDLE;
+    allocation_priority[handle] = args->pPriorities[0];
+    ++priority_sets;
+    return STATUS_SUCCESS;
+}
+[[maybe_unused]] static NTSTATUS APIENTRY get_priority(const D3DKMT_GETALLOCATIONPRIORITY *args)
+{
+    if (args->hDevice != 0x22 || args->hResource || args->AllocationCount != 1 ||
+        !args->phAllocationList || !args->pPriorities) return STATUS_INVALID_PARAMETER;
+    const D3DKMT_HANDLE handle = args->phAllocationList[0];
+    if (!handle || handle >= max_allocations || !allocations[handle].backing)
+        return STATUS_INVALID_HANDLE;
+    args->pPriorities[0] = allocation_priority[handle];
+    return STATUS_SUCCESS;
+}
+
 static NTSTATUS APIENTRY signal(const D3DKMT_SIGNALSYNCHRONIZATIONOBJECTFROMGPU2 *args)
 { return SetEvent(args->CpuEventHandle) ? STATUS_SUCCESS : STATUS_INVALID_HANDLE; }
-static NTSTATUS APIENTRY lock(D3DKMT_LOCK *) { return STATUS_NOT_SUPPORTED; }
-static NTSTATUS APIENTRY unlock(const D3DKMT_UNLOCK *) { return STATUS_NOT_SUPPORTED; }
+static NTSTATUS APIENTRY lock(D3DKMT_LOCK *args)
+{
+    if (!readable_locks) return STATUS_NOT_SUPPORTED;
+    const D3DKMT_HANDLE handle = args->hAllocation;
+    if (!handle || handle >= max_allocations || !allocations[handle].backing)
+        return STATUS_INVALID_HANDLE;
+    args->pData = allocations[handle].backing;
+    ++locks;
+    return STATUS_SUCCESS;
+}
+static NTSTATUS APIENTRY unlock(const D3DKMT_UNLOCK *)
+{
+    if (!readable_locks) return STATUS_NOT_SUPPORTED;
+    ++unlocks;
+    return STATUS_SUCCESS;
+}
 
 static bool adapter_at(void *, uint32_t index, LUID *luid, bool *candidate, bool *failed)
 {

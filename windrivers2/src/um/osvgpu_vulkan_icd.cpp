@@ -215,6 +215,7 @@ struct VkInstance_T {
     bool external_memory_capabilities_enabled;
     bool external_fence_capabilities_enabled;
     bool external_semaphore_capabilities_enabled;
+    bool nv_external_memory_capabilities_enabled; // vulkan/external_memory_nv.inc
     std::atomic<bool> tooling_info_available;
     VkPhysicalDevice_T **physical_devices;
     uint32_t physical_count;
@@ -408,7 +409,7 @@ struct VkImage_T;
 struct VkDeviceMemory_T;
 struct VkDebugUtilsLabelRecord_T;
 struct osvgpu_descriptor_payload;
-enum class osvgpu_recorded_command_type { copy, buffer_to_image, image_to_buffer, image_copy, image_blit, clear_image, update, fill, barrier, set_event, reset_event, wait_events, push_constants, push_descriptor_set, execute, bind_descriptor_sets, bind_descriptor_buffers, set_descriptor_buffer_offsets, bind_pipeline, dispatch, draw, reset_query_pool, begin_query, end_query, conditional_begin, conditional_end };
+enum class osvgpu_recorded_command_type { copy, buffer_to_image, image_to_buffer, image_copy, image_blit, clear_image, update, fill, barrier, set_event, reset_event, wait_events, push_constants, push_descriptor_set, execute, bind_descriptor_sets, bind_descriptor_buffers, set_descriptor_buffer_offsets, bind_pipeline, dispatch, draw, reset_query_pool, begin_query, end_query, conditional_begin, conditional_end, copy_query_results, buffer_marker };
 struct osvgpu_pending_staging;
 static constexpr uint32_t osvgpu_max_push_ranges = 6;
 
@@ -431,6 +432,7 @@ struct VkRecordedCommand {
     VkShaderStageFlags push_stages;
     VkImage image;
     VkImage image2;
+    uint64_t object_serials[4]; // vulkan/transfer_identity.inc
     uint64_t draw_image_id, draw_framebuffer_id, draw_depth_id;
     bool draw_depth_layout, draw_depth_clear;
     uint32_t draw_depth_value;
@@ -510,6 +512,11 @@ struct VkRecordedCommand {
     VkQueryPool query_pool; // vulkan/events_queries.inc
     uint64_t query_pool_id;
     uint32_t query_first, query_count;
+    // vulkan/query_copy_marker.inc: the destination buffer's generation, and the
+    // layout of copied query results.
+    uint64_t write_generation;
+    VkDeviceSize query_stride;
+    VkQueryResultFlags query_flags;
     const VkRecordedCommand *compute_descriptors;
 };
 static VkRecordedCommand *allocate_recorded_command(VkCommandBuffer,
@@ -676,6 +683,7 @@ struct VkDeviceMemory_T {
     uint32_t image_refs;
     VkAllocationCallbacks allocator;
     bool mapped, freed, owns_backing;
+    float priority; // vulkan/memory_priority.inc, guarded by sync_lock
 };
 struct VkImage_T {
     VkDevice_T *owner;
@@ -683,6 +691,7 @@ struct VkImage_T {
     VkImage_T *retry_next;
     uint64_t graphics_id;
     osvgpu_pending_staging *tiled_color;
+    uint64_t serial; // vulkan/transfer_identity.inc
     struct VkImageView_T *views;
     VkBuffer storage;
     VkDeviceMemory memory;
@@ -1000,6 +1009,8 @@ struct VkDevice_T {
     bool bind_memory2_enabled;
     bool memory_requirements2_enabled;
     bool map_memory2_enabled;
+    bool copy_commands2_enabled; // vulkan/transfer2.inc
+    bool host_image_copy_enabled, host_image_copy_feature; // vulkan/host_image_copy.inc
     bool timeline_semaphore_extension_enabled;
     bool timeline_semaphore_enabled;
     bool device_memory_requirements_fixture_enabled;
@@ -1048,6 +1059,9 @@ struct VkDevice_T {
     VkDeferredOperationKHR_T *deferred_operations; // guarded by sync_lock
     bool private_data_enabled;
     bool deferred_host_operations_enabled;
+    // vulkan/memory_priority.inc and vulkan/query_copy_marker.inc.
+    bool memory_priority_feature, pageable_memory_extension_enabled;
+    bool buffer_marker_enabled;
 #ifdef OSVGPU_WDDM_FIXTURE
     HANDLE event_wait_entered;
     osvgpu_submission *timeline_head, *timeline_tail;
@@ -1110,6 +1124,9 @@ static void release_device_host_objects(VkDevice device);
 static void fill_host_object_features(void *chain);
 static PFN_vkVoidFunction host_object_proc_addr(VkDevice device, const char *name,
     const VkInstance_T *instance = nullptr);
+static void fill_memory_priority_features(void *chain);
+static PFN_vkVoidFunction memory_priority_proc_addr(VkDevice device, const char *name);
+static PFN_vkVoidFunction host_write_proc_addr(VkDevice device, const char *name);
 template <typename T> static uint64_t debug_utils_handle_key(T handle);
 static void clear_command_buffer_debug_labels(VkCommandBuffer buffer);
 static void release_pipeline(VkPipeline pipeline);
@@ -1823,6 +1840,8 @@ static VKAPI_ATTR VkResult VKAPI_CALL enumerate_instance_extensions(
             VK_KHR_GET_PHYSICAL_DEVICE_PROPERTIES_2_SPEC_VERSION},
         {VK_KHR_DEVICE_GROUP_CREATION_EXTENSION_NAME,
             VK_KHR_DEVICE_GROUP_CREATION_SPEC_VERSION},
+        {VK_NV_EXTERNAL_MEMORY_CAPABILITIES_EXTENSION_NAME,
+            VK_NV_EXTERNAL_MEMORY_CAPABILITIES_SPEC_VERSION},
 #ifndef OSVGPU_DEBUG_REPORT_MUTED_FIXTURE
         {VK_EXT_DEBUG_REPORT_EXTENSION_NAME, VK_EXT_DEBUG_REPORT_SPEC_VERSION},
 #endif
@@ -2651,6 +2670,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL create_instance(const VkInstanceCreateInfo
     bool properties2_enabled = false;
     bool device_group_creation_enabled = false;
     bool external_memory_capabilities_enabled = false;
+    bool nv_external_memory_capabilities_enabled = false;
     bool external_fence_capabilities_enabled = false;
     bool external_semaphore_capabilities_enabled = false;
     bool debug_utils_enabled = false;
@@ -2671,6 +2691,8 @@ static VKAPI_ATTR VkResult VKAPI_CALL create_instance(const VkInstanceCreateInfo
             device_group_creation_enabled = true;
         else if (!std::strcmp(name, VK_KHR_EXTERNAL_MEMORY_CAPABILITIES_EXTENSION_NAME))
             external_memory_capabilities_enabled = true;
+        else if (!std::strcmp(name, VK_NV_EXTERNAL_MEMORY_CAPABILITIES_EXTENSION_NAME))
+            nv_external_memory_capabilities_enabled = true;
         else if (!std::strcmp(name, VK_KHR_EXTERNAL_FENCE_CAPABILITIES_EXTENSION_NAME))
             external_fence_capabilities_enabled = true;
         else if (!std::strcmp(name, VK_KHR_EXTERNAL_SEMAPHORE_CAPABILITIES_EXTENSION_NAME))
@@ -2740,6 +2762,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL create_instance(const VkInstanceCreateInfo
 #endif
     instance->device_group_creation_enabled = device_group_creation_enabled;
     instance->external_memory_capabilities_enabled = external_memory_capabilities_enabled;
+    instance->nv_external_memory_capabilities_enabled = nv_external_memory_capabilities_enabled;
     instance->external_fence_capabilities_enabled = external_fence_capabilities_enabled;
     instance->external_semaphore_capabilities_enabled = external_semaphore_capabilities_enabled;
     if (allocator)
@@ -3521,6 +3544,11 @@ static constexpr VkExtent3D graphics_max_extent(bool extended)
         OSVGPU_SPIRV_RENDER_PASS_MAX_DIMENSION, 1} :
         VkExtent3D{OSVGPU_SPIRV_LEGACY_WIDTH, OSVGPU_SPIRV_LEGACY_HEIGHT, 1};
 }
+static bool physical_copy_commands2_supported(VkPhysicalDevice physical); // vulkan/transfer2.inc
+static bool physical_copy_pitch128(VkPhysicalDevice physical); // vulkan/transfer2.inc
+// vulkan/host_image_copy.inc
+static bool physical_host_image_copy_supported(VkPhysicalDevice physical);
+static void host_copy_properties(VkPhysicalDeviceHostImageCopyProperties *out);
 
 static VkQueueFlags physical_shader_queue_flags(VkPhysicalDevice physical,
     bool indexed = false, bool extended = false, bool attachment_work = false, bool uniform = false,
@@ -3801,6 +3829,9 @@ static constexpr VkImageUsageFlags rgba8_usage =
     VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
 
 static bool physical_output_enabled(VkPhysicalDevice physical); // vulkan/output_state.inc
+static bool physical_blit_supported(VkPhysicalDevice physical); // vulkan/image_blit.inc
+
+#include "vulkan/linear_format.inc"
 
 static VKAPI_ATTR void VKAPI_CALL get_format_properties(
     VkPhysicalDevice physical, VkFormat format, VkFormatProperties *out)
@@ -3815,11 +3846,17 @@ static VKAPI_ATTR void VKAPI_CALL get_format_properties(
         out->linearTilingFeatures |= VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BLEND_BIT;
     if (format == VK_FORMAT_R32G32B32A32_SFLOAT && physical_graphics_enabled(physical))
         out->bufferFeatures = VK_FORMAT_FEATURE_VERTEX_BUFFER_BIT;
-    if (format == VK_FORMAT_R8_UNORM) {
-        out->linearTilingFeatures = VK_FORMAT_FEATURE_TRANSFER_SRC_BIT |
+    if (linear_texel_bytes(format) &&
+            (format == VK_FORMAT_R8_UNORM || owns_physical(physical))) {
+        // RGBA8 adds these to its color attachment bits.
+        out->linearTilingFeatures |= VK_FORMAT_FEATURE_TRANSFER_SRC_BIT |
             VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
+        if (physical_blit_supported(physical)) // nearest filter only
+            out->linearTilingFeatures |= VK_FORMAT_FEATURE_BLIT_SRC_BIT |
+                VK_FORMAT_FEATURE_BLIT_DST_BIT;
 #ifdef OSVGPU_WDDM_FIXTURE
-        out->linearTilingFeatures |= VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT;
+        if (format == VK_FORMAT_R8_UNORM)
+            out->linearTilingFeatures |= VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT;
 #endif
 #ifdef OSVGPU_RECORDING_FIXTURE
         out->linearTilingFeatures |= VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT;
@@ -3832,9 +3869,11 @@ static VKAPI_ATTR VkResult VKAPI_CALL get_image_format_properties(
     VkImageUsageFlags usage, VkImageCreateFlags flags, VkImageFormatProperties *out)
 {
     *out = {};
+    // A color attachment has its own allocation layout. Every other usage of
+    // RGBA8 is a linear transfer image.
     if (format == VK_FORMAT_R8G8B8A8_UNORM && type == VK_IMAGE_TYPE_2D &&
-        tiling == VK_IMAGE_TILING_LINEAR && !flags && usage && !(usage & ~rgba8_usage) &&
-        physical_graphics_enabled(physical)) {
+        tiling == VK_IMAGE_TILING_LINEAR && !flags && !(usage & ~rgba8_usage) &&
+        (usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) && physical_graphics_enabled(physical)) {
         out->maxExtent = graphics_max_extent(physical_graphics_enabled(physical, false, true));
         out->maxMipLevels = out->maxArrayLayers = 1;
         out->sampleCounts = VK_SAMPLE_COUNT_1_BIT;
@@ -3854,12 +3893,19 @@ static VKAPI_ATTR VkResult VKAPI_CALL get_image_format_properties(
     }
     if (!physical || !physical->instance ||
         !owns_physical(physical) ||
-        format != VK_FORMAT_R8_UNORM ||
+        !linear_texel_bytes(format) ||
+        // Only R8 has the fixture's private sampled usage.
+        (format != VK_FORMAT_R8_UNORM && (usage & VK_IMAGE_USAGE_SAMPLED_BIT)) ||
         (type != VK_IMAGE_TYPE_1D && type != VK_IMAGE_TYPE_2D) ||
-        tiling != VK_IMAGE_TILING_LINEAR || !usage || (usage & ~supported_image_usage) || flags)
+        tiling != VK_IMAGE_TILING_LINEAR || !usage || flags ||
+        ((usage & ~supported_image_usage) &&
+            ((usage & ~(supported_image_usage | VK_IMAGE_USAGE_HOST_TRANSFER_BIT)) ||
+                !physical_host_image_copy_supported(physical))))
         return VK_ERROR_FORMAT_NOT_SUPPORTED;
-    out->maxExtent = {static_cast<uint32_t>(osvgpu_wddm_max_buffer_bytes),
-        static_cast<uint32_t>(osvgpu_wddm_max_buffer_bytes), 1};
+    // One axis can use the whole byte limit.
+    const uint32_t texels = static_cast<uint32_t>(
+        osvgpu_wddm_max_buffer_bytes / linear_texel_bytes(format));
+    out->maxExtent = {texels, texels, 1};
     if (type == VK_IMAGE_TYPE_1D) out->maxExtent.height = 1;
     out->maxMipLevels = 1;
     out->maxArrayLayers = 1;
@@ -3928,7 +3974,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL enumerate_base_device_extensions(
     if (!count) return VK_ERROR_INITIALIZATION_FAILED;
     if (layer) return VK_ERROR_LAYER_NOT_PRESENT;
     if (!physical) return VK_ERROR_INITIALIZATION_FAILED;
-    constexpr uint32_t base_extension_count = 9
+    constexpr uint32_t base_extension_count = 12
 #ifdef OSVGPU_WDDM_FIXTURE
         + 1
 #endif
@@ -3936,12 +3982,16 @@ static VKAPI_ATTR VkResult VKAPI_CALL enumerate_base_device_extensions(
         + 3
 #endif
         ;
+    const uint32_t listed_count = base_extension_count +
+        (physical_copy_commands2_supported(physical) ? 3u : 0u);
     const uint32_t versions[] = { VK_KHR_MAINTENANCE1_SPEC_VERSION,
         VK_KHR_BIND_MEMORY_2_SPEC_VERSION, VK_KHR_GET_MEMORY_REQUIREMENTS_2_SPEC_VERSION,
         VK_EXT_TOOLING_INFO_SPEC_VERSION,
         VK_KHR_DESCRIPTOR_UPDATE_TEMPLATE_SPEC_VERSION, VK_KHR_MAP_MEMORY_2_SPEC_VERSION,
         VK_EXT_PRIVATE_DATA_SPEC_VERSION, VK_KHR_DEFERRED_HOST_OPERATIONS_SPEC_VERSION,
-        VK_KHR_MAINTENANCE3_SPEC_VERSION
+        VK_KHR_MAINTENANCE3_SPEC_VERSION,
+        VK_EXT_MEMORY_PRIORITY_SPEC_VERSION,
+        VK_EXT_PAGEABLE_DEVICE_LOCAL_MEMORY_SPEC_VERSION, VK_AMD_BUFFER_MARKER_SPEC_VERSION
 #ifdef OSVGPU_WDDM_FIXTURE
         , VK_KHR_TIMELINE_SEMAPHORE_SPEC_VERSION
 #endif
@@ -3950,6 +4000,8 @@ static VKAPI_ATTR VkResult VKAPI_CALL enumerate_base_device_extensions(
         VK_EXT_EXTENDED_DYNAMIC_STATE_2_SPEC_VERSION,
         VK_EXT_EXTENDED_DYNAMIC_STATE_3_SPEC_VERSION
 #endif
+        , VK_KHR_COPY_COMMANDS_2_SPEC_VERSION,
+        VK_KHR_FORMAT_FEATURE_FLAGS_2_SPEC_VERSION, VK_EXT_HOST_IMAGE_COPY_SPEC_VERSION
     };
     const char *names[] = { VK_KHR_MAINTENANCE1_EXTENSION_NAME,
         VK_KHR_BIND_MEMORY_2_EXTENSION_NAME, VK_KHR_GET_MEMORY_REQUIREMENTS_2_EXTENSION_NAME,
@@ -3957,7 +4009,10 @@ static VKAPI_ATTR VkResult VKAPI_CALL enumerate_base_device_extensions(
         VK_KHR_DESCRIPTOR_UPDATE_TEMPLATE_EXTENSION_NAME, VK_KHR_MAP_MEMORY_2_EXTENSION_NAME,
         VK_EXT_PRIVATE_DATA_EXTENSION_NAME,
         VK_KHR_DEFERRED_HOST_OPERATIONS_EXTENSION_NAME,
-        VK_KHR_MAINTENANCE3_EXTENSION_NAME
+        VK_KHR_MAINTENANCE3_EXTENSION_NAME,
+        VK_EXT_MEMORY_PRIORITY_EXTENSION_NAME,
+        VK_EXT_PAGEABLE_DEVICE_LOCAL_MEMORY_EXTENSION_NAME,
+        VK_AMD_BUFFER_MARKER_EXTENSION_NAME
 #ifdef OSVGPU_WDDM_FIXTURE
         , VK_KHR_TIMELINE_SEMAPHORE_EXTENSION_NAME
 #endif
@@ -3966,9 +4021,11 @@ static VKAPI_ATTR VkResult VKAPI_CALL enumerate_base_device_extensions(
         VK_EXT_EXTENDED_DYNAMIC_STATE_2_EXTENSION_NAME,
         VK_EXT_EXTENDED_DYNAMIC_STATE_3_EXTENSION_NAME
 #endif
+        , VK_KHR_COPY_COMMANDS_2_EXTENSION_NAME,
+        VK_KHR_FORMAT_FEATURE_FLAGS_2_EXTENSION_NAME, VK_EXT_HOST_IMAGE_COPY_EXTENSION_NAME
     };
-    static_assert(std::size(names) == base_extension_count &&
-        std::size(versions) == base_extension_count, "one version for each name");
+    static_assert(std::size(names) == base_extension_count + 3 &&
+        std::size(versions) == base_extension_count + 3, "one version for each name");
     // Every entry passes the instance dependency filter. Extensions that depend
     // on what the miniport offers follow the fixed list.
     const uint32_t capacity = out ? *count : 0;
@@ -3981,7 +4038,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL enumerate_base_device_extensions(
         if (device_extension_dependencies_met(physical->instance, entry.extensionName))
             append(entry);
     };
-    for (uint32_t i = 0; i < base_extension_count; ++i) {
+    for (uint32_t i = 0; i < listed_count; ++i) {
         VkExtensionProperties entry{};
         std::strcpy(entry.extensionName, names[i]);
         entry.specVersion = versions[i];
@@ -6097,17 +6154,22 @@ static bool image_storage_requirements(const VkImageCreateInfo &info,
         (info.imageType == VK_IMAGE_TYPE_1D && info.extent.height != 1) ||
         info.extent.width > UINT64_MAX / info.extent.height)
         return false;
+    const uint32_t texel = linear_texel_bytes(info.format);
     size = static_cast<VkDeviceSize>(info.extent.width) * info.extent.height;
+    if (!texel || size > UINT64_MAX / texel) return false;
+    size *= texel;
     return round_buffer_requirements(size, rounded);
 }
 
-static bool supported_linear_image_create_info(const VkImageCreateInfo *info)
+static bool supported_linear_image_create_info(const VkImageCreateInfo *info,
+    VkImageUsageFlags enabled_usage = 0)
 {
     if (!info || info->sType != VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO || info->pNext ||
-        info->flags || info->format != VK_FORMAT_R8_UNORM ||
+        info->flags || !linear_texel_bytes(info->format) ||
+        (info->format != VK_FORMAT_R8_UNORM && (info->usage & VK_IMAGE_USAGE_SAMPLED_BIT)) ||
         (info->imageType != VK_IMAGE_TYPE_1D && info->imageType != VK_IMAGE_TYPE_2D) ||
         info->tiling != VK_IMAGE_TILING_LINEAR || !info->usage ||
-        (info->usage & ~supported_image_usage) || info->mipLevels != 1 ||
+        (info->usage & ~(supported_image_usage | enabled_usage)) || info->mipLevels != 1 ||
         info->arrayLayers != 1 || info->samples != VK_SAMPLE_COUNT_1_BIT ||
         info->sharingMode != VK_SHARING_MODE_EXCLUSIVE ||
         info->queueFamilyIndexCount || info->pQueueFamilyIndices ||
@@ -8359,7 +8421,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL create_image(VkDevice device,
     VkDeviceSize size = 0, rounded = 0;
     VkImageCreateInfo normalized{};
     if (info) {
-        if (info->format == VK_FORMAT_D16_UNORM && !skip_create_info_chain(info->pNext))
+        if (!skip_create_info_chain(info->pNext))
             return VK_ERROR_FEATURE_NOT_PRESENT;
         normalized = normalized_image_create_info(*info);
         info = &normalized;
@@ -8373,7 +8435,11 @@ static VKAPI_ATTR VkResult VKAPI_CALL create_image(VkDevice device,
         info->extent.width && info->extent.width <= graphics_extent.width &&
         info->extent.height && info->extent.height <= graphics_extent.height && info->extent.depth == 1 &&
         info->mipLevels == 1 && info->arrayLayers == 1 && info->samples == VK_SAMPLE_COUNT_1_BIT &&
-        info->sharingMode == VK_SHARING_MODE_EXCLUSIVE && info->initialLayout == VK_IMAGE_LAYOUT_UNDEFINED;
+        info->sharingMode == VK_SHARING_MODE_EXCLUSIVE && info->initialLayout == VK_IMAGE_LAYOUT_UNDEFINED &&
+        // Without a color attachment use the image is a linear transfer image,
+        // which needs maintenance1. Without that extension a source-only image
+        // is made as an attachment, as before.
+        ((info->usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) || !device->maintenance1_enabled);
     const bool d16 = graphics_enabled(device) && device->transfer->backend.spirv_depth_draw &&
         info && info->sType == VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO && !info->flags &&
         info->format == VK_FORMAT_D16_UNORM && info->imageType == VK_IMAGE_TYPE_2D &&
@@ -8387,7 +8453,9 @@ static VKAPI_ATTR VkResult VKAPI_CALL create_image(VkDevice device,
     // guest on the released miniport, and no adapter capability reports a
     // fixed encoder yet. Lift this together with such a capability.
     if (!device || (!rgba8 && !d16 && (!device->maintenance1_enabled ||
-        !supported_linear_image_create_info(info))) || !valid_object_allocator(allocator))
+        !supported_linear_image_create_info(info, device->host_image_copy_feature
+            ? static_cast<VkImageUsageFlags>(VK_IMAGE_USAGE_HOST_TRANSFER_BIT) : 0u))) ||
+        !valid_object_allocator(allocator))
         return VK_ERROR_FEATURE_NOT_PRESENT;
     const auto color_layout = rgba8 ? osvgpu_wddm_rgba8_attachment_layout(
         info->extent.width, info->extent.height) :
@@ -8408,7 +8476,9 @@ static VKAPI_ATTR VkResult VKAPI_CALL create_image(VkDevice device,
     image->tiling = info->tiling;
     image->usage = info->usage;
     image->layout = info->initialLayout;
-    image->row_pitch = rgba8 ? color_layout.pitch : d16 ? depth_layout.row_bytes : info->extent.width;
+    // A linear transfer image is tightly packed.
+    image->row_pitch = rgba8 ? color_layout.pitch : d16 ? depth_layout.row_bytes :
+        static_cast<VkDeviceSize>(info->extent.width) * linear_texel_bytes(info->format);
     image->size = rounded;
     image->live = true;
     if (allocator) image->allocator = *allocator;
@@ -8419,6 +8489,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL create_image(VkDevice device,
         return VK_ERROR_TOO_MANY_OBJECTS;
     }
     if (rgba8 || d16) image->graphics_id = ++device->next_graphics_image_id;
+    image->serial = ++device->descriptor_generation;
     image->next = device->images;
     device->images = image;
     ReleaseSRWLockExclusive(&device->sync_lock);
@@ -8433,8 +8504,8 @@ static VKAPI_ATTR VkResult VKAPI_CALL create_image_view(VkDevice device,
     if (!out) return VK_ERROR_INITIALIZATION_FAILED;
     *out = VK_NULL_HANDLE;
     if (!device || !info || info->sType != VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO ||
-        info->flags || !valid_object_allocator(allocator) ||
-        (info->pNext && (info->format != VK_FORMAT_D16_UNORM || !skip_create_info_chain(info->pNext))))
+        !skip_create_info_chain(info->pNext) || info->flags ||
+        !valid_object_allocator(allocator))
         return VK_ERROR_INITIALIZATION_FAILED;
 
     VkImage image = info->image;
@@ -9240,7 +9311,8 @@ osvgpu_vulkan_fixture_get_image_subresource_layout2(VkDevice device, VkImage ima
         return;
     VkDeviceSize size = 0, rounded = 0;
     if (!image_storage_requirements(*info->pCreateInfo, size, rounded)) return;
-    linear_image_subresource_layout(info->pCreateInfo->extent.width,
+    linear_image_subresource_layout(info->pCreateInfo->extent.width *
+            linear_texel_bytes(info->pCreateInfo->format),
         info->pCreateInfo->extent.height, &info->pSubresource->imageSubresource,
         &out->subresourceLayout);
     for (auto *next = static_cast<VkBaseOutStructure *>(out->pNext); next; next = next->pNext) {
@@ -9261,21 +9333,24 @@ osvgpu_vulkan_fixture_get_device_image_subresource_layout_khr(
 #endif
 #endif
 
+#include "vulkan/memory_priority.inc"
+
 /* Skip structures the driver does not recognise, as the specification asks.
  * Requests for capabilities this device lacks (allocation flags, external
  * handle export or import) are still refused. */
-static bool memory_allocate_chain_supported(const void *next)
+static bool memory_allocate_chain_supported(VkDevice device, const void *next,
+    float &priority)
 {
-    for (auto *chain = static_cast<const VkBaseInStructure *>(next); chain;
-         chain = chain->pNext) {
-        if (chain->sType == VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO &&
-            reinterpret_cast<const VkMemoryAllocateFlagsInfo *>(chain)->flags)
-            return false;
-        if (chain->sType == VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO &&
-            reinterpret_cast<const VkExportMemoryAllocateInfo *>(chain)->handleTypes)
-            return false;
-    }
-    return true;
+    return walk_create_info_chain(next, [&](const VkBaseInStructure &node) {
+        if (node.sType == VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO &&
+            reinterpret_cast<const VkMemoryAllocateFlagsInfo &>(node).flags)
+            return VK_ERROR_FEATURE_NOT_PRESENT;
+        if (node.sType == VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO &&
+            reinterpret_cast<const VkExportMemoryAllocateInfo &>(node).handleTypes)
+            return VK_ERROR_FEATURE_NOT_PRESENT;
+        return read_memory_priority(device, node, priority) ?
+            VK_SUCCESS : VK_ERROR_FEATURE_NOT_PRESENT;
+    }) == VK_SUCCESS;
 }
 
 static bool buffer_create_chain_supported(const void *next)
@@ -9308,9 +9383,11 @@ static VKAPI_ATTR VkResult VKAPI_CALL allocate_memory(VkDevice device,
 {
     if (!out) return VK_ERROR_INITIALIZATION_FAILED;
     *out = VK_NULL_HANDLE;
+    float priority = osvgpu_default_memory_priority;
     if (!device || !info || info->sType != VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO ||
         info->memoryTypeIndex != 0 || !info->allocationSize ||
-        !valid_object_allocator(allocator) || !memory_allocate_chain_supported(info->pNext))
+        !valid_object_allocator(allocator) ||
+        !memory_allocate_chain_supported(device, info->pNext, priority))
         return VK_ERROR_FEATURE_NOT_PRESENT;
     const VkDeviceSize committed = (info->allocationSize + osvgpu_page_bytes - 1) &
         ~(osvgpu_page_bytes - 1);
@@ -9350,6 +9427,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL allocate_memory(VkDevice device,
     memory->owns_backing = true;
     memory->size = info->allocationSize;
     memory->committed_size = committed;
+    memory->priority = priority;
     if (allocator) memory->allocator = *allocator;
 
     AcquireSRWLockExclusive(&device->sync_lock);
@@ -9467,6 +9545,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL bind_buffer_memory(VkDevice device,
     buffer->memory_offset = offset;
     buffer->allocation = allocation;
     buffer->gpu_address = gpu_address;
+    apply_memory_priority_locked(device, buffer);
     ReleaseSRWLockExclusive(&device->sync_lock);
     return VK_SUCCESS;
 }
@@ -10905,6 +10984,8 @@ static bool copy_backing_ranges_overlap(VkBuffer source, VkBuffer destination,
     return false;
 }
 
+#include "vulkan/transfer_identity.inc"
+
 static void record_copy_buffer(VkCommandBuffer buffer, VkBuffer source,
     VkBuffer destination, uint32_t count, const VkBufferCopy *regions)
 {
@@ -10963,6 +11044,7 @@ static void record_copy_buffer(VkCommandBuffer buffer, VkBuffer source,
     record->destination = destination;
     record->region_count = count;
     record->regions = saved_regions;
+    remember_transfer_objects(record);
 }
 
 static VKAPI_ATTR void VKAPI_CALL cmd_copy_buffer(VkCommandBuffer buffer,
@@ -10971,12 +11053,14 @@ static VKAPI_ATTR void VKAPI_CALL cmd_copy_buffer(VkCommandBuffer buffer,
     record_copy_buffer(buffer, source, destination, count, regions);
 }
 
-#ifdef OSVGPU_WDDM_FIXTURE
 static VKAPI_ATTR void VKAPI_CALL cmd_copy_buffer2(VkCommandBuffer buffer,
     const VkCopyBufferInfo2 *info)
 {
     if (!command_buffer_recording(buffer)) return;
-    if (!info || info->sType != VK_STRUCTURE_TYPE_COPY_BUFFER_INFO_2 || info->pNext ||
+    // Nothing this device offers extends the *2 copy structures or their
+    // regions, so every node of their chains is skipped.
+    if (!info || info->sType != VK_STRUCTURE_TYPE_COPY_BUFFER_INFO_2 ||
+        !skip_create_info_chain(info->pNext) ||
         (info->regionCount && !info->pRegions)) {
         buffer->bad_command = true;
         return;
@@ -10996,7 +11080,8 @@ static VKAPI_ATTR void VKAPI_CALL cmd_copy_buffer2(VkCommandBuffer buffer,
     }
     for (uint32_t i = 0; i < info->regionCount; ++i) {
         const auto &region = info->pRegions[i];
-        if (region.sType != VK_STRUCTURE_TYPE_BUFFER_COPY_2 || region.pNext) {
+        if (region.sType != VK_STRUCTURE_TYPE_BUFFER_COPY_2 ||
+            !skip_create_info_chain(region.pNext)) {
             free_command_storage(buffer->pool, regions);
             buffer->bad_command = true;
             return;
@@ -11008,8 +11093,8 @@ static VKAPI_ATTR void VKAPI_CALL cmd_copy_buffer2(VkCommandBuffer buffer,
     free_command_storage(buffer->pool, regions);
 }
 
-// Internal WDDM fixture dispatch only. These commands are intentionally not
-// returned by the public ICD device/instance proc-address paths.
+#ifdef OSVGPU_WDDM_FIXTURE
+// Internal fixture exports of the same recorder.
 extern "C" VKAPI_ATTR void VKAPI_CALL
 osvgpu_vulkan_fixture_cmd_copy_buffer2(VkCommandBuffer buffer,
     const VkCopyBufferInfo2 *info)
@@ -11057,7 +11142,16 @@ static bool valid_buffer_image_region(VkBuffer buffer, VkImage image,
 {
     if (!buffer || !image || !valid_r8_subresource(region.imageSubresource) ||
         !valid_image_rectangle(image, region.imageOffset.x, region.imageOffset.y,
-            region.imageOffset.z, region.imageExtent) || (region.bufferOffset & 3u))
+            region.imageOffset.z, region.imageExtent))
+        return false;
+    const VkDeviceSize texel = linear_texel_bytes(image->format);
+    if (!texel) return false;
+    // bufferOffset is a multiple of the texel size, and also of four on a queue
+    // that has neither graphics nor compute (VUID-vkCmdCopyBufferToImage-
+    // commandBuffer-07737 and its image-to-buffer counterpart).
+    if (region.bufferOffset % texel ||
+        (!graphics_enabled(buffer->owner) && !compute_enabled(buffer->owner) &&
+            (region.bufferOffset & 3u)))
         return false;
     const VkDeviceSize row_length = region.bufferRowLength ?
         region.bufferRowLength : region.imageExtent.width;
@@ -11067,7 +11161,6 @@ static bool valid_buffer_image_region(VkBuffer buffer, VkImage image,
         region.imageExtent.height - 1 >
             (UINT64_MAX - region.imageExtent.width) / row_length)
         return false;
-    const VkDeviceSize texel = image->format == VK_FORMAT_R8G8B8A8_UNORM ? 4 : 1;
     const VkDeviceSize end_texel = (region.imageExtent.height - 1) * row_length +
         region.imageExtent.width;
     return region.bufferOffset <= buffer->size &&
@@ -11117,6 +11210,7 @@ static void save_buffer_image_copy(VkCommandBuffer command_buffer,
     command->image_layout = layout;
     if (buffer_to_image) command->source = buffer;
     else command->destination = buffer;
+    remember_transfer_objects(command);
 }
 
 static VKAPI_ATTR void VKAPI_CALL cmd_copy_buffer_to_image(VkCommandBuffer command_buffer,
@@ -11138,7 +11232,10 @@ static VKAPI_ATTR void VKAPI_CALL cmd_copy_image_to_buffer(VkCommandBuffer comma
 static bool valid_image_copy_region(VkImage source, VkImage destination,
     const VkImageCopy &region)
 {
-    return valid_r8_subresource(region.srcSubresource) &&
+    // Formats of one texel size are copy-compatible: the bytes move unchanged.
+    return source && destination && linear_texel_bytes(source->format) &&
+        linear_texel_bytes(source->format) == linear_texel_bytes(destination->format) &&
+        !destination->graphics_id && valid_r8_subresource(region.srcSubresource) &&
         valid_r8_subresource(region.dstSubresource) &&
         valid_image_rectangle(source, region.srcOffset.x, region.srcOffset.y,
             region.srcOffset.z, region.extent) &&
@@ -11204,6 +11301,7 @@ static VKAPI_ATTR void VKAPI_CALL cmd_copy_image(VkCommandBuffer command_buffer,
     }
     command->image = source;
     command->image2 = destination;
+    remember_transfer_objects(command);
     command->image_layout = source_layout;
     command->image_layout2 = destination_layout;
     command->region_count = count;
@@ -11211,7 +11309,7 @@ static VKAPI_ATTR void VKAPI_CALL cmd_copy_image(VkCommandBuffer command_buffer,
     if (source == destination) {
         for (uint32_t i = 0; i < count; ++i) {
             const VkDeviceSize bytes = static_cast<VkDeviceSize>(regions[i].extent.width) *
-                regions[i].extent.height;
+                regions[i].extent.height * linear_texel_bytes(source->format);
             if (bytes > command->size) command->size = bytes;
         }
     }
@@ -11227,7 +11325,7 @@ static bool valid_blit_subresource(const VkImageSubresourceLayers &subresource)
 static bool valid_blit_endpoint(const VkImage image, const VkOffset3D &a,
     const VkOffset3D &b)
 {
-    if (!image || a.z != 0 || b.z != 1 || a.x == b.x || a.y == b.y) return false;
+    if (!image || a.z != 0 || b.z != 1) return false;
     const int32_t min_x = a.x < b.x ? a.x : b.x;
     const int32_t max_x = a.x > b.x ? a.x : b.x;
     const int32_t min_y = a.y < b.y ? a.y : b.y;
@@ -11246,7 +11344,9 @@ static bool valid_image_blit_region(VkImage source, VkImage destination,
         valid_blit_endpoint(destination, region.dstOffsets[0], region.dstOffsets[1]);
 }
 
-[[maybe_unused]] static VKAPI_ATTR void VKAPI_CALL cmd_blit_image(VkCommandBuffer command_buffer,
+// Validates and records a blit. cmd_blit_image (vulkan/image_blit.inc) adds the
+// queue requirement.
+static void record_blit_image(VkCommandBuffer command_buffer,
     VkImage source, VkImageLayout source_layout, VkImage destination,
     VkImageLayout destination_layout, uint32_t count, const VkImageBlit *regions,
     VkFilter filter)
@@ -11254,8 +11354,8 @@ static bool valid_image_blit_region(VkImage source, VkImage destination,
     if (!command_buffer_recording(command_buffer) || !source || !destination ||
         !count || !regions || filter != VK_FILTER_NEAREST ||
         source->owner != command_buffer->owner || destination->owner != command_buffer->owner ||
-        !source->live || !destination->live || source->format != VK_FORMAT_R8_UNORM ||
-        destination->format != VK_FORMAT_R8_UNORM ||
+        !source->live || !destination->live || !linear_texel_bytes(source->format) ||
+        !linear_texel_bytes(destination->format) || destination->graphics_id ||
         !(source->usage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) ||
         !(destination->usage & VK_IMAGE_USAGE_TRANSFER_DST_BIT) ||
         !valid_copy_image_layout(source_layout) || !valid_copy_image_layout(destination_layout) ||
@@ -11266,10 +11366,24 @@ static bool valid_image_blit_region(VkImage source, VkImage destination,
         }
         return;
     }
+    // Staging holds every destination region in the destination's format.
+    const VkDeviceSize texel = linear_texel_bytes(destination->format);
+    VkDeviceSize texels = 0; // of every destination region
     for (uint32_t i = 0; i < count; ++i) {
         if (!valid_image_blit_region(source, destination, regions[i])) {
 
             command_buffer->bad_command = true;
+            return;
+        }
+        const int64_t width = static_cast<int64_t>(regions[i].dstOffsets[1].x) -
+            regions[i].dstOffsets[0].x;
+        const int64_t height = static_cast<int64_t>(regions[i].dstOffsets[1].y) -
+            regions[i].dstOffsets[0].y;
+        texels += static_cast<VkDeviceSize>((width < 0 ? -width : width) *
+            (height < 0 ? -height : height));
+        if (texels > osvgpu_wddm_max_buffer_bytes / texel) {
+            command_buffer->bad_command = true;
+            command_buffer->recording_error = VK_ERROR_OUT_OF_DEVICE_MEMORY;
             return;
         }
     }
@@ -11285,7 +11399,8 @@ static bool valid_image_blit_region(VkImage source, VkImage destination,
             const int32_t dx1 = dst.dstOffsets[0].x > dst.dstOffsets[1].x ? dst.dstOffsets[0].x : dst.dstOffsets[1].x;
             const int32_t dy0 = dst.dstOffsets[0].y < dst.dstOffsets[1].y ? dst.dstOffsets[0].y : dst.dstOffsets[1].y;
             const int32_t dy1 = dst.dstOffsets[0].y > dst.dstOffsets[1].y ? dst.dstOffsets[0].y : dst.dstOffsets[1].y;
-            if (sx0 < dx1 && dx0 < sx1 && sy0 < dy1 && dy0 < sy1) {
+            if (sx0 < sx1 && sy0 < sy1 && dx0 < dx1 && dy0 < dy1 &&
+                    sx0 < dx1 && dx0 < sx1 && sy0 < dy1 && dy0 < sy1) {
                 command_buffer->bad_command = true;
                 return;
             }
@@ -11306,60 +11421,20 @@ static bool valid_image_blit_region(VkImage source, VkImage destination,
     if (!command) {  free_command_storage(command_buffer->pool, saved); return; }
     command->image = source;
     command->image2 = destination;
+    remember_transfer_objects(command);
     command->image_layout = source_layout;
     command->image_layout2 = destination_layout;
     command->region_count = count;
     command->image_blit_regions = saved;
+    command->size = texels * texel;
 }
 
-static NTSTATUS submit_copy_line(VkDevice, VkBuffer, VkDeviceSize, VkBuffer, VkDeviceSize, VkDeviceSize);
-
-static NTSTATUS execute_image_blit(VkDevice device, VkRecordedCommand *command)
-{
-    VkImage source_image = command->image;
-    VkImage destination_image = command->image2;
-    VkBuffer source = source_image ? source_image->storage : nullptr;
-    VkBuffer destination = destination_image ? destination_image->storage : nullptr;
-    if (!source || !destination || !source->allocation || !destination->allocation)
-        return STATUS_INVALID_HANDLE;
-    for (uint32_t r = 0; r < command->region_count; ++r) {
-        const auto &region = command->image_blit_regions[r];
-        const int32_t sx0 = region.srcOffsets[0].x, sy0 = region.srcOffsets[0].y;
-        const int32_t sx1 = region.srcOffsets[1].x, sy1 = region.srcOffsets[1].y;
-        const int32_t dx0 = region.dstOffsets[0].x, dy0 = region.dstOffsets[0].y;
-        const int32_t dx1 = region.dstOffsets[1].x, dy1 = region.dstOffsets[1].y;
-        const int32_t dw = dx1 > dx0 ? dx1 - dx0 : dx0 - dx1;
-        const int32_t dh = dy1 > dy0 ? dy1 - dy0 : dy0 - dy1;
-        const int32_t sw = sx1 - sx0, sh = sy1 - sy0;
-        for (int32_t y = 0; y < dh; ++y) {
-            const int32_t dy = dy0 < dy1 ? dy0 + y : dy0 - 1 - y;
-            const int64_t y_numerator = static_cast<int64_t>(2*y + 1) * sh;
-            const int64_t y_denominator = 2*dh;
-            const int32_t sy = sy0 + static_cast<int32_t>(y_numerator >= 0 ?
-                y_numerator / y_denominator : -((-y_numerator + y_denominator - 1) / y_denominator));
-            for (int32_t x = 0; x < dw; ++x) {
-                const int32_t dx = dx0 < dx1 ? dx0 + x : dx0 - 1 - x;
-                const int64_t x_numerator = static_cast<int64_t>(2*x + 1) * sw;
-                const int64_t x_denominator = 2*dw;
-                const int32_t sx = sx0 + static_cast<int32_t>(x_numerator >= 0 ?
-                    x_numerator / x_denominator : -((-x_numerator + x_denominator - 1) / x_denominator));
-                const VkDeviceSize so = static_cast<VkDeviceSize>(sy) * source_image->row_pitch + static_cast<uint32_t>(sx);
-                const VkDeviceSize doff = static_cast<VkDeviceSize>(dy) * destination_image->row_pitch + static_cast<uint32_t>(dx);
-                const NTSTATUS status = submit_copy_line(device, source, so, destination, doff, 1);
-                if (status != STATUS_SUCCESS) return status;
-            }
-        }
-    }
-    return STATUS_SUCCESS;
-}
-
-#ifdef OSVGPU_WDDM_FIXTURE
 static VKAPI_ATTR void VKAPI_CALL cmd_copy_image2(VkCommandBuffer command_buffer,
     const VkCopyImageInfo2 *info)
 {
     if (!command_buffer_recording(command_buffer)) return;
-    if (!info || info->sType != VK_STRUCTURE_TYPE_COPY_IMAGE_INFO_2 || info->pNext ||
-        !info->regionCount || !info->pRegions ||
+    if (!info || info->sType != VK_STRUCTURE_TYPE_COPY_IMAGE_INFO_2 ||
+        !skip_create_info_chain(info->pNext) || !info->regionCount || !info->pRegions ||
         info->regionCount > SIZE_MAX / sizeof(VkImageCopy)) {
         command_buffer->bad_command = true;
         return;
@@ -11374,7 +11449,8 @@ static VKAPI_ATTR void VKAPI_CALL cmd_copy_image2(VkCommandBuffer command_buffer
     }
     for (uint32_t i = 0; i < info->regionCount; ++i) {
         const auto &input = info->pRegions[i];
-        if (input.sType != VK_STRUCTURE_TYPE_IMAGE_COPY_2 || input.pNext) {
+        if (input.sType != VK_STRUCTURE_TYPE_IMAGE_COPY_2 ||
+            !skip_create_info_chain(input.pNext)) {
             free_command_storage(command_buffer->pool, regions);
             command_buffer->bad_command = true;
             return;
@@ -11386,6 +11462,7 @@ static VKAPI_ATTR void VKAPI_CALL cmd_copy_image2(VkCommandBuffer command_buffer
         info->dstImage, info->dstImageLayout, info->regionCount, regions);
     free_command_storage(command_buffer->pool, regions);
 }
+#ifdef OSVGPU_WDDM_FIXTURE
 extern "C" VKAPI_ATTR void VKAPI_CALL
 osvgpu_vulkan_fixture_cmd_copy_image2(VkCommandBuffer buffer, const VkCopyImageInfo2 *info)
 {
@@ -11398,41 +11475,65 @@ osvgpu_vulkan_fixture_cmd_copy_image2_khr(VkCommandBuffer buffer, const VkCopyIm
     cmd_copy_image2(buffer, info);
 }
 
-static void cmd_blit_image2(VkCommandBuffer command_buffer, const VkBlitImageInfo2 *info)
+#endif
+
+// VkBlitImageInfo2 to the 1.0 regions. No structure this device supports extends
+// the info or a region, so legal chains are skipped (vulkan/create_chain.inc).
+template <typename Record>
+static void convert_blit_image2(VkCommandBuffer command_buffer, const VkBlitImageInfo2 *info,
+    Record record)
 {
     if (!command_buffer_recording(command_buffer)) return;
-    if (!info || info->sType != VK_STRUCTURE_TYPE_BLIT_IMAGE_INFO_2 || info->pNext ||
-        !info->regionCount || !info->pRegions ||
+    if (!info || info->sType != VK_STRUCTURE_TYPE_BLIT_IMAGE_INFO_2 ||
+        !skip_create_info_chain(info->pNext) || !info->regionCount || !info->pRegions ||
         info->regionCount > SIZE_MAX / sizeof(VkImageBlit)) {
-
         command_buffer->bad_command = true;
         return;
     }
     const size_t bytes = static_cast<size_t>(info->regionCount) * sizeof(VkImageBlit);
     auto *regions = static_cast<VkImageBlit *>(allocate_command_storage(
         command_buffer->pool, bytes, alignof(VkImageBlit)));
-    if (!regions) { command_buffer->bad_command = true; command_buffer->recording_error = VK_ERROR_OUT_OF_HOST_MEMORY; return; }
-    for (uint32_t i=0; i<info->regionCount; ++i) {
-        if (info->pRegions[i].sType != VK_STRUCTURE_TYPE_IMAGE_BLIT_2 || info->pRegions[i].pNext) {
-
-            free_command_storage(command_buffer->pool, regions); command_buffer->bad_command = true; return;
-        }
-        regions[i] = {info->pRegions[i].srcSubresource, {info->pRegions[i].srcOffsets[0], info->pRegions[i].srcOffsets[1]},
-            info->pRegions[i].dstSubresource, {info->pRegions[i].dstOffsets[0], info->pRegions[i].dstOffsets[1]}};
+    if (!regions) {
+        command_buffer->bad_command = true;
+        command_buffer->recording_error = VK_ERROR_OUT_OF_HOST_MEMORY;
+        return;
     }
-    cmd_blit_image(command_buffer, info->srcImage, info->srcImageLayout,
+    for (uint32_t i = 0; i < info->regionCount; ++i) {
+        const auto &input = info->pRegions[i];
+        if (input.sType != VK_STRUCTURE_TYPE_IMAGE_BLIT_2 ||
+            !skip_create_info_chain(input.pNext)) {
+            free_command_storage(command_buffer->pool, regions);
+            command_buffer->bad_command = true;
+            return;
+        }
+        regions[i] = {input.srcSubresource, {input.srcOffsets[0], input.srcOffsets[1]},
+            input.dstSubresource, {input.dstOffsets[0], input.dstOffsets[1]}};
+    }
+    record(command_buffer, info->srcImage, info->srcImageLayout,
         info->dstImage, info->dstImageLayout, info->regionCount, regions, info->filter);
     free_command_storage(command_buffer->pool, regions);
 }
-extern "C" VKAPI_ATTR void VKAPI_CALL osvgpu_vulkan_fixture_cmd_blit_image2(VkCommandBuffer b, const VkBlitImageInfo2 *i) { cmd_blit_image2(b, i); }
-extern "C" VKAPI_ATTR void VKAPI_CALL osvgpu_vulkan_fixture_cmd_blit_image2_khr(VkCommandBuffer b, const VkBlitImageInfo2KHR *i) { cmd_blit_image2(b, i); }
+#ifdef OSVGPU_WDDM_FIXTURE
+// The recorders without the queue requirement, for the WDDM fixture's
+// transfer-only mock device.
+extern "C" VKAPI_ATTR void VKAPI_CALL osvgpu_vulkan_fixture_cmd_blit_image(
+    VkCommandBuffer b, VkImage source, VkImageLayout source_layout, VkImage destination,
+    VkImageLayout destination_layout, uint32_t count, const VkImageBlit *regions,
+    VkFilter filter)
+{
+    record_blit_image(b, source, source_layout, destination, destination_layout, count,
+        regions, filter);
+}
+extern "C" VKAPI_ATTR void VKAPI_CALL osvgpu_vulkan_fixture_cmd_blit_image2(VkCommandBuffer b, const VkBlitImageInfo2 *i) { convert_blit_image2(b, i, record_blit_image); }
+extern "C" VKAPI_ATTR void VKAPI_CALL osvgpu_vulkan_fixture_cmd_blit_image2_khr(VkCommandBuffer b, const VkBlitImageInfo2KHR *i) { convert_blit_image2(b, i, record_blit_image); }
+#endif
 
-static void cmd_copy_buffer_to_image2(VkCommandBuffer command_buffer,
+static VKAPI_ATTR void VKAPI_CALL cmd_copy_buffer_to_image2(VkCommandBuffer command_buffer,
     const VkCopyBufferToImageInfo2 *info)
 {
     if (!command_buffer_recording(command_buffer)) return;
     if (!info || info->sType != VK_STRUCTURE_TYPE_COPY_BUFFER_TO_IMAGE_INFO_2 ||
-        info->pNext || (info->regionCount && !info->pRegions) || !info->regionCount ||
+        !skip_create_info_chain(info->pNext) || (info->regionCount && !info->pRegions) || !info->regionCount ||
         info->regionCount > SIZE_MAX / sizeof(VkBufferImageCopy)) {
         command_buffer->bad_command = true;
         return;
@@ -11447,7 +11548,8 @@ static void cmd_copy_buffer_to_image2(VkCommandBuffer command_buffer,
     }
     for (uint32_t i = 0; i < info->regionCount; ++i) {
         const auto &input = info->pRegions[i];
-        if (input.sType != VK_STRUCTURE_TYPE_BUFFER_IMAGE_COPY_2 || input.pNext) {
+        if (input.sType != VK_STRUCTURE_TYPE_BUFFER_IMAGE_COPY_2 ||
+            !skip_create_info_chain(input.pNext)) {
             free_command_storage(command_buffer->pool, regions);
             command_buffer->bad_command = true;
             return;
@@ -11460,12 +11562,12 @@ static void cmd_copy_buffer_to_image2(VkCommandBuffer command_buffer,
     free_command_storage(command_buffer->pool, regions);
 }
 
-static void cmd_copy_image_to_buffer2(VkCommandBuffer command_buffer,
+static VKAPI_ATTR void VKAPI_CALL cmd_copy_image_to_buffer2(VkCommandBuffer command_buffer,
     const VkCopyImageToBufferInfo2 *info)
 {
     if (!command_buffer_recording(command_buffer)) return;
     if (!info || info->sType != VK_STRUCTURE_TYPE_COPY_IMAGE_TO_BUFFER_INFO_2 ||
-        info->pNext || (info->regionCount && !info->pRegions) || !info->regionCount ||
+        !skip_create_info_chain(info->pNext) || (info->regionCount && !info->pRegions) || !info->regionCount ||
         info->regionCount > SIZE_MAX / sizeof(VkBufferImageCopy)) {
         command_buffer->bad_command = true;
         return;
@@ -11480,7 +11582,8 @@ static void cmd_copy_image_to_buffer2(VkCommandBuffer command_buffer,
     }
     for (uint32_t i = 0; i < info->regionCount; ++i) {
         const auto &input = info->pRegions[i];
-        if (input.sType != VK_STRUCTURE_TYPE_BUFFER_IMAGE_COPY_2 || input.pNext) {
+        if (input.sType != VK_STRUCTURE_TYPE_BUFFER_IMAGE_COPY_2 ||
+            !skip_create_info_chain(input.pNext)) {
             free_command_storage(command_buffer->pool, regions);
             command_buffer->bad_command = true;
             return;
@@ -11493,6 +11596,7 @@ static void cmd_copy_image_to_buffer2(VkCommandBuffer command_buffer,
     free_command_storage(command_buffer->pool, regions);
 }
 
+#ifdef OSVGPU_WDDM_FIXTURE
 extern "C" VKAPI_ATTR void VKAPI_CALL
 osvgpu_vulkan_fixture_cmd_copy_buffer_to_image2(VkCommandBuffer buffer,
     const VkCopyBufferToImageInfo2 *info) { cmd_copy_buffer_to_image2(buffer, info); }
@@ -11507,15 +11611,16 @@ osvgpu_vulkan_fixture_cmd_copy_image_to_buffer2_khr(VkCommandBuffer buffer,
     const VkCopyImageToBufferInfo2KHR *info) { cmd_copy_image_to_buffer2(buffer, info); }
 #endif
 
-#ifdef OSVGPU_WDDM_FIXTURE
-static VKAPI_ATTR void VKAPI_CALL cmd_clear_color_image(VkCommandBuffer command_buffer,
+// Records a clear of a linear transfer image, which the transfer engine can
+// carry out. The queue requirement is checked by cmd_clear_color_image.
+static void record_clear_color_image(VkCommandBuffer command_buffer,
     VkImage image, VkImageLayout layout, const VkClearColorValue *color,
     uint32_t range_count, const VkImageSubresourceRange *ranges)
 {
     if (!command_buffer_recording(command_buffer) || !image || !color || !range_count ||
         !ranges || image->owner != command_buffer->owner || !image->live ||
         !(image->usage & VK_IMAGE_USAGE_TRANSFER_DST_BIT) ||
-        image->format != VK_FORMAT_R8_UNORM ||
+        !linear_texel_bytes(image->format) || image->graphics_id ||
         (image->type != VK_IMAGE_TYPE_1D && image->type != VK_IMAGE_TYPE_2D) ||
         !valid_copy_image_layout(layout) ||
         range_count > SIZE_MAX / sizeof(VkImageSubresourceRange)) {
@@ -11550,10 +11655,12 @@ static VKAPI_ATTR void VKAPI_CALL cmd_clear_color_image(VkCommandBuffer command_
         osvgpu_recorded_command_type::clear_image);
     if (!command) { free_command_storage(command_buffer->pool, saved); return; }
     command->image = image;
+    remember_transfer_objects(command);
     command->image_layout = layout;
     command->region_count = range_count;
     command->payload = saved;
-    command->size = static_cast<VkDeviceSize>(image->extent.width) * image->extent.height;
+    command->size = static_cast<VkDeviceSize>(image->extent.width) * image->extent.height *
+        linear_texel_bytes(image->format);
     if (!command->size || image->extent.width > UINT_MAX || image->extent.height > UINT_MAX ||
         command->size > UINT_MAX) {
         command_buffer->bad_command = true;
@@ -11565,30 +11672,19 @@ static VKAPI_ATTR void VKAPI_CALL cmd_clear_color_image(VkCommandBuffer command_
         free_command_storage(command_buffer->pool, command);
         return;
     }
-    const float value = color->float32[0];
-    if (!std::isfinite(value)) {
-        command_buffer->bad_command = true;
-        free_command_storage(command_buffer->pool, saved);
-        auto **link = &command_buffer->commands;
-        while (*link && *link != command) link = &(*link)->next;
-        if (*link == command) *link = command->next;
-        command->~VkRecordedCommand();
-        free_command_storage(command_buffer->pool, command);
-        return;
-    }
-    const double scaled = static_cast<double>(value < 0.0f ? 0.0f :
-        value > 1.0f ? 1.0f : value) * 255.0;
-    const double lower = std::floor(scaled);
-    const double fraction = scaled - lower;
-    uint32_t converted = static_cast<uint32_t>(lower);
-    if (fraction > 0.5 || (fraction == 0.5 && (converted & 1u))) ++converted;
-    command->fill_value = converted & 0xffu;
+    // One texel of the image's format, as the bytes lie in memory. R8 takes the
+    // first component; BGRA8 stores blue first.
+    const uint8_t rgba[4] = {linear_unorm8(color->float32[0]),
+        linear_unorm8(color->float32[1]), linear_unorm8(color->float32[2]),
+        linear_unorm8(color->float32[3])};
+    command->fill_value = linear_pack_texel(image->format, rgba);
 }
 
+#ifdef OSVGPU_WDDM_FIXTURE
 extern "C" VKAPI_ATTR void VKAPI_CALL osvgpu_vulkan_fixture_cmd_clear_color_image(
     VkCommandBuffer cb, VkImage image, VkImageLayout layout, const VkClearColorValue *color,
     uint32_t count, const VkImageSubresourceRange *ranges)
-{ cmd_clear_color_image(cb, image, layout, color, count, ranges); }
+{ record_clear_color_image(cb, image, layout, color, count, ranges); }
 #endif // OSVGPU_WDDM_FIXTURE
 
 
@@ -11622,6 +11718,7 @@ static VKAPI_ATTR void VKAPI_CALL cmd_update_buffer(VkCommandBuffer command_buff
         return;
     }
     command->destination = destination;
+    remember_transfer_objects(command);
     command->offset = destination_offset;
     command->size = data_size;
     command->payload = payload;
@@ -11649,6 +11746,7 @@ static VKAPI_ATTR void VKAPI_CALL cmd_fill_buffer(VkCommandBuffer command_buffer
         osvgpu_recorded_command_type::fill);
     if (!command) return;
     command->destination = destination;
+    remember_transfer_objects(command);
     command->offset = destination_offset;
     command->size = resolved_size;
     command->fill_value = data;
@@ -12292,9 +12390,11 @@ static VkResult prepare_staged_command(VkDevice device, osvgpu_submission &submi
     const bool self_image_copy = command->type == osvgpu_recorded_command_type::image_copy &&
         command->image == command->image2;
     const bool clear_image = command->type == osvgpu_recorded_command_type::clear_image;
+    // A blit's staging bytes are written when it executes.
+    const bool image_blit = command->type == osvgpu_recorded_command_type::image_blit;
     if ((command->type != osvgpu_recorded_command_type::update &&
-        command->type != osvgpu_recorded_command_type::fill && !self_image_copy && !clear_image) ||
-        !command->size) return VK_SUCCESS;
+        command->type != osvgpu_recorded_command_type::fill && !self_image_copy && !clear_image &&
+        !image_blit) || !command->size) return VK_SUCCESS;
     const VkDeviceSize rounded = (command->size + 4095u) & ~VkDeviceSize(4095u);
     if (rounded > osvgpu_wddm_max_buffer_bytes || rounded > UINT_MAX)
         return VK_ERROR_OUT_OF_DEVICE_MEMORY;
@@ -12305,11 +12405,12 @@ static VkResult prepare_staged_command(VkDevice device, osvgpu_submission &submi
     if (!staging->backing) return VK_ERROR_OUT_OF_HOST_MEMORY;
     staging->bytes = static_cast<UINT>(rounded);
     auto *bytes = static_cast<unsigned char *>(staging->backing);
-    if (clear_image)
+    // A four-byte clear fills like vkCmdFillBuffer, below.
+    if (clear_image && linear_texel_bytes(command->image->format) == 1)
         std::memset(bytes, static_cast<unsigned char>(command->fill_value), static_cast<size_t>(command->size));
     else if (command->type == osvgpu_recorded_command_type::update)
         std::memcpy(bytes, command->payload, static_cast<size_t>(command->size));
-    else if (!self_image_copy)
+    else if (!self_image_copy && !image_blit)
         for (VkDeviceSize offset = 0; offset < command->size; offset += sizeof(uint32_t))
             std::memcpy(bytes + offset, &command->fill_value, sizeof(uint32_t));
     bool owned = false;
@@ -12487,6 +12588,32 @@ static NTSTATUS submit_copy_line(VkDevice device, VkBuffer source, VkDeviceSize 
     return STATUS_SUCCESS;
 }
 
+// Calls read with the CPU address of a color attachment's texels, whose rows are
+// image->row_pitch apart. Every earlier packet has been waited for.
+template <typename Read>
+static NTSTATUS read_color_attachment(VkDevice device, VkImage image, Read read)
+{
+    VkBuffer linear = image->storage;
+    auto &backend = device->transfer->backend;
+    D3DKMT_LOCK lock{};
+    lock.hDevice = backend.device;
+    lock.hAllocation = linear->allocation;
+    lock.Flags.ReadOnly = 1;
+    lock.Flags.LockEntire = 1;
+    NTSTATUS status = transfer_calls().lock(&lock);
+    std::fprintf(stderr, "osvgpu graphics: readback lock NTSTATUS=0x%08lx\n",
+        static_cast<unsigned long>(status));
+    if (status != STATUS_SUCCESS) return status;
+    if (lock.hAllocation) linear->allocation = lock.hAllocation;
+    const auto *source = static_cast<const uint8_t *>(lock.pData);
+    if (source) read(source);
+    const D3DKMT_UNLOCK unlock{backend.device, 1, &linear->allocation};
+    status = transfer_calls().unlock(&unlock);
+    std::fprintf(stderr, "osvgpu graphics: readback unlock NTSTATUS=0x%08lx\n",
+        static_cast<unsigned long>(status));
+    return !source && status == STATUS_SUCCESS ? STATUS_INVALID_PARAMETER : status;
+}
+
 static NTSTATUS execute_buffer_image_copy(VkDevice device, VkRecordedCommand *command)
 {
     const bool to_image = command->type == osvgpu_recorded_command_type::buffer_to_image;
@@ -12494,23 +12621,11 @@ static NTSTATUS execute_buffer_image_copy(VkDevice device, VkRecordedCommand *co
     VkBuffer buffer = to_image ? command->source : command->destination;
     if (!linear || !linear->allocation || !buffer || !buffer->allocation)
         return STATUS_INVALID_HANDLE;
-    if (command->image->format == VK_FORMAT_R8G8B8A8_UNORM) {
+    if (command->image->graphics_id) {
         if (to_image || !buffer->memory || !buffer->memory->backing)
             return STATUS_INVALID_PARAMETER;
-        auto &backend = device->transfer->backend;
-        D3DKMT_LOCK lock{};
-        lock.hDevice = backend.device;
-        lock.hAllocation = linear->allocation;
-        lock.Flags.ReadOnly = 1;
-        lock.Flags.LockEntire = 1;
-        NTSTATUS status = transfer_calls().lock(&lock);
-        std::fprintf(stderr, "osvgpu graphics: readback lock NTSTATUS=0x%08lx\n",
-            static_cast<unsigned long>(status));
-        if (status != STATUS_SUCCESS) return status;
-        if (lock.hAllocation) linear->allocation = lock.hAllocation;
-        const auto *source = static_cast<const uint8_t *>(lock.pData);
         auto *destination = static_cast<uint8_t *>(buffer->memory->backing) + buffer->memory_offset;
-        if (source) {
+        return read_color_attachment(device, command->image, [&](const uint8_t *source) {
             for (uint32_t i = 0; i < command->region_count; ++i) {
                 const auto &region = command->image_regions[i];
                 const VkDeviceSize row = region.bufferRowLength ?
@@ -12520,29 +12635,26 @@ static NTSTATUS execute_buffer_image_copy(VkDevice device, VkRecordedCommand *co
                         source + (region.imageOffset.y + y) * command->image->row_pitch +
                             region.imageOffset.x * 4, region.imageExtent.width * 4);
             }
-        }
-        const D3DKMT_UNLOCK unlock{backend.device, 1, &linear->allocation};
-        status = transfer_calls().unlock(&unlock);
-        std::fprintf(stderr, "osvgpu graphics: readback unlock NTSTATUS=0x%08lx\n",
-            static_cast<unsigned long>(status));
-        return !source && status == STATUS_SUCCESS ? STATUS_INVALID_PARAMETER : status;
+        });
     }
+    const VkDeviceSize texel = linear_texel_bytes(command->image->format);
     for (uint32_t i = 0; i < command->region_count; ++i) {
         const auto &region = command->image_regions[i];
         const VkDeviceSize buffer_row = region.bufferRowLength ?
             region.bufferRowLength : region.imageExtent.width;
         const VkDeviceSize image_base = static_cast<VkDeviceSize>(region.imageOffset.y) *
-            command->image->row_pitch + static_cast<uint32_t>(region.imageOffset.x);
+            command->image->row_pitch + static_cast<uint32_t>(region.imageOffset.x) * texel;
+        const UINT row_bytes = static_cast<UINT>(region.imageExtent.width * texel);
         for (uint32_t y = 0; y < region.imageExtent.height; ++y) {
             const VkDeviceSize buffer_offset = region.bufferOffset +
-                static_cast<VkDeviceSize>(y) * buffer_row;
+                static_cast<VkDeviceSize>(y) * buffer_row * texel;
             const VkDeviceSize image_offset = image_base +
                 static_cast<VkDeviceSize>(y) * command->image->row_pitch;
             const NTSTATUS status = to_image ?
                 submit_copy_line(device, buffer, buffer_offset, linear, image_offset,
-                    region.imageExtent.width) :
+                    row_bytes) :
                 submit_copy_line(device, linear, image_offset, buffer, buffer_offset,
-                    region.imageExtent.width);
+                    row_bytes);
             if (status != STATUS_SUCCESS) return status;
         }
     }
@@ -12558,20 +12670,43 @@ static NTSTATUS execute_image_copy(VkDevice device, VkRecordedCommand *command,
     VkBuffer destination = destination_image ? destination_image->storage : nullptr;
     if (!source || !destination || !source->allocation || !destination->allocation)
         return STATUS_INVALID_HANDLE;
+    const VkDeviceSize texel = linear_texel_bytes(source_image->format);
+    if (source_image->graphics_id) {
+        // A color attachment is only readable through a CPU lock, so these
+        // rows are written by the CPU, into the destination's host memory.
+        if (!destination_image->memory || !destination_image->memory->backing)
+            return STATUS_INVALID_HANDLE;
+        auto *texels = static_cast<uint8_t *>(destination_image->memory->backing) +
+            destination->memory_offset;
+        return read_color_attachment(device, source_image, [&](const uint8_t *from) {
+            MemoryBarrier();
+            for (uint32_t i = 0; i < command->region_count; ++i) {
+                const auto &region = command->image_copy_regions[i];
+                for (uint32_t y = 0; y < region.extent.height; ++y)
+                    std::memcpy(texels + (static_cast<VkDeviceSize>(region.dstOffset.y) + y) *
+                            destination_image->row_pitch + region.dstOffset.x * texel,
+                        from + (static_cast<VkDeviceSize>(region.srcOffset.y) + y) *
+                            source_image->row_pitch + region.srcOffset.x * texel,
+                        region.extent.width * texel);
+            }
+            MemoryBarrier(); // before a later packet is submitted
+        });
+    }
     for (uint32_t i = 0; i < command->region_count; ++i) {
         const auto &region = command->image_copy_regions[i];
         const VkDeviceSize source_base = static_cast<VkDeviceSize>(region.srcOffset.y) *
-            source_image->row_pitch + static_cast<uint32_t>(region.srcOffset.x);
+            source_image->row_pitch + static_cast<uint32_t>(region.srcOffset.x) * texel;
         const VkDeviceSize destination_base =
             static_cast<VkDeviceSize>(region.dstOffset.y) * destination_image->row_pitch +
-            static_cast<uint32_t>(region.dstOffset.x);
+            static_cast<uint32_t>(region.dstOffset.x) * texel;
+        const UINT row_bytes = static_cast<UINT>(region.extent.width * texel);
         if (source_image != destination_image) {
             for (uint32_t y = 0; y < region.extent.height; ++y) {
                 const NTSTATUS status = submit_copy_line(device, source,
                     source_base + static_cast<VkDeviceSize>(y) * source_image->row_pitch,
                     destination, destination_base +
                         static_cast<VkDeviceSize>(y) * destination_image->row_pitch,
-                    region.extent.width);
+                    row_bytes);
                 if (status != STATUS_SUCCESS) return status;
             }
             continue;
@@ -12586,15 +12721,15 @@ static NTSTATUS execute_image_copy(VkDevice device, VkRecordedCommand *command,
         for (uint32_t y = 0; y < region.extent.height; ++y) {
             const NTSTATUS status = submit_copy_line(device, source,
                 source_base + static_cast<VkDeviceSize>(y) * source_image->row_pitch,
-                staging_buffer, static_cast<VkDeviceSize>(y) * region.extent.width,
-                region.extent.width);
+                staging_buffer, static_cast<VkDeviceSize>(y) * row_bytes,
+                row_bytes);
             if (status != STATUS_SUCCESS) return status;
         }
         for (uint32_t y = 0; y < region.extent.height; ++y) {
             const NTSTATUS status = submit_copy_line(device, staging_buffer,
-                static_cast<VkDeviceSize>(y) * region.extent.width, destination,
+                static_cast<VkDeviceSize>(y) * row_bytes, destination,
                 destination_base + static_cast<VkDeviceSize>(y) * destination_image->row_pitch,
-                region.extent.width);
+                row_bytes);
             if (status != STATUS_SUCCESS) return status;
         }
         MemoryBarrier();
@@ -12613,14 +12748,18 @@ static NTSTATUS execute_clear_color_image(VkDevice device, VkRecordedCommand *co
     source.owner = device;
     source.size = staging->bytes;
     source.allocation = staging->allocation;
+    const UINT row_bytes = static_cast<UINT>(image->extent.width *
+        linear_texel_bytes(image->format));
     for (uint32_t y = 0; y < image->extent.height; ++y) {
         NTSTATUS status = submit_copy_line(device, &source,
-            static_cast<VkDeviceSize>(y) * image->extent.width, storage,
-            static_cast<VkDeviceSize>(y) * image->row_pitch, image->extent.width);
+            static_cast<VkDeviceSize>(y) * row_bytes, storage,
+            static_cast<VkDeviceSize>(y) * image->row_pitch, row_bytes);
         if (status != STATUS_SUCCESS) return status;
     }
     return STATUS_SUCCESS;
 }
+
+#include "vulkan/image_blit.inc"
 
 #ifdef OSVGPU_WDDM_FIXTURE
 extern "C" void osvgpu_vulkan_fixture_observe_event_wait(VkDevice device, HANDLE entered)
@@ -12633,6 +12772,7 @@ extern "C" void osvgpu_vulkan_fixture_observe_event_wait(VkDevice device, HANDLE
 
 #include "vulkan/events_queries.inc"
 #include "vulkan/spirv_compute.inc"
+#include "vulkan/query_copy_marker.inc"
 
 // Executes one direct draw. "record" is the recorded command that submission
 // state (uniform resources) refers to; "values" equals it, or is a copy of it
@@ -12834,7 +12974,7 @@ static NTSTATUS execute_command_stream(VkDevice device, osvgpu_submission &submi
         } else if (command->type == osvgpu_recorded_command_type::clear_image) {
             status = execute_clear_color_image(device, command, take_staging(submission, command));
         } else if (command->type == osvgpu_recorded_command_type::image_blit) {
-            status = execute_image_blit(device, command);
+            status = execute_image_blit(device, command, take_staging(submission, command));
         } else if (command->type == osvgpu_recorded_command_type::update ||
             command->type == osvgpu_recorded_command_type::fill) {
             status = execute_staged_command(device, command,
@@ -12874,6 +13014,8 @@ static NTSTATUS execute_command_stream(VkDevice device, osvgpu_submission &submi
             }
             ReleaseSRWLockExclusive(&device->sync_lock);
             if (status == STATUS_SUCCESS) MemoryBarrier();
+        } else if (host_write_command(*command)) {
+            status = execute_host_write_command(device, *command);
         } else if (query_command(*command)) {
             status = execute_query_command(device, *command);
         } else {
@@ -13177,7 +13319,14 @@ static VkResult pin_recorded_stream_resources(osvgpu_submission &submission,
             break;
         case osvgpu_recorded_command_type::update:
         case osvgpu_recorded_command_type::fill:
+        case osvgpu_recorded_command_type::copy_query_results:
+        case osvgpu_recorded_command_type::buffer_marker:
             result = pin_submission_buffer(submission, command->destination);
+            break;
+        case osvgpu_recorded_command_type::clear_image:
+            result = pin_submission_image(submission, command->image);
+            if (result == VK_SUCCESS && command->image)
+                result = pin_submission_buffer(submission, command->image->storage);
             break;
         case osvgpu_recorded_command_type::barrier:
             for (uint32_t i = 0; result == VK_SUCCESS && i < command->buffer_barrier_count; ++i)
@@ -13351,6 +13500,9 @@ static VkResult validate_recorded_stream(VkDevice device, osvgpu_submission &sub
                 command->pipeline->destroy_requested) return VK_ERROR_INITIALIZATION_FAILED;
             continue;
         }
+        if (is_transfer_record(command->type) &&
+                !transfer_objects_unchanged(device, *command))
+            return VK_ERROR_INITIALIZATION_FAILED;
         if (command->type == osvgpu_recorded_command_type::execute) {
             if (!command->secondary_count || !command->secondary_buffers) return VK_ERROR_INITIALIZATION_FAILED;
             for (uint32_t i = 0; i < command->secondary_count; ++i) {
@@ -13504,7 +13656,7 @@ static VkResult validate_recorded_stream(VkDevice device, osvgpu_submission &sub
                 if (!valid_buffer_image_region(buffer_resource, image, command->image_regions[i]))
                     return VK_ERROR_INITIALIZATION_FAILED;
             if (buffer_resource->memory == image->memory) {
-                const VkDeviceSize texel_bytes = image->format == VK_FORMAT_R8G8B8A8_UNORM ? 4 : 1;
+                const VkDeviceSize texel_bytes = linear_texel_bytes(image->format);
                 for (uint32_t i = 0; i < command->region_count; ++i) {
                     const auto &buffer_region = command->image_regions[i];
                     const VkDeviceSize buffer_base = buffer_resource->memory_offset +
@@ -13557,17 +13709,19 @@ static VkResult validate_recorded_stream(VkDevice device, osvgpu_submission &sub
                   const auto &src = command->image_copy_regions[i];
                   for (uint32_t j = 0; j < command->region_count; ++j) {
                     const auto &dst = command->image_copy_regions[j];
+                    const VkDeviceSize texel = linear_texel_bytes(source->format);
                     const VkDeviceSize source_base = source->storage->memory_offset +
                         static_cast<VkDeviceSize>(src.srcOffset.y) * source->row_pitch +
-                        static_cast<uint32_t>(src.srcOffset.x);
+                        static_cast<uint32_t>(src.srcOffset.x) * texel;
                     const VkDeviceSize destination_base =
                         destination->storage->memory_offset +
                         static_cast<VkDeviceSize>(dst.dstOffset.y) * destination->row_pitch +
-                        static_cast<uint32_t>(dst.dstOffset.x);
+                        static_cast<uint32_t>(dst.dstOffset.x) * texel;
                     if (!image_rows_disjoint(source_base, source->row_pitch,
                             destination_base, destination->row_pitch,
-                            src.extent.width, src.extent.height, dst.extent.width,
-                            dst.extent.height)) return VK_ERROR_INITIALIZATION_FAILED;
+                            src.extent.width * texel, src.extent.height,
+                            dst.extent.width * texel, dst.extent.height))
+                        return VK_ERROR_INITIALIZATION_FAILED;
                   }
                 }
             }
@@ -13575,14 +13729,16 @@ static VkResult validate_recorded_stream(VkDevice device, osvgpu_submission &sub
             VkImage image = command->image;
             auto *plan = image && image->owner == device && image->live ? submission_layout(submission, image) : nullptr;
             if (image && image->owner == device && image->live && !plan) return VK_ERROR_OUT_OF_HOST_MEMORY;
-            if (!image || image->owner != device || !image->live || image->format != VK_FORMAT_R8_UNORM ||
+            if (!image || image->owner != device || !image->live ||
+                !linear_texel_bytes(image->format) || image->graphics_id ||
                 (image->type != VK_IMAGE_TYPE_1D && image->type != VK_IMAGE_TYPE_2D) ||
                 !image->storage || !image->storage->live || image->storage->destroy_requested ||
                 !image->storage->allocation || !image->memory || image->memory->freed || !plan ||
                 plan->layout != command->image_layout ||
                 (command->image_layout != VK_IMAGE_LAYOUT_GENERAL && command->image_layout != VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL) ||
                 !(image->usage & VK_IMAGE_USAGE_TRANSFER_DST_BIT) || !command->payload || !command->region_count ||
-                command->size != static_cast<VkDeviceSize>(image->extent.width) * image->extent.height)
+                command->size != static_cast<VkDeviceSize>(image->extent.width) *
+                    image->extent.height * linear_texel_bytes(image->format))
                 return VK_ERROR_INITIALIZATION_FAILED;
             for (uint32_t i = 0; i < command->region_count; ++i) {
                 const auto &range = static_cast<const VkImageSubresourceRange *>(command->payload)[i];
@@ -13610,9 +13766,11 @@ static VkResult validate_recorded_stream(VkDevice device, osvgpu_submission &sub
                     const int32_t sy0=src.srcOffsets[0].y<src.srcOffsets[1].y?src.srcOffsets[0].y:src.srcOffsets[1].y, sy1=src.srcOffsets[0].y>src.srcOffsets[1].y?src.srcOffsets[0].y:src.srcOffsets[1].y;
                     const int32_t dx0=dst.dstOffsets[0].x<dst.dstOffsets[1].x?dst.dstOffsets[0].x:dst.dstOffsets[1].x, dx1=dst.dstOffsets[0].x>dst.dstOffsets[1].x?dst.dstOffsets[0].x:dst.dstOffsets[1].x;
                     const int32_t dy0=dst.dstOffsets[0].y<dst.dstOffsets[1].y?dst.dstOffsets[0].y:dst.dstOffsets[1].y, dy1=dst.dstOffsets[0].y>dst.dstOffsets[1].y?dst.dstOffsets[0].y:dst.dstOffsets[1].y;
-                    const VkDeviceSize sb=source->storage->memory_offset+static_cast<VkDeviceSize>(sy0)*source->row_pitch+sx0;
-                    const VkDeviceSize db=destination->storage->memory_offset+static_cast<VkDeviceSize>(dy0)*destination->row_pitch+dx0;
-                    if (!image_rows_disjoint(sb, source->row_pitch, db, destination->row_pitch, sx1-sx0, sy1-sy0, dx1-dx0, dy1-dy0)) return VK_ERROR_INITIALIZATION_FAILED;
+                    const VkDeviceSize st=linear_texel_bytes(source->format), dt=linear_texel_bytes(destination->format);
+                    const VkDeviceSize sb=source->storage->memory_offset+static_cast<VkDeviceSize>(sy0)*source->row_pitch+sx0*st;
+                    const VkDeviceSize db=destination->storage->memory_offset+static_cast<VkDeviceSize>(dy0)*destination->row_pitch+dx0*dt;
+                    if (sx1 == sx0 || sy1 == sy0 || dx1 == dx0 || dy1 == dy0) continue; // empty boxes cannot overlap
+                    if (!image_rows_disjoint(sb, source->row_pitch, db, destination->row_pitch, (sx1-sx0)*st, sy1-sy0, (dx1-dx0)*dt, dy1-dy0)) return VK_ERROR_INITIALIZATION_FAILED;
                 }
             }
         } else if (command->type == osvgpu_recorded_command_type::barrier ||
@@ -13657,6 +13815,9 @@ static VkResult validate_recorded_stream(VkDevice device, osvgpu_submission &sub
             command->type == osvgpu_recorded_command_type::reset_event) {
             if (!command->event || find_event(device, command->event) != command->event ||
                 command->event_stage != VK_PIPELINE_STAGE_TRANSFER_BIT) return VK_ERROR_INITIALIZATION_FAILED;
+        } else if (host_write_command(*command)) {
+            const VkResult result = validate_host_write_command(device, submission, *command);
+            if (result != VK_SUCCESS) return result;
         } else if (query_command(*command)) {
             if (!graphics_enabled(device) || !recorded_query_pool(device, *command))
                 return VK_ERROR_INITIALIZATION_FAILED;
@@ -14320,6 +14481,9 @@ static VKAPI_ATTR VkResult VKAPI_CALL create_device(
     bool bind_memory2_enabled = false;
     bool memory_requirements2_enabled = false;
     bool map_memory2_enabled = false;
+    bool copy_commands2_enabled = false;
+    bool format_feature_flags2_enabled = false;
+    bool host_image_copy_enabled = false;
     bool tooling_info_enabled = false;
     bool private_data_enabled = false;
     bool private_data_feature_requested = false;
@@ -14327,6 +14491,11 @@ static VKAPI_ATTR VkResult VKAPI_CALL create_device(
     VkBool32 dynamic_state_feature_requested = VK_FALSE; // vulkan/raster_state.inc
     uint32_t output_features = 0; // vulkan/output_state.inc
     bool dynamic_state2_requested = false, dynamic_state3_requested = false;
+    bool memory_priority_enabled = false;
+    bool pageable_memory_enabled = false;
+    bool buffer_marker_enabled = false;
+    bool memory_priority_feature_requested = false;
+    bool pageable_memory_feature_requested = false;
 #ifdef OSVGPU_WDDM_FIXTURE
     bool timeline_extension_enabled = false;
     bool timeline_feature_present = false;
@@ -14340,6 +14509,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL create_device(
     uint32_t draw_requested = 0; // osvgpu_draw_feature_*
     // vulkan/pipeline_introspection.inc: requested features, then extensions.
     osvgpu_introspection_device introspection{};
+    bool host_image_copy_feature = false;
     /* The loader links its own VkLayerDeviceCreateInfo records into this
      * chain before it reaches the driver, and the specification requires
      * unrecognised structures to be skipped. VkDeviceGroupDeviceCreateInfo
@@ -14373,6 +14543,16 @@ static VKAPI_ATTR VkResult VKAPI_CALL create_device(
                     VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRIVATE_DATA_FEATURES) {
                 private_data_feature_requested = reinterpret_cast<
                     const VkPhysicalDevicePrivateDataFeatures &>(node).privateData == VK_TRUE;
+            } else if (node.sType ==
+                    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PRIORITY_FEATURES_EXT) {
+                memory_priority_feature_requested = reinterpret_cast<
+                    const VkPhysicalDeviceMemoryPriorityFeaturesEXT &>(node)
+                    .memoryPriority == VK_TRUE;
+            } else if (node.sType ==
+                    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PAGEABLE_DEVICE_LOCAL_MEMORY_FEATURES_EXT) {
+                pageable_memory_feature_requested = reinterpret_cast<
+                    const VkPhysicalDevicePageableDeviceLocalMemoryFeaturesEXT &>(node)
+                    .pageableDeviceLocalMemory == VK_TRUE;
             } else if (node.sType == VK_STRUCTURE_TYPE_DEVICE_PRIVATE_DATA_CREATE_INFO) {
                 private_data_slots_requested += reinterpret_cast<
                     const VkDevicePrivateDataCreateInfo &>(node).privateDataSlotRequestCount;
@@ -14384,6 +14564,11 @@ static VKAPI_ATTR VkResult VKAPI_CALL create_device(
                 dynamic_state_feature_requested = reinterpret_cast<
                     const VkPhysicalDeviceExtendedDynamicStateFeaturesEXT &>(node).
                     extendedDynamicState;
+            } else if (node.sType ==
+                    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_HOST_IMAGE_COPY_FEATURES_EXT) {
+                if (reinterpret_cast<const VkPhysicalDeviceHostImageCopyFeaturesEXT &>(
+                        node).hostImageCopy)
+                    host_image_copy_feature = true;
             } else {
                 const VkResult restriction = read_restriction_feature(physical, node,
                     restriction_features);
@@ -14443,6 +14628,12 @@ static VKAPI_ATTR VkResult VKAPI_CALL create_device(
             enabled = &memory_requirements2_enabled;
         else if (!std::strcmp(extension, VK_KHR_MAP_MEMORY_2_EXTENSION_NAME))
             enabled = &map_memory2_enabled;
+        else if (!std::strcmp(extension, VK_KHR_COPY_COMMANDS_2_EXTENSION_NAME))
+            enabled = &copy_commands2_enabled;
+        else if (!std::strcmp(extension, VK_KHR_FORMAT_FEATURE_FLAGS_2_EXTENSION_NAME))
+            enabled = &format_feature_flags2_enabled;
+        else if (!std::strcmp(extension, VK_EXT_HOST_IMAGE_COPY_EXTENSION_NAME))
+            enabled = &host_image_copy_enabled;
         else if (!std::strcmp(extension, VK_EXT_TOOLING_INFO_EXTENSION_NAME))
             enabled = &tooling_info_enabled;
 #ifdef OSVGPU_WDDM_FIXTURE
@@ -14455,6 +14646,12 @@ static VKAPI_ATTR VkResult VKAPI_CALL create_device(
             enabled = &private_data_enabled;
         else if (!std::strcmp(extension, VK_KHR_DEFERRED_HOST_OPERATIONS_EXTENSION_NAME))
             enabled = &deferred_host_operations_enabled;
+        else if (!std::strcmp(extension, VK_EXT_MEMORY_PRIORITY_EXTENSION_NAME))
+            enabled = &memory_priority_enabled;
+        else if (!std::strcmp(extension, VK_EXT_PAGEABLE_DEVICE_LOCAL_MEMORY_EXTENSION_NAME))
+            enabled = &pageable_memory_enabled;
+        else if (!std::strcmp(extension, VK_AMD_BUFFER_MARKER_EXTENSION_NAME))
+            enabled = &buffer_marker_enabled;
 #ifndef OSVGPU_DYNAMIC_STATE_FIXTURE
         else if (!std::strcmp(extension, VK_EXT_EXTENDED_DYNAMIC_STATE_EXTENSION_NAME) &&
                  physical_raster_enabled(physical))
@@ -14494,6 +14691,25 @@ static VKAPI_ATTR VkResult VKAPI_CALL create_device(
     const VkResult introspection_result =
         resolve_introspection_device(physical, introspection);
     if (introspection_result != VK_SUCCESS) return introspection_result;
+    if (copy_commands2_enabled && (!physical->instance->properties2_enabled ||
+            !physical_copy_commands2_supported(physical)))
+        return VK_ERROR_EXTENSION_NOT_PRESENT;
+    if (format_feature_flags2_enabled && (!physical->instance->properties2_enabled ||
+            !physical_host_image_copy_supported(physical)))
+        return VK_ERROR_EXTENSION_NOT_PRESENT;
+    // On a 1.0 device its two dependencies have to be enabled with it.
+    if (host_image_copy_enabled && (!physical->instance->properties2_enabled ||
+            !physical_host_image_copy_supported(physical) || !copy_commands2_enabled ||
+            !format_feature_flags2_enabled))
+        return VK_ERROR_EXTENSION_NOT_PRESENT;
+    if (host_image_copy_feature && !host_image_copy_enabled)
+        return VK_ERROR_FEATURE_NOT_PRESENT;
+    if ((memory_priority_enabled && !physical->instance->properties2_enabled) ||
+        (pageable_memory_enabled && !memory_priority_enabled))
+        return VK_ERROR_EXTENSION_NOT_PRESENT;
+    if ((memory_priority_feature_requested && !memory_priority_enabled) ||
+        (pageable_memory_feature_requested && !pageable_memory_enabled))
+        return VK_ERROR_FEATURE_NOT_PRESENT;
 #ifndef OSVGPU_DYNAMIC_STATE_FIXTURE
     // The feature may be requested only with its extension.
     if (dynamic_state_feature_requested != VK_FALSE &&
@@ -14507,6 +14723,9 @@ static VKAPI_ATTR VkResult VKAPI_CALL create_device(
     (void)dynamic_state_feature_requested; // That fixture does not check it.
     (void)dynamic_state2_requested;
     (void)dynamic_state3_requested;
+    if ((dynamic_state_enabled[0] || dynamic_state_enabled[1] || dynamic_state_enabled[2]) &&
+        !physical->instance->properties2_enabled)
+        return VK_ERROR_EXTENSION_NOT_PRESENT;
 #endif
 #ifdef OSVGPU_RECORDING_FIXTURE
     const uint32_t device_api = physical->instance->api_version < osvgpu_device_api_version
@@ -14571,6 +14790,9 @@ static VKAPI_ATTR VkResult VKAPI_CALL create_device(
     device->bind_memory2_enabled = bind_memory2_enabled;
     device->memory_requirements2_enabled = memory_requirements2_enabled;
     device->map_memory2_enabled = map_memory2_enabled;
+    device->copy_commands2_enabled = copy_commands2_enabled;
+    device->host_image_copy_enabled = host_image_copy_enabled;
+    device->host_image_copy_feature = host_image_copy_feature;
 #ifdef OSVGPU_WDDM_FIXTURE
     device->timeline_semaphore_extension_enabled = timeline_extension_enabled;
     device->timeline_semaphore_enabled = timeline_extension_enabled && timeline_feature_enabled;
@@ -14580,6 +14802,9 @@ static VKAPI_ATTR VkResult VKAPI_CALL create_device(
     device->descriptor_update_template_enabled = descriptor_update_template_enabled;
     device->private_data_enabled = private_data_enabled;
     device->deferred_host_operations_enabled = deferred_host_operations_enabled;
+    device->memory_priority_feature = memory_priority_feature_requested;
+    device->pageable_memory_extension_enabled = pageable_memory_enabled;
+    device->buffer_marker_enabled = buffer_marker_enabled;
 #ifdef OSVGPU_RECORDING_FIXTURE
     device->profile_extensions = profile_extensions;
     device->api_version = device_api;
@@ -14628,6 +14853,7 @@ static VKAPI_ATTR void VKAPI_CALL get_features2(VkPhysicalDevice device, VkPhysi
 #ifdef _WIN32
     if (owns_physical(device)) {
         fill_host_object_features(out->pNext);
+        fill_memory_priority_features(out->pNext);
         if (skip_create_info_chain(out->pNext))
             osvgpu_fill_draw_features(device, out->pNext);
     }
@@ -14641,6 +14867,12 @@ static VKAPI_ATTR void VKAPI_CALL get_features2(VkPhysicalDevice device, VkPhysi
     if (owns_physical(device) && skip_create_info_chain(out->pNext))
         fill_restriction_features(device, out->pNext);
 #endif
+    for (auto *chain = static_cast<VkBaseOutStructure *>(out->pNext); chain;
+         chain = chain->pNext)
+        if (chain->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_HOST_IMAGE_COPY_FEATURES_EXT &&
+            physical_host_image_copy_supported(device))
+            reinterpret_cast<VkPhysicalDeviceHostImageCopyFeaturesEXT *>(chain)->hostImageCopy =
+                VK_TRUE;
 #ifdef OSVGPU_WDDM_FIXTURE
     for (auto *chain = static_cast<VkBaseOutStructure *>(out->pNext); chain;
          chain = chain->pNext) {
@@ -14743,6 +14975,10 @@ static VKAPI_ATTR void VKAPI_CALL get_properties2(VkPhysicalDevice device, VkPhy
 #endif
         if (chain->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_HOST_IMAGE_COPY_PROPERTIES) {
             auto *host_copy = reinterpret_cast<VkPhysicalDeviceHostImageCopyProperties *>(chain);
+            if (physical_host_image_copy_supported(device)) {
+                host_copy_properties(host_copy);
+                continue;
+            }
             static constexpr VkImageLayout copy_src_layouts[] = {
                 VK_IMAGE_LAYOUT_GENERAL,
                 VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
@@ -14803,6 +15039,8 @@ static VKAPI_ATTR void VKAPI_CALL get_format_properties2(
         properties3->linearTilingFeatures = out->formatProperties.linearTilingFeatures;
         properties3->optimalTilingFeatures = out->formatProperties.optimalTilingFeatures;
         properties3->bufferFeatures = out->formatProperties.bufferFeatures;
+        if (linear_texel_bytes(format) && physical_host_image_copy_supported(device))
+            properties3->linearTilingFeatures |= VK_FORMAT_FEATURE_2_HOST_IMAGE_TRANSFER_BIT;
 #if defined(OSVGPU_WDDM_FIXTURE)
         if (owns_physical(device) && format == VK_FORMAT_R8_UNORM) {
             properties3->linearTilingFeatures |= VK_FORMAT_FEATURE_2_HOST_IMAGE_TRANSFER_BIT;
@@ -14845,6 +15083,16 @@ static VKAPI_ATTR VkResult VKAPI_CALL get_image_format_properties2(
     }
     const VkResult result = get_image_format_properties(device, info->format, info->type, info->tiling,
                                        info->usage, info->flags, &out->imageFormatProperties);
+    // A linear image has the same memory layout with and without host transfer.
+    if (result == VK_SUCCESS && (info->usage & VK_IMAGE_USAGE_HOST_TRANSFER_BIT) &&
+        physical_host_image_copy_supported(device))
+        for (auto *chain = static_cast<VkBaseOutStructure *>(out->pNext); chain;
+             chain = chain->pNext) {
+            if (chain->sType != VK_STRUCTURE_TYPE_HOST_IMAGE_COPY_DEVICE_PERFORMANCE_QUERY) continue;
+            auto *performance = reinterpret_cast<VkHostImageCopyDevicePerformanceQuery *>(chain);
+            performance->optimalDeviceAccess = VK_TRUE;
+            performance->identicalMemoryLayout = VK_TRUE;
+        }
 #if defined(OSVGPU_WDDM_FIXTURE)
     if (result == VK_SUCCESS) {
         for (auto *chain = static_cast<VkBaseOutStructure *>(out->pNext); chain;
@@ -14915,6 +15163,8 @@ static VKAPI_ATTR void VKAPI_CALL get_sparse_image_format_properties2(
 
 #ifdef _WIN32
 #include "vulkan/memory.inc"
+#include "vulkan/transfer2.inc"
+#include "vulkan/host_image_copy.inc"
 #include "vulkan/recording_dispatch.inc"
 
 static PFN_vkVoidFunction spirv_compute_proc_addr(const char *name)
@@ -14947,6 +15197,8 @@ static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL get_device_proc_addr(
     if (!device || !name) return nullptr;
     if (!std::strcmp(name, "vkGetDeviceProcAddr"))
         return reinterpret_cast<PFN_vkVoidFunction>(get_device_proc_addr);
+    if (auto command = host_write_proc_addr(device, name)) return command;
+    if (auto command = memory_priority_proc_addr(device, name)) return command;
     if (graphics_enabled(device))
         if (auto command = spirv_graphics_proc_addr(name, device->transfer->backend.spirv_indexed, attachment_work_enabled(device)))
             return command;
@@ -15018,10 +15270,6 @@ static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL get_device_proc_addr(
         return reinterpret_cast<PFN_vkVoidFunction>(cmd_copy_image_to_buffer);
     if (!std::strcmp(name, "vkCmdCopyImage"))
         return reinterpret_cast<PFN_vkVoidFunction>(cmd_copy_image);
-#ifdef OSVGPU_WDDM_FIXTURE
-    if (!std::strcmp(name, "vkCmdBlitImage"))
-        return reinterpret_cast<PFN_vkVoidFunction>(cmd_blit_image);
-#endif
     if (!std::strcmp(name, "vkCmdUpdateBuffer"))
         return reinterpret_cast<PFN_vkVoidFunction>(cmd_update_buffer);
     if (!std::strcmp(name, "vkCmdFillBuffer"))
@@ -15194,6 +15442,8 @@ static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL get_device_proc_addr(
     if (auto proc = osvgpu_memory_device_proc(device, name)) return proc;
     if (auto command = host_object_proc_addr(device, name))
         return command;
+    if (auto proc = osvgpu_transfer2_device_proc(device, name)) return proc;
+    if (auto proc = osvgpu_host_image_copy_device_proc(device, name)) return proc;
 #else
     (void)device; (void)name;
 #endif
@@ -15334,6 +15584,7 @@ static bool fixture_compute_recording(VkDevice device, VkPipeline pipeline)
 #endif
 
 #include "vulkan/surface.inc"
+#include "vulkan/external_memory_nv.inc"
 
 extern "C" ICD_EXPORT VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL
 vk_icdGetPhysicalDeviceProcAddr(VkInstance instance, const char *name)
@@ -15355,6 +15606,9 @@ vk_icdGetPhysicalDeviceProcAddr(VkInstance instance, const char *name)
     }
     if (instance->external_memory_capabilities_enabled)
         PDPROC(vkGetPhysicalDeviceExternalBufferPropertiesKHR, get_external_buffer_properties);
+    if (instance->nv_external_memory_capabilities_enabled)
+        PDPROC(vkGetPhysicalDeviceExternalImageFormatPropertiesNV,
+            get_external_image_format_properties_nv);
     if (instance->external_fence_capabilities_enabled)
         PDPROC(vkGetPhysicalDeviceExternalFencePropertiesKHR, get_external_fence_properties);
     if (instance->external_semaphore_capabilities_enabled)
@@ -15421,6 +15675,10 @@ vk_icdGetInstanceProcAddr(VkInstance instance, const char *name)
     PROC(vkCreateDevice, create_device);
     PROC(vkGetDeviceProcAddr, get_device_proc_addr);
 #ifdef _WIN32
+    if (auto command = host_write_proc_addr(VK_NULL_HANDLE, name)) return command;
+    // VK_EXT_pageable_device_local_memory depends on properties2.
+    if (instance->properties2_enabled)
+        if (auto command = memory_priority_proc_addr(VK_NULL_HANDLE, name)) return command;
     PROC(vkGetBufferMemoryRequirements2KHR, get_buffer_memory_requirements2);
     PROC(vkGetImageMemoryRequirements2KHR, get_image_memory_requirements2);
     PROC(vkGetImageSparseMemoryRequirements2KHR, get_image_sparse_memory_requirements2);
@@ -15505,9 +15763,6 @@ vk_icdGetInstanceProcAddr(VkInstance instance, const char *name)
     PROC(vkCmdCopyBufferToImage, cmd_copy_buffer_to_image);
     PROC(vkCmdCopyImageToBuffer, cmd_copy_image_to_buffer);
     PROC(vkCmdCopyImage, cmd_copy_image);
-#ifdef OSVGPU_WDDM_FIXTURE
-    PROC(vkCmdBlitImage, cmd_blit_image);
-#endif
     PROC(vkCmdUpdateBuffer, cmd_update_buffer);
     PROC(vkCmdFillBuffer, cmd_fill_buffer);
     if (auto command = dynamic_state_proc(name, dynamic_state_instance_groups()))
@@ -15582,6 +15837,8 @@ vk_icdGetInstanceProcAddr(VkInstance instance, const char *name)
     if (auto proc = osvgpu_memory_instance_proc(name)) return proc;
     if (auto command = host_object_proc_addr(VK_NULL_HANDLE, name, instance))
         return command;
+    if (auto proc = osvgpu_transfer2_instance_proc(instance, name)) return proc;
+    if (auto proc = osvgpu_host_image_copy_instance_proc(instance, name)) return proc;
 #endif
 #undef PROC
     return nullptr;

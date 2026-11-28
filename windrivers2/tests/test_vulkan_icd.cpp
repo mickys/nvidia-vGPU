@@ -261,7 +261,7 @@ int main(int argc, char **argv)
                                 "vkEnumerateInstanceLayerProperties");
         CHECK(version && extensions && layers);
         CHECK(version(&value) == VK_SUCCESS && value == VK_API_VERSION_1_0);
-        constexpr uint32_t expected_extensions = 7;
+        constexpr uint32_t expected_extensions = 8;
         CHECK(extensions(nullptr, &value, nullptr) == VK_SUCCESS && value == expected_extensions);
         CHECK(extensions("missing", &value, nullptr) == VK_ERROR_LAYER_NOT_PRESENT);
         VkExtensionProperties extension{};
@@ -280,8 +280,11 @@ int main(int argc, char **argv)
         CHECK(extension_list[0].specVersion == VK_KHR_GET_PHYSICAL_DEVICE_PROPERTIES_2_SPEC_VERSION);
         CHECK(std::strcmp(extension_list[1].extensionName,
                           VK_KHR_DEVICE_GROUP_CREATION_EXTENSION_NAME) == 0);
-        CHECK(std::strcmp(extension_list[2].extensionName, VK_EXT_DEBUG_REPORT_EXTENSION_NAME) == 0);
-        CHECK(extension_list[2].specVersion == VK_EXT_DEBUG_REPORT_SPEC_VERSION);
+        CHECK(std::strcmp(extension_list[2].extensionName,
+                          VK_NV_EXTERNAL_MEMORY_CAPABILITIES_EXTENSION_NAME) == 0);
+        CHECK(extension_list[2].specVersion == VK_NV_EXTERNAL_MEMORY_CAPABILITIES_SPEC_VERSION);
+        CHECK(std::strcmp(extension_list[3].extensionName, VK_EXT_DEBUG_REPORT_EXTENSION_NAME) == 0);
+        CHECK(extension_list[3].specVersion == VK_EXT_DEBUG_REPORT_SPEC_VERSION);
         unsigned headless_extensions = 0;
         for (const auto &property : extension_list) {
             if (std::strcmp(property.extensionName, VK_EXT_HEADLESS_SURFACE_EXTENSION_NAME) == 0) {

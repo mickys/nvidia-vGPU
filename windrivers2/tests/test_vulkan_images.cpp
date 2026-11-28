@@ -231,6 +231,21 @@ static void create_instance_and_pick(const char *loader_path, const char *icd_pa
 // ---- format queries -----------------------------------------------------
 static constexpr int last_core_format = VK_FORMAT_ASTC_12x12_SRGB_BLOCK;
 
+// VK_KHR_copy_commands2 is listed exactly when the miniport reports the copy fix.
+static bool copy_fix_reported()
+{
+    INSTANCE_FN(vkEnumerateDeviceExtensionProperties);
+    uint32_t count = 0;
+    REQUIRE(vkEnumerateDeviceExtensionProperties(physical, nullptr, &count, nullptr) ==
+        VK_SUCCESS);
+    std::vector<VkExtensionProperties> list(count);
+    REQUIRE(vkEnumerateDeviceExtensionProperties(physical, nullptr, &count, list.data()) ==
+        VK_SUCCESS);
+    for (const auto &item : list)
+        if (!std::strcmp(item.extensionName, "VK_KHR_copy_commands2")) return true;
+    return false;
+}
+
 static void test_format_properties()
 {
     begin_section("format-properties");
@@ -266,23 +281,28 @@ static void test_format_properties()
         VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
     CHECK((r8.linearTilingFeatures & transfer) == transfer);
     if (!offline) {
-        // No queue can sample, store to, render to or blit this image.
+        // No queue can sample, store to or render to this image.
         CHECK(!(r8.linearTilingFeatures & (VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT |
-            VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT | VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT |
-            VK_FORMAT_FEATURE_BLIT_SRC_BIT | VK_FORMAT_FEATURE_BLIT_DST_BIT)));
+            VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT | VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT)));
     }
+    // A blit needs the graphics queue and a miniport with the copy fix, which
+    // is also what offers VK_KHR_copy_commands2.
+    const VkFormatFeatureFlags blit = VK_FORMAT_FEATURE_BLIT_SRC_BIT |
+        VK_FORMAT_FEATURE_BLIT_DST_BIT;
+    CHECK((r8.linearTilingFeatures & blit) ==
+        (graphics_profile && copy_fix_reported() ? blit : 0));
     // The graphics profile adds one linear color attachment and one vertex
     // format. The transfer-only profile offers neither.
     VkFormatProperties rgba8{}, float4{};
     vkGetPhysicalDeviceFormatProperties(physical, VK_FORMAT_R8G8B8A8_UNORM, &rgba8);
     vkGetPhysicalDeviceFormatProperties(physical, VK_FORMAT_R32G32B32A32_SFLOAT, &float4);
-    const VkFormatFeatureFlags attachment = graphics_profile ?
-        VkFormatFeatureFlags(VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT |
-            VK_FORMAT_FEATURE_TRANSFER_SRC_BIT) : 0;
-    // A miniport with the output state profile can also blend.
-    CHECK(rgba8.linearTilingFeatures == attachment ||
+    VkFormatFeatureFlags rgba8_expected = transfer;
+    if (graphics_profile) rgba8_expected |= VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT;
+    if (graphics_profile && copy_fix_reported()) rgba8_expected |= blit;
+    // The output state profile additionally supports color attachment blending.
+    CHECK(rgba8.linearTilingFeatures == rgba8_expected ||
         (graphics_profile && rgba8.linearTilingFeatures ==
-            (attachment | VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BLEND_BIT)));
+            (rgba8_expected | VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BLEND_BIT)));
     CHECK(!rgba8.optimalTilingFeatures && !rgba8.bufferFeatures);
     CHECK(float4.bufferFeatures == (graphics_profile ?
         VkFormatFeatureFlags(VK_FORMAT_FEATURE_VERTEX_BUFFER_BIT) : 0));
@@ -338,7 +358,7 @@ static VkResult query_image_format(VkFormat format, VkImageType type, VkImageTil
 static VkDeviceSize known_texel_bytes(VkFormat format)
 {
     if (format == VK_FORMAT_R8_UNORM) return 1;
-    if (format == VK_FORMAT_R8G8B8A8_UNORM) return 4;
+    if (format == VK_FORMAT_R8G8B8A8_UNORM || format == VK_FORMAT_B8G8R8A8_UNORM) return 4;
     return 0;
 }
 
@@ -398,11 +418,12 @@ static void test_image_format_properties()
     const VkImageUsageFlags source = VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
     const VkImageUsageFlags destination = VK_IMAGE_USAGE_TRANSFER_DST_BIT;
     for (const auto &value : {std::pair<VkImageUsageFlags, bool>{color, true}, {source, true},
-             {color | source, true}, {destination, false}, {source | destination, false},
+             {color | source, true}, {destination, true}, {source | destination, true},
              {color | destination, false}, {VK_IMAGE_USAGE_SAMPLED_BIT, false},
              {VK_IMAGE_USAGE_STORAGE_BIT, false}}) {
         VkImageFormatProperties out{};
-        const bool expected = graphics_profile && value.second;
+        // The attachment use needs the graphics profile.
+        const bool expected = value.second && (graphics_profile || !(value.first & color));
         const VkResult result = query_image_format(VK_FORMAT_R8G8B8A8_UNORM,
             VK_IMAGE_TYPE_2D, VK_IMAGE_TILING_LINEAR, value.first, 0, out);
         CHECK(result == (expected ? VK_SUCCESS : VK_ERROR_FORMAT_NOT_SUPPORTED));
@@ -1637,9 +1658,14 @@ static void test_framebuffer_clear_guards()
     view_info.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
     VkImageView view{};
     REQUIRE(vkCreateImageView(device, &view_info, nullptr, &view) == VK_SUCCESS);
-    const VkBaseInStructure unknown{static_cast<VkStructureType>(0x7ffffffe), nullptr};
+    VkBaseInStructure unknown{static_cast<VkStructureType>(0x7ffffffe), nullptr};
     view_info.pNext = &unknown;
     VkImageView extra_view{};
+    CHECK(vkCreateImageView(device, &view_info, nullptr, &extra_view) == VK_SUCCESS &&
+        extra_view);
+    if (extra_view) vkDestroyImageView(device, extra_view, nullptr);
+    extra_view = VK_NULL_HANDLE;
+    unknown.pNext = &unknown;
     CHECK(vkCreateImageView(device, &view_info, nullptr, &extra_view) ==
         VK_ERROR_INITIALIZATION_FAILED && !extra_view);
     if (extra_view) vkDestroyImageView(device, extra_view, nullptr);
@@ -1755,6 +1781,14 @@ static void test_depth_attachment()
     color.tiling = VK_IMAGE_TILING_LINEAR;
     color.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
     const VkImageCreateInfo descriptions[] = {color, depth};
+    VkBaseInStructure loop{layer_node.sType, nullptr};
+    loop.pNext = &loop;
+    for (auto invalid : descriptions) {
+        invalid.pNext = &loop;
+        VkImage image{};
+        CHECK(vkCreateImage(device, &invalid, nullptr, &image) == VK_ERROR_FEATURE_NOT_PRESENT);
+        CHECK(!image);
+    }
     const VkImageAspectFlags aspects[] = {VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_ASPECT_DEPTH_BIT};
     VkImageView views[2]{};
     VkDeviceMemory memory[2]{};

@@ -1095,6 +1095,54 @@ $(BUILD)/test_vulkan_fragment_restriction_fixture.exe: tests/test_vulkan_fragmen
 	  -idirafter "$(VULKAN_HEADERS)" -DOSVGPU_WDDM_FIXTURE -DOSVGPU_FRAGMENT_RESTRICTION_FIXTURE -static -Wl,--no-insert-timestamp \
 	  -o "$@" "$<" src/um/osvgpu_vulkan_icd.cpp -x c++ src/shader.c -ldxgi -ldxguid
 
+# VK_KHR_copy_commands2, vkCmdClearColorImage and the transfer entry points
+# without a valid use. Same native runner and fake KMT arrangement as above.
+.PHONY: vulkan-transfer2-test
+vulkan-transfer2-test: $(BUILD)/test_vulkan_transfer2.exe $(BUILD)/test_vulkan_transfer2_fixture.exe
+
+$(BUILD)/test_vulkan_transfer2.exe: tests/test_vulkan_transfer2.cpp Makefile
+	mkdir -p "$(BUILD)"
+	$(WINCXX) -std=c++17 -Wall -Wextra -Werror -Wno-missing-field-initializers -O2 -idirafter "$(VULKAN_HEADERS)" \
+	  -static -Wl,--no-insert-timestamp -o "$@" "$<"
+
+$(BUILD)/test_vulkan_transfer2_fixture.exe: tests/test_vulkan_transfer2.cpp tests/vulkan_fake_kmt.hpp tests/vulkan_fake_miniport.h $(VULKAN_FAKE_MINIPORT) src/um/osvgpu_vulkan_icd.cpp src/shader.c $(VULKAN_ICD_PARTS) src/um/osvgpu_vulkan_wddm.hpp include/osvgpu/shader.h include/osvgpu/umd_protocol.h include/osvgpu/compiler.h include/osvgpu/spirv_graphics.h Makefile
+	mkdir -p "$(BUILD)"
+	$(WINCXX) -std=c++17 -Wall -Wextra -Werror -Wno-missing-field-initializers -O2 -Iinclude -idirafter "$(SDK_SHARED)" \
+	  -idirafter "$(VULKAN_HEADERS)" -DOSVGPU_WDDM_FIXTURE -DOSVGPU_TEST_FAKE_KMT -static -Wl,--no-insert-timestamp \
+	  -o "$@" "$<" $(VULKAN_FAKE_MINIPORT) src/um/osvgpu_vulkan_icd.cpp -x c++ src/shader.c -ldxgi -ldxguid
+
+# VK_EXT_host_image_copy. Same native runner and fake KMT arrangement as above.
+.PHONY: vulkan-host-image-copy-test
+vulkan-host-image-copy-test: $(BUILD)/test_vulkan_host_image_copy.exe $(BUILD)/test_vulkan_host_image_copy_fixture.exe
+
+$(BUILD)/test_vulkan_host_image_copy.exe: tests/test_vulkan_host_image_copy.cpp Makefile
+	mkdir -p "$(BUILD)"
+	$(WINCXX) -std=c++17 -Wall -Wextra -Werror -Wno-missing-field-initializers -O2 -idirafter "$(VULKAN_HEADERS)" \
+	  -static -Wl,--no-insert-timestamp -o "$@" "$<"
+
+$(BUILD)/test_vulkan_host_image_copy_fixture.exe: tests/test_vulkan_host_image_copy.cpp tests/vulkan_fake_kmt.hpp tests/vulkan_fake_miniport.h $(VULKAN_FAKE_MINIPORT) src/um/osvgpu_vulkan_icd.cpp src/shader.c $(VULKAN_ICD_PARTS) src/um/osvgpu_vulkan_wddm.hpp include/osvgpu/shader.h include/osvgpu/umd_protocol.h include/osvgpu/compiler.h include/osvgpu/spirv_graphics.h Makefile
+	mkdir -p "$(BUILD)"
+	$(WINCXX) -std=c++17 -Wall -Wextra -Werror -Wno-missing-field-initializers -O2 -Iinclude -idirafter "$(SDK_SHARED)" \
+	  -idirafter "$(VULKAN_HEADERS)" -DOSVGPU_WDDM_FIXTURE -DOSVGPU_TEST_FAKE_KMT -static -Wl,--no-insert-timestamp \
+	  -o "$@" "$<" $(VULKAN_FAKE_MINIPORT) src/um/osvgpu_vulkan_icd.cpp -x c++ src/shader.c -ldxgi -ldxguid
+
+# Linear transfer images in the three UNORM formats, and transfers out of an
+# RGBA8 color attachment. Same native runner arrangement as above, with the image
+# fake KMT, which accepts attachment allocations.
+.PHONY: vulkan-linear-formats-test
+vulkan-linear-formats-test: $(BUILD)/test_vulkan_linear_formats.exe $(BUILD)/test_vulkan_linear_formats_fixture.exe
+
+$(BUILD)/test_vulkan_linear_formats.exe: tests/test_vulkan_linear_formats.cpp Makefile
+	mkdir -p "$(BUILD)"
+	$(WINCXX) -std=c++17 -Wall -Wextra -Werror -Wno-missing-field-initializers -O2 -idirafter "$(VULKAN_HEADERS)" \
+	  -static -Wl,--no-insert-timestamp -o "$@" "$<"
+
+$(BUILD)/test_vulkan_linear_formats_fixture.exe: tests/test_vulkan_linear_formats.cpp tests/vulkan_image_fake_kmt.hpp src/um/osvgpu_vulkan_icd.cpp src/um/osvgpu_vulkan_wddm.hpp src/shader.c include/osvgpu/shader.h include/osvgpu/umd_protocol.h include/osvgpu/compiler.h include/osvgpu/spirv_graphics.h $(VULKAN_ICD_PARTS) Makefile
+	mkdir -p "$(BUILD)"
+	$(WINCXX) -std=c++17 -Wall -Wextra -Werror -Wno-missing-field-initializers -O2 -Iinclude -idirafter "$(SDK_SHARED)" \
+	  -idirafter "$(VULKAN_HEADERS)" -DOSVGPU_WDDM_FIXTURE -DOSVGPU_TEST_FAKE_KMT -static -Wl,--no-insert-timestamp \
+	  -o "$@" "$<" src/um/osvgpu_vulkan_icd.cpp -x c++ src/shader.c -ldxgi -ldxguid -lgdi32
+
 # Native diagnosis helpers: what a loader enumerates, and the discovery probe
 # with every KMT call logged.
 .PHONY: vulkan-tools
@@ -1497,3 +1545,20 @@ $(BUILD)/vulkan-transfer-control-icd.dll: tests/vulkan_transfer_control_icd.cpp 
 	mkdir -p "$(BUILD)"
 	$(WINCXX) -std=c++17 -Wall -Wextra -Werror -O2 -idirafter "$(VULKAN_HEADERS)" \
 	  -shared -static-libgcc -static-libstdc++ -Wl,--no-insert-timestamp -o "$@" "$<"
+
+# vkCmdCopyQueryPoolResults, buffer markers, memory priority and the NV external
+# image format query: a loader program for the target, and a fixture that links
+# the ICD with a fake KMT.
+.PHONY: vulkan-query-marker-test
+vulkan-query-marker-test: $(BUILD)/test_vulkan_query_marker_priority.exe $(BUILD)/test_vulkan_query_marker_priority_fixture.exe
+
+$(BUILD)/test_vulkan_query_marker_priority.exe: tests/test_vulkan_query_marker_priority.cpp Makefile
+	mkdir -p "$(BUILD)"
+	$(WINCXX) -std=c++17 -Wall -Wextra -Werror -Wno-missing-field-initializers -O2 -idirafter "$(VULKAN_HEADERS)" \
+	  -static -Wl,--no-insert-timestamp -o "$@" "$<"
+
+$(BUILD)/test_vulkan_query_marker_priority_fixture.exe: tests/test_vulkan_query_marker_priority.cpp tests/vulkan_image_fake_kmt.hpp src/um/osvgpu_vulkan_icd.cpp src/um/osvgpu_vulkan_wddm.hpp src/shader.c include/osvgpu/shader.h include/osvgpu/umd_protocol.h include/osvgpu/compiler.h include/osvgpu/spirv_graphics.h $(VULKAN_ICD_PARTS) Makefile
+	mkdir -p "$(BUILD)"
+	$(WINCXX) -std=c++17 -Wall -Wextra -Werror -Wno-missing-field-initializers -O2 -Iinclude -idirafter "$(SDK_SHARED)" \
+	  -idirafter "$(VULKAN_HEADERS)" -DOSVGPU_WDDM_FIXTURE -DOSVGPU_TEST_FAKE_KMT -static -Wl,--no-insert-timestamp \
+	  -o "$@" "$<" src/um/osvgpu_vulkan_icd.cpp -x c++ src/shader.c -ldxgi -ldxguid -lgdi32
