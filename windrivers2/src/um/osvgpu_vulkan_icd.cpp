@@ -5961,10 +5961,13 @@ static VkResult snapshot_timeline_submit_values(VkDevice device,
         if (chain->sType == VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO) {
             if (timeline_info) return VK_ERROR_INITIALIZATION_FAILED;
             timeline_info = reinterpret_cast<const VkTimelineSemaphoreSubmitInfo *>(chain);
-        } else return VK_ERROR_INITIALIZATION_FAILED;
+        } else if (osvgpu_device_api_version < VK_API_VERSION_1_1 ||
+            (chain->sType != VK_STRUCTURE_TYPE_DEVICE_GROUP_SUBMIT_INFO &&
+             chain->sType != VK_STRUCTURE_TYPE_PROTECTED_SUBMIT_INFO)) {
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
     }
     if (!timeline_info) return VK_SUCCESS;
-    if (timeline_info->pNext) return VK_ERROR_INITIALIZATION_FAILED;
 
     bool timeline_wait = false;
     bool timeline_signal = false;
@@ -8961,6 +8964,11 @@ static VKAPI_ATTR void VKAPI_CALL get_image_sparse_memory_requirements(
     // requires zero requirements and no array writes for non-residency images.
 }
 
+static bool singleton_bind_indices(uint32_t count, const uint32_t *indices)
+{
+    return !count || (count == 1 && indices && indices[0] == 0);
+}
+
 template <bool Core = false>
 static VKAPI_ATTR VkResult VKAPI_CALL bind_buffer_memory2(VkDevice device,
     uint32_t count, const VkBindBufferMemoryInfo *infos)
@@ -8970,6 +8978,17 @@ static VKAPI_ATTR VkResult VKAPI_CALL bind_buffer_memory2(VkDevice device,
         const auto &info = infos[i];
         if (info.sType != VK_STRUCTURE_TYPE_BIND_BUFFER_MEMORY_INFO)
             return VK_ERROR_FEATURE_NOT_PRESENT;
+        if constexpr (Core) {
+            const VkResult chain_result = walk_create_info_chain(info.pNext,
+                [](const VkBaseInStructure &node) {
+                    if (node.sType != VK_STRUCTURE_TYPE_BIND_BUFFER_MEMORY_DEVICE_GROUP_INFO)
+                        return VK_SUCCESS;
+                    const auto &group = reinterpret_cast<const VkBindBufferMemoryDeviceGroupInfo &>(node);
+                    return singleton_bind_indices(group.deviceIndexCount, group.pDeviceIndices)
+                        ? VK_SUCCESS : VK_ERROR_VALIDATION_FAILED;
+                });
+            if (chain_result != VK_SUCCESS) return chain_result;
+        }
         const VkResult result = bind_buffer_memory(device, info.buffer, info.memory, info.memoryOffset);
         if (result != VK_SUCCESS) return result;
     }
@@ -9615,9 +9634,13 @@ static bool memory_allocate_chain_supported(VkDevice device, const VkMemoryAlloc
     float &priority, uint64_t &buffer_generation, uint64_t &image_serial)
 {
     return walk_create_info_chain(info.pNext, [&](const VkBaseInStructure &node) {
-        if (node.sType == VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO &&
-            reinterpret_cast<const VkMemoryAllocateFlagsInfo &>(node).flags)
-            return VK_ERROR_FEATURE_NOT_PRESENT;
+        if (node.sType == VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO) {
+            const auto &allocation = reinterpret_cast<const VkMemoryAllocateFlagsInfo &>(node);
+            if (allocation.flags &&
+                (osvgpu_device_api_version < VK_API_VERSION_1_1 ||
+                 allocation.flags != VK_MEMORY_ALLOCATE_DEVICE_MASK_BIT || allocation.deviceMask != 1))
+                return VK_ERROR_FEATURE_NOT_PRESENT;
+        }
         if (node.sType == VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO &&
             reinterpret_cast<const VkExportMemoryAllocateInfo &>(node).handleTypes)
             return VK_ERROR_FEATURE_NOT_PRESENT;
@@ -10337,11 +10360,21 @@ static bool inheritance_chain_valid(VkDevice device, const void *next)
     }) == VK_SUCCESS;
 }
 
+static bool singleton_command_begin(const void *next)
+{
+    if (!next) return true;
+    const auto *group = static_cast<const VkDeviceGroupCommandBufferBeginInfo *>(next);
+    return osvgpu_device_api_version >= VK_API_VERSION_1_1 &&
+        group->sType == VK_STRUCTURE_TYPE_DEVICE_GROUP_COMMAND_BUFFER_BEGIN_INFO &&
+        !group->pNext && group->deviceMask == 1;
+}
+
 static VKAPI_ATTR VkResult VKAPI_CALL begin_command_buffer(VkCommandBuffer buffer,
     const VkCommandBufferBeginInfo *info)
 {
     if (!buffer || !buffer->live || !info ||
-        info->sType != VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO || info->pNext ||
+        info->sType != VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO ||
+        !singleton_command_begin(info->pNext) ||
         (info->flags & ~(VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT |
             VK_COMMAND_BUFFER_USAGE_RENDER_PASS_CONTINUE_BIT |
             VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT)) ||
@@ -14569,7 +14602,7 @@ static T *allocate_submit_array(uint32_t count)
 }
 
 template <typename T>
-static const T *copy_submit_array(const T *values, uint32_t count)
+static T *copy_submit_array(const T *values, uint32_t count)
 {
     if (!count) return nullptr;
     auto *copy = allocate_submit_array<T>(count);
@@ -14589,6 +14622,24 @@ osvgpu_submit_inputs::~osvgpu_submit_inputs()
     std::free(batches);
 }
 
+static bool singleton_submit_group(const VkSubmitInfo &submit, const VkDeviceGroupSubmitInfo &group)
+{
+    if (group.waitSemaphoreCount != submit.waitSemaphoreCount ||
+        group.commandBufferCount != submit.commandBufferCount ||
+        group.signalSemaphoreCount != submit.signalSemaphoreCount ||
+        (group.waitSemaphoreCount && !group.pWaitSemaphoreDeviceIndices) ||
+        (group.commandBufferCount && !group.pCommandBufferDeviceMasks) ||
+        (group.signalSemaphoreCount && !group.pSignalSemaphoreDeviceIndices))
+        return false;
+    for (uint32_t i = 0; i < group.waitSemaphoreCount; ++i)
+        if (group.pWaitSemaphoreDeviceIndices[i] != 0) return false;
+    for (uint32_t i = 0; i < group.commandBufferCount; ++i)
+        if (group.pCommandBufferDeviceMasks[i] > 1) return false;
+    for (uint32_t i = 0; i < group.signalSemaphoreCount; ++i)
+        if (group.pSignalSemaphoreDeviceIndices[i] != 0) return false;
+    return true;
+}
+
 VkResult osvgpu_submit_inputs::copy(uint32_t count, const VkSubmitInfo *source)
 {
     if (!count) return VK_SUCCESS;
@@ -14601,30 +14652,53 @@ VkResult osvgpu_submit_inputs::copy(uint32_t count, const VkSubmitInfo *source)
             (src.commandBufferCount && !src.pCommandBuffers) ||
             (src.signalSemaphoreCount && !src.pSignalSemaphores))
             return VK_ERROR_INITIALIZATION_FAILED;
+        bool timeline_present = false;
+        const VkDeviceGroupSubmitInfo *group = nullptr;
+        const VkResult chain_result = walk_create_info_chain(src.pNext,
+            [&](const VkBaseInStructure &node) {
 #ifdef OSVGPU_WDDM_FIXTURE
-        if (src.pNext) {
-            const auto *timeline_info =
-                static_cast<const VkBaseInStructure *>(src.pNext);
-            if (timeline_info->sType !=
-                    VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO ||
-                reinterpret_cast<const VkTimelineSemaphoreSubmitInfo *>(timeline_info)->pNext)
-                return VK_ERROR_INITIALIZATION_FAILED;
-        }
-#else
-        if (src.pNext) return VK_ERROR_INITIALIZATION_FAILED;
+                if (node.sType == VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO) {
+                    if (osvgpu_device_api_version < VK_API_VERSION_1_1 && node.pNext)
+                        return VK_ERROR_INITIALIZATION_FAILED;
+                    timeline_present = true;
+                    return VK_SUCCESS;
+                }
 #endif
+                if (osvgpu_device_api_version >= VK_API_VERSION_1_1) {
+                    if (node.sType == VK_STRUCTURE_TYPE_DEVICE_GROUP_SUBMIT_INFO) {
+                        group = &reinterpret_cast<const VkDeviceGroupSubmitInfo &>(node);
+                        return singleton_submit_group(src, *group)
+                            ? VK_SUCCESS : VK_ERROR_INITIALIZATION_FAILED;
+                    }
+                    if (node.sType == VK_STRUCTURE_TYPE_PROTECTED_SUBMIT_INFO)
+                        return reinterpret_cast<const VkProtectedSubmitInfo &>(node).protectedSubmit
+                            ? VK_ERROR_FEATURE_NOT_PRESENT : VK_SUCCESS;
+                }
+                return VK_ERROR_INITIALIZATION_FAILED;
+            });
+        if (chain_result != VK_SUCCESS) return chain_result;
 
         auto &dst = batches[i];
         dst = src;
+        // Keep the wait and signal lists even if the group masks omit all commands.
+        dst.pNext = timeline_present ? src.pNext : nullptr;
         dst.pWaitSemaphores = copy_submit_array(src.pWaitSemaphores, src.waitSemaphoreCount);
         dst.pWaitDstStageMask = copy_submit_array(src.pWaitDstStageMask, src.waitSemaphoreCount);
-        dst.pCommandBuffers = copy_submit_array(src.pCommandBuffers, src.commandBufferCount);
+        auto *commands = copy_submit_array(src.pCommandBuffers, src.commandBufferCount);
+        dst.pCommandBuffers = commands;
         dst.pSignalSemaphores = copy_submit_array(src.pSignalSemaphores, src.signalSemaphoreCount);
         ++initialized;
         if ((src.waitSemaphoreCount && (!dst.pWaitSemaphores || !dst.pWaitDstStageMask)) ||
             (src.commandBufferCount && !dst.pCommandBuffers) ||
             (src.signalSemaphoreCount && !dst.pSignalSemaphores))
             return VK_ERROR_OUT_OF_HOST_MEMORY;
+        if (group) {
+            dst.commandBufferCount = 0;
+            for (uint32_t j = 0; j < src.commandBufferCount; ++j) {
+                if (group->pCommandBufferDeviceMasks[j])
+                    commands[dst.commandBufferCount++] = src.pCommandBuffers[j];
+            }
+        }
     }
     return VK_SUCCESS;
 }
@@ -15240,12 +15314,17 @@ static VKAPI_ATTR VkResult VKAPI_CALL create_device(
     bool host_image_copy_feature = false;
     /* The loader links its own VkLayerDeviceCreateInfo records into this
      * chain before it reaches the driver, and the specification requires
-     * unrecognised structures to be skipped. VkDeviceGroupDeviceCreateInfo
-     * is skipped too: the only group has one device, and such a group makes
-     * the same device as no group. Only a recognised request for something
-     * this device lacks is an error. */
+     * unrecognised structures to be skipped. Only a recognised request for
+     * something this device lacks is an error. */
     const VkResult chain_result = walk_create_info_chain(info->pNext,
         [&](const VkBaseInStructure &node) {
+            if (osvgpu_device_api_version >= VK_API_VERSION_1_1 &&
+                node.sType == VK_STRUCTURE_TYPE_DEVICE_GROUP_DEVICE_CREATE_INFO) {
+                const auto &group = reinterpret_cast<const VkDeviceGroupDeviceCreateInfo &>(node);
+                return !group.physicalDeviceCount || (group.physicalDeviceCount == 1 &&
+                    group.pPhysicalDevices && group.pPhysicalDevices[0] == physical)
+                    ? VK_SUCCESS : VK_ERROR_INITIALIZATION_FAILED;
+            }
 #ifdef OSVGPU_RECORDING_FIXTURE
             // Checked by osvgpu_profile_negotiate once the extensions are known.
             if (node.sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2 ||
