@@ -1,3 +1,7 @@
+## Vulkan · host query reset native (c04)
+
+Code commit `2f6a5516`. The ICD implements VK_EXT_host_query_reset: the extension is listed with its properties2 dependency, the hostQueryReset feature is reported and can be enabled, and vkResetQueryPoolEXT resets exact query ranges from the host. Independent review approved native passes on signed trial driver 2026.11.28.14010 on round child c04 (1,768 checks; no-op, one-short and missing-dependency mutants fail). Three rows rise to native pass; timestamp availability and draw-produced occlusion counts keep their prior classification. See evidence.html#vulkan-host-query-reset-native-2f6a5516.
+
 ## Vulkan · loader direct loading and portability enumeration native (c03)
 
 Code commit `ef1528a6`. Independent review approved native passes for two loader-implemented extensions on signed trial driver 2026.11.28.13017 on round child c03, run unelevated through the installed Khronos loader: VK_LUNARG_direct_driver_loading (exclusive and inclusive direct loading, plus a missing-manifest control) and VK_KHR_portability_enumeration (loader filtering on a controlled manifest marker). 502 checks passed, including 11 guarded GPU copies. No driver change and no portability-subset claim. Both rows rise from unassessed to native pass. See evidence.html#vulkan-loader-runtime-native-ef1528a6.
