@@ -8,7 +8,7 @@
 // graphics or compute queue, so the transfer-only profile checks lookup, limits
 // and null destruction for those commands and creates neither object.
 //
-// Native:  test_vulkan_images.exe <vulkan-1.dll> <icd.dll> <transfer-only|graphics|optimal|optimal-blit>
+// Native:  test_vulkan_images.exe <vulkan-1.dll> <icd.dll> <transfer-only|graphics|optimal|optimal-blit|optimal-formats>
 //   The last argument is the profile the run must find.
 //   Runs through the Khronos loader, which loads exactly the named ICD with
 //   VK_LUNARG_direct_driver_loading (exclusive mode, works when elevated).
@@ -1918,11 +1918,15 @@ static void test_depth_attachment()
 int main(int argc, char **argv)
 {
     setvbuf(stdout, nullptr, _IONBF, 0);
-    bool optimal_only = false, optimal_blit = false;
+    bool optimal_only = false, optimal_blit = false, optimal_formats = false;
 #ifdef OSVGPU_TEST_FAKE_KMT
     for (int i = 1; i < argc; ++i) {
         if (!std::strcmp(argv[i], "--released-shapes")) any_shape = osvgpu_fake_kmt::fixed_copy = false;
-        else if (!std::strcmp(argv[i], "--optimal-blit")) {
+        else if (!std::strcmp(argv[i], "--optimal-blit") ||
+            !std::strcmp(argv[i], "--optimal-formats")) {
+            optimal_formats = !std::strcmp(argv[i], "--optimal-formats");
+            if (optimal_formats)
+                osvgpu_fake_kmt::extra_adapter_bits |= OSVGPU_UMD_FEATURE2_OPTIMAL_COLOR_FORMATS;
             optimal_only = optimal_blit = true;
             osvgpu_fake_kmt::graphics_capable = graphics_profile = true;
             osvgpu_fake_kmt::extra_adapter_bits |= OSVGPU_UMD_FEATURE2_OPTIMAL_COLOR_COPY |
@@ -1945,17 +1949,18 @@ int main(int argc, char **argv)
 #else
     if (argc != 4 || (std::strcmp(argv[3], "transfer-only") &&
             std::strcmp(argv[3], "graphics") && std::strcmp(argv[3], "optimal") &&
-            std::strcmp(argv[3], "optimal-blit"))) {
-        std::puts("usage: test_vulkan_images <vulkan-1.dll> <icd.dll> <transfer-only|graphics|optimal|optimal-blit>");
+            std::strcmp(argv[3], "optimal-blit") && std::strcmp(argv[3], "optimal-formats"))) {
+        std::puts("usage: test_vulkan_images <vulkan-1.dll> <icd.dll> <transfer-only|graphics|optimal|optimal-blit|optimal-formats>");
         return 2;
     }
-    optimal_blit = !std::strcmp(argv[3], "optimal-blit");
+    optimal_formats = !std::strcmp(argv[3], "optimal-formats");
+    optimal_blit = optimal_formats || !std::strcmp(argv[3], "optimal-blit");
     optimal_only = optimal_blit || !std::strcmp(argv[3], "optimal");
     graphics_profile = optimal_only || !std::strcmp(argv[3], "graphics");
     create_instance_and_pick(argv[1], argv[2]);
 #endif
     if (optimal_only) {
-        test_optimal_color(optimal_blit);
+        test_optimal_color(optimal_blit, optimal_formats);
         DEVICE_FN(vkDestroyCommandPool); DEVICE_FN(vkDestroyDevice);
         vkDestroyCommandPool(device, command_pool, nullptr);
         vkDestroyDevice(device, nullptr);

@@ -115,8 +115,7 @@ static NTSTATUS APIENTRY create_allocation(D3DKMT_CREATEALLOCATION *args)
         (OSVGPU_UMD_RESOURCE_TILED_MIPS | (1u << OSVGPU_UMD_RESOURCE_MIP_SHIFT));
     osvgpu_mip_layout layout{};
     const bool optimal = (extra_adapter_bits & OSVGPU_UMD_FEATURE2_OPTIMAL_COLOR_COPY) &&
-        (desc->format == OSVGPU_ESCAPE_FORMAT_R8_UNORM ||
-         desc->format == OSVGPU_ESCAPE_FORMAT_R8G8B8A8_UNORM) &&
+        osvgpu_optimal_color_texel_bytes(desc->format) &&
         !osvgpu_mip_layout_from_resource(desc->format, desc->width, desc->height,
             desc->pitch, desc->allocation_bytes, desc->flags, &layout) && layout.count == 1;
     if ((!attachment && !depth && !tiled && !optimal && desc->flags != OSVGPU_UMD_RESOURCE_BUFFER) || !desc->allocation_bytes ||

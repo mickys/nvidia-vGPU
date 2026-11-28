@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-static void test_optimal_color(bool blit)
+static void test_optimal_color(bool blit, bool expanded)
 {
     test_dispatch();
     INSTANCE_FN(vkGetPhysicalDeviceFormatProperties);
@@ -8,8 +8,62 @@ static void test_optimal_color(bool blit)
     DEVICE_FN(vkCmdCopyBufferToImage); DEVICE_FN(vkCmdCopyImage); DEVICE_FN(vkCmdBlitImage);
     constexpr uint32_t width = 69, height = 11, pitch = width + 5;
     constexpr VkImageSubresourceLayers color{VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-    for (VkFormat format : {VK_FORMAT_R8_UNORM, VK_FORMAT_R8G8B8A8_UNORM}) {
-        const uint32_t texel = known_texel_bytes(format);
+    struct format_case { VkFormat format; uint32_t texel, fp_component; };
+    constexpr format_case cases[] = {
+        {VK_FORMAT_R8_UNORM, 1, 0},
+        {VK_FORMAT_R8G8B8A8_UNORM, 4, 0},
+        {VK_FORMAT_R8_SNORM, 1, 0},
+        {VK_FORMAT_R8_UINT, 1, 0},
+        {VK_FORMAT_R8_SINT, 1, 0},
+        {VK_FORMAT_R8G8_UNORM, 2, 0},
+        {VK_FORMAT_R8G8_SNORM, 2, 0},
+        {VK_FORMAT_R8G8_UINT, 2, 0},
+        {VK_FORMAT_R8G8_SINT, 2, 0},
+        {VK_FORMAT_R8G8B8A8_SNORM, 4, 0},
+        {VK_FORMAT_R8G8B8A8_UINT, 4, 0},
+        {VK_FORMAT_R8G8B8A8_SINT, 4, 0},
+        {VK_FORMAT_R16_UNORM, 2, 0},
+        {VK_FORMAT_R16_SNORM, 2, 0},
+        {VK_FORMAT_R16_UINT, 2, 0},
+        {VK_FORMAT_R16_SINT, 2, 0},
+        {VK_FORMAT_R16_SFLOAT, 2, 2},
+        {VK_FORMAT_R16G16_UNORM, 4, 0},
+        {VK_FORMAT_R16G16_SNORM, 4, 0},
+        {VK_FORMAT_R16G16_UINT, 4, 0},
+        {VK_FORMAT_R16G16_SINT, 4, 0},
+        {VK_FORMAT_R16G16_SFLOAT, 4, 2},
+        {VK_FORMAT_R16G16B16A16_UNORM, 8, 0},
+        {VK_FORMAT_R16G16B16A16_SNORM, 8, 0},
+        {VK_FORMAT_R16G16B16A16_UINT, 8, 0},
+        {VK_FORMAT_R16G16B16A16_SINT, 8, 0},
+        {VK_FORMAT_R16G16B16A16_SFLOAT, 8, 2},
+        {VK_FORMAT_R32_UINT, 4, 0},
+        {VK_FORMAT_R32_SINT, 4, 0},
+        {VK_FORMAT_R32_SFLOAT, 4, 4},
+        {VK_FORMAT_R32G32_UINT, 8, 0},
+        {VK_FORMAT_R32G32_SINT, 8, 0},
+        {VK_FORMAT_R32G32_SFLOAT, 8, 4},
+        {VK_FORMAT_R32G32B32A32_UINT, 16, 0},
+        {VK_FORMAT_R32G32B32A32_SINT, 16, 0},
+        {VK_FORMAT_R32G32B32A32_SFLOAT, 16, 4},
+        {VK_FORMAT_B8G8R8A8_UNORM, 4, 0},
+        {VK_FORMAT_R8G8B8A8_SRGB, 4, 0},
+        {VK_FORMAT_B8G8R8A8_SRGB, 4, 0},
+        {VK_FORMAT_A8B8G8R8_UNORM_PACK32, 4, 0},
+        {VK_FORMAT_A8B8G8R8_SNORM_PACK32, 4, 0},
+        {VK_FORMAT_A8B8G8R8_UINT_PACK32, 4, 0},
+        {VK_FORMAT_A8B8G8R8_SINT_PACK32, 4, 0},
+        {VK_FORMAT_A8B8G8R8_SRGB_PACK32, 4, 0},
+        {VK_FORMAT_B4G4R4A4_UNORM_PACK16, 2, 0},
+        {VK_FORMAT_R5G6B5_UNORM_PACK16, 2, 0},
+        {VK_FORMAT_A1R5G5B5_UNORM_PACK16, 2, 0},
+        {VK_FORMAT_A2B10G10R10_UNORM_PACK32, 4, 0},
+        {VK_FORMAT_A2B10G10R10_UINT_PACK32, 4, 0},
+        {VK_FORMAT_B10G11R11_UFLOAT_PACK32, 4, 0},
+        {VK_FORMAT_E5B9G9R9_UFLOAT_PACK32, 4, 0},
+    };
+    for (unsigned i = 0; i < (expanded ? sizeof(cases) / sizeof(cases[0]) : 2); ++i) {
+        const auto [format, texel, fp_component] = cases[i];
         VkFormatProperties features{};
         vkGetPhysicalDeviceFormatProperties(physical, format, &features);
         VkFormatFeatureFlags expected_features =
@@ -22,6 +76,14 @@ static void test_optimal_color(bool blit)
         info.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
         VkImageFormatProperties props{};
         REQUIRE(query_image_format(format, info.imageType, info.tiling, info.usage, 0, props) == VK_SUCCESS);
+        REQUIRE(props.maxExtent.width >= info.extent.width &&
+            props.maxExtent.height >= info.extent.height &&
+            props.maxExtent.depth >= info.extent.depth);
+        REQUIRE(props.maxMipLevels >= info.mipLevels &&
+            props.maxArrayLayers >= info.arrayLayers && (props.sampleCounts & info.samples));
+        std::printf("OPTIMAL_LIMITS format=%d extent=%ux%ux%u mipLevels=%u arrayLayers=%u sampleCounts=0x%x\n",
+            int(format), props.maxExtent.width, props.maxExtent.height, props.maxExtent.depth,
+            props.maxMipLevels, props.maxArrayLayers, props.sampleCounts);
         Image source, destination;
         for (Image *image : {&source, &destination}) {
             image->current = info.initialLayout;
@@ -37,6 +99,24 @@ static void test_optimal_color(bool blit)
         upload.create_buffer(16 + pitch * height * texel);
         download.create_buffer(20 + 2 * pitch * height * texel);
         upload.reseed();
+        // Keep floating-point components finite and normal while varying
+        // sign and significand independently across the upload.
+        if (fp_component) {
+            for (size_t offset = 16; offset + fp_component <= upload.model.size(); offset += fp_component) {
+                uint32_t bits = next_random();
+                bits = fp_component == 2 ? (bits & 0x83ffu) | 0x3800u :
+                    (bits & 0x807fffffu) | 0x3f000000u;
+                std::memcpy(upload.model.data() + offset, &bits, fp_component);
+            }
+            std::memcpy(upload.data, upload.model.data(), upload.model.size());
+        }
+        if (format == VK_FORMAT_B10G11R11_UFLOAT_PACK32) {
+            for (size_t offset = 16; offset + 4 <= upload.model.size(); offset += 4) {
+                const uint32_t bits = (next_random() & 0x07c1f83fu) | 0x701c0380u;
+                std::memcpy(upload.model.data() + offset, &bits, 4);
+            }
+            std::memcpy(upload.data, upload.model.data(), upload.model.size());
+        }
         download.reseed();
         const VkBufferImageCopy upload_region{16, pitch, height, color, {0, 0, 0}, {width, height, 1}};
         VkBufferImageCopy download_region = upload_region;

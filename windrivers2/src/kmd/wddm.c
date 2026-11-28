@@ -4084,6 +4084,8 @@ static NTSTATUS APIENTRY osvgpu_wddm_query_adapter_info(
             info->reserved |= OSVGPU_UMD_ADAPTER_BUFFER_COPY_PITCH128;
             if (OSVGPU_INTERNAL_VULKAN_OPTIMAL_COLOR) {
                 info->reserved |= OSVGPU_UMD_FEATURE2_OPTIMAL_COLOR_COPY;
+                if (OSVGPU_INTERNAL_VULKAN_OPTIMAL_FORMATS)
+                    info->reserved |= OSVGPU_UMD_FEATURE2_OPTIMAL_COLOR_FORMATS;
                 if (OSVGPU_INTERNAL_VULKAN_OPTIMAL_BLIT)
                     info->reserved |= OSVGPU_UMD_FEATURE2_OPTIMAL_COLOR_BLIT;
             }
@@ -7161,7 +7163,8 @@ static NTSTATUS osvgpu_wddm_create_allocation_impl(
                                    !osvgpu_bgrx8_format(desc->format)))) ||
           ((desc->flags & OSVGPU_UMD_RESOURCE_TILED_MIPS) &&
            (osvgpu_color_texel_bytes(desc->format) ||
-            (OSVGPU_INTERNAL_VULKAN_OPTIMAL_COLOR && desc->format == OSVGPU_ESCAPE_FORMAT_R8_UNORM))) ||
+            (OSVGPU_INTERNAL_VULKAN_OPTIMAL_COLOR && (desc->format == OSVGPU_ESCAPE_FORMAT_R8_UNORM ||
+                (OSVGPU_INTERNAL_VULKAN_OPTIMAL_FORMATS && osvgpu_optimal_color_texel_bytes(desc->format)))))) ||
           ((!desc->flags || (OSVGPU_INTERNAL_TILED_RGBA32_1D &&
                             desc->flags == OSVGPU_UMD_RESOURCE_TILED_RGBA32_1D)) &&
            !owns_backing_pages && desc->format == OSVGPU_DXGI_FORMAT_RGBA32_FLOAT) ||
@@ -8914,7 +8917,9 @@ static BOOLEAN osvgpu_wddm_copy_optimal_view(const osvgpu_wddm_allocation *a,
     if (!a || a->magic != OSVGPU_WDDM_ALLOCATION_MAGIC || a->is_primary ||
         a->is_standard || !a->backing_mdl || !a->backing_system_address ||
         !a->gpu_virtual_address ||
-        (a->desc.format != OSVGPU_ESCAPE_FORMAT_R8_UNORM &&
+        !osvgpu_optimal_color_texel_bytes(a->desc.format) ||
+        (!OSVGPU_INTERNAL_VULKAN_OPTIMAL_FORMATS &&
+         a->desc.format != OSVGPU_ESCAPE_FORMAT_R8_UNORM &&
          a->desc.format != OSVGPU_ESCAPE_FORMAT_R8G8B8A8_UNORM) ||
         a->desc.flags != (OSVGPU_UMD_RESOURCE_TILED_MIPS |
             (1u << OSVGPU_UMD_RESOURCE_MIP_SHIFT)) ||

@@ -95,8 +95,8 @@ static blit_rectangle blit_destination(const VkImageBlit &region)
 static bool resample_blit_region(VkImage source, const unsigned char *texels,
     const VkImageBlit &region, VkFormat format, unsigned char *out)
 {
-    const uint32_t source_texel = linear_texel_bytes(source->format);
-    const uint32_t texel = linear_texel_bytes(format);
+    const uint32_t source_texel = transfer_texel_bytes(source);
+    const uint32_t texel = optimal_texel_bytes(format);
     const blit_rectangle target = blit_destination(region);
     for (uint32_t row = 0; row < target.height; ++row, out += target.width * texel) {
         const int64_t y = blit_source_coordinate(target.y + static_cast<int32_t>(row),
@@ -112,7 +112,7 @@ static bool resample_blit_region(VkImage source, const unsigned char *texels,
             uint32_t count = 1;
             if (!color_row_span(source, sx, sy, source_texel, offset, count))
                 return false;
-            linear_convert_texel(source->format, texels + offset, format, out + column * texel);
+            convert_optimal_texel(source->format, texels + offset, format, out + column * texel);
         }
     }
     return true;
@@ -137,7 +137,7 @@ static NTSTATUS execute_image_blit(VkDevice device, VkRecordedCommand *command,
     rows.size = staging->bytes;
     rows.allocation = staging->allocation;
     const VkFormat format = destination_image->format;
-    const VkDeviceSize texel = linear_texel_bytes(format);
+    const VkDeviceSize texel = transfer_texel_bytes(destination_image);
     VkDeviceSize used = 0;
     for (uint32_t r = 0; r < command->region_count; ++r) {
         const VkImageBlit &region = command->image_blit_regions[r];
