@@ -1,3 +1,7 @@
+## Vulkan · transfer-queue profiles native (c01)
+
+Code commit `67360068`. Independent review approved native passes for twelve transfer-queue profile rows, each with a bounded scope, on signed trial driver 2026.11.28.11009 on round child c01. The core-basics runner now orders dependent copies with a transfer barrier before every copying command buffer, fixing the A→B→C chain the earlier review rejected, and adds the empty-work-free-array and icd-negotiation groups. Valid-use behaviour ran natively in the core-basics, memory, transfer-commands and images runners; fault injection, invalid-usage rejection and internal callback bytes stay offline evidence. See evidence.html#vulkan-transfer-profiles-native-67360068.
+
 ## Vulkan · core 1.1 physical-device queries on the 1.1 preview (c04)
 
 Code commit `249d2042`. Core Vulkan 1.1 physical-device query names now map to the existing KHR handlers, gated on a device and instance API of at least 1.1. The default driver still reports Vulkan 1.0 (device, instance version and manifest), so nothing new is exposed by default. Independent review approved the eleven query results observed on signed preview 2026.11.28.16014 on round child c04, built with a trial-only overlay that reports 1.1. The rows keep their current status (blocked or unassessed for the default 1.0 device); the preview evidence is added to their descriptions. See evidence.html#vulkan-core11-queries-preview-249d2042.
