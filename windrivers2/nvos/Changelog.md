@@ -1,3 +1,7 @@
+## Vulkan · maintenance3 limits native (c04)
+
+Code commit `449077e1`. Independent review approved native passes for the maintenance3 limits maxPerSetDescriptors and maxMemoryAllocationSize and for vkGetDescriptorSetLayoutSupportKHR on signed trial driver 2026.11.28.16002 on round child c04. A new runner reads the limits through the installed ICD: 1024 descriptors per set, with a mixed 1024-descriptor layout reported supported and created, and a 1 GiB maximum allocation that succeeded. The two limit rows rise from unassessed to native pass and the layout-support row gains trial evidence. Limits: layout creation and host allocation only. See evidence.html#vulkan-maintenance3-native-449077e1.
+
 ## Vulkan · occlusion queries native (c02)
 
 Code commit `c6f60b8a`. Independent review approved native passes for vkCmdBeginQuery, vkCmdEndQuery and vkCmdCopyQueryPoolResults with real occlusion counts on signed trial driver 2026.11.28.16502 on round child c02. With the internal switch OSVGPU_INTERNAL_VULKAN_OCCLUSION, the KMD brackets each draw with C997 ZPASS counter reports and the ICD sums them in the active query. Three single-view draw scopes returned exactly 0, 16 and 64 samples through vkGetQueryPoolResults and vkCmdCopyQueryPoolResults, and an unavailable slot reported availability 0. vkCmdBeginQuery and vkCmdEndQuery rise from blocked to native pass; vkCmdCopyQueryPoolResults gains occlusion values beyond 0. Limits: single-view, single-sample, query flags zero. See evidence.html#vulkan-occlusion-native-c6f60b8a.
