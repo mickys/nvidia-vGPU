@@ -281,12 +281,17 @@ int main(int argc, char **argv)
     const VkFormat format = VK_FORMAT_R8G8B8A8_UNORM;
     VkFormatProperties format_info;
     vkGetPhysicalDeviceFormatProperties(physical, format, &format_info);
-    /* A miniport with the output state profile also reports blending. The
-     * transfer path adds transfer destination and, where supported, blits. */
+    /* A miniport with the output state profile also reports blending. Linear
+     * RGBA8 is always a transfer destination, and blits come in both
+     * directions or not at all. */
+    const VkFormatFeatureFlags blits =
+        VK_FORMAT_FEATURE_BLIT_SRC_BIT | VK_FORMAT_FEATURE_BLIT_DST_BIT;
     CHECK((format_info.linearTilingFeatures & ~(VkFormatFeatureFlags)
-            (VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BLEND_BIT | VK_FORMAT_FEATURE_TRANSFER_DST_BIT |
-             VK_FORMAT_FEATURE_BLIT_SRC_BIT | VK_FORMAT_FEATURE_BLIT_DST_BIT)) ==
-        (VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT | VK_FORMAT_FEATURE_TRANSFER_SRC_BIT));
+            (VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BLEND_BIT | blits)) ==
+        (VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT | VK_FORMAT_FEATURE_TRANSFER_SRC_BIT |
+         VK_FORMAT_FEATURE_TRANSFER_DST_BIT));
+    CHECK((format_info.linearTilingFeatures & blits) == 0 ||
+        (format_info.linearTilingFeatures & blits) == blits);
     CHECK(!format_info.optimalTilingFeatures && !format_info.bufferFeatures);
     vkGetPhysicalDeviceFormatProperties(physical, VK_FORMAT_R32G32B32A32_SFLOAT, &format_info);
     CHECK(format_info.bufferFeatures == VK_FORMAT_FEATURE_VERTEX_BUFFER_BIT &&
