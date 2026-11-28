@@ -1,3 +1,7 @@
+## Vulkan · compute limits on the D16 base (offline)
+
+Code commit `972ce9c6` · 2026-11-28T05:21:33+02:00. Approved patch SHA-256: `c3efe8018d8bef635283088a8be718ff8fd9424989c5f45c5198dd3b5ed0117c`. Mocked WDDM replay covers the compute gate, 65,535 group-count limits, descriptor binding at both bind points, dispatch visibility and recording, and compute-head scheduler recovery, with D16 and multi-draw regressions unchanged. Native dispatch and readback for this commit remain open. See evidence.html#vulkan-compute-limits-972ce9c6.
+
 ## Vulkan · multi-draw and D16 coexistence (offline)
 
 Code commit `00310227` · 2026-11-28T04:59:23+02:00. Approved patch SHA-256: `98961d0fc34a59db53f5c959cdf9953ecda9ca4ba701d703384364e9d383f85d`. Mocked WDDM replay covers `vkCmdDrawMultiEXT` and `vkCmdDrawMultiIndexedEXT`; non-indexed D16 coexistence is checked, while indexed depth-tested draws remain outside the existing depth packet profile. Native implementation qualification remains open. See evidence.html#vulkan-multidraw-00310227.
