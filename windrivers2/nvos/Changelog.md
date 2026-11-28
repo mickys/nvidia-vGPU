@@ -1,3 +1,7 @@
+## Vulkan · vkTrimCommandPoolKHR native evidence (c01)
+
+Evidence recorded at main `319ca308`. Evidence only, no code change. Independent review approved a native pass for vkTrimCommandPoolKHR on signed trial driver 2026.11.28.11005 on round child c01: trimming a pool with one executable and one recording command buffer left both intact, the recording ended normally and both submitted byte-exact copies. No memory release is measured; a trim that releases nothing also passes. vkTrimCommandPoolKHR rises from unassessed to native pass. See evidence.html#vulkan-trim-command-pool-native-11005.
+
 ## Vulkan · maintenance3 limits native (c04)
 
 Code commit `449077e1`. Independent review approved native passes for the maintenance3 limits maxPerSetDescriptors and maxMemoryAllocationSize and for vkGetDescriptorSetLayoutSupportKHR on signed trial driver 2026.11.28.16002 on round child c04. A new runner reads the limits through the installed ICD: 1024 descriptors per set, with a mixed 1024-descriptor layout reported supported and created, and a 1 GiB maximum allocation that succeeded. The two limit rows rise from unassessed to native pass and the layout-support row gains trial evidence. Limits: layout creation and host allocation only. See evidence.html#vulkan-maintenance3-native-449077e1.
