@@ -1265,6 +1265,26 @@ $(BUILD)/test_vulkan_headless_surface_fixture.exe: tests/test_vulkan_headless_su
 	  -idirafter "$(VULKAN_HEADERS)" -DOSVGPU_WDDM_FIXTURE -static \
 	  -Wl,--no-insert-timestamp -o "$@" "$<" src/um/osvgpu_vulkan_icd.cpp -x c++ src/shader.c -ldxgi -ldxguid -luser32
 
+# Pipeline introspection: executable properties, pipeline and shader module
+# identifiers, and pipeline creation cache control. The loader program runs on the
+# target (vertex.spv and fragment.spv from tests/spirv/ in its working directory);
+# the fixture links the ICD with mocked WDDM callbacks. Both run the real shader
+# compiler: pass its path with --compiler=, and for the fixture put it and its
+# dependencies beside the program.
+.PHONY: vulkan-pipeline-introspection-test
+vulkan-pipeline-introspection-test: $(BUILD)/test_vulkan_pipeline_introspection.exe $(BUILD)/test_vulkan_pipeline_introspection_fixture.exe
+
+$(BUILD)/test_vulkan_pipeline_introspection.exe: tests/test_vulkan_pipeline_introspection.cpp include/osvgpu/compiler.h Makefile
+	@mkdir -p "$(@D)"
+	$(WINCXX) -std=c++17 -Wall -Wextra -Werror -O2 -idirafter "$(VULKAN_HEADERS)" \
+	  -static -Wl,--no-insert-timestamp -o "$@" "$<"
+
+$(BUILD)/test_vulkan_pipeline_introspection_fixture.exe: tests/test_vulkan_pipeline_introspection.cpp src/um/osvgpu_vulkan_icd.cpp src/um/osvgpu_vulkan_wddm.hpp include/osvgpu/shader.h include/osvgpu/umd_protocol.h include/osvgpu/compiler.h include/osvgpu/spirv_graphics.h $(VULKAN_ICD_PARTS) Makefile src/shader.c
+	@mkdir -p "$(@D)"
+	$(WINCXX) -std=c++17 -Wall -Wextra -Werror -O2 -Iinclude -idirafter "$(SDK_SHARED)" \
+	  -idirafter "$(VULKAN_HEADERS)" -DOSVGPU_WDDM_FIXTURE -DOSVGPU_INTROSPECTION_FIXTURE -static \
+	  -Wl,--no-insert-timestamp -o "$@" "$<" src/um/osvgpu_vulkan_icd.cpp -x c++ src/shader.c -ldxgi -ldxguid
+
 # Opt-in OpenCL ICD discovery build. Supply private extracted Khronos headers and loader.
 OPENCL_CC ?= cc
 OPENCL_WINCC ?= x86_64-w64-mingw32-gcc

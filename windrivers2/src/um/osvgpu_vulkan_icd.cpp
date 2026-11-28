@@ -36,6 +36,7 @@
 #include "osvgpu/compiler.h"
 #include "vulkan/dynamic_state.hpp"
 #include "vulkan/host_objects.hpp"
+#include "vulkan/pipeline_introspection.hpp"
 
 #if defined(_WIN32) && !defined(OSVGPU_WDDM_FIXTURE)
 /* Set OSVGPU_VULKAN_DEBUG to any value to have the driver name the check
@@ -738,6 +739,7 @@ struct VkPipeline_T {
     osvgpu_spirv_cbuf uniforms[2];
     uint32_t uniform_slots[2];
     osvgpu_graphics_push_layout graphics_push_layout;
+    osvgpu_pipeline_introspection introspection; // vulkan/pipeline_introspection.hpp
 };
 struct VkSampler_T {
     VkDevice_T *owner;
@@ -990,6 +992,7 @@ struct VkDevice_T {
 #endif
     uint32_t draw_extensions; // osvgpu_draw_ext_*, vulkan/draw_extensions.inc
     uint32_t draw_features;   // osvgpu_draw_feature_* the application enabled
+    osvgpu_introspection_device introspection; // vulkan/pipeline_introspection.inc
     SRWLOCK sync_lock;
     CONDITION_VARIABLE sync_changed;
     // Command registry lock. Creating and destroying command pools does not
@@ -3881,7 +3884,7 @@ static VKAPI_ATTR void VKAPI_CALL get_sparse_image_format_properties(
     *count = 0;
 }
 
-static VKAPI_ATTR VkResult VKAPI_CALL enumerate_device_extensions(
+static VKAPI_ATTR VkResult VKAPI_CALL enumerate_base_device_extensions(
     VkPhysicalDevice physical, const char *layer, uint32_t *count,
     VkExtensionProperties *out)
 {
@@ -3980,6 +3983,18 @@ static VKAPI_ATTR VkResult VKAPI_CALL enumerate_device_extensions(
     }
     *count = capacity < total ? capacity : total;
     return capacity < total ? VK_INCOMPLETE : VK_SUCCESS;
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL enumerate_device_extensions(
+    VkPhysicalDevice physical, const char *layer, uint32_t *count,
+    VkExtensionProperties *out)
+{
+    // Each of these extensions depends on VK_KHR_get_physical_device_properties2:
+    // on an instance that did not enable it they are unsupported.
+    const bool offered = count && !layer && physical && physical_graphics_enabled(physical) &&
+        physical->instance->properties2_enabled;
+    return osvgpu_enumerate_with_introspection(enumerate_base_device_extensions, offered,
+        physical, layer, count, out);
 }
 
 static VKAPI_ATTR VkResult VKAPI_CALL enumerate_device_layers(
@@ -4651,6 +4666,14 @@ static HMODULE load_pipeline_compiler()
         LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32);
 }
 
+// vulkan/pipeline_introspection.inc, included below.
+static bool introspection_feature_struct(VkStructureType type);
+static void read_introspection_feature(const VkBaseInStructure &node,
+    osvgpu_introspection_device &requested);
+static VkResult capture_compute_introspection(VkPipeline pipeline,
+    VkPipelineCreateFlags flags, const VkPipelineLayout_T &layout,
+    const osvgpu_spirv_request &request, const osvgpu_compiled_program &program);
+
 static void release_pipeline(VkPipeline pipeline)
 {
     if (!pipeline) return;
@@ -4668,6 +4691,7 @@ static void release_pipeline(VkPipeline pipeline)
     if (pipeline->compiler_free && pipeline->program.code)
         pipeline->compiler_free(&pipeline->program);
     if (pipeline->compiler_module) FreeLibrary(pipeline->compiler_module);
+    osvgpu_release_pipeline_introspection(pipeline->introspection, pipeline->allocator);
     free_vulkan_object(pipeline, pipeline->allocator);
 }
 
@@ -4687,11 +4711,26 @@ static void release_pipeline(VkPipeline pipeline)
     ReleaseSRWLockShared(&device->sync_lock);
     if (!cache_valid) return VK_ERROR_INITIALIZATION_FAILED;
     VkResult first_error = VK_SUCCESS;
+    bool compile_required = false;
     for (uint32_t i = 0; i < count; ++i) {
         const VkComputePipelineCreateInfo &info = infos[i];
+        // A null earlier entry is a pipeline that was not created.
+        if (i && !out[i - 1] &&
+            osvgpu_pipeline_early_return(device->introspection, infos[i - 1].flags))
+            break;
+        // Before anything else is read: with this flag a stage may name its
+        // shader by identifier only, with no module.
+        if (osvgpu_pipeline_compile_forbidden(device->introspection, info.flags)) {
+            compile_required = true;
+            continue;
+        }
+        // The base pipeline fields are not read: they mean nothing without
+        // VK_PIPELINE_CREATE_DERIVATIVE_BIT, and with it they are a hint this
+        // compiler does not use.
         if (info.sType != VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO ||
             !skip_create_info_chain(info.pNext) ||
-            info.flags || info.stage.sType != VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO ||
+            !osvgpu_pipeline_flags_supported(device->introspection, info.flags) ||
+            info.stage.sType != VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO ||
             !skip_create_info_chain(info.stage.pNext) || info.stage.flags ||
             info.stage.stage != VK_SHADER_STAGE_COMPUTE_BIT ||
             (info.stage.pSpecializationInfo && info.stage.pSpecializationInfo->mapEntryCount) ||
@@ -4784,6 +4823,13 @@ static void release_pipeline(VkPipeline pipeline)
         pipeline->compiler_module = compiler;
         pipeline->compiler_free = compiler_free;
         pipeline->program = compiled.program;
+        const VkResult captured = capture_compute_introspection(pipeline, info.flags,
+            *layout, request, compiled.program);
+        if (captured != VK_SUCCESS) {
+            release_pipeline(pipeline);
+            if (first_error == VK_SUCCESS) first_error = captured;
+            continue;
+        }
         if (compute_enabled(device)) {
             if (!osvgpu_wddm_compute_store_matches(&compiled)) {
                 std::fprintf(stderr, "osvgpu compute: unsupported image (%u bytes, %u GPRs)\n",
@@ -4819,7 +4865,8 @@ static void release_pipeline(VkPipeline pipeline)
         ReleaseSRWLockExclusive(&device->sync_lock);
         out[i] = pipeline;
     }
-    return first_error;
+    if (first_error != VK_SUCCESS) return first_error;
+    return compile_required ? VK_PIPELINE_COMPILE_REQUIRED : VK_SUCCESS;
 }
 
 [[maybe_unused]] static VKAPI_ATTR void VKAPI_CALL destroy_pipeline(VkDevice device, VkPipeline pipeline,
@@ -4882,7 +4929,7 @@ extern "C" bool osvgpu_vulkan_fixture_compute_pipeline(const uint32_t *code,
     VkPipeline first_pipeline = VK_NULL_HANDLE;
     VkPipeline third_pipeline = VK_NULL_HANDLE;
     VkComputePipelineCreateInfo batch[3] = {good, good, good};
-    batch[1].flags = VK_PIPELINE_CREATE_DISABLE_OPTIMIZATION_BIT;
+    batch[1].flags = VK_PIPELINE_CREATE_LIBRARY_BIT_KHR;
     const VkResult partial = create_compute_pipelines(&device, VK_NULL_HANDLE, 3,
         batch, nullptr, pipelines);
     first_pipeline = pipelines[0];
@@ -4891,13 +4938,20 @@ extern "C" bool osvgpu_vulkan_fixture_compute_pipeline(const uint32_t *code,
     if (partial != VK_ERROR_FEATURE_NOT_PRESENT || !first_pipeline || pipelines[1] ||
         !third_pipeline) goto fail;
     {
-        const VkSpecializationInfo specialization{};
+        const VkSpecializationMapEntry entry{0, 0, sizeof(uint32_t)};
+        const uint32_t value = 0;
+        const VkSpecializationInfo specialization{1, &entry, sizeof(value), &value};
+        const VkSpecializationInfo empty_specialization{};
         VkValidationFeaturesEXT validation{VK_STRUCTURE_TYPE_VALIDATION_FEATURES_EXT,
             nullptr, 0, nullptr, 0, nullptr};
         batch[0] = good;
         batch[0].pNext = &validation;
         batch[0].stage.pNext = &validation;
         batch[0].stage.pSpecializationInfo = &specialization;
+        if (create_compute_pipelines(&device, VK_NULL_HANDLE, 1, batch, nullptr,
+                pipelines) != VK_ERROR_FEATURE_NOT_PRESENT || pipelines[0]) goto fail;
+        // Without VK_PIPELINE_CREATE_DERIVATIVE_BIT both are ignored.
+        batch[0].stage.pSpecializationInfo = &empty_specialization;
         batch[0].basePipelineHandle = first_pipeline;
         batch[0].basePipelineIndex = 0;
         if (create_compute_pipelines(&device, VK_NULL_HANDLE, 1, batch, nullptr,
@@ -5232,8 +5286,14 @@ static VKAPI_ATTR VkResult VKAPI_CALL create_pipeline_cache(VkDevice device,
 {
     if (!out) return VK_ERROR_INITIALIZATION_FAILED;
     *out = VK_NULL_HANDLE;
+    // Cache access is always serialized on sync_lock, so the externally
+    // synchronized flag changes nothing.
+    const VkPipelineCacheCreateFlags allowed_flags = device &&
+        device->introspection.cache_control_feature ?
+        VK_PIPELINE_CACHE_CREATE_EXTERNALLY_SYNCHRONIZED_BIT : 0;
     if (!device || !info || info->sType != VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO ||
-        info->pNext || info->flags || !valid_pipeline_cache_allocator(allocator) ||
+        !skip_create_info_chain(info->pNext) || (info->flags & ~allowed_flags) ||
+        !valid_pipeline_cache_allocator(allocator) ||
         (info->initialDataSize && !info->pInitialData))
         return VK_ERROR_INITIALIZATION_FAILED;
     const bool compatible = info->initialDataSize &&
@@ -10899,6 +10959,7 @@ osvgpu_vulkan_fixture_cmd_copy_buffer2_khr(VkCommandBuffer buffer,
 #endif
 
 #include "vulkan/fragment_restriction.inc"
+#include "vulkan/pipeline_introspection.inc"
 #include "vulkan/spirv_graphics.inc"
 
 static bool valid_copy_image_layout(VkImageLayout layout)
@@ -14121,6 +14182,8 @@ static VKAPI_ATTR VkResult VKAPI_CALL create_device(
     uint64_t private_data_slots_requested = 0;
     uint32_t restriction_enabled = 0, restriction_features = 0;
     uint32_t draw_requested = 0; // osvgpu_draw_feature_*
+    // vulkan/pipeline_introspection.inc: requested features, then extensions.
+    osvgpu_introspection_device introspection{};
     /* The loader links its own VkLayerDeviceCreateInfo records into this
      * chain before it reaches the driver, and the specification requires
      * unrecognised structures to be skipped. VkDeviceGroupDeviceCreateInfo
@@ -14151,6 +14214,9 @@ static VKAPI_ATTR VkResult VKAPI_CALL create_device(
             } else if (node.sType == VK_STRUCTURE_TYPE_DEVICE_PRIVATE_DATA_CREATE_INFO) {
                 private_data_slots_requested += reinterpret_cast<
                     const VkDevicePrivateDataCreateInfo &>(node).privateDataSlotRequestCount;
+            } else if (introspection_feature_struct(node.sType)) {
+                if (physical->instance->properties2_enabled && physical_graphics_enabled(physical))
+                    read_introspection_feature(node, introspection);
             } else {
                 const VkResult restriction = read_restriction_feature(physical, node,
                     restriction_features);
@@ -14192,14 +14258,15 @@ static VKAPI_ATTR VkResult VKAPI_CALL create_device(
             osvgpu_icd_debug("create_device: instance dependency not enabled, extension", i);
             return VK_ERROR_EXTENSION_NOT_PRESENT;
         }
-        bool *enabled = nullptr;
         if (const auto *draw = osvgpu_find_draw_extension(extension)) {
             if (!osvgpu_draw_capable(physical)) return VK_ERROR_EXTENSION_NOT_PRESENT;
             if (draw_extensions & draw->bit) return VK_ERROR_INITIALIZATION_FAILED;
             draw_extensions |= draw->bit;
             continue;
         }
-        if (!std::strcmp(extension, VK_KHR_MAINTENANCE1_EXTENSION_NAME))
+        bool *enabled = introspection_extension_flag(introspection, extension);
+        if (enabled) {}
+        else if (!std::strcmp(extension, VK_KHR_MAINTENANCE1_EXTENSION_NAME))
             enabled = &maintenance1_enabled;
         else if (!std::strcmp(extension, VK_KHR_MAINTENANCE3_EXTENSION_NAME))
             enabled = &maintenance3_enabled;
@@ -14250,6 +14317,9 @@ static VKAPI_ATTR VkResult VKAPI_CALL create_device(
 #endif
     if (private_data_feature_requested && !private_data_enabled)
         return VK_ERROR_FEATURE_NOT_PRESENT;
+    const VkResult introspection_result =
+        resolve_introspection_device(physical, introspection);
+    if (introspection_result != VK_SUCCESS) return introspection_result;
 #ifdef OSVGPU_RECORDING_FIXTURE
     const uint32_t device_api = physical->instance->api_version < osvgpu_device_api_version
         ? physical->instance->api_version : osvgpu_device_api_version;
@@ -14327,6 +14397,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL create_device(
 #endif
     device->draw_extensions = draw_extensions;
     device->draw_features = draw_requested;
+    device->introspection = introspection;
     if (allocator) device->allocator = *allocator;
     if (!retain_transfer_module()) {
         osvgpu_icd_debug("create_device: module pin failed", GetLastError());
@@ -14367,6 +14438,7 @@ static VKAPI_ATTR void VKAPI_CALL get_features2(VkPhysicalDevice device, VkPhysi
         osvgpu_fill_draw_features(device, out->pNext);
     }
 #endif
+    get_introspection_features(device, out->pNext);
 #ifdef OSVGPU_WDDM_FIXTURE
     for (auto *chain = static_cast<VkBaseOutStructure *>(out->pNext); chain;
          chain = chain->pNext) {
@@ -14444,6 +14516,7 @@ static VKAPI_ATTR void VKAPI_CALL get_properties2(VkPhysicalDevice device, VkPhy
 {
     get_properties(device, &out->properties);
     if (!owns_physical(device)) return;
+    get_introspection_properties(out->pNext);
     for (auto *chain = static_cast<VkBaseOutStructure *>(out->pNext); chain;
          chain = chain->pNext) {
         if (osvgpu_draw_property_query(device, chain)) continue;
@@ -14670,6 +14743,7 @@ static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL get_device_proc_addr(
     if (graphics_enabled(device))
         if (auto command = spirv_graphics_proc_addr(name, device->transfer->backend.spirv_indexed, attachment_work_enabled(device)))
             return command;
+    if (auto command = introspection_device_proc_addr(device, name)) return command;
     if (compute_enabled(device))
         if (auto command = spirv_compute_proc_addr(name)) return command;
     if (debug_utils_device_enabled(device))
@@ -15185,6 +15259,7 @@ vk_icdGetInstanceProcAddr(VkInstance instance, const char *name)
         (void)command;
 #endif
     }
+    if (auto command = introspection_instance_proc_addr(instance, name)) return command;
     const auto compute_proc = spirv_compute_proc_addr(name);
     if (auto command = spirv_graphics_proc_addr(name, true, true); command || compute_proc) {
         discovery_lock_guard guard(instance->discovery_lock);

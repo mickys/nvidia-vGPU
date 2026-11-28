@@ -2537,7 +2537,9 @@ static const char *const needs_properties2[] = {"VK_EXT_discard_rectangles",
     "VK_EXT_color_write_enable", "VK_EXT_extended_dynamic_state3", "VK_EXT_private_data",
     "VK_EXT_extended_dynamic_state", "VK_EXT_extended_dynamic_state2",
     "VK_KHR_timeline_semaphore", "VK_KHR_maintenance3", "VK_EXT_conditional_rendering",
-    "VK_EXT_multi_draw"};
+    "VK_EXT_multi_draw", "VK_KHR_pipeline_executable_properties",
+    "VK_EXT_pipeline_properties", "VK_EXT_pipeline_creation_cache_control",
+    "VK_EXT_shader_module_identifier"};
 static const char *const private_data_commands[] = {"vkCreatePrivateDataSlotEXT",
     "vkDestroyPrivateDataSlotEXT", "vkSetPrivateDataEXT", "vkGetPrivateDataEXT"};
 

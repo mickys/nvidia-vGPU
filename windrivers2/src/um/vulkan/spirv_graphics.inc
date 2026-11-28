@@ -58,7 +58,7 @@ static bool graphics_pipeline_state(const VkGraphicsPipelineCreateInfo &info,
     const auto *r = info.pRasterizationState;
     const auto *m = info.pMultisampleState;
     const auto *b = info.pColorBlendState;
-    if (info.flags || info.stageCount != 2 || info.subpass ||
+    if (info.stageCount != 2 || info.subpass ||
         info.pTessellationState ||
         !v || !skip_create_info_chain(v->pNext) || v->flags || v->vertexBindingDescriptionCount != 1 ||
         v->vertexAttributeDescriptionCount != 1 || !i || !skip_create_info_chain(i->pNext) || i->flags ||
@@ -123,7 +123,7 @@ extern "C" bool osvgpu_vulkan_fixture_graphics_pipeline_state(const VkGraphicsPi
     osvgpu_wddm_spirv_draw packet{};
     bool dynamic_viewport = false, dynamic_scissor = false;
     osvgpu_pipeline_fragment_state fragment{};
-    return graphics_pipeline_state(info, true, false, 0, packet,
+    return !info.flags && graphics_pipeline_state(info, true, false, 0, packet,
         dynamic_viewport, dynamic_scissor, fragment);
 }
 #endif
@@ -203,10 +203,12 @@ static VkResult graphics_shader_requests(VkDevice device, VkPipelineCache cache,
 static VkResult create_spirv_pipeline(VkDevice device, VkPipelineCache cache,
     const VkGraphicsPipelineCreateInfo &info, const VkAllocationCallbacks *allocator, VkPipeline *out)
 {
+    // graphics_pipeline_state reads the pipeline chain for discard rectangles.
     osvgpu_wddm_spirv_draw packet{};
     bool dynamic_viewport = false, dynamic_scissor = false;
     osvgpu_pipeline_fragment_state fragment{};
-    if (!info.pStages || !graphics_pipeline_state(info, device->transfer->backend.spirv_extended,
+    if (!info.pStages || !osvgpu_pipeline_flags_supported(device->introspection, info.flags) ||
+        !graphics_pipeline_state(info, device->transfer->backend.spirv_extended,
             attachment_work_enabled(device), device->fragment_restriction,
             packet, dynamic_viewport, dynamic_scissor, fragment))
         return VK_ERROR_FEATURE_NOT_PRESENT;
@@ -214,6 +216,7 @@ static VkResult create_spirv_pipeline(VkDevice device, VkPipelineCache cache,
     VkDescriptorSetLayoutBinding uniform_layout[2]{};
     uint32_t uniform_layout_count = 0;
     osvgpu_graphics_push_layout push_layout{};
+    uint8_t identifier[VK_UUID_SIZE]{};
     AcquireSRWLockShared(&device->sync_lock);
     const auto pass = find_render_pass(device, info.renderPass);
     const bool depth = rgba8_subpass(pass, true) && device->transfer->backend.spirv_depth_draw;
@@ -229,6 +232,11 @@ static VkResult create_spirv_pipeline(VkDevice device, VkPipelineCache cache,
     if ((depth || rgba8_subpass(pass)) && valid_depth_state)
         lookup = graphics_shader_requests(device, cache, info, requests,
             uniform_layout, uniform_layout_count, push_layout);
+    if (lookup == VK_SUCCESS)
+        identify_graphics_pipeline(requests, uniform_layout, uniform_layout_count,
+            push_layout, packet, dynamic_viewport, dynamic_scissor, depth,
+            depth_test ? static_cast<uint32_t>(ds->depthCompareOp) + 1 : 0,
+            depth_test && ds->depthWriteEnable, fragment, identifier);
     ReleaseSRWLockShared(&device->sync_lock);
     if (lookup != VK_SUCCESS) return lookup;
     if (depth_test && !device->transfer->backend.spirv_depth_uniform_draw &&
@@ -328,6 +336,8 @@ static VkResult create_spirv_pipeline(VkDevice device, VkPipelineCache cache,
                 packet.vertex_inputs = pair.vertex_inputs;
                 packet.vertex_outputs = pair.vertex_outputs;
                 packet.fragment_inputs = pair.fragment_inputs;
+                if (result == VK_SUCCESS)
+                    result = capture_graphics_introspection(pipeline, info.flags, identifier, pair);
             } else {
                 fprintf(stderr, "osvgpu graphics: compiler status=%d %s\n", compile_status, error);
             }
@@ -355,15 +365,24 @@ static VKAPI_ATTR VkResult VKAPI_CALL create_graphics_pipelines(VkDevice device,
     VkPipelineCache cache, uint32_t count, const VkGraphicsPipelineCreateInfo *infos,
     const VkAllocationCallbacks *allocator, VkPipeline *out)
 {
+    // Null first: an early return leaves the later entries untouched otherwise.
+    for (uint32_t i = 0; i < count; ++i) out[i] = nullptr;
     VkResult first_error = VK_SUCCESS;
+    bool compile_required = false;
     for (uint32_t i = 0; i < count; ++i) {
-        out[i] = nullptr;
-        const VkResult result = graphics_enabled(device) && valid_pipeline_cache_allocator(allocator) &&
-            infos ? create_spirv_pipeline(device, cache, infos[i],
-                allocator, &out[i]) : VK_ERROR_FEATURE_NOT_PRESENT;
-        if (first_error == VK_SUCCESS) first_error = result;
+        VkResult result = VK_ERROR_FEATURE_NOT_PRESENT;
+        if (graphics_enabled(device) && valid_pipeline_cache_allocator(allocator) && infos)
+            result = osvgpu_pipeline_compile_forbidden(device->introspection, infos[i].flags) ?
+                VK_PIPELINE_COMPILE_REQUIRED :
+                create_spirv_pipeline(device, cache, infos[i], allocator, &out[i]);
+        if (result == VK_PIPELINE_COMPILE_REQUIRED) compile_required = true;
+        else if (first_error == VK_SUCCESS) first_error = result;
+        if (result != VK_SUCCESS && device && infos &&
+            osvgpu_pipeline_early_return(device->introspection, infos[i].flags))
+            break;
     }
-    return first_error;
+    if (first_error != VK_SUCCESS) return first_error;
+    return compile_required ? VK_PIPELINE_COMPILE_REQUIRED : VK_SUCCESS;
 }
 
 // Caller holds sync_lock. IDs let a recorded pass reject destroyed and

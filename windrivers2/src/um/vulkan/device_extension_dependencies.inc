@@ -26,6 +26,10 @@ static const osvgpu_device_extension_dependency osvgpu_device_extension_dependen
     {"VK_KHR_timeline_semaphore", &VkInstance_T::properties2_enabled},
     {"VK_EXT_extended_dynamic_state", &VkInstance_T::properties2_enabled},
     {"VK_EXT_extended_dynamic_state2", &VkInstance_T::properties2_enabled},
+    {"VK_KHR_pipeline_executable_properties", &VkInstance_T::properties2_enabled},
+    {"VK_EXT_pipeline_properties", &VkInstance_T::properties2_enabled},
+    {"VK_EXT_pipeline_creation_cache_control", &VkInstance_T::properties2_enabled},
+    {"VK_EXT_shader_module_identifier", &VkInstance_T::properties2_enabled},
     // Listed with attachment work (vulkan/fragment_restriction.inc).
     {"VK_EXT_extended_dynamic_state3", &VkInstance_T::properties2_enabled},
     {"VK_EXT_discard_rectangles", &VkInstance_T::properties2_enabled},

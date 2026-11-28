@@ -903,7 +903,8 @@ static void check_compute_stage(const Device &d, const PipelineObjects &o, const
     check_chains("compute shader stage", stage_extenders, VK_ERROR_FEATURE_NOT_PRESENT, create);
     check_review_stage_chain("compute shader stage", create);
     WSI_CHECK(unnamed.find("entry=main;") != std::string::npos);
-    // The debug name does not extend the pipeline structure itself.
+    // The debug name does not extend the pipeline structure itself: like every
+    // structure that cannot act there, it is skipped, and names nothing.
     VkDebugUtilsObjectNameInfoEXT name{VK_STRUCTURE_TYPE_DEBUG_UTILS_OBJECT_NAME_INFO_EXT,
         nullptr, VK_OBJECT_TYPE_UNKNOWN, 3, "misplaced"};
     VkComputePipelineCreateInfo info = base_info;
@@ -913,6 +914,10 @@ static void check_compute_stage(const Device &d, const PipelineObjects &o, const
     WSI_CHECK(vkCreateComputePipelines(device, VK_NULL_HANDLE, 1, &info, nullptr, &pipeline) ==
         VK_SUCCESS && pipeline);
     WSI_CHECK(unnamed == stub.log());
+    WSI_CHECK(object_name(device, VK_OBJECT_TYPE_PIPELINE,
+        reinterpret_cast<uintptr_t>(pipeline)) == "<none>");
+    WSI_CHECK(object_name(device, VK_OBJECT_TYPE_SHADER_MODULE,
+        reinterpret_cast<uintptr_t>(o.modules[2])) == "<none>");
     vkDestroyPipeline(device, pipeline, nullptr);
 
     name.pNext = &name;
@@ -1051,6 +1056,8 @@ static void check_graphics_stages(const Device &d, const PipelineObjects &o, con
         WSI_CHECK(vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1, &info, nullptr, &pipeline) ==
             VK_SUCCESS && pipeline);
         WSI_CHECK(stub.log() == unnamed);
+        WSI_CHECK(object_name(device, VK_OBJECT_TYPE_PIPELINE,
+            reinterpret_cast<uintptr_t>(pipeline)) == "<none>");
         vkDestroyPipeline(device, pipeline, nullptr);
         std::puts("PASS graphics pipeline chain skips an inapplicable debug name");
     }
