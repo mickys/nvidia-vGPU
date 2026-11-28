@@ -8,15 +8,17 @@
   on c03, built with the internal SPIR-V submit and buffer-copy switches on,
   drew a static 32x24 RGBA8 triangle through the Windows loader, and the pixel
   readback matched. The capability is off by default, so the released driver
-  2026.11.27.357 still exposes one transfer-only queue family. The path is one
-  fixed profile. Remaining: generalized extents, dynamic viewport and scissor,
-  wider and indexed draws, descriptor sets and push constants, depth/stencil
-  and more load/store operations, native qualification of the other render
-  pass, descriptor and dynamic state entry points, and turning the capability
-  on in a released driver (see `nvos/Changelog.md`).
-- [ ] **Vulkan compute queue.** Not implemented. The compute launch image is
-  checked only in the offline fixture; there is no public compute queue and no
-  native `vkCmdDispatch` result.
+  2026.11.27.357 exposes one transfer-only queue family. Later offline
+  qualification covers wider draw profiles, multi-draw, raster and output
+  state, D16 depth state and bias, depth clear, and private D16 transfers and
+  4× RGBA8 resolve. Remaining: native qualification of the integrated graphics
+  paths, broader depth/stencil and transfer coverage, and release qualification
+  with graphics enabled (see `nvos/Changelog.md`).
+- [ ] **Vulkan compute queue.** The gated compute path has offline coverage for
+  direct and indirect dispatch, descriptor binding, workgroup counts and
+  scheduler recovery (`972ce9c6` and `0b4b646e`). The existing release keeps
+  compute disabled. Native dispatch and readback on the integrated driver,
+  including visibility of GPU-written indirect arguments, remain open.
 - [ ] **Release a driver with the 2D byte-copy fix.** The released driver
   2026.11.27.357 hangs the 2D engine on byte copies with a 64-byte surface
   pitch; code commit `5a58ec0e` fixes it. Release a new driver version from
