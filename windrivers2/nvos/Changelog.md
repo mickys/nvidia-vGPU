@@ -1,3 +1,7 @@
+## Vulkan · VK_EXT_depth_clip_enable native (c04)
+
+Code commit `7da8e361`. The ICD advertises VK_EXT_depth_clip_enable with the depthClipEnable feature (second-word capability bit 28, SPIRV_DEPTH_CLIP_ENABLE, per the Goal 3.5 allocation) and honours the static depth-clip state on the draw path. Independent review approved native passes on signed trial driver 2026.11.28.16059 on round child c04: drawing the same negative-Z geometry with two static clip states changed the right-hand triangle coverage while the left control was preserved. The extension and its feature rise to native pass. See evidence.html#vulkan-depth-clip-enable-native-7da8e361.
+
 ## Vulkan · VK_EXT_primitive_topology_list_restart native (c04)
 
 Code commit `fddf42a4`. The ICD advertises VK_EXT_primitive_topology_list_restart with primitiveTopologyListRestart true (second-word capability bit 27, SPIRV_LIST_RESTART, per the Goal 3.5 allocation) and primitiveTopologyPatchListRestart false. Independent review approved native passes on signed trial driver 2026.11.28.16059 on round child c04: a six-index list draw with restart enabled matched the whole restart-control image and differed from the no-restart control. The extension and primitiveTopologyListRestart rise to native pass; the patch-list feature is recorded as a native query of an unsupported capability. See evidence.html#vulkan-list-restart-native-fddf42a4.
