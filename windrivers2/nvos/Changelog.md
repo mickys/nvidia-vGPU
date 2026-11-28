@@ -1,3 +1,7 @@
+## Vulkan · Implement Vulkan AMD indirect-count aliases (G04)
+
+Code commit `f8828b4e`. Patch SHA-256 `6a819c48aece3117870c8aeeeb7b255fa21bc92459b6a90bbf480c5839e3fb33`. The AMD indexed and non-indexed indirect-count commands use the existing count recorders with their own extension gate. All 35 integrated offline fixtures passed, including extension gating, indexed and non-indexed counts, ordering, and invalid cases. Native GPU execution remains unverified. See evidence.html#vulkan-amd-indirect-count-f8828b4e.
+
 ## Vulkan · Implement Vulkan transfer and query support (G02)
 
 Code commit `699db055`. Patch SHA-256 `1bfdceed63bf693eef3549415c7e4e7f7ca0b8684bd6d11e3bcbdfcd3f6af0d1`. Mocked WDDM qualification covers Copy Commands 2 KHR paths, host image copies and layout transitions, linear blits and clears, scoped query copies, buffer markers, memory-priority forwarding and direct ICD external image-format queries. Forty focused cases passed on the integrated tree, with one expected transfer-only refusal. Native loader and GPU execution remain unverified. The resolved-image path and unavailable core spellings are outside this offline result. See evidence.html#vulkan-transfer-query-699db055.
