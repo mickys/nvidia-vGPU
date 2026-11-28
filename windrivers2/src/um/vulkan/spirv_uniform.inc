@@ -9,8 +9,11 @@ static VkResult resolve_graphics_uniforms(VkDevice device, osvgpu_submission &su
     const bool used = (vertex.bytes && !vertex.push_constant) ||
         (fragment.bytes && !fragment.push_constant);
     if (!used) return VK_SUCCESS;
-    if (!bind || bind->first_set || bind->descriptor_set_count != 1 ||
-        bind->dynamic_offset_count) return VK_ERROR_INITIALIZATION_FAILED;
+    if (!bind) return VK_ERROR_INITIALIZATION_FAILED;
+    bool pushed = false;
+    auto *set = recorded_set_zero(device, *bind, pushed);
+    if (!set || pushed != pipeline->push_descriptor_layout)
+        return VK_ERROR_INITIALIZATION_FAILED;
     const auto layout = find_pipeline_layout(device, bind->pipeline_layout);
     if (!layout || layout->generation != bind->descriptor_layout_generation)
         return VK_ERROR_INITIALIZATION_FAILED;
@@ -18,12 +21,13 @@ static VkResult resolve_graphics_uniforms(VkDevice device, osvgpu_submission &su
     copy_graphics_push_layout(push_layout, *layout);
     if (!graphics_push_layouts_match(push_layout, pipeline->graphics_push_layout))
         return VK_ERROR_INITIALIZATION_FAILED;
-    auto *set = find_device_descriptor_set(device, bind->descriptor_sets[0]);
     osvgpu_pipeline_set_layout expected{};
     expected.binding_count = pipeline->uniform_layout_count;
     expected.bindings = pipeline->uniform_layout;
-    if (!set || set->generation != bind->descriptor_set_generations[0] ||
-        !descriptor_set_layout_compatible(expected, set) || set->layout_flags)
+    // The comparison below is for allocated sets, which have no layout flags.
+    VkDescriptorSet_T view = *set;
+    view.layout_flags = 0;
+    if (!descriptor_set_layout_compatible(expected, &view))
         return VK_ERROR_INITIALIZATION_FAILED;
     for (uint32_t stage = 0; stage < 2; ++stage) {
         const auto &required = pipeline->uniforms[stage];

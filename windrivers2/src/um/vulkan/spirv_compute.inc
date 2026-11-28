@@ -21,15 +21,15 @@ static VkResult plan_compute_resources(VkDevice device, osvgpu_submission &submi
     const VkRecordedCommand &command)
 {
     const auto *bind = command.compute_descriptors;
-    if (!bind || bind->first_set || bind->descriptor_set_count != 1 ||
-        bind->dynamic_offset_count || !descriptor_dependencies_live(device, *bind) ||
-        !command.pipeline || !command.pipeline->graphics_storage[0])
+    bool pushed = false;
+    const auto set = bind ? recorded_set_zero(device, *bind, pushed) : nullptr;
+    if (!set || !command.pipeline || !command.pipeline->graphics_storage[0] ||
+        pushed != command.pipeline->push_descriptor_layout)
         return VK_ERROR_INITIALIZATION_FAILED;
 
     const auto layout = find_pipeline_layout(device, bind->pipeline_layout);
-    const auto set = find_device_descriptor_set(device, bind->descriptor_sets[0]);
     if (layout->set_layout_count != 1 || layout->push_constant_range_count ||
-        set->layout_flags || set->binding_count != 1 || set->payload_count != 1)
+        set->binding_count != 1 || set->payload_count != 1)
         return VK_ERROR_INITIALIZATION_FAILED;
     const auto &binding = set->bindings[0];
     if (binding.binding || binding.descriptorType != VK_DESCRIPTOR_TYPE_STORAGE_BUFFER ||

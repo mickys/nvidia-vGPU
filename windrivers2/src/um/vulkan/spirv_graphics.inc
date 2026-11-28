@@ -199,8 +199,9 @@ static NTSTATUS upload_graphics_program(VkDevice device, const osvgpu_compiled_p
 static VkResult graphics_shader_requests(VkDevice device, VkPipelineCache cache,
     const VkGraphicsPipelineCreateInfo &info, osvgpu_spirv_request (&requests)[2],
     VkDescriptorSetLayoutBinding (&uniform_layout)[2], uint32_t &uniform_layout_count,
-    osvgpu_graphics_push_layout &push_layout)
+    osvgpu_graphics_push_layout &push_layout, bool &push_descriptor_layout)
 {
+    push_descriptor_layout = false;
     VkPipelineLayout layout = find_pipeline_layout(device, info.layout);
     if (!layout ||
         (cache && !find_pipeline_cache(device, cache)))
@@ -215,8 +216,10 @@ static VkResult graphics_shader_requests(VkDevice device, VkPipelineCache cache,
             layout->set_layout_count != 1 || layout->flags)
             return VK_ERROR_FEATURE_NOT_PRESENT;
         const auto &set = layout->set_layouts[0];
-        if (set.flags || !set.binding_count || set.binding_count > 2)
+        if ((set.flags & ~VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT) ||
+            !set.binding_count || set.binding_count > 2)
             return VK_ERROR_FEATURE_NOT_PRESENT;
+        push_descriptor_layout = set.flags != 0;
         VkShaderStageFlags occupied = 0;
         for (uint32_t i = 0; i < set.binding_count; ++i) {
             const auto &binding = set.bindings[i];
@@ -327,6 +330,7 @@ static VkResult create_spirv_pipeline(VkDevice device, VkPipelineCache cache,
     VkDescriptorSetLayoutBinding uniform_layout[2]{};
     uint32_t uniform_layout_count = 0;
     osvgpu_graphics_push_layout push_layout{};
+    bool push_descriptor_layout = false;
     uint8_t identifier[VK_UUID_SIZE]{};
     AcquireSRWLockShared(&device->sync_lock);
     const auto pass = find_render_pass(device, info.renderPass);
@@ -348,7 +352,7 @@ static VkResult create_spirv_pipeline(VkDevice device, VkPipelineCache cache,
     if ((depth || (graphics_color_subpass(device, pass, info.subpass) &&
             (!ds || raster_enabled(device)))) && valid_depth_state)
         lookup = graphics_shader_requests(device, cache, info, requests,
-            uniform_layout, uniform_layout_count, push_layout);
+            uniform_layout, uniform_layout_count, push_layout, push_descriptor_layout);
     if (lookup == VK_SUCCESS)
         identify_graphics_pipeline(requests, uniform_layout, uniform_layout_count,
             push_layout, packet, dynamic_viewport, dynamic_scissor, depth,
@@ -379,6 +383,7 @@ static VkResult create_spirv_pipeline(VkDevice device, VkPipelineCache cache,
         pipeline->depth_write = can_test_depth && !dynamic_depth_write && ds->depthWriteEnable;
     }
     pipeline->uniform_layout_count = uniform_layout_count;
+    pipeline->push_descriptor_layout = push_descriptor_layout;
     pipeline->graphics_push_layout = push_layout;
     std::memcpy(pipeline->uniform_layout, uniform_layout, sizeof(uniform_layout));
     pipeline->compiler_module = load_pipeline_compiler();

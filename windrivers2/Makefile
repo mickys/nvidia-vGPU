@@ -1386,6 +1386,23 @@ $(BUILD)/test_vulkan_draw_indirect_fixture.exe: tests/test_vulkan_draw_indirect.
 	  -idirafter "$(VULKAN_HEADERS)" -DOSVGPU_WDDM_FIXTURE -DOSVGPU_DRAW_INDIRECT_FIXTURE -static \
 	  -Wl,--no-insert-timestamp -o "$@" "$<" src/um/osvgpu_vulkan_icd.cpp -x c++ src/shader.c -ldxgi -ldxguid
 
+# Descriptor commands read back through draws and dispatches: a loader runner and
+# the same checks on the ICD with a fake WDDM backend. The fixture needs the
+# shader compiler DLLs beside it.
+.PHONY: vulkan-descriptor-native-test
+vulkan-descriptor-native-test: $(BUILD)/test_vulkan_descriptor_native.exe $(BUILD)/test_vulkan_descriptor_native_fixture.exe
+
+$(BUILD)/test_vulkan_descriptor_native.exe: tests/test_vulkan_descriptor_native.cpp Makefile
+	@mkdir -p "$(@D)"
+	$(WINCXX) -std=c++17 -Wall -Wextra -Werror -O2 -idirafter "$(VULKAN_HEADERS)" \
+	  -static -Wl,--no-insert-timestamp -o "$@" "$<"
+
+$(BUILD)/test_vulkan_descriptor_native_fixture.exe: tests/test_vulkan_descriptor_native.cpp src/um/osvgpu_vulkan_icd.cpp src/um/osvgpu_vulkan_wddm.hpp include/osvgpu/shader.h include/osvgpu/umd_protocol.h include/osvgpu/compiler.h include/osvgpu/spirv_graphics.h $(VULKAN_ICD_PARTS) Makefile src/shader.c
+	@mkdir -p "$(@D)"
+	$(WINCXX) -std=c++17 -Wall -Wextra -Werror -O2 -Iinclude -idirafter "$(SDK_SHARED)" \
+	  -idirafter "$(VULKAN_HEADERS)" -DOSVGPU_WDDM_FIXTURE -DOSVGPU_DESCRIPTOR_FIXTURE -static \
+	  -Wl,--no-insert-timestamp -o "$@" "$<" src/um/osvgpu_vulkan_icd.cpp -x c++ src/shader.c -ldxgi -ldxguid
+
 # vkCmdDispatchIndirect on the ICD with a fake WDDM backend, with the compute
 # build gate on and off. Run each with the tests/spirv/compute.spvasm binary.
 .PHONY: vulkan-dispatch-indirect-test
